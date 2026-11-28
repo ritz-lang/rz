@@ -45,6 +45,7 @@ PYTHON_FILES = [
     "projects/ritz/cache.py",
     "projects/ritz/cas.py",
     "projects/ritz/manifest.py",
+    "projects/ritz/package_link.py",
     "projects/ritz/packages.py",
     "projects/ritz/producers.py",
     "projects/ritz/resolve.py",

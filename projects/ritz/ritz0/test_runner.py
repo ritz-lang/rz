@@ -8,7 +8,9 @@ A test binary (LANGUAGE_SPEC.md §17.1, AGAST #1868) is
         a `_start` that calls `main`
   + ritzunit's `main` and runner, linked as ONE object whose only global
         symbol is `main` (so no runner name can collide with the program's)
-  + the dependency objects of both.
+  + the dependency objects of both, a package's modules as its archive
+        (package_link, AGAST #4866: its prebuilt one, or a scratch one of
+        objects compiled from its shipped source).
 
 It is compiled and linked once, run once with `--json`, and ritzunit runs each
 test in its own forked child. This module turns the JSON report into
@@ -153,6 +155,14 @@ def parse_project_dependencies(project_root: Path) -> dict:
     for name, spec in deps_config.items():
         if isinstance(spec, dict):
             dep_path = spec.get("path")
+            if spec.get("version") is not None:
+                # An installed package (docs/PACKAGES.md §2), as
+                # resolve.parse_dependencies names it.
+                import packages
+                try:
+                    dep_path = str(packages.install_dir(name, spec["version"]))
+                except packages.PackageError:
+                    dep_path = None
             if dep_path:
                 dep_full_path = (project_root / dep_path).resolve()
                 if dep_full_path.exists():
@@ -607,6 +617,56 @@ def _cas_enabled() -> bool:
     return os.environ.get(NO_CAS_ENV, "") in ("", "0")
 
 
+def _forced_source_dirs(project_root: Optional[Path]) -> set:
+    """The dependency directories `project_root`'s ritz.toml says
+    `prebuilt = false` for: their packages compile from source."""
+    if project_root is None or not (Path(project_root) / "ritz.toml").is_file():
+        return set()
+    with open(Path(project_root) / "ritz.toml", "rb") as f:
+        deps = tomllib.load(f).get("dependencies", {})
+    mapped = parse_project_dependencies(Path(project_root))
+    return {Path(mapped[n].path).resolve() for n, spec in deps.items()
+            if isinstance(spec, dict) and spec.get("prebuilt") is False and n in mapped}
+
+
+def _package_plan(sources, dependencies, project_root, compiler: str, decided=None):
+    """package_link.plan (AGAST #4866) for a closure that resolves under
+    `project_root` and `dependencies`: which packages' archives the test
+    binary links, and which it compiles. With the store off (RITZ_NO_CAS)
+    every package compiles from source."""
+    build = _build_module()
+    import package_link
+    ctx = _cas_context(project_root, dependencies, compiler)
+    cache = ctx[1] if ctx is not None else build.get_build_cache(compiler)
+    return package_link.plan(
+        [Path(s) for s in sources],
+        key_of=lambda p: build.cas_module_key(p, cache, compiler),
+        compiler=compiler, compiler_fp=cache._get_current_compiler_hash(),
+        use_cache=ctx is not None, forced=_forced_source_dirs(project_root),
+        decided=decided)
+
+
+def _write_scratch_archives(swaps, tmpdir: str, ll_cache: dict) -> Optional[str]:
+    """Each refused package's scratch `lib<name>.a` (package_link), from
+    the objects `ll_cache` holds for its modules. An error, or None."""
+    for swap in swaps:
+        if swap.prebuilt or swap.scratch is not None:
+            continue
+        objects = {}
+        for m in swap.modules:
+            obj, error = _as_object(ll_cache[str(Path(m).resolve())], tmpdir)
+            if error:
+                return f"lib{swap.info.name}: {error}"
+            objects[m] = Path(obj)
+        out = Path(tmpdir) / f"pkg-{swap.info.name}" / f"lib{swap.info.name}.a"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        error = _build_module().write_archive(out, swap.scratch_order(objects))
+        if error:
+            return f"lib{swap.info.name}: {error}"
+        swap.scratch = out
+    return None
+
+
 def _harness_obj(source_path: str, harness_path: str, harness_ll: str,
                  project_root: Optional[Path],
                  dependencies: Optional[Dict[str, DependencyMapping]],
@@ -656,8 +716,10 @@ def _harness_obj(source_path: str, harness_path: str, harness_ll: str,
     return harness_obj, None
 
 
-def _link(objects: List[str], exe_path: str) -> Tuple[Optional[str], Optional[str]]:
-    """Link objects / .ll files into an executable. Returns (exe_path, error)."""
+def _link(objects: List[str], exe_path: str,
+          archives=()) -> Tuple[Optional[str], Optional[str]]:
+    """Link objects / .ll files, then the packages' `archives` in one group
+    (build.link_hosted's rule), into an executable. Returns (exe_path, error)."""
     # -march=native enables host CPU features (AES-NI, AVX2, etc.).  -msha is
     # added unconditionally because code such as cryptosec's test_sha_ni.ritz
     # emits SHA-NI intrinsics (sha256rnds2/msg1/msg2).  Even when nothing
@@ -666,7 +728,8 @@ def _link(objects: List[str], exe_path: str) -> Tuple[Optional[str], Optional[st
     # On a host without SHA-NI silicon the binary will SIGILL only if the
     # function is actually called.  This mirrors
     # the flag set used by build.py's link path.
-    clang_cmd = ["clang"] + objects + ["-o", exe_path, "-nostdlib", "-no-pie", "-g", "-march=native", "-msha"]
+    clang_cmd = (["clang"] + objects + _build_module().archive_group(archives, "-Wl,")
+                 + ["-o", exe_path, "-nostdlib", "-no-pie", "-g", "-march=native", "-msha"])
     result = subprocess.run(clang_cmd, capture_output=True, text=True)
     if result.returncode != 0:
         return None, f"clang failed: {result.stderr}"
@@ -777,7 +840,8 @@ def _as_object(path: str, tmpdir: str) -> Tuple[Optional[str], Optional[str]]:
 
 
 def build_runner_objects(tmpdir: str, ll_cache: dict, test_modules=(),
-                         compiler: str = "ritz0") -> Tuple[List[str], Optional[str]]:
+                         compiler: str = "ritz0", plan=None,
+                         sources=None) -> Tuple[List[str], Optional[str]]:
     """Objects that make ritzunit the test binary's `main`.
 
     Every module the runner needs and the test does not (`test_modules`:
@@ -805,22 +869,37 @@ def build_runner_objects(tmpdir: str, ll_cache: dict, test_modules=(),
     once and shared: `ll_cache` is shared with the test's dependencies, so it
     is not compiled twice either.
 
+    Package modules (AGAST #4866, `plan`: package_link's, which
+    build_test_binary makes with the test's packages decided) are not
+    objects here. A package the test reaches too is linked from its
+    archive by the final link, globally, like a shared module. One only
+    the runner reaches is pulled from its archive into the merged object
+    (`ld -r -u main`, the archives in a group) and localized with it.
+
     Returns (objects, error).
     """
     deps, _roots = _ritzunit_import_context()
     try:
-        sources = _ritzunit_sources()
+        sources = sources if sources is not None else _ritzunit_sources()
     except Exception as e:  # noqa: BLE001 -- reported as the file's failure
         return [], f"ritzunit import resolution failed: {e}"
-    compiled, error = compile_dependencies(
-        [Path(f) for f in sources], tmpdir, ll_cache,
+    if plan is None:
+        plan = _package_plan(sources, deps, RITZUNIT_ROOT, compiler)
+    _compiled, error = compile_dependencies(
+        [Path(f) for f in plan.compiled(sources)], tmpdir, ll_cache,
         dependencies=deps, project_root=RITZUNIT_ROOT, compiler=compiler)
     if error:
         return [], f"ritzunit: {error}"
 
     shared_with_test = {Path(m).resolve() for m in test_modules}
+    runner_only = [s for s in plan.swaps
+                   if not any(Path(m).resolve() in shared_with_test for m in s.modules)]
+    error = _write_scratch_archives(runner_only, tmpdir, ll_cache)
+    if error:
+        return [], f"ritzunit: {error}"
     own, shared = [], []
-    for src, out in zip(sources, compiled):
+    for src in plan.own:
+        out = ll_cache[str(Path(src).resolve())]
         if Path(src).resolve() not in shared_with_test:
             obj, error = _as_object(out, tmpdir)
             if error:
@@ -830,7 +909,10 @@ def build_runner_objects(tmpdir: str, ll_cache: dict, test_modules=(),
             shared.append(out)
 
     runner = os.path.join(tmpdir, "ritzunit_runner.o")
-    result = subprocess.run(["ld", "-r", "-o", runner, *own],
+    pulled = []
+    if runner_only:
+        pulled = ["-u", "main", *_build_module().archive_group([s.path() for s in runner_only])]
+    result = subprocess.run(["ld", "-r", "-o", runner, *own, *pulled],
                             capture_output=True, text=True)
     if result.returncode != 0:
         return [], f"ritzunit: ld failed: {result.stderr}"
@@ -888,17 +970,35 @@ def build_test_binary(source_path: str, tmpdir: str,
     project_root, dep_files, error, dependencies = setup_test_environment(source_path, tmpdir)
     if error:
         return None, error
+    dep_files = dep_files or []
+
+    # AGAST #4866: each package's archive, or why not, decided for the
+    # test's closure and then for ritzunit's, before anything compiles.
+    try:
+        runner_sources = _ritzunit_sources()
+    except Exception as e:  # noqa: BLE001 -- reported as the file's failure
+        return None, f"ritzunit import resolution failed: {e}"
+    test_plan = _package_plan(dep_files, dependencies, project_root, compiler)
+    runner_deps, _roots = _ritzunit_import_context()
+    runner_plan = _package_plan(runner_sources, runner_deps, RITZUNIT_ROOT, compiler,
+                                decided=test_plan.swaps)
 
     ll_cache = {}
-    dep_objects, error = compile_dependencies(
-        dep_files or [], tmpdir, ll_cache,
+    _compiled, error = compile_dependencies(
+        test_plan.compiled(dep_files), tmpdir, ll_cache,
         dependencies=dependencies, project_root=project_root, compiler=compiler)
     if error:
         return None, error
 
-    runner_objects, error = build_runner_objects(tmpdir, ll_cache, dep_files or [], compiler)
+    runner_objects, error = build_runner_objects(tmpdir, ll_cache, dep_files, compiler,
+                                                 plan=runner_plan, sources=runner_sources)
     if error:
         return None, error
+    # The test's packages, ritzunit's modules of them included.
+    error = _write_scratch_archives(test_plan.swaps, tmpdir, ll_cache)
+    if error:
+        return None, error
+    dep_objects = [ll_cache[str(Path(f).resolve())] for f in test_plan.own]
 
     # The file's own `main` is dropped by test mode; for ritz0 it is stripped
     # here too because it is not part of what is being tested and need not
@@ -921,7 +1021,8 @@ def build_test_binary(source_path: str, tmpdir: str,
 
     # A module both the test and ritzunit import is in both lists once.
     objects = list(dict.fromkeys(dep_objects + runner_objects))
-    return _link(objects + [harness_obj], os.path.join(tmpdir, "test"))
+    return _link(objects + [harness_obj], os.path.join(tmpdir, "test"),
+                 [str(s.path()) for s in test_plan.swaps])
 
 
 def _indent(text: str) -> str:

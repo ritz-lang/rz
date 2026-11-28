@@ -66,6 +66,7 @@ RITZ0_DRIVER_FILES = {
     "manifest.py": b"build-driver-manifest",
     "cas.py": b"build-driver-cas",
     "packages.py": b"build-driver-packages",
+    "package_link.py": b"build-driver-package-link",
 }
 
 

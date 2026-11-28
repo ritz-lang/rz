@@ -44,6 +44,7 @@ LOCAL_MODULES = {
     "ci_local",
     "manifest",  # projects/ritz/manifest.py, the ritz.toml schema (AGAST #1837)
     "packages",  # projects/ritz/packages.py, rz pack / install (AGAST #4865)
+    "package_link",  # projects/ritz/package_link.py, the link swap (AGAST #4866)
     "cache",  # projects/ritz/cache.py, the closure store (AGAST #4775)
     "build_pipeline",  # projects/ritz/build_pipeline.py (AGAST #4775)
     "producers",  # projects/ritz/producers.py, rllvm/razm routing (AGAST #4808)

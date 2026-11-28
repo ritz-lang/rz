@@ -149,9 +149,9 @@ def test_the_harness_is_linked_as_an_O2_object(tmp_path, monkeypatch, test_runne
     linked = []
     real_link = test_runner._link
 
-    def spy_link(objects, exe_path):
+    def spy_link(objects, exe_path, archives=()):
         linked.extend(objects)
-        return real_link(objects, exe_path)
+        return real_link(objects, exe_path, archives)
     monkeypatch.setattr(test_runner, "_link", spy_link)
 
     assert test_runner.run_test_file(str(t))[:2] == (1, 0)

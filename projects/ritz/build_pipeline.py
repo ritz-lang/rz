@@ -27,6 +27,7 @@ import bounded_run
 import producers
 from cache import BuildCache, ClosureStore
 import cas
+import package_link
 from manifest import (BinaryConfig, LibraryConfig, SkippedBinary, StrayTestsDirError,
                       discover_test_files, get_build_profile,
                       plan_binaries, wants_convenience_link)
@@ -1554,10 +1555,12 @@ def compile_modules(sources: list[Path], artifact_dir: Path, *, cache, store, us
 
 
 def link_hosted(bin_path: Path, runtime_obj: Path, link_files: list[Path],
-                profile: dict) -> bool:
+                profile: dict, archives: list[Path] = ()) -> bool:
     """Link a hosted binary: the runtime `_start` object, then the module
-    objects, with clang (gcc if absent) and the profile's options. False
-    once a failure has been reported."""
+    objects, then the packages' `archives` in one group (package_link: no
+    order between them, and a member is pulled only for a symbol nothing
+    before it defines), with clang (gcc if absent) and the profile's
+    options. False once a failure has been reported."""
     # Use -g to preserve DWARF debug info, -nostdlib for bare-metal
     print(f"  ⚡ Linking {len(link_files)} object files...")
     if os.environ.get("RITZ_DEBUG"):
@@ -1576,6 +1579,7 @@ def link_hosted(bin_path: Path, runtime_obj: Path, link_files: list[Path],
     # -march=native enables CPU-specific features (SHA-NI, AES-NI, etc.) for code generation
     # -msha matches the per-object compile flag
     link_cmd = [linker_name, str(runtime_obj), *[str(f) for f in link_files],
+                *archive_group(archives, "-Wl,"),
                 "-o", str(bin_path), "-nostdlib", "-march=native", "-msha",
                 f"-O{profile.get('opt_level', 0)}"]
     if profile.get("debug", True):
@@ -1592,6 +1596,81 @@ def link_hosted(bin_path: Path, runtime_obj: Path, link_files: list[Path],
         print(f"  ✗ {linker_name} linking failed: {result.stderr}", file=sys.stderr)
         return False
     return True
+
+
+def archive_group(archives: list[Path], prefix: str = "") -> list[str]:
+    """`--start-group <archives> --end-group` (each flag `prefix`ed, `-Wl,`
+    through a compiler driver), or nothing when there is no archive."""
+    if not archives:
+        return []
+    return [f"{prefix}--start-group", *[str(a) for a in archives], f"{prefix}--end-group"]
+
+
+def find_archiver() -> Optional[str]:
+    """llvm-ar (any version), else ar; None when neither is on PATH."""
+    return shutil.which(find_llvm_tool("llvm-ar")) or shutil.which("ar")
+
+
+def write_archive(archive: Path, objects: list[Path]) -> Optional[str]:
+    """`ar rcs` `objects`, in order, into a fresh `archive`. An error, or None."""
+    archiver = find_archiver()
+    if archiver is None:
+        return "Neither llvm-ar nor ar found in PATH"
+    archive.unlink(missing_ok=True)
+    result = bounded_run.step([archiver, "rcs", str(archive), *[str(o) for o in objects]],
+                              capture_output=True, text=True)
+    if result.returncode != 0:
+        return f"{archiver} failed: {result.stderr}"
+    return None
+
+
+def plan_packages(sources: list[Path], cache: BuildCache, compiler: str, *,
+                  key_flags: Optional[dict] = None, use_cache: bool = True,
+                  dependencies: dict[str, DependencySpec] = None) -> package_link.Plan:
+    """package_link.plan for a build whose import context `cache` holds:
+    which packages' archives this link takes, and which it compiles."""
+    return package_link.plan(
+        sources, key_of=lambda p: cas_module_key(p, cache, compiler, key_flags),
+        compiler=compiler, compiler_fp=cache._get_current_compiler_hash(),
+        key_flags=key_flags, use_cache=use_cache,
+        forced=package_link.forced_source_dirs(dependencies))
+
+
+def link_inputs(plan: package_link.Plan, sources: list[Path], objects: list[Path],
+                artifact_dir: Path) -> Optional[list[Path]]:
+    """The objects of `plan.own` (`objects` are those of `plan.compiled`
+    sources, in order), after writing each refused package's scratch
+    archive into `artifact_dir/<n>/` (package_link.Swap.scratch_order). None
+    once a failure has been reported."""
+    by_src = {Path(s).resolve(): o for s, o in zip(plan.compiled(sources), objects)}
+    for i, swap in enumerate(plan.swaps):
+        if swap.prebuilt:
+            continue
+        out = artifact_dir / f"pkg{i}" / f"lib{swap.info.name}.a"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        error = write_archive(out, swap.scratch_order(
+            {m: by_src[Path(m).resolve()] for m in swap.modules}))
+        if error:
+            print(f"  ✗ lib{swap.info.name}: {error}", file=sys.stderr)
+            return None
+        swap.scratch = out
+    return [by_src[Path(s).resolve()] for s in plan.own]
+
+
+def compile_package_objects(plan: package_link.Plan, all_sources: list[Path],
+                            artifact_dir: Path, **compile_kw) -> Optional[list[Path]]:
+    """Report each package's swap, compile what `plan` leaves to compile
+    (compile_modules, `compile_kw` passed on) and return the objects the
+    link takes beside `plan.archives()`. None once a failure is reported."""
+    for swap in plan.swaps:
+        print(swap.note())
+    compiled = plan.compiled(all_sources)
+    if compile_kw.get("target", HOSTED).freestanding:
+        print(f"  Compiling {len(compiled)} Ritz source file(s)...")
+    objects = compile_modules(compiled, artifact_dir, **compile_kw)
+    if objects is None:
+        return None
+    return link_inputs(plan, all_sources, objects, artifact_dir)
 
 
 def compile_binary(name: str, src_path: Path, out_dir: Path, additional_sources: list[Path] = None, keep_artifacts: bool = False, use_cache: bool = True, profile: dict = None, dependencies: dict[str, DependencySpec] = None, pkg_dir: Path = None, source_roots: list[str] = None, compiler: str = "ritz0", on_rebuild=None) -> Path:
@@ -1679,10 +1758,15 @@ def compile_binary(name: str, src_path: Path, out_dir: Path, additional_sources:
     # next to each source answers a question about the source, not about
     # this binary. A bare `touch` still hits the fast path because content
     # is what's compared. `use_cache` gates it so debug runs always rebuild.
+    # AGAST #4866: each package's prebuilt archive, or why not.
+    packages_plan = plan_packages(all_sources, cache, compiler, use_cache=use_cache,
+                                  dependencies=dependencies)
     try:
         provenance = hosted_provenance(
             all_sources, compiler, cache._get_current_compiler_hash(), profile,
             runtime=[ll for ll in (RITZ_START.with_suffix(".ll"),) if ll.exists()])
+        if packages_plan.swaps:
+            provenance["archives"] = packages_plan.records()
     except (OSError, producers.ProducerError):
         provenance = None
     if (use_cache and provenance is not None and not compiler_changed
@@ -1711,17 +1795,18 @@ def compile_binary(name: str, src_path: Path, out_dir: Path, additional_sources:
         return None
 
     try:
-        link_files = compile_modules(
-            all_sources, artifact_dir, cache=cache, store=store, use_cache=use_cache,
-            compiler=compiler, dependencies=dependencies, source_roots=source_roots,
-            pkg_dir=pkg_dir)
+        link_files = compile_package_objects(
+            packages_plan, all_sources, artifact_dir, cache=cache, store=store,
+            use_cache=use_cache, compiler=compiler, dependencies=dependencies,
+            source_roots=source_roots, pkg_dir=pkg_dir)
         if link_files is None:
             return None
 
         # Link to a private name, then publish it with its own hash (#1499).
         linked = private_output_path(bin_path)
         try:
-            if not link_hosted(linked, runtime_obj, link_files, profile):
+            if not link_hosted(linked, runtime_obj, link_files, profile,
+                               archives=packages_plan.archives()):
                 return None
             publish_binary(linked, bin_path, provenance)
         finally:
@@ -1847,7 +1932,7 @@ def compile_library(lib: LibraryConfig, out_dir: Path, *, keep_artifacts: bool =
                 members[module] = {"key": key, "object_sha256": _sha256_file(obj),
                                    "member": obj.name}
 
-        archiver = shutil.which(find_llvm_tool("llvm-ar")) or shutil.which("ar")
+        archiver = find_archiver()
         if archiver is None:
             record_setup_miss(f"lib{lib.name}", "llvm-ar or ar")
             print("  ✗ Neither llvm-ar nor ar found in PATH", file=sys.stderr)
@@ -2084,8 +2169,9 @@ def link_uefi(name: str, bin_path: Path, object_files: list[Path],
 
 
 def link_freestanding_elf(bin_config: BinaryConfig, bin_path: Path,
-                          object_files: list[Path]) -> bool:
-    """Link a freestanding ELF with ld.lld (GNU ld if absent). False once
+                          object_files: list[Path], archives: list[Path] = ()) -> bool:
+    """Link a freestanding ELF with ld.lld (GNU ld if absent), the packages'
+    `archives` in a group after the objects (link_hosted). False once
     reported."""
     link_cmd = [find_llvm_tool("lld")]
     # For PIE executables, add -pie flag and --no-dynamic-linker
@@ -2097,6 +2183,7 @@ def link_freestanding_elf(bin_config: BinaryConfig, bin_path: Path,
         link_cmd.extend(["-T", str(linker_script)])
     link_cmd.extend(["-o", str(bin_path)])
     link_cmd.extend([str(obj) for obj in object_files])
+    link_cmd.extend(archive_group(archives))
 
     result = bounded_run.step(link_cmd, capture_output=True, text=True)
     if result.returncode != 0:
@@ -2156,16 +2243,19 @@ def freestanding_provenance(bin_config: BinaryConfig, sources: list[Path], compi
 
 
 def _link_freestanding(bin_config: BinaryConfig, bin_path: Path, is_uefi: bool,
-                       object_files: list[Path], provenance: Optional[dict]) -> bool:
-    """Link to a private name, then publish it with its provenance (#1499)."""
+                       object_files: list[Path], provenance: Optional[dict],
+                       archives: list[Path] = ()) -> bool:
+    """Link to a private name, then publish it with its provenance (#1499).
+    lld-link takes `archives` as inputs: it pulls members by symbol with
+    no group needed."""
     print(f"  ⚡ Linking {len(object_files)} object files...")
     linked = private_output_path(bin_path)
     try:
         if is_uefi:
-            ok = link_uefi(bin_config.name, linked, object_files,
+            ok = link_uefi(bin_config.name, linked, [*object_files, *archives],
                            bin_config.entry_fn)
         else:
-            ok = link_freestanding_elf(bin_config, linked, object_files)
+            ok = link_freestanding_elf(bin_config, linked, object_files, archives)
         if ok:
             publish_binary(linked, bin_path, provenance)
         return ok
@@ -2232,11 +2322,25 @@ def compile_freestanding_binary(
     if all_sources is None:
         return None
 
+    # AGAST #1896: objects come from, and go to, the shared store, as
+    # compile_binary's do, keyed by this target's object flags; the
+    # package stamps (AGAST #4866) are keyed the same way.
+    cache.set_import_context(
+        project_root=pkg_dir,
+        dependencies={n: (s.path, s.sources) for n, s in (dependencies or {}).items()},
+        source_roots=source_roots,
+    )
+    target = freestanding_target(bin_config)
+    packages_plan = plan_packages(all_sources, cache, compiler, key_flags=target.key_flags,
+                                  use_cache=use_cache, dependencies=dependencies)
+
     # AGAST #3632: the fast path compile_binary has had since #1382, on a
     # record of everything that decides a freestanding binary's bytes.
     try:
         provenance = freestanding_provenance(bin_config, all_sources, compiler,
                                              cache._get_current_compiler_hash(), pkg_dir)
+        if packages_plan.swaps:
+            provenance["archives"] = packages_plan.records()
     except (OSError, producers.ProducerError):
         provenance = None
     if (use_cache and provenance is not None and not compiler_changed
@@ -2252,22 +2356,14 @@ def compile_freestanding_binary(
         artifact_dir = scratch_dir(cache)
 
     try:
-        # AGAST #1896: objects come from, and go to, the shared store, as
-        # compile_binary's do, keyed by this target's object flags.
-        cache.set_import_context(
-            project_root=pkg_dir,
-            dependencies={n: (s.path, s.sources) for n, s in (dependencies or {}).items()},
-            source_roots=source_roots,
-        )
-
         # Step 2: Compile each Ritz source to LLVM IR, then to an object,
-        # through the same stages as a hosted binary (AGAST #1835).
-        print(f"  Compiling {len(all_sources)} Ritz source file(s)...")
-        object_files = compile_modules(
-            all_sources, artifact_dir, cache=cache, store=cas.ArtifactStore(),
-            use_cache=use_cache, compiler=compiler, dependencies=dependencies,
-            source_roots=abs_source_roots, pkg_dir=None,
-            target=freestanding_target(bin_config))
+        # through the same stages as a hosted binary (AGAST #1835), less
+        # the modules a package's archive supplies (AGAST #4866).
+        object_files = compile_package_objects(
+            packages_plan, all_sources, artifact_dir, cache=cache,
+            store=cas.ArtifactStore(), use_cache=use_cache, compiler=compiler,
+            dependencies=dependencies, source_roots=abs_source_roots, pkg_dir=None,
+            target=target)
         if object_files is None:
             return None
 
@@ -2286,7 +2382,8 @@ def compile_freestanding_binary(
             object_files.insert(0, runtime_path)
 
         # Step 4: Link
-        if not _link_freestanding(bin_config, bin_path, is_uefi, object_files, provenance):
+        if not _link_freestanding(bin_config, bin_path, is_uefi, object_files, provenance,
+                                  packages_plan.archives()):
             return None
         return bin_path
 

@@ -1,10 +1,11 @@
 # Packages: source plus a prebuilt archive
 
 **Status:** Approved design (AGAST #4859, epic #4858), landing in slices
-(see "Slices"): 1 (identity, #4863), 2 (ritzlib's `ritz.toml`, #4864) and
-3 (`ritz-package.toml`, `rz pack`, `rz install`, the `{ version = … }`
-dependency kind, #4865: `projects/ritz/packages.py`) are in. No build links
-an archive yet: that is slice 4.
+(see "Slices"): 1 (identity, #4863), 2 (ritzlib's `ritz.toml`, #4864), 3
+(`ritz-package.toml`, `rz pack`, `rz install`, the `{ version = … }`
+dependency kind, #4865: `projects/ritz/packages.py`) and 4 (the link swap,
+#4866: `projects/ritz/package_link.py`) are in. What's left is slice 5: the
+builder image and Indium shipping packed trees.
 
 **Amends** [`design/PACKAGING_RFC.md`](design/PACKAGING_RFC.md) §3.2
 ("Libraries are always source"). Source stays the artefact of record: a
@@ -447,7 +448,29 @@ Each is one commit with its own tests; the order is the dependency order.
    `binary_provenance` records archives. Tests: a matching stamp compiles
    zero package modules; a changed compiler fingerprint, an edited shipped
    source and a mismatched dependency each fall back with their reason; the
-   two binaries are byte-equal.
+   two binaries are byte-equal. Done (#4866): `package_link.py`, tested
+   by `tools/test_package_link.py`. As built: the build finds a package
+   from its modules' paths (`cas.file_anchor`'s marker rule), not from
+   its `[dependencies]`, so a package reached only transitively swaps too;
+   a direct dependency's `prebuilt = false` and a build with the cache off
+   (`--no-cache`, `RITZ_NO_CAS`) compile from source. The checks run
+   cheapest first, each with its own one-line reason (`📦 <name>
+   <version>: compiling N module(s) from source: <reason>`): profile,
+   compiler, `compiler_fp`, `target`, `object_flags`, each packed-against
+   dependency this build also holds as a package (by `source_sha256`),
+   the archive's own sha256, each source against `[source]` ("edited after
+   pack"), then the stamp. The fallback archives only the modules this
+   build reaches, in `compile_library`'s member order (sorted paths): a
+   `main` that pulls two members in one pass links them in archive order,
+   so the order is what makes the bytes equal. `binary_provenance`
+   records `[name, version, "prebuilt", archive_sha256]` or `[name,
+   version, "source", null]`: the scratch archive is not known before the
+   compile, and the module sources the record already lists decide it. In
+   the test runner a package the test reaches is linked from its archive
+   globally, and one only ritzunit reaches is pulled into the localized
+   runner object (`ld -r -u main` with the archives in a group). UEFI's
+   `lld-link` takes the archives as plain inputs. `package_link.py` joins
+   the driver files in the compiler fingerprint.
 5. **Consumers.** The builder image ships packed ritzlib and ritzunit;
    Indium packs a harland-user ritzlib. Epic done: buddhafinger builds and
    tests against the installed package, links the archive, matches the
