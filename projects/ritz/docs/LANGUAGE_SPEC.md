@@ -7150,6 +7150,36 @@ written into the future, of the fn's declared type (none for a unit fn).  The
 result is kept whole whatever its type: an `i64` above 2^31, a pointer, a
 struct, or a `-1` that is a genuine answer and not Pending.
 
+A borrowed param stays a borrow in the future (AGAST #5023): an `@T` or `@&T`
+param is held as that reference, and a `name:& T` param as the caller's place,
+so a write through it after an `await` reaches the caller.  The caller's value
+is lent for as long as the future is.
+
+```ritz
+struct Box
+    v: i32
+
+var g_ticks: i32 = 0
+
+fn tick() -> Option<i32>
+    g_ticks = g_ticks + 1
+    if g_ticks < 2
+        return None              # Pending once
+    Some(0)
+
+async fn bump(b: @&Box, n:& i32) -> i32
+    let t: i32 = await tick()
+    b.v += 1                     # the caller's Box
+    n += 10                      # the caller's i32
+    t
+
+fn main() -> i32
+    var bx = Box { v: 7 }
+    var k: i32 = 1
+    let r: i32 = await bump(@&bx, k)
+    bx.v + k + r - 19            # 8 + 11: both writes landed
+```
+
 A compiled future's poll answers `bool`, so no result is ever confused with
 Pending.  An `await` whose operand is not an `async fn`'s call and not a held
 future is a **hand-written poll source**: a call returning `Option<T>`,

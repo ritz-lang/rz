@@ -1,12 +1,14 @@
 # test_async_blocking_fs.ritz - ritzlib.async.blocking_fs hands out Fds and
 # Results (AGAST #5016), and its whole-file helpers close the Fd on every
-# exit, an Err's early `?` among them (AGAST #5022)
+# exit, an Err's early `?` among them (AGAST #5022); a future holds an `@Fd`
+# borrow across its awaits (AGAST #5023)
 #
-# async_open gives an owned Fd, async_read / async_write borrow it and answer
-# Result<i64, Errno>, and async_close takes it by move: no raw descriptor
-# number and no negative errno escapes the API.
+# async_open gives an owned Fd, async_read / async_write borrow it (`@Fd`)
+# and answer Result<i64, Errno>, and async_close takes it by move: no raw
+# descriptor number and no negative errno escapes the API.
 
 import ritzlib.async.blocking_fs
+import ritzlib.async.runtime
 import ritzlib.fd
 import ritzlib.fs
 import ritzlib.string
@@ -20,13 +22,13 @@ fn scratch(name: StrView) -> String
 
 async fn write_then_close(path: StrView, data: Span<u8>) -> Result<i64, Errno>
     let f: Fd = (await async_open3(path, O_WRONLY | O_CREAT | O_TRUNC, 420))?
-    let n: Result<i64, Errno> = await async_write(f, data)
+    let n: Result<i64, Errno> = await async_write(@f, data)
     (await async_close(f))?
     n
 
 async fn read_then_close(path: StrView, buf: Span<u8>) -> Result<i64, Errno>
     let f: Fd = (await async_open(path, O_RDONLY))?
-    let n: Result<i64, Errno> = await async_read(f, buf)
+    let n: Result<i64, Errno> = await async_read(@f, buf)
     (await async_close(f))?
     n
 
@@ -61,7 +63,7 @@ async fn read_errno(path: StrView, buf: Span<u8>) -> i32
     let f: Fd = match await async_open3(path, O_WRONLY | O_CREAT | O_TRUNC, 420)
         Ok(opened) => opened
         Err(e) => return 0 - e.code()
-    let code: i32 = match await async_read(f, buf)
+    let code: i32 = match await async_read(@f, buf)
         Ok(_) => 0
         Err(e) => e.code()
     await async_close(f)
@@ -123,3 +125,27 @@ fn test_write_file_write_error_is_err_and_closes_the_fd()
     let e: Errno = wrote.err().unwrap()
     assert e.code() == 28
     assert next_fd() == before
+
+# A future that holds the borrowed `f` across its awaits (AGAST #5023): it
+# reads two bytes, then the rest through the same borrow.
+async fn read_in_two(f: @Fd, buf: Span<u8>) -> Result<i64, Errno>
+    let a: i64 = (await async_read(f, buf[0..2]))?
+    let b: i64 = (await async_read(f, buf[a..buf.len]))?
+    Ok(a + b)
+
+[[test]]
+fn test_a_borrowed_fd_held_across_awaits_through_block_on()
+    var path: String = scratch("bfs_borrowed")
+    let wrote: Result<i64, Errno> = await async_write_file(path.as_view(), span_from_strview("hello"))
+    assert wrote.unwrap_or(-1) == 5
+    var rt: Runtime = Runtime.new().ok().unwrap()
+    var f: Fd = fd_open(path.as_view(), O_RDONLY, 0).ok().unwrap()
+    var buf: [16]u8
+    var p = read_in_two(@f, span_from_ptr<u8>(@buf[0], 16))
+    rt.block_on(@&p)
+    let got: Result<i64, Errno> = await p
+    rt.destroy()
+    f.close()
+    unlink(path.as_view())
+    assert got.unwrap_or(-1) == 5
+    assert buf_eq(span_from_ptr<u8>(@buf[0], 5), span_from_strview("hello"))

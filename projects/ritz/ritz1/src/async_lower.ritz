@@ -154,6 +154,12 @@ struct AlLocal
     unsupported: i32    # a type the future can't hold yet (array, reference, fn)
     span: SrcSpan
     next: *AlLocal
+    # A reference param's referent, for an `@T` / `@&T` / `name:& T` (AGAST
+    # #5023): TypeKind.Struct or a primitive; TypeKind.Void for any other local.
+    ref_inner: TypeKind
+    # 1 for a `name:& T` param: its field holds the caller's place, an `@&T`,
+    # so `name` reads and writes `*self.name`.
+    lent: bool
 
 # An await (or a short-circuit `&&` / `||`) a state drove, and the field its
 # value is stored in.
@@ -281,6 +287,8 @@ fn al_set_scalar(l: *AlLocal, ty: TypeKind)
     l.inner_pointee = (TypeKind.Void as i32)
     l.inner_ref = INNER_REF_NONE
     l.unsupported = 0
+    l.ref_inner = TypeKind.Void
+    l.lent = false
 
 fn al_set_struct(l: *AlLocal, name_sv: StrView)
     al_set_scalar(l, TypeKind.Struct)
@@ -346,8 +354,32 @@ fn al_local_of_param(a: *AlFn, p: *Param)
     l.inner_pointee = p.param_inner_pointee_type
     l.inner_ref = p.param_inner_ref
     l.unsupported = al_type_unsupported(p.param_type, p.param_pointee_type)
-    if p.fn_sig != null or p.is_borrow == 1
+    l.ref_inner = TypeKind.Void
+    l.lent = false
+    if p.param_type == TypeKind.Ref or p.param_type == TypeKind.MutRef
+        # A borrow the future holds (AGAST #5023): a reference field, as a
+        # struct's `r: @T` is, to the caller's struct or scalar.  The
+        # caller's value outlives the future (it is lent for the call).
+        l.ref_inner = al_param_referent(p)
+        l.lent = p.is_borrow == 1
+        l.unsupported = (l.ref_inner == TypeKind.Void) as i32
+    if p.fn_sig != null
         l.unsupported = 1
+
+# What reference param `p` refers to, if a future field can hold it: a struct
+# (named by p.param_type_name) or a primitive scalar.  TypeKind.Void for
+# anything else (an array, a pointer, a fn), which stays refused.
+fn al_param_referent(p: *Param) -> TypeKind
+    if p.param_ty == null
+        return TypeKind.Void
+    let rt: TypeKind = p.param_ty.ref_inner
+    if rt == TypeKind.Struct
+        if p.param_type_name.len == 0
+            return TypeKind.Void
+        return rt
+    if al_prim_name(rt).len == 0
+        return TypeKind.Void
+    rt
 
 # A scalar kind's literal-free type, as ritz0's _infer_type answers it; 0 if
 # it can't tell.  Fills `l` on success.
@@ -862,6 +894,19 @@ fn al_rw_arms(a: *AlFn, arm: *MatchArm)
             cur.body = al_rw_expr(a, cur.body)
         cur = cur.next
 
+# Where field `name` is read and written: `self.name`, or `*self.name` for a
+# `name:& T` param, whose field holds the caller's place (AGAST #5023).
+fn al_field_place(a: *AlFn, name_sv: StrView, span: SrcSpan) -> *Expr
+    let m: *Expr = al_self_field(name_sv, span)
+    let l: *AlLocal = al_local_find(a, name_sv)
+    if l != null and l.lent
+        return al_unary(OpKind.Deref, m)
+    m
+
+fn al_is_lent(a: *AlFn, name_sv: StrView) -> bool
+    let l: *AlLocal = al_local_find(a, name_sv)
+    l != null and l.lent
+
 # `e` rewritten; a replacement takes over e's place in its list.
 fn al_rw_expr(a: *AlFn, e: *Expr) -> *Expr
     if e == null
@@ -876,7 +921,7 @@ fn al_rw_expr(a: *AlFn, e: *Expr) -> *Expr
             m.next = e.next
             return m
         if al_is_field(a, e.ident) == 1
-            let m: *Expr = al_self_field(e.ident, e.span)
+            let m: *Expr = al_field_place(a, e.ident, e.span)
             m.next = e.next
             return m
         return e
@@ -965,6 +1010,10 @@ fn al_rw_target(a: *AlFn, s: *Stmt, hoist: i32)
         StmtKind.Assign =>
             if s.assign_target.ptr == null
                 s.if_cond = al_rw_part(a, s.if_cond, hoist)
+            else if al_is_lent(a, s.assign_target)
+                # `*self.name = v`: the caller's place (AGAST #5023).
+                s.if_cond = al_field_place(a, s.assign_target, s.span)
+                s.assign_target = strview_empty()
             else if al_is_field(a, s.assign_target) == 1
                 s.kind = StmtKind.MemberAssign
                 s.if_cond = al_ident("self", s.span)
@@ -984,6 +1033,8 @@ fn al_rw_target(a: *AlFn, s: *Stmt, hoist: i32)
             if k == StmtKind.LocalFieldIndexAssign
                 s.while_cond = al_rw_part(a, s.while_cond, hoist)
             if al_is_field(a, s.var_name) == 1
+                # `name.f = v`: through the struct's field, or for a `name:& T`
+                # param through the `@&T` it holds, as an `@&T` param's is.
                 s.if_cond = al_self_field(s.var_name, s.span)
                 if k == StmtKind.LocalFieldAssign
                     s.kind = StmtKind.MemberAssign
@@ -2674,6 +2725,21 @@ fn al_field_of(l: *AlLocal) -> *StructField
     f.ptr_pointee = TypeKind.Void
     f.inner_pointee_type = l.inner_pointee
     f.field_inner_ref = l.inner_ref
+    if l.ty == TypeKind.Ref or l.ty == TypeKind.MutRef
+        # As field_new makes a struct's `r: @T` / `r: @&T` (AGAST #5023), which
+        # lower_ref_fields leaves a `*T`: a struct referent is named, a
+        # primitive one recorded in array_elem_type.  A `name:& T` param is
+        # an `@&T` here.
+        f.field_type = l.ty
+        f.field_mut_ref = (l.ty == TypeKind.MutRef) as i32
+        f.field_shared_ref = (l.ty == TypeKind.Ref) as i32
+        f.field_ref_ptr_pointee = TypeKind.Void
+        f.array_elem_type = TypeKind.Void
+        if l.ref_inner == TypeKind.Struct
+            f.field_type_name = l.type_name
+        else
+            f.array_elem_type = l.ref_inner
+        return f
     # As field_new: a struct, or a pointer to one, is named; a primitive
     # pointee is recorded in array_elem_type (#1304), which `p + i` strides by.
     match l.ty
@@ -2775,6 +2841,9 @@ fn al_constructor(a: *AlFn, name_sv: StrView, fut_sv: StrView, poll_sv: StrView)
         let fi: *FieldInit = al_new<FieldInit>()
         fi.name = p.name
         fi.value = al_ident(p.name, span)
+        if p.is_borrow == 1
+            # The caller's place, not a copy of its value (AGAST #5023).
+            fi.value = al_unary(OpKind.AddrMut, fi.value)
         last.next = fi
         last = fi
         p = p.next

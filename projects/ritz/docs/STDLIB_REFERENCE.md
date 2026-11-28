@@ -2599,8 +2599,8 @@ syscall, so nothing overlaps. For I/O that suspends, use
 |----------|-----------|-------------|
 | `async_open` | `async fn(path: StrView, flags: i32) -> Result<Fd, Errno>` | Open file: `Ok(its Fd)`, owned by the caller |
 | `async_open3` | `async fn(path: StrView, flags: i32, mode: i32) -> Result<Fd, Errno>` | Open with mode |
-| `async_read` | `async fn(f: Fd, buf: Span<u8>) -> Result<i64, Errno>` | Read into `buf` from the borrowed `f`: `Ok(bytes)`, 0 at EOF |
-| `async_write` | `async fn(f: Fd, buf: Span<u8>) -> Result<i64, Errno>` | Write `buf` to the borrowed `f`: `Ok(bytes)` |
+| `async_read` | `async fn(f: @Fd, buf: Span<u8>) -> Result<i64, Errno>` | Read into `buf` from the borrowed `f`: `Ok(bytes)`, 0 at EOF |
+| `async_write` | `async fn(f: @Fd, buf: Span<u8>) -> Result<i64, Errno>` | Write `buf` to the borrowed `f`: `Ok(bytes)` |
 | `async_close` | `async fn(f:= Fd) -> Result<(), Errno>` | Close; takes the `Fd`, so it can't be used again |
 | `async_read_file` | `async fn(path: StrView, buf: Span<u8>) -> Result<i64, Errno>` | Read the file into `buf`: `Ok(bytes)` |
 | `async_write_file` | `async fn(path: StrView, buf: Span<u8>) -> Result<i64, Errno>` | Create/truncate (0644) and write all of `buf` |

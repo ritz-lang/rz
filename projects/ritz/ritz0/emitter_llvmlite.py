@@ -10882,7 +10882,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             fn_name = inner_expr.func.name
             if fn_name in self.async_functions:
                 # Async function call outside async context - generate poll loop
-                return self._emit_await_poll_loop(fn_name, inner_expr.args)
+                return self._emit_await_poll_loop(fn_name, inner_expr)
 
         # A held future (`var p = f(args)`, LARB R79): poll it in place until
         # it answers true (at once, if it has finished), then read its result.
@@ -10894,7 +10894,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         # can await: it may be Pending, and nothing here can suspend.
         raise EmitError(poll_source_outside_async(), await_expr.span)
 
-    def _emit_await_poll_loop(self, fn_name: str, args: list) -> ir.Value:
+    def _emit_await_poll_loop(self, fn_name: str, call: rast.Call) -> ir.Value:
         """Generate a poll loop for awaiting an async function outside async context.
 
         Equivalent to (LARB R78: the poll answers bool, the value is the
@@ -10922,14 +10922,10 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             raise InternalError(f"Unknown async function: {fn_name}")
         constructor_fn, constructor_def = self.functions[fn_name]
 
-        # Emit arguments with type conversion (int literals default to i64)
-        emit_args = []
-        for i, arg in enumerate(args):
-            self._literal_into_slot(constructor_def.params[i].type, arg)
-            val = self._emit_expr(arg)
-            expected_type = self._fn_param_types(constructor_fn)[i]
-            val = self._convert_type(val, expected_type)
-            emit_args.append(val)
+        # The arguments as a direct call of the constructor passes them: a
+        # `name:& T` param lends its place (AGAST #5023), where converting
+        # the value made an `inttoptr` of it.
+        emit_args = self._emit_user_call_args(call, fn_name, constructor_fn, constructor_def)
 
         # Create the future: var future = fn_name(args)
         future_alloca = self.builder._entry_alloca(future_llvm_type, "future")  # AGAST #3661

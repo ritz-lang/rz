@@ -877,6 +877,20 @@ def _pattern_names(pat) -> Set[str]:
     return names
 
 
+def _is_mut_borrow(p: rast.Param) -> bool:
+    """`p` is spelled `name:& T`: `name` is the caller's place (§13.4)."""
+    return p.borrow == rast.Borrow.MUTABLE
+
+
+def _param_field_type(p: rast.Param) -> rast.Type:
+    """The future field param `p` lives in.  A `name:& T` param keeps the
+    caller's place, an `@&T`, across every await (AGAST #5023): a `T` field
+    held a copy, so a write through `name` never reached the caller."""
+    if _is_mut_borrow(p):
+        return rast.RefType(span=p.type.span, inner=p.type, mutable=True)
+    return p.type
+
+
 class SimpleBodyTransformer:
     """Rewrites async fn code to run inside its poll fn.
 
@@ -890,9 +904,12 @@ class SimpleBodyTransformer:
     """
 
     def __init__(self, fields: Set[str], local_fields: Set[str], abi: PollAbi, unit: bool,
-                 await_results: Optional[Dict[int, str]] = None):
+                 await_results: Optional[Dict[int, str]] = None, borrows: Optional[Set[str]] = None):
         self.fields = set(fields)
         self.local_fields = local_fields
+        # The `name:& T` params (AGAST #5023): each field holds the caller's
+        # place as an `@&T`, so the name reads and writes `*(*self).name`.
+        self.borrows = borrows if borrows is not None else set()
         self.abi = abi
         self.unit = unit
         self.await_results = await_results if await_results is not None else {}
@@ -933,7 +950,10 @@ class SimpleBodyTransformer:
             if node.name in self.renames:
                 return self.self_field(self.renames[node.name], node.span)
             if node.name in self.fields:
-                return self.self_field(node.name, node.span)
+                field = self.self_field(node.name, node.span)
+                if node.name in self.borrows:
+                    return rast.UnaryOp(span=node.span, op='*', operand=field)
+                return field
             return node
         if isinstance(node, rast.Await):
             return self.rewrite(node.expr)
@@ -1653,7 +1673,8 @@ class TrueAsyncGenerator:
         local_fields = ({n for n in self.analysis.cross_await_locals if n not in param_names}
                         if self.analysis.await_points else set())
         rewriter = SimpleBodyTransformer(set(param_names) | local_fields, local_fields, self.abi,
-                                         unit=self.fn_def.ret_type is None)
+                                         unit=self.fn_def.ret_type is None,
+                                         borrows={p.name for p in self.fn_def.params if _is_mut_borrow(p)})
 
         extra: List[Tuple[str, rast.Type]] = []
         if not self.analysis.await_points:
@@ -1670,7 +1691,7 @@ class TrueAsyncGenerator:
         if self.fn_def.ret_type is not None:
             # Where the poll leaves its value (LARB R78).
             fields_.append((PollAbi.RESULT, self.fn_def.ret_type))
-        fields_ += [(p.name, p.type) for p in self.fn_def.params]
+        fields_ += [(p.name, _param_field_type(p)) for p in self.fn_def.params]
         for name in sorted(local_fields):
             ty = self.analysis.all_locals.get(name)
             if ty is not None:
@@ -1752,7 +1773,11 @@ class TrueAsyncGenerator:
                                      value=self._make_ident(poll_fn_name(self.fn_def.name))))
         stmts.append(rast.AssignStmt(span=span, target=fut_field('__state'), value=rast.IntLit(span=span, value=0)))
         for param in self.fn_def.params:
-            stmts.append(rast.AssignStmt(span=span, target=fut_field(param.name), value=self._make_ident(param.name)))
+            value: rast.Expr = self._make_ident(param.name)
+            if _is_mut_borrow(param):
+                # The caller's place, not a copy of its value (AGAST #5023).
+                value = rast.UnaryOp(span=span, op='@&', operand=value)
+            stmts.append(rast.AssignStmt(span=span, target=fut_field(param.name), value=value))
 
         # The constructor stands for the async fn itself, so it carries its
         # declaration span: a privacy refusal's note points there (#3925).

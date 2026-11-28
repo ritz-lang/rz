@@ -118,8 +118,8 @@ def test_net_only_shim_is_private(name):
 BLOCKING_FS_SIGNATURES = [
     "pub async fn async_open(path: StrView, flags: i32) -> Result<Fd, Errno>",
     "pub async fn async_open3(path: StrView, flags: i32, mode: i32) -> Result<Fd, Errno>",
-    "pub async fn async_read(f: Fd, buf: Span<u8>) -> Result<i64, Errno>",
-    "pub async fn async_write(f: Fd, buf: Span<u8>) -> Result<i64, Errno>",
+    "pub async fn async_read(f: @Fd, buf: Span<u8>) -> Result<i64, Errno>",
+    "pub async fn async_write(f: @Fd, buf: Span<u8>) -> Result<i64, Errno>",
     "pub async fn async_close(f:= Fd) -> Result<(), Errno>",
     "pub async fn async_read_file(path: StrView, buf: Span<u8>) -> Result<i64, Errno>",
     "pub async fn async_write_file(path: StrView, buf: Span<u8>) -> Result<i64, Errno>",
