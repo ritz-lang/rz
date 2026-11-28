@@ -206,7 +206,9 @@ import fast_link  # noqa: E402
 import ritz0_inproc  # noqa: E402
 import refusal_capture  # noqa: E402
 
-pytest_plugins = ["spawn_guard", "cost_meter", "only_files", "read_guard"]
+# warnings_gate (AGAST #5011): pytest's collection warnings are errors.
+pytest_plugins = ["spawn_guard", "cost_meter", "only_files", "read_guard",
+                  "warnings_gate"]
 
 RITZ_ROOT = Path(__file__).resolve().parent.parent
 RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"

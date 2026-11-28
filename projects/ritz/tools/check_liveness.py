@@ -45,6 +45,7 @@ ENTRY_POINTS = {
     "test_runner.py": "build.py loads it with importlib; not a test despite the name",
     "conftest.py": "pytest loads it",
     "harness/spawn_guard.py": "pytest plugin; conftest.py names it in pytest_plugins",
+    "harness/warnings_gate.py": "pytest plugin; conftest.py names it in pytest_plugins (#5011)",
     "cost_meter.py": "pytest plugin; conftest.py names it in pytest_plugins",
     "only_files.py": "pytest plugin; conftest.py names it in pytest_plugins",
     "read_guard.py": "pytest plugin; conftest.py names it in pytest_plugins",

@@ -499,7 +499,6 @@ def compile_dependencies(
     Returns:
         (ll_files, error_message)
     """
-    import json
     ritz0_dir = Path(__file__).parent
     ritz0_py = ritz0_dir / "ritz0.py"
     ll_files = []
@@ -987,12 +986,16 @@ def run_test_binary(exe_path: str, cwd: Optional[str] = None) -> FileResult:
     return FileResult(passed, failed, failures, binary_ms=binary_ms, slow=slow)
 
 
-class TestBuildError(Exception):
+class BuildFailedError(Exception):
     """A test file's binary could not be built, so none of its tests ran.
 
     Not a test failure (AGAST #3795): charging the compile error to each
     [[test]] fn printed "0 passed, 7 failed" for a file that did not parse,
     and build.py read that as assertion failures (the #1345 misreport).
+
+    Named `TestBuildError` until AGAST #5011: this module matches pytest's
+    `test_*.py`, so pytest tried to collect the class as tests and warned on
+    every run (harness/warnings_gate.py now makes that an error).
     """
 
 
@@ -1018,7 +1021,7 @@ def run_test_file(source_path: str, verbose: bool = False,
     """Build `source_path`'s test binary with `compiler` and run it.
 
     Returns (passed, failed, failure_messages), with `binary_ms` and `slow`
-    when the binary reported them (`FileResult`). Raises TestBuildError, with
+    when the binary reported them (`FileResult`). Raises BuildFailedError, with
     the build error, if the binary cannot be built.
     """
     tests = find_test_functions(source_path)
@@ -1032,7 +1035,7 @@ def run_test_file(source_path: str, verbose: bool = False,
             print(f"  Building test binary for {len(tests)} tests...", flush=True)
         exe_path, error = build_test_binary(source_path, tmpdir, compiler)
         if error:
-            raise TestBuildError(error)
+            raise BuildFailedError(error)
         result = run_test_binary(exe_path)
         if verbose:
             for f in result[2]:
@@ -1093,7 +1096,7 @@ def run_files(files: List[str], verbose: bool = False, compiler: str = "ritz0") 
             total_passed += passed
             total_failed += failed
             all_failures.extend(failures)
-        except TestBuildError as e:
+        except BuildFailedError as e:
             _print_error(file_path, str(e))
             errored += 1
             all_failures.append(f"{file_path}: did not build: {e}")

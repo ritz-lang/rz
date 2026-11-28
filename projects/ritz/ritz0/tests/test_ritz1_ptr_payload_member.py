@@ -196,7 +196,7 @@ def _cases():
             yield pytest.param(row, compiler, marks=marks, id=f"{row}-{compiler}")
 
 
-@pytest.mark.parametrize("row,compiler", _cases())
+@pytest.mark.parametrize("row,compiler", list(_cases()))
 def test_pointer_payload_member(tmp_path, compiler, row):
     rest, want = ROWS[row]
     assert _run(compiler, tmp_path, row, _program(rest)) == want

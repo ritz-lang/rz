@@ -207,6 +207,6 @@ def _cases():
             yield pytest.param(name, compiler, marks=marks, id=f"{name}-{compiler}")
 
 
-@pytest.mark.parametrize("name,compiler", _cases())
+@pytest.mark.parametrize("name,compiler", list(_cases()))
 def test_a_match_with_a_return_arm_yields_the_value_arm(tmp_path, name, compiler):
     assert _run(compiler, tmp_path, PROGRAMS[name]) == 0

@@ -226,7 +226,7 @@ def test_a_harness_that_does_not_compile_is_not_stored(tmp_path, monkeypatch, te
                  "    assert no_such_fn() == 7\n    0\n")
     calls = _spy(monkeypatch, test_runner)
     for _ in range(2):
-        with pytest.raises(test_runner.TestBuildError, match="no_such_fn"):
+        with pytest.raises(test_runner.BuildFailedError, match="no_such_fn"):
             test_runner.run_test_file(str(t))
     assert len(calls["harness"]) == 2, "a failed harness compile was served from the store"
     metas = [json.loads(m.read_text()) for m in private_store.rglob("meta/*/*.json")]

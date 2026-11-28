@@ -20,4 +20,6 @@ for _dir in (str(_RITZ0), str(_RITZ0 / "harness")):
     if _dir not in sys.path:
         sys.path.append(_dir)
 
-pytest_plugins = ["spawn_guard"]
+# warnings_gate (AGAST #5011): pytest's collection warnings are errors here
+# too; tests/test_warnings_gate.py checks this line stays.
+pytest_plugins = ["spawn_guard", "warnings_gate"]
