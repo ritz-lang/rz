@@ -335,6 +335,11 @@ boot() {
     done
     kill "$pid" 2>/dev/null
     wait "$pid" 2>/dev/null
+    # 124: `timeout` killed QEMU at TIMEOUT, which can come before the loop
+    # above has counted to it (each pass sleeps 1 s and greps). That QEMU
+    # exited is then no verdict either (#4876: such boots read as "did not
+    # report" alone).
+    [ $? -eq 124 ] && timed_out=1
 }
 
 # nic_dma_checks SERIAL: the NIC's private DMA domain on the translating

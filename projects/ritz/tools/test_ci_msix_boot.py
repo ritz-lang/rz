@@ -571,6 +571,17 @@ def test_tx_burst_check_fails(tree, burst, want):
 
 
 @pytest.mark.integration
+def test_a_boot_that_times_out_says_so(tree):
+    # #4876: QEMU runs under `timeout BOOT_TIMEOUT`, which can kill it before
+    # the poll loop has counted that many seconds (each pass sleeps 1 s and
+    # greps). The kill is still a timeout, not a boot that stopped: the
+    # verdict says so instead of only "did not report".
+    r = _run(tree, NVME_TABLE + MODERN_OK)
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "no verdict within 3s (BOOT_TIMEOUT)" in r.stdout, r.stdout
+
+
+@pytest.mark.integration
 def test_zero_interrupts_fails(tree):
     """The NIC in MSI-X mode but nothing delivered: the mutation that drops
     msix_dispatch from irq_handler, or leaves the table entries masked."""

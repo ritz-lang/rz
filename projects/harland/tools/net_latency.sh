@@ -48,8 +48,20 @@
 # the same hub with no guest in the path, first on the pc boot: subtract it
 # from an owner's numbers for the guest's share, and rerun on a loaded host.
 #
-# Env: NIC (virtio or e1000e, above), COUNT (200), WARMUP (20), INTERVAL_MS
-# (10), ACCEL (kvm if /dev/kvm is usable, else tcg), BOOT_TIMEOUT (300 s per
+# Burst mode (AGAST #4876): BURST=B boots the ring boot alone and sends
+# netd's window its echoes B at a time, back-to-back (net_latency_wire.py
+# --burst), so netd's drain loop meets many frames per wake-up. COUNT
+# defaults to 1280 (20 groups of 64, inside the 10 s window even when every
+# group waits out its 200 ms reply timeout) and WARMUP to B, INTERVAL_MS
+# (from each group's first send) to 20. The table is the rate (echoes/s, the timed groups' replies
+# over the time they took) and the window's wake-ups (DrvIrqWait parks, the
+# done line's parks=), syscalls and switches per echo, raw: the window's
+# idle backstop (about 10 parks and 100 syscalls in 10 s) is in them.
+#
+#   BURST=64 bash projects/harland/tools/net_latency.sh
+#
+# Env: NIC (virtio or e1000e, above), BURST (unset: one echo at a time),
+# COUNT (200), WARMUP (20), INTERVAL_MS (10), ACCEL (kvm if /dev/kvm is usable, else tcg), BOOT_TIMEOUT (300 s per
 # boot), KEEP_WORK=DIR (keep the serial logs there).
 # Exit: 0 = every owner measured; 1 = a boot or a window failed; 3 = a
 # required tool is missing.
@@ -61,9 +73,17 @@ HARLAND_DIR="$(dirname "$SCRIPT_DIR")"
 PROJECTS_DIR="$(dirname "$HARLAND_DIR")"
 ROOT_DIR="$(dirname "$PROJECTS_DIR")"
 TIMEOUT="${BOOT_TIMEOUT:-300}"
-COUNT="${COUNT:-200}"
-WARMUP="${WARMUP:-20}"
-INTERVAL_MS="${INTERVAL_MS:-10}"
+BURST="${BURST:-}"
+if [ -n "$BURST" ]; then
+    case "$BURST" in ''|*[!0-9]*|0) echo "FAIL: BURST=$BURST: want a positive count"; exit 1 ;; esac
+    COUNT="${COUNT:-1280}"
+    WARMUP="${WARMUP:-$BURST}"
+    INTERVAL_MS="${INTERVAL_MS:-20}"
+else
+    COUNT="${COUNT:-200}"
+    WARMUP="${WARMUP:-20}"
+    INTERVAL_MS="${INTERVAL_MS:-10}"
+fi
 GUEST_MAC="52:54:00:12:34:56"
 SLIRP_MAC="52:55:0a:00:02:02"   # slirp's gateway, 10.0.2.2
 WIRE="$SCRIPT_DIR/net_latency_wire.py"
@@ -165,6 +185,7 @@ measure() {
         target=()
         [ "$owner" = wire-floor ] && target=(--target 10.0.2.2 --guest-mac "$SLIRP_MAC")
         [ "$owner" = netd-udp ] && target=(--udp 7)
+        [ -n "$BURST" ] && target+=(--burst "$BURST")
         out=$(python3 -I "$WIRE" --serial "$serial" --owner "$owner" \
             --listen "$WIRE_PORT" --qemu "$QEMU_PORT" --guest-mac "$GUEST_MAC" \
             --count "$COUNT" --warmup "$WARMUP" --interval-ms "$INTERVAL_MS" \
@@ -193,9 +214,14 @@ measure() {
     if [ -s "$WORK/qemu-$name.err" ]; then cat "$WORK/qemu-$name.err"; fi
 }
 
-echo "=== net latency: nic=$NIC accel=$ACCEL count=$COUNT warmup=$WARMUP interval=${INTERVAL_MS}ms ($(date -u +%Y-%m-%dT%H:%MZ), $(uname -n))"
+echo "=== net latency: nic=$NIC accel=$ACCEL count=$COUNT warmup=$WARMUP interval=${INTERVAL_MS}ms burst=${BURST:-1} ($(date -u +%Y-%m-%dT%H:%MZ), $(uname -n))"
 [ "$ACCEL" = kvm ] || echo "NOTE: TCG, not KVM: the numbers are the emulator's as much as the guest's"
-if [ "$NIC" = e1000e ]; then
+if [ -n "$BURST" ]; then
+    # netd's window alone: the drain loop is netd's.
+    echo "--- vtd: netd, $BURST echoes at a time"
+    : > "$WORK/pc.log"
+    measure vtd netd
+elif [ "$NIC" = e1000e ]; then
     # No in-kernel e1000e: the untranslated boot has no network owner.
     echo "--- pc: the wire floor (no in-kernel e1000e driver)"
     measure pc wire-floor
@@ -203,8 +229,10 @@ else
     echo "--- pc: the wire floor, then in-kernel"
     measure pc wire-floor in-kernel
 fi
-echo "--- vtd: kernel-ring, then netd, then netd-udp"
-measure vtd kernel-ring netd netd-udp
+if [ -z "$BURST" ]; then
+    echo "--- vtd: kernel-ring, then netd, then netd-udp"
+    measure vtd kernel-ring netd netd-udp
+fi
 
 # The table: RTTs from the wire, switch counts from the serial logs.
 python3 -I - "$RESULTS" "$WORK/pc.log" "$WORK/vtd.log" "$WIRE" <<'EOF'
@@ -216,17 +244,31 @@ for log in sys.argv[2:4]:
     with open(log, "rb") as f:
         counts.update(wire.done_counts(f.read()))
 print()
-print("| owner | received/sent | min us | median us | p99 us | >10 ms | switches/rt | cr3/rt | syscalls/rt |")
-print("|---|---|---|---|---|---|---|---|---|")
+if any("burst" in json.loads(l) for l in open(sys.argv[1])):
+    print("| owner | burst | received/sent | echoes/s | group median us | wake-ups/echo | syscalls/echo | switches/echo |")
+    print("|---|---|---|---|---|---|---|---|")
+    for line in open(sys.argv[1]):
+        r = json.loads(line)
+        c = counts.get(r["owner"], {})
+        if "error" in r:
+            print(f"| {r['owner']} | | {r['error']} | | | | | |")
+            continue
+        echoes = r["sent"] + r["warmup"]
+        per = lambda k: f"{c[k] / echoes:.2f}" if k in c and echoes else "-"
+        print(f"| {r['owner']} | {r['burst']} | {r['received']}/{r['sent']} | {r['echoes_per_s']:.0f}"
+              f" | {r.get('group_median_us', 0):.0f} | {per('parks')} | {per('syscalls')} | {per('switches')} |")
+    sys.exit(0)
+print("| owner | received/sent | min us | median us | p99 us | >10 ms | switches/rt | cr3/rt | syscalls/rt | parks/rt |")
+print("|---|---|---|---|---|---|---|---|---|---|")
 for line in open(sys.argv[1]):
     r = json.loads(line)
     c = counts.get(r["owner"], {})
     if "error" in r:
-        print(f"| {r['owner']} | {r['error']} | | | | | | | |")
+        print(f"| {r['owner']} | {r['error']} | | | | | | | | |")
         continue
     echoes = r["sent"] + r["warmup"]
     per = lambda k: f"{c[k] / echoes:.2f}" if k in c and echoes else "-"
     print(f"| {r['owner']} | {r['received']}/{r['sent']} | {r.get('min_us', 0):.0f} | {r.get('median_us', 0):.0f}"
-          f" | {r.get('p99_us', 0):.0f} | {r.get('over_10ms', '-')} | {per('switches')} | {per('cr3')} | {per('syscalls')} |")
+          f" | {r.get('p99_us', 0):.0f} | {r.get('over_10ms', '-')} | {per('switches')} | {per('cr3')} | {per('syscalls')} | {per('parks')} |")
 EOF
 exit "$rc"

@@ -35,15 +35,20 @@
 #      Then send the TX slots the kernel published, pass the RX slots it did
 #      not consume to the stack, CapRevoke the frame object, and start
 #      DHCP if the link is up. "[netd] configured <address>" for each lease.
-#   6. Loop: one service pass (system/src/netsvc.ritz: RX by rx_poll, TX in
-#      place, one tx_kick, irq_arm), DATA/SPACE to each app exchange,
-#      CapRevoke of each exchange the pass closed, NetPublish when the
-#      address record or the link changed, then one DrvIrqWait over the IRQ
-#      (an RX frame, a TX completion, a config change), every live app
-#      exchange (at most five) and the inbox, with the deadline at the
-#      nearest protocol timer (the kernel caps it at DEVICE_WAIT_MS).
+#   6. Loop: one service pass (system/src/netsvc.ritz's drain loop, AGAST
+#      #4876: the interrupt masked, RX drained with a flush point every
+#      RX_BUDGET frames, one tx_kick, the interrupt re-armed and RX checked
+#      once more), CapRevoke of each exchange the pass closed, NetPublish
+#      when the address record or the link changed, then one DrvNotifyWait:
+#      the pass's DATA/SPACE to each app exchange, and the wait over the IRQ
+#      (an RX frame, a TX completion while a send waits for a buffer, a
+#      config change), every live app exchange (at most five) and the
+#      inbox, with the deadline at the nearest protocol timer (the kernel
+#      caps it at DEVICE_WAIT_MS). A pass that stopped at its last flush
+#      point leaves the deadline 0 and yields after the wait.
 #
-# DrvIrqWait is netd's one place to park (#4746's lint). An ATTACH record
+# DrvNotifyWait (DrvIrqWait with the notifies posted first, one syscall) is
+# netd's one place to park (#4746's lint). An ATTACH record
 # after the address page is an app's exchange (AGAST #4748): ShmMapped and
 # attached, or dropped with CapRevoke. PEER_CLOSE on an exchange detaches
 # it. netd's exit or fault quiesces the NIC first (kernel driver_quiesce)
@@ -55,16 +60,16 @@
 
 import ritzlib.strview { StrView }
 import ritzlib.errno { Errno, errno_from_raw }
-import ritzlib.sys { syscall0, syscall1, syscall2, syscall3 }
+import ritzlib.sys { syscall0, syscall1, syscall2, syscall3, syscall4 }
 import driver_abi.boot { DriverBoot, DriverWindow, ServiceBoot, DRV_RING_BASE, SERVICE_BOOT_MAGIC, SERVICE_BOOT_TSC_MIN_HZ, driver_boot_at, service_boot_at }
 import driver_abi.dma { DmaAlloc }
 import driver_abi.link { NetInfo, link_publish }
-import driver_abi.wait { WaitRequest, WaitSource, WaitEvent, EVENT_DATA, EVENT_SPACE, EVENT_PEER_CLOSE, EVENT_DRIVER_GONE, EVENT_ATTACH, WAIT_OUT_CAP, DEVICE_WAIT_MS }
+import driver_abi.wait { WaitRequest, WaitSource, WaitEvent, EVENT_DATA, EVENT_SPACE, EVENT_PEER_CLOSE, EVENT_DRIVER_GONE, EVENT_ATTACH, WAIT_OUT_CAP, WAIT_NOTIFY_CAP, DEVICE_WAIT_MS }
 import nic.nic { Nic, DmaRun }
 import nic.virtio { VirtioNic, VirtioRegs, VirtioDma, VirtioMsix, VirtioUp, BootWindows, VirtioUpError, RX_BUFFERS, TX_BUFFERS, COMMON_LEN, NOTIFY_LEN, NET_CFG_LEN, ring_run_bytes, virtio_pool_bytes }
 import nic.e1000e { E1000eNic, MmioRegs, Regs, E1000eDma, UpError, E1000E_RING_USABLE, ring_bytes, pool_bytes, E1000ePart, e1000e_msix, up_error_name }
 import system.nicboot { NicChoice, BootRefused, nic_choice }
-import system.netsvc { NetSvc }
+import system.netsvc { NetSvc, AppNotify }
 import system.seat { FrameSeat, SeatPass, SeatDrain, seat_pump, seat_hand_over }
 
 # ============================================================================
@@ -73,12 +78,12 @@ import system.seat { FrameSeat, SeatPass, SeatDrain, seat_pump, seat_hand_over }
 
 const NR_YIELD: i64 = 24
 const NR_CAP_REVOKE: i64 = 41
-const NR_DRV_IRQ_WAIT: i64 = 220
 const NR_DRV_MMIO_MAP: i64 = 221
 const NR_DRV_DMA_ALLOC: i64 = 222
 const NR_NET_PUBLISH: i64 = 226
 const NR_SHM_MAP: i64 = 227
 const NR_SHM_NOTIFY: i64 = 230
+const NR_DRV_NOTIFY_WAIT: i64 = 231
 
 # A syscall's return: its non-negative value, or the errno.
 fn sys_result(r: i64) -> Result<u64, Errno>
@@ -92,8 +97,12 @@ enum Woke
     Deadline                         # 1: nothing matched before the deadline
     Events(u32)                      # 2: this many events, without the IRQ
 
-fn drv_irq_wait(irq: u64, req: *WaitRequest) -> Result<Woke, Errno>
-    let r: u64 = sys_result(syscall2(NR_DRV_IRQ_WAIT, irq as i64, req as i64))?
+# DrvNotifyWait: post each of `notes` (a ShmNotify of its bits on its
+# handle), then DrvIrqWait on `irq` with `req`, in one syscall (AGAST
+# #4876). An errno before the wait posts nothing; Again comes after the
+# posts.
+fn drv_notify_wait(irq: u64, req: *WaitRequest, notes: [WaitEvent]) -> Result<Woke, Errno>
+    let r: u64 = sys_result(syscall4(NR_DRV_NOTIFY_WAIT, irq as i64, req as i64, notes.ptr as i64, notes.len))?
     if r == 0
         return Ok(Woke.Irq(req.out_count))
     if r == 1
@@ -179,6 +188,7 @@ var g_addr: u64 = 0
 var g_addr_va: u64 = 0
 var g_sources: [8]WaitSource         # WAIT_SOURCE_CAP: the frame object, or APP_ATTACH_CAP exchanges
 var g_events: [8]WaitEvent
+var g_notes: [8]WaitEvent            # WAIT_NOTIFY_CAP: the notifies the next wait posts
 # App exchanges that arrived in the wait that brought the address page.
 var g_early: [8]u64
 var g_early_count: i64 = 0
@@ -380,10 +390,13 @@ fn link_changed<N: Nic>(svc: @&NetSvc<N>) -> Option<NetInfo>
             print("[netd] NetPublish refused the link change\n")
             None
 
-# One DrvIrqWait over the IRQ, the `count` sources in g_sources and the
-# inbox, at most `deadline` ms. The events copied, or Again (the caller
-# yields), or another errno (netd exits).
-fn wait_once(count: i64, deadline: u64) -> Result<[WaitEvent], Errno>
+# One DrvNotifyWait: post `notes`, then wait over the IRQ, the `count`
+# sources in g_sources and the inbox, at most `deadline` ms. The events
+# copied, or Again (the notifies went; the caller yields), or another
+# errno (netd exits). A list the kernel refuses (a handle it already
+# dropped: Perm) is posted one ShmNotify at a time, as before #4876, and the
+# wait made with none, so one stale handle cannot take netd down.
+fn wait_once(count: i64, deadline: u64, notes: [WaitEvent]) -> Result<[WaitEvent], Errno>
     var req: WaitRequest
     req.sources = @g_sources[0]
     req.source_count = count as u32
@@ -393,7 +406,18 @@ fn wait_once(count: i64, deadline: u64) -> Result<[WaitEvent], Errno>
     req.out_count = 0
     req._pad = 0
     let events: [WaitEvent] = @g_events
-    match drv_irq_wait(g_boot.irq, @req)?
+    let woke: Woke = match drv_notify_wait(g_boot.irq, @req, notes)
+        Ok(w) => w
+        Err(e) =>
+            let retry: bool = match e
+                Errno.Again => false
+                _ => notes.len > 0
+            if not retry
+                return Err(e)
+            for i in 0..notes.len
+                shm_notify(notes[i].handle, notes[i].bits)
+            drv_notify_wait(g_boot.irq, @req, notes[0..0])?
+    match woke
         Woke.Irq(n) => Ok(events[0..n as i64])
         Woke.Deadline => Ok(events[0..0])
         Woke.Events(n) => Ok(events[0..n as i64])
@@ -431,29 +455,42 @@ fn seat_detach()
         cap_revoke(g_seat.handle)
         g_seat.attached = false
 
-# One pass and, unless the RX ring is full, one wait. Returns when the
-# address page has come.
+# The notifies one seat pass owes the kernel seat: DATA for frames it
+# published, SPACE for TX slots it consumed, as one list entry.
+fn seat_notes(pass: SeatPass) -> [WaitEvent]
+    let notes: [WaitEvent] = @g_notes
+    var bits: u32 = 0
+    if pass.published > 0
+        bits = bits | EVENT_DATA
+    if pass.sent + pass.rejected > 0
+        bits = bits | EVENT_SPACE
+    if bits == 0 or not g_seat.attached
+        return notes[0..0]
+    g_notes[0] = WaitEvent { handle: g_seat.handle, bits: bits, _pad: 0 }
+    notes[0..1]
+
+# One pass and, unless the RX ring is full, one wait, which posts the
+# pass's notifies. Returns when the address page has come.
 fn seat_loop<N: Nic + FirstDma>(svc: @&NetSvc<N>) -> Result<(), Errno>
     while g_addr == 0
         let pass: SeatPass = seat_pump<N>(@&g_seat, @&svc.nic)
-        if pass.published > 0
-            shm_notify(g_seat.handle, EVENT_DATA)
-        if pass.sent + pass.rejected > 0
-            shm_notify(g_seat.handle, EVENT_SPACE)
         if pass.closed.is_some()
             print("[netd] frame ring closed: impossible kernel index\n")
             seat_detach()
+        let notes: [WaitEvent] = seat_notes(pass)
         log_first_dma(svc)
         link_changed(svc)
         # A full RX ring: TX was drained in this pass; let the seat run.
         if pass.full and g_seat.attached
+            for i in 0..notes.len
+                shm_notify(notes[i].handle, notes[i].bits)
             yield_cpu()
             continue
         var count: i64 = 0
         if g_seat.attached
             g_sources[0] = WaitSource { handle: g_seat.handle, mask: EVENT_DATA, _pad: 0 }
             count = 1
-        match wait_once(count, DEVICE_WAIT_MS)
+        match wait_once(count, DEVICE_WAIT_MS, notes)
             Ok(events) =>
                 for i in 0..events.len
                     let ev: WaitEvent = events[i]
@@ -536,15 +573,28 @@ fn log_address<N: Nic>(svc: @NetSvc<N>)
     let b3 = now & 0xFF
     print("[netd] configured {b0}.{b1}.{b2}.{b3}\n")
 
+# The pass's app notifies as DrvNotifyWait's list. One per attachment, so
+# at most APP_ATTACH_CAP; past WAIT_NOTIFY_CAP (never, while that is the
+# larger) one is posted at once.
+fn app_notes<N: Nic>(svc: @&NetSvc<N>) -> [WaitEvent]
+    let notes: [WaitEvent] = @g_notes
+    var n: i64 = 0
+    while true
+        let next: AppNotify = match svc.take_notify()
+            Some(x) => x
+            None => break
+        if n < WAIT_NOTIFY_CAP as i64
+            g_notes[n] = WaitEvent { handle: next.handle, bits: next.bits, _pad: 0 }
+            n += 1
+        else
+            shm_notify(next.handle, next.bits)
+    notes[0..n]
+
 fn serve<N: Nic + FirstDma>(svc: @&NetSvc<N>) -> i32
     while true
         let now = now_ms()
         svc.service(now)
         log_first_dma(svc)
-        while true
-            match svc.take_notify()
-                Some(n) => shm_notify(n.handle, n.bits)
-                None => break
         while true
             match svc.take_revoke()
                 Some(h) => cap_revoke(h)
@@ -562,17 +612,21 @@ fn serve<N: Nic + FirstDma>(svc: @&NetSvc<N>) -> i32
             None => pass
         let sources: [WaitSource] = @g_sources
         let apps = svc.app_sources(sources)
-        match wait_once(apps, svc.deadline(now))
+        match wait_once(apps, svc.deadline(now), app_notes(svc))
             Ok(events) =>
                 svc.app_wake(events)
                 for i in 0..events.len
                     if (events[i].bits & EVENT_ATTACH) != 0
                         attach(svc, events[i].handle)
+                # A flood stopped the pass at its last flush point: the
+                # wait only checked (deadline 0); let others run first.
+                if svc.yield_due()
+                    yield_cpu()
             Err(e) =>
                 match e
                     Errno.Again => yield_cpu()
                     _ =>
-                        print("[netd] DrvIrqWait failed: exiting\n")
+                        print("[netd] DrvNotifyWait failed: exiting\n")
                         return 1
 
 # Steps 4-6 on the NIC brought up in `svc`: the kernel seat's driver until

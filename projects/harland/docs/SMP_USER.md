@@ -65,7 +65,7 @@ These are the globals an AP-resident process reaches through its syscalls, IRQs 
 | Process state | the slot's state word | every wake, block and switch | none: an atomic word with fixed transitions (§4) |
 | Current slot, idle context | `proc_cur`, `fs_current`, and the new idle context | every switch | each CPU its own (`percpu.ritz`) |
 | Scheduler | `proc/sched.ritz` counters and `sched_running` | every switch, every tick | each CPU its own |
-| Wait sets | `proc/waitset.ritz irq_objects`, `shm_latches`, `inbox`, `waitset_deadline`, `waitset_console` | DrvIrqWait, ShmWait, ShmNotify, MSI-X dispatch, COM1 IRQ, tick | an IRQ latch: the home of the IRQ's owner, where its MSI-X is aimed. A shm latch's sequence: none (atomic, §4). Its waiter registration: the waiter's home. Deadlines and the console: BSP |
+| Wait sets | `proc/waitset.ritz irq_objects`, `shm_latches`, `inbox`, `waitset_deadline`, `waitset_console` | DrvIrqWait, DrvNotifyWait, ShmWait, ShmNotify, MSI-X dispatch, COM1 IRQ, tick | an IRQ latch: the home of the IRQ's owner, where its MSI-X is aimed. A shm latch's sequence: none (atomic, §4). Its waiter registration: the waiter's home. Deadlines and the console: BSP |
 | SHM | `mm/shm.ritz shm_objects`, `shm_maps`, `shm_cursors` | ShmCreate/Map/Detach, retire, detach timeout (tick) | BSP. An unmap from a space homed elsewhere is a request to that home (§3) |
 | Capabilities | `cap/table.ritz cap_tables[64]` | every handle lookup, grants | a table: the CPU its process is on. A grant into a table on another CPU is a `CAP_INSERT` message to that CPU: the BSP makes the shm latch (its row), posts `CAP_INSERT`, and waits for `CAP_INSERT_DONE` with the handle (`cap_table_insert`, `cap_insert_serve`). Every grant into another process's table runs on the BSP, so an AP inserts only into its own processes' tables. The IRQ grant claims the owner first and releases it on a refused insert, so nothing is removed from a table on another CPU |
 | | `irq_cap_owners` | DrvClaim, IRQ routing | BSP |
@@ -91,6 +91,7 @@ The dispatch table gets a per-syscall flag, `SYS_LOCAL`. On the BSP every syscal
 | Getpid, Yield | its own slot and its CPU's scheduler |
 | ShmWait, ShmNotify | the latch sequence and the state word are atomic (§4). The waiter registration is the waiter's own |
 | DrvIrqWait | its own cap table and its IRQ latch, owned by its home (MSI-X is aimed there, §5) |
+| DrvNotifyWait | ShmNotify's posts (atomic latch bumps and CAS wakes, as ShmNotify), then DrvIrqWait's wait (#4876) |
 | CapInfo, CapCheck, CapDerive | its own cap table |
 | Mmap, Munmap | its own PML4, and frames from its CPU's cache. Only the CPU the process is on loads that PML4 (§3) |
 | DebugPrint | `klog_lock` |

@@ -11,12 +11,18 @@
 #   is not reused before then;
 # - a TX buffer is busy from tx_buffer until the wire takes the frame;
 #   with tx_limit buffers busy tx_buffer is None;
-# - tx_kick and irq_arm are counted.
+# - tx_kick, irq_mask and irq_arm are counted, and the interrupt's state
+#   (masked, and whether TX completions are armed) is kept;
+# - inject_at_arm is a frame that lands while the interrupt is re-armed:
+#   it is received at the next irq_arm, after the device would have checked
+#   for work to interrupt about (the re-arm race netd's drain closes), and
+#   complete_at_arm is the same for TX: every sent frame completes at the
+#   next irq_arm, raising nothing.
 
 import driver_abi.frame_ring { FRAME_MAX }
 import driver_abi.link { NetInfo, ETH_HEADER_LEN }
 import driver_abi.spsc { FrameBytes }
-import nic.nic { Nic, RxFrame, TxFrame }
+import nic.nic { Nic, IrqOn, RxFrame, TxFrame }
 import ritzlib.span
 
 # Frames each way: a frame ring's worth.
@@ -55,6 +61,19 @@ pub struct LoopNic
     refused: u64
     kicks: u64
     arms: u64
+    masks: u64
+    # Frames rx_poll handed out while the interrupt was armed: netd's drain
+    # takes them masked, all but one that landed in a re-arm.
+    rx_unmasked: u64
+    # The interrupt: masked (irq_mask, until irq_arm), and whether the last
+    # arm took TX completions too.
+    masked: bool
+    tx_armed: bool
+    # A frame inject_at_arm holds for the next irq_arm.
+    at_arm: FrameBytes
+    at_arm_len: u32
+    # The wire takes every sent frame at the next irq_arm (one-shot).
+    complete_at_arm: bool
     due: bool
 
 impl LoopNic
@@ -78,7 +97,19 @@ impl LoopNic
         self.refused = 0
         self.kicks = 0
         self.arms = 0
+        self.masks = 0
+        self.rx_unmasked = 0
+        self.masked = true
+        self.tx_armed = false
+        self.at_arm_len = 0
+        self.complete_at_arm = false
         self.due = false
+
+    # `frame` lands during the next irq_arm (above). One at a time.
+    pub fn inject_at_arm(self: @&LoopNic, frame: [u8])
+        for i in 0..frame.len
+            self.at_arm[i] = frame[i]
+        self.at_arm_len = frame.len as u32
 
     # The device received `frame`. False when LOOP_CAP frames wait, or the
     # frame is empty or longer than FRAME_MAX.
@@ -135,6 +166,8 @@ impl Nic for LoopNic
             return None
         let slot: u32 = (self.rx_head + self.rx_polled) % LOOP_CAP
         self.rx_polled = self.rx_polled + 1
+        if not self.masked
+            self.rx_unmasked = self.rx_unmasked + 1
         let bytes: [u8] = span_from_ptr<u8>(@self.rx[slot][0], self.rx_lens[slot] as i64)
         Some(RxFrame { bytes: bytes, token: slot })
 
@@ -178,8 +211,22 @@ impl Nic for LoopNic
             self.due = false
             self.kicks = self.kicks + 1
 
-    fn irq_arm(self: @&LoopNic)
+    fn irq_mask(self: @&LoopNic)
+        self.masks = self.masks + 1
+        self.masked = true
+
+    fn irq_arm(self: @&LoopNic, on: IrqOn)
         self.arms = self.arms + 1
+        self.masked = false
+        self.tx_armed = on == IrqOn.RxAndTx
+        if self.at_arm_len > 0
+            let held: [u8] = span_from_ptr<u8>(@self.at_arm[0], self.at_arm_len as i64)
+            self.inject(held)
+            self.at_arm_len = 0
+        if self.complete_at_arm
+            self.complete_at_arm = false
+            while self.wire_take().is_some()
+                pass
 
     fn link(self: @LoopNic) -> NetInfo
         self.info

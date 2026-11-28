@@ -86,7 +86,9 @@ AREAS = {
                # DrvDmaFree (223) #4725
                "sys_drv_dma_free_handler",
                # ShmWait (229), ShmNotify (230), #4727
-               "sys_shm_wait_handler", "sys_shm_notify_handler"],
+               "sys_shm_wait_handler", "sys_shm_notify_handler",
+               # DrvNotifyWait (231), #4876
+               "sys_drv_notify_wait_handler"],
     # NetInfo (224), NetAddr (225), NetAttach (228): NoDev until a driver
     # and service exist (#4751); NetPublish (226) and the snapshot (#4730),
     # the exchange (#4728).
@@ -252,8 +254,9 @@ def test_table_registers_handlers_imported_from_their_area():
     # (229, 230, #4727); 50 with NetPublish (226, #4730); 51 with DrvDmaFree
     # (223, #4725); 53 with the smp-user test's SmpUser and SmpUserLocal
     # (253, 252, #4881); 54 with Getdents64 (217, #4947); 56 with Rmdir and
-    # Unlink (84, 87, #4957); 58 with Pipe and SpawnIo (29, 90, #4955).
-    assert len(regs) == 58, regs
+    # Unlink (84, 87, #4957); 58 with Pipe and SpawnIo (29, 90, #4955); 59
+    # with DrvNotifyWait (231, #4876).
+    assert len(regs) == 59, regs
     for _, handler in regs:
         owner = [a for a, fns in AREAS.items() if handler in fns]
         assert len(owner) == 1, f"{handler} is defined in no area module"

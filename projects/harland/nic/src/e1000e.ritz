@@ -35,7 +35,7 @@
 
 import driver_abi.boot { DriverBoot }
 import driver_abi.link { NetInfo, NETDEV_TYPE_E1000E, ETH_HEADER_LEN }
-import nic.nic { Nic, RxFrame, TxFrame, DmaRun }
+import nic.nic { Nic, IrqOn, RxFrame, TxFrame, DmaRun }
 import ritzlib.span
 import ritzlib.strview { StrView }
 
@@ -186,6 +186,11 @@ pub const IMS_CAUSES: u32 = ICR_RXQ0 | ICR_TXQ0 | ICR_OTHER | ICR_LSC
 pub const ICR_TXDW: u32 = 1 << 0
 pub const ICR_RXT0: u32 = 1 << 7
 pub const IMS_CAUSES_PCH: u32 = ICR_RXT0 | ICR_TXDW | ICR_LSC
+
+# The queue causes irq_mask clears from IMS, on each part: link changes
+# (OTHER, LSC) stay live, as virtio's config vector does.
+pub const IMS_QUEUES: u32 = ICR_RXQ0 | ICR_TXQ0
+pub const IMS_QUEUES_PCH: u32 = ICR_RXT0 | ICR_TXDW
 
 # IVAR: a 3-bit MSI-X entry and a valid bit per cause, RxQ0 at bits 3:0,
 # TxQ0 at 11:8, Other at 19:16; bit 31 asks for a TX interrupt on every
@@ -1013,15 +1018,31 @@ impl<R: Regs> Nic for E1000eNic<R>
             self.tx_due = false
             self.regs.wr(REG_TDT, self.tx_next)
 
+    # Clear the queue causes from IMS (IMS_QUEUES, IMS_QUEUES_PCH): no
+    # interrupt for a frame received or sent until irq_arm. A cause that
+    # comes meanwhile is still set in ICR.
+    fn irq_mask(self: @&E1000eNic<R>)
+        if self.is_pch()
+            self.regs.wr(REG_IMC, IMS_QUEUES_PCH)
+        else
+            self.regs.wr(REG_IMC, IMS_QUEUES)
+
     # Acknowledge what ICR holds, then enable the part's causes: on the
     # 82574L RXQ0, TXQ0 and OTHER (with LSC behind it), on the PCH the
-    # legacy RXT0, TXDW and LSC on its one MSI message.
-    fn irq_arm(self: @&E1000eNic<R>)
+    # legacy RXT0, TXDW and LSC on its one MSI message. With IrqOn.Rx the
+    # transmit cause (TXQ0, TXDW) stays clear. The acknowledged causes are
+    # gone: the caller's next rx_poll finds a frame whose RXQ0 this cleared.
+    fn irq_arm(self: @&E1000eNic<R>, on: IrqOn)
         self.ack_icr()
+        var causes: u32 = IMS_CAUSES
+        var tx: u32 = ICR_TXQ0
         if self.is_pch()
-            self.regs.wr(REG_IMS, IMS_CAUSES_PCH)
-        else
-            self.regs.wr(REG_IMS, IMS_CAUSES)
+            causes = IMS_CAUSES_PCH
+            tx = ICR_TXDW
+        if on == IrqOn.Rx
+            self.regs.wr(REG_IMC, tx)
+            causes = causes & (0xFFFFFFFF ^ tx)
+        self.regs.wr(REG_IMS, causes)
 
     # The MAC up read, STATUS.LU now, MTU 1500, NETDEV_TYPE_E1000E.
     fn link(self: @E1000eNic<R>) -> NetInfo

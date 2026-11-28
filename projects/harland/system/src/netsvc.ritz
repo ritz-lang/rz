@@ -23,8 +23,23 @@
 # pool), and the service goes back to RX, timers and the rest; a send that
 # finds the queue full fails to its caller and RX continues. The queue
 # leaves on a TX completion, which is an interrupt on netd's own IRQ
-# object: the wait needs no SPACE. A pass ends with one tx_kick (one
-# doorbell for everything submitted) and irq_arm.
+# object: the wait needs no SPACE.
+#
+# The drain loop (AGAST #4876, RING2_NET.md "Drivers inside netd (D9)"): a
+# pass masks the NIC's interrupt and takes RX frames until the NIC has none.
+# Every RX_BUDGET frames is a flush point, not a stop: the replies so far
+# leave with one tx_kick and the drain goes on, so the first frame's reply
+# is not held behind a burst. At the RX_FLUSHES-th flush point the pass
+# stops with the interrupt still masked (yield_due), so a flood cannot
+# starve other processes: netd checks its wait once, yields, and the next
+# pass drains on. Otherwise the pass runs the timers and the app exchanges,
+# sends with one tx_kick, then arms the interrupt and polls RX once more,
+# so a frame that landed during the re-arm is taken now, not stranded
+# until the next interrupt. TX completions are armed only while a send
+# waits in the pending-TX queue: a reply that went out needs no wake-up,
+# and the next tx_buffer reclaims its buffer. A send that waits is retried
+# after the arm too: its buffer may have completed while masked, raising
+# nothing.
 #
 # An IPv4 send to a next hop ARP has not resolved waits in ArpWaits (the
 # service "keeps the pending send and finishes it when the reply arrives")
@@ -58,7 +73,7 @@ import driver_abi.frame_ring { FRAME_MAX }
 import driver_abi.link { NetInfo, NetAddr, addr_publish }
 import driver_abi.spsc { FrameBytes }
 import driver_abi.wait { WaitEvent, WaitSource, EVENT_DATA, EVENT_SPACE, EVENT_PEER_CLOSE, EVENT_DRIVER_GONE }
-import nic.nic { Nic, RxFrame, TxFrame }
+import nic.nic { Nic, IrqOn, RxFrame, TxFrame }
 import netstack.ethernet { MacAddr, EtherType, EthRx, SendError, ETH_PAYLOAD_OFF, eth_demux }
 import netstack.arp { ArpOp, ArpRx, ArpLearn, ArpSend, ArpEvent, ArpTable, ARP_HOP_CAP, arp_parse, arp_request_write, arp_reply_write, arp_should_reply, arp_broadcast_mac }
 import netstack.ipv4 { Ipv4Config, Ipv4Rx, IpProto, IPV4_HEADER_MIN, IPV4_BROADCAST, DHCP_SERVER_PORT, DHCP_CLIENT_PORT, ipv4_parse, ipv4_next_hop }
@@ -83,10 +98,14 @@ pub const ARP_WAIT_CAP: i64 = 16
 # lease, or no link): a wake that only re-arms the wait.
 pub const WAIT_IDLE_MS: u64 = 60000
 
-# The most RX frames one service pass takes, a frame ring's worth, so a
-# link that keeps the NIC busy cannot keep the timers from running; netd
-# checks again without parking when a pass stopped there.
-pub const RX_BUDGET: i64 = 256
+# The RX frames between two flush points of a pass (the drain loop above):
+# their replies leave with one doorbell, then the drain goes on.
+pub const RX_BUDGET: i64 = 64
+
+# The flush points one pass reaches before it stops and netd yields:
+# RX_BUDGET * RX_FLUSHES frames, a frame ring's worth, so a link that keeps
+# the NIC busy cannot keep the timers or other processes from running.
+pub const RX_FLUSHES: i64 = 4
 
 # The DHCP payload buffer: a 576-byte minimum datagram covers every
 # message the client writes.
@@ -253,8 +272,12 @@ pub struct NetSvc<N: Nic>
     # kernel has not sampled it yet (netd calls NetPublish).
     generation: u64
     publish_due: bool
-    # The last RX pass stopped at RX_BUDGET with frames maybe left.
+    # The last pass stopped at its RX_FLUSHES-th flush point with frames
+    # maybe left, and the interrupt still masked.
     rx_more: bool
+    # This pass's frames since its last flush point, and its flush points.
+    rx_batch: i64
+    rx_flushes: i64
     rand: u32
     counters: NetCounters
     out: FrameBytes                  # where a frame is built while no TX buffer is free
@@ -303,6 +326,8 @@ impl<N: Nic> NetSvc<N>
         self.generation = 0
         self.publish_due = false
         self.rx_more = false
+        self.rx_batch = 0
+        self.rx_flushes = 0
         self.rand = seed
         if self.rand == 0
             self.rand = 0x6E657464           # "netd": xorshift needs a non-zero state
@@ -359,18 +384,31 @@ impl<N: Nic> NetSvc<N>
             let step = self.dhcp.link_down()
             self.dhcp_apply(step, now)
 
-    # One pass: move queued frames into free TX buffers, take up to
-    # RX_BUDGET RX frames through the stack, run the protocol timers and
-    # the app exchanges, and move queued frames again; then one doorbell for
-    # everything submitted, and arm the interrupt for the next completion.
+    # One pass (the drain loop above): mask the interrupt, move queued
+    # frames into free TX buffers, drain RX through the stack with a flush
+    # point every RX_BUDGET frames, run the protocol timers and the app
+    # exchanges, and move queued frames again; then one doorbell for
+    # everything submitted. Unless the drain stopped at its last flush
+    # point, arm the interrupt and check RX once more before netd parks.
     pub fn service(self: @&NetSvc<N>, now: u64)
+        self.nic.irq_mask()
+        self.rx_more = false
+        self.rx_batch = 0
+        self.rx_flushes = 0
         self.flush()
-        self.rx_pass(now)
+        self.rx_drain(now)
         self.tick(now)
         self.apps_pass(now)
         self.flush()
         self.nic.tx_kick()
-        self.nic.irq_arm()
+        if not self.rx_more
+            self.rearm(now)
+
+    # Whether the last pass stopped at its last flush point: netd yields
+    # after its wait (which checks once, deadline 0) so others run before
+    # the next pass drains on.
+    pub fn yield_due(self: @NetSvc<N>) -> bool
+        self.rx_more
 
     # The DrvIrqWait deadline, in ms from `now`: 0 when a timer is due or the
     # last RX pass left frames, else the nearest DHCP or ARP timer, at most
@@ -590,20 +628,68 @@ impl<N: Nic> NetSvc<N>
     # Receive
     # ------------------------------------------------------------------
 
-    # Up to RX_BUDGET frames, each parsed where the device wrote it and its
-    # buffer released after.
-    fn rx_pass(self: @&NetSvc<N>, now: u64)
-        self.rx_more = false
-        var taken: i64 = 0
-        while taken < RX_BUDGET
+    # RX frames until the NIC has none, with a flush point every RX_BUDGET
+    # frames, or until the pass's RX_FLUSHES-th flush point (rx_more).
+    fn rx_drain(self: @&NetSvc<N>, now: u64)
+        while true
             match self.nic.rx_poll()
-                Some(f) =>
-                    self.counters.rx_frames += 1
-                    self.on_frame(f.bytes, now)
-                    self.nic.rx_release(f)
+                Some(f) => self.rx_take(f, now)
                 None => return
-            taken += 1
-        self.rx_more = true
+            if self.rx_batch == RX_BUDGET
+                self.flush_point()
+                if self.rx_flushes == RX_FLUSHES
+                    self.rx_more = true
+                    return
+
+    # One frame, parsed where the device wrote it and its buffer released
+    # after.
+    fn rx_take(self: @&NetSvc<N>, f: RxFrame, now: u64)
+        self.counters.rx_frames += 1
+        self.on_frame(f.bytes, now)
+        self.nic.rx_release(f)
+        self.rx_batch += 1
+
+    # The replies so far leave: queued frames into free buffers, one
+    # doorbell.
+    fn flush_point(self: @&NetSvc<N>)
+        self.flush()
+        self.nic.tx_kick()
+        self.rx_batch = 0
+        self.rx_flushes += 1
+
+    # Arm the interrupt, then look once more at what may have raised none
+    # while it was masked or being armed. TX first: a buffer a waiting send
+    # needs may have completed, so the queue moves now (and the arm is made
+    # again for what is left), not at the next RX or the backstop while new
+    # sends overflow it. Then RX: a frame that landed masks the interrupt
+    # again and the drain goes on from it, until a poll after an arm finds
+    # nothing or the pass reaches its last flush point.
+    fn rearm(self: @&NetSvc<N>, now: u64)
+        while true
+            self.nic.irq_arm(self.irq_on())
+            if self.pend_count > 0
+                let waiting: i64 = self.pend_count
+                self.flush()
+                if self.pend_count < waiting
+                    self.nic.tx_kick()
+                    continue
+            let f: RxFrame = match self.nic.rx_poll()
+                Some(x) => x
+                None => return
+            self.nic.irq_mask()
+            self.rx_take(f, now)
+            self.rx_drain(now)
+            self.flush()
+            self.nic.tx_kick()
+            if self.rx_more
+                return
+
+    # What the interrupt is armed for: TX completions too while a send
+    # waits in the pending-TX queue for a buffer.
+    fn irq_on(self: @NetSvc<N>) -> IrqOn
+        if self.pend_count > 0
+            return IrqOn.RxAndTx
+        IrqOn.Rx
 
     fn on_frame(self: @&NetSvc<N>, frame: [u8], now: u64)
         match eth_demux(frame, self.link.mac)

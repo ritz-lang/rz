@@ -23,7 +23,7 @@ import driver_abi.frame_ring { FRAME_MAX }
 import driver_abi.link { NetInfo, NETINFO_MTU_MAX, NETDEV_TYPE_VIRTIO, ETH_HEADER_LEN }
 import virtio_abi.features { VIRTIO_F_VERSION_1, VIRTIO_F_ACCESS_PLATFORM, virtio_driver_features, virtio_features_lo, virtio_features_hi, virtio_features_join }
 import virtio_abi.virtq { Virtqueue, VringDesc, VringAvail, VringUsedElem, TxSlots, VIRTQ_MAX_SIZE, VRING_DESC_F_WRITE, virtq_ring_bytes, virtq_init, virtq_desc_phys, virtq_avail_phys, virtq_used_phys, vq_alloc_desc, vq_free_desc, vq_get_desc, vq_submit, vq_get_used, vq_peek_used, tx_slots_init, tx_slots_take, tx_slots_post, tx_slots_release, vq_reclaim_tx }
-import nic.nic { Nic, RxFrame, TxFrame, DmaRun }
+import nic.nic { Nic, IrqOn, RxFrame, TxFrame, DmaRun }
 import ritzlib.span
 
 # ============================================================================
@@ -236,8 +236,17 @@ const RX_QUEUE: u16 = 0
 const TX_QUEUE: u16 = 1
 
 # VRING_AVAIL_F_NO_INTERRUPT (virtio 1.1 section 2.6.7): the driver asks the
-# device not to interrupt on a used buffer. irq_arm clears it.
+# device not to interrupt on a used buffer. irq_mask sets it on both
+# queues; irq_arm clears it on RX, and on TX when asked.
 const VRING_AVAIL_F_NO_INTERRUPT: u16 = 1
+
+# Let the device interrupt on a used buffer of the queue whose avail ring
+# is `avail`, or not.
+fn avail_interrupts(avail: *VringAvail, on: bool)
+    if on
+        avail.flags = avail.flags & (0xFFFF ^ VRING_AVAIL_F_NO_INTERRUPT)
+    else
+        avail.flags = avail.flags | VRING_AVAIL_F_NO_INTERRUPT
 
 # How many reads of device_status the reset waits for 0 (virtio 1.1
 # 4.1.4.3.2). It cannot yield: until its first DrvIrqWait netd is the only
@@ -553,14 +562,21 @@ impl Nic for VirtioNic
             if self.tx_doorbell != 0
                 wr16(self.tx_doorbell, TX_QUEUE)
 
-    # Interrupt on every used buffer of both queues. This driver never
-    # suppresses one, so arming only clears a flag nobody set (#4876 masks
-    # during a budgeted drain).
-    fn irq_arm(self: @&VirtioNic)
-        let rx_avail: *VringAvail = self.q.rx.avail
-        let tx_avail: *VringAvail = self.q.tx.avail
-        rx_avail.flags = rx_avail.flags & (0xFFFF ^ VRING_AVAIL_F_NO_INTERRUPT)
-        tx_avail.flags = tx_avail.flags & (0xFFFF ^ VRING_AVAIL_F_NO_INTERRUPT)
+    # No interrupt on a used buffer of either queue (a hint the device may
+    # ignore: a stray one is a wake that finds nothing). The config vector
+    # is not a queue's and stays live.
+    fn irq_mask(self: @&VirtioNic)
+        avail_interrupts(self.q.rx.avail, false)
+        avail_interrupts(self.q.tx.avail, false)
+
+    # Interrupt on the next used RX buffer, and on the next used TX buffer
+    # when `on` says so. The flags are stored before the caller's next
+    # rx_poll reads the used idx (its fence): a buffer the device used
+    # before it saw the flag is found by that poll.
+    fn irq_arm(self: @&VirtioNic, on: IrqOn)
+        avail_interrupts(self.q.rx.avail, true)
+        avail_interrupts(self.q.tx.avail, on == IrqOn.RxAndTx)
+        fence()
 
     # The link record: the MAC, link_up from the status register (a config
     # interrupt may mean it changed), the MTU.

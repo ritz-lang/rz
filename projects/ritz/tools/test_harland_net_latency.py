@@ -202,3 +202,35 @@ def test_udp_reply_matches_only_its_datagram(wire):
     assert wire.udp_reply_of(_reply(0x4C54, 7), HOST_IP, 7, 40000) is None
     # Each round trip's payload names its sequence.
     assert wire.udp_payload(7, 56) != wire.udp_payload(8, 56)
+
+
+# The burst mode (#4876): BURST echoes back-to-back, then the next group,
+# so netd's drain loop sees many frames per wake-up. The rate is the echoes
+# that came back over the time the groups took, warm-up groups excluded.
+
+
+def test_done_line_carries_the_windows_parks(wire):
+    serial = (
+        SERIAL
+        + b"[net-latency] done owner=netd-udp switches=4 cr3=4 syscalls=9 parks=7\n"
+    )
+    counts = wire.done_counts(serial)
+    assert counts["netd-udp"] == {"switches": 4, "cr3": 4, "syscalls": 9, "parks": 7}
+    # A kernel before #4876 logs no parks: none is recorded, not a zero.
+    assert "parks" not in counts["netd"]
+
+
+def test_burst_groups_split_the_count(wire):
+    assert wire.burst_groups(128, 64) == [64, 64]
+    assert wire.burst_groups(100, 64) == [64, 36]
+    assert wire.burst_groups(0, 64) == []
+
+
+def test_burst_summary_rate_and_group_times(wire):
+    # Two groups of 64, 2 ms and 4 ms; one echo lost.
+    s = wire.burst_summary([2_000_000, 4_000_000], received=127, sent=128, burst=64)
+    assert s["burst"] == 64 and s["groups"] == 2
+    assert (s["sent"], s["received"], s["lost"]) == (128, 127, 1)
+    assert s["echoes_per_s"] == pytest.approx(127 / 0.006)
+    assert (s["group_min_us"], s["group_median_us"]) == (2000.0, 3000.0)
+    assert wire.burst_summary([], received=0, sent=0, burst=64)["echoes_per_s"] == 0.0

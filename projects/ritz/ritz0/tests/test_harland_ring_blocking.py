@@ -1,11 +1,13 @@
-"""netd blocks only in DrvIrqWait (AGAST #4746, #4875).
+"""netd blocks only in DrvNotifyWait (AGAST #4746, #4875, #4876).
 
 RING_DESIGN_FINAL_REVIEW.md "Final pass" item 15: a kernel-spawned network
 process parks in exactly one place, its own wait set. Under D9 (#4875,
 docs/RING2_NET.md "Drivers inside netd (D9)") the virtio-net driver is a
 library inside /bin/netd, which holds the NIC's IRQ capability: its one
-wait is DrvIrqWait (220), the IRQ and the app exchanges together, and
-ShmWait (229) in netd is a failure like any other blocking call. That is
+wait is the IRQ and the app exchanges together. Since #4876 that wait is
+DrvNotifyWait (231), DrvIrqWait with the pass's notifies posted first in the
+same call, so DrvIrqWait (220) and ShmWait (229) in netd are failures like
+any other blocking call. That is
 what keeps PROC_REAP complete: a process parked in its wait set is woken by
 endpoint_fail / driver_quiesce, and a process blocked anywhere else (read,
 wait, ipc_recv, ShmWait beside its real wait, ...) would not be.
@@ -55,7 +57,7 @@ ENTRIES = {
 }
 
 # The wait: the binary's only place to park.
-BLOCKING = {"netd": "DrvIrqWait"}
+BLOCKING = {"netd": "DrvNotifyWait"}
 
 # Syscalls that return without parking the caller: the ticket's set (Yield,
 # ShmNotify, map/alloc, NetPublish, Exit) plus NetInfo (a snapshot copy) and
@@ -66,7 +68,7 @@ NON_BLOCKING = {
     "Yield", "ShmNotify", "ShmMap", "DrvMmioMap", "DrvDmaAlloc", "DrvDmaFree",
     "Mmap", "Munmap", "NetPublish", "NetInfo", "CapRevoke", "Exit",
 }
-ALLOWED = NON_BLOCKING | {"DrvIrqWait"}
+ALLOWED = NON_BLOCKING | {"DrvNotifyWait"}
 
 SYSCALL_CALL = re.compile(r"\bsyscall([0-6])\s*\(\s*([^,)]+?)\s*[,)]")
 IDENT = re.compile(r"\b[A-Za-z_]\w*\b")
@@ -312,6 +314,14 @@ def test_added_shm_wait_in_netd_fails():
     probe = _inject(ENTRIES["netd"], "lint_probe", "syscall1(229, 0)")
     violations, _, _ = scan("netd", probe)
     assert any("ShmWait (229) may block" in v and "system/src/netd.ritz:lint_probe" in v for v in violations), violations
+
+
+def test_added_drv_irq_wait_in_netd_fails():
+    # #4876: netd's wait is DrvNotifyWait; a bare DrvIrqWait beside it would
+    # be a second place to park (and a second syscall per pass).
+    probe = _inject(ENTRIES["netd"], "lint_probe", "syscall2(220, 0, 0)")
+    violations, _, _ = scan("netd", probe)
+    assert any("DrvIrqWait (220) may block" in v and "system/src/netd.ritz:lint_probe" in v for v in violations), violations
 
 
 def test_added_raw_wait_two_imports_away_fails():

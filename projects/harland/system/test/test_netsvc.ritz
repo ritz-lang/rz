@@ -14,7 +14,7 @@ import driver_abi.frame_ring { FRAME_MAX }
 import driver_abi.link { NetInfo, NetAddr, AddrSample, addr_sample }
 import driver_abi.spsc { FrameBytes }
 import driver_abi.wait { WaitEvent, WaitSource, EVENT_DATA, EVENT_SPACE, EVENT_PEER_CLOSE, EVENT_DRIVER_GONE, EVENT_ATTACH }
-import nic.nic { Nic, RxFrame, TxFrame }
+import nic.nic { Nic, IrqOn, RxFrame, TxFrame }
 import nic.loopback { LoopNic, LOOP_CAP }
 import netstack.bytes { be16_get, be16_put, be32_get, be32_put }
 import netstack.ethernet { MacAddr, ETH_PAYLOAD_OFF, mac_eq, mac_is_broadcast }
@@ -24,7 +24,7 @@ import netstack.icmp { icmp_echo_request_write, icmp_echo_reply_write }
 import netstack.ipv4 { IpProto, ipv4_frame_write }
 import netstack.arp { ARP_RETRY_INTERVAL_MS, ARP_RETRY_LIMIT }
 import netstack.dhcp { DHCP_MAGIC, DhcpState }
-import system.netsvc { NetSvc, Sent, PENDING_TX_CAP, WAIT_IDLE_MS, RX_BUDGET, OWED_RETRY_MS, addr_record }
+import system.netsvc { NetSvc, Sent, PENDING_TX_CAP, WAIT_IDLE_MS, RX_BUDGET, RX_FLUSHES, OWED_RETRY_MS, addr_record }
 import net_abi.app { AppDesc, APP_DEPTH, APP_REQ_DESC_OFF, APP_BIND, APP_SEND_TO, APP_PING, APP_CLOSE, APP_CONNECT, APP_WRITE, EV_DATAGRAM, EV_PING_REPLY, EV_BOUND, EV_CLOSED, EV_ERROR, PING_DEADLINE_MS }
 import libnet.ring { AppProducer, AppConsumer, AppPublish, AppPoll, AppTake, AppBytes, app_req_ring, app_ev_ring }
 
@@ -68,15 +68,22 @@ fn page() -> u64
 # A zeroed page and a service over it, on an empty loopback NIC with
 # TX_LIMIT TX buffers.
 fn fresh() -> @&NetSvc<LoopNic>
+    fresh_tx(TX_LIMIT)
+
+# The same with `tx_limit` TX buffers.
+fn fresh_tx(tx_limit: u32) -> @&NetSvc<LoopNic>
     for i in 0..512
         g_page[i] = 0
-    g_svc.nic.init(link_info(1), TX_LIMIT)
+    g_svc.nic.init(link_info(1), tx_limit)
     g_svc.init(page(), 0x1234)
     @&g_svc
 
 # ready + link up at `now`: one discover on the TX ring.
 fn started(now: u64) -> @&NetSvc<LoopNic>
-    let svc = fresh()
+    started_tx(now, TX_LIMIT)
+
+fn started_tx(now: u64, tx_limit: u32) -> @&NetSvc<LoopNic>
+    let svc = fresh_tx(tx_limit)
     svc.ready(link_info(1))
     svc.set_link(link_info(1), now)
     svc
@@ -193,16 +200,21 @@ fn drv_arp(op: u16, eth_dst: MacAddr, sender_ip: u32, sender_mac: MacAddr, targe
 
 # An echo request from `src` to us, from `src_mac`.
 fn drv_ping(src: u32, src_mac: MacAddr) -> bool
+    let f: [u8] = ping_frame(src, src_mac)
+    f.len > 0 and drv_publish(f)
+
+# The frame drv_ping publishes, in g_frame; empty when it would not build.
+fn ping_frame(src: u32, src_mac: MacAddr) -> [u8]
     let f: [u8] = @g_frame
     let body: [u8] = "ping"
     let icmp = f[14 + 20..f.len]
     let len = match icmp_echo_request_write(icmp, 0x77, 1, body)
         Ok(n) => n
-        Err(_) => return false
+        Err(_) => return f[0..0]
     let peer = NetInfo { mac: src_mac, link_up: 1, device_type: 1, mtu: 1500 }
     match ipv4_frame_write(f, peer, our_mac(), IpProto.Icmp, src, OUR_IP, len)
-        Ok(n) => drv_publish(f[0..n])
-        Err(_) => false
+        Ok(n) => f[0..n]
+        Err(_) => f[0..0]
 
 # A frame for some other NIC: the link's noise.
 fn drv_foreign(n: i64) -> bool
@@ -222,7 +234,10 @@ fn filler(tag: u8) -> [u8]
 
 # The service bound: discover, offer -> request, ack. The lease is 3600 s.
 fn bound(now: u64) -> @&NetSvc<LoopNic>
-    let svc = started(now)
+    bound_tx(now, TX_LIMIT)
+
+fn bound_tx(now: u64, tx_limit: u32) -> @&NetSvc<LoopNic>
+    let svc = started_tx(now, tx_limit)
     drv_take_all()
     drv_dhcp(2, 3600)
     svc.service(now)
@@ -471,20 +486,134 @@ fn test_every_buffer_busy_and_rx_full_still_fire_the_dhcp_retransmit() -> i32
         return 11
     0
 
+# #4876: a flood stops the pass at its last flush point, RX_FLUSHES
+# budgets in, with the interrupt still masked: the pass cannot know the NIC
+# has no more, so netd checks its wait once and yields, and the next pass
+# drains on.
 [[test]]
-fn test_rx_pass_stops_at_the_budget_and_does_not_park() -> i32
+fn test_a_flood_stops_the_pass_at_its_last_flush_and_yields() -> i32
+    assert LOOP_CAP as i64 == RX_BUDGET * RX_FLUSHES
     let svc = started(0)
     drv_take_all()
     for i in 0..LOOP_CAP
         drv_foreign(60)
     svc.service(1)
-    # Exactly the budget taken: the pass cannot know the NIC has no more,
-    # so the next wait checks once.
-    if svc.counters.rx_frames != RX_BUDGET as u64 or svc.deadline(1) != 0
+    if svc.counters.rx_frames != (RX_BUDGET * RX_FLUSHES) as u64 or svc.deadline(1) != 0
         return 1
-    svc.service(2)
-    if svc.deadline(2) == 0
+    if not svc.yield_due() or not g_svc.nic.masked
         return 2
+    svc.service(2)
+    if svc.deadline(2) == 0 or svc.yield_due() or g_svc.nic.masked
+        return 3
+    0
+
+# #4876: the interrupt is masked for the drain and armed once at its end;
+# no frame is taken while it is armed.
+[[test]]
+fn test_a_pass_drains_masked_and_arms_once_at_the_end() -> i32
+    let svc = bound(0)
+    drv_take_all()
+    let masks: u64 = g_svc.nic.masks
+    let arms: u64 = g_svc.nic.arms
+    for i in 0..5
+        drv_foreign(60)
+    svc.service(1)
+    if g_svc.nic.masks != masks + 1 or g_svc.nic.arms != arms + 1 or g_svc.nic.masked
+        return 1
+    if g_svc.nic.rx_unmasked != 0 or g_svc.nic.rx_waiting() != 0
+        return 2
+    0
+
+# #4876: the budget is a flush point, not a stop. RX_BUDGET + 10 echo
+# requests in one pass: all answered in that pass, with one doorbell when
+# the budget is reached (the first replies leave then, not after the
+# burst) and one at the end.
+[[test]]
+fn test_the_budget_is_a_flush_point_not_a_stop() -> i32
+    let svc = bound_tx(0, LOOP_CAP)
+    drv_arp(1, [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF], PEER_IP, peer_mac(), OUR_IP)
+    svc.service(10)
+    drv_take_all()
+    let kicks: u64 = g_svc.nic.kicks
+    let frames: u64 = svc.counters.rx_frames
+    let n: i64 = RX_BUDGET + 10
+    for i in 0..n
+        drv_ping(PEER_IP, peer_mac())
+    svc.service(20)
+    if svc.counters.rx_frames != frames + n as u64 or g_svc.nic.wire_count() != n as u32
+        return 1
+    if g_svc.nic.kicks != kicks + 2
+        return 2
+    if svc.yield_due() or svc.deadline(20) == 0
+        return 3
+    0
+
+# #4876: the re-arm race. A frame that lands while the interrupt is
+# re-armed (after the device would have checked for work) is found by the
+# poll after the arm and answered in the same pass, and the interrupt is
+# masked again for it and re-armed after.
+[[test]]
+fn test_a_frame_that_lands_in_the_rearm_is_taken_before_the_park() -> i32
+    let svc = bound(0)
+    drv_arp(1, [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF], PEER_IP, peer_mac(), OUR_IP)
+    svc.service(10)
+    drv_take_all()
+    let masks: u64 = g_svc.nic.masks
+    let arms: u64 = g_svc.nic.arms
+    let frames: u64 = svc.counters.rx_frames
+    drv_ping(PEER_IP, peer_mac())
+    g_svc.nic.inject_at_arm(ping_frame(PEER_IP, peer_mac()))
+    svc.service(20)
+    if svc.counters.rx_frames != frames + 2 or g_svc.nic.wire_count() != 2
+        return 1
+    if g_svc.nic.masks != masks + 2 or g_svc.nic.arms != arms + 2 or g_svc.nic.masked
+        return 2
+    if g_svc.nic.rx_unmasked != 1 or g_svc.nic.rx_waiting() != 0
+        return 3
+    0
+
+# #4876: the TX side of the re-arm race. Sends wait in the pending-TX
+# queue, and the buffers they need complete while the interrupt is armed
+# (masked until then, so nothing was raised): the pass moves them out
+# before netd parks, instead of leaving them until the next RX or the
+# backstop while new sends overflow the queue.
+[[test]]
+fn test_buffers_that_complete_in_the_rearm_take_the_waiting_sends() -> i32
+    let svc = fresh()
+    svc.ready(link_info(1))
+    for i in 0..TX_LIMIT + 3
+        svc.send_frame(filler(5))
+    svc.service(0)
+    if svc.pending_count() == 0
+        return 1
+    g_svc.nic.complete_at_arm = true
+    svc.service(1)
+    if svc.pending_count() != 0 or g_svc.nic.wire_count() == 0
+        return 2
+    # Nothing waits now: TX completions are not armed.
+    if g_svc.nic.tx_armed or g_svc.nic.masked
+        return 3
+    0
+
+# #4876: a TX completion wakes netd only while a send waits for a buffer.
+# A reply that went out is reclaimed by the next tx_buffer, with no wake.
+[[test]]
+fn test_tx_completions_are_armed_only_while_a_send_waits() -> i32
+    let svc = fresh()
+    svc.ready(link_info(1))
+    svc.send_frame(filler(1))
+    svc.service(0)
+    if g_svc.nic.tx_armed or g_svc.nic.masked
+        return 1
+    for i in 0..TX_LIMIT
+        svc.send_frame(filler(2))
+    svc.service(1)
+    if svc.pending_count() == 0 or not g_svc.nic.tx_armed
+        return 2
+    drv_take_all()
+    svc.service(2)
+    if svc.pending_count() != 0 or g_svc.nic.tx_armed
+        return 3
     0
 
 # D9: each frame is parsed where the NIC put it and released after, so the

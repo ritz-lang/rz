@@ -129,8 +129,15 @@ trait Nic
     fn tx_buffer(self: @&Self) -> Option<TxFrame>      # reclaims sent buffers first. None: all in flight
     fn tx_submit(self: @&Self, f: TxFrame, len: u32)   # adds the NIC header, queues it
     fn tx_kick(self: @&Self)                           # one doorbell for everything submitted
-    fn irq_arm(self: @&Self)                           # interrupt on the next completion
+    fn irq_mask(self: @&Self)                          # no interrupt until irq_arm (#4876)
+    fn irq_arm(self: @&Self, on: IrqOn)                # interrupt on the next completion `on` names
     fn link(self: @Self) -> NetInfo                    # MAC, link up, MTU, device type
+
+# What irq_arm lets the device interrupt on (#4876). A link change
+# interrupts on either.
+enum IrqOn
+    Rx                               # the next RX completion
+    RxAndTx                          # and the next TX completion
 ```
 
 The calls are direct. The SPSC frame rings do not stay as an in-process queue. A queue between two halves of one loop, on one thread, would cost the two copies the rings cost today, into the arena and out to a private copy. It would also keep the validation of a peer that no longer exists, and it would buy nothing.
@@ -139,7 +146,7 @@ The calls do not copy, because the descriptor ownership rules allow it:
 
 - **RX.** Once the device has put a buffer on the used ring, it does not write that buffer again until the driver makes it available again (Virtio 1.2, the used ring). So `rx_poll` returns the frame where the device wrote it, header stripped. The stack parses it there and calls `rx_release`, which reposts the buffer, when it is done. Anything the stack keeps past `rx_release` it copies: a datagram into the app's event arena, which is the copy the app exchange already makes, and an ARP entry into the cache. The one-private-copy rule in `RING1_DRIVER.md` section 6 was against a peer process that could rewrite a slot after it was validated. The only other writer of an RX buffer is now the device, which the IOMMU fences and which the in-kernel stack trusts the same way. Ritz slices are bounds-checked, so a device that broke the used-ring rule could produce a wrong frame but not an out-of-bounds read.
 - **TX.** The stack builds the frame in the `TxFrame` that `tx_buffer` returned, and `tx_submit` writes the virtio header in front of it. From `tx_submit` until the used ring returns the buffer, it is the device's (the AGAST #4073 rule: the burst sends 300 and requires more than 256 distinct replies). When every TX buffer is in flight, `tx_buffer` returns `None`, and the frame goes on netd's private pending-TX queue. That is the one TX copy, and only under that pressure. It leaves when a TX completion frees a buffer. The completion is an interrupt on netd's own IRQ object, so it replaces the `SPACE` notify the driver sent.
-- **Kick and arm.** `tx_kick` rings the doorbell once per pass, not once per frame. `irq_arm` re-enables completion interrupts. After it, netd polls RX once more before it waits, so a frame that landed during the re-arm is not stranded. The fold task (#4875) may arm on every pass, and does. Since it never masks, the IRQ latch holds that frame and the extra poll is not needed ("As built" below). Masking during a budgeted drain is #4876's.
+- **Kick and arm.** `tx_kick` rings the doorbell once per pass, not once per frame. `irq_arm` re-enables completion interrupts. After it, netd polls RX once more before it waits, so a frame that landed during the re-arm is not stranded. The fold task (#4875) armed on every pass and never masked, so the IRQ latch held that frame. Since #4876 a pass masks while it drains, and the poll after the arm is what catches it ("The drain loop" below).
 
 ENA and e1000e implement `Nic` later. Neither moves in this decision: ENA stays an in-kernel `NetDevice`. The e1000e plan (82574L in QEMU, I218-V on the X99) is `E1000E.md` (#4862).
 
@@ -167,12 +174,23 @@ The implementation is PR 8 in `RING1_DRIVER.md` (#4875).
 
 **As built (#4875).** Where the code made a choice the text above leaves open:
 
-- **The NIC library.** `nic/src/virtio.ritz` is `VirtioNic`. netd maps the windows and allocates four DMA runs: each queue's rings at the largest size the driver programs (`VIRTQ_MAX_SIZE`), and the two 32-buffer pools. `VirtioNic.up` programs the device over them. An `RxFrame` or `TxFrame` token names the descriptor and the buffer. `tx_buffer` records the buffer as busy on its descriptor when it hands it out, so it is never handed out twice before the device returns it. `tx_submit` refuses a runt or a frame past the buffer and takes the buffer back. `tx_kick` rings each doorbell that has something new, the RX queue's for buffers `rx_release` reposted and the TX queue's for submitted frames, once per pass. The driver never sets `VRING_AVAIL_F_NO_INTERRUPT`, so `irq_arm` only clears it, and a completion during the pass stays on the IRQ latch: the next `DrvIrqWait` returns at once, and netd needs no second RX poll.
+- **The NIC library.** `nic/src/virtio.ritz` is `VirtioNic`. netd maps the windows and allocates four DMA runs: each queue's rings at the largest size the driver programs (`VIRTQ_MAX_SIZE`), and the two 32-buffer pools. `VirtioNic.up` programs the device over them. An `RxFrame` or `TxFrame` token names the descriptor and the buffer. `tx_buffer` records the buffer as busy on its descriptor when it hands it out, so it is never handed out twice before the device returns it. `tx_submit` refuses a runt or a frame past the buffer and takes the buffer back. `tx_kick` rings each doorbell that has something new, the RX queue's for buffers `rx_release` reposted and the TX queue's for submitted frames, once per pass. The driver never sets `VRING_AVAIL_F_NO_INTERRUPT`, so `irq_arm` only clears it, and a completion during the pass stays on the IRQ latch: the next `DrvIrqWait` returns at once, and netd needs no second RX poll. (#4876 changes this: "The drain loop" below.)
 - **Building in place.** The stack builds each frame in a `TxFrame` the NIC handed out (`NetSvc.out_buf`), and `send_frame` submits it there. While every buffer is in flight or the pending-TX queue is not empty, the frame is built in the private buffer and copied: into the queue, or into a buffer when one is free.
 - **The seat.** `system/src/seat.ritz` is netd's half of the frame object until the handoff, generic over `Nic`. A frame that finds the RX ring full stays on the NIC, not released, and goes first on the next pass. A TX slot with no free device buffer stays on the ring. `seat_hand_over` is the drain: the kernel's TX slots through the stack's send, then every RX slot from the kernel's `rx_read`, and any frame a full ring left on the NIC, through the stack. netd logs `[netd] seat taken: T TX and R RX frames from the kernel`.
 - **The records.** `DriverBoot` is at `DRIVER_BOOT_OFF` (0x40) of the link page, the first cache line past `link_seq`. The address page is granted and not mapped. netd `ShmMap`s it when its `ATTACH` arrives and checks `ServiceBoot` there, at whatever address that returns. `ServiceBoot.frame` is 0, because `DriverBoot` names the frame object. App `ATTACH` records that arrive in the same wait as the address page are attached once the service runs.
 - **The wait.** With every timer far off, netd's deadline is `WAIT_IDLE_MS`, which `DrvIrqWait` caps at 100 ms. A quiet link costs netd one wake every 100 ms.
 - **Death.** netd holds an IRQ capability, so its death retires each app exchange with `DRIVER_GONE`, not `PEER_CLOSE`. Apps detach on either. `driver_quiesce` records whether the reset read back 0 and nothing was quarantined (`drv_device_fit`, sticky). `net_netd_respawn` refuses an unfit NIC (`[net] netd not restarted: ...`) and unmasks the MSI-X entries before the grants. The first netd is spawned at step 2 and detached, like its replacements, so its exit leaves no zombie.
+
+**The drain loop (#4876).** A wake-up takes every frame that is waiting, up to a bound, not one. Taking one frame per wake-up means sleeping and being woken straight away, at a switch pair and a syscall each time. `NetSvc.service` (`system/src/netsvc.ritz`) is NAPI-shaped:
+
+- **Mask, then drain.** The pass starts with `irq_mask`. On virtio-net that sets `VRING_AVAIL_F_NO_INTERRUPT` on both queues (a hint, so a stray interrupt is a wake that finds nothing); on the e1000e it clears the queue causes from `IMS`. The config vector, or OTHER and LSC, stays live. RX is then drained with `rx_poll` until it is empty.
+- **The budget is a flush point, not a stop.** Every `RX_BUDGET` (64) frames, the replies so far leave: queued frames go into free buffers and one `tx_kick` rings the doorbell. The drain goes on, so the first frame's reply is not held behind a long burst. One kick covers every reply of the batch.
+- **Yield after `RX_FLUSHES` flush points.** At the fourth flush point (256 frames, a frame ring's worth) the pass stops with the interrupt still masked. `yield_due` is set, the wait's deadline is 0, so the wait only checks, and netd calls `Yield` after it. A flood cannot starve other processes, and the next pass drains on.
+- **Re-arm, then check once more.** Otherwise the pass runs the timers and the app exchanges, sends with one `tx_kick`, and arms the interrupt. Then it polls RX once more. A frame that landed while the interrupt was being armed may have raised none (virtio-net reads the flag when it uses a buffer; the e1000e's arm acknowledges `ICR`), so that poll takes it, masks again, and drains on. The arm's flag stores are fenced before that poll reads the used index.
+- **TX completions wake netd only while a send waits.** `irq_arm` takes `IrqOn.RxAndTx` only while the pending-TX queue holds a frame; otherwise `IrqOn.Rx`. A reply that went out needs no wake-up to say so: the next `tx_buffer` reclaims its buffer. The TX side has its own re-arm race: a buffer a waiting send needs can complete while the interrupt is masked, raising nothing, and arming afterwards does not raise it. So after the arm a pass with sends waiting moves the queue once more, and arms again for what is left. Without it the queue would sit until the next RX or the 100 ms backstop while new replies overflow it. This removes the second `DrvIrqWait` return per echo that the D9 entry counted (the TX completion), and the e1000e's TXQ0 wake.
+- **One syscall per park.** The pass's `DATA`/`SPACE` notifies to the app exchanges go in the wait's own call, `DrvNotifyWait` (231, `RING1_DRIVER.md` "Wait and notify"), not one `ShmNotify` each before a `DrvIrqWait`. Before the handoff, the seat's `DATA` and `SPACE` go in it too, as one entry. A list the kernel refuses (a handle it already dropped) is posted one `ShmNotify` at a time and the wait made with none, so one stale handle cannot stop netd.
+
+The host tests (`system/test/test_netsvc.ritz`, on `nic.loopback`, which counts masks and arms and can land a frame during an arm) cover the budget's flush point, the stop at the last flush point, the masked drain, the re-arm race and the TX arming. The kernel's done line carries `parks=` (the window's wait parks, each a wake-up), and `net_latency.sh` has a burst mode (`BURST=64`) that reports echoes per second and wake-ups and syscalls per echo ("Rollout").
 
 ## What the kernel does today
 
@@ -756,6 +774,39 @@ Round 3's in-kernel and netd-udp rows and round 5's ring rows were taken while t
 - **Fewer switches.** The netd window logs 1.33 switches per echo on the e1000e against 2.3 on virtio-net. Both are raw: with one process in the path an echo costs no switch (the D9 entry), so what is counted is the window's other wakes, and they differ by NIC. Which wakes these are was not traced.
 - **kernel-ring is slower on the e1000e.** Its medians are 506–616 µs against 329–372 µs. On that path netd is the seat's driver and pid 1's stack runs the echo, so each frame crosses the frame ring both ways. Each extra e1000e interrupt there is a wake of netd and a switch back to the seat. This is the self-test window only, before the handoff, and no production path uses it.
 - **The gate holds.** Every echo came back on every owner of both NICs, with no slow round trip on netd or netd-udp in any round.
+
+### 2026-11-28: the drain loop and DrvNotifyWait (AGAST #4876)
+
+**Setup.** `net_latency.sh` with `NIC=virtio`, on huburght (12 CPUs, WSL2, nested KVM), alternating each round between the merged netd before this change (the base, `d16c75bc7`, with only `parks=` and the burst mode applied) and the drain loop, both built before the first round, 2026-11-28T19:53Z to 20:07Z. The host was very busy with other rooms: load average 24–39 throughout, two to four times the ICMP entry's. Five burst rounds (`BURST=64`: 64 warm-up echoes, then 20 groups of 64 sent back to back, 20 ms apart, on netd only), then three single-echo rounds (20 warm-up and 200 timed, 10 ms apart, as before). The counts are raw, with each window's idle backstop wakes still in them. `parks/rt` is the window's wait parks per round trip, each a wake-up.
+
+**Single echo.** Three rounds per build, in µs. "Slow" counts round trips over 10 ms out of 200. Every echo and every datagram came back in every round.
+
+| build | owner | min | median | p99 | slow | switches/rt | syscalls/rt | parks/rt |
+|---|---|---|---|---|---|---|---|---|
+| base | wire-floor | 93 / 115 / 111 | 354 / 256 / 224 | 20301 / 19341 / 13434 | 13 / 5 / 5 | – | – | – |
+| drain | wire-floor | 81 / 112 / 99 | 237 / 265 / 271 | 24175 / 13888 / 18156 | 13 / 4 / 4 | – | – | – |
+| base | in-kernel | 474 / 421 / 404 | 1364 / 1458 / 1041 | 27138 / 36658 / 33031 | 7 / 6 / 7 | 0.00 | 0.00 | 0.00 |
+| drain | in-kernel | 532 / 429 / 425 | 2645 / 1182 / 1192 | 45836 / 26906 / 36733 | 32 / 9 / 7 | 0.00 | 0.00 | 0.00 |
+| base | kernel-ring | 527 / 615 / 681 | 2142 / 1281 / 1422 | 30685 / 23238 / 27228 | 19 / 7 / 4 | 5.26–5.30 | 5.31–5.32 | 3.25–3.28 |
+| drain | kernel-ring | 589 / 396 / 544 | 1526 / 1508 / 1337 | 32845 / 40452 / 24811 | 10 / 12 / 6 | 5.24–5.30 | 3.30–3.33 | 3.25–3.30 |
+| base | netd | 1061 / 795 / 840 | 3084 / 1675 / 1603 | 19356 / 10248 / 9778 | 19 / 4 / 2 | 2.22–2.28 | 2.31–2.35 | 2.22–2.27 |
+| drain | netd | 820 / 773 / 1070 | 1846 / 2554 / 1914 | 13506 / 13033 / 12883 | 10 / 10 / 5 | 1.34–1.35 | 1.33–1.34 | 1.33–1.34 |
+| base | netd-udp | 826 / 1171 / 1144 | 5258 / 2194 / 2202 | 22233 / 11431 / 9860 | 48 / 6 / 2 | 5.34–5.35 | 7.34–7.36 | 5.27–5.29 |
+| drain | netd-udp | 880 / 1182 / 545 | 5262 / 2646 / 1985 | 28671 / 19664 / 13333 | 51 / 16 / 13 | 4.35–4.37 | 4.34–4.37 | 4.34–4.37 |
+
+**Burst.** Five rounds per build, netd only. Echoes per second is over each group, from the first send to the last reply.
+
+| build | received/sent | echoes/s | group median µs | wake-ups/echo | syscalls/echo |
+|---|---|---|---|---|---|
+| base | 659 / 1280 / 852 / 853 / 1126 of 1280 | 406 / 2994 / 345 / 309 / 490 | 68572 / 19690 / 158664 / 173275 / 105508 | 0.34–0.64 | 0.49–1.38 |
+| drain | 1280 / 117 / 1280 / 656 / 819 of 1280 | 2174 / 236 / 779 / 699 / 434 | 22534 / 0 / 64039 / 31152 / 88289 | 0.28–0.64 | 0.34–0.72 |
+
+**Reading.**
+
+- **One syscall fewer per echo, as designed.** netd makes 1.33–1.34 syscalls per echo against 2.31–2.35: one `DrvNotifyWait` per pass instead of a `DrvIrqWait` return on the RX interrupt and another on the TX completion. TX interrupts are armed only while a send waits for a buffer, so a reply's completion no longer wakes netd. netd-udp drops 3, from 7.34–7.36 to 4.34–4.37, because netd's notify to the app and its wait are one call. kernel-ring drops 2, from 5.31–5.32 to 3.30–3.33, netd being the seat's driver there. Switches and wake-ups fall the same way: netd 2.22–2.28 to 1.33–1.35 of each, netd-udp 5.3 to 4.4.
+- **In lossless burst rounds, syscalls per echo halve.** The base's one lossless round made 1.38 per echo, and the drain loop's two made 0.64 and 0.72. Wake-ups per echo are about the same in both builds, 0.60–0.64 in lossless rounds. The wire's 64 back-to-back frames do not arrive faster than netd handles them on this host, so a wake-up rarely finds more than one or two waiting. The drain is what keeps that from costing a wake-up per frame when they do.
+- **Latency and throughput are inside the noise.** At this load the floor's p99 is 13–24 ms and every guest owner has slow round trips in both builds. netd's single-echo medians are 1.6–3.1 ms on the base and 1.8–2.6 ms with the drain loop, five times the D9 entry's quiet medians. The burst rounds lose echoes in four of five base rounds and three of five drain rounds, the in-kernel stack's single-echo rounds slow as much, and the echoes/s spread (236–2994) is the host's. A quiet-host rerun is what would show the time saved. These rounds show only that it is not worse.
+- **What is left.** Interrupt moderation on the e1000e (`ITR`) is not set. The drain loop takes what one interrupt delivers, but each cause still raises its own. Polling on a dedicated core (#4877) is next.
 
 ## Open questions
 

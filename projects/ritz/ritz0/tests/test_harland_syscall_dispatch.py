@@ -131,6 +131,10 @@ ABI = {
     # ShmWait (229) and ShmNotify (230): the wait set's shm latches and inbox
     # (#4727, RING1_DRIVER.md "Wait and notify").
     "ShmWait": 229, "ShmNotify": 230,
+    # DrvNotifyWait (231): ShmNotify for each listed exchange, then
+    # DrvIrqWait, in one call, as seL4's ReplyRecv (#4876, RING1_DRIVER.md
+    # "Wait and notify").
+    "DrvNotifyWait": 231,
     "Smp": 254,
     # The smp-user boot test (AGAST #4881): one forwarded, one SYS_LOCAL.
     "SmpUser": 253, "SmpUserLocal": 252,
@@ -149,7 +153,7 @@ DISPATCHED = {
     "CapCheck", "Mmap", "Munmap", "Getcwd", "Chdir", "InputPoll", "InputRead",
     "AcpiPoweroff", "FbInfo", "FbMap", "Lseek", "Mkdir", "TtyGetattr", "TtySetattr", "TtySetfg",
     "Sync", "Smp", "ShmMap", "DrvIrqWait", "DrvMmioMap", "DrvDmaAlloc", "DrvDmaFree", "NetInfo", "NetAddr", "NetAttach", "Poll",
-    "ShmWait", "ShmNotify", "NetPublish",
+    "ShmWait", "ShmNotify", "NetPublish", "DrvNotifyWait",
     "Stat", "Fstat", "SmpUser", "SmpUserLocal", "Getdents64",
     "Rmdir", "Unlink", "Pipe", "SpawnIo",
 }
@@ -429,7 +433,7 @@ def test_every_declared_syscall_is_dispatched():
 # docs/SMP_USER.md §2 "Which syscalls run on the AP" (AGAST #4879): exactly
 # these may run on an AP. A new entry needs the doc's row-by-row reason.
 SYS_LOCAL_ALLOWLIST = {
-    "Getpid", "Yield", "ShmWait", "ShmNotify", "DrvIrqWait",
+    "Getpid", "Yield", "ShmWait", "ShmNotify", "DrvIrqWait", "DrvNotifyWait",
     "CapInfo", "CapCheck", "CapDerive", "Mmap", "Munmap", "DebugPrint", "Smp",
     "SmpUserLocal",
 }

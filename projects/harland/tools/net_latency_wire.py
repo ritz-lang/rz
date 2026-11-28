@@ -20,6 +20,15 @@ owners is the guest's. With --udp PORT it sends UDP datagrams to PORT
 instead (the guest's /bin/udp-echo through netd) and times each one until
 the same payload comes back. It prints one JSON object: the owner, the counts and
 min / median / p99 in microseconds over the COUNT timed echoes.
+
+With --burst B (AGAST #4876) it sends the echoes in groups of B, each
+group back-to-back without waiting for a reply, then waits for the group's
+replies (or the timeout) before the next group, INTERVAL after the
+group's first send. The JSON then carries the rate: the timed groups'
+replies over the time those groups took, from first send to last reply
+(a group that lost an echo ends at its last reply, not at the timeout, so
+a loss is counted as a loss and not as idle time), and each group's min /
+median time.
 """
 
 from __future__ import annotations
@@ -55,6 +64,7 @@ READY_RE = re.compile(
 )
 DONE_RE = re.compile(
     rb"\[net-latency\] done owner=(\S+) switches=(\d+) cr3=(\d+) syscalls=(\d+)"
+    rb"(?: parks=(\d+))?"
 )
 ECHOES_RE = re.compile(
     rb"\[net-latency\] echoes owner=(\S+) requests=(\d+) replies=(\d+)"
@@ -185,6 +195,74 @@ def summarize(rtts_us: list[float], sent: int) -> dict:
     return out
 
 
+def burst_groups(count: int, burst: int) -> list[int]:
+    """`count` echoes as groups of `burst`, the last one shorter."""
+    return [min(burst, count - i) for i in range(0, count, burst)]
+
+
+def burst_summary(
+    durations_ns: list[int], received: int, sent: int, burst: int
+) -> dict:
+    """The burst mode's result: the replies over the time the timed groups
+    took (`durations_ns`, first send to last reply or timeout), and the
+    groups' min / median time in microseconds."""
+    total_s = sum(durations_ns) / 1e9
+    out = {
+        "burst": burst,
+        "groups": len(durations_ns),
+        "sent": sent,
+        "received": received,
+        "lost": sent - received,
+        "echoes_per_s": received / total_s if total_s > 0 else 0.0,
+    }
+    if durations_ns:
+        s = sorted(d / 1000.0 for d in durations_ns)
+        n = len(s)
+        out["group_min_us"] = s[0]
+        out["group_median_us"] = s[n // 2] if n % 2 else (s[n // 2 - 1] + s[n // 2]) / 2
+    return out
+
+
+def run_burst(wire: Wire, args, guest_mac: bytes, guest_ip: bytes, body: bytes) -> dict:
+    """WARMUP then COUNT echoes in groups of args.burst (module docstring)."""
+    seq = 0
+    durations: list[int] = []
+    received = 0
+    sent = 0
+    for timed, group in [(False, g) for g in burst_groups(args.warmup, args.burst)] + [
+        (True, g) for g in burst_groups(args.count, args.burst)
+    ]:
+        want = set()
+        frames = []
+        for _ in range(group):
+            s16 = seq & 0xFFFF
+            frames.append(
+                echo_request(HOST_MAC, guest_mac, HOST_IP, guest_ip, ECHO_ID, s16, body)
+            )
+            want.add((ECHO_ID, s16))
+            seq += 1
+        started = time.perf_counter_ns()
+        for f in frames:
+            wire.send(f)
+
+        last = [started]
+
+        def is_reply(f: bytes, want: set = want, last: list = last) -> bool:
+            r = echo_reply_of(f, HOST_IP)
+            if r in want:
+                want.discard(r)
+                last[0] = time.perf_counter_ns()
+            return not want
+
+        wire.recv_until(started + int(args.reply_timeout_ms * 1e6), is_reply)
+        if timed:
+            durations.append(last[0] - started)
+            received += group - len(want)
+            sent += group
+        wire.recv_until(started + int(args.interval_ms * 1e6), None)
+    return burst_summary(durations, received, sent, args.burst)
+
+
 def ready_lines(serial: bytes) -> list[tuple[str, str, int]]:
     """Every "[net-latency] ready" line in `serial`: (owner, ip, window_ms)."""
     return [(o.decode(), ip.decode(), int(w)) for o, ip, w in READY_RE.findall(serial)]
@@ -193,10 +271,12 @@ def ready_lines(serial: bytes) -> list[tuple[str, str, int]]:
 def done_counts(serial: bytes) -> dict[str, dict[str, int]]:
     """Each owner's window counters from the done and echoes lines."""
     out: dict[str, dict[str, int]] = {}
-    for owner, sw, cr3, sc in DONE_RE.findall(serial):
-        out.setdefault(owner.decode(), {}).update(
-            switches=int(sw), cr3=int(cr3), syscalls=int(sc)
-        )
+    for owner, sw, cr3, sc, parks in DONE_RE.findall(serial):
+        row = out.setdefault(owner.decode(), {})
+        row.update(switches=int(sw), cr3=int(cr3), syscalls=int(sc))
+        # A kernel before #4876 logs no parks: leave it out, not 0.
+        if parks:
+            row["parks"] = int(parks)
     for owner, req, rep in ECHOES_RE.findall(serial):
         out.setdefault(owner.decode(), {}).update(requests=int(req), replies=int(rep))
     return out
@@ -276,6 +356,12 @@ def main() -> int:
         help="send UDP datagrams to PORT and time the echo, not ICMP",
     )
     ap.add_argument(
+        "--burst",
+        type=int,
+        metavar="B",
+        help="send ICMP echoes B at a time, back-to-back, and report the rate",
+    )
+    ap.add_argument(
         "--dump", help="write each timed echo's RTT (us, send order) here, one per line"
     )
     args = ap.parse_args()
@@ -288,6 +374,11 @@ def main() -> int:
     guest_ip = socket.inet_aton(ip)
     guest_mac = bytes.fromhex(args.guest_mac.replace(":", ""))
     body = bytes(range(56))
+    if args.burst:
+        out = {"owner": args.owner, "ip": ip, "warmup": args.warmup}
+        out.update(run_burst(wire, args, guest_mac, guest_ip, body))
+        print(json.dumps(out))
+        return 0
     rtts: list[float] = []
     for seq in range(args.warmup + args.count):
         if args.udp is None:
