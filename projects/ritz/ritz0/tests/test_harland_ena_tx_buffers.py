@@ -780,7 +780,7 @@ def _run(tmp_path, src):
     link = fast_link.clang(
         [
             "clang",
-            "-Wno-override-module",
+            "--target=x86_64-unknown-linux-gnu",
             *objs,
             "-o",
             str(exe),

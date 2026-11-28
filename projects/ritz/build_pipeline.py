@@ -265,10 +265,17 @@ def _stderr_tail(stderr: str, lines: int = CLANG_OBJ_STDERR_TAIL) -> str:
     return "\n".join(tail)
 
 
+# The triple a hosted module declares: ritz0's and ritz1's default --target,
+# and the runtime shim's. Every hosted `.ll` compile names it (AGAST #4978):
+# with no --target clang compiles for its own default triple
+# (`x86_64-pc-linux-gnu` on Ubuntu) and warns -Woverride-module on every
+# module that declares another one.
+HOSTED_TRIPLE = "x86_64-unknown-linux-gnu"
+
 # The per-module object compile. Part of every artifact-store key
 # (`cas_module_key`), so changing it can never return an object built with the
 # old flags.
-OBJ_CLANG_FLAGS = ["-c", "-O2", "-fPIC", *FREESTANDING_FLAGS]
+OBJ_CLANG_FLAGS = ["-c", f"--target={HOSTED_TRIPLE}", "-O2", "-fPIC", *FREESTANDING_FLAGS]
 
 
 def _run_bounded(cmd: List[str], timeout: int, mem_mb: int) -> Tuple[Optional[int], str, str]:
@@ -810,7 +817,7 @@ def ensure_runtime_object(obj_path: Path) -> bool:
     tmp_path = obj_path.with_name(f".{obj_path.name}.{os.getpid()}.tmp")
     tmp_stamp = stamp_path.with_name(f".{stamp_path.name}.{os.getpid()}.tmp")
     try:
-        error = compile_ll_to_obj(ll_path, tmp_path, ll_path, RUNTIME_OBJ_FLAGS)
+        error = compile_ll_to_obj(ll_path, tmp_path, ll_path, runtime_obj_flags(ll_path))
         if error is not None:
             print(f"  ✗ Failed to build runtime object {obj_path.name}:\n{error}",
                   file=sys.stderr)
@@ -827,9 +834,20 @@ def ensure_runtime_object(obj_path: Path) -> bool:
     return True
 
 
-# The shim's object flags: the shim is compiled with `-c` alone (no -O2, no
-# -fPIC), as `clang -c -o <shim>.o <shim>.ll` always compiled it.
+# The shim's object flags: `-c` alone (no -O2, no -fPIC), as `clang -c -o
+# <shim>.o <shim>.ll` always compiled it. runtime_obj_flags adds the triple.
 RUNTIME_OBJ_FLAGS = ["-c"]
+
+_TRIPLE_LINE = re.compile(r'^target triple = "([^"]+)"$', re.M)
+
+
+def runtime_obj_flags(ll_path: Path) -> List[str]:
+    """RUNTIME_OBJ_FLAGS and `--target=` the triple the shim declares
+    (AGAST #4978): the hosted shim's is HOSTED_TRIPLE, harland's
+    `x86_64-unknown-none`. Without it clang compiles for its own default
+    and warns -Woverride-module."""
+    found = _TRIPLE_LINE.search(ll_path.read_text())
+    return [*RUNTIME_OBJ_FLAGS, *([f"--target={found.group(1)}"] if found else [])]
 
 
 def runtime_stamp_path(obj_path: Path) -> Path:
@@ -1855,17 +1873,45 @@ def compile_library(lib: LibraryConfig, out_dir: Path, *, keep_artifacts: bool =
             shutil.rmtree(artifact_dir, ignore_errors=True)
 
 
+# The triple a `*-uefi` [[bin]]'s modules compile for: the Windows x64 ABI,
+# COFF objects for lld-link.
+UEFI_TRIPLE = "x86_64-unknown-windows-gnu"
+
+
+# The vendors LLVM's Triple parser knows. A triple whose second component is
+# none of them names no vendor, and clang's spelling inserts `unknown`.
+_TRIPLE_VENDORS = {"unknown", "pc", "apple", "scei", "sie", "fsl", "ibm",
+                   "img", "mti", "nvidia", "csr", "amd", "mesa", "suse", "oe"}
+
+
+def normalize_triple(triple: str) -> str:
+    """`triple` as clang spells it: `x86_64-none-elf` is
+    `x86_64-unknown-none-elf` (`clang --target=<t> -print-target-triple`;
+    test_override_module.py holds the two to agree).
+
+    clang compares a module's `target triple` with its normalized --target
+    string, so a module declaring `x86_64-none-elf` compiled with that same
+    --target still printed -Woverride-module (AGAST #4978). The compiler and
+    clang are both handed this spelling."""
+    parts = triple.split("-")
+    if len(parts) >= 2 and parts[1] not in _TRIPLE_VENDORS:
+        parts.insert(1, "unknown")
+    return "-".join(parts)
+
+
 def freestanding_target(bin_config: BinaryConfig) -> Target:
     """The Target a freestanding [[bin]] compiles its modules for.
 
     Its object flags are its own (no -O2, a --target triple), so its objects
-    never share a store entry with a hosted build of the same source.
+    never share a store entry with a hosted build of the same source. The
+    compiler's --target and clang's are one triple (AGAST #4978), the one
+    the module then declares: any other and clang overrides it.
     """
     target = bin_config.target or "x86_64-none-elf"
     if "uefi" in target.lower():
-        # UEFI: compile for Windows x64 ABI (produces COFF objects for lld-link)
+        target = UEFI_TRIPLE
         clang_flags = [
-            "--target=x86_64-unknown-windows-gnu",  # Windows x64 target for COFF
+            f"--target={target}",  # Windows x64 target for COFF
             "-fshort-wchar",      # UEFI uses 16-bit wchar
             "-mno-red-zone",      # Required for UEFI
             "-fno-stack-protector",
@@ -1880,6 +1926,7 @@ def freestanding_target(bin_config: BinaryConfig) -> Target:
         # -avx), and the object's store key never said which host built it
         # (AGAST #4965). -mno-avx stays as a belt over a baseline change.
         harland = bin_config.target_os == "harland"
+        target = normalize_triple(target)
         clang_flags = [
             f"--target={target}",
             *FREESTANDING_FLAGS,

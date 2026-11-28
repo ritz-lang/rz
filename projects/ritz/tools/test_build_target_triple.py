@@ -64,7 +64,8 @@ def test_a_kernel_module_passes_its_triple(buildpy, monkeypatch, tmp_path, compi
     _with_binaries(buildpy, monkeypatch, tmp_path)
     target, src = _kernel_target(buildpy, tmp_path)
     cmd = buildpy.module_compile_cmd(compiler, src, tmp_path / "m.ll", target)
-    assert _target_arg(cmd) == "x86_64-none-elf", cmd
+    # clang's spelling of the [[bin]]'s x86_64-none-elf (AGAST #4978).
+    assert _target_arg(cmd) == "x86_64-unknown-none-elf", cmd
 
 
 @pytest.mark.parametrize("compiler", COMPILERS)

@@ -81,7 +81,7 @@ def _run(tmp_path, src):
     (tmp_path / "t.ritz").write_text(src + CPU_HOOKS)
     objs.insert(0, str(_compile(tmp_path, tmp_path / "t.ritz", "t")))
     exe = tmp_path / "t"
-    link = subprocess.run(["clang", "-Wno-override-module", *objs, "-o", str(exe),
+    link = subprocess.run(["clang", "--target=x86_64-unknown-linux-gnu", *objs, "-o", str(exe),
                            "-nostdlib", "-no-pie"], capture_output=True, text=True, check=False)
     assert link.returncode == 0, f"link failed:\n{link.stderr[-3000:]}"
     return subprocess.run([str(exe)], capture_output=True, timeout=60, check=False).returncode

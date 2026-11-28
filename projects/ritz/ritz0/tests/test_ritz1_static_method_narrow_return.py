@@ -117,7 +117,7 @@ def _build_and_run(compiler, tmp_path, src):
     out = proc.stdout + proc.stderr
     assert proc.returncode == 0 and ll.exists(), f"{compiler} failed to compile:\n{out[-2000:]}"
     exe = tmp_path / f"t_{compiler}"
-    link_cmd = ["clang", "-Wno-override-module", str(ll), "-o", str(exe), "-nostdlib", "-no-pie"]
+    link_cmd = ["clang", "--target=x86_64-unknown-linux-gnu", str(ll), "-o", str(exe), "-nostdlib", "-no-pie"]
     if compiler != "ritz0":
         link_cmd.insert(1, str(RITZ_START))
     link = fast_link.clang(link_cmd, capture_output=True, text=True)

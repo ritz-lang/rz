@@ -280,7 +280,7 @@ def test_matching_struct_ptr_arg_accepted(compiler, case, tmp_path):
         # cannot link on its own.  Accepting it is the point.
         return
     exe = tmp_path / f"t_{compiler}"
-    link_cmd = ["clang", "-Wno-override-module", str(ll), "-o", str(exe), "-nostdlib", "-no-pie"]
+    link_cmd = ["clang", "--target=x86_64-unknown-linux-gnu", str(ll), "-o", str(exe), "-nostdlib", "-no-pie"]
     if compiler != "ritz0":
         link_cmd.insert(1, str(RITZ_START))
     link = fast_link.clang(link_cmd, capture_output=True, text=True)

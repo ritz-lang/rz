@@ -604,7 +604,7 @@ def run_block(block: Block, workdir: Path, stem: str, compiler: str = "ritz0") -
     exe = workdir / f"{stem}.exe"
     start = [] if compiler == "ritz0" else [str(RITZ1_START)]
     link = subprocess.run(
-        ["clang", "-Wno-override-module", "-O0", str(workdir / f"{stem}.ll"), *start,
+        ["clang", "--target=x86_64-unknown-linux-gnu", "-O0", str(workdir / f"{stem}.ll"), *start,
          "-o", str(exe), "-nostdlib", "-no-pie"],
         capture_output=True, text=True, timeout=120,
     )

@@ -171,7 +171,9 @@ REQUIRES_CPU = {
     "test_simd": ["pclmulqdq", "sse4_1"],
 }
 
-CLANG_C = ["clang", "-c", "-O2", "-march=native"]
+# --target: the triple every hosted module declares (build_pipeline.HOSTED_TRIPLE);
+# without it clang overrides it with its own default (AGAST #4978).
+CLANG_C = ["clang", "-c", "--target=x86_64-unknown-linux-gnu", "-O2", "-march=native"]
 
 _MARKER_RE = re.compile(r"^\s*\[\[test\]\]\s*$", re.MULTILINE)
 _FN_RE = re.compile(r"^fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*\)\s*(?:->\s*(\w+))?\s*$")

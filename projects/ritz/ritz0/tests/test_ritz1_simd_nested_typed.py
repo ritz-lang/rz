@@ -139,7 +139,7 @@ def _ritz1_run(tmp_path: Path, name: str, program: str, ritz_start: Path) -> int
         [
             "clang",
             "-nostdlib",
-            "-Wno-override-module",
+            "--target=x86_64-unknown-linux-gnu",
             str(ll),
             str(ritz_start),
             "-o",

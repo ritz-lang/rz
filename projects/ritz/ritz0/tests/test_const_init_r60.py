@@ -272,7 +272,7 @@ def _link(compiler, ll, exe, work):
     cmd = ["clang"]
     if compiler != "ritz0":
         cmd.append(str(RITZ_START))
-    cmd += ["-Wno-override-module", str(ll), "-o", str(exe), "-nostdlib", "-no-pie"]
+    cmd += ["--target=x86_64-unknown-linux-gnu", str(ll), "-o", str(exe), "-nostdlib", "-no-pie"]
     return fast_link.clang(cmd, cwd=work, capture_output=True, text=True)
 
 

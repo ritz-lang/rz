@@ -69,7 +69,7 @@ def _fast_mode(monkeypatch):
 
 
 @pytest.mark.parametrize("pie", [["-no-pie"], []], ids=["no_pie", "pie"])
-@pytest.mark.parametrize("warn", [["-w"], ["-Wno-override-module"]], ids=["w", "override"])
+@pytest.mark.parametrize("warn", [["-w"], ["--target=x86_64-unknown-linux-gnu"]], ids=["w", "target"])
 def test_ritz0_ir_links_fast_and_runs(tmp_path, pie, warn):
     ll = _ritz0_ll(tmp_path)
     exe = tmp_path / "fast"
@@ -93,7 +93,7 @@ def test_ritz1_ir_with_the_start_object(tmp_path, ritz1_bin):
     ll = _ritz1_ll(tmp_path, ritz1_bin)
     exe = tmp_path / "fast1"
     before = _counts()
-    link = fast_link.clang(["clang", "-Wno-override-module", str(RITZ_START), str(ll),
+    link = fast_link.clang(["clang", "--target=x86_64-unknown-linux-gnu", str(RITZ_START), str(ll),
                             "-o", str(exe), "-nostdlib", "-no-pie"],
                            cwd=tmp_path, capture_output=True, text=True)
     assert link.returncode == 0, link.stderr

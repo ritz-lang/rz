@@ -92,7 +92,7 @@ def _o2(compiler, tmp_path, src, name):
                           capture_output=True, text=True, check=False)
     assert proc.returncode == 0, f"{compiler}: llvm-link failed:\n{proc.stderr[-3000:]}"
     out = tmp_path / f"{name}_{compiler}.O2.ll"
-    proc = subprocess.run(["clang", "-Wno-override-module", "-O2", "-S", "-emit-llvm",
+    proc = subprocess.run(["clang", "--target=x86_64-unknown-linux-gnu", "-O2", "-S", "-emit-llvm",
                            str(linked), "-o", str(out)], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, f"{compiler}: clang -O2 failed:\n{proc.stderr[-3000:]}"
     return out.read_text()
@@ -199,7 +199,7 @@ def test_secure_zero_exact_range(compiler, tmp_path):
     if compiler != "ritz0":
         objs.insert(0, str(RITZ_START))
     exe = tmp_path / f"exact_{compiler}"
-    link = fast_link.clang(["clang", "-Wno-override-module", *objs, "-o", str(exe),
+    link = fast_link.clang(["clang", "--target=x86_64-unknown-linux-gnu", *objs, "-o", str(exe),
                             "-nostdlib", "-no-pie"], capture_output=True, text=True, check=False)
     assert link.returncode == 0, f"{compiler}: link failed:\n{link.stderr[-3000:]}"
     assert subprocess.run([str(exe)], timeout=60, check=False).returncode == 42

@@ -205,7 +205,7 @@ def test_program_runs_correctly(tmp_path, opt):
     exe = tmp_path / "prog"
     try:
         link = subprocess.run(
-            ["clang", opt, "-nostdlib", "-Wno-override-module",
+            ["clang", opt, "-nostdlib", "--target=x86_64-unknown-linux-gnu",
              str(tmp_path / "prog.ll"), "-o", str(exe)],
             capture_output=True, text=True, timeout=CLANG_TIMEOUT_S,
             preexec_fn=_limit_mem)

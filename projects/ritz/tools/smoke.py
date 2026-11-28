@@ -297,7 +297,9 @@ def self_compile(ritz1: Path = RITZ1_BIN, src: Path = SELF_COMPILE_SRC,
         if not ll.is_file() or not re.search(r"^define ", ll.read_text(), re.M):
             print(f"  {ritz1.name} exited 0 but {ll.name} defines no function", file=out)
             return 1
-        return _run(["clang", "-c", str(ll), "-o", str(ll.with_suffix(".o"))],
+        # The module's triple (build_pipeline.HOSTED_TRIPLE, AGAST #4978).
+        return _run(["clang", "-c", "--target=x86_64-unknown-linux-gnu", str(ll),
+                     "-o", str(ll.with_suffix(".o"))],
                     out=out, timeout=120)
 
 

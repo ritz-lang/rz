@@ -58,7 +58,7 @@ def _ir(compiler: str, tmp_path: Path, src: str) -> str:
 def _run(compiler: str, tmp_path: Path, src: str) -> int:
     _ir(compiler, tmp_path, src)
     exe = tmp_path / f"t_{compiler}"
-    cmd = ["clang", "-Wno-override-module", "-O0", str(tmp_path / "t.ll"), "-o", str(exe),
+    cmd = ["clang", "--target=x86_64-unknown-linux-gnu", "-O0", str(tmp_path / "t.ll"), "-o", str(exe),
            "-nostdlib", "-no-pie"]
     if compiler in ("ritz1", "ritz1_selfhosted"):
         cmd.insert(1, str(RITZ_START))

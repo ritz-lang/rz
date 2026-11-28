@@ -40,7 +40,7 @@ def _run_full(compiler, tmp_path, src):
     if compiler != "ritz0":
         objs.insert(0, str(RITZ_START))
     exe = tmp_path / f"t_{compiler}"
-    link = fast_link.clang(["clang", "-Wno-override-module", *objs, "-o", str(exe),
+    link = fast_link.clang(["clang", "--target=x86_64-unknown-linux-gnu", *objs, "-o", str(exe),
                            "-nostdlib", "-no-pie"], capture_output=True, text=True)
     assert link.returncode == 0, f"{compiler}: link failed:\n{link.stderr[-3000:]}"
     proc = subprocess.run([str(exe)], capture_output=True, text=True, timeout=60,

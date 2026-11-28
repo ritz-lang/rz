@@ -336,7 +336,7 @@ def test_asm_block_runs_o2(compiler, tmp_path, name):
     exe = tmp_path / "main"
     # ritz0's IR defines its own `_start`; ritz1's links the runtime's.
     start = [] if compiler == "ritz0" else [str(RITZ_START)]
-    link = subprocess.run(["clang", "-O2", "-Wno-override-module", *start, str(ll), "-o", str(exe),
+    link = subprocess.run(["clang", "-O2", "--target=x86_64-unknown-linux-gnu", *start, str(ll), "-o", str(exe),
                            "-nostdlib", "-no-pie"], check=False, capture_output=True, text=True, timeout=300)
     assert link.returncode == 0, link.stderr[-2000:]
     assert subprocess.run([str(exe)], check=False, timeout=60).returncode == want

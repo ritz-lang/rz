@@ -54,7 +54,7 @@ pytestmark = pytest.mark.integration
 # build.py's compile_ll_to_obj flags (AGAST #1731), and nothing else. In
 # particular no -march=native / -msha / -maes / -mpclmul.
 OBJ_FLAGS = ["-c", "-O2", "-fPIC", "-ffreestanding", "-fno-builtin",
-             "-Wno-override-module"]
+             "--target=x86_64-unknown-linux-gnu"]
 CLANG_TIMEOUT_S = 120
 CLANG_MEM_BYTES = 2 * 1024 * 1024 * 1024
 

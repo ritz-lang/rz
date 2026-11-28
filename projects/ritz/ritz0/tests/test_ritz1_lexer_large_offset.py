@@ -144,7 +144,7 @@ def test_token_start_survives_a_position_past_4gib(lexer_objects, buf, n, kind, 
 
     exe = case / "probe"
     link = subprocess.run(
-        ["clang", "-O0", "-nostdlib", "-static", "-Wno-override-module",
+        ["clang", "-O0", "-nostdlib", "-static", "--target=x86_64-unknown-linux-gnu",
          str(probe_ll), *map(str, lls), "-o", str(exe)],
         capture_output=True, text=True, timeout=300,
     )

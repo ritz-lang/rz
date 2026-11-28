@@ -152,7 +152,7 @@ def test_module_helpers_have_no_fn_drop_glue(ritz1_bin, tmp_path):
         + "\n".join(f"{sym}: {labs}" for sym, labs in sorted(stale.items())))
 
     check = subprocess.run(
-        ["clang", "-c", "-Wno-override-module", str(ll), "-o", str(tmp_path / "h.o")],
+        ["clang", "-c", "--target=x86_64-unknown-linux-gnu", str(ll), "-o", str(tmp_path / "h.o")],
         cwd=tmp_path,
         capture_output=True,
         text=True,

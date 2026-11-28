@@ -418,7 +418,7 @@ def _compile(compiler, tmp_path, name, src):
 
 def _link(compiler, ll, work):
     exe = work / "main"
-    cmd = ["clang", "-Wno-override-module", str(ll), "-o", str(exe), "-nostdlib", "-no-pie"]
+    cmd = ["clang", "--target=x86_64-unknown-linux-gnu", str(ll), "-o", str(exe), "-nostdlib", "-no-pie"]
     if compiler != "ritz0":
         cmd.insert(1, str(RITZ_START))
     return fast_link.clang(cmd, cwd=work, capture_output=True, text=True), exe
@@ -527,7 +527,7 @@ def test_a_ritzlib_method_argument_read_right_compiles(tmp_path, compiler):
     string need ritzlib.memory's objects, which only build.py links."""
     comp, ll, work = _compile(compiler, tmp_path, "ufcs_reads", UFCS + _main(UFCS_READS, CALL_F))
     assert comp.returncode == 0 and ll.exists(), (comp.stdout + comp.stderr)[-2000:]
-    cc = subprocess.run(["clang", "-c", "-Wno-override-module", str(ll), "-o", str(work / "main.o")],
+    cc = subprocess.run(["clang", "-c", "--target=x86_64-unknown-linux-gnu", str(ll), "-o", str(work / "main.o")],
                         capture_output=True, text=True)
     assert cc.returncode == 0, cc.stderr[-2000:]
 

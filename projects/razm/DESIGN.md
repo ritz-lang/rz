@@ -174,7 +174,7 @@ Any other flag is an error. `-mcmodel=large` together with `-fPIC` is an error. 
 
 ## Triples
 
-All four ELF triples are the same SysV AMD64 ABI. Objects from any mix of them link. The Linux shim's module triple is `x86_64-pc-linux-gnu`. ritz1's module triple is `x86_64-unknown-linux-gnu` (`emitter.ritz` writes that string; `--target` on ritz changes trap lowering, not this default line). Hosted `clang -c` passes no `--target`, and clang 21 overrides that module triple with the host triple `x86_64-pc-linux-gnu` (`-Woverride-module`). The override does not change the ABI. Harland's shim is `x86_64-unknown-none`. The kernel bin is `x86_64-none-elf`. Indium userspace is `x86_64-unknown-none`. ELF has no triple field; rllvm records the ABI as EM_X86_64, SysV.
+All four ELF triples are the same SysV AMD64 ABI. Objects from any mix of them link. The Linux shim's module triple, and a hosted module's from ritz0 or ritz1, is `x86_64-unknown-linux-gnu` (`build_pipeline.HOSTED_TRIPLE`); a freestanding module declares the `--target` it was compiled for, in clang's spelling (`x86_64-none-elf` is `x86_64-unknown-none-elf`). Every `clang -c` of a `.ll` passes that same triple as `--target`, so clang never overrides a module's (AGAST #4978). Harland's shim is `x86_64-unknown-none`. The kernel bin is `x86_64-none-elf`. Indium userspace is `x86_64-unknown-none`. ELF has no triple field; rllvm records the ABI as EM_X86_64, SysV.
 
 | Triple | rllvm |
 |---|---|

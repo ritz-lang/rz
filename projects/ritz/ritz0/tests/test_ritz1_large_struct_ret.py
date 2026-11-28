@@ -122,7 +122,7 @@ def _ritz0_ll(tmp_path: Path, name: str, program: str) -> Path:
 def _o2_object(ll: Path) -> Path:
     obj = ll.with_suffix(".o")
     r = _clang_bounded(
-        ["-c", "-O2", "-Wno-override-module", str(ll), "-o", str(obj)], ll.parent
+        ["-c", "-O2", "--target=x86_64-unknown-linux-gnu", str(ll), "-o", str(obj)], ll.parent
     )
     assert r.returncode == 0, (
         f"clang -O2 on {ll.name} failed or blew the "
@@ -459,6 +459,7 @@ def test_ritz1_call_paths_run_at_O2(ritz1_bin, tmp_path):
 
 # %Big for MID: 4 x {i32, [32 x i8], [128 x i8], i32, i32} + i32.
 FC_TYPES = """\
+target triple = "x86_64-unknown-linux-gnu"
 %Row = type {i32, [32 x i8], [128 x i8], i32, i32}
 %Big = type {[4 x %Row], i32}
 """
@@ -539,6 +540,7 @@ def test_ritz1_sret_callee_links_first_class_caller(ritz1_bin, tmp_path):
     # _start that exits with main's result.
     start = tmp_path / "start.ll"
     start.write_text(
+        'target triple = "x86_64-unknown-linux-gnu"\n'
         "declare i32 @main()\n"
         "define void @_start() {\n"
         "  %r = call i32 @main()\n"

@@ -71,7 +71,7 @@ def test_intrinsic_declarations_are_left_alone(tmp_path):
 def test_O2_keeps_the_realloc_call_and_its_null_check(tmp_path):
     _emit(tmp_path)
     opt = subprocess.run(
-        ["clang", "-O2", "-S", "-emit-llvm", "-Wno-override-module",
+        ["clang", "-O2", "-S", "-emit-llvm", "--target=x86_64-unknown-linux-gnu",
          str(tmp_path / "t.ll"), "-o", "-"],
         capture_output=True, text=True)
     assert opt.returncode == 0, opt.stderr

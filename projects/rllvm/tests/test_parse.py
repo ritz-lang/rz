@@ -26,10 +26,18 @@ ROUND_TRIP = ["fixtures/subset.ll", *CORPUS_FILES]
 HEAD = 'target triple = "x86_64-unknown-linux-gnu"\n'
 
 
+TRIPLE = re.compile(r'^target triple = "([^"]+)"$', re.M)
+
+
 def clang_canonical(path: Path, out: Path) -> str:
-    subprocess.run(["clang", "-S", "-emit-llvm", "-Xclang", "-disable-llvm-passes",
-                    "-Wno-override-module", str(path), "-o", str(out)],
-                   check=True, capture_output=True, text=True, timeout=120)
+    # clang compiles for the triple the file declares: given none, it
+    # overrides the module's with its own default (-Woverride-module).
+    declared = TRIPLE.search(path.read_text())
+    target = [f"--target={declared.group(1)}"] if declared else []
+    r = subprocess.run(["clang", "-S", "-emit-llvm", "-Xclang", "-disable-llvm-passes",
+                        *target, str(path), "-o", str(out)],
+                       check=True, capture_output=True, text=True, timeout=120)
+    assert "warning" not in r.stderr, f"{path}: {r.stderr}"
     keep = []
     for line in out.read_text().splitlines():
         if line.startswith(("; ModuleID", "source_filename", "!")):

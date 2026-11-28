@@ -161,7 +161,7 @@ def test_links_against_definition(compiler, tmp_path):
     lib_ll = _compile_ok(compiler, tmp_path, files, "lib", extra)
     main_ll = _compile_ok(compiler, tmp_path, files, "main_decl")
     exe = tmp_path / f"prog_{compiler}"
-    cmd = ["clang", "-Wno-override-module", str(main_ll), str(lib_ll),
+    cmd = ["clang", "--target=x86_64-unknown-linux-gnu", str(main_ll), str(lib_ll),
            "-o", str(exe), "-nostdlib", "-no-pie"]
     if compiler != "ritz0":
         cmd.insert(1, str(RITZ_START))

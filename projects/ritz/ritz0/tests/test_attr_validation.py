@@ -68,7 +68,7 @@ def _run(compiler: str, tmp_path: Path, src: str, opt: str = "-O0") -> int:
     _ir(compiler, tmp_path, src)
     ll = tmp_path / "t.ll"
     exe = tmp_path / f"t_{compiler}"
-    link_cmd = ["clang", "-Wno-override-module", opt, str(ll), "-o", str(exe),
+    link_cmd = ["clang", "--target=x86_64-unknown-linux-gnu", opt, str(ll), "-o", str(exe),
                 "-nostdlib", "-no-pie"]
     if compiler in ("ritz1", "ritz1_selfhosted"):
         link_cmd.insert(1, str(RITZ_START))

@@ -248,7 +248,7 @@ def _run(tmp_path):
     objs.insert(0, str(_compile(tmp_path, tmp_path / "t.ritz", "t")))
     exe = tmp_path / "t"
     link = fast_link.clang(
-        ["clang", "-Wno-override-module", *objs, "-o", str(exe),
+        ["clang", "--target=x86_64-unknown-linux-gnu", *objs, "-o", str(exe),
          "-nostdlib", "-no-pie"],
         capture_output=True, text=True,
     )

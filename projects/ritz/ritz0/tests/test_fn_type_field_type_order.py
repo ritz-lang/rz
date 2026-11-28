@@ -237,7 +237,7 @@ def _run(compiler, tmp_path, name):
     assert comp.returncode == 0 and ll.exists(), \
         f"{compiler} refused {name}:\n{comp.stdout}{comp.stderr}"[-2000:]
     exe = work / "main"
-    cmd = ["clang", "-Wno-override-module", "-O2", str(ll), "-o", str(exe), "-nostdlib", "-no-pie"]
+    cmd = ["clang", "--target=x86_64-unknown-linux-gnu", "-O2", str(ll), "-o", str(exe), "-nostdlib", "-no-pie"]
     if compiler != "ritz0":
         cmd.insert(1, RITZ_START)
     link = fast_link.clang(cmd, cwd=work, capture_output=True, text=True)

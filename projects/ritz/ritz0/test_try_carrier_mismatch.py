@@ -148,7 +148,7 @@ def test_try_inside_its_carrier_still_compiles_and_runs(request, tmp_path, compi
     link = subprocess.run(
         [
             "clang",
-            "-Wno-override-module",
+            "--target=x86_64-unknown-linux-gnu",
             str(RITZ_START),
             str(ll),
             "-o",

@@ -57,7 +57,7 @@ def test_imported_async_fn_links_and_runs(tmp_path):
         assert heads and all(l.startswith("declare") for l in heads), (sym, heads)
 
     exe = tmp_path / "main"
-    link = fast_link.clang(["clang", "-Wno-override-module", str(main_ll), str(a_ll),
+    link = fast_link.clang(["clang", "--target=x86_64-unknown-linux-gnu", str(main_ll), str(a_ll),
                             "-o", str(exe), "-nostdlib", "-no-pie"],
                            capture_output=True, text=True)
     assert link.returncode == 0, link.stderr[-3000:]

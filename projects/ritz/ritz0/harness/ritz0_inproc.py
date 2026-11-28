@@ -314,7 +314,8 @@ def ritz0_oracle(src: str, *, stdin: bytes = b"", timeout: int = 60) -> Oracle:
     if comp.returncode != 0 or not ll.exists():
         res = Oracle(False, "", None, comp.stdout + comp.stderr)
     else:
-        link = subprocess.run(["clang", str(ll), "-o", str(exe), "-nostdlib"],
+        link = subprocess.run(["clang", "--target=x86_64-unknown-linux-gnu", str(ll), "-o", str(exe),
+                               "-nostdlib"],
                               cwd=d, capture_output=True, text=True)
         if link.returncode != 0:
             res = Oracle(False, "", None, link.stdout + link.stderr)

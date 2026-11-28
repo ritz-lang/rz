@@ -211,7 +211,7 @@ def _emit(compiler, path, ll, work):
 
 def _link(compiler, ll, work):
     exe = work / "main"
-    cmd = ["clang", "-Wno-override-module", str(ll), "-o", str(exe), "-nostdlib", "-no-pie"]
+    cmd = ["clang", "--target=x86_64-unknown-linux-gnu", str(ll), "-o", str(exe), "-nostdlib", "-no-pie"]
     if compiler != "ritz0":
         cmd.insert(1, str(RITZ_START))
     return fast_link.clang(cmd, cwd=work, capture_output=True, text=True), exe

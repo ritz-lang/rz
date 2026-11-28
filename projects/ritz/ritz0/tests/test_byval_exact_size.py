@@ -269,7 +269,7 @@ def _ll(compiler: str, tmp_path: Path, name: str, program: str) -> Path:
 def _object(ll: Path) -> Path:
     obj = ll.with_suffix(".o")
     r = _clang_bounded(
-        ["-c", "-O0", "-Wno-override-module", str(ll), "-o", str(obj)], ll.parent
+        ["-c", "-O0", "--target=x86_64-unknown-linux-gnu", str(ll), "-o", str(obj)], ll.parent
     )
     assert r.returncode == 0, f"clang on {ll.name} failed:\n{r.stderr[-2000:]}"
     return obj

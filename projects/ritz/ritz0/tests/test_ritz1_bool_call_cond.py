@@ -366,7 +366,7 @@ def _i1_failures(tmp_path: Path, compiler: str) -> dict[str, list[str]]:
     # The measured win: clang -O2 folds is_space's compares into one shifted
     # mask, as it does ritz0's.  It was 3 setcc + `or`.
     opt = tmp_path / f"i1_{compiler}.opt.ll"
-    proc = subprocess.run(["clang", "-O2", "-S", "-emit-llvm", "-Wno-override-module",
+    proc = subprocess.run(["clang", "-O2", "-S", "-emit-llvm", "--target=x86_64-unknown-linux-gnu",
                            str(ll), "-o", str(opt)], capture_output=True, text=True, timeout=120)
     assert proc.returncode == 0, proc.stderr
     o2 = _fn_body(opt.read_text(), "is_space")

@@ -156,7 +156,7 @@ def test_zero_fill_links_nostdlib(request, tmp_path, prog, compiler, opt):
     ll = _ll(request, compiler, tmp_path, PROGRAMS[prog])
     obj = tmp_path / f"zf{opt}.o"
     cc = subprocess.run(
-        ["clang", "-c", opt, "-Wno-override-module", str(ll), "-o", str(obj)],
+        ["clang", "-c", opt, "--target=x86_64-unknown-linux-gnu", str(ll), "-o", str(obj)],
         check=False,
         capture_output=True,
         text=True,

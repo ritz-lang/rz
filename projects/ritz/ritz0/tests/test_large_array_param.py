@@ -64,7 +64,7 @@ def _calls(text: str, fn: str) -> list:
 
 def _object(ll: Path, opt: str) -> Path:
     obj = ll.with_name(f"{ll.stem}{opt}.o")
-    r = _clang_bounded(["-c", opt, "-Wno-override-module", str(ll), "-o", str(obj)], ll.parent)
+    r = _clang_bounded(["-c", opt, "--target=x86_64-unknown-linux-gnu", str(ll), "-o", str(obj)], ll.parent)
     assert r.returncode == 0, (
         f"clang {opt} on {ll.name} failed, crashed or blew its bound:\n{r.stderr[-2000:]}"
     )

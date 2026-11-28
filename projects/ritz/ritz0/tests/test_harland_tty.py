@@ -298,7 +298,7 @@ def test_line_discipline(tmp_path):
         assert proc.returncode == 0 and ll.exists(), f"ritz0 rejected {name}:\n{proc.stdout}{proc.stderr}"
         objs.append(str(ll))
     exe = tmp_path / "t"
-    link = subprocess.run(["clang", "-Wno-override-module", *objs, "-o", str(exe), "-nostdlib", "-no-pie"],
+    link = subprocess.run(["clang", "--target=x86_64-unknown-linux-gnu", *objs, "-o", str(exe), "-nostdlib", "-no-pie"],
                           capture_output=True, text=True)
     assert link.returncode == 0, link.stderr[-3000:]
     rc = subprocess.run([str(exe)], capture_output=True, timeout=60).returncode
@@ -516,7 +516,7 @@ def test_foreground_group(tmp_path):
         assert proc.returncode == 0 and ll.exists(), f"ritz0 rejected {name}:\n{proc.stdout}{proc.stderr}"
         objs.append(str(ll))
     exe = tmp_path / "t"
-    link = subprocess.run(["clang", "-Wno-override-module", *objs, "-o", str(exe), "-nostdlib", "-no-pie"],
+    link = subprocess.run(["clang", "--target=x86_64-unknown-linux-gnu", *objs, "-o", str(exe), "-nostdlib", "-no-pie"],
                           capture_output=True, text=True)
     assert link.returncode == 0, link.stderr[-3000:]
     rc = subprocess.run([str(exe)], capture_output=True, timeout=60).returncode
@@ -732,7 +732,7 @@ def test_console_restored_when_its_setter_dies(tmp_path):
         assert proc.returncode == 0 and ll.exists(), f"ritz0 rejected {name}:\n{proc.stdout}{proc.stderr}"
         objs.append(str(ll))
     exe = tmp_path / "t"
-    link = subprocess.run(["clang", "-Wno-override-module", *objs, "-o", str(exe), "-nostdlib", "-no-pie"],
+    link = subprocess.run(["clang", "--target=x86_64-unknown-linux-gnu", *objs, "-o", str(exe), "-nostdlib", "-no-pie"],
                           capture_output=True, text=True)
     assert link.returncode == 0, link.stderr[-3000:]
     rc = subprocess.run([str(exe)], capture_output=True, timeout=60).returncode

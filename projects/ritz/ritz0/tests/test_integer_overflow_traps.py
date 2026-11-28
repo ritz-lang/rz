@@ -73,7 +73,7 @@ def _compile_run(tmp_path, name, src, compiler):
     assert comp.returncode == 0 and ll.exists(), \
         f"{compiler} refused {name}:\n{src}\n{out[-2000:]}"
     exe = work / "main"
-    cmd = ["clang", "-Wno-override-module", str(ll), "-o", str(exe),
+    cmd = ["clang", "--target=x86_64-unknown-linux-gnu", str(ll), "-o", str(exe),
            "-nostdlib", "-no-pie"]
     if compiler != "ritz0":
         cmd.insert(2, str(RITZ_START))
@@ -82,7 +82,8 @@ def _compile_run(tmp_path, name, src, compiler):
     return subprocess.run([str(exe)], capture_output=True, text=True, timeout=60)
 
 
-FREESTANDING = "x86_64-none-elf"
+# clang's spelling of x86_64-none-elf, as build_pipeline passes it (AGAST #4978).
+FREESTANDING = "x86_64-unknown-none-elf"
 
 
 def _freestanding_ir(compiler, tmp_path, src, env=None):
@@ -107,7 +108,7 @@ def _freestanding_ir(compiler, tmp_path, src, env=None):
                               text=True, timeout=300)
     assert comp.returncode == 0 and out.exists(), \
         f"{compiler}: {comp.stdout + comp.stderr}"
-    obj = subprocess.run(["clang", "-c", "-Wno-override-module", f"--target={FREESTANDING}",
+    obj = subprocess.run(["clang", "-c", f"--target={FREESTANDING}",
                           str(out), "-o", str(tmp_path / f"kernel_{compiler}.o")],
                          capture_output=True, text=True)
     assert obj.returncode == 0, f"{compiler}: clang refused the IR:\n{obj.stderr[-2000:]}"

@@ -17,7 +17,7 @@
 ;
 ; envp = argv + (argc + 1) * 8
 
-target triple = "x86_64-pc-linux-gnu"
+target triple = "x86_64-unknown-linux-gnu"
 target datalayout = ""
 
 ; AGAST #3737: the kernel's envp, for ritzlib.os.env. Weak: ritzlib/os/env.ritz

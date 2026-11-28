@@ -229,7 +229,7 @@ def test_omitted_struct_lit_fields_are_zero_at_O2(request, tmp_path, compiler):
     ll = _ll(request, compiler, tmp_path)
     obj = tmp_path / "olz.o"
     cc = subprocess.run(
-        ["clang", "-c", "-O2", "-Wno-override-module", str(ll), "-o", str(obj)],
+        ["clang", "-c", "-O2", "--target=x86_64-unknown-linux-gnu", str(ll), "-o", str(obj)],
         check=False,
         capture_output=True,
         text=True,

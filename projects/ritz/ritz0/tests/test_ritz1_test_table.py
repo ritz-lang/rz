@@ -92,7 +92,7 @@ def _table_names(ir: str) -> list:
 def _clang_ok(tmp_path: Path, ir: str) -> None:
     ll = tmp_path / "verify.ll"
     ll.write_text(ir)
-    r = subprocess.run(["clang", "-c", "-O2", "-Wno-override-module", str(ll),
+    r = subprocess.run(["clang", "-c", "-O2", "--target=x86_64-unknown-linux-gnu", str(ll),
                         "-o", str(tmp_path / "verify.o")], capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
 

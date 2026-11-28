@@ -56,7 +56,7 @@ sys.path.insert(0, str(RITZ0_DIR))
 O2_TIMEOUT_S = 60
 O2_MEM_BYTES = 2 * 1024 * 1024 * 1024
 OBJ_FLAGS = ["-c", "-O2", "-fPIC", "-ffreestanding", "-fno-builtin",
-             "-Wno-override-module"]
+             "--target=x86_64-unknown-linux-gnu"]
 
 
 def _limit_mem() -> None:
@@ -287,7 +287,7 @@ def test_program_runs_correctly(tmp_path, opt):
     ll = _ritz0_ll(tmp_path, "prog", PROGRAM)
     exe = tmp_path / "prog"
     link = subprocess.run(
-        ["clang", opt, "-nostdlib", "-Wno-override-module", str(ll), "-o", str(exe)],
+        ["clang", opt, "-nostdlib", "--target=x86_64-unknown-linux-gnu", str(ll), "-o", str(exe)],
         capture_output=True, text=True, timeout=120, preexec_fn=_limit_mem)
     assert link.returncode == 0, link.stderr[-2000:]
     run = subprocess.run([str(exe)], capture_output=True, timeout=60)
@@ -304,6 +304,7 @@ def test_program_objects_have_no_libc_mem_refs(tmp_path):
 # A first-class-ABI caller and callee for the same %Big, as an object built
 # before this change (or by any other producer) would look.
 FIRST_CLASS_IR = """\
+target triple = "x86_64-unknown-linux-gnu"
 %Big = type {i32, [300 x i8], i32}
 
 declare %Big @"big_make"(i32, i32)

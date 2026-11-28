@@ -237,10 +237,13 @@ def test_harland_boot_mixes_rdrand_only_when_cpuid_reports_it():
 def test_freestanding_object_reads_the_global_guard(tmp_path, program):
     """On x86_64-none-elf the canary comes from the global harland defines."""
     ll = tmp_path / "ssp_prog.ll"
-    ll.write_text(_ritz0(tmp_path, program, "--stack-protector"))
+    # The module declares the triple clang compiles for (AGAST #4978):
+    # clang's spelling of x86_64-none-elf, as build_pipeline passes both.
+    kernel = "x86_64-unknown-none-elf"
+    ll.write_text(_ritz0(tmp_path, program, "--target", kernel, "--stack-protector"))
     obj = tmp_path / "ssp_prog.o"
-    subprocess.run(["clang", "-c", "--target=x86_64-none-elf", "-ffreestanding",
-                    "-mcmodel=kernel", "-mno-red-zone", "-Wno-override-module",
+    subprocess.run(["clang", "-c", f"--target={kernel}", "-ffreestanding",
+                    "-mcmodel=kernel", "-mno-red-zone",
                     str(ll), "-o", str(obj)], check=True, timeout=120)
     syms = subprocess.run(["nm", "-u", str(obj)], capture_output=True, text=True,
                           check=True).stdout

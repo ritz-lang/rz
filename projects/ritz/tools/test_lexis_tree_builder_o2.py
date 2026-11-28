@@ -109,7 +109,7 @@ def test_tree_builder_compiles_at_O2_within_bound(tree_builder_ll):
     try:
         r = subprocess.run(
             ["clang", "-c", "-O2", "-fPIC", "-ffreestanding", "-fno-builtin",
-             "-Wno-override-module", str(tree_builder_ll), "-o", str(obj)],
+             "--target=x86_64-unknown-linux-gnu", str(tree_builder_ll), "-o", str(obj)],
             capture_output=True, text=True, timeout=O2_BOUND_S,
             preexec_fn=_cap_address_space)
     except subprocess.TimeoutExpired:

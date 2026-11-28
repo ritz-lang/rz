@@ -9,11 +9,11 @@ of `ld`.  Thousands of cases paid the startup each.
 How: `clang(cmd, **kw)` is a drop-in for `subprocess.run(cmd, **kw)`.
 
 * For the shapes the matrices use — `.ll`/`.o` inputs, `-o`, `-c`, `-w`,
-  `-Wno-override-module`, `-nostdlib`, `-no-pie`, `-O0`, and nothing else — each
+  `--target=<triple>`, `-nostdlib`, `-no-pie`, `-O0`, and nothing else — each
   `.ll` is compiled to an object by a helper process that has llvmlite
   loaded (LLVM aborts the process on a fatal error, so not in the pytest
-  worker), the way clang's cc1 job would: the host triple clang reports
-  (clang overrides the module's), its target CPU, PIC, -O0.  The objects
+  worker), the way clang's cc1 job would: the triple clang reports for that
+  --target (its default without one), its target CPU, PIC, -O0.  The objects
   are then linked by the exact `ld` command clang itself would run, read
   once from `clang -###`.
 * Anything else, or any failure on the way — IR that does not parse or
@@ -45,7 +45,7 @@ from pathlib import Path
 STATS = {"fast": 0, "fallback": 0}
 
 # -O0 is clang's default and the level the helper compiles at (AGAST #2808).
-_FLAGS = {"-w", "-Wno-override-module", "-nostdlib", "-no-pie", "-c", "-O0"}
+_FLAGS = {"-w", "-nostdlib", "-no-pie", "-c", "-O0"}
 # subprocess.run keywords the fast path can honour.
 _KWARGS = {"cwd", "capture_output", "text", "check", "timeout"}
 # A helper answer slower than this is treated as dead.
@@ -53,7 +53,11 @@ _HELPER_TIMEOUT = 120
 
 _lock = threading.Lock()
 _helper: subprocess.Popen | None = None
-_probe: dict | None = None  # {"triple", "cpu", "ld": {pie: [argv]}}, or {} if unusable
+# Per --target (None: clang's default): {"triple", "cpu", "ld": {pie: [argv]}},
+# or {} if unusable.  One helper serves one target; a command for another
+# restarts it.
+_probes: dict = {}
+_helper_target: object = None
 
 _HELPER_SRC = r"""
 import json, sys
@@ -99,7 +103,7 @@ def _parse(cmd) -> dict | None:
     argv = [os.fspath(a) for a in cmd]
     if not argv or Path(argv[0]).name != "clang":
         return None
-    out, inputs, flags = None, [], set()
+    out, inputs, flags, target = None, [], set(), None
     i = 1
     while i < len(argv):
         a = argv[i]
@@ -111,6 +115,8 @@ def _parse(cmd) -> dict | None:
             continue
         if a in _FLAGS:
             flags.add(a)
+        elif a.startswith("--target=") and target is None:
+            target = a.split("=", 1)[1]
         elif not a.startswith("-") and a.endswith((".ll", ".o")):
             inputs.append(a)
         else:
@@ -123,26 +129,28 @@ def _parse(cmd) -> dict | None:
             return None
     elif "-nostdlib" not in flags:
         return None  # crt files and libc: clang's business
-    return {"clang": argv[0], "out": out, "inputs": inputs,
+    return {"clang": argv[0], "target": target, "out": out, "inputs": inputs,
             "compile_only": "-c" in flags, "pie": "-no-pie" not in flags}
 
 
-def _probe_clang(clang: str) -> dict:
-    """Read the triple, CPU and ld command clang would use, from `clang -###`."""
+def _probe_clang(clang: str, target: str | None) -> dict:
+    """Read the triple, CPU and ld command clang would use for `target`
+    (its default when None), from `clang -###`."""
+    tflag = [f"--target={target}"] if target else []
     try:
         with tempfile.TemporaryDirectory(prefix="fast-link-probe-") as d:
             ll = os.path.join(d, "probe.ll")
             obj = os.path.join(d, "__FAST_LINK_IN__.o")
             open(ll, "w").close()
             open(obj, "w").close()
-            cc1 = subprocess.run([clang, "-###", "-c", ll, "-o", obj + ".out"],
+            cc1 = subprocess.run([clang, "-###", *tflag, "-c", ll, "-o", obj + ".out"],
                                  capture_output=True, text=True, cwd=d)
             job = shlex.split(cc1.stderr.strip().splitlines()[-1])
             triple = job[job.index("-triple") + 1]
             cpu = job[job.index("-target-cpu") + 1]
             ld = {}
             for pie in (True, False):
-                cmd = [clang, "-###", "-nostdlib", obj, "-o", "__FAST_LINK_OUT__"]
+                cmd = [clang, "-###", *tflag, "-nostdlib", obj, "-o", "__FAST_LINK_OUT__"]
                 if not pie:
                     cmd.insert(2, "-no-pie")
                 r = subprocess.run(cmd, capture_output=True, text=True, cwd=d)
@@ -155,11 +163,10 @@ def _probe_clang(clang: str) -> dict:
         return {}
 
 
-def _get_probe(clang: str) -> dict:
-    global _probe
-    if _probe is None:
-        _probe = _probe_clang(clang)
-    return _probe
+def _get_probe(clang: str, target: str | None) -> dict:
+    if target not in _probes:
+        _probes[target] = _probe_clang(clang, target)
+    return _probes[target]
 
 
 def _start_helper(probe: dict) -> subprocess.Popen:
@@ -212,9 +219,13 @@ def _codegen(probe: dict, ll: str, obj: str) -> bool:
 
 def _fast(plan: dict, cwd) -> bool:
     """Run `plan` the fast way. True if it produced the output."""
-    probe = _get_probe(plan["clang"])
+    global _helper_target
+    probe = _get_probe(plan["clang"], plan["target"])
     if not probe:
         return False
+    if _helper is not None and _helper_target != plan["target"]:
+        _stop_helper()
+    _helper_target = plan["target"]
     base = Path(cwd) if cwd is not None else Path.cwd()
     out = str(base / plan["out"])
     inputs = [str(base / p) for p in plan["inputs"]]
@@ -253,6 +264,8 @@ def _fast(plan: dict, cwd) -> bool:
 # expected-success links come through this module (module doc), so no
 # refusal is masked.
 _FREE_STUB_SRC = """\
+target triple = "x86_64-unknown-linux-gnu"
+
 define weak i32 @free(i8* %p) {
 entry:
   ret i32 0
@@ -270,7 +283,10 @@ def _free_stub() -> Path:
         ll = Path(directory) / "free.ll"
         ll.write_text(_FREE_STUB_SRC)
         obj = Path(directory) / "free.o"
-        built = subprocess.run(["clang", "-c", str(ll), "-o", str(obj)],
+        # The triple it declares (AGAST #4978): without --target clang
+        # compiles for its own default and warns -Woverride-module.
+        built = subprocess.run(["clang", "-c", "--target=x86_64-unknown-linux-gnu",
+                                str(ll), "-o", str(obj)],
                                capture_output=True, text=True)
         if built.returncode != 0:
             raise RuntimeError(f"free stub would not compile:\n{built.stderr}")

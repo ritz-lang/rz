@@ -148,10 +148,16 @@ RITZLIB_OBJ = $(patsubst %,$(BUILD_DIR)/ritzlib_%.o,$(RITZLIB_MODULES))
 # workers were exec'ing it.  Built here it follows the .ll alone, so an
 # edited shim still relinks ritz1 and nothing else does.
 RUNTIME_SRC = ../runtime/ritz_start.x86_64.ll
+
+# Every .ll here (ritz0's, ritz1's and the shim) declares the hosted triple,
+# build_pipeline.HOSTED_TRIPLE.  clang must be told it (AGAST #4978): with no
+# --target it compiles for its own default (`x86_64-pc-linux-gnu` on Ubuntu)
+# and warns -Woverride-module once per module.
+CLANG_OBJ = clang --target=x86_64-unknown-linux-gnu
 RUNTIME = $(BUILD_DIR)/ritz_start.x86_64.o
 
 $(RUNTIME): $(RUNTIME_SRC) | $(BUILD_DIR)
-	clang -c -o $@.tmp.$$$$ $< && mv -f $@.tmp.$$$$ $@ || { rm -f $@.tmp.$$$$; exit 1; }
+	$(CLANG_OBJ) -c -o $@.tmp.$$$$ $< && mv -f $@.tmp.$$$$ $@ || { rm -f $@.tmp.$$$$; exit 1; }
 
 # Link to a private temp file and rename it over the binary (AGAST #5005).
 # ld unlinks its output and writes a new, not-yet-executable file in its
@@ -228,7 +234,7 @@ $(BUILD_DIR)/%.ll: $(SRC_DIR)/%.ritz $(RITZ0_STAMP) | $(BUILD_DIR)
 # Compile .ll to .o (use clang directly for LLVM IR)
 $(BUILD_DIR)/%.o: $(BUILD_DIR)/%.ll
 	@echo "Compiling $< → $@"
-	clang -c -O2 $< -o $@
+	$(CLANG_OBJ) -c -O2 $< -o $@
 
 # === ritzlib modules: from the shared artifact store (AGAST #1894) ===
 # `cas.py get-or-build` returns the ritz0 --no-runtime object of a module
@@ -303,7 +309,7 @@ $(BUILD_DIR)/%_sh.ll: $(SRC_DIR)/%.ritz $(RITZ1) | $(BUILD_DIR)
 
 $(BUILD_DIR)/%_sh.o: $(BUILD_DIR)/%_sh.ll
 	@echo "Compiling $< → $@"
-	clang -c -O2 $< -o $@
+	$(CLANG_OBJ) -c -O2 $< -o $@
 
 $(RITZ1_SELFHOSTED): $(SELFHOSTED_OBJ) $(RITZLIB_OBJ) $(RUNTIME)
 	@echo "=== Linking self-hosted ritz1 ==="

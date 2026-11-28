@@ -165,8 +165,11 @@ def _compile_obj(tmp_path: Path, ir: str, name: str) -> Path:
     # harland's object flags (build_pipeline.freestanding_target: no -O, so
     # every parameter's alloca is a stack slot), minus -mno-red-zone: it must
     # be the IR attribute that does the work (clang ignores the flag for .ll).
-    subprocess.run(["clang", "-c", "--target=x86_64-none-elf", "-ffreestanding",
-                    "-fno-builtin", "-mcmodel=kernel", "-Wno-override-module",
+    # The IR is hosted (a freestanding --target makes ritz0 add noredzone
+    # itself, and the control needs a red zone), so clang compiles for the
+    # triple it declares (AGAST #4978).
+    subprocess.run(["clang", "-c", "--target=x86_64-unknown-linux-gnu", "-ffreestanding",
+                    "-fno-builtin", "-mcmodel=kernel",
                     str(ll), "-o", str(obj)], check=True, timeout=120)
     return obj
 

@@ -177,7 +177,7 @@ build_ritz_lsp() {
         info "Building runtime objects..."
         cd ritz/runtime
         if command -v clang &> /dev/null; then
-            clang -c -o ritz_start.$(uname -m).o ritz_start.$(uname -m).ll 2>/dev/null || true
+            clang --target="$(uname -m)-unknown-linux-gnu" -c -o ritz_start.$(uname -m).o ritz_start.$(uname -m).ll 2>/dev/null || true
         else
             error "clang not found. Please install clang to build ritz-lsp."
         fi
