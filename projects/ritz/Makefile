@@ -206,9 +206,10 @@ tools-ratchets-ritz0:
 # whole suite, and on 2026-11-27 #4899 and #4885 each turned a train red
 # after a ~25 min gate on the count alone.  Same breach line as the gate's.
 # Collection is ~10-20 s (huburght, load ~11), so not in tools-ratchets
-# (every room's smoke): train-precheck, which `train.sh precheck` runs on a
-# train tip, has it beside the ratchets.  -k: one red half still reports the
-# other's verdict.
+# (every room's smoke): smoke-plan.sh plans it beside unit (AGAST #5024: three
+# cars passed smoke over the cap on 2026-11-28), and train-precheck, which
+# `train.sh precheck` runs on a train tip, has it beside the ratchets.  -k:
+# one red half still reports the other's verdict.
 .PHONY: suite-count train-precheck
 suite-count:
 	@echo "=== Checking the ritz0 suite's test count against its cap ==="

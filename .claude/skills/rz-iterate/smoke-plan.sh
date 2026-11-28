@@ -34,7 +34,7 @@
 # or exit, so only its targets (and any "N failed" being 0) are checked.
 #
 # Paths -> targets (first match per path; every diff also runs `smoke` and
-# `tools-ratchets`, below):
+# `tools-ratchets`, and every diff that plans unit runs `suite-count`, below):
 #   *.md, docs/**                        doc-only: no target of its own,
 #     except projects/ritz/**.md         doc-examples
 #     and docs/LANGUAGE_SPEC.md          doc-examples build-all-ritz1
@@ -97,8 +97,7 @@
 # it, nor test_standard_pins/ (#4904: #4820's car breached two test_cshape_*
 # pins and only tools-unit saw it).  The train conductor runs the same
 # target on the train tip before it gates (train.sh precheck: `make
-# train-precheck`, which adds the ritz0 suite's test-count cap from a
-# collect-only run, ~10-20 s, so in no smoke plan).  tools-unit and unit together subsume it
+# train-precheck`, which adds suite-count, below).  tools-unit and unit together subsume it
 # (tools/ and all of ritz0): a diff that plans both runs only those; either
 # alone does not.  So every plan holds tools-ratchets or tools-unit, and both
 # run the tree guards (AGAST #4902, #4907), 19 node ids
@@ -114,6 +113,16 @@
 # guards: a package-only diff plans tools-ratchets, not tools-unit.  #4907's
 # audit swept in the rest of the class.  All 19 together are well under 5 s
 # of work in tools-ratchets' faster half.
+#
+# suite-count, every diff that plans unit (AGAST #5024): `make suite-count`,
+# the ritz0 suite's test-count cap ([suite] tests, tools/test_budget.toml)
+# from a collect-only run, ~10-20 s.  Neither unit nor tools-ratchets checks
+# the cap, and before this only `train.sh precheck` did: on 2026-11-28 three
+# trains' cars passed smoke over it (#4999's train at 26,808, #5005 with #4955
+# at 26,810, #4978 alone at 26,818), each a fix-forward round trip.  Tied to
+# unit, not to ritz0/tests/: the count moves with whatever the suite reads at
+# collection (runtime/*.ll parametrizes test_os_env_start_envp.py), and every
+# such tree already plans unit.  Not subsumed by tools-unit and unit.
 #
 # The floor, not the whole check (AGAST #4777, ROOM.md step 6): a room adds
 # targets for what its change can break beyond the files it touched, and
@@ -150,6 +159,7 @@ cmd_of() {
         matrix)           echo "make -C projects/ritz matrix-quick" ;;
         tools-unit)       echo "make -C projects/ritz tools-unit" ;;
         tools-ratchets)   echo "make -C projects/ritz tools-ratchets" ;;
+        suite-count)      echo "make -C projects/ritz suite-count" ;;
         harness-selftest) echo "make -C projects/ritz harness-selftest" ;;
         doc-examples)     echo "make -C projects/ritz check-doc-examples" ;;
         ritzlib)          echo "./rz test ritz/ritzlib/tests" ;;
@@ -268,11 +278,12 @@ targets_of() {
 # reused one ran them on stale ones).  Ahead of the bootstrap: smoke builds
 # the ritz1 it uses itself, check-doc-examples, ritzlib, ritz-tests and
 # examples default to ritz0, harness-selftest stubs its binaries in a scratch
-# root, and tools-ratchets runs --no-ritz1-build.  After it: tools-unit (its
+# root, tools-ratchets runs --no-ritz1-build and suite-count only collects.
+# After it: tools-unit (its
 # tests run the built ritz1), unit, ritz1-unit, matrix and the package
 # sweeps.  A target that runs ritz1 goes after ritz1-bootstrap.  `check`
 # compares sets, so a quote in the old order still passes.
-ORDER=(smoke doc-examples tools-ratchets harness-selftest ritzlib ritz-tests examples ritz1-bootstrap tools-unit unit ritz1-unit matrix build-all build-all-ritz1 builder)
+ORDER=(smoke doc-examples tools-ratchets suite-count harness-selftest ritzlib ritz-tests examples ritz1-bootstrap tools-unit unit ritz1-unit matrix build-all build-all-ritz1 builder)
 
 # plan_targets <range...>: every target for the diff, smoke first, in ORDER,
 # then ci:/entry:/pkg:/skill: targets sorted.
@@ -303,6 +314,9 @@ plan_targets() {
     # tools-unit runs all of tools/ (#4587) and unit all of ritz0, its
     # -m inproc half included (#4622): both, and the ratchets are covered.
     [[ -z "${want[tools-unit]:-}" || -z "${want[unit]:-}" ]] || unset 'want[tools-ratchets]'
+    # Neither checks the ritz0 suite's test-count cap (#5024): whatever runs
+    # that suite holds it to the cap too.
+    [[ -z "${want[unit]:-}" ]] || want[suite-count]=1
     for o in "${ORDER[@]}"; do [[ -n "${want[$o]:-}" ]] && echo "$o"; done
     for t in "${!want[@]}"; do case "$t" in entry:*|pkg:*|skill:*|ci:*) extra+=("$t") ;; esac; done
     [[ ${#extra[@]} -eq 0 ]] || printf '%s\n' "${extra[@]}" | sort

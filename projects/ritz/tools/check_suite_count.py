@@ -11,8 +11,9 @@ suite has run: on 2026-11-27 #4899 (26,817) and #4885 (26,806) each turned a
 train red after a ~25 min gate on the count alone.  The count is exact, so
 collecting it is enough.
 
-~10-20 s on huburght (load ~11), so it runs in `make train-precheck`
-(train.sh precheck), not in every room's smoke.
+~10-20 s on huburght (load ~11).  It runs in `make train-precheck`
+(train.sh precheck) and, as `suite-count`, in the smoke of every room whose
+plan runs the ritz0 suite (smoke-plan.sh, AGAST #5024).
 
 Exit 0 when the count fits, 1 over the cap, 2 when collection fails (a file
 that does not import hides its tests, so its count would read low).
