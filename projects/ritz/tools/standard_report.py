@@ -40,7 +40,11 @@ fns are never counted.
                    ``return sys_*(``), passes a callee's negative back up
                    (``if r < 0`` / ``return r``), gives a negative literal
                    as a tail or arm (``Err(_) => -1``), or only ever
-                   returns ``0`` (it should return ``()``) (#4929).
+                   returns ``0`` (it should return ``()``) (#4929), or
+                   ends on a syscall's raw result as its tail with no
+                   ``return`` (``sys_close(fd)``, #5016). A syscall that
+                   cannot fail (``sys_getpid``, INFALLIBLE_SYSCALLS) is an
+                   id, not a status, either way.
   out-param        each non-self parameter that carries a result back
                    through itself: a ``:&`` / ``@&`` / ``*`` parameter
                    whose pointee is a scalar, ``StrView``, ``String`` or
@@ -175,6 +179,13 @@ NEG_TEST_RE = re.compile(r"^\s*(?:if|elif)\s+(\w+)\s*<\s*0\s*$")
 RETURN_RE = re.compile(r"^\s*(?:.*=>\s*)?return\b\s*(.*?)\s*$")
 SYSCALL_CALL = r"(?<![\w.])(?:sys_\w+|syscall\d)\s*\("
 PASSTHROUGH_RE = re.compile(r"^\s*return\s+" + SYSCALL_CALL)
+# The same passthrough as a fn's trailing expression: `sys_close(fd)` (#5016).
+TAIL_SYSCALL_RE = re.compile(r"^\s*" + SYSCALL_CALL)
+# Syscalls that cannot fail (getpid(2): "always successful"): their result is
+# an id, never a status, so passing it through is no status-return (#5016).
+INFALLIBLE_SYSCALLS = {"sys_getpid", "sys_getppid", "sys_gettid", "sys_getuid",
+                       "sys_geteuid", "sys_getgid", "sys_getegid"}
+INFALLIBLE_RE = re.compile(r"^\s*(?:return\s+)?(" + "|".join(sorted(INFALLIBLE_SYSCALLS)) + r")\s*\(")
 SYSCALL_RE = re.compile(SYSCALL_CALL)
 # The assignment operator of a statement: `=` or a compound `op=`, never
 # `==`, `!=`, `<=`, `>=` or `=>`.
@@ -328,11 +339,23 @@ def only_returns_zero(body: list[tuple[int, str]]) -> bool:
     return all(m.group(1) == "0" for _, c in body if (m := RETURN_RE.match(c)))
 
 
+def tail_passes_syscall(body: list[tuple[int, str]]) -> bool:
+    """`body`'s tail (its last line, at the body's own indent) is a syscall's
+    raw result: `sys_close(fd)` with no `return` (#5016)."""
+    if not body:
+        return False
+    base = min(len(c) - len(c.lstrip()) for _, c in body)
+    tail = body[-1][1]
+    return (len(tail) - len(tail.lstrip()) == base and bool(TAIL_SYSCALL_RE.match(tail))
+            and not INFALLIBLE_RE.match(tail))
+
+
 def is_status(body: list[tuple[int, str]]) -> bool:
     """`body`'s integer return is a status code (S-RESULT-2)."""
-    return (any(NAMED_NEG_RETURN_RE.match(c) or PASSTHROUGH_RE.match(c) or NEG_TAIL_RE.match(c)
+    return (any(NAMED_NEG_RETURN_RE.match(c) or NEG_TAIL_RE.match(c)
+                or (PASSTHROUGH_RE.match(c) and not INFALLIBLE_RE.match(c))
                 for _, c in body)
-            or passes_negative_up(body) or only_returns_zero(body))
+            or passes_negative_up(body) or only_returns_zero(body) or tail_passes_syscall(body))
 
 
 def fn_type_raw_params(ty: str) -> list[str]:

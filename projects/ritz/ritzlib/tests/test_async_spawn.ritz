@@ -12,22 +12,28 @@
 # waker slot would be overwritten by each registration and every earlier
 # task's completion would be dropped.  The N-task test writes its pipes in
 # reverse order so completions do not even arrive in submission order.
+#
+# Pipes are ritzlib.fd's Pipe, the writer child is process.spawn_fn's, and a
+# child that must die loudly runs under testlib.capture (AGAST #5016).
 
-import ritzlib.sys
 import ritzlib.io
 import ritzlib.fmt
 import ritzlib.async.runtime
+import ritzlib.fd
+import ritzlib.span
+import ritzlib.time
+import ritzlib.testlib
 
 # A test whose Runtime could not be created fails with this.
 fn no_runtime() -> i32
     prints("FAIL: Runtime.new failed\n")
     1
 
-# One byte from `fd`, suspending on the ring until it arrives.  Awaiting a
-# plain `Option<i32>`-returning call is the hand-written poll source form:
-# None while Pending, re-evaluated on each poll (AGAST #4558).
-async fn read_byte(rt: *Runtime, fd: i32, buf: *u8) -> i32
-    let n: i32 = await rt.poll_read(fd, Span<u8> { ptr: (buf), len: (1) as i64 }, 0)
+# One byte from `fd` (borrowed), suspending on the ring until it arrives.
+# Awaiting a plain `Option<i32>`-returning call is the hand-written poll
+# source form: None while Pending, re-evaluated on each poll (AGAST #4558).
+async fn read_byte(rt: *Runtime, fd: Fd, buf: Span<u8>) -> i32
+    let n: i32 = await rt.poll_read(@fd, buf, 0)
     n
 
 # No await: this future finishes on its first poll, so it never suspends.
@@ -46,48 +52,52 @@ async fn spawn_never_ready() -> i32
 # (a) Several tasks, concurrent, completions out of submission order
 # ============================================================================
 
+# The three pipes of the N-task test: the writer child (a spawn_fn body,
+# which takes no arguments) reaches them here.
+var g_p0: Pipe
+var g_p1: Pipe
+var g_p2: Pipe
+
+# The child: write the pipes in reverse submission order, pausing so each
+# read completes separately and in that order.
+fn write_reversed() -> i32
+    g_p0.read.close()
+    g_p1.read.close()
+    g_p2.read.close()
+    sleep_ms(20)
+    g_p2.write.write_str("c")
+    sleep_ms(20)
+    g_p1.write.write_str("b")
+    sleep_ms(20)
+    g_p0.write.write_str("a")
+    0
+
+# A pipe for the test, or None (the test fails).
+fn new_pipe() -> Option<Pipe>
+    match pipe()
+        Ok(p) => Some(p)
+        Err(_) => None
+
 [[test]]
 fn test_spawn_n_futures_all_complete() -> i32
-    var p0: [2]i32
-    var p1: [2]i32
-    var p2: [2]i32
-    if sys_pipe(@p0[0]) < 0
-        prints("FAIL: sys_pipe failed\n")
-        return 1
-    if sys_pipe(@p1[0]) < 0
-        prints("FAIL: sys_pipe failed\n")
-        return 1
-    if sys_pipe(@p2[0]) < 0
-        prints("FAIL: sys_pipe failed\n")
-        return 1
+    g_p0 = match new_pipe()
+        Some(p) => p
+        None => return 1
+    g_p1 = match new_pipe()
+        Some(p) => p
+        None => return 1
+    g_p2 = match new_pipe()
+        Some(p) => p
+        None => return 1
 
-    let pid: i32 = sys_fork()
-    if pid == 0
-        # Child: write the pipes in reverse submission order, pausing so each
-        # read completes separately and in that order.
-        sys_close(p0[0])
-        sys_close(p1[0])
-        sys_close(p2[0])
-
-        var ts: [2]i64
-        ts[0] = 0
-        ts[1] = 20000000   # 20ms
-
-        sys_nanosleep(@ts[0], null)
-        sys_write(p2[1], c"c", 1)
-        sys_nanosleep(@ts[0], null)
-        sys_write(p1[1], c"b", 1)
-        sys_nanosleep(@ts[0], null)
-        sys_write(p0[1], c"a", 1)
-
-        sys_close(p0[1])
-        sys_close(p1[1])
-        sys_close(p2[1])
-        sys_exit(0)
-
-    sys_close(p0[1])
-    sys_close(p1[1])
-    sys_close(p2[1])
+    var child: Process = match spawn_fn(write_reversed)
+        Ok(c) => c
+        Err(_) =>
+            prints("FAIL: spawn_fn failed\n")
+            return 1
+    g_p0.write.close()
+    g_p1.write.close()
+    g_p2.write.close()
 
     var rt: Runtime = match Runtime.new()
         Ok(r) => r
@@ -96,9 +106,9 @@ fn test_spawn_n_futures_all_complete() -> i32
     var b0: [1]u8
     var b1: [1]u8
     var b2: [1]u8
-    var f0 = read_byte(@rt, p0[0], @b0[0])
-    var f1 = read_byte(@rt, p1[0], @b1[0])
-    var f2 = read_byte(@rt, p2[0], @b2[0])
+    var f0 = read_byte(@rt, g_p0.read, span_from_ptr<u8>(@b0[0], 1))
+    var f1 = read_byte(@rt, g_p1.read, span_from_ptr<u8>(@b1[0], 1))
+    var f2 = read_byte(@rt, g_p2.read, span_from_ptr<u8>(@b2[0], 1))
 
     rt.spawn(@&f0)
     rt.spawn(@&f1)
@@ -110,15 +120,17 @@ fn test_spawn_n_futures_all_complete() -> i32
     let n2: i32 = await f2
 
     rt.destroy()
-    sys_close(p0[0])
-    sys_close(p1[0])
-    sys_close(p2[0])
-
-    var status: i32 = 0
-    sys_wait4(pid, @status, 0, null)
+    g_p0.close()
+    g_p1.close()
+    g_p2.close()
+    let waited: bool = child.wait().is_ok()
+    child.cleanup()
 
     if not drained
         prints("FAIL: run_spawned should return Ok\n")
+        return 1
+    if not waited
+        prints("FAIL: the writer child should be reaped\n")
         return 1
     if n0 != 1 or n1 != 1 or n2 != 1
         prints("FAIL: every spawned read should return 1 byte\n")
@@ -161,24 +173,22 @@ fn test_spawn_immediate_future_completes() -> i32
 
 [[test]]
 fn test_spawn_suspends_on_real_io() -> i32
-    var fds: [2]i32
-    if sys_pipe(@fds[0]) < 0
-        prints("FAIL: sys_pipe failed\n")
-        return 1
-    sys_write(fds[1], c"Z", 1)
+    var p: Pipe = match new_pipe()
+        Some(np) => np
+        None => return 1
+    p.write.write_str("Z")
 
     var rt: Runtime = match Runtime.new()
         Ok(r) => r
         Err(_) => return no_runtime()
 
     var buf: [1]u8
-    var p = read_byte(@rt, fds[0], @buf[0])
-    rt.spawn(@&p)
+    var f = read_byte(@rt, p.read, span_from_ptr<u8>(@buf[0], 1))
+    rt.spawn(@&f)
     let drained: bool = rt.run_spawned().is_ok()
-    let n: i32 = await p
+    let n: i32 = await f
     rt.destroy()
-    sys_close(fds[0])
-    sys_close(fds[1])
+    p.close()
 
     if not drained
         prints("FAIL: run_spawned should return Ok\n")
@@ -202,17 +212,16 @@ fn test_spawn_suspends_on_real_io() -> i32
 # "Pending did not suspend" fatal instead of finishing.
 [[test]]
 fn test_spawned_future_observes_genuine_minus_one() -> i32
-    var fds: [2]i32
-    if sys_pipe(@fds[0]) < 0
-        prints("FAIL: sys_pipe failed\n")
-        return 1
+    var pp: Pipe = match new_pipe()
+        Some(np) => np
+        None => return 1
 
     var rt: Runtime = match Runtime.new()
         Ok(r) => r
         Err(_) => return no_runtime()
 
     var buf: [1]u8
-    var p = read_byte(@rt, fds[0], @buf[0])
+    var p = read_byte(@rt, pp.read, span_from_ptr<u8>(@buf[0], 1))
     rt.spawn(@&p)
 
     # First poll: submit the read and suspend the task on the ring (slot 0).
@@ -234,8 +243,7 @@ fn test_spawned_future_observes_genuine_minus_one() -> i32
     let drained: bool = rt.run_spawned().is_ok()
     let n: i32 = await p
     rt.destroy()
-    sys_close(fds[0])
-    sys_close(fds[1])
+    pp.close()
 
     if not drained
         prints("FAIL: run_spawned should return Ok\n")
@@ -249,54 +257,24 @@ fn test_spawned_future_observes_genuine_minus_one() -> i32
 # The loud contract: Pending without suspending can never be woken
 # ============================================================================
 
+# The child: run_spawned must not return; the contract violation exits 101
+# with a message on stderr.  Exiting 0 means the failure was not loud.
+fn run_never_ready() -> i32
+    var rt: Runtime = match Runtime.new()
+        Ok(r) => r
+        Err(_) => return 2
+    var p = spawn_never_ready()
+    rt.spawn(@&p)
+    match rt.run_spawned()
+        Ok(_) => pass
+        Err(_) => pass
+    0
+
 [[test]]
-fn test_spawn_pending_without_a_waker_fails_loudly() -> i32
-    var err_pipe: [2]i32
-    if sys_pipe(@err_pipe[0]) < 0
-        prints("FAIL: sys_pipe failed\n")
-        return 1
-
-    let pid: i32 = sys_fork()
-    if pid == 0
-        # Child: run_spawned must not return; the contract violation exits 101.
-        sys_dup2(err_pipe[1], 2)
-        sys_close(err_pipe[0])
-        sys_close(err_pipe[1])
-
-        match Runtime.new()
-            Ok(r) =>
-                var rt: Runtime = r
-                var p = spawn_never_ready()
-                rt.spawn(@&p)
-                match rt.run_spawned()
-                    Ok(_) => pass
-                    Err(_) => pass
-                sys_exit(0)   # reached only if the failure was not loud
-            Err(_) => sys_exit(2)
-
-    sys_close(err_pipe[1])
-    # Drain stderr to EOF before reaping (docs/TESTING.md gotcha 1). A single
-    # read returns on the first chunk; closing then would SIGPIPE the child's
-    # trailing newline write and it would die signal-killed instead of exiting
-    # 101 (AGAST #4487).
-    var msg: [256]u8
-    var n: i64 = 0
-    loop
-        let r: i64 = sys_read(err_pipe[0], @msg[0], 256)
-        if r <= 0
-            break
-        if n == 0
-            n = r
-    sys_close(err_pipe[0])
-
-    var status: i32 = 0
-    sys_wait4(pid, @status, 0, null)
-    let code: i32 = (status >> 8) & 255
-
-    if code != 101
-        prints("FAIL: expected exit 101 for a Pending future with no waker\n")
-        return 1
-    if n <= 0
-        prints("FAIL: expected a failure message on stderr\n")
-        return 1
-    return 0
+fn test_spawn_pending_without_a_waker_fails_loudly()
+    match capture(run_never_ready)
+        Ok(c) =>
+            assert c.status.exit_code == 101, "a Pending future with no waker should exit 101"
+            assert c.err.len > 0, "expected a failure message on stderr"
+        Err(_) =>
+            assert false, "fork"

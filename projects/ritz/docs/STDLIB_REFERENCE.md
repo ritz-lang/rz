@@ -1825,7 +1825,7 @@ pub enum Errno
 |----------|-----------|-------------|
 | `errno_from_raw` | `fn(code: i32) -> Errno` | The Errno for `code`; either sign, so a raw `-errno` syscall return converts directly |
 | `errno_check` | `fn(raw: i64) -> Result<(), Errno>` | `Ok` when `raw` (a count or syscall return) is not negative, else the `Err` of its errno; the print builtins' value (LANGUAGE_SPEC §2.6) |
-| `errno_write` | `fn(fd: i32, e: Errno) -> i64` | Write the message to `fd`, no newline; `Other(n)` gives `"Unknown error <n>"` |
+| `errno_write` | `fn(fd: i32, e: Errno) -> Result<i64, Errno>` | Write the message to `fd`, no newline: Ok(bytes written); `Other(n)` gives `"Unknown error <n>"` |
 
 **Methods** (`impl Errno`, AGAST #4445):
 
@@ -2389,7 +2389,7 @@ i32-fd `tcp_*` / `set_*` / `ipv4` functions were deleted by AGAST #4645.
 Drives one future, or one blocking operation at a time, on an io_uring of its
 own. For many concurrent tasks, use [async.tasks](#asynctasks).
 
-**Poll sources**: `rt.poll_read(fd, buf, offset)` and `rt.poll_write(fd, buf, offset)` return `Option<i32>`, the type `await` reads in an async fn (LANGUAGE_SPEC §16.1): `None` while the operation is in flight (the future is suspended on it), then `Some(result)`, whatever the result is: 0 at EOF, -1 for -EPERM, -12 if no SQE was free (AGAST #4558).
+**Poll sources**: `rt.poll_read(@fd, buf, offset)` and `rt.poll_write(@fd, buf, offset)` (`fd` a borrowed `ritzlib.fd` `Fd`, AGAST #5016) return `Option<i32>`, the type `await` reads in an async fn (LANGUAGE_SPEC §16.1): `None` while the operation is in flight (the future is suspended on it), then `Some(result)`, whatever the result is: 0 at EOF, -1 for -EPERM, -12 if no SQE was free (AGAST #4558).
 
 ```ritz
 import ritzlib.uring
@@ -2438,14 +2438,14 @@ as `rt.block_on` does, when a poll reports Pending without suspending on the rin
 |--------|-----------|-------------|
 | `Runtime.new()` | `fn() -> Result<Runtime, Errno>` | A runtime on a new 256-entry ring; `Err` from `IoUring.new` |
 | `rt.destroy()` | `fn()` | Destroy runtime |
-| `rt.read(fd, buf_sv, offset)` | `fn(fd: i32, buf_sv: Span<u8>, offset: i64) -> Result<i64, Errno>` | Read, waiting for the result |
-| `rt.write(fd, buf_sv, offset)` | `fn(fd: i32, buf_sv: Span<u8>, offset: i64) -> Result<i64, Errno>` | Write, waiting for the result |
-| `rt.close(fd)` | `fn(fd: i32) -> Result<(), Errno>` | Close, waiting for the result |
+| `rt.read(@fd, buf_sv, offset)` | `fn(fd: @Fd, buf_sv: Span<u8>, offset: i64) -> Result<i64, Errno>` | Read, waiting for the result |
+| `rt.write(@fd, buf_sv, offset)` | `fn(fd: @Fd, buf_sv: Span<u8>, offset: i64) -> Result<i64, Errno>` | Write, waiting for the result |
+| `rt.close(fd)` | `fn(fd:= Fd) -> Result<(), Errno>` | Close, waiting for the result; takes the `Fd`, so it can't be used again (`Ok(())` at once if already closed) |
 | `rt.block_on(f)` | `fn(f: @&Future)` | Poll a future to completion; read the result with `await p` (LARB R79) |
 | `rt.spawn(f)` | `fn(f: @&Future)` | Queue a held future for `rt.run_spawned()`; the caller keeps it alive until the drain returns |
 | `rt.run_spawned()` | `fn() -> Result<(), Errno>` | Poll every spawned future until finished, waiting on the ring; `Ok(())` once the queue is drained |
-| `rt.poll_read(fd, buf_sv, offset)` | `fn(fd: i32, buf_sv: Span<u8>, offset: i64) -> Option<i32>` | Inside a poll function: submit a read; `None` while it is in flight, then `Some(result)` |
-| `rt.poll_write(fd, buf_sv, offset)` | `fn(fd: i32, buf_sv: Span<u8>, offset: i64) -> Option<i32>` | Inside a poll function: submit a write; `None` while it is in flight, then `Some(result)` |
+| `rt.poll_read(@fd, buf_sv, offset)` | `fn(fd: @Fd, buf_sv: Span<u8>, offset: i64) -> Option<i32>` | Inside a poll function: submit a read; `None` while it is in flight, then `Some(result)` |
+| `rt.poll_write(@fd, buf_sv, offset)` | `fn(fd: @Fd, buf_sv: Span<u8>, offset: i64) -> Option<i32>` | Inside a poll function: submit a write; `None` while it is in flight, then `Some(result)` |
 | `rt.wait_for_io()` | `fn() -> Result<(), Errno>` | Wait for a completion and hand each one to its waker or spawn task |
 | `rt.waker_register(user_data)` | `fn(user_data: i64)` | Suspend on an operation submitted by hand |
 | `rt.waker_clear()` | `fn()` | Stop waiting for that operation |
@@ -2589,11 +2589,11 @@ syscall, so nothing overlaps. For I/O that suspends, use
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
-| `async_open` | `async fn(path: StrView, flags: i32) -> Result<i32, Errno>` | Open file: `Ok(fd)` |
-| `async_open3` | `async fn(path: StrView, flags: i32, mode: i32) -> Result<i32, Errno>` | Open with mode |
-| `async_read` | `async fn(fd: i32, buf: *u8, count: i64) -> i64` | Read from fd |
-| `async_write` | `async fn(fd: i32, buf: *u8, count: i64) -> i64` | Write to fd |
-| `async_close` | `async fn(fd: i32) -> i32` | Close fd |
+| `async_open` | `async fn(path: StrView, flags: i32) -> Result<Fd, Errno>` | Open file: `Ok(its Fd)`, owned by the caller |
+| `async_open3` | `async fn(path: StrView, flags: i32, mode: i32) -> Result<Fd, Errno>` | Open with mode |
+| `async_read` | `async fn(f: Fd, buf: Span<u8>) -> Result<i64, Errno>` | Read into `buf` from the borrowed `f`: `Ok(bytes)`, 0 at EOF |
+| `async_write` | `async fn(f: Fd, buf: Span<u8>) -> Result<i64, Errno>` | Write `buf` to the borrowed `f`: `Ok(bytes)` |
+| `async_close` | `async fn(f:= Fd) -> Result<(), Errno>` | Close; takes the `Fd`, so it can't be used again |
 | `async_read_file` | `async fn(path: StrView, buf: Span<u8>) -> Result<i64, Errno>` | Read the file into `buf`: `Ok(bytes)` |
 | `async_write_file` | `async fn(path: StrView, buf: Span<u8>) -> Result<i64, Errno>` | Create/truncate (0644) and write all of `buf` |
 

@@ -1,0 +1,96 @@
+# test_async_blocking_fs.ritz - ritzlib.async.blocking_fs hands out Fds and
+# Results (AGAST #5016)
+#
+# async_open gives an owned Fd, async_read / async_write borrow it and answer
+# Result<i64, Errno>, and async_close takes it by move: no raw descriptor
+# number and no negative errno escapes the API.
+
+import ritzlib.async.blocking_fs
+import ritzlib.fd
+import ritzlib.fs
+import ritzlib.string
+import ritzlib.strview
+import ritzlib.span
+import ritzlib.testlib
+
+# A path of this test's own, so parallel runs never share a file.
+fn scratch(name: StrView) -> String
+    sandbox_path(name, "dat")
+
+async fn write_then_close(path: StrView, data: Span<u8>) -> Result<i64, Errno>
+    let f: Fd = match await async_open3(path, O_WRONLY | O_CREAT | O_TRUNC, 420)
+        Ok(opened) => opened
+        Err(e) => return Err(e)
+    let n: Result<i64, Errno> = await async_write(f, data)
+    let closed: Result<(), Errno> = await async_close(f)
+    match closed
+        Ok(_) => pass
+        Err(e) => return Err(e)
+    n
+
+async fn read_then_close(path: StrView, buf: Span<u8>) -> Result<i64, Errno>
+    let f: Fd = match await async_open(path, O_RDONLY)
+        Ok(opened) => opened
+        Err(e) => return Err(e)
+    let n: Result<i64, Errno> = await async_read(f, buf)
+    let closed: Result<(), Errno> = await async_close(f)
+    match closed
+        Ok(_) => pass
+        Err(e) => return Err(e)
+    n
+
+[[test]]
+fn test_open_write_read_close_round_trip()
+    var path: String = scratch("bfs_round_trip")
+    let wrote: Result<i64, Errno> = await write_then_close(path.as_view(), span_from_strview("hello"))
+    assert wrote.is_ok()
+    assert wrote.unwrap_or(-1) == 5
+
+    var buf: [16]u8
+    let got: Result<i64, Errno> = await read_then_close(path.as_view(), span_from_ptr<u8>(@buf[0], 16))
+    unlink(path.as_view())
+    assert got.unwrap_or(-1) == 5
+    assert buf_eq(span_from_ptr<u8>(@buf[0], 5), span_from_strview("hello"))
+
+async fn open_errno(path: StrView) -> i32
+    match await async_open(path, O_RDONLY)
+        Ok(f) =>
+            await async_close(f)
+            0
+        Err(e) => e.code()
+
+[[test]]
+fn test_open_of_a_missing_file_is_err_noent()
+    var path: String = scratch("bfs_missing")
+    let code: i32 = await open_errno(path.as_view())
+    assert code == 2
+
+# A read on a write-only Fd is Err(BadF), not a negative count.
+async fn read_errno(path: StrView, buf: Span<u8>) -> i32
+    let f: Fd = match await async_open3(path, O_WRONLY | O_CREAT | O_TRUNC, 420)
+        Ok(opened) => opened
+        Err(e) => return 0 - e.code()
+    let code: i32 = match await async_read(f, buf)
+        Ok(_) => 0
+        Err(e) => e.code()
+    await async_close(f)
+    code
+
+[[test]]
+fn test_read_error_is_an_err_not_a_negative_count()
+    var path: String = scratch("bfs_badf")
+    var buf: [4]u8
+    let code: i32 = await read_errno(path.as_view(), span_from_ptr<u8>(@buf[0], 4))
+    unlink(path.as_view())
+    assert code == 9
+
+[[test]]
+fn test_whole_file_helpers_round_trip()
+    var path: String = scratch("bfs_whole")
+    let wrote: Result<i64, Errno> = await async_write_file(path.as_view(), span_from_strview("abcdef"))
+    assert wrote.unwrap_or(-1) == 6
+    var buf: [16]u8
+    let got: Result<i64, Errno> = await async_read_file(path.as_view(), span_from_ptr<u8>(@buf[0], 16))
+    unlink(path.as_view())
+    assert got.unwrap_or(-1) == 6
+    assert buf_eq(span_from_ptr<u8>(@buf[0], 6), span_from_strview("abcdef"))

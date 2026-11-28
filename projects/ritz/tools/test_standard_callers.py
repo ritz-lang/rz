@@ -135,12 +135,6 @@ RITZLIB_TEST_PINS = {
     "test_strview.ritz": 2,
     # time.sleep (exempt only as a free fn): its own tests.
     "test_time.ritz": 2,
-    # AGAST #4929 ports these (hand-rolled fork/pipe capture around async
-    # bodies) and lowers them to 0; test_async_server is at what #4929's
-    # rewrite left.
-    "test_async_server.ritz": 29,
-    "test_async_spawn.ritz": 39,
-    "test_block_on_future.ritz": 9,
 }
 
 
@@ -213,7 +207,7 @@ C_LITERAL_PINS = {
     "mausoleum": 33,
     "nexus": 0,
     "prism": 1,
-    "ritz": 384,
+    "ritz": 377,
     "ritz-lsp": 0,
     "ritzunit": 63,
     "rzrz": 0,
@@ -242,9 +236,6 @@ RITZLIB_TEST_C_LITERAL_PINS = {
     "test_strview.ritz": 1,
     # The `*u8` Display / Debug impls: a NUL-terminated pointer is the input.
     "test_fmt_impls.ritz": 1,
-    # AGAST #4929 ports these and lowers them to 0.
-    "test_async_server.ritz": 3,
-    "test_async_spawn.ritz": 4,
 }
 
 

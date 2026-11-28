@@ -114,6 +114,30 @@ CASES = {
         "pub fn find(s: StrView) -> i64\n    return -1\n",
         [("sentinel-return", "find")],
     ),
+    # #5016: the same passthrough as the fn's trailing expression, no `return`.
+    "status-return hit: a trailing sys_* passthrough": (
+        "pub fn a(fd: i32) -> i32\n    sys_close(fd)\n",
+        [("status-return", "a")],
+    ),
+    "status-return hit: a trailing syscallN passthrough after other lines": (
+        "pub fn w(fd: i32, n: i64) -> i64\n    let m: i64 = n + 1\n    syscall3(1, fd as i64, 0, m)\n",
+        [("status-return", "w")],
+    ),
+    "status-return miss: an infallible syscall's id, tail or return": (
+        (
+            "pub fn pid() -> i32\n    sys_getpid()\n"
+            "pub fn uid() -> u32\n    return sys_getuid() as u32\n"
+        ),
+        [],
+    ),
+    "status-return miss: a syscall inside a branch, not the tail": (
+        "pub fn pick(fd: i32) -> i32\n    if fd > 3\n        sys_close(fd)\n    fd\n",
+        [],
+    ),
+    "status-return miss: a trailing sys_ call with a Result return": (
+        "pub fn a(fd: i32) -> Result<(), Errno>\n    fd_unit(sys_close(fd))\n",
+        [],
+    ),
     "status-return miss: Result return": (
         "pub fn close_it(fd: i32) -> Result<i32, Errno>\n    return sys_close(fd)\n",
         [],

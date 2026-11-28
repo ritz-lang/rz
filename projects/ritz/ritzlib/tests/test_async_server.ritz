@@ -3,7 +3,6 @@
 # ritzlib.async.tasks runs N tasks on one ring; ritzlib.async.runtime drives one
 # future.  These tests schedule real work through both.
 
-import ritzlib.sys
 import ritzlib.io
 import ritzlib.uring
 import ritzlib.iovec
@@ -14,6 +13,7 @@ import ritzlib.fd
 import ritzlib.net
 import ritzlib.option
 import ritzlib.result
+import ritzlib.testlib
 
 # A test whose Runtime could not be created fails with this.
 fn no_runtime() -> i32
@@ -109,12 +109,14 @@ fn test_spawn_on_a_full_pool_closes_the_fd()
     for i in 0..256
         assert pool.spawn(fd_adopt(-1), dummy_handler)
 
-    var fds: [2]i32
-    assert sys_pipe(@fds[0]) == 0
-    assert not pool.spawn(fd_adopt(fds[0]), dummy_handler)
-    # The read end was closed: a second close of it is EBADF.
-    assert sys_close(fds[0]) < 0
-    sys_close(fds[1])
+    var p: Pipe = match pipe()
+        Ok(np) => np
+        Err(_) => return assert_never()
+    let read_end: i32 = p.read.raw()
+    assert not pool.spawn(p.read, dummy_handler)
+    # The read end was closed: its number names no open file now (EBADF).
+    assert fd_borrow(read_end).stat().is_err()
+    p.write.close()
     ring.destroy()
 
 # Reached only on a broken invariant: fails the test.
@@ -201,9 +203,8 @@ fn test_task_server_runs_until_the_shutdown_hook_is_true()
 
 struct PipeOp
     rt: *Runtime
-    fd: i32
-    buf: *u8
-    len: i32
+    fd: Fd
+    buf: Span<u8>
     polls: i32
 
 # Poll sources over the runtime's poll operations.  A plain fn returning
@@ -212,11 +213,19 @@ struct PipeOp
 # *Future (LARB R79, AGAST #4009).
 fn pipe_read_source(op: *PipeOp) -> Option<i32>
     op.polls = op.polls + 1
-    return op.rt.poll_read(op.fd, Span<u8> { ptr: (op.buf), len: (op.len) as i64 }, 0)
+    return op.rt.poll_read(@op.fd, op.buf, 0)
 
 fn pipe_write_source(op: *PipeOp) -> Option<i32>
     op.polls = op.polls + 1
-    return op.rt.poll_write(op.fd, Span<u8> { ptr: (op.buf), len: (op.len) as i64 }, 0)
+    return op.rt.poll_write(@op.fd, op.buf, 0)
+
+# A pipe for the test, or None (the test fails: "pipe failed").
+fn new_pipe() -> Option<Pipe>
+    match pipe()
+        Ok(p) => Some(p)
+        Err(_) =>
+            prints("FAIL: pipe failed\n")
+            None
 
 async fn pipe_read(op: *PipeOp) -> i32
     let result: i32 = await pipe_read_source(op)
@@ -228,11 +237,10 @@ async fn pipe_write(op: *PipeOp) -> i32
 
 [[test]]
 fn test_block_on_read_suspends_then_returns_the_io_result() -> i32
-    var fds: [2]i32
-    if sys_pipe(@fds[0]) < 0
-        prints("FAIL: sys_pipe failed\n")
-        return 1
-    sys_write(fds[1], c"hello", 5)
+    var p: Pipe = match new_pipe()
+        Some(np) => np
+        None => return 1
+    p.write.write_str("hello")
 
     var rt: Runtime = match Runtime.new()
         Ok(r) => r
@@ -241,19 +249,17 @@ fn test_block_on_read_suspends_then_returns_the_io_result() -> i32
     var buf: [8]u8
     var op: PipeOp
     op.rt = @rt
-    op.fd = fds[0]
-    op.buf = @buf[0]
-    op.len = 5
+    op.fd = p.read
+    op.buf = span_from_ptr<u8>(@buf[0], 5)
     op.polls = 0
 
-    var p = pipe_read(@op)
-    rt.block_on(@&p)
-    let result: i32 = await p
+    var f = pipe_read(@op)
+    rt.block_on(@&f)
+    let result: i32 = await f
     let leftover: i32 = rt.waker_io_ready
     let armed: i32 = rt.waker_active
     rt.destroy()
-    sys_close(fds[0])
-    sys_close(fds[1])
+    p.close()
 
     if result != 5
         prints("FAIL: block_on should return the bytes read\n")
@@ -274,10 +280,9 @@ fn test_block_on_read_suspends_then_returns_the_io_result() -> i32
 
 [[test]]
 fn test_block_on_write_reaches_the_fd() -> i32
-    var fds: [2]i32
-    if sys_pipe(@fds[0]) < 0
-        prints("FAIL: sys_pipe failed\n")
-        return 1
+    var p: Pipe = match new_pipe()
+        Some(np) => np
+        None => return 1
 
     var rt: Runtime = match Runtime.new()
         Ok(r) => r
@@ -285,20 +290,18 @@ fn test_block_on_write_reaches_the_fd() -> i32
 
     var op: PipeOp
     op.rt = @rt
-    op.fd = fds[1]
-    op.buf = c"hi"
-    op.len = 2
+    op.fd = p.write
+    op.buf = span_from_strview("hi")
     op.polls = 0
 
-    var p = pipe_write(@op)
-    rt.block_on(@&p)
-    let result: i32 = await p
+    var f = pipe_write(@op)
+    rt.block_on(@&f)
+    let result: i32 = await f
     rt.destroy()
 
     var buf: [4]u8
-    let n: i64 = sys_read(fds[0], @buf[0], 4)
-    sys_close(fds[0])
-    sys_close(fds[1])
+    let n: i64 = p.read.read(span_from_ptr<u8>(@buf[0], 4)).unwrap_or(-1)
+    p.close()
 
     if result != 2
         prints("FAIL: block_on should return the bytes written\n")
@@ -313,6 +316,52 @@ fn test_block_on_write_reaches_the_fd() -> i32
 
 
 # ============================================================================
+# Test 5a: Runtime.read / write borrow an Fd; close takes it (AGAST #5016)
+# ============================================================================
+
+[[test]]
+fn test_runtime_write_then_read_through_fds()
+    var p: Pipe = match pipe()
+        Ok(np) => np
+        Err(_) => return assert_never()
+    var rt: Runtime = match Runtime.new()
+        Ok(r) => r
+        Err(_) =>
+            p.close()
+            return
+    let wrote: i64 = rt.write(@p.write, span_from_strview("hi"), 0).unwrap_or(-1)
+    var buf: [4]u8
+    let got: i64 = rt.read(@p.read, span_from_ptr<u8>(@buf[0], 4), 0).unwrap_or(-1)
+    rt.destroy()
+    p.close()
+    assert wrote == 2
+    assert got == 2
+    assert buf_eq(span_from_ptr<u8>(@buf[0], 2), span_from_strview("hi"))
+
+[[test]]
+fn test_runtime_close_takes_the_fd_and_closes_it()
+    var p: Pipe = match pipe()
+        Ok(np) => np
+        Err(_) => return assert_never()
+    var rt: Runtime = match Runtime.new()
+        Ok(r) => r
+        Err(_) =>
+            p.close()
+            return
+    let read_end: i32 = p.read.raw()
+    let closed: bool = rt.close(p.read).is_ok()
+    # The number names no open file now (EBADF).
+    let gone: bool = fd_borrow(read_end).stat().is_err()
+    # An Fd that is already closed is Ok(()) at once, as Fd.close.
+    let again: bool = rt.close(fd_adopt(-1)).is_ok()
+    rt.destroy()
+    p.write.close()
+    assert closed
+    assert gone
+    assert again
+
+
+# ============================================================================
 # Test 5b: a result of 0 or -1 is a result, not "none yet" (AGAST #2328)
 # ============================================================================
 #
@@ -321,11 +370,10 @@ fn test_block_on_write_reaches_the_fd() -> i32
 
 [[test]]
 fn test_block_on_read_at_eof_returns_zero() -> i32
-    var fds: [2]i32
-    if sys_pipe(@fds[0]) < 0
-        prints("FAIL: sys_pipe failed\n")
-        return 1
-    sys_close(fds[1])   # closed and empty: the read completes with 0
+    var p: Pipe = match new_pipe()
+        Some(np) => np
+        None => return 1
+    p.write.close()   # closed and empty: the read completes with 0
 
     var rt: Runtime = match Runtime.new()
         Ok(r) => r
@@ -334,17 +382,16 @@ fn test_block_on_read_at_eof_returns_zero() -> i32
     var buf: [8]u8
     var op: PipeOp
     op.rt = @rt
-    op.fd = fds[0]
-    op.buf = @buf[0]
-    op.len = 8
+    op.fd = p.read
+    op.buf = span_from_ptr<u8>(@buf[0], 8)
     op.polls = 0
 
-    var p = pipe_read(@op)
-    rt.block_on(@&p)
-    let result: i32 = await p
+    var f = pipe_read(@op)
+    rt.block_on(@&f)
+    let result: i32 = await f
     let leftover: i32 = rt.waker_io_ready
     rt.destroy()
-    sys_close(fds[0])
+    p.close()
 
     if result != 0
         prints("FAIL: a read at EOF should return 0\n")
@@ -359,10 +406,9 @@ fn test_block_on_read_at_eof_returns_zero() -> i32
 
 [[test]]
 fn test_block_on_zero_length_write_returns_zero() -> i32
-    var fds: [2]i32
-    if sys_pipe(@fds[0]) < 0
-        prints("FAIL: sys_pipe failed\n")
-        return 1
+    var p: Pipe = match new_pipe()
+        Some(np) => np
+        None => return 1
 
     var rt: Runtime = match Runtime.new()
         Ok(r) => r
@@ -370,17 +416,15 @@ fn test_block_on_zero_length_write_returns_zero() -> i32
 
     var op: PipeOp
     op.rt = @rt
-    op.fd = fds[1]
-    op.buf = c"x"
-    op.len = 0
+    op.fd = p.write
+    op.buf = span_empty<u8>()
     op.polls = 0
 
-    var p = pipe_write(@op)
-    rt.block_on(@&p)
-    let result: i32 = await p
+    var f = pipe_write(@op)
+    rt.block_on(@&f)
+    let result: i32 = await f
     rt.destroy()
-    sys_close(fds[0])
-    sys_close(fds[1])
+    p.close()
 
     if result != 0
         prints("FAIL: a zero-length write should return 0\n")
@@ -396,10 +440,9 @@ fn test_block_on_zero_length_write_returns_zero() -> i32
 # says Ready (AGAST #4558).
 [[test]]
 fn test_poll_source_eperm_result_is_not_pending() -> i32
-    var fds: [2]i32
-    if sys_pipe(@fds[0]) < 0
-        prints("FAIL: sys_pipe failed\n")
-        return 1
+    var p: Pipe = match new_pipe()
+        Some(np) => np
+        None => return 1
 
     var rt: Runtime = match Runtime.new()
         Ok(r) => r
@@ -408,9 +451,8 @@ fn test_poll_source_eperm_result_is_not_pending() -> i32
     var buf: [4]u8
     var op: PipeOp
     op.rt = @rt
-    op.fd = fds[0]
-    op.buf = @buf[0]
-    op.len = 1
+    op.fd = p.read
+    op.buf = span_from_ptr<u8>(@buf[0], 1)
     op.polls = 0
 
     rt.waker_io_result = -1
@@ -419,8 +461,7 @@ fn test_poll_source_eperm_result_is_not_pending() -> i32
     let polled: Option<i32> = pipe_read_source(@op)
     let cleared: i32 = rt.waker_io_ready
     rt.destroy()
-    sys_close(fds[0])
-    sys_close(fds[1])
+    p.close()
 
     if polled.is_none()
         prints("FAIL: an -EPERM completion should be Ready, not Pending\n")
@@ -443,7 +484,8 @@ fn test_poll_source_eperm_result_is_not_pending() -> i32
 #
 # The public block_on takes @&Future and fails loudly on this contract
 # violation: a Pending poll that registered no waker would stay unfinished for
-# ever (see test_block_on_future.ritz).  The failure exits the process, so fork.
+# ever (see test_block_on_future.ritz).  The failure exits the process, so it
+# runs in a child under testlib.capture.
 
 fn always_pending(x: i32) -> Option<i32>
     return None
@@ -452,54 +494,24 @@ async fn never_ready() -> i32
     let v: i32 = await always_pending(0)
     v
 
+# The child: block_on must not return; the contract violation exits 101.
+# Exiting 0 means the failure was not loud.
+fn block_on_never_ready() -> i32
+    var rt: Runtime = match Runtime.new()
+        Ok(r) => r
+        Err(_) => return 2
+    var f = never_ready()
+    rt.block_on(@&f)
+    0
+
 [[test]]
-fn test_block_on_pending_without_a_waker_fails_loudly() -> i32
-    var err_pipe: [2]i32
-    if sys_pipe(@err_pipe[0]) < 0
-        prints("FAIL: sys_pipe failed\n")
-        return 1
-
-    let pid: i32 = sys_fork()
-    if pid == 0
-        # Child: block_on must not return; the contract violation exits 101.
-        sys_dup2(err_pipe[1], 2)
-        sys_close(err_pipe[0])
-        sys_close(err_pipe[1])
-
-        match Runtime.new()
-            Ok(r) =>
-                var rt: Runtime = r
-                var p = never_ready()
-                rt.block_on(@&p)
-                sys_exit(0)   # reached only if the failure was not loud
-            Err(_) => sys_exit(2)
-
-    sys_close(err_pipe[1])
-    # Drain stderr to EOF before reaping (docs/TESTING.md gotcha 1). A single
-    # read returns on the first chunk; closing then would SIGPIPE the child's
-    # trailing newline write and it would die signal-killed instead of exiting
-    # 101 (AGAST #4487).
-    var msg: [256]u8
-    var n: i64 = 0
-    loop
-        let r: i64 = sys_read(err_pipe[0], @msg[0], 256)
-        if r <= 0
-            break
-        if n == 0
-            n = r
-    sys_close(err_pipe[0])
-
-    var status: i32 = 0
-    sys_wait4(pid, @status, 0, null)
-    let code: i32 = (status >> 8) & 255
-
-    if code != 101
-        prints("FAIL: expected exit 101 for a Pending poll with no waker\n")
-        return 1
-    if n <= 0
-        prints("FAIL: expected a failure message on stderr\n")
-        return 1
-    return 0
+fn test_block_on_pending_without_a_waker_fails_loudly()
+    match capture(block_on_never_ready)
+        Ok(c) =>
+            assert c.status.exit_code == 101, "a Pending poll with no waker should exit 101"
+            assert c.err.len > 0, "expected a failure message on stderr"
+        Err(_) =>
+            assert false, "fork"
 
 
 # ============================================================================

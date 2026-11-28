@@ -5,68 +5,51 @@
 # acceptable.  For I/O that suspends, use ritzlib.async.runtime or
 # ritzlib.async.tasks.
 #
-# Paths are StrViews and the path calls return Result: Err(Errno) from
-# open(2), read(2) or write(2), never a negative number (AGAST #4645).
+# Paths are StrViews; a file is an owned ritzlib.fd `Fd` and every call that
+# can fail returns Result: Err(Errno) from open(2), read(2), write(2) or
+# close(2), never a negative number or a bare descriptor (AGAST #4645, #5016).
 #
 # Usage:
-#   async fn read_file(path: StrView) -> i64
-#       let fd: i32 = match await async_open(path, O_RDONLY)
-#           Ok(fd) => fd
-#           Err(e) => return -(e.code() as i64)
-#       var buf: [1024]u8
-#       let n: i64 = await async_read(fd, Span<u8> { ptr: (@buf[0]), len: (1024) as i64 })
-#       await async_close(fd)
+#   async fn read_file(path: StrView, buf: Span<u8>) -> Result<i64, Errno>
+#       let f: Fd = match await async_open(path, O_RDONLY)
+#           Ok(opened) => opened
+#           Err(e) => return Err(e)
+#       let n: Result<i64, Errno> = await async_read(f, buf)
+#       await async_close(f)
 #       n
 
-import ritzlib.sys
-import ritzlib.io
-import ritzlib.uring
 import ritzlib.strview
+import ritzlib.span
 import ritzlib.result
-# Errno is part of this API (every Err), so importers get it too.
-pub import ritzlib.errno
-
-# PATH_MAX, the NUL included.  A longer path is Err(NameTooLong).
-const BFS_PATH_MAX: i64 = 4096
-const BFS_ENAMETOOLONG: i32 = 36
-
-# open(2) of a StrView path: a view carries no terminator, so it is copied
-# into a NUL-terminated buffer first.  Ok(fd) or Err(errno).
-fn blocking_open(path: StrView, flags: i32, mode: i32) -> Result<i32, Errno>
-    if path.len >= BFS_PATH_MAX
-        return Err(errno_from_raw(BFS_ENAMETOOLONG))
-    var cpath: [4096]u8
-    for i in 0..path.len
-        cpath[i] = *(path.ptr + i)
-    cpath[path.len] = 0
-    let fd: i32 = sys_open3(@cpath[0], flags, mode)
-    if fd < 0
-        return Err(errno_from_raw(fd))
-    Ok(fd)
+# Fd and Errno are part of this API (every Ok and Err), so importers get them
+# too, with fd_open's O_* flags.
+pub import ritzlib.fd
 
 # ============================================================================
 # File Operations
 # ============================================================================
 
-# Open a file: Ok(its descriptor) or Err(errno), e.g. NoEnt.
-pub async fn async_open(path: StrView, flags: i32) -> Result<i32, Errno>
-    blocking_open(path, flags, 0)
+# Open a file: Ok(its Fd, owned by the caller) or Err(errno), e.g. NoEnt.
+pub async fn async_open(path: StrView, flags: i32) -> Result<Fd, Errno>
+    fd_open(path, flags, 0)
 
 # Open a file, creating it with `mode` if `flags` say so.
-pub async fn async_open3(path: StrView, flags: i32, mode: i32) -> Result<i32, Errno>
-    blocking_open(path, flags, mode)
+pub async fn async_open3(path: StrView, flags: i32, mode: i32) -> Result<Fd, Errno>
+    fd_open(path, flags, mode)
 
-# Read from a file descriptor into a buffer
-pub async fn async_read(fd: i32, buf: Span<u8>) -> i64
-    sys_read(fd, buf.ptr, buf.len)
+# Read at most buf.len bytes from `f` (borrowed) into `buf`: Ok(bytes read,
+# 0 at EOF).
+pub async fn async_read(f: Fd, buf: Span<u8>) -> Result<i64, Errno>
+    f.read(buf)
 
-# Write from a buffer to a file descriptor
-pub async fn async_write(fd: i32, buf: Span<u8>) -> i64
-    sys_write(fd, buf.ptr, buf.len)
+# Write at most buf.len bytes of `buf` to `f` (borrowed): Ok(bytes written).
+pub async fn async_write(f: Fd, buf: Span<u8>) -> Result<i64, Errno>
+    f.write(buf)
 
-# Close a file descriptor
-pub async fn async_close(fd: i32) -> i32
-    sys_close(fd)
+# Close `f`, which the call takes, so it can't be used again: Ok(()) or
+# Err(errno) from close(2) (the descriptor is released either way).
+pub async fn async_close(f:= Fd) -> Result<(), Errno>
+    f.close()
 
 # ============================================================================
 # Whole-file helpers
@@ -75,42 +58,32 @@ pub async fn async_close(fd: i32) -> i32
 # Read the file into `buf`, up to its length: Ok(the bytes read) or
 # Err(errno) from open(2) or read(2).
 pub async fn async_read_file(path: StrView, buf: Span<u8>) -> Result<i64, Errno>
-    let buf_size: i64 = buf.len
-    let fd: i32 = match blocking_open(path, O_RDONLY, 0)
-        Ok(f) => f
+    var f: Fd = match fd_open(path, O_RDONLY, 0)
+        Ok(opened) => opened
         Err(e) => return Err(e)
-
     var total: i64 = 0
-    while total < buf_size
-        let n: i64 = await async_read(fd, Span<u8> { ptr: (buf.ptr + total), len: (buf_size - total) as i64 })
-        if n < 0
-            await async_close(fd)
-            return Err(errno_from_raw(n as i32))
+    while total < buf.len
+        let n: i64 = match f.read(span_from_ptr<u8>(buf.ptr + total, buf.len - total))
+            Ok(got) => got
+            Err(e) =>
+                f.close()
+                return Err(e)
         if n == 0
             break
         total += n
-
-    await async_close(fd)
+    f.close()
     Ok(total)
 
 # Write all of `buf` to the file, created (mode 0644) or truncated:
 # Ok(the bytes written) or Err(errno) from open(2) or write(2).
 pub async fn async_write_file(path: StrView, buf: Span<u8>) -> Result<i64, Errno>
-    let count: i64 = buf.len
-    # O_WRONLY | O_CREAT | O_TRUNC = 1 + 64 + 512 = 577; 0644 = 420
-    let fd: i32 = match blocking_open(path, 577, 420)
-        Ok(f) => f
+    var f: Fd = match fd_open(path, O_WRONLY | O_CREAT | O_TRUNC, 420)
+        Ok(opened) => opened
         Err(e) => return Err(e)
-
-    var total: i64 = 0
-    while total < count
-        let n: i64 = await async_write(fd, Span<u8> { ptr: (buf.ptr + total), len: (count - total) as i64 })
-        if n < 0
-            await async_close(fd)
-            return Err(errno_from_raw(n as i32))
-        if n == 0
-            break
-        total += n
-
-    await async_close(fd)
-    Ok(total)
+    match f.write_all(buf)
+        Ok(_) => pass
+        Err(e) =>
+            f.close()
+            return Err(e)
+    f.close()
+    Ok(buf.len)

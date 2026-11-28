@@ -86,9 +86,8 @@ This is the pattern Valet should use for socket operations:
 ```ritz
 struct IoReadState
     rt: *Runtime
-    fd: i32
-    buf: *u8
-    len: i32
+    fd: Fd          # borrowed: its owner closes it
+    buf: Span<u8>
 ```
 
 ### Step 2: Poll Function
@@ -99,7 +98,7 @@ before AGAST #2328 the examples did, and a result of 0 looked like "none yet".
 
 ```ritz
 fn io_read_source(state: *IoReadState) -> Option<i32>
-    return state.rt.poll_read(state.fd, Span<u8> { ptr: (state.buf), len: (state.len) as i64 }, 0)
+    return state.rt.poll_read(@state.fd, state.buf, 0)
 ```
 
 ### Step 3: Async Wrapper
@@ -117,20 +116,26 @@ result with `await p`.
 
 ```ritz
 fn main() -> i32
-    var rt: Runtime
-    runtime_init(@rt)
+    var rt: Runtime = match Runtime.new()
+        Ok(r) => r
+        Err(_) => return 1
+    var ends: Pipe = match pipe()
+        Ok(p) => p
+        Err(_) => return 1
+    ends.write.write_str("hi")
 
+    var buffer: [64]u8
     var state: IoReadState
     state.rt = @rt
-    state.fd = some_fd
-    state.buf = @buffer[0]
-    state.len = buffer_size
+    state.fd = ends.read
+    state.buf = Span<u8> { ptr: @buffer[0], len: 64 }
 
     var p = do_async_read(@state)
-    block_on(@rt, @&p)
+    rt.block_on(@&p)
     let result: i32 = await p
 
-    runtime_destroy(@rt)
+    ends.close()
+    rt.destroy()
     result
 ```
 
@@ -140,8 +145,13 @@ From `ritzlib/async/runtime.ritz`:
 
 | Function | Purpose |
 |----------|---------|
-| `rt.poll_read(fd, buf, offset) -> Option<i32>` | Async file/pipe read |
-| `rt.poll_write(fd, buf, offset) -> Option<i32>` | Async file/pipe write |
+| `rt.poll_read(@fd, buf, offset) -> Option<i32>` | Async file/pipe read (poll source) |
+| `rt.poll_write(@fd, buf, offset) -> Option<i32>` | Async file/pipe write (poll source) |
+| `rt.read(@fd, buf, offset) -> Result<i64, Errno>` | Submit a read and wait |
+| `rt.write(@fd, buf, offset) -> Result<i64, Errno>` | Submit a write and wait |
+| `rt.close(fd) -> Result<(), Errno>` | Close on the ring; takes the `Fd` |
+
+`fd` is a `ritzlib.fd` `Fd`, never a raw descriptor number (AGAST #5016).
 
 For sockets, use the `task_*` operations in `ritzlib/async/tasks.ritz`.
 

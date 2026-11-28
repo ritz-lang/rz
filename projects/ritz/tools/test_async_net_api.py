@@ -15,7 +15,8 @@ onto Socket and deletes the i32 forms, with no wrappers:
    tcp_getsockname), and socket_from_raw (adopts a descriptor the io_uring
    runtime accepted).
 4. net's raw syscall shims that only net uses are module-private.
-5. async/blocking_fs's path calls take a StrView and return Result.
+5. async/blocking_fs's path calls take a StrView and return Result; a file
+   is an owned Fd, borrowed by read/write and taken by close (AGAST #5016).
 
 Text checks on the source, so they cost no compile.  Behaviour is covered by
 ritzlib/tests/test_net_api.ritz and examples 54/59/60.
@@ -111,8 +112,11 @@ def test_net_only_shim_is_private(name):
 
 
 BLOCKING_FS_SIGNATURES = [
-    "pub async fn async_open(path: StrView, flags: i32) -> Result<i32, Errno>",
-    "pub async fn async_open3(path: StrView, flags: i32, mode: i32) -> Result<i32, Errno>",
+    "pub async fn async_open(path: StrView, flags: i32) -> Result<Fd, Errno>",
+    "pub async fn async_open3(path: StrView, flags: i32, mode: i32) -> Result<Fd, Errno>",
+    "pub async fn async_read(f: Fd, buf: Span<u8>) -> Result<i64, Errno>",
+    "pub async fn async_write(f: Fd, buf: Span<u8>) -> Result<i64, Errno>",
+    "pub async fn async_close(f:= Fd) -> Result<(), Errno>",
     "pub async fn async_read_file(path: StrView, buf: Span<u8>) -> Result<i64, Errno>",
     "pub async fn async_write_file(path: StrView, buf: Span<u8>) -> Result<i64, Errno>",
 ]
