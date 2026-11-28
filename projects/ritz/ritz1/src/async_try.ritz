@@ -1,0 +1,212 @@
+# ritz1/src/async_try.ritz - `?` inside an async fn (AGAST #5022)
+#
+# An async fn's body becomes its poll fn, which returns `bool` (LARB R78), so
+# `?`'s own early return can't be the poll's: it was refused there, "got
+# bool", on every compiler.  Before the state machine is built, each `e?` in
+# an async fn's body becomes the match LANGUAGE_SPEC §14.2 defines it as:
+#
+#     e?   ->   match e                          match e
+#                   Ok(__try$K) => __try$K           Some(__try$K) => __try$K
+#                   Err(__try$K) =>                  None =>
+#                       return Err(__try$K)              return None
+#
+# the form the async fn's declared result type picks: the Option form for an
+# Option, else the Result form.  Its `return` is then the state machine's
+# own: the value goes to the future's `__result`, through the active defers
+# (async_lower's al_rw_stmt / al_ret).  An `await` in `e` is one more await
+# point.  `$` is no identifier character (lexer.ritz), so no source name can
+# clash with a binder.
+#
+# The carrier check is still `?`'s: the first arm carries the declared type
+# (MatchArm.try_of), and the match emitter refuses a scrutinee whose carrier
+# that type doesn't take, in `?`'s words, at the `?` (emitter_try_check.ritz).
+# ritz0's twin is async_transform_v2.lower_try_ops.
+
+import ritzlib.string
+import ritzlib.strview
+
+import ast
+import async_ast
+import ast_query   # tagged_enum_arg_in
+
+# What one async fn's rewrite needs: its declared type, and the next binder.
+struct AlTry
+    f: *FnDef
+    option: bool   # the fn returns an Option, so `?` takes the Option form
+    n: i32
+
+# Whether mangled type name `t` is an Option (`Option$T`, or a bare `Option`).
+pub fn al_is_option(t: StrView) -> bool
+    if t.ptr == null
+        return false
+    if t.len == 6 and al_eq(t, "Option") == 1
+        return true
+    t.len > 7 and al_eq(t.take(7), "Option$") == 1
+
+fn al_try_binder(t: *AlTry) -> StrView
+    let name: StrView = al_numbered("__try$", t.n)
+    t.n += 1
+    name
+
+# `V(name) =>` with no body yet.
+fn al_variant_arm(variant: StrView, name: StrView, span: SrcSpan) -> *MatchArm
+    let a: *MatchArm = al_new<MatchArm>()
+    a.pattern_kind = PAT_VARIANT
+    a.pattern_name = variant
+    a.pattern_inner_kind = PAT_IDENT
+    a.pattern_inner_name = name
+    a.pattern_inner_span = span
+    a.pattern_bind_count = 1
+    a.head_span = span
+    a
+
+# An arm whose block is `return v` alone: it has no value (is_pass), as a
+# parsed block arm ending in a `return` has none (match_arm_set_block).
+fn al_return_arm(a: *MatchArm, v: *Expr, span: SrcSpan) -> *MatchArm
+    a.is_block = 1
+    a.is_pass = 1
+    a.body_stmts = al_return(v, span)
+    a
+
+# `e`, a Try, made in place the match it stands for (its place in any list
+# or parent is kept: nothing else points at it).
+fn al_try_to_match(t: *AlTry, e: *Expr)
+    let span: SrcSpan = e.span
+    let ok_name: StrView = al_try_binder(t)
+    let ok: *MatchArm = al_variant_arm("Ok", ok_name, span)
+    var fail: *MatchArm = null
+    if t.option
+        ok.pattern_name = "Some"
+        fail = al_new<MatchArm>()
+        fail.pattern_kind = PAT_IDENT
+        fail.pattern_name = "None"
+        fail.pattern_span = span
+        fail.head_span = span
+        al_return_arm(fail, al_ident("None", span), span)
+    else
+        let err_name: StrView = al_try_binder(t)
+        fail = al_variant_arm("Err", err_name, span)
+        al_return_arm(fail, al_call("Err", al_ident(err_name, span), span), span)
+    ok.body = al_ident(ok_name, span)
+    ok.next = fail
+    ok.try_of = true
+    ok.try_ret = t.f.return_type
+    ok.try_ret_name = t.f.return_type_name
+    ok.try_span = span
+    e.kind = ExprKind.Match
+    # e.left, the operand, stays: it is the match's scrutinee.
+    e.args = ok as *Expr
+
+fn al_try_list(t: *AlTry, e: *Expr)
+    var cur: *Expr = e
+    while cur != null
+        al_try_expr(t, cur)
+        cur = cur.next
+
+fn al_try_arms(t: *AlTry, arm: *MatchArm)
+    var cur: *MatchArm = arm
+    while cur != null
+        al_try_stmts(t, cur.body_stmts)
+        if cur.body != null
+            al_try_expr(t, cur.body)
+        cur = cur.next
+
+# Every `?` in `e`, innermost first: `f(g()?)?`'s inner `?` is in the outer's
+# operand, which becomes the outer match's scrutinee.
+fn al_try_expr(t: *AlTry, e: *Expr)
+    if e == null
+        return
+    let k: ExprKind = e.kind
+    match k
+        ExprKind.Binary | ExprKind.Range | ExprKind.Index =>
+            al_try_expr(t, e.left)
+            al_try_expr(t, e.right)
+        ExprKind.Unary | ExprKind.Await =>
+            al_try_expr(t, e.operand)
+        ExprKind.Call =>
+            if e.func_name.ptr == null
+                al_try_expr(t, e.left)
+            al_try_list(t, e.args)
+        ExprKind.Method =>
+            al_try_expr(t, e.left)
+            al_try_list(t, e.args)
+        ExprKind.Member | ExprKind.Cast | ExprKind.ArrayFill =>
+            al_try_expr(t, e.left)
+        ExprKind.Try =>
+            al_try_expr(t, e.left)
+            al_try_to_match(t, e)
+        ExprKind.If | ExprKind.Match =>
+            al_try_expr(t, e.left)
+            al_try_arms(t, e.args as *MatchArm)
+        ExprKind.StructLit =>
+            var fi: *FieldInit = e.args as *FieldInit
+            while fi != null
+                al_try_expr(t, fi.value)
+                fi = fi.next
+        ExprKind.ArrayLit =>
+            al_try_list(t, e.args)
+        _ => pass
+
+fn al_try_stmts(t: *AlTry, s: *Stmt)
+    var cur: *Stmt = s
+    while cur != null
+        al_try_stmt(t, cur)
+        cur = cur.next
+
+fn al_try_stmt(t: *AlTry, s: *Stmt)
+    let k: StmtKind = s.kind
+    match k
+        StmtKind.VarDecl | StmtKind.TupleDecl =>
+            al_try_expr(t, s.var_init)
+        StmtKind.Expr =>
+            al_try_expr(t, s.expr)
+        StmtKind.Return =>
+            al_try_expr(t, s.return_value)
+        StmtKind.If =>
+            al_try_expr(t, s.if_cond)
+            al_try_stmts(t, s.if_then)
+            al_try_stmts(t, s.if_else)
+        StmtKind.While =>
+            al_try_expr(t, s.while_cond)
+            al_try_stmts(t, s.while_body)
+        StmtKind.For =>
+            al_try_expr(t, s.for_start)
+            al_try_expr(t, s.for_end)
+            al_try_stmts(t, s.for_body)
+        StmtKind.Loop | StmtKind.Defer | StmtKind.Unsafe =>
+            al_try_stmts(t, s.while_body)
+        StmtKind.Match =>
+            al_try_expr(t, s.if_cond)
+            al_try_arms(t, s.if_then as *MatchArm)
+        StmtKind.Assert =>
+            al_try_expr(t, s.if_cond)
+        StmtKind.Assign | StmtKind.MemberAssign | StmtKind.MemberIndexAssign | StmtKind.IndexAssign | StmtKind.LocalFieldAssign | StmtKind.LocalFieldIndexAssign =>
+            # The base and index of the forms that have them (al_mentions_stmt).
+            if k != StmtKind.IndexAssign and k != StmtKind.LocalFieldAssign and k != StmtKind.LocalFieldIndexAssign
+                al_try_expr(t, s.if_cond)
+            if k != StmtKind.Assign and k != StmtKind.MemberAssign and k != StmtKind.LocalFieldAssign
+                al_try_expr(t, s.while_cond)
+            al_try_expr(t, s.assign_value)
+        _ => pass
+
+# Async fn `f`'s body with each `?` the match it stands for, in place.
+pub fn al_lower_tries(f: *FnDef)
+    var t: AlTry
+    t.f = f
+    t.option = al_is_option(f.return_type_name)
+    t.n = 0
+    al_try_stmts(@t, f.body)
+
+# Whether `e` is a `?` this rewrite made (its first arm is marked).
+pub fn al_is_try_match(e: *Expr) -> bool
+    if e == null or e.kind != ExprKind.Match or e.args == null
+        return false
+    let arm: *MatchArm = e.args as *MatchArm
+    arm.try_of
+
+# The T a `?` on mangled carrier `carrier` yields: its Ok / Some argument,
+# split as the emitter splits it (`Result$Vec$u8$i32` -> `Vec$u8`); empty for
+# any other type.  Before monomorphisation, so there is no struct map yet:
+# the module's struct list answers a generic struct's arity.
+pub fn al_try_payload(ctx: *ParseCtx, m: *Module, carrier: StrView) -> StrView
+    tagged_enum_arg_in(ctx, null, m, carrier, 0)

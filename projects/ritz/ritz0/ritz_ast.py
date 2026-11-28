@@ -488,6 +488,11 @@ class Match(Expr):
     # (`match Hold(5)` is a `W<i64>`), which monomorph infers from its payload
     # (AGAST #2437); None for any other scrutinee.
     ctor_type: Optional[Type] = None
+    # A `?` in an async fn, lowered to this match (AGAST #5022): the async
+    # fn's declared result type.  The emitter checks the scrutinee's carrier
+    # against it as it would `?`'s against a plain fn's (§14.2); None for a
+    # match written in the source.
+    try_of: Optional[Type] = None
 
 
 @dataclass

@@ -1,0 +1,88 @@
+# ritz1/src/emitter_try_check.ritz - `?`'s carrier check (LANGUAGE_SPEC §14.2)
+#
+# Out of emitter_try (AGAST #5022) so emitter_match, which emitter_try
+# imports, can refuse an async fn's lowered `?` (async_try.ritz) in `?`'s own
+# words: there the check is against the async fn's declared result type, not
+# the poll fn's `bool`.  The declared type is a parameter, not s.fcx.
+
+import ritzlib.string
+
+import ast
+import ast_helpers      # is_enum_type
+import types
+import emitter_core
+import text_bridge
+
+# The E of the Result `name` (`Result$T$E`), as tagged_enum_arg splits it;
+# `no_name()` when it has none.
+pub fn result_err_arg(s: *EmitterState, name: StrView) -> StrView
+    tagged_enum_arg(s, name, 1)
+
+# 1 when a fn returning (ret_kind, ret_sv) returns a named type: a struct or
+# an enum (a Result$ / Option$ instance among them).
+fn try_ret_named(ret_kind: TypeKind, ret_sv: StrView) -> bool
+    ret_kind == TypeKind.Struct and ret_sv.ptr != null and ret_sv.len > 0
+
+# AGAST #4455: the name ritz0 prints for the return type after `(got ` —
+# `_resolve_fn_return_enum_name`'s enum name, else `None`.  Only a registered
+# enum (a user enum or a Result$/Option$ instantiation) names itself; a
+# struct, pointer, ref or absent return is `None`.
+fn try_ret_enum_name(s: *EmitterState, ret_kind: TypeKind, ret_sv: StrView) -> StrView
+    if try_ret_named(ret_kind, ret_sv)
+        if is_enum_type(s.sym.mono.pctx, ret_sv) == 1 or is_tagged_enum_type(ret_sv) == 1
+            return ret_sv
+    "None"
+
+# ritz0's `fn_ret_type_name` for the Result message: a struct or enum's name,
+# a primitive's keyword (`got i32` for a scalar fn), else `None`.
+fn try_ret_type_name(ret_kind: TypeKind, ret_sv: StrView) -> StrView
+    if try_ret_named(ret_kind, ret_sv)
+        return ret_sv
+    let prim: StrView = primitive_name_sv(ret_kind)
+    if not unnamed(prim)
+        return prim
+    "None"
+
+# AGAST #4455 (LANGUAGE_SPEC §14.2): `?` requires the enclosing function's
+# return carrier to match the operand's — an Option for an Option, a Result
+# for a Result.  Nothing upstream enforced it: with a scalar-returning fn the
+# early return lowered to `ret % %.N` (an empty type name), clang rejected the
+# IR, and the compiler exited 0, so check_doc_examples counted the program as
+# COMPILED.  ritz0 refuses at the emitter; this mirrors its messages, located
+# at the `?` operand (`at`) as ritz0's are.
+#
+# `?` on a Result also needs a Result-returning fn with the same E (§14.2,
+# AGAST #4467): canonical (mangled) name equality, aliases already resolved by
+# monomorphisation.  The different-E message names no type because ritz0 and
+# ritz1 spell instantiations differently.
+# True when refused (the diagnostic is emitted), false when the carriers agree.
+pub fn try_carrier_refused_as(s: *EmitterState, at: SrcSpan, carrier: StrView, ret_kind: TypeKind, ret_sv: StrView) -> bool
+    if unnamed(carrier) or carrier.len <= 0
+        return false
+
+    if carrier.eq("Option") or carrier.starts_with("Option$")
+        # ritz0: the fn must itself return an Option.
+        if ret_sv.eq("Option") or ret_sv.starts_with("Option$")
+            return false
+        var msg: String = string_new()
+        format_into(@&msg, "Try operator on an Option used in a function that does not return an Option (got {try_ret_enum_name(s, ret_kind, ret_sv)})")
+        emit_nd_error_sv(s, at.line, at.col, msg.as_view())
+        return true
+
+    if carrier.starts_with("Result$")
+        # §14.2: the fn must return a Result, not just any enum.  #4455's
+        # weaker check let a Result operand into an Option- or user-enum-
+        # returning fn.
+        if try_ret_named(ret_kind, ret_sv) and ret_sv.starts_with("Result$")
+            # ... and with the same E (tagged_enum_arg splits `Result$T$E`).
+            let op_e: StrView = result_err_arg(s, carrier)
+            let ret_e: StrView = result_err_arg(s, ret_sv)
+            if not unnamed(op_e) and not unnamed(ret_e) and op_e.eq(ret_e)
+                return false
+            emit_nd_error_sv(s, at.line, at.col, "Try operator on a Result used in a function returning a Result with a different error type")
+            return true
+        var msg: String = string_new()
+        format_into(@&msg, "Try operator used in function not returning Result type (got {try_ret_type_name(ret_kind, ret_sv)})")
+        emit_nd_error_sv(s, at.line, at.col, msg.as_view())
+        return true
+    false

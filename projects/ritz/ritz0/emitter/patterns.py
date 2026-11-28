@@ -47,6 +47,7 @@ class PatternEmitter:
         # A bare constructor names its enum by its payload alone (#2433).
         built = self._emit_bare_ctor_scrutinee(expr)
         if built is not None:
+            self._check_lowered_try(expr, built[1])
             return self._emit_enum_match(expr, *built)
 
         # Emit the match expression
@@ -71,6 +72,7 @@ class PatternEmitter:
             enum_src = enum_src.operand
         enum_name = self._get_enum_name_from_expr(enum_src)
         if enum_name and enum_name in self.enum_types:
+            self._check_lowered_try(expr, enum_name)
             return self._emit_enum_match(expr, match_val, enum_name)
 
         # Source-level classification can fail — a UFCS method-call scrutinee
@@ -89,7 +91,9 @@ class PatternEmitter:
             scrut_ty = scrut_ty.pointee
         for enum_name, (enum_ty, _) in self.enum_types.items():
             if scrut_ty == enum_ty:
+                self._check_lowered_try(expr, enum_name)
                 return self._emit_enum_match(expr, match_val, enum_name)
+        self._check_lowered_try(expr, None)
 
         # Check if matching on an integer type
         if isinstance(match_val.type, ir.IntType):
@@ -100,6 +104,14 @@ class PatternEmitter:
         # the pattern rather than with the generic "not supported" below.
         self._refuse_char_arms(expr, False)
         raise NotImplementedError(f"Match on type {match_val.type} not yet supported")
+
+    def _check_lowered_try(self, expr: rast.Match, enum_name: Optional[str]):
+        """An async fn's `?`, lowered to this match (AGAST #5022), is refused
+        as `?` is (§14.2): its carrier against the async fn's declared type,
+        `try_of`, not the poll fn's `bool`.  Checked before any arm: the arms
+        are the declared type's form, right only once the carriers agree."""
+        if expr.try_of is not None:
+            self._check_try_carrier(enum_name, expr.try_of)
 
     # The builtin constructors: (generic enum, which type argument the payload
     # gives, or None for a unit variant).

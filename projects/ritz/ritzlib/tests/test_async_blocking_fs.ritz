@@ -1,5 +1,6 @@
 # test_async_blocking_fs.ritz - ritzlib.async.blocking_fs hands out Fds and
-# Results (AGAST #5016)
+# Results (AGAST #5016), and its whole-file helpers close the Fd on every
+# exit, an Err's early `?` among them (AGAST #5022)
 #
 # async_open gives an owned Fd, async_read / async_write borrow it and answer
 # Result<i64, Errno>, and async_close takes it by move: no raw descriptor
@@ -18,25 +19,15 @@ fn scratch(name: StrView) -> String
     sandbox_path(name, "dat")
 
 async fn write_then_close(path: StrView, data: Span<u8>) -> Result<i64, Errno>
-    let f: Fd = match await async_open3(path, O_WRONLY | O_CREAT | O_TRUNC, 420)
-        Ok(opened) => opened
-        Err(e) => return Err(e)
+    let f: Fd = (await async_open3(path, O_WRONLY | O_CREAT | O_TRUNC, 420))?
     let n: Result<i64, Errno> = await async_write(f, data)
-    let closed: Result<(), Errno> = await async_close(f)
-    match closed
-        Ok(_) => pass
-        Err(e) => return Err(e)
+    (await async_close(f))?
     n
 
 async fn read_then_close(path: StrView, buf: Span<u8>) -> Result<i64, Errno>
-    let f: Fd = match await async_open(path, O_RDONLY)
-        Ok(opened) => opened
-        Err(e) => return Err(e)
+    let f: Fd = (await async_open(path, O_RDONLY))?
     let n: Result<i64, Errno> = await async_read(f, buf)
-    let closed: Result<(), Errno> = await async_close(f)
-    match closed
-        Ok(_) => pass
-        Err(e) => return Err(e)
+    (await async_close(f))?
     n
 
 [[test]]
@@ -94,3 +85,41 @@ fn test_whole_file_helpers_round_trip()
     unlink(path.as_view())
     assert got.unwrap_or(-1) == 6
     assert buf_eq(span_from_ptr<u8>(@buf[0], 6), span_from_strview("abcdef"))
+
+# The descriptor number the next open gets: the lowest free one.  Equal before
+# and after a call, the call closed every Fd it opened.
+fn next_fd() -> i32
+    var f: Fd = fd_open("/dev/null", O_RDONLY, 0).ok().unwrap()
+    let n: i32 = f.raw()
+    f.close()
+    n
+
+[[test]]
+fn test_read_file_of_a_missing_file_is_err_noent()
+    var path: String = scratch("bfs_whole_missing")
+    let got: Result<i64, Errno> = await async_read_file(path.as_view(), span_from_strview("x"))
+    assert got.is_err()
+    let e: Errno = got.err().unwrap()
+    assert e.code() == 2
+
+# open(2) of a directory succeeds, its read(2) is EISDIR: the `?` returns
+# early, and the deferred close still runs.
+[[test]]
+fn test_read_file_read_error_is_err_and_closes_the_fd()
+    let before: i32 = next_fd()
+    var buf: [4]u8
+    let got: Result<i64, Errno> = await async_read_file("/", span_from_ptr<u8>(@buf[0], 4))
+    assert got.is_err()
+    let e: Errno = got.err().unwrap()
+    assert e.code() == 21
+    assert next_fd() == before
+
+# /dev/full opens for writing and every write(2) is ENOSPC.
+[[test]]
+fn test_write_file_write_error_is_err_and_closes_the_fd()
+    let before: i32 = next_fd()
+    let wrote: Result<i64, Errno> = await async_write_file("/dev/full", span_from_strview("abc"))
+    assert wrote.is_err()
+    let e: Errno = wrote.err().unwrap()
+    assert e.code() == 28
+    assert next_fd() == before

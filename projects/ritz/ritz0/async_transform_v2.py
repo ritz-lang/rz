@@ -309,6 +309,11 @@ class AsyncAnalyzer:
             return typed[1] if typed is not None else None
         if isinstance(expr, rast.Cast):
             return expr.target
+        if isinstance(expr, rast.Match) and expr.try_of is not None:
+            # A lowered `e?` (AGAST #5022): e's Ok / Some payload, as the
+            # type checker gives `?` (_check_try_op).
+            return carrier_payload(self._infer_type(_ungroup(expr.expr)),
+                                   getattr(self.fn_sigs, 'enums', {}))
         if isinstance(expr, rast.BinOp):
             if expr.op in _BOOL_BINOPS:
                 return rast.NamedType(span, 'bool')
@@ -1320,6 +1325,14 @@ class _CfgBuilder:
             self.goto(loop.head)
         elif isinstance(expr, rast.Await):
             self.lower_await(expr, dest)
+        elif isinstance(expr, rast.ReturnExpr):
+            # An arm's `return` (`Err(e) => return Err(e)`, a lowered `?`'s,
+            # AGAST #5022) under an active defer: Ready, as a `return`
+            # statement is, through the defers.
+            if expr.value is None:
+                self.ret(None, expr.span)
+            else:
+                self.lower_value(expr.value, ('return',), loop)
         elif not _has_await(expr):
             # Only a jump out of the loop, from an operand (`1 + if c ...`),
             # where it can't be a state edge.
@@ -1797,6 +1810,109 @@ def analyze_async_function(fn_def: rast.FnDef,
     return analyzer.analyze(fn_def)
 
 
+# A lowered `?`'s binders (AGAST #5022).  `$` is no identifier character
+# (FUTURE_SUFFIX above), so no source name can clash with one.
+TRY_BINDER = '__try$'
+
+
+def _carrier(ty: Optional[rast.Type]) -> Optional[str]:
+    """'Option' or 'Result' for a type of that carrier, written generic
+    (`Option<T>`) or monomorphised already (`Option$T`); else None."""
+    if not isinstance(ty, rast.NamedType):
+        return None
+    for name in ('Option', 'Result'):
+        if ty.name == name or ty.name.startswith(name + '$'):
+            return name
+    return None
+
+
+def carrier_payload(ty: Optional[rast.Type],
+                    enums: Dict[str, rast.EnumDef]) -> Optional[rast.Type]:
+    """The T a `?` on a `ty` yields: its `Ok` / `Some` payload, the first
+    type argument as written or, monomorphised, the variant's field in the
+    instance `enums` declares; None for any other type."""
+    carrier = _carrier(ty)
+    if carrier is None:
+        return None
+    if ty.args:
+        return ty.args[0]
+    enum = enums.get(ty.name)
+    ok = 'Some' if carrier == 'Option' else 'Ok'
+    found = [v for v in enum.variants if v.name == ok] if enum is not None else []
+    if len(found) != 1 or len(found[0].fields) != 1:
+        return None
+    return found[0].fields[0]
+
+
+def lower_try_ops(fn_def: rast.FnDef) -> rast.FnDef:
+    """`fn_def` with each `e?` in its body a match that returns early
+    (AGAST #5022), as §14.2 defines it:
+
+        e?   ->   match e                       match e
+                      Ok(__try$K) => __try$K        Some(__try$K) => __try$K
+                      Err(__try$K) =>               None => return None
+                          return Err(__try$K)
+
+    the form the async fn's declared result type picks: the Option form for
+    an Option, else the Result form, whose carrier check refuses a fn that
+    returns neither.  The poll fn the
+    body becomes returns `bool`, so `?`'s own early return can't be its; a
+    `return` the state machine already lowers to Ready, its value in
+    `__result`, after the active defers.  The match carries the declared type
+    (`try_of`): the emitter checks the scrutinee's carrier against it with
+    `?`'s own refusals.  An `await` in `e` is one more await point."""
+    if fn_def.body is None:
+        return fn_def
+    counter = [0]
+    option = _carrier(fn_def.ret_type) == 'Option'
+
+    def binder(span) -> Tuple[rast.IdentPattern, rast.Ident]:
+        name = f"{TRY_BINDER}{counter[0]}"
+        counter[0] += 1
+        return (rast.IdentPattern(span=span, name=name, mutable=False),
+                rast.Ident(span=span, name=name))
+
+    def lowered(op: rast.TryOp) -> rast.Match:
+        span = op.span
+        ok_pat, ok_val = binder(span)
+        if option:
+            arms = [
+                rast.MatchArm(span=span, guard=None, body=ok_val,
+                              pattern=rast.VariantPattern(span=span, name='Some', fields=[ok_pat])),
+                rast.MatchArm(span=span, guard=None,
+                              pattern=rast.IdentPattern(span=span, name='None', mutable=False),
+                              body=rast.ReturnExpr(span=span, value=rast.Ident(span=span, name='None'))),
+            ]
+        else:
+            err_pat, err_val = binder(span)
+            arms = [
+                rast.MatchArm(span=span, guard=None, body=ok_val,
+                              pattern=rast.VariantPattern(span=span, name='Ok', fields=[ok_pat])),
+                rast.MatchArm(span=span, guard=None,
+                              pattern=rast.VariantPattern(span=span, name='Err', fields=[err_pat]),
+                              body=rast.ReturnExpr(span=span, value=rast.Call(
+                                  span=span, func=rast.Ident(span=span, name='Err'), args=[err_val]))),
+            ]
+        return rast.Match(span=span, expr=op.expr, arms=arms, try_of=fn_def.ret_type)
+
+    def walk(node):
+        if isinstance(node, list):
+            return [walk(n) for n in node]
+        if isinstance(node, tuple):
+            return tuple(walk(n) for n in node)
+        if not isinstance(node, rast.Node) or isinstance(node, (rast.Type, rast.Pattern)):
+            return node
+        new = copy.copy(node)
+        for f in fields(node):
+            setattr(new, f.name, walk(getattr(node, f.name)))
+        # Children first: `f(g()?)?`'s inner `?` is inside the outer's operand.
+        return lowered(new) if isinstance(new, rast.TryOp) else new
+
+    out = copy.copy(fn_def)
+    out.body = walk(fn_def.body)
+    return out
+
+
 def generate_state_machine(fn_def: rast.FnDef, async_functions: Optional[Set[str]] = None,
                            fn_sigs: Optional[Dict[str, rast.FnDef]] = None) -> AsyncStateMachine:
     """Generate a TRUE state machine for an async function.
@@ -1808,6 +1924,7 @@ def generate_state_machine(fn_def: rast.FnDef, async_functions: Optional[Set[str
 
     Raises UntypedAsyncLocal for an untyped local it cannot type.
     """
+    fn_def = lower_try_ops(fn_def)
     analysis = analyze_async_function(fn_def, fn_sigs, async_functions)
     generator = TrueAsyncGenerator(analysis, async_functions, fn_sigs)
     return generator.generate()

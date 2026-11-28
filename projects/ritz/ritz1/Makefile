@@ -31,6 +31,7 @@ SOURCES = \
 	ast_stmt_syntax \
 	ast_query \
 	async_ast \
+	async_try \
 	async_lower \
 	import_vis \
 	parser_gen \
@@ -68,6 +69,7 @@ SOURCES = \
 	emitter_expr_call \
 	emitter_print \
 	emitter_expr \
+	emitter_try_check \
 	emitter_match \
 	emitter_try \
 	enum_as_int \

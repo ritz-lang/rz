@@ -64,6 +64,7 @@ import ritzlib.strview
 import ast
 import diag
 import async_ast       # its node builders and names (al_expr, al_decl, al_fn)
+import async_try       # `?` in an async fn, as a match (AGAST #5022)
 
 # ---------------------------------------------------------------------------
 # The module's async fns
@@ -79,6 +80,7 @@ struct AlAsync
 
 var g_al_async: *AlAsync = null
 var g_al_module: *Module = null
+var g_al_ctx: *ParseCtx = null   # the compile's parse state (al_try_payload)
 var g_al_path: StrView
 
 fn al_find_async(name: StrView) -> *AlAsync
@@ -415,15 +417,21 @@ fn al_set_source_value(l: *AlLocal, f: *FnDef) -> i32
         return 0
     if al_starts_with(f.return_type_name, "Option$") == 0
         return 0
-    let t: StrView = f.return_type_name.skip(7)
+    al_set_mangled(l, f.return_type_name.skip(7)) as i32
+
+# `l` holds a value of mangled type `t` (`i32`, `ptr_Node`, `Vec$u8`): true;
+# false for a type ritz1 can't hold in a future by name.
+fn al_set_mangled(l: *AlLocal, t: StrView) -> bool
+    if t.ptr == null or t.len <= 0
+        return false
     let prim: TypeKind = al_prim_of(t)
     if prim != TypeKind.Void
         al_set_scalar(l, prim)
-        return 1
+        return true
     if al_starts_with(t, "ptr_") == 1
         let inner: StrView = t.skip(4)
         if al_starts_with(inner, "ptr_") == 1 or al_type_name_unheld(inner) == 1
-            return 0
+            return false
         al_set_scalar(l, TypeKind.Ptr)
         let pt: TypeKind = al_prim_of(inner)
         if pt != TypeKind.Void
@@ -431,11 +439,11 @@ fn al_set_source_value(l: *AlLocal, f: *FnDef) -> i32
         else
             l.pointee = TypeKind.Struct
             l.type_name = inner
-        return 1
+        return true
     if al_type_name_unheld(t) == 1
-        return 0
+        return false
     al_set_struct(l, t)
-    1
+    true
 
 # 1 when a mangled type argument names a type a future can't hold as a struct
 # field by name: a reference (`ref_`, `refmut_`) or an array (`arr4_`).
@@ -491,6 +499,15 @@ fn al_infer(a: *AlFn, e: *Expr, l: *AlLocal) -> i32
                     return 0
                 return al_set_source_value(l, src)
             return al_set_ret(l, g.f)   # the awaited fn's result (#1318, R78)
+        ExprKind.Match =>
+            # A lowered `e?` (AGAST #5022): e's Ok / Some argument, the type
+            # `?` gives.  Any other match is untold, as before.
+            if not al_is_try_match(e)
+                return 0
+            var c: AlLocal
+            if al_infer(a, e.left, @c) == 0 or c.ty != TypeKind.Struct
+                return 0
+            return al_set_mangled(l, al_try_payload(g_al_ctx, g_al_module, c.type_name)) as i32
         ExprKind.IntLit =>
             if e.lit_kind == LIT_TRUE or e.lit_kind == LIT_FALSE
                 al_set_scalar(l, TypeKind.Bool)
@@ -2871,6 +2888,10 @@ fn al_lower_fn(m: *Module, prev: *FnDef, f: *FnDef) -> i32
     if f.type_params != null
         diag_error_name(a.file, diag_span(f.line, f.col), "async fn '", f.name, "' is generic, which ritz1 can't lower to a state machine")
         return 1
+    # Each `?` the match it stands for, whose `return` the state machine
+    # makes the future's Ready (AGAST #5022): before the analysis, so its
+    # binders and any await in its operand are seen.
+    al_lower_tries(f)
     let errs: i32 = al_analyse(@a)
     if errs > 0
         return errs
@@ -3265,7 +3286,8 @@ fn al_inject_future(m: *Module)
 # Lower every async fn of `m` and every await, after refusing each bare call
 # to an async fn.  `path` is the input file.  Returns the errors it reported;
 # main stops on any.
-pub fn async_lower_module(m: *Module, path: StrView) -> i32
+pub fn async_lower_module(ctx: *ParseCtx, m: *Module, path: StrView) -> i32
+    g_al_ctx = ctx
     g_al_module = m
     g_al_path = path
     g_al_async = null

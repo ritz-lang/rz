@@ -13971,29 +13971,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         # Create the Err result to return
         # We need to construct a Result<T', E> where T' is the function's return type's Ok payload
         # The function return type should be Result_X_Y where Y matches our E
-        fn_ret_type_name = None
-        if isinstance(ret_ritz_type, rast.NamedType):
-            if ret_ritz_type.args:
-                # Generic instantiation like Result<i32, i32>
-                fn_ret_type_name = self._get_specialized_type_name(ret_ritz_type)
-            else:
-                # Simple named type (already monomorphized)
-                fn_ret_type_name = ret_ritz_type.name
-
-        # LANGUAGE_SPEC §14.2: the enclosing fn must return a Result, not
-        # just any enum.  `not in self.enum_types` let an Option-returning fn
-        # compile `Err` as `None` and an unrelated user enum reach
-        # `_get_enum_data_index` ("Enum X has no data buffer", AGAST #4467).
-        if not fn_ret_type_name or not fn_ret_type_name.startswith("Result$"):
-            raise self._err(f"Try operator used in function not returning Result type (got {fn_ret_type_name})")
-
-        # §14.2 also requires the same E.  The message names no type: ritz0
-        # and ritz1 spell instantiations differently (`Result$A_B` vs
-        # `Result$A$B`), and the refusal must read identically on both.
-        if not self._same_result_error_type(enum_name, fn_ret_type_name):
-            raise self._err(
-                "Try operator on a Result used in a function returning a"
-                " Result with a different error type")
+        fn_ret_type_name = self._result_try_target(enum_name, ret_ritz_type)
 
         fn_ret_enum_type, _ = self.enum_types[fn_ret_type_name]
 
@@ -14076,9 +14054,64 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             # An unspellable type is not silently assumed equal.
             return False
 
-    def _resolve_fn_return_enum_name(self) -> Optional[str]:
-        """Name of the enum the enclosing function returns, if it returns one."""
-        ret_ritz_type = self.current_fn_def.ret_type if self.current_fn_def else None
+    def _result_try_target(self, enum_name: str,
+                           ret_ritz_type: Optional[rast.Type]) -> str:
+        """The Result instance a `?` on the Result `enum_name` returns its
+        `Err` as, in a fn declared `-> ret_ritz_type`; refused unless §14.2
+        allows it.  Shared by `?` and by an async fn's lowered `?` (a match
+        whose `try_of` is the async fn's declared type, AGAST #5022)."""
+        fn_ret_type_name = None
+        if isinstance(ret_ritz_type, rast.NamedType):
+            if ret_ritz_type.args:
+                # Generic instantiation like Result<i32, i32>
+                fn_ret_type_name = self._get_specialized_type_name(ret_ritz_type)
+            else:
+                # Simple named type (already monomorphized)
+                fn_ret_type_name = ret_ritz_type.name
+
+        # LANGUAGE_SPEC §14.2: the enclosing fn must return a Result, not
+        # just any enum.  `not in self.enum_types` let an Option-returning fn
+        # compile `Err` as `None` and an unrelated user enum reach
+        # `_get_enum_data_index` ("Enum X has no data buffer", AGAST #4467).
+        if not fn_ret_type_name or not fn_ret_type_name.startswith("Result$"):
+            raise self._err(f"Try operator used in function not returning Result type (got {fn_ret_type_name})")
+
+        # §14.2 also requires the same E.  The message names no type: ritz0
+        # and ritz1 spell instantiations differently (`Result$A_B` vs
+        # `Result$A$B`), and the refusal must read identically on both.
+        if not self._same_result_error_type(enum_name, fn_ret_type_name):
+            raise self._err(
+                "Try operator on a Result used in a function returning a"
+                " Result with a different error type")
+        return fn_ret_type_name
+
+    def _option_try_target(self, ret_ritz_type: Optional[rast.Type]) -> str:
+        """The Option instance a `?` on an Option returns `None` as, in a fn
+        declared `-> ret_ritz_type`; refused unless it is an Option (§14.2)."""
+        fn_ret_enum = self._return_enum_name(ret_ritz_type)
+        if fn_ret_enum is None or not (
+                fn_ret_enum == 'Option' or fn_ret_enum.startswith('Option$')):
+            raise self._err(
+                "Try operator on an Option used in a function that does not "
+                f"return an Option (got {fn_ret_enum})")
+        return fn_ret_enum
+
+    def _check_try_carrier(self, enum_name: Optional[str],
+                           ret_ritz_type: Optional[rast.Type]):
+        """§14.2's refusals for a `?` on a value of the enum `enum_name` in a
+        fn declared `-> ret_ritz_type`, in `_emit_try_op`'s words."""
+        if enum_name == 'Option' or (enum_name or '').startswith('Option$'):
+            self._option_try_target(ret_ritz_type)
+        elif (enum_name or '').startswith('Result$'):
+            self._result_try_target(enum_name, ret_ritz_type)
+        elif enum_name:
+            raise self._err(
+                f"Try operator requires a Result or Option type, got: {enum_name}")
+        else:
+            raise self._err("Try operator requires a Result or an Option")
+
+    def _return_enum_name(self, ret_ritz_type: Optional[rast.Type]) -> Optional[str]:
+        """Name of the enum a fn declared `-> ret_ritz_type` returns, if one."""
         if not isinstance(ret_ritz_type, rast.NamedType):
             return None
         if ret_ritz_type.args:
@@ -14119,12 +14152,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
 
         # None: return None of the *caller's* Option type.
         self.builder.position_at_end(none_block)
-        fn_ret_enum = self._resolve_fn_return_enum_name()
-        if fn_ret_enum is None or not (
-                fn_ret_enum == 'Option' or fn_ret_enum.startswith('Option$')):
-            raise self._err(
-                "Try operator on an Option used in a function that does not "
-                f"return an Option (got {fn_ret_enum})")
+        fn_ret_enum = self._option_try_target(
+            self.current_fn_def.ret_type if self.current_fn_def else None)
         ret_enum_type, _ = self.enum_types[fn_ret_enum]
         ret_alloca = self.builder._entry_alloca(ret_enum_type, "try.ret")
         self.builder.store(
