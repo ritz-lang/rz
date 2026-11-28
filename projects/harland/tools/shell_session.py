@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Drive a scripted rzsh session over a guest's serial console (AGAST #4252, #4254).
 
-    shell_session.py [--net PORT] LOG TIMEOUT -- QEMU_ARGV...
+    shell_session.py [--net auto] LOG TIMEOUT -- QEMU_ARGV...
 
 Listens on a unix socket, starts QEMU with its first serial port connected to
 it (`-chardev socket,id=con,path=SOCK -serial chardev:con`, appended to
@@ -30,11 +30,13 @@ The last check asserts those three in that order, then that QEMU exits by
 itself with status 0. Before #1882 the kernel took rzsh's exit as init's and
 "[init] Shell exited" never appeared; that now fails.
 
---net PORT plays net_session() instead of SESSION and the tty checks: the
+--net auto plays net_session() instead of SESSION and the tty checks: the
 ring-3 networking acceptance of a translating boot (AGAST #4752, M2.10;
 harland docs/RING2_NET.md "Ring-3 tools"), whose QEMU_ARGV forwards host
-UDP 127.0.0.1:PORT to the guest's PORT (hostfwd=udp:127.0.0.1:PORT-:PORT)
-and runs /bin/netd. Slirp's gateway 10.0.2.2 is the host:
+UDP 127.0.0.1:PORT to the guest's PORT (hostfwd=udp:127.0.0.1:@PORT@-:@PORT@)
+and runs /bin/netd. This script claims PORT and puts it in place of each
+@PORT@, held until the session ends (claim_fwd_port, AGAST #5013). Slirp's
+gateway 10.0.2.2 is the host:
 
   ping 10.0.2.2               prints one reply and exits 0;
   udp-send 10.0.2.2 L hello   exits 0 and a host listener on L gets `hello`;
@@ -54,7 +56,9 @@ Then `exit` as above.
 
 from __future__ import annotations
 
+import fcntl
 import os
+import random
 import re
 import select
 import socket
@@ -383,6 +387,60 @@ class HostUdp:
         self.sender.close()
 
 
+# The hostfwd's port (AGAST #5013). It used to be probed (bind port 0, read
+# the number, close) and only then handed to QEMU, and the probe's number
+# comes from the kernel's ephemeral range: until slirp bound it, any bind(0)
+# could be handed it, another session's HostUdp listener included, which
+# then got this session's datagram-N feed. A claimed port is below that
+# range, so no bind(0) is ever handed it, and is held under a per-port lock
+# until the session ends, so two sessions sharing the lock dir never claim
+# one. HOSTFWD_LOCK_DIR overrides /tmp, like SOCK_DIR.
+FWD_PORT_FLOOR = 10000
+PORT_PLACEHOLDER = "@PORT@"
+
+
+class FwdPort:
+    """A claimed hostfwd port: its number and the lock that holds it."""
+
+    def __init__(self, port: int, lock: int):
+        self.port = port
+        self._lock = lock
+
+    def release(self) -> None:
+        if self._lock >= 0:
+            os.close(self._lock)  # closing the fd drops its flock
+            self._lock = -1
+
+
+def _non_ephemeral_ports() -> list[int]:
+    try:
+        with open("/proc/sys/net/ipv4/ip_local_port_range") as f:
+            low, high = (int(n) for n in f.read().split())
+    except (OSError, ValueError):
+        low, high = 32768, 60999  # Linux's default range
+    ports = list(range(FWD_PORT_FLOOR, low)) or list(range(high + 1, 65536))
+    random.shuffle(ports)
+    return ports
+
+
+def claim_fwd_port(lock_dir: str | None = None, candidates=None) -> FwdPort:
+    """A UDP port for the hostfwd, outside the ephemeral range, free now,
+    and locked until release(). Raises RuntimeError if none is."""
+    lock_dir = os.path.join(lock_dir or os.environ.get("HOSTFWD_LOCK_DIR", "/tmp"), "rz_hostfwd")
+    os.makedirs(lock_dir, exist_ok=True)
+    for port in candidates if candidates is not None else _non_ephemeral_ports():
+        lock = os.open(os.path.join(lock_dir, f"{port}.lock"), os.O_RDWR | os.O_CREAT, 0o666)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+                probe.bind(("127.0.0.1", port))  # bound by something outside the lock?
+        except OSError:
+            os.close(lock)
+            continue
+        return FwdPort(port, lock)
+    raise RuntimeError("no free UDP port below the ephemeral range for the hostfwd")
+
+
 def _feed_until(con: "Console", host: HostUdp, payload: bytes, timeout: float) -> bytes | None:
     """Wait for the next prompt, sending `payload` into the hostfwd every
     half second meanwhile: a datagram before the guest's bind is dropped
@@ -522,14 +580,25 @@ def paste_session(con: "Console", timeout: float) -> int:
 
 
 def main(argv: list[str]) -> int:
-    fwd_port = None
-    if argv[:1] == ["--net"] and len(argv) > 1 and argv[1].isdigit():
-        fwd_port, argv = int(argv[1]), argv[2:]
+    net = argv[:2] == ["--net", "auto"]
+    if net:
+        argv = argv[2:]
     if len(argv) < 4 or argv[2] != "--":
-        print("usage: shell_session.py [--net PORT] LOG TIMEOUT -- QEMU_ARGV...", file=sys.stderr)
+        print("usage: shell_session.py [--net auto] LOG TIMEOUT -- QEMU_ARGV...", file=sys.stderr)
         return 2
     log_path, timeout, qemu = argv[0], float(argv[1]), argv[3:]
-    host = HostUdp(fwd_port) if fwd_port is not None else None
+    fwd = host = None
+    if net:
+        if not any(PORT_PLACEHOLDER in a for a in qemu):
+            print(f"usage: --net auto needs {PORT_PLACEHOLDER} in QEMU_ARGV's hostfwd", file=sys.stderr)
+            return 2
+        try:
+            fwd = claim_fwd_port()
+        except (OSError, RuntimeError) as e:
+            print(f"SETUP ERROR: hostfwd port: {e}", file=sys.stderr)
+            return 3
+        qemu = [a.replace(PORT_PLACEHOLDER, str(fwd.port)) for a in qemu]
+        host = HostUdp(fwd.port)
 
     # Under /tmp, not $TMPDIR: a gate's TMPDIR is deep enough to overrun
     # sun_path's 107 bytes (AGAST #4177).
@@ -604,6 +673,8 @@ def main(argv: list[str]) -> int:
         srv.close()
         if host is not None:
             host.close()
+        if fwd is not None:
+            fwd.release()
         try:
             os.unlink(sock_path)
             os.rmdir(sock_dir)

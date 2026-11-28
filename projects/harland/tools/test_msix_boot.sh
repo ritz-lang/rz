@@ -133,8 +133,9 @@
 # translating machine with init_interactive as /bin/init and no boot
 # options (no self-tests, no netd-restart: that test spends netd's restart
 # budget, and these tools need a live netd). Its NIC also forwards host UDP
-# 127.0.0.1:P to the guest's P (hostfwd=udp). tools/shell_session.py --net P
-# drives rzsh over its serial port: `ping 10.0.2.2` prints one reply;
+# 127.0.0.1:P to the guest's P (hostfwd=udp), P claimed by
+# tools/shell_session.py --net auto (AGAST #5013), which drives rzsh over
+# its serial port: `ping 10.0.2.2` prints one reply;
 # `udp-send 10.0.2.2 <port> hello` reaches a host listener; `udp-recv P`
 # prints a datagram the host sends through the hostfwd; with `udp-recv P &`
 # holding the port, a second bind exits 17 with Errno.Exist; and six more
@@ -898,13 +899,15 @@ check() {
 # udp-send and udp-recv against /bin/netd (shell_session.py --net, which
 # prints each check). Sets rc=1 on any failure.
 net_shell_boot() {
-    local name="$1" nic="${2:-virtio}" log port src
+    local name="$1" nic="${2:-virtio}" log src
     log="$WORK/msix-$name.log"
     echo "===== msix boot ($name): ring-3 networking ====="
-    # A free host UDP port for the hostfwd. The guest binds the same number.
-    port=$(python3 -c 'import socket; s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
-    qemu_cmd "$name" "$WORK/esp-shell" "$WORK/initramfs-shell.qcow2" ",hostfwd=udp:127.0.0.1:$port-:$port" "$nic"
-    python3 "$SCRIPT_DIR/shell_session.py" --net "$port" "$log" "$TIMEOUT" -- "${qemu[@]}"
+    # The hostfwd's port is shell_session.py's to claim: it puts the port in
+    # place of @PORT@ and holds it until the session ends. A port probed
+    # here and released before QEMU bound it could go to another session's
+    # bind(0) in between (AGAST #5013). The guest binds the same number.
+    qemu_cmd "$name" "$WORK/esp-shell" "$WORK/initramfs-shell.qcow2" ",hostfwd=udp:127.0.0.1:@PORT@-:@PORT@" "$nic"
+    python3 "$SCRIPT_DIR/shell_session.py" --net auto "$log" "$TIMEOUT" -- "${qemu[@]}"
     src=$?
     [ "$src" -eq "$EXIT_SETUP" ] && setup_error "QEMU could not be started ($name)"
     if [ "$src" -ne 0 ]; then

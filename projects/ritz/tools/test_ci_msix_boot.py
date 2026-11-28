@@ -33,8 +33,10 @@ Run with:
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import shutil
+import socket
 import struct
 import subprocess
 import sys
@@ -1050,6 +1052,56 @@ def test_vtd_shell_boots_init_interactive_with_a_udp_hostfwd(tree):
     port = shell.split("hostfwd=udp:127.0.0.1:")[1].split("-:")[0]
     assert f"hostfwd=udp:127.0.0.1:{port}-:{port}" in shell
     assert "-chardev socket,id=con," in shell and "-serial chardev:con" in shell
+    # AGAST #5013: below the ephemeral range, so no bind(0), this session's
+    # HostUdp or another's, can be handed the hostfwd's port.
+    assert int(port) < _ephemeral_low(), port
+
+
+def _ephemeral_low() -> int:
+    return int(Path("/proc/sys/net/ipv4/ip_local_port_range").read_text().split()[0])
+
+
+def _session_module():
+    spec = importlib.util.spec_from_file_location("shell_session", REPO / SESSION_SCRIPT)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+@pytest.mark.integration
+def test_hostfwd_port_is_held_for_the_session(tmp_path):
+    """AGAST #5013: the vtd-shell boot probed a free UDP port, released it,
+    and only then gave the number to QEMU, so a bind(0) in the gap (another
+    session's HostUdp listener) could take it and get that session's
+    datagram-1 feed. shell_session.py now claims the port: below the
+    ephemeral range, under a per-port lock held until the session ends."""
+    mod = _session_module()
+    first = mod.claim_fwd_port(str(tmp_path))
+    try:
+        assert first.port < _ephemeral_low()
+        held = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        held.bind(("127.0.0.1", 0))  # what HostUdp does
+        assert held.getsockname()[1] != first.port
+        held.close()
+        # A second session never gets a port whose lock is held
+        others = [mod.claim_fwd_port(str(tmp_path)) for _ in range(20)]
+        assert first.port not in [o.port for o in others]
+        for o in others:
+            o.release()
+    finally:
+        first.release()
+    # Released, the port's lock is free again
+    again = mod.claim_fwd_port(str(tmp_path), candidates=[first.port])
+    assert again.port == first.port
+    again.release()
+
+
+@pytest.mark.integration
+def test_msix_script_does_not_probe_and_release_a_port():
+    """The script hands shell_session.py a placeholder, not a probed port."""
+    script = (REPO / MSIX_SCRIPT).read_text()
+    assert 's.bind(("127.0.0.1", 0))' not in script
+    assert "--net auto" in script
 
 
 @pytest.mark.integration
