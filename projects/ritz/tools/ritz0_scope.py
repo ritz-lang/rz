@@ -177,7 +177,8 @@ RITZ0 = Step(STEP)
 # Re-measured 2026-11-22 (AGAST #4541, #4552), same recipe: the reject-parity
 # self-test runs pytest on ritz0/tests/test_reject_parity.py, which loads
 # ritz0/conftest.py and the plugins it names (spawn_guard, cost_meter,
-# only_files, read_guard; read_guard imports tools/ritz0_scope.py), the five
+# only_files, read_guard, and warnings_gate since #5011; read_guard imports
+# tools/ritz0_scope.py), the five
 # corpus tables the test imports, and lists ritz0/tests, ritz0/harness and
 # every top-level directory it walks looking for the test (adding a
 # pyvenv.cfg/conda-meta marker or an __init__.py changes what it collects or
@@ -205,6 +206,9 @@ HARNESS = Step(
            "projects/ritz/ritz0/harness/ritz0_inproc.py",
            "projects/ritz/ritz0/harness/refusal_capture.py",
            "projects/ritz/ritz0/harness/spawn_guard.py",
+           # A conftest.py plugin since #5011; read-set-audit caught it
+           # missing on main (AGAST #5025).
+           "projects/ritz/ritz0/harness/warnings_gate.py",
            "projects/ritz/ritz0/tests/test_reject_parity.py",
            "projects/ritz/ritz0/tests/test_if_expression_requires_else.py",
            "projects/ritz/ritz0/tests/test_implicit_narrowing.py",

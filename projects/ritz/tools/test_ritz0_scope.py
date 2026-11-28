@@ -586,6 +586,9 @@ def test_the_scope_tool_is_a_harness_input(real_scopes):
     ("projects/ritz/ritz0/conftest.py", True, True),
     ("projects/ritz/ritz0/read_guard.py", True, True),
     ("projects/ritz/ritz0/harness/spawn_guard.py", True, True),
+    # AGAST #5025: conftest.py's pytest_plugins names it (#5011); main went
+    # red on read-set-audit when only REGRESSION's ritz0/ prefix covered it.
+    ("projects/ritz/ritz0/harness/warnings_gate.py", True, True),
     ("projects/ritz/ritz0/tests/test_reject_parity.py", True, False),
     ("projects/ritz/ritz0/tests/test_implicit_narrowing.py", True, False),
     ("projects/ritz/ritz0/compiler_identity.py", True, True),
