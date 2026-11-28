@@ -2369,14 +2369,15 @@ struct EpollEvent
 **Module**: `ritzlib.async_net`
 
 Socket I/O through the io_uring runtime.  Sockets are [net](#net)'s `Socket`
-(`pub import`ed); `runtime_send` / `runtime_recv` take its `s.raw()`.  The
-i32-fd `tcp_*` / `set_*` / `ipv4` functions were deleted by AGAST #4645.
+(`pub import`ed); `runtime_send` / `runtime_recv` borrow it (`@s`, AGAST
+#5021).  The i32-fd `tcp_*` / `set_*` / `ipv4` functions were deleted by AGAST
+#4645.
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
 | `runtime_accept` | `fn(rt: @&Runtime, server: @Socket) -> Result<Socket, Errno>` | Async accept |
-| `runtime_send` | `fn(rt: @&Runtime, fd: i32, buf: Span<u8>) -> Result<i64, Errno>` | Async send |
-| `runtime_recv` | `fn(rt: @&Runtime, fd: i32, buf: Span<u8>) -> Result<i64, Errno>` | Async receive; `Ok(0)` at EOF |
+| `runtime_send` | `fn(rt: @&Runtime, sock: @Socket, buf: Span<u8>) -> Result<i64, Errno>` | Async send |
+| `runtime_recv` | `fn(rt: @&Runtime, sock: @Socket, buf: Span<u8>) -> Result<i64, Errno>` | Async receive; `Ok(0)` at EOF |
 
 ---
 
@@ -2473,9 +2474,15 @@ on each completion of the I/O it submitted. It returns `TaskStep.Pending` once
 it has submitted the I/O (or yield) that wakes it, or `TaskStep.Done` to finish
 the task: the pool closes its fd and frees its slot (AGAST #4929).
 
+A `Task` owns its connection as a `ritzlib.fd` `Fd` (`task.fd`; `task.fd.raw()`
+for a kernel-ABI hand-off). A `TaskServer` borrows its listener's descriptor
+(`listen_fd`) and never closes it: the caller closes the listener after
+`free()` (AGAST #5021).
+
 ```ritz
 import ritzlib.uring
 import ritzlib.iovec
+import ritzlib.fd
 
 pub enum TaskStep
     Pending
@@ -2484,7 +2491,7 @@ pub enum TaskStep
 struct Task
     id: i64
     state: i32
-    fd: i32
+    fd: Fd
     io_result: i32
     handler: fn(@&Task) -> TaskStep
     handler_state: i32
@@ -2505,7 +2512,7 @@ struct TaskPool
     ring: *IoUring
 
 struct TaskServer
-    listen_fd: i32
+    listen_fd: Fd
     pool: TaskPool
     ring: IoUring
     accept_user_data: i64
@@ -2537,7 +2544,7 @@ struct TaskServer
 | `pool.submit_sendv(task, iov)` | `fn(task: @&Task, iov: Span<Iovec>) -> bool` | Queue a vectored send |
 | `pool.submit_send_zc(task, len)` | `fn(task: @&Task, len: i32) -> bool` | Zero-copy send from `task.write_buf`, valid until completion |
 | `pool.submit_send_zc_buf(task, buf_sv)` | `fn(task: @&Task, buf_sv: Span<u8>) -> bool` | Zero-copy send from an external buffer, valid until the CQE |
-| `pool.submit_splice(task, fd_out, fd_in, off_in, len, splice_flags)` | `fn(task: @&Task, fd_out: i32, fd_in: i32, off_in: i64, len: u32, splice_flags: i32) -> bool` | Splice `len` bytes from `fd_in` (offset `off_in`, -1 for the file position) to `fd_out` |
+| `pool.submit_splice(task, @src, off_in, len, splice_flags)` | `fn(task: @&Task, src: @Fd, off_in: i64, len: u32, splice_flags: i32) -> bool` | Splice `len` bytes from `src` (offset `off_in`, -1 for the file position) to the task's connection |
 
 **Task I/O Operations**:
 
@@ -2548,7 +2555,7 @@ struct TaskServer
 | `t.sendv(iov)` | `fn(iov: Span<Iovec>) -> bool` | Submit writev |
 | `t.sendv_builder()` | `fn() -> bool` | Send from IoVecBuilder |
 | `t.send_zc(len)` | `fn(len: i32) -> bool` | Zero-copy send |
-| `t.splice(fd_in, off_in, len, splice_flags)` | `fn(fd_in: i32, off_in: i64, len: u32, splice_flags: i32) -> bool` | Splice |
+| `t.splice(@src, off_in, len, splice_flags)` | `fn(src: @Fd, off_in: i64, len: u32, splice_flags: i32) -> bool` | Splice from `src` to the task's connection |
 | `t.reset_for_recv()` | `fn() -> bool` | Reset for keep-alive |
 | `t.timeout(ts)` | `fn(ts: @&KernelTimespec) -> bool` | `pool.submit_timeout` for this task |
 | `t.yield()` | `fn() -> bool` | `pool.submit_nop` for this task |

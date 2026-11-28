@@ -17,6 +17,9 @@ onto Socket and deletes the i32 forms, with no wrappers:
 4. net's raw syscall shims that only net uses are module-private.
 5. async/blocking_fs's path calls take a StrView and return Result; a file
    is an owned Fd, borrowed by read/write and taken by close (AGAST #5016).
+6. Nothing in async_net or async/tasks holds or takes a descriptor as a bare
+   i32 (AGAST #5021): runtime_send/recv take the @Socket, a Task owns an Fd,
+   a TaskServer borrows its listener's Fd, splice takes @Fd.
 
 Text checks on the source, so they cost no compile.  Behaviour is covered by
 ritzlib/tests/test_net_api.ritz and examples 54/59/60.
@@ -34,6 +37,7 @@ WORKSPACE = RITZ_ROOT.parent.parent
 ASYNC_NET = RITZ_ROOT / "ritzlib" / "async_net.ritz"
 NET = RITZ_ROOT / "ritzlib" / "net.ritz"
 BLOCKING_FS = RITZ_ROOT / "ritzlib" / "async" / "blocking_fs.ritz"
+TASKS = RITZ_ROOT / "ritzlib" / "async" / "tasks.ritz"
 
 DELETED = [
     "tcp_socket",
@@ -128,6 +132,32 @@ def test_blocking_fs_signature(sig):
     m = re.search(rf"^\s*{re.escape(head)}\(.*$", BLOCKING_FS.read_text(), re.MULTILINE)
     assert m, f"blocking_fs.ritz has no `{head}(`"
     assert m.group(0).strip() == sig
+
+
+# A field or parameter whose name says descriptor (fd, listen_fd, fd_in, ...)
+# typed as a bare i32.
+RAW_FD = re.compile(r"\b(\w*fd\w*)\s*:=?\s*i32\b")
+
+
+@pytest.mark.parametrize("path", [ASYNC_NET, TASKS], ids=lambda p: p.name)
+def test_no_raw_i32_descriptor(path):
+    offenders = [f"{path.name}:{i}: {line.strip()}"
+                 for i, line in enumerate(path.read_text().splitlines(), 1)
+                 if RAW_FD.search(line.split("#", 1)[0])]
+    assert offenders == []
+
+
+SOCKET_IO_SIGNATURES = [
+    "runtime_send(rt: @&Runtime, sock: @Socket, buf_sv: Span<u8>) -> Result<i64, Errno>",
+    "runtime_recv(rt: @&Runtime, sock: @Socket, buf_sv: Span<u8>) -> Result<i64, Errno>",
+]
+
+
+@pytest.mark.parametrize("sig", SOCKET_IO_SIGNATURES, ids=lambda s: s.split("(")[0])
+def test_runtime_socket_io_takes_the_socket(sig):
+    name = sig.split("(")[0]
+    got = [f"{n}({params}) -> {ret}" for _, n, params, ret in _top_fns(ASYNC_NET) if n == name]
+    assert got == [sig]
 
 
 def _live_ritz():

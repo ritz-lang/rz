@@ -69,7 +69,7 @@ struct Task
     state: i32                          # IDLE, WAITING, READY
 
     # I/O state
-    fd: i32                             # File descriptor for this task
+    fd: Fd                              # The connection; the pool owns and closes it
     io_result: i32                      # Result from last I/O operation
 
     # Handler callback and state machine
@@ -172,7 +172,7 @@ pub fn get_current_time() -> i64
 
 # Server context for accept loop
 struct TaskServer
-    listen_fd: i32
+    listen_fd: Fd                       # Borrowed from the caller's listener: never closed here
     pool: TaskPool
     ring: IoUring
     accept_user_data: i64               # Special user_data for accept
@@ -216,7 +216,7 @@ impl TaskPool
             let task = @&self.tasks[i]
             task.id = 0
             task.state = TASK_IDLE
-            task.fd = -1
+            task.fd = fd_adopt(-1)
             task.io_result = TASK_IO_FRESH
             task.handler = null
             task.handler_state = 0
@@ -253,7 +253,7 @@ impl TaskPool
         task.id = self.next_id
         self.next_id += 1
         task.state = TASK_READY          # Start in READY state for first poll
-        task.fd = fd.raw()
+        task.fd = fd
         task.io_result = TASK_IO_FRESH   # Sentinel: no I/O has completed yet
         task.handler = handler
         task.handler_state = 0
@@ -269,10 +269,9 @@ impl TaskPool
 
     # Mark a task as complete and free its slot
     pub fn complete(self: @&TaskPool, task: @&Task)
-        # Close the fd if still open
-        if task.fd >= 0
-            sys_close(task.fd)
-            task.fd = -1
+        # Close the fd if still open; a closed Fd closes nothing.  Nothing
+        # waits on the close's Errno: Linux frees the descriptor either way.
+        task.fd.close()
 
         task.state = TASK_IDLE
         task.id = 0
@@ -285,7 +284,7 @@ impl TaskPool
             Some(p) => p
             None => return false
 
-        sqe.prep_recv(task.fd, Span<u8> { ptr: @task.read_buf[0], len: TASK_BUFFER_SIZE as i64 }, 0, task.id)
+        sqe.prep_recv(task.fd.raw(), Span<u8> { ptr: @task.read_buf[0], len: TASK_BUFFER_SIZE as i64 }, 0, task.id)
         self.ring.sqe_submit()  # Advance the SQ tail
         task.state = TASK_WAITING
         return true
@@ -299,7 +298,7 @@ impl TaskPool
 
         task.write_len = len
         task.write_pos = 0
-        sqe.prep_send(task.fd, Span<u8> { ptr: @task.write_buf[0], len: len as i64 }, 0, task.id)
+        sqe.prep_send(task.fd.raw(), Span<u8> { ptr: @task.write_buf[0], len: len as i64 }, 0, task.id)
         self.ring.sqe_submit()  # Advance the SQ tail
         task.state = TASK_WAITING
         return true
@@ -359,7 +358,7 @@ impl TaskPool
         let sqe: @&IoUringSqe = match self.ring.get_sqe()
             Some(p) => p
             None => return false
-        sqe.prep_send(task.fd, buf_sv, 0, task.id)
+        sqe.prep_send(task.fd.raw(), buf_sv, 0, task.id)
         self.ring.sqe_submit()
         task.state = TASK_WAITING
         return true
@@ -371,7 +370,7 @@ impl TaskPool
         let sqe: @&IoUringSqe = match self.ring.get_sqe()
             Some(p) => p
             None => return false
-        sqe.prep_recv(task.fd, buf_sv, 0, task.id)
+        sqe.prep_recv(task.fd.raw(), buf_sv, 0, task.id)
         self.ring.sqe_submit()
         task.state = TASK_WAITING
         return true
@@ -385,7 +384,7 @@ impl TaskPool
             None => return false
 
         # Use writev with offset=-1 to indicate no seek (for sockets)
-        sqe.prep_writev(task.fd, iov, -1, task.id)
+        sqe.prep_writev(task.fd.raw(), iov, -1, task.id)
         self.ring.sqe_submit()
         task.state = TASK_WAITING
         return true
@@ -401,7 +400,7 @@ impl TaskPool
 
         task.write_len = len
         task.write_pos = 0
-        sqe.prep_send_zc(task.fd, Span<u8> { ptr: @task.write_buf[0], len: len as i64 }, 0, task.id)
+        sqe.prep_send_zc(task.fd.raw(), Span<u8> { ptr: @task.write_buf[0], len: len as i64 }, 0, task.id)
         self.ring.sqe_submit()
         task.state = TASK_WAITING
         return true
@@ -415,25 +414,24 @@ impl TaskPool
             Some(p) => p
             None => return false
 
-        sqe.prep_send_zc(task.fd, buf_sv, 0, task.id)
+        sqe.prep_send_zc(task.fd.raw(), buf_sv, 0, task.id)
         self.ring.sqe_submit()
         task.state = TASK_WAITING
         return true
 
-    # Submit a splice operation
-    # fd_out: destination fd (e.g., socket)
-    # fd_in: source fd (e.g., file)
-    # off_in: offset in source file (-1 to use and update file position)
+    # Submit a splice from `src` into the task's own connection (task.fd).
+    # src: source (e.g., a file or a pipe's read end), borrowed
+    # off_in: offset in `src` (-1 to use and update its file position)
     # len: number of bytes to transfer
     # Returns true once queued, false if the SQ is full (no SQE).
     # Errors from the operation itself arrive in the CQE.
-    pub fn submit_splice(self: @&TaskPool, task: @&Task, fd_out: i32, fd_in: i32, off_in: i64, len: u32, splice_flags: i32) -> bool
+    pub fn submit_splice(self: @&TaskPool, task: @&Task, src: @Fd, off_in: i64, len: u32, splice_flags: i32) -> bool
         let sqe: @&IoUringSqe = match self.ring.get_sqe()
             Some(p) => p
             None => return false
 
         # For sockets, off_out should be -1 (non-seekable)
-        sqe.prep_splice(fd_out, -1, fd_in, off_in, len, splice_flags, task.id)
+        sqe.prep_splice(task.fd.raw(), -1, src.raw(), off_in, len, splice_flags, task.id)
         self.ring.sqe_submit()
         task.state = TASK_WAITING
         return true
@@ -531,10 +529,10 @@ impl Task
         return pool.submit_send_zc_buf(self, buf)
 
     # Submit splice using pool from task.user_data
-    # Transfers len bytes from fd_in at off_in to task's socket (task.fd)
-    pub fn splice(self: @&Task, fd_in: i32, off_in: i64, len: u32, splice_flags: i32) -> bool
+    # Transfers len bytes from `src` at off_in to task's socket (task.fd)
+    pub fn splice(self: @&Task, src: @Fd, off_in: i64, len: u32, splice_flags: i32) -> bool
         let pool = self.user_data as *TaskPool
-        return pool.submit_splice(self, self.fd, fd_in, off_in, len, splice_flags)
+        return pool.submit_splice(self, src, off_in, len, splice_flags)
 
     # Reset task state for keep-alive (after send completes, prepare for next recv)
     # This properly handles the task state so it will poll and submit a new recv
@@ -571,7 +569,7 @@ impl TaskServer
     # Initialise a TaskServer in place (one embedded in a larger struct):
     # Ok(()), or Err(errno) from the ring.  The caller keeps `listener`.
     pub fn init(self: @&TaskServer, listener: @Socket) -> Result<(), Errno>
-        self.listen_fd = listener.raw()
+        self.listen_fd = fd_borrow(listener.raw())
         self.accept_user_data = 0            # Reserve 0 for accept
         self.running = 0
         self.shutdown_hook = null
@@ -625,7 +623,7 @@ impl TaskServer
             Some(p) => p
             None => return false
 
-        sqe.prep_accept(self.listen_fd, 0, self.accept_user_data)
+        sqe.prep_accept(self.listen_fd.raw(), 0, self.accept_user_data)
         self.ring.sqe_submit()  # Advance the SQ tail
         return true
 
@@ -636,7 +634,7 @@ impl TaskServer
             Some(p) => p
             None => return false
 
-        sqe.prep_accept_multishot(self.listen_fd, 0, self.accept_user_data)
+        sqe.prep_accept_multishot(self.listen_fd.raw(), 0, self.accept_user_data)
         self.ring.sqe_submit()
         return true
 

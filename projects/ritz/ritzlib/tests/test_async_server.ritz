@@ -9,6 +9,7 @@ import ritzlib.iovec
 import ritzlib.span
 import ritzlib.async.tasks
 import ritzlib.async.runtime
+import ritzlib.async_net
 import ritzlib.fd
 import ritzlib.net
 import ritzlib.option
@@ -67,7 +68,7 @@ fn test_task_alloc()
     let task: @&Task = match pool.find(1)
         Some(t) => t
         None => return assert_never()
-    assert task.fd == 99
+    assert task.fd.raw() == 99
     assert task.state == TASK_READY
     ring.destroy()
 
@@ -95,6 +96,30 @@ fn test_task_complete()
 
     assert pool.active_count == 0
     assert task.state == TASK_IDLE
+    ring.destroy()
+
+# Completing a task closes the Fd the pool took, and marks it closed
+# (AGAST #5021).
+[[test]]
+fn test_complete_closes_the_task_fd()
+    var ring: IoUring = match test_ring()
+        Some(r) => r
+        None => return
+    var pool: TaskPool
+    pool.init(@&ring)
+    var p: Pipe = match pipe()
+        Ok(np) => np
+        Err(_) => return assert_never()
+    let read_end: i32 = p.read.raw()
+    assert pool.spawn(p.read, dummy_handler)
+    let task: @&Task = match pool.find(1)
+        Some(t) => t
+        None => return assert_never()
+    assert task.fd.valid()
+    pool.complete(task)
+    assert not task.fd.valid()
+    assert fd_borrow(read_end).stat().is_err()
+    p.write.close()
     ring.destroy()
 
 # A full pool refuses the task and closes the descriptor it was handed: the
@@ -195,6 +220,110 @@ fn test_task_server_runs_until_the_shutdown_hook_is_true()
 
     assert ran
     assert g_hook_calls == 1
+
+# A TaskServer borrows its listener's descriptor: freeing the server leaves
+# the listener open for the caller to close (AGAST #5021).
+[[test]]
+fn test_task_server_borrows_the_listener()
+    var listener: Socket = match socket_tcp()
+        Ok(s) => s
+        Err(_) => return
+    let srv: @&TaskServer = match TaskServer.new(@listener)
+        Ok(s) => s
+        Err(_) => return close_listener(@&listener)
+    assert srv.listen_fd.raw() == listener.raw()
+    srv.free()
+    assert fd_borrow(listener.raw()).stat().is_ok()
+    listener.close()
+
+# Both ends of a connected loopback TCP connection.
+struct SockPair
+    client: Socket
+    server: Socket
+
+# A connection to `listener` on 127.0.0.1, or None.
+fn loopback_pair(listener: @&Socket) -> Option<SockPair>
+    if listener.bind("127.0.0.1", 0).is_err() or listener.listen(1).is_err()
+        return None
+    let port: i32 = match listener.local_port()
+        Ok(n) => n
+        Err(_) => return None
+    var c: Socket = match socket_tcp()
+        Ok(s) => s
+        Err(_) => return None
+    if c.connect("127.0.0.1", port).is_err()
+        c.close()
+        return None
+    match listener.accept()
+        Ok(s) => Some(SockPair { client: c, server: s })
+        Err(_) =>
+            c.close()
+            None
+
+# runtime_send / runtime_recv move bytes through the ring on a Socket.
+[[test]]
+fn test_runtime_send_then_recv_on_sockets()
+    var listener: Socket = match socket_tcp()
+        Ok(s) => s
+        Err(_) => return
+    var pair: SockPair = match loopback_pair(@&listener)
+        Some(p) => p
+        None => return close_listener(@&listener)
+    var rt: Runtime = match Runtime.new()
+        Ok(r) => r
+        Err(_) => return close_listener(@&listener)
+    let sent: i64 = runtime_send(@&rt, @pair.client, span_from_strview("ping")).unwrap_or(-1)
+    var buf: [8]u8
+    let got: i64 = runtime_recv(@&rt, @pair.server, span_from_ptr<u8>(@buf[0], 8)).unwrap_or(-1)
+    rt.destroy()
+    pair.client.close()
+    pair.server.close()
+    listener.close()
+    assert sent == 4
+    assert got == 4
+    assert buf_eq(span_from_ptr<u8>(@buf[0], 4), span_from_strview("ping"))
+
+# Task.splice moves bytes from a borrowed source Fd into the task's own Fd
+# through the ring (AGAST #5021).
+var g_splice_src: Fd
+var g_spliced: i32 = 0
+
+fn splice_handler(task: @&Task) -> TaskStep
+    if task.handler_state == 0
+        task.handler_state = 1
+        if task.splice(@g_splice_src, -1, 4, 0)
+            return TaskStep.Pending
+        return TaskStep.Done
+    g_spliced = task.io_result
+    TaskStep.Done
+
+[[test]]
+fn test_task_splice_from_a_borrowed_fd()
+    var ring: IoUring = match test_ring()
+        Some(r) => r
+        None => return
+    var src: Pipe = match pipe()
+        Ok(np) => np
+        Err(_) => return assert_never()
+    var dst: Pipe = match pipe()
+        Ok(np) => np
+        Err(_) => return assert_never()
+    assert src.write.write_str("data").is_ok()
+    g_splice_src = src.read
+    g_spliced = 0
+    var pool: TaskPool
+    pool.init(@&ring)
+    # The task owns dst's write end and closes it when Done.
+    assert pool.spawn(dst.write, splice_handler)
+    assert pool.run().is_ok()
+    var buf: [8]u8
+    let got: i64 = dst.read.read(span_from_ptr<u8>(@buf[0], 8)).unwrap_or(-1)
+    src.close()
+    dst.read.close()
+    ring.destroy()
+    assert g_spliced == 4
+    assert got == 4
+    assert buf_eq(span_from_ptr<u8>(@buf[0], 4), span_from_strview("data"))
 
 
 # ============================================================================
