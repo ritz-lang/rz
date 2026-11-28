@@ -15,6 +15,8 @@ BARE is the heap-free part of the core: modules that import only BARE
 modules, so they reach no allocator and a target with no heap (the UEFI
 loader, HWINV) can import them.  ritzlib.strview is one (AGAST #4601): an
 owned NUL-terminated copy is ritzlib.string's string_from(sv).as_ptr().
+ritzlib.result is another: the loader returns its kernel-range claim in one
+(AGAST #5009).
 
     python3 tools/ritzlib_layers.py [RITZLIB]   # exit 1 naming each violation
 
@@ -34,7 +36,7 @@ CORE = frozenset({
 })
 
 # The heap-free core: none imports ritzlib.memory, even transitively.
-BARE = frozenset({"cmp", "fmt.digits", "option", "strview"})
+BARE = frozenset({"cmp", "fmt.digits", "option", "result", "strview"})
 
 IMPORT = re.compile(r"\s*(?:pub\s+)?import\s+ritzlib\.([A-Za-z_][\w.]*)")
 

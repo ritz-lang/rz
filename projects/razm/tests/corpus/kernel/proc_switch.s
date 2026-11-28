@@ -1,6 +1,6 @@
 # Harland process switch (AGAST #3629)
 #
-# Every process has its own kernel stack (syscall_entry.s proc_kstacks). A
+# Every process has its own kernel stack (syscall/stack.ritz's block). A
 # process leaves the CPU only from inside the kernel, on that stack: a timer
 # IRQ that interrupted it in ring 3 (its IRET frame and GPRs sit at the top),
 # or a syscall that blocks or yields. proc/sched.ritz switches page table,

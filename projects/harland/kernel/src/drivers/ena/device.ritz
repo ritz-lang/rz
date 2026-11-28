@@ -50,7 +50,7 @@ import drivers.ena.io_desc {
     ena_rx_cdesc_phase_matches, ena_rx_cdesc_get_length, ena_rx_cdesc_get_req_id,
     ena_tx_cdesc_phase_matches, ENA_INTR_UNMASK_MASK
 }
-import mm.pmm { pmm_alloc_page, PAGE_SIZE }
+import mm.pmm { pmm_alloc_page, pmm_alloc_contig, PAGE_SIZE }
 import mm.vmm { vmm_virt_to_phys, vmm_map_mmio, phys_to_virt }
 
 # ============================================================================
@@ -199,7 +199,14 @@ var ena_link_up: bool = false
 
 # Pre-allocated RX/TX buffers
 var ena_rx_buffers: [16384]u8       # 8 * 2048 = 16KB
-var ena_tx_buffers: [ENA_TX_BUFFER_COUNT * ENA_TX_BUFFER_SIZE]u8   # one per TX ring slot
+# The TX arena, one buffer per TX ring slot: 512 KiB, so it is a run of
+# pages ena_setup_io_queues takes from the PMM, not .bss. In .bss it pushed
+# the kernel image past 8 MiB, where OVMF keeps ACPI NVS: the UEFI loader's
+# claim on the image's pages failed there and it stopped (AGAST #5009). 0
+# until then.
+var ena_tx_arena: u64 = 0         # kernel-half address of slot 0's buffer
+var ena_tx_arena_phys: u64 = 0    # its physical address, for descriptors
+const ENA_TX_ARENA_PAGES: u64 = (ENA_TX_BUFFER_COUNT as u64) * (ENA_TX_BUFFER_SIZE as u64) / 4096
 
 # RX buffer tracking
 var ena_rx_req_to_buf: [256]u16   # req_id -> buffer index
@@ -209,25 +216,26 @@ var ena_rx_req_to_buf: [256]u16   # req_id -> buffer index
 # ============================================================================
 #
 # Every descriptor the driver hands the device must name a buffer the driver
-# owns for that queue: the arenas above sit in .bss next to the kernel log
-# ring, the network stack's buffers and (further out) the syscall stacks, so a
-# descriptor that points past its arena lets the NIC or the copy path write
-# over kernel memory (AGAST #4334). These helpers are the single definition of
+# owns for that queue: the RX arena sits in .bss next to the kernel log ring,
+# the network stack's buffers and (further out) the syscall stacks, and the TX
+# arena among the PMM's pages, so a descriptor that points past its arena lets
+# the NIC or the copy path write over kernel memory (AGAST #4334). These helpers are the single definition of
 # that mapping; ena_send and the RX path use them.
 
 # Is [addr, addr+size) wholly inside an arena of count entries of that size?
+# An arena not yet allocated (base 0) holds nothing.
 fn ena_in_arena(addr: u64, base: u64, count: u32, size: u32) -> bool
     let end: u64 = base + (count as u64) * (size as u64)
-    addr >= base and addr + (size as u64) <= end
+    base != 0 and addr >= base and addr + (size as u64) <= end
 
 # Address of the buffer backing TX ring slot `slot`. The modulo is what keeps
 # the address inside the arena for every slot, whatever the ring's depth.
 pub fn ena_tx_buffer_addr(slot: u32) -> u64
     let idx: u32 = slot % ENA_TX_BUFFER_COUNT
-    (@ena_tx_buffers[0] as u64) + (idx as u64) * (ENA_TX_BUFFER_SIZE as u64)
+    ena_tx_arena + (idx as u64) * (ENA_TX_BUFFER_SIZE as u64)
 
 pub fn ena_tx_buffer_owned(slot: u32) -> bool
-    ena_in_arena(ena_tx_buffer_addr(slot), @ena_tx_buffers[0] as u64,
+    ena_in_arena(ena_tx_buffer_addr(slot), ena_tx_arena,
                  ENA_TX_BUFFER_COUNT, ENA_TX_BUFFER_SIZE)
 
 pub fn ena_rx_buffer_addr(idx: u32) -> u64
@@ -256,7 +264,7 @@ pub fn ena_check_io_buffers() -> i32
         let desc: *EnaTxDesc = ena_io_sq_entry_addr(tx_sq, i, ENA_TX_DESC_SIZE) as *EnaTxDesc
         if ((*desc).len_ctrl & ENA_TX_DESC_LENGTH_MASK) != 0
             let addr: u64 = ((*desc).buff_addr_lo as u64) | ((((*desc).buff_addr_hi_hdr_sz & 0xFFFF) as u64) << 32)
-            if not ena_in_arena(addr, @ena_tx_buffers[0] as u64,
+            if not ena_in_arena(addr, ena_tx_arena_phys,
                                 ENA_TX_BUFFER_COUNT, ENA_TX_BUFFER_SIZE)
                 return (i as i32) + 1
         i = i + 1
@@ -1184,6 +1192,15 @@ fn ena_setup_msix(dev: *EnaDevice) -> i32
 fn ena_setup_io_queues(dev: *EnaDevice) -> i32
     klog("[ena] Setting up I/O queues...\n")
 
+    # The TX arena, once: a reset re-creates the queues over the same buffers.
+    if ena_tx_arena == 0
+        let arena_phys: u64 = pmm_alloc_contig(ENA_TX_ARENA_PAGES)
+        if arena_phys == 0
+            klog("[ena] ERROR: no pages for the TX arena\n")
+            return -1
+        ena_tx_arena_phys = arena_phys
+        ena_tx_arena = phys_to_virt(arena_phys)
+
     # Create TX CQ (queue 0)
     var result: i32 = ena_create_cq(dev, 0, ENA_IO_QUEUE_DEPTH as u16, SQ_DIR_TX,
                                     ena_cq_msix_entry(ENA_MSIX_TX_ENTRY), @(*dev).tx_cq)
@@ -1473,9 +1490,8 @@ pub fn ena_send(data: *u8, len: u32) -> i32
         *((buf_addr + i as u64) as *u8) = *(data + i as i64)
         i = i + 1
 
-    # Get physical address
-    let buf_phys: u64 = vmm_virt_to_phys(buf_addr)
-    let phys: u64 = ena_get_phys_or_virt(buf_phys, buf_addr)
+    # The buffer's physical address: the arena is one physical run.
+    let phys: u64 = ena_tx_arena_phys + (buf_addr - ena_tx_arena)
 
     # Build TX descriptor
     let desc_addr: u64 = ena_io_sq_entry_addr(tx_sq, (*tx_sq).head, ENA_TX_DESC_SIZE)

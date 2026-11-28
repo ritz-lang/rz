@@ -1,11 +1,15 @@
 #!/bin/bash
-# Boot Harland under OVMF with no block device at all, two ways:
+# Boot Harland under OVMF with no block device at all, two ways, and check
+# the loader refuses to load a kernel it can't claim memory for:
 #
 #   esp   the initramfs is \harland\initramfs.tar on the ESP, beside the
 #         kernel; BOOTX64.EFI hands it over in BootInfo (AGAST #4253).
 #   grub  OVMF -> standalone GRUB-EFI -> multiboot2 harland.elf, with the
 #         initramfs loaded by `module2 /boot/initramfs.tar`; the kernel finds
 #         the multiboot2 module tag (type 3) and unpacks it (AGAST #4258).
+#   reserve  the esp boot's ESP plus \harland\fault-kernel-reserve: the
+#         loader first takes a page of the kernel's physical range itself,
+#         as firmware might, so its claim on the range fails (AGAST #5009).
 #
 # This is the EC2 Nitro / laptop case: no virtio-blk, so the kernel cannot
 # read a raw TAR disk. BOOTX64.EFI reads the TAR with the UEFI file protocol
@@ -19,17 +23,20 @@
 #
 # Passes only if, for each mode run:
 #   - esp: the loader logged that it read harland\initramfs.tar (its size in
-#     bytes, the same as the file's);
+#     bytes, the same as the file's), and that it reserved the kernel's
+#     physical range before copying the kernel there (AGAST #5009);
 #   - grub: the kernel booted over multiboot2;
 #   - the kernel loaded the initramfs from boot memory, not from a disk;
 #   - init's Tier-1 suite reports ALL TESTS PASSED;
-#   - the kernel took no exception and did not panic.
+#   - the kernel took no exception and did not panic;
+#   - reserve: the loader stopped with a FATAL naming the range it could not
+#     reserve, and never jumped to the kernel.
 #
-# Usage: tools/test_esp_initramfs_boot.sh [esp|grub|all]   (default: all)
+# Usage: tools/test_esp_initramfs_boot.sh [esp|grub|reserve|all]   (default: all)
 #        SKIP_BUILD=1   use the existing build/debug outputs
 #        BOOT_TIMEOUT=N seconds for the boot (default 120)
 #        KEEP_WORK=DIR  copy the serial logs (esp-initramfs.log,
-#                       grub-initramfs.log) into DIR
+#                       grub-initramfs.log, reserve-initramfs.log) into DIR
 #        OVMF_CODE=F    OVMF firmware to use (default: search the usual paths)
 #
 # Exit: 0 = pass; 1 = the boot or a check failed; 2 = bad usage;
@@ -50,11 +57,11 @@ MODE="${1:-all}"
 EXIT_SETUP=3
 setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
 
-case "$MODE" in esp|grub|all) ;; *) echo "usage: $0 [esp|grub|all]" >&2; exit 2 ;; esac
+case "$MODE" in esp|grub|reserve|all) ;; *) echo "usage: $0 [esp|grub|reserve|all]" >&2; exit 2 ;; esac
 
 command -v qemu-system-x86_64 >/dev/null || setup_error "qemu-system-x86_64 not found"
 command -v python3 >/dev/null || setup_error "python3 not found"
-if [ "$MODE" != esp ]; then
+if [ "$MODE" = grub ] || [ "$MODE" = all ]; then
     command -v grub-mkstandalone >/dev/null || setup_error "grub-mkstandalone not found"
     [ -d "${GRUB_EFI_DIR:-/usr/lib/grub/x86_64-efi}" ] || setup_error "GRUB x86_64-efi modules not found (grub-efi-amd64-bin)"
 fi
@@ -110,7 +117,8 @@ TAR_SIZE=$(stat -c %s "$TAR")
 
 # boot NAME ESP_DIR: boot OVMF from the vvfat ESP_DIR, the only disk (no
 # virtio-blk, no NVMe), with serial to $WORK/NAME-initramfs.log, until a
-# verdict, a panic, QEMU's exit or BOOT_TIMEOUT. Sets timed_out.
+# verdict, a panic, a loader FATAL, QEMU's exit or BOOT_TIMEOUT. Sets
+# timed_out.
 boot() {
     local vars=()
     if [ -n "$OVMF_VARS" ]; then
@@ -128,7 +136,7 @@ boot() {
     timed_out=1
     for _ in $(seq 1 "$TIMEOUT"); do
         sleep 1
-        grep -aqE "ALL TESTS PASSED|TESTS FAILED|KERNEL PANIC" "$serial" && { sleep 1; timed_out=0; break; }
+        grep -aqE "ALL TESTS PASSED|TESTS FAILED|KERNEL PANIC|^FATAL: " "$serial" && { sleep 1; timed_out=0; break; }
         kill -0 "$pid" 2>/dev/null || { timed_out=0; break; }
     done
     kill "$pid" 2>/dev/null
@@ -165,14 +173,22 @@ check() {
     return $r
 }
 
+# make_esp DIR: the native ESP: the loader, the kernel and the initramfs.
+make_esp() {
+    mkdir -p "$1/EFI/BOOT" "$1/harland"
+    cp "$TAR" "$1/harland/initramfs.tar"
+    cp "$LOADER_EFI" "$1/EFI/BOOT/BOOTX64.EFI"
+    cp "$KERNEL_ELF" "$1/harland/kernel.elf"
+}
+
+# The loader's line for the kernel range it claimed (AGAST #5009).
+RESERVED_RE='Reserved kernel range 0x[0-9A-Fa-f]+-0x[0-9A-Fa-f]+ \([1-9][0-9]* pages\)'
+
 rc=0
 
-if [ "$MODE" != grub ]; then
+if [ "$MODE" = esp ] || [ "$MODE" = all ]; then
     ESP="$WORK/esp"
-    mkdir -p "$ESP/EFI/BOOT" "$ESP/harland"
-    cp "$TAR" "$ESP/harland/initramfs.tar"
-    cp "$LOADER_EFI" "$ESP/EFI/BOOT/BOOTX64.EFI"
-    cp "$KERNEL_ELF" "$ESP/harland/kernel.elf"
+    make_esp "$ESP"
     boot esp "$ESP"
     check esp || rc=1
     if grep -aqF "Read initramfs: $TAR_SIZE bytes" "$WORK/esp-initramfs.log"; then
@@ -181,9 +197,33 @@ if [ "$MODE" != grub ]; then
         echo "FAIL (esp): BOOTX64.EFI did not log 'Read initramfs: $TAR_SIZE bytes'"
         rc=1
     fi
+    if grep -aqE "$RESERVED_RE" "$WORK/esp-initramfs.log"; then
+        echo "PASS (esp): BOOTX64.EFI reserved the kernel's physical range: $(grep -aoE "$RESERVED_RE" "$WORK/esp-initramfs.log" | head -1)"
+    else
+        echo "FAIL (esp): BOOTX64.EFI did not log 'Reserved kernel range ...'"
+        rc=1
+    fi
 fi
 
-if [ "$MODE" != esp ]; then
+if [ "$MODE" = reserve ] || [ "$MODE" = all ]; then
+    ESP="$WORK/esp-reserve"
+    make_esp "$ESP"
+    : > "$ESP/harland/fault-kernel-reserve"
+    boot reserve "$ESP"
+    serial="$WORK/reserve-initramfs.log"
+    if grep -aqE "^FATAL: cannot reserve the kernel's physical range 0x[0-9A-Fa-f]+-0x[0-9A-Fa-f]+ \([1-9][0-9]* pages\): EFI status 0x" "$serial"; then
+        echo "PASS (reserve): BOOTX64.EFI stopped: $(grep -a "^FATAL: cannot reserve" "$serial" | head -1)"
+    else
+        echo "FAIL (reserve): BOOTX64.EFI did not stop with 'FATAL: cannot reserve the kernel's physical range ...'"
+        rc=1
+    fi
+    if grep -aqE "Jumping to kernel|LOAD segment|$RESERVED_RE" "$serial"; then
+        echo "FAIL (reserve): BOOTX64.EFI went on to load the kernel without its range"
+        rc=1
+    fi
+fi
+
+if [ "$MODE" = grub ] || [ "$MODE" = all ]; then
     ESP="$WORK/esp-grub"
     mkdir -p "$ESP/EFI/BOOT"
     # The grub.cfg indium's mkiso.sh writes: the kernel plus the initramfs as
