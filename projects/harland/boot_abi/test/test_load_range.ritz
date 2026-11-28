@@ -1,0 +1,141 @@
+# The physical range a kernel image's PT_LOAD segments write (AGAST #5009)
+#
+# The UEFI loader copies each PT_LOAD segment to its p_paddr and zeroes its
+# .bss up to p_memsz. It must claim that range from firmware first
+# (AllocatePages with AllocateAddress), or the copy lands on whatever firmware
+# put there. LoadRange is the pure part: the page-rounded span the segments
+# cover, folded one program header at a time. These tests pin it.
+
+import ritzlib.option
+import boot_abi.elf64 { Elf64Phdr, PT_LOAD, PT_GNU_STACK, PT_NOTE }
+import boot_abi.load_range { LoadRange, load_range_empty }
+
+# p_vaddr is the higher-half alias the kernel links at; LoadRange never reads
+# it, and for the address-space-edge headers it wraps.
+fn phdr(p_type: u32, paddr: u64, filesz: u64, memsz: u64) -> Elf64Phdr
+    Elf64Phdr { p_type: p_type, p_flags: 0, p_offset: 0, p_vaddr: 0xFFFFFFFF80000000 +% paddr, p_paddr: paddr, p_filesz: filesz, p_memsz: memsz, p_align: 4096 }
+
+fn seg(paddr: u64, filesz: u64, memsz: u64) -> Elf64Phdr
+    phdr(PT_LOAD, paddr, filesz, memsz)
+
+# Fold r over ph; a header the range refuses gives an empty range with
+# lo == 1, which no real fold produces, so a test that expects coverage fails.
+fn cover(r: LoadRange, ph: Elf64Phdr) -> LoadRange
+    match r.cover(@ph)
+        Some(next) => next
+        None => LoadRange { lo: 1, hi: 0 }
+
+[[test]]
+fn test_no_segments_is_empty() -> i32
+    let r: LoadRange = load_range_empty()
+    if not r.is_empty()
+        return 1
+    if r.pages() != 0
+        return 2
+    if r.end() != 0
+        return 3
+    0
+
+[[test]]
+fn test_one_page_segment() -> i32
+    let r: LoadRange = cover(load_range_empty(), seg(0x100000, 0x800, 0x1000))
+    if r.is_empty()
+        return 1
+    if r.base() != 0x100000
+        return 2
+    if r.pages() != 1
+        return 3
+    0
+
+# The image that exposed the bug: .text from 1 MiB, .bss (the per-process
+# kernel stacks, last) ending past 8 MiB at an unaligned address. The range
+# runs from 1 MiB up to the page that holds the last .bss byte.
+[[test]]
+fn test_kernel_image_ends_at_the_bss_page() -> i32
+    var r: LoadRange = load_range_empty()
+    r = cover(r, seg(0x100000, 0x6A000, 0x6A000))
+    r = cover(r, seg(0x16A000, 0x20000, 0x20000))
+    r = cover(r, seg(0x18A000, 0x3000, 0x68DABC))
+    if r.base() != 0x100000
+        return 1
+    # 0x18A000 + 0x68DABC = 0x817ABC, so the last page is 0x817000.
+    if r.pages() != (0x818000 - 0x100000) / 4096
+        return 2
+    if r.end() != 0x818000
+        return 3
+    0
+
+[[test]]
+fn test_order_does_not_matter() -> i32
+    var r: LoadRange = load_range_empty()
+    r = cover(r, seg(0x400000, 0x1000, 0x2000))
+    r = cover(r, seg(0x100000, 0x1000, 0x1000))
+    if r.base() != 0x100000
+        return 1
+    if r.pages() != (0x402000 - 0x100000) / 4096
+        return 2
+    0
+
+# Only PT_LOAD segments are copied: a PT_GNU_STACK (all zeroes) or a PT_NOTE
+# at some other address must not widen the range.
+[[test]]
+fn test_other_segment_types_are_ignored() -> i32
+    var r: LoadRange = load_range_empty()
+    r = cover(r, phdr(PT_GNU_STACK, 0, 0, 0x100000))
+    r = cover(r, seg(0x100000, 0x1000, 0x1000))
+    r = cover(r, phdr(PT_NOTE, 0x10000000, 0x100, 0x100))
+    if r.base() != 0x100000
+        return 1
+    if r.pages() != 1
+        return 2
+    0
+
+# A PT_LOAD with nothing to copy or zero writes nothing.
+[[test]]
+fn test_empty_load_segment_is_ignored() -> i32
+    var r: LoadRange = cover(load_range_empty(), seg(0x10, 0, 0))
+    if not r.is_empty()
+        return 1
+    r = cover(r, seg(0x200000, 0x10, 0x10))
+    if r.base() != 0x200000
+        return 2
+    if r.pages() != 1
+        return 3
+    0
+
+# The loader copies p_filesz bytes before it zeroes up to p_memsz, so a
+# (malformed) segment with filesz > memsz writes filesz bytes: cover them.
+[[test]]
+fn test_filesz_past_memsz_is_covered() -> i32
+    let r: LoadRange = cover(load_range_empty(), seg(0x100000, 0x2001, 0x10))
+    if r.pages() != 3
+        return 1
+    0
+
+# An unaligned start rounds down to its page, an unaligned end up to its own.
+[[test]]
+fn test_unaligned_ends_round_out() -> i32
+    let r: LoadRange = cover(load_range_empty(), seg(0x100FF0, 0x20, 0x20))
+    if r.base() != 0x100000
+        return 1
+    if r.pages() != 2
+        return 2
+    if r.end() != 0x102000
+        return 3
+    0
+
+# A segment whose end, page-rounded, leaves the address space is refused:
+# no range to reserve, so the loader stops rather than copy anywhere.
+[[test]]
+fn test_segment_past_the_address_space_is_refused() -> i32
+    let empty: LoadRange = load_range_empty()
+    let wraps: Elf64Phdr = seg(0xFFFFFFFFFFFFF000, 0x1000, 0x1001)
+    if empty.cover(@wraps).is_some()
+        return 1
+    let last_page_tail: Elf64Phdr = seg(0xFFFFFFFFFFFFF800, 0x10, 0x10)
+    if empty.cover(@last_page_tail).is_some()
+        return 2
+    let below: Elf64Phdr = seg(0xFFFFFFFFFFFFE000, 0x1000, 0x1000)
+    if not empty.cover(@below).is_some()
+        return 3
+    0

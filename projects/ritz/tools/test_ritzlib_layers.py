@@ -93,9 +93,10 @@ def test_main_exit_status(tmp_path, capsys):
 
 
 def test_bare_is_core_and_holds_strview():
-    # The loader and HWINV import ritzlib.strview, so it must stay heap-free.
+    # The loader and HWINV import ritzlib.strview, and the loader
+    # ritzlib.result (#5009), so they must stay heap-free.
     assert BARE <= CORE
-    assert {"strview", "option", "fmt.digits"} <= BARE
+    assert {"strview", "option", "result", "fmt.digits"} <= BARE
     assert "memory" not in BARE
 
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """CI must boot harland with the initramfs in boot memory and no block device.
 
-Two modes (AGAST #4253, #4258); CI runs both (no argument = all):
+Three modes (AGAST #4253, #4258, #5009); CI runs all three (no argument = all):
 
 esp: projects/harland/tools/test_esp_initramfs_boot.sh boots the kernel under
 OVMF with only a vvfat ESP: EFI/BOOT/BOOTX64.EFI, harland/kernel.elf and
@@ -13,6 +13,13 @@ not a disk) and init's Tier-1 suite passes.
 grub: OVMF boots a standalone GRUB-EFI that loads harland.elf over multiboot2
 and the TAR with `module2 /boot/initramfs.tar`; again no disk but the ESP.
 The kernel must find the module tag and load the initramfs from boot memory.
+
+The esp boot must also log that BOOTX64.EFI reserved the kernel's physical
+range before copying the kernel there (AGAST #5009).
+
+reserve: the esp boot's ESP plus harland/fault-kernel-reserve, which makes the
+loader take a page of the kernel's range first. It must stop with a FATAL
+naming the range and the EFI status, and never load or jump to the kernel.
 
 These tests pin, as test_ci_nvme_boot.py does for its boot:
 
@@ -50,13 +57,20 @@ NVME_SCRIPT = "projects/harland/tools/test_nvme_boot.sh"
 # carry it exactly.
 TAR_SIZE = 3072
 
-# The QEMU stub writes $FAKE_SERIAL to the `-serial file:PATH` it was given,
+# The QEMU stub writes $FAKE_SERIAL to the `-serial file:PATH` it was given
+# ($FAKE_SERIAL_RESERVE when its vvfat ESP carries harland/fault-kernel-reserve),
 # then idles until killed. Every argv goes to $STUB_LOG.
 QEMU_STUB = r"""#!/usr/bin/env bash
 echo "$@" >> "$STUB_LOG"
+serial="$FAKE_SERIAL"
+for a in "$@"; do
+    case "$a" in
+        *fat:rw:*) [ -e "${a#*fat:rw:}/harland/fault-kernel-reserve" ] && serial="${FAKE_SERIAL_RESERVE:-}" ;;
+    esac
+done
 prev=""
 for a in "$@"; do
-    if [ "$prev" = "-serial" ]; then printf '%b' "$FAKE_SERIAL" > "${a#file:}"; fi
+    if [ "$prev" = "-serial" ]; then printf '%b' "$serial" > "${a#file:}"; fi
     prev="$a"
 done
 sleep 30
@@ -76,7 +90,9 @@ out = sys.argv[sys.argv.index("--output") + 1]
 open(out, "wb").write(bytes({TAR_SIZE}))
 """
 
-LOADER = rf"    Read initramfs: {TAR_SIZE} bytes at 0x7E000000\n"
+RESERVED = r"    Reserved kernel range 0x100000-0x818000 (1816 pages)\n"
+READ_TAR = rf"    Read initramfs: {TAR_SIZE} bytes at 0x7E000000\n"
+LOADER = RESERVED + READ_TAR
 FROM_MEMORY = (
     rf"[initramfs] Loading from boot memory ({TAR_SIZE} bytes)...\n"
     r"[initramfs] Loaded 32 files from boot memory\n"
@@ -88,6 +104,11 @@ SUITE_PASSED = r"  Results: 10 passed, 0 failed\n  ALL TESTS PASSED\n"
 PASSED = LOADER + FROM_MEMORY + SUITE_PASSED
 MULTIBOOT2 = r"Boot protocol: Multiboot2 (BIOS/GRUB)\n"
 GRUB_PASSED = MULTIBOOT2 + FROM_MEMORY + SUITE_PASSED
+TOOK = r"    Boot option \\harland\\fault-kernel-reserve: took 0x100000 first: 0x0\n"
+REFUSED = (
+    TOOK + r"FATAL: cannot reserve the kernel's physical range "
+    r"0x100000-0x818000 (1816 pages): EFI status 0x800000000000000E\n"
+)
 
 
 # --------------------------------------------------------------------------
@@ -173,7 +194,7 @@ def _stub(stubs: Path, name: str, body: str) -> None:
 
 
 def _run(
-    tree, serial: str = "", *, mode="esp", qemu=True, env_extra=None
+    tree, serial: str = "", *, mode="esp", qemu=True, env_extra=None, reserve=REFUSED
 ) -> subprocess.CompletedProcess:
     stubs = tree["stubs"]
     grub_dir = tree["tmp"] / "grub-x86_64-efi"
@@ -194,6 +215,7 @@ def _run(
         "OVMF_CODE": str(tree["ovmf"]),
         "STUB_LOG": str(tree["tmp"] / "stub.log"),
         "FAKE_SERIAL": serial,
+        "FAKE_SERIAL_RESERVE": reserve,
         "GRUB_EFI_DIR": str(grub_dir),
         "GRUB_LOG": str(tree["tmp"] / "grub.log"),
         "GRUB_CFG_COPY": str(tree["tmp"] / "grub.cfg"),
@@ -254,6 +276,14 @@ def test_loader_must_read_the_whole_tar(tree, loader):
 
 
 @pytest.mark.integration
+def test_loader_must_reserve_the_kernel_range(tree):
+    """The esp boot passes only if the loader logged the range it claimed."""
+    r = _run(tree, READ_TAR + FROM_MEMORY + SUITE_PASSED)
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "did not log 'Reserved kernel range ...'" in r.stdout
+
+
+@pytest.mark.integration
 def test_panic_fails(tree):
     r = _run(tree, LOADER + r"*** KERNEL PANIC: Failed to load initramfs ***\n")
     assert r.returncode == 1, r.stdout + r.stderr
@@ -279,8 +309,8 @@ def test_no_verdict_before_the_timeout_fails(tree):
 
 
 @pytest.mark.integration
-def test_ci_runs_both_modes():
-    """The CI step passes no mode, and no mode means esp and grub."""
+def test_ci_runs_every_mode():
+    """The CI step passes no mode, and no mode means esp, reserve and grub."""
     [step] = [s for s in ci_local.load_steps() if ESP_SCRIPT in s.run]
     assert step.run.strip().endswith(ESP_SCRIPT)
     assert 'MODE="${1:-all}"' in (REPO / ESP_SCRIPT).read_text()
@@ -344,15 +374,66 @@ def test_grub_mode_without_grub_efi_modules_is_a_setup_error(tree):
 
 
 @pytest.mark.integration
-def test_all_runs_both_boots(tree):
-    """No argument boots both; a stub serial that only satisfies the esp
-    checks fails the grub one."""
+def test_all_runs_every_boot(tree):
+    """No argument boots all three; a stub serial that only satisfies the esp
+    checks fails the grub one, and a reserve boot that loads the kernel
+    fails the reserve one."""
     r = _run(tree, PASSED, mode="")
     assert r.returncode == 1, r.stdout + r.stderr
     assert "PASS (esp): init Tier-1 suite" in r.stdout
+    assert "PASS (reserve): BOOTX64.EFI stopped" in r.stdout
     assert "FAIL (grub): the kernel did not boot over multiboot2" in r.stdout
+    r = _run(tree, LOADER + GRUB_PASSED, mode="", reserve=LOADER + GRUB_PASSED)
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "FAIL (reserve)" in r.stdout
     r = _run(tree, LOADER + GRUB_PASSED, mode="")
     assert r.returncode == 0, r.stdout + r.stderr
+
+
+# --------------------------------------------------------------------------
+# reserve mode (AGAST #5009): the loader can't claim the kernel's range
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.integration
+def test_reserve_passes_when_the_loader_stops_on_the_fatal(tree):
+    keep = tree["tmp"] / "logs"
+    keep.mkdir()
+    r = _run(tree, mode="reserve", env_extra={"KEEP_WORK": str(keep)})
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "PASS (reserve)" in r.stdout
+    assert "FATAL: cannot reserve" in (keep / "reserve-initramfs.log").read_text()
+    # Only the reserve boot: its ESP, with the marker beside the kernel.
+    argv = (tree["tmp"] / "stub.log").read_text()
+    assert argv.count("fat:rw:") == 1 and "esp-reserve" in argv
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "serial, why",
+    [
+        pytest.param(TOOK, "did not stop with", id="no-fatal"),
+        pytest.param(
+            TOOK + r"FATAL: Failed to parse/load kernel ELF\n",
+            "did not stop with",
+            id="other-fatal",
+        ),
+        pytest.param(
+            REFUSED + r"    LOAD segment: vaddr=0xFFFFFFFF80100000\n",
+            "went on to load the kernel",
+            id="loads-anyway",
+        ),
+        pytest.param(
+            LOADER + r"  Jumping to kernel at higher-half!\n",
+            "did not stop with",
+            id="no-reservation-claim",
+        ),
+    ],
+)
+def test_reserve_fails_unless_the_loader_refuses(tree, serial, why):
+    r = _run(tree, mode="reserve", reserve=serial)
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert f"FAIL (reserve): BOOTX64.EFI {why}" in r.stdout
 
 
 @pytest.mark.integration

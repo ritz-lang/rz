@@ -212,22 +212,26 @@ pub fn pci_enable_memory(dev: *PciDevice)
     return
 """
 
-# Page-aligned pages out of .bss, handed out consecutively.
+# Page-aligned pages out of .bss, handed out consecutively: the queue pages
+# and the 512 KiB TX arena (pmm_alloc_contig, AGAST #5009), with room to spare.
 PMM_STUB = """\
 pub const PAGE_SIZE: u64 = 4096
 
-var g_mem: [65536]u8
+var g_mem: [1048576]u8
 var g_next: u64 = 0
 
-pub fn pmm_alloc_page() -> u64
+pub fn pmm_alloc_contig(n: u64) -> u64
     let base: u64 = @g_mem[0] as u64
     if g_next == 0
         g_next = (base + 4095) & (0xFFFFFFFFFFFFFFFF ^ 4095)
-    if g_next + 4096 > base + 65536
+    if g_next + n * 4096 > base + 1048576
         return 0
     let p: u64 = g_next
-    g_next = g_next + 4096
+    g_next = g_next + n * 4096
     return p
+
+pub fn pmm_alloc_page() -> u64
+    return pmm_alloc_contig(1)
 
 pub fn pmm_free_page(addr: u64) -> i32
     return 0
@@ -662,6 +666,7 @@ REAL = [
 # Exit code -> the claim that failed.
 CHECKS = {
     1: "ena_init failed against the emulated device",
+    2: "a TX ring slot counted as owned before ena_init allocated the TX arena",
     10: "a TX ring slot's buffer lies outside the TX arena (the arena has "
     "8 buffers for a 256-entry ring)",
     11: "an RX buffer lies outside the RX arena",
@@ -686,6 +691,10 @@ var g_frame: [64]u8
 var g_out: [64]u8
 
 fn main() -> i32
+    # The TX arena is PMM pages ena_init takes (AGAST #5009): before then no
+    # slot has a buffer.
+    if ena_tx_buffer_owned(0)
+        return 2
     if ena_init() != 0
         return 1
 

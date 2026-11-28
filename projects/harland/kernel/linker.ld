@@ -159,3 +159,10 @@ PROVIDE(__kernel_size = __kernel_virt_end - __kernel_virt_start);
 
 /* BSS info */
 PROVIDE(__bss_size = __bss_end - __bss_start);
+
+/* The image, .bss included, ends below physical 8 MiB, where OVMF keeps ACPI
+ * NVS (AGAST #5009).  The UEFI loader reserves the range at boot and refuses
+ * one firmware holds; this catches the overlap at link time instead.  A
+ * large buffer belongs in memory allocated at runtime (ena.ritz's tx arena). */
+ASSERT(__kernel_virt_end - KERNEL_VIRT_BASE <= 0x800000,
+       "harland: the kernel image ends past physical 8 MiB (OVMF ACPI NVS); move a large buffer to runtime allocation")

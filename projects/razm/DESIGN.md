@@ -508,11 +508,11 @@ The scripts are `harland/kernel/linker.ld` and indium's `user/linker_pie.ld` (33
 
 Accepted, and nothing else:
 
-- Top level: `OUTPUT_FORMAT(elf64-x86-64)`, quoted or not; `OUTPUT_ARCH(i386:x86-64)`; `ENTRY(sym)`; `NAME = expr;`; `PROVIDE(NAME = expr);`; one `SECTIONS { }`.
-- In `SECTIONS`: `. = expr;`, `NAME = expr;`, output section statements, and `/DISCARD/ : { patterns }`.
+- Top level: `OUTPUT_FORMAT(elf64-x86-64)`, quoted or not; `OUTPUT_ARCH(i386:x86-64)`; `ENTRY(sym)`; `NAME = expr;`; `PROVIDE(NAME = expr);`; `ASSERT(expr, "message")`, its `;` optional; one `SECTIONS { }`.
+- In `SECTIONS`: `. = expr;`, `NAME = expr;`, `ASSERT(expr, "message")`, output section statements, and `/DISCARD/ : { patterns }`.
 - An output section statement is `NAME [ALIGN(n)] [(NOLOAD)] : [AT(expr)] { items }`. Items are `NAME = .;`, an input pattern `*(pat pat ...)`, `KEEP(*(pat ...))`, and `*(COMMON)`.
 - A pattern is a literal section name or a name ending in `*` (`.text.*`, `.note*`, `.eh_frame*`, `.text*`). The file part is always `*`.
-- Expressions: integers (decimal, `0x`, and a `K` or `M` suffix, as in `4K`), symbols, `.`, `+`, `-`, `ALIGN(n)`, `ADDR(section)`.
+- Expressions: integers (decimal, `0x`, and a `K` or `M` suffix, as in `4K`), symbols, `.`, `+`, `-`, `ALIGN(n)`, `ADDR(section)`, and at most one comparison (`<`, `<=`, `>`, `>=`, `==`, `!=`) around them, which is 1 or 0. The kernel script's `ASSERT` keeps its image below physical 8 MiB.
 
 Anything else is an error that names the script's line (`INCLUDE`, `MEMORY`, `PHDRS`, `SORT`, a file name other than `*`, `> region`, `*` other than at a pattern's end). An expression names only symbols the script assigned before it, and `ADDR` only a section placed before it.
 
@@ -521,6 +521,7 @@ Semantics, matching `ld.lld`:
 - Placement is first match. Output section statements are visited in script order, and within each statement its input descriptions (`*( ... )`) in order. Each description claims every input section one of its patterns matches that no earlier description claimed, in command-line object order and section order within each object, so `*(.a .b)` keeps input order where `*(.a) *(.b)` puts every `.a` first. So in the kernel script `.boot`'s `*(.boot .boot.*)` claims `.boot.data` and `.boot.bss`, which leaves the later `.boot.data` and `(NOLOAD) .boot.bss` statements empty. `ld.lld` and GNU `ld` both do this today, and rld does the same.
 - `/DISCARD/` drops what its patterns claim, under the same first-match order.
 - An allocated orphan (matched by no pattern) goes in the output section of its own name: the script's, if it has one, else a new one. A new one is placed as `ld.lld` places it (`findOrphanPos`): each output section has a sort rank from its flags (read-only, executable, writable, RELRO, `NOBITS`, and `SHF_X86_64_LARGE`, which puts `.lrodata` before `.rodata` and `.ldata` after `.bss`). The orphan goes beside the section whose rank shares the most leading bits with its own: after it, and after the sections that follow it with the same closeness and a rank no greater, when its rank is no greater than the orphan's, else before it. rld prints one line per orphan input section. `.eh_frame` from clang objects under `user/linker.ld` is the orphan the tree has today, and the large-model bins add `.ltext`, `.lrodata` and `.ldata`. rld does not rebuild `.eh_frame` as `ld.lld` does (merged CIEs, a zero terminator): it concatenates the input sections, so an image with an orphan `.eh_frame` matches `ld.lld`'s in placement, not in addresses after it.
+- `ASSERT(expr, "message")` is checked where it stands in the script, as `ld.lld` checks it: a zero `expr` fails the link with `message`. A comparison is unsigned, as `ld` compares addresses.
 - `KEEP` is accepted and changes nothing, because nothing is collected.
 - `(NOLOAD)` makes the output section `SHT_NOBITS`, whatever its inputs. It takes address space and no file bytes.
 - An output section with no inputs is dropped, unless its address or `AT` names a symbol, an `ADDR()` names it, or it assigns a symbol (not a `PROVIDE`). A kept empty one takes the flags of the last section with inputs before it, less exec. In the kernel script that keeps the empty `.boot.bss` and `.got`.
