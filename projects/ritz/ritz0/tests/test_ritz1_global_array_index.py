@@ -22,6 +22,7 @@ import pytest
 import fast_link
 
 from ritz0_inproc import run_ritz0
+from conftest import plain_globals
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
@@ -247,7 +248,7 @@ def test_ritz1_repro_ir_indexes_the_array_directly(ritz1_bin, tmp_path):
     as a pointer base (the old `load i64, ptr @g` + `inttoptr`)."""
     comp, ll = _compile("ritz1", tmp_path, "repro_ir", REPRO_I64)
     assert comp.returncode == 0, comp.stderr[-2000:]
-    ir = ll.read_text()
+    ir = plain_globals(ll.read_text())
     main_body = ir[ir.index("define i32 @main") :]
     assert "getelementptr [4 x i64], ptr @g, i64 0, i64 " in main_body
     assert "load i64, ptr @g\n" not in main_body

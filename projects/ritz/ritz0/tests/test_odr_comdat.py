@@ -128,7 +128,8 @@ def test_every_odr_definition_has_its_comdat(tmp_path, compiler):
     globals of unrelated modules share names (`g_out`, every test file's
     capture buffer); the ritzunit runner localizes its own copy, so a test's
     group was discarded and its references bound to nothing (`@g_out[0]`
-    became 0 -- every capture test SIGSEGVd).  Globals stay `weak_odr`.
+    became 0 -- every capture test SIGSEGVd).  Since AGAST #5027 a global
+    is not ODR at all: external or internal, in its own module only.
     """
     ir = _emit_ir(compiler, RITZ_ROOT / "ritzlib" / "string.ritz", tmp_path / "string.ll")
     comdats = set(re.findall(r'^\$("[^"]+"|[-\w.$]+) = comdat any$', ir, re.MULTILINE))
@@ -138,10 +139,11 @@ def test_every_odr_definition_has_its_comdat(tmp_path, compiler):
     for name, rest in defines:
         assert re.search(r'\bcomdat\b', rest), f"@{name} has no comdat: {rest[:200]}"
         assert name in comdats, f"no `${name} = comdat any` for @{name}"
-    globals_ = _ODR_GLOBAL.findall(ir)
-    if compiler != "ritz0":
-        # ritz0 declares module globals `external` here; ritz1 defines them
-        # `weak_odr` in every module, which is what made the group collision.
-        assert globals_, "expected weak_odr globals in ritzlib.string"
-    for name, rest in globals_:
-        assert not rest.endswith(", comdat"), f"global @{name} is in a comdat: {rest[-200:]}"
+    # Since AGAST #5027 ritz1, as ritz0, defines a global only in its own
+    # module, external or internal: none is ODR, so none can join a group.
+    # memory.ritz defines some.
+    ir = _emit_ir(compiler, RITZ_ROOT / "ritzlib" / "memory.ritz", tmp_path / "memory.ll")
+    assert re.search(r'^@\S+ = (?:internal )?global ', ir, re.MULTILINE), \
+        "expected ritzlib.memory to define its globals"
+    assert not _ODR_GLOBAL.findall(ir), _ODR_GLOBAL.findall(ir)
+    assert not re.search(r'^@\S+ = [^\n]*global [^\n]*, comdat', ir, re.MULTILINE)

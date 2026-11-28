@@ -37,6 +37,7 @@ import test_table_rows as table_rows
 from no_effect import no_effect_message
 from ritz0_inproc import run_ritz0
 from test_table_rows import Refused, Row, Run, Whole
+from conftest import plain_globals
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 RITZ1_BUILD = RITZ_ROOT / "ritz1" / "build"
@@ -526,7 +527,7 @@ def test_a_bool_global_is_one_byte(request, tmp_path, compiler):
     """
     proc, ll = _compile(request, compiler, tmp_path, "var g: bool\n" + _MAIN)
     assert proc.returncode == 0 and ll.exists(), (proc.stdout + proc.stderr)[-1500:]
-    decl = re.search(r'^@"?g"? = .*$', ll.read_text(), re.MULTILINE)
+    decl = re.search(r'^@"?g"? = .*$', plain_globals(ll.read_text()), re.MULTILINE)
     assert decl and re.search(r"\bglobal i1\b", decl.group(0)), decl and decl.group(0)
 
 

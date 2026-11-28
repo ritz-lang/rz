@@ -4,12 +4,14 @@ A generic is instantiated in the module that names it at a type, so its body
 is emitted there, not in the file that declares it.  ritz0 gave a private
 module-level `var` internal linkage, so an instance in another module named a
 symbol the linker could not see: ritz1's `sema_probe_expr<E>` failed to link
-with "undefined reference to `g_sema_probe_map'".  ritz1 already gave every
-global a linkable symbol.
+with "undefined reference to `g_sema_probe_map'".
 
-Module-level variable names are unique across a program (import resolution
-refuses a duplicate, private or not), so a private global needs no per-file
-symbol the way a private fn does (#1858): it is a plain symbol of its name.
+Module-level variable names are unique across a ritz0 program (import
+resolution refuses a duplicate, private or not), so there a private global
+needs no per-file symbol the way a private fn does (#1858): it is a plain
+symbol of its name. ritz1 links the ritzunit runner, whose private `g_out`
+a test file may declare too, so since #5027 it names a private global as a
+private fn, by its file's hash (`g_out__5e0ed276`), externally linked.
 
 Every case runs ritz0 and both ritz1 binaries, compiles each file to its own
 object as build.py does, links and runs (test_private_fn_no_clash.py's way).

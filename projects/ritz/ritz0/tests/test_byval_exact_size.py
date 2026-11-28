@@ -39,6 +39,7 @@ import llvmlite.binding as llvm
 import pytest
 from llvmlite import ir
 
+from conftest import plain_globals
 from emitter_llvmlite import _abi_size_align
 from test_ritz1_large_struct_ret import (
     RITZ_ROOT,
@@ -328,7 +329,8 @@ def size_table(ritz1_bin, tmp_path_factory):
         text = _ll(
             compiler, tmp_path_factory.mktemp(compiler), "sizes", SIZES
         ).read_text()
-        module = llvm.parse_assembly(text)
+        # g_A, not g_A__<file hash> (AGAST #5027)
+        module = llvm.parse_assembly(plain_globals(text))
         globals_ = {g.name: g for g in module.global_variables}
         table[compiler] = {}
         for n in CASES:

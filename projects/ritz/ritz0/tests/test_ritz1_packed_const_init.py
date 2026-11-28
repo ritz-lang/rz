@@ -32,6 +32,7 @@ import pytest
 import fast_link
 
 from ritz0_inproc import run_ritz0
+from conftest import plain_globals
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 # Build product, not a tracked file; see test_ritz1_ptr_arith_chain.py.
@@ -234,11 +235,11 @@ def test_ritz1_packed_const_initialiser_is_packed_ir(ritz1_bin, tmp_path, name):
     """The initialiser uses `<{ ... }>`, as the type declaration does."""
     pattern, want = PACKED_IR[name]
     ll, _ = _compile("ritz1", ritz1_bin, tmp_path, name)
-    hits = re.findall(pattern, ll.read_text(), re.MULTILINE)
+    hits = re.findall(pattern, plain_globals(ll.read_text()), re.MULTILINE)
     assert len(hits) == want, (
         f"{name}: expected {want} packed initialiser(s) matching {pattern!r}, "
         f"got {len(hits)}:\n" + "\n".join(
-            line for line in ll.read_text().splitlines() if "<{" in line
+            line for line in plain_globals(ll.read_text()).splitlines() if "<{" in line
         )
     )
 
@@ -247,7 +248,7 @@ def test_ritz1_packed_const_initialiser_is_packed_ir(ritz1_bin, tmp_path, name):
 def test_ritz1_unpacked_const_initialiser_stays_unpacked(ritz1_bin, tmp_path):
     """The control: a plain struct's constant must not gain a `<`."""
     ll, _ = _compile("ritz1", ritz1_bin, tmp_path, "non_packed")
-    text = ll.read_text()
+    text = plain_globals(ll.read_text())
     assert re.search(UNPACKED_IR, text, re.MULTILINE), (
         "non-packed global lost its plain `{ ... }` initialiser"
     )
