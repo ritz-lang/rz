@@ -6054,13 +6054,31 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
     def _arm_has_no_value(self, body) -> bool:
         """A `pass` arm, a procedure-call arm, or one ending in an `if` with
         no `else` (AGAST #4911: its block's dummy i32 beside a bool arm was
-        refused as an integer used as bool): see _fill_pass_arms."""
+        refused as an integer used as bool): see _fill_pass_arms.  So is one
+        ending in an `if`/`else` neither of whose branches has a value (a
+        branch of statements only has none), or in a `match` none of whose
+        arms has one (AGAST #5029: Buddhafinger's
+        `Key.Enter => if p ... run_search(..) else ... if c ...` beside
+        `Key.Tab => ed.cmdline.push('\\t')`, a bool)."""
         tail = body
         while isinstance(tail, rast.Block) and tail.expr is not None:
             tail = tail.expr
-        if isinstance(tail, rast.If) and tail.else_block is None:
-            return True
+        if isinstance(tail, rast.If):
+            if tail.else_block is None:
+                return True
+            return (self._branch_has_no_value(tail.then_block)
+                    and self._branch_has_no_value(tail.else_block))
+        if isinstance(tail, rast.Match) and tail.arms:
+            # A statement match: none of its arms has a value either.
+            return all(self._arm_has_no_value(arm.body) for arm in tail.arms)
         return self._ends_in_pass(body) or self._ends_in_procedure_call(body)
+
+    def _branch_has_no_value(self, block) -> bool:
+        """An `if` branch with no value: statements only, or a tail that
+        `_arm_has_no_value` says has none."""
+        if isinstance(block, rast.Block) and block.expr is None:
+            return True
+        return self._arm_has_no_value(block)
 
     def _fill_pass_arms(self, arm_values: list) -> list:
         """A `pass` arm's dummy takes the other arms' type (AGAST #3491).

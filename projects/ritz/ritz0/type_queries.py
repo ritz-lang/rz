@@ -9,7 +9,7 @@ from typing import Optional, Tuple
 import array_rules
 import float_rules
 import ritz_ast as rast
-from monomorph import mangle_generic_name
+from monomorph import TypeSubstitution, mangle_generic_name
 from tail_value import slot_tails
 
 _UNSIGNED_INT = re.compile(r"(?<![\w$])u(8|16|32|64|size)(?![\w$])")
@@ -246,6 +246,25 @@ class TypeQueriesMixin:
     @staticmethod
     def _is_unknown(ty: Optional[rast.Type]) -> bool:
         return ty is None or (isinstance(ty, rast.NamedType) and ty.name == 'unknown')
+
+    def _bound_method_ret(self, receiver: rast.Type, method: str) -> Optional[rast.Type]:
+        """`f.m()`'s type on a type parameter `F` bounded by a trait that
+        declares `m`: the trait's return type, its `Self` the receiver.  None
+        when `F` has no such bound (AGAST #5029).  Untyped, an un-annotated
+        `let list = files.list(n)` in a generic fn left `list.get(i)` naming
+        no instance, so monomorph wanted `get` on every Vec and Span, a
+        move-only one's refused."""
+        if not (isinstance(receiver, rast.NamedType) and not receiver.args
+                and receiver.name in self.current_type_params):
+            return None
+        for trait in self.current_bounds.get(receiver.name, ()):
+            sig = self.trait_methods.get(trait, {}).get(method)
+            if sig is None:
+                continue
+            if sig.ret_type is None:
+                return rast.NamedType(receiver.span, 'void', [])
+            return TypeSubstitution({'Self': receiver}).apply(sig.ret_type)
+        return None
 
     def _is_opaque(self, ty: rast.Type) -> bool:
         """A type that can't be judged: `unknown` was either reported where it
