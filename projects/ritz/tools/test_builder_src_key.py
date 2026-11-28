@@ -143,6 +143,48 @@ def test_a_new_library_dependency_starts_moving_the_key(repo):
     assert builder_src_key.src_key(root, sha_a) != builder_src_key.src_key(root, sha_b)
 
 
+# --- the key reads <commit>'s tree, never the work tree (AGAST #5035) -------
+#
+# `rz test` leaves transient build/*/ritz.toml fixtures under projects/ritz/
+# while other tests run, and a gate resolves a commit's image from whatever
+# checkout it is in: a key read off the work tree raced them
+# (FileNotFoundError mid-scan) and could move with an untracked file.
+
+
+def test_an_untracked_manifest_does_not_move_the_key(repo):
+    root, sha = repo
+    before = builder_src_key.src_key(root, sha)
+    _write(root, "projects/ritz/build/linked/x/ritz.toml",
+           "[package]\nname = \"x\"\n\n"
+           "[dependencies]\nbf = { path = \"../../../../buddhafinger\" }\n")
+    _write(root, "known-failures/untracked.toml", "# not committed\n")
+    assert builder_src_key.src_key(root, sha) == before
+
+
+def test_a_vanishing_manifest_is_not_a_crash(repo):
+    """A dangling ritz.toml is what a fixture deleted mid-scan looks like."""
+    root, sha = repo
+    before = builder_src_key.src_key(root, sha)
+    link = root / "projects/ritz/build/gone/ritz.toml"
+    link.parent.mkdir(parents=True)
+    link.symlink_to(root / "nowhere")
+    assert builder_src_key.src_key(root, sha) == before
+
+
+def test_an_older_commits_key_reads_that_commits_manifests(repo):
+    root, sha_a = repo
+    before = builder_src_key.src_key(root, sha_a)
+    _commit(root, {
+        "projects/sage/ritz.toml": (
+            "[package]\nname = \"sage\"\n\n"
+            "[dependencies]\nwidget = { path = \"../widget\" }\n"
+            "buddhafinger = { path = \"../buddhafinger\" }\n"),
+    }, "sage depends on buddhafinger")
+    assert builder_src_key.src_key(root, sha_a) == before
+    assert "projects/buddhafinger" not in builder_src_key.input_roots(root, sha_a)
+    assert "projects/buddhafinger" in builder_src_key.input_roots(root, "HEAD")
+
+
 def test_missing_path_hashes_as_zeros_not_a_crash(repo):
     root, sha_a = repo
     lines = builder_src_key.key_lines(root, sha_a)
@@ -161,24 +203,13 @@ def test_staged_roots_tracks_stage_tree_py(repo, monkeypatch):
     assert "projects/ritz/a_new_module.py" in builder_src_key.staged_roots(root)
 
 
-def test_matrix_packages_are_not_inputs(tmp_path):
+def test_matrix_packages_are_not_inputs():
     """Every package builder_matrix.py's MATRIX_PACKAGES runs (today just
     buddhafinger) must stay out of the real repo's input list: that is the
-    whole point of the key (AGAST #4903).
-
-    Exports HEAD with `git archive`, the same clean-tree view test.sh and
-    this key's real callers use (projects/builder/test.sh's own context),
-    rather than scanning this checkout's live working tree: `rz test`'s own
-    package runs leave transient `build/*/ritz.toml` fixtures under
-    projects/ritz/build while tools-unit's other workers run concurrently,
-    and library_packages()'s rglob has no reason to skip them (they are
-    real paths, just not tracked by git) -- a false "buddhafinger is an
-    input" or a FileNotFoundError race, neither of which says anything
-    about this module."""
-    archive = subprocess.run(["git", "-C", str(REPO_ROOT), "archive", "HEAD"],
-                              capture_output=True, check=True).stdout
-    subprocess.run(["tar", "-x", "-C", str(tmp_path)], input=archive, check=True)
-    roots = set(builder_src_key.input_roots(tmp_path))
+    whole point of the key (AGAST #4903). Read from HEAD's tree, which is
+    what the key reads (#5035), so transient build/*/ritz.toml fixtures
+    other workers leave in this checkout cannot reach it."""
+    roots = set(builder_src_key.input_roots(REPO_ROOT, "HEAD"))
     for pkg in builder_matrix.MATRIX_PACKAGES:
         assert f"projects/{pkg}" not in roots
 

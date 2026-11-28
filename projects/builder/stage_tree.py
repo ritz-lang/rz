@@ -25,9 +25,11 @@ needs llvmlite, which the image does not carry).
 
 from __future__ import annotations
 
+import posixpath
 import shutil
 import sys
 import tomllib
+from collections.abc import Callable, Iterable
 from pathlib import Path
 
 # rz and the modules it imports in-process or runs as a child, traced while
@@ -101,21 +103,37 @@ SKIP_DIRS = {"test", "tests", "docs", "doc", "bench", "benchmarks", "build",
 ALWAYS = ["projects/ritzunit", "projects/harland", "projects/rllvm", "projects/razm"]
 
 
-def library_packages(root: Path) -> list[Path]:
+def library_packages(
+    root: Path,
+    manifests: Iterable[str] | None = None,
+    read: Callable[[str], str] | None = None,
+) -> list[Path]:
     """Every package dir named as a path dependency by some ritz.toml under
-    projects/ (archive and examples excluded), plus ALWAYS, sorted."""
+    projects/ (archive and examples excluded), plus ALWAYS, sorted.
+
+    `manifests` is every ritz.toml under projects/ as a root-relative posix
+    path and `read` returns one's text; both default to the files on disk.
+    builder_src_key.py passes a commit's tree (AGAST #5035), so a key never
+    reads the work tree."""
+    if manifests is None:
+        manifests = [m.relative_to(root).as_posix() for m in (root / "projects").rglob("ritz.toml")]
+
+        def read(rel: str) -> str:
+            return (root / rel).read_text()
+
+    present = set(manifests)
     found = {(root / p).resolve() for p in ALWAYS}
-    for manifest in sorted((root / "projects").rglob("ritz.toml")):
-        rel = manifest.relative_to(root).parts
-        if "archive" in rel or "examples" in rel:
+    for rel in sorted(present):
+        parts = rel.split("/")
+        if "archive" in parts or "examples" in parts:
             continue
-        deps = tomllib.loads(manifest.read_text()).get("dependencies", {})
+        deps = tomllib.loads(read(rel)).get("dependencies", {})
         for spec in deps.values():
             if not isinstance(spec, dict) or "path" not in spec:
                 continue
-            dep = (manifest.parent / spec["path"]).resolve()
-            if dep.is_dir() and (dep / "ritz.toml").is_file():
-                found.add(dep)
+            dep = posixpath.normpath(posixpath.join(posixpath.dirname(rel), spec["path"]))
+            if f"{dep}/ritz.toml" in present:
+                found.add((root / dep).resolve())
     return sorted(found)
 
 

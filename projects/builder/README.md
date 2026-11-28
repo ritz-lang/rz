@@ -146,7 +146,10 @@ hand-maintained list, so the two cannot drift apart). `projects/buddhafinger`
 and every other `builder_matrix.MATRIX_PACKAGES` entry is deliberately not an
 input: nothing ships them (they build from the mounted checkout,
 `RZ_ROOT`/the entrypoint's source mount, never `/rz`), so a commit touching
-only one of them computes the same key as its parent.
+only one of them computes the same key as its parent. The key reads every
+input, the `ritz.toml` files `library_packages()` follows included, from the
+commit's tree and never from the work tree (AGAST #5035), so a transient
+`build/*/ritz.toml` cannot move it or crash it.
 
 main.yml's `builder-image` job computes this commit's key before building.
 On a push to main, if `ghcr.io/ritz-lang/rz-builder:src-<key>` is already in
@@ -170,6 +173,27 @@ not computed per run, so there is no step-to-step channel to feed a
 checkout-computed tag name into a later step's `image:` without a second
 generated pipeline variant. Keeping the per-package `image:` pinned to
 `:<commit>` and making that tag appear fast is the smaller, more honest fix.
+
+### Pruning on gate hosts (AGAST #5035)
+
+A gate's build-all and bootstrap jobs each run `resolve_image.sh`, which
+leaves `rz-builder:src-<key>` (~500 MB) on the host, one per compiler key.
+bangerang ran out of disk on 2026-11-28 holding 17 of them. Each time it
+resolves a key, `resolve_image.sh` now touches
+`${RZ_BUILDER_STATE:-~/.cache/rz-builder-images}/used/<key>` and runs
+`prune_images.py`. That script keeps the image just resolved plus the newest
+others by last use, `RZ_BUILDER_KEEP` (default 2) in all, and removes the rest.
+It also spares any image used in the last `RZ_BUILDER_PRUNE_GRACE` seconds
+(default 3600), because another gate on the host may have resolved it and not
+run it yet. It lists only `rz-builder:src-<16 hex>`, never another tag, and
+removes with `docker image rm` without `-f`, so an image in use stays. A
+pull keeps only the local tag. The bootstrap stage's image goes on success
+and failure alike. A prune error never fails `resolve_image.sh`. An explicit
+`RZ_BUILDER_IMAGE` skips all of this.
+
+The gate creates no Docker volumes. Every `docker run` it reaches uses `--rm`
+and mounts only host paths, and the Dockerfile declares no `VOLUME`.
+`projects/ritz/tools/test_builder_prune.py` checks both.
 
 This directory is not a Ritz package and has no `ritz.toml`. `rz`'s
 `projects/**` glob only matches directories that have a `ritz.toml`
@@ -326,6 +350,8 @@ on it. The dedicated agent below is the plan if that changes:
 | `entrypoint.sh` | Image entrypoint: one package, `ritz1_selfhosted`, artifacts in `/out` |
 | `summary.py` | Writes `summary.json` and copies bins and `.o` files into `/out` |
 | `accept.sh` | Host `./rz` versus the container, on the packages #4823 names |
+| `resolve_image.sh` | A local `rz-builder:src-<key>` for a commit: local, pulled or built. Then prunes the others |
+| `prune_images.py` | Keeps the newest `RZ_BUILDER_KEEP` (2) `rz-builder:src-*` by last use |
 
 ## Survey: what a build executes
 

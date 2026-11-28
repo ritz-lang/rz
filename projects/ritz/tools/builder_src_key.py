@@ -47,6 +47,12 @@ rev-parse` correctly treats as absent from the tree) hashes as 40 zeros, so
 a key still comes out instead of a crash; `rev-parse` on a workspace with
 nothing checked out there is itself the proof that the tree has no such
 path, which is a valid key input, not a tooling error.
+
+Everything is read from `<commit>`'s tree, never the work tree (AGAST
+#5035): the globbed lists (known-failures, runtime shims) and every
+`ritz.toml` `library_packages()` follows. `rz test` leaves transient
+`build/*/ritz.toml` fixtures in a checkout, and a scan that met one raced
+its deletion (FileNotFoundError) or let an untracked file move the key.
 """
 
 from __future__ import annotations
@@ -97,29 +103,59 @@ BUILDER_ROOTS = (
 )
 
 
-def staged_roots(root: Path) -> list[str]:
-    """What stage_tree.py copies into /stage, as root-relative posix paths.
+def _tree_files(root: Path, commit: str) -> list[str]:
+    """Every file path in <commit>'s tree, root-relative posix."""
+    out = subprocess.run(
+        ["git", "-C", str(root), "ls-tree", "-r", "-z", "--name-only", commit],
+        capture_output=True, check=True).stdout
+    return [p.decode() for p in out.split(b"\0") if p]
 
-    Reads stage_tree's own lists and library_packages(root) rather than
+
+def _blob_reader(root: Path, commit: str, paths: list[str]):
+    """A `read(rel) -> text` over <commit>'s blobs at paths, fetched in one
+    `git cat-file --batch`."""
+    query = "".join(f"{commit}:{p}\n" for p in paths).encode()
+    out = subprocess.run(["git", "-C", str(root), "cat-file", "--batch"],
+                         input=query, capture_output=True, check=True).stdout
+    texts, pos = {}, 0
+    for p in paths:
+        header_end = out.index(b"\n", pos)
+        size = int(out[pos:header_end].split()[2])
+        texts[p] = out[header_end + 1:header_end + 1 + size].decode()
+        pos = header_end + 1 + size + 1
+    return texts.__getitem__
+
+
+def staged_roots(root: Path, commit: str = "HEAD") -> list[str]:
+    """What stage_tree.py copies into /stage, as root-relative posix paths,
+    for <commit>'s tree.
+
+    Reads stage_tree's own lists and library_packages() rather than
     repeating them, so this module cannot drift from what the image
     actually stages (AGAST #4903's build note)."""
+    files = _tree_files(root, commit)
     roots = [*stage_tree.PYTHON_FILES, *stage_tree.DATA_FILES, *stage_tree.ALWAYS,
              "projects/ritz/ritzlib"]
-    roots += [p.relative_to(root).as_posix()
-              for p in sorted((root / "known-failures").glob("*.toml"))]
-    roots += [p.relative_to(root).as_posix()
-              for p in sorted((root / "projects/ritz/runtime").glob("*.ll"))]
+    roots += sorted(f for f in files
+                    if f.startswith("known-failures/") and f.count("/") == 1
+                    and f.endswith(".toml"))
+    roots += sorted(f for f in files
+                    if f.startswith("projects/ritz/runtime/") and f.count("/") == 3
+                    and f.endswith(".ll"))
+    manifests = [f for f in files
+                 if f.startswith("projects/") and f.rsplit("/", 1)[-1] == "ritz.toml"]
+    read = _blob_reader(root, commit, manifests)
     ritz = (root / "projects/ritz").resolve()
-    for pkg in stage_tree.library_packages(root):
+    for pkg in stage_tree.library_packages(root, manifests, read):
         if pkg == ritz or pkg.is_relative_to(ritz):
             continue
-        roots.append(pkg.relative_to(root).as_posix())
+        roots.append(pkg.relative_to(root.resolve()).as_posix())
     return roots
 
 
-def input_roots(root: Path) -> list[str]:
+def input_roots(root: Path, commit: str = "HEAD") -> list[str]:
     """Every path this key hashes, sorted and de-duplicated."""
-    return sorted(set(BOOTSTRAP_ROOTS) | set(BUILDER_ROOTS) | set(staged_roots(root)))
+    return sorted(set(BOOTSTRAP_ROOTS) | set(BUILDER_ROOTS) | set(staged_roots(root, commit)))
 
 
 def _git_tree_hash(root: Path, commit: str, relpath: str) -> str:
@@ -135,7 +171,7 @@ def _git_tree_hash(root: Path, commit: str, relpath: str) -> str:
 
 def key_lines(root: Path, commit: str = "HEAD") -> list[str]:
     """Sorted "<path> <git-tree-hash>" lines: the key's exact input."""
-    return [f"{p} {_git_tree_hash(root, commit, p)}" for p in input_roots(root)]
+    return [f"{p} {_git_tree_hash(root, commit, p)}" for p in input_roots(root, commit)]
 
 
 def src_key(root: Path, commit: str = "HEAD") -> str:
