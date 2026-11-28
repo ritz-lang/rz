@@ -11,7 +11,16 @@
 # `:vim[grep]`, `:gr[ep]`, `:cn[ext]`, `:cp[revious]` / `:cN[ext]`, `:cc`,
 # `:cfir[st]` / `:cr[ewind]`, `:cla[st]`, `:cope[n]` and `:ccl[ose]`, the
 # moves with Vim's count after them (`:cn 3`); core/quickfix.ritz parses
-# :vimgrep's and :grep's arguments. core/editor.ritz runs them.
+# :vimgrep's and :grep's arguments. Substitution and the registers (AGAST
+# #4973) are `:[range]s[ubstitute]` (core/substitute.ritz parses the rest)
+# and `:reg[isters]` / `:di[splay]`, which take the register names to list.
+#
+# A range comes before the command, as Vim's: `%` (every line), or one or
+# two addresses split by `,` or `;`, each a line number, `.` (the cursor's
+# line), `$` (the last) or a mark (`'<` and `'>`: the last Visual
+# selection's first and last lines), with any number of `+N` / `-N` after
+# (a bare `+` is `+1`; with no base, from `.`). Only `:s` takes one; a
+# line number alone is `:<line>`. core/editor.ritz runs them.
 # Core module: no terminal or OS I/O (see src/platform/).
 
 import ritzlib.option { Option }
@@ -43,6 +52,30 @@ pub enum Command
     QuickfixGo(i64)     # `:cc [N]` (0: the current entry), `:cfir [N]` (1), `:cla [N]` (QF_LAST)
     QuickfixOpen        # `:cope`: the list, in the picker
     QuickfixClose       # `:ccl`
+    Substitute(Range, StrView)  # `:[range]s[ubstitute]...`: the range, and the text after the name
+    Registers(StrView)  # `:reg[isters] [names]`, `:di[splay] [names]`: the names (empty: all)
+
+# Where an address starts counting.
+pub enum Base
+    Number(i64)         # N, 1-based as typed
+    Current             # .
+    Last                # $
+    Mark(u8)            # 'x
+
+# A line address: its base, then the +N / -N after it, summed.
+pub struct Address
+    base: Base
+    offset: i64
+
+pub enum Range
+    Here                # none typed: the cursor's line
+    Whole               # %
+    One(Address)
+    Pair(Address, Address)
+
+# The largest number an address takes: past any buffer, and summing such
+# numbers can't overflow.
+pub const MAX_ADDRESS: i64 = 1 << 40
 
 # The entry a bare `:clast` names: past any list, so its last.
 pub const QF_LAST: i64 = 1 << 62
@@ -90,6 +123,103 @@ fn all_digits(s: StrView) -> bool
             return false
     true
 
+fn is_digit(c: u8) -> bool
+    c >= '0' and c <= '9'
+
+# The end of the run of digits at `at`.
+fn digits_end(s: StrView, at: i64) -> i64
+    var i = at
+    while i < s.len() and is_digit(s.get(i))
+        i += 1
+    i
+
+# The number s[at..end], None past MAX_ADDRESS.
+fn address_number(s: StrView, at: i64, end: i64) -> Option<i64>
+    match s.slice(at, end).parse_i64()
+        Some(n) => if n <= MAX_ADDRESS then Some(n) else None
+        None => None
+
+# An address parsed from a command line, and where it ended; None when
+# none is there.
+struct AddressAt
+    address: Option<Address>
+    next: i64
+
+# The address at byte `at` of `s`: none (address None, next `at`) when no
+# address starts there; None when one is malformed (a `'` with no mark
+# name, a number too big).
+fn address_at(s: StrView, at: i64) -> Option<AddressAt>
+    var i = at
+    var base: Option<Base> = None
+    if i < s.len()
+        let c = s.get(i)
+        if is_digit(c)
+            let end = digits_end(s, i)
+            match address_number(s, i, end)
+                Some(n) => base = Some(Base.Number(n))
+                None => return None
+            i = end
+        else if c == '.'
+            base = Some(Base.Current)
+            i += 1
+        else if c == '$'
+            base = Some(Base.Last)
+            i += 1
+        else if c == '\''
+            if i + 1 >= s.len()
+                return None
+            base = Some(Base.Mark(s.get(i + 1)))
+            i += 2
+    var offset: i64 = 0
+    while i < s.len() and (s.get(i) == '+' or s.get(i) == '-')
+        let sign: i64 = if s.get(i) == '+' then 1 else -1
+        i += 1
+        let end = digits_end(s, i)
+        var n: i64 = 1
+        if end > i
+            match address_number(s, i, end)
+                Some(v) => n = v
+                None => return None
+        if offset > MAX_ADDRESS or offset < 0 - MAX_ADDRESS
+            return None
+        offset += sign * n
+        i = end
+        if base.is_none()
+            base = Some(Base.Current)
+    match base
+        Some(b) => Some(AddressAt { address: Some(Address { base: b, offset: offset }), next: i })
+        None => Some(AddressAt { address: None, next: at })
+
+# A command line's range and the command after it.
+struct RangeAt
+    range: Range
+    rest: StrView
+
+# The range `s` starts with (Range.Here when none); None when malformed.
+fn range_of(s: StrView) -> Option<RangeAt>
+    if s.starts_with("%")
+        return Some(RangeAt { range: Range.Whole, rest: s.slice(1, s.len()) })
+    let first: AddressAt = match address_at(s, 0)
+        Some(found) => found
+        None => return None
+    let a: Address = match first.address
+        Some(found) => found
+        None => return Some(RangeAt { range: Range.Here, rest: s })
+    let n = first.next
+    if n >= s.len() or (s.get(n) != ',' and s.get(n) != ';')
+        return Some(RangeAt { range: Range.One(a), rest: s.slice(n, s.len()) })
+    let second: AddressAt = match address_at(s, n + 1)
+        Some(found) => found
+        None => return None
+    # `N,` with nothing after is N to the cursor's line, as Vim's.
+    let b: Address = second.address.unwrap_or(Address { base: Base.Current, offset: 0 })
+    Some(RangeAt { range: Range.Pair(a, b), rest: s.slice(second.next, s.len()) })
+
+fn is_here(r: Range) -> bool
+    match r
+        Range.Here => true
+        _ => false
+
 # The quickfix command `:<name> <arg>` is, if it is one.
 fn quickfix_command(name: StrView, arg: StrView) -> Option<Command>
     let bare = arg.is_empty()
@@ -131,6 +261,20 @@ pub fn parse_command(text: StrView) -> Option<Command>
         return match line.parse_i64()
             Some(n) => Some(Command.Goto(n))
             None => None
+    # A range, then `:s` and its argument as typed: trailing blanks are
+    # part of an unended replacement.
+    let ranged: RangeAt = match range_of(text.trim_start())
+        Some(found) => found
+        None => return None
+    let after = ranged.rest.trim_start()
+    var n: i64 = 0
+    while n < after.len() and is_letter(after.get(n))
+        n += 1
+    let name = after.slice(0, n)
+    if name.eq("s") or names(name, "su", "substitute")
+        return Some(Command.Substitute(ranged.range, after.slice(n, after.len()).trim_start()))
+    if not is_here(ranged.range)
+        return None
     let p = parts_of(line)
     # An argument must come after a blank, except a buffer's number (`:b2`)
     # and :vimgrep's delimited pattern (`:vim/x/`).
@@ -170,4 +314,6 @@ pub fn parse_command(text: StrView) -> Option<Command>
         return Some(Command.PickFiles)
     if p.name.eq("Buffers") and bare
         return Some(Command.PickBuffers)
+    if names(p.name, "reg", "registers") or names(p.name, "di", "display")
+        return Some(Command.Registers(p.arg))
     quickfix_command(p.name, p.arg)

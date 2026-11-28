@@ -1,0 +1,361 @@
+# core/substitute.ritz - `:s`: its argument, its replacement, and the substitution itself.
+#
+# `:[range]s[ubstitute]/pattern/replacement/[flags] [count]`, Vim's way
+# (AGAST #4973). core/commands.ritz parses the range and hands over the
+# rest; parse_substitute takes that apart:
+#
+#   - the delimiter is the first byte: anything but a letter, a digit, `\`,
+#     `"` or `|` (E146). A backslash before it keeps it out of the end of
+#     the part (`\/`); the pattern keeps the backslash, as Vim's does, and
+#     the replacement drops it. A missing end delimiter ends the part at
+#     the end of the line: `:s/x` deletes the x.
+#   - an empty pattern is the last search's; a bare `:s` repeats the last
+#     substitution (its pattern and replacement, without its flags).
+#   - flags: g every match on a line (each g toggles it), c confirm each,
+#     i ignore case, I respect it, e no error when nothing matches. Then a
+#     count: that many lines from the range's last. Anything else is E488.
+#
+# The replacement (expand), as Vim's vim_regsub builds it: `&` and `\0`
+# the whole match, `\1` .. `\9` its groups, `\r` (or a typed CR) a line
+# break, `\n` a NUL byte, `\t` a tab, `\u` `\l` the next character's case,
+# `\U` `\L` the case until `\e` or `\E` (ASCII letters), and a backslash
+# before any other byte that byte. `~` is the previous replacement
+# (expand_tilde, applied first, as Vim stores it).
+#
+# Substitution runs it over a range of a Buffer: each line is searched as
+# it was before the command touched it (as Vim does), so a replacement is
+# never matched again, `^` holds only at the line's start, and with `g` an
+# empty match straight after a match is passed over. Each replacement goes
+# into the buffer at once (the confirm prompt shows the text as it stands),
+# and a line break in it shifts the lines after it. find() is the next
+# match and moves nothing past it; replace() and skip() then go on after
+# it, so Editor drives `c`'s prompt one key at a time.
+# Core module: no terminal or OS I/O (see src/platform/).
+
+import ritzlib.gvec
+import ritzlib.option
+import ritzlib.regex { RegexCaptures, RegexCase, RegexMatch, Regex, RegexSyntax, regex_compile_with }
+import ritzlib.result { Result }
+import ritzlib.span
+import ritzlib.strview { StrView }
+import ritzlib.string
+
+import core.buffer { Buffer, Pos, Term, pos, term_text }
+import core.utf8 { utf8_next }
+
+pub const MSG_NO_PREVIOUS_RE: StrView = "E35: No previous regular expression"
+pub const MSG_INVALID_RANGE: StrView = "E16: Invalid range"
+pub const MSG_MARK_NOT_SET: StrView = "E20: Mark not set"
+
+# More substitutions than this get a "N substitutions on M lines" message
+# (Vim's 'report' default).
+pub const SUB_REPORT: i64 = 2
+
+# A `:s` argument, parsed. Its views are into the command line.
+pub struct SubSpec
+    repeat: bool            # a bare `:s`: the last substitution again
+    pattern: StrView        # empty: the last search's
+    replacement: StrView    # as typed: expand_tilde, then expand
+    every: bool             # g
+    confirm: bool           # c
+    case: RegexCase         # i: Ignore; I (or neither): Respect
+    quiet: bool             # e
+    count: i64              # lines from the range's last; 0: none given
+
+pub enum SubError
+    Delimiter               # E146
+    Trailing(StrView)       # E488, and what trailed
+
+impl SubError
+    pub fn message(self: @SubError) -> String
+        match *self
+            SubError.Delimiter => string_from("E146: Regular expressions can't be delimited by letters")
+            SubError.Trailing(rest) =>
+                var msg = string_from("E488: Trailing characters: ")
+                msg.push_str(rest)
+                msg
+
+fn is_alnum(c: u8) -> bool
+    (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9')
+
+fn is_digit(c: u8) -> bool
+    c >= '0' and c <= '9'
+
+# The offset of the first `delim` at or after `at` not after a backslash;
+# s.len() when there is none.
+fn part_end(s: StrView, at: i64, delim: u8) -> i64
+    var i = at
+    while i < s.len() and s.get(i) != delim
+        if s.get(i) == '\\' and i + 1 < s.len()
+            i += 2
+        else
+            i += 1
+    if i > s.len() then s.len() else i
+
+# Take `:s`'s argument (the text after the command's name) apart.
+pub fn parse_substitute(arg: StrView) -> Result<SubSpec, SubError>
+    var spec = SubSpec { repeat: false, pattern: "", replacement: "", every: false, confirm: false, case: RegexCase.Respect, quiet: false, count: 0 }
+    if arg.is_empty()
+        spec.repeat = true
+        return Ok(spec)
+    let delim = arg.get(0)
+    if is_alnum(delim) or delim == '\\' or delim == '"' or delim == '|'
+        return Err(SubError.Delimiter)
+    let p_end = part_end(arg, 1, delim)
+    spec.pattern = arg.slice(1, p_end)
+    if p_end >= arg.len()
+        return Ok(spec)
+    let r_end = part_end(arg, p_end + 1, delim)
+    spec.replacement = arg.slice(p_end + 1, r_end)
+    if r_end >= arg.len()
+        return Ok(spec)
+    var i = r_end + 1
+    var flags = true
+    while i < arg.len() and flags
+        let f: u8 = arg.get(i)
+        match f
+            'g' => spec.every = not spec.every
+            'c' => spec.confirm = true
+            'i' => spec.case = RegexCase.Ignore
+            'I' => spec.case = RegexCase.Respect
+            'e' => spec.quiet = true
+            _ => flags = false
+        if flags
+            i += 1
+    let rest = arg.slice(i, arg.len()).trim()
+    if rest.is_empty()
+        return Ok(spec)
+    var n: i64 = 0
+    while n < rest.len() and is_digit(rest.get(n))
+        n += 1
+    if n == rest.len()
+        match rest.parse_i64()
+            Some(count) =>
+                if count > 0
+                    spec.count = count
+                    return Ok(spec)
+            None => pass
+    Err(SubError.Trailing(rest))
+
+# The replacement with each `~` (not after a backslash) replaced by
+# `previous`, the last substitution's.
+pub fn expand_tilde(rep: StrView, previous: [u8]) -> Vec<u8>
+    var out: Vec<u8> = vec_with_cap<u8>(rep.len())
+    var i: i64 = 0
+    while i < rep.len()
+        let c = rep.get(i)
+        if c == '\\' and i + 1 < rep.len()
+            out.push(c)
+            out.push(rep.get(i + 1))
+            i += 2
+            continue
+        if c == '~'
+            out.push_span(previous)
+        else
+            out.push(c)
+        i += 1
+    out
+
+# A case change the replacement is applying.
+enum CaseTo
+    Keep
+    Upper
+    Lower
+
+fn cased(b: u8, to: CaseTo) -> u8
+    match to
+        CaseTo.Upper => if b >= 'a' and b <= 'z' then b - 32 else b
+        CaseTo.Lower => if b >= 'A' and b <= 'Z' then b + 32 else b
+        CaseTo.Keep => b
+
+# The replacement text being built, with \u \l (`one`, for the next byte)
+# and \U \L (`run`) applied as bytes go in.
+struct Out
+    bytes: Vec<u8>
+    one: CaseTo
+    run: CaseTo
+
+impl Out
+    fn emit(self: @&Out, b: u8)
+        if self.one != CaseTo.Keep
+            self.bytes.push(cased(b, self.one))
+            self.one = CaseTo.Keep
+        else
+            self.bytes.push(cased(b, self.run))
+
+    fn emit_span(self: @&Out, s: [u8])
+        for i in 0..s.len
+            self.emit(s[i])
+
+# The text replacing the match `caps` found in `line`, from the
+# replacement `rep` (expand_tilde's); `brk` is the line break `\r` puts.
+pub fn expand(rep: [u8], line: [u8], caps: @RegexCaptures, brk: StrView) -> Vec<u8>
+    var out = Out { bytes: vec_with_cap<u8>(rep.len), one: CaseTo.Keep, run: CaseTo.Keep }
+    var i: i64 = 0
+    while i < rep.len
+        let c = rep[i]
+        if c == '&'
+            out.emit_group(line, caps, 0)
+        else if c == '\r'
+            out.bytes.push_view(brk)
+        else if c == '\\' and i + 1 < rep.len
+            i += 1
+            let e: u8 = rep[i]
+            match e
+                '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9' => out.emit_group(line, caps, (e - '0') as i64)
+                'r' => out.bytes.push_view(brk)
+                'n' => out.emit(0)
+                't' => out.emit('\t')
+                'u' => out.one = CaseTo.Upper
+                'l' => out.one = CaseTo.Lower
+                'U' => out.run = CaseTo.Upper
+                'L' => out.run = CaseTo.Lower
+                'e' | 'E' =>
+                    out.one = CaseTo.Keep
+                    out.run = CaseTo.Keep
+                _ => out.emit(e)
+        else
+            out.emit(c)
+        i += 1
+    out.bytes
+
+impl Out
+    # Group k's text, nothing when it took no part.
+    fn emit_group(self: @&Out, line: [u8], caps: @RegexCaptures, k: i64)
+        match caps.group(k)
+            Some(m) => self.emit_span(line[m.start..m.end])
+            None => pass
+
+# ============================================================================
+# The substitution over a range
+# ============================================================================
+
+pub struct Substitution
+    pattern: Vec<u8>        # the pattern, compiled by regex()
+    case: RegexCase
+    rep: Vec<u8>            # the replacement (expand_tilde's)
+    every: bool             # g
+    line: i64               # the buffer line the searched line's rest is on
+    last: i64               # the range's last line, as the buffer numbers it now
+    loaded: bool            # `orig` holds line `line` as it was
+    orig: Vec<u8>
+    from: i64               # where in `orig` the search goes on
+    prev_end: i64           # where the last match in `orig` ended; -1: none
+    shift: i64              # orig offset c is at column c + shift of `line`
+    matched: bool           # a match was found
+    subs: i64               # substitutions made
+    lines: i64              # lines substituted on
+    hit_line: bool          # one was made on the searched line
+    last_line: i64          # the buffer line of the last; -1: none
+
+pub fn substitution_new() -> Substitution
+    Substitution { pattern: vec_new<u8>(), case: RegexCase.Respect, rep: vec_new<u8>(), every: false, line: 0, last: -1, loaded: false, orig: vec_new<u8>(), from: 0, prev_end: -1, shift: 0, matched: false, subs: 0, lines: 0, hit_line: false, last_line: -1 }
+
+# A substitution of `rep` for `pattern` over lines first..=last.
+pub fn substitution_over(pattern: StrView, case: RegexCase, rep: [u8], every: bool, first: i64, last: i64) -> Substitution
+    var s = substitution_new()
+    s.pattern.push_view(pattern)
+    s.case = case
+    s.rep.push_span(rep)
+    s.every = every
+    s.line = first
+    s.last = last
+    s
+
+# The start of the code point after offset `at` of `s`; past the end, one
+# more than its length.
+fn after_unit(s: [u8], at: i64) -> i64
+    if at >= s.len then s.len + 1 else utf8_next(s, at)
+
+impl Substitution
+    # The pattern compiled (Vim syntax).
+    pub fn regex(self: @Substitution) -> Option<Regex>
+        match regex_compile_with(self.pattern.as_view(), RegexSyntax.Vim, self.case)
+            Ok(re) => Some(re)
+            Err(_) => None
+
+    # True when the range is done.
+    pub fn is_done(self: @Substitution) -> bool
+        self.line > self.last
+
+    # The next match of `re`, None when the range has no more. Finding it
+    # again before replace() or skip() finds the same one.
+    pub fn find(self: @&Substitution, buf: @Buffer, re: @Regex) -> Option<RegexCaptures>
+        while self.line <= self.last
+            if not self.loaded
+                self.orig.clear()
+                self.orig.push_span(buf.line(self.line))
+                self.from = 0
+                self.prev_end = -1
+                self.shift = 0
+                self.hit_line = false
+                self.loaded = true
+            let text = span_from_vec<u8>(@self.orig)
+            if self.from <= text.len
+                match re.captures_from(text, self.from)
+                    Some(caps) =>
+                        let m = caps.whole()
+                        if m.start == m.end and m.start == self.prev_end
+                            # Empty, straight after the last match: on.
+                            self.from = after_unit(text, m.start)
+                            continue
+                        self.matched = true
+                        return Some(caps)
+                    None => pass
+            self.next_line()
+        None
+
+    # Where a match's offsets are in the buffer now.
+    pub fn at(self: @Substitution, offset: i64) -> Pos
+        pos(self.line, offset + self.shift)
+
+    # Replace the match `caps` (find's) in `buf`; the search goes on after it.
+    pub fn replace(self: @&Substitution, buf: @&Buffer, caps: @RegexCaptures)
+        let m = caps.whole()
+        let text = expand(span_from_vec<u8>(@self.rep), span_from_vec<u8>(@self.orig), caps, self.break_text(buf))
+        let end = buf.replace(self.at(m.start), self.at(m.end), span_from_vec<u8>(@text))
+        self.last += end.line - self.line
+        self.line = end.line
+        self.shift = end.col - m.end
+        self.subs += 1
+        if not self.hit_line
+            self.lines += 1
+            self.hit_line = true
+        self.last_line = self.line
+        self.go_past(m)
+
+    # Leave the match `caps` as it is; the search goes on after it.
+    pub fn skip(self: @&Substitution, caps: @RegexCaptures)
+        self.go_past(caps.whole())
+
+    # On past match m: along the line with g, else to the next line.
+    fn go_past(self: @&Substitution, m: RegexMatch)
+        if not self.every
+            self.next_line()
+            return
+        self.prev_end = m.end
+        self.from = if m.end > m.start then m.end else after_unit(span_from_vec<u8>(@self.orig), m.start)
+
+    fn next_line(self: @&Substitution)
+        self.line += 1
+        self.loaded = false
+
+    # The line break a `\r` puts on the line: its own terminator, else the
+    # one above's, else LF.
+    fn break_text(self: @Substitution, buf: @Buffer) -> StrView
+        var t = buf.line_term(self.line)
+        if t == Term.NoEol
+            t = if self.line > 0 then buf.line_term(self.line - 1) else Term.Lf
+        term_text(t)
+
+    # The "N substitutions on M lines" report, when there are more than
+    # SUB_REPORT.
+    pub fn report(self: @Substitution) -> Option<String>
+        if self.subs <= SUB_REPORT
+            return None
+        var msg = string_new()
+        msg.push_i64(self.subs)
+        msg.push_str(if self.subs == 1 then " substitution on " else " substitutions on ")
+        msg.push_i64(self.lines)
+        msg.push_str(if self.lines == 1 then " line" else " lines")
+        Some(msg)

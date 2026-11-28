@@ -10,11 +10,18 @@
 # `0` is a motion unless it continues a count. `gj` and `gk` are j and k:
 # with no soft wrap a screen line is a buffer line.
 #
+# `"x` names the register (core/registers.ritz) for the command after it:
+# an operator, a put or a Visual command (AGAST #4973). It comes before the
+# operator, and counts before and after it multiply as an operator's do
+# (2"a3p puts six times); a `"` after an operator, or a name that isn't
+# one, cancels.
+#
 # Visual mode (Keymap.Visual) has the same counts and motions, but an
 # operator takes the selection at once (d x c s y), `o` and `O` swap the
 # selection's ends, v and V switch shape or leave, gv swaps with the last
-# selection and Escape leaves. Keys with no Visual meaning yet (D C Y,
-# i a for text objects, u, Ctrl-R, : / ? K gd Ctrl-O, Ctrl-W) cancel.
+# selection, `:` opens the command line on its lines ('<,'>) and Escape
+# leaves. Keys with no Visual meaning yet (D C Y, i a for text objects, u,
+# Ctrl-R, / ? K gd Ctrl-O, Ctrl-W) cancel.
 #
 # Ctrl-W and a key is a window command (AGAST #4912): h j k l to the window
 # that way, w W the next or previous (a count names the window), s v split,
@@ -24,6 +31,8 @@
 
 import ritzlib.option { Option }
 import ritzlib.termsession { Key }
+
+import core.registers { is_register_name }
 
 # The largest count kept: more digits leave it there, as Vim does.
 pub const MAX_COUNT: i64 = 99_999_999
@@ -88,7 +97,7 @@ pub enum Action
     Redo            # Ctrl-R
     PageDown        # Ctrl-F
     PageUp          # Ctrl-B
-    CommandLine     # :
+    CommandLine     # :; in Visual mode, on the selection's lines
     Search(bool)    # / (true: forward) or ?: the pattern is typed next
     OperateSearch(Operator, bool)   # d/ c? ...: the operator waits for the pattern
     Hover           # K
@@ -101,9 +110,19 @@ pub enum Action
     Leave           # Escape in Visual mode
     Window(WindowCommand)   # Ctrl-W and a key
 
+impl Action
+    # True when the action stores into a register: an operator's.
+    pub fn stores(self: @Action) -> bool
+        match *self
+            Action.Operate(_, _) => true
+            Action.OperateSearch(_, _) => true
+            Action.OperateSelection(_) => true
+            _ => false
+
 pub struct NormalCommand
     action: Action
     count: i64      # the counts typed, multiplied; 0 when none was
+    reg: Option<u8> # the register `"x` named; None: none was
 
 impl NormalCommand
     # The count, or 1 when none was typed.
@@ -121,9 +140,11 @@ pub struct NormalKeys
     op_count: i64           # the count typed before the operator; 0: none
     g: bool                 # a `g` waits for its second key
     window: bool            # a Ctrl-W waits for its second key
+    quote: bool             # a `"` waits for its register's name
+    reg: Option<u8>         # the register named
 
 pub fn normal_keys_new() -> NormalKeys
-    NormalKeys { count: 0, op: None, op_count: 0, g: false, window: false }
+    NormalKeys { count: 0, op: None, op_count: 0, g: false, window: false, quote: false, reg: None }
 
 # a * b for counts, 0 meaning none typed; never past MAX_COUNT.
 fn times_counts(a: i64, b: i64) -> i64
@@ -136,7 +157,7 @@ fn times_counts(a: i64, b: i64) -> i64
 impl NormalKeys
     # True when no key of a command is waiting.
     pub fn is_idle(self: @NormalKeys) -> bool
-        self.count == 0 and self.op.is_none() and not self.g and not self.window
+        self.count == 0 and self.op.is_none() and not self.g and not self.window and not self.quote and self.reg.is_none()
 
     # One more typed key, meaning what it does in `map`.
     pub fn feed(self: @&NormalKeys, key: Key, map: Keymap) -> Step
@@ -147,6 +168,8 @@ impl NormalKeys
             return self.after_g(c, map)
         if self.window
             return self.after_ctrl_w(key)
+        if self.quote
+            return self.after_quote(c)
         if (c >= '1' and c <= '9') or (c == '0' and self.count > 0)
             let digit = (c - '0') as i64
             self.count = if self.count > (MAX_COUNT - digit) / 10 then MAX_COUNT else self.count * 10 + digit
@@ -177,6 +200,24 @@ impl NormalKeys
             'v' => self.action(Action.Reselect)
             'd' => if map == Keymap.Visual then self.cancel() else self.action(Action.Definition)
             _ => self.cancel()
+
+    # `"`: the register's name comes next; the count so far is kept as an
+    # operator's is. After an operator, a cancel.
+    fn quote_key(self: @&NormalKeys) -> Step
+        if self.op.is_some()
+            return self.cancel()
+        self.quote = true
+        self.op_count = times_counts(self.op_count, self.count)
+        self.count = 0
+        Step.Wait
+
+    # The key after `"`: the register it names, or a cancel.
+    fn after_quote(self: @&NormalKeys, c: u8) -> Step
+        self.quote = false
+        if not is_register_name(c)
+            return self.cancel()
+        self.reg = Some(c)
+        Step.Wait
 
     # The key after Ctrl-W: a letter, or the same letter with Ctrl.
     fn after_ctrl_w(self: @&NormalKeys, key: Key) -> Step
@@ -230,7 +271,7 @@ impl NormalKeys
             'y' => self.action(Action.OperateSelection(Operator.Yank))
             'o' | 'O' => self.action(Action.SwapEnds)
             # Vim's linewise D C Y and its text objects (i a) come later.
-            'D' | 'C' | 'Y' | 'i' | 'a' | 'u' | ':' | '/' | '?' | 'K' => self.cancel()
+            'D' | 'C' | 'Y' | 'i' | 'a' | 'u' | '/' | '?' | 'K' => self.cancel()
             _ => self.normal_char(c)
 
     fn normal_char(self: @&NormalKeys, c: u8) -> Step
@@ -269,6 +310,7 @@ impl NormalKeys
             '*' => self.motion(Motion.StarWord)
             '#' => self.motion(Motion.HashWord)
             ':' => self.action(Action.CommandLine)
+            '"' => self.quote_key()
             '/' => self.search(true)
             '?' => self.search(false)
             'K' => self.action(Action.Hover)
@@ -290,7 +332,7 @@ impl NormalKeys
                 self.cancel()
             None =>
                 self.op = Some(o)
-                self.op_count = self.count
+                self.op_count = times_counts(self.op_count, self.count)
                 self.count = 0
                 Step.Wait
 
@@ -308,8 +350,9 @@ impl NormalKeys
 
     fn run(self: @&NormalKeys, a: Action) -> Step
         let count = times_counts(self.op_count, self.count)
+        let reg = self.reg
         *self = normal_keys_new()
-        Step.Run(NormalCommand { action: a, count: count })
+        Step.Run(NormalCommand { action: a, count: count, reg: reg })
 
     fn cancel(self: @&NormalKeys) -> Step
         *self = normal_keys_new()

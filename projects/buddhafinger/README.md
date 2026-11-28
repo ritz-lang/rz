@@ -32,6 +32,28 @@ through it, `:cc [N]`, `:cfirst [N]` (`:crewind`) and `:clast [N]` to an
 entry, each showing `(k of n): text`; an entry follows edits to its
 buffer. `:copen` shows the list in the picker, `file|line col c| text`.
 
+## Substitution and registers
+
+`:[range]s/pattern/replacement/[flags] [count]` substitutes as Vim's does.
+The range is `%`, `.`, `$`, a line number, two of them split by `,`, or
+`'<,'>` (the last Visual selection's lines; `:` in Visual mode types it),
+each with `+N` / `-N` after. In the replacement `&` and `\0` are the
+match, `\1`..`\9` its groups, `\r` a line break, `\u` `\l` `\U` `\L`
+`\e` change case and `~` is the last replacement; an empty pattern is the
+last search's, and a bare `:s` repeats the last substitution. Flags: `g`
+every match on a line, `c` ask at each (y/n/a/q/l), `i` / `I` ignore or
+respect case, `e` no error when nothing matches. One undo step per
+command; the cursor ends on the last line substituted, and more than two
+substitutions say "N substitutions on M lines".
+
+`"x` before an operator, a put or a Visual command names its register:
+`"a`..`"z` (upper case appends), `"0` the last yank, `"1`..`"9` deletes of
+a line or more, `"-` small deletes, `"_` the black hole, and the read-only
+`"/` (last search), `":` (last command), `".` (last insert) and `"%` (the
+file name); with no name the unnamed register is used as before.
+`:reg[isters]` / `:di[splay] [names]` lists them, and Ctrl-R and a name
+types one in Insert mode or on the command line.
+
 ## Language server
 
 A `.ritz` file starts ritz-lsp as a child process, with `RITZ1` pointing at
@@ -64,7 +86,9 @@ the monorepo's `ritz1_selfhosted`, else the one on `$PATH`.
   tree sized equally as Vim's, `editor`, which applies typed keys to the
   buffer list and its windows, `picker`, the `:Files` / `:Buffers` / `:copen` overlay
   with its fuzzy matcher and ranking, `quickfix`, the `:vimgrep` list and
-  the way through it, and `paint`, which composes one frame
+  the way through it, `registers`, where yanks and deletes go and puts come
+  from, `substitute`, `:s`'s argument, replacement and the substitution
+  over a range, and `paint`, which composes one frame
   of every window, and the picker over them, for the terminal). It does no terminal or OS
   I/O, so it is tested without a terminal: files go through the
   `FileStore` seam in `files`, which the platform implements.

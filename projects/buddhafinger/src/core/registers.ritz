@@ -1,0 +1,218 @@
+# core/registers.ritz - Vim's registers: where yanks and deletes go, and puts come from.
+#
+# A register holds bytes and whether they are whole lines (each with its
+# terminator) or characters. The names, as `"x` types them before an
+# operator, a put or a Visual command (AGAST #4973):
+#
+#   ""          the unnamed register: what a put uses when no name is
+#               given; it holds what the last yank or delete stored
+#   "0          the last yank that named no register
+#   "1 .. "9    deletes and changes of a line or more (or with a search
+#               motion), "1 the newest: each such delete shifts them down
+#   "-          the last delete or change within one line, naming none
+#   "a .. "z    named; "A .. "Z append to them
+#   "_          the black hole: storing there stores nothing anywhere
+#   ". ":       the last inserted text and the last command line: the
+#               editor notes them (note()); no operator writes them
+#
+# Vim's rules (its op_yank and op_delete), as yank() and delete() apply
+# them: a delete that names a register still shifts a big delete into "1;
+# the unnamed register takes whatever was stored, the whole of a register
+# appended to. Appending lines to characters makes the register lines, and
+# characters to lines go in as a line of their own. "/ (the last search)
+# and "% (the file name) are the editor's own state; it reads them itself.
+# Core module: no terminal or OS I/O (see src/platform/).
+
+import ritzlib.gvec
+import ritzlib.option
+import ritzlib.span
+import ritzlib.strview { StrView }
+
+import core.history { release_all }
+
+# A register's contents.
+pub struct Register
+    text: Vec<u8>
+    lines: bool         # whole lines, each with its terminator
+
+pub fn register_of(text: [u8], lines: bool) -> Register
+    var bytes: Vec<u8> = vec_with_cap<u8>(text.len)
+    bytes.push_span(text)
+    Register { text: bytes, lines: lines }
+
+impl Register
+    pub fn is_empty(self: @Register) -> bool
+        self.text.len() == 0
+
+    pub fn view(self: @Register) -> [u8]
+        span_from_vec<u8>(@self.text)
+
+    fn duplicate(self: @Register) -> Register
+        Register { text: self.text.clone(), lines: self.lines }
+
+# The names :registers lists, in Vim's order.
+pub const REGISTER_ORDER: StrView = "\"0123456789abcdefghijklmnopqrstuvwxyz-.:%/"
+
+# The slots, in REGISTER_ORDER up to "%: the unnamed, "0..."9, "a..."z,
+# "-, ". and ":.
+const SLOT_UNNAMED: i64 = 0
+const SLOT_ZERO: i64 = 1
+const SLOT_ONE: i64 = 2
+const SLOT_NINE: i64 = 10
+const SLOT_A: i64 = 11
+const SLOT_MINUS: i64 = 37
+const SLOT_DOT: i64 = 38
+const SLOT_COLON: i64 = 39
+const SLOTS: i64 = 40
+
+fn is_lower(c: u8) -> bool
+    c >= 'a' and c <= 'z'
+
+fn is_upper(c: u8) -> bool
+    c >= 'A' and c <= 'Z'
+
+fn is_digit(c: u8) -> bool
+    c >= '0' and c <= '9'
+
+# True when `"c` names a register at all (Vim's valid_yank_reg for a put).
+pub fn is_register_name(c: u8) -> bool
+    is_lower(c) or is_upper(c) or is_digit(c) or c == '"' or c == '-' or c == '_' or c == '.' or c == ':' or c == '%' or c == '/'
+
+# True when an operator may store into `"c`: not the read-only ". ": "% "/.
+pub fn is_writable(c: u8) -> bool
+    is_register_name(c) and c != '.' and c != ':' and c != '%' and c != '/'
+
+# Where `"c` is kept; None for "_ "% "/ (not kept here) and non-names.
+fn slot_of(c: u8) -> Option<i64>
+    if c == '"'
+        return Some(SLOT_UNNAMED)
+    if is_digit(c)
+        return Some(SLOT_ZERO + (c - '0') as i64)
+    if is_lower(c)
+        return Some(SLOT_A + (c - 'a') as i64)
+    if is_upper(c)
+        return Some(SLOT_A + (c - 'A') as i64)
+    if c == '-'
+        return Some(SLOT_MINUS)
+    if c == '.'
+        return Some(SLOT_DOT)
+    if c == ':'
+        return Some(SLOT_COLON)
+    None
+
+# True when `text` holds a line break.
+fn has_break(text: [u8]) -> bool
+    for i in 0..text.len
+        if text[i] == '\n' or text[i] == '\r'
+            return true
+    false
+
+pub struct Registers
+    slots: Vec<Register>
+
+impl Drop for Registers
+    fn drop(self: @&Registers)
+        release_all<Register>(@&self.slots)
+
+pub fn registers_new() -> Registers
+    var slots: Vec<Register> = vec_with_cap<Register>(SLOTS)
+    for k in 0..SLOTS
+        slots.push(Register { text: vec_new<u8>(), lines: false })
+    Registers { slots: slots }
+
+impl Registers
+    # What `"c` holds; None for a name not kept here ("_ "% "/) or not a
+    # name at all. An empty register is Some, and empty.
+    pub fn read(self: @Registers, c: u8) -> Option<Register>
+        match slot_of(c)
+            Some(k) => Some(self.slots[k].duplicate())
+            None => None
+
+    # The unnamed register: what a put without a name uses.
+    pub fn unnamed(self: @Registers) -> @Register
+        @self.slots[SLOT_UNNAMED]
+
+    fn set(self: @&Registers, k: i64, text: [u8], lines: bool)
+        self.slots[k].text.clear()
+        self.slots[k].text.push_span(text)
+        self.slots[k].lines = lines
+
+    # Slot k gets `text`, or with `append` gets it added on (the module
+    # comment has how lines and characters mix).
+    fn store(self: @&Registers, k: i64, text: [u8], lines: bool, append: bool)
+        if not append or self.slots[k].is_empty()
+            self.set(k, text, lines)
+            return
+        let was_lines = self.slots[k].lines
+        if not was_lines and lines
+            self.slots[k].text.push('\n')
+        self.slots[k].text.push_span(text)
+        if was_lines and not lines
+            self.slots[k].text.push('\n')
+        self.slots[k].lines = was_lines or lines
+
+    # Store into the register `"c` names (named or numbered, appending for
+    # "A-"Z); the unnamed register takes its contents. False when `c`
+    # isn't writable, storing nothing.
+    fn store_named(self: @&Registers, c: u8, text: [u8], lines: bool) -> bool
+        if c == '"'
+            self.set(SLOT_UNNAMED, text, lines)
+            return true
+        let k: i64 = match slot_of(c)
+            Some(found) => found
+            None => return false
+        if not is_writable(c)
+            return false
+        self.store(k, text, lines, is_upper(c))
+        let whole = self.slots[k].duplicate()
+        self.set(SLOT_UNNAMED, whole.view(), whole.lines)
+        true
+
+    # A yank of `text` into `"name` (None: none named, so "0 too).
+    pub fn yank(self: @&Registers, name: Option<u8>, text: [u8], lines: bool)
+        match name
+            Some(c) =>
+                if c != '_'
+                    let stored = self.store_named(c, text, lines)
+            None =>
+                self.set(SLOT_ZERO, text, lines)
+                self.set(SLOT_UNNAMED, text, lines)
+
+    # A delete or change of `text` into `"name` (None: none named). A big
+    # delete (lines, a line break, or `reg_one`: a search motion's) shifts
+    # "1..."8 down and goes into "1; a small one naming no register goes
+    # into "-. "_ stores nothing.
+    pub fn delete(self: @&Registers, name: Option<u8>, text: [u8], lines: bool, reg_one: bool)
+        let black = match name
+            Some(c) => c == '_'
+            None => false
+        if black
+            return
+        match name
+            Some(c) =>
+                let stored = self.store_named(c, text, lines)
+            None => pass
+        let big = lines or has_break(text) or reg_one
+        if big
+            self.shift_deletes()
+            self.set(SLOT_ONE, text, lines)
+        if name.is_none() and not lines and not has_break(text)
+            self.set(SLOT_MINUS, text, lines)
+        if name.is_none()
+            self.set(SLOT_UNNAMED, text, lines)
+
+    # "8 into "9, ... "1 into "2.
+    fn shift_deletes(self: @&Registers)
+        var k = SLOT_NINE
+        while k > SLOT_ONE
+            let moved = self.slots[k - 1].duplicate()
+            self.set(k, moved.view(), moved.lines)
+            k -= 1
+
+    # The editor's note of the last inserted text (".) or command line
+    # (":), characters both.
+    pub fn note(self: @&Registers, c: u8, text: [u8])
+        if c == '.'
+            self.set(SLOT_DOT, text, false)
+        else if c == ':'
+            self.set(SLOT_COLON, text, false)

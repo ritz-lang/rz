@@ -4,6 +4,13 @@
 #         Ok(re) => re.find_from(text, 0)             # text: [u8] -> Option<RegexMatch>
 #         Err(e) => report(e.message())               # Vim's E-message
 #
+# captures_from(text, from) is find_from's match with what each of the
+# first REGEX_MAX_GROUPS groups matched (Vim's \1 .. \9), counted by their
+# opening paren: a repeated group holds its last pass, and a group that
+# took no part in the match has none. regex_compile_with(pattern, syntax,
+# RegexCase.Ignore) matches ASCII letters in either case (Vim's
+# 'ignorecase'; `:s///i`), in literals and [...] classes.
+#
 # The engine is a Pike VM (Thompson's construction, run breadth-first): a
 # match over n bytes with a program of m instructions costs O(n * m) time
 # and O(m) memory, whatever the pattern. There is no backtracking, so
@@ -50,8 +57,9 @@
 #   - inside [...], a backslash escape works (POSIX takes it literally).
 #
 # Not supported: counted repeats \{n,m}, lazy repeats, \v \V \m \M, \c \C,
-# `~`, back-references and reporting what a group matched: a group only
-# groups. A `\{` is a literal `{`.
+# `~`, back-references, groups past the ninth reporting what they matched
+# (they only group), and folding the case of non-ASCII letters or of the
+# \l \u classes. A `\{` is a literal `{`.
 
 import ritzlib.gvec
 import ritzlib.option
@@ -64,6 +72,9 @@ import ritzlib.utf8 { Utf8Unit, utf8_unit_at }
 # once per group.
 pub const REGEX_MAX_DEPTH: i64 = 200
 
+# The most groups captures_from reports: Vim's \1 .. \9.
+pub const REGEX_MAX_GROUPS: i64 = 9
+
 # =============================================================================
 # Types
 # =============================================================================
@@ -72,10 +83,36 @@ pub enum RegexSyntax
     Vim             # Vim's 'magic': \( \) \| \+ \? \= are operators
     Extended        # POSIX ERE: ( ) | + ? are operators
 
+# Whether letters match in their own case only, or in either (ASCII).
+pub enum RegexCase
+    Respect
+    Ignore
+
 # Where a match is in the text: bytes start..end.
 pub struct RegexMatch
     start: i64
     end: i64
+
+# A match and what its groups matched: slots 2k and 2k + 1 are group k's
+# start and end, group 0 the whole match; -1 where a group took no part.
+pub struct RegexCaptures
+    slots: Vec<i64>
+
+impl RegexCaptures
+    # The whole match.
+    pub fn whole(self: @RegexCaptures) -> RegexMatch
+        RegexMatch { start: self.slots[0], end: self.slots[1] }
+
+    # What group k (1 ..= REGEX_MAX_GROUPS; 0 the whole match) matched;
+    # None when it took no part, or the pattern has no such group.
+    pub fn group(self: @RegexCaptures, k: i64) -> Option<RegexMatch>
+        if k < 0 or 2 * k + 1 >= self.slots.len()
+            return None
+        let start = self.slots[2 * k]
+        let end = self.slots[2 * k + 1]
+        if start < 0 or end < 0
+            return None
+        Some(RegexMatch { start: start, end: end })
 
 pub enum RegexErrorKind
     UnmatchedOpen       # a group with no closing paren
@@ -125,6 +162,7 @@ enum RegexInst
     Assert(RegexLook)
     Jmp(i64)
     Split(i64, i64)     # both; the first is preferred
+    Save(i64)           # note the offset in capture slot k (a group's start or end)
     Found
 
 # Code points lo..=hi.
@@ -149,6 +187,7 @@ pub struct Regex
     ranges: Vec<RegexRange>
     lead: Option<u8>    # an ASCII byte every match starts with
     anchored: bool      # every match starts at offset 0
+    groups: i64         # the groups captures_from reports (at most REGEX_MAX_GROUPS)
 
 # =============================================================================
 # Named sets of code points
@@ -257,26 +296,50 @@ struct RegexCompiler
     pos: i64
     syntax: RegexSyntax
     depth: i64
+    groups: i64         # the groups opened so far
+    fold: bool          # RegexCase.Ignore: ASCII letters in either case
     prog: Vec<RegexInst>
     classes: Vec<RegexClass>
     ranges: Vec<RegexRange>
 
-# Compile `pattern`. Every syntax error is reported with Vim's message and
-# the byte offset it was found at.
+# Compile `pattern`, letters in their own case. Every syntax error is
+# reported with Vim's message and the byte offset it was found at.
 pub fn regex_compile(pattern: StrView, syntax: RegexSyntax) -> Result<Regex, RegexError>
-    var c = RegexCompiler { src: span_from_strview(pattern), pos: 0, syntax: syntax, depth: 0, prog: vec_new<RegexInst>(), classes: vec_new<RegexClass>(), ranges: vec_new<RegexRange>() }
+    regex_compile_with(pattern, syntax, RegexCase.Respect)
+
+# Compile `pattern`, its letters matching as `case` says.
+pub fn regex_compile_with(pattern: StrView, syntax: RegexSyntax, case: RegexCase) -> Result<Regex, RegexError>
+    var c = RegexCompiler { src: span_from_strview(pattern), pos: 0, syntax: syntax, depth: 0, groups: 0, fold: case == RegexCase.Ignore, prog: vec_new<RegexInst>(), classes: vec_new<RegexClass>(), ranges: vec_new<RegexRange>() }
     c.alternation()?
     if c.pos < c.src.len
         # alternation() stops early only at a closing paren.
         return Err(c.error(RegexErrorKind.UnmatchedClose))
     c.prog.push(RegexInst.Found)
-    let lead: Option<u8> = match c.prog.get(0)
+    # A group's Save in front takes no text: look past it.
+    var first: i64 = 0
+    while regex_is_save(c.prog.get(first))
+        first += 1
+    let lead: Option<u8> = match c.prog.get(first)
         RegexInst.Char(cp) => if cp < 0x80 then Some(cp as u8) else None
         _ => None
-    let anchored = match c.prog.get(0)
+    let anchored = match c.prog.get(first)
         RegexInst.Assert(look) => look == RegexLook.TextStart
         _ => false
-    Ok(Regex { prog: c.prog, classes: c.classes, ranges: c.ranges, lead: lead, anchored: anchored })
+    let groups = if c.groups > REGEX_MAX_GROUPS then REGEX_MAX_GROUPS else c.groups
+    Ok(Regex { prog: c.prog, classes: c.classes, ranges: c.ranges, lead: lead, anchored: anchored, groups: groups })
+
+fn regex_is_save(inst: RegexInst) -> bool
+    match inst
+        RegexInst.Save(_) => true
+        _ => false
+
+# The other case of ASCII letter `cp`, or None for any other code point.
+fn regex_other_case(cp: u32) -> Option<u32>
+    if cp >= 0x41 and cp <= 0x5A
+        return Some(cp + 32)
+    if cp >= 0x61 and cp <= 0x7A
+        return Some(cp - 32)
+    None
 
 impl RegexCompiler
     fn error(self: @RegexCompiler, kind: RegexErrorKind) -> RegexError
@@ -438,6 +501,13 @@ impl RegexCompiler
                     if self.depth >= REGEX_MAX_DEPTH
                         return Err(self.error(RegexErrorKind.TooDeep))
                     atom = self.prog.len()
+                    # Groups count by their opening paren; the first
+                    # REGEX_MAX_GROUPS note where they start and end, inside
+                    # the atom, so a repeat of the group repeats the notes.
+                    self.groups += 1
+                    let g = self.groups
+                    if g <= REGEX_MAX_GROUPS
+                        self.prog.push(RegexInst.Save(2 * g))
                     self.depth += 1
                     self.alternation()?
                     self.depth -= 1
@@ -445,6 +515,8 @@ impl RegexCompiler
                         self.pos = open_at
                         return Err(self.error(RegexErrorKind.UnmatchedOpen))
                     self.pos += self.peek().len
+                    if g <= REGEX_MAX_GROUPS
+                        self.prog.push(RegexInst.Save(2 * g + 1))
                 RegexTok.Dot =>
                     self.pos += 1
                     atom = self.prog.len()
@@ -460,7 +532,7 @@ impl RegexCompiler
                 RegexTok.Lit =>
                     self.pos += t.len
                     atom = self.prog.len()
-                    self.prog.push(RegexInst.Char(t.cp))
+                    self.literal(t.cp)
 
     # The repeat `t` over the atom whose code starts at `atom`; a second
     # repeat straight after it is an error, as in Vim.
@@ -484,12 +556,41 @@ impl RegexCompiler
             RegexTok.Quest => Err(self.error(RegexErrorKind.NestedQuest))
             _ => Ok(self.prog.len())
 
+    # A literal code point; folding case, an ASCII letter is a class of
+    # it and its other case.
+    fn literal(self: @&RegexCompiler, cp: u32)
+        let other: Option<u32> = if self.fold then regex_other_case(cp) else None
+        match other
+            Some(o) =>
+                let first = self.ranges.len()
+                self.add_range(cp, cp)
+                self.add_range(o, o)
+                let k = self.close_class(first, false)
+                self.prog.push(RegexInst.Class(k))
+            None => self.prog.push(RegexInst.Char(cp))
+
     # ------------------------------------------------------------------
     # Classes
     # ------------------------------------------------------------------
 
     fn add_range(self: @&RegexCompiler, lo: u32, hi: u32)
         self.ranges.push(RegexRange { lo: lo, hi: hi })
+
+    # Folding case: each range from `first` on takes the other case of
+    # the ASCII letters in it too.
+    fn fold_ranges(self: @&RegexCompiler, first: i64)
+        let end = self.ranges.len()
+        for r in first..end
+            let range = self.ranges.get(r)
+            # Upper case A..Z is 0x41..0x5A; lower case is 32 above.
+            let ulo: u32 = if range.lo > 0x41 then range.lo else 0x41
+            let uhi: u32 = if range.hi < 0x5A then range.hi else 0x5A
+            if ulo <= uhi
+                self.add_range(ulo + 32, uhi + 32)
+            let llo: u32 = if range.lo > 0x61 then range.lo else 0x61
+            let lhi: u32 = if range.hi < 0x7A then range.hi else 0x7A
+            if llo <= lhi
+                self.add_range(llo - 32, lhi - 32)
 
     # A class of ranges[first..] to the end, as class index.
     fn close_class(self: @&RegexCompiler, first: i64, negated: bool) -> i64
@@ -589,6 +690,8 @@ impl RegexCompiler
             self.prog.push(RegexInst.Char('[' as u32))
             return Ok(self.prog.len())
         self.pos = at + 1
+        if self.fold
+            self.fold_ranges(first)
         let k = self.close_class(first, negated)
         self.prog.push(RegexInst.Class(k))
         Ok(self.prog.len())
@@ -597,23 +700,30 @@ impl RegexCompiler
 # The VM
 # =============================================================================
 
-# Two thread lists, `side` 0 and 1, each up to n threads: thread i of a side
-# is at pc[side * n + i], started at start[side * n + i]. mark[side * n + pc]
-# is the step that last added pc to that side, so each pc is on a list
-# once per step: the first thread to reach it, the one with priority, keeps
-# it. `stack` follows a thread's jumps and splits: each pc is visited once
-# per step and pushes at most two, so 2n + 1 slots hold it.
+# Two thread lists, `side` 0 and 1, each up to n threads, each thread with
+# `w` capture slots: thread i of a side is at pc[side * n + i], its slots
+# caps[(side * n + i) * w ..][..w]. Slot 0 is where the thread started; a
+# search that reports groups (w > 1) has RegexCaptures' slots. mark[side *
+# n + pc] is the step that last added pc to that side, so each pc is on a
+# list once per step: the first thread to reach it, the one with priority,
+# keeps it. `work` holds the slots of the thread being followed, and
+# `stack` its jumps, splits and the slots to put back after a Save's branch
+# (a negative entry -1 - k, the old value in `undo`): each pc is visited
+# once per step and pushes at most two, so 2n + 1 entries hold it.
 struct RegexVm
     n: i64
+    w: i64
     pc: Vec<i64>
-    start: Vec<i64>
+    caps: Vec<i64>
     mark: Vec<i64>
     count0: i64
     count1: i64
+    work: Vec<i64>
     stack: Vec<i64>
+    undo: Vec<i64>
 
-fn regex_vm_new(n: i64) -> RegexVm
-    RegexVm { n: n, pc: vec_zeroed<i64>(2 * n), start: vec_zeroed<i64>(2 * n), mark: vec_zeroed<i64>(2 * n), count0: 0, count1: 0, stack: vec_zeroed<i64>(2 * n + 1) }
+fn regex_vm_new(n: i64, w: i64) -> RegexVm
+    RegexVm { n: n, w: w, pc: vec_zeroed<i64>(2 * n), caps: vec_zeroed<i64>(2 * n * w), mark: vec_zeroed<i64>(2 * n), count0: 0, count1: 0, work: vec_zeroed<i64>(w), stack: vec_zeroed<i64>(2 * n + 1), undo: vec_zeroed<i64>(2 * n + 1) }
 
 impl RegexVm
     fn count(self: @RegexVm, side: i64) -> i64
@@ -625,10 +735,13 @@ impl RegexVm
         else
             self.count1 = 0
 
-    fn push(self: @&RegexVm, side: i64, pc: i64, start: i64)
+    # A thread at pc with the slots in `work`.
+    fn push(self: @&RegexVm, side: i64, pc: i64)
         let i = side * self.n + self.count(side)
         self.pc[i] = pc
-        self.start[i] = start
+        let base = i * self.w
+        for k in 0..self.w
+            self.caps[base + k] = self.work[k]
         if side == 0
             self.count0 += 1
         else
@@ -638,7 +751,28 @@ impl RegexVm
         self.pc[side * self.n + i]
 
     fn start_of(self: @RegexVm, side: i64, i: i64) -> i64
-        self.start[side * self.n + i]
+        self.caps[(side * self.n + i) * self.w]
+
+    # `work` set for a new thread starting at `start`: no group yet.
+    fn fresh(self: @&RegexVm, start: i64)
+        self.work[0] = start
+        for k in 1..self.w
+            self.work[k] = -1
+
+    # `work` set to thread i's slots, to follow it on.
+    fn load(self: @&RegexVm, side: i64, i: i64)
+        let base = (side * self.n + i) * self.w
+        for k in 0..self.w
+            self.work[k] = self.caps[base + k]
+
+    # Thread i's slots as a match ending at `end`.
+    fn captures(self: @RegexVm, side: i64, i: i64, end: i64) -> RegexCaptures
+        let base = (side * self.n + i) * self.w
+        var slots: Vec<i64> = vec_zeroed<i64>(self.w)
+        for k in 0..self.w
+            slots[k] = self.caps[base + k]
+        slots[1] = end
+        RegexCaptures { slots: slots }
 
 impl Regex
     # True when `look` holds at offset i of `text`.
@@ -663,16 +797,21 @@ impl Regex
                 return not c.negated
         c.negated
 
-    # Add a thread at `pc0`, started at `start`, to `side` at offset i,
-    # following its jumps, splits and true assertions (in priority order)
-    # to the instructions that consume a code point or match. `step` marks
-    # the pcs already on the list this step.
-    fn add_thread(self: @Regex, vm: @&RegexVm, side: i64, step: i64, pc0: i64, start: i64, text: [u8], i: i64)
+    # Add a thread at `pc0` with the slots in vm.work to `side` at offset
+    # i, following its jumps, splits, saves and true assertions (in priority
+    # order) to the instructions that consume a code point or match. `step`
+    # marks the pcs already on the list this step. A Save the slots have
+    # room for notes i, and puts the old value back once every thread
+    # through it is added.
+    fn add_thread(self: @Regex, vm: @&RegexVm, side: i64, step: i64, pc0: i64, text: [u8], i: i64)
         vm.stack[0] = pc0
         var top: i64 = 1
         while top > 0
             top -= 1
             let pc = vm.stack[top]
+            if pc < 0
+                vm.work[-1 - pc] = vm.undo[top]
+                continue
             let m = side * vm.n + pc
             if vm.mark[m] == step
                 continue
@@ -689,11 +828,19 @@ impl Regex
                     if self.holds(look, text, i)
                         vm.stack[top] = pc + 1
                         top += 1
+                RegexInst.Save(k) =>
+                    if k < vm.w
+                        vm.stack[top] = -1 - k
+                        vm.undo[top] = vm.work[k]
+                        top += 1
+                        vm.work[k] = i
+                    vm.stack[top] = pc + 1
+                    top += 1
                 # The instructions that consume a unit or match: the thread
                 # waits there for the next unit.
-                RegexInst.Char(c) => vm.push(side, pc, start)
-                RegexInst.Class(k) => vm.push(side, pc, start)
-                RegexInst.Any | RegexInst.Found => vm.push(side, pc, start)
+                RegexInst.Char(c) => vm.push(side, pc)
+                RegexInst.Class(k) => vm.push(side, pc)
+                RegexInst.Any | RegexInst.Found => vm.push(side, pc)
 
     fn is_found(self: @Regex, pc: i64) -> bool
         match self.prog[pc]
@@ -731,6 +878,23 @@ impl Regex
     # Threads are kept in priority order and a match cuts off every thread
     # after it, so the match found is the one Vim's backtracker finds.
     pub fn find_from(self: @Regex, text: [u8], from: i64) -> Option<RegexMatch>
+        match self.run_forward(text, from, 1)
+            Some(caps) => Some(caps.whole())
+            None => None
+
+    # find_from's match with what each group matched.
+    pub fn captures_from(self: @Regex, text: [u8], from: i64) -> Option<RegexCaptures>
+        self.run_forward(text, from, 2 * (self.groups + 1))
+
+    # The groups captures_from reports: the pattern's, at most
+    # REGEX_MAX_GROUPS.
+    pub fn groups(self: @Regex) -> i64
+        self.groups
+
+    # find_from with `w` capture slots per thread: 1 tracks only the start
+    # (the end is the offset the match is found at), 2 * (groups + 1)
+    # every group.
+    fn run_forward(self: @Regex, text: [u8], from: i64, w: i64) -> Option<RegexCaptures>
         var i = if from < 0 then 0 else from
         if i > text.len or (self.anchored and i > 0)
             return None
@@ -742,8 +906,8 @@ impl Regex
         if self.next_start(text, i) > text.len
             # The byte every match starts with isn't there: no VM to run.
             return None
-        var vm = regex_vm_new(self.prog.len())
-        var found: Option<RegexMatch> = None
+        var vm = regex_vm_new(self.prog.len(), if w < 2 then 2 else w)
+        var found: Option<RegexCaptures> = None
         var cur: i64 = 0
         var step: i64 = 1
         loop
@@ -756,7 +920,8 @@ impl Regex
                 step += 1
             if found.is_none() and not (self.anchored and i > 0) and self.can_start(text, i)
                 # A new thread starting here, after every older one.
-                self.add_thread(@&vm, cur, step, 0, i, text, i)
+                vm.fresh(i)
+                self.add_thread(@&vm, cur, step, 0, text, i)
             if found.is_some() and vm.count(cur) == 0
                 break
             let nxt = 1 - cur
@@ -766,10 +931,11 @@ impl Regex
             for t in 0..vm.count(cur)
                 let pc = vm.pc_of(cur, t)
                 if self.is_found(pc)
-                    found = Some(RegexMatch { start: vm.start_of(cur, t), end: i })
+                    found = Some(vm.captures(cur, t, i))
                     break
                 if u.len > 0 and self.takes(pc, u)
-                    self.add_thread(@&vm, nxt, step, pc + 1, vm.start_of(cur, t), text, i + u.len)
+                    vm.load(cur, t)
+                    self.add_thread(@&vm, nxt, step, pc + 1, text, i + u.len)
             if u.len == 0
                 break
             cur = nxt
@@ -784,12 +950,13 @@ impl Regex
     pub fn find_before(self: @Regex, text: [u8], before: i64) -> Option<RegexMatch>
         if before <= 0 or self.next_start(text, 0) >= before
             return None
-        var vm = regex_vm_new(self.prog.len())
+        var vm = regex_vm_new(self.prog.len(), 1)
         var best: i64 = -1
         var cur: i64 = 0
         var step: i64 = 1
         var i: i64 = 0
-        self.add_thread(@&vm, cur, step, 0, 0, text, 0)
+        vm.fresh(0)
+        self.add_thread(@&vm, cur, step, 0, text, 0)
         loop
             if vm.count(cur) == 0
                 # No thread alive: skip to where a match can start.
@@ -805,7 +972,8 @@ impl Regex
                 if i >= before
                     break
                 step += 1
-                self.add_thread(@&vm, cur, step, 0, i, text, i)
+                vm.fresh(i)
+                self.add_thread(@&vm, cur, step, 0, text, i)
                 continue
             # With no new starts to come, a list's first thread has its
             # latest start: past the best already found, or nothing more
@@ -817,7 +985,8 @@ impl Regex
             step += 1
             let u: Utf8Unit = if i < text.len then utf8_unit_at(text, i) else Utf8Unit { cp: 0, len: 0 }
             if u.len > 0 and i + u.len < before and not self.anchored and self.can_start(text, i + u.len)
-                self.add_thread(@&vm, nxt, step, 0, i + u.len, text, i + u.len)
+                vm.fresh(i + u.len)
+                self.add_thread(@&vm, nxt, step, 0, text, i + u.len)
             for t in 0..vm.count(cur)
                 let pc = vm.pc_of(cur, t)
                 if self.is_found(pc)
@@ -826,7 +995,8 @@ impl Regex
                         best = vm.start_of(cur, t)
                     break
                 if u.len > 0 and self.takes(pc, u)
-                    self.add_thread(@&vm, nxt, step, pc + 1, vm.start_of(cur, t), text, i + u.len)
+                    vm.load(cur, t)
+                    self.add_thread(@&vm, nxt, step, pc + 1, text, i + u.len)
             if u.len == 0
                 break
             cur = nxt

@@ -1,6 +1,7 @@
 # test/test_editor.ritz - modes and the first-release command list (AGAST #4818),
 # then counts and operators (#4909), Visual mode (#4910), buffers and
-# windows (#4912) and the pickers (#4913).
+# windows (#4912), the pickers (#4913), and substitution and the named
+# registers (#4973).
 #
 # Each command in docs/BUDDHAFINGER_PROPOSAL.md's "First usable release"
 # table, driven by key sequences, asserting the buffer, the cursor and the
@@ -177,7 +178,8 @@ fn at(ed: @Editor, line: i64, col: i64) -> bool
 
 # The unnamed register holds `want`, whole lines when `lines`.
 fn reg_is(ed: @Editor, want: StrView, lines: bool) -> bool
-    span_from_vec<u8>(@ed.reg).as_strview().eq(want) and ed.reg_lines == lines
+    let r = ed.registers().unnamed()
+    r.view().as_strview().eq(want) and r.lines == lines
 
 fn says(ed: @Editor, want: StrView) -> bool
     ed.message.as_view().eq(want)
@@ -494,7 +496,7 @@ fn test_x_then_p_and_P_put_chars() -> i32
 fn test_yank_keeps_the_buffer_clean() -> i32
     let ed = run("a\nb", "yy")
     assert not ed.buf().is_dirty()
-    assert ed.reg_lines
+    assert ed.registers().unnamed().lines
     0
 
 # ============================================================================
@@ -1955,4 +1957,336 @@ fn test_copen_on_an_empty_list_shows_none() -> i32
     assert ed.mode == Mode.Picker and ed.picker().hit_count() == 0
     feed(@&ed, @&d, "<cr>")
     assert ed.mode == Mode.Normal and ed.path().eq("f.txt")
+    0
+
+# ============================================================================
+# Substitution (AGAST #4973)
+# ============================================================================
+
+[[test]]
+fn test_s_on_the_cursor_line() -> i32
+    let ed = run("aaa\naa", ":s/a/b/<cr>")
+    assert holds(@ed, "baa\naa") and at(@ed, 0, 0) and ed.mode == Mode.Normal
+    assert says(@ed, "")                            # two or fewer: no report
+    assert ed.pattern.as_view().eq("a")             # the last search's now
+    0
+
+[[test]]
+fn test_s_whole_file_every_match_reports() -> i32
+    let ed = run("aaa\naa\nc", ":%s/a/b/g<cr>")
+    assert holds(@ed, "bbb\nbb\nc")
+    assert says(@ed, "5 substitutions on 2 lines")
+    assert at(@ed, 1, 0)                            # the last line substituted
+    let one = run("aaa\nc", ":%s/a/b/g<cr>")
+    assert says(@one, "3 substitutions on 1 line")
+    # The cursor on the last line's first non-blank.
+    assert at(@run("  a\n  a", ":%s/a/b/<cr>"), 1, 2)
+    0
+
+[[test]]
+fn test_s_ranges() -> i32
+    assert holds(@run("x\nx\nx\nx", ":2,3s/x/y/<cr>"), "x\ny\ny\nx")
+    assert holds(@run("x\nx\nx\nx", "jj:.,$s/x/y/<cr>"), "x\nx\ny\ny")
+    assert holds(@run("x\nx\nx\nx", ":$s/x/y/<cr>"), "x\nx\nx\ny")
+    assert holds(@run("x\nx\nx\nx", ":2s/x/y/<cr>"), "x\ny\nx\nx")
+    assert holds(@run("x\nx\nx\nx", ":3,1s/x/y/<cr>"), "y\ny\ny\nx")      # backwards: swapped
+    assert holds(@run("x\nx\nx\nx", "j:.+1,$-0s/x/y/<cr>"), "x\nx\ny\ny")
+    assert holds(@run("x\nx", ":0s/x/y/<cr>"), "y\nx")                    # line 0 is line 1
+    assert holds(@run("x\nx\nx\n", ":%s/x/y/<cr>"), "y\ny\ny\n")          # not the line after the final newline
+    let bad = run("x\nx", ":5s/x/y/<cr>")
+    assert says(@bad, "E16: Invalid range") and holds(@bad, "x\nx")
+    assert says(@run("x\nx", ":1,3s/x/y/<cr>"), "E16: Invalid range")
+    0
+
+[[test]]
+fn test_s_on_the_visual_selection() -> i32
+    var ed = open("x\nx\nx\nx")
+    var d = disk_new()
+    feed(@&ed, @&d, "jVj:")
+    assert ed.mode == Mode.CommandLine and ed.command_line().eq(":'<,'>")
+    feed(@&ed, @&d, "s/x/y/<cr>")
+    assert holds(@ed, "x\ny\ny\nx")
+    # '< and '> stay the last selection's, whichever end the cursor is on.
+    feed(@&ed, @&d, "Gvkk<esc>:'<lt>,'>s/[xy]/z/<cr>")
+    assert holds(@ed, "x\nz\nz\nz")
+    feed(@&ed, @&d, ":'<lt>s/z/w/<cr>")
+    assert holds(@ed, "x\nw\nz\nz")
+    assert says(@run("x", ":'<lt>,'>s/x/y/<cr>"), "E20: Mark not set")
+    assert says(@run("x", "v<esc>:'as/x/y/<cr>"), "E20: Mark not set")
+    0
+
+[[test]]
+fn test_s_is_one_undo_step() -> i32
+    let ed = run("aaa\naa\nc", ":%s/a/b/g<cr>u")
+    assert holds(@ed, "aaa\naa\nc")
+    let split = run("a,b,c\nd", ":s/,/\\r/g<cr>u")
+    assert holds(@split, "a,b,c\nd")
+    let redone = run("a,b,c\nd", ":s/,/\\r/g<cr>u<C-r>")
+    assert holds(@redone, "a\nb\nc\nd")
+    0
+
+[[test]]
+fn test_s_not_found_and_errors() -> i32
+    let ed = run("abc", "l:s/z/y/<cr>")
+    assert says(@ed, "E486: Pattern not found: z") and holds(@ed, "abc") and at(@ed, 0, 1)
+    assert says(@run("abc", ":s/z/y/e<cr>"), "")
+    assert says(@run("abc", ":s//y/<cr>"), "E35: No previous regular expression")
+    assert says(@run("abc", ":s<cr>"), "E35: No previous regular expression")
+    assert says(@run("abc", ":s/\\(/y/<cr>"), "E54: Unmatched \\(")
+    assert says(@run("abc", ":s/a/b/z<cr>"), "E488: Trailing characters: z")
+    assert says(@run("abc", ":sxaxbx<cr>"), "E492: Not an editor command: sxaxbx")
+    assert says(@run("abc", ":s1a1b1<cr>"), "E146: Regular expressions can't be delimited by letters")
+    0
+
+[[test]]
+fn test_s_replacement_specials() -> i32
+    assert holds(@run("hello world", ":s/\\(\\w\\+\\) \\(\\w\\+\\)/\\2 \\1/<cr>"), "world hello")
+    assert holds(@run("abc", ":s/b/[&]/<cr>"), "a[b]c")
+    assert holds(@run("hello", ":s/\\w\\+/\\u&/<cr>"), "Hello")
+    let split = run("a,b,c", ":s/,/\\r/g<cr>")
+    assert holds(@split, "a\nb\nc") and at(@split, 2, 0)
+    assert holds(@run("a,b\r\nc", ":s/,/\\r/<cr>"), "a\r\nb\r\nc")      # the file's own break
+    0
+
+[[test]]
+fn test_s_flags_count_and_last_pattern() -> i32
+    assert holds(@run("foo", ":s/FOO/x/i<cr>"), "x")
+    assert holds(@run("foo", ":s/FOO/x/iIe<cr>"), "foo")
+    assert holds(@run("x\nx\nx", ":s/x/y/ 2<cr>"), "y\ny\nx")
+    assert holds(@run("x\nx\nx", ":2s/x/y/ 5<cr>"), "x\ny\ny")             # cut at the last line
+    # An empty pattern is the last search's; / and :s share it.
+    assert holds(@run("abc", "/b<cr>:s//X/<cr>"), "aXc")
+    let n = run("ab\nab", ":s/b/B/<cr>n")
+    assert at(@n, 1, 1)
+    0
+
+[[test]]
+fn test_s_repeat_and_tilde() -> i32
+    assert holds(@run("a\na", ":s/a/b/<cr>j:s<cr>"), "b\nb")
+    assert holds(@run("a\na", ":s/a/b/<cr>j:s/a/~~/<cr>"), "b\nbb")
+    assert holds(@run("a\na\na", ":s/a/b/<cr>j:s/a/x~/<cr>j:s/a/~/<cr>"), "b\nxb\nxb")
+    0
+
+[[test]]
+fn test_s_confirm_each() -> i32
+    var ed = open("a a a\nz")
+    var d = disk_new()
+    feed(@&ed, @&d, ":s/a/b/gc<cr>")
+    assert ed.mode == Mode.Confirm and says(@ed, "replace with b (y/n/a/q/l)?")
+    assert at(@ed, 0, 0)
+    match ed.selection()
+        Some(sel) =>
+            assert sel.from_line == 0 and sel.from_byte == 0 and sel.to_line == 0 and sel.to_byte == 0 and not sel.lines
+        None => return 1
+    feed(@&ed, @&d, "y")
+    assert holds(@ed, "b a a\nz") and at(@ed, 0, 2) and ed.mode == Mode.Confirm
+    feed(@&ed, @&d, "x")                            # not an answer: asks again
+    assert ed.mode == Mode.Confirm and says(@ed, "replace with b (y/n/a/q/l)?") and at(@ed, 0, 2)
+    feed(@&ed, @&d, "n")
+    assert at(@ed, 0, 4)
+    feed(@&ed, @&d, "y")
+    assert holds(@ed, "b a b\nz") and ed.mode == Mode.Normal and at(@ed, 0, 0)
+    assert ed.selection().is_none()
+    feed(@&ed, @&d, "u")
+    assert holds(@ed, "a a a\nz")                   # one undo step
+    0
+
+[[test]]
+fn test_s_confirm_all_last_and_quit() -> i32
+    assert holds(@run("a a a", ":s/a/b/gc<cr>ya"), "b b b")
+    assert holds(@run("a a a", ":s/a/b/gc<cr>yq"), "b a a")
+    assert holds(@run("a a a", ":s/a/b/gc<cr>y<esc>"), "b a a")
+    assert holds(@run("a a a", ":s/a/b/gc<cr>y<C-c>"), "b a a")
+    let last = run("a a a", ":s/a/b/gc<cr>nl")
+    assert holds(@last, "a b a") and last.mode == Mode.Normal
+    # Every match declined: the cursor back, and no E486.
+    let none = run("a a", "l:s/a/b/gc<cr>nn")
+    assert holds(@none, "a a") and at(@none, 0, 1) and says(@none, "") and none.mode == Mode.Normal
+    assert says(@run("a a", ":s/z/b/gc<cr>"), "E486: Pattern not found: z")
+    0
+
+[[test]]
+fn test_s_confirm_across_lines() -> i32
+    var ed = open("a,b\nc,d")
+    var d = disk_new()
+    feed(@&ed, @&d, ":%s/,/\\r/gc<cr>y")
+    assert holds(@ed, "a\nb\nc,d") and at(@ed, 2, 1) and ed.mode == Mode.Confirm
+    feed(@&ed, @&d, "y")
+    assert holds(@ed, "a\nb\nc\nd") and at(@ed, 3, 0)
+    0
+
+# ============================================================================
+# Registers (AGAST #4973)
+# ============================================================================
+
+# Register `"c` holds `want`, whole lines when `lines`.
+fn reg_named(ed: @Editor, c: u8, want: StrView, lines: bool) -> bool
+    match ed.register_named(c)
+        Some(r) => r.view().as_strview().eq(want) and r.lines == lines
+        None => false
+
+[[test]]
+fn test_named_yank_and_put() -> i32
+    let ed = run("one\ntwo", "\"ayyj\"ap")
+    assert holds(@ed, "one\ntwo\none")
+    assert reg_named(@ed, 'a', "one\n", true) and reg_is(@ed, "one\n", true)
+    assert reg_named(@ed, '0', "", false)            # a name keeps "0 out of it
+    # Put from a register other than the unnamed.
+    let other = run("one\ntwo", "\"ayyjyy\"aP")
+    assert holds(@other, "one\none\ntwo")
+    0
+
+[[test]]
+fn test_upper_case_appends_through_operators() -> i32
+    let ed = run("one\ntwo\nx y", "\"ayyj\"Ayyj\"Ayw")
+    assert reg_named(@ed, 'a', "one\ntwo\nx \n", true)
+    let chars = run("ab cd", "\"ayww\"Ade")
+    assert reg_named(@chars, 'a', "ab cd", false) and holds(@chars, "ab ")
+    0
+
+[[test]]
+fn test_yank_zero_and_delete_numbered() -> i32
+    let ed = run("a\nb\nc", "yyjdd\"0p")
+    assert holds(@ed, "a\nc\na")
+    assert reg_named(@ed, '0', "a\n", true) and reg_named(@ed, '1', "b\n", true)
+    let shift = run("1\n2\n3\n", "dddd\"2p")
+    assert holds(@shift, "3\n1\n")
+    assert reg_named(@shift, '1', "2\n", true) and reg_named(@shift, '2', "1\n", true)
+    0
+
+[[test]]
+fn test_small_deletes_and_the_black_hole() -> i32
+    let small = run("ab cd", "dw\"-P")
+    assert holds(@small, "ab cd") and reg_named(@small, '-', "ab ", false) and reg_named(@small, '1', "", false)
+    assert reg_named(@run("abc", "x"), '-', "a", false)
+    assert reg_named(@run("abc", "\"ax"), 'a', "a", false)
+    let hole = run("a\nb", "yy\"_ddp")
+    assert holds(@hole, "b\na") and reg_is(@hole, "a\n", true) and reg_named(@hole, '1', "", false)
+    0
+
+[[test]]
+fn test_registers_through_every_operator() -> i32
+    assert reg_named(@run("abc", "\"aD"), 'a', "abc", false)
+    assert reg_named(@run("abc", "\"bY"), 'b', "abc\n", true)
+    let c = run("abc", "l\"cCX<esc>")
+    assert reg_named(@c, 'c', "bc", false) and holds(@c, "aX")
+    let cw = run("foo bar", "\"acwX<esc>")
+    assert reg_named(@cw, 'a', "foo", false) and holds(@cw, "X bar")
+    let cc = run("foo\nbar", "\"accX<esc>")
+    assert reg_named(@cc, 'a', "foo\n", true) and reg_named(@cc, '1', "foo\n", true)
+    let dj = run("a\nb\nc", "\"zdj")
+    assert reg_named(@dj, 'z', "a\nb\n", true) and holds(@dj, "c")
+    let y2w = run("a b c", "\"q2yw")
+    assert reg_named(@y2w, 'q', "a b ", false)
+    0
+
+[[test]]
+fn test_registers_in_visual_mode() -> i32
+    let y = run("abcd", "vl\"ay")
+    assert reg_named(@y, 'a', "ab", false) and reg_is(@y, "ab", false)
+    let d = run("a\nb\nc", "Vj\"bd")
+    assert reg_named(@d, 'b', "a\nb\n", true) and holds(@d, "c")
+    # p over a selection from a register: the replaced text into the unnamed.
+    let p = run("ab cd", "\"aywwve\"ap")
+    assert holds(@p, "ab ab ") and reg_is(@p, "cd", false) and reg_named(@p, 'a', "ab ", false)
+    let pk = run("ab cd", "\"aywwylve\"aP")
+    assert holds(@pk, "ab ab ") and reg_is(@pk, "c", false)         # P keeps the unnamed
+    0
+
+[[test]]
+fn test_search_motion_deletes_go_to_one() -> i32
+    let ed = run("abc", "d/c<cr>")
+    assert holds(@ed, "c") and reg_named(@ed, '1', "ab", false) and reg_named(@ed, '-', "ab", false)
+    let named = run("abc", "\"ad/c<cr>")
+    assert reg_named(@named, 'a', "ab", false) and reg_named(@named, '1', "ab", false) and reg_named(@named, '-', "", false)
+    let n = run("xab xab", "/a<cr>0dn")
+    assert reg_named(@n, '1', "x", false)
+    0
+
+[[test]]
+fn test_put_counts_and_empty_registers() -> i32
+    assert holds(@run("x", "\"ayl\"a3p"), "xxxx")
+    assert holds(@run("x", "\"ayl3\"ap"), "xxxx")
+    assert holds(@run("x", "\"ayl2\"a2p"), "xxxxx")
+    let z = run("x", "\"zp")
+    assert says(@z, "E353: Nothing in register z") and holds(@z, "x")
+    assert says(@run("x", "p"), "E353: Nothing in register \"")
+    assert holds(@run("x", "yl\"_p"), "x")           # the black hole puts nothing
+    0
+
+[[test]]
+fn test_read_only_registers() -> i32
+    assert holds(@run("x", "ihi<esc>\".p"), "hihix")
+    assert holds(@run("x", "\"%p"), "xf.txt")
+    assert holds(@run("ab", "/b<cr>\"/P"), "abb")
+    assert holds(@run("x\ny", ":2<cr>\":p"), "x\ny2")
+    # No operator stores into them: nothing happens.
+    let ed = run("x\ny", "\".yy\":dd\"%x\"/yy")
+    assert holds(@ed, "x\ny") and reg_is(@ed, "", false)
+    0
+
+[[test]]
+fn test_dot_register_is_what_was_typed() -> i32
+    assert reg_named(@run("", "iabc<bs>d<esc>"), '.', "abd", false)
+    assert reg_named(@run("", "ia<cr>b<esc>"), '.', "a\nb", false)
+    # Backspace takes back a code point, not a byte.
+    var ed = open("")
+    var d = disk_new()
+    feed(@&ed, @&d, "i")
+    handle_key<Disk>(@&ed, @&d, Key.Char(0xE9))
+    feed(@&ed, @&d, "<bs>e<esc>")
+    assert reg_named(@ed, '.', "e", false)
+    assert reg_named(@run("x", "ia<esc>$a<esc>"), '.', "", false)       # the last session's
+    assert reg_named(@run("ab", "cwxy<esc>"), '.', "xy", false)
+    0
+
+[[test]]
+fn test_colon_register_is_the_last_command() -> i32
+    let ed = run("x\ny", ":2<cr>:s/y/z/<cr>")
+    assert reg_named(@ed, ':', "s/y/z/", false)
+    assert reg_named(@run("x", "/x<cr>"), ':', "", false)              # not a search
+    0
+
+[[test]]
+fn test_ctrl_r_in_insert_mode() -> i32
+    let ed = run("ab", "yl$a<C-r>\"<esc>")
+    assert holds(@ed, "aba") and reg_named(@ed, '.', "a", false)
+    assert holds(@run("ab", "\"byl$a<C-r>b<esc>"), "aba")
+    assert holds(@run("ab", "yy$a<C-r>\"<esc>"), "abab\n")               # lines, breaks and all
+    assert holds(@run("ab", "$a<C-r>z<esc>"), "ab")                      # empty: nothing
+    assert holds(@run("ab", "$a<C-r><esc>x<esc>"), "abx")                # Escape names none; still inserting
+    assert holds(@run("ab", "$a<C-r>%<esc>"), "abf.txt")
+    0
+
+[[test]]
+fn test_ctrl_r_on_the_command_line() -> i32
+    var ed = open("ab\ncd")
+    var d = disk_new()
+    feed(@&ed, @&d, "/b<cr>:<C-r>/")
+    assert ed.command_line().eq(":b")
+    feed(@&ed, @&d, "<esc>yy:<C-r>\"")
+    assert ed.command_line().eq(":ab")                                 # its last break dropped
+    feed(@&ed, @&d, "<esc>yj:<C-r>\"")
+    assert ed.command_line().eq(":ab\rcd")                             # the others as CRs
+    feed(@&ed, @&d, "<esc>:s/<C-r>//X/<cr>")
+    assert holds(@ed, "aX\ncd")
+    0
+
+[[test]]
+fn test_registers_lists_them() -> i32
+    var ed = open("one")
+    var d = disk_new()
+    feed(@&ed, @&d, "\"ayy:reg a<cr>")
+    assert says(@ed, "Type Name Content\n  l  \"a   one^J")
+    feed(@&ed, @&d, ":di<cr>")
+    assert says(@ed, "Type Name Content\n  l  \"\"   one^J\n  l  \"a   one^J\n  c  \":   reg a\n  c  \"%   f.txt")
+    feed(@&ed, @&d, ":registers A%<cr>")
+    assert says(@ed, "Type Name Content\n  l  \"a   one^J\n  c  \"%   f.txt")
+    # Control bytes as ^X, the text cut to the screen's width less six.
+    var w = open("abcdefghij\tk")
+    w.resize(Size { rows: 24, cols: 12 })
+    feed(@&w, @&d, "y$:reg 0<cr>")
+    assert says(@w, "Type Name Content\n  c  \"0   abcdef")
+    let tab = run("a\tb", "y$:reg 0<cr>")
+    assert says(@tab, "Type Name Content\n  c  \"0   a^Ib")
     0

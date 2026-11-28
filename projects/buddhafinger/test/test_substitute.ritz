@@ -1,0 +1,266 @@
+# test/test_substitute.ritz - core/substitute.ritz: `:s`'s parser, its replacement and the substitution (AGAST #4973).
+#
+# parse_substitute's delimiters, parts, flags and count; expand's `&`,
+# `\0`-`\9`, `\r`, `\n`, case changes and escapes; expand_tilde's `~`; and
+# a Substitution run over a Buffer: g, empty matches, lines split by `\r`,
+# the original line searched, skip, and the report.
+
+import ritzlib.gvec
+import ritzlib.option
+import ritzlib.regex { RegexCase, RegexSyntax, regex_compile }
+import ritzlib.result { Result }
+import ritzlib.span
+import ritzlib.strview
+import ritzlib.string
+
+import core.buffer { Buffer, buffer_from_bytes, pos }
+import core.substitute { SubError, SubSpec, Substitution, expand, expand_tilde, parse_substitute, substitution_over }
+
+# ============================================================================
+# parse_substitute
+# ============================================================================
+
+# The spec's shape: "pattern|replacement|flags|count", flags in gcie order
+# (i when ignoring case); "repeat" for a bare :s; the error message else.
+fn spec_of(arg: StrView) -> String
+    var s = string_new()
+    match parse_substitute(arg)
+        Ok(spec) =>
+            if spec.repeat
+                s.push_str("repeat")
+                return s
+            s.push_str(spec.pattern)
+            s.push('|')
+            s.push_str(spec.replacement)
+            s.push('|')
+            if spec.every
+                s.push('g')
+            if spec.confirm
+                s.push('c')
+            if spec.case == RegexCase.Ignore
+                s.push('i')
+            if spec.quiet
+                s.push('e')
+            s.push('|')
+            s.push_i64(spec.count)
+        Err(e) =>
+            let msg = e.message()
+            s.push_str(msg.as_view())
+    s
+
+fn parses(arg: StrView, want: StrView) -> bool
+    spec_of(arg).as_view().eq(want)
+
+[[test]]
+fn test_parse_the_parts() -> i32
+    assert parses("/a/b/", "a|b||0")
+    assert parses("/a/b", "a|b||0")             # no end delimiter
+    assert parses("/a", "a|||0")                # no replacement: deleted
+    assert parses("/a/", "a|||0")
+    assert parses("//b/", "|b||0")              # the last search's
+    assert parses("#a/b#c#", "a/b|c||0")        # any delimiter
+    assert parses("/a\\/b/c\\/d/", "a\\/b|c\\/d||0")   # escaped: kept, for the regex and expand
+    assert parses("/a\\\\/b/", "a\\\\|b||0")     # an escaped backslash ends nothing
+    assert parses("", "repeat")
+    0
+
+[[test]]
+fn test_parse_flags_and_count() -> i32
+    assert parses("/a/b/g", "a|b|g|0")
+    assert parses("/a/b/gg", "a|b||0")          # each g toggles
+    assert parses("/a/b/gcie", "a|b|gcie|0")
+    assert parses("/a/b/iI", "a|b||0")          # I respects case again
+    assert parses("/a/b/g 3", "a|b|g|3")
+    assert parses("/a/b/ 12 ", "a|b||12")
+    0
+
+[[test]]
+fn test_parse_errors() -> i32
+    assert parses("xaxbx", "E146: Regular expressions can't be delimited by letters")
+    assert parses("1a1b1", "E146: Regular expressions can't be delimited by letters")
+    assert parses("\\a\\b\\", "E146: Regular expressions can't be delimited by letters")
+    assert parses("|a|b|", "E146: Regular expressions can't be delimited by letters")
+    assert parses("/a/b/q", "E488: Trailing characters: q")
+    assert parses("/a/b/g 3x", "E488: Trailing characters: 3x")
+    assert parses("/a/b/ 0", "E488: Trailing characters: 0")
+    0
+
+# ============================================================================
+# expand and expand_tilde
+# ============================================================================
+
+# The replacement `rep` makes for the first match of `pat` in `line`.
+fn expanded(pat: StrView, line: StrView, rep: StrView) -> String
+    var out = string_new()
+    match regex_compile(pat, RegexSyntax.Vim)
+        Ok(re) =>
+            let text = span_from_strview(line)
+            match re.captures_from(text, 0)
+                Some(caps) =>
+                    let bytes = expand(span_from_strview(rep), text, @caps, "\n")
+                    out.push_span(span_from_vec<u8>(@bytes))
+                None => out.push_str("<no match>")
+        Err(_) => out.push_str("<bad pattern>")
+    out
+
+fn expands(pat: StrView, line: StrView, rep: StrView, want: StrView) -> bool
+    expanded(pat, line, rep).as_view().eq(want)
+
+[[test]]
+fn test_expand_the_match_and_groups() -> i32
+    assert expands("b\\(c\\)", "abcd", "[&]", "[bc]")
+    assert expands("b\\(c\\)", "abcd", "[\\0]", "[bc]")
+    assert expands("\\(\\w\\+\\) \\(\\w\\+\\)", "hello world", "\\2 \\1", "world hello")
+    assert expands("\\(a\\)\\|\\(b\\)", "b", "<\\1|\\2|\\9>", "<|b|>")   # groups with no part: nothing
+    assert expands("b", "abc", "\\&&", "&b")
+    0
+
+[[test]]
+fn test_expand_breaks_and_escapes() -> i32
+    assert expands("b", "abc", "x\\ry", "x\ny")
+    assert expands("b", "abc", "x\ry", "x\ny")                  # a typed CR too
+    assert expands("b", "abc", "\\n", "\x00")                   # Vim's NUL
+    assert expands("b", "abc", "\\t", "\t")
+    assert expands("b", "abc", "\\/\\\\\\q", "/\\q")             # any other: itself
+    assert expands("b", "abc", "x\\", "x\\")                    # a trailing backslash
+    0
+
+[[test]]
+fn test_expand_case_changes() -> i32
+    assert expands("\\w\\+", "hello world", "\\u&", "Hello")
+    assert expands("\\w\\+", "HELLO", "\\l&", "hELLO")
+    assert expands("\\w\\+", "hello", "\\U&!\\Ex", "HELLO!x")
+    assert expands("\\w\\+", "HeLLo", "\\L&\\eX", "helloX")
+    assert expands("\\w\\+", "hello", "\\U\\l&", "hELLO")      # one-shot beats the run
+    0
+
+[[test]]
+fn test_expand_tilde_is_the_previous_replacement() -> i32
+    let prev = span_from_strview("old")
+    let a = expand_tilde("<~>", prev)
+    assert a.as_view().eq("<old>")
+    let b = expand_tilde("\\~~", prev)
+    assert b.as_view().eq("\\~old")             # expand makes \~ a ~
+    let c = expand_tilde("~", span_from_strview(""))
+    assert c.as_view().eq("")
+    0
+
+# ============================================================================
+# Substitution over a buffer
+# ============================================================================
+
+# Run `pat` -> `rep` (every match with `g`) over lines first..=last of
+# `text` and return the buffer; `out` gets the counts.
+struct Ran
+    buf: Buffer
+    subs: i64
+    lines: i64
+    last_line: i64
+    matched: bool
+
+fn sub_all(text: StrView, pat: StrView, rep: StrView, every: bool, first: i64, last: i64) -> Ran
+    var buf = buffer_from_bytes(span_from_strview(text))
+    var s = substitution_over(pat, RegexCase.Respect, span_from_strview(rep), every, first, last)
+    match s.regex()
+        Some(re) =>
+            loop
+                match s.find(@buf, @re)
+                    Some(caps) => s.replace(@&buf, @caps)
+                    None => break
+        None => pass
+    Ran { buf: buf, subs: s.subs, lines: s.lines, last_line: s.last_line, matched: s.matched }
+
+fn text_is(r: @Ran, want: StrView) -> bool
+    let out = r.buf.serialize()
+    out.as_view().eq(want)
+
+[[test]]
+fn test_first_or_every_match_per_line() -> i32
+    let a = sub_all("aaa\naa\n", "a", "b", false, 0, 1)
+    assert text_is(@a, "baa\nba\n") and a.subs == 2 and a.lines == 2 and a.last_line == 1
+    let b = sub_all("aaa\naa\n", "a", "b", true, 0, 1)
+    assert text_is(@b, "bbb\nbb\n") and b.subs == 5 and b.lines == 2
+    let c = sub_all("aaa\naa\nab\n", "a", "b", true, 1, 1)
+    assert text_is(@c, "aaa\nbb\nab\n")
+    let d = sub_all("xyz\n", "a", "b", true, 0, 0)
+    assert text_is(@d, "xyz\n") and d.subs == 0 and not d.matched and d.last_line == -1
+    0
+
+[[test]]
+fn test_empty_matches_as_vim() -> i32
+    assert text_is(@sub_all("abc\n", "x*", "-", true, 0, 0), "-a-b-c-\n")
+    assert text_is(@sub_all("xab\n", "x*", "-", true, 0, 0), "-a-b-\n")
+    assert text_is(@sub_all("abc\n", "$", "!", true, 0, 0), "abc!\n")
+    assert text_is(@sub_all("abc\n", "^", "> ", false, 0, 0), "> abc\n")
+    assert text_is(@sub_all("é\n", "x*", "-", true, 0, 0), "-é-\n")      # by code point
+    0
+
+[[test]]
+fn test_the_line_as_it_was_is_searched() -> i32
+    # Replacements aren't searched again, and ^ stays at the line's start.
+    assert text_is(@sub_all("aa\n", "a", "aa", true, 0, 0), "aaaa\n")
+    assert text_is(@sub_all("aa\n", "^a", "b", true, 0, 0), "ba\n")
+    assert text_is(@sub_all("a a\n", "\\<a", "xa", true, 0, 0), "xa xa\n")
+    0
+
+[[test]]
+fn test_line_breaks_shift_the_range() -> i32
+    let r = sub_all("a,b\nc,d\ne,f\n", ",", "\\r", true, 0, 1)
+    assert text_is(@r, "a\nb\nc\nd\ne,f\n")
+    assert r.subs == 2 and r.lines == 2 and r.last_line == 3
+    # A CRLF file's break is CRLF.
+    let crlf = sub_all("a,b\r\nc\r\n", ",", "\\r", false, 0, 0)
+    assert text_is(@crlf, "a\r\nb\r\nc\r\n")
+    # The last line, with no terminator, takes the one above's.
+    let last = sub_all("x\r\na,b", ",", "\\r", false, 1, 1)
+    assert text_is(@last, "x\r\na\r\nb")
+    0
+
+[[test]]
+fn test_skip_and_find_again() -> i32
+    var buf = buffer_from_bytes(span_from_strview("a1 a2 a3\n"))
+    var s = substitution_over("a\\(\\d\\)", RegexCase.Respect, span_from_strview("<\\1>"), true, 0, 0)
+    let re = s.regex().unwrap()
+    let first = s.find(@buf, @re).unwrap()
+    let again = s.find(@buf, @re).unwrap()     # nothing moved
+    assert first.whole().start == 0 and again.whole().start == 0
+    s.skip(@first)
+    let second = s.find(@buf, @re).unwrap()
+    assert second.whole().start == 3
+    assert s.at(second.whole().start).col == 3
+    s.replace(@&buf, @second)
+    let third = s.find(@buf, @re).unwrap()
+    assert s.at(third.whole().start).col == 7      # past the longer replacement
+    s.replace(@&buf, @third)
+    assert s.find(@buf, @re).is_none() and s.is_done()
+    let out = buf.serialize()
+    assert out.as_view().eq("a1 <2> <3>\n")
+    assert s.subs == 2 and s.lines == 1
+    0
+
+[[test]]
+fn test_report_past_the_threshold() -> i32
+    var s = substitution_over("a", RegexCase.Respect, span_from_strview("b"), true, 0, 0)
+    s.subs = 2
+    s.lines = 1
+    assert s.report().is_none()
+    s.subs = 3
+    let one = s.report().unwrap()
+    assert one.as_view().eq("3 substitutions on 1 line")
+    s.lines = 2
+    let two = s.report().unwrap()
+    assert two.as_view().eq("3 substitutions on 2 lines")
+    0
+
+[[test]]
+fn test_ignore_case() -> i32
+    var buf = buffer_from_bytes(span_from_strview("Foo foo\n"))
+    var s = substitution_over("foo", RegexCase.Ignore, span_from_strview("x"), true, 0, 0)
+    let re = s.regex().unwrap()
+    loop
+        match s.find(@buf, @re)
+            Some(caps) => s.replace(@&buf, @caps)
+            None => break
+    let out = buf.serialize()
+    assert out.as_view().eq("x x\n")
+    0

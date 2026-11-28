@@ -3401,16 +3401,43 @@ fn first_number(line: StrView) -> i64
 | Function | Signature | Description |
 |---|---|---|
 | `regex_compile` | `fn(pattern: StrView, syntax: RegexSyntax) -> Result<Regex, RegexError>` | Compile; an error carries Vim's message (`E54: Unmatched \(`) and its byte offset |
+| `regex_compile_with` | `fn(pattern: StrView, syntax: RegexSyntax, case: RegexCase) -> Result<Regex, RegexError>` | Compile with `RegexCase.Ignore` (ASCII letters in either case, in literals and `[...]`; Vim's `'ignorecase'`) or `RegexCase.Respect` (`regex_compile`'s) |
 
 | Method | Signature | Description |
 |---|---|---|
 | `re.find_from(text, from)` | `fn(text: [u8], from: i64) -> Option<RegexMatch>` | The leftmost match starting at or after `from` (leftmost-first, as Vim and Perl prefer) |
 | `re.find_before(text, before)` | `fn(text: [u8], before: i64) -> Option<RegexMatch>` | The match with the last start before `before`, as Vim's `?` finds it |
 | `re.is_match(text)` | `fn(text: [u8]) -> bool` | A match anywhere |
+| `re.captures_from(text, from)` | `fn(text: [u8], from: i64) -> Option<RegexCaptures>` | `find_from`'s match with what each group matched |
+| `re.groups()` | `fn() -> i64` | The groups `captures_from` reports: the pattern's, at most `REGEX_MAX_GROUPS` (9) |
+| `caps.whole()` | `fn() -> RegexMatch` | The whole match |
+| `caps.group(k)` | `fn(k: i64) -> Option<RegexMatch>` | Group k (1..=9, by opening paren; 0 the whole match); None when it took no part |
 | `e.message()` | `fn() -> StrView` | Vim's message, spelled in the pattern's dialect |
 
 `RegexMatch` is `{ start: i64, end: i64 }`, byte offsets. `^` and `$` hold at
-the ends of the whole text, not of the part searched.
+the ends of the whole text, not of the part searched. A repeated group holds
+its last pass, as in Vim (`\(\w\)*` over `abc`: group 1 is `c`); groups past
+the ninth group without reporting.
+
+```ritz
+import ritzlib.option
+import ritzlib.regex
+import ritzlib.result
+import ritzlib.span
+import ritzlib.strview
+
+# "key = value": where the value starts, the key matched in either case.
+fn value_start(line: StrView) -> i64
+    match regex_compile_with("^\\(key\\) *= *\\(.*\\)", RegexSyntax.Vim, RegexCase.Ignore)
+        Ok(re) =>
+            match re.captures_from(span_from_strview(line), 0)
+                Some(caps) =>
+                    match caps.group(2)
+                        Some(m) => m.start
+                        None => 0 - 1
+                None => 0 - 1
+        Err(e) => 0 - 2
+```
 
 ### glob
 
