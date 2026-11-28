@@ -95,6 +95,10 @@ struct Task
     # Idle timeout tracking
     last_activity: i64              # Unix timestamp of last activity (seconds)
 
+    # A zero-copy send is in flight: the kernel references its buffer until
+    # the IORING_CQE_F_NOTIF CQE, which is what wakes the task (on_cqe).
+    zc_inflight: bool
+
 # ============================================================================
 # TaskPool - Pool of async tasks
 # ============================================================================
@@ -110,17 +114,17 @@ fn refuse(fd:= Fd) -> bool
     fd.close()
     false
 
-# Make the task named by `task_id` READY with `result`.  An I/O completion for
-# a task that is no longer live is dropped: there is nothing to wake.
-fn task_pool_wake(pool: *TaskPool, task_id: i64, result: i32)
+# Hand the CQE (`result`, `flags`) for the task named by `task_id` to it
+# (Task.on_cqe).  An I/O completion for a task that is no longer live is
+# dropped: there is nothing to wake.
+fn task_pool_wake(pool: *TaskPool, task_id: i64, result: i32, flags: i32)
     # ritz1 mis-emits a bare `match` on a method returning Option<*T>; bind
     # the Option to a typed local first (AGAST #4445).
     let found: Option<@&Task> = pool.find(task_id)
     let task: @&Task = match found
         Some(t) => t
         None => return
-    task.io_result = result
-    task.state = TASK_READY
+    task.on_cqe(result, flags)
 
 # ============================================================================
 # Time helpers
@@ -151,9 +155,11 @@ pub fn get_current_time() -> i64
 # Zero-copy send avoids the kernel copy from userspace to socket buffer.
 # The kernel references the userspace buffer directly until TCP ACK.
 #
-# IMPORTANT: The write buffer MUST remain valid until CQE is received!
-# This is naturally satisfied when using task.write_buf since tasks
-# are not recycled until I/O completes.
+# A SEND_ZC posts two CQEs: its result (IORING_CQE_F_MORE set), then an
+# IORING_CQE_F_NOTIF one once the kernel no longer references the buffer.
+# The pool wakes the task on the second (Task.on_cqe), so when the handler
+# runs again the buffer is free to reuse, and check_idle never recycles a
+# slot whose write_buf the kernel still holds.
 
 # ============================================================================
 # Splice operations (zero-copy between file descriptors)
@@ -224,6 +230,7 @@ impl TaskPool
             task.write_len = 0
             task.write_pos = 0
             task.user_data = null
+            task.zc_inflight = false
 
     # Find a free task slot, or None if the pool is full.
     pub fn alloc(self: @&TaskPool) -> Option<@&Task>
@@ -263,6 +270,7 @@ impl TaskPool
         task.user_data = self as *u8     # Store self pointer for I/O helpers
         task.request_count = 0           # No requests yet
         task.last_activity = get_current_time()  # Initialize activity timestamp
+        task.zc_inflight = false
 
         self.active_count += 1
         return true
@@ -389,10 +397,11 @@ impl TaskPool
         task.state = TASK_WAITING
         return true
 
-    # Submit an async zero-copy send for a task
-    # Uses the task's write_buf, which must remain valid until completion
+    # Submit an async zero-copy send of `len` bytes of the task's write_buf.
+    # The task is next polled once the kernel is done with the buffer (its
+    # NOTIF CQE), with the send's result in io_result.
     # Returns true once queued, false if the SQ is full (no SQE).
-    # Errors from the operation itself arrive in the CQE.
+    # Errors from the operation itself arrive in io_result.
     pub fn submit_send_zc(self: @&TaskPool, task: @&Task, len: i32) -> bool
         let sqe: @&IoUringSqe = match self.ring.get_sqe()
             Some(p) => p
@@ -403,12 +412,14 @@ impl TaskPool
         sqe.prep_send_zc(task.fd.raw(), Span<u8> { ptr: @task.write_buf[0], len: len as i64 }, 0, task.id)
         self.ring.sqe_submit()
         task.state = TASK_WAITING
+        task.zc_inflight = true
         return true
 
-    # Submit an async zero-copy send from an external buffer
-    # CAUTION: The buffer MUST remain valid until CQE is received!
-    # Use this for sending data that's already in a stable location
-    # (e.g., static .rodata strings, mmap'd files, pre-allocated pools)
+    # Submit an async zero-copy send from an external buffer.
+    # `buf_sv` must stay valid and unmodified until the task is next polled:
+    # the pool polls it once the kernel is done with the buffer (its NOTIF
+    # CQE), with the send's result in io_result.  Suits data already in a
+    # stable location (.rodata strings, mmap'd files, pre-allocated pools).
     pub fn submit_send_zc_buf(self: @&TaskPool, task: @&Task, buf_sv: Span<u8>) -> bool
         let sqe: @&IoUringSqe = match self.ring.get_sqe()
             Some(p) => p
@@ -417,6 +428,7 @@ impl TaskPool
         sqe.prep_send_zc(task.fd.raw(), buf_sv, 0, task.id)
         self.ring.sqe_submit()
         task.state = TASK_WAITING
+        task.zc_inflight = true
         return true
 
     # Submit a splice from `src` into the task's own connection (task.fd).
@@ -470,14 +482,27 @@ impl TaskPool
                     Some(p) => p
                     None => break
 
-                # Find the task and wake it
-                task_pool_wake(self, cqe.user_data, cqe.res)
+                # Hand the CQE to its task
+                task_pool_wake(self, cqe.user_data, cqe.res, cqe.flags)
 
                 self.ring.cqe_seen(@*cqe)
 
         Ok(())
 
 impl Task
+    # Take one of this task's CQEs (`res`, `flags`), making it READY with
+    # `res` in io_result.  A zero-copy send's first CQE (IORING_CQE_F_MORE)
+    # leaves it WAITING with the send's result stored: the kernel still
+    # references the buffer, so its IORING_CQE_F_NOTIF CQE is what wakes the
+    # task, keeping that result.
+    pub fn on_cqe(self: @&Task, res: i32, flags: i32)
+        if (flags & IORING_CQE_F_NOTIF) == 0
+            self.io_result = res
+            if self.zc_inflight and (flags & IORING_CQE_F_MORE) != 0
+                return
+        self.zc_inflight = false
+        self.state = TASK_READY
+
     # Submit recv using pool from task.user_data
     pub fn recv(self: @&Task) -> bool
         let pool = self.user_data as *TaskPool
@@ -657,14 +682,13 @@ impl TaskServer
         # The pool takes the descriptor, and closes it if it is full.
         self.pool.spawn(fd_adopt(client.raw()), handler)
 
-    # Wake a task with an I/O result
-    pub fn wake_task(self: @&TaskServer, task_id: i64, result: i32)
+    # Hand a task its CQE (`result`, `flags`; Task.on_cqe)
+    pub fn wake_task(self: @&TaskServer, task_id: i64, result: i32, flags: i32)
         let found: Option<@&Task> = self.pool.find(task_id)
         let task: @&Task = match found
             Some(t) => t
             None => return
-        task.io_result = result
-        task.state = TASK_READY
+        task.on_cqe(result, flags)
         task.last_activity = get_current_time()  # Update activity timestamp
 
     # Check for idle connections and close them
@@ -679,8 +703,11 @@ impl TaskServer
 
         for i in 0..MAX_TASKS
             let task = @&self.pool.tasks[i]
-            # Only check tasks that are waiting for I/O (not IDLE, not READY)
-            if task.state == TASK_WAITING
+            # Only check tasks that are waiting for I/O (not IDLE, not READY),
+            # and not one whose write_buf the kernel still references (a
+            # zero-copy send's NOTIF is due: recycling the slot would let a
+            # new task overwrite bytes still being sent).
+            if task.state == TASK_WAITING and not task.zc_inflight
                 let idle_time: i64 = now - task.last_activity
                 if idle_time >= timeout_secs
                     # Connection is idle too long - close it
@@ -730,6 +757,7 @@ impl TaskServer
 
                 let user_data = cqe.user_data
                 let cqe_res = cqe.res
+                let cqe_flags = cqe.flags
 
                 if user_data == self.accept_user_data
                     # New connection accepted
@@ -743,7 +771,7 @@ impl TaskServer
                     self.submit_idle_timeout()
                 else
                     # Wake the task
-                    self.wake_task(user_data, cqe_res)
+                    self.wake_task(user_data, cqe_res, cqe_flags)
 
                 self.ring.cqe_seen(@*cqe)
 
@@ -806,7 +834,7 @@ impl TaskServer
                     self.submit_idle_timeout()
                 else
                     # Wake the task
-                    self.wake_task(user_data, cqe_res)
+                    self.wake_task(user_data, cqe_res, cqe_flags)
 
                 self.ring.cqe_seen(@*cqe)
 

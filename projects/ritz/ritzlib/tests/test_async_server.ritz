@@ -327,6 +327,164 @@ fn test_task_splice_from_a_borrowed_fd()
 
 
 # ============================================================================
+# Zero-copy send: the task wakes on the NOTIF CQE, not the first (AGAST #5026)
+# ============================================================================
+
+# A task with a zero-copy send queued on `pool` (on a closed Fd: these rows
+# never submit the ring, they hand the task its CQEs by hand).
+fn zc_task(pool: @&TaskPool) -> Option<@&Task>
+    if not pool.spawn(fd_adopt(-1), dummy_handler)
+        return None
+    let found: Option<@&Task> = pool.find(pool.next_id - 1)
+    let task: @&Task = match found
+        Some(t) => t
+        None => return None
+    if not pool.submit_send_zc(task, 4)
+        return None
+    Some(task)
+
+# The first CQE (the result, F_MORE) leaves the task WAITING; the NOTIF CQE
+# makes it READY with the send's result, not the notification's res.
+[[test]]
+fn test_send_zc_wakes_its_task_on_the_notif()
+    var ring: IoUring = match test_ring()
+        Some(r) => r
+        None => return
+    var pool: TaskPool
+    pool.init(@&ring)
+    let task: @&Task = match zc_task(@&pool)
+        Some(t) => t
+        None => return assert_never()
+    assert task.state == TASK_WAITING
+
+    task.on_cqe(4, IORING_CQE_F_MORE)
+    assert task.state == TASK_WAITING
+    assert task.io_result == 4
+
+    task.on_cqe(0, IORING_CQE_F_NOTIF)
+    assert task.state == TASK_READY
+    assert task.io_result == 4
+    assert not task.zc_inflight
+    ring.destroy()
+
+# A SEND_ZC's lone CQE (no F_MORE: e.g. EINVAL before 6.0) wakes the task
+# at once: no notification is coming.
+[[test]]
+fn test_send_zc_without_more_wakes_at_once()
+    var ring: IoUring = match test_ring()
+        Some(r) => r
+        None => return
+    var pool: TaskPool
+    pool.init(@&ring)
+    let task: @&Task = match zc_task(@&pool)
+        Some(t) => t
+        None => return assert_never()
+    task.on_cqe(-22, 0)
+    assert task.state == TASK_READY
+    assert task.io_result == -22
+    assert not task.zc_inflight
+    ring.destroy()
+
+# F_MORE on a task with no zero-copy send in flight is not held.
+[[test]]
+fn test_more_without_send_zc_wakes_at_once()
+    var ring: IoUring = match test_ring()
+        Some(r) => r
+        None => return
+    var pool: TaskPool
+    pool.init(@&ring)
+    assert pool.spawn(fd_adopt(-1), dummy_handler)
+    let task: @&Task = match pool.find(1)
+        Some(t) => t
+        None => return assert_never()
+    task.state = TASK_WAITING
+    task.on_cqe(9, IORING_CQE_F_MORE)
+    assert task.state == TASK_READY
+    assert task.io_result == 9
+    ring.destroy()
+
+# check_idle never recycles a task whose write_buf the kernel still holds.
+[[test]]
+fn test_check_idle_spares_a_task_awaiting_its_notif()
+    var listener: Socket = match socket_tcp()
+        Ok(s) => s
+        Err(_) => return
+    let srv: @&TaskServer = match TaskServer.new(@listener)
+        Ok(s) => s
+        Err(_) => return close_listener(@&listener)
+    srv.idle_timeout = 1
+    let task: @&Task = match zc_task(@&srv.pool)
+        Some(t) => t
+        None => return assert_never()
+    # TaskServer.wake_task hands the CQEs over the way its run loop does.
+    srv.wake_task(task.id, 4, IORING_CQE_F_MORE)
+    task.last_activity = 0
+    let spared: i32 = srv.check_idle()
+    let still_waiting: bool = task.state == TASK_WAITING
+    srv.wake_task(task.id, 0, IORING_CQE_F_NOTIF)
+    let woke_with_result: bool = task.state == TASK_READY and task.io_result == 4
+    task.state = TASK_WAITING
+    task.last_activity = 0
+    let closed: i32 = srv.check_idle()
+    srv.free()
+    listener.close()
+    assert spared == 0
+    assert still_waiting
+    assert woke_with_result
+    assert closed == 1
+
+# End to end: Task.send_zc over a loopback connection reaches the peer, the
+# handler sees the bytes sent, and run() returns with no CQE left behind
+# (the NOTIF was consumed before the task finished).
+var g_zc_result: i32 = 0
+
+fn send_zc_handler(task: @&Task) -> TaskStep
+    if task.handler_state == 0
+        task.handler_state = 1
+        let msg: Span<u8> = span_from_strview("ping")
+        for i in 0..4
+            task.write_buf[i] = msg[i]
+        if task.send_zc(4)
+            return TaskStep.Pending
+        return TaskStep.Done
+    g_zc_result = task.io_result
+    TaskStep.Done
+
+[[test]]
+fn test_task_send_zc_end_to_end()
+    var ring: IoUring = match test_ring()
+        Some(r) => r
+        None => return
+    if not ring.supports(IORING_OP_SEND_ZC)
+        return ring.destroy()  # Skip on a kernel before 6.0
+    var listener: Socket = match socket_tcp()
+        Ok(s) => s
+        Err(_) => return ring.destroy()
+    var pair: SockPair = match loopback_pair(@&listener)
+        Some(p) => p
+        None =>
+            listener.close()
+            return ring.destroy()
+    g_zc_result = 0
+    var pool: TaskPool
+    pool.init(@&ring)
+    # The task owns the client end and closes it when Done.
+    assert pool.spawn(fd_adopt(pair.client.raw()), send_zc_handler)
+    let ran: bool = pool.run().is_ok()
+    let leftover: bool = ring.peek_cqe().is_some()
+    var buf: [8]u8
+    let got: i64 = fd_borrow(pair.server.raw()).read(span_from_ptr<u8>(@buf[0], 8)).unwrap_or(-1)
+    pair.server.close()
+    listener.close()
+    ring.destroy()
+    assert ran
+    assert not leftover
+    assert g_zc_result == 4
+    assert got == 4
+    assert buf_eq(span_from_ptr<u8>(@buf[0], 4), span_from_strview("ping"))
+
+
+# ============================================================================
 # Test 5: block_on suspends a future on real I/O
 # ============================================================================
 

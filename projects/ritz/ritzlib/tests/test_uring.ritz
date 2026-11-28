@@ -7,6 +7,8 @@ import ritzlib.uring
 import ritzlib.span
 import ritzlib.result
 import ritzlib.errno
+import ritzlib.net
+import ritzlib.gvec
 
 [[test]]
 fn test_uring_constants()
@@ -15,11 +17,40 @@ fn test_uring_constants()
     assert SYS_IO_URING_ENTER == 426
     assert SYS_IO_URING_REGISTER == 427
 
-    # Verify opcode values
+# Every opcode ritzlib names, pinned to its position in linux/io_uring.h's
+# `enum io_uring_op`.  The kernel numbers by enum order, so a value that is
+# off by one names a different operation: SPLICE was 15 (LINK_TIMEOUT,
+# AGAST #5021) and SEND_ZC was 53 (FUTEX_WAITV, AGAST #5026).
+[[test]]
+fn test_uring_opcodes_match_the_kernel_enum()
     assert IORING_OP_NOP == 0
+    assert IORING_OP_READV == 1
+    assert IORING_OP_WRITEV == 2
+    assert IORING_OP_FSYNC == 3
+    assert IORING_OP_READ_FIXED == 4
+    assert IORING_OP_WRITE_FIXED == 5
+    assert IORING_OP_POLL_ADD == 6
+    assert IORING_OP_POLL_REMOVE == 7
+    assert IORING_OP_TIMEOUT == 11
+    assert IORING_OP_ACCEPT == 13
+    assert IORING_OP_CONNECT == 16
+    assert IORING_OP_OPENAT == 18
+    assert IORING_OP_CLOSE == 19
     assert IORING_OP_READ == 22
     assert IORING_OP_WRITE == 23
-    assert IORING_OP_ACCEPT == '\r'
+    assert IORING_OP_SEND == 26
+    assert IORING_OP_RECV == 27
+    assert IORING_OP_SPLICE == 30
+    assert IORING_OP_SOCKET == 45
+    assert IORING_OP_SEND_ZC == 47
+
+# The CQE flags, pinned to linux/io_uring.h's IORING_CQE_F_* bits.
+[[test]]
+fn test_uring_cqe_flags_match_the_kernel()
+    assert IORING_CQE_F_BUFFER == 1
+    assert IORING_CQE_F_MORE == 2
+    assert IORING_CQE_F_SOCK_NONEMPTY == 4
+    assert IORING_CQE_F_NOTIF == 8
 
 [[test]]
 fn test_uring_struct_sizes()
@@ -210,3 +241,118 @@ fn test_uring_cq_head_wraps()
             assert false
     ring.cqe_seen(@*cqe)
     assert cq_head == cq_tail
+
+# IoUring.supports asks the kernel (IORING_REGISTER_PROBE): NOP has been
+# there since 5.1; 255 is past any kernel's last opcode.
+[[test]]
+fn test_supports_probes_the_kernel()
+    var ring: IoUring = match IoUring.new(8)
+        Ok(r) => r
+        Err(_) => return  # Skip if io_uring not available
+    let nop: bool = ring.supports(IORING_OP_NOP)
+    let past_the_end: bool = ring.supports(255)
+    ring.destroy()
+    assert nop
+    assert not past_the_end
+
+# ----------------------------------------------------------------------------
+# Zero-copy send (AGAST #5026).  A SEND_ZC posts two CQEs under its
+# user_data: the send's result, with IORING_CQE_F_MORE set to say a second
+# is coming, then the IORING_CQE_F_NOTIF one once the kernel no longer
+# references the buffer.
+# ----------------------------------------------------------------------------
+
+# Both ends of a connected loopback TCP connection.
+struct TcpPair
+    client: Socket
+    server: Socket
+
+# A connection to `listener` on 127.0.0.1, or None.
+fn tcp_pair(listener: @&Socket) -> Option<TcpPair>
+    if listener.bind("127.0.0.1", 0).is_err() or listener.listen(1).is_err()
+        return None
+    let port: i32 = match listener.local_port()
+        Ok(n) => n
+        Err(_) => return None
+    var c: Socket = match socket_tcp()
+        Ok(s) => s
+        Err(_) => return None
+    if c.connect("127.0.0.1", port).is_err()
+        c.close()
+        return None
+    match listener.accept()
+        Ok(s) => Some(TcpPair { client: c, server: s })
+        Err(_) =>
+            c.close()
+            None
+
+# A CQE's fields, copied out before the slot is handed back.
+struct Completion
+    user_data: i64
+    res: i32
+    flags: i32
+
+# The next CQE, waiting for it, and consumed; None if the wait fails.
+fn next_completion(ring: @&IoUring) -> Option<Completion>
+    let cqe: @IoUringCqe = match ring.wait_cqe()
+        Some(p) => p
+        None => return None
+    let c: Completion = Completion { user_data: cqe.user_data, res: cqe.res, flags: cqe.flags }
+    ring.cqe_seen(cqe)
+    Some(c)
+
+fn close_pair(pair: @&TcpPair, listener: @&Socket)
+    pair.client.close()
+    pair.server.close()
+    listener.close()
+
+[[test]]
+fn test_send_zc_posts_its_result_then_a_notif()
+    var ring: IoUring = match IoUring.new(8)
+        Ok(r) => r
+        Err(_) => return  # Skip if io_uring not available
+    if not ring.supports(IORING_OP_SEND_ZC)
+        return ring.destroy()  # Skip on a kernel before 6.0
+    var listener: Socket = match socket_tcp()
+        Ok(s) => s
+        Err(_) => return ring.destroy()
+    var pair: TcpPair = match tcp_pair(@&listener)
+        Some(p) => p
+        None =>
+            listener.close()
+            return ring.destroy()
+
+    let msg: StrView = "ping"
+    let sqe: @&IoUringSqe = match ring.get_sqe()
+        Some(p) => p
+        None => return assert_never()
+    sqe.prep_send_zc(pair.client.raw(), Span<u8> { ptr: msg.ptr, len: msg.len }, 0, 7)
+    ring.sqe_submit()
+    assert ring.submit().is_ok()
+
+    let first: Completion = match next_completion(@&ring)
+        Some(c) => c
+        None => return assert_never()
+    assert first.user_data == 7
+    # FUTEX_WAITV (the old 53) fails here with EINVAL, sending nothing.
+    assert first.res == 4
+    assert (first.flags & IORING_CQE_F_MORE) != 0
+    assert (first.flags & IORING_CQE_F_NOTIF) == 0
+
+    let notif: Completion = match next_completion(@&ring)
+        Some(c) => c
+        None => return assert_never()
+    assert notif.user_data == 7
+    assert (notif.flags & IORING_CQE_F_NOTIF) != 0
+    assert (notif.flags & IORING_CQE_F_MORE) == 0
+
+    var got: Vec<u8> = vec_new<u8>()
+    let n: i64 = pair.server.recv(@&got, 16).unwrap_or(-1)
+    close_pair(@&pair, @&listener)
+    ring.destroy()
+    assert n == 4
+
+# Reached only on a broken invariant: fails the test.
+[[test_helper]]
+fn assert_never()
+    assert false

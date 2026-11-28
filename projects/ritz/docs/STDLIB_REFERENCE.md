@@ -2542,8 +2542,8 @@ struct TaskServer
 | `pool.submit_send_buf(task, buf_sv)` | `fn(task: @&Task, buf_sv: Span<u8>) -> bool` | Send from an external buffer, valid until the CQE; short sends are the caller's to resume |
 | `pool.submit_recv_buf(task, buf_sv)` | `fn(task: @&Task, buf_sv: Span<u8>) -> bool` | Recv into an external buffer, valid until the CQE |
 | `pool.submit_sendv(task, iov)` | `fn(task: @&Task, iov: Span<Iovec>) -> bool` | Queue a vectored send |
-| `pool.submit_send_zc(task, len)` | `fn(task: @&Task, len: i32) -> bool` | Zero-copy send from `task.write_buf`, valid until completion |
-| `pool.submit_send_zc_buf(task, buf_sv)` | `fn(task: @&Task, buf_sv: Span<u8>) -> bool` | Zero-copy send from an external buffer, valid until the CQE |
+| `pool.submit_send_zc(task, len)` | `fn(task: @&Task, len: i32) -> bool` | Zero-copy send from `task.write_buf`; the task is polled again once the kernel is done with the buffer (its NOTIF CQE), the send's result in `io_result` |
+| `pool.submit_send_zc_buf(task, buf_sv)` | `fn(task: @&Task, buf_sv: Span<u8>) -> bool` | Zero-copy send from an external buffer, which must stay valid until the task is next polled (after the NOTIF CQE) |
 | `pool.submit_splice(task, @src, off_in, len, splice_flags)` | `fn(task: @&Task, src: @Fd, off_in: i64, len: u32, splice_flags: i32) -> bool` | Splice `len` bytes from `src` (offset `off_in`, -1 for the file position) to the task's connection |
 
 **Task I/O Operations**:
@@ -2555,6 +2555,7 @@ struct TaskServer
 | `t.sendv(iov)` | `fn(iov: Span<Iovec>) -> bool` | Submit writev |
 | `t.sendv_builder()` | `fn() -> bool` | Send from IoVecBuilder |
 | `t.send_zc(len)` | `fn(len: i32) -> bool` | Zero-copy send |
+| `t.on_cqe(res, flags)` | `fn(res: i32, flags: i32)` | Take one of the task's CQEs: READY with `res` in `io_result`, except a zero-copy send's first CQE, which waits for its NOTIF |
 | `t.splice(@src, off_in, len, splice_flags)` | `fn(src: @Fd, off_in: i64, len: u32, splice_flags: i32) -> bool` | Splice from `src` to the task's connection |
 | `t.reset_for_recv()` | `fn() -> bool` | Reset for keep-alive |
 | `t.timeout(ts)` | `fn(ts: @&KernelTimespec) -> bool` | `pool.submit_timeout` for this task |
@@ -2581,8 +2582,8 @@ struct TaskServer
 | `srv.submit_accept_multishot()` | `fn() -> bool` | Queue one multishot accept (5.19+) that yields a CQE per connection |
 | `srv.poll_tasks()` | `fn()` | Run the handler of every READY task |
 | `srv.handle_accept(client, handler)` | `fn(client:= Socket, handler: fn(@&Task) -> TaskStep)` | Start a task for a new connection (closed if the server can't take it) |
-| `srv.wake_task(task_id, result)` | `fn(task_id: i64, result: i32)` | Wake a task with an I/O result |
-| `srv.check_idle()` | `fn() -> i32` | Close idle connections; returns how many |
+| `srv.wake_task(task_id, result, flags)` | `fn(task_id: i64, result: i32, flags: i32)` | Hand a task its CQE (`t.on_cqe`) |
+| `srv.check_idle()` | `fn() -> i32` | Close idle connections, sparing one whose zero-copy send's NOTIF is due; returns how many |
 
 ---
 
@@ -2664,6 +2665,7 @@ struct IoUring
 | `ring.peek_cqe()` | `fn() -> Option<@IoUringCqe>` | Peek CQE (None when none is ready) |
 | `ring.wait_cqe()` | `fn() -> Option<@IoUringCqe>` | Wait for CQE |
 | `ring.cqe_seen(cqe)` | `fn(cqe: @IoUringCqe)` | Mark CQE consumed |
+| `ring.supports(op)` | `fn(op: u8) -> bool` | Whether the kernel implements opcode `op` (`IORING_REGISTER_PROBE`; false if the probe fails) |
 | `ring.cleanup()` | `fn()` | Alias for `ring.destroy()` |
 
 **SQE Preparation**:
@@ -2678,7 +2680,7 @@ struct IoUring
 | `sqe.prep_close(fd, user_data)` | `fn(fd: i32, user_data: i64)` | Prepare close |
 | `sqe.prep_recv(fd, buf, flags, user_data)` | `fn(fd: i32, buf: Span<u8>, flags: i32, user_data: i64)` | Prepare recv |
 | `sqe.prep_send(fd, buf, flags, user_data)` | `fn(fd: i32, buf: Span<u8>, flags: i32, user_data: i64)` | Prepare send |
-| `sqe.prep_send_zc(fd, buf, flags, user_data)` | `fn(fd: i32, buf: Span<u8>, flags: i32, user_data: i64)` | Zero-copy send (6.0+) |
+| `sqe.prep_send_zc(fd, buf, flags, user_data)` | `fn(fd: i32, buf: Span<u8>, flags: i32, user_data: i64)` | Zero-copy send (6.0+): posts its result (`IORING_CQE_F_MORE`), then an `IORING_CQE_F_NOTIF` CQE once `buf` may be reused |
 | `sqe.prep_readv(fd, iov, offset, user_data)` | `fn(fd: i32, iov: Span<Iovec>, offset: i64, user_data: i64)` | Vectored read |
 | `sqe.prep_writev(fd, iov, offset, user_data)` | `fn(fd: i32, iov: Span<Iovec>, offset: i64, user_data: i64)` | Vectored write |
 | `sqe.prep_splice(fd_out, off_out, fd_in, off_in, len, splice_flags, user_data)` | `fn(fd_out: i32, off_out: i64, fd_in: i32, off_in: i64, len: u32, splice_flags: i32, user_data: i64)` | Splice |
