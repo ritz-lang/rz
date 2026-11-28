@@ -408,12 +408,12 @@ class StmtEmitter:
         # `x = Some(v)` must build the variant for the *target's* enum.
         # Variant names are global (`Some` -> whichever Option was
         # specialized last), so without the target type an assignment to
-        # `Option<CmapTable>` could be handed an `Option<Glyph>`.
-        target_ritz_type = None
-        if self._is_enum_variant_call(stmt.value):
-            target_ritz_type = self._infer_ritz_type(stmt.target)
-            while isinstance(target_ritz_type, (rast.PtrType, rast.RefType)):
-                target_ritz_type = target_ritz_type.inner
+        # `Option<CmapTable>` could be handed an `Option<Glyph>`.  So must a
+        # variant in a tail of the value, `x = if c then f() else None`, as
+        # `let x: T = ...` builds it (AGAST #5029).
+        target_ritz_type = self._infer_ritz_type(stmt.target)
+        while isinstance(target_ritz_type, (rast.PtrType, rast.RefType)):
+            target_ritz_type = target_ritz_type.inner
         target_enum = None
         if isinstance(target_ritz_type, rast.NamedType):
             target_enum = self._resolve_enum_type_name(target_ritz_type)
@@ -437,11 +437,19 @@ class StmtEmitter:
     def _emit_assign_value(self, stmt: rast.AssignStmt, target_enum,
                            target_slot) -> ir.Value:
         """Emit the assignment's value, in the target's enum/slot context."""
-        if target_enum is not None:
+        if target_enum is not None and self._is_enum_variant_call(stmt.value):
             v = self._emit_enum_variant_with_type(stmt.value, target_enum)
         else:
-            with self._int_slot_context(target_slot, stmt.value):
-                v = self._emit_into_array_slot(stmt.value, self._assign_slot(stmt))
+            # A variant in a tail of the value (an `if`/`match`/block arm) is
+            # built for the target's enum (`_emit_expr_with_expected_enum`).
+            saved = getattr(self, '_expected_enum_name', None)
+            if target_enum is not None:
+                self._expected_enum_name = target_enum
+            try:
+                with self._int_slot_context(target_slot, stmt.value):
+                    v = self._emit_into_array_slot(stmt.value, self._assign_slot(stmt))
+            finally:
+                self._expected_enum_name = saved
         self._reject_enum_assign(stmt.target, v, getattr(stmt, 'span', None))
         self._expect_assign_narrowing(stmt.target, stmt.value, v,
                                       getattr(stmt, 'lowered_let', None),

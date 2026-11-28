@@ -188,6 +188,11 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
         self.current_fn: Optional[FnSig] = None
         self.scope_stack: List[Dict[str, rast.Type]] = []
         self.current_type_params: Set[str] = set()  # type parameters in scope (T, E, etc.)
+        # Each trait's method signatures, and the trait bounds of the type
+        # parameters in scope ({"F": ["Files"]}): `f.list(n)` on an `f: @&F`
+        # is typed from `Files.list` (AGAST #5029).
+        self.trait_methods: Dict[str, Dict[str, rast.TraitMethodSig]] = {}
+        self.current_bounds: Dict[str, List[str]] = {}
 
     def check(self, module: rast.Module, emits_body=None) -> List[TypeError]:
         """Type check a module. Returns list of errors. `emits_body`, if
@@ -236,6 +241,8 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
                 self.constants[item.name] = item.type
             elif isinstance(item, rast.VarDef):
                 self.globals[item.name] = item.type
+            elif isinstance(item, rast.TraitDef):
+                self.trait_methods[item.name] = {m.name: m for m in item.methods}
 
         # Second pass: collect function signatures
         for item in module.items:
@@ -361,8 +368,11 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
 
         # Track type parameters (T, E, etc.) so they're treated as valid types
         self.current_type_params = set(fn.type_params or [])
+        self.current_bounds = dict(fn.type_param_bounds or {})
         if impl:
             self.current_type_params |= set(impl.type_params or [])
+            for param, traits in (impl.type_param_bounds or {}).items():
+                self.current_bounds.setdefault(param, list(traits))
 
         # Add parameters to scope
         self.lent_locals = {}
@@ -385,6 +395,7 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
         self.typed.enter(None)
         self.current_fn = None
         self.current_type_params = set()
+        self.current_bounds = {}
 
     def _check_block(self, block: rast.Block, expected_ret: Optional[rast.Type] = None):
         """Type check a block."""
@@ -1127,6 +1138,11 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
         payload = self._instance_unwrap_ret(receiver, expr.method)
         if payload is not None:
             return payload
+        bound_ret = self._bound_method_ret(receiver, expr.method)
+        if bound_ret is not None:
+            for arg in expr.args:
+                self._infer_type(arg)
+            return bound_ret
         if self._is_opaque(receiver) or (isinstance(receiver, rast.NamedType) and (
                 receiver.name in self.NUMERIC_TYPES
                 or receiver.name in BUILTIN_GENERICS
