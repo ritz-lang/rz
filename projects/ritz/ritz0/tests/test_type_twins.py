@@ -4,7 +4,8 @@ Two structs, enums or type aliases of one name conflict only in the namespace
 of a file that sees both: one that declares one and imports the other, or
 imports both, directly or by `pub import`. A type reached only through
 another module's plain (private) import is not in the importer's namespace,
-so it conflicts with nothing there. Bare-variant ambiguity is judged over the
+so it conflicts with nothing there; nor does a non-`pub` type, private to its
+file (AGAST #4963). Bare-variant ambiguity is judged over the
 enums the file sees.
 
     # ta.ritz                  # ea.ritz                 # t.ritz
@@ -90,6 +91,30 @@ def _refused(compiler, tmp_path, files, main, text):
     assert text in out, out
 
 
+# The cases are rows of one table, checked in one test per compiler (AGAST
+# #4904's suite cap; test_table_rows.py's reasoning): each row is a function
+# of (compiler, its own directory), every row runs, and a failure names it.
+ROWS = {}
+
+
+def _row(fn):
+    ROWS[fn.__name__] = fn
+    return fn
+
+
+@pytest.mark.parametrize("compiler", COMPILERS)
+def test_every_row(compiler, tmp_path):
+    failed = []
+    for name, check in ROWS.items():
+        row_dir = tmp_path / name
+        row_dir.mkdir()
+        try:
+            check(compiler, row_dir)
+        except Exception as e:  # a timeout too: name it, run the rest
+            failed.append(f"{name}: {e}")
+    assert not failed, f"{len(failed)}/{len(ROWS)} rows failed on {compiler}:\n" + "\n\n".join(failed)
+
+
 # lexis's side: a `Tag` and a `Box`, imported privately by `ea`, which `t`
 # imports for `fa` alone.
 TA = """\
@@ -142,15 +167,15 @@ fn main() -> i32
 """
 
 
-@pytest.mark.parametrize("compiler", COMPILERS)
-def test_a_privately_imported_type_conflicts_with_nothing(compiler, tmp_path):
+@_row
+def a_privately_imported_type_conflicts_with_nothing(compiler, tmp_path):
     """The acceptance case: t's own Tag and Box beside ta's, reached only
     through ea's plain import. Each file's code reaches its own."""
     assert _run(compiler, tmp_path, {"ta": TA, "ea": EA, "t": T_OWN}) == 47
     # AGAST #4914: the SAME name imported twice from the SAME module stays
     # allowed (one definition, seen through two selective imports of it) --
     # unlike importing a name of one definition from two different modules
-    # (test_two_modules_importing_one_name_of_different_kinds_is_refused).
+    # (a_file_that_declares_one_and_imports_the_other_is_refused).
     same_twice_dir = tmp_path / "same_twice"
     same_twice_dir.mkdir()
     assert _run(compiler, same_twice_dir, {
@@ -162,8 +187,8 @@ def test_a_privately_imported_type_conflicts_with_nothing(compiler, tmp_path):
                "        Command.Goto(_) => 1\n")}) == 0
 
 
-@pytest.mark.parametrize("compiler", COMPILERS)
-def test_a_generic_instance_over_each_twin_is_its_own(compiler, tmp_path):
+@_row
+def a_generic_instance_over_each_twin_is_its_own(compiler, tmp_path):
     """`pick$Box` is emitted in ea's object for ta's Box and in t's for t's.
     Merged by the linker as one ODR symbol, one object calls the other's,
     which has the other's layout."""
@@ -180,8 +205,8 @@ def test_a_generic_instance_over_each_twin_is_its_own(compiler, tmp_path):
     assert _run(compiler, tmp_path, {"ta": TA, "w": pick, "ea": ea, "t": t}) == 96
 
 
-@pytest.mark.parametrize("compiler", COMPILERS)
-def test_a_renamed_twins_method_keeps_its_symbol(compiler, tmp_path):
+@_row
+def a_renamed_twins_method_keeps_its_symbol(compiler, tmp_path):
     """ea's generic calls ta's `Box.get`; its instance is emitted in t's
     object, where ta's Box is renamed. The call is to `Box_get`, which ta's
     object defines."""
@@ -192,8 +217,8 @@ def test_a_renamed_twins_method_keeps_its_symbol(compiler, tmp_path):
     assert _run(compiler, tmp_path, {"ta": TA, "ea": ea, "t": t}) == 52
 
 
-@pytest.mark.parametrize("compiler", COMPILERS)
-def test_each_twins_generated_from_is_its_own(compiler, tmp_path):
+@_row
+def each_twins_generated_from_is_its_own(compiler, tmp_path):
     """Two `enum Tag: u8`s each get a generated `Tag.from` (§10.4). One
     symbol for both would hand one file's discriminants to the other."""
     ta = ("import ritzlib.option\n\npub enum Tag: u8\n    A = 1\n    B = 2\n")
@@ -215,8 +240,8 @@ def test_each_twins_generated_from_is_its_own(compiler, tmp_path):
     assert _run(compiler, tmp_path, {"ta": ta, "ea": ea, "t": t}) == 11
 
 
-@pytest.mark.parametrize("compiler", COMPILERS)
-def test_a_hidden_enums_variant_leaves_a_bare_variant_unambiguous(compiler, tmp_path):
+@_row
+def a_hidden_enums_variant_leaves_a_bare_variant_unambiguous(compiler, tmp_path):
     """t's bare `Comment` is its own Ev's: ta's Tag declares a `Comment`
     too, but t doesn't see Tag (#4012's ParseEvent / State).  Likewise its
     bare unit `Ok` is Ev's, ta's hidden Dma declaring one too; but `Ok(())`
@@ -242,8 +267,8 @@ def test_a_hidden_enums_variant_leaves_a_bare_variant_unambiguous(compiler, tmp_
     assert _run(compiler, tmp_path, {"ta": ta, "ea": EA, "t": t}) == 172
 
 
-@pytest.mark.parametrize("compiler", COMPILERS)
-def test_a_file_that_declares_one_and_imports_the_other_is_refused(compiler, tmp_path):
+@_row
+def a_file_that_declares_one_and_imports_the_other_is_refused(compiler, tmp_path):
     t = T_OWN.replace("import ea { fa }", "import ea { fa }\nimport ta { Tag }")
     _refused(compiler, tmp_path, {"ta": TA, "ea": EA, "t": t}, "t",
              "Conflicting enum definition for 'Tag'")
@@ -268,8 +293,8 @@ def test_a_file_that_declares_one_and_imports_the_other_is_refused(compiler, tmp
     _refused(compiler, kinds_dir, files, "kt", "Conflicting")
 
 
-@pytest.mark.parametrize("compiler", COMPILERS)
-def test_a_file_that_imports_both_through_a_pub_import_is_refused(compiler, tmp_path):
+@_row
+def a_file_that_imports_both_through_a_pub_import_is_refused(compiler, tmp_path):
     """m re-exports ta; t imports m and tb: t sees both Tags."""
     _refused(compiler, tmp_path, {
         "ta": TA,
@@ -279,9 +304,74 @@ def test_a_file_that_imports_both_through_a_pub_import_is_refused(compiler, tmp_
         "t", "Conflicting enum definition for 'Tag'")
 
 
-@pytest.mark.parametrize("compiler", COMPILERS)
-def test_twins_with_a_method_of_one_name_are_refused(compiler, tmp_path):
+@_row
+def twins_with_a_method_of_one_name_are_refused(compiler, tmp_path):
     """Both Boxes define `get`: one `Box_get` symbol for two methods."""
     t = T_OWN.replace("pub fn val(", "pub fn get(").replace("b.val()", "b.get()")
     _refused(compiler, tmp_path, {"ta": TA, "ea": EA, "t": t}, "t",
              "Conflicting method symbol 'Box_get'")
+
+
+# AGAST #4963 (LANGUAGE_SPEC §15.3, option b): a non-`pub` struct, enum or
+# type alias is private to its file, as a non-`pub` fn is (§15.2): it is in no
+# importer's namespace, so it never conflicts with an importer's own type of
+# its name, nor with another import's private one.  Found by #4913:
+# buddhafinger core/picker.ritz's private `struct Hit` beside core/editor.ritz's,
+# which imports picker for `Picker` alone.
+PA = """\
+struct Hit
+    n: i64
+
+enum Mode
+    Off
+    On(i64)
+
+type Count = i64
+
+pub fn make() -> i64
+    let h = Hit { n: 3 }
+    let c: Count = 2
+    match Mode.On(h.n)
+        Mode.On(k) => k * c
+        Mode.Off => 0
+"""
+
+PB = """\
+struct Hit
+    a: i32
+    b: i32
+
+pub fn make_b() -> i32
+    let h = Hit { a: 20, b: 30 }
+    h.a + h.b
+"""
+
+
+@_row
+def a_private_type_conflicts_with_nothing_in_an_importer(compiler, tmp_path):
+    """main declares its own Hit, Mode and Count and imports pa and pb, each
+    with private types of those names: three of each kind's twins in one
+    program, each file's code reaching its own."""
+    main = ("import pa { make }\nimport pb { make_b }\n\n"
+            "struct Hit\n    at: i64\n\n"
+            "enum Mode\n    Fast\n    Slow\n\n"
+            "type Count = i32\n\n"
+            "fn main() -> i32\n"
+            "    let h = Hit { at: 4 }\n"
+            "    let c: Count = 1\n"
+            "    let m: i32 = match Mode.Slow\n"
+            "        Mode.Fast => 0\n"
+            "        Mode.Slow => 10\n"
+            "    (make() + h.at) as i32 + make_b() + m + c\n")
+    assert _run(compiler, tmp_path, {"pa": PA, "pb": PB, "main": main}) == 71
+
+
+@_row
+def two_imported_pub_twins_are_refused(compiler, tmp_path):
+    """Made `pub`, pa's and pb's Hits are both in main's namespace."""
+    pa = PA.replace("struct Hit", "pub struct Hit")
+    pb = PB.replace("struct Hit", "pub struct Hit")
+    main = ("import pa { make }\nimport pb { make_b }\n\n"
+            "fn main() -> i32\n    make() as i32 + make_b()\n")
+    _refused(compiler, tmp_path, {"pa": pa, "pb": pb, "main": main}, "main",
+             "Conflicting struct definition for 'Hit'")

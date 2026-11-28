@@ -7043,8 +7043,11 @@ fn main() -> i32
 
 Types follow the fn rule (AGAST #4609). A struct, enum or type alias conflicts
 with another of its name only in the namespace of a file that sees both: one
-that declares one and imports the other, or imports both, directly or by `pub
-import`. A type that a module reaches only through its own plain `import` is
+that declares one and imports the other `pub`, or imports both `pub`, directly
+or by `pub import`. A type declared without `pub` is private to its file, as a
+private fn is (AGAST #4963): it is in no importer's namespace, so it conflicts
+with no importer's own type of its name, nor with another import's private one.
+A type that a module reaches only through its own plain `import` is
 not in its importers' namespaces (§15.4), so it conflicts with nothing there.
 The two are two types, and each file's code means the one it sees. An identical
 repeat is one definition, not two. Here `ritzlib.box` imports `ritzlib.memory`,
@@ -7061,7 +7064,24 @@ fn main() -> i32
     h.used as i32
 ```
 
-A file that imports `ritzlib.memory` sees both `Heap`s:
+`ritzlib.glob` declares a private `struct GlobTok`, so a file that imports it
+may declare its own:
+
+```ritz
+import ritzlib.glob
+
+struct GlobTok
+    at: i64
+
+fn main() -> i32
+    let t = GlobTok { at: 3 }
+    if glob_match("*.ritz", "a.ritz")
+        return (t.at as i32) - 3
+    1
+```
+
+`ritzlib.memory`'s `Heap` is `pub`, so a file that imports it sees both
+`Heap`s:
 
 ```ritz expect-error="Conflicting struct definition for 'Heap'"
 import ritzlib.memory

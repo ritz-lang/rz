@@ -1410,9 +1410,10 @@ class ImportResolver:
     def _type_sees(self, path: str, name: str, files: Set[str]) -> bool:
         """Does the module at `path` see the type `name` that `files`
         declare (one definition, or identical repeats of it): declares it,
-        or imports a module that defines it (§15.1), directly or by
-        `pub import`?"""
-        from selective_import import _Definitions
+        or imports a module that defines it `pub` (§15.1), directly or by
+        `pub import`?  A non-`pub` type is private to its file (AGAST #4963,
+        §15.3), as a non-`pub` fn is: no importer sees it."""
+        from selective_import import _Definitions, _is_pub
         if path in files:
             return True
         if self._definitions is None:
@@ -1422,7 +1423,7 @@ class ImportResolver:
             if target is None:
                 continue
             entry = self._definitions.defined(target).get(name)
-            if entry is not None and entry[1] in files:
+            if entry is not None and entry[1] in files and _is_pub(entry[0]):
                 return True
         return False
 
