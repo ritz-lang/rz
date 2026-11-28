@@ -29,6 +29,7 @@ import pytest
 import fast_link
 
 from ritz0_inproc import run_ritz0
+from conftest import plain_globals
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
@@ -339,7 +340,7 @@ def test_ritz1_member_store_lands(ritz1_bin, tmp_path, name):
 def test_ritz1_global_bool_field_store_is_one_byte(ritz1_bin, tmp_path):
     comp, ll = _compile("ritz1", tmp_path, "global_bool", GLOBAL_BOOL)
     assert comp.returncode == 0, comp.stderr[-2000:]
-    ir = ll.read_text()
+    ir = plain_globals(ll.read_text())
     main = ir[ir.index("define i32 @main") :]
     assert "getelementptr %Flags, ptr @flags, i32 0, i32 0" in main
     assert "store i1 " in main, f"global bool field not stored as i1:\n{main}"

@@ -22,6 +22,7 @@ from pathlib import Path
 import pytest
 
 from ritz0_inproc import run_ritz0
+from conftest import plain_globals
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 BOOT_SRC = RITZ_ROOT.parents[0] / "harland" / "boot" / "src" / "main.ritz"
@@ -70,7 +71,7 @@ def _compile(compiler: str, ritz1_bin, tmp_path: Path) -> str:
         f"{compiler} failed to compile the harland boot path:\n"
         f"{proc.stdout[-2000:]}\n{proc.stderr[-2000:]}"
     )
-    return out.read_text()
+    return plain_globals(out.read_text())
 
 
 def _guid_definition(ir: str, name: str) -> str:

@@ -27,6 +27,7 @@ import test_ir
 import fast_link
 
 from ritz0_inproc import run_ritz0
+from conftest import plain_globals
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
@@ -352,7 +353,7 @@ def test_ritz1_struct_elem_ir_is_typed(ritz1_bin, tmp_path):
     `[4 x %P]` GEP of @g; @g is never loaded as a pointer base."""
     comp, ll = _compile("ritz1", tmp_path, "swap_ir", SWAP)
     assert comp.returncode == 0, comp.stderr[-2000:]
-    ir = ll.read_text()
+    ir = plain_globals(ll.read_text())
     swap_body = test_ir.define_text(ir, "swap")
     assert "getelementptr [4 x %P], ptr @g, i64 0, i64 " in swap_body
     assert "= load %P, ptr " in swap_body

@@ -167,6 +167,7 @@ AGAST #1392. Two things live here, and they are independent.
 """
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -211,6 +212,19 @@ pytest_plugins = ["spawn_guard", "cost_meter", "only_files", "read_guard",
                   "warnings_gate"]
 
 RITZ_ROOT = Path(__file__).resolve().parent.parent
+
+
+# IR text with ritz1's private-symbol suffixes taken off (AGAST #5027). ritz1
+# names a private module-level var, as a private fn (#4356), by its name and
+# 8 hex digits of its defining file's hash (`g__5e0ed276`), so two files'
+# privates of one name stay two symbols. A test that reads a global's IR by
+# its name, and is not about that naming, reads it through plain_globals.
+_PRIVATE_SYMBOL = re.compile(r'(@"?[A-Za-z_][\w.$]*?)__[0-9a-f]{8}\b')
+
+
+def plain_globals(ir: str) -> str:
+    """`ir` with every `@name__<8 hex>` spelled `@name`."""
+    return _PRIVATE_SYMBOL.sub(r"\1", ir)
 RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
 RITZ1_SELFHOSTED = RITZ_ROOT / "ritz1" / "build" / "ritz1_selfhosted"
 # Build product, not a tracked file — see test_ritz1_ptr_arith_chain.py.
