@@ -91,6 +91,11 @@ ABI = {
     # Pipe (29, Linux's number for it on Harland since #4955) and SpawnIo
     # (90): spawn_bg with the child's fds 0-2 taken from the caller's.
     "Pipe": 29, "SpawnIo": 90,
+    # The clock, sleeping and stopping a child (#4959): ritz-lsp's bounded
+    # ritz1 check. 91-94, since Linux's 228 (clock_gettime) is NetAttach here.
+    "WaitNohang": 91, "Kill": 92, "Nanosleep": 93, "ClockGettime": 94,
+    # Rename (82, Linux's number): ritz1's atomic cache writes (#4959).
+    "Rename": 82,
     "IpcSend": 30, "IpcRecv": 31, "IpcClose": 33,
     "CapGrant": 40, "CapRevoke": 41, "CapDerive": 42, "CapInfo": 43, "CapCheck": 44,
     "InputPoll": 50, "InputRead": 51,
@@ -156,6 +161,7 @@ DISPATCHED = {
     "ShmWait", "ShmNotify", "NetPublish", "DrvNotifyWait",
     "Stat", "Fstat", "SmpUser", "SmpUserLocal", "Getdents64",
     "Rmdir", "Unlink", "Pipe", "SpawnIo",
+    "WaitNohang", "Kill", "Nanosleep", "ClockGettime", "Rename",
 }
 
 

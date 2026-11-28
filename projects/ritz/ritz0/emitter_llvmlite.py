@@ -644,22 +644,10 @@ def emits_definition(item: rast.Item, source_file: Optional[str],
     return defines_body(item, source_file, cached_fn_names) or inline_import(item, source_file)
 
 
-def symbol_file_key(path: str) -> str:
-    """What a private fn's symbol hashes for its defining file (AGAST #4626).
-
-    cas.file_anchor's key: `pkg/<name>/<path>` below the nearest directory
-    holding a `ritz-package.toml` (an installed package, AGAST #4863), the
-    path below the nearest one holding a `.git` (a checkout or a worktree),
-    whichever is nearer, else the resolved absolute path.  Two worktrees, or
-    two installs of a package, therefore name a file's private fns alike, so
-    the artifact store, which keys such a module by the same name, may serve
-    one's object to the other, and a package's prebuilt archive defines the
-    symbols an importer's generic instances call.  A file outside both keeps
-    its absolute path, and the store adds it to the key
-    (build_pipeline._cas_key).  ritz1's diag_symbol_file_key computes the
-    same key.
-    """
-    return module_interface.cas.file_anchor(os.path.realpath(path))[1]
+# Defined beside the import resolver's other llvmlite-free helpers: the
+# resolver's twin-type rename hashes it too, where llvmlite may be absent
+# (the builder image, #4959).
+symbol_file_key = module_interface.symbol_file_key
 
 
 def debug_source_dir(path: str) -> str | None:

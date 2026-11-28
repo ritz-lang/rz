@@ -54,7 +54,7 @@ PINS = {
     # its release, the ritzlib.mapping pair of mmap_anon.
     "cryptosec": 1,
     "goliath": 0,
-    "harland": 11,
+    "harland": 10,
     "http": 0,
     "indium": 120,
     "larb": 0,

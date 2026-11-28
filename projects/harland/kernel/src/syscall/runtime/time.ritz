@@ -1,0 +1,76 @@
+# Harland Syscall Runtime - the monotonic clock and sleeping (AGAST #4959)
+#
+# ClockGettime (94): clock_gettime(clock_id, *Timespec) -> 0, Linux's ABI.
+# The monotonic clocks (CLOCK_MONOTONIC 1, CLOCK_MONOTONIC_RAW 4,
+# CLOCK_MONOTONIC_COARSE 6, CLOCK_BOOTTIME 7) are the TSC since it started
+# counting, in nanoseconds (arch/x86_64/tsc.ritz time_ns). Harland has no
+# wall clock, so CLOCK_REALTIME and every other clock is Errno.Inval.
+#
+# Nanosleep (93): nanosleep(*Timespec req, *Timespec rem) -> 0, Linux's
+# ABI. The caller sleeps on its wait set until the TSC deadline passes
+# (tty_console_wait's park, as a timed poll does): no signal cuts it short,
+# so `rem` is never written. A process marked to exit stops sleeping, and
+# its return to user exits. Errno.Inval for a negative or non-normalised
+# request.
+#
+# Together they are ritzlib.timer's now_nanos and ritzlib.time's sleep on
+# Harland: ritz-lsp's ritz1 deadline (#3883) on both targets.
+
+import ritzlib.option
+import mm.uptr { uptr_check_read, uptr_check_write }
+import syscall.errno { Errno }
+import arch.x86_64.tsc { time_ns, deadline_after_us, deadline_passed }
+import tty.console { tty_console_wait }
+import proc.table { proc_current, proc_reap_pending }
+
+# ritzlib.timer's Timespec: Linux's struct timespec.
+struct Timespec
+    tv_sec: i64
+    tv_nsec: i64
+
+const CLOCK_MONOTONIC: u64 = 1
+const CLOCK_MONOTONIC_RAW: u64 = 4
+const CLOCK_MONOTONIC_COARSE: u64 = 6
+const CLOCK_BOOTTIME: u64 = 7
+
+const NS_PER_S: u64 = 1000000000
+const NS_PER_US: u64 = 1000
+
+# Whether `clock_id` is one this kernel keeps: the monotonic ones.
+pub fn clock_is_monotonic(clock_id: u64) -> bool
+    clock_id == CLOCK_MONOTONIC or clock_id == CLOCK_MONOTONIC_RAW or clock_id == CLOCK_MONOTONIC_COARSE or clock_id == CLOCK_BOOTTIME
+
+# `ns` nanoseconds as a Timespec.
+pub fn timespec_from_ns(ns: u64) -> Timespec
+    Timespec { tv_sec: (ns / NS_PER_S) as i64, tv_nsec: (ns % NS_PER_S) as i64 }
+
+# A sleep request's length in microseconds, rounded up so a sleep is never
+# shorter than asked; None for a negative or non-normalised one.
+pub fn timespec_sleep_us(ts: Timespec) -> Option<u64>
+    if ts.tv_sec < 0 or ts.tv_nsec < 0 or ts.tv_nsec >= NS_PER_S as i64
+        return None
+    Some(ts.tv_sec as u64 * 1000000 + (ts.tv_nsec as u64 + NS_PER_US - 1) / NS_PER_US)
+
+# clock_gettime(clock_id, *Timespec): the caller's page table is loaded.
+pub fn sys_clock_gettime_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    if not clock_is_monotonic(rdi)
+        return Errno.Inval as i64
+    if uptr_check_write(rsi as *u8, sizeof(Timespec) as u64) != 0
+        return Errno.Fault as i64
+    *(rsi as *Timespec) = timespec_from_ns(time_ns())
+    0
+
+# nanosleep(*Timespec req, *Timespec rem): the caller's page table is loaded.
+pub fn sys_nanosleep_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    if uptr_check_read(rdi as *u8, sizeof(Timespec) as u64) != 0
+        return Errno.Fault as i64
+    let us: u64 = match timespec_sleep_us(*(rdi as *Timespec))
+        Some(n) => n
+        None => return Errno.Inval as i64
+    if us == 0
+        return 0
+    let deadline: u64 = deadline_after_us(us)
+    # Console input wakes the wait early; sleep again until the deadline.
+    while not deadline_passed(deadline) and not proc_reap_pending(proc_current())
+        tty_console_wait(false, Some(deadline))
+    0

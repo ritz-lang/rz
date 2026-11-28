@@ -750,12 +750,12 @@ dir_ok() {
 }
 
 # tmp_ok NAME [rebooted]: pass only if indium's tmp_test passed (AGAST #4957):
-# TMPDIR=/tmp, /tmp a 01777 directory, and a file written, read, listed and
-# removed there. With `rebooted` (a second boot of the same storage disk), it
+# TMPDIR=/tmp, /tmp a 01777 directory, and a file written, read, listed,
+# removed and renamed there (rename: AGAST #4959). With `rebooted` (a second boot of the same storage disk), it
 # must also have found the file the boot before left in /tmp gone: /tmp is
 # RAM, and no save carries it. Its exit code already fails the suite.
 tmp_ok() {
-    local want="[tmp_test] PASS: /tmp write, read, list, remove"
+    local want="[tmp_test] PASS: /tmp write, read, list, remove, rename"
     [ "${2:-}" = rebooted ] && want="$want; empty after a reboot"
     if grep -aqF "$want" "$WORK/$1.log"; then
         echo "PASS ($1): $want"

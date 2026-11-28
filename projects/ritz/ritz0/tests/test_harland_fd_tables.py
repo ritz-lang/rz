@@ -329,6 +329,9 @@ pub fn kfs_unlink(path: StrView) -> Result<(), Errno>
 pub fn kfs_rmdir(path: StrView) -> Result<(), Errno>
     Err(Errno.NoEnt)
 
+pub fn kfs_rename(from: StrView, to: StrView) -> Result<(), Errno>
+    Err(Errno.NoEnt)
+
 pub fn kfs_persist_mkdir(path: StrView) -> i32
     0
 

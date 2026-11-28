@@ -98,6 +98,7 @@ pub fn main() -> i32
 | `net.ritz` | `ritzlib.net` | Networking primitives for TCP/IP communication |
 | `option.ritz` | `ritzlib.option` | `Option<T>`, a value that may be absent |
 | `os/env.ritz` | `ritzlib.os.env` | Environment variable access (Ritz-native) |
+| `os/user.ritz` | `ritzlib.os.user` | who this process runs as (AGAST #4959) |
 | `path.ritz` | `ritzlib.path` | lexical path resolution (AGAST #4776) |
 | `process.ritz` | `ritzlib.process` | Process spawning and I/O |
 | `ptr.ritz` | `ritzlib.ptr` | reads through a raw pointer that take ownership |

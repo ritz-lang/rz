@@ -114,6 +114,64 @@ fn sys_spawn_io(path: *u8, argv: **u8, argc: i32, stdio: *SpawnStdio) -> i64
 - **Returns**: as SYS_SPAWN_BG, and EBADF (nothing started) for a stdio fd
   that is not open or is a file
 
+#### SYS_WAIT_NOHANG (91), SYS_KILL (92)
+
+```ritz
+# Collect a child's exit if it has one, without sleeping (AGAST #4959)
+fn sys_wait_nohang(pid: i32) -> i64
+# Stop a child (AGAST #4959)
+fn sys_kill(pid: i32) -> i64
+```
+
+- `wait_nohang` is SYS_WAIT that never sleeps: the exit code of the
+  caller's exited child `pid`, which is reaped; EAGAIN while it runs.
+- `kill` makes the caller's child `pid` exit at its next return to user
+  with 137 (128 + SIGKILL's 9): woken if it sleeps (a pipe, a wait, a
+  timed poll), stopped if it computes. Harland has no signals, so there is
+  no signal number. A child that has exited and is not reaped yet is 0.
+  `ritzlib.command`'s `Child.try_wait` and `Child.kill` are the portable
+  API (ritz-lsp's ritz1 deadline).
+- **Returns**: wait_nohang the exit code, or EAGAIN, ECHILD (no unreaped
+  child of the caller has that pid); kill 0, or ESRCH (no child of the
+  caller has that pid)
+
+#### SYS_NANOSLEEP (93), SYS_CLOCK_GETTIME (94)
+
+```ritz
+# Linux's ABI under Harland's numbers (Linux's 228 is NetAttach here)
+fn sys_nanosleep(req: *Timespec, rem: *Timespec) -> i32
+fn sys_clock_gettime(clock_id: i32, ts: *Timespec) -> i32
+```
+
+- `Timespec` is `{ tv_sec: i64, tv_nsec: i64 }`.
+- `clock_gettime`: CLOCK_MONOTONIC (1), CLOCK_MONOTONIC_RAW (4),
+  CLOCK_MONOTONIC_COARSE (6) and CLOCK_BOOTTIME (7) are the TSC since it
+  started counting, in nanoseconds. Harland has no wall clock: every other
+  clock (CLOCK_REALTIME included) is EINVAL.
+- `nanosleep` sleeps until at least `req` has passed; nothing cuts it short,
+  so `rem` is never written. A process marked to exit (SYS_KILL) stops
+  sleeping and exits.
+- **Returns**: 0, or EINVAL (a clock Harland has not got; a negative or
+  non-normalised `req`), EFAULT
+
+#### SYS_RENAME (82)
+
+```ritz
+# Move a file (AGAST #4959): Linux's number, the paths as bytes and lengths
+fn sys_rename(from: *u8, from_len: u64, to: *u8, to_len: u64) -> i32
+```
+
+- The file at `from` is at `to` instead, replacing a file there, in one
+  step: a reader of `to` sees the old file or the moved one. Its bytes,
+  mode and modified time move with it. Files only, and within one tree:
+  both under /var (the persistent subtree; the save is owed, as for a
+  close) or both outside it. Needs CAP_RIGHT_DELETE and CAP_RIGHT_CREATE
+  in the namespace. `from` == `to` is 0 and changes nothing. ritz1 writes
+  its caches this way (`<path>.tmp.<pid>`, then a rename over `<path>`).
+- **Returns**: 0, or ENOENT (`from`, or `to`'s directory, is missing),
+  EISDIR (either is a directory), EXDEV (between /var and the rest),
+  EPERM, EINVAL, EFAULT, ENAMETOOLONG
+
 #### SYS_GETPID (23)
 
 ```ritz
@@ -420,6 +478,7 @@ this table lists exactly its variants (checked by
 | -13 | EACCES | Acces | Access denied |
 | -14 | EFAULT | Fault | Bad address |
 | -17 | EEXIST | Exist | Already exists |
+| -18 | EXDEV | Xdev | Cross-device link (a rename between /var and the rest) |
 | -19 | ENODEV | NoDev | No such device |
 | -20 | ENOTDIR | NotDir | Not a directory |
 | -21 | EISDIR | IsDir | Is a directory |

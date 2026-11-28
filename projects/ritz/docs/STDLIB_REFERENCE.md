@@ -110,6 +110,7 @@ modules links without sys. A freestanding program defines all three itself.
    - [timedread](#timedread) - A read that gives up after a timeout
    - [argspec](#argspec) - Argument parsing
    - [os.env](#osenv) - Environment variables
+   - [os.user](#osuser) - The user id (Linux and Harland)
 10. [Utilities](#utilities)
     - [timer](#timer) - High-precision timing
     - [time](#time) - Duration, sleep, wall clock
@@ -2044,13 +2045,13 @@ fn save(dir: StrView, name: StrView, text: StrView) -> i32
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
-| `access` | `fn(path: StrView, mode: i32) -> Result<(), Errno>` | `path` permits `mode`: `F_OK` (exists), or `R_OK` + `W_OK` + `X_OK` summed (real uid, as access(2)) |
+| `access` | `fn(path: StrView, mode: i32) -> Result<(), Errno>` | `path` permits `mode`: `F_OK` (exists), or `R_OK` + `W_OK` + `X_OK` summed (real uid, as access(2)). Harland enforces no permission bits: an existing path permits every mode (AGAST #4959) |
 | `chdir` | `fn(path: StrView) -> Result<(), Errno>` | Change the working directory |
 | `cwd` | `fn() -> Result<String, Errno>` | The working directory, absolute |
-| `rename` | `fn(from: StrView, to: StrView) -> Result<(), Errno>` | Move `from` to `to`, replacing a file there; `Err(Other(18))` (EXDEV) across filesystems |
+| `rename` | `fn(from: StrView, to: StrView) -> Result<(), Errno>` | Move `from` to `to`, replacing a file there; `Err(Other(18))` (EXDEV) across filesystems. Harland (syscall 82, AGAST #4959): files only (`Err(IsDir)`), EXDEV between /var and the rest |
 | `chmod` | `fn(path: StrView, mode: i32) -> Result<(), Errno>` | Set permission bits (`493` = 0755) |
 | `symlink` | `fn(target: StrView, link: StrView) -> Result<(), Errno>` | Create `link` pointing at `target` (which need not exist) |
-| `read_link` | `fn(path: StrView) -> Result<String, Errno>` | A symlink's contents; `Err(Inval)` if `path` is not a symlink |
+| `read_link` | `fn(path: StrView) -> Result<String, Errno>` | A symlink's contents; `Err(Inval)` if `path` is not a symlink. Harland has no symlinks: `Err(Inval)` for any existing path |
 | `set_times` | `fn(path: StrView, atime: FileTime, mtime: FileTime) -> Result<(), Errno>` | Set access/modification times (follows symlinks) |
 | `remove_dir_all` | `fn(path: StrView) -> Result<(), Errno>` | Remove a directory and everything under it; symlinks are removed, never followed. `Err(NotDir)` for a file; the first other error stops the walk |
 
@@ -2791,6 +2792,9 @@ itself, or replaces itself):
 | `find_command` | `fn(name: StrView) -> Option<String>` | Search `$PATH`, or the standard dirs if it is unset or empty |
 | `find_command_in` | `fn(name: StrView, path: StrView) -> Option<String>` | Search a `:`-separated dir list: first executable `dir/name`; an empty component is `.`; a name with `/` comes back as is |
 
+Both are `ritzlib.command`'s, on Linux and Harland (AGAST #4959),
+re-exported here; so is `ritzlib.os.user`'s `user_id`.
+
 **fork / exec / wait / kill** (AGAST #4637). The bare primitives, for a caller
 that needs the child itself (a daemon, a worker, a redirect `spawn` doesn't
 cover). To run a program and read its output, use `spawn`.
@@ -2801,13 +2805,13 @@ cover). To run a program and read its output, use `spawn`.
 | `exec` | `fn(path: StrView, args: Span<StrView>) -> Errno` | execve(2) `path` (no `$PATH` search) with argv[0] = `path`, argv[1..] = `args`, our environment. Returns only on failure, with why |
 | `wait_pid` | `fn(pid: i32) -> Result<ProcessResult, Errno>` | Block until child `pid` exits; `Err(Child)` if it isn't ours or was already reaped |
 | `try_wait_pid` | `fn(pid: i32) -> Result<Option<ProcessResult>, Errno>` | `wait_pid` without blocking: `Ok(None)` while it runs |
-| `kill` | `fn(pid: i32, sig: i32) -> Result<(), Errno>` | Send `sig` (0 checks the pid exists); `Err(Other(3))` (ESRCH) if there's no such process |
+| `kill` | `fn(pid: i32, sig: i32) -> Result<(), Errno>` | Send `sig` (0 checks the pid exists); `Err(Srch)` if there's no such process |
 | `signal_ignore` | `fn(signum: i32) -> Result<(), Errno>` | Ignore `signum` (SIG_IGN), e.g. SIGPIPE in a server; `Err(Inval)` for SIGKILL / SIGSTOP. Linux |
 | `signalfd_create_for_shutdown` | `fn() -> Result<Fd, Errno>` | Block SIGTERM and SIGINT and return a nonblocking signalfd that reads them, for a poll loop's graceful shutdown; the caller owns the Fd. Linux |
 | `signalfd_read` | `fn(fd: @Fd) -> Result<Option<i32>, Errno>` | The next signal from a signalfd: `Ok(Some(signo))`, `Ok(None)` when a nonblocking one has none pending. Linux |
 | `process_id` | `fn() -> i32` | getpid(2) |
 | `parent_process_id` | `fn() -> i32` | getppid(2). Linux |
-| `user_id` | `fn() -> u32` | getuid(2), the real uid. Linux |
+| `user_id` | `fn() -> u32` | `ritzlib.os.user`'s (re-exported): getuid(2) on Linux; 0 on Harland, which has no users |
 | `new_session` | `fn() -> Result<i32, Errno>` | setsid(2): a new session and process group led by this process, with no controlling terminal; `Ok(the session id)`, `Err(Perm)` for a group leader. A child about to take a pty as its terminal calls it first. Linux |
 
 **SigSet** (AGAST #4691): signals 1..64 as the kernel's mask. `sigset_empty()`,
@@ -2866,6 +2870,16 @@ close-on-exec. A file fd is a stream on Linux only (Harland: `Err(BadF)`).
 | `spawn` | `fn(self: @Command) -> Result<Child, Errno>` | Start it: `Err(NoEnt)`, `Err(Acces)` for a program that can't run (Linux checks before forking), `Err(BadF)` for a closed stream fd |
 | `pid` | `fn(self: @Child) -> i32` | The child's process id |
 | `wait` | `fn(self: @&Child) -> Result<i32, Errno>` | Sleep until it exits: its exit code, 128 + n if signal n killed it; `Err(Child)` the second time |
+| `try_wait` | `fn(self: @&Child) -> Result<Option<i32>, Errno>` | `wait` that never sleeps (AGAST #4959): `Ok(Some(code))` once it has exited (collected), `Ok(None)` while it runs; `Err(Child)` once collected |
+| `kill` | `fn(self: @Child) -> Result<(), Errno>` | Stop it (SIGKILL; Harland's kill, 92): `wait` then collects 137. `Err(Srch)` once it is collected |
+
+A bounded run polls the pipes and `try_wait` until a deadline, then `kill`s
+and `wait`s: ritz-lsp's ritz1 check, on both targets.
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `find_command` | `fn(name: StrView) -> Option<String>` | Search `$PATH`, or `/usr/local/bin:/usr/bin:/bin` and the sbin dirs if it is unset or empty (Harland's processes have no `PATH`: `/bin` is searched) |
+| `find_command_in` | `fn(name: StrView, path: StrView) -> Option<String>` | Search a `:`-separated dir list: the first `dir/name` that `ritzlib.fs` `access(X_OK)` accepts; an empty component is `.`; a name with `/` comes back as is |
 
 ```ritz
 import ritzlib.command
@@ -3158,15 +3172,26 @@ There is no raw `**u8` envp accessor. To run a child with the current
 environment, use `ritzlib.process`: `spawn`, or `exec_prepare` then `run` in a
 forked child (AGAST #4648).
 
+
+### os.user
+
+**Module**: `ritzlib.os.user` (Linux and Harland, AGAST #4959)
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `user_id` | `fn() -> u32` | This process's real user id: getuid(2) on Linux; 0 on Harland, which has no users |
+
 ---
 
 ## Utilities
 
 ### timer
 
-**Module**: `ritzlib.timer`
+**Module**: `ritzlib.timer` (Linux and Harland)
 
-High-precision timing with nanosecond resolution.
+High-precision timing with nanosecond resolution. On Harland (syscall 94,
+AGAST #4959) only the monotonic clocks exist (the TSC since boot):
+`CLOCK_REALTIME` is `Err(Inval)`.
 
 **Clock Types**: `CLOCK_REALTIME`, `CLOCK_MONOTONIC`, `CLOCK_PROCESS_CPUTIME_ID`, `CLOCK_THREAD_CPUTIME_ID`
 
@@ -3234,7 +3259,9 @@ struct Stopwatch
 **Module**: `ritzlib.time`
 
 `Duration`, `sleep` and the wall clock (AGAST #4637), so a program never
-builds a nanosleep timespec array by hand. For elapsed-time measurement use
+builds a nanosleep timespec array by hand. Harland has `Duration` and
+`sleep` (its nanosleep, 93, AGAST #4959) but no wall clock: `now` and
+`now_unix_ms` are Linux's. For elapsed-time measurement use
 [timer](#timer)'s monotonic clock: the wall clock can jump.
 
 | Function | Signature | Description |

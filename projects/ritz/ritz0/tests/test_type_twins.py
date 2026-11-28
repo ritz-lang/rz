@@ -375,3 +375,27 @@ def two_imported_pub_twins_are_refused(compiler, tmp_path):
             "fn main() -> i32\n    make() as i32 + make_b()\n")
     _refused(compiler, tmp_path, {"pa": pa, "pb": pb, "main": main}, "main",
              "Conflicting struct definition for 'Hit'")
+
+
+@_row
+def list_deps_renames_a_twin_without_llvmlite(compiler, tmp_path):
+    """The builder image's ritz1_selfhosted build resolves imports with
+    list_deps.py and has no llvmlite (#4959). A twin's rename hashes its
+    file (file_digest), which must not import the llvmlite emitter: an
+    importer of ritzlib.command that defines its own `Command` (Buddhafinger)
+    otherwise fails "No module named 'llvmlite'". list_deps.py is ritz0's
+    resolver whichever compiler builds, so the row runs once, on ritz0's leg."""
+    if compiler != "ritz0":
+        return
+    _write(tmp_path, {"ta": TA, "ea": EA, "t": T_OWN})
+    block = tmp_path / "block" / "llvmlite"
+    block.mkdir(parents=True)
+    (block / "__init__.py").write_text("raise ImportError('llvmlite blocked')\n")
+    env = dict(os.environ, RITZ_PATH=f"{RITZ_ROOT}:{tmp_path}",
+               PYTHONPATH=str(block.parent))
+    proc = subprocess.run(
+        ["python3", str(RITZ_ROOT / "ritz0" / "list_deps.py"), str(tmp_path / "t.ritz"),
+         "--project-root", str(tmp_path)],
+        capture_output=True, text=True, env=env, timeout=120)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "ta.ritz" in proc.stdout

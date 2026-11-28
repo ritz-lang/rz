@@ -60,8 +60,9 @@ def file_digest(path: str) -> str:
     sha256 of symbol_file_key, as a private fn's symbol (AGAST #1858).  Only
     unique within one compile; ritz1 spells its own (type_twins.ritz)."""
     import hashlib
-    from emitter_llvmlite import symbol_file_key
-    return hashlib.sha256(symbol_file_key(path).encode()).hexdigest()[:8]
+    # module_interface's, not emitter_llvmlite's: list_deps.py runs this
+    # where llvmlite is absent (the builder image, #4959).
+    return hashlib.sha256(module_interface.symbol_file_key(path).encode()).hexdigest()[:8]
 
 
 def _rename_uses(node, name: str, new: str, seen: Set[int]) -> None:
