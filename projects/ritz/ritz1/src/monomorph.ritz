@@ -28,6 +28,8 @@ import ritzlib.io
 import ritzlib.str
 import ritzlib.memory
 import ritzlib.string  # strview_join2 (AGAST #4915)
+import ritzlib.gvec    # split_mangled_args' Vec<StrView> (AGAST #4991)
+import ritzlib.option
 
 # ============================================================================
 # MonoCtx: the pass's state (AGAST #4454)
@@ -977,19 +979,6 @@ pub fn find_dollar_sign(name: StrView) -> i32
             return i
     return -1
 
-# AGAST #1906: no fixed cap on type arguments (it was 8, and a 9th dropped the
-# instantiation, so the program failed at link).  Every argument starts with
-# its own `$`, so the suffix's `$` count bounds the argument count; callers
-# size split_mangled_args' starts/lens buffers with it.
-pub fn mangled_arg_capacity(suffix: StrView) -> i32
-    var n: i32 = 0
-    for i in 0..(suffix.len as i32)
-        if suffix.get(i) == '$'   # '$'
-            n = n + 1
-    if n == 0
-        return 1
-    n
-
 pub fn count_type_params(tp: *TypeParam) -> i32
     var n: i32 = 0
     var cur: *TypeParam = tp
@@ -1060,28 +1049,38 @@ pub fn mangled_arg_end(ctx: *ParseCtx, m: *Module, s: StrView, pos: i32) -> i32
         end = mangled_arg_end(ctx, m, s, end + 1)
     end
 
-# Split a suffix "$a1$a2..." into its top-level arguments.  Each
-# mangled_arg(suffix, starts, lens, i) is itself a one-argument suffix "$ai",
-# the form parse_type_from_suffix / get_type_name_from_suffix take.  Returns
-# the argument count, or -1 for a malformed suffix.  starts/lens must hold
-# mangled_arg_capacity(suffix) entries.
-pub fn split_mangled_args(ctx: *ParseCtx, m: *Module, suffix: StrView, starts: *i32, lens: *i32) -> i32
-    var n: i32 = 0
+# A suffix "$a1$a2..." split into its top-level arguments, each itself a
+# one-argument suffix "$ai", the form parse_type_from_suffix /
+# get_type_name_from_suffix take (`.skip(1)` of it is the argument without its
+# `$`); None for a malformed suffix.  No cap on the count (AGAST #1906: it was
+# 8, and a 9th dropped the instantiation).
+pub fn split_mangled_args(ctx: *ParseCtx, m: *Module, suffix: StrView) -> Option<Vec<StrView>>
+    var args: Vec<StrView> = vec_new<StrView>()
     var pos: i32 = 0
     while pos < suffix.len
-        if suffix.get(pos) != '$'   # '$'
-            return -1
+        if suffix.get(pos) != '$'
+            return None
         let end: i32 = mangled_arg_end(ctx, m, suffix, pos + 1)
-        *(starts + n) = pos
-        *(lens + n) = end - pos
-        n = n + 1
+        args.push(suffix.skip(pos).take(end - pos))
         pos = end
-    n
+    Some(args)
 
-# Argument `i` of a suffix split_mangled_args split: the one-argument suffix
-# "$ai" (AGAST #4773).  `.skip(1)` of it is the argument without its `$`.
-pub fn mangled_arg(suffix: StrView, starts: *i32, lens: *i32, i: i32) -> StrView
-    suffix.skip(*(starts + i) as i64).take(*(lens + i) as i64)
+# split_mangled_args for a template of `n` parameters: None unless the suffix
+# splits into exactly `n` arguments.
+pub fn mangled_args_of(ctx: *ParseCtx, m: *Module, suffix: StrView, n: i32) -> Option<Vec<StrView>>
+    let args: Vec<StrView> = split_mangled_args(ctx, m, suffix)?
+    if args.len() != n as i64
+        return None
+    Some(args)
+
+# An instance's `n` arguments, as mangled_args_of, except that one parameter
+# takes the whole suffix (`Slot$Slot$i32`, `Bag$Bag$Nope`).
+pub fn instance_args(ctx: *ParseCtx, m: *Module, suffix: StrView, n: i32) -> Option<Vec<StrView>>
+    if n == 1
+        var one: Vec<StrView> = vec_new<StrView>()
+        one.push(suffix)
+        return Some(one)
+    mangled_args_of(ctx, m, suffix, n)
 
 # Index of the type parameter named (name, len), or -1.
 pub fn type_param_index(tp: *TypeParam, name_sv: StrView) -> i32
@@ -1967,7 +1966,7 @@ pub fn impl_method_named(ib: *ImplBlock, meth: StrView) -> *FnDef
 # too, and the outer `.unwrap_or` wanted every Option/Result instance an
 # import names instead of just the one its receiver actually is.  Each
 # param now takes its own argument out of `tn`'s suffix, by position
-# (split_mangled_args / mangled_arg, as clone_struct_fields_multi already
+# (split_mangled_args, as clone_struct_fields_multi already
 # does for a struct's own fields), not just the sole one a 1-param impl has.
 fn method_ret_at(ctx: *ParseCtx, m: *Module, ib: *ImplBlock, f: *FnDef, tn: StrView, d: i32) -> StrView
     let rn: StrView = f.return_type_name
@@ -1981,23 +1980,19 @@ fn method_ret_at(ctx: *ParseCtx, m: *Module, ib: *ImplBlock, f: *FnDef, tn: StrV
     if idx < 0 and rd < 0
         return rn   # a concrete type, no param to substitute
     let suffix: StrView = tn.skip(d as i64)
-    let cap: i32 = mangled_arg_capacity(suffix)
-    let starts: *i32 = malloc((cap as i64) * 4) as *i32
-    let lens: *i32 = malloc((cap as i64) * 4) as *i32
-    let got: i32 = split_mangled_args(ctx, m, suffix, starts, lens)
-    var result: StrView = strview_empty()
-    if got == count_type_params(tp)
-        if idx >= 0
-            # `-> T`: the instance's own argument at T's position.
-            result = mangled_arg(suffix, starts, lens, idx).skip(1)
-        else
+    match split_mangled_args(ctx, m, suffix)
+        Some(args) =>
+            if args.len() != count_type_params(tp) as i64
+                return strview_empty()
+            if idx >= 0
+                # `-> T`: the instance's own argument at T's position.
+                return args.get(idx as i64).skip(1)
             let pidx: i32 = type_param_index(tp, rn.skip(rd + 1))
-            if pidx >= 0
-                # `-> Base$T`: Base at T's own argument.
-                result = strview_join2(rn.take(rd as i64), mangled_arg(suffix, starts, lens, pidx))   # AGAST #4915
-    free(starts as *u8)
-    free(lens as *u8)
-    result
+            if pidx < 0
+                return strview_empty()
+            # `-> Base$T`: Base at T's own argument.
+            strview_join2(rn.take(rd as i64), args.get(pidx as i64))   # AGAST #4915
+        None => strview_empty()
 
 # AGAST #2318: an untyped receiver becomes the typed one it means: bare `self`
 # (param_self) is `self: T`, and bare `self:&` (param_self_lent) is `self:& T`,

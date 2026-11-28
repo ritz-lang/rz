@@ -107,25 +107,37 @@ pub fn wrapping_check(sm: *Sema, e: *Expr)
 # 9223372036854775807 + 1` is an overflow there too).  A u64-only literal or
 # const is not folded.
 
-# 0: computes; 1: overflow; 2: division by zero; 3: shift count out of range.
-fn ca_trap(e: *Expr, a: i64, b: i64) -> i32
+# What an integer operation on constants can only do: compute, or stop the
+# program.  The emitter's constant check (emitter_expr_arith const_trap) and
+# Sema's (const_arith_check, below) give the same answer in the same words.
+pub enum Trap
+    Safe
+    Overflow
+    DivideByZero
+    ShiftRange
+
+# The message a trap is reported with, up to the operator: `<text> `<op>``.
+pub fn trap_text(t: Trap) -> StrView
+    match t
+        Trap.Overflow => "integer overflow in"
+        Trap.DivideByZero => "division by zero in"
+        Trap.ShiftRange => "shift count out of range in"
+        Trap.Safe => ""   # nothing stops: never printed
+
+# What `a op b` does, folded as signed i64.
+fn ca_trap(e: *Expr, a: i64, b: i64) -> Trap
     match e.op
         OpKind.Add | OpKind.Sub | OpKind.Mul =>
-            if e.wrapping == 1
-                return 0
-            if int_op_overflows(e.op, a, b, 64, 0) == 1
-                return 1
-            return 0
+            if e.wrapping == 0 and int_op_overflows(e.op, a, b, 64, 0) == 1
+                return Trap.Overflow
         OpKind.Div | OpKind.Mod =>
             if b == 0
-                return 2
-            return 0
+                return Trap.DivideByZero
         OpKind.Shl | OpKind.Shr =>
             if b < 0 or b >= 64
-                return 3
-            return 0
+                return Trap.ShiftRange
         _ => pass
-    0
+    Trap.Safe
 
 # `a op b`, wrapping, for an op ca_value folds; None for any other op.
 pub fn ca_apply(e: *Expr, a: i64, b: i64) -> Option<i64>
@@ -186,14 +198,14 @@ fn ca_value(sm: *Sema, e: *Expr) -> Option<i64>
             return None
     let a: i64 = ca_value(sm, e.left)?
     let b: i64 = ca_value(sm, e.right)?
-    if ca_trap(e, a, b) != 0
+    if ca_trap(e, a, b) != Trap.Safe
         return None
     ca_apply(e, a, b)
 
-# The trap of `e` itself (ca_trap), its operands constant; 0 if none.
-fn ca_own_trap(sm: *Sema, e: *Expr) -> i32
+# The trap of `e` itself (ca_trap), its operands constant; Safe if none.
+fn ca_own_trap(sm: *Sema, e: *Expr) -> Trap
     if e == null or e.kind != ExprKind.Binary
-        return 0
+        return Trap.Safe
     match ca_value(sm, e.left)
         Some(a) =>
             match ca_value(sm, e.right)
@@ -201,7 +213,7 @@ fn ca_own_trap(sm: *Sema, e: *Expr) -> i32
                     return ca_trap(e, a, b)
                 None => pass
         None => pass
-    0
+    Trap.Safe
 
 # The innermost constant operation in `e` that can only trap; null if none.
 pub fn const_arith_site(sm: *Sema, e: *Expr) -> *Expr
@@ -217,7 +229,7 @@ pub fn const_arith_site(sm: *Sema, e: *Expr) -> *Expr
     let r: *Expr = const_arith_site(sm, e.right)
     if r != null
         return r
-    if ca_own_trap(sm, e) != 0
+    if ca_own_trap(sm, e) != Trap.Safe
         return e
     null
 
@@ -240,15 +252,8 @@ fn ca_op(op: OpKind) -> StrView
 
 # sema_walk calls this for every expression: refuse `e` if it is such an operation.
 pub fn const_arith_check(sm: *Sema, e: *Expr)
-    let trap: i32 = ca_own_trap(sm, e)
-    if trap == 0
+    let trap: Trap = ca_own_trap(sm, e)
+    if trap == Trap.Safe
         return
     sema_error_at(sm, e.span.line, e.span.col)
-    if trap == 1
-        eprints("integer overflow in `")
-    else if trap == 2
-        eprints("division by zero in `")
-    else
-        eprints("shift count out of range in `")
-    eprints(ca_op(e.op))
-    eprints("`\n")
+    eprint("{trap_text(trap)} `{ca_op(e.op)}`\n")

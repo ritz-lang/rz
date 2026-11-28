@@ -30,6 +30,7 @@ import ritzlib.strview    # strview_eq (name_eq)
 import ast
 import types
 import ast_helpers   # enum_find / enum_variant_* (AGAST #1660)
+pub import ast_helpers { VariantAt, VariantClash, VariantOwner }   # the variant queries' answers (AGAST #4991)
 
 
 # AGAST #4404: N.  Sema's annotation on an Expr (ast.ritz's Expr.sema_ty),
@@ -287,28 +288,55 @@ pub fn ptr_field_elem_kind(field: *StructField) -> TypeKind
         return t
     return TypeKind.Unknown
 
-# Width in bits a scalar type code is stored at (see tagged_enum_scalar_bits).
-pub fn type_code_scalar_bits(t: TypeKind, signed: *i32) -> i32
-    *signed = 1
+# The width (8, 16, 32 or 64) an integer is stored or computed at, and its
+# signedness: whether it sign- or zero-extends back to ritz1's i64 registers.
+pub struct IntShape
+    bits: i32
+    unsigned: bool
+
+impl IntShape
+    # The integer kind of this shape; Void for a width that is none.
+    pub fn kind(self: IntShape) -> TypeKind
+        match self.bits
+            8 => if self.unsigned then TypeKind.U8 else TypeKind.I8
+            16 => if self.unsigned then TypeKind.U16 else TypeKind.I16
+            32 => if self.unsigned then TypeKind.U32 else TypeKind.I32
+            64 => if self.unsigned then TypeKind.U64 else TypeKind.I64
+            _ => TypeKind.Void
+
+    # kind() of a shape narrower than i64; Void for i64 / u64.
+    pub fn narrow_kind(self: IntShape) -> TypeKind
+        if self.bits >= 64
+            return TypeKind.Void
+        self.kind()
+
+# The shape `l op r` computes at, from its operands' (ritz0's _int_shape): the
+# wider operand's, or at one width unsigned if either is.  A shift is its left
+# operand's sign at the wider width: the count never makes it unsigned.
+pub fn int_shape_join(op: OpKind, l: IntShape, r: IntShape) -> IntShape
+    if op == OpKind.Shl or op == OpKind.Shr
+        let bits: i32 = if r.bits > l.bits then r.bits else l.bits
+        return IntShape { bits: bits, unsigned: l.unsigned }
+    if l.bits > r.bits
+        return l
+    if r.bits > l.bits
+        return r
+    IntShape { bits: l.bits, unsigned: l.unsigned or r.unsigned }
+
+# The width a scalar type code is stored at (see tagged_enum_scalar_bits): 64,
+# signed, for i64 / u64 / pointers / anything else.
+pub fn type_code_scalar_bits(t: TypeKind) -> IntShape
     match t
-        TypeKind.I8 =>
-            return 8
-        TypeKind.I16 =>
-            return 16
-        TypeKind.I32 =>
-            return 32
-        _ => pass
-    *signed = 0
-    match t
-        TypeKind.U8 | TypeKind.Bool =>
-            return 8
-        TypeKind.U16 =>
-            return 16
-        TypeKind.U32 =>
-            return 32
-        _ => pass
-    *signed = 1
-    64
+        TypeKind.I8 => IntShape { bits: 8, unsigned: false }
+        TypeKind.I16 => IntShape { bits: 16, unsigned: false }
+        TypeKind.I32 => IntShape { bits: 32, unsigned: false }
+        TypeKind.U8 | TypeKind.Bool => IntShape { bits: 8, unsigned: true }
+        TypeKind.U16 => IntShape { bits: 16, unsigned: true }
+        TypeKind.U32 => IntShape { bits: 32, unsigned: true }
+        # Not a narrow integer: i64, u64, a float, a pointer or an aggregate is
+        # held in the i64 slot, so `_` is "none of the above", not a table row
+        # a new TypeKind could silently land in (REVIEW.md A11).
+        _ => IntShape { bits: 64, unsigned: false }
 
 # Tracker index of the non-generic user enum `name`, or -1.
 pub fn user_enum_index(ctx: *ParseCtx, name: StrView) -> i32
@@ -371,12 +399,12 @@ pub fn user_enum_tuple_field(ctx: *ParseCtx, name_sv: StrView, sel: i32) -> *Str
 pub fn user_variant_ctor_enum(ctx: *ParseCtx, e: *Expr) -> StrView
     if e == null or e.kind != ExprKind.Call
         return strview_empty()
-    var vi: i32 = 0
-    var other: i32 = 0
-    let ei: i32 = enum_of_variant_unique(ctx, e.func_name, @vi, @other)
-    if ei < 0
-        return strview_empty()
-    let kind: i32 = enum_variant_kind(ctx, ei, vi)
+    var at: VariantAt = VariantAt { enum_idx: 0, variant: 0 }
+    match enum_of_variant_unique(ctx, e.func_name).unique()
+        Some(v) => at = v
+        None => return strview_empty()
+    let ei: i32 = at.enum_idx
+    let kind: i32 = enum_variant_kind(ctx, ei, at.variant)
     if kind == ENUM_VARIANT_UNIT
         if e.args != null
             return strview_empty()
@@ -1231,16 +1259,7 @@ pub fn array_ptr_elem_name(loc: *LocalVar) -> StrView
 
 # =========================================================================
 # The variant-constructor queries (AGAST #4391; moved from emitter_core).
-# Variant `variant` of the user enum at index `enum_idx` (enum_name_at's).
-pub struct VariantAt
-    enum_idx: i32
-    variant: i32
-
-# The two enums a variant name is ambiguous between, as enum indices: the
-# alphabetically first two that declare it (enum_of_variant_unique's -2).
-pub struct VariantClash
-    first: i32
-    second: i32
+# VariantAt / VariantClash are ast_helpers', beside enum_of_variant_unique.
 
 # AGAST #4153: the variant the call `e` names, when it is a variant of one
 # user enum given a list user_variant_ctor_enum leaves to a fn of that name:
@@ -1249,12 +1268,8 @@ pub struct VariantClash
 pub fn user_variant_ctor_miscounted(ctx: *ParseCtx, e: *Expr) -> Option<VariantAt>
     if e == null or e.kind != ExprKind.Call
         return None
-    var vi: i32 = 0
-    var other: i32 = 0
-    let ei: i32 = enum_of_variant_unique(ctx, e.func_name, @vi, @other)
-    if ei < 0
-        return None
-    let kind: i32 = enum_variant_kind(ctx, ei, vi)
+    let at: VariantAt = enum_of_variant_unique(ctx, e.func_name).unique()?
+    let kind: i32 = enum_variant_kind(ctx, at.enum_idx, at.variant)
     var miscounted: bool = false
     if kind == ENUM_VARIANT_UNIT
         miscounted = e.args != null
@@ -1262,18 +1277,16 @@ pub fn user_variant_ctor_miscounted(ctx: *ParseCtx, e: *Expr) -> Option<VariantA
         miscounted = e.args == null
     if not miscounted
         return None
-    Some(VariantAt { enum_idx: ei, variant: vi })
+    Some(at)
 
 # AGAST #2039: a call `B()` / `Holds(x)` whose callee name two or more
 # non-generic enums declare as a variant: the two enums to name, else None.
 pub fn user_variant_ctor_ambiguous(ctx: *ParseCtx, e: *Expr) -> Option<VariantClash>
     if e == null or e.kind != ExprKind.Call
         return None
-    var a: i32 = 0
-    var b: i32 = 0
-    if enum_of_variant_unique(ctx, e.func_name, @a, @b) != 0 - 2
-        return None
-    Some(VariantClash { first: a, second: b })
+    match enum_of_variant_unique(ctx, e.func_name)
+        VariantOwner.Clash(c) => Some(c)
+        _ => None
 
 # =========================================================================
 # Helper: find the leftmost/base expression in a chain of binary ops

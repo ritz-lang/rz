@@ -19,6 +19,7 @@ import emitter_expr_access   # emit_whole_array_error (AGAST #2287)
 import ref_check           # ref_temp_call (AGAST #3050)
 import ownership           # own_temp_slot_of, own_lend_temps (AGAST #3050)
 import narrowing           # emit_narrow_operand (AGAST #3225)
+import wrapping            # Trap, trap_text: Sema's constant check gives the same (AGAST #4991)
 import emitter_match
 import float_slot            # fs_literal_only (AGAST #4285)
 import ritzlib.cstr
@@ -362,10 +363,8 @@ fn emit_binary_op(s: *EmitterState, e: *Expr) -> i32
     # AGAST #3063: so is one `==` / `!=` reads: `(a + a) == 144` on a u8 of 200.
     var unsigned: bool = false
     if e.op == OpKind.Div or e.op == OpKind.Mod or e.op == OpKind.Lt or e.op == OpKind.Gt or e.op == OpKind.Le or e.op == OpKind.Ge or e.op == OpKind.Eq or e.op == OpKind.Ne
-        var lu: i32 = 0
-        var ru: i32 = 0
-        let lb: i32 = int_operand_shape(s, e.left, @lu)
-        let rb: i32 = int_operand_shape(s, e.right, @ru)
+        let lshape: IntShape = int_operand_shape(s, e.left)
+        let rshape: IntShape = int_operand_shape(s, e.right)
         let wider: TypeKind = wider_slot_type(s, e)
         if wider != TypeKind.Void
             # AGAST #3225: in a wider slot `/` and `%` run at the slot's type,
@@ -377,16 +376,17 @@ fn emit_binary_op(s: *EmitterState, e: *Expr) -> i32
             if wb == 64 and wu == 1
                 unsigned = true
         else
-            left_reg = emit_narrow_operand(s, e.left, left_reg, lb, lu == 1)
-            scaled_right = emit_narrow_operand(s, e.right, scaled_right, rb, ru == 1)
-            if (lb == 64 and lu == 1) or (rb == 64 and ru == 1)
+            left_reg = emit_narrow_operand(s, e.left, left_reg, lshape.bits, lshape.unsigned)
+            scaled_right = emit_narrow_operand(s, e.right, scaled_right, rshape.bits, rshape.unsigned)
+            if (lshape.bits == 64 and lshape.unsigned) or (rshape.bits == 64 and rshape.unsigned)
                 unsigned = true
 
     # AGAST #2356: `>>` follows the left operand alone, never the count.
-    var shr_u: i32 = 0
+    var shr_u: bool = false
     if e.op == OpKind.Shr
-        let shr_bits: i32 = int_operand_shape(s, e.left, @shr_u)
-        left_reg = emit_narrow_operand(s, e.left, left_reg, shr_bits, shr_u == 1)
+        let shr: IntShape = int_operand_shape(s, e.left)
+        shr_u = shr.unsigned
+        left_reg = emit_narrow_operand(s, e.left, left_reg, shr.bits, shr.unsigned)
 
     # AGAST #1869: a failing `assert a OP b` prints the two operands, as the
     # i64s this compare reads (not a re-evaluation; see emit_assert_stmt).
@@ -401,7 +401,7 @@ fn emit_binary_op(s: *EmitterState, e: *Expr) -> i32
     if checked >= 0
         return checked
 
-    let opcode: StrView = int_binop_opcode(e.op, unsigned, shr_u != 0)
+    let opcode: StrView = int_binop_opcode(e.op, unsigned, shr_u)
     if unnamed(opcode)
         emit_ir_error_sv(s, e.span, "no integer opcode for this binary operator")
         return 0
@@ -417,13 +417,13 @@ fn emit_binary_op(s: *EmitterState, e: *Expr) -> i32
     # a store to that type would.  ritz0 stops its slot walk instead; the two
     # agree because this read-back is what that store would do.
     if e.wrapping == 1
-        var wuns: i32 = 0
-        let wbits: i32 = int_operand_shape(s, e, @wuns)
+        let wshape: IntShape = int_operand_shape(s, e)
+        let wbits: i32 = wshape.bits
         if wbits < 64
             let wrapped_low: i32 = next_reg(s)
             format_into(s, "  %.{wrapped_low} = trunc i64 %.{result} to i{wbits}\n")
             let wrapped_wide: i32 = next_reg(s)
-            let extend: StrView = if wuns == 1 then "zext" else "sext"
+            let extend: StrView = if wshape.unsigned then "zext" else "sext"
             format_into(s, "  %.{wrapped_wide} = {extend} i{wbits} %.{wrapped_low} to i64\n")
             return wrapped_wide
 
@@ -561,8 +561,7 @@ fn wider_slot_type(s: *EmitterState, e: *Expr) -> TypeKind
     let bits: i32 = ty_bits(t)
     if bits <= 1
         return TypeKind.Void
-    var uns: i32 = 0
-    if bits <= int_operand_shape(s, e, @uns)
+    if bits <= int_operand_shape(s, e).bits
         return TypeKind.Void
     t
 
@@ -1549,9 +1548,8 @@ fn emit_unary_bitnot(s: *EmitterState, e: *Expr) -> i32
     # AGAST #3225: `~m` on a u32 of 0 is 4294967295, not the i64's -1, in
     # whatever it lands in: a wider slot (`let w: i64 = ~m`) or a sum that
     # runs there (`~m + 1`) reads it as is, so it's brought back here.
-    var not_uns: i32 = 0
-    let not_bits: i32 = int_operand_shape(s, e.operand, @not_uns)
-    return emit_narrow_operand(s, e, result, not_bits, not_uns == 1)
+    let shape: IntShape = int_operand_shape(s, e.operand)
+    return emit_narrow_operand(s, e, result, shape.bits, shape.unsigned)
 
 
 # =============================================================================
@@ -1599,39 +1597,16 @@ fn ovf_op_index(op: OpKind) -> Option<i32>
         OpKind.Mul => Some(2)
         _ => None
 
-# Why a checked operation stops the program, as ritz0 words it.
-enum Trap
-    Safe
-    Overflow
-    DivideByZero
-    ShiftRange
-
-fn trap_text(t: Trap) -> StrView
-    match t
-        Trap.Overflow => "integer overflow in"
-        Trap.DivideByZero => "division by zero in"
-        Trap.ShiftRange => "shift count out of range in"
-        Trap.Safe => ""   # nothing stops: never printed
-
-# The type an operation runs at: its width (8, 16, 32 or 64) and signedness.
-struct OperandType
-    bits: i32
-    unsigned: bool
-
 # What `e` runs at: its wider slot's type, else its operands' (int_operand_shape,
-# ritz0's unified operand type).
-fn ovf_op_type(s: *EmitterState, e: *Expr) -> OperandType
-    var bits: i32 = 0
-    var uns: i32 = 0
+# ritz0's unified operand type); a width other than 8, 16 or 32 is 64.
+fn ovf_op_type(s: *EmitterState, e: *Expr) -> IntShape
     let wider: TypeKind = wider_slot_type(s, e)
-    if wider != TypeKind.Void
-        uns = ty_is_unsigned(wider)
-        bits = ty_bits(wider)
-    else
-        bits = int_operand_shape(s, e, @uns)
-    if bits != 8 and bits != 16 and bits != 32
-        bits = 64
-    OperandType { bits: bits, unsigned: uns == 1 }
+    var shape: IntShape = IntShape { bits: ty_bits(wider), unsigned: ty_is_unsigned(wider) == 1 }
+    if wider == TypeKind.Void
+        shape = int_operand_shape(s, e)
+    if shape.bits != 8 and shape.bits != 16 and shape.bits != 32
+        shape.bits = 64
+    shape
 
 # The minimum of the signed `bits`-wide type; `-%` because at 64 bits it is
 # 0 -% i64::MIN, which wraps to itself (LARB R63).
@@ -1693,7 +1668,7 @@ fn ovf_const_operand(s: *EmitterState, e: *Expr) -> Option<i64>
 # What a constant `e` can only do: stop the program (ritz0's
 # _check_constant_arith, _guard_division and _guard_shift_count on two
 # constants, one, the count, for a shift), or nothing.
-fn const_trap(s: *EmitterState, e: *Expr, ty: OperandType) -> Trap
+fn const_trap(s: *EmitterState, e: *Expr, ty: IntShape) -> Trap
     let right: Option<i64> = ovf_const_operand(s, e.right)
     var b: i64 = 0
     match right
@@ -1724,7 +1699,7 @@ fn const_trap(s: *EmitterState, e: *Expr, ty: OperandType) -> Trap
 
 # Refuse a constant `e` whose operation can only stop the program: true if
 # refused.
-fn ovf_const_refused(s: *EmitterState, e: *Expr, ty: OperandType) -> bool
+fn ovf_const_refused(s: *EmitterState, e: *Expr, ty: IntShape) -> bool
     let trap: Trap = const_trap(s, e, ty)
     if trap == Trap.Safe
         return false
@@ -1758,7 +1733,7 @@ fn ovf_checked_arith(s: *EmitterState, e: *Expr, left: i32, right: i32) -> i32
         None =>
             emit_ir_error_sv(s, e.span, "no overflow check for this operator")
             return 0
-    let ty: OperandType = ovf_op_type(s, e)
+    let ty: IntShape = ovf_op_type(s, e)
     let bits: i32 = ty.bits
     if ovf_const_refused(s, e, ty)
         return 0
@@ -1797,7 +1772,7 @@ fn ovf_icmp(s: *EmitterState, pred: StrView, reg: i32, value: i64) -> i32
 # The operands are already read back at that type (emit_expr_binary).  False
 # if the operation was refused.
 fn ovf_division_guard(s: *EmitterState, e: *Expr, left: i32, right: i32) -> bool
-    let ty: OperandType = ovf_op_type(s, e)
+    let ty: IntShape = ovf_op_type(s, e)
     if ovf_const_refused(s, e, ty)
         return false
     ovf_guard(s, e, ovf_icmp(s, "eq", right, 0), Trap.DivideByZero)
@@ -1814,7 +1789,7 @@ fn ovf_division_guard(s: *EmitterState, e: *Expr, left: i32, right: i32) -> bool
 # catches a negative count too: as a u64 it is far above the width.  False if
 # the operation was refused.
 fn ovf_shift_guard(s: *EmitterState, e: *Expr, count: i32) -> bool
-    let ty: OperandType = ovf_op_type(s, e)
+    let ty: IntShape = ovf_op_type(s, e)
     if ovf_const_refused(s, e, ty)
         return false
     ovf_guard(s, e, ovf_icmp(s, "uge", count, ty.bits as i64), Trap.ShiftRange)

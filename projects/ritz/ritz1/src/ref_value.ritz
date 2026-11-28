@@ -1390,13 +1390,12 @@ fn rv_walk_struct(sm: *Sema, e: *Expr)
         rv_walk(sm, fi.value)
         fi = fi.next
 
-# The enum a qualified variant `E.V(args)` names, with V's index in *vi; -1
-# when `e` isn't one (qualified_variant).
-fn rv_qualified_variant(sm: *Sema, e: *Expr, vi: *i32) -> i32
+# The variant a qualified `E.V(args)` names; None when `e` isn't one
+# (qualified_variant).
+fn rv_qualified_variant(sm: *Sema, e: *Expr) -> Option<VariantAt>
     if rl_qualified_variant(sm, e) == 0
-        return 0 - 1
-    *vi = enum_variant_index(sm.pctx, e.left.ident, e.ident)
-    enum_find(sm.pctx, e.left.ident)
+        return None
+    Some(VariantAt { enum_idx: enum_find(sm.pctx, e.left.ident), variant: enum_variant_index(sm.pctx, e.left.ident, e.ident) })
 
 # The fn a named call `e` calls, as emit_call does: a local named like a fn is
 # the local (#2407, #2417), and `C_bump(c)` of a `self:& C` lends c (#3278).
@@ -1432,11 +1431,9 @@ fn rv_walk(sm: *Sema, e: *Expr)
                 return
             let en: StrView = user_variant_ctor_enum(sm.pctx, e)
             if en.ptr != null
-                var vi: i32 = 0
-                var other: i32 = 0
-                let ei: i32 = enum_of_variant_unique(sm.pctx, e.func_name, @vi, @other)
-                if ei >= 0
-                    rv_payload(sm, e.args, ei, vi)
+                match enum_of_variant_unique(sm.pctx, e.func_name).unique()
+                    Some(v) => rv_payload(sm, e.args, v.enum_idx, v.variant)
+                    None => pass
                 rv_walk_list(sm, e.args)
                 return
             let f: *FnDef = rv_call_def(sm, e)
@@ -1446,12 +1443,12 @@ fn rv_walk(sm: *Sema, e: *Expr)
             rv_check_lent_escape(sm, e.args, f)
             rv_args(sm, e.args, f, p)
         ExprKind.Method =>
-            var qv: i32 = 0
-            let qe: i32 = rv_qualified_variant(sm, e, @qv)
-            if qe >= 0
-                rv_payload(sm, e.args, qe, qv)
-                rv_walk_list(sm, e.args)
-                return
+            match rv_qualified_variant(sm, e)
+                Some(q) =>
+                    rv_payload(sm, e.args, q.enum_idx, q.variant)
+                    rv_walk_list(sm, e.args)
+                    return
+                None => pass
             rv_walk(sm, e.left)
             var mp: *Param = null
             let m: *FnDef = rs_method_def(sm, e)
@@ -1688,53 +1685,52 @@ fn rv_decl_loc(stmt: *Stmt, loc: *LocalVar)
 
 # The LocalVar the emitter's inference gives an un-annotated `let x = init`,
 # as far as Sema can tell it: the reference its view makes it (type_ref_view_let),
-# else the type of `init`, else let_check's reading of the binding.  `v` was
-# just bound.
-fn rv_infer_loc(sm: *Sema, stmt: *Stmt, v: *SemaVar, loc: *LocalVar, n: *RsNote) -> i32
+# else the type of `init`, else let_check's reading of the binding; None when
+# none tells.  `v` was just bound; `n` is its note, n.ptr_pointee set here.
+fn rv_infer_loc(sm: *Sema, stmt: *Stmt, v: *SemaVar, n: *RsNote) -> Option<LocalVar>
+    var loc: LocalVar = n.loc
     let name: StrView = stmt.var_name
     # bool_kind can't type the initialiser (BK_UNSURE): the emitter's local
     # says nothing then.
     if v.bk == 0
-        rs_loc_new(loc, name, TypeKind.I64, strview_empty(), TypeKind.I64, 0, TypeKind.Void)
-        lv_set_bk_unsure(loc, 1)
-        return 1
-    if rv_infer_nd_addr(sm, stmt.var_init, loc) == 1 or rv_infer_base_ptr_array(sm, stmt.var_init, loc) == 1
+        rs_loc_new(@loc, name, TypeKind.I64, strview_empty(), TypeKind.I64, 0, TypeKind.Void)
+        lv_set_bk_unsure(@loc, 1)
+        return Some(loc)
+    if rv_infer_nd_addr(sm, stmt.var_init, @loc) == 1 or rv_infer_base_ptr_array(sm, stmt.var_init, @loc) == 1
         loc.name = name
-        return 1
+        return Some(loc)
     if RV_DECL_KIND != TypeKind.Void
-        rs_loc_new(loc, name, RV_DECL_KIND, RV_DECL_REF.name, RV_DECL_REF.pointee, 0, TypeKind.Void)
+        rs_loc_new(@loc, name, RV_DECL_KIND, RV_DECL_REF.name, RV_DECL_REF.pointee, 0, TypeKind.Void)
         n.ptr_pointee = RV_DECL_REF.ptr_pointee
-        rv_loc_pointee_array(loc, RV_DECL_REF.ref_size, RV_DECL_REF.ref_elem)
-        if lv_pointee_type(loc) == TypeKind.Array
-            lv_set_pointee_array_shape(loc, RV_DECL_REF.ref_shape)
-        return 1
+        rv_loc_pointee_array(@loc, RV_DECL_REF.ref_size, RV_DECL_REF.ref_elem)
+        if lv_pointee_type(@loc) == TypeKind.Array
+            lv_set_pointee_array_shape(@loc, RV_DECL_REF.ref_shape)
+        return Some(loc)
     if RV_DECL_INIT_OK == 1
         let a: *RefTy = @RV_DECL_INIT
         if ref_is_pointer(a.kind) == 1
-            rs_loc_new(loc, name, a.kind, a.name, a.pointee, 0, TypeKind.Void)
+            rs_loc_new(@loc, name, a.kind, a.name, a.pointee, 0, TypeKind.Void)
             n.ptr_pointee = a.ptr_pointee
-            rv_loc_pointee_array(loc, a.ref_size, a.ref_elem)
-            if lv_pointee_type(loc) == TypeKind.Array
-                lv_set_pointee_array_shape(loc, a.ref_shape)
-            return 1
+            rv_loc_pointee_array(@loc, a.ref_size, a.ref_elem)
+            if lv_pointee_type(@loc) == TypeKind.Array
+                lv_set_pointee_array_shape(@loc, a.ref_shape)
+            return Some(loc)
         if a.kind == TypeKind.Array
-            rs_loc_new(loc, name, TypeKind.Array, a.name, TypeKind.I64, a.array_len, a.pointee)
-            lv_set_array_elem_pointee(loc, a.elem_pointee)
-            lv_set_array_shape(loc, a.shape)
-            return 1
+            rs_loc_new(@loc, name, TypeKind.Array, a.name, TypeKind.I64, a.array_len, a.pointee)
+            lv_set_array_elem_pointee(@loc, a.elem_pointee)
+            lv_set_array_shape(@loc, a.shape)
+            return Some(loc)
         if a.kind != TypeKind.Unknown and a.kind != TypeKind.Void and a.kind != TypeKind.PtrPtr
             var k: TypeKind = a.kind
             if k == TypeKind.Bool or v.bk == 1   # BK_BOOL: an i64 slot
                 k = TypeKind.I64
-            rs_loc_new(loc, name, k, a.name, TypeKind.I64, 0, TypeKind.Void)
+            rs_loc_new(@loc, name, k, a.name, TypeKind.I64, 0, TypeKind.Void)
             loc.is_bool = (v.bk == 1) as i32
-            return 1
+            return Some(loc)
     match rs_default_loc(sm, v)
-        Some(held) =>
-            *loc = held
-            return 1
+        Some(held) => return Some(held)
         None => pass
-    0
+    None
 
 # infer_array_ptr_let's `let q = h(p)`, `let q = h.r` and `let q = g`, of a
 # `*[N]T` a call returns or a field or global holds (base_ptr_array, #2329):
@@ -1831,7 +1827,11 @@ fn rv_note_decl(sm: *Sema, stmt: *Stmt)
         n.ptr_pointee = ref_decl_ptr_pointee(stmt)
         n.has_loc = 1
     else
-        n.has_loc = rv_infer_loc(sm, stmt, v, @n.loc, n)
+        match rv_infer_loc(sm, stmt, v, n)
+            Some(l) =>
+                n.loc = l
+                n.has_loc = 1
+            None => n.has_loc = 0
         # AGAST #4458: an un-annotated `let x = r.unwrap()` whose Option /
         # Result payload is a reference or pointer.  rv_infer_loc has no
         # unwrap rule and made a plain i64 image of it; let_check's

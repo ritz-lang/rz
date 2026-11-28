@@ -25,6 +25,7 @@ import ritzlib.sys
 import ritzlib.io
 import ritzlib.memory
 import ritzlib.option
+import ritzlib.gvec    # an instance's args, Vec<StrView> (split_mangled_args, AGAST #4991)
 import ritzlib.str
 import ritzlib.strview
 import ritzlib.string  # strview_join2 (AGAST #4915)
@@ -267,19 +268,10 @@ fn gi_instance_member_type(mono: *MonoCtx, m: *Module, sn: StrView, e: *Expr) ->
         if gi_is_prim(f.field_type) == 1
             return Some(gi_new(f.field_type, strview_empty(), TypeKind.Void))
         return None
-    let suffix: StrView = sn.skip(i)
-    let cap: i32 = mangled_arg_capacity(suffix)
-    let starts: *i32 = malloc((cap as i64) * 4) as *i32
-    let lens: *i32 = malloc((cap as i64) * 4) as *i32
-    var r: Option<GiType> = None
-    if split_mangled_args(mono.pctx, m, suffix, starts, lens) == count_type_params(st.type_params)
-        let tn_sv: StrView = substitute_params_in_mangled(mono, st.type_params, suffix, starts, lens, f.field_type_name)
-        # As a one-argument suffix: "$" + the substituted type's name (AGAST #4915).
-        let one: StrView = strview_join2("$", tn_sv)
-        r = gi_type_from_suffix(one)
-    free(starts as *u8)
-    free(lens as *u8)
-    r
+    let args: Vec<StrView> = mangled_args_of(mono.pctx, m, sn.skip(i), count_type_params(st.type_params))?
+    let tn_sv: StrView = substitute_params_in_mangled(mono, st.type_params, @args, f.field_type_name)
+    # As a one-argument suffix: "$" + the substituted type's name (AGAST #4915).
+    gi_type_from_suffix(strview_join2("$", tn_sv))
 
 # `b[i]`: a Vec's or Span's element, a `*T`'s T, or a `[N]E`'s or `*[N]E`'s E.
 fn gi_index_type(mono: *MonoCtx, m: *Module, e: *Expr) -> Option<GiType>
@@ -744,10 +736,10 @@ fn gi_type_variant_let(mono: *MonoCtx, m: *Module, s: *Stmt)
         return
     if name.ptr == null or gi_find_local(name) >= 0 or gi_fn_named(m, name) == 1
         return
-    var vi: i32 = 0
-    let ei: i32 = generic_enum_of_variant(mono.pctx, name, @vi)
-    if ei < 0
-        return
+    let at: VariantAt = match generic_enum_of_variant(mono.pctx, name)
+        Some(v) => v
+        None => return
+    let ei: i32 = at.enum_idx
     let en: StrView = enum_name_at(mono.pctx, ei)
     let en_sv: StrView = en
     if en_sv.eq("Option") or en_sv.eq("Result")
@@ -763,7 +755,7 @@ fn gi_type_variant_let(mono: *MonoCtx, m: *Module, s: *Stmt)
             return
         var b: GiBind
         gi_bind_init(@b, n)
-        var f: *StructField = enum_variant_fields(mono.pctx, ei, vi)
+        var f: *StructField = enum_variant_fields(mono.pctx, ei, at.variant)
         var arg: *Expr = args
         while f != null and arg != null
             gi_unify_field(mono, m, tps, f, arg, @b)
@@ -922,10 +914,10 @@ fn gi_slot_block(ctx: *ParseCtx, m: *Module, stmts: *Stmt, sn: StrView)
         _ => pass
 
 # Each by-value struct param of `params` is its argument's slot.  With
-# `tps`, the callee is generic and (suffix, starts, lens) its written args;
-# a null suffix, its args still inferred: only a param naming none of `tps`
-# is a slot (LARB R51a, #3431).
-fn gi_slot_args(mono: *MonoCtx, m: *Module, params: *Param, args: *Expr, tps: *TypeParam, suffix: StrView, starts: *i32, lens: *i32)
+# `tps`, the callee is generic and `targs` its written type args
+# (split_mangled_args); none, its args still inferred: only a param naming
+# none of `tps` is a slot (LARB R51a, #3431).
+fn gi_slot_args(mono: *MonoCtx, m: *Module, params: *Param, args: *Expr, tps: *TypeParam, targs: @Vec<StrView>)
     var p: *Param = params
     var a: *Expr = args
     while p != null and a != null
@@ -933,8 +925,8 @@ fn gi_slot_args(mono: *MonoCtx, m: *Module, params: *Param, args: *Expr, tps: *T
             var pn: StrView = p.param_type_name
             if tps == null
                 gi_slot(mono.pctx, m, a, pn)
-            else if suffix.ptr != null
-                pn = substitute_params_in_mangled(mono, tps, suffix, starts, lens, pn)
+            else if targs.len() > 0
+                pn = substitute_params_in_mangled(mono, tps, targs, pn)
                 gi_slot(mono.pctx, m, a, pn)
             else if gi_names_type_param(tps, pn) == 0
                 gi_slot(mono.pctx, m, a, pn)
@@ -950,19 +942,16 @@ fn gi_slot_call(mono: *MonoCtx, m: *Module, e: *Expr)
     let f: *FnDef = find_fn_in_module(m, e.func_name)
     if f == null
         return
+    let none: Vec<StrView> = vec_new<StrView>()
     if f.type_params == null
-        gi_slot_args(mono, m, f.params, e.args, null, strview_empty(), null, null)
+        gi_slot_args(mono, m, f.params, e.args, null, @none)
         return
     if e.call_type_suffix.len <= 0
-        gi_slot_args(mono, m, f.params, e.args, f.type_params, strview_empty(), null, null)
+        gi_slot_args(mono, m, f.params, e.args, f.type_params, @none)
         return
-    let cap: i32 = mangled_arg_capacity(e.call_type_suffix)
-    let starts: *i32 = malloc((cap as i64) * 4) as *i32
-    let lens: *i32 = malloc((cap as i64) * 4) as *i32
-    if split_mangled_args(mono.pctx, m, e.call_type_suffix, starts, lens) == count_type_params(f.type_params)
-        gi_slot_args(mono, m, f.params, e.args, f.type_params, e.call_type_suffix, starts, lens)
-    free(starts as *u8)
-    free(lens as *u8)
+    match mangled_args_of(mono.pctx, m, e.call_type_suffix, count_type_params(f.type_params))
+        Some(targs) => gi_slot_args(mono, m, f.params, e.args, f.type_params, @targs)
+        None => pass
 
 # `recv.method(args)` on a plain impl: its params after `self`.
 fn gi_slot_method(mono: *MonoCtx, m: *Module, e: *Expr)
@@ -980,7 +969,8 @@ fn gi_slot_method(mono: *MonoCtx, m: *Module, e: *Expr)
                 if method.name.eq(e.ident)
                     let p: *Param = method.params
                     if p != null and p.name.eq("self")
-                        gi_slot_args(mono, m, p.next, e.args, null, strview_empty(), null, null)
+                        let none: Vec<StrView> = vec_new<StrView>()
+                        gi_slot_args(mono, m, p.next, e.args, null, @none)
                     return
                 method = method.next
         ib = ib.next
@@ -1023,9 +1013,7 @@ fn gi_field_slots(mono: *MonoCtx, m: *Module, e: *Expr)
         return
     var st: *StructDef = find_concrete_struct(m, e.ident)
     var tps: *TypeParam = null
-    var suffix: StrView = strview_empty()
-    var starts: *i32 = null
-    var lens: *i32 = null
+    var targs: Vec<StrView> = vec_new<StrView>()   # the literal's written args, if any
     if st == null
         var i: i32 = 0
         while i < (e.ident.len as i32) and *(e.ident.ptr + i) != '$'   # '$'
@@ -1035,14 +1023,9 @@ fn gi_field_slots(mono: *MonoCtx, m: *Module, e: *Expr)
             return
         tps = st.type_params
         if i < (e.ident.len as i32)
-            suffix = e.ident.skip(i as i64)
-            let cap: i32 = mangled_arg_capacity(suffix)
-            starts = malloc((cap as i64) * 4) as *i32
-            lens = malloc((cap as i64) * 4) as *i32
-            if split_mangled_args(mono.pctx, m, suffix, starts, lens) != count_type_params(tps)
-                free(starts as *u8)
-                free(lens as *u8)
-                return
+            match mangled_args_of(mono.pctx, m, e.ident.skip(i as i64), count_type_params(tps))
+                Some(a) => targs = a
+                None => return
     var fi: *FieldInit = e.args as *FieldInit
     while fi != null
         let f: *StructField = gi_field_named(st, fi.name)
@@ -1050,15 +1033,12 @@ fn gi_field_slots(mono: *MonoCtx, m: *Module, e: *Expr)
             var fname: StrView = f.field_type_name
             if tps == null
                 gi_slot(mono.pctx, m, fi.value, fname)
-            else if suffix.ptr != null
-                fname = substitute_params_in_mangled(mono, tps, suffix, starts, lens, fname)
+            else if targs.len() > 0
+                fname = substitute_params_in_mangled(mono, tps, @targs, fname)
                 gi_slot(mono.pctx, m, fi.value, fname)
             else if gi_names_type_param(tps, fname) == 0
                 gi_slot(mono.pctx, m, fi.value, fname)
         fi = fi.next
-    if starts != null
-        free(starts as *u8)
-        free(lens as *u8)
 
 fn gi_struct_lit_error(e: *Expr, st: *StructDef, tp: *TypeParam)
     diag_error_at(g_gi_file, e.span)

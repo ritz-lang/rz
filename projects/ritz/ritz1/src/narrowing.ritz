@@ -816,19 +816,22 @@ fn narrow_const_value(env: *NarrowEnv, e: *Expr, whole: i32) -> Option<i64>
         _ => pass
     None
 
-# [*lo, *hi] bounding every value of e; 1 if proven.  Port of ritz0's
-# _provable_int_range: constants, `e & K` masks, and match over those.  No
-# reasoning about comparisons, loop bounds or variables -- widening this is a
-# language decision, pinned by test_implicit_narrowing.py.
-fn narrow_provable_range(env: *NarrowEnv, e: *Expr, whole: i32, lo: *i64, hi: *i64) -> i32
+# The closed range [lo, hi] of an integer value.
+struct IntRange
+    lo: i64
+    hi: i64
+
+# The range bounding every value of e, or None when it isn't proven.  Port of
+# ritz0's _provable_int_range: constants, `e & K` masks, and match over those.
+# No reasoning about comparisons, loop bounds or variables -- widening this is
+# a language decision, pinned by test_implicit_narrowing.py.
+fn narrow_provable_range(env: *NarrowEnv, e: *Expr, whole: i32) -> Option<IntRange>
     match narrow_const_value(env, e, whole)
         Some(v) =>
-            *lo = v
-            *hi = v
-            return 1
+            return Some(IntRange { lo: v, hi: v })
         None => pass
     if e == null
-        return 0
+        return None
     if e.kind == ExprKind.Binary and e.op == OpKind.BitAnd
         var found: i32 = 0
         var best: i64 = 0
@@ -846,31 +849,31 @@ fn narrow_provable_range(env: *NarrowEnv, e: *Expr, whole: i32, lo: *i64, hi: *i
                     found = 1
             None => pass
         if found == 0
-            return 0
-        *lo = 0
-        *hi = best
-        return 1
+            return None
+        return Some(IntRange { lo: 0, hi: best })
     # An if expression (#1613) is the union of its two arms, as in ritz0.
     if e.kind == ExprKind.Match or e.kind == ExprKind.If
         var arm: *MatchArm = e.args as *MatchArm
         if arm == null
-            return 0
-        var any: i32 = 0
-        var alo: i64 = 0
-        var ahi: i64 = 0
+            return None
+        var any: bool = false   # an arm's range is in lo..hi
+        var lo: i64 = 0
+        var hi: i64 = 0
         while arm != null
             if arm.is_pass != 0 or arm.body == null
-                return 0
-            if narrow_provable_range(env, arm.body, 0, @alo, @ahi) == 0
-                return 0
-            if any == 0 or alo < *lo
-                *lo = alo
-            if any == 0 or ahi > *hi
-                *hi = ahi
-            any = 1
+                return None
+            match narrow_provable_range(env, arm.body, 0)
+                Some(r) =>
+                    if not any or r.lo < lo
+                        lo = r.lo
+                    if not any or r.hi > hi
+                        hi = r.hi
+                None =>
+                    return None
+            any = true
             arm = arm.next
-        return 1
-    0
+        return Some(IntRange { lo: lo, hi: hi })
+    None
 
 pub fn narrow_fits(v: i64, t: TypeKind) -> i32
     let w: i32 = ty_bits(t)
@@ -878,27 +881,6 @@ pub fn narrow_fits(v: i64, t: TypeKind) -> i32
         return (v >= 0 and v <= ((1 as i64) << w) - 1) as i32
     let half: i64 = (1 as i64) << (w - 1)
     (v >= 0 - half and v <= half - 1) as i32
-
-# The integer kind of `bits` bits, unsigned when `uns` is 1; 0 for no such kind.
-pub fn int_kind_of(bits: i32, uns: i32) -> TypeKind
-    var k: TypeKind = TypeKind.Void
-    if bits == 8
-        k = TypeKind.I8
-        if uns == 1
-            k = TypeKind.U8
-    else if bits == 16
-        k = TypeKind.I16
-        if uns == 1
-            k = TypeKind.U16
-    else if bits == 32
-        k = TypeKind.I32
-        if uns == 1
-            k = TypeKind.U32
-    else if bits == 64
-        k = TypeKind.I64
-        if uns == 1
-            k = TypeKind.U64
-    k
 
 # AGAST #4080 (LANGUAGE_SPEC §6.3): the integer type of `for x in a..b`'s x,
 # from its bounds' types `ts` and `te`, ritz0's _emit_for.  A lone untyped
@@ -929,12 +911,10 @@ pub fn for_range_type(ts: TypeKind, sl: Option<i64>, te: TypeKind, el: Option<i6
     var bits: i32 = sb
     if eb > bits
         bits = eb
-    var uns: i32 = 0
-    if ty_is_unsigned(ts) == 1 and (bits < 64 or ts == TypeKind.U64)
-        uns = 1
-    if ty_is_unsigned(te) == 1 and (bits < 64 or te == TypeKind.U64)
-        uns = 1
-    int_kind_of(bits, uns)
+    let uns_s: bool = ty_is_unsigned(ts) == 1 and (bits < 64 or ts == TypeKind.U64)
+    let uns_e: bool = ty_is_unsigned(te) == 1 and (bits < 64 or te == TypeKind.U64)
+    let shape: IntShape = IntShape { bits: bits, unsigned: uns_s or uns_e }
+    shape.kind()
 
 # for_range_type of a lone literal bound `v` beside a bound of type `o`: `o`
 # when `v` fits there, else an i64; 0 when `o` is untold.
@@ -1027,11 +1007,11 @@ fn narrow_unproven_in(env: *NarrowEnv, init: *Expr, decl: TypeKind) -> TypeKind
     let src: TypeKind = narrow_src_type_in(env, init, NARROW_SLOT)
     if src == TypeKind.NarrowUnknown or src == TypeKind.NarrowLit or ty_bits(src) <= dw
         return TypeKind.Void
-    var lo: i64 = 0
-    var hi: i64 = 0
-    if narrow_provable_range(env, init, 1, @lo, @hi) == 1
-        if narrow_fits(lo, decl) == 1 and narrow_fits(hi, decl) == 1
-            return TypeKind.Void
+    match narrow_provable_range(env, init, 1)
+        Some(r) =>
+            if narrow_fits(r.lo, decl) == 1 and narrow_fits(r.hi, decl) == 1
+                return TypeKind.Void
+        None => pass
     if narrow_arms_fit(env, init, decl) == 1
         return TypeKind.Void
     # AGAST #4553: a merge reached through congruent operators (see

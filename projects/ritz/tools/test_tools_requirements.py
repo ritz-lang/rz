@@ -57,6 +57,7 @@ LOCAL_MODULES = {
     "check_doc_examples",
     "ritz1_ir_identity",  # AGAST #4696
     "ritz1_text_ratchet",
+    "ritz1_out_status",  # tools/ritz1_out_status.py, the status + out-param survey (AGAST #4991)
     "check_no_s_strings",
     "check_unused_imports",  # AGAST #3458
     "check_test_tempdirs",

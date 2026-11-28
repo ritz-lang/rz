@@ -1158,12 +1158,11 @@ class RitzGenerator:
             if depth == 0:
                 test = f'c0 == {ord(ch)}'
             else:
-                test = f'avail > {depth} and lexer_byte(p, {depth}) == {ord(ch)}'
+                test = f'src.len > {depth} and lexer_byte(src.ptr, {depth}) == {ord(ch)}'
             self._emit(f'{indent}if {test}  # {child["text"]}')
             self._emit_operator_node(child, depth + 1, indent + '    ')
         if node['tok'] is not None:
-            self._emit(f'{indent}*out_len = {depth}')
-            self._emit(f'{indent}return TOK_{node["tok"]}')
+            self._emit(f'{indent}return Some(Lexeme {{ kind: TOK_{node["tok"]}, len: {depth} }})')
 
     def generate_lexer_scan(self) -> str:
         """Generate lexer_scan_gen.ritz: keyword lookup and operator matcher."""
@@ -1179,6 +1178,14 @@ class RitzGenerator:
         self._emit('# whose patterns differ from the ones those functions implement.')
         self._emit('')
         self._emit('import tokens_gen')
+        self._emit('import ritzlib.option')
+        self._emit('')
+        self._emit('# A token a scanner found: its kind (TOK_*) and its length in bytes.')
+        self._emit("# lexer.ritz's hand-written scanners return one too; it is declared here")
+        self._emit('# so that lexer_operator, below, can (lexer imports this module).')
+        self._emit('pub struct Lexeme')
+        self._emit('    kind: i32')
+        self._emit('    len: i32')
         self._emit('')
         self._emit('# Byte k of p, 0-255.')
         self._emit('fn lexer_byte(p: *u8, k: i64) -> i32')
@@ -1222,15 +1229,13 @@ class RitzGenerator:
             if node['tok'] is not None:
                 raise ValueError(f'tokens {node["tok"]} and {name} are both "{text}"')
             node['tok'] = name
-        self._emit('# The longest operator at p, of the `avail` bytes left: its kind, with its')
-        self._emit('# length in *out_len; -1 if none starts there.')
-        self._emit('pub fn lexer_operator(p: *u8, avail: i64, out_len: *i32) -> i32')
-        self._emit('    *out_len = 0')
-        self._emit('    if avail <= 0')
-        self._emit('        return -1')
-        self._emit('    let c0: i32 = lexer_byte(p, 0)')
+        self._emit('# The longest operator `src` starts with, or None if none does.')
+        self._emit('pub fn lexer_operator(src: StrView) -> Option<Lexeme>')
+        self._emit('    if src.len <= 0')
+        self._emit('        return None')
+        self._emit('    let c0: i32 = lexer_byte(src.ptr, 0)')
         self._emit_operator_node(root, 0, '    ')
-        self._emit('    -1')
+        self._emit('    None')
         return self._get_output()
 
 

@@ -37,6 +37,8 @@ import ast_helpers
 import diag
 import ast_query   # name_eq & co., off emitter_core (AGAST #3513)
 import ritzlib.strview
+import ritzlib.gvec    # nv_order's Vecs (AGAST #4991)
+import ritzlib.option
 
 # True the first time the form `f` is reported: the parser notes a form it
 # tried more than once once per try, each at its name's place.  The places
@@ -118,97 +120,78 @@ fn nv_is_struct(m: *Module, f: *NamedForm) -> i32
         st = st.next
     0
 
-# Map the `nw` written names (`wn`) onto the fields of variant `vi` of
-# enum `ei`: order[k] is the written index of field k.  0, or 1 with the
-# error reported.
-fn nv_order(ctx: *ParseCtx, f: *NamedForm, ei: i32, vi: i32, wn: *StrView, nw: i32, order: *i32) -> i32
-    if enum_variant_kind(ctx, ei, vi) != ENUM_VARIANT_STRUCT
+# Map the `written` names onto the fields of variant `at`: the written index
+# of each field, in field order.  None with the error reported.
+fn nv_order(ctx: *ParseCtx, f: *NamedForm, at: VariantAt, written: @Vec<StrView>) -> Option<Vec<i32>>
+    if enum_variant_kind(ctx, at.enum_idx, at.variant) != ENUM_VARIANT_STRUCT
         nv_no_named_fields(ctx, f)
-        return 1
-    let fields: *StructField = enum_variant_fields(ctx, ei, vi)
-    for i in 0..nw
-        var known: i32 = 0
+        return None
+    let fields: *StructField = enum_variant_fields(ctx, at.enum_idx, at.variant)
+    for i in 0..written.len()
+        let name: StrView = written.get(i)
+        var known: bool = false
         var fd: *StructField = fields
         while fd != null
-            if name_eq(fd.name, *(wn + i)) == 1
-                known = 1
+            if name_eq(fd.name, name) == 1
+                known = true
             fd = fd.next
-        if known == 0
-            nv_no_such_field(ctx, f, *(wn + i))
-            return 1
+        if not known
+            nv_no_such_field(ctx, f, name)
+            return None
         for j in 0..i
-            if name_eq(*(wn + j), *(wn + i)) == 1
-                nv_named_twice(ctx, f, *(wn + i))
-                return 1
-    var k: i32 = 0
+            if name_eq(written.get(j), name) == 1
+                nv_named_twice(ctx, f, name)
+                return None
+    var order: Vec<i32> = vec_new<i32>()
     var fd: *StructField = fields
     while fd != null
-        var at: i32 = 0 - 1
-        for i in 0..nw
-            if name_eq(fd.name, *(wn + i)) == 1
-                at = i
-        if at < 0
+        var at_k: i32 = 0 - 1
+        for i in 0..written.len()
+            if name_eq(fd.name, written.get(i)) == 1
+                at_k = i as i32
+        if at_k < 0
             nv_missing(ctx, f, fd.name)
-            return 1
-        *(order + k) = at
-        k = k + 1
+            return None
+        order.push(at_k)
         fd = fd.next
-    0
-
-fn nv_count_fields(ctx: *ParseCtx, ei: i32, vi: i32) -> i32
-    var n: i32 = 0
-    var fd: *StructField = enum_variant_fields(ctx, ei, vi)
-    while fd != null
-        n = n + 1
-        fd = fd.next
-    n
+    Some(order)
 
 # `V { b, a } =>`: the bindings in field order.  New TupleName nodes: a node
-# may be shared with an alternative the parser backtracked out of.
-fn nv_pattern(ctx: *ParseCtx, f: *NamedForm, ei: i32, vi: i32) -> i32
+# may be shared with an alternative the parser backtracked out of.  True when
+# it is refused, with the error reported.
+fn nv_pattern(ctx: *ParseCtx, f: *NamedForm, at: VariantAt) -> bool
     let arm: *MatchArm = f.arm
-    var nw: i32 = 0
+    var nodes: Vec<*TupleName> = vec_new<*TupleName>()
+    var written: Vec<StrView> = vec_new<StrView>()
     var b: *TupleName = arm.pattern_binds
     while b != null
-        nw = nw + 1
+        nodes.push(b)
+        written.push(b.name)
         b = b.next
-    let nf: i32 = nv_count_fields(ctx, ei, vi)
-    let cap: i64 = (nw + nf + 1) as i64
-    let nodes: **TupleName = malloc(cap * 8) as **TupleName
-    let wn: *StrView = malloc(cap * sizeof(StrView)) as *StrView
-    let order: *i32 = malloc(cap * 4) as *i32
-    var i: i32 = 0
-    b = arm.pattern_binds
-    while b != null
-        *(nodes + i) = b
-        *(wn + i) = b.name
-        i = i + 1
-        b = b.next
-    var bad: i32 = nv_order(ctx, f, ei, vi, wn, nw, order)
-    if bad == 0
-        var head: *TupleName = null
-        var tail: *TupleName = null
-        for k in 0..nf
-            let from: *TupleName = *(nodes + *(order + k))
-            let t: *TupleName = malloc(sizeof(TupleName)) as *TupleName
-            t.name = from.name
-            t.span = from.span
-            t.next = null
-            if tail == null
-                head = t
-            else
-                tail.next = t
-            tail = t
-        arm.pattern_binds = head
-        arm.pattern_bind_count = nf
-        arm_select_bind(arm, 0)
-        # One binding is the `V(x)` shape: no list (ast.ritz MatchArm).
-        if nf == 1
-            arm.pattern_binds = null
-    free(nodes as *u8)
-    free(wn as *u8)
-    free(order as *u8)
-    bad
+    let order: Vec<i32> = match nv_order(ctx, f, at, @written)
+        Some(o) => o
+        None => return true
+    var head: *TupleName = null
+    var tail: *TupleName = null
+    for k in 0..order.len()
+        let from: *TupleName = nodes.get(order.get(k) as i64)
+        let t: *TupleName = malloc(sizeof(TupleName)) as *TupleName
+        t.name = from.name
+        t.span = from.span
+        t.next = null
+        if tail == null
+            head = t
+        else
+            tail.next = t
+        tail = t
+    let nf: i32 = order.len() as i32
+    arm.pattern_binds = head
+    arm.pattern_bind_count = nf
+    arm_select_bind(arm, 0)
+    # One binding is the `V(x)` shape: no list (ast.ritz MatchArm).
+    if nf == 1
+        arm.pattern_binds = null
+    false
 
 # Literal `f` becomes, in place, the positional form its values `args` (in
 # order) build: `V(..)`, ExprKind.Call; `E.V(..)`, ExprKind.Method on the `E` its
@@ -242,45 +225,34 @@ fn nv_literal_as_written(f: *NamedForm)
         fi = nx
     nv_literal_call(f, head)
 
-# `V { a: 1, b: 2 }` -> `V(1, 2)`, in place.
-fn nv_literal(ctx: *ParseCtx, f: *NamedForm, ei: i32, vi: i32) -> i32
+# `V { a: 1, b: 2 }` -> `V(1, 2)`, in place.  True when it is refused, with
+# the error reported.
+fn nv_literal(ctx: *ParseCtx, f: *NamedForm, at: VariantAt) -> bool
     let e: *Expr = f.lit
     # Its name is the variant's: not an unknown type, whatever comes of it.
     type_name_claim(ctx, f.name)
-    var nw: i32 = 0
+    var vals: Vec<*Expr> = vec_new<*Expr>()
+    var written: Vec<StrView> = vec_new<StrView>()
     var fi: *FieldInit = e.args as *FieldInit
     while fi != null
-        nw = nw + 1
+        vals.push(fi.value)
+        written.push(fi.name)
         fi = fi.next
-    let nf: i32 = nv_count_fields(ctx, ei, vi)
-    let cap: i64 = (nw + nf + 1) as i64
-    let vals: **Expr = malloc(cap * 8) as **Expr
-    let wn: *StrView = malloc(cap * sizeof(StrView)) as *StrView
-    let order: *i32 = malloc(cap * 4) as *i32
-    var i: i32 = 0
-    fi = e.args as *FieldInit
-    while fi != null
-        *(vals + i) = fi.value
-        *(wn + i) = fi.name
-        i = i + 1
-        fi = fi.next
-    var bad: i32 = nv_order(ctx, f, ei, vi, wn, nw, order)
-    if bad == 0
-        var head: *Expr = null
-        var tail: *Expr = null
-        for k in 0..nf
-            let v: *Expr = *(vals + *(order + k))
-            v.next = null
-            if tail == null
-                head = v
-            else
-                tail.next = v
-            tail = v
-        nv_literal_call(f, head)
-    free(vals as *u8)
-    free(wn as *u8)
-    free(order as *u8)
-    bad
+    let order: Vec<i32> = match nv_order(ctx, f, at, @written)
+        Some(o) => o
+        None => return true
+    var head: *Expr = null
+    var tail: *Expr = null
+    for k in 0..order.len()
+        let v: *Expr = vals.get(order.get(k) as i64)
+        v.next = null
+        if tail == null
+            head = v
+        else
+            tail.next = v
+        tail = v
+    nv_literal_call(f, head)
+    false
 
 # Resolve every named form the parser noted.  Errors reported; main stops the
 # compile on any.
@@ -292,20 +264,23 @@ pub fn named_variants_resolve(ctx: *ParseCtx, m: *Module) -> i32
             # No such variant: emitter_match's unknown-variant error.
             match nv_find(ctx, f)
                 Some(at) =>
-                    errors = errors + nv_pattern(ctx, f, at.enum_idx, at.variant)
+                    if nv_pattern(ctx, f, at)
+                        errors = errors + 1
                 None => pass
         else if f.lit.kind == ExprKind.StructLit and f.qual.ptr != null
             # `E.V { .. }` names a variant, never a struct.
             match nv_find(ctx, f)
                 Some(at) =>
-                    errors = errors + nv_literal(ctx, f, at.enum_idx, at.variant)
+                    if nv_literal(ctx, f, at)
+                        errors = errors + 1
                 None =>
                     nv_literal_as_written(f)
         else if f.lit.kind == ExprKind.StructLit and nv_is_struct(m, f) == 0
             # No such variant either: type_name_check's unknown type.
             match nv_find(ctx, f)
                 Some(at) =>
-                    errors = errors + nv_literal(ctx, f, at.enum_idx, at.variant)
+                    if nv_literal(ctx, f, at)
+                        errors = errors + 1
                 None => pass
         f = f.next
     errors

@@ -44,7 +44,8 @@ def test_every_literal_token_is_emitted(tmp_path):
     by the lexer itself."""
     grammar = parse_grammar_file(str(GRAMMAR))
     src = RitzGenerator(grammar).generate_lexer_scan()
-    returned = set(re.findall(r"return TOK_(\w+)", src))
+    # A keyword's `return TOK_FN`; an operator's `return Some(Lexeme { kind: TOK_DOT, ..`.
+    returned = set(re.findall(r"return (?:Some\(Lexeme \{ kind: )?TOK_(\w+)", src))
     literals = {
         t.name for t in grammar.tokens if t.is_literal and t.pattern
     } - SCANNER_SKIP_TOKENS
@@ -67,7 +68,7 @@ def test_operator_matcher_tries_longer_operators_first(tmp_path):
     dot = src.index("    if c0 == 46  # .\n")
     dotdot = src.index("# ..\n", dot)
     dotdoteq = src.index("# ..=\n", dotdot)
-    assert dot < dotdot < dotdoteq < src.index("return TOK_DOTDOT\n", dot)
+    assert dot < dotdot < dotdoteq < src.index("kind: TOK_DOTDOT, len: 2 })\n", dot)
 
 
 def test_a_changed_regex_token_is_refused(tmp_path):
@@ -86,3 +87,15 @@ def test_an_operator_the_lexer_dispatches_away_from_is_refused(tmp_path):
     text = _edit('QUESTION    = "?"\n', 'QUESTION    = "#!"\n')
     with pytest.raises(ValueError, match="QUESTION"):
         _scan_source(tmp_path, text)
+
+
+def test_operator_matcher_returns_a_lexeme(tmp_path):
+    """AGAST #4991: `lexer_operator` gives the operator's kind and length as an
+    `Option<Lexeme>` of the text it is handed, not a kind (-1 for none) with the
+    length written through an `out_len: *i32` (STANDARD.md S-RESULT-3)."""
+    src = _scan_source(tmp_path, GRAMMAR.read_text())
+    assert "pub struct Lexeme\n" in src
+    assert "pub fn lexer_operator(src: StrView) -> Option<Lexeme>\n" in src
+    assert "out_len" not in src
+    assert "    if c0 == 46  # .\n" in src
+    assert "return Some(Lexeme { kind: TOK_DOT, len: 1 })\n" in src
