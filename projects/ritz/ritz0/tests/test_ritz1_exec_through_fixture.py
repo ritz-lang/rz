@@ -196,18 +196,28 @@ def test_ritz1_rows_go_through_their_fixture():
 
 
 @pytest.mark.integration
-def test_a_ritz1_row_fails_when_no_build_ran(tmp_path):
+@pytest.mark.parametrize("outer_env", [{}, {"PYTEST_ADDOPTS": "--maxfail=1"}],
+                         ids=["plain", "gate_maxfail"])
+def test_a_ritz1_row_fails_when_no_build_ran(tmp_path, monkeypatch, outer_env):
     """The rows that hit EACCES now ask for ritz1: with no build, they fail.
 
     `--no-ritz1-build` refuses the build verdict (conftest item 14), so a row
     that asks for ritz1 fails naming the option.  Before item 15 the ritz1
     rows of test_array_into_pointer ran the binary on disk and passed.
+
+    `gate_maxfail`: a gate step exports PYTEST_ADDOPTS=--maxfail=1 (with
+    --only-file); inherited, it stopped the inner run after the ritz1 row.
     """
+    for key, value in outer_env.items():
+        monkeypatch.setenv(key, value)
     proc = subprocess.run(
         [sys.executable, "-m", "pytest", "--disable-plugin-autoload", "-p", "no:cacheprovider",
          "-q", "-rfE", "--no-ritz1-build",
          "tests/test_array_into_pointer.py::test_only_the_pointer_words"],
-        cwd=RITZ0, env=dict(os.environ, RITZ_TEST_BATCH="0"),
+        # The inner run's options are the ones above, not the outer session's:
+        # drop every PYTEST_* (ADDOPTS, PLUGINS, XDIST_WORKER, ...) it exports.
+        cwd=RITZ0, env={**{k: v for k, v in os.environ.items() if not k.startswith("PYTEST_")},
+                        "RITZ_TEST_BATCH": "0"},
         capture_output=True, text=True, timeout=600, check=False)
     out = proc.stdout + proc.stderr
     assert re.search(r"\b1 passed\b", out), out[-4000:]          # the ritz0 row
