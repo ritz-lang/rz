@@ -30,7 +30,6 @@ import os
 import re
 import shutil
 import subprocess
-import sys
 import tomllib
 from pathlib import Path
 
@@ -38,6 +37,7 @@ import pytest
 
 from ritz0_inproc import run_ritz0
 import test_ir
+import test_table_rows as table_rows
 from test_harland_kernel_features import harland_deps_args
 
 RITZ0_DIR = Path(__file__).resolve().parents[1]
@@ -126,39 +126,43 @@ def program(tmp_path):
     return src
 
 
-# --- ritz0 -----------------------------------------------------------------
+# --- ritz0 and ritz1 ---------------------------------------------------------
 
+def _compile_with(request, compiler):
+    """`compiler`'s compile: ritz0 in process, ritz1 the `ritz1_bin` fixture's
+    path, which conftest item 15 builds for this row (AGAST #5005)."""
+    if compiler == "ritz0":
+        return _ritz0
+    ritz1 = request.getfixturevalue("ritz1_bin")
+    return lambda tmp_path, src, *extra: _ritz1(ritz1, tmp_path, src, *extra)
+
+
+def _default_emits_no_stack_protector(compile, tmp_path, program):
+    assert "sspstrong" not in compile(tmp_path, program)
+
+
+def _warm_compile_keys_on_the_flag(compile, tmp_path, program):
+    """Same source, same output path: off, then on, then off again.  For
+    ritz1 its sig fast path (AGAST #1807) must not hand back unprotected IR."""
+    assert "sspstrong" not in compile(tmp_path, program)
+    assert "sspstrong" in compile(tmp_path, program, "--stack-protector")
+    assert "sspstrong" not in compile(tmp_path, program)
+
+
+# One row per compiler (AGAST #5005's collapse, for the suite cap): each check
+# is the test it was, `test_<compiler>_<check>`, named when it fails.
 @pytest.mark.integration
-def test_ritz0_flag_protects_every_defined_fn_but_naked(tmp_path, program):
-    _assert_protected(_ritz0(tmp_path, program, "--stack-protector"), "Ctr_bump")
-
-
-@pytest.mark.integration
-def test_ritz0_default_emits_no_stack_protector(tmp_path, program):
-    assert "sspstrong" not in _ritz0(tmp_path, program)
-
-
-@pytest.mark.integration
-def test_ritz0_warm_compile_keys_on_the_flag(tmp_path, program):
-    """Same source, same output path: off, then on, then off again."""
-    assert "sspstrong" not in _ritz0(tmp_path, program)
-    assert "sspstrong" in _ritz0(tmp_path, program, "--stack-protector")
-    assert "sspstrong" not in _ritz0(tmp_path, program)
-
-
-# --- ritz1 (the gate builds it first, as for test_ritz1_target_os.py) -------
-
-@pytest.mark.integration
-def test_ritz1_flag_protects_every_defined_fn_but_naked(ritz1_bin, tmp_path, program):
-    _assert_protected(_ritz1(ritz1_bin, tmp_path, program, "--stack-protector"), "Ctr_bump")
-
-
-@pytest.mark.integration
-def test_ritz1_warm_compile_keys_on_the_flag(ritz1_bin, tmp_path, program):
-    """ritz1's sig fast path (AGAST #1807) must not hand back unprotected IR."""
-    assert "sspstrong" not in _ritz1(ritz1_bin, tmp_path, program)
-    assert "sspstrong" in _ritz1(ritz1_bin, tmp_path, program, "--stack-protector")
-    assert "sspstrong" not in _ritz1(ritz1_bin, tmp_path, program)
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1"])
+def test_stack_protector_flag(request, compiler, tmp_path, program):
+    compile = _compile_with(request, compiler)
+    table_rows.assert_checks(compiler, {
+        "flag_protects_every_defined_fn_but_naked": lambda: _assert_protected(
+            compile(tmp_path, program, "--stack-protector"), "Ctr_bump"),
+        "default_emits_no_stack_protector": lambda: _default_emits_no_stack_protector(
+            compile, tmp_path, program),
+        "warm_compile_keys_on_the_flag": lambda: _warm_compile_keys_on_the_flag(
+            compile, tmp_path, program),
+    })
 
 
 # --- harland ---------------------------------------------------------------

@@ -325,6 +325,24 @@ def assert_rows(compiler, rows, **kwargs) -> None:
     _assert_none(compiler, _failures(compiler, rows, **kwargs), len(rows))
 
 
+def assert_checks(label, checks) -> None:
+    """Rows that are Python checks, not programs (AGAST #5005's collapse).
+
+    `checks` is {row id: callable}, each asserting on its own; every one runs,
+    in order, and the failure names each row whose callable raised
+    AssertionError, with its message, under `label` (a compiler or a table).
+    The message's head is kept, not its tail as for a program's output: a
+    check says what is wrong first, then dumps the IR it looked in.
+    """
+    failures = []
+    for rid, fn in checks.items():
+        try:
+            fn()
+        except AssertionError as e:
+            failures.append((rid, f"[{rid}] {str(e)[:800].rstrip()}"))
+    _assert_none(label, failures, len(checks))
+
+
 # ---- a table as a dict, one test per compiler (AGAST #3518) ----------------
 
 def _caret(marked: str):

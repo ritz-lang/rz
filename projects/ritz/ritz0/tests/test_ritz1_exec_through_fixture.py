@@ -24,6 +24,7 @@ from types import SimpleNamespace
 import pytest
 
 import conftest
+import test_table_rows as table_rows
 
 RITZ0 = Path(__file__).resolve().parents[1]
 
@@ -100,8 +101,7 @@ def _test_modules() -> list[Path]:
                              for part in p.relative_to(RITZ0).parts))
 
 
-@pytest.mark.unit
-def test_every_ritz1_exec_goes_through_its_fixture():
+def _every_ritz1_exec_goes_through_its_fixture():
     offenders = []
     for path in _test_modules():
         rel = str(path.relative_to(RITZ0))
@@ -116,15 +116,14 @@ def test_every_ritz1_exec_goes_through_its_fixture():
         "(conftest item 15):\n  " + "\n  ".join(offenders))
 
 
-@pytest.mark.unit
-def test_the_guard_sees_each_spelling():
+def _the_guard_sees_each_spelling():
     """Non-vacuity: each way a module spells the path is seen, and routed."""
     seen = names_ritz1_binary(ast.parse(
         'a = ROOT / "ritz1" / "build" / compiler\n'
         'b = "projects/ritz/ritz1/build/ritz1"\n'
         'c = RITZ1_BUILD / "ritz1"\n'
         '"""ritz1/build/ritz1 in a docstring\nis prose."""\n'))
-    assert seen == [1, 2, 3]
+    assert seen == [1, 2, 3], seen
     assert not routes_through_fixture(ast.parse('def test_x(tmp_path):\n    run(RITZ1_BIN)\n'))
     for routed in ('def test_x(ritz1_bin):\n    pass\n',
                    'def test_x(request):\n    request.getfixturevalue("ritz1_bin")\n',
@@ -141,26 +140,59 @@ def _item(integration=True, **params):
     return item
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("params, fixtures", [
-    ({}, []),
-    ({"compiler": "ritz0"}, []),
-    ({"compiler": "ritz1"}, ["ritz1_bin"]),
-    ({"compiler": "ritz1_selfhosted"}, ["ritz1_bin", "ritz1_selfhosted"]),
-    ({"site": "let", "comp": "ritz1_selfhosted"}, ["ritz1_bin", "ritz1_selfhosted"]),
-    ({"name": "ritz1x", "n": 3}, []),
-])
-def test_a_ritz1_row_gets_its_compilers_fixtures(params, fixtures):
-    assert conftest.ritz1_row_fixtures(_item(**params)) == fixtures
+def _gets(fixtures, integration=True, **params):
+    """A row's check: conftest item 15 gives `_item(**params)` exactly `fixtures`."""
+    def check():
+        got = conftest.ritz1_row_fixtures(_item(integration, **params))
+        assert got == fixtures, f"{params}: {got} != {fixtures}"
+    return check
+
+
+def _the_checks_helper_names_every_failing_row():
+    """Non-vacuity for the table itself: a failing row is reported by id, the
+    rows after it still run, and a passing row is not named."""
+    ran = []
+
+    def bad(msg):
+        def check():
+            ran.append(msg)
+            assert False, msg
+        return check
+    try:
+        table_rows.assert_checks("t", {"red_a": bad("why a"), "green": lambda: ran.append("g"),
+                                       "red_b": bad("why b")})
+    except AssertionError as e:
+        out = str(e)
+    else:
+        raise AssertionError("assert_checks passed a table with failing rows")
+    assert ran == ["why a", "g", "why b"], ran
+    assert "2 of 3 rows failed" in out and "[red_a] why a" in out and "[red_b] why b" in out, out
+    assert "green" not in out, out
+
+
+# Each row is a test this module had before the suite cap (AGAST #5005's
+# collapse), under that test's name; `assert_checks` names every failing one.
+ROWS = {
+    "every_ritz1_exec_goes_through_its_fixture": _every_ritz1_exec_goes_through_its_fixture,
+    "the_guard_sees_each_spelling": _the_guard_sees_each_spelling,
+    "a_ritz1_row_gets_its_compilers_fixtures[no_params]": _gets([]),
+    "a_ritz1_row_gets_its_compilers_fixtures[ritz0]": _gets([], compiler="ritz0"),
+    "a_ritz1_row_gets_its_compilers_fixtures[ritz1]": _gets(["ritz1_bin"], compiler="ritz1"),
+    "a_ritz1_row_gets_its_compilers_fixtures[ritz1_selfhosted]":
+        _gets(["ritz1_bin", "ritz1_selfhosted"], compiler="ritz1_selfhosted"),
+    "a_ritz1_row_gets_its_compilers_fixtures[any_param_name]":
+        _gets(["ritz1_bin", "ritz1_selfhosted"], site="let", comp="ritz1_selfhosted"),
+    "a_ritz1_row_gets_its_compilers_fixtures[not_a_compiler]": _gets([], name="ritz1x", n=3),
+    # Not `integration`: it starts no process (item 9), so "ritz1" is a name.
+    # test_build.py's `[ritz1-resolve.py]` cache rows are smoke; they stay so.
+    "a_row_that_runs_nothing_needs_no_ritz1": _gets([], integration=False, mode="ritz1"),
+    "the_checks_helper_names_every_failing_row": _the_checks_helper_names_every_failing_row,
+}
 
 
 @pytest.mark.unit
-def test_a_row_that_runs_nothing_needs_no_ritz1():
-    """Not `integration`: it starts no process (item 9), so "ritz1" is a name.
-
-    test_build.py's `[ritz1-resolve.py]` cache rows are smoke; they stay so.
-    """
-    assert conftest.ritz1_row_fixtures(_item(integration=False, mode="ritz1")) == []
+def test_ritz1_rows_go_through_their_fixture():
+    table_rows.assert_checks("ritz1 routing", ROWS)
 
 
 @pytest.mark.integration

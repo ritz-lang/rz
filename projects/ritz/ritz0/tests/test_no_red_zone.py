@@ -36,6 +36,7 @@ import pytest
 
 from ritz0_inproc import run_ritz0
 import test_ir
+import test_table_rows as table_rows
 
 RITZ0_DIR = Path(__file__).resolve().parents[1]
 RITZ_ROOT = RITZ0_DIR.parent
@@ -178,27 +179,9 @@ needs_toolchain = pytest.mark.skipif(
 # --- ritz0 -----------------------------------------------------------------
 
 @pytest.mark.integration
-def test_ritz0_flag_marks_every_defined_fn(tmp_path, program):
-    _assert_all_noredzone(_ritz0(tmp_path, program, "--no-red-zone"), "Ctr_bump")
-
-
-@pytest.mark.integration
-def test_ritz0_default_hosted_emits_no_noredzone(tmp_path, program):
-    _assert_none_noredzone(_ritz0(tmp_path, program))
-
-
-@pytest.mark.integration
 def test_ritz0_freestanding_triple_still_marks_every_fn(tmp_path, program):
     _assert_all_noredzone(_ritz0(tmp_path, program, "--target", "x86_64-none-elf"),
                           "Ctr_bump")
-
-
-@pytest.mark.integration
-def test_ritz0_warm_compile_keys_on_the_flag(tmp_path, program):
-    """Same source, same output path: off, then on, then off again."""
-    _assert_none_noredzone(_ritz0(tmp_path, program))
-    assert "noredzone" in _ritz0(tmp_path, program, "--no-red-zone")
-    _assert_none_noredzone(_ritz0(tmp_path, program))
 
 
 @pytest.mark.integration
@@ -237,36 +220,46 @@ def _assert_every_define_noredzone(ir: str) -> None:
         assert _has_noredzone(ir, line), f"{name} lacks noredzone: {line}"
 
 
-@pytest.mark.integration
-def test_ritz0_every_define_carries_noredzone(tmp_path, program):
-    _assert_every_define_noredzone(_ritz0(tmp_path, program, "--no-red-zone"))
+# --- ritz0 and ritz1 ---------------------------------------------------------
+
+def _compile_with(request, compiler):
+    """`compiler`'s compile: ritz0 in process, ritz1 the `ritz1_bin` fixture's
+    path, which conftest item 15 builds for this row (AGAST #5005)."""
+    if compiler == "ritz0":
+        return _ritz0
+    ritz1 = request.getfixturevalue("ritz1_bin")
+    return lambda tmp_path, src, *extra: _ritz1(ritz1, tmp_path, src, *extra)
 
 
-# --- ritz1 (the gate builds it first, as for test_stack_protector.py) -------
-
-@pytest.mark.integration
-def test_ritz1_flag_marks_every_defined_fn(ritz1_bin, tmp_path, program):
-    _assert_all_noredzone(_ritz1(ritz1_bin, tmp_path, program, "--no-red-zone"), "Ctr_bump")
-
-
-@pytest.mark.integration
-def test_ritz1_every_define_carries_noredzone(ritz1_bin, tmp_path, program):
-    ir = _ritz1(ritz1_bin, tmp_path, program, "--no-red-zone")
-    assert "__ritz_sret_copy" in _define_lines(ir), "expected an sret helper"
+def _every_define_with_its_helpers(compiler, ir):
+    if compiler == "ritz1":
+        assert "__ritz_sret_copy" in _define_lines(ir), "expected an sret helper"
     _assert_every_define_noredzone(ir)
 
 
-@pytest.mark.integration
-def test_ritz1_default_emits_no_noredzone(ritz1_bin, tmp_path, program):
-    _assert_none_noredzone(_ritz1(ritz1_bin, tmp_path, program))
+def _warm_compile_keys_on_the_flag(compile, tmp_path, program):
+    """Same source, same output path: off, then on, then off again.  For
+    ritz1 its sig fast path (AGAST #1807) must not hand back red-zone IR."""
+    _assert_none_noredzone(compile(tmp_path, program))
+    assert "noredzone" in compile(tmp_path, program, "--no-red-zone")
+    _assert_none_noredzone(compile(tmp_path, program))
 
 
+# One row per compiler (AGAST #5005's collapse, for the suite cap): each check
+# is the test it was, `test_<compiler>_<check>`, named when it fails.
 @pytest.mark.integration
-def test_ritz1_warm_compile_keys_on_the_flag(ritz1_bin, tmp_path, program):
-    """ritz1's sig fast path (AGAST #1807) must not hand back red-zone IR."""
-    _assert_none_noredzone(_ritz1(ritz1_bin, tmp_path, program))
-    assert "noredzone" in _ritz1(ritz1_bin, tmp_path, program, "--no-red-zone")
-    _assert_none_noredzone(_ritz1(ritz1_bin, tmp_path, program))
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1"])
+def test_no_red_zone_flag(request, compiler, tmp_path, program):
+    compile = _compile_with(request, compiler)
+    table_rows.assert_checks(compiler, {
+        "flag_marks_every_defined_fn": lambda: _assert_all_noredzone(
+            compile(tmp_path, program, "--no-red-zone"), "Ctr_bump"),
+        "default_emits_no_noredzone": lambda: _assert_none_noredzone(compile(tmp_path, program)),
+        "warm_compile_keys_on_the_flag": lambda: _warm_compile_keys_on_the_flag(
+            compile, tmp_path, program),
+        "every_define_carries_noredzone": lambda: _every_define_with_its_helpers(
+            compiler, compile(tmp_path, program, "--no-red-zone")),
+    })
 
 
 # --- harland's checker -------------------------------------------------------
