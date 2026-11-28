@@ -7,7 +7,7 @@ T="$(mktemp -d)"; trap 'chmod -R u+rwx "$T"; rm -rf "$T"' EXIT
 fails=0
 ok()  { echo "ok   - $1"; }
 bad() { echo "FAIL - $1"; fails=$((fails + 1)); }
-check() { if eval "$1"; then ok "$2"; else bad "$2"; fi; }
+check() { if eval "$1"; then ok "$2"; else bad "$2"; return 1; fi; }
 
 # Stubs.  systemd-run runs the unit's command synchronously with its --setenv
 # and --working-directory, and marks the unit active ($RZ_TEST_ACTIVE/<unit>)
@@ -138,6 +138,18 @@ MARK="$RZ_GATE_DIR/.train-waiting"
 # until <cond>: poll up to 10 s.
 until_() { local i; for i in $(seq 1 100); do eval "$1" && return 0; sleep 0.1; done; return 1; }
 logof() { ls "$RZ_GATE_DIR"/"$1"-*.log 2>/dev/null | head -1; }
+# diag <name>...: after a failed slot/queue check, what the gates saw
+# (AGAST #5031): the order, the queue, the stamps against the clock, and
+# each named gate's WAITING/STARVED/SLOT/EXIT lines.
+diag() {
+    local d="$RZ_GATE_DIR" x
+    echo "     now=$(date +%s) order=[$(tr '\n' ' ' < "$RZ_TEST_ORDER" 2>/dev/null)]"
+    echo "     .train-reserved=[$(cat "$d/.train-reserved" 2>/dev/null)] .room-override=[$(cat "$d/.room-override" 2>/dev/null)] .train-waiting=[$(cat "$d/.train-waiting" 2>/dev/null)]"
+    echo "     .gate-queue: $(tr '\n' '|' < "$d/.gate-queue" 2>/dev/null)"
+    for x in "$@"; do
+        echo "     $x: $(grep -E '^(WAITING|STARVED|SLOT=|EXIT=)' "$(logof "$x")" 2>/dev/null | tr '\n' '|')"
+    done
+}
 # stop <log>: SIGTERM a unit's inner script and its children, as systemd's
 # stop would.  A gate killed by `timeout` leaves its stubbed unit running.
 stop() {
@@ -161,7 +173,7 @@ until_ '[[ -n "$(logof pb)" ]] && grep -q "^WAITING" "$(logof pb)"'
 sleep 0.5
 touch "$RZ_TEST_RELEASE"
 wait
-check '[[ "$(tr "\n" " " < "$RZ_TEST_ORDER")" == "A T B " ]]' "train gate T takes the freed slot before room gate B (order: $(tr '\n' ' ' < "$RZ_TEST_ORDER"))"
+check '[[ "$(tr "\n" " " < "$RZ_TEST_ORDER")" == "A T B " ]]' "train gate T takes the freed slot before room gate B (order: $(tr '\n' ' ' < "$RZ_TEST_ORDER"))" || diag pa pt pb
 check 'grep -qx EXIT=0 "$(logof pt)" && grep -qx EXIT=0 "$(logof pb)"' "both queued gates still reach a verdict"
 check '[[ -s "$RZ_TEST_ORDER.during-t" ]] && ! grep -qx .train-waiting "$RZ_TEST_ORDER.during-t"' "the train's marker is gone once it has its slot (not only at exit)"
 check '[[ ! -e "$MARK" ]]' "no marker is left after the train gate ends"
@@ -210,7 +222,7 @@ check 'grep -q "^WAITING.*position 3" "$(logof fc)"' "the WAITING line logs the 
 sleep 0.5
 touch "$RZ_TEST_RELEASE"
 wait
-check '[[ "$(tr "\n" " " < "$RZ_TEST_ORDER")" == "H A B C " ]]' "a freed slot goes to the longest waiter (order: $(tr '\n' ' ' < "$RZ_TEST_ORDER"))"
+check '[[ "$(tr "\n" " " < "$RZ_TEST_ORDER")" == "H A B C " ]]' "a freed slot goes to the longest waiter (order: $(tr '\n' ' ' < "$RZ_TEST_ORDER"))" || diag fh fa fb fc
 check '[[ -e "$Q" && ! -s "$Q" ]]' "the queue is empty once every gate has its slot"
 
 # 10. A waiter killed outright (SIGKILL: no trap runs) is skipped, not waited on.
@@ -228,20 +240,31 @@ done
 until_ '[[ ! -e "$RZ_TEST_ACTIVE/ritz-gate-ka" ]]'
 touch "$RZ_TEST_RELEASE"
 until_ 'grep -q "^EXIT=" "$(logof kb)"'
-check 'grep -qx EXIT=0 "$(logof kb)" && [[ "$(tr "\n" " " < "$RZ_TEST_ORDER")" == "H B " ]]' "a killed waiter's entry is skipped (order: $(tr '\n' ' ' < "$RZ_TEST_ORDER"))"
+check 'grep -qx EXIT=0 "$(logof kb)" && [[ "$(tr "\n" " " < "$RZ_TEST_ORDER")" == "H B " ]]' "a killed waiter's entry is skipped (order: $(tr '\n' ' ' < "$RZ_TEST_ORDER"))" || diag kh ka kb
 check '! grep -q "^ritz-gate-ka " "$Q"' "the dead waiter's entry is pruned"
 wait
 
-# 11. A waiter stopped normally (SIGTERM) removes its own entry.
+# 11. A waiter stopped normally (SIGTERM) removes its own entry.  Five
+# waiters, one after another (AGAST #5031): stop's SIGTERM to the children
+# ends the poll's sleep, and the loop could fork its next `< <(ahead)` before
+# the shell's own SIGTERM landed.  That orphan rejoined the queue after the
+# trap had left it, about once in six runs under load; one stop rarely hit it.
+# Rarer (~1 stop in 200 under load): an untrapped SIGTERM ran the EXIT trap
+# inside ahead's printf to .gate-queue.tmp, and the exit's flush of that
+# printf put our line back into the renamed queue.
 rm -f "$RZ_TEST_RELEASE"
 RZ_TEST_NAME=H RZ_GATE_POLL=0.1 RZ_GATE_CMD="$hold" gate "$W" sh >/dev/null &
 until_ '[[ -n "$(logof sh)" ]] && grep -q "^SLOT=" "$(logof sh)"'
-RZ_GATE_POLL=0.1 RZ_GATE_CMD='exit 0' gate "$W" sw >/dev/null 2>&1 &
-until_ 'grep -q "^ritz-gate-sw " "$Q"'
-check 'grep -q "^ritz-gate-sw " "$Q"' "a waiting gate is queued"
-stop "$(logof sw)"
-until_ '! grep -q "^ritz-gate-sw " "$Q"'
-check '! grep -q "^ritz-gate-sw " "$Q"' "a waiter stopped by SIGTERM removes its queue entry"
+for i in 1 2 3 4 5; do
+    RZ_GATE_POLL=0.1 RZ_GATE_CMD='exit 0' gate "$W" sw$i >/dev/null 2>&1 &
+    until_ "grep -q '^ritz-gate-sw$i ' \"\$Q\""
+    check "grep -q '^ritz-gate-sw$i ' \"\$Q\"" "a waiting gate is queued (stop $i)" || diag sw$i
+    stop "$(logof sw$i)"
+    until_ "! grep -q '^ritz-gate-sw$i ' \"\$Q\" && [[ ! -e \"\$RZ_TEST_ACTIVE/ritz-gate-sw$i\" ]]"
+    # Settle: an orphaned writer would rejoin just after the unit is gone.
+    sleep 0.3
+    check "! grep -q '^ritz-gate-sw$i ' \"\$Q\"" "a waiter stopped by SIGTERM removes its queue entry (stop $i)" || diag sw$i
+done
 touch "$RZ_TEST_RELEASE"
 wait
 
@@ -257,7 +280,7 @@ until_ '[[ -n "$(logof tt)" ]] && grep -q "^WAITING" "$(logof tt)"'
 check 'grep -q "^WAITING.*position 1 " "$(logof tt)"' "a train gate is first in line though a room gate queued before it"
 touch "$RZ_TEST_RELEASE"
 wait
-check '[[ "$(tr "\n" " " < "$RZ_TEST_ORDER")" == "H T R " ]]' "a train gate queued after a room gate goes first (order: $(tr '\n' ' ' < "$RZ_TEST_ORDER"))"
+check '[[ "$(tr "\n" " " < "$RZ_TEST_ORDER")" == "H T R " ]]' "a train gate queued after a room gate goes first (order: $(tr '\n' ' ' < "$RZ_TEST_ORDER"))" || diag th tr tt
 rm -f "$RZ_GATE_DIR/.train-reserved"
 
 # 13. RZ_GATE_AFTER is retired (AGAST #3970): the train's package tests it ran
@@ -274,32 +297,41 @@ check 'grep -q "^PKG FAIL prism" "$T/wait13"' "--wait prints the PKG verdict lin
 # Room gate R queues while train gate T1 holds the slot.  When T1 ends, R must
 # not take the freed slot.  Two runs, one for each way out of the reservation:
 # T1 passes and the next train gate T2 takes the slot, or T1 fails and the
-# reservation expires (R's RZ_GATE_TRAIN_HOLD=2; no T2 comes).
+# reservation expires (no T2 comes).
+#
+# R holds for 600 s in both runs, and the test waits for R's own "reserved"
+# line, not a fixed sleep (AGAST #5031): with RZ_GATE_TRAIN_HOLD=2 and a stamp
+# in whole seconds, one written at x.99 expired ~1 s later, and R took the
+# slot before the check ran.  Expiry is the stamp aging past the hold, so the
+# EXIT=1 run ages it: train_reserved reads the same now - t >= hold.
 RES="$RZ_GATE_DIR/.train-reserved"
 for v in 0 1; do
     rm -f "$RZ_TEST_RELEASE" "$RES"; : > "$RZ_TEST_ORDER"
     RZ_TEST_NAME=T1 RZ_GATE_TRAIN=1 RZ_GATE_POLL=0.1 RZ_GATE_CMD="$hold; exit $v" gate "$W" r${v}t1 >/dev/null &
     until_ "[[ -n \"\$(logof r${v}t1)\" ]] && grep -q '^SLOT=' \"\$(logof r${v}t1)\""
-    hold_s=600; [[ $v -eq 1 ]] && hold_s=2
-    RZ_TEST_NAME=R RZ_GATE_TRAIN_HOLD=$hold_s RZ_GATE_POLL=0.1 RZ_GATE_CMD="$fifo" gate "$W" r${v}r >/dev/null &
+    RZ_TEST_NAME=R RZ_GATE_TRAIN_HOLD=600 RZ_GATE_POLL=0.1 RZ_GATE_CMD="$fifo" gate "$W" r${v}r >/dev/null &
     until_ "[[ -n \"\$(logof r${v}r)\" ]] && grep -q '^WAITING' \"\$(logof r${v}r)\""
     before="$(date +%s)"; touch "$RZ_TEST_RELEASE"
     until_ "grep -q '^EXIT=' \"\$(logof r${v}t1)\""
-    sleep 0.5
+    # R polls with the slot free; a room gate that ignored the stamp would
+    # have taken it by the time it logs this.
+    until_ "grep -q 'reserved for the merge train' \"\$(logof r${v}r)\""
     t="$(cat "$RES" 2>/dev/null)"
-    check '[[ "$t" =~ ^[0-9]+$ ]] && (( t >= before && t <= $(date +%s) ))' "a train gate ending with EXIT=$v reserves the slot, stamped with the time (got '$t')"
-    check '! grep -q "^SLOT=" "$(logof r${v}r)"' "after an EXIT=$v train gate, a room gate queued before it ended doesn't take the freed slot"
-    check 'grep -q "reserved for the merge train" "$(logof r${v}r)"' "the room gate's log says the slot is reserved (EXIT=$v)"
+    check '[[ "$t" =~ ^[0-9]+$ ]] && (( t >= before && t <= $(date +%s) ))' "a train gate ending with EXIT=$v reserves the slot, stamped with the time (got '$t')" || diag r${v}t1 r${v}r
+    check '! grep -q "^SLOT=" "$(logof r${v}r)"' "after an EXIT=$v train gate, a room gate queued before it ended doesn't take the freed slot" || diag r${v}t1 r${v}r
+    check 'grep -q "reserved for the merge train" "$(logof r${v}r)"' "the room gate's log says the slot is reserved (EXIT=$v)" || diag r${v}t1 r${v}r
     if [[ $v -eq 0 ]]; then
         RZ_TEST_NAME=T2 RZ_GATE_TRAIN=1 RZ_GATE_POLL=0.1 RZ_GATE_CMD="$fifo" gate "$W" r${v}t2 >/dev/null
         # T2 reserves the slot in turn as it ends; let R in, as expiry would.
         rm -f "$RES"
         want="T1 T2 R "
     else
+        # The reservation expires: its stamp is now older than R's hold.
+        echo $(( $(date +%s) - 601 )) > "$RES"
         want="T1 R "
     fi
     wait
-    check '[[ "$(tr "\n" " " < "$RZ_TEST_ORDER")" == "$want" ]]' "the room gate runs only after the next train gate or the reservation's expiry (EXIT=$v; order: $(tr '\n' ' ' < "$RZ_TEST_ORDER"))"
+    check '[[ "$(tr "\n" " " < "$RZ_TEST_ORDER")" == "$want" ]]' "the room gate runs only after the next train gate or the reservation's expiry (EXIT=$v; order: $(tr '\n' ' ' < "$RZ_TEST_ORDER"))" || diag r${v}t1 r${v}r
     check 'grep -qx EXIT=0 "$(logof r${v}r)"' "the held room gate still reaches a verdict (EXIT=$v)"
 done
 # A room gate's end reserves nothing: only trains have a next train.
@@ -326,7 +358,7 @@ until_ '[[ -n "$(logof s1t2)" ]] && grep -q "^WAITING" "$(logof s1t2)"'
 check 'grep -q "^WAITING.*position 2 " "$(logof s1t2)"' "a train gate counts a starved room gate ahead of it"
 before="$(date +%s)"; touch "$RZ_TEST_RELEASE"
 wait
-check '[[ "$(tr "\n" " " < "$RZ_TEST_ORDER")" == "T1 R T2 " ]]' "a starved room gate takes the slot before the next train, despite the reservation (order: $(tr '\n' ' ' < "$RZ_TEST_ORDER"))"
+check '[[ "$(tr "\n" " " < "$RZ_TEST_ORDER")" == "T1 R T2 " ]]' "a starved room gate takes the slot before the next train, despite the reservation (order: $(tr '\n' ' ' < "$RZ_TEST_ORDER"))" || diag s1t1 s1r s1t2
 t="$(cat "$OVR" 2>/dev/null)"
 check '[[ "$t" =~ ^[0-9]+$ ]] && (( t >= before ))' "the starved room gate stamps .room-override as it takes the slot (got '$t')"
 check 'grep -qx EXIT=0 "$(logof s1r)" && grep -qx EXIT=0 "$(logof s1t2)"' "the starved room gate and the next train both reach a verdict"
@@ -335,6 +367,14 @@ check 'grep -qx EXIT=0 "$(logof s1r)" && grep -qx EXIT=0 "$(logof s1t2)"' "the s
 # wait past it behind T1, then T2 queues.  R1 goes, its override restarts
 # R2's clock, so T2 goes next and R2 after (by the bound again, as T2's
 # reservation would otherwise hold it 600 s).
+#
+# A 5 s bound here, and the release waits on R2's own queue time (AGAST
+# #5031).  With 2 s and R1's override stamped in whole seconds, R2 starved
+# again ~1 s after R1 took the slot, and R1's run (checkout, probe, venv
+# check, its sleep) outlasted that under load: R2 beat T2.  Now T2 has >= 4 s.
+# R2 has waited the bound by the release, so without R1's override restarting
+# its clock it would still go before T2.
+export RZ_GATE_STARVE=5
 rm -f "$RZ_TEST_RELEASE" "$RES" "$OVR"; : > "$RZ_TEST_ORDER"
 RZ_TEST_NAME=T1 RZ_GATE_TRAIN=1 RZ_GATE_POLL=0.1 RZ_GATE_CMD="$hold" gate "$W" s2t1 >/dev/null &
 until_ '[[ -n "$(logof s2t1)" ]] && grep -q "^SLOT=" "$(logof s2t1)"'
@@ -342,13 +382,16 @@ for x in 1 2; do
     RZ_TEST_NAME=R$x RZ_GATE_POLL=0.1 RZ_GATE_CMD="$fifo" gate "$W" s2r$x >/dev/null &
     until_ "[[ -n \"\$(logof s2r$x)\" ]] && grep -q '^WAITING' \"\$(logof s2r$x)\""
 done
-until_ 'grep -q "^STARVED" "$(logof s2r1)"'; sleep 0.5
+until_ 'grep -q "^STARVED" "$(logof s2r1)"'
+e2="$(awk '$1 == "ritz-gate-s2r2" { print $4 }' "$Q")"
+[[ "$e2" =~ ^[0-9]+$ ]] || { bad "R2's queue line has a queue time (got '$e2')"; diag s2r2; e2=0; }
+until_ "(( \$(date +%s) >= $e2 + RZ_GATE_STARVE ))"
 RZ_TEST_NAME=T2 RZ_GATE_TRAIN=1 RZ_GATE_POLL=0.1 RZ_GATE_CMD="$fifo" gate "$W" s2t2 >/dev/null &
 until_ '[[ -n "$(logof s2t2)" ]] && grep -q "^WAITING" "$(logof s2t2)"'
 touch "$RZ_TEST_RELEASE"
 wait
-check '[[ "$(tr "\n" " " < "$RZ_TEST_ORDER")" == "T1 R1 T2 R2 " ]]' "one starved room gate per bound, then the train (order: $(tr '\n' ' ' < "$RZ_TEST_ORDER"))"
-check 'grep -qx EXIT=0 "$(logof s2r2)"' "the second room gate still reaches a verdict within the bound"
+check '[[ "$(tr "\n" " " < "$RZ_TEST_ORDER")" == "T1 R1 T2 R2 " ]]' "one starved room gate per bound, then the train (order: $(tr '\n' ' ' < "$RZ_TEST_ORDER"))" || diag s2t1 s2r1 s2t2 s2r2
+check 'grep -qx EXIT=0 "$(logof s2r2)"' "the second room gate still reaches a verdict within the bound" || diag s2r2
 unset RZ_GATE_STARVE
 rm -f "$RES" "$OVR"
 

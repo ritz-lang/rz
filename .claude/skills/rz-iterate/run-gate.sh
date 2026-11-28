@@ -454,15 +454,22 @@ dequeue() {
     grep -vxF "$ME" "$Q" > "$Q.tmp" 2>/dev/null; mv -f "$Q.tmp" "$Q"
     qunlock
 }
-# ahead: print "<n> <starved>": how many live waiters are ahead of this one,
-# and 1 if this is a starved room gate (else 0).  Prunes dead entries (pid
-# gone or unit inactive: a SIGKILL or reboot skips the trap).  A train gate
-# counts only trains ahead of it (room gates already yield to it), plus the
-# oldest room waiter if that one is starved.  A starved room gate is the
-# oldest room waiter, so nothing counts ahead of it (it outranks trains).
+# ahead: set n (how many live waiters are ahead of this one) and st (1 if
+# this is a starved room gate, else 0).  Prunes dead entries (pid gone or
+# unit inactive: a SIGKILL or reboot skips the trap).  A train gate counts
+# only trains ahead of it (room gates already yield to it), plus the oldest
+# room waiter if that one is starved.  A starved room gate is the oldest room
+# waiter, so nothing counts ahead of it (it outranks trains).
+#
+# Called in this shell, never as `< <(ahead)` (AGAST #5031): a stop's SIGTERM
+# could land just after the loop forked one.  The trap dequeued us, then the
+# orphaned ahead took the lock, didn't find our line, and rejoined it at the
+# back, an entry with nobody left to remove it.  In this shell the trap runs
+# instead of the rest of ahead, never before it.
 ahead() {
-    local u p t e n=0 seen= keep= head= me_starved=0
-    qlock || { echo "0 0"; return; }
+    local u p t e seen= keep= head= me_starved=0
+    n=0 st=0
+    qlock || return
     while read -r u p t e; do
         [ -n "$u" ] || continue
         if [ "$u $p $t${e:+ $e}" = "$ME" ]; then
@@ -486,7 +493,7 @@ ahead() {
     [ -n "$seen" ] || keep+="$ME"$'\n'
     printf '%s' "$keep" > "$Q.tmp" && mv -f "$Q.tmp" "$Q"
     qunlock
-    echo "$n $me_starved"
+    st=$me_starved
 }
 # The gate's own checkout of RZ_SHA (AGAST #3559; see the header).  untree
 # also clears one a killed run left behind: same unit, same path.
@@ -508,15 +515,25 @@ scratch_clean() {
     rm -f "$RZ_WT/.gate-log-name"
 }
 trap 'dequeue; unmark; untree; scratch_clean' EXIT
+# A stop's signal exits between commands, never inside one (AGAST #5031).
+# Untrapped, bash ran the EXIT trap in the middle of a builtin: inside ahead's
+# `printf ... > "$Q.tmp"`, dequeue wrote and renamed a clean queue, then the
+# shell's exit flushed the interrupted printf's buffer, our own line in it,
+# into that same file, now named .gate-queue.  A trapped signal waits for the
+# builtin (or the foreground child) to finish; systemd's stop signals the
+# whole unit, so the child ends too.
+trap 'exit 143' TERM
+trap 'exit 130' INT
+trap 'exit 129' HUP
 # Fail fast if the unit can't write: otherwise the slot loop below spins
 # forever and never writes a verdict.  (Seen: an agent sandbox's /tmp is not
 # the /tmp systemd units see.)  The unit ends with no EXIT line; --wait -> 98.
 { qlock && echo "$ME" >> "$Q" && qunlock; } 2>/dev/null || exit 97
-read -r n st < <(ahead)
+ahead
 pos=$((n + 1))
 echo "WAITING for a gate slot, queue position $pos $(date -Is)" >> "$RZ_LOG" || exit 97
 while :; do
-    read -r n st < <(ahead)
+    ahead
     now_pos=$((n + 1))
     if [ "$now_pos" != "$pos" ]; then
         pos=$now_pos
