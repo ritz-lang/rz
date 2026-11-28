@@ -460,7 +460,7 @@ def _run(compiler: str, tmp_path: Path, name: str, program: str) -> int:
 
 
 def _global_initializer(ll: Path, name: str) -> str:
-    prefix = f"@{name} = weak_odr global "
+    prefix = f"@{name} = internal global "
     for line in ll.read_text().splitlines():
         if line.startswith(prefix):
             return line[len(prefix) :].strip()
@@ -543,23 +543,31 @@ def test_ritz1_rejects_non_constant_initializer(ritz1_bin, tmp_path, name):
 def test_ritz1_located_error_names_imported_file(ritz1_bin, tmp_path):
     """The location must name the file that declares the global.
 
-    An import's path String is dropped by the driver once the import is
-    parsed, so the global keeps its own copy; the error must still name
-    helper.ritz, not the main file or freed memory.
+    Since AGAST #5027 a global is defined, and its initializer judged, only
+    in its own module's object: main.ritz declares `h` external and compiles,
+    as under ritz0, and compiling helper.ritz names helper.ritz:5.
     """
     helper = tmp_path / "helper.ritz"
     helper.write_text("fn five() -> i32\n    return 5\n\n\nvar h: i32 = five()\n")
     src = tmp_path / "main.ritz"
     src.write_text("import helper\n\npub fn main() -> i32\n    return h\n")
-    ll = tmp_path / "main.ll"
     env = dict(os.environ, RITZ_PATH=str(RITZ_ROOT))
-    comp = subprocess.run(
-        [str(RITZ1_BIN), str(src), "-o", str(ll)],
-        cwd=tmp_path,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=300,
-    )
-    assert comp.returncode != 0 and not ll.exists(), comp.stderr[-2000:]
+
+    def compile_(path: Path, ll: Path) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [str(RITZ1_BIN), str(path), "-o", str(ll)],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+
+    main_ll = tmp_path / "main.ll"
+    comp = compile_(src, main_ll)
+    assert comp.returncode == 0, comp.stderr[-2000:]
+    assert re.search(r'^@"?h"? = external global i32$', main_ll.read_text(), re.MULTILINE)
+    helper_ll = tmp_path / "helper.ll"
+    comp = compile_(helper, helper_ll)
+    assert comp.returncode != 0 and not helper_ll.exists(), comp.stderr[-2000:]
     assert re.search(r"helper\.ritz:5:\d+: .*'h'", comp.stderr), comp.stderr[-2000:]

@@ -52,7 +52,7 @@ def test_global_float_array_ir_uses_float_elements(ritz1_bin, tmp_path, elem, ll
     )
     assert proc.returncode == 0, proc.stderr[-2000:]
     text = ll.read_text()
-    assert f"@g = weak_odr global [3 x {llvm}] zeroinitializer" in text, text
+    assert f"@g = internal global [3 x {llvm}] zeroinitializer" in text, text
     st, ld, lit = (_fn_ir(text, n) for n in ("st", "ld", "lit"))
     for body in (st, ld, lit):
         assert f"getelementptr [3 x {llvm}], ptr @g" in body, body

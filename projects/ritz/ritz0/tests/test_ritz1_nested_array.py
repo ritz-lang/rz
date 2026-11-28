@@ -1859,7 +1859,7 @@ def test_ritz1_nested_array_layout(ritz1_bin, tmp_path, decl, llvm):
     comp, ll = _compile("ritz1", tmp_path, "layout", program)
     assert comp.returncode == 0, comp.stderr[-2000:]
     ir = ll.read_text()
-    assert f"@g = weak_odr global {llvm} zeroinitializer" in ir, ir
+    assert f"@g = internal global {llvm} zeroinitializer" in ir, ir
     assert f"alloca {llvm}" in ir, ir
 
 
