@@ -9,9 +9,11 @@ that syscall_stack_check (syscall/stack.ritz) checks when a syscall leaves
 the kernel: after every dispatch, and in sys_exit, which leaves the CPU
 without returning through syscall_handler.
 
-Since #3629 each process-table slot has its own such stack (proc_kstacks),
-each with a sentinel and a guard page: a process blocked or preempted in
-the kernel keeps its frames there while others run.
+Since #3629 each process-table slot has its own such stack, each with a
+sentinel and a guard page: a process blocked or preempted in the kernel
+keeps its frames there while others run. Since #5009 the slots are one
+block of PMM pages syscall_stack_init allocates at boot, reached through
+the physmap: in .bss the 2 MiB ran the image past physical 8 MiB.
 
 The checks are structural, at source level. The runtime checks are the OVMF
 Tier-1 boot's heap_grow test (indium heap_grow_child) and the panic message
@@ -59,9 +61,13 @@ def _body(code, fn):
     return m.group(0)
 
 
-def test_syscall_stack_is_in_bss_and_big_enough():
+def test_syscall_stacks_are_allocated_at_boot_and_big_enough():
     asm = _asm()
-    assert _section_of(asm, "proc_kstacks") == ".bss"
+    # Not in the image (#5009): syscall_stack_init allocates the block.
+    assert not re.search(r"^proc_kstacks:", asm, re.MULTILINE), "proc_kstacks is back in .bss"
+    init = _body(STACK.read_text(), "syscall_stack_init")
+    assert "pmm_alloc_contig(pages)" in init and "g_kstacks_base = phys_to_virt(phys)" in init, init
+    assert init.index("g_kstacks_base = phys_to_virt(phys)") < init.index("vmm_unmap_kernel_page(guard)"), init
     size = re.search(r"^\.set SYSCALL_STACK_SIZE,\s*(\w+)", asm, re.MULTILINE)
     assert size and int(size.group(1), 0) >= MIN_STACK, size and size.group(0)
     # One guard page plus one stack per process-table slot.
@@ -70,9 +76,7 @@ def test_syscall_stack_is_in_bss_and_big_enough():
     slots = re.search(r"^\.set KSTACK_SLOTS,\s*(\d+)", asm, re.M)
     table = (KERNEL / "src" / "proc" / "table.ritz").read_text()
     assert slots and f"MAX_PROCS: i32 = {slots.group(1)}" in table, "a kernel stack per Proc slot"
-    assert re.search(
-        r"^proc_kstacks:\s*\n\s*\.space KSTACK_STRIDE \* KSTACK_SLOTS", asm, re.MULTILINE
-    )
+    assert "kstack_stride() * kstack_slots() / GUARD_PAGE_SIZE" in init, "a slot per Proc, in pages"
 
 
 def test_per_cpu_area_holds_the_syscall_frame():
@@ -131,7 +135,7 @@ def test_tss_and_stacks_are_per_cpu():
 
 def test_sentinel_helpers_use_the_stack_bottom():
     asm = _asm()
-    for fn in ("proc_kstacks_base", "kstack_stride", "kstack_slots", "syscall_stack_size",
+    for fn in ("kstack_stride", "kstack_slots", "syscall_stack_size",
                "kstack_set_current", "kstack_get_current"):
         assert re.search(rf"^\.global {fn}$", asm, re.MULTILINE), fn
     stack = STACK.read_text()
@@ -179,11 +183,11 @@ INDIUM = RITZ0_DIR.parents[1] / "indium"
 
 def test_guard_page_sits_directly_below_the_stack():
     asm = _asm()
-    # Page-aligned slots in .bss, each a 4 KiB guard page then the stack: an
-    # overflow of a stack writes into its guard page first.
-    assert re.search(r"^\.align 4096\s*\nproc_kstacks:", asm, re.MULTILINE), \
-        "proc_kstacks is not page-aligned"
+    # Page-aligned slots (whole PMM pages, #5009), each a 4 KiB guard page
+    # then the stack: an overflow of a stack writes into its guard page first.
+    assert re.search(r"^\.set KSTACK_STRIDE,\s*KSTACK_GUARD_SIZE \+ SYSCALL_STACK_SIZE", asm, re.M)
     stack = STACK.read_text()
+    assert "g_kstacks_base" in _body(stack, "proc_kstacks_base")
     assert "proc_kstacks_base() + slot * kstack_stride()" in _body(stack, "kstack_guard")
     assert "kstack_guard(slot as u64) + kstack_stride()" in _body(stack, "kstack_top")
 

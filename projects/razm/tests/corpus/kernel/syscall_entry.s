@@ -75,22 +75,21 @@ percpu_areas_end:
 #
 # Each slot is a guard page, then SYSCALL_STACK_SIZE of stack:
 #
-#   proc_kstacks + i * KSTACK_STRIDE    guard page (unmapped by
+#   base + i * KSTACK_STRIDE            guard page (unmapped by
 #                                       syscall_stack_init, AGAST #1877)
 #   ... + KSTACK_GUARD_SIZE             the stack's lowest quadword: the
 #                                       sentinel (#2761) syscall_stack_check
 #                                       checks at syscall exit
 #   ... + KSTACK_STRIDE                 the stack's top
 #
-# In .bss so an overflow can't run into .data (it once ran into g_child_pid
-# and fs_current, AGAST #2761, #4064). A write into a guard page faults, and
-# the #PF can't push onto the overflowed stack, so it becomes a #DF, which runs
-# on its own IST stack (idt.ritz) and reports "syscall stack overflow"
-# (exceptions.ritz).
-.align 4096
-proc_kstacks:
-    .space KSTACK_STRIDE * KSTACK_SLOTS
-proc_kstacks_end:
+# The block is not in the image: syscall_stack_init (syscall/stack.ritz)
+# allocates it from the PMM at boot and uses it through the physmap (AGAST
+# #5009), since 2 MiB of .bss ran the image past physical 8 MiB, where OVMF
+# keeps ACPI NVS. Either way no stack sits next to .data (one once ran into
+# g_child_pid and fs_current, AGAST #2761, #4064): a write into a guard
+# page faults, and the #PF can't push onto the overflowed stack, so it
+# becomes a #DF, which runs on its own IST stack (idt.ritz) and reports
+# "syscall stack overflow" (exceptions.ritz).
 
 .section .data
 # The BSP's saved kernel RSP while smp_test_enter_user runs a ring-3 test
@@ -584,14 +583,6 @@ harland_syscall:
 # ============================================================================
 # The sentinel, guard-page and high-water logic is syscall/stack.ritz's; it
 # finds each slot from these.
-
-# u64 proc_kstacks_base(void): address of slot 0's guard page (page-aligned).
-.global proc_kstacks_base
-.type proc_kstacks_base, @function
-proc_kstacks_base:
-    leaq proc_kstacks(%rip), %rax
-    ret
-.size proc_kstacks_base, . - proc_kstacks_base
 
 # u64 kstack_stride(void): bytes per slot, guard page included.
 .global kstack_stride

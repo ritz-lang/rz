@@ -383,6 +383,37 @@ fn both(n: i64) -> Result<Page, Er>
     + MAIN_PAGE % 5
 )
 
+# AGAST #5009: a `return` in a match assigned to a field.  The field's slot
+# barred the fn's return type (ctx_enum_arg), so ritz1 refused `Err(e)`:
+# "variant constructor has no enum context" (rld's `l.script = match
+# read_file(p)` with an arm `Err(_) => return Err(..)`).
+FIELD_SLOT_ARM = """\
+import ritzlib.result
+
+struct Box
+    v: i64
+
+fn get(ok: bool) -> Result<i64, i64>
+    if ok then Ok(5) else Err(1)
+
+fn fill(b: @&Box, ok: bool) -> Result<i64, i64>
+    b.v = match get(ok)
+        Ok(t) => t
+        Err(_) => return Err(7)
+    Ok(b.v * 2)
+
+fn main() -> i32
+    var b: Box = Box { v: 0 }
+    var total: i64 = 0
+    match fill(@&b, true)
+        Ok(v) => total = total + v
+        Err(e) => total = total + 100
+    match fill(@&b, false)
+        Ok(v) => total = total + 100
+        Err(e) => total = total + e
+    total as i32
+"""
+
 RITZ0_ONLY = {
     "call_arg_arm": (CALL_ARG_ARM, 12),
 }
@@ -392,6 +423,7 @@ WHOLE_PROGRAMS = {
     "option_return": (OPTION_RETURN, 25),
     "method": (METHOD, 9),
     "generic_fn": (GENERIC_FN, 8),  # ritz1 since AGAST #2418 (was #2275)
+    "field_slot_arm": (FIELD_SLOT_ARM, 17),
 }
 
 # The second symptom's shape, in both orders. `ritzlib.result` is what routes

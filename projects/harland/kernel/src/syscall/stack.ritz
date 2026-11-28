@@ -1,7 +1,7 @@
 # Kernel stacks: sentinels and guard pages (AGAST #2761, #1877, #3629, #4192)
 #
-# Every process-table slot has its own kernel stack (syscall_entry.s
-# proc_kstacks, AGAST #3629): the running process's syscalls, the IRQs taken
+# Every process-table slot has its own kernel stack (AGAST #3629), in one
+# block this module allocates at boot (syscall_stack_init, AGAST #5009): the running process's syscalls, the IRQs taken
 # during one, and the timer IRQ that preempts it all run on it. Each stack's
 # lowest quadword holds a sentinel; a syscall that runs off the bottom
 # overwrites it. syscall_stack_check runs when a syscall leaves the kernel
@@ -26,17 +26,28 @@
 
 import klog { klog, klog_hex, klog_dec }
 import io { halt_loop }
-import mm.vmm { vmm_unmap_kernel_page, vmm_virt_to_phys }
+import mm.pmm { pmm_alloc_contig }
+import mm.vmm { vmm_unmap_kernel_page, vmm_virt_to_phys, phys_to_virt }
 import arch.x86_64.cpu_map { MAX_CPUS }
 import arch.x86_64.percpu { CPU_STACK_BLOCK_VA, CPU_STACK_COUNT, CPU_STACK_GUARD, CPU_STACK_SIZE, CPU_STACK_VA_BASE, SYSCALL_STACK_SENTINEL, cpu_stack_base, cpu_stack_bottom, cpu_stack_guard, cpu_stack_top }
 
-extern fn proc_kstacks_base() -> u64
 extern fn kstack_stride() -> u64
 extern fn kstack_slots() -> u64
 extern fn syscall_stack_size() -> u64
 extern fn kstack_get_current() -> u64
 
 const GUARD_PAGE_SIZE: u64 = 4096
+
+# The process stacks' block: kstack_slots() slots, each a guard page and a
+# stack (syscall_entry.s's layout), as one run of PMM pages reached through
+# the physmap in the shared kernel half (AGAST #5009). In .bss it was 2 MiB
+# of the image, which ran past physical 8 MiB into OVMF's ACPI NVS. 0 until
+# syscall_stack_init allocates it.
+var g_kstacks_base: u64 = 0
+
+# Slot 0's guard page (page-aligned): the block's start.
+fn proc_kstacks_base() -> u64
+    g_kstacks_base
 
 # Slot `slot`'s guard page.
 fn kstack_guard(slot: u64) -> u64
@@ -81,12 +92,22 @@ fn cpu_stack_owner(top: u64) -> i32
         return -1
     return cpu as i32
 
-# Write every process stack's sentinel and unmap every process guard page.
-# Per-CPU stacks get theirs in cpu_stack_alloc; this re-checks them here too.
-# Call once, after the physmap is up (vmm_unmap_kernel_page may need a page
-# table) and before the first syscall. A guard page still mapped afterwards
+# Allocate the process stacks' block, then write every process stack's
+# sentinel and unmap every process guard page. Per-CPU stacks get theirs in
+# cpu_stack_alloc; this re-checks them here too. Call once, after the PMM and
+# the physmap are up (vmm_unmap_kernel_page may need a page table) and
+# before the first syscall. A guard page still mapped afterwards
 # is a boot-time panic.
 pub fn syscall_stack_init()
+    if g_kstacks_base == 0
+        let pages: u64 = kstack_stride() * kstack_slots() / GUARD_PAGE_SIZE
+        let phys: u64 = pmm_alloc_contig(pages)
+        if phys == 0
+            klog("\n*** KERNEL PANIC: no ")
+            klog_dec(pages as i64)
+            klog(" contiguous pages for the process kernel stacks ***\n")
+            halt_loop()
+        g_kstacks_base = phys_to_virt(phys)
     var slot: u64 = 0
     while slot < kstack_slots()
         *(kstack_bottom(slot) as *u64) = SYSCALL_STACK_SENTINEL

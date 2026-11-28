@@ -292,6 +292,75 @@ def test_script_errors_exit_1(rld, tmp_path, text, message):
     assert not (tmp_path / "out").exists()
 
 
+def test_an_error_names_its_token_after_a_long_script(rld, tmp_path):
+    """AGAST #5009: the error's token is a view into the script's text, which
+    rld freed before printing it; the kernel script plus one bad command
+    printed a blank token or crashed (SIGSEGV)."""
+    script = tmp_path / "long.ld"
+    script.write_text("/* " + "x" * 200_000 + " */\n"
+                      "SECTIONS { .text : { *(.text) } }\nBAR(1);\n")
+    r = run_tool([rld, "-T", script, "-o", tmp_path / "out", *program(tmp_path)])
+    assert r.returncode == 1, r
+    assert "line 3: unsupported command BAR" in r.stderr, r.stderr
+
+
+ASSERT_SCRIPT = """\
+BASE = 0x10000;
+SECTIONS
+{
+    . = BASE;
+    .text : { *(.text) }
+    _end = .;
+    ASSERT(_end >= BASE, "inside SECTIONS")
+}
+ASSERT(%s, "the image is too big: %s");
+"""
+
+
+@pytest.mark.parametrize("cond", [
+    "_end - BASE <= 0x100000", "_end - BASE < 0x100000", "_end > BASE",
+    "_end >= BASE", "BASE == 0x10000", "_end != BASE",
+    "(_end - BASE) + 1 <= 0x100000",
+])
+def test_a_true_assert_links_like_lld(rld, tmp_path, cond):
+    """AGAST #5009: harland's linker.ld ends in an ASSERT on the image's end."""
+    script = tmp_path / "ok.ld"
+    script.write_text(ASSERT_SCRIPT % (cond, cond))
+    want, got, r = link_both(rld, script, program(tmp_path), tmp_path)
+    assert_same_image(want, got)
+    assert r.stderr == ""
+
+
+@pytest.mark.parametrize("cond", [
+    "_end - BASE < 1", "_end < BASE", "BASE > _end", "BASE >= _end",
+    "BASE == 0x20000", "BASE != 0x10000",
+    # Unsigned, as ld compares: a higher-half address is not below 0.
+    "0xFFFFFFFF80000000 < 0x1000",
+])
+def test_a_false_assert_fails_with_its_message(rld, tmp_path, cond):
+    script = tmp_path / "bad.ld"
+    script.write_text(ASSERT_SCRIPT % (cond, cond))
+    lld = run_tool(["ld.lld", "-T", script, "-o", tmp_path / "lld.out", *program(tmp_path)])
+    assert lld.returncode != 0, "ld.lld accepted a false ASSERT"
+    r = run_tool([rld, "-T", script, "-o", tmp_path / "out", *program(tmp_path)])
+    assert r.returncode == 1, r
+    assert f"the image is too big: {cond}" in r.stderr, r.stderr
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize("text, message", [
+    ('SECTIONS { .text : { *(.text) } }\nASSERT(1 <= 2)', "line 2: expected ,"),
+    ('SECTIONS { .text : { *(.text) } }\nASSERT(1, never closed)', 'line 2: expected "'),
+    ('SECTIONS { .text : { *(.text) } }\nASSERT(1 < 2 < 3, "x");', "line 2: expected ,"),
+])
+def test_assert_syntax_errors(rld, tmp_path, text, message):
+    script = tmp_path / "bad.ld"
+    script.write_text(text)
+    r = run_tool([rld, "-T", script, "-o", tmp_path / "out", *program(tmp_path)])
+    assert r.returncode == 1, r
+    assert message in r.stderr, r.stderr
+
+
 def test_missing_script_exits_1(rld, tmp_path):
     r = run_tool([rld, "-T", tmp_path / "none.ld", "-o", tmp_path / "out", *program(tmp_path)])
     assert r.returncode == 1

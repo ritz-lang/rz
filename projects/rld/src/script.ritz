@@ -1,18 +1,22 @@
 # The linker-script subset rld reads (../razm/DESIGN.md "Linker scripts"):
 #
 #   OUTPUT_FORMAT(elf64-x86-64)   OUTPUT_ARCH(i386:x86-64)   ENTRY(sym)
-#   NAME = expr;   PROVIDE(NAME = expr);   one SECTIONS { ... }
+#   NAME = expr;   PROVIDE(NAME = expr);   ASSERT(expr, "message");
+#   one SECTIONS { ... }
 #
 # In SECTIONS: `. = expr;`, `NAME = expr;`, `PROVIDE(NAME = expr);`,
-# `/DISCARD/ : { ... }` and output section statements
+# `ASSERT(expr, "message");`, `/DISCARD/ : { ... }` and output section
+# statements
 #
 #   NAME [expr] [(NOLOAD)] : [AT(expr)] { items }
 #
 # whose items are `NAME = expr;`, `*(pat ...)`, `KEEP(*(pat ...))` and
 # `*(COMMON)`. A pattern is a section name, or one ending in `*`. An
 # expression is integers (decimal or 0x, with a K or M suffix), symbols, `.`,
-# `+`, `-`, `ALIGN(expr)`, `ADDR(section)` and parentheses. Anything else is
-# an error naming its line: rld does not guess at what a script meant.
+# `+`, `-`, `ALIGN(expr)`, `ADDR(section)` and parentheses, and at most one
+# comparison (`<`, `<=`, `>`, `>=`, `==`, `!=`: 1 or 0, unsigned as ld
+# compares addresses) around them. Anything else is an error naming its
+# line: rld does not guess at what a script meant.
 #
 # The parsed script is views into the text it was parsed from, which the
 # caller keeps alive. Expressions, items, input descriptions and patterns
@@ -33,6 +37,16 @@ pub enum Expr
     Sub(i64, i64)
     Align(i64)              # ALIGN(expr): `.` rounded up to it
     Addr(StrView)           # ADDR(section)
+    Compare(Cmp, i64, i64)  # 1 when the comparison holds, else 0 (AGAST #5009)
+
+# A comparison's operator.
+pub enum Cmp
+    Lt
+    Le
+    Gt
+    Ge
+    Eq
+    Ne
 
 pub struct Pattern
     name: StrView           # without the trailing `*`
@@ -60,6 +74,7 @@ pub enum Command
     SetDot(i64)                     # Expr
     Assign(StrView, i64, bool)      # name, Expr, PROVIDE
     Output(i64)                     # an OutputStmt
+    Assert(i64, StrView)            # Expr, the message when it is 0
 
 pub struct Script
     entry: StrView
@@ -81,6 +96,14 @@ impl OutputStmt
     pub fn is_discard(self: @OutputStmt) -> bool
         self.name.eq(DISCARD)
 
+impl Cmp
+    # Its bytes in the script: `<` and `>` one, the rest two.
+    pub fn width(self: @Cmp) -> i64
+        match self
+            Lt => 1
+            Gt => 1
+            _ => 2
+
 impl Pattern
     pub fn matches(self: @Pattern, name: StrView) -> bool
         if self.prefix then name.starts_with(self.name) else name.eq(self.name)
@@ -94,6 +117,7 @@ impl Script
             Add(a, b) => self.uses_symbol(a) or self.uses_symbol(b)
             Sub(a, b) => self.uses_symbol(a) or self.uses_symbol(b)
             Align(a) => self.uses_symbol(a)
+            Compare(_, a, b) => self.uses_symbol(a) or self.uses_symbol(b)
             _ => false
 
     # Whether any expression in the script is ADDR(`section`).
@@ -271,8 +295,34 @@ impl Parser
         self.script.exprs.push(e)
         self.script.exprs.len - 1
 
-    # expr := term (('+' | '-') term)*
+    # expr := sum [cmp sum]: one comparison, as `a < b < c` means nothing
+    # an address check needs.
     fn expr(self: @&Parser) -> Result<i64, ScriptError>
+        let left: i64 = self.sum()?
+        match self.cmp()?
+            Some(op) =>
+                let right: i64 = self.sum()?
+                Ok(self.push_expr(Expr.Compare(op, left, right)))
+            None => Ok(left)
+
+    # The comparison operator next, consumed, if there is one.
+    fn cmp(self: @&Parser) -> Result<Option<Cmp>, ScriptError>
+        let c: u8 = self.peek()?
+        let eq_next: bool = self.at + 1 < self.text.len and self.text.get(self.at + 1) == '='
+        let op: Option<Cmp> = match c
+            '<' => if eq_next then Some(Cmp.Le) else Some(Cmp.Lt)
+            '>' => if eq_next then Some(Cmp.Ge) else Some(Cmp.Gt)
+            '=' => if eq_next then Some(Cmp.Eq) else None
+            '!' => if eq_next then Some(Cmp.Ne) else None
+            _ => None
+        match op
+            Some(o) =>
+                self.at += o.width()
+            None => pass
+        Ok(op)
+
+    # sum := term (('+' | '-') term)*
+    fn sum(self: @&Parser) -> Result<i64, ScriptError>
         var left: i64 = self.term()?
         loop
             let c: u8 = self.peek()?
@@ -342,6 +392,23 @@ impl Parser
         self.expect(';', "expected ;")?
         Ok(e)
 
+    # `(expr, "message")` after ASSERT, and an optional `;` (ld's own scripts
+    # end it either way).
+    fn assert_cmd(self: @&Parser) -> Result<Command, ScriptError>
+        self.expect('(', "expected (")?
+        let e: i64 = self.expr()?
+        self.expect(',', "expected ,")?
+        self.expect('"', "expected \"")?
+        let start: i64 = self.at
+        let rest: StrView = self.text.skip(start)
+        let close: i64 = rest.find_byte('"')
+        if close >= rest.len
+            return Err(self.fail_at(start, "unterminated string", ""))
+        self.at = start + close + 1
+        self.expect(')', "expected )")?
+        self.accept(';')?
+        Ok(Command.Assert(e, self.text.slice(start, start + close)))
+
     # `(NAME = expr)` after PROVIDE, and the `;` after it.
     fn provide(self: @&Parser) -> Result<Command, ScriptError>
         self.expect('(', "expected (")?
@@ -368,6 +435,9 @@ impl Parser
                 self.raw_argument("i386:x86-64")?
             else if w.eq("PROVIDE")
                 let c: Command = self.provide()?
+                self.script.commands.push(c)
+            else if w.eq("ASSERT")
+                let c: Command = self.assert_cmd()?
                 self.script.commands.push(c)
             else if w.eq("SECTIONS")
                 if self.sections_seen
@@ -401,6 +471,9 @@ impl Parser
                 self.script.commands.push(Command.SetDot(e))
             else if w.eq("PROVIDE")
                 let cmd: Command = self.provide()?
+                self.script.commands.push(cmd)
+            else if w.eq("ASSERT")
+                let cmd: Command = self.assert_cmd()?
                 self.script.commands.push(cmd)
             else if self.peek()? == '='
                 let e: i64 = self.assignment()?
