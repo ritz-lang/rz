@@ -182,12 +182,6 @@ needs_toolchain = pytest.mark.skipif(
 # --- ritz0 -----------------------------------------------------------------
 
 @pytest.mark.integration
-def test_ritz0_freestanding_triple_still_marks_every_fn(tmp_path, program):
-    _assert_all_noredzone(_ritz0(tmp_path, program, "--target", "x86_64-none-elf"),
-                          "Ctr_bump")
-
-
-@pytest.mark.integration
 @needs_toolchain
 def test_ritz0_object_never_addresses_below_rsp(tmp_path, program):
     """The control proves the program does use the red zone without the flag,
@@ -198,8 +192,12 @@ def test_ritz0_object_never_addresses_below_rsp(tmp_path, program):
     assert _below_rsp(on) == []
 
 
-@pytest.mark.integration
-def test_ritz0_llvmlite_attrs_keep_no_builtins(tmp_path, program):
+def _freestanding_triple_still_marks_every_fn(tmp_path, program):
+    _assert_all_noredzone(_ritz0(tmp_path, program, "--target", "x86_64-none-elf"),
+                          "Ctr_bump")
+
+
+def _llvmlite_attrs_keep_no_builtins(tmp_path, program):
     """noredzone and sspstrong are llvmlite attributes, printed between a
     define's `)` and `!dbg`. The text pass that adds alignstack(16) and
     "no-builtins" (AGAST #1313/#1917) used to need `)` right before `!dbg`,
@@ -212,6 +210,18 @@ def test_ritz0_llvmlite_attrs_keep_no_builtins(tmp_path, program):
         for fn in ("leaf", "main", "Ctr_bump"):
             assert 'alignstack(16) "no-builtins"' in defs[fn], (flags, defs[fn])
         assert "no-builtins" not in defs["bare"], (flags, defs["bare"])
+
+
+# ritz0's IR checks as one table (AGAST #4978, for the suite cap): each row is
+# the test it was, `test_ritz0_<row>`, named when it fails.
+@pytest.mark.integration
+def test_ritz0_ir(tmp_path, program):
+    table_rows.assert_checks("ritz0", {
+        "freestanding_triple_still_marks_every_fn": lambda: (
+            _freestanding_triple_still_marks_every_fn(tmp_path, program)),
+        "llvmlite_attrs_keep_no_builtins": lambda: (
+            _llvmlite_attrs_keep_no_builtins(tmp_path, program)),
+    })
 
 
 def _assert_every_define_noredzone(ir: str) -> None:

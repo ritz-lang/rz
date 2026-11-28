@@ -23,6 +23,8 @@ from pathlib import Path
 
 import pytest
 
+import test_table_rows as table_rows
+
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 REPO_ROOT = RITZ_ROOT.parents[1]
 RITZ1_BUILD = RITZ_ROOT / "ritz1" / "build"
@@ -60,51 +62,47 @@ TARGETS = {
 }
 
 
-@pytest.mark.integration
-@pytest.mark.parametrize("triple", [
+# Spellings clang rewrites, or keeps, before comparing a module's triple.
+SPELLINGS = (
     "x86_64-none-elf", "x86_64-unknown-none", "x86_64-unknown-none-elf",
     "x86_64-unknown-linux-gnu", "x86_64-linux-gnu", "x86_64-linux",
-    "x86_64-pc-linux-gnu", "x86_64-unknown-windows-gnu", "x86_64-unknown-uefi"])
-def test_normalize_triple_spells_triples_as_clang_does(triple):
+    "x86_64-pc-linux-gnu", "x86_64-unknown-windows-gnu", "x86_64-unknown-uefi")
+
+SHIMS = sorted((RITZ_ROOT / "runtime").glob("ritz_start*.ll"))
+RITZ1S = ("ritz1", "ritz1_selfhosted")
+
+
+def _normalize_triple_spells_triples_as_clang_does(triple):
     clang = subprocess.run(["clang", f"--target={triple}", "-print-target-triple"],
                            capture_output=True, text=True, timeout=60)
     assert clang.returncode == 0, clang.stderr
     assert build_pipeline.normalize_triple(triple) == clang.stdout.strip()
 
 
-@pytest.mark.integration
-def test_no_command_silences_the_warning():
+def _no_command_silences_the_warning():
     """A mismatch is fixed, never hidden: no tracked file passes the flag."""
     hits = subprocess.run(["git", "grep", "-n", "-F", "-e", SILENCER],
                           cwd=REPO_ROOT, capture_output=True, text=True)
     assert hits.returncode == 1, f"{SILENCER} is back:\n{hits.stdout}"
 
 
-@pytest.mark.unit
-def test_hosted_object_flags_name_the_module_triple():
+def _hosted_object_flags_name_the_module_triple():
     assert f"--target={HOSTED}" in build_pipeline.OBJ_CLANG_FLAGS
 
 
-@pytest.mark.unit
-def test_the_hosted_shim_declares_the_hosted_triple():
+def _the_hosted_shim_declares_the_hosted_triple():
     assert _triple(RITZ_ROOT / "runtime" / "ritz_start.x86_64.ll") == HOSTED
 
 
-SHIMS = sorted((RITZ_ROOT / "runtime").glob("ritz_start*.ll"))
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize("shim", SHIMS, ids=[p.name for p in SHIMS])
-def test_each_shim_compiles_for_the_triple_it_declares(shim, tmp_path):
+def _each_shim_compiles_for_the_triple_it_declares(shim, work):
     flags = build_pipeline.runtime_obj_flags(shim)
     assert f"--target={_triple(shim)}" in flags
-    obj = subprocess.run(["clang", *flags, str(shim), "-o", str(tmp_path / "s.o")],
+    obj = subprocess.run(["clang", *flags, str(shim), "-o", str(work / "s.o")],
                          capture_output=True, text=True, timeout=300)
     assert obj.returncode == 0 and obj.stderr == "", obj.stderr
 
 
-@pytest.mark.unit
-def test_ritz1_makefile_compiles_every_ll_for_the_hosted_triple():
+def _ritz1_makefile_compiles_every_ll_for_the_hosted_triple():
     """`make -C ritz1` compiles .ll by hand, outside build_pipeline."""
     make = (RITZ_ROOT / "ritz1" / "Makefile").read_text()
     recipes = [ln.strip() for ln in make.splitlines() if ln.startswith("\t")
@@ -116,44 +114,78 @@ def test_ritz1_makefile_compiles_every_ll_for_the_hosted_triple():
                      make, re.M), "CLANG_OBJ must name the hosted triple"
 
 
-@pytest.fixture(params=["ritz1", "ritz1_selfhosted"])
-def ritz1_compiler(request):
-    request.getfixturevalue("ritz1_bin")
-    binary = RITZ1_BUILD / request.param
+def _ritz1_binary(name: str) -> Path:
+    binary = RITZ1_BUILD / name
     # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
     assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
     return binary
 
 
-def _ritz1(binary: Path, tmp_path: Path, out: Path, target: build_pipeline.Target):
-    src = tmp_path / "main.ritz"
+def _ritz1(binary: Path, work: Path, out: Path, target: build_pipeline.Target):
+    src = work / "main.ritz"
     src.write_text(SRC)
-    env = dict(os.environ, RITZ_PATH=str(RITZ_ROOT), RITZ_CACHE_DIR=str(tmp_path / "cache"))
+    env = dict(os.environ, RITZ_PATH=str(RITZ_ROOT), RITZ_CACHE_DIR=str(work / "cache"))
     comp = subprocess.run([str(binary), str(src), "-o", str(out), *target.compiler_args()],
-                          cwd=tmp_path, env=env, capture_output=True, text=True, timeout=300)
+                          cwd=work, env=env, capture_output=True, text=True, timeout=300)
     assert comp.returncode == 0, comp.stdout + comp.stderr
 
 
-@pytest.mark.integration
-@pytest.mark.parametrize("name", list(TARGETS))
-def test_clang_compiles_ritz1_output_without_a_warning(ritz1_compiler, tmp_path, name):
+def _clang_compiles_ritz1_output_without_a_warning(compiler, name, work):
     """The module's triple is its target's, and clang, given the build's own
     object flags, says nothing at all about it."""
     target = TARGETS[name]
-    ll = tmp_path / "m.ll"
-    _ritz1(ritz1_compiler, tmp_path, ll, target)
+    ll = work / "m.ll"
+    _ritz1(_ritz1_binary(compiler), work, ll, target)
     assert _triple(ll) == (target.triple or HOSTED)
-    obj = subprocess.run(["clang", *target.obj_flags, str(ll), "-o", str(tmp_path / "m.o")],
+    obj = subprocess.run(["clang", *target.obj_flags, str(ll), "-o", str(work / "m.o")],
                          capture_output=True, text=True, timeout=300)
     assert obj.returncode == 0 and obj.stderr == "", f"{name}: {obj.stderr}"
 
 
-@pytest.mark.integration
-def test_ritz1_cache_keys_on_the_triple(ritz1_compiler, tmp_path):
+def _ritz1_cache_keys_on_the_triple(compiler, work):
     """Two freestanding triples share every other cache input (both are
     `-none-`): the second compile must not reuse the first one's IR."""
-    ll = tmp_path / "m.ll"
+    ll = work / "m.ll"
     for triple in ("x86_64-none-elf", "x86_64-unknown-none"):
         target = _freestanding(triple)
-        _ritz1(ritz1_compiler, tmp_path, ll, target)
+        _ritz1(_ritz1_binary(compiler), work, ll, target)
         assert _triple(ll) == target.triple
+
+
+def _checks(tmp_path: Path) -> dict:
+    """{row id: check}, each id the test it was (`name[param]`), each check
+    with its own directory."""
+    def work(rid: str) -> Path:
+        d = tmp_path / re.sub(r"[^\w.-]+", "_", rid)
+        d.mkdir()
+        return d
+
+    checks = {}
+    for t in SPELLINGS:
+        checks[f"normalize_triple_spells_triples_as_clang_does[{t}]"] = (
+            lambda t=t: _normalize_triple_spells_triples_as_clang_does(t))
+    for fn in (_no_command_silences_the_warning,
+               _hosted_object_flags_name_the_module_triple,
+               _the_hosted_shim_declares_the_hosted_triple,
+               _ritz1_makefile_compiles_every_ll_for_the_hosted_triple):
+        checks[fn.__name__.lstrip("_")] = fn
+    for shim in SHIMS:
+        rid = f"each_shim_compiles_for_the_triple_it_declares[{shim.name}]"
+        checks[rid] = lambda shim=shim, rid=rid: (
+            _each_shim_compiles_for_the_triple_it_declares(shim, work(rid)))
+    for compiler in RITZ1S:
+        for name in TARGETS:
+            rid = f"clang_compiles_ritz1_output_without_a_warning[{compiler}-{name}]"
+            checks[rid] = lambda c=compiler, n=name, rid=rid: (
+                _clang_compiles_ritz1_output_without_a_warning(c, n, work(rid)))
+        rid = f"ritz1_cache_keys_on_the_triple[{compiler}]"
+        checks[rid] = lambda c=compiler, rid=rid: (
+            _ritz1_cache_keys_on_the_triple(c, work(rid)))
+    return checks
+
+
+# One table, every row the test it was (AGAST #5005's collapse, for the
+# suite cap): a failure names each row that broke.
+@pytest.mark.integration
+def test_no_module_triple_is_overridden(ritz1_bin, tmp_path):
+    table_rows.assert_checks("override-module", _checks(tmp_path))
