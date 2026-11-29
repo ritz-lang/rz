@@ -405,7 +405,7 @@ struct EmitTable
     # A statement (emit_stmt).
     stmt: fn(*EmitterState, *Stmt, TypeKind)
     # A place: the address `&e` / `e = v` uses (emit_lvalue_ptr).
-    lvalue_ptr: fn(*EmitterState, *Expr) -> i32
+    lvalue_ptr: fn(*EmitterState, *Expr) -> Option<i32>
     # A field's address (emit_member_ptr).
     member_ptr: fn(*EmitterState, *Expr, *MemberPtrResult)
     # A value stored into a typed slot (emit_expr_into_slot).
@@ -636,16 +636,16 @@ fn packed_line_at_ptr_sep(s: *EmitterState) -> i32
         return 1
     0
 
-# `%.N` at the start of the current line -> N, or -1.  Only called on a line
-# already known to be a getelementptr, whose result is always `  %.N`.
-fn packed_gep_dst(s: *EmitterState) -> i32
+# `%.N` at the start of the current line -> Some(N), or None.  Only called on a
+# line already known to be a getelementptr, whose result is always `  %.N`.
+fn packed_gep_dst(s: *EmitterState) -> Option<i32>
     let line: StrView = packed_line(s)
     if line.len < 4
-        return 0 - 1
+        return None
     if *(line.ptr + 0) != ' ' or *(line.ptr + 1) != ' '   # "  "
-        return 0 - 1
+        return None
     if *(line.ptr + 2) != '%' or *(line.ptr + 3) != '.'   # "%."
-        return 0 - 1
+        return None
     var i: i64 = 4
     var n: i32 = 0
     var any: i32 = 0
@@ -654,8 +654,8 @@ fn packed_gep_dst(s: *EmitterState) -> i32
         any = 1
         i += 1
     if any == 0
-        return 0 - 1
-    n
+        return None
+    Some(n)
 
 # Mark register `reg` as packed-derived, growing the marks to reach it.
 pub fn packed_mark(s: *EmitterState, reg: i32)
@@ -714,14 +714,13 @@ fn emit_out_exhausted()
 impl EmitterState
     pub fn push_bytes(self: @&EmitterState, data: Span<u8>)
         let text: StrView = StrView { ptr: data.ptr, len: data.len }
-        let reg: i32 = reg_operand_of(self, text)
-        if reg < 0
-            emit_sv(self, text)
-            return
-        let kind: i32 = reg_operand_kind(self)
-        dload_note_use(self, reg)
-        out_append(self, text)
-        reg_operand_after(self, reg, kind)
+        match reg_operand_of(self, text)
+            None => emit_sv(self, text)
+            Some(reg) =>
+                let kind: i32 = reg_operand_kind(self)
+                dload_note_use(self, reg)
+                out_append(self, text)
+                reg_operand_after(self, reg, kind)
 
 # AGAST #3446: every name reaches the IR through here, spelled as LANGUAGE_SPEC
 # §11.4 and ritz0 spell it: the first `$` splits the base from its type
@@ -739,7 +738,9 @@ pub fn emit_name(s: *EmitterState, name_sv: StrView)
     let line: StrView = packed_line(s)
     if line.ends_with(" = getelementptr %")
         if struct_is_packed(s.sym.mono.pctx, find_struct(s, name_sv)) == 1
-            packed_mark(s, packed_gep_dst(s))
+            match packed_gep_dst(s)
+                Some(n) => packed_mark(s, n)
+                None => pass
     let dollar: i64 = name_sv.find_byte('$')
     if dollar >= name_sv.len
         s.ir.out.push_span(name_sv.as_bytes())
@@ -920,20 +921,22 @@ fn reg_operand_after(s: *EmitterState, reg: i32, kind: i32)
         return
     if kind == REG_GEP_BASE
         # `getelementptr ... ptr %.reg`: the result inherits provenance.
-        packed_mark(s, packed_gep_dst(s))
+        match packed_gep_dst(s)
+            Some(n) => packed_mark(s, n)
+            None => pass
     else
         out_append(s, ", align 1")
 
 # The register `text` names when it is the digits of a register operand, i.e.
-# the IR so far ends in `%.`; else -1.
-fn reg_operand_of(s: *EmitterState, text: StrView) -> i32
-    let reg: i32 = register_digits(text)
-    if reg < 0
-        return reg
-    let have: i64 = s.ir.out.data.len
-    if have < 2 or *(s.ir.out.data.data + (have - 2)) != '%' or *(s.ir.out.data.data + (have - 1)) != '.'
-        return 0 - 1
-    reg
+# the IR so far ends in `%.`; else None.
+fn reg_operand_of(s: *EmitterState, text: StrView) -> Option<i32>
+    match register_digits(text)
+        None => None
+        Some(reg) =>
+            let have: i64 = s.ir.out.data.len
+            if have < 2 or *(s.ir.out.data.data + (have - 2)) != '%' or *(s.ir.out.data.data + (have - 1)) != '.'
+                return None
+            Some(reg)
 
 pub fn next_reg(s: *EmitterState) -> i32
     let r: i32 = s.fcx.reg_counter
@@ -975,12 +978,12 @@ fn dload_note_use(s: *EmitterState, reg: i32)
 # deleted copy-scan module's; the copy pass is gone, so they are private to
 # the emitter's own two uses (AGAST #4461).
 
-# Offset of the first `ch` in `p_sv[from..len)`, or -1.
-pub fn scan_find(p_sv: StrView, from: i64, ch: u8) -> i64
+# Offset of the first `ch` in `p_sv[from..len)`, or None.
+pub fn scan_find(p_sv: StrView, from: i64, ch: u8) -> Option<i64>
     let at: i64 = p_sv.skip(from).find_byte(ch)
     if from + at < p_sv.len
-        return from + at
-    0 - 1
+        return Some(from + at)
+    None
 
 # Length of the line `text` starts with, its '\n' included (all of `text`
 # when it has none).
@@ -998,7 +1001,7 @@ pub fn scan_line_len(text: StrView) -> i64
 fn dload_cannot_write(line: StrView) -> bool
     if not line.starts_with("  %")
         return false
-    let sp: i64 = scan_find(line, 3, 32)
+    let sp: i64 = scan_find(line, 3, 32).unwrap_or(-1)
     if sp < 0 or not line.skip(sp).starts_with(" = ")
         return false
     let op: StrView = line.skip(sp + 3)
@@ -1338,12 +1341,12 @@ pub fn frame_mark(s: *EmitterState, line: i32, col: i32)
 #   2. Hash collision: FNV1a-64 collisions are rare but not impossible —
 #      validate the stored entry's bytes match before trusting the index.
 # Both fallbacks fire rarely; the map handles >99% of lookups in O(1).
-# Returns -1 when the name isn't bound in any active scope.
+# Returns None when the name isn't bound in any active scope.
 #
 # Stores `idx + 1` in the map so hashmap_i64_get's 0-on-miss semantics
 # unambiguously mean "not found" (idx == 0 is a valid first-local index).
 # Avoids the contains+get double-probe pattern.
-pub fn find_local_idx(s: *EmitterState, name_sv: StrView) -> i32
+pub fn find_local_idx(s: *EmitterState, name_sv: StrView) -> Option<i32>
     # Fast path: single-probe HashMap lookup with collision check.
     let key: i64 = fnv1a_str(name_sv.as_bytes()) as i64
     let stored: i64 = s.fcx.local_map.get(key).unwrap_or(0)
@@ -1352,43 +1355,42 @@ pub fn find_local_idx(s: *EmitterState, name_sv: StrView) -> i32
         if idx >= 0 and idx < s.fcx.local_count
             let loc: *LocalVar = local_at(s, idx)
             if name_eq(loc.name, name_sv) == 1
-                return idx
+                return Some(idx)
     # Fallback: linear scan from end (innermost scope wins).
     var i: i32 = s.fcx.local_count - 1
     while i >= 0
         let loc: *LocalVar = local_at(s, i)
         if name_eq(loc.name, name_sv) == 1
-            return i
+            return Some(i)
         i = i - 1
-    return -1
+    None
 
-pub fn find_local(s: *EmitterState, name_sv: StrView) -> i32
-    let idx: i32 = find_local_idx(s, name_sv)
-    if idx < 0
-        return -1
-    let loc: *LocalVar = local_at(s, idx)
-    return loc.reg
+pub fn find_local(s: *EmitterState, name_sv: StrView) -> Option<i32>
+    match find_local_idx(s, name_sv)
+        None => None
+        Some(idx) =>
+            let loc: *LocalVar = local_at(s, idx)
+            Some(loc.reg)
 
 pub fn find_local_type(s: *EmitterState, name_sv: StrView) -> TypeKind
-    let idx: i32 = find_local_idx(s, name_sv)
-    if idx < 0
-        return TypeKind.Unknown
-    let loc: *LocalVar = local_at(s, idx)
-    return lv_var_type(loc)
+    match find_local_idx(s, name_sv)
+        None => TypeKind.Unknown
+        Some(idx) =>
+            let loc: *LocalVar = local_at(s, idx)
+            lv_var_type(loc)
 
 pub fn find_local_pointee_type(s: *EmitterState, name_sv: StrView) -> TypeKind
-    let idx: i32 = find_local_idx(s, name_sv)
-    if idx < 0
-        return TypeKind.I64  # Default to i64
-    let loc: *LocalVar = local_at(s, idx)
-    return lv_pointee_type(loc)
+    match find_local_idx(s, name_sv)
+        None => TypeKind.I64  # Default to i64
+        Some(idx) =>
+            let loc: *LocalVar = local_at(s, idx)
+            lv_pointee_type(loc)
 
 # Find the struct type name for a local variable
 pub fn find_local_struct_name(s: *EmitterState, name_sv: StrView) -> *LocalVar
-    let idx: i32 = find_local_idx(s, name_sv)
-    if idx < 0
-        return null
-    return local_at(s, idx)
+    match find_local_idx(s, name_sv)
+        None => null as *LocalVar
+        Some(idx) => local_at(s, idx)
 
 # AGAST #1644: 1 when emit_expr(e) yields a `ptr` register rather than the
 # i64 of ritz1's value model.  A TypeKind.MutRef local (`x: @&T`) loads as
@@ -1607,7 +1609,7 @@ pub fn ptr_to_struct_ptr(loc: *LocalVar) -> i32
 # AGAST #2343: U, on the same local, for `*[N]*U`.
 # AGAST #2522: and on its `p#` view, which add_array_view bound before U was known.
 pub fn set_local_pointee_elem(s: *EmitterState, name_sv: StrView, pointee: TypeKind)
-    let idx: i32 = find_local_idx(s, name_sv)
+    let idx: i32 = find_local_idx(s, name_sv).unwrap_or(-1)
     if idx < 0
         return
     let loc: *LocalVar = local_at(s, idx)
@@ -2020,15 +2022,15 @@ pub fn namelist_init(l: *NameList, cap: i32)
     l.count = 0
     l.cap = cap
 
-# Index of `name` in the list, or -1.
-pub fn namelist_find(l: *NameList, name: StrView) -> i32
+# Index of `name` in the list, or None.
+pub fn namelist_find(l: *NameList, name: StrView) -> Option<i32>
     let items: *StrView = l.items
     var i: i32 = 0
     while i < l.count
         if name_eq(*(items + i), name) == 1
-            return i
+            return Some(i)
         i = i + 1
-    -1
+    None
 
 pub fn namelist_push(l: *NameList, name: StrView)
     if l.count >= l.cap
@@ -2068,7 +2070,7 @@ fn x86_feature_of(name: StrView) -> i32
 pub fn add_extern(s: *EmitterState, name_sv: StrView)
     # Before the already-registered return: every fn calling it needs the bit.
     s.fcx.x86_features = s.fcx.x86_features | x86_feature_of(name_sv)
-    if namelist_find(@s.ir.externs, name_sv) >= 0
+    if namelist_find(@s.ir.externs, name_sv).is_some()
         return  # Already registered
     # Own a copy: the caller's view may be over a stack buffer.
     var name_copy: String = string_from(name_sv)
@@ -2089,7 +2091,7 @@ pub fn add_method_extern(s: *EmitterState, type_name_sv: StrView, method_name_sv
 
 # Check if a struct has already been emitted
 pub fn was_struct_emitted(s: *EmitterState, name_sv: StrView) -> i32
-    if namelist_find(@s.ir.emitted_structs, name_sv) >= 0
+    if namelist_find(@s.ir.emitted_structs, name_sv).is_some()
         return 1
     0
 
@@ -2099,7 +2101,7 @@ pub fn mark_struct_emitted(s: *EmitterState, name_sv: StrView)
 
 # Check if a function has already been emitted
 pub fn was_fn_emitted(s: *EmitterState, name_sv: StrView) -> i32
-    if namelist_find(@s.ir.emitted_fns, name_sv) >= 0
+    if namelist_find(@s.ir.emitted_fns, name_sv).is_some()
         return 1
     0
 
@@ -2109,7 +2111,7 @@ pub fn mark_fn_emitted(s: *EmitterState, name_sv: StrView)
 
 # Check if a global has already been emitted
 pub fn was_global_emitted(s: *EmitterState, name_sv: StrView) -> i32
-    if namelist_find(@s.ir.emitted_globals, name_sv) >= 0
+    if namelist_find(@s.ir.emitted_globals, name_sv).is_some()
         return 1
     0
 
@@ -2126,7 +2128,7 @@ pub fn find_const(s: *EmitterState, name_sv: StrView) -> i64
     if ce != null
         return ce.value
     # Then check builtin constants
-    let builtin: i64 = find_builtin_const(name_sv)
+    let builtin: i64 = find_builtin_const(name_sv).unwrap_or(-9999)
     if builtin != -9999
         return builtin
     0
@@ -2368,7 +2370,7 @@ pub fn is_concrete_payload_type(s: *EmitterState, name_sv: StrView, allow_enum: 
     let st: *StructDef = find_struct(s, name_sv)
     if st != null
         return (st.type_params == null) as i32
-    if allow_enum == 1 and user_enum_index(s.sym.mono.pctx, name_sv) >= 0
+    if allow_enum == 1 and user_enum_index(s.sym.mono.pctx, name_sv).is_some()
         return 1
     0
 
@@ -2494,7 +2496,7 @@ pub fn mangled_type_size_align(s: *EmitterState, name_sv: StrView, align: *i64) 
         return 1 + pad + n   # all-i8 struct: 1-aligned
     let st: *StructDef = find_struct(s, name_sv)
     if st == null
-        let uei: i32 = user_enum_index(s.sym.mono.pctx, name_sv)
+        let uei: i32 = user_enum_index(s.sym.mono.pctx, name_sv).unwrap_or(-1)
         if uei >= 0
             *align = user_enum_align(s.sym.mono.pctx, uei)   # 1 unless a repr enum (#1797, #4574)
             return user_enum_size(s, uei)
@@ -2558,7 +2560,7 @@ pub fn tagged_enum_layout(s: *EmitterState, name_sv: StrView, pad: *i64) -> i64
 pub fn is_ctor_slot_enum(ctx: *ParseCtx, name_sv: StrView) -> i32
     if is_tagged_enum_type(name_sv) == 1
         return 1
-    if user_enum_index(ctx, name_sv) >= 0
+    if user_enum_index(ctx, name_sv).is_some()
         return 1
     0
 
@@ -2653,13 +2655,13 @@ pub fn user_enum_size(s: *EmitterState, ei: i32) -> i64
 # discriminant for an `enum E: <int>`, else i8 and the index (Option /
 # Result and generic instances included).
 pub fn enum_tag_ty_named(ctx: *ParseCtx, name_sv: StrView) -> StrView
-    let ei: i32 = user_enum_index(ctx, name_sv)
+    let ei: i32 = user_enum_index(ctx, name_sv).unwrap_or(-1)
     if ei < 0
         return "i8"
     enum_tag_llvm(ctx, ei)
 
 pub fn enum_tag_value_named(ctx: *ParseCtx, name_sv: StrView, vi: i32) -> i64
-    let ei: i32 = user_enum_index(ctx, name_sv)
+    let ei: i32 = user_enum_index(ctx, name_sv).unwrap_or(-1)
     if ei < 0
         return vi as i64
     enum_tag_value(ctx, ei, vi)
@@ -2684,7 +2686,7 @@ pub fn enum_variant_field_count(ctx: *ParseCtx, ei: i32, vi: i32) -> i32
 pub fn variant_sel_offset(s: *EmitterState, name_sv: StrView, sel: i32) -> i64
     if sel < VARIANT_FIELD_STRIDE
         return 0
-    let ei: i32 = user_enum_index(s.sym.mono.pctx, name_sv)
+    let ei: i32 = user_enum_index(s.sym.mono.pctx, name_sv).unwrap_or(-1)
     if ei < 0
         return 0
     let vi: i32 = sel % VARIANT_FIELD_STRIDE
@@ -3067,14 +3069,14 @@ pub fn qualified_variant(s: *EmitterState, e: *Expr) -> Option<VariantAt>
     let q: *Expr = e.left
     if q == null or q.kind != ExprKind.Ident
         return None
-    if find_local(s, q.ident) >= 0
+    if find_local(s, q.ident).is_some()
         return None
     if find_global(s, q.ident) != null
         return None
-    let ei: i32 = enum_find(s.sym.mono.pctx, q.ident)
+    let ei: i32 = enum_find(s.sym.mono.pctx, q.ident).unwrap_or(-1)
     if ei < 0
         return None
-    let vi: i32 = enum_variant_index(s.sym.mono.pctx, q.ident, e.ident)
+    let vi: i32 = enum_variant_index(s.sym.mono.pctx, q.ident, e.ident).unwrap_or(-1)
     if vi < 0
         return None
     Some(VariantAt { enum_idx: ei, variant: vi })
@@ -3114,7 +3116,7 @@ pub fn emit_qualified_variant_error_sv(s: *EmitterState, e: *Expr, msg: StrView)
 # struct, enum, built-in type or impl'd type) and `n` names a const, global
 # or fn.  `E.V` and a value's `.field` are not.  ritz0: _is_module_item.
 pub fn is_module_item(s: *EmitterState, q: StrView, n: StrView) -> i32
-    if find_local(s, q) >= 0 or find_global(s, q) != null
+    if find_local(s, q).is_some() or find_global(s, q) != null
         return 0
     if is_const(s, q) == 1 or find_fn(s, q) != null
         return 0
@@ -3196,7 +3198,7 @@ pub fn strlit_struct(s: *EmitterState) -> StrView
 pub fn member_field_of(s: *EmitterState, st: *StructDef, e: *Expr) -> *StructField
     if st == null
         return null
-    let fidx: i32 = find_field_index(st, e.ident)
+    let fidx: i32 = find_field_index(st, e.ident).unwrap_or(-1)
     if fidx < 0
         return null
     return get_field_type(st, fidx)
@@ -3335,7 +3337,7 @@ pub fn get_struct_size_by_name(s: *EmitterState, name_sv: StrView) -> i64
     let st: *StructDef = find_struct(s, name_sv)
     if st == null
         # AGAST #1797: a user enum, `{ i8 }` or `{ i8, [P x i8], [N x i8] }`.
-        let uei: i32 = user_enum_index(s.sym.mono.pctx, name_sv)
+        let uei: i32 = user_enum_index(s.sym.mono.pctx, name_sv).unwrap_or(-1)
         if uei >= 0
             return user_enum_size(s, uei)
         return 8
@@ -3382,7 +3384,7 @@ pub fn get_struct_align_by_name(s: *EmitterState, name_sv: StrView) -> i64
         return 1   # AGAST #1898: { i8, [P x i8], [N x i8] } is 1-aligned
     let st: *StructDef = find_struct(s, name_sv)
     if st == null
-        let uei: i32 = user_enum_index(s.sym.mono.pctx, name_sv)
+        let uei: i32 = user_enum_index(s.sym.mono.pctx, name_sv).unwrap_or(-1)
         if uei >= 0
             return user_enum_align(s.sym.mono.pctx, uei)   # AGAST #1797, #4574
         return 8
@@ -3466,7 +3468,7 @@ pub fn ptr_pointee_size(s: *EmitterState, pointee: TypeKind, name_sv: StrView) -
             return ps
         # AGAST #2411: and `Vec$C.data + i` over a non-generic user enum
         # strides at the enum's own layout (#1797).
-        let uei: i32 = user_enum_index(s.sym.mono.pctx, name_sv)
+        let uei: i32 = user_enum_index(s.sym.mono.pctx, name_sv).unwrap_or(-1)
         if uei >= 0
             return user_enum_size(s, uei)
         return 0
@@ -3564,17 +3566,17 @@ pub fn binop_operand_float_ty(s: *EmitterState, x: *Expr) -> TypeKind
     return TypeKind.Void
 
 # AGAST #1370: float primitive methods, mirroring ritz0's
-# _try_emit_float_intrinsic.  0 ceil, 1 floor, 2 round, 3 abs; -1 otherwise.
-pub fn float_method_id(name_sv: StrView) -> i32
+# _try_emit_float_intrinsic.  Some(0 ceil, 1 floor, 2 round, 3 abs); None otherwise.
+pub fn float_method_id(name_sv: StrView) -> Option<i32>
     if name_sv.eq("ceil")
-        return 0
+        return Some(0)
     if name_sv.eq("floor")
-        return 1
+        return Some(1)
     if name_sv.eq("round")
-        return 2
+        return Some(2)
     if name_sv.eq("abs")
-        return 3
-    0 - 1
+        return Some(3)
+    None
 
 # AGAST #1370: TypeKind.F32 / TypeKind.F64 when `e` is a float-method call
 # (`x.ceil()`, `(x + 0.25).floor()`, `x.abs().ceil()`) on a float receiver,
@@ -3582,7 +3584,7 @@ pub fn float_method_id(name_sv: StrView) -> i32
 pub fn float_method_result_ty(s: *EmitterState, e: *Expr) -> TypeKind
     if e.kind != ExprKind.Method or e.left == null or e.args != null
         return TypeKind.Void
-    if float_method_id(e.ident) < 0
+    if float_method_id(e.ident).is_none()
         return TypeKind.Void
     binop_operand_float_ty(s, e.left)
 

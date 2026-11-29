@@ -94,7 +94,7 @@ fn eq_aggregate_operand(s: *EmitterState, e: *Expr) -> StrView
         name = resolve_expr_struct_name(s, e)
     if unnamed(name) or name.len == 0 or is_tagged_enum_type(name) == 1
         return none
-    let ei: i32 = enum_find(s.sym.mono.pctx, name)
+    let ei: i32 = enum_find(s.sym.mono.pctx, name).unwrap_or(-1)
     if ei >= 0
         # A fieldless enum compares its tags (#1660); one with a payload can't.
         if not enum_has_payload(s, ei)
@@ -112,7 +112,7 @@ fn enum_has_payload(s: *EmitterState, ei: i32) -> bool
 
 # What to do instead of `==` on the aggregate `name`.
 fn aggregate_eq_hint(s: *EmitterState, name: StrView) -> StrView
-    if enum_find(s.sym.mono.pctx, name) >= 0
+    if enum_find(s.sym.mono.pctx, name).is_some()
         return " — a variant carries a payload, so `==` would compare tags only; use `match` to test the variant"
     if name_eq(name, "StrView") == 1
         return " — use a.eq(b) from ritzlib.strview"
@@ -397,7 +397,7 @@ fn emit_binary_op(s: *EmitterState, e: *Expr) -> i32
         s.fcx.assert_cap_ok = 1
 
     # LARB R63 (AGAST #3489): `+ - *` checked; `/ %` and a shift count guarded.
-    let checked: i32 = arith_trap_guard(s, e, left_reg, scaled_right)
+    let checked: i32 = arith_trap_guard(s, e, left_reg, scaled_right).unwrap_or(-1)
     if checked >= 0
         return checked
 
@@ -599,7 +599,7 @@ fn unit_enum_tag_to_i64(s: *EmitterState, operand: *Expr, reg: i32) -> i32
     # AGAST #4574: a repr enum's tag is its repr type; equality only needs
     # both sides widened alike.
     let tag_ty: StrView = enum_tag_ty_named(s.sym.mono.pctx, en)
-    let uei: i32 = user_enum_index(s.sym.mono.pctx, en)
+    let uei: i32 = user_enum_index(s.sym.mono.pctx, en).unwrap_or(-1)
     if uei >= 0 and enum_tag_size(s.sym.mono.pctx, uei) == 8
         return tag
     let wide: i32 = next_reg(s)
@@ -637,7 +637,7 @@ fn ptr_operand_stride(s: *EmitterState, x: *Expr) -> i64
     # Only a StructDef or a user enum (user_enum_size, AGAST #4574: an
     # `enum E: i32` steps 4 bytes) has a size here; get_struct_size_by_name
     # says 8 for a tagged enum, so those keep ptr_arith_elem_size's answer.
-    if pointee.len > 0 and (find_struct(s, pointee) != null or user_enum_index(s.sym.mono.pctx, pointee) >= 0)
+    if pointee.len > 0 and (find_struct(s, pointee) != null or user_enum_index(s.sym.mono.pctx, pointee).is_some())
         return get_struct_size_by_name(s, pointee)
     ptr_arith_elem_size(s, x)
 
@@ -918,34 +918,34 @@ pub fn const_struct_fill_refused(c: *ConstEntry) -> i32
 # element as `[N x %S]` and a primitive at its stored width.  `@A[i].f` reaches
 # the element through here too (emit_member_ptr).  -1 when `op` is neither.
 # let_check still refuses `@&` of either: a const is never writable.
-pub fn emit_const_array_ptr(s: *EmitterState, op: *Expr) -> i32
+pub fn emit_const_array_ptr(s: *EmitterState, op: *Expr) -> Option<i32>
     if op.kind == ExprKind.Ident
         let ce: *ConstEntry = unshadowed_const(s, op.ident)
         if const_array_global(ce) == 0
-            return -1
+            return None
         let whole: i32 = next_reg(s)
         let name_ir2: String = ir_name(ce.name)
         format_into(s, "  %.{whole} = getelementptr i8, ptr @{name_ir2.as_view()}, i64 0\n")
-        return whole
+        return Some(whole)
     if op.kind != ExprKind.Index or op.left == null or op.left.kind != ExprKind.Ident
-        return -1
+        return None
     if op.right == null or op.right.kind == ExprKind.Range
-        return -1
+        return None
     let carr: *ConstEntry = unshadowed_const(s, op.left.ident)
     if const_array_global(carr) == 0
-        return -1
+        return None
     if carr.array_elem_type == TypeKind.Struct
         if const_struct_table(carr) == 0
-            return -1
-        return emit_struct_array_elem_ptr(s, carr.name, carr.array_size, carr.array_elem_type_name, op.right)
+            return None
+        return Some(emit_struct_array_elem_ptr(s, carr.name, carr.array_size, carr.array_elem_type_name, op.right))
     let cty: StrView = const_elem_llvm(carr.array_elem_type)
     if unnamed(cty)
-        return -1
+        return None
     let cidx: i32 = emit_expr(s, op.right)
     let cptr: i32 = next_reg(s)
     let name_ir3: String = ir_name(carr.name)
     format_into(s, "  %.{cptr} = getelementptr [{carr.array_size as i64} x {cty}], ptr @{name_ir3.as_view()}, i64 0, i64 %.{cidx}\n")
-    cptr
+    Some(cptr)
 
 # LARB R48: a const scalar is inlined, so `@N` has no storage to point at.  A
 # located error at the `@`, in ritz0's words; it was an unlocated "cannot take
@@ -976,44 +976,44 @@ fn place_address(s: *EmitterState, op: *Expr) -> Option<i32>
         ExprKind.Member => lvalue_ptr_of_member(s, op)
         _ => None
 
-pub fn emit_lvalue_ptr_impl(s: *EmitterState, op: *Expr) -> i32
+pub fn emit_lvalue_ptr_impl(s: *EmitterState, op: *Expr) -> Option<i32>
     # AGAST #3234: `look(@mka()[1])`, an element of a call's array lent to a
     # call (#3050; ref_check refuses any other `@` of it): the element's
     # address in the spill emit_expr reads it from.
     let ca_root: *Expr = call_array_index_root(s, op)
     if ca_root != null
         let ca_call: *Expr = call_array_spill(s, ca_root)
-        let ca_ptr: i32 = emit_lvalue_ptr(s, op)
+        let ca_ptr: Option<i32> = emit_lvalue_ptr(s, op)
         call_array_unspill(ca_root, ca_call)
         return ca_ptr
     let call_temp: i32 = emit_call_temp_ptr(s, op)
     if call_temp > 0
-        return call_temp
+        return Some(call_temp)
     # AGAST #2379: `a[i][j]` with `a: [N]*T` is `*(a[i] + j)` (#2332), so its
     # address is `a[i] + j`.  It was "cannot take address".
     if is_array_elem_index(s, op) == 1
         if op.right != null and op.right.kind == ExprKind.Range
             emit_nd_error_sv(s, op.span.line, op.span.col, "an element of an array of pointers can't be sliced (only String, Vec and Span can)")
-            return 0
+            return Some(0)
         var ei_sum: Expr
         var ei_deref: Expr
         elem_index_as_deref(s, op, @ei_sum, @ei_deref)
         let ei_val: i32 = emit_expr(s, @ei_sum)
         let ei_ptr: i32 = ir_inttoptr_ptr(s.ir.out, @s.fcx.reg_counter, ei_val)
-        return ei_ptr
+        return Some(ei_ptr)
     # AGAST #3145: `@x[lo..hi]` is no element, so it has no address.
     if op.kind == ExprKind.Index and op.right != null and op.right.kind == ExprKind.Range
         addr_of_slice_refused(s, op)
-        return 0
-    let const_ptr: i32 = emit_const_array_ptr(s, op)   # LARB R48
+        return Some(0)
+    let const_ptr: i32 = emit_const_array_ptr(s, op).unwrap_or(-1)   # LARB R48
     if const_ptr >= 0
-        return const_ptr
+        return Some(const_ptr)
     # AGAST #1509: `@g[i][j]` / `@g[i]` over a multi-dimensional array.
     match emit_nd_index_ptr(s, op)
-        Some(nd_addr) => return nd_addr.reg
+        Some(nd_addr) => return Some(nd_addr.reg)
         None => pass
     match place_address(s, op)
-        Some(addr) => return addr
+        Some(addr) => return Some(addr)
         None => pass
     # AGAST #184: generic addr-of-MEMBER fallback. Anything that
     # `emit_member_ptr` knows how to GEP — including the new
@@ -1027,7 +1027,7 @@ pub fn emit_lvalue_ptr_impl(s: *EmitterState, op: *Expr) -> i32
         var fb_result: MemberPtrResult
         emit_member_ptr(s, op, @fb_result)
         if fb_result.success == 1
-            return fb_result.reg
+            return Some(fb_result.reg)
     # AGAST #184: addr-of-INDEX fallback for arbitrarily-deep
     # MEMBER chains.  `@doc.fields[i].key[0]` (mausoleum's
     # doc_find_field_index) is INDEX-of-MEMBER-of-INDEX-of-MEMBER-of-IDENT
@@ -1055,7 +1055,7 @@ pub fn emit_lvalue_ptr_impl(s: *EmitterState, op: *Expr) -> i32
                         # AGAST #1814: the field's declared element type.
                         format_into(s, "{elem_mem_llvm(idx_fb_field.array_elem_type)}")
                     format_into(s, "], ptr %.{idx_fb.reg}, i64 0, i64 %.{idx_v}\n")
-                    return elem_ptr_fb
+                    return Some(elem_ptr_fb)
     # AGAST #1599: `@*e` / `@&*e` — the address of `*e` is `e` itself, so
     # emit the pointer operand without loading through it.  Same ptr
     # normalisation as the OpKind.Deref value path: ritz1 carries most pointers
@@ -1063,10 +1063,10 @@ pub fn emit_lvalue_ptr_impl(s: *EmitterState, op: *Expr) -> i32
     if op.kind == ExprKind.Unary and op.op == OpKind.Deref
         let deref_addr: i32 = emit_expr(s, op.operand)
         if deref_operand_is_ptr(s, op.operand) != 0
-            return deref_addr
+            return Some(deref_addr)
         let deref_ptr: i32 = ir_inttoptr_ptr(s.ir.out, @s.fcx.reg_counter, deref_addr)
-        return deref_ptr
-    return -1
+        return Some(deref_ptr)
+    None
 
 # `x` as a place: its address, when lowered.
 fn lvalue_ptr_of_ident(s: *EmitterState, op: *Expr) -> Option<i32>
@@ -1078,7 +1078,7 @@ fn lvalue_ptr_of_ident(s: *EmitterState, op: *Expr) -> Option<i32>
         let name_ir5: String = ir_name(dce.name)
         format_into(s, "  %.{dres} = getelementptr i8, ptr @{name_ir5.as_view()}, i64 0\n")
         return Some(dres)
-    let loc: i32 = find_local(s, op.ident)
+    let loc: i32 = find_local(s, op.ident).unwrap_or(-1)
     if loc >= 0
         # AGAST #2286: `@c` of `c:& C` is the borrow's pointer.  The slot's
         # own address is a pointer to that pointer.
@@ -1233,7 +1233,7 @@ fn lvalue_ptr_index_of_member(s: *EmitterState, op: *Expr) -> Option<i32>
                 if glob.var_type == TypeKind.Struct
                     let st: *StructDef = find_struct(s, glob.type_name)
                     if st != null
-                        let field_idx: i32 = find_field_index(st, op.left.ident)
+                        let field_idx: i32 = find_field_index(st, op.left.ident).unwrap_or(-1)
                         if field_idx >= 0
                             let field: *StructField = get_field_type(st, field_idx)
                             if field.field_type == TypeKind.Array
@@ -1254,7 +1254,7 @@ fn lvalue_ptr_index_of_member(s: *EmitterState, op: *Expr) -> Option<i32>
                     # It's a pointer to a struct with a known type name
                     let st: *StructDef = find_struct(s, lv_name(local))
                     if st != null
-                        let field_idx: i32 = find_field_index(st, op.left.ident)
+                        let field_idx: i32 = find_field_index(st, op.left.ident).unwrap_or(-1)
                         if field_idx >= 0
                             let field: *StructField = get_field_type(st, field_idx)
                             if field.field_type == TypeKind.Array
@@ -1278,7 +1278,7 @@ fn lvalue_ptr_index_of_member(s: *EmitterState, op: *Expr) -> Option<i32>
                 if lv_var_type(local) == TypeKind.Struct and not lv_name(local).is_empty()
                     let st_ls: *StructDef = find_struct(s, lv_name(local))
                     if st_ls != null
-                        let field_idx_ls: i32 = find_field_index(st_ls, op.left.ident)
+                        let field_idx_ls: i32 = find_field_index(st_ls, op.left.ident).unwrap_or(-1)
                         if field_idx_ls >= 0
                             let field_ls: *StructField = get_field_type(st_ls, field_idx_ls)
                             if field_ls.field_type == TypeKind.Array
@@ -1335,7 +1335,7 @@ fn lvalue_ptr_of_member(s: *EmitterState, op: *Expr) -> Option<i32>
                 # Found a local struct or ref to struct - get the struct definition
                 let st: *StructDef = find_struct(s, lv_name(local))
                 if st != null
-                    let field_idx: i32 = find_field_index(st, op.ident)
+                    let field_idx: i32 = find_field_index(st, op.ident).unwrap_or(-1)
                     if field_idx >= 0
                         if lv_var_type(local) == TypeKind.Struct
                             # Direct struct - GEP from local.reg directly
@@ -1518,7 +1518,7 @@ fn emit_unary_addr(s: *EmitterState, e: *Expr) -> i32
     if const_scalar_addr_refused(s, e)
         return 0
     let lend_from: i32 = own_temp_mark(s)
-    let addr_ptr: i32 = emit_lvalue_ptr(s, e.operand)
+    let addr_ptr: i32 = emit_lvalue_ptr(s, e.operand).unwrap_or(-1)
     own_lend_temps(s, e.operand, lend_from)   # AGAST #3050
     if addr_ptr >= 0
         # `@expr` is an i64 in ritz1's value model.
@@ -1533,7 +1533,7 @@ fn emit_unary_addr_mut(s: *EmitterState, e: *Expr) -> i32
     if const_scalar_addr_refused(s, e)   # LARB R48: `@&N`
         return 0
     let lend_mut_from: i32 = own_temp_mark(s)
-    let addr_mut_ptr: i32 = emit_lvalue_ptr(s, e.operand)
+    let addr_mut_ptr: i32 = emit_lvalue_ptr(s, e.operand).unwrap_or(-1)
     own_lend_temps(s, e.operand, lend_mut_from)   # AGAST #3050
     if addr_mut_ptr >= 0
         return addr_mut_ptr
@@ -1798,20 +1798,20 @@ fn ovf_shift_guard(s: *EmitterState, e: *Expr, count: i32) -> bool
 # emit_expr_binary's integer step: the result register of a checked `+ - *`
 # (0 if refused), 0 for a refused `/ % << >>`, else -1: the caller emits the
 # operation itself, after any guard this emitted.
-fn arith_trap_guard(s: *EmitterState, e: *Expr, left: i32, right: i32) -> i32
+fn arith_trap_guard(s: *EmitterState, e: *Expr, left: i32, right: i32) -> Option<i32>
     match e.op
         OpKind.Add | OpKind.Sub | OpKind.Mul =>
             if e.wrapping == 1
-                return -1
-            return ovf_checked_arith(s, e, left, right)
+                return None
+            return Some(ovf_checked_arith(s, e, left, right))
         OpKind.Div | OpKind.Mod =>
             if not ovf_division_guard(s, e, left, right)
-                return 0
+                return Some(0)
         OpKind.Shl | OpKind.Shr =>
             if not ovf_shift_guard(s, e, right)
-                return 0
+                return Some(0)
         _ => pass
-    -1
+    None
 
 # The declarations of the intrinsics this module called and its trap fn;
 # resets the record for the next module.  `cold` keeps the trap blocks off

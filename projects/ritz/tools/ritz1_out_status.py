@@ -20,7 +20,11 @@ The Ritz form is `Option<T>` / `Result<T, E>` / a struct of the results
 (docs/STANDARD.md S-RESULT-3).  Generated files are scanned too: ritzgen
 emits the same shape as hand-written code (tools/ritzgen_py).
 
-    ritz1_out_status.py [DIR]    # list the sites; exit 1 if any
+#5047 widens the scan: a `-1` / `0 - 1` "not found" sentinel return *without*
+an out-param is the same C habit (`int find(...)` returning -1), so it is
+counted too and must be `Option<T>` / `Result<T, E>` / an enum (S-RESULT-1).
+
+    ritz1_out_status.py [DIR]    # list both site sets; exit 1 if any
 """
 
 from __future__ import annotations
@@ -66,6 +70,18 @@ def returns_status(fn: sr.Fn) -> bool:
     return bool(results) and all(_LITERAL.match(r) for r in results)
 
 
+def sentinel_return(fn: sr.Fn) -> bool:
+    """`fn`'s integer return is a `-1` / `0 - 1` "not found" sentinel.
+
+    The same C habit as a status + out-param helper, but with no out-param:
+    `int find(...)` returning -1 for "not found" (AGAST #5047).  The Ritz
+    form is `Option<T>` / `Result<T, E>` / an enum (S-RESULT-1).
+    """
+    if fn.ret not in sr.INT_TYPES:
+        return False
+    return any(_SENTINEL.match(r) for r in _results(fn))
+
+
 def out_params(fn: sr.Fn) -> list[str]:
     """The parameters `fn` writes a value back through (rule (a)), as `name: T`."""
     out = []
@@ -104,13 +120,36 @@ def scan_tree(src: Path = DEFAULT_SRC) -> list[str]:
     return sites
 
 
+def scan_sentinel_source(text: str, path: str = "<src>") -> list[str]:
+    """`path:line: fn -> ret` for each sentinel-returning fn in one source."""
+    fns, _, _ = sr.parse_fns(text)
+    return [
+        f"{path}:{fn.line}: {fn.name} -> {fn.ret}"
+        for fn in fns
+        if not fn.is_test and sentinel_return(fn)
+    ]
+
+
+def scan_sentinel_tree(src: Path = DEFAULT_SRC) -> list[str]:
+    """Every `-1` / `0 - 1` "not found" sentinel return in `src` (tests exempt)."""
+    sites = []
+    for p in sorted(src.rglob("*.ritz")):
+        sites.extend(scan_sentinel_source(p.read_text(), str(p.relative_to(src))))
+    return sites
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
-    sites = scan_tree(Path(argv[0]) if argv else DEFAULT_SRC)
+    src = Path(argv[0]) if argv else DEFAULT_SRC
+    sites = scan_tree(src)
     for s in sites:
         print(s)
     print(f"{len(sites)} status + out-param site(s)", file=sys.stderr)
-    return 1 if sites else 0
+    sentinels = scan_sentinel_tree(src)
+    for s in sentinels:
+        print(s)
+    print(f"{len(sentinels)} sentinel-return fn(s)", file=sys.stderr)
+    return 1 if (sites or sentinels) else 0
 
 
 if __name__ == "__main__":

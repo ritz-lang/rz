@@ -11,11 +11,20 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from ritz1_out_status import scan_source, scan_tree  # noqa: E402
+from ritz1_out_status import (  # noqa: E402
+    scan_sentinel_source,
+    scan_sentinel_tree,
+    scan_source,
+    scan_tree,
+)
 
 
 def _sites(src: str) -> list[str]:
     return [s.split(": ", 1)[1] for s in scan_source(src)]
+
+
+def _sentinel_sites(src: str) -> list[str]:
+    return [s.split(": ", 1)[1] for s in scan_sentinel_source(src)]
 
 
 # Each shape the rule names, as a minimal fn: (source, expected sites).
@@ -122,6 +131,63 @@ CLEAN = {
 }
 
 
+# Each sentinel-return shape #5047 widens the scan to catch: a `-1` "not
+# found" return with no out-param, and the `Option<i32>` Ritz form that
+# passes.  The status + out-param cases above already cover the with-out-param
+# sentinel; these are the no-out-param ones.
+SENTINEL_FOUND = {
+    "find index returns -1": (
+        "fn find(e: *Expr, name_sv: StrView) -> i32\n"
+        "    if e == null\n"
+        "        return -1\n"
+        "    3\n",
+        ["find -> i32"],
+    ),
+    "`0 - 1` sentinel, no out-param": (
+        "fn idx(s: StrView) -> i64\n"
+        "    if s.len == 0\n"
+        "        return 0 - 1\n"
+        "    1\n",
+        ["idx -> i64"],
+    ),
+    "a -1 among other literal returns": (
+        "fn f(n: i32) -> i32\n"
+        "    if n < 0\n"
+        "        return -1\n"
+        "    if n == 0\n"
+        "        return 0\n"
+        "    1\n",
+        ["f -> i32"],
+    ),
+}
+
+SENTINEL_CLEAN = {
+    "Option return": (
+        "fn find(e: *Expr) -> Option<i32>\n"
+        "    if e == null\n"
+        "        return None\n"
+        "    Some(3)\n"
+    ),
+    "no integer return": (
+        "fn f() -> StrView\n"
+        '    ""\n'
+    ),
+    "integer return, no sentinel": (
+        "fn f() -> i32\n"
+        "    7\n"
+    ),
+    "Result return": (
+        "fn f(ok: bool) -> Result<i32, i32>\n"
+        "    if ok then Ok(1) else Err(0)\n"
+    ),
+    "test fns are exempt": (
+        "[[test]]\n"
+        "fn test_f() -> i32\n"
+        "    return -1\n"
+    ),
+}
+
+
 @pytest.mark.unit
 @pytest.mark.parametrize("case", sorted(FOUND))
 def test_finds_the_shape(case):
@@ -136,9 +202,31 @@ def test_leaves_the_ritz_shapes(case):
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("case", sorted(SENTINEL_FOUND))
+def test_finds_the_sentinel_shape(case):
+    src, want = SENTINEL_FOUND[case]
+    assert _sentinel_sites(src) == want
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("case", sorted(SENTINEL_CLEAN))
+def test_leaves_the_ritz_sentinel_shapes(case):
+    assert _sentinel_sites(SENTINEL_CLEAN[case]) == []
+
+
+@pytest.mark.unit
 def test_ritz1_has_no_status_out_param_helper():
     """DONE WHEN of #4991: 0 in ritz1/src, generated files included."""
     sites = scan_tree()
     assert sites == [], (
         f"{len(sites)} `-> i32`/bool + out-param helper(s) in ritz1/src; return "
         "Option/Result or a struct of the results (S-RESULT-3):\n  " + "\n  ".join(sites))
+
+
+@pytest.mark.unit
+def test_ritz1_has_no_sentinel_return():
+    """DONE WHEN of #5047: 0 `-1` sentinel-returning fns in ritz1/src, generated included."""
+    sites = scan_sentinel_tree()
+    assert sites == [], (
+        f"{len(sites)} `-1` sentinel-returning fn(s) in ritz1/src; return "
+        "Option/Result or an enum (S-RESULT-1):\n  " + "\n  ".join(sites))

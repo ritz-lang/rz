@@ -78,13 +78,13 @@ fn gi_add_local(name_sv: StrView, t: GiType)
     *(g_gi_pointees + g_gi_count) = t.pointee
     g_gi_count = g_gi_count + 1
 
-fn gi_find_local(name_sv: StrView) -> i32
+fn gi_find_local(name_sv: StrView) -> Option<i32>
     var i: i32 = g_gi_count - 1
     while i >= 0
         if (*(g_gi_names + i)).eq(name_sv)
-            return i
+            return Some(i)
         i = i - 1
-    -1
+    None
 
 pub fn gi_new(kind: TypeKind, name_sv: StrView, pointee: TypeKind) -> GiType
     GiType { kind: kind, name: name_sv, pointee: pointee }
@@ -319,7 +319,7 @@ fn gi_type_of(mono: *MonoCtx, m: *Module, e: *Expr) -> Option<GiType>
         ExprKind.CstringLit =>
             return Some(gi_new(TypeKind.Ptr, strview_empty(), TypeKind.U8))
         ExprKind.Ident =>
-            let idx: i32 = gi_find_local(e.ident)
+            let idx: i32 = gi_find_local(e.ident).unwrap_or(-1)
             if idx < 0
                 return None
             return Some(gi_new(*(g_gi_kinds + idx), *(g_gi_tnames + idx), *(g_gi_pointees + idx)))
@@ -454,15 +454,16 @@ fn gi_bind(b: *GiBind, idx: i32, s: StrView)
 # A param piece takes one argument piece, or the whole mangled argument when
 # it is the component's last (`ptr_Vec$u8` binds A = `Vec$u8`).  Other pieces
 # match exactly, so a component naming no param is a plain comparison.  Like
-# gi_match_mangled, it binds as it goes.  The argument end, or -1 for no match.
-fn gi_match_pieces(ctx: *ParseCtx, m: *Module, tps: *TypeParam, p: StrView, a: StrView, ai: i32, b: *GiBind) -> i32
+# gi_match_mangled, it binds as it goes.  Some(the argument end), or None for
+# no match.
+fn gi_match_pieces(ctx: *ParseCtx, m: *Module, tps: *TypeParam, p: StrView, a: StrView, ai: i32, b: *GiBind) -> Option<i32>
     var pi: i32 = 0
     var x: i32 = ai
     while pi < p.len
         var pe: i32 = pi
         while pe < p.len and p.get(pe) != '_'   # '_'
             pe = pe + 1
-        let idx: i32 = type_param_index(tps, p.skip(pi).take(pe - pi))
+        let idx: i32 = type_param_index(tps, p.skip(pi).take(pe - pi)).unwrap_or(-1)
         var xe: i32 = x
         if idx >= 0 and pe == p.len
             xe = mangled_arg_end(ctx, m, a, x)
@@ -472,16 +473,16 @@ fn gi_match_pieces(ctx: *ParseCtx, m: *Module, tps: *TypeParam, p: StrView, a: S
         if idx >= 0
             gi_bind(b, idx, a.slice(x as i64, xe as i64))   # an empty piece binds nothing
         else if xe - x != pe - pi or memcmp(p.ptr + pi, a.ptr + x, (pe - pi) as i64) != 0
-            return -1
+            return None
         x = xe
         if pe < p.len
             if x >= a.len or a.get(x) != '_'
-                return -1
+                return None
             x = x + 1
         pi = pe + 1
     if x < a.len and a.get(x) != '$'
-        return -1
-    x
+        return None
+    Some(x)
 
 # Match a mangled param type name (`Vec$T`, `Pair$T$U`) against an
 # argument's (`Vec$u64`), component by component: a type param's component
@@ -496,13 +497,13 @@ fn gi_match_mangled(ctx: *ParseCtx, m: *Module, tps: *TypeParam, p: StrView, a: 
         var pe: i32 = pi
         while pe < p.len and p.get(pe) != '$'   # '$'
             pe = pe + 1
-        let idx: i32 = type_param_index(tps, p.skip(pi).take(pe - pi))
+        let idx: i32 = type_param_index(tps, p.skip(pi).take(pe - pi)).unwrap_or(-1)
         var ae: i32 = ai
         if idx >= 0
             ae = mangled_arg_end(ctx, m, a, ai)
             gi_bind(b, idx, a.slice(ai as i64, ae as i64))
         else
-            ae = gi_match_pieces(ctx, m, tps, p.skip(pi).take(pe - pi), a, ai, b)
+            ae = gi_match_pieces(ctx, m, tps, p.skip(pi).take(pe - pi), a, ai, b).unwrap_or(-1)
             if ae < 0
                 return
         pi = pe + 1
@@ -511,7 +512,7 @@ fn gi_match_mangled(ctx: *ParseCtx, m: *Module, tps: *TypeParam, p: StrView, a: 
 # A param written `pname` (a struct-ish name: `T`, `Vec$T`) against an
 # argument of type t.
 fn gi_unify_named(ctx: *ParseCtx, m: *Module, tps: *TypeParam, pname_sv: StrView, t: GiType, b: *GiBind)
-    let idx: i32 = type_param_index(tps, pname_sv)
+    let idx: i32 = type_param_index(tps, pname_sv).unwrap_or(-1)
     if idx >= 0
         let s_sv: StrView = gi_spell(t)
         gi_bind(b, idx, s_sv)
@@ -535,13 +536,14 @@ fn gi_unify_param(ctx: *ParseCtx, m: *Module, tps: *TypeParam, p: *Param, t: GiT
             inner = gi_new(TypeKind.Struct, t.name, TypeKind.Void)
         gi_unify_named(ctx, m, tps, p.param_type_name, inner, b)
 
-# 1 when `p` is a bare `T` (or `x:& T`) of the callee: what a literal binds.
-fn gi_bare_param_index(tps: *TypeParam, p: *Param) -> i32
+# Some(i) when `p` is a bare `T` (or `x:& T`) of the callee: what a literal
+# binds; None otherwise.
+fn gi_bare_param_index(tps: *TypeParam, p: *Param) -> Option<i32>
     if p.param_type_name.ptr == null
-        return -1
+        return None
     if p.param_type == TypeKind.Struct or (p.is_borrow == 1 and p.param_pointee_type == TypeKind.Struct)
         return type_param_index(tps, p.param_type_name)
-    -1
+    None
 
 fn gi_error(e: *Expr, tp: *TypeParam, fname: StrView)
     diag_error_at(g_gi_file, e.span)
@@ -585,7 +587,7 @@ fn gi_infer_call(mono: *MonoCtx, m: *Module, e: *Expr)
     if e.call_type_suffix.len > 0
         return
     let f: *FnDef = find_generic_function(m, e.func_name)
-    if f == null or gi_find_local(e.func_name) >= 0
+    if f == null or gi_find_local(e.func_name).is_some()
         return
     let n: i32 = count_type_params(f.type_params)
     var b: GiBind
@@ -594,7 +596,7 @@ fn gi_infer_call(mono: *MonoCtx, m: *Module, e: *Expr)
     var arg: *Expr = e.args
     while p != null and arg != null
         if gi_is_int_literal(arg) == 1
-            let li: i32 = gi_bare_param_index(f.type_params, p)
+            let li: i32 = gi_bare_param_index(f.type_params, p).unwrap_or(-1)
             if li >= 0
                 *(b.lit + li) = 1
         else
@@ -706,7 +708,7 @@ fn gi_unify_field(mono: *MonoCtx, m: *Module, tps: *TypeParam, f: *StructField, 
         return
     if gi_is_int_literal(arg) == 1
         if f.field_type == TypeKind.Struct
-            let li: i32 = type_param_index(tps, f.field_type_name)
+            let li: i32 = type_param_index(tps, f.field_type_name).unwrap_or(-1)
             if li >= 0
                 *(b.lit + li) = 1
         return
@@ -734,7 +736,7 @@ fn gi_type_variant_let(mono: *MonoCtx, m: *Module, s: *Stmt)
         name = init.ident
     else
         return
-    if name.ptr == null or gi_find_local(name) >= 0 or gi_fn_named(m, name) == 1
+    if name.ptr == null or gi_find_local(name).is_some() or gi_fn_named(m, name) == 1
         return
     let at: VariantAt = match generic_enum_of_variant(mono.pctx, name)
         Some(v) => v
@@ -937,7 +939,7 @@ fn gi_slot_args(mono: *MonoCtx, m: *Module, params: *Param, args: *Expr, tps: *T
 # generic call whose args are inferred gives only its fully-known params
 # (LARB R51a): the rest come from the args.
 fn gi_slot_call(mono: *MonoCtx, m: *Module, e: *Expr)
-    if e.func_name.ptr == null or gi_find_local(e.func_name) >= 0
+    if e.func_name.ptr == null or gi_find_local(e.func_name).is_some()
         return
     let f: *FnDef = find_fn_in_module(m, e.func_name)
     if f == null
@@ -989,7 +991,7 @@ fn gi_names_type_param(tps: *TypeParam, name: StrView) -> i32
         var end: i32 = pos
         while end < name.len and name.get(end) != '$' and name.get(end) != '_'   # '$' '_'
             end = end + 1
-        if type_param_index(tps, name.skip(pos).take(end - pos)) >= 0
+        if type_param_index(tps, name.skip(pos).take(end - pos)).is_some()
             return 1
         pos = end + 1
     0
