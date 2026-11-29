@@ -135,10 +135,10 @@ def test_packed_in_place_and_a_build_links_both_archives(tmp_path, monkeypatch, 
     # (the image names them in RITZ_RLLVM / RITZ_RAZM, so every container
     # keys its objects by the same binaries), as plain executables; the
     # build trees that made them do not ship.
-    for tool in ("rllvm", "razm"):
+    for tool in ("rllvm", "razm", "rld"):
         binary = stage / "producers" / tool
         assert binary.is_file() and not binary.is_symlink() and os.access(binary, os.X_OK)
-        assert sorted(p.name for p in binary.parent.iterdir()) == ["razm", "rllvm"]
+        assert sorted(p.name for p in binary.parent.iterdir()) == ["razm", "rld", "rllvm"]
     assert not [p for p in stage.rglob("*") if p.name in ("build", "__pycache__")
                 or p.name.startswith(".ritz-cache")]
 

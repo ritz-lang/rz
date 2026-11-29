@@ -104,9 +104,11 @@ SKIP_DIRS = {"test", "tests", "docs", "doc", "bench", "benchmarks", "build",
 # The harland kernel is the in-tree `--build-only` package (AGAST #4823);
 # other manifests name harland's ABI subdirectories, not this package.
 # rllvm and razm write every object a build links (AGAST #4808,
-# ritz/producers.py): pack_tree.py builds both from these sources for the
-# image, and a mounted checkout builds its own (entrypoint.sh).
-ALWAYS = ["projects/ritzunit", "projects/harland", "projects/rllvm", "projects/razm"]
+# ritz/producers.py) and rld links them (#4812): pack_tree.py builds all
+# three from these sources for the image, and a mounted checkout builds its
+# own (entrypoint.sh).
+ALWAYS = ["projects/ritzunit", "projects/harland", "projects/rllvm", "projects/razm",
+          "projects/rld"]
 
 
 def library_packages(
