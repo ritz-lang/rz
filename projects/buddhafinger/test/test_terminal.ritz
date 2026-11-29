@@ -7,7 +7,8 @@
 # exit; a bare Escape leaving Insert with no key after it; Ctrl-Z (and
 # SIGTSTP) then SIGCONT; SIGTERM, SIGINT and SIGHUP; a resize; then the
 # file picker over a real directory (AGAST #4913), and a workspace search
-# through it with the quickfix list (#4972). Every exit
+# through it with the quickfix list (#4972), and a config file's mappings
+# with the mapping timeout (#4975). Every exit
 # path must leave the terminal's attributes as they were before the editor
 # started, compared field by field (a pty master reads its slave's).
 #
@@ -29,7 +30,9 @@ import ritzlib.term { Pty, Termios, Winsize, get_winsize, make_controlling_tty, 
 import ritzlib.time { sleep_ms }
 import ritzlib.timer { now_millis }
 
-import platform.linux { run_editor }
+import core.mappings { MAP_TIMEOUT_MS }
+import platform.linux { run_editor_configured }
+import platform.lsp { lang_config_from_env }
 
 # How long a test waits for the editor to show something or exit.
 const WAIT_MS: i64 = 5000
@@ -51,7 +54,12 @@ fn spawn_editor(path: StrView, rows: u16, cols: u16) -> Option<Child>
     spawn_editor_in("", path, rows, cols)
 
 # spawn_editor with the editor's working directory `dir` ("" for this one).
+# No config file: the tests don't depend on the user's.
 fn spawn_editor_in(dir: StrView, path: StrView, rows: u16, cols: u16) -> Option<Child>
+    spawn_editor_config(dir, path, "", rows, cols)
+
+# spawn_editor_in with the config file `config` ("" for none).
+fn spawn_editor_config(dir: StrView, path: StrView, config: StrView, rows: u16, cols: u16) -> Option<Child>
     var pty: Pty = match pty_open()
         Ok(p) => p
         Err(_) => return None
@@ -63,7 +71,7 @@ fn spawn_editor_in(dir: StrView, path: StrView, rows: u16, cols: u16) -> Option<
     match fork()
         Ok(f) => match f
             ForkResult.Child =>
-                sys_exit(editor_child(@&pty, dir, path))
+                sys_exit(editor_child(@&pty, dir, path, config))
                 None
             ForkResult.Parent(pid) =>
                 Some(Child { pid: pid, pty: pty, before: before, seen: string_new(), mark: 0 })
@@ -71,7 +79,7 @@ fn spawn_editor_in(dir: StrView, path: StrView, rows: u16, cols: u16) -> Option<
 
 # The child: a session of its own with the slave as its terminal, then the
 # editor. 120 and up: the terminal or directory could not be set up.
-fn editor_child(pty: @&Pty, dir: StrView, path: StrView) -> i32
+fn editor_child(pty: @&Pty, dir: StrView, path: StrView, config: StrView) -> i32
     let closed = pty.master.close()
     if not dir.is_empty()
         match chdir(dir)
@@ -86,7 +94,7 @@ fn editor_child(pty: @&Pty, dir: StrView, path: StrView) -> i32
     match make_controlling_tty(tty.raw())
         Ok(_) => pass
         Err(_) => return 122
-    run_editor(tty.raw(), path)
+    run_editor_configured(tty.raw(), path, lang_config_from_env(), config)
 
 impl Child
     # Read what the editor wrote, waiting up to `ms`. False once the
@@ -456,6 +464,41 @@ fn test_vimgrep_and_cn_in_a_real_tree() -> i32
     assert c.expect("E553:")
     assert c.send(":q\r")
     assert c.exits_with(0)
+    assert c.restored()
+    c.close()
+    let gone = remove_dir_all(dir.as_view())
+    0
+
+# A config file on a real terminal (AGAST #4975): its Insert mapping
+# leaves Insert, a key that may start it goes in as typed once the mapping
+# timeout passes (and not before), and its Normal mapping saves and quits.
+[[test]]
+fn test_config_mappings_and_their_timeout() -> i32
+    let dir = fixture_dir("config")
+    let path = path_join(dir.as_view(), "f.txt")
+    let w = write_file(path.as_view(), "\n")
+    let init = path_join(dir.as_view(), "init")
+    let i = write_file(init.as_view(), "\" jk leaves Insert\ninoremap jk <Esc>\nnnoremap Q :wq<CR>\n")
+    var c: Child = match spawn_editor_config("", path.as_view(), init.as_view(), 24, 80)
+        Some(k) => k
+        None => return 0     # no ptys here
+    assert c.expect("NORMAL")
+    assert c.wait_raw()
+    assert c.send("iab")
+    assert c.expect("INSERT")
+    assert c.send("jk")
+    assert c.expect("NORMAL")
+    let sent = now_millis()
+    assert c.send("aj")
+    assert c.expect("INSERT")
+    assert c.expect("j")
+    assert now_millis() - sent >= MAP_TIMEOUT_MS - 100
+    # ESC and a key in one read would be one sequence: Escape alone first.
+    assert c.send("\e")
+    assert c.expect("NORMAL")
+    assert c.send("Q")
+    assert c.exits_with(0)
+    assert holds(path.as_view(), "abj\n")
     assert c.restored()
     c.close()
     let gone = remove_dir_all(dir.as_view())

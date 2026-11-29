@@ -10,8 +10,13 @@
 #   - poll waits on the terminal, the signalfd and the language server's
 #     pipes (platform/lsp.ritz, AGAST #4828). Its timeout is the next timer
 #     deadline: the Escape timeout while a key sequence is open, so a bare
-#     Escape leaves Insert without the next keystroke, and the language
-#     server's initialize or request timeout.
+#     Escape leaves Insert without the next keystroke, the mapping timeout
+#     (MAP_TIMEOUT_MS) while typed keys may still become a mapping (AGAST
+#     #4975), and the language server's initialize or request timeout.
+#
+# At start the config file runs (core/editor.ritz's start_config):
+# $XDG_CONFIG_HOME/buddhafinger/init, else ~/.config/buddhafinger/init.
+# None there is no error; its errors go to the message line.
 #   - SIGPIPE is blocked too (and ignored when read), so a language server
 #     that closed its stdin is EPIPE on the write, not a kill.
 #   - SIGTERM, SIGINT, SIGHUP: restore the terminal, exit 128 + the signal.
@@ -46,13 +51,15 @@ import ritzlib.strview { StrView }
 import ritzlib.string
 import ritzlib.sys { SIGTERM, SIGINT, SIGHUP, SIGTSTP, SIGCONT, SIGWINCH, SIGSTOP, SIGPIPE }
 import ritzlib.fs { cwd }
+import ritzlib.os.env { env_get }
 import ritzlib.term { get_winsize }
 import ritzlib.termsession { Key, KeyDecoder, TermOut, TermSession, ESCAPE_TIMEOUT_MS, key_decoder, term_enter_raw, term_out }
 import ritzlib.timer { now_millis }
 
 import core.buffer { pos }
-import core.editor { Editor, LangAsk, editor_new, editor_open, handle_key, jump_to }
+import core.editor { Editor, LangAsk, editor_new, editor_open, handle_key, handle_timeout, jump_to, start_config }
 import core.files { FileStore, LoadError }
+import core.mappings { MAP_TIMEOUT_MS }
 import core.paint { Painter, painter_new }
 import core.screen { Size }
 import lsp.client { AskKind, Diag, Refused, Reply, path_of_uri, uri_of_path }
@@ -130,10 +137,41 @@ pub fn run_editor(tty: i32, path: StrView) -> i32
 
 # run_editor with the language server `lang` (lang.server empty: none).
 pub fn run_editor_with(tty: i32, path: StrView, lang: LangConfig) -> i32
+    let config = config_path_from_env()
+    run_editor_configured(tty, path, lang, config.as_view())
+
+# The config file's path: $XDG_CONFIG_HOME/buddhafinger/init when that is
+# set (to an absolute path, as the XDG spec requires), else
+# $HOME/.config/buddhafinger/init; empty with neither.
+pub fn config_path_choose(xdg: Option<StrView>, home: Option<StrView>) -> String
+    var path = string_new()
+    match xdg
+        Some(dir) =>
+            if dir.starts_with("/")
+                path.push_str(dir)
+                path.push_str("/buddhafinger/init")
+                return path
+        None => pass
+    match home
+        Some(dir) =>
+            if not dir.is_empty()
+                path.push_str(dir)
+                path.push_str("/.config/buddhafinger/init")
+        None => pass
+    path
+
+pub fn config_path_from_env() -> String
+    config_path_choose(env_get("XDG_CONFIG_HOME"), env_get("HOME"))
+
+# run_editor_with the config file `config` (empty: none).
+pub fn run_editor_configured(tty: i32, path: StrView, lang: LangConfig, config: StrView) -> i32
     var files = linux_files()
     var ed: Editor = match open_file(@&files, path)
         Some(e) => e
         None => return EXIT_FAILED
+    start_config<LinuxFiles>(@&ed, @&files, config)
+    if ed.quit
+        return EXIT_OK
     # Block the signals first: from here they queue for the loop.
     let set = loop_signals()
     let old_mask: SigSet = match set.block()
@@ -154,7 +192,7 @@ pub fn run_editor_with(tty: i32, path: StrView, lang: LangConfig) -> i32
             let back = old_mask.set_mask()
             report("not a terminal")
             return EXIT_FAILED
-    var s = Session { tty: tty, term: term, signals: signals, decoder: key_decoder(), escape_ms: ESCAPE_TIMEOUT_MS as i64, deadline: None, painter: painter_new(query_size(tty)), out: term_out(), dirty: true, suspended: false, lang: lang_idle(), config: lang, uris: vec_new<UriOf>() }
+    var s = Session { tty: tty, term: term, signals: signals, decoder: key_decoder(), escape_ms: ESCAPE_TIMEOUT_MS as i64, deadline: None, map_deadline: None, painter: painter_new(query_size(tty)), out: term_out(), dirty: true, suspended: false, lang: lang_idle(), config: lang, uris: vec_new<UriOf>() }
     s.size_changed(@&ed)
     s.enter_screen()
     let exit = s.run(@&ed, @&files)
@@ -211,6 +249,7 @@ struct Session
     decoder: KeyDecoder
     escape_ms: i64          # how long an open key sequence waits for the rest
     deadline: Option<i64>   # when it stops waiting (now_millis()); None: none open
+    map_deadline: Option<i64>   # when keys waiting for the rest of a mapping stop waiting; None: none wait
     painter: Painter        # the screen, its view, the colors and diagnostic marks
     out: TermOut
     dirty: bool             # a repaint is due
@@ -259,6 +298,11 @@ impl Session
     # language server's, whichever is first, or forever.
     fn timeout(self: @Session) -> i32
         var at: i64 = self.deadline.unwrap_or(-1)
+        match self.map_deadline
+            Some(d) =>
+                if at < 0 or d < at
+                    at = d
+            None => pass
         if self.lang.running()
             match self.lang.client.deadline()
                 Some(d) =>
@@ -310,6 +354,15 @@ impl Session
     # Past the deadline with a sequence open: nothing more came, so it ends
     # here (a lone ESC is Key.Escape).
     fn check_deadline(self: @&Session, ed: @&Editor, files: @&LinuxFiles) -> Option<Exit>
+        match self.map_deadline
+            Some(at) =>
+                if now_millis() >= at
+                    self.map_deadline = None
+                    handle_timeout<LinuxFiles>(ed, files)
+                    self.dirty = true
+                    if ed.quit
+                        return Some(Exit.Quit)
+            None => pass
         match self.deadline
             Some(at) =>
                 if now_millis() < at
@@ -326,6 +379,8 @@ impl Session
             return None
         handle_key<LinuxFiles>(ed, files, k)
         self.dirty = true
+        # Keys that may still become a mapping wait MAP_TIMEOUT_MS from the last.
+        self.map_deadline = if ed.keys_waiting() then Some(now_millis() + MAP_TIMEOUT_MS) else None
         if ed.quit
             return Some(Exit.Quit)
         None

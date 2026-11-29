@@ -44,6 +44,7 @@ import ritzlib.sys { Stat }
 
 import core.buffer { Buffer, term_text }
 import core.files { FileStore, LoadError, PathList, SaveError }
+import core.history { release_all }
 import platform.walk { walk_files }
 
 # Bytes staged before a write: line slices are small, write(2) calls aren't.
@@ -178,20 +179,29 @@ pub enum DiskCheck
     Checked                 # `:w`: refuse a target that changed
     Overwrite               # `:w!`: the user confirmed
 
-pub struct LinuxFiles
-    path: String            # the file the record is for ("" before a load)
+# What the last load or save of one path saw there.
+struct DiskRecord
+    path: String
     stamp: Option<DiskStamp>    # None: no file there when last seen
 
+# The records are one per path loaded or saved (AGAST #4975): a load of
+# another file (a buffer's, the config file's, one :vimgrep reads) leaves
+# each other file's record, so its save still checks against what it read.
+pub struct LinuxFiles
+    records: Vec<DiskRecord>
+
+impl Drop for LinuxFiles
+    fn drop(self: @&LinuxFiles)
+        release_all<DiskRecord>(@&self.records)
+
 pub fn linux_files() -> LinuxFiles
-    LinuxFiles { path: string_new(), stamp: None }
+    LinuxFiles { records: vec_new<DiskRecord>() }
 
 impl LinuxFiles
     # Read the file at `path` whole and record its size and mtime. A missing
     # file is Err(NotFound), recorded as new, so saving creates it.
     pub fn load_disk(self: @&LinuxFiles, path: StrView) -> Result<Vec<u8>, DiskLoadError>
-        self.path.clear()
-        self.path.push_str(path)
-        self.stamp = None
+        note_record(self, path, None)
         var f: Fd = fd_adopt(-1)
         match fd_open(path, O_RDONLY + O_CLOEXEC, 0)
             Ok(opened) => f = opened
@@ -203,7 +213,7 @@ impl LinuxFiles
         let closed = f.close()
         match got
             Ok(data) =>
-                self.stamp = Some(data.stamp)
+                note_record(self, path, Some(data.stamp))
                 Ok(data.bytes)
             Err(e) => Err(DiskLoadError.Failed(e))
 
@@ -221,9 +231,10 @@ impl LinuxFiles
     # The record for `path`: Some(stamp) for a file seen there, None for
     # none seen (a new file, or a path never loaded or saved).
     fn record_for(self: @LinuxFiles, path: StrView) -> Option<DiskStamp>
-        if not self.path.as_view().eq(path)
-            return None
-        self.stamp
+        for k in 0..self.records.len()
+            if self.records[k].path.as_view().eq(path)
+                return self.records[k].stamp
+        None
 
 # The editor's view: DiskError.save_error.
 impl FileStore for LinuxFiles
@@ -391,9 +402,15 @@ fn sync_dir<T: SaveIo>(path: StrView, io: @&T) -> Result<(), Errno>
 # whose instance is emitted in the caller's module, and ritz1 does not link
 # a private method from there (a private fn links)
 fn record_saved(files: @&LinuxFiles, path: StrView, stamp: DiskStamp)
-    files.path.clear()
-    files.path.push_str(path)
-    files.stamp = Some(stamp)
+    note_record(files, path, Some(stamp))
+
+# `path`'s record now says `stamp` (a free fn for record_saved's reason).
+fn note_record(files: @&LinuxFiles, path: StrView, stamp: Option<DiskStamp>)
+    for k in 0..files.records.len()
+        if files.records[k].path.as_view().eq(path)
+            files.records[k].stamp = stamp
+            return
+    files.records.push(DiskRecord { path: string_from(path), stamp: stamp })
 
 # The save, through `io`. `files` records the target's new stamp once the
 # rename has replaced it, so the next save checks against the bytes written.

@@ -1,0 +1,276 @@
+# test/test_mappings.ritz - key mappings (AGAST #4975): the key notation,
+# the mapping table and the typeahead that resolves typed keys through it.
+#
+# The editor-level behaviour (`:map` and friends run as commands, the
+# config file, the default leader bindings) is in test_config.ritz; this
+# suite drives core/mappings.ritz alone.
+
+import ritzlib.gvec
+import ritzlib.option { Option }
+import ritzlib.span
+import ritzlib.string
+import ritzlib.strview
+import ritzlib.termsession { Key }
+
+import core.mappings { Keymaps, MapArg, MapMode, Next, Typeahead, MAX_MAP_DEPTH, keymaps_new, keys_notation, map_modes, parse_keys, parse_map_arg, typeahead_new }
+
+# ============================================================================
+# Helpers
+# ============================================================================
+
+# `text` in key notation, with `\` as the leader, written back.
+fn round(text: StrView) -> String
+    let keys = parse_keys(text, Key.Char('\\' as u32))
+    keys_notation(span_from_vec<Key>(@keys))
+
+fn keys(text: StrView) -> Vec<Key>
+    parse_keys(text, Key.Char('\\' as u32))
+
+# Map `lhs` to `rhs` in `modes` (map_modes letters).
+fn define(m: @&Keymaps, modes: StrView, lhs: StrView, rhs: StrView, noremap: bool)
+    m.define(map_modes(modes), keys(lhs), keys(rhs), noremap)
+
+# What the typeahead gives for each key of `typed` in `mode`, then after a
+# timeout when `timeout`: the keys in notation, `.` for a Wait, `!` for
+# E223. Every key the typeahead lets through, in order.
+fn resolve(m: @Keymaps, mode: Option<MapMode>, typed: StrView, timeout: bool) -> String
+    var t = typeahead_new()
+    var out = string_new()
+    let ks = keys(typed)
+    for i in 0..ks.len()
+        t.push(ks.get(i))
+        drain(@&t, m, mode, false, @&out)
+    if timeout
+        drain(@&t, m, mode, true, @&out)
+    out
+
+fn drain(t: @&Typeahead, m: @Keymaps, mode: Option<MapMode>, timed_out: bool, out: @&String)
+    loop
+        match t.next(m, mode, timed_out)
+            Next.Key(k) =>
+                var one: Vec<Key> = vec_new<Key>()
+                one.push(k)
+                let s = keys_notation(span_from_vec<Key>(@one))
+                out.push_str(s.as_view())
+            Next.Wait =>
+                out.push('.')
+                return
+            Next.Recursive =>
+                out.push('!')
+                return
+            Next.Idle => return
+
+# ============================================================================
+# Key notation
+# ============================================================================
+
+[[test]]
+fn test_plain_keys_are_their_characters() -> i32
+    let k = keys("ab1")
+    assert k.len() == 3
+    assert k.get(0).eq(Key.Char('a' as u32)) and k.get(2).eq(Key.Char('1' as u32))
+    let u = keys("é")
+    assert u.len() == 1 and u.get(0).eq(Key.Char(0xE9))
+    0
+
+[[test]]
+fn test_named_keys() -> i32
+    assert keys("<CR>").get(0).eq(Key.Enter)
+    assert keys("<Enter>").get(0).eq(Key.Enter)
+    assert keys("<Return>").get(0).eq(Key.Enter)
+    assert keys("<Esc>").get(0).eq(Key.Escape)
+    assert keys("<esc>").get(0).eq(Key.Escape)
+    assert keys("<Tab>").get(0).eq(Key.Tab)
+    assert keys("<BS>").get(0).eq(Key.Backspace)
+    assert keys("<Space>").get(0).eq(Key.Char(' ' as u32))
+    assert keys("<lt>").get(0).eq(Key.Char('<' as u32))
+    assert keys("<Bar>").get(0).eq(Key.Char('|' as u32))
+    assert keys("<Bslash>").get(0).eq(Key.Char('\\' as u32))
+    assert keys("<Up>").get(0).eq(Key.Up) and keys("<Down>").get(0).eq(Key.Down)
+    assert keys("<Left>").get(0).eq(Key.Left) and keys("<Right>").get(0).eq(Key.Right)
+    assert keys("<Home>").get(0).eq(Key.Home) and keys("<End>").get(0).eq(Key.End)
+    assert keys("<PageUp>").get(0).eq(Key.PageUp) and keys("<PageDown>").get(0).eq(Key.PageDown)
+    assert keys("<Del>").get(0).eq(Key.Delete) and keys("<Insert>").get(0).eq(Key.Insert)
+    assert keys("<F5>").get(0).eq(Key.F(5)) and keys("<F12>").get(0).eq(Key.F(12))
+    0
+
+[[test]]
+fn test_ctrl_keys() -> i32
+    assert keys("<C-x>").get(0).eq(Key.Ctrl('x'))
+    assert keys("<c-W>").get(0).eq(Key.Ctrl('w'))
+    # The ones a terminal sends as another key.
+    assert keys("<C-i>").get(0).eq(Key.Tab)
+    assert keys("<C-m>").get(0).eq(Key.Enter)
+    assert keys("<C-[>").get(0).eq(Key.Escape)
+    assert keys("<C-h>").get(0).eq(Key.Backspace)
+    0
+
+[[test]]
+fn test_leader_is_the_leader_given() -> i32
+    let k = parse_keys("<leader>f", Key.Char(',' as u32))
+    assert k.len() == 2 and k.get(0).eq(Key.Char(',' as u32)) and k.get(1).eq(Key.Char('f' as u32))
+    let d = keys("<Leader>b")
+    assert d.len() == 2 and d.get(0).eq(Key.Char('\\' as u32))
+    let s = parse_keys("<leader>", Key.Char(' ' as u32))
+    assert s.len() == 1 and s.get(0).eq(Key.Char(' ' as u32))
+    0
+
+[[test]]
+fn test_unknown_notation_is_literal() -> i32
+    assert keys("<foo>").len() == 5
+    assert keys("<").len() == 1 and keys("<").get(0).eq(Key.Char('<' as u32))
+    assert keys("a<b").len() == 3
+    assert keys("<C-xy>").len() == 6
+    0
+
+[[test]]
+fn test_notation_round_trips() -> i32
+    assert round("<c-w>j<cr>").as_view().eq("<C-W>j<CR>")
+    assert round("<Esc><lt><Space>x").as_view().eq("<Esc><lt><Space>x")
+    assert round("<Tab><BS><Up><F3><Bar>").as_view().eq("<Tab><BS><Up><F3><Bar>")
+    assert round("\\f").as_view().eq("\\f")
+    0
+
+# ============================================================================
+# The typeahead
+# ============================================================================
+
+[[test]]
+fn test_no_mappings_lets_keys_through() -> i32
+    let m = keymaps_new()
+    assert resolve(@m, Some(MapMode.Normal), "dd", false).as_view().eq("dd")
+    0
+
+[[test]]
+fn test_a_mapping_waits_for_the_rest_of_its_keys() -> i32
+    var m = keymaps_new()
+    define(@&m, "i", "jk", "<Esc>", true)
+    assert resolve(@m, Some(MapMode.Insert), "jk", false).as_view().eq(".<Esc>")
+    # Not the mapping: both keys, as typed.
+    assert resolve(@m, Some(MapMode.Insert), "jx", false).as_view().eq(".jx")
+    # The rest never came: the key alone after the timeout.
+    assert resolve(@m, Some(MapMode.Insert), "j", true).as_view().eq(".j")
+    0
+
+[[test]]
+fn test_a_mapping_applies_only_in_its_modes() -> i32
+    var m = keymaps_new()
+    define(@&m, "i", "jk", "<Esc>", true)
+    assert resolve(@m, Some(MapMode.Normal), "jk", false).as_view().eq("jk")
+    assert resolve(@m, Some(MapMode.CmdLine), "jk", false).as_view().eq("jk")
+    # None: a key that mustn't be mapped (a register's name after `"`).
+    assert resolve(@m, None, "jk", false).as_view().eq("jk")
+    0
+
+[[test]]
+fn test_a_shorter_mapping_after_the_timeout() -> i32
+    var m = keymaps_new()
+    define(@&m, "n", "a", "1", true)
+    define(@&m, "n", "ab", "2", true)
+    assert resolve(@m, Some(MapMode.Normal), "ab", false).as_view().eq(".2")
+    assert resolve(@m, Some(MapMode.Normal), "a", true).as_view().eq(".1")
+    # `a` then something no mapping starts with: `a`'s mapping, then it.
+    assert resolve(@m, Some(MapMode.Normal), "ax", false).as_view().eq(".1x")
+    0
+
+[[test]]
+fn test_remap_follows_mappings_and_noremap_does_not() -> i32
+    var m = keymaps_new()
+    define(@&m, "n", "a", "b", false)
+    define(@&m, "n", "c", "a", false)
+    define(@&m, "n", "d", "a", true)
+    assert resolve(@m, Some(MapMode.Normal), "c", false).as_view().eq("b")
+    assert resolve(@m, Some(MapMode.Normal), "d", false).as_view().eq("a")
+    0
+
+[[test]]
+fn test_a_recursive_mapping_stops_at_the_limit() -> i32
+    var m = keymaps_new()
+    define(@&m, "n", "a", "b", false)
+    define(@&m, "n", "b", "a", false)
+    assert resolve(@m, Some(MapMode.Normal), "a", false).as_view().eq("!")
+    # The typeahead was dropped, and the next key starts afresh.
+    assert resolve(@m, Some(MapMode.Normal), "ax", false).as_view().eq("!x")
+    # A mapping that keeps growing its own typeahead stops too.
+    var g = keymaps_new()
+    define(@&g, "n", "x", "yx", false)
+    let out = resolve(@g, Some(MapMode.Normal), "x", false)
+    assert out.as_view().ends_with("!")
+    assert out.len() == MAX_MAP_DEPTH + 1
+    0
+
+[[test]]
+fn test_rhs_starting_with_lhs_does_not_map_its_first_key() -> i32
+    var m = keymaps_new()
+    define(@&m, "n", "x", "xy", false)
+    define(@&m, "n", "y", "z", false)
+    assert resolve(@m, Some(MapMode.Normal), "x", false).as_view().eq("xz")
+    0
+
+[[test]]
+fn test_operator_pending_takes_map_and_omap_only() -> i32
+    var m = keymaps_new()
+    define(@&m, "n", "w", "b", false)
+    assert resolve(@m, Some(MapMode.OpPending), "w", false).as_view().eq("w")
+    define(@&m, "nvo", "e", "b", false)
+    assert resolve(@m, Some(MapMode.OpPending), "e", false).as_view().eq("b")
+    define(@&m, "o", "q", "iw", false)
+    assert resolve(@m, Some(MapMode.OpPending), "q", false).as_view().eq("iw")
+    assert resolve(@m, Some(MapMode.Normal), "q", false).as_view().eq("q")
+    0
+
+# ============================================================================
+# Defining and removing
+# ============================================================================
+
+[[test]]
+fn test_a_new_mapping_replaces_the_old_in_its_modes() -> i32
+    var m = keymaps_new()
+    define(@&m, "nvo", "x", "1", true)
+    define(@&m, "n", "x", "2", true)
+    assert resolve(@m, Some(MapMode.Normal), "x", false).as_view().eq("2")
+    assert resolve(@m, Some(MapMode.Visual), "x", false).as_view().eq("1")
+    0
+
+[[test]]
+fn test_unmap_removes_only_its_modes() -> i32
+    var m = keymaps_new()
+    define(@&m, "nvo", "x", "1", true)
+    let k = keys("x")
+    assert m.remove(map_modes("n"), span_from_vec<Key>(@k))
+    assert resolve(@m, Some(MapMode.Normal), "x", false).as_view().eq("x")
+    assert resolve(@m, Some(MapMode.Visual), "x", false).as_view().eq("1")
+    assert m.remove(map_modes("nvo"), span_from_vec<Key>(@k))
+    assert resolve(@m, Some(MapMode.Visual), "x", false).as_view().eq("x")
+    # Nothing left to remove: E31's case.
+    assert not m.remove(map_modes("nvo"), span_from_vec<Key>(@k))
+    0
+
+[[test]]
+fn test_listing() -> i32
+    var m = keymaps_new()
+    define(@&m, "n", "\\f", ":Files<CR>", true)
+    define(@&m, "i", "jk", "<Esc>", false)
+    define(@&m, "nvo", "Q", "gq", false)
+    let none: Vec<Key> = vec_new<Key>()
+    let all = m.list(map_modes("nvoic"), span_from_vec<Key>(@none))
+    assert all.as_view().contains("n  \\f           * :Files<CR>")
+    assert all.as_view().contains("i  jk             <Esc>")
+    assert all.as_view().contains("   Q              gq")
+    let normal = m.list(map_modes("n"), span_from_vec<Key>(@none))
+    assert not normal.as_view().contains("jk")
+    # A prefix lists the mappings whose lhs starts with it.
+    let j = keys("j")
+    let insert = m.list(map_modes("nvoic"), span_from_vec<Key>(@j))
+    assert insert.as_view().contains("jk") and not insert.as_view().contains("Files")
+    0
+
+[[test]]
+fn test_map_argument() -> i32
+    let a = parse_map_arg("<leader>f :Files<CR>")
+    assert a.lhs.eq("<leader>f") and a.rhs.eq(":Files<CR>")
+    let s = parse_map_arg("<silent> <nowait> x   y z")
+    assert s.lhs.eq("x") and s.rhs.eq("y z")
+    let only = parse_map_arg("jk")
+    assert only.lhs.eq("jk") and only.rhs.is_empty()
+    0
