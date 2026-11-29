@@ -19,7 +19,7 @@ import ritzlib.termsession { Key }
 
 import core.buffer { Buffer, pos }
 import core.editor { Editor, LangAsk, editor_new, editor_open, handle_key, jump_to, MSG_NO_JUMP, MSG_NOT_SAVED, MSG_TOO_LONG, MAX_JUMPS, MAX_PICKER_FILES }
-import core.files { FileStore, LoadError, PathList, SaveError, path_list_new }
+import core.files { FileStore, JournalError, LoadError, PathList, SaveError, path_list_new }
 import core.modes { Mode, mode_label }
 import core.picker { PickerKind }
 import core.screen { LineSource, SelShape, Size, render, screen_new, view_new }
@@ -44,9 +44,11 @@ struct Disk
     fail_load: bool         # load fails with EACCES
     fail_save: bool         # save fails with ENOSPC
     changed: bool           # save refuses: changed on disk
+    journal: Vec<u8>        # the recovery journal's bytes (empty: none)
+    journal_changed: bool   # journal_recover refuses: the file changed
 
 fn disk_new() -> Disk
-    Disk { disk_path: string_new(), disk: vec_new<u8>(), more: vec_new<DiskFile>(), saved_path: string_new(), saved: vec_new<u8>(), saves: 0, fail_load: false, fail_save: false, changed: false }
+    Disk { disk_path: string_new(), disk: vec_new<u8>(), more: vec_new<DiskFile>(), saved_path: string_new(), saved: vec_new<u8>(), saves: 0, fail_load: false, fail_save: false, changed: false, journal: vec_new<u8>(), journal_changed: false }
 
 fn disk_with(path: StrView, text: StrView) -> Disk
     var d = disk_new()
@@ -100,6 +102,24 @@ impl FileStore for Disk
                 return l
             l.push(self.more[i].path.as_view())
         l
+
+    fn journal_recover(self: @&Disk, path: StrView) -> Result<Vec<u8>, JournalError>
+        if self.journal.len() == 0
+            return Err(JournalError.Missing)
+        if self.journal_changed
+            return Err(JournalError.Changed)
+        var out: Vec<u8> = vec_new<u8>()
+        out.push_span(span_from_vec<u8>(@self.journal))
+        Ok(out)
+
+    fn journal_write(self: @&Disk, path: StrView, data: [u8]) -> Result<(), JournalError>
+        self.journal.clear()
+        self.journal.push_span(data)
+        Ok(())
+
+    fn journal_remove(self: @&Disk, path: StrView) -> Result<(), JournalError>
+        self.journal.clear()
+        Ok(())
 
 # ============================================================================
 # Helpers
@@ -337,6 +357,40 @@ fn test_ctrl_f_and_ctrl_b_page() -> i32
 fn test_motions_on_the_empty_buffer() -> i32
     let ed = run("", "hjkl<up><down><left><right>wbe0$ggG<C-f><C-b>nN")
     assert at(@ed, 0, 0) and holds(@ed, "") and ed.mode == Mode.Normal
+    0
+
+# ============================================================================
+# Soft wrap motions (AGAST #4976)
+# ============================================================================
+
+[[test]]
+fn test_wrap_motions_move_by_screen_row() -> i32
+    var ed = open("abcdefghijklmnop")
+    ed.resize(Size { rows: 10, cols: 10 })    # text width 6: the line wraps into 3
+    var d = disk_new()
+    feed(@&ed, @&d, ":set wrap<cr>")
+    feed(@&ed, @&d, "gj")
+    assert at(@ed, 0, 6)                      # the second screen row's start
+    feed(@&ed, @&d, "gj")
+    assert at(@ed, 0, 12)                     # the third screen row's start
+    feed(@&ed, @&d, "g$")
+    assert at(@ed, 0, 15)                     # its last character
+    feed(@&ed, @&d, "g0")
+    assert at(@ed, 0, 12)                     # and its first
+    feed(@&ed, @&d, "gk")
+    assert at(@ed, 0, 6)                      # up a screen row
+    0
+
+[[test]]
+fn test_wrap_motions_without_wrap_are_lines() -> i32
+    let ed = run("abc\ndef\nghi", "gjgk")
+    assert at(@ed, 0, 0)                      # gj down, gk back up
+    var e2 = open("abc\ndef\nghi")
+    var d = disk_new()
+    feed(@&e2, @&d, "g$")
+    assert at(@e2, 0, 2)                      # the line's last character
+    feed(@&e2, @&d, "g0")
+    assert at(@e2, 0, 0)                      # its first
     0
 
 # ============================================================================

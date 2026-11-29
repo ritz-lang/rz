@@ -57,7 +57,7 @@ import ritzlib.termsession { Key, KeyDecoder, TermOut, TermSession, ESCAPE_TIMEO
 import ritzlib.timer { now_millis }
 
 import core.buffer { pos }
-import core.editor { Editor, LangAsk, editor_new, editor_open, handle_key, handle_timeout, jump_to, start_config }
+import core.editor { Editor, LangAsk, check_journal, editor_new, editor_open, handle_key, handle_timeout, journal_write_now, jump_to, start_config }
 import core.files { FileStore, LoadError }
 import core.mappings { MAP_TIMEOUT_MS }
 import core.paint { Painter, painter_new }
@@ -163,6 +163,13 @@ pub fn config_path_choose(xdg: Option<StrView>, home: Option<StrView>) -> String
 pub fn config_path_from_env() -> String
     config_path_choose(env_get("XDG_CONFIG_HOME"), env_get("HOME"))
 
+# True when the terminal advertises 24-bit color (`COLORTERM=24bit` or
+# `truecolor`); else the editor falls back to the sixteen ANSI colors.
+fn terminal_truecolor() -> bool
+    match env_get("COLORTERM")
+        Some(v) => v.eq("24bit") or v.eq("truecolor")
+        None => false
+
 # run_editor_with the config file `config` (empty: none).
 pub fn run_editor_configured(tty: i32, path: StrView, lang: LangConfig, config: StrView) -> i32
     var files = linux_files()
@@ -192,7 +199,9 @@ pub fn run_editor_configured(tty: i32, path: StrView, lang: LangConfig, config: 
             let back = old_mask.set_mask()
             report("not a terminal")
             return EXIT_FAILED
-    var s = Session { tty: tty, term: term, signals: signals, decoder: key_decoder(), escape_ms: ESCAPE_TIMEOUT_MS as i64, deadline: None, map_deadline: None, painter: painter_new(query_size(tty)), out: term_out(), dirty: true, suspended: false, lang: lang_idle(), config: lang, uris: vec_new<UriOf>() }
+    var painter = painter_new(query_size(tty))
+    painter.set_truecolor(terminal_truecolor())
+    var s = Session { tty: tty, term: term, signals: signals, decoder: key_decoder(), escape_ms: ESCAPE_TIMEOUT_MS as i64, deadline: None, map_deadline: None, painter: painter, out: term_out(), dirty: true, suspended: false, lang: lang_idle(), config: lang, uris: vec_new<UriOf>(), journal_deadline: None }
     s.size_changed(@&ed)
     s.enter_screen()
     let exit = s.run(@&ed, @&files)
@@ -208,8 +217,11 @@ fn open_file(files: @&LinuxFiles, path: StrView) -> Option<Editor>
     match files.load(path)
         Ok(bytes) =>
             var ed = editor_open(path, span_from_vec<u8>(@bytes))
-            let info = ed.file_info(path)
-            ed.say(info.as_view())
+            # A journal from an interrupted session: the E325 prompt.
+            let prompted = check_journal<LinuxFiles>(@&ed, files, path)
+            if not prompted
+                let info = ed.file_info(path)
+                ed.say(info.as_view())
             Some(ed)
         Err(e) =>
             match e
@@ -257,6 +269,7 @@ struct Session
     lang: LangServer        # the language server session (platform/lsp.ritz)
     config: LangConfig      # which server
     uris: Vec<UriOf>        # the uris made so far, by file name
+    journal_deadline: Option<i64>   # when the next idle journal write is allowed (now_millis())
 
 impl Session
     fn run(self: @&Session, ed: @&Editor, files: @&LinuxFiles) -> Exit
@@ -293,6 +306,21 @@ impl Session
             match self.check_deadline(ed, files)
                 Some(exit) => return exit
                 None => pass
+            self.maybe_journal(ed, files)
+
+    # Write the current buffer's journal when it is dirty and at least a
+    # second has passed since the last write (AGAST #4976).
+    fn maybe_journal(self: @&Session, ed: @&Editor, files: @&LinuxFiles)
+        if not ed.buf().is_dirty()
+            return
+        let now = now_millis()
+        match self.journal_deadline
+            Some(d) =>
+                if now < d
+                    return
+            None => pass
+        journal_write_now<LinuxFiles>(ed, files)
+        self.journal_deadline = Some(now + 1000)
 
     # poll's timeout: until the open key sequence's deadline or the
     # language server's, whichever is first, or forever.

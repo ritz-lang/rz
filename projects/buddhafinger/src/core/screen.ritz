@@ -58,6 +58,7 @@ import ritzlib.termsession { TermOut, Style, Color, style_plain }
 
 import core.layout { Rect, rect }
 import core.modes { Mode, mode_label }
+import core.theme { Theme, theme_16, theme_dark }
 import core.utf8 { utf8_next }
 
 pub struct Size
@@ -118,44 +119,54 @@ impl LineStyler for NoStyles
 # Styles
 # ============================================================================
 
+# The dark theme's 16-colour fallback: what the free style functions below
+# give, and the Screen's colors before a theme is set (AGAST #4976). The
+# Screen's own style_* methods read its theme instead.
+fn dark_theme() -> Theme
+    theme_16(theme_dark())
+
+# style_plain() with foreground `fg`.
+fn themed_style(fg: Color) -> Style
+    var s = style_plain()
+    s.fg = fg
+    s
+
 # Buffer and message text, the gutter's numbers, the `~` past the last
-# line, escape glyphs and the status line.
+# line, escape glyphs and the status line: the dark theme's, which the
+# tests compare against.
 fn style_text() -> Style
-    style_plain()
+    let t = dark_theme()
+    themed_style(t.fg)
 
 pub fn style_gutter() -> Style
-    var s = style_plain()
-    s.fg = Color.Index(3)
-    s
+    let t = dark_theme()
+    themed_style(t.gutter)
 
 pub fn style_filler() -> Style
-    var s = style_plain()
-    s.fg = Color.Index(4)
-    s
+    let t = dark_theme()
+    themed_style(t.filler)
 
 pub fn style_escape() -> Style
-    var s = style_plain()
-    s.fg = Color.Index(6)
-    s
+    let t = dark_theme()
+    themed_style(t.escape)
 
 # The current window's status line (Vim's StatusLine: reversed, bold).
 pub fn style_status() -> Style
-    var s = style_plain()
+    var s = style_text()
     s.reverse = true
     s.bold = true
     s
 
-
 # The other windows' status lines and the separators (StatusLineNC).
 pub fn style_status_nc() -> Style
-    var s = style_plain()
+    var s = style_text()
     s.reverse = true
     s
 
 # `s` as a selected cell draws it: reversed, its colors kept.
 # The picker's selected row.
 pub fn style_picked() -> Style
-    var s = style_plain()
+    var s = style_text()
     s.reverse = true
     s
 
@@ -169,11 +180,15 @@ pub fn color_eq(a: Color, b: Color) -> bool
         Color.Default =>
             match b
                 Color.Default => true
-                Color.Index(_) => false
+                _ => false
         Color.Index(i) =>
             match b
-                Color.Default => false
                 Color.Index(j) => i == j
+                _ => false
+        Color.Rgb(rr, gg, bb) =>
+            match b
+                Color.Rgb(r2, g2, b2) => rr == r2 and gg == g2 and bb == b2
+                _ => false
 
 pub fn style_eq(a: Style, b: Style) -> bool
     color_eq(a.fg, b.fg) and color_eq(a.bg, b.bg) and a.bold == b.bold and a.underline == b.underline and a.reverse == b.reverse
@@ -241,13 +256,14 @@ impl Grid
     # with Tab shown as `^I`: status and message text is one line. Cells at
     # or past `end` are clipped. Returns the column after the text.
     fn put(self: @&Grid, r: i64, c: i64, end: i64, text: [u8], style: Style) -> i64
+        let escape = style_escape()
         var col: i64 = c
         var i: i64 = 0
         while i < text.len and col < end
             let u = unit_at(text, i, col, 0)
             for k in 0..u.width
                 if col + k < end
-                    self.set(r, col + k, Cell { ch: glyph_char(u, k), style: unit_style(u, style) })
+                    self.set(r, col + k, Cell { ch: glyph_char(u, k), style: unit_style(u, style, escape) })
             i += u.len
             col += u.width
         col
@@ -400,6 +416,116 @@ pub fn bytes_over(s: [u8], left: i64, right: i64, tab: i64) -> ByteRange
         return ByteRange { from: i, to: i }
     ByteRange { from: from, to: i }
 
+# ============================================================================
+# Soft wrap (AGAST #4976)
+# ============================================================================
+
+# The cells `bytes` draws, a tab to `tab`.
+pub fn cells_in(bytes: [u8], tab: i64) -> i64
+    var cell: i64 = 0
+    var i: i64 = 0
+    while i < bytes.len
+        let u = unit_at(bytes, i, cell, tab)
+        cell += u.width
+        i += u.len
+    cell
+
+# The cell where byte `byte` of `bytes` starts (the line's cells when past
+# the text). `byte` names a code-point boundary, as a cursor column does.
+pub fn cells_before(bytes: [u8], byte: i64, tab: i64) -> i64
+    var cell: i64 = 0
+    var i: i64 = 0
+    while i < byte and i < bytes.len
+        let u = unit_at(bytes, i, cell, tab)
+        cell += u.width
+        i += u.len
+    cell
+
+# The cell to break at before `before` when linebreak is on: the cell after
+# the last space or tab at a cell strictly after `from` and before `before`;
+# `before` when there is none.
+fn break_before(bytes: [u8], before: i64, from: i64, tab: i64) -> i64
+    var cell: i64 = 0
+    var i: i64 = 0
+    var brk: i64 = before
+    while i < bytes.len and cell < before
+        let b = bytes[i]
+        if (b == ' ' or b == '\t') and cell > from
+            brk = cell + (if b == ' ' then 1 else tab - cell % tab)
+        let u = unit_at(bytes, i, cell, tab)
+        cell += u.width
+        i += u.len
+    brk
+
+# The starting cell of each screen row of `bytes` wrapped to at most `width`
+# cells, a tab to `tab`; with `linebreak`, a break moves left to the last
+# blank so a word isn't split. Always at least cell 0.
+pub fn wrap_starts(bytes: [u8], width: i64, tab: i64, linebreak: bool) -> Vec<i64>
+    var starts: Vec<i64> = vec_new<i64>()
+    starts.push(0)
+    if width <= 0
+        return starts
+    let cells = cells_in(bytes, tab)
+    if cells <= width
+        return starts
+    var at = width
+    var seg_start: i64 = 0
+    while at < cells
+        var b = at
+        if linebreak
+            b = break_before(bytes, at, seg_start, tab)
+            if b <= seg_start or b > at
+                b = at
+        starts.push(b)
+        seg_start = b
+        at = b + width
+    starts
+
+# The screen rows `bytes` takes wrapped at `width` cells (never fewer than 1).
+pub fn wrap_rows(bytes: [u8], width: i64, tab: i64, linebreak: bool) -> i64
+    if width <= 0
+        return 1
+    let cells = cells_in(bytes, tab)
+    if cells <= width
+        return 1
+    var n: i64 = 1
+    var at = width
+    var seg_start: i64 = 0
+    while at < cells
+        var b = at
+        if linebreak
+            b = break_before(bytes, at, seg_start, tab)
+            if b <= seg_start or b > at
+                b = at
+        n += 1
+        seg_start = b
+        at = b + width
+    n
+
+# The screen row (0-based) holding byte `byte`, wrapped at `width` cells.
+pub fn wrap_row_of(bytes: [u8], byte: i64, width: i64, tab: i64, linebreak: bool) -> i64
+    let cell = cells_before(bytes, byte, tab)
+    if width <= 0
+        return 0
+    var k: i64 = 0
+    var seg_start: i64 = 0
+    loop
+        let at = seg_start + width
+        var b = at
+        if linebreak
+            b = break_before(bytes, at, seg_start, tab)
+            if b <= seg_start or b > at
+                b = at
+        if cell < b
+            return k
+        seg_start = b
+        k += 1
+
+# The byte of the code point starting at cell `cell` (the line's end past
+# the text).
+pub fn byte_of_cell(bytes: [u8], cell: i64, tab: i64) -> i64
+    bytes_over(bytes, cell, cell, tab).from
+
 fn hex_digit(n: u8) -> u32
     if n < 10 then ('0' + n) as u32 else ('a' + n - 10) as u32
 
@@ -418,13 +544,13 @@ fn glyph_char(u: Unit, k: i64) -> u32
                 return hex_digit(b & 0x0F)
             '>' as u32
 
-# Text and tabs keep `style`; escape glyphs take the escape style.
-fn unit_style(u: Unit, style: Style) -> Style
+# Text and tabs keep `style`; escape glyphs take the `escape` style.
+fn unit_style(u: Unit, style: Style, escape: Style) -> Style
     match u.glyph
         Glyph.Text(_) => style
         Glyph.Tab => style
-        Glyph.Control(_) => style_escape()
-        Glyph.Bad(_) => style_escape()
+        Glyph.Control(_) => escape
+        Glyph.Bad(_) => escape
 
 # ============================================================================
 # Checkpoints: bounded, lazy byte->cell marks for long lines
@@ -701,9 +827,13 @@ pub struct View
     cursor_byte: i64
     selection: Option<Selection>    # None outside Visual mode
     source: i64
+    number: i64                     # how the gutter numbers the lines (AGAST #4976)
+    wrap: bool                      # long lines wrap to the window's width
+    linebreak: bool                 # a wrapped line breaks at a blank
+    wrap_row: i64                   # the screen row of `top`'s line shown first
 
 pub fn view_new() -> View
-    View { top: 0, left: 0, cursor_line: 0, cursor_byte: 0, selection: None, source: 0 }
+    View { top: 0, left: 0, cursor_line: 0, cursor_byte: 0, selection: None, source: 0, number: NUMBER_ABSOLUTE, wrap: false, linebreak: false, wrap_row: 0 }
 
 # What the status line shows besides the cursor position.
 pub struct Status
@@ -728,23 +858,53 @@ pub struct Screen
     cursor_row: i64     # where the frame puts the cursor
     cursor_col: i64
     marks: Checkpoints
+    theme: Theme        # the colors the drawing uses (AGAST #4976)
     run: String         # cell text waiting for one TermOut.text
 
 pub fn screen_new(size: Size) -> Screen
     screen_with(size, checkpoints_new())
 
 pub fn screen_with(size: Size, marks: Checkpoints) -> Screen
-    Screen { size: size, back: grid_new(size), front: grid_new(size), painted: false, pen: style_plain(), pen_known: false, at_row: -1, at_col: -1, cursor_row: 0, cursor_col: 0, marks: marks, run: string_new() }
+    Screen { size: size, back: grid_new(size), front: grid_new(size), painted: false, pen: style_plain(), pen_known: false, at_row: -1, at_col: -1, cursor_row: 0, cursor_col: 0, marks: marks, theme: dark_theme(), run: string_new() }
 
 # The gutter's width for a source of `lines` lines: the digits and a space,
 # or 0 when that leaves no text column.
 pub fn gutter_width(lines: i64, cols: i64) -> i64
+    gutter_width_for(lines, cols, 0, NUMBER_ABSOLUTE)
+
+# How the gutter numbers a window's lines (AGAST #4976). An i64, not an
+# enum: a fieldless enum's LLVM type name collides with a mangled generic
+# enum's in test_harland_save (a ritz1 type-naming bug; AGAST #5077).
+pub const NUMBER_NONE: i64 = 0        # neither 'number' nor 'relativenumber'
+pub const NUMBER_ABSOLUTE: i64 = 1    # 'number': every line its 1-based number
+pub const NUMBER_RELATIVE: i64 = 2    # 'relativenumber': the distance from the cursor
+pub const NUMBER_HYBRID: i64 = 3      # both: relative, the cursor's line absolute
+
+# The largest number the gutter of a source of `lines` lines may show with
+# the cursor on line `cursor`: the last line number (absolute and hybrid) or
+# the furthest relative distance (relative).
+fn gutter_biggest(lines: i64, cursor: i64, mode: i64) -> i64
+    if mode == NUMBER_RELATIVE
+        let a = if cursor > 0 then cursor else 0
+        let b = lines - 1 - cursor
+        return if b > a then b else a
+    if mode == NUMBER_NONE
+        return 0
+    lines
+
+# The gutter's width for a source of `lines` lines numbered by `mode`, the
+# cursor on line `cursor`: the digits of the largest number shown and a
+# space, or 0 when that leaves no text column. Absolute (and hybrid) keep the
+# fewest digits, so the gutter doesn't widen at line 10 and 100.
+pub fn gutter_width_for(lines: i64, cols: i64, cursor: i64, mode: i64) -> i64
+    if mode == NUMBER_NONE
+        return 0
     var digits: i64 = 1
-    var n: i64 = lines
+    var n: i64 = gutter_biggest(lines, cursor, mode)
     while n >= 10
         n = n / 10
         digits += 1
-    if digits < GUTTER_MIN_DIGITS
+    if digits < GUTTER_MIN_DIGITS and mode != NUMBER_RELATIVE
         digits = GUTTER_MIN_DIGITS
     if digits + 1 >= cols then 0 else digits + 1
 
@@ -778,6 +938,50 @@ impl Screen
     # Tabs every `tab` cells (the editor's 'tabstop'); TAB_STOP until set.
     pub fn set_tab_stop(self: @&Screen, tab: i64)
         self.marks.set_tab(if tab > 0 then tab else TAB_STOP)
+
+    # The tab stop the cells are measured with.
+    pub fn tab_stop(self: @Screen) -> i64
+        self.marks.tab
+
+    # The colors the drawing uses (AGAST #4976): a `:colorscheme` sets this
+    # and the next frame repaints in the new palette.
+    pub fn set_theme(self: @&Screen, theme: Theme)
+        self.theme = theme
+
+    # The theme's styles. Each reads `self.theme`; the free style_* functions
+    # below give the dark theme's, which the tests compare against.
+    pub fn text_style(self: @Screen) -> Style
+        themed_style(self.theme.fg)
+
+    pub fn gutter_style(self: @Screen) -> Style
+        themed_style(self.theme.gutter)
+
+    pub fn filler_style(self: @Screen) -> Style
+        themed_style(self.theme.filler)
+
+    pub fn escape_style(self: @Screen) -> Style
+        themed_style(self.theme.escape)
+
+    pub fn status_style(self: @Screen) -> Style
+        var s = self.text_style()
+        s.reverse = true
+        s.bold = true
+        s
+
+    pub fn status_nc_style(self: @Screen) -> Style
+        var s = self.text_style()
+        s.reverse = true
+        s
+
+    pub fn picked_style(self: @Screen) -> Style
+        var s = self.text_style()
+        s.reverse = true
+        s
+
+    pub fn match_style(self: @Screen, base: Style) -> Style
+        var out = base
+        out.bg = self.theme.match_bg
+        out
 
     # Source 0 changed at line l, byte `byte` (see Checkpoints.invalidate).
     pub fn text_changed(self: @&Screen, l: i64, byte: i64)
@@ -865,10 +1069,13 @@ pub fn begin_frame(scr: @&Screen)
 # last row. Scrolls `view` so its cursor is on screen; for the `current`
 # window the frame's cursor goes there and the status line names the mode.
 pub fn draw_window<L: LineSource, S: LineStyler>(scr: @&Screen, at: Rect, src: @L, view: @&View, styler: @&S, status: Status, current: bool)
+    if view.wrap
+        draw_window_wrapped(scr, at, src, view, styler, status, current)
+        return
     let rows: i64 = if at.rows > 1 then at.rows - 1 else 0
     let cols: i64 = at.cols
     let count: i64 = src.line_count()
-    let gutter: i64 = gutter_width(count, cols)
+    let gutter: i64 = gutter_width_for(count, cols, view.cursor_line, view.number)
     let width: i64 = cols - gutter
 
     # The cursor: clamped to the source, then scrolled into view.
@@ -898,14 +1105,116 @@ pub fn draw_window<L: LineSource, S: LineStyler>(scr: @&Screen, at: Rect, src: @
     for r in 0..rows
         let l = view.top + r
         if l < count
-            draw_number(@&scr.back, at.row + r, at.col, gutter, l + 1)
+            draw_number(@&scr.back, at.row + r, at.col, gutter, gutter_number(l, view.cursor_line, view.number), scr.gutter_style())
             let bytes = src.line(l)
-            draw_line(scr, at, r, gutter, l, bytes, view.left, view.source, styler.runs(l, bytes), view.selection)
+            draw_line(scr, at, r, gutter, l, bytes, view.left, view.left + width, view.source, styler.runs(l, bytes), view.selection)
         else
-            scr.back.set(at.row + r, at.col, Cell { ch: '~' as u32, style: style_filler() })
+            scr.back.set(at.row + r, at.col, Cell { ch: '~' as u32, style: scr.filler_style() })
 
     if at.rows >= 1
-        draw_status(@&scr.back, at, status, view.cursor_line + 1, cursor_cell + 1, current)
+        draw_status(@&scr.back, at, status, view.cursor_line + 1, cursor_cell + 1, current, if current then scr.status_style() else scr.status_nc_style())
+
+# A window in rectangle `at` with soft wrap: each long line takes several
+# screen rows. Scrolls `view` (its `top` line and `wrap_row`) so the cursor
+# is on screen; `left` stays 0 (there is no horizontal scroll).
+fn draw_window_wrapped<L: LineSource, S: LineStyler>(scr: @&Screen, at: Rect, src: @L, view: @&View, styler: @&S, status: Status, current: bool)
+    let rows: i64 = if at.rows > 1 then at.rows - 1 else 0
+    let cols: i64 = at.cols
+    let count: i64 = src.line_count()
+    let gutter: i64 = gutter_width_for(count, cols, view.cursor_line, view.number)
+    let width: i64 = if cols - gutter > 0 then cols - gutter else 1
+    let tab = scr.tab_stop()
+    view.left = 0
+
+    if view.cursor_line >= count
+        view.cursor_line = if count > 0 then count - 1 else 0
+    if view.cursor_line < 0
+        view.cursor_line = 0
+    if view.cursor_line < view.top
+        view.top = view.cursor_line
+        view.wrap_row = 0
+    if view.wrap_row < 0
+        view.wrap_row = 0
+
+    # The cursor's screen row relative to (top, wrap_row).
+    var crows: i64 = 0
+    for l in view.top..view.cursor_line
+        crows += wrap_rows(src.line(l), width, tab, view.linebreak)
+    crows += wrap_row_of(src.line(view.cursor_line), view.cursor_byte, width, tab, view.linebreak)
+    crows -= view.wrap_row
+    if crows < 0
+        view.wrap_row = wrap_row_of(src.line(view.cursor_line), view.cursor_byte, width, tab, view.linebreak)
+        crows = 0
+    if rows > 0 and crows >= rows
+        advance_wrap(view, src, width, tab, crows - rows + 1)
+        crows = 0
+        for l in view.top..view.cursor_line
+            crows += wrap_rows(src.line(l), width, tab, view.linebreak)
+        crows += wrap_row_of(src.line(view.cursor_line), view.cursor_byte, width, tab, view.linebreak)
+        crows -= view.wrap_row
+    if view.top < 0
+        view.top = 0
+    if view.wrap_row < 0
+        view.wrap_row = 0
+
+    # The cursor's cell within its screen row, and its full-line cell for
+    # the status line.
+    var cursor_cell: i64 = 0
+    if view.cursor_line < count
+        let bytes = src.line(view.cursor_line)
+        cursor_cell = cells_before(bytes, view.cursor_byte, tab)
+        let in_row = wrap_row_of(bytes, view.cursor_byte, width, tab, view.linebreak)
+        let starts = wrap_starts(bytes, width, tab, view.linebreak)
+        cursor_cell = cursor_cell - starts.get(in_row)
+    if current and rows > 0
+        scr.cursor_row = at.row + crows
+        scr.cursor_col = at.col + gutter + cursor_cell
+
+    # Draw from (top, wrap_row) down, one screen row at a time.
+    var l = view.top
+    var wr = view.wrap_row
+    for r in 0..rows
+        if l >= count
+            scr.back.set(at.row + r, at.col, Cell { ch: '~' as u32, style: scr.filler_style() })
+        else
+            let bytes = src.line(l)
+            let starts = wrap_starts(bytes, width, tab, view.linebreak)
+            if wr >= starts.len()
+                l += 1
+                wr = 0
+                scr.back.set(at.row + r, at.col, Cell { ch: '~' as u32, style: scr.filler_style() })
+            else
+                if wr == 0
+                    draw_number(@&scr.back, at.row + r, at.col, gutter, gutter_number(l, view.cursor_line, view.number), scr.gutter_style())
+                let seg_start = starts.get(wr)
+                let seg_end = if wr + 1 < starts.len() then starts.get(wr + 1) else cells_in(bytes, tab)
+                draw_line(scr, at, r, gutter, l, bytes, seg_start, seg_end, view.source, styler.runs(l, bytes), view.selection)
+                wr += 1
+                if wr >= starts.len()
+                    l += 1
+                    wr = 0
+
+    if at.rows >= 1
+        var full_cell: i64 = 0
+        if view.cursor_line < count
+            full_cell = cells_before(src.line(view.cursor_line), view.cursor_byte, tab)
+        draw_status(@&scr.back, at, status, view.cursor_line + 1, full_cell + 1, current, if current then scr.status_style() else scr.status_nc_style())
+
+# Move a wrapped view's (top, wrap_row) on by `n` screen rows.
+fn advance_wrap<L: LineSource>(view: @&View, src: @L, width: i64, tab: i64, n: i64)
+    var rem = n
+    var l = view.top
+    var wr = view.wrap_row
+    loop
+        let rows_left = wrap_rows(src.line(l), width, tab, view.linebreak) - wr
+        if rem < rows_left
+            wr += rem
+            break
+        rem -= rows_left
+        l += 1
+        wr = 0
+    view.top = l
+    view.wrap_row = wr
 
 # A separator between windows side by side, in rectangle `at` (one column
 # wide): `|` down to the row of the status lines, where the two windows'
@@ -913,7 +1222,7 @@ pub fn draw_window<L: LineSource, S: LineStyler>(scr: @&Screen, at: Rect, src: @
 pub fn draw_separator(scr: @&Screen, at: Rect)
     for r in 0..at.rows
         let ch = if r == at.rows - 1 then ' ' else '|'
-        scr.back.set(at.row + r, at.col, Cell { ch: ch as u32, style: style_status_nc() })
+        scr.back.set(at.row + r, at.col, Cell { ch: ch as u32, style: scr.status_nc_style() })
 
 # The message line: the last row. A message of several lines takes the
 # rows above it too (the last lines, when there are more than rows), with
@@ -928,7 +1237,7 @@ pub fn draw_message(scr: @&Screen, message: StrView)
         if message.get(i) == '\n'
             lines += 1
     if lines == 1
-        scr.back.put(total - 1, 0, cols, span_from_strview(message), style_text())
+        scr.back.put(total - 1, 0, cols, span_from_strview(message), scr.text_style())
         return
     # Rows total - 1 - shown .. total - 2 hold the last `shown` lines.
     let shown = if lines > total - 1 then total - 1 else lines
@@ -940,11 +1249,11 @@ pub fn draw_message(scr: @&Screen, message: StrView)
             if line >= lines - shown
                 for c in 0..cols
                     scr.back.set(row, c, cell_blank())
-                scr.back.put(row, 0, cols, span_from_strview(message.slice(start, i)), style_text())
+                scr.back.put(row, 0, cols, span_from_strview(message.slice(start, i)), scr.text_style())
                 row += 1
             line += 1
             start = i + 1
-    let end = scr.back.put(total - 1, 0, cols, span_from_strview(PROMPT), style_text())
+    let end = scr.back.put(total - 1, 0, cols, span_from_strview(PROMPT), scr.text_style())
     scr.cursor_row = total - 1
     scr.cursor_col = if end < cols then end else cols - 1
 
@@ -964,26 +1273,40 @@ pub fn draw_prompt(scr: @&Screen, text: StrView)
     if total < 1
         return
     let cols = scr.back.cols
-    let end = scr.back.put(total - 1, 0, cols, span_from_strview(text), style_text())
+    let end = scr.back.put(total - 1, 0, cols, span_from_strview(text), scr.text_style())
     scr.cursor_row = total - 1
     scr.cursor_col = if end < cols then end else cols - 1
 
+# The number the gutter shows for line l, the cursor on `cursor` (AGAST
+# #4976): absolute (1-based), the distance from the cursor's line (0 there),
+# or the distance with the cursor's line absolute (hybrid).
+fn gutter_number(l: i64, cursor: i64, mode: i64) -> i64
+    let distance = if l >= cursor then l - cursor else cursor - l
+    if mode == NUMBER_ABSOLUTE
+        return l + 1
+    if mode == NUMBER_RELATIVE
+        return distance
+    if mode == NUMBER_HYBRID
+        return if distance == 0 then l + 1 else distance
+    0
+
 # Line number n, right-aligned in the gutter's digits, at row r from
-# column `col`.
-fn draw_number(g: @&Grid, r: i64, col: i64, gutter: i64, n: i64)
+# column `col`, in the gutter's `style`.
+fn draw_number(g: @&Grid, r: i64, col: i64, gutter: i64, n: i64, style: Style)
     if gutter == 0
         return
     var buf: [20]u8
     let digits = fmt_i64_into(@buf, n)
-    g.put(r, col + gutter - 1 - digits.len, col + gutter - 1, span_from_strview(digits), style_gutter())
+    g.put(r, col + gutter - 1 - digits.len, col + gutter - 1, span_from_strview(digits), style)
 
-# Line l's cells from cell column `left`, at the columns after the gutter
-# of row r of window `win`, in the colors `runs` give its bytes, reversed
-# where `sel` covers them.
-fn draw_line(scr: @&Screen, win: Rect, r: i64, gutter: i64, l: i64, bytes: [u8], left: i64, source: i64, runs: [StyleRun], sel: Option<Selection>)
-    let end = left + win.cols - gutter
+# Line l's cells from cell column `left` to cell column `end` (exclusive),
+# at the columns after the gutter of row r of window `win`, in the colors
+# `runs` give its bytes, reversed where `sel` covers them.
+fn draw_line(scr: @&Screen, win: Rect, r: i64, gutter: i64, l: i64, bytes: [u8], left: i64, end: i64, source: i64, runs: [StyleRun], sel: Option<Selection>)
     let row = win.row + r
     let base = win.col + gutter
+    let text = scr.text_style()
+    let escape = scr.escape_style()
     var sc = scan_from(@&scr.marks, source, l, bytes, true, left)
     var ri: i64 = 0                 # the first run not wholly before sc.byte
     while not sc.done() and sc.cell < end
@@ -991,10 +1314,10 @@ fn draw_line(scr: @&Screen, win: Rect, r: i64, gutter: i64, l: i64, bytes: [u8],
         # The scan may start mid-line, from a checkpoint: skip the runs before it.
         while ri < runs.len and runs[ri].start + runs[ri].len <= sc.byte
             ri += 1
-        var style = style_text()
+        var style = text
         if ri < runs.len and runs[ri].start <= sc.byte
             style = runs[ri].style
-        var cell_style = unit_style(u, style)
+        var cell_style = unit_style(u, style, escape)
         if selects(sel, l, sc.byte, sc.cell, u.width)
             cell_style = style_selected(cell_style)
         for k in 0..u.width
@@ -1004,7 +1327,7 @@ fn draw_line(scr: @&Screen, win: Rect, r: i64, gutter: i64, l: i64, bytes: [u8],
         sc.advance(@&scr.marks, u)
     # A selected line break: one blank cell after the text.
     if sc.done() and sc.cell >= left and sc.cell < end and selects_break(sel, l, bytes.len)
-        scr.back.set(row, base + sc.cell - left, Cell { ch: ' ' as u32, style: style_selected(style_text()) })
+        scr.back.set(row, base + sc.cell - left, Cell { ch: ' ' as u32, style: style_selected(text) })
 
 # True when `sel` covers the unit at `byte` of line l, drawn on `width`
 # cells from `cell`.
@@ -1021,10 +1344,9 @@ fn selects_break(sel: Option<Selection>, l: i64, len: i64) -> bool
 # Window `w`'s status line, its last row: ` MODE  name [+]  lang` from
 # the left (the current window's; the others' have no mode), `line:col `
 # from the right, reversed.
-fn draw_status(g: @&Grid, w: Rect, status: Status, line: i64, col: i64, current: bool)
+fn draw_status(g: @&Grid, w: Rect, status: Status, line: i64, col: i64, current: bool, style: Style)
     let r = w.row + w.rows - 1
     let end = w.col + w.cols
-    let style = if current then style_status() else style_status_nc()
     for c in w.col..end
         g.set(r, c, Cell { ch: ' ' as u32, style: style })
     var left = string_from(" ")
@@ -1050,10 +1372,11 @@ fn draw_status(g: @&Grid, w: Rect, status: Status, line: i64, col: i64, current:
         g.put(r, start, end, span_from_strview(pos.as_view()), style)
 
 # A bracket matching the one under the cursor (Vim's MatchParen): its
-# colors kept, the background cyan.
+# colors kept, the background cyan — the dark theme's, which the tests
+# compare against.
 pub fn style_match(s: Style) -> Style
     var out = s
-    out.bg = Color.Index(6)
+    out.bg = dark_theme().match_bg
     out
 
 # The cell of byte `byte` of line l (its `bytes`), in window `at` drawn
@@ -1063,12 +1386,12 @@ pub fn draw_bracket_match(scr: @&Screen, at: Rect, view: @View, count: i64, l: i
     let rows: i64 = if at.rows > 1 then at.rows - 1 else 0
     if l < view.top or l >= view.top + rows
         return
-    let gutter = gutter_width(count, at.cols)
+    let gutter = gutter_width_for(count, at.cols, view.cursor_line, view.number)
     let cell = cell_of(@&scr.marks, view.source, l, bytes, byte)
     if cell < view.left or cell >= view.left + at.cols - gutter
         return
     let r = at.row + l - view.top
     let c = at.col + gutter + cell - view.left
     var got = scr.back.get(r, c)
-    got.style = style_match(got.style)
+    got.style = scr.match_style(got.style)
     scr.back.set(r, c, got)

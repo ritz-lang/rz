@@ -191,7 +191,8 @@ import core.normal { Action, Keymap, Motion, NormalCommand, NormalKeys, Operator
 import core.options { Options, options_new }
 import core.registers { REGISTER_ORDER, RegKind, Register, Registers, is_writable, register_of, registers_new }
 import core.substitute { MSG_INVALID_RANGE, MSG_MARK_NOT_SET, MSG_NO_PREVIOUS_RE, SubSpec, Substitution, expand_tilde, parse_substitute, substitution_new, substitution_over }
-import core.screen { BLOCK_EOL, ByteRange, LineSource, SelShape, Selection, Size, Status, bytes_over, cells_of, gutter_width }
+import core.screen { BLOCK_EOL, ByteRange, LineSource, SelShape, Selection, Size, Status, byte_of_cell, bytes_over, cells_before, cells_in, cells_of, gutter_width, wrap_row_of, wrap_rows, wrap_starts }
+import core.theme { Theme, theme_by_name, theme_dark }
 import core.utf8 { utf8_encode, utf8_next, utf8_prev }
 import syntax.blocks { opens_block }
 
@@ -400,6 +401,10 @@ pub struct Editor
     typeahead: Typeahead    # keys typed and not yet applied: a mapping's start waits there
     opts: Options           # the :set options (core/options.ritz)
     ai_line: Option<i64>    # Insert mode: the line whose indent autoindent made, nothing typed on it since
+    theme: Theme            # the colorscheme's colors (core/theme.ritz, AGAST #4976)
+    theme_name: String      # its name
+    swap_path: String       # the path a journal's E325 prompt waits on (empty: none)
+    swap_bytes: Vec<u8>     # and its recovered bytes
 
 impl Drop for Editor
     fn drop(self: @&Editor)
@@ -418,7 +423,7 @@ fn editor_with(path: String, buf: Buffer) -> Editor
     bufs.push(listed(1, buf, path))
     var wins: Vec<Window> = vec_new<Window>()
     wins.push(Window { id: 0, number: 1, alt: None, cursor: pos(0, 0), want: 0, top: 0, jumps: jumps_new() })
-    Editor { bufs: bufs, at: 0, wins: wins, cur: 0, layout: layout_new(0), size: DEFAULT_SIZE, next_number: 2, next_id: 1, mode: Mode.Normal, cursor: pos(0, 0), want: 0, top: 0, regs: registers_new(), pattern: vec_new<u8>(), forward: true, cmdline: string_new(), search_op: None, search_count: 0, search_reg: None, inserted: vec_new<u8>(), typed: vec_new<Key>(), insert_times: 1, insert_opens: false, spread: None, spread_lines: vec_new<i64>(), block_eol: false, change: None, change_pattern: vec_new<u8>(), dot: None, dot_keys: vec_new<Key>(), dot_pattern: vec_new<u8>(), recorder: None, recorded: vec_new<u8>(), typing: false, frames: vec_new<Frame>(), played: vec_new<Key>(), last_played: None, failed: false, ctrl_r: false, subst: substitution_new(), sub_from: pos(0, 0), sub_quiet: false, asking: Extent { from: pos(0, 0), to: pos(0, 0) }, keys: normal_keys_new(), anchor: pos(0, 0), message: string_new(), quit: false, ask: LangAsk.Nothing, watched: vec_new<Watched>(), picker: picker_new(), qf: quickfix_new(), maps: keymaps_new(), typeahead: typeahead_new(), opts: options_new(), ai_line: None }
+    Editor { bufs: bufs, at: 0, wins: wins, cur: 0, layout: layout_new(0), size: DEFAULT_SIZE, next_number: 2, next_id: 1, mode: Mode.Normal, cursor: pos(0, 0), want: 0, top: 0, regs: registers_new(), pattern: vec_new<u8>(), forward: true, cmdline: string_new(), search_op: None, search_count: 0, search_reg: None, inserted: vec_new<u8>(), typed: vec_new<Key>(), insert_times: 1, insert_opens: false, spread: None, spread_lines: vec_new<i64>(), block_eol: false, change: None, change_pattern: vec_new<u8>(), dot: None, dot_keys: vec_new<Key>(), dot_pattern: vec_new<u8>(), recorder: None, recorded: vec_new<u8>(), typing: false, frames: vec_new<Frame>(), played: vec_new<Key>(), last_played: None, failed: false, ctrl_r: false, subst: substitution_new(), sub_from: pos(0, 0), sub_quiet: false, asking: Extent { from: pos(0, 0), to: pos(0, 0) }, keys: normal_keys_new(), anchor: pos(0, 0), message: string_new(), quit: false, ask: LangAsk.Nothing, watched: vec_new<Watched>(), picker: picker_new(), qf: quickfix_new(), maps: keymaps_new(), typeahead: typeahead_new(), opts: options_new(), ai_line: None, theme: theme_dark(), theme_name: string_from("dark"), swap_path: string_new(), swap_bytes: vec_new<u8>() }
 
 # ============================================================================
 # Characters and columns
@@ -775,6 +780,112 @@ impl Editor
         let s = self.buf().line(line)
         pos(line, normal_col(s, col_of_unit(s, self.want)))
 
+    # The current window's text columns: its rectangle's columns less the
+    # gutter, at least 1 so a wrapped line always breaks.
+    fn wrap_width(self: @Editor) -> i64
+        let t = self.tiling()
+        let cols: i64 = match t.rect_of(self.wins[self.cur].id)
+            Some(r) => r.cols
+            None => self.size.cols as i64
+        let w = cols - gutter_width(self.shown(), cols)
+        if w > 0 then w else 1
+
+    # One screen row down from `from`, keeping the visual column within the
+    # row; None past the last line's last row (AGAST #4976).
+    fn screen_down(self: @Editor, from: Pos) -> Option<Pos>
+        let width = self.wrap_width()
+        let tab = self.opts.tabstop
+        let bytes = self.buf().line(from.line)
+        let cell = cells_before(bytes, from.col, tab)
+        let starts = wrap_starts(bytes, width, tab, self.opts.linebreak)
+        let row = wrap_row_of(bytes, from.col, width, tab, self.opts.linebreak)
+        let col_in_seg = cell - starts.get(row)
+        if row + 1 < starts.len()
+            let next_start = starts.get(row + 1)
+            let next_end = if row + 2 < starts.len() then starts.get(row + 2) else cells_in(bytes, tab)
+            let target = if next_start + col_in_seg < next_end then next_start + col_in_seg else (if next_end > next_start then next_end - 1 else next_start)
+            return Some(pos(from.line, byte_of_cell(bytes, target, tab)))
+        if from.line >= self.last()
+            return None
+        let nb = self.buf().line(from.line + 1)
+        let ncells = cells_in(nb, tab)
+        let target = if col_in_seg < ncells then col_in_seg else (if ncells > 0 then ncells - 1 else 0)
+        Some(pos(from.line + 1, byte_of_cell(nb, target, tab)))
+
+    # One screen row up from `from`, keeping the visual column; None on the
+    # first line's first row.
+    fn screen_up(self: @Editor, from: Pos) -> Option<Pos>
+        let width = self.wrap_width()
+        let tab = self.opts.tabstop
+        let bytes = self.buf().line(from.line)
+        let cell = cells_before(bytes, from.col, tab)
+        let starts = wrap_starts(bytes, width, tab, self.opts.linebreak)
+        let row = wrap_row_of(bytes, from.col, width, tab, self.opts.linebreak)
+        let col_in_seg = cell - starts.get(row)
+        if row > 0
+            let prev_start = starts.get(row - 1)
+            let prev_end = starts.get(row)
+            let target = if prev_start + col_in_seg < prev_end then prev_start + col_in_seg else (if prev_end > prev_start then prev_end - 1 else prev_start)
+            return Some(pos(from.line, byte_of_cell(bytes, target, tab)))
+        if from.line == 0
+            return None
+        let pb = self.buf().line(from.line - 1)
+        let pstarts = wrap_starts(pb, width, tab, self.opts.linebreak)
+        let last = pstarts.len() - 1
+        let last_start = pstarts.get(last)
+        let last_end = cells_in(pb, tab)
+        let target = if last_start + col_in_seg < last_end then last_start + col_in_seg else (if last_end > last_start then last_end - 1 else last_start)
+        Some(pos(from.line - 1, byte_of_cell(pb, target, tab)))
+
+    # `screen_down` `n` times; None when it can't move at all.
+    fn screen_down_n(self: @Editor, from: Pos, n: i64) -> Option<Target>
+        var p = from
+        var moved = false
+        var k: i64 = 0
+        while k < n
+            match self.screen_down(p)
+                Some(q) =>
+                    p = q
+                    moved = true
+                None => break
+            k += 1
+        if moved then Some(Target { at: p, reach: Reach.Linewise }) else None
+
+    # `screen_up` `n` times; None when it can't move at all.
+    fn screen_up_n(self: @Editor, from: Pos, n: i64) -> Option<Target>
+        var p = from
+        var moved = false
+        var k: i64 = 0
+        while k < n
+            match self.screen_up(p)
+                Some(q) =>
+                    p = q
+                    moved = true
+                None => break
+            k += 1
+        if moved then Some(Target { at: p, reach: Reach.Linewise }) else None
+
+    # The first character of the cursor's screen row (g0).
+    fn screen_start(self: @Editor, from: Pos) -> Pos
+        let width = self.wrap_width()
+        let tab = self.opts.tabstop
+        let bytes = self.buf().line(from.line)
+        let starts = wrap_starts(bytes, width, tab, self.opts.linebreak)
+        let row = wrap_row_of(bytes, from.col, width, tab, self.opts.linebreak)
+        pos(from.line, byte_of_cell(bytes, starts.get(row), tab))
+
+    # The last character of the cursor's screen row (g$).
+    fn screen_end(self: @Editor, from: Pos) -> Pos
+        let width = self.wrap_width()
+        let tab = self.opts.tabstop
+        let bytes = self.buf().line(from.line)
+        let starts = wrap_starts(bytes, width, tab, self.opts.linebreak)
+        let row = wrap_row_of(bytes, from.col, width, tab, self.opts.linebreak)
+        let seg_start = starts.get(row)
+        let seg_end = if row + 1 < starts.len() then starts.get(row + 1) else cells_in(bytes, tab)
+        let last_cell = if seg_end > seg_start then seg_end - 1 else seg_start
+        pos(from.line, byte_of_cell(bytes, last_cell, tab))
+
     # Where motion `m` takes the cursor, with `count` as typed (0: none),
     # and how an operator reaches it. `op`: an operator waits for the
     # motion, which lets l reach a line's end and stops w there. None where
@@ -836,6 +947,18 @@ impl Editor
             Motion.StarWord => self.word_search(true, n)
             Motion.HashWord => self.word_search(false, n)
             Motion.MatchPair => self.percent_target(count)
+            Motion.ScreenDown =>
+                if self.opts.wrap then self.screen_down_n(c, n) else if c.line >= self.last() then None else Some(Target { at: self.vertical(c.line + n), reach: Reach.Linewise })
+            Motion.ScreenUp =>
+                if self.opts.wrap then self.screen_up_n(c, n) else if c.line == 0 then None else Some(Target { at: self.vertical(c.line - n), reach: Reach.Linewise })
+            Motion.ScreenStart =>
+                if self.opts.wrap then Some(Target { at: self.screen_start(c), reach: Reach.Exclusive }) else Some(Target { at: pos(c.line, 0), reach: Reach.Exclusive })
+            Motion.ScreenEnd =>
+                if self.opts.wrap
+                    Some(Target { at: self.screen_end(c), reach: Reach.Inclusive })
+                else
+                    let l = c.line + n - 1
+                    if l > self.last() then None else Some(Target { at: pos(l, self.buf().line_len(l)), reach: Reach.Inclusive })
 
     # Line l (clamped), at its first non-blank, reached linewise.
     fn line_target(self: @Editor, l: i64) -> Target
@@ -857,7 +980,7 @@ impl Editor
         let sideways = m == Motion.Left or m == Motion.Right or m == Motion.WordForward or m == Motion.WordBackward or m == Motion.WordEnd
         if sideways and t.at.line == self.cursor.line and t.at.col == self.cursor.col
             self.fail()
-        if m == Motion.Up or m == Motion.Down
+        if m == Motion.Up or m == Motion.Down or m == Motion.ScreenDown or m == Motion.ScreenUp
             self.cursor = t.at
             return
         self.block_eol = m == Motion.LineEnd and self.mode == Mode.VisualBlock
@@ -2883,6 +3006,7 @@ fn step<F: FileStore>(ed: @&Editor, files: @&F, key: Key)
         Mode.CommandLine => command_line_key<F>(ed, files, key)
         Mode.Picker => picker_key<F>(ed, files, key)
         Mode.Confirm => ed.confirm_key(key)
+        Mode.SwapPrompt => swap_prompt_key<F>(ed, files, key)
     ed.after_key()
 
 # The keys the macros played queued, each as if typed (so through the
@@ -3167,6 +3291,7 @@ fn run_command<F: FileStore>(ed: @&Editor, files: @&F, text: StrView)
             Command.Unmap(modes, arg) => ed.unmap_keys(modes, arg)
             Command.Set(arg) => ed.set_options(arg)
             Command.Let(arg) => ed.let_variable(arg)
+            Command.Colors(name) => ed.colorscheme(name)
         None =>
             var msg = string_from("E492: Not an editor command: ")
             msg.push_str(text)
@@ -3331,6 +3456,7 @@ fn write<F: FileStore>(ed: @&Editor, files: @&F, path: StrView, own: bool) -> bo
         Ok(_) =>
             if own
                 ed.buf_mut().mark_saved()
+                let removed = files.journal_remove(path)
             var msg = ed.file_info(path)
             msg.push_str(" written")
             ed.say(msg.as_view())
@@ -3351,11 +3477,18 @@ fn write<F: FileStore>(ed: @&Editor, files: @&F, path: StrView, own: bool) -> bo
 
 # `:e path`: show the file's buffer, read into a new one when it has none
 # (the buffer shown before stays in the list, pending edits and all). A
-# missing file opens empty under its name. True when the file is shown.
+# missing file opens empty under its name. True when the file is shown, or
+# when a journal was found and its E325 prompt is now waiting (AGAST #4976).
 fn edit<F: FileStore>(ed: @&Editor, files: @&F, path: StrView) -> bool
     if path.is_empty()
         ed.say(MSG_NO_NAME)
         return false
+    if check_journal<F>(ed, files, path)
+        return true
+    load_into<F>(ed, files, path)
+
+# The load half of :e, without the journal check.
+fn load_into<F: FileStore>(ed: @&Editor, files: @&F, path: StrView) -> bool
     match ed.find_path(path)
         Some(k) =>
             ed.show(ed.buffer_number_at(k))
@@ -3381,6 +3514,81 @@ fn edit<F: FileStore>(ed: @&Editor, files: @&F, path: StrView) -> bool
                     ed.say_about(path, what.as_view())
                     return false
     true
+
+# A journal for `path` was found: remember its bytes and wait for the E325
+# choice (R recover, O open read-only, D delete). True when the editor now
+# waits. The platform also calls this at startup (its open_file).
+pub fn check_journal<F: FileStore>(ed: @&Editor, files: @&F, path: StrView) -> bool
+    match files.journal_recover(path)
+        Ok(bytes) =>
+            ed.swap_path.clear()
+            ed.swap_path.push_str(path)
+            ed.swap_bytes = bytes
+            ed.mode = Mode.SwapPrompt
+            var msg = string_from("E325: ATTENTION\nFound a swap file for ")
+            msg.push_str(path)
+            msg.push_str(": [R]ecover  [O]pen read-only  [D]elete")
+            ed.say(msg.as_view())
+            true
+        Err(_) => false
+
+# The E325 choice. R recovers the journal's bytes into the buffer; O opens
+# the file as read (the journal stays); D deletes the journal and opens;
+# Escape aborts (nothing opens).
+fn swap_prompt_key<F: FileStore>(ed: @&Editor, files: @&F, key: Key)
+    let c: u8 = match key
+        Key.Char(ch) => if ch < 0x80 then ch as u8 else 0
+        _ => 0
+    let path = string_from(ed.swap_path.as_view())
+    let recover = c == 'r'
+    let open = c == 'o'
+    let del = c == 'd'
+    if del
+        let removed = files.journal_remove(ed.swap_path.as_view())
+    var bytes: Vec<u8> = vec_new<u8>()
+    if recover
+        bytes.push_span(span_from_vec<u8>(@ed.swap_bytes))
+    ed.swap_path.clear()
+    ed.swap_bytes.clear()
+    ed.mode = Mode.Normal
+    if recover
+        recover_into(ed, path.as_view(), span_from_vec<u8>(@bytes))
+    else if open or del
+        load_into<F>(ed, files, path.as_view())
+    else
+        ed.say("")
+
+# The recovered journal bytes become the buffer for `path`, dirty (one undo
+# step), ready to save.
+fn recover_into(ed: @&Editor, path: StrView, bytes: [u8])
+    match ed.find_path(path)
+        Some(k) => ed.show(ed.buffer_number_at(k))
+        None =>
+            let n = ed.add_buffer(path, buffer_new())
+            ed.show(n)
+    let end_line = ed.buf().line_count() - 1
+    let end = pos(end_line, ed.buf().line_len(end_line))
+    ed.buf_mut().replace(pos(0, 0), end, bytes)
+    ed.place(pos(0, 0))
+    var msg = string_from("recovered ")
+    msg.push_str(path)
+    msg.push_str("; :w to save")
+    ed.say(msg.as_view())
+
+# Write the current buffer's journal (the platform calls this on idle and
+# before risky operations). Nothing for a new, unnamed buffer.
+pub fn journal_write_now<F: FileStore>(ed: @&Editor, files: @&F)
+    let path = ed.path()
+    if path.is_empty() or not ed.buf().is_dirty()
+        return
+    let bytes = ed.buf().serialize()
+    let wrote = files.journal_write(path, span_from_vec<u8>(@bytes))
+
+# Remove the current buffer's journal (on save and a clean quit).
+pub fn journal_remove_now<F: FileStore>(ed: @&Editor, files: @&F)
+    let path = ed.path()
+    if not path.is_empty()
+        let removed = files.journal_remove(path)
 
 # ============================================================================
 # Jumps (go to definition and back)
@@ -3583,6 +3791,26 @@ impl Editor
     pub fn options(self: @Editor) -> @Options
         @self.opts
 
+    # The colorscheme's colors and its name (AGAST #4976).
+    pub fn theme(self: @Editor) -> Theme
+        self.theme
+
+    pub fn theme_name(self: @Editor) -> StrView
+        self.theme_name.as_view()
+
+    # `:colo[rscheme] <name>`: the theme, or E185 for a name there isn't.
+    pub fn colorscheme(self: @&Editor, name: StrView)
+        match theme_by_name(name)
+            Some(t) =>
+                self.theme = t
+                self.theme_name.clear()
+                self.theme_name.push_str(name)
+            None =>
+                var msg = string_from("E185: Cannot find color scheme '")
+                msg.push_str(name)
+                msg.push('\'')
+                self.say(msg.as_view())
+
     # True while typed keys wait for the rest of a mapping: the event loop
     # calls handle_timeout once MAP_TIMEOUT_MS passes with no key.
     pub fn keys_waiting(self: @Editor) -> bool
@@ -3601,7 +3829,7 @@ impl Editor
                 if self.keys.awaits_second() then None else Some(MapMode.Visual)
             Mode.Insert => if self.ctrl_r then None else Some(MapMode.Insert)
             Mode.CommandLine => if self.ctrl_r then None else Some(MapMode.CmdLine)
-            Mode.Picker | Mode.Confirm => None
+            Mode.Picker | Mode.Confirm | Mode.SwapPrompt => None
 
     # A Ritz file: its blocks and strings come from the lexer.
     fn lexical(self: @Editor) -> bool
