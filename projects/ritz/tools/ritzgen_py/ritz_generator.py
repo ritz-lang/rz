@@ -327,6 +327,7 @@ class RitzGenerator:
         self._emit('import ast_helpers')
         self._emit('import tokens_gen')
         self._emit('import ritzlib.strview')
+        self._emit('import ritzlib.memory')  # parser_init takes the Parser\'s Arena (AGAST #5045)
         self._emit('')
 
         # Parser helper functions
@@ -347,15 +348,16 @@ class RitzGenerator:
     def _generate_parser_init(self):
         # AGAST #4623: the compile's ParseCtx, which every grammar action
         # reaches as p.ctx (the parse state that was ast_helpers' globals).
-        self._emit('pub fn parser_init(p: *Parser, ctx: *ParseCtx, tokens: *Token, count: i32, arena_ptr: *u8)')
+        # AGAST #5045: the parser owns the Arena its nodes are bumped out of;
+        # `alloc` is that arena as an Allocator, for text built with String.
+        self._emit('pub fn parser_init(p: *Parser, ctx: *ParseCtx, tokens: *Token, count: i32, arena: Arena)')
         self._emit('    p.ctx = ctx')
         self._emit('    p.tokens = tokens')
         self._emit('    p.token_count = count')
         self._emit('    p.pos = 0')
         self._emit('    p.error = 0')
-        self._emit('    p.error_msg = null')
-        self._emit('    p.heap_base = arena_ptr')
-        self._emit('    p.heap_offset = 0')
+        self._emit('    p.arena = arena')
+        self._emit('    p.alloc = p.arena.allocator()')
         self._emit('    p.module = null')
         self._emit('    # Initialize all remaining Parser fields to prevent garbage values')
         self._emit('    p.var_type_name = strview_empty()')

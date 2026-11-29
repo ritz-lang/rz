@@ -46,9 +46,21 @@ def test_parser_init_takes_the_parse_ctx():
     fn = _parser_init()
     assert fn.splitlines()[0] == (
         "pub fn parser_init(p: *Parser, ctx: *ParseCtx, tokens: *Token, "
-        "count: i32, arena_ptr: *u8)"
+        "count: i32, arena: Arena)"
     )
     assert "    p.ctx = ctx" in fn
+
+
+# AGAST #5045: the parser bumps its nodes out of a ritzlib Arena it owns, not a
+# `*u8` base and offset of its own, and holds no `*u8` error text.
+def test_parser_owns_its_arena():
+    fn = _parser_init()
+    assert "    p.arena = arena" in fn
+    assert "    p.alloc = p.arena.allocator()" in fn
+    assert "heap_base" not in fn and "error_msg" not in fn
+    body = _struct(SRC / "ast.ritz", "Parser")
+    assert re.search(r"^\s+arena: Arena\b", body, re.M)
+    assert not re.search(r"^\s+(heap_base|heap_offset|error_msg):", body, re.M)
 
 
 def test_parser_carries_the_parse_ctx():

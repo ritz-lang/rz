@@ -1726,16 +1726,16 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         is_from_current_file = self._should_emit_body(var_def) and not var_def.is_extern
 
         if is_from_current_file:
-            # This is a definition - set linkage based on visibility
-            if var_def.is_pub:
-                # pub var: default (external) linkage so other modules can access it
-                # Note: Don't explicitly set "external" because LLVM treats that
-                # as a declaration without initializer. Just leave linkage unset
-                # for a global definition with external visibility.
-                pass  # Default linkage is external for global definitions
-            else:
-                # private var: internal linkage, hidden from linker
-                gvar.linkage = "internal"
+            # This is a definition: default (external) linkage, pub or not.
+            # Don't set "external" explicitly: LLVM treats that as a
+            # declaration without an initializer.  A private var is not
+            # internal (AGAST #5045): a generic fn's instance is emitted in
+            # the module that instantiates it, and reads its own file's
+            # private globals from there.  Module-level var names are unique
+            # across the program (import resolution refuses a duplicate), so
+            # the plain name cannot clash; §15.2's visibility is checked at
+            # the use, not by the linker.
+            pass
 
             # Set initializer for definitions
             if var_def.value is not None:

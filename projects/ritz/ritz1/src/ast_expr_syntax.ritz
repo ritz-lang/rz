@@ -15,28 +15,27 @@ import ritzlib.sys
 import ritzlib.str
 import ritzlib.cstr
 import ritzlib.strview    # strview_eq (was the local buf_eq)
+import ritzlib.string     # the chain joins: a String in the parser arena (AGAST #5045)
 
-# The parser's arena is a bump allocator: `size` zeroed bytes at the next
-# 8-byte boundary, as the offset of their start.  AGAST #3509: zeroed, so a
-# field a constructor doesn't set (Expr.deref_step) reads null, not the
-# arena's last contents.  Everything in it lives as long as the parser.
-fn parser_bump(p: *Parser, size: i64) -> i64
-    let aligned_offset: i64 = (p.heap_offset + 7) & (0 - 8)
-    p.heap_offset = aligned_offset + size
-    if p.ctx.parser_arena_cap > 0 and p.heap_offset > p.ctx.parser_arena_cap
+# `n` zeroed, consecutive Ts from the parser's Arena, 8-byte aligned: an
+# array of nodes, or `parser_new_n<u8>` for text (AGAST #5045: ritzlib's
+# Arena, which knows its own end).  AGAST #3509: zeroed, so a field a
+# constructor doesn't set (Expr.deref_step) reads null, not the arena's last
+# contents.  Everything in it lives as long as the arena.  Running out stops
+# the compile (AGAST #1730: an unchecked overrun once corrupted the heap).
+pub fn parser_new_n<T>(p: *Parser, n: i64) -> *T
+    var size: i64 = n * sizeof(T)
+    if size <= 0
+        size = 1   # an empty array still gets an address (the Arena refuses 0)
+    let at: *T = p.arena.alloc_zero(size) as *T
+    if at == null
         eprints("error: ritz1 parser arena exhausted; refusing to overrun the heap\n")
         sys_exit(70)
-    memzero(p.heap_base + aligned_offset, size)
-    aligned_offset
+    at
 
 # One zeroed T in the parser's arena (AGAST #4924: typed, not a `*u8` cast).
 pub fn parser_new<T>(p: *Parser) -> *T
-    (p.heap_base + parser_bump(p, sizeof(T))) as *T
-
-# `n` zeroed, consecutive Ts in the parser's arena: an array of nodes, or
-# `parser_new_n<u8>` for text.
-pub fn parser_new_n<T>(p: *Parser, n: i64) -> *T
-    (p.heap_base + parser_bump(p, n * sizeof(T))) as *T
+    parser_new_n<T>(p, 1)
 
 # `a` then `b`, as one fresh StrView in the parser's own arena (freed with
 # `p`, not the heap) — the arena counterpart of ritzlib's strview_join2 for
@@ -64,68 +63,47 @@ pub fn parser_join3(p: *Parser, a: StrView, b: StrView, c: StrView) -> StrView
     StrView { ptr: (buf), len: (n) }
 
 # ============================================================================
-# ParserChain - arena-backed chain join (AGAST #4915 slice 3)
+# Chain joins: a String in the parser's arena (AGAST #4915 slice 3, #5045)
 # ============================================================================
 #
 # parser_join2/3 above cover the fixed 2-/3-piece case. A handful of sites
 # join an unbounded, loop-accumulated number of pieces instead (a linked
 # list's N nodes, an array's N dimensions, a repeated "ptr_" prefix depth):
-# a chain. Each of those did its own two-pass size-then-fill by hand.
-# ParserChain is that loop, written once: push each piece (or byte) as you
-# go, into a parser_new'd buffer that grows by doubling. A grow abandons
-# the old chunk rather than freeing it — safe and cheap here because
-# parser_new never frees individual allocations; the whole arena goes
-# with `p`.
-struct ParserChain
-    buf: *u8
-    len: i64
-    cap: i64
+# a chain. Each is a String whose bytes come from the parser's Arena
+# (`p.alloc`), so the view it finishes as lives as long as the AST does.
+# These wrap String's pushes for one reason: an arena that runs out makes a
+# push return false, and a mangled name cut short must stop the compile, as
+# parser_new does, not reach the emitter.
 
-# Start an empty chain. `cap_hint` seeds the first allocation (0 is fine;
-# the first push grows it from nothing) so a caller that already knows
-# roughly how many bytes it needs can skip the first grow.
-pub fn parser_chain_new(p: *Parser, cap_hint: i64) -> ParserChain
-    if cap_hint <= 0
-        return ParserChain { buf: (null), len: 0, cap: 0 }
-    ParserChain { buf: (parser_new_n<u8>(p, cap_hint)), len: 0, cap: cap_hint }
+fn parser_chain_check(ok: bool)
+    if not ok
+        eprints("error: ritz1 parser arena exhausted; refusing to overrun the heap\n")
+        sys_exit(70)
 
-# Grow `c` so it holds at least `c.len + extra` bytes, doubling (or jumping
-# straight to what's needed, if that's bigger) and copying the bytes
-# written so far into the new chunk.
-fn parser_chain_ensure(p: *Parser, c:& ParserChain, extra: i64)
-    let need: i64 = c.len + extra
-    if need <= c.cap
-        return
-    var new_cap: i64 = c.cap * 2
-    if new_cap < need
-        new_cap = need
-    if new_cap < 8
-        new_cap = 8
-    let new_buf: *u8 = parser_new_n<u8>(p, new_cap)
-    if c.len > 0
-        memcpy(new_buf, c.buf, c.len)
-    c.buf = new_buf
-    c.cap = new_cap
+# Start an empty chain with room for `cap_hint` bytes (and the NUL that
+# parser_chain_view adds), so a caller that knows the size never grows it.
+pub fn parser_chain_new(p: *Parser, cap_hint: i64) -> String
+    var cap: i64 = cap_hint + 1
+    if cap < 8
+        cap = 8
+    let c: String = string_with_cap_in(@p.alloc, cap)
+    parser_chain_check(c.cap() >= cap)
+    c
 
 # Append `sv`'s bytes to the chain.
-pub fn parser_chain_push(p: *Parser, c:& ParserChain, sv: StrView)
-    parser_chain_ensure(p, c, sv.len)
-    memcpy(c.buf + c.len, sv.ptr, sv.len)
-    c.len = c.len + sv.len
+pub fn parser_chain_push(c:& String, sv: StrView)
+    parser_chain_check(c.push_str(sv))
 
-# Append one literal byte (e.g. a '$' or '_' separator, or a repeated
-# fixed-text fragment written byte-by-byte).
-pub fn parser_chain_push_byte(p: *Parser, c:& ParserChain, b: u8)
-    parser_chain_ensure(p, c, 1)
-    *(c.buf + c.len) = b
-    c.len = c.len + 1
+# Append one byte (a '$' or '_' separator).
+pub fn parser_chain_push_byte(c:& String, b: u8)
+    parser_chain_check(c.push(b))
 
-# Finish the chain into a fresh, NUL-terminated StrView in the parser's
-# arena. Same ownership as parser_join2/3: freed with `p`, not individually.
-pub fn parser_chain_view(p: *Parser, c:& ParserChain) -> StrView
-    parser_chain_ensure(p, c, 1)
-    *(c.buf + c.len) = 0
-    StrView { ptr: (c.buf), len: c.len }
+# Finish the chain as a NUL-terminated StrView in the parser's arena, freed
+# with it, not individually: the String hands its bytes over and is empty.
+pub fn parser_chain_view(c:& String) -> StrView
+    let v: StrView = c.into_view()
+    parser_chain_check(v.ptr != null)
+    v
 
 # =============================================================================
 # Module helpers
@@ -1278,32 +1256,12 @@ pub fn ptr_array_pointee_elem(p: *Parser, tr: *TypeRef) -> TypeKind
     let a: *TypeRef = tr_array_node(tr)
     tr_elem_kind(a)
 
-pub struct AliasEntry
-    name: StrView
-    kind: TypeKind
-    type_name: StrView
-    pointee_type: TypeKind
-    inner_pointee_type: i32
-    array_size: i32
-    array_elem_type: TypeKind
-    array_elem_pointee: TypeKind
-    array_elem_type_name: StrView
-    ref_inner_type: TypeKind
-    inner_ref: i32  # AGAST #2399
-    ptr_depth: i32         # AGAST #1924
-    array_shape: *ArrayShape  # AGAST #1509
-    fn_sig: *FnDef         # AGAST #1879: a fn type's signature (type_fn)
-    spelling: StrView          # AGAST #3625: the target as written (type_alias_spell)
-    replayed: bool         # AGAST #4769: a use replayed it since it was recorded
-
 pub fn type_alias_find(ctx: *ParseCtx, name_sv: StrView) -> *AliasEntry
-    var i: i32 = 0
-    while i < ctx.alias_count
-        let e: *AliasEntry = *(ctx.alias_table + i) as *AliasEntry
-        if (e.name).eq(name_sv)
+    for i in 0..ctx.alias_table.len
+        let e: *AliasEntry = ctx.alias_table.get(i)
+        if e.name.eq(name_sv)
             return e
-        i = i + 1
-    return null
+    null
 
 # Spelling of a primitive type argument, as ritz0 mangles it (its type
 # name); None for a non-primitive.  AGAST #1922: only u8/i8/i32/i64/u64 were
@@ -1358,11 +1316,11 @@ pub fn spell_ptr_parts(p: *Parser, ty: TypeKind, pointee: TypeKind, inner: i32, 
             None => return strview_empty()
     if (base.len as i32) <= 0
         return strview_empty()
-    var c: ParserChain = parser_chain_new(p, (depth * 4) as i64 + base.len)
+    var c: String = parser_chain_new(p, (depth * 4) as i64 + base.len)
     for d in 0..depth
-        parser_chain_push(p, c, "ptr_")
-    parser_chain_push(p, c, base)
-    return parser_chain_view(p, c)
+        parser_chain_push(c, "ptr_")
+    parser_chain_push(c, base)
+    return parser_chain_view(c)
 
 # AGAST #2037: build a single-token generic call's suffix — "$" + prefix +
 # the type argument's mangled spelling.  The token rules (`f<T>`, `f<*T>`,
@@ -1382,7 +1340,7 @@ pub fn generic_tok_suffix(p: *Parser, prefix: StrView, tok: Token) -> StrView
         spell = match primitive_arg_spelling(word_type(tok.text))
             Some(sp) => sp
             None => strview_empty()
-    else if p.ctx.alias_count > 0
+    else if not p.ctx.alias_table.is_empty()
         let e: *AliasEntry = type_alias_find(p.ctx, tok.text)
         if e != null
             var target: StrView = strview_empty()
@@ -1419,14 +1377,14 @@ pub fn generic_arg_spelling(ga: *GenericArg) -> StrView
 # captured argument list.  Returns an arena-allocated, NUL-terminated name
 # and its length in *out_len.
 pub fn mangle_generic_args(p: *Parser, base_name: StrView, ga: *GenericArg) -> StrView
-    var c: ParserChain = parser_chain_new(p, base_name.len)
-    parser_chain_push(p, c, base_name)
+    var c: String = parser_chain_new(p, base_name.len)
+    parser_chain_push(c, base_name)
     var cur: *GenericArg = ga
     while cur != null
-        parser_chain_push_byte(p, c, 36)  # '$'
-        parser_chain_push(p, c, generic_arg_spelling(cur))
+        parser_chain_push_byte(c, '$')
+        parser_chain_push(c, generic_arg_spelling(cur))
         cur = cur.next
-    return parser_chain_view(p, c)
+    return parser_chain_view(c)
 
 # Mangle a generic type like Result<Vec<u8>, StrView> → Result$Vec$u8$StrView
 # from the arguments captured by capture_first_generic_arg.  Returns
