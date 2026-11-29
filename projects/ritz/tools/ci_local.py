@@ -118,6 +118,15 @@ no change under <inputs> (base <sha7>)` and listed in the summary; otherwise
 the line says which path may reach it. The gate runner passes its base (a room's merge-base with origin/main,
 a train's BASE). No --diff-base, as on CI, runs everything.
 
+The boots also run as one pool (AGAST #5063): each writes its own KEEP_WORK
+directory under the boot-logs root, and tools/boot_pool.py sizes the width
+from /dev/kvm, the CPU count and the cgroup's memory headroom (width 1
+without KVM, exactly the old serial run). A boot step's `timeout-minutes` is
+enforced, so a stalled OVMF/QEMU guest ends as rc 124, not a hang. When
+`--diff-base` says the boots' read set is reachable, they run right after the
+steps that build their image, before the rest of their job (AGAST #5064):
+a change that breaks a boot goes red early instead of after the suite.
+
 Exit code: 0 only if every step it ran exited 0. A step that exits 3
 (EXIT_SETUP: `rz build --all` saying a toolchain binary is missing, e.g.
 lld-link, or the harland boot missing QEMU/OVMF/GRUB-EFI, AGAST #1845)
@@ -136,6 +145,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import tempfile
 import sys
@@ -146,6 +156,7 @@ from pathlib import Path
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import boot_pool
 import likely_tests
 import ritz0_scope
 
@@ -215,7 +226,8 @@ class Step:
     def __init__(self, job: str, name: str, run: str, workdir: str,
                  env: dict[str, str] | None = None,
                  llvm_bindir: str | None = None,
-                 if_: str | None = None):
+                 if_: str | None = None,
+                 timeout_s: float | None = None):
         self.job = job
         self.name = name
         self.run = run
@@ -227,6 +239,10 @@ class Step:
         self.llvm_bindir = llvm_bindir
         # The step's `if:` condition, read to tell the tier apart (#5061).
         self.if_ = if_ or ""
+        # The workflow's `timeout-minutes`, in seconds (AGAST #5063).  A boot
+        # run through the pool enforces it, so a stalled QEMU/OVMF guest is a
+        # timeout result, not a hang; other steps keep today's behaviour.
+        self.timeout_s = timeout_s
 
     @property
     def is_setup(self) -> bool:
@@ -284,8 +300,18 @@ def load_steps(workflow: Path | None = None) -> list[Step]:
                 env={**job_env, **_env_block(s)},
                 llvm_bindir=bindir,
                 if_=str(s.get("if", "")),
+                timeout_s=_timeout_seconds(s.get("timeout-minutes")),
             ))
     return steps
+
+
+def _timeout_seconds(minutes) -> float | None:
+    """`timeout-minutes` as seconds, or None (unset/not a number)."""
+    try:
+        value = float(minutes)
+    except (TypeError, ValueError):
+        return None
+    return value * 60 if value > 0 else None
 
 
 def _env_block(node: dict) -> dict[str, str]:
@@ -309,11 +335,20 @@ def _now() -> str:
     return datetime.now().astimezone().isoformat(timespec="seconds")
 
 
-def timed_step(step: Step, dry_run: bool = False) -> tuple[int, float]:
-    """Run one step between START/END lines; return (rc, seconds)."""
+def timed_step(step: Step, dry_run: bool = False,
+               timeout_s: float | None = None) -> tuple[int, float]:
+    """Run one step between START/END lines; return (rc, seconds).
+
+    `timeout_s` bounds the step's own process group (a boot run through the
+    pool passes the workflow's `timeout-minutes`); the exit is 124, a
+    timeout, rather than a hang (AGAST #5063).
+    """
     print(f"[{step.name}] START {_now()}", flush=True)
     t0 = time.monotonic()
-    rc = run_step(step, dry_run=dry_run)
+    # Only a pooled boot passes a timeout, so a spy that replaces run_step
+    # with a one-argument function keeps working (the older tests do).
+    extra = {} if timeout_s is None else {"timeout_s": timeout_s}
+    rc = run_step(step, dry_run=dry_run, **extra)
     secs = time.monotonic() - t0
     print(f"[{step.name}] END {_now()} {secs:.1f}s rc={rc}", flush=True)
     return rc, secs
@@ -462,7 +497,8 @@ def plan_likely_first(steps: list[Step], skip: list[str]) -> tuple[list[Step], S
     return early, rest
 
 
-def run_step(step: Step, dry_run: bool = False) -> int:
+def run_step(step: Step, dry_run: bool = False,
+             timeout_s: float | None = None) -> int:
     cwd = (REPO_ROOT / step.workdir).resolve()
     print(f"\n{'=' * 70}", flush=True)
     print(f"[{step.job}] {step.name}", flush=True)
@@ -493,8 +529,24 @@ def run_step(step: Step, dry_run: bool = False) -> int:
                   f"(see projects/ritz/docs/TOOLCHAIN.md)", file=sys.stderr)
             return 2
         env["PATH"] = step.llvm_bindir + os.pathsep + env.get("PATH", "")
-    return subprocess.run(["bash", "-e", "-o", "pipefail", "-c", step.run],
-                          cwd=cwd, env=env).returncode
+    cmd = ["bash", "-e", "-o", "pipefail", "-c", step.run]
+    if timeout_s is None:
+        return subprocess.run(cmd, cwd=cwd, env=env).returncode
+    # A boot in the pool is bounded by the workflow's timeout-minutes.  Start
+    # it in its own session so the kill reaches QEMU too, not just the bash
+    # that spawned it: a stalled OVMF boot must end, not wait for the gate.
+    proc = subprocess.Popen(cmd, cwd=cwd, env=env, start_new_session=True)
+    try:
+        return proc.wait(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        print(f"  TIMEOUT: {step.name} still running after {timeout_s:.0f}s; "
+              f"killing it", file=sys.stderr)
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:  # it exited between wait and kill
+            pass
+        proc.wait()
+        return 124
 
 
 def is_setup_exit(step: Step, rc: int) -> bool:
@@ -502,6 +554,102 @@ def is_setup_exit(step: Step, rc: int) -> bool:
     rather than a failure. Not for a step that runs pytest, whose 3 is
     INTERNALERROR (see PYTEST_COMMAND)."""
     return rc == EXIT_SETUP and not PYTEST_COMMAND.search(step.run)
+
+
+# --------------------------------------------------------------------------
+# AGAST #5063 (G7) / #5064 (G8): the boot pool and the likely-first pre-pass.
+# --------------------------------------------------------------------------
+
+_KEEP_WORK = re.compile(r'KEEP_WORK="([^"]+)"')
+
+
+def plan_boot_order(steps: list[Step], boot_names: set[str], *,
+                    likely: bool) -> list[Step]:
+    """Order `steps` so the boots run before the rest of their job (G8).
+
+    A boot needs only the steps that build its image (the OS build and the
+    compilers it links, whose names start "Build ", plus the setup steps that
+    install QEMU/OVMF).  When `--diff-base` says a change can reach the boots
+    (`likely`), those prerequisites run, then the boots, then everything
+    else -- so a kernel change that breaks a boot goes red early instead of
+    after the job's whole suite.  Without a likely verdict the declared order
+    stands: a gate that cannot name the cause reorders nothing.
+    """
+    if not likely or not boot_names:
+        return list(steps)
+    jobs = jobs_in(steps)
+    by_job = {job: [s for s in steps if s.job == job] for job in jobs}
+    out: list[Step] = []
+    for job in jobs:
+        js = by_job[job]
+        boots = [s for s in js if s.name in boot_names]
+        if not boots:
+            out.extend(js)
+            continue
+        first = next(i for i, s in enumerate(js) if s.name in boot_names)
+        prereqs = [s for s in js[:first]
+                   if s.is_setup or s.name.startswith("Build ")]
+        rest = [s for s in js if s not in boots and s not in prereqs]
+        out.extend(prereqs + boots + rest)
+    return out
+
+
+def _slug(name: str, index: int) -> str:
+    """A filesystem-safe, unique boot-log subdirectory name."""
+    stem = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:60]
+    return f"{index:02d}-{stem or 'boot'}"
+
+
+def private_keep_work(step: Step, index: int = 0) -> tuple[Step, Path | None]:
+    """`step` with its KEEP_WORK moved to a directory of its own (G7).
+
+    Every boot writes its serial logs into KEEP_WORK.  Boots that share a
+    root (the five USB variants all write usb.log/usb-kbd-screens.txt) would
+    clobber each other's evidence when they run at once, so the pool gives
+    each its own subdirectory.  Returns the step to run and the log dir (None
+    for a step that sets no KEEP_WORK).
+    """
+    m = _KEEP_WORK.search(step.run)
+    if m is None:
+        return step, None
+    value = m.group(1)
+    prefix = "$PWD/"
+    rel = value[len(prefix):] if value.startswith(prefix) else value
+    slug = _slug(step.name, index)
+    log_dir = REPO_ROOT / rel.lstrip("/") / slug
+    log_dir.mkdir(parents=True, exist_ok=True)
+    # Rewrite every mention of the base, not just KEEP_WORK: a step that
+    # `rm -rf`s the shared root before its boot (the tier1 step, the two
+    # ritz1-built boots) would otherwise delete a sibling's private dir.
+    # The bare path (after `rm -rf`/`mkdir -p`) and the `$PWD/`-prefixed one
+    # are both covered; the lookbehind keeps the first pass from touching the
+    # second form's suffix.
+    new_run = step.run
+    if not rel.startswith("/"):
+        new_run = re.sub(r"(?<!\$PWD/)" + re.escape(rel),
+                         f"{rel}/{slug}", new_run)
+        new_run = new_run.replace(f"{prefix}{rel}", f"{prefix}{rel}/{slug}")
+    else:
+        new_run = new_run.replace(rel, f"{rel}/{slug}")
+    clone = Step(job=step.job, name=step.name, run=new_run, workdir=step.workdir,
+                 env=step.env, llvm_bindir=step.llvm_bindir, if_=step.if_,
+                 timeout_s=step.timeout_s)
+    return clone, log_dir
+
+
+def pool_boot_jobs(group: list[Step], start: int = 0,
+                   dry_run: bool = False) -> list[boot_pool.BootJob]:
+    """One `BootJob` per boot step, each with its private log directory."""
+    jobs: list[boot_pool.BootJob] = []
+    for i, step in enumerate(group):
+        to_run, log_dir = private_keep_work(step, start + i)
+        jobs.append(boot_pool.BootJob(
+            name=step.name,
+            run=lambda s=to_run: timed_step(
+                s, dry_run=dry_run, timeout_s=None if dry_run else s.timeout_s)[0],
+            log=str(log_dir) if log_dir is not None else None,
+        ))
+    return jobs
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -609,6 +757,7 @@ def main(argv: list[str] | None = None) -> int:
     # the differential corpus regression; each by its own measured inputs).
     # Only asked when the step would otherwise run; any doubt means run.
     scoped_out: list[str] = []
+    boots_likely = False  # G8: --diff-base says a boot could break
     if args.diff_base:
         names = {s.name for s in chosen if s.name not in args.skip}
         for step in ritz0_scope.STEPS:
@@ -629,6 +778,10 @@ def main(argv: list[str] | None = None) -> int:
             print("\n".join(decision.lines), flush=True)
             if decision.skip:
                 scoped_out.extend(boot_names)
+            else:
+                # The read set is reachable: a boot may be the thing this
+                # change breaks, so run the boots first (AGAST #5064).
+                boots_likely = True
     plan_skip = args.skip + scoped_out
     early, rest = ([], None) if args.no_likely_first else \
         plan_likely_first(chosen, plan_skip)
@@ -650,7 +803,65 @@ def main(argv: list[str] | None = None) -> int:
             rest.env["RITZ_COST_REPORT_INCLUDE"] = str(dst)
 
     skipped_by_scope: list[str] = []
-    for s in chosen:
+    # AGAST #5063 (G7): the boots run as a pool, each with its own KEEP_WORK,
+    # N-wide on what this host carries (tools/boot_pool.py).
+    boot_by_name = {
+        s.name: s for s in chosen
+        if is_boot_step(s.name) and s.name not in plan_skip
+        and not (is_release_only(s) and args.tier == "train")
+        and not (s.is_setup and not args.with_setup)
+    }
+    # AGAST #5064 (G8): when the diff reaches the boots' read set, run them
+    # right after the steps that build their image, before the rest.
+    order = plan_boot_order(chosen, set(boot_by_name), likely=boots_likely)
+    if boots_likely and boot_by_name:
+        print("likely boot failure first: the boots run after the steps that "
+              "build their image, before the rest of the job "
+              "(tools/ritz0_scope.py BOOTS, AGAST #5064)", flush=True)
+    boot_groups: list[list[Step]] = []
+    current: list[Step] = []
+    for s in order:
+        if s.name in boot_by_name:
+            current.append(boot_by_name[s.name])
+        elif current:
+            boot_groups.append(current)
+            current = []
+    if current:
+        boot_groups.append(current)
+    group_of = {s.name: g for g in boot_groups for s in g}
+    pool_width = boot_pool.pool_width()
+    ran_boots: set[str] = set()
+
+    def run_boot_group(group: list[Step]) -> None:
+        print(f"\n{'=' * 70}", flush=True)
+        print(f"[boot pool] {len(group)} boot step(s) from "
+              f"{', '.join(dict.fromkeys(s.job for s in group))}", flush=True)
+        jobs = pool_boot_jobs(group)
+        results = boot_pool.run_pool(jobs, pool_width,
+                                     stop_on_failure=args.fail_fast)
+        for r in results:
+            s = boot_by_name[r.job.name]
+            if r.skipped:
+                not_run.append(f"[{s.job}] {s.name} (not started: an earlier "
+                               f"boot failed)")
+                continue
+            timings.append((s.name, r.secs, r.rc))
+            if is_setup_exit(s, r.rc):
+                setup_errors.append(f"[{s.job}] {s.name} (exit {r.rc})")
+            elif r.rc != 0:
+                failures.append(f"[{s.job}] {s.name} (exit {r.rc})")
+
+    for s in order:
+        if s.name in boot_by_name:
+            if s.name in ran_boots:
+                continue
+            group = group_of[s.name]
+            ran_boots.update(x.name for x in group)
+            if failures and args.fail_fast:
+                not_run.extend(f"[{x.job}] {x.name}" for x in group)
+                continue
+            run_boot_group(group)
+            continue
         if s.name in scoped_out:
             skipped_by_scope.append(f"[{s.job}] {s.name}")
             continue

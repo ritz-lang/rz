@@ -1430,3 +1430,188 @@ def test_is_boot_step_matches_the_workflows_boot_steps():
     for s in ci_local.load_steps():
         assert ci_local.is_boot_step(s.name) == s.name.startswith("Boot "), s.name
     assert not ci_local.is_boot_step("Bootstrap chain + regression matrix")
+
+
+# --------------------------------------------------------------------------
+# AGAST #5063 (G7) / #5064 (G8): the boot pool, its logs, and the
+# likely-first pre-pass.  A synthetic workflow keeps the host's shape out of
+# the verdict; RZ_BOOT_POOL pins the width the spies assert.
+# --------------------------------------------------------------------------
+
+def test_load_steps_reads_timeout_minutes(tmp_path, monkeypatch):
+    """A boot's `timeout-minutes` is the pool's per-job timeout (G7)."""
+    wf = tmp_path / "main.yml"
+    wf.write_text("""\
+jobs:
+  alpha:
+    steps:
+      - name: Boot a stalled guest
+        run: echo hi
+        timeout-minutes: 7
+      - name: Plain step
+        run: echo x
+""")
+    monkeypatch.setattr(ci_local, "WORKFLOW", wf)
+    steps = ci_local.load_steps(wf)
+    assert next(s for s in steps if s.name == "Boot a stalled guest").timeout_s == 420
+    assert next(s for s in steps if s.name == "Plain step").timeout_s is None
+
+
+@pytest.mark.integration
+def test_run_step_enforces_a_timeout_not_a_hang(tmp_path, monkeypatch, capsys):
+    """A stalled OVMF/QEMU boot ends at its timeout (rc 124), not forever."""
+    monkeypatch.setattr(ci_local, "REPO_ROOT", tmp_path)
+    step = ci_local.Step("j", "Stalled boot", "sleep 30", ".")
+    import time
+    t0 = time.monotonic()
+    rc = ci_local.run_step(step, timeout_s=0.3)
+    assert rc == 124
+    assert time.monotonic() - t0 < 5
+    assert "TIMEOUT" in capsys.readouterr().err
+
+
+def test_private_keep_work_gives_each_boot_its_own_directory(tmp_path, monkeypatch):
+    """The five USB boots all write usb.log; the pool must not clobber.
+
+    A step that clears its log root before booting must clear only its own
+    directory, or it deletes a sibling boot's evidence mid-run.
+    """
+    monkeypatch.setattr(ci_local, "REPO_ROOT", tmp_path)
+    run = ('rm -rf projects/harland/build/boot-logs\n'
+           'mkdir -p projects/harland/build/boot-logs\n'
+           'KEEP_WORK="$PWD/projects/harland/build/boot-logs" bash x.sh')
+    a = ci_local.Step("j", "Boot usb one", run, ".")
+    b = ci_local.Step("j", "Boot usb two", run, ".")
+    sa, da = ci_local.private_keep_work(a, 0)
+    sb, db = ci_local.private_keep_work(b, 1)
+    assert da != db
+    assert da.is_dir() and db.is_dir()
+    assert f'KEEP_WORK="$PWD/boot-logs/{da.name}"' not in sa.run  # path is boot-logs/
+    assert f'KEEP_WORK="$PWD/projects/harland/build/boot-logs/{da.name}"' in sa.run
+    assert f"rm -rf projects/harland/build/boot-logs/{da.name}" in sa.run
+    assert f"mkdir -p projects/harland/build/boot-logs/{da.name}" in sa.run
+    assert "projects/harland/build/boot-logs\n" not in sa.run, (
+        "the shared log root is still cleared")
+    assert sa.run.endswith("bash x.sh")
+
+
+def _step(job, name, run="echo x"):
+    return ci_local.Step(job, name, run, ".")
+
+
+def test_plan_boot_order_hoists_boots_after_their_prerequisites():
+    """G8: a build step, then the boots, then the unrelated rest."""
+    steps = [_step("j", "Build the OS image (ritz0)"),
+             _step("j", "E2E unrelated"),
+             _step("j", "Boot a"),
+             _step("j", "Boot b")]
+    order = ci_local.plan_boot_order(steps, {"Boot a", "Boot b"}, likely=True)
+    assert [s.name for s in order] == [
+        "Build the OS image (ritz0)", "Boot a", "Boot b", "E2E unrelated"]
+
+
+def test_plan_boot_order_keeps_declared_order_when_not_likely():
+    steps = [_step("j", "Build the OS image (ritz0)"),
+             _step("j", "E2E unrelated"),
+             _step("j", "Boot a")]
+    order = ci_local.plan_boot_order(steps, {"Boot a"}, likely=False)
+    assert [s.name for s in order] == [
+        "Build the OS image (ritz0)", "E2E unrelated", "Boot a"]
+
+
+POOL_WF = """\
+jobs:
+  build-all:
+    steps:
+      - name: Build the OS image (ritz0)
+        run: echo build >> {log}
+      - name: E2E unrelated
+        run: echo e2e >> {log}
+      - name: Boot one
+        run: echo boot1 >> {log}
+      - name: Boot two
+        run: echo boot2 >> {log}
+"""
+
+
+@pytest.fixture
+def pool_wf(tmp_path, monkeypatch):
+    log = tmp_path / "log"
+    wf = tmp_path / "main.yml"
+    wf.write_text(POOL_WF.format(log=log))
+    monkeypatch.setattr(ci_local, "WORKFLOW", wf)
+    monkeypatch.setattr(ci_local, "REPO_ROOT", tmp_path)
+    monkeypatch.setenv("RZ_BOOT_POOL", "2")
+    return log, (lambda: log.read_text().split() if log.exists() else [])
+
+
+def _spy_pool(monkeypatch):
+    calls = []
+    width = {"seen": None}
+    real = ci_local.boot_pool.run_pool
+
+    def spy(jobs, w, **kw):
+        calls.append([j.name for j in jobs])
+        width["seen"] = w
+        return real(jobs, w, **kw)
+
+    monkeypatch.setattr(ci_local.boot_pool, "run_pool", spy)
+    return calls, width
+
+
+@pytest.mark.integration
+def test_boot_steps_run_as_one_pool(pool_wf, monkeypatch):
+    """G7: the two boots are one pool call at the host's width, not two runs."""
+    _, ran = pool_wf
+    calls, width = _spy_pool(monkeypatch)
+    monkeypatch.delenv("RZ_BOOT_POOL")
+    assert ci_local.main(["--job", "build-all"]) == 0
+    assert calls == [["Boot one", "Boot two"]]
+    assert width["seen"] >= 1
+    # No --diff-base: the declared order stands (the pool is the only change).
+    assert ran()[:2] == ["build", "e2e"]
+    assert set(ran()[2:]) == {"boot1", "boot2"}
+
+
+@pytest.mark.integration
+def test_likely_boots_run_before_the_unrelated_rest(pool_wf, monkeypatch):
+    """G8: a reachable boot read set pulls the boots ahead of E2E."""
+    _, ran = pool_wf
+    calls, _ = _spy_pool(monkeypatch)
+    monkeypatch.setattr(
+        ci_local.ritz0_scope, "decide",
+        lambda repo, base, step=ci_local.ritz0_scope.RITZ0:
+        ci_local.ritz0_scope.Decision(False, [f"running {step.name}"]))
+    assert ci_local.main(["--job", "build-all", "--diff-base", BASE]) == 0
+    assert calls == [["Boot one", "Boot two"]]
+    got = ran()
+    assert got[0] == "build"
+    assert set(got[1:3]) == {"boot1", "boot2"}
+    assert got[-1] == "e2e"
+
+
+FAILING_BOOT_WF = """\
+jobs:
+  build-all:
+    steps:
+      - name: Build the OS image (ritz0)
+        run: echo build
+      - name: Boot good
+        run: echo boot-good
+      - name: Boot bad
+        run: exit 5
+"""
+
+
+@pytest.mark.integration
+def test_one_failed_boot_fails_the_gate_and_the_rest_still_runs(
+        tmp_path, monkeypatch, capsys):
+    wf = tmp_path / "main.yml"
+    wf.write_text(FAILING_BOOT_WF)
+    monkeypatch.setattr(ci_local, "WORKFLOW", wf)
+    monkeypatch.setattr(ci_local, "REPO_ROOT", tmp_path)
+    monkeypatch.setenv("RZ_BOOT_POOL", "2")
+    assert ci_local.main(["--job", "build-all"]) == 1
+    out = capsys.readouterr().out
+    assert "[build-all] Boot bad (exit 5)" in out
+    assert "Boot good" in out
