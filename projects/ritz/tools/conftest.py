@@ -7,6 +7,10 @@ the guard loaded, an unmarked tools/ test that starts a process fails, naming
 the command, and `-m "not integration"` really is the no-subprocess tier for
 tools/ too.  tools/test_tools_spawn_guard.py checks this stays loaded.
 
+cost_meter (AGAST #5059) is ritz0's pytest plugin for per-file CPU-seconds;
+tools/test_tools_budget.py checks it stays loaded so main.yml's tools step
+can write the report `tools/tools_budget.toml` is checked against.
+
 ritz0/ and ritz0/harness/ (where spawn_guard lives, AGAST #3915) are
 appended to sys.path (not prepended) so no tools/ module is shadowed.  In a mixed session (`pytest ritz0/tests/x.py tools/y.py`) both
 conftests name the plugin, and pytest registers it once.
@@ -22,4 +26,6 @@ for _dir in (str(_RITZ0), str(_RITZ0 / "harness")):
 
 # warnings_gate (AGAST #5011): pytest's collection warnings are errors here
 # too; tests/test_warnings_gate.py checks this line stays.
-pytest_plugins = ["spawn_guard", "warnings_gate"]
+# cost_meter (AGAST #5059): the same per-file CPU-seconds plugin the ritz0
+# suite uses, so main.yml's tools step can hold tools/ to its own budget.
+pytest_plugins = ["spawn_guard", "warnings_gate", "cost_meter"]

@@ -56,6 +56,14 @@ MSIX_SCRIPT = "projects/harland/tools/test_msix_boot.sh"
 TIER1_SCRIPT = "projects/harland/tools/test_tier1_boot.sh"
 SESSION_SCRIPT = "projects/harland/tools/shell_session.py"
 
+# The script's default BOOTS (AGAST #4893, #4895 grew it 3 -> 5 -> 7). A real
+# pass needs every boot, but a test that asserts one verdict must not pay for
+# all seven: each boot is a QEMU start, a 1 s poll and (the three shell boots)
+# a shell_session.py run. #5059: running them all in all 145 tests grew
+# tools-unit ~100 s in the four trains that added the e1000e/e1000e-msi
+# variants. `_run` therefore names the boots a test asserts.
+ALL_BOOTS = "pc vtd vtd-shell e1000e e1000e-shell e1000e-msi e1000e-msi-shell"
+
 # The same stubs as test_ci_harland_boot.py (kept local: tools/ test modules
 # don't import each other). The QEMU stub writes $FAKE_SERIAL to the
 # `-serial file:PATH` it was given and idles until killed; every argv goes
@@ -472,7 +480,12 @@ def _stub(stubs: Path, name: str, body: str) -> None:
 
 
 def _run(tree, serial: str = "", *, qemu=True, qemu_img=True, full_path=True,
-         env_extra=None) -> subprocess.CompletedProcess:
+         env_extra=None, boots: str = "pc") -> subprocess.CompletedProcess:
+    """Run the script against the stub QEMU with only `boots` (AGAST #5059).
+
+    Default "pc": most tests assert a check on the primary boot. A test that
+    needs another variant names it, or ALL_BOOTS; env_extra can override too.
+    """
     stubs = tree["stubs"]
     if qemu:
         _stub(stubs, "qemu-system-x86_64", QEMU_STUB)
@@ -489,6 +502,7 @@ def _run(tree, serial: str = "", *, qemu=True, qemu_img=True, full_path=True,
         "HOME": str(tree["tmp"]),
         "SKIP_BUILD": "1",
         "BOOT_TIMEOUT": "3",
+        "BOOTS": boots,
         "OVMF_CODE": str(tree["ovmf"]),
         "STUB_LOG": str(tree["tmp"] / "stub.log"),
         "STUB_WIRE_LOG": str(tree["tmp"] / "wire.log"),
@@ -549,13 +563,26 @@ def test_build_failure_is_a_failure(tree):
 def test_all_checks_pass_and_the_serial_log_is_kept(tree):
     keep = tree["tmp"] / "logs"
     keep.mkdir()
-    r = _run(tree, PASSED, env_extra={"KEEP_WORK": str(keep)})
+    r = _run(tree, PASSED, env_extra={"KEEP_WORK": str(keep)}, boots=ALL_BOOTS)
     assert r.returncode == 0, r.stdout + r.stderr
     assert "PASS: virtio-net delivered 8 interrupts on its vector" in r.stdout
     assert "interrupts: 8" in (keep / "msix.log").read_text()
     assert "[vtd] translation on" in (keep / "msix-vtd.log").read_text()
     assert "reply from 10.0.2.2" in (keep / "msix-vtd-shell.log").read_text()
     assert "PASS: VT-d DMA translation is on" in r.stdout
+
+
+@pytest.mark.integration
+def test_a_test_runs_only_the_boot_it_asks_for_by_default(tree):
+    """AGAST #5059: the stub ran all seven boots in every one of the file's
+    145 tests, and BOOTS grew 3 -> 5 -> 7 in the four trains that added the
+    e1000e and e1000e-msi variants (#4893, #4895). Each boot is a QEMU start
+    and a 1 s poll (and the shells a shell_session.py run): the suite grew
+    ~100 s for checks that only ever read the primary boot. Default: one."""
+    r = _run(tree, PASSED)
+    assert r.returncode == 0, r.stdout + r.stderr
+    boots = (tree["tmp"] / "stub.log").read_text().splitlines()
+    assert len(boots) == 1, boots
 
 
 @pytest.mark.integration
@@ -662,7 +689,7 @@ def test_boots_pc_then_q35_with_the_nic_behind_intel_iommu(tree):
     """AGAST #4723: the second boot is the translating one: q35 with the
     split irqchip, intel-iommu with interrupt remapping, the NIC created
     with iommu_platform=on. The first stays pc with no IOMMU."""
-    r = _run(tree, PASSED)
+    r = _run(tree, PASSED, boots=ALL_BOOTS)
     assert r.returncode == 0, r.stdout + r.stderr
     pc, vtd, _shell, _e1k, _e1k_shell, _msi, _msi_shell = (tree["tmp"] / "stub.log").read_text().splitlines()
     assert "-machine pc " in pc and "iommu" not in pc
@@ -685,7 +712,7 @@ def test_translating_boots_put_the_nic_on_a_hub_with_the_wire(tree):
     on a QEMU hub with slirp and a dgram netdev, the busy-BSP window's wire,
     which is told the same two ports and waits for the netd-busy ready line.
     The pc boot and the shell boots keep the plain user netdev."""
-    r = _run(tree, PASSED)
+    r = _run(tree, PASSED, boots=ALL_BOOTS)
     assert r.returncode == 0, r.stdout + r.stderr
     pc, vtd, shell, e1k, e1k_shell, msi, msi_shell = (tree["tmp"] / "stub.log").read_text().splitlines()
     wires = (tree["tmp"] / "wire.log").read_text().splitlines()
@@ -725,7 +752,7 @@ def test_netd_on_its_ap_check_fails(tree, serial, wire, want):
     extra = {"FAKE_SERIAL_VTD": serial}
     if wire is not None:
         extra["FAKE_BUSY_JSON"] = wire
-    r = _run(tree, PASSED, env_extra=extra)
+    r = _run(tree, PASSED, env_extra=extra, boots="vtd")
     assert r.returncode == 1, r.stdout + r.stderr
     assert want in r.stdout
 
@@ -741,7 +768,8 @@ def test_netd_on_its_ap_check_fails(tree, serial, wire, want):
     ids=["no-interrupt-remapping", "no-translation", "nic-without-bit-33"],
 )
 def test_translating_boot_check_missing_fails(tree, drop, want):
-    r = _run(tree, PASSED, env_extra={"FAKE_SERIAL_VTD": VTD_OK.replace(drop, "")})
+    r = _run(tree, PASSED, env_extra={"FAKE_SERIAL_VTD": VTD_OK.replace(drop, "")},
+             boots="vtd")
     assert r.returncode == 1, r.stdout + r.stderr
     assert want in r.stdout
 
@@ -751,7 +779,8 @@ def test_translating_boot_keeps_every_device_check(tree):
     """A check that fails only on the translating boot fails the script: the
     storage, NVMe and NIC assertions run on both boots."""
     r = _run(tree, PASSED.replace(blk_waits(), ""),
-             env_extra={"FAKE_SERIAL_VTD": VTD_OK.replace(blk_waits(), "")})
+             env_extra={"FAKE_SERIAL_VTD": VTD_OK.replace(blk_waits(), "")},
+             boots="pc vtd")
     assert r.returncode == 1
     # both boots report it, each under its own header
     assert r.stdout.count("no virtio-blk MSI-X read check logged") == 2
@@ -764,7 +793,8 @@ def test_translating_boot_keeps_every_device_check(tree):
 def test_translating_boot_keeps_every_nic_check(tree, drop):
     """AGAST #4735: the NIC checks hold through the ring-1 driver: a lease,
     the burst, MSI-X on with interrupts delivered, modern, RX capped."""
-    r = _run(tree, PASSED, env_extra={"FAKE_SERIAL_VTD": VTD_OK.replace(drop, "")})
+    r = _run(tree, PASSED, env_extra={"FAKE_SERIAL_VTD": VTD_OK.replace(drop, "")},
+             boots="vtd")
     assert r.returncode == 1, r.stdout + r.stderr
     assert "===== msix boot (vtd) =====" in r.stdout.split("FAIL:")[0]
 
@@ -928,14 +958,14 @@ def test_virtio_wait_check_fails(tree, waits, want):
 def test_nic_private_domain_check_fails(tree, vtd, want):
     """AGAST #4724: each claim of the NIC's private domain is checked on the
     translating boot."""
-    r = _run(tree, PASSED, env_extra={"FAKE_SERIAL_VTD": vtd})
+    r = _run(tree, PASSED, env_extra={"FAKE_SERIAL_VTD": vtd}, boots="vtd")
     assert r.returncode == 1, r.stdout + r.stderr
     assert want in r.stdout
 
 
 @pytest.mark.integration
 def test_nic_private_domain_passes_on_the_translating_boot(tree):
-    r = _run(tree, PASSED)
+    r = _run(tree, PASSED, boots="pc vtd")
     assert r.returncode == 0, r.stdout + r.stderr
     assert ("PASS: the NIC DMA'd a frame into granted IOVA 0x1000007800 (domain 2, the driver's DrvDmaAlloc run "
             "at 0x1000007000)") in r.stdout
@@ -965,7 +995,7 @@ def test_nic_private_domain_on_pc_fails(tree, pc, want):
 
 @pytest.mark.integration
 def test_ring1_owner_passes_on_the_translating_boot(tree):
-    r = _run(tree, PASSED)
+    r = _run(tree, PASSED, boots="pc vtd")
     assert r.returncode == 0, r.stdout + r.stderr
     vtd = r.stdout.split("===== msix boot (vtd) =====")[1]
     assert "PASS: the kernel spawned /bin/netd (pid 2) and it parked with generation 2 published" in vtd
@@ -1001,7 +1031,7 @@ def test_ring1_owner_passes_on_the_translating_boot(tree):
          "kernel-banner-too", "no-park-count", "never-parked", "halts-instead-of-parks"],
 )
 def test_ring1_owner_check_fails(tree, vtd, want):
-    r = _run(tree, PASSED, env_extra={"FAKE_SERIAL_VTD": vtd})
+    r = _run(tree, PASSED, env_extra={"FAKE_SERIAL_VTD": vtd}, boots="vtd")
     assert r.returncode == 1, r.stdout + r.stderr
     assert want in r.stdout
 
@@ -1010,7 +1040,7 @@ def test_ring1_owner_check_fails(tree, vtd, want):
 def test_ring1_checks_are_the_translating_boots_alone(tree):
     """The pc run keeps the in-kernel owner: its banners are not a failure
     there, and it needs no park count."""
-    r = _run(tree, PASSED + KERNEL_NETDEV + KERNEL_NIC_UP)
+    r = _run(tree, PASSED + KERNEL_NETDEV + KERNEL_NIC_UP, boots="pc vtd")
     assert r.returncode == 0, r.stdout + r.stderr
     pc = r.stdout.split("===== msix boot (vtd) =====")[0]
     assert "PASS: the kernel spawned /bin/netd" not in pc and "netd parked" not in pc
@@ -1018,7 +1048,7 @@ def test_ring1_checks_are_the_translating_boots_alone(tree):
 
 @pytest.mark.integration
 def test_seat_handoff_passes_on_the_translating_boot(tree):
-    r = _run(tree, PASSED)
+    r = _run(tree, PASSED, boots="vtd")
     assert r.returncode == 0, r.stdout + r.stderr
     vtd = r.stdout.split("===== msix boot (vtd) =====")[1]
     assert "PASS: the kernel handed the frame seat to /bin/netd (pid 2)" in vtd
@@ -1044,7 +1074,7 @@ def test_seat_handoff_passes_on_the_translating_boot(tree):
     ids=["no-handoff", "second-spawn", "no-netd-lease", "lease-before-handoff"],
 )
 def test_seat_handoff_check_fails(tree, vtd, want):
-    r = _run(tree, PASSED, env_extra={"FAKE_SERIAL_VTD": vtd})
+    r = _run(tree, PASSED, env_extra={"FAKE_SERIAL_VTD": vtd}, boots="vtd")
     assert r.returncode == 1, r.stdout + r.stderr
     assert want in r.stdout
 
@@ -1054,7 +1084,7 @@ def test_the_release_is_best_effort(tree):
     """DHCPRELEASE is one try (RING2_NET.md "Frame seat"): a release that
     could not be sent still hands the seat over and passes."""
     vtd = VTD_OK.replace(SEAT_RELEASE, r"[net] DHCPRELEASE not sent: the TX ring is full\n")
-    r = _run(tree, PASSED, env_extra={"FAKE_SERIAL_VTD": vtd})
+    r = _run(tree, PASSED, env_extra={"FAKE_SERIAL_VTD": vtd}, boots="vtd")
     assert r.returncode == 0, r.stdout + r.stderr
 
 
@@ -1067,7 +1097,7 @@ def test_an_untranslated_boot_spawns_no_netd(tree):
 
 @pytest.mark.integration
 def test_netd_restart_passes_on_the_translating_boot(tree):
-    r = _run(tree, PASSED)
+    r = _run(tree, PASSED, boots="vtd")
     assert r.returncode == 0, r.stdout + r.stderr
     vtd = r.stdout.split("===== msix boot (vtd) =====")[1]
     assert "PASS: NetAddr answered NoDev after each of netd's 4 deaths" in vtd
@@ -1110,7 +1140,7 @@ def test_netd_restart_passes_on_the_translating_boot(tree):
          "lease-after-kill", "wrong-backoff", "no-budget-log", "no-settle", "test-fail"],
 )
 def test_netd_restart_check_fails(tree, vtd, want):
-    r = _run(tree, PASSED, env_extra={"FAKE_SERIAL_VTD": vtd})
+    r = _run(tree, PASSED, env_extra={"FAKE_SERIAL_VTD": vtd}, boots="vtd")
     assert r.returncode == 1, r.stdout + r.stderr
     assert want in r.stdout
 
@@ -1146,7 +1176,7 @@ def test_the_boot_images_carry_the_driver():
 
 @pytest.mark.integration
 def test_vtd_shell_boots_init_interactive_with_a_udp_hostfwd(tree):
-    r = _run(tree, PASSED)
+    r = _run(tree, PASSED, boots=ALL_BOOTS)
     assert r.returncode == 0, r.stdout + r.stderr
     _pc, vtd, shell, _e1k, _e1k_shell, _msi, _msi_shell = (tree["tmp"] / "stub.log").read_text().splitlines()
     assert "-device intel-iommu,intremap=on,eim=on " in shell
@@ -1209,7 +1239,7 @@ def test_msix_script_does_not_probe_and_release_a_port():
 
 @pytest.mark.integration
 def test_vtd_shell_net_session_passes(tree):
-    r = _run(tree, PASSED)
+    r = _run(tree, PASSED, boots="vtd-shell")
     assert r.returncode == 0, r.stdout + r.stderr
     shell = r.stdout.split("===== msix boot (vtd-shell): ring-3 networking =====")[1].split("=====")[0]
     assert "PASS: `ping 10.0.2.2`: one echo through netd" in shell
@@ -1235,7 +1265,7 @@ def test_vtd_shell_net_session_passes(tree):
     ids=["no-ping-reply", "second-bind-not-exist", "no-seat-handoff", "no-netd-lease"],
 )
 def test_vtd_shell_check_fails(tree, env, want):
-    r = _run(tree, PASSED, env_extra=env)
+    r = _run(tree, PASSED, env_extra=env, boots="vtd-shell")
     assert r.returncode == 1, r.stdout + r.stderr
     shell = r.stdout.split("===== msix boot (vtd-shell): ring-3 networking =====")[1].split("=====")[0]
     assert want in shell, shell
@@ -1259,7 +1289,7 @@ def test_e1000e_boots_qemus_82574l_behind_the_iommu(tree):
     """The fourth and fifth boots are vtd's machine with -device e1000e in
     the virtio-net's place, no option ROM, and no iommu_platform (QEMU's
     e1000e always DMAs through the IOMMU); the fifth is the shell boot."""
-    r = _run(tree, PASSED)
+    r = _run(tree, PASSED, boots=ALL_BOOTS)
     assert r.returncode == 0, r.stdout + r.stderr
     _pc, vtd, _shell, e1k, e1k_shell, _msi, _msi_shell = (tree["tmp"] / "stub.log").read_text().splitlines()
     for line in (e1k, e1k_shell):
@@ -1274,7 +1304,7 @@ def test_e1000e_boots_qemus_82574l_behind_the_iommu(tree):
 
 @pytest.mark.integration
 def test_e1000e_boot_passes(tree):
-    r = _run(tree, PASSED)
+    r = _run(tree, PASSED, boots="e1000e e1000e-shell")
     assert r.returncode == 0, r.stdout + r.stderr
     e1k = _e1000e_section(r.stdout)
     for want in ("PASS: the kernel probed the 82574L (8086:10d3) for netd",
@@ -1315,7 +1345,9 @@ def test_e1000e_boot_passes(tree):
          "no-lease", "no-fault-probe", "no-reset-before-restart"],
 )
 def test_e1000e_boot_check_fails(tree, drop, want):
-    r = _run(tree, PASSED, env_extra={"FAKE_SERIAL_E1000E": E1000E_OK.replace(drop, "", 1)})
+    r = _run(tree, PASSED,
+             env_extra={"FAKE_SERIAL_E1000E": E1000E_OK.replace(drop, "", 1)},
+             boots="e1000e")
     assert r.returncode == 1, r.stdout + r.stderr
     assert want in _e1000e_section(r.stdout), r.stdout
 
@@ -1324,7 +1356,7 @@ def test_e1000e_boot_check_fails(tree, drop, want):
 def test_e1000e_boot_probing_a_virtio_net_too_fails(tree):
     """One NIC a boot: the e1000e boot has no virtio-net to probe."""
     serial = E1000E_OK.replace(E1000E_PROBE, E1000E_PROBE + r"[virtio-net] Probing device at 0:3.0 for the ring-1 driver\n")
-    r = _run(tree, PASSED, env_extra={"FAKE_SERIAL_E1000E": serial})
+    r = _run(tree, PASSED, env_extra={"FAKE_SERIAL_E1000E": serial}, boots="e1000e")
     assert r.returncode == 1, r.stdout + r.stderr
     assert "FAIL: the e1000e boot probed a virtio-net too: one NIC a boot" in r.stdout
 
@@ -1332,7 +1364,8 @@ def test_e1000e_boot_probing_a_virtio_net_too_fails(tree):
 @pytest.mark.integration
 def test_e1000e_shell_without_its_driver_fails(tree):
     banner = SHELL_E1000E_OK.replace("[e1000e] up: MAC published, 31 RX buffers posted\r\n", "")
-    r = _run(tree, PASSED, env_extra={"FAKE_SHELL_BANNER_E1000E": banner})
+    r = _run(tree, PASSED, env_extra={"FAKE_SHELL_BANNER_E1000E": banner},
+             boots="e1000e-shell")
     assert r.returncode == 1, r.stdout + r.stderr
     assert "FAIL: e1000e-shell: no \"[e1000e] up: MAC published\" from netd" in r.stdout
 
@@ -1357,7 +1390,7 @@ def test_e1000e_msi_boots_ask_for_msi_on_the_x99s_apic_mode(tree):
     """The sixth and seventh boots are the e1000e boots with the nic-msi
     marker on their own ESP, a CPU with no x2APIC and an IOMMU with
     eim=off: the X99's xAPIC mode, which QEMU's DMAR can't ask for."""
-    r = _run(tree, PASSED)
+    r = _run(tree, PASSED, boots=ALL_BOOTS)
     assert r.returncode == 0, r.stdout + r.stderr
     _pc, _vtd, _shell, e1k, e1k_shell, msi, msi_shell = (tree["tmp"] / "stub.log").read_text().splitlines()
     for line in (msi, msi_shell):
@@ -1382,7 +1415,7 @@ def test_the_msi_esps_carry_the_nic_msi_marker():
 
 @pytest.mark.integration
 def test_e1000e_msi_boot_passes(tree):
-    r = _run(tree, PASSED)
+    r = _run(tree, PASSED, boots="e1000e-msi e1000e-msi-shell")
     assert r.returncode == 0, r.stdout + r.stderr
     msi = _msi_section(r.stdout)
     for want in ("PASS: the e1000e is on MSI (one 64-bit message, no per-vector masking: the I218-V's shape), "
@@ -1423,7 +1456,9 @@ def test_e1000e_msi_boot_passes(tree):
          "msi-not-aimed"],
 )
 def test_e1000e_msi_boot_check_fails(tree, old, new, want):
-    r = _run(tree, PASSED, env_extra={"FAKE_SERIAL_E1000E_MSI": E1000E_MSI_OK.replace(old, new, 1)})
+    r = _run(tree, PASSED,
+             env_extra={"FAKE_SERIAL_E1000E_MSI": E1000E_MSI_OK.replace(old, new, 1)},
+             boots="e1000e-msi")
     assert r.returncode == 1, r.stdout + r.stderr
     assert want in _msi_section(r.stdout), r.stdout
 
@@ -1431,7 +1466,8 @@ def test_e1000e_msi_boot_check_fails(tree, old, new, want):
 @pytest.mark.integration
 def test_e1000e_msi_shell_without_msi_fails(tree):
     banner = SHELL_E1000E_MSI_OK.replace(E1000E_MSI_ON.replace(r"\n", "\r\n"), "")
-    r = _run(tree, PASSED, env_extra={"FAKE_SHELL_BANNER_E1000E_MSI": banner})
+    r = _run(tree, PASSED, env_extra={"FAKE_SHELL_BANNER_E1000E_MSI": banner},
+             boots="e1000e-msi-shell")
     assert r.returncode == 1, r.stdout + r.stderr
     shell = r.stdout.split("===== msix boot (e1000e-msi-shell): ring-3 networking =====")[1]
     assert "FAIL: the e1000e did not come up on MSI at the BSP through an IRTE" in shell

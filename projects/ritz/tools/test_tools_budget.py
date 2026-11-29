@@ -1,0 +1,262 @@
+"""The tools/ suite's CPU-s budget (AGAST #5059).
+
+The ritz0 suite has been held to `tools/test_budget.toml` since #3453:
+`ritz0/cost_meter.py` measures each test file's CPU-seconds, and
+`tools/check_test_budget.py` fails the gate on a slow file or suite.  tools/
+had no such cap: the step grew ~350 s -> 458 s in four trains (epic #5056).
+It now uses the same model against its own `tools/tools_budget.toml`, so
+the same plugin, the same checker, and a cap sized from a measurement.
+
+`make tools-unit` runs the suite; main.yml's tools step calibrates the host,
+runs the same pytest with `--cost-report`, and checks it.  These tests pin
+that wiring and that the budget still bites when a slow test is injected.
+
+The ~100 s this ticket removed was not a budget matter: the msix boot-stub
+file ran every one of the script's seven boots in each of its 145 tests, and
+the default `BOOTS` grew 3 -> 5 -> 7 with the e1000e/e1000e-msi variants in
+the same four trains.  tools/test_ci_msix_boot.py now names the boots a test
+asserts; `test_a_test_runs_only_the_boot_it_asks_for_by_default` there holds
+it.  This file is the cap that stops the next such growth.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+TOOLS = Path(__file__).resolve().parent
+PKG = TOOLS.parent
+REPO = PKG.parent.parent
+MAIN_YML = REPO / ".github" / "workflows" / "main.yml"
+BUDGET = TOOLS / "tools_budget.toml"
+RITZ0 = PKG / "ritz0"
+
+sys.path.insert(0, str(TOOLS))
+
+import check_test_budget as ctb  # noqa: E402
+
+BUDGET_ENV = ("RITZ_TEST_BUDGET_SCALE", "RITZ_TEST_BUDGET_PARTIAL")
+
+
+@pytest.fixture(autouse=True)
+def _hermetic_budget_env(monkeypatch):
+    """These assert on scale-1, unpartial output (AGAST #4138's lesson):
+    a host's `systemctl --user set-environment` must not reach them."""
+    for k in BUDGET_ENV:
+        monkeypatch.delenv(k, raising=False)
+
+
+def report(files: dict[str, float], tests: dict[str, int] | None = None) -> dict:
+    """A cost report as cost_meter writes it: per-file CPU-seconds."""
+    tests = tests or {}
+    return {
+        "wall_s": 10.0,
+        "files": {
+            f: {"tests": tests.get(f, 1), "cpu_s": cpu, "wall_s": cpu}
+            for f, cpu in files.items()
+        },
+    }
+
+
+# --- the budget file ---------------------------------------------------------
+
+
+@pytest.mark.unit
+def test_real_tools_budget_loads_and_every_override_names_a_ticket():
+    b = ctb.load_budget(BUDGET)
+    assert b["calibration"]["reference_cpu_s"] > 0
+    assert b["suite"]["cpu_s"] > 0
+    assert b["suite"]["tests"] > 0
+    assert b["file"]["default_cpu_s"] > 0
+    for name, o in b["file"]["override"].items():
+        assert int(o["ticket"]) > 0, name
+        assert o["cpu_s"] > b["file"]["default_cpu_s"], (
+            f"{name}: an override at or under the default does nothing; drop it")
+        assert (TOOLS / name).is_file(), f"{name}: override for a missing file"
+
+
+@pytest.mark.unit
+def test_tools_budget_uses_the_same_reference_workload_as_ritz0():
+    """cpu_calibrate.py times one fixed workload; its factor is a host
+    property, so both budgets must divide by the same reference (or the
+    tools caps silently move to another host's scale)."""
+    ritz0 = float(ctb.load_budget(ctb.DEFAULT_BUDGET)["calibration"]["reference_cpu_s"])
+    tools = float(ctb.load_budget(BUDGET)["calibration"]["reference_cpu_s"])
+    assert tools == ritz0
+
+
+# Measured on skronk (AGAST #5059): 651.3 CPU-s raw / factor 0.487 = 1,336.6
+# normalised, 3,437 tests run (3,438 collected), 231 files.  The cap clears
+# that with ~8-15% depending on the live factor reading: a gate host's own
+# variance cannot red it, but real growth still can (the pre-fix suite was
+# ~792 raw / 0.487 = ~1,627 normalised, and this cap would have caught it).
+MEASURED_SUITE_CPU_S = 1336.6
+# Collected with this ticket's tests: `pytest --collect-only -q tools/`.
+MEASURED_TESTS = 3438
+# The costliest file is test_cas_harness_and_inprocess_units.py, an in-process
+# compile cost of 153.5 raw / 0.487 = 315.2 normalised CPU-s.  The default
+# must clear it; test_ci_msix_boot.py, the file #5059 cut, reads 55.6.
+MEASURED_HOT_FILE_CPU_S = 315.2
+
+
+@pytest.mark.unit
+def test_real_budget_cpu_cap_sits_just_above_the_measured_cost():
+    cap = float(ctb.load_budget(BUDGET)["suite"]["cpu_s"])
+    assert MEASURED_SUITE_CPU_S <= cap <= MEASURED_SUITE_CPU_S * 1.35, (
+        f"[suite] cpu_s = {cap}: set it to the measured cost plus ~15-30%")
+
+
+@pytest.mark.unit
+def test_real_budget_test_cap_sits_just_above_the_collected_count():
+    cap = int(ctb.load_budget(BUDGET)["suite"]["tests"])
+    assert MEASURED_TESTS < cap <= MEASURED_TESTS * 1.06, (
+        f"[suite] tests = {cap}: set it to the collected count plus ~5%")
+
+
+@pytest.mark.unit
+def test_real_budget_default_clears_the_hottest_file():
+    default = float(ctb.load_budget(BUDGET)["file"]["default_cpu_s"])
+    assert MEASURED_HOT_FILE_CPU_S <= default <= MEASURED_HOT_FILE_CPU_S * 1.5, (
+        f"[file] default_cpu_s = {default}: clear the hottest measured file "
+        f"({MEASURED_HOT_FILE_CPU_S}) with room, without making a slow file free")
+
+
+# --- it still bites ----------------------------------------------------------
+
+
+def _suite_report(total: float, files: int = 20) -> dict:
+    """A whole suite costing `total` CPU-s, spread so no file trips the
+    per-file cap."""
+    return report({f"test_planted_{i}.py": total / files for i in range(files)})
+
+
+@pytest.mark.unit
+def test_real_budget_goes_red_on_a_planted_cost_increase():
+    b = ctb.load_budget(BUDGET)
+    cap = float(b["suite"]["cpu_s"])
+    assert ctb.check(_suite_report(cap), b) == []
+    errs = ctb.check(_suite_report(cap * 1.01), b)
+    assert len(errs) == 1 and errs[0].startswith("suite:"), errs
+
+
+@pytest.mark.unit
+def test_real_budget_goes_red_on_a_planted_slow_file():
+    """A single injected file over the per-file cap fails, naming it."""
+    b = ctb.load_budget(BUDGET)
+    default = float(b["file"]["default_cpu_s"])
+    r = _suite_report(10.0)
+    assert ctb.check(r, b) == []
+    r["files"]["test_planted_slow.py"] = {
+        "tests": 1, "cpu_s": default * 1.01, "wall_s": default}
+    errs = ctb.check(r, b)
+    assert len(errs) == 1 and "test_planted_slow.py" in errs[0], errs
+
+
+# --- end to end: a planted slow test, through the plugin, red then green ------
+
+PLANTED = '''
+import subprocess, sys, time
+
+def _burn(seconds):
+    end = time.process_time() + seconds
+    while time.process_time() < end:
+        pass
+
+def test_slow_in_process():
+    _burn(0.6)
+
+def test_slow_in_a_child():
+    # CPU a child spends is the test's cost too: where a compile spends it.
+    subprocess.run([sys.executable, "-c",
+        "import time\\nend=time.process_time()+0.6\\n"
+        "while time.process_time()<end: pass"], check=True)
+'''
+
+
+@pytest.mark.integration
+def test_a_planted_slow_test_goes_red_under_a_tools_budget_then_green(tmp_path):
+    """The ticket's test: inject a slow file, watch the tools budget go red
+    on it, then pass under a budget it fits.  cost_meter is loaded exactly as
+    tools/conftest.py loads it, and the checker is the one main.yml runs."""
+    (tmp_path / "test_planted_slow.py").write_text(PLANTED)
+    out = tmp_path / "cost.json"
+    r = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+         "--disable-plugin-autoload", "-p", "cost_meter",
+         f"--cost-report={out}", "--rootdir", str(tmp_path), str(tmp_path)],
+        cwd=tmp_path, capture_output=True, text=True, timeout=120, check=False,
+        env={**os.environ, "PYTHONPATH": str(RITZ0)})
+    assert r.returncode == 0, r.stdout + r.stderr
+    rep = json.loads(out.read_text())
+    slow = rep["files"]["test_planted_slow.py"]
+    assert slow["tests"] == 2 and slow["cpu_s"] >= 1.1, slow
+
+    # A budget from the real file, with the per-file cap tight enough to bite.
+    b = ctb.load_budget(BUDGET)
+    b["file"]["default_cpu_s"] = 0.8
+    b["file"]["override"] = {}
+    errs = ctb.check(rep, b, partial=True)
+    assert len(errs) == 1 and "test_planted_slow.py" in errs[0], errs
+
+    # The real budget clears it: the default is well above 1.2 CPU-s.
+    assert ctb.check(rep, ctb.load_budget(BUDGET), partial=True) == []
+
+
+# --- wiring -------------------------------------------------------------------
+
+
+def _tools_step() -> str:
+    text = MAIN_YML.read_text()
+    start = text.index("- name: tools/ unit tests")
+    end = text.index("\n      - name:", start + 1)
+    return text[start:end]
+
+
+@pytest.mark.unit
+def test_tools_conftest_loads_the_cost_meter():
+    """`--cost-report` exists because the conftest loads ritz0's plugin."""
+    text = (TOOLS / "conftest.py").read_text()
+    plugins = text.split("pytest_plugins", 1)[1].splitlines()[0]
+    assert '"cost_meter"' in plugins
+
+
+@pytest.mark.unit
+def test_gate_tools_step_publishes_durations_and_a_cost_report():
+    step = _tools_step()
+    line = next(ln for ln in step.splitlines() if "-m pytest" in ln)
+    assert "tools/" in line
+    # The same invocation `make tools-unit` makes, so the gate and a room
+    # smoke run the same suite (test_tools_unit_xdist.py pins the recipe).
+    assert "-n " in line and "--dist loadgroup" in line
+    assert "--durations=" in line, "every gate log needs a --durations section"
+    assert "--cost-report=tools/pytest-cost.json" in line
+
+
+@pytest.mark.unit
+def test_gate_tools_step_calibrates_then_runs_then_checks_with_the_budget():
+    step = _tools_step()
+    lines = step.splitlines()
+    cal = next(i for i, ln in enumerate(lines) if "cpu_calibrate.py" in ln)
+    run = next(i for i, ln in enumerate(lines) if "-m pytest" in ln)
+    chk = next(i for i, ln in enumerate(lines) if "check_test_budget.py" in ln)
+    assert cal < run < chk
+    out = lines[cal].split("--out", 1)[1].split()[0].lstrip("=")
+    assert f"--calibration {out}" in lines[chk] or f"--calibration={out}" in lines[chk]
+    assert "--budget tools/tools_budget.toml" in lines[chk]
+
+
+@pytest.mark.unit
+def test_gate_tools_step_hands_the_budget_scale_to_the_check_only():
+    """AGAST #4138: the host scale is for the budget line, never for pytest."""
+    step = _tools_step()
+    assert "unset RZ_TEST_BUDGET_SCALE RITZ_TEST_BUDGET_SCALE" in step
+    line = next(ln for ln in step.splitlines() if "check_test_budget.py" in ln)
+    assert 'RITZ_TEST_BUDGET_SCALE="$BUDGET_SCALE"' in line
+    # The pytest run must not see it: the step unsets it before the suite.
+    run = next(ln for ln in step.splitlines() if "-m pytest" in ln)
+    assert "RITZ_TEST_BUDGET_SCALE" not in run
