@@ -16,6 +16,10 @@ different IR for the same source, so their linked binaries differ. The
 `distinct` fixture asserts that precondition. If ritz1 ever reaches byte
 parity with ritz0 on this fixture, it fails loudly instead of letting the
 switch tests pass for the wrong reason. Swap the fixture then.
+
+Swapped 2026-11-29: examples/tier1_basics/02_exitcode (`return 42`) linked
+byte-identical under both compilers at train tip 5faa8f583ad6. The fixture
+is now an inline package with a struct, a loop and a call.
 """
 
 import hashlib
@@ -36,14 +40,35 @@ pytestmark = pytest.mark.xdist_group("tree")
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 BUILD_PY = RITZ_ROOT / "build.py"
 RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
-EXAMPLE = RITZ_ROOT / "examples" / "tier1_basics" / "02_exitcode"
 BIN_NAME = "exitcode"
+
+# ritz0 and ritz1 link this to different bytes; both exit 42 (0+1+2+3 + 36).
+FIXTURE_TOML = f'''[package]
+name = "{BIN_NAME}"
+version = "0.1.0"
+'''
+FIXTURE_SRC = """\
+struct Pair
+    a: i32
+    b: i32
+
+fn sum(p: Pair) -> i32
+    p.a + p.b
+
+fn main() -> i32
+    var total: i64 = 0
+    for i in 0..4
+        total = total + i
+    sum(Pair { a: total as i32, b: 36 })
+"""
 
 
 @pytest.fixture
 def pkg(tmp_path, ritz1_bin):
     dst = tmp_path / "pkg"
-    shutil.copytree(EXAMPLE, dst, ignore=shutil.ignore_patterns("build", BIN_NAME))
+    (dst / "src").mkdir(parents=True)
+    (dst / "ritz.toml").write_text(FIXTURE_TOML)
+    (dst / "src" / "main.ritz").write_text(FIXTURE_SRC)
     return dst
 
 
