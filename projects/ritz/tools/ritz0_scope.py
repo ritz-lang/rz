@@ -69,6 +69,15 @@ They run ritz1, clang and make, which an audit hook cannot see into, so their
 read sets are checked by a trace instead (`--audit`, below), and the tests
 re-derive what the scripts name and what their Python imports.
 
+The harland boots are scoped too (AGAST #5060): every `Boot ...` step in
+main.yml's build-all and bootstrap jobs, ~21 of them, judged as one step
+(`BOOTS`, below).  Its read set is declared rather than measured — the boot
+scripts live in the OS packages they boot, not under projects/ritz — as the
+OS packages and their transitive library dependencies, plus ritzlib, the
+compilers (with their grammar and runtime) and the one tools/ file a boot
+script sources.  A change that can reach none of those (docs, tools, a
+non-OS library) skips the boots; anything unknown still runs them.
+
     python3 tools/ritz0_scope.py <base>      print the verdict; exit 0 = skip
     python3 tools/ritz0_scope.py <base> --all            every scoped step's
     python3 tools/ritz0_scope.py --audit STEP TRACE      exit 0 = covered
@@ -138,6 +147,15 @@ class Step:
     lists: tuple[str, ...] = ()
     label: str = "ritz0-step"  # "no <label> source names it"
     excludes: tuple[str, ...] = ()
+    # OS packages a step builds (AGAST #5060): their dependency closure (a
+    # manifest fixpoint) is the step's reach, instead of a source scan.  Only
+    # the boots use it: their scripts live in the packages they boot.
+    packages: tuple[str, ...] = ()
+    # Whether an added or deleted file in a package can reach the step through
+    # a directory listing (True for steps that list every package's dir).  The
+    # boots build only the packages they name, so a file added elsewhere
+    # cannot reach them.
+    lists_packages: bool = True
 
     def in_reads(self, path: str) -> bool:
         """`path` is, or is under, something the step reads (a directory it
@@ -275,6 +293,30 @@ REGRESSION = Step(
     lists=("projects/ritz", "projects/ritz/tools",
            "projects/ritz/ritz0/test", "projects/ritz/ritz0/tests"),
     label="regression-step")
+
+# The harland boots (AGAST #5060): every "Boot ..." step in main.yml's
+# build-all and bootstrap jobs, ~21 of them, judged as one step.  They build
+# and boot the OS, so their reach is the OS packages and their transitive
+# library dependencies (BOOT_SEED, a manifest fixpoint), plus the part of
+# projects/ritz that produces the booted binaries: the library every booted
+# program links, the compilers that build them (with their grammar), and the
+# runtime linked into them.  Declared, not measured: the boot scripts live in
+# the packages they boot, so the source scan above cannot see them.
+# `lists_packages` False: a boot step does not list every package's directory,
+# so a file added or deleted in a package it never builds cannot reach it.
+BOOT_SEED = ("harland", "indium", "rzsh", "buddhafinger", "prism", "ritz-lsp")
+BOOT_READS = ("projects/ritz/ritzlib/", "projects/ritz/ritz0/",
+              "projects/ritz/ritz1/", "projects/ritz/grammars/",
+              "projects/ritz/runtime/",
+              # The tier1 boot sources this for its QEMU monitor socket dir
+              # (AGAST #4177); the only tools/ file a boot step reads.
+              "projects/ritz/tools/sock_dir.sh")
+BOOTS = Step(
+    "the harland boots",
+    reads=BOOT_READS,
+    label="boot step",
+    packages=BOOT_SEED,
+    lists_packages=False)
 
 # Every step a gate may scope, in no particular order; RITZ0 first.
 STEPS = (RITZ0, HARNESS, REGRESSION)
@@ -487,8 +529,27 @@ def named_packages(repo: Path, files=None, step: Step = RITZ0) -> set[str]:
     return named
 
 
+def packages_closure(repo: Path, seed: tuple[str, ...]) -> set[str]:
+    """`seed` packages plus everything they depend on, through their
+    manifests, to a fixpoint (AGAST #5060)."""
+    pkgs = _packages(repo)
+    named = set(seed)
+    frontier = set(seed)
+    while frontier:
+        deps = "\n".join(_package_manifests(repo, p) for p in frontier)
+        frontier = {p for p in pkgs if p not in named and _named(p).search(deps)}
+        named |= frontier
+    return named
+
+
 def scope(repo: Path, files=None, step: Step = RITZ0) -> Scope:
     """Measure what `step`'s sources reach, once."""
+    if step.packages:
+        # A declared read set (the boots): the OS packages and their library
+        # dependencies, no source scan (there are no sources under
+        # projects/ritz to scan) and no .md or top-level names.
+        return Scope(named=frozenset(packages_closure(repo, step.packages)),
+                     md_wild=False, md_names=frozenset(), named_tops=frozenset())
     files = _source_files(repo, step) if files is None else files
     raw = "\n".join(t for _, t in files)
     tops = re.compile(r"""["'/](?:""" + "|".join(re.escape(t) for t in TOP_DIRS)
@@ -566,7 +627,8 @@ def why_safe(status: str, path: str, sc: Scope, step: Step = RITZ0,
     top = p.parts[0]
     if top == "projects" and len(p.parts) >= 3:
         pkg = p.parts[1]
-        if pkg in sc.named or p.name in MANIFESTS or status != "M":
+        if pkg in sc.named or p.name in MANIFESTS or (
+                step.lists_packages and status != "M"):
             return None
         return f"modified in projects/{pkg}/, which no {step.label} source reads"
     if top in TOP_DIRS and len(p.parts) >= 2:

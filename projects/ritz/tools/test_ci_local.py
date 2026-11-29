@@ -1225,3 +1225,92 @@ def test_the_gate_tests_every_package_under_ritz1():
                  if re.search(r"\bmake build-all-ritz1\b", s.run))
     assert names.index(ci_local.PYTEST_PREREQ) < build < sweep[0]
     assert step.name not in {s.name for s in ci_local.ritz0_scope.STEPS}
+
+
+# --------------------------------------------------------------------------
+# AGAST #5060: the harland boots are one scoped group.  One --diff-base
+# verdict governs every "Boot ..." step; without a base they all run.
+# --------------------------------------------------------------------------
+
+BOOT_WF = """\
+jobs:
+  build-all:
+    steps:
+      - name: Boot harland under OVMF (native + GRUB-EFI, init Tier-1 suite)
+        run: echo boot1 >> {log}
+      - name: Build every package with ritz1 + ritz1_selfhosted
+        run: echo build >> {log}
+  bootstrap:
+    steps:
+      - name: Boot harland built by ritz1 (native + GRUB-EFI, init Tier-1 suite)
+        run: echo boot2 >> {log}
+      - name: Bootstrap chain + regression matrix
+        run: echo chain >> {log}
+"""
+
+
+@pytest.fixture
+def boots(tmp_path, monkeypatch):
+    log = tmp_path / "log"
+    wf = tmp_path / "main.yml"
+    wf.write_text(BOOT_WF.format(log=log))
+    monkeypatch.setattr(ci_local, "WORKFLOW", wf)
+    asked: list[str] = []
+    state = {"skip": True}
+
+    def fake(repo, base, step=ci_local.ritz0_scope.RITZ0):
+        asked.append(step.name)
+        if step is ci_local.ritz0_scope.BOOTS:
+            head = (f"SKIPPED {step.name}: no change under X (base {base[:7]})"
+                    if state["skip"]
+                    else f"running {step.name}: Y may reach it (base {base[:7]})")
+            return ci_local.ritz0_scope.Decision(state["skip"], [head])
+        return ci_local.ritz0_scope.Decision(False, [f"running {step.name}"])
+
+    monkeypatch.setattr(ci_local.ritz0_scope, "decide", fake)
+    return asked, state, (lambda: log.read_text().split() if log.exists() else [])
+
+
+@pytest.mark.integration
+def test_a_boot_group_skip_drops_every_boot_step(boots, capsys):
+    asked, state, ran = boots
+    state["skip"] = True
+    assert ci_local.main(["--job", "build-all", "--job", "bootstrap",
+                          "--diff-base", BASE]) == 0
+    assert asked == [ci_local.ritz0_scope.BOOTS.name]
+    assert ran() == ["build", "chain"]  # both boots skipped, the rest run
+    out = capsys.readouterr().out
+    assert "SKIPPED the harland boots: no change under X" in out
+    summary = out[out.index("step timings:"):]
+    assert "[build-all] Boot harland under OVMF" in summary
+    assert "[bootstrap] Boot harland built by ritz1" in summary
+
+
+@pytest.mark.integration
+def test_a_boot_group_run_keeps_every_boot_step(boots, capsys):
+    asked, state, ran = boots
+    state["skip"] = False
+    assert ci_local.main(["--job", "build-all", "--job", "bootstrap",
+                          "--diff-base", BASE]) == 0
+    assert asked == [ci_local.ritz0_scope.BOOTS.name]
+    assert ran() == ["boot1", "build", "boot2", "chain"]
+    assert "running the harland boots: Y may reach it" in capsys.readouterr().out
+
+
+@pytest.mark.integration
+def test_boot_steps_without_a_diff_base_all_run(boots, capsys):
+    asked, _, ran = boots
+    assert ci_local.main(["--job", "build-all", "--job", "bootstrap"]) == 0
+    assert asked == []
+    assert ran() == ["boot1", "build", "boot2", "chain"]
+    assert "SKIPPED the harland boots" not in capsys.readouterr().out
+
+
+def test_is_boot_step_matches_the_workflows_boot_steps():
+    """Every `Boot ...` step is a boot step, "Bootstrap ..." is not, and there
+    are 21 of them (AGAST #5060's "~21")."""
+    names = [s.name for s in ci_local.load_steps() if s.name.startswith("Boot ")]
+    assert len(names) == 21, names
+    for s in ci_local.load_steps():
+        assert ci_local.is_boot_step(s.name) == s.name.startswith("Boot "), s.name
+    assert not ci_local.is_boot_step("Bootstrap chain + regression matrix")

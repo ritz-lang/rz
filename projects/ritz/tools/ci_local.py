@@ -97,15 +97,18 @@ gate on the host orders its pre-pass by it, so a file of 13 s tests is not the
 tail seven idle workers wait on. No history (CI, a new host) keeps the
 selection's order.
 
-Diff-scoped steps (AGAST #4027, Aaron 2026-11-18; #4206). `--diff-base <rev>`
+Diff-scoped steps (AGAST #4027, Aaron 2026-11-18; #4206, #5060). `--diff-base <rev>`
 asks tools/ritz0_scope.py whether anything changed since <rev> can reach the
 "ritz0 unit tests" step, the longest in every gate, and each of the two
 regression steps ("Regression harness self-tests", "Differential corpus
-regression ..."), whose inputs are a measured part of projects/ritz. If nothing
-can (docs, .claude, ...: an allowlist; unknown means run), the step (and the
-ritz0 step's likely-first pre-pass) is skipped with `SKIPPED <step>: no change
-under <inputs> (base <sha7>)` and listed in the summary; otherwise the line
-says which path may reach it. The gate runner passes its base (a room's merge-base with origin/main,
+regression ..."), whose inputs are a measured part of projects/ritz. It also
+judges the harland boots as one group (~21 "Boot ..." steps in build-all and
+bootstrap): a change that can reach the OS, ritzlib or a compiler runs them,
+and anything else (docs, tools, a non-OS library) skips them. If nothing can
+reach a step (docs, .claude, ...: an allowlist; unknown means run), the step
+(and the ritz0 step's likely-first pre-pass) is skipped with `SKIPPED <step>:
+no change under <inputs> (base <sha7>)` and listed in the summary; otherwise
+the line says which path may reach it. The gate runner passes its base (a room's merge-base with origin/main,
 a train's BASE). No --diff-base, as on CI, runs everything.
 
 Exit code: 0 only if every step it ran exited 0. A step that exits 3
@@ -177,6 +180,15 @@ PREPASS_SUFFIX = " (likely failures first)"
 _COST_REPORT = re.compile(r"--cost-report=(\S+)")
 
 _EXPR = re.compile(r"\$\{\{\s*env\.(\w+)\s*\}\}")
+
+
+def is_boot_step(name: str) -> bool:
+    """Whether a step boots the OS (AGAST #5060): every `Boot ...` step in
+    main.yml's build-all and bootstrap jobs, ~21 of them, judged as one group
+    by tools/ritz0_scope.py's BOOTS read set.  "Bootstrap chain + regression
+    matrix" is the compiler bootstrap, not a boot: it starts "Bootstrap", no
+    trailing space."""
+    return name.startswith("Boot ")
 
 
 class Step:
@@ -458,8 +470,10 @@ def main(argv: list[str] | None = None) -> int:
                         "(AGAST #3456); run every step as declared")
     p.add_argument("--diff-base", metavar="REV",
                    help="skip each of " + ", ".join(repr(s.name) for s in ritz0_scope.STEPS)
-                        + " that no change since REV can reach "
-                        "(tools/ritz0_scope.py; AGAST #4027, #4206)")
+                        + " that no change since REV can reach, and every "
+                        "harland boot step when no change can reach the OS, "
+                        "ritzlib or a compiler "
+                        "(tools/ritz0_scope.py; AGAST #4027, #4206, #5060)")
     p.add_argument("--skip", action="append", default=[], metavar="STEP",
                    help="do not run the step with this exact name (repeatable); "
                         "an unknown name is an error")
@@ -543,6 +557,17 @@ def main(argv: list[str] | None = None) -> int:
             print("\n".join(decision.lines), flush=True)
             if decision.skip:
                 scoped_out.append(step.name)
+        # AGAST #5060: the harland boots are one group, judged by one read
+        # set (the OS, ritzlib, a compiler).  Skip all of them together only
+        # when nothing since the base can reach it.
+        boot_names = [s.name for s in chosen
+                      if s.name not in args.skip and is_boot_step(s.name)]
+        if boot_names:
+            decision = ritz0_scope.decide(REPO_ROOT, args.diff_base,
+                                          ritz0_scope.BOOTS)
+            print("\n".join(decision.lines), flush=True)
+            if decision.skip:
+                scoped_out.extend(boot_names)
     plan_skip = args.skip + scoped_out
     early, rest = ([], None) if args.no_likely_first else \
         plan_likely_first(chosen, plan_skip)

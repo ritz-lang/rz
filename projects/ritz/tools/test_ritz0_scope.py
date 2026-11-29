@@ -605,6 +605,127 @@ def test_a_change_to_each_input_runs_its_step(real_scopes, path, harness, regres
 
 
 # --------------------------------------------------------------------------
+# The harland boots (AGAST #5060): every "Boot ..." step in main.yml's
+# build-all and bootstrap jobs is judged as one step.  Its read set is the OS
+# packages and their library dependencies (a manifest fixpoint from
+# BOOT_SEED), plus ritzlib, the compilers (with their grammar and runtime)
+# and the one tools/ file a boot script sources.  Everything unknown runs.
+# --------------------------------------------------------------------------
+
+def decide_boots(r: Path, base: str):
+    return ritz0_scope.decide(r, base, ritz0_scope.BOOTS)
+
+
+def test_boots_skip_a_docs_only_change(repo):
+    r, base = repo
+    change(r, ("docs/guide.md", "# new\n"))
+    d = decide_boots(r, base)
+    assert d.skip, d.lines
+    assert d.lines[0].startswith("SKIPPED the harland boots: ")
+
+
+def test_boots_run_on_a_ritzlib_edit(repo):
+    r, base = repo
+    change(r, ("projects/ritz/ritzlib/io.ritz", "x\n"))
+    assert not decide_boots(r, base).skip
+
+
+def test_boots_run_on_an_unknown_path(repo):
+    r, base = repo
+    change(r, ("newtop/thing.txt", "x\n"))
+    assert not decide_boots(r, base).skip
+
+
+@pytest.mark.parametrize("path", [
+    "projects/ritz/ritz0/parser.py",
+    "projects/ritz/ritz1/src/main.ritz",
+    "projects/ritz/runtime/start.ll",
+])
+def test_boots_run_on_a_compiler_or_runtime_change(repo, path):
+    r, base = repo
+    change(r, (path, "changed\n"))
+    assert not decide_boots(r, base).skip
+
+
+@pytest.mark.parametrize("path", [
+    "projects/harland/kernel/src/kernel.ritz",
+    "projects/harland/system/src/netd.ritz",
+    "projects/indium/user/init.ritz",
+    "projects/rzsh/src/main.ritz",
+    "projects/prism/src/main.ritz",
+    "projects/buddhafinger/src/main.ritz",
+    "projects/ritz-lsp/src/main.ritz",
+])
+def test_boots_run_on_an_os_package_change(repo, path):
+    r, base = repo
+    change(r, (path, "x\n"))  # an added file in an OS package reaches them
+    assert not decide_boots(r, base).skip
+
+
+@pytest.mark.parametrize("path", [
+    "projects/ritz/tools/check_test_budget.py",
+    "projects/ritz/build.py",
+    "projects/lonely/src/main.ritz",
+])
+def test_boots_skip_a_tools_or_library_only_change(repo, path):
+    """A tools/ or non-OS-library change cannot reach the boots."""
+    r, base = repo
+    change(r, (path, "changed\n"))
+    assert decide_boots(r, base).skip
+
+
+def test_boots_skip_a_file_added_or_deleted_in_a_package_they_never_build(repo):
+    """Unlike the ritz0 step, a boot step lists no package directory, so an
+    added or deleted file in a non-OS package cannot reach it."""
+    r, base = repo
+    change(r, ("projects/lonely/src/new.ritz", "x\n"))
+    assert decide_boots(r, base).skip
+    change(r, ("projects/lonely/src/main.ritz", None))
+    assert decide_boots(r, base).skip
+
+
+def test_boots_run_on_a_manifest_change(repo):
+    """A manifest is read by every build, so it runs the boots (fail safe)."""
+    r, base = repo
+    change(r, ("projects/lonely/ritz.toml", '[package]\nname = "lonely2"\n'))
+    assert not decide_boots(r, base).skip
+
+
+def test_boots_run_on_the_one_tools_file_a_boot_script_sources(repo):
+    r, base = repo
+    change(r, ("projects/ritz/tools/sock_dir.sh", "echo hi\n"))
+    assert not decide_boots(r, base).skip
+
+
+def test_boots_skip_line_names_the_inputs_and_the_base(repo):
+    r, base = repo
+    change(r, ("docs/guide.md", "# new\n"))
+    d = decide_boots(r, base)
+    assert d.skip
+    head = d.lines[0]
+    assert head.startswith("SKIPPED the harland boots: no change under ")
+    assert head.endswith(f" (base {base[:7]})")
+    for needle in ("projects/ritz/ritzlib/", "projects/ritz/ritz0/",
+                   "projects/ritz/ritz1/", "projects/ritz/grammars/",
+                   "projects/ritz/runtime/", ".github/", "ritz.toml",
+                   "harland", "indium", "rzsh", "prism", "buddhafinger",
+                   "ritz-lsp"):
+        assert needle in head, head
+    assert any("docs/guide.md" in ln for ln in d.lines[1:]), d.lines
+
+
+def test_the_real_tree_closes_the_boot_seed_over_its_libraries():
+    """harland's goliath and cryptosec, prism's angelo and every package's
+    ritzlib are reached through manifests; unrelated packages are not."""
+    repo = Path(__file__).resolve().parents[3]
+    named = ritz0_scope.scope(repo, step=ritz0_scope.BOOTS).named
+    for pkg in ("harland", "indium", "rzsh", "buddhafinger", "prism",
+                "ritz-lsp", "goliath", "cryptosec", "angelo"):
+        assert pkg in named, sorted(named)
+    assert not named & {"squeeze", "valet", "tome", "http"}, sorted(named)
+
+
+# --------------------------------------------------------------------------
 # The read set's own guard (AGAST #4206).  Both steps run binaries (ritz1,
 # clang, make), so an audit hook like ritz0/read_guard.py sees only what they
 # are handed.  `ritz0_scope.py --audit STEP TRACE` reads an
