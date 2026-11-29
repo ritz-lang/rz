@@ -70,7 +70,10 @@ def test_quiesce_masks_resets_invalidates_then_unpublishes():
     both the reset and the invalidation were confirmed."""
     src = DRIVER.read_text()
     dev = _fn_body(src, "quiesce_device")
-    mask = dev.index("msix_mask_entries(")
+    # #4895: the interrupt is masked through irq_quiet: the MSI-X entries,
+    # or an MSI's enable off (no per-vector mask).
+    mask = dev.index("irq_quiet(dev.irq)")
+    assert "msix_mask_entries(" in _fn_body(src, "irq_quiet")
     reset = dev.index("device_reset(dev.reset)")
     leave = dev.index("run_left_domain(")
     assert mask < reset < leave

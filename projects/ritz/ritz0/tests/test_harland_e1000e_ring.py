@@ -12,6 +12,16 @@ loop on VirtioNic or E1000eNic. netd's death resets the e1000e (IMC, GIO
 master disable and GIO_MASTER_EN clear, CTRL.RST and its self-clear) and
 counts the reset complete only when both waits succeeded.
 
+MSI (AGAST #4895, E1000E.md section 1): the I218-V has no MSI-X, and the
+nic-msi boot option puts QEMU's 82574L on its MSI capability too. The
+probe then turns MSI-X and INTx off, aims the one message at the BSP
+through an IRTE and reads the destination back from config space; the
+quiesce writes IMC all ones before MSI enable goes off, and the restart
+turns it back on. DriverBoot names the PCI device and the interrupt mode,
+so netd picks the part and its causes. The LAPIC mode honours the DMAR's
+X2APIC_OPT_OUT (the X99's flags are 0x3), so the IRTEs' destination format
+is the mode the kernel runs.
+
 The behaviour is tools/test_msix_boot.sh's e1000e and e1000e-shell boots
 (their verdicts are host-tested in projects/ritz/tools/test_ci_msix_boot.py),
 and netd's kind check is system/test/test_nicboot.ritz. These checks pin the
@@ -59,7 +69,7 @@ def _check_one_nic_a_boot_virtio_net_first():
     """The probe order, and the requesters TE holds out of the identity
     domain, are the same NIC's."""
     prepare = _fn_body(_code(RING1), "net_ring1_prepare")
-    _in_order(prepare, "virtio_net_ring1_probe()", "None => e1000e_ring1_probe()", "process_create_init()")
+    _in_order(prepare, "virtio_net_ring1_probe()", "None => e1000e_ring1_probe(nic_msi)", "process_create_init()")
     ring = _fn_body(_code(PCI), "pci_find_ring_nic")
     _in_order(ring, "pci_find_virtio(VIRTIO_DEVICE_NET)", "return Some(vnet)", "pci_find_e1000e()")
     e1k = _fn_body(_code(PCI), "pci_find_e1000e")
@@ -75,7 +85,12 @@ def _check_the_probe_isolates_before_bus_master_and_routes_msix_at_the_bsp():
     _in_order(probe, "pci_disable_bus_master(dev)", "vmm_map_mmio(bar0, E1000E_BAR0_LEN as u64)",
               "wr(regs, E1K_REG_IMC, E1K_IMC_ALL)", "nic_private_domain(dev)",
               "e1000e_fault_probe(regs, dom, sid)", "nic_ring1_allowed(dev, dom)",
-              'nic_msix_bsp(dev, @e1000e_msix, "e1000e",', "vio_window_add(")
+              "e1000e_irq(dev, prefer_msi)", "vio_window_add(")
+    irq = _fn_body(_code(E1000E), "e1000e_irq")
+    assert "msi_pick(pci_find_capability(dev, PCI_CAP_MSIX) != 0, pci_find_capability(dev, PCI_CAP_MSI) != 0, prefer_msi)" in irq
+    _in_order(irq, "MsiPick.Msix =>", 'nic_msix_bsp(dev, @e1000e_msix, "e1000e",',
+              "NicIrq.Msix(e1000e_msix.table_virt, NIC_MSIX_ENTRIES as u32)",
+              "MsiPick.Msi =>", 'nic_msi_bsp(dev, "e1000e",', "NicIrq.Msi(m)")
     # A NIC whose fault probe failed is handed out only once it resets.
     assert re.search(r"if not e1000e_fault_probe\(regs, dom, sid\)\n\s+match e1000e_reset\(regs\)\n\s+E1000eReset\.Done => pass", probe)
     # The kernel never turns bus master on itself: nic_private_domain does,
@@ -94,6 +109,7 @@ def _check_bar0_whole_is_the_one_window_and_never_the_msix_table():
     assert "window_count: 1" in probe
     assert "grant.window_ids[0] = window" in probe and "grant.window_types[0] = E1000E_WINDOW_BAR0" in probe
     assert "kind: NIC_KIND_E1000E" in probe and "reset: NicReset.E1000e(regs)" in probe
+    assert "pci_device: (*dev).device_id" in probe and "irq: on.irq" in probe
     # BAR3 is named nowhere: the table is msix.ritz's mapping.
     assert "bar[3]" not in _code(E1000E)
 
@@ -109,8 +125,9 @@ def _check_the_fault_probe_names_an_unmapped_iova_and_resets_after():
 
 
 def _check_the_reset_is_complete_only_when_both_waits_succeed():
+    assert "wr(regs, E1K_REG_IMC, E1K_IMC_ALL)" in _fn_body(_code(E1000E), "e1000e_mask")
     body = _fn_body(_code(E1000E), "e1000e_reset")
-    _in_order(body, "wr(regs, E1K_REG_IMC, E1K_IMC_ALL)",
+    _in_order(body, "e1000e_mask(regs)",
               "E1K_CTRL_GIO_MASTER_DISABLE",
               "wait_clear(regs, E1K_REG_STATUS, E1K_STATUS_GIO_MASTER_EN, E1K_MASTER_US)",
               "return E1000eReset.MasterStuck",
@@ -140,10 +157,18 @@ def _check_the_reset_is_complete_only_when_both_waits_succeed():
 def _check_drv_device_records_the_kind_and_quiesce_resets_by_it():
     src = _code(DRIVER)
     assert "reset: NicReset" in src
-    assert "pub fn drv_device_bind(object_id: u64, reset: NicReset, msix_table_va: u64, msix_entries: u32) -> bool" in src
+    assert "pub fn drv_device_bind(object_id: u64, reset: NicReset, irq: NicIrq) -> bool" in src
     q = _fn_body(src, "quiesce_device")
-    _in_order(q, "msix_mask_entries(dev.msix_table_va, dev.msix_entries)", "device_reset(dev.reset)",
+    # #4895: the e1000e's causes (IMC) before its interrupt, then the reset.
+    _in_order(q, "device_quiet(dev.reset)", "irq_quiet(dev.irq)", "device_reset(dev.reset)",
               "run_left_domain(")
+    assert "NicReset.E1000e(regs) => e1000e_mask(regs)" in _fn_body(src, "device_quiet")
+    quiet = _fn_body(src, "irq_quiet")
+    assert "NicIrq.Msix(table_va, entries) => msix_mask_entries(table_va, entries)" in quiet
+    assert "NicIrq.Msi(m) => msi_off(m)" in quiet
+    unmask = _fn_body(src, "drv_device_unmask")
+    assert "NicIrq.Msix(table_va, entries) => msix_unmask_entries(table_va, entries)" in unmask
+    assert "NicIrq.Msi(m) => msi_on(m)" in unmask
     # Only Done is a completed reset: a stuck wait is logged by name.
     reset = _fn_body(src, "device_reset")
     assert "E1000eReset.Done => DeviceReset.Done" in reset
@@ -160,6 +185,10 @@ def _check_driver_boot_carries_the_kind():
     assert "_pad: u16" not in abi.split("pub struct DriverBoot", 1)[1].split("pub fn", 1)[0]
     grant = _fn_body(_code(RING1), "ring1_grant_to")
     assert "boot.nic = g.kind" in grant
+    # #4895: the part and the interrupt mode, for netd's e1000e_part.
+    assert "boot.pci_device = g.pci_device" in grant
+    _in_order(grant, "boot.irq_mode = match g.irq", "NicIrq.Msix(_, _) => DRIVER_IRQ_MSIX",
+              "NicIrq.Msi(_) => DRIVER_IRQ_MSI")
     choice = _fn_body(_code(NICBOOT), "nic_choice")
     assert "match b.nic" in choice and "_ => Err(BootRefused.Kind)" in choice
 
@@ -176,9 +205,45 @@ def _check_netd_matches_the_kind_once_and_runs_one_generic_loop():
         body = _fn_body(netd, fn)
         assert "NicChoice" not in body and "NIC_KIND" not in body, fn
     up = _fn_body(netd, "e1000e_up")
-    _in_order(up, "drv_mmio_map(w.handle)", "E1000eDma {", "E1000ePart.I82574(e1000e_msix(g_boot))",
+    _in_order(up, "e1000e_part(g_boot)", "None => return Err(InitError.E1000ePart)",
+              "drv_mmio_map(w.handle)", "E1000eDma {",
               "g_e1000e.nic.up(MmioRegs { base: bar0 }, part, runs)",
               "publish_up<E1000eNic<MmioRegs>>(@&g_e1000e)?")
+
+
+def _check_msi_is_the_only_interrupt_and_reads_back_at_the_bsp():
+    """#4895: the one MSI message, with MSI-X and INTx off first, its
+    destination read back from config space (through the IRTE when
+    remapping is on), and left off when it reaches any CPU but the BSP."""
+    body = _fn_body(_code(NIC), "nic_msi_bsp")
+    _in_order(body, "msi_probe(dev)", "msix_vector_alloc()", "if vector == 0",
+              "msix_disable(dev)", "pci_disable_intx(dev)", "let bsp: u32 = lapic_id()",
+              "msi_enable(probed, vector)", "msi_dest(m)", "if m.dest != bsp or dest != bsp",
+              "msi_off(m)", "return None", "Some(m)")
+    msix = _code(KERNEL_SRC / "drivers" / "msix.ritz")
+    dest = _fn_body(msix, "msi_dest")
+    _in_order(dest, "MSI_CAP_ADDR_LO", "m.layout.data", "ir_msi_handle(addr, data)",
+              "ir_get_dest(handle, pci_dev_sid(m.dev))", "msi_addr_dest(addr)")
+    assert "msi_ctrl_off(" in _fn_body(msix, "msi_off") and "msi_ctrl_one(" in _fn_body(msix, "msi_on")
+    assert "MSIX_CTRL_ENABLE" in _fn_body(msix, "msix_disable")
+
+
+def _check_the_irte_format_is_the_lapic_mode_the_dmar_allows():
+    """#4895: the LAPIC mode is chosen with the DMAR's flags before
+    remapping comes up, so an X2APIC_OPT_OUT DMAR (the X99's) gets xAPIC
+    and 8-bit IRTE destinations rather than remapping off."""
+    apic = _fn_body(_code(KERNEL_SRC / "arch" / "x86_64" / "apic.ritz"), "apic_select_mode")
+    # The flags come through the vendor-neutral layer (apic.ritz calls no
+    # vtd_*/amdvi_* function: test_harland_amdvi.py).
+    _in_order(apic, "dmar_lapic_mode(cpu_has_x2apic(), firmware_x2apic(), ir_dmar_flags())",
+              "if lapic_mode_x2(mode)", "x2apic_mode = 1", "ir_init(x2apic_mode != 0)")
+    assert "vtd_dmar_flags()" in _fn_body(_code(IR), "ir_dmar_flags")
+    vtd = _code(KERNEL_SRC / "drivers" / "iommu" / "vtd.ritz")
+    init = _fn_body(vtd, "vtd_ir_init")
+    # The opt-out no longer turns remapping off: only firmware's x2APIC
+    # reaches vtd_ir_init with it set, and that one keeps EIM.
+    assert "firmware opts out of x2APIC" not in init
+    _in_order(init, "vtd_ecap_can_remap(ecap, x2apic)", "vtd_unit_enable(u, x2apic)")
 
 
 # One case, a row per rule: the ritz0 suite's case count is capped
@@ -192,6 +257,8 @@ _RULES = [
     _check_drv_device_records_the_kind_and_quiesce_resets_by_it,
     _check_driver_boot_carries_the_kind,
     _check_netd_matches_the_kind_once_and_runs_one_generic_loop,
+    _check_msi_is_the_only_interrupt_and_reads_back_at_the_bsp,
+    _check_the_irte_format_is_the_lapic_mode_the_dmar_allows,
 ]
 
 

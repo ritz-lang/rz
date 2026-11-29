@@ -99,10 +99,10 @@ import drivers.iommu.vtd { VtdEnter }
 import drivers.iommu.ir { dma_requester_isolated, dma_domain_iova_alloc, dma_domain_enter_at, dma_domain_leave }
 import driver_abi.dma { DmaAlloc, DMA_ALLOC_MAX }
 import klog { klog, klog_dec, klog_hex }
-import drivers.msix { msix_mask_entries, msix_unmask_entries }
+import drivers.msix { msix_mask_entries, msix_unmask_entries, msi_off, msi_on }
 import drivers.virtio.common { vio_status_reset }
-import drivers.nic { NicReset }
-import drivers.e1000e { E1000eReset, e1000e_reset, e1000e_reset_name }
+import drivers.nic { NicReset, NicIrq }
+import drivers.e1000e { E1000eReset, e1000e_mask, e1000e_reset, e1000e_reset_name }
 import serial { StrView }
 import syscall.runtime.net { net_driver_quiesced, pml4_of }
 import net.ring { ring_seat_driver_is, ring_driver_gone }
@@ -629,8 +629,7 @@ const DRV_DEVICE_MAX: i32 = 16      # one per IRQ object (waitset IRQ_OBJECT_MAX
 pub struct DrvDevice
     object_id: u64          # the CAP_TYPE_IRQ object: the device
     reset: NicReset         # the device's kind, and the kernel VA its reset writes
-    msix_table_va: u64      # kernel VA of MSI-X entry 0, 0 for none
-    msix_entries: u32
+    irq: NicIrq             # how its vector is raised: the MSI-X entries, or its MSI (#4895)
     in_use: bool
     # Every quiesce so far confirmed its reset and left no run on
     # dma_quarantine: the device may go to a new owner (D9, #4875: netd's
@@ -650,13 +649,13 @@ fn drv_device_slot(object_id: u64) -> i32
 
 # The kernel records how to quiesce the device behind IRQ object
 # `object_id`. False if it is already recorded or the table is full.
-pub fn drv_device_bind(object_id: u64, reset: NicReset, msix_table_va: u64, msix_entries: u32) -> bool
+pub fn drv_device_bind(object_id: u64, reset: NicReset, irq: NicIrq) -> bool
     if object_id == 0 or drv_device_slot(object_id) >= 0
         return false
     var i: i32 = 0
     while i < DRV_DEVICE_MAX
         if not drv_devices[i].in_use
-            drv_devices[i] = DrvDevice { object_id: object_id, reset: reset, msix_table_va: msix_table_va, msix_entries: msix_entries, in_use: true, fit: true, _pad: [0, 0] }
+            drv_devices[i] = DrvDevice { object_id: object_id, reset: reset, irq: irq, in_use: true, fit: true, _pad: [0, 0] }
             return true
         i = i + 1
     false
@@ -670,12 +669,14 @@ pub fn drv_device_fit(object_id: u64) -> bool
         return false
     drv_devices[slot].fit
 
-# Unmask the device's MSI-X entries for its next owner (netd's restart):
-# driver_quiesce masked them.
+# Unmask the device's interrupt for its next owner (netd's restart):
+# driver_quiesce masked its MSI-X entries, or turned its MSI off (#4895).
 pub fn drv_device_unmask(object_id: u64)
     let slot: i32 = drv_device_slot(object_id)
     if slot >= 0
-        msix_unmask_entries(drv_devices[slot].msix_table_va, drv_devices[slot].msix_entries)
+        match drv_devices[slot].irq
+            NicIrq.Msix(table_va, entries) => msix_unmask_entries(table_va, entries)
+            NicIrq.Msi(m) => msi_on(m)
 
 # Forget the record (the boot-test doubles only: a probed device lives
 # until reboot).
@@ -704,9 +705,25 @@ fn device_reset(reset: NicReset) -> DeviceReset
                 E1000eReset.Done => DeviceReset.Done
                 _ => DeviceReset.Stuck(e1000e_reset_name(end))
 
+# Quiet the device's own causes, before its interrupt is masked: an
+# e1000e's IMC all ones (E1000E.md "Kernel side", #4895), so its MSI goes
+# off with nothing latched to raise. A virtio device has no such register.
+fn device_quiet(reset: NicReset)
+    match reset
+        NicReset.Virtio(_) => pass
+        NicReset.E1000e(regs) => e1000e_mask(regs)
+
+# Mask the device's interrupt while it has no owner: its MSI-X entries, or
+# (no per-vector masking) its MSI enable off in config space.
+fn irq_quiet(irq: NicIrq)
+    match irq
+        NicIrq.Msix(table_va, entries) => msix_mask_entries(table_va, entries)
+        NicIrq.Msi(m) => msi_off(m)
+
 # Stop device `dev`, whose IRQ owner `pid` (page table `pml4`, 0 for none)
-# is dying or has let go of it: mask its MSI-X entries, reset it and read
-# the reset back (device_reset), then take each of `pid`'s DMA runs of the
+# is dying or has let go of it: quiet its causes (device_quiet), mask its
+# interrupt (irq_quiet), reset it and read the reset back (device_reset),
+# then take each of `pid`'s DMA runs of the
 # device out of its domain and wait for the IOTLB. A run is left for
 # vmm_free_pml4 to free (once) only when both the reset and its
 # invalidation completed; otherwise its leaves get PTE_DEVICE (the free
@@ -717,7 +734,8 @@ fn device_reset(reset: NicReset) -> DeviceReset
 # out). True when the reset completed and no run was quarantined: the
 # device is fit for a new owner (D9, #4875: netd's restart).
 fn quiesce_device(pid: u32, pml4: u64, dev: DrvDevice) -> bool
-    msix_mask_entries(dev.msix_table_va, dev.msix_entries)
+    device_quiet(dev.reset)
+    irq_quiet(dev.irq)
     let reset: DeviceReset = device_reset(dev.reset)
     let reset_ok: bool = match reset
         DeviceReset.Done => true

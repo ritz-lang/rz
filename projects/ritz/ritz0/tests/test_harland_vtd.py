@@ -331,6 +331,27 @@ fn main() -> i32
         return 66
     if not vtd_cap_sl_2m(0x400000000) or vtd_cap_sl_2m(0x800000000) or vtd_cap_sl_2m(0)
         return 67
+    # #4895: the LAPIC mode the DMAR's flags allow, chosen before remapping
+    # comes up. The X99's flags are 0x3 (INTR_REMAP | X2APIC_OPT_OUT):
+    # xAPIC, and 8-bit IRTE destinations to match.
+    if dmar_lapic_mode(true, false, 0x03) != LapicMode.XapicOptOut
+        return 68
+    if dmar_lapic_mode(true, false, 0x01) != LapicMode.X2apic or dmar_lapic_mode(true, false, 0) != LapicMode.X2apic
+        return 69
+    # firmware left the LAPIC in x2APIC mode: leaving it needs the APIC off
+    if dmar_lapic_mode(true, true, 0x03) != LapicMode.X2apicForced or dmar_lapic_mode(true, true, 0x01) != LapicMode.X2apic
+        return 70
+    if dmar_lapic_mode(false, false, 0x03) != LapicMode.Xapic or dmar_lapic_mode(false, false, 0) != LapicMode.Xapic
+        return 71
+    if lapic_mode_x2(LapicMode.XapicOptOut) or lapic_mode_x2(LapicMode.Xapic) or not lapic_mode_x2(LapicMode.X2apic) or not lapic_mode_x2(LapicMode.X2apicForced)
+        return 72
+    # the flags byte read straight from a table, before dmar_parse
+    build(122)
+    if dmar_table_flags(@t[0], 122) != 0x03 or dmar_table_flags(@t[0], 37) != 0
+        return 73
+    t[0] = 0x41
+    if dmar_table_flags(@t[0], 122) != 0
+        return 73
     0
 """
 
@@ -352,7 +373,9 @@ CLAIMS = {1: "two DRHD units", 2: "DMAR flags", 3: "unit register bases", 4: "IN
           57: "second-level index", 58: "second-level entries", 59: "second-level present",
           60: "fault record decode", 61: "fault record not pending / write", 62: "context-cache descriptors",
           63: "IOTLB descriptors + drain", 64: "IOTLB page-selective unmap", 65: "IOTLB unmap without PSI",
-          66: "2 MiB second-level leaf", 67: "CAP.SLLPS 2 MiB"}
+          66: "2 MiB second-level leaf", 67: "CAP.SLLPS 2 MiB",
+          68: "X2APIC_OPT_OUT keeps xAPIC", 69: "no opt-out: x2APIC", 70: "firmware's x2APIC stays",
+          71: "no x2APIC on the CPU", 72: "lapic_mode_x2", 73: "dmar_table_flags"}
 
 
 @pytest.mark.integration

@@ -138,7 +138,9 @@
 # "netd-busy" window and spins the BSP with interrupts off for 3 s, and
 # every one of the wire's 10 timed echoes must be answered. Only an echo
 # path that never touches the BSP (no forwarded syscall, no kick, no
-# BSP-aimed interrupt) can. The e1000e boot runs the same checks.
+# BSP-aimed interrupt) can. The e1000e boot runs the same checks, and so
+# do the e1000e-msi boots (AGAST #4895), their one MSI message re-aimed at
+# netd's AP through its IRTE ("[msix] NIC MSI aimed at cpu 3").
 # The pc run keeps the in-kernel driver and every check it had.
 #
 # Then the ring-3 networking acceptance (AGAST #4752, M2.10; docs/
@@ -171,6 +173,26 @@
 # line: E1000eNic keeps no record of its first frame, and the lease is the
 # proof that its DMA lands in the domain. The virtio boots are unchanged.
 #
+# Then the e1000e on MSI (AGAST #4895, docs/E1000E.md section 1): the X99's
+# I218-V has MSI and no MSI-X, and QEMU has no model of it, so two more
+# boots, "e1000e-msi" and "e1000e-msi-shell", are the e1000e and
+# e1000e-shell boots with the \harland\nic-msi marker on their ESP: the
+# kernel drives QEMU's 82574L through its MSI capability with MSI-X left
+# off ("[msix] e1000e: MSI on, MSI-X off, vector V ... routed to the BSP
+# through IRTE N", and never "[msix] e1000e: MSI-X on"), netd raises the
+# legacy causes on it, and the same checks hold: DHCP, the gateway pings
+# and the TX burst, the interrupt count and netd's parks, netd's deaths
+# and restarts (each quiesce writes IMC, turns MSI off and resets the NIC;
+# each restart turns it on again), and on the shell boot rzsh's ping and
+# UDP tools. They also run the APIC mode the X99 runs: its DMAR sets
+# X2APIC_OPT_OUT (flags 0x3), so the kernel keeps the LAPIC in xAPIC mode
+# and the IRTEs hold 8-bit destinations (drivers/iommu/dmar.ritz
+# dmar_lapic_mode, host-tested). QEMU sets no opt-out (its DMAR flags stay
+# 1 with eim=off), so these machines reach the same mode with a CPU that
+# has no x2APIC and an IOMMU with eim=off: "LAPIC mode: xAPIC", and
+# "Interrupt remapping: VT-d on, ... 8-bit xAPIC destinations", with the
+# NIC's MSI through an IRTE in that format.
+#
 # The NIC uses QEMU's user-mode network (slirp): its built-in DHCP server
 # answers inside QEMU, so this needs no root and no host network.
 #
@@ -185,9 +207,11 @@
 #        BOOT_TIMEOUT=N seconds for the boot (default 120)
 #        KEEP_WORK=DIR  copy the serial logs (msix.log, msix-vtd.log,
 #                       msix-vtd-shell.log, msix-e1000e.log,
-#                       msix-e1000e-shell.log) into DIR
+#                       msix-e1000e-shell.log, msix-e1000e-msi.log,
+#                       msix-e1000e-msi-shell.log) into DIR
 #        BOOTS="..."    the boots to run, in order (default: pc vtd
-#                       vtd-shell e1000e e1000e-shell); a pass needs them all
+#                       vtd-shell e1000e e1000e-shell e1000e-msi
+#                       e1000e-msi-shell); a pass needs them all
 #        OVMF_CODE=F    OVMF firmware to use (default: search the usual paths)
 #
 # Exit: 0 = pass; 1 = the boot or a check failed; 3 = a required tool is
@@ -201,7 +225,7 @@ HARLAND_DIR="$(dirname "$SCRIPT_DIR")"
 PROJECTS_DIR="$(dirname "$HARLAND_DIR")"
 ROOT_DIR="$(dirname "$PROJECTS_DIR")"
 TIMEOUT="${BOOT_TIMEOUT:-120}"
-BOOTS="${BOOTS:-pc vtd vtd-shell e1000e e1000e-shell}"
+BOOTS="${BOOTS:-pc vtd vtd-shell e1000e e1000e-shell e1000e-msi e1000e-msi-shell}"
 
 EXIT_SETUP=3
 setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
@@ -277,6 +301,12 @@ cp -r "$WORK/esp" "$WORK/esp-shell"
 # The NVMe disk is block device 1 and holds a pattern: kfs formats it only
 # with storage-format (AGAST #4883).
 : > "$WORK/esp/harland/storage-format"
+# The e1000e-on-MSI boots (AGAST #4895): each ESP as its e1000e boot's,
+# with the nic-msi marker.
+cp -r "$WORK/esp" "$WORK/esp-msi"
+cp -r "$WORK/esp-shell" "$WORK/esp-msi-shell"
+: > "$WORK/esp-msi/harland/nic-msi"
+: > "$WORK/esp-msi-shell/harland/nic-msi"
 # The NVMe disk (16 MiB, 32768 sectors): sector N holds the pattern
 # test_nvme_boot.sh uses, ("LBA" + N as u32 LE + "!") * 64. Prints the
 # FNV-1a (32-bit) of sectors 32568-32767, the bytes the kernel reads under
@@ -302,14 +332,19 @@ EOF
 # AGAST #4893), on the same netdev. WIRE "QEMU_PORT:WIRE_PORT" puts the NIC
 # on a QEMU hub with slirp and a dgram netdev to 127.0.0.1:WIRE_PORT from
 # QEMU_PORT, net_latency_wire.py's end (the busy-BSP window, AGAST #4877).
+# The e1000e-msi boots (AGAST #4895) run the X99's APIC mode: xAPIC, with
+# 8-bit IRTE destinations.
 qemu_cmd() {
-    local name="$1" esp="$2" initramfs="$3" netdev="$4" nic="${5:-virtio}" wire="${6:-}" machine=(-machine pc) iommu=() platform="" vars=() nic_dev net
+    local name="$1" esp="$2" initramfs="$3" netdev="$4" nic="${5:-virtio}" wire="${6:-}" machine=(-machine pc) iommu=() platform="" vars=() nic_dev net cpu=Haswell-v1
     if [ "$name" != pc ]; then
         # intremap=on wants the split irqchip; eim=on because the kernel
         # runs the LAPIC in x2APIC mode (32-bit IRTE destinations). The
         # IOMMU goes before the PCI devices it translates.
         machine=(-machine q35,kernel-irqchip=split)
         iommu=(-device intel-iommu,intremap=on,eim=on)
+        # ... except on the X99's APIC mode: no x2APIC on the CPU (QEMU's
+        # DMAR has no opt-out to ask for xAPIC) and 8-bit destinations.
+        case "$name" in e1000e-msi*) iommu=(-device intel-iommu,intremap=on,eim=off); cpu=Haswell-v1,-x2apic ;; esac
         platform=",iommu_platform=on"
     fi
     if [ -n "$OVMF_VARS" ]; then
@@ -330,7 +365,7 @@ qemu_cmd() {
             -netdev "dgram,id=wire0,local.type=inet,local.host=127.0.0.1,local.port=${wire%%:*},remote.type=inet,remote.host=127.0.0.1,remote.port=${wire##*:}"
             -netdev hubport,id=hp2,hubid=0,netdev=wire0)
     fi
-    qemu=(qemu-system-x86_64 "${machine[@]}" -cpu Haswell-v1 -smp 4 -m 2G
+    qemu=(qemu-system-x86_64 "${machine[@]}" -cpu "$cpu" -smp 4 -m 2G
         "${iommu[@]}"
         -display none -no-reboot -monitor none
         -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}"
@@ -344,15 +379,16 @@ qemu_cmd() {
         -drive "file=$WORK/nvme.img,format=raw,if=none,id=nvme0")
 }
 
-# boot NAME SERIAL [NIC]: boot the Tier-1 suite on the machine NAME with NIC
-# (qemu_cmd), its serial port written to SERIAL.
+# boot NAME SERIAL [NIC] [ESP]: boot the Tier-1 suite on the machine NAME
+# with NIC (qemu_cmd) and ESP (default: the boot-option ESP), its serial
+# port written to SERIAL.
 #
 # A translating boot also runs the busy-BSP echo window (AGAST #4877): the
 # NIC is on a hub with net_latency_wire.py's dgram end, which waits for the
 # "[net-latency] ready owner=netd-busy" line and pings netd through the
 # window; its JSON verdict goes to $WORK/busy-NAME.json (busy_checks).
 boot() {
-    local name="$1" serial="$2" nic="${3:-virtio}" wire="" wire_pid=""
+    local name="$1" serial="$2" nic="${3:-virtio}" esp="${4:-$WORK/esp}" wire="" wire_pid=""
     : > "$serial"
     if [ "$name" != pc ]; then
         local ports
@@ -367,7 +403,7 @@ print(*(x.getsockname()[1] for x in s))')
             --interval-ms 100 --ready-timeout "$TIMEOUT" > "$WORK/busy-$name.json" 2>&1 &
         wire_pid=$!
     fi
-    qemu_cmd "$name" "$WORK/esp" "$WORK/initramfs.qcow2" "" "$nic" "$wire"
+    qemu_cmd "$name" "$esp" "$WORK/initramfs.qcow2" "" "$nic" "$wire"
     timeout "$TIMEOUT" "${qemu[@]}" -serial "file:$serial" >/dev/null 2>&1 &
     local pid=$!
     timed_out=1
@@ -396,7 +432,7 @@ BUSY_COUNT=10
 
 # busy_checks NAME SERIAL: netd on its own AP (AGAST #4877, docs/SMP_USER.md
 # section 5): the kernel spawned it on a CPU other than the BSP and aimed
-# the NIC's MSI-X there, netd polls there, and every echo the wire sent in
+# the NIC's MSI-X (or, e1000e-msi, its MSI) there, netd polls there, and every echo the wire sent in
 # the busy-BSP window (the BSP spinning with interrupts off) was answered.
 # Sets rc=1 on any failure.
 busy_checks() {
@@ -409,11 +445,14 @@ busy_checks() {
         return
     fi
     echo "PASS: the kernel pinned netd to cpu $cpu, an AP"
-    if grep -aqF "[msix] NIC entries 0-2 aimed at cpu $cpu " "$SERIAL"; then
-        echo "PASS: the NIC's MSI-X entries are aimed at netd's cpu $cpu"
+    # The e1000e on MSI (AGAST #4895) has one message, aimed through its IRTE.
+    local what="entries 0-2" are="MSI-X entries are" irq="MSI-X"
+    case "$name" in e1000e-msi*) what="MSI" are="MSI is" irq="MSI" ;; esac
+    if grep -aqF "[msix] NIC $what aimed at cpu $cpu " "$SERIAL"; then
+        echo "PASS: the NIC's $are aimed at netd's cpu $cpu"
     else
-        grep -a "\[msix\] NIC entries" "$SERIAL" | head -2
-        echo "FAIL: the NIC's MSI-X was not aimed at netd's cpu $cpu"
+        grep -a "\[msix\] NIC " "$SERIAL" | head -2
+        echo "FAIL: the NIC's $irq was not aimed at netd's cpu $cpu"
         rc=1
     fi
     if grep -aqF "[netd] polling on cpu $cpu: parks after " "$SERIAL"; then
@@ -729,6 +768,41 @@ e1000e_checks() {
     fi
 }
 
+# msi_checks SERIAL: the e1000e-msi boots' own lines (AGAST #4895): the
+# 82574L on its one MSI message at the BSP through an IRTE, MSI-X never on,
+# and the X99's APIC mode: the LAPIC in xAPIC mode, remapping on with 8-bit
+# destinations. Sets rc=1 on any failure.
+msi_checks() {
+    local SERIAL="$1"
+    if grep -aqE "\[msix\] e1000e: MSI on, MSI-X off, vector [0-9]+ for rx, tx and link \(one message, 64-bit, no per-vector masking\), routed to the BSP through IRTE [0-9]+" "$SERIAL"; then
+        echo "PASS: the e1000e is on MSI (one 64-bit message, no per-vector masking: the I218-V's shape), MSI-X off, routed to the BSP through an IRTE"
+    else
+        grep -a "\[msix\] e1000e" "$SERIAL" | head -3
+        echo "FAIL: the e1000e did not come up on MSI at the BSP through an IRTE"
+        rc=1
+    fi
+    if grep -aqF "[msix] e1000e: MSI-X on" "$SERIAL"; then
+        echo "FAIL: the e1000e's MSI-X came on under nic-msi"
+        rc=1
+    else
+        echo "PASS: the e1000e's MSI-X stayed off"
+    fi
+    if grep -aqE "LAPIC mode: xAPIC" "$SERIAL"; then
+        echo "PASS: the LAPIC is in xAPIC mode, as the X99's DMAR asks"
+    else
+        grep -a "LAPIC mode" "$SERIAL" | head -3
+        echo "FAIL: the LAPIC is not in xAPIC mode"
+        rc=1
+    fi
+    if grep -aqE "Interrupt remapping: VT-d on, .*8-bit xAPIC destinations" "$SERIAL"; then
+        echo "PASS: remapping is on with 8-bit xAPIC IRTE destinations, the LAPIC's mode"
+    else
+        grep -a "Interrupt remapping" "$SERIAL" | head -3
+        echo "FAIL: remapping is not on in the xAPIC destination format"
+        rc=1
+    fi
+}
+
 # nic_of NAME: the NIC kind boot NAME attaches (qemu_cmd's NIC argument).
 nic_of() {
     case "$1" in e1000e*) echo e1000e ;; *) echo virtio-net ;; esac
@@ -800,15 +874,19 @@ check() {
     else
         echo "PASS: TX burst sent $b_sent/$b_total frames, $b_replies distinct replies"
     fi
-    if grep -aq "\[msix\] $nic: MSI-X on" "$SERIAL"; then
-        echo "PASS: $nic is in MSI-X mode"
-    else
-        echo "FAIL: $nic did not come up in MSI-X mode"
-        rc=1
-    fi
+    case "$name" in
+        e1000e-msi*) msi_checks "$SERIAL" ;;
+        *)
+            if grep -aq "\[msix\] $nic: MSI-X on" "$SERIAL"; then
+                echo "PASS: $nic is in MSI-X mode"
+            else
+                echo "FAIL: $nic did not come up in MSI-X mode"
+                rc=1
+            fi ;;
+    esac
     count=$(grep -aoE "\[msix\] $nic interrupts: [0-9]+" "$SERIAL" | tail -1 | grep -oE "[0-9]+$")
     if [ -n "$count" ] && [ "$count" -gt 0 ]; then
-        echo "PASS: $nic delivered $count MSI-X interrupts"
+        echo "PASS: $nic delivered $count interrupts on its vector"
     else
         echo "FAIL: $nic MSI-X interrupt counter is ${count:-missing}, want > 0"
         rc=1
@@ -1000,14 +1078,14 @@ check() {
 # udp-send and udp-recv against /bin/netd (shell_session.py --net, which
 # prints each check). Sets rc=1 on any failure.
 net_shell_boot() {
-    local name="$1" nic="${2:-virtio}" log src
+    local name="$1" nic="${2:-virtio}" esp="${3:-$WORK/esp-shell}" log src
     log="$WORK/msix-$name.log"
     echo "===== msix boot ($name): ring-3 networking ====="
     # The hostfwd's port is shell_session.py's to claim: it puts the port in
     # place of @PORT@ and holds it until the session ends. A port probed
     # here and released before QEMU bound it could go to another session's
     # bind(0) in between (AGAST #5013). The guest binds the same number.
-    qemu_cmd "$name" "$WORK/esp-shell" "$WORK/initramfs-shell.qcow2" ",hostfwd=udp:127.0.0.1:@PORT@-:@PORT@" "$nic"
+    qemu_cmd "$name" "$esp" "$WORK/initramfs-shell.qcow2" ",hostfwd=udp:127.0.0.1:@PORT@-:@PORT@" "$nic"
     python3 "$SCRIPT_DIR/shell_session.py" --net auto "$log" "$TIMEOUT" -- "${qemu[@]}"
     src=$?
     [ "$src" -eq "$EXIT_SETUP" ] && setup_error "QEMU could not be started ($name)"
@@ -1033,6 +1111,9 @@ net_shell_boot() {
             rc=1
         fi
     fi
+    # The e1000e-msi-shell boot's NIC is on MSI in the X99's APIC mode
+    # (AGAST #4895).
+    case "$name" in e1000e-msi*) msi_checks "$log" ;; esac
     # This boot's own netd: the vtd boot's pid is not this one's.
     ring1_pid=$(grep -aoE "\[net-ring1\] /bin/netd pid [0-9]+ parked" "$log" | head -1 | sed -nE 's/.*pid ([0-9]+) parked.*/\1/p')
     seat_checks "$log"
@@ -1046,6 +1127,8 @@ for b in $BOOTS; do
         vtd-shell) net_shell_boot vtd-shell ;;
         e1000e) boot e1000e "$WORK/msix-e1000e.log" e1000e; check e1000e "$WORK/msix-e1000e.log" ;;
         e1000e-shell) net_shell_boot e1000e-shell e1000e ;;
+        e1000e-msi) boot e1000e-msi "$WORK/msix-e1000e-msi.log" e1000e "$WORK/esp-msi"; check e1000e-msi "$WORK/msix-e1000e-msi.log" ;;
+        e1000e-msi-shell) net_shell_boot e1000e-msi-shell e1000e "$WORK/esp-msi-shell" ;;
         *) echo "FAIL: BOOTS names no boot \"$b\""; rc=1 ;;
     esac
 done

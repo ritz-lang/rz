@@ -33,7 +33,7 @@
 # N - 1 (RDT == RDH and TDT == TDH both mean empty), so 31 are the device's
 # at once in each direction.
 
-import driver_abi.boot { DriverBoot }
+import driver_abi.boot { DriverBoot, DRIVER_IRQ_MSIX, DRIVER_IRQ_MSI }
 import driver_abi.link { NetInfo, NETDEV_TYPE_E1000E, ETH_HEADER_LEN }
 import nic.nic { Nic, IrqOn, RxFrame, TxFrame, DmaRun }
 import ritzlib.span
@@ -362,6 +362,14 @@ pub fn ivar_value(m: E1000eMsix) -> u32
     let other: u32 = IVAR_VALID | ((m.other as u32) & 0x7)
     rx | (tx << 8) | (other << 16) | IVAR_TX_EVERY_WB
 
+# How the 82574L signals (AGAST #4895): MSI-X, its causes routed through
+# IVAR to the entries the kernel aimed at netd's vector, or its one MSI
+# message (QEMU's part under the nic-msi boot option, the I218-V's path in
+# CI), where it raises the legacy causes as the PCH does.
+pub enum E1000eIrq
+    Msix(E1000eMsix)
+    Msi
+
 # ============================================================================
 # The part
 # ============================================================================
@@ -369,20 +377,25 @@ pub fn ivar_value(m: E1000eMsix) -> u32
 pub const E1000E_DEV_82574L: u16 = 0x10D3
 pub const E1000E_DEV_I218_V2: u16 = 0x15A1
 
-# Which e1000e this is. The 82574L carries its MSI-X routing; the PCH LPT
-# has one MSI message, which the kernel programs, and nothing to route.
+# Which e1000e this is. The 82574L carries how it signals; the PCH LPT has
+# one MSI message, which the kernel programs, and nothing to route.
 pub enum E1000ePart
-    I82574(E1000eMsix)
+    I82574(E1000eIrq)
     PchLpt
 
-# The part for PCI device `device_id`, its MSI-X entries from the boot
-# record; None for a device this driver does not know. Only the two parts
-# harland has seen are named: QEMU's 82574L and the X99's I218-V (rev 05).
-pub fn e1000e_part(device_id: u16, b: DriverBoot) -> Option<E1000ePart>
-    if device_id == E1000E_DEV_82574L
-        return Some(E1000ePart.I82574(e1000e_msix(b)))
-    if device_id == E1000E_DEV_I218_V2
+# The part the boot record names: its PCI device ID, and for the 82574L the
+# interrupt mode and MSI-X entries. None for a device or a mode this driver
+# does not know. Only the two parts harland has seen are named: QEMU's
+# 82574L and the X99's I218-V (rev 05).
+pub fn e1000e_part(b: DriverBoot) -> Option<E1000ePart>
+    if b.pci_device == E1000E_DEV_I218_V2
         return Some(E1000ePart.PchLpt)
+    if b.pci_device != E1000E_DEV_82574L
+        return None
+    if b.irq_mode == DRIVER_IRQ_MSIX
+        return Some(E1000ePart.I82574(E1000eIrq.Msix(e1000e_msix(b))))
+    if b.irq_mode == DRIVER_IRQ_MSI
+        return Some(E1000ePart.I82574(E1000eIrq.Msi))
     None
 
 # ============================================================================
@@ -472,9 +485,10 @@ impl<R: Regs> E1000eNic<R>
     # Bring `part` up over the register window `regs`: on the PCH the PHY
     # made reachable first, then the reset, the MAC from RAL0/RAH0, the PCH
     # errata bits, both rings over `dma` with every RX slot it can hold
-    # posted, the 82574L's MSI-X routing, then the link (SLU and an
-    # autonegotiation restart). The interrupt stays masked until the first
-    # irq_arm, and the first tx_kick writes RDT. Returns the link record.
+    # posted, the 82574L's IVAR routing when it is on MSI-X, then the link
+    # (SLU and an autonegotiation restart). The interrupt stays masked until
+    # the first irq_arm, and the first tx_kick writes RDT. Returns the link
+    # record.
     pub fn up(self: @&E1000eNic<R>, regs: R, part: E1000ePart, dma: E1000eDma) -> Result<NetInfo, UpError>
         self.regs = regs
         self.part = part
@@ -491,7 +505,10 @@ impl<R: Regs> E1000eNic<R>
         self.layout(dma)
         self.regs.wr(REG_ITR, 0)
         match part
-            E1000ePart.I82574(m) => self.regs.wr(REG_IVAR, ivar_value(m))
+            E1000ePart.I82574(irq) =>
+                match irq
+                    E1000eIrq.Msix(m) => self.regs.wr(REG_IVAR, ivar_value(m))
+                    E1000eIrq.Msi => pass
             E1000ePart.PchLpt => pass
         self.program_rx(dma.rx_ring)
         self.program_tx(dma.tx_ring)
@@ -502,6 +519,16 @@ impl<R: Regs> E1000eNic<R>
         match self.part
             E1000ePart.PchLpt => true
             E1000ePart.I82574(_) => false
+
+    # The part raises the legacy causes (RXT0, TXDW, LSC) on one MSI
+    # message: the PCH always, the 82574L when it is on MSI.
+    pub fn legacy_causes(self: @E1000eNic<R>) -> bool
+        match self.part
+            E1000ePart.PchLpt => true
+            E1000ePart.I82574(irq) =>
+                match irq
+                    E1000eIrq.Msi => true
+                    E1000eIrq.Msix(_) => false
 
     # Both parts (Linux e1000_reset_hw_82571, e1000_reset_hw_ich8lan): stop
     # bus mastering and wait until no DMA is in flight, mask every cause,
@@ -1022,21 +1049,22 @@ impl<R: Regs> Nic for E1000eNic<R>
     # interrupt for a frame received or sent until irq_arm. A cause that
     # comes meanwhile is still set in ICR.
     fn irq_mask(self: @&E1000eNic<R>)
-        if self.is_pch()
+        if self.legacy_causes()
             self.regs.wr(REG_IMC, IMS_QUEUES_PCH)
         else
             self.regs.wr(REG_IMC, IMS_QUEUES)
 
     # Acknowledge what ICR holds, then enable the part's causes: on the
-    # 82574L RXQ0, TXQ0 and OTHER (with LSC behind it), on the PCH the
-    # legacy RXT0, TXDW and LSC on its one MSI message. With IrqOn.Rx the
-    # transmit cause (TXQ0, TXDW) stays clear. The acknowledged causes are
-    # gone: the caller's next rx_poll finds a frame whose RXQ0 this cleared.
+    # 82574L on MSI-X RXQ0, TXQ0 and OTHER (with LSC behind it), else (the
+    # PCH, the 82574L on MSI: legacy_causes) the legacy RXT0, TXDW and LSC
+    # on one MSI message. With IrqOn.Rx the transmit cause (TXQ0, TXDW)
+    # stays clear. The acknowledged causes are gone: the caller's next
+    # rx_poll finds a frame whose RXQ0 this cleared.
     fn irq_arm(self: @&E1000eNic<R>, on: IrqOn)
         self.ack_icr()
         var causes: u32 = IMS_CAUSES
         var tx: u32 = ICR_TXQ0
-        if self.is_pch()
+        if self.legacy_causes()
             causes = IMS_CAUSES_PCH
             tx = ICR_TXDW
         if on == IrqOn.Rx

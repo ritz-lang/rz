@@ -259,7 +259,7 @@ def test_kernel_main_keeps_the_boot_order():
         # #4712: the boot-test process phase needs SYSCALL set up.
         r"\bboot_process_tests\(",
         # #4735: the probe and pid 1, then the spawn on pid 1's stack
-        r"\bnet_ring1_boot\(kernel_tail\)",
+        r"\bnet_ring1_boot\(kernel_tail, boot_option\(HARLAND_BOOT_FLAG_NIC_MSI\)\)",
         r"\bnet_ring1_spawn\(boot_option\(HARLAND_BOOT_FLAG_NETD_SPIN\)\)",
         r"\bpostinit_diagnostics\(run_net_selftests, run_net_responder\)",
         # #1885: the opt-in ring dump shows the whole boot log before init runs.

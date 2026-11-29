@@ -99,13 +99,13 @@ import syscall.runtime.net { net_link_register, ring_driver_published, net_addr_
 import syscall.runtime.net { ServicePage, NETD_RESTARTS, net_service_page, net_service_boot, net_service_attach_page, net_restart_arm, net_restart_armed, net_service_pid, net_addr_configured_by, net_addr_snapshot, pml4_of }
 import syscall.runtime.driver { drv_device_bind, drv_device_fit, drv_device_unmask }
 import syscall.runtime.process { process_create_init, process_spawn_program, process_spawn_program_held, process_start_on, process_mark_exit }
-import drivers.nic { NicGrant, nic_msix_aim }
+import drivers.nic { NicGrant, NicIrq, nic_msix_aim, nic_msi_aim }
 import arch.x86_64.cpu_map { place_pinned, cpu_map_apic_id }
 import drivers.virtio.net { virtio_net_ring1_probe }
 import drivers.e1000e { e1000e_ring1_probe }
 import drivers.virtio.window { VioWindow, vio_window_find }
 import syscall.stack { kstack_top }
-import driver_abi.boot { netd_poll_us, DriverBoot, DriverWindow, DRV_RING_BASE, DRIVER_BOOT_MAGIC, DRIVER_BOOT_WINDOWS, NIC_KIND_E1000E, driver_boot_at }
+import driver_abi.boot { netd_poll_us, DriverBoot, DriverWindow, DRV_RING_BASE, DRIVER_BOOT_MAGIC, DRIVER_BOOT_WINDOWS, NIC_KIND_E1000E, DRIVER_IRQ_MSIX, DRIVER_IRQ_MSI, driver_boot_at }
 import driver_abi.boot { ServiceBoot, service_boot_at }
 
 # The driver's MSI-X table indexes: config changes (the 82574L's Other), the
@@ -113,7 +113,6 @@ import driver_abi.boot { ServiceBoot, service_boot_at }
 const MSIX_CONFIG: u16 = 0
 const MSIX_RX: u16 = 1
 const MSIX_TX: u16 = 2
-const MSIX_ENTRIES: u32 = 3
 
 # The NIC's IRQ object: above every id a boot test uses, one per requester.
 const NIC_IRQ_OBJECT_BASE: u64 = 1 << 40
@@ -153,18 +152,18 @@ var ring1_spin: bool = false
 # driver, pid 1 exists and `tail` runs on pid 1's own kernel stack: the
 # spawn switches to the driver's page table, which lacks the boot stack.
 # On any other boot `tail` runs on the boot stack, as before.
-pub fn net_ring1_boot(tail: fn())
-    if net_ring1_prepare()
+pub fn net_ring1_boot(tail: fn(), nic_msi: bool)
+    if net_ring1_prepare(nic_msi)
         kstack_call(tail as u64, kstack_top(proc_current_slot()))
     else
         tail()
 
 # Step 1. True when the NIC was handed to the ring-1 driver: pid 1 exists
 # (process_create_init).
-fn net_ring1_prepare() -> bool
+fn net_ring1_prepare(nic_msi: bool) -> bool
     let probed: Option<NicGrant> = match virtio_net_ring1_probe()
         Some(g) => Some(g)
-        None => e1000e_ring1_probe()
+        None => e1000e_ring1_probe(nic_msi)
     match probed
         Some(g) =>
             ring1_grant = g
@@ -213,7 +212,7 @@ fn ring1_device_object(g: NicGrant) -> Option<u64>
         return None
     if not irq_object_bind_domain(obj, g.dom)
         return None
-    if not drv_device_bind(obj, g.reset, g.msix_table_va, MSIX_ENTRIES)
+    if not drv_device_bind(obj, g.reset, g.irq)
         return None
     Some(obj)
 
@@ -261,6 +260,10 @@ fn ring1_grant_to(pid: u64, obj: u64, g: NicGrant, with_seat: bool) -> bool
     boot.nic = g.kind
     boot.cpu = ring1_home as u32
     boot.poll_us = netd_poll_us(ring1_home as u32, ring1_spin)
+    boot.pci_device = g.pci_device
+    boot.irq_mode = match g.irq
+        NicIrq.Msix(_, _) => DRIVER_IRQ_MSIX
+        NicIrq.Msi(_) => DRIVER_IRQ_MSI
     var i: u32 = 0
     while i < g.window_count and i < DRIVER_BOOT_WINDOWS
         let w: VioWindow = match vio_window_find(g.window_ids[i])
@@ -361,30 +364,44 @@ fn ring1_spawn_netd() -> Option<u64>
         sched_yield()
     Some(pid)
 
-# The NIC's MSI-X entries at netd's home `home`, when that is an AP: logged
-# "[msix] NIC entries 0-2 aimed at cpu K (APIC ID A) for netd". An entry no
-# MSI can aim there puts all three back on the BSP, logged: the BSP's IRQ
-# then wakes netd through a cross-CPU kick, slower but whole.
+# The NIC's interrupt at netd's home `home`, when that is an AP: logged
+# "[msix] NIC entries 0-2 aimed at cpu K (APIC ID A) for netd", or "NIC MSI
+# aimed at ..." for an e1000e on its one MSI message (#4895, through its
+# IRTE). One no MSI can aim there goes back on the BSP, logged: the BSP's
+# IRQ then wakes netd through a cross-CPU kick, slower but whole.
 fn ring1_aim(g: NicGrant, home: i32)
     if home == PROC_BSP_CPU
         return
     let apic: u32 = match cpu_map_apic_id(home)
         Some(a) => a
         None => return
-    if nic_msix_aim(g.msix, g.vector, apic)
-        klog("[msix] NIC entries 0-2 aimed at cpu ")
+    let what: StrView = match g.irq
+        NicIrq.Msix(_, _) => "entries 0-2"
+        NicIrq.Msi(_) => "MSI"
+    let aimed: bool = match g.irq
+        NicIrq.Msix(_, _) => nic_msix_aim(g.msix, g.vector, apic)
+        NicIrq.Msi(m) => nic_msi_aim(m, apic)
+    if aimed
+        klog("[msix] NIC ")
+        klog(what)
+        klog(" aimed at cpu ")
         klog_dec(home as i64)
         klog(" (APIC ID ")
         klog_dec(apic as i64)
         klog(") for netd\n")
         return
-    klog("[msix] NIC entries 0-2 could not be aimed at cpu ")
+    klog("[msix] NIC ")
+    klog(what)
+    klog(" could not be aimed at cpu ")
     klog_dec(home as i64)
-    klog(": they stay on the BSP\n")
+    klog(": back on the BSP\n")
     match cpu_map_apic_id(PROC_BSP_CPU)
         Some(bsp) =>
-            if not nic_msix_aim(g.msix, g.vector, bsp)
-                klog("[msix] NIC entries 0-2 not back on the BSP either: netd's interrupt is lost\n")
+            let back: bool = match g.irq
+                NicIrq.Msix(_, _) => nic_msix_aim(g.msix, g.vector, bsp)
+                NicIrq.Msi(m) => nic_msi_aim(m, bsp)
+            if not back
+                klog("[msix] NIC interrupt not back on the BSP either: netd's interrupt is lost\n")
         None => pass
 
 # ============================================================================

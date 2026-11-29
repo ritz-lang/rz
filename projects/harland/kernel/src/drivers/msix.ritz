@@ -382,6 +382,56 @@ pub fn msi_enable(m: Msi, vector: u8) -> Result<Msi, MsiError>
     pci_dev_write_config16(dev, ctrl_off, msi_ctrl_one(ctrl))
     Ok(Msi { dev: dev, cap: m.cap, layout: m.layout, vector: vector, dest: dest, irte: irte })
 
+# Turn the function's MSI off in Message Control, its address and data left
+# as they are (AGAST #4895: driver_quiesce, after the device's own causes
+# are masked: with no per-vector masking this is the only mask MSI has).
+pub fn msi_off(m: Msi)
+    let ctrl_off: u8 = m.cap + MSI_CAP_CONTROL
+    pci_dev_write_config16(m.dev, ctrl_off, msi_ctrl_off(pci_dev_read_config16(m.dev, ctrl_off)))
+
+# ... and back on with its one message, as msi_enable left it (netd's
+# restart: drv_device_unmask).
+pub fn msi_on(m: Msi)
+    let ctrl_off: u8 = m.cap + MSI_CAP_CONTROL
+    pci_dev_write_config16(m.dev, ctrl_off, msi_ctrl_one(pci_dev_read_config16(m.dev, ctrl_off)))
+
+# The APIC ID the function's message reaches, read back from config space
+# as msix_entry_dest reads a table entry: from its IRTE when the address is
+# in the remappable format, else from the address itself.
+pub fn msi_dest(m: Msi) -> u32
+    let addr: u32 = pci_dev_read_config32(m.dev, m.cap + MSI_CAP_ADDR_LO)
+    let data: u32 = pci_dev_read_config16(m.dev, m.cap + m.layout.data) as u32
+    let handle: u32 = ir_msi_handle(addr, data)
+    if handle != MSIX_NO_IRTE
+        return ir_get_dest(handle, pci_dev_sid(m.dev))
+    msi_addr_dest(addr)
+
+# The enabled message `m` re-aimed, on its vector, at APIC ID `want` (AGAST
+# #4877 with #4895: netd's home AP, as nic_msix_aim re-aims MSI-X entries).
+# Only through its IRTE: the address and data name the entry, so only the
+# entry changes, with MSI off meanwhile (no per-vector mask to hold it).
+# The re-aimed Msi, or None, the message where it was, when it names no
+# IRTE, no MSI reaches `want` (irq_route_dest), or the IRTE was not set.
+pub fn msi_retarget(m: Msi, want: u32) -> Option<Msi>
+    if m.irte == MSIX_NO_IRTE or irq_route_dest(want) != want
+        return None
+    msi_off(m)
+    let set: bool = ir_set(m.irte, m.vector, want, false, pci_dev_sid(m.dev)) == 0
+    msi_on(m)
+    if not set
+        return None
+    Some(Msi { dev: m.dev, cap: m.cap, layout: m.layout, vector: m.vector, dest: want, irte: m.irte })
+
+# Clear MSI-X Enable on `dev`, if it has the capability (AGAST #4895: a
+# function on MSI has MSI-X off, as the PCI spec requires of one using
+# MSI). Firmware leaves it off; this makes it so.
+pub fn msix_disable(dev: *PciDevice)
+    let cap: u8 = pci_find_capability(dev, PCI_CAP_MSIX)
+    if cap == 0
+        return
+    let ctrl: u16 = pci_dev_read_config16(dev, cap + MSIX_CAP_CONTROL)
+    pci_dev_write_config16(dev, cap + MSIX_CAP_CONTROL, ctrl & (0xFFFF ^ MSIX_CTRL_ENABLE))
+
 # ============================================================================
 # Interrupt accounting
 # ============================================================================

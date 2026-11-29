@@ -203,7 +203,7 @@ D9_RESTART_ROWS = (
     ("fitness is sticky: a quiesce that did not read status 0 back clears it",
      DRIVER_RT, "driver_quiesce", ("drv_devices[i].fit = drv_devices[i].fit and clean",), ()),
     ("a device is fit only with its reset read back and no run on dma_quarantine",
-     DRIVER_RT, "quiesce_device", ("msix_mask_entries(", "reset_ok and quarantined == 0"), ()),
+     DRIVER_RT, "quiesce_device", ("irq_quiet(dev.irq)", "reset_ok and quarantined == 0"), ()),
     ("the respawn asks the device record", DRIVER_RT, "drv_device_fit", ("drv_devices[slot].fit",), ()),
     ("a respawn unmasks what the quiesce masked", DRIVER_RT, "drv_device_unmask", ("msix_unmask_entries(",), ()),
     ("netd's death no longer disarms the restart: the driver's death is netd's",

@@ -68,10 +68,13 @@ echo "$@" >> "$STUB_LOG"
 # on its unix socket, and NET_GUEST plays rzsh there.
 # The e1000e boots (AGAST #4893) have their own log and banner.
 case " $* " in *" e1000e,netdev="*) FAKE_SHELL_BANNER="$FAKE_SHELL_BANNER_E1000E" ;; esac
+case " $* " in *",eim=off "*) FAKE_SHELL_BANNER="$FAKE_SHELL_BANNER_E1000E_MSI" ;; esac
 case " $* " in *" socket,id=con,"*) exec python3 "$(dirname "$0")/net_guest.py" "$@" ;; esac
 log="$FAKE_SERIAL"
 case " $* " in *" intel-iommu,"*) log="$FAKE_SERIAL_VTD" ;; esac
 case " $* " in *" e1000e,netdev="*) log="$FAKE_SERIAL_E1000E" ;; esac
+# ... and the e1000e-msi boots (AGAST #4895), on the X99's APIC mode.
+case " $* " in *",eim=off "*) log="$FAKE_SERIAL_E1000E_MSI" ;; esac
 prev=""
 for a in "$@"; do
     if [ "$prev" = "-serial" ]; then printf '%b' "$log" > "${a#file:}"; fi
@@ -376,6 +379,17 @@ E1000E_OK = (NVME_TABLE.replace(PCI_PORT_IO, "") + IR_ON + TE_ON + E1000E_PROBE 
              + SUITE_PASSED)
 SHELL_E1000E_OK = (RING1_PARKED + E1000E_UP + SEAT_OK).replace(r"\n", "\r\n")
 
+# The e1000e-msi boots (AGAST #4895): the e1000e boots with nic-msi, on the
+# X99's APIC mode. The 82574L's one MSI message in place of its MSI-X
+# entries, the LAPIC in xAPIC mode (IR_ON is already 8-bit destinations).
+E1000E_MSI_ON = (r"[msix] e1000e: MSI on, MSI-X off, vector 66 for rx, tx and link (one message, 64-bit, "
+                 r"no per-vector masking), routed to the BSP through IRTE 194\n")
+LAPIC_XAPIC = r"      LAPIC mode: xAPIC\n"
+# On MSI (#4895) the one message follows netd to its AP, through its IRTE.
+NETD_MSI_AIMED = r"[msix] NIC MSI aimed at cpu 3 (APIC ID 3) for netd\n"
+E1000E_MSI_OK = LAPIC_XAPIC + E1000E_OK.replace(E1000E_ON, E1000E_MSI_ON).replace(NETD_AIMED, NETD_MSI_AIMED)
+SHELL_E1000E_MSI_OK = (LAPIC_XAPIC + IR_ON + E1000E_MSI_ON + RING1_PARKED + E1000E_UP + SEAT_OK).replace(r"\n", "\r\n")
+
 
 # --------------------------------------------------------------------------
 # Wiring: main.yml
@@ -481,8 +495,10 @@ def _run(tree, serial: str = "", *, qemu=True, qemu_img=True, full_path=True,
         "FAKE_SERIAL": serial,
         "FAKE_SERIAL_VTD": VTD_OK,
         "FAKE_SERIAL_E1000E": E1000E_OK,
+        "FAKE_SERIAL_E1000E_MSI": E1000E_MSI_OK,
         "FAKE_SHELL_BANNER": SHELL_OK,
         "FAKE_SHELL_BANNER_E1000E": SHELL_E1000E_OK,
+        "FAKE_SHELL_BANNER_E1000E_MSI": SHELL_E1000E_MSI_OK,
         # shell_session.py's pacing is for a real guest's UART and netd
         "SHELL_TYPE_DELAY": "0",
         "SHELL_NET_SETTLE": "0",
@@ -533,7 +549,7 @@ def test_all_checks_pass_and_the_serial_log_is_kept(tree):
     keep.mkdir()
     r = _run(tree, PASSED, env_extra={"KEEP_WORK": str(keep)})
     assert r.returncode == 0, r.stdout + r.stderr
-    assert "PASS: virtio-net delivered 8 MSI-X interrupts" in r.stdout
+    assert "PASS: virtio-net delivered 8 interrupts on its vector" in r.stdout
     assert "interrupts: 8" in (keep / "msix.log").read_text()
     assert "[vtd] translation on" in (keep / "msix-vtd.log").read_text()
     assert "reply from 10.0.2.2" in (keep / "msix-vtd-shell.log").read_text()
@@ -646,7 +662,7 @@ def test_boots_pc_then_q35_with_the_nic_behind_intel_iommu(tree):
     with iommu_platform=on. The first stays pc with no IOMMU."""
     r = _run(tree, PASSED)
     assert r.returncode == 0, r.stdout + r.stderr
-    pc, vtd, _shell, _e1k, _e1k_shell = (tree["tmp"] / "stub.log").read_text().splitlines()
+    pc, vtd, _shell, _e1k, _e1k_shell, _msi, _msi_shell = (tree["tmp"] / "stub.log").read_text().splitlines()
     assert "-machine pc " in pc and "iommu" not in pc
     assert "-machine q35,kernel-irqchip=split " in vtd
     assert "-device intel-iommu,intremap=on,eim=on " in vtd
@@ -663,16 +679,16 @@ def test_boots_pc_then_q35_with_the_nic_behind_intel_iommu(tree):
 
 @pytest.mark.integration
 def test_translating_boots_put_the_nic_on_a_hub_with_the_wire(tree):
-    """AGAST #4877: the vtd and e1000e boots' NIC sits on a QEMU hub with
-    slirp and a dgram netdev, the busy-BSP window's wire, which is told the
-    same two ports and waits for the netd-busy ready line. The pc boot and
-    the shell boots keep the plain user netdev."""
+    """AGAST #4877: the vtd, e1000e and e1000e-msi (#4895) boots' NIC sits
+    on a QEMU hub with slirp and a dgram netdev, the busy-BSP window's wire,
+    which is told the same two ports and waits for the netd-busy ready line.
+    The pc boot and the shell boots keep the plain user netdev."""
     r = _run(tree, PASSED)
     assert r.returncode == 0, r.stdout + r.stderr
-    pc, vtd, shell, e1k, _e1k_shell = (tree["tmp"] / "stub.log").read_text().splitlines()
+    pc, vtd, shell, e1k, e1k_shell, msi, msi_shell = (tree["tmp"] / "stub.log").read_text().splitlines()
     wires = (tree["tmp"] / "wire.log").read_text().splitlines()
-    assert len(wires) == 2
-    for boot, wire in ((vtd, wires[0]), (e1k, wires[1])):
+    assert len(wires) == 3
+    for boot, wire in ((vtd, wires[0]), (e1k, wires[1]), (msi, wires[2])):
         assert "-netdev hubport,id=net0,hubid=0 " in boot
         assert "-netdev user,id=slirp0 -netdev hubport,id=hp1,hubid=0,netdev=slirp0 " in boot
         m = re.search(r"dgram,id=wire0,local.type=inet,local.host=127.0.0.1,local.port=(\d+),"
@@ -680,7 +696,7 @@ def test_translating_boots_put_the_nic_on_a_hub_with_the_wire(tree):
         assert m, boot
         assert f"--listen {m.group(2)} --qemu {m.group(1)} " in wire
         assert "--owner netd-busy " in wire
-    for boot in (pc, shell):
+    for boot in (pc, shell, e1k_shell, msi_shell):
         assert "dgram" not in boot and "-netdev user,id=net0" in boot
 
 
@@ -1130,7 +1146,7 @@ def test_the_boot_images_carry_the_driver():
 def test_vtd_shell_boots_init_interactive_with_a_udp_hostfwd(tree):
     r = _run(tree, PASSED)
     assert r.returncode == 0, r.stdout + r.stderr
-    _pc, vtd, shell, _e1k, _e1k_shell = (tree["tmp"] / "stub.log").read_text().splitlines()
+    _pc, vtd, shell, _e1k, _e1k_shell, _msi, _msi_shell = (tree["tmp"] / "stub.log").read_text().splitlines()
     assert "-device intel-iommu,intremap=on,eim=on " in shell
     assert "initramfs-shell.qcow2" in shell and "initramfs-shell" not in vtd
     assert "esp-shell" in shell
@@ -1232,6 +1248,10 @@ def _e1000e_section(out: str) -> str:
     return out.split("===== msix boot (e1000e) =====")[1].split("===== msix boot (e1000e-shell)")[0]
 
 
+def _msi_section(out: str) -> str:
+    return out.split("===== msix boot (e1000e-msi) =====")[1].split("===== msix boot (e1000e-msi-shell)")[0]
+
+
 @pytest.mark.integration
 def test_e1000e_boots_qemus_82574l_behind_the_iommu(tree):
     """The fourth and fifth boots are vtd's machine with -device e1000e in
@@ -1239,7 +1259,7 @@ def test_e1000e_boots_qemus_82574l_behind_the_iommu(tree):
     e1000e always DMAs through the IOMMU); the fifth is the shell boot."""
     r = _run(tree, PASSED)
     assert r.returncode == 0, r.stdout + r.stderr
-    _pc, vtd, _shell, e1k, e1k_shell = (tree["tmp"] / "stub.log").read_text().splitlines()
+    _pc, vtd, _shell, e1k, e1k_shell, _msi, _msi_shell = (tree["tmp"] / "stub.log").read_text().splitlines()
     for line in (e1k, e1k_shell):
         assert "-machine q35,kernel-irqchip=split " in line
         assert "-device intel-iommu,intremap=on,eim=on " in line
@@ -1261,7 +1281,7 @@ def test_e1000e_boot_passes(tree):
                  "PASS: DHCP got a lease over the e1000e NIC",
                  "PASS: TX burst sent 300/300 frames",
                  "PASS: e1000e is in MSI-X mode",
-                 "PASS: e1000e delivered 9 MSI-X interrupts",
+                 "PASS: e1000e delivered 9 interrupts on its vector",
                  "PASS: the NIC's DMA to unmapped IOVA 0x1000006000 faulted with its source ID",
                  "PASS: netd's e1000e library brought the NIC up",
                  "PASS: netd parked 24 times in DrvIrqWait",
@@ -1269,7 +1289,7 @@ def test_e1000e_boot_passes(tree):
         assert want in e1k, want
     # virtio-net's own lines are not asked of an e1000e
     assert "FAIL" not in e1k and "virtio-net is driven" not in e1k and "ACCESS_PLATFORM" not in e1k.split("-----")[-1]
-    shell = r.stdout.split("===== msix boot (e1000e-shell): ring-3 networking =====")[1]
+    shell = r.stdout.split("===== msix boot (e1000e-shell): ring-3 networking =====")[1].split("===== msix boot (e1000e-msi)")[0]
     assert "PASS: `ping 10.0.2.2`: one echo through netd" in shell
     assert shell.count("from a new process rebinds the port") == 6
     assert "PASS: e1000e-shell: netd's e1000e library drove the NIC" in shell
@@ -1323,3 +1343,93 @@ def test_boots_runs_only_the_boots_it_names(tree):
     assert len(argv) == 1 and "e1000e,netdev=net0" in argv[0]
     r = _run(tree, PASSED, env_extra={"BOOTS": "vtd nope"})
     assert r.returncode == 1 and 'FAIL: BOOTS names no boot "nope"' in r.stdout
+
+
+# --------------------------------------------------------------------------
+# The e1000e on MSI (AGAST #4895, docs/E1000E.md section 1)
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.integration
+def test_e1000e_msi_boots_ask_for_msi_on_the_x99s_apic_mode(tree):
+    """The sixth and seventh boots are the e1000e boots with the nic-msi
+    marker on their own ESP, a CPU with no x2APIC and an IOMMU with
+    eim=off: the X99's xAPIC mode, which QEMU's DMAR can't ask for."""
+    r = _run(tree, PASSED)
+    assert r.returncode == 0, r.stdout + r.stderr
+    _pc, _vtd, _shell, e1k, e1k_shell, msi, msi_shell = (tree["tmp"] / "stub.log").read_text().splitlines()
+    for line in (msi, msi_shell):
+        assert "-cpu Haswell-v1,-x2apic " in line
+        assert "-device intel-iommu,intremap=on,eim=off " in line
+        assert "-device e1000e,netdev=net0,romfile= " in line
+    assert "fat:rw:" in msi and "/esp-msi " in msi + " " and "/esp-msi-shell " in msi_shell + " "
+    assert "initramfs-shell.qcow2" in msi_shell and "hostfwd=udp:127.0.0.1:" in msi_shell
+    # the other boots keep their machine
+    for line in (e1k, e1k_shell):
+        assert "-cpu Haswell-v1 " in line and "eim=on" in line and "esp-msi" not in line
+
+
+@pytest.mark.integration
+def test_the_msi_esps_carry_the_nic_msi_marker():
+    src = (REPO / MSIX_SCRIPT).read_text()
+    assert ': > "$WORK/esp-msi/harland/nic-msi"' in src
+    assert ': > "$WORK/esp-msi-shell/harland/nic-msi"' in src
+    # only theirs: the other boots' ESPs never ask for MSI
+    assert '"$WORK/esp/harland/nic-msi"' not in src and '"$WORK/esp-shell/harland/nic-msi"' not in src
+
+
+@pytest.mark.integration
+def test_e1000e_msi_boot_passes(tree):
+    r = _run(tree, PASSED)
+    assert r.returncode == 0, r.stdout + r.stderr
+    msi = _msi_section(r.stdout)
+    for want in ("PASS: the e1000e is on MSI (one 64-bit message, no per-vector masking: the I218-V's shape), "
+                 "MSI-X off, routed to the BSP through an IRTE",
+                 "PASS: the e1000e's MSI-X stayed off",
+                 "PASS: the LAPIC is in xAPIC mode, as the X99's DMAR asks",
+                 "PASS: remapping is on with 8-bit xAPIC IRTE destinations, the LAPIC's mode",
+                 "PASS: e1000e delivered 9 interrupts on its vector",
+                 "PASS: DHCP got a lease over the e1000e NIC",
+                 "PASS: netd parked 24 times in DrvIrqWait",
+                 # #4877 with #4895: the one MSI message follows netd to its AP.
+                 "PASS: the NIC's MSI is aimed at netd's cpu 3",
+                 "PASS: netd on cpu 3 answered 10/10 echoes while the BSP spun with interrupts off",
+                 "PASS: the restart budget was spent and NetAddr stayed NoDev"):
+        assert want in msi, want
+    assert "FAIL" not in msi and "e1000e is in MSI-X mode" not in msi
+    shell = r.stdout.split("===== msix boot (e1000e-msi-shell): ring-3 networking =====")[1]
+    assert "PASS: `ping 10.0.2.2`: one echo through netd" in shell
+    assert "PASS: the e1000e's MSI-X stayed off" in shell and "FAIL" not in shell
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "old, new, want",
+    [
+        (E1000E_MSI_ON, "", "FAIL: the e1000e did not come up on MSI at the BSP through an IRTE"),
+        (E1000E_MSI_ON, E1000E_MSI_ON.replace(" through IRTE 194", ""),
+         "FAIL: the e1000e did not come up on MSI at the BSP through an IRTE"),
+        (E1000E_MSI_ON, E1000E_MSI_ON + E1000E_ON, "FAIL: the e1000e's MSI-X came on under nic-msi"),
+        (LAPIC_XAPIC, LAPIC_XAPIC.replace("xAPIC", "x2APIC"), "FAIL: the LAPIC is not in xAPIC mode"),
+        (IR_ON, IR_ON.replace("8-bit xAPIC", "32-bit x2APIC"),
+         "FAIL: remapping is not on in the xAPIC destination format"),
+        (e1000e_interrupts(9), "", "FAIL: e1000e MSI-X interrupt counter is missing"),
+        # #4877 with #4895: the MSI-X entries' line is no proof on MSI.
+        (NETD_MSI_AIMED, NETD_AIMED, "FAIL: the NIC's MSI was not aimed at netd's cpu 3"),
+    ],
+    ids=["no-msi", "msi-not-remapped", "msix-on-too", "x2apic", "ir-x2apic-format", "no-interrupts",
+         "msi-not-aimed"],
+)
+def test_e1000e_msi_boot_check_fails(tree, old, new, want):
+    r = _run(tree, PASSED, env_extra={"FAKE_SERIAL_E1000E_MSI": E1000E_MSI_OK.replace(old, new, 1)})
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert want in _msi_section(r.stdout), r.stdout
+
+
+@pytest.mark.integration
+def test_e1000e_msi_shell_without_msi_fails(tree):
+    banner = SHELL_E1000E_MSI_OK.replace(E1000E_MSI_ON.replace(r"\n", "\r\n"), "")
+    r = _run(tree, PASSED, env_extra={"FAKE_SHELL_BANNER_E1000E_MSI": banner})
+    assert r.returncode == 1, r.stdout + r.stderr
+    shell = r.stdout.split("===== msix boot (e1000e-msi-shell): ring-3 networking =====")[1]
+    assert "FAIL: the e1000e did not come up on MSI at the BSP through an IRTE" in shell

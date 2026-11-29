@@ -6,12 +6,13 @@
 # driver a library in it (D9). The kernel hands it one NIC a boot: a
 # virtio-net (drivers/virtio/net.ritz virtio_net_ring1_probe), else an
 # e1000e (drivers/e1000e.ritz e1000e_ring1_probe). Each probe isolates the
-# device, aims MSI-X table entries 0-2 at one vector on the BSP and records
-# its register windows as CAP_TYPE_MMIO objects; what it hands net/ring1.ritz
-# is a NicGrant. This file is the part the kinds share: the grant, how the
-# kernel stops the device without netd (NicReset, syscall/runtime/driver.ritz
-# quiesce_device), the private DMA domain before bus master, the MSI-X
-# routing, and the ring-1 rule (nic_ring1_allowed).
+# device, aims MSI-X table entries 0-2 (or an e1000e's one MSI message,
+# #4895) at one vector on the BSP and records its register windows as
+# CAP_TYPE_MMIO objects; what it hands net/ring1.ritz is a NicGrant. This
+# file is the part the kinds share: the grant, how the kernel stops the
+# device without netd (NicReset and NicIrq, syscall/runtime/driver.ritz
+# quiesce_device), the private DMA domain before bus master, the MSI-X and
+# MSI routing, and the ring-1 rule (nic_ring1_allowed).
 
 import klog { klog, klog_dec, klog_hex, klog_hex_width }
 import io { cpu_pause }
@@ -19,8 +20,8 @@ import arch.x86_64.tsc { deadline_after_us, deadline_passed }
 import serial { StrView }
 import ritzlib.option
 import ritzlib.span
-import drivers.pci { PciDevice, DmaRequesters, pci_enable_bus_master, pci_dev_sid, pci_dma_requesters }
-import drivers.msix { MsixInfo, msix_probe, msix_enable, msix_vector_alloc, msix_set_entry_to, msix_entry_dest }
+import drivers.pci { PciDevice, DmaRequesters, pci_enable_bus_master, pci_dev_sid, pci_dma_requesters, pci_disable_intx }
+import drivers.msix { MsixInfo, Msi, msix_probe, msix_enable, msix_disable, msix_vector_alloc, msix_set_entry_to, msix_entry_dest, msi_probe, msi_enable, msi_dest, msi_off, msi_retarget, MSIX_NO_IRTE }
 import drivers.iommu.ir { dma_private_domain, dma_requester_isolated, dma_isolation_live, dma_fault_next }
 
 extern fn lapic_id() -> u32
@@ -42,15 +43,22 @@ pub enum NicReset
     Virtio(u64)                      # the kernel VA of the virtio device_status byte
     E1000e(u64)                      # the kernel VA of BAR0 (CTRL, STATUS, IMC)
 
+# How the grant's vector is raised, and so how the kernel masks it while
+# netd is gone (driver_quiesce) and unmasks it for the next netd.
+pub enum NicIrq
+    Msix(u64, u32)                   # the kernel's VA of MSI-X entry 0, and the entries on the vector
+    Msi(Msi)                         # the function's one MSI message (#4895): no per-vector mask, Message Control's enable
+
 # What net/ring1.ritz hands netd, besides the frame and link objects.
 pub struct NicGrant
     kind: u16                        # driver_abi.boot NIC_KIND_*: DriverBoot.nic
-    vector: u8                       # the IDT vector of entries 0-2
+    pci_device: u16                  # the NIC's PCI device ID: DriverBoot.pci_device
+    vector: u8                       # the IDT vector the NIC raises
     sid: u32                         # the NIC's requester
     dom: u32                         # its private DMA domain
     reset: NicReset
-    msix: *MsixInfo                  # the probe's table, for nic_msix_aim
-    msix_table_va: u64               # the kernel's VA of MSI-X entry 0
+    irq: NicIrq
+    msix: *MsixInfo                  # the probe's table, for nic_msix_aim (MSI-X only)
     window_count: u32
     window_ids: [8]u64               # CAP_TYPE_MMIO objects (drivers/virtio/window.ritz)
     window_types: [8]u8              # their DriverWindow.cfg_type
@@ -169,6 +177,76 @@ pub fn nic_msix_aim(info: *MsixInfo, vector: u8, apic: u32) -> bool
             return false
         e = e + 1
     true
+
+# The e1000e's one MSI message (#4895) re-aimed at APIC ID `apic`, as
+# nic_msix_aim re-aims entries 0-2: through its IRTE, the destination read
+# back from it. False when it could not be (no IRTE, no MSI reaches that
+# CPU): the caller puts it back on the BSP.
+pub fn nic_msi_aim(m: Msi, apic: u32) -> bool
+    match msi_retarget(m, apic)
+        Some(on) => msi_dest(on) == apic
+        None => false
+
+# The function's one MSI message on a fresh vector aimed at this CPU, the
+# BSP (AGAST #4895, E1000E.md section 1: the I218-V has no MSI-X, and
+# QEMU's 82574L takes this path under nic-msi). MSI-X and INTx are off
+# first, so the message is the function's only interrupt, and stays so
+# while quiesce turns MSI off. The destination is read back from config
+# space, through the IRTE when remapping is on, as nic_msix_bsp reads back
+# its entries. The Msi, or None (no capability, no vector, or the message
+# routed anywhere else, left off).
+pub fn nic_msi_bsp(dev: *PciDevice, name: StrView, causes: StrView) -> Option<Msi>
+    let probed: Msi = match msi_probe(dev)
+        Some(m) => m
+        None =>
+            klog("[msix] ")
+            klog(name)
+            klog(": no MSI capability\n")
+            return None
+    let vector: u8 = msix_vector_alloc()
+    if vector == 0
+        klog("[msix] ")
+        klog(name)
+        klog(": no vector for MSI\n")
+        return None
+    msix_disable(dev)
+    pci_disable_intx(dev)
+    let bsp: u32 = lapic_id()
+    let m: Msi = match msi_enable(probed, vector)
+        Ok(on) => on
+        Err(_) =>
+            klog("[msix] ")
+            klog(name)
+            klog(": MSI did not come on\n")
+            return None
+    let dest: u32 = msi_dest(m)
+    if m.dest != bsp or dest != bsp
+        msi_off(m)
+        klog("[msix] ")
+        klog(name)
+        klog(": the MSI is not routed to the BSP (APIC ID ")
+        klog_dec(bsp as i64)
+        klog(", read back ")
+        klog_dec(dest as i64)
+        klog(")\n")
+        return None
+    klog("[msix] ")
+    klog(name)
+    klog(": MSI on, MSI-X off, vector ")
+    klog_dec(vector as i64)
+    klog(" for ")
+    klog(causes)
+    klog(" (one message")
+    if m.layout.is64
+        klog(", 64-bit")
+    if m.layout.mask == 0
+        klog(", no per-vector masking")
+    klog("), routed to the BSP")
+    if m.irte != MSIX_NO_IRTE
+        klog(" through IRTE ")
+        klog_dec(m.irte as i64)
+    klog("\n")
+    Some(m)
 
 # The fault probe (AGAST #4724), before the kick: whatever a unit recorded
 # before is not this probe's.
