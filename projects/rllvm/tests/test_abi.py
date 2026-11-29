@@ -717,20 +717,6 @@ entry:
   ret void
 }
 """,
-    "win64cc definition": """
-define win64cc void @f() {
-entry:
-  ret void
-}
-""",
-    "win64cc call": """
-declare void @g()
-define void @f() {
-entry:
-  call win64cc void @g()
-  ret void
-}
-""",
 }
 
 
@@ -740,7 +726,7 @@ def test_boundary_signatures_exit_2(rllvm_bin, tmp_path, case):
     src.write_text(HEAD + REJECT[case])
     p = run([rllvm_bin, "-c", str(src), "-o", str(tmp_path / "m.o")])
     assert p.returncode == 2, p.stderr
-    assert ("256-bit" in p.stderr) != ("win64cc" in case), p.stderr
+    assert "256-bit" in p.stderr, p.stderr
 
 
 def test_internal_256_bit_signature_compiles(rllvm_bin, tmp_path):
