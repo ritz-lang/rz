@@ -67,6 +67,8 @@ LOCAL_MODULES = {
     "cpu_calibrate",
     "example_tests",
     "job_sizing",  # tools/job_sizing.py, the cgroup memory job cap (AGAST #5076)
+    "toolchain_tarball",  # tools/, the published toolchain artifact (AGAST #5071)
+    "toolchain_gate",  # tools/, the gate's consumer of it (AGAST #5071)
     "known_failures",  # tools/known_failures.py, the known-failures schema (AGAST #1834)
     "exec_tmpdir",
     "likely_tests",
