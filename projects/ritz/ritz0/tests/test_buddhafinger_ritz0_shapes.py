@@ -216,13 +216,13 @@ REFUSALS = {
 }
 
 
+# One test per compiler for both tables: the ritz0 suite has a test-count
+# cap (tools/test_budget.toml), so the refusal rides with the runs.
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", COMPILERS)
-def test_buddhafinger_shapes_run(ritz1_bin, tmp_path, compiler):
-    table_rows.assert_ritzlib_rows(compiler, RUNS, ritz1_bin, tmp_path)
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize("compiler", COMPILERS)
-def test_as_ptr_on_a_builtin_span_is_no_method(compiler, tmp_path):
-    assert_refusals(compiler, tmp_path, REFUSALS)
+def test_buddhafinger_shapes(ritz1_bin, tmp_path, compiler):
+    runs, refusals = tmp_path / "runs", tmp_path / "refusals"
+    runs.mkdir()
+    refusals.mkdir()
+    table_rows.assert_ritzlib_rows(compiler, RUNS, ritz1_bin, runs)
+    assert_refusals(compiler, refusals, REFUSALS)
