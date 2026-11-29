@@ -37,6 +37,11 @@
 #   Quickfix      :vimgrep /pat/[gj] [glob ...]  :grep pat [glob ...]
 #                 :cn [N]  :cp [N]  :cN [N]  :cc [N]  :cfirst [N]  :crewind [N]
 #                 :clast [N]  :copen  :cclose
+#   Mappings      :map :nmap :vmap :xmap :omap :imap :cmap :map!, their
+#                 noremap forms and :unmap ones; :let mapleader (core/mappings.ritz)
+#   Indent        autoindent on Enter o O; >> << >{motion}, Visual > <;
+#                 :set ai sw= et ts= (core/options.ritz)
+#   Brackets      % (a motion, an operator's target, and {count}%)
 #
 # Buffers (AGAST #4912). Each file has one Buffer, kept in the list with its
 # name, its own undo history and a number (Vim's: 1 up, never used again).
@@ -130,19 +135,24 @@ import ritzlib.strview { StrView }
 import ritzlib.string
 import ritzlib.termsession { Key }
 
+import core.brackets { bracket_from, find_match }
 import core.buffer { Buffer, Change, Pos, Term, buffer_new, buffer_from_bytes, pos, pos_before, term_text }
 import core.commands { Address, Base, Command, Range, parse_command }
 import core.files { FileStore, LoadError, PathList, SaveError }
 import core.picker { Picker, PickerKind, picker_new }
 import core.quickfix { GrepArgs, MSG_QF_BAD_ARGS, MSG_QF_EMPTY, MSG_QF_NO_MORE, QfError, Quickfix, glob_word, parse_grep, parse_vimgrep, quickfix_new, word_count }
 import core.history { release_all }
+import core.indent { MAX_INDENT, indent_len, indent_text, indent_width, text_width }
+import core.mappings { Keymaps, MapMode, MapModes, Next, Typeahead, MSG_NO_MAPPING, MSG_RECURSIVE, keymaps_new, map_modes, parse_keys, parse_map_arg, typeahead_new }
 import core.layout { Dir, Layout, Rect, Split, Tiling, layout_new, rect }
 import core.modes { Mode }
 import core.normal { Action, Keymap, Motion, NormalCommand, NormalKeys, Operator, Shape, Step, WindowCommand, normal_keys_new }
+import core.options { Options, options_new }
 import core.registers { REGISTER_ORDER, Register, Registers, is_writable, register_of, registers_new }
 import core.substitute { MSG_INVALID_RANGE, MSG_MARK_NOT_SET, MSG_NO_PREVIOUS_RE, SubSpec, Substitution, expand_tilde, parse_substitute, substitution_new, substitution_over }
 import core.screen { LineSource, Selection, Size, Status, gutter_width }
 import core.utf8 { utf8_encode, utf8_next, utf8_prev }
+import syntax.blocks { opens_block }
 
 pub const MSG_NOT_SAVED: StrView = "E37: No write since last change (add ! to override)"
 pub const MSG_NO_NAME: StrView = "E32: No file name"
@@ -269,6 +279,10 @@ pub struct Editor
     watched: Vec<Watched>   # before_key's notes, for after_key
     picker: Picker          # Picker mode's; empty otherwise
     qf: Quickfix            # the last workspace search's matches
+    maps: Keymaps           # the key mappings (core/mappings.ritz)
+    typeahead: Typeahead    # keys typed and not yet applied: a mapping's start waits there
+    opts: Options           # the :set options (core/options.ritz)
+    ai_line: Option<i64>    # Insert mode: the line whose indent autoindent made, nothing typed on it since
 
 impl Drop for Editor
     fn drop(self: @&Editor)
@@ -287,7 +301,7 @@ fn editor_with(path: String, buf: Buffer) -> Editor
     bufs.push(listed(1, buf, path))
     var wins: Vec<Window> = vec_new<Window>()
     wins.push(Window { id: 0, number: 1, alt: None, cursor: pos(0, 0), want: 0, top: 0, jumps: jumps_new() })
-    Editor { bufs: bufs, at: 0, wins: wins, cur: 0, layout: layout_new(0), size: DEFAULT_SIZE, next_number: 2, next_id: 1, mode: Mode.Normal, cursor: pos(0, 0), want: 0, top: 0, regs: registers_new(), pattern: vec_new<u8>(), forward: true, cmdline: string_new(), search_op: None, search_count: 0, search_reg: None, inserted: vec_new<u8>(), ctrl_r: false, subst: substitution_new(), sub_from: pos(0, 0), sub_quiet: false, asking: Extent { from: pos(0, 0), to: pos(0, 0) }, keys: normal_keys_new(), anchor: pos(0, 0), message: string_new(), quit: false, ask: LangAsk.Nothing, watched: vec_new<Watched>(), picker: picker_new(), qf: quickfix_new() }
+    Editor { bufs: bufs, at: 0, wins: wins, cur: 0, layout: layout_new(0), size: DEFAULT_SIZE, next_number: 2, next_id: 1, mode: Mode.Normal, cursor: pos(0, 0), want: 0, top: 0, regs: registers_new(), pattern: vec_new<u8>(), forward: true, cmdline: string_new(), search_op: None, search_count: 0, search_reg: None, inserted: vec_new<u8>(), ctrl_r: false, subst: substitution_new(), sub_from: pos(0, 0), sub_quiet: false, asking: Extent { from: pos(0, 0), to: pos(0, 0) }, keys: normal_keys_new(), anchor: pos(0, 0), message: string_new(), quit: false, ask: LangAsk.Nothing, watched: vec_new<Watched>(), picker: picker_new(), qf: quickfix_new(), maps: keymaps_new(), typeahead: typeahead_new(), opts: options_new(), ai_line: None }
 
 # ============================================================================
 # Characters and columns
@@ -669,6 +683,7 @@ impl Editor
             Motion.SearchPrev => self.search_target(c, not self.forward, n)
             Motion.StarWord => self.word_search(true, n)
             Motion.HashWord => self.word_search(false, n)
+            Motion.MatchPair => self.percent_target(count)
 
     # Line l (clamped), at its first non-blank, reached linewise.
     fn line_target(self: @Editor, l: i64) -> Target
@@ -725,6 +740,7 @@ impl Editor
         self.cursor = at
         self.mode = Mode.Insert
         self.inserted.clear()
+        self.ai_line = None
 
     pub fn insert_key(self: @&Editor, key: Key)
         if self.ctrl_r
@@ -735,6 +751,7 @@ impl Editor
             return
         match key
             Key.Escape =>
+                self.drop_auto_indent()
                 self.buf_mut().end_group()
                 self.regs.note('.', span_from_vec<u8>(@self.inserted))
                 self.mode = Mode.Normal
@@ -749,10 +766,9 @@ impl Editor
                 else if self.cursor.line > 0
                     self.cursor = self.buf_mut().join_lines(self.cursor.line - 1)
                 self.untype()
-            Key.Enter =>
-                self.cursor = self.buf_mut().split_line(self.cursor)
-                self.inserted.push('\n')
-            Key.Tab => self.type_text(span_from_strview("\t"))
+                self.ai_line = None
+            Key.Enter => self.new_line()
+            Key.Tab => self.insert_tab()
             Key.Ctrl(c) =>
                 if c == 'r'
                     self.ctrl_r = true
@@ -765,6 +781,7 @@ impl Editor
     fn type_text(self: @&Editor, text: [u8])
         self.cursor = self.buf_mut().insert(self.cursor, text)
         self.inserted.push_span(text)
+        self.ai_line = None
 
     # Backspace: the last code point typed this session off the note.
     fn untype(self: @&Editor)
@@ -857,6 +874,12 @@ impl Editor
         if pos_before(b, a)
             a = t.at
             b = self.cursor
+        if not op.stores()
+            # > and <: the lines it spans, an exclusive one ending at a
+            # later line's start not taking that line.
+            let excl = t.reach == Reach.Exclusive and b.col == 0 and b.line > a.line
+            self.shift_lines(a.line, if excl then b.line - 1 else b.line, op == Operator.ShiftRight, 1)
+            return
         if t.reach == Reach.Linewise
             self.on_lines(op, a.line, b.line, reg)
             return
@@ -886,6 +909,7 @@ impl Editor
                 self.buf_mut().begin_group()
                 self.take(a, b, true, reg, reg_one)
                 self.enter_insert(a)
+            Operator.ShiftRight | Operator.ShiftLeft => self.shift_lines(a.line, b.line, op == Operator.ShiftRight, 1)
 
     # The text from a to b into register `reg`, yanked, or deleted out of
     # the buffer when `cut`. An empty range leaves the registers as they were.
@@ -915,6 +939,7 @@ impl Editor
                 self.regs.delete(reg, span_from_vec<u8>(@text), true, false)
                 self.buf_mut().delete(pos(a, 0), pos(b, self.buf().line_len(b)))
                 self.enter_insert(pos(a, 0))
+            Operator.ShiftRight | Operator.ShiftLeft => self.shift_lines(a, b, op == Operator.ShiftRight, 1)
 
     # p (after) and P (before): put register `reg` `times` over by the
     # cursor, its lines by the cursor's line. One undo step.
@@ -2145,8 +2170,35 @@ impl Editor
 # Keys
 # ============================================================================
 
-# Apply one typed key. `files` loads and saves for `:e` and `:w`.
+# One typed key, through the key mappings: applied once no mapping can
+# still start with it (and the keys before it), else left waiting for the
+# keys after it or handle_timeout. `files` loads and saves for `:e` and `:w`.
 pub fn handle_key<F: FileStore>(ed: @&Editor, files: @&F, key: Key)
+    ed.typeahead.push(key)
+    resolve_keys<F>(ed, files, false)
+
+# The keys waiting for the rest of a mapping waited MAP_TIMEOUT_MS: they
+# are applied as what they map to now, or as typed.
+pub fn handle_timeout<F: FileStore>(ed: @&Editor, files: @&F)
+    resolve_keys<F>(ed, files, true)
+
+# Apply the typeahead's keys, mappings resolved, until it waits or is empty.
+fn resolve_keys<F: FileStore>(ed: @&Editor, files: @&F, timed_out: bool)
+    loop
+        if ed.quit
+            ed.typeahead.clear()
+            return
+        let mode: Option<MapMode> = ed.map_mode()
+        match ed.typeahead.next(@ed.maps, mode, timed_out)
+            Next.Key(k) => apply_key<F>(ed, files, k)
+            Next.Wait => return
+            Next.Idle => return
+            Next.Recursive =>
+                ed.say(MSG_RECURSIVE)
+                return
+
+# Apply one key, mappings resolved.
+fn apply_key<F: FileStore>(ed: @&Editor, files: @&F, key: Key)
     ed.message.clear()
     ed.before_key()
     match ed.mode
@@ -2183,12 +2235,8 @@ fn run_normal<F: FileStore>(ed: @&Editor, files: @&F, cmd: NormalCommand)
         Action.Operate(op, m) => ed.operate(op, m, cmd.count, reg)
         Action.Insert => ed.start_insert(ed.cursor)
         Action.Append => ed.start_insert(pos(l, utf8_next(ed.buf().line(l), ed.cursor.col)))
-        Action.OpenBelow =>
-            ed.start_insert(ed.cursor)
-            ed.cursor = ed.buf_mut().split_line(pos(l, ed.buf().line_len(l)))
-        Action.OpenAbove =>
-            ed.start_insert(pos(l, 0))
-            ed.buf_mut().split_line(pos(l, 0))
+        Action.OpenBelow => ed.open_line(true)
+        Action.OpenAbove => ed.open_line(false)
         Action.PutAfter => ed.put_key(true, times, reg)
         Action.PutBefore => ed.put_key(false, times, reg)
         Action.Undo =>
@@ -2221,7 +2269,11 @@ fn run_normal<F: FileStore>(ed: @&Editor, files: @&F, cmd: NormalCommand)
         Action.Select(shape) => ed.select(shape)
         Action.Reselect => ed.reselect()
         Action.SwapEnds => ed.swap_ends()
-        Action.OperateSelection(op) => ed.operate_selection(op, reg)
+        Action.OperateSelection(op) =>
+            if op.stores()
+                ed.operate_selection(op, reg)
+            else
+                ed.shift_selection(op == Operator.ShiftRight, times)
         Action.Leave => ed.leave_visual()
         Action.Window(wc) => ed.window_command(wc, cmd.count)
 
@@ -2320,6 +2372,10 @@ fn run_command<F: FileStore>(ed: @&Editor, files: @&F, text: StrView)
             Command.QuickfixClose => pass
             Command.Substitute(range, arg) => ed.substitute(range, arg)
             Command.Registers(names) => ed.list_registers(names)
+            Command.Map(modes, noremap, arg) => ed.map_keys(modes, noremap, arg)
+            Command.Unmap(modes, arg) => ed.unmap_keys(modes, arg)
+            Command.Set(arg) => ed.set_options(arg)
+            Command.Let(arg) => ed.let_variable(arg)
         None =>
             var msg = string_from("E492: Not an editor command: ")
             msg.push_str(text)
@@ -2640,3 +2696,405 @@ fn jump_back<F: FileStore>(ed: @&Editor, files: @&F) -> bool
             return false
     ed.place(j.at)
     true
+
+# ============================================================================
+# Code editing: mappings, autoindent, shifting, brackets (AGAST #4975)
+# ============================================================================
+#
+# Mappings (core/mappings.ritz). handle_key puts each typed key in the
+# typeahead and applies what comes out of it, a mapping's keys as if
+# typed; keys that may start a longer mapping wait there until more come
+# or the loop's MAP_TIMEOUT_MS passes (handle_timeout). The keys Vim reads
+# unmapped (the key after g, Ctrl-W and `"`, and after Ctrl-R) take no
+# mapping. `:map` and its family define, list and remove them; `<leader>`
+# is `:let mapleader`'s key when each is defined.
+#
+# The config file (start_config): each line a command as typed after `:`,
+# blank lines and `"` comments skipped; the errors it gives are listed
+# together on the message line, the file's name and each line's number
+# first, as Vim's are. Then the default leader bindings, `<leader>f` for
+# `:Files` and `<leader>b` for `:Buffers`, for each of those keys it left
+# unmapped (after it, as Vim's plugins are, so they take its leader).
+#
+# Autoindent ('autoindent', core/options.ritz). Enter and o copy the
+# line's indent to the new line, one level ('shiftwidth') more in a Ritz
+# file after a line that opens a block (syntax/blocks.ritz: of Enter's
+# line, only the text staying above the cursor counts); O copies the
+# line's. Enter drops the blanks after the cursor, which would come after
+# the new indent. An indent nothing was typed after goes when Escape or
+# Enter leaves its line (Enter's next line takes it), as Vim's does. With
+# 'expandtab' Tab types spaces: to the next 'shiftwidth' in the indent, to
+# the next 'tabstop' after text.
+#
+# Shifting. `>` and `<` with a motion (`>>` the count's lines) and Visual
+# `>` `<` (the count is how many levels) move each non-empty line's indent
+# a 'shiftwidth' per level, written as 'expandtab' says; one undo step,
+# the cursor on the first line's first non-blank, more than two lines
+# said ("3 lines >ed 1 time").
+#
+# `%` (core/brackets.ritz): from the first bracket at or after the cursor
+# on its line to its match, inclusive; in a Ritz file brackets in strings
+# and comments don't count. `{count}%` goes to the line count percent
+# through the file. paint draws the match of a bracket under the cursor.
+
+# The default leader bindings, and what each maps to.
+const DEFAULT_MAP_KEYS: [2]StrView = ["<leader>f", "<leader>b"]
+const DEFAULT_MAP_TO: [2]StrView = [":Files<CR>", ":Buffers<CR>"]
+
+pub const MSG_INVALID_ARGUMENT: StrView = "E474: Invalid argument: "
+
+# True when `message` is an error: Vim's start with E and its number.
+fn is_error(message: StrView) -> bool
+    message.len() >= 2 and message.get(0) == 'E' and message.get(1) >= '0' and message.get(1) <= '9'
+
+# The keys a `:let` string writes: '...' as it is, "..." with its
+# backslash escapes (`\<Name>` a key in notation); None when it is no
+# quoted string.
+fn let_string_keys(text: StrView, leader: Key) -> Option<Vec<Key>>
+    if text.len() < 2
+        return None
+    let q = text.get(0)
+    if (q != '"' and q != '\'') or text.get(text.len() - 1) != q
+        return None
+    let body = text.slice(1, text.len() - 1)
+    if q == '\''
+        return Some(parse_keys_literal(body))
+    var out: Vec<Key> = vec_new<Key>()
+    var i: i64 = 0
+    while i < body.len()
+        let c = body.get(i)
+        if c == '\\' and i + 1 < body.len()
+            if body.get(i + 1) == '<'
+                let rest = body.slice(i + 1, body.len())
+                let close = rest.find_byte('>')
+                if close < rest.len()
+                    let named = parse_keys(rest.slice(0, close + 1), leader)
+                    for k in 0..named.len()
+                        out.push(named.get(k))
+                    i += close + 2
+                    continue
+            out.push(Key.Char(body.get(i + 1) as u32))
+            i += 2
+            continue
+        out.push(Key.Char(c as u32))
+        i += 1
+    Some(out)
+
+# Each byte of `text` a key, no notation read.
+fn parse_keys_literal(text: StrView) -> Vec<Key>
+    var out: Vec<Key> = vec_new<Key>()
+    for i in 0..text.len()
+        out.push(Key.Char(text.get(i) as u32))
+    out
+
+impl Editor
+    # The :set options.
+    pub fn options(self: @Editor) -> @Options
+        @self.opts
+
+    # True while typed keys wait for the rest of a mapping: the event loop
+    # calls handle_timeout once MAP_TIMEOUT_MS passes with no key.
+    pub fn keys_waiting(self: @Editor) -> bool
+        not self.typeahead.is_empty()
+
+    # The mode whose mappings the next key takes; None for a key Vim reads
+    # unmapped (the one after g, Ctrl-W, `"` or Ctrl-R) and in the picker
+    # and the `:s///c` prompt.
+    pub fn map_mode(self: @Editor) -> Option<MapMode>
+        match self.mode
+            Mode.Normal =>
+                if self.keys.g or self.keys.window or self.keys.quote
+                    return None
+                if self.keys.op.is_some() then Some(MapMode.OpPending) else Some(MapMode.Normal)
+            Mode.Visual | Mode.VisualLine =>
+                if self.keys.g or self.keys.quote then None else Some(MapMode.Visual)
+            Mode.Insert => if self.ctrl_r then None else Some(MapMode.Insert)
+            Mode.CommandLine => if self.ctrl_r then None else Some(MapMode.CmdLine)
+            Mode.Picker | Mode.Confirm => None
+
+    # A Ritz file: its blocks and strings come from the lexer.
+    fn lexical(self: @Editor) -> bool
+        self.path().ends_with(".ritz")
+
+    fn say_invalid(self: @&Editor, what: StrView)
+        var msg = string_from(MSG_INVALID_ARGUMENT)
+        msg.push_str(what)
+        self.say(msg.as_view())
+
+    # ------------------------------------------------------------------
+    # :map, :unmap, :set, :let. pub for run_command<F> (see say()).
+    # ------------------------------------------------------------------
+
+    # `:map {lhs} {rhs}` in `modes`; with no rhs, the list of the mappings
+    # starting with {lhs} (all of them with no lhs either).
+    pub fn map_keys(self: @&Editor, modes: MapModes, noremap: bool, arg: StrView)
+        let a = parse_map_arg(arg)
+        let lhs = parse_keys(a.lhs, self.maps.leader)
+        if a.rhs.is_empty()
+            let listed = self.maps.list(modes, span_from_vec<Key>(@lhs))
+            self.say(listed.as_view())
+            return
+        if lhs.len() == 0
+            self.say_invalid(arg)
+            return
+        let rhs = parse_keys(a.rhs, self.maps.leader)
+        self.maps.define(modes, lhs, rhs, noremap)
+
+    # `:unmap {lhs}` in `modes`; E31 when it isn't mapped in them.
+    pub fn unmap_keys(self: @&Editor, modes: MapModes, arg: StrView)
+        let lhs = parse_keys(parse_map_arg(arg).lhs, self.maps.leader)
+        if lhs.len() == 0
+            self.say_invalid(arg)
+            return
+        if not self.maps.remove(modes, span_from_vec<Key>(@lhs))
+            self.say(MSG_NO_MAPPING)
+
+    # `:set {arg}`: core/options.ritz's, with what it shows or refuses.
+    pub fn set_options(self: @&Editor, arg: StrView)
+        match self.opts.set(arg)
+            Ok(shown) =>
+                if not shown.is_empty()
+                    self.say(shown.as_view())
+            Err(f) =>
+                let msg = f.message()
+                self.say(msg.as_view())
+
+    # `:let mapleader = "{key}"` (or g:mapleader): the key `<leader>` is
+    # in the mappings defined after it. Any other `:let` is E474.
+    pub fn let_variable(self: @&Editor, arg: StrView)
+        let text = arg.trim()
+        var n: i64 = 0
+        while n < text.len() and text.get(n) != '=' and text.get(n) != ' ' and text.get(n) != '\t'
+            n += 1
+        let name = text.slice(0, n)
+        let rest = text.slice(n, text.len()).trim_start()
+        if not (name.eq("mapleader") or name.eq("g:mapleader")) or not rest.starts_with("=")
+            self.say_invalid(arg)
+            return
+        let value = rest.slice(1, rest.len()).trim()
+        match let_string_keys(value, self.maps.leader)
+            Some(keys) =>
+                if keys.len() == 1
+                    self.maps.leader = keys.get(0)
+                    return
+            None => pass
+        self.say_invalid(arg)
+
+    # The default leader bindings, for each of their keys not mapped in
+    # Normal mode yet.
+    pub fn default_maps(self: @&Editor)
+        for i in 0..2
+            let lhs = parse_keys(DEFAULT_MAP_KEYS[i], self.maps.leader)
+            if not self.maps.has(MapMode.Normal, span_from_vec<Key>(@lhs))
+                let rhs = parse_keys(DEFAULT_MAP_TO[i], self.maps.leader)
+                self.maps.define(map_modes("n"), lhs, rhs, true)
+
+    # ------------------------------------------------------------------
+    # Autoindent
+    # ------------------------------------------------------------------
+
+    # The indent a line opened after line l takes, l's text up to `upto`
+    # staying above it: l's, a level more after a Ritz block opener.
+    fn indent_after(self: @Editor, l: i64, upto: i64) -> Vec<u8>
+        let s = self.buf().line(l)
+        var w = indent_width(s, self.opts.tabstop)
+        if self.lexical() and opens_block(s[0..upto])
+            w += self.opts.shift()
+        indent_text(w, @self.opts)
+
+    # Enter in Insert mode: the line split at the cursor, the new one
+    # autoindented.
+    fn new_line(self: @&Editor)
+        var indent: Vec<u8> = vec_new<u8>()
+        if self.opts.autoindent
+            let l = self.cursor.line
+            let s = self.buf().line(l)
+            if self.ai_line.unwrap_or(-1) == l and indent_len(s) == s.len
+                # Its indent untouched: it moves down to the new line.
+                indent.push_span(s)
+                self.cursor = self.buf_mut().delete(pos(l, 0), pos(l, s.len))
+            else
+                indent = self.indent_after(l, self.cursor.col)
+                var e = self.cursor.col
+                while e < s.len and (s[e] == ' ' or s[e] == '\t')
+                    e += 1
+                if e > self.cursor.col
+                    self.buf_mut().delete(self.cursor, pos(l, e))
+        self.cursor = self.buf_mut().split_line(self.cursor)
+        self.inserted.push('\n')
+        self.ai_line = None
+        if indent.len() > 0
+            self.cursor = self.buf_mut().insert(self.cursor, span_from_vec<u8>(@indent))
+            self.ai_line = Some(self.cursor.line)
+
+    # o (`below`) and O: a line opened below or above the cursor's, in
+    # Insert mode on it, autoindented.
+    fn open_line(self: @&Editor, below: bool)
+        let l = self.cursor.line
+        var indent: Vec<u8> = vec_new<u8>()
+        if self.opts.autoindent
+            if below
+                indent = self.indent_after(l, self.buf().line_len(l))
+            else
+                indent = indent_text(indent_width(self.buf().line(l), self.opts.tabstop), @self.opts)
+        if below
+            self.start_insert(self.cursor)
+            self.cursor = self.buf_mut().split_line(pos(l, self.buf().line_len(l)))
+        else
+            self.start_insert(pos(l, 0))
+            let opened = self.buf_mut().split_line(pos(l, 0))
+        if indent.len() > 0
+            self.cursor = self.buf_mut().insert(self.cursor, span_from_vec<u8>(@indent))
+            self.ai_line = Some(self.cursor.line)
+
+    # Escape: an indent autoindent made with nothing typed after it goes.
+    fn drop_auto_indent(self: @&Editor)
+        let l = self.cursor.line
+        if self.ai_line.unwrap_or(-1) == l
+            let n = self.buf().line_len(l)
+            if n > 0 and indent_len(self.buf().line(l)) == n
+                self.cursor = self.buf_mut().delete(pos(l, 0), pos(l, n))
+        self.ai_line = None
+
+    # Tab in Insert mode: a tab, or with 'expandtab' spaces to the next
+    # 'shiftwidth' in the indent and the next 'tabstop' after text.
+    fn insert_tab(self: @&Editor)
+        if not self.opts.expandtab
+            self.type_text(span_from_strview("\t"))
+            return
+        let s = self.buf().line(self.cursor.line)
+        let w = text_width(s[0..self.cursor.col], self.opts.tabstop)
+        let stop = if self.in_indent(self.cursor) then self.opts.shift() else self.opts.tabstop
+        let n = stop - w % stop
+        var spaces: Vec<u8> = vec_with_cap<u8>(n)
+        for i in 0..n
+            spaces.push(' ')
+        self.type_text(span_from_vec<u8>(@spaces))
+
+    # ------------------------------------------------------------------
+    # Shifting
+    # ------------------------------------------------------------------
+
+    # Lines a..=b a 'shiftwidth' right (or left) `times` over: each
+    # non-empty line's indent rewritten, in one undo step. E1240 when an
+    # indent would pass MAX_INDENT.
+    fn shift_lines(self: @&Editor, a: i64, b: i64, right: bool, times: i64)
+        let ts = self.opts.tabstop
+        let sw = self.opts.shift()
+        if times > MAX_INDENT / sw
+            self.say(MSG_TOO_LONG)
+            return
+        let step = sw * times
+        if right
+            for l in a..=b
+                if indent_width(self.buf().line(l), ts) + step > MAX_INDENT
+                    self.say(MSG_TOO_LONG)
+                    return
+        self.buf_mut().begin_group()
+        for l in a..=b
+            let s = self.buf().line(l)
+            if s.len == 0
+                continue
+            let n = indent_len(s)
+            let w = indent_width(s, ts)
+            let nw = if right then w + step else if w > step then w - step else 0
+            let text = indent_text(nw, @self.opts)
+            let made: [u8] = span_from_vec<u8>(@text)
+            let old: [u8] = s[0..n]
+            if not made.eq(@old)
+                self.buf_mut().replace(pos(l, 0), pos(l, n), span_from_vec<u8>(@text))
+        self.buf_mut().end_group()
+        self.place_line(a)
+        let count = b - a + 1
+        if count > 2
+            var msg = string_new()
+            msg.push_i64(count)
+            msg.push_str(if right then " lines >ed " else " lines <ed ")
+            msg.push_i64(times)
+            msg.push_str(if times == 1 then " time" else " times")
+            self.say(msg.as_view())
+
+    # Visual > and <: the selection's lines, `times` levels; Normal mode after.
+    fn shift_selection(self: @&Editor, right: bool, times: i64)
+        let e = self.extent()
+        self.leave_visual()
+        self.shift_lines(e.from.line, e.to.line, right, times)
+
+    # ------------------------------------------------------------------
+    # Brackets
+    # ------------------------------------------------------------------
+
+    # %: the match of the first bracket at or after the cursor on its line,
+    # reached inclusively; with a count, that percent of the way through
+    # the file, linewise. None when there is no bracket, no match, or a
+    # count over 100.
+    fn percent_target(self: @Editor, count: i64) -> Option<Target>
+        if count > 0
+            if count > 100
+                return None
+            return Some(self.line_target((count * self.shown() + 99) / 100 - 1))
+        let c = self.cursor
+        let col: i64 = match bracket_from(self.buf().line(c.line), c.col)
+            Some(found) => found
+            None => return None
+        match find_match<Editor>(self, pos(c.line, col), self.lexical(), 0, self.last())
+            Some(p) => Some(Target { at: p, reach: Reach.Inclusive })
+            None => None
+
+# The config file at `path` run (empty: none), then the default leader
+# bindings for the keys it left unmapped. A file that isn't there is no
+# error; one that can't be read is E484.
+pub fn start_config<F: FileStore>(ed: @&Editor, files: @&F, path: StrView)
+    if not path.is_empty()
+        source_file<F>(ed, files, path)
+    ed.default_maps()
+
+# Each line of the file at `path` run as a command line; the errors listed
+# on the message line after, else the message as it was before.
+fn source_file<F: FileStore>(ed: @&Editor, files: @&F, path: StrView)
+    let bytes: Vec<u8> = match files.load(path)
+        Ok(found) => found
+        Err(e) =>
+            match e
+                LoadError.NotFound => pass
+                LoadError.Failed(err) =>
+                    var msg = string_from("E484: Can't open file ")
+                    msg.push_str(path)
+                    msg.push_str(": ")
+                    msg.push_str(err.message())
+                    ed.say(msg.as_view())
+            return
+    let kept: String = string_from(ed.message.as_view())
+    var report: String = string_new()
+    let text: StrView = bytes.as_view()
+    var start: i64 = 0
+    var number: i64 = 0
+    while start < text.len() and not ed.quit
+        let rest: StrView = text.slice(start, text.len())
+        let end: i64 = rest.find_byte('\n')
+        var line: StrView = rest.slice(0, end)
+        start += end + 1
+        number += 1
+        if line.ends_with("\r")
+            line = line.slice(0, line.len() - 1)
+        var cmd: StrView = line.trim_start()
+        while cmd.starts_with(":")
+            cmd = cmd.slice(1, cmd.len()).trim_start()
+        if cmd.is_empty() or cmd.starts_with("\"")
+            continue
+        ed.message.clear()
+        run_command<F>(ed, files, cmd)
+        if is_error(ed.message.as_view())
+            if report.is_empty()
+                report.push_str("Error detected while processing ")
+                report.push_str(path)
+                report.push(':')
+            report.push_str("\nline ")
+            var digits: String = string_new()
+            digits.push_i64(number)
+            for k in digits.len()..4
+                report.push(' ')
+            report.push_str(digits.as_view())
+            report.push_str(":\n")
+            report.push_str(ed.message.as_view())
+    ed.say(if report.is_empty() then kept.as_view() else report.as_view())

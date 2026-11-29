@@ -40,8 +40,9 @@
 # not start well-formed UTF-8 shows as `<xx>`, both in the escape style. The
 # C1 controls (U+0080..U+009F) are well-formed UTF-8 but terminals act on
 # them, so their two bytes show as `<c2><xx>`. Tab advances to the next tab
-# stop (every TAB_STOP cells); every other code point is one cell (grapheme
-# width is out of scope, see the proposal's "Buffer representation").
+# stop (every TAB_STOP cells, or the 'tabstop' set_tab_stop gives); every
+# other code point is one cell (grapheme width is out of scope, see the
+# proposal's "Buffer representation").
 #
 # Only the viewport is measured. Lines of CHECKPOINT_STRIDE bytes or more
 # keep byte->cell checkpoints (Checkpoints, below), so scrolling far right
@@ -242,7 +243,7 @@ impl Grid
         var col: i64 = c
         var i: i64 = 0
         while i < text.len and col < end
-            let u = unit_at(text, i, col, false)
+            let u = unit_at(text, i, col, 0)
             for k in 0..u.width
                 if col + k < end
                     self.set(r, col + k, Cell { ch: glyph_char(u, k), style: unit_style(u, style) })
@@ -283,12 +284,13 @@ struct Unit
     width: i64
     glyph: Glyph
 
-# The unit at s[i], drawn at cell column `cell` (for the tab stop). With
-# `tabs` false a Tab is a control byte. i must be below s.len.
-fn unit_at(s: [u8], i: i64, cell: i64, tabs: bool) -> Unit
+# The unit at s[i], drawn at cell column `cell`, a Tab reaching the next
+# multiple of `tab`. With `tab` 0 a Tab is a control byte. i must be below
+# s.len.
+fn unit_at(s: [u8], i: i64, cell: i64, tab: i64) -> Unit
     let b = s[i]
-    if b == '\t' and tabs
-        return Unit { len: 1, width: TAB_STOP - cell % TAB_STOP, glyph: Glyph.Tab }
+    if b == '\t' and tab > 0
+        return Unit { len: 1, width: tab - cell % tab, glyph: Glyph.Tab }
     if b < 0x20 or b == 0x7F
         return Unit { len: 1, width: 2, glyph: Glyph.Control(b) }
     if b < 0x80
@@ -395,6 +397,7 @@ pub struct Checkpoints
     per_line: i64
     stride: i64
     tick: i64
+    tab: i64        # the tab stop the marks' cells were measured with
 
 pub fn checkpoints_new() -> Checkpoints
     checkpoints_with(CHECKPOINT_LINES, CHECKPOINTS_PER_LINE, CHECKPOINT_STRIDE)
@@ -409,7 +412,7 @@ pub fn checkpoints_with(lines: i64, per_line: i64, stride: i64) -> Checkpoints
     var marks: Vec<Mark> = vec_with_cap<Mark>(lines * per)
     for i in 0..lines * per
         marks.push(Mark { byte: 0, cell: 0 })
-    Checkpoints { slots: slots, marks: marks, per_line: per, stride: if stride < 1 then 1 else stride, tick: 0 }
+    Checkpoints { slots: slots, marks: marks, per_line: per, stride: if stride < 1 then 1 else stride, tick: 0, tab: TAB_STOP }
 
 impl Checkpoints
     # How many marks line l of source 0 has (0 when it isn't cached).
@@ -421,6 +424,18 @@ impl Checkpoints
         match self.find(source, l)
             Some(k) => self.slots.get(k).count
             None => 0
+
+    # Tabs every `tab` cells from now on: every mark goes, being measured
+    # with the old stop.
+    pub fn set_tab(self: @&Checkpoints, tab: i64)
+        if tab == self.tab
+            return
+        self.tab = tab
+        for k in 0..self.slots.len()
+            var s = self.slots.get(k)
+            s.line = -1
+            s.count = 0
+            self.slots.set(k, s)
 
     # invalidate_in for source 0.
     pub fn invalidate(self: @&Checkpoints, l: i64, byte: i64)
@@ -517,23 +532,24 @@ struct Scan
     slot: Option<i64>
     byte: i64
     cell: i64
+    tab: i64
 
 fn scan_from(cp: @&Checkpoints, source: i64, l: i64, bytes: [u8], by_cell: bool, at: i64) -> Scan
     if bytes.len < cp.stride
-        return Scan { bytes: bytes, slot: None, byte: 0, cell: 0 }
+        return Scan { bytes: bytes, slot: None, byte: 0, cell: 0, tab: cp.tab }
     let slot = cp.slot_for(source, l)
     var m = Mark { byte: 0, cell: 0 }
     match slot
         Some(k) => m = cp.start(k, by_cell, at)
         None => pass
-    Scan { bytes: bytes, slot: slot, byte: m.byte, cell: m.cell }
+    Scan { bytes: bytes, slot: slot, byte: m.byte, cell: m.cell, tab: cp.tab }
 
 impl Scan
     fn done(self: @Scan) -> bool
         self.byte >= self.bytes.len
 
     fn unit(self: @Scan) -> Unit
-        unit_at(self.bytes, self.byte, self.cell, true)
+        unit_at(self.bytes, self.byte, self.cell, self.tab)
 
     fn advance(self: @&Scan, cp: @&Checkpoints, u: Unit)
         self.byte += u.len
@@ -667,6 +683,10 @@ impl Screen
 
     pub fn cursor_col(self: @Screen) -> i64
         self.cursor_col
+
+    # Tabs every `tab` cells (the editor's 'tabstop'); TAB_STOP until set.
+    pub fn set_tab_stop(self: @&Screen, tab: i64)
+        self.marks.set_tab(if tab > 0 then tab else TAB_STOP)
 
     # Source 0 changed at line l, byte `byte` (see Checkpoints.invalidate).
     pub fn text_changed(self: @&Screen, l: i64, byte: i64)
@@ -935,3 +955,27 @@ fn draw_status(g: @&Grid, w: Rect, status: Status, line: i64, col: i64, current:
     let start = end - pos.len()
     if start > at
         g.put(r, start, end, span_from_strview(pos.as_view()), style)
+
+# A bracket matching the one under the cursor (Vim's MatchParen): its
+# colors kept, the background cyan.
+pub fn style_match(s: Style) -> Style
+    var out = s
+    out.bg = Color.Index(6)
+    out
+
+# The cell of byte `byte` of line l (its `bytes`), in window `at` drawn
+# through `view` over a source of `count` lines, restyled as a matching
+# bracket (AGAST #4975). Nothing when it is off the window.
+pub fn draw_bracket_match(scr: @&Screen, at: Rect, view: @View, count: i64, l: i64, bytes: [u8], byte: i64)
+    let rows: i64 = if at.rows > 1 then at.rows - 1 else 0
+    if l < view.top or l >= view.top + rows
+        return
+    let gutter = gutter_width(count, at.cols)
+    let cell = cell_of(@&scr.marks, view.source, l, bytes, byte)
+    if cell < view.left or cell >= view.left + at.cols - gutter
+        return
+    let r = at.row + l - view.top
+    let c = at.col + gutter + cell - view.left
+    var got = scr.back.get(r, c)
+    got.style = style_match(got.style)
+    scr.back.set(r, c, got)

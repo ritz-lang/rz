@@ -54,6 +54,53 @@ file name); with no name the unnamed register is used as before.
 `:reg[isters]` / `:di[splay] [names]` lists them, and Ctrl-R and a name
 types one in Insert mode or on the command line.
 
+## Mappings and the config file
+
+`:map {lhs} {rhs}` maps keys as Vim's does, in Normal, Visual and
+Operator-pending mode; `:nmap`, `:vmap` / `:xmap`, `:omap`, `:imap` and
+`:cmap` in one mode, `:map!` in Insert mode and on the command line. Each
+has a `noremap` form (`:nnoremap`, `:inoremap`, `:noremap!` ...), whose
+rhs isn't mapped again, and an `unmap` form (`:nunmap`, `:unmap!` ...);
+with no rhs they list the mappings. Keys are written in Vim's notation
+(`<CR>` `<Esc>` `<Tab>` `<BS>` `<Space>` `<lt>` `<Bar>` `<C-x>` `<F5>`
+`<Up>` `<Nop>` ...), and `<leader>` is `:let mapleader = ","`'s key (`\`
+until one is set) when the mapping is defined. Keys that may still become
+a longer mapping wait a second for the rest, then go in as typed. A
+mapping that keeps mapping itself stops at 1000 (E223).
+
+At start `$XDG_CONFIG_HOME/buddhafinger/init`, else
+`~/.config/buddhafinger/init`, runs: a command a line as typed after `:`
+(`set sw=2`, `nnoremap <leader>w :w<CR>`), `"` starting a comment. No file
+is fine; its errors show on the message line with their line numbers.
+Then `<leader>f` opens `:Files` and `<leader>b` `:Buffers`, unless the file
+mapped those keys itself.
+
+## Indenting and brackets
+
+`:set` takes `autoindent` (`ai`, on), `shiftwidth` (`sw`, 4), `expandtab`
+(`et`, on) and `tabstop` (`ts`, 8) in Vim's forms (`:set noai sw=2`,
+`:set et!`, `:set sw?`, `:set sw+=2`, `:set ts&`). The defaults are
+Ritz's, four-space levels and no tabs (the Ritz lexer refuses a tab in an
+indent).
+
+With `autoindent`, Enter, `o` and `O` start the new line with the line's
+indent; in a `.ritz` file Enter and `o` add a level after a line that
+opens a block (one ending in `:`, `=>` or an open bracket, or starting
+with `fn`, `if`, `else`, `while`, `for`, `loop`, `match`, `struct`,
+`enum`, `trait` or `impl`), read through the lexer so strings and comments
+don't count. An indent left with nothing typed after it goes again on
+Escape or Enter. With `expandtab` Tab types spaces. `>>` and `<<` (with a
+count, the lines), `>{motion}` and `<{motion}`, and Visual `>` and `<`
+(the count is the levels) shift lines by `shiftwidth`; `tabstop` is also
+how wide a tab is drawn.
+
+`%` goes from the first bracket at or after the cursor to its match, `()`
+`[]` `{}`, across lines, and is a target for an operator (`d%`); in a
+`.ritz` file brackets in strings and comments are skipped. `{count}%`
+goes that percent of the way through the file. When the cursor is on a
+bracket whose match is in the window, both are drawn on a cyan
+background.
+
 ## Language server
 
 A `.ritz` file starts ritz-lsp as a child process, with `RITZ1` pointing at
@@ -88,7 +135,10 @@ the monorepo's `ritz1_selfhosted`, else the one on `$PATH`.
   with its fuzzy matcher and ranking, `quickfix`, the `:vimgrep` list and
   the way through it, `registers`, where yanks and deletes go and puts come
   from, `substitute`, `:s`'s argument, replacement and the substitution
-  over a range, and `paint`, which composes one frame
+  over a range, `mappings`, the key notation, the `:map` table and the
+  typeahead that resolves typed keys through it, `options`, the `:set`
+  options, `indent`, an indent measured and written, `brackets`, `%`'s
+  bracket matching, and `paint`, which composes one frame
   of every window, and the picker over them, for the terminal). It does no terminal or OS
   I/O, so it is tested without a terminal: files go through the
   `FileStore` seam in `files`, which the platform implements.
@@ -96,7 +146,8 @@ the monorepo's `ritz1_selfhosted`, else the one on `$PATH`.
   state crosses a line in Ritz); `highlight` caches each line's colored runs
   for the screen, and an edit re-lexes only the lines it touched.
   `test_lexer.ritz` fails when ritz1's keyword table and the lexer's drift.
-  `marks` draws diagnostics over those colors.
+  `marks` draws diagnostics over those colors. `blocks` says which Ritz
+  lines open an indented block, for autoindent.
 - `src/lsp/`: the language client, no I/O: `wire` (UTF-16 columns, JSON-RPC
   frames, the outbox that keeps a partly written frame and coalesces
   full-text changes that haven't started) and `client` (initialize and
@@ -104,11 +155,13 @@ the monorepo's `ritz1_selfhosted`, else the one on `$PATH`.
   timeouts, version-matched diagnostics).
 - `src/platform/`: the platform adapters that do that I/O: `linux` (the
   terminal session and event loop: raw mode on the alternate screen, one
-  `poll` on the terminal and a signalfd with the Escape timeout as its
-  deadline, Ctrl-Z/SIGTSTP suspend, SIGCONT resume, SIGWINCH resize,
+  `poll` on the terminal and a signalfd with the Escape timeout and the
+  mapping timeout as its deadlines, the config file run at start,
+  Ctrl-Z/SIGTSTP suspend, SIGCONT resume, SIGWINCH resize,
   SIGTERM/SIGINT/SIGHUP exit, the terminal restored on every way out) and
   `save` (`LinuxFiles`, the Linux `core/files` `FileStore`: temp file, fsync,
-  rename, directory fsync, permissions kept, external-change check),
+  rename, directory fsync, permissions kept, external-change check against
+  what each file's own last load or save saw),
   `walk` (the file picker's list: the working directory's tree breadth
   first, `.git` and `build` skipped, bounded in files and directories),
   `lsp` (ritz-lsp on nonblocking pipes in the same poll, a bounded amount of
@@ -142,9 +195,14 @@ the monorepo's `ritz1_selfhosted`, else the one on `$PATH`.
   stderr included; `test_lsp_editor.ritz` runs the editor with a scripted
   server and with the real ritz-lsp on a pty (the latter skipped, saying
   so, where ritz-lsp isn't built).
+  `test_mappings.ritz` drives the key notation, the mapping table and the
+  typeahead; `test_config.ritz` the `:map` commands in the editor, the
+  config file and the default bindings; `test_code_editing.ritz` the
+  `:set` options, autoindent, shifting, `%` and the match highlight.
   `test_terminal.ritz` runs the editor on a pty: open, edit, save and exit,
-  a bare Escape, Ctrl-Z and SIGTSTP then SIGCONT, SIGTERM/SIGINT/SIGHUP and
-  a resize, comparing the terminal's attributes before and after each.
+  a bare Escape, Ctrl-Z and SIGTSTP then SIGCONT, SIGTERM/SIGINT/SIGHUP,
+  a resize, and a config file's mappings with the mapping timeout,
+  comparing the terminal's attributes before and after each.
   `test_save.ritz` runs the save contract and the Linux-only cases;
   `test_harland_save.ritz` runs the Harland save's every step and failure
   against a scripted kernel.

@@ -1,0 +1,500 @@
+# core/mappings.ritz - key mappings: `:map` and its family (AGAST #4975).
+#
+# A mapping turns keys typed in some modes (its lhs) into other keys (its
+# rhs), as Vim's do. Keymaps holds them; Typeahead holds the keys typed and
+# not yet applied, and next() gives the editor the next key to apply, with
+# every mapping resolved:
+#
+#   - Keys that start a mapping's lhs and could still become a longer one
+#     wait (Next.Wait) for more keys or the timeout (MAP_TIMEOUT_MS, Vim's
+#     'timeoutlen'); after the timeout the longest lhs they complete
+#     applies, else the first key goes through as typed.
+#   - A mapping's rhs goes back into the typeahead in place of its lhs. A
+#     `:noremap` rhs is applied as it is; a `:map` rhs is mapped again,
+#     except its first key when the rhs starts with the lhs (Vi's rule, so
+#     `:map x xy` is not a loop). More than MAX_MAP_DEPTH mappings applied
+#     before a typed key is reached is E223 and drops the typeahead.
+#   - Which mappings apply is the mode the editor is in when each key is
+#     resolved (MapMode): it may change as the keys before it are applied
+#     (`:inoremap jk <Esc>`). None maps nothing, for the keys Vim reads
+#     unmapped (a register's name after `"` or Ctrl-R).
+#
+# Key notation is Vim's: `<CR>` `<Esc>` `<Tab>` `<BS>` `<Space>` `<lt>`
+# `<Bar>` `<Bslash>`, the arrows and `<Home>` `<End>` `<PageUp>`
+# `<PageDown>` `<Insert>` `<Del>` `<F1>`..`<F12>`, `<C-x>` (Ctrl and a
+# letter; `<C-i>` `<C-m>` `<C-h>` `<C-[>` are the keys a terminal sends for
+# them), `<Nop>` (no key) and `<leader>`, which is the leader when the
+# mapping is defined (`:let mapleader`, `\` by default). Names are case
+# blind; anything else in `<...>` is its characters.
+# Core module: no terminal or OS I/O (see src/platform/).
+
+import ritzlib.gvec
+import ritzlib.option { Option }
+import ritzlib.span
+import ritzlib.strview { StrView }
+import ritzlib.string
+import ritzlib.termsession { Key }
+
+import core.history { release_all }
+import core.utf8 { utf8_decode, utf8_encode, utf8_next }
+
+# The most mappings applied before the typeahead reaches a typed key (Vim's
+# 'maxmapdepth').
+pub const MAX_MAP_DEPTH: i64 = 1000
+
+# How long keys that may be the start of a longer mapping wait for the
+# rest (Vim's 'timeoutlen').
+pub const MAP_TIMEOUT_MS: i64 = 1000
+
+pub const MSG_RECURSIVE: StrView = "E223: Recursive mapping"
+pub const MSG_NO_MAPPING: StrView = "E31: No such mapping"
+pub const MSG_NO_MAPPINGS: StrView = "No mapping found"
+
+# The leader `<leader>` stands for until `:let mapleader` sets another.
+pub const DEFAULT_LEADER: u8 = '\\'
+
+# Where a mapping may apply: the mode the editor resolves a key in.
+pub enum MapMode
+    Normal
+    Visual
+    OpPending       # Normal mode with an operator waiting for its motion
+    Insert
+    CmdLine
+
+# The modes a mapping applies in (`:map` is Normal, Visual and
+# Operator-pending; `:map!` Insert and the command line).
+pub struct MapModes
+    normal: bool
+    visual: bool
+    op: bool
+    insert: bool
+    cmdline: bool
+
+# The modes `letters` names: n v o i c, as Vim's mode letters.
+pub fn map_modes(letters: StrView) -> MapModes
+    MapModes { normal: has_letter(letters, 'n'), visual: has_letter(letters, 'v'), op: has_letter(letters, 'o'), insert: has_letter(letters, 'i'), cmdline: has_letter(letters, 'c') }
+
+fn has_letter(letters: StrView, c: u8) -> bool
+    letters.find_byte(c) < letters.len()
+
+impl MapModes
+    pub fn has(self: @MapModes, m: MapMode) -> bool
+        match m
+            MapMode.Normal => self.normal
+            MapMode.Visual => self.visual
+            MapMode.OpPending => self.op
+            MapMode.Insert => self.insert
+            MapMode.CmdLine => self.cmdline
+
+    pub fn is_empty(self: @MapModes) -> bool
+        not (self.normal or self.visual or self.op or self.insert or self.cmdline)
+
+    pub fn overlaps(self: @MapModes, other: MapModes) -> bool
+        (self.normal and other.normal) or (self.visual and other.visual) or (self.op and other.op) or (self.insert and other.insert) or (self.cmdline and other.cmdline)
+
+    # These modes but `other`'s.
+    pub fn without(self: @MapModes, other: MapModes) -> MapModes
+        MapModes { normal: self.normal and not other.normal, visual: self.visual and not other.visual, op: self.op and not other.op, insert: self.insert and not other.insert, cmdline: self.cmdline and not other.cmdline }
+
+    # The modes as `:map`'s listing shows them: blank for Normal, Visual
+    # and Operator-pending, `!` for Insert and the command line, else
+    # their letters.
+    fn label(self: @MapModes) -> String
+        let nvo = self.normal and self.visual and self.op
+        let ic = self.insert and self.cmdline
+        if nvo and not self.insert and not self.cmdline
+            return string_from(" ")
+        if ic and not self.normal and not self.visual and not self.op
+            return string_from("!")
+        var s = string_new()
+        if self.normal
+            s.push('n')
+        if self.visual
+            s.push('v')
+        if self.op
+            s.push('o')
+        if self.insert
+            s.push('i')
+        if self.cmdline
+            s.push('c')
+        s
+
+# ============================================================================
+# Key notation
+# ============================================================================
+
+fn ch(c: u8) -> Key
+    Key.Char(c as u32)
+
+# The key `<name>` names (without its brackets), or None when it names
+# none. `<Nop>` is handled by parse_keys.
+fn named_key(name: StrView, leader: Key) -> Option<Key>
+    let lower = strview_to_lower(name)
+    let n = lower.as_view()
+    if n.eq("cr") or n.eq("enter") or n.eq("return")
+        return Some(Key.Enter)
+    if n.eq("esc")
+        return Some(Key.Escape)
+    if n.eq("tab")
+        return Some(Key.Tab)
+    if n.eq("bs") or n.eq("backspace")
+        return Some(Key.Backspace)
+    if n.eq("space")
+        return Some(ch(' '))
+    if n.eq("lt")
+        return Some(ch('<'))
+    if n.eq("bar")
+        return Some(ch('|'))
+    if n.eq("bslash")
+        return Some(ch('\\'))
+    if n.eq("leader")
+        return Some(leader)
+    if n.eq("up")
+        return Some(Key.Up)
+    if n.eq("down")
+        return Some(Key.Down)
+    if n.eq("left")
+        return Some(Key.Left)
+    if n.eq("right")
+        return Some(Key.Right)
+    if n.eq("home")
+        return Some(Key.Home)
+    if n.eq("end")
+        return Some(Key.End)
+    if n.eq("pageup")
+        return Some(Key.PageUp)
+    if n.eq("pagedown")
+        return Some(Key.PageDown)
+    if n.eq("insert")
+        return Some(Key.Insert)
+    if n.eq("del") or n.eq("delete")
+        return Some(Key.Delete)
+    if n.len() >= 2 and n.len() <= 3 and n.get(0) == 'f'
+        match n.slice(1, n.len()).parse_i64()
+            Some(k) => return if k >= 1 and k <= 12 then Some(Key.F(k as u8)) else None
+            None => return None
+    if n.len() == 3 and n.starts_with("c-")
+        return ctrl_key(n.get(2))
+    None
+
+# `<C-c>`: Ctrl and a letter, or the key a terminal sends for it.
+fn ctrl_key(c: u8) -> Option<Key>
+    match c
+        'i' => Some(Key.Tab)
+        'm' | 'j' => Some(Key.Enter)
+        'h' => Some(Key.Backspace)
+        '[' => Some(Key.Escape)
+        _ => if c >= 'a' and c <= 'z' then Some(Key.Ctrl(c)) else None
+
+# The keys `text` writes in key notation, `<leader>` being `leader`.
+pub fn parse_keys(text: StrView, leader: Key) -> Vec<Key>
+    var out: Vec<Key> = vec_new<Key>()
+    let bytes = span_from_strview(text)
+    var i: i64 = 0
+    while i < bytes.len
+        if bytes[i] == '<'
+            let rest = text.slice(i, text.len())
+            let close = rest.find_byte('>')
+            if close > 1 and close < rest.len()
+                let name = text.slice(i + 1, i + close)
+                let lower = strview_to_lower(name)
+                if lower.as_view().eq("nop")
+                    i += close + 1
+                    continue
+                match named_key(name, leader)
+                    Some(k) =>
+                        out.push(k)
+                        i += close + 1
+                        continue
+                    None => pass
+        out.push(Key.Char(utf8_decode(bytes, i)))
+        i = utf8_next(bytes, i)
+    out
+
+# `keys` in key notation, as `:map` lists them.
+pub fn keys_notation(keys: [Key]) -> String
+    var s = string_new()
+    for i in 0..keys.len
+        push_notation(@&s, keys[i])
+    s
+
+fn push_notation(s: @&String, k: Key)
+    match k
+        Key.Char(c) =>
+            if c == '<' as u32
+                s.push_str("<lt>")
+            else if c == ' ' as u32
+                s.push_str("<Space>")
+            else if c == '|' as u32
+                s.push_str("<Bar>")
+            else
+                let bytes = utf8_encode(c)
+                s.push_span(span_from_vec<u8>(@bytes))
+        Key.Ctrl(c) =>
+            s.push_str("<C-")
+            s.push(if c >= 'a' and c <= 'z' then c - 32 else c)
+            s.push('>')
+        Key.Enter => s.push_str("<CR>")
+        Key.Tab => s.push_str("<Tab>")
+        Key.Backspace => s.push_str("<BS>")
+        Key.Escape => s.push_str("<Esc>")
+        Key.Up => s.push_str("<Up>")
+        Key.Down => s.push_str("<Down>")
+        Key.Left => s.push_str("<Left>")
+        Key.Right => s.push_str("<Right>")
+        Key.Home => s.push_str("<Home>")
+        Key.End => s.push_str("<End>")
+        Key.PageUp => s.push_str("<PageUp>")
+        Key.PageDown => s.push_str("<PageDown>")
+        Key.Insert => s.push_str("<Insert>")
+        Key.Delete => s.push_str("<Del>")
+        Key.F(n) =>
+            s.push_str("<F")
+            s.push_i64(n as i64)
+            s.push('>')
+        Key.Unknown => s.push_str("<Unknown>")
+
+# ============================================================================
+# The mapping table
+# ============================================================================
+
+struct Mapping
+    modes: MapModes
+    lhs: Vec<Key>
+    rhs: Vec<Key>
+    noremap: bool
+
+pub struct Keymaps
+    maps: Vec<Mapping>
+    leader: Key             # what `<leader>` stands for in mappings defined from now on
+
+impl Drop for Keymaps
+    fn drop(self: @&Keymaps)
+        release_all<Mapping>(@&self.maps)
+
+pub fn keymaps_new() -> Keymaps
+    Keymaps { maps: vec_new<Mapping>(), leader: ch(DEFAULT_LEADER) }
+
+# True when `a` and `b` are the same keys.
+fn same_keys(a: [Key], b: [Key]) -> bool
+    if a.len != b.len
+        return false
+    starts_with_keys(a, b)
+
+# True when `a` starts with `prefix`.
+fn starts_with_keys(a: [Key], prefix: [Key]) -> bool
+    if prefix.len > a.len
+        return false
+    for i in 0..prefix.len
+        let k: Key = a[i]
+        if not k.eq(prefix[i])
+            return false
+    true
+
+impl Keymaps
+    # Map `lhs` to `rhs` in `modes`, replacing what `lhs` was mapped to in
+    # them (and only them: `:nmap x` after `:map x` leaves Visual's).
+    pub fn define(self: @&Keymaps, modes: MapModes, lhs: Vec<Key>, rhs: Vec<Key>, noremap: bool)
+        let replaced = self.remove(modes, span_from_vec<Key>(@lhs))
+        self.maps.push(Mapping { modes: modes, lhs: lhs, rhs: rhs, noremap: noremap })
+
+    # Unmap `lhs` in `modes`; false when it was mapped in none of them.
+    pub fn remove(self: @&Keymaps, modes: MapModes, lhs: [Key]) -> bool
+        var found = false
+        var k: i64 = 0
+        while k < self.maps.len()
+            if self.maps[k].modes.overlaps(modes) and same_keys(span_from_vec<Key>(@self.maps[k].lhs), lhs)
+                found = true
+                let left = self.maps[k].modes.without(modes)
+                if left.is_empty()
+                    self.remove_at(k)
+                    continue
+                self.maps[k].modes = left
+            k += 1
+        found
+
+    # Drop mapping k; the last takes its place.
+    fn remove_at(self: @&Keymaps, k: i64)
+        let last = self.maps.pop()
+        if k < self.maps.len()
+            let gone = self.maps.replace(k, last)
+
+    # True when `lhs` is mapped in mode `m`.
+    pub fn has(self: @Keymaps, m: MapMode, lhs: [Key]) -> bool
+        for k in 0..self.maps.len()
+            if self.maps[k].modes.has(m) and same_keys(span_from_vec<Key>(@self.maps[k].lhs), lhs)
+                return true
+        false
+
+    # The mappings in any of `modes` whose lhs starts with `prefix`, one a
+    # line as Vim's `:map` lists them: the modes, the lhs, `*` for a
+    # noremap one, the rhs. MSG_NO_MAPPINGS when there are none.
+    pub fn list(self: @Keymaps, modes: MapModes, prefix: [Key]) -> String
+        var out = string_new()
+        for k in 0..self.maps.len()
+            if not self.maps[k].modes.overlaps(modes) or not starts_with_keys(span_from_vec<Key>(@self.maps[k].lhs), prefix)
+                continue
+            if not out.is_empty()
+                out.push('\n')
+            var row = self.maps[k].modes.label()
+            pad(@&row, 3)
+            let lhs = keys_notation(span_from_vec<Key>(@self.maps[k].lhs))
+            row.push_str(lhs.as_view())
+            pad(@&row, 16)
+            row.push(if self.maps[k].noremap then '*' else ' ')
+            row.push(' ')
+            let rhs = keys_notation(span_from_vec<Key>(@self.maps[k].rhs))
+            row.push_str(rhs.as_view())
+            out.push_str(row.as_view())
+        if out.is_empty()
+            out.push_str(MSG_NO_MAPPINGS)
+        out
+
+# Blanks after `s` up to `width` bytes, and at least one.
+fn pad(s: @&String, width: i64)
+    if s.len() >= width
+        s.push(' ')
+    while s.len() < width
+        s.push(' ')
+
+# ============================================================================
+# The typeahead
+# ============================================================================
+
+# What Typeahead.next gives the editor.
+pub enum Next
+    Key(Key)            # apply this key
+    Wait                # the keys may still become a longer mapping: wait for more, or the timeout
+    Idle                # no keys wait
+    Recursive           # E223: more than MAX_MAP_DEPTH mappings; the typeahead was dropped
+
+struct Pending
+    key: Key
+    remap: bool         # mappings apply to it: typed, or from a `:map` rhs
+    typed: bool         # typed, not from a mapping's rhs
+
+# How an lhs compares with the typeahead's remappable keys.
+enum Fit
+    Whole               # the keys start with all of it
+    Start               # they are all a start of it: more may complete it
+    Not
+
+pub struct Typeahead
+    keys: Vec<Pending>
+    depth: i64          # mappings applied since the last typed key
+
+pub fn typeahead_new() -> Typeahead
+    Typeahead { keys: vec_new<Pending>(), depth: 0 }
+
+impl Typeahead
+    # A key typed.
+    pub fn push(self: @&Typeahead, key: Key)
+        self.keys.push(Pending { key: key, remap: true, typed: true })
+
+    pub fn is_empty(self: @Typeahead) -> bool
+        self.keys.len() == 0
+
+    pub fn clear(self: @&Typeahead)
+        self.keys.clear()
+        self.depth = 0
+
+    # The next key to apply in mode `mode` (None: map nothing), mappings
+    # resolved. With `timed_out` the keys waiting have waited their
+    # MAP_TIMEOUT_MS: no more of a longer mapping is coming.
+    pub fn next(self: @&Typeahead, maps: @Keymaps, mode: Option<MapMode>, timed_out: bool) -> Next
+        loop
+            if self.keys.len() == 0
+                return Next.Idle
+            let m: MapMode = match mode
+                Some(found) => found
+                None => return self.take_first()
+            if not self.keys.get(0).remap
+                return self.take_first()
+            var exact: Option<i64> = None
+            var exact_len: i64 = 0
+            var longer = false
+            for k in 0..maps.maps.len()
+                if not maps.maps[k].modes.has(m)
+                    continue
+                let lhs = span_from_vec<Key>(@maps.maps[k].lhs)
+                match self.fit(lhs)
+                    Fit.Whole =>
+                        if lhs.len > exact_len
+                            exact = Some(k)
+                            exact_len = lhs.len
+                    Fit.Start => longer = true
+                    Fit.Not => pass
+            if longer and not timed_out
+                return Next.Wait
+            let k: i64 = match exact
+                Some(found) => found
+                None => return self.take_first()
+            self.depth += 1
+            if self.depth > MAX_MAP_DEPTH
+                self.clear()
+                return Next.Recursive
+            self.expand(span_from_vec<Key>(@maps.maps[k].lhs), span_from_vec<Key>(@maps.maps[k].rhs), maps.maps[k].noremap)
+
+    # The first key, as it is.
+    fn take_first(self: @&Typeahead) -> Next
+        let first = self.keys.get(0)
+        for i in 1..self.keys.len()
+            self.keys.set(i - 1, self.keys.get(i))
+        let dropped = self.keys.pop()
+        if first.typed
+            self.depth = 0
+        Next.Key(first.key)
+
+    # How `lhs` fits the remappable keys at the front.
+    fn fit(self: @Typeahead, lhs: [Key]) -> Fit
+        var n: i64 = 0
+        while n < self.keys.len() and self.keys.get(n).remap
+            n += 1
+        let k = if lhs.len < n then lhs.len else n
+        for i in 0..k
+            let key: Key = lhs[i]
+            if not key.eq(self.keys.get(i).key)
+                return Fit.Not
+        if lhs.len <= n
+            return Fit.Whole
+        # A start of it only when nothing after could stop it.
+        if n == self.keys.len() then Fit.Start else Fit.Not
+
+    # The front keys, `lhs`, replaced with `rhs`.
+    fn expand(self: @&Typeahead, lhs: [Key], rhs: [Key], noremap: bool)
+        var keys: Vec<Pending> = vec_with_cap<Pending>(rhs.len + self.keys.len())
+        let vi_rule = not noremap and starts_with_keys(rhs, lhs)
+        for i in 0..rhs.len
+            let remap = not noremap and not (vi_rule and i == 0)
+            keys.push(Pending { key: rhs[i], remap: remap, typed: false })
+        for i in lhs.len..self.keys.len()
+            keys.push(self.keys.get(i))
+        self.keys = keys
+
+# ============================================================================
+# `:map`'s argument
+# ============================================================================
+
+# A `:map` argument split: the lhs and rhs as typed, in key notation.
+pub struct MapArg
+    lhs: StrView
+    rhs: StrView        # empty: list, or the lhs alone for `:unmap`
+
+# The special arguments that may come first and change nothing here.
+const SPECIAL_ARGS: [4]StrView = ["<silent>", "<nowait>", "<unique>", "<special>"]
+
+# `:map`'s argument: the special arguments skipped, the lhs up to the
+# first blank, the rhs the rest.
+pub fn parse_map_arg(arg: StrView) -> MapArg
+    var rest = arg.trim_start()
+    var skipped = true
+    while skipped
+        skipped = false
+        for i in 0..4
+            if rest.starts_with(SPECIAL_ARGS[i])
+                rest = rest.slice(SPECIAL_ARGS[i].len(), rest.len()).trim_start()
+                skipped = true
+    var n: i64 = 0
+    while n < rest.len() and rest.get(n) != ' ' and rest.get(n) != '\t'
+        n += 1
+    MapArg { lhs: rest.slice(0, n), rhs: rest.slice(n, rest.len()).trim_start() }

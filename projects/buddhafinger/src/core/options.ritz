@@ -1,0 +1,229 @@
+# core/options.ritz - the editor's `:set` options (AGAST #4975).
+#
+# The indenting options, under Vim's names and abbreviations:
+#
+#   autoindent (ai)     Enter, o and O copy the line's indent      on
+#   shiftwidth (sw)     columns one level of indent is; 0: tabstop  4
+#   expandtab (et)      indent and Tab with spaces, not tabs        on
+#   tabstop (ts)        columns a tab takes, on screen and in indent 8
+#
+# The defaults are Ritz's: four-space levels, no tabs, autoindent on (as
+# Neovim's). `:set` takes Vim's forms, blank-separated: `name` and
+# `noname` (on, off), `invname` and `name!` (toggle), `name?` (show),
+# `name&` (the default), `name=N` / `name:N`, `name+=N` and `name-=N`; a
+# number option alone shows it, and `:set` or `:set all` shows them all.
+# The first bad one stops it with Vim's error; those before it are set.
+# Core module: no terminal or OS I/O (see src/platform/).
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+import ritzlib.string
+
+# The largest 'tabstop' and 'shiftwidth' taken (Vim's 'tabstop' limit).
+pub const MAX_OPTION_NUMBER: i64 = 9999
+
+pub struct Options
+    autoindent: bool
+    shiftwidth: i64
+    expandtab: bool
+    tabstop: i64
+
+pub fn options_new() -> Options
+    Options { autoindent: true, shiftwidth: 4, expandtab: true, tabstop: 8 }
+
+# Why `:set` refused an argument.
+pub enum SetError
+    UnknownOption       # E518
+    NumberRequired      # E521: `=` and no number after it
+    NotPositive         # E487: 'tabstop' 0, or a negative number
+    InvalidArgument     # E474: `=` on an on/off option, `no` on a number one, too big
+
+# A refusal and the argument refused.
+pub struct SetFailure
+    error: SetError
+    arg: StrView
+
+impl SetFailure
+    # Vim's message for it: `E518: Unknown option: foo`.
+    pub fn message(self: @SetFailure) -> String
+        let head: StrView = match self.error
+            SetError.UnknownOption => "E518: Unknown option: "
+            SetError.NumberRequired => "E521: Number required after =: "
+            SetError.NotPositive => "E487: Argument must be positive: "
+            SetError.InvalidArgument => "E474: Invalid argument: "
+        var s = string_from(head)
+        s.push_str(self.arg)
+        s
+
+# Which option a name is.
+enum Which
+    AutoIndent
+    ShiftWidth
+    ExpandTab
+    TabStop
+
+fn which(name: StrView) -> Option<Which>
+    if name.eq("autoindent") or name.eq("ai")
+        return Some(Which.AutoIndent)
+    if name.eq("shiftwidth") or name.eq("sw")
+        return Some(Which.ShiftWidth)
+    if name.eq("expandtab") or name.eq("et")
+        return Some(Which.ExpandTab)
+    if name.eq("tabstop") or name.eq("ts")
+        return Some(Which.TabStop)
+    None
+
+fn full_name(w: Which) -> StrView
+    match w
+        Which.AutoIndent => "autoindent"
+        Which.ShiftWidth => "shiftwidth"
+        Which.ExpandTab => "expandtab"
+        Which.TabStop => "tabstop"
+
+fn is_number(w: Which) -> bool
+    w == Which.ShiftWidth or w == Which.TabStop
+
+fn is_name_byte(c: u8) -> bool
+    c >= 'a' and c <= 'z'
+
+impl Options
+    # Columns one level of indent is: 'shiftwidth', or 'tabstop' when it is 0.
+    pub fn shift(self: @Options) -> i64
+        if self.shiftwidth > 0 then self.shiftwidth else self.tabstop
+
+    # `:set` with `arg`: Ok with what to show (empty for none), or the
+    # first refusal.
+    pub fn set(self: @&Options, arg: StrView) -> Result<String, SetFailure>
+        var shown = string_new()
+        var rest = arg.trim()
+        if rest.is_empty() or rest.eq("all")
+            self.show_all(@&shown)
+            return Ok(shown)
+        while not rest.is_empty()
+            var n: i64 = 0
+            while n < rest.len() and rest.get(n) != ' ' and rest.get(n) != '\t'
+                n += 1
+            match self.set_one(rest.slice(0, n), @&shown)
+                Some(f) => return Err(f)
+                None => pass
+            rest = rest.slice(n, rest.len()).trim_start()
+        Ok(shown)
+
+    # One `:set` argument; None when it was taken.
+    fn set_one(self: @&Options, item: StrView, shown: @&String) -> Option<SetFailure>
+        var n: i64 = 0
+        while n < item.len() and is_name_byte(item.get(n))
+            n += 1
+        let name = item.slice(0, n)
+        let tail = item.slice(n, item.len())
+        match which(name)
+            Some(w) => return self.apply(w, false, false, tail, item, shown)
+            None => pass
+        if name.starts_with("no")
+            match which(name.slice(2, name.len()))
+                Some(w) => return self.apply(w, true, false, tail, item, shown)
+                None => pass
+        if name.starts_with("inv")
+            match which(name.slice(3, name.len()))
+                Some(w) => return self.apply(w, false, true, tail, item, shown)
+                None => pass
+        Some(SetFailure { error: SetError.UnknownOption, arg: item })
+
+    # Option `w` with what follows its name, `tail`; `off` / `toggle` for
+    # a `no` / `inv` prefix.
+    fn apply(self: @&Options, w: Which, off: bool, toggle: bool, tail: StrView, item: StrView, shown: @&String) -> Option<SetFailure>
+        let invalid = Some(SetFailure { error: SetError.InvalidArgument, arg: item })
+        if off or toggle
+            # `noname` / `invname`: an on/off option, with nothing after.
+            if is_number(w) or not tail.is_empty()
+                return invalid
+            if toggle
+                self.flip(w)
+            else
+                self.turn(w, false)
+            return None
+        if tail.eq("?")
+            self.show(w, shown)
+            return None
+        if tail.eq("&")
+            self.reset(w)
+            return None
+        if not is_number(w)
+            if tail.eq("!")
+                self.flip(w)
+            else if tail.is_empty()
+                self.turn(w, true)
+            else
+                return invalid
+            return None
+        if tail.is_empty()
+            self.show(w, shown)
+            return None
+        # =N :N +=N -=N
+        var op: u8 = '='
+        var digits = tail
+        if tail.starts_with("=") or tail.starts_with(":")
+            digits = tail.slice(1, tail.len())
+        else if tail.starts_with("+=") or tail.starts_with("-=")
+            op = tail.get(0)
+            digits = tail.slice(2, tail.len())
+        else
+            return invalid
+        let given: i64 = match digits.parse_i64()
+            Some(v) => v
+            None => return Some(SetFailure { error: SetError.NumberRequired, arg: item })
+        let old = self.number(w)
+        var v = given
+        if op == '+'
+            v = old + given
+        else if op == '-'
+            v = old - given
+        if v < 0 or (v == 0 and w == Which.TabStop)
+            return Some(SetFailure { error: SetError.NotPositive, arg: item })
+        if v > MAX_OPTION_NUMBER
+            return invalid
+        if w == Which.ShiftWidth
+            self.shiftwidth = v
+        else
+            self.tabstop = v
+        None
+
+    fn number(self: @Options, w: Which) -> i64
+        if w == Which.ShiftWidth then self.shiftwidth else self.tabstop
+
+    fn turn(self: @&Options, w: Which, on: bool)
+        if w == Which.AutoIndent
+            self.autoindent = on
+        else if w == Which.ExpandTab
+            self.expandtab = on
+
+    fn flip(self: @&Options, w: Which)
+        self.turn(w, not (if w == Which.AutoIndent then self.autoindent else self.expandtab))
+
+    fn reset(self: @&Options, w: Which)
+        let d = options_new()
+        match w
+            Which.AutoIndent => self.autoindent = d.autoindent
+            Which.ShiftWidth => self.shiftwidth = d.shiftwidth
+            Which.ExpandTab => self.expandtab = d.expandtab
+            Which.TabStop => self.tabstop = d.tabstop
+
+    # `  name=N`, `  name` or `  noname`, as Vim shows an option.
+    fn show(self: @Options, w: Which, shown: @&String)
+        shown.push_str("  ")
+        if is_number(w)
+            shown.push_str(full_name(w))
+            shown.push('=')
+            shown.push_i64(self.number(w))
+            return
+        let on = if w == Which.AutoIndent then self.autoindent else self.expandtab
+        if not on
+            shown.push_str("no")
+        shown.push_str(full_name(w))
+
+    fn show_all(self: @Options, shown: @&String)
+        self.show(Which.AutoIndent, shown)
+        self.show(Which.ExpandTab, shown)
+        self.show(Which.ShiftWidth, shown)
+        self.show(Which.TabStop, shown)

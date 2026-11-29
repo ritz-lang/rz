@@ -1,0 +1,433 @@
+# test/test_code_editing.ritz - autoindent, shifting and bracket matching
+# (AGAST #4975, Buddhafinger M6.9).
+#
+# The `:set` options (core/options.ritz), the indent arithmetic
+# (core/indent.ritz) and the Ritz block openers (syntax/blocks.ritz) alone;
+# then the editor driven by keys: Enter, o and O copying the indent (one
+# level more after a Ritz block opener), the indent an untouched line
+# drops, Tab with 'expandtab', >> << >{motion} and Visual > <, and %
+# (a motion and an operator's target, strings and comments skipped in a
+# Ritz file); then the painted frame's match highlight.
+# Kept out of test_editor.ritz so this milestone's tests merge on their own.
+
+import ritzlib.gvec
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span
+import ritzlib.strview
+import ritzlib.string
+import ritzlib.termsession { Color, Key, term_out }
+
+import core.buffer { Buffer, pos }
+import core.editor { Editor, editor_open, handle_key }
+import core.files { FileStore, LoadError, PathList, SaveError, path_list_new }
+import core.indent { indent_len, indent_text, indent_width }
+import core.mappings { parse_keys }
+import core.modes { Mode }
+import core.options { Options, options_new }
+import core.paint { Painter, painter_new }
+import core.screen { Size }
+import syntax.blocks { opens_block }
+
+# ============================================================================
+# Helpers
+# ============================================================================
+
+# No files: every load is NotFound, every save works.
+struct NoFiles
+    saves: i64
+
+impl FileStore for NoFiles
+    fn load(self: @&NoFiles, path: StrView) -> Result<Vec<u8>, LoadError>
+        Err(LoadError.NotFound)
+
+    fn save(self: @&NoFiles, path: StrView, buf: @Buffer) -> Result<(), SaveError>
+        self.saves += 1
+        Ok(())
+
+    fn list(self: @&NoFiles, limit: i64) -> PathList
+        path_list_new()
+
+# `keys` in Vim's key notation (core/mappings.ritz), each handled in turn.
+fn feed(ed: @&Editor, keys: StrView)
+    var files = NoFiles { saves: 0 }
+    let ks = parse_keys(keys, Key.Char('\\' as u32))
+    for i in 0..ks.len()
+        handle_key<NoFiles>(ed, @&files, ks.get(i))
+
+# An editor on `path` holding `text`, with `keys` fed.
+fn editing(path: StrView, text: StrView, keys: StrView) -> Editor
+    var ed = editor_open(path, span_from_strview(text))
+    feed(@&ed, keys)
+    ed
+
+fn run(text: StrView, keys: StrView) -> Editor
+    editing("f.txt", text, keys)
+
+fn ritz(text: StrView, keys: StrView) -> Editor
+    editing("f.ritz", text, keys)
+
+fn holds(ed: @Editor, want: StrView) -> bool
+    let out = ed.buf().serialize()
+    out.as_view().eq(want)
+
+fn at(ed: @Editor, line: i64, col: i64) -> bool
+    ed.cursor.line == line and ed.cursor.col == col
+
+fn says(ed: @Editor, want: StrView) -> bool
+    ed.message.as_view().eq(want)
+
+# `:set` on fresh options: the message, or the error's.
+fn set_says(arg: StrView) -> String
+    var o = options_new()
+    match o.set(arg)
+        Ok(msg) => msg
+        Err(f) => f.message()
+
+# ============================================================================
+# :set
+# ============================================================================
+
+[[test]]
+fn test_option_defaults() -> i32
+    let o = options_new()
+    assert o.autoindent and o.expandtab
+    assert o.shiftwidth == 4 and o.tabstop == 8
+    assert o.shift() == 4
+    0
+
+[[test]]
+fn test_set_names_values_and_toggles() -> i32
+    var o = options_new()
+    assert o.set("noai sw=2 noet ts=4").is_ok()
+    assert not o.autoindent and not o.expandtab and o.shiftwidth == 2 and o.tabstop == 4
+    assert o.set("autoindent expandtab shiftwidth=3 tabstop:6").is_ok()
+    assert o.autoindent and o.expandtab and o.shiftwidth == 3 and o.tabstop == 6
+    assert o.set("et! invai").is_ok()
+    assert not o.expandtab and not o.autoindent
+    assert o.set("sw+=2").is_ok() and o.shiftwidth == 5
+    assert o.set("sw-=1").is_ok() and o.shiftwidth == 4
+    assert o.set("ts& ai&").is_ok() and o.tabstop == 8 and o.autoindent
+    # 'shiftwidth' 0 is 'tabstop', as Vim's.
+    assert o.set("sw=0").is_ok() and o.shift() == 8
+    0
+
+[[test]]
+fn test_set_queries() -> i32
+    assert set_says("sw?").as_view().eq("  shiftwidth=4")
+    assert set_says("ts").as_view().eq("  tabstop=8")
+    assert set_says("ai?").as_view().eq("  autoindent")
+    assert set_says("noet et?").as_view().eq("  noexpandtab")
+    assert set_says("noai ai?").as_view().eq("  noautoindent")
+    assert set_says("").as_view().eq("  autoindent  expandtab  shiftwidth=4  tabstop=8")
+    assert set_says("all").as_view().eq("  autoindent  expandtab  shiftwidth=4  tabstop=8")
+    0
+
+[[test]]
+fn test_set_errors() -> i32
+    assert set_says("foo").as_view().eq("E518: Unknown option: foo")
+    assert set_says("sw=x").as_view().eq("E521: Number required after =: sw=x")
+    assert set_says("ts=0").as_view().eq("E487: Argument must be positive: ts=0")
+    assert set_says("sw=-1").as_view().eq("E487: Argument must be positive: sw=-1")
+    assert set_says("ai=1").as_view().eq("E474: Invalid argument: ai=1")
+    assert set_says("nosw").as_view().eq("E474: Invalid argument: nosw")
+    assert set_says("ts=100000").as_view().eq("E474: Invalid argument: ts=100000")
+    # The options before the bad one are set; the ones after, not.
+    var o = options_new()
+    assert o.set("sw=2 bad ts=4").is_err()
+    assert o.shiftwidth == 2 and o.tabstop == 8
+    0
+
+# ============================================================================
+# Indent arithmetic and block openers
+# ============================================================================
+
+[[test]]
+fn test_indent_measures() -> i32
+    assert indent_len(span_from_strview("  \tx ")) == 3
+    assert indent_len(span_from_strview("   ")) == 3
+    assert indent_width(span_from_strview("  \tx"), 8) == 8
+    assert indent_width(span_from_strview("\t\t"), 4) == 8
+    assert indent_width(span_from_strview("x"), 8) == 0
+    var o = options_new()
+    let spaces = indent_text(10, @o)
+    assert spaces.as_view().eq("          ")
+    assert o.set("noet").is_ok()
+    let mixed = indent_text(10, @o)
+    assert mixed.as_view().eq("\t  ")
+    0
+
+fn opens(line: StrView) -> bool
+    opens_block(span_from_strview(line))
+
+[[test]]
+fn test_block_openers() -> i32
+    assert opens("fn main() -> i32")
+    assert opens("pub fn f(x: i64)")
+    assert opens("    if x > 0")
+    assert opens("    else if y")
+    assert opens("else")
+    assert opens("    while true")
+    assert opens("    for i in 0..n")
+    assert opens("loop")
+    assert opens("    let t = match x")
+    assert opens("struct P")
+    assert opens("pub enum Mode")
+    assert opens("impl Drop for Editor")
+    assert opens("trait T")
+    assert opens("        Some(x) =>")
+    assert opens("    foo(")
+    assert opens("const A: [2]i64 = [")
+    assert opens("    if x   # trailing comment")
+    0
+
+[[test]]
+fn test_lines_that_open_no_block() -> i32
+    assert not opens("")
+    assert not opens("    x = 1")
+    assert not opens("    return x")
+    assert not opens("    let y = if a then b else c")
+    assert not opens("    if done then return 0")
+    assert not opens("extern fn write(fd: i32) -> i64")
+    assert not opens("# fn in a comment")
+    assert not opens("x = \"ends with a colon:\"")
+    assert not opens("x = 1  # note:")
+    assert not opens("[[test]]")
+    assert not opens("    Some(x) => x + 1")
+    assert not opens("let ifx = forward")
+    0
+
+# ============================================================================
+# Autoindent
+# ============================================================================
+
+[[test]]
+fn test_enter_copies_the_indent() -> i32
+    let ed = run("    foo", "$a<CR>bar<Esc>")
+    assert holds(@ed, "    foo\n    bar")
+    assert at(@ed, 1, 6)
+    let tabs = run("\tfoo", ":set noet<CR>$a<CR>x<Esc>")
+    assert holds(@tabs, "\tfoo\n\tx")
+    0
+
+[[test]]
+fn test_enter_after_a_ritz_block_opener_indents_one_more() -> i32
+    assert holds(@ritz("fn main() -> i32", "$a<CR>x<Esc>"), "fn main() -> i32\n    x")
+    assert holds(@ritz("    if ok", "$a<CR>x<Esc>"), "    if ok\n        x")
+    assert holds(@ritz("    match k", "$a<CR>a =><CR>b<Esc>"), "    match k\n        a =>\n            b")
+    # Not after a line that opens none, nor in a file that isn't Ritz.
+    assert holds(@ritz("    x = 1", "$a<CR>y<Esc>"), "    x = 1\n    y")
+    assert holds(@run("fn main()", "$a<CR>x<Esc>"), "fn main()\nx")
+    # The text left above the cursor is what opens it.
+    assert holds(@ritz("if ok then", "$a<BS><BS><BS><BS><BS><CR>x<Esc>"), "if ok\n    x")
+    0
+
+[[test]]
+fn test_o_and_O_copy_the_indent() -> i32
+    assert holds(@run("    a", "ox<Esc>"), "    a\n    x")
+    assert holds(@run("    a", "Ox<Esc>"), "    x\n    a")
+    assert holds(@ritz("    while go", "ox<Esc>"), "    while go\n        x")
+    assert holds(@ritz("    while go", "Ox<Esc>"), "    x\n    while go")
+    0
+
+[[test]]
+fn test_an_untouched_indent_is_dropped() -> i32
+    # Escape on it, and Enter on it (the next line takes it).
+    let esc = run("    a\nb", "o<Esc>")
+    assert holds(@esc, "    a\n\nb")
+    assert at(@esc, 1, 0)
+    assert holds(@run("    a", "$a<CR><CR>b<Esc>"), "    a\n\n    b")
+    # Typed on, it stays.
+    assert holds(@run("    a\nb", "ox<BS><Esc>"), "    a\n    \nb")
+    0
+
+[[test]]
+fn test_enter_mid_line_drops_the_blanks_after_the_cursor() -> i32
+    # The cursor on the blank before `bar`.
+    assert holds(@run("    foo   bar", "wwhi<CR><Esc>"), "    foo  \n    bar")
+    # At the line's start, the indent moves down with the text.
+    assert holds(@run("    foo", "0i<CR><Esc>"), "\n    foo")
+    0
+
+[[test]]
+fn test_noautoindent_copies_nothing() -> i32
+    assert holds(@run("    a", ":set noai<CR>$a<CR>b<Esc>"), "    a\nb")
+    assert holds(@ritz("fn f()", ":set noai<CR>ob<Esc>"), "fn f()\nb")
+    0
+
+[[test]]
+fn test_autoindent_is_one_undo_step_with_the_insert() -> i32
+    assert holds(@run("    a", "$a<CR>b<Esc>u"), "    a")
+    assert holds(@run("    a", "ob<Esc>u"), "    a")
+    0
+
+[[test]]
+fn test_tab_with_expandtab() -> i32
+    # In the indent a 'shiftwidth', after text to the next 'tabstop'.
+    assert holds(@run("", "i<Tab>x<Esc>"), "    x")
+    assert holds(@run("", "i<Tab><Tab>x<Esc>"), "        x")
+    assert holds(@run("ab", "$a<Tab>x<Esc>"), "ab      x")
+    assert holds(@run("", ":set noet<CR>i<Tab>x<Esc>"), "\tx")
+    assert holds(@run("", ":set sw=2<CR>i<Tab>x<Esc>"), "  x")
+    0
+
+# ============================================================================
+# Shifting
+# ============================================================================
+
+[[test]]
+fn test_shift_lines_right_and_left() -> i32
+    assert holds(@run("a\nb", ">>"), "    a\nb")
+    assert holds(@run("      a", "<<"), "  a")
+    assert holds(@run("  a", "<<"), "a")
+    assert holds(@run("a", "<<"), "a")
+    let ed = run("x\n  a b", "j>>")
+    assert at(@ed, 1, 6)        # on the first non-blank
+    0
+
+[[test]]
+fn test_shift_with_counts_and_motions() -> i32
+    let three = run("a\nb\nc\nd", "3>>")
+    assert holds(@three, "    a\n    b\n    c\nd")
+    assert says(@three, "3 lines >ed 1 time")
+    assert holds(@run("a\nb\nc", ">j"), "    a\n    b\nc")
+    assert holds(@run("a\nb\nc", "j>G"), "a\n    b\n    c")
+    assert holds(@run("a b\nc", ">w"), "    a b\nc")
+    # Empty lines aren't shifted.
+    assert holds(@run("a\n\nb", ">G"), "    a\n\n    b")
+    0
+
+[[test]]
+fn test_shift_in_visual_mode() -> i32
+    assert holds(@run("a\nb\nc", "Vj>"), "    a\n    b\nc")
+    assert holds(@run("a\nb", "V3>"), "            a\nb")
+    assert holds(@run("        a\n    b", "vj<"), "    a\nb")
+    let ed = run("a\nb", "Vj>")
+    assert ed.mode == Mode.Normal
+    0
+
+[[test]]
+fn test_shift_follows_the_options() -> i32
+    assert holds(@run("a", ":set sw=2<CR>>>"), "  a")
+    assert holds(@run("a", ":set noet<CR>>>>>"), "\ta")
+    assert holds(@run("\ta", "<<"), "    a")
+    assert holds(@run("a", ">>u"), "a")
+    0
+
+[[test]]
+fn test_a_huge_shift_is_refused() -> i32
+    let ed = run("a", "V99999999>")
+    assert holds(@ed, "a")
+    assert says(@ed, "E1240: Resulting text too long")
+    0
+
+# ============================================================================
+# % (bracket matching)
+# ============================================================================
+
+[[test]]
+fn test_percent_jumps_between_brackets() -> i32
+    let ed = run("(a [b] c)", "%")
+    assert at(@ed, 0, 8)
+    assert at(@run("(a [b] c)", "%%"), 0, 0)
+    assert at(@run("(a [b] c)", "3l%"), 0, 5)
+    assert at(@run("{\n  x\n}", "%"), 2, 0)
+    assert at(@run("{\n  x\n}", "G%"), 0, 0)
+    0
+
+[[test]]
+fn test_percent_takes_the_first_bracket_on_the_line() -> i32
+    assert at(@run("x = f(a)", "%"), 0, 7)
+    # None after the cursor, or no match: no move.
+    assert at(@run("f(a) x", "5l%"), 0, 5)
+    assert at(@run("(a", "%"), 0, 0)
+    0
+
+[[test]]
+fn test_percent_skips_ritz_strings_and_comments() -> i32
+    let text = "f(\"(\", x) # )"
+    assert at(@ritz(text, "%"), 0, 8)
+    # Outside a Ritz file the quoted one counts.
+    assert at(@run("f(\"(\", x)", "%"), 0, 0)
+    assert at(@ritz("g(a, ')') # (", "%"), 0, 8)
+    # From inside a string, the brackets in that string.
+    assert at(@ritz("x = \"(a)\"", "5l%"), 0, 7)
+    assert at(@ritz("(\n  # )\n)", "%"), 2, 0)
+    0
+
+[[test]]
+fn test_percent_as_an_operator_target_and_in_visual_mode() -> i32
+    assert holds(@run("(a b) c", "d%"), " c")
+    assert holds(@run("x (a\nb) y", "wd%"), "x  y")
+    let y = run("(a b) c", "y%P")
+    assert holds(@y, "(a b)(a b) c")
+    assert holds(@run("(a b) c", "v%d"), " c")
+    # No match: the operator does nothing.
+    assert holds(@run("(a b c", "d%"), "(a b c")
+    0
+
+[[test]]
+fn test_count_percent_goes_to_that_part_of_the_file() -> i32
+    let ten = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n"
+    assert at(@run(ten, "50%"), 4, 0)
+    assert at(@run(ten, "100%"), 9, 0)
+    assert at(@run(ten, "1%"), 0, 0)
+    assert at(@run(ten, "5j101%"), 5, 0)
+    0
+
+# ============================================================================
+# The match highlight
+# ============================================================================
+
+fn bg_of(p: @Painter, r: i64, c: i64) -> Color
+    p.screen.cell(r, c).style.bg
+
+fn is_match_bg(c: Color) -> bool
+    match c
+        Color.Index(n) => n == 6
+        Color.Default => false
+
+[[test]]
+fn test_the_bracket_under_the_cursor_and_its_match_are_highlighted() -> i32
+    var ed = ritz("f(a) (\"(\")", "l")
+    var p = painter_new(Size { rows: 5, cols: 30 })
+    var out = term_out()
+    p.compose(@&ed, "", "", @&out)
+    # The 3-digit gutter and its space: text from column 4.
+    assert is_match_bg(bg_of(@p, 0, 5)) and is_match_bg(bg_of(@p, 0, 7))
+    assert not is_match_bg(bg_of(@p, 0, 6)) and not is_match_bg(bg_of(@p, 0, 4))
+    # Off a bracket: none.
+    feed(@&ed, "l")
+    p.compose(@&ed, "", "", @&out)
+    assert not is_match_bg(bg_of(@p, 0, 5)) and not is_match_bg(bg_of(@p, 0, 7))
+    # A quoted bracket between doesn't count.
+    feed(@&ed, "3l")
+    p.compose(@&ed, "", "", @&out)
+    assert is_match_bg(bg_of(@p, 0, 9)) and is_match_bg(bg_of(@p, 0, 13))
+    assert not is_match_bg(bg_of(@p, 0, 11))
+    0
+
+[[test]]
+fn test_a_match_off_screen_is_not_highlighted() -> i32
+    var ed = run("(\n1\n2\n3\n4\n5\n)", "")
+    var p = painter_new(Size { rows: 4, cols: 20 })
+    var out = term_out()
+    p.compose(@&ed, "", "", @&out)
+    assert is_match_bg(bg_of(@p, 0, 4)) == false
+    # Both on screen once the window is tall enough.
+    var tall = painter_new(Size { rows: 10, cols: 20 })
+    tall.compose(@&ed, "", "", @&out)
+    assert is_match_bg(bg_of(@tall, 0, 4)) and is_match_bg(bg_of(@tall, 6, 4))
+    0
+
+[[test]]
+fn test_tabstop_sets_the_tab_width_on_screen() -> i32
+    var ed = run("\tx", ":set ts=4<CR>")
+    var p = painter_new(Size { rows: 4, cols: 20 })
+    var out = term_out()
+    p.compose(@&ed, "", "", @&out)
+    assert p.screen.row_text(0).as_view().starts_with("  1     x")
+    feed(@&ed, ":set ts=8<CR>")
+    p.compose(@&ed, "", "", @&out)
+    assert p.screen.row_text(0).as_view().starts_with("  1         x")
+    0

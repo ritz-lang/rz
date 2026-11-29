@@ -1,0 +1,278 @@
+# test/test_config.ritz - mappings in the editor and the config file
+# (AGAST #4975, Buddhafinger M6.9).
+#
+# `:map` and its family run as commands and applied to typed keys (the
+# modes each applies in, the keys Vim reads unmapped, the timeout through
+# handle_timeout), `:let mapleader`, the default leader bindings, and the
+# config file run through start_config over an in-memory FileStore: its
+# commands, its errors listed with their line numbers, a missing or
+# unreadable file. test_terminal.ritz loads one on a real terminal.
+
+import ritzlib.errno { Errno }
+import ritzlib.gvec
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span
+import ritzlib.strview
+import ritzlib.string
+import ritzlib.termsession { Key }
+
+import core.buffer { Buffer }
+import core.editor { Editor, editor_open, handle_key, handle_timeout, start_config }
+import core.files { FileStore, LoadError, PathList, SaveError, path_list_new }
+import core.mappings { MapMode, parse_keys }
+import core.modes { Mode }
+import platform.linux { config_path_choose }
+
+# ============================================================================
+# Helpers
+# ============================================================================
+
+# One config file, "init", holding `text`; load fails with EACCES when
+# `fail`. Every other file is NotFound.
+struct ConfigFiles
+    text: String
+    fail: bool
+
+fn config(text: StrView) -> ConfigFiles
+    ConfigFiles { text: string_from(text), fail: false }
+
+impl FileStore for ConfigFiles
+    fn load(self: @&ConfigFiles, path: StrView) -> Result<Vec<u8>, LoadError>
+        if not path.eq("init")
+            return Err(LoadError.NotFound)
+        if self.fail
+            return Err(LoadError.Failed(Errno.Acces))
+        var out: Vec<u8> = vec_new<u8>()
+        out.push_view(self.text.as_view())
+        Ok(out)
+
+    fn save(self: @&ConfigFiles, path: StrView, buf: @Buffer) -> Result<(), SaveError>
+        Ok(())
+
+    fn list(self: @&ConfigFiles, limit: i64) -> PathList
+        var l = path_list_new()
+        l.push("a.txt")
+        l
+
+# `keys` in Vim's key notation, each handled in turn.
+fn feed(ed: @&Editor, keys: StrView)
+    var files = config("")
+    let ks = parse_keys(keys, Key.Char('\\' as u32))
+    for i in 0..ks.len()
+        handle_key<ConfigFiles>(ed, @&files, ks.get(i))
+
+fn timeout(ed: @&Editor)
+    var files = config("")
+    handle_timeout<ConfigFiles>(ed, @&files)
+
+fn run(text: StrView, keys: StrView) -> Editor
+    var ed = editor_open("f.txt", span_from_strview(text))
+    feed(@&ed, keys)
+    ed
+
+# An editor on "f.txt" holding `text`, the config file holding `init`
+# run (or none when `init` is empty and `path` is "").
+fn configured(text: StrView, init: StrView) -> Editor
+    var ed = editor_open("f.txt", span_from_strview(text))
+    var files = config(init)
+    start_config<ConfigFiles>(@&ed, @&files, "init")
+    ed
+
+fn holds(ed: @Editor, want: StrView) -> bool
+    let out = ed.buf().serialize()
+    out.as_view().eq(want)
+
+fn says(ed: @Editor, want: StrView) -> bool
+    ed.message.as_view().eq(want)
+
+# ============================================================================
+# Mappings applied
+# ============================================================================
+
+[[test]]
+fn test_a_normal_mapping_runs_its_keys() -> i32
+    assert holds(@run("a\nb", ":nnoremap x dd<CR>x"), "b")
+    # Through another mapping with :nmap, not with :nnoremap.
+    assert holds(@run("ab", ":nnoremap y x<CR>:nmap z y<CR>z"), "b")
+    assert holds(@run("ab", ":nnoremap y x<CR>:nnoremap z y<CR>z"), "ab")
+    0
+
+[[test]]
+fn test_an_insert_mapping_waits_for_its_keys() -> i32
+    let ed = run("abc", ":inoremap jk <lt>Esc><CR>ijkx")
+    assert ed.mode == Mode.Normal
+    assert holds(@ed, "bc")
+    # One key of it: it waits, then goes in as typed after the timeout.
+    var w = run("abc", ":inoremap jk <lt>Esc><CR>ij")
+    assert w.keys_waiting() and holds(@w, "abc") and w.mode == Mode.Insert
+    timeout(@&w)
+    assert not w.keys_waiting() and holds(@w, "jabc")
+    # Another key after it: both, as typed.
+    assert holds(@run("abc", ":inoremap jk <lt>Esc><CR>ijx<Esc>"), "jxabc")
+    0
+
+[[test]]
+fn test_mappings_apply_in_their_modes_only() -> i32
+    # An Insert mapping in Normal mode, a Normal one in Insert mode.
+    assert holds(@run("a\nb", ":inoremap Z <lt>Esc><CR>jZ"), "a\nb")
+    assert holds(@run("ab", ":nnoremap Q x<CR>iQ<Esc>"), "Qab")
+    # :map is Normal and Visual; :xmap Visual.
+    assert holds(@run("abc", ":map Q x<CR>vlQ"), "c")
+    assert holds(@run("abc", ":xnoremap Q d<CR>vQ"), "bc")
+    assert holds(@run("abc", ":xnoremap Q d<CR>Q"), "abc")
+    0
+
+[[test]]
+fn test_command_line_mappings() -> i32
+    let ed = run("a", ":cnoremap SW set sw=2<lt>CR><CR>:SW")
+    assert ed.options().shiftwidth == 2
+    assert ed.mode == Mode.Normal
+    0
+
+[[test]]
+fn test_operator_pending_takes_map_and_omap_not_nmap() -> i32
+    # dw still deletes a word forward with w mapped in Normal mode.
+    assert holds(@run("ab cd", ":nnoremap w $<CR>dw"), "cd")
+    assert holds(@run("ab cd", ":onoremap w $<CR>dw"), "")
+    assert holds(@run("ab cd", ":noremap W $<CR>dW"), "")
+    0
+
+[[test]]
+fn test_keys_vim_reads_unmapped() -> i32
+    # The register name after `"`, and the key after g.
+    let ed = run("one\ntwo", ":nnoremap a x<CR>\"ayy")
+    let held: bool = match ed.register_named('a')
+        Some(r) => r.text.as_view().eq("one\n")
+        None => false
+    assert held
+    assert holds(@ed, "one\ntwo")
+    let g = run("a\nb\nc", ":nnoremap j x<CR>gj")
+    assert holds(@g, "a\nb\nc") and g.cursor.line == 1
+    0
+
+[[test]]
+fn test_a_recursive_mapping_says_e223() -> i32
+    let ed = run("ab", ":nmap a b<CR>:nmap b a<CR>a")
+    assert says(@ed, "E223: Recursive mapping")
+    assert holds(@ed, "ab") and not ed.keys_waiting()
+    0
+
+# ============================================================================
+# :map, :unmap, :let
+# ============================================================================
+
+[[test]]
+fn test_map_lists_and_unmap_removes() -> i32
+    let listed = run("a", ":nnoremap Q dd<CR>:nmap<CR>")
+    assert listed.message.as_view().contains("n  Q")
+    assert listed.message.as_view().contains("* dd")
+    assert says(@run("a", ":nmap<CR>"), "No mapping found")
+    assert says(@run("a", ":nunmap Q<CR>"), "E31: No such mapping")
+    let gone = run("a\nb", ":nnoremap Q dd<CR>:nunmap Q<CR>Q")
+    assert holds(@gone, "a\nb")
+    assert says(@run("a", ":map <lt>Nop> x<CR>"), "E474: Invalid argument: <Nop> x")
+    0
+
+[[test]]
+fn test_unmap_bang_and_map_bang_are_insert_and_command_line() -> i32
+    assert holds(@run("a", ":noremap! Q X<CR>iQ<Esc>"), "Xa")
+    assert says(@run("a", ":noremap! Q X<CR>:Q<CR>"), "E492: Not an editor command: X")
+    # Typed, `:unmap! Q`'s Q would be mapped too (as in Vim): from a file.
+    var ed = configured("a", "noremap! Q X\nunmap! Q\n")
+    feed(@&ed, "iQ<Esc>")
+    assert holds(@ed, "Qa")
+    0
+
+[[test]]
+fn test_mapleader() -> i32
+    assert holds(@run("a\nb", ":let mapleader = \",\"<CR>:nnoremap <lt>leader>d dd<CR>,d"), "b")
+    # The leader when the mapping was defined.
+    assert holds(@run("a\nb", ":nnoremap <lt>leader>d dd<CR>:let mapleader=\",\"<CR>\\d"), "b")
+    assert holds(@run("a\nb", ":let g:mapleader = \"\\<lt>Space>\"<CR>:nnoremap <lt>leader>d dd<CR> d"), "b")
+    assert holds(@run("a\nb", ":let mapleader = ';'<CR>:nnoremap <lt>leader>d dd<CR>;d"), "b")
+    assert says(@run("a", ":let foo = 1<CR>"), "E474: Invalid argument: foo = 1")
+    assert says(@run("a", ":let mapleader = \"ab\"<CR>"), "E474: Invalid argument: mapleader = \"ab\"")
+    0
+
+# ============================================================================
+# The config file and the default bindings
+# ============================================================================
+
+[[test]]
+fn test_default_leader_bindings_open_the_pickers() -> i32
+    var ed = configured("a", "")
+    feed(@&ed, "\\f")
+    assert ed.mode == Mode.Picker
+    feed(@&ed, "<Esc>\\b")
+    assert ed.mode == Mode.Picker
+    0
+
+[[test]]
+fn test_config_commands_run() -> i32
+    let ed = configured("a\nb", "\" a comment\n\nset sw=2\n  :let mapleader = \",\"\nnnoremap <leader>x dd\r\n:set noet\n")
+    assert ed.options().shiftwidth == 2 and not ed.options().expandtab
+    assert ed.message.is_empty()
+    var e = configured("a\nb", "nnoremap Q dd")
+    feed(@&e, "Q")
+    assert holds(@e, "b")
+    var l = configured("a\nb", "let mapleader = \",\"\nnnoremap <leader>x dd\n")
+    feed(@&l, ",x")
+    assert holds(@l, "b")
+    0
+
+[[test]]
+fn test_defaults_take_the_configs_leader_and_yield_to_its_mappings() -> i32
+    var ed = configured("a", "let mapleader = \",\"")
+    feed(@&ed, ",f")
+    assert ed.mode == Mode.Picker
+    var own = configured("a\nb", "nnoremap <leader>f dd")
+    feed(@&own, "\\f")
+    assert own.mode == Mode.Normal and holds(@own, "b")
+    # \b is still the default.
+    feed(@&own, "\\b")
+    assert own.mode == Mode.Picker
+    0
+
+[[test]]
+fn test_config_errors_go_to_the_message_line() -> i32
+    let ed = configured("a", "set sw=2\nbogus\n\" fine\nset ts=4\nset nope\n")
+    assert says(@ed, "Error detected while processing init:\nline    2:\nE492: Not an editor command: bogus\nline    5:\nE518: Unknown option: nope")
+    # The good lines ran.
+    assert ed.options().shiftwidth == 2 and ed.options().tabstop == 4
+    0
+
+[[test]]
+fn test_a_missing_config_is_no_error_and_keeps_the_message() -> i32
+    var ed = editor_open("f.txt", span_from_strview("a"))
+    ed.say("\"f.txt\" 1L, 1B")
+    var files = config("")
+    start_config<ConfigFiles>(@&ed, @&files, "absent")
+    assert says(@ed, "\"f.txt\" 1L, 1B")
+    # Its defaults are still there.
+    feed(@&ed, "\\f")
+    assert ed.mode == Mode.Picker
+    0
+
+[[test]]
+fn test_an_unreadable_config_says_e484() -> i32
+    var ed = editor_open("f.txt", span_from_strview("a"))
+    var files = config("set sw=2")
+    files.fail = true
+    start_config<ConfigFiles>(@&ed, @&files, "init")
+    assert ed.message.as_view().starts_with("E484: Can't open file init: ")
+    assert ed.options().shiftwidth == 4
+    0
+
+[[test]]
+fn test_the_config_path() -> i32
+    let xdg = config_path_choose(Some("/x/cfg"), Some("/home/u"))
+    assert xdg.as_view().eq("/x/cfg/buddhafinger/init")
+    let home = config_path_choose(None, Some("/home/u"))
+    assert home.as_view().eq("/home/u/.config/buddhafinger/init")
+    # A relative XDG_CONFIG_HOME is ignored, as the spec says.
+    let rel = config_path_choose(Some("cfg"), Some("/home/u"))
+    assert rel.as_view().eq("/home/u/.config/buddhafinger/init")
+    let none = config_path_choose(None, None)
+    assert none.is_empty()
+    0
