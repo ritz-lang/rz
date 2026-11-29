@@ -84,7 +84,10 @@ SEMA_TYPE = SRC / "sema_type.ritz"
 #
 # #4773 slice 15 removed one more: Diag.unknown_struct_name is a StrView, not
 # a `*u8` + unknown_struct_name_len pair.
-MEASURED_FIELDS = 95
+#
+# #5045 removed one: fcx.packed_marks is a Vec<bool>, which carries its own
+# length, so packed_marks_cap went.
+MEASURED_FIELDS = 94
 
 # AGAST #4697: EmitterState is these four parts (field -> struct), the
 # dispatch seam and the hooks.  Each part is a struct in emitter_core.ritz.

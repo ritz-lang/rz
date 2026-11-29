@@ -147,6 +147,13 @@ pub struct OcBind
     uninit_col: i32
     uninit_told: i32
 
+# A binding a non-owning match lent: its SemaVar index, and its name, which
+# says it is still that binding and not a later one in the slot (same_source,
+# AGAST #5045).
+struct OcLent
+    vi: i32
+    name: StrView
+
 struct OcState
     module: *Module      # the module any_drop was found for
     has_drop: i32        # 1 when it has an `impl Drop`; -1 not yet known
@@ -177,12 +184,8 @@ struct OcState
     in_ret: i32
     next_id: i32
     mute: i32
-    # Payload bindings a non-owning match lent (AGAST #2178): their SemaVar
-    # index and name pointer.
-    lent_vi: *i32
-    lent_name: **u8
-    lent_count: i32
-    lent_cap: i32
+    # Payload bindings a non-owning match lent (AGAST #2178).
+    lent: Vec<OcLent>
     # The hook stack: block kinds, and the saved state of the `if`s, arms,
     # matches and loops being walked.
     blocks: *i32
@@ -201,15 +204,15 @@ struct OcState
     last_line: i32
     last_col: i32
 
-var OC_STATE: OcState
-var OC_READY: i32 = 0
+# The checker's state, made on first use and kept for the compile: a heap
+# object, since its Vec<OcLent> has a Drop a module-level value never runs.
+var OC_STATE: *OcState = null
 
 fn oc() -> *OcState
-    let o: *OcState = @OC_STATE
-    if OC_READY == 1
-        return o
-    OC_READY = 1
-    memset(o as *u8, 0, sizeof(OcState))
+    if OC_STATE != null
+        return OC_STATE
+    let o: *OcState = calloc(1, sizeof(OcState)) as *OcState
+    OC_STATE = o
     o.live = malloc((OC_INIT_CAP as i64) * sizeof(OcBind)) as *OcBind
     o.live_cap = OC_INIT_CAP
     o.scope_start = malloc((OC_INIT_CAP as i64) * 4) as *i32
@@ -226,9 +229,6 @@ fn oc() -> *OcState
     o.match_scrut = 0 - 1
     o.defer_stmts = malloc((OC_INIT_CAP as i64) * 8) as **Stmt
     o.defer_cap = OC_INIT_CAP
-    o.lent_vi = malloc((OC_INIT_CAP as i64) * 4) as *i32
-    o.lent_name = malloc((OC_INIT_CAP as i64) * 8) as **u8
-    o.lent_cap = OC_INIT_CAP
     o.blocks = malloc((OC_INIT_CAP as i64) * 4) as *i32
     o.block_cap = OC_INIT_CAP
     o.saved = malloc((OC_INIT_CAP as i64) * 8) as *i64
@@ -1106,11 +1106,10 @@ fn oc_lent_payload(sm: *Sema, e: *Expr) -> i32
         return 0
     let v: *SemaVar = @sm.scope[vi]
     let o: *OcState = oc()
-    let lvi: *i32 = o.lent_vi
-    let lname: **u8 = o.lent_name
-    var i: i32 = o.lent_count - 1
+    var i: i64 = o.lent.len - 1
     while i >= 0
-        if lvi[i] == vi and lname[i] == v.name.ptr
+        let l: OcLent = o.lent.get(i)
+        if l.vi == vi and same_source(l.name, v.name)
             return 1
         i -= 1
     0
@@ -2799,17 +2798,8 @@ fn oc_match_payload(sm: *Sema, arm: *MatchArm, name_sv: StrView)
 # (AGAST #2178): oc_lent_payload refuses moving it.
 fn oc_lend(sm: *Sema, vi: i32)
     let o: *OcState = oc()
-    if o.lent_count >= o.lent_cap
-        let cap: i32 = o.lent_cap * 2
-        o.lent_vi = realloc(o.lent_vi as *u8, (cap as i64) * 4) as *i32
-        o.lent_name = realloc(o.lent_name as *u8, (cap as i64) * 8) as **u8
-        o.lent_cap = cap
-    let lvi: *i32 = o.lent_vi
-    let lname: **u8 = o.lent_name
     let v: *SemaVar = @sm.scope[vi]
-    lvi[o.lent_count] = vi
-    lname[o.lent_count] = v.name.ptr
-    o.lent_count = o.lent_count + 1
+    o.lent.push(OcLent { vi: vi, name: v.name })
 
 # AGAST #4602: a bare-name arm bound the enum scrutinee itself (#4596; ast_query's
 # arm_binds_enum_value).  Of a move-only scrutinee the match owns, the binding takes
@@ -3334,7 +3324,7 @@ pub fn own_check_begin_fn(sm: *Sema, f: *FnDef)
     o.cur_defer = null
     o.in_ret = 0
     o.mute = 0
-    o.lent_count = 0
+    o.lent.clear()
     o.block_count = 0
     o.saved_count = 0
     o.last_line = 0

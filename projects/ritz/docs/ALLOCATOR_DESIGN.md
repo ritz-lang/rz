@@ -186,4 +186,4 @@ fn vec_grow<T>(v: *Vec<T>)
 2. Add tests using @test functions
 3. Update Vec to use malloc/free instead of mmap
 4. Update ritz1 parser to use Vec/malloc
-5. Remove heap_base/heap_offset pattern from ritz1
+5. Remove heap_base/heap_offset pattern from ritz1 (done: the parser bumps out of an Arena, AGAST #5045)
