@@ -645,18 +645,29 @@ has "$out" "^MERGED +pb2 " "train 2 lands on the remote verdict"
 [[ -z "$(oref "${t2:0:12}")" ]] && ok "landing deletes the rz-train ref" || bad "landing deletes the rz-train ref"
 
 # 11a-fallback. Train 1 gates here when no remote host has a free train slot
-# (AGAST #4422: plain `gate` is the local fallback; the reason is on stderr).
+# (AGAST #4422: plain `gate` is the local fallback; the reason is on stderr),
+# but only if this host is in RZ_TRAIN_HOSTS (AGAST #5051): a list that leaves
+# it out (Aaron's skronk-only rule) means no gate here, not a fallback one.
 fetch; git -C "$M" checkout -q main
 printf 'RZ_GATE_SLOTS=1\nRZ_TRAIN_SLOTS=1\n' > "$T/host-hostx.env"
 mkdir -p "$T/gates-hostx"
 exec 8>>"$T/gates-hostx/.gate-slot-0"; flock -n 8
 two pa2 s/pa2; bash "$TR" build "pa21:$c1" "pa22:$c2" >/dev/null 2>&1
 tf="$(git -C "$T/train" rev-parse HEAD)"
-out="$(bash "$TR" gate --next 2>"$T/err")"; rc=$?
+nlogs="$(ls "$RZ_GATE_DIR" | wc -l)"
+out="$(bash "$TR" gate --next 2>&1)"; rc=$?
+[[ $rc -ne 0 ]] && ok "train 1 does not gate here when RZ_TRAIN_HOSTS leaves this host out" \
+    || { bad "train 1 does not gate here when RZ_TRAIN_HOSTS leaves this host out (rc=$rc)"; echo "$out" | sed 's/^/     | /'; }
+has "$out" "no host in RZ_TRAIN_HOSTS [(]hostx[)] has a free train slot: gate train 1 when one frees" \
+    "the refusal names the host list and says to wait"
+[[ -z "$(bash "$TR" show 2>/dev/null | grep -E '^(GATED|SPEC)=')" && "$(ls "$RZ_GATE_DIR" | wc -l)" -eq "$nlogs" ]] \
+    && ok "the refusal starts no gate and records none" \
+    || bad "the refusal starts no gate and records none ($(bash "$TR" show 2>/dev/null | grep -E '^(GATED|SPEC)='))"
+out="$(RZ_TRAIN_HOSTS="hostx localbox" bash "$TR" gate --next 2>"$T/err")"; rc=$?
 exec 8>&-; rm -f "$T/host-hostx.env"
 [[ $rc -eq 0 ]] && ok "train 1 gates here when no host has a free train slot" \
     || { bad "train 1 gates here when no host has a free train slot (rc=$rc)"; sed 's/^/     | /' "$T/err"; }
-grep -q "hostx: no free train slot" "$T/err" && ok "the fallback says why (hostx: no free train slot)" \
+grep -qx "note: hostx: no free train slot" "$T/err" && ok "the fallback says why (hostx: no free train slot)" \
     || { bad "the fallback says why (hostx: no free train slot)"; sed 's/^/     | /' "$T/err"; }
 gl="$(bash "$TR" show 2>/dev/null | sed -n 's/^GATED=//p' | tail -1)"
 has "$(cat "$gl" 2>/dev/null)" "^SHA=$tf$" "the local fallback gate ran train 1 (GATED, as plain gate)"
@@ -668,7 +679,7 @@ fetch; git -C "$M" checkout -q main
 two pa3 s/pa3; bash "$TR" build "pa31:$c1" "pa32:$c2" >/dev/null 2>&1
 tu="$(git -C "$T/train" rev-parse HEAD)"
 touch "$T/ssh-down"
-out="$(bash "$TR" gate --next 2>"$T/err")"; rc=$?
+out="$(RZ_TRAIN_HOSTS="hostx localbox" bash "$TR" gate --next 2>"$T/err")"; rc=$?
 rm -f "$T/ssh-down"
 [[ $rc -eq 0 ]] && ok "an unreachable host is skipped, not fatal, for train 1" \
     || { bad "an unreachable host is skipped, not fatal, for train 1 (rc=$rc)"; sed 's/^/     | /' "$T/err"; }
@@ -1693,7 +1704,7 @@ wl_tip="$(bash "$TR" show 2>/dev/null | sed -n 's/^TIP=//p' | head -1)"
 printf 'RZ_GATE_SLOTS=1\nRZ_TRAIN_SLOTS=1\n' > "$T/host-hostx.env"
 mkdir -p "$T/gates-hostx"
 exec 8>>"$T/gates-hostx/.gate-slot-0"; flock -n 8
-wl="$(bash "$TR" gate --next 2>"$T/err")"; rc=$?
+wl="$(RZ_TRAIN_HOSTS="hostx localbox" bash "$TR" gate --next 2>"$T/err")"; rc=$?
 exec 8>&-; rm -f "$T/host-hostx.env"
 [[ $rc -eq 0 && -e "$RES" ]] \
     && ok "a local fallback gate keeps land's reservation (#4526)" \

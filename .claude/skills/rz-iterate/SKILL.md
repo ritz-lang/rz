@@ -995,7 +995,9 @@ one to train 1.
    `gate --next` starts train 1 on the first remote host with a free train
    slot; when none is free (or every one is unreachable) it falls back to
    plain `gate` here, so the coordinator's one gate slot is used only as
-   that fallback. Plain `gate` stays local-only, the fleet-broken path: it
+   that fallback. Only if this host is in `RZ_TRAIN_HOSTS` (AGAST #5051):
+   a list that leaves it out (a skronk-only fleet) makes `gate --next`
+   refuse instead, and train 1 gates when a listed host frees. Plain `gate` stays local-only, the fleet-broken path: it
    gates the train `pending` names here; for train 1 it records `GATED=` as
    before, for a deeper one a local `SPEC=<this host> - <log> <log>`, the
    same as `gate --next` on this host. It refuses while that train already
