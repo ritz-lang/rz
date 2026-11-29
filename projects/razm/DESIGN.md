@@ -1,6 +1,6 @@
-# razm and rllvm — relocatable ELF
+# razm and rllvm — relocatable ELF and COFF
 
-Two programs replace the host tools that turn this tree's code into relocatable ELF64. [razm](#razm) replaces `as --64`. [rllvm](#what-rllvm-replaces) replaces `clang -c` on the `.ll` this tree already emits. Both write objects today's linkers already accept: hosted `clang` or `gcc` (`link_hosted`), and freestanding `ld.lld` (`link_freestanding_elf`). Neither links.
+Two programs replace the host tools that turn this tree's code into relocatable ELF64, and the UEFI bins' code into COFF ([UEFI](#uefi)). [razm](#razm) replaces `as --64`. [rllvm](#what-rllvm-replaces) replaces `clang -c` on the `.ll` this tree already emits. Both write objects today's linkers already accept: hosted `clang` or `gcc` (`link_hosted`), freestanding `ld.lld` (`link_freestanding_elf`), and `lld-link` for UEFI (`link_uefi`). Neither links.
 
 The native linker is [rld](#rld). This document specifies it. All its outputs are implemented: the no-script executable, the two PIEs, and the scripted executable and freestanding PIE.
 
@@ -10,7 +10,7 @@ Pipeline facts below are from `projects/ritz/build_pipeline.py` (`compile_ll_to_
 
 | Project | Path | Status | Owns |
 |---|---|---|---|
-| razm | `projects/razm` | first implementation | AT&T text → relocatable ELF64, and the one ELF writer |
+| razm | `projects/razm` | first implementation | AT&T text → relocatable ELF64, and the one object writer (ELF64 and COFF) |
 | rllvm | `projects/rllvm` | after razm encodes | `.ll` → instructions, encoded by razm |
 | rld | `projects/rld` | executables and PIEs, with and without a linker script | ELF objects + linker scripts → Linux and Harland executables |
 
@@ -18,11 +18,11 @@ razm is the assembler, as a library and a driver. Indium has no GNU `as`. The ke
 
 rllvm is the compiler. It lowers LLVM IR to instructions and calls razm to encode them and write the object. Inline asm is text in razm's dialect, parsed by razm, not a second assembler inside rllvm. rllvm does not write ELF bytes itself.
 
-`razm.llvm` and `razm.gas` are not backends of one tool. The `.s` path is razm. The `.ll` path is a compiler that uses razm. Putting instruction selection inside razm would make the tool Indium runs to assemble `boot.s` carry the LLVM lowerer, and it would make the short project the long one. There is one encoder and one ELF writer, both in razm. rllvm links razm as a library. The `razm` binary is only the `.s` driver.
+`razm.llvm` and `razm.gas` are not backends of one tool. The `.s` path is razm. The `.ll` path is a compiler that uses razm. Putting instruction selection inside razm would make the tool Indium runs to assemble `boot.s` carry the LLVM lowerer, and it would make the short project the long one. There is one encoder and one object writer, both in razm. rllvm links razm as a library. The `razm` binary is only the `.s` driver.
 
 rld is a separate project because its inputs are relocatable ELF objects from three producers (razm, rllvm through razm, `clang -c` of the `ritz_start` shims) and the linker scripts the tree already uses, and its output is an executable. This goal adds no `projects/razm`, `projects/rllvm` sources, or `projects/rld` directory.
 
-UEFI COFF is not a third project. It stays on `clang --target=x86_64-unknown-windows-gnu` and `lld-link`. See [UEFI](#uefi).
+UEFI COFF is not a third project. razm's `Object` also writes x86-64 COFF, and rllvm writes it for a UEFI triple with the Win64 call ABI; `lld-link` stays the PE32+ linker. See [UEFI](#uefi).
 
 ## razm
 
@@ -103,7 +103,7 @@ razm is a library with three parts. rllvm uses all three. The `razm` binary is t
 
 - `encode`: a structured instruction (mnemonic, operand size, operands) to bytes plus fixups. A fixup is (offset in the instruction, width, kind, target symbol, addend), where kind is absolute, absolute sign-extended, PC-relative, PLT, or GOTPCRELX. It accepts the encoder set below. It takes the code mode and the symbol table the operands' expressions are evaluated against: a constant is absolute, and a label or undefined symbol becomes a fixup. A `jmp` or `jcc` encodes in its near form, and `encode_short` gives its rel8 form, so the branch sizing iteration can grow one.
 - `parse`: AT&T text to structured instructions and directives. It accepts only the [text dialect](#text-razm-accepts). A mnemonic the encoder knows but the dialect does not list is a parse error.
-- `Object`: the ELF writer, holding sections, symbols, COMDAT groups, and fixups. It applies a PC-relative fixup to a local label in the same section itself, and turns every other fixup into a relocation, against the section symbol plus offset when the target is local.
+- `Object`: the object writer, holding sections, symbols, COMDAT groups, and fixups. It writes ELF64, or COFF for rllvm's UEFI objects ([UEFI](#uefi)). It applies a PC-relative fixup to a local label in the same section itself, and turns every other fixup into a relocation, against the section symbol plus offset when the target is local.
 
 rllvm passes structured instructions to `encode` directly. It does not print text and parse it back. Inline-asm templates go through `parse`, then `encode`. Branch sizing for rllvm's own branches uses the same iteration as razm's text.
 
@@ -129,7 +129,7 @@ For each file, the check is exact on everything a final link and a loader consum
 
 The `.o` files as a whole are not compared with `cmp`; symbol-table order and string-table layout differ and are not part of the contract.
 
-`uefi_entry.s` is in the corpus as ELF text. razm does not write COFF, and the UEFI link stays on `lld-link`.
+`uefi_entry.s` is in the corpus as ELF text. The `razm` driver writes ELF only; COFF is written through the library, by rllvm ([UEFI](#uefi)).
 
 The driver shells out to `as` and `ld.lld`. It does not import `build_pipeline.py`. The run is `./rz test razm` and no other project. That is not `matrix-full` and not `./rz build --all`.
 
@@ -182,9 +182,9 @@ All four ELF triples are the same SysV AMD64 ABI. Objects from any mix of them l
 | `x86_64-pc-linux-gnu` | ELF, SysV |
 | `x86_64-none-elf` | ELF, SysV |
 | `x86_64-unknown-none` | ELF, SysV |
-| `x86_64-unknown-windows-gnu`, any triple containing `uefi` or `windows` | error, exit non-zero. That `.ll` stays on clang. |
+| `x86_64-unknown-windows-gnu`, any `x86_64-` triple containing `uefi` or `windows` | COFF, Win64 ([UEFI](#uefi)) |
 
-A missing or empty `target datalayout` means the x86-64 ELF layout below. Any other datalayout is an error.
+Any other triple exits 2. A missing or empty `target datalayout` means the x86-64 layout below. So does LLVM's COFF layout, `e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128`, whose sizes and alignments are the same for every type in the subset. Any other datalayout is an error.
 
 ## Object contract
 
@@ -278,7 +278,7 @@ Stack alignment: at callee entry `%rsp + 8` is 16-byte aligned, because `call` p
 
 256-bit vectors at a boundary. Clang's lowering of a 256-bit vector depends on AVX: with `-march=native` on an AVX host, it is one `ymm` register. Freestanding objects are compiled with `-march=native`, so the clang side of a call can disagree with rllvm. rllvm therefore rejects a 256-bit vector, alone or inside an aggregate, in the signature of any non-`internal`/`private` definition, of any `declare`, and of any indirect call. Such a file stays on clang. A file that declares such a function is rejected too, so both sides of the call stay on clang. `internal` and `private` functions may pass 256-bit vectors, since only rllvm code calls them.
 
-- `win64cc` is an error. It appears on the UEFI bins, which stay on clang.
+- `win64cc` selects the Win64 ABI for one definition or call, in any module ([UEFI](#uefi)). In a COFF module every definition and call is Win64.
 - A function with `noredzone` does not address memory below `%rsp`. Any other function may use the 128-byte red zone. The kernel IR carries `noredzone` on every non-naked function. The Linux and Harland shims are `naked` and have no prologue.
 - `sspstrong` loads the global `__stack_chk_guard`, stores it in the frame, and on mismatch calls `__stack_chk_fail`. This is the `*-none-*` global, which is what the kernel defines. Hosted IR does not carry `sspstrong` today. The attribute is still in the subset, because the kernel emits it.
 - `naked`: no prologue and no epilogue. The body is inline asm and then `unreachable`.
@@ -309,9 +309,9 @@ Float, on `float` and `double`: `fneg`, `fadd`, `fsub`, `fmul`, `fdiv`, `fcmp` w
 
 Casts and aggregates: `bitcast`, `inttoptr`, `ptrtoint`, `extractvalue`, `insertvalue`, `extractelement`, `insertelement`, `shufflevector`, `select`, `phi`. `undef` as an `insertvalue` base. Constants: integers, floats, `null`, `zeroinitializer`, `c"..."` bytes, aggregate constants, `getelementptr` in a constant initializer. `getelementptr inbounds`, as an instruction or a constant, is kept for printing and lowered as without `inbounds`: the address is the same, and the flag is only a promise an optimizer may use. `nuw` and `nusw` are errors.
 
-`call`, including `call asm sideeffect`. Parameter attributes that appear: `sret`, `byval`. Function attributes that appear: `alignstack(16)`, `"no-builtins"`, `sspstrong`, `noredzone`, `naked`, `cold`, `noinline`, `inlinehint`, `alwaysinline`, `noreturn`, `nounwind`, `"target-cpu"="x86-64"`, `"target-features"` whose members are a subset of `+aes`, `+pclmul`, `+sha`.
+`call`, including `call asm sideeffect`, and `win64cc` on a `call`, `define` or `declare`. Parameter attributes that appear: `sret`, `byval`. Function attributes that appear: `alignstack(16)`, `"no-builtins"`, `sspstrong`, `noredzone`, `naked`, `cold`, `noinline`, `inlinehint`, `alwaysinline`, `noreturn`, `nounwind`, `"target-cpu"="x86-64"`, `"target-features"` whose members are a subset of `+aes`, `+pclmul`, `+sha`.
 
-Not in the subset, and an error if present: `invoke`, `landingpad`, `resume`, `indirectbr`, `catchswitch`, `frem`, `fptoui`, `freeze`, `va_arg`, `atomicrmw` ops other than the six named, orderings other than `seq_cst`, address spaces, `i128`, `x86_fp80`, `win64cc`, and every intrinsic not named in the next section. The file that contains one stays on clang.
+Not in the subset, and an error if present: `invoke`, `landingpad`, `resume`, `indirectbr`, `catchswitch`, `frem`, `fptoui`, `freeze`, `va_arg`, `atomicrmw` ops other than the six named, orderings other than `seq_cst`, address spaces, `i128`, `x86_fp80`, calling conventions other than `win64cc`, and every intrinsic not named in the next section. The file that contains one stays on clang.
 
 ### Intrinsics
 
@@ -378,7 +378,7 @@ Mnemonics in a template are the razm set. The ones these blocks and the shims ac
 
 `addq`, `addl`, `andq`, `call`, `clflush`, `cli`, `cpuid`, `decq`, `hlt`, `inb`, `inl`, `invlpg`, `inw`, `jmpq`, `jnz`, `leaq`, `lfence`, `lidt`, `ltr`, `mfence`, `movb`, `movl`, `movq`, `movw`, `nop`, `nopl`, `outb`, `outl`, `outw`, `pause`, `popq`, `pushfq`, `rdmsr`, `rdtsc`, `retq`, `sfence`, `shlq`, `sti`, `syscall`, `wrmsr`, `xgetbv`, `xorl`, `xorq`.
 
-That includes the kernel and userspace blocks, not only the shims: port I/O (`harland/boot_abi/src/portio.ritz`, `harland/kernel/src/io.ritz`), `cpuid` and `xgetbv` (`cryptosec/lib/cpuid.ritz`), `pause`, `cli` / `hlt` / `sti`, `pushfq` / `popq`, `lfence` / `sfence`, `rdtsc`, `rdmsr` / `wrmsr`, `invlpg`, `clflush`, `lidt`, `ltr`, and the `syscall` blocks in `ritzlib/sys.ritz`. A mnemonic outside the razm set is an error, and that `.ll` stays on clang. `jmpq` occurs in the UEFI boot source; the file is rejected earlier by the Windows triple, and the mnemonic is still in the set.
+That includes the kernel and userspace blocks, not only the shims: port I/O (`harland/boot_abi/src/portio.ritz`, `harland/kernel/src/io.ritz`), `cpuid` and `xgetbv` (`cryptosec/lib/cpuid.ritz`), `pause`, `cli` / `hlt` / `sti`, `pushfq` / `popq`, `lfence` / `sfence`, `rdtsc`, `rdmsr` / `wrmsr`, `invlpg`, `clflush`, `lidt`, `ltr`, and the `syscall` blocks in `ritzlib/sys.ritz`. A mnemonic outside the razm set is an error, and that `.ll` stays on clang. `jmpq` occurs in the UEFI boot source.
 
 ## Optimization bar
 
@@ -469,7 +469,7 @@ Each side prints what it received.
 
 Freestanding entries are link tests. The Harland shim exits with syscall 20, and the kernel VMA is not a Linux mapping, so they are not run on the host. Link success against `ld.lld`, the clang-built shim, and one razm object is the contract those entries prove. Until razm's corpus is green, that object is built with `as --64`.
 
-A UEFI `.ll` is not in the corpus.
+`hosted/win64_a.ll` and `hosted/win64_b.ll` are the Win64 ABI's runnable pair: `win64cc` functions in ELF modules, so they link and run on Linux. Linked three ways (`a` from rllvm, `b` from rllvm, both), each prints what clang's pair prints. `win64_a` keeps values live across Win64 calls, which clang `-O2` holds in `%rsi`, so a callee that clobbered it prints a different sum. `tests/test_win64.py` checks what a PE image can't show here: the COFF sections, symbols and relocation set, the argument registers and stack slots, the `%rsi`/`%rdi` and `xmm6`–`xmm15` saves, and `lld-link` links of rllvm objects with clang's in both directions. The UEFI boot is the behavior test for real UEFI IR: `inventory/test.sh` and the native boot of `test_tier1_boot.sh` run rllvm-built `HWINV.EFI` and `BOOTX64.EFI` under OVMF.
 
 The driver lives next to the corpus and shells out to `clang`, `razm` (or `as` until razm is swapped in), and `ld.lld`. It does not import `build_pipeline.py` and it does not build ritz. The rllvm phase runs it with `./rz test rllvm` and no other project. That invocation is not `matrix-full` and not `./rz build --all`.
 
@@ -479,16 +479,45 @@ Later goals write razm, rllvm, and rld in idiomatic Ritz. These rules bind all t
 
 - String literals are raw strings. A `"..."` literal is a `StrView`. IR text, paths, section names, and symbol names are `StrView` or `String`: a span of bytes plus a length. Callers pass that span. They do not pass a NUL-terminated `*u8`.
 - A NUL-terminated `*u8`, including a `c"..."` literal, exists only at a documented FFI boundary (STANDARD.md S-TEXT-1). v1 has no C callee, so v1 has no FFI boundary and no `c"..."`. If a later phase calls a C symbol, that one declaration is the boundary, the comment on it says so, and every call site stays a `StrView`.
-- File IO, heap vectors, and formatting come from ritzlib. The ELF writer does not reimplement a vector, a string, or a file layer.
+- File IO, heap vectors, and formatting come from ritzlib. The object writer does not reimplement a vector, a string, or a file layer.
 - Failure is `Result` or `Option`. A status `i32` plus an out-parameter is not an API.
 
 Comments stay short. A module or a type may carry a comment that states its purpose. A field may carry a brief note on the same line. A comment is not a narrative: it does not tell the story of a change, name a task, or restate the code. Git history is the record.
 
 ## UEFI
 
-UEFI is deferred. The first compiler does not write COFF, does not lower `win64cc`, and does not speak `lld-link`.
+The UEFI bins (`bootx64`, `hwinv`, target `x86_64-unknown-uefi`) compile each module with `--target=x86_64-unknown-windows-gnu -fshort-wchar -mno-red-zone -fno-stack-protector -ffreestanding` (`freestanding_target`). rllvm takes that argv as clang does: `--target` selects COFF and the Win64 ABI, and the other four flags change nothing on `.ll` input. It routes like a small-PIC module: exit 2 sends the file to clang with the same flags. The link is `lld-link /subsystem:efi_application /entry:<entry>` (`link_uefi`).
 
-Today those bins (`bootx64`, `hwinv`, target `x86_64-unknown-uefi`) compile with `--target=x86_64-unknown-windows-gnu -fshort-wchar -mno-red-zone -fno-stack-protector -ffreestanding` and link with `lld-link /subsystem:efi_application /entry:<entry>`. They stay on that path. rllvm exits non-zero if asked for a Windows or UEFI triple, or if the IR contains `win64cc`.
+### COFF object
+
+razm's `Object` writes x86-64 COFF (`to_coff_bytes`, `write_coff`) from the same sections, symbols and fixups as the ELF writer, as clang 21 writes for the same triple:
+
+- File header: machine `IMAGE_FILE_MACHINE_AMD64`, no optional header.
+- Sections: `.text` (code), `.data`, `.bss` (uninitialized), and `.rdata` for constants, where ELF has `.rodata`. A COMDAT function is in `.text$<name>`, which `lld-link` folds into `.text`, with `IMAGE_SCN_LNK_COMDAT`; its section symbol's aux record selects `IMAGE_COMDAT_SELECT_ANY`, and the function's own symbol is the first one after it in that section. A name longer than eight bytes is `/N` into the string table. More than 65535 relocations use `IMAGE_SCN_LNK_NRELOC_OVFL`.
+- Symbols: one `STATIC` section symbol per section with its aux record, then the defined globals and undefined references as `EXTERNAL`, defined locals as `STATIC`. Functions have type `0x20`. `.L` labels are not written.
+- Relocations: addends are stored in the field, not in the record. An 8-byte absolute fixup is `IMAGE_REL_AMD64_ADDR64`; a 4-byte absolute one `IMAGE_REL_AMD64_ADDR32`; a 4-byte PC-relative or PLT fixup `IMAGE_REL_AMD64_REL32`, with ELF's addend plus 4 in the field (REL32 is relative to the end of the field). Any other fixup, a GOT load among them, has no COFF type and is an error; rllvm reports it as exit 2.
+- A weak definition outside a COMDAT group is an error: COFF has weak externals, not weak definitions. rllvm rejects a `weak` function without `comdat` and a weak global with exit 2; `linkonce_odr` and `weak_odr` functions with `comdat`, which ritz0 and ritz1 both emit, are `EXTERNAL` in their group.
+
+No `.pdata`, `.xdata` or `.drectve`: rllvm writes no unwind tables, as it writes no `.eh_frame` on ELF, and UEFI needs none. No stack probes: clang calls `___chkstk_ms` for a frame over 4 KiB on Windows targets, and rllvm does not. UEFI firmware commits the whole boot-services stack (128 KiB or more), so there is no guard page to probe for.
+
+### Code
+
+Every address is rip-relative, `lea sym(%rip)` and `sym(%rip)` loads and stores, and every direct call is `call rel32`: a PE image has no GOT, and `lld-link` resolves every symbol in the image. A pointer in data is ADDR64, which `lld-link` lists in the image's base relocations for the firmware's loader. Only the small code model is COFF; `-mcmodel=kernel` or `large` with a COFF triple exits 2.
+
+### Win64 ABI
+
+In a COFF module every definition and call uses LLVM's Win64 lowering (`CC_X86_Win64_C`), which is what clang's default calling convention is for the triple. `win64cc` selects it for one function or call in an ELF module. Measured against clang 21:
+
+- Arguments are flattened into elements as in [ABI](#abi). Each element takes the next argument position. Positions 0 to 3 are `%rcx`, `%rdx`, `%r8`, `%r9` for an integer element and `%xmm0` to `%xmm3` for a float, whichever the position's class is (`f(i8, double, { i32, i32 })` is `%cl`, `%xmm1`, `%r8d`, `%r9d`). Later positions are 8-byte stack slots.
+- The caller reserves a 32-byte shadow area at `%rsp` at every call, below the stack slots: position 4 is `32(%rsp)` at the call and `40(%rsp)` at callee entry.
+- Returns are planned as in [ABI](#abi): integers in `%rax`, `%rdx`, `%rcx`, floats in `%xmm0`, `%xmm1` then x87, demotion when one finds no register. A demoted return's hidden pointer is position 0, `%rcx`.
+- Callee-saved beyond SysV's: `%rsi`, `%rdi`, `%xmm6` to `%xmm15`. A Win64 function saves `%rsi` and `%rdi` in its prologue. It saves `%xmm6` to `%xmm15` when it calls a SysV function, which may clobber them; rllvm's own code uses `%xmm0` to `%xmm3` only.
+- No red zone. rllvm addresses nothing below `%rsp` in any function.
+- Outside v1, exit 2: a `byval` argument, a vector element (Win64 passes a 128-bit vector through a hidden pointer), and a variadic Win64 call.
+
+### PE link: lld-link stays
+
+rllvm and razm write the objects; `lld-link` links them into the PE32+ image, as it did clang's. rld does not get a PE target in this change. A PE writer is a second output format beside rld's ELF executables: DOS stub, COFF and PE32+ optional headers with the EFI subsystem, section alignment against file alignment, and a `.reloc` base-relocation table built from the ADDR64 fixups, because the firmware loads the image wherever it allocates and applies them. That belongs with rld's other outputs, under razm M4 (AGAST #4787), whose scope today keeps UEFI on `lld-link`. When rld takes it on, `link_uefi` changes its program name, as `link_freestanding_elf` does for rld. Until then a host without `lld-link` reports a setup miss for the UEFI bins, as before.
 
 ## rld
 
@@ -597,7 +626,7 @@ rld's tests do not add a stack-matrix column.
 2. **razm.** Implement the text dialect, the ELF writer, and the `.s` corpus. `as --64` is the oracle on Linux. `clang -c` still compiles `.ll`. `as` still builds the tree. Tests are `./rz test razm` only. Not a `matrix-full` column.
 3. **rllvm.** Implement the IR subset on top of razm. razm encodes every instruction, including inline asm. Tests are the `.ll` corpus. Not a `matrix-full` column.
 4. **Swap the ELF steps.** `assemble_objects` calls razm. `compile_ll_to_obj` and `ensure_runtime_object` call rllvm for small PIC, large, and both shims. Hosted `-O2` objects stay on clang until rllvm optimizes, and kernel-model objects until its frames fit the kernel's 4 KiB stacks ([Optimization bar](#optimization-bar)). UEFI still calls clang and `lld-link`. This phase edits `build_pipeline.py`. It waits until phases 2 and 3 are green, and it is a separate change. Its entry criteria, routing, and cache rules are in [Cutover](#cutover).
-   Done by AGAST #4808: `projects/ritz/producers.py` chooses the program, and `tests/test_oracle.py` keeps the frozen corpus equal to the tree's `.s` files, since razm has no per-file fallback.
+   Done by AGAST #4808: `projects/ritz/producers.py` chooses the program, and `tests/test_oracle.py` keeps the frozen corpus equal to the tree's `.s` files, since razm has no per-file fallback. AGAST #4983 moved the UEFI modules to rllvm ([UEFI](#uefi)); their link stays on `lld-link`.
 5. **rld.** Implement the linker above. Then `link_hosted` and `link_freestanding_elf` call it. UEFI still calls `lld-link`.
 6. **Run the tools on Indium.** razm first: Indium has no GNU `as`, and the kernel `.s` files are its input. rllvm after phase 3 is green. Out of scope until phases 2–5 produce objects and executables on Linux. Harland-targeted objects are in scope from phase 2; executing either program under Indium is not.
 
@@ -621,7 +650,7 @@ The frozen corpus stays the routine test. Before the switch, a survey runs rllvm
 Clang fallback is intended, and it is explicit:
 
 - rllvm exits 0 on success. It exits 2 when the input is outside the subset, and stderr names the file, line, and construct. It exits 1 on any other failure.
-- rllvm gets the small-PIC and large profiles' modules and both shims. A hosted module's `-O2` compile goes to clang without trying rllvm, because v1 is `-O0` and hosted suites ran 20x or more slower on its objects. A kernel-model compile does too, because v1's frames overflowed harland's 4 KiB kernel stacks ([Optimization bar](#optimization-bar)). Each moves to rllvm once rllvm meets that bar.
+- rllvm gets the small-PIC and large profiles' modules, both shims, and the UEFI bins' modules (AGAST #4983). A hosted module's `-O2` compile goes to clang without trying rllvm, because v1 is `-O0` and hosted suites ran 20x or more slower on its objects. A kernel-model compile does too, because v1's frames overflowed harland's 4 KiB kernel stacks ([Optimization bar](#optimization-bar)). Each moves to rllvm once rllvm meets that bar.
 - On exit 2, the pipeline compiles that file with clang using the same flags and prints one line naming the file and construct. Exit 1, a signal, or a timeout is a build failure with no fallback, under AGAST #1731's rule that object failures are never silent.
 - The 256-bit-vector boundary rule in [ABI](#abi) makes the fallback safe: a signature that clang and rllvm lower differently keeps both sides of the call on clang.
 - `RITZ_OBJ_PRODUCER=clang` sends every file to clang. It is the switch to back out. `assemble_objects` has the same switch, `RITZ_ASM_PRODUCER=as`, and no per-file fallback: razm accepts the whole corpus or the switch stays off.
@@ -631,7 +660,7 @@ Clang fallback is intended, and it is explicit:
 
 A warm build must exercise the selected tool, so the producer is part of every cache key:
 
-- `cas_module_key` adds `producer` to its flags. For a compile routed to rllvm, that is the sha256 of the rllvm binary, the sha256 of the razm library it was built with, and the first line of `clang --version`, the last because exit 2 sends a file to clang. For one that goes straight to clang (hosted `-O2`, kernel model, UEFI, or anything under `RITZ_OBJ_PRODUCER=clang`), it is clang's line alone. A hash, not a version string: during fast iteration the binary changes far more often than any version number.
+- `cas_module_key` adds `producer` to its flags. For a compile routed to rllvm, that is the sha256 of the rllvm binary, the sha256 of the razm library it was built with, and the first line of `clang --version`, the last because exit 2 sends a file to clang. For one that goes straight to clang (hosted `-O2`, kernel model, or anything under `RITZ_OBJ_PRODUCER=clang`), it is clang's line alone. A hash, not a version string: during fast iteration the binary changes far more often than any version number.
 - `freestanding_provenance` records the razm binary's sha256 next to each `.s` file, so a rebuilt razm relinks.
 - `ensure_runtime_object` keeps its mtime check and adds a stamp file, `<obj>.producer`, holding the same producer identity. A missing or different stamp rebuilds the shim. The object is still built into a private temp file and published with `os.replace`. The stamp is written after the object is replaced, so a concurrent reader at worst sees a new object with an old stamp and rebuilds it again, and never sees an old object with a new stamp.
 - `compile_ll_to_obj` keeps its cleanup: a failed compile, by rllvm or by the clang fallback, unlinks the partial object. rllvm runs under the same timeout and address-space bounds as clang.
@@ -642,5 +671,5 @@ A warm build must exercise the selected tool, so the producer is part of every c
 - A full LLVM IR language, other architectures, debug info, LTO.
 - A general GNU `as`. razm assembles the dialect in this document, not every gas directive.
 - Editing the ritz1 emitter or the IR it emits.
-- UEFI COFF in rllvm or rld.
+- PE32+ output from rld (see [UEFI](#uefi)).
 - Registering rllvm on the stack matrix, or requiring `./rz build --all` for an rllvm change.

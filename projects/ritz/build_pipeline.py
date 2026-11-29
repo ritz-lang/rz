@@ -311,13 +311,13 @@ def compile_ll_to_obj(ll_path: Path, obj_path: Path, src: Path,
     `flags` are the target's object flags (`Target.obj_flags`), the hosted
     OBJ_CLANG_FLAGS by default. The program is chosen as DESIGN "Routing
     unsupported input" says (producers.py, AGAST #4808): an unoptimized,
-    non-kernel ELF compile (small PIC, large, the shims) goes to rllvm first, with the
-    same flags and bounds; on its exit 2 (outside its subset) one line names
-    the file and construct and clang compiles it. rllvm's exit 1, a signal
-    or a timeout fails the build with no fallback, as does clang failing.
-    UEFI, hosted -O2 (rllvm is v1 -O0), the kernel model (v1's frames
-    overflow 4 KiB kernel stacks) and RITZ_OBJ_PRODUCER=clang go straight
-    to clang.
+    non-kernel compile (small PIC, large, the shims, and UEFI's COFF since
+    AGAST #4983) goes to rllvm first, with the same flags and bounds; on its
+    exit 2 (outside its subset) one line names the file and construct and
+    clang compiles it. rllvm's exit 1, a signal or a timeout fails the build
+    with no fallback, as does clang failing. Hosted -O2 (rllvm is v1 -O0),
+    the kernel model (v1's frames overflow 4 KiB kernel stacks) and
+    RITZ_OBJ_PRODUCER=clang go straight to clang.
 
     On failure, increments CLANG_OBJ_FAILURES, unlinks the partial object and
     returns a message naming the program, the file, the exit status (or
@@ -1959,7 +1959,7 @@ def compile_library(lib: LibraryConfig, out_dir: Path, *, keep_artifacts: bool =
 
 
 # The triple a `*-uefi` [[bin]]'s modules compile for: the Windows x64 ABI,
-# COFF objects for lld-link.
+# COFF objects (rllvm's, or clang's on its exit 2) for lld-link.
 UEFI_TRIPLE = "x86_64-unknown-windows-gnu"
 
 

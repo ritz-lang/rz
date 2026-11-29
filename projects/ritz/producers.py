@@ -1,9 +1,10 @@
 """Which program writes each object a build links (AGAST #4808).
 
-projects/razm/DESIGN.md "Cutover": an unoptimized ELF `.ll` (the small-PIC
-and large profiles' modules, both `_start` shims) goes to rllvm, and a
-freestanding bin's `.s` goes to razm. Both write relocatable ELF64 that the
-same linkers take. A hosted module's `-O2` object stays on clang until rllvm
+projects/razm/DESIGN.md "Cutover": an unoptimized `.ll` (the small-PIC
+and large profiles' modules, both `_start` shims, and a UEFI bin's modules)
+goes to rllvm, and a freestanding bin's `.s` goes to razm. They write
+relocatable ELF64 that the same linkers take, or for UEFI the COFF that
+lld-link takes (DESIGN "UEFI", AGAST #4983). A hosted module's `-O2` object stays on clang until rllvm
 optimizes (`is_optimized`), and a kernel-model one until its frames fit the
 kernel's stacks (`is_kernel`). Routing:
 
@@ -14,9 +15,8 @@ kernel's stacks (`is_kernel`). Routing:
   same flags, after one line naming the file and the construct.
 * rllvm exit 1, a signal or a timeout: a build failure, with no fallback
   (AGAST #1731: an object failure is never silent).
-* UEFI (a `--target` naming uefi or windows) stays on clang, which writes
-  the COFF lld-link takes; so do an optimized (hosted `-O2`) compile and a
-  kernel-model (`-mcmodel=kernel`) one.
+* An optimized (hosted `-O2`) compile and a kernel-model
+  (`-mcmodel=kernel`) one stay on clang.
 
 The back-out switches are RITZ_OBJ_PRODUCER=clang (every `.ll` to clang)
 and RITZ_ASM_PRODUCER=as (every `.s` to `as --64`). razm has no per-file
@@ -114,17 +114,6 @@ def asm_producer() -> str:
     return _choice(ASM_PRODUCER_ENV, ASM_PRODUCERS)
 
 
-def is_coff(flags) -> bool:
-    """True for a UEFI object (`--target=x86_64-unknown-windows-gnu`): COFF,
-    which only clang writes."""
-    for flag in flags:
-        if flag.startswith("--target="):
-            triple = flag.split("=", 1)[1].lower()
-            if "uefi" in triple or "windows" in triple:
-                return True
-    return False
-
-
 # The optimization levels clang runs its pass pipeline at. rllvm's v1
 # lowering is -O0 whatever level it is given (DESIGN "Optimization bar").
 OPTIMIZED = ("-O1", "-O2", "-O3", "-Os", "-Oz")
@@ -150,9 +139,9 @@ def is_kernel(flags) -> bool:
 
 def routes_to_rllvm(flags) -> bool:
     """Whether a `.ll` compiled with `flags` goes to rllvm first: an
-    unoptimized, non-kernel ELF compile (the small-PIC and large profiles,
-    both shims), when RITZ_OBJ_PRODUCER does not say clang."""
-    return (obj_producer() == "rllvm" and not is_coff(flags)
+    unoptimized, non-kernel compile (the small-PIC and large profiles, both
+    shims, UEFI's COFF), when RITZ_OBJ_PRODUCER does not say clang."""
+    return (obj_producer() == "rllvm"
             and not is_optimized(flags) and not is_kernel(flags))
 
 

@@ -9,8 +9,8 @@ anything:
   clang, same flags, after one line naming the file and construct; exit 1,
   a signal or a timeout fails the build with no fallback, and unlinks the
   partial object; rllvm runs under clang's address-space cap;
-* the switches: RITZ_OBJ_PRODUCER=clang, RITZ_ASM_PRODUCER=as; UEFI is
-  always clang;
+* the switches: RITZ_OBJ_PRODUCER=clang, RITZ_ASM_PRODUCER=as; UEFI goes
+  to rllvm like a small-PIC module, with clang on its exit 2 (AGAST #4983);
 * the keys: the producer is in cas_module_key, cas_harness_key, both
   binary provenances (razm's sha256 next to each .s), and the shim's
   `<obj>.producer` stamp, written after the object is replaced.
@@ -41,7 +41,9 @@ PIC = ["-c", "--target=x86_64-unknown-none", "-ffreestanding", "-fno-builtin",
 # Harland's kernel modules: clang's until rllvm's frames fit 4 KiB stacks.
 KERNEL = ["-c", "--target=x86_64-none-elf", "-ffreestanding", "-fno-builtin",
           "-march=native", "-msha", "-mcmodel=kernel", "-mno-red-zone"]
-UEFI = ["-c", "--target=x86_64-unknown-windows-gnu", "-fshort-wchar"]
+# A `*-uefi` bin's modules (freestanding_target): COFF, the Win64 ABI.
+UEFI = ["-c", "--target=x86_64-unknown-windows-gnu", "-fshort-wchar",
+        "-mno-red-zone", "-fno-stack-protector", "-ffreestanding"]
 
 # A fake tool: logs argv (and its RLIMIT_AS) as one JSON line, then acts on
 # $FAKE_<NAME>_MODE: ok (write the -o file), unsupported (exit 2 with
@@ -223,7 +225,29 @@ def test_kernel_model_stays_on_clang(build, fakes, tmp_path):
     assert set(producers.obj_identity(KERNEL)) == {"clang"}
 
 
-def test_uefi_stays_on_clang(build, fakes, tmp_path):
+def test_uefi_goes_to_rllvm(build, fakes, tmp_path):
+    """rllvm writes COFF for a UEFI module (AGAST #4983), with the flags
+    clang gets, unchanged."""
+    ll, obj = _ll(tmp_path)
+    assert build.compile_ll_to_obj(ll, obj, ll, UEFI) is None
+    calls = fakes.calls()
+    assert [c["tool"] for c in calls] == ["rllvm"]
+    assert calls[0]["args"] == [*UEFI, str(ll), "-o", str(obj)]
+
+
+def test_uefi_exit_2_falls_back_to_clang(build, fakes, tmp_path, monkeypatch,
+                                         capsys):
+    monkeypatch.setenv("FAKE_RLLVM_MODE", "unsupported")
+    ll, obj = _ll(tmp_path)
+    assert build.compile_ll_to_obj(ll, obj, ll, UEFI) is None
+    calls = fakes.calls()
+    assert [c["tool"] for c in calls] == ["rllvm", "clang"]
+    assert calls[1]["args"] == calls[0]["args"]
+    assert "compiled by clang" in capsys.readouterr().err
+
+
+def test_uefi_under_the_switch_is_clang(build, fakes, tmp_path, monkeypatch):
+    monkeypatch.setenv("RITZ_OBJ_PRODUCER", "clang")
     ll, obj = _ll(tmp_path)
     assert build.compile_ll_to_obj(ll, obj, ll, UEFI) is None
     assert [c["tool"] for c in fakes.calls()] == ["clang"]
@@ -357,7 +381,7 @@ def test_obj_identity_names_every_producer(fakes):
     routed = producers.obj_identity(PIC)
     assert set(routed) == {"rllvm", "razm_lib", "clang"}
     assert routed["rllvm"] == producers.sha256_file(fakes.bin / "rllvm")
-    assert set(producers.obj_identity(UEFI)) == {"clang"}
+    assert set(producers.obj_identity(UEFI)) == {"rllvm", "razm_lib", "clang"}
     assert set(producers.obj_identity(HOSTED)) == {"clang"}, "hosted -O2 is clang's"
 
 

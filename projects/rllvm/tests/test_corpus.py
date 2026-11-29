@@ -28,6 +28,8 @@ RUNS = {
     "intrin_run": (["hosted/intrin_run.ll"], 1),
     "asm_run": (["hosted/asm_run.ll"], 0),
     "abi": (["hosted/abi_a.ll", "hosted/abi_b.ll"], 0),
+    # The Win64 ABI through win64cc in ELF modules (DESIGN.md "UEFI").
+    "win64": (["hosted/win64_a.ll", "hosted/win64_b.ll"], 0),
     "comdat": (["hosted/comdat_a.ll", "hosted/comdat_b.ll"], 0),
     "weak_strong": (["hosted/weak_strong.ll"], 7),
     # The same sources through ritz0's typed-pointer dialect (#5038).
@@ -53,9 +55,11 @@ FREESTANDING = {
     "ritz0/pic.ll": (None, True),
 }
 # Entries rllvm must compile: exit 2 on one is a failure, never an xfail.
-# abi_a/abi_b: the call ABI (#4804) linked against clang's object both ways.
+# abi_a/abi_b: the call ABI (#4804) linked against clang's object both ways;
+# win64_a/win64_b the same for the Win64 ABI UEFI objects use.
 # ritz0/*: the dialect every ritz0 freestanding build hands rllvm (#5038).
 REQUIRED = {"hosted/abi_a.ll", "hosted/abi_b.ll",
+            "hosted/win64_a.ll", "hosted/win64_b.ll",
             *(e.rel for e in c.entries() if e.rel.startswith("ritz0/"))}
 LINUX_SHIM = "hosted/shim.ll"
 HARLAND_SHIM = "freestanding/harland_start.ll"
@@ -203,6 +207,16 @@ def test_rllvm_abi_both_directions(build, oracle_runs, rllvm, tmp_path, rllvm_si
             if rllvm_side in (side, "both") else build.clang(f"hosted/{side}.ll")
             for side in ("abi_a", "abi_b")]
     assert c.run(build.hosted(objs, f"abi.{rllvm_side}")) == oracle_runs["abi"]
+
+
+@pytest.mark.parametrize("rllvm_side", ["win64_a", "win64_b", "both"])
+def test_rllvm_win64_both_directions(build, oracle_runs, rllvm, tmp_path, rllvm_side):
+    # win64_a keeps values in %rsi across Win64 calls under clang -O2, so an
+    # rllvm callee that clobbered it would print a different sum.
+    objs = [rllvm_compile(rllvm, f"hosted/{side}.ll", tmp_path)
+            if rllvm_side in (side, "both") else build.clang(f"hosted/{side}.ll")
+            for side in ("win64_a", "win64_b")]
+    assert c.run(build.hosted(objs, f"win64.{rllvm_side}")) == oracle_runs["win64"]
 
 
 @pytest.mark.parametrize("mix", ["both", "a_only", "b_only"])

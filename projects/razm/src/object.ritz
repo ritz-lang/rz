@@ -1,10 +1,11 @@
-# Object: the ELF64 relocatable writer, holding sections, symbols, COMDAT
-# groups and fixups (DESIGN.md "Library", "Object contract").
+# Object: the ELF64 and COFF relocatable writer, holding sections, symbols,
+# COMDAT groups and fixups (DESIGN.md "Library", "Object contract").
 #
 # A PC-relative or PLT fixup to a local symbol in its own section is applied
-# to the bytes. Every other fixup is a RELA relocation: against the section
+# to the bytes. Every other fixup is a relocation: against the section
 # symbol plus the target's offset when the target is a defined local, else
-# against the target itself.
+# against the target itself. ELF keeps the addend in the RELA entry; COFF
+# stores it in the field.
 import ritzlib.errno { Errno }
 import ritzlib.fs { write_file }
 import ritzlib.gvec { Vec, vec_new }
@@ -16,6 +17,7 @@ import ritzlib.string { String, string_from }
 import ritzlib.strview { StrView }
 import razm.fixup { Fixup, FixupKind }
 import razm.elf
+import razm.coff
 
 # Symbol.section for a symbol with no section.
 const UNDEFINED: i64 = -1
@@ -51,6 +53,7 @@ pub enum ObjectError
     FixupOverflow           # a resolved value does not fit its field
     UndefinedLabel          # a `.L` symbol that is used and never defined
     TooManySections
+    WeakSymbol              # COFF: a weak definition in an object with no strong global to name its default
     Io(Errno)
 
 pub struct SectionId
@@ -91,7 +94,8 @@ struct Group
 struct Relocation
     section: i64
     at: i64
-    rtype: i64
+    kind: FixupKind
+    width: i64
     symbol: i64
     via: i64
     addend: i64
@@ -148,6 +152,31 @@ fn reloc_type(kind: FixupKind, width: i64) -> Option<i64>
         Plt => if width == 4 then Some(R_X86_64_PLT32) else None
         GotPcRelx => if width == 4 then Some(R_X86_64_REX_GOTPCRELX) else None
 
+# The COFF relocation type for a field, or None when there is none.
+fn coff_reloc_type(kind: FixupKind, width: i64) -> Option<i64>
+    match kind
+        Absolute =>
+            if width == 4
+                return Some(IMAGE_REL_AMD64_ADDR32)
+            if width == 8
+                return Some(IMAGE_REL_AMD64_ADDR64)
+            None
+        AbsoluteSigned => if width == 4 then Some(IMAGE_REL_AMD64_ADDR32) else None
+        PcRelative => if width == 4 then Some(IMAGE_REL_AMD64_REL32) else None
+        Plt => if width == 4 then Some(IMAGE_REL_AMD64_REL32) else None
+        GotPcRelx => None
+
+# The value a COFF field stores for a relocation's ELF-style addend: REL32
+# is S + stored - (P + 4), where ELF's PC32 is S + A - P.
+fn coff_stored(rtype: i64, addend: i64) -> i64
+    if rtype == IMAGE_REL_AMD64_REL32 then addend + 4 else addend
+
+# Whether `v` fits a field of `kind`: signed, or for Absolute either way.
+fn fits_field(kind: FixupKind, v: i64, width: i64) -> bool
+    if width >= 8 or fits_signed(v, width)
+        return true
+    kind == FixupKind.Absolute and v >= 0 and v < (1 << (width * 8))
+
 # Whether the fixup is applied here when its target is a local in its section.
 fn resolves_locally(kind: FixupKind) -> bool
     match kind
@@ -179,6 +208,19 @@ fn type_bits(t: SymbolType) -> i64
         Data => STT_OBJECT
         Func => STT_FUNC
 
+# A COFF section's characteristics, less its alignment and COMDAT bits.
+fn coff_section_bits(kind: SectionKind, f: SectionFlags) -> i64
+    var bits: i64 = IMAGE_SCN_MEM_READ
+    if f.exec
+        bits = bits | IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE
+    else if kind == SectionKind.Nobits
+        bits = bits | IMAGE_SCN_CNT_UNINITIALIZED_DATA | IMAGE_SCN_MEM_WRITE
+    else
+        bits = bits | IMAGE_SCN_CNT_INITIALIZED_DATA
+    if f.write
+        bits = bits | IMAGE_SCN_MEM_WRITE
+    bits
+
 fn section_flag_bits(f: SectionFlags) -> i64
     var bits: i64 = 0
     if f.alloc
@@ -195,6 +237,11 @@ fn header(out: @&Vec<u8>, name: i64, stype: i64, flags: i64, link: i64, info: i6
     let offset: i64 = out.len
     out.push_span(body)
     SectionHeader { name: name, stype: stype, flags: flags, addr: 0, offset: offset, size: body.len, link: link, info: info, align: align, entsize: entsize }
+
+fn save_bytes(path: StrView, bytes: @Vec<u8>) -> Result<i64, ObjectError>
+    match write_file(path, span_from_vec<u8>(bytes).as_strview())
+        Ok(n) => Ok(n)
+        Err(e) => Err(ObjectError.Io(e))
 
 impl Object
     # A new, empty section. Its alignment starts at 1.
@@ -387,20 +434,37 @@ impl Object
                     return Err(ObjectError.FixupOverflow)
                 patch_le(data, base[f.section] + f.at, v, f.width)
                 continue
-            let rtype: i64 = match reloc_type(f.kind, f.width)
-                Some(r) => r
-                None => return Err(ObjectError.NoRelocation)
             # A defined local goes through its section's symbol.
             let via_section: bool = local and t.section >= 0
             relocs.push(Relocation {
                 section: f.section,
                 at: f.at,
-                rtype: rtype,
+                kind: f.kind,
+                width: f.width,
                 symbol: if via_section then -1 else f.symbol,
                 via: t.section,
                 addend: if via_section then t.value + f.addend else f.addend
             })
         Ok(relocs)
+
+    # Which symbols are written: any not a `.L` label, and a label a
+    # relocation names itself; an undefined local only when it is used.
+    # A weak definition outside a COMDAT group: COFF writes it as a weak
+    # external with a default (to_coff_bytes).
+    fn is_weak_alias(self: @Object, s: i64) -> bool
+        let sym: @Symbol = self.sym(s)
+        sym.binding == Binding.Weak and sym.section >= 0 and self.sec(sym.section).group < 0
+
+    fn written(self: @Object, relocs: @Vec<Relocation>) -> Vec<bool>
+        var written: Vec<bool> = vec_new<bool>()
+        for s in 0..self.symbols.len
+            let sym: @Symbol = self.sym(s)
+            let undefined_unused: bool = sym.section == UNDEFINED and not sym.referenced and sym.binding == Binding.Local
+            written.push(not self.is_label(s) and not undefined_unused)
+        for r in 0..relocs.len
+            if relocs[r].symbol >= 0
+                written[relocs[r].symbol] = true
+        written
 
     # The whole object file.
     pub fn to_bytes(self: @Object) -> Result<Vec<u8>, ObjectError>
@@ -437,16 +501,7 @@ impl Object
         if shnum >= SHN_LORESERVE
             return Err(ObjectError.TooManySections)
 
-        # Which symbols are written: any not a `.L` label, and a label a
-        # relocation names itself.
-        var written: Vec<bool> = vec_new<bool>()
-        for s in 0..self.symbols.len
-            let sym: @Symbol = self.sym(s)
-            let undefined_unused: bool = sym.section == UNDEFINED and not sym.referenced and sym.binding == Binding.Local
-            written.push(not self.is_label(s) and not undefined_unused)
-        for r in 0..relocs.len
-            if relocs[r].symbol >= 0
-                written[relocs[r].symbol] = true
+        let written: Vec<bool> = self.written(@relocs)
 
         # Symbol indices: null, one section symbol per section, the locals,
         # then the globals; sh_info is the first global.
@@ -519,7 +574,10 @@ impl Object
                     let rel: @Relocation = @relocs[r]
                     if rel.section == i
                         let target: i64 = if rel.symbol < 0 then 1 + rel.via else sym_index[rel.symbol]
-                        push_rela(@&rela, RelaEntry { offset: rel.at, rtype: rel.rtype, symbol: target, addend: rel.addend })
+                        let rtype: i64 = match reloc_type(rel.kind, rel.width)
+                            Some(t) => t
+                            None => return Err(ObjectError.NoRelocation)
+                        push_rela(@&rela, RelaEntry { offset: rel.at, rtype: rtype, symbol: target, addend: rel.addend })
                 var rname: String = string_from(".rela")
                 rname.push_str(s.name.as_view())
                 let rn: i64 = add_name(@&shstrtab, rname.as_view())
@@ -550,9 +608,143 @@ impl Object
         patch_le(@&out, 62, shstrtab_index, 2)
         Ok(out)
 
+    # The whole object file as COFF, for lld-link (a UEFI image, say).
+    # Symbols: each section's, with its aux record, then the COMDAT
+    # signatures (each leads its section), then the rest.
+    pub fn to_coff_bytes(self: @Object) -> Result<Vec<u8>, ObjectError>
+        let nsec: i64 = self.sections.len
+        if nsec > MAX_SECTIONS
+            return Err(ObjectError.TooManySections)
+        var data: Vec<u8> = vec_new<u8>()
+        var base: Vec<i64> = vec_new<i64>()
+        for i in 0..nsec
+            base.push(data.len)
+            data.push_span(span_from_vec<u8>(@self.sec(i).data))
+        let relocs: Vec<Relocation> = self.resolve(@&data, @base)?
+
+        # Each relocation's type, its addend stored in its field.
+        var rtypes: Vec<i64> = vec_new<i64>()
+        var count: Vec<i64> = vec_new<i64>()
+        for i in 0..nsec
+            count.push(0)
+        for r in 0..relocs.len
+            let rel: @Relocation = @relocs[r]
+            let rtype: i64 = match coff_reloc_type(rel.kind, rel.width)
+                Some(t) => t
+                None => return Err(ObjectError.NoRelocation)
+            let stored: i64 = coff_stored(rtype, rel.addend)
+            if not fits_field(rel.kind, stored, rel.width)
+                return Err(ObjectError.FixupOverflow)
+            patch_le(@&data, base[rel.section] + rel.at, stored, rel.width)
+            rtypes.push(rtype)
+            count[rel.section] += 1
+
+        var written: Vec<bool> = self.written(@relocs)
+        # A weak definition outside a group is a weak external whose default
+        # is `.weak.<name>.default.<suffix>`, as clang writes it: the suffix is
+        # the first strong global, which no other object defines.
+        var suffix: StrView = ""
+        for s in 0..self.symbols.len
+            let sym: @Symbol = self.sym(s)
+            if suffix.len == 0 and written[s] and sym.section >= 0 and sym.binding == Binding.Global
+                suffix = sym.name.as_view()
+        for s in 0..self.symbols.len
+            if written[s] and self.is_weak_alias(s) and suffix.len == 0
+                return Err(ObjectError.WeakSymbol)
+
+        # Symbol indices: two records per section, then the signatures,
+        # then the rest in definition order.
+        var sym_index: Vec<i64> = vec_new<i64>()
+        for s in 0..self.symbols.len
+            sym_index.push(-1)
+        var order: Vec<i64> = vec_new<i64>()
+        var nsym: i64 = 2 * nsec
+        for g in 0..self.groups.len
+            let sig: i64 = self.groups[g].signature
+            written[sig] = true
+            if sym_index[sig] < 0
+                sym_index[sig] = nsym
+                order.push(sig)
+                nsym += 1
+        for s in 0..self.symbols.len
+            if written[s] and sym_index[s] < 0
+                sym_index[s] = nsym
+                order.push(s)
+                # A weak alias is three records: itself, its aux, its default.
+                nsym += if self.is_weak_alias(s) then 3 else 1
+
+        # After the headers: each section's bytes then its relocations, the
+        # symbol table, the string table.
+        let start: i64 = FILE_HEADER_SIZE + SECTION_HEADER_SIZE * nsec
+        var strtab: Vec<u8> = strtab_new()
+        var headers: Vec<u8> = vec_new<u8>()
+        var body: Vec<u8> = vec_new<u8>()
+        for i in 0..nsec
+            let s: @Section = self.sec(i)
+            var raw: i64 = 0
+            if s.kind == SectionKind.Progbits
+                raw = start + body.len
+                body.push_span(span_from_vec<u8>(@data).slice(base[i], base[i] + s.size))
+            let n: i64 = count[i]
+            let relocs_at: i64 = if n > 0 then start + body.len else 0
+            var flags: i64 = coff_section_bits(s.kind, s.flags) | align_bits(s.align)
+            if s.group >= 0
+                flags = flags | IMAGE_SCN_LNK_COMDAT
+            var nfield: i64 = n
+            if n > MAX_RELOCS
+                # The real count, the marker included, is the first record's.
+                flags = flags | IMAGE_SCN_LNK_NRELOC_OVFL
+                nfield = MAX_RELOCS
+                push_reloc(@&body, CoffReloc { at: n + 1, symbol: 0, rtype: 0 })
+            for r in 0..relocs.len
+                let rel: @Relocation = @relocs[r]
+                if rel.section == i
+                    let target: i64 = if rel.symbol < 0 then 2 * rel.via else sym_index[rel.symbol]
+                    push_reloc(@&body, CoffReloc { at: rel.at, symbol: target, rtype: rtypes[r] })
+            let name: String = section_name(@&strtab, s.name.as_view())
+            push_section_header(@&headers, CoffSection { name: name.as_view(), size: s.size, data: raw, relocs_at: relocs_at, relocs: nfield, flags: flags })
+
+        let symtab: i64 = start + body.len
+        for i in 0..nsec
+            let s: @Section = self.sec(i)
+            push_symbol(@&body, @&strtab, s.name.as_view(), CoffSymbol { value: 0, section: i + 1, stype: IMAGE_SYM_TYPE_NULL, class: IMAGE_SYM_CLASS_STATIC, aux: 1 })
+            let nrel: i64 = if count[i] > MAX_RELOCS then MAX_RELOCS else count[i]
+            let selection: i64 = if s.group >= 0 then IMAGE_COMDAT_SELECT_ANY else 0
+            push_section_aux(@&body, SectionAux { size: s.size, relocs: nrel, selection: selection })
+        for k in 0..order.len
+            let sym: @Symbol = self.sym(order[k])
+            var number: i64 = IMAGE_SYM_UNDEFINED
+            var class: i64 = IMAGE_SYM_CLASS_EXTERNAL
+            if sym.section != UNDEFINED
+                number = if sym.section == ABSOLUTE then IMAGE_SYM_ABSOLUTE else sym.section + 1
+                if sym.binding == Binding.Local
+                    class = IMAGE_SYM_CLASS_STATIC
+            let stype: i64 = if sym.stype == SymbolType.Func then IMAGE_SYM_DTYPE_FUNCTION else IMAGE_SYM_TYPE_NULL
+            if self.is_weak_alias(order[k])
+                push_symbol(@&body, @&strtab, sym.name.as_view(), CoffSymbol { value: 0, section: IMAGE_SYM_UNDEFINED, stype: stype, class: IMAGE_SYM_CLASS_WEAK_EXTERNAL, aux: 1 })
+                push_weak_aux(@&body, sym_index[order[k]] + 2)
+                var default_name: String = string_from(".weak.")
+                default_name.push_str(sym.name.as_view())
+                default_name.push_str(".default.")
+                default_name.push_str(suffix)
+                push_symbol(@&body, @&strtab, default_name.as_view(), CoffSymbol { value: sym.value, section: number, stype: stype, class: IMAGE_SYM_CLASS_EXTERNAL, aux: 0 })
+                continue
+            push_symbol(@&body, @&strtab, sym.name.as_view(), CoffSymbol { value: sym.value, section: number, stype: stype, class: class, aux: 0 })
+        strtab_finish(@&strtab)
+        body.push_span(span_from_vec<u8>(@strtab))
+
+        var out: Vec<u8> = vec_new<u8>()
+        push_file_header(@&out, FileHeader { sections: nsec, symtab: symtab, symbols: nsym })
+        out.push_span(span_from_vec<u8>(@headers))
+        out.push_span(span_from_vec<u8>(@body))
+        Ok(out)
+
     # Write the object to `path`; the number of bytes written.
     pub fn write(self: @Object, path: StrView) -> Result<i64, ObjectError>
         let bytes: Vec<u8> = self.to_bytes()?
-        match write_file(path, span_from_vec<u8>(@bytes).as_strview())
-            Ok(n) => Ok(n)
-            Err(e) => Err(ObjectError.Io(e))
+        save_bytes(path, @bytes)
+
+    # Write the object as COFF to `path`; the number of bytes written.
+    pub fn write_coff(self: @Object, path: StrView) -> Result<i64, ObjectError>
+        let bytes: Vec<u8> = self.to_coff_bytes()?
+        save_bytes(path, @bytes)

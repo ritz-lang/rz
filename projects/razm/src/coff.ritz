@@ -1,0 +1,172 @@
+# COFF x86-64 object records (PE/COFF spec, "COFF File Header" onwards) and
+# their little-endian encoding, for Object's UEFI writer.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import razm.elf { push_le, patch_le, add_name }
+
+pub const IMAGE_FILE_MACHINE_AMD64: i64 = 0x8664
+
+pub const FILE_HEADER_SIZE: i64 = 20
+pub const SECTION_HEADER_SIZE: i64 = 40
+pub const SYMBOL_SIZE: i64 = 18
+pub const RELOC_SIZE: i64 = 10
+pub const NAME_SIZE: i64 = 8
+
+pub const IMAGE_SCN_CNT_CODE: i64 = 0x20
+pub const IMAGE_SCN_CNT_INITIALIZED_DATA: i64 = 0x40
+pub const IMAGE_SCN_CNT_UNINITIALIZED_DATA: i64 = 0x80
+pub const IMAGE_SCN_LNK_COMDAT: i64 = 0x1000
+pub const IMAGE_SCN_LNK_NRELOC_OVFL: i64 = 0x01000000
+pub const IMAGE_SCN_MEM_EXECUTE: i64 = 0x20000000
+pub const IMAGE_SCN_MEM_READ: i64 = 0x40000000
+pub const IMAGE_SCN_MEM_WRITE: i64 = 0x80000000
+pub const IMAGE_SCN_ALIGN_SHIFT: i64 = 20
+pub const MAX_ALIGN: i64 = 8192
+
+# The most sections a symbol's 16-bit SectionNumber can name.
+pub const MAX_SECTIONS: i64 = 0xfeff
+# NumberOfRelocations' limit; more set IMAGE_SCN_LNK_NRELOC_OVFL.
+pub const MAX_RELOCS: i64 = 0xffff
+
+pub const IMAGE_SYM_UNDEFINED: i64 = 0
+pub const IMAGE_SYM_ABSOLUTE: i64 = -1
+pub const IMAGE_SYM_TYPE_NULL: i64 = 0
+pub const IMAGE_SYM_DTYPE_FUNCTION: i64 = 0x20
+pub const IMAGE_SYM_CLASS_EXTERNAL: i64 = 2
+pub const IMAGE_SYM_CLASS_STATIC: i64 = 3
+pub const IMAGE_SYM_CLASS_WEAK_EXTERNAL: i64 = 105
+# A weak external resolves to its default when no strong definition exists.
+pub const IMAGE_WEAK_EXTERN_SEARCH_ALIAS: i64 = 3
+pub const IMAGE_COMDAT_SELECT_ANY: i64 = 2
+
+pub const IMAGE_REL_AMD64_ADDR64: i64 = 1
+pub const IMAGE_REL_AMD64_ADDR32: i64 = 2
+pub const IMAGE_REL_AMD64_REL32: i64 = 4
+
+# The COFF file header.
+pub struct FileHeader
+    sections: i64
+    symtab: i64     # PointerToSymbolTable
+    symbols: i64    # NumberOfSymbols, aux records included
+
+# One section header; `name` is the 8-byte name field's text, the section's
+# own name or "/N" into the string table.
+pub struct CoffSection
+    name: StrView
+    size: i64
+    data: i64       # PointerToRawData
+    relocs_at: i64  # PointerToRelocations
+    relocs: i64     # NumberOfRelocations
+    flags: i64
+
+# One symbol record, less its name (push_symbol takes that).
+pub struct CoffSymbol
+    value: i64
+    section: i64    # 1-based, or IMAGE_SYM_UNDEFINED / IMAGE_SYM_ABSOLUTE
+    stype: i64
+    class: i64
+    aux: i64        # NumberOfAuxSymbols
+
+# A section symbol's aux record (Auxiliary Format 5).
+pub struct SectionAux
+    size: i64
+    relocs: i64
+    selection: i64
+
+# One relocation record.
+pub struct CoffReloc
+    at: i64         # VirtualAddress
+    symbol: i64     # SymbolTableIndex
+    rtype: i64
+
+pub fn push_file_header(out: @&Vec<u8>, h: FileHeader)
+    push_le(out, IMAGE_FILE_MACHINE_AMD64, 2)
+    push_le(out, h.sections, 2)
+    push_le(out, 0, 4)              # TimeDateStamp
+    push_le(out, h.symtab, 4)
+    push_le(out, h.symbols, 4)
+    push_le(out, 0, 2)              # SizeOfOptionalHeader
+    push_le(out, 0, 2)              # Characteristics
+
+# `name`, NUL-padded to the 8-byte field; the caller keeps it within 8.
+fn push_short_name(out: @&Vec<u8>, name: StrView)
+    out.push_view(name)
+    for i in name.len..NAME_SIZE
+        out.push(0)
+
+# A section header's name field: the name itself when it fits, else "/N",
+# N its decimal offset in `strtab`.
+pub fn section_name(strtab: @&Vec<u8>, name: StrView) -> String
+    if name.len <= NAME_SIZE
+        return string_from(name)
+    var s: String = string_from("/")
+    s.push_i64(add_name(strtab, name))
+    s
+
+pub fn push_section_header(out: @&Vec<u8>, h: CoffSection)
+    push_short_name(out, h.name)
+    push_le(out, 0, 4)              # VirtualSize
+    push_le(out, 0, 4)              # VirtualAddress
+    push_le(out, h.size, 4)
+    push_le(out, h.data, 4)
+    push_le(out, h.relocs_at, 4)
+    push_le(out, 0, 4)              # PointerToLinenumbers
+    push_le(out, h.relocs, 2)
+    push_le(out, 0, 2)              # NumberOfLinenumbers
+    push_le(out, h.flags, 4)
+
+# A symbol `name`: inline when it fits 8 bytes, else four zero bytes and its
+# offset in `strtab`.
+pub fn push_symbol(out: @&Vec<u8>, strtab: @&Vec<u8>, name: StrView, s: CoffSymbol)
+    if name.len <= NAME_SIZE
+        push_short_name(out, name)
+    else
+        push_le(out, 0, 4)
+        push_le(out, add_name(strtab, name), 4)
+    push_le(out, s.value, 4)
+    push_le(out, s.section, 2)
+    push_le(out, s.stype, 2)
+    out.push(s.class as u8)
+    out.push(s.aux as u8)
+
+pub fn push_section_aux(out: @&Vec<u8>, a: SectionAux)
+    push_le(out, a.size, 4)
+    push_le(out, a.relocs, 2)
+    push_le(out, 0, 2)              # NumberOfLinenumbers
+    push_le(out, 0, 4)              # CheckSum
+    push_le(out, 0, 2)              # Number: only for ASSOCIATIVE
+    out.push(a.selection as u8)
+    for i in 0..3
+        out.push(0)
+
+# A weak external's aux record (Auxiliary Format 3): the default
+# definition's symbol index, searched as an alias.
+pub fn push_weak_aux(out: @&Vec<u8>, tag: i64)
+    push_le(out, tag, 4)
+    push_le(out, IMAGE_WEAK_EXTERN_SEARCH_ALIAS, 4)
+    for i in 0..10
+        out.push(0)
+
+pub fn push_reloc(out: @&Vec<u8>, r: CoffReloc)
+    push_le(out, r.at, 4)
+    push_le(out, r.symbol, 4)
+    push_le(out, r.rtype, 2)
+
+# The alignment bits of a section's characteristics: log2(align) + 1, at
+# most 8192 bytes.
+pub fn align_bits(align: i64) -> i64
+    var log: i64 = 0
+    while (1 << log) < align and (1 << log) < MAX_ALIGN
+        log += 1
+    (log + 1) << IMAGE_SCN_ALIGN_SHIFT
+
+# An empty string table: its size field, then names from offset 4.
+pub fn strtab_new() -> Vec<u8>
+    var t: Vec<u8> = vec_new<u8>()
+    push_le(@&t, 0, 4)
+    t
+
+# Write the table's size, the size field included, into it.
+pub fn strtab_finish(t: @&Vec<u8>)
+    patch_le(t, 0, t.len, 4)
