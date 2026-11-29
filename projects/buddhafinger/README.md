@@ -54,6 +54,31 @@ file name); with no name the unnamed register is used as before.
 `:reg[isters]` / `:di[splay] [names]` lists them, and Ctrl-R and a name
 types one in Insert mode or on the command line.
 
+## Blocks, repeat and macros
+
+Ctrl-V selects a block: the rectangle of display columns (a tab to its
+stop) between the cursor and where it began, on each line between; `$`
+takes it to every line's end. `d` `x` `c` `y` work on it, its pieces
+going to the register as a block (`b` in `:reg`); `r` and a character
+replaces every selected character (in `v` and `V` too); `I` and `A`
+insert before or after it on every line (`I` skips lines too short to
+reach it, `A` pads them out); `o` and `O` go to the other corners; `gv`
+selects it again. `p` and `P` of a block register put its pieces on the
+lines from the cursor down, at the cursor's column.
+
+`.` repeats the last change with its count (a count typed before it
+replaces it), its register, its motion and what its Insert session
+typed; a Visual change repeats on a selection the same size from the
+cursor. A count before `i` `a` `o` `O` types the text that many times.
+
+`q` and a register (`a`-`z`, `A`-`Z` to append, `0`-`9`, `"`) records
+the keys typed into it, `q` again stops (`recording @a` shows meanwhile);
+`@` and a register plays them, with a count, `@@` the last played and
+`@:` the last command line. The register holds the keys as Vim writes
+them, so `"ap` shows them and yanked text plays. A key that fails (a
+motion that can't move, a search that finds nothing, a key with no
+meaning) stops the playing, which is how a recursive macro ends.
+
 ## Language server
 
 A `.ritz` file starts ritz-lsp as a child process, with `RITZ1` pointing at

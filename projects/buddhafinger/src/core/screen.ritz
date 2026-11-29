@@ -57,6 +57,7 @@ import ritzlib.termsession { TermOut, Style, Color, style_plain }
 
 import core.layout { Rect, rect }
 import core.modes { Mode, mode_label }
+import core.utf8 { utf8_next }
 
 pub struct Size
     rows: i32
@@ -334,6 +335,68 @@ fn unit_at(s: [u8], i: i64, cell: i64, tabs: bool) -> Unit
 fn bad(b: u8) -> Unit
     Unit { len: 1, width: 4, glyph: Glyph.Bad(b) }
 
+# ============================================================================
+# Display columns: the cells a line's code points draw on (AGAST #4974)
+# ============================================================================
+#
+# A Visual Block is a rectangle of cells, as Vim's is of virtual columns:
+# these say where each code point of a line draws, as draw_line does, a tab
+# to its stop. A C1 control's two bytes are one code point here (core.utf8's
+# stepping), drawn as both their cells.
+
+# The cells a code point draws on, both included.
+pub struct Cells
+    first: i64
+    last: i64
+
+# Bytes from..to of a line (to excluded).
+pub struct ByteRange
+    from: i64
+    to: i64
+
+# The cells the code point at byte i of `s`, drawn from cell `cell`, takes.
+fn code_point_width(s: [u8], i: i64, cell: i64) -> i64
+    let end = utf8_next(s, i)
+    var at = i
+    var c = cell
+    while at < end
+        let u = unit_at(s, at, c, true)
+        c += u.width
+        at += u.len
+    c - cell
+
+# The cells the code point starting at byte `byte` of `s` draws on; past the
+# text (byte >= s.len), the one cell after it.
+pub fn cells_of(s: [u8], byte: i64) -> Cells
+    var cell: i64 = 0
+    var i: i64 = 0
+    while i < byte and i < s.len
+        cell += code_point_width(s, i, cell)
+        i = utf8_next(s, i)
+    if i >= s.len
+        return Cells { first: cell, last: cell }
+    Cells { first: cell, last: cell + code_point_width(s, i, cell) - 1 }
+
+# The bytes of the code points of `s` drawing on any of cells left..=right;
+# none (from == to) at the first code point after `left`, or the line's
+# end, when no code point does.
+pub fn bytes_over(s: [u8], left: i64, right: i64) -> ByteRange
+    var cell: i64 = 0
+    var i: i64 = 0
+    var from: i64 = -1
+    while i < s.len
+        let w = code_point_width(s, i, cell)
+        let next = utf8_next(s, i)
+        if cell > right
+            break
+        if cell + w - 1 >= left and from < 0
+            from = i
+        cell += w
+        i = next
+    if from < 0
+        return ByteRange { from: i, to: i }
+    ByteRange { from: from, to: i }
+
 fn hex_digit(n: u8) -> u32
     if n < 10 then ('0' + n) as u32 else ('a' + n - 10) as u32
 
@@ -562,27 +625,54 @@ fn cell_of(cp: @&Checkpoints, source: i64, l: i64, bytes: [u8], byte: i64) -> i6
 # each byte); an end on a line's end selects that line's break. Linewise,
 # the lines from_line..=to_line whole (from_byte 0, to_byte their last
 # line's length).
+#
+# A block (Visual Block, AGAST #4974) is the cells left..=right (display
+# columns, BLOCK_EOL for `$`: to each line's end) of lines
+# from_line..=to_line; its bytes are unused.
 pub struct Selection
     from_line: i64
     from_byte: i64
     to_line: i64
     to_byte: i64
-    lines: bool
+    shape: SelShape
+
+# A selection's shape: code points (v), whole lines (V), or a block of
+# cells (Ctrl-V): its left and right cells, both included.
+pub enum SelShape
+    Chars
+    Lines
+    Block(i64, i64)
+
+# A block's right cell when it runs to each line's end (`$`).
+pub const BLOCK_EOL: i64 = 0x7FFF_FFFF_FFFF_FFFF
 
 impl Selection
     # True when the code point starting at byte `byte` of line l is
-    # selected; `byte` at the line's end stands for its break.
+    # selected; `byte` at the line's end stands for its break. A block's
+    # code points are by cell: covers_cells.
     pub fn covers(self: @Selection, l: i64, byte: i64) -> bool
-        let after_from = l > self.from_line or (l == self.from_line and byte >= self.from_byte)
-        let before_to = l < self.to_line or (l == self.to_line and byte <= self.to_byte)
-        after_from and before_to
+        match self.shape
+            SelShape.Block(_, _) => false
+            SelShape.Chars | SelShape.Lines =>
+                let after_from = l > self.from_line or (l == self.from_line and byte >= self.from_byte)
+                let before_to = l < self.to_line or (l == self.to_line and byte <= self.to_byte)
+                after_from and before_to
+
+    # True when a block covers the code point of line l drawn on `width`
+    # cells from `cell`: any of them.
+    pub fn covers_cells(self: @Selection, l: i64, cell: i64, width: i64) -> bool
+        match self.shape
+            SelShape.Block(left, right) => l >= self.from_line and l <= self.to_line and cell <= right and cell + width - 1 >= left
+            SelShape.Chars | SelShape.Lines => false
 
     # True when the cell after line l's `len` bytes shows as selected: its
-    # break, charwise; linewise only an empty line's, so it shows at all.
+    # break, charwise; linewise only an empty line's, so it shows at all; a
+    # block's never.
     pub fn covers_break(self: @Selection, l: i64, len: i64) -> bool
-        if self.lines
-            return len == 0 and self.covers(l, 0)
-        self.covers(l, len)
+        match self.shape
+            SelShape.Lines => len == 0 and self.covers(l, 0)
+            SelShape.Chars => self.covers(l, len)
+            SelShape.Block(_, _) => false
 
 # Where the window onto the buffer is: the first line shown, the first cell
 # column shown, the cursor (a line and a byte in it), the selection, and
@@ -884,7 +974,7 @@ fn draw_line(scr: @&Screen, win: Rect, r: i64, gutter: i64, l: i64, bytes: [u8],
         if ri < runs.len and runs[ri].start <= sc.byte
             style = runs[ri].style
         var cell_style = unit_style(u, style)
-        if selects(sel, l, sc.byte)
+        if selects(sel, l, sc.byte, sc.cell, u.width)
             cell_style = style_selected(cell_style)
         for k in 0..u.width
             let at = sc.cell + k
@@ -895,9 +985,11 @@ fn draw_line(scr: @&Screen, win: Rect, r: i64, gutter: i64, l: i64, bytes: [u8],
     if sc.done() and sc.cell >= left and sc.cell < end and selects_break(sel, l, bytes.len)
         scr.back.set(row, base + sc.cell - left, Cell { ch: ' ' as u32, style: style_selected(style_text()) })
 
-fn selects(sel: Option<Selection>, l: i64, byte: i64) -> bool
+# True when `sel` covers the unit at `byte` of line l, drawn on `width`
+# cells from `cell`.
+fn selects(sel: Option<Selection>, l: i64, byte: i64, cell: i64, width: i64) -> bool
     match sel
-        Some(s) => s.covers(l, byte)
+        Some(s) => s.covers(l, byte) or s.covers_cells(l, cell, width)
         None => false
 
 fn selects_break(sel: Option<Selection>, l: i64, len: i64) -> bool

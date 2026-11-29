@@ -17,9 +17,13 @@
 #                 Insert mode and on the command line
 #   Counts        before a motion, a command or an operator, and after an
 #                 operator (2d3w: six words); {count}G and {count}gg name a line
-#   Visual        v V (switch shape, or leave), Escape; every motion with
-#                 counts moves the cursor end, o O swap the ends; d x c s y
-#                 and p P on the selection; gv reselects the last one
+#   Visual        v V Ctrl-V (switch shape, or leave), Escape; every motion
+#                 with counts moves the cursor end, o O swap the ends; d x c
+#                 s y, r{char} and p P on the selection; gv reselects the
+#                 last one; in a block $, O, and I A on every line
+#   Repeat        . (with a count, replacing the change's)
+#   Macros        q{reg} ... q records, @{reg} plays (with a count), @@
+#                 the last played, @: the last command line
 #   Undo          u Ctrl-R; an Insert session (with the c that opened it)
 #                 is one undo step
 #   Search        / ? (Vim's regular expressions: ritzlib.regex), n N
@@ -107,6 +111,41 @@
 # line its line breaks go in as CRs, a whole-lines register's last one
 # dropped.
 #
+# Visual Block (AGAST #4974). Ctrl-V selects the rectangle of display
+# columns (core.screen's cells: a tab to its stop) between the cursor and
+# the anchor, on each of their lines; `$` takes it to each line's end until
+# a move left or right. A code point drawn on any of its cells is in it. d
+# x c y store its pieces, one per line, as a block register (the width in
+# cells); r replaces each code point in it; I and A insert before or after
+# it: the text typed on the first line goes onto the others at Escape (no
+# line break typed), I skipping lines that don't reach the block, A padding
+# them out to it with spaces, A after $ at each line's end; c is a delete
+# then I. p and P of a block register put its pieces on the lines from the
+# cursor's down, at the cursor's cell (after it for p): a short line padded
+# out to it, a piece padded to the block's width when text follows, lines
+# added past the last; a count puts it that many times side by side. Each
+# is one undo step; the cursor ends at the block's top left.
+#
+# `.` (AGAST #4974) makes the last change again, as Vim's redo buffer does:
+# the command with its count (a count typed before `.` replaces it, then and
+# after), its register, its motion, and for d/ c? the pattern searched for;
+# the keys its Insert session typed (Ctrl-R's text as typed, not the
+# register as it is by then); on a Visual change, a selection of the same
+# size from the cursor: as many lines, a charwise one on one line as many
+# code points, across lines to the same code-point column, a block as many
+# cells wide. A count before i a o O types the session that many times.
+#
+# Macros (AGAST #4974). q{reg} records the keys typed into a register
+# (core/keycodes.ritz writes them as Vim does), q stopping it; the register
+# holds them as text, so `"ap` shows them and yanked text plays. @{reg}
+# plays a register's keys `count` times as if typed, @@ the last played and
+# @: runs the last command line. Played keys queue as Frames on a stack, so
+# a macro playing another (or itself, last: a recursive macro) nests in
+# place of its last key; a frame more than MAX_PLAY_DEPTH deep is E169. Any
+# key that fails, as Vim beeps (a cancelled command, a motion that can't
+# move, a search that finds nothing, an empty register, nothing to undo),
+# drops every key still queued: that is how a recursive macro ends.
+#
 # Files go through the FileStore seam (core/files.ritz), so the core does no
 # I/O. The event loop paints through core.paint, which draws each window of
 # tiling() from the window queries below and keeps their tops in step with
@@ -129,6 +168,7 @@ import ritzlib.span
 import ritzlib.strview { StrView }
 import ritzlib.string
 import ritzlib.termsession { Key }
+import ritzlib.utf8 { utf8_unit_at }
 
 import core.buffer { Buffer, Change, Pos, Term, buffer_new, buffer_from_bytes, pos, pos_before, term_text }
 import core.commands { Address, Base, Command, Range, parse_command }
@@ -136,12 +176,13 @@ import core.files { FileStore, LoadError, PathList, SaveError }
 import core.picker { Picker, PickerKind, picker_new }
 import core.quickfix { GrepArgs, MSG_QF_BAD_ARGS, MSG_QF_EMPTY, MSG_QF_NO_MORE, QfError, Quickfix, glob_word, parse_grep, parse_vimgrep, quickfix_new, word_count }
 import core.history { release_all }
+import core.keycodes { key_bytes, keys_of }
 import core.layout { Dir, Layout, Rect, Split, Tiling, layout_new, rect }
 import core.modes { Mode }
 import core.normal { Action, Keymap, Motion, NormalCommand, NormalKeys, Operator, Shape, Step, WindowCommand, normal_keys_new }
-import core.registers { REGISTER_ORDER, Register, Registers, is_writable, register_of, registers_new }
+import core.registers { REGISTER_ORDER, RegKind, Register, Registers, is_writable, register_of, registers_new }
 import core.substitute { MSG_INVALID_RANGE, MSG_MARK_NOT_SET, MSG_NO_PREVIOUS_RE, SubSpec, Substitution, expand_tilde, parse_substitute, substitution_new, substitution_over }
-import core.screen { LineSource, Selection, Size, Status, gutter_width }
+import core.screen { BLOCK_EOL, ByteRange, LineSource, SelShape, Selection, Size, Status, bytes_over, cells_of, gutter_width }
 import core.utf8 { utf8_encode, utf8_next, utf8_prev }
 
 pub const MSG_NOT_SAVED: StrView = "E37: No write since last change (add ! to override)"
@@ -153,6 +194,9 @@ pub const MSG_TOO_LONG: StrView = "E1240: Resulting text too long"
 pub const MSG_NO_ROOM: StrView = "E36: Not enough room"
 pub const MSG_LAST_WINDOW: StrView = "E444: Cannot close last window"
 pub const MSG_CONFIRM_KEYS: StrView = " (y/n/a/q/l)?"
+pub const MSG_NO_PLAYED: StrView = "E748: No previously used register"
+pub const MSG_TOO_RECURSIVE: StrView = "E169: Command too recursive"
+pub const MSG_INTERRUPTED: StrView = "Interrupted"
 
 # The most bytes one put (a count times the register) inserts.
 pub const MAX_PUT: i64 = 64 * 1024 * 1024
@@ -167,6 +211,14 @@ pub const BINARY_PROBE: i64 = 8000
 # The most jumps kept for Ctrl-O / Ctrl-T; the oldest go first.
 pub const MAX_JUMPS: i64 = 100
 
+# The most macros playing inside one another (E169 past it).
+pub const MAX_PLAY_DEPTH: i64 = 1000
+
+# The most played keys one typed key runs: a macro that never fails (a
+# recursive one with no motion to stop it) is stopped there, Interrupted,
+# where Vim would wait for Ctrl-C.
+pub const MAX_PLAYED: i64 = 10_000_000
+
 # The terminal size an editor assumes until resize() says otherwise.
 pub const DEFAULT_SIZE: Size = Size { rows: 24, cols: 80 }
 
@@ -176,11 +228,58 @@ pub enum LangAsk
     Hover
     Definition
 
-# A selection as Visual mode left it, for gv: its ends and shape.
+# A selection as Visual mode left it, for gv: its ends and shape (and for
+# a block whether $ took it to each line's end).
 struct Selected
     anchor: Pos
     cursor: Pos
     shape: Shape
+    eol: bool
+
+# A Visual Block: lines top..=bottom, cells left..=right (display columns,
+# both included); `eol`: to each line's end ($), right unused.
+struct Block
+    top: i64
+    bottom: i64
+    left: i64
+    right: i64
+    eol: bool
+
+# What Escape does with a block's I, A or c text: it goes onto
+# Editor.spread_lines at `cell` (padded out to it when `pad`, at each
+# line's end when `eol`), and the cursor goes back to `home`.
+struct Spread
+    cell: i64
+    pad: bool
+    eol: bool
+    home: Pos
+
+# A Visual change's size, as `.` selects it again from the cursor (Vim's
+# redo_VIsual): its shape, its lines less one, and `extent`: on one line a
+# charwise selection's code points less one, across lines the code-point
+# column it ends at; a block's width in cells less one (`eol`: to each
+# line's end).
+struct Region
+    shape: Shape
+    lines: i64
+    extent: i64
+    eol: bool
+
+# A change as `.` makes it again: the command, the selection it ran on, and
+# for d/ and c? the way it searched (Editor.dot_pattern has the pattern,
+# dot_keys what its Insert session typed).
+struct Dot
+    cmd: NormalCommand
+    region: Option<Region>
+    forward: bool
+
+# A macro playing: its keys, Editor.played[from..to], the next at `at`,
+# `times` plays left counting this one.
+struct Frame
+    from: i64
+    to: i64
+    at: i64
+    times: i64
 
 # A selection's ends in order: both included, `to` on a line's end
 # standing for its break.
@@ -256,6 +355,24 @@ pub struct Editor
     search_count: i64       # and the count typed before it (0: none)
     search_reg: Option<u8>  # and the register named for it
     inserted: Vec<u8>       # what this Insert session typed, for ".
+    typed: Vec<Key>         # and its keys, for `.` (Ctrl-R's text as keys)
+    insert_times: i64       # the count before i a o O: how often it types
+    insert_opens: bool      # o O: each time on a new line
+    spread: Option<Spread>  # a block's I A c: the text onto spread_lines at Escape
+    spread_lines: Vec<i64>
+    block_eol: bool         # Visual Block: `$` took it to each line's end
+    change: Option<Dot>     # the change running (its Insert session open)
+    change_pattern: Vec<u8> # and its search pattern (d/ c?)
+    dot: Option<Dot>        # the last change, for `.`
+    dot_keys: Vec<Key>
+    dot_pattern: Vec<u8>
+    recorder: Option<u8>    # the register q records into
+    recorded: Vec<u8>       # the keys recorded so far (core/keycodes.ritz)
+    typing: bool            # the key running was typed, not played
+    frames: Vec<Frame>      # the macros playing, innermost last
+    played: Vec<Key>        # their keys
+    last_played: Option<u8> # the register @@ plays
+    failed: bool            # a key failed (Vim beeps): the macros stop
     ctrl_r: bool            # a Ctrl-R waits for its register's name (Insert, command line)
     subst: Substitution     # the :s running (Confirm mode), else the last
     sub_from: Pos           # the cursor before it
@@ -287,7 +404,7 @@ fn editor_with(path: String, buf: Buffer) -> Editor
     bufs.push(listed(1, buf, path))
     var wins: Vec<Window> = vec_new<Window>()
     wins.push(Window { id: 0, number: 1, alt: None, cursor: pos(0, 0), want: 0, top: 0, jumps: jumps_new() })
-    Editor { bufs: bufs, at: 0, wins: wins, cur: 0, layout: layout_new(0), size: DEFAULT_SIZE, next_number: 2, next_id: 1, mode: Mode.Normal, cursor: pos(0, 0), want: 0, top: 0, regs: registers_new(), pattern: vec_new<u8>(), forward: true, cmdline: string_new(), search_op: None, search_count: 0, search_reg: None, inserted: vec_new<u8>(), ctrl_r: false, subst: substitution_new(), sub_from: pos(0, 0), sub_quiet: false, asking: Extent { from: pos(0, 0), to: pos(0, 0) }, keys: normal_keys_new(), anchor: pos(0, 0), message: string_new(), quit: false, ask: LangAsk.Nothing, watched: vec_new<Watched>(), picker: picker_new(), qf: quickfix_new() }
+    Editor { bufs: bufs, at: 0, wins: wins, cur: 0, layout: layout_new(0), size: DEFAULT_SIZE, next_number: 2, next_id: 1, mode: Mode.Normal, cursor: pos(0, 0), want: 0, top: 0, regs: registers_new(), pattern: vec_new<u8>(), forward: true, cmdline: string_new(), search_op: None, search_count: 0, search_reg: None, inserted: vec_new<u8>(), typed: vec_new<Key>(), insert_times: 1, insert_opens: false, spread: None, spread_lines: vec_new<i64>(), block_eol: false, change: None, change_pattern: vec_new<u8>(), dot: None, dot_keys: vec_new<Key>(), dot_pattern: vec_new<u8>(), recorder: None, recorded: vec_new<u8>(), typing: false, frames: vec_new<Frame>(), played: vec_new<Key>(), last_played: None, failed: false, ctrl_r: false, subst: substitution_new(), sub_from: pos(0, 0), sub_quiet: false, asking: Extent { from: pos(0, 0), to: pos(0, 0) }, keys: normal_keys_new(), anchor: pos(0, 0), message: string_new(), quit: false, ask: LangAsk.Nothing, watched: vec_new<Watched>(), picker: picker_new(), qf: quickfix_new() }
 
 # ============================================================================
 # Characters and columns
@@ -376,6 +493,31 @@ fn trailing_term_len(text: [u8]) -> i64
         return 1
     0
 
+# `n` spaces onto `out` (none for n <= 0).
+fn push_spaces(out: @&Vec<u8>, n: i64)
+    for k in 0..n
+        out.push(' ')
+
+# True when `text` holds a line break.
+fn has_break(text: [u8]) -> bool
+    for i in 0..text.len
+        if text[i] == '\n' or text[i] == '\r'
+            return true
+    false
+
+# The Visual mode selecting `shape`.
+fn mode_of(shape: Shape) -> Mode
+    match shape
+        Shape.Chars => Mode.Visual
+        Shape.Lines => Mode.VisualLine
+        Shape.Block => Mode.VisualBlock
+
+fn least(a: i64, b: i64) -> i64
+    if a < b then a else b
+
+fn most(a: i64, b: i64) -> i64
+    if a > b then a else b
+
 # The Key as an ASCII byte, or 0 for any other key.
 fn ascii_of(key: Key) -> u8
     match key
@@ -453,6 +595,16 @@ impl Editor
     pub fn say(self: @&Editor, text: StrView)
         self.message.clear()
         self.message.push_str(text)
+
+    # An error, said: the key failed (as Vim's emsg beeps), so the macros
+    # playing stop.
+    pub fn err(self: @&Editor, text: StrView)
+        self.say(text)
+        self.fail()
+
+    # The key failed (Vim beeps): the macros playing stop (play<F>).
+    pub fn fail(self: @&Editor)
+        self.failed = true
 
     # ------------------------------------------------------------------
     # Cursor placement
@@ -677,18 +829,28 @@ impl Editor
 
     # A motion without an operator: the cursor goes to its target. j and k
     # keep the column they aim for. In Visual mode $ goes onto the line's
-    # end, so the selection takes its break.
+    # end, so the selection takes its break; in a block it takes the block
+    # to each line's end, until a move left or right. A motion that can't
+    # go (k on the first line, h at a line's start, n finding nothing)
+    # fails.
     fn move_by(self: @&Editor, m: Motion, count: i64)
-        match self.target(m, count, false)
-            Some(t) =>
-                if m == Motion.Up or m == Motion.Down
-                    self.cursor = t.at
-                else if m == Motion.LineEnd and self.selecting()
-                    self.cursor = t.at
-                    self.want = units_before(self.buf().line(t.at.line), t.at.col)
-                else
-                    self.place(t.at)
-            None => pass
+        let t: Target = match self.target(m, count, false)
+            Some(found) => found
+            None =>
+                self.fail()
+                return
+        let sideways = m == Motion.Left or m == Motion.Right or m == Motion.WordForward or m == Motion.WordBackward or m == Motion.WordEnd
+        if sideways and t.at.line == self.cursor.line and t.at.col == self.cursor.col
+            self.fail()
+        if m == Motion.Up or m == Motion.Down
+            self.cursor = t.at
+            return
+        self.block_eol = m == Motion.LineEnd and self.mode == Mode.VisualBlock
+        if m == Motion.LineEnd and self.selecting() and self.mode != Mode.VisualBlock
+            self.cursor = t.at
+            self.want = units_before(self.buf().line(t.at.line), t.at.col)
+        else
+            self.place(t.at)
 
     # The lines a page turns over: Vim keeps two of the old page in view.
     fn page_step(self: @Editor) -> i64
@@ -720,28 +882,38 @@ impl Editor
         self.buf_mut().begin_group()
         self.enter_insert(at)
 
-    # Into Insert mode at `at`, in the undo step already open (c's).
+    # Into Insert mode at `at`, in the undo step already open (c's): a
+    # session typed once, no block's text waiting for Escape.
     fn enter_insert(self: @&Editor, at: Pos)
         self.cursor = at
         self.mode = Mode.Insert
         self.inserted.clear()
+        self.typed.clear()
+        self.insert_times = 1
+        self.insert_opens = false
+        self.spread = None
 
     pub fn insert_key(self: @&Editor, key: Key)
         if self.ctrl_r
             self.ctrl_r = false
             match self.register_named(ascii_of(key))
-                Some(r) => self.type_text(r.view())
+                Some(r) =>
+                    self.note_typed(r.view())
+                    self.type_text(r.view())
                 None => pass
             return
         match key
-            Key.Escape =>
-                self.buf_mut().end_group()
-                self.regs.note('.', span_from_vec<u8>(@self.inserted))
-                self.mode = Mode.Normal
-                var col = self.cursor.col
-                if col > 0
-                    col = utf8_prev(self.buf().line(self.cursor.line), col)
-                self.place(pos(self.cursor.line, col))
+            Key.Escape => self.finish_insert()
+            Key.Ctrl(c) =>
+                if c == 'r'
+                    self.ctrl_r = true
+            _ =>
+                self.typed.push(key)
+                self.insert_effect(key)
+
+    # What a key other than Escape and Ctrl-R does in Insert mode.
+    fn insert_effect(self: @&Editor, key: Key)
+        match key
             Key.Backspace =>
                 if self.cursor.col > 0
                     let from = pos(self.cursor.line, utf8_prev(self.buf().line(self.cursor.line), self.cursor.col))
@@ -753,13 +925,73 @@ impl Editor
                 self.cursor = self.buf_mut().split_line(self.cursor)
                 self.inserted.push('\n')
             Key.Tab => self.type_text(span_from_strview("\t"))
-            Key.Ctrl(c) =>
-                if c == 'r'
-                    self.ctrl_r = true
             Key.Char(c) =>
                 let bytes = utf8_encode(c)
                 self.type_text(span_from_vec<u8>(@bytes))
             _ => pass
+
+    # Ctrl-R's text as the keys `.` types again: its code points, LF as
+    # Enter (a byte that isn't UTF-8 as U+FFFD: a key is a code point).
+    fn note_typed(self: @&Editor, text: [u8])
+        var i: i64 = 0
+        while i < text.len
+            let u = utf8_unit_at(text, i)
+            self.typed.push(if text[i] == '\n' then Key.Enter else Key.Char(u.cp))
+            i += u.len
+
+    # Escape: the session typed again for a count, a block's text onto its
+    # other lines, one undo step closed, ". noted and the change `.`
+    # repeats; the cursor back onto the last code point typed (a block's
+    # top left).
+    fn finish_insert(self: @&Editor)
+        self.repeat_insert()
+        self.spread_insert()
+        self.buf_mut().end_group()
+        self.regs.note('.', span_from_vec<u8>(@self.inserted))
+        self.mode = Mode.Normal
+        match self.spread
+            Some(sp) => self.place(sp.home)
+            None =>
+                var col = self.cursor.col
+                if col > 0
+                    col = utf8_prev(self.buf().line(self.cursor.line), col)
+                self.place(pos(self.cursor.line, col))
+        self.spread = None
+        self.commit_change()
+
+    # A count before i a o O: the keys typed, that many times in all (o and
+    # O each on a line opened below), MSG_TOO_LONG past MAX_PUT keys.
+    fn repeat_insert(self: @&Editor)
+        let more = self.insert_times - 1
+        let n = self.typed.len()
+        if more <= 0 or n == 0
+            return
+        if more > MAX_PUT / n
+            self.err(MSG_TOO_LONG)
+            return
+        let keys = self.typed.clone()
+        let note = self.inserted.clone()
+        for k in 0..more
+            if self.insert_opens
+                let l = self.cursor.line
+                self.cursor = self.buf_mut().split_line(pos(l, self.buf().line_len(l)))
+            for i in 0..n
+                self.insert_effect(keys.get(i))
+        self.inserted = note
+
+    # A block's I A or c: what was typed onto the block's other lines,
+    # unless it holds a line break.
+    fn spread_insert(self: @&Editor)
+        let sp: Spread = match self.spread
+            Some(found) => found
+            None => return
+        let text = self.inserted.clone()
+        let typed = span_from_vec<u8>(@text)
+        if typed.len == 0 or has_break(typed)
+            return
+        for i in 0..self.spread_lines.len()
+            let at = self.spread_point(self.spread_lines.get(i), sp.cell, sp.pad, sp.eol)
+            let end = self.buf_mut().insert(at, typed)
 
     # Text into the buffer at the cursor as if typed, noted for ".
     fn type_text(self: @&Editor, text: [u8])
@@ -781,9 +1013,9 @@ impl Editor
     # pattern and "% the file name. None for "_ and anything not a name.
     pub fn register_named(self: @Editor, c: u8) -> Option<Register>
         if c == '/'
-            return Some(register_of(span_from_vec<u8>(@self.pattern), false))
+            return Some(register_of(span_from_vec<u8>(@self.pattern), RegKind.Chars))
         if c == '%'
-            return Some(register_of(span_from_strview(self.path()), false))
+            return Some(register_of(span_from_strview(self.path()), RegKind.Chars))
         self.regs.read(c)
 
     # The registers, for their tests.
@@ -805,7 +1037,7 @@ impl Editor
     # cursor on the line that takes their place.
     fn delete_lines(self: @&Editor, a: i64, b: i64, reg: Option<u8>)
         let text = self.lines_text(a, b)
-        self.regs.delete(reg, span_from_vec<u8>(@text), true, false)
+        self.regs.delete(reg, span_from_vec<u8>(@text), RegKind.Lines, false)
         if b + 1 < self.buf().line_count()
             self.buf_mut().delete(pos(a, 0), pos(b + 1, 0))
         else if a > 0
@@ -850,7 +1082,9 @@ impl Editor
     fn operate(self: @&Editor, op: Operator, m: Motion, count: i64, reg: Option<u8>)
         let t: Target = match self.operator_target(op, m, count)
             Some(found) => found
-            None => return
+            None =>
+                self.fail()
+                return
         let reg_one = m == Motion.SearchNext or m == Motion.SearchPrev
         var a = self.cursor
         var b = t.at
@@ -894,10 +1128,10 @@ impl Editor
             return
         let text = self.buf().text(a, b)
         if cut
-            self.regs.delete(reg, span_from_vec<u8>(@text), false, reg_one)
+            self.regs.delete(reg, span_from_vec<u8>(@text), RegKind.Chars, reg_one)
             self.buf_mut().delete(a, b)
         else
-            self.regs.yank(reg, span_from_vec<u8>(@text), false)
+            self.regs.yank(reg, span_from_vec<u8>(@text), RegKind.Chars)
 
     # An operator over lines a..=b, into register `reg`. c leaves one empty
     # line to type on.
@@ -906,25 +1140,39 @@ impl Editor
             Operator.Delete => self.delete_lines(a, b, reg)
             Operator.Yank =>
                 let text = self.lines_text(a, b)
-                self.regs.yank(reg, span_from_vec<u8>(@text), true)
+                self.regs.yank(reg, span_from_vec<u8>(@text), RegKind.Lines)
                 if a != self.cursor.line
                     self.cursor = self.vertical(a)
             Operator.Change =>
                 self.buf_mut().begin_group()
                 let text = self.lines_text(a, b)
-                self.regs.delete(reg, span_from_vec<u8>(@text), true, false)
+                self.regs.delete(reg, span_from_vec<u8>(@text), RegKind.Lines, false)
                 self.buf_mut().delete(pos(a, 0), pos(b, self.buf().line_len(b)))
                 self.enter_insert(pos(a, 0))
 
     # p (after) and P (before): put register `reg` `times` over by the
-    # cursor, its lines by the cursor's line. One undo step.
+    # cursor, its lines by the cursor's line, a block from the cursor's
+    # cell. One undo step.
     fn put(self: @&Editor, after: bool, times: i64, reg: Option<u8>)
-        let repeated: Register = match self.repeated_register(times, reg)
-            Some(r) => r
+        let r: Register = match self.put_register(reg)
+            Some(found) => found
+            None => return
+        self.buf_mut().begin_group()
+        self.put_from(@r, after, times)
+        self.buf_mut().end_group()
+
+    # Register `r` `times` over by the cursor (put's), in the undo step
+    # open.
+    fn put_from(self: @&Editor, r: @Register, after: bool, times: i64)
+        if r.is_block()
+            self.put_block(r, after, times)
+            return
+        let repeated: Register = match self.repeat_text(r, times)
+            Some(found) => found
             None => return
         let l = self.cursor.line
         let text = repeated.view()
-        if repeated.lines
+        if repeated.is_lines()
             if not after
                 self.buf_mut().insert(pos(l, 0), text)
                 self.place_line(l)
@@ -947,6 +1195,56 @@ impl Editor
         let end = self.buf_mut().insert(at, text)
         self.place(self.buf().prev_char(end))
 
+    # A block register `times` side by side from the cursor's cell (the
+    # next for p, unless the line is empty), its pieces on the lines from
+    # the cursor's down (the module comment has the padding), in the undo
+    # step open; the cursor on its top left. MSG_TOO_LONG past MAX_PUT.
+    fn put_block(self: @&Editor, r: @Register, after: bool, times: i64)
+        let width = r.block_width().unwrap_or(0)
+        let text = r.view()
+        if times > MAX_PUT / (text.len + width + 1)
+            self.err(MSG_TOO_LONG)
+            return
+        let top = self.cursor.line
+        let line = self.buf().line(top)
+        let here = cells_of(line, self.cursor.col)
+        let cell = if after and line.len > 0 then here.last + 1 else here.first
+        var piece_at: i64 = 0
+        var l = top
+        while piece_at <= text.len
+            var piece_end = piece_at
+            while piece_end < text.len and text[piece_end] != '\n'
+                piece_end += 1
+            self.put_piece(l, cell, text[piece_at..piece_end], width, times)
+            piece_at = piece_end + 1
+            l += 1
+        let s = self.buf().line(top)
+        self.place(pos(top, bytes_over(s, cell, cell).from))
+
+    # One piece of a block put on line l at `cell`, `times` over: a line
+    # added past the last shown, a short line padded out to the cell, and
+    # each copy padded to `width` cells when text follows it.
+    fn put_piece(self: @&Editor, l: i64, cell: i64, piece: [u8], width: i64, times: i64)
+        if l > self.last()
+            let last = self.last()
+            let end = self.buf_mut().insert(pos(last, self.buf().line_len(last)), span_from_strview("\n"))
+        let s = self.buf().line(l)
+        let len = s.len
+        let have = cells_of(s, len).first
+        var out: Vec<u8> = vec_new<u8>()
+        var at: i64 = 0
+        if have < cell
+            push_spaces(@&out, cell - have)
+            at = len
+        else
+            at = bytes_over(s, cell, cell).from
+        let pad = width - cells_of(piece, piece.len).first
+        for k in 0..times
+            out.push_span(piece)
+            if k < times - 1 or at < len
+                push_spaces(@&out, pad)
+        let end = self.buf_mut().insert(pos(l, at), span_from_vec<u8>(@out))
+
     # p (after) or P: by the cursor, or over the selection in Visual mode,
     # where P keeps the unnamed register.
     fn put_key(self: @&Editor, after: bool, times: i64, reg: Option<u8>)
@@ -955,57 +1253,66 @@ impl Editor
         else
             self.put(after, times, reg)
 
-    # Register `reg` (None: the unnamed) `times` over, for a put. None for
-    # "_; None, said, when it is empty (E353) or that is more than MAX_PUT
-    # bytes.
-    fn repeated_register(self: @&Editor, times: i64, reg: Option<u8>) -> Option<Register>
+    # Register `reg` (None: the unnamed), for a put. None for "_; None,
+    # failing, when it is empty (E353).
+    fn put_register(self: @&Editor, reg: Option<u8>) -> Option<Register>
         let name = reg.unwrap_or('"')
         let r: Register = match self.register_named(name)
             Some(found) => found
-            None => return None
+            None =>
+                self.fail()
+                return None
         if r.is_empty()
             var msg = string_from("E353: Nothing in register ")
             msg.push(name)
-            self.say(msg.as_view())
+            self.err(msg.as_view())
             return None
+        Some(r)
+
+    # Register `r` `times` over, for a put of lines or characters; None,
+    # failing, for more than MAX_PUT bytes.
+    fn repeat_text(self: @&Editor, r: @Register, times: i64) -> Option<Register>
         if times > MAX_PUT / r.text.len()
-            self.say(MSG_TOO_LONG)
+            self.err(MSG_TOO_LONG)
             return None
         var out: Vec<u8> = vec_with_cap<u8>(r.text.len() * times)
         for k in 0..times
             out.push_span(r.view())
-        Some(Register { text: out, lines: r.lines })
+        Some(Register { text: out, kind: r.kind })
 
-    # u, once; false when there was nothing to undo.
+    # u, once; false, failing, when there was nothing to undo.
     fn undo(self: @&Editor) -> bool
         match self.buf_mut().undo()
             Some(p) =>
                 self.place(p)
                 true
             None =>
-                self.say("Already at oldest change")
+                self.err("Already at oldest change")
                 false
 
-    # Ctrl-R, once; false when there was nothing to redo.
+    # Ctrl-R, once; false, failing, when there was nothing to redo.
     fn redo(self: @&Editor) -> bool
         match self.buf_mut().redo()
             Some(p) =>
                 self.place(p)
                 true
             None =>
-                self.say("Already at newest change")
+                self.err("Already at newest change")
                 false
 
     # ------------------------------------------------------------------
     # Visual mode
     # ------------------------------------------------------------------
 
-    # True in Visual or Visual Line mode.
+    # True in Visual, Visual Line or Visual Block mode.
     fn selecting(self: @Editor) -> bool
-        self.mode == Mode.Visual or self.mode == Mode.VisualLine
+        self.mode == Mode.Visual or self.mode == Mode.VisualLine or self.mode == Mode.VisualBlock
 
     fn shape(self: @Editor) -> Shape
-        if self.mode == Mode.VisualLine then Shape.Lines else Shape.Chars
+        match self.mode
+            Mode.VisualLine => Shape.Lines
+            Mode.VisualBlock => Shape.Block
+            _ => Shape.Chars
 
     # The selection's ends in order; linewise, its lines whole.
     fn extent(self: @Editor) -> Extent
@@ -1018,31 +1325,85 @@ impl Editor
             return Extent { from: pos(from.line, 0), to: pos(to.line, self.buf().line_len(to.line)) }
         Extent { from: from, to: to }
 
+    # The Visual Block between the anchor and the cursor: their lines, and
+    # every cell either's code point draws on.
+    fn block(self: @Editor) -> Block
+        let a = self.anchor
+        let c = self.cursor
+        let ac = cells_of(self.buf().line(a.line), a.col)
+        let cc = cells_of(self.buf().line(c.line), c.col)
+        Block { top: least(a.line, c.line), bottom: most(a.line, c.line), left: least(ac.first, cc.first), right: most(ac.last, cc.last), eol: self.block_eol }
+
+    # The bytes of line l block `b` covers.
+    fn block_bytes(self: @Editor, b: @Block, l: i64) -> ByteRange
+        bytes_over(self.buf().line(l), b.left, if b.eol then BLOCK_EOL else b.right)
+
+    # Where block `b` starts: on its first line, the code point on its left
+    # cell (or the line's end).
+    fn block_home(self: @Editor, b: @Block) -> Pos
+        pos(b.top, bytes_over(self.buf().line(b.top), b.left, b.left).from)
+
+    # Block `b`'s width in cells; to each line's end, the longest line's.
+    fn block_width(self: @Editor, b: @Block) -> i64
+        if not b.eol
+            return b.right - b.left + 1
+        var w: i64 = 0
+        for l in b.top..=b.bottom
+            let s = self.buf().line(l)
+            w = most(w, cells_of(s, s.len).first - b.left)
+        w
+
+    # Block `b`'s pieces, a line each, split by LF: its register's text.
+    fn block_text(self: @Editor, b: @Block) -> Vec<u8>
+        var text: Vec<u8> = vec_new<u8>()
+        for l in b.top..=b.bottom
+            if l > b.top
+                text.push('\n')
+            let r = self.block_bytes(b, l)
+            let s = self.buf().line(l)
+            text.push_span(s[r.from..r.to])
+        text
+
+    # Block `b`'s bytes out of each of its lines.
+    fn cut_block(self: @&Editor, b: @Block)
+        for l in b.top..=b.bottom
+            let r = self.block_bytes(b, l)
+            if r.from < r.to
+                let end = self.buf_mut().delete(pos(l, r.from), pos(l, r.to))
+
     # What the screen draws as selected: the selection in Visual mode, the
     # match asked about in Confirm mode; None otherwise.
     pub fn selection(self: @Editor) -> Option<Selection>
         if self.mode == Mode.Confirm
             let m = self.asking
-            return Some(Selection { from_line: m.from.line, from_byte: m.from.col, to_line: m.to.line, to_byte: m.to.col, lines: false })
+            return Some(Selection { from_line: m.from.line, from_byte: m.from.col, to_line: m.to.line, to_byte: m.to.col, shape: SelShape.Chars })
         if not self.selecting()
             return None
+        if self.mode == Mode.VisualBlock
+            let b = self.block()
+            return Some(Selection { from_line: b.top, from_byte: 0, to_line: b.bottom, to_byte: 0, shape: SelShape.Block(b.left, if b.eol then BLOCK_EOL else b.right) })
         let e = self.extent()
-        Some(Selection { from_line: e.from.line, from_byte: e.from.col, to_line: e.to.line, to_byte: e.to.col, lines: self.mode == Mode.VisualLine })
+        Some(Selection { from_line: e.from.line, from_byte: e.from.col, to_line: e.to.line, to_byte: e.to.col, shape: if self.mode == Mode.VisualLine then SelShape.Lines else SelShape.Chars })
 
-    # v or V: start a selection of `shape` at the cursor; in one, switch
-    # to `shape`, or leave when it is that already.
+    # v, V or Ctrl-V: start a selection of `shape` at the cursor; in one,
+    # switch to `shape`, or leave when it is that already.
     fn select(self: @&Editor, shape: Shape)
         if not self.selecting()
             self.anchor = self.cursor
+            self.block_eol = false
         else if self.shape() == shape
             self.leave_visual()
             return
-        self.mode = if shape == Shape.Lines then Mode.VisualLine else Mode.Visual
+        self.mode = mode_of(shape)
+
+    # The selection as gv takes it back.
+    fn selected(self: @Editor) -> Selected
+        Selected { anchor: self.anchor, cursor: self.cursor, shape: self.shape(), eol: self.block_eol }
 
     # Back to Normal mode, keeping the selection for gv; the cursor back
     # onto a code point.
     fn leave_visual(self: @&Editor)
-        self.bufs[self.at].last_selection = Some(Selected { anchor: self.anchor, cursor: self.cursor, shape: self.shape() })
+        self.bufs[self.at].last_selection = Some(self.selected())
         self.mode = Mode.Normal
         self.place(self.cursor)
 
@@ -1053,11 +1414,12 @@ impl Editor
             Some(s) => s
             None => return
         if self.selecting()
-            self.bufs[self.at].last_selection = Some(Selected { anchor: self.anchor, cursor: self.cursor, shape: self.shape() })
+            self.bufs[self.at].last_selection = Some(self.selected())
         self.place(last.anchor)
         self.anchor = self.cursor
         self.place(last.cursor)
-        self.mode = if last.shape == Shape.Lines then Mode.VisualLine else Mode.Visual
+        self.mode = mode_of(last.shape)
+        self.block_eol = last.eol
 
     # o: the cursor to the selection's other end.
     fn swap_ends(self: @&Editor)
@@ -1065,6 +1427,26 @@ impl Editor
         self.anchor = self.cursor
         self.cursor = a
         self.want = units_before(self.buf().line(a.line), a.col)
+
+    # O: in a block, the cursor to the other corner on its own line (and
+    # the anchor to the cursor's column on its); else o.
+    fn swap_corners(self: @&Editor)
+        if self.mode != Mode.VisualBlock
+            self.swap_ends()
+            return
+        let a = self.anchor
+        let c = self.cursor
+        let a_cell = cells_of(self.buf().line(a.line), a.col).first
+        let c_cell = cells_of(self.buf().line(c.line), c.col).first
+        self.anchor = pos(a.line, self.col_at_cell(a.line, c_cell))
+        self.cursor = pos(c.line, self.col_at_cell(c.line, a_cell))
+        self.want = units_before(self.buf().line(c.line), self.cursor.col)
+
+    # The code point of line l on cell `cell`: its Normal-mode column, the
+    # last code point's on a shorter line.
+    fn col_at_cell(self: @Editor, l: i64, cell: i64) -> i64
+        let s = self.buf().line(l)
+        normal_col(s, bytes_over(s, cell, cell).from)
 
     # Just past a charwise selection's last end: after its code point, or
     # past its break onto the next line's start. The last shown line's
@@ -1080,6 +1462,11 @@ impl Editor
     # cursor goes to the selection's start, as Vim's does: for a linewise
     # y the start of its first line.
     fn operate_selection(self: @&Editor, op: Operator, reg: Option<u8>)
+        if self.mode == Mode.VisualBlock
+            let b = self.block()
+            self.leave_visual()
+            self.operate_block(op, reg, @b)
+            return
         let e = self.extent()
         let lines = self.mode == Mode.VisualLine
         self.leave_visual()
@@ -1090,43 +1477,305 @@ impl Editor
         if op == Operator.Yank
             self.place(e.from)
 
+    # d, c or y on block `b` (the module comment has what each does), its
+    # pieces into register `reg`.
+    fn operate_block(self: @&Editor, op: Operator, reg: Option<u8>, b: @Block)
+        let text = self.block_text(b)
+        let kind = RegKind.Block(self.block_width(b))
+        let home = self.block_home(b)
+        if op == Operator.Yank
+            self.regs.yank(reg, span_from_vec<u8>(@text), kind)
+            self.place(home)
+            return
+        # c types on the lines the block reaches, the first aside.
+        var reached: Vec<i64> = vec_new<i64>()
+        for l in b.top + 1..=b.bottom
+            let r = self.block_bytes(b, l)
+            if r.from < r.to
+                reached.push(l)
+        self.regs.delete(reg, span_from_vec<u8>(@text), kind, false)
+        self.buf_mut().begin_group()
+        self.cut_block(b)
+        if op == Operator.Delete
+            self.buf_mut().end_group()
+            self.place(home)
+            return
+        self.enter_insert(home)
+        self.spread = Some(Spread { cell: b.left, pad: false, eol: false, home: home })
+        self.spread_lines = reached
+
+    # I (before) or A (after) in a block: Insert mode on its first line,
+    # what is typed going onto the others at Escape (I: those reaching the
+    # block; A: all, padded out to it, or at each end after $).
+    fn block_insert(self: @&Editor, after: bool)
+        let b = self.block()
+        self.leave_visual()
+        let home = self.block_home(@b)
+        let cell = if after then b.right + 1 else b.left
+        let eol = after and b.eol
+        var lines: Vec<i64> = vec_new<i64>()
+        for l in b.top + 1..=b.bottom
+            let s = self.buf().line(l)
+            if after or cells_of(s, s.len).first > b.left
+                lines.push(l)
+        self.buf_mut().begin_group()
+        let at = self.spread_point(b.top, cell, after, eol)
+        self.enter_insert(at)
+        self.spread = Some(Spread { cell: cell, pad: after, eol: eol, home: home })
+        self.spread_lines = lines
+
+    # Where a block's text goes on line l: at its end with `eol`; else
+    # before the code point on `cell`, the line first padded out to the
+    # cell with spaces when `pad` and it is shorter.
+    fn spread_point(self: @&Editor, l: i64, cell: i64, pad: bool, eol: bool) -> Pos
+        let len = self.buf().line_len(l)
+        if eol
+            return pos(l, len)
+        let have = cells_of(self.buf().line(l), len).first
+        if pad and have < cell
+            var spaces: Vec<u8> = vec_new<u8>()
+            push_spaces(@&spaces, cell - have)
+            return self.buf_mut().insert(pos(l, len), span_from_vec<u8>(@spaces))
+        pos(l, bytes_over(self.buf().line(l), cell, cell).from)
+
+    # r and a character: every selected code point becomes it (a line's
+    # break stays), in one undo step; the cursor to the selection's start.
+    fn replace_selection(self: @&Editor, ch: u32)
+        let bytes = utf8_encode(ch)
+        let with = span_from_vec<u8>(@bytes)
+        if self.mode == Mode.VisualBlock
+            let b = self.block()
+            self.leave_visual()
+            self.buf_mut().begin_group()
+            for l in b.top..=b.bottom
+                let r = self.block_bytes(@b, l)
+                self.replace_run(l, r.from, r.to, with)
+            self.buf_mut().end_group()
+            self.place(self.block_home(@b))
+            return
+        let e = self.extent()
+        let lines = self.mode == Mode.VisualLine
+        self.leave_visual()
+        let end = if lines then e.to else self.past(e.to)
+        self.buf_mut().begin_group()
+        for l in e.from.line..=end.line
+            let from = if l == e.from.line then e.from.col else 0
+            let to = if l == end.line then end.col else self.buf().line_len(l)
+            self.replace_run(l, from, to, with)
+        self.buf_mut().end_group()
+        self.place(e.from)
+
+    # Each code point of line l's bytes from..to `with` instead.
+    fn replace_run(self: @&Editor, l: i64, from: i64, to: i64, with: [u8])
+        if from >= to
+            return
+        let s = self.buf().line(l)
+        var out: Vec<u8> = vec_new<u8>()
+        var i = from
+        while i < to
+            out.push_span(with)
+            i = utf8_next(s, i)
+        let end = self.buf_mut().replace(pos(l, from), pos(l, to), span_from_vec<u8>(@out))
+
     # p and P on a selection: register `reg`, `times` over, in its place,
     # in one undo step. p deletes the replaced text into the registers (as
     # a delete naming none); P keeps them. Lines over a charwise selection
     # go on lines of their own; a charwise register over lines becomes
-    # their text.
+    # their text. A block register, or any over a block, goes in where the
+    # selection began once it is gone, as P puts it.
     fn put_over(self: @&Editor, keep: bool, times: i64, reg: Option<u8>)
+        let shape = self.shape()
         let e = self.extent()
-        let lines = self.mode == Mode.VisualLine
+        let b = self.block()
         self.leave_visual()
-        let repeated: Register = match self.repeated_register(times, reg)
-            Some(r) => r
+        let r: Register = match self.put_register(reg)
+            Some(found) => found
+            None => return
+        if shape == Shape.Block or r.is_block()
+            self.buf_mut().begin_group()
+            var home = e.from
+            if shape == Shape.Block
+                home = self.block_home(@b)
+                if not keep
+                    let old = self.block_text(@b)
+                    self.regs.delete(None, span_from_vec<u8>(@old), RegKind.Block(self.block_width(@b)), false)
+                self.cut_block(@b)
+            else if shape == Shape.Lines
+                if not keep
+                    let old = self.lines_text(e.from.line, e.to.line)
+                    self.regs.delete(None, span_from_vec<u8>(@old), RegKind.Lines, false)
+                let end = self.buf_mut().replace(e.from, e.to, span_from_strview(""))
+            else
+                let past = self.past(e.to)
+                if not keep and pos_before(e.from, past)
+                    let old = self.buf().text(e.from, past)
+                    self.regs.delete(None, span_from_vec<u8>(@old), RegKind.Chars, false)
+                let end = self.buf_mut().replace(e.from, past, span_from_strview(""))
+            self.place(home)
+            self.put_from(@r, false, times)
+            self.buf_mut().end_group()
+            return
+        let repeated: Register = match self.repeat_text(@r, times)
+            Some(found) => found
             None => return
         let text = repeated.view()
-        let reg_lines = repeated.lines
-        if lines
+        let reg_lines = repeated.is_lines()
+        if shape == Shape.Lines
             if not keep
                 let old = self.lines_text(e.from.line, e.to.line)
-                self.regs.delete(None, span_from_vec<u8>(@old), true, false)
+                self.regs.delete(None, span_from_vec<u8>(@old), RegKind.Lines, false)
             # The selection's last terminator stays: the put lines' last goes.
             let body = if reg_lines then text[0..text.len - trailing_term_len(text)] else text
             self.buf_mut().replace(e.from, e.to, body)
             self.place_line(e.from.line)
             return
-        let b = self.past(e.to)
-        if not keep and pos_before(e.from, b)
-            let old = self.buf().text(e.from, b)
-            self.regs.delete(None, span_from_vec<u8>(@old), false, false)
+        let past = self.past(e.to)
+        if not keep and pos_before(e.from, past)
+            let old = self.buf().text(e.from, past)
+            self.regs.delete(None, span_from_vec<u8>(@old), RegKind.Chars, false)
         if reg_lines
             # A line break in front: the text is lines after the start's.
             var broken: Vec<u8> = vec_with_cap<u8>(text.len + 2)
             broken.push_span(text[text.len - trailing_term_len(text)..text.len])
             broken.push_span(text)
-            self.buf_mut().replace(e.from, b, span_from_vec<u8>(@broken))
+            self.buf_mut().replace(e.from, past, span_from_vec<u8>(@broken))
             self.place_line(e.from.line + 1)
             return
-        let end = self.buf_mut().replace(e.from, b, text)
+        let end = self.buf_mut().replace(e.from, past, text)
         self.place(self.buf().prev_char(end))
+
+    # ------------------------------------------------------------------
+    # `.`: the last change again (AGAST #4974)
+    # ------------------------------------------------------------------
+
+    # A change starting: `cmd`, on the selection when in Visual mode. It is
+    # the one `.` repeats once done (commit_change): at once, or at the
+    # Escape ending its Insert session.
+    fn note_change(self: @&Editor, cmd: NormalCommand)
+        let region: Option<Region> = if self.selecting() then Some(self.region()) else None
+        self.change = Some(Dot { cmd: cmd, region: region, forward: true })
+        self.change_pattern.clear()
+        self.typed.clear()
+
+    # The change done: `.` repeats it now.
+    fn commit_change(self: @&Editor)
+        let done: Dot = match self.change
+            Some(found) => found
+            None => return
+        self.dot = Some(done)
+        self.dot_keys = self.typed.clone()
+        self.dot_pattern = self.change_pattern.clone()
+        self.change = None
+
+    # The selection's size, as `.` selects it again.
+    fn region(self: @Editor) -> Region
+        match self.shape()
+            Shape.Block =>
+                let b = self.block()
+                Region { shape: Shape.Block, lines: b.bottom - b.top, extent: b.right - b.left, eol: b.eol }
+            Shape.Lines =>
+                let e = self.extent()
+                Region { shape: Shape.Lines, lines: e.to.line - e.from.line, extent: 0, eol: false }
+            Shape.Chars =>
+                let e = self.extent()
+                let to = units_before(self.buf().line(e.to.line), e.to.col)
+                if e.from.line == e.to.line
+                    return Region { shape: Shape.Chars, lines: 0, extent: to - units_before(self.buf().line(e.from.line), e.from.col), eol: false }
+                Region { shape: Shape.Chars, lines: e.to.line - e.from.line, extent: to, eol: false }
+
+    # A selection of region `r`'s size from the cursor, for `.`.
+    fn select_region(self: @&Editor, r: Region)
+        let c = self.cursor
+        let l = self.clamp_line(c.line + r.lines)
+        let s = self.buf().line(l)
+        self.anchor = c
+        self.mode = mode_of(r.shape)
+        self.block_eol = r.eol
+        match r.shape
+            Shape.Lines => self.cursor = pos(l, 0)
+            Shape.Chars =>
+                if r.lines == 0
+                    let here = self.buf().line(c.line)
+                    self.cursor = pos(c.line, col_of_unit(here, units_before(here, c.col) + r.extent))
+                else
+                    self.cursor = pos(l, col_of_unit(s, r.extent))
+            Shape.Block =>
+                let cell = cells_of(self.buf().line(c.line), c.col).first + r.extent
+                self.cursor = pos(l, self.col_at_cell(l, cell))
+
+    # ------------------------------------------------------------------
+    # Macros (AGAST #4974)
+    # ------------------------------------------------------------------
+
+    # The register q records into; None when not recording.
+    pub fn recording(self: @Editor) -> Option<u8>
+        self.recorder
+
+    # A key typed while recording, as the register holds it.
+    fn note_key(self: @&Editor, key: Key)
+        let bytes = key_bytes(key)
+        self.recorded.push_span(span_from_vec<u8>(@bytes))
+
+    # q{reg}: keys typed from here on are recorded for `"c`.
+    fn start_recording(self: @&Editor, c: u8)
+        self.recorder = Some(c)
+        self.recorded.clear()
+
+    # q while recording: the keys (but the q typed to stop) into the
+    # register.
+    fn stop_recording(self: @&Editor)
+        let c: u8 = match self.recorder
+            Some(found) => found
+            None => return
+        if self.typing and self.recorded.len() > 0 and self.recorded.last() == 'q'
+            let q = self.recorded.pop()
+        self.regs.record(c, span_from_vec<u8>(@self.recorded))
+        self.recorder = None
+        self.recorded.clear()
+
+    # Register `r`'s keys to play, `times` over (a whole-lines register's
+    # last break left off). None in it fails; so does nesting deeper than
+    # MAX_PLAY_DEPTH (E169).
+    pub fn queue_keys(self: @&Editor, r: @Register, times: i64)
+        let all = r.view()
+        let text = if r.is_lines() then all[0..all.len - trailing_term_len(all)] else all
+        let keys = keys_of(text)
+        if keys.len() == 0
+            self.fail()
+            return
+        if self.frames.len() >= MAX_PLAY_DEPTH
+            self.err(MSG_TOO_RECURSIVE)
+            return
+        let from = self.played.len()
+        for i in 0..keys.len()
+            self.played.push(keys.get(i))
+        self.frames.push(Frame { from: from, to: self.played.len(), at: from, times: times })
+
+    # The next key the macros playing hold; a macro's frame goes once its
+    # last key is taken, so one playing itself last nests no deeper.
+    fn next_played(self: @&Editor) -> Option<Key>
+        let n = self.frames.len()
+        if n == 0
+            return None
+        var f = self.frames.get(n - 1)
+        let key = self.played.get(f.at)
+        f.at += 1
+        if f.at < f.to
+            self.frames.set(n - 1, f)
+        else if f.times > 1
+            f.times -= 1
+            f.at = f.from
+            self.frames.set(n - 1, f)
+        else
+            let gone = self.frames.pop()
+            while self.played.len() > f.from
+                let dropped = self.played.pop()
+        Some(key)
+
+    # Every key still queued dropped.
+    fn stop_playing(self: @&Editor)
+        self.frames.clear()
+        self.played.clear()
 
     # ------------------------------------------------------------------
     # Search
@@ -1160,12 +1809,12 @@ impl Editor
     # wrapped around the text says so.
     fn search_target(self: @&Editor, from: Pos, forward: bool, count: i64) -> Option<Target>
         if self.pattern.len() == 0
-            self.say(MSG_NO_PATTERN)
+            self.err(MSG_NO_PATTERN)
             return None
         let re: Regex = match regex_compile(self.pattern.as_view(), RegexSyntax.Vim)
             Ok(r) => r
             Err(e) =>
-                self.say(e.message())
+                self.err(e.message())
                 return None
         var p = from
         var wrapped = false
@@ -1177,7 +1826,7 @@ impl Editor
                 None =>
                     var msg = string_from("Pattern not found: ")
                     msg.push_str(self.pattern.as_view())
-                    self.say(msg.as_view())
+                    self.err(msg.as_view())
                     return None
         if wrapped
             self.say(if forward then "search hit BOTTOM, continuing at TOP" else "search hit TOP, continuing at BOTTOM")
@@ -1193,7 +1842,7 @@ impl Editor
         while a < s.len and class_of(s, a) != CharClass.Word
             a += 1
         if a >= s.len
-            self.say(MSG_NO_STRING)
+            self.err(MSG_NO_STRING)
             return None
         while a > 0 and class_of(s, a - 1) == CharClass.Word
             a -= 1
@@ -1237,7 +1886,7 @@ impl Editor
             Some(found) => found
             None => return
         let all = r.view()
-        let text = if r.lines then all[0..all.len - trailing_term_len(all)] else all
+        let text = if r.is_lines() then all[0..all.len - trailing_term_len(all)] else all
         var i: i64 = 0
         while i < text.len
             let b = text[i]
@@ -1902,7 +2551,11 @@ struct LineSpan
 # as ^X.
 fn register_row(name: u8, r: @Register, width: i64) -> String
     var row = string_from("  ")
-    row.push(if r.lines then 'l' else 'c')
+    let kind: u8 = match r.kind
+        RegKind.Chars => 'c'
+        RegKind.Lines => 'l'
+        RegKind.Block(_) => 'b'
+    row.push(kind)
     row.push_str("  \"")
     row.push(name)
     row.push_str("   ")
@@ -2145,24 +2798,57 @@ impl Editor
 # Keys
 # ============================================================================
 
-# Apply one typed key. `files` loads and saves for `:e` and `:w`.
+# Apply one typed key (recorded when q records), then the keys any macro
+# it played queued. `files` loads and saves for `:e` and `:w`.
 pub fn handle_key<F: FileStore>(ed: @&Editor, files: @&F, key: Key)
+    if ed.recorder.is_some()
+        ed.note_key(key)
+    ed.failed = false
+    ed.typing = true
+    step<F>(ed, files, key)
+    ed.typing = false
+    play<F>(ed, files)
+
+# One key, typed or played, in the mode it is typed in.
+fn step<F: FileStore>(ed: @&Editor, files: @&F, key: Key)
     ed.message.clear()
     ed.before_key()
+    ed.keys.recording = ed.recorder.is_some()
     match ed.mode
         Mode.Normal => normal_key<F>(ed, files, key, Keymap.Normal)
         Mode.Visual | Mode.VisualLine => normal_key<F>(ed, files, key, Keymap.Visual)
+        Mode.VisualBlock => normal_key<F>(ed, files, key, Keymap.Block)
         Mode.Insert => ed.insert_key(key)
         Mode.CommandLine => command_line_key<F>(ed, files, key)
         Mode.Picker => picker_key<F>(ed, files, key)
         Mode.Confirm => ed.confirm_key(key)
     ed.after_key()
 
-# A key of a Normal- or Visual-mode command; run it once complete.
+# The keys the macros played queued, each as if typed, until none is left
+# or one fails, which drops the rest (MAX_PLAYED at most: Interrupted).
+fn play<F: FileStore>(ed: @&Editor, files: @&F)
+    var played: i64 = 0
+    loop
+        if ed.failed
+            ed.stop_playing()
+            return
+        let key: Key = match ed.next_played()
+            Some(k) => k
+            None => return
+        step<F>(ed, files, key)
+        played += 1
+        if played >= MAX_PLAYED and not ed.failed
+            ed.stop_playing()
+            ed.say(MSG_INTERRUPTED)
+            return
+
+# A key of a Normal- or Visual-mode command; run it once complete. A key
+# that completes nothing fails, as Vim beeps.
 fn normal_key<F: FileStore>(ed: @&Editor, files: @&F, key: Key, map: Keymap)
     match ed.keys.feed(key, map)
         Step.Run(cmd) => run_normal<F>(ed, files, cmd)
-        Step.Wait | Step.Cancel => pass
+        Step.Wait => pass
+        Step.Cancel => ed.fail()
 
 # Run one Normal- or Visual-mode command (core/normal.ritz decoded it). A
 # count repeats u, Ctrl-R, Ctrl-F, Ctrl-B and Ctrl-O until one fails; / and
@@ -2172,23 +2858,37 @@ fn normal_key<F: FileStore>(ed: @&Editor, files: @&F, key: Key, map: Keymap)
 # Ctrl-W j: that many down); its others ignore it.
 # The register `"x` named goes to the operators and puts; an operator
 # naming one it can't store into (". ": "% "/) does nothing, as Vim beeps.
+# A change (Action.changes) is noted for `.`; a count before i a o O types
+# the session that many times.
 fn run_normal<F: FileStore>(ed: @&Editor, files: @&F, cmd: NormalCommand)
     let times = cmd.times()
     let l = ed.cursor.line
     let reg = cmd.reg
     if cmd.action.stores() and not is_writable(reg.unwrap_or('"'))
+        ed.fail()
         return
+    let changes = cmd.action.changes()
+    if changes
+        ed.note_change(cmd)
     match cmd.action
         Action.Move(m) => ed.move_by(m, cmd.count)
         Action.Operate(op, m) => ed.operate(op, m, cmd.count, reg)
-        Action.Insert => ed.start_insert(ed.cursor)
-        Action.Append => ed.start_insert(pos(l, utf8_next(ed.buf().line(l), ed.cursor.col)))
+        Action.Insert =>
+            ed.start_insert(ed.cursor)
+            ed.insert_times = times
+        Action.Append =>
+            ed.start_insert(pos(l, utf8_next(ed.buf().line(l), ed.cursor.col)))
+            ed.insert_times = times
         Action.OpenBelow =>
             ed.start_insert(ed.cursor)
             ed.cursor = ed.buf_mut().split_line(pos(l, ed.buf().line_len(l)))
+            ed.insert_times = times
+            ed.insert_opens = true
         Action.OpenAbove =>
             ed.start_insert(pos(l, 0))
             ed.buf_mut().split_line(pos(l, 0))
+            ed.insert_times = times
+            ed.insert_opens = true
         Action.PutAfter => ed.put_key(true, times, reg)
         Action.PutBefore => ed.put_key(false, times, reg)
         Action.Undo =>
@@ -2221,9 +2921,77 @@ fn run_normal<F: FileStore>(ed: @&Editor, files: @&F, cmd: NormalCommand)
         Action.Select(shape) => ed.select(shape)
         Action.Reselect => ed.reselect()
         Action.SwapEnds => ed.swap_ends()
+        Action.SwapCorners => ed.swap_corners()
         Action.OperateSelection(op) => ed.operate_selection(op, reg)
+        Action.ReplaceSelection(ch) => ed.replace_selection(ch)
+        Action.BlockInsert(after) => ed.block_insert(after)
         Action.Leave => ed.leave_visual()
         Action.Window(wc) => ed.window_command(wc, cmd.count)
+        Action.Repeat => repeat_change<F>(ed, files, cmd.count)
+        Action.Record(c) => ed.start_recording(c)
+        Action.StopRecording => ed.stop_recording()
+        Action.Play(c) => play_register<F>(ed, files, c, times)
+    if changes and ed.mode != Mode.Insert
+        ed.commit_change()
+
+# `.`: the last change again (the module comment has how), a count
+# replacing its count from here on. Nothing to repeat fails.
+fn repeat_change<F: FileStore>(ed: @&Editor, files: @&F, count: i64)
+    let d: Dot = match ed.dot
+        Some(found) => found
+        None =>
+            ed.fail()
+            return
+    var cmd = d.cmd
+    if count > 0
+        cmd.count = count
+    let keys = ed.dot_keys.clone()
+    let pattern = string_from(ed.dot_pattern.as_view())
+    match d.region
+        Some(r) => ed.select_region(r)
+        None => pass
+    match cmd.action
+        Action.OperateSearch(op, forward) =>
+            ed.search_op = Some(op)
+            ed.search_count = cmd.count
+            ed.search_reg = cmd.reg
+            run_search(ed, pattern.as_view(), forward)
+        _ => run_normal<F>(ed, files, cmd)
+    if ed.mode == Mode.Insert
+        for i in 0..keys.len()
+            ed.insert_key(keys.get(i))
+        ed.insert_key(Key.Escape)
+
+# @{reg} (`times` over): its keys queued to play; @@ the register played
+# last, @: the last command line run again (E748 with none played yet). An
+# upper-case name plays its lower-case register.
+fn play_register<F: FileStore>(ed: @&Editor, files: @&F, c: u8, times: i64)
+    var name = c
+    if c == '@'
+        name = match ed.last_played
+            Some(found) => found
+            None =>
+                ed.err(MSG_NO_PLAYED)
+                return
+    if name >= 'A' and name <= 'Z'
+        name = name + 32
+    ed.last_played = Some(name)
+    let r: Register = match ed.register_named(name)
+        Some(found) => found
+        None =>
+            ed.fail()
+            return
+    if name == ':'
+        if r.is_empty()
+            ed.fail()
+            return
+        let line = string_from(r.view().as_strview())
+        for k in 0..times
+            run_command<F>(ed, files, line.as_view())
+            if ed.failed
+                return
+        return
+    ed.queue_keys(@r, times)
 
 # A key on the command line. Enter runs it; a `:` line run is noted for
 # ":. Ctrl-R and a name puts a register's text on it.
@@ -2275,11 +3043,19 @@ fn run_search(ed: @&Editor, text: StrView, forward: bool)
                 ed.pattern.clear()
                 ed.pattern.push_view(text)
             Err(e) =>
-                ed.say(e.message())
+                ed.err(e.message())
                 return
     ed.forward = forward
     match ed.search_op
-        Some(op) => ed.operate(op, Motion.SearchNext, ed.search_count, ed.search_reg)
+        Some(op) =>
+            # d/ and c? are changes `.` repeats, with the pattern searched.
+            let changes = op != Operator.Yank
+            if changes
+                ed.note_change(NormalCommand { action: Action.OperateSearch(op, forward), count: ed.search_count, reg: ed.search_reg })
+                ed.change_pattern.push_span(span_from_vec<u8>(@ed.pattern))
+            ed.operate(op, Motion.SearchNext, ed.search_count, ed.search_reg)
+            if changes and ed.mode != Mode.Insert
+                ed.commit_change()
         None => ed.move_by(Motion.SearchNext, ed.search_count)
 
 fn run_command<F: FileStore>(ed: @&Editor, files: @&F, text: StrView)

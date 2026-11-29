@@ -1,7 +1,7 @@
 # test/test_editor.ritz - modes and the first-release command list (AGAST #4818),
 # then counts and operators (#4909), Visual mode (#4910), buffers and
-# windows (#4912), the pickers (#4913), and substitution and the named
-# registers (#4973).
+# windows (#4912), the pickers (#4913), substitution and the named
+# registers (#4973), and Visual Block, `.` and macros (#4974).
 #
 # Each command in docs/BUDDHAFINGER_PROPOSAL.md's "First usable release"
 # table, driven by key sequences, asserting the buffer, the cursor and the
@@ -22,7 +22,7 @@ import core.editor { Editor, LangAsk, editor_new, editor_open, handle_key, jump_
 import core.files { FileStore, LoadError, PathList, SaveError, path_list_new }
 import core.modes { Mode, mode_label }
 import core.picker { PickerKind }
-import core.screen { LineSource, Size, render, screen_new, view_new }
+import core.screen { LineSource, SelShape, Size, render, screen_new, view_new }
 import core.utf8 { utf8_encode }
 
 # ============================================================================
@@ -179,7 +179,7 @@ fn at(ed: @Editor, line: i64, col: i64) -> bool
 # The unnamed register holds `want`, whole lines when `lines`.
 fn reg_is(ed: @Editor, want: StrView, lines: bool) -> bool
     let r = ed.registers().unnamed()
-    r.view().as_strview().eq(want) and r.lines == lines
+    r.view().as_strview().eq(want) and r.is_lines() == lines and not r.is_block()
 
 fn says(ed: @Editor, want: StrView) -> bool
     ed.message.as_view().eq(want)
@@ -496,7 +496,7 @@ fn test_x_then_p_and_P_put_chars() -> i32
 fn test_yank_keeps_the_buffer_clean() -> i32
     let ed = run("a\nb", "yy")
     assert not ed.buf().is_dirty()
-    assert ed.registers().unnamed().lines
+    assert ed.registers().unnamed().is_lines()
     0
 
 # ============================================================================
@@ -2076,7 +2076,10 @@ fn test_s_confirm_each() -> i32
     assert at(@ed, 0, 0)
     match ed.selection()
         Some(sel) =>
-            assert sel.from_line == 0 and sel.from_byte == 0 and sel.to_line == 0 and sel.to_byte == 0 and not sel.lines
+            assert sel.from_line == 0 and sel.from_byte == 0 and sel.to_line == 0 and sel.to_byte == 0
+            match sel.shape
+                SelShape.Chars => pass
+                _ => return 2
         None => return 1
     feed(@&ed, @&d, "y")
     assert holds(@ed, "b a a\nz") and at(@ed, 0, 2) and ed.mode == Mode.Confirm
@@ -2122,7 +2125,7 @@ fn test_s_confirm_across_lines() -> i32
 # Register `"c` holds `want`, whole lines when `lines`.
 fn reg_named(ed: @Editor, c: u8, want: StrView, lines: bool) -> bool
     match ed.register_named(c)
-        Some(r) => r.view().as_strview().eq(want) and r.lines == lines
+        Some(r) => r.view().as_strview().eq(want) and r.is_lines() == lines and not r.is_block()
         None => false
 
 [[test]]
@@ -2289,4 +2292,291 @@ fn test_registers_lists_them() -> i32
     assert says(@w, "Type Name Content\n  c  \"0   abcdef")
     let tab = run("a\tb", "y$:reg 0<cr>")
     assert says(@tab, "Type Name Content\n  c  \"0   a^Ib")
+    0
+
+# ============================================================================
+# Visual Block (AGAST #4974)
+# ============================================================================
+
+# Register `"c` holds block `want`, `width` cells wide.
+fn reg_block(ed: @Editor, c: u8, want: StrView, width: i64) -> bool
+    match ed.register_named(c)
+        Some(r) => r.view().as_strview().eq(want) and r.block_width().unwrap_or(-1) == width
+        None => false
+
+[[test]]
+fn test_ctrl_v_selects_a_block() -> i32
+    assert mode_label(Mode.VisualBlock).eq("VISUAL BLOCK")
+    assert run("ab", "<C-v>").mode == Mode.VisualBlock
+    assert run("ab", "<C-v>v").mode == Mode.Visual
+    assert run("ab", "v<C-v>").mode == Mode.VisualBlock
+    assert run("ab", "<C-v><C-v>").mode == Mode.Normal
+    assert run("ab", "<C-v><esc>").mode == Mode.Normal
+    0
+
+[[test]]
+fn test_block_delete() -> i32
+    let ed = run("abcd\nefgh\nijkl", "l<C-v>jld")
+    assert holds(@ed, "ad\neh\nijkl") and at(@ed, 0, 1) and ed.mode == Mode.Normal
+    assert reg_block(@ed, '"', "bc\nfg", 2) and reg_block(@ed, '1', "bc\nfg", 2)
+    assert holds(@run("abcd\nefgh\nijkl", "l<C-v>jlx"), "ad\neh\nijkl")
+    # The corners in either order.
+    assert holds(@run("abcd\nefgh\nijkl", "jll<C-v>khd"), "ad\neh\nijkl")
+    # A line too short for the block loses nothing.
+    assert holds(@run("abcd\na\nabcd", "ll<C-v>jjd"), "abd\na\nabd")
+    0
+
+[[test]]
+fn test_a_block_is_display_columns() -> i32
+    # The tab draws cells 0-7, so a and b are cells 8 and 9 above y and z.
+    assert holds(@run("\tab\nxxxxxxxxyz", "j8l<C-v>kd"), "\t\nxxxxxxxx")
+    # A wide block over a tab takes all of it.
+    # A block touching a tab takes all of it: cells 2-8 hold the tab and b.
+    assert holds(@run("a\tb\nabcdefghij", "jll<C-v>kd"), "a\nabj")
+    0
+
+[[test]]
+fn test_dollar_takes_a_block_to_each_line_end() -> i32
+    let ed = run("ab\nabcd\nabc", "l<C-v>jj$d")
+    assert holds(@ed, "a\na\na")
+    assert reg_block(@ed, '"', "b\nbcd\nbc", 3)
+    # Moving off the end again ends it.
+    assert holds(@run("abc\nabcd", "<C-v>j$hd"), "\nd")
+    0
+
+[[test]]
+fn test_block_yank_and_put() -> i32
+    let ed = run("ab\ncd\nef", "<C-v>jy")
+    assert reg_block(@ed, '0', "a\nc", 1) and at(@ed, 0, 0) and ed.mode == Mode.Normal
+    let put = run("ab\ncd\nef", "<C-v>jy$p")
+    assert holds(@put, "aba\ncdc\nef") and at(@put, 0, 2)
+    # A short line is padded out to the column.
+    assert holds(@run("1\n2\nabcd\nab", "<C-v>jyjjllp"), "1\n2\nabc1d\nab 2")
+    # Past the last line, lines are added.
+    assert holds(@run("ab\ncd", "<C-v>jyjlp"), "ab\ncda\n  c")
+    assert holds(@run("ab\ncd\n", "<C-v>jyjlp"), "ab\ncda\n  c\n")
+    # A piece narrower than the block is padded when text follows it.
+    assert holds(@run("ab\nc\nxyz\nxyz", "l<C-v>jyjjP"), "ab\nc\nabxyz\nc xyz")
+    # A count puts the block that many times side by side.
+    assert holds(@run("ab\ncd", "<C-v>jy2P"), "aaab\ncccd")
+    # One undo step.
+    assert holds(@run("ab\ncd", "<C-v>jy$pu"), "ab\ncd")
+    0
+
+[[test]]
+fn test_block_registers_list_as_b() -> i32
+    let ed = run("ab\ncd", "<C-v>jy:reg 0<cr>")
+    assert says(@ed, "Type Name Content\n  b  \"0   a^Jc")
+    0
+
+[[test]]
+fn test_block_put_over_a_selection() -> i32
+    # The selection goes, and the block goes in where it began.
+    assert holds(@run("ab\ncd\nxyz", "<C-v>jyjjvlp"), "ab\ncd\naz\nc")
+    0
+
+[[test]]
+fn test_block_change() -> i32
+    let ed = run("abcd\nefgh", "l<C-v>jlcX<esc>")
+    assert holds(@ed, "aXd\neXh") and at(@ed, 0, 1) and ed.mode == Mode.Normal
+    assert holds(@run("abcd\nefgh", "l<C-v>jlcX<esc>u"), "abcd\nefgh")
+    # A line short of the block gets nothing.
+    assert holds(@run("abcd\na\nabcd", "l<C-v>jjlcX<esc>"), "aXd\na\naXd")
+    0
+
+[[test]]
+fn test_block_insert_I() -> i32
+    let ed = run("abc\n\nabc", "l<C-v>jjIX<esc>")
+    assert holds(@ed, "aXbc\n\naXbc") and at(@ed, 0, 1)
+    assert holds(@run("ab\ncd", "<C-v>jIXY<esc>"), "XYab\nXYcd")
+    # Text with a line break goes in on the first line only.
+    assert holds(@run("ab\ncd", "<C-v>jIx<cr><esc>"), "x\nab\ncd")
+    assert holds(@run("ab\ncd", "<C-v>jIX<esc>u"), "ab\ncd")
+    0
+
+[[test]]
+fn test_block_append_A() -> i32
+    # After the block; a short line padded out to it.
+    assert holds(@run("abc\na\nabc", "<C-v>jjlAX<esc>"), "abXc\na X\nabXc")
+    # With $: at each line's end.
+    assert holds(@run("abc\na\nabc", "<C-v>jj$AX<esc>"), "abcX\naX\nabcX")
+    0
+
+[[test]]
+fn test_r_replaces_every_selected_character() -> i32
+    let ed = run("abcd\nefgh", "l<C-v>jlrx")
+    assert holds(@ed, "axxd\nexxh") and at(@ed, 0, 1) and ed.mode == Mode.Normal
+    assert holds(@run("abc", "vlrx"), "xxc")
+    assert holds(@run("ab\ncd\nef", "vjrx"), "xx\nxd\nef")       # the break stays
+    assert holds(@run("ab\ncd", "Vrx"), "xx\ncd")
+    assert holds(@run("ab\ncd", "Vr<esc>"), "ab\ncd")
+    assert holds(@run("aéb", "vllrx"), "xxx")                   # by code point
+    0
+
+[[test]]
+fn test_block_o_and_O_go_round_the_corners() -> i32
+    var ed = open("abcd\nefgh")
+    var d = disk_new()
+    feed(@&ed, @&d, "l<C-v>jl")
+    assert at(@ed, 1, 2) and ed.anchor.line == 0 and ed.anchor.col == 1
+    feed(@&ed, @&d, "O")                                         # the other corner on this line
+    assert at(@ed, 1, 1) and ed.anchor.line == 0 and ed.anchor.col == 2
+    feed(@&ed, @&d, "o")                                         # the opposite corner
+    assert at(@ed, 0, 2) and ed.anchor.line == 1 and ed.anchor.col == 1
+    feed(@&ed, @&d, "d")
+    assert holds(@ed, "ad\neh")
+    let v = run("abc", "vlO")                                     # in v, O is o
+    assert at(@v, 0, 0) and v.anchor.col == 1
+    0
+
+[[test]]
+fn test_gv_restores_a_block() -> i32
+    let ed = run("abcd\nefgh", "l<C-v>jl<esc>gv")
+    assert ed.mode == Mode.VisualBlock
+    assert holds(@run("abcd\nefgh", "l<C-v>jl<esc>gvd"), "ad\neh")
+    assert holds(@run("ab\nabcd", "<C-v>j$<esc>gvd"), "\n")
+    assert holds(@run("abcd\nab", "<C-v>j$<esc>gvd"), "\n")         # $ from the shorter line
+    0
+
+# ============================================================================
+# `.` repeats the last change (AGAST #4974)
+# ============================================================================
+
+[[test]]
+fn test_dot_repeats_an_operator_and_its_count() -> i32
+    assert holds(@run("a b c d e f", "dw."), "c d e f")
+    assert holds(@run("a b c d e f", "dw.2."), "e f")
+    assert holds(@run("a b c d e f g", "dw.2.."), "g")              # a new count stays
+    assert holds(@run("abcdef", "2x."), "ef")
+    assert holds(@run("1\n2\n3\n4", "dd."), "3\n4")
+    assert holds(@run("1\n2\n3\n4\n5", "2dd."), "5")
+    assert holds(@run("a b c", "dw.u"), "b c")                      # one undo step
+    assert holds(@run("ab", "."), "ab")                             # no change yet
+    0
+
+[[test]]
+fn test_dot_skips_what_changes_nothing() -> i32
+    assert holds(@run("a b c d", "dwyw."), "c d")                   # a yank isn't a change
+    assert holds(@run("a b c d", "dwu<C-r>l."), "bc d")              # nor undo and redo
+    assert holds(@run("a b c d", "dwvly."), "c d")                  # nor a Visual yank
+    0
+
+[[test]]
+fn test_dot_repeats_a_change_and_what_was_typed() -> i32
+    assert holds(@run("foo bar baz", "cwX<esc>w."), "X X baz")
+    assert holds(@run("a\nb", "ccX<esc>j."), "X\nX")
+    assert holds(@run("ab cd", "CX<esc>"), "X")
+    assert holds(@run("xy", "iab<esc>."), "aabbxy")
+    assert holds(@run("x", "oy<esc>."), "x\ny\ny")
+    assert holds(@run("x", "Oy<esc>."), "y\ny\nx")
+    assert holds(@run("xy", "aZ<esc>."), "xZZy")
+    # Enter and Backspace replay as typed.
+    assert holds(@run("", "ia<cr>bc<bs><esc>."), "a\na\nbb")
+    # Ctrl-R replays the text it typed, not the register as it is now.
+    assert holds(@run("ab", "yl$a<C-r>\"<esc>0lyl$."), "abaa")
+    0
+
+[[test]]
+fn test_an_insert_count_types_it_that_many_times() -> i32
+    assert holds(@run("", "3ia<esc>"), "aaa")
+    assert holds(@run("", "3ia<esc>."), "aaaaaa")
+    assert holds(@run("", "3ia<esc>2."), "aaaaa")
+    assert holds(@run("x", "3oy<esc>"), "x\ny\ny\ny")
+    assert holds(@run("x", "2ab<cr><esc>"), "xb\nb\n")
+    assert holds(@run("x", "3ia<esc>u"), "x")                       # one undo step
+    0
+
+[[test]]
+fn test_dot_repeats_puts_and_searches() -> i32
+    assert holds(@run("a", "yyp."), "a\na\na")
+    assert holds(@run("ab x cd x ef", "d/x<cr>."), "x ef")
+    # The pattern d/ searched for, not the last search's by then.
+    assert holds(@run("ab x cd x ef", "d/x<cr>/d<cr>0."), "x ef")
+    assert holds(@run("ab x cd x ef", "c/x<cr>Y<esc>l."), "YYx ef")
+    0
+
+[[test]]
+fn test_dot_names_the_same_register() -> i32
+    let ed = run("a\nb\nc", "\"add.")
+    assert holds(@ed, "c") and reg_named(@ed, 'a', "b\n", true)
+    0
+
+[[test]]
+fn test_dot_repeats_visual_changes_on_the_same_size() -> i32
+    assert holds(@run("abcdef", "vld."), "ef")
+    assert holds(@run("1\n2\n3\n4\n5", "Vjd."), "5")
+    assert holds(@run("abcdef", "vlcX<esc>l."), "XXef")
+    assert holds(@run("abc\nabc", "vlrxj."), "xxc\nxxc")
+    assert holds(@run("abc\nabc\nabc", "vjd."), "bc")              # across lines: as many, to the same column
+    0
+
+[[test]]
+fn test_dot_repeats_block_changes() -> i32
+    assert holds(@run("abcd\nabcd\nabcd\nabcd", "<C-v>jdjj."), "bcd\nbcd\nbcd\nbcd")
+    assert holds(@run("ab\nab\nab\nab", "<C-v>jIX<esc>jj."), "Xab\nXab\nXab\nXab")
+    assert holds(@run("ab\nab\nab\nab", "<C-v>jAX<esc>jj."), "aXb\naXb\naXb\naXb")
+    assert holds(@run("a\nabc\nab\nabcd", "<C-v>j$djj."), "\n\n\n")
+    assert holds(@run("abcd\nabcd\nabcd\nabcd", "l<C-v>jlcX<esc>jj."), "aXd\naXd\naXd\naXd")
+    0
+
+# ============================================================================
+# Macros (AGAST #4974)
+# ============================================================================
+
+[[test]]
+fn test_q_records_keys_into_a_register() -> i32
+    var ed = open("a b c")
+    var d = disk_new()
+    feed(@&ed, @&d, "qa")
+    assert ed.recording().unwrap_or(0) == 'a'
+    feed(@&ed, @&d, "dwq")
+    assert ed.recording().is_none()
+    assert holds(@ed, "b c") and reg_named(@ed, 'a', "dw", false)
+    assert reg_is(@ed, "a ", false)                                 # the unnamed is the delete's
+    # Insert-mode keys and Escape as Vim writes them; q types in Insert mode.
+    assert reg_named(@run("", "qaiq<esc>q"), 'a', "iq\x1B", false)
+    assert holds(@run("", "qaiq<esc>q"), "q")
+    # Upper case appends.
+    assert reg_named(@run("a b c d e", "qadwqqAdwq"), 'a', "dwdw", false)
+    # "ap shows them.
+    assert holds(@run("abc", "qalxq\"ap"), "aclx")
+    0
+
+[[test]]
+fn test_at_plays_a_register() -> i32
+    assert holds(@run("a b c d e", "qadwq@a"), "c d e")
+    assert holds(@run("a b c d e", "qadwq@a@@"), "d e")
+    assert holds(@run("a b c d e", "qadwq2@a"), "d e")
+    assert holds(@run("a b c d e", "qadwq2@a@@"), "e")
+    assert holds(@run("a b c", "qadwq@A"), "c")
+    assert holds(@run("", "qaiX<esc>q@a"), "XX")
+    assert holds(@run("a b c d e", "dwqa.q@a"), "d e")             # . inside a macro
+    assert holds(@run("a\na", ":s/a/b/<cr>j@:"), "b\nb")             # @: the last command line
+    # Keys typed into the text and yanked play too.
+    assert holds(@run("dw\na b c", "\"ay$j@a"), "dw\nb c")
+    0
+
+[[test]]
+fn test_a_recursive_macro_runs_until_a_motion_fails() -> i32
+    assert holds(@run("ab\ncd\nef\ngh", "qaxj@aq@a"), "b\nd\nf\nh")
+    0
+
+[[test]]
+fn test_a_failing_motion_stops_playback() -> i32
+    # h fails at the line's start, and the x after it, and the plays left, never run.
+    assert holds(@run("abcd", "$qbhxq5@b"), "d")
+    assert holds(@run("abc\nabc", "qajxq3@a"), "abc\nbc")
+    # A search that finds nothing, and a key with no meaning, stop it too.
+    assert holds(@run("x1 x2", "qa/zz<cr>xq@a"), "1 x2")
+    assert holds(@run("abc", "qaZxq@a"), "bc")
+    0
+
+[[test]]
+fn test_at_errors() -> i32
+    let none = run("ab", "@@")
+    assert says(@none, "E748: No previously used register") and holds(@none, "ab")
+    assert holds(@run("ab", "@b"), "ab")                            # empty: nothing
+    # A macro that plays itself before its last key nests; it is stopped.
+    let deep = run("@ax", "\"ay$@a")
+    assert says(@deep, "E169: Command too recursive") and holds(@deep, "@ax")
     0

@@ -18,10 +18,18 @@
 #
 # Visual mode (Keymap.Visual) has the same counts and motions, but an
 # operator takes the selection at once (d x c s y), `o` and `O` swap the
-# selection's ends, v and V switch shape or leave, gv swaps with the last
-# selection, `:` opens the command line on its lines ('<,'>) and Escape
-# leaves. Keys with no Visual meaning yet (D C Y, i a for text objects, u,
-# Ctrl-R, / ? K gd Ctrl-O, Ctrl-W) cancel.
+# selection's ends, v V and Ctrl-V switch shape or leave, gv swaps with the
+# last selection, r and a character replaces every selected one, `:` opens
+# the command line on its lines ('<,'>) and Escape leaves. Keys with no
+# Visual meaning yet (D C Y, i a for text objects, u, Ctrl-R, / ? K gd
+# Ctrl-O, Ctrl-W, `.`, @) cancel. Visual Block (Keymap.Block, AGAST #4974)
+# is Visual's keys, with `O` to the other corner on the line and I and A
+# inserting before or after the block on every line.
+#
+# `.` repeats the last change, a count replacing its count. `q` and a
+# register (a-z, A-Z to append, 0-9, ") records keys into it, and `q` again
+# stops (NormalKeys.recording: the editor says when it records); `@` and a
+# register plays it, `@@` the last one played, `@:` the last command line.
 #
 # Ctrl-W and a key is a window command (AGAST #4912): h j k l to the window
 # that way, w W the next or previous (a count names the window), s v split,
@@ -37,15 +45,19 @@ import core.registers { is_register_name }
 # The largest count kept: more digits leave it there, as Vim does.
 pub const MAX_COUNT: i64 = 99_999_999
 
-# Which keys' meanings apply: Normal mode's, or Visual mode's.
+# Which keys' meanings apply: Normal mode's, Visual mode's (v V), or
+# Visual Block's (Ctrl-V).
 pub enum Keymap
     Normal
     Visual
+    Block
 
-# What a selection holds: code points (v), or whole lines (V).
+# What a selection holds: code points (v), whole lines (V), or a block of
+# display columns (Ctrl-V).
 pub enum Shape
     Chars
     Lines
+    Block
 
 pub enum Operator
     Delete          # d
@@ -103,12 +115,19 @@ pub enum Action
     Hover           # K
     Definition      # gd
     JumpBack        # Ctrl-O, Ctrl-T
-    Select(Shape)   # v V: start a selection, or in one switch shape or leave
+    Select(Shape)   # v V Ctrl-V: start a selection, or in one switch shape or leave
     Reselect        # gv
-    SwapEnds        # o O in Visual mode
+    SwapEnds        # o in Visual mode
+    SwapCorners     # O in Visual mode: a block's other corner on the line; else o
     OperateSelection(Operator)  # d x c s y in Visual mode
+    ReplaceSelection(u32)       # r and a character in Visual mode
+    BlockInsert(bool)           # I (false) or A (true) in Visual Block mode
     Leave           # Escape in Visual mode
     Window(WindowCommand)   # Ctrl-W and a key
+    Repeat          # .: the last change again
+    Record(u8)      # q and a register: record keys into it
+    StopRecording   # q while recording
+    Play(u8)        # @ and a register ('@': the last played): its keys
 
 impl Action
     # True when the action stores into a register: an operator's.
@@ -117,6 +136,18 @@ impl Action
             Action.Operate(_, _) => true
             Action.OperateSearch(_, _) => true
             Action.OperateSelection(_) => true
+            _ => false
+
+    # True when `.` repeats the action: an edit (Vim's redo buffer). d/ and
+    # c? are changes once their pattern is typed, which the editor notes.
+    pub fn changes(self: @Action) -> bool
+        match *self
+            Action.Operate(o, _) => o != Operator.Yank
+            Action.OperateSelection(o) => o != Operator.Yank
+            Action.Insert | Action.Append | Action.OpenBelow | Action.OpenAbove => true
+            Action.PutAfter | Action.PutBefore => true
+            Action.ReplaceSelection(_) => true
+            Action.BlockInsert(_) => true
             _ => false
 
 pub struct NormalCommand
@@ -134,17 +165,34 @@ pub enum Step
     Cancel          # the key completes nothing: what was typed is dropped
     Run(NormalCommand)
 
+# A key that waits for the one after it.
+enum Prefix
+    Nothing
+    G               # g
+    Window          # Ctrl-W
+    Quote           # ": a register's name
+    Record          # q: the register to record into
+    Play            # @: the register to play
+    Replace         # r in Visual mode: the character
+
 pub struct NormalKeys
     count: i64              # the count being typed; 0: none
     op: Option<Operator>    # the operator waiting for its motion
     op_count: i64           # the count typed before the operator; 0: none
-    g: bool                 # a `g` waits for its second key
-    window: bool            # a Ctrl-W waits for its second key
-    quote: bool             # a `"` waits for its register's name
+    prefix: Prefix          # the key waiting for its second
     reg: Option<u8>         # the register named
+    recording: bool         # q records: q alone stops (the editor sets it)
 
 pub fn normal_keys_new() -> NormalKeys
-    NormalKeys { count: 0, op: None, op_count: 0, g: false, window: false, quote: false, reg: None }
+    NormalKeys { count: 0, op: None, op_count: 0, prefix: Prefix.Nothing, reg: None, recording: false }
+
+# True when q may record into `"c`.
+fn records_into(c: u8) -> bool
+    (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '"'
+
+# True when @ may play `"c`: those, the last played (@), and - . : /.
+fn plays_from(c: u8) -> bool
+    records_into(c) or c == '@' or c == '-' or c == '.' or c == ':' or c == '/'
 
 # a * b for counts, 0 meaning none typed; never past MAX_COUNT.
 fn times_counts(a: i64, b: i64) -> i64
@@ -157,19 +205,23 @@ fn times_counts(a: i64, b: i64) -> i64
 impl NormalKeys
     # True when no key of a command is waiting.
     pub fn is_idle(self: @NormalKeys) -> bool
-        self.count == 0 and self.op.is_none() and not self.g and not self.window and not self.quote and self.reg.is_none()
+        self.count == 0 and self.op.is_none() and self.prefix == Prefix.Nothing and self.reg.is_none()
 
     # One more typed key, meaning what it does in `map`.
     pub fn feed(self: @&NormalKeys, key: Key, map: Keymap) -> Step
         let c: u8 = match key
             Key.Char(ch) => if ch < 0x80 then ch as u8 else 0
             _ => 0
-        if self.g
-            return self.after_g(c, map)
-        if self.window
-            return self.after_ctrl_w(key)
-        if self.quote
-            return self.after_quote(c)
+        let waiting = self.prefix
+        self.prefix = Prefix.Nothing
+        match waiting
+            Prefix.G => return self.after_g(c, map)
+            Prefix.Window => return self.after_ctrl_w(key)
+            Prefix.Quote => return self.after_quote(c)
+            Prefix.Record => return if records_into(c) then self.run(Action.Record(c)) else self.cancel()
+            Prefix.Play => return if plays_from(c) then self.run(Action.Play(c)) else self.cancel()
+            Prefix.Replace => return self.after_r(key)
+            Prefix.Nothing => pass
         if (c >= '1' and c <= '9') or (c == '0' and self.count > 0)
             let digit = (c - '0') as i64
             self.count = if self.count > (MAX_COUNT - digit) / 10 then MAX_COUNT else self.count * 10 + digit
@@ -186,42 +238,59 @@ impl NormalKeys
 
     # Escape leaves Visual mode; in Normal mode it drops what was typed.
     fn escape(self: @&NormalKeys, map: Keymap) -> Step
-        match map
-            Keymap.Visual => self.run(Action.Leave)
-            Keymap.Normal => self.cancel()
+        if map == Keymap.Normal then self.cancel() else self.run(Action.Leave)
 
     # The second key of a g command.
     fn after_g(self: @&NormalKeys, c: u8, map: Keymap) -> Step
-        self.g = false
         match c
             'g' => self.motion(Motion.FirstLine)
             'j' => self.motion(Motion.Down)
             'k' => self.motion(Motion.Up)
             'v' => self.action(Action.Reselect)
-            'd' => if map == Keymap.Visual then self.cancel() else self.action(Action.Definition)
+            'd' => if map == Keymap.Normal then self.action(Action.Definition) else self.cancel()
             _ => self.cancel()
+
+    # A key that waits for the next (Ctrl-W, q, @, r); with an operator
+    # waiting, a cancel.
+    fn wait_for(self: @&NormalKeys, p: Prefix) -> Step
+        if self.op.is_some()
+            return self.cancel()
+        self.prefix = p
+        Step.Wait
 
     # `"`: the register's name comes next; the count so far is kept as an
     # operator's is. After an operator, a cancel.
     fn quote_key(self: @&NormalKeys) -> Step
         if self.op.is_some()
             return self.cancel()
-        self.quote = true
+        self.prefix = Prefix.Quote
         self.op_count = times_counts(self.op_count, self.count)
         self.count = 0
         Step.Wait
 
     # The key after `"`: the register it names, or a cancel.
     fn after_quote(self: @&NormalKeys, c: u8) -> Step
-        self.quote = false
         if not is_register_name(c)
             return self.cancel()
         self.reg = Some(c)
         Step.Wait
 
+    # q: stops a recording; else the register to record into comes next.
+    fn q_key(self: @&NormalKeys) -> Step
+        if self.recording and self.op.is_none()
+            return self.run(Action.StopRecording)
+        self.wait_for(Prefix.Record)
+
+    # The key after r: the character every selected one becomes (Tab a
+    # tab); anything else cancels.
+    fn after_r(self: @&NormalKeys, key: Key) -> Step
+        match key
+            Key.Char(ch) => self.run(Action.ReplaceSelection(ch))
+            Key.Tab => self.run(Action.ReplaceSelection('\t' as u32))
+            _ => self.cancel()
+
     # The key after Ctrl-W: a letter, or the same letter with Ctrl.
     fn after_ctrl_w(self: @&NormalKeys, key: Key) -> Step
-        self.window = false
         let c: u8 = match key
             Key.Char(ch) => if ch < 0x80 then ch as u8 else 0
             Key.Ctrl(k) => if k == 'c' then 0 else k
@@ -241,26 +310,32 @@ impl NormalKeys
             _ => self.cancel()
 
     # Ctrl and a key. In Visual mode only the page turns (Ctrl-F, Ctrl-B),
-    # which move the cursor end.
+    # which move the cursor end, and Ctrl-V, which switches shape.
     fn ctrl(self: @&NormalKeys, k: u8, map: Keymap) -> Step
-        if map == Keymap.Visual and k != 'f' and k != 'b'
+        if map != Keymap.Normal and k != 'f' and k != 'b' and k != 'v'
             return self.cancel()
         match k
             'f' => self.action(Action.PageDown)
             'b' => self.action(Action.PageUp)
+            'v' => self.action(Action.Select(Shape.Block))
             'r' => self.action(Action.Redo)
             'o' | 't' => self.action(Action.JumpBack)
-            'w' =>
-                if self.op.is_some()
-                    return self.cancel()
-                self.window = true
-                Step.Wait
+            'w' => self.wait_for(Prefix.Window)
             _ => self.cancel()
 
     fn char(self: @&NormalKeys, c: u8, map: Keymap) -> Step
         match map
+            Keymap.Block => self.block_char(c)
             Keymap.Visual => self.visual_char(c)
             Keymap.Normal => self.normal_char(c)
+
+    # A key in Visual Block mode: I and A insert on its lines; the rest as
+    # in Visual mode.
+    fn block_char(self: @&NormalKeys, c: u8) -> Step
+        match c
+            'I' => self.action(Action.BlockInsert(false))
+            'A' => self.action(Action.BlockInsert(true))
+            _ => self.visual_char(c)
 
     # A key in Visual mode: an operator takes the selection, and the keys
     # that move, switch, put or search mean what they do in Normal mode.
@@ -269,9 +344,12 @@ impl NormalKeys
             'd' | 'x' => self.action(Action.OperateSelection(Operator.Delete))
             'c' | 's' => self.action(Action.OperateSelection(Operator.Change))
             'y' => self.action(Action.OperateSelection(Operator.Yank))
-            'o' | 'O' => self.action(Action.SwapEnds)
-            # Vim's linewise D C Y and its text objects (i a) come later.
-            'D' | 'C' | 'Y' | 'i' | 'a' | 'u' | '/' | '?' | 'K' => self.cancel()
+            'o' => self.action(Action.SwapEnds)
+            'O' => self.action(Action.SwapCorners)
+            'r' => self.wait_for(Prefix.Replace)
+            # Vim's linewise D C Y, its text objects (i a), I and A outside
+            # a block, and v_@ come later; `.` has no Visual meaning.
+            'D' | 'C' | 'Y' | 'i' | 'a' | 'I' | 'A' | 'u' | '/' | '?' | 'K' | '.' | '@' => self.cancel()
             _ => self.normal_char(c)
 
     fn normal_char(self: @&NormalKeys, c: u8) -> Step
@@ -287,7 +365,8 @@ impl NormalKeys
             '$' => self.motion(Motion.LineEnd)
             'G' => self.motion(Motion.LastLine)
             'g' =>
-                self.g = true
+                # gg gj gk are motions too, so g may follow an operator.
+                self.prefix = Prefix.G
                 Step.Wait
             'v' => self.action(Action.Select(Shape.Chars))
             'V' => self.action(Action.Select(Shape.Lines))
@@ -314,6 +393,9 @@ impl NormalKeys
             '/' => self.search(true)
             '?' => self.search(false)
             'K' => self.action(Action.Hover)
+            '.' => self.action(Action.Repeat)
+            'q' => self.q_key()
+            '@' => self.wait_for(Prefix.Play)
             _ => self.cancel()
 
     # / or ?: the pattern is typed on the command line, for the waiting
@@ -351,9 +433,15 @@ impl NormalKeys
     fn run(self: @&NormalKeys, a: Action) -> Step
         let count = times_counts(self.op_count, self.count)
         let reg = self.reg
-        *self = normal_keys_new()
+        self.reset()
         Step.Run(NormalCommand { action: a, count: count, reg: reg })
 
     fn cancel(self: @&NormalKeys) -> Step
-        *self = normal_keys_new()
+        self.reset()
         Step.Cancel
+
+    # Nothing typed, still knowing whether q records.
+    fn reset(self: @&NormalKeys)
+        let recording = self.recording
+        *self = normal_keys_new()
+        self.recording = recording
