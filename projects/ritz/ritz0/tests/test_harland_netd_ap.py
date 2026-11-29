@@ -49,55 +49,35 @@ def _in_order(body, *needles):
 
 
 @pytest.mark.unit
-def test_netd_is_granted_and_aimed_before_it_starts_on_its_home():
-    """A pinned spawn starts the child at once on its AP (proc_start kicks
-    it): netd would fault reading DriverBoot before the grants. So it is
-    spawned held, granted, its MSI-X aimed at its home, then started."""
+def test_netd_is_spawned_held_granted_aimed_then_started_on_its_home():
+    # A pinned spawn starts the child at once on its AP (proc_start kicks it):
+    # netd would fault reading DriverBoot before the grants. So it is spawned
+    # held, granted, its MSI-X aimed at its home, then started.
     body = _fn_body(_code(RING1), "ring1_spawn_netd")
     _in_order(body, "place_pinned(", 'process_spawn_program_held("/bin/netd")',
               "ring1_grant_to(", "ring1_aim(g, home)", "process_start_on(pid, ")
     assert "process_spawn_program(" not in body
     aim = _fn_body(_code(RING1), "ring1_aim")
     _in_order(aim, "cpu_map_apic_id(home)", "nic_msix_aim(g.msix, g.vector, apic)")
-
-
-@pytest.mark.unit
-def test_a_failed_grant_still_starts_the_held_netd_to_exit():
-    """A held child that is only marked never runs, so never exits: the
-    failure path marks it and starts it, and it exits on its way to user
-    mode with every grant."""
+    # A held child that is only marked never runs, so never exits: the failure
+    # path marks it and starts it, and it exits on its way to user mode with
+    # every grant.
     body = _fn_body(_code(RING1), "ring1_spawn_netd")
     fail = body[body.index("if not ring1_grant_to("):]
     _in_order(fail, "process_mark_exit(pid)", "process_start_on(pid, ")
-
-
-@pytest.mark.unit
-def test_the_first_park_wait_is_a_deadline_not_a_yield_count():
-    """netd on an AP runs beside pid 1: pid 1's yields return at once with
-    nothing else on the BSP, so a count of them is no wait at all."""
+    # netd on an AP runs beside pid 1: pid 1's yields return at once with
+    # nothing else on the BSP, so a count of them is no wait at all.
     body = _fn_body(_code(RING1), "ring1_spawn_netd")
     assert "FIRST_PARK_YIELDS" not in body
     _in_order(body, "deadline_after_us(NETD_FIRST_PARK_US)", "ring1_parked(pid)",
               "deadline_passed(", "sched_yield()")
-
-
-@pytest.mark.unit
-def test_a_respawn_goes_to_the_same_home_held_until_granted():
     body = _fn_body(_code(RING1), "net_netd_respawn")
     _in_order(body, 'process_spawn_program_held("/bin/netd")', "ring1_grant_to(",
               "netd_service_page(pid)", "process_start_on(pid, ring1_home)")
     assert "process_spawn_program(" not in body
-
-
-@pytest.mark.unit
-def test_driver_boot_names_the_home_and_its_poll_window():
     body = _fn_body(_code(RING1), "ring1_grant_to")
     assert "boot.cpu = ring1_home as u32" in body
     assert "boot.poll_us = netd_poll_us(ring1_home as u32, ring1_spin)" in body
-
-
-@pytest.mark.unit
-def test_held_spawn_takes_no_stdio_and_starts_nothing():
     src = _code(PROCESS)
     held = _fn_body(src, "process_spawn_program_held")
     assert "spawn_stdio_inherit()" not in held
@@ -106,20 +86,16 @@ def test_held_spawn_takes_no_stdio_and_starts_nothing():
     _in_order(start, "proc_set_home(", "proc_start(")
     spawn = _fn_body(src, "spawn_process")
     _in_order(spawn, "if start", "proc_set_home(slot, home)", "proc_start(slot)")
-
-
-@pytest.mark.unit
-def test_msix_aim_targets_the_home_cpus_apic_id():
     body = _fn_body(_code(NIC), "nic_msix_aim")
     _in_order(body, "msix_set_entry_to(", "msix_entry_dest(")
 
 
 @pytest.mark.unit
 def test_the_busy_bsp_window_runs_before_the_restart_test_with_interrupts_off():
-    """The restart test spends netd's restart budget and leaves the boot
-    with no netd, so the busy window comes first. The BSP spins with IF=0:
-    no kick, no forwarded syscall and no BSP-aimed interrupt is served, so
-    only an echo path that never touches the BSP answers."""
+    # The restart test spends netd's restart budget and leaves the boot with
+    # no netd, so the busy window comes first. The BSP spins with IF=0: no
+    # kick, no forwarded syscall and no BSP-aimed interrupt is served, so only
+    # an echo path that never touches the BSP answers.
     tail = _fn_body(_code(MAIN), "kernel_tail")
     _in_order(tail, "net_seat_handoff()", "net_busy_bsp_window(", "net_netd_restart_test(")
     body = _fn_body(_code(RING1), "net_busy_bsp_window")
@@ -130,8 +106,8 @@ def test_the_busy_bsp_window_runs_before_the_restart_test_with_interrupts_off():
 
 @pytest.mark.unit
 def test_netds_spin_makes_no_wait():
-    """A poll's Spin arm posts the passes' app notifies (ShmNotify,
-    SYS_LOCAL) and pauses; only Check and Park wait."""
+    # A poll's Spin arm posts the passes' app notifies (ShmNotify, SYS_LOCAL)
+    # and pauses; only Check and Park wait.
     body = _fn_body(_code(NETD), "poll")
     spin = body[body.index("PollStep.Spin =>"):body.index("PollStep.Check =>")]
     assert "wait" not in spin
@@ -141,21 +117,17 @@ def test_netds_spin_makes_no_wait():
 
 
 @pytest.mark.unit
-def test_a_move_off_a_cpu_with_no_idle_context_makes_one():
-    """netd on its AP forwards its bring-up syscalls to the BSP before the
-    BSP's sched_start. A move that needed an idle context it did not have
-    was a no-op, so the return home never happened and netd stayed on the
-    BSP for good, its echo path with it (the busy-BSP window caught it)."""
+def test_the_bsp_serves_and_returns_a_forwarded_netd_before_sched_start():
+    # netd on its AP forwards its bring-up syscalls to the BSP before the
+    # BSP's sched_start. A move that needed an idle context it did not have
+    # was a no-op, so the return home never happened and netd stayed on the
+    # BSP for good, its echo path with it (the busy-BSP window caught it).
     sched = _code(KERNEL_SRC / "proc" / "sched.ritz")
     body = _fn_body(sched, "sched_move")
     assert "sched_idle_made[cpu]" not in body
     _in_order(body, "if to != cpu and me >= 0", "sched_make_idle(cpu)", "sched_switch_to(-1)")
-
-
-@pytest.mark.unit
-def test_a_yield_drains_the_mailbox_before_it_picks():
-    """pid 1's kernel waits for netd yield; a FORWARD taken only at a block
-    or the idle loop would leave netd's forwarded syscalls unserved."""
+    # pid 1's kernel waits for netd yield; a FORWARD taken only at a block or
+    # the idle loop would leave netd's forwarded syscalls unserved.
     sched = _code(KERNEL_SRC / "proc" / "sched.ritz")
     body = _fn_body(sched, "sched_yield")
     _in_order(body, "disable_interrupts()", "mbox_has_work(cpu_index())", "mbox_drain()", "proc_pick_next()")
