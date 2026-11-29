@@ -2,10 +2,11 @@
 links them (AGAST #4812).
 
 projects/razm/DESIGN.md "Cutover": an unoptimized ELF `.ll` (the small-PIC
-and large profiles' modules, harland's kernel-model ones, both `_start`
-shims) goes to rllvm, and a freestanding bin's `.s` goes to razm. Both write
-relocatable ELF64 that the same linkers take. A hosted module's `-O2` object
-stays on clang until rllvm optimizes (`is_optimized`). Routing:
+and large profiles' modules, both `_start` shims) goes to rllvm, and a
+freestanding bin's `.s` goes to razm. Both write relocatable ELF64 that the
+same linkers take. A hosted module's `-O2` object stays on clang until rllvm
+optimizes (`is_optimized`), and a kernel-model one until its frames fit the
+kernel's stacks (`is_kernel`). Routing:
 
 * rllvm exit 0: its object is used.
 * rllvm exit 2: the input is outside rllvm's subset, which takes both
@@ -15,10 +16,8 @@ stays on clang until rllvm optimizes (`is_optimized`). Routing:
 * rllvm exit 1, a signal or a timeout: a build failure, with no fallback
   (AGAST #1731: an object failure is never silent).
 * UEFI (a `--target` naming uefi or windows) stays on clang, which writes
-  the COFF lld-link takes; so does an optimized (hosted `-O2`) compile.
-  A kernel-model (`-mcmodel=kernel`) compile went to clang until rllvm's
-  frames fit harland's 4 KiB kernel stacks (AGAST #4982: values share stack
-  slots by liveness, projects/rllvm/src/slots.ritz).
+  the COFF lld-link takes; so do an optimized (hosted `-O2`) compile and a
+  kernel-model (`-mcmodel=kernel`) one.
 
 The back-out switches are RITZ_OBJ_PRODUCER=clang (every `.ll` to clang)
 and RITZ_ASM_PRODUCER=as (every `.s` to `as --64`). razm has no per-file
@@ -158,12 +157,21 @@ def is_optimized(flags) -> bool:
     return any(flag in OPTIMIZED for flag in flags)
 
 
+def is_kernel(flags) -> bool:
+    """True for a kernel-model compile (harland's kernel, -mcmodel=kernel).
+    It stays on clang until rllvm's frames shrink (AGAST #4808): v1 gives
+    every value its own slot, 10-20x clang -O0's frames (ap_entry 0x2b0
+    bytes against 0x20, fmt_i64_into 0x190 against 0x20), and harland's
+    4 KiB kernel stacks overflowed, first an AP's boot stack in klog_dec."""
+    return "-mcmodel=kernel" in flags
+
+
 def routes_to_rllvm(flags) -> bool:
     """Whether a `.ll` compiled with `flags` goes to rllvm first: an
-    unoptimized ELF compile (the small-PIC, large and kernel profiles, both
-    shims), when RITZ_OBJ_PRODUCER does not say clang."""
+    unoptimized, non-kernel ELF compile (the small-PIC and large profiles,
+    both shims), when RITZ_OBJ_PRODUCER does not say clang."""
     return (obj_producer() == "rllvm" and not is_coff(flags)
-            and not is_optimized(flags))
+            and not is_optimized(flags) and not is_kernel(flags))
 
 
 def unsupported_construct(stderr: str) -> str:
