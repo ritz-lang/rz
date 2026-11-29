@@ -1,8 +1,10 @@
 # core/registers.ritz - Vim's registers: where yanks and deletes go, and puts come from.
 #
-# A register holds bytes and whether they are whole lines (each with its
-# terminator) or characters. The names, as `"x` types them before an
-# operator, a put or a Visual command (AGAST #4973):
+# A register holds bytes and their kind (RegKind): whole lines (each with
+# its terminator), characters, or a block (AGAST #4974: a Visual Block's
+# pieces, one per line, split by LF, and its width in cells). The names, as
+# `"x` types them before an operator, a put or a Visual command (AGAST
+# #4973):
 #
 #   ""          the unnamed register: what a put uses when no name is
 #               given; it holds what the last yank or delete stored
@@ -19,8 +21,13 @@
 # them: a delete that names a register still shifts a big delete into "1;
 # the unnamed register takes whatever was stored, the whole of a register
 # appended to. Appending lines to characters makes the register lines, and
-# characters to lines go in as a line of their own. "/ (the last search)
-# and "% (the file name) are the editor's own state; it reads them itself.
+# characters to lines go in as a line of their own; a block appended to,
+# or appended, makes a block (lines aside) of the pieces of both, as wide as
+# the widest. "/ (the last search) and "% (the file name) are the editor's
+# own state; it reads them itself.
+#
+# q{reg} records typed keys into a register (record()): that register
+# only, the unnamed one left as it was, as Vim's does.
 # Core module: no terminal or OS I/O (see src/platform/).
 
 import ritzlib.gvec
@@ -30,25 +37,46 @@ import ritzlib.strview { StrView }
 
 import core.history { release_all }
 
+# What a register's bytes are, as `:registers` types them (c l b).
+pub enum RegKind
+    Chars
+    Lines               # whole lines, each with its terminator
+    Block(i64)          # a block's pieces split by LF, and its width in cells
+
 # A register's contents.
 pub struct Register
     text: Vec<u8>
-    lines: bool         # whole lines, each with its terminator
+    kind: RegKind
 
-pub fn register_of(text: [u8], lines: bool) -> Register
+pub fn register_of(text: [u8], kind: RegKind) -> Register
     var bytes: Vec<u8> = vec_with_cap<u8>(text.len)
     bytes.push_span(text)
-    Register { text: bytes, lines: lines }
+    Register { text: bytes, kind: kind }
 
 impl Register
     pub fn is_empty(self: @Register) -> bool
         self.text.len() == 0
 
+    pub fn is_lines(self: @Register) -> bool
+        match self.kind
+            RegKind.Lines => true
+            RegKind.Chars => false
+            RegKind.Block(_) => false
+
+    pub fn is_block(self: @Register) -> bool
+        self.block_width().is_some()
+
+    # A block's width in cells; None for lines or characters.
+    pub fn block_width(self: @Register) -> Option<i64>
+        match self.kind
+            RegKind.Block(w) => Some(w)
+            RegKind.Chars | RegKind.Lines => None
+
     pub fn view(self: @Register) -> [u8]
         span_from_vec<u8>(@self.text)
 
     fn duplicate(self: @Register) -> Register
-        Register { text: self.text.clone(), lines: self.lines }
+        Register { text: self.text.clone(), kind: self.kind }
 
 # The names :registers lists, in Vim's order.
 pub const REGISTER_ORDER: StrView = "\"0123456789abcdefghijklmnopqrstuvwxyz-.:%/"
@@ -100,6 +128,34 @@ fn slot_of(c: u8) -> Option<i64>
         return Some(SLOT_COLON)
     None
 
+fn kind_is_lines(k: RegKind) -> bool
+    match k
+        RegKind.Lines => true
+        RegKind.Chars => false
+        RegKind.Block(_) => false
+
+fn is_block_kind(k: RegKind) -> bool
+    match k
+        RegKind.Block(_) => true
+        RegKind.Chars | RegKind.Lines => false
+
+# A block's width, 0 for anything else.
+fn width_of(k: RegKind) -> i64
+    match k
+        RegKind.Block(w) => w
+        RegKind.Chars | RegKind.Lines => 0
+
+# What `added` appended to a register of `was` makes: lines when either is,
+# else a block when either is (the wider width), else characters.
+fn appended_kind(was: RegKind, added: RegKind) -> RegKind
+    if kind_is_lines(was) or kind_is_lines(added)
+        return RegKind.Lines
+    if is_block_kind(was) or is_block_kind(added)
+        let a = width_of(was)
+        let b = width_of(added)
+        return RegKind.Block(if a > b then a else b)
+    RegKind.Chars
+
 # True when `text` holds a line break.
 fn has_break(text: [u8]) -> bool
     for i in 0..text.len
@@ -117,7 +173,7 @@ impl Drop for Registers
 pub fn registers_new() -> Registers
     var slots: Vec<Register> = vec_with_cap<Register>(SLOTS)
     for k in 0..SLOTS
-        slots.push(Register { text: vec_new<u8>(), lines: false })
+        slots.push(Register { text: vec_new<u8>(), kind: RegKind.Chars })
     Registers { slots: slots }
 
 impl Registers
@@ -132,57 +188,60 @@ impl Registers
     pub fn unnamed(self: @Registers) -> @Register
         @self.slots[SLOT_UNNAMED]
 
-    fn set(self: @&Registers, k: i64, text: [u8], lines: bool)
+    fn set(self: @&Registers, k: i64, text: [u8], kind: RegKind)
         self.slots[k].text.clear()
         self.slots[k].text.push_span(text)
-        self.slots[k].lines = lines
+        self.slots[k].kind = kind
 
     # Slot k gets `text`, or with `append` gets it added on (the module
-    # comment has how lines and characters mix).
-    fn store(self: @&Registers, k: i64, text: [u8], lines: bool, append: bool)
+    # comment has how lines, characters and blocks mix).
+    fn store(self: @&Registers, k: i64, text: [u8], kind: RegKind, append: bool)
         if not append or self.slots[k].is_empty()
-            self.set(k, text, lines)
+            self.set(k, text, kind)
             return
-        let was_lines = self.slots[k].lines
-        if not was_lines and lines
+        let was = self.slots[k].kind
+        let was_lines = self.slots[k].is_lines()
+        let lines = kind_is_lines(kind)
+        # Lines, or a block's pieces, start on a line of their own.
+        if not was_lines and (lines or is_block_kind(was) or is_block_kind(kind))
             self.slots[k].text.push('\n')
         self.slots[k].text.push_span(text)
         if was_lines and not lines
             self.slots[k].text.push('\n')
-        self.slots[k].lines = was_lines or lines
+        self.slots[k].kind = appended_kind(was, kind)
 
     # Store into the register `"c` names (named or numbered, appending for
     # "A-"Z); the unnamed register takes its contents. False when `c`
     # isn't writable, storing nothing.
-    fn store_named(self: @&Registers, c: u8, text: [u8], lines: bool) -> bool
+    fn store_named(self: @&Registers, c: u8, text: [u8], kind: RegKind) -> bool
         if c == '"'
-            self.set(SLOT_UNNAMED, text, lines)
+            self.set(SLOT_UNNAMED, text, kind)
             return true
         let k: i64 = match slot_of(c)
             Some(found) => found
             None => return false
         if not is_writable(c)
             return false
-        self.store(k, text, lines, is_upper(c))
+        self.store(k, text, kind, is_upper(c))
         let whole = self.slots[k].duplicate()
-        self.set(SLOT_UNNAMED, whole.view(), whole.lines)
+        self.set(SLOT_UNNAMED, whole.view(), whole.kind)
         true
 
     # A yank of `text` into `"name` (None: none named, so "0 too).
-    pub fn yank(self: @&Registers, name: Option<u8>, text: [u8], lines: bool)
+    pub fn yank(self: @&Registers, name: Option<u8>, text: [u8], kind: RegKind)
         match name
             Some(c) =>
                 if c != '_'
-                    let stored = self.store_named(c, text, lines)
+                    let stored = self.store_named(c, text, kind)
             None =>
-                self.set(SLOT_ZERO, text, lines)
-                self.set(SLOT_UNNAMED, text, lines)
+                self.set(SLOT_ZERO, text, kind)
+                self.set(SLOT_UNNAMED, text, kind)
 
     # A delete or change of `text` into `"name` (None: none named). A big
-    # delete (lines, a line break, or `reg_one`: a search motion's) shifts
-    # "1..."8 down and goes into "1; a small one naming no register goes
-    # into "-. "_ stores nothing.
-    pub fn delete(self: @&Registers, name: Option<u8>, text: [u8], lines: bool, reg_one: bool)
+    # delete (lines, a line break - a block of two lines or more - or
+    # `reg_one`: a search motion's) shifts "1..."8 down and goes into "1; a
+    # small one naming no register goes into "-. "_ stores nothing.
+    pub fn delete(self: @&Registers, name: Option<u8>, text: [u8], kind: RegKind, reg_one: bool)
         let black = match name
             Some(c) => c == '_'
             None => false
@@ -190,29 +249,40 @@ impl Registers
             return
         match name
             Some(c) =>
-                let stored = self.store_named(c, text, lines)
+                let stored = self.store_named(c, text, kind)
             None => pass
+        let lines = kind_is_lines(kind)
         let big = lines or has_break(text) or reg_one
         if big
             self.shift_deletes()
-            self.set(SLOT_ONE, text, lines)
+            self.set(SLOT_ONE, text, kind)
         if name.is_none() and not lines and not has_break(text)
-            self.set(SLOT_MINUS, text, lines)
+            self.set(SLOT_MINUS, text, kind)
         if name.is_none()
-            self.set(SLOT_UNNAMED, text, lines)
+            self.set(SLOT_UNNAMED, text, kind)
+
+    # Keys q recorded (core/keycodes.ritz's bytes) into `"c`, characters:
+    # "a.."z ("A.."Z append), "0.."9 or the unnamed; no other register is
+    # touched. Any other name stores nothing.
+    pub fn record(self: @&Registers, c: u8, keys: [u8])
+        if not (is_lower(c) or is_upper(c) or is_digit(c) or c == '"')
+            return
+        match slot_of(c)
+            Some(k) => self.store(k, keys, RegKind.Chars, is_upper(c))
+            None => pass
 
     # "8 into "9, ... "1 into "2.
     fn shift_deletes(self: @&Registers)
         var k = SLOT_NINE
         while k > SLOT_ONE
             let moved = self.slots[k - 1].duplicate()
-            self.set(k, moved.view(), moved.lines)
+            self.set(k, moved.view(), moved.kind)
             k -= 1
 
     # The editor's note of the last inserted text (".) or command line
     # (":), characters both.
     pub fn note(self: @&Registers, c: u8, text: [u8])
         if c == '.'
-            self.set(SLOT_DOT, text, false)
+            self.set(SLOT_DOT, text, RegKind.Chars)
         else if c == ':'
-            self.set(SLOT_COLON, text, false)
+            self.set(SLOT_COLON, text, RegKind.Chars)

@@ -269,6 +269,16 @@ FIELD_SHAPES = {
     let r = c.res
     return n + v.get(0) + r.unwrap_or(0) + 5
 """, 17),
+    # AGAST #4974: un-annotated, bound to a Vec method's result on a field
+    # (`let keys = self.typed.clone()`): the receiver is no plain local, and
+    # only a non-generic impl was searched for the method, so `w.get(..)`
+    # specialised at every Vec instance, Vec<Res>'s move-only one included.
+    "collection_method_of_field": ("""\
+    let c = Cmd { count: 0, reg: None, items: mk(), res: Ok(0) }
+    let w = c.items.clone()
+    let x = c.items.slice(0, 1)
+    return w.get(0) + x.get(0) + 8
+""", 18),
 }
 
 

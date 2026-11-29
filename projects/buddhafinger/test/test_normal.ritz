@@ -1,5 +1,5 @@
 # test/test_normal.ritz - Normal- and Visual-mode keys into commands
-# (AGAST #4909, #4910).
+# (AGAST #4909, #4910), Visual Block, `.` and macros (#4974).
 #
 # core/normal.ritz's decoder alone: counts before and after an operator, an
 # operator typed twice, the g prefix, the shorthands (x D C Y), the keys
@@ -10,6 +10,10 @@ import ritzlib.option
 import ritzlib.strview
 import ritzlib.termsession { Key }
 
+import ritzlib.gvec
+import ritzlib.span
+
+import core.keycodes { key_bytes, keys_of }
 import core.normal { Action, Keymap, Motion, NormalCommand, NormalKeys, Operator, Shape, Step, WindowCommand, MAX_COUNT, normal_keys_new }
 
 # ============================================================================
@@ -26,6 +30,17 @@ fn step_of(keys: StrView) -> Step
 fn visual_step_of(keys: StrView) -> Step
     var nk = normal_keys_new()
     step_in(@&nk, Keymap.Visual, keys)
+
+# step_of, in Visual Block mode's keymap.
+fn block_step_of(keys: StrView) -> Step
+    var nk = normal_keys_new()
+    step_in(@&nk, Keymap.Block, keys)
+
+# The Visual Block action `keys` complete, or None when they wait or cancel.
+fn block_action_of(keys: StrView) -> Option<Action>
+    match block_step_of(keys)
+        Step.Run(c) => Some(c.action)
+        Step.Wait | Step.Cancel => None
 
 fn step_after(nk: @&NormalKeys, keys: StrView) -> Step
     step_in(nk, Keymap.Normal, keys)
@@ -230,6 +245,33 @@ fn test_a_cancel_or_a_command_leaves_the_decoder_idle() -> i32
     assert not nk.is_idle()
     let run = step_after(@&nk, "g")
     assert nk.is_idle()
+    0
+
+# `prefix` leaves the decoder awaiting its second key; Escape clears it.
+fn waits_then_clears(nk: @&NormalKeys, prefix: StrView) -> bool
+    let p = step_after(nk, prefix)
+    let waiting = nk.awaits_second()
+    let e = step_after(nk, "<esc>")
+    waiting and not nk.awaits_second()
+
+[[test]]
+fn test_awaits_second_after_each_prefix() -> i32
+    # g, Ctrl-W, `"`, q and @ wait for a key Vim reads unmapped; a count or
+    # an operator doesn't (its motion is mapped, Operator-pending).
+    var nk = normal_keys_new()
+    assert not nk.awaits_second()
+    let d = step_after(@&nk, "2d")
+    assert not nk.awaits_second()
+    let esc = step_after(@&nk, "<esc>")
+    assert waits_then_clears(@&nk, "g")
+    assert waits_then_clears(@&nk, "\"")
+    assert waits_then_clears(@&nk, "q")
+    assert waits_then_clears(@&nk, "@")
+    let w = nk.feed(Key.Ctrl('w'), Keymap.Normal)
+    assert nk.awaits_second()
+    let e = step_after(@&nk, "<esc>")
+    let r = step_in(@&nk, Keymap.Visual, "r")
+    assert nk.awaits_second()
     0
 
 # ============================================================================
@@ -514,4 +556,259 @@ fn test_only_operators_store() -> i32
     let undo: Action = Action.Undo
     assert yank.stores() and cut.stores() and change.stores()
     assert not put.stores() and not undo.stores()
+    0
+
+# ============================================================================
+# Visual Block (AGAST #4974)
+# ============================================================================
+
+[[test]]
+fn test_ctrl_v_starts_or_switches_to_a_block() -> i32
+    assert selects(normal_action_of("<C-v>"), Shape.Block)
+    assert selects(visual_action_of("<C-v>"), Shape.Block)
+    assert selects(block_action_of("<C-v>"), Shape.Block)
+    assert selects(block_action_of("v"), Shape.Chars)
+    assert selects(block_action_of("V"), Shape.Lines)
+    assert reselects(block_action_of("gv"))
+    0
+
+[[test]]
+fn test_in_a_block_the_operators_motions_and_puts_are_visual_modes() -> i32
+    match block_action_of("d")
+        Some(a) => match a
+            Action.OperateSelection(o) =>
+                assert o == Operator.Delete
+            _ => return 1
+        None => return 2
+    match block_action_of("$")
+        Some(a) => match a
+            Action.Move(m) =>
+                assert m == Motion.LineEnd
+            _ => return 3
+        None => return 4
+    match block_step_of("2j")
+        Step.Run(c) =>
+            assert c.count == 2
+        Step.Wait | Step.Cancel => return 5
+    match block_action_of("o")
+        Some(a) => match a
+            Action.SwapEnds => pass
+            _ => return 6
+        None => return 7
+    0
+
+# `a` is the swap to the other corner on the same line (O).
+fn swaps_corners(a: Option<Action>) -> bool
+    match a
+        Some(got) => match got
+            Action.SwapCorners => true
+            _ => false
+        None => false
+
+# `a` inserts on every line of a block: before it (I) or after (A).
+fn block_inserts(a: Option<Action>, after: bool) -> bool
+    match a
+        Some(got) => match got
+            Action.BlockInsert(append) => append == after
+            _ => false
+        None => false
+
+[[test]]
+fn test_block_I_A_and_O() -> i32
+    assert block_inserts(block_action_of("I"), false)
+    assert block_inserts(block_action_of("A"), true)
+    assert swaps_corners(block_action_of("O"))
+    assert swaps_corners(visual_action_of("O"))     # in v and V: o's swap
+    # I and A insert on a block's lines only: no meaning yet in v and V.
+    assert visual_cancels("I") and visual_cancels("A")
+    0
+
+# `a` replaces the selection's characters with `ch`.
+fn replaces_with(a: Option<Action>, ch: u32) -> bool
+    match a
+        Some(got) => match got
+            Action.ReplaceSelection(c) => c == ch
+            _ => false
+        None => false
+
+[[test]]
+fn test_r_and_a_character_replaces_the_selection() -> i32
+    assert replaces_with(block_action_of("rx"), 'x' as u32)
+    assert replaces_with(visual_action_of("r-"), '-' as u32)
+    var nk = normal_keys_new()
+    match step_in(@&nk, Keymap.Visual, "r")
+        Step.Wait => pass
+        _ => return 1
+    assert not nk.is_idle()
+    match nk.feed(Key.Tab, Keymap.Visual)
+        Step.Run(c) =>
+            assert replaces_with(Some(c.action), '\t' as u32)
+        _ => return 2
+    assert visual_cancels("r<esc>")
+    assert visual_cancels("r<C-o>")
+    0
+
+# ============================================================================
+# `.` and macros (AGAST #4974)
+# ============================================================================
+
+# `keys` run `.` with `count`.
+fn repeats(keys: StrView, count: i64) -> bool
+    match command_of(keys)
+        Some(c) => match c.action
+            Action.Repeat => c.count == count
+            _ => false
+        None => false
+
+[[test]]
+fn test_dot_repeats_with_its_count() -> i32
+    assert repeats(".", 0)
+    assert repeats("3.", 3)
+    assert cancels("d.")                    # not a motion
+    assert visual_cancels(".")
+    0
+
+# Which changes `.` repeats: the edits, not the moves, yanks or undo.
+[[test]]
+fn test_which_actions_are_changes() -> i32
+    let dw: Action = Action.Operate(Operator.Delete, Motion.WordForward)
+    let yw: Action = Action.Operate(Operator.Yank, Motion.WordForward)
+    let vc: Action = Action.OperateSelection(Operator.Change)
+    let vy: Action = Action.OperateSelection(Operator.Yank)
+    let ins: Action = Action.Insert
+    let below: Action = Action.OpenBelow
+    let put: Action = Action.PutBefore
+    let rep: Action = Action.ReplaceSelection('x' as u32)
+    let blk: Action = Action.BlockInsert(true)
+    let w: Action = Action.Move(Motion.WordForward)
+    let u: Action = Action.Undo
+    let dot: Action = Action.Repeat
+    let search: Action = Action.OperateSearch(Operator.Delete, true)
+    assert dw.changes() and vc.changes() and ins.changes() and below.changes()
+    assert put.changes() and rep.changes() and blk.changes()
+    assert not yw.changes() and not vy.changes() and not w.changes() and not u.changes()
+    assert not dot.changes()
+    # d/ changes once its pattern is typed, not when the / opens.
+    assert not search.changes()
+    0
+
+# `keys` run `want` (Record or Play) on register `reg` with `count`.
+fn records(keys: StrView, reg: u8) -> bool
+    match command_of(keys)
+        Some(c) => match c.action
+            Action.Record(got) => got == reg
+            _ => false
+        None => false
+
+fn plays(keys: StrView, reg: u8, count: i64) -> bool
+    match command_of(keys)
+        Some(c) => match c.action
+            Action.Play(got) => got == reg and c.count == count
+            _ => false
+        None => false
+
+[[test]]
+fn test_q_records_into_a_register() -> i32
+    assert records("qa", 'a') and records("qZ", 'Z') and records("q0", '0') and records("q\"", '"')
+    assert waits("q")
+    assert cancels("q-") and cancels("q.") and cancels("q:") and cancels("q<esc>")
+    assert cancels("dq")
+    match visual_step_of("qb")
+        Step.Run(c) => match c.action
+            Action.Record(got) =>
+                assert got == 'b'
+            _ => return 1
+        _ => return 2
+    0
+
+[[test]]
+fn test_q_while_recording_stops() -> i32
+    var nk = normal_keys_new()
+    nk.recording = true
+    match step_after(@&nk, "q")
+        Step.Run(c) => match c.action
+            Action.StopRecording => pass
+            _ => return 1
+        _ => return 2
+    # The decoder keeps knowing it records after a command or a cancel.
+    assert nk.recording and nk.is_idle()
+    match step_after(@&nk, "Zq")
+        Step.Run(c) => match c.action
+            Action.StopRecording => pass
+            _ => return 3
+        _ => return 4
+    # q ends a recording in Visual mode too; after an operator it cancels.
+    match step_in(@&nk, Keymap.Visual, "q")
+        Step.Run(c) => match c.action
+            Action.StopRecording => pass
+            _ => return 5
+        _ => return 6
+    match step_after(@&nk, "dq")
+        Step.Cancel => pass
+        _ => return 7
+    0
+
+[[test]]
+fn test_at_plays_a_register_with_a_count() -> i32
+    assert plays("@a", 'a', 0) and plays("3@a", 'a', 3)
+    assert plays("@@", '@', 0) and plays("2@@", '@', 2)
+    assert plays("@:", ':', 0) and plays("@A", 'A', 0) and plays("@.", '.', 0)
+    assert waits("@") and waits("2@")
+    assert cancels("@!") and cancels("@<esc>") and cancels("d@")
+    assert visual_cancels("@a")
+    0
+
+# ============================================================================
+# Keys as a register holds them (core/keycodes.ritz)
+# ============================================================================
+
+fn bytes_are(got: @Vec<u8>, want: StrView) -> bool
+    span_from_vec<u8>(got).as_strview().eq(want)
+
+# `got` is Vim's K_SPECIAL (0x80) and the two bytes of `code`.
+fn special_is(got: @Vec<u8>, code: StrView) -> bool
+    got.len() == 3 and got.get(0) == 0x80 and got.get(1) == code.get(0) and got.get(2) == code.get(1)
+
+[[test]]
+fn test_keys_encode_as_vim_writes_them() -> i32
+    assert bytes_are(@key_bytes(Key.Char('d' as u32)), "d")
+    assert bytes_are(@key_bytes(Key.Char(0xE9)), "é")
+    assert bytes_are(@key_bytes(Key.Escape), "\x1B")
+    assert bytes_are(@key_bytes(Key.Enter), "\r")
+    assert bytes_are(@key_bytes(Key.Tab), "\t")
+    assert bytes_are(@key_bytes(Key.Ctrl('v')), "\x16")
+    assert bytes_are(@key_bytes(Key.Ctrl('r')), "\x12")
+    assert special_is(@key_bytes(Key.Backspace), "kb")
+    assert special_is(@key_bytes(Key.Up), "ku")
+    assert special_is(@key_bytes(Key.Delete), "kD")
+    assert bytes_are(@key_bytes(Key.Unknown), "")
+    0
+
+[[test]]
+fn test_keys_decode_back() -> i32
+    let keys: [21]Key = [Key.Char('i' as u32), Key.Char(0xE9), Key.Escape, Key.Enter, Key.Tab, Key.Ctrl('w'), Key.Ctrl('v'), Key.Backspace, Key.Up, Key.Down, Key.Left, Key.Right, Key.Home, Key.End, Key.PageUp, Key.PageDown, Key.Insert, Key.Delete, Key.F(1), Key.F(10), Key.F(12)]
+    var text: Vec<u8> = vec_new<u8>()
+    for i in 0..21
+        let b = key_bytes(keys[i])
+        text.push_span(span_from_vec<u8>(@b))
+    let back = keys_of(span_from_vec<u8>(@text))
+    assert back.len() == 21
+    for i in 0..21
+        assert back.get(i).eq(keys[i])
+    0
+
+[[test]]
+fn test_keys_decode_what_a_register_holds() -> i32
+    # Text typed into a buffer and yanked plays too: LF is Enter, DEL and
+    # BS are Backspace, and a byte that isn't UTF-8 or a key is skipped.
+    var bytes: Vec<u8> = vec_new<u8>()
+    bytes.push_view("x\ny\x7F\x08")
+    bytes.push(0xFF)
+    bytes.push('z')
+    bytes.push(0x80)
+    let keys = keys_of(span_from_vec<u8>(@bytes))
+    assert keys.len() == 6
+    assert keys.get(0).eq(Key.Char('x' as u32)) and keys.get(1).eq(Key.Enter)
+    assert keys.get(2).eq(Key.Char('y' as u32)) and keys.get(3).eq(Key.Backspace)
+    assert keys.get(4).eq(Key.Backspace) and keys.get(5).eq(Key.Char('z' as u32))
     0
