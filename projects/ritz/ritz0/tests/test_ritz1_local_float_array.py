@@ -113,4 +113,4 @@ pub fn main() -> i32
 
 @pytest.mark.integration
 def test_local_float_array_addr_of_element(ritz1_bin, tmp_path):
-    assert _run("ritz1", tmp_path, "addr_of", ADDR_OF) == 42
+    assert _run("ritz1_bootstrap", tmp_path, "addr_of", ADDR_OF) == 42

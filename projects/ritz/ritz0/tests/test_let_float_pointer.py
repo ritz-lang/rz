@@ -201,7 +201,7 @@ def test_ritz0_refuses_pointer_into_float(tmp_path, name):
 
 
 def _ritz1_params():
-    for compiler in ("ritz1", "ritz1_selfhosted"):
+    for compiler in ("ritz1_bootstrap", "ritz1_selfhosted"):
         for name in FORMS:
             marks = ()
             if name in RITZ1_GAPS:

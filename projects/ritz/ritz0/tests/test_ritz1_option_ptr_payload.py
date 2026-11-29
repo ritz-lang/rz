@@ -214,7 +214,7 @@ fn main() -> i32
 """
 
 
-@pytest.mark.parametrize("compiler", ["ritz1", "ritz1_selfhosted"])
+@pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1_selfhosted"])
 def test_sema_types_the_payload_as_a_pointer(tmp_path, compiler):
     work = tmp_path / f"sema_{compiler}"
     work.mkdir()

@@ -38,7 +38,7 @@ AGAST #1392. Two things live here, and they are independent.
    per session, shared by every test that needs them.
 
    43 modules used to carry their own copy of `_build_ritz1()` and a module
-   fixture around it, so a serial run invoked `make -C ritz1 ritz1` ~80 times,
+   fixture around it, so a serial run invoked `make -C ritz1 ritz1_bootstrap` ~80 times,
    and an xdist run would have had several workers running make on the same
    `ritz1/build/` at once (racing on .d.tmp/.ll/.o).  Now:
 
@@ -155,7 +155,7 @@ AGAST #1392. Two things live here, and they are independent.
    inherit it.
 
 15. A ritz1 row gets its compiler (AGAST #5005) — an `integration` row
-   parametrized with a ritz1 compiler's name (`compiler="ritz1"`, under any
+   parametrized with a ritz1 compiler's name (`compiler="ritz1_bootstrap"`, under any
    parameter name) gets that compiler's fixtures (`ritz1_row_fixtures`): `ritz1_bin` for both,
    plus `ritz1_selfhosted` for that one.  The matrix files run
    `ritz1/build/<compiler>` from helpers (`test_ref_into_value._emit`) that
@@ -225,7 +225,7 @@ _PRIVATE_SYMBOL = re.compile(r'(@"?[A-Za-z_][\w.$]*?)__[0-9a-f]{8}\b')
 def plain_globals(ir: str) -> str:
     """`ir` with every `@name__<8 hex>` spelled `@name`."""
     return _PRIVATE_SYMBOL.sub(r"\1", ir)
-RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
+RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
 RITZ1_SELFHOSTED = RITZ_ROOT / "ritz1" / "build" / "ritz1_selfhosted"
 # Build product, not a tracked file — see test_ritz1_ptr_arith_chain.py.
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
@@ -264,7 +264,7 @@ _SMOKE_PATHS = frozenset((Path(__file__).resolve().parent / f) for f in SMOKE_FI
 _BUILD_FIXTURES = ("ritz1_bin", "ritz_start", "ritz1_selfhosted")
 # Item 15: the fixtures a row parametrized with each ritz1 compiler's name needs.
 RITZ1_ROW_FIXTURES = {
-    "ritz1": ("ritz1_bin",),
+    "ritz1_bootstrap": ("ritz1_bin",),
     "ritz1_selfhosted": ("ritz1_bin", "ritz1_selfhosted"),
 }
 # Item 9's `integration` tests let off starting nothing; only remove entries.
@@ -285,7 +285,7 @@ def is_inproc_item(item) -> bool:
 def ritz1_row_fixtures(item) -> list[str]:
     """Item 15: the build fixtures a row's ritz1 compiler parameters need.
 
-    Only an `integration` row can run a compiler (item 9); elsewhere "ritz1"
+    Only an `integration` row can run a compiler (item 9); elsewhere "ritz1_bootstrap"
     is a name (test_build.py's cache-mode rows), and those stay inproc.
     """
     callspec = getattr(item, "callspec", None)
@@ -352,7 +352,7 @@ def build_ritz1_artifacts() -> str:
     Returns "" on success, otherwise the reason (with make's output tail).
     """
     if _ritz1_stale():
-        proc = _make(["-j", _ritz1_jobs(), "-C", "ritz1", "ritz1"], timeout=1800)
+        proc = _make(["-j", _ritz1_jobs(), "-C", "ritz1", "ritz1_bootstrap"], timeout=1800)
         if proc.returncode != 0 or not RITZ1_BIN.exists():
             return (
                 f"could not build ritz1 (make exit {proc.returncode}):\n"
@@ -527,7 +527,7 @@ def ritz_start(ritz1_bin) -> Path:
 def ritz1_selfhosted() -> Path:
     """The compiler ritz1 built from its own source (AGAST #4541).
 
-    `make -C ritz1 bootstrap` builds it; the gate's "Build ritz1 +
+    `make -C ritz1 bootstrap` builds it; the gate's "Build ritz1_bootstrap +
     ritz1_selfhosted" step runs that before the ritz0 unit tests.  Fails,
     never skips, when it is absent: a skipped parity test is
     indistinguishable from a passing one in aggregate output (#1327).

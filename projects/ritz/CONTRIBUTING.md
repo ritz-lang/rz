@@ -160,8 +160,8 @@ make unit
 # Language tests (.ritz files)
 make ritz
 
-# Build the ritz1 compiler (ritz1 correctness is gated by `make matrix`)
-make ritz1
+# Build the stage-1 compiler (ritz1 correctness is gated by `make matrix`)
+make ritz1_bootstrap
 
 # Build and test all examples
 make examples

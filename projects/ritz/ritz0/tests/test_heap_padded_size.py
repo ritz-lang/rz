@@ -51,7 +51,7 @@ from emitter_llvmlite import LLVMEmitter
 from test_borrow_param_ref_field import _compile
 from test_table_rows import Row, Run
 
-COMPILERS = ["ritz0", "ritz1", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
 
 # The three rules below are tables (AGAST #4418): each row used to launch its
 # own `build.py` package, paying a Python start and a cold build cache.  As

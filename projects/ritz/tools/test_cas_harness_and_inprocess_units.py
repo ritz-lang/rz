@@ -246,7 +246,7 @@ def test_harness_key_names_the_compiler_and_differs_from_the_module_key(tmp_path
     src.write_text("[[test]]\nfn test_x() -> i32\n    0\n")
     k0 = buildpy.cas_harness_key(src, [], "ritz0")
     assert k0 and k0 == buildpy.cas_harness_key(src, [], "ritz0")
-    assert k0 != buildpy.cas_harness_key(src, [], "ritz1")
+    assert k0 != buildpy.cas_harness_key(src, [], "ritz1_bootstrap")
     cache = buildpy.get_build_cache("ritz0")
     cache.set_import_context(project_root=tmp_path)
     assert k0 != buildpy.cas_module_key(src, cache, "ritz0")
@@ -337,11 +337,11 @@ def test_in_process_unit_runs_in_the_package_with_the_test_env(tmp_path, monkeyp
     cwd, env_before = os.getcwd(), dict(os.environ)
     env = {**buildpy.test_env_for_files(), "RITZ_1915_MARKER": "yes"}
 
-    got = buildpy.run_test_file(t, pkg, env, 60, "ritz1")
+    got = buildpy.run_test_file(t, pkg, env, 60, "ritz1_bootstrap")
     assert (got["status"], got["passed"], got["failed"]) == ("pass", 1, 0)
     assert "wall_ms" in got and "binary_ms" in got
     assert seen == {"cwd": str(pkg), "ritz_path": env["RITZ_PATH"], "marker": "yes",
-                    "path": str(t), "compiler": "ritz1"}
+                    "path": str(t), "compiler": "ritz1_bootstrap"}
     assert os.getcwd() == cwd
     assert dict(os.environ) == env_before
 

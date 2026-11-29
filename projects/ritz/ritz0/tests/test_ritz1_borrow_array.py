@@ -114,7 +114,7 @@ def _grid(ty: str) -> str:
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap"])
 @pytest.mark.parametrize("ty", sorted(SCALARS))
 def test_every_element_type_and_size(ritz1_bin, tmp_path, ty, compiler):
     assert _run(compiler, ritz1_bin, tmp_path, ty, _grid(ty)) == 0
@@ -132,7 +132,7 @@ pub fn main() -> i32
     f(@&a)
     return a[1]
 """
-    comp, ll, _ = _compile("ritz1", ritz1_bin, tmp_path, "ir", program)
+    comp, ll, _ = _compile("ritz1_bootstrap", ritz1_bin, tmp_path, "ir", program)
     assert comp.returncode == 0, comp.stdout + comp.stderr
     body = test_ir.define_text(ll.read_text(), "f")
     assert "getelementptr [2 x i32]" in body
@@ -914,7 +914,7 @@ def test_ritz0_borrowed_array(tmp_path, name):
 @pytest.mark.integration
 @pytest.mark.parametrize("name", sorted(PROGRAMS))
 def test_ritz1_borrowed_array(ritz1_bin, tmp_path, name):
-    assert _run("ritz1", ritz1_bin, tmp_path, name, TYPES + PROGRAMS[name]) == 3
+    assert _run("ritz1_bootstrap", ritz1_bin, tmp_path, name, TYPES + PROGRAMS[name]) == 3
 
 
 # Dropping is the owner's: a borrowed array's elements aren't dropped at the end
@@ -989,7 +989,7 @@ pub fn main() -> i32
 @pytest.mark.parametrize("name", sorted(DROPS))
 def test_drop_count_agrees(ritz1_bin, tmp_path, name):
     want = _run("ritz0", None, tmp_path / "..", f"{tmp_path.name}_r0", DROPS[name])
-    assert _run("ritz1", ritz1_bin, tmp_path, name, DROPS[name]) == want
+    assert _run("ritz1_bootstrap", ritz1_bin, tmp_path, name, DROPS[name]) == want
 
 
 @pytest.mark.integration
@@ -1490,7 +1490,7 @@ REFUSED_ON_SEMA = {
 @pytest.mark.parametrize("name", sorted(REFUSED))
 def test_ritz1_refuses_at_the_line(ritz1_bin, tmp_path, name):
     pattern, program = REFUSED[name]
-    comp, ll, _ = _compile("ritz1", ritz1_bin, tmp_path, name, TYPES + program)
+    comp, ll, _ = _compile("ritz1_bootstrap", ritz1_bin, tmp_path, name, TYPES + program)
     out = comp.stdout + comp.stderr
     assert comp.returncode != 0
     assert not ll.exists()
@@ -1559,7 +1559,7 @@ def test_ritz0_assigns_a_whole_nested_array(tmp_path, name):
 @pytest.mark.integration
 @pytest.mark.parametrize("name", sorted(NESTED_WHOLE))
 def test_ritz1_assigns_a_whole_nested_array(ritz1_bin, tmp_path, name):
-    assert _run("ritz1", ritz1_bin, tmp_path, name, TYPES + NESTED_WHOLE[name]) == 3
+    assert _run("ritz1_bootstrap", ritz1_bin, tmp_path, name, TYPES + NESTED_WHOLE[name]) == 3
 
 
 # ritz0 gives 3.  ritz1 emitted IR clang refused (AGAST #1562): a whole struct
@@ -1610,7 +1610,7 @@ def test_ritz0_reads_a_struct_element_by_value(tmp_path, name):
 @pytest.mark.integration
 @pytest.mark.parametrize("name", sorted(STRUCT_ELEMENT_BY_VALUE))
 def test_ritz1_reads_a_struct_element_by_value(ritz1_bin, tmp_path, name):
-    assert _run("ritz1", ritz1_bin, tmp_path, name, TYPES + STRUCT_ELEMENT_BY_VALUE[name]) == 3
+    assert _run("ritz1_bootstrap", ritz1_bin, tmp_path, name, TYPES + STRUCT_ELEMENT_BY_VALUE[name]) == 3
 
 
 # AGAST #2321: not `:&`: the same index on a pointer param.  Every other form of
@@ -1628,7 +1628,7 @@ fn f(p: *[2]i32) -> i32
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap"])
 @pytest.mark.parametrize("name", sorted(POINTER_INDEX))
 def test_indexes_through_a_pointer_param(ritz1_bin, tmp_path, name, compiler):
     assert _run(compiler, ritz1_bin, tmp_path, name, TYPES + POINTER_INDEX[name]) == 3
@@ -1712,7 +1712,7 @@ BARE_ARRAY = r"a (whole|multi-dimensional) array is not a value"
 @pytest.mark.integration
 @pytest.mark.parametrize("name", sorted(LAX))
 def test_ritz1_refuses_a_bare_array_as_an_address(ritz1_bin, tmp_path, name):
-    comp, ll, _ = _compile("ritz1", ritz1_bin, tmp_path, name, TYPES + LAX[name])
+    comp, ll, _ = _compile("ritz1_bootstrap", ritz1_bin, tmp_path, name, TYPES + LAX[name])
     assert comp.returncode != 0 and not ll.exists()
     # `a as *i32` is a cast of a value to a pointer (AGAST #2370), on Sema since #4011.
     pattern = BARE_ARRAY if name != "cast_to_pointer" else re.escape("a value doesn't fit a reference slot: write `@x` to borrow it")
@@ -1756,7 +1756,7 @@ def test_ritz0_refuses_a_pointer_that_is_no_array(tmp_path, name):
 @pytest.mark.integration
 @pytest.mark.parametrize("name", sorted(UNCHECKED_POINTER))
 def test_ritz1_refuses_a_pointer_that_is_no_array(ritz1_bin, tmp_path, name):
-    comp, _, _ = _compile("ritz1", ritz1_bin, tmp_path, name, TYPES + UNCHECKED_POINTER[name])
+    comp, _, _ = _compile("ritz1_bootstrap", ritz1_bin, tmp_path, name, TYPES + UNCHECKED_POINTER[name])
     assert comp.returncode != 0
     assert "argument 1 of `f` has the wrong type" in comp.stderr
 
@@ -1804,7 +1804,7 @@ pub fn main() -> i32
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap"])
 @pytest.mark.parametrize("name", sorted(POINTER_LOCAL_TO_ARRAY))
 def test_passes_a_pointer_local_to_the_array(ritz1_bin, tmp_path, name, compiler):
     program = _pointer_local_program(*POINTER_LOCAL_TO_ARRAY[name])
@@ -1835,7 +1835,7 @@ POINTER_LOCAL_TO_NO_ARRAY = {
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap"])
 @pytest.mark.parametrize("name", sorted(POINTER_LOCAL_TO_NO_ARRAY))
 def test_refuses_a_pointer_local_to_no_array(ritz1_bin, tmp_path, name, compiler):
     program = _pointer_local_program(*POINTER_LOCAL_TO_NO_ARRAY[name])
@@ -1862,13 +1862,13 @@ def test_ritz0_stores_a_borrowed_array_in_a_reference_field(tmp_path):
 
 @pytest.mark.integration
 def test_ritz1_stores_a_borrowed_array_in_a_reference_field(ritz1_bin, tmp_path):
-    assert _run("ritz1", ritz1_bin, tmp_path, "field", TYPES + REFERENCE_FIELD) == 3
+    assert _run("ritz1_bootstrap", ritz1_bin, tmp_path, "field", TYPES + REFERENCE_FIELD) == 3
 
 
 # A by-value `[N]T` param owns its array, and stays a plain local: only `:&` is
 # bound over the caller's memory.
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap"])
 def test_by_value_param_is_still_the_callee_s_copy(ritz1_bin, tmp_path, compiler):
     program = """\
 fn f(a: [2]i32)

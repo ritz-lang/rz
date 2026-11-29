@@ -44,7 +44,7 @@ import fast_link
 from ritz0_inproc import run_ritz0
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
-RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
+RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
 # ritz1 compiles to a module with `main`; `_start` comes from this runtime
 # object, exactly as build.py links it. Linking WITHOUT it "works" (ld
 # defaults the entry point to 0x1000) and then segfaults — which would make
@@ -108,7 +108,7 @@ def _run(compiler: str, tmp_path: Path, offset_expr: str) -> int:
 
     exe = tmp_path / f"case_{compiler}"
     link_cmd = ["clang", str(ll), "-o", str(exe), "-nostdlib"]
-    if compiler == "ritz1":
+    if compiler == "ritz1_bootstrap":
         assert RITZ_START.exists(), (
             f"runtime start object missing: {RITZ_START} — run `make -C runtime`"
         )
@@ -138,13 +138,13 @@ def test_ritz1_unparenthesised_chain_scales_by_element_size(ritz1_bin, tmp_path)
     1's 20, so this assertion cannot be satisfied by landing on the wrong
     element either.
     """
-    assert _run("ritz1", tmp_path, CHAIN) == 10
+    assert _run("ritz1_bootstrap", tmp_path, CHAIN) == 10
 
 
 @pytest.mark.integration
 def test_ritz1_parenthesised_form_still_correct(ritz1_bin, tmp_path):
     """The arm that already worked. A fix that regresses this moved the bug."""
-    assert _run("ritz1", tmp_path, PARENS) == 10
+    assert _run("ritz1_bootstrap", tmp_path, PARENS) == 10
 
 
 @pytest.mark.integration
@@ -157,5 +157,5 @@ def test_ritz0_and_ritz1_agree_on_the_chain(ritz1_bin, tmp_path):
     diff was believed to be asserting.
     """
     r0 = _run("ritz0", tmp_path, CHAIN)
-    r1 = _run("ritz1", tmp_path, CHAIN)
+    r1 = _run("ritz1_bootstrap", tmp_path, CHAIN)
     assert r0 == r1, f"ritz0 returned {r0}, ritz1 returned {r1} for `{CHAIN}`"

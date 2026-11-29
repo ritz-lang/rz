@@ -32,7 +32,7 @@ RITZ1_BUILD = RITZ_ROOT / "ritz1" / "build"
 # Build product, not a tracked file — see test_ritz1_ptr_arith_chain.py.
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 
-COMPILERS = ["ritz0", "ritz1", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
 
 FORMS = {
     # The ticket's four shapes.
@@ -573,7 +573,7 @@ pub fn main() -> i32
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz1", "ritz1_selfhosted"])
+@pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1_selfhosted"])
 @pytest.mark.parametrize("name", sorted(RITZ1_UNFOLDABLE_ARRAY_SIZE))
 def test_ritz1_rejects_unfoldable_array_size(request, tmp_path, compiler, name):
     request.getfixturevalue("ritz1_bin")

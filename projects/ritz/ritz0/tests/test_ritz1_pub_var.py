@@ -29,7 +29,7 @@ import fast_link
 from ritz0_inproc import run_ritz0
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
-RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
+RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
 # Build product, not a tracked file — see test_ritz1_ptr_arith_chain.py.
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 
@@ -124,7 +124,7 @@ def _compile(compiler: str, cwd: Path, src: Path, ll: Path):
 
 def _link_run(compiler: str, cwd: Path, lls: list, exe: Path) -> int:
     link_cmd = ["clang", *map(str, lls), "-o", str(exe), "-nostdlib"]
-    if compiler == "ritz1":
+    if compiler == "ritz1_bootstrap":
         link_cmd.insert(2, str(RITZ_START))
     link = fast_link.clang(link_cmd, cwd=cwd, capture_output=True, text=True)
     assert link.returncode == 0, f"{compiler} IR would not link:\n{link.stderr[-2000:]}"
@@ -170,13 +170,13 @@ def test_ritz0_repro_oracle(tmp_path):
 @pytest.mark.integration
 def test_ritz1_parses_repro(ritz1_bin, tmp_path):
     """AGAST #1508, verbatim. Before the fix: 'cannot parse item starting at pub'."""
-    assert _run_single("ritz1", tmp_path, "repro", REPRO) == 0
+    assert _run_single("ritz1_bootstrap", tmp_path, "repro", REPRO) == 0
 
 
 @pytest.mark.integration
 @pytest.mark.parametrize("name", sorted(SINGLE_MODULE))
 def test_ritz1_pub_var_single_module(ritz1_bin, tmp_path, name):
-    assert _run_single("ritz1", tmp_path, name, SINGLE_MODULE[name]) == 5
+    assert _run_single("ritz1_bootstrap", tmp_path, name, SINGLE_MODULE[name]) == 5
 
 
 @pytest.mark.integration
@@ -184,7 +184,7 @@ def test_ritz1_attr_on_pub_var_is_a_located_error(ritz1_bin, tmp_path):
     src = tmp_path / "attr.ritz"
     src.write_text(PUB_VAR_WITH_ATTR)
     ll = tmp_path / "attr.ll"
-    comp = _compile("ritz1", tmp_path, src, ll)
+    comp = _compile("ritz1_bootstrap", tmp_path, src, ll)
     assert comp.returncode != 0 and not ll.exists(), comp.stderr
     assert "attr.ritz:1:3: error: attribute 'inline' applies to fn items only" in comp.stderr, comp.stderr
 
@@ -200,11 +200,11 @@ def test_ritz0_cross_module_oracle(tmp_path, name):
 @pytest.mark.parametrize("name", sorted(CROSS_MODULE))
 def test_ritz1_pub_var_cross_module(ritz1_bin, tmp_path, name):
     helper, main, expected = CROSS_MODULE[name]
-    assert _run_cross("ritz1", tmp_path, helper, main) == expected
+    assert _run_cross("ritz1_bootstrap", tmp_path, helper, main) == expected
 
 
 @pytest.mark.integration
 def test_ritz1_plain_var_still_parses(ritz1_bin, tmp_path):
     """The non-pub alternatives must keep working after the PUB arms are added."""
     program = "var g: i32 = 4\nvar h: i32\n\npub fn main() -> i32\n    h = 1\n    return g + h\n"
-    assert _run_single("ritz1", tmp_path, "plain", program) == 5
+    assert _run_single("ritz1_bootstrap", tmp_path, "plain", program) == 5

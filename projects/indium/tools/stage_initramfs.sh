@@ -11,8 +11,8 @@
 # initramfs.pkgs: one package per line, `#` starts a comment, then optional
 # fields:
 #
-#   compiler=ritz1             build it with ritz1 whatever COMPILER says:
-#                              the package builds with a ritz1 compiler only
+#   compiler=ritz1_bootstrap             build it with ritz1_bootstrap whatever COMPILER says:
+#                              the package builds with a ritz1_bootstrap compiler only
 #                              (Buddhafinger, #4813). Built on this host, as
 #                              every other entry is (AGAST #5039; until then
 #                              the builder image's ritz1_selfhosted, which is
@@ -46,17 +46,18 @@
 #                    its work dir later
 #   --list           print each entry's package name, one per line
 #
-# Whenever a build here uses ritz1 (a compiler=ritz1 entry, or COMPILER=
-# ritz1), ritz1 is brought up to date first, once: `make -C projects/ritz
-# ritz1`, a no-op when it is current, so a stale ritz1 never builds the image.
+# Whenever a build here uses ritz1 (a compiler=ritz1_bootstrap entry, or COMPILER=
+# ritz1_bootstrap), ritz1_bootstrap is brought up to date first, once:
+# `make -C projects/ritz ritz1_bootstrap`, a no-op when it is current, so a
+# stale ritz1_bootstrap never builds the image.
 #
 # Environment: COMPILER, the compiler for entries without compiler= (unset:
 # rz's default); RZ_CLI (default <repo>/rz) and PKGS_ROOT (default
 # <repo>/projects), which tools/test_harland_userland.py points at fakes;
-# RITZ1_MAKE (default `make -C <repo>/projects/ritz ritz1`), the command
-# that brings ritz1 up to date.
+# RITZ1_MAKE (default `make -C <repo>/projects/ritz ritz1_bootstrap`), the
+# command that brings ritz1_bootstrap up to date.
 #
-# Exit: 0 staged; 1 a build failed (ritz1's included), a package built no
+# Exit: 0 staged; 1 a build failed (ritz1_bootstrap's included), a package built no
 # ELF, a named bin is missing, a manifest names the wrong compiler, or a bad
 # entry; 2 usage; 3 a toolchain binary is missing (a SETUP ERROR).
 
@@ -111,7 +112,7 @@ if [ "$stage_out" -eq 1 ]; then
 fi
 
 # Each entry's package, compiler pin and bin=/test= fields, checked before
-# any build: a bad entry fails before ritz1 or anything else is built.
+# any build: a bad entry fails before ritz1_bootstrap or anything else is built.
 PKG=() PIN=() BINS=() TESTS=()
 for e in "${ENTRIES[@]}"; do
     set -- $e
@@ -119,8 +120,8 @@ for e in "${ENTRIES[@]}"; do
     pin="" bins="" tests=""
     for f in "$@"; do
         case "$f" in
-            compiler=ritz1) pin=ritz1 ;;
-            compiler=*) echo "FAIL: $pkg: $f: only compiler=ritz1 can be pinned"; exit 1 ;;
+            compiler=ritz1_bootstrap) pin=ritz1_bootstrap ;;
+            compiler=*) echo "FAIL: $pkg: $f: only compiler=ritz1_bootstrap can be pinned"; exit 1 ;;
             bin=?*) bins="$bins ${f#bin=}" ;;
             test=?*) tests="$tests ${f#test=}" ;;
             *) echo "FAIL: $pkg: unknown field '$f' in $PKGS_FILE"; exit 1 ;;
@@ -131,9 +132,9 @@ done
 
 if [ "$build" -eq 1 ]; then
     case " ${PIN[*]} ${COMPILER:-} " in
-        *" ritz1 "*)
-            echo "=== Bringing ritz1 up to date ==="
-            ${RITZ1_MAKE:-make -C "$PROJECTS_DIR/ritz" ritz1} || { echo "FAIL: ritz1 did not build"; exit 1; } ;;
+        *" ritz1_bootstrap "*)
+            echo "=== Bringing ritz1_bootstrap up to date ==="
+            ${RITZ1_MAKE:-make -C "$PROJECTS_DIR/ritz" ritz1_bootstrap} || { echo "FAIL: ritz1_bootstrap did not build"; exit 1; } ;;
     esac
 fi
 

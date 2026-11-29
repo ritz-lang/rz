@@ -34,15 +34,15 @@ RITZ_ROOT = Path(__file__).resolve().parents[2]
 SELFHOSTED_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_selfhosted"
 # LARB R67: every program here destructures a named struct, refused on ritz1
 # and ritz1_selfhosted since #3500 (ritz0 since #3499).
-COMPILERS = ["ritz1", "ritz1_selfhosted"]
+COMPILERS = ["ritz1_bootstrap", "ritz1_selfhosted"]
 
 
 @pytest.fixture
 def compile_with(ritz1_bin, tmp_path):
-    bins = {"ritz1": ritz1_bin, "ritz1_selfhosted": SELFHOSTED_BIN}
+    bins = {"ritz1_bootstrap": ritz1_bin, "ritz1_selfhosted": SELFHOSTED_BIN}
 
     def go(compiler, name, program):
-        return _compile("ritz1", bins[compiler], tmp_path, name, program)
+        return _compile("ritz1_bootstrap", bins[compiler], tmp_path, name, program)
     return go
 
 

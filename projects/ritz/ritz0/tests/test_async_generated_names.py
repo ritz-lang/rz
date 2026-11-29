@@ -25,11 +25,11 @@ import fast_link
 from ritz0_inproc import run_ritz0
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
-RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
+RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
 RITZ1_SELFHOSTED_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_selfhosted"
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 
-COMPILERS = ["ritz0", "ritz1", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
 
 pytestmark = pytest.mark.integration
 
@@ -60,7 +60,7 @@ def _run(compiler: str, tmp_path: Path, src: str) -> int:
     exe = tmp_path / f"t_{compiler}"
     cmd = ["clang", "--target=x86_64-unknown-linux-gnu", "-O0", str(tmp_path / "t.ll"), "-o", str(exe),
            "-nostdlib", "-no-pie"]
-    if compiler in ("ritz1", "ritz1_selfhosted"):
+    if compiler in ("ritz1_bootstrap", "ritz1_selfhosted"):
         cmd.insert(1, str(RITZ_START))
     link = fast_link.clang(cmd, cwd=tmp_path, capture_output=True, text=True)
     assert link.returncode == 0, f"{compiler} IR did not link:\n{link.stderr[-2000:]}"

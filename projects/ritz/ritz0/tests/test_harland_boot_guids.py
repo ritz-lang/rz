@@ -109,7 +109,7 @@ def _image(initialiser: str, name: str) -> bytes:
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap"])
 @pytest.mark.parametrize("name", sorted(GUIDS))
 def test_boot_guid_image_matches_spec(compiler, ritz1_bin, tmp_path, name):
     """Each GUID's emitted image is packed and exactly the spec 16 bytes."""
@@ -124,7 +124,7 @@ def test_boot_guid_image_matches_spec(compiler, ritz1_bin, tmp_path, name):
 def test_ritz0_and_ritz1_emit_identical_guid_images(ritz1_bin, tmp_path):
     """ritz0 is the oracle: every GUID image agrees between the compilers."""
     ritz0_ir = _compile("ritz0", ritz1_bin, tmp_path)
-    ritz1_ir = _compile("ritz1", ritz1_bin, tmp_path)
+    ritz1_ir = _compile("ritz1_bootstrap", ritz1_bin, tmp_path)
     for name in GUIDS:
         ritz0_image = _image(_guid_definition(ritz0_ir, name), name)
         ritz1_image = _image(_guid_definition(ritz1_ir, name), name)

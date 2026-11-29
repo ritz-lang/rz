@@ -3,7 +3,7 @@
 `test_ref_into_value._emit` ran `ritz1/build/<compiler>` after checking only
 that the file existed, from rows that asked for no fixture, and
 test_array_into_pointer imports it.  Under xdist one such row exec'd ritz1
-while `make -C ritz1 ritz1` (a nested session's, in test_ritz1_session_build)
+while `make -C ritz1 ritz1_bootstrap` (a nested session's, in test_ritz1_session_build)
 relinked it in place: `PermissionError: [Errno 13]`, or the file missing.
 
 Two halves fix it.  ritz1/Makefile links atomically and no longer goes stale
@@ -53,7 +53,7 @@ def names_ritz1_binary(tree: ast.AST) -> list[int]:
     for node in ast.walk(tree):
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
             parts = _div_parts(node)
-            if any(a == "ritz1" and b == "build" for a, b in zip(parts, parts[1:])):
+            if any(a == "ritz1_bootstrap" and b == "build" for a, b in zip(parts, parts[1:])):
                 lines.append(node.lineno)
         elif (s := _const(node)) is not None and "ritz1/build" in s and "\n" not in s:
             lines.append(node.lineno)
@@ -68,7 +68,7 @@ def routes_through_fixture(tree: ast.AST, seen: frozenset = frozenset()) -> bool
 
     A fixture is asked for as a parameter, through `getfixturevalue`, or
     with `usefixtures`.  Rows: a list or tuple literal holding a ritz1
-    compiler's name (`COMPILERS = ["ritz0", "ritz1", ...]`), which a
+    compiler's name (`COMPILERS = ["ritz0", "ritz1_bootstrap", ...]`), which a
     parametrized row carries into conftest item 15, here or in the sibling
     test module it is imported from (`from test_ref_into_value import
     COMPILERS`).
@@ -119,16 +119,16 @@ def _every_ritz1_exec_goes_through_its_fixture():
 def _the_guard_sees_each_spelling():
     """Non-vacuity: each way a module spells the path is seen, and routed."""
     seen = names_ritz1_binary(ast.parse(
-        'a = ROOT / "ritz1" / "build" / compiler\n'
-        'b = "projects/ritz/ritz1/build/ritz1"\n'
-        'c = RITZ1_BUILD / "ritz1"\n'
-        '"""ritz1/build/ritz1 in a docstring\nis prose."""\n'))
+        'a = ROOT / "ritz1_bootstrap" / "build" / compiler\n'
+        'b = "projects/ritz/ritz1/build/ritz1_bootstrap"\n'
+        'c = RITZ1_BUILD / "ritz1_bootstrap"\n'
+        '"""ritz1/build/ritz1_bootstrap in a docstring\nis prose."""\n'))
     assert seen == [1, 2, 3], seen
     assert not routes_through_fixture(ast.parse('def test_x(tmp_path):\n    run(RITZ1_BIN)\n'))
     for routed in ('def test_x(ritz1_bin):\n    pass\n',
                    'def test_x(request):\n    request.getfixturevalue("ritz1_bin")\n',
                    'pytestmark = pytest.mark.usefixtures("ritz1_selfhosted")\n',
-                   'COMPILERS = ["ritz0", "ritz1"]\n'):
+                   'COMPILERS = ["ritz0", "ritz1_bootstrap"]\n'):
         assert routes_through_fixture(ast.parse(routed)), routed
 
 
@@ -177,15 +177,15 @@ ROWS = {
     "the_guard_sees_each_spelling": _the_guard_sees_each_spelling,
     "a_ritz1_row_gets_its_compilers_fixtures[no_params]": _gets([]),
     "a_ritz1_row_gets_its_compilers_fixtures[ritz0]": _gets([], compiler="ritz0"),
-    "a_ritz1_row_gets_its_compilers_fixtures[ritz1]": _gets(["ritz1_bin"], compiler="ritz1"),
+    "a_ritz1_row_gets_its_compilers_fixtures[ritz1]": _gets(["ritz1_bin"], compiler="ritz1_bootstrap"),
     "a_ritz1_row_gets_its_compilers_fixtures[ritz1_selfhosted]":
         _gets(["ritz1_bin", "ritz1_selfhosted"], compiler="ritz1_selfhosted"),
     "a_ritz1_row_gets_its_compilers_fixtures[any_param_name]":
         _gets(["ritz1_bin", "ritz1_selfhosted"], site="let", comp="ritz1_selfhosted"),
     "a_ritz1_row_gets_its_compilers_fixtures[not_a_compiler]": _gets([], name="ritz1x", n=3),
-    # Not `integration`: it starts no process (item 9), so "ritz1" is a name.
+    # Not `integration`: it starts no process (item 9), so "ritz1_bootstrap" is a name.
     # test_build.py's `[ritz1-resolve.py]` cache rows are smoke; they stay so.
-    "a_row_that_runs_nothing_needs_no_ritz1": _gets([], integration=False, mode="ritz1"),
+    "a_row_that_runs_nothing_needs_no_ritz1": _gets([], integration=False, mode="ritz1_bootstrap"),
     "the_checks_helper_names_every_failing_row": _the_checks_helper_names_every_failing_row,
 }
 

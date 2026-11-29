@@ -656,7 +656,7 @@ def test_tool_copy_is_current_only_while_its_sources_are(tmp_path, monkeypatch):
     assert producers.is_current(binary)
     record(compiler_hash="other")
     assert not producers.is_current(binary), "a changed ritz0 rebuilds"
-    record(compiler="ritz1")
+    record(compiler="ritz1_bootstrap")
     assert not producers.is_current(binary)
     record()
     src.write_text("fn a() -> i32\n    1\n")
@@ -669,9 +669,9 @@ def test_tool_copy_is_current_only_while_its_sources_are(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("llvmlite, built, want", [
-    (True, ["ritz1", "ritz1_selfhosted"], "ritz0"),
-    (False, ["ritz1", "ritz1_selfhosted"], "ritz1_selfhosted"),
-    (False, ["ritz1"], "ritz1"),
+    (True, ["ritz1_bootstrap", "ritz1_selfhosted"], "ritz0"),
+    (False, ["ritz1_bootstrap", "ritz1_selfhosted"], "ritz1_selfhosted"),
+    (False, ["ritz1_bootstrap"], "ritz1_bootstrap"),
     (False, [], None),
 ])
 def test_tool_compiler_is_ritz0_else_a_built_ritz1(tmp_path, monkeypatch, llvmlite, built,

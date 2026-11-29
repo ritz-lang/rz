@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build ritz1 + ritz1_selfhosted, or seed a published toolchain-<key> and
+# Build ritz1_bootstrap + ritz1_selfhosted, or seed a published toolchain-<key> and
 # skip the build (AGAST #5072).
 #
 # main.yml's bootstrap job runs this in place of `make ritz1-bootstrap`; a
@@ -24,7 +24,7 @@ case "$PLAN" in
         echo "=== Seeded toolchain-$KEY; no bootstrap ==="
         ;;
     *)
-        echo "=== Building ritz1 + ritz1_selfhosted (toolchain-$KEY) ==="
+        echo "=== Building ritz1_bootstrap + ritz1_selfhosted (toolchain-$KEY) ==="
         make -C projects/ritz ritz1-bootstrap
         ;;
 esac

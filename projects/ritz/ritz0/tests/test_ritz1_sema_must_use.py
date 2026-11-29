@@ -41,7 +41,7 @@ from test_ref_into_value import _compile
 
 pytestmark = pytest.mark.integration
 
-COMPILERS = ["ritz1", "ritz1_selfhosted"]
+COMPILERS = ["ritz1_bootstrap", "ritz1_selfhosted"]
 
 RULE = "result of [[must_use]] fn 'check' is discarded"
 

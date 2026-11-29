@@ -38,7 +38,7 @@ import pytest
 from test_ref_into_value import RITZ1_BUILD, RITZ_ROOT, _compile, _emit
 
 
-COMPILERS = ["ritz1", "ritz1_selfhosted"]
+COMPILERS = ["ritz1_bootstrap", "ritz1_selfhosted"]
 
 # TYPE_* and EXPR_* (ritz1/src/ast.ritz).
 UNKNOWN, I32, I64, U8, BOOL, PTR, MUT_REF = -1, 1, 2, 3, 4, 5, 103

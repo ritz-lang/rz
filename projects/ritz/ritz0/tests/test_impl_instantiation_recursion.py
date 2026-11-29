@@ -30,7 +30,7 @@ import pytest
 
 from test_right_shift import RITZ1_BUILD, RITZ_ROOT, _run
 
-COMPILERS = ["ritz0", "ritz1", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
 
 # The ticket's program.  The impl is on line 3, column 1.
 RECURSIVE = """\

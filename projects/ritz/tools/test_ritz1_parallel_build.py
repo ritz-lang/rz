@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """ritz1 builds in parallel, under an overridable cap -- AGAST #1802.
 
-ritz1 used to build serially everywhere (`make -C ritz1 ritz1`, `make -C ritz1
+ritz1 used to build serially everywhere (`make -C ritz1 ritz1_bootstrap`, `make -C ritz1
 bootstrap`), although the `.d` import dependencies from #1659 make `-j` safe.
 A cold serial bootstrap measured 278 s against 101 s at `-j8`, with
 byte-identical binaries.
@@ -59,7 +59,7 @@ def _ritz1_make_lines(out: str) -> list[str]:
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("target", ["ritz1", "ritz1-bootstrap", "_matrix_ritz1_built"])
+@pytest.mark.parametrize("target", ["ritz1_bootstrap", "ritz1-bootstrap", "_matrix_ritz1_built"])
 def test_makefile_builds_ritz1_with_the_jobs_cap(target):
     lines = _ritz1_make_lines(_dry_run(target, RITZ1_JOBS="3"))
     assert lines, f"`make -n {target}` shows no ritz1 sub-make"
@@ -69,7 +69,7 @@ def test_makefile_builds_ritz1_with_the_jobs_cap(target):
 
 @pytest.mark.integration
 def test_makefile_default_cap_is_at_most_8():
-    lines = _ritz1_make_lines(_dry_run("ritz1"))
+    lines = _ritz1_make_lines(_dry_run("ritz1_bootstrap"))
     assert lines
     m = re.search(r"(?:^|\s)-j(\d+)(?:\s|$)", lines[0])
     assert m, f"no numeric -j in {lines[0]!r} (an uncapped -j can OOM the VM)"

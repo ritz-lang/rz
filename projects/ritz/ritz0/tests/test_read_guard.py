@@ -109,13 +109,13 @@ def test_a_listing_is_judged_as_an_add(fake, rel, skippable):
 
 
 @pytest.mark.parametrize("argv, cwd, ritz_path, skippable", [
-    (["ritz1", "projects/lonely/src/a.ritz"], "", None, True),
-    (["ritz1", "projects/named/src/a.ritz"], "", None, False),
+    (["ritz1_bootstrap", "projects/lonely/src/a.ritz"], "", None, True),
+    (["ritz1_bootstrap", "projects/named/src/a.ritz"], "", None, False),
     (["clang", "-I{repo}/projects/lonely/src"], None, None, True),
     (["make", "--dir={repo}/projects/lonely"], None, None, True),
-    (["ritz1", "main.ritz"], "projects/lonely", None, True),
-    (["ritz1", "/tmp/x.ritz"], None, "{repo}/projects/ritz:{repo}/projects/lonely", True),
-    (["ritz1", "/tmp/x.ritz"], None, "{repo}/projects/ritz:{repo}/projects/named", False),
+    (["ritz1_bootstrap", "main.ritz"], "projects/lonely", None, True),
+    (["ritz1_bootstrap", "/tmp/x.ritz"], None, "{repo}/projects/ritz:{repo}/projects/lonely", True),
+    (["ritz1_bootstrap", "/tmp/x.ritz"], None, "{repo}/projects/ritz:{repo}/projects/named", False),
 ], ids=["arg", "named-arg", "flag-glued", "flag-equals", "cwd", "ritz-path", "named-ritz-path"])
 def test_what_a_child_is_handed_is_judged(fake, argv, cwd, ritz_path, skippable):
     repo, g = fake

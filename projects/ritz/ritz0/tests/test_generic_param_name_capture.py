@@ -25,7 +25,7 @@ from test_borrow_conflict_all_compilers import _refusal
 from test_borrow_param_ref_field import RITZ_ROOT, _compile
 from test_ritz1_for_iterable import SELFHOSTED_BIN
 
-COMPILERS = ["ritz0", "ritz1", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
 
 pytestmark = pytest.mark.integration
 
@@ -75,12 +75,12 @@ INSTANCES = {"annotated": TICKET.replace("let t = T {", "let t: T = T {"),
 
 @pytest.fixture
 def compile_with(ritz1_bin, tmp_path):
-    bins = {"ritz1": ritz1_bin, "ritz1_selfhosted": SELFHOSTED_BIN}
+    bins = {"ritz1_bootstrap": ritz1_bin, "ritz1_selfhosted": SELFHOSTED_BIN}
 
     def go(compiler, name, program):
         if compiler == "ritz0":
             return _compile("ritz0", None, tmp_path, name, program)
-        return _compile("ritz1", bins[compiler], tmp_path, name, program)
+        return _compile("ritz1_bootstrap", bins[compiler], tmp_path, name, program)
     return go
 
 

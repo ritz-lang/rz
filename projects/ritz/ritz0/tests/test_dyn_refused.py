@@ -37,7 +37,7 @@ pytestmark = pytest.mark.integration
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 RITZ1_BUILD = RITZ_ROOT / "ritz1" / "build"
-COMPILERS = ["ritz0", "ritz1", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
 
 MESSAGE = "`dyn Trait` is not supported (AGAST #1620)"
 
@@ -121,7 +121,7 @@ fn f(w: *W<W<dyn Speak>>) -> i32
 # "<file>:<line>:<col>: error: <message>" (ritz1, diag.ritz, AGAST #3445).
 DIAG = {
     "ritz0": re.compile(r"^Parse error: (.+?):(\d+):(\d+): (.*)$"),
-    "ritz1": re.compile(r"^(.+?):(\d+):(\d+): error: (.*)$"),
+    "ritz1_bootstrap": re.compile(r"^(.+?):(\d+):(\d+): error: (.*)$"),
 }
 
 
@@ -157,7 +157,7 @@ def test_dyn_refused_at_the_dyn_token(request, tmp_path, compiler, name):
     out = comp.stdout + comp.stderr
     assert comp.returncode != 0, f"{compiler} accepted `dyn`:\n{out[-2000:]}"
     assert not ll.exists(), f"{compiler} wrote IR for a refused program"
-    diag = DIAG["ritz0" if compiler == "ritz0" else "ritz1"]
+    diag = DIAG["ritz0" if compiler == "ritz0" else "ritz1_bootstrap"]
     errors = [m.groups() for m in map(diag.match, out.splitlines()) if m]
     expected = [(str(src), str(line), str(col), MESSAGE) for line, col in _dyn_sites(program)]
     if compiler == "ritz0":

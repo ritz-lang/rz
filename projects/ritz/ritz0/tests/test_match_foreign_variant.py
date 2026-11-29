@@ -36,7 +36,7 @@ from ritz0_inproc import run_ritz0
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 RITZ1_BUILD = RITZ_ROOT / "ritz1" / "build"
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
-COMPILERS = ["ritz0", "ritz1", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
 
 _MAIN = "fn main() -> i32\n"
 _AB = "enum A\n    X(i32)\n    Y\nenum B\n    Z(i32)\n    W\n"   # 6 lines
@@ -206,7 +206,7 @@ def test_a_name_reuse_comes_first(request, tmp_path, compiler):
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz1", "ritz1_selfhosted"])
+@pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1_selfhosted"])
 def test_ritz1_judges_arms_only_by_the_scrutinees_enum(request, tmp_path, compiler):
     """`n as B` is a B, so its arms are judged as B's (AGAST #2503).
 
@@ -223,7 +223,7 @@ def test_ritz1_judges_arms_only_by_the_scrutinees_enum(request, tmp_path, compil
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz1", "ritz1_selfhosted"])
+@pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1_selfhosted"])
 def test_ritz1_types_a_cast_scrutinee_by_its_target(request, tmp_path, compiler):
     """A match on `n as B` that leaves out `Q` is missing B's `Q`, not A's `P`."""
     source = _AB2 + _MAIN + "    let n: i32 = 1\n    match n as B\n        V => 1\n"
@@ -291,7 +291,7 @@ def test_an_if_scrutinees_coverage_is_its_enums(request, tmp_path, compiler):
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz1", "ritz1_selfhosted"])
+@pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1_selfhosted"])
 def test_ritz1_refuses_an_arm_two_enums_declare_on_an_untyped_scrutinee(request, tmp_path, compiler):
     """Neither branch types (both are constructors), and `V` is A's and B's: refused, at the arm.
 

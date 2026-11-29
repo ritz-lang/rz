@@ -415,7 +415,7 @@ def _plant_image(root: Path) -> None:
     files = {}
     for rel in ("harland.elf", "BOOTX64.EFI", "HWINV.EFI",
                 "initramfs/init.elf", "initramfs/init_interactive.elf",
-                "initramfs/rzsh.elf", "initramfs/ritz1.elf",
+                "initramfs/rzsh.elf", "initramfs/ritz1_bootstrap.elf",
                 "initramfs/ritz-lsp.elf", "initramfs/ritz_check.elf"):
         p = out / rel
         p.write_bytes(b"\x7fELF")

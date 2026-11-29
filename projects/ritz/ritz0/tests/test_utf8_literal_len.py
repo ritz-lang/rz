@@ -37,7 +37,7 @@ from test_eprint_interpolation import _compile, _run
 
 pytestmark = [pytest.mark.integration, pytest.mark.usefixtures("ritz1_bin")]
 
-BOTH = ("ritz0", "ritz1")
+BOTH = ("ritz0", "ritz1_bootstrap")
 RITZ0 = ("ritz0",)
 
 # name -> (compilers, program, expected stdout)

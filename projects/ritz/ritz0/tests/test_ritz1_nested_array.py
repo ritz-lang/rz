@@ -29,7 +29,7 @@ from ritz0_inproc import run_ritz0
 from conftest import plain_globals
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
-RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
+RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
 # Build product, not a tracked file — see test_ritz1_ptr_arith_chain.py.
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 
@@ -1540,7 +1540,7 @@ def _run(compiler: str, tmp_path: Path, name: str, program: str) -> int:
     )
     exe = tmp_path / f"{name}_{compiler}"
     link_cmd = ["clang", str(ll), "-o", str(exe), "-nostdlib"]
-    if compiler == "ritz1":
+    if compiler == "ritz1_bootstrap":
         link_cmd.insert(1, str(RITZ_START))
     link = fast_link.clang(link_cmd, cwd=tmp_path, capture_output=True, text=True)
     assert link.returncode == 0, (
@@ -1569,7 +1569,7 @@ RITZ1_GAPS: dict[str, int] = {}
     for n in sorted(RUNNABLE)])
 def test_ritz1_nested_array(ritz1_bin, tmp_path, name):
     """ritz1 must agree with ritz0 on every multi-dimensional array program."""
-    assert _run("ritz1", tmp_path, name, RUNNABLE[name]) == EXPECTED
+    assert _run("ritz1_bootstrap", tmp_path, name, RUNNABLE[name]) == EXPECTED
 
 
 # Every multi-dimensional array use ritz1 does NOT lower must be a compile
@@ -1834,7 +1834,7 @@ pub fn main() -> i32
 @pytest.mark.parametrize("name", sorted(FAIL_CLOSED))
 def test_ritz1_nested_array_fails_closed(ritz1_bin, tmp_path, name):
     program, needle, what = FAIL_CLOSED[name]
-    comp, ll = _compile("ritz1", tmp_path, name, program)
+    comp, ll = _compile("ritz1_bootstrap", tmp_path, name, program)
     assert comp.returncode != 0, (
         f"ritz1 accepted an unlowered N-D array use ({name}):\n"
         f"{ll.read_text() if ll.exists() else ''}"
@@ -1857,7 +1857,7 @@ def test_ritz1_nested_array_layout(ritz1_bin, tmp_path, decl, llvm):
     # The local is `l`: it can't take the global's name (AGAST #2407).
     local = decl.replace("var g", "var l")
     program = f"{decl}\n\npub fn main() -> i32\n    {local}\n    return 0\n"
-    comp, ll = _compile("ritz1", tmp_path, "layout", program)
+    comp, ll = _compile("ritz1_bootstrap", tmp_path, "layout", program)
     assert comp.returncode == 0, comp.stderr[-2000:]
     ir = plain_globals(ll.read_text())
     assert f"@g = global {llvm} zeroinitializer" in ir, ir   # external since #5027
@@ -1883,7 +1883,7 @@ def test_ritz1_nested_array_by_value_abi(ritz1_bin, tmp_path):
         ],
     }
     for name, want in sigs.items():
-        comp, ll = _compile("ritz1", tmp_path, name, RUNNABLE[name])
+        comp, ll = _compile("ritz1_bootstrap", tmp_path, name, RUNNABLE[name])
         assert comp.returncode == 0, comp.stderr[-2000:]
         ir = plain_globals(ll.read_text())
         for w in want:
@@ -1898,7 +1898,7 @@ def test_ritz1_nested_array_field_layout(ritz1_bin, tmp_path):
         "struct M\n    tag: i32\n    m: [2][3]i32\n    g: Grid\n\n"
         "pub fn main() -> i32\n    var s: M\n    s.tag = 0\n    return s.tag\n"
     )
-    comp, ll = _compile("ritz1", tmp_path, "field_layout", program)
+    comp, ll = _compile("ritz1_bootstrap", tmp_path, "field_layout", program)
     assert comp.returncode == 0, comp.stderr[-2000:]
     ir = plain_globals(ll.read_text())
     assert "%M = type {i32, [2 x [3 x i32]], [4 x [4 x i8]]}" in ir, ir
@@ -1913,7 +1913,7 @@ def test_ritz1_nested_array_field_struct_leaf_order(ritz1_bin, tmp_path):
         "struct P\n    x: i32\n    y: i64\n\n"
         "pub fn main() -> i32\n    var h: H\n    h.k = 0\n    return h.k\n"
     )
-    comp, ll = _compile("ritz1", tmp_path, "leaf_order", program)
+    comp, ll = _compile("ritz1_bootstrap", tmp_path, "leaf_order", program)
     assert comp.returncode == 0, comp.stderr[-2000:]
     ir = plain_globals(ll.read_text())
     assert "%H = type {i32, [2 x [2 x %P]]}" in ir, ir

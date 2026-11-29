@@ -13,7 +13,7 @@ import pytest
 from parser import ParseError, parse
 from test_ritz1_move_param import _compile
 
-COMPILERS = ["ritz0", "ritz1", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
 
 _G = "fn g() -> i32\n    0\n\n"
 

@@ -31,7 +31,7 @@ import pytest
 
 RITZ0_DIR = Path(__file__).resolve().parents[1]
 RITZ_ROOT = RITZ0_DIR.parent
-RITZ1 = RITZ_ROOT / "ritz1" / "build" / "ritz1"
+RITZ1 = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
 sys.path.insert(0, str(RITZ0_DIR))
 
 from emitter.fn_cache import sig_path_for  # noqa: E402
@@ -165,7 +165,7 @@ class TestRitz1FastPathChecksImports:
 
     def test_sig_records_import_hashes(self, two_modules):
         a, b, _out = two_modules
-        data = json.loads(sig_path_for(a, "ritz1").read_text())
+        data = json.loads(sig_path_for(a, "ritz1_bootstrap").read_text())
         hashes = data.get("import_hashes")
         assert isinstance(hashes, dict), data.keys()
         assert os.path.realpath(b) in hashes, hashes
@@ -173,7 +173,7 @@ class TestRitz1FastPathChecksImports:
     def test_sig_without_import_hashes_is_not_trusted(self, two_modules):
         """A sig that cannot vouch for its imports must fail closed."""
         a, _b, out = two_modules
-        sig = sig_path_for(a, "ritz1")
+        sig = sig_path_for(a, "ritz1_bootstrap")
         data = json.loads(sig.read_text())
         data.pop("import_hashes", None)
         sig.write_text(json.dumps(data))
@@ -211,8 +211,8 @@ class TestSigLocation:
 
     def test_ritz1_sig_lives_in_its_namespace(self, two_modules, cache_dir):
         a, _b, _out = two_modules
-        expected = cache_dir / "ritz1" / (os.path.realpath(a).lstrip("/") + ".sig")
-        assert sig_path_for(a, "ritz1") == expected
+        expected = cache_dir / "ritz1_bootstrap" / (os.path.realpath(a).lstrip("/") + ".sig")
+        assert sig_path_for(a, "ritz1_bootstrap") == expected
         assert expected.exists(), sorted(str(p) for p in cache_dir.rglob("*"))
 
     def test_ritz0_writes_no_sig_beside_the_source(self, tmp_path, cache_dir):
@@ -230,7 +230,7 @@ class TestSigLocation:
         src = tmp_path / "solo.ritz"
         src.write_text("fn main() -> i32\n    0\n")
         _ritz1(src, tmp_path / "solo.ll")
-        assert (xdg / "ritz" / "ritz1" / (os.path.realpath(src).lstrip("/") + ".sig")).exists()
+        assert (xdg / "ritz" / "ritz1_bootstrap" / (os.path.realpath(src).lstrip("/") + ".sig")).exists()
 
     def test_ritz1_binaries_are_namespaced_by_name(self, tmp_path, cache_dir):
         """ritz1 and ritz1_selfhosted must not evict each other either."""
@@ -245,7 +245,7 @@ class TestSigLocation:
         subprocess.run([str(copy), str(src), "-o", str(tmp_path / "solo.ll")],
                        check=True, capture_output=True, env=_env())
         assert sig_path_for(src, "ritz1_other").exists()
-        assert not sig_path_for(src, "ritz1").exists()
+        assert not sig_path_for(src, "ritz1_bootstrap").exists()
 
 
 @pytest.mark.integration
@@ -371,7 +371,7 @@ class TestRitz1FastPathSeesShadowingImports:
     def test_sig_records_import_misses(self, tmp_path, cache_dir):
         main, root_b = _tag_tree(tmp_path)
         _ritz1(main, main.parent / "a.ll", "-I", str(root_b))
-        data = json.loads(sig_path_for(main, "ritz1").read_text())
+        data = json.loads(sig_path_for(main, "ritz1_bootstrap").read_text())
         misses = data.get("import_misses")
         assert isinstance(misses, list), data.keys()
         assert str(main.parent / "shared" / "tag.ritz") in misses, misses
@@ -381,7 +381,7 @@ class TestRitz1FastPathSeesShadowingImports:
         main, root_b = _tag_tree(tmp_path)
         out = main.parent / "a.ll"
         _ritz1(main, out, "-I", str(root_b))
-        sig = sig_path_for(main, "ritz1")
+        sig = sig_path_for(main, "ritz1_bootstrap")
         data = json.loads(sig.read_text())
         data.pop("import_misses", None)
         sig.write_text(json.dumps(data))

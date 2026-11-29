@@ -44,7 +44,7 @@ from pathlib import Path
 import pytest
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
-RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
+RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
 
 # The test whose verdict must depend on the freshness of the binary.
 TARGET_TEST = "tests/test_ritz1_parse_errors.py::test_trailing_garbage_is_not_silently_ignored"
@@ -188,7 +188,7 @@ def test_stale_ritz1_binary_cannot_produce_a_false_pass(tmp_path, ritz1_bin):
     # experiment is about what make concludes from them.
     root = tmp_path / "ritz"
     shutil.copytree(RITZ_ROOT, root, ignore=_COPY_IGNORE, symlinks=True)
-    assert (root / "ritz1" / "build" / "ritz1").exists(), "copy lost the binary"
+    assert (root / "ritz1" / "build" / "ritz1_bootstrap").exists(), "copy lost the binary"
 
     # Break the compiler at the source level.  The binary in the copy still
     # rejects trailing garbage; only the sources disagree with it now.

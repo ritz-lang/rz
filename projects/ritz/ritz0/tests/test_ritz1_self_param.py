@@ -221,8 +221,8 @@ def _rename_self(program: str) -> str:
 def test_self_param_matches_ritz0_and_renamed_twin(ritz1_bin, tmp_path, name):
     program = CASES[name]
     oracle = _run("ritz0", tmp_path, name, program)
-    got = _run("ritz1", tmp_path, name, program)
+    got = _run("ritz1_bootstrap", tmp_path, name, program)
     assert got == oracle, f"ritz1 exit {got} != ritz0 exit {oracle} for {name}"
     if name != "impl_control":  # impl receivers must be spelled `self`
-        twin = _run("ritz1", tmp_path, f"{name}_me", _rename_self(program))
+        twin = _run("ritz1_bootstrap", tmp_path, f"{name}_me", _rename_self(program))
         assert twin == got, f"`me` twin exits {twin}, `self` exits {got}"

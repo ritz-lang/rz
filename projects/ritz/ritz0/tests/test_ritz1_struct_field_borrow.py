@@ -460,7 +460,7 @@ def _run(compiler: str, ritz1_bin, tmp_path: Path, name: str, program=None) -> i
     )
     exe = work / "main"
     link_cmd = ["clang", str(ll), "-o", str(exe), "-nostdlib"]
-    if compiler == "ritz1":
+    if compiler == "ritz1_bootstrap":
         link_cmd.insert(2, str(RITZ_START))
     link = fast_link.clang(link_cmd, cwd=work, capture_output=True, text=True)
     assert link.returncode == 0, (
@@ -480,7 +480,7 @@ def test_ritz0_is_the_oracle(tmp_path, name):
 @pytest.mark.parametrize("name", sorted(PROGRAMS))
 def test_ritz1_struct_field_borrow(ritz1_bin, tmp_path, name):
     """AGAST #1598. Before the fix these died with `cannot parse item`."""
-    assert _run("ritz1", ritz1_bin, tmp_path, name) == 3
+    assert _run("ritz1_bootstrap", ritz1_bin, tmp_path, name) == 3
 
 
 @pytest.mark.integration
@@ -494,7 +494,7 @@ def test_ritz0_borrow_field_access(tmp_path, name):
 def test_ritz1_borrow_field_access(ritz1_bin, tmp_path, name):
     """AGAST #2041. Before the fix: "struct literal field of this type is not
     lowered" / "unhandled EXPR_MEMBER"."""
-    assert _run("ritz1", ritz1_bin, tmp_path, name, ACCESS[name]) == 3
+    assert _run("ritz1_bootstrap", ritz1_bin, tmp_path, name, ACCESS[name]) == 3
 
 
 @pytest.mark.integration
@@ -508,7 +508,7 @@ def test_ritz0_prim_ref_field_access(tmp_path, name):
 def test_ritz1_prim_ref_field_access(ritz1_bin, tmp_path, name):
     """AGAST #2050. Before the fix: "struct literal field of this type is not
     lowered"."""
-    assert _run("ritz1", ritz1_bin, tmp_path, name, PRIM_ACCESS[name]) == 3
+    assert _run("ritz1_bootstrap", ritz1_bin, tmp_path, name, PRIM_ACCESS[name]) == 3
 
 
 @pytest.mark.integration
@@ -516,7 +516,7 @@ def test_ritz1_prim_ref_field_access(ritz1_bin, tmp_path, name):
 def test_ritz1_prim_ref_field_is_a_reference(ritz1_bin, tmp_path, ty):
     """A `p: @T` field is laid out as `ptr`, as in ritz0, not as `T`."""
     prog = f"struct R\n    p: @{ty}\n\npub fn main() -> i32\n    return 3\n"
-    comp, ll, _ = _compile("ritz1", ritz1_bin, tmp_path, f"layout_{ty}", prog)
+    comp, ll, _ = _compile("ritz1_bootstrap", ritz1_bin, tmp_path, f"layout_{ty}", prog)
     assert comp.returncode == 0 and ll.exists(), comp.stderr[-2000:]
     m = re.search(r"^%R = type (.*)$", ll.read_text(), re.MULTILINE)
     assert m, "no %R type in ritz1 IR"
@@ -535,12 +535,12 @@ def test_ritz1_nonint_ref_field_access(ritz1_bin, tmp_path, name):
     """AGAST #2053. #2050 kept float / bool refs fail-closed ("struct literal
     field of this type is not lowered") because a `*f64` field loaded `i8`
     and stored `i64 %double`."""
-    assert _run("ritz1", ritz1_bin, tmp_path, name, NONINT_REF_ACCESS[name]) == 3
+    assert _run("ritz1_bootstrap", ritz1_bin, tmp_path, name, NONINT_REF_ACCESS[name]) == 3
 
 
 @pytest.mark.integration
 def test_ritz1_borrow_field_is_a_reference(ritz1_bin, tmp_path):
-    comp, ll, _ = _compile("ritz1", ritz1_bin, tmp_path, "layout", LAYOUT)
+    comp, ll, _ = _compile("ritz1_bootstrap", ritz1_bin, tmp_path, "layout", LAYOUT)
     assert comp.returncode == 0 and ll.exists(), comp.stderr[-2000:]
     m = re.search(r"^%R = type (.*)$", ll.read_text(), re.MULTILINE)
     assert m, "no %R type in ritz1 IR"
@@ -554,7 +554,7 @@ def test_ritz1_borrow_field_is_a_reference(ritz1_bin, tmp_path):
 def test_ritz1_enum_variant_borrow_field(ritz1_bin, tmp_path):
     """Struct-style variants reuse struct_fields, so `name:& T` parses there
     too and the variant still counts toward later tags."""
-    assert _run("ritz1", ritz1_bin, tmp_path, "enum_variant", ENUM_VARIANT) == 3
+    assert _run("ritz1_bootstrap", ritz1_bin, tmp_path, "enum_variant", ENUM_VARIANT) == 3
 
 
 @pytest.mark.integration
@@ -587,7 +587,7 @@ def test_ritz0_rejects_spaced_legacy_field(tmp_path):
 @pytest.mark.integration
 @pytest.mark.parametrize("name", sorted(MALFORMED))
 def test_ritz1_rejects_malformed_borrow_field(ritz1_bin, tmp_path, name):
-    comp, ll, _ = _compile("ritz1", ritz1_bin, tmp_path, name, MALFORMED[name])
+    comp, ll, _ = _compile("ritz1_bootstrap", ritz1_bin, tmp_path, name, MALFORMED[name])
     assert comp.returncode != 0, (
         f"ritz1 accepted malformed borrow field {name!r}:\n{comp.stdout[-1000:]}"
     )

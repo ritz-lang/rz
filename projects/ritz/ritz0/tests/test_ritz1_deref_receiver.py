@@ -24,7 +24,7 @@ import fast_link
 from ritz0_inproc import run_ritz0
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
-RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
+RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 
 EXPECTED = 42
@@ -145,7 +145,7 @@ def _run(compiler: str, tmp_path: Path, name: str, program: str) -> int:
     )
     exe = tmp_path / f"{name}_{compiler}"
     link_cmd = ["clang", str(ll), "-o", str(exe), "-nostdlib"]
-    if compiler == "ritz1":
+    if compiler == "ritz1_bootstrap":
         link_cmd.insert(1, str(RITZ_START))
     link = fast_link.clang(link_cmd, cwd=tmp_path, capture_output=True, text=True)
     assert link.returncode == 0, (
@@ -163,7 +163,7 @@ def test_ritz0_is_the_oracle(tmp_path, name):
 @pytest.mark.integration
 @pytest.mark.parametrize("name", sorted(PROGRAMS))
 def test_ritz1_deref_receiver(ritz1_bin, tmp_path, name):
-    assert _run("ritz1", tmp_path, name, PROGRAMS[name]) == EXPECTED
+    assert _run("ritz1_bootstrap", tmp_path, name, PROGRAMS[name]) == EXPECTED
 
 
 # The ticket's related issue: a `fn(...) -> T` param is a TYPE_PTR, but type_fn
@@ -209,7 +209,7 @@ pub fn main() -> i32
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap"])
 def test_fn_param_after_struct_ptr_param_runs(ritz1_bin, tmp_path, compiler):
     assert _run(compiler, tmp_path, "fn_param_ok", FN_PARAM_OK) == EXPECTED
 

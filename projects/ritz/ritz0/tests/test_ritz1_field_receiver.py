@@ -156,4 +156,4 @@ def test_ritz0_oracle(tmp_path, name):
 @pytest.mark.parametrize("name", sorted(CASES))
 def test_ritz1_field_receiver(ritz1_bin, tmp_path, name):
     program, want = CASES[name]
-    assert _run_pkg("ritz1", tmp_path, name, program) == want
+    assert _run_pkg("ritz1_bootstrap", tmp_path, name, program) == want

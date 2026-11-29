@@ -49,7 +49,7 @@ import pytest
 from ritz0_inproc import run_ritz0
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
-RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
+RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
 
 
 # A function used as a value. ritz0 lowers this and returns 10, which is what
@@ -106,7 +106,7 @@ def _compile(compiler: str, tmp_path: Path, name: str, program: str):
 @pytest.mark.parametrize("name", sorted(UNEMITTABLE))
 def test_ritz1_rejects_what_it_cannot_emit(ritz1_bin, tmp_path, name):
     """AGAST #1369: a non-zero exit, not a tick and a broken binary."""
-    proc, _ = _compile("ritz1", tmp_path, name, UNEMITTABLE[name])
+    proc, _ = _compile("ritz1_bootstrap", tmp_path, name, UNEMITTABLE[name])
     assert proc.returncode != 0, (
         f"ritz1 exited 0 for a program it cannot emit ({name}).\n"
         f"stdout:\n{proc.stdout[-2000:]}\nstderr:\n{proc.stderr[-2000:]}"
@@ -121,7 +121,7 @@ def test_ritz1_says_what_went_wrong(ritz1_bin, tmp_path, name):
     Exiting non-zero silently would satisfy the test above and still leave a
     caller unable to tell a compiler bug from a bad program.
     """
-    proc, _ = _compile("ritz1", tmp_path, name, UNEMITTABLE[name])
+    proc, _ = _compile("ritz1_bootstrap", tmp_path, name, UNEMITTABLE[name])
     combined = proc.stdout + proc.stderr
     assert "rror" in combined, (
         f"ritz1 failed for {name} without printing a diagnostic.\n"
@@ -138,7 +138,7 @@ def test_ritz1_does_not_leave_a_usable_output_file(ritz1_bin, tmp_path, name):
     compile still writes the file, a downstream step can pick up the very IR
     the compiler just disowned.
     """
-    proc, ll = _compile("ritz1", tmp_path, name, UNEMITTABLE[name])
+    proc, ll = _compile("ritz1_bootstrap", tmp_path, name, UNEMITTABLE[name])
     assert proc.returncode != 0  # precondition; asserted properly above
     assert not ll.exists() or "; ERROR" not in ll.read_text(), (
         f"ritz1 failed for {name} but left IR containing its own error marker "

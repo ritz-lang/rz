@@ -29,30 +29,30 @@ from deref_rules import (deref_mut_alone, needs_deref_mut, neither_has, no_field
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 SELFHOSTED_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_selfhosted"
-COMPILERS = ["ritz0", "ritz1", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
 
 MAIN = "pub fn main() -> i32\n"
 
 
 @pytest.fixture
 def compile_with(ritz1_bin, tmp_path):
-    bins = {"ritz1": ritz1_bin, "ritz1_selfhosted": SELFHOSTED_BIN}
+    bins = {"ritz1_bootstrap": ritz1_bin, "ritz1_selfhosted": SELFHOSTED_BIN}
 
     def go(compiler, name, program):
         if compiler == "ritz0":
             return _compile("ritz0", None, tmp_path, name, program)
-        return _compile("ritz1", bins[compiler], tmp_path, name, program)
+        return _compile("ritz1_bootstrap", bins[compiler], tmp_path, name, program)
     return go
 
 
 @pytest.fixture
 def run_with(ritz1_bin, tmp_path):
-    bins = {"ritz1": ritz1_bin, "ritz1_selfhosted": SELFHOSTED_BIN}
+    bins = {"ritz1_bootstrap": ritz1_bin, "ritz1_selfhosted": SELFHOSTED_BIN}
 
     def go(compiler, name, program):
         if compiler == "ritz0":
             return _run("ritz0", None, tmp_path, name, program)
-        return _run("ritz1", bins[compiler], tmp_path, name, program)
+        return _run("ritz1_bootstrap", bins[compiler], tmp_path, name, program)
     return go
 
 

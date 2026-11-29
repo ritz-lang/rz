@@ -38,7 +38,7 @@ from test_ritz1_builtin_struct_shadow import _run_pkg
 from test_table_rows import Row, Run
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
-RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
+RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
 # Build product, not a tracked file (see test_ritz1_ptr_arith_chain.py).
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 
@@ -513,7 +513,7 @@ def _run(compiler: str, tmp_path: Path, name: str) -> int:
     )
     exe = work / "main"
     link_cmd = ["clang", str(ll), "-o", str(exe), "-nostdlib"]
-    if compiler == "ritz1":
+    if compiler == "ritz1_bootstrap":
         link_cmd.insert(2, str(RITZ_START))
     link = fast_link.clang(link_cmd, cwd=work, capture_output=True, text=True)
     assert link.returncode == 0, (
@@ -546,6 +546,6 @@ def _rows(compiler):
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1", "ritz1_selfhosted"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"])
 def test_small_syntax_gaps(ritz1_bin, tmp_path, compiler):
     table_rows.assert_ritzlib_rows(compiler, _rows(compiler), ritz1_bin, tmp_path)

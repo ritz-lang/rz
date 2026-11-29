@@ -16,7 +16,7 @@ import pytest
 from ritz0_inproc import run_ritz0
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
-RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
+RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
 
 PRELUDE = """\
 struct Holder
@@ -81,14 +81,14 @@ def test_ritz0_rejects_unsizable_operand(tmp_path, name):
 def test_ritz1_rejects_unsizable_operand(ritz1_bin, tmp_path, name):
     body, needle = FAIL[name]
     needle = RITZ1_NEEDLE.get(name, needle)
-    _assert_rejected(_compile("ritz1", tmp_path, name, _program(body)), "ritz1", needle)
+    _assert_rejected(_compile("ritz1_bootstrap", tmp_path, name, _program(body)), "ritz1_bootstrap", needle)
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap"])
 def test_array_type_operand_only_for_sizeof(request, tmp_path, compiler):
     """`[N]T` reads as a type only as sizeof's operand: `f([8]u8)` is no call."""
-    if compiler == "ritz1":
+    if compiler == "ritz1_bootstrap":
         request.getfixturevalue("ritz1_bin")
     program = "fn f(n: i64) -> i64\n    return n\n\nfn main() -> i32\n    return f([8]u8) as i32\n"
     proc = _compile(compiler, tmp_path, "not_sizeof", program)

@@ -54,7 +54,7 @@ UNITS = ("memory", "sys", "str", "fmt/digits")
 def _emit(compiler, ritz1_bin, src: Path, ll: Path):
     if compiler == "ritz0":
         return ritz0_inproc.run_ritz0([str(src), "-o", str(ll)], cwd=src.parent, env=ENV, timeout=300)
-    binary = {"ritz1": ritz1_bin, "ritz1_selfhosted": SELFHOSTED_BIN}[compiler]
+    binary = {"ritz1_bootstrap": ritz1_bin, "ritz1_selfhosted": SELFHOSTED_BIN}[compiler]
     return subprocess.run([str(binary), str(src), "-o", str(ll)], cwd=src.parent, env=ENV,
                           capture_output=True, text=True, timeout=300)
 

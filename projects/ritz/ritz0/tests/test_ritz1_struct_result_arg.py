@@ -144,7 +144,7 @@ MATRIX = [
 
 @pytest.mark.integration
 @pytest.mark.parametrize("size,producer,consumer", MATRIX)
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap"])
 def test_struct_result_as_by_value_arg(tmp_path, compiler, size, producer, consumer):
     name = f"sra_{size}_{producer}_{consumer}"
     assert _run(compiler, tmp_path, name, _program(size, producer, consumer)) == 6
@@ -184,7 +184,7 @@ pub fn main() -> i32
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1", "ritz1_selfhosted"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"])
 def test_scalar_method_result_into_newtype_is_refused(compile_with, compiler):
     comp, _, _ = compile_with(compiler, "sra_newtype", NEWTYPE)
     out = comp.stdout + comp.stderr

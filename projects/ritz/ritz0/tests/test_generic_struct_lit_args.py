@@ -48,7 +48,7 @@ pytestmark = [pytest.mark.integration, pytest.mark.batched]
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 RITZ1_BUILD = RITZ_ROOT / "ritz1" / "build"
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
-COMPILERS = ["ritz0", "ritz1", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
 
 # Lines 1-7: a plain struct, a one- and a two-parameter generic struct.
 HEAD = ("struct T\n    id: i32\n"
@@ -278,7 +278,7 @@ R51A_ERRORS = {
                                   "`W5<A> { .. }`"),
     # ...and a whole component: `My` is no prefix of `My_B`, so A doesn't bind
     # the `B`.  ritz0, whose mangling differs, refuses the field instead.
-    "piece_is_a_whole_component": (("ritz1", "ritz1_selfhosted"),
+    "piece_is_a_whole_component": (("ritz1_bootstrap", "ritz1_selfhosted"),
                                    "struct My\n    n: i32\nstruct My_B\n    n: i32\n"
                                    "struct W6<A>\n    t: Two<My, A>\n"
                                    "fn main() -> i32\n    let x: u8 = 1\n"
@@ -286,7 +286,7 @@ R51A_ERRORS = {
                                    "16:13", "can't infer `A` for `W6`: write its type arguments, "
                                    "`W6<A> { .. }`"),
     # ...nor `Mz`, the same length, for `My`.
-    "piece_is_its_name": (("ritz1", "ritz1_selfhosted"),
+    "piece_is_its_name": (("ritz1_bootstrap", "ritz1_selfhosted"),
                           "struct My\n    n: i32\nstruct Mz\n    n: i32\n"
                           "struct W8<A>\n    t: Two<My, A>\n"
                           "fn main() -> i32\n    let x: u8 = 1\n"
@@ -294,7 +294,7 @@ R51A_ERRORS = {
                           "16:13", "can't infer `A` for `W8`: write its type arguments, "
                           "`W8<A> { .. }`"),
     # ...nor of `MyX`: a piece matches the whole name.
-    "piece_is_a_whole_name": (("ritz1", "ritz1_selfhosted"),
+    "piece_is_a_whole_name": (("ritz1_bootstrap", "ritz1_selfhosted"),
                               "struct My\n    n: i32\nstruct MyX\n    n: i32\n"
                               "struct W7<A>\n    t: Two<My, A>\n"
                               "fn main() -> i32\n    let x: u8 = 1\n"

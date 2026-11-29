@@ -141,7 +141,7 @@ try:
     import known_failures as kfm  # noqa: E402  (repo code, data only)
     kf_all = kfm.load()
     kf0 = [e.unit for e in kf_all if (e.gate, e.compiler) == ("regression", "ritz0")]
-    kf1 = [e.unit for e in kf_all if (e.gate, e.compiler) == ("regression", "ritz1")]
+    kf1 = [e.unit for e in kf_all if (e.gate, e.compiler) == ("regression", "ritz1_bootstrap")]
     matrix = dict(collections.Counter(e.compiler for e in kf_all if e.gate == "matrix"))
     build_excuses = {e.unit: f"#{e.agast}" for e in kf_all if e.gate == "build"}
 except Exception as e:  # report, don't guess

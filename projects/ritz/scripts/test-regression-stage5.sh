@@ -47,19 +47,19 @@ EXAMPLES_DIR="$BUILD_DIR/examples"
 # Args: $1=newline-separated ritz1 accepts, $2=same for ritz1_selfhosted,
 #       $3(optional)="no-ran" to omit the stage-ran markers.
 CORPUS_EXTRA=""
-UNASKED_ritz1=""
+UNASKED_ritz1_bootstrap=""
 UNASKED_ritz1_selfhosted=""
 setup_sets() {
     rm -f "$BUILD_DIR"/acceptset_*
     rm -rf "$EXAMPLES_DIR"
-    printf '%s\n' "$1" | grep -v '^$' > "$BUILD_DIR/acceptset_ritz1.accepted" || true
+    printf '%s\n' "$1" | grep -v '^$' > "$BUILD_DIR/acceptset_ritz1_bootstrap.accepted" || true
     printf '%s\n' "$2" | grep -v '^$' > "$BUILD_DIR/acceptset_ritz1_selfhosted.accepted" || true
-    : >> "$BUILD_DIR/acceptset_ritz1.rejected"; : >> "$BUILD_DIR/acceptset_ritz1_selfhosted.rejected"
+    : >> "$BUILD_DIR/acceptset_ritz1_bootstrap.rejected"; : >> "$BUILD_DIR/acceptset_ritz1_selfhosted.rejected"
     local k c unasked
     for k in $(printf '%s\n%s\n%s\n' "$1" "$2" "$CORPUS_EXTRA" | grep -v '^$' | sort -u); do
         mkdir -p "$EXAMPLES_DIR/$k/src"
         : > "$EXAMPLES_DIR/$k/src/main.ritz"
-        for c in ritz1 ritz1_selfhosted; do
+        for c in ritz1_bootstrap ritz1_selfhosted; do
             unasked="UNASKED_$c"
             grep -qxF "$k" "$BUILD_DIR/acceptset_$c.accepted" && continue
             [[ " ${!unasked} " == *" $k "* ]] && continue
@@ -67,7 +67,7 @@ setup_sets() {
         done
     done
     if [[ "${3:-}" != "no-ran" ]]; then
-        echo 1 > "$BUILD_DIR/acceptset_ritz1.ran"
+        echo 1 > "$BUILD_DIR/acceptset_ritz1_bootstrap.ran"
         echo 1 > "$BUILD_DIR/acceptset_ritz1_selfhosted.ran"
     fi
     TOTAL_PASSED=0
@@ -134,7 +134,7 @@ expect "all divergent examples are counted" 1 4
 # below would catch it.
 export RITZ_KNOWN_FAILURES="$BUILD_DIR/known-failures"
 mkdir -p "$RITZ_KNOWN_FAILURES"
-printf '[[entry]]\ngate = "regression"\ncompiler = "ritz1"\nunit = "tier5_async_49_ritzgen"\nreason = "synthetic"\nagast = 3200\n' \
+printf '[[entry]]\ngate = "regression"\ncompiler = "ritz1_bootstrap"\nunit = "tier5_async_49_ritzgen"\nreason = "synthetic"\nagast = 3200\n' \
     > "$RITZ_KNOWN_FAILURES/3200.toml"
 setup_sets $'tier5_async_49_ritzgen' ''
 if [[ "$(known_verdict ritz1_selfhosted tier5_async_49_ritzgen fail | cut -f1)" == known ]]; then
@@ -192,13 +192,13 @@ rm -f "$BUILD_DIR"/stage1_*
 # An example one compiler was never asked about is not agreement, even when
 # the accept sets match.  Before #1341 this was the no-baseline skip in
 # Stages 3/4: absent from both sets, so the sets agreed and Stage 5 was green.
-UNASKED_ritz1="y"
+UNASKED_ritz1_bootstrap="y"
 setup_sets $'a\nb\nc' $'a\nb\nc'
 expect "an example ritz1 was never asked about fails" 1 1
 UNASKED_ritz1_selfhosted="x y"
 setup_sets $'a\nb\nc' $'a\nb\nc'
 expect "every never-asked example/compiler pair is counted" 1 3
-UNASKED_ritz1=""
+UNASKED_ritz1_bootstrap=""
 UNASKED_ritz1_selfhosted=""
 CORPUS_EXTRA=""
 

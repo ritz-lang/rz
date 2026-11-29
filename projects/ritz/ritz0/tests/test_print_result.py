@@ -32,7 +32,7 @@ from test_format_into import _build
 
 pytestmark = [pytest.mark.integration]
 
-COMPILERS = ["ritz0", "ritz1", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
 
 PROGRAM = """\
 import ritzlib.errno

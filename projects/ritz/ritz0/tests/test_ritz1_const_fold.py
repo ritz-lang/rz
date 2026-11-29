@@ -34,7 +34,7 @@ import fast_link
 from ritz0_inproc import run_ritz0
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
-RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
+RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
 # Build product, not a tracked file — see test_ritz1_ptr_arith_chain.py.
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 
@@ -286,7 +286,7 @@ def _compile(compiler: str, tmp_path: Path, name: str, program: str):
 def _link_and_run(compiler: str, tmp_path: Path, name: str, ll: Path) -> int:
     exe = tmp_path / f"{name}_{compiler}"
     link_cmd = ["clang", str(ll), "-o", str(exe), "-nostdlib"]
-    if compiler == "ritz1":
+    if compiler == "ritz1_bootstrap":
         link_cmd.insert(2, str(RITZ_START))
     link = fast_link.clang(link_cmd, cwd=tmp_path, capture_output=True, text=True)
     assert link.returncode == 0, (
@@ -336,7 +336,7 @@ def test_ritz0_repro_oracle(tmp_path):
 @pytest.mark.integration
 def test_ritz1_repro_negative_const(ritz1_bin, tmp_path):
     """AGAST #1502, verbatim. Before the fix: exit 0."""
-    assert _run("ritz1", tmp_path, "repro", REPRO) == 7
+    assert _run("ritz1_bootstrap", tmp_path, "repro", REPRO) == 7
 
 
 @pytest.mark.integration
@@ -350,26 +350,26 @@ def test_ritz0_is_the_oracle(tmp_path, name):
 @pytest.mark.parametrize("name", sorted(NEGATIVE_FORMS))
 def test_ritz1_negative_const(ritz1_bin, tmp_path, name):
     """Before the fix every one of these read the const as 0."""
-    assert _run("ritz1", tmp_path, name, NEGATIVE_FORMS[name]) == 3
+    assert _run("ritz1_bootstrap", tmp_path, name, NEGATIVE_FORMS[name]) == 3
 
 
 @pytest.mark.integration
 @pytest.mark.parametrize("name", sorted(FOLDED_FORMS))
 def test_ritz1_folds_constant_expression(ritz1_bin, tmp_path, name):
     """Before the fix every one of these read the const as 0."""
-    assert _run("ritz1", tmp_path, name, FOLDED_FORMS[name]) == 3
+    assert _run("ritz1_bootstrap", tmp_path, name, FOLDED_FORMS[name]) == 3
 
 
 @pytest.mark.integration
 @pytest.mark.parametrize("name", sorted(WORKING_FORMS))
 def test_ritz1_literal_consts_still_work(ritz1_bin, tmp_path, name):
-    assert _run("ritz1", tmp_path, name, WORKING_FORMS[name]) == 3
+    assert _run("ritz1_bootstrap", tmp_path, name, WORKING_FORMS[name]) == 3
 
 
 @pytest.mark.integration
 @pytest.mark.parametrize("name", sorted(RITZ1_ONLY_WORKING_FORMS))
 def test_ritz1_only_literal_consts_still_work(ritz1_bin, tmp_path, name):
-    assert _run("ritz1", tmp_path, name, RITZ1_ONLY_WORKING_FORMS[name]) == 3
+    assert _run("ritz1_bootstrap", tmp_path, name, RITZ1_ONLY_WORKING_FORMS[name]) == 3
 
 
 IMPORT_HELPER = "pub const K: i32 = -7\n"
@@ -384,10 +384,10 @@ IMPORT_CHAIN_MAIN = (
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap"])
 def test_imported_negative_const(request, tmp_path, compiler):
     """The ticket: 'Same result when K is imported from another module.'"""
-    if compiler == "ritz1":
+    if compiler == "ritz1_bootstrap":
         request.getfixturevalue("ritz1_bin")
     assert _run_with_import(compiler, tmp_path, IMPORT_HELPER, IMPORT_MAIN) == 7
 
@@ -395,7 +395,7 @@ def test_imported_negative_const(request, tmp_path, compiler):
 @pytest.mark.integration
 def test_ritz1_const_built_from_imported_const(ritz1_bin, tmp_path):
     """ritz0 agrees since #2150 (test_const_compound_value.py)."""
-    got = _run_with_import("ritz1", tmp_path, IMPORT_CHAIN_HELPER, IMPORT_CHAIN_MAIN)
+    got = _run_with_import("ritz1_bootstrap", tmp_path, IMPORT_CHAIN_HELPER, IMPORT_CHAIN_MAIN)
     assert got == 3
 
 
@@ -404,7 +404,7 @@ def test_ritz1_const_built_from_imported_const(ritz1_bin, tmp_path):
 def test_ritz1_rejects_non_constant_initializer(ritz1_bin, tmp_path, name):
     """A non-foldable initializer is a located error, not a silent zero."""
     program, line = NON_CONSTANT_FORMS[name]
-    comp, ll, src = _compile("ritz1", tmp_path, name, program)
+    comp, ll, src = _compile("ritz1_bootstrap", tmp_path, name, program)
     assert comp.returncode != 0, (
         f"ritz1 accepted non-constant initializer {name!r}:\n{comp.stderr[-1000:]}"
     )

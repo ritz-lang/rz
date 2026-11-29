@@ -18,6 +18,12 @@ from build_testrun import run_test_sh, run_tests, test_run_dir, unit_file, unit_
 from manifest import (StrayTestsDirError, find_all_packages, find_package_at, find_package_by_name_or_path,
                       find_packages, get_build_profile, plan_binaries)
 
+# The `--compiler` values the CLI accepts (AGAST #5068): ritz0 (the Python
+# bootstrap), ritz1_bootstrap (ritz1 built by ritz0) and ritz1_selfhosted
+# (ritz1 built by itself).  Step 2 of #5068 renames ritz1_selfhosted -> ritz1
+# and keeps ritz1_selfhosted as a one-release deprecation alias.
+COMPILER_CHOICES = ("ritz0", "ritz1_bootstrap", "ritz1_selfhosted")
+
 
 def cmd_list(args):
     """List all packages under current directory."""
@@ -401,7 +407,7 @@ def cmd_cache_clear(args):
     return 0
 
 
-def main():
+def build_parser():
     parser = argparse.ArgumentParser(description="🎭 Ritz Build System")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -420,9 +426,10 @@ def main():
                               help="Keep intermediate files (.ll, .o) in build/ for debugging")
     build_parser.add_argument("--no-cache", action="store_true",
                               help="Disable build cache (always rebuild)")
-    build_parser.add_argument("--compiler", choices=["ritz0", "ritz1", "ritz1_selfhosted"], default="ritz0",
-                              help="Which compiler to use (default: ritz0). ritz1 is the self-hosted "
-                                   "compiler; ritz1_selfhosted is ritz1 compiled by itself.")
+    build_parser.add_argument("--compiler", choices=list(COMPILER_CHOICES), default="ritz0",
+                              help="Which compiler to use (default: ritz0). ritz1_bootstrap is the "
+                                   "self-hosted compiler built by ritz0; ritz1_selfhosted is ritz1 "
+                                   "compiled by itself.")
     build_parser.add_argument("--bin", dest="bins", action="append", metavar="NAME",
                               help="Build only this [[bin]] (repeatable). The build fails if the "
                                    "package declares no such buildable target.")
@@ -437,9 +444,10 @@ def main():
                              help="Keep intermediate files (.ll, .o) in build/ for debugging")
     test_parser.add_argument("--no-cache", action="store_true",
                              help="Disable build cache (always rebuild)")
-    test_parser.add_argument("--compiler", choices=["ritz0", "ritz1", "ritz1_selfhosted"], default="ritz0",
-                             help="Which compiler to use (default: ritz0). ritz1 is the self-hosted "
-                                  "compiler; ritz1_selfhosted is ritz1 compiled by itself.")
+    test_parser.add_argument("--compiler", choices=list(COMPILER_CHOICES), default="ritz0",
+                             help="Which compiler to use (default: ritz0). ritz1_bootstrap is the "
+                                  "self-hosted compiler built by ritz0; ritz1_selfhosted is ritz1 "
+                                  "compiled by itself.")
     # Unit entry points for the workspace `rz test --all -j N` worker pool
     # (AGAST #1809); see unit_plan / unit_file. Not meant for direct use.
     test_parser.add_argument("--unit-plan", metavar="PATH",
@@ -472,6 +480,11 @@ def main():
     # cache-clear
     subparsers.add_parser("cache-clear", help="Clear the build cache")
 
+    return parser
+
+
+def main():
+    parser = build_parser()
     args = parser.parse_args()
 
     commands = {

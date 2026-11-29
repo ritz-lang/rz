@@ -62,7 +62,7 @@ pytestmark = pytest.mark.integration
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 _BINS = {
-    "ritz1": RITZ_ROOT / "ritz1" / "build" / "ritz1",
+    "ritz1_bootstrap": RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap",
     "ritz1_selfhosted": RITZ_ROOT / "ritz1" / "build" / "ritz1_selfhosted",
 }
 
@@ -141,7 +141,7 @@ CELLS = list(itertools.product(SIZES, FORMS, ("param", "local"), CONSUMERS))
 ROWS = [
     Row(f"deref_struct_ptr_as_by_value_arg[{size}-{form}-{where}-into-{cons}"
         + ("-was_broken" if (size, form, where, cons) in WAS_BROKEN else "") + "]",
-        ("ritz0", "ritz1"), Run(_program(size, form, where, cons), 6))
+        ("ritz0", "ritz1_bootstrap"), Run(_program(size, form, where, cons), 6))
     for size, form, where, cons in CELLS
 ]
 

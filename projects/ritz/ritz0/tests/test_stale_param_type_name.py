@@ -30,7 +30,7 @@ RITZ_ROOT = Path(__file__).resolve().parents[2]
 RITZ1_BUILD = RITZ_ROOT / "ritz1" / "build"
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 
-COMPILERS = ["ritz0", "ritz1", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
 
 pytestmark = pytest.mark.integration
 
@@ -171,7 +171,7 @@ fn main() -> i32
 REJECTED_BY = {
     "ritz0": "Cannot call method 'peek' on unknown type",
     # AGAST #4665: ritz1 says it in ritz0's words, not as an emitter failure.
-    "ritz1": "Cannot call method 'peek' on unknown type",
+    "ritz1_bootstrap": "Cannot call method 'peek' on unknown type",
     "ritz1_selfhosted": "Cannot call method 'peek' on unknown type",
 }
 

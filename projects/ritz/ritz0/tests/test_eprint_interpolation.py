@@ -43,7 +43,7 @@ from test_ritz1_builtin_struct_shadow import RITZ1_BIN, RITZ_ROOT, RITZ_START
 # Build ritz1 (and the runtime start object) once for the module.
 pytestmark = [pytest.mark.integration, pytest.mark.usefixtures("ritz1_bin")]
 
-COMPILERS = ("ritz0", "ritz1")
+COMPILERS = ("ritz0", "ritz1_bootstrap")
 
 
 def _compile(compiler: str, tmp_path: Path, name: str, program: str):
@@ -77,7 +77,7 @@ def _run(compiler: str, tmp_path: Path, name: str, program: str):
     )
     exe = tmp_path / f"{name}_{compiler}"
     link_cmd = ["clang", str(ll), "-o", str(exe), "-nostdlib"]
-    if compiler == "ritz1":
+    if compiler == "ritz1_bootstrap":
         link_cmd.insert(2, str(RITZ_START))
     link = fast_link.clang(link_cmd, cwd=tmp_path, capture_output=True, text=True)
     assert link.returncode == 0, (
@@ -239,7 +239,7 @@ def _check_reject(tmp_path, case: str) -> None:
         assert comp.returncode != 0, (
             f"{compiler} accepted {case}:\n{comp.stdout[-1000:]}\n{comp.stderr[-1000:]}"
         )
-        if compiler == "ritz1":
+        if compiler == "ritz1_bootstrap":
             line = next(
                 i for i, text in enumerate(program.splitlines(), 1) if marker in text
             )

@@ -20,7 +20,7 @@ as the plain operators do and wrap at the operand type.
 import pytest
 from test_right_shift import _indent, _run, _wrap
 
-COMPILERS = ["ritz0", "ritz1", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
 
 TYPES = [("u8", 8, False), ("u16", 16, False), ("u32", 32, False),
          ("i8", 8, True), ("i16", 16, True), ("i32", 32, True)]

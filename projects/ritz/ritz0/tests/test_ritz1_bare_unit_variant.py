@@ -31,7 +31,7 @@ import fast_link
 from ritz0_inproc import run_ritz0
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
-RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
+RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
 # Build product, not a tracked file — see test_ritz1_ptr_arith_chain.py.
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 
@@ -433,7 +433,7 @@ def _run(compiler: str, tmp_path: Path, name: str, program: str) -> int:
     )
     exe = tmp_path / f"{name}_{compiler}"
     link_cmd = ["clang", str(ll), "-o", str(exe), "-nostdlib"]
-    if compiler == "ritz1":
+    if compiler == "ritz1_bootstrap":
         link_cmd.insert(1, str(RITZ_START))
     link = fast_link.clang(link_cmd, cwd=tmp_path, capture_output=True, text=True)
     assert link.returncode == 0, (
@@ -471,11 +471,11 @@ def test_ritz0_is_the_oracle(tmp_path, name):
 @pytest.mark.integration
 @pytest.mark.parametrize("name", sorted(ALL_RUNNABLE))
 def test_ritz1_matches_ritz0(tmp_path, name):
-    assert _run("ritz1", tmp_path, name, ALL_RUNNABLE[name]) == EXPECTED[name]
+    assert _run("ritz1_bootstrap", tmp_path, name, ALL_RUNNABLE[name]) == EXPECTED[name]
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap"])
 @pytest.mark.parametrize("name", sorted(SHADOW_FORMS))
 def test_a_binding_cant_take_a_variants_name(tmp_path, compiler, name):
     """LARB R12 (AGAST #2407): refused at the name, not read as the binding."""
@@ -493,7 +493,7 @@ def test_a_binding_cant_take_a_variants_name(tmp_path, compiler, name):
 @pytest.mark.integration
 def test_ritz1_ambiguous_variant_is_located_error(tmp_path):
     """`B` names a variant of S and of T: an error at the use, naming both."""
-    comp, ll, src = _compile("ritz1", tmp_path, "ambiguous", AMBIGUOUS)
+    comp, ll, src = _compile("ritz1_bootstrap", tmp_path, "ambiguous", AMBIGUOUS)
     assert comp.returncode != 0, "ritz1 accepted an ambiguous bare variant"
     assert not ll.exists(), "ritz1 wrote output despite the error"
     err = comp.stderr
@@ -506,7 +506,7 @@ def test_ritz1_ambiguous_variant_is_located_error(tmp_path):
 @pytest.mark.integration
 def test_ritz1_unknown_name_still_errors(tmp_path):
     """A name that is no variant, local, global, const or fn stays an error."""
-    comp, ll, _ = _compile("ritz1", tmp_path, "unknown", UNKNOWN_NAME)
+    comp, ll, _ = _compile("ritz1_bootstrap", tmp_path, "unknown", UNKNOWN_NAME)
     assert comp.returncode != 0
     # Refused by Sema in ritz0's words (AGAST #4595), not by the emitter.
     assert "Unknown identifier: D" in comp.stderr, comp.stderr
@@ -526,7 +526,7 @@ pub fn main() -> i32
 
 @pytest.mark.integration
 def test_ritz1_bare_payload_variant_is_error(tmp_path):
-    comp, ll, _ = _compile("ritz1", tmp_path, "payload_bare", PAYLOAD_VARIANT_BARE)
+    comp, ll, _ = _compile("ritz1_bootstrap", tmp_path, "payload_bare", PAYLOAD_VARIANT_BARE)
     assert comp.returncode != 0, "ritz1 built a payload variant with no payload"
     assert "unknown identifier 'Holds'" in comp.stderr, comp.stderr
 

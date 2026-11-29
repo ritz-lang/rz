@@ -26,8 +26,8 @@ BuildCache = _cache_mod.BuildCache
 def test_default_is_next_to_the_project(tmp_path, monkeypatch):
     monkeypatch.delenv("RITZ_BUILD_CACHE_DIR", raising=False)
     assert BuildCache(project_root=tmp_path).cache_dir == tmp_path / ".ritz-cache"
-    assert (BuildCache(project_root=tmp_path, compiler="ritz1").cache_dir
-            == tmp_path / ".ritz-cache-ritz1")
+    assert (BuildCache(project_root=tmp_path, compiler="ritz1_bootstrap").cache_dir
+            == tmp_path / ".ritz-cache-ritz1_bootstrap")
 
 
 def test_env_moves_it_and_keeps_compilers_apart(tmp_path, monkeypatch):
@@ -35,8 +35,8 @@ def test_env_moves_it_and_keeps_compilers_apart(tmp_path, monkeypatch):
     monkeypatch.setenv("RITZ_BUILD_CACHE_DIR", str(elsewhere))
     project = tmp_path / "project"
     assert BuildCache(project_root=project).cache_dir == elsewhere / ".ritz-cache"
-    assert (BuildCache(project_root=project, compiler="ritz1").cache_dir
-            == elsewhere / ".ritz-cache-ritz1")
+    assert (BuildCache(project_root=project, compiler="ritz1_bootstrap").cache_dir
+            == elsewhere / ".ritz-cache-ritz1_bootstrap")
 
 
 def test_empty_env_is_unset(tmp_path, monkeypatch):

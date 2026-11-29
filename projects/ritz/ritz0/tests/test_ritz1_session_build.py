@@ -1,7 +1,7 @@
 """AGAST #1804: ritz1 is built once per pytest session, by conftest.py.
 
 The suite runs under pytest-xdist.  If test modules still ran their own
-`make -C ritz1 ritz1`, several workers would run make on one `ritz1/build/`
+`make -C ritz1 ritz1_bootstrap`, several workers would run make on one `ritz1/build/`
 at once, racing on its .d.tmp/.ll/.o files, and a serial run would pay for ~80
 no-op makes.  So exactly one place may build ritz1: the `ritz1_bin` session
 fixture in conftest.py.  These tests pin that:
@@ -71,7 +71,7 @@ def _fixture_names(source: str) -> list[str]:
 @pytest.mark.unit
 def test_make_pattern_is_live():
     """The scanner must recognise the shapes it is meant to forbid."""
-    assert _MAKE_IN_TREE.search('["make", "-C", "ritz1", "ritz1"]')
+    assert _MAKE_IN_TREE.search('["make", "-C", "ritz1", "ritz1_bootstrap"]')
     assert _MAKE_IN_TREE.search('["make", "-C", "runtime", RITZ_START.name]')
     assert _MAKE_IN_TREE.search('_make("runtime", RITZ_START.name, RITZ_START)')
     assert not _MAKE_IN_TREE.search('["make", "-C", str(tmp_path)]')
@@ -139,7 +139,7 @@ def test_nested_sessions_skip_plugin_autoload(tmp_path, monkeypatch):
 
 
 def _ritz1_makes(lines: list[str]) -> list[str]:
-    return [line for line in lines if re.search(r"-C ritz1 ritz1$", line)]
+    return [line for line in lines if re.search(r"-C ritz1 ritz1_bootstrap$", line)]
 
 
 @pytest.mark.integration
@@ -159,7 +159,7 @@ def test_session_builds_ritz1_exactly_once(ritz1_bin, tmp_path, mode):
         assert "[gw0]" in out and "[gw1]" in out, f"tests did not run on 2 workers:\n{out[-3000:]}"
     makes = _ritz1_makes(lines)
     assert len(makes) == 1, (
-        f"expected exactly one `make -C ritz1 ritz1` in a {mode} session, "
+        f"expected exactly one `make -C ritz1 ritz1_bootstrap` in a {mode} session, "
         f"got {len(makes)}:\n" + "\n".join(lines)
     )
     assert any("-C runtime" in line for line in lines), lines

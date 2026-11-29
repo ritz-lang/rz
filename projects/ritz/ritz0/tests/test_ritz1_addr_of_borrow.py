@@ -1003,11 +1003,11 @@ def test_ritz0_address_of_borrow(tmp_path, name):
 @pytest.mark.integration
 @pytest.mark.parametrize("name", _ritz1_params())
 def test_ritz1_address_of_borrow(ritz1_bin, tmp_path, name):
-    assert _run("ritz1", ritz1_bin, tmp_path, name, ALL[name]) == 3
+    assert _run("ritz1_bootstrap", ritz1_bin, tmp_path, name, ALL[name]) == 3
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap"])
 @pytest.mark.parametrize("name", sorted(BY_VALUE_REFUSED))
 def test_address_of_into_a_by_value_slot_is_refused(ritz1_bin, tmp_path, name, compiler):
     comp, ll, _ = _compile(compiler, ritz1_bin, tmp_path, name, BY_VALUE_REFUSED[name])
@@ -1019,12 +1019,12 @@ def test_address_of_into_a_by_value_slot_is_refused(ritz1_bin, tmp_path, name, c
 
 @pytest.mark.integration
 def test_ritz1_vec_into_a_span(ritz1_bin, tmp_path):
-    assert _run("ritz1", ritz1_bin, tmp_path, "vec_span", VEC_SPAN) == 3
+    assert _run("ritz1_bootstrap", ritz1_bin, tmp_path, "vec_span", VEC_SPAN) == 3
 
 
 @pytest.mark.integration
 def test_ritz1_refuses_a_borrow_of_another_type(ritz1_bin, tmp_path):
-    comp, ll, _ = _compile("ritz1", ritz1_bin, tmp_path, "wrong", WRONG_POINTEE)
+    comp, ll, _ = _compile("ritz1_bootstrap", ritz1_bin, tmp_path, "wrong", WRONG_POINTEE)
     assert comp.returncode != 0
     assert not ll.exists()
     # The slot check refuses `@c`, and the call check names the callee and
@@ -1039,7 +1039,7 @@ def test_ritz1_refuses_a_borrow_of_another_type(ritz1_bin, tmp_path):
 @pytest.mark.integration
 @pytest.mark.parametrize("name", sorted(MOVE_OUT))
 def test_ritz1_deref_of_the_address_is_still_a_move_out(ritz1_bin, tmp_path, name):
-    comp, ll, _ = _compile("ritz1", ritz1_bin, tmp_path, name, MOVE_OUT[name])
+    comp, ll, _ = _compile("ritz1_bootstrap", ritz1_bin, tmp_path, name, MOVE_OUT[name])
     assert comp.returncode != 0
     assert not ll.exists()
     assert re.search(r"main\.ritz:\d+:\d+: error: cannot move out of a reference",
@@ -1048,7 +1048,7 @@ def test_ritz1_deref_of_the_address_is_still_a_move_out(ritz1_bin, tmp_path, nam
 
 # ritz1 leaves `deref` to clang, which is why this isn't a check on the compile.
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap"])
 @pytest.mark.parametrize("name", sorted(NOT_THE_ELEMENT))
 def test_address_of_a_borrowed_array_is_not_its_element(ritz1_bin, tmp_path, name, compiler):
     with pytest.raises(AssertionError, match=f"(failed on|would not link).*{name}|{name}.*would not link"):

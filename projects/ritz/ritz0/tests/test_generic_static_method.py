@@ -132,7 +132,7 @@ def _compile_ritz1(work, src):
     path, ll = work / "main.ritz", work / "main.ll"
     path.write_text(src)
     env = dict(os.environ, RITZ_PATH=str(RITZ_ROOT))
-    comp = subprocess.run([str(RITZ1_BUILD / "ritz1"), str(path), "-o", str(ll)], cwd=work, env=env,
+    comp = subprocess.run([str(RITZ1_BUILD / "ritz1_bootstrap"), str(path), "-o", str(ll)], cwd=work, env=env,
                           capture_output=True, text=True, timeout=300)
     return comp, ll
 

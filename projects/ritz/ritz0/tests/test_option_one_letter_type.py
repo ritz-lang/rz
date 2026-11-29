@@ -26,7 +26,7 @@ import pytest
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 RITZ1_BUILD = RITZ_ROOT / "ritz1" / "build"
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
-RITZ1S = ["ritz1", "ritz1_selfhosted"]
+RITZ1S = ["ritz1_bootstrap", "ritz1_selfhosted"]
 
 _STRUCT = "struct P\n    a: i32\n"
 _ENUM = "enum C\n    Has(i32)\n    Empty\n"

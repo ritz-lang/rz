@@ -431,7 +431,7 @@ class TestBuildKey:
 
     # G9b (AGAST #1899): ritz1 strips its imports to their interfaces
     # (TestRitz1Compiler), so its objects follow interface hashes too.
-    @pytest.mark.parametrize("compiler", ["ritz1", "ritz1_selfhosted"])
+    @pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1_selfhosted"])
     def test_body_only_edit_keeps_ritz1_importer_key(self, proj, store, compiler):
         k0 = self._key(proj, compiler)
         assert k0
@@ -439,7 +439,7 @@ class TestBuildKey:
         mi._HASH_MEMO.clear()
         assert self._key(proj, compiler) == k0
 
-    @pytest.mark.parametrize("compiler", ["ritz1", "ritz1_selfhosted"])
+    @pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1_selfhosted"])
     def test_signature_edit_changes_ritz1_importer_key(self, proj, store, compiler):
         k0 = self._key(proj, compiler)
         (proj / "lib.ritz").write_text(LIB.replace("plain(x: i64)", "plain(x: i32)"))
@@ -448,7 +448,7 @@ class TestBuildKey:
 
     def test_compilers_keep_distinct_keys(self, proj, store):
         """Same deps digest, but ritz0 and ritz1 objects must never collide."""
-        assert self._key(proj, "ritz0") != self._key(proj, "ritz1")
+        assert self._key(proj, "ritz0") != self._key(proj, "ritz1_bootstrap")
 
 
 # ---------------------------------------------------------------------------
@@ -456,7 +456,7 @@ class TestBuildKey:
 # interfaces -- the precondition for keying ritz1 objects on interface hashes
 # ---------------------------------------------------------------------------
 
-RITZ1_BIN = RITZ_DIR / "ritz1" / "build" / "ritz1"
+RITZ1_BIN = RITZ_DIR / "ritz1" / "build" / "ritz1_bootstrap"
 
 # Body-only edits to `plain` (non-generic) and to `Pair.sum` (method of a
 # plain impl). Each makes the stripped body reach something an unstripped

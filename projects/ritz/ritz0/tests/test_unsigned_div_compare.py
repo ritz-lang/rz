@@ -25,7 +25,7 @@ import re
 import pytest
 from test_right_shift import _indent, _rename, _run, _wrap
 
-COMPILERS = ["ritz0", "ritz1", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
 
 # name -> (operator text, function of the two operands). `{x}` is the form.
 OPS = {

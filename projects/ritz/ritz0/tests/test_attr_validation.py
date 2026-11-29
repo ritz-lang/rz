@@ -34,7 +34,7 @@ import test_ir
 from ritz0_inproc import run_ritz0
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
-RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
+RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
 RITZ1_SELFHOSTED_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_selfhosted"
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 
@@ -70,7 +70,7 @@ def _run(compiler: str, tmp_path: Path, src: str, opt: str = "-O0") -> int:
     exe = tmp_path / f"t_{compiler}"
     link_cmd = ["clang", "--target=x86_64-unknown-linux-gnu", opt, str(ll), "-o", str(exe),
                 "-nostdlib", "-no-pie"]
-    if compiler in ("ritz1", "ritz1_selfhosted"):
+    if compiler in ("ritz1_bootstrap", "ritz1_selfhosted"):
         link_cmd.insert(1, str(RITZ_START))
     link = fast_link.clang(link_cmd, capture_output=True, text=True)
     assert link.returncode == 0, f"{compiler} IR did not link:\n{link.stderr[-2000:]}"
@@ -88,11 +88,11 @@ def _assert_located_error(compiler, tmp_path, src, line, col, *needles):
         assert needle in out, f"{compiler}: {needle!r} not in:\n{out}"
 
 
-COMPILERS = ["ritz0", "ritz1"]
+COMPILERS = ["ritz0", "ritz1_bootstrap"]
 
 
 def _need(compiler, request):
-    if compiler == "ritz1":
+    if compiler == "ritz1_bootstrap":
         request.getfixturevalue("ritz1_bin")
     elif compiler == "ritz1_selfhosted":
         # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
@@ -336,7 +336,7 @@ fn main() -> i32
 """
 
 
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1", "ritz1_selfhosted"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"])
 def test_inline_family_reaches_generic_instances(request, tmp_path, compiler):
     _need(compiler, request)
     ir = _ir(compiler, tmp_path, GENERIC_INLINE)
@@ -674,14 +674,14 @@ fn main() -> i32
 def test_ritz1_naked_body_must_be_asm(ritz1_bin, tmp_path):
     # ritz1 parses asm (AGAST #3394), so `[[naked]]` is judged as ritz0 judges
     # it: at the statement that isn't asm.
-    _assert_located_error("ritz1", tmp_path, NAKED_RITZ1, 3, 5, "naked", "only asm")
+    _assert_located_error("ritz1_bootstrap", tmp_path, NAKED_RITZ1, 3, 5, "naked", "only asm")
 
 
 def test_ritz1_naked_has_no_prologue_and_runs_at_O2(ritz1_bin, tmp_path):
     # AGAST #3395: ritz1 lowers asm, so a naked fn is emitted as ritz0 emits
     # it: `naked noinline` (#1917), no slot for a parameter, the blocks, then
     # `unreachable`.
-    ir = _ir("ritz1", tmp_path, NAKED)
+    ir = _ir("ritz1_bootstrap", tmp_path, NAKED)
     m = re.search(rf'^define [^\n]*{test_ir.symbol("naked_add")}\(.*?^}}',
                   ir, re.M | re.S)
     assert m, ir
@@ -690,7 +690,7 @@ def test_ritz1_naked_has_no_prologue_and_runs_at_O2(ritz1_bin, tmp_path):
     assert re.search(r"\bnaked\b", header) and re.search(r"\bnoinline\b", header), header
     assert "alloca" not in body and "store" not in body, body
     assert "unreachable" in body, body
-    assert _run("ritz1", tmp_path, NAKED, "-O2") == 42
+    assert _run("ritz1_bootstrap", tmp_path, NAKED, "-O2") == 42
 
 
 # AGAST #3633: a generic `[[naked]]` fn's instances are naked too (§17.5).
@@ -709,7 +709,7 @@ fn main() -> i32
 """
 
 
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1", "ritz1_selfhosted"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"])
 def test_naked_reaches_generic_instances(request, tmp_path, compiler):
     _need(compiler, request)
     ir = _ir(compiler, tmp_path, GENERIC_NAKED)
@@ -737,7 +737,7 @@ fn main() -> i32
 """
 
 
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1", "ritz1_selfhosted"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"])
 def test_generic_naked_body_must_be_asm(request, tmp_path, compiler):
     # The instance is judged as a naked fn, at the template's statement.
     _need(compiler, request)

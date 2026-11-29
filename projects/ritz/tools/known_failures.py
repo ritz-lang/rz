@@ -6,7 +6,7 @@ known-failures/<agast>.toml at the workspace root, one file per AGAST ticket:
 
     [[entry]]
     gate     = "matrix"            # which gate (GATES below)
-    compiler = "ritz1"             # which compiler it is excused under
+    compiler = "ritz1_bootstrap"             # which compiler it is excused under
     unit     = "test_trait_bounds" # what failed, in the gate's own key
     reason   = "trait bounds on generic params"
     agast    = 1621                # must equal the file name
@@ -58,7 +58,7 @@ from pathlib import Path
 WORKSPACE = Path(__file__).resolve().parents[3]
 DEFAULT_DIR = WORKSPACE / "known-failures"
 
-COMPILERS = ("ritz0", "ritz1", "ritz1_selfhosted")
+COMPILERS = ("ritz0", "ritz1_bootstrap", "ritz1_selfhosted")
 
 # gate -> (compilers an entry may name, what a unit is).  "any" means the
 # gate's sweep does not vary by compiler, so neither does its excuse.
@@ -71,28 +71,28 @@ GATES: dict[str, tuple[tuple[str, ...], str]] = {
     "matrix": (COMPILERS,
                ("`<file>` (excuses its build failures) or `<file>::<fn>` "
                 "(tools/run_regression_matrix.py)")),
-    # ritz1 covers ritz1_selfhosted too, and a selfhosted-only entry is
+    # ritz1_bootstrap covers ritz1_selfhosted too, and a selfhosted-only entry is
     # refused: the shared list is safe only because Stage 5 compares the two
     # accept sets with no list at all (scripts/regression.sh).
-    "regression": (("ritz0", "ritz1"),
+    "regression": (("ritz0", "ritz1_bootstrap"),
                    ("an example key, its path under examples/ with / as _ "
                     "(scripts/regression.sh)")),
     "examples": (("ritz0",),
                  "a test file under examples/ (tools/example_tests.py)"),
-    "doc": (("ritz1", "ritz1_selfhosted"),
+    "doc": (("ritz1_bootstrap", "ritz1_selfhosted"),
             "`<DOC.md> <12-hex block digest>` (tools/check_doc_examples.py)"),
     # AGAST #4591: `rz test --all --compiler C` must match ritz0's sweep.  A
     # package that builds under C but whose tests fail only there is a
     # self-hosted compiler bug, excused here against its ticket, like the
     # matrix's per-fn ritz1 entries.  Never ritz0 or `any`: the reference
     # compiler's test sweep has no excuse (NEVER_EXCUSED["test"]).
-    "parity": (("ritz1", "ritz1_selfhosted"),
+    "parity": (("ritz1_bootstrap", "ritz1_selfhosted"),
                "an rz project id whose tests pass under ritz0 "
-               "(`rz test --all --compiler ritz1`)"),
+               "(`rz test --all --compiler ritz1_bootstrap`)"),
     # AGAST #4669: a ritz0-only test whose program ritz0 refuses and ritz1
     # does not refuse at the same line (tools/refusal_parity.py, run by the
     # "ritz0 unit tests" step).  ritz1 only: the replay compiles with it.
-    "refusal": (("ritz1",),
+    "refusal": (("ritz1_bootstrap",),
                 "a ritz0 test id `tests/test_x.py::name[param]` "
                 "(tools/refusal_parity.py)"),
 }
@@ -211,7 +211,7 @@ def _list_compiler(gate: str, compiler: str) -> str:
     if compiler not in COMPILERS:
         raise KnownFailuresError(f"unknown compiler {compiler!r}")
     if gate == "regression" and compiler == "ritz1_selfhosted":
-        return "ritz1"
+        return "ritz1_bootstrap"
     return compiler
 
 

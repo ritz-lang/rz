@@ -209,7 +209,7 @@ CASES = [
 @pytest.mark.parametrize("name,program", CASES, ids=[c[0] for c in CASES])
 def test_unsigned_ops_match_ritz0(ritz1_bin, tmp_path, name, program):
     expected = _run("ritz0", tmp_path, name, program)
-    got = _run("ritz1", tmp_path, name, program)
+    got = _run("ritz1_bootstrap", tmp_path, name, program)
     assert expected == 42, f"{name}: ritz0 exit {expected} (test program is wrong)"
     assert got == expected, f"{name}: ritz1 exit {got}, ritz0 exit {expected}"
 
@@ -278,8 +278,8 @@ IR_EXPECT = {
 
 @pytest.mark.integration
 def test_unsigned_ops_ir(ritz1_bin, tmp_path):
-    assert _run("ritz1", tmp_path, "ir", IR_PROGRAM) == 0
-    ll = (tmp_path / "ir_ritz1.ll").read_text()
+    assert _run("ritz1_bootstrap", tmp_path, "ir", IR_PROGRAM) == 0
+    ll = (tmp_path / "ir_ritz1_bootstrap.ll").read_text()
     wrong = []
     for fn, instr in IR_EXPECT.items():
         body = _fn_body(ll, fn)

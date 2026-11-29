@@ -30,7 +30,7 @@ import fast_link
 from ritz0_inproc import run_ritz0
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
-RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
+RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
 # Build product, not a tracked file — see test_ritz1_ptr_arith_chain.py.
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 
@@ -67,7 +67,7 @@ def _run(compiler: str, tmp_path: Path, name: str, program: str) -> int:
     ll = tmp_path / f"{name}_{compiler}.ll"
     exe = tmp_path / f"{name}_{compiler}"
     link_cmd = ["clang", str(ll), "-o", str(exe), "-nostdlib"]
-    if compiler == "ritz1":
+    if compiler == "ritz1_bootstrap":
         link_cmd.insert(1, str(RITZ_START))
     link = fast_link.clang(link_cmd, cwd=tmp_path, capture_output=True, text=True)
     assert link.returncode == 0, (
@@ -220,14 +220,14 @@ def test_ritz0_is_the_oracle(tmp_path, name):
 @pytest.mark.parametrize("name", sorted(GENERIC_CALLS))
 def test_ritz1_runs_multi_arg_generic_call(ritz1_bin, tmp_path, name):
     """AGAST #1612. Before the fix: `cannot parse item` for any 2+-arg call."""
-    assert _run("ritz1", tmp_path, name, GENERIC_CALLS[name]) == EXPECTED
+    assert _run("ritz1_bootstrap", tmp_path, name, GENERIC_CALLS[name]) == EXPECTED
 
 
 @pytest.mark.integration
 def test_ritz1_mangles_on_every_type_arg(ritz1_bin, tmp_path):
     """`second<i64, i32>` instantiates `second$i64_i32` — ritz0's and §11.4's
     spelling (ritz1 said `second$i64$i32` until AGAST #3446)."""
-    ir = _compiled_ir("ritz1", tmp_path, "second_ir", GENERIC_CALLS["ticket_second"])
+    ir = _compiled_ir("ritz1_bootstrap", tmp_path, "second_ir", GENERIC_CALLS["ticket_second"])
     assert re.search(r"define[^\n]*@second\$i64_i32\(", ir), ir[:3000]
     assert re.search(r"call[^\n]*@second\$i64_i32\(", ir), ir[:3000]
 
@@ -237,7 +237,7 @@ def test_ritz1_forwarding_instantiates_only_concrete(ritz1_bin, tmp_path):
     """`fwd<i64, i32>` calling `second<A, B>` yields second$i64_i32 and no
     half-bound `second$i64_B` (registered between the A and B passes)."""
     ir = _compiled_ir(
-        "ritz1", tmp_path, "fwd_ir", GENERIC_CALLS["forwarded_params"]
+        "ritz1_bootstrap", tmp_path, "fwd_ir", GENERIC_CALLS["forwarded_params"]
     )
     assert re.search(r"define[^\n]*@second\$i64_i32\(", ir), ir[:3000]
     assert "second$i64_B" not in ir, ir[:3000]
@@ -299,7 +299,7 @@ pub fn main() -> i32
 @pytest.mark.parametrize("name", sorted(COMPARISONS))
 def test_ritz1_keeps_comparison_pairs(ritz1_bin, tmp_path, name):
     """`f(a < b, c > (d))` stays two comparison arguments (AGAST #1300)."""
-    assert _run("ritz1", tmp_path, name, COMPARISONS[name]) == EXPECTED
+    assert _run("ritz1_bootstrap", tmp_path, name, COMPARISONS[name]) == EXPECTED
 
 
 @pytest.mark.integration

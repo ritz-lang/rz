@@ -151,7 +151,7 @@ def test_ritz0_is_the_oracle(tmp_path, name):
 def test_ritz1_matches_ritz0(ritz1_bin, tmp_path, name):
     """AGAST #2073. Before the fix: `store i64 %<%S>` -> clang error."""
     prog, _ = CASES[name]
-    assert _run("ritz1", tmp_path, name, prog) == _run("ritz0", tmp_path, name, prog)
+    assert _run("ritz1_bootstrap", tmp_path, name, prog) == _run("ritz0", tmp_path, name, prog)
 
 
 @pytest.mark.integration

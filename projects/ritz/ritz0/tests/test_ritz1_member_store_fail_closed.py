@@ -32,7 +32,7 @@ from ritz0_inproc import run_ritz0
 from conftest import plain_globals
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
-RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
+RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
 # Build product, not a tracked file — see test_ritz1_ptr_arith_chain.py.
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 
@@ -298,7 +298,7 @@ def _run(compiler: str, tmp_path: Path, name: str, program: str) -> int:
     )
     exe = tmp_path / f"{name}_{compiler}"
     link_cmd = ["clang", str(ll), "-o", str(exe), "-nostdlib"]
-    if compiler == "ritz1":
+    if compiler == "ritz1_bootstrap":
         link_cmd.insert(1, str(RITZ_START))
     link = fast_link.clang(link_cmd, cwd=tmp_path, capture_output=True, text=True)
     assert link.returncode == 0, (
@@ -312,7 +312,7 @@ def _run(compiler: str, tmp_path: Path, name: str, program: str) -> int:
 def test_ritz1_unresolved_member_store_fails_closed(ritz1_bin, tmp_path, name):
     """Before #1439 most of these compiled to nothing and exited 0."""
     program, diagnostic = UNRESOLVED[name]
-    comp, ll = _compile("ritz1", tmp_path, name, program)
+    comp, ll = _compile("ritz1_bootstrap", tmp_path, name, program)
     out = comp.stdout + comp.stderr
     assert comp.returncode != 0, (
         f"ritz1 accepted an unresolvable store ({name}); the store was dropped:\n"
@@ -333,12 +333,12 @@ def test_ritz0_is_the_oracle(tmp_path, name):
 @pytest.mark.parametrize("name", sorted(RUNNABLE))
 def test_ritz1_member_store_lands(ritz1_bin, tmp_path, name):
     """Global-struct field stores used to be dropped silently (exit 0)."""
-    assert _run("ritz1", tmp_path, name, RUNNABLE[name]) == EXPECTED
+    assert _run("ritz1_bootstrap", tmp_path, name, RUNNABLE[name]) == EXPECTED
 
 
 @pytest.mark.integration
 def test_ritz1_global_bool_field_store_is_one_byte(ritz1_bin, tmp_path):
-    comp, ll = _compile("ritz1", tmp_path, "global_bool", GLOBAL_BOOL)
+    comp, ll = _compile("ritz1_bootstrap", tmp_path, "global_bool", GLOBAL_BOOL)
     assert comp.returncode == 0, comp.stderr[-2000:]
     ir = plain_globals(ll.read_text())
     main = ir[ir.index("define i32 @main") :]

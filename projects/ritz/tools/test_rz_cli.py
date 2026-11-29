@@ -96,18 +96,18 @@ class TestKnownFailingConfig:
         self._kf_dir(tmp_path, monkeypatch,
                      '[[entry]]\ngate = "build"\ncompiler = "any"\nunit = "lexis"\n'
                      'reason = "why"\nagast = 7\n'
-                     '[[entry]]\ngate = "matrix"\ncompiler = "ritz1"\nunit = "t"\n'
+                     '[[entry]]\ngate = "matrix"\ncompiler = "ritz1_bootstrap"\nunit = "t"\n'
                      'reason = "not rz\'s"\nagast = 7\n')
         assert rz.known_failing_from_config() == {"lexis": "AGAST #7: why"}
 
     def test_the_sweep_reads_its_compilers_build_excuses(self, rz, tmp_path,
                                                          monkeypatch):
-        """AGAST #4272: `rz build --all --compiler ritz1` honours a ritz1
+        """AGAST #4272: `rz build --all --compiler ritz1_bootstrap` honours a ritz1
         build entry; the ritz0 sweep does not."""
         self._kf_dir(tmp_path, monkeypatch,
-                     '[[entry]]\ngate = "build"\ncompiler = "ritz1"\nunit = "x"\n'
+                     '[[entry]]\ngate = "build"\ncompiler = "ritz1_bootstrap"\nunit = "x"\n'
                      'reason = "r1"\nagast = 7\n')
-        assert rz.known_failing_from_config("ritz1") == {"x": "AGAST #7: r1"}
+        assert rz.known_failing_from_config("ritz1_bootstrap") == {"x": "AGAST #7: r1"}
         assert rz.known_failing_from_config("ritz0") == {}
 
     def test_the_ritz1_test_sweep_also_reads_parity_excuses(self, rz, tmp_path,
@@ -117,13 +117,13 @@ class TestKnownFailingConfig:
         reads it: the build sweep would xpass-fail on it, and ritz0's test
         sweep is the reference, never excused."""
         self._kf_dir(tmp_path, monkeypatch,
-                     '[[entry]]\ngate = "build"\ncompiler = "ritz1"\nunit = "x"\n'
+                     '[[entry]]\ngate = "build"\ncompiler = "ritz1_bootstrap"\nunit = "x"\n'
                      'reason = "r1"\nagast = 7\n'
-                     '[[entry]]\ngate = "parity"\ncompiler = "ritz1"\nunit = "y"\n'
+                     '[[entry]]\ngate = "parity"\ncompiler = "ritz1_bootstrap"\nunit = "y"\n'
                      'reason = "p1"\nagast = 7\n')
-        assert rz.known_failing_from_config("ritz1", kind="test") == {
+        assert rz.known_failing_from_config("ritz1_bootstrap", kind="test") == {
             "x": "AGAST #7: r1", "y": "AGAST #7: p1"}
-        assert rz.known_failing_from_config("ritz1") == {"x": "AGAST #7: r1"}
+        assert rz.known_failing_from_config("ritz1_bootstrap") == {"x": "AGAST #7: r1"}
         assert rz.known_failing_from_config("ritz0", kind="test") == {}
         assert rz.known_failing_from_config("ritz1_selfhosted", kind="test") == {}
 
@@ -297,9 +297,9 @@ class TestSurvey:
 
     def test_builds_rllvm_then_runs_the_survey_on_dir(self, rz, monkeypatch, tmp_path):
         rc, calls = self.run(rz, monkeypatch, ["test", "rllvm", "--survey", str(tmp_path),
-                                               "--profile", "kernel", "--compiler", "ritz1"])
+                                               "--profile", "kernel", "--compiler", "ritz1_bootstrap"])
         assert rc == 7
-        assert calls[0] == ("build", "rllvm", ["--compiler", "ritz1"])
+        assert calls[0] == ("build", "rllvm", ["--compiler", "ritz1_bootstrap"])
         _, cmd, env = calls[1]
         assert cmd[1:] == [str(rz.PROJECTS_DIR / "rllvm" / "tests" / "survey.py"),
                            str(tmp_path.resolve()), "--profile", "kernel"]

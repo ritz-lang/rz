@@ -24,7 +24,7 @@ import fast_link
 from ritz0_inproc import run_ritz0
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
-RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
+RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
 # Build product, not a tracked file — see test_ritz1_ptr_arith_chain.py.
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 
@@ -315,7 +315,7 @@ def _run(compiler: str, tmp_path: Path, name: str, program: str) -> int:
     )
     exe = tmp_path / f"{name}_{compiler}"
     link_cmd = ["clang", str(ll), "-o", str(exe), "-nostdlib"]
-    if compiler == "ritz1":
+    if compiler == "ritz1_bootstrap":
         link_cmd.insert(1, str(RITZ_START))
     link = fast_link.clang(link_cmd, cwd=tmp_path, capture_output=True, text=True)
     assert link.returncode == 0, (
@@ -338,14 +338,14 @@ def test_ritz0_is_the_oracle(tmp_path, name):
 @pytest.mark.parametrize("name", sorted(BROKEN_FORMS))
 def test_ritz1_infers_let_pointee(ritz1_bin, tmp_path, name):
     """AGAST #1453. Before the fix: "unhandled EXPR_MEMBER" or a dropped store."""
-    assert _run("ritz1", tmp_path, name, BROKEN_FORMS[name]) == EXPECTED
+    assert _run("ritz1_bootstrap", tmp_path, name, BROKEN_FORMS[name]) == EXPECTED
 
 
 @pytest.mark.integration
 @pytest.mark.parametrize("name", sorted(WORKING_FORMS))
 def test_ritz1_already_working_forms(ritz1_bin, tmp_path, name):
     """Annotated casts, #175's shapes and non-struct casts are unchanged."""
-    assert _run("ritz1", tmp_path, name, WORKING_FORMS[name]) == EXPECTED
+    assert _run("ritz1_bootstrap", tmp_path, name, WORKING_FORMS[name]) == EXPECTED
 
 
 @pytest.mark.integration

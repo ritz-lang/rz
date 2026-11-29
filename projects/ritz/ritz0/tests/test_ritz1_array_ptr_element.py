@@ -45,8 +45,8 @@ from test_table_rows import Refused, Row, Run
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 SELFHOSTED_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_selfhosted"
-COMPILERS = ["ritz0", "ritz1", "ritz1_selfhosted"]
-RITZ1S = ["ritz1", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+RITZ1S = ["ritz1_bootstrap", "ritz1_selfhosted"]
 
 ROWS: list = []  # every case, under its old id less the compiler; TABLE below
 
@@ -165,24 +165,24 @@ def _grid_program(holder: str, ty: str) -> str:
 @pytest.fixture
 def compile_with(ritz1_bin, tmp_path):
     """_compile, by name.  The gate builds ritz1_selfhosted before pytest."""
-    bins = {"ritz1": ritz1_bin, "ritz1_selfhosted": SELFHOSTED_BIN}
+    bins = {"ritz1_bootstrap": ritz1_bin, "ritz1_selfhosted": SELFHOSTED_BIN}
 
     def go(compiler, name, program):
         if compiler == "ritz0":
             return _compile("ritz0", None, tmp_path, name, program)
-        return _compile("ritz1", bins[compiler], tmp_path, name, program)
+        return _compile("ritz1_bootstrap", bins[compiler], tmp_path, name, program)
     return go
 
 
 @pytest.fixture
 def run_with(ritz1_bin, tmp_path):
     """_run, by name."""
-    bins = {"ritz1": ritz1_bin, "ritz1_selfhosted": SELFHOSTED_BIN}
+    bins = {"ritz1_bootstrap": ritz1_bin, "ritz1_selfhosted": SELFHOSTED_BIN}
 
     def go(compiler, name, program):
         if compiler == "ritz0":
             return _run("ritz0", None, tmp_path, name, program)
-        return _run("ritz1", bins[compiler], tmp_path, name, program)
+        return _run("ritz1_bootstrap", bins[compiler], tmp_path, name, program)
     return go
 
 

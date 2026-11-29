@@ -233,12 +233,12 @@ CASES = [
 @pytest.mark.parametrize("name,program", CASES, ids=[c[0] for c in CASES])
 def test_method_args_match_ritz0(ritz1_bin, tmp_path, name, program):
     expected = _run("ritz0", tmp_path, name, program)
-    got = _run("ritz1", tmp_path, name, program)
+    got = _run("ritz1_bootstrap", tmp_path, name, program)
     assert got == expected, f"{name}: ritz1 exit {got}, ritz0 exit {expected}"
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap"])
 def test_pointer_receivers_pass_the_pointer(ritz1_bin, tmp_path, compiler):
     """Both compilers must get RECEIVER_FORMS right, not merely agree: ritz0
     also passed a pointer field's slot (`o.q.put`, exit 5) (AGAST #1692)."""
@@ -249,8 +249,8 @@ def test_pointer_receivers_pass_the_pointer(ritz1_bin, tmp_path, compiler):
 @pytest.mark.integration
 def test_void_method_called_as_void(ritz1_bin, tmp_path):
     """clang accepts `call i64` to a void define, so check the IR itself."""
-    _run("ritz1", tmp_path, "void_ir", VOID_I64_ONLY)
-    ll = (tmp_path / "void_ir_ritz1.ll").read_text()
+    _run("ritz1_bootstrap", tmp_path, "void_ir", VOID_I64_ONLY)
+    ll = (tmp_path / "void_ir_ritz1_bootstrap.ll").read_text()
     for m in ("Box_nv", "Box_nn"):
         calls = re.findall(rf"^\s*(.*\bcall\b.*@{m}\()", ll, re.M)
         assert calls, f"no call to @{m} in ritz1 IR"
@@ -281,4 +281,4 @@ pub fn main() -> i32
 
 @pytest.mark.integration
 def test_bool_global_arg_not_retruncated(ritz1_bin, tmp_path):
-    assert _run("ritz1", tmp_path, "bool_global", BOOL_GLOBAL) == 42
+    assert _run("ritz1_bootstrap", tmp_path, "bool_global", BOOL_GLOBAL) == 42

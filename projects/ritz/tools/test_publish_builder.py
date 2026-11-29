@@ -250,7 +250,7 @@ def test_a_git_tag_is_sanitised_to_a_valid_docker_tag(tmp_path, git_tag, docker_
     f"ritz1-{SHA[:12]}",       # would claim to be a compiler build
     "ritz1-anything",          # the whole ritz1- prefix is the workflow's
     COMMIT,                    # would claim to be a commit's image
-], ids=["main", "ritz1", "ritz1-prefix", "commit"])
+], ids=["main", "ritz1_bootstrap", "ritz1-prefix", "commit"])
 def test_a_git_tag_that_would_overwrite_a_managed_tag_is_refused(tmp_path, git_tag):
     """:main, :ritz1-<sha12> and :<commit> belong to the workflow; a git tag
     sanitised onto one of them is refused rather than overwriting it."""

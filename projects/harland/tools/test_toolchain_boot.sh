@@ -1,6 +1,6 @@
 #!/bin/bash
 # The Harland toolchain builds a program on the guest (AGAST #5094): one
-# boot of the Harland kernel with the packaged /bin/ritz1, /bin/rllvm,
+# boot of the Harland kernel with the packaged /bin/ritz1_bootstrap, /bin/rllvm,
 # /bin/razm and /bin/rld (indium/initramfs.pkgs) and indium's toolchain_check
 # as /bin/init.
 #
@@ -9,7 +9,7 @@
 # freestanding pipeline on the guest, each as a "[toolchain_check] PASS
 # <name>" line:
 #
-#   ritz1     /bin/ritz1 hello.ritz -o hello.ll --target x86_64-unknown-none
+#   ritz1_bootstrap /bin/ritz1_bootstrap hello.ritz -o hello.ll --target x86_64-unknown-none
 #             --target-os harland: exit 0, a .ll defining main
 #   rllvm     /bin/rllvm -c hello.ll -o hello.o: exit 0, an object written
 #   rld       /bin/rld --pie --no-dynamic-linker -T linker_pie.ld -o hello
@@ -29,7 +29,7 @@
 # the kernel .s and its Linux-built object, and ritzlib's sources
 # (/share/ritzlib, a program that imports ritzlib compiles against it).
 #
-# Measured on skronk (KVM, 2026-11-30): the hello build (ritz1 -> rllvm ->
+# Measured on skronk (KVM, 2026-11-30): the hello build (ritz1_bootstrap -> rllvm ->
 # rld) took 620 ms in a 2 GiB guest (1992 MB usable), whose initramfs held
 # 200 files with ritzlib's sources staged. TCG is several times slower.
 #
@@ -86,7 +86,7 @@ fi
 
 # The OS image in out/<compiler>/<profile>/ (AGAST #5062), built once per
 # compiler per gate by indium/tools/build_os.sh and consumed read-only here.
-# Its staged initramfs holds /bin/ritz1, rllvm, razm and rld among every
+# Its staged initramfs holds /bin/ritz1_bootstrap, rllvm, razm and rld among every
 # initramfs.pkgs entry.
 . "$HARLAND_DIR/tools/os_out.sh"
 os_out_build
@@ -102,17 +102,17 @@ LINK_SCRIPT="$PROJECTS_DIR/indium/user/linker_pie.ld"
 KERNEL_S="$PROJECTS_DIR/razm/tests/corpus/kernel/isr_stubs.s"
 RITZLIB="$PROJECTS_DIR/ritz/ritzlib"
 [ -x "$HOST_RAZM" ] || setup_error "host razm not built: build projects/razm first"
-[ -f "$SHIM" ] || setup_error "runtime shim not built: build the ritz1 Harland ELF first"
+[ -f "$SHIM" ] || setup_error "runtime shim not built: build the ritz1_bootstrap Harland ELF first"
 [ -f "$LINK_SCRIPT" ] || setup_error "linker script not found: $LINK_SCRIPT"
 [ -f "$KERNEL_S" ] || setup_error "kernel .s not found: $KERNEL_S"
 [ -d "$RITZLIB" ] || setup_error "ritzlib sources not found: $RITZLIB"
 
 WORK="$(mktemp -d)"
 trap '[ -n "${KEEP_WORK:-}" ] && cp "$WORK"/*.log "$KEEP_WORK"/ 2>/dev/null; rm -rf "$WORK"' EXIT
-for name in ritz1 rllvm razm rld toolchain_check; do
+for name in ritz1_bootstrap rllvm razm rld toolchain_check; do
     [ -f "$INITRAMFS_BIN/$name.elf" ] || { echo "FAIL: not in the packaged image: /bin/$name"; exit 1; }
 done
-echo "packaged: /bin/ritz1 ($(stat -c %s "$INITRAMFS_BIN/ritz1.elf") bytes), /bin/rllvm, /bin/razm, /bin/rld, /bin/toolchain_check as /bin/init"
+echo "packaged: /bin/ritz1_bootstrap ($(stat -c %s "$INITRAMFS_BIN/ritz1_bootstrap.elf") bytes), /bin/rllvm, /bin/razm, /bin/rld, /bin/toolchain_check as /bin/init"
 
 # The Linux-built object the guest's razm must reproduce (#4788).
 "$HOST_RAZM" --64 -o "$WORK/isr_stubs.linux.o" "$KERNEL_S" \
@@ -167,7 +167,7 @@ if grep -aqF "[fault]" "$LOG"; then
     echo "FAIL: a process faulted: $(grep -aF "[fault]" "$LOG" | head -1 | tr -d '\r')"
     rc=1
 fi
-for name in ritz1 rllvm rld run razm ritzlib; do
+for name in ritz1_bootstrap rllvm rld run razm ritzlib; do
     grep -aqF "[toolchain_check] PASS $name" "$LOG" || { echo "FAIL: no \"[toolchain_check] PASS $name\""; rc=1; }
 done
 grep -aqF "[toolchain_check] ALL PASSED" "$LOG" || { echo "FAIL: toolchain_check did not report ALL PASSED"; rc=1; }
@@ -178,5 +178,5 @@ if [ "$rc" -ne 0 ]; then
     echo "-----------------------"
     exit 1
 fi
-echo "PASS: ritz1 -> rllvm -> rld built and ran a program on Harland ($MODE)"
+echo "PASS: ritz1_bootstrap -> rllvm -> rld built and ran a program on Harland ($MODE)"
 exit 0

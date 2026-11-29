@@ -142,7 +142,7 @@ def _text(capsys):
 # --- the acceptance test from the ticket -----------------------------------
 
 
-@pytest.mark.parametrize("compiler", ["ritz1", "ritz1_selfhosted"])
+@pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1_selfhosted"])
 def test_failing_ritz1_fails_the_freestanding_build(
     buildpy, stubs, fs_pkg, monkeypatch, capsys, compiler
 ):
@@ -165,7 +165,7 @@ def test_ritz1_command_matches_hosted_path(buildpy, stubs, fs_pkg, monkeypatch):
     # build has no triple, so compile_binary passes none.
     stubs.set_ritz1(fail=False)
     monkeypatch.setenv("RITZ_PATH", "/caller/extra")
-    _build(buildpy, monkeypatch, fs_pkg, "ritz1")  # link outcome irrelevant here
+    _build(buildpy, monkeypatch, fs_pkg, "ritz1_bootstrap")  # link outcome irrelevant here
 
     calls = stubs.ritz1_calls()
     assert stubs.ritz0_calls() == []
@@ -188,7 +188,7 @@ def test_ritz1_command_matches_hosted_path(buildpy, stubs, fs_pkg, monkeypatch):
     ]
 
 
-@pytest.mark.parametrize("compiler", ["ritz1", "ritz1_selfhosted"])
+@pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1_selfhosted"])
 def test_ritz1_is_passed_target_os(
     buildpy, stubs, fs_pkg_target_os, monkeypatch, capsys, compiler
 ):
@@ -211,7 +211,7 @@ def test_ritz1_is_passed_target_os(
     assert "does not support freestanding target_os" not in text
 
 
-@pytest.mark.parametrize("compiler", ["ritz1", "ritz1_selfhosted"])
+@pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1_selfhosted"])
 def test_ritz1_failure_with_target_os_still_fails(
     buildpy, stubs, fs_pkg_target_os, monkeypatch, capsys, compiler
 ):
@@ -223,12 +223,12 @@ def test_ritz1_failure_with_target_os_still_fails(
 
 def test_missing_ritz1_binary_fails(buildpy, stubs, fs_pkg, monkeypatch, capsys):
     stubs.set_ritz1(fail=False, exists=False)
-    rc = _build(buildpy, monkeypatch, fs_pkg, "ritz1")
+    rc = _build(buildpy, monkeypatch, fs_pkg, "ritz1_bootstrap")
     text = _text(capsys)
 
     assert rc != 0
     assert stubs.ritz0_calls() == []
-    assert "ritz1 binary not found" in text
+    assert "ritz1_bootstrap binary not found" in text
 
 
 # --- ritz0 unchanged --------------------------------------------------------

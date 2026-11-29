@@ -23,7 +23,7 @@ import pytest
 from ritz0_inproc import run_ritz0
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
-RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
+RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
 RITZ1_SRC = RITZ_ROOT / "ritz1" / "src"
 # Build product, not a tracked file; see test_ritz1_ptr_arith_chain.py.
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
@@ -51,7 +51,7 @@ def _compile(compiler: str, tmp_path: Path, name: str, program: str, timeout=300
 def _link_run(compiler: str, tmp_path: Path, name: str, ll: Path) -> int:
     exe = tmp_path / f"{name}_{compiler}"
     link_cmd = ["clang", str(ll), "-o", str(exe), "-nostdlib"]
-    if compiler == "ritz1":
+    if compiler == "ritz1_bootstrap":
         link_cmd.insert(1, str(RITZ_START))
     link = fast_link.clang(link_cmd, cwd=tmp_path, capture_output=True, text=True)
     assert link.returncode == 0, (
@@ -72,7 +72,7 @@ def _run(compiler: str, tmp_path: Path, name: str, program: str) -> int:
 def _fails_loud(tmp_path: Path, name: str, program: str, diagnostic: str):
     """ritz1 refuses with one located error naming the limit, and writes no
     output."""
-    comp, ll = _compile("ritz1", tmp_path, name, program)
+    comp, ll = _compile("ritz1_bootstrap", tmp_path, name, program)
     out = comp.stdout + comp.stderr
     assert comp.returncode != 0, f"ritz1 accepted {name} past its limit:\n{out[-2000:]}"
     assert f"{name}.ritz:" in out, f"diagnostic is not located:\n{out[-2000:]}"
@@ -301,7 +301,7 @@ def test_ritz0_oracle(tmp_path, name):
 @pytest.mark.parametrize("name", sorted(MUST_WORK))
 def test_ritz1_past_old_capacity_works(ritz1_bin, tmp_path, name):
     program, expected = MUST_WORK[name]
-    assert _run("ritz1", tmp_path, name, program) == expected
+    assert _run("ritz1_bootstrap", tmp_path, name, program) == expected
 
 
 @pytest.mark.integration
@@ -326,7 +326,7 @@ def test_ritz1_declares_every_extern_past_2048(ritz1_bin, tmp_path):
     (tmp_path / "manyext.ritz").write_text(lib)
     calls = "".join(f"    t = t + ext{i}()\n" for i in range(N_EXTERNS))
     program = f"import manyext\n\npub fn main() -> i32\n    var t: i64 = 0\n{calls}    return 0\n"
-    comp, ll = _compile("ritz1", tmp_path, "externs", program)
+    comp, ll = _compile("ritz1_bootstrap", tmp_path, "externs", program)
     assert comp.returncode == 0, comp.stderr[-2000:]
     ir = ll.read_text()
     missing = [i for i in range(N_EXTERNS) if f"declare i64 @ext{i}(" not in ir]
@@ -345,7 +345,7 @@ def test_ritz1_declares_every_extern_past_2048(ritz1_bin, tmp_path):
 def test_ritz1_tab_indent_is_one_located_error(ritz1_bin, tmp_path):
     """Before #1813 ritz1 printed the lexer error forever and never exited."""
     start = time.monotonic()
-    comp, ll = _compile("ritz1", tmp_path, "tab", TAB_PROGRAM, timeout=10)
+    comp, ll = _compile("ritz1_bootstrap", tmp_path, "tab", TAB_PROGRAM, timeout=10)
     elapsed = time.monotonic() - start
     out = comp.stdout + comp.stderr
     assert comp.returncode != 0, f"ritz1 accepted tab indentation:\n{out}"
@@ -439,7 +439,7 @@ def test_ritz0_oracle_hash_collision(tmp_path, kind):
 def test_ritz1_hash_collision_resolves_both(ritz1_bin, tmp_path, kind):
     """The find_* symbol maps were keyed by fnv1a(name) alone: the second of
     two colliding names came back as "not found"."""
-    assert _run("ritz1", tmp_path, f"collide_{kind}", COLLIDE[kind]) == 42
+    assert _run("ritz1_bootstrap", tmp_path, f"collide_{kind}", COLLIDE[kind]) == 42
 
 
 # --- no debug noise / no silent default arms ---------------------------------
@@ -447,7 +447,7 @@ def test_ritz1_hash_collision_resolves_both(ritz1_bin, tmp_path, kind):
 
 @pytest.mark.integration
 def test_ritz1_no_monomorph_debug_prints(ritz1_bin, tmp_path):
-    comp, _ = _compile("ritz1", tmp_path, "mono", _many_instantiations(3))
+    comp, _ = _compile("ritz1_bootstrap", tmp_path, "mono", _many_instantiations(3))
     assert comp.returncode == 0, comp.stderr[-2000:]
     assert "[MONOMORPH]" not in comp.stderr, comp.stderr[-2000:]
 

@@ -241,7 +241,7 @@ def _run(compiler: str, tmp_path: Path, name: str, program: str) -> int:
     ll = _compile(compiler, tmp_path, name, program)
     exe = tmp_path / f"{name}_{compiler}"
     link_cmd = ["clang", str(ll), "-o", str(exe), "-nostdlib"]
-    if compiler == "ritz1":
+    if compiler == "ritz1_bootstrap":
         link_cmd.insert(2, str(RITZ_START))
     link = fast_link.clang(link_cmd, cwd=tmp_path, capture_output=True, text=True)
     assert link.returncode == 0, (
@@ -334,7 +334,7 @@ def _entry_alloca_interleaving(ll_text: str) -> list:
 @pytest.mark.parametrize("name", sorted(STRUCTURAL_CASES))
 def test_ritz1_allocas_in_entry_block(ritz1_bin, tmp_path, name):
     """Every fixed-size alloca lives in `entry:`, never in a loop block."""
-    ll = _compile("ritz1", tmp_path, name, STRUCTURAL_CASES[name])
+    ll = _compile("ritz1_bootstrap", tmp_path, name, STRUCTURAL_CASES[name])
     text = ll.read_text()
     # Guard against a vacuous pass: the program must have a loop block.
     assert re.search(r"^L\d+:", text, re.M), f"{name}: no loop block emitted"
@@ -629,13 +629,13 @@ def test_ritz0_oracle(tmp_path, name):
 def test_ritz1_long_loop_does_not_grow_stack(ritz1_bin, tmp_path, name):
     """10M iterations under an 8 MB stack: exits with ritz0's code."""
     program, want = CASES[name]
-    assert _run("ritz1", tmp_path, name, program) == want
+    assert _run("ritz1_bootstrap", tmp_path, name, program) == want
 
 
 @pytest.mark.integration
 def test_ritz1_dynamic_alloca_stays_in_place(ritz1_bin, tmp_path):
     """`__builtin_alloca(n)` has a runtime size: it is not hoisted."""
-    ll = _compile("ritz1", tmp_path, "dyn", DYNAMIC_ALLOCA)
+    ll = _compile("ritz1_bootstrap", tmp_path, "dyn", DYNAMIC_ALLOCA)
     text = ll.read_text()
     fn = text[text.index("define") :]
     fn = fn[fn.index("@fill") :]
@@ -645,7 +645,7 @@ def test_ritz1_dynamic_alloca_stays_in_place(ritz1_bin, tmp_path):
     assert not re.search(r"alloca i8, i64 %\.", entry), (
         "dynamic alloca was hoisted into entry:\n" + entry
     )
-    exe_rc = _run("ritz1", tmp_path, "dyn", DYNAMIC_ALLOCA)
+    exe_rc = _run("ritz1_bootstrap", tmp_path, "dyn", DYNAMIC_ALLOCA)
     assert exe_rc == 21
 
 
@@ -664,7 +664,7 @@ pub fn main() -> i32
 
 @pytest.mark.integration
 def test_ritz1_splice_is_a_no_op_without_allocas(ritz1_bin, tmp_path):
-    ll = _compile("ritz1", tmp_path, "allocafree", ALLOCA_FREE)
+    ll = _compile("ritz1_bootstrap", tmp_path, "allocafree", ALLOCA_FREE)
     text = ll.read_text()
     assert "alloca" not in text
     assert "entry:\n\n" not in text, "splice inserted a blank line into an empty body"

@@ -38,7 +38,7 @@ from test_ritz1_builtin_struct_shadow import RITZ_ROOT, RITZ_START, _run_pkg
 pytestmark = pytest.mark.integration
 
 EXPECTED = 42
-COMPILERS = ["ritz0", "ritz1", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
 RITZ1_BUILD = RITZ_ROOT / "ritz1" / "build"
 
 # The ticket's repro, made observable: `g` reaches the user's `open`.

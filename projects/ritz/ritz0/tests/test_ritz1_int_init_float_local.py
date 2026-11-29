@@ -227,7 +227,7 @@ def _run(compiler: str, ritz1_bin, tmp_path: Path, name: str) -> int:
     )
     exe = work / "main"
     link_cmd = ["clang", str(ll), "-o", str(exe), "-nostdlib"]
-    if compiler == "ritz1":
+    if compiler == "ritz1_bootstrap":
         link_cmd.insert(2, str(RITZ_START))
     link = fast_link.clang(link_cmd, cwd=work, capture_output=True, text=True)
     assert link.returncode == 0, (
@@ -247,4 +247,4 @@ def test_ritz0_is_the_oracle(tmp_path, name):
 @pytest.mark.parametrize("name", sorted(CASES))
 def test_ritz1_int_init_float_local(ritz1_bin, tmp_path, name):
     """AGAST #2062. Before the fix: `store double %<i64>` -> clang error."""
-    assert _run("ritz1", ritz1_bin, tmp_path, name) == 3
+    assert _run("ritz1_bootstrap", ritz1_bin, tmp_path, name) == 3

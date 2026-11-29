@@ -168,4 +168,4 @@ CASES = {
 def test_addr_of_ptr_arith_ritz1_matches_ritz0(ritz1_bin, tmp_path, name):
     program = CASES[name]
     assert _run("ritz0", tmp_path, name, program) == 42, "oracle moved"
-    assert _run("ritz1", tmp_path, name, program) == 42
+    assert _run("ritz1_bootstrap", tmp_path, name, program) == 42

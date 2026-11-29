@@ -77,7 +77,7 @@ pub fn main() -> i32
 }
 
 
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1", "ritz1_selfhosted"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"])
 @pytest.mark.parametrize("name", sorted(REFUSED))
 def test_ritz1_refuses_overflowing_product(tmp_path, compiler, name):
     program, located = REFUSED[name]
@@ -89,7 +89,7 @@ def test_ritz1_refuses_overflowing_product(tmp_path, compiler, name):
     assert path in out and message in out, f"{compiler}:\n{out[-2000:]}"
 
 
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1", "ritz1_selfhosted"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"])
 @pytest.mark.parametrize("name", sorted(RUNS))
 def test_global_initialiser_folds_i64_min(tmp_path, compiler, name):
     program, want = RUNS[name]

@@ -40,7 +40,7 @@ import fast_link
 from ritz0_inproc import run_ritz0
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
-RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
+RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
 # Build product, not a tracked file — see test_ritz1_ptr_arith_chain.py.
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 
@@ -477,7 +477,7 @@ def test_ritz0_repro_oracle(tmp_path):
 @pytest.mark.integration
 def test_ritz1_repro_exits_with_initializer(ritz1_bin, tmp_path):
     """AGAST #1501, verbatim. Before the fix: exit 0."""
-    assert _run("ritz1", tmp_path, "repro", REPRO) == 5
+    assert _run("ritz1_bootstrap", tmp_path, "repro", REPRO) == 5
 
 
 @pytest.mark.integration
@@ -491,14 +491,14 @@ def test_ritz0_is_the_oracle(tmp_path, name):
 @pytest.mark.parametrize("name", sorted(BROKEN_FORMS))
 def test_ritz1_global_starts_at_initializer(ritz1_bin, tmp_path, name):
     """Before the fix every one of these read 0 at startup."""
-    assert _run("ritz1", tmp_path, name, BROKEN_FORMS[name]) == 3
+    assert _run("ritz1_bootstrap", tmp_path, name, BROKEN_FORMS[name]) == 3
 
 
 @pytest.mark.integration
 @pytest.mark.parametrize("name", sorted(WORKING_FORMS))
 def test_ritz1_zero_and_absent_initializers(ritz1_bin, tmp_path, name):
     """Zero/null/absent initializers worked by accident before; pin them."""
-    assert _run("ritz1", tmp_path, name, WORKING_FORMS[name]) == 3
+    assert _run("ritz1_bootstrap", tmp_path, name, WORKING_FORMS[name]) == 3
 
 
 @pytest.mark.integration
@@ -519,7 +519,7 @@ def test_ritz1_selfhosted_global_from_const(ritz1_bin, tmp_path, name):
 @pytest.mark.parametrize("name", sorted(IR_FORMS))
 def test_ritz1_emits_initializer(ritz1_bin, tmp_path, name):
     decl, expected = IR_FORMS[name]
-    comp, ll, _ = _compile("ritz1", tmp_path, name, decl + PROGRAM_TAIL)
+    comp, ll, _ = _compile("ritz1_bootstrap", tmp_path, name, decl + PROGRAM_TAIL)
     assert comp.returncode == 0 and ll.exists(), (
         f"ritz1 failed to compile {name}:\n{comp.stdout[-2000:]}\n{comp.stderr[-2000:]}"
     )
@@ -531,7 +531,7 @@ def test_ritz1_emits_initializer(ritz1_bin, tmp_path, name):
 def test_ritz1_rejects_non_constant_initializer(ritz1_bin, tmp_path, name):
     """A non-constant initializer is a located error, not a silent zero."""
     program, line = NON_CONSTANT_FORMS[name]
-    comp, ll, src = _compile("ritz1", tmp_path, name, program)
+    comp, ll, src = _compile("ritz1_bootstrap", tmp_path, name, program)
     assert comp.returncode != 0, (
         f"ritz1 accepted non-constant initializer {name!r}:\n{comp.stderr[-1000:]}"
     )

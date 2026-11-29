@@ -60,7 +60,7 @@ import fast_link
 from ritz0_inproc import run_ritz0
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
-RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
+RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
 RITZ1_SRC = RITZ_ROOT / "ritz1" / "src"
 # No longer launched here (ritz0 runs via run_ritz0), but still imported by
 # sibling test modules.
@@ -88,7 +88,7 @@ def _batch_build(compiler: str, src: Path, work: Path):
         return False, output, None
     exe = work / "main"
     cmd = ["clang", str(ll), "-o", str(exe), "-nostdlib"]
-    if compiler == "ritz1":
+    if compiler == "ritz1_bootstrap":
         cmd.insert(2, str(RITZ_START))
     link = fast_link.clang(cmd, cwd=work, capture_output=True, text=True)
     return link.returncode == 0, link.stderr, exe
@@ -117,7 +117,7 @@ def _run(compiler: str, tmp_path: Path, name: str, program: str) -> int:
     )
     exe = tmp_path / f"{name}_{compiler}"
     link_cmd = ["clang", str(ll), "-o", str(exe), "-nostdlib"]
-    if compiler == "ritz1":
+    if compiler == "ritz1_bootstrap":
         link_cmd.insert(2, str(RITZ_START))
     link = subprocess.run(link_cmd, cwd=tmp_path, capture_output=True, text=True)
     assert link.returncode == 0, (
@@ -239,7 +239,7 @@ def test_ritz0_oracle_user_struct(tmp_path, name):
 @pytest.mark.parametrize("name", FORMER_BUILTINS)
 def test_ritz1_user_struct_uses_its_own_fields(ritz1_bin, tmp_path, name):
     """A program's own `struct <name>` wins; no field of it is unknown."""
-    assert _run("ritz1", tmp_path, name, _user_struct_program(name)) == 42
+    assert _run("ritz1_bootstrap", tmp_path, name, _user_struct_program(name)) == 42
 
 
 @pytest.mark.integration
@@ -250,7 +250,7 @@ def test_ritz0_oracle_transition_layout(tmp_path):
 @pytest.mark.integration
 def test_ritz1_transition_uses_source_layout(ritz1_bin, tmp_path):
     """The ticket's acceptance case: same field names, different layout."""
-    assert _run("ritz1", tmp_path, "trans_layout", TRANSITION_REORDERED) == 42
+    assert _run("ritz1_bootstrap", tmp_path, "trans_layout", TRANSITION_REORDERED) == 42
 
 
 # --- the copies are not needed: imported layouts still work ---------------
@@ -366,7 +366,7 @@ def test_ritz0_oracle_imported(tmp_path, name):
 @pytest.mark.parametrize("name", sorted(IMPORTED))
 def test_ritz1_imported_layout(ritz1_bin, tmp_path, name):
     program, want = IMPORTED[name]
-    assert _run_pkg("ritz1", tmp_path, name, program) == want
+    assert _run_pkg("ritz1_bootstrap", tmp_path, name, program) == want
 
 
 # --- Span$u8: the one type ritz1 supplies itself ---------------------------
@@ -407,19 +407,19 @@ fn main() -> i32
 
 @pytest.mark.integration
 def test_ritz1_supplies_string_literal_type(ritz1_bin, tmp_path):
-    assert _run("ritz1", tmp_path, "lit", STRING_LITERAL_NO_IMPORTS) == 42
+    assert _run("ritz1_bootstrap", tmp_path, "lit", STRING_LITERAL_NO_IMPORTS) == 42
 
 
 @pytest.mark.integration
 def test_ritz1_source_span_u8_wins(ritz1_bin, tmp_path):
-    assert _run_pkg("ritz1", tmp_path, "span_src", SPAN_FROM_SOURCE) == 42
+    assert _run_pkg("ritz1_bootstrap", tmp_path, "span_src", SPAN_FROM_SOURCE) == 42
 
 
 # AGAST #4666: `Span` is not reserved.  A program's own `Span<T>` of another
 # layout is its own (ritz0 takes it); string literals lower to the
 # layout-equal %StrView then.  ritz1 refused it ("Span$u8 must be { ptr, len }").
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap"])
 def test_program_span_u8_of_another_layout_is_its_own(ritz1_bin, tmp_path, compiler):
     assert _run(compiler, tmp_path, "span_own", SPAN_MISMATCHED) == 3
 

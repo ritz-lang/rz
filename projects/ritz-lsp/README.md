@@ -129,8 +129,8 @@ scratch directory (`$XDG_RUNTIME_DIR/ritz-lsp`, else
   lines are dropped.
 - ritz1 failing with no error line: one error naming its exit code.
 
-Which ritz1: `$RITZ1`; else `projects/ritz/ritz1/build/ritz1` in the monorepo
-this binary was built in (`make -C projects/ritz ritz1`); else `ritz1` on
+Which ritz1: `$RITZ1`; else `projects/ritz/ritz1/build/ritz1_bootstrap` in the monorepo
+this binary was built in (`make -C projects/ritz ritz1_bootstrap`); else `ritz1` on
 `$PATH`. With none, one warning on line 1 says so.
 
 Imports: `-I` lists the document's directory and up to seven ancestors (where
@@ -147,7 +147,7 @@ compiles in turn; only the latest of a burst would be enough (#3902). Positions 
 
 ritz-lsp and ritz1 run on Harland too (AGAST #4959): indium's
 `initramfs.pkgs` packs `build/debug/ritz-lsp.harland.elf` as `/bin/ritz-lsp`
-and ritz1's Harland ELF as `/bin/ritz1`, which ritz-lsp finds on its own
+and ritz1's Harland ELF as `/bin/ritz1_bootstrap`, which ritz-lsp finds on its own
 (no `$RITZ1`, `$PATH` or `/proc` there: `/bin` is in `find_command`'s
 default list). Its scratch copies go under the kernel's RAM-only `/tmp`.
 `projects/harland/tools/test_ritz1_boot.sh` boots it: initialize and

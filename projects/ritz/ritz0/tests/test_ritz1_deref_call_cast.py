@@ -24,7 +24,7 @@ import test_ritz1_for_header as for_header
 compile_with = for_header.compile_with
 run_with = for_header.run_with
 
-COMPILERS = ["ritz0", "ritz1", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
 EXPECTED = 7
 
 PRELUDE = """\
@@ -118,7 +118,7 @@ def test_deref_of_call_or_cast_reads_the_struct(run_with, compiler, name):
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz1", "ritz1_selfhosted"])
+@pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1_selfhosted"])
 @pytest.mark.parametrize("name", ["call_ptr_add", "cast_of_sum", "sum_of_cast"])
 def test_the_load_is_a_struct_stepped_by_its_size(compile_with, compiler, name):
     """The deref is a `load %D`; the `+` scales by sizeof(D) = 16."""

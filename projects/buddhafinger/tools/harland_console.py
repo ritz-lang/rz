@@ -29,12 +29,12 @@ Sessions (docs/BUDDHAFINGER_PROPOSAL.md, "Harland acceptance"):
   reboot         the same disk: every file of `first` persisted as it was;
                  `:Files` lists the working directory's tree (AGAST #4947):
                  from /, a file staged in the image and /var's; from /var,
-                 each file `first` saved; Enter opens one. Then the save
-                 contract: `bf-save-contract run plain` prints a PASS line
-                 for every case and exits 0; `bf-save-contract prepare
+                 each file `first` saved; Enter opens one
+  contract       the save contract (platform/save_contract.ritz) through the
+                 editor's store: `bf-save-contract run plain` prints a PASS
+                 line for every case and exits 0; `bf-save-contract prepare
                  persist` and `prepare sync` write the old files the fault
-                 boots try to replace (was its own `contract` boot; folded
-                 in to drop a boot, AGAST #5058)
+                 boots try to replace
   fault-persist  booted with \\harland\\fault-persist: `:w` fails with the plain
                  "not written" message, the buffer stays dirty, and the
                  running system still reads the old bytes; `bf-save-contract
@@ -67,59 +67,6 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "..", "harland", "tools"))
 from shell_session import EXIT_MARKERS, PROMPT, Console, _in_order, _lines, _ok  # noqa: E402
 
-# The kernel prints this banner once it is up (klog.ritz); the loader prints
-# its own "Harland UEFI Bootloader" banner first. The two delimit the
-# firmware/loader and kernel phases of a boot (AGAST #5058).
-KERNEL_BANNER = b"Hello from Harland!"
-
-
-class Phases:
-    """Wall-clock timestamps of one boot's phases (AGAST #5058). `settle` is
-    a sum, not a timestamp: the seconds the editor spent settling on its
-    prompt and waiting for a save's answer. Every other field is a
-    `time.monotonic()` reading; a 0.0 field never happened (e.g. first_byte
-    when QEMU printed nothing)."""
-
-    def __init__(self) -> None:
-        self.launch = time.monotonic()
-        self.first_byte = 0.0    # the loader's first serial output (OVMF is silent)
-        self.kernel = 0.0        # the kernel's banner
-        self.prompt = 0.0        # the first rzsh prompt
-        self.session_done = 0.0  # the session function returned
-        self.settle = 0.0        # seconds inside Editor.settle
-
-
-class TimedConsole(Console):
-    """A Console that also records when the loader and kernel first speak."""
-
-    def __init__(self, conn: socket.socket, log, phases: Phases):
-        super().__init__(conn, log)
-        self.phases = phases
-
-    def _recv(self) -> bool:
-        before = len(self.seen)
-        ok = super()._recv()
-        if len(self.seen) > before:
-            now = time.monotonic()
-            if not self.phases.first_byte:
-                self.phases.first_byte = now
-            if not self.phases.kernel and KERNEL_BANNER in self.seen:
-                self.phases.kernel = now
-        return ok
-
-
-def _phase_line(session: str, p: Phases) -> None:
-    """One TIMING line per boot: firmware (OVMF, silent on serial, so launch
-    to the loader's first output), kernel (loader + kernel up to its banner),
-    userland (kernel banner to the rzsh prompt), session (prompt to the
-    session's end) and settle (the editor's paint-wait, summed)."""
-    now = time.monotonic()
-    print(f"TIMING [{session}]: firmware={max(p.first_byte - p.launch, 0.0):.1f}s "
-          f"kernel={max(p.kernel - p.first_byte, 0.0):.1f}s "
-          f"userland={max(p.prompt - p.kernel, 0.0):.1f}s "
-          f"session={max(p.session_done - p.prompt, 0.0):.1f}s "
-          f"settle={p.settle:.1f}s total={now - p.launch:.1f}s")
-
 EDITOR = "buddhafinger"
 CONTRACT = "bf-save-contract"
 # platform/save_contract.ritz's ContractCase names, in order.
@@ -129,18 +76,9 @@ CONTRACT_CASES = [
 ]
 NOTES = "/var/notes.txt"
 NOTES_TEXT = "hello world"              # one line, then LF: 12 bytes
-# The editor's alternate screen has no prompt to settle on, so the frame
-# itself is the settle (AGAST #5058): wait for the status line's mode label
-# — the editor's prompt — or, with no expected mode, the next repaint, then
-# drain a short quiet (DRAIN) so the rest of the same frame (the message
-# line, the cursor) lands. The picker's query/backspace repaints change text,
-# not the mode, so those still settle on a QUIET with nothing new (their
-# change often lands while the keys are still being typed). The save path's
-# longer latency is Editor.save's wait for its message, not a quiet period
-# (AGAST #4808's gate).
-DRAIN = float(os.environ.get("BF_DRAIN", "0.15"))   # frame-drain after the marker
-QUIET = float(os.environ.get("BF_QUIET", "0.4"))    # quiet settle for the picker's repaint
-SHORT = 0.02                                         # poll interval while settling
+# Seconds with nothing from the guest that count as the editor having
+# painted. A paint is one write; the serial link drains it in well under this.
+QUIET = float(os.environ.get("BF_QUIET", "0.8"))
 ALT_ON = b"\x1b[?1049h"
 ALT_OFF = b"\x1b[?1049l"
 
@@ -253,60 +191,21 @@ class Editor:
         self.scr = Screen(rows, cols)
         self.raw = b""
 
-    def _feed(self) -> None:
-        data, self.con.buf = self.con.buf, b""
-        if data:
-            self.raw += data
-            self.scr.feed(data)
-
-    def settle(self, want: str | None = None, before=None) -> bool:
-        """Read until the editor has settled on its prompt: `want`, a mode
-        label, in the status line, or (with none) the repaint that changes
-        the screen from `before` (captured before the keys were typed).
-        A short quiet (DRAIN) then lets the rest of the same frame land.
-        Without a label the picker's repaint changes text, not the mode, so
-        it settles on a QUIET with nothing new when the change already
-        landed while the keys were still being typed. False on timeout."""
-        t0 = time.monotonic()
-        deadline = t0 + self.timeout
-        changed = False
-        last = t0
-        old = self.con.conn.gettimeout()
-        self.con.conn.settimeout(SHORT)
-        try:
-            while time.monotonic() < deadline:
-                had = len(self.con.buf)
-                if not self.con._recv():
-                    break
-                if len(self.con.buf) > had:
-                    self._feed()
-                    last = time.monotonic()
-                if want is not None:
-                    if want in self.scr.status():
-                        break
-                else:
-                    changed = (self.scr.status(), tuple(self.scr.text())) != before
-                    if changed:
-                        break
-                    if time.monotonic() - last >= QUIET:
-                        break
-            self._drain(deadline)
-        finally:
-            self.con.conn.settimeout(old)
-        self.con.phases.settle += time.monotonic() - t0
-        return want in self.scr.status() if want is not None else changed
-
-    def _drain(self, deadline: float) -> None:
-        """A short quiet (DRAIN) so the rest of the frame (the message line,
-        the cursor) lands after the settle marker was seen."""
+    def settle(self) -> None:
+        """Read until the guest has been quiet for QUIET seconds."""
+        deadline = time.monotonic() + self.timeout
         last = time.monotonic()
-        while time.monotonic() < deadline and time.monotonic() - last < DRAIN:
-            had = len(self.con.buf)
+        while time.monotonic() < deadline:
+            before = len(self.con.buf)
             if not self.con._recv():
-                return
-            if len(self.con.buf) > had:
-                self._feed()
+                break
+            if len(self.con.buf) > before:
                 last = time.monotonic()
+            elif time.monotonic() - last >= QUIET:
+                break
+        data, self.con.buf = self.con.buf, b""
+        self.raw += data
+        self.scr.feed(data)
 
     def start(self, args: str) -> bool:
         """Run the editor from the prompt; True once it is on the alternate
@@ -317,36 +216,25 @@ class Editor:
             return False
         self.raw = ALT_ON
         self.scr.feed(ALT_ON)
-        self.settle("NORMAL")
+        self.settle()
         return "NORMAL" in self.scr.status()
 
-    def keys(self, data: bytes, want: str | None = None) -> None:
-        before = None if want is not None else (self.scr.status(), tuple(self.scr.text()))
+    def keys(self, data: bytes) -> None:
         self.con.type_bytes(data)
-        self.settle(want, before)
+        self.settle()
 
     def save(self, data: bytes = b":w\r", answer: str = "written") -> str:
         """Type `data` (ending in `:w`) and return the message line once the
         save has answered on it with `answer` ("written" also matches "not
-        written: ..."), or the timeout has passed. The answer is the settle:
-        it can take longer than a frame to paint (the O_SYNC close), which a
-        quiet period mistook for completion (AGAST #4808's gate)."""
-        self.con.type_bytes(data)
-        t0 = time.monotonic()
-        deadline = t0 + self.timeout
-        old = self.con.conn.gettimeout()
-        self.con.conn.settimeout(SHORT)
-        try:
-            while answer not in self.scr.message() and time.monotonic() < deadline:
-                had = len(self.con.buf)
-                if not self.con._recv():
-                    break
-                if len(self.con.buf) > had:
-                    self._feed()
-            self._drain(deadline)
-        finally:
-            self.con.conn.settimeout(old)
-        self.con.phases.settle += time.monotonic() - t0
+        written: ..."), or the timeout has passed. A quiet
+        QUIET seconds is not an answer: the write and sync to the storage
+        disk can take longer than that before the message is painted, which
+        on a loaded host left the check reading the `:w` still being typed
+        (AGAST #4808's gate)."""
+        self.keys(data)
+        deadline = time.monotonic() + self.timeout
+        while answer not in self.scr.message() and time.monotonic() < deadline:
+            self.settle()
         return self.scr.message()
 
     def dirty(self) -> bool:
@@ -401,8 +289,7 @@ def write_new(con: Console, path: str, text: str, timeout: float, what: str) -> 
     ed = Editor(con, timeout)
     if not ed.start(path):
         return _ok(False, f"{what}: the editor starts on {path}", ed.raw)
-    ed.keys(b"i" + text.encode().replace(b"\n", b"\r"), "INSERT")
-    ed.keys(b"\x1b", "NORMAL")
+    ed.keys(b"i" + text.encode().replace(b"\n", b"\r") + b"\x1b")
     out = ed.quit(b":wq\r")
     return _ok(out is not None and ALT_OFF in out, f"{what}: {path} written with :wq", out)
 
@@ -435,13 +322,13 @@ def ritz_file(con: Console, timeout: float) -> int:
     path = "/var/hl.ritz"
     ed = Editor(con, timeout)
     fails = _ok(ed.start(path), f"the editor starts on a new {path}", ed.raw)
-    ed.keys(b"ipub", "INSERT")
+    ed.keys(b"ipub")
     fails += _ok("INSERT" in ed.scr.status() and ed.scr.text()[0].split() == ["1", "pub"],
                  f"{path}: `ipub` is shown in Insert", repr(ed.scr.text()[:1] + [ed.scr.status()]).encode())
     # The keyword's colour: bold magenta (syntax/highlight.ritz kind_style).
     fails += _ok(b"\x1b[0;1;38;5;5mpub" in ed.raw,
                  f"{path}: the keyword is coloured", ed.raw[-400:])
-    ed.keys(b"\x1b", "NORMAL")
+    ed.keys(b"\x1b")
     out = ed.quit(b":wq\r")
     fails += _ok(out is not None and ALT_OFF in out and b"[fault]" not in out,
                  f"{path}: written with :wq, no process fault", out if out is not None else ed.raw)
@@ -478,10 +365,7 @@ def failed_save(con: Console, fault: str, timeout: float) -> int:
     ed = Editor(con, timeout, 30, 120)
     fails += _ok(ed.start(f"--rows 30 --cols 120 {NOTES}") and "NORMAL" in ed.scr.row(28),
                  f"{fault}: the editor starts on {NOTES}, its status line on row 29 of 30", ed.raw)
-    # Harland's O_SYNC close fails with SaveError.Failed -> "not written:
-    # <errno>" (SaveError.Unpersisted, "not saved to storage", is Linux's
-    # directory fsync only; AGAST #5058).
-    msg = ed.save(b"idraft \x1b:w\r", answer="not written: ")
+    msg = ed.save(b"idraft \x1b:w\r", answer="not saved to storage")
     fails += _ok(ed.dirty(), f"{fault}: the buffer stays dirty ([+])", ed.scr.status().encode())
     fails += _ok(f'"{NOTES}" not written: ' in msg and "may already have changed" not in msg,
                  f"{fault}: the message says the file was not written", msg.encode())
@@ -501,10 +385,10 @@ def first(con: Console, timeout: float) -> int:
     ed = Editor(con, timeout)
     fails += _ok(ed.start(NOTES) and "[New]" in ed.scr.message(),
                  f"the editor starts on a new {NOTES} from the serial console", ed.raw)
-    ed.keys(b"i" + NOTES_TEXT.encode() + b"\r", "INSERT")
+    ed.keys(b"i" + NOTES_TEXT.encode() + b"\r")
     fails += _ok("INSERT" in ed.scr.status(), "`i` enters Insert", ed.scr.status().encode())
     # A bare Escape: no key follows it, the editor's timed read ends it.
-    ed.keys(b"\x1b", "NORMAL")
+    ed.keys(b"\x1b")
     fails += _ok("NORMAL" in ed.scr.status(), "a bare Escape leaves Insert (no next key)",
                  ed.scr.status().encode())
     fails += _ok(ed.dirty(), "the edited buffer is dirty", ed.scr.status().encode())
@@ -558,7 +442,7 @@ def files_picker(con: Console, timeout: float) -> int:
     fails = 0
     ed = Editor(con, timeout)
     fails += _ok(ed.start(NOTES), "`:Files` from /: the editor starts", ed.raw)
-    ed.keys(b":Files\r", "PICKER")
+    ed.keys(b":Files\r")
     title = picker_rows(ed)
     fails += _ok(bool(title) and not title[0].endswith(" 0/0"),
                  "`:Files` from / lists files (not 0/0)", repr(ed.scr.text()).encode())
@@ -567,17 +451,17 @@ def files_picker(con: Console, timeout: float) -> int:
         rows = picker_rows(ed)
         fails += _ok(want in rows[1:], f"`:Files` from / lists {want}", repr(rows).encode())
         ed.keys(b"\x7f" * len(query))
-    ed.keys(b"\x1b", "NORMAL")
+    ed.keys(b"\x1b")
     ed.quit()
     if shell(con, "cd /var", timeout) is None:
         return fails + _ok(False, "`cd /var` at the prompt", b"")
     ed = Editor(con, timeout)
     fails += _ok(ed.start("notes.txt"), "`:Files` from /var: the editor starts on notes.txt", ed.raw)
-    ed.keys(b":Files\r", "PICKER")
+    ed.keys(b":Files\r")
     rows = picker_rows(ed)
     for name in VAR_FILES:
         fails += _ok(name in rows[1:], f"`:Files` from /var lists {name}", repr(rows).encode())
-    ed.keys(b"hl.ritz\r", "NORMAL")
+    ed.keys(b"hl.ritz\r")
     # Its load message, not its first row: the kernel's klog shares the console.
     fails += _ok("hl.ritz" in ed.scr.status() and '"hl.ritz" 1L, 3B' in ed.scr.message(),
                  "Enter on hl.ritz opens it", repr([ed.scr.status(), ed.scr.message()]).encode())
@@ -593,11 +477,6 @@ def reboot(con: Console, timeout: float) -> int:
     fails += file_is(con, "/var/kill-after-write.txt", "new old\n", 8, timeout, "after a reboot")
     fails += file_is(con, "/var/hl.ritz", "pub", 3, timeout, "after a reboot")
     fails += files_picker(con, timeout)
-    # The save contract, then the old files the fault boots try to replace
-    # (the former `contract` boot, folded in here to drop a boot: its
-    # assertions are covered by this one, before the fault boots that need
-    # the files `prepare` writes).
-    fails += contract_session(con, timeout)
     return fails
 
 
@@ -656,6 +535,7 @@ def ram_only(con: Console, timeout: float) -> int:
 SESSIONS = {
     "first": first,
     "reboot": reboot,
+    "contract": contract_session,
     "fault-persist": fault_persist,
     "fault-sync": fault_sync,
     "after-faults": after_faults,
@@ -677,7 +557,6 @@ def main(argv: list[str]) -> int:
     srv.listen(1)
     srv.settimeout(30)
     qemu += ["-chardev", f"socket,id=con,path={sock_path}", "-serial", "chardev:con"]
-    phases = Phases()                        # launch timestamp: before QEMU starts
     try:
         proc = subprocess.Popen(qemu, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     except OSError as e:
@@ -691,15 +570,12 @@ def main(argv: list[str]) -> int:
             print("FAIL: QEMU never connected its serial port")
             return 1
         with open(log_path, "wb") as log:
-            con = TimedConsole(conn, log, phases)
+            con = Console(conn, log)
             if con.expect(PROMPT, timeout) is None:
                 print(f"FAIL: [{argv[0]}] no rzsh prompt within {timeout:.0f}s")
                 return 1
-            phases.prompt = time.monotonic()
             if session(con, timeout):
                 rc = 1
-            phases.session_done = time.monotonic()
-            _phase_line(argv[0], phases)
             con.type_line("exit")
             tail = con.drain(timeout)
             try:

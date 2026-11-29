@@ -269,7 +269,7 @@ def _extract_fn_tokens(all_tokens: list, fn_def) -> list:
 #
 # Sig files used to sit next to their sources as `<src>.ritz.sig`, shared by
 # ritz0, ritz1 and ritz1_selfhosted.  The three write different schemas, so
-# every compiler boundary in a gate (make ritz1, matrix-full, regression
+# every compiler boundary in a gate (make ritz1_bootstrap, matrix-full, regression
 # stages) threw away the others' entries, and the files littered the source
 # tree (418 under projects/ritz), racing between worktrees and xdist workers.
 #
@@ -280,7 +280,7 @@ def _extract_fn_tokens(all_tokens: list, fn_def) -> list:
 # * cache root: $RITZ_CACHE_DIR, else $XDG_CACHE_HOME/ritz, else
 #   $HOME/.cache/ritz, else /tmp/ritz-cache.
 # * compiler:   "ritz0" here; ritz1 uses the basename of its own binary
-#   ("ritz1", "ritz1_selfhosted"), so the two ritz1 builds stop evicting
+#   ("ritz1_bootstrap", "ritz1_selfhosted"), so the two ritz1 builds stop evicting
 #   each other too.  ritz1/src/fn_cache.ritz implements the same mapping.
 # * realpath:   the source's canonical absolute path, so two worktrees (or
 #   two checkouts) never share an entry.
@@ -307,7 +307,7 @@ def sig_cache_root() -> Path:
 def sig_path_for(source_path, compiler: str = 'ritz0') -> Path:
     """Sig file for `source_path` in `compiler`'s namespace.
 
-    Tests use this with compiler="ritz1" (or a ritz1 binary's basename) to
+    Tests use this with compiler="ritz1_bootstrap" (or a ritz1 binary's basename) to
     find the file ritz1 writes; ritz0 itself only ever uses its own.
     """
     real = os.path.realpath(str(source_path))

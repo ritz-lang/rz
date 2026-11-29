@@ -97,7 +97,7 @@ def _fake(monkeypatch, tmp_path):
 
 def _excuse(kf: Path, test: str, agast=4657):
     (kf / f"{agast}.toml").write_text(
-        f'[[entry]]\ngate = "refusal"\ncompiler = "ritz1"\nunit = "{test}"\n'
+        f'[[entry]]\ngate = "refusal"\ncompiler = "ritz1_bootstrap"\nunit = "{test}"\n'
         f'reason = "ritz1 accepts it"\nagast = {agast}\n')
 
 

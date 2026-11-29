@@ -3,7 +3,7 @@
 projects/ritz/ritz.toml once declared `ritz1` with `path = "ritz1/compile.sh"`.
 build.py skips any non-`.ritz` path, so the entry built nothing and nothing
 ran it; it only pinned compile.sh in place. ritz1 is built by
-`make -C projects/ritz ritz1`. A `[[bin]]` whose path is gone would go
+`make -C projects/ritz ritz1_bootstrap`. A `[[bin]]` whose path is gone would go
 unnoticed the same way, so this fails on it instead.
 """
 
@@ -60,7 +60,7 @@ def test_every_bin_path_is_a_tracked_file():
 
 
 def test_ritz_manifest_declares_no_ritz1_bin():
-    # ritz1 is Makefile-built (`make -C projects/ritz ritz1`); build.py never
+    # ritz1 is Makefile-built (`make -C projects/ritz ritz1_bootstrap`); build.py never
     # built the manifest entry, so it must not come back pointing at a script.
     config = tomllib.loads((WORKSPACE / "projects/ritz/ritz.toml").read_text())
-    assert "ritz1" not in [b["name"] for b in config.get("bin", [])]
+    assert "ritz1_bootstrap" not in [b["name"] for b in config.get("bin", [])]

@@ -274,4 +274,4 @@ def test_ritz0_is_the_oracle(tmp_path, name):
 @pytest.mark.parametrize("name", sorted(PROGRAMS))
 def test_ritz1_struct_lit_in_array(ritz1_bin, tmp_path, name):
     """ritz1 rejected or mis-stored literals nested in literals (#1608)."""
-    assert _run("ritz1", tmp_path, name, PRELUDE + PROGRAMS[name]) == EXPECTED
+    assert _run("ritz1_bootstrap", tmp_path, name, PRELUDE + PROGRAMS[name]) == EXPECTED

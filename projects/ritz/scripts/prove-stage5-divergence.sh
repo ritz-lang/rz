@@ -81,7 +81,7 @@ LOG="$T/synthetic-run.log"
 REAL_KF="$(cd "$ROOT_DIR/../.." && pwd)/known-failures"
 [[ -d "$REAL_KF" ]] || setup_error "$REAL_KF not found"
 cp -r "$REAL_KF" "$TMP_KF" &&
-    printf '\n[[entry]]\ngate = "regression"\ncompiler = "ritz1"\nunit = "%s"\nreason = "prove-stage5-divergence.sh synthetic entry"\nagast = 3200\n' \
+    printf '\n[[entry]]\ngate = "regression"\ncompiler = "ritz1_bootstrap"\nunit = "%s"\nreason = "prove-stage5-divergence.sh synthetic entry"\nagast = 3200\n' \
         "$VICTIM" >> "$TMP_KF/3200.toml" ||
     setup_error "could not write $TMP_KF"
 RITZ_KNOWN_FAILURES="$TMP_KF" python3 "$ROOT_DIR/tools/known_failures.py" check ||
@@ -125,7 +125,7 @@ check "Stage 4 reports the victim as a known failure" \
 check "Stage 4 itself records zero failures"      "grep -q 'Stage 4: .* 0 failed' '$LOG'"
 check "Stage 5 is the stage that failed"          "grep -q 'Stage 5: FAILED' '$LOG'"
 check "Stage 5 names the divergent example"       \
-      "grep -q '$VICTIM: accepted by ritz1, REJECTED by ritz1_selfhosted' '$LOG'"
+      "grep -q '$VICTIM: accepted by ritz1_bootstrap, REJECTED by ritz1_selfhosted' '$LOG'"
 check "Stage 5 says the allowlist cannot help"    "grep -q 'NOT allowlistable' '$LOG'"
 
 echo ""

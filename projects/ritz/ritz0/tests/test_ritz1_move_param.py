@@ -10,7 +10,7 @@ move-only type already takes ownership, so `:=` is an ownership marker only.
 ritz1's grammar had no `:=` parameter alternative. `fn take(r:= R)` matched
 no `param`, so the whole item failed with `cannot parse item starting at
 'fn take'`. That is the first stop for angelo's types, cache, discovery, font
-and loader/ttf modules under `--compiler ritz1`.
+and loader/ttf modules under `--compiler ritz1_bootstrap`.
 
 ritz1 lexes `:=` as one COLON_EQ token too (AGAST #3911: before, it lexed
 COLON ASSIGN and accepted the spaced `r: = T`), and the new alternative builds the same Param as `name: T`. So everything §13 does for a
@@ -39,7 +39,7 @@ RITZ1_BUILD = RITZ_ROOT / "ritz1" / "build"
 # Build product, not a tracked file — see test_ritz1_ptr_arith_chain.py.
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 
-COMPILERS = ["ritz0", "ritz1", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
 
 POINT = """\
 struct Point

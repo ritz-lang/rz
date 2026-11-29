@@ -25,7 +25,7 @@ from ritz0_inproc import run_ritz0
 from conftest import plain_globals
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
-RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
+RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
 # Build product, not a tracked file — see test_ritz1_ptr_arith_chain.py.
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 
@@ -209,7 +209,7 @@ def _run(compiler: str, tmp_path: Path, name: str, program: str) -> int:
     )
     exe = tmp_path / f"{name}_{compiler}"
     link_cmd = ["clang", str(ll), "-o", str(exe), "-nostdlib"]
-    if compiler == "ritz1":
+    if compiler == "ritz1_bootstrap":
         link_cmd.insert(1, str(RITZ_START))
     link = fast_link.clang(link_cmd, cwd=tmp_path, capture_output=True, text=True)
     assert link.returncode == 0, (
@@ -232,21 +232,21 @@ def test_ritz0_is_the_oracle(tmp_path, name):
 @pytest.mark.parametrize("name", sorted(BROKEN_FORMS))
 def test_ritz1_global_array_index(ritz1_bin, tmp_path, name):
     """AGAST #1504. Before the fix: pointer-path GEP off g[0], segfault (-11)."""
-    assert _run("ritz1", tmp_path, name, BROKEN_FORMS[name]) == EXPECTED
+    assert _run("ritz1_bootstrap", tmp_path, name, BROKEN_FORMS[name]) == EXPECTED
 
 
 @pytest.mark.integration
 @pytest.mark.parametrize("name", sorted(WORKING_FORMS))
 def test_ritz1_already_working_forms(ritz1_bin, tmp_path, name):
     """A global pointer still indexes through the pointer (AGAST #1332)."""
-    assert _run("ritz1", tmp_path, name, WORKING_FORMS[name]) == EXPECTED
+    assert _run("ritz1_bootstrap", tmp_path, name, WORKING_FORMS[name]) == EXPECTED
 
 
 @pytest.mark.integration
 def test_ritz1_repro_ir_indexes_the_array_directly(ritz1_bin, tmp_path):
     """The emitted IR GEPs `[4 x i64], ptr @g, i64 0, ...` and never loads @g
     as a pointer base (the old `load i64, ptr @g` + `inttoptr`)."""
-    comp, ll = _compile("ritz1", tmp_path, "repro_ir", REPRO_I64)
+    comp, ll = _compile("ritz1_bootstrap", tmp_path, "repro_ir", REPRO_I64)
     assert comp.returncode == 0, comp.stderr[-2000:]
     ir = plain_globals(ll.read_text())
     main_body = ir[ir.index("define i32 @main") :]

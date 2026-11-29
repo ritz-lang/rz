@@ -162,4 +162,4 @@ def test_ritz0_is_the_oracle(tmp_path, name):
 @pytest.mark.parametrize("name", sorted(PROGRAMS))
 def test_ritz1_inferred_cstr_deref(ritz1_bin, tmp_path, name):
     """ritz1 must agree with ritz0 for an inferred `let s = c"..."`."""
-    assert _run("ritz1", tmp_path, name, PROGRAMS[name]) == EXPECTED
+    assert _run("ritz1_bootstrap", tmp_path, name, PROGRAMS[name]) == EXPECTED
