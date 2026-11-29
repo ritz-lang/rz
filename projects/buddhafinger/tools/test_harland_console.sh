@@ -17,9 +17,10 @@
 #   first          edit, bare Escape, :w, :q, the shell's terminal state,
 #                  reopen, an empty save, kills before and after the write
 #   reboot         every file persisted; `:Files` lists the working
-#                  directory's files from / and from /var (AGAST #4947)
-#   contract       `bf-save-contract run plain`: every contract case PASSes,
-#                  exit 0; `prepare persist` / `prepare sync`: the old files
+#                  directory's files from / and from /var (AGAST #4947);
+#                  the save contract `run plain` and the old files `prepare
+#                  persist` / `prepare sync` write for the fault boots
+#                  (the former `contract` boot, folded in: AGAST #5058)
 #   fault-persist  \harland\fault-persist: the persistent update fails; `:w`
 #                  says "not written", the buffer stays dirty and the old
 #                  file is what the running system reads; `bf-save-contract
@@ -196,7 +197,6 @@ boot() {
 
 boot first "" yes
 boot reboot "" yes
-boot contract "" yes
 boot fault-persist fault-persist yes
 boot fault-sync fault-sync yes
 boot after-faults "" yes
