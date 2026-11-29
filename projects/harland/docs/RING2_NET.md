@@ -192,6 +192,19 @@ The implementation is PR 8 in `RING1_DRIVER.md` (#4875).
 
 The host tests (`system/test/test_netsvc.ritz`, on `nic.loopback`, which counts masks and arms and can land a frame during an arm) cover the budget's flush point, the stop at the last flush point, the masked drain, the re-arm race and the TX arming. The kernel's done line carries `parks=` (the window's wait parks, each a wake-up), and `net_latency.sh` has a burst mode (`BURST=64`) that reports echoes per second and wake-ups and syscalls per echo ("Rollout").
 
+### Polling on a dedicated core (#4877)
+
+netd runs on its own AP, and polls there. `SMP_USER.md` section 5 has the placement. This section covers what netd does on that CPU.
+
+- **Placement.** The kernel spawns netd held (`process_spawn_program_held`: made, not started), grants it the NIC and writes `DriverBoot`. Then it aims the NIC's MSI-X entries 0-2 at the home CPU (`nic_msix_aim`) and starts netd there (`process_start_on`). The home is `place_pinned(-1)`: the last started AP, which nothing else is homed on. A pinned spawn that started at once would run netd on its AP before its link page existed. With the entries aimed at netd's CPU, the NIC's interrupt latches netd's IRQ object on the CPU netd runs on, with no cross-CPU kick. A restart goes to the same CPU. At -smp 1 the home is the BSP and nothing changes.
+- **The record says how long to poll.** `DriverBoot.cpu` is the home, and `DriverBoot.poll_us` is `netd_poll_us(cpu, spin)` (`driver_abi/src/boot.ritz`). That is 0 on the BSP (park after every pass, as before), `NETD_POLL_US` (75 µs) on an AP, and `NETD_POLL_SPIN` (never park) under the `\harland\netd-spin` boot option (GRUB: `netd-spin`). A spinning vCPU costs its host a whole core for every test VM, and costs battery on a laptop, so spinning is never the default. netd logs where it runs and how: `[netd] polling on cpu 3: parks after 75 us idle`.
+- **The poll loop** (`system/src/netd.ritz poll`, policy in `system/src/netpoll.ritz`). `NetSvc.poll` is `service`'s pass with the interrupt left masked. It masks only if a park armed it since, so a pass that finds nothing writes no register: `tx_kick` rings only for what was submitted. It answers whether the pass found work: a frame received, sent or queued, an app request taken or an event posted. After each pass the `Poller` picks one of three steps:
+  - **Spin**: poll again after a `pause`. The pass's app notifies go out as `ShmNotify` (`SYS_LOCAL`: no switch on netd's CPU). An ICMP echo costs no syscall at all.
+  - **Check**: one `DrvNotifyWait` with deadline 0, every `POLL_CHECK_US` (100 ms), even while every pass finds work. Polling never sees what only a wait delivers: an `ATTACH` on the inbox, an exchange's `PEER_CLOSE`, the config interrupt of a link change.
+  - **Park**: no work for a whole idle window. netd runs a full `service` pass, which re-arms the interrupt and checks RX once more, then makes the usual `DrvNotifyWait` with the protocol-timer deadline. The wake-up starts a fresh window.
+- **What the BSP still does for netd.** Only forwarded syscalls: bring-up (`ShmMap`, `DrvMmioMap`, `DrvDmaAlloc`), `NetPublish` on a lease or link change, `CapRevoke` of a closed exchange, and its log lines. None is on the echo path. The kernel's own waits for netd (its first park, the ready publish) yield, and since #4877 `sched_yield` drains the mailbox, so a FORWARD that arrives meanwhile is served. A move off a CPU with no idle context makes one (`sched_move`), so the BSP can return a forwarded netd home before its own `sched_start`. Before that, netd's first forwarded call left it on the BSP for good.
+- **The proof** is `tools/test_msix_boot.sh`'s vtd and e1000e boots (-smp 4). netd is on cpu 3 with the MSI-X aimed there. In the busy-BSP window (`\harland\netd-busy`, `net/ring1.ritz net_busy_bsp_window`) the BSP spins with interrupts off for 3 s while `tools/net_latency_wire.py` pings netd, and all 10 timed echoes must come back. Only an echo path that never needs the BSP can answer them. `net_latency.sh` reports the same window as its `netd-busy` row, and takes `SMP=1` (the merged netd, on the BSP) and `SPIN=1`.
+
 ## What the kernel does today
 
 `net_poll` in `kernel/src/net/stack.ritz` reads one device buffer and demuxes on ethertype. `ETHERTYPE_ARP` goes to `arp_handle_packet`. `ETHERTYPE_IPV4` goes to `handle_ipv4_packet`. Anything else is dropped. IPv4 demuxes ICMP, UDP, and TCP. The TCP arm is a comment and `return 0`. UDP accepts only DHCP, server port 67 to client port 68, and drops the rest. `icmp_ping` sends one echo request and returns -1 when the next hop is not in the ARP cache. `dhcp_on_ack` calls `ip_set_config` and, when a DNS option is present, `ip_set_dns`.
@@ -807,6 +820,33 @@ Round 3's in-kernel and netd-udp rows and round 5's ring rows were taken while t
 - **In lossless burst rounds, syscalls per echo halve.** The base's one lossless round made 1.38 per echo, and the drain loop's two made 0.64 and 0.72. Wake-ups per echo are about the same in both builds, 0.60–0.64 in lossless rounds. The wire's 64 back-to-back frames do not arrive faster than netd handles them on this host, so a wake-up rarely finds more than one or two waiting. The drain is what keeps that from costing a wake-up per frame when they do.
 - **Latency and throughput are inside the noise.** At this load the floor's p99 is 13–24 ms and every guest owner has slow round trips in both builds. netd's single-echo medians are 1.6–3.1 ms on the base and 1.8–2.6 ms with the drain loop, five times the D9 entry's quiet medians. The burst rounds lose echoes in four of five base rounds and three of five drain rounds, the in-kernel stack's single-echo rounds slow as much, and the echoes/s spread (236–2994) is the host's. A quiet-host rerun is what would show the time saved. These rounds show only that it is not worse.
 - **What is left.** Interrupt moderation on the e1000e (`ITR`) is not set. The drain loop takes what one interrupt delivers, but each cause still raises its own. Polling on a dedicated core (#4877) is next.
+
+### 2026-11-29: netd on a dedicated core (AGAST #4877)
+
+**Setup.** `net_latency.sh` with `NIC=virtio`, on skronk (48 CPUs, an EC2 host running KVM, load average 8–15 from other rooms), 2026-11-29T03:05Z to 03:37Z. Three builds of the same tree, alternating each round, three rounds of each. `SMP=4` is netd pinned to cpu 3, polling for 75 µs before it parks (the default). `SMP=4 SPIN=1` adds `\harland\netd-spin`, so netd never parks. `SMP=1` is the merged netd on the BSP, which parks after every pass: #4876's loop, the baseline. 20 warm-up and 200 timed echoes, 10 ms apart. `netd-busy` is the window after the handoff in which the BSP spins with interrupts off (`SMP>1` only). Every echo came back in every row of every round. Medians and p99s in µs, three rounds. Counts per round trip, the same in all three rounds to two places unless shown.
+
+| build | owner | median | p99 | switches/rt | cr3/rt | syscalls/rt | parks/rt |
+|---|---|---|---|---|---|---|---|
+| all | wire-floor | 208 / 235 / 92 (SMP=4) | 2568 / 2631 / 2655 | – | – | – | – |
+| all | in-kernel | 217–453 | 672–10169 | 0.00 | 0.00 | 0.00 | 0.00 |
+| SMP=1 | kernel-ring | 584 / 621 / 378 | 1170 / 1172 / 894 | 5.08–5.18 | 4.01 | 3.33–3.35 | 3.08–3.17 |
+| SMP=4 | kernel-ring | 529 / 948 / 687 | 6071 / 5805 / 7281 | 4.68–4.79 | 0.00 | 3.32 | 2.67–2.79 |
+| SMP=1 | netd | 387 / 402 / 392 | 730 / 668 / 655 | 1.33–1.35 | 0.01 | 1.32–1.34 | 1.32–1.34 |
+| SMP=4 | netd | 633 / 693 / 457 | 1083 / 1064 / 868 | 1.32 | 0.00 | 1.31 | 1.31 |
+| SMP=4 spin | netd | 465 / 575 / 314 | 839 / 900 / 687 | **0.00** | 0.00 | 0.45 | 0.00 |
+| SMP=4 | netd-busy | 493 / 534 / 316 | 1018 / 884 / 749 | 1.00 | 0.00 | 1.00 | 1.00 |
+| SMP=4 spin | netd-busy | 276 / 429 / 265 | 596 / 819 / 553 | **0.00** | 0.00 | 0.14 | 0.00 |
+| SMP=1 | netd-udp | 753 / 818 / 550 | 1257 / 1226 / 1161 | 4.36 | 4.07 | 4.35–4.36 | 4.35–4.36 |
+| SMP=4 | netd-udp | 944 / 1220 / 664 | 1675 / 1840 / 1511 | 3.53–4.14 | 0.01 | 6.35 | 3.53–4.14 |
+| SMP=4 spin | netd-udp | 718 / 816 / 799 | 1241 / 1381 / 1344 | 2.03 | 0.01 | 4.49 | 2.02–2.03 |
+
+**Reading.**
+
+- **Spinning, an echo costs no switch and no syscall.** netd-spin makes 0.00 switches and 0.00 parks per round trip. Its 0.45 syscalls per echo are the poll's checks: one zero-deadline wait every 100 ms, about 100 in the 10 s window over 220 echoes (0.14 in the 3 s busy window). Its medians (314–575 µs) are at or below the merged netd's (387–402), and with the BSP busy (265–429) they are the lowest of any netd row.
+- **The echo path does not need the BSP.** With the BSP spinning with interrupts off, every echo is answered in every build that has an AP. The boot test (`test_msix_boot.sh`) fails if one is lost. With the MSI-X left on the BSP, or with netd stranded on the BSP after its first forwarded syscall (the `sched_move` gap #4877 fixed), none is.
+- **The adaptive default is not faster at 10 ms between echoes.** Each echo finds netd parked: the 75 µs window ended long before. So the default pays a wake-up of its own halted vCPU, at the same 1.31 parks per echo as the merged netd and a higher median (457–693 µs against 387–402). On this host waking a halted vCPU costs more than the BSP switching to netd. Polling pays off when frames come closer together than the window, as in a burst or a busy link. Spinning removes the wake-up entirely, at the price of a host core. That is why it stays opt-in.
+- **The BSP loses its page-table switches.** kernel-ring and netd-udp go from 4.01–4.07 CR3 loads per round trip to 0.00–0.01: netd's address space is never loaded on the BSP, and pid 1 and udp-echo no longer alternate with it there.
+- **netd-udp makes two more syscalls per echo when polling** (6.35 against 4.35). A poll pass posts the app's DATA/SPACE notify at once as a `ShmNotify`, rather than in the park's `DrvNotifyWait`: the app must not wait out the idle window. Those syscalls are `SYS_LOCAL` on netd's CPU. Switches fall anyway (2.03 per echo spinning, against 4.36), because netd's own switch pair is gone.
 
 ## Open questions
 

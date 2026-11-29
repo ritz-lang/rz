@@ -1,0 +1,119 @@
+# Host tests of netd's poll policy on a dedicated AP (AGAST #4877; harland
+# docs/RING2_NET.md "Polling on a dedicated core")
+#
+# src/netpoll.ritz decides, after each service pass, whether netd polls
+# again (Spin), makes its one zero-deadline wait for the inbox and its
+# exchanges' closes while it keeps polling (Check), or re-arms the NIC's
+# interrupt and parks (Park). The clock is TSC ticks the test hands it.
+
+import driver_abi.boot { NETD_POLL_SPIN }
+import system.netpoll { Poller, PollStep, POLL_FOREVER, POLL_CHECK_US, poll_ticks }
+
+const HZ: u64 = 2000000000           # a 2 GHz TSC: 2000 ticks a microsecond
+
+fn step_is(s: PollStep, want: PollStep) -> bool
+    s == want
+
+# netd on the BSP is handed poll_us 0: every pass parks, as before #4877.
+[[test]]
+fn test_no_poll_window_parks_after_every_pass() -> i32
+    var p: Poller = Poller.new(poll_ticks(0, HZ), poll_ticks(POLL_CHECK_US, HZ))
+    if p.polls()
+        return 1
+    p.woke(100)
+    if not step_is(p.after(101, true), PollStep.Park)
+        return 2
+    if not step_is(p.after(102, false), PollStep.Park)
+        return 3
+    return 0
+
+# A pass that found work keeps netd polling; idle for the whole window
+# parks it, and not a tick before.
+[[test]]
+fn test_idle_window_then_park() -> i32
+    let idle: u64 = poll_ticks(75, HZ)
+    if idle != 150000
+        return 1
+    var p: Poller = Poller.new(idle, poll_ticks(POLL_CHECK_US, HZ))
+    if not p.polls()
+        return 2
+    p.woke(1000)
+    if not step_is(p.after(1000 + idle - 1, false), PollStep.Spin)
+        return 3
+    if not step_is(p.after(1000 + idle, false), PollStep.Park)
+        return 4
+    return 0
+
+# Work restarts the idle window from the pass that found it.
+[[test]]
+fn test_work_restarts_the_idle_window() -> i32
+    let idle: u64 = poll_ticks(75, HZ)
+    var p: Poller = Poller.new(idle, poll_ticks(POLL_CHECK_US, HZ))
+    p.woke(0)
+    if not step_is(p.after(idle - 10, true), PollStep.Spin)
+        return 1
+    if not step_is(p.after(idle + 10, false), PollStep.Spin)
+        return 2
+    if not step_is(p.after(2 * idle - 10, false), PollStep.Park)
+        return 3
+    return 0
+
+# A wake-up starts a fresh window: the time parked is not idle polling.
+[[test]]
+fn test_a_wake_starts_a_fresh_window() -> i32
+    let idle: u64 = poll_ticks(75, HZ)
+    var p: Poller = Poller.new(idle, poll_ticks(POLL_CHECK_US, HZ))
+    p.woke(0)
+    if not step_is(p.after(idle, false), PollStep.Park)
+        return 1
+    p.woke(10 * idle)
+    if not step_is(p.after(10 * idle + 1, false), PollStep.Spin)
+        return 2
+    return 0
+
+# The netd-spin option: never parks, however long it idles, but checks its
+# wait once every POLL_CHECK_US so an ATTACH, a close or a link change
+# still reaches it.
+[[test]]
+fn test_spin_never_parks_but_checks() -> i32
+    let check: u64 = poll_ticks(POLL_CHECK_US, HZ)
+    var p: Poller = Poller.new(poll_ticks(NETD_POLL_SPIN, HZ), check)
+    if poll_ticks(NETD_POLL_SPIN, HZ) != POLL_FOREVER or not p.polls()
+        return 1
+    p.woke(0)
+    if not step_is(p.after(check - 1, false), PollStep.Spin)
+        return 2
+    if not step_is(p.after(check, false), PollStep.Check)
+        return 3
+    # The check restarts its interval.
+    if not step_is(p.after(check + 1, false), PollStep.Spin)
+        return 4
+    if not step_is(p.after(2 * check, false), PollStep.Check)
+        return 5
+    # Hours of idle: still no park.
+    if not step_is(p.after(3600 * HZ, false), PollStep.Check)
+        return 6
+    return 0
+
+# A flood that keeps every pass busy still checks the wait on time: work
+# restarts the idle window, not the check interval.
+[[test]]
+fn test_a_busy_poll_still_checks() -> i32
+    let check: u64 = poll_ticks(POLL_CHECK_US, HZ)
+    var p: Poller = Poller.new(poll_ticks(75, HZ), check)
+    p.woke(0)
+    if not step_is(p.after(check, true), PollStep.Check)
+        return 1
+    return 0
+
+# The window in ticks: at least one for any non-zero window, so a slow TSC
+# never turns polling off.
+[[test]]
+fn test_poll_ticks_rounds_up() -> i32
+    if poll_ticks(1, 1000) != 1
+        return 1
+    if poll_ticks(0, 1000) != 0
+        return 2
+    if poll_ticks(1000, 1000000) != 1000
+        return 3
+    return 0

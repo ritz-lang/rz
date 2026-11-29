@@ -46,6 +46,13 @@
 #      inbox, with the deadline at the nearest protocol timer (the kernel
 #      caps it at DEVICE_WAIT_MS). A pass that stopped at its last flush
 #      point leaves the deadline 0 and yields after the wait.
+#      On its own AP (AGAST #4877, RING2_NET.md "Polling on a dedicated
+#      core": DriverBoot.poll_us is not 0) netd polls before it parks:
+#      passes back to back with the interrupt masked (NetSvc.poll), no
+#      syscall while they find echoes to answer, a ShmNotify for each app
+#      a pass posted to, a zero-deadline wait every POLL_CHECK_US, and
+#      the park above once a whole idle window found nothing
+#      (system/src/netpoll.ritz).
 #
 # DrvNotifyWait (DrvIrqWait with the notifies posted first, one syscall) is
 # netd's one place to park (#4746's lint). An ATTACH record
@@ -61,7 +68,7 @@
 import ritzlib.strview { StrView }
 import ritzlib.errno { Errno, errno_from_raw }
 import ritzlib.sys { syscall0, syscall1, syscall2, syscall3, syscall4 }
-import driver_abi.boot { DriverBoot, DriverWindow, ServiceBoot, DRV_RING_BASE, SERVICE_BOOT_MAGIC, SERVICE_BOOT_TSC_MIN_HZ, driver_boot_at, service_boot_at }
+import driver_abi.boot { NETD_POLL_SPIN, DriverBoot, DriverWindow, ServiceBoot, DRV_RING_BASE, SERVICE_BOOT_MAGIC, SERVICE_BOOT_TSC_MIN_HZ, driver_boot_at, service_boot_at }
 import driver_abi.dma { DmaAlloc }
 import driver_abi.link { NetInfo, link_publish }
 import driver_abi.wait { WaitRequest, WaitSource, WaitEvent, EVENT_DATA, EVENT_SPACE, EVENT_PEER_CLOSE, EVENT_DRIVER_GONE, EVENT_ATTACH, WAIT_OUT_CAP, WAIT_NOTIFY_CAP, DEVICE_WAIT_MS }
@@ -70,6 +77,7 @@ import nic.virtio { VirtioNic, VirtioRegs, VirtioDma, VirtioMsix, VirtioUp, Boot
 import nic.e1000e { E1000eNic, MmioRegs, Regs, E1000eDma, UpError, E1000E_RING_USABLE, ring_bytes, pool_bytes, E1000ePart, e1000e_msix, up_error_name }
 import system.nicboot { NicChoice, BootRefused, nic_choice }
 import system.netsvc { NetSvc, AppNotify }
+import system.netpoll { Poller, PollStep, POLL_CHECK_US, poll_ticks }
 import system.seat { FrameSeat, SeatPass, SeatDrain, seat_pump, seat_hand_over }
 
 # ============================================================================
@@ -165,8 +173,14 @@ fn rdtsc() -> u64
         movl %edx, (%r8)
     ((high as u64) << 32) | (low as u64)
 
-# Milliseconds on the TSC: any epoch, monotonic on this CPU (processes run
-# on the BSP only).
+# One spin of a poll loop: `pause`, so the core's sibling thread (and a
+# hypervisor's pause-loop exiting) sees a spin, not work.
+fn cpu_relax()
+    asm x86_64:
+        pause
+
+# Milliseconds on the TSC: any epoch, monotonic on netd's CPU (it never
+# leaves its home but for a forwarded syscall, SMP_USER.md section 2).
 fn now_ms() -> u64
     rdtsc() / g_tsc_per_ms
 
@@ -590,44 +604,115 @@ fn app_notes<N: Nic>(svc: @&NetSvc<N>) -> [WaitEvent]
             shm_notify(next.handle, next.bits)
     notes[0..n]
 
-fn serve<N: Nic + FirstDma>(svc: @&NetSvc<N>) -> i32
+# What one pass leaves for the syscalls: the first DMA's log line, a
+# CapRevoke for each exchange it closed, and NetPublish when the address
+# record changed. None of them is on the echo path.
+fn after_pass<N: Nic + FirstDma>(svc: @&NetSvc<N>)
+    log_first_dma(svc)
     while true
-        let now = now_ms()
-        svc.service(now)
-        log_first_dma(svc)
-        while true
-            match svc.take_revoke()
-                Some(h) => cap_revoke(h)
-                None => break
-        if svc.take_publish_due()
-            match net_publish(g_addr)
-                Ok(_) => log_address(svc)
-                Err(_) => svc.publish_failed()
-        match link_changed(svc)
-            Some(info) =>
-                # Link up sends DHCP's discover: its doorbell now, not after
-                # the wait.
-                svc.set_link(info, now_ms())
-                svc.nic.tx_kick()
-            None => pass
-        let sources: [WaitSource] = @g_sources
-        let apps = svc.app_sources(sources)
-        match wait_once(apps, svc.deadline(now), app_notes(svc))
-            Ok(events) =>
-                svc.app_wake(events)
-                for i in 0..events.len
-                    if (events[i].bits & EVENT_ATTACH) != 0
-                        attach(svc, events[i].handle)
-                # A flood stopped the pass at its last flush point: the
-                # wait only checked (deadline 0); let others run first.
-                if svc.yield_due()
+        match svc.take_revoke()
+            Some(h) => cap_revoke(h)
+            None => break
+    if svc.take_publish_due()
+        match net_publish(g_addr)
+            Ok(_) => log_address(svc)
+            Err(_) => svc.publish_failed()
+
+# A config interrupt may have changed the link: publish it, and on link up
+# send DHCP's discover now, not after the wait.
+fn follow_link<N: Nic + FirstDma>(svc: @&NetSvc<N>)
+    match link_changed(svc)
+        Some(info) =>
+            svc.set_link(info, now_ms())
+            svc.nic.tx_kick()
+        None => pass
+
+# One DrvNotifyWait over the live exchanges, at most `deadline` ms, posting
+# the notifies the passes owe; then the closes and ATTACH records it
+# brought. The wait's errno when it failed (Again excepted: netd yields).
+fn wait_and_take<N: Nic + FirstDma>(svc: @&NetSvc<N>, deadline: u64) -> Result<(), Errno>
+    let sources: [WaitSource] = @g_sources
+    let apps = svc.app_sources(sources)
+    match wait_once(apps, deadline, app_notes(svc))
+        Ok(events) =>
+            svc.app_wake(events)
+            for i in 0..events.len
+                if (events[i].bits & EVENT_ATTACH) != 0
+                    attach(svc, events[i].handle)
+            # A flood stopped the pass at its last flush point: the wait
+            # only checked (deadline 0); let others run first.
+            if svc.yield_due()
+                yield_cpu()
+            Ok(())
+        Err(e) =>
+            match e
+                Errno.Again =>
                     yield_cpu()
-            Err(e) =>
-                match e
-                    Errno.Again => yield_cpu()
-                    _ =>
-                        print("[netd] DrvNotifyWait failed: exiting\n")
-                        return 1
+                    Ok(())
+                _ => Err(e)
+
+# One full pass, the interrupt re-armed at its end, then the wait until a
+# frame, a request or a timer: netd's whole loop on the BSP, and its park
+# on an AP once a poll found nothing for a whole idle window.
+fn park<N: Nic + FirstDma>(svc: @&NetSvc<N>) -> Result<(), Errno>
+    let now = now_ms()
+    svc.service(now)
+    after_pass(svc)
+    follow_link(svc)
+    wait_and_take(svc, svc.deadline(now))
+
+# Poll passes back to back, the interrupt masked, until the poll policy
+# (system/src/netpoll.ritz) says park: no syscall while a pass finds an
+# echo to answer, one ShmNotify (SYS_LOCAL, no switch here) for each app a
+# pass posted to, and one zero-deadline wait every POLL_CHECK_US for what
+# only a wait delivers (an ATTACH, a close, a link change). Ok when a park
+# is due; a check's failed wait is its errno.
+fn poll<N: Nic + FirstDma>(svc: @&NetSvc<N>, poller: @&Poller) -> Result<(), Errno>
+    while true
+        let worked: bool = svc.poll(now_ms())
+        after_pass(svc)
+        match poller.after(rdtsc(), worked)
+            PollStep.Spin =>
+                while true
+                    match svc.take_notify()
+                        Some(n) => shm_notify(n.handle, n.bits)
+                        None => break
+                cpu_relax()
+            PollStep.Check =>
+                follow_link(svc)
+                wait_and_take(svc, 0)?
+            PollStep.Park => return Ok(())
+
+# "[netd] polling on cpu K: parks after P us idle", "... spins (netd-spin)",
+# or "[netd] on the BSP: parks after every pass": where the kernel pinned
+# netd and how it waits (AGAST #4877).
+fn log_placement()
+    let cpu: u32 = g_boot.cpu
+    let us: u32 = g_boot.poll_us
+    if us == 0
+        print("[netd] on cpu {cpu}: parks after every pass\n")
+    else if us == NETD_POLL_SPIN
+        print("[netd] polling on cpu {cpu}: never parks (netd-spin)\n")
+    else
+        print("[netd] polling on cpu {cpu}: parks after {us} us idle\n")
+
+# One round of the loop: the poll passes when netd polls (it is on an AP),
+# then the park.
+fn run_once<N: Nic + FirstDma>(svc: @&NetSvc<N>, poller: @&Poller) -> Result<(), Errno>
+    if poller.polls()
+        poll(svc, poller)?
+    park(svc)
+
+fn serve<N: Nic + FirstDma>(svc: @&NetSvc<N>) -> i32
+    let hz: u64 = g_service.tsc_hz
+    var poller: Poller = Poller.new(poll_ticks(g_boot.poll_us, hz), poll_ticks(POLL_CHECK_US, hz))
+    log_placement()
+    while true
+        match run_once(svc, @&poller)
+            Ok(_) => poller.woke(rdtsc())
+            Err(_) =>
+                print("[netd] DrvNotifyWait failed: exiting\n")
+                return 1
 
 # Steps 4-6 on the NIC brought up in `svc`: the kernel seat's driver until
 # the handoff, then the service.
