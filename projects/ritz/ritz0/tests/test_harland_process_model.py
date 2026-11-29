@@ -630,6 +630,9 @@ fn main() -> i32
     let a: i32 = proc_new_child()
     if proc_home(a) != PROC_BSP_CPU
         return 2
+    # proc_slot_of (AGAST #4877): a held child is found by its pid.
+    if proc_slot_of(proc_at(a).pid).unwrap_or(-1) != a or proc_slot_of(0).is_some() or proc_slot_of(9999).is_some()
+        return 2
     proc_set_home(a, 3)
     g_kicks = 0
     proc_start(a)

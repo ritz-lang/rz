@@ -525,7 +525,7 @@ def test_every_user_spawn_hands_over_stdio():
     assert "Some(spawn_stdio_inherit())" in _fn(PROCESS, "spawn_and_block")
     assert "Some(spawn_stdio_inherit())" in _fn(PROCESS, "sys_spawn_bg_handler")
     assert "Some(stdio)" in _fn(PROCESS, "sys_spawn_io_handler")
-    assert "PROC_BSP_CPU, None)" in _fn(PROCESS, "process_spawn_program")
+    assert "PROC_BSP_CPU, true, None)" in _fn(PROCESS, "process_spawn_program")
     io = _fn(PROCESS, "sys_spawn_io_handler")
     # the map is copied out of user memory before any page-table switch
     assert "uptr_check_read(" in io and "SpawnStdio" in io

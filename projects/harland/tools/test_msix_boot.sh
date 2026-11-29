@@ -126,6 +126,19 @@
 # time ("[netd] configured A" again); the fourth spends the budget and
 # NetAddr stays NoDev ("[net-restart] ..." and "[net] netd restart ..."
 # lines). init's net-tool checks then see no service.
+# Before that, netd on a dedicated AP (AGAST #4877, docs/SMP_USER.md
+# section 5, RING2_NET.md "Polling on a dedicated core"): at -smp 4 the
+# kernel spawns netd held, grants it the NIC, aims the NIC's MSI-X entries
+# at the last AP and starts it there ("[net-ring1] /bin/netd pid P on cpu
+# 3", "[msix] NIC entries 0-2 aimed at cpu 3"), and netd polls there
+# ("[netd] polling on cpu 3: parks after 75 us idle"; never spinning by
+# default). The ESP carries \harland\netd-busy, and the NIC sits on a QEMU
+# hub with slirp and a dgram netdev whose other end is
+# tools/net_latency_wire.py: after the handoff the kernel opens the
+# "netd-busy" window and spins the BSP with interrupts off for 3 s, and
+# every one of the wire's 10 timed echoes must be answered. Only an echo
+# path that never touches the BSP (no forwarded syscall, no kick, no
+# BSP-aimed interrupt) can. The e1000e boot runs the same checks.
 # The pc run keeps the in-kernel driver and every check it had.
 #
 # Then the ring-3 networking acceptance (AGAST #4752, M2.10; docs/
@@ -258,6 +271,9 @@ cp -r "$WORK/esp" "$WORK/esp-shell"
 # And the netd restart test (AGAST #4745): a no-op on the pc boot, which
 # spawns no netd.
 : > "$WORK/esp/harland/netd-restart"
+# And the busy-BSP echo window (AGAST #4877), before the restart test: a
+# no-op on the pc boot.
+: > "$WORK/esp/harland/netd-busy"
 # The NVMe disk is block device 1 and holds a pattern: kfs formats it only
 # with storage-format (AGAST #4883).
 : > "$WORK/esp/harland/storage-format"
@@ -278,14 +294,16 @@ print(h)
 EOF
 ) || { echo "FAIL: could not write the NVMe disk"; exit 1; }
 
-# qemu_cmd NAME ESP INITRAMFS NETDEV [NIC]: set qemu=(...) to the machine
-# with that ESP directory and initramfs, the NIC's netdev options NETDEV
-# after "user,id=net0"; the serial port is the caller's. NAME "pc" has no
+# qemu_cmd NAME ESP INITRAMFS NETDEV [NIC [WIRE]]: set qemu=(...) to the
+# machine with that ESP directory and initramfs, the NIC's netdev options
+# NETDEV after "user,id=net0"; the serial port is the caller's. NAME "pc" has no
 # IOMMU; every other is q35 with intel-iommu and the NIC behind it. NIC is
 # virtio (the default: a modern-only virtio-net) or e1000e (QEMU's 82574L,
-# AGAST #4893), on the same netdev.
+# AGAST #4893), on the same netdev. WIRE "QEMU_PORT:WIRE_PORT" puts the NIC
+# on a QEMU hub with slirp and a dgram netdev to 127.0.0.1:WIRE_PORT from
+# QEMU_PORT, net_latency_wire.py's end (the busy-BSP window, AGAST #4877).
 qemu_cmd() {
-    local name="$1" esp="$2" initramfs="$3" netdev="$4" nic="${5:-virtio}" machine=(-machine pc) iommu=() platform="" vars=() nic_dev
+    local name="$1" esp="$2" initramfs="$3" netdev="$4" nic="${5:-virtio}" wire="${6:-}" machine=(-machine pc) iommu=() platform="" vars=() nic_dev net
     if [ "$name" != pc ]; then
         # intremap=on wants the split irqchip; eim=on because the kernel
         # runs the LAPIC in x2APIC mode (32-bit IRTE destinations). The
@@ -305,6 +323,13 @@ qemu_cmd() {
     # it has no iommu_platform to ask for.
     nic_dev="virtio-net-pci,netdev=net0,romfile=,disable-legacy=on,rx_queue_size=1024$platform"
     [ "$nic" = e1000e ] && nic_dev="e1000e,netdev=net0,romfile="
+    net=(-netdev "user,id=net0$netdev")
+    if [ -n "$wire" ]; then
+        net=(-netdev hubport,id=net0,hubid=0
+            -netdev "user,id=slirp0$netdev" -netdev hubport,id=hp1,hubid=0,netdev=slirp0
+            -netdev "dgram,id=wire0,local.type=inet,local.host=127.0.0.1,local.port=${wire%%:*},remote.type=inet,remote.host=127.0.0.1,remote.port=${wire##*:}"
+            -netdev hubport,id=hp2,hubid=0,netdev=wire0)
+    fi
     qemu=(qemu-system-x86_64 "${machine[@]}" -cpu Haswell-v1 -smp 4 -m 2G
         "${iommu[@]}"
         -display none -no-reboot -monitor none
@@ -314,17 +339,35 @@ qemu_cmd() {
         -device virtio-keyboard-pci
         -drive "file=$initramfs,format=qcow2,if=none,id=initramfs"
         -device "$nic_dev"
-        -netdev "user,id=net0$netdev"
+        "${net[@]}"
         -device nvme,serial=harland-msix,drive=nvme0
         -drive "file=$WORK/nvme.img,format=raw,if=none,id=nvme0")
 }
 
 # boot NAME SERIAL [NIC]: boot the Tier-1 suite on the machine NAME with NIC
 # (qemu_cmd), its serial port written to SERIAL.
+#
+# A translating boot also runs the busy-BSP echo window (AGAST #4877): the
+# NIC is on a hub with net_latency_wire.py's dgram end, which waits for the
+# "[net-latency] ready owner=netd-busy" line and pings netd through the
+# window; its JSON verdict goes to $WORK/busy-NAME.json (busy_checks).
 boot() {
-    local name="$1" serial="$2" nic="${3:-virtio}"
-    qemu_cmd "$name" "$WORK/esp" "$WORK/initramfs.qcow2" "" "$nic"
+    local name="$1" serial="$2" nic="${3:-virtio}" wire="" wire_pid=""
     : > "$serial"
+    if [ "$name" != pc ]; then
+        local ports
+        ports=$(python3 -I -c '
+import socket
+s = [socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for _ in range(2)]
+for x in s: x.bind(("127.0.0.1", 0))
+print(*(x.getsockname()[1] for x in s))')
+        wire="${ports% *}:${ports#* }"
+        python3 -I "$SCRIPT_DIR/net_latency_wire.py" --serial "$serial" --owner netd-busy \
+            --listen "${ports#* }" --qemu "${ports% *}" --count "$BUSY_COUNT" --warmup 2 \
+            --interval-ms 100 --ready-timeout "$TIMEOUT" > "$WORK/busy-$name.json" 2>&1 &
+        wire_pid=$!
+    fi
+    qemu_cmd "$name" "$WORK/esp" "$WORK/initramfs.qcow2" "" "$nic" "$wire"
     timeout "$TIMEOUT" "${qemu[@]}" -serial "file:$serial" >/dev/null 2>&1 &
     local pid=$!
     timed_out=1
@@ -340,6 +383,58 @@ boot() {
     # exited is then no verdict either (#4876: such boots read as "did not
     # report" alone).
     [ $? -eq 124 ] && timed_out=1
+    if [ -n "$wire_pid" ]; then
+        kill "$wire_pid" 2>/dev/null
+        wait "$wire_pid" 2>/dev/null
+    fi
+    return 0
+}
+
+# How many timed echoes the busy-BSP window's wire sends (after 2 warm-up
+# ones), 100 ms apart: well inside the kernel's 3 s window.
+BUSY_COUNT=10
+
+# busy_checks NAME SERIAL: netd on its own AP (AGAST #4877, docs/SMP_USER.md
+# section 5): the kernel spawned it on a CPU other than the BSP and aimed
+# the NIC's MSI-X there, netd polls there, and every echo the wire sent in
+# the busy-BSP window (the BSP spinning with interrupts off) was answered.
+# Sets rc=1 on any failure.
+busy_checks() {
+    local name="$1" SERIAL="$2" cpu json
+    cpu=$(grep -aoE "\[net-ring1\] /bin/netd pid [0-9]+ on cpu [0-9]+" "$SERIAL" | head -1 | sed -nE 's/.* on cpu ([0-9]+)$/\1/p')
+    if [ -z "$cpu" ] || [ "$cpu" = 0 ]; then
+        grep -a "\[net-ring1\] /bin/netd" "$SERIAL" | head -2
+        echo "FAIL: netd was not pinned to an AP (\"[net-ring1] /bin/netd pid P on cpu K\", K > 0)"
+        rc=1
+        return
+    fi
+    echo "PASS: the kernel pinned netd to cpu $cpu, an AP"
+    if grep -aqF "[msix] NIC entries 0-2 aimed at cpu $cpu " "$SERIAL"; then
+        echo "PASS: the NIC's MSI-X entries are aimed at netd's cpu $cpu"
+    else
+        grep -a "\[msix\] NIC entries" "$SERIAL" | head -2
+        echo "FAIL: the NIC's MSI-X was not aimed at netd's cpu $cpu"
+        rc=1
+    fi
+    if grep -aqF "[netd] polling on cpu $cpu: parks after " "$SERIAL"; then
+        echo "PASS: netd polls on cpu $cpu and parks when idle (no netd-spin)"
+    else
+        grep -a "\[netd\] polling\|\[netd\] on cpu" "$SERIAL" | head -2
+        echo "FAIL: netd did not report polling on cpu $cpu"
+        rc=1
+    fi
+    json=$(grep -a '^{' "$WORK/busy-$name.json" 2>/dev/null | tail -1)
+    if ! grep -aqE "\[net-latency\] done owner=netd-busy " "$SERIAL"; then
+        grep -a "net-busy\|netd-busy" "$SERIAL" | head -3
+        echo "FAIL: the busy-BSP window did not open and close (\\harland\\netd-busy)"
+        rc=1
+    elif echo "$json" | grep -qE "\"sent\": $BUSY_COUNT, \"received\": $BUSY_COUNT,"; then
+        echo "PASS: netd on cpu $cpu answered $BUSY_COUNT/$BUSY_COUNT echoes while the BSP spun with interrupts off"
+    else
+        echo "  wire: ${json:-$(tail -c 300 "$WORK/busy-$name.json" 2>/dev/null)}"
+        echo "FAIL: netd did not answer every echo while the BSP was busy"
+        rc=1
+    fi
 }
 
 # nic_dma_checks SERIAL: the NIC's private DMA domain on the translating
@@ -889,6 +984,7 @@ check() {
         nic_dma_checks "$SERIAL" "$nic"
         ring1_checks "$SERIAL" "$nic"
         seat_checks "$SERIAL"
+        busy_checks "$name" "$SERIAL"
         restart_checks "$SERIAL"
     fi
     if grep -aq "ALL TESTS PASSED" "$SERIAL"; then

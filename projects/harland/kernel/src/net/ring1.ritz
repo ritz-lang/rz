@@ -84,11 +84,11 @@ import mm.shm { shm_create, shm_destroy, shm_page, shm_map }
 import mm.vmm { phys_to_virt }
 import cap.types { CapHandle, CAP_TYPE_IRQ, CAP_TYPE_MMIO, CAP_TYPE_SHM, CAP_RIGHT_READ, CAP_RIGHT_WRITE, CAP_RIGHT_PUBLISH }
 import cap.table { CapTable, cap_kernel_grant, cap_table_get }
-import proc.table { Proc, MAX_PROCS, PROC_BLOCKED, BLOCK_WAIT, proc_state_of, proc_at, proc_current, proc_current_slot, proc_detach }
+import proc.table { Proc, MAX_PROCS, PROC_BLOCKED, BLOCK_WAIT, proc_state_of, proc_at, proc_current, proc_current_slot, proc_detach, PROC_BSP_CPU }
 import proc.sched { sched_is_running, sched_start, sched_yield, sched_block }
 import proc.table { proc_block }
 import proc.waitset { irq_object_register, irq_object_bind_domain, waitset_arm, waitset_disarm }
-import io { enable_interrupts, disable_interrupts, interrupts_enabled }
+import io { enable_interrupts, disable_interrupts, interrupts_enabled, cpu_pause }
 import driver_abi.link { NetAddr }
 import net.latency { LatencyMark, NET_LATENCY_WINDOW_US, latency_open, latency_close }
 import net.ring { SeatOpen, Send, SeatIndexes, ring_seat_open, ring_seat_object, ring_send_once, ring_seat_handoff }
@@ -98,13 +98,14 @@ import arch.x86_64.tsc { deadline_after_us, deadline_passed }
 import syscall.runtime.net { net_link_register, ring_driver_published, net_addr_register, net_service_register, net_handoff_arm, net_handoff_ready, net_handoff_done }
 import syscall.runtime.net { ServicePage, NETD_RESTARTS, net_service_page, net_service_boot, net_service_attach_page, net_restart_arm, net_restart_armed, net_service_pid, net_addr_configured_by, net_addr_snapshot, pml4_of }
 import syscall.runtime.driver { drv_device_bind, drv_device_fit, drv_device_unmask }
-import syscall.runtime.process { process_create_init, process_spawn_program, process_mark_exit }
-import drivers.nic { NicGrant }
+import syscall.runtime.process { process_create_init, process_spawn_program, process_spawn_program_held, process_start_on, process_mark_exit }
+import drivers.nic { NicGrant, nic_msix_aim }
+import arch.x86_64.cpu_map { place_pinned, cpu_map_apic_id }
 import drivers.virtio.net { virtio_net_ring1_probe }
 import drivers.e1000e { e1000e_ring1_probe }
 import drivers.virtio.window { VioWindow, vio_window_find }
 import syscall.stack { kstack_top }
-import driver_abi.boot { DriverBoot, DriverWindow, DRV_RING_BASE, DRIVER_BOOT_MAGIC, DRIVER_BOOT_WINDOWS, NIC_KIND_E1000E, driver_boot_at }
+import driver_abi.boot { netd_poll_us, DriverBoot, DriverWindow, DRV_RING_BASE, DRIVER_BOOT_MAGIC, DRIVER_BOOT_WINDOWS, NIC_KIND_E1000E, driver_boot_at }
 import driver_abi.boot { ServiceBoot, service_boot_at }
 
 # The driver's MSI-X table indexes: config changes (the 82574L's Other), the
@@ -120,9 +121,16 @@ const NIC_IRQ_OBJECT_BASE: u64 = 1 << 40
 # Run body() on the kernel stack whose top is `top` (proc_switch.s).
 extern fn kstack_call(body: u64, top: u64)
 
-# How many times pid 1 yields for netd's first park (step 3). One is
-# enough when netd parks; it yields back only on DrvIrqWait's Again.
-const FIRST_PARK_YIELDS: i32 = 16
+# How long pid 1 waits for netd's first park (step 3). On the BSP netd runs
+# to it uninterrupted at pid 1's first yield; on its own AP it runs beside
+# pid 1 and its bring-up syscalls are forwarded to the BSP, served at pid
+# 1's yields (proc/sched.ritz sched_yield), so a count of yields is no
+# measure: a deadline is.
+const NETD_FIRST_PARK_US: u64 = 5000000
+
+# The busy-BSP echo window (\harland\netd-busy, AGAST #4877): how long the
+# BSP spins with interrupts off while the wire pings netd on its AP.
+pub const NETD_BUSY_WINDOW_US: u64 = 3000000
 
 # The probe's grant, from net_ring1_prepare to net_ring1_spawn (which runs
 # on another stack, through kstack_call, so takes no arguments), and the
@@ -132,6 +140,13 @@ var ring1_probed: bool = false
 var ring1_obj: u64 = 0
 # The first netd's pid (step 2), 0 before or without one.
 var ring1_pid: u64 = 0
+# netd's home (AGAST #4877, SMP_USER.md section 5): the last started AP,
+# which runs nothing else, or the BSP with no AP (-smp 1). Every restart
+# goes to the same CPU, where the NIC's MSI-X stays aimed.
+var ring1_home: i32 = 0
+# The netd-spin boot option: netd on its AP never parks (DriverBoot poll_us
+# NETD_POLL_SPIN).
+var ring1_spin: bool = false
 
 # Step 1, then the rest of the boot, `tail` (which starts with
 # net_ring1_spawn, and never returns). When the NIC went to the ring-1
@@ -244,6 +259,8 @@ fn ring1_grant_to(pid: u64, obj: u64, g: NicGrant, with_seat: bool) -> bool
     boot.msix_rx = MSIX_RX
     boot.msix_tx = MSIX_TX
     boot.nic = g.kind
+    boot.cpu = ring1_home as u32
+    boot.poll_us = netd_poll_us(ring1_home as u32, ring1_spin)
     var i: u32 = 0
     while i < g.window_count and i < DRIVER_BOOT_WINDOWS
         let w: VioWindow = match vio_window_find(g.window_ids[i])
@@ -275,9 +292,10 @@ fn ring1_parked(pid: u64) -> bool
 # boot whose netd never ran (no /bin/netd in its initramfs, say: a q35
 # boot test's default e1000e, AGAST #4893) would otherwise run init with no
 # tick.
-pub fn net_ring1_spawn()
+pub fn net_ring1_spawn(spin: bool)
     if not ring1_probed or ring1_pid != 0 or sched_is_running()
         return
+    ring1_spin = spin
     let netd: Option<u64> = ring1_spawn_netd()
     # Step 4: the tick from now on; run_init does not start it again.
     sched_start(proc_current_slot())
@@ -303,7 +321,12 @@ fn ring1_spawn_netd() -> Option<u64>
             ring1_fail("the device's IRQ object was not made")
             return None
     ring1_obj = obj
-    let pid: u64 = match process_spawn_program("/bin/netd")
+    # Its home (SMP_USER.md section 5): the last started AP, else the BSP.
+    let home: i32 = place_pinned(-1)
+    ring1_home = home
+    # Held: made, not started, so it cannot run on its AP before its link
+    # page and DriverBoot exist.
+    let pid: u64 = match process_spawn_program_held("/bin/netd")
         Result.Ok(p) => p
         Result.Err(e) =>
             klog("[net-ring1] /bin/netd was not spawned (errno ")
@@ -314,17 +337,55 @@ fn ring1_spawn_netd() -> Option<u64>
     proc_detach(pid)
     if not ring1_grant_to(pid, obj, g, true)
         # It exits on its way to user mode (reap_if_marked); the seat and
-        # every grant go with it.
+        # every grant go with it. A held child runs only once started.
         process_mark_exit(pid)
+        process_start_on(pid, home)
         sched_yield()
         return None
+    ring1_aim(g, home)
+    klog("[net-ring1] /bin/netd pid ")
+    klog_dec(pid as i64)
+    klog(" on cpu ")
+    klog_dec(home as i64)
+    klog("\n")
+    match process_start_on(pid, home)
+        Result.Ok(_) => pass
+        Result.Err(_) =>
+            ring1_fail("netd was not started")
+            return None
     ring1_pid = pid
-    # Step 3: netd runs, uninterrupted, until its first park.
-    var yields: i32 = 0
-    while not ring1_parked(pid) and yields < FIRST_PARK_YIELDS
+    # Step 3: netd runs until its first park: uninterrupted on the BSP, on
+    # its AP beside pid 1, whose yields serve its forwarded syscalls.
+    let deadline: u64 = deadline_after_us(NETD_FIRST_PARK_US)
+    while not ring1_parked(pid) and not deadline_passed(deadline)
         sched_yield()
-        yields = yields + 1
     Some(pid)
+
+# The NIC's MSI-X entries at netd's home `home`, when that is an AP: logged
+# "[msix] NIC entries 0-2 aimed at cpu K (APIC ID A) for netd". An entry no
+# MSI can aim there puts all three back on the BSP, logged: the BSP's IRQ
+# then wakes netd through a cross-CPU kick, slower but whole.
+fn ring1_aim(g: NicGrant, home: i32)
+    if home == PROC_BSP_CPU
+        return
+    let apic: u32 = match cpu_map_apic_id(home)
+        Some(a) => a
+        None => return
+    if nic_msix_aim(g.msix, g.vector, apic)
+        klog("[msix] NIC entries 0-2 aimed at cpu ")
+        klog_dec(home as i64)
+        klog(" (APIC ID ")
+        klog_dec(apic as i64)
+        klog(") for netd\n")
+        return
+    klog("[msix] NIC entries 0-2 could not be aimed at cpu ")
+    klog_dec(home as i64)
+    klog(": they stay on the BSP\n")
+    match cpu_map_apic_id(PROC_BSP_CPU)
+        Some(bsp) =>
+            if not nic_msix_aim(g.msix, g.vector, bsp)
+                klog("[msix] NIC entries 0-2 not back on the BSP either: netd's interrupt is lost\n")
+        None => pass
 
 # ============================================================================
 # Step 6: the frame-seat handoff to /bin/netd (AGAST #4744)
@@ -463,7 +524,9 @@ pub enum Respawn
 pub fn net_netd_respawn() -> Respawn
     if not drv_device_fit(ring1_obj)
         return Respawn.Unfit
-    let pid: u64 = match process_spawn_program("/bin/netd")
+    # Held until granted, then started on the dead one's home, where the
+    # MSI-X entries still point (AGAST #4877).
+    let pid: u64 = match process_spawn_program_held("/bin/netd")
         Result.Ok(p) => p
         Result.Err(_) => return Respawn.Spawn
     proc_detach(pid)
@@ -471,14 +534,18 @@ pub fn net_netd_respawn() -> Respawn
     if not ring1_grant_to(pid, ring1_obj, ring1_grant, false)
         # Never the registered service: its exit restarts nothing.
         process_mark_exit(pid)
+        process_start_on(pid, ring1_home)
         return Respawn.Grants
     match netd_service_page(pid)
         Some(_) => pass
         None =>
             process_mark_exit(pid)
+            process_start_on(pid, ring1_home)
             return Respawn.Page
     net_service_register(pid as u32)
-    Respawn.Started(pid)
+    match process_start_on(pid, ring1_home)
+        Result.Ok(_) => Respawn.Started(pid)
+        Result.Err(_) => Respawn.Spawn
 
 # ============================================================================
 # The netd restart test (AGAST #4745, the \harland\netd-restart option)
@@ -601,26 +668,71 @@ fn pid1_sleep_until(deadline: u64)
 pub fn net_latency_netd_window(enabled: bool)
     if not enabled or not net_restart_armed()
         return
-    let leased: u64 = deadline_after_us(NETD_LEASE_US)
-    var pid: u32 = 0
-    var ready: bool = false
-    while not ready and not deadline_passed(leased)
-        pid = net_service_pid()
-        ready = net_addr_configured_by(pid) and ring1_parked(pid as u64)
-        if not ready
-            sched_yield()
-    if not ready
-        klog("[net-latency] netd has no lease: no window\n")
-        return
-    let addr: NetAddr = match net_addr_snapshot()
+    let addr: NetAddr = match netd_leased()
         Some(a) => a
         None =>
             klog("[net-latency] netd has no lease: no window\n")
             return
-    let mark: LatencyMark = latency_open("netd", addr.address)
+    let mark: LatencyMark = latency_open("netd", addr.address, NET_LATENCY_WINDOW_US)
     pid1_sleep_until(deadline_after_us(NET_LATENCY_WINDOW_US))
     latency_close("netd", mark)
     net_latency_udp_window(addr.address)
+
+# netd `pid` is idle: parked in its wait, or under netd-spin, which never
+# parks, simply running (netd_settle gives it time to log).
+fn netd_idle(pid: u64) -> bool
+    ring1_parked(pid) or ring1_spin
+
+# Under netd-spin, how long pid 1 lets netd finish logging its configured
+# line before a window opens on top of it: a parked netd has finished.
+const NETD_SETTLE_US: u64 = 200000
+
+fn netd_settle()
+    if ring1_spin
+        pid1_sleep_until(deadline_after_us(NETD_SETTLE_US))
+
+# The busy-BSP echo window (\harland\netd-busy, AGAST #4877; the proof that
+# netd's echo path never needs the BSP): once netd has a lease, the
+# "netd-busy" latency window opens on its address and the BSP spins in the
+# kernel with interrupts off for NETD_BUSY_WINDOW_US. Nothing the BSP does is
+# served meanwhile: no kick, no forwarded syscall, no interrupt aimed at it.
+# Only a netd on its own AP, its NIC's MSI-X aimed there, answers the echoes
+# the wire sends (tools/test_msix_boot.sh, tools/net_latency.sh). The done
+# line follows with the window's counters. A no-op without a netd or the
+# option; at -smp 1 the window opens and nothing can answer, which the
+# boot test would fail on, so it boots with APs.
+pub fn net_busy_bsp_window(enabled: bool)
+    if not enabled or not net_restart_armed()
+        return
+    let addr: NetAddr = match netd_leased()
+        Some(a) => a
+        None =>
+            klog("[net-latency] netd has no lease: no netd-busy window\n")
+            return
+    klog("[net-busy] netd on cpu ")
+    klog_dec(ring1_home as i64)
+    klog(": the BSP spins with interrupts off\n")
+    let mark: LatencyMark = latency_open("netd-busy", addr.address, NETD_BUSY_WINDOW_US)
+    let was: bool = interrupts_enabled()
+    let deadline: u64 = deadline_after_us(NETD_BUSY_WINDOW_US)
+    disable_interrupts()
+    while not deadline_passed(deadline)
+        cpu_pause()
+    if was
+        enable_interrupts()
+    latency_close("netd-busy", mark)
+
+# The registered netd's address once it has a lease and settled, waiting
+# up to NETD_LEASE_US; None without one.
+fn netd_leased() -> Option<NetAddr>
+    let leased: u64 = deadline_after_us(NETD_LEASE_US)
+    while not deadline_passed(leased)
+        let pid: u32 = net_service_pid()
+        if net_addr_configured_by(pid) and netd_idle(pid as u64)
+            netd_settle()
+            return net_addr_snapshot()
+        sched_yield()
+    None
 
 # How long /bin/udp-echo gets to attach and bind before the UDP window opens:
 # a bind is a few ring rounds, so this is slack, and the script's warm-up
@@ -644,7 +756,7 @@ fn net_latency_udp_window(address: [4]u8)
     # Nobody waits for it: its exit leaves no zombie (#4745).
     proc_detach(pid)
     pid1_sleep_until(deadline_after_us(UDP_ECHO_SETTLE_US))
-    let mark: LatencyMark = latency_open("netd-udp", address)
+    let mark: LatencyMark = latency_open("netd-udp", address, NET_LATENCY_WINDOW_US)
     pid1_sleep_until(deadline_after_us(NET_LATENCY_WINDOW_US))
     latency_close("netd-udp", mark)
     match process_mark_exit(pid)

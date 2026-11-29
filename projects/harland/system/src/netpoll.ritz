@@ -1,0 +1,86 @@
+# netd's poll policy on a dedicated AP (AGAST #4877; harland
+# docs/RING2_NET.md "Polling on a dedicated core", docs/SMP_USER.md
+# section 5)
+#
+# When the kernel pins netd to an AP that runs nothing else, netd polls: it
+# keeps the NIC's interrupt masked and runs service passes back to back in
+# user mode, taking RX frames and app requests as they land, with no
+# syscall and no switch on the echo path. After each pass this decides what
+# comes next:
+#
+#   Spin   poll again.
+#   Check  one DrvNotifyWait with deadline 0, then poll on. Polling never
+#          sees the inbox (an app's ATTACH), an exchange's PEER_CLOSE or
+#          the config interrupt (a link change): those reach netd only
+#          through a wait. So a poll checks its wait once every
+#          POLL_CHECK_US, even while every pass finds work.
+#   Park   the pass that found nothing ended a whole idle window (DriverBoot
+#          poll_us): re-arm the interrupt and park in DrvNotifyWait until a
+#          frame, a request or a timer wakes netd.
+#
+# poll_us 0 (netd on the BSP, which runs everything else) parks after every
+# pass, exactly as before #4877. NETD_POLL_SPIN (the netd-spin boot option)
+# never parks. Pure: the clock is TSC ticks the caller passes, so
+# test/test_netpoll.ritz drives it on the host.
+
+import driver_abi.boot { NETD_POLL_SPIN }
+
+# An idle window that never ends (NETD_POLL_SPIN in ticks).
+pub const POLL_FOREVER: u64 = 0xFFFFFFFFFFFFFFFF
+
+# How often a poll checks its wait: the longest an ATTACH, a close or a
+# link change waits while netd polls. One zero-deadline syscall every
+# 100 ms, not one per echo.
+pub const POLL_CHECK_US: u32 = 100000
+
+pub enum PollStep
+    Spin
+    Check
+    Park
+
+pub struct Poller
+    idle: u64                        # ticks without work before a park: 0 never polls, POLL_FOREVER never parks
+    check: u64                       # ticks between two checks of the wait
+    last_work: u64                   # when a pass last found work, or netd last woke
+    last_check: u64                  # when netd last waited or checked
+
+# `us` microseconds in ticks of a `hz` TSC: 0 for 0, POLL_FOREVER for
+# NETD_POLL_SPIN, and at least 1 otherwise, so a slow clock never turns
+# polling off.
+pub fn poll_ticks(us: u32, hz: u64) -> u64
+    if us == 0
+        return 0
+    if us == NETD_POLL_SPIN
+        return POLL_FOREVER
+    let ticks: u64 = (us as u64) * hz / 1000000
+    if ticks == 0
+        return 1
+    ticks
+
+impl Poller
+    pub fn new(idle: u64, check: u64) -> Poller
+        Poller { idle: idle, check: check, last_work: 0, last_check: 0 }
+
+    # Whether netd polls at all (it is on an AP).
+    pub fn polls(self: @Poller) -> bool
+        self.idle != 0
+
+    # netd's wait returned at `now`: the time it was parked or checking is
+    # not idle polling, so both windows start over.
+    pub fn woke(self: @&Poller, now: u64)
+        self.last_work = now
+        self.last_check = now
+
+    # What follows a pass that ended at `now` and found work (`worked`) or
+    # none.
+    pub fn after(self: @&Poller, now: u64, worked: bool) -> PollStep
+        if self.idle == 0
+            return PollStep.Park
+        if worked
+            self.last_work = now
+        if self.idle != POLL_FOREVER and now - self.last_work >= self.idle
+            return PollStep.Park
+        if now - self.last_check >= self.check
+            self.last_check = now
+            return PollStep.Check
+        PollStep.Spin

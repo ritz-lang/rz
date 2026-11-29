@@ -157,8 +157,13 @@ NETD = HARLAND / "system" / "src" / "netd.ritz"
 
 @pytest.mark.unit
 def test_netd_logs_its_lease_after_the_publish_and_before_it_parks():
-    loop = _fn_body(_code(NETD), "serve").split("while true", 1)[1]
-    _in_order(loop, "net_publish(g_addr)", "log_address(svc)", "wait_once(")
+    # #4877: every pass's publish is after_pass, which both the park and a
+    # poll pass run before they wait.
+    after = _fn_body(_code(NETD), "after_pass")
+    _in_order(after, "net_publish(g_addr)", "log_address(svc)")
+    park = _fn_body(_code(NETD), "park")
+    _in_order(park, "svc.service(now)", "after_pass(svc)", "wait_and_take(")
+    _in_order(_fn_body(_code(NETD), "wait_and_take"), "wait_once(")
 
 
 
@@ -191,7 +196,7 @@ D9_RESTART_ROWS = (
      "(with_seat false: no frame object); a replacement that could not be set up exits "
      "unregistered; the address page as ATTACH before the registration",
      RING1, "net_netd_respawn",
-     ("drv_device_fit(ring1_obj)", 'process_spawn_program("/bin/netd")', "proc_detach(pid)",
+     ("drv_device_fit(ring1_obj)", 'process_spawn_program_held("/bin/netd")', "proc_detach(pid)",
       "drv_device_unmask(ring1_obj)", "ring1_grant_to(pid, ring1_obj, ring1_grant, false)",
       "process_mark_exit(pid)", "netd_service_page(pid)", "net_service_register(pid as u32)"),
      ("ring_seat_open", "net_frame_replace")),
