@@ -139,7 +139,8 @@ class TestEntryFunctionContract:
 
     @pytest.mark.unit
     def test_hosted_entry_file_without_main_names_entry(self, tmp_path):
-        """The file exists but defines no `main`: the error names `entry`."""
+        """The file exists but defines no `main`: the plan builds it, and the
+        parse check (now in the compile step, AGAST #5067) names the entry."""
         (tmp_path / "src").mkdir()
         (tmp_path / "src" / "main.ritz").write_text(
             "pub fn other() -> i32\n    0\n")
@@ -148,9 +149,11 @@ class TestEntryFunctionContract:
             '\n[[bin]]\nname = "p"\nentry = "main::main"\n')
 
         plan = _build_module.plan_binaries(tmp_path, self._config(tmp_path))
-        assert plan.buildable == []
-        assert [u.name for u in plan.unresolved] == ["p"]
-        reason = plan.unresolved[0].reason
+        assert plan.unresolved == []
+        assert [(b.name, b.entry, b.entry_fn) for b in plan.buildable] == [
+            ("p", "main::main", "main")]
+        reason = _build_module.entry_function_defined_error(
+            "main::main", "main", tmp_path / "src" / "main.ritz", tmp_path)
         assert "entry" in reason
         assert "main" in reason
         assert "main.ritz" in reason
@@ -172,7 +175,8 @@ class TestEntryFunctionContract:
 
     @pytest.mark.unit
     def test_freestanding_entry_missing_function_names_entry(self, tmp_path):
-        """A freestanding entry that names an absent fn is a named failure."""
+        """A freestanding entry that names an absent fn is the compile step's
+        named failure, not a plan-level one (AGAST #5067)."""
         (tmp_path / "src").mkdir()
         (tmp_path / "src" / "main.ritz").write_text(
             "pub fn other() -> i32\n    0\n")
@@ -182,9 +186,12 @@ class TestEntryFunctionContract:
             'freestanding = true\n')
 
         plan = _build_module.plan_binaries(tmp_path, self._config(tmp_path))
-        assert plan.buildable == []
-        assert [u.name for u in plan.unresolved] == ["k"]
-        reason = plan.unresolved[0].reason
+        assert plan.unresolved == []
+        assert [(b.name, b.entry, b.entry_fn) for b in plan.buildable] == [
+            ("k", "main::kernel_main", "kernel_main")]
+        reason = _build_module.entry_function_defined_error(
+            "main::kernel_main", "kernel_main", tmp_path / "src" / "main.ritz",
+            tmp_path)
         assert "entry" in reason and "kernel_main" in reason
 
     @pytest.mark.unit
@@ -675,7 +682,9 @@ class TestCacheWholesaleInvalidation:
         fresh = BuildCache(project_root=tmp_path)
         assert fresh.invalidate_if_compiler_changed() is True
         left = sorted(p.name for p in cache.cache_dir.iterdir())
-        assert left == [".lock", "compiler_hash"], left
+        # compiler_stamp is the fingerprint's own cache (AGAST #5067), updated
+        # with the new hash rather than wiped like the scans.
+        assert left == [".lock", "compiler_hash", "compiler_stamp"], left
         assert fresh.invalidate_if_compiler_changed() is False
 
     def test_invalidate_noop_when_compiler_unchanged(self, tmp_path):

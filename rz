@@ -219,7 +219,7 @@ def collect_dependency_paths(project_name):
     return dependency_package_dirs(PROJECTS_DIR / project_name)
 
 
-def child_env(project_name):
+def child_env(project_names):
     """Environment for a build.py child: dependency RITZ_PATH + unbuffered stdio.
 
     PYTHONUNBUFFERED matters more than it looks. When CI pipes our stdout,
@@ -230,9 +230,21 @@ def child_env(project_name):
     `rz test --all` came to report "12 projects failed" with apparently zero
     output between the banners (AGAST #1324). Unbuffered children plus
     flushed banners (see the --all loops) keep cause next to effect.
+
+    `project_names` may name several projects (AGAST #5067): their dependency
+    paths are unioned, in declaration order, so one build.py child builds all
+    of them in one process.
     """
-    # Collect all dependency paths for RITZ_PATH (for lib.* imports in dependencies)
-    dep_paths = collect_dependency_paths(project_name)
+    names = project_names if isinstance(project_names, list) else [project_names]
+    dep_paths = []
+    seen = set()
+    for name in names:
+        for p in collect_dependency_paths(name):
+            key = p.resolve()
+            if key in seen:
+                continue
+            seen.add(key)
+            dep_paths.append(p)
     # Always include ritz for ritzlib
     dep_paths.append(PROJECTS_DIR / "ritz")
     # Build colon-separated RITZ_PATH using absolute paths
@@ -379,6 +391,27 @@ def run_build(project_name, extra_args=None):
     env = child_env(project_name)
 
     cmd = [sys.executable, str(RITZ_BUILD), "build", str(project_dir)]
+    if extra_args:
+        cmd.extend(extra_args)
+
+    result = bounded_run.child(cmd, env=env, cwd=WORKSPACE_ROOT)
+    return result.returncode
+
+
+def run_build_many(project_names, extra_args=None):
+    """Run build.py once for several projects (AGAST #5067): one child process
+    imports the build modules once, so `rz build a b c` pays that cost once."""
+    project_dirs = []
+    for name in project_names:
+        project_dir = PROJECTS_DIR / name
+        if not project_dir.exists():
+            print(f"Error: Project '{name}' not found", file=sys.stderr)
+            return 1
+        project_dirs.append(str(project_dir))
+
+    env = child_env(project_names)
+
+    cmd = [sys.executable, str(RITZ_BUILD), "build", *project_dirs]
     if extra_args:
         cmd.extend(extra_args)
 
@@ -739,14 +772,17 @@ def cmd_build(args):
             "build", failed, known_failing_from_config(compiler), projects,
             setup=setup)
 
-    if not args.project:
+    if not args.projects:
         print("Error: Specify a project or use --all", file=sys.stderr)
         return 1
 
-    project = _resolve_or_report(args.project)
-    if project is None:
-        return 1
-    return run_build(project, extra_args)
+    projects = []
+    for arg in args.projects:
+        project = _resolve_or_report(arg)
+        if project is None:
+            return 1
+        projects.append(project)
+    return run_build_many(projects, extra_args)
 
 
 SURVEY_PROJECT = "rllvm"
@@ -1040,7 +1076,8 @@ def build_parser():
 
     # build
     build_parser = subparsers.add_parser("build", help="Build a project")
-    build_parser.add_argument("project", nargs="?", help="Project to build")
+    build_parser.add_argument("projects", nargs="*",
+                              help="Project(s) to build, in one process")
     build_parser.add_argument("--all", action="store_true", help="Build all projects")
     build_parser.add_argument("--release", action="store_true", help="Build with release profile")
     build_parser.add_argument("--compiler", choices=["ritz0", "ritz1", "ritz1_selfhosted"], default="ritz0",

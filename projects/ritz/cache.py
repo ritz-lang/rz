@@ -43,6 +43,10 @@ CLOSURES_FILE = "closures.json"
 # Import-resolution records a compiler change discards.
 SCAN_FILES = (IMPORTS_FILE, CLOSURES_FILE)
 COMPILER_HASH_FILE = "compiler_hash"
+# Persisted {stamp, hash}: the compiler fingerprint alongside a cheap stamp of
+# the files hashed into it (path, mtime_ns, size), so a fresh process reuses
+# the hash without re-reading the files (AGAST #5067).
+COMPILER_STAMP_FILE = "compiler_stamp"
 # Left behind in old cache directories by the deleted artifact cache (AGAST
 # #3454). Nothing writes them now; a compiler change sweeps them away.
 LEGACY_ENTRIES = ("objects", "deps.json", "hashes.json")
@@ -233,6 +237,75 @@ def compute_compiler_hash(project_root: Path, compiler: str = "ritz0") -> str:
     raise ValueError(f"unknown compiler: {compiler!r}")
 
 
+def _compiler_stamp(project_root: Path, compiler: str) -> str:
+    """A cheap fingerprint of the files hashed into the compiler identity.
+
+    `(path, mtime_ns, size)` per file, not their bytes: reading all of ritz0
+    (~2 MB) every process is most of `compute_compiler_hash`'s cost, and a
+    stat is enough to say whether the hash may be reused.
+
+    The stamped set is a superset of `compute_compiler_hash`'s: the driver
+    files, everything under ritz0/, and every top-level .py under the project
+    (ritz0's resolver may also import one of those, e.g. cache.py). A change
+    to a file inside the hashed set invalidates the stamp; a change to a file
+    outside it only recomputes the same hash.
+    """
+    h = hashlib.sha256()
+    h.update(b"compiler-stamp-v1\0")
+    h.update(f"{compiler}\0".encode())
+
+    def _stamp(path: Path) -> None:
+        try:
+            st = path.stat()
+        except OSError:
+            return
+        h.update(os.fsencode(str(path)) + b"\0")
+        h.update(f"{st.st_mtime_ns}\0{st.st_size}\0".encode())
+
+    for name in RITZ0_DRIVER_FILES:
+        driver = project_root / name
+        if driver.is_file():
+            _stamp(driver)
+    for py in sorted(project_root.glob("*.py")):
+        _stamp(py)
+    if compiler == "ritz0":
+        ritz0_root = project_root / "ritz0"
+        if ritz0_root.is_dir():
+            for dirpath, dirnames, filenames in os.walk(ritz0_root):
+                dirnames[:] = [d for d in dirnames
+                               if d not in ("__pycache__", ".pytest_cache")]
+                for fn in sorted(filenames):
+                    _stamp(Path(dirpath) / fn)
+    elif compiler in ("ritz1", "ritz1_selfhosted"):
+        binary = project_root / "ritz1" / "build" / compiler
+        if binary.is_file():
+            _stamp(binary)
+    return h.hexdigest()
+
+
+def compute_compiler_hash_cached(project_root: Path, compiler: str,
+                                 cache_dir: Path) -> str:
+    """`compute_compiler_hash`, served from the stamp sidecar while it holds.
+
+    The sidecar records the hash next to the stamp of the files it read; a
+    fresh process (or a fresh `BuildCache`, as in the tests) whose stamp still
+    matches reuses the hash without re-reading them. The stamp is (path,
+    mtime_ns, size): a content edit that preserves both is the same window
+    ritz0's own `.ritz.sig` trusts. A miss (or any error) falls back to the
+    full computation, which is the source of truth. The per-instance memo is
+    `BuildCache._compiler_hash`; this function must stay stateless so a fresh
+    instance re-checks the stamp (a test edits a compiler file in-process).
+    """
+    stamp = _compiler_stamp(project_root, compiler)
+    sidecar = cache_dir / COMPILER_STAMP_FILE
+    record = _read_json(sidecar)
+    if record.get("stamp") == stamp and record.get("hash"):
+        return record["hash"]
+    digest = compute_compiler_hash(project_root, compiler)
+    _atomic_write_text(sidecar, json.dumps({"stamp": stamp, "hash": digest}))
+    return digest
+
+
 class BuildCache:
     """Import closures of Ritz sources, plus the compiler fingerprint.
 
@@ -375,7 +448,11 @@ class BuildCache:
         """`compute_compiler_hash` for `self.compiler`, computed once."""
         if self._compiler_hash is None:
             root = self.project_root or find_project_root(Path.cwd())
-            self._compiler_hash = compute_compiler_hash(root, self.compiler) if root else "unknown"
+            if root:
+                self._compiler_hash = compute_compiler_hash_cached(
+                    root, self.compiler, self.cache_dir)
+            else:
+                self._compiler_hash = "unknown"
         return self._compiler_hash
 
     def invalidate_if_compiler_changed(self) -> bool:

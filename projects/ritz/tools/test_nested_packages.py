@@ -319,10 +319,26 @@ class TestResolveProject:
         assert target == (WORKSPACE / "projects/ritzunit/inventory").resolve()
 
     def test_cmd_build_rejects_unknown_with_exit_1(self, rz, capsys):
-        args = SimpleNamespace(project="projects/nope", all=False,
+        args = SimpleNamespace(projects=["projects/nope"], all=False,
                                compiler="ritz0", release=False)
         assert rz.cmd_build(args) == 1
         assert "not found" in capsys.readouterr().err
+
+    def test_cmd_build_many_spawns_one_build_py(self, rz, monkeypatch):
+        """`rz build a b` runs one build.py child for all packages (AGAST #5067)."""
+        seen = []
+        monkeypatch.setattr(rz.subprocess, "run",
+                            lambda cmd, **kw: seen.append(cmd) or
+                            SimpleNamespace(returncode=0))
+        args = SimpleNamespace(projects=["projects/harland", "projects/goliath"],
+                               all=False, compiler="ritz0", release=False)
+        assert rz.cmd_build(args) == 0
+        assert len(seen) == 1
+        cmd = seen[0]
+        assert cmd[2] == "build"
+        dirs = {Path(c).resolve() for c in cmd[3:-2]}  # between build and --compiler
+        assert dirs == {(WORKSPACE / "projects" / "harland").resolve(),
+                        (WORKSPACE / "projects" / "goliath").resolve()}
 
 
 @pytest.mark.integration

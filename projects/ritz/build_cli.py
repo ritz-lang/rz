@@ -54,25 +54,32 @@ def cmd_build(args):
     profile_name = "release" if getattr(args, 'release', False) else None
     compiler = getattr(args, 'compiler', 'ritz0')
 
+    # (pkg_dir, config, invoked_as): several names build in one process
+    # (AGAST #5067), so the build modules are imported once.
+    targets = []
     if args.all:
         # Build all packages under current directory
-        targets = find_all_packages()
+        for pkg_dir, config in find_all_packages():
+            targets.append((pkg_dir, config, None))
         if not targets:
             print("No packages found (no ritz.toml files)", file=sys.stderr)
             return 1
     elif args.name:
-        # Try to find package by path or name
-        result = find_package_by_name_or_path(args.name)
-        if result:
-            targets = [result]
-        else:
-            print(f"Package '{args.name}' not found", file=sys.stderr)
-            return 1
+        # Try to find each package by path or name
+        for name in args.name:
+            result = find_package_by_name_or_path(name)
+            if result:
+                targets.append((result[0], result[1], invoked_package_path(name)))
+            else:
+                print(f"Package '{name}' not found", file=sys.stderr)
+                return 1
     else:
-        # No name specified - try current directory
+        # No name specified - try current directory. getcwd() is already
+        # resolved, so the logical (per-root output) path comes from $PWD
+        # (invoked_package_path(None)), as before the multi-name change.
         result = find_package_at(Path.cwd())
         if result:
-            targets = [result]
+            targets.append((result[0], result[1], invoked_package_path(None)))
         else:
             print("No ritz.toml found in current directory", file=sys.stderr)
             print("Usage: ritz build [path] or ritz build --all", file=sys.stderr)
@@ -82,8 +89,7 @@ def cmd_build(args):
     setup_only = True   # every failure so far was a missing tool (#2141)
     # The logical path, for the per-root output dir (#3818). --all globs
     # under the cwd, so its package paths are already unresolved.
-    invoked_as = None if args.all else invoked_package_path(args.name)
-    for pkg_dir, config in targets:
+    for pkg_dir, config, invoked_as in targets:
         # A test-only package (`[build] test_only = true`) deliberately declares
         # no [[bin]], so get_binaries() returns [] and build_package() returns an
         # empty list. That is success, not failure.
@@ -393,7 +399,9 @@ def main():
 
     # build
     build_parser = subparsers.add_parser("build", help="Build packages")
-    build_parser.add_argument("name", nargs="?", help="Package path or directory (default: current directory)")
+    build_parser.add_argument("name", nargs="*",
+                              help="Package path(s) or directory (default: current "
+                                   "directory); several build in one process (AGAST #5067)")
     build_parser.add_argument("--all", action="store_true", help="Build all packages under current directory")
     build_parser.add_argument("--release", action="store_true",
                               help="Build with release profile (optimizations enabled)")

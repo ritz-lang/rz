@@ -29,8 +29,8 @@ from cache import BuildCache, ClosureStore
 import cas
 import package_link
 from manifest import (BinaryConfig, LibraryConfig, SkippedBinary, StrayTestsDirError,
-                      discover_test_files, get_build_profile,
-                      plan_binaries, wants_convenience_link)
+                      discover_test_files, entry_function_defined_error,
+                      get_build_profile, plan_binaries, wants_convenience_link)
 from resolve import DependencySpec, package_import_namespaces, package_sources, parse_dependencies
 
 
@@ -1712,7 +1712,7 @@ def compile_package_objects(plan: package_link.Plan, all_sources: list[Path],
     return link_inputs(plan, all_sources, objects, artifact_dir)
 
 
-def compile_binary(name: str, src_path: Path, out_dir: Path, additional_sources: list[Path] = None, keep_artifacts: bool = False, use_cache: bool = True, profile: dict = None, dependencies: dict[str, DependencySpec] = None, pkg_dir: Path = None, source_roots: list[str] = None, compiler: str = "ritz0", on_rebuild=None) -> Path:
+def compile_binary(name: str, src_path: Path, out_dir: Path, additional_sources: list[Path] = None, keep_artifacts: bool = False, use_cache: bool = True, profile: dict = None, dependencies: dict[str, DependencySpec] = None, pkg_dir: Path = None, source_roots: list[str] = None, compiler: str = "ritz0", entry: str = "", entry_fn: str = "main", on_rebuild=None) -> Path:
     """Compile Ritz source file(s) to a binary.
 
     Args:
@@ -1811,6 +1811,14 @@ def compile_binary(name: str, src_path: Path, out_dir: Path, additional_sources:
     if (use_cache and provenance is not None and not compiler_changed
             and binary_is_up_to_date(bin_path, provenance)):
         return bin_path
+
+    # The entry contract's parse half, once the up-to-date shortcut has
+    # committed to a rebuild (AGAST #5067): a no-op build never parses, and a
+    # declared entry function the source does not define still fails here.
+    error = _entry_function_missing(entry, entry_fn, src_path, pkg_dir)
+    if error is not None:
+        print(f"  ✗ {error}", file=sys.stderr)
+        return None
 
     # No need to delete the old manifest here: it records the binary's own
     # sha256, so a failed or interrupted link that disturbs `bin_path` can
@@ -2400,6 +2408,16 @@ def compile_freestanding_binary(
     if (use_cache and provenance is not None and not compiler_changed
             and binary_is_up_to_date(bin_path, provenance)):
         return bin_path
+
+    # The entry contract's parse half, once the up-to-date shortcut has
+    # committed to a rebuild (AGAST #5067): a no-op build never parses, and a
+    # declared entry function the source does not define still fails here.
+    error = _entry_function_missing(bin_config.entry, bin_config.entry_fn,
+                                    bin_config.src_path, pkg_dir)
+    if error is not None:
+        print(f"  ✗ {error}", file=sys.stderr)
+        return None
+
     if on_rebuild is not None:
         on_rebuild()
 
@@ -2535,6 +2553,21 @@ class _PackageTally:
             self.setup_failed.append(target)
 
 
+def _entry_function_missing(entry: str, entry_fn: str, src_path: Path,
+                            pkg_dir: Path) -> Optional[str]:
+    """Why a declared `entry` cannot name `entry_fn`, or None to proceed.
+
+    `plan_binaries` holds only the static half of the entry contract (a hosted
+    binary names `main`). Whether the entry file defines the named function is
+    a parse, so it runs here, past the up-to-date shortcut (AGAST #5067): a
+    no-op build never parses, and a missing entry function still fails the
+    build, now in the compile step. No explicit `entry`: nothing was promised.
+    """
+    if not entry:
+        return None
+    return entry_function_defined_error(entry, entry_fn, src_path, pkg_dir)
+
+
 def _build_bin_target(bin_config: BinaryConfig, pkg_dir: Path, out_dir: Path,
                       profile: dict, **common) -> tuple[Optional[Path], bool]:
     """Build one [[bin]] and print its 🔨 line. Returns (the binary or None,
@@ -2575,7 +2608,8 @@ def _build_bin_target(bin_config: BinaryConfig, pkg_dir: Path, out_dir: Path,
         bin_path = compile_binary(
             bin_config.name, bin_config.src_path, out_dir,
             additional_sources=bin_config.additional_sources, profile=profile,
-            pkg_dir=pkg_dir, on_rebuild=announce_rebuild, **common)
+            pkg_dir=pkg_dir, entry=bin_config.entry, entry_fn=bin_config.entry_fn,
+            on_rebuild=announce_rebuild, **common)
     if not bin_path and not announced:
         # Failed before committing to a rebuild (e.g. import resolution):
         # still name the target the error belongs to.

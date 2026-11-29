@@ -185,3 +185,67 @@ def test_build_package_says_up_to_date(buildpy, kernel, capsys):
     second = capsys.readouterr().out
     assert "🔨" not in second
     assert "= kern up to date: " in second
+
+
+def _entry_pkg(tmp_path):
+    """A freestanding package whose [[bin]] declares `entry = "main::kernel_main"`."""
+    pkg = tmp_path / "entry_pkg"
+    (pkg / "src").mkdir(parents=True)
+    (pkg / "src" / "main.ritz").write_text("fn kernel_main()\n    return\n")
+    (pkg / "boot.s").write_text(".text\n.global boot_marker\nboot_marker:\n    ret\n")
+    (pkg / "link.ld").write_text("ENTRY(kernel_main)\nSECTIONS { . = 0x100000; "
+                                 ".text : { *(.text*) } }\n")
+    (pkg / "build").mkdir()
+    config = {"package": {"name": "entry_pkg"},
+              "bin": [{"name": "kern", "entry": "main::kernel_main",
+                       "freestanding": True, "target": "x86_64-unknown-none",
+                       "kern": {"linker": {"script": "link.ld"},
+                                "asm": {"files": ["boot.s"]}}}]}
+    return pkg, config
+
+
+@pytest.mark.unit
+def test_plan_binaries_never_parses_the_entry_file(buildpy, tmp_path, monkeypatch):
+    """Planning names a target's entry function without parsing its source
+    (AGAST #5067): the up-to-date check must not pay a parse first."""
+    calls = []
+    monkeypatch.setattr(buildpy, "defined_functions",
+                        lambda *a, **k: calls.append(a) or {"kernel_main"})
+    pkg, config = _entry_pkg(tmp_path)
+    plan = buildpy.plan_binaries(pkg, config)
+    assert plan.unresolved == []
+    assert calls == []
+
+
+@pytest.mark.integration
+@needs_toolchain
+def test_a_noop_build_never_parses_the_entry_file(buildpy, tmp_path, capsys, monkeypatch):
+    """AGAST #5067: confirming nothing changed is a lookup, not a parse."""
+    # Back-out producers: the entry check must fail fast, not build rld/razm.
+    monkeypatch.setenv("RITZ_OBJ_PRODUCER", "clang")
+    monkeypatch.setenv("RITZ_ASM_PRODUCER", "as")
+    monkeypatch.setenv("RITZ_LINK_PRODUCER", "ld")
+    pkg, config = _entry_pkg(tmp_path)
+    assert buildpy.build_package(pkg, config).ok
+    capsys.readouterr()
+    calls = []
+    monkeypatch.setattr(buildpy, "defined_functions",
+                        lambda *a, **k: calls.append(a) or {"kernel_main"})
+    assert buildpy.build_package(pkg, config).ok
+    assert calls == [], "a no-op build parsed the entry file"
+
+
+@pytest.mark.integration
+@needs_toolchain
+def test_a_missing_entry_function_fails_in_the_compile_step(buildpy, tmp_path, capsys, monkeypatch):
+    """AGAST #5067: the entry check moved, but a missing fn still fails."""
+    monkeypatch.setenv("RITZ_OBJ_PRODUCER", "clang")
+    monkeypatch.setenv("RITZ_ASM_PRODUCER", "as")
+    monkeypatch.setenv("RITZ_LINK_PRODUCER", "ld")
+    pkg, config = _entry_pkg(tmp_path)
+    (pkg / "src" / "main.ritz").write_text("fn other()\n    return\n")
+    result = buildpy.build_package(pkg, config)
+    assert not result.ok
+    assert "kern" in result.failed
+    err = capsys.readouterr().err
+    assert "entry" in err and "kernel_main" in err and "main.ritz" in err

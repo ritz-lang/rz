@@ -638,10 +638,12 @@ def resolve_entry_point(entry: str, pkg_dir: Path, sources: list[str]) -> tuple[
 def defined_functions(source_path: Path) -> set[str] | None:
     """The fns `source_path` defines, or None if it cannot be parsed.
 
-    Used to hold a manifest's `entry` function half to something real: a
-    named function that the declared source file does not define is a build
-    failure, not a silent fall-through to `main` (AGAST #4434). A parse
-    failure is left to the compiler, whose diagnostic is more precise.
+    Holds a manifest's `entry` function half to something real: a named
+    function that the declared source file does not define is a build failure,
+    not a silent fall-through to `main` (AGAST #4434). Called from the compile
+    step, past the up-to-date shortcut, so a no-op build never parses (AGAST
+    #5067). A parse failure is left to the compiler, whose diagnostic is more
+    precise.
     """
     ritz0_dir = Path(__file__).resolve().parent / "ritz0"
     if str(ritz0_dir) not in sys.path:
@@ -658,18 +660,32 @@ def defined_functions(source_path: Path) -> set[str] | None:
     return {item.name for item in module.items if isinstance(item, rast.FnDef)}
 
 
-def _entry_function_error(entry: str, fn_name: str, src_path: Path,
-                          pkg_dir: Path, freestanding: bool) -> str | None:
-    """Why `entry` cannot name `fn_name` in `src_path`, or None.
+def entry_function_static_error(entry: str, fn_name: str,
+                                freestanding: bool) -> str | None:
+    """Why `entry` cannot name `fn_name` regardless of the source's contents.
 
     The language has one entry convention — `main` in one of §5.7's shapes —
     so a hosted binary cannot name another function. Freestanding targets may
-    (harland's `kernel_main`/`efi_main`), but the function must still be
-    defined by the file `entry` selected.
+    (harland's `kernel_main`/`efi_main`); whether the file defines it is
+    `entry_function_defined_error`'s job, checked in the compile step where the
+    source is parsed anyway (AGAST #5067). This half needs no parse, so
+    `plan_binaries` can run it before any up-to-date check.
     """
     if not freestanding and fn_name != "main":
         return (f"entry '{entry}' names '{fn_name}'; a hosted binary's entry "
                 f"function is 'main'")
+    return None
+
+
+def entry_function_defined_error(entry: str, fn_name: str, src_path: Path,
+                                 pkg_dir: Path) -> str | None:
+    """Why `entry` cannot name `fn_name`: `src_path` does not define it.
+
+    The parse half of the entry check (AGAST #4434). Runs from the compile
+    step, after the up-to-date shortcut has committed to a rebuild, so a
+    no-op build never parses (AGAST #5067). A parse failure returns None and
+    is left to the compiler, whose diagnostic is more precise.
+    """
     defined = defined_functions(src_path)
     if defined is not None and fn_name not in defined:
         try:
@@ -814,6 +830,9 @@ class BinaryConfig:
     additional_sources: list[Path]  # Extra sources (deprecated)
     entry_fn: str = "main"       # Entry function in src_path ([[bin]] entry's
                                  # function half; `main` for a hosted binary)
+    entry: str = ""              # The full `[[bin]] entry` ("module::fn"), or
+                                 # "" when none was declared. The compile step
+                                 # checks `entry_fn` is defined (AGAST #5067).
     freestanding: bool = False   # If True, no runtime, custom linker
     target: str = ""             # Target triple (e.g., "x86_64-none-elf")
     target_os: str = ""          # Target OS for conditional compilation (e.g., "harland", "linux")
@@ -1042,6 +1061,7 @@ def plan_binaries(pkg_dir: Path, config: dict) -> BinaryPlan:
             # Read before entry resolution: whether the target is freestanding
             # decides which entry functions `entry` may name (AGAST #4434).
             freestanding = bin_entry.get("freestanding", False)
+            entry = ""   # set only by the `entry = "module::fn"` branch below
 
             # RFC #109: entry = "module::function". Both halves are honoured:
             # the module selects the source file, the function is the target's
@@ -1062,8 +1082,7 @@ def plan_binaries(pkg_dir: Path, config: dict) -> BinaryPlan:
                         name, f"could not resolve entry point '{entry}'"))
                     continue
                 src_path, entry_fn = result
-                error = _entry_function_error(entry, entry_fn, src_path,
-                                              pkg_dir, freestanding)
+                error = entry_function_static_error(entry, entry_fn, freestanding)
                 if error is not None:
                     plan.unresolved.append(SkippedBinary(name, error))
                     continue
@@ -1130,6 +1149,7 @@ def plan_binaries(pkg_dir: Path, config: dict) -> BinaryPlan:
                 src_path=src_path,
                 additional_sources=additional_sources,
                 entry_fn=entry_fn,
+                entry=entry,
                 freestanding=freestanding,
                 target=target,
                 target_os=target_os,
