@@ -419,20 +419,15 @@ def _verify_ir_enabled() -> bool:
     return os.environ.get("RITZ_VERIFY_IR", "") in ("1", "true", "yes", "on")
 
 
-def cas_module_key(src: Path, cache: BuildCache, compiler: str,
-                   object_flags: Optional[dict] = None) -> Optional[str]:
-    """Artifact-store key for one module compiled `--no-runtime` (AGAST #1808).
+def _cas_module_key_material(src: Path, cache: BuildCache, compiler: str,
+                             object_flags: Optional[dict]) -> Optional[tuple]:
+    """(key, material) for one module compiled `--no-runtime`, memoised;
+    None when it cannot be keyed (a parse error, an unidentifiable producer).
 
-    Covers the compiler fingerprint, the object flags, RITZ_VERIFY_IR (a hit
-    must not skip a verification the caller asked for), the module's source
-    and every module in its transitive import closure, resolved by the
-    context `cache.set_import_context` was given. None when the closure
-    cannot be scanned (a parse error): the caller compiles uncached and the
-    compiler reports the real error.
-
-    `object_flags` replaces the hosted object flags for a module built
-    another way (compile_freestanding_binary: its target, target_os and
-    clang flags), so the two never share an entry.
+    `material` is the key's full material (AGAST #5066): the caller records it
+    in the store's meta so a later miss of the same module can name its
+    reason. The memo key uses the full compiler hash (resolution depends on
+    the driver), while the key itself uses the codegen hash.
     """
     flags = {"compiler": compiler, "emit": "no-runtime",
              "obj": OBJ_CLANG_FLAGS if object_flags is None else object_flags,
@@ -455,20 +450,51 @@ def cas_module_key(src: Path, cache: BuildCache, compiler: str,
     src = Path(src).resolve()
     memo = {"kind": "cas_module_key", "src": str(src), "flags": flags,
             "context": cache._context_key(),
-            "compiler_fp": cache._get_current_compiler_hash()}
+            "compiler_fp": cache._get_current_compiler_hash(),
+            "codegen_fp": cache._get_current_codegen_hash()}
     hit = closure_memo_get(memo)
     if hit is not None:
-        return hit["key"]
+        return hit.get("key"), hit.get("material")
     try:
         closure = cache.get_transitive_dependencies(src)
     except Exception:
         return None
     # Persist fresh scans: a fully cached build never writes them otherwise.
     cache._save_imports_db()
-    key = _cas_key(src, closure, cache, compiler, flags)
-    if key is not None:
-        closure_memo_put(memo, {"key": key}, [src, *closure])
-    return key
+    result = _cas_key_material(src, closure, cache, compiler, flags)
+    if result is not None:
+        key, material = result
+        closure_memo_put(memo, {"key": key, "material": material}, [src, *closure])
+        return key, material
+    return None
+
+
+def cas_module_key(src: Path, cache: BuildCache, compiler: str,
+                   object_flags: Optional[dict] = None) -> Optional[str]:
+    """Artifact-store key for one module compiled `--no-runtime` (AGAST #1808).
+
+    Covers the compiler fingerprint (the codegen hash, AGAST #5066), the
+    object flags, RITZ_VERIFY_IR (a hit must not skip a verification the
+    caller asked for), the module's source and every module in its transitive
+    import closure, resolved by the context `cache.set_import_context` was
+    given. None when the closure cannot be scanned (a parse error): the
+    caller compiles uncached and the compiler reports the real error.
+
+    `object_flags` replaces the hosted object flags for a module built
+    another way (compile_freestanding_binary: its target, target_os and
+    clang flags), so the two never share an entry.
+    """
+    result = _cas_module_key_material(src, cache, compiler, object_flags)
+    return result[0] if result else None
+
+
+def cas_module_material(src: Path, cache: BuildCache, compiler: str,
+                        object_flags: Optional[dict] = None) -> Optional[dict]:
+    """The key material for one module (AGAST #5066), memoised exactly as
+    `cas_module_key` is; None when the module cannot be keyed. Callers record
+    it in the store's meta so a later miss can name its reason."""
+    result = _cas_module_key_material(src, cache, compiler, object_flags)
+    return result[1] if result else None
 
 
 # ---------------------------------------------------------------------------
@@ -600,10 +626,10 @@ def _path_bound_modules(src: Path, closure) -> List[str]:
     return sorted(bound)
 
 
-def _cas_key(src: Path, closure, cache: BuildCache, compiler: str,
-             flags: dict) -> Optional[str]:
-    """cas.module_key for `src` built by `compiler`, its imports digested the
-    way that compiler reads them. None if an import does not parse."""
+def _cas_key_material(src: Path, closure, cache: BuildCache, compiler: str,
+                      flags: dict) -> Optional[tuple]:
+    """(key, material) for `src` built by `compiler`, its imports digested
+    the way that compiler reads them. None if an import does not parse."""
     flags = dict(flags)
     bound = _path_bound_modules(src, closure)
     if bound:
@@ -620,8 +646,8 @@ def _cas_key(src: Path, closure, cache: BuildCache, compiler: str,
         flags["deps"] = module_interface.SCHEMA
         dep_digest = lambda p: module_interface.interface_hash(str(p))  # noqa: E731
     try:
-        return cas.module_key(
-            compiler_fp=cache._get_current_compiler_hash(),
+        material = cas.module_key_material(
+            compiler_fp=cache._get_current_codegen_hash(),
             source=Path(src),
             closure=[Path(p) for p in closure],
             flags=flags,
@@ -631,6 +657,15 @@ def _cas_key(src: Path, closure, cache: BuildCache, compiler: str,
         # An import that does not parse has no interface: compile uncached
         # and let the compiler report the real error.
         return None
+    return cas.material_digest(material), material
+
+
+def _cas_key(src: Path, closure, cache: BuildCache, compiler: str,
+             flags: dict) -> Optional[str]:
+    """cas.module_key for `src` built by `compiler`, its imports digested the
+    way that compiler reads them. None if an import does not parse."""
+    result = _cas_key_material(src, closure, cache, compiler, flags)
+    return result[0] if result else None
 
 
 def cas_harness_key(src: Path, closure, compiler: str) -> Optional[str]:
@@ -690,6 +725,7 @@ def cas_object(src: Path, out_obj: Path, *, project_root: Path,
     with _CAS_CONTEXT_LOCK:
         cache.set_import_context(project_root=project_root)
         key = cas_module_key(src, cache, "ritz0")
+        material = cas_module_material(src, cache, "ritz0") if key is not None else None
     ll_path = out_obj.with_suffix(".ll")
 
     def compile_it() -> Optional[str]:
@@ -719,11 +755,13 @@ def cas_object(src: Path, out_obj: Path, *, project_root: Path,
     # AGAST #1911: single-flight, so parallel callers missing on one key
     # compile it once between them.
     ident = cas.module_identity(src)
+    meta = {"module": ident, "compiler": "ritz0"}
+    if material is not None:
+        meta["material"] = material
     try:
         # AGAST #2794: fetch, so a hit gc'd before the copy rebuilds.
         cas.ArtifactStore().fetch(
-            key, "o", build_fn, out_obj, identity=ident,
-            meta={"module": ident, "compiler": "ritz0"})
+            key, "o", build_fn, out_obj, identity=ident, meta=meta)
     except cas.BuildFailed as e:
         return str(e)
     return None
@@ -1472,6 +1510,10 @@ def compile_modules(sources: list[Path], artifact_dir: Path, *, cache, store, us
         # .bc/.ll tiers, which a hit on the .o always made unreachable).
         cas_key = (cas_module_key(src, cache, compiler, target.key_flags)
                    if use_cache else None)
+        # AGAST #5066: the key's material, recorded in the store's meta so a
+        # later miss of this module names why its key is new.
+        cas_material = (cas_module_material(src, cache, compiler, target.key_flags)
+                        if cas_key is not None else None)
 
         def compile_src(src=src, ll_path=ll_path, obj_path=obj_path) -> Optional[tuple]:
             """Emit, verify and `clang -c` one module into obj_path.
@@ -1524,6 +1566,8 @@ def compile_modules(sources: list[Path], artifact_dir: Path, *, cache, store, us
             try:
                 # AGAST #2794: fetch, so a hit gc'd before the copy rebuilds.
                 meta = {"module": ident, "compiler": compiler}
+                if cas_material is not None:
+                    meta["material"] = cas_material
                 if target.freestanding:
                     meta["freestanding"] = target.key_flags
                 store.fetch(cas_key, "o", build_fn, obj_path, identity=ident, meta=meta)

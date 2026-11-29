@@ -336,6 +336,20 @@ def test_ritz1_build_step_is_parallel():
     assert "ritz1-bootstrap" in step.run or "-j" in step.run, step.run
 
 
+def test_cas_stats_log_path_names_a_gate_artifact(tmp_path, monkeypatch):
+    """AGAST #5066: under run-gate.sh (RZ_LOG set) the stats sit beside the
+    gate log and are kept; elsewhere a temp file, deleted after the summary."""
+    monkeypatch.setenv("RZ_LOG", str(tmp_path / "myroom-abc123-1.log"))
+    path, is_artifact = ci_local._cas_stats_log_path()
+    assert is_artifact
+    assert path == tmp_path / "myroom-abc123-1.cas.jsonl"
+
+    monkeypatch.delenv("RZ_LOG")
+    path2, is_artifact2 = ci_local._cas_stats_log_path()
+    assert not is_artifact2
+    path2.unlink(missing_ok=True)  # the temp file this test owns
+
+
 def test_gate_runner_defaults_to_fail_fast():
     gate = ci_local.REPO_ROOT / ".claude/skills/rz-iterate/run-gate.sh"
     if not gate.is_file():

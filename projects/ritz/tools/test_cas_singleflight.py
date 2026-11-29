@@ -142,9 +142,10 @@ def test_get_or_build_stores_every_artifact_meta_and_identity(tmp_path, private_
     assert built and path == store.path(KEY, "o")
     assert store.path(KEY, "ll").read_text() == "ir"
     assert json.loads(store.meta_path(KEY).read_text()) == {"module": "ritzlib/io.ritz"}
-    # One miss, recorded once (with the identity) for the gate summary.
+    # One miss, recorded once (with the identity) for the gate summary. No
+    # material was passed, so the reason is empty (AGAST #5066).
     assert cas.STATS.misses == 1
-    assert cas.STATS.missed == [[KEY, "o", "ritzlib/io.ritz", str(private_store)]]
+    assert cas.STATS.missed == [[KEY, "o", "ritzlib/io.ritz", str(private_store), ""]]
     leftovers = [p for p in private_store.rglob(".*") if p.is_file()]
     assert leftovers == [], f"lock or temp files left behind: {leftovers}"
 

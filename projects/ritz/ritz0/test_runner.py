@@ -528,9 +528,12 @@ def compile_dependencies(
         obj_path = os.path.join(tmpdir, f"{src_name}.o")
 
         cas_key = None
+        cas_material = None
         if ctx is not None:
             build, cache, store = ctx
             cas_key = build.cas_module_key(Path(src_key), cache, compiler)
+            if cas_key is not None:
+                cas_material = build.cas_module_material(Path(src_key), cache, compiler)
 
         def emit_ll(src=src, ll_path=ll_path) -> Optional[str]:
             """`compiler` --no-runtime of `src` into ll_path; an error, or None."""
@@ -558,8 +561,11 @@ def compile_dependencies(
             # fetch, not get_or_build + copy: gc may remove a hit before it
             # is copied out (AGAST #2809).
             try:
+                meta = {"module": ident, "compiler": compiler}
+                if cas_material is not None:
+                    meta["material"] = cas_material
                 store.fetch(cas_key, "o", build_fn, Path(obj_path), identity=ident,
-                            meta={"module": ident, "compiler": compiler})
+                            meta=meta)
             except build.cas.BuildFailed as e:
                 return None, str(e)
             ll_path = obj_path

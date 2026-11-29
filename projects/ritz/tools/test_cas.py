@@ -185,6 +185,82 @@ def test_different_flags_are_distinct_entries(tmp_path):
     assert len(keys) == 3
 
 
+# --- fingerprint narrowing (AGAST #5066) ---------------------------------
+
+
+def _copy_ritz_tree(tmp_path: Path) -> Path:
+    """A private copy of projects/ritz's Python (compiler + drivers), so a
+    test can edit a driver without touching the checkout."""
+    def ignore(d, names):
+        return [n for n in names
+                if n in ("__pycache__", ".pytest_cache", "test", "tests")
+                or (not n.endswith(".py") and not Path(d, n).is_dir())
+                or (n.startswith("test_") and n != "test_runner.py")]
+    root = tmp_path / "ritz"
+    shutil.copytree(RITZ0_DIR, root / "ritz0", ignore=ignore)
+    for f in PKG_DIR.glob("*.py"):
+        shutil.copy(f, root)
+    return root
+
+
+def _module_key(build, project_root: Path, src: Path, object_flags=None) -> str:
+    """`build.cas_module_key` on a fresh cache rooted at `project_root`."""
+    cache = build.BuildCache(project_root=project_root, compiler="ritz0")
+    cache.set_import_context(project_root=project_root)
+    return build.cas_module_key(src, cache, "ritz0", object_flags)
+
+
+def _pin_no_process(monkeypatch):
+    """Keep these pure tests subprocess-free (AGAST #3807, spawn_guard):
+    a pinned target, and clang as the producer so rllvm is never built."""
+    monkeypatch.setattr(cas, "_TARGET", "test-os/test-machine/test-clang")
+    monkeypatch.setenv("RITZ_OBJ_PRODUCER", "clang")
+
+
+@pytest.mark.unit
+def test_a_driver_edit_that_does_not_touch_codegen_keeps_the_module_key(tmp_path, monkeypatch):
+    """AGAST #5066: the key's compiler component is the codegen hash, so an
+    edit to a build-driver file (cas.py here) leaves the module key alone."""
+    _pin_no_process(monkeypatch)
+    build = importlib.import_module("build_pipeline")
+    tree = _copy_ritz_tree(tmp_path)
+    src = tmp_path / "m.ritz"
+    src.write_text("fn f() -> i32\n    1\n")
+    before = _module_key(build, tree, src)
+    (tree / "cas.py").write_text((tree / "cas.py").read_text() + "\n# driver edit\n")
+    after = _module_key(build, tree, src)
+    assert after == before, "a driver edit changed the module key"
+
+
+@pytest.mark.unit
+def test_editing_compiler_codegen_changes_the_module_key(tmp_path, monkeypatch):
+    """The other half of the split: an edit to ritz0's own codegen moves it."""
+    _pin_no_process(monkeypatch)
+    build = importlib.import_module("build_pipeline")
+    tree = _copy_ritz_tree(tmp_path)
+    src = tmp_path / "m.ritz"
+    src.write_text("fn f() -> i32\n    1\n")
+    before = _module_key(build, tree, src)
+    (tree / "ritz0" / "emitter_llvmlite.py").write_text(
+        (tree / "ritz0" / "emitter_llvmlite.py").read_text() + "\n# codegen edit\n")
+    after = _module_key(build, tree, src)
+    assert after != before, "a codegen edit did not change the module key"
+
+
+@pytest.mark.unit
+def test_a_codegen_flag_change_changes_the_module_key(tmp_path, monkeypatch):
+    """AGAST #5066: codegen flags are in the key's `flags`, so changing them
+    changes the key even with the compiler and source untouched."""
+    _pin_no_process(monkeypatch)
+    build = importlib.import_module("build_pipeline")
+    tree = _copy_ritz_tree(tmp_path)
+    src = tmp_path / "m.ritz"
+    src.write_text("fn f() -> i32\n    1\n")
+    a = _module_key(build, tree, src, object_flags={"clang": ["-O2"]})
+    b = _module_key(build, tree, src, object_flags={"clang": ["-O0"]})
+    assert a != b
+
+
 @pytest.mark.unit
 def test_target_is_part_of_the_key(tmp_path):
     t = _tree(tmp_path / "src")
@@ -235,6 +311,27 @@ def test_store_layout_and_counters(tmp_path, private_store):
     assert (cas.STATS.hits, cas.STATS.misses, cas.STATS.bytes_written) == (1, 1, 3)
     leftovers = [p for p in private_store.rglob(".*") if p.is_file()]
     assert leftovers == [], f"temp files left behind: {leftovers}"
+
+
+@pytest.mark.unit
+def test_miss_reason_names_what_changed(tmp_path, private_store):
+    """AGAST #5066: the store records why a module's key is new, by diffing
+    its material against the last build recorded for that module identity."""
+    store = cas.ArtifactStore()
+    material = {"compiler": "fp-1", "target": "t", "flags": {"opt": "-O2"},
+                "module": ["m.ritz", "src-1"], "imports": []}
+    meta = {"module": "m.ritz", "compiler": "ritz0", "material": material}
+    assert store.classify_miss("m.ritz", meta) == "new"
+    store.put_meta("k1", meta)
+    assert store.classify_miss("m.ritz", meta) == "other"
+    assert store.classify_miss("m.ritz", {"module": "m.ritz",
+                                          "material": {**material, "compiler": "fp-2"}}) == "compiler"
+    assert store.classify_miss("m.ritz", {"module": "m.ritz",
+                                          "material": {**material, "module": ["m.ritz", "src-2"]}}) == "source"
+    assert store.classify_miss("m.ritz", {"module": "m.ritz",
+                                          "material": {**material, "flags": {"opt": "-O0"}}}) == "flags"
+    assert store.classify_miss("m.ritz", {"module": "m.ritz",
+                                          "material": {**material, "target": "aarch64"}}) == "target"
 
 
 def _hammer(args):
@@ -304,6 +401,19 @@ def test_stats_log_summary_counts_interfaces(tmp_path):
     s = cas.summarise(log)
     assert (s["hits"], s["misses"], s["iface_hits"], s["iface_misses"]) == (4, 1, 6, 2)
     assert "interfaces: hits=6 misses=2" in cas.format_summary(s)[0]
+
+
+@pytest.mark.unit
+def test_stats_log_summary_counts_miss_reasons(tmp_path):
+    """AGAST #5066: the gate summary names the reason behind each miss."""
+    log = tmp_path / "cas.log"
+    recs = [{"hits": 0, "misses": 1, "missed": [["k1", "o", "a.ritz", "", "source"]]},
+            {"hits": 0, "misses": 1, "missed": [["k2", "o", "b.ritz", "", "compiler"]]},
+            {"hits": 0, "misses": 1, "missed": [["k3", "o", "c.ritz", "", "source"]]}]
+    log.write_text("".join(json.dumps(r) + "\n" for r in recs))
+    s = cas.summarise(log)
+    assert s["miss_reasons"] == {"source": 2, "compiler": 1}
+    assert "miss reasons: compiler=1 source=2" in cas.format_summary(s)[1]
 
 
 @pytest.mark.integration

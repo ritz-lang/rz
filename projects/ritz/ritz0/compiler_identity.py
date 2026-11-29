@@ -233,11 +233,20 @@ def ritz0_sources(ritz0_root) -> List[Path]:
     return [Path(parent, rel) for rel in sorted(raw)]
 
 
-def hash_ritz0_sources(ritz0_root) -> str:
-    """Hex sha256 over `ritz0_sources`: each file's relative path and bytes."""
+def hash_ritz0_sources(ritz0_root, exclude=()) -> str:
+    """Hex sha256 over `ritz0_sources`: each file's relative path and bytes.
+
+    `exclude` names relative paths (as ``ritz0_sources`` returns them, e.g.
+    ``"cas.py"``, ``"ritz0/emitter/fn_cache.py"``) that are not compiler
+    codegen: the CAS fingerprint leaves the build-driver files out of ritz0's
+    identity (AGAST #5066), while the full fingerprint keeps them.
+    """
     parent, raw = _closure(ritz0_root)
+    skip = set(exclude)
     h = hashlib.sha256(b"ritz0-sources\n")
     for rel in sorted(raw):
+        if rel in skip:
+            continue
         h.update(rel.replace(os.sep, "/").encode() + b"\0")
         h.update(raw[rel])
         h.update(b"\0")

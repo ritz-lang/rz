@@ -10,7 +10,10 @@ inputs:
 1. `BuildCache.get_transitive_dependencies`: the import closure, resolved by
    ritz0's own `ImportResolver`, with each file's direct-import scan persisted
    by content hash so a new build process re-parses only edited files.
-2. `compute_compiler_hash`: the fingerprint of the compiler (and build.py).
+2. `compute_compiler_hash`: the fingerprint of the compiler and the build
+   drivers (the import-scan store and package stamps). `compute_codegen_hash`
+   is the narrower half the CAS keys on (AGAST #5066): the compiler's own
+   codegen, so a driver edit does not change compiled output's key.
 
 AGAST #3454: BuildCache used to keep its own per-module .ll/.bc/.o store
 (`objects/`, `deps.json` and its rebuild checks). It lost its last caller when
@@ -199,7 +202,10 @@ def _compiler_identity():
 
 
 def compute_compiler_hash(project_root: Path, compiler: str = "ritz0") -> str:
-    """Fingerprint the compiler; part of every CAS key and import-scan store.
+    """Fingerprint the compiler and build drivers; the import-scan store and
+    the package stamp key on it. The CAS key no longer does (AGAST #5066):
+    it uses `compute_codegen_hash`, the part of this that changes compiled
+    output, so a driver edit does not invalidate every module.
 
     ``ritz0``: the ``RITZ0_DRIVER_FILES`` plus
     ``compiler_identity.hash_ritz0_sources``: the files ritz0's entry points
@@ -306,6 +312,40 @@ def compute_compiler_hash_cached(project_root: Path, compiler: str,
     return digest
 
 
+def compute_codegen_hash(project_root: Path, compiler: str = "ritz0") -> str:
+    """The compiler identity that changes compiled output (AGAST #5066).
+
+    The CAS key's `compiler` component: the compiler's own codegen -- ritz0's
+    sources minus the build-driver files, or the ritz1/selfhosted binary --
+    and nothing else. Codegen flags and the producer are already in the key's
+    `flags`, so a driver edit (build.py, cas.py, packages.py, ...) that does
+    not touch codegen leaves every module key unchanged. The full fingerprint
+    (`compute_compiler_hash`) stays for the import-scan store and package
+    stamps, which genuinely depend on the driver.
+    """
+    h = hashlib.sha256()
+    h.update(f"codegen-compiler={compiler}\n".encode())
+
+    if compiler == "ritz0":
+        ritz0_root = project_root / "ritz0"
+        if not ritz0_root.is_dir():
+            return h.hexdigest()
+        sources = _compiler_identity().hash_ritz0_sources(
+            ritz0_root, exclude=tuple(RITZ0_DRIVER_FILES))
+        h.update(b"ritz0-codegen\x00" + sources.encode())
+        return h.hexdigest()
+
+    if compiler in ("ritz1", "ritz1_selfhosted"):
+        binary = project_root / "ritz1" / "build" / compiler
+        if not binary.is_file():
+            return f"{compiler}-missing"
+        h.update(f"{compiler}-binary\x00".encode())
+        _hash_file_into(h, binary)
+        return h.hexdigest()
+
+    raise ValueError(f"unknown compiler: {compiler!r}")
+
+
 class BuildCache:
     """Import closures of Ritz sources, plus the compiler fingerprint.
 
@@ -319,6 +359,7 @@ class BuildCache:
         self.compiler = compiler
         self._cache_dir: Optional[Path] = None
         self._compiler_hash: Optional[str] = None
+        self._codegen_hash: Optional[str] = None
         # Import resolution context (AGAST #1832). See `set_import_context`.
         self._import_root: Optional[Path] = None
         self._import_deps: Dict[str, Tuple[Path, List[str]]] = {}
@@ -454,6 +495,14 @@ class BuildCache:
             else:
                 self._compiler_hash = "unknown"
         return self._compiler_hash
+
+    def _get_current_codegen_hash(self) -> str:
+        """`compute_codegen_hash` for `self.compiler`, computed once (AGAST
+        #5066): the CAS key's compiler component, without the build drivers."""
+        if self._codegen_hash is None:
+            root = self.project_root or find_project_root(Path.cwd())
+            self._codegen_hash = compute_codegen_hash(root, self.compiler) if root else "unknown"
+        return self._codegen_hash
 
     def invalidate_if_compiler_changed(self) -> bool:
         """Call once at the top of a build; True if the compiler changed.

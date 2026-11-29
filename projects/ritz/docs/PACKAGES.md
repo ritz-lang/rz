@@ -542,3 +542,9 @@ Each is one commit with its own tests; the order is the dependency order.
    image (one compiler per image); in a dev checkout, archives help only
    between driver edits. Narrowing the fingerprint is a CAS-wide change and
    out of scope here.
+
+   *Resolved (AGAST #5066):* the CAS narrowed its fingerprint — `cache.
+   `compute_codegen_hash` covers only what changes compiled output, so a
+   driver edit no longer invalidates the module cache. The archive **stamp
+   check** keeps the full `compute_compiler_hash` deliberately: an archive's
+   object set must be refused when any driver edit could change the build.

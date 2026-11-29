@@ -14,8 +14,10 @@ every worktree on the machine:
 
 `k` is a sha256 over everything that determines the artifact (`module_key`):
 
-* the compiler fingerprint (`cache.compute_compiler_hash`: ritz0's Python
-  tree + build.py, or the ritz1 binary),
+* the compiler fingerprint (`cache.compute_codegen_hash`, AGAST #5066: the
+  compiler's own codegen -- ritz0's Python tree minus the build-driver
+  files, or the ritz1 binary -- never the driver files, whose edits do not
+  change compiled output; the codegen flags and producer are in `flags`),
 * the target (OS, machine, clang version),
 * the flags (clang object flags, RITZ_VERIFY_IR, ...),
 * the module's identity (its path relative to the repository, so two
@@ -325,6 +327,45 @@ def target_id() -> str:
     return _TARGET
 
 
+def module_key_material(
+    *,
+    compiler_fp: str,
+    source: Path,
+    closure: Iterable[Path],
+    flags: Dict[str, object],
+    target: Optional[str] = None,
+    repo_root: Optional[Path] = None,
+    dep_digest: Optional[Callable[[Path], str]] = None,
+) -> dict:
+    """The material `module_key` digests. See the module docstring.
+
+    Split out (AGAST #5066) so a caller can record it next to the key and a
+    later miss can name *why* the key is new by diffing against the last
+    build of the same module.
+    """
+    src = Path(source).resolve()
+    digest = dep_digest if dep_digest is not None else file_sha256
+    deps = sorted(
+        (module_identity(d, repo_root), digest(d))
+        for d in {Path(d).resolve() for d in closure}
+        if d != src
+    )
+    return {
+        "schema": KEY_SCHEMA,
+        "compiler": compiler_fp,
+        "target": target if target is not None else target_id(),
+        "flags": flags,
+        "module": [module_identity(src, repo_root), file_sha256(src)],
+        "imports": deps,
+    }
+
+
+def material_digest(material: dict) -> str:
+    """The store key of one compiled module: sha256 of its material."""
+    blob = json.dumps(material, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(blob.encode()).hexdigest()
+
+
 def module_key(
     *,
     compiler_fp: str,
@@ -344,23 +385,9 @@ def module_key(
     edit to an import does not change the key. The caller must put which
     digest it used into `flags`.
     """
-    src = Path(source).resolve()
-    digest = dep_digest if dep_digest is not None else file_sha256
-    deps = sorted(
-        (module_identity(d, repo_root), digest(d))
-        for d in {Path(d).resolve() for d in closure}
-        if d != src
-    )
-    material = {
-        "schema": KEY_SCHEMA,
-        "compiler": compiler_fp,
-        "target": target if target is not None else target_id(),
-        "flags": flags,
-        "module": [module_identity(src, repo_root), file_sha256(src)],
-        "imports": deps,
-    }
-    blob = json.dumps(material, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(blob.encode()).hexdigest()
+    return material_digest(module_key_material(
+        compiler_fp=compiler_fp, source=source, closure=closure, flags=flags,
+        target=target, repo_root=repo_root, dep_digest=dep_digest))
 
 
 # ============================================================================
@@ -372,7 +399,10 @@ class Stats:
         self.hits = 0
         self.misses = 0
         self.bytes_written = 0
-        self.missed: List[List[str]] = []  # [key, ext, identity, store root]
+        # [key, ext, identity, store root, reason]. `reason` (AGAST #5066) is
+        # "new" (first compile in this store), "source", "compiler", "flags"
+        # or "target": what changed since the store's last build of the module.
+        self.missed: List[List[str]] = []
         # Builds whose build_fn raised: nothing stored, so not a miss (a miss
         # is a compile whose result the next run hits). A module that does
         # not compile fails on every run; on an unchanged tree these are the
@@ -467,6 +497,50 @@ class ArtifactStore:
     def meta_path(self, key: str) -> Path:
         return self.root / "meta" / key[:2] / f"{key}.json"
 
+    def _module_index_path(self, identity: str) -> Path:
+        """The last material recorded for one module identity (AGAST #5066)."""
+        h = hashlib.sha256(identity.encode()).hexdigest()
+        return self.root / "meta" / "by_module" / h[:2] / f"{h}.json"
+
+    def _record_module_build(self, module: str, meta: dict) -> None:
+        """Best-effort: remember `module`'s latest material for `classify_miss`."""
+        material = meta.get("material")
+        if not isinstance(material, dict):
+            return
+        try:
+            _atomic_write(self._module_index_path(module),
+                          json.dumps({"material": material}, sort_keys=True).encode())
+        except OSError:
+            pass  # an index is a diagnostic; never fail a build over it
+
+    def classify_miss(self, identity: str, meta: dict) -> str:
+        """Why this module's key is new, against the store's last build of it.
+
+        Diff `meta["material"]` (the key material the caller records next to
+        the key, AGAST #5066) against the store's per-module index. Best
+        effort: no record (a fresh store, a gc'd entry) answers "new", and a
+        caller that recorded no material answers "".
+        """
+        cur = meta.get("material") if isinstance(meta, dict) else None
+        if not isinstance(cur, dict):
+            return ""
+        try:
+            prev = json.loads(self._module_index_path(identity).read_text())
+        except (OSError, ValueError, AttributeError):
+            return "new"
+        pm = prev.get("material")
+        if not isinstance(pm, dict):
+            return "new"
+        if pm.get("compiler") != cur.get("compiler"):
+            return "compiler"
+        if pm.get("module") != cur.get("module") or pm.get("imports") != cur.get("imports"):
+            return "source"
+        if pm.get("flags") != cur.get("flags"):
+            return "flags"
+        if pm.get("target") != cur.get("target"):
+            return "target"
+        return "other"
+
     def get(self, key: str, ext: str) -> Optional[Path]:
         """The stored artifact, or None. Counts a hit or a miss."""
         p = self.path(key, ext)
@@ -475,18 +549,22 @@ class ArtifactStore:
         STATS.misses += 1
         return None
 
-    def put(self, key: str, ext: str, src: Path, identity: str = "") -> Path:
+    def put(self, key: str, ext: str, src: Path, identity: str = "",
+            reason: str = "") -> Path:
         """Store a copy of `src` under (key, ext), atomically."""
         dst = self.path(key, ext)
         STATS.bytes_written += _atomic_copy(Path(src), dst)
         if identity:
             # The store root too: test sessions use private stores, and one
             # compile per store is not a double compile (AGAST #1911).
-            STATS.missed.append([key, ext, identity, str(self.root)])
+            STATS.missed.append([key, ext, identity, str(self.root), reason])
         return dst
 
     def put_meta(self, key: str, meta: dict) -> None:
         _atomic_write(self.meta_path(key), json.dumps(meta, indent=1, sort_keys=True).encode())
+        module = meta.get("module") if isinstance(meta, dict) else None
+        if module:
+            self._record_module_build(module, meta)
 
     def lock_path(self, key: str) -> Path:
         """The per-key single-flight lock (AGAST #1911). A dotfile next to the
@@ -531,8 +609,10 @@ class ArtifactStore:
                 STATS.misses += 1
                 if ext not in files:
                     raise ValueError(f"build_fn for {key[:12]} produced {sorted(files)}, not {ext!r}")
+                reason = self.classify_miss(identity, meta) if meta is not None else ""
                 for e in files:
-                    self.put(key, e, files[e], identity=identity if e == ext else "")
+                    self.put(key, e, files[e], identity=identity if e == ext else "",
+                             reason=reason if e == ext else "")
                 if meta is not None:
                     self.put_meta(key, meta)
                 # Unlinked while held, and only once the entry exists: anyone
@@ -782,6 +862,7 @@ def summarise(log: Path) -> dict:
     hits = misses = written = procs = iface_hits = iface_misses = 0
     seen: Dict[tuple, List[str]] = {}
     failed: Dict[str, str] = {}
+    reasons: Dict[str, int] = {}
     for line in Path(log).read_text().splitlines():
         try:
             rec = json.loads(line)
@@ -793,9 +874,15 @@ def summarise(log: Path) -> dict:
         written += rec.get("bytes_written", 0)
         iface_hits += rec.get("iface_hits", 0)
         iface_misses += rec.get("iface_misses", 0)
-        for key, ext, ident, *root in rec.get("missed", []):
-            # Records from before AGAST #1911 carry no store root.
-            seen.setdefault((key, ext, root[0] if root else ""), []).append(ident)
+        for entry in rec.get("missed", []):
+            # Records from before AGAST #1911 carry no store root; records
+            # from before AGAST #5066 carry no reason.
+            key, ext, ident = entry[0], entry[1], entry[2]
+            root = entry[3] if len(entry) > 3 else ""
+            reason = entry[4] if len(entry) > 4 else ""
+            seen.setdefault((key, ext, root), []).append(ident)
+            if reason:
+                reasons[reason] = reasons.get(reason, 0) + 1
         for key, ext, ident, *_root in rec.get("failed", []):
             failed[f"{key[:12]}.{ext}"] = ident
     # Per store: a key compiled once in each of two stores (a pytest
@@ -805,7 +892,8 @@ def summarise(log: Path) -> dict:
     return {"processes": procs, "hits": hits, "misses": misses,
             "bytes_written": written, "compiled": len(seen),
             "compiled_more_than_once": dup, "failed_builds": failed,
-            "iface_hits": iface_hits, "iface_misses": iface_misses}
+            "iface_hits": iface_hits, "iface_misses": iface_misses,
+            "miss_reasons": reasons}
 
 
 def format_summary(res: dict) -> List[str]:
@@ -815,6 +903,10 @@ def format_summary(res: dict) -> List[str]:
              f"failed={len(res['failed_builds'])} bytes_written={res['bytes_written']}"
              f" interfaces: hits={res.get('iface_hits', 0)}"
              f" misses={res.get('iface_misses', 0)}"]
+    reasons = res.get("miss_reasons") or {}
+    if reasons:
+        lines.append("  miss reasons: " + " ".join(
+            f"{r}={n}" for r, n in sorted(reasons.items())))
     lines += [f"  compiled more than once: {ident} ({k})"
               for k, ident in sorted(res["compiled_more_than_once"].items())]
     lines += [f"  failed to build: {ident} ({k})"

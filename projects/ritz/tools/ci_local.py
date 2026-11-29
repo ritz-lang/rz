@@ -353,6 +353,24 @@ def print_cas_summary(log: Path) -> None:
     print("\n".join(cas.format_summary(cas.summarise(log))))
 
 
+def _cas_stats_log_path() -> tuple[Path, bool]:
+    """`(path, is_gate_artifact)` for this run's per-miss stats log (AGAST #5066).
+
+    Under run-gate.sh the gate log is `$RZ_LOG` in the gate-logs dir, and the
+    stats sit beside it as `<gate log minus .log>.cas.jsonl`, kept after the
+    summary so every gate leaves its miss evidence (the old temp file was
+    deleted with the summary). Elsewhere (CI, a hand-run) a temp file, deleted
+    after the summary, as before.
+    """
+    log = os.environ.get("RZ_LOG")
+    if log:
+        p = Path(log)
+        return p.with_name(p.stem + ".cas.jsonl"), True
+    fd, name = tempfile.mkstemp(prefix="ritz-cas-stats-", suffix=".jsonl")
+    os.close(fd)
+    return Path(name), False
+
+
 def trim_cas() -> None:
     """AGAST #1894: the periodic trim. Every gate ends by bounding the shared
     store to $RITZ_CACHE_MAX_BYTES (default cas.DEFAULT_GC_BYTES), least
@@ -560,11 +578,10 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     cas_log = None
+    cas_log_is_artifact = False
     if not args.dry_run and not os.environ.get("RITZ_CAS_STATS_LOG"):
-        fd, name = tempfile.mkstemp(prefix="ritz-cas-stats-", suffix=".jsonl")
-        os.close(fd)
-        cas_log = Path(name)
-        os.environ["RITZ_CAS_STATS_LOG"] = name  # inherited by every step
+        cas_log, cas_log_is_artifact = _cas_stats_log_path()
+        os.environ["RITZ_CAS_STATS_LOG"] = str(cas_log)  # inherited by every step
 
     failures: list[str] = []
     setup_errors: list[str] = []
@@ -667,7 +684,10 @@ def main(argv: list[str] | None = None) -> int:
     print_timings(timings)
     if cas_log is not None:
         print_cas_summary(cas_log)
-        cas_log.unlink(missing_ok=True)
+        if cas_log_is_artifact:
+            print(f"[ritz-cas] gate: per-miss stats kept at {cas_log}")
+        else:
+            cas_log.unlink(missing_ok=True)
         trim_cas()
     if not_run:
         # Named, never silent: a fail-fast run asserts less than a full one.

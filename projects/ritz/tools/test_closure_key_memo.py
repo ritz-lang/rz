@@ -48,6 +48,10 @@ def private_store(tmp_path, monkeypatch):
     # `clang --version`: pin it, or whichever pure test computes a key first
     # starts a process (AGAST #4092, spawn_guard).
     monkeypatch.setattr(cas, "_TARGET", "test-os/test-machine/test-clang")
+    # clang as the producer: an `object_flags` test's -O0 must not route to
+    # rllvm and rebuild the shared tool (a driver edit makes it "stale"), which
+    # would pollute this private store with key memos (AGAST #5066).
+    monkeypatch.setenv("RITZ_OBJ_PRODUCER", "clang")
     return root
 
 
@@ -166,8 +170,8 @@ def test_a_deleted_closure_file_is_a_memo_miss(tmp_path, monkeypatch, buildpy):
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("change", ["verify_ir", "object_flags", "compiler_fp",
-                                    "interfaces_off", "import_context"])
+@pytest.mark.parametrize("change", ["verify_ir", "object_flags", "codegen_fp",
+                                    "driver_fp", "interfaces_off", "import_context"])
 def test_the_memo_is_keyed_on_everything_but_the_closure(tmp_path, monkeypatch, buildpy,
                                                          change, private_store):
     pkg = _pkg(tmp_path)
@@ -178,7 +182,13 @@ def test_the_memo_is_keyed_on_everything_but_the_closure(tmp_path, monkeypatch, 
         monkeypatch.setenv("RITZ_VERIFY_IR", "1")
     elif change == "object_flags":
         kw["object_flags"] = ["-c", "-O0"]
-    elif change == "compiler_fp":
+    elif change == "codegen_fp":
+        # AGAST #5066: the key's compiler component is the codegen hash.
+        monkeypatch.setattr(cache_mod.BuildCache, "_get_current_codegen_hash",
+                            lambda self: "another-codegen")
+    elif change == "driver_fp":
+        # The memo keys on the full hash (resolution depends on the driver),
+        # so a driver change makes a new memo entry but leaves the key alone.
         monkeypatch.setattr(cache_mod.BuildCache, "_get_current_compiler_hash",
                             lambda self: "another-compiler")
     elif change == "interfaces_off":
@@ -187,10 +197,10 @@ def test_the_memo_is_keyed_on_everything_but_the_closure(tmp_path, monkeypatch, 
         monkeypatch.setenv("RITZ_PATH", str(tmp_path / "elsewhere"))
     changed = _key(buildpy, tmp_path, pkg, a, **kw)
     assert changed == _unmemoised(buildpy, tmp_path, pkg, a, monkeypatch, **kw)
-    # Its own memo entry. Another RITZ_PATH resolves this closure the same
-    # way, so only there is the key itself unchanged.
+    # Its own memo entry. Another RITZ_PATH (or a driver edit) resolves this
+    # closure the same way, so only there is the key itself unchanged.
     assert len(list(private_store.rglob(f"*.{buildpy.KEY_MEMO_EXT}"))) == 2
-    assert (changed == base) == (change == "import_context")
+    assert (changed == base) == (change in ("import_context", "driver_fp"))
 
 
 @pytest.mark.unit
@@ -212,10 +222,10 @@ def test_a_key_that_could_not_be_computed_is_not_memoised(tmp_path, monkeypatch,
     even with the closure unchanged."""
     pkg = _pkg(tmp_path)
     a = pkg / "src" / "a.ritz"
-    real = buildpy._cas_key
-    monkeypatch.setattr(buildpy, "_cas_key", lambda *a, **kw: None)
+    real = buildpy._cas_key_material
+    monkeypatch.setattr(buildpy, "_cas_key_material", lambda *a, **kw: None)
     assert _key(buildpy, tmp_path, pkg, a) is None
-    monkeypatch.setattr(buildpy, "_cas_key", real)
+    monkeypatch.setattr(buildpy, "_cas_key_material", real)
     assert _key(buildpy, tmp_path, pkg, a) is not None
 
 
