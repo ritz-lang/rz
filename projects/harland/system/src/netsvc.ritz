@@ -278,6 +278,13 @@ pub struct NetSvc<N: Nic>
     # This pass's frames since its last flush point, and its flush points.
     rx_batch: i64
     rx_flushes: i64
+    # The interrupt is masked by a pass and not armed since: a poll pass
+    # (AGAST #4877) masks it only when it is not, so a pass that finds
+    # nothing writes no register.
+    masked: bool
+    # Requests the app exchanges consumed and events they were posted, for
+    # progress(): a poll pass that moved none of them found no work.
+    app_moves: u64
     rand: u32
     counters: NetCounters
     out: FrameBytes                  # where a frame is built while no TX buffer is free
@@ -328,6 +335,8 @@ impl<N: Nic> NetSvc<N>
         self.rx_more = false
         self.rx_batch = 0
         self.rx_flushes = 0
+        self.masked = false
+        self.app_moves = 0
         self.rand = seed
         if self.rand == 0
             self.rand = 0x6E657464           # "netd": xorshift needs a non-zero state
@@ -392,6 +401,29 @@ impl<N: Nic> NetSvc<N>
     # point, arm the interrupt and check RX once more before netd parks.
     pub fn service(self: @&NetSvc<N>, now: u64)
         self.nic.irq_mask()
+        self.masked = true
+        self.drain_pass(now)
+        if not self.rx_more
+            self.rearm(now)
+
+    # One poll pass (AGAST #4877, RING2_NET.md "Polling on a dedicated
+    # core"): service's pass with the interrupt left masked, masked here
+    # only if a park armed it since. Whether it found work: a frame
+    # received or sent, an app request taken or an event posted. A pass
+    # that found nothing wrote no register (tx_kick rings only for what
+    # was submitted), so netd on its own AP can spin on it.
+    pub fn poll(self: @&NetSvc<N>, now: u64) -> bool
+        let before: u64 = self.progress()
+        if not self.masked
+            self.nic.irq_mask()
+            self.masked = true
+        self.drain_pass(now)
+        self.progress() != before
+
+    # The body both passes share: queued frames out, RX drained with its
+    # flush points, the timers and the app exchanges, queued frames out
+    # again, and one doorbell.
+    fn drain_pass(self: @&NetSvc<N>, now: u64)
         self.rx_more = false
         self.rx_batch = 0
         self.rx_flushes = 0
@@ -401,8 +433,11 @@ impl<N: Nic> NetSvc<N>
         self.apps_pass(now)
         self.flush()
         self.nic.tx_kick()
-        if not self.rx_more
-            self.rearm(now)
+
+    # A count that grows with every frame received, sent or queued and
+    # every app request taken or event posted.
+    fn progress(self: @NetSvc<N>) -> u64
+        self.counters.rx_frames + self.counters.tx_frames + self.counters.tx_queued + self.app_moves
 
     # Whether the last pass stopped at its last flush point: netd yields
     # after its wait (which checks once, deadline 0) so others run before
@@ -667,6 +702,7 @@ impl<N: Nic> NetSvc<N>
     fn rearm(self: @&NetSvc<N>, now: u64)
         while true
             self.nic.irq_arm(self.irq_on())
+            self.masked = false
             if self.pend_count > 0
                 let waiting: i64 = self.pend_count
                 self.flush()
@@ -677,6 +713,7 @@ impl<N: Nic> NetSvc<N>
                 Some(x) => x
                 None => return
             self.nic.irq_mask()
+            self.masked = true
             self.rx_take(f, now)
             self.rx_drain(now)
             self.flush()
@@ -937,6 +974,7 @@ impl<N: Nic> NetSvc<N>
             let took = req.take(d, @&self.req_buf)
             self.apps[a].req = req
             self.apps[a].taken += 1
+            self.app_moves += 1
             match took
                 AppTake.Desc(desc, len) => self.dispatch(a, desc, len, now)
                 AppTake.Rejected(_) =>
@@ -1066,6 +1104,7 @@ impl<N: Nic> NetSvc<N>
             match r
                 AppPublish.Done =>
                     self.apps[a].posted += 1
+                    self.app_moves += 1
                 AppPublish.Full => return
                 AppPublish.BadLength => pass
                 AppPublish.Close(_) =>
@@ -1095,6 +1134,7 @@ impl<N: Nic> NetSvc<N>
         match ev.publish(EV_DATAGRAM, 0, o.handle, src_port, 0, ip_bytes(src), payload)
             AppPublish.Done =>
                 self.apps[a].posted += 1
+                self.app_moves += 1
             AppPublish.Full =>
                 self.apps[a].counters.ev_drops += 1
             AppPublish.BadLength =>

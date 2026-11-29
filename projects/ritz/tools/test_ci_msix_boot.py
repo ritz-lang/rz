@@ -34,6 +34,7 @@ Run with:
 from __future__ import annotations
 
 import importlib.util
+import re
 import os
 import shutil
 import socket
@@ -271,6 +272,23 @@ DMA_RUN_POOL = r"[nic-dma] DrvDmaAlloc: pid 2, 16 page(s) at IOVA 0x1000007000 i
 NIC_DMA = r"[virtio-net] device DMA: 602 bytes received into granted IOVA 68719507456\n"
 NIC_DMA_OK = NIC_DOMAIN + NIC_FAULT_RECORD + NIC_FAULT + NIC_ALLOWED + DMA_RUN_RING + DMA_RUN_POOL + NIC_DMA
 RING1_PARKED = r"[net-ring1] /bin/netd pid 2 parked: generation 2 published\n"
+# netd on a dedicated AP (AGAST #4877): the kernel pins it to the last AP
+# (cpu 3 at -smp 4), aims the NIC's MSI-X there, and netd polls there; in
+# the busy-BSP window (\\harland\\netd-busy) the wire's echoes are all
+# answered while the BSP spins with interrupts off.
+NETD_ON_AP = r"[net-ring1] /bin/netd pid 2 on cpu 3\n"
+NETD_AIMED = r"[msix] NIC entries 0-2 aimed at cpu 3 (APIC ID 3) for netd\n"
+NETD_POLLS = r"[netd] polling on cpu 3: parks after 75 us idle\n"
+BUSY_DONE = r"[net-latency] done owner=netd-busy switches=13 cr3=0 syscalls=13 parks=13\n"
+NETD_AP_OK = NETD_ON_AP + NETD_AIMED + NETD_POLLS + BUSY_DONE
+# The wire's verdict (tools/net_latency_wire.py's JSON line): the stub in
+# the tree prints $FAKE_BUSY_JSON, or this.
+BUSY_ANSWERED = '{"owner": "netd-busy", "ip": "10.0.2.15", "warmup": 2, "sent": 10, "received": 10, "lost": 0}'
+WIRE_STUB = r"""import os, sys
+with open(os.environ["STUB_WIRE_LOG"], "a") as f:
+    f.write(" ".join(sys.argv[1:]) + "\n")
+print(os.environ.get("FAKE_BUSY_JSON", %r))
+""" % BUSY_ANSWERED
 DRIVER_UP = r"[virtio-net] up: MAC published, 32 RX buffers posted\n"
 # The frame-seat handoff (AGAST #4744, #4875): after the self-test window
 # the kernel spawns nothing, tries one DHCPRELEASE, and hands the seat to
@@ -327,7 +345,8 @@ KERNEL_NIC_UP = r"[virtio-net] Initialization complete!\n"
 SHELL_OK = (RING1_PARKED + SEAT_OK).replace(r"\n", "\r\n")
 VTD_OK = (NVME_TABLE.replace(PCI_PORT_IO, "") + IR_ON + TE_ON + NET_MODERN + NIC_DMA_OK + NIC_ON
           + RING1_PARKED + NET_PLATFORM + RX_CAPPED + DRIVER_UP + DHCP_OK + TX_BURST_OK + interrupts(8)
-          + driver_parks(41) + NVME_OK + BLK_MODERN + BLK_ON + INPUT_ON + blk_waits() + SEAT_OK + RESTART_OK + SUITE_PASSED)
+          + driver_parks(41) + NVME_OK + BLK_MODERN + BLK_ON + INPUT_ON + blk_waits() + SEAT_OK + NETD_AP_OK + RESTART_OK
+          + SUITE_PASSED)
 
 
 # The e1000e boot (AGAST #4893): the same machine as vtd with QEMU's 82574L
@@ -353,7 +372,8 @@ def e1000e_parks(p: int) -> str:
 
 E1000E_OK = (NVME_TABLE.replace(PCI_PORT_IO, "") + IR_ON + TE_ON + E1000E_PROBE + E1000E_DMA_OK + E1000E_ON
              + E1000E_BAR0 + RING1_PARKED + E1000E_UP + DHCP_OK + TX_BURST_OK + e1000e_interrupts(9)
-             + e1000e_parks(24) + NVME_OK + BLK_MODERN + BLK_ON + INPUT_ON + blk_waits() + SEAT_OK + RESTART_OK + SUITE_PASSED)
+             + e1000e_parks(24) + NVME_OK + BLK_MODERN + BLK_ON + INPUT_ON + blk_waits() + SEAT_OK + NETD_AP_OK + RESTART_OK
+             + SUITE_PASSED)
 SHELL_E1000E_OK = (RING1_PARKED + E1000E_UP + SEAT_OK).replace(r"\n", "\r\n")
 
 
@@ -408,6 +428,7 @@ def tree(tmp_path):
     tools.mkdir(parents=True)
     shutil.copy(REPO / MSIX_SCRIPT, tools / "test_msix_boot.sh")
     shutil.copy(REPO / SESSION_SCRIPT, tools / "shell_session.py")
+    (tools / "net_latency_wire.py").write_text(WIRE_STUB)
     (tools / "mkinitramfs.py").write_text(MKINITRAMFS_STUB)
     for rel in (
         "projects/harland/build/debug/harland.elf",
@@ -456,6 +477,7 @@ def _run(tree, serial: str = "", *, qemu=True, qemu_img=True, full_path=True,
         "BOOT_TIMEOUT": "3",
         "OVMF_CODE": str(tree["ovmf"]),
         "STUB_LOG": str(tree["tmp"] / "stub.log"),
+        "STUB_WIRE_LOG": str(tree["tmp"] / "wire.log"),
         "FAKE_SERIAL": serial,
         "FAKE_SERIAL_VTD": VTD_OK,
         "FAKE_SERIAL_E1000E": E1000E_OK,
@@ -634,8 +656,60 @@ def test_boots_pc_then_q35_with_the_nic_behind_intel_iommu(tree):
             in vtd)
     # the same devices on both
     for dev in ("virtio-blk-pci,drive=initramfs,disable-legacy=on", "-device virtio-keyboard-pci",
-                "-device nvme,serial=harland-msix", "-netdev user,id=net0"):
+                "-device nvme,serial=harland-msix"):
         assert dev in pc and dev in vtd, dev
+    assert "-netdev user,id=net0" in pc
+
+
+@pytest.mark.integration
+def test_translating_boots_put_the_nic_on_a_hub_with_the_wire(tree):
+    """AGAST #4877: the vtd and e1000e boots' NIC sits on a QEMU hub with
+    slirp and a dgram netdev, the busy-BSP window's wire, which is told the
+    same two ports and waits for the netd-busy ready line. The pc boot and
+    the shell boots keep the plain user netdev."""
+    r = _run(tree, PASSED)
+    assert r.returncode == 0, r.stdout + r.stderr
+    pc, vtd, shell, e1k, _e1k_shell = (tree["tmp"] / "stub.log").read_text().splitlines()
+    wires = (tree["tmp"] / "wire.log").read_text().splitlines()
+    assert len(wires) == 2
+    for boot, wire in ((vtd, wires[0]), (e1k, wires[1])):
+        assert "-netdev hubport,id=net0,hubid=0 " in boot
+        assert "-netdev user,id=slirp0 -netdev hubport,id=hp1,hubid=0,netdev=slirp0 " in boot
+        m = re.search(r"dgram,id=wire0,local.type=inet,local.host=127.0.0.1,local.port=(\d+),"
+                      r"remote.type=inet,remote.host=127.0.0.1,remote.port=(\d+)", boot)
+        assert m, boot
+        assert f"--listen {m.group(2)} --qemu {m.group(1)} " in wire
+        assert "--owner netd-busy " in wire
+    for boot in (pc, shell):
+        assert "dgram" not in boot and "-netdev user,id=net0" in boot
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "serial, wire, want",
+    [
+        (VTD_OK.replace(NETD_ON_AP, r"[net-ring1] /bin/netd pid 2 on cpu 0\n"), None,
+         "netd was not pinned to an AP"),
+        (VTD_OK.replace(NETD_AIMED, ""), None, "the NIC's MSI-X was not aimed at netd's cpu 3"),
+        (VTD_OK.replace(NETD_POLLS, r"[netd] polling on cpu 3: never parks (netd-spin)\n"), None,
+         "netd did not report polling on cpu 3"),
+        (VTD_OK.replace(BUSY_DONE, ""), None, "the busy-BSP window did not open and close"),
+        (VTD_OK, BUSY_ANSWERED.replace('"received": 10, "lost": 0', '"received": 0, "lost": 10'),
+         "netd did not answer every echo while the BSP was busy"),
+        (VTD_OK, '{"owner": "netd-busy", "error": "no ready line"}',
+         "netd did not answer every echo while the BSP was busy"),
+    ],
+    ids=["netd-on-the-bsp", "msix-not-aimed", "netd-spins-by-default", "no-busy-window",
+         "echoes-lost-while-the-bsp-is-busy", "no-ready-line"],
+)
+def test_netd_on_its_ap_check_fails(tree, serial, wire, want):
+    """AGAST #4877: each part of netd on a dedicated AP is its own verdict."""
+    extra = {"FAKE_SERIAL_VTD": serial}
+    if wire is not None:
+        extra["FAKE_BUSY_JSON"] = wire
+    r = _run(tree, PASSED, env_extra=extra)
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert want in r.stdout
 
 
 @pytest.mark.integration

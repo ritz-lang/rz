@@ -118,7 +118,7 @@ def test_kernel_main_runs_steps_1_to_4_before_the_diagnostics_and_init():
     assert main.index("boot_process_tests(") < main.index("net_ring1_boot(kernel_tail)")
     assert "postinit_diagnostics(" not in main and "run_init()" not in main
     tail = _fn_body(_code(MAIN), "kernel_tail")
-    assert tail.index("net_ring1_spawn()") < tail.index("postinit_diagnostics(") < tail.index("run_init()")
+    assert tail.index("net_ring1_spawn(boot_option(HARLAND_BOOT_FLAG_NETD_SPIN))") < tail.index("postinit_diagnostics(") < tail.index("run_init()")
 
 
 @pytest.mark.unit
@@ -157,11 +157,14 @@ def test_spawn_grants_before_netd_runs_and_starts_the_scheduler_once():
     assert "sched_is_running()" in body.split("\n", 2)[1]     # a second call does nothing
     netd = _fn_body(_code(RING1), "ring1_spawn_netd")
     obj = netd.index("ring1_device_object(g)")
-    spawn = netd.index('process_spawn_program("/bin/netd")')
+    # #4877: held, granted, then started on its home; the first park is a
+    # deadline (test_harland_netd_ap.py).
+    spawn = netd.index('process_spawn_program_held("/bin/netd")')
     detach = netd.index("proc_detach(pid)")
     grant = netd.index("ring1_grant_to(pid, obj, g, true)")
-    yields = netd.index("sched_yield()\n        yields = yields + 1")
-    assert obj < spawn < detach < grant < yields
+    start = netd.index("match process_start_on(pid, home)")
+    yields = netd.index("while not ring1_parked(pid) and not deadline_passed(deadline)\n        sched_yield()")
+    assert obj < spawn < detach < grant < start < yields
     assert "sched_start(" not in netd
     # Step 4 once, after steps 2-3 whatever they did: pid 1 exists, so
     # run_init starts no scheduler of its own (AGAST #4893: a boot with no
@@ -233,10 +236,12 @@ def test_the_device_object_is_bound_to_the_domain_and_recorded_for_quiesce():
 @pytest.mark.unit
 def test_a_kernel_spawned_program_inherits_no_capabilities():
     body = _fn_body(_code(PROCESS), "process_spawn_program")
-    assert "errno_result(spawn_process(path, 0, 0, false, PROC_BSP_CPU, None))" in body
+    assert "errno_result(spawn_process(path, 0, 0, false, PROC_BSP_CPU, true, None))" in body
+    held = _fn_body(_code(PROCESS), "process_spawn_program_held")
+    assert "errno_result(spawn_process(path, 0, 0, false, PROC_BSP_CPU, false, None))" in held
     assert "spawn_child_begin(parent_pid, inherit_caps, stdio)" in _fn_body(_code(PROCESS), "spawn_process")
     # sys_spawn's children still inherit
-    assert "spawn_process(path, argc, argv_bytes, true, PROC_BSP_CPU, Some(spawn_stdio_inherit()))" in _fn_body(_code(PROCESS), "spawn_and_block")
+    assert "spawn_process(path, argc, argv_bytes, true, PROC_BSP_CPU, true, Some(spawn_stdio_inherit()))" in _fn_body(_code(PROCESS), "spawn_and_block")
 
 
 @pytest.mark.unit
