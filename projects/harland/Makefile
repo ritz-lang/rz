@@ -34,10 +34,12 @@ build: kernel
 # Build targets
 # ============================================================================
 
-# Build kernel using rz workspace CLI
+# Build kernel using rz workspace CLI. COMPILER=ritz0|ritz1|ritz1_selfhosted
+# picks the compiler (indium's Makefile passes its own, AGAST #5039); unset,
+# rz's default.
 kernel:
 	@echo "=== Building Harland Kernel ==="
-	../../rz build harland
+	../../rz build harland $(if $(COMPILER),--compiler $(COMPILER))
 	@# Copy to expected locations for test scripts. No `|| true`: a missing
 	@# image is a build failure, not something to discover in a boot timeout.
 	@mkdir -p $(BUILD_DIR)

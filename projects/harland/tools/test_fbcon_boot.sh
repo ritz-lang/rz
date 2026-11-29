@@ -66,7 +66,7 @@ if [ "${SKIP_BUILD:-0}" != "1" ]; then
     done
     bash "$STAGE" --build-only
     brc=$?
-    [ "$brc" -eq 3 ] && { echo "SETUP ERROR: building the initramfs packages: a toolchain binary or docker is missing" >&2; exit 3; }
+    [ "$brc" -eq 3 ] && { echo "SETUP ERROR: building the initramfs packages: a toolchain binary is missing" >&2; exit 3; }
     [ "$brc" -eq 0 ] || { echo "FAIL: building the initramfs packages failed"; exit 1; }
 fi
 

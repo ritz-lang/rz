@@ -25,6 +25,7 @@ Run with:
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -190,32 +191,24 @@ def fake_world(tmp_path: Path):
     assert "rzsh" in pkgs, pkgs
     staged = []
     for pkg, *fields in entries:
-        # A compiler= entry (Buddhafinger, AGAST #4834) is built in the
-        # builder image, whose /out is <pkg>/build/builder; its bin= fields
-        # name the ELFs and their /bin names.
-        pinned = any(f.startswith("compiler=") for f in fields)
-        d = pkgs_root / pkg / "build" / ("builder/build/debug" if pinned else "debug")
+        # A compiler= entry (Buddhafinger, AGAST #4834) builds with ritz1
+        # (#5039), whatever COMPILER says; its bin= fields name the ELFs and
+        # their /bin names.
+        pinned = [f.split("=", 1)[1] for f in fields if f.startswith("compiler=")]
+        d = pkgs_root / pkg / "build" / "debug"
         d.mkdir(parents=True)
         bins = [f[4:].split(":") for f in fields if f.startswith("bin=")]
         # A nested package (harland/system) builds into its own dir; its
         # fake ELF takes the last path component.
         for src, dest in bins or [(Path(pkg).name, Path(pkg).name)]:
             (d / f"{src}.elf").write_bytes(b"\x7fELF fake")
-            Path(f"{d / src}.elf.manifest.json").write_text('{"compiler": "ritz1_selfhosted"}')
+            Path(f"{d / src}.elf.manifest.json").write_text(
+                json.dumps({"compiler": pinned[0] if pinned else "ritz0"}))
             staged.append(f"{dest}.elf")
     bindir = tmp_path / "bin"
     bindir.mkdir()
-    # The builder run (run_builder_package.sh ... OUT): the stager empties
-    # OUT first, so the fake writes the /out above again.
-    pinned_bins = " ".join(
-        f.split("=", 1)[1].split(":")[0]
-        for _, *fields in entries if any(x.startswith("compiler=") for x in fields)
-        for f in fields if f.startswith("bin=")
-    )
-    _exe(bindir / "builder-run",
-         'echo "builder $*" >> "$RZ_LOG"\nd="${@: -1}/build/debug"; mkdir -p "$d"\n'
-         f'for n in {pinned_bins}; do printf "\\177ELF fake" > "$d/$n.elf"\n'
-         '  echo \'{"compiler": "ritz1_selfhosted"}\' > "$d/$n.elf.manifest.json"; done\n')
+    # The stager brings ritz1 up to date for the ritz1 entry: logged, not run.
+    _exe(bindir / "make-ritz1", 'echo "make ritz1" >> "$RZ_LOG"\n')
     log = tmp_path / "rz.log"
     rz = bindir / "rz"
     _exe(rz, f'echo "$*" >> {log}\nfor p in $FAIL_PKGS; do [ "$2" = "$p" ] && exit 1; done\nexit 0\n')
@@ -235,8 +228,7 @@ def fake_world(tmp_path: Path):
         BUILD_DIR=str(build),
         FAIL_PKGS="",
         RZ_LOG=str(log),
-        RZ_BUILDER_IMAGE="rz-builder:fake",
-        RZ_BUILDER_RUN=str(bindir / "builder-run"),
+        RITZ1_MAKE=str(bindir / "make-ritz1"),
     )
     return {"env": env, "log": log, "pkgs_root": pkgs_root, "build": build, "pkgs": pkgs,
             "staged": staged}

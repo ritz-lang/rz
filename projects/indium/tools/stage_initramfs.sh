@@ -10,15 +10,12 @@
 # initramfs.pkgs: one package per line, `#` starts a comment, then optional
 # fields:
 #
-#   compiler=ritz1_selfhosted  build it with the builder image's
-#                              ritz1_selfhosted (projects/builder), whatever
-#                              the default compiler: the package builds with
-#                              that compiler only (Buddhafinger, #4813). The
-#                              image comes from projects/builder/
-#                              resolve_image.sh (local, ghcr, or built: the
-#                              compiler bootstrap is the image's, never
-#                              staging's). The run goes to
-#                              <pkg>/build/builder/ (the image's /out).
+#   compiler=ritz1             build it with ritz1 whatever COMPILER says:
+#                              the package builds with a ritz1 compiler only
+#                              (Buddhafinger, #4813). Built on this host, as
+#                              every other entry is (AGAST #5039; until then
+#                              the builder image's ritz1_selfhosted, which is
+#                              now only the bootstrap's fixed-point check).
 #   bin=SRC[:DEST]             stage only these ELFs, SRC.elf as DEST.elf
 #                              (/bin/DEST); repeatable. Without it, every
 #                              build/debug/*.elf of the package.
@@ -38,18 +35,19 @@
 #                    its work dir later
 #   --list           print each entry's package name, one per line
 #
+# Whenever a build here uses ritz1 (a compiler=ritz1 entry, or COMPILER=
+# ritz1), ritz1 is brought up to date first, once: `make -C projects/ritz
+# ritz1`, a no-op when it is current, so a stale ritz1 never builds the image.
+#
 # Environment: COMPILER, the compiler for entries without compiler= (unset:
 # rz's default); RZ_CLI (default <repo>/rz) and PKGS_ROOT (default
 # <repo>/projects), which tools/test_harland_userland.py points at fakes;
-# RZ_BUILDER_IMAGE, the image to use (default: projects/builder/
-# resolve_image.sh's); RZ_BUILDER_RUN (default .github/scripts/
-# run_builder_package.sh, from the repo root), the
-# command that runs one package in the image; RZ_BUILDER_CAS (default
-# ${XDG_CACHE_HOME:-~/.cache}/rz-builder-cas), its persistent CAS (#4857).
+# RITZ1_MAKE (default `make -C <repo>/projects/ritz ritz1`), the command
+# that brings ritz1 up to date.
 #
-# Exit: 0 staged; 1 a build failed, a package built no ELF, a named bin is
-# missing, a manifest names the wrong compiler, or a bad entry; 2 usage;
-# 3 a toolchain binary or docker is missing (a SETUP ERROR).
+# Exit: 0 staged; 1 a build failed (ritz1's included), a package built no
+# ELF, a named bin is missing, a manifest names the wrong compiler, or a bad
+# entry; 2 usage; 3 a toolchain binary is missing (a SETUP ERROR).
 
 set -u
 
@@ -94,6 +92,32 @@ if [ "$stage_out" -eq 1 ]; then
     rm -rf "$bin_dir" && mkdir -p "$bin_dir" || { echo "FAIL: can't create $bin_dir"; exit 1; }
 fi
 
+# Each entry's package, compiler pin and bin= fields, checked before any
+# build: a bad entry fails before ritz1 or anything else is built.
+PKG=() PIN=() BINS=()
+for e in "${ENTRIES[@]}"; do
+    set -- $e
+    pkg="$1"; shift
+    pin="" bins=""
+    for f in "$@"; do
+        case "$f" in
+            compiler=ritz1) pin=ritz1 ;;
+            compiler=*) echo "FAIL: $pkg: $f: only compiler=ritz1 can be pinned"; exit 1 ;;
+            bin=?*) bins="$bins ${f#bin=}" ;;
+            *) echo "FAIL: $pkg: unknown field '$f' in $PKGS_FILE"; exit 1 ;;
+        esac
+    done
+    PKG+=("$pkg") PIN+=("$pin") BINS+=("$bins")
+done
+
+if [ "$build" -eq 1 ]; then
+    case " ${PIN[*]} ${COMPILER:-} " in
+        *" ritz1 "*)
+            echo "=== Bringing ritz1 up to date ==="
+            ${RITZ1_MAKE:-make -C "$PROJECTS_DIR/ritz" ritz1} || { echo "FAIL: ritz1 did not build"; exit 1; } ;;
+    esac
+fi
+
 # manifest_compiler FILE: the compiler a build manifest names, or "".
 manifest_compiler() {
     python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("compiler", ""))' "$1" 2>/dev/null
@@ -114,51 +138,21 @@ stage() {
 }
 
 rc=0
-for e in "${ENTRIES[@]}"; do
-    set -- $e
-    pkg="$1"; shift
-    pin="" bins=()
-    for f in "$@"; do
-        case "$f" in
-            compiler=ritz1_selfhosted) pin="${f#compiler=}" ;;
-            compiler=*) echo "FAIL: $pkg: $f: only compiler=ritz1_selfhosted (the builder image's) can be pinned"; exit 1 ;;
-            bin=?*) bins+=("${f#bin=}") ;;
-            *) echo "FAIL: $pkg: unknown field '$f' in $PKGS_FILE"; exit 1 ;;
-        esac
-    done
+for i in "${!PKG[@]}"; do
+    pkg="${PKG[$i]}" pin="${PIN[$i]}"
+    read -ra bins <<< "${BINS[$i]}"
     # A pinned entry's manifest must always name its pin: the stale
-    # build/debug of a default-compiler build must never pass as it.
+    # build/debug of another compiler's build must never pass as it.
     want="${pin:-$check}"
+    compiler="${pin:-${COMPILER:-}}"
 
-    if [ -n "$pin" ]; then
-        # The image's /out: build/<profile>/ is the package build tree.
-        out_dir="$PKGS_ROOT/$pkg/build/builder"
-        debug_dir="$out_dir/build/debug"
-        if [ "$build" -eq 1 ]; then
-            if [ -n "${RZ_BUILDER_IMAGE:-}" ]; then
-                image="$RZ_BUILDER_IMAGE" irc=0
-            else
-                image="$(bash "$ROOT_DIR/projects/builder/resolve_image.sh")"
-                irc=$?
-            fi
-            [ "$irc" -eq "$EXIT_SETUP" ] && exit "$EXIT_SETUP"
-            [ "$irc" -eq 0 ] || { echo "FAIL: no builder image for $pkg"; exit 1; }
-            echo "=== Building $pkg with $pin in $image ==="
-            rm -rf "$out_dir"
-            cas="${RZ_BUILDER_CAS:-${XDG_CACHE_HOME:-$HOME/.cache}/rz-builder-cas}"
-            (cd "$ROOT_DIR" && ${RZ_BUILDER_RUN:-bash .github/scripts/run_builder_package.sh} \
-                --build-only --cache "$cas" "$image" "projects/$pkg" "$out_dir") \
-                || { echo "FAIL: build of $pkg in the builder image failed"; exit 1; }
-        fi
-    else
-        debug_dir="$PKGS_ROOT/$pkg/build/debug"
-        if [ "$build" -eq 1 ]; then
-            echo "=== Building $pkg ==="
-            "$RZ_CLI" build "$pkg" ${COMPILER:+--compiler "$COMPILER"}
-            brc=$?
-            [ "$brc" -eq "$EXIT_SETUP" ] && { echo "SETUP ERROR: build of $pkg: a toolchain binary is missing" >&2; exit "$EXIT_SETUP"; }
-            [ "$brc" -eq 0 ] || { echo "FAIL: build of $pkg failed"; exit 1; }
-        fi
+    debug_dir="$PKGS_ROOT/$pkg/build/debug"
+    if [ "$build" -eq 1 ]; then
+        echo "=== Building $pkg${compiler:+ with $compiler} ==="
+        "$RZ_CLI" build "$pkg" ${compiler:+--compiler "$compiler"}
+        brc=$?
+        [ "$brc" -eq "$EXIT_SETUP" ] && { echo "SETUP ERROR: build of $pkg: a toolchain binary is missing" >&2; exit "$EXIT_SETUP"; }
+        [ "$brc" -eq 0 ] || { echo "FAIL: build of $pkg failed"; exit 1; }
     fi
 
     [ "$stage_out" -eq 1 ] || continue

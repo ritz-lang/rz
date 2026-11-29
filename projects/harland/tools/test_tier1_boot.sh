@@ -185,7 +185,7 @@ if [ "${SKIP_BUILD:-0}" != "1" ]; then
     done
     COMPILER="$COMPILER" bash "$STAGE" --build-only
     brc=$?
-    [ "$brc" -eq 3 ] && { echo "SETUP ERROR: building the initramfs packages: a toolchain binary or docker is missing" >&2; exit 3; }
+    [ "$brc" -eq 3 ] && { echo "SETUP ERROR: building the initramfs packages: a toolchain binary is missing" >&2; exit 3; }
     [ "$brc" -eq 0 ] || { echo "FAIL: building the initramfs packages failed"; exit 1; }
 fi
 
@@ -204,8 +204,8 @@ python3 "$HARLAND_DIR/tools/check_no_red_zone.py" "$KERNEL_ELF" || exit 1
 # compiler; the build directory does not, so without this SKIP_BUILD, or a
 # build/debug a ritz0 build left behind, would boot and pass as ritz1's image.
 # The initramfs ELFs are checked as they are staged (stage_initramfs.sh
-# --check-compiler, below): a compiler= entry (Buddhafinger, the builder
-# image's ritz1_selfhosted, AGAST #4834) must name its own compiler instead.
+# --check-compiler, below): a compiler= entry (Buddhafinger, ritz1, AGAST
+# #4834, #5039) must name its own compiler instead.
 if [ -n "$COMPILER" ]; then
     BOOT_BINS=("$KERNEL_ELF" "$LOADER_EFI")
     for f in "${BOOT_BINS[@]}"; do

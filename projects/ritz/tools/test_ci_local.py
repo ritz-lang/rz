@@ -627,9 +627,9 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
     test_ci_usb_boot.py) and on its plain-MSI and polled fallbacks (#4891;
     test_ci_usb_boot.py), and Buddhafinger on harland's serial console
     (#4833, a step of its own since #4920; tools/test_harland_console.sh
-    exits 3 only for a missing tool). So does resolving the builder image the boots
-    stage Buddhafinger with (#4834; projects/builder/resolve_image.sh: 3
-    only for a missing docker). A new step here must make the same promise."""
+    exits 3 only for a missing tool). So does building the ritz1 the boots
+    stage Buddhafinger with (#4834, #5039: `make -C projects/ritz ritz1`,
+    which never exits 3). A new step here must make the same promise."""
     steps = [s for s in ci_local.load_steps() if s.job == "build-all" and not s.is_setup]
     assert [s.run.strip().splitlines()[-1] for s in steps] == [
         BUILD_ALL,
@@ -642,7 +642,7 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
         "bash projects/valet/test/test_static_conn.sh",
         "bash projects/valet/test/test_cli.sh",
         "python3 projects/ritz/tools/smoke_stack",
-        "bash projects/builder/resolve_image.sh",
+        "make -C projects/ritz ritz1",
         # The tier1 step ends with its KVM boot (#4612; SKIP, exit 0, without
         # /dev/kvm; exit 3 only for the same missing tools).
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" '

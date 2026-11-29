@@ -1,14 +1,14 @@
 #!/bin/bash
 # Buddhafinger's Harland acceptance test (AGAST #4833, #4835; docs/
 # BUDDHAFINGER_PROPOSAL.md, "Harland acceptance"): the editor, built by
-# ritz1_selfhosted, run from rzsh on the serial console under QEMU.
+# ritz1, run from rzsh on the serial console under QEMU.
 #
 # The image is the packaged Indium image (AGAST #4834): every package in
 # indium/initramfs.pkgs, built and staged by indium/tools/stage_initramfs.sh
 # as indium's Makefile stages them, with init_interactive as /bin/init (the
 # interactive shell's, tools/test_shell_boot.sh in harland). The editor is
-# initramfs.pkgs' buddhafinger entry: the builder image's ritz1_selfhosted
-# builds it, and its Harland ELFs are /bin/buddhafinger and /bin/bf-save-contract
+# initramfs.pkgs' buddhafinger entry: ritz1 builds it (AGAST #5039), and its
+# Harland ELFs are /bin/buddhafinger and /bin/bf-save-contract
 # (the save contract, platform/save_contract.ritz). tools/harland_console.py plays
 # one session per boot; the storage disk (the second virtio-blk: /var's
 # goliath image) is the same qcow2 throughout, so each boot is a reboot of
@@ -82,7 +82,7 @@ fi
 
 # The kernel with rz's default compiler, as the shell boot builds it; the
 # initramfs packages through indium's stager, each with the compiler its
-# entry names (the editor: the builder image's ritz1_selfhosted, #4813).
+# entry names (the editor: ritz1, #4813, #5039).
 STAGE="$PROJECTS_DIR/indium/tools/stage_initramfs.sh"
 if [ "${SKIP_BUILD:-0}" != "1" ]; then
     (cd "$ROOT_DIR" && ./rz build harland)
@@ -91,7 +91,7 @@ if [ "${SKIP_BUILD:-0}" != "1" ]; then
     [ "$brc" -eq 0 ] || { echo "FAIL: build of harland failed"; exit 1; }
     bash "$STAGE" --build-only
     brc=$?
-    [ "$brc" -eq "$EXIT_SETUP" ] && setup_error "building the initramfs packages: a toolchain binary or docker is missing"
+    [ "$brc" -eq "$EXIT_SETUP" ] && setup_error "building the initramfs packages: a toolchain binary is missing"
     [ "$brc" -eq 0 ] || { echo "FAIL: building the initramfs packages failed"; exit 1; }
 fi
 
@@ -113,10 +113,10 @@ done
 # The stager already refuses a compiler= entry built by anything else; this
 # says so in the log, and fails if initramfs.pkgs ever drops the pin.
 for f in "$EDITOR_ELF" "$CONTRACT_ELF"; do
-    grep -q '"compiler": *"ritz1_selfhosted"' "$f.manifest.json" \
-        || { echo "FAIL: the packaged /bin/$(basename "$f" .elf) was not built by ritz1_selfhosted"; exit 1; }
+    grep -q '"compiler": *"ritz1"' "$f.manifest.json" \
+        || { echo "FAIL: the packaged /bin/$(basename "$f" .elf) was not built by ritz1"; exit 1; }
 done
-echo "packaged: /bin/buddhafinger and /bin/bf-save-contract built by ritz1_selfhosted"
+echo "packaged: /bin/buddhafinger and /bin/bf-save-contract built by ritz1"
 # Harland never sets CR4.OSXSAVE/XCR0, so a VEX or EVEX instruction is #UD
 # in any process (AGAST #4912, #4965: the builder's editor copied structs
 # with %ymm on an AVX-512 build host and died at startup). Every packaged
