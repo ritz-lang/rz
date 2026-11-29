@@ -1,11 +1,12 @@
 # Packages: source plus a prebuilt archive
 
-**Status:** Approved design (AGAST #4859, epic #4858), landing in slices
+**Status:** Approved design (AGAST #4859, epic #4858), landed in slices
 (see "Slices"): 1 (identity, #4863), 2 (ritzlib's `ritz.toml`, #4864), 3
 (`ritz-package.toml`, `rz pack`, `rz install`, the `{ version = … }`
-dependency kind, #4865: `projects/ritz/packages.py`) and 4 (the link swap,
-#4866: `projects/ritz/package_link.py`) are in. What's left is slice 5: the
-builder image and Indium shipping packed trees.
+dependency kind, #4865: `projects/ritz/packages.py`), 4 (the link swap,
+#4866: `projects/ritz/package_link.py`) and 5 (the builder image ships
+packed ritzlib and ritzunit, with a `harland-user` ritzlib archive, #4867:
+`projects/builder/pack_tree.py`).
 
 **Amends** [`design/PACKAGING_RFC.md`](design/PACKAGING_RFC.md) §3.2
 ("Libraries are always source"). Source stays the artefact of record: a
@@ -71,6 +72,14 @@ A **profile** is one value of `Target.key_flags` (`build_pipeline.py:1045`):
 `None` is `hosted` (`OBJ_CLANG_FLAGS` = `-c -O2 -fPIC -ffreestanding
 -fno-builtin`), and each freestanding target (harland kernel, Indium user
 programs, UEFI) is `<target_os>-<first 8 hex of sha256(key_flags)>`. The
+`rz pack --profile` names them `hosted` and `harland-user` (Indium's,
+prism's and buddhafinger's Harland ELFs: `target_os = "harland"`, `pic =
+true`; `packages.FREESTANDING_PROFILES`), and the archive records the
+`<target_os>-<k8>` its consumers look up. A module that compiles for one OS
+only is named in its `[[lib]]`'s `only_for = { linux = [...] }`, and a
+freestanding archive for another OS leaves it out: ritzlib's io_uring,
+sockets, processes and clocks are not in its Harland archive. A Harland
+build that reached one would fail compiling it from source too. The
 `[profile.*]` opt-level, debug and lto settings are not a profile axis: they
 reach only the link (`link_hosted` :1443-1450), never the objects, so one
 `hosted` archive serves debug and release builds alike. `-march=native` is a
@@ -368,23 +377,34 @@ covers.
 
 ### Consumers
 
-- **Builder image** (`projects/builder`). `stage_tree.py` copies ritzlib and
-  ritzunit as sources today, and every container compiles both again
-  (`entrypoint.sh:250`, a fresh `$WS/cas`). The image build runs `rz pack`
-  for ritzlib and ritzunit with the image's own `ritz1_selfhosted`, `hosted`
-  and the harland profiles, and stages the *packed* trees at their usual
-  paths. Packed with the image's compiler, the stamp always matches inside
-  that image; a checkout mounted as `$RZ_ROOT` (#4847) brings its own
-  unpacked ritzlib, so the image's archives never meet another tree's
-  source. Every buddhafinger build and test in the image then compiles only
-  buddhafinger.
+- **Builder image** (`projects/builder`, done in #4867). The bootstrap
+  stage runs `pack_tree.py` on the staged tree: `rz pack` of ritzlib
+  (`hosted`, `harland-user`) and then ritzunit (`hosted`, packed against
+  that ritzlib) with the image's own `ritz1_selfhosted` and driver, each
+  installed under `/rz/packages` (the image's `RITZ_PACKAGES`, which
+  ritzunit's packed `ritz.toml` needs: it names ritzlib by version) and
+  moved to its usual path, the install directory left as a link to it.
+  Packed with the image's compiler, the stamp always matches inside that
+  image; a checkout mounted as `$RZ_ROOT` (#4847) brings its own unpacked
+  ritzlib, so the image's archives never meet another tree's source.
+  ritzunit's `inventory` demo package and `examples/` don't ship: under
+  the marker they would be named as ritzunit's modules.
+  One more input decides a `harland-user` object's key: the rllvm that
+  writes it (`producers.obj_identity`). Every container used to build rllvm
+  and razm itself, so `pack_tree.py` builds both once with
+  `ritz1_selfhosted`, ships them as `/rz/producers/{rllvm,razm}` and names
+  them in `RITZ_RLLVM` / `RITZ_RAZM`. Pack runs with the same pair, and a
+  container no longer builds either. A mounted checkout drops both
+  variables and builds its own (`entrypoint.sh`).
+  buddhafinger's build and tests in the image (its two Harland ELFs
+  included) compile only buddhafinger (§6, "Measured in the image").
 - **Indium staging** (`projects/indium/initramfs.pkgs`, staged by
-  `projects/indium/tools/stage_initramfs.sh`; buddhafinger's entry builds in
-  the builder image, AGAST #4834). Each listed package builds its ELFs freestanding and
-  compiles ritzlib for Harland again. With a harland-user archive in the
-  ritzlib package, each package compiles only its own modules. In-tree,
-  `make -C projects/indium` would `rz pack ritzlib --profile harland-user`
-  into `build/packages` once per compiler and point `RITZ_PACKAGES` there.
+  `projects/indium/tools/stage_initramfs.sh`). In the builder image
+  (buddhafinger's entry, AGAST #4834) the Harland ELFs link ritzlib's
+  `harland-user` archive. In a dev checkout they compile ritzlib from
+  source: the checkout's ritzlib has no marker, and by §2 an in-tree build
+  is exactly today's. A pack there would also go stale at every driver
+  edit (open question 3), so it would pay only between edits.
 
 ## 6. Measured payoff
 
@@ -416,6 +436,23 @@ to its `.ritz` source, which accounts for about 95% of the wall time.
 - These are one package's numbers. The saving per run is roughly fixed (the
   ritzlib + ritzunit closure a package reaches), so it is a large share for
   small packages and a small one for big ones.
+
+### Measured in the image (#4867)
+
+buddhafinger in the builder image, cold (private CAS), mounted read-only,
+`rz build` and `rz test` under `ritz1_selfhosted`, on skronk-2 (48 CPUs),
+2026-11-29:
+
+| Image | Wall | Compiled |
+|---|---|---|
+| before (b454b4be: sources only) | 57.0 s, 54.5 s | 186 modules: buddhafinger's, ritzlib's and ritzunit's; rllvm built |
+| packed ritzlib and ritzunit | 40 s | buddhafinger's only; no producer built |
+| packed, changed compiler (falls back) | 46 s | buddhafinger's, ritzlib's and ritzunit's; same binary, same 495 tests |
+
+The doc's estimate was 45 s to 22 s on huburght. On this host the run
+starts nearer 55 s and ends at 40 s: the packages' compiles (6 s here) and
+rllvm's build are gone, and what is left is buddhafinger's own
+modules and its 24 test binaries (the suite alone is about 25 s).
 
 ## Slices (filed after the OK)
 
@@ -474,7 +511,22 @@ Each is one commit with its own tests; the order is the dependency order.
 5. **Consumers.** The builder image ships packed ritzlib and ritzunit;
    Indium packs a harland-user ritzlib. Epic done: buddhafinger builds and
    tests against the installed package, links the archive, matches the
-   source build, and a compiler mismatch falls back.
+   source build, and a compiler mismatch falls back. Done (#4867):
+   `projects/builder/pack_tree.py`, tested by
+   `tools/test_builder_pack_tree.py` and, in the image, by
+   `projects/builder/test.sh`. As built: `rz pack --profile harland-user`
+   (`packages.FREESTANDING_PROFILES`; `compile_library` takes the
+   `Target`), `[[lib]] only_for` (§1) for ritzlib's Linux-only modules,
+   and the image's prebuilt rllvm and razm (§5, "Builder image").
+   `summary.json` gains `packages` (each package's swap, from the build
+   log) and `cas.by_package` (each package's compiled modules: none when
+   its archive was linked). test.sh checks that hello's cold run compiles
+   no ritzlib or ritzunit module and builds no producer, and that a changed
+   compiler refuses both archives and links the same binary. buddhafinger
+   gets the same two checks, plus equal test counts and both wall times.
+   It now ships ritz1's keyword table (`stage_tree.DATA_FILES`), which
+   buddhafinger's `test_lexer.ritz` reads, so its tests pass in the image
+   and not only against a mounted checkout.
 
 ## Open questions for Aaron
 

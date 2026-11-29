@@ -20,6 +20,13 @@
 #   - with a cache mounted (RZ_BUILDER_CACHE), a second run of hello
 #     compiles nothing and gives the same binary, and a changed compiler
 #     misses into a store of its own; a read-only cache runs uncached;
+#   - ritzlib and ritzunit are packed (AGAST #4867): hello's cold run links
+#     their archives and compiles none of their modules; the changed
+#     compiler refuses them, compiles both from source and links the same
+#     binary;
+#   - buddhafinger, mounted read-only, builds and tests cold against the
+#     packed ritzlib, and again with a changed compiler (from source): same
+#     binary, same test counts, both wall times printed;
 #   - a package that does not compile exits non-zero, with summary.json ok false;
 #   - with the commit's tree mounted as RZ_ROOT, an in-tree package outside
 #     projects/ builds with the image's compiler and the mount is unchanged;
@@ -232,6 +239,16 @@ else
     bad "cache: cold rc=$cold_rc $cold, warm rc=$warm_rc $warm (compiled, tests, hits), same binary: $same_bin"
     sed 's/^/     | /' "$work/warm.log" | tail -20
 fi
+# The cold run links the packed archives (pack_tree.py): ritzlib for the
+# binary, ritzlib and ritzunit for the test, and compiles none of theirs.
+# Nor does it build rllvm or razm: the image ships them (RITZ_RLLVM).
+cold_pkgs=$(cas_field cold '(s["packages"].get("ritzlib", {}).get("linked"), s["cas"]["by_package"])')
+if [[ $cold_pkgs == "('prebuilt', {})" ]] && ! grep -q '🔨 building \(rllvm\|razm\)' "$work/cold.log"; then
+    ok "packages: hello's cold run links the prebuilt ritzlib, compiles no ritzlib or ritzunit module and builds no producer"
+else
+    bad "packages: hello's cold run (ritzlib linked, modules compiled per package) = $cold_pkgs"
+    grep '📦\|🔨 building' "$work/cold.log" | sed 's/^/     | /'
+fi
 read -r other_rc _ < <(cached_hello other \
     'cp /rz/projects/ritz/ritz1/build/ritz1_selfhosted /tmp/r1 && printf x >> /tmp/r1 && RITZ1=/tmp/r1 exec rz-builder /src/projects/hello')
 other=$(cas_field other '(s["cas"]["compiled"] > 0, s["test"]["passed"])')
@@ -246,6 +263,17 @@ else
     bad "cache: changed compiler rc=$other_rc $other (compiled any, tests), $stores store(s), $locks lock(s)"
     sed 's/^/     | /' "$work/other.log" | tail -20
 fi
+# The changed compiler refuses the archives (their compiler_fp is the
+# image's) and compiles both packages from source; the binary is the same.
+other_pkgs=$(cas_field other '(s["packages"]["ritzlib"]["linked"], "packed by ritz1_selfhosted" in s["packages"]["ritzlib"].get("reason", ""), sorted(s["cas"]["by_package"]))')
+same_other=$(cmp -s "$work/cold-out/bin/hello" "$work/other-out/bin/hello" && echo yes || echo no)
+if [[ $other_pkgs == "('source', True, ['ritzlib', 'ritzunit'])" && $same_other == yes ]]; then
+    ok "packages: a changed compiler compiles ritzlib and ritzunit from source, and links the same hello"
+else
+    bad "packages: changed compiler (ritzlib linked, reason names the packer, packages compiled) = $other_pkgs, same binary: $same_other"
+    grep '📦' "$work/other-out/build.log" | sed 's/^/     | /'
+fi
+
 # A cache it can't write (huburght's volume before the repo is trusted, or a
 # misowned mount) runs uncached with a warning, never fails the package.
 mkdir -p "$work/ro-out"
@@ -260,6 +288,47 @@ if [[ $ro_rc -eq 0 && $ro == "(True, 1)" ]] && grep -q 'running uncached' "$work
 else
     bad "cache: read-only cache rc=$ro_rc $ro (compiled any, tests)"
     sed 's/^/     | /' "$work/ro.log" | tail -20
+fi
+
+# buddhafinger (AGAST #4867, the epic's consumer), mounted read-only from
+# the commit's tree, on a cold private CAS: against the packed ritzlib, then
+# with a changed compiler, which refuses the archives and compiles ritzlib
+# and ritzunit from source as every container did before. Same binary, same
+# test counts. The two wall times are the before/after of a cold container.
+mkdir -p "$work/bf"
+tar -C "$work/bf" -xf "$work/context.tar" projects/buddhafinger
+bf_run() {  # <name> [RITZ1 of a changed compiler]: prints "<rc> <seconds>"
+    mkdir -p "$work/$1-out"
+    local -a ep=() cmd=(/src/projects/buddhafinger)
+    if [[ -n ${2:-} ]]; then
+        ep=(--entrypoint bash)
+        cmd=(-c 'cp /rz/projects/ritz/ritz1/build/ritz1_selfhosted /tmp/r1 && printf x >> /tmp/r1 && RITZ1=/tmp/r1 exec rz-builder /src/projects/buddhafinger')
+    fi
+    local t0=$SECONDS
+    docker run --rm --network=none --security-opt seccomp=unconfined \
+        -v "$work/bf/projects/buddhafinger:/src/projects/buddhafinger:ro" \
+        -v "$work/$1-out:/out" "${ep[@]}" "$tag" "${cmd[@]}" >"$work/$1.log" 2>&1
+    echo "$? $((SECONDS - t0))"
+}
+read -r bf_rc bf_s < <(bf_run bf-prebuilt)
+read -r bfsrc_rc bfsrc_s < <(bf_run bf-source changed)
+bf=$(cas_field bf-prebuilt '(s["ok"], s["packages"]["ritzlib"]["linked"], s["cas"]["by_package"], s["test"]["passed"])')
+bfsrc=$(cas_field bf-source '(s["ok"], s["packages"]["ritzlib"]["linked"], sorted(s["cas"]["by_package"]), s["test"]["passed"])')
+bf_tests=$(cas_field bf-prebuilt 's["test"]["passed"]')
+bfsrc_tests=$(cas_field bf-source 's["test"]["passed"]')
+same_bf=$(cmp -s "$work/bf-prebuilt-out/bin/buddhafinger" "$work/bf-source-out/bin/buddhafinger" && echo yes || echo no)
+echo "buddhafinger cold container: ${bf_s}s against the packed ritzlib, ${bfsrc_s}s compiling ritzlib and ritzunit from source"
+if [[ $bf_rc -eq 0 && $bf == "(True, 'prebuilt', {}, $bf_tests)" && $bf_tests =~ ^[1-9] ]]; then
+    ok "buddhafinger builds and tests ($bf_tests tests) against the packed ritzlib, compiling none of ritzlib or ritzunit, in ${bf_s}s cold"
+else
+    bad "buddhafinger against the packed ritzlib: rc=$bf_rc (ok, ritzlib linked, packages compiled, tests) = $bf"
+    sed 's/^/     | /' "$work/bf-prebuilt.log" | tail -30
+fi
+if [[ $bfsrc_rc -eq 0 && $bfsrc == "(True, 'source', ['ritzlib', 'ritzunit'], $bf_tests)" && $same_bf == yes ]]; then
+    ok "buddhafinger with a changed compiler compiles ritzlib and ritzunit from source (${bfsrc_s}s cold): same binary, same $bfsrc_tests tests"
+else
+    bad "buddhafinger with a changed compiler: rc=$bfsrc_rc (ok, ritzlib linked, packages compiled, tests) = $bfsrc, same binary: $same_bf"
+    sed 's/^/     | /' "$work/bf-source.log" | tail -30
 fi
 
 # A package that does not compile: non-zero exit, summary.json ok false.

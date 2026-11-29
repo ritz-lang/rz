@@ -438,3 +438,85 @@ def test_packages_py_is_in_every_compiler_fingerprint(tmp_path, compiler):
     before = compute_compiler_hash(tmp_path, compiler)
     (tmp_path / "packages.py").write_text("# v2")
     assert compute_compiler_hash(tmp_path, compiler) != before
+
+
+# --- freestanding profiles (AGAST #4867) -------------------------------------
+
+#: Every package whose Harland user programs link ritzlib: indium's
+#: initramfs.pkgs (indium, prism, buddhafinger) and harland/system's netd.
+HARLAND_USER_PACKAGES = ["indium", "prism", "buddhafinger"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("project", HARLAND_USER_PACKAGES)
+def test_harland_user_is_the_profile_every_harland_user_bin_compiles_for(project):
+    """`--profile harland-user` archives objects under the very key flags a
+    Harland user [[bin]] compiles with (build_pipeline.freestanding_target),
+    so its build finds that archive (package_link.profile_name)."""
+    import build_pipeline as bp
+    import package_link
+    pkg = RITZ.parent / project
+    plan = manifest.plan_binaries(pkg, manifest.load(pkg / "ritz.toml"))
+    user = [b for b in plan.buildable if b.target_os == "harland" and b.pic]
+    assert user, f"{project}: no Harland user [[bin]]"
+    want = packages.profile_target("harland-user").key_flags
+    for b in user:
+        assert bp.freestanding_target(b).key_flags == want, b.name
+    assert packages.archive_profile("harland-user") == package_link.profile_name(want)
+    assert packages.archive_profile("hosted") == "hosted"
+
+
+@pytest.mark.unit
+def test_an_unknown_profile_is_refused_by_name():
+    with pytest.raises(packages.PackageError, match="profile 'mips': not one of hosted, harland-user"):
+        packages.profile_target("mips")
+
+
+@pytest.mark.integration
+@pytest.mark.xdist_group("packages_4865")
+def test_a_harland_user_archive_packs_installs_and_verifies(tmp_path):
+    """pack --profile hosted --profile harland-user: one archive per profile,
+    the freestanding one keyed and named by the Harland user flags, and
+    install --verify rebuilds both to the byte."""
+    import package_link
+    pkg = _fixture_package(tmp_path)
+    # A Linux-only module: it does not compile for Harland, and the
+    # manifest's `only_for` keeps it out of that archive alone.
+    _write(pkg / "linux" / "c.ritz", """
+        [[target_os = "linux"]]
+        const SYS_GETPID: i64 = 39
+
+        pub fn getpid_nr() -> i64
+            SYS_GETPID
+    """)
+    with open(pkg / "ritz.toml", "a") as f:
+        f.write('only_for = { linux = ["linux/c.ritz"] }\n')
+    out = tmp_path / "pk.tar.gz"
+    r = _run("pack", str(pkg), "--profile", "hosted", "--profile", "harland-user",
+             "-o", str(out), root=tmp_path / "unused")
+    assert r.returncode == 0, r.stdout + r.stderr
+    root = tmp_path / "packages"
+    assert _run("install", str(out), root=root).returncode == 0
+    info = packages.read_package(root / "pk" / "0.2.0")
+    flags = packages.profile_target("harland-user").key_flags
+    name = package_link.profile_name(flags)
+    assert [(a.profile, a.path) for a in info.archives] == [
+        ("hosted", "lib/hosted/libpk.a"), (name, f"lib/{name}/libpk.a")]
+    harland = info.archives[1]
+    assert (harland.object_flags, harland.triple) == (flags, "x86_64-unknown-none")
+    assert sorted(info.archives[0].modules) == ["a.ritz", "linux/c.ritz", "sub/b.ritz"]
+    assert sorted(harland.modules) == ["a.ritz", "sub/b.ritz"]
+    r = _run("install", "--verify", "pk", "0.2.0", root=root)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "5 members match" in r.stdout, r.stdout
+
+
+@pytest.mark.unit
+def test_only_for_names_modules_of_the_lib(tmp_path):
+    """`only_for` paths are the [[lib]]'s own modules: a typo is an error,
+    not a module silently archived for every OS."""
+    pkg = _fixture_package(tmp_path)
+    with open(pkg / "ritz.toml", "a") as f:
+        f.write('only_for = { linux = ["nope.ritz"] }\n')
+    with pytest.raises(packages.PackageError, match="only_for: nope.ritz is not a module of libpk"):
+        packages.archive_modules(pkg, "harland-user")

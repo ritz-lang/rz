@@ -18,7 +18,8 @@
 #   toolchain  Debian + clang/lld/llvm 21 (CI's CLANG_VERSION) + binutils,
 #              make and Python: everything that builds the compiler.
 #   bootstrap  ritz0 -> ritz1 -> ritz1_selfhosted, the stage 2 == stage 3
-#              check, then the runtime tree and the native tools staged.
+#              check, then the runtime tree (ritzlib and ritzunit packed)
+#              and the native tools staged.
 #   runtime    the base image + Python's standard library + those two.
 #              The default target, and the image.
 #
@@ -76,7 +77,13 @@ ARG RITZ1_JOBS=
 ENV RITZ1_JOBS=${RITZ1_JOBS}
 RUN make -C projects/ritz ritz1-bootstrap
 RUN bash projects/builder/check_fixed_point.sh projects/ritz/ritz1
+# ritzlib and ritzunit are packed in place, by this image's ritz1_selfhosted
+# and driver, so every container links their archives instead of compiling
+# both on its cold CAS; rllvm and razm are built once, for the image
+# (pack_tree.py, AGAST #4867). The system python3, which has no llvmlite:
+# then ritz1_selfhosted builds rllvm and razm, as it did in a container.
 RUN python3 projects/builder/stage_tree.py /src /stage \
+ && /usr/bin/python3 projects/builder/pack_tree.py /stage --compiler ritz1_selfhosted \
  && bash projects/builder/collect_toolchain.sh /toolchain \
         clang ld.lld lld-link llvm-ar as ld readelf objcopy ar nm objdump \
  && { echo "ritz1_selfhosted $(sha256sum < /stage/projects/ritz/ritz1/build/ritz1_selfhosted | cut -d' ' -f1)"; \
@@ -109,8 +116,15 @@ RUN set -eu; \
     test -n "${RZ_COMMIT}" || { echo "RZ_COMMIT build-arg is required" >&2; exit 1; }; \
     echo "${RITZ1_SHA256}  /rz/projects/ritz/ritz1/build/ritz1_selfhosted" | sha256sum -c -; \
     echo "rz ${RZ_COMMIT}" >> /rz/BUILDER_INFO
+# RITZ_PACKAGES: ritzunit's packed ritz.toml names ritzlib by version, and
+# /rz/packages/<name>/<version> links to the packed tree. RITZ_RLLVM and
+# RITZ_RAZM: the producers the archives were packed with (pack_tree.py); the
+# entrypoint drops both for a mounted checkout (RZ_ROOT), which builds its own.
 ENV PATH=/usr/lib/llvm-${LLVM_MAJOR}/bin:$PATH \
-    RITZ_CACHE_DIR=/tmp/ritz-cas
+    RITZ_CACHE_DIR=/tmp/ritz-cas \
+    RITZ_PACKAGES=/rz/packages \
+    RITZ_RLLVM=/rz/producers/rllvm \
+    RITZ_RAZM=/rz/producers/razm
 WORKDIR /rz
 LABEL org.opencontainers.image.title="rz-builder" \
       org.opencontainers.image.description="ritz1_selfhosted, rz and the Ritz sources a package imports" \

@@ -1866,8 +1866,13 @@ def compile_library(lib: LibraryConfig, out_dir: Path, *, keep_artifacts: bool =
                     use_cache: bool = True, dependencies: dict[str, DependencySpec] = None,
                     pkg_dir: Path = None, source_roots: list[str] = None,
                     compiler: str = "ritz0", on_rebuild=None,
-                    members: Optional[dict] = None) -> Optional[Path]:
+                    members: Optional[dict] = None,
+                    target: Target = HOSTED) -> Optional[Path]:
     """Compile a [[lib]] into `out_dir/lib<name>.a`. None on failure.
+
+    `target` decides the objects' flags, hence their keys: HOSTED by
+    default, a freestanding profile's when `rz pack` archives one (AGAST
+    #4867).
 
     The archive holds this package's modules only. A module's imports are
     compiled by whichever binary links them, so the archive's undefined
@@ -1898,7 +1903,8 @@ def compile_library(lib: LibraryConfig, out_dir: Path, *, keep_artifacts: bool =
     # None means the module could not be scanned; the compile reports why.
     provenance = None
     if use_cache:
-        keys = [cas_module_key(module, cache, compiler) for module in lib.modules]
+        flags = target.key_flags
+        keys = [cas_module_key(module, cache, compiler, flags) for module in lib.modules]
         if None not in keys:
             provenance = {
                 "version": BINARY_MANIFEST_VERSION,
@@ -1919,7 +1925,7 @@ def compile_library(lib: LibraryConfig, out_dir: Path, *, keep_artifacts: bool =
         objects = compile_modules(
             lib.modules, artifact_dir, cache=cache, store=store, use_cache=use_cache,
             compiler=compiler, dependencies=dependencies, source_roots=source_roots,
-            pkg_dir=pkg_dir)
+            pkg_dir=pkg_dir, target=target)
         if objects is None:
             return None
         if members is not None:

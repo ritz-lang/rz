@@ -6,7 +6,7 @@ docs/PACKAGES.md §1-2. A package is a library's full source tree, its
 every module `pkg/<name>/<path>`: cas.file_anchor) and one `lib<name>.a`
 per object profile:
 
-    packages.py pack <pkg dir> [--profile hosted] [--version V] [-o OUT] [--compiler C]
+    packages.py pack <pkg dir> [--profile hosted|harland-user]... [--version V] [-o OUT] [--compiler C]
     packages.py install <tarball | URL --sha256 H>
     packages.py install --verify <name> <version>
     packages.py uninstall <name> <version>
@@ -45,6 +45,19 @@ import cas
 
 MARKER = cas.PACKAGE_MARKER
 HOSTED = "hosted"
+
+# The freestanding profiles pack archives, by the name `--profile` takes
+# (AGAST #4867, docs/PACKAGES.md §1): the [[bin]] fields whose
+# build_pipeline.freestanding_target every consumer's binary compiles for,
+# so its build looks up the archive pack wrote (package_link.profile_name
+# of those key flags names both). The archive records that `<target_os>-<k8>`
+# name, not this one.
+FREESTANDING_PROFILES = {
+    # Harland user programs: indium's, prism's, buddhafinger's Harland ELFs
+    # (`target_os = "harland"`, `pic = true`, linked by user/linker_pie.ld).
+    "harland-user": {"target": "x86_64-unknown-none", "target_os": "harland", "pic": True},
+}
+PROFILES = [HOSTED, *FREESTANDING_PROFILES]
 
 # A name is a path component and a marker name (cas._MARKER_NAME_RE, which
 # ritz1 scans for too); a version is a path component, so neither may hold
@@ -469,36 +482,83 @@ def host_triple() -> str:
     return r.stdout.strip() if r.returncode == 0 else ""
 
 
+def profile_target(profile: str):
+    """The build_pipeline.Target a profile's objects compile for: `profile`
+    is a PROFILES name, or the `<target_os>-<k8>` an archive records."""
+    import build_pipeline as bp
+    if profile == HOSTED:
+        return bp.HOSTED
+    from manifest import BinaryConfig
+    for name, fields in FREESTANDING_PROFILES.items():
+        target = bp.freestanding_target(BinaryConfig(
+            name=name, src_path=Path(), additional_sources=[], freestanding=True, **fields))
+        if profile in (name, _profile_name(target.key_flags)):
+            return target
+    raise PackageError(f"profile {profile!r}: not one of {', '.join(PROFILES)}")
+
+
+def _profile_name(key_flags) -> str:
+    import package_link   # it imports this module
+    return package_link.profile_name(key_flags)
+
+
+def archive_profile(profile: str) -> str:
+    """The name an archive of `profile` records and its consumers look up:
+    `hosted`, or `<target_os>-<k8>` (package_link.profile_name)."""
+    return _profile_name(profile_target(profile).key_flags)
+
+
+def archive_modules(pkg_dir: Path, profile: str):
+    """The [[lib]] at `pkg_dir` as `profile`'s archive holds it: less the
+    modules its `only_for` gives to another target OS (hosted is linux)."""
+    import manifest
+    pkg_dir = Path(pkg_dir).resolve()
+    lib = _the_library(pkg_dir, manifest.load(pkg_dir / "ritz.toml"))
+    os_name = profile_target(profile).target_os or "linux"
+    _module_set(pkg_dir, lib)   # every module is under pkg_dir, or PackageError
+    rels = {Path(m).resolve().relative_to(pkg_dir).as_posix(): m for m in lib.modules}
+    drop = set()
+    for only, paths in lib.only_for.items():
+        for rel in paths:
+            if rel not in rels:
+                raise PackageError(f"lib{lib.name}: only_for: {rel} is not a module "
+                                   f"of lib{lib.name}")
+            if only != os_name:
+                drop.add(rel)
+    return type(lib)(lib.name, [m for rel, m in rels.items() if rel not in drop],
+                     lib.only_for)
+
+
 def build_archive(pkg_dir: Path, profile: str, compiler: str, out_dir: Path,
                   namespaces: dict | None = None) -> tuple[ArchiveInfo, Path]:
     """Compile the package at `pkg_dir` (staged or installed) through the
-    CAS into `out_dir/lib<name>.a`: its ArchiveInfo and the archive.
-    `namespaces` overrides the import namespaces its ritz.toml declares."""
-    if profile != HOSTED:
-        raise PackageError(f"profile {profile!r}: only {HOSTED!r} archives are "
-                           "built so far (freestanding profiles: docs/PACKAGES.md slice 5)")
+    CAS into `out_dir/lib<name>.a`, for `profile` (profile_target): its
+    ArchiveInfo and the archive. `namespaces` overrides the import
+    namespaces its ritz.toml declares."""
+    target = profile_target(profile)
     import build_pipeline as bp
     import manifest
     from resolve import package_import_namespaces, package_sources
     config = manifest.load(pkg_dir / "ritz.toml")
-    lib = _the_library(pkg_dir, config)
+    lib = archive_modules(pkg_dir, profile)
     if namespaces is None:
         namespaces = package_import_namespaces(config, pkg_dir)
     members: dict = {}
     archive = bp.compile_library(lib, out_dir, dependencies=namespaces, pkg_dir=pkg_dir,
                                  source_roots=package_sources(config), compiler=compiler,
-                                 members=members)
+                                 members=members, target=target)
     if archive is None:
         raise PackageError(f"lib{lib.name} did not build (the compiler's errors are above)")
     stamps = {Path(m).resolve().relative_to(pkg_dir).as_posix():
               ModuleStamp(s["key"], s["object_sha256"], s["member"])
               for m, s in members.items()}
+    name = _profile_name(target.key_flags)
     info = ArchiveInfo(
-        profile=profile, path=f"lib/{profile}/{archive.name}",
+        profile=name, path=f"lib/{name}/{archive.name}",
         archive_sha256=file_sha256(archive), compiler=compiler,
         compiler_fp=bp.get_build_cache(compiler)._get_current_compiler_hash(),
-        target=cas.target_id(), triple=host_triple(), object_flags={},
-        modules=stamps)
+        target=cas.target_id(), triple=target.triple or host_triple(),
+        object_flags=target.key_flags or {}, modules=stamps)
     return info, archive
 
 
@@ -724,7 +784,7 @@ def main(argv: list[str] | None = None) -> int:
     sub = p.add_subparsers(dest="command", required=True)
     pk = sub.add_parser("pack", help="Pack a package directory into a tarball")
     pk.add_argument("pkg_dir")
-    pk.add_argument("--profile", action="append", choices=[HOSTED],
+    pk.add_argument("--profile", action="append", choices=PROFILES,
                     help="object profile to archive (default: hosted)")
     pk.add_argument("--version", help="default: ritz.toml's, +g<HEAD> in a checkout")
     pk.add_argument("-o", "--output", help="default: ./<name>-<version>.tar.gz")

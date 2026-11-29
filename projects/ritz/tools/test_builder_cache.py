@@ -172,10 +172,10 @@ def _summary_module():
     return mod
 
 
-def _finish(tmp_path: Path, cas: Path, *extra: str) -> dict:
+def _finish(tmp_path: Path, cas: Path, *extra: str, build_log: str = "") -> dict:
     """summary.py's `finish`, in process, for a build-only run."""
     out = tmp_path / "out"
-    (tmp_path / "build.log").write_text("")
+    (tmp_path / "build.log").write_text(build_log)
     (tmp_path / "test.log").write_text("")
     rc = _summary_module().main(
         ["finish", "--out", str(out),
@@ -229,7 +229,48 @@ def test_cas_stats_count_hits_and_what_this_run_compiled(tmp_path):
         {"hits": 1, "misses": 0, "missed": []},
     ]) + "\nnot json\n")
     summary = _finish(tmp_path, tmp_path / "cas", "--cas-stats", str(log))
-    assert summary["cas"] == {"hits": 8, "misses": 3, "compiled": 3}
+    assert summary["cas"] == {"hits": 8, "misses": 3, "compiled": 3,
+                              "by_package": {"x": 1}}
+
+
+@pytest.mark.unit
+def test_cas_stats_count_each_packages_compiled_modules(tmp_path):
+    """`by_package`: the compiled modules of each package (a `pkg/<name>/`
+    identity, cas.file_anchor), once per key, so a run that linked the
+    image's prebuilt ritzlib and ritzunit (AGAST #4867) shows none."""
+    log = tmp_path / "cas-stats.jsonl"
+    k1, k2 = "1" * 64, "2" * 64
+    log.write_text("\n".join(json.dumps(r) for r in [
+        {"missed": [[k1, "o", "pkg/ritzlib/io.ritz", "/c"],
+                    [k2, "o", "pkg/ritzunit/src/runner.ritz", "/c"]]},
+        {"missed": [[k1, "o", "pkg/ritzlib/io.ritz", "/c"],
+                    ["3" * 64, "o", "projects/app/src/main.ritz", "/c"]]},
+    ]) + "\n")
+    cas = _finish(tmp_path, tmp_path / "cas", "--cas-stats", str(log))["cas"]
+    assert cas["by_package"] == {"ritzlib": 1, "ritzunit": 1}
+    assert cas["compiled"] == 3
+
+
+@pytest.mark.unit
+def test_packages_say_how_the_build_linked_each_one(tmp_path):
+    """summary.json's `packages`, from the build log's 📦 lines
+    (package_link.Swap.note): prebuilt, or source with the reason. One bin
+    that compiled a package from source makes it `source`."""
+    log = "\n".join([
+        "  📦 ritzlib 0.1.0: linking lib/hosted/libritzlib.a (prebuilt)",
+        "  📦 Linking with runtime: ritz_start",
+        "  📦 ritzunit 0.1.0: linking lib/hosted/libritzunit.a (prebuilt)",
+        "  📦 ritzunit 0.1.0: compiling 3 module(s) from source: "
+        "packed by ritz1_selfhosted 0123456789ab, this ritz1_selfhosted is ba9876543210",
+    ]) + "\n"
+    summary = _finish(tmp_path, tmp_path / "cas", build_log=log)
+    assert summary["packages"] == {
+        "ritzlib": {"version": "0.1.0", "linked": "prebuilt"},
+        "ritzunit": {"version": "0.1.0", "linked": "source",
+                     "reason": "packed by ritz1_selfhosted 0123456789ab, "
+                               "this ritz1_selfhosted is ba9876543210"},
+    }
+    assert _finish(tmp_path, tmp_path / "cas")["packages"] == {}
 
 
 @pytest.mark.unit

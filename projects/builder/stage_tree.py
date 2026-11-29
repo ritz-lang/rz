@@ -21,6 +21,9 @@ projects/builder/README.md; in short:
 
 Nothing else: no .git, no build caches, no ritz0 compiler back end (ritz0
 needs llvmlite, which the image does not carry).
+
+The Dockerfile then runs pack_tree.py on <dest>, which replaces the staged
+ritzlib and ritzunit with their packed trees (AGAST #4867).
 """
 
 from __future__ import annotations
@@ -80,7 +83,9 @@ PYTHON_FILES = [
 
 # Single files outside any package.  projects/ritz/ritz.toml makes `ritz` a
 # package, which tempest names as a dependency (`ritz = { path = "../ritz" }`).
-DATA_FILES = ["projects/ritz/ritz.toml"]
+# buddhafinger's test_lexer.ritz reads ritz1's keyword table, so its tests
+# pass in the image and not only against a mounted checkout (AGAST #4867).
+DATA_FILES = ["projects/ritz/ritz.toml", "projects/ritz/ritz1/src/lexer_scan_gen.ritz"]
 
 SELFHOSTED = "projects/ritz/ritz1/build/ritz1_selfhosted"
 
@@ -99,7 +104,8 @@ SKIP_DIRS = {"test", "tests", "docs", "doc", "bench", "benchmarks", "build",
 # The harland kernel is the in-tree `--build-only` package (AGAST #4823);
 # other manifests name harland's ABI subdirectories, not this package.
 # rllvm and razm write every object a build links (AGAST #4808,
-# ritz/producers.py), and are built from source where they run.
+# ritz/producers.py): pack_tree.py builds both from these sources for the
+# image, and a mounted checkout builds its own (entrypoint.sh).
 ALWAYS = ["projects/ritzunit", "projects/harland", "projects/rllvm", "projects/razm"]
 
 

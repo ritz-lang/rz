@@ -22,6 +22,9 @@ _BAD = re.compile(
     r"Σ ✗ (\d+) of (\d+) files FAILED: (.*) \| (\d+) file\(s\) passed, (\d+) tests passed"
 )
 _FAILED_N = re.compile(r"\((\d+) failed\)")
+# package_link.Swap.note: how one binary linked one package (AGAST #4866).
+_SWAP = re.compile(r"📦 (\S+) (\S+): (?:linking \S+ \((prebuilt)\)"
+                   r"|compiling \d+ module\(s\) from source: (.*))$", re.M)
 
 
 def parse_test(text: str, rc: int) -> dict:
@@ -140,13 +143,29 @@ def copy_objects(cas_root: Path, out: Path, since: float | None = None) -> int:
     return n
 
 
+def package_swaps(text: str) -> dict:
+    """How the build linked each package (AGAST #4867): name -> version and
+    `prebuilt`, or `source` with the reason the archive was refused. A
+    package any binary compiled from source is `source`."""
+    swaps: dict[str, dict] = {}
+    for m in _SWAP.finditer(text):
+        name, version, prebuilt, reason = m.groups()
+        if prebuilt:
+            swaps.setdefault(name, {"version": version, "linked": "prebuilt"})
+        else:
+            swaps[name] = {"version": version, "linked": "source", "reason": reason.strip()}
+    return swaps
+
+
 def cas_stats(log: Path) -> dict:
     """What the store saved this run, from its RITZ_CAS_STATS_LOG (cas.py:
     one JSON line per process). `compiled` counts distinct keys built: a
     warm run of an unchanged compiler and sources leaves it at 0 (AGAST
-    #4857)."""
+    #4857). `by_package` counts those of each package's modules (identity
+    `pkg/<name>/…`): none when the run linked its prebuilt archive (#4867)."""
     hits = misses = 0
     compiled: set[tuple] = set()
+    by_package: dict[str, set] = {}
     for line in log.read_text(errors="replace").splitlines():
         try:
             rec = json.loads(line)
@@ -154,9 +173,13 @@ def cas_stats(log: Path) -> dict:
             continue
         hits += rec.get("hits", 0)
         misses += rec.get("misses", 0)
-        for key, ext, *_rest in rec.get("missed", []):
+        for key, ext, *rest in rec.get("missed", []):
             compiled.add((key, ext))
-    return {"hits": hits, "misses": misses, "compiled": len(compiled)}
+            parts = (rest[0] if rest else "").split("/")
+            if len(parts) > 2 and parts[0] == "pkg":
+                by_package.setdefault(parts[1], set()).add((key, ext))
+    return {"hits": hits, "misses": misses, "compiled": len(compiled),
+            "by_package": {n: len(k) for n, k in sorted(by_package.items())}}
 
 
 def _sha256(path: Path) -> str:
@@ -208,6 +231,7 @@ def finish(args: argparse.Namespace) -> int:
         "test": test,
         "bins": bins,
         "objects": objects,
+        "packages": package_swaps(Path(args.build_log).read_text(errors="replace")),
         "ok": ok,
     }
     if args.cas_stats and Path(args.cas_stats).is_file():

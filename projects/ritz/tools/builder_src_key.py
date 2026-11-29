@@ -96,6 +96,7 @@ BOOTSTRAP_ROOTS = (
 BUILDER_ROOTS = (
     "projects/builder/Dockerfile",
     "projects/builder/stage_tree.py",
+    "projects/builder/pack_tree.py",
     "projects/builder/check_fixed_point.sh",
     "projects/builder/collect_toolchain.sh",
     "projects/builder/entrypoint.sh",

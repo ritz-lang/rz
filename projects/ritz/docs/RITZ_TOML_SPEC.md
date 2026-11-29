@@ -100,6 +100,12 @@ One library.
 | `name` | string | **required** | `projects/ritz/manifest.py plan_binaries` | Library name (archived as lib<name>). |
 | `sources` | string or string list |  | `projects/ritz/manifest.py plan_binaries` | Source roots; a `!path` entry excludes a file. Defaults to the package's `sources`. |
 
+### `[lib.only_for]`
+
+Modules that compile for one target OS only (a hosted build is `linux`). `rz pack` leaves them out of another OS's freestanding archive (docs/PACKAGES.md §1).
+
+Each key is a target_os; each value a string or string list: Module paths, relative to the package. Read by `projects/ritz/manifest.py plan_binaries`.
+
 ### `[[bin]]`
 
 A binary. With neither [[bin]] nor [[lib]] the package builds one binary named after it, from `main::main` under its sources.

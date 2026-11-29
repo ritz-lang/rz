@@ -68,8 +68,10 @@ mount is not written. The run needs no network.
 
 `/out` holds `bin/` (ELF and PE binaries), `obj/` (this run's `.o` files),
 `build/` (the package build tree), `build.log`, `test.log`, and
-`summary.json` (`ok`, the build exit, the test counts, and `cas`: the
-store's hits, misses and the modules it `compiled`), and `cas-stats.jsonl`
+`summary.json` (`ok`, the build exit, the test counts, `packages`: how
+the build linked each package, `prebuilt` or `source` with the reason, and
+`cas`: the store's hits, misses, the modules it `compiled` and, in
+`by_package`, how many of those were each package's), and `cas-stats.jsonl`
 (the store's per-process record, `cas.py summary` reads it). When the
 container is root, those files are given to the user who owns the mount.
 
@@ -133,6 +135,33 @@ tag is sanitised to a Docker tag, and one that would land on `main`,
 `ritz1-*` or a commit is refused. A push to main that changes this directory
 publishes `:main` and `:<commit>`. A manual run builds, tests and dry-runs,
 and pushes nothing.
+
+### Packed ritzlib and ritzunit (AGAST #4867)
+
+The image ships ritzlib and ritzunit as packages
+(`projects/ritz/docs/PACKAGES.md` §5): the bootstrap stage's `pack_tree.py`
+packs each with the image's `ritz1_selfhosted` and leaves the packed tree
+at its usual path, so `../ritz/ritzlib` in any `ritz.toml` names a package
+with no edit. A package build in the container compiles its own modules,
+links `libritzlib.a` (`hosted`, or `harland-user` for a Harland ELF) and
+`libritzunit.a`, and prints `📦 ritzlib 0.1.0: linking … (prebuilt)`.
+`summary.json`'s `packages` and `cas.by_package` record it. The image
+also ships the rllvm and razm the archives were packed with
+(`/rz/producers`, named by `RITZ_RLLVM` / `RITZ_RAZM`), so a container
+builds neither. A changed compiler (another `ritz1_selfhosted`) refuses the
+archives with the reason and compiles both packages from source, to the
+same bytes. A checkout mounted as `RZ_ROOT` brings its own source ritzlib
+and builds its own producers, as before.
+
+Measured on skronk-2 (48 CPUs) on 2026-11-29, buddhafinger mounted
+read-only (`/src/projects/buddhafinger`), private CAS, `rz build` plus `rz
+test`. The base image (b454b4be, before #4867): 57.0 s and 54.5 s; it
+compiled 186 modules (ritzlib and ritzunit included) and built rllvm. This
+image: 40 s, with no ritzlib or ritzunit module compiled and no producer
+built; 46 s with a changed compiler, which compiles both packages from
+source and links the same binary. The hello package: 16 s cold (68
+modules) before, 2 s (its 2) after. `test.sh` prints both of
+buddhafinger's times on every run.
 
 ### Image versioning by content (AGAST #4903)
 
@@ -345,6 +374,7 @@ on it. The dedicated agent below is the plan if that changes:
 | `Dockerfile.dockerignore` | The context filter for a build from a working tree. BuildKit reads `<Dockerfile>.dockerignore`, so it applies to this image only. |
 | `check_fixed_point.sh` | Stage 2 == stage 3: ritz1_selfhosted rebuilds itself byte for byte |
 | `stage_tree.py` | Copies the runtime tree (below) out of a checkout |
+| `pack_tree.py` | Packs the staged ritzlib and ritzunit in place; builds the image's rllvm and razm |
 | `collect_toolchain.sh` | Copies the native tools and their `ldd` closure |
 | `test.sh` | Builds the image from `git archive` and tests it by running it |
 | `entrypoint.sh` | Image entrypoint: one package, `ritz1_selfhosted`, artifacts in `/out` |
@@ -426,7 +456,9 @@ Debian 13 has no clang-21, so the image uses apt.llvm.org's
   that kernel ELF with `--build-only`. The image has no QEMU. On
   6892b71c6 that is angelo, cryptosec, goliath, harland's boot_abi,
   driver_abi, libnet, net_abi and virtio_abi, http, iris, lexis, mausoleum,
-  prism, ritzunit (with inventory), sage, spire, squeeze, tome and zeus.
+  prism, ritzunit, sage, spire, squeeze, tome and zeus. ritzlib and
+  ritzunit ship packed (above), which drops ritzunit's `inventory` demo
+  package and `examples/`.
   projects/ritz is also one (tempest names `../ritz`), but only its
   `ritz.toml`, ritzlib and the shims ship.
 - From each package: `ritz.toml` and the `.ritz`, `.ld`, `.s`, `.S` and

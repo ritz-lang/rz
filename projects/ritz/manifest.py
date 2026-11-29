@@ -211,6 +211,14 @@ PACKAGE_SCHEMA = Table(
                     STRING_OR_LIST, "Source roots; a `!path` entry excludes a "
                     "file. Defaults to the package's `sources`.",
                     (f"{MANIFEST_PY}::plan_binaries",)),
+                "only_for": Map(
+                    "Modules that compile for one target OS only (a hosted "
+                    "build is `linux`). `rz pack` leaves them out of another "
+                    "OS's freestanding archive (docs/PACKAGES.md §1).",
+                    "target_os",
+                    Value(STRING_OR_LIST, "Module paths, relative to the package.",
+                          (f"{MANIFEST_PY}::plan_binaries",)),
+                    (f"{MANIFEST_PY}::plan_binaries",)),
             }),
             (f"{MANIFEST_PY}::plan_binaries",)),
         "bin": Array(
@@ -830,10 +838,13 @@ class LibraryConfig:
     """A [[lib]] target: every module under its sources, and no binary.
 
     `modules` is what `sources` matched, not what an entry point imports, so a
-    module nothing imports is still compiled.
+    module nothing imports is still compiled. `only_for` maps a target OS to
+    the modules (package-relative paths) that compile for it alone: `rz
+    pack`'s freestanding archives leave them out for any other (AGAST #4867).
     """
     name: str
     modules: list[Path]
+    only_for: dict[str, list[str]] = field(default_factory=dict)
 
 
 # =============================================================================
@@ -978,6 +989,11 @@ def wants_convenience_link(bin_config: BinaryConfig) -> bool:
     return not bin_config.freestanding
 
 
+def _string_list(value: str | list[str]) -> list[str]:
+    """A STRING_OR_LIST value as a list."""
+    return [value] if isinstance(value, str) else list(value)
+
+
 def plan_binaries(pkg_dir: Path, config: dict) -> BinaryPlan:
     """Resolve every declared target into the buckets of a BinaryPlan.
 
@@ -1011,8 +1027,9 @@ def plan_binaries(pkg_dir: Path, config: dict) -> BinaryPlan:
         if isinstance(lib_sources, str):
             lib_sources = [lib_sources]
         modules = discover_sources(pkg_dir, lib_sources)
+        only_for = {os_name: _string_list(v) for os_name, v in lib_entry.get("only_for", {}).items()}
         if modules:
-            plan.libraries.append(LibraryConfig(lib_entry["name"], modules))
+            plan.libraries.append(LibraryConfig(lib_entry["name"], modules, only_for))
         else:
             # A library that compiles nothing must not pass for a built one.
             plan.unresolved.append(SkippedBinary(
