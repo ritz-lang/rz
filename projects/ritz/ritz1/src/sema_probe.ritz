@@ -35,9 +35,9 @@
 # it on and requires no mismatch.
 #
 # This module is Sema's side and imports no emitter module (AGAST #3513): the
-# emitter's answers come in through sema_probe_expr's SemaProbeEmitter, which
-# emitter_expr fills with bool_kind, synth_slot_ty (the emit-time typer for
-# nodes Sema never walked) and the current fn's file.
+# emitter's answers come in through the SemaProbeEmitter trait, which
+# emitter_expr's EmitterProbe implements with bool_kind, synth_slot_ty (the
+# emit-time typer for nodes Sema never walked) and the current fn's file.
 
 import ritzlib.cstr
 import ritzlib.sys
@@ -67,13 +67,13 @@ var g_sema_probe_slot_mismatched: i64 = 0
 var g_sema_probe_slot_lenient: i64 = 0
 var g_sema_probe_bk: *HashMapI64 = null        # e -> sema_bool_kind + 100
 
-# The emitter's view of an expression, for sema_probe_expr (AGAST #3513):
-# `s` is the *EmitterState, opaque here, that each fn is called with.
-pub struct SemaProbeEmitter
-    s: *u8
-    bool_kind: fn(*u8, *Expr) -> i32
-    slot_type: fn(*u8, *Expr) -> TypeKind
-    source_file: fn() -> StrView
+# The emitter's view of an expression, for sema_probe_expr (AGAST #3513).
+# A trait, so this module names no emitter type: sema_probe_expr is generic
+# over whatever implements it (AGAST #5045; it was a `*u8` and fn pointers).
+pub trait SemaProbeEmitter
+    fn bool_kind(self: @Self, e: *Expr) -> i32
+    fn slot_type(self: @Self, e: *Expr) -> TypeKind
+    fn source_file(self: @Self) -> StrView
 
 # `dump` is 1 for RITZ1_SEMA_PROBE=dump: each record is also printed,
 # `sema-type: <line>:<col> e<expr kind> <type kind>[ <name>]`, so a test can
@@ -124,17 +124,16 @@ fn sema_probe_dump(e: *Expr, t: *SemaTy)
         if slot != TypeKind.Unknown
             eprint("sema-slot: {e.span.line as i64}:{e.span.col as i64} e{e.kind as i64} {slot as i64}\n")
 
-fn sema_probe_mismatch(em: *SemaProbeEmitter, e: *Expr, rule: StrView, sema_k: i32, emit_k: i32)
+fn sema_probe_mismatch<E: SemaProbeEmitter>(em: @E, e: *Expr, rule: StrView, sema_k: i32, emit_k: i32)
     g_sema_probe_mismatched = g_sema_probe_mismatched + 1
     eprints("sema-probe: mismatch ")
     sema_probe_note(em, e, rule, sema_k, emit_k)
 
 # `<rule> at <file>:<line>:<col> expr kind <k>: sema <s>, emitter <e>`.
-fn sema_probe_note(em: *SemaProbeEmitter, e: *Expr, rule: StrView, sema_k: i32, emit_k: i32)
+fn sema_probe_note<E: SemaProbeEmitter>(em: @E, e: *Expr, rule: StrView, sema_k: i32, emit_k: i32)
     eprints(rule)
     eprints(" at ")
-    let source_file: fn() -> StrView = em.source_file
-    eprints(source_file())
+    eprints(em.source_file())
     eprint(":{e.span.line as i64}:{e.span.col as i64} expr kind {e.kind as i64}: sema {sema_k as i64}, emitter {emit_k as i64}\n")
 
 # True for a call through a local `fn(..) -> T` (Sema typed it off the local's
@@ -166,10 +165,7 @@ fn sema_probe_aggregate_default(ctx: *ParseCtx, e: *Expr, k: TypeKind) -> bool
     e.kind == ExprKind.Index or e.kind == ExprKind.Method or e.kind == ExprKind.Try
 
 # emit_expr, on entry: compare the record for `e` with the emitter's view.
-pub fn sema_probe_expr(ctx: *ParseCtx, em: *SemaProbeEmitter, e: *Expr)
-    let bk_of: fn(*u8, *Expr) -> i32 = em.bool_kind
-    let type_of: fn(*u8, *Expr) -> TypeKind = em.slot_type
-    let s: *u8 = em.s
+pub fn sema_probe_expr<E: SemaProbeEmitter>(ctx: *ParseCtx, em: @E, e: *Expr)
     let t: *SemaTy = (*g_sema_probe_map).get(e as i64).unwrap_or(0) as *SemaTy
     if t == null
         return
@@ -180,7 +176,7 @@ pub fn sema_probe_expr(ctx: *ParseCtx, em: *SemaProbeEmitter, e: *Expr)
     if expr_has_sema_ty(e) == 1
         g_sema_probe_slot_compared = g_sema_probe_slot_compared + 1
         let ss: TypeKind = expr_sema_ty(e)
-        let ek: TypeKind = type_of(s, e)
+        let ek: TypeKind = em.slot_type(e)
         if ss != ek
             # Where Sema's own typer left the source unknown, the slot's i64
             # is its default, not a disagreement about the emitter's rule
@@ -195,7 +191,7 @@ pub fn sema_probe_expr(ctx: *ParseCtx, em: *SemaProbeEmitter, e: *Expr)
                 g_sema_probe_slot_mismatched = g_sema_probe_slot_mismatched + 1
                 sema_probe_note(em, e, "slot", (ss as i32), (ek as i32))
     let sbk: i32 = ((*g_sema_probe_bk).get(e as i64).unwrap_or(0) - 100) as i32
-    let ebk: i32 = bk_of(s, e)
+    let ebk: i32 = em.bool_kind(e)
     if sbk != ebk
         if sbk != BK_UNSURE and ebk != BK_UNSURE
             sema_probe_mismatch(em, e, "bk", sbk, ebk)
@@ -205,13 +201,13 @@ pub fn sema_probe_expr(ctx: *ParseCtx, em: *SemaProbeEmitter, e: *Expr)
         sema_probe_note(em, e, "bk-gap", sbk, ebk)
     if t.kind == TypeKind.Unknown
         g_sema_probe_unknown = g_sema_probe_unknown + 1
-        let gk: i32 = bk_of(s, e)
+        let gk: i32 = em.bool_kind(e)
         if gk != BK_UNSURE and gk != BK_BAD
             g_sema_probe_bool_gap = g_sema_probe_bool_gap + 1
         return
     g_sema_probe_compared = g_sema_probe_compared + 1
     if t.kind != TypeKind.Bool
-        let ek: TypeKind = type_of(s, e)
+        let ek: TypeKind = em.slot_type(e)
         if ek != t.kind
             var int_default: i32 = 0
             if sema_is_int_kind(t.kind) == 1
@@ -228,7 +224,7 @@ pub fn sema_probe_expr(ctx: *ParseCtx, em: *SemaProbeEmitter, e: *Expr)
             else
                 sema_probe_mismatch(em, e, "type", (t.kind as i32), (ek as i32))
                 return
-    let bk: i32 = bk_of(s, e)
+    let bk: i32 = em.bool_kind(e)
     if bk != BK_UNSURE and bk != BK_BAD
         let sk: i32 = bk_of_type(t.kind, t.name)
         if sk != bk

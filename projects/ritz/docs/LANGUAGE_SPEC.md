@@ -6987,7 +6987,10 @@ declares it. A call from another file is an error at the call. Make it `pub`
 to export it. The error names the declaring file, for example "`helper` is
 private to a.ritz; mark it `pub`", and a note gives the declaration's
 location. An `extern fn`, a `fn ... = extern` declaration and a generic's
-instances are not checked (ritz0: AGAST #3418; ritz1: #3419).
+instances are not checked (ritz0: AGAST #3418; ritz1: #3419). A generic's
+body is its file's code wherever it is instantiated: an instance in another
+module calls its file's private fns and reads and writes its file's private
+module-level `var`s (AGAST #5045).
 A method of a trait impl (`impl Trait for T`) needs no `pub`: it is reachable
 wherever the trait is, including calls the compiler inserts, such as a `Drop`
 impl's `drop` at the end of a scope in another file (AGAST #3386).

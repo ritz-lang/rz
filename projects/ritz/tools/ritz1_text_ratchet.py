@@ -10,8 +10,10 @@ hand-written file under ritz1/src, what is left of the old form:
     c_literals   `c"..."` literals            (S-TEXT-1: C interop only)
     emit_str     `emit_str(` calls            (the legacy shim)
     u8_params    `*u8` in fn signatures       (S-PTR-1/2: StrView, not a pointer)
-    u8_locals    `*u8` declared by a `var`/`let` or a struct field (AGAST #5044:
-                 a view unwrapped to `*u8` in a body; allocator buffers count too)
+    u8_locals    `*u8` declared by a `var`/`let` (AGAST #5044: a view unwrapped
+                 to `*u8` in a body; allocator buffers count too)
+    u8_fields    a struct field whose type names `*u8`, a `fn(*u8, ..)` field
+                 included (AGAST #5045: text, flags or an opaque handle)
 
 Each count may go down and may not go up: porting a file lowers its row (lower
 the baseline when you do).  A file with no baseline row is pinned at 0.  A
@@ -44,13 +46,16 @@ from standard_report import count_c_literals  # noqa: E402  (needs the path inse
 DEFAULT_SRC = _TOOLS.parent / "ritz1" / "src"
 DEFAULT_BASELINE = _TOOLS / "ritz1_text_baseline.json"
 GENERATED_MODULES = ("lexer_scan_gen", "parser_gen", "tokens_gen")
-COLUMNS = ("c_literals", "emit_str", "u8_params", "u8_locals")
+COLUMNS = ("c_literals", "emit_str", "u8_params", "u8_locals", "u8_fields")
 
 _FN_LINE = re.compile(r"^\s*(?:pub\s+)?fn\s")
 _EMIT_STR = re.compile(r"\bemit_str\(")
-# `var x: *u8`, `let x: *u8 = ...`, `pub var g: *u8`, or a field `name: *u8`:
-# the declared type, not a cast, starts with `*u8` (a `;` may chain decls).
-_U8_DECL = re.compile(r"(?:^|;)\s*(?:(?:pub\s+)?(?:var|let)\s+)?\w+\s*:\s*\*u8\b")
+# `var x: *u8`, `let x: *u8 = ...` or `pub var g: *u8`: the declared type, not
+# a cast, starts with `*u8` (a `;` may chain decls).
+_U8_DECL = re.compile(r"(?:^|;)\s*(?:pub\s+)?(?:var|let)\s+\w+\s*:\s*\*u8\b")
+# A field: an indented `name: <type>` alone on its line (no `=`, no struct
+# literal's `{`), whose type names `*u8` anywhere: `p: *u8`, `f: fn(*u8) -> i32`.
+_U8_FIELD = re.compile(r"^\s+\w+\s*:\s*[^={]*\*u8\b[^={]*$")
 
 
 def _code(line: str) -> str:
@@ -88,6 +93,7 @@ def count_file(text: str) -> dict[str, int]:
             out["u8_params"] += line.count("*u8")
         else:
             out["u8_locals"] += len(_U8_DECL.findall(line))
+            out["u8_fields"] += 1 if _U8_FIELD.match(line) else 0
     return out
 
 
