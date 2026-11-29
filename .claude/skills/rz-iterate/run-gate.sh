@@ -284,7 +284,8 @@ fi
 # builder image's bootstrap), PYTEST_J (the ritz0 and tools/ suites),
 # RATCHETS_J (the source ratchets) and REGRESSION_JOBS (regression.sh).
 # Unset, none of them is passed, not even empty: the Makefile's `PYTEST_J ?=
-# 8` keeps an empty environment value and would run `pytest -n` with no count.
+# $(shell ...)` keeps an empty environment value and would run `pytest -n`
+# with no count.
 # Not MAKEFLAGS=-jN: the gate's top-level make runs `smoke` then `ci-local`,
 # whose steps must stay in order; every make that recurses into ritz1 already
 # passes its own -j$(RITZ1_J).

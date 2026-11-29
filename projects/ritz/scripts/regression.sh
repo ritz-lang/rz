@@ -16,7 +16,7 @@
 #   ./scripts/regression.sh --stage 1   # Run specific stage
 #   ./scripts/regression.sh --quick     # Skip Stages 4 and 5 (slower)
 #   ./scripts/regression.sh --verbose   # Show detailed output
-#   ./scripts/regression.sh --jobs 4    # Examples built/run at once (default 8)
+#   ./scripts/regression.sh --jobs 4    # Examples built/run at once (default: 8, capped by cgroup memory)
 #   ./scripts/regression.sh --no-baseline-cache   # Recompute Stage 1
 #
 # Exit codes:
@@ -107,8 +107,12 @@ QUICK_MODE=0
 VERBOSE=0
 
 # Examples built and run at once in Stages 1, 3 and 4 (AGAST #1806).  Output
-# is still printed in corpus order, so a log does not depend on this.
-REGRESSION_JOBS="${REGRESSION_JOBS:-8}"
+# is still printed in corpus order, so a log does not depend on this.  The
+# default is 8 capped by the cgroup's memory.max (AGAST #5076): a 5G room
+# cannot host 8 workers at ~200 MB each beside the compiler and the agent.
+# The harness self-tests source this file from a sandbox with no tools/ tree,
+# so a missing sizer falls back to the old 8 rather than aborting.
+REGRESSION_JOBS="${REGRESSION_JOBS:-$(python3 "$ROOT_DIR/tools/job_sizing.py" regression 2>/dev/null || echo 8)}"
 
 # Stage 1 baseline cache (AGAST #1806): ritz0's observation of an example
 # (built? test.sh result, stdout, exit) depends only on inputs that

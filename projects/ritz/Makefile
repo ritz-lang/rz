@@ -186,8 +186,10 @@ TOOLS_RATCHETS_NODES = tools/test_project_root_hygiene.py::test_no_merge_or_edit
 # it, so the target takes about as long as the slower half; each half gets
 # half the cores (RATCHETS_J; not PYTEST_J, which sizes ONE suite).  ~15 s on
 # omegalisk idle (AGAST #4672; ~65 s before).
-# tools/test_ritz0_source_ratchets.py holds the target to this.
-RATCHETS_J ?= $(shell j=$$(( $$(nproc) / 2 )); [ $$j -ge 2 ] && echo $$j || echo 2)
+# tools/test_ritz0_source_ratchets.py holds the target to this.  The CPU rule
+# is capped by the cgroup's memory.max (AGAST #5076): two pools of 24 workers
+# is ~10 GB, which OOM-killed a 5G room.  See tools/job_sizing.py.
+RATCHETS_J ?= $(shell $(PYTHON) tools/job_sizing.py ratchets)
 .PHONY: tools-ratchets tools-ratchets-tools tools-ratchets-ritz0
 TOOLS_RATCHETS_HALVES = tools-ratchets-tools tools-ratchets-ritz0
 tools-ratchets:
@@ -313,10 +315,12 @@ ci-local:
 # #1804).  PYTEST_J workers, default 8: with -n auto a 12-core host would run
 # 12 on a VM shared with the gate and the task rooms.  `--dist loadgroup` keeps
 # xdist_group("tree") tests on one worker; see ritz0/conftest.py.  PYTEST_J=0
-# runs serially.  --disable-plugin-autoload -p xdist: the suite needs no
+# runs serially.  Capped by the cgroup's memory.max like RATCHETS_J (AGAST
+# #5076; tools/job_sizing.py), so a 5G room runs fewer than 8.
+# --disable-plugin-autoload -p xdist: the suite needs no
 # other installed plugin, and a venv's (django, anyio, ...) cost every one of
 # ~31k tests (AGAST #2793, as in main.yml).
-PYTEST_J ?= 8
+PYTEST_J ?= $(shell $(PYTHON) tools/job_sizing.py pytest)
 unit:
 	@echo "=== Running ritz0 unit tests (-n $(PYTEST_J)) ==="
 	@cd ritz0 && $(PYTHON) -m pytest -o tmp_path_retention_policy=failed -q --disable-plugin-autoload -p xdist -n $(PYTEST_J) --dist loadgroup

@@ -258,6 +258,7 @@ REGRESSION = Step(
            "projects/ritz/runtime/",
            "projects/ritz/examples/",
            "projects/ritz/scripts/",
+           "projects/ritz/tools/job_sizing.py",
            "projects/ritz/tools/known_failures.py",
            "projects/ritz/Makefile",
            "projects/ritz/build.py",

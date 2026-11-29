@@ -65,6 +65,7 @@ LOCAL_MODULES = {
     "check_suite_count",  # AGAST #4904
     "cpu_calibrate",
     "example_tests",
+    "job_sizing",  # tools/job_sizing.py, the cgroup memory job cap (AGAST #5076)
     "known_failures",  # tools/known_failures.py, the known-failures schema (AGAST #1834)
     "exec_tmpdir",
     "likely_tests",
