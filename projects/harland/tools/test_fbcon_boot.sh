@@ -20,7 +20,7 @@
 #            the recent-log tail, drawn with interrupts off.
 #
 # Usage: tools/test_fbcon_boot.sh
-#        SKIP_BUILD=1    use the existing build/debug outputs
+#        SKIP_BUILD=1   consume the existing out/<compiler>/<profile>/ image read-only
 #        BOOT_TIMEOUT=N  seconds each boot may take (default 300)
 #        KEEP_WORK=DIR   copy each boot's screens (fbcon-*.txt) into DIR
 #        OVMF_CODE=F     OVMF firmware to use (default: search the usual paths)
@@ -52,36 +52,20 @@ else
     [ -n "${OVMF_CODE:-}" ] || setup_error "OVMF firmware not found"
 fi
 
-# indium/tools/stage_initramfs.sh is initramfs.pkgs' one reader: it builds
-# each package with the compiler its entry names and stages the ELFs
-# (AGAST #2759, #4834).
-STAGE="$PROJECTS_DIR/indium/tools/stage_initramfs.sh"
+# The OS image in out/<compiler>/<profile>/ (AGAST #5062), built once per
+# compiler per gate by indium/tools/build_os.sh and consumed read-only here.
+. "$HARLAND_DIR/tools/os_out.sh"
+os_out_build
 
-if [ "${SKIP_BUILD:-0}" != "1" ]; then
-    for pkg in harland; do
-        (cd "$ROOT_DIR" && ./rz build "$pkg")
-        brc=$?
-        [ "$brc" -eq "$EXIT_SETUP" ] && setup_error "build of $pkg: a toolchain binary is missing"
-        [ "$brc" -eq 0 ] || { echo "FAIL: build of $pkg failed"; exit 1; }
-    done
-    bash "$STAGE" --build-only
-    brc=$?
-    [ "$brc" -eq 3 ] && { echo "SETUP ERROR: building the initramfs packages: a toolchain binary is missing" >&2; exit 3; }
-    [ "$brc" -eq 0 ] || { echo "FAIL: building the initramfs packages failed"; exit 1; }
-fi
-
-KERNEL_ELF="$HARLAND_DIR/build/debug/harland.elf"
-LOADER_EFI="$HARLAND_DIR/build/debug/BOOTX64.EFI"
-for f in "$KERNEL_ELF" "$LOADER_EFI" "$PROJECTS_DIR/indium/build/debug/$SHELL_INIT.elf" \
-         "$PROJECTS_DIR/rzsh/build/debug/rzsh.elf"; do
+for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/$SHELL_INIT.elf" \
+         "$INITRAMFS_BIN/rzsh.elf"; do
     [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
 done
 
 WORK="$(mktemp -d)"
 trap '[ -n "${KEEP_WORK:-}" ] && mkdir -p "$KEEP_WORK" && for b in console panic; do cp "$WORK/$b/screens.txt" "$KEEP_WORK/fbcon-$b.txt" 2>/dev/null; done; rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/bin" "$WORK/esp/EFI/BOOT" "$WORK/esp/harland"
-bash "$STAGE" --no-build "$WORK/bin" || { echo "FAIL: staging the initramfs packages failed"; exit 1; }
-python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$WORK/bin" --init "$SHELL_INIT" \
+python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --init "$SHELL_INIT" \
     --output "$WORK/initramfs.qcow2" >/dev/null || { echo "FAIL: mkinitramfs failed"; exit 1; }
 cp "$LOADER_EFI" "$WORK/esp/EFI/BOOT/BOOTX64.EFI"
 cp "$KERNEL_ELF" "$WORK/esp/harland/kernel.elf"

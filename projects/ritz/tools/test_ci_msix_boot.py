@@ -425,7 +425,7 @@ def test_msix_step_is_a_real_gate_with_a_timeout():
     assert step.get("timeout-minutes")
     assert "boot-logs" in step["run"]
     # A self-contained step: ci_local may one day run steps out of order.
-    assert "SKIP_BUILD" not in step["run"]
+    assert "SKIP_BUILD=1" in step["run"], "the step must consume the OS image, not build it"
     [parsed] = [s for s in ci_local.load_steps() if MSIX_SCRIPT in s.run]
     assert not parsed.is_setup
 
@@ -444,14 +444,14 @@ def tree(tmp_path):
     shutil.copy(REPO / SESSION_SCRIPT, tools / "shell_session.py")
     (tools / "net_latency_wire.py").write_text(WIRE_STUB)
     (tools / "mkinitramfs.py").write_text(MKINITRAMFS_STUB)
-    for rel in (
-        "projects/harland/build/debug/harland.elf",
-        "projects/harland/build/debug/BOOTX64.EFI",
-        "projects/indium/build/debug/init.elf",
-    ):
-        p = root / rel
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_bytes(b"\x7fELF")
+    shutil.copy(REPO / "projects/harland/tools/os_out.sh", tools / "os_out.sh")
+    (root / "projects/indium/tools").mkdir(parents=True, exist_ok=True)
+    shutil.copy(REPO / "projects/indium/tools/os_build.py",
+                root / "projects/indium/tools/os_build.py")
+    shutil.copy(REPO / "projects/indium/tools/build_os.sh",
+                root / "projects/indium/tools/build_os.sh")
+    _plant_image(root)
+
     shutil.copy(REPO / "projects/indium/initramfs.pkgs", root / "projects/indium/initramfs.pkgs")
     # ...and stages its packages through indium's stager (AGAST #4834).
     (root / "projects/indium/tools").mkdir(parents=True, exist_ok=True)
@@ -531,6 +531,7 @@ def test_missing_ovmf_is_a_setup_error(tree):
 
 @pytest.mark.integration
 def test_build_missing_a_toolchain_binary_is_a_setup_error(tree):
+    shutil.rmtree(tree["root"] / "out")
     _stub(tree["root"], "rz", f"#!/usr/bin/env bash\nexit {ci_local.EXIT_SETUP}\n")
     r = _run(tree, PASSED, env_extra={"SKIP_BUILD": "0"})
     assert r.returncode == ci_local.EXIT_SETUP, r.stdout + r.stderr
@@ -538,6 +539,7 @@ def test_build_missing_a_toolchain_binary_is_a_setup_error(tree):
 
 @pytest.mark.integration
 def test_build_failure_is_a_failure(tree):
+    shutil.rmtree(tree["root"] / "out")
     _stub(tree["root"], "rz", "#!/usr/bin/env bash\nexit 1\n")
     r = _run(tree, PASSED, env_extra={"SKIP_BUILD": "0"})
     assert r.returncode == 1, r.stdout + r.stderr
@@ -1128,11 +1130,11 @@ def test_the_esp_asks_for_the_netd_restart_test():
 
 @pytest.mark.unit
 def test_the_boot_images_carry_the_driver():
-    """/bin/netd, the NIC's owner and its driver (D9), comes from
-    harland/system, which the shared package list names: the script reads
-    that list instead of its own."""
+    """/bin/netd, the NIC's owner and its driver (D9), is staged by
+    build_os.sh from initramfs.pkgs (harland/system); the boot consumes
+    out/<compiler>/<profile>/ via os_out.sh instead of its own package list."""
     script = (REPO / MSIX_SCRIPT).read_text()
-    assert "initramfs.pkgs" in script
+    assert "os_out.sh" in script
     assert 'USER_PKGS="indium rzsh prism"' not in script
 
 
@@ -1433,3 +1435,24 @@ def test_e1000e_msi_shell_without_msi_fails(tree):
     assert r.returncode == 1, r.stdout + r.stderr
     shell = r.stdout.split("===== msix boot (e1000e-msi-shell): ring-3 networking =====")[1]
     assert "FAIL: the e1000e did not come up on MSI at the BSP through an IRTE" in shell
+
+
+def _plant_image(root: Path) -> None:
+    """The OS image the boot consumes: out/ritz0/debug/ + MANIFEST (AGAST #5062)."""
+    import hashlib
+    import json as _json
+    out = root / "out" / "ritz0" / "debug"
+    (out / "initramfs").mkdir(parents=True, exist_ok=True)
+    files = {}
+    for rel in ("harland.elf", "BOOTX64.EFI", "HWINV.EFI",
+                "initramfs/init.elf", "initramfs/init_interactive.elf",
+                "initramfs/rzsh.elf", "initramfs/ritz1.elf",
+                "initramfs/ritz-lsp.elf", "initramfs/ritz_check.elf"):
+        p = out / rel
+        p.write_bytes(b"\x7fELF")
+        files[rel] = hashlib.sha256(b"\x7fELF").hexdigest()
+    (out / "MANIFEST").write_text(_json.dumps({
+        "version": 1, "compiler": "ritz0", "profile": "debug",
+        "source_tree": "", "files": files,
+    }))
+

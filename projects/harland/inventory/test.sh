@@ -2,7 +2,8 @@
 # Boot the hardware-inventory stick image headless under QEMU + OVMF and
 # check the dump it writes back to itself (AGAST #3406).
 #
-#   1. build HWINV.EFI (rz build harland) unless SKIP_BUILD=1;
+#   1. consume HWINV.EFI from out/<compiler>/<profile>/ (built by
+#      projects/indium/tools/build_os.sh) unless SKIP_BUILD=1;
 #   2. esp_image.py builds the stick image: GPT + FAT32 ESP with
 #      \EFI\BOOT\BOOTX64.EFI, exactly what `dd` would write to a USB stick;
 #   3. QEMU (q35, OVMF) boots it from a USB mass-storage device on an xHCI
@@ -21,7 +22,7 @@
 # SMBIOS paths are booted. ~12 s for both under TCG.
 #
 # Knobs:
-#   SKIP_BUILD=1    use projects/harland/build/debug/HWINV.EFI as it is
+#   SKIP_BUILD=1    consume out/<compiler>/<profile>/HWINV.EFI as it is
 #   BOOT_TIMEOUT=N  seconds QEMU may run (default 120)
 #   KEEP_WORK=DIR   copy the image, serial log and extracted dump into DIR
 #   OVMF_CODE=F     OVMF firmware (default: search the usual paths)
@@ -35,7 +36,11 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HARLAND_DIR="$(dirname "$SCRIPT_DIR")"
 ROOT_DIR="$(cd "$HARLAND_DIR/../.." && pwd)"
 TIMEOUT="${BOOT_TIMEOUT:-120}"
-EFI="$HARLAND_DIR/build/debug/HWINV.EFI"
+# The OS image in out/<compiler>/<profile>/ (AGAST #5062), built once per
+# compiler per gate by indium/tools/build_os.sh and consumed read-only here.
+# HWINV.EFI lands there beside the kernel and loader.
+. "$HARLAND_DIR/tools/os_out.sh"
+EFI="$OUT_DIR/HWINV.EFI"
 
 EXIT_SETUP=3
 setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
@@ -51,11 +56,8 @@ if [ -z "${OVMF_CODE:-}" ]; then
 fi
 [ -n "${OVMF_CODE:-}" ] && [ -f "$OVMF_CODE" ] || setup_error "OVMF not found (ovmf package)"
 
-if [ "${SKIP_BUILD:-}" != 1 ]; then
-    (cd "$ROOT_DIR" && ./rz build harland) >/dev/null 2>&1 \
-        || { (cd "$ROOT_DIR" && ./rz build harland) 2>&1 | tail -20; setup_error "build of harland failed"; }
-fi
-[ -f "$EFI" ] || setup_error "no $EFI (build harland: ./rz build harland)"
+os_out_build
+[ -f "$EFI" ] || setup_error "no $EFI (build the OS: projects/indium/tools/build_os.sh ritz0)"
 
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/hwinv-test.XXXXXX")
 cleanup() {

@@ -38,7 +38,7 @@
 # (the probe is test_tier1_boot.sh's), else TCG, said once up front.
 #
 # Usage: tools/test_harland_console.sh
-#        SKIP_BUILD=1    stage the existing outputs (build/debug; the
+#        SKIP_BUILD=1   consume the existing out/<compiler>/<profile>/ image read-only
 #                        editor's build/builder) without building
 #        BOOT_TIMEOUT=N  seconds to wait for each prompt or frame (default 120)
 #        KEEP_WORK=DIR   copy the serial transcripts (*.log) into DIR
@@ -81,34 +81,22 @@ else
     echo "boots: TCG (KVM unavailable)"
 fi
 
-# The kernel with rz's default compiler, as the shell boot builds it; the
-# initramfs packages through indium's stager, each with the compiler its
-# entry names (the editor: ritz1, #4813, #5039).
-STAGE="$PROJECTS_DIR/indium/tools/stage_initramfs.sh"
-if [ "${SKIP_BUILD:-0}" != "1" ]; then
-    (cd "$ROOT_DIR" && ./rz build harland)
-    brc=$?
-    [ "$brc" -eq "$EXIT_SETUP" ] && setup_error "build of harland: a toolchain binary is missing"
-    [ "$brc" -eq 0 ] || { echo "FAIL: build of harland failed"; exit 1; }
-    bash "$STAGE" --build-only
-    brc=$?
-    [ "$brc" -eq "$EXIT_SETUP" ] && setup_error "building the initramfs packages: a toolchain binary is missing"
-    [ "$brc" -eq 0 ] || { echo "FAIL: building the initramfs packages failed"; exit 1; }
-fi
+# The OS image in out/<compiler>/<profile>/ (AGAST #5062), built once per
+# compiler per gate by indium/tools/build_os.sh and consumed read-only here.
+# Its staged initramfs holds the editor (built by ritz1, #4813, #5039) and
+# the save contract among every initramfs.pkgs entry.
+. "$HARLAND_DIR/tools/os_out.sh"
+os_out_build
 
-KERNEL_ELF="$HARLAND_DIR/build/debug/harland.elf"
-LOADER_EFI="$HARLAND_DIR/build/debug/BOOTX64.EFI"
 for f in "$KERNEL_ELF" "$LOADER_EFI"; do
     [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
 done
 
 WORK="$(mktemp -d)"
 trap '[ -n "${KEEP_WORK:-}" ] && cp "$WORK"/*.log "$KEEP_WORK"/ 2>/dev/null; rm -rf "$WORK"' EXIT
-# --no-build: the packages were built above (or, SKIP_BUILD, before).
-bash "$STAGE" --no-build "$WORK/bin" || { echo "FAIL: staging the initramfs packages failed"; exit 1; }
-EDITOR_ELF="$WORK/bin/buddhafinger.elf"
-CONTRACT_ELF="$WORK/bin/bf-save-contract.elf"
-for f in "$EDITOR_ELF" "$CONTRACT_ELF" "$WORK/bin/rzsh.elf" "$WORK/bin/init_interactive.elf"; do
+EDITOR_ELF="$INITRAMFS_BIN/buddhafinger.elf"
+CONTRACT_ELF="$INITRAMFS_BIN/bf-save-contract.elf"
+for f in "$EDITOR_ELF" "$CONTRACT_ELF" "$INITRAMFS_BIN/rzsh.elf" "$INITRAMFS_BIN/init_interactive.elf"; do
     [ -f "$f" ] || { echo "FAIL: not in the packaged image: /bin/$(basename "$f" .elf)"; exit 1; }
 done
 # The stager already refuses a compiler= entry built by anything else; this
@@ -125,7 +113,7 @@ echo "packaged: /bin/buddhafinger and /bin/bf-save-contract built by ritz1"
 # SSE-register op.
 command -v objdump >/dev/null || setup_error "objdump not found (binutils)"
 vex=0
-for f in "$WORK"/bin/*.elf; do
+for f in "$INITRAMFS_BIN"/*.elf; do
     hits="$(objdump -d --no-show-raw-insn "$f" \
         | grep -E $'\tv[a-z0-9]+ .*%[xyz]mm|%[yz]mm[0-9]|%k[0-7]\\b' | head -3)"
     if [ -n "$hits" ]; then
@@ -136,7 +124,7 @@ for f in "$WORK"/bin/*.elf; do
 done
 [ "$vex" -eq 0 ] || exit 1
 echo "packaged: no /bin ELF has an AVX instruction"
-python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$WORK/bin" --init init_interactive \
+python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --init init_interactive \
     --output "$WORK/initramfs.qcow2" >/dev/null || { echo "FAIL: mkinitramfs failed"; exit 1; }
 qemu-img create -q -f qcow2 "$WORK/storage.qcow2" 64M || { echo "FAIL: qemu-img create failed"; exit 1; }
 

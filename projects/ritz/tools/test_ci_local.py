@@ -662,35 +662,38 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
         "make -C projects/ritz ritz1",
         # ritz1's Harland ELF, the initramfs's /bin/ritz1 (#4959).
         "./rz build ritz/ritz1",
+        # The OS image, built once per compiler (#5062); every boot below
+        # consumes it read-only (SKIP_BUILD=1).
+        "bash projects/indium/tools/build_os.sh ritz0",
         # The tier1 step ends with its KVM boot (#4612; SKIP, exit 0, without
         # /dev/kvm; exit 3 only for the same missing tools).
-        'KEEP_WORK="$PWD/projects/harland/build/boot-logs" '
+        'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_tier1_boot.sh kvm",
-        'KEEP_WORK="$PWD/projects/harland/build/boot-logs/inventory" '
+        'KEEP_WORK="$PWD/projects/harland/build/boot-logs/inventory" SKIP_BUILD=1 '
         "bash projects/harland/inventory/test.sh",
-        'KEEP_WORK="$PWD/projects/harland/build/boot-logs" '
+        'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_msix_boot.sh",
-        'KEEP_WORK="$PWD/projects/harland/build/boot-logs" '
+        'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_nvme_boot.sh",
-        'KEEP_WORK="$PWD/projects/harland/build/boot-logs" '
+        'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_nvme_boot.sh",
-        'KEEP_WORK="$PWD/projects/harland/build/boot-logs" '
+        'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_ahci_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" '
         "AHCI_EMPTY=1 SKIP_BUILD=1 bash projects/harland/tools/test_ahci_boot.sh",
-        'KEEP_WORK="$PWD/projects/harland/build/boot-logs" '
+        'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_nvme_ap_boot.sh",
-        'KEEP_WORK="$PWD/projects/harland/build/boot-logs" '
+        'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_esp_initramfs_boot.sh",
-        'KEEP_WORK="$PWD/projects/harland/build/boot-logs" '
+        'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_shell_boot.sh",
-        'KEEP_WORK="$PWD/projects/harland/build/boot-logs" '
+        'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_fbcon_boot.sh",
-        'KEEP_WORK="$PWD/projects/harland/build/boot-logs" '
+        'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_irq_dest_boot.sh",
-        'KEEP_WORK="$PWD/projects/harland/build/boot-logs" '
+        'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_usb_boot.sh",
-        'KEEP_WORK="$PWD/projects/harland/build/boot-logs" '
+        'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_usb_boot.sh keyboard",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_usb_boot.sh keyboard-msi",
@@ -698,9 +701,9 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
         "bash projects/harland/tools/test_usb_boot.sh keyboard-poll",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_usb_boot.sh keyboard-hub",
-        'KEEP_WORK="$PWD/projects/harland/build/boot-logs/buddhafinger" '
+        'KEEP_WORK="$PWD/projects/harland/build/boot-logs/buddhafinger" SKIP_BUILD=1 '
         "bash projects/buddhafinger/tools/test_harland_console.sh",
-        'KEEP_WORK="$PWD/projects/harland/build/boot-logs/ritz1" REQUIRE_KVM=1 '
+        'KEEP_WORK="$PWD/projects/harland/build/boot-logs/ritz1" REQUIRE_KVM=1 SKIP_BUILD=1 '
         "bash projects/harland/tools/test_ritz1_boot.sh",
     ]
 

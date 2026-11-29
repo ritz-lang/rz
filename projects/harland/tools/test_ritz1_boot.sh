@@ -26,7 +26,7 @@
 # SKIP (exit 0) instead, for the KVM proof.
 #
 # Usage: tools/test_ritz1_boot.sh
-#        SKIP_BUILD=1    stage the existing build/debug outputs
+#        SKIP_BUILD=1   consume the existing out/<compiler>/<profile>/ image read-only
 #        BOOT_TIMEOUT=N  seconds the boot may take (default 300; TCG: x4)
 #        KEEP_WORK=DIR   copy the serial log (ritz1.log) into DIR
 #        OVMF_CODE=F     OVMF firmware (default: search the usual paths)
@@ -72,33 +72,24 @@ else
     echo "boot: TCG (KVM unavailable)"
 fi
 
-# The kernel, then the image's packages: indium (ritz_check), ritz1's and
-# ritz-lsp's Harland ELFs. The other initramfs.pkgs entries are not needed
-# here; staging them --no-build skips any not built.
-STAGE="$PROJECTS_DIR/indium/tools/stage_initramfs.sh"
-if [ "${SKIP_BUILD:-0}" != "1" ]; then
-    for pkg in harland indium ritz/ritz1 ritz-lsp; do
-        (cd "$ROOT_DIR" && ./rz build "$pkg")
-        brc=$?
-        [ "$brc" -eq "$EXIT_SETUP" ] && setup_error "build of $pkg: a toolchain binary is missing"
-        [ "$brc" -eq 0 ] || { echo "FAIL: build of $pkg failed"; exit 1; }
-    done
-fi
+# The OS image in out/<compiler>/<profile>/ (AGAST #5062), built once per
+# compiler per gate by indium/tools/build_os.sh and consumed read-only here.
+# Its staged initramfs holds indium (ritz_check), ritz1's and ritz-lsp's
+# Harland ELFs among every initramfs.pkgs entry.
+. "$HARLAND_DIR/tools/os_out.sh"
+os_out_build
 
-KERNEL_ELF="$HARLAND_DIR/build/debug/harland.elf"
-LOADER_EFI="$HARLAND_DIR/build/debug/BOOTX64.EFI"
 for f in "$KERNEL_ELF" "$LOADER_EFI"; do
     [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
 done
 
 WORK="$(mktemp -d)"
 trap '[ -n "${KEEP_WORK:-}" ] && cp "$WORK"/*.log "$KEEP_WORK"/ 2>/dev/null; rm -rf "$WORK"' EXIT
-bash "$STAGE" --no-build "$WORK/bin" >/dev/null || { echo "FAIL: staging the initramfs packages failed"; exit 1; }
 for name in ritz1 ritz-lsp ritz_check; do
-    [ -f "$WORK/bin/$name.elf" ] || { echo "FAIL: not in the packaged image: /bin/$name"; exit 1; }
+    [ -f "$INITRAMFS_BIN/$name.elf" ] || { echo "FAIL: not in the packaged image: /bin/$name"; exit 1; }
 done
-echo "packaged: /bin/ritz1 ($(stat -c %s "$WORK/bin/ritz1.elf") bytes), /bin/ritz-lsp, /bin/ritz_check as /bin/init"
-python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$WORK/bin" --init ritz_check \
+echo "packaged: /bin/ritz1 ($(stat -c %s "$INITRAMFS_BIN/ritz1.elf") bytes), /bin/ritz-lsp, /bin/ritz_check as /bin/init"
+python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --init ritz_check \
     --output "$WORK/initramfs.qcow2" >/dev/null || { echo "FAIL: mkinitramfs failed"; exit 1; }
 
 ESP="$WORK/esp"

@@ -203,7 +203,7 @@
 # cannot keep rzsh from starting (EC2 Nitro's ENA path did).
 #
 # Usage: tools/test_msix_boot.sh
-#        SKIP_BUILD=1   use the existing build/debug outputs
+#        SKIP_BUILD=1   consume the existing out/<compiler>/<profile>/ image read-only
 #        BOOT_TIMEOUT=N seconds for the boot (default 120)
 #        KEEP_WORK=DIR  copy the serial logs (msix.log, msix-vtd.log,
 #                       msix-vtd-shell.log, msix-e1000e.log,
@@ -250,39 +250,23 @@ done
 # spawns them, and harland/system builds /bin/netd, the vtd boot's NIC
 # owner (AGAST #4735, #4875). The vtd-shell boot's init_interactive and rzsh
 # come from the same list.
-# indium/tools/stage_initramfs.sh is initramfs.pkgs' one reader: it builds
-# each package with the compiler its entry names and stages the ELFs
-# (AGAST #2759, #4834).
-STAGE="$PROJECTS_DIR/indium/tools/stage_initramfs.sh"
+# The OS image in out/<compiler>/<profile>/ (AGAST #5062), built once per
+# compiler per gate by indium/tools/build_os.sh and consumed read-only here.
+. "$HARLAND_DIR/tools/os_out.sh"
+os_out_build
 
-if [ "${SKIP_BUILD:-0}" != "1" ]; then
-    for pkg in harland; do
-        (cd "$ROOT_DIR" && ./rz build "$pkg")
-        brc=$?
-        [ "$brc" -eq "$EXIT_SETUP" ] && setup_error "build of $pkg: a toolchain binary is missing"
-        [ "$brc" -eq 0 ] || { echo "FAIL: build of $pkg failed"; exit 1; }
-    done
-    bash "$STAGE" --build-only
-    brc=$?
-    [ "$brc" -eq 3 ] && { echo "SETUP ERROR: building the initramfs packages: a toolchain binary is missing" >&2; exit 3; }
-    [ "$brc" -eq 0 ] || { echo "FAIL: building the initramfs packages failed"; exit 1; }
-fi
-
-KERNEL_ELF="$HARLAND_DIR/build/debug/harland.elf"
-LOADER_EFI="$HARLAND_DIR/build/debug/BOOTX64.EFI"
-for f in "$KERNEL_ELF" "$LOADER_EFI" "$PROJECTS_DIR/indium/build/debug/init.elf"; do
+for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/init.elf"; do
     [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
 done
 
 WORK="$(mktemp -d)"
 trap '[ -n "${KEEP_WORK:-}" ] && cp "$WORK"/*.log "$KEEP_WORK"/ 2>/dev/null; rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/bin" "$WORK/esp/EFI/BOOT" "$WORK/esp/harland"
-bash "$STAGE" --no-build "$WORK/bin" || { echo "FAIL: staging the initramfs packages failed"; exit 1; }
-python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$WORK/bin" \
+python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" \
     --output "$WORK/initramfs.qcow2" >/dev/null || { echo "FAIL: mkinitramfs failed"; exit 1; }
 # The vtd-shell boot (AGAST #4752): the same programs, init_interactive as
 # /bin/init, and an ESP with no boot option markers.
-python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$WORK/bin" --init init_interactive \
+python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --init init_interactive \
     --output "$WORK/initramfs-shell.qcow2" >/dev/null || { echo "FAIL: mkinitramfs (init_interactive) failed"; exit 1; }
 cp "$LOADER_EFI" "$WORK/esp/EFI/BOOT/BOOTX64.EFI"
 cp "$KERNEL_ELF" "$WORK/esp/harland/kernel.elf"

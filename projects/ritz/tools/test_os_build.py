@@ -1,0 +1,368 @@
+#!/usr/bin/env python3
+"""The OS image in `out/<compiler>/<profile>/` (AGAST #5062).
+
+The OS layer is built once per compiler per gate into out/<compiler>/<profile>/
+with a MANIFEST, and every boot step consumes it read-only. These tests pin:
+
+  * a MANIFEST mismatch makes a boot step refuse to run (os_out.sh);
+  * each boot step's plan has no build action (main.yml's steps consume out/,
+    and one step per compiler builds it);
+  * building with compiler A, then B, then A again relinks nothing on the
+    third build (build_os.sh's MANIFEST no-op check).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+import yaml
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+import ci_local  # noqa: E402
+
+# Every test here runs os_build.py / build_os.sh / a boot script as a child
+# process (or parses the workflow), so the whole module is integration.
+pytestmark = pytest.mark.integration
+
+REPO = ci_local.REPO_ROOT
+OS_BUILD_PY = "projects/indium/tools/os_build.py"
+BUILD_OS = "projects/indium/tools/build_os.sh"
+OS_OUT = "projects/harland/tools/os_out.sh"
+BOOT_SCRIPT = "projects/harland/tools/test_tier1_boot.sh"
+
+
+# --------------------------------------------------------------------------
+# os_build.py: the MANIFEST round trip and its refusal
+# --------------------------------------------------------------------------
+
+
+def _run_py(args: list[str], cwd: Path) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [sys.executable, str(REPO / OS_BUILD_PY), *args],
+        capture_output=True, text=True, cwd=cwd,
+    )
+
+
+def test_write_then_check_round_trips(tmp_path):
+    out = tmp_path / "out"
+    a = out / "harland.elf"
+    a.parent.mkdir(parents=True)
+    a.write_bytes(b"\x7fELF-a")
+    b = out / "BOOTX64.EFI"
+    b.write_bytes(b"\x7fELF-b")
+
+    r = _run_py(["write", str(out), "--compiler", "ritz1", "--profile", "debug",
+                 "--tree", "abc123", str(a), str(b)], cwd=tmp_path)
+    assert r.returncode == 0, r.stdout + r.stderr
+    record = json.loads((out / "MANIFEST").read_text())
+    assert record["compiler"] == "ritz1" and record["profile"] == "debug"
+    assert record["source_tree"] == "abc123"
+    # Paths are recorded relative to out/, so check can resolve them.
+    assert sorted(record["files"]) == ["BOOTX64.EFI", "harland.elf"]
+
+    assert _run_py(["check", str(out), "--tree", "abc123", "--compiler", "ritz1"],
+                   cwd=tmp_path).returncode == 0
+
+
+@pytest.mark.parametrize(
+    "mutate, need",
+    [
+        (lambda out: None, "tree"),            # wrong --tree
+        (lambda out: None, "compiler"),        # wrong --compiler
+    ],
+    ids=["tree", "compiler"],
+)
+def test_check_refuses_a_mismatched_manifest(tmp_path, mutate, need):
+    out = tmp_path / "out"
+    a = out / "harland.elf"
+    a.parent.mkdir(parents=True)
+    a.write_bytes(b"\x7fELF-a")
+    _run_py(["write", str(out), "--compiler", "ritz1", "--profile", "debug",
+             "--tree", "abc123", str(a)], cwd=tmp_path)
+    mutate(out)
+    tree = "other" if need == "tree" else "abc123"
+    compiler = "ritz1" if need == "tree" else "ritz0"
+    r = _run_py(["check", str(out), "--tree", tree, "--compiler", compiler],
+                cwd=tmp_path)
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "FAIL" in r.stderr
+
+
+def test_check_refuses_a_file_whose_bytes_changed(tmp_path):
+    out = tmp_path / "out"
+    a = out / "harland.elf"
+    a.parent.mkdir(parents=True)
+    a.write_bytes(b"\x7fELF-a")
+    _run_py(["write", str(out), "--compiler", "ritz1", "--profile", "debug",
+             "--tree", "abc123", str(a)], cwd=tmp_path)
+    a.write_bytes(b"\x7fELF-a-tampered")
+    r = _run_py(["check", str(out), "--tree", "abc123", "--compiler", "ritz1"],
+                cwd=tmp_path)
+    assert r.returncode == 1
+    assert "does not match its MANIFEST sha256" in r.stderr
+
+
+def test_check_with_no_manifest_fails(tmp_path):
+    r = _run_py(["check", str(tmp_path / "out"), "--tree", "abc123"], cwd=tmp_path)
+    assert r.returncode == 1
+    assert "no MANIFEST" in r.stderr
+
+
+# --------------------------------------------------------------------------
+# build_os.sh: A -> B -> A relinks nothing on the third build
+# --------------------------------------------------------------------------
+
+# A stub `rz` that records every `build harland --compiler X` call and plants
+# the kernel/loader ELFs the OS build copies out.
+RZ_STUB = """#!/usr/bin/env bash
+echo "$@" >> "$RZ_LOG"
+mkdir -p "$REPO/projects/harland/build/debug"
+printf 'ELF-%s' "${@: -1}" > "$REPO/projects/harland/build/debug/harland.elf"
+printf 'EFI-%s' "${@: -1}" > "$REPO/projects/harland/build/debug/BOOTX64.EFI"
+printf 'EFI-%s' "${@: -1}" > "$REPO/projects/harland/build/debug/HWINV.EFI"
+"""
+
+# A stub stager that records its args and plants one initramfs ELF when asked
+# to stage, so the OS build has something to manifest.
+STAGE_STUB = """#!/usr/bin/env bash
+echo "$@" >> "$STAGE_LOG"
+if [ "$1" = "--build-only" ]; then exit 0; fi
+bin_dir="${@: -1}"
+mkdir -p "$bin_dir"
+printf 'ELF-init' > "$bin_dir/init.elf"
+printf '{"compiler":"%s"}' "$COMPILER" > "$bin_dir/init.elf.manifest.json"
+"""
+
+
+@pytest.fixture
+def os_tree(tmp_path):
+    """A fake repo with build_os.sh and stubs for rz and the stager."""
+    root = tmp_path / "repo"
+    (root / "projects" / "indium" / "tools").mkdir(parents=True)
+    (root / "projects" / "harland" / "tools").mkdir(parents=True)
+    shutil.copy(REPO / OS_BUILD_PY, root / "projects/indium/tools/os_build.py")
+    shutil.copy(REPO / BUILD_OS, root / "projects/indium/tools/build_os.sh")
+    shutil.copy(REPO / "projects/indium/tools/stage_initramfs.sh",
+                root / "projects/indium/tools/stage_initramfs.sh")
+    # A git HEAD, so the source-tree key is non-empty.
+    subprocess.run(["git", "-C", str(root), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(root), "-c", "user.email=t@t", "-c",
+                    "user.name=t", "commit", "--allow-empty", "-q", "-m", "x"],
+                   check=True)
+    rz_log = tmp_path / "rz.log"
+    stage_log = tmp_path / "stage.log"
+    rz = root / "rz"
+    rz.write_text(RZ_STUB)
+    rz.chmod(0o755)
+    stage = root / "projects/indium/tools/stage_initramfs.sh"
+    stage.write_text(STAGE_STUB)
+    stage.chmod(0o755)
+    return {"root": root, "rz_log": rz_log, "stage_log": stage_log,
+            "tmp": tmp_path}
+
+
+def _build_os(root: Path, tmp: Path, rz_log: Path, stage_log: Path,
+              compiler: str) -> subprocess.CompletedProcess:
+    env = dict(os.environ, RZ_LOG=str(rz_log), STAGE_LOG=str(stage_log),
+               REPO=str(root), COMPILER=compiler)
+    return subprocess.run(
+        ["/bin/bash", str(root / BUILD_OS), compiler],
+        capture_output=True, text=True, cwd=root, env=env,
+    )
+
+
+@pytest.mark.integration
+def test_compiler_a_then_b_then_a_relinks_nothing_on_the_third_build(os_tree):
+    """The ticket's third test: ritz0 -> ritz1 -> ritz0 leaves the third
+    build a no-op because each compiler has its own out/ dir, keyed by the
+    MANIFEST's source-tree key."""
+    root, tmp, rz_log, stage_log = (os_tree["root"], os_tree["tmp"],
+                                    os_tree["rz_log"], os_tree["stage_log"])
+
+    r0 = _build_os(root, tmp, rz_log, stage_log, "ritz0")
+    assert r0.returncode == 0, r0.stdout + r0.stderr
+    assert "OS build complete: ritz0" in r0.stdout
+
+    r1 = _build_os(root, tmp, rz_log, stage_log, "ritz1")
+    assert r1.returncode == 0, r1.stdout + r1.stderr
+    assert "OS build complete: ritz1" in r1.stdout
+
+    # ritz0 again: nothing to do, and `rz build` must not run again.
+    before = len(rz_log.read_text().splitlines())
+    r0b = _build_os(root, tmp, rz_log, stage_log, "ritz0")
+    assert r0b.returncode == 0, r0b.stdout + r0b.stderr
+    assert "OS build up to date: ritz0" in r0b.stdout
+    assert len(rz_log.read_text().splitlines()) == before, (
+        f"the third build relinked (rz build ran again):\n{rz_log.read_text()}"
+    )
+
+
+@pytest.mark.integration
+def test_each_compiler_gets_its_own_out_dir(os_tree):
+    root, tmp, rz_log, stage_log = (os_tree["root"], os_tree["tmp"],
+                                    os_tree["rz_log"], os_tree["stage_log"])
+    _build_os(root, tmp, rz_log, stage_log, "ritz0")
+    _build_os(root, tmp, rz_log, stage_log, "ritz1")
+    assert (root / "out" / "ritz0" / "debug" / "MANIFEST").is_file()
+    assert (root / "out" / "ritz1" / "debug" / "MANIFEST").is_file()
+    m0 = json.loads((root / "out/ritz0/debug/MANIFEST").read_text())
+    m1 = json.loads((root / "out/ritz1/debug/MANIFEST").read_text())
+    assert m0["compiler"] == "ritz0" and m1["compiler"] == "ritz1"
+
+
+# --------------------------------------------------------------------------
+# The boot step refuses an out/ whose MANIFEST does not match the tree
+# --------------------------------------------------------------------------
+
+QEMU_STUB = """#!/usr/bin/env bash
+echo "ran" > "$QEMU_RAN"
+sleep 1
+"""
+QEMU_IMG_STUB = "#!/usr/bin/env bash\n: > \"${@: -1}\"\n"
+MKINITRAMFS_STUB = """import sys
+out = sys.argv[sys.argv.index("--output") + 1]
+open(out, "wb").close()
+"""
+
+
+@pytest.fixture
+def boot_tree(tmp_path):
+    """A fake repo whose boot script consumes out/ (stub QEMU)."""
+    root = tmp_path / "repo"
+    tools = root / "projects" / "harland" / "tools"
+    tools.mkdir(parents=True)
+    shutil.copy(REPO / BOOT_SCRIPT, tools / "test_tier1_boot.sh")
+    shutil.copy(REPO / OS_OUT, tools / "os_out.sh")
+    (root / "projects/ritz/tools").mkdir(parents=True)
+    shutil.copy(REPO / "projects/ritz/tools/sock_dir.sh",
+                root / "projects/ritz/tools/sock_dir.sh")
+    (tools / "mkinitramfs.py").write_text(MKINITRAMFS_STUB)
+    (tools / "check_no_red_zone.py").write_text("import sys\nsys.exit(0)\n")
+    (root / "projects/indium/tools").mkdir(parents=True)
+    shutil.copy(REPO / OS_BUILD_PY, root / "projects/indium/tools/os_build.py")
+    shutil.copy(REPO / "projects/indium/initramfs.pkgs",
+                root / "projects/indium/initramfs.pkgs")
+    shutil.copy(REPO / "projects/indium/tools/stage_initramfs.sh",
+                root / "projects/indium/tools/stage_initramfs.sh")
+    subprocess.run(["git", "-C", str(root), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(root), "-c", "user.email=t@t", "-c",
+                    "user.name=t", "commit", "--allow-empty", "-q", "-m", "x"],
+                   check=True)
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    (tmp_path / "OVMF_CODE.fd").write_bytes(b"")
+    # The OS image: present, but its MANIFEST names a different tree.
+    out = root / "out" / "ritz0" / "debug"
+    (out / "initramfs").mkdir(parents=True)
+    for f in ("harland.elf", "BOOTX64.EFI"):
+        (out / f).write_bytes(b"\x7fELF")
+    (out / "initramfs" / "init.elf").write_bytes(b"\x7fELF")
+    head = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"],
+                                   text=True).strip()
+    (out / "MANIFEST").write_text(json.dumps({
+        "version": 1, "compiler": "ritz0", "profile": "debug",
+        "source_tree": "0" * 40,  # not this checkout
+        "files": {"harland.elf": "x"},
+    }))
+    return {"root": root, "script": tools / "test_tier1_boot.sh",
+            "stubs": stubs, "tmp": tmp_path, "head": head}
+
+
+def _boot(boot_tree, *, skip_build="1", env_extra=None):
+    stubs = boot_tree["stubs"]
+    for name, body in (("qemu-system-x86_64", QEMU_STUB),
+                       ("qemu-img", QEMU_IMG_STUB)):
+        p = stubs / name
+        p.write_text(body)
+        p.chmod(0o755)
+    env = {
+        "PATH": f"{stubs}{os.pathsep}{os.environ['PATH']}",
+        "HOME": str(boot_tree["tmp"]),
+        "SKIP_BUILD": skip_build,
+        "BOOT_TIMEOUT": "3",
+        "OVMF_CODE": str(boot_tree["tmp"] / "OVMF_CODE.fd"),
+        "QEMU_RAN": str(boot_tree["tmp"] / "qemu.ran"),
+        "POWEROFF_WAIT": "1",
+        **(env_extra or {}),
+    }
+    return subprocess.run(
+        ["/bin/bash", str(boot_tree["script"]), "native"],
+        env=env, capture_output=True, text=True, timeout=60,
+    )
+
+
+@pytest.mark.integration
+def test_manifest_mismatch_makes_a_boot_refuse_to_run(boot_tree):
+    """A boot consumes out/ read-only: a MANIFEST whose source tree is not
+    this checkout must stop the boot before QEMU runs."""
+    r = _boot(boot_tree)
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "refusing to boot a stale OS build" in r.stdout + r.stderr
+    assert not (boot_tree["tmp"] / "qemu.ran").exists(), (
+        "the boot ran QEMU against an out/ whose MANIFEST did not match"
+    )
+
+
+# --------------------------------------------------------------------------
+# main.yml: one OS build step per compiler; boot steps have no build action
+# --------------------------------------------------------------------------
+
+BOOT_SCRIPTS = ("test_tier1_boot.sh",)
+
+
+def _steps(job: str) -> list[dict]:
+    spec = yaml.safe_load(ci_local.WORKFLOW.read_text())
+    return spec["jobs"][job]["steps"]
+
+
+def test_each_boot_step_has_no_build_action():
+    """Every boot step consumes out/ read-only: SKIP_BUILD=1 and no rz build
+    or stager build in its run block."""
+    offenders = []
+    for job in ("build-all", "bootstrap"):
+        for s in _steps(job):
+            run = str(s.get("run", ""))
+            if "projects/harland/tools/" not in run or ".sh" not in run:
+                continue
+            if "test_" not in run:
+                continue
+            if "SKIP_BUILD=1" not in run:
+                offenders.append(f"{job}/{s.get('name')}: missing SKIP_BUILD=1")
+            for banned in ("./rz build", "rz build", "stage_initramfs.sh --build-only",
+                           "build_os.sh"):
+                if banned in run:
+                    offenders.append(f"{job}/{s.get('name')}: boots must not "
+                                     f"run {banned!r}")
+    assert not offenders, "\n".join(offenders)
+
+
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1", "ritz1_selfhosted"])
+def test_one_os_build_step_per_compiler(compiler):
+    """The OS is built once per compiler, before the boots consume it."""
+    # ritz0's image is built in build-all (the boots it feeds); the
+    # self-hosted images in bootstrap.
+    job = "build-all" if compiler == "ritz0" else "bootstrap"
+    steps = _steps(job)
+    builds = [s for s in steps
+              if (run := str(s.get("run", ""))) and BUILD_OS in run
+              and run.split()[-1] == compiler]
+    assert len(builds) == 1, [
+        (s.get("name"), s.get("run")) for s in steps if BUILD_OS in str(s.get("run", ""))
+    ]
+
+
+def test_os_build_steps_come_before_the_boots():
+    steps = _steps("bootstrap")
+    first_build = min(i for i, s in enumerate(steps) if BUILD_OS in str(s.get("run", "")))
+    boots = [i for i, s in enumerate(steps)
+             if "projects/harland/tools/" in str(s.get("run", ""))
+             and "test_" in str(s.get("run", ""))]
+    assert boots and all(i > first_build for i in boots)

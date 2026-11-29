@@ -25,6 +25,7 @@ Run with:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -312,34 +313,33 @@ PASSED = RING_OK + BLK_MODERN + PERSIST_OK + KEY_OK + PREEMPT_OK + SMP_OK + NET_
 
 @pytest.fixture
 def tree(tmp_path):
-    """A copy of the script in a fake repo with fake build outputs."""
+    """A copy of the script in a fake repo with a fake OS image in out/."""
     root = tmp_path / "repo"
     tools = root / "projects" / "harland" / "tools"
     tools.mkdir(parents=True)
     shutil.copy(REPO / BOOT_SCRIPT, tools / "test_tier1_boot.sh")
-    # ...which sources the shared socket-dir picker (AGAST #4282).
+    # ...which sources the OS-image helper (AGAST #5062) and the shared
+    # socket-dir picker (AGAST #4282).
+    shutil.copy(REPO / "projects/harland/tools/os_out.sh", tools / "os_out.sh")
     (root / "projects/ritz/tools").mkdir(parents=True)
     shutil.copy(REPO / "projects/ritz/tools/sock_dir.sh", root / "projects/ritz/tools/sock_dir.sh")
     (tools / "mkinitramfs.py").write_text(MKINITRAMFS_STUB)
     # The fake harland.elf is not a real binary: the red-zone check (AGAST
     # #4308) passes unless a test says otherwise.
     (tools / "check_no_red_zone.py").write_text("import sys\nsys.exit(0)\n")
-    for rel in (
-        "projects/harland/build/debug/harland.elf",
-        "projects/harland/build/debug/BOOTX64.EFI",
-        "projects/indium/build/debug/init.elf",
-    ):
-        p = root / rel
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_bytes(b"\x7fELF")
+    # The OS build tool and the MANIFEST checker it and the boot use.
+    (root / "projects/indium/tools").mkdir(parents=True, exist_ok=True)
+    shutil.copy(REPO / "projects/indium/tools/os_build.py",
+                root / "projects/indium/tools/os_build.py")
+    shutil.copy(REPO / "projects/indium/tools/build_os.sh",
+                root / "projects/indium/tools/build_os.sh")
+    shutil.copy(REPO / "projects/indium/tools/stage_initramfs.sh",
+                root / "projects/indium/tools/stage_initramfs.sh")
     # The script reads its package list from here (AGAST #2759).
     shutil.copy(
         REPO / "projects/indium/initramfs.pkgs", root / "projects/indium/initramfs.pkgs"
     )
-    # ...and stages its packages through indium's stager (AGAST #4834).
-    (root / "projects/indium/tools").mkdir(parents=True, exist_ok=True)
-    shutil.copy(REPO / "projects/indium/tools/stage_initramfs.sh",
-                root / "projects/indium/tools/stage_initramfs.sh")
+    _plant_image(root, "ritz0")
     stubs = tmp_path / "stubs"
     stubs.mkdir()
     ovmf = tmp_path / "OVMF_CODE.fd"
@@ -351,6 +351,25 @@ def tree(tmp_path):
         "ovmf": ovmf,
         "tmp": tmp_path,
     }
+
+
+def _plant_image(root: Path, compiler: str, *, tree_key: str = "") -> None:
+    """The OS image the boot consumes: out/<compiler>/<profile>/ + MANIFEST."""
+    out = root / "out" / compiler / "debug"
+    (out / "initramfs").mkdir(parents=True, exist_ok=True)
+    files = {}
+    for rel, content in (
+        ("harland.elf", b"\x7fELF-kernel"),
+        ("BOOTX64.EFI", b"\x7fELF-loader"),
+        ("initramfs/init.elf", b"\x7fELF-init"),
+    ):
+        p = out / rel
+        p.write_bytes(content)
+        files[rel] = hashlib.sha256(content).hexdigest()
+    (out / "MANIFEST").write_text(json.dumps({
+        "version": 1, "compiler": compiler, "profile": "debug",
+        "source_tree": tree_key, "files": files,
+    }))
 
 
 def _stub(stubs: Path, name: str, body: str) -> None:
@@ -966,7 +985,8 @@ def _stub_rz(tree, rc: int) -> None:
 @pytest.mark.integration
 def test_build_missing_a_toolchain_binary_is_a_setup_error(tree):
     """`rz build` exits EXIT_SETUP when e.g. lld-link is absent; the script
-    used to turn that into a FAIL."""
+    used to turn that into a FAIL. No pre-built image: build_os.sh builds."""
+    shutil.rmtree(tree["root"] / "out")
     _stub_rz(tree, ci_local.EXIT_SETUP)
     r = _run(tree, PASSED, env_extra={"SKIP_BUILD": "0"})
     assert r.returncode == ci_local.EXIT_SETUP, r.stdout + r.stderr
@@ -975,6 +995,7 @@ def test_build_missing_a_toolchain_binary_is_a_setup_error(tree):
 
 @pytest.mark.integration
 def test_build_failure_is_a_failure(tree):
+    shutil.rmtree(tree["root"] / "out")
     _stub_rz(tree, 1)
     r = _run(tree, PASSED, env_extra={"SKIP_BUILD": "0"})
     assert r.returncode == 1, r.stdout + r.stderr
@@ -995,7 +1016,7 @@ def test_red_zone_use_fails_before_booting(tree):
 
 @pytest.mark.integration
 def test_missing_build_output_is_a_failure_not_a_setup_error(tree):
-    (tree["root"] / "projects/harland/build/debug/harland.elf").unlink()
+    (tree["root"] / "out" / "ritz0" / "debug" / "harland.elf").unlink()
     r = _run(tree, PASSED)
     assert r.returncode == 1, r.stdout + r.stderr
 
@@ -1004,19 +1025,15 @@ def test_missing_build_output_is_a_failure_not_a_setup_error(tree):
 # AGAST #1848 (M2.2): the boot again, on the image ritz1 builds
 # --------------------------------------------------------------------------
 #
-# main.yml's bootstrap job builds ritz1 and ritz1_selfhosted, so it boots
-# harland twice more, once per compiler, with COMPILER=<name>. COMPILER makes
-# the script build with `./rz build <pkg> --compiler <name>` (unless
-# SKIP_BUILD=1) and requires every binary the boot loads to have a build
-# manifest whose "compiler" is <name>. Without that check, a stale ritz0 build
-# left in build/debug would boot and pass as the "ritz1 image" while ritz1 had
-# built nothing.
+# main.yml's bootstrap job builds ritz1 and ritz1_selfhosted, so it builds the
+# OS image once per compiler (build_os.sh) and boots each with COMPILER=<name>.
+# COMPILER makes the boot consume out/<compiler>/<profile>/ read-only and
+# refuse (os_build.py check) an image whose MANIFEST names another compiler or
+# a different source tree. Without that check, a stale image would boot and
+# pass as "<name>'s image" while <name> had built nothing.
 
 COMPILERS = ("ritz1", "ritz1_selfhosted")
 BUILD_STEP = "Build ritz1 + ritz1_selfhosted"
-KERNEL = "projects/harland/build/debug/harland.elf"
-LOADER = "projects/harland/build/debug/BOOTX64.EFI"
-INIT = "projects/indium/build/debug/init.elf"
 
 
 # --------------------------------------------------------------------------
@@ -1063,7 +1080,7 @@ def test_boot_step_is_a_real_gate(compiler):
     step = steps[_boot_steps(steps)[compiler]]
     assert not step.get("continue-on-error", False)
     assert "|| true" not in step["run"]
-    assert "SKIP_BUILD" not in step["run"], "the step must build with the compiler"
+    assert "SKIP_BUILD=1" in step["run"], "the step must consume the OS image, not build it"
     assert step.get("working-directory", ".") == "."
     assert 0 < int(step.get("timeout-minutes", 0)) <= 10
     assert "test_tier1_boot.sh native" not in step["run"]
@@ -1111,42 +1128,34 @@ def test_each_boot_keeps_its_own_serial_logs_and_they_are_uploaded():
 # --------------------------------------------------------------------------
 
 
-def _manifest(root: Path, rel: str, compiler: str) -> None:
-    Path(f"{root / rel}.manifest.json").write_text(json.dumps({"compiler": compiler}))
-
-
-def _all_built_by(tree, compiler: str) -> None:
-    for rel in (KERNEL, LOADER, INIT):
-        _manifest(tree["root"], rel, compiler)
-
-
 @pytest.mark.integration
 def test_image_built_by_the_compiler_passes(tree):
-    _all_built_by(tree, "ritz1")
+    _plant_image(tree["root"], "ritz1")
     r = _run(tree, PASSED, env_extra={"COMPILER": "ritz1"})
     assert r.returncode == 0, r.stdout + r.stderr
-    assert "PASS: 3 boot binaries built by ritz1" in r.stdout
-
-
-# One row per kind of binary the boot loads: the kernel ELF, the UEFI PE
-# loader and an initramfs user binary are checked by separate paths.
-@pytest.mark.integration
-@pytest.mark.parametrize("rel", [KERNEL, LOADER, INIT], ids=["kernel", "loader", "user"])
-def test_binary_built_by_another_compiler_fails(tree, rel):
-    _all_built_by(tree, "ritz1")
-    _manifest(tree["root"], rel, "ritz0")
-    r = _run(tree, PASSED, env_extra={"COMPILER": "ritz1"})
-    assert r.returncode == 1, r.stdout + r.stderr
-    assert f"FAIL: {Path(rel).name} was built by ritz0, not ritz1" in r.stdout
 
 
 @pytest.mark.integration
-def test_binary_without_a_manifest_fails(tree):
-    _all_built_by(tree, "ritz1")
-    Path(f"{tree['root'] / LOADER}.manifest.json").unlink()
+def test_image_built_by_another_compiler_fails(tree):
+    """A boot under COMPILER refuses an image whose MANIFEST names another
+    compiler (AGAST #5062's out/ directory is the compiler)."""
+    _plant_image(tree["root"], "ritz1")
+    out = tree["root"] / "out" / "ritz1" / "debug" / "MANIFEST"
+    record = json.loads(out.read_text())
+    record["compiler"] = "ritz0"
+    out.write_text(json.dumps(record))
     r = _run(tree, PASSED, env_extra={"COMPILER": "ritz1"})
     assert r.returncode == 1, r.stdout + r.stderr
-    assert "FAIL: BOOTX64.EFI has no build manifest" in r.stdout
+    assert "was built by ritz0, not ritz1" in r.stdout + r.stderr
+
+
+@pytest.mark.integration
+def test_image_without_a_manifest_fails(tree):
+    _plant_image(tree["root"], "ritz1")
+    (tree["root"] / "out" / "ritz1" / "debug" / "MANIFEST").unlink()
+    r = _run(tree, PASSED, env_extra={"COMPILER": "ritz1"})
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "no MANIFEST" in r.stdout + r.stderr
 
 
 @pytest.mark.integration
@@ -1156,26 +1165,15 @@ def test_unknown_compiler_is_bad_usage(tree):
 
 
 @pytest.mark.integration
-def test_build_passes_the_compiler_to_rz(tree):
-    log = tree["tmp"] / "rz.log"
-    _stub(tree["root"], "rz", f'#!/usr/bin/env bash\necho "$@" >> {log}\n')
-    # initramfs.pkgs' compiler= entry (Buddhafinger, AGAST #4834) keeps its
-    # pin, ritz1 (#5039), built on this host after ritz1 is brought up to date.
-    mlog = tree["tmp"] / "make-ritz1.log"
-    _stub(tree["stubs"], "fake-make-ritz1", f'#!/usr/bin/env bash\necho ritz1 >> {mlog}\n')
-    _all_built_by(tree, "ritz1_selfhosted")
-    r = _run(tree, PASSED, env_extra={
-        "SKIP_BUILD": "0", "COMPILER": "ritz1_selfhosted",
-        "RITZ1_MAKE": str(tree["stubs"] / "fake-make-ritz1"),
-    })
+def test_build_passes_the_compiler_to_the_os_build(tree):
+    """COMPILER names the image: os_out_build runs build_os.sh with it."""
+    _plant_image(tree["root"], "ritz1_selfhosted")
+    log = tree["tmp"] / "build-os.log"
+    _stub(tree["root"] / "projects" / "indium" / "tools", "build_os.sh",
+          f'#!/usr/bin/env bash\necho "$@" >> {log}\n')
+    r = _run(tree, PASSED, env_extra={"SKIP_BUILD": "0", "COMPILER": "ritz1_selfhosted"})
     assert r.returncode == 0, r.stdout + r.stderr
-    calls = log.read_text().splitlines()
-    assert calls and calls[0] == "build harland --compiler ritz1_selfhosted"
-    pinned = [c for c in calls if c.startswith("build buddhafinger ")]
-    assert pinned == ["build buddhafinger --compiler ritz1"], calls
-    others = [c for c in calls if c not in pinned]
-    assert all(c.endswith("--compiler ritz1_selfhosted") for c in others), calls
-    assert mlog.read_text().splitlines() == ["ritz1"]
+    assert log.read_text().splitlines() == ["ritz1_selfhosted"]
 
 
 # --------------------------------------------------------------------------

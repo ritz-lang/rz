@@ -166,14 +166,14 @@ def tree(tmp_path):
     (root / "projects/indium/tools").mkdir(parents=True, exist_ok=True)
     shutil.copy(REPO / "projects/indium/tools/stage_initramfs.sh",
                 root / "projects/indium/tools/stage_initramfs.sh")
-    for rel in (
-        "projects/harland/build/debug/harland.elf",
-        "projects/harland/build/debug/BOOTX64.EFI",
-        "projects/indium/build/debug/init.elf",
-    ):
-        p = root / rel
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_bytes(b"\x7fELF")
+    shutil.copy(REPO / "projects/harland/tools/os_out.sh", tools / "os_out.sh")
+    (root / "projects/indium/tools").mkdir(parents=True, exist_ok=True)
+    shutil.copy(REPO / "projects/indium/tools/os_build.py",
+                root / "projects/indium/tools/os_build.py")
+    shutil.copy(REPO / "projects/indium/tools/build_os.sh",
+                root / "projects/indium/tools/build_os.sh")
+    _plant_image(root)
+
     stubs = tmp_path / "stubs"
     stubs.mkdir()
     ovmf = tmp_path / "OVMF_CODE.fd"
@@ -440,3 +440,24 @@ def test_reserve_fails_unless_the_loader_refuses(tree, serial, why):
 def test_bad_mode_is_a_usage_error(tree):
     r = _run(tree, PASSED, mode="bogus")
     assert r.returncode == 2, r.stdout + r.stderr
+
+
+def _plant_image(root: Path) -> None:
+    """The OS image the boot consumes: out/ritz0/debug/ + MANIFEST (AGAST #5062)."""
+    import hashlib
+    import json as _json
+    out = root / "out" / "ritz0" / "debug"
+    (out / "initramfs").mkdir(parents=True, exist_ok=True)
+    files = {}
+    for rel in ("harland.elf", "BOOTX64.EFI", "HWINV.EFI",
+                "initramfs/init.elf", "initramfs/init_interactive.elf",
+                "initramfs/rzsh.elf", "initramfs/ritz1.elf",
+                "initramfs/ritz-lsp.elf", "initramfs/ritz_check.elf"):
+        p = out / rel
+        p.write_bytes(b"\x7fELF")
+        files[rel] = hashlib.sha256(b"\x7fELF").hexdigest()
+    (out / "MANIFEST").write_text(_json.dumps({
+        "version": 1, "compiler": "ritz0", "profile": "debug",
+        "source_tree": "", "files": files,
+    }))
+

@@ -116,8 +116,8 @@ inventory-img: kernel
 	python3 inventory/esp_image.py build $(INVENTORY_IMG) --efi build/debug/HWINV.EFI --size-mib $(INVENTORY_MIB)
 
 # Boot the stick image headless (q35 + OVMF, USB storage) and check the dump
-test-inventory: kernel
-	SKIP_BUILD=1 ./inventory/test.sh
+test-inventory:
+	./inventory/test.sh
 
 # ============================================================================
 # Clean

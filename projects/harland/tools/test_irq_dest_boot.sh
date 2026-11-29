@@ -72,7 +72,7 @@
 # Usage: tools/test_irq_dest_boot.sh
 #        IRQ_DEST_BOOTS="plain vtd amdvi"  which boots to run (default all)
 #        ACCEL=kvm      boot under KVM (default TCG)
-#        SKIP_BUILD=1   use the existing build/debug outputs
+#        SKIP_BUILD=1   consume the existing out/<compiler>/<profile>/ image read-only
 #        BOOT_TIMEOUT=N seconds for the boot (default 240)
 #        KEEP_WORK=DIR  copy the serial logs (irq-dest.log, irq-dest-vtd.log,
 #                       irq-dest-amdvi.log) into DIR
@@ -90,7 +90,6 @@ PROJECTS_DIR="$(dirname "$HARLAND_DIR")"
 ROOT_DIR="$(dirname "$PROJECTS_DIR")"
 TIMEOUT="${BOOT_TIMEOUT:-240}"
 # Same packages as test_tier1_boot.sh: init's suite spawns all of them.
-USER_PKGS="indium rzsh prism"
 # The CPU the AP gets: APIC ID = socket 1 << 8 (core IDs take 8 bits).
 AP_APIC_ID=256
 BOOTS="${IRQ_DEST_BOOTS:-plain vtd amdvi}"
@@ -116,28 +115,20 @@ for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVM
     if [ -f "$p" ]; then OVMF_VARS="$p"; break; fi
 done
 
-if [ "${SKIP_BUILD:-0}" != "1" ]; then
-    for pkg in harland $USER_PKGS; do
-        (cd "$ROOT_DIR" && ./rz build "$pkg")
-        brc=$?
-        [ "$brc" -eq "$EXIT_SETUP" ] && setup_error "build of $pkg: a toolchain binary is missing"
-        [ "$brc" -eq 0 ] || { echo "FAIL: build of $pkg failed"; exit 1; }
-    done
-fi
+# The OS image in out/<compiler>/<profile>/ (AGAST #5062), built once per
+# compiler per gate by indium/tools/build_os.sh and consumed read-only here.
+. "$HARLAND_DIR/tools/os_out.sh"
+os_out_build
 
-KERNEL_ELF="$HARLAND_DIR/build/debug/harland.elf"
-LOADER_EFI="$HARLAND_DIR/build/debug/BOOTX64.EFI"
-for f in "$KERNEL_ELF" "$LOADER_EFI" "$PROJECTS_DIR/indium/build/debug/init.elf"; do
+
+for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/init.elf"; do
     [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
 done
 
 WORK="$(mktemp -d)"
 trap '[ -n "${KEEP_WORK:-}" ] && cp "$WORK"/*.log "$KEEP_WORK"/ 2>/dev/null; rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/bin" "$WORK/esp/EFI/BOOT" "$WORK/esp/harland"
-for pkg in $USER_PKGS; do
-    cp "$PROJECTS_DIR/$pkg"/build/debug/*.elf "$WORK/bin/" 2>/dev/null || true
-done
-python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$WORK/bin" \
+python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" \
     --output "$WORK/initramfs.qcow2" >/dev/null || { echo "FAIL: mkinitramfs failed"; exit 1; }
 cp "$LOADER_EFI" "$WORK/esp/EFI/BOOT/BOOTX64.EFI"
 cp "$KERNEL_ELF" "$WORK/esp/harland/kernel.elf"

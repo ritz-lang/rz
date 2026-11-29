@@ -29,7 +29,7 @@
 #
 # Usage: tools/test_ahci_boot.sh
 #        AHCI_EMPTY=1   empty controller
-#        SKIP_BUILD=1   use the existing build/debug outputs
+#        SKIP_BUILD=1   consume the existing out/<compiler>/<profile>/ image read-only
 #        BOOT_TIMEOUT=N seconds for each qemu (default 240)
 #        KEEP_WORK=DIR  copy the serial logs into DIR
 #        OVMF_CODE=F    OVMF firmware (default: search the usual paths)
@@ -47,7 +47,6 @@ ROOT_DIR="$(dirname "$PROJECTS_DIR")"
 TIMEOUT="${BOOT_TIMEOUT:-240}"
 DATA_SECTORS=8192
 EMPTY="${AHCI_EMPTY:-0}"
-USER_PKGS="indium rzsh prism"
 
 EXIT_SETUP=3
 setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
@@ -71,27 +70,17 @@ for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVM
     if [ -f "$p" ]; then OVMF_VARS="$p"; break; fi
 done
 
-if [ "${SKIP_BUILD:-0}" != "1" ]; then
-    pkgs="harland"
-    if [ "$EMPTY" != "1" ]; then
-        pkgs="harland $USER_PKGS"
-    fi
-    for pkg in $pkgs; do
-        (cd "$ROOT_DIR" && ./rz build "$pkg")
-        brc=$?
-        [ "$brc" -eq "$EXIT_SETUP" ] && setup_error "build of $pkg: a toolchain binary is missing"
-        [ "$brc" -eq 0 ] || { echo "FAIL: build of $pkg failed"; exit 1; }
-    done
-fi
+# The OS image in out/<compiler>/<profile>/ (AGAST #5062), built once per
+# compiler per gate by indium/tools/build_os.sh and consumed read-only here.
+. "$HARLAND_DIR/tools/os_out.sh"
+os_out_build
 
-KERNEL_ELF="$HARLAND_DIR/build/debug/harland.elf"
-LOADER_EFI="$HARLAND_DIR/build/debug/BOOTX64.EFI"
 for f in "$KERNEL_ELF" "$LOADER_EFI"; do
     [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
 done
 if [ "$EMPTY" != "1" ]; then
-    [ -f "$PROJECTS_DIR/indium/build/debug/init.elf" ] || {
-        echo "FAIL: not built: $PROJECTS_DIR/indium/build/debug/init.elf"
+    [ -f "$INITRAMFS_BIN/init.elf" ] || {
+        echo "FAIL: not built: $INITRAMFS_BIN/init.elf"
         exit 1
     }
 fi
@@ -112,10 +101,7 @@ if [ "$EMPTY" = "1" ]; then
         exit 1
     }
 else
-    for pkg in $USER_PKGS; do
-        cp "$PROJECTS_DIR/$pkg"/build/debug/*.elf "$WORK/bin/" 2>/dev/null || true
-    done
-    python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$WORK/bin" \
+    python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" \
         --output "$WORK/initramfs.qcow2" >/dev/null || {
         echo "FAIL: mkinitramfs failed"
         exit 1

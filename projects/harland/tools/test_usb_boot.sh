@@ -82,7 +82,7 @@
 #
 # Usage: tools/test_usb_boot.sh [enumerate|keyboard|keyboard-msi|keyboard-poll|keyboard-hub]
 #                                                       (default enumerate)
-#        SKIP_BUILD=1   use the existing build/debug outputs
+#        SKIP_BUILD=1   consume the existing out/<compiler>/<profile>/ image read-only
 #        BOOT_TIMEOUT=N seconds for the boot (default 120)
 #        KEEP_WORK=DIR  copy the serial log (usb.log), or the keyboard boot's
 #                       screens (usb-kbd-screens.txt), into DIR
@@ -132,30 +132,15 @@ qemu-system-x86_64 -device help 2>/dev/null | grep -q '"qemu-xhci"' || setup_err
 
 # The initramfs packages: indium/initramfs.pkgs, the list test_tier1_boot.sh
 # and indium's Makefile share (AGAST #2759).
-# indium/tools/stage_initramfs.sh is initramfs.pkgs' one reader: it builds
-# each package with the compiler its entry names and stages the ELFs
-# (AGAST #2759, #4834).
-STAGE="$PROJECTS_DIR/indium/tools/stage_initramfs.sh"
+# The OS image in out/<compiler>/<profile>/ (AGAST #5062), built once per
+# compiler per gate by indium/tools/build_os.sh and consumed read-only here.
+. "$HARLAND_DIR/tools/os_out.sh"
+os_out_build
 
-if [ "${SKIP_BUILD:-0}" != "1" ]; then
-    for pkg in harland; do
-        (cd "$ROOT_DIR" && ./rz build "$pkg")
-        brc=$?
-        [ "$brc" -eq "$EXIT_SETUP" ] && setup_error "build of $pkg: a toolchain binary is missing"
-        [ "$brc" -eq 0 ] || { echo "FAIL: build of $pkg failed"; exit 1; }
-    done
-    bash "$STAGE" --build-only
-    brc=$?
-    [ "$brc" -eq 3 ] && { echo "SETUP ERROR: building the initramfs packages: a toolchain binary is missing" >&2; exit 3; }
-    [ "$brc" -eq 0 ] || { echo "FAIL: building the initramfs packages failed"; exit 1; }
-fi
-
-KERNEL_ELF="$HARLAND_DIR/build/debug/harland.elf"
-LOADER_EFI="$HARLAND_DIR/build/debug/BOOTX64.EFI"
 INIT=init
 [ "$KBD" = 1 ] && INIT=init_interactive
-need_built=("$KERNEL_ELF" "$LOADER_EFI" "$PROJECTS_DIR/indium/build/debug/$INIT.elf")
-[ "$KBD" = 1 ] && need_built+=("$PROJECTS_DIR/rzsh/build/debug/rzsh.elf")
+need_built=("$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/$INIT.elf")
+[ "$KBD" = 1 ] && need_built+=("$INITRAMFS_BIN/rzsh.elf")
 for f in "${need_built[@]}"; do
     [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
 done
@@ -163,12 +148,11 @@ done
 WORK="$(mktemp -d)" || setup_error "mktemp -d failed (is TMPDIR full?)"
 trap '[ -n "${KEEP_WORK:-}" ] && { cp "$WORK"/*.log "$KEEP_WORK"/ 2>/dev/null; cp "$WORK/kbd/screens.txt" "$KEEP_WORK/usb-kbd-screens.txt" 2>/dev/null; }; rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/bin"
-bash "$STAGE" --no-build "$WORK/bin" || { echo "FAIL: staging the initramfs packages failed"; exit 1; }
 ESP="$WORK/esp"
 mkdir -p "$ESP/EFI/BOOT" "$ESP/harland"
 init_arg=()
 [ "$KBD" = 1 ] && init_arg=(--init "$INIT")
-python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$WORK/bin" "${init_arg[@]}" \
+python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" "${init_arg[@]}" \
     --output "$ESP/harland/initramfs.tar" >/dev/null || { echo "FAIL: mkinitramfs failed"; exit 1; }
 cp "$LOADER_EFI" "$ESP/EFI/BOOT/BOOTX64.EFI"
 cp "$KERNEL_ELF" "$ESP/harland/kernel.elf"

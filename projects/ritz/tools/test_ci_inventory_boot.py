@@ -108,14 +108,37 @@ def tree(tmp_path):
     inv.mkdir(parents=True)
     for f in ("test.sh", "esp_image.py", "check_dump.py"):
         shutil.copy(REPO / "projects/harland/inventory" / f, inv / f)
-    efi = root / "projects/harland/build/debug/HWINV.EFI"
-    efi.parent.mkdir(parents=True)
-    efi.write_bytes(b"MZ-stub")
+    # The OS image the inventory boot consumes (AGAST #5062).
+    (root / "projects/harland/tools").mkdir(parents=True)
+    shutil.copy(REPO / "projects/harland/tools/os_out.sh",
+                root / "projects/harland/tools/os_out.sh")
+    (root / "projects/indium/tools").mkdir(parents=True)
+    shutil.copy(REPO / "projects/indium/tools/os_build.py",
+                root / "projects/indium/tools/os_build.py")
+    _plant_image(root)
     stubs = tmp_path / "stubs"
     stubs.mkdir()
     ovmf = tmp_path / "OVMF_CODE.fd"
     ovmf.write_bytes(b"")
     return {"script": inv / "test.sh", "stubs": stubs, "ovmf": ovmf, "tmp": tmp_path}
+
+
+def _plant_image(root: Path) -> None:
+    """out/ritz0/debug/ with the ELFs the inventory boot needs + MANIFEST."""
+    import hashlib
+    import json as _json
+    out = root / "out" / "ritz0" / "debug"
+    out.mkdir(parents=True)
+    files = {}
+    for rel, content in (("harland.elf", b"\x7fELF"), ("BOOTX64.EFI", b"\x7fELF"),
+                         ("HWINV.EFI", b"MZ-stub")):
+        p = out / rel
+        p.write_bytes(content)
+        files[rel] = hashlib.sha256(content).hexdigest()
+    (out / "MANIFEST").write_text(_json.dumps({
+        "version": 1, "compiler": "ritz0", "profile": "debug",
+        "source_tree": "", "files": files,
+    }))
 
 
 def _run(tree, serial: str = "", *, qemu=True, env_extra=None) -> subprocess.CompletedProcess:
@@ -159,10 +182,11 @@ def test_missing_ovmf_is_a_setup_error(tree):
 
 
 @pytest.mark.integration
-def test_missing_efi_is_a_setup_error(tree):
-    (tree["script"].parents[1] / "build/debug/HWINV.EFI").unlink()
+def test_missing_efi_refuses_the_stale_image(tree):
+    (tree["script"].parents[3] / "out" / "ritz0" / "debug" / "HWINV.EFI").unlink()
     r = _run(tree, DONE)
-    assert r.returncode == ci_local.EXIT_SETUP, r.stdout + r.stderr
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "refusing to boot a stale OS build" in r.stdout + r.stderr
 
 
 @pytest.mark.integration

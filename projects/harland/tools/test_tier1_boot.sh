@@ -69,7 +69,8 @@
 #             #4957). Skipped (exit 0, "SKIP (kvm): <why>")
 #             where /dev/kvm is absent, can't be opened read-write, or QEMU's
 #             KVM accelerator fails to start; never part of `all`.
-#        SKIP_BUILD=1   use the existing build/debug outputs
+#        SKIP_BUILD=1   consume the existing out/<compiler>/<profile>/ image
+#                       read-only (os_out_require refuses a stale MANIFEST)
 #        BOOT_STALL=N   fail a boot whose serial log is idle N seconds (default 90;
 #                       OVMF + GRUB print nothing for 20 s at a tenth of a core)
 #        BOOT_TIMEOUT=N cap on each boot, however busy its log (default 600)
@@ -88,12 +89,10 @@
 #                       no AP to ping. Every AP must also serve the
 #                       owner-side unmap and the kernel-half one (AGAST
 #                       #4880); at 1 CPU the kernel says it has no AP for it.
-#        COMPILER=NAME  ritz0, ritz1 or ritz1_selfhosted (AGAST #1848): build
-#                       with `./rz build PKG --compiler NAME`, and require
-#                       every binary the boot loads (kernel, BOOTX64.EFI,
-#                       initramfs ELFs) to have a build manifest naming NAME,
-#                       so a stale build from another compiler can't pass as
-#                       NAME's image. Unset: rz's default, no manifest check.
+#        COMPILER=NAME  ritz0, ritz1 or ritz1_selfhosted (AGAST #1848): boot
+#                       out/NAME/<profile>/, built by build_os.sh unless
+#                       SKIP_BUILD=1, and refuse an image any other compiler
+#                       built (the OS MANIFEST names it).
 #
 # Exit: 0 = pass; 1 = a boot failed (panic, exception, failed suite, no
 #       verdict before the timeout, or a failed build); 2 = bad usage;
@@ -165,59 +164,24 @@ if [ "$MODE" != native ]; then
     [ -d /usr/lib/grub/x86_64-efi ] || setup_error "GRUB x86_64-efi modules not found (grub-efi-amd64-bin)"
 fi
 
-# The packages in the initramfs, read after the tool checks so a missing
-# tool is still a SETUP ERROR: indium/initramfs.pkgs, the one list shared
-# with indium's Makefile and tools/mkiso.sh (AGAST #2759). init's suite spawns
-# rzsh and prism's hello_gfx as well as indium's binaries.
-# indium/tools/stage_initramfs.sh is initramfs.pkgs' one reader: it builds
-# each package with the compiler its entry names and stages the ELFs
-# (AGAST #2759, #4834).
-STAGE="$PROJECTS_DIR/indium/tools/stage_initramfs.sh"
+# The OS image in out/<compiler>/<profile>/ (AGAST #5062), built once per
+# compiler per gate by indium/tools/build_os.sh and consumed read-only here.
+# os_out.sh resolves KERNEL_ELF, LOADER_EFI and INITRAMFS_BIN (the staged
+# initramfs packages, indium's init.elf among them), builds the image unless
+# SKIP_BUILD=1, and refuses an out/ whose MANIFEST does not name this tree
+# and this compiler.
+. "$HARLAND_DIR/tools/os_out.sh"
+os_out_build
 
-if [ "${SKIP_BUILD:-0}" != "1" ]; then
-    for pkg in harland; do
-        (cd "$ROOT_DIR" && ./rz build "$pkg" ${COMPILER:+--compiler "$COMPILER"})
-        brc=$?
-        # rz exits EXIT_SETUP when a toolchain binary is missing (lld-link
-        # for BOOTX64.EFI): the host's fault, not the code's.
-        [ "$brc" -eq "$EXIT_SETUP" ] && setup_error "build of $pkg: a toolchain binary is missing"
-        [ "$brc" -eq 0 ] || { echo "FAIL: build of $pkg failed"; exit 1; }
-    done
-    COMPILER="$COMPILER" bash "$STAGE" --build-only
-    brc=$?
-    [ "$brc" -eq 3 ] && { echo "SETUP ERROR: building the initramfs packages: a toolchain binary is missing" >&2; exit 3; }
-    [ "$brc" -eq 0 ] || { echo "FAIL: building the initramfs packages failed"; exit 1; }
-fi
-
-KERNEL_ELF="$HARLAND_DIR/build/debug/harland.elf"
-LOADER_EFI="$HARLAND_DIR/build/debug/BOOTX64.EFI"
-for f in "$KERNEL_ELF" "$LOADER_EFI" "$PROJECTS_DIR/indium/build/debug/init.elf"; do
-    [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
-done
+[ -f "$INITRAMFS_BIN/init.elf" ] || { echo "FAIL: not built: $INITRAMFS_BIN/init.elf"; exit 1; }
 
 # AGAST #4308: no kernel function may keep data below %rsp. An interrupt or
 # exception on the current stack (IST 0) would clobber it.
 python3 "$HARLAND_DIR/tools/check_no_red_zone.py" "$KERNEL_ELF" || exit 1
 
-# COMPILER set: every binary the boot loads must say COMPILER built it. The
-# manifest (build.py writes BIN.manifest.json beside each output) records the
-# compiler; the build directory does not, so without this SKIP_BUILD, or a
-# build/debug a ritz0 build left behind, would boot and pass as ritz1's image.
-# The initramfs ELFs are checked as they are staged (stage_initramfs.sh
-# --check-compiler, below): a compiler= entry (Buddhafinger, ritz1, AGAST
-# #4834, #5039) must name its own compiler instead.
-if [ -n "$COMPILER" ]; then
-    BOOT_BINS=("$KERNEL_ELF" "$LOADER_EFI")
-    for f in "${BOOT_BINS[@]}"; do
-        m="$f.manifest.json"
-        [ -f "$m" ] || { echo "FAIL: $(basename "$f") has no build manifest ($m)"; exit 1; }
-        built_by="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("compiler", ""))' "$m" 2>/dev/null)"
-        [ "$built_by" = "$COMPILER" ] || {
-            echo "FAIL: $(basename "$f") was built by ${built_by:-an unknown compiler}, not $COMPILER"
-            exit 1
-        }
-    done
-fi
+# The compiler identity is the OS MANIFEST's (os_out_require checked it): the
+# out/<compiler>/<profile>/ directory name is the compiler, and a boot under
+# COMPILER refuses an image any other compiler built.
 
 WORK="$(mktemp -d)"
 # sock_dir (tools/sock_dir.sh, shared with bench/run.sh, nexus's
@@ -229,14 +193,7 @@ WORK="$(mktemp -d)"
 # for a boot name of up to 15 bytes (native, grub).
 SOCK_DIR="$(sock_dir rz_tier1_mon. 123456789012345-mon.sock)" || exit 1
 trap '[ -n "${KEEP_WORK:-}" ] && cp "$WORK"/*.log "$KEEP_WORK"/ 2>/dev/null; rm -rf "$WORK" "$SOCK_DIR"' EXIT
-mkdir -p "$WORK/bin"
-bash "$STAGE" --no-build ${COMPILER:+--check-compiler "$COMPILER"} "$WORK/bin" || { echo "FAIL: staging the initramfs packages failed"; exit 1; }
-if [ -n "$COMPILER" ]; then
-    staged=("$WORK/bin"/*.elf)
-    [ -f "${staged[0]}" ] || staged=()
-    echo "PASS: $(( ${#BOOT_BINS[@]} + ${#staged[@]} )) boot binaries built by $COMPILER (or their initramfs.pkgs compiler=)"
-fi
-python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$WORK/bin" \
+python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" \
     --output "$WORK/initramfs.qcow2" >/dev/null || { echo "FAIL: mkinitramfs failed"; exit 1; }
 
 # boot NAME ESP_DIR BLK_OPTS [QEMU_ARG...]: boot one ESP with the initramfs

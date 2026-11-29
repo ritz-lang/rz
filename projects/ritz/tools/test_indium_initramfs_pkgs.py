@@ -52,16 +52,23 @@ HARLAND_TOOLS = PROJECTS / "harland" / "tools"
 CONSUMERS = (
     INDIUM / "Makefile",
     INDIUM / "tools" / "mkiso.sh",
-    *(
-        HARLAND_TOOLS / name
-        for name in (
-            "test_tier1_boot.sh", "test_shell_boot.sh", "test_fbcon_boot.sh",
-            "test_ps2_boot.sh", "test_usb_boot.sh", "test_msix_boot.sh",
-            "test_esp_initramfs_boot.sh", "net_latency.sh",
-        )
-    ),
-    PROJECTS / "buddhafinger" / "tools" / "test_harland_console.sh",
+    # The OS image's stager consumer (AGAST #5062): build_os.sh stages every
+    # initramfs.pkgs entry into out/<compiler>/<profile>/initramfs/.
+    INDIUM / "tools" / "build_os.sh",
+    HARLAND_TOOLS / "net_latency.sh",
 )
+
+# The boot scripts that consume the OS image out/ read-only (AGAST #5062):
+# they source harland/tools/os_out.sh and never build or stage themselves.
+BOOT_CONSUMERS = tuple(
+    HARLAND_TOOLS / name
+    for name in (
+        "test_tier1_boot.sh", "test_shell_boot.sh", "test_fbcon_boot.sh",
+        "test_ps2_boot.sh", "test_usb_boot.sh", "test_msix_boot.sh",
+        "test_esp_initramfs_boot.sh", "test_ahci_boot.sh", "test_nvme_boot.sh",
+        "test_nvme_ap_boot.sh", "test_irq_dest_boot.sh", "test_ritz1_boot.sh",
+    )
+) + (PROJECTS / "buddhafinger" / "tools" / "test_harland_console.sh",)
 
 
 def read_entries() -> list[list[str]]:
@@ -160,6 +167,16 @@ def test_consumers_stage_through_the_stager(consumer: Path):
 def test_the_stager_is_the_one_reader():
     assert re.search(r"\bsed\b[^\n]*\$PKGS_FILE", _code(STAGER))
     assert 'PKGS_FILE="$INDIUM_DIR/initramfs.pkgs"' in STAGER.read_text()
+
+
+@pytest.mark.parametrize("consumer", BOOT_CONSUMERS, ids=lambda p: p.name)
+def test_boot_scripts_consume_the_os_image(consumer: Path):
+    """A boot consumes out/<compiler>/<profile>/ read-only (AGAST #5062): it
+    sources os_out.sh and never builds or stages the initramfs itself."""
+    code = _code(consumer)
+    assert 'os_out.sh' in code, f"{consumer} does not consume the OS image"
+    assert "stage_initramfs.sh" not in code, f"{consumer} stages by hand"
+    assert not re.search(r"\brz\S*\s+build\b", code), f"{consumer} builds by hand"
 
 
 def test_buddhafinger_is_built_by_ritz1_and_stages_its_harland_elf():

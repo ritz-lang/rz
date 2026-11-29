@@ -213,7 +213,10 @@ def test_tier1_has_a_kvm_mode_that_skips_without_kvm():
     # tools/test_tier1_boot_kvm_skip.py drives each skip (absent, unopenable,
     # accelerator fails) and the FAIL of a broken boot under working KVM.
     gate = sh.index('[ "$MODE" = kvm ]; then\n    KVM_DEV=')
-    assert gate < sh.index('if [ "${SKIP_BUILD:-0}" != "1" ]')
+    # AGAST #5062: the one build is os_out_build (os_out.sh), sourced after
+    # this gate; the boot itself never builds.
+    build = re.search(r"^os_out_build$", sh, re.M)
+    assert build and gate < build.start()
     assert '( exec 3<>"$KVM_DEV" )' in sh, "open the device read-write, not [ -r ]/[ -w ]"
     assert "-accel kvm" in sh
     # It requires the real non-canonical exit's fault in ring 0.

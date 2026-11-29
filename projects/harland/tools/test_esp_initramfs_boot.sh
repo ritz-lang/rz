@@ -33,7 +33,7 @@
 #     reserve, and never jumped to the kernel.
 #
 # Usage: tools/test_esp_initramfs_boot.sh [esp|grub|reserve|all]   (default: all)
-#        SKIP_BUILD=1   use the existing build/debug outputs
+#        SKIP_BUILD=1   consume the existing out/<compiler>/<profile>/ image read-only
 #        BOOT_TIMEOUT=N seconds for the boot (default 120)
 #        KEEP_WORK=DIR  copy the serial logs (esp-initramfs.log,
 #                       grub-initramfs.log, reserve-initramfs.log) into DIR
@@ -80,27 +80,12 @@ done
 
 # The initramfs packages: indium/initramfs.pkgs, the list test_tier1_boot.sh
 # and indium's Makefile share (AGAST #2759).
-# indium/tools/stage_initramfs.sh is initramfs.pkgs' one reader: it builds
-# each package with the compiler its entry names and stages the ELFs
-# (AGAST #2759, #4834).
-STAGE="$PROJECTS_DIR/indium/tools/stage_initramfs.sh"
+# The OS image in out/<compiler>/<profile>/ (AGAST #5062), built once per
+# compiler per gate by indium/tools/build_os.sh and consumed read-only here.
+. "$HARLAND_DIR/tools/os_out.sh"
+os_out_build
 
-if [ "${SKIP_BUILD:-0}" != "1" ]; then
-    for pkg in harland; do
-        (cd "$ROOT_DIR" && ./rz build "$pkg")
-        brc=$?
-        [ "$brc" -eq "$EXIT_SETUP" ] && setup_error "build of $pkg: a toolchain binary is missing"
-        [ "$brc" -eq 0 ] || { echo "FAIL: build of $pkg failed"; exit 1; }
-    done
-    bash "$STAGE" --build-only
-    brc=$?
-    [ "$brc" -eq 3 ] && { echo "SETUP ERROR: building the initramfs packages: a toolchain binary is missing" >&2; exit 3; }
-    [ "$brc" -eq 0 ] || { echo "FAIL: building the initramfs packages failed"; exit 1; }
-fi
-
-KERNEL_ELF="$HARLAND_DIR/build/debug/harland.elf"
-LOADER_EFI="$HARLAND_DIR/build/debug/BOOTX64.EFI"
-NEED=("$KERNEL_ELF" "$PROJECTS_DIR/indium/build/debug/init.elf")
+NEED=("$KERNEL_ELF" "$INITRAMFS_BIN/init.elf")
 [ "$MODE" != grub ] && NEED+=("$LOADER_EFI")
 for f in "${NEED[@]}"; do
     [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
@@ -109,9 +94,8 @@ done
 WORK="$(mktemp -d)" || setup_error "mktemp -d failed (is TMPDIR full?)"
 trap '[ -n "${KEEP_WORK:-}" ] && cp "$WORK"/*.log "$KEEP_WORK"/ 2>/dev/null; rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/bin"
-bash "$STAGE" --no-build "$WORK/bin" || { echo "FAIL: staging the initramfs packages failed"; exit 1; }
 TAR="$WORK/initramfs.tar"
-python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$WORK/bin" \
+python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" \
     --output "$TAR" >/dev/null || { echo "FAIL: mkinitramfs failed"; exit 1; }
 TAR_SIZE=$(stat -c %s "$TAR")
 

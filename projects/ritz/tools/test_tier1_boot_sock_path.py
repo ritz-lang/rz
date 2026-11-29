@@ -108,24 +108,38 @@ def _tree(root: Path) -> Path:
     tools = root / "projects" / "harland" / "tools"
     tools.mkdir(parents=True)
     shutil.copy(TIER1_SH, tools / TIER1_SH.name)
-    # ...which sources the shared socket-dir picker (AGAST #4282).
+    # ...which sources the OS-image helper (AGAST #5062) and the shared
+    # socket-dir picker (AGAST #4282).
+    shutil.copy(REPO / "projects/harland/tools/os_out.sh", tools / "os_out.sh")
     sock_dir_sh = root / "projects" / "ritz" / "tools" / SOCK_DIR_SH.name
     sock_dir_sh.parent.mkdir(parents=True)
     shutil.copy(SOCK_DIR_SH, sock_dir_sh)
     (tools / "mkinitramfs.py").write_text(FAKE_MKINITRAMFS)
     # Its fake kernel passes the red-zone check (AGAST #4308).
     (tools / "check_no_red_zone.py").write_text("import sys\nsys.exit(0)\n")
-    for elf in ("harland/build/debug/harland.elf", "harland/build/debug/BOOTX64.EFI",
-                "indium/build/debug/init.elf"):
-        p = root / "projects" / elf
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.touch()
-    (root / "projects" / "indium" / "initramfs.pkgs").write_text("indium\n")
-    # ...and stages its packages through indium's stager (AGAST #4834).
     (root / "projects/indium/tools").mkdir(parents=True, exist_ok=True)
-    shutil.copy(REPO / "projects/indium/tools/stage_initramfs.sh",
-                root / "projects/indium/tools/stage_initramfs.sh")
+    shutil.copy(REPO / "projects/indium/tools/os_build.py",
+                root / "projects/indium/tools/os_build.py")
+    _plant_image(root)
+    (root / "projects" / "indium" / "initramfs.pkgs").write_text("indium\n")
     return tools / TIER1_SH.name
+
+
+def _plant_image(root: Path) -> None:
+    """out/ritz0/debug/ with the ELFs the boot needs + a matching MANIFEST."""
+    import hashlib
+    import json as _json
+    out = root / "out" / "ritz0" / "debug"
+    (out / "initramfs").mkdir(parents=True, exist_ok=True)
+    files = {}
+    for rel in ("harland.elf", "BOOTX64.EFI", "initramfs/init.elf"):
+        p = out / rel
+        p.touch()
+        files[rel] = hashlib.sha256(b"").hexdigest()
+    (out / "MANIFEST").write_text(_json.dumps({
+        "version": 1, "compiler": "ritz0", "profile": "debug",
+        "source_tree": "", "files": files,
+    }))
 
 
 # (FAKE_QEMU_HANG, exit status, stdout line): the monitor socket carries both
