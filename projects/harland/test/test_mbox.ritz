@@ -6,8 +6,8 @@
 
 import ritzlib.option
 import klog { klog_serial }
-import arch.x86_64.cpu_map { cpu_apic_ids }
-import sync.mbox { MboxMsg, KICK_VECTOR, MBOX_SLOTS, MBOX_CALL, MBOX_CALL_DONE, MBOX_PING, MBOX_PONG, MBOX_UNMAP, MBOX_UNMAP_DONE, MBOX_KERNEL_INVLPG, MBOX_KERNEL_INVLPG_DONE, MBOX_FORWARD, MBOX_RETURN, MBOX_CAP_INSERT, MBOX_CAP_INSERT_DONE, mbox_init, mbox_msg, mbox_post, mbox_take, mbox_has_work, mbox_drain, mbox_kick_irq, mbox_stray_count, mbox_moves_in_count, mbox_wait_reply }
+import arch.x86_64.cpu_map { MAX_CPUS, cpu_apic_ids }
+import sync.mbox { MboxMsg, KICK_VECTOR, MBOX_SLOTS, MBOX_CALL, MBOX_CALL_DONE, MBOX_PING, MBOX_PONG, MBOX_UNMAP, MBOX_UNMAP_DONE, MBOX_KERNEL_INVLPG, MBOX_KERNEL_INVLPG_DONE, MBOX_FORWARD, MBOX_RETURN, MBOX_CAP_INSERT, MBOX_CAP_INSERT_DONE, mbox_init, mbox_msg, mbox_post, mbox_take, mbox_has_work, mbox_drain, mbox_kick_irq, mbox_stray_count, mbox_moves_in_count, mbox_full_waits_count, mbox_wait_reply }
 import sync.idle { cpu_idle_begin, cpu_idle_cancel, cpu_is_idle, cpu_kick, cpu_kick_if_idle }
 
 # The kernel hooks sync/mbox.ritz and sync/idle.ritz declare `extern`.
@@ -355,4 +355,45 @@ fn test_kick_if_idle_follows_the_announce() -> i32
     cpu_kick(0)
     if g_ipis != 1
         return 4
+    0
+
+# The ring must be sized for the widest burst the owner's ring takes: a
+# KERNEL_INVLPG shootdown posts one request per started CPU and can hold
+# every ack in flight before the BSP drains them (AGAST #5052: at 16 slots
+# those acks overflowed the BSP's ring, flooding klog).
+[[test]]
+fn test_ring_is_sized_for_the_kernel_invlpg_shootdown() -> i32
+    if MBOX_SLOTS < MAX_CPUS as u64
+        return 1
+    0
+
+# Post the shootdown's whole ack burst (one per started CPU) to the BSP's
+# ring without draining it: every ack must fit, so no producer waits, and
+# the owner then takes them all back in order.
+[[test]]
+fn test_ring_holds_the_kernel_invlpg_shootdown() -> i32
+    fresh()
+    if MBOX_SLOTS < MAX_CPUS as u64
+        return 1
+    g_me = 1
+    var posted: i32 = 0
+    while posted < MAX_CPUS - 1
+        var ack: MboxMsg = mbox_msg(MBOX_KERNEL_INVLPG_DONE)
+        ack.arg[0] = posted as u64
+        mbox_post(0, ack)
+        posted = posted + 1
+    # None of the MAX_CPUS - 1 producers found its slot taken.
+    if mbox_full_waits_count(0) != 0
+        return 2
+    g_me = 0
+    var taken: i32 = 0
+    while taken < MAX_CPUS - 1
+        let m: MboxMsg = take(0)
+        if m.kind != MBOX_KERNEL_INVLPG_DONE or m.from != 1
+            return 3
+        if m.arg[0] != taken as u64
+            return 4
+        taken = taken + 1
+    if mbox_has_work(0)
+        return 5
     0

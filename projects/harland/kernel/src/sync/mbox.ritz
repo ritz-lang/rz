@@ -3,21 +3,24 @@
 #
 # Every CPU owns its kernel state, and only the owner writes it. Another CPU
 # that needs a change posts the owner a message and kicks it. Each CPU has
-# one mailbox: a multi-producer, single-consumer ring of 16 slots, each one
-# cache line:
+# one mailbox: a multi-producer, single-consumer ring of MBOX_SLOTS slots,
+# each one cache line:
 #
 #   slot: seq u64 | kind u32 | from u16 | flags u16 | pid u64 | arg[5] u64
 #
 # It is Vyukov's bounded queue. `seq` says whose turn the slot is: `t` when
 # the producer holding ticket `t` may write it, `t + 1` once that producer
-# published it, `t + 16` once the owner took it (the next lap's free value).
-# Order is FIFO by ticket, so FIFO per producer.
+# published it, `t + MBOX_SLOTS` once the owner took it (the next lap's free
+# value). Order is FIFO by ticket, so FIFO per producer.
 #
-# Never full, by construction: only the BSP sends requests (CAP_INSERT
-# included), one at a time to each CPU (the boot ping keeps at most PING_WINDOW in flight; a
-# KERNEL_INVLPG goes to every CPU at once, one each), and each process will
-# have at most one FORWARD or RETURN in flight (#4881). A producer that finds
-# its slot taken logs `[mbox] full` and waits: an assertion, not a path.
+# Sized so a producer never waits (AGAST #5052): the widest burst an owner's
+# ring takes is a KERNEL_INVLPG shootdown, which posts one request to every
+# started CPU at once and can hold every ack in flight before the BSP drains
+# them - up to MAX_CPUS - 1 acks. The boot ping keeps at most PING_WINDOW
+# pongs in flight, and each process has at most one FORWARD or RETURN in
+# flight (#4881), so MBOX_SLOTS = MAX_CPUS leaves room for all of it. A
+# producer that finds its slot taken logs `[mbox] full` and waits: an
+# assertion, not a path (rate-limited to one line per episode, below).
 #
 # test/test_smp_proto.ritz models the post and take steps below on TSO; each
 # step's comment names its step in that model ("post.reserve", ...).
@@ -99,12 +102,14 @@ struct MboxSlot
     seq: u64
     msg: MboxMsg
 
-# Slots per ring. The seq arithmetic needs a power of two.
-pub const MBOX_SLOTS: u64 = 16
+# Slots per ring. Sized to MAX_CPUS so a KERNEL_INVLPG shootdown (one request
+# per started CPU, all acks possibly in flight at once) cannot fill it; the
+# seq arithmetic needs a power of two, and MAX_CPUS is 64 (AGAST #5052).
+pub const MBOX_SLOTS: u64 = 64
 
-# Every CPU's ring: CPU c's slots are [c * 16, c * 16 + 16).
+# Every CPU's ring: CPU c's slots are [c * MBOX_SLOTS, c * MBOX_SLOTS + MBOX_SLOTS).
 # Literal length: MAX_CPUS * MBOX_SLOTS.
-var mbox_slots: [1024]MboxSlot
+var mbox_slots: [4096]MboxSlot
 # The next ticket a producer draws (lock xadd from any CPU).
 var mbox_tail: [64]u64
 # The next ticket the owner takes (the owner alone).
@@ -117,6 +122,14 @@ var mbox_draining: [64]bool
 var mbox_strays: [64]u64
 # FORWARD and RETURN messages each CPU took (the owner's count).
 var mbox_moves_in: [64]u64
+# CPU `c`'s ring is in a "full" episode (an atomic word: set by the first
+# producer that waited, cleared by the first producer after it that did
+# not), and how many enqueues waited during it (AGAST #5052). The "[mbox]
+# full" warning is one line per episode, not per producer, so a burst of
+# overruns cannot evict klog's crash ring; the line names the overrun's
+# message kind and sender, and the clear line its count.
+var mbox_full_episode: [64]u32
+var mbox_full_waits: [64]u64
 
 # A message of `kind` from this CPU, arguments zero.
 pub fn mbox_msg(kind: u32) -> MboxMsg
@@ -139,6 +152,8 @@ pub fn mbox_init()
         mbox_draining[cpu] = false
         mbox_strays[cpu] = 0
         mbox_moves_in[cpu] = 0
+        mbox_full_episode[cpu] = 0
+        mbox_full_waits[cpu] = 0
         var i: u64 = 0
         while i < MBOX_SLOTS
             (*slot_of(cpu, i)).seq = i
@@ -163,17 +178,36 @@ fn mbox_enqueue(to: i32, msg: MboxMsg)
     # post.reserve: lock xadd on the tail draws ticket t.
     let t: u64 = atomic_fetch_add(@mbox_tail[to], 1)
     let slot: *MboxSlot = slot_of(to, t)
-    # post.wait_free: the slot is ours once the owner freed lap t - 16.
-    var logged: bool = false
-    while atomic_load(@(*slot).seq) != t
-        if not logged
+    # post.wait_free: the slot is ours once the owner freed lap t - MBOX_SLOTS.
+    if atomic_load(@(*slot).seq) != t
+        # The ring is full: an assertion, not a path. Log one line per
+        # episode (the first waiter), naming the overrun, and count the
+        # waits; the enqueue after the ring drains logs the count.
+        if atomic_cmpxchg(@mbox_full_episode[to], 0, 1) == 0
+            atomic_store(@mbox_full_waits[to], 0)
             klog("[mbox] full: cpu ")
             klog_dec(to as i64)
             klog(" ticket ")
             klog_dec(t as i64)
+            klog(" kind ")
+            klog_dec(msg.kind as i64)
+            klog(" from cpu ")
+            klog_dec(msg.from as i64)
             klog("\n")
-            logged = true
-        cpu_pause()
+        atomic_fetch_add(@mbox_full_waits[to], 1)
+        while atomic_load(@(*slot).seq) != t
+            cpu_pause()
+    else if atomic_cmpxchg(@mbox_full_episode[to], 1, 0) == 1
+        # The ring drained: close the episode with its wait count. Only the
+        # first enqueue after the drain closes it (the cmpxchg), so one
+        # episode is two lines at most.
+        let waits: u64 = atomic_load(@mbox_full_waits[to])
+        atomic_store(@mbox_full_waits[to], 0)
+        klog("[mbox] full cleared: cpu ")
+        klog_dec(to as i64)
+        klog(" after ")
+        klog_dec(waits as i64)
+        klog(" waits\n")
     # post.body: the plain stores of the body.
     (*slot).msg = msg
     # post.publish: TSO retires stores in order, so a plain store of seq
@@ -203,7 +237,7 @@ pub fn mbox_take(cpu: i32) -> Option<MboxMsg>
     # take.copy: the body out first. Freeing first would let a producer
     # overwrite the body while it is read.
     let msg: MboxMsg = (*slot).msg
-    # take.free: seq = head + 16 hands the slot to ticket head + 16.
+    # take.free: seq = head + MBOX_SLOTS hands the slot to ticket head + MBOX_SLOTS.
     compiler_barrier()
     volatile_store(@(*slot).seq, head + MBOX_SLOTS)
     mbox_head[cpu] = head + 1
@@ -254,6 +288,13 @@ pub fn mbox_moves_in_count(cpu: i32) -> u64
     if not valid_cpu(cpu)
         return 0
     mbox_moves_in[cpu]
+
+# Enqueues to CPU `cpu` that found its ring full and waited (AGAST #5052's
+# overrun, counted since mbox_init). For test/test_mbox.ritz.
+pub fn mbox_full_waits_count(cpu: i32) -> u64
+    if not valid_cpu(cpu)
+        return 0
+    atomic_load(@mbox_full_waits[cpu])
 
 # A FORWARD or RETURN taken: the move is published already, so this CPU's
 # next pick runs the process. Counted on this CPU.
