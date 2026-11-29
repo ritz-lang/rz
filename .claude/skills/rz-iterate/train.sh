@@ -143,7 +143,8 @@
 #                  bangerang starbux toffee chungus": the live hosts of
 #                  2026-11-20, no ephemeral skronk*; AGAST #4409, #4422).
 #                  For train 1 this host is tried last by preference, as its
-#                  local fallback.
+#                  local fallback, and only if it is in the list (AGAST
+#                  #5051): left out, no train gates here.
 #   RZ_TRAIN_LOCAL this host's name in that list (default: hostname -s)
 #   RZ_TRAIN_DEBOUNCE  seconds `pending` waits for another car (default 60)
 #   RZ_MAIN_WT     main checkout       (default ~/dev/ritz-lang/rz)
@@ -200,7 +201,8 @@
 # train slot (pick_train_host: rz_train_free in host-env.sh, over ssh for a
 # remote host; an unreachable host is skipped).  Train 1 gates the same way:
 # `gate --next` tries the remote hosts first and falls back to a gate here
-# (plain `gate`) when none has a free train slot, so the coordinator's one
+# (plain `gate`) when none has a free train slot and this host is in
+# RZ_TRAIN_HOSTS (else it refuses, AGAST #5051), so the coordinator's one
 # gate slot is free for rooms while a remote host gates train 1.  This host (RZ_TRAIN_LOCAL) is local: its
 # gate runs here and its SPEC is `SPEC=<host> - <log> <log>` (train 1's local
 # gate, as plain `gate`, is `GATED=<log>`).  Each train's
@@ -315,6 +317,8 @@ use_slot() { SLOT="$1"; WT="$(slot_wt "$1")"; }
 gname() { if [[ $SLOT == 1 ]]; then echo "$NAME"; else echo "$NAME-$SLOT"; fi; }
 rwt() { if [[ $SLOT == 1 ]]; then echo "$REMOTE_WT"; else echo "$REMOTE_WT-$SLOT"; fi; }
 is_local() { [[ "$1" == local || "$1" == "$LOCAL" ]]; }
+# in_hosts <host>: <host> is in RZ_TRAIN_HOSTS, where trains may gate.
+in_hosts() { local h; for h in $HOSTS; do [[ "$h" != "$1" ]] || return 0; done; return 1; }
 qfile() { echo "$(git -C "$MAIN_WT" rev-parse --path-format=absolute --git-common-dir)/RZ_TRAINS"; }
 # The trains' slots in landing order.  No list yet but a train in slot 1:
 # a train built before stacking existed.
@@ -1235,7 +1239,8 @@ cmd_gate() {
 # bisect prefix; AGAST #4156), train 1 included, on <host> or the first
 # RZ_TRAIN_HOSTS host with a free train slot (AGAST #3988, #4031, #4422; see
 # the header).  Train 1 tries the remote hosts first and falls back to a gate
-# here (plain `gate`) when none has a free train slot.  stdout is only the
+# here (plain `gate`) when none has a free train slot, if this host is in
+# RZ_TRAIN_HOSTS (AGAST #5051).  stdout is only the
 # local log path.
 gate_next() {
     local host="$1" q i k flight=0 st tip base ref rlog llog
@@ -1259,8 +1264,12 @@ gate_next() {
         if [[ $k -eq 1 ]]; then
             # Train 1 goes off this host (AGAST #4422: the coordinator's one
             # gate slot is for rooms then); plain `gate` here is the fallback
-            # when no remote host has a free train slot.
+            # when no remote host has a free train slot, but only if this host
+            # is in RZ_TRAIN_HOSTS (AGAST #5051): a list that leaves it out
+            # means no train gates here, train 1 included.
             host="$(pick_train_host remote)" || {
+                in_hosts "$LOCAL" \
+                    || die "no host in RZ_TRAIN_HOSTS ($HOSTS) has a free train slot: gate train 1 when one frees"
                 echo "note: no remote host in RZ_TRAIN_HOSTS ($HOSTS) has a free train slot: gating train 1 here" >&2
                 host="$LOCAL"
             }
@@ -1323,7 +1332,8 @@ pick_train_host() {
         else n="$(rz_train_free "$GATES" 2>/dev/null)" || n=""; fi
         if [[ "$n" =~ ^[0-9]+$ && $n -gt 0 ]]; then echo "$h"; return 0; fi
         if [[ "$n" == "stale venv: "* ]]; then echo "note: $h: $n" >&2; continue; fi
-        echo "note: $h: ${n:+no free train slot}${n:-unreachable}" >&2
+        if [[ -n "$n" ]]; then echo "note: $h: no free train slot" >&2
+        else echo "note: $h: unreachable" >&2; fi
     done
     return 1
 }
