@@ -25,8 +25,9 @@
 # or after it. A line built from several calls can interleave with another
 # CPU's at call boundaries, never inside one. The lock also covers COM1's
 # output ring (serial.ritz), which sys_write fills and the COM1 IRQ drains:
-# both go through klog_serial_write and klog_serial_drain, so polled klog
-# output and the ring's bytes never meet on the wire mid-call. It is a
+# both go through klog_serial_write_all and klog_serial_drain, so polled
+# klog output and the ring's bytes never meet on the wire mid-call, nor two
+# CPUs' writes (one that fits the ring is one take, AGAST #5053). It is a
 # ticket lock taken with IF saved and cleared, and it calls up into nothing
 # but the sinks (fbcon_write takes the console's own lock inside it).
 # A kernel panic calls klog_emergency: from then on klog takes the lock
@@ -38,8 +39,9 @@
 # ticket lock as sync/spin.ritz's, written out here so klog stays a leaf:
 # the host tests that log compile klog, serial and io alone.
 
-import serial { StrView, serial_present, serial_out, serial_out_byte, serial_buffer_write, serial_drain_output }
+import serial { StrView, serial_present, serial_out, serial_out_byte, serial_buffer_write, serial_drain_output, serial_out_room, serial_out_capacity }
 import io { interrupts_enabled, disable_interrupts, enable_interrupts, cpu_pause }
+import ritzlib.option { Option }
 import ritzlib.fmt.digits { fmt_i64_into, fmt_u64_into, fmt_u64_radix_into }
 
 # klog_lock's tickets: `next` the one the next taker draws, `serving` the
@@ -253,13 +255,35 @@ fn klog_bytes_locked(text: StrView)
         ring_write_byte(*(ptr + i))
         i = i + 1
 
-# sys_write's bytes onto COM1's output ring, under klog_lock: how many it
-# took (fewer than `bytes` when the ring is full).
-pub fn klog_serial_write(bytes: StrView) -> i64
-    let h: LogHold = klog_take()
-    let n: i64 = serial_buffer_write(bytes.ptr, bytes.len)
-    klog_give(h)
-    n
+# One sys_write's bytes onto COM1's output ring (AGAST #5053). A write the
+# ring can hold goes on in one take of klog_lock, once the ring has room for
+# all of it: another CPU's write lands wholly before or after it, never
+# inside, so a line written at once reaches the wire whole. Waiting for room
+# drains the ring to the UART a take at a time, so no CPU holds the lock
+# (and IF off) while the UART catches up. A write longer than the ring goes
+# on in ring-sized pieces.
+pub fn klog_serial_write_all(bytes: StrView)
+    # The offset into `bytes`, not a StrView slice: klog stays a leaf (the
+    # host tests that log link klog, serial and io alone, no ritzlib.strview).
+    var at: i64 = 0
+    while at < bytes.len
+        let h: LogHold = klog_take()
+        match console_piece(bytes.len - at, serial_out_room(), serial_out_capacity())
+            Some(n) =>
+                at += serial_buffer_write(bytes.ptr + at, n)
+            None =>
+                serial_drain_output()
+        klog_give(h)
+
+# How much of a console write's `rest` bytes goes onto a ring of `capacity`
+# with `room` free, in this take: all of it when it fits; when it is longer
+# than the whole ring, what an empty ring holds; else None, to drain first.
+pub fn console_piece(rest: i64, room: i64, capacity: i64) -> Option<i64>
+    if rest <= room
+        return Some(rest)
+    if room == capacity
+        return Some(capacity)
+    None
 
 # Drain COM1's output ring to the UART (its IRQ, and sys_write when the ring
 # is full), under klog_lock.

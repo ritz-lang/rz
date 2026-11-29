@@ -462,7 +462,7 @@ def test_read_write_close_route_pipe_fds_before_the_console():
         body = _fn(FILE, name)
         assert call in body, f"{name} never reaches the pipe"
         # before the console path, so a redirected 0-2 reaches the pipe
-        console = "tty_console_read(" if name == "sys_read_handler" else "klog_serial_write("
+        console = "tty_console_read(" if name == "sys_read_handler" else "klog_serial_write_all("
         assert body.index(call) < body.index(console), name
     assert "is_pipe_fd(" in _fn(FILE, "sys_close_handler")
     # a redirected stdio fd is no terminal

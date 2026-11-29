@@ -202,10 +202,13 @@ def test_network_self_tests_are_opt_in():
     assert "network_dhcp_ping(run_net_responder)" in guard.group(0)
 
 
-@pytest.mark.parametrize("line", MOVED_LINES)
-def test_moved_block_is_in_postinit_not_main(line):
-    assert line in POSTINIT.read_text(), f"postinit.ritz lacks {line}"
-    assert line not in _code(MAIN), f"main.ritz still has {line}"
+def test_moved_block_is_in_postinit_not_main():
+    # One table, not a case per line (suite cap, AGAST #5053).
+    postinit, main = POSTINIT.read_text(), _code(MAIN)
+    missing = [line for line in MOVED_LINES if line not in postinit]
+    left = [line for line in MOVED_LINES if line in main]
+    assert not missing, f"postinit.ritz lacks {missing}"
+    assert not left, f"main.ritz still has {left}"
 
 
 def test_each_fn_defined_once_across_the_kernel():

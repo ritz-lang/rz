@@ -1,0 +1,87 @@
+# ritzlib.fmt.line: LineBuf, a line built whole and written once (AGAST #5053).
+#
+# Runs under ritz0 (the package step) and ritz1 / ritz1_selfhosted
+# (make ritzlib-tests-ritz1).
+
+import ritzlib.errno
+import ritzlib.fmt.line
+import ritzlib.span
+import ritzlib.strview
+import ritzlib.fd
+import ritzlib.result
+
+fn err_is(r: Result<(), Errno>, code: i32) -> bool
+    match r
+        Ok(_) => false
+        Err(e) => e.code() == code
+
+# A pipe whose write end the LineBuf writes; closed() for the reader.
+fn pipe_or_closed() -> Pipe
+    match pipe()
+        Ok(p) => p
+        Err(_) => Pipe { read: fd_adopt(-1), write: fd_adopt(-1) }
+
+# One read of up to `cap` bytes from `p`, as a view over `buf`.
+fn read_once(p: @Pipe, buf: Span<u8>) -> StrView
+    match p.read.read(buf)
+        Ok(n) => StrView { ptr: buf.ptr, len: n }
+        Err(_) => ""
+
+[[test]]
+fn test_pieces_gather_until_flush() -> i32
+    var line: LineBuf = line_buf(-1)
+    let a: i64 = 10
+    format_into(@&line, "[netd] configured {a}.0.2.15\n")
+    assert line.view().eq("[netd] configured 10.0.2.15\n")
+    0
+
+[[test]]
+fn test_flush_writes_the_line_once_and_empties() -> i32
+    var p: Pipe = pipe_or_closed()
+    assert p.write.valid()
+    var line: LineBuf = line_buf(p.write.raw())
+    let port: u16 = 47640
+    format_into(@&line, "from 10.0.2.2:{port}: ")
+    format_into(@&line, "10 bytes: datagram-2\n")
+    assert line.flush().is_ok()
+    assert line.view().len == 0
+    # Nothing was written before the flush, and all of it in one go after.
+    var buf: [128]u8
+    assert read_once(@p, @buf).eq("from 10.0.2.2:47640: 10 bytes: datagram-2\n")
+    p.close()
+    0
+
+[[test]]
+fn test_a_line_past_the_cap_goes_out_in_cap_sized_writes() -> i32
+    var p: Pipe = pipe_or_closed()
+    var line: LineBuf = line_buf(p.write.raw())
+    var i: i64 = 0
+    while i < LINE_CAP + 10
+        format_into(@&line, "x")
+        i += 1
+    # The full buffer went out when the 257th byte came; 10 wait.
+    assert line.view().len == 10
+    assert line.flush().is_ok()
+    # Every byte arrives, in order: reads until all LINE_CAP + 10 are in.
+    var buf: [512]u8
+    let all: Span<u8> = @buf
+    var got: i64 = 0
+    while got < LINE_CAP + 10
+        let part: StrView = read_once(@p, all[got..512])
+        if part.len == 0
+            break
+        got += part.len
+    assert got == LINE_CAP + 10
+    assert all[0] == 'x' and all[got - 1] == 'x'
+    p.close()
+    0
+
+[[test]]
+fn test_flush_reports_the_first_failed_write() -> i32
+    var line: LineBuf = line_buf(-1)
+    format_into(@&line, "lost\n")
+    assert err_is(line.flush(), 9)              # EBADF
+    # The error is reported once; the buffer is empty again.
+    assert line.view().len == 0
+    assert line.flush().is_ok()
+    0

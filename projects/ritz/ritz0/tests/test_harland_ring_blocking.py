@@ -64,9 +64,14 @@ BLOCKING = {"netd": "DrvNotifyWait"}
 # CapRevoke (drops a handle) that netd uses on its exit and boot paths. Yield
 # is runnable-to-runnable, not a block. Yield, DrvMmioMap, DrvDmaAlloc and
 # DrvDmaFree are netd's since D9 (#4875): it brings the NIC up itself.
+# Write is netd's log lines: its fd 1 and 2 are the console (kernel spawns
+# take no stdio, #4795), whose write spins the bytes onto COM1's ring and
+# never parks (klog_serial_write_all). An interpolated print always made
+# that write, as compiler-emitted asm the scan doesn't read; since #5053
+# netd's lines go through ritzlib.fmt.line's LineBuf, a sys_write call.
 NON_BLOCKING = {
     "Yield", "ShmNotify", "ShmMap", "DrvMmioMap", "DrvDmaAlloc", "DrvDmaFree",
-    "Mmap", "Munmap", "NetPublish", "NetInfo", "CapRevoke", "Exit",
+    "Mmap", "Munmap", "NetPublish", "NetInfo", "CapRevoke", "Exit", "Write",
 }
 ALLOWED = NON_BLOCKING | {"DrvNotifyWait"}
 
