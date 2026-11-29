@@ -63,13 +63,14 @@ PACKED = {
 # Dockerfile's runtime stage.
 PACKAGES_DIR = "packages"
 
-# rllvm and razm, built once here: the image's RITZ_RLLVM and RITZ_RAZM
+# rllvm, razm and rld (#4812), built once here: the image's RITZ_RLLVM,
+# RITZ_RAZM and RITZ_RLD
 # (/rz/producers/<tool>). An object's CAS key holds its producer's sha256
 # (producers.obj_identity), so a harland-user archive's stamp holds in a
 # container only if the container runs the rllvm pack ran; and a container
 # no longer builds both on every cold start.
 PRODUCERS_DIR = "producers"
-PRODUCERS = ("rllvm", "razm")
+PRODUCERS = ("rllvm", "razm", "rld")
 
 _TOOL_PATHS = "import producers\nfor t in {tools!r}:\n    print(producers.tool(t))\n"
 

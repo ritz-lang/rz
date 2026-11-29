@@ -117,14 +117,15 @@ RUN set -eu; \
     echo "${RITZ1_SHA256}  /rz/projects/ritz/ritz1/build/ritz1_selfhosted" | sha256sum -c -; \
     echo "rz ${RZ_COMMIT}" >> /rz/BUILDER_INFO
 # RITZ_PACKAGES: ritzunit's packed ritz.toml names ritzlib by version, and
-# /rz/packages/<name>/<version> links to the packed tree. RITZ_RLLVM and
+# /rz/packages/<name>/<version> links to the packed tree. RITZ_RLLVM, RITZ_RLD and
 # RITZ_RAZM: the producers the archives were packed with (pack_tree.py); the
-# entrypoint drops both for a mounted checkout (RZ_ROOT), which builds its own.
+# entrypoint drops all three for a mounted checkout (RZ_ROOT), which builds its own.
 ENV PATH=/usr/lib/llvm-${LLVM_MAJOR}/bin:$PATH \
     RITZ_CACHE_DIR=/tmp/ritz-cas \
     RITZ_PACKAGES=/rz/packages \
     RITZ_RLLVM=/rz/producers/rllvm \
-    RITZ_RAZM=/rz/producers/razm
+    RITZ_RAZM=/rz/producers/razm \
+    RITZ_RLD=/rz/producers/rld
 WORKDIR /rz
 LABEL org.opencontainers.image.title="rz-builder" \
       org.opencontainers.image.description="ritz1_selfhosted, rz and the Ritz sources a package imports" \

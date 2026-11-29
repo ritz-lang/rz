@@ -109,12 +109,12 @@ if [[ $CACHE_KEY_ONLY -eq 1 ]]; then
     exit
 fi
 [[ -d $RZ_ROOT/projects/ritz ]] || { echo "rz-builder: $RZ_ROOT is not a builder workspace" >&2; exit 2; }
-# The image's rllvm and razm (RITZ_RLLVM, RITZ_RAZM) are built from the
+# The image's rllvm, razm and rld (RITZ_RLLVM, RITZ_RAZM, RITZ_RLD) are built from the
 # image's sources, and its packed ritzlib's harland-user archive was keyed by
 # them (pack_tree.py, AGAST #4867). A mounted checkout brings its own
 # sources, so it builds its own producers from them, as before.
 if [[ $RZ_ROOT != /rz ]]; then
-    unset RITZ_RLLVM RITZ_RAZM
+    unset RITZ_RLLVM RITZ_RAZM RITZ_RLD
 fi
 
 if [[ $PKG_ARG == /* ]]; then
