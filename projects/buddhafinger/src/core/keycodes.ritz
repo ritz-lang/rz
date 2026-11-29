@@ -1,0 +1,133 @@
+# core/keycodes.ritz - typed keys as the bytes a register holds, and back.
+#
+# q{reg} records keys into a register and @{reg} plays them (AGAST #4974),
+# so a register's text is keys, as Vim writes them: a key that is text as
+# its UTF-8, Escape ESC (0x1B), Enter CR, Tab HT, Ctrl and a letter that
+# letter's control byte (Ctrl-V 0x16), and the keys with no byte of their
+# own as Vim's K_SPECIAL form: 0x80 and two bytes (Backspace `<80>kb`, Up
+# `<80>ku`, F1 `<80>k1`). 0x80 never starts UTF-8, so the text around one
+# reads as typed. `"ap` shows them; text typed into a buffer and yanked
+# plays back too, where LF is Enter as well and DEL and BS are Backspace.
+# Core module: no terminal or OS I/O (see src/platform/).
+
+import ritzlib.gvec
+import ritzlib.span
+import ritzlib.termsession { Key }
+import ritzlib.utf8 { utf8_unit_at }
+
+import core.utf8 { utf8_encode }
+
+# Vim's K_SPECIAL: the byte before a two-byte key code.
+const SPECIAL: u8 = 0x80
+
+# A special key's two code bytes.
+struct Code
+    a: u8
+    b: u8
+
+# The keys with no byte of their own, and their codes (Vim's termcap names).
+fn special_code(key: Key) -> Option<Code>
+    match key
+        Key.Backspace => Some(Code { a: 'k', b: 'b' })
+        Key.Up => Some(Code { a: 'k', b: 'u' })
+        Key.Down => Some(Code { a: 'k', b: 'd' })
+        Key.Left => Some(Code { a: 'k', b: 'l' })
+        Key.Right => Some(Code { a: 'k', b: 'r' })
+        Key.Home => Some(Code { a: 'k', b: 'h' })
+        Key.End => Some(Code { a: '@', b: '7' })
+        Key.PageUp => Some(Code { a: 'k', b: 'P' })
+        Key.PageDown => Some(Code { a: 'k', b: 'N' })
+        Key.Insert => Some(Code { a: 'k', b: 'I' })
+        Key.Delete => Some(Code { a: 'k', b: 'D' })
+        Key.F(n) => function_code(n)
+        _ => None
+
+# F1..F9 are k1..k9, F10 k;, F11 and F12 F1 and F2.
+fn function_code(n: u8) -> Option<Code>
+    if n >= 1 and n <= 9
+        return Some(Code { a: 'k', b: '0' + n })
+    match n
+        10 => Some(Code { a: 'k', b: ';' })
+        11 => Some(Code { a: 'F', b: '1' })
+        12 => Some(Code { a: 'F', b: '2' })
+        _ => None
+
+# The key a special code names, if any.
+fn special_key(a: u8, b: u8) -> Option<Key>
+    if a == 'k' and b >= '1' and b <= '9'
+        return Some(Key.F(b - '0'))
+    if a == 'k'
+        return match b
+            'b' => Some(Key.Backspace)
+            'u' => Some(Key.Up)
+            'd' => Some(Key.Down)
+            'l' => Some(Key.Left)
+            'r' => Some(Key.Right)
+            'h' => Some(Key.Home)
+            'P' => Some(Key.PageUp)
+            'N' => Some(Key.PageDown)
+            'I' => Some(Key.Insert)
+            'D' => Some(Key.Delete)
+            ';' => Some(Key.F(10))
+            _ => None
+    if a == '@' and b == '7'
+        return Some(Key.End)
+    if a == 'F' and b == '1'
+        return Some(Key.F(11))
+    if a == 'F' and b == '2'
+        return Some(Key.F(12))
+    None
+
+# The bytes a register holds for `key`; none for Key.Unknown.
+pub fn key_bytes(key: Key) -> Vec<u8>
+    var out: Vec<u8> = vec_new<u8>()
+    match special_code(key)
+        Some(code) =>
+            out.push(SPECIAL)
+            out.push(code.a)
+            out.push(code.b)
+            return out
+        None => pass
+    match key
+        Key.Char(c) => return utf8_encode(c)
+        Key.Ctrl(k) => out.push(k & 0x1F)
+        Key.Enter => out.push('\r')
+        Key.Tab => out.push('\t')
+        Key.Escape => out.push(0x1B)
+        _ => pass
+    out
+
+# The keys `bytes` hold, as key_bytes writes them (and LF as Enter, DEL and
+# BS as Backspace). A byte that is neither a key nor starts UTF-8 is
+# skipped, and so is a K_SPECIAL cut short or naming no key.
+pub fn keys_of(bytes: [u8]) -> Vec<Key>
+    var keys: Vec<Key> = vec_new<Key>()
+    var i: i64 = 0
+    while i < bytes.len
+        let b = bytes[i]
+        if b == SPECIAL
+            if i + 2 < bytes.len
+                match special_key(bytes[i + 1], bytes[i + 2])
+                    Some(k) => keys.push(k)
+                    None => pass
+            i += 3
+            continue
+        if b == 0x1B
+            keys.push(Key.Escape)
+        else if b == '\r' or b == '\n'
+            keys.push(Key.Enter)
+        else if b == '\t'
+            keys.push(Key.Tab)
+        else if b == 0x7F or b == 0x08
+            keys.push(Key.Backspace)
+        else if b >= 0x01 and b <= 0x1A
+            keys.push(Key.Ctrl(b + 0x60))
+        else if b >= 0x20
+            let u = utf8_unit_at(bytes, i)
+            # A malformed byte decodes to a lone surrogate: no key.
+            if u.cp < 0xDC00 or u.cp > 0xDCFF
+                keys.push(Key.Char(u.cp))
+            i += u.len
+            continue
+        i += 1
+    keys
