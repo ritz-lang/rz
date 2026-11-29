@@ -127,10 +127,11 @@ SOURCES = \
 # - fmt_display/impls/writer/spec: json.ritz's `impl Display for JsonError`
 #   and the `{x}` formatting of main.ritz (AGAST #4690).
 # - errno: io.ritz's vec_read_all_fd returns Err(errno).
+# - path: fn_def_file_abs normalises a fn's defining file (AGAST #5044).
 # - fs/fd: every path ritz1 opens, stats, makes or renames is a StrView;
 #   fd_open and fs terminate it for the kernel (AGAST #4774).
 RITZLIB_DIR = ../ritzlib
-RITZLIB_MODULES = sys io str cstr fs fd fmt_digits string strview cmp hash hashmap memory gvec drop option result json span os_env timer errno fmt_display fmt_impls fmt_writer fmt_spec
+RITZLIB_MODULES = sys io str cstr fs fd fmt_digits string strview cmp hash hashmap memory gvec drop option result json span os_env timer errno fmt_display fmt_impls fmt_writer fmt_spec path
 
 # Build artifacts
 BUILD_DIR = build

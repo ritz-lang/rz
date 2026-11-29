@@ -16,7 +16,7 @@ pytestmark = pytest.mark.unit
 PORTED = ("emitter_expr_arith", "emitter_ir", "text_bridge")
 
 
-def test_counts_the_three_forms():
+def test_counts_the_four_forms():
     text = "\n".join(
         [
             'fn put(s: *EmitterState, t: *u8) -> *u8',
@@ -25,7 +25,44 @@ def test_counts_the_three_forms():
             '    let p: *u8 = c"two" ; let q: *u8 = c"c"',
         ]
     )
-    assert rt.count_file(text) == {"c_literals": 3, "emit_str": 2, "u8_params": 2}
+    assert rt.count_file(text) == {"c_literals": 3, "emit_str": 2, "u8_params": 2, "u8_locals": 2}
+
+
+# AGAST #5044: a view unwrapped into a raw `*u8` local (or held in a `*u8`
+# field) is the C form inside a body, where u8_params does not look.
+@pytest.mark.parametrize(
+    "line",
+    [
+        "    var name: *u8 = name_sv.ptr",
+        "    let p: *u8 = v.ptr",
+        "        var buf: *u8 = malloc(64) as *u8",
+        "    name: *u8",
+        "pub var g_input: *u8 = null",
+    ],
+)
+def test_a_u8_local_or_field_is_counted(line):
+    assert rt.count_file(line)["u8_locals"] == 1
+
+
+def test_a_view_local_a_cast_and_a_signature_are_not_u8_locals():
+    text = (
+        "fn f(p: *u8) -> *u8\n"
+        "    let name: StrView = v\n"
+        "    let n: i64 = len(p as *u8)\n"
+        "    var q: *i32 = null   # was *u8\n"
+    )
+    assert rt.count_file(text)["u8_locals"] == 0
+
+
+def test_an_added_unwrap_breaks_the_ratchet(tmp_path):
+    src = tmp_path / "src"
+    src.mkdir()
+    body = "fn f(v: StrView) -> i64\n    v.len\n"
+    (src / "a.ritz").write_text(body)
+    base = tmp_path / "base.json"
+    assert rt.main(["--src", str(src), "--baseline", str(base), "--update"]) == 0
+    (src / "a.ritz").write_text(body.replace("    v.len", "    var p: *u8 = v.ptr\n    v.len"))
+    assert rt.main(["--src", str(src), "--baseline", str(base)]) == 1
 
 
 def test_a_string_holding_the_words_is_not_a_call():
@@ -35,20 +72,21 @@ def test_a_string_holding_the_words_is_not_a_call():
 
 def test_a_ported_form_counts_nothing():
     text = 'fn add(s: *EmitterState, r: i32) -> i32\n    format_into(s, "  %.{r} = add i64 0, 0\\n")\n    r\n'
-    assert rt.count_file(text) == {"c_literals": 0, "emit_str": 0, "u8_params": 0}
+    assert rt.count_file(text) == dict.fromkeys(rt.COLUMNS, 0)
 
 
 def test_a_count_above_its_pin_is_a_breach_and_below_is_not():
-    row = {"c_literals": 3, "emit_str": 2, "u8_params": 1}
+    row = {"c_literals": 3, "emit_str": 2, "u8_params": 1, "u8_locals": 1}
     assert rt.breaches({"f": row}, {"f": row}) == []
-    assert rt.breaches({"f": row}, {"f": {"c_literals": 4, "emit_str": 2, "u8_params": 9}}) == []
-    assert rt.breaches({"f": row}, {"f": {"c_literals": 2, "emit_str": 2, "u8_params": 1}}) == [
+    assert rt.breaches({"f": row}, {"f": {"c_literals": 4, "emit_str": 2, "u8_params": 9, "u8_locals": 1}}) == []
+    assert rt.breaches({"f": row}, {"f": {"c_literals": 2, "emit_str": 2, "u8_params": 1, "u8_locals": 1}}) == [
         "f.c_literals: 3 > pin 2"
     ]
 
 
 def test_a_file_with_no_pin_is_pinned_at_zero():
-    assert rt.breaches({"new": {"c_literals": 1, "emit_str": 0, "u8_params": 0}}, {}) == ["new.c_literals: 1 > pin 0"]
+    row = {"c_literals": 1, "emit_str": 0, "u8_params": 0, "u8_locals": 0}
+    assert rt.breaches({"new": row}, {}) == ["new.c_literals: 1 > pin 0"]
 
 
 def test_update_writes_this_trees_counts_and_refuses_to_raise(tmp_path):
@@ -60,11 +98,27 @@ def test_update_writes_this_trees_counts_and_refuses_to_raise(tmp_path):
     base = tmp_path / "base.json"
     assert rt.main(["--src", str(src), "--baseline", str(base), "--update"]) == 0
     files = json.loads(base.read_text())["files"]
-    assert files == {"a": {"c_literals": 1, "emit_str": 1, "u8_params": 0}}
+    assert files == {"a": {"c_literals": 1, "emit_str": 1, "u8_params": 0, "u8_locals": 0}}
     (src / "a.ritz").write_text('fn f() -> i32\n    emit_str(s, c"x")\n    emit_str(s, c"y")\n    0\n')
     assert rt.main(["--src", str(src), "--baseline", str(base)]) == 1
     assert rt.main(["--src", str(src), "--baseline", str(base), "--update"]) == 1
     assert json.loads(base.read_text())["files"] == files
+
+
+def test_update_seeds_a_column_the_baseline_does_not_have_yet(tmp_path):
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "a.ritz").write_text("fn f(v: StrView) -> i64\n    var p: *u8 = v.ptr\n    0\n")
+    base = tmp_path / "base.json"
+    old = {"a": {"c_literals": 0, "emit_str": 0, "u8_params": 1}}
+    base.write_text(json.dumps({"files": old}))
+    # Without --update the unseeded column is pinned at 0, like any other.
+    assert rt.main(["--src", str(src), "--baseline", str(base)]) == 1
+    assert rt.main(["--src", str(src), "--baseline", str(base), "--update"]) == 0
+    assert json.loads(base.read_text())["files"]["a"]["u8_locals"] == 1
+    # Once seeded it is down-only.
+    (src / "a.ritz").write_text("fn f(v: StrView) -> i64\n    var p: *u8 = v.ptr\n    var q: *u8 = p\n    0\n")
+    assert rt.main(["--src", str(src), "--baseline", str(base), "--update"]) == 1
 
 
 def test_this_tree_is_within_its_baseline():

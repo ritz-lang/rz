@@ -10,6 +10,8 @@ hand-written file under ritz1/src, what is left of the old form:
     c_literals   `c"..."` literals            (S-TEXT-1: C interop only)
     emit_str     `emit_str(` calls            (the legacy shim)
     u8_params    `*u8` in fn signatures       (S-PTR-1/2: StrView, not a pointer)
+    u8_locals    `*u8` declared by a `var`/`let` or a struct field (AGAST #5044:
+                 a view unwrapped to `*u8` in a body; allocator buffers count too)
 
 Each count may go down and may not go up: porting a file lowers its row (lower
 the baseline when you do).  A file with no baseline row is pinned at 0.  A
@@ -19,9 +21,10 @@ ported file pins 0 in every column, and a count above its pin fails
     ritz1_text_ratchet.py            # compare this tree to the baseline
     ritz1_text_ratchet.py --update   # rewrite the baseline to this tree's counts
 
-`--update` only lowers (the first one writes the file): it refuses to write a
-count above its pin.  Generated
-modules (lexer_scan_gen, parser_gen, tokens_gen) are not counted.
+`--update` only lowers (the first one writes the file, and the first one after
+a column is added seeds that column): it refuses to write a count above its
+pin.  Generated modules (lexer_scan_gen, parser_gen, tokens_gen) are not
+counted.
 """
 
 from __future__ import annotations
@@ -41,10 +44,13 @@ from standard_report import count_c_literals  # noqa: E402  (needs the path inse
 DEFAULT_SRC = _TOOLS.parent / "ritz1" / "src"
 DEFAULT_BASELINE = _TOOLS / "ritz1_text_baseline.json"
 GENERATED_MODULES = ("lexer_scan_gen", "parser_gen", "tokens_gen")
-COLUMNS = ("c_literals", "emit_str", "u8_params")
+COLUMNS = ("c_literals", "emit_str", "u8_params", "u8_locals")
 
 _FN_LINE = re.compile(r"^\s*(?:pub\s+)?fn\s")
 _EMIT_STR = re.compile(r"\bemit_str\(")
+# `var x: *u8`, `let x: *u8 = ...`, `pub var g: *u8`, or a field `name: *u8`:
+# the declared type, not a cast, starts with `*u8` (a `;` may chain decls).
+_U8_DECL = re.compile(r"(?:^|;)\s*(?:(?:pub\s+)?(?:var|let)\s+)?\w+\s*:\s*\*u8\b")
 
 
 def _code(line: str) -> str:
@@ -80,6 +86,8 @@ def count_file(text: str) -> dict[str, int]:
         out["emit_str"] += len(_EMIT_STR.findall(line))
         if _FN_LINE.match(line):
             out["u8_params"] += line.count("*u8")
+        else:
+            out["u8_locals"] += len(_U8_DECL.findall(line))
     return out
 
 
@@ -92,12 +100,14 @@ def measure(src: Path) -> dict[str, dict[str, int]]:
     return rows
 
 
-def breaches(measured: dict[str, dict[str, int]], baseline: dict[str, dict[str, int]]) -> list[str]:
+def breaches(
+    measured: dict[str, dict[str, int]], baseline: dict[str, dict[str, int]], columns: tuple[str, ...] = COLUMNS
+) -> list[str]:
     """Every count above its pin, as `<file>.<column>: <n> > pin <p>`."""
     out = []
     for name, row in measured.items():
         pins = baseline.get(name, {})
-        for col in COLUMNS:
+        for col in columns:
             if row[col] > pins.get(col, 0):
                 out.append(f"{name}.{col}: {row[col]} > pin {pins.get(col, 0)}")
     return out
@@ -124,8 +134,14 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     measured = measure(args.src)
     baseline = load(args.baseline)
-    # The first --update has no baseline to be held to: it writes the tree's counts.
-    bad = [] if args.update and not args.baseline.exists() else breaches(measured, baseline)
+    # The first --update has no baseline to be held to: it writes the tree's
+    # counts.  Likewise a column no baseline row has yet (one just added, as
+    # u8_locals was by AGAST #5044): its first --update seeds it.  A plain
+    # check still pins an unseeded column at 0.
+    held = COLUMNS
+    if args.update:
+        held = tuple(c for c in COLUMNS if any(c in row for row in baseline.values()))
+    bad = [] if args.update and not args.baseline.exists() else breaches(measured, baseline, held)
     if bad:
         print("ritz1 text ratchet: a count went up (it may only go down):")
         for line in bad:
