@@ -133,6 +133,11 @@ IR_FIXTURES: frozenset[str] = frozenset({
     "projects/rllvm/tests/corpus/ritz0/intrin_run.ll",
     "projects/rllvm/tests/corpus/ritz0/netd_e1000e.ll",
     "projects/rllvm/tests/corpus/ritz0/pic.ll",
+    # Harland's klog and fmt modules as ritz1 emits them, frozen: read by
+    # projects/rllvm/tests/test_frames.py::test_kernel_frames_within_twice_clang,
+    # which holds rllvm's kernel-model frames to 2x clang -O0's (AGAST #4982).
+    "projects/rllvm/tests/fixtures/kernel_fmt.ll",
+    "projects/rllvm/tests/fixtures/kernel_klog.ll",
 })
 
 LEFTOVER_SUFFIXES = (".orig", ".old", ".rej")

@@ -1,9 +1,11 @@
 # lower: one function to x86-64 at -O0 (DESIGN.md "Optimization bar"). Every
-# SSA value lives in its own stack slot below %rbp; each instruction loads its
+# SSA value lives in a stack slot below %rbp; each instruction loads its
 # operands into scratch registers (%rax, %rcx, %rdx, %r10, %r11), computes,
 # and stores its result. Nothing lives in a register across instructions, so
 # no value is ever addressed below %rsp: a `noredzone` function and any other
-# get the same frame.
+# get the same frame. Values whose live ranges never overlap share a slot
+# (slots.ritz), and an aggregate load read only for its fields is read in
+# place (fold_aggregate_loads), so a kernel frame fits a 4 KiB stack.
 #
 # Calls, parameters and returns follow DESIGN.md "ABI": abi.ritz plans where
 # each flattened element goes (GPR, xmm, x87, stack, or a demoted return's
@@ -26,6 +28,7 @@ import rllvm.inline_asm
 import rllvm.intrinsics
 import rllvm.lower_fv
 import rllvm.parse { Fail, FailKind }
+import rllvm.slots { Fold, Live, Shared, by_start, free_slot, live_ranges }
 
 # An integer literal as LLVM prints it (signed decimal, true, false).
 # The low 64 bits of hex `digits`. `s0x` and `u0x` differ only above the
@@ -196,11 +199,19 @@ struct ValueSlot
     realign: i64        # an alloca aligned past 16: that alignment; else 0
     phi_in: i64         # a phi's incoming copy at -phi_in(%rbp); else 0
 
+# A named result whose slot is shared (share_slots), before it has one.
+struct SharedValue
+    name: StrView
+    ty: i64
+    size: i64
+    align: i64
+
 pub struct FnLower
     m: @Module
     f: Function
     slots: HashMap<StrView, i64>    # %name -> index in slot_list
     slot_list: Vec<ValueSlot>
+    folded: HashMap<StrView, Fold>  # fold_aggregate_loads: a value read in place
     frame: i64          # bytes below %rbp
     guard: i64          # the stack protector's copy; 0: none
     sret: i64           # the hidden return pointer's slot; 0: none
@@ -218,6 +229,7 @@ pub fn fn_lower(m: @Module, f: Function) -> FnLower
         f: f,
         slots: hashmap_new<StrView, i64>(),
         slot_list: vec_new<ValueSlot>(),
+        folded: hashmap_new<StrView, Fold>(),
         frame: 0,
         guard: 0,
         sret: 0,
@@ -360,12 +372,21 @@ impl FnLower
             self.guard = self.reserve(8, 8)
         if plan_ret(self.m, self.f.ret_ty).demoted
             self.sret = self.reserve(8, 8)
+        var shared = vec_new<SharedValue>()
+        var shared_index: HashMap<StrView, i64> = hashmap_new<StrView, i64>()
+        # A parameter is live from the prologue to its last use, so it shares
+        # too; but every `ret` reads an sret pointer, so that keeps its own.
         for i in 0..self.f.nparams
             let p: Param = self.m.params.get(self.f.first_param + i)
             let sa: SizeAlign = size_align(self.m, p.ty)
-            let off: i64 = self.reserve(sa.size, sa.align)
-            self.add_slot(p.name, ValueSlot { offset: off, ty: p.ty, is_alloca: false, realign: 0, phi_in: 0 })
+            if p.attr == ParamAttr.Sret
+                let off: i64 = self.reserve(sa.size, sa.align)
+                self.add_slot(p.name, ValueSlot { offset: off, ty: p.ty, is_alloca: false, realign: 0, phi_in: 0 })
+                continue
+            shared_index.insert(sigil_name(p.name), shared.len)
+            shared.push(SharedValue { name: p.name, ty: p.ty, size: sa.size, align: sa.align })
         var scratch: i64 = 0
+        self.fold_aggregate_loads()
         for b in 0..self.f.nblocks
             let blk: Block = self.m.blocks.get(self.f.first_block + b)
             for k in 0..blk.count
@@ -394,17 +415,132 @@ impl FnLower
                     let realign: i64 = if align > 16 then align else 0
                     self.add_slot(inst.name, ValueSlot { offset: off, ty: inst.ty, is_alloca: true, realign: realign, phi_in: 0 })
                     continue
+                if self.folded.get(sigil_name(inst.name)).is_some()
+                    continue
                 let ty: i64 = self.result_type(@inst)?
                 let sa: SizeAlign = size_align(self.m, ty)
+                if inst.op != Opcode.Phi
+                    shared_index.insert(sigil_name(inst.name), shared.len)
+                    shared.push(SharedValue { name: inst.name, ty: ty, size: sa.size, align: sa.align })
+                    continue
+                # A phi and its incoming copy keep their own slots: the copy is
+                # written on every edge into the block, the phi read anywhere.
                 let off: i64 = self.reserve(sa.size, sa.align)
-                var phi_in: i64 = 0
-                if inst.op == Opcode.Phi
-                    phi_in = self.reserve(sa.size, sa.align)
+                let phi_in: i64 = self.reserve(sa.size, sa.align)
                 self.add_slot(inst.name, ValueSlot { offset: off, ty: ty, is_alloca: false, realign: 0, phi_in: phi_in })
+        self.share_slots(@shared, @shared_index)?
         if scratch > 0
             self.scratch = self.reserve(scratch, 16)
         self.frame = round_up(self.frame, 16)
         Ok(())
+
+    # Slots for the named results other than allocas and phis: values whose
+    # live ranges (slots.ritz) never overlap take turns in one slot, so the
+    # frame holds the most values live at once, not every value.
+    fn share_slots(self: @&FnLower, values: @Vec<SharedValue>, index: @HashMap<StrView, i64>) -> Result<(), Fail>
+        let live: Vec<Live> = live_ranges(self.m, @self.f, index, @self.folded, values.len)?
+        let order: Vec<i64> = by_start(@live)
+        var pool = vec_new<Shared>()
+        for k in 0..order.len
+            let v: SharedValue = values.get(order.get(k))
+            let range: Live = live.get(order.get(k))
+            let size: i64 = if v.size < 1 then 1 else v.size
+            let off: i64 = match free_slot(@pool, size, v.align, range.start)
+                Some(j) =>
+                    let s: Shared = pool.get(j)
+                    pool.set(j, Shared { offset: s.offset, size: s.size, busy: range.end })
+                    s.offset
+                None =>
+                    let at: i64 = self.reserve(size, v.align)
+                    pool.push(Shared { offset: at, size: size, busy: range.end })
+                    at
+            self.add_slot(v.name, ValueSlot { offset: off, ty: v.ty, is_alloca: false, realign: 0, phi_in: 0 })
+        Ok(())
+
+    # An aggregate load read only by extractvalues in its own block, with
+    # nothing between that can write memory, is folded: it gets no slot and
+    # each extractvalue reads its member through the load's pointer. So is an
+    # aggregate extractvalue of a folded value under the same rule (ritz0's
+    # `q.msg.header.len`), and an aggregate load nothing reads. ritz0 loads
+    # a whole struct to read one field, and a multi-KiB copy of it per field
+    # read made the frames that overflowed harland's stacks.
+    fn fold_aggregate_loads(self: @&FnLower)
+        var uses: HashMap<StrView, i64> = hashmap_new<StrView, i64>()
+        for b in 0..self.f.nblocks
+            let blk: Block = self.m.blocks.get(self.f.first_block + b)
+            for k in 0..blk.count
+                let inst: Inst = self.m.insts.get(blk.first + k)
+                for j in 0..inst.count
+                    let v: IrValue = self.value(self.operand(@inst, j))
+                    if v.kind == ValueKind.Local
+                        let name: StrView = sigil_name(v.text)
+                        let n: i64 = match uses.get(name)
+                            Some(n) => n
+                            None => 0
+                        uses.insert(name, n + 1)
+        for b in 0..self.f.nblocks
+            let blk: Block = self.m.blocks.get(self.f.first_block + b)
+            for k in 0..blk.count
+                let inst: Inst = self.m.insts.get(blk.first + k)
+                if inst.name.len == 0
+                    continue
+                let at: Fold = match self.fold_source(@inst)
+                    Some(at) => at
+                    None => continue
+                let name: StrView = sigil_name(inst.name)
+                let want: i64 = match uses.get(name)
+                    Some(n) => n
+                    None => 0
+                if self.extracts_before_a_write(@blk, k, name) == want
+                    self.folded.insert(name, at)
+
+    # Where an aggregate load or extractvalue's bytes are, if it can be read
+    # in place: a non-volatile load's pointer, or a folded value's member.
+    fn fold_source(self: @FnLower, inst: @Inst) -> Option<Fold>
+        if inst.op == Opcode.Load
+            if inst.is_volatile or inst.is_atomic or not self.is_aggregate(inst.ty)
+                return None
+            return Some(Fold { ptr: self.operand(inst, 0), offset: 0 })
+        if inst.op != Opcode.ExtractValue
+            return None
+        let base: IrValue = self.value(self.operand(inst, 0))
+        if base.kind != ValueKind.Local
+            return None
+        let from: Fold = match self.folded.get(sigil_name(base.text))
+            Some(f) => f
+            None => return None
+        var ty: i64 = base.ty
+        var off: i64 = from.offset
+        for k in 0..inst.idx_count
+            let e: Member = member(self.m, ty, self.m.ints.get(inst.idx_first + k))
+            off += e.offset
+            ty = e.ty
+        if not self.is_aggregate(ty)
+            return None
+        Some(Fold { ptr: from.ptr, offset: off })
+
+    fn is_aggregate(self: @FnLower, ty: i64) -> bool
+        let kind: TypeKind = self.ty_kind(ty)
+        kind == TypeKind.Struct or kind == TypeKind.Array
+
+    # How many extractvalues read `name` after instruction `k` of `blk`,
+    # before anything that can write memory and before any other use of it.
+    fn extracts_before_a_write(self: @FnLower, blk: @Block, k: i64, name: StrView) -> i64
+        var found: i64 = 0
+        for j in (k + 1)..blk.count
+            let inst: Inst = self.m.insts.get(blk.first + j)
+            var reads: i64 = 0
+            for i in 0..inst.count
+                let v: IrValue = self.value(self.operand(@inst, i))
+                if v.kind == ValueKind.Local and sigil_name(v.text).eq(name)
+                    reads += 1
+            if reads > 0
+                if inst.op != Opcode.ExtractValue
+                    return found
+                found += 1
+            if inst.op == Opcode.Store or inst.op == Opcode.Call or inst.op == Opcode.AtomicRmw or inst.op == Opcode.Cmpxchg or inst.op == Opcode.Fence
+                return found
+        found
 
     # Does operand `vid` need a copy in scratch to move its float or vector
     # elements? A named value already has a slot; a constant does not.
@@ -1017,6 +1153,11 @@ impl FnLower
             ty = e.ty
         if konst
             return self.store_value(g, RBP, 0 - s.offset, vid, ty)
+        match self.folded.get(sigil_name(self.value(vid).text))
+            Some(at) =>
+                self.load_scalar(g, RAX, at.ptr)?
+                return g.copy(RBP, 0 - s.offset, RAX, at.offset + off, type_size(self.m, ty))
+            None => pass
         let src: ValueSlot = match self.slot_of(self.value(vid).text)
             Some(x) => x
             None => return Err(fail_malformed(inst.line, "use of an undefined value"))
