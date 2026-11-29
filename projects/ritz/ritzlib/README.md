@@ -83,6 +83,7 @@ pub fn main() -> i32
 | `fmt/digits.ritz` | `ritzlib.fmt.digits` | the one integer-to-text digit routine |
 | `fmt/display.ritz` | `ritzlib.fmt.display` | the Display and Debug traits |
 | `fmt/impls.ritz` | `ritzlib.fmt.impls` | Display and Debug for the built-in types |
+| `fmt/line.ritz` | `ritzlib.fmt.line` | LineBuf: a line built whole, then written in one write |
 | `fmt/spec.ritz` | `ritzlib.fmt.spec` | the `{x:spec}` format specifiers, parsed |
 | `fmt/writer.ritz` | `ritzlib.fmt.writer` | Writer: one byte sink for every formatter |
 | `fs.ritz` | `ritzlib.fs` | Filesystem utility functions |
