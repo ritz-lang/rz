@@ -1026,3 +1026,105 @@ def test_variable_lane_index_matches_clang(rllvm_bin, tmp_path):
     assert oracle.status == (-1 + 11 + 12 + 13 + 14 + 15 + 16 + 17) & 0xFF
     assert oracle.stdout.count(b"\n") == 24
     assert ours == oracle
+
+
+# --- a gep index read twice ------------------------------------------------
+
+# ritz1 reads a vector's element index twice (once for the load, once for the
+# call that compares it), so two geps share one index value. Scaling that
+# index in the register the value lives in corrupts the second gep; it must
+# scale a private copy (AGAST #5055, found on harland's tmp_test readdir).
+GEP_REUSE_IR = r"""
+%String = type { i64, i64 }
+
+@idx = internal global i64 1
+@tbl = internal constant [3 x %String] [%String { i64 11, i64 22 }, %String { i64 33, i64 44 }, %String { i64 55, i64 66 }]
+
+declare void @rt_hex(...)
+
+define i32 @main() {
+entry:
+  %i = load i64, ptr @idx
+  %p0 = getelementptr %String, ptr @tbl, i64 %i
+  %a = load i64, ptr %p0
+  %p1 = getelementptr %String, ptr @tbl, i64 %i
+  %b = load i64, ptr %p1
+  call void (...) @rt_hex(i64 %a)
+  call void (...) @rt_hex(i64 %b)
+  ret i32 0
+}
+"""
+
+
+def test_gep_index_reuse_matches_clang(rllvm_bin, tmp_path):
+    src = tmp_path / "gep_reuse.ll"
+    src.write_text(HEAD + GEP_REUSE_IR)
+    shim = c.clang_compile(c.entry("hosted/shim.ll"), tmp_path / "shim.o")
+    extra = c.assemble("hosted", tmp_path / "extra.o")
+    results = []
+    for tool in (["clang"], [rllvm_bin]):
+        obj = tmp_path / f"gep_reuse.{Path(tool[0]).name}.o"
+        p = run([*tool, *c.PROFILE_FLAGS["hosted"], str(src), "-o", str(obj)])
+        assert p.returncode == 0, p.stderr
+        exe = tmp_path / f"gep_reuse.{Path(tool[0]).name}"
+        link = c.link_hosted([shim, obj, extra], exe)
+        assert link.returncode == 0, link.stderr
+        results.append(c.run(exe))
+    oracle, ours = results
+    assert oracle.status == 0 and oracle.stdout.count(b"\n") == 2
+    assert ours == oracle
+
+
+# --- select ---------------------------------------------------------------
+
+# A select picks the first value for a true condition and the second (here
+# -1) for a false one, including a zero payload. AGAST #5055: harland's
+# proc_ctl_test collected a Some(0) as None when the result's register was
+# the condition's and the copy of the first operand landed on it before the
+# `test`; the condition is tested first now, and its `mov` leaves the flags
+# alone.
+SELECT_IR = r"""
+declare void @rt_hex(...)
+
+define i32 @pick(i32 %tag, i32 %payload) {
+entry:
+  %zero = add i32 0, 0
+  %c = icmp eq i32 %tag, %zero
+  %none = sub i32 0, 1
+  %r = select i1 %c, i32 %payload, i32 %none
+  ret i32 %r
+}
+
+define i32 @main() {
+entry:
+  %a = call i32 @pick(i32 0, i32 0)
+  %a64 = sext i32 %a to i64
+  call void (...) @rt_hex(i64 %a64)
+  %b = call i32 @pick(i32 0, i32 7)
+  %b64 = sext i32 %b to i64
+  call void (...) @rt_hex(i64 %b64)
+  %c = call i32 @pick(i32 1, i32 7)
+  %c64 = sext i32 %c to i64
+  call void (...) @rt_hex(i64 %c64)
+  ret i32 0
+}
+"""
+
+
+def test_select_matches_clang(rllvm_bin, tmp_path):
+    src = tmp_path / "select.ll"
+    src.write_text(HEAD + SELECT_IR)
+    shim = c.clang_compile(c.entry("hosted/shim.ll"), tmp_path / "shim.o")
+    extra = c.assemble("hosted", tmp_path / "extra.o")
+    results = []
+    for tool in (["clang"], [rllvm_bin]):
+        obj = tmp_path / f"select.{Path(tool[0]).name}.o"
+        p = run([*tool, *c.PROFILE_FLAGS["hosted"], str(src), "-o", str(obj)])
+        assert p.returncode == 0, p.stderr
+        exe = tmp_path / f"select.{Path(tool[0]).name}"
+        link = c.link_hosted([shim, obj, extra], exe)
+        assert link.returncode == 0, link.stderr
+        results.append(c.run(exe))
+    oracle, ours = results
+    assert oracle.status == 0 and oracle.stdout.count(b"\n") == 3
+    assert ours == oracle
