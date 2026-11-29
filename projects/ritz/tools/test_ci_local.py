@@ -21,7 +21,9 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -373,6 +375,8 @@ def test_gate_runner_runs_build_all_test_all_and_bootstrap():
     assert args, cmd_line
     jobs = re.findall(r"--job (\S+)", args.group(1))
     assert set(jobs) == {"build-all", "test-all", "bootstrap"}, cmd_line
+    # AGAST #5057: the three jobs run concurrently, not one after another.
+    assert "--parallel" in args.group(1).split(), cmd_line
     # The gate runs the job CI runs, not a copy of its command.
     assert "test-all" in ci_local.jobs_in(ci_local.load_steps())
     # --wait's summary must surface the verdicts: which project broke, and a
@@ -564,6 +568,101 @@ def test_setup_error_does_not_stop_fail_fast(tmp_path, monkeypatch, capsys):
     _two_jobs(tmp_path, monkeypatch, a="exit 3", b="exit 1")
     assert ci_local.main(["--fail-fast", "--job", "alpha", "--job", "beta"]) == 1
     assert "[B] START" in capsys.readouterr().out
+
+
+# --------------------------------------------------------------------------
+# AGAST #5057: --parallel runs the selected jobs in their own process groups,
+# concurrently (wall time = max, not sum), with --fail-fast across groups. A
+# fake two-job plan pins both halves: overlap, and a failure cancelling the
+# other group.
+# --------------------------------------------------------------------------
+
+@pytest.mark.integration
+def test_parallel_runs_two_jobs_concurrently(tmp_path, monkeypatch, capsys):
+    _two_jobs(tmp_path, monkeypatch, a="sleep 2", b="sleep 2")
+    t0 = time.monotonic()
+    assert ci_local.main(["--parallel", "--job", "alpha", "--job", "beta"]) == 0
+    wall = time.monotonic() - t0
+    # Sequential would be ~4 s; concurrent is ~2 s. The margin is for load.
+    assert wall < 3.2, f"two 2 s jobs should overlap, took {wall:.1f}s"
+    out = capsys.readouterr().out
+    assert "[ci-local] job section: alpha" in out
+    assert "[ci-local] job section: beta" in out
+    assert "concurrent jobs wall time:" in out
+    assert "all steps passed for: alpha, beta" in out
+
+
+@pytest.mark.integration
+def test_parallel_fail_fast_kills_the_other_job(tmp_path, monkeypatch, capsys):
+    marker = tmp_path / "beta-ran"
+    _two_jobs(tmp_path, monkeypatch, a="exit 1", b=f"sleep 5; touch {marker}")
+    assert ci_local.main(
+        ["--parallel", "--fail-fast", "--job", "alpha", "--job", "beta"]) == 1
+    # beta's step touches the marker only after 5 s; a killed group never does.
+    assert not marker.exists(), "--fail-fast did not kill the other job's group"
+    out = capsys.readouterr().out
+    assert "failed:\n  - [alpha] A (exit 1)" in out
+    assert "cancelled" in out and "[beta]" in out
+
+
+@pytest.mark.integration
+def test_parallel_with_one_job_stays_sequential(tmp_path, monkeypatch, capsys):
+    # A single selected job has nothing to overlap: no sections, no fork.
+    _two_jobs(tmp_path, monkeypatch)
+    assert ci_local.main(["--parallel", "--job", "alpha"]) == 0
+    out = capsys.readouterr().out
+    assert "[ci-local] job section:" not in out
+    assert "[A] START" in out
+
+
+def _git(repo: Path, *args: str) -> str:
+    return subprocess.run(["git", "-C", str(repo), *args], check=True,
+                          capture_output=True, text=True).stdout.strip()
+
+
+@pytest.mark.integration
+def test_parallel_runs_each_job_in_its_own_checkout(tmp_path, monkeypatch, capsys):
+    # GitHub runs build-all, test-all and bootstrap on separate runners. In
+    # one shared tree they race on build/: the b80146cd gate had build-all
+    # rebuild harland.elf with ritz0 while bootstrap's boot asserted its
+    # manifest named ritz1, a red step neither job produces alone (#5057).
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    (repo / "tracked.txt").write_text("present\n")
+    _git(repo, "add", "tracked.txt")
+    _git(repo, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "base")
+    sha = _git(repo, "rev-parse", "--short", "HEAD")
+    _two_jobs(
+        tmp_path, monkeypatch,
+        a='"test -f tracked.txt && echo ALPHA=$PWD $(git rev-parse --short HEAD)'
+          ' && touch alpha-only.txt"',
+        b='"test -f tracked.txt && echo BETA=$PWD $(git rev-parse --short HEAD)'
+          ' && touch beta-only.txt"')
+    monkeypatch.setattr(ci_local, "REPO_ROOT", repo)
+    assert ci_local.main(["--parallel", "--job", "alpha", "--job", "beta"]) == 0
+    out = capsys.readouterr().out
+    m_alpha = re.search(r"ALPHA=(\S+) ([0-9a-f]+)", out)
+    m_beta = re.search(r"BETA=(\S+) ([0-9a-f]+)", out)
+    assert m_alpha and m_beta, out
+    alpha, beta = m_alpha.group(1), m_beta.group(1)
+    # Each job got its own checkout of the same commit ...
+    assert alpha != beta, "--parallel ran both jobs in one checkout"
+    assert Path(alpha).resolve() != repo.resolve()
+    assert m_alpha.group(2) == m_beta.group(2) == sha
+    # ... which is scratch: gone when the run ends, with none of either job's
+    # writes in the tree the developer ran in.
+    assert not Path(alpha).exists() and not Path(beta).exists()
+    assert not (repo / "alpha-only.txt").exists()
+    assert not (repo / "beta-only.txt").exists()
+
+
+@pytest.mark.integration
+def test_parallel_outside_git_names_the_shared_tree(tmp_path, monkeypatch, capsys):
+    # No git checkout, no isolation: say so rather than imply GitHub parity.
+    _two_jobs(tmp_path, monkeypatch)
+    assert ci_local.main(["--parallel", "--job", "alpha", "--job", "beta"]) == 0
+    assert "share the tree" in capsys.readouterr().out
 
 
 # AGAST #3624: pytest exits 3 too -- INTERNALERROR, a conftest or plugin
@@ -1615,3 +1714,63 @@ def test_one_failed_boot_fails_the_gate_and_the_rest_still_runs(
     out = capsys.readouterr().out
     assert "[build-all] Boot bad (exit 5)" in out
     assert "Boot good" in out
+
+
+PARALLEL_BOOT_WF = """\
+jobs:
+  build-all:
+    steps:
+      - name: Build the OS image (ritz0)
+        run: echo build >> {log}
+      - name: E2E unrelated
+        run: echo e2e >> {log}
+      - name: Boot one
+        run: echo boot1 >> {log}
+      - name: Boot two
+        run: echo boot2 >> {log}
+  beta:
+    steps:
+      - name: Beta step
+        run: "true"
+"""
+
+
+@pytest.mark.integration
+def test_parallel_carries_the_boot_pool_and_boots_first(
+        tmp_path, monkeypatch):
+    """AGAST #5057/#5063/#5064: a --parallel child runs its own job's boots
+    as one pool, and --diff-base pulls them ahead of the unrelated rest -- so
+    --parallel is not a second, simpler runner that drops the pool.
+
+    The pool call happens in a forked child, so its evidence is a file the
+    child writes, not an in-memory spy or captured stdout (both are copies the
+    parent never sees after fork)."""
+    log = tmp_path / "log"
+    marker = tmp_path / "pool-marker"
+    wf = tmp_path / "main.yml"
+    wf.write_text(PARALLEL_BOOT_WF.format(log=log))
+    monkeypatch.setattr(ci_local, "WORKFLOW", wf)
+    monkeypatch.setattr(ci_local, "REPO_ROOT", tmp_path)
+    monkeypatch.setenv("RZ_BOOT_POOL", "2")
+    real_run_pool = ci_local.boot_pool.run_pool
+
+    def spy(jobs, width, **kw):
+        # Inherited by the fork: the child writes, the parent reads.
+        marker.write_text(",".join(j.name for j in jobs))
+        return real_run_pool(jobs, width, **kw)
+
+    monkeypatch.setattr(ci_local.boot_pool, "run_pool", spy)
+    monkeypatch.setattr(
+        ci_local.ritz0_scope, "decide",
+        lambda repo, base, step=ci_local.ritz0_scope.RITZ0:
+        ci_local.ritz0_scope.Decision(False, [f"running {step.name}"]))
+    assert ci_local.main(["--parallel", "--job", "build-all", "--job", "beta",
+                          "--diff-base", BASE]) == 0
+    # One pool call carrying both boots, as the sequential path does.
+    assert marker.read_text() == "Boot one,Boot two"
+    got = log.read_text().split()
+    assert got[0] == "build"
+    # ... and the boots ran ahead of E2E (G8), not after it.
+    assert set(got[1:3]) == {"boot1", "boot2"}
+    assert got[-1] == "e2e"
+

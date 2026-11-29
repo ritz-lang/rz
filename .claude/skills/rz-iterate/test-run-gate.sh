@@ -518,7 +518,7 @@ rm -f "$RZ_TEST_ORDER.make"
 l18="$(gate_hdr "$W18" t18)"
 check '[[ -z "$(base_of "$l18")" ]] && grep -qx "BASE=" "$l18"' "no origin/main, no RZ_GATE_BASE: an empty BASE= line"
 check '! cmd_of "$l18" | grep -q -- --diff-base' "and no --diff-base in the command"
-check 'grep -q "ci-local ARGS=--fail-fast --skip Smoke --job build-all" "$RZ_TEST_ORDER.make"' "make ci-local ran without --diff-base"
+check 'grep -q "ci-local ARGS=--fail-fast --parallel --skip Smoke --job build-all" "$RZ_TEST_ORDER.make"' "make ci-local ran without --diff-base"
 # A room gate: its merge-base with origin/main.
 git -C "$W18" update-ref refs/remotes/origin/main "$B18"
 rm -f "$RZ_TEST_ORDER.make"

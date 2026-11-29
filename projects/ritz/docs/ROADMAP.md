@@ -95,7 +95,7 @@ reconnect them.
 
 | Track | AGAST | Done when |
 |---|---|---|
-| **0. Fast iteration** | epic #1801 | A smoke tier catches "fully broken" in ≤ 2 min; the full gate takes ≤ 12 min uncontended; every module is compiled once per (content, compiler, flags). Design: `projects/larb/review/4/fast-iteration.md`. This track goes first, because every other track pays for the gate. |
+| **0. Fast iteration** | epic #1801 → #5056 | A smoke tier catches "fully broken" in ≤ 2 min; a full train gate takes ≤ 25 min uncontended and a train that cannot reach the kernel ≤ 12 min; every module is compiled once per (content, compiler, flags); end-to-end merge latency is measured per car. Design: `projects/larb/review/4/fast-iteration.md`. This track goes first, because every other track pays for the gate. |
 | **1. Self-hosted language** | epic #46 | ritz1 is *the* compiler, and ritz0 is only used for bootstrap. |
 | &nbsp;&nbsp;M1.1 ritz1 parity | #1828 | `known-failures/` has no ritz1 entries for the `regression` or `matrix` gates, and every package that builds under ritz0 builds under ritz1. |
 | &nbsp;&nbsp;M1.2 One language | #1829 | The spec, ritz0 and ritz1 agree. Every ritz0-only feature (asm, closures, `dyn`, trait bounds, …) is either specified and ported, or removed. Ownership and Drop are decided. ritz0's type checker is on by default. |
