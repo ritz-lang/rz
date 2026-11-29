@@ -67,6 +67,13 @@ A name that matches no step in the selected job(s) exits 2 before anything
 runs, so a renamed step cannot quietly turn the skip into a no-op. Skipped
 steps are listed in the summary.
 
+`--tier {train,release}` (AGAST #5061) chooses the gate tier. `train`, the
+default, skips the release-only steps -- the ones whose `if:` condition runs
+them only on a tag (or a release dispatch): ritz0's Tier-1 boot and the full
+ritz0 unit suite. The ritz0 unit suite's likely-first pre-pass still runs, so
+a train gate still gets fast ritz0 feedback on the changed files. `release`
+runs every step, the exhaustive suite a tag or release requires.
+
 `--job` is repeatable; the selected jobs run in workflow order. The gate runner
 runs `--job build-all --job test-all --job bootstrap`. Bootstrap alone is the
 compiler gate, but a compiler change can break an ecosystem package -- #2124
@@ -151,6 +158,19 @@ SETUP_STEP_MARKERS = ("install toolchain", "install ritz0 dependencies", "instal
 
 DEFAULT_JOB = "bootstrap"
 
+# Tiers (AGAST #5061).  The train gate runs the `train` tier: fast iteration
+# that skips the release-only steps -- ritz0's Tier-1 boot and the full ritz0
+# unit suite (its likely-first pre-pass still runs).  `--tier release` runs
+# every step, the exhaustive suite a tag or release requires.
+TIERS = ("train", "release")
+DEFAULT_TIER = "train"
+
+# A step whose `if:` contains this string is release-only: it runs on a tag
+# (or a release dispatch), never on a main push or in the train gate.  The
+# `if:` is main.yml's single declaration of the tier; ci_local reads it rather
+# than restating the step names.
+RELEASE_MARKER = "github.ref_type == 'tag'"
+
 # A step's exit code for "a toolchain binary is missing" -- rz's and
 # build.py's EXIT_SETUP (AGAST #2141).
 EXIT_SETUP = 3
@@ -194,7 +214,8 @@ def is_boot_step(name: str) -> bool:
 class Step:
     def __init__(self, job: str, name: str, run: str, workdir: str,
                  env: dict[str, str] | None = None,
-                 llvm_bindir: str | None = None):
+                 llvm_bindir: str | None = None,
+                 if_: str | None = None):
         self.job = job
         self.name = name
         self.run = run
@@ -204,6 +225,8 @@ class Step:
         # The pinned toolchain's bindir, if the setup action ran
         # earlier in this job; prepended to PATH when the step runs.
         self.llvm_bindir = llvm_bindir
+        # The step's `if:` condition, read to tell the tier apart (#5061).
+        self.if_ = if_ or ""
 
     @property
     def is_setup(self) -> bool:
@@ -212,6 +235,16 @@ class Step:
 
     def __repr__(self) -> str:  # pragma: no cover - debugging aid
         return f"Step({self.job}/{self.name!r} in {self.workdir})"
+
+
+def is_release_only(step: Step) -> bool:
+    """Whether `step` runs only in the `release` tier (AGAST #5061).
+
+    main.yml declares it once, in the step's `if:` condition: a release-only
+    step runs on a tag (or a release dispatch), never on a main push or in the
+    train gate.  ci_local reads that condition rather than restating the names.
+    """
+    return RELEASE_MARKER in (step.if_ or "")
 
 
 def load_steps(workflow: Path | None = None) -> list[Step]:
@@ -250,6 +283,7 @@ def load_steps(workflow: Path | None = None) -> list[Step]:
                 workdir=s.get("working-directory", "."),
                 env={**job_env, **_env_block(s)},
                 llvm_bindir=bindir,
+                if_=str(s.get("if", "")),
             ))
     return steps
 
@@ -457,6 +491,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--job", action="append", default=[],
                    help=f"run this job (repeatable; default: {DEFAULT_JOB})")
     p.add_argument("--jobs", action="store_true", help="run every job")
+    p.add_argument("--tier", choices=TIERS, default=DEFAULT_TIER,
+                   help="which gate tier to run: 'train' (the default) skips "
+                        "the release-only steps; 'release' runs everything "
+                        "(AGAST #5061)")
     p.add_argument("--list", action="store_true",
                    help="print the steps CI declares and exit")
     p.add_argument("--dry-run", action="store_true",
@@ -490,7 +528,12 @@ def main(argv: list[str] | None = None) -> int:
         for job in available:
             print(f"--- {job} ---")
             for s in (x for x in steps if x.job == job):
-                tag = "  (setup)" if s.is_setup else ""
+                tags = []
+                if s.is_setup:
+                    tags.append("setup")
+                if is_release_only(s):
+                    tags.append("release")
+                tag = "  (" + ", ".join(tags) + ")" if tags else ""
                 print(f"   [{s.workdir}] {s.name}{tag}")
         return 0
 
@@ -528,6 +571,7 @@ def main(argv: list[str] | None = None) -> int:
     skipped: list[str] = []
     not_run: list[str] = []
     skipped_by_request: list[str] = []
+    skipped_tier: list[str] = []
     timings: list[tuple[str, float, int]] = []
 
     def run(s: Step) -> None:
@@ -596,6 +640,9 @@ def main(argv: list[str] | None = None) -> int:
         if s.name in args.skip:
             skipped_by_request.append(f"[{s.job}] {s.name}")
             continue
+        if is_release_only(s) and args.tier == "train":
+            skipped_tier.append(f"[{s.job}] {s.name}")
+            continue
         if s.is_setup and not args.with_setup:
             skipped.append(f"[{s.job}] {s.name}")
             continue
@@ -631,6 +678,12 @@ def main(argv: list[str] | None = None) -> int:
         # A gate that skipped a step asserts less than CI; say which.
         print("skipped (--skip):")
         for s in skipped_by_request:
+            print(f"  - {s}")
+    if skipped_tier:
+        # A train gate asserts less than the release tier; say which steps a
+        # tag's `--tier release` run would add back (AGAST #5061).
+        print("skipped (train tier; --tier release to include):")
+        for s in skipped_tier:
             print(f"  - {s}")
     if skipped_by_scope:
         # A gate that skipped a step asserts less than CI; say which, and why.

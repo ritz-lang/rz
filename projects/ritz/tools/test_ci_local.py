@@ -722,6 +722,7 @@ jobs:
       - name: Build ritz1 + ritz1_selfhosted
         run: echo build >> {log}
       - name: ritz0 unit tests
+        if: github.ref_type == 'tag'
         run: |
           set -o pipefail
           echo "pytest ADDOPTS=[$PYTEST_ADDOPTS] PARTIAL=[${{RITZ_TEST_BUDGET_PARTIAL:-}}] INCLUDE=[${{RITZ_COST_REPORT_INCLUDE:-}}]" >> {log}
@@ -763,7 +764,10 @@ def likely(tmp_path, monkeypatch):
     return Run()
 
 
-GATE = ["--fail-fast", "--job", "build-all", "--job", "bootstrap"]
+GATE = ["--fail-fast", "--tier", "release", "--job", "build-all", "--job", "bootstrap"]
+# AGAST #5061: the train gate (the default tier) skips the release-only full
+# ritz0 step and runs its likely-first pre-pass alone.
+TRAIN_GATE = ["--fail-fast", "--job", "build-all", "--job", "bootstrap"]
 
 
 @pytest.mark.integration
@@ -953,6 +957,101 @@ def test_a_full_step_without_a_fresh_report_keeps_the_last_history(
     monkeypatch.setattr(ci_local, "run_step", full_step_writes_nothing)
     assert ci_local.main(GATE) == 0
     assert likely.history.read_text() == before
+
+
+# --------------------------------------------------------------------------
+# AGAST #5061: tiers.  The train gate (default) skips the release-only steps
+# -- ritz0's Tier-1 boot and the full ritz0 unit suite -- and runs the ritz0
+# unit suite's likely-first pre-pass alone.  `--tier release` runs every step.
+# --------------------------------------------------------------------------
+
+def test_release_only_steps_are_the_boot_and_the_full_unit_suite():
+    """The release tier is the train gate plus exactly two steps."""
+    release_only = [s for s in ci_local.load_steps() if ci_local.is_release_only(s)]
+    assert [s.name for s in release_only] == [
+        "Boot harland under OVMF (native + GRUB-EFI, init Tier-1 suite)",
+        ci_local.PYTEST_STEP,
+    ]
+
+
+def test_release_only_steps_declare_the_marker_in_their_if_condition():
+    """ci_local reads the tier from main.yml's `if:`, never a restated name."""
+    for s in ci_local.load_steps():
+        if ci_local.is_release_only(s):
+            assert ci_local.RELEASE_MARKER in s.if_, (s.name, s.if_)
+    # And no step carries the marker without being flagged release-only.
+    flagged = [s.name for s in ci_local.load_steps()
+               if ci_local.RELEASE_MARKER in s.if_]
+    assert sorted(flagged) == sorted(
+        s.name for s in ci_local.load_steps() if ci_local.is_release_only(s))
+
+
+def test_list_marks_release_only_steps(capsys):
+    assert ci_local.main(["--list"]) == 0
+    out = capsys.readouterr().out
+    boot = "Boot harland under OVMF (native + GRUB-EFI, init Tier-1 suite)"
+    assert f"{boot}  (release)" in out
+    assert f"{ci_local.PYTEST_STEP}  (release)" in out
+    # The two release-only steps are the only `(release)` tags.
+    assert out.count("(release)") == 2
+
+
+@pytest.mark.integration
+def test_train_tier_runs_only_the_pre_pass_not_the_full_suite(likely, capsys):
+    assert ci_local.main(TRAIN_GATE) == 0
+    assert [ln.split()[0] for ln in likely.lines()] == [
+        "build", "pytest", "early", "late"], likely.lines()
+    pytest_lines = [ln for ln in likely.lines() if ln.startswith("pytest")]
+    assert len(pytest_lines) == 1, likely.lines()
+    assert "--only-file=test_a.py" in pytest_lines[0]
+    assert "--ignore=" not in pytest_lines[0]
+    out = capsys.readouterr().out
+    assert "skipped (train tier; --tier release to include):" in out
+    assert "[bootstrap] ritz0 unit tests" in out
+
+
+@pytest.mark.integration
+def test_train_tier_with_no_likely_files_runs_no_ritz0_suite(likely, monkeypatch, capsys):
+    monkeypatch.setattr(ci_local.likely_tests, "select", lambda root: [])
+    assert ci_local.main(TRAIN_GATE) == 0
+    assert [ln.split()[0] for ln in likely.lines()] == [
+        "early", "build", "late"], likely.lines()
+    assert "skipped (train tier; --tier release to include):" in capsys.readouterr().out
+
+
+@pytest.mark.integration
+def test_release_tier_runs_the_full_suite_after_the_pre_pass(likely):
+    assert ci_local.main(GATE) == 0
+    pytest_lines = [ln for ln in likely.lines() if ln.startswith("pytest")]
+    assert len(pytest_lines) == 2, likely.lines()
+    assert "--ignore=test_a.py" in pytest_lines[1]
+
+
+@pytest.mark.integration
+def test_a_release_only_step_is_skipped_in_train_and_run_in_release(tmp_path, monkeypatch, capsys):
+    """A synthetic workflow with one release-only step: the tier switch is the
+    whole difference between the two runs."""
+    wf = tmp_path / "main.yml"
+    wf.write_text("""\
+jobs:
+  alpha:
+    steps:
+      - name: Train step
+        run: echo train >> log
+      - name: Release step
+        if: github.ref_type == 'tag'
+        run: echo release >> log
+""")
+    log = tmp_path / "log"
+    monkeypatch.setattr(ci_local, "WORKFLOW", wf)
+    monkeypatch.setattr(ci_local, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(ci_local, "DEFAULT_JOB", "alpha")
+    assert ci_local.main(["--job", "alpha"]) == 0
+    assert log.read_text().split() == ["train"]
+    out = capsys.readouterr().out
+    assert "[alpha] Release step" in out
+    assert ci_local.main(["--job", "alpha", "--tier", "release"]) == 0
+    assert log.read_text().split() == ["train", "train", "release"]
 
 
 # --------------------------------------------------------------------------

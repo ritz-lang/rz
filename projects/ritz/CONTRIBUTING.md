@@ -274,6 +274,27 @@ All PRs must:
 
 For significant changes, also run `make regression` (full 4-stage).
 
+### Releasing (tags)
+
+The train gate runs the `train` tier: everything CI runs on a push to `main`,
+except ritz0's Tier-1 boot and the full ritz0 unit suite (ritz0 is the
+bootstrap and the oracle now, not the compiler that ships — the bootstrap job
+already boots harland built by ritz1 and ritz1_selfhosted, and the train gate
+still runs the ritz0 unit suite's likely-first pre-pass over the recently
+changed files).
+
+A tag or release requires the `release` tier, which adds those two steps back.
+On the tagged SHA, run it locally and require it green before publishing:
+
+```bash
+make -C projects/ritz ci-local ARGS="--tier release --job build-all --job test-all --job bootstrap"
+```
+
+Pushing the tag runs the same tier in CI: `main.yml` gates the release-only
+steps (their `if:` names a tag or a release dispatch) and the workflow's
+`workflow_dispatch` accepts a `tier` of `release`. A green `release` run on the
+tagged SHA is a release gate, not the train gate.
+
 ---
 
 ## Code Style

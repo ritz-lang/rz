@@ -698,7 +698,10 @@ reap ritz-task-1450 1a2b3c4
 `main`, i.e. **after** the merge. Before the merge, the only check is the gate:
 `make -C projects/ritz ci-local` over main.yml's `build-all`, `test-all` and
 `bootstrap` jobs (room gate and train gate, both through run-gate.sh's
-default command). So:
+default command), at the `train` tier (AGAST #5061): it skips the
+release-only steps — ritz0's Tier-1 boot and the full ritz0 unit suite (its
+likely-first pre-pass still runs). A tag or release runs the `release` tier
+(`--tier release`, or main.yml's tag trigger), which adds those two back. So:
 
 | main.yml job | before merge | after merge (CI) |
 |---|---|---|
