@@ -1,0 +1,81 @@
+# ritzlib/fmt/line.ritz - LineBuf: a line built whole, then written in one write
+#
+# AGAST #5053. An interpolated print writes each piece of its literal on its
+# own (LANGUAGE_SPEC.md "A print's value"), so when two processes print to
+# one console at once (Harland's netd on its own CPU, a shell's background
+# job), another's write can land between two pieces of a line:
+#
+#     [netd] configured 10.[init] hello_gfx completed
+#
+# A LineBuf is a `format_into` sink (LANGUAGE_SPEC §2.6) over a fixed buffer
+# bound to an fd. The pieces gather in the buffer and `flush` writes them in
+# one write, which the kernel puts on the console whole:
+#
+#     var line = stdout_line()
+#     format_into(@&line, "[netd] configured {b0}.{b1}.{b2}.{b3}\n")
+#     line.flush()?
+#
+# It needs no heap (netd has none). A line longer than LINE_CAP bytes goes
+# out in LINE_CAP-byte writes: push_bytes writes the full buffer first. The
+# first error such a write meets is kept and returned by `flush`.
+
+import ritzlib.sys
+import ritzlib.errno
+import ritzlib.option
+import ritzlib.span
+import ritzlib.strview
+
+pub const LINE_CAP: i64 = 256
+
+pub struct LineBuf
+    fd: i32                 # where flush writes
+    bytes: [256]u8          # the pieces gathered so far (LINE_CAP)
+    len: i64                # how many of `bytes` hold them
+    failed: Option<Errno>   # the first write that failed since the last flush
+
+pub fn line_buf(fd: i32) -> LineBuf
+    LineBuf { fd: fd, bytes: [0; 256], len: 0, failed: None }
+
+pub fn stdout_line() -> LineBuf
+    line_buf(1)
+
+pub fn stderr_line() -> LineBuf
+    line_buf(2)
+
+impl LineBuf
+    # format_into's sink: `data` appended, the full buffer written out first
+    # whenever `data` would overflow it.
+    pub fn push_bytes(self: @&LineBuf, data: Span<u8>)
+        var i: i64 = 0
+        while i < data.len
+            if self.len == LINE_CAP
+                self.write_out()
+            self.bytes[self.len] = data[i]
+            self.len += 1
+            i += 1
+
+    # What the buffer holds: the line so far, since the last write.
+    pub fn view(self: @LineBuf) -> StrView
+        StrView { ptr: @self.bytes[0], len: self.len }
+
+    # The buffer in one write (more only if the fd takes it short), then
+    # empty; the first error since the last flush, if any write failed.
+    pub fn flush(self: @&LineBuf) -> Result<(), Errno>
+        self.write_out()
+        let failed: Option<Errno> = self.failed
+        self.failed = None
+        match failed
+            Some(e) => Err(e)
+            None => Ok(())
+
+    # Write and empty the buffer, keeping the first failure.
+    fn write_out(self: @&LineBuf)
+        var done: i64 = 0
+        while done < self.len
+            let n: i64 = sys_write(self.fd, @self.bytes[done], self.len - done)
+            if n <= 0
+                if self.failed.is_none()
+                    self.failed = Some(if n == 0 then Errno.Io else errno_from_raw(n as i32))
+                break
+            done += n
+        self.len = 0
