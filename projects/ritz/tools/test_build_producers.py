@@ -38,7 +38,7 @@ HOSTED = ["-c", "-O2", "-fPIC", "-ffreestanding", "-fno-builtin"]
 # A small-PIC userland module's flags (freestanding_target): what rllvm takes.
 PIC = ["-c", "--target=x86_64-unknown-none", "-ffreestanding", "-fno-builtin",
        "-march=native", "-msha", "-fPIC"]
-# Harland's kernel modules: clang's until rllvm's frames fit 4 KiB stacks.
+# Harland's kernel modules (-mcmodel=kernel): rllvm's since AGAST #4982.
 KERNEL = ["-c", "--target=x86_64-none-elf", "-ffreestanding", "-fno-builtin",
           "-march=native", "-msha", "-mcmodel=kernel", "-mno-red-zone"]
 UEFI = ["-c", "--target=x86_64-unknown-windows-gnu", "-fshort-wchar"]
@@ -213,14 +213,26 @@ def test_hosted_O2_stays_on_clang(build, fakes, tmp_path):
     assert [c["tool"] for c in fakes.calls()] == ["clang", "clang"]
 
 
-def test_kernel_model_stays_on_clang(build, fakes, tmp_path):
-    """rllvm's v1 frames overflowed harland's 4 KiB kernel stacks (AGAST
-    #4808): a kernel-model compile is clang's."""
+def test_kernel_model_goes_to_rllvm(build, fakes, tmp_path):
+    """AGAST #4982: rllvm's frames share slots by liveness and fit harland's
+    4 KiB kernel stacks, so a kernel-model compile goes to rllvm, keyed on
+    rllvm's identity like any routed compile."""
     ll, obj = _ll(tmp_path)
     assert build.compile_ll_to_obj(ll, obj, ll, KERNEL) is None
-    assert [c["tool"] for c in fakes.calls()] == ["clang"]
+    assert obj.read_text() == "obj by rllvm"
+    assert [c["args"] for c in fakes.calls()] == [[*KERNEL, str(ll), "-o", str(obj)]]
+    assert [c["tool"] for c in fakes.calls()] == ["rllvm"]
     import producers
-    assert set(producers.obj_identity(KERNEL)) == {"clang"}
+    assert set(producers.obj_identity(KERNEL)) == set(producers.obj_identity(PIC))
+
+
+def test_kernel_model_exit_2_falls_back_to_clang(build, fakes, tmp_path, monkeypatch):
+    monkeypatch.setenv("FAKE_RLLVM_MODE", "unsupported")
+    ll, obj = _ll(tmp_path)
+    assert build.compile_ll_to_obj(ll, obj, ll, KERNEL) is None
+    assert obj.read_text() == "obj by clang"
+    assert [c["tool"] for c in fakes.calls()] == ["rllvm", "clang"]
+    assert fakes.calls("clang")[0]["args"] == [*KERNEL, str(ll), "-o", str(obj)]
 
 
 def test_uefi_stays_on_clang(build, fakes, tmp_path):

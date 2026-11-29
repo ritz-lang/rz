@@ -1,0 +1,240 @@
+# slots: which SSA values may share a stack slot (DESIGN.md "Optimization
+# bar", AGAST #4982). The lowerer keeps every value in memory, but a value
+# only needs its bytes from its definition to its last use: two values whose
+# live ranges never overlap can use the same slot. That is what keeps a
+# kernel-model frame near clang -O0's under harland's 4 KiB stacks.
+#
+# A live range here is an interval of instruction positions, numbered in
+# block order as the lowerer emits them. Liveness is the usual backward
+# dataflow over blocks (a phi's incoming value is live out of that edge's
+# predecessor), and each value's interval is the hull of every position it
+# is live at, so a loop or a block placed after its successor only widens
+# it. Intervals overlap inclusively: an instruction's result never shares
+# a slot with an operand the same instruction reads.
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.hashmap { HashMap, hashmap_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+import rllvm.ir
+import rllvm.gen { fail_malformed }
+import rllvm.parse { Fail }
+
+# The first and last instruction positions at which a value is live.
+pub struct Live
+    start: i64
+    end: i64
+
+impl Live
+    # This range widened to take in `pos`.
+    fn with(self: @Live, pos: i64) -> Live
+        Live { start: if pos < self.start then pos else self.start, end: if pos > self.end then pos else self.end }
+
+# A value read in place (lower.ritz fold_aggregate_loads): its bytes are at
+# `offset` from the pointer value `ptr`, and it has no slot of its own.
+pub struct Fold
+    ptr: i64
+    offset: i64
+
+# A slot values take turns in: its frame offset, its size, and the last
+# position at which the value now in it is live.
+pub struct Shared
+    offset: i64
+    size: i64
+    busy: i64
+
+# One bit per value for each block.
+struct Rows
+    words: i64
+    bits: Vec<i64>
+
+fn rows_new(nrows: i64, nvalues: i64) -> Rows
+    let words: i64 = (nvalues + 63) / 64
+    Rows { words: words, bits: vec_zeroed<i64>(nrows * words) }
+
+impl Rows
+    fn word(self: @Rows, row: i64, w: i64) -> i64
+        self.bits.get(row * self.words + w)
+
+    fn put(self: @&Rows, row: i64, w: i64, bits: i64)
+        self.bits.set(row * self.words + w, bits)
+
+    fn add(self: @&Rows, row: i64, v: i64)
+        let w: i64 = v / 64
+        self.put(row, w, self.word(row, w) | (1 << (v % 64)))
+
+# The value index of operand `vid`, if it is a Local that `index` names. A
+# folded load has no slot: reading it reads its pointer operand.
+fn local_index(m: @Module, index: @HashMap<StrView, i64>, folded: @HashMap<StrView, Fold>, vid: i64) -> Option<i64>
+    let v: IrValue = m.values.get(vid)
+    if v.kind != ValueKind.Local
+        return None
+    let name: StrView = sigil_name(v.text)
+    match folded.get(name)
+        Some(at) => local_index(m, index, folded, at.ptr)
+        None => index.get(name)
+
+fn operand(m: @Module, inst: @Inst, k: i64) -> i64
+    m.value_lists.get(inst.first + k)
+
+# The block a label operand names.
+fn target(m: @Module, blocks: @HashMap<StrView, i64>, vid: i64, line: i64) -> Result<i64, Fail>
+    match blocks.get(sigil_name(m.values.get(vid).text))
+        Some(b) => Ok(b)
+        None => Err(fail_malformed(line, "branch to an undefined block"))
+
+# The label operands of a terminator: br's one or two, switch's default and
+# each case's destination.
+fn successor_operands(inst: @Inst) -> Vec<i64>
+    var ks = vec_new<i64>()
+    if inst.op == Opcode.Br
+        if inst.count == 1
+            ks.push(0)
+        else
+            ks.push(1)
+            ks.push(2)
+    else if inst.op == Opcode.Switch
+        ks.push(1)
+        var k: i64 = 3
+        while k < inst.count
+            ks.push(k)
+            k += 2
+    ks
+
+# The live range of each value `index` names (by its name without the
+# sigil, numbered 0..n). A value no instruction defines (a parameter) is
+# live from position -1, the prologue that writes it.
+# `folded` maps each value read in place to the pointer it is read through.
+pub fn live_ranges(m: @Module, f: @Function, index: @HashMap<StrView, i64>, folded: @HashMap<StrView, Fold>, n: i64) -> Result<Vec<Live>, Fail>
+    let nb: i64 = f.nblocks
+    var live = vec_new<Live>()
+    var home = vec_new<i64>()       # the block that defines each value
+    for v in 0..n
+        live.push(Live { start: -1, end: -1 })
+        home.push(-1)
+    var blocks: HashMap<StrView, i64> = hashmap_new<StrView, i64>()
+    var first = vec_new<i64>()      # each block's first and last position
+    var last = vec_new<i64>()
+    var pos: i64 = 0
+    for b in 0..nb
+        let blk: Block = m.blocks.get(f.first_block + b)
+        blocks.insert(unquoted(blk.name), b)
+        first.push(pos)
+        for k in 0..blk.count
+            let inst: Inst = m.insts.get(blk.first + k)
+            if inst.name.len > 0
+                match index.get(sigil_name(inst.name))
+                    Some(v) =>
+                        live.set(v, Live { start: pos, end: pos })
+                        home.set(v, b)
+                    None => pass
+            pos += 1
+        last.push(if pos > first.get(b) then pos - 1 else pos)
+
+    # Uses: a phi's incoming value is live out of its predecessor; any other
+    # operand is read where the instruction is, and is live into the block
+    # when another block defines it.
+    var uses = rows_new(nb, n)
+    var defs = rows_new(nb, n)
+    var phi_out = rows_new(nb, n)
+    var succ_first = vec_new<i64>()
+    var succs = vec_new<i64>()
+    pos = 0
+    for b in 0..nb
+        let blk: Block = m.blocks.get(f.first_block + b)
+        for k in 0..blk.count
+            let inst: Inst = m.insts.get(blk.first + k)
+            if inst.name.len > 0
+                match index.get(sigil_name(inst.name))
+                    Some(v) => defs.add(b, v)
+                    None => pass
+            if inst.op == Opcode.Phi
+                var p: i64 = 0
+                while p + 1 < inst.count
+                    match local_index(m, index, folded, operand(m, @inst, p))
+                        Some(v) => phi_out.add(target(m, @blocks, operand(m, @inst, p + 1), inst.line)?, v)
+                        None => pass
+                    p += 2
+            else
+                for j in 0..inst.count
+                    match local_index(m, index, folded, operand(m, @inst, j))
+                        Some(v) =>
+                            live.set(v, live.get(v).with(pos))
+                            if home.get(v) != b
+                                uses.add(b, v)
+                        None => pass
+            pos += 1
+        succ_first.push(succs.len)
+        if blk.count > 0
+            let term: Inst = m.insts.get(blk.first + blk.count - 1)
+            let ks: Vec<i64> = successor_operands(@term)
+            for i in 0..ks.len
+                succs.push(target(m, @blocks, operand(m, @term, ks.get(i)), term.line)?)
+    succ_first.push(succs.len)
+
+    # live_out(b) = phi_out(b) | live_in of each successor;
+    # live_in(b) = uses(b) | (live_out(b) & ~defs(b)). Backward, to a fixpoint.
+    var live_in = rows_new(nb, n)
+    var live_out = rows_new(nb, n)
+    var changed: bool = true
+    while changed
+        changed = false
+        var b: i64 = nb
+        while b > 0
+            b -= 1
+            for w in 0..live_in.words
+                var out: i64 = phi_out.word(b, w)
+                for i in succ_first.get(b)..succ_first.get(b + 1)
+                    out = out | live_in.word(succs.get(i), w)
+                let inn: i64 = uses.word(b, w) | (out & ~defs.word(b, w))
+                if out != live_out.word(b, w) or inn != live_in.word(b, w)
+                    live_out.put(b, w, out)
+                    live_in.put(b, w, inn)
+                    changed = true
+
+    # Each range is the hull of its definition, its uses, and every block
+    # edge it is live across.
+    for b in 0..nb
+        for w in 0..live_in.words
+            let inn: i64 = live_in.word(b, w)
+            let out: i64 = live_out.word(b, w)
+            if (inn | out) == 0
+                continue
+            for bit in 0..64
+                let v: i64 = w * 64 + bit
+                if v >= n
+                    break
+                if ((inn >> bit) & 1) != 0
+                    live.set(v, live.get(v).with(first.get(b)))
+                if ((out >> bit) & 1) != 0
+                    live.set(v, live.get(v).with(last.get(b)))
+    Ok(live)
+
+# Value indices in the order to place them: by where each range starts.
+pub fn by_start(live: @Vec<Live>) -> Vec<i64>
+    var order = vec_new<i64>()
+    for v in 0..live.len
+        order.push(v)
+    # Insertion sort: definitions come in position order, so only a value
+    # live before its definition (a loop, a later-placed block) moves.
+    for i in 1..order.len
+        let v: i64 = order.get(i)
+        let s: i64 = live.get(v).start
+        var j: i64 = i
+        while j > 0 and live.get(order.get(j - 1)).start > s
+            order.set(j, order.get(j - 1))
+            j -= 1
+        order.set(j, v)
+    order
+
+# The smallest slot free at `start` that holds `size` bytes at `align`.
+pub fn free_slot(pool: @Vec<Shared>, size: i64, align: i64, start: i64) -> Option<i64>
+    var best: Option<i64> = None
+    var best_size: i64 = 0
+    for j in 0..pool.len
+        let s: Shared = pool.get(j)
+        if s.busy < start and s.size >= size and s.offset % align == 0
+            if best.is_none() or s.size < best_size
+                best = Some(j)
+                best_size = s.size
+    best
