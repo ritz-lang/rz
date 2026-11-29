@@ -16,8 +16,16 @@ from conftest import run
 BODY = "define i32 @f() {\nentry:\n  ret i32 0\n}\n"
 ELF_TRIPLES = ["x86_64-unknown-linux-gnu", "x86_64-pc-linux-gnu",
                "x86_64-none-elf", "x86_64-unknown-none"]
-FOREIGN_TRIPLES = ["x86_64-unknown-windows-gnu", "x86_64-unknown-uefi",
-                   "x86_64-pc-windows-msvc", "aarch64-unknown-linux-gnu"]
+# COFF, the Win64 ABI (DESIGN.md "UEFI").
+COFF_TRIPLES = ["x86_64-unknown-windows-gnu", "x86_64-unknown-uefi",
+                "x86_64-pc-windows-msvc"]
+FOREIGN_TRIPLES = ["aarch64-unknown-linux-gnu", "i686-unknown-windows-gnu",
+                   "riscv64-unknown-none"]
+# freestanding_target's object flags for a `*-uefi` bin.
+UEFI_FLAGS = ["--target=x86_64-unknown-windows-gnu", "-fshort-wchar",
+              "-mno-red-zone", "-fno-stack-protector", "-ffreestanding"]
+COFF_DATALAYOUT = ("e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128"
+                   "-f80:128-n8:16:32:64-S128")
 
 
 def module(tmp_path: Path, text: str, name: str = "m.ll") -> Path:
@@ -33,6 +41,11 @@ def rllvm(rllvm_bin, *argv, cwd=None):
 def compiled(p, obj: Path) -> bool:
     """Exit 0 and a relocatable ELF64 object at `obj`."""
     return p.returncode == 0 and obj.read_bytes()[:5] == b"\x7fELF\x02"
+
+
+def compiled_coff(p, obj: Path) -> bool:
+    """Exit 0 and an x86-64 COFF object (IMAGE_FILE_MACHINE_AMD64) at `obj`."""
+    return p.returncode == 0 and obj.read_bytes()[:2] == b"\x64\x86"
 
 
 @pytest.mark.parametrize("flag", ["--help", "-h"])
@@ -136,6 +149,45 @@ def test_target_flag_overrides_the_module_triple(rllvm_bin, tmp_path):
     m = module(tmp_path, 'target triple = "x86_64-unknown-windows-gnu"\n' + BODY)
     p = rllvm(rllvm_bin, "-c", "--target=x86_64-none-elf", m)
     assert compiled(p, tmp_path / "m.o"), p
+
+
+def test_coff_target_flag_overrides_an_elf_module_triple(rllvm_bin, tmp_path):
+    m = module(tmp_path, 'target triple = "x86_64-unknown-linux-gnu"\n' + BODY)
+    p = rllvm(rllvm_bin, "-c", "--target=x86_64-unknown-windows-gnu", m)
+    assert compiled_coff(p, tmp_path / "m.o"), p
+
+
+@pytest.mark.parametrize("triple", COFF_TRIPLES)
+def test_coff_target_flag_writes_coff(rllvm_bin, tmp_path, triple):
+    p = rllvm(rllvm_bin, "-c", f"--target={triple}", module(tmp_path, BODY))
+    assert compiled_coff(p, tmp_path / "m.o"), p
+
+
+@pytest.mark.parametrize("triple", COFF_TRIPLES)
+def test_coff_module_triple_writes_coff(rllvm_bin, tmp_path, triple):
+    p = rllvm(rllvm_bin, "-c", module(tmp_path, f'target triple = "{triple}"\n' + BODY))
+    assert compiled_coff(p, tmp_path / "m.o"), p
+
+
+def test_uefi_flags_are_accepted(rllvm_bin, tmp_path):
+    # The argv freestanding_target gives a `*-uefi` bin, verbatim.
+    p = rllvm(rllvm_bin, "-c", *UEFI_FLAGS, module(tmp_path, BODY), "-o", tmp_path / "u.o")
+    assert compiled_coff(p, tmp_path / "u.o"), p
+
+
+@pytest.mark.parametrize("model", ["kernel", "large"])
+def test_coff_outside_the_small_model_exits_2(rllvm_bin, tmp_path, model):
+    m = module(tmp_path, BODY)
+    p = rllvm(rllvm_bin, "-c", "--target=x86_64-unknown-windows-gnu", f"-mcmodel={model}", m)
+    assert p.returncode == 2, p
+    assert "code model" in p.stderr
+
+
+def test_coff_datalayout_is_accepted(rllvm_bin, tmp_path):
+    text = (f'target datalayout = "{COFF_DATALAYOUT}"\n'
+            'target triple = "x86_64-unknown-windows-gnu"\n' + BODY)
+    p = rllvm(rllvm_bin, "-c", module(tmp_path, text))
+    assert compiled_coff(p, tmp_path / "m.o"), p
 
 
 def test_no_triple_defaults_to_linux(rllvm_bin, tmp_path):

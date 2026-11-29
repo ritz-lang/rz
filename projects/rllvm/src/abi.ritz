@@ -7,6 +7,7 @@
 # The plans here are pure data; lower.ritz moves the bytes. The few helpers
 # at the end emit the xmm and x87 moves the call path needs.
 import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.strview { StrView }
 import razm.insn { OpSize, Operand, Reg, RegClass }
@@ -61,6 +62,8 @@ const RET_GPRS: i64 = 3
 const RET_XMMS: i64 = 4     # vectors: xmm0-3
 const RET_FLOAT_XMMS: i64 = 2   # floats: xmm0-1, then x87
 const RET_X87: i64 = 2
+const WIN64_POSITIONS: i64 = 4
+pub const WIN64_SHADOW: i64 = 32    # the callee's home area for rcx..r9
 
 fn vector_bits(m: @Module, ty: i64) -> i64
     let t: Type = m.types.get(m.resolve(ty))
@@ -139,7 +142,58 @@ pub fn plan_args(m: @Module, specs: @Vec<ArgSpec>, first_gpr: i64) -> ArgPlan
             plan.parts.push(p)
     plan
 
-# Where each element of a return value of type `ty` goes. Integers take
+# Win64 (DESIGN.md "UEFI"): each element takes the next argument position.
+# Positions 0-3 are a register of the element's class, rcx/rdx/r8/r9 or
+# xmm0-3; later ones are 8-byte stack slots above the 32-byte shadow area the
+# caller always reserves. `first` is 1 when a hidden return pointer takes
+# rcx. Byval and vector elements are rejected before planning
+# (`win64_unsupported`).
+pub fn plan_args_win64(m: @Module, specs: @Vec<ArgSpec>, first: i64) -> ArgPlan
+    var plan = ArgPlan { parts: vec_new<Part>(), stack: 0, align: 16, xmm: 0 }
+    var pos: i64 = first
+    for a in 0..specs.len
+        let es: Vec<Part> = elements(m, specs.get(a).ty, a)
+        for i in 0..es.len
+            var p: Part = es.get(i)
+            if pos < WIN64_POSITIONS and p.cls == Class.Int
+                p.at = Where.Gpr
+                p.num = WIN64_ARG_REGS[pos]
+            else if pos < WIN64_POSITIONS
+                p.at = Where.Xmm
+                p.num = pos
+                plan.xmm = pos + 1
+            else
+                p.at = Where.Stack
+                p.num = WIN64_SHADOW + (pos - WIN64_POSITIONS) * 8
+            pos += 1
+            plan.parts.push(p)
+    plan.stack = WIN64_SHADOW
+    if pos > WIN64_POSITIONS
+        plan.stack += (pos - WIN64_POSITIONS) * 8
+    plan
+
+# What a Win64 signature holds that v1 does not lower, or None: a byval
+# argument and a vector element (Win64 passes one by hidden pointer). Such a
+# file stays on clang.
+pub fn win64_unsupported(m: @Module, specs: @Vec<ArgSpec>, ret_ty: i64) -> Option<StrView>
+    if has_vector(m, ret_ty)
+        return Some("a vector in a Win64 return")
+    for a in 0..specs.len
+        if specs.get(a).byval_ty >= 0
+            return Some("a byval argument in a Win64 call")
+        if has_vector(m, specs.get(a).ty)
+            return Some("a vector argument in a Win64 call")
+    None
+
+fn has_vector(m: @Module, ty: i64) -> bool
+    let ls: Vec<Leaf> = leaves(m, ty)
+    for i in 0..ls.len
+        if m.types.get(m.resolve(ls.get(i).ty)).kind == TypeKind.Vector
+            return true
+    false
+
+# Where each element of a return value of type `ty` goes, under SysV and
+# Win64 alike (LLVM's Win64 return convention is the SysV one). Integers take
 # rax, rdx, rcx; vectors xmm0-3; floats share that xmm sequence up to xmm1
 # and then take st0, st1. When any element finds no register the whole value
 # is demoted.

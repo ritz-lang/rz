@@ -1,0 +1,489 @@
+# Object, the COFF writer: objects built here are read back with
+# llvm-readobj and linked into UEFI images with lld-link.
+import ritzlib.fs { unlink }
+import ritzlib.gvec { Vec }
+import ritzlib.process { ProcessResult }
+import ritzlib.span { Bytes, Span, span_empty, span_from_vec }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import ritzlib.testlib
+import razm.fixup { Fixup, FixupKind }
+import razm.object
+
+const READOBJ: StrView = "/usr/bin/llvm-readobj-21"
+const OBJDUMP: StrView = "/usr/bin/llvm-objdump-21"
+const LLD_LINK: StrView = "/usr/bin/lld-link"
+
+# ============================================================================
+# Helpers
+# ============================================================================
+
+fn text_flags() -> SectionFlags
+    SectionFlags { alloc: true, write: false, exec: true }
+
+fn data_flags() -> SectionFlags
+    SectionFlags { alloc: true, write: true, exec: false }
+
+[[test_helper]]
+fn section(obj: @&Object, name: StrView, kind: SectionKind, flags: SectionFlags) -> SectionId
+    match obj.add_section(name, kind, flags)
+        Ok(s) => s
+        Err(_) =>
+            assert false, "add_section"
+            SectionId { index: -1 }
+
+[[test_helper]]
+fn put(obj: @&Object, sec: SectionId, bytes: Span<u8>) -> i64
+    match obj.emit(sec, bytes)
+        Ok(at) => at
+        Err(_) =>
+            assert false, "emit"
+            -1
+
+[[test_helper]]
+fn def(obj: @&Object, name: StrView, sec: SectionId, value: i64)
+    let r: Result<(), ObjectError> = obj.define(name, sec, value)
+    assert r.is_ok(), "define"
+
+[[test_helper]]
+fn fix(obj: @&Object, sec: SectionId, at: i64, offset: i64, width: i64, kind: FixupKind, target: StrView, addend: i64)
+    let f = Fixup { offset: offset, width: width, kind: kind, target: target, addend: addend }
+    let r: Result<(), ObjectError> = obj.add_fixup(sec, at, f)
+    assert r.is_ok(), "add_fixup"
+
+# Write `obj` as COFF to this test's scratch file `name`.
+[[test_helper]]
+fn save(obj: @Object, name: StrView) -> String
+    let path: String = sandbox_path("razm_coff", name)
+    let r: Result<i64, ObjectError> = obj.write_coff(path.as_view())
+    assert r.is_ok(), "write_coff"
+    path
+
+[[test_helper]]
+fn coff_bytes(obj: @Object) -> Vec<u8>
+    match obj.to_coff_bytes()
+        Ok(b) => b
+        Err(_) =>
+            assert false, "to_coff_bytes"
+            vec_new<u8>()
+
+[[test_helper]]
+fn run(bin: StrView, args: Span<StrView>) -> Captured
+    match exec_capture(bin, args, span_empty<StrView>(), span_empty<u8>())
+        Ok(c) => c
+        Err(_) =>
+            assert false, "spawn"
+            Captured { status: ProcessResult { exit_code: -1, signaled: 0, signal: 0 }, out: vec_new<u8>(), err: vec_new<u8>() }
+
+fn text_of(c: @Captured) -> StrView
+    span_from_vec<u8>(@c.out).as_strview()
+
+# `llvm-readobj` of every header, section, relocation and symbol; it must
+# exit 0 and print no warning.
+[[test_helper]]
+fn readobj(path: @String) -> Captured
+    let args: [5]StrView = ["--file-headers", "--sections", "--relocations", "--symbols", path.as_view()]
+    let c: Captured = run(READOBJ, @args)
+    assert c.status.exit_code == 0, "llvm-readobj exit"
+    assert not text_of(@c).contains("warning"), "llvm-readobj warning"
+    assert not text_of(@c).contains("error"), "llvm-readobj error"
+    c
+
+# The first line of `out` that contains `needle`, or "" when none does.
+fn line_with(out: StrView, needle: StrView) -> StrView
+    var rest: StrView = out
+    while rest.len > 0
+        var nl: i64 = rest.find_byte('\n')
+        if nl < 0
+            nl = rest.len
+        let line: StrView = rest.slice(0, nl)
+        if line.contains(needle)
+            return line
+        rest = rest.skip(nl + 1)
+    ""
+
+# `out` from just past the first `needle`, or "" when there is none.
+fn after(out: StrView, needle: StrView) -> StrView
+    let at: i64 = out.find(needle)
+    if at >= out.len then "" else out.skip(at + needle.len)
+
+# The `field: value` of the readobj block that starts at `start` (a
+# "Name: ..." line, say), e.g. its "StorageClass".
+fn field_after(out: StrView, start: StrView, field: StrView) -> StrView
+    line_with(after(out, start), field).trim()
+
+fn le32(b: Span<u8>, at: i64) -> i64
+    (b[at] as i64) | ((b[at + 1] as i64) << 8) | ((b[at + 2] as i64) << 16) | ((b[at + 3] as i64) << 24)
+
+fn le16(b: Span<u8>, at: i64) -> i64
+    (b[at] as i64) | ((b[at + 1] as i64) << 8)
+
+# The file offset of section `i`'s raw data.
+fn raw_data(b: Span<u8>, i: i64) -> i64
+    le32(b, 20 + 40 * i + 20)
+
+# ============================================================================
+# Sections, relocations and symbols
+# ============================================================================
+
+# f: call ext (undefined: REL32 against ext); movq val(%rip), %rax (a local
+# in .data: REL32 against .data, val's offset 8 stored); ret. .data holds
+# ptr = &val (ADDR64 against .data), .bss reserves 16 bytes.
+[[test_helper]]
+fn basic_object() -> Object
+    var obj: Object = object_new()
+    let text: SectionId = section(@&obj, ".text", SectionKind.Progbits, text_flags())
+    let code: [13]u8 = [
+        0xe8, 0, 0, 0, 0,                 # 0: call ext
+        0x48, 0x8b, 0x05, 0, 0, 0, 0,     # 5: movq val(%rip), %rax
+        0xc3]                             # 12: ret
+    put(@&obj, text, @code)
+    assert obj.raise_align(text, 16).is_ok()
+    def(@&obj, "f", text, 0)
+    obj.set_binding("f", Binding.Global)
+    obj.set_type("f", SymbolType.Func)
+    fix(@&obj, text, 0, 1, 4, FixupKind.Plt, "ext", -4)
+    fix(@&obj, text, 5, 3, 4, FixupKind.PcRelative, "val", -4)
+    let data: SectionId = section(@&obj, ".data", SectionKind.Progbits, data_flags())
+    let zeros: [16]u8 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    put(@&obj, data, @zeros)
+    assert obj.raise_align(data, 8).is_ok()
+    def(@&obj, "ptr", data, 0)
+    obj.set_binding("ptr", Binding.Global)
+    def(@&obj, "val", data, 8)
+    fix(@&obj, data, 0, 0, 8, FixupKind.Absolute, "val", 0)
+    let bss: SectionId = section(@&obj, ".bss", SectionKind.Nobits, data_flags())
+    assert obj.reserve(bss, 16).is_ok()
+    assert obj.raise_align(bss, 8).is_ok()
+    obj
+
+[[test]]
+fn test_header_and_section_characteristics() -> i32
+    let obj: Object = basic_object()
+    let path: String = save(@obj, "basic.obj")
+    let c: Captured = readobj(@path)
+    let out: StrView = text_of(@c)
+    assert line_with(out, "Format:").contains("COFF-x86-64")
+    assert line_with(out, "Machine:").contains("IMAGE_FILE_MACHINE_AMD64 (0x8664)")
+    assert line_with(out, "SectionCount:").contains(" 3")
+    assert line_with(out, "SymbolCount:").contains(" 10"), "3 sections x 2, f, ptr, val, ext"
+    assert line_with(out, "OptionalHeaderSize:").contains(" 0")
+    assert field_after(out, "Name: .text (", "Characteristics").contains("(0x60500020)")
+    assert field_after(out, "Name: .data (", "Characteristics").contains("(0xC0400040)")
+    assert field_after(out, "Name: .bss (", "Characteristics").contains("(0xC0400080)")
+    assert field_after(out, "Name: .bss (", "RawDataSize").eq("RawDataSize: 16")
+    assert field_after(out, "Name: .bss (", "PointerToRawData").eq("PointerToRawData: 0x0")
+    assert field_after(out, "Name: .text (", "RelocationCount").eq("RelocationCount: 2")
+    unlink(path.as_view())
+    0
+
+[[test]]
+fn test_fixups_become_rel32_and_addr64_with_implicit_addends() -> i32
+    let obj: Object = basic_object()
+    let path: String = save(@obj, "relocs.obj")
+    let c: Captured = readobj(@path)
+    let out: StrView = text_of(@c)
+    assert line_with(out, "0x1 IMAGE_REL_AMD64_REL32").contains(" ext ")
+    assert line_with(out, "0x8 IMAGE_REL_AMD64_REL32").contains(" .data ")
+    assert line_with(out, "0x0 IMAGE_REL_AMD64_ADDR64").contains(" .data ")
+    let bytes: Vec<u8> = coff_bytes(@obj)
+    let b: Span<u8> = span_from_vec<u8>(@bytes)
+    let text: i64 = raw_data(b, 0)
+    assert le32(b, text + 1) == 0, "call ext: -4 + 4"
+    assert le32(b, text + 8) == 8, "val: 8 - 4 + 4"
+    let data: i64 = raw_data(b, 1)
+    assert le32(b, data) == 8 and le32(b, data + 4) == 0, "&val: .data + 8"
+    unlink(path.as_view())
+    0
+
+[[test]]
+fn test_symbol_storage_classes() -> i32
+    let obj: Object = basic_object()
+    let path: String = save(@obj, "symbols.obj")
+    let c: Captured = readobj(@path)
+    let out: StrView = text_of(@c)
+    let syms: StrView = after(out, "Symbols [")
+    assert field_after(syms, "Name: .text\n", "StorageClass").contains("Static (0x3)")
+    assert field_after(syms, "Name: .text\n", "Length").eq("Length: 13")
+    assert field_after(syms, "Name: .text\n", "RelocationCount").eq("RelocationCount: 2")
+    assert field_after(syms, "Name: .text\n", "Selection").eq("Selection: 0x0")
+    assert field_after(syms, "Name: f\n", "StorageClass").contains("External (0x2)")
+    assert field_after(syms, "Name: f\n", "ComplexType").contains("Function (0x2)")
+    assert field_after(syms, "Name: f\n", "Section").contains(".text (1)")
+    assert field_after(syms, "Name: ptr\n", "StorageClass").contains("External (0x2)")
+    assert field_after(syms, "Name: ext\n", "StorageClass").contains("External (0x2)")
+    assert field_after(syms, "Name: ext\n", "Section").contains("IMAGE_SYM_UNDEFINED (0)")
+    assert field_after(syms, "Name: val\n", "StorageClass").contains("Static (0x3)")
+    assert field_after(syms, "Name: val\n", "Value").eq("Value: 8")
+    unlink(path.as_view())
+    0
+
+[[test]]
+fn test_local_and_absolute_symbols() -> i32
+    var obj: Object = object_new()
+    let text: SectionId = section(@&obj, ".text", SectionKind.Progbits, text_flags())
+    let code: [1]u8 = [0xc3]
+    put(@&obj, text, @code)
+    def(@&obj, "helper", text, 0)
+    def(@&obj, ".Lhidden", text, 0)
+    assert obj.define_absolute("ABS_CONST", 4096).is_ok()
+    let path: String = save(@obj, "locals.obj")
+    let c: Captured = readobj(@path)
+    let syms: StrView = after(text_of(@c), "Symbols [")
+    assert field_after(syms, "Name: helper\n", "StorageClass").contains("Static (0x3)")
+    assert field_after(syms, "Name: ABS_CONST\n", "Value").eq("Value: 4096")
+    assert field_after(syms, "Name: ABS_CONST\n", "Section").contains("IMAGE_SYM_ABSOLUTE (-1)")
+    assert not syms.contains(".Lhidden"), ".L labels are not written"
+    unlink(path.as_view())
+    0
+
+# ============================================================================
+# COMDAT and long names
+# ============================================================================
+
+[[test]]
+fn test_comdat_section_with_a_long_name() -> i32
+    var obj: Object = object_new()
+    let f: SectionId = match obj.add_group_section(".text$a_long_function_name", SectionKind.Progbits, text_flags(), "a_long_function_name")
+        Ok(s) => s
+        Err(_) =>
+            assert false, "add_group_section"
+            SectionId { index: -1 }
+    let code: [6]u8 = [0xb8, 3, 0, 0, 0, 0xc3]
+    put(@&obj, f, @code)
+    def(@&obj, "other_local", f, 5)
+    def(@&obj, "a_long_function_name", f, 0)
+    obj.set_binding("a_long_function_name", Binding.Weak)
+    obj.set_type("a_long_function_name", SymbolType.Func)
+    let path: String = save(@obj, "comdat.obj")
+    let c: Captured = readobj(@path)
+    let out: StrView = text_of(@c)
+    assert line_with(out, "Name: .text$a_long_function_name (").contains("(2F 34 00 00 00 00 00 00)"), "/4"
+    let ch: StrView = after(out, "Name: .text$a_long_function_name (")
+    assert line_with(ch, "Characteristics").contains("(0x60101020)")
+    assert line_with(ch, "IMAGE_SCN_LNK_COMDAT").len > 0
+    let syms: StrView = after(out, "Symbols [")
+    let sec: StrView = after(syms, "Name: .text$a_long_function_name\n")
+    assert line_with(sec, "Selection").contains("Any (0x2)")
+    # The signature is the first symbol after its section's.
+    assert line_with(after(sec, "Selection"), "Name:").trim().eq("Name: a_long_function_name")
+    assert field_after(syms, "Name: a_long_function_name\n", "StorageClass").contains("External (0x2)")
+    assert field_after(syms, "Name: other_local\n", "StorageClass").contains("Static (0x3)")
+    unlink(path.as_view())
+    0
+
+# ============================================================================
+# Linking a UEFI application
+# ============================================================================
+
+# efi_main: call callee; ret.
+fn caller_object() -> Object
+    var obj: Object = object_new()
+    let text: SectionId = section(@&obj, ".text", SectionKind.Progbits, text_flags())
+    let code: [6]u8 = [0xe8, 0, 0, 0, 0, 0xc3]
+    put(@&obj, text, @code)
+    def(@&obj, "efi_main", text, 0)
+    obj.set_binding("efi_main", Binding.Global)
+    obj.set_type("efi_main", SymbolType.Func)
+    fix(@&obj, text, 0, 1, 4, FixupKind.Plt, "callee", -4)
+    obj
+
+# callee: mov $42, %eax; ret.
+[[test_helper]]
+fn callee_object() -> Object
+    var obj: Object = object_new()
+    let text: SectionId = section(@&obj, ".text", SectionKind.Progbits, text_flags())
+    assert obj.raise_align(text, 16).is_ok()
+    let code: [6]u8 = [0xb8, 42, 0, 0, 0, 0xc3]
+    put(@&obj, text, @code)
+    def(@&obj, "callee", text, 0)
+    obj.set_binding("callee", Binding.Global)
+    obj.set_type("callee", SymbolType.Func)
+    obj
+
+# The hex address that starts the `llvm-objdump -d` line with `needle`.
+fn line_address(out: StrView, needle: StrView) -> StrView
+    let line: StrView = line_with(out, needle).trim()
+    let colon: i64 = line.find_byte(':')
+    if colon < 0 then "" else line.take(colon)
+
+[[test]]
+fn test_lld_link_makes_an_efi_application_and_resolves_rel32() -> i32
+    let a: Object = caller_object()
+    let b: Object = callee_object()
+    let pa: String = save(@a, "a.obj")
+    let pb: String = save(@b, "b.obj")
+    let efi: String = sandbox_path("razm_coff", "app.efi")
+    var out_arg: String = string_from("/out:")
+    out_arg.push_str(efi.as_view())
+    let args: [5]StrView = ["/subsystem:efi_application", "/entry:efi_main", out_arg.as_view(), pa.as_view(), pb.as_view()]
+    let l: Captured = run(LLD_LINK, @args)
+    assert l.status.exit_code == 0, "lld-link links it"
+    let dargs: [2]StrView = ["-d", efi.as_view()]
+    let d: Captured = run(OBJDUMP, @dargs)
+    assert d.status.exit_code == 0, "llvm-objdump exit"
+    let dis: StrView = text_of(@d)
+    let call: StrView = line_with(dis, "e8 ").trim()
+    let callee: StrView = line_address(dis, "b8 2a 00 00 00")
+    assert callee.len > 0, "the callee is in the image"
+    # The call's target, "0x<hex>", is the callee's address.
+    let target: StrView = after(call, "0x")
+    assert target.take(callee.len).eq(callee), "call target is the callee"
+    unlink(pa.as_view())
+    unlink(pb.as_view())
+    unlink(efi.as_view())
+    0
+
+# callee in COMDAT group callee: mov $value, %eax; ret.
+[[test_helper]]
+fn comdat_callee(value: u8) -> Object
+    var obj: Object = object_new()
+    let f: SectionId = match obj.add_group_section(".text$callee", SectionKind.Progbits, text_flags(), "callee")
+        Ok(s) => s
+        Err(_) =>
+            assert false, "add_group_section"
+            SectionId { index: -1 }
+    let code: [6]u8 = [0xb8, value, 0, 0, 0, 0xc3]
+    put(@&obj, f, @code)
+    def(@&obj, "callee", f, 0)
+    obj.set_binding("callee", Binding.Weak)
+    obj.set_type("callee", SymbolType.Func)
+    obj
+
+[[test]]
+fn test_lld_link_keeps_the_first_comdat_copy() -> i32
+    let a: Object = caller_object()
+    let b: Object = comdat_callee(42)
+    let c: Object = comdat_callee(43)
+    let pa: String = save(@a, "main.obj")
+    let pb: String = save(@b, "c42.obj")
+    let pc: String = save(@c, "c43.obj")
+    let efi: String = sandbox_path("razm_coff", "comdat.efi")
+    var out_arg: String = string_from("/out:")
+    out_arg.push_str(efi.as_view())
+    let args: [6]StrView = ["/subsystem:efi_application", "/entry:efi_main", out_arg.as_view(), pa.as_view(), pb.as_view(), pc.as_view()]
+    let l: Captured = run(LLD_LINK, @args)
+    assert l.status.exit_code == 0, "lld-link takes two copies of a COMDAT"
+    let dargs: [2]StrView = ["-d", efi.as_view()]
+    let d: Captured = run(OBJDUMP, @dargs)
+    let dis: StrView = text_of(@d)
+    assert dis.contains("b8 2a 00 00 00"), "the first copy is kept"
+    assert not dis.contains("b8 2b 00 00 00"), "the second is discarded"
+    unlink(pa.as_view())
+    unlink(pb.as_view())
+    unlink(pc.as_view())
+    unlink(efi.as_view())
+    0
+
+# callee, weak with no group: mov $value, %eax; ret. The strong global
+# anchor_<value> names its default (`.weak.callee.default.anchor_<value>`).
+[[test_helper]]
+fn weak_callee(value: u8) -> Object
+    var obj: Object = object_new()
+    let text: SectionId = section(@&obj, ".text", SectionKind.Progbits, text_flags())
+    let code: [7]u8 = [0xb8, value, 0, 0, 0, 0xc3, 0xc3]
+    put(@&obj, text, @code)
+    def(@&obj, "callee", text, 0)
+    obj.set_binding("callee", Binding.Weak)
+    obj.set_type("callee", SymbolType.Func)
+    var anchor: String = string_from("anchor_")
+    anchor.push_i64(value as i64)
+    def(@&obj, anchor.as_view(), text, 6)
+    obj.set_binding(anchor.as_view(), Binding.Global)
+    obj
+
+[[test]]
+fn test_weak_definition_is_a_weak_external_with_a_default() -> i32
+    let obj: Object = weak_callee(42)
+    let path: String = save(@obj, "weak.obj")
+    let c: Captured = readobj(@path)
+    let out: StrView = text_of(@c)
+    assert field_after(out, "Name: callee", "StorageClass").eq("StorageClass: WeakExternal (0x69)"), "callee is a weak external"
+    assert field_after(out, "Name: callee", "Section:").eq("Section: IMAGE_SYM_UNDEFINED (0)"), "the weak external is undefined"
+    assert field_after(out, "Name: callee", "Search").contains("Alias"), "it searches its default as an alias"
+    let default_sym: StrView = "Name: .weak.callee.default.anchor_42"
+    assert out.contains(default_sym), "the default is named for the first strong global"
+    assert field_after(out, default_sym, "StorageClass").eq("StorageClass: External (0x2)"), "the default is external"
+    assert field_after(out, default_sym, "Section:").eq("Section: .text (1)"), "the default is the definition"
+    unlink(path.as_view())
+    0
+
+# lld-link outside mingw mode reports two weak definitions as a duplicate,
+# for clang's objects as for these; one weak definition links to its default.
+[[test]]
+fn test_lld_link_resolves_a_weak_definition_and_a_strong_one_wins() -> i32
+    let a: Object = caller_object()
+    let w43: Object = weak_callee(43)
+    let pa: String = save(@a, "wmain.obj")
+    let p43: String = save(@w43, "w43.obj")
+    let efi: String = sandbox_path("razm_coff", "weak.efi")
+    var out_arg: String = string_from("/out:")
+    out_arg.push_str(efi.as_view())
+    let dargs: [2]StrView = ["-d", efi.as_view()]
+    let args: [5]StrView = ["/subsystem:efi_application", "/entry:efi_main", out_arg.as_view(), pa.as_view(), p43.as_view()]
+    let l: Captured = run(LLD_LINK, @args)
+    assert l.status.exit_code == 0, "a weak definition alone links"
+    let d: Captured = run(OBJDUMP, @dargs)
+    let dis: StrView = text_of(@d)
+    let weak_at: StrView = line_address(dis, "b8 2b 00 00 00")
+    assert weak_at.len > 0, "the weak callee is in the image"
+    assert after(line_with(dis, "e8 ").trim(), "0x").take(weak_at.len).eq(weak_at), "the call lands on the weak default"
+    # A strong callee (mov $42) beside the weak one (mov $43): the call
+    # lands on the strong one.
+    let strong: Object = callee_object()
+    let ps: String = save(@strong, "strong.obj")
+    let sargs: [6]StrView = ["/subsystem:efi_application", "/entry:efi_main", out_arg.as_view(), pa.as_view(), p43.as_view(), ps.as_view()]
+    let l2: Captured = run(LLD_LINK, @sargs)
+    assert l2.status.exit_code == 0, "a strong definition overrides a weak one"
+    let d2: Captured = run(OBJDUMP, @dargs)
+    let dis2: StrView = text_of(@d2)
+    let strong_at: StrView = line_address(dis2, "b8 2a 00 00 00")
+    assert strong_at.len > 0, "the strong callee is in the image"
+    assert after(line_with(dis2, "e8 ").trim(), "0x").take(strong_at.len).eq(strong_at), "the call lands on the strong callee"
+    unlink(pa.as_view())
+    unlink(p43.as_view())
+    unlink(ps.as_view())
+    unlink(efi.as_view())
+    0
+
+# ============================================================================
+# Errors
+# ============================================================================
+
+[[test]]
+fn test_coff_errors() -> i32
+    var got: Object = object_new()
+    let text: SectionId = section(@&got, ".text", SectionKind.Progbits, text_flags())
+    let code: [7]u8 = [0x48, 0x8b, 0x05, 0, 0, 0, 0]
+    put(@&got, text, @code)
+    fix(@&got, text, 0, 3, 4, FixupKind.GotPcRelx, "answer", -4)
+    assert got.to_bytes().is_ok(), "ELF has GOTPCRELX"
+    match got.to_coff_bytes()
+        Ok(_) => return 1
+        Err(e) => match e
+            NoRelocation => pass
+            _ => return 2
+    var byte: Object = object_new()
+    let t2: SectionId = section(@&byte, ".data", SectionKind.Progbits, data_flags())
+    let one: [1]u8 = [0]
+    put(@&byte, t2, @one)
+    fix(@&byte, t2, 0, 0, 1, FixupKind.Absolute, "x", 0)
+    match byte.to_coff_bytes()
+        Ok(_) => return 3
+        Err(e) => match e
+            NoRelocation => pass
+            _ => return 4
+    # A weak definition needs a strong global to name its default.
+    var weak: Object = object_new()
+    let t3: SectionId = section(@&weak, ".text", SectionKind.Progbits, text_flags())
+    let ret: [1]u8 = [0xc3]
+    put(@&weak, t3, @ret)
+    def(@&weak, "w", t3, 0)
+    weak.set_binding("w", Binding.Weak)
+    assert weak.to_bytes().is_ok(), "ELF has weak symbols"
+    match weak.to_coff_bytes()
+        Ok(_) => return 5
+        Err(e) => match e
+            WeakSymbol => pass
+            _ => return 6
+    0
