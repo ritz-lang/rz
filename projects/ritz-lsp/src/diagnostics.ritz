@@ -18,7 +18,14 @@
 #
 # Which ritz1:  $RITZ1 if set; else the monorepo's projects/ritz/ritz1/build/
 # ritz1 next to this binary (projects/ritz-lsp/build/debug/ritz-lsp); else
-# `ritz1` on $PATH.  With none, one warning says so.
+# `ritz1` on $PATH (ritzlib.command find_command).  With none, one warning
+# says so.  On Harland (AGAST #4959) a process has no $RITZ1, no $PATH and
+# no /proc, so find_command's default list finds the image's /bin/ritz1.
+#
+# Both targets (AGAST #4959):  ritz1 runs through ritzlib.command, its
+# stdin a pipe with no writer and its stdout and stderr pipes back to us;
+# the deadline is ritzlib.timer's clock, fd poll and Child.try_wait, and a
+# ritz1 past it is Child.kill'ed (Harland's kill and wait_nohang).
 #
 # Where:  the buffer is written to <scratch>/<hash of uri>/<file name>, so
 # ritz1's messages name the document's file, nothing lands next to the
@@ -50,12 +57,13 @@ import ritzlib.strview
 import ritzlib.span
 import ritzlib.option
 import ritzlib.result
-import ritzlib.process
+import ritzlib.command { Command, Child, command, find_command }
 import ritzlib.os.env
+import ritzlib.os.user { user_id }
 import ritzlib.fs
 import ritzlib.timer
 import ritzlib.json
-import ritzlib.fd { Fd, fd_borrow, fd_adopt, poll, PollFd, POLLIN }
+import ritzlib.fd { Fd, Pipe, pipe, poll, PollFd, POLLIN }
 import ritzlib.time { sleep_ms }
 
 import symbols
@@ -287,19 +295,58 @@ fn write_failed(dl: *DiagList, input: @&String, errno: i32)
     add_message(dl, SEV_WARNING, @&m)
 
 fn run_ritz1(dl: *DiagList, ritz1: @&String, input: @&String, output: @&String, ipath: @&String, text: StrView)
-    var args: [5]StrView
-    args[0] = input.as_view()
-    args[1] = "-o"
-    args[2] = output.as_view()
-    args[3] = "-I"
-    args[4] = ipath.as_view()
-    var nargs: i64 = 5
+    var args: [6]StrView
+    args[0] = ritz1.as_view()
+    args[1] = input.as_view()
+    args[2] = "-o"
+    args[3] = output.as_view()
+    args[4] = "-I"
+    args[5] = ipath.as_view()
+    var nargs: i64 = 6
     if ipath.len() == 0
-        nargs = 3
+        nargs = 4
     let all: [StrView] = @args
-    match spawn(ritz1.as_view(), all[0..nargs])
-        Ok(p) => collect(dl, p, input, text)
+    # Its stdin is a pipe with no writer (EOF at once), never ours: ours is
+    # the client's stream. Its stdout and stderr come back to us.
+    var inp: Pipe = match pipe()
+        Ok(p) => p
+        Err(e) => return no_pipe(dl, e.code())
+    var out: Pipe = match pipe()
+        Ok(p) => p
+        Err(e) =>
+            close_pipe(@&inp)
+            return no_pipe(dl, e.code())
+    var err: Pipe = match pipe()
+        Ok(p) => p
+        Err(e) =>
+            close_pipe(@&inp)
+            close_pipe(@&out)
+            return no_pipe(dl, e.code())
+    var cmd: Command = command(ritz1.as_view(), all[0..nargs])
+    cmd.stdin_from(@inp.read)
+    cmd.stdout_to(@out.write)
+    cmd.stderr_to(@err.write)
+    let started: Result<Child, Errno> = cmd.spawn()
+    # Our copies of the child's ends: its exit is then the EOF on ours.
+    close_pipe(@&inp)
+    out.write.close()   # Err only for a close the kernel reports: nothing to do
+    err.write.close()
+    match started
+        Ok(c) => collect(dl, c, @&out.read, @&err.read, input, text)
         Err(e) => spawn_failed(dl, ritz1, e.code())
+    out.read.close()
+    err.read.close()
+
+# Both ends of `p` closed (each close's Err: nothing to do).
+fn close_pipe(p: @&Pipe)
+    p.read.close()
+    p.write.close()
+
+fn no_pipe(dl: *DiagList, errno: i32)
+    var m: String = string_from("ritz-lsp: cannot make a pipe for ritz1 (errno ")
+    m.push_i64(errno as i64)
+    m.push_str("); no compiler diagnostics")
+    add_message(dl, SEV_WARNING, @&m)
 
 fn spawn_failed(dl: *DiagList, ritz1: @&String, errno: i32)
     var m: String = string_from("ritz-lsp: cannot run ritz1 ")
@@ -309,29 +356,40 @@ fn spawn_failed(dl: *DiagList, ritz1: @&String, errno: i32)
     m.push_str("); no compiler diagnostics")
     add_message(dl, SEV_WARNING, @&m)
 
-fn collect(dl: *DiagList, p: Process, input: @&String, text: StrView)
-    var q: Process = p
-    q.close_stdin()
-    var err: Vec<u8> = vec_new<u8>()
-    var out: Vec<u8> = vec_new<u8>()
+# ritz1's output (`out`, `err`: our read ends) and exit into `dl`, by the
+# deadline.
+fn collect(dl: *DiagList, child: Child, out: @&Fd, err: @&Fd, input: @&String, text: StrView)
+    var c: Child = child
+    var err_bytes: Vec<u8> = vec_new<u8>()
+    var out_bytes: Vec<u8> = vec_new<u8>()
     let deadline: i64 = now_millis() + COMPILE_DEADLINE_SECS * 1000
-    drain(@&q, @&err, @&out, deadline)
-    match wait_until(@&q, deadline)
-        Some(r) =>
-            add_output(dl, text, input.as_view(), @err)
-            if dl.count == 0 and not r.success()
+    drain(err, out, @&err_bytes, @&out_bytes, deadline)
+    match wait_until(@&c, deadline)
+        Ok(exited) => report_exit(dl, @&c, exited, @err_bytes, input, text)
+        Err(e) =>
+            var m: String = string_from("ritz-lsp: cannot wait for ritz1 (errno ")
+            m.push_i64(e.code() as i64)
+            m.push_str("); no compiler diagnostics")
+            add_message(dl, SEV_WARNING, @&m)
+
+# ritz1's stderr as diagnostics once it exited with `exited`'s code; None:
+# still running at the deadline, so it is stopped and collected instead.
+fn report_exit(dl: *DiagList, c: @&Child, exited: Option<i32>, err_bytes: @Vec<u8>, input: @&String, text: StrView)
+    match exited
+        Some(code) =>
+            add_output(dl, text, input.as_view(), err_bytes)
+            if dl.count == 0 and code != 0
                 var m: String = string_from("ritz1 failed with no error message (exit ")
-                m.push_i64(r.exit_code as i64)
+                m.push_i64(code as i64)
                 m.push_str(")")
                 add_message(dl, SEV_ERROR, @&m)
         None =>
-            q.kill()
-            q.wait()   # Err only if already reaped: nothing to do
+            c.kill()   # Err only if it is gone already: the wait collects it
+            c.wait()
             var m: String = string_from("ritz-lsp: the ritz1 check timed out after ")
             m.push_i64(COMPILE_DEADLINE_SECS)
             m.push_str("s and was stopped; no compiler diagnostics")
             add_message(dl, SEV_WARNING, @&m)
-    q.close_pipes()
 
 # Milliseconds left before `deadline` (now_millis() time), at least 0.
 fn ms_left(deadline: i64) -> i32
@@ -340,23 +398,26 @@ fn ms_left(deadline: i64) -> i32
         return 0
     left as i32
 
-# Read q's stderr into `err` and stdout into `out` until both reach EOF or
-# `deadline` passes.  An fd at EOF is closed and set to -1.
-fn drain(q: @&Process, err: @&Vec<u8>, out: @&Vec<u8>, deadline: i64)
+# The poll entry for `f`: skipped (fd -1) once it is closed.
+fn poll_entry(f: @Fd) -> PollFd
+    var fd: i32 = -1
+    if f.valid()
+        fd = f.raw()
+    PollFd { fd: fd, events: POLLIN, revents: 0 }
+
+# Read `err` into `err_bytes` and `out` into `out_bytes` until both reach
+# EOF or `deadline` passes. An Fd at EOF (or a failed read) is closed.
+fn drain(err: @&Fd, out: @&Fd, err_bytes: @&Vec<u8>, out_bytes: @&Vec<u8>, deadline: i64)
     var fds: [2]PollFd
     let polled: [PollFd] = @fds
     var buf: [4096]u8
     let scratch: [u8] = @buf
-    while q.stderr_fd >= 0 or q.stdout_fd >= 0
+    while err.valid() or out.valid()
         let left: i32 = ms_left(deadline)
         if left == 0
             return
-        polled[0].fd = q.stderr_fd
-        polled[0].events = POLLIN
-        polled[0].revents = 0
-        polled[1].fd = q.stdout_fd
-        polled[1].events = POLLIN
-        polled[1].revents = 0
+        polled[0] = poll_entry(err)
+        polled[1] = poll_entry(out)
         # poll skips an entry whose fd is negative.
         var rc: i32 = 0
         match poll(polled, left)
@@ -367,42 +428,30 @@ fn drain(q: @&Process, err: @&Vec<u8>, out: @&Vec<u8>, deadline: i64)
                     _ => return
         if rc > 0
             if polled[0].revents != 0
-                let n: i64 = read_some(q.stderr_fd, scratch)
-                if n > 0
-                    let got: [u8] = scratch[0..n]
-                    err.push_span(got)
-                else
-                    close_pipe(q.stderr_fd)
-                    q.stderr_fd = -1
+                read_into(err, err_bytes, scratch)
             if polled[1].revents != 0
-                let n: i64 = read_some(q.stdout_fd, scratch)
-                if n > 0
-                    let got: [u8] = scratch[0..n]
-                    out.push_span(got)
-                else
-                    close_pipe(q.stdout_fd)
-                    q.stdout_fd = -1
+                read_into(out, out_bytes, scratch)
 
-# One read of up to buf.len bytes from the Process's pipe `fd` (it stays the
-# Process's): the count, 0 at EOF, -1 on error.
-fn read_some(fd: i32, buf: Span<u8>) -> i64
-    match fd_borrow(fd).read(buf)
-        Ok(n) => n
-        Err(_) => -1
-
-# Close the Process's pipe `fd`; the caller marks the field -1.
-fn close_pipe(fd: i32)
-    var f: Fd = fd_adopt(fd)
+# One read of `f` into `bytes`; at EOF or on an error `f` is closed.
+fn read_into(f: @&Fd, bytes: @&Vec<u8>, scratch: Span<u8>)
+    match f.read(scratch)
+        Ok(n) =>
+            if n > 0
+                let got: [u8] = scratch[0..n]
+                bytes.push_span(got)
+                return
+        Err(_) => pass
     f.close()
 
-# q's result once it exits, or None if it is still running at `deadline`.
-fn wait_until(q: @&Process, deadline: i64) -> Option<ProcessResult>
+# c's exit code once it exits, Ok(None) if it is still running at
+# `deadline`, or the Errno try_wait could not collect it with.
+fn wait_until(c: @&Child, deadline: i64) -> Result<Option<i32>, Errno>
     loop
-        match q.try_wait()
-            Some(r) => return Some(r)
+        match c.try_wait()?
+            Some(code) => return Ok(Some(code))
             None => pass
         if ms_left(deadline) == 0
-            return None
+            return Ok(None)
         sleep_ms(5)
 
 # The textDocument/publishDiagnostics params for `uri` at `version` into

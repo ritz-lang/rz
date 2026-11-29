@@ -1,0 +1,298 @@
+# ritz_check: ritz1 and ritz-lsp run on Harland (AGAST #4959, Buddhafinger
+# M7.5). projects/harland/tools/test_ritz1_boot.sh boots it as /bin/init
+# beside /bin/ritz1 and /bin/ritz-lsp (indium's initramfs.pkgs) and reads its
+# "[ritz_check]" lines on the serial console.
+#
+#   ritz1 good   a good file under /tmp (a struct, a method, a fn, no
+#                imports) type-checks and compiles: exit 0, and the .ll it
+#                writes defines main
+#   ritz1 bad    a file naming an undefined variable: exit 1, and the stderr
+#                line `<file>:3:18: error: Unknown identifier: <name>`
+#   lsp          /bin/ritz-lsp over two pipes: initialize, then didOpen of
+#                the bad file's text publishes one error diagnostic at line
+#                2 (0-based) naming the variable, from ritz1; didOpen of the
+#                good text publishes none; shutdown and exit: it exits 0
+#
+# ritz1's sig cache stays cold on Harland, as designed: it names a source by
+# /proc/self/fd and itself by /proc/self/exe, which Harland has not got, and
+# an unknown compiler never matches a cache entry (ritz1/src/fn_cache.ritz).
+# Every compile here is a whole one.
+#
+# ritz-lsp finds /bin/ritz1 itself: no $RITZ1 and no $PATH on Harland, so
+# ritzlib.command's find_command searches its default list, /bin included.
+# Its scratch copies go under temp_dir(), the kernel's RAM-only /tmp.
+#
+# Exit 0 (init's exit powers the machine off) once every check passed;
+# "[ritz_check] PASS <name>" or "[ritz_check] FAIL <name>: <why>" for each,
+# and "[ritz_check] ALL PASSED" or "[ritz_check] FAILED" at the end.
+
+import ritzlib.strview { StrView }
+import ritzlib.string { String, string_new, string_from }
+import ritzlib.span { Span }
+import ritzlib.gvec
+import ritzlib.option
+import ritzlib.result
+import ritzlib.fd
+import ritzlib.fs { mkdir, write_file, read_file }
+import ritzlib.json { json_emit_string }
+import ritzlib.command
+import ritzlib.timer { now_nanos }
+import ritzlib.timedread { wait_readable }
+
+const DIR: StrView = "/tmp/ritz_check"
+const GOOD: StrView = "/tmp/ritz_check/good.ritz"
+const GOOD_LL: StrView = "/tmp/ritz_check/good.ll"
+const BAD: StrView = "/tmp/ritz_check/bad.ritz"
+const BAD_LL: StrView = "/tmp/ritz_check/bad.ll"
+const BAD_URI: StrView = "file:///tmp/ritz_check/bad.ritz"
+const GOOD_URI: StrView = "file:///tmp/ritz_check/good.ritz"
+
+const GOOD_TEXT: StrView = "struct Point\n    x: i64\n    y: i64\n\nimpl Point\n    fn sum(self: Point) -> i64\n        self.x + self.y\n\nfn twice(n: i64) -> i64\n    n * 2\n\nfn main() -> i32\n    let p: Point = Point { x: 2, y: 3 }\n    if twice(p.sum()) == 10\n        return 0\n    1\n"
+
+# `undefined_total` at line 3, column 18 (1-based; LSP's line 2).
+const BAD_TEXT: StrView = "fn main() -> i32\n    let n: i32 = 5\n    let m: i32 = undefined_total + n\n    m\n"
+const BAD_NAME: StrView = "undefined_total"
+const BAD_AT: StrView = "/tmp/ritz_check/bad.ritz:3:18: error: Unknown identifier: undefined_total"
+
+# How long ritz1 or one LSP answer may take, in ms. ritz1 checks these
+# files in well under a second under KVM; TCG is slower.
+const DEADLINE_MS: i64 = 60000
+const NS_PER_MS: i64 = 1000000
+
+var g_failed: i32 = 0
+
+fn pass(name: StrView)
+    print("[ritz_check] PASS {name}\n")
+
+fn fail(name: StrView, why: StrView)
+    print("[ritz_check] FAIL {name}: {why}\n")
+    g_failed = g_failed + 1
+
+fn new_pipe() -> Option<Pipe>
+    match pipe()
+        Ok(p) => Some(p)
+        Err(_) => None
+
+fn no_fds() -> Pipe
+    Pipe { read: fd_adopt(-1), write: fd_adopt(-1) }
+
+# ============================================================================
+# ritz1
+# ============================================================================
+
+# What a run of a program printed and how it exited.
+struct Run
+    code: i32
+    out: String
+    err: String
+
+# Run `path` with `args` (args[0] is argv[0]), its stdout and stderr into
+# pipes read to EOF: Some(Run), or None if it could not be started.
+fn run(path: StrView, args: Span<StrView>) -> Option<Run>
+    var out: Pipe = new_pipe().unwrap_or(no_fds())
+    var err: Pipe = new_pipe().unwrap_or(no_fds())
+    var cmd: Command = command(path, args)
+    cmd.stdout_to(@out.write)
+    cmd.stderr_to(@err.write)
+    let started: Result<Child, Errno> = cmd.spawn()
+    out.write.close()
+    err.write.close()
+    var child: Child = match started
+        Ok(c) => c
+        Err(e) =>
+            print("[ritz_check] spawn {path}: errno {e.code()}\n")
+            return None
+    # ritz1's output is small: its stdout fits the pipe while stderr drains.
+    var err_text: String = string_new()
+    err.read.read_to_end(@&err_text)
+    var out_text: String = string_new()
+    out.read.read_to_end(@&out_text)
+    out.read.close()
+    err.read.close()
+    let code: i32 = match child.wait()
+        Ok(c) => c
+        Err(e) => -1000 - e.code()
+    Some(Run { code: code, out: out_text, err: err_text })
+
+# ritz1 <src> -o <ll>.
+fn ritz1(src: StrView, ll: StrView) -> Option<Run>
+    let args: [4]StrView = ["ritz1", src, "-o", ll]
+    run("/bin/ritz1", @args)
+
+fn check_good()
+    let r: Run = match ritz1(GOOD, GOOD_LL)
+        Some(x) => x
+        None => return fail("ritz1 good", "/bin/ritz1 did not start")
+    if r.code != 0
+        print("[ritz_check] ritz1 good: exit {r.code}, stderr:\n{r.err.as_view()}\n")
+        return fail("ritz1 good", "a good file did not compile (exit != 0)")
+    let ll: String = match read_file(GOOD_LL)
+        Ok(s) => s
+        Err(_) => return fail("ritz1 good", "no .ll written")
+    if ll.as_view().find("define") >= ll.len() or ll.as_view().find("main") >= ll.len()
+        return fail("ritz1 good", "the .ll defines no main")
+    pass("ritz1 good")
+
+fn check_bad()
+    let r: Run = match ritz1(BAD, BAD_LL)
+        Some(x) => x
+        None => return fail("ritz1 bad", "/bin/ritz1 did not start")
+    print("[ritz_check] ritz1 bad: exit {r.code}, stderr: {r.err.as_view()}")
+    if r.code != 1
+        return fail("ritz1 bad", "a bad file's exit was not 1")
+    let e: StrView = r.err.as_view()
+    if e.find(BAD_AT) >= e.len or e.find(BAD_NAME) >= e.len
+        return fail("ritz1 bad", "stderr has no `bad.ritz:3:18: error: Unknown identifier: undefined_total`")
+    pass("ritz1 bad")
+
+# ============================================================================
+# ritz-lsp over a pipe
+# ============================================================================
+
+# One LSP message: its Content-Length header, then `body`.
+fn send(to: @Fd, body: @Vec<u8>) -> bool
+    var head: String = string_from("Content-Length: ")
+    head.push_i64(body.len)
+    head.push_str("\r\n\r\n")
+    if to.write_str(head.as_view()).is_err()
+        return false
+    let bytes: [u8] = body[0..body.len]
+    to.write_all(bytes).is_ok()
+
+# textDocument/didOpen of `text` as `uri`.
+fn did_open(uri: StrView, text: StrView) -> Vec<u8>
+    var v: Vec<u8> = vec_new<u8>()
+    v.push_view("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":")
+    json_emit_string(uri, @&v)
+    v.push_view(",\"languageId\":\"ritz\",\"version\":1,\"text\":")
+    json_emit_string(text, @&v)
+    v.push_view("}}}")
+    v
+
+fn message(json: StrView) -> Vec<u8>
+    var v: Vec<u8> = vec_new<u8>()
+    v.push_view(json)
+    v
+
+# Read `from` into `got` until it holds `want` after offset `start`, EOF, or
+# the deadline: the offset just past `want`, or None.
+fn read_until(from: @Fd, got: @&String, start: i64, want: StrView) -> Option<i64>
+    let t0: i64 = now_nanos()
+    var buf: [4096]u8
+    let room: Span<u8> = @buf
+    loop
+        let at: i64 = got.as_view().skip(start).find(want)
+        if start + at < got.len()
+            return Some(start + at + want.len)
+        let left: i64 = DEADLINE_MS - (now_nanos() - t0) / NS_PER_MS
+        if left <= 0
+            return None
+        match wait_readable(from.raw(), left as i32)
+            Ok(r) =>
+                if not r
+                    return None
+            Err(_) => return None
+        let n: i64 = match from.read(room)
+            Ok(k) => k
+            Err(_) => return None
+        if n == 0
+            return None
+        got.push_span(room.to(n))
+
+# The publishDiagnostics notification for `uri` in `got` from `start`: its
+# text up to the next message, or None by the deadline.
+fn publish_for(from: @Fd, got: @&String, start: i64, uri: StrView) -> Option<StrView>
+    var key: String = string_from("\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"")
+    key.push_str(uri)
+    key.push('"')
+    let at: i64 = read_until(from, got, start, key.as_view())?
+    # The notification's params end at the next header.
+    let end: i64 = read_until(from, got, at, "]}")?
+    Some(got.as_view().slice(at, end))
+
+fn check_lsp()
+    var to_lsp: Pipe = new_pipe().unwrap_or(no_fds())
+    var from_lsp: Pipe = new_pipe().unwrap_or(no_fds())
+    let args: [1]StrView = ["ritz-lsp"]
+    var cmd: Command = command("/bin/ritz-lsp", @args)
+    cmd.stdin_from(@to_lsp.read)
+    cmd.stdout_to(@from_lsp.write)
+    let started: Result<Child, Errno> = cmd.spawn()
+    to_lsp.read.close()
+    from_lsp.write.close()
+    var child: Child = match started
+        Ok(c) => c
+        Err(_) => return fail("lsp", "/bin/ritz-lsp did not start")
+    var got: String = string_new()
+    let init: Vec<u8> = message("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"processId\":null,\"rootUri\":null,\"capabilities\":{}}}")
+    let inited: Vec<u8> = message("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}")
+    if not send(@to_lsp.write, @init) or not send(@to_lsp.write, @inited)
+        return lsp_stop(@&child, @&to_lsp, @&from_lsp, "writing initialize")
+    let after_init: i64 = match read_until(@from_lsp.read, @&got, 0, "\"id\":1,\"result\":")
+        Some(n) => n
+        None => return lsp_stop(@&child, @&to_lsp, @&from_lsp, "no initialize result")
+    pass("lsp initialize")
+
+    let open_bad: Vec<u8> = did_open(BAD_URI, BAD_TEXT)
+    if not send(@to_lsp.write, @open_bad)
+        return lsp_stop(@&child, @&to_lsp, @&from_lsp, "writing didOpen")
+    let bad: StrView = match publish_for(@from_lsp.read, @&got, after_init, BAD_URI)
+        Some(s) => s
+        None => return lsp_stop(@&child, @&to_lsp, @&from_lsp, "no publishDiagnostics for the bad file")
+    print("[ritz_check] lsp bad: {bad}\n")
+    if bad.find("\"start\":{\"line\":2,\"character\":17}") >= bad.len or bad.find("\"severity\":1,\"source\":\"ritz1\"") >= bad.len or bad.find(BAD_NAME) >= bad.len
+        fail("lsp diagnostics", "the bad file's diagnostic is not ritz1's error at 2:17 naming the variable")
+    else
+        pass("lsp diagnostics")
+
+    let open_good: Vec<u8> = did_open(GOOD_URI, GOOD_TEXT)
+    if not send(@to_lsp.write, @open_good)
+        return lsp_stop(@&child, @&to_lsp, @&from_lsp, "writing didOpen")
+    let good: StrView = match publish_for(@from_lsp.read, @&got, after_init, GOOD_URI)
+        Some(s) => s
+        None => return lsp_stop(@&child, @&to_lsp, @&from_lsp, "no publishDiagnostics for the good file")
+    print("[ritz_check] lsp good: {good}\n")
+    if good.find("\"diagnostics\":[]") >= good.len
+        fail("lsp clean", "the good file has diagnostics")
+    else
+        pass("lsp clean")
+
+    let shutdown: Vec<u8> = message("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\",\"params\":null}")
+    let exit: Vec<u8> = message("{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}")
+    if not send(@to_lsp.write, @shutdown)
+        return lsp_stop(@&child, @&to_lsp, @&from_lsp, "writing shutdown")
+    if read_until(@from_lsp.read, @&got, after_init, "\"id\":2,\"result\":").is_none()
+        return lsp_stop(@&child, @&to_lsp, @&from_lsp, "no shutdown result")
+    send(@to_lsp.write, @exit)
+    to_lsp.write.close()
+    let code: i32 = match child.wait()
+        Ok(c) => c
+        Err(e) => -1000 - e.code()
+    from_lsp.read.close()
+    if code != 0
+        print("[ritz_check] ritz-lsp exit {code}\n")
+        return fail("lsp exit", "ritz-lsp did not exit 0 after shutdown and exit")
+    pass("lsp exit")
+
+# A failed LSP step: stop the server (it may be waiting on us), collect it.
+fn lsp_stop(child: @&Child, to_lsp: @&Pipe, from_lsp: @&Pipe, why: StrView)
+    fail("lsp", why)
+    child.kill()
+    child.wait()
+    to_lsp.write.close()
+    from_lsp.read.close()
+
+pub fn main() -> i32
+    print("[ritz_check] ritz1 and ritz-lsp on Harland\n")
+    mkdir(DIR, 493)   # Err(Exist) on a rerun: the files are rewritten anyway
+    if write_file(GOOD, GOOD_TEXT).is_err() or write_file(BAD, BAD_TEXT).is_err()
+        print("[ritz_check] FAIL setup: cannot write under /tmp\n[ritz_check] FAILED\n")
+        return 1
+    check_good()
+    check_bad()
+    check_lsp()
+    if g_failed != 0
+        print("[ritz_check] FAILED\n")
+        return 1
+    print("[ritz_check] ALL PASSED\n")
+    0

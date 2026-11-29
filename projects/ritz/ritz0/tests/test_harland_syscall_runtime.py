@@ -54,7 +54,7 @@ AREAS = {
         "sys_exit_handler", "sys_open_handler", "sys_spawn_handler", "sys_spawn_args_handler",
         "sys_spawn_bg_handler", "sys_spawn_io_handler", "spawn_bg_from_user", "spawn_process", "wait_for_child",
         "spawn_child_begin", "process_spawn_image", "process_wait",
-        "sys_wait_handler", "sys_getpid_handler", "sys_yield_handler", "sys_acpi_poweroff_handler",
+        "sys_wait_handler", "sys_wait_nohang_handler", "sys_kill_handler", "sys_getpid_handler", "sys_yield_handler", "sys_acpi_poweroff_handler",
     ],
     "file": [
         "sys_readdir_impl",
@@ -65,6 +65,7 @@ AREAS = {
         "sys_tty_getattr_handler", "sys_tty_setattr_handler", "sys_tty_setfg_handler",
         "sys_sync_handler",
         "sys_getdents64_handler",  # Getdents64 (217), #4947
+        "sys_rename_handler",  # Rename (82), #4959
     ],
     "ipc": [
         "sys_channel_create_handler", "sys_ipc_send_handler", "sys_ipc_recv_handler",
@@ -103,6 +104,8 @@ AREAS = {
     "smp_user": ["sys_smp_user_handler", "sys_smp_user_local_handler"],
     # Pipe (29) and the blocking pipe read/write (#4955).
     "pipe": ["sys_pipe_handler", "pipe_read_wait", "pipe_write_wait", "pipe_changed"],
+    # ClockGettime (94) and Nanosleep (93): the monotonic clock and sleeping (#4959).
+    "time": ["sys_clock_gettime_handler", "sys_nanosleep_handler", "clock_is_monotonic", "timespec_from_ns", "timespec_sleep_us"],
 }
 
 VARS = {
@@ -255,8 +258,9 @@ def test_table_registers_handlers_imported_from_their_area():
     # (223, #4725); 53 with the smp-user test's SmpUser and SmpUserLocal
     # (253, 252, #4881); 54 with Getdents64 (217, #4947); 56 with Rmdir and
     # Unlink (84, 87, #4957); 58 with Pipe and SpawnIo (29, 90, #4955); 59
-    # with DrvNotifyWait (231, #4876).
-    assert len(regs) == 59, regs
+    # with DrvNotifyWait (231, #4876); 64 with WaitNohang, Kill, Nanosleep,
+    # ClockGettime (91-94) and Rename (82, #4959).
+    assert len(regs) == 64, regs
     for _, handler in regs:
         owner = [a for a, fns in AREAS.items() if handler in fns]
         assert len(owner) == 1, f"{handler} is defined in no area module"

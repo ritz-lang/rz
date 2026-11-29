@@ -5,9 +5,13 @@
 #   cmd.stdin_from(@fd) / stdout_to(@fd) / stderr_to(@fd)
 #   cmd.spawn() -> Result<Child, Errno>
 #   child.wait() -> Result<i32, Errno>    exit code; 128 + n for signal n
+#   child.try_wait() -> Result<Option<i32>, Errno>   None while it runs
+#   child.kill() -> Result<(), Errno>     then wait() is 137 (AGAST #4959)
+#   find_command(name) / find_command_in(name, path) -> Option<String>
 #
-# On Harland the same calls are proven by indium's pipe_test (a Tier-1 boot
-# program, projects/harland/tools/test_tier1_boot.sh).
+# On Harland the same calls are proven by indium's pipe_test and
+# proc_ctl_test (Tier-1 boot programs, projects/harland/tools/
+# test_tier1_boot.sh).
 
 import ritzlib.sys
 import ritzlib.fd
@@ -51,12 +55,9 @@ fn spawn_errno(r: Result<Child, Errno>) -> i32
 
 [[test]]
 fn test_stdout_to_a_pipe_comes_back() -> i32
-    var args: [3]StrView
-    args[0] = "echo"
-    args[1] = "piped"
-    args[2] = "out"
+    let args: [3]StrView = ["echo", "piped", "out"]
     var out: Pipe = new_pipe()
-    var cmd: Command = command("/bin/echo", span_from_ptr<StrView>(@args[0], 3))
+    var cmd: Command = command("/bin/echo", @args)
     cmd.stdout_to(@out.write)
     var child: Child = started(cmd.spawn())
     assert child.pid() > 0
@@ -70,11 +71,10 @@ fn test_stdout_to_a_pipe_comes_back() -> i32
 
 [[test]]
 fn test_stdin_from_a_pipe_sees_eof_once_we_close() -> i32
-    var args: [1]StrView
-    args[0] = "cat"
+    let args: [1]StrView = ["cat"]
     var inp: Pipe = new_pipe()
     var out: Pipe = new_pipe()
-    var cmd: Command = command("/bin/cat", span_from_ptr<StrView>(@args[0], 1))
+    var cmd: Command = command("/bin/cat", @args)
     cmd.stdin_from(@inp.read)
     cmd.stdout_to(@out.write)
     var child: Child = started(cmd.spawn())
@@ -94,12 +94,9 @@ fn test_stdin_from_a_pipe_sees_eof_once_we_close() -> i32
 
 [[test]]
 fn test_stderr_to_and_the_exit_code() -> i32
-    var args: [3]StrView
-    args[0] = "sh"
-    args[1] = "-c"
-    args[2] = "echo oops >&2; exit 3"
+    let args: [3]StrView = ["sh", "-c", "echo oops >&2; exit 3"]
     var err: Pipe = new_pipe()
-    var cmd: Command = command("/bin/sh", span_from_ptr<StrView>(@args[0], 3))
+    var cmd: Command = command("/bin/sh", @args)
     cmd.stderr_to(@err.write)
     var child: Child = started(cmd.spawn())
     err.write.close()
@@ -113,24 +110,81 @@ fn test_stderr_to_and_the_exit_code() -> i32
 
 [[test]]
 fn test_a_signal_is_128_plus_n() -> i32
-    var args: [3]StrView
-    args[0] = "sh"
-    args[1] = "-c"
-    args[2] = "kill -9 $$"
-    var child: Child = started(command("/bin/sh", span_from_ptr<StrView>(@args[0], 3)).spawn())
+    let args: [3]StrView = ["sh", "-c", "kill -9 $$"]
+    var child: Child = started(command("/bin/sh", @args).spawn())
     assert exit_of(@&child) == 137
     0
 
 [[test]]
 fn test_a_missing_program_or_closed_fd_starts_nothing() -> i32
-    var args: [1]StrView
-    args[0] = "nope"
-    let missing: Command = command("/nonexistent/ritz-nope", span_from_ptr<StrView>(@args[0], 1))
+    let args: [1]StrView = ["nope"]
+    let missing: Command = command("/nonexistent/ritz-nope", @args)
     assert spawn_errno(missing.spawn()) == 2
     var out: Pipe = new_pipe()
     out.write.close()
-    var cmd: Command = command("/bin/echo", span_from_ptr<StrView>(@args[0], 1))
+    var cmd: Command = command("/bin/echo", @args)
     cmd.stdout_to(@out.write)
     assert spawn_errno(cmd.spawn()) == 9
     out.read.close()
+    0
+
+# try_wait()'s answer as one number: the code, -1 for None, -1000 - errno.
+fn try_of(child: @&Child) -> i32
+    match child.try_wait()
+        Ok(o) => o.unwrap_or(-1)
+        Err(e) => -1000 - e.code()
+
+[[test]]
+fn test_try_wait_is_none_while_it_runs_then_kill_is_137() -> i32
+    let args: [2]StrView = ["sleep", "30"]
+    var child: Child = started(command("/bin/sleep", @args).spawn())
+    assert child.pid() > 0
+    assert try_of(@&child) == -1
+    match child.kill()
+        Ok(_) => pass
+        Err(_) => return 1
+    assert exit_of(@&child) == 137
+    # collected: nothing to try for, nothing to kill
+    assert try_of(@&child) == -1000 - 10
+    match child.kill()
+        Ok(_) => return 2
+        Err(e) =>
+            assert e.code() == 3
+    0
+
+[[test]]
+fn test_try_wait_collects_an_exit_once() -> i32
+    let args: [3]StrView = ["sh", "-c", "exit 5"]
+    var child: Child = started(command("/bin/sh", @args).spawn())
+    var code: i32 = try_of(@&child)
+    while code == -1
+        code = try_of(@&child)
+    assert code == 5
+    # try_wait collected it: wait has nothing left
+    assert exit_of(@&child) == -1000 - 10
+    0
+
+# Some(path) is `want`.
+fn found_is(o: Option<String>, want: StrView) -> bool
+    match o
+        Some(p) => p.as_view().eq(want)
+        None => false
+
+[[test]]
+fn test_find_command_in_searches_the_list() -> i32
+    assert found_is(find_command_in("sh", "/nonexistent-ritz:/bin"), "/bin/sh")
+    assert found_is(find_command_in("sh", "/bin/"), "/bin/sh")
+    # a name with a '/' is a path, as given
+    assert found_is(find_command_in("./x/y", "/bin"), "./x/y")
+    assert not find_command_in("ritz-no-such-command", "/bin").is_some()
+    assert not find_command_in("sh", "").is_some()
+    assert not find_command_in("", "/bin").is_some()
+    0
+
+[[test]]
+fn test_find_command_resolves_sh() -> i32
+    match find_command("sh")
+        Some(p) =>
+            assert p.as_view().ends_with("/sh")
+        None => return 1
     0

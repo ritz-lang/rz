@@ -22,8 +22,8 @@
 #                     child.wait()                   # Result<i32, Errno>: Ok(0)
 #                 Err(e) => ...                      # NoEnt, BadF, ...
 #
-# `path` runs as given (no $PATH search: ritzlib.process's find_command does
-# that on Linux) with argv `args`, args[0] being argv[0]. A stream nobody set
+# `path` runs as given (no $PATH search: find_command below does that) with
+# argv `args`, args[0] being argv[0]. A stream nobody set
 # is the caller's own. The Fds handed in are borrowed: the caller still owns
 # and closes them, and should close its copy of an end it gave the child, or
 # the child's EOF (or the caller's) never arrives.
@@ -38,6 +38,15 @@
 # (on Linux, checked before the fork, so they are not an exit 127), Err(BadF)
 # for a stream fd that is closed or not usable, Err(NoMem). wait() is the
 # exit code; a child killed by signal n is 128 + n, as a shell reports it.
+#
+# A bounded run (AGAST #4959): try_wait() is Some(the exit code) once the
+# child has exited and None while it runs; kill() stops it, after which
+# wait() is 137 (128 + SIGKILL's 9) on both targets. ritz-lsp's ritz1
+# check polls the child's pipes and try_wait until a deadline, then kills.
+#
+#     match find_command("ritz1")                    # Option<String>
+#         Some(p) => ...                             # "/bin/ritz1"
+#         None => ...
 
 import ritzlib.sys
 import ritzlib.fd
@@ -49,6 +58,7 @@ import ritzlib.option
 import ritzlib.result
 pub import ritzlib.errno
 import ritzlib.os.env
+import ritzlib.fs { access }
 
 # Where the child's fds 0, 1 and 2 come from: each the caller's fd it gets.
 # Also Harland's spawn_io record (the kernel's fs/syscall.ritz SpawnStdio):
@@ -117,6 +127,75 @@ impl Child
             Ok(_) => self.waited = true
             Err(_) => pass
         r
+
+    # Collect the exit code if the child has exited: Ok(Some(code)), as
+    # wait() would give, Ok(None) while it still runs (nothing is collected),
+    # Err(Child) once it has been waited for. Never sleeps.
+    pub fn try_wait(self: @&Child) -> Result<Option<i32>, Errno>
+        if self.waited
+            return Err(Errno.Child)
+        let r: Result<Option<i32>, Errno> = child_try_wait(self.pid)
+        match r
+            Ok(o) => self.waited = o.is_some()
+            Err(_) => pass
+        r
+
+    # Stop the child (SIGKILL on Linux; Harland's kill): Ok(()) once it is
+    # told; wait() then collects 137. Err(Srch) if it is already collected
+    # (on Linux, once its pid could be another process's: nothing is sent).
+    pub fn kill(self: @Child) -> Result<(), Errno>
+        if self.waited
+            return Err(Errno.Srch)
+        child_kill(self.pid)
+
+# ============================================================================
+# find_command / find_command_in -> Option<String>
+# ============================================================================
+
+# The directories searched when $PATH is unset or empty. Harland's programs
+# are in /bin, and its processes get no PATH (AGAST #4959).
+const COMMAND_DEFAULT_PATH: StrView = "/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin"
+
+# Resolve `name` against `path`, a ':'-separated directory list in $PATH form.
+#
+# - A name containing '/' is a path, not a search: it comes back unchanged,
+#   whether or not it exists (exec reports that).
+# - Otherwise the first `dir/name` that ritzlib.fs access(X_OK) accepts
+#   wins. An empty component means the current directory, as in POSIX
+#   $PATH; a dir with a trailing '/' gets no second one.
+# - An empty name or an empty `path` finds nothing.
+pub fn find_command_in(name: StrView, path: StrView) -> Option<String>
+    if name.len == 0
+        return None
+    if name.find_byte('/') < name.len
+        return Some(String.from(name))
+    if path.len == 0
+        return None
+    var rest: StrView = path
+    loop
+        let end: i64 = rest.find_byte(':')
+        let dir: StrView = rest.take(end)
+        var cand: String = String.from(dir)
+        if dir.len == 0
+            cand.push('.')
+        if not cand.as_view().ends_with("/")
+            cand.push('/')
+        cand.push_str(name)
+        match access(cand.as_view(), X_OK)
+            Ok(_) => return Some(cand)
+            Err(_) => pass
+        if end >= rest.len
+            return None
+        rest = rest.skip(end + 1)
+
+# Resolve `name` the way a shell would: against $PATH, or against the
+# default list (/usr/local/bin, /usr/bin, /bin, and the sbin dirs) when $PATH
+# is unset or empty. See find_command_in for the rules.
+pub fn find_command(name: StrView) -> Option<String>
+    var path: StrView = env_get_or("PATH", "")
+    if path.len == 0
+        path = COMMAND_DEFAULT_PATH
+    find_command_in(name, path)
 
 # ============================================================================
 # argv and envp as C string vectors (the exec boundary)
@@ -193,6 +272,28 @@ fn child_wait(pid: i32) -> Result<i32, Errno>
         return Ok((status >> 8) & 255)
     Ok(128 + (status & 127))
 
+# wait4(2) for `pid` with WNOHANG: Some(as child_wait) once it has exited,
+# None while it runs.
+[[target_os = "linux"]]
+fn child_try_wait(pid: i32) -> Result<Option<i32>, Errno>
+    var status: i32 = 0
+    let rc: i32 = sys_wait4(pid, @status, WNOHANG, null)
+    if rc < 0
+        return Err(errno_from_raw(rc))
+    if rc == 0
+        return Ok(None)
+    if (status & 127) == 0
+        return Ok(Some((status >> 8) & 255))
+    Ok(Some(128 + (status & 127)))
+
+# kill(2) with SIGKILL.
+[[target_os = "linux"]]
+fn child_kill(pid: i32) -> Result<(), Errno>
+    let rc: i32 = sys_kill(pid, SIGKILL)
+    if rc < 0
+        return Err(errno_from_raw(rc))
+    Ok(())
+
 # ============================================================================
 # Harland: spawn_io (90)
 # ============================================================================
@@ -217,3 +318,23 @@ fn child_wait(pid: i32) -> Result<i32, Errno>
     if rc < 0
         return Err(errno_from_raw(rc as i32))
     Ok(rc as i32)
+
+# Harland's wait_nohang(pid) (91): Some(the exit code) once it has exited,
+# None (Err(Again) from the kernel) while it runs (AGAST #4959).
+[[target_os = "harland"]]
+fn child_try_wait(pid: i32) -> Result<Option<i32>, Errno>
+    let rc: i64 = syscall1(SYS_WAIT_NOHANG, pid as i64)
+    if rc >= 0
+        return Ok(Some(rc as i32))
+    match errno_from_raw(rc as i32)
+        Again => Ok(None)
+        e => Err(e)
+
+# Harland's kill(pid) (92): the child exits with 137 at its next return to
+# user (AGAST #4959).
+[[target_os = "harland"]]
+fn child_kill(pid: i32) -> Result<(), Errno>
+    let rc: i64 = syscall1(SYS_KILL, pid as i64)
+    if rc < 0
+        return Err(errno_from_raw(rc as i32))
+    Ok(())

@@ -42,7 +42,7 @@ import syscall.runtime.memory { USER_STACK_TOP, alloc_user_stack }
 import syscall.runtime.net { NETD_RESTARTS, net_service_exited, net_service_death, net_restart_backoff_ms }
 import net.ring1 { Respawn, net_netd_respawn }
 import syscall.runtime.argv { ArgvStatus, ArgvCapture, ArgsLayout, argv_capture, args_layout }
-import proc.table { Proc, BLOCK_CHILD, PROC_CHILD_EXITED, PROC_CHILD_LIVE, proc_table_reset, proc_enter_init, proc_current, proc_current_pid, proc_current_slot, proc_at, proc_is_init, proc_new_child, proc_start, proc_abort_child, proc_block, proc_exit_current, proc_child_status, proc_wait, proc_mark_exit, proc_runnable_on, proc_set_home, proc_slot_of, proc_state, PROC_NEW, PROC_BSP_CPU, MarkError }
+import proc.table { Proc, BLOCK_CHILD, PROC_CHILD_EXITED, PROC_CHILD_LIVE, proc_table_reset, proc_enter_init, proc_current, proc_current_pid, proc_current_slot, proc_at, proc_is_init, proc_new_child, proc_start, proc_abort_child, proc_block, proc_exit_current, proc_child_status, proc_wait, proc_mark_exit, proc_runnable_on, proc_set_home, proc_slot_of, proc_state, PROC_NEW, PROC_BSP_CPU, MarkError, proc_reap_pending }
 import ritzlib.result { Result }
 import proc.sched { sched_start, sched_yield, sched_block, sched_exit, sched_prepare_user, sched_report, sched_forward }
 import cap.table { CapTable, cap_process_has, cap_table_alloc, cap_table_free_pid, cap_inherit_ambient, cap_retire_held_shm }
@@ -399,11 +399,12 @@ fn spawn_map_image(image: Span<u8>) -> bool
 
 # Sleep until the running process's child `pid` exits (or at once if it
 # has): PROC_CHILD_EXITED with its code in *code, or Errno.Child if pid is
-# no child of the caller. Doesn't reap it.
+# no child of the caller. Doesn't reap it. A caller marked to exit (a kill,
+# #4959) stops waiting with PROC_CHILD_LIVE: its return to user exits.
 fn wait_for_child(pid: u64, code: *i64) -> i32
     disable_interrupts()
     var st: i32 = proc_child_status(pid, code)
-    while st == PROC_CHILD_LIVE
+    while st == PROC_CHILD_LIVE and not proc_reap_pending(proc_current())
         proc_block(BLOCK_CHILD, pid)
         sched_block()
         st = proc_child_status(pid, code)
@@ -770,6 +771,47 @@ pub fn sys_spawn_io_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
 # wait(pid)
 pub fn sys_wait_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     return sys_wait_impl(rdi as i32)
+
+# wait_nohang(pid) (#4959): reap the caller's child `pid` if it has exited:
+# its exit code. Errno.Again while it runs, Errno.Child if pid is no
+# unreaped child of the caller. Never sleeps: ritzlib.command's
+# Child.try_wait, which a deadline loop (ritz-lsp's ritz1 check) polls.
+pub fn sys_wait_nohang_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    let pid: i32 = rdi as i32
+    if pid <= 0
+        return Errno.Child as i64
+    var code: i64 = 0
+    disable_interrupts()
+    let st: i32 = proc_child_status(pid as u64, @code)
+    enable_interrupts()
+    if st == PROC_CHILD_LIVE
+        return Errno.Again as i64
+    if st != PROC_CHILD_EXITED
+        return Errno.Child as i64
+    return proc_wait(pid as u64)
+
+# kill(pid) (#4959): the caller's child `pid` exits at its next return to
+# user, with PROC_REAP_STATUS (137, 128 + SIGKILL's 9), as a driver the
+# kernel reaps does: woken if it sleeps, stopped if it runs. Harland has no
+# signals, so there is no signal number: this is SIGKILL. 0 (also for a
+# child that has exited and is not reaped yet), or Errno.Srch if pid is no
+# child of the caller. wait(pid) then collects the 137.
+pub fn sys_kill_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    let pid: i32 = rdi as i32
+    if pid <= 0
+        return Errno.Srch as i64
+    var code: i64 = 0
+    disable_interrupts()
+    let st: i32 = proc_child_status(pid as u64, @code)
+    var rc: i64 = 0
+    if st == PROC_CHILD_LIVE
+        match proc_mark_exit(pid as u64)
+            Ok(_) => pass
+            Err(_) => rc = Errno.Srch as i64
+    else if st != PROC_CHILD_EXITED
+        rc = Errno.Srch as i64
+    enable_interrupts()
+    rc
 
 # getpid(): the running process's pid (1 = init, children from 2 up)
 pub fn sys_getpid_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64

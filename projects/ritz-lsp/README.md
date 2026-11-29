@@ -143,6 +143,16 @@ still running after 5 seconds (`COMPILE_DEADLINE_SECS`) is killed and the
 document gets one warning that the check timed out. Every open/change still
 compiles in turn; only the latest of a burst would be enough (#3902). Positions are LSP's UTF-16 code units: ritz1's byte columns, and the byte offsets hover and definition work in, are converted both ways (#3885). ritz-lsp offers no other `positionEncoding`.
 
+### On Harland
+
+ritz-lsp and ritz1 run on Harland too (AGAST #4959): indium's
+`initramfs.pkgs` packs `build/debug/ritz-lsp.harland.elf` as `/bin/ritz-lsp`
+and ritz1's Harland ELF as `/bin/ritz1`, which ritz-lsp finds on its own
+(no `$RITZ1`, `$PATH` or `/proc` there: `/bin` is in `find_command`'s
+default list). Its scratch copies go under the kernel's RAM-only `/tmp`.
+`projects/harland/tools/test_ritz1_boot.sh` boots it: initialize and
+didOpen over a pipe, and ritz1's error published at its position.
+
 ## Hover and go-to-definition
 
 Both read the open buffer, not a compile, so they answer while it does not
