@@ -15,7 +15,7 @@ SURVEY = Path(__file__).resolve().parent / "survey.py"
 
 GOOD = "define i32 @f() {\nentry:\n  ret i32 0\n}\n"
 LAYOUT = 'target datalayout = "e-m:e-i64:64"\n' + GOOD
-UEFI = 'target triple = "x86_64-unknown-uefi"\n' + GOOD
+FOREIGN = 'target triple = "aarch64-unknown-linux-gnu"\n' + GOOD
 MALFORMED = "define i32 @f( {\n"
 
 
@@ -46,11 +46,11 @@ def test_each_file_gets_its_verdict_and_the_counts(rllvm_bin, tmp_path):
 
 
 def test_constructs_are_tallied_most_files_first(rllvm_bin, tmp_path):
-    root = tree(tmp_path, {"a.ll": LAYOUT, "b.ll": LAYOUT, "c.ll": UEFI})
+    root = tree(tmp_path, {"a.ll": LAYOUT, "b.ll": LAYOUT, "c.ll": FOREIGN})
     p = survey(rllvm_bin, root)
     tally = p.stdout.split("rejected constructs:\n")[1].splitlines()[:2]
     assert tally == ["     2  target datalayout 'e-m:e-i64:64'",
-                     "     1  target triple 'x86_64-unknown-uefi'"]
+                     "     1  target triple 'aarch64-unknown-linux-gnu'"]
 
 
 def test_a_failed_file_fails_the_survey(rllvm_bin, tmp_path):
@@ -64,8 +64,8 @@ def test_a_failed_file_fails_the_survey(rllvm_bin, tmp_path):
 
 def test_the_profile_picks_rllvms_flags(rllvm_bin, tmp_path):
     # kernel's argv carries --target=x86_64-none-elf, which overrides the
-    # module's UEFI triple exactly as it does for clang.
-    root = tree(tmp_path, {"u.ll": UEFI})
+    # module's foreign triple exactly as it does for clang.
+    root = tree(tmp_path, {"u.ll": FOREIGN})
     assert "rejected  u.ll:1  target triple" in survey(rllvm_bin, root).stdout
     p = survey(rllvm_bin, root, "--profile", "kernel")
     assert p.returncode == 0, p

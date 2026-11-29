@@ -30,6 +30,9 @@ import rllvm.lower_fv
 import rllvm.parse { Fail, FailKind }
 import rllvm.slots { Fold, Live, Shared, by_start, free_slot, live_ranges }
 
+# xmm6-15: callee-saved under Win64, clobbered by a SysV callee.
+const WIN64_SAVED_XMMS: i64 = 10
+
 # An integer literal as LLVM prints it (signed decimal, true, false).
 # The low 64 bits of hex `digits`. `s0x` and `u0x` differ only above the
 # digits' width, and every type rllvm lowers truncates to at most 64 bits.
@@ -222,11 +225,19 @@ pub struct FnLower
     first_label: i64    # block i's label is first_label + i
     ssp_fail: i64       # the label of the __stack_chk_fail call
     block: i64          # the block being lowered
+    win64: bool         # this function's own ABI is Win64
+    coff: bool          # a COFF module: every call is Win64
+    xmm_saved: i64      # xmm6-15's slots in a Win64 function that calls SysV; 0: none
 
-pub fn fn_lower(m: @Module, f: Function) -> FnLower
+# `coff`: the module is a UEFI object, whose default calling convention is
+# Win64. Elsewhere `win64cc` selects it per function and per call.
+pub fn fn_lower(m: @Module, f: Function, coff: bool) -> FnLower
     FnLower {
         m: m,
         f: f,
+        win64: coff or (f.attrs & FA_WIN64CC) != 0,
+        coff: coff,
+        xmm_saved: 0,
         slots: hashmap_new<StrView, i64>(),
         slot_list: vec_new<ValueSlot>(),
         folded: hashmap_new<StrView, Fold>(),
@@ -368,6 +379,14 @@ impl FnLower
 
     # A slot for every parameter and named result.
     fn lay_out(self: @&FnLower) -> Result<(), Fail>
+        if self.win64
+            self.check_win64_signature()?
+            # Win64 callees preserve %rsi and %rdi, which SysV and this
+            # lowering use as scratch (argument moves, rep stosb).
+            self.saved.push(RSI)
+            self.saved_at.push(self.reserve(8, 8))
+            self.saved.push(RDI)
+            self.saved_at.push(self.reserve(8, 8))
         if self.has(FA_SSPSTRONG)
             self.guard = self.reserve(8, 8)
         if plan_ret(self.m, self.f.ret_ty).demoted
@@ -398,6 +417,10 @@ impl FnLower
                     let callee: IrValue = self.value(self.operand(@inst, 0))
                     if callee.kind == ValueKind.Asm
                         self.note_asm_registers(callee)
+                    else if self.win64 and not is_intrinsic(@callee) and not self.call_is_win64(@inst) and self.xmm_saved == 0
+                        # A SysV callee may clobber xmm6-15, which a Win64
+                        # caller of this function expects preserved.
+                        self.xmm_saved = self.reserve(WIN64_SAVED_XMMS * 16, 16)
                 if inst.op == Opcode.Alloca and inst.count > 0
                     self.check_dynamic_alloca(@inst)?
                     if self.sp_floor == 0
@@ -799,6 +822,9 @@ impl FnLower
             g.op2("sub", OpSize.Quad, n, r64(RSP))?
         for i in 0..self.saved.len
             g.store(self.saved.get(i), RBP, 0 - self.saved_at.get(i), 8)?
+        if self.xmm_saved != 0
+            for k in 0..WIN64_SAVED_XMMS
+                g.vstore(6 + k, RBP, k * 16 - self.xmm_saved)?
         if self.sp_floor != 0
             g.store(RSP, RBP, 0 - self.sp_floor, 8)?
         if self.guard != 0
@@ -807,14 +833,10 @@ impl FnLower
             g.store(R11, RBP, 0 - self.guard, 8)?
         var first: i64 = 0
         if self.sret != 0
-            g.store(RDI, RBP, 0 - self.sret, 8)?
+            g.store(self.hidden_return_reg(self.win64), RBP, 0 - self.sret, 8)?
             first = 1
-        var specs = vec_new<ArgSpec>()
-        for i in 0..self.f.nparams
-            let p: Param = self.m.params.get(self.f.first_param + i)
-            let bt: i64 = if p.attr == ParamAttr.Byval then p.attr_ty else -1
-            specs.push(ArgSpec { ty: p.ty, byval_ty: bt, align: p.attr_align })
-        let plan: ArgPlan = plan_args(self.m, @specs, first)
+        let specs: Vec<ArgSpec> = self.param_specs()
+        let plan: ArgPlan = if self.win64 then plan_args_win64(self.m, @specs, first) else plan_args(self.m, @specs, first)
         for i in 0..plan.parts.len
             let pt: Part = plan.parts.get(i)
             let p: Param = self.m.params.get(self.f.first_param + pt.arg)
@@ -848,6 +870,9 @@ impl FnLower
     fn epilogue(self: @FnLower, g: @&Gen) -> Result<(), Fail>
         for i in 0..self.saved.len
             g.load(self.saved.get(i), RBP, 0 - self.saved_at.get(i), 8)?
+        if self.xmm_saved != 0
+            for k in 0..WIN64_SAVED_XMMS
+                g.vload(6 + k, RBP, k * 16 - self.xmm_saved)?
         g.op2("mov", OpSize.Quad, r64(RBP), r64(RSP))?
         g.op1("pop", OpSize.Quad, r64(RBP))?
         g.op0("ret", OpSize.Unsized)
@@ -1578,6 +1603,11 @@ impl FnLower
 
     # --------------------------------------------------------------- calls
 
+    # The call names a variadic function type: `call i32 (ptr, ...) @f(...)`.
+    fn call_type_is_variadic(self: @FnLower, inst: @Inst) -> bool
+        let t: Type = self.m.types.get(inst.ty)
+        t.kind == TypeKind.Func and t.packed
+
     fn is_variadic_callee(self: @FnLower, inst: @Inst, callee: IrValue) -> bool
         let t: Type = self.m.types.get(inst.ty)
         if t.kind == TypeKind.Func and t.packed
@@ -1607,6 +1637,28 @@ impl FnLower
                     return Ok(())
         Err(Fail { kind: FailKind.Unsupported, line: inst.line, what: string_from("256-bit vector in a call to a function that is not internal") })
 
+    # A call is Win64 in a COFF module, or when it says `win64cc`.
+    fn call_is_win64(self: @FnLower, inst: @Inst) -> bool
+        self.coff or inst.win64
+
+    # The register a demoted return's hidden pointer arrives in.
+    fn hidden_return_reg(self: @FnLower, win64: bool) -> i64
+        if win64 then RCX else RDI
+
+    fn param_specs(self: @FnLower) -> Vec<ArgSpec>
+        var specs = vec_new<ArgSpec>()
+        for i in 0..self.f.nparams
+            let p: Param = self.m.params.get(self.f.first_param + i)
+            let bt: i64 = if p.attr == ParamAttr.Byval then p.attr_ty else -1
+            specs.push(ArgSpec { ty: p.ty, byval_ty: bt, align: p.attr_align })
+        specs
+
+    fn check_win64_signature(self: @FnLower) -> Result<(), Fail>
+        let specs: Vec<ArgSpec> = self.param_specs()
+        match win64_unsupported(self.m, @specs, self.f.ret_ty)
+            Some(what) => Err(Fail { kind: FailKind.Unsupported, line: self.f.line, what: string_from(what) })
+            None => Ok(())
+
     fn lower_call(self: @FnLower, g: @&Gen, inst: @Inst) -> Result<(), Fail>
         let cvid: i64 = self.operand(inst, 0)
         let callee: IrValue = self.value(cvid)
@@ -1623,7 +1675,16 @@ impl FnLower
             let bt: i64 = if a.attr == ParamAttr.Byval then a.attr_ty else -1
             specs.push(ArgSpec { ty: a.ty, byval_ty: bt, align: a.attr_align })
         let first: i64 = if rp.demoted then 1 else 0
-        let plan: ArgPlan = plan_args(self.m, @specs, first)
+        let win64: bool = self.call_is_win64(inst)
+        # Win64 lowers a call as variadic only when its own type says so, as
+        # LLVM does: ritz1's `declare T @f(...)` called as `call T @f(args)`
+        # is an ordinary call.
+        let variadic: bool = if win64 then self.call_type_is_variadic(inst) else self.is_variadic_callee(inst, callee)
+        if win64
+            match win64_unsupported(self.m, @specs, ret_ty)
+                Some(what) => return Err(Fail { kind: FailKind.Unsupported, line: inst.line, what: string_from(what) })
+                None => pass
+        let plan: ArgPlan = if win64 then plan_args_win64(self.m, @specs, first) else plan_args(self.m, @specs, first)
         # Each argument's bytes, for the elements that move through memory.
         var homes = vec_new<i64>()
         var used: i64 = 0
@@ -1664,7 +1725,7 @@ impl FnLower
                 g.copy(RSP, pt.num, RBP, homes.get(pt.arg) + pt.offset, pt.size)?
         if rp.demoted
             let d: Operand = g.mem(RBP, dest)
-            g.op2("lea", OpSize.Quad, d, r64(RDI))?
+            g.op2("lea", OpSize.Quad, d, r64(self.hidden_return_reg(win64)))?
         for i in 0..plan.parts.len
             let pt: Part = plan.parts.get(i)
             let vid: i64 = self.operand(inst, pt.arg + 1)
@@ -1672,7 +1733,11 @@ impl FnLower
                 self.load_leaf(g, pt.num, vid, specs.get(pt.arg).ty, Leaf { ty: pt.ty, offset: pt.offset })?
             else if pt.at == Where.Xmm
                 load_xmm(g, @pt, RBP, homes.get(pt.arg) + pt.offset)?
-        if self.is_variadic_callee(inst, callee)
+                if win64 and variadic
+                    # A variadic Win64 callee reads a float from the GPR of
+                    # its position too.
+                    g.load(WIN64_ARG_REGS[pt.num], RBP, homes.get(pt.arg) + pt.offset, pt.size)?
+        if not win64 and variadic
             if plan.xmm == 0
                 g.op2("xor", OpSize.Long, r32(RAX), r32(RAX))?
             else

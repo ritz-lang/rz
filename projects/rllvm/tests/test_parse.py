@@ -133,8 +133,6 @@ REJECT = {
     "function type field": (HEAD + "%T = type {i8 (i64), i64} ; <-\n", "function type 'i8 (i64)'"),
     "function type param": (HEAD + "declare void @f(i32 (i8*, i64)) ; <-\n", "function type 'i32 (i8*, i64)'"),
     "opaque": (HEAD + "%T = type opaque ; <-\n", "type 'opaque'"),
-    "win64cc define": (HEAD + "define win64cc void @f() { ; <-\nentry:\n  ret void\n}\n", "calling convention 'win64cc'"),
-    "win64cc call": (fn("  call win64cc void @g() ; <-"), "calling convention 'win64cc'"),
     "fastcc": (HEAD + "declare fastcc void @f() ; <-\n", "calling convention 'fastcc'"),
     "memcpy": (HEAD + "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1) ; <-\n", "intrinsic 'llvm.memcpy.p0.p0.i64'"),
     "memset i32": (HEAD + "declare void @llvm.memset.p0.i32(ptr, i8, i32, i1) ; <-\n", "intrinsic 'llvm.memset.p0.i32'"),

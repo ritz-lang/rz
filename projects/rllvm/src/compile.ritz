@@ -1,6 +1,7 @@
 # compile: a parsed module to one relocatable object (DESIGN.md "Object
-# contract"). Globals go to .rodata, .data or .bss; functions to .text, or a
-# COMDAT function to its own .text.<name> in the group named for it. Symbol
+# contract", "UEFI"). Globals go to .rodata (COFF: .rdata), .data or .bss;
+# functions to .text, or a COMDAT function to its own .text.<name> (COFF:
+# .text$<name>) in the group named for it. Symbol
 # bindings follow the linkage table; available_externally has no symbol and
 # no body.
 import ritzlib.gvec { Vec, vec_new }
@@ -10,7 +11,7 @@ import ritzlib.span { Span }
 import ritzlib.string { String, string_from }
 import ritzlib.strview { StrView }
 import razm.fixup { Fixup, FixupKind }
-import razm.object { Binding, SectionId, SectionKind, SymbolType }
+import razm.object { Binding, ObjectError, SectionId, SectionKind, SymbolType }
 import rllvm.ir
 import rllvm.layout
 import rllvm.gen
@@ -119,7 +120,7 @@ fn emit_global(g: @&Gen, m: @Module, gl: Global) -> Result<(), Fail>
     var kind: SectionKind = SectionKind.Progbits
     var write: bool = true
     if gl.is_const and not has_address(m, gl.init)
-        sec_name = ".rodata"
+        sec_name = if g.profile == Profile.Coff then ".rdata" else ".rodata"
         write = false
     else if is_zero(m, gl.init)
         sec_name = ".bss"
@@ -143,8 +144,10 @@ fn emit_global(g: @&Gen, m: @Module, gl: Global) -> Result<(), Fail>
 fn emit_function(g: @&Gen, m: @Module, f: Function) -> Result<(), Fail>
     g.line = f.line
     let name: StrView = symbol_of(f.name)
+    let coff: bool = g.profile == Profile.Coff
     if f.comdat
-        var sec_name = string_from(".text.")
+        # lld-link folds `.text$name` into `.text`, as clang names it.
+        var sec_name = string_from(if coff then ".text$" else ".text.")
         sec_name.push_str(name)
         g.sec = g.group_section(sec_name.as_view(), name)?
     else
@@ -157,7 +160,7 @@ fn emit_function(g: @&Gen, m: @Module, f: Function) -> Result<(), Fail>
         g.bytes(g.sec, fill.to(pad))?
     let start: i64 = g.here()
     g.define(name, g.sec, start)?
-    var fl: FnLower = fn_lower(m, f)
+    var fl: FnLower = fn_lower(m, f, g.profile == Profile.Coff)
     fl.lower(g)?
     g.obj.set_binding(name, binding_of(f.linkage))
     g.obj.set_type(name, SymbolType.Func)
@@ -167,7 +170,8 @@ fn emit_function(g: @&Gen, m: @Module, f: Function) -> Result<(), Fail>
 fn defines(f: @Function) -> bool
     not f.is_decl and f.linkage != Linkage.AvailableExternally
 
-# `m` lowered under `profile` and written to `out`.
+# `m` lowered under `profile` and written to `out`: COFF under Profile.Coff,
+# else ELF.
 pub fn compile_module(m: @Module, profile: Profile, out: StrView) -> Result<(), Fail>
     var g: Gen = gen_new(profile)
     for i in 0..m.funcs.len
@@ -184,9 +188,13 @@ pub fn compile_module(m: @Module, profile: Profile, out: StrView) -> Result<(), 
         let f: Function = m.funcs.get(i)
         if defines(@f)
             emit_function(@&g, m, f)?
-    match g.obj.write(out)
+    let written: Result<i64, ObjectError> = if profile == Profile.Coff then g.obj.write_coff(out) else g.obj.write(out)
+    match written
         Ok(_) => Ok(())
-        Err(_) =>
-            var s = string_from("cannot write ")
-            s.push_str(out)
-            Err(Fail { kind: FailKind.Malformed, line: 0, what: s })
+        Err(e) => match e
+            ObjectError.NoRelocation =>
+                Err(Fail { kind: FailKind.Unsupported, line: 0, what: string_from("a fixup COFF has no relocation for") })
+            _ =>
+                var s = string_from("cannot write ")
+                s.push_str(out)
+                Err(Fail { kind: FailKind.Malformed, line: 0, what: s })

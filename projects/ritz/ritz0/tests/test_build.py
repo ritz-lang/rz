@@ -218,8 +218,11 @@ class TestEntryFunctionContract:
         assert seen["entry"] == "efi_main"
 
     @pytest.mark.unit
-    def test_uefi_entry_symbol_is_part_of_the_provenance(self, tmp_path):
+    def test_uefi_entry_symbol_is_part_of_the_provenance(self, tmp_path, monkeypatch):
         """Changing the entry fn must relink, not reuse the cached PE."""
+        # UEFI .ll routes to rllvm (#4983), whose identity builds rllvm: a
+        # spawn in a unit test. The entry field is producer-independent.
+        monkeypatch.setenv("RITZ_OBJ_PRODUCER", "clang")
         bp = _build_module.build_pipeline
         src = tmp_path / "main.ritz"
         src.write_text("pub fn efi_main() -> u64\n    0\n")
