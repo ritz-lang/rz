@@ -14,8 +14,10 @@ import pytest
 from conftest import run
 
 BODY = "define i32 @f() {\nentry:\n  ret i32 0\n}\n"
+# x86_64-unknown-none-elf is x86_64-none-elf as clang spells it, which the
+# pipeline passes and ritz0/ritz1 declare for harland's kernel (AGAST #4978).
 ELF_TRIPLES = ["x86_64-unknown-linux-gnu", "x86_64-pc-linux-gnu",
-               "x86_64-none-elf", "x86_64-unknown-none"]
+               "x86_64-none-elf", "x86_64-unknown-none-elf", "x86_64-unknown-none"]
 FOREIGN_TRIPLES = ["x86_64-unknown-windows-gnu", "x86_64-unknown-uefi",
                    "x86_64-pc-windows-msvc", "aarch64-unknown-linux-gnu"]
 

@@ -5,8 +5,8 @@ projects/razm/DESIGN.md "Cutover": an unoptimized ELF `.ll` (the small-PIC
 and large profiles' modules, both `_start` shims) goes to rllvm, and a
 freestanding bin's `.s` goes to razm. Both write relocatable ELF64 that the
 same linkers take. A hosted module's `-O2` object stays on clang until rllvm
-optimizes (`is_optimized`), and a kernel-model one until its frames fit the
-kernel's stacks (`is_kernel`). Routing:
+optimizes (`is_optimized`), and a kernel-model one until its code is fast
+enough (`is_kernel`, AGAST #5055). Routing:
 
 * rllvm exit 0: its object is used.
 * rllvm exit 2: the input is outside rllvm's subset, which takes both
@@ -159,10 +159,13 @@ def is_optimized(flags) -> bool:
 
 def is_kernel(flags) -> bool:
     """True for a kernel-model compile (harland's kernel, -mcmodel=kernel).
-    It stays on clang until rllvm's frames shrink (AGAST #4808): v1 gives
-    every value its own slot, 10-20x clang -O0's frames (ap_entry 0x2b0
-    bytes against 0x20, fmt_i64_into 0x190 against 0x20), and harland's
-    4 KiB kernel stacks overflowed, first an AP's boot stack in klog_dec."""
+    It stays on clang until rllvm's code is fast enough (AGAST #5055). Its
+    frames fit harland's 4 KiB kernel stacks since #4982 (values share
+    slots by liveness: 1.2x clang -O0's in total), but keeping every value
+    in memory makes its code ~3.6x clang -O0's in hot loops
+    (sha256_transform_soft: 1562 instructions against 438), and on GitHub's
+    runners the ritz1-built kernel's TCG boot stalled hashing its
+    initramfs."""
     return "-mcmodel=kernel" in flags
 
 

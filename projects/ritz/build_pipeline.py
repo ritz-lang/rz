@@ -315,9 +315,9 @@ def compile_ll_to_obj(ll_path: Path, obj_path: Path, src: Path,
     same flags and bounds; on its exit 2 (outside its subset) one line names
     the file and construct and clang compiles it. rllvm's exit 1, a signal
     or a timeout fails the build with no fallback, as does clang failing.
-    UEFI, hosted -O2 (rllvm is v1 -O0), the kernel model (v1's frames
-    overflow 4 KiB kernel stacks) and RITZ_OBJ_PRODUCER=clang go straight
-    to clang.
+    UEFI, hosted -O2 (rllvm is v1 -O0), the kernel model (v1's code is
+    too slow for its boots, AGAST #5055) and RITZ_OBJ_PRODUCER=clang go
+    straight to clang.
 
     On failure, increments CLANG_OBJ_FAILURES, unlinks the partial object and
     returns a message naming the program, the file, the exit status (or

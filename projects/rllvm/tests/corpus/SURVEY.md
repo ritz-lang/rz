@@ -56,8 +56,10 @@ ritz1 builds of the same small-pic and large sets: 157 and 1, all accepted.
 Building `indium`, `rzsh`, `prism` and `harland/system` printed no
 `compiled by clang` line with either compiler (418 with ritz0 before), and
 none of the 158 small-pic and large objects carries the DWARF a clang object
-of ritz0's IR would: rllvm wrote each. The kernel set still goes to clang
-(`producers.is_kernel`); the survey only says rllvm would take it.
+of ritz0's IR would: rllvm wrote each. The kernel set, which rllvm
+accepts whole, still goes to clang: its frames fit harland's 4 KiB stacks
+since AGAST #4982, but its code is too slow for the kernel's boots until
+rllvm allocates registers (AGAST #5055).
 
 ## Outcomes
 
