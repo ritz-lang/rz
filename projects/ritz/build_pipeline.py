@@ -1054,12 +1054,14 @@ def binary_provenance(sources: list[Path], compiler: str, compiler_hash: str, pr
 def hosted_provenance(sources: list[Path], compiler: str, compiler_hash: str, profile: dict,
                       runtime: list[Path] = ()) -> dict:
     """binary_provenance for a hosted binary, plus the program that writes
-    its objects and its shim's (AGAST #4808), so switching producer or
-    rebuilding rllvm relinks rather than serving the old binary. Raises
-    OSError, or producers.ProducerError when rllvm can't be provided."""
+    its objects and its shim's (AGAST #4808) and the linker (AGAST #4812),
+    so switching either or rebuilding rllvm or rld relinks rather than
+    serving the old binary. Raises OSError, or producers.ProducerError when
+    rllvm or rld can't be provided."""
     record = binary_provenance(sources, compiler, compiler_hash, profile, runtime=runtime)
     record["producer"] = {"objects": producers.obj_identity(OBJ_CLANG_FLAGS),
                           "runtime": producers.obj_identity(RUNTIME_OBJ_FLAGS)}
+    record["linker"] = producers.link_identity()
     return record
 
 
@@ -1554,18 +1556,55 @@ def compile_modules(sources: list[Path], artifact_dir: Path, *, cache, store, us
     return link_files
 
 
+def rld_link(mode: list[str], out: Path, inputs: list[Path]) -> bool:
+    """`rld <mode> -o out <inputs>` (projects/rld): the objects, then the
+    packages' archives, which rld resolves as one group, so no
+    --start-group. A failure is reported and fails the link, with no
+    fallback; RITZ_LINK_PRODUCER=ld is the switch back. False once
+    reported."""
+    try:
+        rld = producers.tool("rld")
+    except producers.ProducerError as e:
+        print(f"  ✗ no linker: {e}", file=sys.stderr)
+        return False
+    link_cmd = [str(rld), *mode, "-o", str(out), *[str(i) for i in inputs]]
+    if os.environ.get("RITZ_DEBUG"):
+        print(f"  [DEBUG] Full command: {' '.join(link_cmd)}")
+    result = bounded_run.step(link_cmd, capture_output=True, text=True)
+    if result.returncode != 0:
+        print(f"  ✗ rld linking failed: {result.stderr}", file=sys.stderr)
+        return False
+    return True
+
+
+def link_producer() -> Optional[str]:
+    """producers.link_producer(), or None once its error is reported."""
+    try:
+        return producers.link_producer()
+    except producers.ProducerError as e:
+        print(f"  ✗ no linker: {e}", file=sys.stderr)
+        return None
+
+
 def link_hosted(bin_path: Path, runtime_obj: Path, link_files: list[Path],
                 profile: dict, archives: list[Path] = ()) -> bool:
     """Link a hosted binary: the runtime `_start` object, then the module
     objects, then the packages' `archives` in one group (package_link: no
     order between them, and a member is pulled only for a symbol nothing
-    before it defines), with clang (gcc if absent) and the profile's
+    before it defines), with `rld --hosted` (AGAST #4812). Under
+    RITZ_LINK_PRODUCER=ld, with clang (gcc if absent) and the profile's
     options. False once a failure has been reported."""
-    # Use -g to preserve DWARF debug info, -nostdlib for bare-metal
     print(f"  ⚡ Linking {len(link_files)} object files...")
     if os.environ.get("RITZ_DEBUG"):
         for lf in link_files:
             print(f"    - {lf}")
+    producer = link_producer()
+    if producer is None:
+        return False
+    if producer == "rld":
+        # -march, -O, -g and -flto do not change the file a link of plain
+        # ELF objects writes (razm/DESIGN.md "Outputs"): rld takes none.
+        return rld_link(["--hosted"], bin_path, [runtime_obj, *link_files, *archives])
     # Try clang first, fall back to gcc
     if shutil.which("clang"):
         linker_name = "clang"
@@ -2176,18 +2215,23 @@ def link_uefi(name: str, bin_path: Path, object_files: list[Path],
 
 def link_freestanding_elf(bin_config: BinaryConfig, bin_path: Path,
                           object_files: list[Path], archives: list[Path] = ()) -> bool:
-    """Link a freestanding ELF with ld.lld (GNU ld if absent), the packages'
-    `archives` in a group after the objects (link_hosted). False once
-    reported."""
-    link_cmd = [find_llvm_tool("lld")]
+    """Link a freestanding ELF with rld (AGAST #4812), or under
+    RITZ_LINK_PRODUCER=ld with ld.lld (GNU ld if absent), the packages'
+    `archives` after the objects (link_hosted). False once reported."""
+    mode = []
     # For PIE executables, add -pie flag and --no-dynamic-linker
     # (freestanding PIE doesn't need a dynamic linker)
     if bin_config.pic:
-        link_cmd.extend(["--pie", "--no-dynamic-linker"])
+        mode.extend(["--pie", "--no-dynamic-linker"])
     linker_script = bin_config.linker_script
     if linker_script and linker_script.exists():
-        link_cmd.extend(["-T", str(linker_script)])
-    link_cmd.extend(["-o", str(bin_path)])
+        mode.extend(["-T", str(linker_script)])
+    producer = link_producer()
+    if producer is None:
+        return False
+    if producer == "rld":
+        return rld_link(mode, bin_path, [*object_files, *archives])
+    link_cmd = [find_llvm_tool("lld"), *mode, "-o", str(bin_path)]
     link_cmd.extend([str(obj) for obj in object_files])
     link_cmd.extend(archive_group(archives))
 
@@ -2211,7 +2255,9 @@ def freestanding_provenance(bin_config: BinaryConfig, sources: list[Path], compi
     freestanding binary's bytes and not a hosted one's: its target's object
     flags and link choices, each .s file with what it .incbin's (a missing
     one is skipped by the build, so its absence is recorded too), the linker
-    script and the runtime shim. Raises OSError if a source is unreadable.
+    script, the runtime shim and, for an ELF bin, the linker (AGAST #4812;
+    UEFI is lld-link's). Raises OSError if a source is unreadable, or
+    producers.ProducerError.
     """
     target = bin_config.target or "x86_64-none-elf"
     is_uefi = "uefi" in target.lower()
@@ -2245,6 +2291,8 @@ def freestanding_provenance(bin_config: BinaryConfig, sources: list[Path], compi
         producer=producers.obj_identity(freestanding_target(bin_config).obj_flags),
         linker_script=_file_record(script) if script else None,
     )
+    if not is_uefi:
+        record["linker"] = producers.link_identity()
     return record
 
 
@@ -2289,7 +2337,7 @@ def compile_freestanding_binary(
     - Links the Ritz runtime only if the bin asks for it (link_runtime)
     - Compiles objects for the bin's own target triple and flags
     - Assembles .s files
-    - Links with ld.lld using a custom linker script, or lld-link for UEFI
+    - Links with rld using a custom linker script, or lld-link for UEFI
 
     Args:
         bin_config: BinaryConfig with freestanding options

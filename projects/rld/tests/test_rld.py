@@ -194,6 +194,87 @@ def test_cli_errors_exit_1(rld, argv, message):
     assert message in r.stderr
 
 
+def archive(tmp: Path, name: str, sources: list[str]) -> Path:
+    """`ar rcs` of `sources` (corpus `.s` files, assembled by `as`) into
+    tmp/name, as build_pipeline.write_archive writes a package's."""
+    objs = [assemble("as", CORPUS / s, tmp / s.replace(".s", ".o")) for s in sources]
+    out = tmp / name
+    r = run_tool(["ar", "rcs", out, *objs])
+    assert r.returncode == 0, r.stderr
+    return out
+
+
+@pytest.mark.parametrize("flags", [[], ["--hosted"]], ids=["exec", "hosted"])
+def test_archives_resolve_as_a_group_like_lld(rld, tmp_path, flags):
+    """A member is pulled for a symbol something wants, from any archive in
+    any order (liba's `base` is wanted only after libb's `half`), and a
+    member nothing wants is never read into the link."""
+    main = assemble("as", CORPUS / "arc_main.s", tmp_path / "main.o")
+    liba = archive(tmp_path, "liba.a", ["arc_answer.s", "arc_unused.s", "arc_base.s"])
+    libb = archive(tmp_path, "libb.a", ["arc_half.s"])
+    want = tmp_path / "lld.out"
+    r = run_tool(["ld.lld", "-o", want, main, liba, libb])
+    assert r.returncode == 0, r.stderr
+    got = tmp_path / "rld.out"
+    r = link_rld(rld, [main, liba, libb], got, flags)
+    assert r.returncode == 0, f"rld: exit {r.returncode}: {r.stderr}"
+    assert run(got) == run(want)
+    assert run(got).status == 42
+    symbols = read_executable(got).symbols
+    assert {"answer", "half", "base"} <= set(symbols)
+    assert "unused" not in symbols
+
+
+def test_an_archive_alone_pulls_nothing(rld, tmp_path):
+    liba = archive(tmp_path, "liba.a", ["arc_answer.s"])
+    r = link_rld(rld, [liba], tmp_path / "out")
+    assert r.returncode == 1, r
+    assert "entry symbol _start is not defined" in r.stderr
+
+
+def test_a_member_wanted_and_defined_twice_is_a_duplicate(rld, tmp_path):
+    """A pulled member's definitions resolve as an object's do."""
+    main = assemble("as", CORPUS / "arc_main.s", tmp_path / "main.o")
+    lib = archive(tmp_path, "lib.a", ["arc_answer.s", "arc_half.s", "arc_base.s"])
+    dup = archive(tmp_path, "dup.a", ["arc_unused.s"])
+    # `nowhere` is wanted by nothing: the second archive is never pulled.
+    r = link_rld(rld, [main, lib, dup], tmp_path / "out")
+    assert r.returncode == 0, r.stderr
+    # Ask for `unused` and dup.a's member comes in, with its `_start`.
+    want_unused = tmp_path / "want_unused.s"
+    want_unused.write_text("    .text\n    .global f\nf:\n    call unused\n")
+    extra = assemble("as", want_unused, tmp_path / "want_unused.o")
+    r = link_rld(rld, [main, extra, lib, dup], tmp_path / "out2")
+    assert r.returncode == 1, r
+    assert "duplicate symbol: _start" in r.stderr
+
+
+@pytest.mark.parametrize("content, message", [
+    (b"!<arch>\nshort", "truncated archive member header"),
+    (b"!<thin>\n", "thin archives are not supported"),
+], ids=["truncated", "thin"])
+def test_malformed_archives_exit_1(rld, tmp_path, content, message):
+    main = assemble("as", CORPUS / "arc_main.s", tmp_path / "main.o")
+    bad = tmp_path / "bad.a"
+    bad.write_bytes(content)
+    r = link_rld(rld, [main, bad], tmp_path / "out")
+    assert r.returncode == 1, r
+    assert f"{bad}: {message}" in r.stderr
+
+
+def test_a_member_that_is_not_elf_is_named_by_its_long_name(rld, tmp_path):
+    """Member names past 15 bytes live in the `//` table: the error names
+    the archive and the member as `lib.a(member)`."""
+    main = assemble("as", CORPUS / "arc_main.s", tmp_path / "main.o")
+    note = tmp_path / "a_member_name_longer_than_sixteen.txt"
+    note.write_text("not an object\n")
+    lib = tmp_path / "lib.a"
+    assert run_tool(["ar", "rcs", lib, note]).returncode == 0
+    r = link_rld(rld, [main, lib], tmp_path / "out")
+    assert r.returncode == 1, r
+    assert f"{lib}(a_member_name_longer_than_sixteen.txt): not an ELF file" in r.stderr
+
+
 @pytest.mark.parametrize("flag", ["--help", "-h"])
 def test_help_exits_0(rld, flag):
     r = run_tool([rld, flag])

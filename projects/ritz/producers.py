@@ -1,4 +1,5 @@
-"""Which program writes each object a build links (AGAST #4808).
+"""Which program writes each object a build links (AGAST #4808), and which
+links them (AGAST #4812).
 
 projects/razm/DESIGN.md "Cutover": an unoptimized ELF `.ll` (the small-PIC
 and large profiles' modules, both `_start` shims) goes to rllvm, and a
@@ -22,18 +23,26 @@ The back-out switches are RITZ_OBJ_PRODUCER=clang (every `.ll` to clang)
 and RITZ_ASM_PRODUCER=as (every `.s` to `as --64`). razm has no per-file
 fallback: it assembles every tracked `.s` or the switch is thrown.
 
-Where the programs come from: RITZ_RLLVM / RITZ_RAZM name a prebuilt binary
-to use as is. Otherwise each is built on demand from projects/rllvm and
-projects/razm, with both switches thrown so a producer is never built by
-itself, and copied with its manifest into `TOOLS_DIR`. The compiler is
+The linker (DESIGN.md Phases 5): rld links the hosted and the freestanding
+ELF binaries, and a failed rld link fails the build with no fallback.
+RITZ_LINK_PRODUCER=ld is its back-out switch: `clang -nostdlib` (gcc if
+absent) for hosted, ld.lld (GNU ld if absent) for freestanding. UEFI is
+always lld-link: rld writes no PE/COFF.
+
+Where the programs come from: RITZ_RLLVM / RITZ_RAZM / RITZ_RLD name a
+prebuilt binary to use as is. Otherwise each is built on demand from
+projects/rllvm, projects/razm and projects/rld, with every switch thrown so
+a tool is never built (or linked) by one of the tools, and copied with its
+manifest into `TOOLS_DIR`. The compiler is
 ritz0, or where ritz0 can't run (the builder image ships no llvmlite) the
 ritz1_selfhosted or ritz1 beside it (`tool_compiler`). The copy is current
 while every source its manifest lists still has the recorded sha256, under
 the same compiler, so an edit to razm, rllvm or a ritzlib module they import
 rebuilds them on the next build.
 
-The producer is in every cache key (`obj_identity`, `asm_identity`): an
-object or binary built by one producer is never served for another.
+The producer is in every cache key (`obj_identity`, `asm_identity`), and
+the linker in both binary provenances (`link_identity`): an object or binary
+built by one producer or linker is never served for another.
 
 Standard library and cache.py only: build_pipeline imports this.
 """
@@ -61,11 +70,15 @@ BUILD_PY = ROOT / "build.py"
 
 OBJ_PRODUCER_ENV = "RITZ_OBJ_PRODUCER"   # rllvm (the default) | clang
 ASM_PRODUCER_ENV = "RITZ_ASM_PRODUCER"   # razm (the default) | as
+LINK_PRODUCER_ENV = "RITZ_LINK_PRODUCER"  # rld (the default) | ld
 OBJ_PRODUCERS = ("rllvm", "clang")
 ASM_PRODUCERS = ("razm", "as")
+LINK_PRODUCERS = ("rld", "ld")
 
 # A prebuilt binary, used as is: nothing is built or checked.
-TOOL_ENV = {"rllvm": "RITZ_RLLVM", "razm": "RITZ_RAZM"}
+TOOL_ENV = {"rllvm": "RITZ_RLLVM", "razm": "RITZ_RAZM", "rld": "RITZ_RLD"}
+# What each tool is, for the line a build of it prints.
+TOOL_ROLE = {"rllvm": "the .ll producer", "razm": "the .s producer", "rld": "the linker"}
 
 # rllvm's exit status for input outside its subset (DESIGN "Routing
 # unsupported input"). Anything else non-zero is a failure.
@@ -112,6 +125,11 @@ def obj_producer() -> str:
 def asm_producer() -> str:
     """`razm` or `as`: RITZ_ASM_PRODUCER, razm when unset."""
     return _choice(ASM_PRODUCER_ENV, ASM_PRODUCERS)
+
+
+def link_producer() -> str:
+    """`rld` or `ld`: RITZ_LINK_PRODUCER, rld when unset."""
+    return _choice(LINK_PRODUCER_ENV, LINK_PRODUCERS)
 
 
 def is_coff(flags) -> bool:
@@ -211,6 +229,16 @@ def asm_identity() -> dict:
     return {"razm": _binary_sha(tool("razm"))}
 
 
+def link_identity() -> dict:
+    """The linker of a hosted or freestanding ELF binary, for its
+    provenance: the rld binary's sha256 (a hash, as for rllvm: rld changes
+    far more often than any version), or `ld` under RITZ_LINK_PRODUCER=ld.
+    Raises ProducerError."""
+    if link_producer() == "ld":
+        return {"ld": "system"}
+    return {"rld": _binary_sha(tool("rld"))}
+
+
 def stamp_text(identity: dict) -> str:
     """An identity as the one line a `<obj>.producer` stamp holds."""
     return json.dumps(identity, sort_keys=True)
@@ -269,7 +297,8 @@ def _manifest(binary: Path) -> Path:
 
 
 def tool(name: str) -> Path:
-    """The rllvm or razm binary to run: $RITZ_RLLVM / $RITZ_RAZM, else
+    """The rllvm, razm or rld binary to run: $RITZ_RLLVM / $RITZ_RAZM /
+    $RITZ_RLD, else
     TOOLS_DIR's copy, built first when it is missing or stale. Raises
     ProducerError when it can't be provided."""
     override = os.environ.get(TOOL_ENV[name], "").strip()
@@ -351,12 +380,14 @@ def _build(name: str, dest: Path) -> None:
             return
         compiler = tool_compiler()
         pkg = PROJECTS / name
-        print(f"  🔨 building {name} (the {'.ll' if name == 'rllvm' else '.s'} "
-              f"producer) from {pkg}", file=sys.stderr)
+        print(f"  🔨 building {name} ({TOOL_ROLE[name]}) from {pkg}", file=sys.stderr)
         env = dict(os.environ)
-        # Never built by itself: its own objects come from clang and as.
+        # Never built by a tool: its objects come from clang and as, and the
+        # system linker links it (rld can't link itself, and a build of one
+        # tool must not wait on another's lock).
         env[OBJ_PRODUCER_ENV] = "clang"
         env[ASM_PRODUCER_ENV] = "as"
+        env[LINK_PRODUCER_ENV] = "ld"
         env.setdefault("RITZ_PATH", f"{ROOT}{os.pathsep}{PROJECTS}")
         cmd = [sys.executable, str(BUILD_PY), "build", str(pkg), "--compiler", compiler]
         try:

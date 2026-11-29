@@ -1,10 +1,12 @@
 /* User program linker script for Harland */
 /* Links at 4GB virtual address, above kernel's identity-mapped region */
-/* Entry point is _start (provided by runtime) which calls main() and sys_exit() */
+/* Its bins (minimal_syscall, portable_getpid) link no runtime: the entry is */
+/* main, which makes its own exit syscall. ENTRY(_start) named a symbol no */
+/* input defines, and ld.lld wrote these images with entry 0 (AGAST #4812). */
 
 OUTPUT_FORMAT("elf64-x86-64")
 OUTPUT_ARCH(i386:x86-64)
-ENTRY(_start)
+ENTRY(main)
 
 SECTIONS
 {

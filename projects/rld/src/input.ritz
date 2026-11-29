@@ -1,6 +1,8 @@
 # The link's inputs: relocatable ELF64 x86-64 objects read into one table of
 # sections, one of symbols and one of relocations, and the global symbols
-# resolved across them (../razm/DESIGN.md "rld", "Inputs").
+# resolved across them (../razm/DESIGN.md "rld", "Inputs"). An `ar` archive's
+# members join the link only when one defines a symbol something wants, as
+# ld.lld's lazy members do: the archives resolve as one group, in any order.
 import ritzlib.fs { read_file }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.hashmap { HashMap, hashmap_new }
@@ -12,6 +14,14 @@ import ritzlib.strview { StrView }
 import razm.elf
 
 const ELF_MAGIC: StrView = "\x7fELF"
+const ARCHIVE_MAGIC: StrView = "!<arch>\n"
+const THIN_MAGIC: StrView = "!<thin>\n"
+# An archive member's header: name[16] date[12] uid[6] gid[6] mode[8]
+# size[10], then the two bytes AR_FMAG.
+const AR_HEADER_SIZE: i64 = 60
+const AR_SIZE_AT: i64 = 48
+const AR_FMAG_AT: i64 = 58
+const AR_FMAG: StrView = "`\n"
 const ELFCLASS64: i64 = 2
 const ELFDATA2LSB: i64 = 1
 
@@ -68,9 +78,24 @@ pub struct InReloc
     symbol: i64         # an InSymbol
     addend: i64
 
+# One member of an archive the link was given, read into the link only when
+# it defines a symbol something wants.
+pub struct Member
+    archive: i64        # the archive's bytes, in Linker.files
+    label: i64          # its `lib.a(name)`, in Linker.labels
+    start: i64          # its bytes in the archive
+    size: i64
+    pulled: bool
+
+# A global or weak symbol an archive member defines.
+pub struct Lazy
+    name: StrView
+    member: i64
+
 pub struct Linker
-    files: Vec<String>              # each object's bytes: every view here is into one
-    paths: Vec<StrView>
+    files: Vec<String>              # each input file's bytes, objects' and archives': every view here is into one
+    labels: Vec<String>             # each archive member's `lib.a(name)`
+    paths: Vec<StrView>             # per object in the link, its path or label
     first_section: Vec<i64>         # per file, its section 0 in `sections`
     first_symbol: Vec<i64>          # per file, its symbol 0 in `symbols`
     sections: Vec<InSection>
@@ -78,6 +103,9 @@ pub struct Linker
     relocs: Vec<InReloc>
     globals: HashMap<StrView, i64>  # name: its defining InSymbol, or UNRESOLVED
     comdats: HashMap<StrView, i64>  # group signature: the file that kept it
+    members: Vec<Member>
+    lazies: Vec<Lazy>
+    resolved: i64                   # symbols below this index are resolved
 
 # A Vec frees its buffer, not its elements: each file's bytes are dropped
 # here, as they are popped.
@@ -85,10 +113,13 @@ impl Drop for Linker
     fn drop(self: @&Linker)
         while self.files.len > 0
             self.files.pop()
+        while self.labels.len > 0
+            self.labels.pop()
 
 pub fn linker_new() -> Linker
     Linker {
         files: vec_new<String>(),
+        labels: vec_new<String>(),
         paths: vec_new<StrView>(),
         first_section: vec_new<i64>(),
         first_symbol: vec_new<i64>(),
@@ -96,7 +127,10 @@ pub fn linker_new() -> Linker
         symbols: vec_new<InSymbol>(),
         relocs: vec_new<InReloc>(),
         globals: hashmap_new<StrView, i64>(),
-        comdats: hashmap_new<StrView, i64>()
+        comdats: hashmap_new<StrView, i64>(),
+        members: vec_new<Member>(),
+        lazies: vec_new<Lazy>(),
+        resolved: 0
     }
 
 # The relocation types the link applies.
@@ -124,49 +158,173 @@ fn inside(at: i64, n: i64, len: i64) -> bool
 fn malformed(path: StrView, what: StrView) -> LinkError
     LinkError.Malformed(path, what)
 
+# A member's name: a GNU short name ends at its '/', and `/N` is the name at
+# offset N of the `//` table, which ends each name with "/\n".
+fn member_name(path: StrView, raw: StrView, long_names: StrView) -> Result<StrView, LinkError>
+    if raw.starts_with("#1/")
+        return Err(malformed(path, "BSD archive member names are not supported"))
+    if not raw.starts_with("/")
+        return Ok(if raw.ends_with("/") then raw.take(raw.len - 1) else raw)
+    let at: i64 = match raw.skip(1).parse_i64()
+        Some(n) => n
+        None => return Err(malformed(path, "bad archive member name"))
+    if at < 0 or at >= long_names.len
+        return Err(malformed(path, "an archive member name is outside the // table"))
+    let rest: StrView = long_names.skip(at)
+    let line: StrView = rest.take(rest.find_byte('\n'))
+    Ok(if line.ends_with("/") then line.take(line.len - 1) else line)
+
+# The section headers of the ELF object `text`, checked: ELF64, little-endian,
+# relocatable, x86-64, every section inside the file, no SHT_REL.
+fn section_headers(path: StrView, text: StrView) -> Result<Vec<SectionHeader>, LinkError>
+    let bytes: Span<u8> = span_from_strview(text)
+    if bytes.len < EHDR_SIZE or not text.starts_with(ELF_MAGIC)
+        return Err(malformed(path, "not an ELF file"))
+    if read_le(bytes, 4, 1) != ELFCLASS64 or read_le(bytes, 5, 1) != ELFDATA2LSB
+        return Err(malformed(path, "not ELF64 little-endian"))
+    if read_le(bytes, 16, 2) != ELF_ET_REL as i64
+        return Err(malformed(path, "not a relocatable object"))
+    if read_le(bytes, 18, 2) != ELF_EM_X86_64 as i64
+        return Err(malformed(path, "not x86-64"))
+    let shoff: i64 = read_le(bytes, 40, 8)
+    let shentsize: i64 = read_le(bytes, 58, 2)
+    let shnum: i64 = read_le(bytes, 60, 2)
+    let shstrndx: i64 = read_le(bytes, 62, 2)
+    if shnum == 0 or shstrndx == SHN_XINDEX
+        return Err(malformed(path, "extended section numbering"))
+    if shentsize != SHDR_SIZE or not inside(shoff, shnum * SHDR_SIZE, bytes.len) or shstrndx >= shnum
+        return Err(malformed(path, "bad section header table"))
+    var headers: Vec<SectionHeader> = vec_new<SectionHeader>()
+    for i in 0..shnum
+        let h: SectionHeader = read_shdr(bytes, shoff + i * SHDR_SIZE)
+        if h.stype != SHT_NOBITS and h.stype != SHT_NULL and not inside(h.offset, h.size, bytes.len)
+            return Err(malformed(path, "a section lies outside the file"))
+        if h.stype == SHT_REL
+            return Err(malformed(path, "SHT_REL relocations"))
+        headers.push(h)
+    Ok(headers)
+
 impl Linker
-    # Read the object at `path` and add its sections, symbols, COMDAT groups
-    # and relocations.
+    # Read every input at `paths` in order, objects and archives, and resolve
+    # the objects' symbols. Then pull each archive member that defines a
+    # symbol something wants, until none does: a member's own references can
+    # want a member of an archive before it.
+    pub fn add_inputs(self: @&Linker, paths: Span<StrView>) -> Result<(), LinkError>
+        for i in 0..paths.len
+            self.add_file(paths[i])?
+        self.resolve()?
+        var pulled: bool = true
+        while pulled
+            pulled = false
+            for z in 0..self.lazies.len
+                let lazy: Lazy = self.lazies[z]
+                if not self.members[lazy.member].pulled and self.wants(lazy.name)
+                    self.pull(lazy.member)?
+                    pulled = true
+        Ok(())
+
+    # Read the object or archive at `path`: an object's sections, symbols,
+    # COMDAT groups and relocations join the link; an archive's members wait
+    # in `members` until add_inputs pulls them.
     pub fn add_file(self: @&Linker, path: StrView) -> Result<(), LinkError>
         let content: String = match read_file(path)
             Ok(c) => c
             Err(_) => return Err(LinkError.Unreadable(path))
-        let file: i64 = self.files.len
+        let archive: bool = content.as_view().starts_with(ARCHIVE_MAGIC)
+        let thin: bool = content.as_view().starts_with(THIN_MAGIC)
+        let owned: i64 = self.files.len
         self.files.push(content)
-        self.paths.push(path)
-        let text: StrView = self.file_text(file)
+        if thin
+            return Err(malformed(path, "thin archives are not supported"))
+        if archive
+            return self.add_archive(path, owned)
+        self.add_object(path, self.file_text(owned))
+
+    # Each member of the archive whose bytes are files[owned], with the
+    # globals it defines. The symbol index (`/`, `/SYM64/`) is not read:
+    # each member's own symbol table says what it defines.
+    fn add_archive(self: @&Linker, path: StrView, owned: i64) -> Result<(), LinkError>
+        let text: StrView = self.file_text(owned)
+        var long_names: StrView = ""
+        var at: i64 = ARCHIVE_MAGIC.len
+        while at < text.len
+            if at + AR_HEADER_SIZE > text.len
+                return Err(malformed(path, "truncated archive member header"))
+            let header: StrView = text.slice(at, at + AR_HEADER_SIZE)
+            if not header.skip(AR_FMAG_AT).eq(AR_FMAG)
+                return Err(malformed(path, "bad archive member header"))
+            let size: i64 = match header.slice(AR_SIZE_AT, AR_FMAG_AT).trim().parse_i64()
+                Some(n) => n
+                None => return Err(malformed(path, "bad archive member size"))
+            let start: i64 = at + AR_HEADER_SIZE
+            if not inside(start, size, text.len)
+                return Err(malformed(path, "an archive member lies outside the file"))
+            let raw: StrView = header.take(16).trim_end()
+            if raw.eq("//")
+                long_names = text.slice(start, start + size)
+            else if not raw.eq("/") and not raw.eq("/SYM64/")
+                let name: StrView = member_name(path, raw, long_names)?
+                self.add_member(path, name, owned, start, size)?
+            # Each member starts on an even offset.
+            at = start + size + size % 2
+        Ok(())
+
+    # Record the member files[owned][start, start + size) and the globals
+    # its symbol table defines.
+    fn add_member(self: @&Linker, path: StrView, name: StrView, owned: i64, start: i64, size: i64) -> Result<(), LinkError>
+        var label: String = string_from(path)
+        label.push_str("(")
+        label.push_str(name)
+        label.push_str(")")
+        self.labels.push(label)
+        let label_at: i64 = self.labels.len - 1
+        let where: StrView = self.label_text(label_at)
+        let member: i64 = self.members.len
+        self.members.push(Member { archive: owned, label: label_at, start: start, size: size, pulled: false })
+        let text: StrView = self.file_text(owned).slice(start, start + size)
         let bytes: Span<u8> = span_from_strview(text)
+        let headers: Vec<SectionHeader> = section_headers(where, text)?
+        for s in 0..headers.len
+            let h: SectionHeader = headers[s]
+            if h.stype != SHT_SYMTAB
+                continue
+            if h.link >= headers.len or h.entsize != SYM_SIZE
+                return Err(malformed(where, "bad symbol table"))
+            let str: SectionHeader = headers[h.link]
+            let strings: StrView = table_at(bytes, str.offset, str.offset + str.size)
+            for i in 0..(h.size / SYM_SIZE)
+                let e: SymbolEntry = read_sym(bytes, h.offset + i * SYM_SIZE)
+                if e.bind == STB_LOCAL or e.shndx == SHN_UNDEF or e.shndx == SHN_COMMON
+                    continue
+                match table_name(strings, e.name)
+                    Some(n) => self.lazies.push(Lazy { name: n, member: member })
+                    None => return Err(malformed(where, "a symbol name is outside .strtab"))
+        Ok(())
 
-        if bytes.len < EHDR_SIZE or not text.starts_with(ELF_MAGIC)
-            return Err(malformed(path, "not an ELF file"))
-        if read_le(bytes, 4, 1) != ELFCLASS64 or read_le(bytes, 5, 1) != ELFDATA2LSB
-            return Err(malformed(path, "not ELF64 little-endian"))
-        if read_le(bytes, 16, 2) != ELF_ET_REL as i64
-            return Err(malformed(path, "not a relocatable object"))
-        if read_le(bytes, 18, 2) != ELF_EM_X86_64 as i64
-            return Err(malformed(path, "not x86-64"))
-        let shoff: i64 = read_le(bytes, 40, 8)
-        let shentsize: i64 = read_le(bytes, 58, 2)
-        let shnum: i64 = read_le(bytes, 60, 2)
-        let shstrndx: i64 = read_le(bytes, 62, 2)
-        if shnum == 0 or shstrndx == SHN_XINDEX
-            return Err(malformed(path, "extended section numbering"))
-        if shentsize != SHDR_SIZE or not inside(shoff, shnum * SHDR_SIZE, bytes.len) or shstrndx >= shnum
-            return Err(malformed(path, "bad section header table"))
+    # Read archive member `m` into the link, as an object named by its label,
+    # and resolve its symbols.
+    fn pull(self: @&Linker, m: i64) -> Result<(), LinkError>
+        var member: Member = self.members[m]
+        member.pulled = true
+        self.members[m] = member
+        let text: StrView = self.file_text(member.archive).slice(member.start, member.start + member.size)
+        self.add_object(self.label_text(member.label), text)?
+        self.resolve()
 
-        var headers: Vec<SectionHeader> = vec_new<SectionHeader>()
+    # Add the object `text` (bytes owned by `files`), read from `path`.
+    fn add_object(self: @&Linker, path: StrView, text: StrView) -> Result<(), LinkError>
+        let file: i64 = self.paths.len
+        self.paths.push(path)
+        let bytes: Span<u8> = span_from_strview(text)
+        let headers: Vec<SectionHeader> = section_headers(path, text)?
         var symtab: i64 = -1
-        for i in 0..shnum
-            let h: SectionHeader = read_shdr(bytes, shoff + i * SHDR_SIZE)
-            if h.stype != SHT_NOBITS and h.stype != SHT_NULL and not inside(h.offset, h.size, bytes.len)
-                return Err(malformed(path, "a section lies outside the file"))
-            if h.stype == SHT_SYMTAB
+        for i in 0..headers.len
+            if headers[i].stype == SHT_SYMTAB
                 if symtab >= 0
                     return Err(malformed(path, "more than one symbol table"))
                 symtab = i
-            if h.stype == SHT_REL
-                return Err(malformed(path, "SHT_REL relocations"))
-            headers.push(h)
+        let shnum: i64 = headers.len
+        let shstrndx: i64 = read_le(bytes, 62, 2)
         let shstr: SectionHeader = headers[shstrndx]
         let names: StrView = text.slice(shstr.offset, shstr.offset + shstr.size)
 
@@ -202,10 +360,15 @@ impl Linker
         self.read_relocs(file, bytes, @headers)?
         Ok(())
 
-    # The bytes of input `file`, as a view.
-    fn file_text(self: @Linker, file: i64) -> StrView
-        let bytes: @String = @self.files[file]
+    # The bytes files[owned], as a view.
+    fn file_text(self: @Linker, owned: i64) -> StrView
+        let bytes: @String = @self.files[owned]
         bytes.as_view()
+
+    # Archive member label `at`, as a view.
+    fn label_text(self: @Linker, at: i64) -> StrView
+        let label: @String = @self.labels[at]
+        label.as_view()
 
     fn read_symbols(self: @&Linker, file: i64, bytes: Span<u8>, headers: @Vec<SectionHeader>, symtab: i64) -> Result<(), LinkError>
         let path: StrView = self.paths[file]
@@ -322,8 +485,11 @@ impl Linker
     # Resolve every global and weak symbol: a strong definition over a weak
     # one, the first of several weak ones, and two strong ones an error. A
     # definition in a discarded COMDAT member is a reference to the kept one.
+    # Each call resolves the symbols added since the last.
     pub fn resolve(self: @&Linker) -> Result<(), LinkError>
-        for i in 0..self.symbols.len
+        let first: i64 = self.resolved
+        self.resolved = self.symbols.len
+        for i in first..self.symbols.len
             let s: InSymbol = self.symbols[i]
             if s.bind == STB_LOCAL
                 continue
@@ -372,6 +538,7 @@ impl Linker
             size: 0
         })
         self.globals.insert(name, self.symbols.len - 1)
+        self.resolved = self.symbols.len
         self.symbols.len - 1
 
     # Drop the relocations that patch a section the link does not keep, as

@@ -1,4 +1,5 @@
-"""Who writes each object: rllvm for `.ll`, razm for `.s` (AGAST #4808).
+"""Who writes each object: rllvm for `.ll`, razm for `.s` (AGAST #4808), and
+who links them: rld (AGAST #4812).
 
 projects/razm/DESIGN.md "Cutover". Fake `rllvm`, `razm`, `clang` and `as`
 programs stand in for the real ones (RITZ_RLLVM / RITZ_RAZM, and a PATH
@@ -13,7 +14,10 @@ anything:
   always clang;
 * the keys: the producer is in cas_module_key, cas_harness_key, both
   binary provenances (razm's sha256 next to each .s), and the shim's
-  `<obj>.producer` stamp, written after the object is replaced.
+  `<obj>.producer` stamp, written after the object is replaced;
+* the linker: link_hosted and link_freestanding_elf run rld, and
+  RITZ_LINK_PRODUCER=ld runs clang (hosted) and ld.lld (freestanding) as
+  before; UEFI is always lld-link; rld's sha256 is in both provenances.
 """
 
 from __future__ import annotations
@@ -94,7 +98,7 @@ class Fakes:
         self.log = root / "calls.jsonl"
         self.bin = root / "bin"
         self.bin.mkdir()
-        for name in ("rllvm", "razm", "clang", "as"):
+        for name in ("rllvm", "razm", "clang", "as", "rld", "ld.lld"):
             self.write(name)
 
     def write(self, name: str, extra: str = "") -> Path:
@@ -113,12 +117,18 @@ class Fakes:
 
 @pytest.fixture
 def fakes(tmp_path, monkeypatch, build):
+    import cas
     import producers
     f = Fakes(tmp_path)
+    # The fake clang's `--version` is memoized in cas._TARGET: restored on
+    # teardown, or a later test in this process keys its objects to it.
+    monkeypatch.setattr(cas, "_TARGET", None)
     monkeypatch.setenv("PATH", f"{f.bin}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setenv("RITZ_RLLVM", str(f.bin / "rllvm"))
     monkeypatch.setenv("RITZ_RAZM", str(f.bin / "razm"))
-    for env in ("RITZ_OBJ_PRODUCER", "RITZ_ASM_PRODUCER", "RITZ_CLANG_OBJ_TIMEOUT"):
+    monkeypatch.setenv("RITZ_RLD", str(f.bin / "rld"))
+    for env in ("RITZ_OBJ_PRODUCER", "RITZ_ASM_PRODUCER", "RITZ_LINK_PRODUCER",
+                "RITZ_CLANG_OBJ_TIMEOUT"):
         monkeypatch.delenv(env, raising=False)
     producers.reset_memo()
     yield f
@@ -450,6 +460,145 @@ def test_freestanding_provenance_records_the_obj_producer(build, fakes, tmp_path
     routed = build.freestanding_provenance(config, [], "ritz0", "H", tmp_path)
     monkeypatch.setenv("RITZ_OBJ_PRODUCER", "clang")
     assert build.freestanding_provenance(config, [], "ritz0", "H", tmp_path) != routed
+
+
+# --- the linker ------------------------------------------------------------------
+
+def _pic_bin(build, tmp_path: Path, *, pic: bool, script: bool, target="x86_64-none-elf"):
+    from manifest import BinaryConfig
+    ld = tmp_path / "linker.ld"
+    ld.write_text("SECTIONS { }\n")
+    return BinaryConfig(name="k", src_path=tmp_path / "main.ritz", additional_sources=[],
+                        freestanding=True, target=target, pic=pic,
+                        linker_script=ld if script else None)
+
+
+def test_link_hosted_runs_rld_hosted(build, fakes, tmp_path):
+    """The runtime object first, the objects, then the archives (rld
+    resolves them as a group). -march, -O, -g and -flto don't change the
+    file, and rld takes none of them."""
+    rt, a, b, lib = (tmp_path / n for n in ("rt.o", "a.o", "b.o", "libp.a"))
+    out = tmp_path / "prog"
+    profile = {"opt_level": 2, "debug": True, "lto": True}
+    assert build.link_hosted(out, rt, [a, b], profile, archives=[lib])
+    (call,) = fakes.calls("rld")
+    assert call["args"] == ["--hosted", "-o", str(out), str(rt), str(a), str(b), str(lib)]
+    assert fakes.calls("clang") == []
+
+
+@pytest.mark.parametrize("pic, script, want", [
+    (True, True, ["--pie", "--no-dynamic-linker", "-T", "{ld}"]),
+    (False, True, ["-T", "{ld}"]),
+    (False, False, []),
+], ids=["pie", "scripted", "no-script"])
+def test_link_freestanding_elf_runs_rld(build, fakes, tmp_path, pic, script, want):
+    config = _pic_bin(build, tmp_path, pic=pic, script=script)
+    a, lib, out = tmp_path / "a.o", tmp_path / "libp.a", tmp_path / "k.elf"
+    assert build.link_freestanding_elf(config, out, [a], archives=[lib])
+    (call,) = fakes.calls("rld")
+    mode = [w.format(ld=tmp_path / "linker.ld") for w in want]
+    assert call["args"] == [*mode, "-o", str(out), str(a), str(lib)]
+    assert fakes.calls("ld.lld") == []
+
+
+def test_link_producer_ld_switches_back(build, fakes, tmp_path, monkeypatch):
+    """RITZ_LINK_PRODUCER=ld: the links before rld, archives in a group."""
+    monkeypatch.setenv("RITZ_LINK_PRODUCER", "ld")
+    rt, a, lib = tmp_path / "rt.o", tmp_path / "a.o", tmp_path / "libp.a"
+    assert build.link_hosted(tmp_path / "prog", rt, [a], {"opt_level": 0}, archives=[lib])
+    config = _pic_bin(build, tmp_path, pic=True, script=True)
+    assert build.link_freestanding_elf(config, tmp_path / "k.elf", [a], archives=[lib])
+    assert fakes.calls("rld") == []
+    (hosted,) = fakes.calls("clang")
+    assert hosted["args"][:2] == [str(rt), str(a)]
+    assert "-nostdlib" in hosted["args"] and "-Wl,--start-group" in hosted["args"]
+    (elf,) = fakes.calls("ld.lld")
+    assert elf["args"][:2] == ["--pie", "--no-dynamic-linker"]
+    assert elf["args"][-3:] == ["--start-group", str(lib), "--end-group"]
+
+
+@pytest.mark.parametrize("hosted", [True, False], ids=["hosted", "freestanding"])
+def test_rld_failure_fails_the_link(build, fakes, tmp_path, monkeypatch, capsys, hosted):
+    monkeypatch.setenv("FAKE_RLD_MODE", "fail")
+    if hosted:
+        ok = build.link_hosted(tmp_path / "prog", tmp_path / "rt.o", [tmp_path / "a.o"],
+                               {"opt_level": 0})
+    else:
+        config = _pic_bin(build, tmp_path, pic=False, script=False)
+        ok = build.link_freestanding_elf(config, tmp_path / "k.elf", [tmp_path / "a.o"])
+    assert ok is False
+    assert "rld linking failed: rld: deliberate failure" in capsys.readouterr().err
+    assert fakes.calls("clang") == [] and fakes.calls("ld.lld") == [], "no fallback"
+
+
+@pytest.mark.parametrize("env, value, needle", [
+    ("RITZ_LINK_PRODUCER", "gold", "RITZ_LINK_PRODUCER='gold'"),
+    ("RITZ_RLD", "/no/such/rld", "RITZ_RLD"),
+], ids=["unknown-producer", "missing-rld"])
+def test_no_linker_fails_the_link(build, fakes, tmp_path, monkeypatch, capsys, env,
+                                  value, needle):
+    monkeypatch.setenv(env, value)
+    assert build.link_hosted(tmp_path / "prog", tmp_path / "rt.o", [tmp_path / "a.o"],
+                             {"opt_level": 0}) is False
+    config = _pic_bin(build, tmp_path, pic=False, script=False)
+    assert build.link_freestanding_elf(config, tmp_path / "k.elf", [tmp_path / "a.o"]) is False
+    assert capsys.readouterr().err.count(needle) == 2
+    assert fakes.calls() == []
+
+
+def test_link_identity_is_rlds_sha256(fakes, monkeypatch):
+    import producers
+    assert producers.link_identity() == {"rld": producers.sha256_file(fakes.bin / "rld")}
+    monkeypatch.setenv("RITZ_LINK_PRODUCER", "ld")
+    assert "rld" not in producers.link_identity()
+
+
+def test_both_provenances_relink_for_a_rebuilt_rld(build, fakes, tmp_path, monkeypatch):
+    import producers
+    src = _module(tmp_path)
+    config = _pic_bin(build, tmp_path, pic=True, script=True)
+    hosted = build.hosted_provenance([src], "ritz0", "H", {"name": "debug"})
+    elf = build.freestanding_provenance(config, [], "ritz0", "H", tmp_path)
+    assert hosted["linker"] == elf["linker"] == producers.link_identity()
+    fakes.write("rld", extra="# rebuilt\n")
+    producers.reset_memo()
+    assert build.hosted_provenance([src], "ritz0", "H", {"name": "debug"}) != hosted
+    assert build.freestanding_provenance(config, [], "ritz0", "H", tmp_path) != elf
+    monkeypatch.setenv("RITZ_LINK_PRODUCER", "ld")
+    assert build.hosted_provenance([src], "ritz0", "H", {"name": "debug"})["linker"] == {
+        "ld": "system"}
+
+
+def test_uefi_stays_on_lld_link(build, fakes, tmp_path):
+    """No rld in a UEFI bin's record: lld-link links it, so a rebuilt rld
+    does not relink it."""
+    import producers
+    config = _pic_bin(build, tmp_path, pic=False, script=False,
+                      target="x86_64-unknown-uefi")
+    record = build.freestanding_provenance(config, [], "ritz0", "H", tmp_path)
+    assert "linker" not in record
+    fakes.write("lld-link")
+    build.link_uefi("boot", tmp_path / "BOOT.EFI", [tmp_path / "a.o"], "efi_main")
+    assert fakes.calls("rld") == [] and len(fakes.calls("lld-link")) == 1
+    assert producers.link_identity() == {"rld": producers.sha256_file(fakes.bin / "rld")}
+
+
+def test_tools_are_built_with_the_system_linker(fakes, tmp_path, monkeypatch):
+    """rld, rllvm and razm are linked by ld, never by rld: rld can't link
+    itself, and a tool's build must not wait on another's lock."""
+    import producers
+    seen = {}
+
+    def run(cmd, **kw):
+        seen.update(kw["env"])
+        raise producers.ProducerError("stop")
+    monkeypatch.setattr(producers, "TOOLS_DIR", tmp_path / "tools")
+    monkeypatch.setattr(producers, "tool_compiler", lambda: "ritz0")
+    monkeypatch.setattr(producers.subprocess, "run", run)
+    with pytest.raises(producers.ProducerError):
+        producers._build("rld", tmp_path / "tools" / "rld")
+    assert seen["RITZ_LINK_PRODUCER"] == "ld"
+    assert seen["RITZ_OBJ_PRODUCER"] == "clang" and seen["RITZ_ASM_PRODUCER"] == "as"
 
 
 # --- the on-demand tool ---------------------------------------------------------

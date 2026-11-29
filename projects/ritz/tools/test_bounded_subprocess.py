@@ -145,13 +145,13 @@ def _load_build():
 @pytest.fixture
 def hung_tools(tmp_path, monkeypatch):
     """A PATH whose clang, gcc, as, ar, llvm-ar, ld, ld.lld and lld-link all
-    hang, and an rllvm and razm that hang (AGAST #4808); RITZ_STEP_TIMEOUT=1
+    hang, and an rllvm, razm (AGAST #4808) and rld (#4812) that hang; RITZ_STEP_TIMEOUT=1
     and RITZ_CLANG_OBJ_TIMEOUT=1 (the object compile's own bound)."""
     import cas
     bindir = tmp_path / "hung-bin"
     bindir.mkdir()
     for tool in ("clang", "gcc", "as", "ar", "llvm-ar", "ld", "ld.lld", "lld-link",
-                 "rllvm", "razm"):
+                 "rllvm", "razm", "rld"):
         p = bindir / tool
         p.write_text("#!/bin/sh\nsleep 15\n")
         p.chmod(0o755)
@@ -160,13 +160,16 @@ def hung_tools(tmp_path, monkeypatch):
     monkeypatch.setenv("RITZ_CLANG_OBJ_TIMEOUT", "1")
     monkeypatch.setenv("RITZ_RLLVM", str(bindir / "rllvm"))
     monkeypatch.setenv("RITZ_RAZM", str(bindir / "razm"))
+    monkeypatch.setenv("RITZ_RLD", str(bindir / "rld"))
     # The producer identity reads clang's version: not from a hung clang.
     monkeypatch.setattr(cas, "_TARGET", "test-os/test-machine/test-clang")
     return bindir
 
 
 @pytest.mark.integration
-def test_hung_hosted_link_fails_the_link(hung_tools, tmp_path, capsys):
+@pytest.mark.parametrize("linker", ["rld", "ld"])
+def test_hung_hosted_link_fails_the_link(hung_tools, tmp_path, capsys, monkeypatch, linker):
+    monkeypatch.setenv("RITZ_LINK_PRODUCER", linker)
     b = _load_build()
     ok = b.link_hosted(tmp_path / "bin", tmp_path / "rt.o", [tmp_path / "a.o"],
                        {"opt_level": 0})
@@ -175,7 +178,10 @@ def test_hung_hosted_link_fails_the_link(hung_tools, tmp_path, capsys):
 
 
 @pytest.mark.integration
-def test_hung_freestanding_link_fails_the_link(hung_tools, tmp_path, capsys):
+@pytest.mark.parametrize("linker", ["rld", "ld"])
+def test_hung_freestanding_link_fails_the_link(hung_tools, tmp_path, capsys, monkeypatch,
+                                               linker):
+    monkeypatch.setenv("RITZ_LINK_PRODUCER", linker)
     b = _load_build()
     cfg = b.BinaryConfig(name="k", src_path=tmp_path / "k.ritz", additional_sources=[],
                          freestanding=True)

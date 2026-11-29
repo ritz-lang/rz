@@ -103,7 +103,30 @@ def _capture_steps(monkeypatch) -> list:
 
 
 @pytest.mark.unit
-def test_archives_link_in_a_group_after_the_objects(tmp_path, monkeypatch):
+def test_archives_link_after_the_objects(tmp_path, monkeypatch):
+    """rld resolves archives as one group: they follow the objects, with no
+    group flags."""
+    cmds = _capture_steps(monkeypatch)
+    rld = tmp_path / "rld"
+    rld.write_text("#!/bin/sh\n")
+    rld.chmod(0o755)
+    monkeypatch.setenv("RITZ_RLD", str(rld))
+    monkeypatch.delenv("RITZ_LINK_PRODUCER", raising=False)
+    a, b = tmp_path / "liba.a", tmp_path / "libb.a"
+    assert bp.link_hosted(tmp_path / "bin", tmp_path / "rt.o", [tmp_path / "x.o"],
+                          {"opt_level": 0}, archives=[a, b])
+    cfg = bp.BinaryConfig(name="k", src_path=tmp_path / "k.ritz", additional_sources=[],
+                          freestanding=True)
+    assert bp.link_freestanding_elf(cfg, tmp_path / "k.elf", [tmp_path / "x.o"],
+                                    archives=[a, b])
+    hosted, elf = cmds
+    assert hosted[-3:] == [str(tmp_path / "x.o"), str(a), str(b)]
+    assert elf[-3:] == [str(tmp_path / "x.o"), str(a), str(b)]
+
+
+@pytest.mark.unit
+def test_archives_link_in_a_group_after_the_objects_under_ld(tmp_path, monkeypatch):
+    monkeypatch.setenv("RITZ_LINK_PRODUCER", "ld")
     cmds = _capture_steps(monkeypatch)
     a, b = tmp_path / "liba.a", tmp_path / "libb.a"
     assert bp.link_hosted(tmp_path / "bin", tmp_path / "rt.o", [tmp_path / "x.o"],

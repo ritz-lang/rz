@@ -497,6 +497,7 @@ rld is `projects/rld`. It reads ELF through razm's `razm.elf` records, the ones 
 ### Inputs
 
 - Relocatable ELF64 x86-64 objects: razm's, rllvm's (written by razm), and `clang -c` of either `ritz_start` shim. An object `as --64` already produced still links.
+- `ar` archives (GNU format, as `llvm-ar` and `ar` write a package's): a member joins the link only when it defines a global or weak symbol something already in the link references and nothing defines, as `ld.lld`'s lazy members do. Members are pulled until none is wanted, so the archives resolve as one group in any order, and a member nothing wants is never read into the link. rld reads each member's own symbol table, not the archive's index. A thin archive is an error.
 - A GNU linker script, in the subset [below](#linker-scripts).
 - Every allocated input section, under the name the object gave it. razm objects contribute `.multiboot`, `.boot`, `.boot.data`, `.boot.bss`, and `.ap_trampoline` (`projects/harland/kernel/boot.s`, `ap_trampoline.s`). rld does not drop a section because rllvm did not invent the name.
 - The entry symbol. With no script, the entry is `_start`. With a script, the entry is the script's `ENTRY`.
@@ -507,7 +508,7 @@ rld relaxes `R_X86_64_GOTPCRELX` and `R_X86_64_REX_GOTPCRELX` exactly as `ld.lld
 
 ### Linker scripts
 
-The scripts are `harland/kernel/linker.ld` and indium's `user/linker_pie.ld` (33 bins), `linker_pie.ld` (3), `user/linker.ld` (2, the large-model bins), `user/user.ld`, and `user/linker_spawned.ld`. `ENTRY` is `_start` in the kernel script, `linker_pie.ld`, and `user/linker.ld`, and `main` in `user/user.ld` and `user/linker_spawned.ld`. `harland/boot/linker.ld` belongs to the UEFI bin and is not an rld input.
+The scripts are `harland/kernel/linker.ld` and indium's `user/linker_pie.ld` (33 bins), `linker_pie.ld` (3), `user/linker.ld` (2, the large-model bins), `user/user.ld`, and `user/linker_spawned.ld`. `ENTRY` is `_start` in the kernel script and `linker_pie.ld`, and `main` in `user/linker.ld` (its two bins link no runtime), `user/user.ld` and `user/linker_spawned.ld`. `harland/boot/linker.ld` belongs to the UEFI bin and is not an rld input.
 
 Accepted, and nothing else:
 
@@ -562,9 +563,11 @@ rld does not produce PE/COFF. UEFI stays on `lld-link`.
 ### CLI
 
 ```
-rld --hosted [-o OUT] OBJ...
-rld [-o OUT] [--pie --no-dynamic-linker] [-T SCRIPT] OBJ...
+rld --hosted [-o OUT] INPUT...
+rld [-o OUT] [--pie --no-dynamic-linker] [-T SCRIPT] INPUT...
 ```
+
+An INPUT is an object or an archive ([Inputs](#inputs)); no `--start-group` is needed.
 
 The mode is explicit:
 
@@ -599,6 +602,7 @@ rld's tests do not add a stack-matrix column.
 4. **Swap the ELF steps.** `assemble_objects` calls razm. `compile_ll_to_obj` and `ensure_runtime_object` call rllvm for small PIC, large, and both shims. Hosted `-O2` objects stay on clang until rllvm optimizes, and kernel-model objects until its frames fit the kernel's 4 KiB stacks ([Optimization bar](#optimization-bar)). UEFI still calls clang and `lld-link`. This phase edits `build_pipeline.py`. It waits until phases 2 and 3 are green, and it is a separate change. Its entry criteria, routing, and cache rules are in [Cutover](#cutover).
    Done by AGAST #4808: `projects/ritz/producers.py` chooses the program, and `tests/test_oracle.py` keeps the frozen corpus equal to the tree's `.s` files, since razm has no per-file fallback.
 5. **rld.** Implement the linker above. Then `link_hosted` and `link_freestanding_elf` call it. UEFI still calls `lld-link`.
+   Done by AGAST #4812: `producers.link_producer` chooses the linker, `RITZ_LINK_PRODUCER=ld` is the switch back (`clang -nostdlib` hosted, `ld.lld` freestanding), `RITZ_RLD` names a prebuilt rld, and the rld binary's sha256 is in both binary provenances, so a rebuilt rld relinks. A failed rld link fails the build with no fallback. rld, rllvm and razm themselves are always linked by `ld`.
 6. **Run the tools on Indium.** razm first: Indium has no GNU `as`, and the kernel `.s` files are its input. rllvm after phase 3 is green. Out of scope until phases 2–5 produce objects and executables on Linux. Harland-targeted objects are in scope from phase 2; executing either program under Indium is not.
 
 ## Cutover

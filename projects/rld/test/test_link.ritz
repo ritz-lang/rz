@@ -1,11 +1,11 @@
 # The reader, the resolver and the no-script link, on objects razm's writer
 # makes: what one producer writes, the linker reads back.
-import ritzlib.fs { unlink, write_file }
+import ritzlib.fs { read_file, unlink, write_file }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.result { Result }
 import ritzlib.sort { sort }
-import ritzlib.span { Span, span_empty }
-import ritzlib.string { String }
+import ritzlib.span { Span, span_empty, span_from_vec }
+import ritzlib.string { String, string_from, string_from_i64 }
 import ritzlib.strview { StrView }
 import ritzlib.testlib
 import razm.fixup { Fixup, FixupKind }
@@ -495,4 +495,76 @@ fn test_got_loads_are_the_three_gotpcrel_types() -> i32
     var pc: InReloc = load
     pc.rtype = R_X86_64_PC32
     assert not is_got_load(pc)
+    0
+
+# `field` in a `width`-byte archive header field, space padded.
+[[test_helper]]
+fn ar_field(out: @&String, field: StrView, width: i64)
+    out.push_str(field)
+    for i in field.len..width
+        out.push(' ')
+
+# A GNU `ar` archive at scratch file `name` holding the objects at
+# `members` (each a short name, as `ar` writes it: `name/`).
+[[test_helper]]
+fn save_archive(name: StrView, members: @Vec<String>, names: @Vec<StrView>) -> String
+    var out: String = string_from("!<arch>\n")
+    for m in 0..members.len
+        let member: @String = @members[m]
+        let bytes: String = match read_file(member.as_view())
+            Ok(b) => b
+            Err(_) =>
+                assert false, "read member"
+                string_from("")
+        var short: String = string_from(names[m])
+        short.push_str("/")
+        ar_field(@&out, short.as_view(), 16)
+        ar_field(@&out, "0", 12)
+        ar_field(@&out, "0", 6)
+        ar_field(@&out, "0", 6)
+        ar_field(@&out, "644", 8)
+        let size: String = string_from_i64(bytes.len())
+        ar_field(@&out, size.as_view(), 10)
+        out.push_str("`\n")
+        out.push_string(@bytes)
+        if bytes.len() % 2 == 1
+            out.push('\n')
+    let path: String = sandbox_path("rld_link", name)
+    assert write_file(path.as_view(), out.as_view()).is_ok(), "write archive"
+    path
+
+[[test]]
+fn test_add_inputs_pulls_only_wanted_members() -> i32
+    var start: Object = object_new()
+    let text: SectionId = ok_section(start.add_section(".text", SectionKind.Progbits, text_flags()))
+    emit(@&start, text, @START)
+    define(@&start, "_start", text, Binding.Global)
+    let f = Fixup { offset: 3, width: 4, kind: FixupKind.GotPcRelx, target: "answer", addend: -4 }
+    assert start.add_fixup(text, 0, f).is_ok(), "add_fixup"
+    let main: String = save(@start, "ar_main.o")
+    var answer: Object = definer("answer", Binding.Global, "")
+    var unused: Object = definer("unused", Binding.Global, "")
+    var members: Vec<String> = vec_new<String>()
+    members.push(save(@unused, "ar_unused.o"))
+    members.push(save(@answer, "ar_answer.o"))
+    var names: Vec<StrView> = vec_new<StrView>()
+    names.push("unused.o")
+    names.push("answer.o")
+    let lib: String = save_archive("ar_lib.a", @members, @names)
+    var paths: Vec<StrView> = vec_new<StrView>()
+    paths.push(main.as_view())
+    paths.push(lib.as_view())
+    var l: Linker = linker_new()
+    assert l.add_inputs(span_from_vec<StrView>(@paths)).is_ok(), "add_inputs"
+    assert l.members.len == 2 and l.lazies.len == 2
+    assert not l.members[0].pulled, "nothing wants unused.o"
+    assert l.members[1].pulled, "_start wants answer.o"
+    let def: i64 = l.lookup("answer")
+    assert def != UNRESOLVED
+    assert l.paths[l.symbols[def].file].ends_with("ar_lib.a(answer.o)"), "named by its label"
+    assert l.lookup("unused") == UNRESOLVED and not l.wants("unused")
+    unlink(main.as_view())
+    unlink(lib.as_view())
+    unlink(members[0].as_view())
+    unlink(members[1].as_view())
     0
