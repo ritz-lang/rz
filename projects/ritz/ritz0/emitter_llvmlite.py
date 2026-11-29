@@ -11764,15 +11764,26 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         """The address of `expr` if it names struct storage, else None.
 
         Covers a struct-typed local (its alloca), a struct-typed global not
-        shadowed by a local or param, and a field chain on either whose every
-        step is a declared struct field. Anything else (params, pointers,
-        Box implicit deref, calls) is None: the caller takes its general path.
+        shadowed by a local or param, a `@T` / `@&T` reference param (its
+        pointer), an array's struct-typed element (`ps[i]`, AGAST #5032), and
+        a field chain on any of those whose every step is a declared struct
+        field. Anything else (a by-value param, a pointer, Box implicit
+        deref, a call's temporary, a range slice) is None: the caller takes
+        its general path.
         """
         if isinstance(expr, rast.Ident):
             name = expr.name
             if name in self.locals:
                 addr = self.locals[name][0]
             elif name in self.params:
+                # A `@T` / `@&T` reference param is the struct's address: a
+                # `*T` pointer. Reading `p.field` through it is a GEP + field
+                # load, never a whole-struct load (AGAST #5032). A by-value
+                # struct param is an SSA value with no address to GEP through.
+                val, ty = self.params[name]
+                if isinstance(ty, ir.PointerType) and isinstance(
+                        ty.pointee, ir.BaseStructType):
+                    return val
                 return None
             elif name in self.globals:
                 addr = self.globals[name][0]
@@ -11786,6 +11797,22 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             ptr = self._struct_place_field_ptr(expr)
             if ptr is not None and isinstance(ptr.type.pointee, ir.BaseStructType):
                 return ptr
+        if isinstance(expr, rast.Index):
+            # `ps[i].f` on an array of structs: the element is stored in the
+            # array, so address it and read the field through a GEP — as the
+            # store path already does (AGAST #1914) — never a whole-element
+            # load + extractvalue (AGAST #5032). A struct with an `index`
+            # trait is that trait's place, left to the general path. A range
+            # index `s[a..b]` is a fresh slice value, not a place.
+            if isinstance(expr.index, rast.Range):
+                return None
+            if temp_root(expr) is not None:
+                return None
+            if self._struct_index_base(expr) is not None:
+                return None
+            if not self._names_struct_value(expr):
+                return None
+            return self._emit_lvalue_addr(expr, rvalue_root=True)
         return None
 
     def _struct_place_field_ptr(self, expr: rast.Field) -> Optional[ir.Value]:
