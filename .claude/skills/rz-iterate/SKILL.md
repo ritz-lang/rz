@@ -1092,7 +1092,13 @@ one to train 1.
    log) or whose gate passed (`train.sh land` it). If the host can't start the gate (`the remote gate on <host> did
    not start`), name another host (`gate --next <host>`), or let the train
    gate here once the trains below it land. `train.sh discard <host>` drops
-   only that host's gates (a dead host); then `gate --next` again. If a
+   only that host's gates (a dead host); then `gate --next` again. For
+   this host (`discard <RZ_TRAIN_LOCAL>` or `discard local`) that includes
+   train 1's `GATED=` gate still running here: its `ritz-gate-train*` unit
+   is stopped, `.train-waiting` and `.train-reserved` are dropped, and
+   `GATED=` is cleared, so the train is pending again (AGAST #5051; no
+   hand `systemctl --user stop` and rebuild). A bare `discard` leaves a
+   `GATED=` gate alone. If a
    remote gate dies or the host goes away, rebuild with the same cars (a
    plain `build` of trains 1 and 2: same cars on the same tail give the
    same tips) and gate again. Trains still land in order, but a passed
