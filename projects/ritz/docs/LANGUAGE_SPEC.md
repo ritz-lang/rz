@@ -471,14 +471,20 @@ fn main() -> i32
 **A print's value** is `Result<(), Errno>`, as ritzlib's plain `write` /
 `writeln` are (AGAST #4930, #4962). That holds for `print` and `eprint` of any
 plain literal and for the interpolated `println`, `eprintln`, `write` and
-`writeln`. The pieces, literal text and each placeholder's `Display`, are
-written in order, and the first one that fails stops the call: nothing after
-it is written, and its errno is the `Err`. A `show` that returns a negative
-count fails the same way. `Ok(())` means every byte was accepted. The value is
-`ritzlib.errno`'s `errno_check` of that status, so `?` and `match` take it as
-they take any syscall wrapper's. A program without `ritzlib.errno` has no
-`Errno` to build, so there the call is a statement and using its value is an
-error. `format_into` (below) appends and has no value.
+`writeln`. `print` / `eprint` and the interpolated `println` / `eprintln`
+gather the literal text and each placeholder's `Display` into a fixed stack
+buffer and write them in one `write` at the end, so a concurrent writer cannot
+split the line (AGAST #5054); a line past the buffer goes out in buffer-sized
+writes. `Ok(())` means every byte was accepted. The value is `ritzlib.errno`'s
+`errno_check` of that write's return: a write that fails stops the call, and
+its errno — the kernel's, or `Errno.Io` when the write made no progress — is
+the `Err`. A program without `ritzlib.errno` has no `Errno` to build, so there
+the call is a statement and using its value is an error.
+
+`write` / `writeln` write through the `Writer` the program named, piece by
+piece: the first piece that fails stops the call, nothing after it is written,
+and its errno is the `Err`. A `show` that returns a negative count fails the
+same way. `format_into` (below) appends and has no value.
 
 ```ritz
 import ritzlib.errno

@@ -69,6 +69,9 @@ RITZLIB_ALLOWLIST = {
     "testlib.ritz": "the test assertion library: every importer is a test by design",
     "toml.ritz": "the TOML parser for the rz-in-Ritz port (AGAST #5099); "
                  "its first production reader lands with R5",
+    "fmt/line.ritz": "LineBuf, a public format_into sink for building a line "
+                     "piecewise; #5054 made plain print write once, so only its "
+                     "test and docs name it now",
 }
 
 # A `.ritz` file with one of these as a directory component, or named test_*,
