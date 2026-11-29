@@ -28,8 +28,9 @@ Usage
     python3 tools/ci_local.py --list              # what CI declares
     python3 tools/ci_local.py                     # run the `bootstrap` job
     python3 tools/ci_local.py --job build-all
-    python3 tools/ci_local.py --job build-all --job test-all --job bootstrap
-                                                  # the room gate
+    python3 tools/ci_local.py --job build-all --job test-all --job bootstrap \
+        --parallel                                # the room gate, concurrently
+                                                  # (one checkout per job)
     python3 tools/ci_local.py --jobs              # every job
 
 `bootstrap` is the default because it is the compiler gate -- doc examples,
@@ -60,6 +61,15 @@ baseline had to be reconstructed from log timestamps.
 run. The gate runner (`run-gate.sh`) turns it on, so a broken ritz1 costs
 minutes rather than the whole gate. Without it every step runs, matching CI's
 per-step reporting.
+
+`--parallel` runs each selected job in its own process group, concurrently,
+instead of one after another (AGAST #5057). GitHub runs the jobs in parallel,
+so the gate's wall time should be its slowest job, not their sum. `--fail-fast`
+works across groups: a failing step in one job's group SIGTERMs the others.
+Each job's output goes to its own log section (the `[<step>] END <iso> <secs>s`
+lines stay), and the run ends with the concurrent wall time. The caller is
+responsible for selecting independent jobs; the gate runner selects build-all,
+test-all and bootstrap.
 
 `--skip <step name>` (repeatable, exact name) leaves a step out; the gate
 runner skips "Smoke" because it has just run `make smoke` itself (AGAST #1897).
@@ -652,6 +662,412 @@ def pool_boot_jobs(group: list[Step], start: int = 0,
     return jobs
 
 
+def run_job(job: str, job_steps: list[Step], args, scoped_out: list[str],
+            plan_skip: list[str], boots_likely: bool = False) -> dict:
+    """Run one job's steps, in declaration order, with the same rules as the
+    sequential runner: --skip, --diff-base scoping, the train-tier release
+    skips, setup skipping, the likely-first ritz0 pre-pass (AGAST #3456), and
+    the boot pool with boots-first ordering (AGAST #5063/#5064).
+
+    This is the per-job half of `--parallel` (AGAST #5057): each child runs
+    exactly one job, so the likely-first pre-pass starts when its own job
+    starts instead of holding back the other jobs, and the job carries its own
+    boot pool and boots-first order. For a single selected job it is the same
+    work the sequential path does.
+    """
+    failures: list[str] = []
+    setup_errors: list[str] = []
+    skipped: list[str] = []
+    not_run: list[str] = []
+    skipped_by_request: list[str] = []
+    skipped_by_scope: list[str] = []
+    skipped_tier: list[str] = []
+    timings: list[tuple[str, float, int]] = []
+
+    def run(s: Step) -> None:
+        if failures and args.fail_fast:
+            not_run.append(f"[{s.job}] {s.name}")
+            return
+        rc, secs = timed_step(s, dry_run=args.dry_run)
+        timings.append((s.name, secs, rc))
+        if is_setup_exit(s, rc):
+            # The machine's fault: no verdict on the code, so no fail-fast.
+            setup_errors.append(f"[{s.job}] {s.name} (exit {rc})")
+        elif rc != 0:
+            failures.append(f"[{s.job}] {s.name} (exit {rc})")
+
+    early, rest = ([], None) if args.no_likely_first else \
+        plan_likely_first(job_steps, plan_skip)
+    ran_early = {s.name for s in early}
+    include_dir = tempfile.mkdtemp(prefix="ritz-likely-first-") if early else None
+    for s in early:
+        report = cost_report_path(s)
+        prepass = s.name.endswith(PREPASS_SUFFIX) and report and not args.dry_run
+        src = (REPO_ROOT / s.workdir / report).resolve() if prepass else None
+        if src is not None:
+            # An earlier run's report must not pass for this one's.
+            src.unlink(missing_ok=True)
+        run(s)
+        if src is not None and src.is_file():
+            # Moved aside, so the full step's report folds it in rather than
+            # overwriting it.
+            dst = Path(include_dir) / "prepass-cost.json"
+            shutil.move(src, dst)
+            rest.env["RITZ_COST_REPORT_INCLUDE"] = str(dst)
+
+    # AGAST #5063 (G7): the boots run as a pool, each with its own KEEP_WORK,
+    # N-wide on what this host carries (tools/boot_pool.py).
+    boot_by_name = {
+        s.name: s for s in job_steps
+        if is_boot_step(s.name) and s.name not in plan_skip
+        and not (is_release_only(s) and args.tier == "train")
+        and not (s.is_setup and not args.with_setup)
+    }
+    # AGAST #5064 (G8): when the diff reaches the boots' read set, run them
+    # right after the steps that build their image, before the rest.
+    order = plan_boot_order(job_steps, set(boot_by_name), likely=boots_likely)
+    if boots_likely and boot_by_name:
+        print("likely boot failure first: the boots run after the steps that "
+              "build their image, before the rest of the job "
+              "(tools/ritz0_scope.py BOOTS, AGAST #5064)", flush=True)
+    boot_groups: list[list[Step]] = []
+    current: list[Step] = []
+    for s in order:
+        if s.name in boot_by_name:
+            current.append(boot_by_name[s.name])
+        elif current:
+            boot_groups.append(current)
+            current = []
+    if current:
+        boot_groups.append(current)
+    group_of = {s.name: g for g in boot_groups for s in g}
+    pool_width = boot_pool.pool_width()
+    ran_boots: set[str] = set()
+
+    def run_boot_group(group: list[Step]) -> None:
+        print(f"\n{'=' * 70}", flush=True)
+        print(f"[boot pool] {len(group)} boot step(s) from "
+              f"{', '.join(dict.fromkeys(s.job for s in group))}", flush=True)
+        jobs = pool_boot_jobs(group, dry_run=args.dry_run)
+        results = boot_pool.run_pool(jobs, pool_width,
+                                     stop_on_failure=args.fail_fast)
+        for r in results:
+            s = boot_by_name[r.job.name]
+            if r.skipped:
+                not_run.append(f"[{s.job}] {s.name} (not started: an earlier "
+                               f"boot failed)")
+                continue
+            timings.append((s.name, r.secs, r.rc))
+            if is_setup_exit(s, r.rc):
+                setup_errors.append(f"[{s.job}] {s.name} (exit {r.rc})")
+            elif r.rc != 0:
+                failures.append(f"[{s.job}] {s.name} (exit {r.rc})")
+
+    for s in order:
+        if s.name in boot_by_name:
+            if s.name in ran_boots:
+                continue
+            group = group_of[s.name]
+            ran_boots.update(x.name for x in group)
+            if failures and args.fail_fast:
+                not_run.extend(f"[{x.job}] {x.name}" for x in group)
+                continue
+            run_boot_group(group)
+            continue
+        if s.name in scoped_out:
+            skipped_by_scope.append(f"[{s.job}] {s.name}")
+            continue
+        if s.name in args.skip:
+            skipped_by_request.append(f"[{s.job}] {s.name}")
+            continue
+        if is_release_only(s) and args.tier == "train":
+            skipped_tier.append(f"[{s.job}] {s.name}")
+            continue
+        if s.is_setup and not args.with_setup:
+            skipped.append(f"[{s.job}] {s.name}")
+            continue
+        if s.name in ran_early:
+            continue
+        if s.name != PYTEST_STEP:
+            run(s)
+            continue
+        # AGAST #3623: its cost report orders the next gate's pre-pass.
+        report = cost_report_path(s)
+        src = (REPO_ROOT / s.workdir / report).resolve() \
+            if report and not args.dry_run else None
+        if src is not None:
+            src.unlink(missing_ok=True)  # an earlier run's is no measurement
+        run(rest if rest is not None else s)
+        if src is not None and src.is_file():
+            keep_cost_history(src)
+    if include_dir:
+        shutil.rmtree(include_dir, ignore_errors=True)
+
+    return {
+        "failures": failures,
+        "setup_errors": setup_errors,
+        "skipped": skipped,
+        "skipped_by_request": skipped_by_request,
+        "skipped_by_scope": skipped_by_scope,
+        "skipped_tier": skipped_tier,
+        "not_run": not_run,
+        "timings": timings,
+    }
+
+
+def _report(failures: list[str], setup_errors: list[str], skipped: list[str],
+            skipped_by_request: list[str], skipped_by_scope: list[str],
+            skipped_tier: list[str], not_run: list[str],
+            timings: list[tuple[str, float, int]],
+            cas_log: Path | None, cas_log_is_artifact: bool,
+            selected: list[str]) -> int:
+    """The run's tail: timing table, CAS summary + trim, and the verdicts."""
+    print(f"\n{'=' * 70}")
+    print_timings(timings)
+    if cas_log is not None:
+        print_cas_summary(cas_log)
+        if cas_log_is_artifact:
+            print(f"[ritz-cas] gate: per-miss stats kept at {cas_log}")
+        else:
+            cas_log.unlink(missing_ok=True)
+        trim_cas()
+    if not_run:
+        # Named, never silent: a fail-fast run asserts less than a full one.
+        print("not run (--fail-fast stopped after the first failure):")
+        for s in not_run:
+            print(f"  - {s}")
+    if skipped_by_request:
+        # A gate that skipped a step asserts less than CI; say which.
+        print("skipped (--skip):")
+        for s in skipped_by_request:
+            print(f"  - {s}")
+    if skipped_tier:
+        # A train gate asserts less than the release tier; say which steps a
+        # tag's `--tier release` run would add back (AGAST #5061).
+        print("skipped (train tier; --tier release to include):")
+        for s in skipped_tier:
+            print(f"  - {s}")
+    if skipped_by_scope:
+        # A gate that skipped a step asserts less than CI; say which, and why.
+        print("skipped (no change since --diff-base can reach it; "
+              "tools/ritz0_scope.py, AGAST #4027, #4206):")
+        for s in skipped_by_scope:
+            print(f"  - {s}")
+    if skipped:
+        # Printed, never silent: see the module docstring.
+        print("skipped (environment setup; --with-setup to include):")
+        for s in skipped:
+            print(f"  - {s}")
+    if setup_errors:
+        print(f"⚠ SETUP ERROR in {len(setup_errors)} step(s) -- a missing tool, "
+              f"not a regression; not verified on this machine:")
+        for f in setup_errors:
+            print(f"  - {f}")
+    if failures:
+        print(f"✗ {len(failures)} step(s) failed:")
+        for f in failures:
+            print(f"  - {f}")
+        return 1
+    if setup_errors:
+        return EXIT_SETUP
+    print(f"✓ all steps passed for: {', '.join(selected)}")
+    return 0
+
+
+def _job_checkouts(selected: list[str]) -> tuple[dict[str, Path], Path | None]:
+    """Give each job its own detached checkout, as GitHub's runners do.
+
+    AGAST #5057. One shared tree is not equivalent to three runners: the
+    b80146cd gate had build-all rebuild projects/harland/build/debug/
+    harland.elf (and its `.manifest.json`) with ritz0 while bootstrap's boot
+    asserted the manifest named ritz1 -- "FAIL: harland.elf was built by
+    ritz0, not ritz1", a red step neither job produces alone. A worktree per
+    job keeps build/ and .ritz-cache local to it; the artifact store is still
+    shared, so a module two jobs compile is paid for once.
+
+    Returns ({job: checkout}, scratch dir). A tree that is not a git checkout
+    (a unit test's tmp dir, an unpacked tarball) cannot branch: it returns
+    ({}, None), and `_run_jobs_parallel` says the jobs share the tree.
+    """
+    head = subprocess.run(
+        ["git", "-C", str(REPO_ROOT), "rev-parse", "--verify", "--quiet", "HEAD"],
+        capture_output=True, text=True)
+    if head.returncode != 0:
+        print("[ci-local] --parallel: not a git checkout; jobs share the tree "
+              "(their builds can race)", flush=True)
+        return {}, None
+    scratch = None
+    for parent in (REPO_ROOT.parent, Path(tempfile.gettempdir())):
+        try:
+            scratch = Path(tempfile.mkdtemp(prefix=".ritz-ci-jobs-", dir=parent))
+            break
+        except OSError:
+            continue
+    if scratch is None:
+        print("[ci-local] --parallel: no scratch directory for per-job "
+              "checkouts; jobs share the tree", flush=True)
+        return {}, None
+    trees: dict[str, Path] = {}
+    for job in selected:
+        tree = scratch / re.sub(r"[^A-Za-z0-9_.-]", "_", job)
+        add = subprocess.run(
+            ["git", "-C", str(REPO_ROOT), "worktree", "add", "-q", "--detach",
+             str(tree), "HEAD"], capture_output=True, text=True)
+        if add.returncode != 0:
+            print(f"[ci-local] --parallel: cannot give {job!r} its own checkout "
+                  f"({add.stderr.strip() or f'exit {add.returncode}'}); jobs "
+                  f"share the tree", flush=True)
+            _remove_checkouts(trees, scratch)
+            return {}, None
+        trees[job] = tree
+    print(f"[ci-local] --parallel: one checkout per job in {scratch}", flush=True)
+    return trees, scratch
+
+
+def _remove_checkouts(trees: dict[str, Path], scratch: Path | None) -> None:
+    """Drop the per-job worktrees and their scratch dir (AGAST #5057)."""
+    for tree in trees.values():
+        subprocess.run(["git", "-C", str(REPO_ROOT), "worktree", "remove",
+                        "--force", str(tree)], capture_output=True)
+    if scratch is not None:
+        shutil.rmtree(scratch, ignore_errors=True)
+    subprocess.run(["git", "-C", str(REPO_ROOT), "worktree", "prune"],
+                   capture_output=True)
+
+
+def _run_jobs_parallel(selected: list[str], chosen: list[Step], args,
+                       scoped_out: list[str], plan_skip: list[str],
+                       boots_likely: bool, cas_log: Path | None,
+                       cas_log_is_artifact: bool) -> int:
+    """Run each selected job concurrently, in its own process group and tree.
+
+    AGAST #5057. Each child runs `run_job` for one job with its stdout/stderr
+    in a per-job log section; the parent reaps them, SIGTERMs the other groups
+    on the first failing step (--fail-fast across groups), then prints each
+    job's section in workflow order and reports the concurrent wall time.
+    Each job gets a checkout of its own (`_job_checkouts`), so their builds
+    cannot race, and the wall time is the slowest job, not their sum.
+    """
+    global REPO_ROOT
+    by_job = {job: [s for s in chosen if s.job == job] for job in selected}
+    trees, scratch = _job_checkouts(selected)
+    tmp = Path(tempfile.mkdtemp(prefix="ritz-ci-local-jobs-"))
+    procs: dict[str, tuple[int, Path, Path]] = {}
+    t0 = time.monotonic()
+    outcomes: dict[str, int] = {}
+    killed: set[str] = set()
+    try:
+        for job in selected:
+            result_path = tmp / f"{job}.result.json"
+            log_path = tmp / f"{job}.log"
+            pid = os.fork()
+            if pid == 0:
+                # Child: its own process group (so the parent can kill the
+                # whole job's tree, not just the Python wrapper), its own log
+                # file, and its own checkout.
+                try:
+                    os.setpgid(0, 0)
+                except OSError:
+                    pass
+                try:
+                    fd = os.open(log_path,
+                                 os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+                    os.dup2(fd, 1)
+                    os.dup2(fd, 2)
+                    if fd > 2:
+                        os.close(fd)
+                    tree = trees.get(job)
+                    if tree is not None:
+                        REPO_ROOT = tree
+                        os.chdir(tree)
+                    result = run_job(job, by_job[job], args, scoped_out, plan_skip,
+                                    boots_likely)
+                    sys.stdout.flush()
+                    sys.stderr.flush()
+                    result_path.write_text(json.dumps(result))
+                    rc = 1 if result["failures"] else \
+                        (EXIT_SETUP if result["setup_errors"] else 0)
+                except BaseException as exc:  # noqa: BLE001 - the child must exit
+                    try:
+                        print(f"[ci-local] job {job} crashed: {exc!r}",
+                              file=sys.stderr, flush=True)
+                    finally:
+                        os._exit(2)
+                os._exit(rc)
+            # Parent: put the child in its own group now, closing the setpgid
+            # race.
+            try:
+                os.setpgid(pid, pid)
+            except OSError:
+                pass
+            procs[job] = (pid, result_path, log_path)
+
+        remaining = {pid: job for job, (pid, _, _) in procs.items()}
+        while remaining:
+            pid, status = os.wait()
+            job = remaining.pop(pid)
+            if os.WIFEXITED(status):
+                outcomes[job] = os.WEXITSTATUS(status)
+            elif os.WIFSIGNALED(status):
+                outcomes[job] = -os.WTERMSIG(status)
+                killed.add(job)
+            else:
+                outcomes[job] = -1
+            if args.fail_fast and outcomes[job] not in (0, EXIT_SETUP) \
+                    and remaining:
+                for opid in remaining:
+                    try:
+                        os.killpg(opid, signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
+        wall = time.monotonic() - t0
+    finally:
+        _remove_checkouts(trees, scratch)
+
+    failures: list[str] = []
+    setup_errors: list[str] = []
+    skipped: list[str] = []
+    skipped_by_request: list[str] = []
+    skipped_by_scope: list[str] = []
+    skipped_tier: list[str] = []
+    not_run: list[str] = []
+    timings: list[tuple[str, float, int]] = []
+    for job in selected:
+        _, result_path, log_path = procs[job]
+        result = None
+        if result_path.is_file():
+            try:
+                result = json.loads(result_path.read_text())
+            except (ValueError, OSError):
+                result = None
+        print(f"\n{'=' * 70}", flush=True)
+        print(f"[ci-local] job section: {job}", flush=True)
+        print(f"{'=' * 70}", flush=True)
+        if log_path.is_file():
+            sys.stdout.write(log_path.read_text())
+            sys.stdout.flush()
+        if result is not None:
+            failures.extend(result["failures"])
+            setup_errors.extend(result["setup_errors"])
+            skipped.extend(result["skipped"])
+            skipped_by_request.extend(result["skipped_by_request"])
+            skipped_by_scope.extend(result["skipped_by_scope"])
+            skipped_tier.extend(result["skipped_tier"])
+            not_run.extend(result["not_run"])
+            timings.extend((n, s, r) for n, s, r in result["timings"])
+        elif job in killed:
+            not_run.append(f"[{job}] (cancelled: fail-fast after another job failed)")
+        else:
+            failures.append(f"[{job}] (no verdict; exited {outcomes[job]})")
+
+    print(f"\nconcurrent jobs wall time: {wall:.1f}s ({', '.join(selected)})",
+          flush=True)
+    shutil.rmtree(tmp, ignore_errors=True)
+    return _report(failures, setup_errors, skipped, skipped_by_request,
+                   skipped_by_scope, skipped_tier, not_run, timings,
+                   cas_log, cas_log_is_artifact, selected)
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("--job", action="append", default=[],
@@ -669,6 +1085,10 @@ def main(argv: list[str] | None = None) -> int:
                    help="also run toolchain/dependency install steps")
     p.add_argument("--fail-fast", action="store_true",
                    help="stop at the first failing step (the gate's default)")
+    p.add_argument("--parallel", action="store_true",
+                   help="run each selected job concurrently in its own process "
+                        "group and its own checkout (AGAST #5057); ignored with "
+                        "a single job or --dry-run")
     p.add_argument("--no-likely-first", action="store_true",
                    help="do not run the likely-failing ritz0 test files first "
                         "(AGAST #3456); run every step as declared")
@@ -783,6 +1203,9 @@ def main(argv: list[str] | None = None) -> int:
                 # change breaks, so run the boots first (AGAST #5064).
                 boots_likely = True
     plan_skip = args.skip + scoped_out
+    if args.parallel and len(selected) > 1 and not args.dry_run:
+        return _run_jobs_parallel(selected, chosen, args, scoped_out, plan_skip,
+                                  boots_likely, cas_log, cas_log_is_artifact)
     early, rest = ([], None) if args.no_likely_first else \
         plan_likely_first(chosen, plan_skip)
     ran_early = {s.name for s in early}

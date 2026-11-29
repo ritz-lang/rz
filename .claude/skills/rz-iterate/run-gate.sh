@@ -319,12 +319,17 @@ fi
 # `make smoke` first (AGAST #1803): a fully broken commit fails in ~2 min, not
 # ~26.  main.yml's bootstrap job also starts with "Smoke"; ci-local skips it
 # (`--skip Smoke`, AGAST #1897) rather than pay ~30 s to run it again.
-# build-all runs first (main.yml order): ~30 s on a warm CAS, so a broken
-# ecosystem package fails before the long bootstrap job (AGAST #2141).
-# test-all (`./rz test --all`) runs next (AGAST #3969, Aaron 2026-11-18): a
-# package test break fails the gate, not CI after the push to main.  It is
-# main.yml's own job, so CI and the gate run the same command, on the CAS
-# build-all just warmed; one `PKG <VERDICT> <id>` line per package.
+# build-all, test-all and bootstrap then run concurrently (--parallel, AGAST
+# #5057): GitHub runs the jobs in parallel on separate runners, so the gate's
+# wall time is its slowest job, not their sum.  `--parallel` gives each job its
+# own git checkout for the same reason a separate runner does: in one tree,
+# build-all rebuilt harland.elf with ritz0 while bootstrap's boot asserted the
+# manifest named ritz1 (a red step neither job produces alone).  build-all's
+# `rz build --all` (~30 s on a warm CAS) fails a broken ecosystem package early
+# (AGAST #2141); test-all
+# (`./rz test --all`) fails a package test break in the gate, not CI after the
+# push to main (AGAST #3969); one `PKG <VERDICT> <id>` line per package.  The
+# shared CAS singleflights a module built by two jobs at once.
 #
 # The base (AGAST #4027): ci-local --diff-base skips "ritz0 unit tests" when
 # no change since it can reach that step (tools/ritz0_scope.py; it prints
@@ -334,7 +339,7 @@ fi
 BASE="${RZ_GATE_BASE:-}"
 [[ -n "$BASE" ]] || BASE="$(git -C "$WT" merge-base origin/main HEAD 2>/dev/null)" || BASE=""
 BASE="$(git -C "$WT" rev-parse --verify --quiet "${BASE:-none}^{commit}" 2>/dev/null)" || BASE=""
-CMD="${RZ_GATE_CMD:-rm -rf projects/ritz/.regression projects/ritz/ritz1/build && make -C projects/ritz smoke && make -C projects/ritz ci-local ARGS=\"--fail-fast --skip Smoke ${BASE:+--diff-base $BASE }--job build-all --job test-all --job bootstrap\"}"
+CMD="${RZ_GATE_CMD:-rm -rf projects/ritz/.regression projects/ritz/ritz1/build && make -C projects/ritz smoke && make -C projects/ritz ci-local ARGS=\"--fail-fast --parallel --skip Smoke ${BASE:+--diff-base $BASE }--job build-all --job test-all --job bootstrap\"}"
 UNIT="ritz-gate-$NAME"
 TREE="$GATES/.trees/$UNIT"
 # The gate's own exec-able TMPDIR, beside its checkout (AGAST #3704).
