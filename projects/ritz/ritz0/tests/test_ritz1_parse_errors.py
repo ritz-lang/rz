@@ -28,7 +28,7 @@ from pathlib import Path
 import pytest
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
-RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
+RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
 
 
 def _compile(ritz1: Path, tmp_path: Path, source: str, name: str = "case"):

@@ -249,12 +249,12 @@ HARNESS = Step(
 
 # Measured 2026-11-19 (AGAST #4206), as HARNESS, over a cold
 # `scripts/regression.sh --no-baseline-cache` with RITZ_VERIFY_IR=1 (CI's).
-# Its binaries were built by the step before it ("Build ritz1 +
+# Its binaries were built by the step before it ("Build ritz1_bootstrap +
 # ritz1_selfhosted"), so their sources are inputs too: Stage 2/4's make stats
 # them (the %file trace sees it), and a change to them changes what the
 # binaries accept.
 REGRESSION = Step(
-    "Differential corpus regression (ritz0 vs ritz1 vs self-hosted)",
+    "Differential corpus regression (ritz0 vs ritz1_bootstrap vs self-hosted)",
     reads=("projects/ritz/ritz0/",
            "projects/ritz/ritz0/test_runner.py",
            "projects/ritz/ritz1/",
@@ -720,7 +720,7 @@ def decide(repo: Path, base: str | None, step: Step = RITZ0) -> Decision:
 #   strace -f -qq -y -s 512 -e trace=%file,execve -o /tmp/r.strace \
 #       env RITZ_VERIFY_IR=1 ./scripts/regression.sh --no-baseline-cache
 #   python3 tools/ritz0_scope.py --audit "Differential corpus regression \
-#       (ritz0 vs ritz1 vs self-hosted)" /tmp/r.strace
+#       (ritz0 vs ritz1_bootstrap vs self-hosted)" /tmp/r.strace
 #
 # It names every repo path the step opened, stat'd or exec'd (a change to it
 # must run the step), probed and did not find, or listed (adding one there

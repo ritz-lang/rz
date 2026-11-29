@@ -180,13 +180,13 @@ cmd_of() {
         # red at [Test every package with ritz1]).  A compiler whose
         # known-failures/ `build` entries excuse the package is skipped, as
         # `rz build --all` excuses it; the ritz1 tests are skipped on a ritz1
-        # `build` or `parity` entry, as `rz test --all --compiler ritz1`
+        # `build` or `parity` entry, as `rz test --all --compiler ritz1_bootstrap`
         # excuses them.  The plan's ritz1-bootstrap built the compilers first.
         # An excluded top-level package's own gate (#4813): pkg:'s
         # three-compiler build is the sweep its exclusion keeps it out of.
         entry:*)          echo "make -C projects/${1#entry:} test" ;;
         pkg:*)            local p="${1#pkg:}"
-                          echo "rc=0; for c in ritz0 ritz1 ritz1_selfhosted; do if python3 projects/ritz/tools/known_failures.py list --gate build --compiler \$c | cut -f1 | grep -qxF '$p'; then echo \"$p: build under \$c excused by known-failures/\"; else ./rz build $p --compiler \$c || rc=1; fi; done; ./rz test $p || rc=1; if { python3 projects/ritz/tools/known_failures.py list --gate build --compiler ritz1; python3 projects/ritz/tools/known_failures.py list --gate parity --compiler ritz1; } | cut -f1 | grep -qxF '$p'; then echo \"$p: tests under ritz1 excused by known-failures/\"; else ./rz test $p --compiler ritz1 || rc=1; fi; exit \$rc" ;;
+                          echo "rc=0; for c in ritz0 ritz1_bootstrap ritz1_selfhosted; do if python3 projects/ritz/tools/known_failures.py list --gate build --compiler \$c | cut -f1 | grep -qxF '$p'; then echo \"$p: build under \$c excused by known-failures/\"; else ./rz build $p --compiler \$c || rc=1; fi; done; ./rz test $p || rc=1; if { python3 projects/ritz/tools/known_failures.py list --gate build --compiler ritz1_bootstrap; python3 projects/ritz/tools/known_failures.py list --gate parity --compiler ritz1_bootstrap; } | cut -f1 | grep -qxF '$p'; then echo \"$p: tests under ritz1 excused by known-failures/\"; else ./rz test $p --compiler ritz1_bootstrap || rc=1; fi; exit \$rc" ;;
         skill:*)          local d=".claude/skills/${1#skill:}"
                           # A test that starts real units (test-*-systemd.sh)
                           # runs through room-unit.sh: rooms may not call

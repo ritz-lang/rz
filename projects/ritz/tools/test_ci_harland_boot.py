@@ -127,7 +127,7 @@ def _tier1_steps() -> list[tuple[str, dict]]:
 
 
 def test_tier1_boot_steps_are_found():
-    """The build-all boot and the ritz1/ritz1_selfhosted ones (#1848)."""
+    """The build-all boot and the ritz1_bootstrap/ritz1_selfhosted ones (#1848)."""
     assert len(_tier1_steps()) == 3, [s.get("name") for _, s in _tier1_steps()]
 
 
@@ -138,7 +138,7 @@ def test_tier1_boot_steps_are_found():
 def test_tier1_boot_step_does_not_cut_a_loaded_boot_short(job, step):
     """AGAST #5030. BOOT_STALL (a serial log idle 90 s) is what fails a hung
     boot; BOOT_TIMEOUT only bounds one that keeps printing. A gate host under
-    load ran the ritz1 image's native boot past a 120 s cap at `persist` and
+    load ran the ritz1_bootstrap image's native boot past a 120 s cap at `persist` and
     went red, though the boot was still progressing: on 2 contended cores the
     native boot alone took 204-355 s, every run passing. A step may not cap a
     boot below the script's default, which is sized for a loaded host."""
@@ -1032,18 +1032,18 @@ def test_missing_build_output_is_a_failure_not_a_setup_error(tree):
 
 
 # --------------------------------------------------------------------------
-# AGAST #1848 (M2.2): the boot again, on the image ritz1 builds
+# AGAST #1848 (M2.2): the boot again, on the image ritz1_bootstrap builds
 # --------------------------------------------------------------------------
 #
-# main.yml's bootstrap job builds ritz1 and ritz1_selfhosted, so it builds the
+# main.yml's bootstrap job builds ritz1_bootstrap and ritz1_selfhosted, so it builds the
 # OS image once per compiler (build_os.sh) and boots each with COMPILER=<name>.
 # COMPILER makes the boot consume out/<compiler>/<profile>/ read-only and
 # refuse (os_build.py check) an image whose MANIFEST names another compiler or
 # a different source tree. Without that check, a stale image would boot and
 # pass as "<name>'s image" while <name> had built nothing.
 
-COMPILERS = ("ritz1", "ritz1_selfhosted")
-BUILD_STEP = "Build ritz1 + ritz1_selfhosted"
+COMPILERS = ("ritz1_bootstrap", "ritz1_selfhosted")
+BUILD_STEP = "Build ritz1_bootstrap + ritz1_selfhosted"
 
 
 # --------------------------------------------------------------------------
@@ -1140,8 +1140,8 @@ def test_each_boot_keeps_its_own_serial_logs_and_they_are_uploaded():
 
 @pytest.mark.integration
 def test_image_built_by_the_compiler_passes(tree):
-    _plant_image(tree["root"], "ritz1")
-    r = _run(tree, PASSED, env_extra={"COMPILER": "ritz1"})
+    _plant_image(tree["root"], "ritz1_bootstrap")
+    r = _run(tree, PASSED, env_extra={"COMPILER": "ritz1_bootstrap"})
     assert r.returncode == 0, r.stdout + r.stderr
 
 
@@ -1149,21 +1149,21 @@ def test_image_built_by_the_compiler_passes(tree):
 def test_image_built_by_another_compiler_fails(tree):
     """A boot under COMPILER refuses an image whose MANIFEST names another
     compiler (AGAST #5062's out/ directory is the compiler)."""
-    _plant_image(tree["root"], "ritz1")
-    out = tree["root"] / "out" / "ritz1" / "debug" / "MANIFEST"
+    _plant_image(tree["root"], "ritz1_bootstrap")
+    out = tree["root"] / "out" / "ritz1_bootstrap" / "debug" / "MANIFEST"
     record = json.loads(out.read_text())
     record["compiler"] = "ritz0"
     out.write_text(json.dumps(record))
-    r = _run(tree, PASSED, env_extra={"COMPILER": "ritz1"})
+    r = _run(tree, PASSED, env_extra={"COMPILER": "ritz1_bootstrap"})
     assert r.returncode == 1, r.stdout + r.stderr
-    assert "was built by ritz0, not ritz1" in r.stdout + r.stderr
+    assert "was built by ritz0, not ritz1_bootstrap" in r.stdout + r.stderr
 
 
 @pytest.mark.integration
 def test_image_without_a_manifest_fails(tree):
-    _plant_image(tree["root"], "ritz1")
-    (tree["root"] / "out" / "ritz1" / "debug" / "MANIFEST").unlink()
-    r = _run(tree, PASSED, env_extra={"COMPILER": "ritz1"})
+    _plant_image(tree["root"], "ritz1_bootstrap")
+    (tree["root"] / "out" / "ritz1_bootstrap" / "debug" / "MANIFEST").unlink()
+    r = _run(tree, PASSED, env_extra={"COMPILER": "ritz1_bootstrap"})
     assert r.returncode == 1, r.stdout + r.stderr
     assert "no MANIFEST" in r.stdout + r.stderr
 

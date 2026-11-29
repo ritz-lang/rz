@@ -36,7 +36,7 @@ from test_index_through_reference import HEADER, KINDS, SCALARS, STRUCTS, _strin
 
 compile_with = for_header.compile_with
 
-COMPILERS = ["ritz0", "ritz1", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
 
 
 def _main(setup: str, body: str) -> str:

@@ -33,7 +33,7 @@ from test_ref_into_value import _assert_refused, _run
 
 pytestmark = pytest.mark.integration
 
-COMPILERS = ["ritz0", "ritz1", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
 
 NO_ELSE = ("an `if` with no `else` has no value when its condition is false, so it "
            "cannot be used as a value here; add an `else` arm")
@@ -201,7 +201,7 @@ fn main() -> i32
 
 def _value_rows():
     for row in VALUE_ROWS:
-        for compiler in ["ritz1", "ritz1_selfhosted"]:
+        for compiler in ["ritz1_bootstrap", "ritz1_selfhosted"]:
             yield pytest.param(compiler, row, id=f"{row}-{compiler}")
 
 

@@ -113,9 +113,9 @@ def _expand(cmd: str, env: dict[str, str]) -> str:
 RZ_STEPS = {
     "Build workspace": ("./rz build --all", "./rz build --all"),
     "Test workspace": ("./rz test --all -j 24", "./rz test --all -j {nproc}"),
-    "Test every package with ritz1": (
-        "./rz test --all --compiler ritz1 -j 24",
-        "./rz test --all --compiler ritz1 -j {nproc}",
+    "Test every package with ritz1_bootstrap": (
+        "./rz test --all --compiler ritz1_bootstrap -j 24",
+        "./rz test --all --compiler ritz1_bootstrap -j {nproc}",
     ),
 }
 

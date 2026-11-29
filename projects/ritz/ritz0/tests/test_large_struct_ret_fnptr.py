@@ -26,7 +26,7 @@ import pytest
 from test_large_struct_param import BIG_T, MID, _ll
 from test_ritz1_large_struct_ret import _assert_no_libc_mem, _link_run, _o2_object
 
-COMPILERS = ("ritz0", "ritz1")
+COMPILERS = ("ritz0", "ritz1_bootstrap")
 
 FNPTR_RET = (
     MID
@@ -156,7 +156,7 @@ def test_sret_fn_pointer_runs_at_O2(ritz1_bin, tmp_path, compiler):
     obj = _o2_object(ll)
     _assert_no_libc_mem(obj)
     exe = tmp_path / f"fnptr_ret_{compiler}"
-    assert _link_run([obj], exe, with_start=(compiler == "ritz1")) == 42
+    assert _link_run([obj], exe, with_start=(compiler == "ritz1_bootstrap")) == 42
 
 
 @pytest.mark.integration
@@ -170,7 +170,7 @@ def test_sret_fn_pointer_non_identifier_callee_runs_at_O2(
     obj = _o2_object(ll)
     _assert_no_libc_mem(obj)
     exe = tmp_path / f"indexed_ret_{compiler}"
-    assert _link_run([obj], exe, with_start=(compiler == "ritz1")) == 42
+    assert _link_run([obj], exe, with_start=(compiler == "ritz1_bootstrap")) == 42
 
 
 @pytest.mark.integration
@@ -181,7 +181,7 @@ def test_deref_addr_byval_arg_runs_at_O2(ritz1_bin, tmp_path, compiler):
     obj = _o2_object(ll)
     _assert_no_libc_mem(obj)
     exe = tmp_path / f"deref_addr_{compiler}"
-    assert _link_run([obj], exe, with_start=(compiler == "ritz1")) == 42
+    assert _link_run([obj], exe, with_start=(compiler == "ritz1_bootstrap")) == 42
 
 
 # AGAST #1747: monomorph clones a generic fn's body; the clone must keep a
@@ -203,7 +203,7 @@ pub fn main() -> i32
 
 @pytest.mark.integration
 def test_indexed_callee_survives_generic_clone(ritz1_bin, tmp_path):
-    ll = _ll("ritz1", tmp_path, "generic_indexed", GENERIC_INDEXED)
+    ll = _ll("ritz1_bootstrap", tmp_path, "generic_indexed", GENERIC_INDEXED)
     text = ll.read_text()
     body = text.split("define internal i32 @apply_indexed$i64(", 1)[1]   # AGAST #4609
     body = body.split("\n}", 1)[0]

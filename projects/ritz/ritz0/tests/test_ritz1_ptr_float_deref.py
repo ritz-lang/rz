@@ -39,7 +39,7 @@ RITZ_ROOT = Path(__file__).resolve().parents[2]
 SELFHOSTED_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_selfhosted"
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 
-COMPILERS = ["ritz0", "ritz1", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
 
 # Covers `*p`, `*(p + i)`, a param, a global, a compare, a binop and a
 # store-then-reload that would expose a too-wide load.
@@ -172,7 +172,7 @@ def binaries(ritz1_bin):
     assert SELFHOSTED_BIN.exists(), (
         f"{SELFHOSTED_BIN} missing; run `make -C ritz1 bootstrap`"
     )
-    return {"ritz0": None, "ritz1": ritz1_bin, "ritz1_selfhosted": SELFHOSTED_BIN}
+    return {"ritz0": None, "ritz1_bootstrap": ritz1_bin, "ritz1_selfhosted": SELFHOSTED_BIN}
 
 
 @pytest.mark.integration
@@ -205,7 +205,7 @@ def test_ptr_float_deref_ir_loads_float(ritz1_bin, tmp_path, t, llty):
     src = tmp_path / f"pfd_ir_{t}.ritz"
     src.write_text(PROG.format(t=t))
     ll = tmp_path / f"pfd_ir_{t}.ll"
-    comp = _compile("ritz1", ritz1_bin, src, ll)
+    comp = _compile("ritz1_bootstrap", ritz1_bin, src, ll)
     assert comp.returncode == 0, comp.stderr[-2000:]
     ir = ll.read_text()
     m = re.search(rf"define [^\n]*{test_ir.symbol('first')}\(.*?\n}}\n", ir, re.S)

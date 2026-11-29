@@ -20,7 +20,7 @@ pytestmark = pytest.mark.integration
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
-RITZ1 = RITZ_ROOT / "ritz1" / "build" / "ritz1"
+RITZ1 = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
 
 PROGRAM = """\
 var G: [4]i64

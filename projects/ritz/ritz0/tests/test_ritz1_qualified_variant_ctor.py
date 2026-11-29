@@ -38,7 +38,7 @@ from ritz0_inproc import run_ritz0
 from test_ritz1_builtin_struct_shadow import _run_pkg
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
-RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
+RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
 # Build product, not a tracked file — see test_ritz1_ptr_arith_chain.py.
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 
@@ -498,7 +498,7 @@ def _compile(compiler: str, tmp_path: Path, name: str, program: str):
 def _link(compiler: str, tmp_path: Path, name: str, ll: Path) -> Path:
     exe = tmp_path / f"{name}_{compiler}"
     link_cmd = ["clang", str(ll), "-o", str(exe), "-nostdlib"]
-    if compiler == "ritz1":
+    if compiler == "ritz1_bootstrap":
         link_cmd.insert(1, str(RITZ_START))
     link = fast_link.clang(link_cmd, cwd=tmp_path, capture_output=True, text=True)
     assert link.returncode == 0, (
@@ -526,11 +526,11 @@ def test_ritz0_is_the_oracle(tmp_path, name):
 @pytest.mark.integration
 @pytest.mark.parametrize("name", sorted(RUNNABLE))
 def test_ritz1_qualified_variant_ctor(ritz1_bin, tmp_path, name):
-    assert _run("ritz1", tmp_path, name, RUNNABLE[name]) == EXPECTED
+    assert _run("ritz1_bootstrap", tmp_path, name, RUNNABLE[name]) == EXPECTED
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap"])
 def test_strview_repro(ritz1_bin, tmp_path, compiler):
     assert _run_pkg(compiler, tmp_path, "strview_repro", STRVIEW_REPRO) == EXPECTED
 
@@ -539,7 +539,7 @@ def test_strview_repro(ritz1_bin, tmp_path, compiler):
 @pytest.mark.parametrize("name", sorted(FAIL_CLOSED))
 def test_ritz1_fails_closed(ritz1_bin, tmp_path, name):
     program, needle, msg = FAIL_CLOSED[name]
-    comp, ll = _compile("ritz1", tmp_path, name, program)
+    comp, ll = _compile("ritz1_bootstrap", tmp_path, name, program)
     assert comp.returncode != 0, f"ritz1 accepted {name}"
     assert not ll.exists(), f"ritz1 wrote output for {name}"
     err = comp.stderr

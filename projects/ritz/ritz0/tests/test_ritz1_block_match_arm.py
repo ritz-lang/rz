@@ -39,7 +39,7 @@ import fast_link
 from ritz0_inproc import run_ritz0
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
-RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
+RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
 # Build product, not a tracked file (see test_ritz1_ptr_arith_chain.py).
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 
@@ -278,7 +278,7 @@ def _run(compiler: str, tmp_path: Path, name: str):
     )
     exe = work / "main"
     link_cmd = ["clang", str(ll), "-o", str(exe), "-nostdlib"]
-    if compiler == "ritz1":
+    if compiler == "ritz1_bootstrap":
         link_cmd.insert(2, str(RITZ_START))
     link = fast_link.clang(link_cmd, cwd=work, capture_output=True, text=True, timeout=60)
     assert link.returncode == 0, (
@@ -304,7 +304,7 @@ def test_ritz0_is_the_oracle(tmp_path, name):
 @pytest.mark.parametrize("name", sorted(PROGRAMS))
 def test_ritz1_block_match_arm(ritz1_bin, tmp_path, name):
     """AGAST #1454 / #1617. Before the fix these died with `cannot parse item`."""
-    _check(_run("ritz1", tmp_path, name), name)
+    _check(_run("ritz1_bootstrap", tmp_path, name), name)
 
 
 @pytest.mark.integration
@@ -315,7 +315,7 @@ def test_ritz1_compiles_os_env(ritz1_bin, tmp_path):
     (S-ERR-3); its block-arm shape is covered by STRVIEW_BLOCK.
     """
     comp, ll, _ = _compile(
-        "ritz1", tmp_path, "os_env", "", RITZ_ROOT / "ritzlib" / "os" / "env.ritz"
+        "ritz1_bootstrap", tmp_path, "os_env", "", RITZ_ROOT / "ritzlib" / "os" / "env.ritz"
     )
     assert comp.returncode == 0 and ll.exists(), (
         f"ritz1 refused ritzlib/os/env.ritz:\n{comp.stdout[-2000:]}\n{comp.stderr[-2000:]}"
@@ -326,7 +326,7 @@ def test_ritz1_compiles_os_env(ritz1_bin, tmp_path):
 @pytest.mark.integration
 @pytest.mark.parametrize("name", sorted(MALFORMED))
 def test_ritz1_rejects_malformed_block_arm(ritz1_bin, tmp_path, name):
-    comp, ll, _ = _compile("ritz1", tmp_path, name, MALFORMED[name])
+    comp, ll, _ = _compile("ritz1_bootstrap", tmp_path, name, MALFORMED[name])
     assert comp.returncode != 0, (
         f"ritz1 accepted malformed arm {name!r}:\n{comp.stdout[-1000:]}"
     )

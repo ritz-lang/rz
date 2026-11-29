@@ -71,13 +71,13 @@ else
 fi
 
 # Exact delegation (anchored: nothing may follow the expected argv).
-expect build         0 '^ARGV: build p --compiler ritz1$'                  -- inws build p
-expect build-release 0 '^ARGV: build p --compiler ritz1 --release$'        -- inws build p --release
-expect test          0 '^ARGV: test p --compiler ritz1$'                   -- inws test p
-expect test-all      0 '^ARGV: test --all --compiler ritz1$'               -- inws test --all
-expect run           0 '^ARGV: run p --compiler ritz1$'                    -- inws run p
-expect run-release   0 '^ARGV: run p --compiler ritz1 --release$'          -- inws run p --release
-expect run-passthru  0 '^ARGV: run p --compiler ritz1 -- x -y --all$'      -- inws run p -- x -y --all
+expect build         0 '^ARGV: build p --compiler ritz1_bootstrap$'                  -- inws build p
+expect build-release 0 '^ARGV: build p --compiler ritz1_bootstrap --release$'        -- inws build p --release
+expect test          0 '^ARGV: test p --compiler ritz1_bootstrap$'                   -- inws test p
+expect test-all      0 '^ARGV: test --all --compiler ritz1_bootstrap$'               -- inws test --all
+expect run           0 '^ARGV: run p --compiler ritz1_bootstrap$'                    -- inws run p
+expect run-release   0 '^ARGV: run p --compiler ritz1_bootstrap --release$'          -- inws run p --release
+expect run-passthru  0 '^ARGV: run p --compiler ritz1_bootstrap -- x -y --all$'      -- inws run p -- x -y --all
 # `clean` is native (AGAST #5102): it must spawn nothing, checked below.
 # The child's stderr reaches ours.
 expect stderr        0 '^FAKE-STDERR$'                                     -- inws test p

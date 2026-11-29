@@ -37,7 +37,7 @@ import fast_link
 from ritz0_inproc import run_ritz0
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
-RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
+RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
 # Build product, not a tracked file — see test_ritz1_ptr_arith_chain.py.
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 
@@ -204,7 +204,7 @@ def _run(compiler: str, tmp_path: Path, name: str, program: str) -> int:
 
     exe = tmp_path / f"{name}_{compiler}"
     link_cmd = ["clang", str(ll), "-o", str(exe), "-nostdlib"]
-    if compiler == "ritz1":
+    if compiler == "ritz1_bootstrap":
         link_cmd.insert(2, str(RITZ_START))
     link = fast_link.clang(link_cmd, cwd=tmp_path, capture_output=True, text=True)
     assert link.returncode == 0, (
@@ -228,21 +228,21 @@ def test_ritz0_is_the_oracle(tmp_path, name):
 @pytest.mark.parametrize("name", sorted(BROKEN_FORMS))
 def test_ritz1_accepts_array_literal_trailing_comma(ritz1_bin, tmp_path, name):
     """AGAST #1507. Before the fix each of these was a ritz1 parse error."""
-    assert _run("ritz1", tmp_path, name, BROKEN_FORMS[name]) == 3
+    assert _run("ritz1_bootstrap", tmp_path, name, BROKEN_FORMS[name]) == 3
 
 
 @pytest.mark.integration
 @pytest.mark.parametrize("name", sorted(WORKING_FORMS))
 def test_ritz1_already_working_array_forms(ritz1_bin, tmp_path, name):
     """Adjacent array/call forms that parsed before the fix must still parse."""
-    assert _run("ritz1", tmp_path, name, WORKING_FORMS[name]) == 3
+    assert _run("ritz1_bootstrap", tmp_path, name, WORKING_FORMS[name]) == 3
 
 
 @pytest.mark.integration
 @pytest.mark.parametrize("name", sorted(MALFORMED_FORMS))
 def test_ritz1_rejects_malformed_array_commas(ritz1_bin, tmp_path, name):
     """Only one trailing comma after at least one element is legal."""
-    comp, ll = _compile("ritz1", tmp_path, name, MALFORMED_FORMS[name])
+    comp, ll = _compile("ritz1_bootstrap", tmp_path, name, MALFORMED_FORMS[name])
     assert comp.returncode != 0, (
         f"ritz1 accepted malformed array literal {name!r}:\n{comp.stdout[-1000:]}"
     )
@@ -261,7 +261,7 @@ def _const_initializer(ll: Path, name: str) -> str:
 def test_ritz1_const_table_trailing_comma(ritz1_bin, tmp_path, name):
     """AGAST #1507 — the cryptosec shape. Before the fix: parse error, exit 1."""
     program, glob, expected = CONST_FORMS[name]
-    comp, ll = _compile("ritz1", tmp_path, name, program)
+    comp, ll = _compile("ritz1_bootstrap", tmp_path, name, program)
     assert comp.returncode == 0 and ll.exists(), (
         f"ritz1 failed to compile {name}:\n{comp.stdout[-2000:]}\n{comp.stderr[-2000:]}"
     )
@@ -272,7 +272,7 @@ def test_ritz1_const_table_trailing_comma(ritz1_bin, tmp_path, name):
 @pytest.mark.parametrize("name", sorted(CONST_WORKING_FORMS))
 def test_ritz1_const_table_without_trailing_comma(ritz1_bin, tmp_path, name):
     program, glob, expected = CONST_WORKING_FORMS[name]
-    comp, ll = _compile("ritz1", tmp_path, name, program)
+    comp, ll = _compile("ritz1_bootstrap", tmp_path, name, program)
     assert comp.returncode == 0 and ll.exists(), comp.stderr[-2000:]
     assert _const_initializer(ll, glob) == expected
 

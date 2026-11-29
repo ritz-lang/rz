@@ -43,7 +43,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 pytestmark = pytest.mark.integration
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
-RITZ1 = RITZ_ROOT / "ritz1" / "build" / "ritz1"
+RITZ1 = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
 
 SOURCE = "fn main() -> i32\n    0\n"
 TAG = "ritz1-exe-id-v1"
@@ -60,11 +60,11 @@ def _ritz1_built(ritz1_bin):
 def aged_ritz1(tmp_path_factory, _ritz1_built) -> Path:
     """A private copy of ritz1 whose ctime is old enough to be memoized.
 
-    Named "ritz1" so its cache namespace is the one these tests read.  The
+    Named "ritz1_bootstrap" so its cache namespace is the one these tests read.  The
     copy makes a fresh ctime, so wait (once per module) until it is over a
     second in the past, the memo's write rule.
     """
-    path = tmp_path_factory.mktemp("aged") / "ritz1"
+    path = tmp_path_factory.mktemp("aged") / "ritz1_bootstrap"
     shutil.copy2(RITZ1, path)
     path.chmod(0o755)
     wait = os.stat(path).st_ctime + 2.05 - time.time()
@@ -75,7 +75,7 @@ def aged_ritz1(tmp_path_factory, _ritz1_built) -> Path:
 
 def _copy(src: Path, dst_dir: Path) -> Path:
     dst_dir.mkdir(parents=True, exist_ok=True)
-    dst = dst_dir / "ritz1"
+    dst = dst_dir / "ritz1_bootstrap"
     shutil.copy2(src, dst)
     dst.chmod(0o755)
     return dst
@@ -83,7 +83,7 @@ def _copy(src: Path, dst_dir: Path) -> Path:
 
 def _memo_path(cache: Path, binary: Path) -> Path:
     st = os.stat(binary)
-    return cache / "ritz1" / "exe-id" / f"{st.st_dev:016x}-{st.st_ino:016x}"
+    return cache / "ritz1_bootstrap" / "exe-id" / f"{st.st_dev:016x}-{st.st_ino:016x}"
 
 
 def _memo_prefix(binary: Path) -> str:
@@ -153,7 +153,7 @@ def _compiler_hash(binary: Path, work: Path, cache: Path, name: str = "unit") ->
     old = os.environ.get("RITZ_CACHE_DIR")
     os.environ["RITZ_CACHE_DIR"] = str(cache)
     try:
-        sig = sig_path_for(work / f"{name}.ritz", "ritz1")
+        sig = sig_path_for(work / f"{name}.ritz", "ritz1_bootstrap")
     finally:
         if old is None:
             del os.environ["RITZ_CACHE_DIR"]

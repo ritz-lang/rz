@@ -20,7 +20,7 @@ higher just wastes time.
 
 | Level | Command (run from `projects/ritz/`) | Time | Use when |
 |---|---|---|---|
-| **1. Quick** | `make -C ritz1 ritz1 && python3 tools/run_regression_matrix.py --compiler ritz1 --tests <pattern>` | 5–15 s | Inner-loop iteration on a single failing test |
+| **1. Quick** | `make -C ritz1 ritz1_bootstrap && python3 tools/run_regression_matrix.py --compiler ritz1_bootstrap --tests <pattern>` | 5–15 s | Inner-loop iteration on a single failing test |
 | **2. ritz1 full** | `make matrix` | 30–60 s | Pre-commit, no self-hosting concerns |
 | **3. Full matrix** | `make matrix-full` | 4–5 min | Pre-push, OR after touching anything that affects ritz1's own codegen |
 | **4. Pristine** | `make -C ritz1 clean && make -C ritz1 bootstrap && python3 tools/run_regression_matrix.py` | ~5 min | Debugging "is this real or stale build?" — last resort |
@@ -56,7 +56,7 @@ These are not suggestions:
 1. **Never `make clean` to "make sure it works."** Make's dependency tracking
    is correct. If incremental gives different results from clean, that is a
    Makefile bug to file and fix, not paper over.
-2. **Build `ritz1` with `make -C ritz1 ritz1`.** It is the only build path
+2. **Build `ritz1` with `make -C ritz1 ritz1_bootstrap`.** It is the only build path
    (`ritz1/compile.sh`, which recompiled every file each time, was deleted
    by AGAST #3912).
 3. **Don't bootstrap selfhost unless you actually need to.** Self-hosting takes
@@ -131,7 +131,7 @@ bench/compile.sh --compiler ritz0,ritz1 --repeat 3 --json /tmp/compile.json
 
 | Operation | Time |
 |---|---|
-| `make -C ritz1 ritz1` from clean | 42 s |
+| `make -C ritz1 ritz1_bootstrap` from clean | 42 s |
 | `make -C ritz1 bootstrap` (ritz1 already built) | 3 m 6 s |
 | One ritz1 source file via ritz0 (`emitter.ritz`, 1700 lines) | 2.4 s |
 | One ritz1 source file via **ritz1** (same file) | 12.4 s |
@@ -156,7 +156,7 @@ stops before anything reads the AST. It prints the wall time to stderr and
 exits 0, writing no `.ll` and no sig:
 
 ```sh
-RITZ1_PARSE_ONLY=1 ritz1/build/ritz1 ritz1/src/main.ritz -o /tmp/parse-only.ll
+RITZ1_PARSE_ONLY=1 ritz1/build/ritz1_bootstrap ritz1/src/main.ritz -o /tmp/parse-only.ll
 # ritz1 parse-only: path=ritz1/src/main.ritz lex_ns=1546251 parse_ns=353743151
 ```
 
@@ -172,7 +172,7 @@ cd projects/ritz
 # Build ritz1 at the base commit and at the change (two worktrees, or
 # `git checkout` one at a time), then run the same command under each:
 for i in 1 2 3; do
-  RITZ1_PARSE_ONLY=1 ritz1/build/ritz1 ritz1/src/main.ritz -o /tmp/parse-only.ll
+  RITZ1_PARSE_ONLY=1 ritz1/build/ritz1_bootstrap ritz1/src/main.ritz -o /tmp/parse-only.ll
 done
 ```
 
@@ -226,7 +226,7 @@ You're running an old `ritz1_selfhosted` binary. Either:
 - Run level 3 (`make matrix-full`) — rebuilds selfhost incrementally, or
 - Manually: `make -C ritz1 bootstrap`
 
-The selfhost binary doesn't auto-rebuild from `make -C ritz1 ritz1` (which only
+The selfhost binary doesn't auto-rebuild from `make -C ritz1 ritz1_bootstrap` (which only
 rebuilds `ritz1`).
 
 ### "ritz0 fails on a file the rest of the build needs"
@@ -269,10 +269,10 @@ suspect codegen, and reach for the A/B in
 
 ### "The matrix passes locally but fails in CI"
 
-Check that your local `ritz1/build/ritz1` is from the **current** source tree
-and not a stale copy. `ls -la ritz1/build/ritz1` and compare its mtime against
+Check that your local `ritz1/build/ritz1_bootstrap` is from the **current** source tree
+and not a stale copy. `ls -la ritz1/build/ritz1_bootstrap` and compare its mtime against
 `ritz1/src/`. If `ritz1` is older than any source, your level 1/2/3 was lying
-to you. Fix: `make -C ritz1 ritz1` again, then re-run.
+to you. Fix: `make -C ritz1 ritz1_bootstrap` again, then re-run.
 
 ---
 
@@ -283,7 +283,7 @@ The matrix runner has flags for every level above:
 | Flag | What it does |
 |---|---|
 | (no flags) | Run every `[[test]]` fn in every `ritz0/test/*.ritz` against all 3 compilers (~1 min at -j8) |
-| `--compiler ritz1` | Skip ritz0 and selfhost (~24 s) |
+| `--compiler ritz1_bootstrap` | Skip ritz0 and selfhost (~24 s) |
 | `--compiler ritz1_selfhosted` | Just selfhost (~33 s) |
 | `--tests <regex>` | Filter test FILE names (every fn in a selected file runs) |
 | `--jobs N / -j N` | Parallel (file, compiler) cells; default min(8, nproc) |

@@ -105,7 +105,7 @@ def test_assert_in_test_helper_compiles(request, tmp_path, compiler):
 # the located error, not a parse error that refuses the whole file.
 # tools/test_assert_message_literal.py keeps the tree free of the form.
 
-ALL_THREE = ["ritz0", "ritz1", "ritz1_selfhosted"]
+ALL_THREE = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
 
 MSG_RULE = 'an assert message is a "..." literal: drop the `c`'
 

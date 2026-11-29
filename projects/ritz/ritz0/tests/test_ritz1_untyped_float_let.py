@@ -146,11 +146,11 @@ def test_ritz0_oracle(tmp_path, name):
 @pytest.mark.parametrize("name", sorted(CASES))
 def test_ritz1_untyped_float_let(ritz1_bin, tmp_path, name):
     program, want = CASES[name]
-    assert _run("ritz1", tmp_path, name, program) == want
+    assert _run("ritz1_bootstrap", tmp_path, name, program) == want
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap"])
 def test_untyped_int_let_unchanged(ritz1_bin, tmp_path, compiler):
     assert _run(compiler, tmp_path, "int_unchanged", INT_UNCHANGED) == 42
 

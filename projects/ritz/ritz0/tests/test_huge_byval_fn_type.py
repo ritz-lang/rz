@@ -28,7 +28,7 @@ from ritz0_inproc import run_ritz0
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 RITZ1_BUILD = RITZ_ROOT / "ritz1" / "build"
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
-COMPILERS = ["ritz0", "ritz1", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
 
 # 1073741825 i32s: 4 GiB + 4 bytes, the smallest i32 array past the limit.
 _H = "struct H\n    a: [1073741825]i32\n\n"

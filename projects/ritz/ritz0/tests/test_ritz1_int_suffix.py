@@ -15,7 +15,7 @@ import pytest
 
 from test_ritz1_move_param import _compile, _run
 
-COMPILERS = ["ritz0", "ritz1", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
 
 # name -> (program, expected exit status)
 FORMS = {

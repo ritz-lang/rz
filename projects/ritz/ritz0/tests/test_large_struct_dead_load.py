@@ -13,7 +13,7 @@ After every sret call ritz1 loaded the result slot as a first-class value:
 expand it per leaf.  spire's lib/presenter/mod.ritz, with ~20 dead
 `load %Response` (a [65536 x i8] body each), ran clang -O2 past build.py's
 300 s bound and out of memory.  Five spire test files failed the same way
-(`./rz test spire --compiler ritz1`).
+(`./rz test spire --compiler ritz1_bootstrap`).
 
 THE FIX
 
@@ -27,7 +27,7 @@ import pytest
 from test_large_struct_copy import _ll
 from test_ritz1_large_struct_ret import _o2_object
 
-COMPILERS = ("ritz0", "ritz1", "ritz1_selfhosted")
+COMPILERS = ("ritz0", "ritz1_bootstrap", "ritz1_selfhosted")
 
 # The shape of spire's Response: a 64 KB inline body.
 DECLS = """\

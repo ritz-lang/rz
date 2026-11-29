@@ -20,7 +20,7 @@ Usage:
     python3 tools/check_doc_examples.py DOC.md [DOC.md ...]
     python3 tools/check_doc_examples.py --list DOC.md      # no compiling
     python3 tools/check_doc_examples.py -v DOC.md          # per-block lines
-    python3 tools/check_doc_examples.py --compiler ritz1 DOC.md
+    python3 tools/check_doc_examples.py --compiler ritz1_bootstrap DOC.md
                         # or ritz1_selfhosted; see COMPILERS, known_failures
 
 Under ritz1 and ritz1_selfhosted (AGAST #3928) every rule below holds but
@@ -107,7 +107,7 @@ RITZ0 = RITZ_ROOT / "ritz0" / "ritz0.py"
 # run under this interpreter, so it has no binary to be missing.
 COMPILERS: dict[str, tuple[Path | None, str | None]] = {
     "ritz0": (None, None),
-    "ritz1": (RITZ_ROOT / "ritz1" / "build" / "ritz1", "make -C projects/ritz ritz1-bootstrap"),
+    "ritz1_bootstrap": (RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap", "make -C projects/ritz ritz1-bootstrap"),
     "ritz1_selfhosted": (
         RITZ_ROOT / "ritz1" / "build" / "ritz1_selfhosted",
         "make -C projects/ritz ritz1-bootstrap",
@@ -130,7 +130,7 @@ RITZ1_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.ll"
 #
 #     [[entry]]
 #     gate = "doc"
-#     compiler = "ritz1"                     # or ritz1_selfhosted
+#     compiler = "ritz1_bootstrap"                     # or ritz1_selfhosted
 #     unit = "LANGUAGE_SPEC.md 065c93f07ee5" # document file name, block digest
 #     reason = "float literal exponents don't lex"
 #     agast = 3929

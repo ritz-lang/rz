@@ -206,7 +206,7 @@ def _run(compiler: str, ritz1_bin, tmp_path: Path, name: str) -> int:
     ll, work = _compile(compiler, ritz1_bin, tmp_path, name)
     exe = work / "main"
     link_cmd = ["clang", str(ll), "-o", str(exe), "-nostdlib", "-no-pie"]
-    if compiler == "ritz1":
+    if compiler == "ritz1_bootstrap":
         link_cmd.insert(2, str(RITZ_START))
     link = fast_link.clang(link_cmd, cwd=work, capture_output=True, text=True)
     assert link.returncode == 0, (
@@ -226,7 +226,7 @@ def test_ritz0_is_the_oracle(tmp_path, name):
 @pytest.mark.parametrize("name", sorted(CASES))
 def test_ritz1_packed_const_initialiser_runs(ritz1_bin, tmp_path, name):
     """AGAST #4544. Before the fix: clang's packed'ness mismatch."""
-    assert _run("ritz1", ritz1_bin, tmp_path, name) == 3
+    assert _run("ritz1_bootstrap", ritz1_bin, tmp_path, name) == 3
 
 
 @pytest.mark.integration
@@ -234,7 +234,7 @@ def test_ritz1_packed_const_initialiser_runs(ritz1_bin, tmp_path, name):
 def test_ritz1_packed_const_initialiser_is_packed_ir(ritz1_bin, tmp_path, name):
     """The initialiser uses `<{ ... }>`, as the type declaration does."""
     pattern, want = PACKED_IR[name]
-    ll, _ = _compile("ritz1", ritz1_bin, tmp_path, name)
+    ll, _ = _compile("ritz1_bootstrap", ritz1_bin, tmp_path, name)
     hits = re.findall(pattern, plain_globals(ll.read_text()), re.MULTILINE)
     assert len(hits) == want, (
         f"{name}: expected {want} packed initialiser(s) matching {pattern!r}, "
@@ -247,7 +247,7 @@ def test_ritz1_packed_const_initialiser_is_packed_ir(ritz1_bin, tmp_path, name):
 @pytest.mark.integration
 def test_ritz1_unpacked_const_initialiser_stays_unpacked(ritz1_bin, tmp_path):
     """The control: a plain struct's constant must not gain a `<`."""
-    ll, _ = _compile("ritz1", ritz1_bin, tmp_path, "non_packed")
+    ll, _ = _compile("ritz1_bootstrap", ritz1_bin, tmp_path, "non_packed")
     text = plain_globals(ll.read_text())
     assert re.search(UNPACKED_IR, text, re.MULTILINE), (
         "non-packed global lost its plain `{ ... }` initialiser"

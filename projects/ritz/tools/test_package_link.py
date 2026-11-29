@@ -67,7 +67,7 @@ def _info(tmp_path: Path, profiles=("hosted",), deps=None) -> packages.PackageIn
 @pytest.mark.parametrize("key_flags,compiler,fp,needle", [
     ({"freestanding": True, "target_os": "harland", "clang": []}, "ritz0", "f" * 64,
      "no harland-"),
-    (None, "ritz1", "f" * 64, "packed by ritz0, this build uses ritz1"),
+    (None, "ritz1_bootstrap", "f" * 64, "packed by ritz0, this build uses ritz1"),
     (None, "ritz0", "e" * 64, "packed by ritz0 ffffffffffff, this ritz0 is eeeeeeeeeeee"),
 ])
 def test_the_cheap_checks_name_their_reason(tmp_path, key_flags, compiler, fp, needle):
@@ -358,7 +358,7 @@ def test_the_test_runner_links_the_archive(inst, tmp_path, monkeypatch):
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap"])
 def test_package_link_py_is_in_every_compiler_fingerprint(tmp_path, compiler):
     """package_link.py decides which objects a binary links, as
     build_pipeline.py does, so an edit to it must miss the CAS and relink."""
@@ -366,7 +366,7 @@ def test_package_link_py_is_in_every_compiler_fingerprint(tmp_path, compiler):
     (tmp_path / "ritz0").mkdir()
     (tmp_path / "ritz0" / "ritz0.py").write_text("# x")
     (tmp_path / "ritz1" / "build").mkdir(parents=True)
-    (tmp_path / "ritz1" / "build" / "ritz1").write_bytes(b"binary")
+    (tmp_path / "ritz1" / "build" / "ritz1_bootstrap").write_bytes(b"binary")
     (tmp_path / "package_link.py").write_text("# v1")
     before = compute_compiler_hash(tmp_path, compiler)
     (tmp_path / "package_link.py").write_text("# v2")

@@ -36,7 +36,7 @@ import pytest
 
 from test_ref_into_value import _compile, _run
 
-COMPILERS = ["ritz1", "ritz1_selfhosted"]
+COMPILERS = ["ritz1_bootstrap", "ritz1_selfhosted"]
 
 _PRE = "struct P\n    x: i32\n\nfn take(x: i32) -> i32\n    x\n\n"
 

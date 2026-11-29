@@ -13,7 +13,7 @@
 #   make build-<name>  - Build a specific package
 #   make test-<name>   - Build and test a specific package
 
-.PHONY: all test unit ritz ritz1 ritz1-bootstrap build clean list help valgrind regression regression-quick check-no-s-strings matrix matrix-full matrix-quick regen-check smoke
+.PHONY: all test unit ritz ritz1_bootstrap ritz1-bootstrap build clean list help valgrind regression regression-quick check-no-s-strings matrix matrix-full matrix-quick regen-check smoke
 
 PYTHON ?= python3
 VALGRIND ?= valgrind --error-exitcode=1 --leak-check=full -q
@@ -40,7 +40,7 @@ all: test
 # Run everything
 # AGAST #98: check-no-s-strings runs first so any resurrected s"..." literal
 # fails CI before we burn compile cycles on it.
-test: check-no-s-strings check-doc-examples check-manifest-spec unit tools-unit harness-selftest ritz ritz1 examples
+test: check-no-s-strings check-doc-examples check-manifest-spec unit tools-unit harness-selftest ritz ritz1_bootstrap examples
 	@echo "✓ All tests passed!"
 
 # AGAST #98 guard: ensure no s"..." span-string literals leak back in.
@@ -78,7 +78,7 @@ check-doc-examples:
 # known-failures/<ticket>.toml (#3963, #1834). ~1 s per compiler once built.
 .PHONY: check-doc-examples-ritz1
 check-doc-examples-ritz1: ritz1-bootstrap
-	@$(PYTHON) tools/check_doc_examples.py $(GATE_J) --compiler ritz1 $(DOC_EXAMPLE_DOCS)
+	@$(PYTHON) tools/check_doc_examples.py $(GATE_J) --compiler ritz1_bootstrap $(DOC_EXAMPLE_DOCS)
 	@$(PYTHON) tools/check_doc_examples.py $(GATE_J) --compiler ritz1_selfhosted $(DOC_EXAMPLE_DOCS)
 
 # docs/RITZ_TOML_SPEC.md is generated from manifest.py's schema, the one rz
@@ -334,23 +334,23 @@ ritz:
 	@echo "=== Running .ritz language tests ==="
 	@$(PYTHON) build.py ritz-tests
 
-# Build the ritz1 compiler with ritz0 (incremental; fails if ritz1 fails to compile).
+# Build the ritz1_bootstrap compiler with ritz0 (incremental; fails if ritz1 fails to compile).
 # This target used to run `build.py ritz1-tests`, a hardcoded list of 15 lexer
 # tests that had all moved to docs/archive/ritz1_old/ -- it skipped every file and
 # exited 0, so `make test` carried a gate that could not fail (AGAST #1485).
 # Those tests described a ritz1 that no longer exists and were deleted, not
 # repointed.  Keep this target defined and .PHONY: without it, the ritz1/
-# directory would satisfy `make ritz1` and it would report "Nothing to be done".
-ritz1:
-	@echo "=== Building ritz1 ==="
-	@$(MAKE) -j$(RITZ1_J) -C ritz1 ritz1
+# directory would satisfy `make ritz1_bootstrap` and it would report "Nothing to be done".
+ritz1_bootstrap:
+	@echo "=== Building ritz1_bootstrap ==="
+	@$(MAKE) -j$(RITZ1_J) -C ritz1 ritz1_bootstrap
 
-# Build ritz1 AND ritz1_selfhosted once, in parallel (AGAST #1802).  main.yml
-# runs this before pytest, so the ~80 module fixtures that `make -C ritz1 ritz1`
+# Build ritz1_bootstrap AND ritz1_selfhosted once, in parallel (AGAST #1802).  main.yml
+# runs this before pytest, so the ~80 module fixtures that `make -C ritz1 ritz1_bootstrap`
 # find it current instead of racing a cold serial build, and matrix-full and
 # regression.sh Stage 4 reuse both binaries.
 ritz1-bootstrap:
-	@echo "=== Building ritz1 + ritz1_selfhosted (-j$(RITZ1_J)) ==="
+	@echo "=== Building ritz1_bootstrap + ritz1_selfhosted (-j$(RITZ1_J)) ==="
 	@$(MAKE) -j$(RITZ1_J) -C ritz1 bootstrap
 
 # ritz1's unit suites: every ritz1/test/*.ritz is a [[test]] file importing
@@ -367,7 +367,7 @@ ritz1-unit:
 # makes the prerequisite a no-op; ~20 s per compiler.
 .PHONY: ritzlib-tests-ritz1
 ritzlib-tests-ritz1: ritz1-bootstrap
-	cd ../.. && ./rz test ritz/ritzlib/tests --compiler ritz1 $(GATE_J)
+	cd ../.. && ./rz test ritz/ritzlib/tests --compiler ritz1_bootstrap $(GATE_J)
 	cd ../.. && ./rz test ritz/ritzlib/tests --compiler ritz1_selfhosted $(GATE_J)
 
 # Every workspace package built by ritz1 (AGAST #4272) and ritz1_selfhosted
@@ -378,7 +378,7 @@ ritzlib-tests-ritz1: ritz1-bootstrap
 # built under each on 0a839f97: ~56 s / ~58 s cold, ~9 s warm, on 8 workers.
 .PHONY: build-all-ritz1
 build-all-ritz1: ritz1-bootstrap
-	cd ../.. && ./rz build --all --compiler ritz1 $(GATE_J)
+	cd ../.. && ./rz build --all --compiler ritz1_bootstrap $(GATE_J)
 	cd ../.. && ./rz build --all --compiler ritz1_selfhosted $(GATE_J)
 
 # Build and test all examples (always runs). The walk starts in examples/:
@@ -425,25 +425,25 @@ valgrind: build
 	@$(VALGRIND) examples/10_sleep/sleep 0.001
 	@echo "✓ All valgrind checks passed!"
 
-# Validation matrix: every [[test]] fn in ritz0/test/*.ritz × {ritz0, ritz1,
+# Validation matrix: every [[test]] fn in ritz0/test/*.ritz × {ritz0, ritz1_bootstrap,
 # ritz1_selfhosted}. Files are discovered, not listed, and a floor fails the
 # run if fewer fns executed than are on disk (AGAST #1371).
 # See docs/VALIDATION.md for the full validation workflow.
 #
 # Three escalating thoroughness levels:
-#   matrix-quick — incremental ritz1 build + ritz1-only matrix       (~30-60s)
+#   matrix-quick — incremental ritz1_bootstrap build + ritz1_bootstrap-only matrix       (~30-60s)
 #   matrix       — alias for matrix-quick (the common pre-commit gate)
-#   matrix-full  — incremental ritz1 + selfhost build + full matrix  (~4-5min)
+#   matrix-full  — incremental ritz1_bootstrap + selfhost build + full matrix  (~4-5min)
 #
 # DO NOT add a `clean` step here. Make's dep tracking is correct; if it
 # isn't, that's a Makefile bug. See docs/VALIDATION.md "Hard rules".
 matrix-quick: regen-check | _matrix_ritz1_built
-	@$(PYTHON) tools/run_regression_matrix.py --compiler ritz1 $(GATE_J)
+	@$(PYTHON) tools/run_regression_matrix.py --compiler ritz1_bootstrap $(GATE_J)
 
 matrix: matrix-quick
 
 matrix-full: regen-check | _matrix_ritz1_built
-	@echo "=== Full matrix (ritz0 + ritz1 + ritz1_selfhosted) ==="
+	@echo "=== Full matrix (ritz0 + ritz1_bootstrap + ritz1_selfhosted) ==="
 	@echo "    This will incrementally rebuild ritz1_selfhosted (~3 min if ritz1 source changed)."
 	@$(PYTHON) tools/run_regression_matrix.py --rebuild $(GATE_J)
 
@@ -489,10 +489,10 @@ regen-check:
 	  rm -rf $$TMPDIR ; \
 	  exit $$status
 
-# Internal: ensure ritz1 binary is up-to-date before running the matrix.
+# Internal: ensure ritz1_bootstrap binary is up-to-date before running the matrix.
 .PHONY: _matrix_ritz1_built
 _matrix_ritz1_built:
-	@$(MAKE) -j$(RITZ1_J) -C ritz1 ritz1 >/dev/null 2>&1 || $(MAKE) -j$(RITZ1_J) -C ritz1 ritz1
+	@$(MAKE) -j$(RITZ1_J) -C ritz1 ritz1_bootstrap >/dev/null 2>&1 || $(MAKE) -j$(RITZ1_J) -C ritz1 ritz1_bootstrap
 
 # Regression test suite (all tiers)
 regression:
@@ -506,13 +506,13 @@ help:
 	@echo "🎭 Ritz Language Build System"
 	@echo ""
 	@echo "Targets:"
-	@echo "  make          - Run all tests (unit + ritz + ritz1 + examples)"
+	@echo "  make          - Run all tests (unit + ritz + ritz1_bootstrap + examples)"
 	@echo "  make test     - Same as above"
 	@echo "  make smoke    - Smoke tier: is anything fully broken? (<= 2 min, stops at first failure)"
 	@echo "  make unit     - Run Python unit tests (ritz0)"
 	@echo "  make ritz     - Run .ritz language tests (test levels)"
-	@echo "  make ritz1    - Build the ritz1 compiler (make -j -C ritz1 ritz1)"
-	@echo "  make ritz1-bootstrap - Build ritz1 + ritz1_selfhosted in parallel (RITZ1_JOBS caps -j)"
+	@echo "  make ritz1_bootstrap - Build the ritz1_bootstrap compiler (make -j -C ritz1 ritz1_bootstrap)"
+	@echo "  make ritz1-bootstrap - Build ritz1_bootstrap + ritz1_selfhosted in parallel (RITZ1_JOBS caps -j)"
 	@echo "  make examples - Build and test example packages"
 	@echo "  make build    - Build all examples (no tests)"
 	@echo "  make list     - List all packages"

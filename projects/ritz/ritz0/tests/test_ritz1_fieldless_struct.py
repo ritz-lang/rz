@@ -95,13 +95,13 @@ pub fn main() -> i32
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap"])
 def test_ticket_program_runs(ritz1_bin, tmp_path, compiler):
     assert _run_pkg(compiler, tmp_path, "fieldless_ticket", TICKET) == 7
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap"])
 def test_fieldless_struct_values_run(ritz1_bin, tmp_path, compiler):
     assert _run_pkg(compiler, tmp_path, "fieldless_shapes", SHAPES) == 45
 

@@ -49,7 +49,7 @@ from test_ritz1_large_struct_ret import (
 )
 
 SELFHOSTED_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_selfhosted"
-COMPILERS = ("ritz0", "ritz1", "ritz1_selfhosted")
+COMPILERS = ("ritz0", "ritz1_bootstrap", "ritz1_selfhosted")
 
 # x86-64 Linux, as clang writes it for the default target.
 X86_64_DATA_LAYOUT = (
@@ -247,7 +247,7 @@ def _ll(compiler: str, tmp_path: Path, name: str, program: str) -> Path:
     binary = (
         SELFHOSTED_BIN
         if compiler == "ritz1_selfhosted"
-        else RITZ_ROOT / "ritz1" / "build" / "ritz1"
+        else RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
     )
     src = tmp_path / f"{name}.ritz"
     src.write_text(program)
@@ -378,8 +378,8 @@ def test_byval_align_is_at_least_the_struct_align(size_table, compiler):
 @pytest.mark.parametrize(
     "lib_c,app_c",
     (
-        ("ritz0", "ritz1"),
-        ("ritz1", "ritz0"),
+        ("ritz0", "ritz1_bootstrap"),
+        ("ritz1_bootstrap", "ritz0"),
         ("ritz0", "ritz1_selfhosted"),
         ("ritz1_selfhosted", "ritz0"),
     ),

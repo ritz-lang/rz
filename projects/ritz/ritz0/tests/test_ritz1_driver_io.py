@@ -27,7 +27,7 @@ import pytest
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 SRC = RITZ_ROOT / "ritz1" / "src"
 RITZ1_BUILD = RITZ_ROOT / "ritz1" / "build"
-COMPILERS = ["ritz1", "ritz1_selfhosted"]
+COMPILERS = ["ritz1_bootstrap", "ritz1_selfhosted"]
 
 # Imports, a generic instantiation and a method call: the parse, import,
 # monomorph and emit stages all run, so any of them printing would show.
@@ -50,7 +50,7 @@ pub fn main() -> i32
 
 @pytest.fixture
 def compiler_bin(request, ritz1_bin, ritz1_selfhosted) -> Path:
-    return {"ritz1": ritz1_bin, "ritz1_selfhosted": ritz1_selfhosted}[request.param]
+    return {"ritz1_bootstrap": ritz1_bin, "ritz1_selfhosted": ritz1_selfhosted}[request.param]
 
 
 def _compile(binary: Path, src: Path, out: str, preexec=None):

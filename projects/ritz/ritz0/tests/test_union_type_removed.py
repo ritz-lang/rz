@@ -29,7 +29,7 @@ from parser import parse, ParseError
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 RITZ1_BUILD = RITZ_ROOT / "ritz1" / "build"
-RITZ1S = ["ritz1", "ritz1_selfhosted"]
+RITZ1S = ["ritz1_bootstrap", "ritz1_selfhosted"]
 
 UNION_MSG = ("`A | B` isn't a type: declare an enum with a payload per kind "
              "(LANGUAGE_SPEC §3.8)")

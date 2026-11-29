@@ -74,7 +74,7 @@ def _ritz1_compile(compiler: str, src: str, out_ll: str, project_root: Optional[
     """Compile `src` to `out_ll` with a ritz1-family compiler; an error or None.
 
     The command and environment are build.py's (`ritz1_compile_cmd`,
-    `ritz1_env`), so a module compiles exactly as `rz build --compiler ritz1`
+    `ritz1_env`), so a module compiles exactly as `rz build --compiler ritz1_bootstrap`
     compiles it. ritz1 takes no --sources: the project's source roots go on
     RITZ_PATH instead, after build.py's entries, so `import types.color` from
     a test file resolves as it does under ritz0's `--sources`.

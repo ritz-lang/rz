@@ -26,7 +26,7 @@ import fast_link
 from ritz0_inproc import run_ritz0
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
-RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
+RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
 # Build product, not a tracked file — see test_ritz1_ptr_arith_chain.py.
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 
@@ -358,7 +358,7 @@ CONST_PLACE_ERRORS = {
     "mut_ref_receiver": ("PS[i].bump_ref()", 5, _BORROW.format("PS")),
 }
 
-COMPILERS = ["ritz0", "ritz1", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
 
 
 @pytest.mark.integration
@@ -391,7 +391,7 @@ def test_const_array_place_refused(request, compiler: str, name: str, tmp_path: 
 # `@KS[i].len` and `@NS` from the const's global, as ritz0 does.  ritz1 refused
 # each (#3337) until R48.
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz1", "ritz1_selfhosted"])
+@pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1_selfhosted"])
 @pytest.mark.parametrize("name", sorted(ADDR_FORMS))
 def test_addr_of_const_array(request, compiler: str, name: str, tmp_path: Path) -> None:
     request.getfixturevalue("ritz1_bin")
@@ -439,7 +439,7 @@ def test_const_scalar_addr_refused(request, compiler: str, op: str, tmp_path: Pa
 @pytest.mark.integration
 @pytest.mark.parametrize("name", sorted(FORMS))
 def test_ritz1_const_array_index(name: str, ritz1_bin: Path, tmp_path: Path) -> None:
-    rc = _run("ritz1", tmp_path, name, FORMS[name])
+    rc = _run("ritz1_bootstrap", tmp_path, name, FORMS[name])
     assert rc == 3, (
         f"ritz1 build of {name} exited {rc}, expected 3 "
         "(-11 = SIGSEGV: the index went through a null base)"

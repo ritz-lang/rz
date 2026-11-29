@@ -59,7 +59,7 @@ import toolchain_tarball as tt  # noqa: E402
 SELFHOSTED = "ritz1_selfhosted"
 # The tarball's /rz ships the image's compilers at these paths; seeding the
 # checkout with them is what makes build_pipeline run the published bytes.
-COMPILERS = ("ritz1_selfhosted", "ritz1")
+COMPILERS = ("ritz1_selfhosted", "ritz1_bootstrap")
 SELFHOSTED_REL = Path("projects/ritz/ritz1/build") / SELFHOSTED
 OS_BUILD = Path("projects/indium/tools/build_os.sh")
 
@@ -272,8 +272,9 @@ def seed_compilers(root: Path, checkout: Path) -> list[Path]:
     """Seed every compiler the tarball ships (at least the self-hosted one).
 
     The runtime image ships `ritz1_selfhosted`; a tarball that also carries
-    the stage-1 `ritz1` seeds that too, so an initramfs entry still pinned
-    to ritz1 builds from the published bytes instead of reaching for make.
+    the stage-1 `ritz1_bootstrap` seeds that too, so an initramfs entry still
+    pinned to ritz1_bootstrap builds from the published bytes instead of
+    reaching for make.
     """
     seeded = [seed_compiler(root, checkout, SELFHOSTED)]
     for name in COMPILERS[1:]:
@@ -298,7 +299,7 @@ def plan_build_os(root: Path, checkout: Path,
         raise GateError(f"{checkout}: no ./rz (not a workspace root)")
     seeded_compiler(root, checkout)  # validate the artifact's layout
     env = gate_env(root)
-    # stage_initramfs.sh rebuilds ritz1 with `make -C projects/ritz ritz1`
+    # stage_initramfs.sh rebuilds ritz1_bootstrap with `make -C projects/ritz ritz1_bootstrap`
     # whenever a package is pinned to it. The published tarball's compiler
     # is already that build; a rebuild would use the checkout's toolchain
     # instead of the published bytes, so the gate refuses to make one.

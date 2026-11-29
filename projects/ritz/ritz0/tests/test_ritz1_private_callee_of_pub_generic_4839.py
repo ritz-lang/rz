@@ -28,7 +28,7 @@ import fast_link
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
-BINS = {"ritz1": RITZ_ROOT / "ritz1" / "build" / "ritz1",
+BINS = {"ritz1_bootstrap": RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap",
         "ritz1_selfhosted": RITZ_ROOT / "ritz1" / "build" / "ritz1_selfhosted"}
 
 LIB_HEAD = """\

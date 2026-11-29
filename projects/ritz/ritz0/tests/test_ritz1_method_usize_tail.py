@@ -115,7 +115,7 @@ CELLS = list(itertools.product(RECEIVERS, TYPES, TAILS))
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap"])
 @pytest.mark.parametrize("recv,ty,tail", CELLS, ids=["-".join(c) for c in CELLS])
 def test_method_usize_tail(ritz1_bin, compiler, recv, ty, tail, tmp_path):
     prog = _program(recv, ty, tail)

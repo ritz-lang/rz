@@ -39,7 +39,7 @@ pytestmark = pytest.mark.batched
 compile_with = for_header.compile_with
 run_with = for_header.run_with
 
-COMPILERS = ["ritz0", "ritz1", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
 
 # The element is a struct without `Index`, or a scalar: §7.8's words (index_rules.py).
 NEEDS_INDEX = index_rules.needs_index

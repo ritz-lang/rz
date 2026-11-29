@@ -218,10 +218,10 @@ fn main() -> i32
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap"])
 def test_string_literal_args(request, tmp_path, compiler):
     from test_ritz1_builtin_struct_shadow import _run_pkg
-    if compiler == "ritz1":
+    if compiler == "ritz1_bootstrap":
         request.getfixturevalue("ritz1_bin")
     assert _run_pkg(compiler, tmp_path, "strlit", STRING_LITERALS) == 42
 

@@ -43,8 +43,8 @@ target exists**. (`make ritz0` exits 0 printing
 *directory*. That is a false success, not a build.)
 
 ```bash
-# Build ritz1 (self-hosted compiler, compiled by ritz0)
-make -C ritz1 ritz1
+# Build ritz1_bootstrap (self-hosted compiler, compiled by ritz0)
+make -C ritz1 ritz1_bootstrap
 
 # Build ritz1_selfhosted (ritz1 compiled by itself)
 make -C ritz1 bootstrap
@@ -64,8 +64,8 @@ make unit
 make test
 ```
 
-`make ritz1` at this level builds the ritz1 compiler (it delegates to
-`make -C ritz1 ritz1`). It used to run a `build.py ritz1-tests` lexer suite whose
+`make ritz1_bootstrap` at this level builds the stage-1 compiler (it delegates to
+`make -C ritz1 ritz1_bootstrap`). It used to run a `build.py ritz1-tests` lexer suite whose
 files had all moved to `docs/archive/`, so it skipped everything and exited 0;
 that command was deleted (AGAST #1485).
 

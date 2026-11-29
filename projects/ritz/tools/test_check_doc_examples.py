@@ -477,7 +477,7 @@ def test_compiler_identity_names_the_reference_compiler():
 
 
 # ---------------------------------------------------------------------------
-# --compiler ritz1 / ritz1_selfhosted (AGAST #3928).
+# --compiler ritz1_bootstrap / ritz1_selfhosted (AGAST #3928).
 #
 # The gate checked docs with ritz0 alone, so an example ritz1 refuses passed
 # it.  These run against a FAKE ritz1 binary: `make tools-unit` runs before
@@ -508,7 +508,7 @@ FAKE_RITZ1 = {
 
 
 def _fake_ritz1(tmp_path: Path, monkeypatch, mode: str, ir: str = VALID_IR,
-                name: str = "ritz1") -> Path:
+                name: str = "ritz1_bootstrap") -> Path:
     """Install an executable stand-in for ritz1 (or ritz1_selfhosted)."""
     fake = tmp_path / f"fake_{name}"
     if mode == "accept":
@@ -533,31 +533,31 @@ def test_planted_example_ritz0_accepts_and_ritz1_refuses_fails_the_gate(tmp_path
     doc = write(tmp_path, GOOD)
     _fake_ritz1(tmp_path, monkeypatch, "refuse")
     assert C.main([str(doc)]) == 0
-    assert C.main(["--compiler", "ritz1", str(doc)]) == 1
+    assert C.main(["--compiler", "ritz1_bootstrap", str(doc)]) == 1
 
 
 @pytest.mark.integration
 def test_ritz1_selfhosted_is_checked_with_its_own_binary(tmp_path, monkeypatch):
     """ritz1 passing must not stand in for ritz1_selfhosted."""
     doc = write(tmp_path, GOOD)
-    _fake_ritz1(tmp_path, monkeypatch, "accept", name="ritz1")
+    _fake_ritz1(tmp_path, monkeypatch, "accept", name="ritz1_bootstrap")
     _fake_ritz1(tmp_path, monkeypatch, "refuse", name="ritz1_selfhosted")
-    assert C.main(["--compiler", "ritz1", str(doc)]) == 0
+    assert C.main(["--compiler", "ritz1_bootstrap", str(doc)]) == 0
     assert C.main(["--compiler", "ritz1_selfhosted", str(doc)]) == 1
 
 
 @pytest.mark.unit
 def test_ritz1_gets_the_ritz_root_as_its_import_path(tmp_path):
-    cmd = C.compile_cmd("ritz1", tmp_path / "a.ritz", tmp_path / "a.ll")
-    assert cmd[0] == str(C.COMPILERS["ritz1"][0])
+    cmd = C.compile_cmd("ritz1_bootstrap", tmp_path / "a.ritz", tmp_path / "a.ll")
+    assert cmd[0] == str(C.COMPILERS["ritz1_bootstrap"][0])
     assert cmd[-2:] == ["-I", str(C.RITZ_ROOT)]
 
 
 @pytest.mark.unit
 def test_a_missing_ritz1_binary_is_an_error_not_a_skip(tmp_path, monkeypatch, capsys):
-    monkeypatch.setitem(C.COMPILERS, "ritz1", (tmp_path / "nope", "make -C x ritz1-bootstrap"))
+    monkeypatch.setitem(C.COMPILERS, "ritz1_bootstrap", (tmp_path / "nope", "make -C x ritz1-bootstrap"))
     doc = write(tmp_path, GOOD)
-    assert C.main(["--compiler", "ritz1", str(doc)]) == 1
+    assert C.main(["--compiler", "ritz1_bootstrap", str(doc)]) == 1
     assert "ritz1-bootstrap" in capsys.readouterr().err
 
 
@@ -565,9 +565,9 @@ def test_a_missing_ritz1_binary_is_an_error_not_a_skip(tmp_path, monkeypatch, ca
 def test_ritz1_invalid_ir_fails_and_names_ritz1(tmp_path, monkeypatch):
     doc = write(tmp_path, GOOD)
     _fake_ritz1(tmp_path, monkeypatch, "accept", ir=INVALID_IR)
-    report = C.run([doc], jobs=1, verbose=False, compiler="ritz1")
+    report = C.run([doc], jobs=1, verbose=False, compiler="ritz1_bootstrap")
     assert len(report.failures) == 1
-    assert report.failures[0].detail.startswith("ritz1 exited 0 but emitted invalid IR")
+    assert report.failures[0].detail.startswith("ritz1_bootstrap exited 0 but emitted invalid IR")
 
 
 EXPECT_ERR = '```ritz body expect-error="Expected IDENT, got MUT"\nlet mut s = 1\n```\n'
@@ -578,7 +578,7 @@ def test_ritz1_refusing_an_expect_error_block_in_its_own_words_passes(tmp_path, 
     """ritz0's diagnostic text is not ritz1's; the refusal is what's held."""
     doc = write(tmp_path, EXPECT_ERR)
     _fake_ritz1(tmp_path, monkeypatch, "refuse")
-    report = C.run([doc], jobs=1, verbose=False, compiler="ritz1")
+    report = C.run([doc], jobs=1, verbose=False, compiler="ritz1_bootstrap")
     assert report.failures == [], [r.detail for r in report.failures]
 
 
@@ -586,7 +586,7 @@ def test_ritz1_refusing_an_expect_error_block_in_its_own_words_passes(tmp_path, 
 def test_ritz1_compiling_an_expect_error_block_fails(tmp_path, monkeypatch):
     doc = write(tmp_path, EXPECT_ERR)
     _fake_ritz1(tmp_path, monkeypatch, "accept")
-    report = C.run([doc], jobs=1, verbose=False, compiler="ritz1")
+    report = C.run([doc], jobs=1, verbose=False, compiler="ritz1_bootstrap")
     assert len(report.failures) == 1
     assert "COMPILED" in report.failures[0].detail
 
@@ -596,7 +596,7 @@ def test_ritz1_compiling_an_expect_error_block_fails(tmp_path, monkeypatch):
 def test_ritz1_crashing_or_silent_on_an_expect_error_block_fails(tmp_path, monkeypatch, mode):
     doc = write(tmp_path, EXPECT_ERR)
     _fake_ritz1(tmp_path, monkeypatch, mode)
-    report = C.run([doc], jobs=1, verbose=False, compiler="ritz1")
+    report = C.run([doc], jobs=1, verbose=False, compiler="ritz1_bootstrap")
     assert len(report.failures) == 1
     assert "not a refusal" in report.failures[0].detail
 
@@ -607,7 +607,7 @@ def test_ritz1_must_point_at_a_pinned_position(tmp_path, monkeypatch, pos, ok):
     """The fake reports :2:5:; a fence pinning another place fails."""
     doc = write(tmp_path, f'```ritz expect-error=".ritz:{pos}: whatever ritz0 says"\nfn f()\n```\n')
     _fake_ritz1(tmp_path, monkeypatch, "refuse")
-    report = C.run([doc], jobs=1, verbose=False, compiler="ritz1")
+    report = C.run([doc], jobs=1, verbose=False, compiler="ritz1_bootstrap")
     assert (report.failures == []) is ok, [r.detail for r in report.failures]
 
 
@@ -618,7 +618,7 @@ def test_ritz1_expect_runtime_error_links_the_runtime_start(tmp_path, monkeypatc
     exit status (main's 3, via the runtime's exit syscall) is what tells."""
     doc = write(tmp_path, '```ritz expect-runtime-error="boom"\nfn main() -> i32\n    3\n```\n')
     _fake_ritz1(tmp_path, monkeypatch, "accept", ir=RUNTIME_ERROR_IR)
-    report = C.run([doc], jobs=1, verbose=False, compiler="ritz1")
+    report = C.run([doc], jobs=1, verbose=False, compiler="ritz1_bootstrap")
     assert report.failures == [], [r.detail for r in report.failures]
     assert report.results[0].detail.endswith("(exit 3)"), report.results[0].detail
 
@@ -628,10 +628,10 @@ def test_ritz1_expect_runtime_error_links_the_runtime_start(tmp_path, monkeypatc
 # cherry-pick property are tools/test_known_failures.py's; these pin the wiring.
 
 
-def _known_for(doc: Path, compiler: str = "ritz1", reason: str = "tracked",
+def _known_for(doc: Path, compiler: str = "ritz1_bootstrap", reason: str = "tracked",
                agast: int = 1) -> dict:
     (block,) = C.extract_blocks(doc)
-    e = kf.Entry("doc", "ritz1", C.known_unit(block), reason, agast, Path(f"{agast}.toml"))
+    e = kf.Entry("doc", "ritz1_bootstrap", C.known_unit(block), reason, agast, Path(f"{agast}.toml"))
     return kf.entries_for("doc", compiler, [e])
 
 
@@ -639,7 +639,7 @@ def _known_for(doc: Path, compiler: str = "ritz1", reason: str = "tracked",
 def test_a_known_failure_is_reported_with_its_ticket_and_does_not_fail(tmp_path, monkeypatch):
     doc = write(tmp_path, GOOD)
     _fake_ritz1(tmp_path, monkeypatch, "refuse")
-    report = C.run([doc], jobs=1, verbose=False, compiler="ritz1", known=_known_for(doc))
+    report = C.run([doc], jobs=1, verbose=False, compiler="ritz1_bootstrap", known=_known_for(doc))
     assert report.failures == []
     assert [r.known for r in report.known] == ["AGAST #1: tracked"]
 
@@ -658,7 +658,7 @@ def test_a_known_failure_is_per_compiler(tmp_path, monkeypatch):
 def test_a_known_failure_that_now_passes_fails_the_run(tmp_path, monkeypatch):
     doc = write(tmp_path, GOOD)
     _fake_ritz1(tmp_path, monkeypatch, "accept")
-    report = C.run([doc], jobs=1, verbose=False, compiler="ritz1", known=_known_for(doc))
+    report = C.run([doc], jobs=1, verbose=False, compiler="ritz1_bootstrap", known=_known_for(doc))
     assert len(report.failures) == 1
     assert "now passes" in report.failures[0].detail
 
@@ -670,7 +670,7 @@ def test_a_known_failure_matching_no_block_fails_the_run(tmp_path, monkeypatch):
     known = _known_for(doc)
     doc.write_text(GOOD.replace("return 0", "return 1"))
     _fake_ritz1(tmp_path, monkeypatch, "refuse")
-    report = C.run([doc], jobs=1, verbose=False, compiler="ritz1", known=known)
+    report = C.run([doc], jobs=1, verbose=False, compiler="ritz1_bootstrap", known=known)
     details = [r.detail for r in report.failures]
     assert len(details) == 2, details  # the edited block, and the stale entry
     assert any("matches no block" in d and "known-failures/1.toml" in d for d in details)
@@ -689,7 +689,7 @@ def test_digest_ignores_position_but_not_content_or_fence(tmp_path):
 def test_a_known_failure_that_now_passes_names_the_file_to_delete_it_from(tmp_path, monkeypatch):
     doc = write(tmp_path, GOOD)
     _fake_ritz1(tmp_path, monkeypatch, "accept")
-    report = C.run([doc], jobs=1, verbose=False, compiler="ritz1",
+    report = C.run([doc], jobs=1, verbose=False, compiler="ritz1_bootstrap",
                    known=_known_for(doc, reason="floats", agast=3929))
     assert "known-failures/3929.toml" in report.failures[0].detail
 
@@ -704,11 +704,11 @@ def test_a_synthetic_xpass_in_the_checked_in_format_fails_the_run(tmp_path, monk
     kfdir = tmp_path / "kf"
     kfdir.mkdir()
     (kfdir / "9999.toml").write_text(
-        f'[[entry]]\ngate = "doc"\ncompiler = "ritz1"\nunit = "{C.known_unit(block)}"\n'
+        f'[[entry]]\ngate = "doc"\ncompiler = "ritz1_bootstrap"\nunit = "{C.known_unit(block)}"\n'
         f'reason = "synthetic"\nagast = 9999\n')
     monkeypatch.setenv("RITZ_KNOWN_FAILURES", str(kfdir))
     _fake_ritz1(tmp_path, monkeypatch, "accept")
-    report = C.run([doc], jobs=1, verbose=False, compiler="ritz1")
+    report = C.run([doc], jobs=1, verbose=False, compiler="ritz1_bootstrap")
     assert len(report.failures) == 1
     assert "known-failures/9999.toml" in report.failures[0].detail
 
@@ -746,7 +746,7 @@ def test_doc_target_checks_the_same_docs_under_both_ritz1_compilers():
 
     ritz1_runs = dry(DOC_TARGET)
     compilers = sorted(ln.split("--compiler", 1)[1].split()[0] for ln in ritz1_runs)
-    assert compilers == ["ritz1", "ritz1_selfhosted"], ritz1_runs
+    assert compilers == ["ritz1_bootstrap", "ritz1_selfhosted"], ritz1_runs
     (ritz0_run,) = dry("check-doc-examples")
     docs = ritz0_run.split("check_doc_examples.py", 1)[1].split()
     for ln in ritz1_runs:

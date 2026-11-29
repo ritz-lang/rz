@@ -167,7 +167,7 @@ CASES = {
         import pytest
         @pytest.fixture
         def ritz1_bin():
-            return "ritz1"
+            return "ritz1_bootstrap"
         @pytest.mark.integration
         def test_built(ritz1_bin):
             assert ritz1_bin

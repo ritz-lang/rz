@@ -73,12 +73,12 @@ echo "{\"module\": \"projects/$proj/src/main.ritz\", \"compiler\": \"$compiler\"
 # asking for it fails, as v1 did without noticing.  `bootstrap` logs the
 # build dir it starts from, then writes what the real bootstrap writes.
 STUB_MAKEFILE = """\
-.PHONY: ritz1 bootstrap clean distclean
-ritz1:
+.PHONY: ritz1_bootstrap bootstrap clean distclean
+ritz1_bootstrap:
 \tmkdir -p build
-\techo ritz1 >> ../../../make.log
-\ttouch build/ritz1 build/main.o build/ritzlib_sys.o
-\tchmod +x build/ritz1
+\techo ritz1_bootstrap >> ../../../make.log
+\ttouch build/ritz1_bootstrap build/main.o build/ritzlib_sys.o
+\tchmod +x build/ritz1_bootstrap
 bootstrap:
 \tmkdir -p build
 \techo "bootstrap $$(ls build | tr '\\n' ' ')" >> ../../../make.log
@@ -88,7 +88,7 @@ clean:
 \trm -f build/*.ll build/*.o
 distclean: clean
 \techo distclean >> ../../../make.log
-\trm -f build/ritz1 build/ritz1_selfhosted
+\trm -f build/ritz1_bootstrap build/ritz1_selfhosted
 """
 
 PROJECTS = {"valet": "valet", "tome": "tome-cli", "zeus": "zeus"}
@@ -190,7 +190,7 @@ def test_unknown_compiler_is_rejected(fake):
 def test_defaults_sweep_all_three_compilers_and_six_projects(fake):
     r = run(fake, "--dry-run")
     assert r.returncode == 0, r.stderr
-    assert "compilers: ritz0 ritz1 ritz1_selfhosted" in r.stderr
+    assert "compilers: ritz0 ritz1_bootstrap ritz1_selfhosted" in r.stderr
     assert "projects: zeus rzrz tome valet mausoleum nexus" in r.stderr
     assert not (fake / "rz.log").exists(), "--dry-run must build nothing"
 
@@ -204,7 +204,7 @@ def test_each_requested_compiler_builds_each_project(fake, tmp_path):
     r = run(
         fake,
         "--compiler",
-        "ritz0,ritz1",
+        "ritz0,ritz1_bootstrap",
         "--projects",
         "valet,tome",
         "--skip-self-build",
@@ -217,8 +217,8 @@ def test_each_requested_compiler_builds_each_project(fake, tmp_path):
     assert built == {
         ("ritz0", "valet"): 3,
         ("ritz0", "tome"): 3,
-        ("ritz1", "valet"): 3,
-        ("ritz1", "tome"): 3,
+        ("ritz1_bootstrap", "valet"): 3,
+        ("ritz1_bootstrap", "tome"): 3,
     }, built
     swept = {
         (x["compiler"], x["project"]) for x in results(out) if x["phase"] == "cold"
@@ -285,18 +285,18 @@ def test_failed_build_is_reported_not_swallowed(fake, tmp_path):
     r = run(
         fake,
         "--compiler",
-        "ritz0,ritz1",
+        "ritz0,ritz1_bootstrap",
         "--projects",
         "valet",
         "--skip-self-build",
         "--json",
         str(out),
-        FAKE_FAIL_COMPILER="ritz1",
+        FAKE_FAIL_COMPILER="ritz1_bootstrap",
     )
     assert r.returncode == 1, r.stdout + r.stderr
     status = {(x["compiler"], x["phase"]): x["status"] for x in results(out)}
     assert status[("ritz0", "cold")] == "ok"
-    assert status[("ritz1", "cold")] == "fail"
+    assert status[("ritz1_bootstrap", "cold")] == "fail"
     assert "FAIL" in r.stdout
 
 
@@ -309,7 +309,7 @@ def test_json_and_markdown_table(fake, tmp_path):
     r = run(
         fake,
         "--compiler",
-        "ritz0,ritz1",
+        "ritz0,ritz1_bootstrap",
         "--projects",
         "valet,zeus",
         "--repeat",
@@ -321,7 +321,7 @@ def test_json_and_markdown_table(fake, tmp_path):
     assert r.returncode == 0, r.stderr
     doc = json.loads(out.read_text())
     assert doc["settings"]["repeat"] == 2
-    assert doc["settings"]["compilers"] == ["ritz0", "ritz1"]
+    assert doc["settings"]["compilers"] == ["ritz0", "ritz1_bootstrap"]
     assert doc["settings"]["projects"] == ["valet", "zeus"]
     head = subprocess.run(
         ["git", "-C", str(fake), "rev-parse", "HEAD"],
@@ -332,7 +332,7 @@ def test_json_and_markdown_table(fake, tmp_path):
     prov = doc["provenance"]
     assert prov["git_head"] == head
     assert len(prov["compilers"]["ritz0"]) == 64
-    assert len(prov["compilers"]["ritz1"]) == 64
+    assert len(prov["compilers"]["ritz1_bootstrap"]) == 64
     cold = [x for x in doc["results"] if x["phase"] == "cold"]
     assert len(cold) == 2 * 2 * 2  # compilers x projects x samples
     assert all(isinstance(x["seconds"], float) for x in doc["results"])

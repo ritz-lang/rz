@@ -281,9 +281,9 @@ NONTERMINATING_EXAMPLES=(a07_server1 a08_server2 a09_yes)
 
 # ---------------------------------------------------------------------------
 echo "7. Stage 3 through the pool"
-printf '#!/bin/sh\n' > "$ROOT_DIR/ritz1/build/ritz1"; chmod +x "$ROOT_DIR/ritz1/build/ritz1"
-echo 'echo HELLO; exit 3' > "$EXAMPLES_DIR/a01_hello/src/prog.ritz1.sh"
-touch "$EXAMPLES_DIR/a03_env/src/broken.ritz1"
+printf '#!/bin/sh\n' > "$ROOT_DIR/ritz1/build/ritz1_bootstrap"; chmod +x "$ROOT_DIR/ritz1/build/ritz1_bootstrap"
+echo 'echo HELLO; exit 3' > "$EXAMPLES_DIR/a01_hello/src/prog.ritz1_bootstrap.sh"
+touch "$EXAMPLES_DIR/a03_env/src/broken.ritz1_bootstrap"
 for j in 1 8; do
     reset_build; REGRESSION_JOBS=$j; run_stage s1_$j run_stage1; run_stage s3_$j run_stage3
 done
@@ -293,10 +293,10 @@ check "Stage 3 summary is identical with 1 and 8 jobs" \
     diff -u "$SCRATCH/s3_1.summary" "$SCRATCH/s3_8.summary"
 check "a miscompile is still an output mismatch" \
     has "$SCRATCH/s3_8.out" "a01_hello: output mismatch"
-check "a ritz1 compile failure is still red" \
-    has "$SCRATCH/s3_8.out" "a03_env: ritz1 compile failed"
+check "a ritz1_bootstrap compile failure is still red" \
+    has "$SCRATCH/s3_8.out" "a03_env: ritz1_bootstrap compile failed"
 check "the accept set is recorded for Stage 5" \
-    bash -c 'grep -qx a02_pwd "$1" && ! grep -qx a03_env "$1"' _ "$BUILD_DIR/acceptset_ritz1.accepted"
+    bash -c 'grep -qx a02_pwd "$1" && ! grep -qx a03_env "$1"' _ "$BUILD_DIR/acceptset_ritz1_bootstrap.accepted"
 check "servers compare as non-terminating" \
     has "$SCRATCH/s3_8.out" "a07_server1 (non-terminating; output not byte-compared)"
 

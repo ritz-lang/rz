@@ -31,7 +31,7 @@ import pytest
 import fast_link
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
-RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
+RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 
 A = """\

@@ -23,7 +23,7 @@ import pytest
 
 from test_right_shift import _run
 
-COMPILERS = ["ritz0", "ritz1", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
 
 CELL = "struct Cell<T>\n    v: T\n"
 PAIR = "struct Pair<A, B>\n    a: A\n    b: B\n"

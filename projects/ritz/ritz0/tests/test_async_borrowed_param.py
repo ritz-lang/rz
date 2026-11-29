@@ -140,10 +140,10 @@ def test_ritz1_and_its_self_build_lower_a_borrowed_param_alike(tmp_path):
     src = tmp_path / "main.ritz"
     src.write_text(_READ_AFTER + RUNS["lent_handed_on"][0])
     irs = {}
-    for compiler in ("ritz1", "ritz1_selfhosted"):
+    for compiler in ("ritz1_bootstrap", "ritz1_selfhosted"):
         assert (RITZ1_BUILD / compiler).exists(), f"{compiler} missing; run `make -C ritz1 bootstrap`"
         ll = tmp_path / f"{compiler}.ll"
         res = _emit(compiler, src, ll, tmp_path)
         assert res.returncode == 0, f"{compiler} refused it:\n{res.stdout}{res.stderr}"
         irs[compiler] = ll.read_text()
-    assert irs["ritz1"] == irs["ritz1_selfhosted"]
+    assert irs["ritz1_bootstrap"] == irs["ritz1_selfhosted"]

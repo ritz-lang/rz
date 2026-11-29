@@ -29,7 +29,7 @@ import fast_link
 from ritz0_inproc import run_ritz0
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
-RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
+RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
 # Build product, not a tracked file — see test_ritz1_ptr_arith_chain.py.
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 
@@ -328,7 +328,7 @@ def _run(compiler: str, tmp_path: Path, name: str, program: str) -> int:
     )
     exe = tmp_path / f"{name}_{compiler}"
     link_cmd = ["clang", str(ll), "-o", str(exe), "-nostdlib"]
-    if compiler == "ritz1":
+    if compiler == "ritz1_bootstrap":
         link_cmd.insert(1, str(RITZ_START))
     link = fast_link.clang(link_cmd, cwd=tmp_path, capture_output=True, text=True)
     assert link.returncode == 0, (
@@ -348,13 +348,13 @@ def test_ritz0_is_the_oracle(tmp_path, name):
 @pytest.mark.parametrize("name", sorted(RUNNABLE))
 def test_ritz1_ptr_field_index(ritz1_bin, tmp_path, name):
     """ritz1 must index THROUGH the pointer, at the pointee's width."""
-    assert _run("ritz1", tmp_path, name, RUNNABLE[name]) == EXPECTED
+    assert _run("ritz1_bootstrap", tmp_path, name, RUNNABLE[name]) == EXPECTED
 
 
 @pytest.mark.integration
 def test_ritz1_local_ptr_field_store_loads_the_pointer(ritz1_bin, tmp_path):
     """The ticket's IR shape: no `[0 x i32]` GEP over the struct's field slot."""
-    comp, ll = _compile("ritz1", tmp_path, "ir_shape", STORES["local_i32"])
+    comp, ll = _compile("ritz1_bootstrap", tmp_path, "ir_shape", STORES["local_i32"])
     assert comp.returncode == 0, comp.stderr[-2000:]
     main = ll.read_text()
     main = main[main.index("define i32 @main") :]
@@ -394,4 +394,4 @@ def test_ritz0_float_pointee_store(tmp_path, ty):
 @pytest.mark.parametrize("ty", ["f64", "f32"])
 def test_ritz1_float_pointee_store(ritz1_bin, tmp_path, ty):
     prog = FLOAT_POINTEE.replace("T", ty)
-    assert _run("ritz1", tmp_path, f"float_{ty}", prog) == EXPECTED
+    assert _run("ritz1_bootstrap", tmp_path, f"float_{ty}", prog) == EXPECTED

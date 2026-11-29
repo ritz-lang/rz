@@ -389,11 +389,11 @@ def test_smoke_marker_excludes_ritz1_fixture_users():
 
 @pytest.mark.unit
 def test_matrix_accepts_a_compiler_list():
-    assert matrix.parse_compilers("ritz0,ritz1") == ["ritz0", "ritz1"]
-    assert matrix.parse_compilers("ritz1,ritz0") == ["ritz0", "ritz1"]
+    assert matrix.parse_compilers("ritz0,ritz1_bootstrap") == ["ritz0", "ritz1_bootstrap"]
+    assert matrix.parse_compilers("ritz1_bootstrap,ritz0") == ["ritz0", "ritz1_bootstrap"]
     assert matrix.parse_compilers("ritz0, ritz1_selfhosted") == ["ritz0", "ritz1_selfhosted"]
-    assert matrix.parse_compilers("ritz1") == ["ritz1"]
-    assert matrix.parse_compilers("all") == ["ritz0", "ritz1", "ritz1_selfhosted"]
+    assert matrix.parse_compilers("ritz1_bootstrap") == ["ritz1_bootstrap"]
+    assert matrix.parse_compilers("all") == ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
     for bad in ("ritz0,ritz9", "", ","):
         with pytest.raises(ValueError):
             matrix.parse_compilers(bad)

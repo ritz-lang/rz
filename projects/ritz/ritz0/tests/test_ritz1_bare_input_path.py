@@ -32,9 +32,10 @@ MODULE_A = "pub fn k() -> i32\n    3\n"
 MAIN = "import a\n\nfn main() -> i32\n    k()\n"
 
 
-@pytest.fixture(params=["ritz1", "ritz1_selfhosted"])
+@pytest.fixture(params=["ritz1_bootstrap", "ritz1_selfhosted"])
 def compiler(request) -> Path:
-    return request.getfixturevalue(request.param + ("_bin" if request.param == "ritz1" else ""))
+    return request.getfixturevalue(
+        "ritz1_bin" if request.param == "ritz1_bootstrap" else request.param)
 
 
 @pytest.mark.parametrize("spelling", ["main.ritz", "./main.ritz"])

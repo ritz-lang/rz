@@ -36,7 +36,7 @@ from emitter.fn_cache import sig_path_for  # noqa: E402
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 RITZ1_SRC = RITZ_ROOT / "ritz1" / "src"
-RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
+RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
 
 # A small program with a generic, so the monomorph clones run too.
 SOURCE = """\
@@ -69,7 +69,7 @@ def _compile(cmd_prefix: list, ritz1: Path, tmp: Path) -> tuple:
     """Cold-compile SOURCE in `tmp`; return (process, parsed sig)."""
     src = tmp / "g.ritz"
     src.write_text(SOURCE)
-    sig = sig_path_for(src, "ritz1")
+    sig = sig_path_for(src, "ritz1_bootstrap")
     if sig.exists():
         sig.unlink()
     proc = subprocess.run(

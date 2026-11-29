@@ -294,7 +294,7 @@ fn via_helper() -> i32
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap"])
 def test_assert_location_names_the_test_file(package, tmp_path, request, compiler):
     """AGAST #2181: a failing assert names the test's own file and line.
 
@@ -303,7 +303,7 @@ def test_assert_location_names_the_test_file(package, tmp_path, request, compile
     of the stripped `main`. A [[test_helper]]'s assert reports the calling
     test's line (#1869), in the same file.
     """
-    if compiler == "ritz1":
+    if compiler == "ritz1_bootstrap":
         request.getfixturevalue("ritz1_bin")
     test_file = package(ASSERT_LOCATION_SOURCE)
     scratch = tmp_path / "scratch"

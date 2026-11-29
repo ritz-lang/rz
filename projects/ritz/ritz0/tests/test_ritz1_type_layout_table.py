@@ -125,7 +125,7 @@ def test_ritz0_layout_and_sizeof(tmp_path, field, expected):
 @pytest.mark.parametrize("field,expected", CASES, ids=[_case_id(c[0]) for c in CASES])
 def test_ritz1_layout_and_sizeof_match_ritz0(ritz1_bin, tmp_path, field, expected):
     """ritz1 declares the same `%S` as ritz0 and sizes it like LLVM does."""
-    body, rc = _compile_and_measure("ritz1", tmp_path, field)
+    body, rc = _compile_and_measure("ritz1_bootstrap", tmp_path, field)
     assert body == expected, f"ritz1 declares a: {field} as {body}"
     assert rc == _layout(expected)[0], f"ritz1 sizeof(S) for a: {field}"
 
@@ -160,7 +160,7 @@ pub fn main() -> i32
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap"])
 def test_struct_with_u16_array_fits_its_sizeof(ritz1_bin, tmp_path, compiler):
     assert _run(compiler, tmp_path, "block_repro", BLOCK_REPRO) == 42
 
@@ -244,7 +244,7 @@ pub fn main() -> i32
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap"])
 @pytest.mark.parametrize("t,v0,v1,v2", ELEM_VALUES, ids=[e[0] for e in ELEM_VALUES])
 def test_member_array_element_access(ritz1_bin, tmp_path, compiler, t, v0, v1, v2):
     assert _run(compiler, tmp_path, f"elem_{t}", _elem_program(t, v0, v1, v2)) == 42
@@ -294,7 +294,7 @@ pub fn main() -> i32
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap"])
 def test_member_bool_array_element_access(ritz1_bin, tmp_path, compiler):
     assert _run(compiler, tmp_path, "elem_bool", BOOL_ELEMS) == 42
 
@@ -333,7 +333,7 @@ pub fn main() -> i32
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap"])
 def test_nested_struct_sizeof_uses_natural_alignment(ritz1_bin, tmp_path, compiler):
     assert _run(compiler, tmp_path, "nested", NESTED) == 42
 
@@ -348,7 +348,7 @@ F32_INDEX = {
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap"])
 @pytest.mark.parametrize("op", sorted(F32_INDEX))
 def test_f32_member_array_index_runs(ritz1_bin, tmp_path, compiler, op):
     prog = (
@@ -359,7 +359,7 @@ def test_f32_member_array_index_runs(ritz1_bin, tmp_path, compiler, op):
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap"])
 @pytest.mark.parametrize("prim", [p[0] for p in PRIMS if not p[0].startswith("*")])
 def test_sizeof_primitive(ritz1_bin, tmp_path, compiler, prim):
     """`sizeof(T)` for each primitive is its LLVM store size (bool/f32 were 8)."""
@@ -395,7 +395,7 @@ pub fn main() -> i32
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap"])
 def test_usize_alias_and_mut_ref_signature(ritz1_bin, tmp_path, compiler):
     assert _run(compiler, tmp_path, "alias_mutref", ALIASES_AND_MUT_REF) == 42
 
@@ -444,7 +444,7 @@ pub fn main() -> i32
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap"])
 @pytest.mark.parametrize("t,v0,v1,v2", ELEM_VALUES, ids=[e[0] for e in ELEM_VALUES])
 def test_local_and_global_array_element_access(ritz1_bin, tmp_path, compiler, t, v0, v1, v2):
     assert _run(compiler, tmp_path, f"arr_{t}", _array_program(t, v0, v1, v2)) == 42

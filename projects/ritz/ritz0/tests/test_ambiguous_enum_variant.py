@@ -41,9 +41,9 @@ import fast_link
 from ritz0_inproc import run_ritz0
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
-RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
+RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
-COMPILERS = ("ritz0", "ritz1")
+COMPILERS = ("ritz0", "ritz1_bootstrap")
 
 # Lines 1-12.  B is ambiguous (S, T); so is Holds (E, F).  A, C, Empty and
 # Other each have one declarer.
@@ -391,7 +391,7 @@ def _compile(compiler, tmp_path, name, program, extra_path=None):
 def _link_run(compiler, tmp_path, name, lls):
     exe = tmp_path / f"{name}_{compiler}"
     cmd = ["clang", *map(str, lls), "-o", str(exe), "-nostdlib"]
-    if compiler == "ritz1":
+    if compiler == "ritz1_bootstrap":
         cmd.insert(1, str(RITZ_START))
     link = fast_link.clang(cmd, capture_output=True, text=True)
     assert link.returncode == 0, f"{compiler} IR would not link:\n{link.stderr[-2000:]}"

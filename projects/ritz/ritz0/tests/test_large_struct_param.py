@@ -45,7 +45,7 @@ from test_ritz1_large_struct_ret import (
     _ritz1_ll,
 )
 
-COMPILERS = ("ritz0", "ritz1")
+COMPILERS = ("ritz0", "ritz1_bootstrap")
 
 
 def _ll(compiler: str, tmp_path: Path, name: str, program: str) -> Path:
@@ -347,7 +347,7 @@ def test_large_struct_params_run_at_O2(ritz1_bin, tmp_path, compiler):
     obj = _o2_object(ll)
     _assert_no_libc_mem(obj)
     exe = tmp_path / f"run_{compiler}"
-    assert _link_run([obj], exe, with_start=(compiler == "ritz1")) == 42
+    assert _link_run([obj], exe, with_start=(compiler == "ritz1_bootstrap")) == 42
 
 
 # --- AGAST #3692: a write between the arg's load and the call --------------
@@ -439,7 +439,7 @@ def test_byval_arg_snapshot_at_load_runs_at_O2(ritz1_bin, tmp_path, compiler):
     obj = _o2_object(ll)
     _assert_no_libc_mem(obj)
     exe = tmp_path / f"clobber_run_{compiler}"
-    assert _link_run([obj], exe, with_start=(compiler == "ritz1")) == 42
+    assert _link_run([obj], exe, with_start=(compiler == "ritz1_bootstrap")) == 42
 
 
 # --- function pointers ------------------------------------------------------
@@ -496,7 +496,7 @@ def test_large_param_fn_pointer_runs_at_O2(ritz1_bin, tmp_path, compiler):
     obj = _o2_object(ll)
     _assert_no_libc_mem(obj)
     exe = tmp_path / f"fnptr_{compiler}"
-    assert _link_run([obj], exe, with_start=(compiler == "ritz1")) == 42
+    assert _link_run([obj], exe, with_start=(compiler == "ritz1_bootstrap")) == 42
 
 
 # --- ABI interop: ritz0 <-> ritz1, and both <-> C ---------------------------
@@ -593,7 +593,7 @@ def test_ritz_caller_links_c_callee(ritz1_bin, tmp_path, compiler):
     )
     c_obj = _c_object(tmp_path, "c_callee", C_CALLEE)
     exe = tmp_path / f"calls_c_{compiler}"
-    assert _link_run([r_obj, c_obj], exe, with_start=(compiler == "ritz1")) == 42
+    assert _link_run([r_obj, c_obj], exe, with_start=(compiler == "ritz1_bootstrap")) == 42
 
 
 @pytest.mark.integration
@@ -602,11 +602,11 @@ def test_c_caller_links_ritz_callee(ritz1_bin, tmp_path, compiler):
     r_obj = _ritz_obj(compiler, tmp_path, "defines", R_DEFINES_MAIN)
     c_obj = _c_object(tmp_path, "c_caller", C_CALLER)
     exe = tmp_path / f"c_calls_{compiler}"
-    assert _link_run([r_obj, c_obj], exe, with_start=(compiler == "ritz1")) == 42
+    assert _link_run([r_obj, c_obj], exe, with_start=(compiler == "ritz1_bootstrap")) == 42
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize(("caller", "callee"), [("ritz0", "ritz1"), ("ritz1", "ritz0")])
+@pytest.mark.parametrize(("caller", "callee"), [("ritz0", "ritz1_bootstrap"), ("ritz1_bootstrap", "ritz0")])
 def test_ritz0_and_ritz1_link_by_value_param(ritz1_bin, tmp_path, caller, callee):
     """FC_CALLER / FC_CALLEE for params: each compiler's caller against the
     other compiler's callee."""
@@ -616,7 +616,7 @@ def test_ritz0_and_ritz1_link_by_value_param(ritz1_bin, tmp_path, caller, callee
     callee_obj = _ritz_obj(callee, tmp_path, "defines", R_DEFINES)
     exe = tmp_path / f"{caller}_calls_{callee}"
     assert (
-        _link_run([caller_obj, callee_obj], exe, with_start=(caller == "ritz1")) == 42
+        _link_run([caller_obj, callee_obj], exe, with_start=(caller == "ritz1_bootstrap")) == 42
     )
 
 

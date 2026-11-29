@@ -514,7 +514,7 @@ if e.op == OpKind.Eq or e.op == OpKind.Ne
 5. A struct type behind `getelementptr %` is opened with `gep_struct_open` (the
    packed-struct check lives in `emit_name`); any other IR name is `ir_name(n)`.
 6. Behaviour is the contract: `make ritz1-bootstrap` builds the compiler, and
-   `tools/ritz1_ir_identity.py --ref <reference ritz1> --cand build/ritz1` (and the
+   `tools/ritz1_ir_identity.py --ref <reference ritz1> --cand build/ritz1_bootstrap` (and the
    `ritz1_selfhosted` pair) compares the `.ll` of every module of ritz0/test,
    ritzlib and ritz1/src.  The reference is built from the commit before the port.
    A port that is not meant to change the IR changes none of it.
@@ -526,7 +526,7 @@ if e.op == OpKind.Eq or e.op == OpKind.Ne
 from the shared artifact store (`cas.py get-or-build`). `ld` links them with
 `runtime/ritz_start.x86_64.o`; no libc. `mkdeps.py` writes each module's
 transitive imports to `build/*.d`, so a struct change rebuilds every
-importer. `make bootstrap` repeats the build with `build/ritz1` as the
+importer. `make bootstrap` repeats the build with `build/ritz1_bootstrap` as the
 compiler to produce `build/ritz1_selfhosted`.
 
 ## Known structural debt

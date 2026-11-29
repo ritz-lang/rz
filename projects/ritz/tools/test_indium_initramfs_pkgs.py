@@ -9,7 +9,7 @@ which kept its own USER_PKGS list, passed.
 
 The package list now lives in projects/indium/initramfs.pkgs, and
 projects/indium/tools/stage_initramfs.sh is its one reader (AGAST #4834): an
-entry may pin `compiler=ritz1` (AGAST #5039; it was the builder image's
+entry may pin `compiler=ritz1_bootstrap` (AGAST #5039; it was the builder image's
 ritz1_selfhosted) and name `bin=SRC[:DEST]` or `test=SRC[:DEST]` ELFs.
 AGAST #5092 splits the image: /bin holds the programs a person runs, /test
 the fixtures init's Tier-1 suite and the boot scripts spawn.  These tests
@@ -279,7 +279,7 @@ def test_buddhafinger_is_built_by_ritz1_and_stages_its_harland_elf():
     /bin/bf-save-contract."""
     assert "buddhafinger" in read_pkgs()
     fields = entry_fields("buddhafinger")
-    assert fields.get("compiler") == ["ritz1"], fields
+    assert fields.get("compiler") == ["ritz1_bootstrap"], fields
     assert fields.get("bin") == ["buddhafinger.harland:buddhafinger",
                                  "bf-save-contract.harland:bf-save-contract"], fields
     for name in ("buddhafinger.harland", "bf-save-contract.harland"):
@@ -290,6 +290,20 @@ def test_buddhafinger_is_built_by_ritz1_and_stages_its_harland_elf():
     assert {"buddhafinger", "buddhafinger-bench"} <= linux, linux
 
 
+def test_harland_compiler_is_staged_as_the_bootstrap():
+    """AGAST #5068 step 1: the stage-1 compiler is ritz1_bootstrap, so the
+    Harland image stages its ELF as /bin/ritz1_bootstrap, and ritz-lsp
+    searches for exactly that name there (no $RITZ1 or $PATH on Harland)."""
+    assert "ritz/ritz1" in read_pkgs()
+    fields = entry_fields("ritz/ritz1")
+    assert fields.get("bin") == ["ritz1.harland:ritz1_bootstrap"], fields
+    assert "ritz1_bootstrap" in package_bin_names("ritz/ritz1")
+    ritz_check = (INDIUM / "user" / "ritz_check.ritz").read_text()
+    assert 'run("/bin/ritz1_bootstrap", @args)' in ritz_check
+    diagnostics = (PROJECTS / "ritz-lsp" / "src" / "diagnostics.ritz").read_text()
+    assert 'find_command("ritz1_bootstrap")' in diagnostics
+
+
 def test_only_ritz1_is_pinnable():
     """ritz1_selfhosted is the bootstrap's fixed-point check, not a compiler
     an image is built with (AGAST #5039)."""
@@ -298,7 +312,7 @@ def test_only_ritz1_is_pinnable():
             k, _, v = f.partition("=")
             assert k in ("compiler", "bin", "test"), f"{entry[0]}: unknown field {f!r}"
             if k == "compiler":
-                assert v == "ritz1", f"{entry[0]}: {f}"
+                assert v == "ritz1_bootstrap", f"{entry[0]}: {f}"
 
 
 def test_bin_and_test_fields_name_real_bins():
@@ -336,7 +350,7 @@ def stager(tmp_path):
     tools.mkdir(parents=True)
     shutil.copy(STAGER, tools / STAGER.name)
     (root / "projects" / "indium" / "initramfs.pkgs").write_text(
-        "plain\n# the editor\ned  compiler=ritz1  bin=ed.harland:ed\n"
+        "plain\n# the editor\ned  compiler=ritz1_bootstrap  bin=ed.harland:ed\n"
     )
     log = tmp_path / "calls.log"
     # rz build PKG [--compiler C]: PKG's ELFs, each manifest naming C.
@@ -347,7 +361,7 @@ def stager(tmp_path):
          'for n in $names; do echo "$n" > "$d/$n.elf"\n'
          '  echo "{\\"compiler\\": \\"$c\\"}" > "$d/$n.elf.manifest.json"; done\n')
     ritz1_make = tmp_path / "make-ritz1"
-    _exe(ritz1_make, f'echo "make ritz1" >> {log}\n[ -z "${{RITZ1_FAILS:-}}" ]\n')
+    _exe(ritz1_make, f'echo "make ritz1_bootstrap" >> {log}\n[ -z "${{RITZ1_FAILS:-}}" ]\n')
     env = dict(
         os.environ,
         RZ_CLI=str(root / "rz"),
@@ -370,11 +384,11 @@ def _stage(s, *args, **env) -> subprocess.CompletedProcess:
 @pytest.mark.integration
 def test_stager_builds_a_pinned_entry_with_ritz1_on_this_host(stager):
     """AGAST #5039: ritz1 is brought up to date once, then the pinned entry
-    is an ordinary `rz build --compiler ritz1`; no builder image, no docker."""
+    is an ordinary `rz build --compiler ritz1_bootstrap`; no builder image, no docker."""
     r = _stage(stager, str(stager["bin"]), str(stager["test"]))
     assert r.returncode == 0, r.stdout + r.stderr
     calls = stager["log"].read_text().splitlines()
-    assert calls == ["make ritz1", "rz build plain", "rz build ed --compiler ritz1"], calls
+    assert calls == ["make ritz1_bootstrap", "rz build plain", "rz build ed --compiler ritz1_bootstrap"], calls
     # Only the Harland ELF, as /bin/ed, with its manifest beside it.
     staged = sorted(p.name for p in stager["bin"].iterdir())
     assert staged == ["ed.elf", "ed.elf.manifest.json", "plain.elf", "plain.elf.manifest.json"]
@@ -404,7 +418,7 @@ def test_stager_stages_fixtures_in_test_and_everything_else_in_bin(stager):
 def test_stager_refuses_a_pinned_entry_built_by_another_compiler(stager):
     r = _stage(stager, str(stager["bin"]), str(stager["test"]), ED_COMPILER="ritz1_selfhosted")
     assert r.returncode == 1, r.stdout + r.stderr
-    assert "FAIL: ed.harland.elf was built by ritz1_selfhosted, not ritz1" in r.stdout
+    assert "FAIL: ed.harland.elf was built by ritz1_selfhosted, not ritz1_bootstrap" in r.stdout
 
 
 @pytest.mark.integration
@@ -414,7 +428,7 @@ def test_stager_refuses_a_ritz1_selfhosted_pin(stager):
     )
     r = _stage(stager, str(stager["bin"]), str(stager["test"]))
     assert r.returncode == 1, r.stdout + r.stderr
-    assert "FAIL: ed: compiler=ritz1_selfhosted: only compiler=ritz1 can be pinned" in r.stdout
+    assert "FAIL: ed: compiler=ritz1_selfhosted: only compiler=ritz1_bootstrap can be pinned" in r.stdout
     assert not stager["log"].exists()
 
 
@@ -422,16 +436,16 @@ def test_stager_refuses_a_ritz1_selfhosted_pin(stager):
 def test_stager_fails_when_ritz1_does_not_build(stager):
     r = _stage(stager, str(stager["bin"]), str(stager["test"]), RITZ1_FAILS="1")
     assert r.returncode == 1, r.stdout + r.stderr
-    assert "FAIL: ritz1 did not build" in r.stdout
-    assert stager["log"].read_text().splitlines() == ["make ritz1"]
+    assert "FAIL: ritz1_bootstrap did not build" in r.stdout
+    assert stager["log"].read_text().splitlines() == ["make ritz1_bootstrap"]
 
 
 @pytest.mark.integration
 def test_stager_builds_ritz1_for_compiler_ritz1_without_a_pin(stager):
     (stager["root"] / "projects/indium/initramfs.pkgs").write_text("plain\n")
-    r = _stage(stager, str(stager["bin"]), str(stager["test"]), COMPILER="ritz1")
+    r = _stage(stager, str(stager["bin"]), str(stager["test"]), COMPILER="ritz1_bootstrap")
     assert r.returncode == 0, r.stdout + r.stderr
-    assert stager["log"].read_text().splitlines() == ["make ritz1", "rz build plain --compiler ritz1"]
+    assert stager["log"].read_text().splitlines() == ["make ritz1_bootstrap", "rz build plain --compiler ritz1_bootstrap"]
     r = _stage(stager, str(stager["bin"]), str(stager["test"]), COMPILER="ritz0")
     assert r.returncode == 0, r.stdout + r.stderr
     assert stager["log"].read_text().splitlines()[2:] == ["rz build plain --compiler ritz0"]
@@ -439,17 +453,17 @@ def test_stager_builds_ritz1_for_compiler_ritz1_without_a_pin(stager):
 
 @pytest.mark.integration
 def test_stager_check_compiler_holds_unpinned_entries_to_it(stager):
-    # COMPILER=ritz1 builds `plain` with ritz1; the pinned entry keeps its own.
-    r = _stage(stager, "--check-compiler", "ritz1", str(stager["bin"]), str(stager["test"]), COMPILER="ritz1")
+    # COMPILER=ritz1_bootstrap builds `plain` with ritz1_bootstrap; the pinned entry keeps its own.
+    r = _stage(stager, "--check-compiler", "ritz1_bootstrap", str(stager["bin"]), str(stager["test"]), COMPILER="ritz1_bootstrap")
     assert r.returncode == 0, r.stdout + r.stderr
-    assert "rz build plain --compiler ritz1" in stager["log"].read_text()
+    assert "rz build plain --compiler ritz1_bootstrap" in stager["log"].read_text()
     # A stale ritz0 `plain` fails the check.
-    r = _stage(stager, "--no-build", "--check-compiler", "ritz1", str(stager["bin"]), str(stager["test"]))
+    r = _stage(stager, "--no-build", "--check-compiler", "ritz1_bootstrap", str(stager["bin"]), str(stager["test"]))
     assert r.returncode == 0, r.stdout + r.stderr
     _manifest(stager["root"] / "projects/plain/build/debug/plain.elf", "ritz0")
-    r = _stage(stager, "--no-build", "--check-compiler", "ritz1", str(stager["bin"]), str(stager["test"]))
+    r = _stage(stager, "--no-build", "--check-compiler", "ritz1_bootstrap", str(stager["bin"]), str(stager["test"]))
     assert r.returncode == 1, r.stdout + r.stderr
-    assert "FAIL: plain.elf was built by ritz0, not ritz1" in r.stdout
+    assert "FAIL: plain.elf was built by ritz0, not ritz1_bootstrap" in r.stdout
 
 
 @pytest.mark.integration
@@ -474,7 +488,7 @@ def test_stager_build_only_stages_nothing(stager):
 @pytest.mark.integration
 def test_stager_fails_when_a_pinned_bin_is_missing(stager):
     (stager["root"] / "projects/indium/initramfs.pkgs").write_text(
-        "ed  compiler=ritz1  bin=nope:ed\n"
+        "ed  compiler=ritz1_bootstrap  bin=nope:ed\n"
     )
     r = _stage(stager, str(stager["bin"]), str(stager["test"]))
     assert r.returncode == 1, r.stdout + r.stderr
@@ -541,7 +555,7 @@ def _assert_one_compiler(out: str, compiler: str) -> None:
 @pytest.mark.skipif(shutil.which("make") is None, reason="make not installed")
 def test_shell_image_builds_with_ritz1_when_it_is_built(ritz1_bin):
     out = _make_n("shell-image", f"RITZ1_BIN={ritz1_bin}")
-    _assert_one_compiler(out, "ritz1")
+    _assert_one_compiler(out, "ritz1_bootstrap")
     # ...brought up to date first, once: a stale ritz1 is rebuilt, not used.
     assert out.count("MAKE-RITZ1") == 1, out
     assert out.index("MAKE-RITZ1") < out.index("rz build harland"), out
@@ -561,8 +575,8 @@ def test_compiler_override_wins(ritz1_bin, tmp_path):
     out = _make_n("shell-image", f"RITZ1_BIN={ritz1_bin}", "COMPILER=ritz0")
     _assert_one_compiler(out, "ritz0")
     assert "MAKE-RITZ1" not in out, out
-    out = _make_n("shell-image", f"RITZ1_BIN={tmp_path / 'absent'}", "COMPILER=ritz1")
-    _assert_one_compiler(out, "ritz1")
+    out = _make_n("shell-image", f"RITZ1_BIN={tmp_path / 'absent'}", "COMPILER=ritz1_bootstrap")
+    _assert_one_compiler(out, "ritz1_bootstrap")
     assert "MAKE-RITZ1" in out, out
 
 
@@ -573,6 +587,6 @@ def test_the_other_image_targets_use_the_one_compiler(ritz1_bin, target):
     out = _make_n(target, f"RITZ1_BIN={ritz1_bin}")
     assert out.count("indium: building with ritz1") == 1, out
     builds = _builds(out)
-    assert all(b.endswith("--compiler ritz1") for b in builds), builds
+    assert all(b.endswith("--compiler ritz1_bootstrap") for b in builds), builds
     stages = [ln for ln in out.splitlines() if "stage_initramfs.sh" in ln]
-    assert stages and all("COMPILER=ritz1 " in ln for ln in stages), stages
+    assert stages and all("COMPILER=ritz1_bootstrap " in ln for ln in stages), stages

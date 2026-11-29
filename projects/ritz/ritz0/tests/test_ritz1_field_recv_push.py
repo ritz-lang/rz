@@ -158,7 +158,7 @@ def _program(recv: str, value: str, size: str) -> str:
 
 CELLS = list(itertools.product(RECEIVERS, VALUES, SIZES))
 
-ROWS = [Row(f"field_receiver_push[{'-'.join(c)}]", ("ritz0", "ritz1"), Run(_program(*c), 6))
+ROWS = [Row(f"field_receiver_push[{'-'.join(c)}]", ("ritz0", "ritz1_bootstrap"), Run(_program(*c), 6))
         for c in CELLS]
 
 

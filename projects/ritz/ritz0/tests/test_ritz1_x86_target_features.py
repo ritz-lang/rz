@@ -13,7 +13,7 @@ selection aborts:
     fatal error: error in backend: Cannot select: intrinsic %llvm.x86.sha256msg2
     clang: error: clang frontend command failed with exit code 70
 
-so `build.py --compiler ritz1` could not build cryptosec or anything that
+so `build.py --compiler ritz1_bootstrap` could not build cryptosec or anything that
 depends on it.
 
 THE FIX
@@ -53,7 +53,7 @@ from test_ritz0_x86_target_features import (
 )
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
-RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
+RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
 
 pytestmark = pytest.mark.integration
 

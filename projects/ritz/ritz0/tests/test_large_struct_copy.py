@@ -51,7 +51,7 @@ from test_ritz1_builtin_struct_shadow import RITZ_ROOT
 
 SELFHOSTED_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_selfhosted"
 
-COMPILERS = ("ritz0", "ritz1")
+COMPILERS = ("ritz0", "ritz1_bootstrap")
 
 # ritz1: `call void @__ritz_sret_copy(`; llvmlite quotes: `@"__ritz_sret_copy"(`
 COPY_CALL = re.compile(r'call void @"?__ritz_sret_copy"?\(')
@@ -60,7 +60,7 @@ COPY_CALL = re.compile(r'call void @"?__ritz_sret_copy"?\(')
 def _ll(compiler: str, tmp_path, name: str, program: str):
     if compiler == "ritz0":
         return _ritz0_ll(tmp_path, name, program)
-    if compiler == "ritz1":
+    if compiler == "ritz1_bootstrap":
         return _ritz1_ll(tmp_path, name, program)
     # ritz1_selfhosted: the gate builds it before pytest.
     src = tmp_path / f"{name}.ritz"
@@ -310,7 +310,7 @@ def test_large_struct_copies_run_at_O2(ritz1_bin, tmp_path, compiler):
     obj = _o2_object(ll)
     _assert_no_libc_mem(obj)
     exe = tmp_path / f"run_{compiler}"
-    assert _link_run([obj], exe, with_start=(compiler == "ritz1")) == 42
+    assert _link_run([obj], exe, with_start=(compiler == "ritz1_bootstrap")) == 42
 
 
 SMALL = """\
@@ -407,7 +407,7 @@ pub fn main() -> i32
 ORDER_PARAMS = [
     (compiler, name)
     for name in ORDER_CASES
-    for compiler in ("ritz0", "ritz1", "ritz1_selfhosted")
+    for compiler in ("ritz0", "ritz1_bootstrap", "ritz1_selfhosted")
 ]
 
 
@@ -608,4 +608,4 @@ def test_large_struct_if_match_picks_the_right_arm_at_O2(ritz1_bin, tmp_path, co
     obj = _o2_object(ll)
     _assert_no_libc_mem(obj)
     exe = tmp_path / f"merge_run_{compiler}"
-    assert _link_run([obj], exe, with_start=(compiler == "ritz1")) == 42
+    assert _link_run([obj], exe, with_start=(compiler == "ritz1_bootstrap")) == 42

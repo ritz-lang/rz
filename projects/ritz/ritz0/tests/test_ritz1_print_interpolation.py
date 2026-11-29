@@ -74,7 +74,7 @@ def _stdout(compiler: str, tmp_path: Path, name: str, program: str) -> bytes:
     )
     exe = tmp_path / f"{name}_{compiler}"
     link_cmd = ["clang", str(ll), "-o", str(exe), "-nostdlib"]
-    if compiler == "ritz1":
+    if compiler == "ritz1_bootstrap":
         link_cmd.insert(2, str(RITZ_START))
     link = fast_link.clang(link_cmd, cwd=tmp_path, capture_output=True, text=True)
     assert link.returncode == 0, (
@@ -87,7 +87,7 @@ def _stdout(compiler: str, tmp_path: Path, name: str, program: str) -> bytes:
 
 def _assert_parity(tmp_path: Path, name: str, program: str, expected: bytes) -> None:
     out0 = _stdout("ritz0", tmp_path, name, program)
-    out1 = _stdout("ritz1", tmp_path, name, program)
+    out1 = _stdout("ritz1_bootstrap", tmp_path, name, program)
     # The literal pin first: it names the right answer, not just agreement.
     assert out0 == expected, f"ritz0 oracle drifted for {name}: {out0!r}"
     assert out1 == expected, f"ritz1 printed {out1!r}, ritz0 printed {out0!r}"
@@ -243,7 +243,7 @@ def test_unprintable_is_a_compile_error_in_both(tmp_path, case):
         + REJECT[case]
         + "\n    return 0\n"
     )
-    for compiler in ("ritz0", "ritz1"):
+    for compiler in ("ritz0", "ritz1_bootstrap"):
         comp, _ = _compile(compiler, tmp_path, f"reject_{case}", program)
         assert comp.returncode != 0, (
             f"{compiler} accepted unprintable interpolation ({case}):\n"
@@ -251,7 +251,7 @@ def test_unprintable_is_a_compile_error_in_both(tmp_path, case):
         )
         # A diagnostic, not a crash: a traceback also exits nonzero.
         assert "Traceback" not in comp.stderr, comp.stderr[-2000:]
-        if compiler == "ritz1":
+        if compiler == "ritz1_bootstrap":
             # Located: the diagnostic is at the print literal (file:line:col, AGAST #3621).
             line = next(
                 i for i, text in enumerate(program.splitlines(), 1) if "print(" in text

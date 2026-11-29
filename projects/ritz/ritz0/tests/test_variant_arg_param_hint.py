@@ -147,4 +147,4 @@ def test_ritz0_variant_arg_takes_param_type(tmp_path, name):
 @pytest.mark.integration
 @pytest.mark.parametrize("name", sorted(CASES))
 def test_ritz1_variant_arg_takes_param_type(ritz1_bin, tmp_path, name):
-    assert _run("ritz1", tmp_path, name, CASES[name]) == 41
+    assert _run("ritz1_bootstrap", tmp_path, name, CASES[name]) == 41

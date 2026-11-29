@@ -27,7 +27,7 @@ import pytest
 from ritz0_inproc import run_ritz0
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
-RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
+RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
 # Build product, not a tracked file — see test_ritz1_ptr_arith_chain.py.
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 
@@ -86,7 +86,7 @@ def _build_run(compiler: str, tmp_path: Path, modules: dict) -> int:
         lls.append(ll)
     exe = tmp_path / "prog"
     link_cmd = ["clang", *map(str, lls), "-o", str(exe), "-nostdlib"]
-    if compiler == "ritz1":
+    if compiler == "ritz1_bootstrap":
         link_cmd.insert(2, str(RITZ_START))
     link = fast_link.clang(link_cmd, cwd=tmp_path, capture_output=True, text=True)
     assert link.returncode == 0, f"{compiler} IR would not link:\n{link.stderr[-2000:]}"
@@ -103,7 +103,7 @@ def test_ritz0_repro_oracle(tmp_path):
 @pytest.mark.integration
 def test_ritz1_parses_repro(ritz1_bin, tmp_path):
     """AGAST #1523, verbatim. Before the fix: 'cannot parse item starting at pub'."""
-    assert _build_run("ritz1", tmp_path, {"repro": REPRO}) == 0
+    assert _build_run("ritz1_bootstrap", tmp_path, {"repro": REPRO}) == 0
 
 
 @pytest.mark.integration
@@ -117,4 +117,4 @@ def test_ritz0_chain_oracle(tmp_path):
 def test_ritz1_chain_resolves_reexported_fn(ritz1_bin, tmp_path, form):
     """main imports only b; base_val comes from a through b's `pub import`."""
     mods = {"a": MOD_A, "b": B_FORMS[form] + B_TAIL, "main": MAIN}
-    assert _build_run("ritz1", tmp_path, mods) == 8
+    assert _build_run("ritz1_bootstrap", tmp_path, mods) == 8

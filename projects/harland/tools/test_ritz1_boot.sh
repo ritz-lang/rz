@@ -1,21 +1,21 @@
 #!/bin/bash
-# ritz1 and ritz-lsp run on Harland (AGAST #4959, Buddhafinger M7.5): one
-# boot of the Harland kernel with the packaged /bin/ritz1 and /bin/ritz-lsp
+# ritz1_bootstrap and ritz-lsp run on Harland (AGAST #4959, Buddhafinger M7.5): one
+# boot of the Harland kernel with the packaged /bin/ritz1_bootstrap and /bin/ritz-lsp
 # (indium/initramfs.pkgs) and indium's ritz_check as /bin/init.
 #
 # ritz_check (projects/indium/user/ritz_check.ritz) writes a good and a bad
 # Ritz file under /tmp (the kernel's RAM-only /tmp) and checks, each as a
 # "[ritz_check] PASS <name>" line:
 #
-#   ritz1 good        the good file compiles: exit 0, a .ll defining main
-#   ritz1 bad         exit 1 and `bad.ritz:3:18: error: Unknown identifier:
-#                     undefined_total` on stderr
-#   lsp initialize    /bin/ritz-lsp answers initialize over a pipe
-#   lsp diagnostics   didOpen of the bad text publishes ritz1's error at
-#                     line 2, character 17 (LSP's 0-based), from a ritz1 that
-#                     ritz-lsp found and spawned itself
-#   lsp clean         didOpen of the good text publishes no diagnostics
-#   lsp exit          shutdown and exit: ritz-lsp exits 0
+#   ritz1_bootstrap good  the good file compiles: exit 0, a .ll defining main
+#   ritz1_bootstrap bad   exit 1 and `bad.ritz:3:18: error: Unknown identifier:
+#                         undefined_total` on stderr
+#   lsp initialize        /bin/ritz-lsp answers initialize over a pipe
+#   lsp diagnostics       didOpen of the bad text publishes ritz1_bootstrap's
+#                         error at line 2, character 17 (LSP's 0-based), from
+#                         a ritz1_bootstrap that ritz-lsp found and spawned
+#   lsp clean             didOpen of the good text publishes no diagnostics
+#   lsp exit              shutdown and exit: ritz-lsp exits 0
 #
 # then "[ritz_check] ALL PASSED" and exits, which powers the machine off.
 # The boot passes on that line, a clean power-off, no kernel exception or
@@ -28,7 +28,7 @@
 # Usage: tools/test_ritz1_boot.sh
 #        SKIP_BUILD=1   consume the existing out/<compiler>/<profile>/ image read-only
 #        BOOT_TIMEOUT=N  seconds the boot may take (default 300; TCG: x4)
-#        KEEP_WORK=DIR   copy the serial log (ritz1.log) into DIR
+#        KEEP_WORK=DIR   copy the serial log (ritz1_bootstrap.log) into DIR
 #        OVMF_CODE=F     OVMF firmware (default: search the usual paths)
 #
 # Exit: 0 pass (or the REQUIRE_KVM skip); 1 a check or a build failed; 3 a
@@ -74,7 +74,7 @@ fi
 
 # The OS image in out/<compiler>/<profile>/ (AGAST #5062), built once per
 # compiler per gate by indium/tools/build_os.sh and consumed read-only here.
-# Its staged initramfs holds indium (ritz_check), ritz1's and ritz-lsp's
+# Its staged initramfs holds indium (ritz_check), ritz1_bootstrap's and ritz-lsp's
 # Harland ELFs among every initramfs.pkgs entry.
 . "$HARLAND_DIR/tools/os_out.sh"
 os_out_build
@@ -85,13 +85,13 @@ done
 
 WORK="$(mktemp -d)"
 trap '[ -n "${KEEP_WORK:-}" ] && cp "$WORK"/*.log "$KEEP_WORK"/ 2>/dev/null; rm -rf "$WORK"' EXIT
-for name in ritz1 ritz-lsp; do
+for name in ritz1_bootstrap ritz-lsp; do
     [ -f "$INITRAMFS_BIN/$name.elf" ] || { echo "FAIL: not in the packaged image: /bin/$name"; exit 1; }
 done
 # ritz_check is a fixture (AGAST #5092): it lives in /test, and --init
 # installs it as /bin/init.
 [ -f "$INITRAMFS_TEST/ritz_check.elf" ] || { echo "FAIL: not in the packaged image: /test/ritz_check"; exit 1; }
-echo "packaged: /bin/ritz1 ($(stat -c %s "$INITRAMFS_BIN/ritz1.elf") bytes), /bin/ritz-lsp, /test/ritz_check as /bin/init"
+echo "packaged: /bin/ritz1_bootstrap ($(stat -c %s "$INITRAMFS_BIN/ritz1_bootstrap.elf") bytes), /bin/ritz-lsp, /test/ritz_check as /bin/init"
 python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" --init ritz_check \
     --output "$WORK/initramfs.qcow2" >/dev/null || { echo "FAIL: mkinitramfs failed"; exit 1; }
 
@@ -108,7 +108,7 @@ for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVM
     fi
 done
 
-LOG="$WORK/ritz1.log"
+LOG="$WORK/ritz1_bootstrap.log"
 echo "--- boot: ritz_check (timeout ${TIMEOUT}s)"
 timeout "$TIMEOUT" qemu-system-x86_64 "${ACCEL[@]}" -smp 2 -m 2G \
     -display none -no-reboot -monitor none -serial "file:$LOG" \
@@ -135,7 +135,7 @@ if grep -aqF "[fault]" "$LOG"; then
     echo "FAIL: a process faulted: $(grep -aF "[fault]" "$LOG" | head -1 | tr -d '\r')"
     rc=1
 fi
-for name in "ritz1 good" "ritz1 bad" "lsp initialize" "lsp diagnostics" "lsp clean" "lsp exit"; do
+for name in "ritz1_bootstrap good" "ritz1_bootstrap bad" "lsp initialize" "lsp diagnostics" "lsp clean" "lsp exit"; do
     grep -aqF "[ritz_check] PASS $name" "$LOG" || { echo "FAIL: no \"[ritz_check] PASS $name\""; rc=1; }
 done
 grep -aqF "[ritz_check] ALL PASSED" "$LOG" || { echo "FAIL: ritz_check did not report ALL PASSED"; rc=1; }
@@ -146,5 +146,5 @@ if [ "$rc" -ne 0 ]; then
     echo "-----------------------"
     exit 1
 fi
-echo "PASS: ritz1 and ritz-lsp ran on Harland ($MODE)"
+echo "PASS: ritz1_bootstrap and ritz-lsp ran on Harland ($MODE)"
 exit 0

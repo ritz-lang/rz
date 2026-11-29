@@ -9,11 +9,11 @@
 #
 # Build flow:
 #   ritz0 src/foo.ritz → build/foo.ll → build/foo.o
-#   ld build/*.o → ritz1
+#   ld build/*.o → ritz1_bootstrap
 
 # Compiler binaries
 RITZ0 = python3 ../ritz0/ritz0.py
-RITZ1 = build/ritz1
+RITZ1_BOOTSTRAP = build/ritz1_bootstrap
 RITZ1_SELFHOSTED = build/ritz1_selfhosted
 
 # Source files - each becomes a separate object file
@@ -147,9 +147,9 @@ RITZLIB_OBJ = $(patsubst %,$(BUILD_DIR)/ritzlib_%.o,$(RITZLIB_MODULES))
 # #5005).  That one is shared: build.py rewrites it whenever its producer
 # stamp differs (rllvm, AGAST #4808), which is at the first hosted build of
 # a fresh tree, mid-test-session.  Linked from there, ritz1 went stale under
-# every test session and the next `make ritz1` relinked it while xdist
+# every test session and the next `make ritz1_bootstrap` relinked it while xdist
 # workers were exec'ing it.  Built here it follows the .ll alone, so an
-# edited shim still relinks ritz1 and nothing else does.
+# edited shim still relinks ritz1_bootstrap and nothing else does.
 RUNTIME_SRC = ../runtime/ritz_start.x86_64.ll
 
 # Every .ll here (ritz0's, ritz1's and the shim) declares the hosted triple,
@@ -180,10 +180,10 @@ LD_FLAGS = -dynamic-linker /lib64/ld-linux-x86-64.so.2 -lc
 # Environment for import resolution
 export RITZ_PATH = $(shell cd .. && pwd)
 
-.PHONY: all clean distclean ritz1 bootstrap verify test stats
+.PHONY: all clean distclean ritz1_bootstrap bootstrap verify test stats
 
 # Default target
-all: ritz1
+all: ritz1_bootstrap
 
 # Ensure build directory exists
 $(BUILD_DIR):
@@ -287,13 +287,13 @@ $(BUILD_DIR)/ritzlib_fmt_spec.o: $(RITZLIB_DIR)/fmt/spec.ritz | $(BUILD_DIR)
 	@$(MKDEPS) $< $@ > $(BUILD_DIR)/ritzlib_fmt_spec.d.tmp && mv $(BUILD_DIR)/ritzlib_fmt_spec.d.tmp $(BUILD_DIR)/ritzlib_fmt_spec.d
 	$(CAS_OBJ) $< $@
 
-# === Build ritz1 from source using ritz0 ===
-ritz1: $(RITZ1)
+# === Build ritz1_bootstrap from source using ritz0 ===
+ritz1_bootstrap: $(RITZ1_BOOTSTRAP)
 
-$(RITZ1): $(OBJ_FILES) $(RITZLIB_OBJ) $(RUNTIME)
-	@echo "=== Linking ritz1 ==="
+$(RITZ1_BOOTSTRAP): $(OBJ_FILES) $(RITZLIB_OBJ) $(RUNTIME)
+	@echo "=== Linking ritz1_bootstrap ==="
 	$(call atomic_link,$(RUNTIME) $(OBJ_FILES) $(RITZLIB_OBJ))
-	@echo "✓ ritz1 binary created: $(RITZ1)"
+	@echo "✓ ritz1_bootstrap binary created: $(RITZ1_BOOTSTRAP)"
 	@ls -lh $@
 
 # === Bootstrap: Use ritz1 to compile itself ===
@@ -306,9 +306,9 @@ bootstrap: $(RITZ1_SELFHOSTED)
 SELFHOSTED_LL = $(patsubst %,$(BUILD_DIR)/%_sh.ll,$(SOURCES))
 SELFHOSTED_OBJ = $(patsubst %,$(BUILD_DIR)/%_sh.o,$(SOURCES))
 
-$(BUILD_DIR)/%_sh.ll: $(SRC_DIR)/%.ritz $(RITZ1) | $(BUILD_DIR)
+$(BUILD_DIR)/%_sh.ll: $(SRC_DIR)/%.ritz $(RITZ1_BOOTSTRAP) | $(BUILD_DIR)
 	@echo "Self-compiling $< → $@"
-	$(RITZ1) $< -o $@
+	$(RITZ1_BOOTSTRAP) $< -o $@
 
 $(BUILD_DIR)/%_sh.o: $(BUILD_DIR)/%_sh.ll
 	@echo "Compiling $< → $@"
@@ -324,23 +324,23 @@ $(RITZ1_SELFHOSTED): $(SELFHOSTED_OBJ) $(RITZLIB_OBJ) $(RUNTIME)
 	@ls -lh $@
 
 # === Verify bootstrap ===
-verify: $(RITZ1) $(RITZ1_SELFHOSTED)
+verify: $(RITZ1_BOOTSTRAP) $(RITZ1_SELFHOSTED)
 	@echo "=== Verification ==="
-	@ls -lh $(RITZ1) $(RITZ1_SELFHOSTED)
-	@echo "Testing ritz1..."
+	@ls -lh $(RITZ1_BOOTSTRAP) $(RITZ1_SELFHOSTED)
+	@echo "Testing ritz1_bootstrap..."
 	@echo "fn main() -> i32" > $(BUILD_DIR)/test_verify.ritz
 	@echo "  42" >> $(BUILD_DIR)/test_verify.ritz
-	$(RITZ1) $(BUILD_DIR)/test_verify.ritz -o $(BUILD_DIR)/test_verify.ll
+	$(RITZ1_BOOTSTRAP) $(BUILD_DIR)/test_verify.ritz -o $(BUILD_DIR)/test_verify.ll
 	@echo "Testing ritz1_selfhosted..."
 	$(RITZ1_SELFHOSTED) $(BUILD_DIR)/test_verify.ritz -o $(BUILD_DIR)/test_verify_sh.ll
 	@echo "✓ Both compilers work"
 
 # === Test ===
-test: $(RITZ1)
-	@echo "=== Testing ritz1 ==="
+test: $(RITZ1_BOOTSTRAP)
+	@echo "=== Testing ritz1_bootstrap ==="
 	@echo "fn main() -> i32" > $(BUILD_DIR)/test_bootstrap.ritz
 	@echo "  42" >> $(BUILD_DIR)/test_bootstrap.ritz
-	$(RITZ1) $(BUILD_DIR)/test_bootstrap.ritz -o $(BUILD_DIR)/test_bootstrap.ll
+	$(RITZ1_BOOTSTRAP) $(BUILD_DIR)/test_bootstrap.ritz -o $(BUILD_DIR)/test_bootstrap.ll
 	@echo "✓ Test passed"
 
 # === Statistics ===
@@ -352,7 +352,7 @@ stats:
 	done
 	@echo ""
 	@echo "Binaries:"
-	@ls -lh $(RITZ1) $(RITZ1_SELFHOSTED) 2>/dev/null || echo "  (not yet built)"
+	@ls -lh $(RITZ1_BOOTSTRAP) $(RITZ1_SELFHOSTED) 2>/dev/null || echo "  (not yet built)"
 
 # === Clean ===
 clean:
@@ -362,5 +362,5 @@ clean:
 
 distclean: clean
 	@echo "Removing binaries..."
-	rm -f $(RITZ1) $(RITZ1_SELFHOSTED)
+	rm -f $(RITZ1_BOOTSTRAP) $(RITZ1_SELFHOSTED)
 	@echo "✓ All artifacts removed"

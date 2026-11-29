@@ -21,15 +21,15 @@ and builds itself (`ritz1_selfhosted`). The module map is
 ## Build
 
 ```bash
-# Build ritz1 using ritz0
-make ritz1
+# Build ritz1_bootstrap using ritz0
+make ritz1_bootstrap
 ```
 
 ## Usage
 
 ```bash
-./build/ritz1 <input.ritz> -o <output.ll>
-./build/ritz1 <input.ritz> -o <output.ll> -I <ritz_path>
+./build/ritz1_bootstrap <input.ritz> -o <output.ll>
+./build/ritz1_bootstrap <input.ritz> -o <output.ll> -I <ritz_path>
 ```
 
 ## Bootstrap

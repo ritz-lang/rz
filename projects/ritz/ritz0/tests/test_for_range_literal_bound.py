@@ -42,7 +42,7 @@ from test_right_shift import _compile, _indent, _run
 
 pytestmark = pytest.mark.integration
 
-COMPILERS = ["ritz0", "ritz1", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
 
 PRELUDE = """\
 fn take(v: i32) -> i32

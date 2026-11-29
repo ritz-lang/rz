@@ -1,6 +1,6 @@
 """ritzlib/tests under ritz1 and ritz1_selfhosted, in CI (AGAST #3805).
 
-Nothing ran `rz test ritz/ritzlib/tests --compiler ritz1`: the only ritz1 run
+Nothing ran `rz test ritz/ritzlib/tests --compiler ritz1_bootstrap`: the only ritz1 run
 was the regression matrix, and two whole files (test_strview.ritz,
 test_slice_syntax.ritz) rotted under ritz1 unnoticed until #3766.  The
 `ritzlib-tests-ritz1` make target runs the suite under both ritz1 compilers,
@@ -50,13 +50,13 @@ def test_target_runs_ritzlib_tests_under_both_ritz1_compilers():
     tests = [ln for ln in out.splitlines() if "rz test ritz/ritzlib/tests" in ln]
     compilers = sorted(ln.split("--compiler", 1)[1].split()[0] for ln in tests
                        if "--compiler" in ln)
-    assert compilers == ["ritz1", "ritz1_selfhosted"], out
+    assert compilers == ["ritz1_bootstrap", "ritz1_selfhosted"], out
     assert len(tests) == 2, out
 
 
 def test_target_builds_both_compilers_first():
     # Run alone (or after a clean), the target must not fail for want of a
-    # binary; in CI the prerequisite is a no-op after "Build ritz1 + ...".
+    # binary; in CI the prerequisite is a no-op after "Build ritz1_bootstrap + ...".
     makefile = (RITZ / "Makefile").read_text()
     line = next(ln for ln in makefile.splitlines() if ln.startswith(f"{TARGET}:"))
     assert "ritz1-bootstrap" in line.split(":", 1)[1]

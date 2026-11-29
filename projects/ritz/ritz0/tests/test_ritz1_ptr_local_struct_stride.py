@@ -41,7 +41,7 @@ import fast_link
 from ritz0_inproc import run_ritz0
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
-RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
+RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
 # See test_ritz1_ptr_arith_chain.py: ritz1 output needs this runtime object
 # for `_start`, and it is a gitignored build product, so build it.
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
@@ -123,7 +123,7 @@ def _compile_and_run(compiler: str, tmp_path: Path, src_text: str) -> int:
 
     exe = tmp_path / f"case_{compiler}"
     link_cmd = ["clang", str(ll), "-o", str(exe), "-nostdlib"]
-    if compiler == "ritz1":
+    if compiler == "ritz1_bootstrap":
         link_cmd.insert(2, str(RITZ_START))
     link = fast_link.clang(link_cmd, cwd=tmp_path, capture_output=True, text=True)
     assert link.returncode == 0, (
@@ -153,7 +153,7 @@ def test_ritz1_scales_let_struct_ptr_by_struct_size(ritz1_bin, tmp_path, base, e
     Before the fix `+ (i - 1)` from @arr[0] exited 0: it stepped 8 bytes,
     landing on element 0's `length` field.
     """
-    assert _run("ritz1", tmp_path, base, expr) == 10
+    assert _run("ritz1_bootstrap", tmp_path, base, expr) == 10
 
 
 # Parameter-bound pointers were already correct (registered with the
@@ -181,7 +181,7 @@ fn main() -> i32
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap"])
 def test_param_struct_ptr_still_scaled(ritz1_bin, tmp_path, compiler):
     assert _compile_and_run(compiler, tmp_path, PARAM_PROGRAM) == 10
 

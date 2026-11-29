@@ -178,7 +178,7 @@ ARRAY = (f"{HEADER}fn f(p: *[4]i32) -> i32\n    let t = p[1..3]\n    return 0\n\
          "pub fn main() -> i32\n    var a: [4]i32 = [10, 20, 30, 40]\n    return f(@a)\n")
 
 
-@case(compilers=("ritz1", "ritz1_selfhosted"))
+@case(compilers=("ritz1_bootstrap", "ritz1_selfhosted"))
 def a_slice_through_a_pointer_to_an_array_is_refused():
     return Refused(ARRAY, "a pointer to an array can't be sliced")
 

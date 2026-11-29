@@ -92,9 +92,9 @@ def test_expected_failure_is_per_compiler():
     keeps that true here: excusing one does not excuse the other.
     """
     outcomes = matrix.classify_all(
-        {"ritz1": _results(b="compile-fail"), "ritz1_selfhosted": _results(b="compile-fail")},
-        [_entry("ritz1", "b")])
-    assert outcomes["ritz1"].hard == []
+        {"ritz1_bootstrap": _results(b="compile-fail"), "ritz1_selfhosted": _results(b="compile-fail")},
+        [_entry("ritz1_bootstrap", "b")])
+    assert outcomes["ritz1_bootstrap"].hard == []
     assert outcomes["ritz1_selfhosted"].hard == ["b"], "a ritz1 excuse leaked into ritz1_selfhosted"
 
 
@@ -113,16 +113,16 @@ def test_xpass_for_a_test_that_did_not_run_is_not_reported():
 @pytest.mark.unit
 def test_exit_code_is_nonzero_for_hard_and_xpass_only():
     O = kf.Outcome
-    assert matrix.matrix_exit_code({"ritz1": O([], {}, [])}) == 0
-    assert matrix.matrix_exit_code({"ritz1": O(["b"], {}, [])}) != 0
-    assert matrix.matrix_exit_code({"ritz1": O([], {"b": "b"}, [])}) == 0, (
+    assert matrix.matrix_exit_code({"ritz1_bootstrap": O([], {}, [])}) == 0
+    assert matrix.matrix_exit_code({"ritz1_bootstrap": O(["b"], {}, [])}) != 0
+    assert matrix.matrix_exit_code({"ritz1_bootstrap": O([], {"b": "b"}, [])}) == 0, (
         "a known failure is advisory and must not fail the gate"
     )
-    assert matrix.matrix_exit_code({"ritz1": O([], {}, ["b"])}) != 0, (
+    assert matrix.matrix_exit_code({"ritz1_bootstrap": O([], {}, ["b"])}) != 0, (
         "an expected failure that starts passing must fail the gate"
     )
     assert matrix.matrix_exit_code(
-        {"ritz0": O([], {}, []), "ritz1": O(["b"], {}, [])}
+        {"ritz0": O([], {}, []), "ritz1_bootstrap": O(["b"], {}, [])}
     ) != 0, "a failure in any compiler must fail the gate"
 
 
@@ -132,14 +132,14 @@ def test_a_synthetic_xpass_in_the_checked_in_format_fails_the_gate(tmp_path, mon
     (RITZ_KNOWN_FAILURES) for a cell that passes makes the matrix exit 1, and
     the same cell failing is advisory (exit 0)."""
     (tmp_path / "9999.toml").write_text(
-        '[[entry]]\ngate = "matrix"\ncompiler = "ritz1"\nunit = "f"\n'
+        '[[entry]]\ngate = "matrix"\ncompiler = "ritz1_bootstrap"\nunit = "f"\n'
         'reason = "synthetic"\nagast = 9999\n')
     monkeypatch.setenv("RITZ_KNOWN_FAILURES", str(tmp_path))
-    passing = matrix.classify_all({"ritz1": _results(**{"f::a": "pass"})})
-    assert passing["ritz1"].xpass == ["f"]
+    passing = matrix.classify_all({"ritz1_bootstrap": _results(**{"f::a": "pass"})})
+    assert passing["ritz1_bootstrap"].xpass == ["f"]
     assert matrix.matrix_exit_code(passing) == 1
-    failing = matrix.classify_all({"ritz1": _results(**{"f::a": "link-fail"})})
-    assert failing["ritz1"].known == {"f::a": "f"}
+    failing = matrix.classify_all({"ritz1_bootstrap": _results(**{"f::a": "link-fail"})})
+    assert failing["ritz1_bootstrap"].known == {"f::a": "f"}
     assert matrix.matrix_exit_code(failing) == 0
 
 
@@ -320,14 +320,14 @@ def test_known_names_the_matching_entry():
 @pytest.mark.unit
 def test_floor_passes_when_every_marker_ran():
     srcs = {"t": THREE_FNS_NO_MAIN}
-    results = {"ritz1": _results(**{"t::test_a": "pass", "t::test_b": "pass", "t::test_c": "pass"})}
+    results = {"ritz1_bootstrap": _results(**{"t::test_a": "pass", "t::test_b": "pass", "t::test_c": "pass"})}
     assert matrix.floor_violations(srcs, results) == []
 
 
 @pytest.mark.unit
 def test_floor_fails_when_a_unit_did_not_run():
     srcs = {"t": THREE_FNS_NO_MAIN}
-    results = {"ritz1": _results(**{"t::test_a": "pass", "t::test_b": "pass"})}
+    results = {"ritz1_bootstrap": _results(**{"t::test_a": "pass", "t::test_b": "pass"})}
     v = matrix.floor_violations(srcs, results)
     assert v and "t::test_c" in " ".join(v)
 
@@ -335,7 +335,7 @@ def test_floor_fails_when_a_unit_did_not_run():
 @pytest.mark.unit
 def test_floor_fails_when_a_marker_has_no_parsed_fn():
     srcs = {"t": "[[test]]\npub fn test_x() -> i32\n    0\n"}
-    v = matrix.floor_violations(srcs, {"ritz1": {}})
+    v = matrix.floor_violations(srcs, {"ritz1_bootstrap": {}})
     assert v and "t" in v[0] and "1" in v[0]
 
 
@@ -345,7 +345,7 @@ def test_floor_fails_when_a_file_has_test_fns_and_a_main():
     a main beside [[test]] fns is compiled by no gate. test_level21/22/23 hid
     a whole-file compile error there until #3610. Every unit ran here; the
     main alone must fail the floor."""
-    results = {"ritz1": _results(**{"t::test_a": "pass", "t::test_b": "pass", "t::test_c": "pass"})}
+    results = {"ritz1_bootstrap": _results(**{"t::test_a": "pass", "t::test_b": "pass", "t::test_c": "pass"})}
     v = matrix.floor_violations({"t": THREE_FNS}, results)
     assert len(v) == 1 and v[0].startswith("t:") and "main" in v[0], v
 
@@ -354,10 +354,10 @@ def test_floor_fails_when_a_file_has_test_fns_and_a_main():
 def test_floor_accepts_a_main_driven_file():
     """A file with no [[test]] fn runs its main whole: that main is compiled."""
     src = "fn main() -> i32\n    0\n"
-    assert matrix.floor_violations({"t": src}, {"ritz1": _results(**{"t::main": "pass"})}) == []
+    assert matrix.floor_violations({"t": src}, {"ritz1_bootstrap": _results(**{"t::main": "pass"})}) == []
     # #204: a Span main is `pub` (test_level18's shape).
     src = "pub fn main(args: Span<StrView>) -> i32\n    0\n"
-    assert matrix.floor_violations({"t": src}, {"ritz1": _results(**{"t::main": "pass"})}) == []
+    assert matrix.floor_violations({"t": src}, {"ritz1_bootstrap": _results(**{"t::main": "pass"})}) == []
     assert matrix.strip_main("fn f() -> i32\n    1\n\n" + src) == "fn f() -> i32\n    1\n"
 
 
@@ -366,7 +366,7 @@ def test_floor_on_the_real_corpus_parses_every_marker():
     """Every [[test]] line on disk must become a unit, today."""
     srcs = {n: (matrix.TEST_DIR / f"{n}.ritz").read_text() for n in matrix.discover_test_files()}
     expected_units = {u for n, s in srcs.items() for u in matrix.units_for(n, s)}
-    results = {"ritz1": _results(**{u: "pass" for u in expected_units})}
+    results = {"ritz1_bootstrap": _results(**{u: "pass" for u in expected_units})}
     assert matrix.floor_violations(srcs, results) == []
     markers = sum(matrix.count_test_markers(s) for s in srcs.values())
     assert markers >= 560, f"only {markers} [[test]] markers found; corpus shrank?"
@@ -375,7 +375,7 @@ def test_floor_on_the_real_corpus_parses_every_marker():
 @pytest.mark.unit
 def test_files_with_nothing_to_run_are_hard_failures():
     """A discovered file with no units (and not in NOT_TESTS) is reported, not skipped."""
-    v = matrix.floor_violations({"t": "fn f() -> i32\n    0\n"}, {"ritz1": {}})
+    v = matrix.floor_violations({"t": "fn f() -> i32\n    0\n"}, {"ritz1_bootstrap": {}})
     assert v and "t" in v[0]
 
 

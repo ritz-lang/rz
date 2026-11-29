@@ -22,7 +22,7 @@ from array_rules import ELEMENT_MISMATCH
 from ritz0_inproc import run_ritz0
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
-RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
+RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
 
 PRELUDE = """\
 struct Wide
@@ -145,7 +145,7 @@ def test_ritz0_rejects(tmp_path, name):
 @pytest.mark.integration
 @pytest.mark.parametrize("name", sorted(CASES))
 def test_ritz1_fails_closed(ritz1_bin, tmp_path, name):
-    proc, ll = _compile("ritz1", tmp_path, name)
+    proc, ll = _compile("ritz1_bootstrap", tmp_path, name)
     out = proc.stdout + proc.stderr
     diagnostic = CASES[name][1]
     assert proc.returncode != 0, f"ritz1 accepted {name}:\n{out[-2000:]}"

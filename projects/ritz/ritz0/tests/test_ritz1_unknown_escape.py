@@ -181,7 +181,7 @@ def test_ritz0_oracle_rejects(tmp_path, name):
 @pytest.mark.parametrize("name", sorted(REJECT))
 def test_ritz1_rejects_unknown_escape(ritz1_bin, tmp_path, name):
     ty, lit = REJECT[name]
-    res, ll = _compile("ritz1", tmp_path, name, _reject_program(ty, lit))
+    res, ll = _compile("ritz1_bootstrap", tmp_path, name, _reject_program(ty, lit))
     out = res.stdout + res.stderr
     assert res.returncode != 0, f"ritz1 accepted {lit!r}:\n{out[-2000:]}"
     assert not ll.exists(), f"ritz1 wrote IR for {lit!r}"
@@ -189,7 +189,7 @@ def test_ritz1_rejects_unknown_escape(ritz1_bin, tmp_path, name):
     esc = lit[lit.index("\\") : lit.index("\\") + 2]
     assert f"Unknown escape sequence '{esc}'" in out, out[-2000:]
     col = len(f"    let v: {ty} = ") + lit.index("\\") + 2
-    assert f"{name}_ritz1.ritz:2:{col}:" in out, out[-2000:]
+    assert f"{name}_ritz1_bootstrap.ritz:2:{col}:" in out, out[-2000:]
 
 
 @pytest.mark.parametrize("name", sorted(REJECT))
@@ -208,4 +208,4 @@ def test_ritz0_oracle_accepts(tmp_path, name):
 
 @pytest.mark.parametrize("name", sorted(ACCEPT))
 def test_ritz1_accepts_known_escapes(ritz1_bin, tmp_path, name):
-    assert _run("ritz1", tmp_path, name, ACCEPT[name]) == EXPECTED
+    assert _run("ritz1_bootstrap", tmp_path, name, ACCEPT[name]) == EXPECTED

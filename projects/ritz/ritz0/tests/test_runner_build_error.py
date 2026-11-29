@@ -1,6 +1,6 @@
 """AGAST #3795: a test file that does not build is compile-failed, not failed.
 
-`build.py test examples/tier1_basics/01_hello --compiler ritz1` printed
+`build.py test examples/tier1_basics/01_hello --compiler ritz1_bootstrap` printed
 
     ✗ test_hello.ritz — 0 passed, 7 failed
 
@@ -74,7 +74,7 @@ def test_a_build_error_is_one_errored_file_not_failed_tests(tmp_path, monkeypatc
     monkeypatch.setattr(test_runner, "build_test_binary",
                         lambda *a, **k: (None, RITZ1_ERROR))
 
-    rc = test_runner.run_files([str(t)], compiler="ritz1")
+    rc = test_runner.run_files([str(t)], compiler="ritz1_bootstrap")
     out, err = capsys.readouterr()
     assert rc == 1
     assert "0 passed, 0 failed, 1 errored" in out
@@ -132,12 +132,12 @@ DOES_NOT_PARSE = "[[test]]\nfn test_a() -> i32\n    assert )\n    0\n"
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler, src, diag", [
     ("ritz0", DOES_NOT_COMPILE, "test_bad.ritz:3:"),
-    ("ritz1", DOES_NOT_COMPILE, "test_bad.ritz:3:"),
+    ("ritz1_bootstrap", DOES_NOT_COMPILE, "test_bad.ritz:3:"),
     ("ritz0", DOES_NOT_PARSE, "test_bad.ritz"),
 ])
 def test_a_test_file_that_does_not_build_is_compile_failed(compiler, src, diag, tmp_path,
                                                           capsys, buildpy, request):
-    if compiler == "ritz1":
+    if compiler == "ritz1_bootstrap":
         request.getfixturevalue("ritz1_bin")
     pkg = tmp_path / "pkg"
     (pkg / "test").mkdir(parents=True)

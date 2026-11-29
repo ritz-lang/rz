@@ -47,7 +47,7 @@ from test_ref_into_value import RITZ1_BUILD, RITZ_ROOT, _compile
 
 pytestmark = pytest.mark.integration
 
-COMPILERS = ["ritz1", "ritz1_selfhosted"]
+COMPILERS = ["ritz1_bootstrap", "ritz1_selfhosted"]
 
 # The shapes over `T`; the integer program sets T = i32 and V = 7, the bool
 # one bool and false.

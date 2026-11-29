@@ -140,7 +140,7 @@ def test_imported_static_method_matches_ritz0(ritz1_bin, tmp_path, case):
     files, expected = CASES[case]
     want = _build_and_run("ritz0", tmp_path, case, files)
     assert want == expected, f"ritz0 oracle drifted for {case}: {want}"
-    got = _build_and_run("ritz1", tmp_path, case, files)
+    got = _build_and_run("ritz1_bootstrap", tmp_path, case, files)
     assert got == want, f"{case}: ritz1 exit {got}, ritz0 exit {want}"
 
 

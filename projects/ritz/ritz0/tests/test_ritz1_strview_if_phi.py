@@ -129,7 +129,7 @@ MATRIX = [
 
 @pytest.mark.integration
 @pytest.mark.parametrize("mix,chain,position", MATRIX)
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap"])
 def test_strview_if_chain(tmp_path, compiler, mix, chain, position):
     name = f"svp_{mix}_{chain}_{position}"
     program = _program(mix, chain, position)
@@ -160,7 +160,7 @@ pub fn main() -> i32
 @pytest.mark.integration
 @pytest.mark.parametrize("position", POSITIONS)
 @pytest.mark.parametrize("chain", CHAINS)
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap"])
 def test_span_control(tmp_path, compiler, chain, position):
     """A `-> Span<u8>` chain of Span<u8> params keeps its %Span$u8 phi."""
     name = f"svp_span_{chain}_{position}"
@@ -186,7 +186,7 @@ pub fn main() -> i32
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap"])
 def test_ticket(tmp_path, compiler):
     assert _run(compiler, tmp_path, "svp_ticket", TICKET) == 2 + 30 + 400 - 200
 
@@ -215,7 +215,7 @@ pub fn main() -> i32
 # Each arm of the discarded `if` has no effect (LARB R64, R69), so both
 # compilers refuse them: ritz0 since #3491, ritz1 since #3492.
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap"])
 def test_non_tail_arms_have_no_effect(compiler, tmp_path):
     comp, ll = _compile(compiler, tmp_path, "svp_non_tail", NON_TAIL)
     out = comp.stdout + comp.stderr

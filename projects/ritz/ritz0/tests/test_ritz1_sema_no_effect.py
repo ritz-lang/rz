@@ -33,7 +33,7 @@ from test_ref_into_value import _assert_refused, _compile, _run
 
 pytestmark = pytest.mark.integration
 
-COMPILERS = ["ritz1", "ritz1_selfhosted"]
+COMPILERS = ["ritz1_bootstrap", "ritz1_selfhosted"]
 
 PRELUDE = """\
 struct P

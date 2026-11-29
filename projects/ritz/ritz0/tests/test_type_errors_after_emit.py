@@ -367,7 +367,7 @@ FN_SLOT_ACCEPTED = {
                         "fn main() -> i32\n    let s = S { n: 1 }\n    s.run(f)\n"),
 }
 
-COMPILERS = ["ritz0", "ritz1", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
 
 
 def _compile_with(request, compiler, tmp_path, source):

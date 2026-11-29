@@ -51,7 +51,7 @@ for ex in t/a_base t/b_base t/c_nobase; do
     : > "$EXAMPLES_DIR/$ex/src/main.ritz"
 done
 NOBASE="t_c_nobase"
-for c in ritz1 ritz1_selfhosted; do
+for c in ritz1_bootstrap ritz1_selfhosted; do
     printf '#!/bin/sh\n' > "$ROOT_DIR/ritz1/build/$c"
     chmod +x "$ROOT_DIR/ritz1/build/$c"
 done
@@ -151,14 +151,14 @@ stage5_parts_add_up() {
 echo "Both compilers accept everything"
 rm -f "$SCRATCH"/reject_*
 run_suite
-check "ritz1 is asked to compile the no-baseline example"   compiled ritz1 "$NOBASE"
+check "ritz1 is asked to compile the no-baseline example"   compiled ritz1_bootstrap "$NOBASE"
 check "ritz1_selfhosted is asked too"                       compiled ritz1_selfhosted "$NOBASE"
-check "ritz1's acceptance is recorded for Stage 5"          recorded ritz1 "$NOBASE" accepted
+check "ritz1's acceptance is recorded for Stage 5"          recorded ritz1_bootstrap "$NOBASE" accepted
 check "ritz1_selfhosted's acceptance is recorded"           recorded ritz1_selfhosted "$NOBASE" accepted
 check "it is still skipped, not compared (no baseline)"     line_is 3 "Stage 3: 2 passed, 0 failed, 1 skipped"
 check "Stage 4 likewise"                                    line_is 4 "Stage 4: 2 passed, 0 failed, 1 skipped"
 check "the skip says what was recorded" \
-      grep -qF "$NOBASE: no Stage 1 baseline; ritz1 accepted it" "$SCRATCH/out"
+      grep -qF "$NOBASE: no Stage 1 baseline; ritz1_bootstrap accepted it" "$SCRATCH/out"
 check "Stage 5 passes"                                      rc5_is 0
 check "Stage 5 states its denominator and breakdown" \
       line_is 5 "Stage 5: fixed point holds over all 3 examples (3 accepted by both, 0 rejected by both; 1 without a ritz0 baseline, compile-checked only)"
@@ -167,10 +167,10 @@ check "Stage 5's denominator == Stage 3/4 passed+failed+skipped == corpus" \
 check "accepted + rejected == denominator"                  stage5_parts_add_up
 
 echo "Both compilers reject the no-baseline example"
-echo "$NOBASE" > "$SCRATCH/reject_ritz1"
+echo "$NOBASE" > "$SCRATCH/reject_ritz1_bootstrap"
 echo "$NOBASE" > "$SCRATCH/reject_ritz1_selfhosted"
 run_suite
-check "ritz1's rejection is recorded"                       recorded ritz1 "$NOBASE" rejected
+check "ritz1's rejection is recorded"                       recorded ritz1_bootstrap "$NOBASE" rejected
 check "a rejection without a baseline is a skip, not a fail" \
       line_is 3 "Stage 3: 2 passed, 0 failed, 1 skipped"
 check "Stage 5 passes: they agree"                          rc5_is 0
@@ -188,17 +188,17 @@ check "Stage 4 alone cannot see it (skip, 0 failed)" \
       line_is 4 "Stage 4: 2 passed, 0 failed, 1 skipped"
 check "Stage 5 goes RED"                                    rc5_is 1
 check "naming the example" \
-      grep -qF "$NOBASE: accepted by ritz1, REJECTED by ritz1_selfhosted" "$SCRATCH/out"
+      grep -qF "$NOBASE: accepted by ritz1_bootstrap, REJECTED by ritz1_selfhosted" "$SCRATCH/out"
 check "Stage 5 summary reports the divergence" \
-      line_is 5 "Stage 5: FAILED - 1 example(s) diverge between ritz1 and ritz1_selfhosted"
+      line_is 5 "Stage 5: FAILED - 1 example(s) diverge between ritz1_bootstrap and ritz1_selfhosted"
 
 echo "Same divergence, other direction"
-echo "$NOBASE" > "$SCRATCH/reject_ritz1"
+echo "$NOBASE" > "$SCRATCH/reject_ritz1_bootstrap"
 run_suite
 rm -f "$SCRATCH"/reject_*
 check "Stage 5 goes RED"                                    rc5_is 1
 check "naming the example" \
-      grep -qF "$NOBASE: REJECTED by ritz1, accepted by ritz1_selfhosted" "$SCRATCH/out"
+      grep -qF "$NOBASE: REJECTED by ritz1_bootstrap, accepted by ritz1_selfhosted" "$SCRATCH/out"
 
 echo ""
 echo "$TESTS_RUN checks, $TESTS_FAILED failed"

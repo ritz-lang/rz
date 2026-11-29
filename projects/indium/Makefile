@@ -17,17 +17,18 @@ SHELL_TAR = $(BUILD_DIR)/shell-initramfs.tar
 SHELL_STORAGE ?= $(BUILD_DIR)/shell-storage.qcow2
 
 # The compiler, picked once for everything this Makefile builds (AGAST
-# #5039): ritz1 when it is built, else ritz0. `make shell-image
+# #5039): ritz1_bootstrap when it is built, else ritz0. `make shell-image
 # COMPILER=ritz0` overrides it. Every build gets it as `--compiler`: the
 # kernel (harland's `kernel` target), indium's userspace and each
 # initramfs.pkgs entry (the stager's COMPILER). A compiler= entry keeps its
-# own (Buddhafinger: ritz1). ritz1_selfhosted builds no image: it is the
-# bootstrap's stage-2 == stage-3 check and CI's sweeps.
-RITZ1_BIN ?= ../ritz/ritz1/build/ritz1
-COMPILER ?= $(if $(wildcard $(RITZ1_BIN)),ritz1,ritz0)
-# How ritz1 is brought up to date before it builds anything: a no-op when it
-# is current, a rebuild when its sources moved on, never a stale compiler.
-RITZ1_MAKE ?= $(MAKE) -C ../ritz ritz1
+# own (Buddhafinger: ritz1_bootstrap). ritz1_selfhosted builds no image: it
+# is the bootstrap's stage-2 == stage-3 check and CI's sweeps.
+RITZ1_BIN ?= ../ritz/ritz1/build/ritz1_bootstrap
+COMPILER ?= $(if $(wildcard $(RITZ1_BIN)),ritz1_bootstrap,ritz0)
+# How ritz1_bootstrap is brought up to date before it builds anything: a
+# no-op when it is current, a rebuild when its sources moved on, never a
+# stale compiler.
+RITZ1_MAKE ?= $(MAKE) -C ../ritz ritz1_bootstrap
 
 # QEMU
 QEMU = qemu-system-x86_64
@@ -83,8 +84,8 @@ all: iso
 # Say which compiler builds the image, once, and bring ritz1 up to date
 # when it is the one.
 compiler:
-	@echo "=== indium: building with $(COMPILER) (override: COMPILER=ritz0|ritz1) ==="
-ifeq ($(COMPILER),ritz1)
+	@echo "=== indium: building with $(COMPILER) (override: COMPILER=ritz0|ritz1_bootstrap) ==="
+ifeq ($(COMPILER),ritz1_bootstrap)
 	$(RITZ1_MAKE)
 endif
 
@@ -177,7 +178,7 @@ ec2-boot:
 
 # Build every package in initramfs.pkgs and stage its ELFs in INITRAMFS_BIN
 # and INITRAMFS_TEST, with COMPILER, or the compiler its entry names
-# (Buddhafinger: ritz1). A package that builds no ELF is an error, not a
+# (Buddhafinger: ritz1_bootstrap). A package that builds no ELF is an error, not a
 # silently thinner initramfs.
 initramfs-bin: compiler
 	COMPILER=$(COMPILER) bash ./tools/stage_initramfs.sh $(INITRAMFS_BIN) $(INITRAMFS_TEST)
@@ -384,9 +385,9 @@ help:
 	@echo "  test-uefi   - Run kernel boot test (UEFI, headless)"
 	@echo "  test-uefi-gui - Test UEFI with display (see framebuffer)"
 	@echo ""
-	@echo "Compiler: $(COMPILER), for every build above (ritz1 when"
-	@echo "  ../ritz/ritz1/build/ritz1 is built, else ritz0); override with"
-	@echo "  COMPILER=ritz0 or COMPILER=ritz1, e.g. make shell-image COMPILER=ritz0"
+	@echo "Compiler: $(COMPILER), for every build above (ritz1_bootstrap when"
+	@echo "  ../ritz/ritz1/build/ritz1_bootstrap is built, else ritz0); override with"
+	@echo "  COMPILER=ritz0 or COMPILER=ritz1_bootstrap, e.g. make shell-image COMPILER=ritz0"
 	@echo ""
 	@echo "Other:"
 	@echo "  clean       - Remove build artifacts"

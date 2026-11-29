@@ -42,7 +42,7 @@ from ritz0_inproc import run_ritz0
 pytestmark = pytest.mark.integration
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
-RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
+RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 
 PRELUDE = """\
@@ -504,13 +504,13 @@ def test_ritz0_return_whole_program(tmp_path, name):
 @pytest.mark.parametrize("name", sorted(CASES))
 def test_ritz1_return_uses_fn_type(tmp_path, ritz1_bin, ritz_start, name):
     body, arg, want = CASES[name]
-    assert _run("ritz1", tmp_path, name, program(body, arg)) == want
+    assert _run("ritz1_bootstrap", tmp_path, name, program(body, arg)) == want
 
 
 @pytest.mark.parametrize("name", sorted(WHOLE_PROGRAMS))
 def test_ritz1_return_whole_program(tmp_path, ritz1_bin, ritz_start, name):
     source, want = WHOLE_PROGRAMS[name]
-    assert _run("ritz1", tmp_path, name, source) == want
+    assert _run("ritz1_bootstrap", tmp_path, name, source) == want
 
 
 @pytest.mark.parametrize("competitor_first", [False, True])
@@ -527,7 +527,7 @@ def test_ritz1_unit_result_return_in_arm(
     tmp_path, ritz1_bin, ritz_start, competitor_first, arg, want
 ):
     source = unit_program(competitor_first, arg)
-    assert _run("ritz1", tmp_path, "unit", source) == want
+    assert _run("ritz1_bootstrap", tmp_path, "unit", source) == want
 
 
 @pytest.mark.parametrize("name", sorted(RITZ0_ONLY))
@@ -706,7 +706,7 @@ def test_ritz0_tuple_args_do_not_collide(tmp_path):
 
 # AGAST #2272: ritz1 refused the whole module, `()` was no type argument.
 def test_ritz1_unit_type_argument(tmp_path, ritz1_bin, ritz_start):
-    assert _run("ritz1", tmp_path, "unit_arg", UNIT_TYPE_ARG) == 0
+    assert _run("ritz1_bootstrap", tmp_path, "unit_arg", UNIT_TYPE_ARG) == 0
 
 
 def test_ritz0_unit_type_argument_uses(tmp_path):
@@ -714,7 +714,7 @@ def test_ritz0_unit_type_argument_uses(tmp_path):
 
 
 def test_ritz1_unit_type_argument_uses(tmp_path, ritz1_bin, ritz_start):
-    assert _run("ritz1", tmp_path, "unit_uses", UNIT_ARG_USES) == 28
+    assert _run("ritz1_bootstrap", tmp_path, "unit_uses", UNIT_ARG_USES) == 28
 
 
 # The layout is what crosses a ritz0/ritz1 object boundary, and a wrong one
@@ -735,12 +735,12 @@ def test_ritz1_unit_type_argument_uses(tmp_path, ritz1_bin, ritz_start):
 def test_ritz1_unit_argument_layout(
     tmp_path, ritz1_bin, ritz_start, name, source, want
 ):
-    _run("ritz1", tmp_path, name, source)
-    assert want in (tmp_path / f"{name}_ritz1.ll").read_text()
+    _run("ritz1_bootstrap", tmp_path, name, source)
+    assert want in (tmp_path / f"{name}_ritz1_bootstrap.ll").read_text()
 
 
 def test_ritz1_option_unit(tmp_path, ritz1_bin, ritz_start):
-    assert _run("ritz1", tmp_path, "option_unit", OPTION_UNIT) == 30
+    assert _run("ritz1_bootstrap", tmp_path, "option_unit", OPTION_UNIT) == 30
 
 
 # AGAST #2941: ritz0 gave `Option<()>` the tag-only body `{ i8 }`, then GEPed
@@ -758,11 +758,11 @@ def test_ritz0_unit_only_payloads(tmp_path):
 
 
 def test_ritz1_unit_only_payloads(tmp_path, ritz1_bin, ritz_start):
-    assert _run("ritz1", tmp_path, "unit_only", UNIT_ONLY_PAYLOADS) == 10
+    assert _run("ritz1_bootstrap", tmp_path, "unit_only", UNIT_ONLY_PAYLOADS) == 10
 
 
 def test_ritz1_payload_member_from_call_scrutinee(tmp_path, ritz1_bin, ritz_start):
-    assert _run("ritz1", tmp_path, "payload_member", PAYLOAD_MEMBER) == 52
+    assert _run("ritz1_bootstrap", tmp_path, "payload_member", PAYLOAD_MEMBER) == 52
 
 
 # AGAST #2273 case 2: the scrutinee is a generic call, and the struct payload's
@@ -798,7 +798,7 @@ fn main() -> i32
 """
 
 
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1", "ritz1_selfhosted"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"])
 @pytest.mark.parametrize("arg,want", [(8, 8), (0, 54)], ids=["ok", "err"])
 def test_payload_member_from_generic_call_scrutinee(
     request, tmp_path, compiler, arg, want
@@ -813,9 +813,9 @@ def test_payload_member_from_generic_call_scrutinee(
 
 # AGAST #2274, fixed by #2432: `Option$A` is no template when `struct A` exists.
 def test_ritz1_one_letter_struct_payload(tmp_path, ritz1_bin, ritz_start):
-    assert _run("ritz1", tmp_path, "one_letter", ONE_LETTER_STRUCT) == 21
+    assert _run("ritz1_bootstrap", tmp_path, "one_letter", ONE_LETTER_STRUCT) == 21
 
 
 # AGAST #2275, fixed by #2418: `o: Option<T>` was defined as `%Option$T`.
 def test_ritz1_generic_enum_signature(tmp_path, ritz1_bin, ritz_start):
-    assert _run("ritz1", tmp_path, "generic_sig", GENERIC_ENUM_SIGNATURE) == 7
+    assert _run("ritz1_bootstrap", tmp_path, "generic_sig", GENERIC_ENUM_SIGNATURE) == 7

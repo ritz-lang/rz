@@ -825,13 +825,13 @@ def test_audit_ignores_a_probe_below_a_regular_file(narrow):
 
 
 def test_audit_ignores_generated_paths(narrow):
-    """Build output git ignores is no input: ritz1/build/ritz1 is made from
+    """Build output git ignores is no input: ritz1/build/ritz1_bootstrap is made from
     ritz1/'s sources, which make stats (so a %file trace sees them)."""
     r, _ = narrow
     change(r, (".gitignore", "build/\n"))
     log = _trace(
         r,
-        '1 openat(AT_FDCWD</x>, "@/projects/ritz/ritz1/build/ritz1.ll", O_RDONLY) = 3<@/projects/ritz/ritz1/build/ritz1.ll>',
+        '1 openat(AT_FDCWD</x>, "@/projects/ritz/ritz1/build/ritz1_bootstrap.ll", O_RDONLY) = 3<@/projects/ritz/ritz1/build/ritz1_bootstrap.ll>',
     )
     assert ritz0_scope.audit(r, NARROW, log) == []
 

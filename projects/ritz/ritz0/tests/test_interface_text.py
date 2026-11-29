@@ -278,7 +278,7 @@ class TestStore:
 # ritz1 reads it
 # ---------------------------------------------------------------------------
 
-@pytest.fixture(params=["ritz1", "ritz1_selfhosted"])
+@pytest.fixture(params=["ritz1_bootstrap", "ritz1_selfhosted"])
 def compiler(request, ritz1_bin, monkeypatch):
     """Both ritz1 binaries: the selfhosted one runs sha256 as ritz1 compiled it."""
     binary = RITZ1_BUILD / request.param
@@ -288,7 +288,7 @@ def compiler(request, ritz1_bin, monkeypatch):
     return request.param
 
 
-_BIN = RITZ1_BUILD / "ritz1"
+_BIN = RITZ1_BUILD / "ritz1_bootstrap"
 
 
 def _ritz1(main: Path, out: Path, store: Path, log: Path = None) -> None:
@@ -457,7 +457,7 @@ def test_ritz1_text_equals_ritz0(name, ritz1_bin, tmp_path):
     src = tmp_path / f"{name}.ritz"
     src.write_text(WRITER_CASES[name])
     want = _text(WRITER_CASES[name])
-    assert _ritz1_text(RITZ1_BUILD / "ritz1", src, tmp_path / "out") == want
+    assert _ritz1_text(RITZ1_BUILD / "ritz1_bootstrap", src, tmp_path / "out") == want
 
 
 @pytest.mark.integration
@@ -470,7 +470,7 @@ def test_ritz1_text_equals_ritz0_across_corpus(ritz1_bin, tmp_path):
             want = _text(src)
         except Exception:
             continue  # doesn't parse in ritz0
-        got = _ritz1_text(RITZ1_BUILD / "ritz1", path, tmp_path / "out")
+        got = _ritz1_text(RITZ1_BUILD / "ritz1_bootstrap", path, tmp_path / "out")
         assert got == want, path
         checked += 1
     assert checked > 50
@@ -513,7 +513,7 @@ SKIPPED = "Skipped (unchanged)"
 
 def _ritz1_run(main: Path, out: Path, store: Path) -> str:
     env = dict(os.environ, RITZ_PATH=str(RITZ_DIR), RITZ_CACHE_DIR=str(store))
-    r = subprocess.run([str(RITZ1_BUILD / "ritz1"), str(main), "-o", str(out)],
+    r = subprocess.run([str(RITZ1_BUILD / "ritz1_bootstrap"), str(main), "-o", str(out)],
                        capture_output=True, text=True, cwd=str(main.parent),
                        env=env, timeout=300)
     assert r.returncode == 0, r.stdout + r.stderr

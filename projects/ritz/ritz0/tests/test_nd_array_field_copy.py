@@ -166,11 +166,11 @@ def test_ritz0_nd_array_field_copy(tmp_path, name):
 @pytest.mark.parametrize("name", sorted(CASES))
 def test_ritz1_nd_array_field_copy(ritz1_bin, tmp_path, name):
     program, want = CASES[name]
-    assert _run("ritz1", tmp_path, name, program) == want
+    assert _run("ritz1_bootstrap", tmp_path, name, program) == want
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap"])
 def test_nd_array_shape_mismatch_rejected(ritz1_bin, tmp_path, compiler):
     """A `[2][3]i32` field never initialises a `[3][2]i32` slot."""
     program = H + """\

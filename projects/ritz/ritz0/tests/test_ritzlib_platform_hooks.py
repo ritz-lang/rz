@@ -12,7 +12,7 @@ The program imports only ritzlib.hashmap, allocates (the page hook) and reads
 a missing key (the fatal hook): it must exit 101 with hashmap's message on
 stderr.  Each compiler links it with the core modules' objects and no sys: ritz0
 against its embedded `_start`, ritz1 against runtime/ritz_start.x86_64.o.  ritz1's test-binary `_start` is run by
-`rz test ritz/ritzlib/tests --compiler ritz1` (test_strview.ritz and others
+`rz test ritz/ritzlib/tests --compiler ritz1_bootstrap` (test_strview.ritz and others
 import no hosted module).
 """
 
@@ -40,7 +40,7 @@ fn main() -> i32
 MESSAGE = b"HashMapI64: key not found: -42\n"
 
 
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap"])
 def test_core_only_program_links_and_runs(ritz1_bin, ritz_start, tmp_path, compiler):
     units = _closure(("hashmap",))
     assert "sys" not in units, units

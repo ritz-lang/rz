@@ -35,7 +35,7 @@ import fast_link
 from ritz0_inproc import run_ritz0
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
-RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
+RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
 # Build product, not a tracked file — see test_ritz1_ptr_arith_chain.py.
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 
@@ -148,7 +148,7 @@ def _run(compiler: str, tmp_path: Path, name: str, program: str) -> int:
 
     exe = tmp_path / f"{name}_{compiler}"
     link_cmd = ["clang", str(ll), "-o", str(exe), "-nostdlib"]
-    if compiler == "ritz1":
+    if compiler == "ritz1_bootstrap":
         link_cmd.insert(2, str(RITZ_START))
     link = fast_link.clang(link_cmd, cwd=tmp_path, capture_output=True, text=True)
     assert link.returncode == 0, (
@@ -171,20 +171,20 @@ def test_ritz0_is_the_oracle(tmp_path, name):
 @pytest.mark.parametrize("name", sorted(BROKEN_FORMS))
 def test_ritz1_accepts_self_mut_borrow_receiver(ritz1_bin, tmp_path, name):
     """AGAST #1522. Before the fix each of these was a ritz1 parse error (exit 1)."""
-    assert _run("ritz1", tmp_path, name, BROKEN_FORMS[name]) == 3
+    assert _run("ritz1_bootstrap", tmp_path, name, BROKEN_FORMS[name]) == 3
 
 
 @pytest.mark.integration
 @pytest.mark.parametrize("name", sorted(WORKING_FORMS))
 def test_ritz1_already_working_receiver_forms(ritz1_bin, tmp_path, name):
     """Receiver and borrow forms that parsed before the fix must still work."""
-    assert _run("ritz1", tmp_path, name, WORKING_FORMS[name]) == 3
+    assert _run("ritz1_bootstrap", tmp_path, name, WORKING_FORMS[name]) == 3
 
 
 @pytest.mark.integration
 def test_ritz1_rejects_self_double_amp(ritz1_bin, tmp_path):
     """The new alternative accepts one `&`, nothing looser."""
-    comp, ll = _compile("ritz1", tmp_path, "double_amp", _program("self:&& R"))
+    comp, ll = _compile("ritz1_bootstrap", tmp_path, "double_amp", _program("self:&& R"))
     assert comp.returncode != 0, f"ritz1 accepted `self:&& R`:\n{comp.stdout[-1000:]}"
     assert not ll.exists(), "ritz1 wrote an artifact for `self:&& R`"
 
@@ -220,7 +220,7 @@ SPACED_LEGACY = {
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap"])
 @pytest.mark.parametrize("name", sorted(SPACED_LEGACY))
 def test_rejects_spaced_legacy_amp(request, tmp_path, compiler, name):
     """`: &R` is the removed legacy `&T` type, not the `:&` mutable-borrow form.
@@ -230,12 +230,12 @@ def test_rejects_spaced_legacy_amp(request, tmp_path, compiler, name):
     `self: &R` as borrows (AGAST #1565).  The `:&` spellings stay accepted:
     BROKEN_FORMS / WORKING_FORMS above run them.
     """
-    if compiler == "ritz1":
+    if compiler == "ritz1_bootstrap":
         request.getfixturevalue("ritz1_bin")
     program, message = SPACED_LEGACY[name]
     comp, ll = _compile(compiler, tmp_path, name, program)
     out = comp.stdout + comp.stderr
     assert comp.returncode != 0, f"{compiler} accepted {name}:\n{out[-1000:]}"
     assert message in out, f"{compiler} refused {name} without the legacy diagnostic:\n{out[-2000:]}"
-    if compiler == "ritz1":
+    if compiler == "ritz1_bootstrap":
         assert not ll.exists(), f"ritz1 wrote an artifact for {name}"

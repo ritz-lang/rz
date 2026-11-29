@@ -79,7 +79,7 @@ def _tmp_entry(cache_root: Path, compiler: str, name: str, *, age_days,
 @pytest.mark.unit
 def test_age_pass_evicts_stale_sandbox_repo_copies_and_keeps_live_ones(cache):
     old = _sandbox(cache, "ritz0", "rz-task-1", age_days=3, size=500)
-    live = _sandbox(cache, "ritz1", "rz-task-2", age_days=0, size=500)
+    live = _sandbox(cache, "ritz1_bootstrap", "rz-task-2", age_days=0, size=500)
     # The chungus description's layout: home directly under the cache root.
     old_direct = _sandbox(cache, "", "rz-task-3", age_days=3, size=40)
 

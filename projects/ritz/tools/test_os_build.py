@@ -59,16 +59,16 @@ def test_write_then_check_round_trips(tmp_path):
     b = out / "BOOTX64.EFI"
     b.write_bytes(b"\x7fELF-b")
 
-    r = _run_py(["write", str(out), "--compiler", "ritz1", "--profile", "debug",
+    r = _run_py(["write", str(out), "--compiler", "ritz1_bootstrap", "--profile", "debug",
                  "--tree", "abc123", str(a), str(b)], cwd=tmp_path)
     assert r.returncode == 0, r.stdout + r.stderr
     record = json.loads((out / "MANIFEST").read_text())
-    assert record["compiler"] == "ritz1" and record["profile"] == "debug"
+    assert record["compiler"] == "ritz1_bootstrap" and record["profile"] == "debug"
     assert record["source_tree"] == "abc123"
     # Paths are recorded relative to out/, so check can resolve them.
     assert sorted(record["files"]) == ["BOOTX64.EFI", "harland.elf"]
 
-    assert _run_py(["check", str(out), "--tree", "abc123", "--compiler", "ritz1"],
+    assert _run_py(["check", str(out), "--tree", "abc123", "--compiler", "ritz1_bootstrap"],
                    cwd=tmp_path).returncode == 0
 
 
@@ -85,11 +85,11 @@ def test_check_refuses_a_mismatched_manifest(tmp_path, mutate, need):
     a = out / "harland.elf"
     a.parent.mkdir(parents=True)
     a.write_bytes(b"\x7fELF-a")
-    _run_py(["write", str(out), "--compiler", "ritz1", "--profile", "debug",
+    _run_py(["write", str(out), "--compiler", "ritz1_bootstrap", "--profile", "debug",
              "--tree", "abc123", str(a)], cwd=tmp_path)
     mutate(out)
     tree = "other" if need == "tree" else "abc123"
-    compiler = "ritz1" if need == "tree" else "ritz0"
+    compiler = "ritz1_bootstrap" if need == "tree" else "ritz0"
     r = _run_py(["check", str(out), "--tree", tree, "--compiler", compiler],
                 cwd=tmp_path)
     assert r.returncode == 1, r.stdout + r.stderr
@@ -101,10 +101,10 @@ def test_check_refuses_a_file_whose_bytes_changed(tmp_path):
     a = out / "harland.elf"
     a.parent.mkdir(parents=True)
     a.write_bytes(b"\x7fELF-a")
-    _run_py(["write", str(out), "--compiler", "ritz1", "--profile", "debug",
+    _run_py(["write", str(out), "--compiler", "ritz1_bootstrap", "--profile", "debug",
              "--tree", "abc123", str(a)], cwd=tmp_path)
     a.write_bytes(b"\x7fELF-a-tampered")
-    r = _run_py(["check", str(out), "--tree", "abc123", "--compiler", "ritz1"],
+    r = _run_py(["check", str(out), "--tree", "abc123", "--compiler", "ritz1_bootstrap"],
                 cwd=tmp_path)
     assert r.returncode == 1
     assert "does not match its MANIFEST sha256" in r.stderr
@@ -182,7 +182,7 @@ def _build_os(root: Path, tmp: Path, rz_log: Path, stage_log: Path,
 
 @pytest.mark.integration
 def test_compiler_a_then_b_then_a_relinks_nothing_on_the_third_build(os_tree):
-    """The ticket's third test: ritz0 -> ritz1 -> ritz0 leaves the third
+    """The ticket's third test: ritz0 -> ritz1_bootstrap -> ritz0 leaves the third
     build a no-op because each compiler has its own out/ dir, keyed by the
     MANIFEST's source-tree key."""
     root, tmp, rz_log, stage_log = (os_tree["root"], os_tree["tmp"],
@@ -192,9 +192,9 @@ def test_compiler_a_then_b_then_a_relinks_nothing_on_the_third_build(os_tree):
     assert r0.returncode == 0, r0.stdout + r0.stderr
     assert "OS build complete: ritz0" in r0.stdout
 
-    r1 = _build_os(root, tmp, rz_log, stage_log, "ritz1")
+    r1 = _build_os(root, tmp, rz_log, stage_log, "ritz1_bootstrap")
     assert r1.returncode == 0, r1.stdout + r1.stderr
-    assert "OS build complete: ritz1" in r1.stdout
+    assert "OS build complete: ritz1_bootstrap" in r1.stdout
 
     # ritz0 again: nothing to do, and `rz build` must not run again.
     before = len(rz_log.read_text().splitlines())
@@ -211,12 +211,12 @@ def test_each_compiler_gets_its_own_out_dir(os_tree):
     root, tmp, rz_log, stage_log = (os_tree["root"], os_tree["tmp"],
                                     os_tree["rz_log"], os_tree["stage_log"])
     _build_os(root, tmp, rz_log, stage_log, "ritz0")
-    _build_os(root, tmp, rz_log, stage_log, "ritz1")
+    _build_os(root, tmp, rz_log, stage_log, "ritz1_bootstrap")
     assert (root / "out" / "ritz0" / "debug" / "MANIFEST").is_file()
-    assert (root / "out" / "ritz1" / "debug" / "MANIFEST").is_file()
+    assert (root / "out" / "ritz1_bootstrap" / "debug" / "MANIFEST").is_file()
     m0 = json.loads((root / "out/ritz0/debug/MANIFEST").read_text())
-    m1 = json.loads((root / "out/ritz1/debug/MANIFEST").read_text())
-    assert m0["compiler"] == "ritz0" and m1["compiler"] == "ritz1"
+    m1 = json.loads((root / "out/ritz1_bootstrap/debug/MANIFEST").read_text())
+    assert m0["compiler"] == "ritz0" and m1["compiler"] == "ritz1_bootstrap"
 
 
 # --------------------------------------------------------------------------
@@ -345,7 +345,7 @@ def test_each_boot_step_has_no_build_action():
     assert not offenders, "\n".join(offenders)
 
 
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1", "ritz1_selfhosted"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"])
 def test_one_os_build_step_per_compiler(compiler):
     """The OS is built once per compiler, before the boots consume it."""
     # ritz0's image is built in build-all (the boots it feeds); the

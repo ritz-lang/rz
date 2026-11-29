@@ -36,13 +36,13 @@ from resolve import DependencySpec, package_import_namespaces, package_sources, 
 
 ROOT = Path(__file__).parent
 RITZ0 = ROOT / "ritz0" / "ritz0.py"
-RITZ1_BIN = ROOT / "ritz1" / "build" / "ritz1"   # self-hosted compiler binary
+RITZ1_BOOTSTRAP_BIN = ROOT / "ritz1" / "build" / "ritz1_bootstrap"  # ritz1 built by ritz0
 RITZ1_SELFHOSTED_BIN = ROOT / "ritz1" / "build" / "ritz1_selfhosted"  # ritz1 compiled by itself
 
 # Map --compiler values to their ritz1-family binary and the make invocation
 # that (re)builds it. Both binaries share the same minimal CLI.
 RITZ1_FAMILY_BINS = {
-    "ritz1": (RITZ1_BIN, "make -C ritz1 ritz1"),
+    "ritz1_bootstrap": (RITZ1_BOOTSTRAP_BIN, "make -C ritz1 ritz1_bootstrap"),
     "ritz1_selfhosted": (RITZ1_SELFHOSTED_BIN, "make -C ritz1 bootstrap"),
 }
 RUNTIME_DIR = ROOT / "runtime"
@@ -2400,7 +2400,7 @@ def compile_freestanding_binary(
         profile: Build profile (unused: the bin's own flags decide)
         dependencies: RFC #109 dependencies
         source_roots: List of source directories to search for imports
-        compiler: "ritz0", "ritz1" or "ritz1_selfhosted". Never silently
+        compiler: "ritz0", "ritz1_bootstrap" or "ritz1_selfhosted". Never silently
             substituted (AGAST #1473): a ritz1-family build that ritz1 cannot
             honour fails with the reason instead of falling back to ritz0.
         on_rebuild: as for compile_binary: called once real work starts, not
@@ -2716,10 +2716,11 @@ def build_package(pkg_dir: Path, config: dict, keep_artifacts: bool = False, use
         keep_artifacts: Keep intermediate .ll files for debugging
         use_cache: Use build cache to skip unchanged files
         profile_name: Build profile ("debug", "release", or None for default)
-        compiler:    "ritz0" (Python bootstrap, default) or "ritz1" (self-hosted).
-                     When "ritz1", each source is compiled via the ritz1 binary
-                     instead of ritz0.py. ritz1 has a minimal CLI so we skip the
-                     --deps/--sources/--project-root plumbing and rely on -I
+        compiler:    "ritz0" (Python bootstrap, default) or "ritz1_bootstrap"
+                     (self-hosted).  When "ritz1_bootstrap", each source is
+                     compiled via the ritz1 binary instead of ritz0.py. ritz1
+                     has a minimal CLI so we skip the --deps/--sources/
+                     --project-root plumbing and rely on -I
                      plus the standard RITZ_PATH for import resolution.
         invoked_as:  The path the package was named by, symlinks unresolved
                      (invoked_package_path). Reached through another tree's

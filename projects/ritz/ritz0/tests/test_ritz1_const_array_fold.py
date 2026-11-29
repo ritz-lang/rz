@@ -24,7 +24,7 @@ import fast_link
 from ritz0_inproc import run_ritz0
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
-RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
+RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
 # Build product, not a tracked file — see test_ritz1_ptr_arith_chain.py.
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 
@@ -244,7 +244,7 @@ def _run(compiler: str, tmp_path: Path, name: str, program: str) -> int:
     )
     exe = tmp_path / f"{name}_{compiler}"
     link_cmd = ["clang", str(ll), "-o", str(exe), "-nostdlib"]
-    if compiler == "ritz1":
+    if compiler == "ritz1_bootstrap":
         link_cmd.insert(2, str(RITZ_START))
     link = fast_link.clang(link_cmd, cwd=tmp_path, capture_output=True, text=True)
     assert link.returncode == 0, (
@@ -269,7 +269,7 @@ def test_ritz0_folds_const_expr_elements(name: str, tmp_path: Path) -> None:
 @pytest.mark.integration
 @pytest.mark.parametrize("name", sorted(FORMS))
 def test_ritz1_const_array_fold(name: str, ritz1_bin: Path, tmp_path: Path) -> None:
-    rc = _run("ritz1", tmp_path, name, FORMS[name])
+    rc = _run("ritz1_bootstrap", tmp_path, name, FORMS[name])
     assert rc == 3, f"ritz1 build of {name} exited {rc}, expected 3"
 
 
@@ -279,7 +279,7 @@ def test_ritz1_const_array_fold(name: str, ritz1_bin: Path, tmp_path: Path) -> N
 @pytest.mark.integration
 def test_ritz1_emits_folded_global(ritz1_bin: Path, tmp_path: Path) -> None:
     """The ticket's exact symptom: the global itself holds the folded values."""
-    comp, ll = _compile("ritz1", tmp_path, "ir", I32_NEG_REPRO)
+    comp, ll = _compile("ritz1_bootstrap", tmp_path, "ir", I32_NEG_REPRO)
     assert comp.returncode == 0, comp.stderr
     ir = ll.read_text()
     assert "@T = internal constant [3 x i32] [i32 -5, i32 3, i32 -7]" in ir, ir
@@ -288,7 +288,7 @@ def test_ritz1_emits_folded_global(ritz1_bin: Path, tmp_path: Path) -> None:
 @pytest.mark.integration
 def test_ritz1_emits_fill_global(ritz1_bin: Path, tmp_path: Path) -> None:
     """AGAST #1606: `[v; N]` becomes a real global holding N folded copies."""
-    comp, ll = _compile("ritz1", tmp_path, "fill_ir", FILL_EXPR)
+    comp, ll = _compile("ritz1_bootstrap", tmp_path, "fill_ir", FILL_EXPR)
     assert comp.returncode == 0, comp.stderr
     ir = ll.read_text()
     assert "@T = internal constant [4 x i32] [i32 3, i32 3, i32 3, i32 3]" in ir, ir
@@ -344,7 +344,7 @@ pub fn main() -> i32
 def test_ritz1_rejects_unfoldable_element(
     name: str, program: str, elem: int, ritz1_bin: Path, tmp_path: Path
 ) -> None:
-    comp, _ = _compile("ritz1", tmp_path, name, program)
+    comp, _ = _compile("ritz1_bootstrap", tmp_path, name, program)
     assert comp.returncode != 0, (
         f"ritz1 accepted a non-constant array element for {name}:\n{comp.stderr}"
     )

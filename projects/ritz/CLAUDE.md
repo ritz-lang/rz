@@ -4,10 +4,10 @@ Systems programming language compiling to LLVM IR. No libc - direct Linux syscal
 
 ## Status
 
-Three compilers are in play: **ritz0** (Python bootstrap), **ritz1** (written in
-Ritz, built by ritz0), and **ritz1_selfhosted** (ritz1 compiled by itself). The
-bootstrap closes — the regression suite's last stage asserts ritz1 and
-ritz1_selfhosted accept an identical set of programs.
+Three compilers are in play: **ritz0** (Python bootstrap), **ritz1_bootstrap**
+(written in Ritz, built by ritz0), and **ritz1_selfhosted** (ritz1 compiled by
+itself). The bootstrap closes — the regression suite's last stage asserts
+ritz1_bootstrap and ritz1_selfhosted accept an identical set of programs.
 
 For current numbers, run the gate rather than reading a table:
 

@@ -48,7 +48,7 @@ def _toolchain(tmp_path: Path, *, stage1: bool = False) -> Path:
     compiler.write_text("#!/bin/sh\necho selfhosted\n")
     compiler.chmod(0o755)
     if stage1:
-        stage1_bin = build / "ritz1"
+        stage1_bin = build / "ritz1_bootstrap"
         stage1_bin.write_text("#!/bin/sh\necho stage1\n")
         stage1_bin.chmod(0o755)
     bindir = toolchain / "usr" / "lib" / "llvm-21" / "bin"
@@ -223,13 +223,14 @@ def test_build_os_seeds_the_compiler_and_runs_the_os_build(
 @pytest.mark.integration
 def test_build_os_seeds_the_stage1_compiler_when_the_tarball_has_it(
         tmp_path: Path) -> None:
-    """A tarball carrying ritz1 seeds it too, so a ritz1-pinned entry builds
-    from the published bytes rather than make."""
+    """A tarball carrying ritz1_bootstrap seeds it too, so a
+    ritz1_bootstrap-pinned entry builds from the published bytes rather than
+    make."""
     root = _resolve(tmp_path / "cache",
                     _toolchain(tmp_path / "two", stage1=True)).root
     checkout = _fake_checkout(tmp_path / "co")
     assert gate.build_os(root, checkout) == 0
-    stage1 = checkout / "projects/ritz/ritz1/build/ritz1"
+    stage1 = checkout / "projects/ritz/ritz1/build/ritz1_bootstrap"
     assert stage1.is_file() and stage1.stat().st_mode & 0o111
 
 
@@ -249,7 +250,7 @@ def test_build_os_refuses_a_compiler_the_tarball_lacks(tmp_path: Path,
                                                        root: Path) -> None:
     checkout = _fake_checkout(tmp_path)
     with pytest.raises(gate.GateError, match="ritz1_selfhosted"):
-        gate.build_os(root, checkout, compiler="ritz1")
+        gate.build_os(root, checkout, compiler="ritz1_bootstrap")
 
 
 def test_missing_checkout_workspace_is_refused(tmp_path: Path,

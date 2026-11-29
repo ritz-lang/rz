@@ -26,12 +26,12 @@ from test_ritz1_for_iterable import COMPILERS, MAIN, SELFHOSTED_BIN
 @pytest.fixture
 def run_with(ritz1_bin, tmp_path):
     """_run, by compiler name.  The gate builds ritz1_selfhosted before pytest."""
-    bins = {"ritz1": ritz1_bin, "ritz1_selfhosted": SELFHOSTED_BIN}
+    bins = {"ritz1_bootstrap": ritz1_bin, "ritz1_selfhosted": SELFHOSTED_BIN}
 
     def go(compiler, name, program):
         if compiler == "ritz0":
             return _run("ritz0", None, tmp_path, name, program)
-        return _run("ritz1", bins[compiler], tmp_path, name, program)
+        return _run("ritz1_bootstrap", bins[compiler], tmp_path, name, program)
     return go
 
 

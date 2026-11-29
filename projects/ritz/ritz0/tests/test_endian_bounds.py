@@ -43,7 +43,7 @@ CASES = {
 }
 
 
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap"])
 @pytest.mark.parametrize("case", sorted(CASES))
 def test_out_of_range_offset_exits_101(ritz1_bin, ritz_start, tmp_path, compiler, case):
     body, message = CASES[case]

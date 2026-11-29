@@ -39,7 +39,7 @@ RITZ1_BUILD = RITZ_ROOT / "ritz1" / "build"
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 FILE = "main.ritz"
 
-COMPILERS = ["ritz0", "ritz1", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
 
 
 @pytest.fixture(params=COMPILERS)
@@ -173,7 +173,7 @@ def _located(src):
     line = before.count("\n") + 1
     return src.replace("^", "", 1), f"{FILE}:{line}:{len(before) - before.rfind(chr(10))}"
 
-@pytest.mark.parametrize("compiler", ["ritz1", "ritz1_selfhosted"])
+@pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1_selfhosted"])
 def test_a_hosted_compile_does_not_feed_a_freestanding_one(compiler, ritz1_bin, tmp_path):
     """ritz1's fn cache keys on a freestanding --target (fn_cache.ritz
     cache_fingerprint): the same source compiled hosted first must not hand

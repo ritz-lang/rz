@@ -94,7 +94,7 @@ verdict()    { known_verdict "$1" "$2" fail | cut -f1; }
 
 echo "Hooks unset: regression.sh behaves as before"
 check "the real list does not excuse the victim (ritz1)" \
-      eq "$(verdict ritz1 "$VICTIM")" hard
+      eq "$(verdict ritz1_bootstrap "$VICTIM")" hard
 check "the real list does not excuse the victim (ritz1_selfhosted)" \
       eq "$(verdict ritz1_selfhosted "$VICTIM")" hard
 worker ritz1_selfhosted "$VICTIM_DIR"
@@ -104,9 +104,9 @@ check "and records it accepted" recorded ritz1_selfhosted "$VICTIM" accepted
 echo "RITZ_KNOWN_FAILURES"
 export RITZ_KNOWN_FAILURES="$SCRATCH/known-failures"
 mkdir -p "$RITZ_KNOWN_FAILURES"
-printf '[[entry]]\ngate = "regression"\ncompiler = "ritz1"\nunit = "%s"\nreason = "synthetic"\nagast = 3200\n' \
+printf '[[entry]]\ngate = "regression"\ncompiler = "ritz1_bootstrap"\nunit = "%s"\nreason = "synthetic"\nagast = 3200\n' \
     "$VICTIM" > "$RITZ_KNOWN_FAILURES/3200.toml"
-check "ritz1 reads the replacement list" eq "$(verdict ritz1 "$VICTIM")" known
+check "ritz1 reads the replacement list" eq "$(verdict ritz1_bootstrap "$VICTIM")" known
 check "ritz1_selfhosted reads ritz1's entry in it" \
       eq "$(verdict ritz1_selfhosted "$VICTIM")" known
 check "ritz0 is not excused by a ritz1 entry" eq "$(verdict ritz0 "$VICTIM")" hard
@@ -124,9 +124,9 @@ check "the stage reports the injected rejection as a failure" \
 worker ritz1_selfhosted "$OTHER_DIR"
 check "any other example still compiles" compiled ritz1_selfhosted 02_other
 check "and is recorded accepted" recorded ritz1_selfhosted "$OTHER" accepted
-worker ritz1 "$VICTIM_DIR"
-check "ritz1 (Stage 3) still compiles the victim" compiled ritz1 01_hello
-check "and records it accepted" recorded ritz1 "$VICTIM" accepted
+worker ritz1_bootstrap "$VICTIM_DIR"
+check "ritz1 (Stage 3) still compiles the victim" compiled ritz1_bootstrap 01_hello
+check "and records it accepted" recorded ritz1_bootstrap "$VICTIM" accepted
 unset RITZ_REGRESSION_INJECT_SELFHOSTED_REJECT
 
 echo "prove-stage5-divergence.sh against a regression.sh without the hooks"

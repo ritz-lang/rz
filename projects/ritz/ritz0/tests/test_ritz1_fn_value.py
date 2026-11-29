@@ -29,7 +29,7 @@ import fast_link
 from ritz0_inproc import run_ritz0
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
-RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
+RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
 # Build product, not a tracked file — see test_ritz1_ptr_arith_chain.py.
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 
@@ -204,7 +204,7 @@ def _compile_file(compiler: str, cwd: Path, src: Path, ll: Path):
 
 def _link_and_run(compiler: str, cwd: Path, lls: list, exe: Path) -> int:
     link_cmd = ["clang", *map(str, lls), "-o", str(exe), "-nostdlib"]
-    if compiler == "ritz1":
+    if compiler == "ritz1_bootstrap":
         link_cmd.insert(1, str(RITZ_START))
     link = fast_link.clang(link_cmd, cwd=cwd, capture_output=True, text=True)
     assert link.returncode == 0, (
@@ -267,20 +267,20 @@ def test_ritz0_is_the_oracle(tmp_path, name):
 @pytest.mark.parametrize("name", sorted(BROKEN_FORMS))
 def test_ritz1_fn_name_as_value(ritz1_bin, tmp_path, name):
     """AGAST #1503. Before the fix: `unknown identifier 'double'`, exit 1."""
-    assert _run("ritz1", tmp_path, name, BROKEN_FORMS[name]) == EXPECTED
+    assert _run("ritz1_bootstrap", tmp_path, name, BROKEN_FORMS[name]) == EXPECTED
 
 
 @pytest.mark.integration
 @pytest.mark.parametrize("name", sorted(WORKING_FORMS))
 def test_ritz1_already_working_forms(ritz1_bin, tmp_path, name):
     """Locals still shadow fns; direct calls are unchanged."""
-    assert _run("ritz1", tmp_path, name, WORKING_FORMS[name]) == EXPECTED
+    assert _run("ritz1_bootstrap", tmp_path, name, WORKING_FORMS[name]) == EXPECTED
 
 
 @pytest.mark.integration
 def test_ritz1_unknown_name_still_rejected(ritz1_bin, tmp_path):
     """The fn fallback must not swallow genuinely unknown identifiers."""
-    comp, ll = _compile("ritz1", tmp_path, "unknown_name", UNKNOWN_NAME)
+    comp, ll = _compile("ritz1_bootstrap", tmp_path, "unknown_name", UNKNOWN_NAME)
     assert comp.returncode != 0
     # Refused by Sema in ritz0's words (AGAST #4595), not by the emitter.
     assert "Unknown identifier: no_such_fn" in comp.stderr + comp.stdout
@@ -291,4 +291,4 @@ def test_ritz1_unknown_name_still_rejected(ritz1_bin, tmp_path):
 @pytest.mark.parametrize("name", sorted(IMPORT_FORMS))
 def test_ritz1_imported_fn_as_value(ritz1_bin, tmp_path, name):
     """AGAST #1503 — imported fn used as a value needs an extern declaration."""
-    assert _run_imported("ritz1", tmp_path, name) == EXPECTED
+    assert _run_imported("ritz1_bootstrap", tmp_path, name) == EXPECTED

@@ -30,9 +30,9 @@ commands; `src/args.ritz`, `parse_args`), one test file
 
 # Build it with the self-hosted compiler. The `clean` is REQUIRED —
 # without it `--compiler` silently reuses the ritz0 build (AGAST #1360).
-./rz clean rzrz && ./rz build rzrz --compiler ritz1
+./rz clean rzrz && ./rz build rzrz --compiler ritz1_bootstrap
 
-# Or with ritz1 compiled by itself
+# Or with ritz1_bootstrap compiled by itself
 ./rz clean rzrz && ./rz build rzrz --compiler ritz1_selfhosted
 
 # Tests
@@ -84,7 +84,7 @@ Options:
     --help, -h                  Show this help message
     --version, -V               Show version information
 
-build/test/run run `python3 ./rz` (with --compiler ritz1) from
+build/test/run run `python3 ./rz` (with --compiler ritz1_bootstrap) from
 the workspace root; clean runs natively.
 ```
 
@@ -97,10 +97,10 @@ with the child's status. `clean` no longer does: it removes `build/` itself
 
 | rzrz                               | runs                                                |
 |------------------------------------|-----------------------------------------------------|
-| `build <p> [--release]`            | `./rz build <p> --compiler ritz1 [--release]`       |
+| `build <p> [--release]`            | `./rz build <p> --compiler ritz1_bootstrap [--release]`       |
 | `build --all`                      | the above, once per `projects/*/ritz.toml`          |
-| `test <p>` / `test --all`          | `./rz test <p>\|--all --compiler ritz1`             |
-| `run <p> [--release] [-- ARGS]`    | `./rz run <p> --compiler ritz1 [--release] [-- ARGS]` |
+| `test <p>` / `test --all`          | `./rz test <p>\|--all --compiler ritz1_bootstrap`             |
+| `run <p> [--release] [-- ARGS]`    | `./rz run <p> --compiler ritz1_bootstrap [--release] [-- ARGS]` |
 | `clean <p>` / `clean --all`        | nothing: native (removes `projects/<p>/build`)      |
 
 Before #2790 `build` read the child's stdout to EOF and only then its
@@ -115,8 +115,8 @@ So two things that are easy to assume are not true:
 1. **It is not fully Python-free yet.** `build`, `test` and `run` require
    `python3` and the `rz` script, and must be run from the workspace root so
    that `./rz` resolves. `clean` needs neither.
-2. **It does not drive `ritz1_selfhosted`.** It hardcodes `--compiler ritz1`.
-   Running `rzrz build <project>` measures the ritz1 column a second time. For
+2. **It does not drive `ritz1_selfhosted`.** It hardcodes `--compiler ritz1_bootstrap`.
+   Running `rzrz build <project>` measures the ritz1_bootstrap column a second time. For
    the self-hosted column use
    `./rz clean <project> && ./rz build <project> --compiler ritz1_selfhosted`.
 
@@ -142,7 +142,7 @@ fixture workspace, and the exact argv each delegating command hands `./rz`.
 **Working as a CLI front-end, not yet as a compiler driver.** It builds with all
 three compiler stages and its tests pass. Making it a genuine third orchestrator
 means compiling directly instead of spawning `python3 ./rz`, and accepting a
-compiler selection rather than hardcoding ritz1.
+compiler selection rather than hardcoding ritz1_bootstrap.
 
 ## License
 

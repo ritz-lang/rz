@@ -18,7 +18,7 @@ that must stay as they were.
 import pytest
 from test_right_shift import _indent, _rename, _run, _wrap
 
-COMPILERS = ["ritz0", "ritz1", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
 
 U64 = (1 << 64) - 8
 

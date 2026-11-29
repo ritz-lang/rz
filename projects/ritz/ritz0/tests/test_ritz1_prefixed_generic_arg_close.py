@@ -118,7 +118,7 @@ pub fn main() -> i32
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap"])
 def test_ticket_program_runs(ritz1_bin, tmp_path, compiler):
     assert _run_pkg(compiler, tmp_path, "vec_of_vec_ptr", TICKET) == 7
 

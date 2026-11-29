@@ -220,7 +220,7 @@ def fake_world(tmp_path: Path):
     bindir = tmp_path / "bin"
     bindir.mkdir()
     # The stager brings ritz1 up to date for the ritz1 entry: logged, not run.
-    _exe(bindir / "make-ritz1", 'echo "make ritz1" >> "$RZ_LOG"\n')
+    _exe(bindir / "make-ritz1", 'echo "make ritz1_bootstrap" >> "$RZ_LOG"\n')
     log = tmp_path / "rz.log"
     rz = bindir / "rz"
     _exe(rz, f'echo "$*" >> {log}\nfor p in $FAIL_PKGS; do [ "$2" = "$p" ] && exit 1; done\nexit 0\n')

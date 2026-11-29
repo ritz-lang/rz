@@ -529,7 +529,7 @@ does not capture.
 When it fails, do one of two things: fix ritz1, or make the test 3-compiler
 (add ritz1 to it, which also takes it out of the replay).  If the gap has an
 open ticket, cite it in `known-failures/<agast>.toml` (`gate = "refusal"`,
-`compiler = "ritz1"`, `unit` = the test id).  The list is strict: an entry
+`compiler = "ritz1_bootstrap"`, `unit` = the test id).  The list is strict: an entry
 whose test now agrees fails the step, so the list only shrinks.  An entry
 whose test was renamed fails `tools/test_known_failures.py`.  A gap no
 open ticket covers cites the goal ticket (`1828.toml`); some of those are

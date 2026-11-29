@@ -26,7 +26,7 @@ import pytest
 import test_ir
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
-RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
+RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
 
 pytestmark = pytest.mark.integration
 
@@ -316,7 +316,7 @@ def test_ritz1_test_binary_runs_exactly_the_test_table(ritz1_bin, tmp_path, monk
         return real_run(cmd, *a, **kw)
 
     monkeypatch.setattr(test_runner.subprocess, "run", spy)
-    exe, error = test_runner.build_test_binary(str(src), str(scratch), "ritz1")
+    exe, error = test_runner.build_test_binary(str(src), str(scratch), "ritz1_bootstrap")
     monkeypatch.setattr(test_runner.subprocess, "run", real_run)
     assert error is None, error
     # ritz1 built it: ritz0 compiled nothing, and the harness is ritz1's test mode.

@@ -752,7 +752,7 @@ pub fn main() -> i32
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap"])
 @pytest.mark.parametrize("name", ANOTHER_POINTEE_BARE)
 def test_a_value_into_a_reference_to_another_type_is_refused(ritz1_bin, tmp_path, compiler, name):
     program, addr = ANOTHER_POINTEE[name]
@@ -793,7 +793,7 @@ def test_ritz0_conflicts_only_with_a_borrow(tmp_path, name):
 @pytest.mark.integration
 @pytest.mark.parametrize("name", _params(PROGRAMS, RITZ1_GAPS))
 def test_ritz1_reference_slot_holds_the_written_reference(ritz1_bin, tmp_path, name):
-    assert _run("ritz1", ritz1_bin, tmp_path, name, PROGRAMS[name]) == 3
+    assert _run("ritz1_bootstrap", ritz1_bin, tmp_path, name, PROGRAMS[name]) == 3
 
 
 # AGAST #2369: rows ritz1 refused with no `:&` involved, on the self-hosted
@@ -818,19 +818,19 @@ def test_ritz1_selfhosted_runs_the_reference_rows(tmp_path, name):
 @pytest.mark.integration
 @pytest.mark.parametrize("name", _params(BY_VALUE, RITZ1_BY_VALUE_GAPS))
 def test_ritz1_by_value_slot_copies(ritz1_bin, tmp_path, name):
-    assert _run("ritz1", ritz1_bin, tmp_path, name, BY_VALUE[name]) == 3
+    assert _run("ritz1_bootstrap", ritz1_bin, tmp_path, name, BY_VALUE[name]) == 3
 
 
 @pytest.mark.integration
 @pytest.mark.parametrize("name", _params(MOVE_ONLY, RITZ1_MOVE_ONLY_GAPS))
 def test_ritz1_reference_to_a_move_only_referent_drops_once(ritz1_bin, tmp_path, name):
-    assert _run("ritz1", ritz1_bin, tmp_path, name, MOVE_ONLY[name]) == 3
+    assert _run("ritz1_bootstrap", ritz1_bin, tmp_path, name, MOVE_ONLY[name]) == 3
 
 
 @pytest.mark.integration
 @pytest.mark.parametrize("name", sorted(NO_CONFLICT))
 def test_ritz1_conflicts_only_with_a_borrow(ritz1_bin, tmp_path, name):
-    assert _run("ritz1", ritz1_bin, tmp_path, name, NO_CONFLICT[name]) == 3
+    assert _run("ritz1_bootstrap", ritz1_bin, tmp_path, name, NO_CONFLICT[name]) == 3
 
 
 @pytest.mark.integration
@@ -838,7 +838,7 @@ def test_ritz1_conflicts_only_with_a_borrow(ritz1_bin, tmp_path, name):
 def test_ritz1_written_reference_counts_as_a_borrow(ritz1_bin, tmp_path, name):
     body, message = BORROW_CONFLICTS[name]
     entry = GO_K if "k: i32" in body else GO
-    comp, _, _ = _compile("ritz1", ritz1_bin, tmp_path, name, TYPES + body + entry)
+    comp, _, _ = _compile("ritz1_bootstrap", ritz1_bin, tmp_path, name, TYPES + body + entry)
     assert comp.returncode != 0
     assert message in comp.stdout + comp.stderr
 
@@ -1067,7 +1067,7 @@ pub fn main() -> i32
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap"])
 @pytest.mark.parametrize("name", sorted(ARM_MODELS))
 def test_an_arm_value_takes_the_phi_model(ritz1_bin, tmp_path, compiler, name):
     assert _run(compiler, ritz1_bin, tmp_path, name, ARM_MODELS[name]) == 3
@@ -1110,8 +1110,8 @@ fn go(c:& C)
 @pytest.mark.parametrize("name,compiler", [
     pytest.param(n, c, id=f"{c}-{n}",
                  marks=[pytest.mark.xfail(strict=True, reason=PAYLOAD_GAPS[n])]
-                 if c == "ritz1" and n in PAYLOAD_GAPS else [])
-    for n in sorted(VARIANTS) for c in ("ritz0", "ritz1")])
+                 if c == "ritz1_bootstrap" and n in PAYLOAD_GAPS else [])
+    for n in sorted(VARIANTS) for c in ("ritz0", "ritz1_bootstrap")])
 def test_variant_payload_holds_the_written_reference(ritz1_bin, tmp_path, compiler, name):
     assert _run(compiler, ritz1_bin, tmp_path, name, VARIANTS[name]) == 3
 
@@ -1135,7 +1135,7 @@ pub fn main() -> i32
 
 # `*c` says the value, and a value doesn't fit a reference slot.
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap"])
 def test_deref_into_a_reference_is_refused(ritz1_bin, tmp_path, compiler):
     program = TYPES + "fn go(c:& C)\n    let p: @&C = *c\n    p.x = 3\n" + GO
     comp, ll, _ = _compile(compiler, ritz1_bin, tmp_path, "deref", program)
@@ -1162,7 +1162,7 @@ pub fn main() -> i32
 
 # AGAST #2370: refused at the cast, whatever slot it lands in.
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap"])
 @pytest.mark.parametrize("name", sorted(BARE_CASTS) + ["array"])
 def test_a_value_cast_to_a_reference_is_refused(ritz1_bin, tmp_path, compiler, name):
     if name == "array":
@@ -1190,7 +1190,7 @@ pub fn main() -> i32
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap"])
 @pytest.mark.parametrize("name", sorted(CAST_CONTROLS))
 def test_a_cast_to_a_pointer_from_a_non_value_runs(ritz1_bin, tmp_path, compiler, name):
     assert _run(compiler, ritz1_bin, tmp_path, name, CAST_CONTROLS[name]) == 3

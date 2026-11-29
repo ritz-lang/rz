@@ -3249,7 +3249,7 @@ def _batch_build(ritz1_bin):
             return False, output, None
         exe = work / "main"
         cmd = ["clang", str(ll), "-o", str(exe), "-nostdlib"]
-        if compiler == "ritz1":
+        if compiler == "ritz1_bootstrap":
             cmd.insert(2, str(RITZ_START))
         link = fast_link.clang(cmd, cwd=work, capture_output=True, text=True)
         return link.returncode == 0, link.stderr, exe
@@ -3266,7 +3266,7 @@ def _run(compiler, ritz1_bin, tmp_path: Path, name: str, program: str) -> int:
         f"{compiler} failed on {name}:\n{comp.stdout[-2000:]}\n{comp.stderr[-2000:]}")
     exe = work / "main"
     cmd = ["clang", str(ll), "-o", str(exe), "-nostdlib"]
-    if compiler == "ritz1":
+    if compiler == "ritz1_bootstrap":
         cmd.insert(2, str(RITZ_START))
     link = fast_link.clang(cmd, cwd=work, capture_output=True, text=True)
     assert link.returncode == 0, f"{name} would not link:\n{link.stderr[-2000:]}"
@@ -3748,7 +3748,7 @@ pub fn main() -> i32
 @pytest.mark.integration
 @pytest.mark.parametrize("name", sorted(USED_TO_RETURN_GARBAGE))
 def test_ritz1_refuses_what_it_used_to_miscompile(ritz1_bin, tmp_path, name):
-    comp, ll, work = _compile("ritz1", ritz1_bin, tmp_path, name, USED_TO_RETURN_GARBAGE[name])
+    comp, ll, work = _compile("ritz1_bootstrap", ritz1_bin, tmp_path, name, USED_TO_RETURN_GARBAGE[name])
     if comp.returncode != 0:
         return
     link = subprocess.run(["clang", str(ll), "-o", str(work / "main"), "-nostdlib",
@@ -3832,7 +3832,7 @@ pub fn main() -> i32
 # import of it sees the other half-built.  For the same reason the chunks are
 # cut here, CHUNK rows at a time in source order, not by table_rows.chunks.
 
-PAIR = ("ritz0", "ritz1")
+PAIR = ("ritz0", "ritz1_bootstrap")
 CHUNK = 64  # table_rows.CHUNK; test_every_row checks they agree
 
 MOVE_OUT_OF_A_REFERENCE = "cannot move out of a reference"
@@ -3885,7 +3885,7 @@ def _pair_rows():
         rid = f"by_value_field_is_still_a_move_out[{name}]"
         if name in MOVE_OUT_SEMA_FIRST:
             yield rid, ("ritz0",), MOVE_OUT[name], "at", MOVE_OUT_OF_A_REFERENCE
-            yield rid, ("ritz1",), MOVE_OUT[name], "at", MOVE_OUT_SEMA_FIRST[name]
+            yield rid, ("ritz1_bootstrap",), MOVE_OUT[name], "at", MOVE_OUT_SEMA_FIRST[name]
             continue
         if name in NO_EFFECT_ROWS:
             yield rid, PAIR, MOVE_OUT[name], "anywhere", NO_EFFECT
@@ -3902,7 +3902,7 @@ def _pair_rows():
         yield f"returned_reference_is_the_callers_address[{name}]", PAIR, RETURNS_THE_BORROW[name], "run", 3
     for name in sorted(ARRAY_MISMATCH):
         program, message = ARRAY_MISMATCH[name]
-        yield f"ritz1_array_referent_must_match_its_slot[{name}]", ("ritz1",), program, "anywhere", message
+        yield f"ritz1_array_referent_must_match_its_slot[{name}]", ("ritz1_bootstrap",), program, "anywhere", message
 
 
 PAIR_ROWS = list(_pair_rows())
@@ -3956,7 +3956,7 @@ def test_every_row(ritz1_bin, tmp_path, compiler, chunk):
             for rid, compilers, program, kind, expectation in _cut(compiler)[chunk]]
     table_rows.assert_rows(compiler, rows, build=_batch_build(ritz1_bin),
                            compile=_no_ll(_batch_compile(ritz1_bin)), work=tmp_path,
-                           gaps=RITZ1_ROW_GAPS if compiler == "ritz1" else {})
+                           gaps=RITZ1_ROW_GAPS if compiler == "ritz1_bootstrap" else {})
 
 
 @pytest.mark.integration

@@ -23,7 +23,7 @@ import test_ritz1_for_header as for_header
 compile_with = for_header.compile_with
 run_with = for_header.run_with
 
-COMPILERS = ["ritz0", "ritz1", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
 
 S = "struct S\n    a: i64\n    b: i32\n\nfn mk(b: i32) -> S\n    var s: S\n    s.a = 0\n    s.b = b\n    return s\n\n"
 
@@ -91,7 +91,7 @@ def test_ptr_ptr_call_results_stride_by_pointer(run_with, compiler):
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz1", "ritz1_selfhosted"])
+@pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1_selfhosted"])
 def test_unknown_element_size_is_a_located_error(compile_with, compiler):
     """`get() + i` with `get() -> *Opaque` was a silent raw byte add.
 

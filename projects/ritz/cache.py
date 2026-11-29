@@ -211,7 +211,7 @@ def compute_compiler_hash(project_root: Path, compiler: str = "ritz0") -> str:
     ``compiler_identity.hash_ritz0_sources``: the files ritz0's entry points
     can import (``emitter/fn_cache.py`` keys sigs by the same digest). Tests,
     conftest.py and ``ritz0/harness/`` are outside it by construction.
-    ``ritz1`` / ``ritz1_selfhosted``: the driver files plus the binary
+    ``ritz1_bootstrap`` / ``ritz1_selfhosted``: the driver files plus the binary
     under ``ritz1/build/``; a missing binary returns the sentinel ``"<compiler>-missing"`` so state
     recorded without it is invalidated once it appears.
     """
@@ -232,7 +232,7 @@ def compute_compiler_hash(project_root: Path, compiler: str = "ritz0") -> str:
         h.update(b"ritz0-sources\x00" + sources.encode())
         return h.hexdigest()
 
-    if compiler in ("ritz1", "ritz1_selfhosted"):
+    if compiler in ("ritz1_bootstrap", "ritz1_selfhosted"):
         binary = project_root / "ritz1" / "build" / compiler
         if not binary.is_file():
             return f"{compiler}-missing"
@@ -282,7 +282,7 @@ def _compiler_stamp(project_root: Path, compiler: str) -> str:
                                if d not in ("__pycache__", ".pytest_cache")]
                 for fn in sorted(filenames):
                     _stamp(Path(dirpath) / fn)
-    elif compiler in ("ritz1", "ritz1_selfhosted"):
+    elif compiler in ("ritz1_bootstrap", "ritz1_selfhosted"):
         binary = project_root / "ritz1" / "build" / compiler
         if binary.is_file():
             _stamp(binary)
@@ -335,7 +335,7 @@ def compute_codegen_hash(project_root: Path, compiler: str = "ritz0") -> str:
         h.update(b"ritz0-codegen\x00" + sources.encode())
         return h.hexdigest()
 
-    if compiler in ("ritz1", "ritz1_selfhosted"):
+    if compiler in ("ritz1_bootstrap", "ritz1_selfhosted"):
         binary = project_root / "ritz1" / "build" / compiler
         if not binary.is_file():
             return f"{compiler}-missing"
@@ -350,7 +350,7 @@ class BuildCache:
     """Import closures of Ritz sources, plus the compiler fingerprint.
 
     `project_root` is the ritz project (auto-detected when None); `compiler`
-    ("ritz0", "ritz1", "ritz1_selfhosted") selects the fingerprint and
+    ("ritz0", "ritz1_bootstrap", "ritz1_selfhosted") selects the fingerprint and
     namespaces the cache directory.
     """
 

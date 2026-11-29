@@ -5,7 +5,7 @@
 | Stage | Binary | Built by | How to build it |
 |---|---|---|---|
 | **ritz0** | Python source (`projects/ritz/ritz0/`) | (interpreted — nothing to build) | n/a |
-| **ritz1** | `projects/ritz/ritz1/build/ritz1` | ritz0 | `make -C projects/ritz/ritz1 ritz1` |
+| **ritz1** | `projects/ritz/ritz1/build/ritz1_bootstrap` | ritz0 | `make -C projects/ritz/ritz1 ritz1_bootstrap` |
 | **ritz1_selfhosted** | `projects/ritz/ritz1/build/ritz1_selfhosted` | ritz1 | `make -C projects/ritz/ritz1 bootstrap` |
 
 `make -C projects/ritz/ritz1 verify` checks that both Ritz-built binaries
@@ -24,7 +24,7 @@ Read `projects/rzrz/src/main.ritz:225-248` before treating `rzrz` as a third
 column. `rzrz build <project>` does not compile anything itself — it spawns:
 
 ```
-python3 ./rz build <project> --compiler ritz1
+python3 ./rz build <project> --compiler ritz1_bootstrap
 ```
 
 Two consequences, both measured:
@@ -45,7 +45,7 @@ cache defect" below. Without it the build is a no-op that still prints success.
 ./rz build <project>
 
 # Column 2 — ritz1 (Ritz, compiled by ritz0).
-./rz clean <project> && ./rz build <project> --compiler ritz1
+./rz clean <project> && ./rz build <project> --compiler ritz1_bootstrap
 
 # Column 3 — ritz1_selfhosted (ritz1 compiled by itself).
 ./rz clean <project> && ./rz build <project> --compiler ritz1_selfhosted
@@ -68,7 +68,7 @@ saying so:
 
 ```bash
 # This builds rzrz itself with ritz1 — fine, and it works (exit 0):
-./rz clean rzrz && ./rz build rzrz --compiler ritz1
+./rz clean rzrz && ./rz build rzrz --compiler ritz1_bootstrap
 
 # But this does NOT give you a ritz1_selfhosted column; it re-runs ritz1:
 ./projects/rzrz/build/debug/rzrz build <project>
@@ -76,7 +76,7 @@ saying so:
 
 ## The `--compiler` cache defect (AGAST #1360)
 
-**`./rz build <project> --compiler ritz1` silently does nothing if the project
+**`./rz build <project> --compiler ritz1_bootstrap` silently does nothing if the project
 was last built with ritz0.** It exits 0 and prints the success tick for every
 binary, but nothing is recompiled.
 
@@ -88,7 +88,7 @@ after any ordinary `./rz build`:
 ./rz clean rzrz && ./rz build rzrz             # ritz0 build, exit 0
 stat -c %Y projects/rzrz/build/debug/rzrz      # note the mtime
 
-./rz build rzrz --compiler ritz1               # exit 0, prints "✓ .../rzrz"
+./rz build rzrz --compiler ritz1_bootstrap               # exit 0, prints "✓ .../rzrz"
 stat -c %Y projects/rzrz/build/debug/rzrz      # UNCHANGED — nothing recompiled
 python3 -c "import json; d=json.load(open('projects/ritz/.ritz-cache-ritz1/deps.json')); \
             print(len([k for k in d if 'rzrz' in k]))"   # 0
@@ -102,11 +102,11 @@ the entries instead. The binary on disk is a ritz0 build wearing a ritz1 label.
 happens and the cache fills in:
 
 ```bash
-./rz clean zeus && ./rz build zeus --compiler ritz1     # exit 0
+./rz clean zeus && ./rz build zeus --compiler ritz1_bootstrap     # exit 0
 # .ritz-cache-ritz1 zeus keys: 0 → 10
 ```
 
-Until #1360 is fixed, **treat any `--compiler ritz1` or
+Until #1360 is fixed, **treat any `--compiler ritz1_bootstrap` or
 `--compiler ritz1_selfhosted` result that was not preceded by `rz clean` as
 meaningless**, including results recorded in this file's history.
 

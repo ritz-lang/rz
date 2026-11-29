@@ -92,7 +92,7 @@
 #                       no AP to ping. Every AP must also serve the
 #                       owner-side unmap and the kernel-half one (AGAST
 #                       #4880); at 1 CPU the kernel says it has no AP for it.
-#        COMPILER=NAME  ritz0, ritz1 or ritz1_selfhosted (AGAST #1848): boot
+#        COMPILER=NAME  ritz0, ritz1_bootstrap or ritz1_selfhosted (AGAST #1848): boot
 #                       out/NAME/<profile>/, built by build_os.sh unless
 #                       SKIP_BUILD=1, and refuse an image any other compiler
 #                       built (the OS MANIFEST names it).
@@ -126,8 +126,8 @@ setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
 case "$MODE" in native|grub|kvm|all) ;; *) echo "usage: $0 [native|grub|kvm|all]" >&2; exit 2 ;; esac
 COMPILER="${COMPILER:-}"
 case "$COMPILER" in
-    ""|ritz0|ritz1|ritz1_selfhosted) ;;
-    *) echo "usage: COMPILER must be ritz0, ritz1 or ritz1_selfhosted, not '$COMPILER'" >&2; exit 2 ;;
+    ""|ritz0|ritz1_bootstrap|ritz1_selfhosted) ;;
+    *) echo "usage: COMPILER must be ritz0, ritz1_bootstrap or ritz1_selfhosted, not '$COMPILER'" >&2; exit 2 ;;
 esac
 
 command -v qemu-system-x86_64 >/dev/null || setup_error "qemu-system-x86_64 not found"
