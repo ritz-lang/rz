@@ -160,6 +160,14 @@ OPEN = {
     # ...and so is `q[1]` of a `let q = h(p)` holding the `*[3]i32` h returns.
     "element_through_a_returned_pointer": ("fn h(p: *[3]i32) -> *[3]i32\n    p\n\n"
                                            "fn f(p: *[3]i32)\n    let q = h(p)\n    let e: @&i32 = @&q[1]\n    *e = 7\n"),
+    # A match arm's `p` reuses the slot of the `if` block's `t`: `t`'s note (an
+    # `@&P` view) is not `p`'s, so `p` stays the `@&C` the payload is (RsNote.name
+    # is the binding's identity, same_source; AGAST #5045, ritzlib/async/runtime.ritz).
+    "reused_slot_drops_the_note": ("fn pick(c: @&C) -> Option<@&C>\n    Some(c)\n\n"
+                                   "fn f(ps: @&[2]P, c: @&C, go: bool) -> i32\n    if go\n"
+                                   "        let t = @&ps[0]\n        t.p = null\n"
+                                   "    let q: @&C = match pick(c)\n        Some(p) => p\n        None => return 0\n"
+                                   "    q.x\n"),
 }
 
 

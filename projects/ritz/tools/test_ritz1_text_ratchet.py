@@ -16,32 +16,63 @@ pytestmark = pytest.mark.unit
 PORTED = ("emitter_expr_arith", "emitter_ir", "text_bridge")
 
 
-def test_counts_the_four_forms():
+def test_counts_the_five_forms():
     text = "\n".join(
         [
             'fn put(s: *EmitterState, t: *u8) -> *u8',
             '    emit_str(s, c"  ret void\\n")',
             '    emit_str(s, IR_NL)   # emit_str( c"x" in a comment',
             '    let p: *u8 = c"two" ; let q: *u8 = c"c"',
+            '    name: *u8',
         ]
     )
-    assert rt.count_file(text) == {"c_literals": 3, "emit_str": 2, "u8_params": 2, "u8_locals": 2}
+    assert rt.count_file(text) == {"c_literals": 3, "emit_str": 2, "u8_params": 2, "u8_locals": 2, "u8_fields": 1}
 
 
-# AGAST #5044: a view unwrapped into a raw `*u8` local (or held in a `*u8`
-# field) is the C form inside a body, where u8_params does not look.
+# AGAST #5044: a view unwrapped into a raw `*u8` local is the C form inside a
+# body, where u8_params does not look.
 @pytest.mark.parametrize(
     "line",
     [
         "    var name: *u8 = name_sv.ptr",
         "    let p: *u8 = v.ptr",
         "        var buf: *u8 = malloc(64) as *u8",
-        "    name: *u8",
         "pub var g_input: *u8 = null",
     ],
 )
-def test_a_u8_local_or_field_is_counted(line):
+def test_a_u8_local_is_counted(line):
     assert rt.count_file(line)["u8_locals"] == 1
+    assert rt.count_file(line)["u8_fields"] == 0
+
+
+# AGAST #5045: a struct field that holds a `*u8`, or a fn that takes or
+# returns one, is text, a flag array or an opaque handle in C's clothes.
+@pytest.mark.parametrize(
+    "line",
+    [
+        "    name: *u8",
+        "    shown: *u8        # how the nearest importer wrote it",
+        "    bool_kind: fn(*u8, *Expr) -> i32",
+        "  error_msg: *u8",
+    ],
+)
+def test_a_u8_field_is_counted(line):
+    assert rt.count_file(line)["u8_fields"] == 1
+    assert rt.count_file(line)["u8_locals"] == 0
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "    var em: S = S { s: s as *u8, n: 0 }",
+        "    name: StrView",
+        "    marks: Vec<bool>",
+        "    s: *EmitterState",
+        "        Some(p) => use(p as *u8)",
+    ],
+)
+def test_a_literal_cast_or_typed_field_is_not_a_u8_field(line):
+    assert rt.count_file(line)["u8_fields"] == 0
 
 
 def test_a_view_local_a_cast_and_a_signature_are_not_u8_locals():
@@ -76,16 +107,14 @@ def test_a_ported_form_counts_nothing():
 
 
 def test_a_count_above_its_pin_is_a_breach_and_below_is_not():
-    row = {"c_literals": 3, "emit_str": 2, "u8_params": 1, "u8_locals": 1}
+    row = {"c_literals": 3, "emit_str": 2, "u8_params": 1, "u8_locals": 1, "u8_fields": 0}
     assert rt.breaches({"f": row}, {"f": row}) == []
-    assert rt.breaches({"f": row}, {"f": {"c_literals": 4, "emit_str": 2, "u8_params": 9, "u8_locals": 1}}) == []
-    assert rt.breaches({"f": row}, {"f": {"c_literals": 2, "emit_str": 2, "u8_params": 1, "u8_locals": 1}}) == [
-        "f.c_literals: 3 > pin 2"
-    ]
+    assert rt.breaches({"f": row}, {"f": {**row, "c_literals": 4, "u8_params": 9}}) == []
+    assert rt.breaches({"f": row}, {"f": {**row, "c_literals": 2}}) == ["f.c_literals: 3 > pin 2"]
 
 
 def test_a_file_with_no_pin_is_pinned_at_zero():
-    row = {"c_literals": 1, "emit_str": 0, "u8_params": 0, "u8_locals": 0}
+    row = {**dict.fromkeys(rt.COLUMNS, 0), "c_literals": 1}
     assert rt.breaches({"new": row}, {}) == ["new.c_literals: 1 > pin 0"]
 
 
@@ -98,7 +127,7 @@ def test_update_writes_this_trees_counts_and_refuses_to_raise(tmp_path):
     base = tmp_path / "base.json"
     assert rt.main(["--src", str(src), "--baseline", str(base), "--update"]) == 0
     files = json.loads(base.read_text())["files"]
-    assert files == {"a": {"c_literals": 1, "emit_str": 1, "u8_params": 0, "u8_locals": 0}}
+    assert files == {"a": {**dict.fromkeys(rt.COLUMNS, 0), "c_literals": 1, "emit_str": 1}}
     (src / "a.ritz").write_text('fn f() -> i32\n    emit_str(s, c"x")\n    emit_str(s, c"y")\n    0\n')
     assert rt.main(["--src", str(src), "--baseline", str(base)]) == 1
     assert rt.main(["--src", str(src), "--baseline", str(base), "--update"]) == 1
@@ -123,6 +152,16 @@ def test_update_seeds_a_column_the_baseline_does_not_have_yet(tmp_path):
 
 def test_this_tree_is_within_its_baseline():
     assert rt.breaches(rt.measure(rt.DEFAULT_SRC), rt.load(rt.DEFAULT_BASELINE)) == []
+
+
+# AGAST #5045 (#4695's "ratchet at its floor"): no ritz1 fn signature and no
+# struct field names `*u8`, and the baseline pins both at 0, so neither can
+# come back.  (u8_locals, the allocator buffers and FFI, is the raw-array
+# ticket's.)
+@pytest.mark.parametrize("col", ("c_literals", "emit_str", "u8_params", "u8_fields"))
+def test_the_text_columns_are_at_their_floor(col):
+    assert {name: row[col] for name, row in rt.measure(rt.DEFAULT_SRC).items() if row[col]} == {}
+    assert {name: row[col] for name, row in rt.load(rt.DEFAULT_BASELINE).items() if row.get(col)} == {}
 
 
 @pytest.mark.parametrize("name", PORTED)
