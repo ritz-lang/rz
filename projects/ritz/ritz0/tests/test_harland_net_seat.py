@@ -56,7 +56,7 @@ def _in_order(body, *needles):
 @pytest.mark.unit
 def test_the_handoff_runs_after_the_self_test_window_and_before_init():
     tail = _fn_body(_code(MAIN), "kernel_tail")
-    _in_order(tail, "net_ring1_spawn()", "postinit_diagnostics(", "net_seat_handoff()", "run_init()")
+    _in_order(tail, "net_ring1_spawn(", "postinit_diagnostics(", "net_seat_handoff()", "run_init()")
 
 
 @pytest.mark.unit

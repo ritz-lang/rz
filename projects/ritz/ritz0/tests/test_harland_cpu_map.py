@@ -198,6 +198,11 @@ fn main() -> i32
     cpu_map_mark_started(0)
     if place_pinned(0) != 2
         return 37
+    # cpu_map_apic_id (AGAST #4877): where the kernel aims netd's MSI-X.
+    if cpu_map_apic_id(2).unwrap_or(0) != 4 or cpu_map_apic_id(0).unwrap_or(9) != 0
+        return 38
+    if cpu_map_apic_id(4).is_some() or cpu_map_apic_id(-1).is_some() or cpu_map_apic_id(64).is_some()
+        return 39
     0
 """
 
@@ -217,7 +222,9 @@ CLAIMS = {1: "MAX_CPUS is 64", 2: "reset empties the table", 3: "add returns CPU
           32: "reset closes open boots", 33: "no started AP: the BSP",
           34: "a started AP as asked", 35: "else the last started AP",
           36: "the BSP asked for is no AP: the last started AP",
-          37: "the BSP is never a placement target even if flagged"}
+          37: "the BSP is never a placement target even if flagged",
+          38: "cpu_map_apic_id answers a recorded index's APIC ID",
+          39: "cpu_map_apic_id: None past the recorded CPUs"}
 
 
 @pytest.mark.integration

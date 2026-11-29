@@ -60,7 +60,20 @@
 #
 #   BURST=64 bash projects/harland/tools/net_latency.sh
 #
-# Env: NIC (virtio or e1000e, above), BURST (unset: one echo at a time),
+# netd on a dedicated AP (AGAST #4877, RING2_NET.md "Polling on a dedicated
+# core"): at SMP > 1 (the default, 4) the kernel pins netd to the last AP,
+# which polls the NIC for 75 us after the last frame before it parks, and
+# the vtd boot also carries \harland\netd-busy: a "netd-busy" window after
+# the handoff, the BSP spinning with interrupts off while the wire pings
+# netd. SPIN=1 adds \harland\netd-spin: netd never parks (0 switches per
+# echo). SMP=1 boots one CPU, where netd runs on the BSP and parks after
+# every pass: the merged netd, before #4877, and no netd-busy window
+# (nothing could answer it).
+#
+#   SPIN=1 bash projects/harland/tools/net_latency.sh
+#   SMP=1 bash projects/harland/tools/net_latency.sh
+#
+# Env: NIC (virtio or e1000e, above), SMP (4), SPIN (unset), BURST (unset: one echo at a time),
 # COUNT (200), WARMUP (20), INTERVAL_MS (10), ACCEL (kvm if /dev/kvm is usable, else tcg), BOOT_TIMEOUT (300 s per
 # boot), KEEP_WORK=DIR (keep the serial logs there).
 # Exit: 0 = every owner measured; 1 = a boot or a window failed; 3 = a
@@ -88,6 +101,9 @@ GUEST_MAC="52:54:00:12:34:56"
 SLIRP_MAC="52:55:0a:00:02:02"   # slirp's gateway, 10.0.2.2
 WIRE="$SCRIPT_DIR/net_latency_wire.py"
 NIC="${NIC:-virtio}"
+SMP="${SMP:-4}"
+SPIN="${SPIN:-}"
+case "$SMP" in ''|*[!0-9]*|0) echo "FAIL: SMP=$SMP: want a positive CPU count"; exit 1 ;; esac
 
 setup_error() { echo "SETUP ERROR: $*" >&2; exit 3; }
 command -v qemu-system-x86_64 >/dev/null || setup_error "qemu-system-x86_64 not found"
@@ -136,6 +152,10 @@ cp "$LOADER_EFI" "$WORK/esp/EFI/BOOT/BOOTX64.EFI"
 cp "$KERNEL_ELF" "$WORK/esp/harland/kernel.elf"
 : > "$WORK/esp/harland/net-selftest"
 : > "$WORK/esp/harland/net-responder"
+# netd on its own AP (AGAST #4877): the busy-BSP window wherever there is
+# an AP to answer it, and netd-spin on request.
+[ "$SMP" -gt 1 ] && : > "$WORK/esp/harland/netd-busy"
+[ -n "$SPIN" ] && : > "$WORK/esp/harland/netd-spin"
 
 # Two free UDP ports on loopback: QEMU's end of the dgram netdev, and ours.
 read -r QEMU_PORT WIRE_PORT < <(python3 -I -c '
@@ -166,7 +186,7 @@ measure() {
     fi
     : > "$serial"
     timeout "$TIMEOUT" qemu-system-x86_64 -machine q35,kernel-irqchip=split -accel "$ACCEL" \
-        -cpu Haswell-v1 -smp 4 -m 2G "${iommu[@]}" \
+        -cpu Haswell-v1 -smp "$SMP" -m 2G "${iommu[@]}" \
         -display none -no-reboot -monitor none \
         -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \
         -drive "format=raw,file=fat:rw:$WORK/esp" \
@@ -214,7 +234,7 @@ measure() {
     if [ -s "$WORK/qemu-$name.err" ]; then cat "$WORK/qemu-$name.err"; fi
 }
 
-echo "=== net latency: nic=$NIC accel=$ACCEL count=$COUNT warmup=$WARMUP interval=${INTERVAL_MS}ms burst=${BURST:-1} ($(date -u +%Y-%m-%dT%H:%MZ), $(uname -n))"
+echo "=== net latency: nic=$NIC smp=$SMP spin=${SPIN:-0} accel=$ACCEL count=$COUNT warmup=$WARMUP interval=${INTERVAL_MS}ms burst=${BURST:-1} ($(date -u +%Y-%m-%dT%H:%MZ), $(uname -n))"
 [ "$ACCEL" = kvm ] || echo "NOTE: TCG, not KVM: the numbers are the emulator's as much as the guest's"
 if [ -n "$BURST" ]; then
     # netd's window alone: the drain loop is netd's.
@@ -230,8 +250,13 @@ else
     measure pc wire-floor in-kernel
 fi
 if [ -z "$BURST" ]; then
-    echo "--- vtd: kernel-ring, then netd, then netd-udp"
-    measure vtd kernel-ring netd netd-udp
+    if [ "$SMP" -gt 1 ]; then
+        echo "--- vtd: kernel-ring, then netd-busy (BSP spinning), then netd, then netd-udp"
+        measure vtd kernel-ring netd-busy netd netd-udp
+    else
+        echo "--- vtd: kernel-ring, then netd, then netd-udp"
+        measure vtd kernel-ring netd netd-udp
+    fi
 fi
 
 # The table: RTTs from the wire, switch counts from the serial logs.
