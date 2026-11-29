@@ -2007,4 +2007,53 @@ has "$outl" "^MERGED +$rref " "the resolution lands"
 [[ ! -s "$resolvefile" ]] && ok "land clears RZ_HELD_RESOLVES of the landed resolve" \
     || { bad "land clears RZ_HELD_RESOLVES of the landed resolve"; sed 's/^/     | /' "$resolvefile"; }
 
+# 24. `discard <this host>` cancels a local GATED= train gate (AGAST #5051
+# item 2).  Before, discard only knew SPEC= gates, so train 1's own local gate
+# (plain `gate`, or gate --next's fallback) needed a hand `systemctl --user
+# stop` and a rebuild to clear GATED=.  It stops the unit, drops
+# .train-waiting and .train-reserved (no train gate is coming to use the
+# slot), deletes the GATED= lines, and keeps the train: pending says GATE.
+gatedof() { bash "$TR" show 2>/dev/null | sed -n 's/^GATED=//p' | tail -1; }
+fetch; git -C "$M" checkout -q main
+xs="$(room xa1 s/xa1 X)"; fetch; git -C "$M" checkout -q main
+bash "$TR" build "xa1:$xs" >/dev/null 2>&1
+xlog="$(bash "$TR" gate 2>/dev/null)"
+# The unit is named for train 1's worktree slot (gname): ritz-gate-train-<s>.
+xw="$(bash "$TR" show 2>/dev/null | sed -n 's/^== train 1 //p')"
+if [[ "$xw" == "$T/train" ]]; then xu="$U"; else xu="$U-${xw##*-}"; fi
+xt="$(git -C "$xw" rev-parse --short=12 HEAD)"
+[[ -n "$xlog" && "$(gatedof)" == "$xlog" ]] && ok "plain gate records train 1 as GATED=" \
+    || bad "plain gate records train 1 as GATED= (log '$xlog', GATED '$(gatedof)')"
+# Make it a live gate: no verdict yet, unit active, holding the slot.
+sed -i '/^EXIT=/d' "$xlog"; touch "$T/active/$xu"; echo "$xu" > "$TW"; date +%s > "$RES"
+# 24a. Another host's discard leaves the local gate alone.
+: > "$T/systemctl-log"
+out="$(bash "$TR" discard hostx 2>&1)"; rc=$?
+[[ $rc -eq 0 && "$(gatedof)" == "$xlog" && -z "$(stops)" && -e "$T/active/$xu" ]] \
+    && ok "discard <other host> keeps a local GATED= gate" \
+    || bad "discard <other host> keeps a local GATED= gate (rc=$rc, systemctl: '$(stops)')"
+# 24b. So does a bare discard: it drops speculative gates only.
+out="$(bash "$TR" discard 2>&1)"
+[[ "$(gatedof)" == "$xlog" && -z "$(stops)" ]] && ok "bare discard keeps a local GATED= gate" \
+    || bad "bare discard keeps a local GATED= gate (systemctl: '$(stops)')"
+# 24c. discard <this host> cancels it.
+out="$(bash "$TR" discard localbox 2>&1)"; rc=$?
+[[ $rc -eq 0 ]] && ok "discard <this host> exits 0" || { bad "discard <this host> exits 0 (rc=$rc)"; echo "$out" | sed 's/^/     | /'; }
+has "$out" "^DISCARDED local gate $xu on localbox for $xt \($xlog\)$" \
+    "discard <this host> says which gate it cancelled"
+[[ "$(stops)" == "stop $xu" && ! -e "$T/active/$xu" ]] && ok "discard <this host> stops the train's unit" \
+    || bad "discard <this host> stops the train's unit (systemctl: '$(stops)')"
+[[ -z "$(gatedof)" ]] && ok "discard <this host> clears GATED=" || bad "discard <this host> clears GATED= ('$(gatedof)')"
+[[ ! -e "$TW" ]] && ok "discard <this host> drops .train-waiting" || bad "discard <this host> drops .train-waiting"
+[[ ! -e "$RES" ]] && ok "discard <this host> drops .train-reserved" || bad "discard <this host> drops .train-reserved"
+[[ "$(ntrains)" == 1 ]] && ok "the train itself stays" || bad "the train itself stays ($(ntrains) trains)"
+has "$(bash "$TR" pending 2>&1)" "^(GATE|WAIT) train 1 " "the cancelled train is pending again (not gating)"
+# 24d. `local` names this host too; with nothing gating it is a no-op.
+: > "$T/systemctl-log"
+out="$(bash "$TR" discard local 2>&1)"; rc=$?
+[[ $rc -eq 0 && -z "$out" && -z "$(stops)" ]] && ok "discard local with no local gate does nothing" \
+    || bad "discard local with no local gate does nothing (rc=$rc, out '$out', systemctl: '$(stops)')"
+# 24e. The train re-gates and lands as usual.
+outl="$(gland 2>&1)"; has "$outl" "^MERGED +xa1 " "the cancelled train re-gates and lands"
+
 echo;[[ $fails -eq 0 ]] && echo "all passed" || { echo "$fails failed"; exit 1; }

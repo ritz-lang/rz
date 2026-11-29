@@ -27,7 +27,13 @@
 #                                       exit with its verdict (fetches a
 #                                       remote log back first)
 #   train.sh discard [<host>]           drop every speculative gate, or
-#                                       <host>'s (a dead host); trains stay
+#                                       <host>'s (a dead host); trains stay.
+#                                       <host> this host (RZ_TRAIN_LOCAL or
+#                                       `local`) also cancels a local
+#                                       GATED= gate still running: unit
+#                                       stopped, .train-waiting and
+#                                       .train-reserved dropped, GATED=
+#                                       cleared (AGAST #5051)
 #   train.sh fail <log>                 train k's gate failed: drop train k
 #                                       and every train after it (gates
 #                                       stopped), print train k's cars as
@@ -507,6 +513,41 @@ discard_spec() {
     fi
     sed -i '/^SPEC=/d' "$st"
     echo "$verb speculative gate on $host for $(field TIP "$st" | cut -c1-12) ($llog)"
+}
+
+# discard_gated: cancel the current train's local GATED= gate (train 1's
+# plain `gate`, or gate --next's fallback here), if it has one that has no
+# verdict yet (AGAST #5051 item 2): stop its unit, drop .train-waiting, and
+# drop .train-reserved, since no train gate is coming to take the slot it
+# holds.  The GATED= lines go too, so the train is pending again.  A finished
+# gate's verdict is kept: land or fail it instead.
+discard_gated() {
+    local st log unit; st="$(state)"
+    [[ -f "$st" ]] || return 0
+    log="$(field GATED "$st" | tail -1)"
+    [[ -n "$log" && "$(verdict)" == running ]] || return 0
+    unit="ritz-gate-$(gname)"
+    systemctl --user stop "$unit" 2>/dev/null || echo "warning: could not stop $unit" >&2
+    stop_local "$(gname)"
+    rm -f "$RESERVED"
+    sed -i '/^GATED=/d' "$st"
+    echo "DISCARDED local gate $unit on $LOCAL for $(field TIP "$st" | cut -c1-12) ($log)"
+}
+
+# cmd_discard [<host>]: drop every speculative gate, or <host>'s; for this
+# host, its GATED= gate too (discard_gated).  The trains stay.
+cmd_discard() {
+    local host="${1:-}" s sh
+    for s in $(queue); do
+        use_slot "$s"
+        sh="$(field SPEC "$(state)" | cut -d' ' -f1)"
+        if [[ -z "$host" ]]; then discard_spec; continue; fi
+        # `local` and RZ_TRAIN_LOCAL both name this host (is_local).
+        if [[ "$sh" == "$host" ]] || { [[ -n "$sh" ]] && is_local "$sh" && is_local "$host"; }; then
+            discard_spec
+        fi
+        if is_local "$host"; then discard_gated; fi
+    done
 }
 
 # stop_local <gate name>: stop this host's gate unit of that name if it runs,
@@ -1787,11 +1828,7 @@ case "${1:-}" in
     build) shift; cmd_build "$@" ;;
     gate)  shift; cmd_gate "$@" ;;
     wait)  shift; cmd_wait "$@" ;;
-    discard)
-        for s in $(queue); do
-            use_slot "$s"
-            if [[ -z "${2:-}" || "$(field SPEC "$(state)" | cut -d' ' -f1)" == "$2" ]]; then discard_spec; fi
-        done ;;
+    discard) shift; cmd_discard "$@" ;;
     fail)  shift; cmd_fail "$@" ;;
     pending) cmd_pending ;;
     precheck) shift; cmd_precheck "$@" ;;
