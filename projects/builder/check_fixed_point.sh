@@ -3,7 +3,7 @@
 #
 #   bash projects/builder/check_fixed_point.sh [<ritz1 dir>]   # default projects/ritz/ritz1
 #
-# stage 1 is build/ritz1 (ritz0 compiled it), stage 2 is build/ritz1_selfhosted
+# stage 1 is build/ritz1_bootstrap (ritz0 compiled it), stage 2 is build/ritz1_selfhosted
 # (stage 1 compiled it), both from `make -C projects/ritz ritz1-bootstrap`.
 # Stage 3 is what stage 2 makes of the same sources.  The bootstrap has
 # reached its fixed point when stage 3 is the same file as stage 2.

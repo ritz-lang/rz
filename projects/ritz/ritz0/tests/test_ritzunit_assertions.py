@@ -188,11 +188,11 @@ def _failing_line(call: str) -> int:
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap"])
 @pytest.mark.parametrize("helper", list(FAILING))
 def test_a_failure_fails_the_test_at_the_callers_line(package, tmp_path,
                                                       request, compiler, helper):
-    if compiler == "ritz1":
+    if compiler == "ritz1_bootstrap":
         request.getfixturevalue("ritz1_bin")
     call, shown = FAILING[helper]
     exe = _build(package(_failing_source(call)), tmp_path, compiler)

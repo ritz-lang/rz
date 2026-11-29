@@ -23,7 +23,7 @@ pytestmark = pytest.mark.integration
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 RITZ1_BUILD = RITZ_ROOT / "ritz1" / "build"
-COMPILERS = ["ritz1", "ritz1_selfhosted"]
+COMPILERS = ["ritz1_bootstrap", "ritz1_selfhosted"]
 
 # One imported fn per emit_extern_declarations branch: sret (>= 256 bytes),
 # struct return, i64, i32, void, and the concrete-signature declare for a
@@ -140,7 +140,7 @@ def test_intrinsic_declarations_are_left_alone(request, tmp_path, compiler):
 
 @pytest.mark.skipif(shutil.which("clang") is None, reason="clang not on PATH")
 def test_O2_keeps_the_realloc_call_and_its_null_check(request, tmp_path):
-    _emit(request, "ritz1", tmp_path)
+    _emit(request, "ritz1_bootstrap", tmp_path)
     opt = subprocess.run(
         ["clang", "-O2", "-S", "-emit-llvm", "--target=x86_64-unknown-linux-gnu",
          str(tmp_path / "t.ll"), "-o", "-"],

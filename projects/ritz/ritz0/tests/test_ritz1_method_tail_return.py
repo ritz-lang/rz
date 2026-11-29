@@ -146,7 +146,7 @@ def _block_shape_errors(ll_text: str) -> list[str]:
 @pytest.mark.parametrize("name,program", CASES, ids=[c[0] for c in CASES])
 def test_method_tail_matches_ritz0(ritz1_bin, tmp_path, name, program):
     expected = _run("ritz0", tmp_path, name, program)
-    got = _run("ritz1", tmp_path, name, program)
-    shape = _block_shape_errors((tmp_path / f"{name}_ritz1.ll").read_text())
+    got = _run("ritz1_bootstrap", tmp_path, name, program)
+    shape = _block_shape_errors((tmp_path / f"{name}_ritz1_bootstrap.ll").read_text())
     assert not shape, f"{name}: malformed blocks in ritz1 IR:\n" + "\n".join(shape)
     assert got == expected, f"{name}: ritz1 exit {got}, ritz0 exit {expected}"

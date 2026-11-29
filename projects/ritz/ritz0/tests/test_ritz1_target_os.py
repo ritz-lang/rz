@@ -30,7 +30,7 @@ import fast_link
 from ritz0_inproc import run_ritz0
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
-RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
+RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
 # Build product, not a tracked file — see test_ritz1_ptr_arith_chain.py.
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 
@@ -131,7 +131,7 @@ def _run_ritz1(tmp_path: Path, name: str, program: str, target_os, flag_first=Fa
         f"ritz1 failed on {name} (--target-os {target_os}):\n"
         f"{comp.stdout[-2000:]}\n{comp.stderr[-2000:]}"
     )
-    return _link_run("ritz1", tmp_path, ll, tmp_path / f"{name}.r1")
+    return _link_run("ritz1_bootstrap", tmp_path, ll, tmp_path / f"{name}.r1")
 
 
 # (target_os passed, expected exit). None = flag absent → ritz0's default.

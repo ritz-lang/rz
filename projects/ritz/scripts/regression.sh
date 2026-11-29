@@ -333,8 +333,9 @@ get_examples() {
 #     the pinned clang/LLVM (docs/TOOLCHAIN.md).  Re-seeding against an
 #     unpinned clang produces a list that is wrong on every other machine.
 #
-# ritz1_selfhosted deliberately shares ritz1's entries (the parser maps it to
-# ritz1 and refuses a ritz1_selfhosted-only regression entry), and that
+# ritz1_selfhosted deliberately shares ritz1_bootstrap's entries (the parser
+# maps it to ritz1_bootstrap and refuses a ritz1_selfhosted-only regression
+# entry), and that
 # sharing is SAFE only because of Stage 5.  The reasoning matters, so read it
 # before changing either.
 #
@@ -460,7 +461,7 @@ example_key() {
 
 # Compile an example with a given compiler.
 #
-# Args: $1=compiler ("ritz0" | "ritz1" | "ritz1_selfhosted"), $2=source,
+# Args: $1=compiler ("ritz0" | "ritz1_bootstrap" | "ritz1_selfhosted"), $2=source,
 #       $3=output_binary
 #
 # All three compilers go through build.py.  The old ritz1 path hand-rolled
@@ -1477,11 +1478,11 @@ run_stage2() {
     log "STAGE 2: Compile ritz1 with ritz0"
     echo "----------------------------------------"
 
-    # Build ritz1 with its own Makefile, into ritz1/build/ritz1, the path
-    # Stage 3 runs.  (This used to cd into ritz1/ and then `cp build/ritz1`
+    # Build ritz1 with its own Makefile, into ritz1/build/ritz1_bootstrap, the path
+    # Stage 3 runs.  (This used to cd into ritz1/ and then `cp build/ritz1_bootstrap`
     # onto that same path, which only ever failed with "are the same file".)
     local make_output make_status
-    make_output=$(make -C "$ROOT_DIR/ritz1" -j"$(sh "$SCRIPT_DIR/ritz1-jobs.sh")" ritz1 2>&1)
+    make_output=$(make -C "$ROOT_DIR/ritz1" -j"$(sh "$SCRIPT_DIR/ritz1-jobs.sh")" ritz1_bootstrap 2>&1)
     make_status=$?
 
     if [[ $make_status -eq 0 ]]; then
@@ -1637,7 +1638,7 @@ run_stage3() {
     log "STAGE 3: Compile examples with ritz1 & compare"
     echo "----------------------------------------"
 
-    local ritz1_bin="$ROOT_DIR/ritz1/build/ritz1"
+    local ritz1_bin="$ROOT_DIR/ritz1/build/ritz1_bootstrap"
 
     if [[ ! -x "$ritz1_bin" ]]; then
         warn "ritz1 not available, skipping Stage 3"
@@ -1645,7 +1646,7 @@ run_stage3() {
         return 0
     fi
 
-    run_compare_stage 3 ritz1 "ritz1"
+    run_compare_stage 3 ritz1_bootstrap "ritz1_bootstrap"
 }
 
 # --- Per-stage timing (AGAST #1802) -----------------------------------------
@@ -1688,9 +1689,9 @@ run_stage4() {
     #
     # This used to be `make -s bootstrap BUILD_DIR="$BUILD_DIR" 2>/dev/null`.
     # A command-line BUILD_DIR overrides ritz1/Makefile's for every object and
-    # .d file (only build/ritz1 and build/ritz1_selfhosted are hard-coded), so
+    # .d file (only build/ritz1_bootstrap and build/ritz1_selfhosted are hard-coded), so
     # Stage 4 recompiled all of ritz1 into an empty .regression/, relinked
-    # build/ritz1 mid-run and rebuilt ritz1_selfhosted from scratch: 55 s on
+    # build/ritz1_bootstrap mid-run and rebuilt ritz1_selfhosted from scratch: 55 s on
     # CI, 3-4 min locally, with the build's stderr thrown away.  Now make
     # decides: the -q probe answers "current" and nothing is built; otherwise
     # it is an ordinary incremental build in ritz1/build, -j capped by
@@ -1774,12 +1775,12 @@ run_stage5() {
     log "STAGE 5: self-hosting fixed-point check (ritz1 vs ritz1_selfhosted)"
     echo "----------------------------------------"
 
-    local a="$BUILD_DIR/acceptset_ritz1.accepted"
+    local a="$BUILD_DIR/acceptset_ritz1_bootstrap.accepted"
     local b="$BUILD_DIR/acceptset_ritz1_selfhosted.accepted"
 
     # Both stages must actually have run over the corpus.  Comparing a set
     # against a set that was never populated is not a check, it is a green.
-    if [[ ! -f "$BUILD_DIR/acceptset_ritz1.ran" || \
+    if [[ ! -f "$BUILD_DIR/acceptset_ritz1_bootstrap.ran" || \
           ! -f "$BUILD_DIR/acceptset_ritz1_selfhosted.ran" ]]; then
         warn "Stage 3 and/or Stage 4 did not run — fixed-point check not performed"
         STAGE_RESULTS+=("Stage 5: SKIPPED - needs both Stage 3 and Stage 4")
@@ -1799,7 +1800,7 @@ run_stage5() {
     local total unasked=0
     total=$(grep -c . "$corpus" || true)
     local c
-    for c in ritz1 ritz1_selfhosted; do
+    for c in ritz1_bootstrap ritz1_selfhosted; do
         while IFS= read -r k; do
             [[ -n "$k" ]] || continue
             fail "$k: never compiled by $c (no accept/reject recorded); Stage 5 cannot vouch for it"
@@ -1826,7 +1827,7 @@ run_stage5() {
         while IFS= read -r k; do
             [[ -f "$BUILD_DIR/stage1_${k}.exit" ]] || nobase=$((nobase + 1))
         done < "$corpus"
-        success "ritz1 and ritz1_selfhosted agree on all $total examples: $n accepted by both, $((total - n)) rejected by both"
+        success "ritz1_bootstrap and ritz1_selfhosted agree on all $total examples: $n accepted by both, $((total - n)) rejected by both"
         STAGE_RESULTS+=("Stage 5: fixed point holds over all $total examples ($n accepted by both, $((total - n)) rejected by both; $nobase without a ritz0 baseline, compile-checked only)")
         TOTAL_PASSED=$((TOTAL_PASSED + 1))
         return 0
@@ -1835,12 +1836,12 @@ run_stage5() {
     local divergent=0
     while IFS= read -r k; do
         [[ -n "$k" ]] || continue
-        fail "$k: accepted by ritz1, REJECTED by ritz1_selfhosted"
+        fail "$k: accepted by ritz1_bootstrap, REJECTED by ritz1_selfhosted"
         divergent=$((divergent + 1))
     done <<< "$only_a"
     while IFS= read -r k; do
         [[ -n "$k" ]] || continue
-        fail "$k: REJECTED by ritz1, accepted by ritz1_selfhosted"
+        fail "$k: REJECTED by ritz1_bootstrap, accepted by ritz1_selfhosted"
         divergent=$((divergent + 1))
     done <<< "$only_b"
 
@@ -1851,7 +1852,7 @@ run_stage5() {
     echo "  This is NOT allowlistable — no entry in any known-failures file can"
     echo "  silence it, and adding one will not turn this stage green."
 
-    STAGE_RESULTS+=("Stage 5: FAILED - $divergent example(s) diverge between ritz1 and ritz1_selfhosted")
+    STAGE_RESULTS+=("Stage 5: FAILED - $divergent example(s) diverge between ritz1_bootstrap and ritz1_selfhosted")
     TOTAL_FAILED=$((TOTAL_FAILED + divergent))
     return 1
 }

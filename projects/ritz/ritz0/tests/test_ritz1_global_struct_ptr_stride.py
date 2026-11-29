@@ -35,7 +35,7 @@ RITZ_ROOT = Path(__file__).resolve().parents[2]
 SELFHOSTED_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_selfhosted"
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 
-COMPILERS = ["ritz0", "ritz1", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
 
 STRUCT = """\
 struct P
@@ -146,7 +146,7 @@ def binaries(ritz1_bin):
     assert SELFHOSTED_BIN.exists(), (
         f"{SELFHOSTED_BIN} missing; run `make -C ritz1 bootstrap`"
     )
-    return {"ritz0": None, "ritz1": ritz1_bin, "ritz1_selfhosted": SELFHOSTED_BIN}
+    return {"ritz0": None, "ritz1_bootstrap": ritz1_bin, "ritz1_selfhosted": SELFHOSTED_BIN}
 
 
 @pytest.mark.integration
@@ -167,7 +167,7 @@ def test_global_struct_ptr_add_is_scaled_in_ir(ritz1_bin, tmp_path):
         STRUCT + "fn at(i: i64) -> *P\n    G + i\n\n" + "pub fn main() -> i32\n    0\n"
     )
     ll = tmp_path / "gsp_ir.ll"
-    comp = _compile("ritz1", ritz1_bin, src, ll)
+    comp = _compile("ritz1_bootstrap", ritz1_bin, src, ll)
     assert comp.returncode == 0, comp.stderr[-2000:]
     ir = ll.read_text()
     m = re.search(rf"define [^\n]*{test_ir.symbol('at')}\(.*?\n}}\n", ir, re.S)

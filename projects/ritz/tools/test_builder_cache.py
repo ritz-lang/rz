@@ -153,6 +153,38 @@ def test_a_run_never_deletes_the_store_a_concurrent_run_is_using(tmp_path):
     assert sorted(p.name for p in cache.glob("*.lock")) == [f"{s}.lock" for s in stores]
 
 
+# --- the workspace run sees the writable copy, not the mounted root -----------
+
+# `rz0` reads RZ_ROOT as its workspace root (AGAST #5100). The entrypoint names
+# the read-only mounted checkout with RZ_ROOT (/ws) while it builds in a
+# writable copy $WS; letting that variable through would point `rz0` back at the
+# read-only mount, so a build writes into it (the mounted-workspace check,
+# AGAST #4847). Record what the run actually sees.
+RECORDING_RZ = """#!/usr/bin/env bash
+printf '%s\\n' "${RZ_ROOT:-unset}" > "$RZ_ROOT_SEEN"
+exit 0
+"""
+
+
+@pytest.mark.integration
+def test_the_workspace_run_does_not_inherit_the_mounted_root(tmp_path):
+    """The entrypoint must not hand `rz0` the read-only mounted root as RZ_ROOT:
+    it builds in the writable copy, and `rz0`'s RZ_ROOT override would otherwise
+    resolve the package (and its build/ output) back into the read-only mount."""
+    root, bin_dir = _builder_workspace(tmp_path)
+    (root / "rz0").write_text(RECORDING_RZ)
+    (root / "rz0").chmod(0o755)
+    seen = tmp_path / "rz-root-seen"
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    p = _entrypoint(tmp_path, root, bin_dir, cache, "a", b"compiler one",
+                    RZ_ROOT_SEEN=str(seen))
+    out = p.communicate(timeout=60)[0]
+    assert p.returncode == 0, out
+    assert seen.read_text().strip() == "unset", (
+        "the entrypoint handed `rz` the read-only mounted root as RZ_ROOT")
+
+
 # --- summary.py over a shared store -------------------------------------------
 
 def _store_object(cas: Path, key: str, module: str, mtime: float) -> None:

@@ -263,7 +263,7 @@ def pytest_smoke(out: TextIO = sys.stdout) -> int:
 
 def build_ritz1(out: TextIO = sys.stdout) -> int:
     # The Makefile's `ritz1` target carries the repo's -j rule (AGAST #1802).
-    rc = _run(_make("ritz1"), out=out, timeout=900)
+    rc = _run(_make("ritz1_bootstrap"), out=out, timeout=900)
     if rc != 0:
         return rc
     # The matrix links every test against this start object; it is a build
@@ -280,9 +280,9 @@ def canary_matrix(out: TextIO = sys.stdout) -> int:
         for p in probs:
             print(f"    ✗ {p}", file=out)
         return 1
-    print(f"  {len(canaries)} canaries x ritz0, ritz1", file=out)
+    print(f"  {len(canaries)} canaries x ritz0, ritz1_bootstrap", file=out)
     return _run([sys.executable, str(HERE / "run_regression_matrix.py"),
-                 "--compiler", "ritz0,ritz1", "--tests", canary_regex(canaries)],
+                 "--compiler", "ritz0,ritz1_bootstrap", "--tests", canary_regex(canaries)],
                 out=out, timeout=600)
 
 

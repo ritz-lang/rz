@@ -62,9 +62,9 @@ echo "======================="
 #   * ritz1 refuses at the wrong position (the position comparison)
 #   * ritz1_selfhosted does the same (it is held separately)
 run_expect_red \
-    "ritz1:accept,ritz1:position,ritz1_selfhosted:position" \
-    "ritz1 ACCEPTED it; ritz0 rejects it" \
-    "ritz1 points at unit.ritz:" \
+    "ritz1_bootstrap:accept,ritz1_bootstrap:position,ritz1_selfhosted:position" \
+    "ritz1_bootstrap ACCEPTED it; ritz0 rejects it" \
+    "ritz1_bootstrap points at unit.ritz:" \
     "ritz1_selfhosted points at unit.ritz:"
 
 if [[ $FAILED -ne 0 ]]; then

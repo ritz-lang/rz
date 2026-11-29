@@ -231,7 +231,7 @@ def test_local_array_width_ritz1_matches_ritz0(ritz1_bin, tmp_path, name):
     want = _run("ritz0", tmp_path, name, program)
     if name in WANT:
         assert want == WANT[name]
-    assert _run("ritz1", tmp_path, name, program) == want
+    assert _run("ritz1_bootstrap", tmp_path, name, program) == want
 
 
 @pytest.mark.integration

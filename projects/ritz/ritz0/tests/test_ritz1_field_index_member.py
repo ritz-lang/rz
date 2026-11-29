@@ -195,19 +195,19 @@ pub fn main() -> i32
 UNLOWERABLE = "struct P\n    a: i32\n\npub fn main() -> i32\n"
 
 
-@case(compilers=("ritz1", "ritz1_selfhosted"))
+@case(compilers=("ritz1_bootstrap", "ritz1_selfhosted"))
 def _unlowerable_member_read_is_located():
     return Refused(UNLOWERABLE + "    let x = nobody.a\n    0\n",
                    "ritz1 cannot emit: unhandled EXPR_MEMBER", at=(5, 13))
 
 
-@case(compilers=("ritz1", "ritz1_selfhosted"))
+@case(compilers=("ritz1_bootstrap", "ritz1_selfhosted"))
 def _unlowerable_member_store_is_located():
     return Refused(UNLOWERABLE + "    nobody.a = 3\n    0\n",
                    "ritz1 cannot emit: unhandled EXPR_MEMBER in assignment", at=(5, 5))
 
 
-@case(compilers=("ritz1", "ritz1_selfhosted"))
+@case(compilers=("ritz1_bootstrap", "ritz1_selfhosted"))
 def _unlowerable_indexed_member_store_is_located():
     return Refused(UNLOWERABLE + "    nobody.a[0] = 3\n    0\n",
                    "ritz1 cannot emit: unhandled indexed EXPR_MEMBER in assignment", at=(5, 5))

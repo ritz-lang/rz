@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Matrix runner: every [[test]] fn in ritz0/test/*.ritz across 3 compilers.
-Run: python3 projects/ritz/tools/run_regression_matrix.py [--tests REGEX] [--compiler all|ritz0|ritz1|ritz1_selfhosted] [-v]
+Run: python3 projects/ritz/tools/run_regression_matrix.py [--tests REGEX] [--compiler all|ritz0|ritz1_bootstrap|ritz1_selfhosted] [-v]
 """
 
 import argparse, os, re, shutil, signal, subprocess, sys, tempfile, threading
@@ -21,7 +21,7 @@ TEST_DIR = RITZ_ROOT / "ritz0/test"
 RUNTIME_O = RITZ_ROOT / "runtime/ritz_start.x86_64.o"
 
 RITZ0 = [sys.executable, str(RITZ_ROOT / "ritz0/ritz0.py")]
-RITZ1 = str(RITZ_ROOT / "ritz1/build/ritz1")
+RITZ1 = str(RITZ_ROOT / "ritz1/build/ritz1_bootstrap")
 RITZ1_SH = str(RITZ_ROOT / "ritz1/build/ritz1_selfhosted")
 
 # The ritzlib modules compiled and linked into every matrix cell. Every name
@@ -630,11 +630,11 @@ def run_exe(argv):
     return ("bad-exit", code, err[:300])
 
 
-COMPILER_NAMES = ("ritz0", "ritz1", "ritz1_selfhosted")
+COMPILER_NAMES = ("ritz0", "ritz1_bootstrap", "ritz1_selfhosted")
 
 
 def parse_compilers(spec):
-    """`all`, one compiler, or a comma list (`ritz0,ritz1`) -> names, in
+    """`all`, one compiler, or a comma list (`ritz0,ritz1_bootstrap`) -> names, in
     COMPILER_NAMES order whatever order they were given in.
 
     The list form lets `make smoke` (AGAST #1803) run both compilers in one
@@ -655,7 +655,7 @@ def main():
     ap.add_argument("--tests", default=".*",
                     help="regex over file names (e.g. test_issue_) to select files")
     ap.add_argument("--compiler", default="all",
-                    help="all, ritz0, ritz1, ritz1_selfhosted, or a comma list")
+                    help="all, ritz0, ritz1_bootstrap, ritz1_selfhosted, or a comma list")
     ap.add_argument("--jobs", "-j", type=int, default=min(8, os.cpu_count() or 1))
     ap.add_argument("--verbose", "-v", action="store_true")
     ap.add_argument("--rebuild", action="store_true",
@@ -686,7 +686,7 @@ def main():
         selected = parse_compilers(args.compiler)
     except ValueError as e:
         ap.error(str(e))
-    binaries = {"ritz0": None, "ritz1": RITZ1, "ritz1_selfhosted": RITZ1_SH}
+    binaries = {"ritz0": None, "ritz1_bootstrap": RITZ1, "ritz1_selfhosted": RITZ1_SH}
     compilers = [(c, binaries[c]) for c in selected]
 
     test_re = re.compile(args.tests)

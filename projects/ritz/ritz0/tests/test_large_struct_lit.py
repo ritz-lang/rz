@@ -269,7 +269,7 @@ ZEROED = """\
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ("ritz0", "ritz1"))
+@pytest.mark.parametrize("compiler", ("ritz0", "ritz1_bootstrap"))
 def test_large_struct_lits_run_at_O2(ritz1_bin, tmp_path, compiler):
     """ritz1 runs the same program as an oracle, minus the omitted-field case:
     ritz1 leaves omitted fields uninitialised (AGAST #1749)."""
@@ -283,4 +283,4 @@ def test_large_struct_lits_run_at_O2(ritz1_bin, tmp_path, compiler):
     obj = _o2_object(ll)
     _assert_no_libc_mem(obj)
     exe = tmp_path / f"run_{compiler}"
-    assert _link_run([obj], exe, with_start=(compiler == "ritz1")) == 42
+    assert _link_run([obj], exe, with_start=(compiler == "ritz1_bootstrap")) == 42

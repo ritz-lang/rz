@@ -28,7 +28,7 @@ REFUSED = {
 _MAIN = "\npub fn main() -> i32\n    f()\n    0\n"
 
 
-@pytest.mark.parametrize("compiler", ["ritz1", "ritz1_selfhosted"])
+@pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1_selfhosted"])
 @pytest.mark.parametrize("row", sorted(REFUSED))
 def test_value_return_in_void_fn_refused(request, tmp_path, compiler, row):
     request.getfixturevalue("ritz1_bin")

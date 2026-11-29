@@ -116,4 +116,4 @@ def test_bool_ufcs_call_is_i1(ritz1_bin, tmp_path, family):
 
 @pytest.mark.integration
 def test_repro_runs(ritz1_bin, tmp_path):
-    assert _run_pkg("ritz1", tmp_path, "repro", REPRO) == 42
+    assert _run_pkg("ritz1_bootstrap", tmp_path, "repro", REPRO) == 42

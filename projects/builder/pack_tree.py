@@ -155,7 +155,7 @@ def main(argv: list[str]) -> int:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("stage")
     p.add_argument("--compiler", default="ritz1_selfhosted",
-                   choices=["ritz0", "ritz1", "ritz1_selfhosted"])
+                   choices=["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"])
     args = p.parse_args(argv)
     pack_tree(Path(args.stage), compiler=args.compiler)
     return 0

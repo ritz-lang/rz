@@ -29,7 +29,7 @@ from test_borrow_param_ref_field import _compile
 from test_ritz1_builtin_struct_shadow import _run_pkg
 from test_ritz1_for_iterable import SELFHOSTED_BIN
 
-COMPILERS = ["ritz0", "ritz1", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
 
 pytestmark = pytest.mark.integration
 
@@ -73,7 +73,7 @@ C_LIT_REFUSAL = {
     # (a `*u8` can carry the Display/Debug impls); the refusal is the same.
     "ritz0": "No method 'len' found for type '*u8'",
     # AGAST #4665: ritz0's older words, not an emitter failure.
-    "ritz1": "Cannot call method 'len' on unknown type",
+    "ritz1_bootstrap": "Cannot call method 'len' on unknown type",
     "ritz1_selfhosted": "Cannot call method 'len' on unknown type",
 }
 
@@ -87,8 +87,8 @@ def test_method_on_string_literal_runs(ritz1_bin, tmp_path, compiler, name):
 
 @pytest.mark.parametrize("compiler", COMPILERS)
 def test_method_on_c_string_literal_is_refused(ritz1_bin, tmp_path, compiler):
-    bins = {"ritz0": None, "ritz1": ritz1_bin, "ritz1_selfhosted": SELFHOSTED_BIN}
-    kind = "ritz0" if compiler == "ritz0" else "ritz1"
+    bins = {"ritz0": None, "ritz1_bootstrap": ritz1_bin, "ritz1_selfhosted": SELFHOSTED_BIN}
+    kind = "ritz0" if compiler == "ritz0" else "ritz1_bootstrap"
     comp, ll, _ = _compile(kind, bins[compiler], tmp_path, "c_lit", C_LIT)
     out = comp.stdout + comp.stderr
     assert comp.returncode != 0, f"{compiler} accepted c\"...\".len()"

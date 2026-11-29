@@ -39,7 +39,7 @@ from test_ritz1_large_struct_ret import (
     _ritz1_ll,
 )
 
-COMPILERS = ("ritz0", "ritz1")
+COMPILERS = ("ritz0", "ritz1_bootstrap")
 
 
 def _ll(compiler: str, tmp_path: Path, name: str, program: str) -> Path:
@@ -144,7 +144,7 @@ def test_huge_array_param_and_return_run_within_bound(ritz1_bin, tmp_path, compi
     assert not first_class, "\n".join(first_class[:5])
     obj = _object(ll, opt)
     # ritz0 emits its own _start for a `main`; ritz1 links the runtime's.
-    assert _link_run([obj], tmp_path / f"huge{opt}", with_start=compiler == "ritz1") == 0
+    assert _link_run([obj], tmp_path / f"huge{opt}", with_start=compiler == "ritz1_bootstrap") == 0
 
 
 # --- IR shape ----------------------------------------------------------------
@@ -261,8 +261,8 @@ fn main() -> i32
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("lib_c,app_c", (("ritz0", "ritz1"), ("ritz1", "ritz0")))
+@pytest.mark.parametrize("lib_c,app_c", (("ritz0", "ritz1_bootstrap"), ("ritz1_bootstrap", "ritz0")))
 def test_large_array_abi_links_across_compilers(ritz1_bin, tmp_path, lib_c, app_c):
     lib = _object(_ll(lib_c, tmp_path, "lib", LIB), "-O0")
     app = _object(_ll(app_c, tmp_path, "app", APP), "-O0")
-    assert _link_run([app, lib], tmp_path / "xlink", with_start=app_c == "ritz1") == 0
+    assert _link_run([app, lib], tmp_path / "xlink", with_start=app_c == "ritz1_bootstrap") == 0

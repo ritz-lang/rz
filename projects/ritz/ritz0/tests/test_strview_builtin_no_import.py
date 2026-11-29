@@ -56,7 +56,7 @@ pub fn main() -> i32
 """
 
 
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap"])
 def test_struct_literal_without_import(tmp_path, compiler):
     out, _ = _run(compiler, tmp_path, "literal", LITERAL)
     assert out == b"xy|"

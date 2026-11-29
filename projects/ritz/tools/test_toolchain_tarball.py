@@ -296,7 +296,7 @@ def test_export_build_takes_the_compiler_build_tree(tmp_path: Path) -> None:
     image = tmp_path / "image"
     build = image / "src" / "projects" / "ritz" / "ritz1" / "build"
     build.mkdir(parents=True)
-    for name in ("ritz1", "ritz1_selfhosted"):
+    for name in ("ritz1_bootstrap", "ritz1_selfhosted"):
         binary = build / name
         binary.write_text("#!/bin/sh\n")
         binary.chmod(0o755)
@@ -326,7 +326,7 @@ def test_export_build_takes_the_compiler_build_tree(tmp_path: Path) -> None:
     shipped = result.root / "rz" / "projects" / "ritz" / "ritz1" / "build"
     assert (shipped / "main.o").is_file()
     assert (shipped / "main.d").is_file()
-    assert (shipped / "ritz1").stat().st_mode & 0o111
+    assert (shipped / "ritz1_bootstrap").stat().st_mode & 0o111
     assert (shipped / "ritz1_selfhosted").stat().st_mode & 0o111
     assert (result.root / "toolchain" / "usr" / "bin" / "clang").is_file()
     assert tt.read_descriptor(artifact.descriptor)["fixed_point"] is True

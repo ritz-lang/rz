@@ -128,9 +128,9 @@ def _printers_cases(compiler: str) -> dict:
     }
 
 
-@pytest.fixture(scope="module", params=["ritz0", "ritz1"])
+@pytest.fixture(scope="module", params=["ritz0", "ritz1_bootstrap"])
 def pgold(request, tmp_path_factory):
-    if request.param == "ritz1":
+    if request.param == "ritz1_bootstrap":
         request.getfixturevalue("ritz1_bin")
     pkg = tmp_path_factory.mktemp(f"pgold_{request.param}")
     return request.param, _build(pkg, "pgold", _printers_program(), request.param)

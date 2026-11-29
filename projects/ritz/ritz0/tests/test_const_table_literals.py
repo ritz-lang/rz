@@ -27,7 +27,7 @@ from test_ref_into_value import _assert_refused, _compile, _ids, _run
 
 pytestmark = [pytest.mark.integration, pytest.mark.batched]
 
-COMPILERS = ["ritz0", "ritz1", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
 
 FORMS = {
     # The status_reason shape: a code and its phrase, searched by a loop.

@@ -68,7 +68,7 @@ H = HEADER.count("\n")
 
 # name -> (body, line of the offending arm, col of the offending arm,
 #          compilers that parse it)
-BOTH = ("ritz0", "ritz1")
+BOTH = ("ritz0", "ritz1_bootstrap")
 REJECTED = {
     # The ticket's repro: `let` with an annotation.
     "let_match": ("""\

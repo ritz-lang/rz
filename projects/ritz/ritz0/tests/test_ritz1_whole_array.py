@@ -54,7 +54,7 @@ from ritz0_inproc import run_ritz0
 from test_ritz1_builtin_struct_shadow import RITZ_ROOT, _batch_build, _batch_compile, _run
 from test_table_rows import Prefix, Refused, Row, Run
 
-COMPILERS = ("ritz0", "ritz1")
+COMPILERS = ("ritz0", "ritz1_bootstrap")
 
 
 def _ints(values):
@@ -2253,7 +2253,7 @@ pub fn main() -> i32
 
 @pytest.mark.integration
 def test_ritz1_static_method_borrow(ritz1_bin, tmp_path):
-    assert _run("ritz1", tmp_path, "s", STATIC_METHOD_BORROW) == 3
+    assert _run("ritz1_bootstrap", tmp_path, "s", STATIC_METHOD_BORROW) == 3
 
 
 # ritz0's ABI, read from its IR: a by-value array is a first-class `[N x T]`.
@@ -2287,7 +2287,7 @@ def _signature(text):
 @pytest.mark.integration
 def test_ritz1_abi_is_ritz0s(ritz1_bin, tmp_path):
     comp0, ll0 = _compile("ritz0", None, tmp_path, "abi", ABI)
-    comp1, ll1 = _compile("ritz1", ritz1_bin, tmp_path, "abi", ABI)
+    comp1, ll1 = _compile("ritz1_bootstrap", ritz1_bin, tmp_path, "abi", ABI)
     assert comp0.returncode == 0 and comp1.returncode == 0, comp0.stdout + comp1.stderr
     want = _signature(ll0.read_text())
     assert want[1:3] == ["[4 x i32]", "[3 x %S]"], want
@@ -2352,7 +2352,7 @@ pub fn main() -> i32
 @pytest.mark.integration
 @pytest.mark.parametrize("name", sorted(IF_WRONG_LEN))
 def test_ritz1_refuses_if_arm_of_another_length(ritz1_bin, tmp_path, name):
-    comp, ll = _compile("ritz1", ritz1_bin, tmp_path, name, IF_WRONG_LEN[name])
+    comp, ll = _compile("ritz1_bootstrap", ritz1_bin, tmp_path, name, IF_WRONG_LEN[name])
     assert comp.returncode != 0 and not ll.exists()
     assert "array length does not match the local array's length" in comp.stdout + comp.stderr
 
@@ -2399,7 +2399,7 @@ def _ret_spellings(text):
 @pytest.mark.integration
 def test_ritz1_return_abi_is_ritz0s(ritz1_bin, tmp_path):
     comp0, ll0 = _compile("ritz0", None, tmp_path, "rabi", RET_ABI)
-    comp1, ll1 = _compile("ritz1", ritz1_bin, tmp_path, "rabi", RET_ABI)
+    comp1, ll1 = _compile("ritz1_bootstrap", ritz1_bin, tmp_path, "rabi", RET_ABI)
     assert comp0.returncode == 0 and comp1.returncode == 0, comp0.stdout + comp1.stderr
     want = _ret_spellings(ll0.read_text())
     assert want == {(k, fn): "[4 x i32]" for k, fn in [
@@ -2411,7 +2411,7 @@ def test_ritz1_return_abi_is_ritz0s(ritz1_bin, tmp_path):
 # ritz0 refuses each of REJECTED; ritz1 too, saying "error" and writing no .ll
 # (_compile_no_ll).
 REFUSAL_ROWS = [Row(f"refuses[{name}]", (compiler,), Refused(REJECTED[name], want, located=False))
-                for name in sorted(REJECTED) for compiler, want in (("ritz0", None), ("ritz1", "error"))]
+                for name in sorted(REJECTED) for compiler, want in (("ritz0", None), ("ritz1_bootstrap", "error"))]
 
 
 # A later check would refuse most of these too, without saying where or why.
@@ -2452,7 +2452,7 @@ def _argument_message(name):
     return (f"error: {LOCATED_ON_SEMA[name]}", f"error: {said}")
 
 
-ARGUMENT_ROWS = [Row(f"refusal_names_the_argument[{name}]", ("ritz1",),
+ARGUMENT_ROWS = [Row(f"refusal_names_the_argument[{name}]", ("ritz1_bootstrap",),
                      Refused(REJECTED[name], _argument_message(name)))
                  for name in sorted(LOCATED)]
 
@@ -2463,7 +2463,7 @@ def _compile_no_ll(compiler, src, work):
     nor is an ARGUMENT_ROWS row by a ritz1 argument diagnostic with no
     `error: ` label (the table's diagnostic match takes the label as optional)."""
     code, out = _batch_compile(compiler, src, work)
-    if compiler == "ritz1":
+    if compiler == "ritz1_bootstrap":
         out = re.sub(r"(main\.ritz:\d+:\d+: )(argument 1 of `g`)", r"\1[no error: label] \2", out)
     if compiler != "ritz0" and code != 0 and (work / "main.ll").exists():
         return code, "[wrote main.ll as it refused: nothing counts]\n" + re.sub(
@@ -2505,6 +2505,6 @@ def test_every_row(ritz1_bin, tmp_path, compiler, chunk):
 def test_ritz1_array_conflict_cant_infer(ritz1_bin, tmp_path):
     """AGAST #3277: `[4]i32` and `[3]i32` for one T is ritz0's located refusal."""
     name = "generic_infer_array_conflict"
-    comp, _ = _compile("ritz1", ritz1_bin, tmp_path, name, REJECTED[name])
+    comp, _ = _compile("ritz1_bootstrap", ritz1_bin, tmp_path, name, REJECTED[name])
     assert re.search(r"\.ritz:7:12: error: can't infer `T` for `g`: write `g<T>\(\.\.\.\)`",
                      comp.stdout + comp.stderr), comp.stdout + comp.stderr

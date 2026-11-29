@@ -39,7 +39,7 @@ pytestmark = pytest.mark.xdist_group("tree")
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 BUILD_PY = RITZ_ROOT / "build.py"
-RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
+RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
 BIN_NAME = "exitcode"
 
 # ritz0 and ritz1 link this to different bytes; both exit 42 (0+1+2+3 + 36).
@@ -106,12 +106,12 @@ def run_exit(pkg: Path) -> int:
 def distinct(pkg):
     """Clean-build reference hashes per compiler, and the precondition that they differ."""
     ref = {}
-    for compiler in ("ritz0", "ritz1"):
+    for compiler in ("ritz0", "ritz1_bootstrap"):
         clean(pkg)
         build(pkg, compiler)
         assert run_exit(pkg) == 42, f"{compiler} miscompiled the fixture"
         ref[compiler] = sha(binary(pkg))
-    assert ref["ritz0"] != ref["ritz1"], (
+    assert ref["ritz0"] != ref["ritz1_bootstrap"], (
         "ritz0 and ritz1 now link byte-identical binaries for this fixture, so "
         "these tests can no longer tell which compiler built the output. "
         "Pick a fixture where they differ (see module docstring)."
@@ -121,7 +121,7 @@ def distinct(pkg):
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("first,second", [("ritz1", "ritz0"), ("ritz0", "ritz1")])
+@pytest.mark.parametrize("first,second", [("ritz1_bootstrap", "ritz0"), ("ritz0", "ritz1_bootstrap")])
 def test_switching_compiler_relinks_build_debug(pkg, distinct, first, second):
     """The ticket's repro: steps A->B (ritz1 then ritz0) and C->D (ritz0 then ritz1)."""
     build(pkg, first)
@@ -137,7 +137,7 @@ def test_switching_compiler_relinks_build_debug(pkg, distinct, first, second):
 @pytest.mark.integration
 def test_switching_back_relinks_again(pkg, distinct):
     """ritz0 -> ritz1 -> ritz0: the stamp tracks the LAST compiler, not the first."""
-    for compiler in ("ritz0", "ritz1", "ritz0"):
+    for compiler in ("ritz0", "ritz1_bootstrap", "ritz0"):
         build(pkg, compiler)
         assert sha(binary(pkg)) == distinct[compiler], f"after --compiler {compiler}"
 
@@ -145,13 +145,13 @@ def test_switching_back_relinks_again(pkg, distinct):
 @pytest.mark.integration
 def test_manifest_records_the_last_compiler(pkg, distinct):
     """The stamp next to the binary names whichever compiler linked it most recently."""
-    for compiler in ("ritz1", "ritz0", "ritz1"):
+    for compiler in ("ritz1_bootstrap", "ritz0", "ritz1_bootstrap"):
         build(pkg, compiler)
         assert manifest(pkg)["compiler"] == compiler
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap"])
 def test_same_compiler_rebuild_stays_up_to_date(pkg, distinct, compiler):
     """Control: keying on the compiler must not disable the fast path."""
     build(pkg, compiler)

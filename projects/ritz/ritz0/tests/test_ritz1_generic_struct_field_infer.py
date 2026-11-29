@@ -11,7 +11,7 @@ primitive one, and the second param of a two-param generic).
 import pytest
 from test_ritz1_builtin_struct_shadow import _run_pkg
 
-COMPILERS = ["ritz0", "ritz1", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
 
 HEAD = """\
 struct Nope

@@ -23,7 +23,7 @@ from test_ref_into_value import _assert_refused, _ids, _run
 
 pytestmark = pytest.mark.integration
 
-COMPILERS = ["ritz0", "ritz1", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
 
 # The ticket's repro: -5 + 8 == 3.  With the bug T[0].x is 0 and it exits 8.
 NEG_REPRO = """\

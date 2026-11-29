@@ -52,7 +52,7 @@ from test_table_rows import Refused, Row, Run
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 RITZ1_BUILD = RITZ_ROOT / "ritz1" / "build"
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
-COMPILERS = ["ritz0", "ritz1", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
 
 # Every row compiles beside this module, as `pm`.
 _MODULE = "pub const MK: i32 = 7\npub var MG: i32 = 7\npub enum MC\n    MR\n    MS\n"

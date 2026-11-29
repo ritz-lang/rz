@@ -66,7 +66,7 @@ def test_ritz0_rejects_malformed_commas(tmp_path, name):
 @pytest.mark.parametrize("name", sorted(MALFORMED_FORMS))
 def test_ritz1_rejects_malformed_commas(ritz1_bin, tmp_path, name):
     """Only one trailing comma after at least one param/arg is legal."""
-    comp, ll = _compile("ritz1", tmp_path, name, MALFORMED_FORMS[name])
+    comp, ll = _compile("ritz1_bootstrap", tmp_path, name, MALFORMED_FORMS[name])
     assert comp.returncode != 0, (
         f"ritz1 accepted malformed {name!r}:\n{comp.stdout[-1000:]}"
     )

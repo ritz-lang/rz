@@ -25,7 +25,7 @@ import fast_link
 
 from test_ownership_free_count import PRELUDE, SLOT, _compile, RITZ_START
 
-RITZ1S = ("ritz1", "ritz1_selfhosted")
+RITZ1S = ("ritz1_bootstrap", "ritz1_selfhosted")
 
 # name -> (program body, expected exit status).
 CASES = {

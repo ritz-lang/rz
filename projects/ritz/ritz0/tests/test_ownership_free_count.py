@@ -68,8 +68,8 @@ RITZ1_BUILD = RITZ_ROOT / "ritz1" / "build"
 # Build product, not a tracked file — see test_ritz1_ptr_arith_chain.py.
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 
-COMPILERS = ["ritz0", "ritz1", "ritz1_selfhosted"]
-RITZ1S = ("ritz1", "ritz1_selfhosted")
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+RITZ1S = ("ritz1_bootstrap", "ritz1_selfhosted")
 
 PRELUDE = """\
 trait Drop
@@ -273,7 +273,7 @@ fn make_mixed(a: i32) -> (Tracked, i32)
 # Tuple rows ritz1 still misses since it types every tuple (AGAST #3005): a
 # pointer or array element (#3024).  #3031's discarded tuple temporary has no
 # effect (LARB R64, AGAST #3491), so its rows bind the tuple instead.
-TUPLE_PTR_ELEM = {"ritz1": 3024, "ritz1_selfhosted": 3024}
+TUPLE_PTR_ELEM = {"ritz1_bootstrap": 3024, "ritz1_selfhosted": 3024}
 
 # name -> (program body, expected exit status, {compiler: gap ticket}).
 # Where a helper returns `DROPS * 10`, the tens digit is the count at that

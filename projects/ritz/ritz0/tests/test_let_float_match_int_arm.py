@@ -751,10 +751,10 @@ def test_ritz0_refuses_u64_payload_arm_as_u64(run_ritz0, tmp_path):
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz1", "ritz1_selfhosted"])
+@pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1_selfhosted"])
 @pytest.mark.parametrize("ty", ["u64", "i64"])
 def test_ritz1_refuses_64bit_payload_arm(ritz1_bin, tmp_path, compiler, ty):
-    binary = ritz1_bin if compiler == "ritz1" else SELFHOSTED_BIN
+    binary = ritz1_bin if compiler == "ritz1_bootstrap" else SELFHOSTED_BIN
     program = LOSSY_U64_PAYLOAD.replace("u64", ty)
     rc, diag = _ritz1_run(binary, tmp_path, program)
     assert rc is None, f"{compiler} accepted a lossy {ty} payload arm"
@@ -772,7 +772,7 @@ def test_ritz1_refuses_64bit_payload_arm(ritz1_bin, tmp_path, compiler, ty):
 # compilers; a u64 `n` is refused as `u64` in both forms.
 
 SELFHOSTED_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_selfhosted"
-COMPILERS = ["ritz0", "ritz1", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
 
 INT_MATCH_BINDING_IN_ARM_LET = """\
 fn g(k: TY) -> f64
@@ -819,7 +819,7 @@ def _run_with(compiler, ritz1_bin, ritz0_oracle, tmp_path, program):
     if compiler == "ritz0":
         res = ritz0_oracle(program)
         return (res.rc if res.ir_ok else None), res.diagnostics
-    binary = ritz1_bin if compiler == "ritz1" else SELFHOSTED_BIN
+    binary = ritz1_bin if compiler == "ritz1_bootstrap" else SELFHOSTED_BIN
     return _ritz1_run(binary, tmp_path, program)
 
 
@@ -856,11 +856,11 @@ def test_ritz0_refuses_int_match_u64_binding_as_u64(run_ritz0, tmp_path, form):
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz1", "ritz1_selfhosted"])
+@pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1_selfhosted"])
 @pytest.mark.parametrize("form", sorted(INT_MATCH_FORMS))
 def test_ritz1_refuses_int_match_u64_binding_as_u64(
         ritz1_bin, tmp_path, compiler, form):
-    binary = ritz1_bin if compiler == "ritz1" else SELFHOSTED_BIN
+    binary = ritz1_bin if compiler == "ritz1_bootstrap" else SELFHOSTED_BIN
     program = (INT_MATCH_FORMS[form].replace("TY", "u64")
                .replace("VAL", "4000000000"))
     rc, diag = _ritz1_run(binary, tmp_path, program)
@@ -908,11 +908,11 @@ fn main() -> i32
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz1", "ritz1_selfhosted"])
+@pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1_selfhosted"])
 @pytest.mark.parametrize("form", sorted(ARM_BINDING_SCOPE))
 def test_ritz1_arm_binding_type_ends_with_the_arm(
         ritz1_bin, tmp_path, compiler, form):
-    binary = ritz1_bin if compiler == "ritz1" else SELFHOSTED_BIN
+    binary = ritz1_bin if compiler == "ritz1_bootstrap" else SELFHOSTED_BIN
     program, at = ARM_BINDING_SCOPE[form]
     rc, diag = _ritz1_run(binary, tmp_path, program)
     assert rc is None, f"{compiler} accepted the later u64 binding"

@@ -148,4 +148,4 @@ def test_ritz0_is_the_oracle(tmp_path, name):
 @pytest.mark.parametrize("name", sorted(CASES))
 def test_ritz1_method_none_tail(ritz1_bin, tmp_path, name):
     """AGAST #2351. Before the fix: `inttoptr i64 %<Option aggregate>` -> clang error."""
-    assert _run("ritz1", tmp_path, name, CASES[name]) == 3
+    assert _run("ritz1_bootstrap", tmp_path, name, CASES[name]) == 3

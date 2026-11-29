@@ -98,4 +98,4 @@ def test_ritz0_oracle(tmp_path, name):
 def test_ritz1_struct_lit_u64_field(ritz1_bin, tmp_path, name):
     """ritz1 refused a u64 struct-literal field (#2064)."""
     program, want = CASES[name]
-    assert _run("ritz1", tmp_path, name, program) == want
+    assert _run("ritz1_bootstrap", tmp_path, name, program) == want

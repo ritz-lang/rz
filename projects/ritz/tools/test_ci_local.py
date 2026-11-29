@@ -762,12 +762,12 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
     console (#5115; projects/indium/tools/test_prism_boot.sh, held to it by
     test_ci_indium_prism.py), and Buddhafinger on harland's serial console
     (#4833, a step of its own since #4920; tools/test_harland_console.sh
-    exits 3 only for a missing tool), and ritz1 and ritz-lsp on Harland
+    exits 3 only for a missing tool), and ritz1_bootstrap and ritz-lsp on Harland
     (#4959; tools/test_ritz1_boot.sh likewise, SKIP without KVM), and the
     whole toolchain on Harland building and running a program (#5094;
     tools/test_toolchain_boot.sh likewise). So does
     building the ritz1 the boots stage Buddhafinger with (#4834, #5039:
-    `make -C projects/ritz ritz1`, which never exits 3), and ritz1's Harland
+    `make -C projects/ritz ritz1_bootstrap`, which never exits 3), and ritz1's Harland
     ELF (#4959: `./rz build ritz/ritz1`). A new step here must make the same
     promise."""
     steps = [s for s in ci_local.load_steps() if s.job == "build-all" and not s.is_setup]
@@ -782,8 +782,8 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
         "bash projects/valet/test/test_static_conn.sh",
         "bash projects/valet/test/test_cli.sh",
         "python3 projects/ritz/tools/smoke_stack",
-        "make -C projects/ritz ritz1",
-        # ritz1's Harland ELF, the initramfs's /bin/ritz1 (#4959).
+        "make -C projects/ritz ritz1_bootstrap",
+        # ritz1's Harland ELF, the initramfs's /bin/ritz1_bootstrap (#4959).
         "./rz build ritz/ritz1",
         # The OS image, built once per compiler (#5062); every boot below
         # consumes it read-only (SKIP_BUILD=1).
@@ -828,7 +828,7 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
         "bash projects/harland/tools/test_usb_boot.sh keyboard-hub",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs/buddhafinger" SKIP_BUILD=1 '
         "bash projects/buddhafinger/tools/test_harland_console.sh",
-        'KEEP_WORK="$PWD/projects/harland/build/boot-logs/ritz1" REQUIRE_KVM=1 SKIP_BUILD=1 '
+        'KEEP_WORK="$PWD/projects/harland/build/boot-logs/ritz1_bootstrap" REQUIRE_KVM=1 SKIP_BUILD=1 '
         "bash projects/harland/tools/test_ritz1_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs/toolchain" REQUIRE_KVM=1 SKIP_BUILD=1 '
         "bash projects/harland/tools/test_toolchain_boot.sh",
@@ -863,7 +863,7 @@ jobs:
         run: echo early >> {log}
   bootstrap:
     steps:
-      - name: Build ritz1 + ritz1_selfhosted
+      - name: Build ritz1_bootstrap + ritz1_selfhosted
         run: echo build >> {log}
       - name: ritz0 unit tests
         if: github.ref_type == 'tag'
@@ -1341,9 +1341,9 @@ jobs:
     steps:
       - name: Regression harness self-tests
         run: echo harness >> {log}
-      - name: Build ritz1 + ritz1_selfhosted
+      - name: Build ritz1_bootstrap + ritz1_selfhosted
         run: echo build >> {log}
-      - name: Differential corpus regression (ritz0 vs ritz1 vs self-hosted)
+      - name: Differential corpus regression (ritz0 vs ritz1_bootstrap vs self-hosted)
         run: echo regression >> {log}
 """
 
@@ -1411,7 +1411,7 @@ def test_a_skipped_by_request_step_is_not_scoped(scoped):
 def test_the_gate_builds_every_package_under_ritz1():
     """AGAST #4272: goal 2 of the self-hosting loop is "ritz1 builds every
     package ritz0 builds".  The gate's bootstrap job sweeps `rz build --all
-    --compiler ritz1` once ritz1 exists -- --all, not a list, so a new package
+    --compiler ritz1_bootstrap` once ritz1 exists -- --all, not a list, so a new package
     is covered the day it lands; a package ritz1 cannot build is a
     known-failures/ `build` entry naming ritz1 and its ticket."""
     steps = [s for s in ci_local.load_steps() if s.job == "bootstrap"]
@@ -1424,7 +1424,7 @@ def test_the_gate_builds_every_package_under_ritz1():
     makefile = (ci_local.REPO_ROOT / "projects/ritz/Makefile").read_text()
     m = re.search(r"^build-all-ritz1:.*\n((?:\t.*\n)+)", makefile, re.M)
     assert m, "projects/ritz/Makefile has no build-all-ritz1 target"
-    for compiler in ("ritz1", "ritz1_selfhosted"):  # + AGAST #4317
+    for compiler in ("ritz1_bootstrap", "ritz1_selfhosted"):  # + AGAST #4317
         # --all and nothing after it but the gate's -j (AGAST #4971).
         assert re.search(rf"\./rz build --all --compiler {compiler}( \$\(GATE_J\))?$",
                          m.group(1), re.M), (compiler, m.group(1))
@@ -1453,14 +1453,14 @@ def test_the_ritz1_sweep_is_never_scoped_out(tmp_path, monkeypatch):
 def test_the_gate_tests_every_package_under_ritz1():
     """AGAST #4591: M1.1's criterion is that every package's tests pass under
     ritz1 as under ritz0.  The bootstrap job sweeps `rz test --all --compiler
-    ritz1` once ritz1 is built (after the ritz1 build sweep, so a package
+    ritz1_bootstrap` once ritz1 is built (after the ritz1 build sweep, so a package
     ritz1 cannot build is reported there first), from the workspace root,
     and no per-step read set may scope it out.  A ritz1-only test failure is
     a known-failures/ `parity` entry naming ritz1 and its ticket."""
     steps = [s for s in ci_local.load_steps() if s.job == "bootstrap"]
     names = [s.name for s in steps]
     sweep = [i for i, s in enumerate(steps)
-             if re.search(r"(^|\s)\./rz test --all --compiler ritz1(\s|$)", s.run)]
+             if re.search(r"(^|\s)\./rz test --all --compiler ritz1_bootstrap(\s|$)", s.run)]
     assert len(sweep) == 1, names
     step = steps[sweep[0]]
     assert step.workdir == ".", step
@@ -1481,11 +1481,11 @@ jobs:
     steps:
       - name: Boot harland under OVMF (native + GRUB-EFI, init Tier-1 suite)
         run: echo boot1 >> {log}
-      - name: Build every package with ritz1 + ritz1_selfhosted
+      - name: Build every package with ritz1_bootstrap + ritz1_selfhosted
         run: echo build >> {log}
   bootstrap:
     steps:
-      - name: Boot harland built by ritz1 (native + GRUB-EFI, init Tier-1 suite)
+      - name: Boot harland built by ritz1_bootstrap (native + GRUB-EFI, init Tier-1 suite)
         run: echo boot2 >> {log}
       - name: Bootstrap chain + regression matrix
         run: echo chain >> {log}
@@ -1526,7 +1526,7 @@ def test_a_boot_group_skip_drops_every_boot_step(boots, capsys):
     assert "SKIPPED the harland boots: no change under X" in out
     summary = out[out.index("step timings:"):]
     assert "[build-all] Boot harland under OVMF" in summary
-    assert "[bootstrap] Boot harland built by ritz1" in summary
+    assert "[bootstrap] Boot harland built by ritz1_bootstrap" in summary
 
 
 @pytest.mark.integration

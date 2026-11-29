@@ -81,4 +81,4 @@ pub fn main() -> i32
 def test_ritz1_matches_ritz0(ritz1_bin, tmp_path, name):
     program = PROGRAMS[name]
     expected = _run_pkg("ritz0", tmp_path, name, program)
-    assert _run_pkg("ritz1", tmp_path, name, program) == expected
+    assert _run_pkg("ritz1_bootstrap", tmp_path, name, program) == expected

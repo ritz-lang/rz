@@ -762,7 +762,7 @@ pub fn main() -> i32
 }
 
 
-RITZ0_RITZ1 = ("ritz0", "ritz1")
+RITZ0_RITZ1 = ("ritz0", "ritz1_bootstrap")
 
 
 def _method_ptr_deref(program: str) -> str:
@@ -781,9 +781,9 @@ RUN_TABLES = [
     # An un-annotated copy of a struct fits a reference to it, and runs (#2524):
     # the row that only compiled it couldn't fail without this one.
     ("untyped_copy", {"untyped_copy": UNTYPED_COPY}, 3, COMPILERS),
-    ("method_deref", METHOD_DEREF, 3, ("ritz1",)),
+    ("method_deref", METHOD_DEREF, 3, ("ritz1_bootstrap",)),
     ("pointer_method_deref", {k: _method_ptr_deref(v) for k, v in METHOD_DEREF.items()}, 3, RITZ0_RITZ1),
-    ("pointer_value_return", POINTER_VALUE_RETURN, 3, ("ritz1",)),
+    ("pointer_value_return", POINTER_VALUE_RETURN, 3, ("ritz1_bootstrap",)),
 ]
 
 # (group, {row: program with `^` where the error goes, or none for anywhere}, message, compilers).

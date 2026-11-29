@@ -177,7 +177,7 @@ def _chain_id(size, kind, chain, pos):
     return f"struct_if_chain[{size}-{kind}-{chain}-{pos}{broken}]"
 
 
-COMPILERS = ("ritz0", "ritz1")
+COMPILERS = ("ritz0", "ritz1_bootstrap")
 
 
 # The ticket's program: mixed arms (param, self, static call) in a 3-arm

@@ -39,7 +39,7 @@ from deref_rules import no_field
 
 compile_with = for_header.compile_with
 
-RITZ1S = ("ritz1", "ritz1_selfhosted")
+RITZ1S = ("ritz1_bootstrap", "ritz1_selfhosted")
 
 # A String slice calls string_slice, which neither compiler emits into main.ll:
 # it's linked from ritzlib/string, as a program would, with what string needs.

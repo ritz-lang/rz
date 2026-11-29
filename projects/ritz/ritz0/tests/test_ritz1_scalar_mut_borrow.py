@@ -36,7 +36,7 @@ import fast_link
 from ritz0_inproc import run_ritz0
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
-RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
+RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
 # Build product, not a tracked file — see test_ritz1_ptr_arith_chain.py.
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 
@@ -331,7 +331,7 @@ def _run(compiler: str, tmp_path: Path, name: str, program: str) -> int:
     )
     exe = tmp_path / f"{name}_{compiler}"
     link_cmd = ["clang", str(ll), "-o", str(exe), "-nostdlib"]
-    if compiler == "ritz1":
+    if compiler == "ritz1_bootstrap":
         link_cmd.insert(2, str(RITZ_START))
     link = fast_link.clang(link_cmd, cwd=tmp_path, capture_output=True, text=True)
     assert link.returncode == 0, (
@@ -351,34 +351,34 @@ def test_ritz0_is_the_oracle(tmp_path, name):
 @pytest.mark.parametrize("name", sorted(DEREF_READ))
 def test_ritz1_deref_read_through_at_amp_scalar(ritz1_bin, tmp_path, name):
     """`*x` with `x: @&T` scalar: no inttoptr on the ptr, pointee-width load."""
-    assert _run("ritz1", tmp_path, name, DEREF_READ[name]) == 42
+    assert _run("ritz1_bootstrap", tmp_path, name, DEREF_READ[name]) == 42
 
 
 @pytest.mark.integration
 @pytest.mark.parametrize("name", sorted(BORROW))
 def test_ritz1_scalar_borrow_auto_derefs(ritz1_bin, tmp_path, name):
     """`x:& T` scalar: reads, writes and `@&x` go through the caller's pointer."""
-    assert _run("ritz1", tmp_path, name, BORROW[name]) == 42
+    assert _run("ritz1_bootstrap", tmp_path, name, BORROW[name]) == 42
 
 
 @pytest.mark.integration
 @pytest.mark.parametrize("name", sorted(PTR_PARAM))
 def test_ritz1_mut_ref_arg_into_ptr_param(ritz1_bin, tmp_path, name):
     """A `ptr`-valued `@&` argument is ptrtoint'd for a `*T` (i64) param."""
-    assert _run("ritz1", tmp_path, name, PTR_PARAM[name]) == 42
+    assert _run("ritz1_bootstrap", tmp_path, name, PTR_PARAM[name]) == 42
 
 
 @pytest.mark.integration
 @pytest.mark.parametrize("name", sorted(WORKING))
 def test_ritz1_already_working_forms(ritz1_bin, tmp_path, name):
     """Borrow and pointer forms that worked before #1644 must still work."""
-    assert _run("ritz1", tmp_path, name, WORKING[name]) == 42
+    assert _run("ritz1_bootstrap", tmp_path, name, WORKING[name]) == 42
 
 
 @pytest.mark.integration
 def test_ritz1_ptr_param_from_addr_is_not_cast(ritz1_bin, tmp_path):
     """`@x` is already i64: the `*T` coercion must not ptrtoint it again."""
-    comp, ll = _compile("ritz1", tmp_path, "addr_ir", WORKING["addr_into_ptr_param"])
+    comp, ll = _compile("ritz1_bootstrap", tmp_path, "addr_ir", WORKING["addr_into_ptr_param"])
     assert comp.returncode == 0, comp.stdout[-2000:]
     main_ir = ll.read_text().split("define i32 @main", 1)[1]
     assert "ptrtoint ptr" in main_ir  # the `@x` itself

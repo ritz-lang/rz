@@ -106,25 +106,25 @@ results_in()  { [[ $(find "$BUILD_DIR/results/$1" -name '*.verdict' | wc -l) -eq
 LINE3="Stage 3: 2 passed, 2 failed, 1 skipped"
 LINE4="Stage 4: 2 passed, 2 failed, 1 skipped"
 
-echo "run_compare_stage 3 ritz1 ritz1"
-run run_compare_stage 3 ritz1 "ritz1"
+echo "run_compare_stage 3 ritz1_bootstrap ritz1_bootstrap"
+run run_compare_stage 3 ritz1_bootstrap "ritz1_bootstrap"
 check "each example reaches the worker once"        seen_count 5
-check "worker sees compiler, prefix, label, spaces" seen_all_as ritz1 stage3 ritz1
+check "worker sees compiler, prefix, label, spaces" seen_all_as ritz1_bootstrap stage3 ritz1_bootstrap
 check "verdicts land in results/stage3"             results_in stage3
 check "summary line printed"                        printed "$LINE3"
 check "STAGE_RESULTS entry"                         result_is "$LINE3"
 check "TOTAL_* counters (a verdict-less worker fails)" totals_are "2 2 1"
-check "ritz1 accept set marked as run"              ran_marked ritz1
+check "ritz1_bootstrap accept set marked as run"    ran_marked ritz1_bootstrap
 check "returns 0"                                   rc_is 0
 
 echo "run_stage3"
 run run_stage3
 check "no ritz1: skipped, worker never called"  seen_count 0
 check "no ritz1: SKIPPED entry"                 result_is "Stage 3: SKIPPED - ritz1 not available"
-printf '#!/bin/sh\n' > "$ROOT_DIR/ritz1/build/ritz1"
-chmod +x "$ROOT_DIR/ritz1/build/ritz1"
+printf '#!/bin/sh\n' > "$ROOT_DIR/ritz1/build/ritz1_bootstrap"
+chmod +x "$ROOT_DIR/ritz1/build/ritz1_bootstrap"
 run run_stage3
-check "ritz1: worker sees ritz1/stage3"         seen_all_as ritz1 stage3 ritz1
+check "ritz1: worker sees ritz1_bootstrap/stage3" seen_all_as ritz1_bootstrap stage3 ritz1_bootstrap
 check "ritz1: STAGE_RESULTS entry"              result_is "$LINE3"
 
 echo "run_stage4"

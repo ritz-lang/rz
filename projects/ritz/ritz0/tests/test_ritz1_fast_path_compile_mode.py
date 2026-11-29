@@ -42,7 +42,7 @@ import pytest
 pytestmark = pytest.mark.integration
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
-RITZ1 = RITZ_ROOT / "ritz1" / "build" / "ritz1"
+RITZ1 = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
 
 
 @pytest.fixture(scope="module", autouse=True)

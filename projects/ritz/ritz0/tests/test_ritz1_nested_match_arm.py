@@ -37,7 +37,7 @@ import fast_link
 from ritz0_inproc import run_ritz0
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
-RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
+RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
 # Build product, not a tracked file (see test_ritz1_ptr_arith_chain.py).
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 
@@ -219,7 +219,7 @@ def _run(compiler: str, tmp_path: Path, name: str):
     )
     exe = work / "main"
     link_cmd = ["clang", str(ll), "-o", str(exe), "-nostdlib"]
-    if compiler == "ritz1":
+    if compiler == "ritz1_bootstrap":
         link_cmd.insert(2, str(RITZ_START))
     link = fast_link.clang(link_cmd, cwd=work, capture_output=True, text=True)
     assert link.returncode == 0, (
@@ -245,13 +245,13 @@ def test_ritz0_is_the_oracle(tmp_path, name):
 @pytest.mark.parametrize("name", sorted(PROGRAMS))
 def test_ritz1_nested_match_arm(ritz1_bin, tmp_path, name):
     """AGAST #1479. Before the fix these died with `cannot parse item`."""
-    _check(_run("ritz1", tmp_path, name), name)
+    _check(_run("ritz1_bootstrap", tmp_path, name), name)
 
 
 @pytest.mark.integration
 @pytest.mark.parametrize("name", sorted(MALFORMED))
 def test_ritz1_rejects_malformed_nested_match(ritz1_bin, tmp_path, name):
-    comp, ll, _ = _compile("ritz1", tmp_path, name, MALFORMED[name])
+    comp, ll, _ = _compile("ritz1_bootstrap", tmp_path, name, MALFORMED[name])
     assert comp.returncode != 0, (
         f"ritz1 accepted malformed nested match {name!r}:\n{comp.stdout[-1000:]}"
     )

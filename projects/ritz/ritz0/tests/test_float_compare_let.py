@@ -28,7 +28,7 @@ import pytest
 from test_ref_into_value import COMPILERS, _ids, _run
 from test_ritz1_builtin_struct_shadow import RITZ1_BIN
 
-# The ticket's three repros, each alone enough to make ritz1 emit invalid IR.
+# The ticket's three repros, each alone enough to make ritz1_bootstrap emit invalid IR.
 REPROS = {
     "mixed_cast_to_f32": """\
 pub fn main() -> i32

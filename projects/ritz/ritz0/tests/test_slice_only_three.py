@@ -21,7 +21,7 @@ import pytest
 from test_index_through_reference import HEADER
 from test_slice_value_local import BOXES, compile_with  # noqa: F401  (fixture)
 
-COMPILERS = ["ritz0", "ritz1", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
 ONLY_THREE = "(only String, Vec and Span can)"
 
 # Each: the program, and what the refusal names.  The slice is `{base}[1..3]`

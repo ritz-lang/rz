@@ -45,7 +45,7 @@ def test_ritz0_oracle_long_program(tmp_path):
 @pytest.mark.integration
 def test_ritz1_long_program_fits_parser_arena(ritz1_bin, tmp_path):
     """A source whose AST is bigger than 4 MB parses intact (no overflow)."""
-    assert _run("ritz1", tmp_path, "long", LONG_PROGRAM) == 42
+    assert _run("ritz1_bootstrap", tmp_path, "long", LONG_PROGRAM) == 42
 
 
 @pytest.mark.integration
@@ -76,7 +76,7 @@ def test_ritz1_self_compiles_emitter_stmt(ritz1_bin, tmp_path):
 # Each program below exhausts the old arena on its own rule, and fits now
 # that every argument and index is parsed once.
 
-RITZ1S = ["ritz1", "ritz1_selfhosted"]
+RITZ1S = ["ritz1_bootstrap", "ritz1_selfhosted"]
 REPRO_HEADER = (
     "fn k(a: StrView, b: StrView, c: i32) -> i32\n    c\n\n"
     "fn p(a: i32, b: i32) -> i32\n    a + b\n\n"

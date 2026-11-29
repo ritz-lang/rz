@@ -31,7 +31,7 @@ import fast_link
 from ritz0_inproc import run_ritz0
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
-RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
+RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
 # Build product, not a tracked file — see test_ritz1_ptr_arith_chain.py.
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 
@@ -151,7 +151,7 @@ def _run_ritz1(tmp_path: Path, name: str, program: str, target_arch,
         f"ritz1 failed on {name} (--target-arch {target_arch}):\n"
         f"{comp.stdout[-2000:]}\n{comp.stderr[-2000:]}"
     )
-    return _link_run("ritz1", tmp_path, ll, tmp_path / f"{name}.r1")
+    return _link_run("ritz1_bootstrap", tmp_path, ll, tmp_path / f"{name}.r1")
 
 
 @pytest.mark.integration
@@ -171,7 +171,7 @@ def test_ritz1_selects_variant_for_target_arch(ritz1_bin, tmp_path, name,
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap"])
 @pytest.mark.parametrize("target_os,target_arch,expected", [
     ("linux", "x86_64", X86),
     ("harland", "aarch64", ARM),

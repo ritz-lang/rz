@@ -70,7 +70,7 @@ agast = 1365
 
 [[entry]]
 gate = "regression"
-compiler = "ritz1"
+compiler = "ritz1_bootstrap"
 unit = "tier5_async_47_lisp"
 reason = "synthetic ritz1 entry"
 agast = 1365
@@ -112,10 +112,10 @@ check "unlisted + compile failed -> fail" fail "${r%%|*}"
 r=$(judge_fail ritz0 tier5_async_47_lisp)
 check "a ritz1 entry does not excuse ritz0" fail "${r%%|*}"
 
-r=$(judge_fail ritz1 tier5_async_47_lisp)
-check "listed ritz1 + compile failed -> skip" skip "${r%%|*}"
+r=$(judge_fail ritz1_bootstrap tier5_async_47_lisp)
+check "listed ritz1_bootstrap + compile failed -> skip" skip "${r%%|*}"
 r=$(judge_fail ritz1_selfhosted tier5_async_47_lisp)
-check "ritz1_selfhosted SHARES ritz1's entry" skip "${r%%|*}"
+check "ritz1_selfhosted SHARES ritz1_bootstrap's entry" skip "${r%%|*}"
 
 r=$(judge_fail ritz0 tier1_basics)
 check "a strict PREFIX of an entry does not match" fail "${r%%|*}"
@@ -168,7 +168,7 @@ check "every stage's code path checks for an xpass and stops on one" 2 \
 check "every stage's code path judges compile failures the same way" 2 \
     "$(grep -cE '^\s*judge_compile_failure ' "$rs")"
 check "Stages 3 and 4 both go through the shared differential worker" 2 \
-    "$(grep -cE '^\s*run_compare_stage [34] ritz1(_selfhosted)? ' "$rs")"
+    "$(grep -cE '^\s*run_compare_stage [34] (ritz1_bootstrap|ritz1_selfhosted) ' "$rs")"
 check "no stage still only warns about a listed example that compiles" 0 \
     "$(grep -cE 'warn .*(but COMPILES|allowlist but)' "$rs")"
 check "the old private-list helpers are gone" 0 \

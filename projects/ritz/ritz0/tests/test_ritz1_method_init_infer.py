@@ -236,7 +236,7 @@ def test_ritz0_is_the_oracle(tmp_path, name):
 @pytest.mark.parametrize("name", sorted(PROGRAMS))
 def test_ritz1_infers_method_call_local(ritz1_bin, tmp_path, name):
     """`var s = recv.method(..)` takes the method's return type."""
-    _check("ritz1", tmp_path, name)
+    _check("ritz1_bootstrap", tmp_path, name)
 
 
 @pytest.mark.integration

@@ -21,7 +21,7 @@ files, run as part of main.yml's "ritz0 unit tests" step:
 
 A test id (`tests/test_x.py::name[param]`) fails when any of its programs
 does.  Failures are excused only by known-failures/<agast>.toml entries with
-`gate = "refusal"`, `compiler = "ritz1"`, `unit = <test id>`, under the one
+`gate = "refusal"`, `compiler = "ritz1_bootstrap"`, `unit = <test id>`, under the one
 rule in tools/known_failures.py: an excused test that now passes fails the
 step (strict xpass), so the list only shrinks; a test that did not run this
 time (the likely-first split, a filtered run) is neither.
@@ -64,8 +64,8 @@ sys.path.insert(0, str(TOOLS))
 import known_failures  # noqa: E402
 
 GATE = "refusal"
-COMPILER = "ritz1"
-RITZ1 = RITZ_ROOT / "ritz1" / "build" / "ritz1"
+COMPILER = "ritz1_bootstrap"
+RITZ1 = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
 MARKER = "capture-on"
 # First located diagnostic: `<anything>.ritz:LINE:COL`.
 LOCATED = re.compile(r"([^\s:'\"`]+\.ritz):(\d+):(\d+)")
@@ -327,7 +327,7 @@ def main(argv: list[str] | None = None) -> int:
         print("refusal parity: FAILED.  A ritz0-only test feeds ritz0 a program "
               "it refuses and ritz1 does not refuse it the same way: fix ritz1, "
               "or cite the open ticket in known-failures/<agast>.toml "
-              "(gate = \"refusal\", compiler = \"ritz1\", unit = the test id).")
+              "(gate = \"refusal\", compiler = \"ritz1_bootstrap\", unit = the test id).")
         return 1
     return 0
 

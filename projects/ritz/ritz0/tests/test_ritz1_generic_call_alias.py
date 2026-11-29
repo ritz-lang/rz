@@ -254,4 +254,4 @@ def test_ritz1_alias_call_suffix_is_target(ritz1_bin, tmp_path, form):
 def test_ritz1_generic_call_alias_arg(ritz1_bin, tmp_path, name):
     """AGAST #2037. Before the fix: `wrong type: Vec$Id* != Vec$u32*`."""
     program, expected = PROGRAMS[name]
-    assert _run_pkg("ritz1", tmp_path, name, program) == expected
+    assert _run_pkg("ritz1_bootstrap", tmp_path, name, program) == expected

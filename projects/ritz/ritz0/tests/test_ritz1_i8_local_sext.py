@@ -149,7 +149,7 @@ pub fn main() -> i32
     return 42
 """
 
-COMPILERS = ["ritz0", "ritz1"]
+COMPILERS = ["ritz0", "ritz1_bootstrap"]
 
 
 @pytest.mark.integration

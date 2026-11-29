@@ -30,7 +30,7 @@ from test_table_rows import Run
 
 pytestmark = pytest.mark.integration
 
-COMPILERS = ["ritz0", "ritz1", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
 
 POINT = """\
 struct Point

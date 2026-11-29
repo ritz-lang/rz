@@ -281,7 +281,7 @@ def _run(compiler: str, ritz1_bin, tmp_path: Path, name: str, program: str) -> i
     )
     exe = work / "main"
     link_cmd = ["clang", str(ll), "-o", str(exe), "-nostdlib"]
-    if compiler == "ritz1":
+    if compiler == "ritz1_bootstrap":
         link_cmd.insert(2, str(RITZ_START))
     link = fast_link.clang(link_cmd, cwd=work, capture_output=True, text=True)
     assert link.returncode == 0, (
@@ -301,7 +301,7 @@ def test_ritz0_is_the_oracle(tmp_path, name):
 @pytest.mark.parametrize("name", sorted(ORACLE))
 def test_ritz1_addr_of_deref_matches_ritz0(ritz1_bin, tmp_path, name):
     """AGAST #1599. Before the fix these died with `cannot parse item`."""
-    assert _run("ritz1", ritz1_bin, tmp_path, name, ORACLE[name]) == 3
+    assert _run("ritz1_bootstrap", ritz1_bin, tmp_path, name, ORACLE[name]) == 3
 
 
 # ritz1 cases still wrong; strict so the fix has to remove them.
@@ -316,7 +316,7 @@ RITZ1_XFAIL: dict[str, str] = {}
 ])
 def test_ritz1_addr_of_deref(ritz1_bin, tmp_path, name):
     """AGAST #1599: `@*e` / `@&*e` is the pointer `e` itself."""
-    assert _run("ritz1", ritz1_bin, tmp_path, name, SPEC[name]) == 3
+    assert _run("ritz1_bootstrap", ritz1_bin, tmp_path, name, SPEC[name]) == 3
 
 
 @pytest.mark.integration
@@ -350,7 +350,7 @@ def test_ritz1_refuses_an_address_of_deref_into_a_value(ritz1_bin, tmp_path):
 @pytest.mark.integration
 @pytest.mark.parametrize("name", sorted(MALFORMED))
 def test_ritz1_rejects_malformed_addr_of_deref(ritz1_bin, tmp_path, name):
-    comp, ll, _ = _compile("ritz1", ritz1_bin, tmp_path, name, MALFORMED[name])
+    comp, ll, _ = _compile("ritz1_bootstrap", ritz1_bin, tmp_path, name, MALFORMED[name])
     assert comp.returncode != 0, (
         f"ritz1 accepted malformed {name!r}:\n{comp.stdout[-1000:]}"
     )

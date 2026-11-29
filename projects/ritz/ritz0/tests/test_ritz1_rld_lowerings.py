@@ -33,7 +33,7 @@ from ritz0_inproc import run_ritz0
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 RITZ1_BUILD = RITZ_ROOT / "ritz1" / "build"
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
-COMPILERS = ["ritz0", "ritz1", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
 
 _PRELUDE = ("import ritzlib.gvec { Vec, vec_new }\nimport ritzlib.span { Span, span_from_vec }\n"
             "enum Kind\n    Keep\n    Near\n    Far\n")
@@ -132,7 +132,7 @@ def test_rld_exposed_lowerings(request, tmp_path):
                 failures.append(f"{compiler}, {name}: {why}")
     refused = tmp_path / "refused"
     refused.mkdir()
-    proc, _ = _compile("ritz1", refused, REFUSED)
+    proc, _ = _compile("ritz1_bootstrap", refused, REFUSED)
     if proc.returncode == 0 or REFUSAL not in proc.stdout + proc.stderr:
         failures.append("ritz1, refused: a call of a bound non-fn local compiled")
     assert not failures, "\n".join(failures)

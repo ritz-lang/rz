@@ -162,7 +162,7 @@ def test_ritz0_oracle(tmp_path, name):
 @pytest.mark.parametrize("name", sorted(CASES))
 def test_ritz1_float_method(ritz1_bin, tmp_path, name):
     program, want = CASES[name]
-    assert _run("ritz1", tmp_path, name, program) == want
+    assert _run("ritz1_bootstrap", tmp_path, name, program) == want
 
 
 # IR shape: floor/ceil/round are inline (no libm call: ritz links no libc,
@@ -206,7 +206,7 @@ def test_ritz1_float_method_ir_shape(ritz1_bin, tmp_path):
         assert f"@{libcall}" not in ir
         assert f"@llvm.{libcall}" not in ir
     assert "fptosi double" in ir and "sitofp i64" in ir
-    assert _run("ritz1", tmp_path, "ir_shape_run", IR_SHAPE) == 3 + 2 + 8
+    assert _run("ritz1_bootstrap", tmp_path, "ir_shape_run", IR_SHAPE) == 3 + 2 + 8
 
 
 # AGAST #2225: a module declares llvm.fabs at exactly the widths it calls.
@@ -259,4 +259,4 @@ def test_ritz1_fabs_declared_only_at_used_width(
     ir = ll.read_text()
     assert ir.count(wanted) == 1
     assert ir.count(unwanted) == 0
-    assert _run("ritz1", tmp_path, f"fabs_{ty}_run", program) == 5
+    assert _run("ritz1_bootstrap", tmp_path, f"fabs_{ty}_run", program) == 5

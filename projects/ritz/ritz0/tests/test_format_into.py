@@ -69,7 +69,7 @@ def _stdout(compiler: str, tmp_path: Path, name: str, program: str) -> bytes:
 
 def _assert_parity(tmp_path: Path, name: str, program: str, expected: bytes) -> None:
     out0 = _stdout("ritz0", tmp_path, name, program)
-    out1 = _stdout("ritz1", tmp_path, name, program)
+    out1 = _stdout("ritz1_bootstrap", tmp_path, name, program)
     # The literal pin first: it names the right answer, not just agreement.
     assert out0 == expected, f"ritz0 printed {out0!r}"
     assert out1 == expected, f"ritz1 printed {out1!r}, ritz0 printed {out0!r}"
@@ -271,7 +271,7 @@ def test_evaluated_once_and_appends(tmp_path: Path):
 
 
 def _assert_rejected(tmp_path: Path, name: str, program: str, needle: str) -> None:
-    for compiler in ("ritz0", "ritz1"):
+    for compiler in ("ritz0", "ritz1_bootstrap"):
         proc, _ = _build(compiler, tmp_path, name, program)
         out = proc.stdout + proc.stderr
         assert proc.returncode != 0, f"{compiler} accepted {name}:\n{out[-2000:]}"

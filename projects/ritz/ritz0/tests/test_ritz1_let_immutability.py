@@ -27,7 +27,7 @@ _spec = importlib.util.spec_from_file_location(
 RULE = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(RULE)
 
-COMPILERS = ["ritz1", "ritz1_selfhosted"]
+COMPILERS = ["ritz1_bootstrap", "ritz1_selfhosted"]
 
 # ritz1-only cases on top of ritz0's tables: the statement shapes ritz1's
 # grammar gives their own AST kinds (`a[i] =`, `p.f[i] =`, compound forms).
@@ -58,7 +58,7 @@ def compilers(ritz1_bin):
     ritz1_selfhosted before pytest. Never skip (#1327).
     """
     assert SELFHOSTED_BIN.exists(), f"{SELFHOSTED_BIN} missing; run `make -C ritz1 bootstrap`"
-    return {"ritz1": ritz1_bin, "ritz1_selfhosted": SELFHOSTED_BIN}
+    return {"ritz1_bootstrap": ritz1_bin, "ritz1_selfhosted": SELFHOSTED_BIN}
 
 
 def _compile(binary, tmp_path, body):
@@ -128,7 +128,7 @@ def test_ritz1_accepts_assigning_a_var(compilers, tmp_path, compiler, body):
 @pytest.mark.integration
 def test_ritz1_let_diagnostic_is_located(compilers, tmp_path):
     """file:line:col points at the offending statement (line 2 of main's body)."""
-    r, out = _compile(compilers["ritz1"], tmp_path, "let k: i64 = 4\nk = 5")
+    r, out = _compile(compilers["ritz1_bootstrap"], tmp_path, "let k: i64 = 4\nk = 5")
     line = RULE.PRELUDE.count("\n") + 3
     assert f"prog.ritz:{line}:" in out, out[-2000:]
 

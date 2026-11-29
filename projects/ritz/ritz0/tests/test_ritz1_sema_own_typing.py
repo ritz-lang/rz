@@ -35,7 +35,7 @@ from test_ritz1_sema_type import DUMP, SUMMARY, STRUCT, E_IDENT, E_MEMBER, E_UNA
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 OWN_CHECK = RITZ_ROOT / "ritz1" / "src" / "own_check.ritz"
-COMPILERS = ["ritz1", "ritz1_selfhosted"]
+COMPILERS = ["ritz1_bootstrap", "ritz1_selfhosted"]
 E_STRUCT_LIT, E_TRY = 11, 19
 
 SHAPES = """\

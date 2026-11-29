@@ -354,7 +354,7 @@ def test_ritz0_oracle(tmp_path, name):
 def test_ritz1_struct_lit_rvalue(ritz1_bin, tmp_path, name):
     """ritz1 refused a struct literal outside a var initialiser (#1362)."""
     program, want = CASES[name]
-    assert _run("ritz1", tmp_path, name, program) == want
+    assert _run("ritz1_bootstrap", tmp_path, name, program) == want
 
 
 @pytest.mark.integration
@@ -368,7 +368,7 @@ def test_ritz0_oracle_pkg(tmp_path, name):
 @pytest.mark.parametrize("name", sorted(PKG_CASES))
 def test_ritz1_struct_lit_rvalue_pkg(ritz1_bin, tmp_path, name):
     program, want = PKG_CASES[name]
-    assert _run_pkg("ritz1", tmp_path, name, program) == want
+    assert _run_pkg("ritz1_bootstrap", tmp_path, name, program) == want
 
 
 # tokendefs_new from the since-deleted ritzlib/lang/tokens.ritz (AGAST #3721
@@ -413,4 +413,4 @@ def test_ritz0_oracle_tokendefs_repeat(tmp_path):
 @pytest.mark.integration
 def test_ritz1_compiles_tokendefs_repeat(ritz1_bin, tmp_path):
     """Acceptance: tokendefs_new's `[TokenDef { .. }; N]` lowers under ritz1."""
-    assert _run("ritz1", tmp_path, "tokendefs", TOKENDEFS_REPEAT) == 15
+    assert _run("ritz1_bootstrap", tmp_path, "tokendefs", TOKENDEFS_REPEAT) == 15

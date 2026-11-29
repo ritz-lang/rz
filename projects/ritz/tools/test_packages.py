@@ -424,7 +424,7 @@ def test_rz_pack_names_a_package_by_its_package_name():
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap"])
 def test_packages_py_is_in_every_compiler_fingerprint(tmp_path, compiler):
     """packages.py turns `{ version = … }` into the directory every module
     is compiled against, so an edit to it must miss the CAS, as an edit to
@@ -433,7 +433,7 @@ def test_packages_py_is_in_every_compiler_fingerprint(tmp_path, compiler):
     (tmp_path / "ritz0").mkdir()
     (tmp_path / "ritz0" / "ritz0.py").write_text("# x")
     (tmp_path / "ritz1" / "build").mkdir(parents=True)
-    (tmp_path / "ritz1" / "build" / "ritz1").write_bytes(b"binary")
+    (tmp_path / "ritz1" / "build" / "ritz1_bootstrap").write_bytes(b"binary")
     (tmp_path / "packages.py").write_text("# v1")
     before = compute_compiler_hash(tmp_path, compiler)
     (tmp_path / "packages.py").write_text("# v2")

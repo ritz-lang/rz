@@ -28,12 +28,12 @@ from ritz0_inproc import run_ritz0
 pytestmark = pytest.mark.integration
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
-RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
+RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
 # Build product, not a tracked file — see test_ritz1_ptr_arith_chain.py.
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 
 # The same rows under each compiler.
-COMPILERS = ("ritz0", "ritz1", "ritz1_selfhosted")
+COMPILERS = ("ritz0", "ritz1_bootstrap", "ritz1_selfhosted")
 
 # Shared declarations: a struct with every field kind the rule lowers, a
 # unit-only enum and an enum with a payload (its unit variant has a data

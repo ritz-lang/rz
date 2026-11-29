@@ -98,7 +98,7 @@ def built_tree(tmp_path_factory: pytest.TempPathFactory) -> Path:
     (tmp_path / "fake_cas_obj.py").write_text(FAKE_CAS_OBJ)
     (tmp_path / "fake_ritz0.id").write_text("ritz0-v1\n")
     _make(tmp_path)
-    assert (tmp_path / "ritz1" / "build" / "ritz1").exists()
+    assert (tmp_path / "ritz1" / "build" / "ritz1_bootstrap").exists()
     return tmp_path
 
 
@@ -111,13 +111,13 @@ def tree(built_tree: Path, tmp_path: Path) -> Path:
 
 
 def _make_proc(tree: Path, *extra: str) -> subprocess.CompletedProcess:
-    """Run `make -C ritz1 ritz1` with the fakes, plus `extra` make arguments."""
+    """Run `make -C ritz1 ritz1_bootstrap` with the fakes, plus `extra` make arguments."""
     return subprocess.run(
         [
             "make",
             "-C",
             str(tree / "ritz1"),
-            "ritz1",
+            "ritz1_bootstrap",
             f"RITZ0={sys.executable} {tree / 'fake_ritz0.py'}",
             f"CAS_OBJ={sys.executable} {tree / 'fake_cas_obj.py'}",
             f"RITZ0_ID=cat {tree / 'fake_ritz0.id'}",
@@ -129,7 +129,7 @@ def _make_proc(tree: Path, *extra: str) -> subprocess.CompletedProcess:
 
 
 def _make(tree: Path) -> list[str]:
-    """Run `make -C ritz1 ritz1`; return the sources ritz0 compiled."""
+    """Run `make -C ritz1 ritz1_bootstrap`; return the sources ritz0 compiled."""
     log = tree / "compiled.log"
     log.unlink(missing_ok=True)
     proc = _make_proc(tree)
@@ -229,8 +229,8 @@ def test_clean_removes_dep_files(tree: Path) -> None:
 
 # --- AGAST #5005: ritz1 is relinked only for its own inputs, and atomically --
 #
-# Under xdist a test exec'd ritz1/build/ritz1 while a nested session's
-# `make -C ritz1 ritz1` relinked it: `PermissionError: [Errno 13]`, or the file
+# Under xdist a test exec'd ritz1/build/ritz1_bootstrap while a nested session's
+# `make -C ritz1 ritz1_bootstrap` relinked it: `PermissionError: [Errno 13]`, or the file
 # missing.  ld writes its output in place, so for the length of the link the
 # path is a truncated, not-yet-executable file.  The relink had no reason of
 # ritz1's own either: build.py rewrites runtime/ritz_start.x86_64.o whenever its
@@ -262,7 +262,7 @@ def _link_temps(tree: Path) -> list[Path]:
 
 @pytest.mark.integration
 def test_a_rewritten_shared_runtime_object_does_not_relink_ritz1(tree: Path) -> None:
-    ritz1 = tree / "ritz1" / "build" / "ritz1"
+    ritz1 = tree / "ritz1" / "build" / "ritz1_bootstrap"
     shared = tree / "runtime" / "ritz_start.x86_64.o"
     shared.write_bytes(b"what build.py's rllvm wrote")
     _make_newer(tree, shared)
@@ -274,7 +274,7 @@ def test_a_rewritten_shared_runtime_object_does_not_relink_ritz1(tree: Path) -> 
 @pytest.mark.integration
 def test_an_edited_runtime_shim_relinks_ritz1(tree: Path) -> None:
     """The converse: ritz1 still follows the shim's source."""
-    ritz1 = tree / "ritz1" / "build" / "ritz1"
+    ritz1 = tree / "ritz1" / "build" / "ritz1_bootstrap"
     before = _identity(ritz1)
     shim = tree / "runtime" / "ritz_start.x86_64.ll"
     shim.write_text(shim.read_text() + "; edited\n")
@@ -287,11 +287,11 @@ def test_an_edited_runtime_shim_relinks_ritz1(tree: Path) -> None:
 def test_relink_replaces_ritz1_atomically(tree: Path) -> None:
     """Until the new binary is whole, the path is the old binary, whole.
 
-    The ld below is the real one, then a look at ritz1/build/ritz1 before it
+    The ld below is the real one, then a look at ritz1/build/ritz1_bootstrap before it
     returns: linked in place, the path is already the new file (and was
     missing, then not executable, while ld wrote it).
     """
-    ritz1 = tree / "ritz1" / "build" / "ritz1"
+    ritz1 = tree / "ritz1" / "build" / "ritz1_bootstrap"
     held = tree / "held_ritz1"  # the old binary, as an exec in flight has it
     os.link(ritz1, held)
     old_bytes = held.read_bytes()
@@ -320,7 +320,7 @@ def test_relink_replaces_ritz1_atomically(tree: Path) -> None:
 
 @pytest.mark.integration
 def test_a_failed_link_keeps_the_old_ritz1(tree: Path) -> None:
-    ritz1 = tree / "ritz1" / "build" / "ritz1"
+    ritz1 = tree / "ritz1" / "build" / "ritz1_bootstrap"
     old_bytes = ritz1.read_bytes()
     broken_ld = tree / "broken_ld"
     broken_ld.write_text(textwrap.dedent(

@@ -43,7 +43,7 @@ from test_enum_discriminants import _run
 
 pytestmark = pytest.mark.integration
 
-COMPILERS = ["ritz0", "ritz1", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
 
 # A struct whose `from` method is what `E.from(...)` means once `E` is a
 # local or a param.  Returns 42 when the call reaches it.

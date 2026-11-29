@@ -163,7 +163,7 @@ def test_repro_c_matching_sig_does_not_forgive_binary_built_from_other_content(p
     t = binary(pkg).stat().st_mtime + 60
     os.utime(src, (t, t))
     # Plant it wherever either compiler would look (AGAST #1807 namespaces).
-    for compiler in ("ritz0", "ritz1"):
+    for compiler in ("ritz0", "ritz1_bootstrap"):
         sig = sig_path_for(src, compiler)
         sig.parent.mkdir(parents=True, exist_ok=True)
         sig.write_text(json.dumps({"source_hash": fnv1a64(src.read_bytes())}))
@@ -221,10 +221,10 @@ def test_real_rebuild_prints_hammer_and_check(built42):
 def test_binary_from_other_compiler_is_rebuilt(built42):
     """#1360 grammar: a binary some OTHER compiler produced must not satisfy
     this compiler's build. Simulated by rewriting the manifest's compiler, as
-    `build.py build --compiler ritz1` would have left it."""
+    `build.py build --compiler ritz1_bootstrap` would have left it."""
     manifest = binary(built42).with_name("exitcode.manifest.json")
     data = json.loads(manifest.read_text())
-    data["compiler"] = "ritz1"
+    data["compiler"] = "ritz1_bootstrap"
     manifest.write_text(json.dumps(data))
     before = binary(built42).stat().st_mtime_ns
     out = build(built42)
@@ -341,7 +341,7 @@ def test_unit_compiler_hash_change_is_stale(linked):
 def test_unit_compiler_change_is_stale(linked):
     """#1360 grammar: ritz0's binary must not satisfy a ritz1 build."""
     mod, bin_path, srcs, _ = linked
-    assert not fresh(mod, bin_path, srcs, compiler="ritz1")
+    assert not fresh(mod, bin_path, srcs, compiler="ritz1_bootstrap")
 
 
 def test_unit_unknown_compiler_hash_never_fresh(tmp_path, buildpy):

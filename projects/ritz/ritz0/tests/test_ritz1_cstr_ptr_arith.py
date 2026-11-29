@@ -20,7 +20,7 @@ import fast_link
 from ritz0_inproc import run_ritz0
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
-RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
+RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 
 SRC = """\
@@ -79,7 +79,7 @@ def _run(compiler: str, tmp_path: Path) -> int:
     ll = tmp_path / f"{compiler}.ll"
     exe = tmp_path / compiler
     link_cmd = ["clang", str(ll), "-o", str(exe), "-nostdlib"]
-    if compiler == "ritz1":
+    if compiler == "ritz1_bootstrap":
         assert RITZ_START.exists(), f"runtime start object missing: {RITZ_START}"
         link_cmd.insert(2, str(RITZ_START))
     link = fast_link.clang(link_cmd, cwd=tmp_path, capture_output=True, text=True)
@@ -96,4 +96,4 @@ def test_ritz0_cstring_index_loads_a_byte(tmp_path):
 def test_ritz1_cstring_index_loads_a_byte(ritz1_bin, tmp_path):
     """AGAST #4475. Before the fix the literal side was `load i64` and the
     compare returned 0."""
-    assert _run("ritz1", tmp_path) == 1
+    assert _run("ritz1_bootstrap", tmp_path) == 1

@@ -65,7 +65,7 @@ import batching
 import test_ref_into_value as ref_into_value
 import test_ritz1_for_header as for_header
 
-ALL = ("ritz0", "ritz1", "ritz1_selfhosted")
+ALL = ("ritz0", "ritz1_bootstrap", "ritz1_selfhosted")
 
 SHOWN = 20  # failing rows reported with their detail; the rest are named
 
@@ -454,11 +454,11 @@ def test_a_row_id_is_the_old_parametrised_id():
     rows = cases({"_ids": _ids, "_only_ritz0": _only_ritz0})
     assert [r.id for r in rows] == ["ids[1-a]", "ids[1-b]", "ids[2-a]", "ids[2-b]", "only_ritz0"]
     assert [r.compilers for r in rows][-1] == ("ritz0",)
-    assert [r.id for r in for_compiler(rows, "ritz1")] == ["ids[1-a]", "ids[1-b]", "ids[2-a]", "ids[2-b]"]
+    assert [r.id for r in for_compiler(rows, "ritz1_bootstrap")] == ["ids[1-a]", "ids[1-b]", "ids[2-a]", "ids[2-b]"]
 
 
 def _check(ritz1_bin, tmp_path, rows):
-    return check("ritz1", rows, build=for_header.batch_build(ritz1_bin),
+    return check("ritz1_bootstrap", rows, build=for_header.batch_build(ritz1_bin),
                             compile=for_header.batch_compile(ritz1_bin), work=tmp_path)
 
 
@@ -468,7 +468,7 @@ def test_a_wrong_exit_code_names_its_row_and_no_other(ritz1_bin, tmp_path):
             Row("wrong", ALL, Run(WRONG, 7))]
     failures = _check(ritz1_bin, tmp_path, rows)
     assert len(failures) == 1, failures
-    assert failures[0].startswith("ritz1 wrong: want exit 7, got 8"), failures
+    assert failures[0].startswith("ritz1_bootstrap wrong: want exit 7, got 8"), failures
 
 
 @pytest.mark.integration
@@ -478,8 +478,8 @@ def test_a_refusal_row_names_itself_when_it_compiles_or_says_the_wrong_thing(rit
             Row("other_words", ALL, Refused(BAD, "no such message")),
             Row("elsewhere", ALL, Refused(BAD, None, at=(1, 1)))]
     failures = _check(ritz1_bin, tmp_path, rows)
-    assert [f.split(":")[0] for f in failures] == ["ritz1 compiles", "ritz1 other_words",
-                                                   "ritz1 elsewhere"], failures
+    assert [f.split(":")[0] for f in failures] == ["ritz1_bootstrap compiles", "ritz1_bootstrap other_words",
+                                                   "ritz1_bootstrap elsewhere"], failures
     assert "compiled" in failures[0]
     assert "no such message" in failures[1]
     assert "main.ritz:1:1:" in failures[2]
@@ -491,7 +491,7 @@ def test_a_refusal_row_with_several_messages_wants_every_one(ritz1_bin, tmp_path
     rows = [Row("both", ALL, Refused(BAD, ("cannot use bool", "as an integer"))),
             Row("one_missing", ALL, Refused(BAD, ("cannot use bool", "no such message")))]
     failures = _check(ritz1_bin, tmp_path, rows)
-    assert [f.split(":")[0] for f in failures] == ["ritz1 one_missing"], failures
+    assert [f.split(":")[0] for f in failures] == ["ritz1_bootstrap one_missing"], failures
     assert "no such message" in failures[0] and "cannot use bool'" not in failures[0]
 
 
@@ -521,7 +521,7 @@ def _stub_check(monkeypatch, tmp_path, rows, batch):
         alone.append(src.read_text())
         return 1, "main.ritz:1:1: error: nope"
 
-    failures = check("ritz1", rows, build=build, compile=compile, work=tmp_path)
+    failures = check("ritz1_bootstrap", rows, build=build, compile=compile, work=tmp_path)
     return failures, alone, batched
 
 
@@ -536,7 +536,7 @@ def test_with_batching_off_every_row_is_compiled_alone(monkeypatch, tmp_path):
     assert batched == [], "RITZ_TEST_BATCH=0 must not batch a row"
     assert alone == [GOOD, WRONG, BAD]
     # A row compiled alone is still asserted, by name: /bin/false exits 1.
-    assert failures == ["ritz1 wrong: want exit 0, got 1"], failures
+    assert failures == ["ritz1_bootstrap wrong: want exit 0, got 1"], failures
 
 
 @pytest.mark.unit
@@ -558,7 +558,7 @@ def test_a_table_is_batched_size_rows_at_a_time(monkeypatch, tmp_path):
     monkeypatch.setattr(batching, "run_rows", lambda c, programs, *a, **k: sizes.append(len(programs))
                         or [7] * len(programs))
     rows = [Row(f"r{i}", ALL, Run(GOOD, 7)) for i in range(5)]
-    assert check("ritz1", rows, build=None, compile=None, work=tmp_path, size=2) == []
+    assert check("ritz1_bootstrap", rows, build=None, compile=None, work=tmp_path, size=2) == []
     assert sizes == [2, 2, 1]
 
 
@@ -587,9 +587,9 @@ def test_a_refusal_row_wants_it_located_unless_told_not_to(monkeypatch, tmp_path
     monkeypatch.setenv("RITZ_TEST_BATCH", "0")
     rows = [Row("located", ALL, Refused(BAD, "nope")),
             Row("anywhere", ALL, Refused(BAD, "nope", located=False))]
-    failures = check("ritz1", rows, build=None, compile=lambda c, src, work: (1, "error: nope"),
+    failures = check("ritz1_bootstrap", rows, build=None, compile=lambda c, src, work: (1, "error: nope"),
                      work=tmp_path)
-    assert [f.split(":")[0] for f in failures] == ["ritz1 located"], failures
+    assert [f.split(":")[0] for f in failures] == ["ritz1_bootstrap located"], failures
     assert "want it located" in failures[0]
 
 # ---- a chunk is rows of one import set, if that costs no chunk (AGAST #3906) --
@@ -610,7 +610,7 @@ def _chunk_ids(rows, size):
     got = {compiler: [[r.id for r in chunk(rows, compiler, i, size=size)]
                       for c, i in chunks(rows, size=size) if c == compiler] for compiler in ALL}
     assert len(set(map(repr, got.values()))) == 1, got   # every compiler has every row
-    return got["ritz1"]
+    return got["ritz1_bootstrap"]
 
 
 @pytest.mark.unit
@@ -680,7 +680,7 @@ def _failure(call):
 
 def _named(failure):
     """The rows a table's failure names, with their detail or past it."""
-    detailed = re.findall(r"^ritz1 (\w+): ", failure, re.MULTILINE)
+    detailed = re.findall(r"^ritz1_bootstrap (\w+): ", failure, re.MULTILINE)
     past = re.search(r"\.\.\.and \d+ more: (.*)$", failure)
     return detailed + (past.group(1).split(", ") if past else [])
 
@@ -691,13 +691,13 @@ def test_a_run_table_names_each_failing_row(tmp_path):
             "gap_that_passes": (MAIN.format(6), 6), "gap_that_fails": (MAIN.format(7), 8),
             "f3": (F.format(3), 3), "f4": (F.format(4), 3), "unbuilt": (REFUSED.replace("^", ""), 0)}
     gaps = {"gap_that_passes": 101, "gap_that_fails": 102}
-    got = _failure(lambda: assert_runs("ritz1", tmp_path, rows, gaps))
-    assert got.startswith("ritz1: 4 of 7 rows failed"), got
+    got = _failure(lambda: assert_runs("ritz1_bootstrap", tmp_path, rows, gaps))
+    assert got.startswith("ritz1_bootstrap: 4 of 7 rows failed"), got
     assert _named(got) == ["wrong", "gap_that_passes", "f4", "unbuilt"], got
-    assert "ritz1 wrong: want exit 5, got 4" in got
-    assert "ritz1 f4: want exit 3, got 4" in got
-    assert "ritz1 unbuilt: want exit 0, but it didn't compile and link" in got
-    assert "ritz1 gap_that_passes: passes, but is listed as a gap of AGAST #101" in got
+    assert "ritz1_bootstrap wrong: want exit 5, got 4" in got
+    assert "ritz1_bootstrap f4: want exit 3, got 4" in got
+    assert "ritz1_bootstrap unbuilt: want exit 0, but it didn't compile and link" in got
+    assert "ritz1_bootstrap gap_that_passes: passes, but is listed as a gap of AGAST #101" in got
 
 
 @pytest.mark.integration
@@ -711,19 +711,19 @@ def test_a_refusal_table_names_each_failing_row(tmp_path):
             "anywhere": (REFUSED.replace("^", ""), ""),
             "prefix_elsewhere": (REFUSED.replace("^true", "true^"), Prefix("")),
             "accepted": (MAIN.format(0), "")}
-    got = _failure(lambda: assert_refusals("ritz1", tmp_path, rows))
-    assert got.startswith("ritz1: 4 of 7 rows failed"), got
+    got = _failure(lambda: assert_refusals("ritz1_bootstrap", tmp_path, rows))
+    assert got.startswith("ritz1_bootstrap: 4 of 7 rows failed"), got
     assert _named(got) == ["refused_elsewhere", "part_there", "prefix_elsewhere", "accepted"], got
-    assert f"ritz1 refused_elsewhere: want a diagnostic {message!r} at main.ritz:9:5" in got
-    assert "ritz1 part_there: want a diagnostic " in got   # the whole message, unless a Prefix
-    assert "ritz1 prefix_elsewhere: want a diagnostic starting '' at main.ritz:2:22" in got
-    assert "ritz1 accepted: want it refused" in got
+    assert f"ritz1_bootstrap refused_elsewhere: want a diagnostic {message!r} at main.ritz:9:5" in got
+    assert "ritz1_bootstrap part_there: want a diagnostic " in got   # the whole message, unless a Prefix
+    assert "ritz1_bootstrap prefix_elsewhere: want a diagnostic starting '' at main.ritz:2:22" in got
+    assert "ritz1_bootstrap accepted: want it refused" in got
 
 
 @pytest.mark.unit
 def test_a_long_failure_names_the_rows_past_its_detail():
-    failures = [(f"r{i}", f"ritz1 r{i}: want exit 0, got 1") for i in range(SHOWN + 2)]
-    got = _failure(lambda: _assert_none("ritz1", failures, 30))
-    assert got.startswith(f"ritz1: {SHOWN + 2} of 30 rows failed"), got
-    assert f"ritz1 r{SHOWN - 1}: want exit 0" in got and f"ritz1 r{SHOWN}: want" not in got
+    failures = [(f"r{i}", f"ritz1_bootstrap r{i}: want exit 0, got 1") for i in range(SHOWN + 2)]
+    got = _failure(lambda: _assert_none("ritz1_bootstrap", failures, 30))
+    assert got.startswith(f"ritz1_bootstrap: {SHOWN + 2} of 30 rows failed"), got
+    assert f"ritz1_bootstrap r{SHOWN - 1}: want exit 0" in got and f"ritz1_bootstrap r{SHOWN}: want" not in got
     assert got.endswith(f"...and 2 more: r{SHOWN}, r{SHOWN + 1}")

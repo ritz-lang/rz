@@ -354,12 +354,12 @@ class TestTestSweep:
             return unit
 
         monkeypatch.setattr(rz, "run_unit", record)
-        rz.test_projects_parallel(["solo"], 2, "ritz1")
+        rz.test_projects_parallel(["solo"], 2, "ritz1_bootstrap")
         flat = [" ".join(c) for c in cmds]
-        assert any("--unit-plan" in c and "--compiler ritz1" in c
+        assert any("--unit-plan" in c and "--compiler ritz1_bootstrap" in c
                    for c in flat)
         assert any("--unit-file /x/test/t.ritz" in c and "--unit-result" in c
-                   and "--compiler ritz1" in c for c in flat)
+                   and "--compiler ritz1_bootstrap" in c for c in flat)
         assert any("--unit-test-sh" in c for c in flat)
         assert all(str(rz.RITZ_BUILD) in c for c in flat)
 
@@ -412,9 +412,9 @@ class TestGateWiring:
     def test_build_sweep_reads_its_compilers_excuses(self, rz, monkeypatch):
         """AGAST #4272: the ritz1 sweep honours ritz1's `build` entries."""
         calls = self._run(rz, monkeypatch,
-                          ["build", "--all", "-j", "3", "--compiler", "ritz1"],
+                          ["build", "--all", "-j", "3", "--compiler", "ritz1_bootstrap"],
                           [])
-        assert calls["kf"] == "ritz1"
+        assert calls["kf"] == "ritz1_bootstrap"
         assert calls["kf_kind"] == "build"
 
     def test_test_sweep_reads_its_compilers_parity_excuses(self, rz,
@@ -422,9 +422,9 @@ class TestGateWiring:
         """AGAST #4591: the ritz1 test sweep asks for the test-side list
         (build + parity entries naming ritz1)."""
         calls = self._run(rz, monkeypatch,
-                          ["test", "--all", "-j", "3", "--compiler", "ritz1"],
+                          ["test", "--all", "-j", "3", "--compiler", "ritz1_bootstrap"],
                           [])
-        assert (calls["kf"], calls["kf_kind"]) == ("ritz1", "test")
+        assert (calls["kf"], calls["kf_kind"]) == ("ritz1_bootstrap", "test")
 
     def test_j1_keeps_the_serial_streaming_path(self, rz, monkeypatch):
         ran = []
@@ -651,7 +651,7 @@ class TestBuildPyUnits:
         cfg = {"package": {"name": "pkg"}, "build": {"test_only": True}}
         rc = buildpy.unit_plan(pkg, cfg, plan_path, keep_artifacts=False,
                                use_cache=True, profile_name=None,
-                               compiler="ritz1")
+                               compiler="ritz1_bootstrap")
         # AGAST #1908: ritz1 has a test mode; its files are run like ritz0's.
         assert rc == 0
         plan = json.loads(plan_path.read_text())

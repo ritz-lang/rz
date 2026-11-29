@@ -47,7 +47,7 @@ def _run(compiler, tmp_path, name, program):
     )
     exe = tmp_path / f"{name}_{compiler}"
     link_cmd = ["clang", str(ll), "-o", str(exe), "-nostdlib"]
-    if compiler == "ritz1":
+    if compiler == "ritz1_bootstrap":
         link_cmd.insert(2, str(RITZ_START))
     link = fast_link.clang(link_cmd, cwd=tmp_path, capture_output=True, text=True)
     assert link.returncode == 0, f"{compiler} IR would not link:\n{link.stderr[-2000:]}"
@@ -58,7 +58,7 @@ def _run(compiler, tmp_path, name, program):
 
 def _assert_parity(tmp_path, name, program, out, err=b""):
     got0 = _run("ritz0", tmp_path, name, program)
-    got1 = _run("ritz1", tmp_path, name, program)
+    got1 = _run("ritz1_bootstrap", tmp_path, name, program)
     assert got0 == (out, err), f"ritz0 oracle drifted for {name}: {got0!r}"
     assert got1 == (out, err), f"ritz1 gave {got1!r}, ritz0 gave {got0!r}"
 
@@ -172,7 +172,7 @@ pub fn main() -> i32
 """
 
 
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap"])
 def test_bare_placeholder_statement_is_refused_naming_print(compiler, tmp_path):
     comp, ll = _compile(compiler, tmp_path, "bare", BARE)
     out = comp.stdout + comp.stderr

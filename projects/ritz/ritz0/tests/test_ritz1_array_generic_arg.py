@@ -25,7 +25,7 @@ import test_ritz1_for_header as for_header
 compile_with = for_header.compile_with
 run_with = for_header.run_with
 
-COMPILERS = ["ritz0", "ritz1", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
 
 # Box<[2]i8> is 16 bytes with tag at 8; Box<[4]i64> is 40 with tag at 32.
 # Reading the tag at its raw offset tells the two layouts apart.

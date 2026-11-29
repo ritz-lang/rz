@@ -50,7 +50,7 @@ PROJECTS = RITZ0_DIR.parents[1]
 KERNEL_SRC = PROJECTS / "harland" / "kernel" / "src"
 USER = PROJECTS / "indium" / "user"
 
-COMPILERS = ["ritz0", "ritz1", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
 RITZ1_SELFHOSTED = RITZ_ROOT / "ritz1" / "build" / "ritz1_selfhosted"
 
 # No arithmetic and no ritzlib import: a self-contained program whose only
@@ -123,7 +123,7 @@ def _compile_ll(compiler: str, tmp_path: Path, program: str, name: str) -> str:
     if compiler == "ritz0":
         proc = run_ritz0([str(src), "-o", str(ll)], cwd=tmp_path, env=env, timeout=300)
     else:
-        binary = RITZ1_BIN if compiler == "ritz1" else RITZ1_SELFHOSTED
+        binary = RITZ1_BIN if compiler == "ritz1_bootstrap" else RITZ1_SELFHOSTED
         proc = subprocess.run(
             [str(binary), str(src), "-o", str(ll)],
             cwd=tmp_path, env=env, capture_output=True, text=True, timeout=300,
@@ -144,7 +144,7 @@ def _compile_exe(compiler: str, tmp_path: Path) -> Path:
     if compiler == "ritz0":
         proc = run_ritz0([str(src), "-o", str(ll)], cwd=tmp_path, env=env, timeout=300)
     else:
-        binary = RITZ1_BIN if compiler == "ritz1" else RITZ1_SELFHOSTED
+        binary = RITZ1_BIN if compiler == "ritz1_bootstrap" else RITZ1_SELFHOSTED
         proc = subprocess.run(
             [str(binary), str(src), "-o", str(ll)],
             cwd=tmp_path, env=env, capture_output=True, text=True, timeout=300,

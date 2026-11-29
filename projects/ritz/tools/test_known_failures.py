@@ -47,14 +47,14 @@ def entry(gate="build", compiler="any", unit="lexis", reason="why", agast=7) -> 
 
 @pytest.mark.unit
 def test_load_reads_every_ticket_file(tmp_path):
-    write(tmp_path, "7.toml", entry() + entry(gate="matrix", compiler="ritz1", unit="t::f"))
-    write(tmp_path, "9.toml", entry(gate="doc", compiler="ritz1",
+    write(tmp_path, "7.toml", entry() + entry(gate="matrix", compiler="ritz1_bootstrap", unit="t::f"))
+    write(tmp_path, "9.toml", entry(gate="doc", compiler="ritz1_bootstrap",
                                     unit="LANGUAGE_SPEC.md 0123456789ab", agast=9))
     got = kf.load(tmp_path)
     assert [(e.gate, e.compiler, e.unit, e.agast) for e in got] == [
         ("build", "any", "lexis", 7),
-        ("matrix", "ritz1", "t::f", 7),
-        ("doc", "ritz1", "LANGUAGE_SPEC.md 0123456789ab", 9),
+        ("matrix", "ritz1_bootstrap", "t::f", 7),
+        ("doc", "ritz1_bootstrap", "LANGUAGE_SPEC.md 0123456789ab", 9),
     ]
     assert got[0].cite == "AGAST #7: why"
     assert got[0].path == tmp_path / "7.toml"
@@ -84,8 +84,8 @@ def test_an_empty_or_missing_directory_has_no_entries(tmp_path):
     ("7.toml", entry(gate="nightly"), "nightly"),
     ("7.toml", entry(gate="matrix", compiler="ritz9"), "ritz9"),
     ("7.toml", entry(gate="build", compiler="ritz9"), "ritz9"),
-    ("7.toml", entry(gate="doc", compiler="ritz1", unit="LANGUAGE_SPEC.md 12"), "12-hex"),
-    ("7.toml", entry(gate="matrix", compiler="ritz1", unit="a::b::c"), "a::b::c"),
+    ("7.toml", entry(gate="doc", compiler="ritz1_bootstrap", unit="LANGUAGE_SPEC.md 12"), "12-hex"),
+    ("7.toml", entry(gate="matrix", compiler="ritz1_bootstrap", unit="a::b::c"), "a::b::c"),
     ("7.toml", entry() + entry(), "listed twice"),
     # AGAST #4591: parity excuses a non-reference compiler only; ritz0's
     # test sweep is the reference and has no excuse at all.
@@ -151,7 +151,7 @@ def test_every_checked_in_entry_names_something_that_exists():
             assert src.is_file(), e
             fn = name.split("[", 1)[0].rsplit("::", 1)[-1]
             assert re.search(rf"def {re.escape(fn)}\b", src.read_text()), e
-            assert "ritz1" not in src.read_text(), (
+            assert "ritz1_bootstrap" not in src.read_text(), (
                 f"{e}: {rel} now runs ritz1, so the replay no longer judges it")
         elif e.gate == "regression":
             keys = {str(p.relative_to(ritz / "examples")).replace("/", "_")
@@ -162,11 +162,11 @@ def test_every_checked_in_entry_names_something_that_exists():
 @pytest.mark.unit
 def test_known_is_per_gate_and_per_compiler(tmp_path):
     write(tmp_path, "7.toml",
-          entry(gate="matrix", compiler="ritz1", unit="t")
+          entry(gate="matrix", compiler="ritz1_bootstrap", unit="t")
           + entry(gate="matrix", compiler="ritz0", unit="u", reason="other")
-          + entry(gate="doc", compiler="ritz1", unit="A.md 0123456789ab"))
+          + entry(gate="doc", compiler="ritz1_bootstrap", unit="A.md 0123456789ab"))
     es = kf.load(tmp_path)
-    assert kf.known("matrix", "ritz1", es) == {"t": "AGAST #7: why"}
+    assert kf.known("matrix", "ritz1_bootstrap", es) == {"t": "AGAST #7: why"}
     assert kf.known("matrix", "ritz1_selfhosted", es) == {}
     assert kf.known("matrix", "ritz0", es) == {"u": "AGAST #7: other"}
     assert kf.known("build", "any", es) == {}
@@ -177,7 +177,7 @@ def test_build_entries_apply_whatever_compiler_rz_runs(tmp_path):
     write(tmp_path, "7.toml", entry())
     es = kf.load(tmp_path)
     assert kf.known("build", "any", es) == {"lexis": "AGAST #7: why"}
-    assert kf.known("build", "ritz1", es) == {"lexis": "AGAST #7: why"}
+    assert kf.known("build", "ritz1_bootstrap", es) == {"lexis": "AGAST #7: why"}
 
 
 @pytest.mark.unit
@@ -186,9 +186,9 @@ def test_a_compiler_named_build_entry_excuses_only_that_compiler(tmp_path):
     a package only ritz1 cannot build needs an excuse ritz0's sweep ignores --
     an `any` entry there would xpass-fail ritz0.  `any` still covers both."""
     write(tmp_path, "7.toml",
-          entry() + entry(compiler="ritz1", unit="angelo", reason="r1 only"))
+          entry() + entry(compiler="ritz1_bootstrap", unit="angelo", reason="r1 only"))
     es = kf.load(tmp_path)
-    assert kf.known("build", "ritz1", es) == {"lexis": "AGAST #7: why",
+    assert kf.known("build", "ritz1_bootstrap", es) == {"lexis": "AGAST #7: why",
                                               "angelo": "AGAST #7: r1 only"}
     assert kf.known("build", "ritz0", es) == {"lexis": "AGAST #7: why"}
     assert kf.known("build", "ritz1_selfhosted", es) == {"lexis": "AGAST #7: why"}
@@ -197,18 +197,18 @@ def test_a_compiler_named_build_entry_excuses_only_that_compiler(tmp_path):
 
 @pytest.mark.unit
 def test_parity_entries_are_per_self_hosted_compiler(tmp_path):
-    """AGAST #4591: `rz test --all --compiler ritz1` must match ritz0's
+    """AGAST #4591: `rz test --all --compiler ritz1_bootstrap` must match ritz0's
     sweep.  A package whose tests pass under ritz0 but not ritz1 (it builds,
     so no `build` entry fits) is a `parity` entry naming that compiler and
     the ritz1 ticket.  It is read by no other gate and no other compiler."""
     write(tmp_path, "7.toml",
-          entry(gate="parity", compiler="ritz1", unit="angelo")
+          entry(gate="parity", compiler="ritz1_bootstrap", unit="angelo")
           + entry(gate="parity", compiler="ritz1_selfhosted", unit="prism"))
     es = kf.load(tmp_path)
-    assert kf.known("parity", "ritz1", es) == {"angelo": "AGAST #7: why"}
+    assert kf.known("parity", "ritz1_bootstrap", es) == {"angelo": "AGAST #7: why"}
     assert kf.known("parity", "ritz1_selfhosted", es) == {"prism": "AGAST #7: why"}
     assert kf.known("parity", "ritz0", es) == {}
-    assert kf.known("build", "ritz1", es) == {}
+    assert kf.known("build", "ritz1_bootstrap", es) == {}
 
 
 @pytest.mark.unit
@@ -216,7 +216,7 @@ def test_regression_ritz1_entries_cover_ritz1_selfhosted_and_cannot_be_split(tmp
     """regression.sh's ritz1 list is shared with ritz1_selfhosted; that is
     safe only because Stage 5 compares the two accept sets with no list at
     all.  So a ritz1_selfhosted-only regression entry cannot be written."""
-    write(tmp_path, "7.toml", entry(gate="regression", compiler="ritz1", unit="tier1_x"))
+    write(tmp_path, "7.toml", entry(gate="regression", compiler="ritz1_bootstrap", unit="tier1_x"))
     es = kf.load(tmp_path)
     assert kf.known("regression", "ritz1_selfhosted", es) == {"tier1_x": "AGAST #7: why"}
     assert kf.known("regression", "ritz0", es) == {}
@@ -323,18 +323,18 @@ def cli(*args, kf_dir: Path | None = None):
 
 @pytest.fixture
 def regression_dir(tmp_path):
-    write(tmp_path, "7.toml", entry(gate="regression", compiler="ritz1", unit="tier1_x"))
+    write(tmp_path, "7.toml", entry(gate="regression", compiler="ritz1_bootstrap", unit="tier1_x"))
     return tmp_path
 
 
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler, unit, status, want", [
-    ("ritz1", "tier1_y", "pass", "pass"),
-    ("ritz1", "tier1_y", "fail", "hard"),
-    ("ritz1", "tier1_x", "fail", "known"),
+    ("ritz1_bootstrap", "tier1_y", "pass", "pass"),
+    ("ritz1_bootstrap", "tier1_y", "fail", "hard"),
+    ("ritz1_bootstrap", "tier1_x", "fail", "known"),
     ("ritz1_selfhosted", "tier1_x", "fail", "known"),
     ("ritz0", "tier1_x", "fail", "hard"),
-    ("ritz1", "tier1_x", "pass", "xpass"),  # a synthetic xpass
+    ("ritz1_bootstrap", "tier1_x", "pass", "xpass"),  # a synthetic xpass
 ])
 def test_cli_verdict(regression_dir, compiler, unit, status, want):
     r = cli("verdict", "--gate", "regression", "--compiler", compiler, unit, status,
@@ -345,10 +345,10 @@ def test_cli_verdict(regression_dir, compiler, unit, status, want):
 
 @pytest.mark.integration
 def test_cli_verdict_names_ticket_and_file(regression_dir):
-    known = cli("verdict", "--gate", "regression", "--compiler", "ritz1",
+    known = cli("verdict", "--gate", "regression", "--compiler", "ritz1_bootstrap",
                 "tier1_x", "fail", kf_dir=regression_dir).stdout
     assert "AGAST #7: why" in known
-    xpass = cli("verdict", "--gate", "regression", "--compiler", "ritz1",
+    xpass = cli("verdict", "--gate", "regression", "--compiler", "ritz1_bootstrap",
                 "tier1_x", "pass", kf_dir=regression_dir).stdout
     assert "AGAST #7: why" in xpass and "7.toml" in xpass
 
@@ -374,7 +374,7 @@ def test_cli_fails_closed_on_a_malformed_list(tmp_path):
 
 @pytest.mark.integration
 def test_cli_refuses_an_unknown_gate_or_compiler(regression_dir):
-    assert cli("list", "--gate", "nope", "--compiler", "ritz1",
+    assert cli("list", "--gate", "nope", "--compiler", "ritz1_bootstrap",
                kf_dir=regression_dir).returncode == 2
     assert cli("list", "--gate", "regression", "--compiler", "ritz7",
                kf_dir=regression_dir).returncode == 2

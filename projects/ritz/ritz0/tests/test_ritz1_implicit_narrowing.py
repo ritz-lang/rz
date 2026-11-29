@@ -24,7 +24,7 @@ import pytest
 
 HERE = Path(__file__).resolve().parents[1]
 RITZ_ROOT = HERE.parent
-RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
+RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
 
 _spec = importlib.util.spec_from_file_location(
     "_ritz0_narrowing_rule", HERE / "tests" / "test_implicit_narrowing.py")

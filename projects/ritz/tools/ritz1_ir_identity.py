@@ -8,7 +8,7 @@ same modules with a reference build and the candidate build and comparing the
 (ritz0/test + ritzlib + ritz1/src, cache disabled), under ritz1 and
 ritz1_selfhosted"; this is that check as a tool (AGAST #4696).
 
-    ritz1_ir_identity.py --ref REF/ritz1 --cand build/ritz1
+    ritz1_ir_identity.py --ref REF/ritz1 --cand build/ritz1_bootstrap
     ritz1_ir_identity.py --ref REF/ritz1_selfhosted --cand build/ritz1_selfhosted
 
 The reference is built from the commit before the change (the train tail the

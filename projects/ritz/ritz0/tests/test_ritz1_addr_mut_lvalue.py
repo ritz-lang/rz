@@ -31,7 +31,7 @@ from ritz0_inproc import run_ritz0
 from test_ritz1_builtin_struct_shadow import _run_pkg
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
-RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
+RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
 # Build product, not a tracked file — see test_ritz1_ptr_arith_chain.py.
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 
@@ -250,7 +250,7 @@ def _run(compiler: str, tmp_path: Path, name: str, program: str) -> int:
 
     exe = tmp_path / f"{name}_{compiler}"
     link_cmd = ["clang", str(ll), "-o", str(exe), "-nostdlib"]
-    if compiler == "ritz1":
+    if compiler == "ritz1_bootstrap":
         link_cmd.insert(2, str(RITZ_START))
     link = fast_link.clang(link_cmd, cwd=tmp_path, capture_output=True, text=True)
     assert link.returncode == 0, (
@@ -272,7 +272,7 @@ def test_ritz0_is_the_oracle(tmp_path, name):
 def test_ritz1_addr_mut_of_lvalue(ritz1_bin, tmp_path, name):
     """AGAST #1488. Before the fix each was `cannot take mutable address` (exit 1)."""
     program, expected = FIXED_FORMS[name]
-    assert _run("ritz1", tmp_path, name, program) == expected
+    assert _run("ritz1_bootstrap", tmp_path, name, program) == expected
 
 
 @pytest.mark.integration
@@ -280,7 +280,7 @@ def test_ritz1_addr_mut_of_lvalue(ritz1_bin, tmp_path, name):
 def test_ritz1_already_working_addr_forms(ritz1_bin, tmp_path, name):
     """Address-of forms that worked before the fix must still work."""
     program, expected = WORKING_FORMS[name]
-    assert _run("ritz1", tmp_path, name, program) == expected
+    assert _run("ritz1_bootstrap", tmp_path, name, program) == expected
 
 
 @pytest.mark.integration
@@ -294,7 +294,7 @@ pub fn main() -> i32
     bump(@&five(), 1)
     0
 """
-    comp, ll = _compile("ritz1", tmp_path, "rvalue", program)
+    comp, ll = _compile("ritz1_bootstrap", tmp_path, "rvalue", program)
     assert comp.returncode != 0, f"ritz1 accepted `@&five()`:\n{comp.stdout[-1000:]}"
     # `@&five()` is an `@&i64` where `bump` takes an `@&C`: the slot check, on
     # Sema since AGAST #4011, refuses it first and stops the compile before the

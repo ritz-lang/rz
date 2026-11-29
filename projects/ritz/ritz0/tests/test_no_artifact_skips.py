@@ -5,7 +5,7 @@ pytest's `-rs` report has a skip reason like "not built" or "does not exist".
 That step runs before the bootstrap chain builds ritz1, so CI always sees a
 cold tree. A developer's tree is usually warm. A skip such as
 
-    if not (RITZ_DIR / "ritz1" / "build" / "ritz1").exists():
+    if not (RITZ_DIR / "ritz1" / "build" / "ritz1_bootstrap").exists():
         pytest.skip("ritz1 binary not built")
 
 never fires locally, passes `make ci-local`, and then turns `main` red. That

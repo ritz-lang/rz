@@ -29,10 +29,10 @@ import fast_link
 from ritz0_inproc import run_ritz0
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
-RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
+RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
 # The gate builds ritz1_selfhosted before pytest (see test_ritz1_array_elem_slot).
 SELFHOSTED_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_selfhosted"
-RITZ1_BINS = {"ritz1": RITZ1_BIN, "ritz1_selfhosted": SELFHOSTED_BIN}
+RITZ1_BINS = {"ritz1_bootstrap": RITZ1_BIN, "ritz1_selfhosted": SELFHOSTED_BIN}
 # Build product, not a tracked file — see test_ritz1_ptr_arith_chain.py.
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 
@@ -578,34 +578,34 @@ def test_ritz0_is_the_oracle(tmp_path, name):
 @pytest.mark.parametrize("name", sorted(LET_ASSIGN))
 def test_ritz1_mut_ref_into_ptr_local(ritz1_bin, tmp_path, name):
     """`let p: *S = s` / `p = s` with `s: @&S` ptrtoints into the i64 slot."""
-    assert _run("ritz1", tmp_path, name, LET_ASSIGN[name]) == 42
+    assert _run("ritz1_bootstrap", tmp_path, name, LET_ASSIGN[name]) == 42
 
 
 @pytest.mark.integration
 @pytest.mark.parametrize("name", sorted(CAST))
 def test_ritz1_mut_ref_cast_to_ptr(ritz1_bin, tmp_path, name):
     """`s as *S` yields the i64 address, not the raw `ptr`."""
-    assert _run("ritz1", tmp_path, name, CAST[name]) == 42
+    assert _run("ritz1_bootstrap", tmp_path, name, CAST[name]) == 42
 
 
 @pytest.mark.integration
 @pytest.mark.parametrize("name", sorted(RET_FIELD))
 def test_ritz1_mut_ref_into_ptr_return_and_field(ritz1_bin, tmp_path, name):
     """`return s` from `-> *S` and `h.p = s` into a `*S` field."""
-    assert _run("ritz1", tmp_path, name, RET_FIELD[name]) == 42
+    assert _run("ritz1_bootstrap", tmp_path, name, RET_FIELD[name]) == 42
 
 
 @pytest.mark.integration
 @pytest.mark.parametrize("name", sorted(WORKING))
 def test_ritz1_already_working_forms(ritz1_bin, tmp_path, name):
     """Forms that worked before #1652 (call arg, by-value deref, `@s`)."""
-    assert _run("ritz1", tmp_path, name, WORKING[name]) == 42
+    assert _run("ritz1_bootstrap", tmp_path, name, WORKING[name]) == 42
 
 
 @pytest.mark.integration
 def test_ritz1_ptr_let_from_addr_is_not_cast_again(ritz1_bin, tmp_path):
     """`@s` is already i64: the `*S` let must not add a second ptrtoint."""
-    comp, ll = _compile("ritz1", tmp_path, "addr_ir", WORKING["let_from_addr"])
+    comp, ll = _compile("ritz1_bootstrap", tmp_path, "addr_ir", WORKING["let_from_addr"])
     assert comp.returncode == 0, comp.stdout[-2000:]
     main_ir = ll.read_text().split("define i32 @main", 1)[1]
     assert main_ir.count("ptrtoint ptr") == 1, main_ir  # the `@s` itself
@@ -616,35 +616,35 @@ def test_ritz1_ptr_let_from_addr_is_not_cast_again(ritz1_bin, tmp_path):
 @pytest.mark.parametrize("name", sorted(LOCAL_FROM_MUT_REF))
 def test_ritz1_local_from_mut_ref_is_struct_ptr(ritz1_bin, tmp_path, name):
     """#1754: `let q = s` / `let q: @&S = s` / `let r: @S = s` keep `q.a` working."""
-    assert _run("ritz1", tmp_path, name, LOCAL_FROM_MUT_REF[name]) == 42
+    assert _run("ritz1_bootstrap", tmp_path, name, LOCAL_FROM_MUT_REF[name]) == 42
 
 
 @pytest.mark.integration
 @pytest.mark.parametrize("name", sorted(CAST_TO_MUT_REF))
 def test_ritz1_cast_ptr_to_mut_ref(ritz1_bin, tmp_path, name):
     """#1754: `p as @&S` (p: *S) inttoptrs the i64 address."""
-    assert _run("ritz1", tmp_path, name, CAST_TO_MUT_REF[name]) == 42
+    assert _run("ritz1_bootstrap", tmp_path, name, CAST_TO_MUT_REF[name]) == 42
 
 
 @pytest.mark.integration
 @pytest.mark.parametrize("name", sorted(REF_RETURN))
 def test_ritz1_mut_ref_into_ref_return(ritz1_bin, tmp_path, name):
     """#1754: `return s` / tail `s` from `-> @S` ptrtoints into its i64."""
-    assert _run("ritz1", tmp_path, name, REF_RETURN[name]) == 42
+    assert _run("ritz1_bootstrap", tmp_path, name, REF_RETURN[name]) == 42
 
 
 @pytest.mark.integration
 @pytest.mark.parametrize("name", sorted(COMPARE))
 def test_ritz1_compare_ptr_with_mut_ref(ritz1_bin, tmp_path, name):
     """#1754: `p == s` with `p: *S`, `s: @&S` compares two i64s."""
-    assert _run("ritz1", tmp_path, name, COMPARE[name]) == 42
+    assert _run("ritz1_bootstrap", tmp_path, name, COMPARE[name]) == 42
 
 
 @pytest.mark.integration
 @pytest.mark.parametrize("name", sorted(CALL_RESULT_TO_MUT_REF))
 def test_ritz1_call_result_into_mut_ref_param(ritz1_bin, tmp_path, name):
     """#1757: a `-> @&S` call result (i64) passed to an `@&S` param is inttoptr'd."""
-    assert _run("ritz1", tmp_path, name, CALL_RESULT_TO_MUT_REF[name]) == 42
+    assert _run("ritz1_bootstrap", tmp_path, name, CALL_RESULT_TO_MUT_REF[name]) == 42
 
 
 @pytest.mark.integration

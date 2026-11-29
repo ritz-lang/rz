@@ -22,7 +22,7 @@ pytestmark = [pytest.mark.integration, pytest.mark.batched]
 
 # StrView's own methods live in ritzlib.strview, which this harness doesn't
 # link; `Name` has its shape, and nexus's `V1_WIKI.as_ptr()` is `./rz test
-# nexus --compiler ritz1`'s.
+# nexus --compiler ritz1_bootstrap`'s.
 NAME_DEF = """\
 struct Name
     ptr: *u8

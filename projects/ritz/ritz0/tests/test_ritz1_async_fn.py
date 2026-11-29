@@ -32,7 +32,7 @@ from ritz0_inproc import run_ritz0
 from test_ritz1_builtin_struct_shadow import _run, _run_pkg
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
-RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
+RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
 
 # The minimal repro from #1456's #1789 survey (65_async_main), verbatim.
 REPRO_65 = """\
@@ -142,7 +142,7 @@ RUNS = {
 def test_async_row_runs_as_ritz0(ritz1_bin, tmp_path, name):
     program, want = RUNS[name]
     assert _run("ritz0", tmp_path, name, program) == want
-    assert _run("ritz1", tmp_path, name, program) == want
+    assert _run("ritz1_bootstrap", tmp_path, name, program) == want
 
 
 # name -> (program, (line, col), message); ritz0's words (LANGUAGE_SPEC §16.2).
@@ -178,11 +178,11 @@ def _compile_file(compiler: str, tmp_path: Path, src: Path):
 @pytest.mark.parametrize("name", sorted(REFUSALS))
 def test_bare_async_call_refused_as_ritz0(ritz1_bin, tmp_path, name):
     program, (line, col), message = REFUSALS[name]
-    for compiler in ("ritz0", "ritz1"):
+    for compiler in ("ritz0", "ritz1_bootstrap"):
         res = _compile(compiler, tmp_path, program)
         assert res.returncode != 0, (compiler, res.stdout, res.stderr)
         assert message in res.stderr, (compiler, res.stderr)
-        if compiler == "ritz1":
+        if compiler == "ritz1_bootstrap":
             errors = [ln for ln in res.stderr.splitlines() if ": error: " in ln]
             assert len(errors) == 1, res.stderr
             assert re.search(rf":{line}:{col}: error: ", errors[0]), res.stderr
@@ -195,7 +195,7 @@ IMPORTED_MAIN = "import a\n\nasync fn main() -> i32\n    let r: i32 = await go(4
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap"])
 def test_imported_async_fn_runs_as_ritz0(ritz1_bin, tmp_path, compiler):
     """#3726: an imported async fn is declared in its importer, defined in its
     file; awaiting it across the import answers 42."""
@@ -204,7 +204,7 @@ def test_imported_async_fn_runs_as_ritz0(ritz1_bin, tmp_path, compiler):
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap"])
 def test_imported_async_fn_future_layout_matches_definition(ritz1_bin, tmp_path, compiler):
     """The importer allocates the imported future, so it lays `go$Future` out
     from the fn's body as the defining file does: the header (__poll,
@@ -257,7 +257,7 @@ def test_if_operand_future_layout_as_ritz0(ritz1_bin, tmp_path):
                "100 + (if i == 2 then await dbl(5) else await dbl(20)) else 0\n    s\n\n"
                + _main("    await go(4)\n"))
     layouts = []
-    for compiler in ("ritz0", "ritz1"):
+    for compiler in ("ritz0", "ritz1_bootstrap"):
         res = _compile(compiler, tmp_path, program)
         assert res.returncode == 0, (compiler, res.stdout, res.stderr)
         layouts.append(_future_fields((tmp_path / f"m_{compiler}_{compiler}.ll").read_text(), "go$Future"))
@@ -287,7 +287,7 @@ def test_private_async_fn_refused_once(ritz1_bin, tmp_path, caller):
     (pkg / "src" / "a.ritz").write_text("async fn fetch(x: i32) -> i32\n    x + 1\n")
     (pkg / "src" / "main.ritz").write_text(program)
     where = {}
-    for compiler in ("ritz0", "ritz1"):
+    for compiler in ("ritz0", "ritz1_bootstrap"):
         res = _compile_file(compiler, tmp_path, pkg / "src" / "main.ritz")
         assert res.returncode != 0, (compiler, res.stderr)
         errors = [ln for ln in res.stderr.splitlines() if "private to" in ln]
@@ -302,7 +302,7 @@ def test_private_async_fn_refused_once(ritz1_bin, tmp_path, caller):
         assert len(notes) == 1, (compiler, res.stderr)
         assert re.search(r"a\.ritz:1:1:( note:)? `fetch` is declared here", notes[0]), \
             (compiler, res.stderr)
-    assert where == {"ritz0": at, "ritz1": at}, where
+    assert where == {"ritz0": at, "ritz1_bootstrap": at}, where
 
 
 @pytest.mark.integration
@@ -315,7 +315,7 @@ def test_private_async_fn_poll_is_not_callable(ritz1_bin, tmp_path):
     (pkg / "src" / "a.ritz").write_text("async fn fetch(x: i32) -> i32\n    x + 1\n")
     (pkg / "src" / "main.ritz").write_text(
         "import a\n\nfn main() -> i32\n    fetch_poll(0) as i32\n")
-    for compiler in ("ritz0", "ritz1"):
+    for compiler in ("ritz0", "ritz1_bootstrap"):
         res = _compile_file(compiler, tmp_path, pkg / "src" / "main.ritz")
         assert res.returncode != 0, (compiler, res.stderr)
         assert re.search(r"(?i)(undefined|unknown) function:? `?fetch_poll", res.stderr), \
@@ -336,5 +336,5 @@ def test_blocking_fs_compiles(ritz1_bin, tmp_path):
 @pytest.mark.integration
 def test_async_import_path_segment(ritz1_bin, tmp_path):
     """`async` is a keyword, and still a module path segment."""
-    res = _compile("ritz1", tmp_path, "import ritzlib.async.tasks\n\nfn main() -> i32\n    0\n")
+    res = _compile("ritz1_bootstrap", tmp_path, "import ritzlib.async.tasks\n\nfn main() -> i32\n    0\n")
     assert res.returncode == 0, res.stderr

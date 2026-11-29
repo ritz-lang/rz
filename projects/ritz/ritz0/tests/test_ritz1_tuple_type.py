@@ -449,7 +449,7 @@ pub fn main() -> i32
 # parametrised test's less the compiler, and less the program text and exit
 # status pytest spelled out in it: `test_tuple_programs_run[tuple_return-<text>-45-ritz0]`
 # is `tuple_programs_run[tuple_return]` on ritz0.  ROWS is assembled below.
-BOTH = ("ritz0", "ritz1")
+BOTH = ("ritz0", "ritz1_bootstrap")
 
 # The programs ritz1 refused until AGAST #3005 now run, as on ritz0.  ritz0
 # builds INFER_MATCH_ARM_BINDS since #3022.

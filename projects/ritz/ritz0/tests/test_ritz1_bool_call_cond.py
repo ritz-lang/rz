@@ -55,7 +55,7 @@ import fast_link
 from ritz0_inproc import run_ritz0
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
-RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
+RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
 # Build product, not a tracked file — see the long note in
 # test_ritz1_ptr_arith_chain.py. Asserting it exists passes on any machine
 # that has ever built and fails on a fresh checkout, which is how it broke
@@ -197,7 +197,7 @@ def _run(compiler: str, tmp_path: Path, name: str, program: str) -> int:
 
     exe = tmp_path / f"{name}_{compiler}"
     link_cmd = ["clang", str(ll), "-o", str(exe), "-nostdlib"]
-    if compiler == "ritz1":
+    if compiler == "ritz1_bootstrap":
         link_cmd.insert(2, str(RITZ_START))
     link = fast_link.clang(link_cmd, cwd=tmp_path, capture_output=True, text=True)
     # This is where #1367 lands: the module is rejected as invalid IR, naming
@@ -222,7 +222,7 @@ def test_ritz0_is_the_oracle(tmp_path, name):
 def test_ritz1_bool_returning_call_as_condition(ritz1_bin, tmp_path, name):
     """AGAST #1367. Before the fix each of these emitted `br i1 <i64 reg>` and
     clang rejected the module outright."""
-    assert _run("ritz1", tmp_path, name, BROKEN_FORMS[name]) == 7
+    assert _run("ritz1_bootstrap", tmp_path, name, BROKEN_FORMS[name]) == 7
 
 
 @pytest.mark.integration
@@ -233,7 +233,7 @@ def test_ritz1_already_working_condition_forms(ritz1_bin, tmp_path, name):
     A fix that coerces them anyway would emit `icmp ne i64 %i1reg, 0` and fail
     to link — so this asserts the fix did not simply move the bug.
     """
-    assert _run("ritz1", tmp_path, name, WORKING_FORMS[name]) == 7
+    assert _run("ritz1_bootstrap", tmp_path, name, WORKING_FORMS[name]) == 7
 
 
 # --- AGAST #4854: a condition is lowered as i1, never widened ---------------
@@ -295,7 +295,7 @@ pub fn main() -> i32
     0
 """
 
-I1_COMPILERS = ["ritz1", "ritz1_selfhosted"]
+I1_COMPILERS = ["ritz1_bootstrap", "ritz1_selfhosted"]
 
 
 def _fn_body(ll_text: str, name: str) -> str:
@@ -384,7 +384,7 @@ def test_ritz1_bool_condition_rows(ritz1_bin, tmp_path):
     row is named, not just the first."""
     failed: dict[str, list[str]] = {}
     r0 = _run("ritz0", tmp_path, "parity", IF_CALL)
-    r1 = _run("ritz1", tmp_path, "parity", IF_CALL)
+    r1 = _run("ritz1_bootstrap", tmp_path, "parity", IF_CALL)
     if r0 != r1:
         failed["parity:if_call"] = [f"ritz0 returned {r0}, ritz1 returned {r1} for `if yes()`"]
     for compiler in I1_COMPILERS:

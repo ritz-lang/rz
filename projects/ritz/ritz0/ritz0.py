@@ -708,7 +708,7 @@ def main():
     parser.add_argument('--test', action='store_true', help='Run tests for specified file')
     parser.add_argument('--test-all', action='store_true', help='Discover and run all tests in test/ directory')
     parser.add_argument('--compiler', default='ritz0',
-                        choices=('ritz0', 'ritz1', 'ritz1_selfhosted'),
+                        choices=('ritz0', 'ritz1_bootstrap', 'ritz1_selfhosted'),
                         help='With --test: the compiler that builds each test binary, '
                              'ritzunit included (default: ritz0)')
     parser.add_argument('-v', '--verbose', action='store_true', help='Verbose output')

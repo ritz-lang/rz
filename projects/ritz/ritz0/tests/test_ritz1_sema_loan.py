@@ -37,7 +37,7 @@ from test_ref_into_value import _compile
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 SRC = RITZ_ROOT / "ritz1" / "src"
-COMPILERS = ["ritz1", "ritz1_selfhosted"]
+COMPILERS = ["ritz1_bootstrap", "ritz1_selfhosted"]
 
 STOPS_BEFORE_EMIT = """\
 struct C

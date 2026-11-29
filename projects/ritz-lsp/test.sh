@@ -27,7 +27,7 @@ import json, os, re, shutil, subprocess, sys, tempfile
 from pathlib import Path
 
 BIN = os.path.abspath(sys.argv[1])
-REAL_RITZ1 = Path(BIN).parents[2].parent / "ritz" / "ritz1" / "build" / "ritz1"
+REAL_RITZ1 = Path(BIN).parents[2].parent / "ritz" / "ritz1" / "build" / "ritz1_bootstrap"
 
 fails = []
 def check(name, ok, detail):
@@ -315,7 +315,7 @@ for argv in ([], ["--stdio"]):
     check("ritz1 missing -> one warning, not an error",
           len(d) == 1 and len(d[0]["diagnostics"]) == 1
           and d[0]["diagnostics"][0]["severity"] == 2
-          and "ritz1" in d[0]["diagnostics"][0]["message"], repr(d))
+          and "ritz1_bootstrap" in d[0]["diagnostics"][0]["message"], repr(d))
 
 # --- hover / definition across imports (#3884) ------------------------------
 # A fn the document imports is found in the imported file, resolved the way
@@ -554,7 +554,7 @@ check("stub: diagnostics carry the document version",
       [x.get("version") for x in d] == [1, 2, 3, 4], repr([x.get("version") for x in d]))
 d += [{}] * 4
 check("stub: located error -> 0-based range over the name",
-      d[0].get("diagnostics") == [{"range": rng(1, 4, 1, 8), "severity": 1, "source": "ritz1",
+      d[0].get("diagnostics") == [{"range": rng(1, 4, 1, 8), "severity": 1, "source": "ritz1_bootstrap",
                                    "message": "Unknown function: nope"}], repr(d[0]))
 check("stub: a clean compile clears the diagnostics", d[1].get("diagnostics") == [], repr(d[1]))
 got = d[2].get("diagnostics") or []
@@ -816,7 +816,7 @@ if REAL_RITZ1.is_file():
           len(got) == 1 and got[0].get("range") == rng(3, mc, 3, mc + 4)
           and "nope" in got[0].get("message", ""), repr(got))
 else:
-    print(f"skip: real ritz1 not built ({REAL_RITZ1}); make -C projects/ritz ritz1")
+    print(f"skip: real ritz1 not built ({REAL_RITZ1}); make -C projects/ritz ritz1_bootstrap")
 
 shutil.rmtree(scratch, ignore_errors=True)
 if fails:

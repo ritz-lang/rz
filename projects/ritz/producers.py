@@ -331,7 +331,7 @@ def tool_compiler() -> str:
             if importlib.util.find_spec("llvmlite") is not None:
                 _MEMO["compiler"] = "ritz0"
             else:
-                built = [c for c in ("ritz1_selfhosted", "ritz1")
+                built = [c for c in ("ritz1_selfhosted", "ritz1_bootstrap")
                          if (ROOT / "ritz1" / "build" / c).is_file()]
                 if not built:
                     raise ProducerError(

@@ -99,7 +99,7 @@ def test_ritz0_accepts_hex_and_esc(tmp_path, name):
 
 @pytest.mark.parametrize("name", sorted(ACCEPT))
 def test_ritz1_accepts_hex_and_esc(ritz1_bin, tmp_path, name):
-    assert _run("ritz1", tmp_path, name, ACCEPT[name]) == EXPECTED
+    assert _run("ritz1_bootstrap", tmp_path, name, ACCEPT[name]) == EXPECTED
 
 
 def test_print_literal_cooks_hex_and_esc(ritz1_bin, tmp_path):
@@ -144,7 +144,7 @@ def _col(ty: str, lit: str) -> int:
     return len(f"    let v: {ty} = ") + lit.index("\\") + 2
 
 
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap"])
 @pytest.mark.parametrize("name", sorted(REJECT))
 def test_bad_hex_escape_is_located_error(ritz1_bin, tmp_path, name, compiler):
     ty, lit, msg = REJECT[name]

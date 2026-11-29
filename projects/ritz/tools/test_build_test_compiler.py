@@ -1,11 +1,11 @@
 """`build.py test --compiler X` must run tests with X.
 
 AGAST #1500: `run_tests` took no compiler and hard-coded `RITZ0 --test`, so
-every `build.py test --compiler ritz1` verdict was ritz0's. Until ritz1 had a
+every `build.py test --compiler ritz1_bootstrap` verdict was ritz0's. Until ritz1 had a
 test mode, ritz1 runs were a named failure ("has no --test harness").
 
 AGAST #1908: ritz1 emits the [[test]] table, so `ritz0 --test <file>
---compiler ritz1` builds the whole test binary with ritz1. Every ritz1-family
+--compiler ritz1_bootstrap` builds the whole test binary with ritz1. Every ritz1-family
 run must pass `--compiler`: a bare `--test` would be a silent fall back to
 ritz0, the #1500 bug.
 
@@ -93,7 +93,7 @@ def _run(buildpy, monkeypatch, pkg, compiler):
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("compiler", ["ritz1", "ritz1_selfhosted"])
+@pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1_selfhosted"])
 def test_ritz1_family_builds_test_binaries_with_that_compiler(
     buildpy, stub_ritz0, test_only_pkg, monkeypatch, capsys, compiler
 ):
@@ -149,19 +149,19 @@ def test_normal_package_threads_compiler_to_run_tests(
         return _Ok()
 
     monkeypatch.setattr(buildpy, "build_package", fake_build)
-    rc = _run(buildpy, monkeypatch, test_only_pkg, "ritz1")
+    rc = _run(buildpy, monkeypatch, test_only_pkg, "ritz1_bootstrap")
     text = capsys.readouterr().out
 
     calls = stub_ritz0.read_text().splitlines()
-    assert built_with == ["ritz1"]
+    assert built_with == ["ritz1_bootstrap"]
     assert rc == 0
     # Only test/*.ritz: the root test_*.ritz glob is for test-only packages.
-    assert len(calls) == 1 and calls[0].endswith("test_a.ritz --compiler ritz1"), calls
+    assert len(calls) == 1 and calls[0].endswith("test_a.ritz --compiler ritz1_bootstrap"), calls
     assert "has no --test harness" not in text
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap"])
 def test_unit_file_entry_point_passes_the_compiler_on(
     buildpy, stub_ritz0, test_only_pkg, tmp_path, monkeypatch, compiler
 ):

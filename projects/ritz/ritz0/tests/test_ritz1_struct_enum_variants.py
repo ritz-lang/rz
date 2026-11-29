@@ -36,7 +36,7 @@ import fast_link
 from ritz0_inproc import run_ritz0
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
-RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
+RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
 # Build product, not a tracked file — see test_ritz1_ptr_arith_chain.py.
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 
@@ -180,7 +180,7 @@ def _run(compiler: str, tmp_path: Path, name: str) -> int:
     )
     exe = work / "main"
     link_cmd = ["clang", str(ll), "-o", str(exe), "-nostdlib"]
-    if compiler == "ritz1":
+    if compiler == "ritz1_bootstrap":
         link_cmd.insert(2, str(RITZ_START))
     link = fast_link.clang(link_cmd, cwd=work, capture_output=True, text=True)
     assert link.returncode == 0, (
@@ -200,7 +200,7 @@ def test_ritz0_is_the_oracle(tmp_path, name):
 @pytest.mark.parametrize("name", sorted(PROGRAMS))
 def test_ritz1_struct_enum_variants(ritz1_bin, tmp_path, name):
     """AGAST #1543. Before the fix these died with `cannot parse item`."""
-    assert _run("ritz1", tmp_path, name) == 3
+    assert _run("ritz1_bootstrap", tmp_path, name) == 3
 
 
 # TAG_INDEX alone cannot catch a struct variant that is parsed but never
@@ -227,7 +227,7 @@ pub fn main() -> i32
 
 @pytest.mark.integration
 def test_ritz1_struct_variant_counts_toward_tag(ritz1_bin, tmp_path):
-    comp, ll, _ = _compile("ritz1", tmp_path, "tag_value", TAG_VALUE)
+    comp, ll, _ = _compile("ritz1_bootstrap", tmp_path, "tag_value", TAG_VALUE)
     assert comp.returncode == 0 and ll.exists(), comp.stderr[-2000:]
     ir = ll.read_text()
     m = re.search(r"enum variant ctor.*?store i8 (\d+), ptr", ir, re.DOTALL)
@@ -238,7 +238,7 @@ def test_ritz1_struct_variant_counts_toward_tag(ritz1_bin, tmp_path):
 @pytest.mark.integration
 @pytest.mark.parametrize("name", sorted(MALFORMED))
 def test_ritz1_rejects_malformed_struct_variant(ritz1_bin, tmp_path, name):
-    comp, ll, _ = _compile("ritz1", tmp_path, name, MALFORMED[name])
+    comp, ll, _ = _compile("ritz1_bootstrap", tmp_path, name, MALFORMED[name])
     assert comp.returncode != 0, (
         f"ritz1 accepted malformed struct variant {name!r}:\n{comp.stdout[-1000:]}"
     )

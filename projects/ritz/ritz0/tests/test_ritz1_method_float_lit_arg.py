@@ -186,4 +186,4 @@ def test_ritz0_is_the_oracle(tmp_path, name):
 @pytest.mark.parametrize("name", sorted(CASES))
 def test_ritz1_method_float_lit_arg(ritz1_bin, tmp_path, name):
     """AGAST #2561. Before the fix: `call ... float %<double>` -> clang error."""
-    assert _run("ritz1", tmp_path, name, CASES[name]) == 42
+    assert _run("ritz1_bootstrap", tmp_path, name, CASES[name]) == 42

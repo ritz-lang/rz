@@ -44,7 +44,7 @@ from test_ref_into_value import _compile
 
 pytestmark = pytest.mark.integration
 
-COMPILERS = ["ritz1", "ritz1_selfhosted"]
+COMPILERS = ["ritz1_bootstrap", "ritz1_selfhosted"]
 
 NO_ELSE = ("an `if` with no `else` has no value when its condition is false, so it "
            "cannot be used as a value here; add an `else` arm")

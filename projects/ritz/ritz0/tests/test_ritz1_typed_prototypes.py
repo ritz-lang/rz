@@ -27,7 +27,7 @@ pytestmark = pytest.mark.integration
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 RITZ1_BUILD = RITZ_ROOT / "ritz1" / "build"
-COMPILERS = ["ritz1", "ritz1_selfhosted"]
+COMPILERS = ["ritz1_bootstrap", "ritz1_selfhosted"]
 
 LIB = """\
 pub struct Pair
@@ -229,7 +229,7 @@ def test_test_table_platform_hook_calls_match_their_weak_define(
             assert [a.split(" ")[0] for a in args.split(", ")] == params, call
 
 
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap"])
 def test_the_program_runs(ritz1_bin, tmp_path, compiler):
     pkg = tmp_path / f"r4853_{compiler}"
     (pkg / "src").mkdir(parents=True)

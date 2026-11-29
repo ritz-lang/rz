@@ -152,7 +152,7 @@ def _warm_compile_keys_on_the_flag(compile, tmp_path, program):
 # One row per compiler (AGAST #5005's collapse, for the suite cap): each check
 # is the test it was, `test_<compiler>_<check>`, named when it fails.
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap"])
 def test_stack_protector_flag(request, compiler, tmp_path, program):
     compile = _compile_with(request, compiler)
     table_rows.assert_checks(compiler, {

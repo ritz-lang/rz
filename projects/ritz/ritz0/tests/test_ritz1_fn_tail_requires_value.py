@@ -434,8 +434,8 @@ pub fn main() -> i32
 @pytest.mark.integration
 def test_diverging_tails_run_the_same_on_both(ritz1_bin, tmp_path):
     expected = _run("ritz0", tmp_path, "diverging", DIVERGING_TAILS)
-    got = _run("ritz1", tmp_path, "diverging", DIVERGING_TAILS)
-    shape = _block_shape_errors((tmp_path / "diverging_ritz1.ll").read_text())
+    got = _run("ritz1_bootstrap", tmp_path, "diverging", DIVERGING_TAILS)
+    shape = _block_shape_errors((tmp_path / "diverging_ritz1_bootstrap.ll").read_text())
     assert not shape, "malformed blocks in ritz1 IR:\n" + "\n".join(shape)
     assert got == expected == 39, f"ritz1 exit {got}, ritz0 exit {expected}"
 
@@ -443,7 +443,7 @@ def test_diverging_tails_run_the_same_on_both(ritz1_bin, tmp_path):
 @pytest.mark.integration
 def test_struct_return_from_every_arm_of_an_if_else(ritz1_bin, tmp_path):
     expected = _run("ritz0", tmp_path, "struct_arms", STRUCT_IF_ELSE_RETURNS)
-    got = _run("ritz1", tmp_path, "struct_arms", STRUCT_IF_ELSE_RETURNS)
-    shape = _block_shape_errors((tmp_path / "struct_arms_ritz1.ll").read_text())
+    got = _run("ritz1_bootstrap", tmp_path, "struct_arms", STRUCT_IF_ELSE_RETURNS)
+    shape = _block_shape_errors((tmp_path / "struct_arms_ritz1_bootstrap.ll").read_text())
     assert not shape, "malformed blocks in ritz1 IR:\n" + "\n".join(shape)
     assert got == expected == 42, f"ritz1 exit {got}, ritz0 exit {expected}"

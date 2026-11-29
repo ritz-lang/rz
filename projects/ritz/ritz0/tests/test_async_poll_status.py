@@ -25,15 +25,15 @@ from test_borrow_param_ref_field import _compile, _run
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 SELFHOSTED_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_selfhosted"
-COMPILERS = ["ritz0", "ritz1", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
 
 
 def _bin(compiler, ritz1_bin):
-    return {"ritz0": None, "ritz1": ritz1_bin, "ritz1_selfhosted": SELFHOSTED_BIN}[compiler]
+    return {"ritz0": None, "ritz1_bootstrap": ritz1_bin, "ritz1_selfhosted": SELFHOSTED_BIN}[compiler]
 
 
 def _kind(compiler):
-    return "ritz0" if compiler == "ritz0" else "ritz1"
+    return "ritz0" if compiler == "ritz0" else "ritz1_bootstrap"
 
 
 # `later` is Pending twice, then Ready(-4096): the old reserved value is a

@@ -54,7 +54,7 @@ from emitter.fn_cache import sig_path_for  # noqa: E402
 pytestmark = pytest.mark.integration
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
-RITZ1 = RITZ_ROOT / "ritz1" / "build" / "ritz1"
+RITZ1 = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
 
 # This suite is about the behaviour of a compiled artifact, so build it rather
 # than skip.  It used to carry a module-level `skipif(not RITZ1.exists())`,
@@ -65,7 +65,7 @@ RITZ1 = RITZ_ROOT / "ritz1" / "build" / "ritz1"
 # that is supposed to be authoritative (AGAST #1327).
 #
 # Mirroring #1322's fix for test_ritz1_parse_errors.py: always invoke make.
-# An up-to-date `make -C ritz1 ritz1` is a ~9ms no-op, so the warm case costs
+# An up-to-date `make -C ritz1 ritz1_bootstrap` is a ~9ms no-op, so the warm case costs
 # nothing, and we additionally stop trusting a binary that is merely *present*
 # but stale.
 
@@ -96,14 +96,14 @@ def _compile(compiler: Path, src: Path, out: Path) -> subprocess.CompletedProces
 
 
 def _sig_path(src: Path) -> Path:
-    """ritz1's sig for `src`, in the "ritz1" namespace of the sig cache."""
-    return sig_path_for(src, "ritz1")
+    """ritz1's sig for `src`, in the "ritz1_bootstrap" namespace of the sig cache."""
+    return sig_path_for(src, "ritz1_bootstrap")
 
 
 def _rebuilt_copy(tmp_path: Path, padding: int) -> Path:
     """A padded copy of ritz1: same name, so same cache namespace (#1807),
     different content, so a different compiler fingerprint."""
-    rebuilt = tmp_path / "rebuilt" / "ritz1"
+    rebuilt = tmp_path / "rebuilt" / "ritz1_bootstrap"
     rebuilt.parent.mkdir(exist_ok=True)
     shutil.copy2(RITZ1, rebuilt)
     with rebuilt.open("ab") as fh:

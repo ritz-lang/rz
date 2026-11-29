@@ -22,7 +22,7 @@ import pytest
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 RITZ1_SRC = RITZ_ROOT / "ritz1" / "src"
-RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
+RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
 
 # A Stmt/Expr allocation whose size is an integer literal, e.g.
 # `malloc(160) as *Stmt` or `parser_alloc(p, 120) as *Expr`.

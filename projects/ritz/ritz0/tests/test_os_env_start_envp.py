@@ -121,7 +121,7 @@ def _build_pkg(compiler: str, tmp_path: Path, name: str, program: str) -> Path:
     [
         ("ritz0", 0),
         ("ritz0", 2),
-        ("ritz1", 0),
+        ("ritz1_bootstrap", 0),
         ("ritz1_selfhosted", 0),
     ],
 )
@@ -239,7 +239,7 @@ def test_ritz0_inline_start_sets_ritz_envp(request, tmp_path, arity):
 def test_linux_shim_sets_ritz_envp(request, tmp_path, arity):
     """One `_start` for every shape of `main` (AGAST #200)."""
     rc = _compile_link_run(
-        request, tmp_path, "ritz1", _reads_global(arity), objs=[_shim("ritz_start")]
+        request, tmp_path, "ritz1_bootstrap", _reads_global(arity), objs=[_shim("ritz_start")]
     )
     assert rc == 0
 

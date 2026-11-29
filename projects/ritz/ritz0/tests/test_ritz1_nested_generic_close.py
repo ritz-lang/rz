@@ -35,7 +35,7 @@ from ritz0_inproc import run_ritz0
 from test_ref_into_value import _assert_refused
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
-RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
+RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
 # Build product, not a tracked file — see test_ritz1_ptr_arith_chain.py.
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 
@@ -72,7 +72,7 @@ def _run(compiler: str, tmp_path: Path, name: str, program: str) -> int:
     ll = tmp_path / f"{name}_{compiler}.ll"
     exe = tmp_path / f"{name}_{compiler}"
     link_cmd = ["clang", str(ll), "-o", str(exe), "-nostdlib"]
-    if compiler == "ritz1":
+    if compiler == "ritz1_bootstrap":
         link_cmd.insert(1, str(RITZ_START))
     link = fast_link.clang(link_cmd, cwd=tmp_path, capture_output=True, text=True)
     assert link.returncode == 0, (
@@ -259,7 +259,7 @@ def test_ritz0_is_the_oracle(tmp_path, name):
 @pytest.mark.parametrize("name", sorted(RUNNABLE))
 def test_ritz1_runs_nested_generic_close(ritz1_bin, tmp_path, name):
     """AGAST #1300. Before the fix: `cannot parse item` for every `>>` close."""
-    assert _run("ritz1", tmp_path, name, RUNNABLE[name]) == EXPECTED
+    assert _run("ritz1_bootstrap", tmp_path, name, RUNNABLE[name]) == EXPECTED
 
 
 @pytest.mark.integration
@@ -269,7 +269,7 @@ def test_ritz1_depth4_mangles_every_level(ritz1_bin, tmp_path):
     (ritz1 spells it Box$Box$Box$Box$i64 internally; the IR uses the §11.4
     spelling, AGAST #3446.)
     """
-    ir = _compiled_ir("ritz1", tmp_path, "depth4_ir", RUNNABLE["depth4"])
+    ir = _compiled_ir("ritz1_bootstrap", tmp_path, "depth4_ir", RUNNABLE["depth4"])
     assert "%Box$Box_Box_Box_i64 = type" in ir, ir[:3000]
 
 
@@ -277,7 +277,7 @@ def test_ritz1_depth4_mangles_every_level(ritz1_bin, tmp_path):
 def test_ritz1_generic_call_suffix_is_nested_type(ritz1_bin, tmp_path):
     """`make<Box<i64>>` instantiates `make$Box_i64`, not `make$Box`."""
     ir = _compiled_ir(
-        "ritz1", tmp_path, "gencall_ir", RUNNABLE["generic_call_type_arg"]
+        "ritz1_bootstrap", tmp_path, "gencall_ir", RUNNABLE["generic_call_type_arg"]
     )
     assert "@make$Box_i64(" in ir, ir[:3000]
 
@@ -456,13 +456,13 @@ def test_ritz0_is_the_oracle_multi_arg(tmp_path, name):
 @pytest.mark.parametrize("name", sorted(MULTI_ARG))
 def test_ritz1_runs_multi_arg_generic_struct(ritz1_bin, tmp_path, name):
     """AGAST #1574. Before the fix: `use of undefined type named 'B$i64'`."""
-    assert _run("ritz1", tmp_path, name, MULTI_ARG[name]) == EXPECTED
+    assert _run("ritz1_bootstrap", tmp_path, name, MULTI_ARG[name]) == EXPECTED
 
 
 @pytest.mark.integration
 def test_ritz1_pair_substitutes_every_param(ritz1_bin, tmp_path):
     """`Pair<i64, i32>` is `%Pair$i64_i32 = type {i64, i32}`: no `$B`."""
-    ir = _compiled_ir("ritz1", tmp_path, "pair_ir", MULTI_ARG["pair_prims"])
+    ir = _compiled_ir("ritz1_bootstrap", tmp_path, "pair_ir", MULTI_ARG["pair_prims"])
     assert re.search(r"%Pair\$i64_i32 = type \{\s*i64,\s*i32\s*\}", ir), ir[:3000]
     assert "$B" not in ir, ir[:3000]
 
@@ -474,7 +474,7 @@ def test_ritz1_multi_arg_mangles_on_every_arg(ritz1_bin, tmp_path):
     Not HashMap$Key (first argument only, #1574), and not HashMap$Connection
     (the tail's own generic clobbering a single global save slot, #1300).
     """
-    ir = _compiled_ir("ritz1", tmp_path, "mangle", MULTI_ARG["multi_arg_field"])
+    ir = _compiled_ir("ritz1_bootstrap", tmp_path, "mangle", MULTI_ARG["multi_arg_field"])
     assert "%HashMap$Key_Vec_Connection = type" in ir, ir[:3000]
     assert "HashMap$Connection" not in ir, ir[:3000]
     assert not re.search(r"HashMap\$Key\b", ir), ir[:3000]
@@ -524,7 +524,7 @@ SPEC_MANGLE_NAMES = [
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap"])
 def test_multi_arg_names_join_args_with_underscore(ritz1_bin, tmp_path, compiler):
     """Both compilers define the §11.4 names; no `$` joins two arguments."""
     ir = _compiled_ir(compiler, tmp_path, "spec_mangle", SPEC_MANGLE)
@@ -539,7 +539,7 @@ def test_multi_arg_names_join_args_with_underscore(ritz1_bin, tmp_path, compiler
 @pytest.mark.integration
 def test_ritz1_runs_spec_mangled_multi_arg(ritz1_bin, tmp_path):
     """3 + 1 + 1 + 2: the `_`-spelled instances still link and run."""
-    assert _run("ritz1", tmp_path, "spec_mangle_run", SPEC_MANGLE) == EXPECTED
+    assert _run("ritz1_bootstrap", tmp_path, "spec_mangle_run", SPEC_MANGLE) == EXPECTED
 
 
 # `>>` in an impl header: the only such header names one instantiation
@@ -558,7 +558,7 @@ pub fn main() -> i32
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1", "ritz1_selfhosted"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"])
 def test_impl_header_closing_with_shr_is_one_instantiation(request, tmp_path, compiler):
     if compiler != "ritz0":
         request.getfixturevalue("ritz1_bin")

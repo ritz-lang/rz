@@ -32,7 +32,7 @@ from test_ritz1_for_iterable import SELFHOSTED_BIN
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 RITZ0 = Path(__file__).resolve().parents[1] / "ritz0.py"
-COMPILERS = ["ritz0", "ritz1", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
 
 pytestmark = pytest.mark.integration
 
@@ -70,7 +70,7 @@ def _compile(compiler: str, ritz1_bin, tmp_path: Path, name: str, main: str):
     if compiler == "ritz0":
         cmd = [sys.executable, str(RITZ0), "main.ritz", "-o", str(ll)]
     else:
-        cmd = [str(ritz1_bin if compiler == "ritz1" else SELFHOSTED_BIN),
+        cmd = [str(ritz1_bin if compiler == "ritz1_bootstrap" else SELFHOSTED_BIN),
                "main.ritz", "-o", str(ll)]
     proc = subprocess.run(cmd, cwd=work, env=env, capture_output=True,
                           text=True, timeout=300)
@@ -106,7 +106,7 @@ def test_every_compiler_refuses_qualified_access(ritz1_bin, tmp_path, compiler, 
 def test_ritz1_spaced_colons_are_not_called_qualified_access(ritz1_bin, tmp_path):
     """`Color: :Red` is not `::`; ritz1 keeps its plain located parse error."""
     main = "enum Color\n    Red\n\nfn main() -> i32\n    let c = Color: :Red\n    0\n"
-    proc, out, _ = _compile("ritz1", ritz1_bin, tmp_path, "spaced", main)
+    proc, out, _ = _compile("ritz1_bootstrap", ritz1_bin, tmp_path, "spaced", main)
     assert proc.returncode != 0, out
     assert "removed in RERITZ" not in out, out
     assert "main.ritz:5:18: error: unexpected ':'" in out, out

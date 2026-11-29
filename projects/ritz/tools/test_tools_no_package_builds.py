@@ -318,7 +318,7 @@ def test_the_compilers_own_package_is_not_flagged(workspace):
     # Building the compiler is what several tools/ tests are for, and the
     # Makefile documents the budgeted one (test_ritz1_incremental_deps.py).
     compiler = str(workspace / "projects" / "ritz")
-    assert package_build(["make", "-C", compiler, "ritz1"], workspace) is None
+    assert package_build(["make", "-C", compiler, "ritz1_bootstrap"], workspace) is None
     # A non-package directory under it is not a package build either.
     runtime = str(workspace / "projects" / "ritz" / "runtime")
     assert package_build(["make", "-C", runtime, "all"], workspace) is None
@@ -330,7 +330,7 @@ def test_a_compiled_compiler_rz_test_is_flagged(workspace):
         ["/ws/rz", "test", "buddhafinger", "--compiler", "ritz1_selfhosted"],
         workspace) == "rz test --compiler ritz1_selfhosted builds a package"
     assert package_build(
-        ["/ws/rz", "build", "ritz-lsp", "--compiler=ritz1"], workspace)
+        ["/ws/rz", "build", "ritz-lsp", "--compiler=ritz1_bootstrap"], workspace)
 
 
 @pytest.mark.unit
