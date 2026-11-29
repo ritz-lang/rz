@@ -144,3 +144,69 @@ add or remove an allowlist entry.
 The rule that follows: **an allowlist entry is a claim about the compiler.**
 Before adding one, verify it fails for the reason you think it does. Before
 trusting one, check it still fails at all.
+
+## The published toolchain tarball (room gates without Docker)
+
+A room gate has no Docker daemon, so it cannot build `rz-builder` and
+bootstrap the compiler itself. The image's compiler bytes are published
+instead as a content-addressed tarball (AGAST #5071), exported from the
+`runtime` stage's two trees:
+
+    rz/          the image's /rz: ./rz, the Python driver, the sources,
+                 and projects/ritz/ritz1/build/ritz1_selfhosted
+    toolchain/   the image's /toolchain: clang/lld/llvm-ar and binutils at
+                 their own paths, with their ldd closure
+
+`projects/ritz/tools/toolchain_tarball.py` packs those two trees
+deterministically (sorted, uid/gid 0, mtime 0, gzip mtime 0) into
+`toolchain-<key>.tar.gz` and records the sha256 in `toolchain-<key>.json`.
+`<key>` is `projects/ritz/tools/builder_src_key.py`'s content key, the same
+one the image is tagged `:src-<key>` with, so a tarball is reused across
+every commit that leaves the compiler alone.
+
+Where the image exists (CI's `builder-image` job), export it:
+
+```sh
+python3 projects/ritz/tools/toolchain_tarball.py export \
+    --image rz-builder:src-<key> --key <key> --out dist/toolchain
+```
+
+That writes the tarball and its descriptor. Publish both together; the
+gate's resolver takes the descriptor URL from `RZ_TOOLCHAIN_URL` (a
+template containing `{key}`) and fetches the descriptor's `tarball` beside
+it. There is no other policy here: B4 (#5072) owns which keys are published
+and which the gate and CI fetch.
+
+A room gate resolves and unpacks it **once per key** (AGAST #5071's
+`toolchain_gate.py`):
+
+```sh
+export RZ_TOOLCHAIN_URL='https://example.invalid/rz-toolchain/toolchain-{key}.json'
+ROOT=$(python3 projects/ritz/tools/toolchain_gate.py resolve HEAD)
+eval "$(python3 projects/ritz/tools/toolchain_gate.py env "$ROOT")"
+python3 projects/ritz/tools/toolchain_gate.py build-os "$ROOT"
+```
+
+`resolve` checks the cache first, then the descriptor sources, verifies the
+tarball's sha256 against the descriptor **before writing anything**, and
+extracts into `<cache>/<key>/` with a `.complete` marker. A second call for
+the same key and sha256 returns that tree untouched; a tarball whose bytes
+do not hash to the descriptor's sha256 is refused, so a corrupted or
+swapped artifact never reaches a build. The cache is
+`$RZ_TOOLCHAIN_CACHE`, else `$XDG_CACHE_HOME/rz-toolchain`, else
+`~/.cache/rz-toolchain`.
+
+`build-os` installs the tarball's `ritz1_selfhosted` (and `ritz1`, when the
+tarball carries it) at the checkout's `projects/ritz/ritz1/build/` (the
+paths `build_pipeline.py` resolves compilers from), puts the tarball's
+native tools first on `PATH` and its libraries on `LD_LIBRARY_PATH`, and
+sets the image's `RITZ_*` names for whatever its `/rz` carries
+(`RITZ_PACKAGES`, `RITZ_RLLVM`, `RITZ_RAZM`, `RITZ_RLD`; the same values the
+Dockerfile's runtime stage sets). It then runs
+`projects/indium/tools/build_os.sh ritz1_selfhosted`, and sets
+`RITZ1_MAKE=true` so an initramfs entry pinned to `ritz1` uses the seeded
+binary instead of `make` rebuilding it from the host's toolchain. The same
+toolchain bytes as the image therefore write `out/<compiler>/<profile>/`
+and its MANIFEST with no container runtime (B2's hand-off, #5070). Today's
+runtime image ships only `ritz1_selfhosted`; B1 (#5069) makes that the
+compiler every gate builds with.
