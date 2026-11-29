@@ -599,6 +599,11 @@ SYSCALL_WRITE = 1
 SYSCALL_EXIT_LINUX = 60
 SYSCALL_EXIT_HARLAND = 20
 
+# A buffered print's line capacity (AGAST #5054): a line this long or
+# shorter reaches its fd in one write; a longer one in LINE_CAP-byte writes,
+# as ritzlib.fmt.line's LINE_CAP.
+LINE_CAP = 256
+
 
 def defines_body(item: rast.Item, source_file: Optional[str],
                  cached_fn_names: Set[str] = frozenset()) -> bool:
@@ -7199,15 +7204,21 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
 
         `print`/`println` pass fd 1, `eprint`/`eprintln` fd 2 (AGAST #1641,
         #202). `write`/`writeln` pass the program's Writer expression.
-        Returns the call's Result<(), Errno> (`_print_result`): the first
-        piece that fails stops the call (AGAST #4962).
+
+        An fd print gathers every piece in a LINE_CAP-byte stack buffer and
+        writes once at the end (a longer line in LINE_CAP-byte writes), so a
+        concurrent writer can't split the line (AGAST #5054). The Writer
+        `write`/`writeln` names keeps writing through that Writer piece by
+        piece. Returns the call's Result<(), Errno> (`_print_result`): for an
+        fd print, the one write's; for a Writer one, the first piece that
+        fails (AGAST #4962).
         """
         self._refuse_format_specs(expr)
         if writer is None:
-            sink = {'kind': 'fd', 'fd': fd, 'arg': None}
+            sink = {'kind': 'fd', 'fd': fd, 'arg': None, 'line': None}
         else:
             sink = self._fmt_explicit_sink(writer, expr)
-        self._fmt_begin_checks(sink)
+        self._fmt_begin_checks(sink, getattr(expr, "span", None))
         for i, part in enumerate(expr.parts):
             if part:
                 self._sink_write_const(sink, part)
@@ -7228,12 +7239,31 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
     # Result<(), Errno>.
     # ------------------------------------------------------------------
 
-    def _fmt_begin_checks(self, sink) -> None:
-        """Give `sink` the status slot and the block a failure jumps to."""
+    def _fmt_begin_checks(self, sink, span=None) -> None:
+        """Give `sink` the status slot and the block a failure jumps to.
+
+        An fd sink also gets its line buffer here, before its first piece,
+        so the literal text and every Display method append into the same
+        buffer (AGAST #5054).
+        """
         status = self.builder._entry_alloca(self.i64, "fmt.status")
         self.builder.store(ir.Constant(self.i64, 0), status)
         sink['status'] = status
         sink['done'] = self.current_fn.append_basic_block("fmt.done")
+        if sink['kind'] == 'fd':
+            self._fmt_line_begin(sink)
+
+    def _fmt_line_state_type(self):
+        """`{i64, [256 x i8]}`: the buffered print's position and its bytes."""
+        return ir.LiteralStructType([self.i64, ir.ArrayType(self.i8, LINE_CAP)])
+
+    def _fmt_line_begin(self, sink) -> None:
+        """A buffered fd print's state, before its first piece."""
+        line = self.builder._entry_alloca(self._fmt_line_state_type(), "fmt.line")
+        pos = self.builder.gep(
+            line, [ir.Constant(self.i32, 0), ir.Constant(self.i32, 0)])
+        self.builder.store(ir.Constant(self.i64, 0), pos)
+        sink['line'] = line
 
     def _fmt_check(self, sink, got: ir.Value) -> None:
         """Stop the print at `got` if it is negative (an error)."""
@@ -7247,8 +7277,15 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         self.builder.position_at_end(cont)
 
     def _fmt_end_checks(self, sink) -> ir.Value:
-        """Every piece was written: the status, 0, or the failure's -errno."""
-        self.builder.store(ir.Constant(self.i64, 0), sink['status'])
+        """The status: an fd print's one write's, or a Writer print's first
+        failure's; 0 when every byte was accepted."""
+        if sink['kind'] == 'fd':
+            got = self.builder.call(
+                self._fmt_line_flush_fn(),
+                [sink['line'], ir.Constant(self.i64, sink['fd'])])
+            self.builder.store(got, sink['status'])
+        else:
+            self.builder.store(ir.Constant(self.i64, 0), sink['status'])
         self.builder.branch(sink['done'])
         self.builder.position_at_end(sink['done'])
         return self.builder.load(sink['status'])
@@ -7535,7 +7572,10 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             self.locals[name] = (slot, sink['ptr'].type)
             sink['arg'] = rast.Ident(span, name)
         else:
-            sink['arg'] = self._make_fd_writer(sink['fd'], span)
+            # The fd sink's buffered Writer, built only when a Display impl
+            # is actually called (the intrinsic forms append to the line
+            # buffer directly, so a self-contained program needs no Writer).
+            sink['arg'] = self._make_fd_writer(sink['fd'], sink['line'], span)
         return sink['arg']
 
     def _fmt_local_name(self, role: str) -> str:
@@ -7544,12 +7584,14 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         self._fmt_local_seq = seq + 1
         return f"__ritz_fmt_{role}_{seq}"
 
-    def _make_fd_writer(self, fd: int, span):
-        """A Writer value writing to `fd`, in a hidden local; `@&` it.
+    def _make_fd_writer(self, fd: int, line, span):
+        """A buffered Writer writing to `fd` through the line buffer `line`.
 
         Built here rather than by calling ritzlib.fmt's `stdout_writer`, so
         a self-contained program prints without importing a body it would
-        have to link. The layout is Writer's: sink, state, fd, cap, len.
+        have to link. The layout is Writer's: sink, state, fd, cap, len; the
+        sink appends to `line` (AGAST #5054), the buffer a single write
+        flushes.
         """
         wty = self.struct_types.get('Writer')
         fields = self.struct_fields.get('Writer')
@@ -7563,15 +7605,15 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 "the Writer's fields must be `sink, state, fd, cap, len`, "
                 "as ritzlib.fmt.Writer declares them", span)
         idx = {name: i for i, name in enumerate(names)}
-        sink_fn = self._fmt_fd_sink_fn(wty)
+        sink_fn = self._fmt_line_sink_fn()
         val = ir.Constant(wty, ir.Undefined)
         val = self.builder.insert_value(val, sink_fn, idx['sink'])
         val = self.builder.insert_value(
-            val, self._zero_constant(wty.elements[idx['state']]), idx['state'])
+            val, self.builder.bitcast(line, self.i8.as_pointer()), idx['state'])
         val = self.builder.insert_value(
             val, ir.Constant(wty.elements[idx['fd']], fd), idx['fd'])
         val = self.builder.insert_value(
-            val, ir.Constant(wty.elements[idx['cap']], 0), idx['cap'])
+            val, ir.Constant(wty.elements[idx['cap']], LINE_CAP), idx['cap'])
         val = self.builder.insert_value(
             val, ir.Constant(wty.elements[idx['len']], 0), idx['len'])
         slot = self.builder._entry_alloca(wty, "fmt.writer")
@@ -7580,31 +7622,151 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         self.locals[name] = (slot, wty)
         return rast.UnaryOp(span, '@&', rast.Ident(span, name))
 
-    def _fmt_fd_sink_fn(self, wty):
-        """@__ritz_fmt_fd_sink(w, data, len): write to `w.fd`."""
-        name = "__ritz_fmt_fd_sink"
+    def _fmt_line_sink_fn(self):
+        """@__ritz_fmt_line_sink(w, data, len): the implicit Writer's sink.
+
+        Reads `w.state` and `w.fd` and appends through `@__ritz_fmt_line_push`,
+        so a Display method writes into the same line buffer the literal text
+        does (AGAST #5054).
+        """
+        name = "__ritz_fmt_line_sink"
         if name in self.module.globals:
             return self.module.globals[name]
-        idx = self._get_struct_field_index('Writer', 'fd')
-        fld_ty = wty.elements[self._get_struct_field_index('Writer', 'sink')]
-        if not (isinstance(fld_ty, ir.PointerType)
-                and isinstance(fld_ty.pointee, ir.FunctionType)):
-            raise EmitError(
-                "the Writer's `sink` field must be a "
-                "`fn(@&Writer, *u8, i64) -> i64`")
-        fn = ir.Function(self.module, fld_ty.pointee, name=name)
+        wty = self.struct_types['Writer']
+        fn = ir.Function(self.module,
+                         ir.FunctionType(self.i64, [wty.as_pointer(),
+                                                    self.i8.as_pointer(), self.i64]),
+                         name=name)
         fn.linkage = "internal"
         entry = fn.append_basic_block("entry")
         b = ir.IRBuilder(entry)
-        fd = b.load(b.gep(fn.args[0], [ir.Constant(self.i32, 0),
-                                       ir.Constant(self.i32, idx)]))
+        st_ty = self._fmt_line_state_type()
+        idx_state = self._get_struct_field_index('Writer', 'state')
+        idx_fd = self._get_struct_field_index('Writer', 'fd')
+        w, data, length = fn.args
+        stt = b.bitcast(
+            b.load(b.gep(w, [ir.Constant(self.i32, 0), ir.Constant(self.i32, idx_state)])),
+            st_ty.as_pointer())
+        fd = b.sext(b.load(b.gep(w, [ir.Constant(self.i32, 0),
+                                     ir.Constant(self.i32, idx_fd)])), self.i64)
+        b.ret(b.call(self._fmt_line_push_fn(), [stt, fd, data, length]))
+        return fn
+
+    def _fmt_line_push_fn(self):
+        """@__ritz_fmt_line_push(st, fd, data, len): append to the buffer `st`.
+
+        A byte at a time, flushing the LINE_CAP-byte buffer through
+        `@__ritz_fmt_line_flush` when it is full; a flush that fails stops
+        the print with its -errno. Returns `len`, or a failed flush's count.
+        """
+        name = "__ritz_fmt_line_push"
+        if name in self.module.globals:
+            return self.module.globals[name]
+        st_ty = self._fmt_line_state_type()
+        fn = ir.Function(self.module,
+                         ir.FunctionType(self.i64, [st_ty.as_pointer(), self.i64,
+                                                    self.i8.as_pointer(), self.i64]),
+                         name=name)
+        fn.linkage = "internal"
+        entry = fn.append_basic_block("entry")
+        loop = fn.append_basic_block("loop")
+        body = fn.append_basic_block("body")
+        flush_b = fn.append_basic_block("flush")
+        put = fn.append_basic_block("put")
+        nxt = fn.append_basic_block("next")
+        done = fn.append_basic_block("done")
+        failed = fn.append_basic_block("failed")
+        b = ir.IRBuilder(entry)
+        stt, fd, data, length = fn.args
+        posp = b.gep(stt, [ir.Constant(self.i32, 0), ir.Constant(self.i32, 0)])
+        bufp = b.gep(stt, [ir.Constant(self.i32, 0), ir.Constant(self.i32, 1),
+                           ir.Constant(self.i32, 0)])
+        b.branch(loop)
+        b.position_at_end(loop)
+        i = b.phi(self.i64)
+        i.add_incoming(ir.Constant(self.i64, 0), entry)
+        b.cbranch(b.icmp_signed('<', i, length), body, done)
+        b.position_at_end(body)
+        pos = b.load(posp)
+        b.cbranch(b.icmp_unsigned('==', pos, ir.Constant(self.i64, LINE_CAP)),
+                  flush_b, put)
+        b.position_at_end(flush_b)
+        fr = b.call(self._fmt_line_flush_fn(), [stt, fd])
+        b.cbranch(b.icmp_signed('<', fr, ir.Constant(self.i64, 0)), failed, put)
+        b.position_at_end(put)
+        pos2 = b.phi(self.i64)
+        pos2.add_incoming(pos, body)
+        pos2.add_incoming(ir.Constant(self.i64, 0), flush_b)
+        off = b.gep(bufp, [pos2])
+        b.store(b.load(b.gep(data, [i])), off)
+        b.store(b.add(pos2, ir.Constant(self.i64, 1)), posp)
+        b.branch(nxt)
+        b.position_at_end(nxt)
+        i.add_incoming(b.add(i, ir.Constant(self.i64, 1)), nxt)
+        b.branch(loop)
+        b.position_at_end(done)
+        b.ret(length)
+        b.position_at_end(failed)
+        b.ret(fr)
+        return fn
+
+    def _fmt_line_flush_fn(self):
+        """@__ritz_fmt_line_flush(st, fd): write `st`'s buffer once, then empty it.
+
+        Returns the byte count, the write's -errno, or -EIO when the write
+        made no progress (ritzlib's fd_sink, ritzlib.fmt.line's write_out).
+        """
+        name = "__ritz_fmt_line_flush"
+        if name in self.module.globals:
+            return self.module.globals[name]
+        st_ty = self._fmt_line_state_type()
+        fn = ir.Function(self.module,
+                         ir.FunctionType(self.i64, [st_ty.as_pointer(), self.i64]),
+                         name=name)
+        fn.linkage = "internal"
+        entry = fn.append_basic_block("entry")
+        flush_b = fn.append_basic_block("flush")
+        write_b = fn.append_basic_block("write")
+        emptied = fn.append_basic_block("emptied")
+        failed = fn.append_basic_block("fail")
+        eio = fn.append_basic_block("eio")
+        advance = fn.append_basic_block("advance")
+        zerop = fn.append_basic_block("zerop")
+        b = ir.IRBuilder(entry)
+        stt, fd = fn.args
+        posp = b.gep(stt, [ir.Constant(self.i32, 0), ir.Constant(self.i32, 0)])
+        pos = b.load(posp)
+        bufp = b.gep(stt, [ir.Constant(self.i32, 0), ir.Constant(self.i32, 1),
+                           ir.Constant(self.i32, 0)])
+        b.branch(flush_b)
+        b.position_at_end(flush_b)
+        done = b.phi(self.i64)
+        done.add_incoming(ir.Constant(self.i64, 0), entry)
+        b.cbranch(b.icmp_signed('<', done, pos), write_b, emptied)
+        b.position_at_end(write_b)
+        off = b.gep(bufp, [done])
         saved = self.builder
         self.builder = b
         try:
-            result = self._emit_write_syscall(fd, fn.args[1], fn.args[2])
+            n = self._emit_write_syscall(fd, off, b.sub(pos, done))
         finally:
             self.builder = saved
-        b.ret(result)
+        b.cbranch(b.icmp_signed('<', n, ir.Constant(self.i64, 0)), failed, zerop)
+        b.position_at_end(zerop)
+        b.cbranch(b.icmp_unsigned('==', n, ir.Constant(self.i64, 0)), eio, advance)
+        b.position_at_end(advance)
+        nd = b.add(done, n)
+        done.add_incoming(nd, advance)
+        b.branch(flush_b)
+        b.position_at_end(emptied)
+        b.store(ir.Constant(self.i64, 0), posp)
+        b.ret(done)
+        b.position_at_end(failed)
+        b.store(ir.Constant(self.i64, 0), posp)
+        b.ret(n)
+        b.position_at_end(eio)
+        b.store(ir.Constant(self.i64, 0), posp)
+        b.ret(ir.Constant(self.i64, -5))
         return fn
 
     def _sink_write_ptr(self, sink, ptr: ir.Value, length: ir.Value):
@@ -7617,8 +7779,9 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
     def _sink_write_raw(self, sink, ptr: ir.Value, length: ir.Value):
         """Write `length` bytes at `ptr`; returns the bytes accepted."""
         if sink['kind'] == 'fd':
-            return self._emit_write_syscall(
-                ir.Constant(self.i64, sink['fd']), ptr, length)
+            return self.builder.call(
+                self._fmt_line_push_fn(),
+                [sink['line'], ir.Constant(self.i64, sink['fd']), ptr, length])
         wptr = sink['ptr']
         # The Writer's own sink, and the `len` accounting `Writer.write`
         # does (`w.len()` / `w.view()` read it), without needing the import.

@@ -67,6 +67,9 @@ EXTERNAL_DIRS = ("", "tools", "scripts")
 # reported, so this list cannot outlive its reasons.
 RITZLIB_ALLOWLIST = {
     "testlib.ritz": "the test assertion library: every importer is a test by design",
+    "fmt/line.ritz": "LineBuf, a public format_into sink for building a line "
+                     "piecewise; #5054 made plain print write once, so only its "
+                     "test and docs name it now",
 }
 
 # A `.ritz` file with one of these as a directory component, or named test_*,

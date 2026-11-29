@@ -299,6 +299,7 @@ enum SinkKind
 struct PrintSink
     kind: SinkKind
     fd: i64
+    line: i32       # Fd: the line-state slot ({i64, [256 x i8]}), AGAST #5054
     wptr: i32
     arg: *Expr
     isink: i32
@@ -676,7 +677,8 @@ fn fmt_writer_shape(s: *EmitterState, span: SrcSpan) -> WriterShape
 # The implicit Writer for an fd, built in a hidden local, `@&` it. Built
 # here rather than by calling ritzlib.fmt's stdout_writer, so a
 # self-contained program prints without importing a body it would have to
-# link. The layout is Writer's: sink, state, fd, cap, len.
+# link. The layout is Writer's: sink, state, fd, cap, len; the sink appends
+# to the print's line buffer (AGAST #5054), which one write flushes.
 fn fmt_make_fd_writer(s: *EmitterState, sink: *PrintSink, span: SrcSpan)
     let shape: WriterShape = fmt_writer_shape(s, span)
     if not shape.found
@@ -688,13 +690,13 @@ fn fmt_make_fd_writer(s: *EmitterState, sink: *PrintSink, span: SrcSpan)
     let ilen: i32 = shape.len
     let fd: i64 = sink.fd
     let p0: i32 = next_reg(s)
-    format_into(s, "  %.{p0} = getelementptr %Writer, ptr %.{slot}, i32 0, i32 {isink}\n  store ptr @__ritz_fmt_fd_sink, ptr %.{p0}\n")
+    format_into(s, "  %.{p0} = getelementptr %Writer, ptr %.{slot}, i32 0, i32 {isink}\n  store ptr @__ritz_fmt_line_sink, ptr %.{p0}\n")
     let p1: i32 = next_reg(s)
-    format_into(s, "  %.{p1} = getelementptr %Writer, ptr %.{slot}, i32 0, i32 1\n  store ptr null, ptr %.{p1}\n")
+    format_into(s, "  %.{p1} = getelementptr %Writer, ptr %.{slot}, i32 0, i32 1\n  store ptr %.{sink.line}, ptr %.{p1}\n")
     let p2: i32 = next_reg(s)
     format_into(s, "  %.{p2} = getelementptr %Writer, ptr %.{slot}, i32 0, i32 {ifd}\n  store i32 {fd}, ptr %.{p2}\n")
     let p3: i32 = next_reg(s)
-    format_into(s, "  %.{p3} = getelementptr %Writer, ptr %.{slot}, i32 0, i32 3\n  store i64 0, ptr %.{p3}\n")
+    format_into(s, "  %.{p3} = getelementptr %Writer, ptr %.{slot}, i32 0, i32 3\n  store i64 256, ptr %.{p3}\n")
     let p4: i32 = next_reg(s)
     format_into(s, "  %.{p4} = getelementptr %Writer, ptr %.{slot}, i32 0, i32 {ilen}\n  store i64 0, ptr %.{p4}\n")
     g_fmt_writer_used = true
@@ -744,7 +746,7 @@ fn fmt_writer_arg(s: *EmitterState, sink: *PrintSink, span: SrcSpan) -> *Expr
 # Returns the bytes accepted, after stopping the print if that is an error.
 fn fmt_sink_write_ptr(s: *EmitterState, sink: *PrintSink, ptr: i32, len: i32) -> i32
     let got: i32 = match sink.kind
-        SinkKind.Fd => fd_write(s, sink.fd, ptr, len)
+        SinkKind.Fd => line_push(s, sink, ptr, len)
         SinkKind.Writer => writer_write(s, sink, ptr, len)
     fmt_check(s, sink, got)
     got
@@ -759,12 +761,28 @@ fn fmt_sink_write_ptr(s: *EmitterState, sink: *PrintSink, ptr: i32, len: i32) ->
 # _fmt_check / _print_result.
 
 # The status slot, 0 until a piece fails, and the label a failure jumps to.
+# An fd sink also gets its line buffer here, before its first piece (AGAST
+# #5054), so the literal text and every Display method append into the same
+# buffer.
 fn fmt_begin_checks(s: *EmitterState, sink: *PrintSink)
     let slot: i32 = next_reg(s)
     alloca_at(s, slot, "i64", "print status")
     format_into(s, "  store i64 0, ptr %.{slot}\n")
     sink.status = slot
     sink.done = next_label(s)
+    if sink.kind == SinkKind.Fd
+        fmt_line_begin(s, sink)
+
+# The fd print's line buffer: `{i64, [256 x i8]}` (position, bytes), in a
+# hidden local, position 0.
+fn fmt_line_begin(s: *EmitterState, sink: *PrintSink)
+    let slot: i32 = next_reg(s)
+    entry_alloca_reg_begin(s, slot)
+    format_into(s, "{{i64, [256 x i8]}}  ; print line\n")
+    entry_alloca_reg_end(s)
+    let pos: i32 = next_reg(s)
+    format_into(s, "  %.{pos} = getelementptr {{i64, [256 x i8]}}, ptr %.{slot}, i32 0, i32 0\n  store i64 0, ptr %.{pos}\n")
+    sink.line = slot
 
 # Stop the print at the count register `got` if it is negative.
 fn fmt_check(s: *EmitterState, sink: *PrintSink, got: i32)
@@ -778,11 +796,18 @@ fn fmt_check(s: *EmitterState, sink: *PrintSink, got: i32)
     format_into(s, "  br i1 %.{failed}, label %L{done}, label %L{ok}\n")
     begin_block(s, ok)
 
-# Every piece was written (status 0), or one failed: the call's value.
+# The status: an fd print's one write's, or a Writer print's first failing
+# piece's -errno; 0 when every byte was accepted.
 fn fmt_end_checks(s: *EmitterState, sink: *PrintSink, span: SrcSpan) -> i32
     let slot: i32 = sink.status
     let done: i32 = sink.done
-    format_into(s, "  store i64 0, ptr %.{slot}\n  br label %L{done}\n")
+    if sink.kind == SinkKind.Fd
+        s.ir.line_helpers_used = 1
+        let got: i32 = next_reg(s)
+        format_into(s, "  %.{got} = call i64 @__ritz_fmt_line_flush(ptr %.{sink.line}, i64 {sink.fd})\n  store i64 %.{got}, ptr %.{slot}\n")
+    else
+        format_into(s, "  store i64 0, ptr %.{slot}\n")
+    format_into(s, "  br label %L{done}\n")
     begin_block(s, done)
     print_result(s, slot, span)
 
@@ -803,11 +828,13 @@ fn print_result(s: *EmitterState, slot: i32, span: SrcSpan) -> i32
     fmt_note_slots(s, call)
     emit_expr(s, call)
 
-fn fd_write(s: *EmitterState, fd: i64, ptr: i32, len: i32) -> i32
-    let pi: i32 = ir_ptrtoint_i64(s.ir.out, @s.fcx.reg_counter, ptr)
+# Append the `len` bytes at the `ptr` register to the fd print's line buffer
+# (AGAST #5054): @__ritz_fmt_line_push, which flushes the buffer when it is
+# full and returns `len`, or a failed flush's -errno.
+fn line_push(s: *EmitterState, sink: *PrintSink, ptr: i32, len: i32) -> i32
+    s.ir.line_helpers_used = 1
     let r: i32 = next_reg(s)
-    let write: StrView = syscall_write_asm()
-    format_into(s, "  %.{r} = {write}(i64 1, i64 {fd}, i64 %.{pi}, i64 %.{len})\n")
+    format_into(s, "  %.{r} = call i64 @__ritz_fmt_line_push(ptr %.{sink.line}, i64 {sink.fd}, ptr %.{ptr}, i64 %.{len})\n")
     r
 
 # The program's Writer: its sink field, then the `len` accounting ritzlib's
@@ -1161,13 +1188,13 @@ fn emit_interp_print(s: *EmitterState, sink: *PrintSink, lit: *Expr, newline: bo
 
 # Lower print/println(<literal>) to fd: its Result<(), Errno>, as ritz0.
 pub fn emit_print_literal(s: *EmitterState, fd: i64, lit: *Expr, newline: bool) -> i32
-    var sink: PrintSink = PrintSink { kind: SinkKind.Fd, fd: fd, wptr: 0, arg: null, isink: -1, ilen: -1, status: 0, done: 0 }
+    var sink: PrintSink = PrintSink { kind: SinkKind.Fd, fd: fd, line: 0, wptr: 0, arg: null, isink: -1, ilen: -1, status: 0, done: 0 }
     emit_interp_print(s, @sink, lit, newline)
 
 # Lower write/writeln(writer, <literal>): Display through the program's
 # Writer.  Its Result<(), Errno>, as print's.
 pub fn emit_write_literal(s: *EmitterState, lit: *Expr, writer_expr: *Expr, newline: bool) -> i32
-    var sink: PrintSink = PrintSink { kind: SinkKind.Writer, fd: 0, wptr: 0, arg: null, isink: -1, ilen: -1, status: 0, done: 0 }
+    var sink: PrintSink = PrintSink { kind: SinkKind.Writer, fd: 0, line: 0, wptr: 0, arg: null, isink: -1, ilen: -1, status: 0, done: 0 }
     if not fmt_explicit_writer(s, writer_expr, @sink, lit.span)
         return emit_print_zero(s)
     emit_interp_print(s, @sink, lit, newline)
@@ -1189,7 +1216,7 @@ fn emit_format_literal(s: *EmitterState, k: *FmtSink, lit: *Expr) -> i32
 # The helpers the print paths call. Emitted once, after the functions, by a
 # module that used any of them.
 pub fn emit_print_helpers(s: *EmitterState)
-    if s.ir.print_helpers_used == 0 and not g_fmt_writer_used
+    if s.ir.print_helpers_used == 0 and s.ir.line_helpers_used == 0 and not g_fmt_writer_used
         return
     let write: StrView = syscall_write_asm()
     format_into(s, "\n; print interpolation helpers (AGAST #1521, #4381), as ritz0's _emit_print_value\n")
@@ -1235,26 +1262,119 @@ pub fn emit_print_helpers(s: *EmitterState)
     format_into(s, "  %r = {write}(i64 1, i64 %fd, i64 %pi, i64 %len)\n")
     format_into(s, "  ret void\n")
     format_into(s, "}}\n")
+    if s.ir.line_helpers_used == 1 or g_fmt_writer_used
+        emit_line_push_helper(s)
+        emit_line_flush_helper(s)
     if g_fmt_writer_used
-        emit_fd_sink_helper(s)
+        emit_line_sink_helper(s)
 
-# The implicit print Writer's sink: the fd in `w.fd` (AGAST #4381).
-fn emit_fd_sink_helper(s: *EmitterState)
-    let st: *StructDef = find_struct(s, writer_type())
-    if st == null
-        return
-    let ifd: i32 = fmt_writer_field(st, "fd").unwrap_or(-1)
-    if ifd < 0
-        return
-    let write: StrView = syscall_write_asm()
-    format_into(s, "define internal i64 @__ritz_fmt_fd_sink(ptr %w, i64 %data, i64 %len)")
+# The buffered print's append: @__ritz_fmt_line_push(st, fd, data, len)
+# appends `data` to `st`'s LINE_CAP-byte buffer a byte at a time, flushing
+# it through @__ritz_fmt_line_flush when it is full; a failed flush returns
+# its -errno. Returns `len`, or a failed flush's count (AGAST #5054).
+fn emit_line_push_helper(s: *EmitterState)
+    format_into(s, "define internal i64 @__ritz_fmt_line_push(ptr %st, i64 %fd, ptr %data, i64 %len)")
     emit_no_red_zone_attr(s)
     format_into(s, " {{\n")
     format_into(s, "entry:\n")
-    format_into(s, "  %fp = getelementptr %Writer, ptr %w, i32 0, i32 {ifd}\n")
-    format_into(s, "  %f = load i32, ptr %fp\n")
-    format_into(s, "  %fd = sext i32 %f to i64\n")
-    format_into(s, "  %r = {write}(i64 1, i64 %fd, i64 %data, i64 %len)\n")
+    format_into(s, "  %posp = getelementptr {{i64, [256 x i8]}}, ptr %st, i32 0, i32 0\n")
+    format_into(s, "  %bufp = getelementptr {{i64, [256 x i8]}}, ptr %st, i32 0, i32 1, i32 0\n")
+    format_into(s, "  br label %loop\n")
+    format_into(s, "loop:\n")
+    format_into(s, "  %i = phi i64 [ 0, %entry ], [ %i1, %next ]\n")
+    format_into(s, "  %more = icmp slt i64 %i, %len\n")
+    format_into(s, "  br i1 %more, label %body, label %done\n")
+    format_into(s, "body:\n")
+    format_into(s, "  %pos = load i64, ptr %posp\n")
+    format_into(s, "  %full = icmp eq i64 %pos, 256\n")
+    format_into(s, "  br i1 %full, label %flush, label %put\n")
+    format_into(s, "flush:\n")
+    format_into(s, "  %fr = call i64 @__ritz_fmt_line_flush(ptr %st, i64 %fd)\n")
+    format_into(s, "  %ferr = icmp slt i64 %fr, 0\n")
+    format_into(s, "  br i1 %ferr, label %failed, label %put\n")
+    format_into(s, "put:\n")
+    format_into(s, "  %pos2 = phi i64 [ %pos, %body ], [ 0, %flush ]\n")
+    format_into(s, "  %off = getelementptr i8, ptr %bufp, i64 %pos2\n")
+    format_into(s, "  %chp = getelementptr i8, ptr %data, i64 %i\n")
+    format_into(s, "  %ch = load i8, ptr %chp\n")
+    format_into(s, "  store i8 %ch, ptr %off\n")
+    format_into(s, "  %pos3 = add i64 %pos2, 1\n")
+    format_into(s, "  store i64 %pos3, ptr %posp\n")
+    format_into(s, "  br label %next\n")
+    format_into(s, "next:\n")
+    format_into(s, "  %i1 = add i64 %i, 1\n")
+    format_into(s, "  br label %loop\n")
+    format_into(s, "done:\n")
+    format_into(s, "  ret i64 %len\n")
+    format_into(s, "failed:\n")
+    format_into(s, "  ret i64 %fr\n")
+    format_into(s, "}}\n\n")
+
+# The buffered print's flush: @__ritz_fmt_line_flush(st, fd) writes `st`'s
+# gathered bytes in one write (retrying a short one), empties the buffer and
+# returns the byte count, the write's -errno, or -EIO when it made no
+# progress (ritzlib's fd_sink, ritzlib.fmt.line's write_out; AGAST #5054).
+fn emit_line_flush_helper(s: *EmitterState)
+    let write: StrView = syscall_write_asm()
+    format_into(s, "define internal i64 @__ritz_fmt_line_flush(ptr %st, i64 %fd)")
+    emit_no_red_zone_attr(s)
+    format_into(s, " {{\n")
+    format_into(s, "entry:\n")
+    format_into(s, "  %posp = getelementptr {{i64, [256 x i8]}}, ptr %st, i32 0, i32 0\n")
+    format_into(s, "  %pos = load i64, ptr %posp\n")
+    format_into(s, "  %bufp = getelementptr {{i64, [256 x i8]}}, ptr %st, i32 0, i32 1, i32 0\n")
+    format_into(s, "  br label %flush\n")
+    format_into(s, "flush:\n")
+    format_into(s, "  %done = phi i64 [ 0, %entry ], [ %nd, %advance ]\n")
+    format_into(s, "  %more = icmp slt i64 %done, %pos\n")
+    format_into(s, "  br i1 %more, label %write, label %emptied\n")
+    format_into(s, "write:\n")
+    format_into(s, "  %off = getelementptr i8, ptr %bufp, i64 %done\n")
+    format_into(s, "  %count = sub i64 %pos, %done\n")
+    format_into(s, "  %pi = ptrtoint ptr %off to i64\n")
+    format_into(s, "  %n = {write}(i64 1, i64 %fd, i64 %pi, i64 %count)\n")
+    format_into(s, "  %neg = icmp slt i64 %n, 0\n")
+    format_into(s, "  br i1 %neg, label %fail, label %zerop\n")
+    format_into(s, "emptied:\n")
+    format_into(s, "  store i64 0, ptr %posp\n")
+    format_into(s, "  ret i64 %done\n")
+    format_into(s, "fail:\n")
+    format_into(s, "  store i64 0, ptr %posp\n")
+    format_into(s, "  ret i64 %n\n")
+    format_into(s, "eio:\n")
+    format_into(s, "  store i64 0, ptr %posp\n")
+    format_into(s, "  ret i64 -5\n")
+    format_into(s, "advance:\n")
+    format_into(s, "  %nd = add i64 %done, %n\n")
+    format_into(s, "  br label %flush\n")
+    format_into(s, "zerop:\n")
+    format_into(s, "  %zero = icmp eq i64 %n, 0\n")
+    format_into(s, "  br i1 %zero, label %eio, label %advance\n")
+    format_into(s, "}}\n\n")
+
+# The implicit print Writer's sink: append through @__ritz_fmt_line_push,
+# so a Display method writes into the print's line buffer, not the fd
+# (AGAST #5054). The sink's `*u8` is an i64 in ritz1's value model, so the
+# data arrives pointer-as-int and is inttoptr'd.
+fn emit_line_sink_helper(s: *EmitterState)
+    let st: *StructDef = find_struct(s, writer_type())
+    if st == null
+        return
+    let istate: i32 = fmt_writer_field(st, "state").unwrap_or(-1)
+    let ifd: i32 = fmt_writer_field(st, "fd").unwrap_or(-1)
+    if istate < 0 or ifd < 0
+        return
+    format_into(s, "define internal i64 @__ritz_fmt_line_sink(ptr %w, i64 %data, i64 %len)")
+    emit_no_red_zone_attr(s)
+    format_into(s, " {{\n")
+    format_into(s, "entry:\n")
+    format_into(s, "  %fp = getelementptr %Writer, ptr %w, i32 0, i32 {istate}\n")
+    format_into(s, "  %st = load ptr, ptr %fp\n")
+    format_into(s, "  %fd = getelementptr %Writer, ptr %w, i32 0, i32 {ifd}\n")
+    format_into(s, "  %f = load i32, ptr %fd\n")
+    format_into(s, "  %f64 = sext i32 %f to i64\n")
+    format_into(s, "  %d = inttoptr i64 %data to ptr\n")
+    format_into(s, "  %r = call i64 @__ritz_fmt_line_push(ptr %st, i64 %f64, ptr %d, i64 %len)\n")
     format_into(s, "  ret i64 %r\n")
     format_into(s, "}}\n")
 
