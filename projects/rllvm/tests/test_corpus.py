@@ -30,7 +30,12 @@ RUNS = {
     "abi": (["hosted/abi_a.ll", "hosted/abi_b.ll"], 0),
     "comdat": (["hosted/comdat_a.ll", "hosted/comdat_b.ll"], 0),
     "weak_strong": (["hosted/weak_strong.ll"], 7),
+    # The same sources through ritz0's typed-pointer dialect (#5038).
+    "hello0": (["ritz0/hello.ll"], 30),
+    "intrin_run0": (["ritz0/intrin_run.ll"], 1),
 }
+# Each ritz0 entry and the ritz1 entry built from the same source.
+RITZ0_TWINS = {"hello0": "hello", "intrin_run0": "intrin_run"}
 # The ODR functions comdat_a and comdat_b define; one copy survives a link.
 COMDAT_FUNCTIONS = ["future_poll", "shared_a$poll", "shared_b$poll"]
 # Link-only hosted entries and the disassembly each must show.
@@ -45,10 +50,13 @@ FREESTANDING = {
     "freestanding/pic.ll": (None, True),
     "freestanding/kernel.ll": ("freestanding/kernel.ld", False),
     "freestanding/large.ll": ("freestanding/linker.ld", True),
+    "ritz0/pic.ll": (None, True),
 }
 # Entries rllvm must compile: exit 2 on one is a failure, never an xfail.
 # abi_a/abi_b: the call ABI (#4804) linked against clang's object both ways.
-REQUIRED = {"hosted/abi_a.ll", "hosted/abi_b.ll"}
+# ritz0/*: the dialect every ritz0 freestanding build hands rllvm (#5038).
+REQUIRED = {"hosted/abi_a.ll", "hosted/abi_b.ll",
+            *(e.rel for e in c.entries() if e.rel.startswith("ritz0/"))}
 LINUX_SHIM = "hosted/shim.ll"
 HARLAND_SHIM = "freestanding/harland_start.ll"
 
@@ -166,7 +174,13 @@ def test_oracle_comdat_keeps_one_copy(build):
 
 # --- rllvm ----------------------------------------------------------------
 
-@pytest.mark.parametrize("name", ["hello", "intrin_run", "asm_run"])
+@pytest.mark.parametrize("name", RITZ0_TWINS)
+def test_oracle_ritz0_twin_runs_alike(oracle_runs, name):
+    # One source, two compilers: the ritz0 entry is that program.
+    assert oracle_runs[name] == oracle_runs[RITZ0_TWINS[name]]
+
+
+@pytest.mark.parametrize("name", ["hello", "intrin_run", "asm_run", *RITZ0_TWINS])
 def test_rllvm_run_matches_oracle(build, oracle_runs, rllvm, tmp_path, name):
     objs = [rllvm_compile(rllvm, rel, tmp_path) for rel in RUNS[name][0]]
     assert c.run(build.hosted(objs, f"{name}.rllvm")) == oracle_runs[name]
@@ -227,3 +241,25 @@ def test_rllvm_harland_shim_links_pic(build, rllvm, tmp_path):
     shim = rllvm_compile(rllvm, HARLAND_SHIM, tmp_path)
     build.freestanding("freestanding/pic.ll", build.clang("freestanding/pic.ll"),
                        "pic.rllvm_shim", shim=shim)
+
+
+# --- ritz0's dialect: real modules (#5038) ----------------------------------
+
+def global_symbols(obj: Path) -> tuple[set[tuple[str, int]], set[str]]:
+    """The object's defined non-local symbols, with their binding, and the
+    symbols it leaves undefined."""
+    elf = c.read_elf(obj)
+    defined = {(s.name, s.binding) for s in elf.symbols
+               if s.name and s.binding != c.STB_LOCAL and s.shndx != c.SHN_UNDEF}
+    return defined, elf.undefined()
+
+
+@pytest.mark.parametrize("rel", [e.rel for e in c.entries() if e.rel.startswith("ritz0/")])
+def test_rllvm_ritz0_symbols_match_oracle(build, rllvm, tmp_path, rel):
+    # The same definitions, bindings and imports as clang's object. clang may
+    # also import a libc memset for llvm.memset, which rllvm writes inline.
+    ours_defined, ours_undefined = global_symbols(rllvm_compile(rllvm, rel, tmp_path))
+    want_defined, want_undefined = global_symbols(build.clang(rel))
+    assert ours_defined == want_defined
+    assert ours_undefined == want_undefined - set(c.FORBIDDEN_REFS)
+    assert not ours_undefined & set(c.FORBIDDEN_REFS)

@@ -322,7 +322,9 @@ def check_relocations(obj: Path, profile: str,
     """Each relocation in `obj` the profile's row does not allow for its use.
 
     In a data section every relocation is a pointer in an initializer,
-    R_X86_64_64. In code it is the row's external-data, internal-data or
+    R_X86_64_64, except a jump table's entries: clang lowers a `switch` to a
+    `.rodata` table of PC32 offsets into `.text` (rllvm writes a compare
+    chain). In code it is the row's external-data, internal-data or
     call type, or PC32 / PLT32 against a symbol an inline-asm template names
     (`asm_syms`), or the stack protector's PC32 guard load; a GOT load names
     a symbol that is not local. No profile writes R_X86_64_32.
@@ -332,10 +334,15 @@ def check_relocations(obj: Path, profile: str,
     bad = []
     for r in read_elf(obj).relocs:
         where = f"{r.section}+{r.offset:#x} {reloc_name(r.type)} {r.symbol.name}"
-        if r.section.startswith(".eh_frame"):
+        # Unwind tables, and the DWARF clang writes from ritz0's debug
+        # metadata (rllvm writes none): neither is the code or data the
+        # table governs.
+        if r.section.startswith((".eh_frame", ".debug_")):
             continue
         if not r.exec:
-            if r.type != R_X86_64_64:
+            jump_table = (r.section.startswith(".rodata") and r.type == R_X86_64_PC32
+                          and r.symbol.name == ".text")
+            if r.type != R_X86_64_64 and not jump_table:
                 bad.append(f"{where}: data initializers are R_X86_64_64")
         elif r.type not in allowed and not (
                 r.type in ASM_TEMPLATE_RELOCS and r.symbol.name in asm_syms) \

@@ -8,7 +8,8 @@ optimizes (`is_optimized`), and a kernel-model one until its frames fit the
 kernel's stacks (`is_kernel`). Routing:
 
 * rllvm exit 0: its object is used.
-* rllvm exit 2: the input is outside rllvm's subset (all of ritz0's IR,
+* rllvm exit 2: the input is outside rllvm's subset, which takes both
+  ritz1's IR and ritz0's typed-pointer dialect (AGAST #5038,
   projects/rllvm/tests/corpus/SURVEY.md). clang compiles that file with the
   same flags, after one line naming the file and the construct.
 * rllvm exit 1, a signal or a timeout: a build failure, with no fallback
@@ -156,7 +157,7 @@ def routes_to_rllvm(flags) -> bool:
 
 
 def unsupported_construct(stderr: str) -> str:
-    """The construct an exit-2 rllvm named (`type 'metadata'`, line 11), for
+    """The construct an exit-2 rllvm named (`instruction 'invoke'`, line 11), for
     the one-line fallback notice."""
     for text in (stderr or "").splitlines():
         m = _UNSUPPORTED.match(text.strip())

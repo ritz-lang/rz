@@ -31,7 +31,7 @@ cutover's input:
 | small-pic | `indium`, every bin but `minimal_syscall` (the `pic` bins and their imports) | 75 | 75 | 0 | 0 |
 | large | `indium` `minimal_syscall` | 1 | 1 | 0 | 0 |
 
-The same packages built by ritz0 (the default `--compiler`):
+The same packages built by ritz0 (the default `--compiler`), before #5038:
 
 | Profile | Files | Accepted | Rejected | Failed |
 |---|---:|---:|---:|---:|
@@ -40,13 +40,32 @@ The same packages built by ritz0 (the default `--compiler`):
 | small-pic | 75 | 0 | 75 | 0 |
 | large | 1 | 0 | 1 | 0 |
 
+## Counts after #5038 (base `1119ebff4`, 2026-11-29)
+
+rllvm reads ritz0's llvmlite dialect (DESIGN "LLVM IR subset"). ritz0 builds,
+`-g --no-cache`:
+
+| Profile | IR | Files | Accepted | Rejected | Failed |
+|---|---|---:|---:|---:|---:|
+| hosted | rllvm's and razm's pipeline modules | 54 | 54 | 0 | 0 |
+| kernel | `harland`'s `x86_64-unknown-none-elf` modules | 169 | 169 | 0 | 0 |
+| small-pic | the shell image's userspace: `indium` but `minimal_syscall`, `rzsh`, `prism`, `harland/system` | 157 | 157 | 0 | 0 |
+| large | `indium` `minimal_syscall` | 1 | 1 | 0 | 0 |
+
+ritz1 builds of the same small-pic and large sets: 157 and 1, all accepted.
+Building `indium`, `rzsh`, `prism` and `harland/system` printed no
+`compiled by clang` line with either compiler (418 with ritz0 before), and
+none of the 158 small-pic and large objects carries the DWARF a clang object
+of ritz0's IR would: rllvm wrote each. The kernel set still goes to clang
+(`producers.is_kernel`); the survey only says rllvm would take it.
+
 ## Outcomes
 
 - **ritz1:** no construct is rejected, so none is added to the subset and no
   file stays on clang.
-- **ritz0:** every file stays on clang through the exit-2 fallback. The first
-  construct rllvm reports is one of three, all part of ritz0's dialect rather
-  than gaps in the subset:
+- **ritz0, before #5038:** every file stayed on clang through the exit-2
+  fallback. The first construct rllvm reported was one of three, all part of
+  ritz0's dialect rather than gaps in the subset:
   - `type 'metadata'`: the `llvm.dbg.declare` declaration ritz0 writes in
     every module that has locals.
   - `typed pointer '<T>*'`: any pointee other than `i8`, `i8*` and
@@ -55,12 +74,20 @@ The same packages built by ritz0 (the default `--compiler`):
     Before #4807 this exited 1 (`expected '}'`), a build failure with no
     fallback, in 18 small-pic files. It now exits 2.
 
-  Adding these would mean accepting ritz0's typed-pointer IR, and DESIGN
-  scopes the subset to ritz1's. ritz0 builds keep clang.
+  Past those three were the rest of llvmlite's spelling: quoted names
+  (`@"llvm.sadd.with.overflow.i64"`, `%"while.cond"` for `while.cond:`),
+  `getelementptr inbounds`, `declare external`, constant `bitcast`, `, !dbg`
+  after `br` and `alloca`, `switch` (a `match` on a tag) and
+  `llvm.memset.p0i8.i64`.
+- **ritz0, after #5038:** rllvm reads all of it (DESIGN "LLVM IR subset"),
+  so no ritz0 file stays on clang. `corpus/ritz0/` holds ritz0 output, from
+  the corpus sources and from `indium` (`ping`) and `harland/system`
+  (`e1000e`), which every corpus run compiles against clang.
 
 ## How the IR was produced
 
-The IR is a `--debug` build's, uncached so that every module is emitted:
+The IR is a `--debug` build's, uncached so that every module is emitted
+(`--compiler ritz0` for the ritz0 rows, the default):
 
 ```bash
 export RITZ_PATH=$PWD/projects/ritz:$PWD/projects

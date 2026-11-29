@@ -285,19 +285,21 @@ Stack alignment: at callee entry `%rsp + 8` is 16-byte aligned, because `call` p
 
 ## LLVM IR subset
 
-v1 parses and lowers the IR ritz1 emits, plus the two hand-written shims. Anything outside this subset is an error naming the construct. That file stays on clang. Growing the subset is a later change with a corpus entry, not a silent accept. The subset is closed.
+v1 parses and lowers the IR ritz1 emits, the IR ritz0 emits through llvmlite (its typed-pointer dialect, AGAST #5038), and the two hand-written shims. Anything outside this subset is an error naming the construct. That file stays on clang. Growing the subset is a later change with a corpus entry, not a silent accept. The subset is closed.
 
 ### Module
 
-`target triple`, optional `target datalayout` (empty or absent only), `comdat any`, comments, and `; ModuleID`. Named and literal struct types, packed structs, arrays `[N x T]`, vectors. Metadata (`!dbg` and other `!` records) is skipped. v1 does not emit DWARF from it.
+`target triple`, optional `target datalayout` (empty or absent only), `comdat any`, comments, and `; ModuleID`. Named and literal struct types, packed structs, arrays `[N x T]`, vectors. Metadata (`!dbg` and other `!` records, a definition's `!dbg !N`, and `, !dbg !N` after any instruction) is skipped. v1 does not emit DWARF from it. So is debug info's one intrinsic family: a `declare` of `llvm.dbg.*` (ritz0 declares `llvm.dbg.declare(metadata, metadata, metadata)` in every module with locals) and each `call void @llvm.dbg.*(metadata ...)` are dropped, and `metadata` is a type nowhere else.
 
-Types: `i1`, `i8`, `i16`, `i32`, `i64`, `float`, `double`, `ptr`, `i8*`, `i8**`, `[1 x i8]*`, `[N x T]`, structs, `<16 x i8>`, `<8 x i16>`, `<4 x i32>`, `<2 x i64>`, `<8 x i32>`, `<4 x i64>`.
+Names: llvmlite quotes every name (`@"ritz_module_1.f"`, `%".4"`, `%"while.cond"`). The quotes are spelling: `@"f"` is the symbol `f`, `%"next"` names the block `next:`, and `@"llvm.sadd.with.overflow.i64"` is that intrinsic, held to the intrinsic list like `@llvm.sadd.with.overflow.i64`. A quoted name with a `\` escape is an error. Linkage `external` may be written on a `declare` or `define`; it is the default.
 
-Typed pointers are the same 64-bit value as `ptr`. The shims spell them `i8*`, `i8**`, and `[1 x i8]*`: `@__ritz_envp` is `weak global i8**`, `main` takes `i8**` for `argv` and `envp`, `ritz_platform_page_map` returns `i8*` (`inttoptr` to `i8*`, `ret i8*`), `ritz_platform_page_unmap` and `ritz_platform_fatal` take `i8*`, and `ptrtoint` of `@__ritz_platform_nl` takes `[1 x i8]*`. ritz1's own emission of those hooks uses opaque `ptr`. An address space on either spelling is an error.
+Types: `i1`, `i8`, `i16`, `i32`, `i64`, `float`, `double`, `ptr`, any typed pointer `T*`, `[N x T]`, structs, `<16 x i8>`, `<8 x i16>`, `<4 x i32>`, `<2 x i64>`, `<8 x i32>`, `<4 x i64>`.
+
+Typed pointers are read as LLVM's own parser reads them: every `T*` is `ptr`, the same 64-bit value, whatever `T` is. ritz0 spells every pointer so (`%"struct.ritz_module_1.StrView"*`, `i64*`), and a function pointer as a pointer to a function type (`i8* (i64)*`, `i32 (i8*, ...)*`), in fields, parameters, returns, loads and calls (`call i64 (i64, i64)* @pick(...)` returns one). A function type with no `*` after it is the type of no value: it appears only as a call's explicit callee type (`call i32 (i8*, ...) @printf(...)`). The shims spell `i8*`, `i8**`, and `[1 x i8]*`; ritz1 uses opaque `ptr`. A constant `bitcast (T* @g to U*)` (ritz0's retyping of a string's address) is `@g`; a constant bitcast of anything but a pointer to a pointer is an error. An address space on either spelling is an error.
 
 ### Instructions
 
-Terminators: `ret`, `br`, `unreachable`.
+Terminators: `ret`, `br`, `switch`, `unreachable`. `switch` (ritz0's `match` on a tag) is lowered as a compare chain, case by case in order, each match taking its edge and no match the default's; clang may write a jump table for the same switch.
 
 Memory: `alloca` (an element count may be a run-time value; that block is at most 16-aligned and sits below the fixed frame, and calls after it keep `%rsp` at its floor), `load`, `store`, `getelementptr`, `load volatile`, `store volatile`, `load atomic` / `store atomic` with `seq_cst` and an explicit alignment, `cmpxchg` with `seq_cst seq_cst`, `atomicrmw` of `xchg`, `add`, `sub`, `and`, `or`, `xor` at `seq_cst`, `fence seq_cst`.
 
@@ -305,11 +307,11 @@ Integer, on scalars and on the vector types: `add`, `sub`, `mul`, `udiv`, `sdiv`
 
 Float, on `float` and `double`: `fneg`, `fadd`, `fsub`, `fmul`, `fdiv`, `fcmp` with any predicate, `fptrunc`, `fpext`, `sitofp`, `uitofp`, `fptosi`.
 
-Casts and aggregates: `bitcast`, `inttoptr`, `ptrtoint`, `extractvalue`, `insertvalue`, `extractelement`, `insertelement`, `shufflevector`, `select`, `phi`. `undef` as an `insertvalue` base. Constants: integers, floats, `null`, `zeroinitializer`, `c"..."` bytes, aggregate constants, `getelementptr` in a constant initializer.
+Casts and aggregates: `bitcast`, `inttoptr`, `ptrtoint`, `extractvalue`, `insertvalue`, `extractelement`, `insertelement`, `shufflevector`, `select`, `phi`. `undef` as an `insertvalue` base. Constants: integers, floats, `null`, `zeroinitializer`, `c"..."` bytes, aggregate constants, `getelementptr` in a constant initializer. `getelementptr inbounds`, as an instruction or a constant, is kept for printing and lowered as without `inbounds`: the address is the same, and the flag is only a promise an optimizer may use. `nuw` and `nusw` are errors.
 
 `call`, including `call asm sideeffect`. Parameter attributes that appear: `sret`, `byval`. Function attributes that appear: `alignstack(16)`, `"no-builtins"`, `sspstrong`, `noredzone`, `naked`, `cold`, `noinline`, `inlinehint`, `alwaysinline`, `noreturn`, `nounwind`, `"target-cpu"="x86-64"`, `"target-features"` whose members are a subset of `+aes`, `+pclmul`, `+sha`.
 
-Not in the subset, and an error if present: `switch`, `invoke`, `landingpad`, `resume`, `indirectbr`, `catchswitch`, `frem`, `fptoui`, `freeze`, `va_arg`, `atomicrmw` ops other than the six named, orderings other than `seq_cst`, address spaces, `i128`, `x86_fp80`, `win64cc`, and every intrinsic not named in the next section. The file that contains one stays on clang.
+Not in the subset, and an error if present: `invoke`, `landingpad`, `resume`, `indirectbr`, `catchswitch`, `frem`, `fptoui`, `freeze`, `va_arg`, `atomicrmw` ops other than the six named, orderings other than `seq_cst`, address spaces, `i128`, `x86_fp80`, `win64cc`, and every intrinsic not named in the next section. The file that contains one stays on clang.
 
 ### Intrinsics
 
@@ -332,6 +334,7 @@ Not in the subset, and an error if present: `switch`, `invoke`, `landingpad`, `r
 | `llvm.ctlz.iN` / `llvm.cttz.iN` | `(iN, i1)`. The `i1` is `false` in the IR ritz emits: a zero input returns `N`, not poison. `bsr`/`bsf` leave the destination undefined on zero, so the zero case is an explicit test (`cmov` of `N`). At 8 and 16 bits the operand is zero-extended first, and `ctlz` subtracts the extra width. No `lzcnt`/`tzcnt`, which are not baseline. No `__clz*` / `__ctz*` compiler-rt call. |
 | `llvm.ctpop.iN` | Population count, `N` in 8, 16, 32, 64. An inline shift-and-mask sequence, because `popcnt` is not baseline x86-64. No `__popcount*` compiler-rt call. |
 | `llvm.bswap.iN` | `N` is 16, 32, or 64. `bswap` at 32 and 64. At 16 bits it is `rolw $8`, because `bswap` has no defined 16-bit form. ritz does not emit `i8` (`swap_bytes` of a byte is the identity). |
+| `llvm.memset.p0i8.i64` / `llvm.memset.p0.i64` | `rep stosb`: the pointer in `%rdi`, the byte in `%al`, the length in `%rcx`. The `i1` (volatile) changes nothing: every byte is written. Inline, so no libc `memset` is called; the direction flag is clear at every call boundary. ritz0 emits it to zero a large local (`[2048 x u8]`). |
 | `llvm.fabs.f32` / `llvm.fabs.f64` | Clear the sign bit (`andps` / `andpd`). No libcall. |
 | `llvm.fptosi.sat.iN.f32` / `.f64`, `llvm.fptoui.sat.iN.f32` / `.f64` | Saturating convert. `N` is 8, 16, 32, or 64. Out of range becomes the integer minimum or maximum. NaN becomes 0 (an unordered `ucomis*` test). The range check compares the float against the bounds before converting, so `cvtt*2si`'s out-of-range value never reaches the result. `fptoui.sat.i64` subtracts 2^63 before converting values at or above 2^63. |
 
@@ -339,7 +342,7 @@ The x86 rows are the intrinsics ritz1 declares (`emit_x86_simd_intrinsic`) and t
 
 The scalar rows are the other `llvm.*` calls ritz1 emits: unwrap (`emitter_call_lower.ritz`), checked `+` `-` `*` (`emitter_expr_arith.ritz`), `rotl` / `rotr` / `clz` / `ctz` / `popcnt` / `swap_bytes` and `abs` (`emitter_expr_call.ritz`), and `x as iN` from a float (`emit_float_to_int_sat`).
 
-`llvm.memcpy`, `llvm.memset`, `llvm.memmove`, `llvm.lifetime.*`, `llvm.dbg.*`, `llvm.floor`, `llvm.ceil`, and any other `llvm.*` name are errors. ritz1 does not emit the memory intrinsics; codegen of them introduces libc or compiler-rt calls. A `.ll` that contains one stays on clang.
+`llvm.memcpy`, `llvm.memmove`, a `llvm.memset` with an `i32` length, `llvm.lifetime.*`, `llvm.floor`, `llvm.ceil`, and any other `llvm.*` name are errors (`llvm.dbg.*` is skipped, "Module"). ritz1 does not emit the memory intrinsics, and clang's codegen of them introduces libc or compiler-rt calls. A `.ll` that contains one stays on clang.
 
 ### Inline asm
 

@@ -62,9 +62,13 @@ pub fn int_value(text: StrView) -> i64
         return 0 -% n
     n
 
-# The symbol a `@name` value names.
+# The symbol a `@name` or `@"name"` value names.
 pub fn symbol_of(text: StrView) -> StrView
-    text.skip(1)
+    sigil_name(text)
+
+# Is a callee value an `llvm.*` intrinsic, however its name is quoted?
+fn is_intrinsic(v: @IrValue) -> bool
+    v.kind == ValueKind.Global and sigil_name(v.text).starts_with("llvm.")
 
 fn cc_of(pred: StrView) -> StrView
     if pred.eq("eq")
@@ -96,6 +100,7 @@ fn opcode_name(op: Opcode) -> StrView
     match op
         Opcode.Ret => "ret"
         Opcode.Br => "br"
+        Opcode.Switch => "switch"
         Opcode.Unreachable => "unreachable"
         Opcode.Alloca => "alloca"
         Opcode.Load => "load"
@@ -252,10 +257,11 @@ impl FnLower
 
     fn add_slot(self: @&FnLower, name: StrView, s: ValueSlot)
         self.slot_list.push(s)
-        self.slots.insert(name, self.slot_list.len - 1)
+        self.slots.insert(sigil_name(name), self.slot_list.len - 1)
 
+    # A local's slot, by its `%name` or `%"name"` text: one name either way.
     fn slot_of(self: @FnLower, name: StrView) -> Option<ValueSlot>
-        match self.slots.get(name)
+        match self.slots.get(sigil_name(name))
             Some(i) => Some(self.slot_list.get(i))
             None => None
 
@@ -421,7 +427,7 @@ impl FnLower
         if inst.op != Opcode.Call
             return n
         let callee: IrValue = self.value(self.operand(inst, 0))
-        if callee.kind == ValueKind.Asm or callee.text.starts_with("@llvm.")
+        if callee.kind == ValueKind.Asm or is_intrinsic(@callee)
             return n
         for k in 1..inst.count
             let vid: i64 = self.operand(inst, k)
@@ -578,16 +584,16 @@ impl FnLower
     # ------------------------------------------------------------- blocks
 
     fn block_index(self: @FnLower, label: StrView, line: i64) -> Result<i64, Fail>
-        let name: StrView = label.skip(1)
+        let name: StrView = sigil_name(label)
         for b in 0..self.f.nblocks
-            if self.m.blocks.get(self.f.first_block + b).name.eq(name)
+            if unquoted(self.m.blocks.get(self.f.first_block + b).name).eq(name)
                 return Ok(b)
         Err(fail_malformed(line, "branch to an undefined block"))
 
     # Store the values the phis at the top of block `target` take on the edge
     # from the current block into their incoming slots.
     fn phi_copies(self: @FnLower, g: @&Gen, target: i64) -> Result<(), Fail>
-        let here: StrView = self.m.blocks.get(self.f.first_block + self.block).name
+        let here: StrView = unquoted(self.m.blocks.get(self.f.first_block + self.block).name)
         let blk: Block = self.m.blocks.get(self.f.first_block + target)
         for k in 0..blk.count
             let inst: Inst = self.m.insts.get(blk.first + k)
@@ -599,7 +605,7 @@ impl FnLower
             var p: i64 = 0
             while p + 1 < inst.count
                 let from: IrValue = self.value(self.operand(@inst, p + 1))
-                if from.text.skip(1).eq(here)
+                if sigil_name(from.text).eq(here)
                     self.store_value(g, RBP, 0 - s.phi_in, self.operand(@inst, p), inst.ty)?
                     break
                 p += 2
@@ -716,6 +722,7 @@ impl FnLower
         match inst.op
             Opcode.Ret => self.lower_ret(g, inst)
             Opcode.Br => self.lower_br(g, inst)
+            Opcode.Switch => self.lower_switch(g, inst)
             Opcode.Unreachable => g.op0("ud2", OpSize.Unsized)
             Opcode.Alloca =>
                 if inst.count > 0
@@ -807,6 +814,28 @@ impl FnLower
         self.branch_to(g, t)?
         g.bind(other)?
         self.branch_to(g, f)
+
+    # switch: the value against each case in order. A match takes that
+    # case's edge (its phi copies, then the jump); no match, the default's.
+    # Both sides are loaded zero-extended to 64 bits, so `cmp` at quad width
+    # compares the iN values, a constant written negative included.
+    fn lower_switch(self: @FnLower, g: @&Gen, inst: @Inst) -> Result<(), Fail>
+        let vid: i64 = self.operand(inst, 0)
+        if self.ty_kind(self.value(vid).ty) != TypeKind.Int
+            return Err(fail_unsupported(inst.line, "switch on a value that is not an integer"))
+        let dflt: i64 = self.block_index(self.value(self.operand(inst, 1)).text, inst.line)?
+        var k: i64 = 2
+        while k + 1 < inst.count
+            let target: i64 = self.block_index(self.value(self.operand(inst, k + 1)).text, inst.line)?
+            self.load_scalar(g, RAX, vid)?
+            self.load_scalar(g, RCX, self.operand(inst, k))?
+            g.op2("cmp", OpSize.Quad, r64(RCX), r64(RAX))?
+            let other: i64 = g.new_label()
+            g.jump("jne", other)?
+            self.branch_to(g, target)?
+            g.bind(other)?
+            k += 2
+        self.branch_to(g, dflt)
 
     # A seq_cst load needs nothing extra: x86-64 never reorders a load past
     # another load (DESIGN.md "Atomics").
@@ -1433,7 +1462,7 @@ impl FnLower
             for i in 0..self.m.funcs.len
                 let f: Function = self.m.funcs.get(i)
                 let local: bool = f.linkage == Linkage.Internal or f.linkage == Linkage.Private
-                if f.name.eq(callee.text) and local and not f.is_decl
+                if sigil_name(f.name).eq(sigil_name(callee.text)) and local and not f.is_decl
                     return Ok(())
         Err(Fail { kind: FailKind.Unsupported, line: inst.line, what: string_from("256-bit vector in a call to a function that is not internal") })
 
@@ -1442,7 +1471,7 @@ impl FnLower
         let callee: IrValue = self.value(cvid)
         if callee.kind == ValueKind.Asm
             return self.lower_asm(g, inst)
-        if callee.kind == ValueKind.Global and callee.text.starts_with("@llvm.")
+        if is_intrinsic(@callee)
             return self.lower_intrinsic(g, inst, symbol_of(callee.text))
         let ret_ty: i64 = self.call_return_type(inst)
         self.check_wide_call(inst, callee, ret_ty)?

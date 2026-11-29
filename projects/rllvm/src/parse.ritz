@@ -151,35 +151,34 @@ impl IrParser
 
     # ------------------------------------------------------------------ types
 
-    # A type, never followed by `(`: only a call's return type may be (its
-    # function type, parse_fn_type). Elsewhere `T (...)` is a typed function
-    # type, as ritz0 spells a function pointer: outside the subset (#4807).
+    # A value's type. A function type is never one: it is only a pointee
+    # (`T (...)*`) or a call's explicit type (parse_call_type).
     fn parse_type(self: @&IrParser) -> Result<i64, Fail>
         let start: i64 = self.pos
         let line: i64 = self.line()
-        let ty: i64 = self.parse_ret_type()?
-        if self.at_punct("(")
-            var what = string_from(self.span_from(start))
-            what.push_str(" (...)")
-            return Err(unsupported_at(line, named("function type", what.as_view())))
+        let ty: i64 = self.parse_call_type()?
+        if self.m.types.get(ty).kind == TypeKind.Func
+            return Err(unsupported_at(line, named("function type", self.span_from(start))))
         Ok(ty)
 
-    # A type that a `(` may follow: a call's return type.
-    fn parse_ret_type(self: @&IrParser) -> Result<i64, Fail>
-        let start: i64 = self.pos
+    # A type, or a function type `T (params)`: what a call names. Pointers
+    # are LLVM's typed-pointer text read as its parser reads it (#5038):
+    # every `T*` is `ptr` whatever T is, ritz0's `%"struct.M.StrView"*` and
+    # `i8* (i64)*` included, so a function type followed by `*` is a pointer
+    # too. Only a function type with no `*` after it stays a Func.
+    fn parse_call_type(self: @&IrParser) -> Result<i64, Fail>
         let line: i64 = self.line()
         var ty: i64 = self.parse_base_type()?
         while true
             if self.at_word("addrspace")
                 return Err(unsupported_at(line, string_from("address space")))
-            if not self.at_punct("*")
+            if self.at_punct("*")
+                self.pos += 1
+                ty = TY_PTR
+            else if self.at_punct("(")
+                ty = self.parse_fn_type(ty)?
+            else
                 break
-            self.pos += 1
-            let base: StrView = self.span_from(start)
-            let spelled: StrView = base.take(base.len - 1)
-            if not (spelled.eq("i8") or spelled.eq("i8*") or spelled.eq("[1 x i8]"))
-                return Err(unsupported_at(line, named("typed pointer", base)))
-            ty = TY_PTR
         Ok(ty)
 
     fn parse_base_type(self: @&IrParser) -> Result<i64, Fail>
@@ -339,6 +338,8 @@ impl IrParser
             return self.parse_const_gep(ty)
         if w.eq("ptrtoint")
             return self.parse_const_ptrtoint(ty)
+        if w.eq("bitcast")
+            return self.parse_const_bitcast(ty)
         if is_value_word(w)
             return Err(unsupported_at(t.line, named("constant", w)))
         Err(malformed_at(t.line, "expected a constant"))
@@ -363,8 +364,11 @@ impl IrParser
     fn parse_const_gep(self: @&IrParser, ty: i64) -> Result<i64, Fail>
         let line: i64 = self.line()
         self.pos += 1
-        if self.at_word("inbounds")
-            return Err(unsupported_at(line, named("getelementptr", "inbounds")))
+        # `inbounds` only adds a no-wrap promise for an optimizer; the address
+        # is the same, so it is kept for printing and lowered as without it.
+        let inbounds: bool = self.eat_word("inbounds")
+        if self.at_word("nuw") or self.at_word("nusw")
+            return Err(unsupported_at(line, named("getelementptr", self.cur_text())))
         self.expect_punct("(")?
         let src_ty: i64 = self.parse_type()?
         var ops = vec_new<i64>()
@@ -373,6 +377,7 @@ impl IrParser
         self.expect_punct(")")?
         var v = value_new(ValueKind.Gep, ty, "")
         v.src_ty = src_ty
+        v.inbounds = inbounds
         v.first = self.m.value_lists.len
         v.count = ops.len
         for i in 0..ops.len
@@ -393,6 +398,21 @@ impl IrParser
         v.count = 1
         self.m.value_lists.push(opnd)
         Ok(self.add(v))
+
+    # bitcast (T* v to U*) in a constant: ritz0's retyping of a string's
+    # address to `i8*`. Every pointer is `ptr`, so it is the operand itself;
+    # a bitcast of anything else is outside the subset.
+    fn parse_const_bitcast(self: @&IrParser, ty: i64) -> Result<i64, Fail>
+        let line: i64 = self.line()
+        self.pos += 1
+        self.expect_punct("(")?
+        let opnd: i64 = self.parse_typed_value()?
+        self.expect_word("to")?
+        let to: i64 = self.parse_type()?
+        self.expect_punct(")")?
+        if self.m.values.get(opnd).ty != TY_PTR or to != TY_PTR or ty != TY_PTR
+            return Err(unsupported_at(line, named("constant", "bitcast")))
+        Ok(opnd)
 
     # ------------------------------------------------------- param attributes
 
@@ -608,6 +628,9 @@ impl IrParser
         let head: Token = self.bump()
         let is_decl: bool = self.text(head).eq("declare")
         let linkage: Linkage = self.parse_linkage()?
+        if linkage == Linkage.External
+            # `declare external`: llvmlite spells the default linkage out.
+            self.eat_word("external")
         self.reject_pre_type_words()?
         let ret_ty: i64 = self.parse_type()?
         let nt: Token = self.tok()
@@ -615,8 +638,14 @@ impl IrParser
             return Err(self.fail_here("expected a function name"))
         self.pos += 1
         let name: StrView = self.text(nt)
-        if name.starts_with("@llvm.") and not intrinsic_allowed(name.skip(1))
-            return Err(unsupported_at(nt.line, named("intrinsic", name.skip(1))))
+        let bare: StrView = sigil_name(name)
+        if is_decl and debug_intrinsic(bare)
+            # Debug info is metadata, which rllvm skips (DESIGN.md "Module"):
+            # the declaration goes with the calls parse_inst drops.
+            self.skip_metadata_line()
+            return Ok(())
+        if bare.starts_with("llvm.") and not intrinsic_allowed(bare)
+            return Err(unsupported_at(nt.line, named("intrinsic", bare)))
         self.expect_punct("(")?
         var params = vec_new<Param>()
         var variadic: bool = false
@@ -742,7 +771,7 @@ impl IrParser
 
     # `comdat` or `comdat($name)`: a group of one, named for the function.
     fn parse_fn_comdat(self: @&IrParser, f: @&Function, line: i64) -> Result<(), Fail>
-        var cname: StrView = f.name.skip(1)
+        var cname: StrView = sigil_name(f.name)
         if self.eat_punct("(")
             let c: Token = self.tok()
             if c.kind != Tok.Comdat
@@ -750,7 +779,7 @@ impl IrParser
             self.pos += 1
             self.expect_punct(")")?
             let given: StrView = self.text(c)
-            if not given.skip(1).eq(cname)
+            if not sigil_name(given).eq(cname)
                 var what = named("comdat", given)
                 what.push_str(" on function '")
                 what.push_str(f.name)
@@ -759,7 +788,7 @@ impl IrParser
         var declared: bool = false
         for i in 0..self.m.comdats.len
             let cd: ComdatDef = self.m.comdats.get(i)
-            if cd.name.skip(1).eq(cname)
+            if sigil_name(cd.name).eq(cname)
                 declared = true
         if not declared
             return Err(malformed_at(line, "comdat has no $name = comdat any"))
@@ -819,6 +848,11 @@ impl IrParser
             return Err(unsupported_at(t.line, named("flag", w)))
         Ok(())
 
+    # A `,` that another operand follows, not a `, !dbg !N` attachment
+    # (skip_attachments), which ritz0 writes after every instruction.
+    fn at_operand_comma(self: @IrParser) -> bool
+        self.at_punct(",") and self.tok_at(1).kind != Tok.Meta
+
     # `, align N` if present.
     fn opt_align(self: @&IrParser) -> Result<i64, Fail>
         if self.at_punct(",") and self.tok_at(1).kind == Tok.Word and self.text(self.tok_at(1)).eq("align")
@@ -837,7 +871,7 @@ impl IrParser
             return Err(self.fail_here("expected an instruction"))
         let w: StrView = self.text(ot)
         self.pos += 1
-        var inst = Inst { op: Opcode.Ret, line: line, name: name, ty: -1, first: 0, count: 0, idx_first: 0, idx_count: 0, pred: "", align: 0, is_volatile: false, is_atomic: false }
+        var inst = Inst { op: Opcode.Ret, line: line, name: name, ty: -1, first: 0, count: 0, idx_first: 0, idx_count: 0, pred: "", align: 0, is_volatile: false, is_atomic: false, inbounds: false }
         var ops = vec_new<i64>()
         if w.eq("ret")
             if not self.eat_word("void")
@@ -845,10 +879,26 @@ impl IrParser
         else if w.eq("br")
             inst.op = Opcode.Br
             ops.push(self.parse_typed_value()?)
-            if self.eat_punct(",")
+            if self.at_operand_comma()
+                self.pos += 1
                 ops.push(self.parse_typed_value()?)
                 self.expect_punct(",")?
                 ops.push(self.parse_typed_value()?)
+        else if w.eq("switch")
+            # switch T v, label %default [ T c, label %dest ... ]: ritz0's
+            # `match` on a tag. The cases may span lines.
+            inst.op = Opcode.Switch
+            ops.push(self.parse_typed_value()?)
+            self.expect_punct(",")?
+            ops.push(self.parse_typed_value()?)
+            self.expect_punct("[")?
+            while not self.at_punct("]")
+                if self.tok().kind == Tok.Eof
+                    return Err(self.fail_here("expected ']'"))
+                ops.push(self.parse_typed_value()?)
+                self.expect_punct(",")?
+                ops.push(self.parse_typed_value()?)
+            self.expect_punct("]")?
         else if w.eq("unreachable")
             inst.op = Opcode.Unreachable
         else if w.eq("alloca")
@@ -856,7 +906,7 @@ impl IrParser
             inst.ty = self.parse_type()?
             # `, <ty> <n>`: an element count, a value when it is not a
             # constant (a run-time-sized block).
-            if self.at_punct(",") and not (self.tok_at(1).kind == Tok.Word and self.text(self.tok_at(1)).eq("align"))
+            if self.at_operand_comma() and not (self.tok_at(1).kind == Tok.Word and self.text(self.tok_at(1)).eq("align"))
                 self.pos += 1
                 ops.push(self.parse_typed_value()?)
             inst.align = self.opt_align()?
@@ -878,7 +928,9 @@ impl IrParser
             self.atomic_tail(@&inst, line)?
         else if w.eq("getelementptr")
             inst.op = Opcode.Gep
-            if self.at_word("inbounds") or self.at_word("nuw") or self.at_word("nusw")
+            # `inbounds`: as in parse_const_gep, kept and lowered as without it.
+            inst.inbounds = self.eat_word("inbounds")
+            if self.at_word("nuw") or self.at_word("nusw")
                 return Err(unsupported_at(line, named("getelementptr", self.cur_text())))
             inst.ty = self.parse_type()?
             while self.at_punct(",") and self.tok_at(1).kind != Tok.Meta
@@ -1004,6 +1056,11 @@ impl IrParser
             if not w.eq("call")
                 return Err(unsupported_at(line, named("call marker", w)))
             inst.op = Opcode.Call
+            if name.len == 0 and self.at_word("void") and self.tok_at(1).kind == Tok.Global and debug_intrinsic(sigil_name(self.text(self.tok_at(1))))
+                # `call void @llvm.dbg.declare(metadata ...)`: debug info,
+                # skipped as its declaration is (parse_function).
+                self.skip_metadata_line()
+                return Ok(())
             self.parse_call(@&inst, @&ops)?
         else
             return Err(unsupported_at(line, named("instruction", w)))
@@ -1104,10 +1161,10 @@ impl IrParser
         let line: i64 = inst.line
         self.reject_flags()?
         self.reject_pre_type_words()?
-        let ret_ty: i64 = self.parse_ret_type()?
-        inst.ty = ret_ty
-        if self.at_punct("(")
-            inst.ty = self.parse_fn_type(ret_ty)?
+        inst.ty = self.parse_call_type()?
+        var ret_ty: i64 = inst.ty
+        if self.m.types.get(inst.ty).kind == TypeKind.Func
+            ret_ty = self.m.types.get(inst.ty).elem
         var indirect: bool = false
         if self.eat_word("asm")
             ops.push(self.parse_inline_asm(line)?)
@@ -1116,8 +1173,9 @@ impl IrParser
             if c.kind == Tok.Local or (c.kind == Tok.Word and self.text(c).eq("null"))
                 indirect = true
             let callee: StrView = self.text(c)
-            if c.kind == Tok.Global and callee.starts_with("@llvm.") and not intrinsic_allowed(callee.skip(1))
-                return Err(unsupported_at(line, named("intrinsic", callee.skip(1))))
+            let cname: StrView = sigil_name(callee)
+            if c.kind == Tok.Global and cname.starts_with("llvm.") and not intrinsic_allowed(cname)
+                return Err(unsupported_at(line, named("intrinsic", cname)))
             ops.push(self.parse_value(TY_PTR)?)
         self.expect_punct("(")?
         var wide: bool = self.has_wide_vector(ret_ty)
@@ -1187,6 +1245,12 @@ impl IrParser
 # Parse a whole file.
 pub fn parse_ir(src: StrView) -> Result<Module, Fail>
     var p = IrParser { src: src, toks: lex(src), pos: 0, m: module_new(), comdats_used: vec_new<StrView>() }
+    # A `\XX` escape in a quoted name would need decoding before it is a
+    # symbol; neither compiler writes one, so it stays on clang.
+    for i in 0..p.toks.len
+        let t: Token = p.toks.get(i)
+        if t.kind == Tok.Global and p.text(t).find_byte('\\') < t.len
+            return Err(unsupported_at(t.line, named("escaped name", p.text(t))))
     p.parse_module()?
     for i in 0..p.m.types.len
         let t: Type = p.m.types.get(i)

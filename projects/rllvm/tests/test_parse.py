@@ -38,12 +38,18 @@ def clang_canonical(path: Path, out: Path) -> str:
                         *target, str(path), "-o", str(out)],
                        check=True, capture_output=True, text=True, timeout=120)
     assert "warning" not in r.stderr, f"{path}: {r.stderr}"
+    # The parser skips metadata, so it goes from both sides: records, `,
+    # !dbg !N` attachments, a definition's `!dbg !N`, and the `#dbg_declare`
+    # records clang makes of ritz0's llvm.dbg.declare calls.
     keep = []
     for line in out.read_text().splitlines():
         if line.startswith(("; ModuleID", "source_filename", "!")):
             continue
-        keep.append(re.sub(r", ![\w.]+ !\d+", "", line))
-    return "\n".join(keep)
+        if line.lstrip().startswith("#dbg_"):
+            continue
+        line = re.sub(r", ![\w.]+ !\d+", "", line)
+        keep.append(re.sub(r" !dbg !\d+", "", line))
+    return "\n".join(keep).rstrip("\n")
 
 
 def test_corpus_is_present():
@@ -93,7 +99,6 @@ def fn(body: str, sig: str = "define void @f()") -> str:
 
 # (module text, construct). The offending line carries `; <-`.
 REJECT = {
-    "switch": (fn("  switch i32 0, label %entry [ i32 1, label %entry ] ; <-"), "instruction 'switch'"),
     "invoke": (fn("  invoke void @g() to label %entry unwind label %entry ; <-"), "instruction 'invoke'"),
     "landingpad": (fn("  %l = landingpad { ptr, i32 } cleanup ; <-"), "instruction 'landingpad'"),
     "resume": (fn("  resume { ptr, i32 } undef ; <-"), "instruction 'resume'"),
@@ -122,22 +127,22 @@ REJECT = {
     "i24": (fn("  %r = add i24 0, 1 ; <-"), "type 'i24'"),
     "float vector": (fn("  %r = fadd <4 x float> zeroinitializer, zeroinitializer ; <-"), "type '<4 x float>'"),
     "odd vector": (fn("  %r = add <2 x i32> zeroinitializer, zeroinitializer ; <-"), "type '<2 x i32>'"),
-    "typed pointer": (fn("  %r = load i32, i32* null ; <-"), "typed pointer 'i32*'"),
-    # ritz0 spells a function pointer as a typed function type (#4807).
-    "function type field": (HEAD + "%T = type {i8* (i64)*, i64} ; <-\n", "function type 'i8* (...)'"),
-    "function type param": (HEAD + "declare void @f(i32 (i8*, i64)*) ; <-\n", "function type 'i32 (...)'"),
+    # A typed pointer is `ptr`, and `T (...)*` a pointer to a function type
+    # (#5038, test_ritz0_dialect.py); a function type with no `*` is no
+    # value's type.
+    "function type field": (HEAD + "%T = type {i8 (i64), i64} ; <-\n", "function type 'i8 (i64)'"),
+    "function type param": (HEAD + "declare void @f(i32 (i8*, i64)) ; <-\n", "function type 'i32 (i8*, i64)'"),
     "opaque": (HEAD + "%T = type opaque ; <-\n", "type 'opaque'"),
     "win64cc define": (HEAD + "define win64cc void @f() { ; <-\nentry:\n  ret void\n}\n", "calling convention 'win64cc'"),
     "win64cc call": (fn("  call win64cc void @g() ; <-"), "calling convention 'win64cc'"),
     "fastcc": (HEAD + "declare fastcc void @f() ; <-\n", "calling convention 'fastcc'"),
     "memcpy": (HEAD + "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1) ; <-\n", "intrinsic 'llvm.memcpy.p0.p0.i64'"),
-    "memset": (HEAD + "declare void @llvm.memset.p0.i64(ptr, i8, i64, i1) ; <-\n", "intrinsic 'llvm.memset.p0.i64'"),
+    "memset i32": (HEAD + "declare void @llvm.memset.p0.i32(ptr, i8, i32, i1) ; <-\n", "intrinsic 'llvm.memset.p0.i32'"),
     "lifetime": (HEAD + "declare void @llvm.lifetime.start.p0(i64, ptr) ; <-\n", "intrinsic 'llvm.lifetime.start.p0'"),
-    "dbg": (HEAD + "declare void @llvm.dbg.declare(metadata, metadata, metadata) ; <-\n", "intrinsic 'llvm.dbg.declare'"),
     "floor": (HEAD + "declare double @llvm.floor.f64(double) ; <-\n", "intrinsic 'llvm.floor.f64'"),
     "bswap.i8": (HEAD + "declare i8 @llvm.bswap.i8(i8) ; <-\n", "intrinsic 'llvm.bswap.i8'"),
     "ctpop.i128 name": (HEAD + "declare i64 @llvm.ctpop.i65(i64) ; <-\n", "intrinsic 'llvm.ctpop.i65'"),
-    "undeclared intrinsic call": (fn("  call void @llvm.memset.p0.i64(ptr null, i8 0, i64 1, i1 false) ; <-"), "intrinsic 'llvm.memset.p0.i64'"),
+    "undeclared intrinsic call": (fn("  call void @llvm.memmove.p0.p0.i64(ptr null, ptr null, i64 1, i1 false) ; <-"), "intrinsic 'llvm.memmove.p0.p0.i64'"),
     "x86 avx2": (HEAD + "declare <4 x i64> @llvm.x86.avx2.pshuf.b(<4 x i64>, <4 x i64>) ; <-\n", "intrinsic 'llvm.x86.avx2.pshuf.b'"),
     "target-features": (HEAD + 'define void @f() "target-features"="+sha,+avx2" { ; <-\nentry:\n  ret void\n}\n', "target-features '+avx2'"),
     "target-cpu": (HEAD + 'define void @f() "target-cpu"="skylake" { ; <-\nentry:\n  ret void\n}\n', "target-cpu 'skylake'"),
@@ -147,7 +152,8 @@ REJECT = {
     "noalias param": (HEAD + "declare void @f(ptr noalias) ; <-\n", "parameter attribute 'noalias'"),
     "zeroext param": (HEAD + "declare void @f(i8 zeroext) ; <-\n", "parameter attribute 'zeroext'"),
     "noundef ret": (HEAD + "declare noundef i32 @f() ; <-\n", "return attribute 'noundef'"),
-    "inbounds": (fn("  %r = getelementptr inbounds i8, ptr null, i64 1 ; <-"), "getelementptr 'inbounds'"),
+    "gep nuw": (fn("  %r = getelementptr nuw i8, ptr null, i64 1 ; <-"), "getelementptr 'nuw'"),
+    "const gep nusw": (HEAD + "@g = global [2 x i8] zeroinitializer\n@p = global ptr getelementptr nusw ([2 x i8], ptr @g, i64 0, i64 1) ; <-\n", "getelementptr 'nusw'"),
     "nsw": (fn("  %r = add nsw i32 0, 1 ; <-"), "flag 'nsw'"),
     "exact": (fn("  %r = udiv exact i32 4, 2 ; <-"), "flag 'exact'"),
     "fast-math": (fn("  %r = fadd fast double 1.0, 2.0 ; <-"), "flag 'fast'"),
@@ -190,10 +196,10 @@ def test_unsupported_construct_exits_2(rllvm_bin, tmp_path, name):
 
 def test_rllvm_ir_rejects_like_rllvm(rllvm_ir_bin, tmp_path):
     src = tmp_path / "bad.ll"
-    src.write_text(REJECT["switch"][0])
+    src.write_text(REJECT["invoke"][0])
     p = run([rllvm_ir_bin, str(src)])
     assert p.returncode == 2, p
-    assert f"{src}:5: unsupported: instruction 'switch'" in p.stderr
+    assert f"{src}:5: unsupported: instruction 'invoke'" in p.stderr
 
 
 @pytest.mark.parametrize("text, message", [
