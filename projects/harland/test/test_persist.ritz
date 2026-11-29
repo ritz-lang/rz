@@ -17,13 +17,13 @@ import ritzlib.option
 import goliath.hosted { memory_store_new }
 import goliath.blob_id { blob_id_zero }
 import goliath.blob_store { MemoryBlobStore, memory_store_free }
-import goliath.namespace { Namespace, namespace_new, namespace_read, namespace_exists, namespace_stat, namespace_write, namespace_mkdir, namespace_mkdir_mode, NsStat }
+import goliath.namespace { Namespace, namespace_new, namespace_read, namespace_exists, namespace_stat, namespace_write, namespace_write_mode, namespace_mkdir, namespace_mkdir_mode, NsStat }
 import goliath.block_store { BlockDevice, block_store_load }
 import goliath.error { ErrorCode }
 import syscall.errno { Errno }
 import fs.vfs { O_WRONLY, O_CREAT, O_TRUNC, O_EXCL, O_SYNC }
 import fs.open_plan { WriteMode, OpenPlan, open_plan }
-import fs.persist { Persist, SaveGate, FileCommit, RemoveKind, persist_new, persist_save, persist_flush_pending, persist_commit, persist_commit_durable, persist_mkdir, persist_remove, remove_entry }
+import fs.persist { Persist, SaveGate, FileCommit, RemoveKind, persist_new, persist_save, persist_flush_pending, persist_commit, persist_commit_durable, persist_mkdir, persist_remove, remove_entry, persist_rename, rename_entry }
 import fs.route { Route, Tree, route, route_is_var, TMP_DIR, TMP_MODE }
 
 # ============================================================================
@@ -542,6 +542,74 @@ fn test_persist_remove_under_fault_persist_changes_nothing() -> i32
     p.fault_persist = true
     assert errno_is(persist_remove(@p, "/f", RemoveKind.File), Errno.Io)
     assert reads(@(*r).ns, "/f", "data")
+    assert not p.pending
+    rig_end(r)
+    0
+
+# ============================================================================
+# Renaming a file: ritz1's atomic cache writes (AGAST #4959)
+# ============================================================================
+
+# rename_entry moves a file in either tree: its bytes, mode and modified time
+# to `to`, replacing a file there; `from` is gone. Directories, missing
+# paths and a missing target directory are refused, changing nothing.
+[[test]]
+fn test_rename_entry_moves_and_replaces_a_file() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    let new_bytes: Span<u8> = span_from_strview("new")
+    let old_bytes: Span<u8> = span_from_strview("old")
+    assert namespace_mkdir(@ns, "/d") == ErrorCode.Ok
+    assert namespace_write_mode(@ns, "/d/f.tmp.7", @new_bytes, 384, 42) == ErrorCode.Ok
+    assert namespace_write(@ns, "/d/f", @old_bytes) == ErrorCode.Ok
+    assert rename_entry(@ns, "/d/f.tmp.7", "/d/f").is_ok()
+    assert not namespace_exists(@ns, "/d/f.tmp.7")
+    assert reads(@ns, "/d/f", "new")
+    match namespace_stat(@ns, "/d/f")
+        Ok(st) =>
+            assert st.mode == 384 and st.modified == 42
+        Err(_) => return 1
+    # to a new name, in another directory of the tree
+    assert namespace_mkdir(@ns, "/e") == ErrorCode.Ok
+    assert rename_entry(@ns, "/d/f", "/e/g").is_ok()
+    assert reads(@ns, "/e/g", "new")
+    assert not namespace_exists(@ns, "/d/f")
+    # onto itself: nothing changes
+    assert rename_entry(@ns, "/e/g", "/e/g").is_ok()
+    assert reads(@ns, "/e/g", "new")
+    # refusals
+    assert errno_is(rename_entry(@ns, "/d", "/x"), Errno.IsDir)
+    assert errno_is(rename_entry(@ns, "/e/g", "/d"), Errno.IsDir)
+    assert errno_is(rename_entry(@ns, "/gone", "/x"), Errno.NoEnt)
+    assert errno_is(rename_entry(@ns, "/e/g", "/nodir/x"), Errno.NoEnt)
+    assert reads(@ns, "/e/g", "new")
+    assert namespace_exists(@ns, "/d")
+    memory_store_free(@store)
+    0
+
+# A rename in the subtree is a plain commit: moved at once, the save owed,
+# and the next image has the file under its new name only. A refused one, or
+# one under fault-persist, changes nothing and owes nothing.
+[[test]]
+fn test_persist_rename_is_owed_a_save() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = rig_persist(r)
+    assert plain(@p, "/f.tmp", "data").is_ok()
+    assert persist_save(@p).is_ok()
+    assert persist_rename(@p, "/f.tmp", "/f").is_ok()
+    assert reads(@(*r).ns, "/f", "data")
+    assert not namespace_exists(@(*r).ns, "/f.tmp")
+    assert p.pending
+    assert persist_flush_pending(@p).is_ok()
+    assert image_reads(@(*r).dev, "/f", "data")
+    assert image_reads(@(*r).dev, "/f.tmp", "")
+    assert errno_is(persist_rename(@p, "/f.tmp", "/g"), Errno.NoEnt)
+    assert not p.pending
+    p.fault_persist = true
+    assert errno_is(persist_rename(@p, "/f", "/g"), Errno.Io)
+    assert reads(@(*r).ns, "/f", "data")
+    assert not namespace_exists(@(*r).ns, "/g")
     assert not p.pending
     rig_end(r)
     0

@@ -1,0 +1,213 @@
+# proc_ctl_test: Harland's monotonic clock, sleeping, and a bounded wait on
+# a child (AGAST #4959, Buddhafinger M7.5: ritz-lsp kills a ritz1 check
+# still running at its deadline).
+#
+# Through the portable APIs ritz-lsp uses, ritzlib.timer, ritzlib.time and
+# ritzlib.command, the same calls ritzlib/tests/test_command.ritz makes on
+# Linux:
+#
+#   1  now_nanos() is the monotonic clock (ClockGettime 94): it moves
+#      forward; CLOCK_REALTIME is Err(Inval), as Harland has no wall clock
+#   2  sleep_ms(50) (Nanosleep 93) sleeps at least 50 ms, and not seconds
+#   3  /bin/spin, which never makes a syscall: try_wait is None while it
+#      runs; kill (92) stops it and wait collects 137
+#   4  /bin/cat asleep on a pipe we hold open: try_wait None, then kill
+#      wakes and stops it: 137
+#   5  /bin/true: try_wait (WaitNohang 91) collects its 0 once, and wait
+#      has nothing left (Err(Child)); kill of the collected child and of a
+#      pid that is no child of ours (init's, 1) is Err(Srch)
+#   6  rzsh -c cat, asleep in wait (wait_for_child) on its cat, which sleeps
+#      on our pipe: kill stops the waiting parent too, 137; closing the
+#      pipe then lets the orphaned cat exit
+#
+# Exit 0 only if every claim held; each failure has its own code.
+
+import ritzlib.strview { StrView }
+import ritzlib.option
+import ritzlib.result
+import ritzlib.fd
+import ritzlib.command
+import ritzlib.timer { now_nanos, clock_gettime, CLOCK_MONOTONIC, CLOCK_REALTIME }
+import ritzlib.time { sleep_ms }
+
+const NS_PER_MS: i64 = 1000000
+
+fn fail(step: i32, what: StrView) -> i32
+    print("[proc_ctl_test] FAIL: {what}\n")
+    step
+
+fn new_pipe() -> Option<Pipe>
+    match pipe()
+        Ok(p) => Some(p)
+        Err(e) =>
+            print("[proc_ctl_test] pipe() failed: {e.code()}\n")
+            None
+
+# try_wait()'s answer as one number: the code, -1 for None, -1000 - errno.
+fn try_of(child: @&Child) -> i32
+    match child.try_wait()
+        Ok(o) => o.unwrap_or(-1)
+        Err(e) => -1000 - e.code()
+
+# wait()'s exit code, or -1000 - errno.
+fn wait_of(child: @&Child) -> i32
+    match child.wait()
+        Ok(code) => code
+        Err(e) => -1000 - e.code()
+
+# kill()'s answer as one number: 0, or the errno.
+fn kill_of(child: @Child) -> i32
+    match child.kill()
+        Ok(_) => 0
+        Err(e) => e.code()
+
+# 1: the clock.
+fn clock() -> i32
+    let a: i64 = now_nanos()
+    if a <= 0
+        return fail(10, "now_nanos() is not a time since boot")
+    var spin: i64 = 0
+    var b: i64 = now_nanos()
+    while b == a and spin < 1000000
+        spin += 1
+        b = now_nanos()
+    if b <= a
+        return fail(11, "the monotonic clock did not move forward")
+    match clock_gettime(CLOCK_MONOTONIC)
+        Ok(ts) =>
+            if ts.tv_sec < 0 or ts.tv_nsec < 0 or ts.tv_nsec >= 1000000000
+                return fail(12, "CLOCK_MONOTONIC's timespec is not normalised")
+        Err(_) => return fail(12, "CLOCK_MONOTONIC failed")
+    match clock_gettime(CLOCK_REALTIME)
+        Ok(_) => return fail(13, "CLOCK_REALTIME answered with no wall clock")
+        Err(e) =>
+            if e.code() != 22
+                return fail(13, "CLOCK_REALTIME is not Err(Inval)")
+    0
+
+# 2: sleeping.
+fn sleeping() -> i32
+    let t0: i64 = now_nanos()
+    sleep_ms(50)
+    let slept: i64 = now_nanos() - t0
+    if slept < 50 * NS_PER_MS
+        return fail(20, "sleep_ms(50) returned early")
+    if slept > 5000 * NS_PER_MS
+        return fail(21, "sleep_ms(50) slept seconds")
+    0
+
+# 3: kill a child running in ring 3 (its stdout into a pipe, off the console).
+fn kill_running() -> i32
+    var out: Pipe = Pipe { read: fd_adopt(-1), write: fd_adopt(-1) }
+    match new_pipe()
+        Some(p) => out = p
+        None => return 30
+    let args: [1]StrView = ["spin"]
+    var cmd: Command = command("/bin/spin", @args)
+    cmd.stdout_to(@out.write)
+    var child: Child = match cmd.spawn()
+        Ok(c) => c
+        Err(_) => return fail(31, "spawn /bin/spin")
+    out.write.close()
+    sleep_ms(20)
+    if try_of(@&child) != -1
+        return fail(32, "try_wait on a running child was not None")
+    if kill_of(@child) != 0
+        return fail(33, "kill of a running child")
+    if wait_of(@&child) != 137
+        return fail(34, "a killed child's exit was not 137")
+    out.read.close()
+    0
+
+# 4: kill a child asleep in a pipe read.
+fn kill_sleeping() -> i32
+    var inp: Pipe = Pipe { read: fd_adopt(-1), write: fd_adopt(-1) }
+    match new_pipe()
+        Some(p) => inp = p
+        None => return 40
+    let args: [1]StrView = ["cat"]
+    var cmd: Command = command("/bin/cat", @args)
+    cmd.stdin_from(@inp.read)
+    var child: Child = match cmd.spawn()
+        Ok(c) => c
+        Err(_) => return fail(41, "spawn /bin/cat")
+    inp.read.close()
+    # Our write end stays open: cat sleeps for bytes that never come.
+    sleep_ms(20)
+    if try_of(@&child) != -1
+        return fail(42, "try_wait on a sleeping child was not None")
+    if kill_of(@child) != 0
+        return fail(43, "kill of a sleeping child")
+    if wait_of(@&child) != 137
+        return fail(44, "a killed sleeping child's exit was not 137")
+    inp.write.close()
+    0
+
+# 5: try_wait collects an exit, once; kill finds no child where there is none.
+fn collect_once() -> i32
+    let args: [1]StrView = ["true"]
+    var child: Child = match command("/bin/true", @args).spawn()
+        Ok(c) => c
+        Err(_) => return fail(50, "spawn /bin/true")
+    let t0: i64 = now_nanos()
+    var code: i32 = try_of(@&child)
+    while code == -1 and now_nanos() - t0 < 5000 * NS_PER_MS
+        sleep_ms(5)
+        code = try_of(@&child)
+    if code != 0
+        return fail(51, "try_wait did not collect /bin/true's 0")
+    if wait_of(@&child) != -1000 - 10
+        return fail(52, "wait after try_wait collected was not Err(Child)")
+    if kill_of(@child) != 3
+        return fail(53, "kill of a collected child was not Err(Srch)")
+    let init: Child = Child { pid: 1, waited: false }
+    if kill_of(@init) != 3
+        return fail(54, "kill of a pid that is no child (init) was not Err(Srch)")
+    0
+
+# 6: kill a parent asleep in wait on its own child.
+fn kill_waiting() -> i32
+    var inp: Pipe = Pipe { read: fd_adopt(-1), write: fd_adopt(-1) }
+    match new_pipe()
+        Some(p) => inp = p
+        None => return 60
+    let args: [3]StrView = ["rzsh", "-c", "cat"]
+    var cmd: Command = command("/bin/rzsh", @args)
+    cmd.stdin_from(@inp.read)
+    var child: Child = match cmd.spawn()
+        Ok(c) => c
+        Err(_) => return fail(61, "spawn /bin/rzsh")
+    inp.read.close()
+    # rzsh spawns cat, which inherits our pipe and sleeps on it; rzsh sleeps
+    # in wait for cat.
+    sleep_ms(100)
+    if try_of(@&child) != -1
+        return fail(62, "try_wait on a waiting rzsh was not None")
+    if kill_of(@child) != 0
+        return fail(63, "kill of a parent asleep in wait")
+    if wait_of(@&child) != 137
+        return fail(64, "a killed waiting parent's exit was not 137")
+    inp.write.close()
+    0
+
+pub fn main() -> i32
+    var rc: i32 = clock()
+    if rc != 0
+        return rc
+    rc = sleeping()
+    if rc != 0
+        return rc
+    rc = kill_running()
+    if rc != 0
+        return rc
+    rc = kill_sleeping()
+    if rc != 0
+        return rc
+    rc = collect_once()
+    if rc != 0
+        return rc
+    rc = kill_waiting()
+    if rc != 0
+        return rc
+    print("[proc_ctl_test] ok: clock, sleep, try_wait, kill, kill in wait\n")
+    0

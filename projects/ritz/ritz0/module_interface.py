@@ -105,6 +105,24 @@ _FINGERPRINT_FILES = ("tokens.py", "lexer.py", "parser.py", "ritz_ast.py",
                       "module_interface.py")
 
 
+def symbol_file_key(path: str) -> str:
+    """What a private fn's symbol hashes for its defining file (AGAST #4626).
+
+    cas.file_anchor's key: `pkg/<name>/<path>` below the nearest directory
+    holding a `ritz-package.toml` (an installed package, AGAST #4863), the
+    path below the nearest one holding a `.git` (a checkout or a worktree),
+    whichever is nearer, else the resolved absolute path.  Two worktrees, or
+    two installs of a package, therefore name a file's private fns alike, so
+    the artifact store, which keys such a module by the same name, may serve
+    one's object to the other, and a package's prebuilt archive defines the
+    symbols an importer's generic instances call.  A file outside both keeps
+    its absolute path, and the store adds it to the key
+    (build_pipeline._cas_key).  ritz1's diag_symbol_file_key computes the
+    same key.
+    """
+    return cas.file_anchor(os.path.realpath(path))[1]
+
+
 def enabled() -> bool:
     return os.environ.get(DISABLE_ENV, "") in ("", "0")
 

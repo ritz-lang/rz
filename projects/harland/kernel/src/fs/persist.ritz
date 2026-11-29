@@ -30,7 +30,7 @@ import ritzlib.result
 import ritzlib.option
 import syscall.errno { Errno }
 import fs.open_plan { WriteMode }
-import goliath.namespace { Namespace, NsStat, namespace_exists, namespace_stat, namespace_write_at, namespace_write_mode, namespace_mkdir, namespace_delete, namespace_fork, namespace_adopt, namespace_drop }
+import goliath.namespace { Namespace, NsStat, namespace_exists, namespace_stat, namespace_read, namespace_write_at, namespace_write_mode, namespace_mkdir, namespace_delete, namespace_fork, namespace_adopt, namespace_drop }
 import goliath.block_store { BlockDevice, block_store_save }
 import goliath.error { ErrorCode }
 
@@ -198,6 +198,40 @@ pub fn remove_entry(ns: *Namespace, path: StrView, kind: RemoveKind) -> Result<(
     if not st.is_dir and kind == RemoveKind.Dir
         return Err(Errno.NotDir)
     persist_checked(namespace_delete(ns, path))
+
+# Move the file at `from` to `to` in `ns`, either tree (AGAST #4959),
+# replacing a file at `to`: its bytes, mode and modified time move with it
+# (the blob gains `to`'s reference before `from` drops its own, so nothing
+# is copied). IsDir if either path is a directory, NoEnt if `from` or `to`'s
+# directory is missing. `from` == `to` is Ok and changes nothing.
+pub fn rename_entry(ns: *Namespace, from: StrView, to: StrView) -> Result<(), Errno>
+    let st: NsStat = match namespace_stat(ns, from)
+        Ok(found) => found
+        Err(code) => return persist_checked(code)
+    if st.is_dir
+        return Err(Errno.IsDir)
+    match namespace_stat(ns, to)
+        Ok(dst) =>
+            if dst.is_dir
+                return Err(Errno.IsDir)
+        Err(_) => pass
+    if from.eq(to)
+        return Ok(())
+    let data: Span<u8> = namespace_read(ns, from)
+    persist_checked(namespace_write_mode(ns, to, @data, st.mode, st.modified))?
+    persist_checked(namespace_delete(ns, from))
+
+# rename_entry in the subtree, moved now and owed a save. Nothing is owed
+# when the rename is refused.
+pub fn persist_rename(p: *Persist, from: StrView, to: StrView) -> Result<(), Errno>
+    gate_enter(@(*p).gate)?
+    var r: Result<(), Errno> = Err(Errno.Io)
+    if not (*p).fault_persist
+        r = rename_entry((*p).ns, from, to)
+    if r.is_ok()
+        (*p).pending = true
+    gate_leave(@(*p).gate)
+    r
 
 # Remove `path` from the subtree, gone now and owed a save. Nothing is owed
 # when the remove is refused.

@@ -812,14 +812,17 @@ def test_reap_check_enters_sys_exit_impl_on_the_pid_kernel_stack():
     assert "process_kill_current" not in reap
 
 
-def test_mark_exit_is_not_kill_current_and_no_wait_loop_grows_the_check():
+def test_mark_exit_is_not_kill_current_and_wait_for_child_stops_for_it():
     process = _code(KERNEL_SRC / "syscall" / "runtime" / "process.ritz")
     mark = process.split("pub fn process_mark_exit", 1)[1].split("\npub fn ", 1)[0]
     assert re.search(r"\bproc_mark_exit\(", mark)
     assert "process_kill_current" not in mark and "sys_exit_impl" not in mark
-    # round-3 item 15: wait_for_child, the tty read and BLOCK_IRQ don't check it
+    # kill (#4959) marks any child, so a parent asleep in wait_for_child
+    # stops waiting when marked, or it re-blocks forever and never reaches
+    # reap_if_marked (proc_ctl_test step 6 boots it). The tty read and
+    # BLOCK_IRQ still don't check it (round-3 item 15).
     wait = process.split("fn wait_for_child", 1)[1].split("\nfn ", 1)[0]
-    assert "proc_reap" not in wait and "PROC_REAP" not in wait
+    assert re.search(r"while st == PROC_CHILD_LIVE and not proc_reap_pending\(proc_current\(\)\)", wait)
     for rel in ("proc/sched.ritz", "tty/fg.ritz"):
         p = KERNEL_SRC / rel
         if p.exists():

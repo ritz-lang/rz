@@ -12,6 +12,10 @@
 #   5-9   write, read back, list, unlink and miss a file under /tmp
 #   10-13 rmdir: NotEmpty, NotDir, IsDir for unlink, then the empty one goes
 #   14    leave a file in /tmp, and mark it in /var, for the next boot's step 4
+#   15-17 rename (AGAST #4959, ritz1's atomic cache writes): a file over
+#         another, which then reads the moved bytes, the old name gone;
+#         NoEnt for a missing file, IsDir for a directory, Xdev (18) into
+#         /var (another tree) when it is mounted
 #
 # The last boot's file is marked in /var/tmp_test.mark (the persistent
 # subtree): when the mark is there, the boot before this one left
@@ -19,7 +23,7 @@
 # line then says "after a reboot", which tools/test_tier1_boot.sh requires of
 # a second boot of the same storage disk.
 
-import ritzlib.fs { stat, read_file, write_file, unlink, rmdir, mkdir, sync, temp_dir, list_dir, path_exists, mode_is_dir }
+import ritzlib.fs { stat, read_file, write_file, unlink, rmdir, mkdir, rename, sync, temp_dir, list_dir, path_exists, mode_is_dir }
 import ritzlib.os.env { env_get }
 import ritzlib.errno { Errno }
 import ritzlib.option
@@ -36,6 +40,8 @@ const DIR: StrView = "/tmp/tmp_test.dir"
 const INNER: StrView = "/tmp/tmp_test.dir/inner"
 const LEFT: StrView = "/tmp/tmp_test.left"
 const MARK: StrView = "/var/tmp_test.mark"
+const MOVED: StrView = "/tmp/tmp_test.moved"
+const VAR_MOVED: StrView = "/var/tmp_test.moved"
 
 fn fail(step: i32, what: StrView) -> i32
     print("[tmp_test] FAIL step {step}: {what}\n")
@@ -51,6 +57,12 @@ fn fails_with(r: Result<i32, Errno>, want: Errno) -> bool
     match r
         Ok(_) => false
         Err(e) => e.code() == want.code()
+
+# Whether the rename `r` failed with errno `code`.
+fn rename_fails_with(r: Result<(), Errno>, code: i32) -> bool
+    match r
+        Ok(_) => false
+        Err(e) => e.code() == code
 
 # Whether listing /tmp names `name`.
 fn tmp_lists(name: StrView) -> bool
@@ -123,6 +135,32 @@ pub fn main() -> i32
     if path_exists(DIR) or tmp_lists("tmp_test.dir")
         return fail(13, "the removed directory is still there")
 
+    # 15. rename moves a file over another: the bytes move, the name goes.
+    match write_file(FILE, "moved bytes")
+        Ok(_) => pass
+        Err(_) => return fail(15, "write_file of the file to move failed")
+    match write_file(MOVED, "old bytes")
+        Ok(_) => pass
+        Err(_) => return fail(15, "write_file of the file to replace failed")
+    if rename(FILE, MOVED).is_err()
+        return fail(15, "rename over a file failed")
+    if not reads_back(MOVED, "moved bytes") or path_exists(FILE)
+        return fail(15, "after the rename the new name does not hold the bytes, or the old name is there")
+    # 16. What it refuses: a missing file, a directory, another tree.
+    if not rename_fails_with(rename(FILE, MOVED), 2)
+        return fail(16, "rename of a missing file is not NoEnt")
+    if mkdir(DIR, DIR_MODE).is_err()
+        return fail(16, "mkdir under /tmp failed")
+    if not rename_fails_with(rename(DIR, FILE), 21) or not rename_fails_with(rename(MOVED, DIR), 21)
+        return fail(16, "rename of or onto a directory is not IsDir")
+    if path_exists("/var/boots") and not rename_fails_with(rename(MOVED, VAR_MOVED), 18)
+        return fail(16, "rename from /tmp into /var is not Xdev")
+    if not reads_back(MOVED, "moved bytes")
+        return fail(16, "a refused rename changed the file")
+    # 17. Clean up.
+    if unlink(MOVED).is_err() or rmdir(DIR).is_err()
+        return fail(17, "removing the renamed file and the directory failed")
+
     # 14. Leave a file for the next boot to miss. The mark is durable: sync.
     match write_file(LEFT, "left by the last boot")
         Ok(_) => pass
@@ -135,7 +173,7 @@ pub fn main() -> i32
             return fail(14, "sync of the /var mark failed")
 
     if rebooted
-        print("[tmp_test] PASS: /tmp write, read, list, remove; empty after a reboot\n")
+        print("[tmp_test] PASS: /tmp write, read, list, remove, rename; empty after a reboot\n")
     else
-        print("[tmp_test] PASS: /tmp write, read, list, remove\n")
+        print("[tmp_test] PASS: /tmp write, read, list, remove, rename\n")
     0

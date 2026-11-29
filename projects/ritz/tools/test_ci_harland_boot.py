@@ -237,11 +237,11 @@ WRITE_EMPTY_OK = r"[test] write_empty_test ... [write_empty_test] PASS: /tmp and
 STAT_OK = r"[test] stat_test ... [stat_test] PASS: /tmp and /var\nPASS (exit=0)\n"
 # indium's dir_test listed /var as well as /tmp (AGAST #4947).
 DIR_OK = r"[test] dir_test ... [dir_test] PASS: /tmp and /var\nPASS (exit=0)\n"
-# indium's tmp_test: TMPDIR, the 01777 RAM-only /tmp, write/read/list/remove
+# indium's tmp_test: TMPDIR, the 01777 RAM-only /tmp, write/read/list/remove/rename
 # there (AGAST #4957). A first boot of its disk; a reboot adds "empty after
 # a reboot", which tools/test_tier1_boot.sh requires of grub-reboot and
 # kvm-reboot.
-TMP_OK = r"[test] tmp_test ... [tmp_test] PASS: /tmp write, read, list, remove\nPASS (exit=0)\n"
+TMP_OK = r"[test] tmp_test ... [tmp_test] PASS: /tmp write, read, list, remove, rename\nPASS (exit=0)\n"
 # The native boot's virtio-blk is modern-only and offers 1024-entry queues;
 # the driver must take the MMIO transport and cap the queue (AGAST #3576).
 BLK_MODERN = r"[virtio-blk] Device 0 initialized (64 MB, modern, queue 256)\n"
@@ -852,7 +852,7 @@ def test_no_tmp_test_pass_fails(tree):
     failed = r"[test] tmp_test ... [tmp_test] FAIL step 1: no TMPDIR in the environment\nFAIL (expected 0, got 1)\n"
     r = _run(tree, PASSED.replace(TMP_OK, failed))
     assert r.returncode == 1, r.stdout + r.stderr
-    assert "FAIL (native): no '[tmp_test] PASS: /tmp write, read, list, remove'" in r.stdout
+    assert "FAIL (native): no '[tmp_test] PASS: /tmp write, read, list, remove, rename'" in r.stdout
 
 
 @pytest.mark.integration
