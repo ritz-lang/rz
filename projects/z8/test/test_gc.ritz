@@ -1,0 +1,239 @@
+# gc tests: mark-sweep collection over a reference graph.
+
+import lib.gc { GcError, Trace, collect, enqueue }
+import lib.heap { Heap, Handle, heap_new }
+import ritzlib.gvec { Vec, vec_new }
+
+const LIMIT: i64 = 4096
+const PAYLOAD: i64 = 64
+
+# One reference in the test object model: `source` holds `target`.
+struct Edge
+    source: Handle
+    target: Handle
+
+# The test object model: the reference graph the collector traces. The real
+# object kinds implement Trace when they land; this fake owns only edges.
+struct Graph
+    edges: Vec<Edge>
+
+fn graph_new() -> Graph
+    Graph { edges: vec_new<Edge>() }
+
+impl Graph
+    fn link(self: @&Graph, source: Handle, target: Handle)
+        self.edges.push(Edge { source: source, target: target })
+
+impl Trace for Graph
+    fn trace(self: @&Graph, h: Handle, store: @&Heap, gray: @&Vec<Handle>)
+        for i in 0..self.edges.len
+            let edge: Edge = self.edges[i]
+            if edge.source.eq(h)
+                enqueue(store, gray, edge.target)
+
+# Allocate `n` entries of `bytes`, skipping any that the cap refuses. A
+# builder, not a helper that asserts: the test bounds the result itself.
+fn alloc_n(store: @&Heap, n: i64, bytes: i64) -> Vec<Handle>
+    var out: Vec<Handle> = vec_new<Handle>()
+    for i in 0..n
+        match store.allocate(bytes)
+            Ok(h) => out.push(h)
+            Err(_) => pass
+    out
+
+fn rooted(store: @&Heap, h: Handle) -> bool
+    match store.add_root(h)
+        Ok(_) => true
+        Err(_) => false
+
+fn released(store: @&Heap, h: Handle) -> bool
+    match store.release(h)
+        Ok(_) => true
+        Err(_) => false
+
+[[test]]
+fn test_gc_collects_an_unrooted_object() -> i32
+    var store: Heap = heap_new(LIMIT)
+    var graph: Graph = graph_new()
+    let handles: Vec<Handle> = alloc_n(@&store, 1, PAYLOAD)
+    if handles.len != 1
+        assert false, "the test store has room"
+        return 1
+    match collect(@&store, @&graph)
+        Ok(freed) =>
+            assert freed == 1, "the unrooted entry is swept"
+            pass
+        Err(_) =>
+            assert false, "the gray stack reserves"
+            pass
+    match store.deref(handles[0])
+        Ok(_) =>
+            assert false, "a collected handle is stale"
+            pass
+        Err(_) => pass
+    assert store.used_bytes() == 0, "the swept size is returned"
+    assert store.live_count() == 0, "no live entries"
+    0
+
+[[test]]
+fn test_gc_keeps_a_rooted_object() -> i32
+    var store: Heap = heap_new(LIMIT)
+    var graph: Graph = graph_new()
+    let handles: Vec<Handle> = alloc_n(@&store, 1, PAYLOAD)
+    if handles.len != 1 or not rooted(@&store, handles[0])
+        assert false, "the test store allocates and roots"
+        return 1
+    match collect(@&store, @&graph)
+        Ok(freed) =>
+            assert freed == 0, "a root is not collected"
+            pass
+        Err(_) =>
+            assert false, "the gray stack reserves"
+            pass
+    match store.deref(handles[0])
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a root survives"
+            pass
+    assert store.live_count() == 1, "one live entry"
+    0
+
+[[test]]
+fn test_gc_keeps_objects_reachable_from_a_root() -> i32
+    var store: Heap = heap_new(LIMIT)
+    var graph: Graph = graph_new()
+    let handles: Vec<Handle> = alloc_n(@&store, 2, PAYLOAD)
+    if handles.len != 2 or not rooted(@&store, handles[0])
+        assert false, "the test store allocates and roots"
+        return 1
+    graph.link(handles[0], handles[1])
+    match collect(@&store, @&graph)
+        Ok(freed) =>
+            assert freed == 0, "both reachable entries survive"
+            pass
+        Err(_) =>
+            assert false, "the gray stack reserves"
+            pass
+    match store.deref(handles[0])
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the root survives"
+            pass
+    match store.deref(handles[1])
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "an entry reachable from a root survives"
+            pass
+    assert store.live_count() == 2, "two live entries"
+    0
+
+[[test]]
+fn test_gc_collects_an_unrooted_cycle() -> i32
+    var store: Heap = heap_new(LIMIT)
+    var graph: Graph = graph_new()
+    let handles: Vec<Handle> = alloc_n(@&store, 2, PAYLOAD)
+    if handles.len != 2
+        assert false, "the test store allocates"
+        return 1
+    graph.link(handles[0], handles[1])
+    graph.link(handles[1], handles[0])
+    match collect(@&store, @&graph)
+        Ok(freed) =>
+            assert freed == 2, "both entries of the cycle are swept"
+            pass
+        Err(_) =>
+            assert false, "the gray stack reserves"
+            pass
+    match store.deref(handles[0])
+        Ok(_) =>
+            assert false, "the first cycle entry is stale"
+            pass
+        Err(_) => pass
+    match store.deref(handles[1])
+        Ok(_) =>
+            assert false, "the second cycle entry is stale"
+            pass
+        Err(_) => pass
+    assert store.live_count() == 0, "the cycle leaves nothing live"
+    0
+
+[[test]]
+fn test_gc_keeps_a_cycle_reachable_from_a_root() -> i32
+    var store: Heap = heap_new(LIMIT)
+    var graph: Graph = graph_new()
+    let handles: Vec<Handle> = alloc_n(@&store, 2, PAYLOAD)
+    if handles.len != 2 or not rooted(@&store, handles[0])
+        assert false, "the test store allocates and roots"
+        return 1
+    graph.link(handles[0], handles[1])
+    graph.link(handles[1], handles[0])
+    match collect(@&store, @&graph)
+        Ok(freed) =>
+            assert freed == 0, "a rooted cycle is live"
+            pass
+        Err(_) =>
+            assert false, "the gray stack reserves"
+            pass
+    match store.deref(handles[1])
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the cycle entry is reachable through the root"
+            pass
+    assert store.live_count() == 2, "both cycle entries are live"
+    0
+
+[[test]]
+fn test_gc_ignores_a_stale_edge() -> i32
+    var store: Heap = heap_new(LIMIT)
+    var graph: Graph = graph_new()
+    let handles: Vec<Handle> = alloc_n(@&store, 2, PAYLOAD)
+    if handles.len != 2 or not released(@&store, handles[1])
+        assert false, "the test store allocates and releases"
+        return 1
+    graph.link(handles[0], handles[1])
+    if not rooted(@&store, handles[0])
+        assert false, "the test root roots"
+        return 1
+    match collect(@&store, @&graph)
+        Ok(freed) =>
+            assert freed == 0, "the stale edge names nothing"
+            pass
+        Err(_) =>
+            assert false, "the gray stack reserves"
+            pass
+    match store.deref(handles[1])
+        Ok(_) =>
+            assert false, "the released entry stays gone"
+            pass
+        Err(_) => pass
+    assert store.live_count() == 1, "only the live root remains"
+    0
+
+[[test]]
+fn test_gc_stress_keeps_the_live_heap_bounded() -> i32
+    var store: Heap = heap_new(PAYLOAD * 2)
+    var graph: Graph = graph_new()
+    for i in 0..500
+        store.clear_roots()
+        match store.allocate(PAYLOAD)
+            Ok(h) =>
+                if not rooted(@&store, h)
+                    assert false, "the fresh entry roots"
+                    return 1
+            Err(_) =>
+                assert false, "collecting each round keeps the cap free"
+                return 1
+        match collect(@&store, @&graph)
+            Ok(_) => pass
+            Err(_) =>
+                assert false, "the gray stack reserves"
+                pass
+        assert store.used_bytes() == PAYLOAD, "only the root stays charged"
+        assert store.live_count() == 1, "one live entry each round"
+        assert store.slot_count() <= 2, "the free list bounds the table"
+    0
+
+[[test]]
+fn test_gc_error_describes_each_failure() -> i32
+    assert GcError.OutOfMemory.describe().len() > 0, "OutOfMemory"
+    0

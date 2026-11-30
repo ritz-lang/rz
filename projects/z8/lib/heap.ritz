@@ -1,0 +1,277 @@
+# heap: the z8 object table. A handle is an index into one slot table, never
+# an address, so a moving collector can arrive later without changing a
+# caller. Nothing outside this module and gc.ritz sees a slot address.
+# See docs/DESIGN.md §5.1, §5.2 and §5.4.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.string { String, string_new }
+
+# The largest generation a slot can hold. A slot that reaches it is retired:
+# its index is never reused, so a handle cannot outlive the entry it named.
+# The same policy as ritzlib.arena, kept local because importing that module
+# clashes with this one's Handle and slot_holds in the flat namespace.
+const GENERATION_MAX: i64 = 9223372036854775807
+
+# The generation a freed slot takes next, or None when the slot is retired.
+fn next_generation(current: i64) -> Option<i64>
+    if current < GENERATION_MAX
+        Some(current + 1)
+    else
+        None
+
+# Why a heap operation was refused.
+pub enum HeapError
+    BadSize(i64)                                # the requested size is negative
+    LimitExceeded                               # an allocation would pass the cap
+        requested: i64                          # the bytes asked for
+        limit: i64                              # max_heap_bytes
+    OutOfMemory                                 # the table or root set cannot grow
+    StaleHandle                                 # freed, reused, or never allocated
+    AlreadyRooted                               # add_root on a handle already rooted
+    NotRooted                                   # remove_root on a handle that is not a root
+
+impl HeapError
+    # A sentence naming the failure, for a diagnostic.
+    pub fn describe(self: HeapError) -> String
+        var out: String = string_new()
+        match self
+            BadSize(n) => format_into(@&out, "allocation size {n} is negative")
+            LimitExceeded { requested, limit } =>
+                format_into(@&out, "{requested} bytes would pass the {limit}-byte cap")
+            OutOfMemory => format_into(@&out, "the heap is out of memory")
+            StaleHandle => format_into(@&out, "the handle is stale")
+            AlreadyRooted => format_into(@&out, "the handle is already rooted")
+            NotRooted => format_into(@&out, "the handle is not rooted")
+        out
+
+# One entry of the object table: its size, whether it is live, whether the
+# collector has marked it, and the generation that ties it to its handles.
+# A freed slot keeps its bytes until `allocate` overwrites them.
+pub struct Slot
+    generation: i64
+    live: bool
+    marked: bool
+    bytes: i64
+
+impl Slot
+    # The payload size this entry was allocated with.
+    pub fn bytes(self: @Slot) -> i64
+        self.bytes
+
+    # The generation this slot currently holds.
+    pub fn generation(self: @Slot) -> i64
+        self.generation
+
+# A handle to one entry of the object table: a copy type, free to store and
+# pass. It resolves only while its slot is live and still holds this
+# generation, so a freed or reused slot is a StaleHandle rather than
+# whatever is stored there next.
+pub struct Handle
+    index: i64
+    generation: i64
+
+impl Handle
+    # The slot index this handle names.
+    pub fn index(self: @Handle) -> i64
+        self.index
+
+    # The generation its slot must still hold for the handle to resolve.
+    pub fn generation(self: @Handle) -> i64
+        self.generation
+
+    # True when both handles name the same entry.
+    pub fn eq(self: @Handle, other: Handle) -> bool
+        self.index == other.index and self.generation == other.generation
+
+# The object table: every slot, the free list, the embedder's roots and the
+# allocation cap.
+pub struct Heap
+    slots: Vec<Slot>
+    free: Vec<i64>          # indices of slots `allocate` may reuse
+    roots: Vec<Handle>      # the handle table: entries the embedder keeps alive
+    used_bytes: i64
+    max_bytes: i64
+    live: i64
+
+# True when `index` names a live slot that still holds `generation`.
+fn slot_holds(slots: @Vec<Slot>, index: i64, generation: i64) -> bool
+    if index < 0 or index >= slots.len
+        return false
+    slots[index].live and slots[index].generation == generation
+
+# A live, unmarked slot starting at `generation` with `bytes` charged.
+fn live_slot(generation: i64, bytes: i64) -> Slot
+    Slot { generation: generation, live: true, marked: false, bytes: bytes }
+
+# An empty table that refuses an allocation passing `max_bytes`.
+pub fn heap_new(max_bytes: i64) -> Heap
+    let cap: i64 = if max_bytes < 0 then 0 else max_bytes
+    Heap {
+        slots: vec_new<Slot>(),
+        free: vec_new<i64>(),
+        roots: vec_new<Handle>(),
+        used_bytes: 0,
+        max_bytes: cap,
+        live: 0
+    }
+
+# The entry pointers below are sound: each index is bounds-checked against
+# `slots` first, and nothing pushes to `slots` while a pointer is live (a
+# freed slot pushes to `free`, a different buffer).
+impl Heap
+    # Store an entry of `bytes` and return its handle. The cap is checked
+    # before anything is allocated: a request past it is LimitExceeded and
+    # leaves the heap unchanged. A negative size is BadSize and a failed
+    # table growth is OutOfMemory. The new entry is live, unrooted and
+    # unmarked.
+    pub fn allocate(self: @&Heap, bytes: i64) -> Result<Handle, HeapError>
+        if bytes < 0
+            return Err(HeapError.BadSize(bytes))
+        if bytes > self.max_bytes - self.used_bytes
+            return Err(HeapError.LimitExceeded { requested: bytes, limit: self.max_bytes })
+        if self.free.len > 0
+            let index: i64 = self.free.pop()
+            let slot: *Slot = self.slots.get_ptr(index)
+            let generation: i64 = slot.generation
+            self.slots.set(index, live_slot(generation, bytes))
+            self.used_bytes = self.used_bytes + bytes
+            self.live = self.live + 1
+            return Ok(Handle { index: index, generation: generation })
+        let index: i64 = self.slots.len
+        if not self.slots.push(live_slot(0, bytes))
+            return Err(HeapError.OutOfMemory)
+        self.used_bytes = self.used_bytes + bytes
+        self.live = self.live + 1
+        Ok(Handle { index: index, generation: 0 })
+
+    # The entry `h` names, lent for as long as `self`, or StaleHandle once
+    # its slot is freed or reused.
+    pub fn deref(self: @Heap, h: Handle) -> Result<@Slot, HeapError>
+        if not slot_holds(@self.slots, h.index, h.generation)
+            return Err(HeapError.StaleHandle)
+        Ok(@self.slots[h.index])
+
+    # Retire `h` immediately, returning its bytes to the cap: the embedder
+    # dropping a value it held. StaleHandle when `h` does not resolve. The
+    # retired slot's generation moves on, so `h` never resolves again.
+    pub fn release(self: @&Heap, h: Handle) -> Result<(), HeapError>
+        if not slot_holds(@self.slots, h.index, h.generation)
+            return Err(HeapError.StaleHandle)
+        let slot: *Slot = self.slots.get_ptr(h.index)
+        let generation: i64 = slot.generation
+        let bytes: i64 = slot.bytes
+        slot.live = false
+        slot.marked = false
+        slot.bytes = 0
+        self.used_bytes = self.used_bytes - bytes
+        self.live = self.live - 1
+        self.forget_root(h)
+        match next_generation(generation)
+            Some(next) =>
+                slot.generation = next
+                self.free.push(h.index)
+            None => pass
+        Ok(())
+
+    # Make `h` a root, so collection keeps it alive: the embedder's handle
+    # table. StaleHandle when `h` does not resolve, AlreadyRooted when it is
+    # already a root, OutOfMemory when the root set cannot grow.
+    pub fn add_root(self: @&Heap, h: Handle) -> Result<(), HeapError>
+        if not slot_holds(@self.slots, h.index, h.generation)
+            return Err(HeapError.StaleHandle)
+        for i in 0..self.roots.len
+            if self.roots[i].eq(h)
+                return Err(HeapError.AlreadyRooted)
+        if not self.roots.push(h)
+            return Err(HeapError.OutOfMemory)
+        Ok(())
+
+    # Drop `h` from the root set, leaving it collectable. StaleHandle when
+    # `h` does not resolve, NotRooted when it is not a root.
+    pub fn remove_root(self: @&Heap, h: Handle) -> Result<(), HeapError>
+        if not slot_holds(@self.slots, h.index, h.generation)
+            return Err(HeapError.StaleHandle)
+        for i in 0..self.roots.len
+            if self.roots[i].eq(h)
+                self.roots.remove_at(i)
+                return Ok(())
+        Err(HeapError.NotRooted)
+
+    # Empty the root set. The embedder sets its roots anew each collection.
+    pub fn clear_roots(self: @&Heap)
+        self.roots.clear()
+
+    # Bytes currently charged to live entries.
+    pub fn used_bytes(self: @&Heap) -> i64
+        self.used_bytes
+
+    # Slots in the table, live and free.
+    pub fn slot_count(self: @&Heap) -> i64
+        self.slots.len
+
+    # Live entries.
+    pub fn live_count(self: @&Heap) -> i64
+        self.live
+
+    # Roots currently held.
+    pub fn root_count(self: @&Heap) -> i64
+        self.roots.len
+
+    # The root at `i`, or None outside 0..root_count.
+    pub fn root_at(self: @&Heap, i: i64) -> Option<Handle>
+        if i < 0 or i >= self.roots.len
+            return None
+        Some(self.roots[i])
+
+    # A slot dropped from the root set when it is released.
+    fn forget_root(self: @&Heap, h: Handle)
+        var i: i64 = self.roots.len - 1
+        while i >= 0
+            if self.roots[i].eq(h)
+                self.roots.remove_at(i)
+            i = i - 1
+
+    # --- Collector primitives: gc.collect is the only caller. ---
+
+    # Clear every mark bit. The collector calls this before marking.
+    pub fn clear_marks(self: @&Heap)
+        for i in 0..self.slots.len
+            let slot: *Slot = self.slots.get_ptr(i)
+            slot.marked = false
+
+    # Mark `h` when it resolves and is unmarked. True when this call marked
+    # it, so the collector enqueues each reachable entry once. A stale handle
+    # marks nothing.
+    pub fn try_mark(self: @&Heap, h: Handle) -> bool
+        if not slot_holds(@self.slots, h.index, h.generation)
+            return false
+        let slot: *Slot = self.slots.get_ptr(h.index)
+        if slot.marked
+            return false
+        slot.marked = true
+        true
+
+    # Free every live unmarked entry, clearing the marks of the survivors.
+    # Returns how many entries were freed. Call after marking.
+    pub fn sweep(self: @&Heap) -> i64
+        var freed: i64 = 0
+        for i in 0..self.slots.len
+            let slot: *Slot = self.slots.get_ptr(i)
+            if slot.live and not slot.marked
+                let generation: i64 = slot.generation
+                let bytes: i64 = slot.bytes
+                slot.live = false
+                slot.marked = false
+                slot.bytes = 0
+                self.used_bytes = self.used_bytes - bytes
+                self.live = self.live - 1
+                match next_generation(generation)
+                    Some(next) =>
+                        slot.generation = next
+                        self.free.push(i)
+                    None => pass
+                freed = freed + 1
+            else
+                slot.marked = false
+        freed
