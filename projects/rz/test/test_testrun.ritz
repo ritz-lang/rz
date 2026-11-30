@@ -1,0 +1,280 @@
+# test_testrun.ritz - the pure pieces of the native test runner.
+#
+# Discovery, per-file runs and known-failures are driven end to end by
+# test.sh's fixtures and the parity harness (projects/rz/test/parity.py). The
+# line formats CI and the gate tools parse are pinned here, where a wrong
+# space or count is one assertion rather than a fixture build.
+
+import ritzlib.fs { mkdir, path_join, read_file, remove_dir_all, write_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { sandbox_path }
+import lib.manifest { Manifest, manifest_parse }
+import src.known_failures { KnownEntry, load_known, summarize_gate, test_excuses }
+import src.test_discovery { TestError, discover_test_files, has_test_fn }
+import src.test_report { format_duration_ms, format_test_summary }
+import src.listing { join, sort_strings }
+import src.proc { run_inherited_env }
+
+fn fail(name: StrView) -> i32
+    print("FAIL: {name}\n")
+    1
+
+fn is(got: StrView, want: StrView) -> bool
+    got.eq(want)
+
+[[test]]
+fn test_duration_ms_is_seconds_with_three_decimals() -> i32
+    if not is(format_duration_ms(0).as_view(), "0.000s")
+        return fail("0ms")
+    if not is(format_duration_ms(12).as_view(), "0.012s")
+        return fail("12ms")
+    if not is(format_duration_ms(586).as_view(), "0.586s")
+        return fail("586ms")
+    if not is(format_duration_ms(1000).as_view(), "1.000s")
+        return fail("1000ms")
+    if not is(format_duration_ms(123456).as_view(), "123.456s")
+        return fail("123456ms")
+    0
+
+[[test]]
+fn test_summary_all_passed() -> i32
+    let text: String = format_test_summary(3, 255, 0, 0, 0, 0, 0, None, 0)
+    let line: StrView = text.as_view()
+    if not is(line, "  Σ ✓ 3 of 3 files passed (255 tests)")
+        return fail("all passed")
+    0
+
+[[test]]
+fn test_summary_all_passed_with_skipped() -> i32
+    let text: String = format_test_summary(1, 5, 0, 0, 0, 0, 0, None, 2)
+    let line: StrView = text.as_view()
+    if not is(line, "  Σ ✓ 1 of 1 files passed (5 tests, 2 skipped)")
+        return fail("skipped note")
+    0
+
+[[test]]
+fn test_summary_one_failing_file() -> i32
+    let text: String = format_test_summary(1, 1, 1, 1, 0, 0, 0, None, 0)
+    let line: StrView = text.as_view()
+    if not is(line, "  Σ ✗ 1 of 1 files FAILED: 1 with failing tests (1 failed) | 0 file(s) passed, 1 tests passed")
+        return fail("failing file")
+    0
+
+[[test]]
+fn test_summary_names_each_failure_kind() -> i32
+    # 5 files: 1 fail, 1 compile-failed, 1 empty, 1 timed-out, 1 passed.
+    let text: String = format_test_summary(5, 9, 2, 1, 1, 1, 1, None, 0)
+    let line: StrView = text.as_view()
+    if not is(line, "  Σ ✗ 4 of 5 files FAILED: 1 with failing tests (2 failed), 1 compile-failed, 1 with no [[test]] functions, 1 timed-out | 1 file(s) passed, 9 tests passed")
+        return fail("every kind")
+    0
+
+[[test]]
+fn test_summary_appends_suite_time() -> i32
+    let text: String = format_test_summary(1, 4, 0, 0, 0, 0, 0, Some(1234), 0)
+    let line: StrView = text.as_view()
+    if not is(line, "  Σ ✓ 1 of 1 files passed (4 tests) — suite 1.234s")
+        return fail("suite suffix")
+    0
+
+[[test]]
+fn test_has_test_fn_reads_the_trimmed_line() -> i32
+    if not has_test_fn("[[test]]\nfn test_a() -> i32\n    0\n")
+        return fail("plain line")
+    if not has_test_fn("fn f() -> i32\n    [[test]]\n    0\n")
+        return fail("indented line counts")
+    if has_test_fn("# [[test]]\nfn f() -> i32\n    0\n")
+        return fail("a commented line does not")
+    if has_test_fn("[[test_helper]]\nfn f() -> i32\n    0\n")
+        return fail("helper is not a test")
+    if has_test_fn("fn f() -> i32\n    0\n")
+        return fail("no test")
+    0
+
+# =============================================================================
+# Discovery and known-failures, on scratch packages
+# =============================================================================
+
+fn scratch_dir(name: StrView) -> String
+    let dir: String = sandbox_path("testrun", name)
+    match mkdir(dir.as_view(), 448)   # 0700
+        Ok(_) => pass
+        Err(_) => pass
+    dir
+
+fn write_at(path: StrView, text: StrView)
+    match write_file(path, text)
+        Ok(_) => pass
+        Err(_) => pass
+
+# A package dir with the given ritz.toml body after [package].
+fn scratch_package(name: StrView, extra: StrView) -> String
+    let dir: String = scratch_dir(name)
+    var toml: String = string_new()
+    toml.push_str("[package]\nname = \"x\"\nversion = \"0.1.0\"\n")
+    toml.push_str(extra)
+    write_at(path_join(dir.as_view(), "ritz.toml").as_view(), toml.as_view())
+    dir
+
+fn load_manifest(dir: StrView) -> Manifest
+    let text: String = match read_file(path_join(dir, "ritz.toml").as_view())
+        Ok(t) => t
+        Err(_) => string_new()
+    match manifest_parse(dir, text.as_view())
+        Ok(m) => m
+        Err(_) =>
+            var empty: Manifest = manifest_parse(dir, "[package]\nname = \"x\"\n").unwrap()
+            empty
+
+[[test]]
+fn test_discovery_reads_test_dir_and_src_test_modules() -> i32
+    let dir: String = scratch_package("basic", "")
+    let test_dir: String = path_join(dir.as_view(), "test")
+    let src_dir: String = path_join(dir.as_view(), "src")
+    mkdir(test_dir.as_view(), 448)
+    mkdir(src_dir.as_view(), 448)
+    write_at(path_join(test_dir.as_view(), "foo.ritz").as_view(),
+             "[[test]]\nfn t() -> i32\n    0\n")
+    write_at(path_join(src_dir.as_view(), "bar.ritz").as_view(),
+             "[[test]]\nfn t() -> i32\n    0\n")
+    # No [[test]] line: not a test module.
+    write_at(path_join(src_dir.as_view(), "baz.ritz").as_view(),
+             "fn f() -> i32\n    0\n")
+
+    let manifest: Manifest = load_manifest(dir.as_view())
+    let files: Vec<String> = match discover_test_files(
+            dir.as_view(), manifest.package(), manifest.document())
+        Ok(f) => f
+        Err(_) => return fail("discovery refused a valid package")
+    # Sorted: src/bar.ritz before test/foo.ritz.
+    if files.len != 2
+        return fail("expected src/bar.ritz and test/foo.ritz")
+    let want0: String = path_join(src_dir.as_view(), "bar.ritz")
+    let want1: String = path_join(test_dir.as_view(), "foo.ritz")
+    if not files[0].as_view().eq(want0.as_view())
+        return fail("src module with [[test]] not discovered")
+    if not files[1].as_view().eq(want1.as_view())
+        return fail("test/*.ritz not discovered")
+    remove_dir_all(dir.as_view())
+    0
+
+[[test]]
+fn test_discovery_reads_test_only_root_files() -> i32
+    let dir: String = scratch_package("testonly", "\n[build]\ntest_only = true\n")
+    write_at(path_join(dir.as_view(), "test_root.ritz").as_view(),
+             "[[test]]\nfn t() -> i32\n    0\n")
+    let manifest: Manifest = load_manifest(dir.as_view())
+    let files: Vec<String> = match discover_test_files(
+            dir.as_view(), manifest.package(), manifest.document())
+        Ok(f) => f
+        Err(_) => return fail("discovery refused a test-only package")
+    if files.len != 1
+        return fail("test-only root test_*.ritz not discovered")
+    remove_dir_all(dir.as_view())
+    0
+
+[[test]]
+fn test_discovery_refuses_stray_tests_dir() -> i32
+    let dir: String = scratch_package("stray", "")
+    let stray: String = path_join(dir.as_view(), "tests")
+    mkdir(stray.as_view(), 448)
+    write_at(path_join(stray.as_view(), "lost.ritz").as_view(),
+             "[[test]]\nfn t() -> i32\n    0\n")
+    let manifest: Manifest = load_manifest(dir.as_view())
+    match discover_test_files(dir.as_view(), manifest.package(), manifest.document())
+        Ok(_) => return fail("tests/*.ritz was silently ignored")
+        Err(e) =>
+            match e
+                StrayTests(_) => pass
+                Manifest(_) => return fail("wrong error for tests/*.ritz")
+    remove_dir_all(dir.as_view())
+    0
+
+[[test]]
+fn test_load_known_parses_and_validates_entries() -> i32
+    let dir: String = scratch_dir("known-ok")
+    let known: String = path_join(dir.as_view(), "known-failures")
+    mkdir(known.as_view(), 448)
+    write_at(path_join(known.as_view(), "5108.toml").as_view(),
+             "[[entry]]\ngate = \"build\"\ncompiler = \"any\"\nunit = \"red\"\nreason = \"fixture\"\nagast = 5108\n")
+    let entries: Vec<KnownEntry> = match load_known(known.as_view())
+        Ok(e) => e
+        Err(_) => return fail("a valid entry was refused")
+    if entries.len != 1
+        return fail("entry count")
+    remove_dir_all(dir.as_view())
+    0
+
+[[test]]
+fn test_load_known_refuses_a_bad_file_name() -> i32
+    let dir: String = scratch_dir("known-bad")
+    let known: String = path_join(dir.as_view(), "known-failures")
+    mkdir(known.as_view(), 448)
+    write_at(path_join(known.as_view(), "notes.toml").as_view(),
+             "[[entry]]\ngate = \"build\"\ncompiler = \"any\"\nunit = \"red\"\nreason = \"fixture\"\nagast = 5108\n")
+    match load_known(known.as_view())
+        Ok(_) => return fail("a file not named for its ticket was accepted")
+        Err(_) => pass
+    remove_dir_all(dir.as_view())
+    0
+
+[[test]]
+fn test_listing_join_and_sort() -> i32
+    var items: Vec<StrView> = vec_new<StrView>()
+    items.push("b")
+    items.push("a")
+    let joined: String = join(@items, ",")
+    if not joined.as_view().eq("b,a")
+        return fail("join keeps order and separator")
+    var names: Vec<String> = vec_new<String>()
+    names.push(string_from("b"))
+    names.push(string_from("a"))
+    let sorted: Vec<String> = sort_strings(@names)
+    if not sorted[0].as_view().eq("a") or not sorted[1].as_view().eq("b")
+        return fail("sort_strings is ascending")
+    0
+
+[[test]]
+fn test_run_inherited_env_returns_child_status() -> i32
+    let empty: Vec<String> = vec_new<String>()
+    let ok_argv: [1]StrView = ["true"]
+    if run_inherited_env(@ok_argv, @empty, None) != 0
+        return fail("true should exit 0")
+    let bad_argv: [1]StrView = ["false"]
+    if run_inherited_env(@bad_argv, @empty, None) != 1
+        return fail("false should exit 1")
+    0
+
+[[test]]
+fn test_test_excuses_reads_the_build_gate() -> i32
+    let dir: String = scratch_dir("excuses")
+    let known: String = path_join(dir.as_view(), "known-failures")
+    mkdir(known.as_view(), 448)
+    write_at(path_join(known.as_view(), "5108.toml").as_view(),
+             "[[entry]]\ngate=\"build\"\ncompiler=\"any\"\nunit=\"red\"\nreason=\"x\"\nagast=5108\n")
+    write_at(path_join(known.as_view(), "5109.toml").as_view(),
+             "[[entry]]\ngate=\"parity\"\ncompiler=\"ritz1_bootstrap\"\nunit=\"green\"\nreason=\"y\"\nagast=5109\n")
+    let under_ritz0: Vec<KnownEntry> = match test_excuses(known.as_view(), "ritz0")
+        Ok(e) => e
+        Err(_) => return fail("test_excuses refused a valid list")
+    # ritz0 reads the build gate only; the parity entry is for ritz1.
+    if under_ritz0.len != 1
+        return fail("ritz0 must not read the parity list")
+    let under_ritz1: Vec<KnownEntry> = match test_excuses(known.as_view(), "ritz1_bootstrap")
+        Ok(e) => e
+        Err(_) => return fail("test_excuses refused a valid list")
+    if under_ritz1.len != 2
+        return fail("ritz1 reads build + parity")
+    remove_dir_all(dir.as_view())
+    0
+
+[[test]]
+fn test_summarize_gate_empty_sweep_passes() -> i32
+    let failed: Vec<String> = vec_new<String>()
+    let known: Vec<KnownEntry> = vec_new<KnownEntry>()
+    let ran: Vec<String> = vec_new<String>()
+    if summarize_gate(@failed, @known, @ran, "ritz0") != 0
+        return fail("an empty sweep passes")
+    0

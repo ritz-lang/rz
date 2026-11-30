@@ -1,0 +1,86 @@
+# proc.ritz - run a child with inherited stdio and an optional environment and
+# working directory.
+#
+# `run_inherited_env` is the one place the CLI forks and execs a child on its
+# own stdin/stdout/stderr. `main.ritz` delegates `build`/`run` to rz0 through
+# it; the native test runner (`src.testrun`) drives the build system through
+# it. Inherited stdio, not pipes: a child that writes more than a pipe's worth
+# (64 KiB) to stderr, or an interactive `run`, must not block or be split.
+
+import ritzlib.fmt
+import ritzlib.fs { chdir }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.process { Exec, ForkResult, exec_prepare, find_command, fork,
+                         wait_pid }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.sys { sys_exit }
+
+fn spawn_failure(name: StrView) -> i32
+    eprint("Error: Could not spawn {name}\n")
+    1
+
+# Run `command` (argv; argv[0] is the program) with inherited stdio, this
+# process's environment plus `env_kvs` ("KEY=VALUE" strings), and an optional
+# working directory. Returns the exit status (128+N if killed by signal N).
+#
+# With env overrides an env(1) wrapper applies them; otherwise the command is
+# exec'd directly. The argv is fully built before fork, so the child allocates
+# nothing before exec.
+#
+# standard-exempt: lib-exit: the forked child before execve(2) has no caller to
+# return to; its exit status is the signal that exec failed (S-ERR-3)
+pub fn run_inherited_env(command: Span<StrView>, env_kvs: @Vec<String>,
+                         work_dir: Option<StrView>) -> i32
+    var arena: Vec<String> = vec_new<String>()
+    var argv: Vec<StrView> = vec_new<StrView>()
+    if env_kvs.len > 0
+        argv.push("env")
+        for i in 0..env_kvs.len
+            let owned: String = string_from(env_kvs[i].as_view())
+            argv.push(owned.as_view())
+            arena.push(owned)
+    for i in 0..command.len
+        argv.push(command[i])
+
+    let cmd_name: StrView = command[0]
+    # With an env(1) wrapper the executable to exec is env, not the command it
+    # will run.
+    var exec_name: StrView = cmd_name
+    if env_kvs.len > 0
+        exec_name = "env"
+    var cmd: String = string_new()
+    match find_command(exec_name)
+        Some(found) => cmd = found
+        None => cmd.push_str(exec_name)
+
+    var ex: Exec = match exec_prepare(cmd.as_view(), span_from_vec<StrView>(@argv))
+        Ok(e) => e
+        Err(_) => return spawn_failure(cmd_name)
+
+    var pid: i32 = 0
+    match fork()
+        Ok(side) =>
+            match side
+                ForkResult.Child =>
+                    match work_dir
+                        Some(d) =>
+                            match chdir(d)
+                                Ok(_) => pass
+                                Err(_) => pass
+                        None => pass
+                    ex.run()
+                    sys_exit(127)
+                ForkResult.Parent(child) => pid = child
+        Err(_) =>
+            # Exec is ritzlib.process's owning type; free releases the
+            # path/argv/envp arrays exec_prepare built (S-OWN-2).
+            ex.free()
+            return spawn_failure(cmd_name)
+    ex.free()
+
+    match wait_pid(pid)
+        Ok(r) => r.exit_code
+        Err(_) => 1

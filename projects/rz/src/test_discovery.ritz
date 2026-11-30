@@ -1,0 +1,189 @@
+# test_discovery.ritz - a package's .ritz test files.
+#
+# The single owner of test-file discovery, mirroring the reference
+# `manifest.discover_test_files`: test/*.ritz, a test-only package's
+# test_*.ritz, and the modules under src/ and `[test] sources` that define a
+# `[[test]]` function. A `tests/` directory holding .ritz that no gate would
+# run is an error, not a silent skip.
+
+import ritzlib.fmt
+import ritzlib.fs { is_dir, is_file, list_dir, path_join, read_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.toml { TomlDocument, TomlValue }
+import lib.manifest { ManifestError }
+import lib.manifest_types { Package }
+import src.listing { sort_strings }
+
+# Why discovery refused a package.
+pub enum TestError
+    # .ritz files under tests/, which no discovery reads.
+    StrayTests(String)
+    # The package's ritz.toml did not load.
+    Manifest(ManifestError)
+
+impl TestError
+    # The failure as the one line the caller prints.
+    pub fn message(self: @TestError) -> String
+        match self
+            StrayTests(text) => string_from(text.as_view())
+            Manifest(e) => e.render("ritz.toml")
+
+# True when `text` has a line whose trimmed form is exactly `[[test]]`.
+pub fn has_test_fn(text: StrView) -> bool
+    var i: i64 = 0
+    while i <= text.len
+        var end: i64 = i
+        while end < text.len and text.get(end) != ('\n' as u8)
+            end += 1
+        if text.slice(i, end).trim().eq("[[test]]")
+            return true
+        i = end + 1
+    false
+
+fn push_if_absent(out: @&Vec<String>, add: StrView)
+    for i in 0..out.len
+        if out[i].as_view().eq(add)
+            return
+    out.push(string_from(add))
+
+# Visit `dir` recursively, appending every *.ritz whose text contains a
+# `[[test]]` line.
+fn walk_test_modules(dir: StrView, out: @&Vec<String>)
+    match list_dir(dir)
+        Ok(names) =>
+            for i in 0..names.len
+                let name: StrView = names[i].as_view()
+                if name.eq(".") or name.eq("..")
+                    continue
+                let child: String = path_join(dir, name)
+                if is_dir(child.as_view())
+                    walk_test_modules(child.as_view(), out)
+                else if name.ends_with(".ritz")
+                    match read_file(child.as_view())
+                        Ok(text) =>
+                            if has_test_fn(text.as_view())
+                                push_if_absent(out, child.as_view())
+                        Err(_) => pass
+        Err(_) => pass
+
+# Every .ritz under `dir`, recursively.
+fn walk_ritz(dir: StrView, out: @&Vec<String>)
+    match list_dir(dir)
+        Ok(names) =>
+            for i in 0..names.len
+                let name: StrView = names[i].as_view()
+                if name.eq(".") or name.eq("..")
+                    continue
+                let child: String = path_join(dir, name)
+                if is_dir(child.as_view())
+                    walk_ritz(child.as_view(), out)
+                else if name.ends_with(".ritz")
+                    out.push(string_from(child.as_view()))
+        Err(_) => pass
+
+# The `[test].sources` array of a manifest document, in order.
+fn declared_test_sources(doc: @TomlDocument) -> Vec<String>
+    var out: Vec<String> = vec_new<String>()
+    let table: @TomlValue = match doc.get("test")
+        Some(t) => t
+        None => return out
+    let sources: @TomlValue = match table.get_field("sources")
+        Some(s) => s
+        None => return out
+    for i in 0..sources.array_len()
+        match sources.get_index(i)
+            Some(item_value) =>
+                let item: @TomlValue = item_value
+                match item.get_string()
+                    Some(text) => out.push(string_from(text))
+                    None => pass
+            None => pass
+    out
+
+fn dedupe_sorted(items: @Vec<String>) -> Vec<String>
+    var out: Vec<String> = vec_new<String>()
+    for i in 0..items.len
+        let text: StrView = items[i].as_view()
+        if out.len == 0 or not out[out.len - 1].as_view().eq(text)
+            out.push(string_from(text))
+    out
+
+# Every *.ritz directly under `dir` (test/ is not recursive).
+fn files_in(dir: StrView) -> Vec<String>
+    var out: Vec<String> = vec_new<String>()
+    match list_dir(dir)
+        Ok(names) =>
+            for i in 0..names.len
+                let name: StrView = names[i].as_view()
+                if name.ends_with(".ritz")
+                    let full: String = path_join(dir, name)
+                    if is_file(full.as_view())
+                        out.push(full)
+        Err(_) => pass
+    out
+
+# A test-only package's test_*.ritz at the package root.
+fn test_only_files(pkg_dir: StrView) -> Vec<String>
+    var out: Vec<String> = vec_new<String>()
+    match list_dir(pkg_dir)
+        Ok(names) =>
+            for i in 0..names.len
+                let name: StrView = names[i].as_view()
+                if name.starts_with("test_") and name.ends_with(".ritz")
+                    let full: String = path_join(pkg_dir, name)
+                    if is_file(full.as_view())
+                        out.push(full)
+        Err(_) => pass
+    out
+
+# The `tests/` error, or None when the directory is absent or its own package.
+fn stray_tests(pkg_dir: StrView) -> Option<TestError>
+    let tests_dir: String = path_join(pkg_dir, "tests")
+    let tests_toml: String = path_join(tests_dir.as_view(), "ritz.toml")
+    if not is_dir(tests_dir.as_view()) or is_file(tests_toml.as_view())
+        return None
+    var strays: Vec<String> = vec_new<String>()
+    walk_ritz(tests_dir.as_view(), @&strays)
+    if strays.len == 0
+        return None
+    let n: i64 = strays.len
+    var msg: String = string_new()
+    format_into(@&msg, "{pkg_dir}: {n} .ritz file(s) under tests/ would never run")
+    format_into(@&msg, "; test discovery reads test/ only. Move them to test/:")
+    for i in 0..strays.len
+        msg.push_str("\n  ")
+        msg.push_str(strays[i].as_view())
+    Some(TestError.StrayTests(msg))
+
+# A package's .ritz test files, sorted and unique: test/*.ritz, a test-only
+# package's test_*.ritz, then the [[test]] modules under src/ and `[test]
+# sources`. A `tests/` directory holding .ritz that no gate would run is an
+# error, not a silent skip.
+pub fn discover_test_files(pkg_dir: StrView, pkg: @Package,
+                           doc: @TomlDocument) -> Result<Vec<String>, TestError>
+    match stray_tests(pkg_dir)
+        Some(e) => return Err(e)
+        None => pass
+
+    var found: Vec<String> = files_in(path_join(pkg_dir, "test").as_view())
+
+    if pkg.test_only()
+        let root_files: Vec<String> = test_only_files(pkg_dir)
+        for i in 0..root_files.len
+            found.push(string_from(root_files[i].as_view()))
+
+    var dirs: Vec<String> = vec_new<String>()
+    dirs.push(string_from("src"))
+    let extra: Vec<String> = declared_test_sources(doc)
+    for i in 0..extra.len
+        push_if_absent(@&dirs, extra[i].as_view())
+    for i in 0..dirs.len
+        let scan: String = path_join(pkg_dir, dirs[i].as_view())
+        if is_dir(scan.as_view())
+            walk_test_modules(scan.as_view(), @&found)
+
+    let sorted: Vec<String> = sort_strings(@found)
+    Ok(dedupe_sorted(@sorted))

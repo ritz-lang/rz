@@ -2,8 +2,8 @@
 # rz CLI behaviour: exit codes, and what each command delegates to.
 #
 # The Ritz rz must not report success for work it did not do.
-# `build` and `clean` are native and spawn nothing; `test` and `run` delegate
-# to `python3 ./rz0 <cmd> ...` in the current directory and exit with the
+# `build`, `clean` and `test` are native and spawn nothing; `run` delegates
+# to `python3 ./rz0 <cmd> ...` in the current directory and exits with the
 # child's status. Most checks run rz inside a scratch
 # workspace whose `./rz0` is a fake that prints the argv it got, so they pin
 # the exact delegation without recursing into a real `./rz test rz` (which
@@ -73,24 +73,21 @@ else
 fi
 
 # Exact delegation (anchored: nothing may follow the expected argv).
-# `build` is native (AGAST #5105) and has its own checks below; test and run
-# still delegate to rz0.
-expect test          0 '^ARGV: test p --compiler ritz1_bootstrap$'                   -- inws test p
-expect test-all      0 '^ARGV: test --all --compiler ritz1_bootstrap$'               -- inws test --all
+# Only `run` still delegates: build and test are native (checked below).
 expect run           0 '^ARGV: run p --compiler ritz1_bootstrap$'                    -- inws run p
 expect run-release   0 '^ARGV: run p --compiler ritz1_bootstrap --release$'          -- inws run p --release
 expect run-passthru  0 '^ARGV: run p --compiler ritz1_bootstrap -- x -y --all$'      -- inws run p -- x -y --all
 # `clean` is native (AGAST #5102): it must spawn nothing, checked below.
 # The child's stderr reaches ours.
-expect stderr        0 '^FAKE-STDERR$'                                     -- inws test p
+expect stderr        0 '^FAKE-STDERR$'                                     -- inws run p
 
 # The child's exit status is ours, unchanged (not flattened to 1).
-for sub in test run; do
+for sub in run; do
     expect "$sub-exit" 3 '^ARGV: '"$sub"' p' -- env FAKE_RZ_EXIT=3 bash -c 'cd "$1" && exec "$2" "$3" p' _ "$WS" "$BIN" "$sub"
 done
 
 # A command missing its project is an error, and spawns nothing.
-for sub in build test run; do
+for sub in build run; do
     expect "$sub-noproject" nonzero 'Error: Specify a project' -- inws "$sub"
     if inws "$sub" 2>&1 </dev/null | grep -q '^ARGV:'; then
         echo "FAIL: $sub-noproject: delegated anyway"; fails=$((fails+1))
@@ -171,6 +168,19 @@ else
     echo "ok: clean-noproject"
 fi
 
+# --- native test (AGAST #5108) ---------------------------------------------
+# `test` no longer delegates: it resolves the project and runs the native
+# runner. In a workspace with no rz.toml it reports rz0's errors and spawns
+# nothing (the fake ./rz0 would print ARGV: if it were still forwarding).
+expect test-noproject 1 '^Error: Specify a project or use --all$' -- inws test
+if inws test 2>&1 </dev/null | grep -q '^ARGV:'; then
+    echo "FAIL: test-noproject: delegated to ./rz0"; fails=$((fails+1))
+fi
+expect test-unknown 1 "^Error: Project 'nope' not found \\(no ritz.toml there\\)$" -- inws test nope
+if inws test nope 2>&1 </dev/null | grep -q '^ARGV:'; then
+    echo "FAIL: test-unknown: delegated to ./rz0"; fails=$((fails+1))
+fi
+
 # `run` hands the child our stdin (an interactive program must not block on
 # a pipe nobody writes).
 out=$(cd "$WS" && echo hello-stdin | FAKE_RZ_STDIN=1 "$BIN" run p 2>&1); rc=$?
@@ -182,11 +192,11 @@ fi
 
 # A child that writes 1 MiB to stderr does not hang rz (LARB #1874 (b)):
 # a pipe drained stdout-first would fill at 64 KiB and deadlock.
-expect test-big-stderr 0 '^ARGV: ' -- env FAKE_RZ_BIG=1 timeout 30 bash -c 'cd "$1" && exec "$2" "$3" p' _ "$WS" "$BIN" test
+expect run-big-stderr 0 '^ARGV: ' -- env FAKE_RZ_BIG=1 timeout 30 bash -c 'cd "$1" && exec "$2" "$3" p' _ "$WS" "$BIN" run
 
 # No ./rz0 to delegate to: an error, not a silent success.
 mkdir -p "$TMP/empty"
-expect no-rz nonzero '' -- bash -c 'cd "$1" && exec "$2" test p' _ "$TMP/empty" "$BIN"
+expect no-rz nonzero '' -- bash -c 'cd "$1" && exec "$2" run p' _ "$TMP/empty" "$BIN"
 
 # `build` is native (AGAST #5105): the error paths need no compiler, so they
 # run here; a real build is covered by the parity harness (`build *` cases)
@@ -377,5 +387,34 @@ else
     echo "FAIL: deps-env-reference: regenerate projects/rz/testdata/deps_env_corpus.json"
     fails=$((fails+1))
 fi
+
+# --- test parity on real projects (AGAST #5108) ----------------------------
+# The fixture cases prove the four outcomes; these two prove the runner on
+# real packages. Both implementations run from the workspace root and only
+# the verdict lines are compared (timings normalised): build chatter is not
+# part of the verdict. The second run reuses the first's build.
+summ() {
+    python3 - "$1" <<'PY'
+import re, sys
+r = re.compile(r"^(?:  Σ |  🧪 |    [✓✗⏱] |PKG |📦 |⚠ |🎉 |✓ All |✗ Some tests failed|✗ Failed test: )")
+text = open(sys.argv[1], "rb").read().decode("utf-8", "surrogateescape")
+out = [line for line in text.splitlines() if r.match(line)]
+out = [re.sub(r"\d+(?:\.\d+)?\s*(?:ns|us|µs|ms|s)(?=\b)", "<T>", line) for line in out]
+sys.stdout.buffer.write(("\n".join(out) + ("\n" if out else "")).encode("utf-8", "surrogateescape"))
+PY
+}
+for p in deckard rythoz; do
+    (cd "$ROOT" && "$PYRZ" test "$p") >"$TMP/r0-$p.out" 2>&1; rc0=$?
+    (cd "$ROOT" && "$BIN" test "$p") >"$TMP/nm-$p.out" 2>&1; rcn=$?
+    summ "$TMP/r0-$p.out" >"$TMP/r0-$p.sum"
+    summ "$TMP/nm-$p.out" >"$TMP/nm-$p.sum"
+    if [ $rc0 -ne $rcn ]; then
+        echo "FAIL: test-real-$p: exit $rcn, want $rc0"; fails=$((fails+1))
+    elif ! diff -u "$TMP/r0-$p.sum" "$TMP/nm-$p.sum" >"$TMP/d-$p"; then
+        echo "FAIL: test-real-$p: verdict lines differ"; sed 's/^/    /' "$TMP/d-$p"; fails=$((fails+1))
+    else
+        echo "ok: test-real-$p"
+    fi
+done
 
 [ $fails -eq 0 ] || { echo "$fails rz CLI check(s) failed"; exit 1; }

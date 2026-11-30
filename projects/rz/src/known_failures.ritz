@@ -1,0 +1,328 @@
+# known_failures.ritz - the known-failures gate of `rz test --all`.
+#
+# Every gate that may excuse a failure reads known-failures/<id>.toml at the
+# workspace root, one file per id. This module loads and validates the entries
+# the test sweep consults (an entry with no `agast`, or one whose `agast` is
+# not the file's name, is refused), then counts a failure as advisory when it
+# is excused and fails the gate when an excused package now passes. The
+# authoritative validator remains projects/ritz/tools/known_failures.py
+# (`check`), which also checks each gate's unit format.
+
+import ritzlib.fmt
+import ritzlib.fs { is_dir, list_dir, path_join, read_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.toml { TomlDocument, TomlEntry, TomlError, TomlValue, toml_parse }
+import src.listing { join, sort_strings }
+
+# One excused failure, as the entry names it.
+pub struct KnownEntry
+    gate: String
+    compiler: String
+    unit: String
+    cite: String
+
+fn copy_entry(e: @KnownEntry) -> KnownEntry
+    KnownEntry {
+        gate: string_from(e.gate.as_view()),
+        compiler: string_from(e.compiler.as_view()),
+        unit: string_from(e.unit.as_view()),
+        cite: string_from(e.cite.as_view()),
+    }
+
+fn all_digits(text: StrView) -> bool
+    if text.len == 0
+        return false
+    for i in 0..text.len
+        let c: u8 = text.get(i)
+        if c < 48 or c > 57
+            return false
+    true
+
+fn field_string(value: @TomlValue, key: StrView) -> String
+    let field: @TomlValue = match value.get_field(key)
+        Some(f) => f
+        None => return string_new()
+    match field.get_string()
+        Some(s) => string_from(s)
+        None => string_new()
+
+fn field_int(value: @TomlValue, key: StrView) -> i64
+    let field: @TomlValue = match value.get_field(key)
+        Some(f) => f
+        None => return 0
+    match field.get_integer()
+        Some(n) => n
+        None => 0
+
+# The file-name stem as an integer (the caller has checked it is all digits).
+fn parse_stem(stem: StrView) -> i64
+    var n: i64 = 0
+    for i in 0..stem.len
+        let digit: i64 = (stem.get(i) - 48) as i64
+        n = n * 10 + digit
+    n
+
+fn valid_gate(gate: StrView) -> bool
+    gate.eq("build") or gate.eq("matrix") or gate.eq("regression") or
+        gate.eq("examples") or gate.eq("doc") or gate.eq("parity") or
+        gate.eq("refusal")
+
+# The compilers each gate's entries may name, as the validator's GATES does.
+fn compiler_allowed(gate: StrView, compiler: StrView) -> bool
+    if gate.eq("build")
+        return compiler.eq("any") or compiler.eq("ritz0") or
+            compiler.eq("ritz1_bootstrap") or compiler.eq("ritz1_selfhosted")
+    if gate.eq("matrix")
+        return compiler.eq("ritz0") or compiler.eq("ritz1_bootstrap") or
+            compiler.eq("ritz1_selfhosted")
+    if gate.eq("regression")
+        return compiler.eq("ritz0") or compiler.eq("ritz1_bootstrap")
+    if gate.eq("examples")
+        return compiler.eq("ritz0")
+    if gate.eq("doc") or gate.eq("parity")
+        return compiler.eq("ritz1_bootstrap") or compiler.eq("ritz1_selfhosted")
+    if gate.eq("refusal")
+        return compiler.eq("ritz1_bootstrap")
+    false
+
+fn bad_name(name: StrView) -> String
+    var msg: String = string_new()
+    format_into(@&msg, "{name}: name the file for its AGAST ticket")
+    format_into(@&msg, ", e.g. 1234.toml")
+    msg
+
+fn read_failed(name: StrView) -> String
+    var msg: String = string_new()
+    format_into(@&msg, "{name}: cannot read the file")
+    msg
+
+fn toml_failed(name: StrView, e: TomlError) -> String
+    var msg: String = string_new()
+    format_into(@&msg, "{name}: not valid TOML: {e.message()}")
+    msg
+
+fn only_entries(name: StrView, key: StrView) -> String
+    var msg: String = string_new()
+    format_into(@&msg, "{name}: expected only [[entry]] tables, got {key}")
+    msg
+
+# Validate one `[[entry]]` and append it. Err names the file and the problem.
+fn append_entry(name: StrView, index: i64, expected: i64, item: @TomlValue,
+                entries: @&Vec<KnownEntry>) -> Result<(), String>
+    let gate: String = field_string(item, "gate")
+    let compiler: String = field_string(item, "compiler")
+    let unit: String = field_string(item, "unit")
+    let reason: String = field_string(item, "reason")
+    let agast: i64 = field_int(item, "agast")
+    if gate.as_view().len == 0 or compiler.as_view().len == 0 or
+            unit.as_view().len == 0 or reason.as_view().len == 0
+        var msg: String = string_new()
+        format_into(@&msg, "{name} [[entry]] {index}: every entry needs")
+        format_into(@&msg, " gate, compiler, unit, reason and agast")
+        return Err(msg)
+    if agast != expected
+        var msg: String = string_new()
+        format_into(@&msg, "{name}: agast must equal the file name")
+        return Err(msg)
+    if not valid_gate(gate.as_view())
+        var msg: String = string_new()
+        format_into(@&msg, "{name}: unknown gate '{gate.as_view()}'")
+        return Err(msg)
+    if not compiler_allowed(gate.as_view(), compiler.as_view())
+        var msg: String = string_new()
+        format_into(@&msg, "{name}: gate '{gate.as_view()}' does not take")
+        format_into(@&msg, " compiler '{compiler.as_view()}'")
+        return Err(msg)
+    var cite: String = string_new()
+    format_into(@&cite, "AGAST #{agast}: {reason.as_view()}")
+    entries.push(KnownEntry {
+        gate: gate,
+        compiler: compiler,
+        unit: unit,
+        cite: cite,
+    })
+    Ok(())
+
+# Every entry under `dir`, validated: one file per id, `agast` equal to
+# the file's name, a known gate and compiler. Err names what is wrong.
+pub fn load_known(dir: StrView) -> Result<Vec<KnownEntry>, String>
+    var entries: Vec<KnownEntry> = vec_new<KnownEntry>()
+    if not is_dir(dir)
+        return Ok(entries)
+    let raw_names: Vec<String> = match list_dir(dir)
+        Ok(n) => n
+        Err(_) => return Ok(entries)
+    let names: Vec<String> = sort_strings(@raw_names)
+    for i in 0..names.len
+        let name: StrView = names[i].as_view()
+        if name.starts_with(".") or name.eq("README.md")
+            continue
+        if not name.ends_with(".toml")
+            return Err(bad_name(name))
+        let stem: StrView = name.slice(0, name.len - 5)
+        if not all_digits(stem)
+            return Err(bad_name(name))
+        let file: String = path_join(dir, name)
+        let text: String = match read_file(file.as_view())
+            Ok(t) => t
+            Err(_) => return Err(read_failed(name))
+        let doc: TomlDocument = match toml_parse(text.as_view())
+            Ok(d) => d
+            Err(e) => return Err(toml_failed(name, e))
+        let doc_fields: Span<TomlEntry> = doc.entries()
+        for f in 0..doc_fields.len
+            let key: StrView = doc_fields[f].key.as_view()
+            if not key.eq("entry")
+                return Err(only_entries(name, key))
+        let expected: i64 = parse_stem(stem)
+        match doc.get("entry")
+            Some(table_value) =>
+                let table: @TomlValue = table_value
+                for n in 0..table.array_len()
+                    match table.get_index(n)
+                        Some(item_value) =>
+                            let item: @TomlValue = item_value
+                            append_entry(name, n, expected, item, @&entries)?
+                        None => pass
+            None => pass
+    Ok(entries)
+
+# True when `items` holds `want`.
+fn vec_has(items: @Vec<StrView>, want: StrView) -> bool
+    for i in 0..items.len
+        if items[i].eq(want)
+            return true
+    false
+
+# The excuses a gate honours under `compiler`, in file order: the build gate
+# reads `any` plus the compiler's own entries; every other gate its own.
+fn known_for(entries: @Vec<KnownEntry>, gate: StrView,
+             compiler: StrView) -> Vec<KnownEntry>
+    var out: Vec<KnownEntry> = vec_new<KnownEntry>()
+    for i in 0..entries.len
+        let e: @KnownEntry = @entries[i]
+        if not e.gate.as_view().eq(gate)
+            continue
+        let same: bool = e.compiler.as_view().eq(compiler)
+        let is_any: bool = gate.eq("build") and e.compiler.as_view().eq("any")
+        if same or is_any
+            out.push(copy_entry(e))
+    out
+
+# The test sweep's excuses under `compiler`, read from `dir` (the workspace's
+# known-failures/): the build gate's list, plus the `parity` list under a
+# ritz1-family compiler (packages that pass under ritz0). Err is a malformed
+# known-failures file.
+pub fn test_excuses(dir: StrView, compiler: StrView) -> Result<Vec<KnownEntry>, String>
+    let all: Vec<KnownEntry> = load_known(dir)?
+    var known: Vec<KnownEntry> = known_for(@all, "build", compiler)
+    if not compiler.eq("ritz0")
+        let parity: Vec<KnownEntry> = known_for(@all, "parity", compiler)
+        for i in 0..parity.len
+            var present: bool = false
+            for k in 0..known.len
+                if known[k].unit.as_view().eq(parity[i].unit.as_view())
+                    present = true
+            if not present
+                known.push(copy_entry(@parity[i]))
+    Ok(known)
+
+# When it prints, the summary names where the excuses live.
+fn known_where(compiler: StrView) -> StrView
+    if compiler.eq("ritz0")
+        "known-failures/ (gate = \"build\")"
+    else
+        "known-failures/ (gate = \"build\" or \"parity\")"
+
+# Print the end-of-sweep summary and return the process exit code: 1 when a
+# package failed without an excuse or an excused package now passes, else 0.
+pub fn summarize_gate(failed: @Vec<String>, known: @Vec<KnownEntry>,
+                      ran: @Vec<String>, compiler: StrView) -> i32
+    let where_text: StrView = known_where(compiler)
+
+    var failed_set: Vec<StrView> = vec_new<StrView>()
+    for i in 0..failed.len
+        failed_set.push(failed[i].as_view())
+
+    var hard: Vec<String> = vec_new<String>()
+    var known_hit: Vec<KnownEntry> = vec_new<KnownEntry>()
+    for i in 0..ran.len
+        let p: StrView = ran[i].as_view()
+        if not vec_has(@&failed_set, p)
+            continue
+        var excused: bool = false
+        for k in 0..known.len
+            if known[k].unit.as_view().eq(p)
+                known_hit.push(copy_entry(@known[k]))
+                excused = true
+                break
+        if not excused
+            hard.push(string_from(p))
+
+    var xpass: Vec<String> = vec_new<String>()
+    for k in 0..known.len
+        let unit: StrView = known[k].unit.as_view()
+        var was_ran: bool = false
+        var was_failed: bool = false
+        for i in 0..ran.len
+            if ran[i].as_view().eq(unit)
+                was_ran = true
+                if vec_has(@&failed_set, unit)
+                    was_failed = true
+        if was_ran and not was_failed
+            xpass.push(string_from(unit))
+
+    var xpass_views: Vec<StrView> = vec_new<StrView>()
+    for i in 0..xpass.len
+        xpass_views.push(xpass[i].as_view())
+
+    print("\n")
+    for i in 0..ran.len
+        let p: StrView = ran[i].as_view()
+        if not vec_has(@&failed_set, p) and not vec_has(@&xpass_views, p)
+            print("PKG PASS {p}\n")
+    for k in 0..known_hit.len
+        let unit: StrView = known_hit[k].unit.as_view()
+        let cite: StrView = known_hit[k].cite.as_view()
+        print("PKG KNOWN {unit}: {cite}\n")
+    for i in 0..xpass.len
+        let p: StrView = xpass[i].as_view()
+        print("PKG XPASS {p}: excused in {where_text} but passed\n")
+    for i in 0..hard.len
+        let p: StrView = hard[i].as_view()
+        print("PKG FAIL {p}\n")
+
+    print("\n")
+    let n_known: i64 = known_hit.len
+    if known_hit.len > 0
+        print("⚠ {n_known} known-failing project(s) still failing")
+        print(" (advisory, tracked in {where_text}):\n")
+        for k in 0..known_hit.len
+            let unit: StrView = known_hit[k].unit.as_view()
+            let cite: StrView = known_hit[k].cite.as_view()
+            print("    {unit} — {cite}\n")
+    if xpass.len > 0
+        let list: String = join(@&xpass_views, ", ")
+        print("🎉 known-failing project(s) now PASS: {list}\n")
+        print("    Remove their entries from known-failures/<agast>.toml")
+        print(" (and close the task) — this gate fails until the list is accurate.\n")
+    if hard.len > 0
+        var hard_views: Vec<StrView> = vec_new<StrView>()
+        for i in 0..hard.len
+            hard_views.push(hard[i].as_view())
+        let list: String = join(@&hard_views, ", ")
+        print("✗ Failed test: {list}\n")
+        return 1
+    if xpass.len > 0
+        return 1
+    let gating: i64 = ran.len - known_hit.len
+    if known_hit.len > 0
+        print("✓ All {gating} gating project(s) passed test")
+        print(" ({n_known} known-failing excluded, listed above).\n")
+    else
+        print("✓ All {gating} project(s) passed test.\n")
+    0
