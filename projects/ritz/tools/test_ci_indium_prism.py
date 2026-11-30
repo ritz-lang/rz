@@ -12,23 +12,24 @@ What the ticket asks for, and what these pin:
     each a VM exit. PRISM_LOG=1 routes COM1 to a host file for debugging,
     still never to stdio.
   * the image's /bin/init is init_prism (projects/indium/user/init_prism.ritz),
-    which starts Prism and never a shell; the program it starts
-    (/bin/prism_demo) is staged in /bin, and the Tier-1 fixtures stay in
-    /test (AGAST #5092).
+    which starts the Prism session (/bin/prism_session) and does not itself
+    start a shell. prism_demo and hello_gfx stay staged; hello_gfx stays a
+    Tier-1 fixture in /test (AGAST #5092).
   * projects/indium/tools/test_prism_boot.sh boots the image headless and
-    reads Prism's first frame back from QMP screendumps
-    (projects/indium/tools/prism_frame.py): the demo's grey background and
-    white triangle, and no rzsh prompt. Its serial-file boot also carries
-    `/bin/rz --version`, which init_prism runs before Prism's first frame
-    (AGAST #5126): the log must contain `rz 0.1.0`.
+    reads the session back from QMP screendumps
+    (projects/indium/tools/prism_session.py): splash, login for harland,
+    then a terminal that runs echo. Its serial-file boot also carries
+    `/bin/rz --version`, which init_prism runs before the session's first
+    frame (AGAST #5126): the log must contain `rz 0.1.0`.
   * the gate runs that boot, with a timeout, consuming the one OS build in
     out/<compiler>/<profile>/ (AGAST #5062) and uploading its screenshot.
 
 The paths below are spelled out so smoke-plan.sh maps a diff that touches
 projects/indium/Makefile, projects/indium/user/init_prism.ritz,
 projects/indium/initramfs.pkgs, projects/indium/ritz.toml,
-projects/indium/tools/test_prism_boot.sh or
-projects/indium/tools/prism_frame.py to ci:test_ci_indium_prism.py.
+projects/indium/tools/test_prism_boot.sh,
+projects/indium/tools/prism_frame.py or
+projects/indium/tools/prism_session.py to ci:test_ci_indium_prism.py.
 
 Run with:
     python3 -m pytest projects/ritz/tools/test_ci_indium_prism.py -q
@@ -152,14 +153,14 @@ def test_prism_image_installs_init_prism_as_bin_init():
 
 
 # --------------------------------------------------------------------------
-# init_prism: Prism, never a shell; prism_demo stays in /bin
+# init_prism: the session, not a shell of its own; prism_demo stays in /bin
 # --------------------------------------------------------------------------
 
 
 @pytest.mark.unit
 def test_init_prism_starts_prism_and_never_rzsh():
     source = INIT.read_text()
-    assert '"/bin/prism_demo"' in source, source
+    assert '"/bin/prism_session"' in source, source
     # A Harland process start goes through ritzlib.command's StrView API
     # (AGAST #4955), command(path, argv) + Child.wait(): no raw sys_spawn /
     # sys_wait at the call site, and no c"" (S-TEXT-1).
@@ -182,9 +183,9 @@ def test_init_prism_runs_bin_rz_version_before_starting_prism():
     source = INIT.read_text()
     assert '"--version"' in source, source
     call_at = source.find("run_rz_version()")
-    demo_at = source.find('command("/bin/prism_demo"')
-    assert call_at != -1 and demo_at != -1, source
-    assert call_at < demo_at, "rz --version must finish before prism_demo starts"
+    session_at = source.find('command("/bin/prism_session"')
+    assert call_at != -1 and session_at != -1, source
+    assert call_at < session_at, "rz --version must finish before prism_session starts"
     assert "stay_alive" in source, source
 
 
@@ -201,12 +202,12 @@ def _prism_pkg_entry() -> list[str]:
 def test_init_prism_is_declared_and_prism_demo_is_a_bin_tool():
     bins = {b["name"] for b in tomllib.loads((INDIUM / "ritz.toml").read_text())["bin"]}
     assert "init_prism" in bins, sorted(bins)
-    # prism_demo is what init_prism runs. The prism entry names hello_gfx a
-    # `test=` fixture and no `bin=`, so prism_demo stays in /bin and the
-    # Tier-1 fixture hello_gfx stays in /test (AGAST #5092).
+    # prism_session is what init_prism runs. prism_demo and hello_gfx stay
+    # bins. The prism entry names hello_gfx a `test=` fixture and no `bin=`,
+    # so the Tier-1 fixture hello_gfx stays in /test (AGAST #5092).
     prism_bins = {b["name"] for b in
                   tomllib.loads((PROJECTS / "prism" / "ritz.toml").read_text())["bin"]}
-    assert {"prism_demo", "hello_gfx"} <= prism_bins, prism_bins
+    assert {"prism_demo", "hello_gfx", "prism_session"} <= prism_bins, prism_bins
     entry = _prism_pkg_entry()
     assert "test=hello_gfx:hello_gfx" in entry, entry
     assert not any(f.startswith("bin=") for f in entry), entry
@@ -218,7 +219,7 @@ def test_prism_boot_script_reads_the_first_frame_headless():
     assert "-serial none" in text, "the gate boot must have no COM1"
     assert "-display none" in text, "the gate boot must be headless"
     assert "init_prism" in text, text
-    assert "prism_frame.py" in text, text
+    assert "prism_session.py" in text, text
     # The measured machine is the target's: the NIC behind the IOMMU.
     assert NET_DEV in text, "the boot script's NIC drifted from NET_DEV"
     assert IOMMU in text, text
@@ -241,7 +242,8 @@ def test_prism_boot_script_requires_rz_version_in_the_serial_log():
 def test_readme_and_help_document_make_prism():
     readme = README.read_text()
     assert "make -C projects/indium prism" in readme, readme
-    assert "no shell" in readme and "serial" in readme, readme
+    assert "no serial console" in readme and "serial" in readme, readme
+    assert "prism_session" in readme, readme
     help_out = _make("help", dry_run=False)
     assert help_out.returncode == 0, help_out.stderr
     assert "prism" in help_out.stdout.lower(), help_out.stdout

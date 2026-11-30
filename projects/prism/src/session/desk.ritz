@@ -1,0 +1,238 @@
+# The Prism session: splash, then a login, then a terminal.
+#
+# A phase machine over a screen of text cells, painted onto any Scanout. It
+# does no I/O: boot.ritz feeds it keys, runs the line `enter` hands back,
+# and gives the output to `show_output`.
+#
+# The login is a placeholder until Harland has accounts: one account,
+# `harland`, whose password is its name.
+
+import ritzlib.ct { ct_eq }
+import ritzlib.option { Option }
+import ritzlib.span { Span, Bytes }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import backend.scanout { Scanout }
+import session.cells { Cells, RowRange }
+import session.font { FONT_W, FONT_H, glyph_on }
+import session.heading { HEAD_W, HEAD_H, head_on }
+
+# The splash fill.
+pub const SPLASH: u32 = 0x001B3A4B
+# The bar across the splash. The boot check looks for this.
+pub const ACCENT: u32 = 0x007EC8E3
+# Login and terminal background.
+pub const WORK: u32 = 0x00121418
+# Glyph colour.
+pub const INK: u32 = 0x00E8EEF2
+
+# Screens at least this wide draw each glyph pixel 2x2.
+const SCALE_AT: i64 = 640
+const MAX_EDGE: i64 = 8192
+const MAX_COLS: i64 = 240
+const MAX_ROWS: i64 = 120
+const PASS_MAX: i64 = 32
+# The longest terminal line, in bytes; the rest of a longer one is dropped.
+pub const LINE_MAX: i64 = 120
+const BAR_H: i64 = 4
+const WORD_GAP: i64 = 8         # between the splash word and the bar, unscaled
+
+const ACCOUNT: StrView = "harland"
+const PASSWORD_LABEL: StrView = "password"
+const DENIED: StrView = "denied"
+const PROMPT: StrView = "rzsh> "
+const PASSWORD_ROW: i64 = 2
+const DENIED_ROW: i64 = 4
+
+# The screen that is up.
+pub enum Phase
+    Splash
+    Login
+    Terminal
+
+# The password as it is typed. Wiped as soon as it is checked.
+struct Secret
+    bytes: [PASS_MAX]u8
+    len: i64
+
+impl Secret
+    fn push(self: @&Secret, b: u8)
+        if self.len >= PASS_MAX
+            return
+        self.bytes[self.len] = b
+        self.len += 1
+
+    # Whether the typed bytes are `want`, in constant time.
+    fn matches(self: @Secret, want: StrView) -> bool
+        let all: Span<u8> = @self.bytes
+        ct_eq(all.slice(0, self.len).as_strview(), want)
+
+    fn wipe(self: @&Secret)
+        let all: Span<u8> = @self.bytes
+        all.secure_zero()
+        self.len = 0
+
+# The session one screen shows.
+pub struct Session
+    phase: Phase
+    width: i64
+    height: i64
+    scale: i64              # glyph pixels are scale x scale screen pixels
+    cells: Cells
+    pass: Secret
+    line: String            # the terminal line being typed
+    stale: bool             # the whole screen must be painted, not only dirty rows
+
+impl Session
+    # A session for a width-by-height screen, showing the splash.
+    pub fn new(width: i64, height: i64) -> Session
+        let w: i64 = clamp(width, 1, MAX_EDGE)
+        let h: i64 = clamp(height, 1, MAX_EDGE)
+        let scale: i64 = if w >= SCALE_AT then 2 else 1
+        let cols: i64 = clamp(w / (FONT_W * scale), 1, MAX_COLS)
+        let rows: i64 = clamp(h / (FONT_H * scale), 1, MAX_ROWS)
+        Session {
+            phase: Phase.Splash,
+            width: w,
+            height: h,
+            scale: scale,
+            cells: Cells.new(cols, rows),
+            pass: Secret { bytes: [0; PASS_MAX], len: 0 },
+            line: string_new(),
+            stale: true
+        }
+
+    pub fn phase(self: @Session) -> Phase
+        self.phase
+
+    # True when some row of the screen, trailing blanks removed, is `want`.
+    pub fn shows_line(self: @Session, want: StrView) -> bool
+        self.cells.shows_line(want)
+
+    # Leave the splash for the login. Does nothing after the splash.
+    pub fn finish_startup(self: @&Session)
+        match self.phase
+            Splash =>
+                self.phase = Phase.Login
+                self.layout_login(false)
+            Login => pass
+            Terminal => pass
+
+    # One byte from the keyboard: part of the password on the login, echoed
+    # on the terminal. Line ends are for `enter`; the splash ignores keys.
+    pub fn type_byte(self: @&Session, b: u8)
+        if b == '\n' or b == '\r'
+            return
+        match self.phase
+            Splash => pass
+            Login => self.pass.push(b)
+            Terminal =>
+                if self.line.len() >= LINE_MAX
+                    return
+                let _pushed: bool = self.line.push(b)
+                self.cells.write_byte(b)
+
+    # Enter. On the login it checks the password: the terminal opens, or
+    # the login says `denied`. On the terminal it hands back the line to
+    # run, and the caller passes what it printed to `show_output`.
+    pub fn enter(self: @&Session) -> Option<String>
+        match self.phase
+            Splash => None
+            Login =>
+                let ok: bool = self.pass.matches(ACCOUNT)
+                self.pass.wipe()
+                if ok
+                    self.phase = Phase.Terminal
+                    self.layout_prompt()
+                else
+                    self.layout_login(true)
+                None
+            Terminal =>
+                let entered: String = string_from(self.line.as_view())
+                self.line.clear()
+                self.cells.write_byte('\n')
+                Some(entered)
+
+    # What the entered line printed, then a fresh prompt.
+    pub fn show_output(self: @&Session, output: StrView)
+        self.cells.write(output)
+        self.cells.write(PROMPT)
+
+    fn layout_login(self: @&Session, denied: bool)
+        self.cells.clear()
+        self.cells.write(ACCOUNT)
+        self.cells.go_to_row(PASSWORD_ROW)
+        self.cells.write(PASSWORD_LABEL)
+        if denied
+            self.cells.go_to_row(DENIED_ROW)
+            self.cells.write(DENIED)
+        self.stale = true
+
+    fn layout_prompt(self: @&Session)
+        self.cells.clear()
+        self.cells.write(PROMPT)
+        self.stale = true
+
+# Bring `out` up to date with the session: the whole screen after a phase
+# change, otherwise only the rows that changed. A free function because a
+# method can't be generic.
+pub fn session_paint<S: Scanout>(s: @&Session, out: @&S)
+    match s.phase
+        Splash => paint_splash(s, out)
+        Login => paint_cells(s, out)
+        Terminal => paint_cells(s, out)
+    s.stale = false
+
+fn clamp(n: i64, lo: i64, hi: i64) -> i64
+    if n < lo
+        return lo
+    if n > hi
+        return hi
+    n
+
+fn fill_rows<S: Scanout>(out: @&S, y0: i64, y1: i64, rgb: u32)
+    for y in y0..y1
+        for x in 0..out.width()
+            out.put(x, y, rgb)
+
+# One glyph pixel as a scale-by-scale block at screen (x, y).
+fn put_block<S: Scanout>(out: @&S, x: i64, y: i64, scale: i64, rgb: u32)
+    for dy in 0..scale
+        for dx in 0..scale
+            out.put(x + dx, y + dy, rgb)
+
+fn paint_splash<S: Scanout>(s: @Session, out: @&S)
+    if not s.stale
+        return
+    fill_rows(out, 0, out.height(), SPLASH)
+    let bar_y: i64 = s.height / 2
+    fill_rows(out, bar_y, clamp(bar_y + BAR_H, 0, s.height), ACCENT)
+    paint_word(s, out, bar_y)
+
+# The splash word, centred, sitting above the bar.
+fn paint_word<S: Scanout>(s: @Session, out: @&S, bar_y: i64)
+    let x0: i64 = (s.width - HEAD_W * s.scale) / 2
+    let y0: i64 = bar_y - (HEAD_H + WORD_GAP) * s.scale
+    for gy in 0..HEAD_H
+        for gx in 0..HEAD_W
+            if head_on(gx, gy)
+                put_block(out, x0 + gx * s.scale, y0 + gy * s.scale, s.scale, INK)
+
+fn paint_cells<S: Scanout>(s: @&Session, out: @&S)
+    var rows: RowRange = s.cells.take_dirty()
+    if s.stale
+        fill_rows(out, 0, out.height(), WORK)
+        rows = RowRange { lo: 0, hi: s.cells.rows() }
+    for row in rows.lo..rows.hi
+        for col in 0..s.cells.cols()
+            paint_cell(s, out, row, col)
+
+fn paint_cell<S: Scanout>(s: @Session, out: @&S, row: i64, col: i64)
+    let ch: u8 = s.cells.at(row, col)
+    let x0: i64 = col * FONT_W * s.scale
+    let y0: i64 = row * FONT_H * s.scale
+    for gy in 0..FONT_H
+        for gx in 0..FONT_W
+            let rgb: u32 = if glyph_on(ch, gx, gy) then INK else WORK
+            put_block(out, x0 + gx * s.scale, y0 + gy * s.scale, s.scale, rgb)

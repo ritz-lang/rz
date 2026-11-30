@@ -1015,6 +1015,21 @@ let first = zeros[0]
 The value is copied into every element, so a move-only value fills at most one
 (§13.2).
 
+The count, like an array type's length, is a constant integer expression, so a
+named length is written once:
+
+```ritz
+const KEY_LEN: i64 = 32
+
+struct Key
+    bytes: [KEY_LEN]u8
+
+fn blank_key() -> Key
+    Key { bytes: [0; KEY_LEN] }
+```
+
+A count that is not a constant (a parameter, a local) is an error at the count.
+
 An array literal or fill has no element type of its own until a slot gives it
 one, so it takes the element type of the array it lands in, element by element
 under §7.5:

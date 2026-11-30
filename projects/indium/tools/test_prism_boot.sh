@@ -1,17 +1,18 @@
 #!/bin/bash
-# Boot the `make -C projects/indium prism` image headless and prove it lands
-# on Prism's first frame with no shell and no serial console (AGAST #5115).
+# Boot the `make -C projects/indium prism` image headless and prove the
+# Prism session: splash, login as harland, then a terminal (AGAST #5115).
+# There is no serial console.
 #
 # The image is the real one: every package in indium/initramfs.pkgs, with
 # init_prism installed as /bin/init (mkinitramfs.py --init), packed on the
 # ESP as harland/initramfs.tar so BOOTX64.EFI hands it to the kernel in
-# BootInfo (AGAST #4253). init_prism starts /bin/prism_demo (grey background,
-# white triangle) and stays alive; it never starts rzsh.
+# BootInfo (AGAST #4253). init_prism starts /bin/prism_session and stays
+# alive. The session, not init, runs the shell line.
 #
 # QEMU runs the translating machine of `make prism` / AGAST #5086 (q35, an
 # Intel IOMMU, the VirtIO NIC behind it, so netd starts) with `-display none
 # -serial none`: no COM1 is exactly what the target asks for, and the screen
-# is read back with QMP screendumps through tools/prism_frame.py. A second
+# is read back with QMP screendumps through tools/prism_session.py. A second
 # boot attaches `-serial file:...`: init_prism runs `/bin/rz --version` there,
 # so that transcript is the Prism image's rz check (AGAST #5126), and both
 # boots print their time-to-first-frame, so the cost of driving COM1 is
@@ -25,9 +26,9 @@
 #        PRISM_INIT=NAME the ELF installed as /bin/init (default init_prism)
 #        OVMF_CODE=F     OVMF firmware to use (default: search the usual paths)
 #
-# Exit: 0 = pass; 1 = no frame, a shell prompt on screen, an unexpected
-#       exit, or a build failed; 3 = a required tool is missing: a SETUP
-#       ERROR, as test_fbcon_boot.sh.
+# Exit: 0 = the session passed; 1 = a phase failed, an unexpected exit, or
+#       a build failed; 3 = a required tool is missing: a SETUP ERROR, as
+#       test_fbcon_boot.sh.
 
 set -u
 
@@ -62,7 +63,7 @@ os_out_build
 NIC_DEV="virtio-net-pci,netdev=net0,romfile=,disable-legacy=on,rx_queue_size=1024,iommu_platform=on"
 
 for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/$PRISM_INIT.elf" \
-         "$INITRAMFS_BIN/prism_demo.elf"; do
+         "$INITRAMFS_BIN/prism_demo.elf" "$INITRAMFS_BIN/prism_session.elf"; do
     [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
 done
 
@@ -71,10 +72,11 @@ cleanup() {
     if [ -n "${KEEP_WORK:-}" ]; then
         mkdir -p "$KEEP_WORK"
         for b in no-serial serial; do
-            cp "$WORK/$b/frame.ppm" "$KEEP_WORK/prism-$b.ppm" 2>/dev/null
-            cp "$WORK/$b/screen.txt" "$KEEP_WORK/prism-$b.txt" 2>/dev/null
+            mkdir -p "$KEEP_WORK/$b"
+            cp "$WORK/$b/"*.ppm "$KEEP_WORK/$b/" 2>/dev/null || true
+            cp "$WORK/$b/"*.txt "$KEEP_WORK/$b/" 2>/dev/null || true
         done
-        cp "$WORK/serial.log" "$KEEP_WORK/prism-serial.log" 2>/dev/null
+        cp "$WORK/serial.log" "$KEEP_WORK/prism-serial.log" 2>/dev/null || true
     fi
     rm -rf "$WORK"
 }
@@ -98,14 +100,15 @@ for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVM
     fi
 done
 
-# One boot: name, then the -serial argument. Prints prism_frame.py's
-# `FRAME <seconds>` on success.
+# One boot: name, then the -serial argument. Prints prism_session.py's
+# `FRAME <seconds>` when the splash is up, and PASS when the terminal has
+# run `echo hi`.
 boot() {
     local name="$1" serial="$2"
     local dir="$WORK/$name"
     mkdir -p "$dir"
-    python3 "$SCRIPT_DIR/prism_frame.py" watch --qmp "$dir/qmp.sock" \
-        --shots "$dir" --timeout "$TIMEOUT" --absent 'rzsh>' -- \
+    python3 "$SCRIPT_DIR/prism_session.py" watch --qmp "$dir/qmp.sock" \
+        --shots "$dir" --timeout "$TIMEOUT" -- \
         qemu-system-x86_64 -cpu Haswell-v1 -smp 4 -m 2G \
         -machine q35,kernel-irqchip=split \
         -device intel-iommu,intremap=on,eim=on \
@@ -139,7 +142,7 @@ if [ "$rc" -eq 0 ]; then
 fi
 
 if [ "$rc" -eq 0 ]; then
-    echo "PASS: make prism boots to Prism's first frame, no shell, no serial console"
+    echo "PASS: make prism boots the Prism session, no serial console"
     echo "PASS: /bin/rz --version ran in the Prism image (serial log)"
     echo "Prism first frame: no serial ${t_none}s; serial file ${t_file}s"
 fi

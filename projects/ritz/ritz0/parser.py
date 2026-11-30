@@ -1515,10 +1515,12 @@ class Parser:
                 if self._at(TokenType.SEMI):
                     self._advance()
                     count_expr = self.parse_expr()
-                    if not isinstance(count_expr, rast.IntLit):
-                        raise ParseError("Array fill count must be an integer literal", count_expr.span)
                     self._expect(TokenType.RBRACKET)
-                    return rast.ArrayFill(span, first, count_expr.value)
+                    # A literal count is final here; any other is a constant
+                    # expression that ConstEvalPass folds, as an array
+                    # type's length is.
+                    count = count_expr.value if isinstance(count_expr, rast.IntLit) else count_expr
+                    return rast.ArrayFill(span, first, count)
                 # Regular array literal
                 elements.append(first)
                 # Skip newlines after first element

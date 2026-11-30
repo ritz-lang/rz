@@ -13,6 +13,10 @@ from typing import Dict, Any, Iterable, Optional, Union
 import ritz_ast as rast
 
 
+# The longest array either compiler lays out: LLVM's array count is 32-bit.
+MAX_ARRAY_LEN = 2147483647
+
+
 class ConstEvalError(Exception):
     """Raised when a constant expression cannot be evaluated."""
     pass
@@ -408,6 +412,8 @@ class ConstEvalPass:
             return
         if isinstance(node, rast.ArrayType):
             self._fold_size(node)
+        elif isinstance(node, rast.ArrayFill):
+            self._fold_fill_count(node)
         for name in _child_fields(type(node)):
             self._walk(getattr(node, name))
 
@@ -426,6 +432,26 @@ class ConstEvalPass:
         except ConstEvalError as e:
             self.errors.append(e)
             type_node.size = 0  # Use 0 to allow compilation to continue
+
+
+    def _fold_fill_count(self, fill: rast.ArrayFill) -> None:
+        """Replace a fill's count expression with its int value. Refused at
+        the count, in ritz1's words, when it is no constant or out of range."""
+        if isinstance(fill.count, int):
+            return
+        where = fill.count.span
+        try:
+            count = self.evaluator.evaluate(fill.count)
+        except ConstEvalError:
+            self.errors.append(ConstEvalError(
+                f"{where}: error: array length is not a constant integer expression"))
+            fill.count = 0
+            return
+        if count < 0 or count > MAX_ARRAY_LEN:
+            self.errors.append(ConstEvalError(
+                f"{where}: error: array length is out of range (it must be 0 to {MAX_ARRAY_LEN})"))
+            count = 0
+        fill.count = count
 
 
 @functools.cache

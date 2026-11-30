@@ -1,0 +1,297 @@
+#!/usr/bin/env python3
+"""Drive the Prism session through QMP screendumps.
+
+The session paints JetBrains Mono NL (projects/prism/src/session/font.ritz),
+scaled by 2 when the frame is at least 640 wide. This is not the kernel
+8x16 console: that decoder reads a Prism frame as blank.
+
+  prism_session.py watch --qmp SOCK --shots DIR --timeout S -- QEMU ARGV...
+
+Polls screendumps and, in order, requires a filled splash, a login naming
+harland, a wrong password that stays on that login, the password harland,
+then a terminal, then `echo hi` showing a line `hi` and a prompt. Prints
+`FRAME <seconds>` when the splash is first seen, and `PASS` when the
+terminal has run the line. Exit 0 pass; 1 a phase failed; 3 QEMU could not
+be started.
+"""
+
+from __future__ import annotations
+
+import argparse
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[2]
+FBCON_TOOLS = HERE.parents[1] / "harland" / "tools"
+FONT_SRC = ROOT / "projects" / "prism" / "src" / "session" / "font.ritz"
+sys.path.insert(0, str(FBCON_TOOLS))
+
+import fbcon_screen  # noqa: E402
+
+SPLASH = (0x1B, 0x3A, 0x4B)
+ACCENT = (0x7E, 0xC8, 0xE3)
+FBCON_BG = (0x10, 0x20, 0x40)
+GREY = (0x80, 0x80, 0x80)
+FONT_FIRST = 32
+SCALE_AT = 640
+LUMA_ON = 100
+SAMPLE_STEP = 4
+SPLASH_MIN_PERCENT = 70
+
+EXIT_FAIL = 1
+EXIT_SETUP = 3
+
+WRONG = "n o p e ret"
+PASSWORD = "h a r l a n d ret"
+ECHO = "e c h o spc h i ret"
+
+
+def load_font(src: Path = FONT_SRC) -> tuple[int, int, int, dict[bytes, str]]:
+    """(cell width, cell height, row stride, bitmap -> character)."""
+    text = src.read_text()
+    width = int(re.search(r"pub const FONT_W: i64 = (\d+)", text).group(1))
+    height = int(re.search(r"pub const FONT_H: i64 = (\d+)", text).group(1))
+    stride = int(re.search(r"pub const FONT_STRIDE: i64 = (\d+)", text).group(1))
+    m = re.search(
+        r"^const FONT_BITMAP: \[\d+\]u8 = \[(.*?)^\]",
+        text,
+        re.DOTALL | re.MULTILINE,
+    )
+    if m is None:
+        raise ValueError(f"{src}: no FONT_BITMAP table")
+    body = re.sub(r"#[^\n]*", "", m.group(1))
+    values = [int(v, 16) for v in re.findall(r"0x[0-9A-Fa-f]{2}", body)]
+    cell = height * stride
+    if len(values) % cell:
+        raise ValueError(f"{src}: {len(values)} bytes, not a multiple of {cell}")
+    glyphs: dict[bytes, str] = {}
+    for i in range(len(values) // cell):
+        bitmap = bytes(values[i * cell : (i + 1) * cell])
+        glyphs.setdefault(bitmap, chr(FONT_FIRST + i))
+    return width, height, stride, glyphs
+
+
+def pixel(rgb: bytes, width: int, x: int, y: int) -> tuple[int, int, int]:
+    i = (y * width + x) * 3
+    return rgb[i], rgb[i + 1], rgb[i + 2]
+
+
+def splash_frame(width: int, height: int, rgb: bytes) -> bool:
+    """A filled splash: the corner is the splash colour, the midline is the
+    accent bar, and kernel-console blue and the old grey field are absent."""
+    if width < 8 or height < 8:
+        return False
+    corner = pixel(rgb, width, 0, 0)
+    if corner != SPLASH or corner == FBCON_BG or corner == GREY:
+        return False
+    if pixel(rgb, width, width // 2, height // 2) != ACCENT:
+        return False
+    total = splash = 0
+    for y in range(0, height, SAMPLE_STEP):
+        for x in range(0, width, SAMPLE_STEP):
+            total += 1
+            if pixel(rgb, width, x, y) == SPLASH:
+                splash += 1
+    if total == 0:
+        return False
+    return splash * 100 >= total * SPLASH_MIN_PERCENT
+
+
+def decode(
+    width: int,
+    height: int,
+    rgb: bytes,
+    face: tuple[int, int, int, dict[bytes, str]],
+) -> list[str]:
+    """Session text. Scale matches the painter: 2 at width >= 640, and each
+    glyph bit is read at the top-left of its scaled block."""
+    font_w, font_h, stride, glyphs = face
+    scale = 2 if width >= SCALE_AT else 1
+    cw = font_w * scale
+    ch = font_h * scale
+    cols, rows = width // cw, height // ch
+
+    def on(x: int, y: int) -> bool:
+        if x < 0 or y < 0 or x >= width or y >= height:
+            return False
+        r, g, b = pixel(rgb, width, x, y)
+        return (299 * r + 587 * g + 114 * b) // 1000 > LUMA_ON
+
+    lines = []
+    for row in range(rows):
+        chars = []
+        for col in range(cols):
+            x0, y0 = col * cw, row * ch
+            packed = bytearray(font_h * stride)
+            for gy in range(font_h):
+                for gx in range(font_w):
+                    if on(x0 + gx * scale, y0 + gy * scale):
+                        packed[gy * stride + gx // 8] |= 0x80 >> (gx % 8)
+            chars.append(glyphs.get(bytes(packed), "?"))
+        lines.append("".join(chars).rstrip())
+    return lines
+
+
+def has_line(lines: list[str], want: str) -> bool:
+    return any(line == want for line in lines)
+
+
+def login_clean(lines: list[str]) -> bool:
+    return (
+        has_line(lines, "harland")
+        and has_line(lines, "password")
+        and not has_line(lines, "denied")
+        and not any(line.startswith("rzsh>") for line in lines)
+    )
+
+
+def login_denied(lines: list[str]) -> bool:
+    return (
+        has_line(lines, "harland")
+        and has_line(lines, "denied")
+        and not any(line.startswith("rzsh>") for line in lines)
+    )
+
+
+def terminal_ready(lines: list[str]) -> bool:
+    return any(line == "rzsh>" or line.startswith("rzsh>") for line in lines)
+
+
+def echo_done(lines: list[str]) -> bool:
+    return has_line(lines, "hi") and any(
+        line == "rzsh>" or line.startswith("rzsh>") for line in lines
+    )
+
+
+def sample_text(width: int, height: int, rgb: bytes) -> str:
+    c = pixel(rgb, width, 0, 0)
+    m = pixel(rgb, width, width // 2, height // 2)
+    return f"{width}x{height} corner={c[0]:02X}{c[1]:02X}{c[2]:02X} mid={m[0]:02X}{m[1]:02X}{m[2]:02X}"
+
+
+def save(shots: Path, name: str, shot: Path, text: str) -> None:
+    dest = shots / f"{name}.ppm"
+    dest.write_bytes(shot.read_bytes())
+    (shots / f"{name}.txt").write_text(text + "\n")
+
+
+def watch(args: argparse.Namespace) -> int:
+    shots = Path(args.shots)
+    shots.mkdir(parents=True, exist_ok=True)
+    face = load_font()
+    argv = args.qemu + ["-qmp", f"unix:{args.qmp},server=on,wait=off"]
+    start = time.monotonic()
+    try:
+        with open(shots / "qemu.out", "wb") as qemu_out:
+            qemu = subprocess.Popen(
+                argv,
+                stdin=subprocess.DEVNULL,
+                stdout=qemu_out,
+                stderr=subprocess.STDOUT,
+            )
+    except OSError as e:
+        print(f"SETUP ERROR: QEMU could not be started: {e}", file=sys.stderr)
+        return EXIT_SETUP
+
+    deadline = start + args.timeout
+    phase = "splash"
+    why = "timeout"
+    rc = EXIT_FAIL
+    qmp = None
+    try:
+        qmp = fbcon_screen.Qmp(args.qmp, deadline)
+        while time.monotonic() < deadline:
+            if qemu.poll() is not None:
+                why = f"QEMU exited ({qemu.returncode})"
+                break
+            shot = shots / "shot.ppm"
+            shot.unlink(missing_ok=True)
+            reply = qmp.call("screendump", filename=str(shot))
+            if "error" in reply or not shot.exists():
+                time.sleep(0.2)
+                continue
+            width, height, rgb = fbcon_screen.read_ppm(shot.read_bytes())
+            note = sample_text(width, height, rgb)
+            if phase == "splash":
+                if splash_frame(width, height, rgb):
+                    save(shots, "splash", shot, note)
+                    print(f"FRAME {time.monotonic() - start:.2f}")
+                    print(f"SPLASH {note}")
+                    phase = "login"
+                time.sleep(0.1)
+                continue
+            lines = decode(width, height, rgb, face)
+            text = "\n".join(lines)
+            if phase == "login":
+                if login_clean(lines):
+                    save(shots, "login", shot, text)
+                    print("LOGIN")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(WRONG))
+                    phase = "denied"
+                time.sleep(0.1)
+                continue
+            if phase == "denied":
+                if login_denied(lines):
+                    save(shots, "denied", shot, text)
+                    print("DENIED")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(PASSWORD))
+                    phase = "terminal"
+                time.sleep(0.1)
+                continue
+            if phase == "terminal":
+                if terminal_ready(lines) and not has_line(lines, "hi"):
+                    save(shots, "terminal", shot, text)
+                    print("TERMINAL")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(ECHO))
+                    phase = "echo"
+                time.sleep(0.1)
+                continue
+            if phase == "echo" and echo_done(lines):
+                save(shots, "echo", shot, text)
+                print("ECHO")
+                print("PASS")
+                rc = 0
+                why = "pass"
+                break
+            time.sleep(0.15)
+        if rc != 0 and (shots / "shot.ppm").exists():
+            last = shots / "shot.ppm"
+            width, height, rgb = fbcon_screen.read_ppm(last.read_bytes())
+            lines = decode(width, height, rgb, face)
+            save(shots, "last", last, sample_text(width, height, rgb) + "\n" + "\n".join(lines))
+    except (OSError, ConnectionError, ValueError) as e:
+        why = f"{type(e).__name__}: {e}"
+    finally:
+        qemu.kill()
+        try:
+            qemu.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            qemu.kill()
+
+    if rc != 0:
+        print(f"FAIL: {why} (phase {phase})")
+    return rc
+
+
+def main(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    w = sub.add_parser("watch")
+    w.add_argument("--qmp", required=True)
+    w.add_argument("--shots", required=True)
+    w.add_argument("--timeout", type=float, default=300)
+    w.add_argument("qemu", nargs=argparse.REMAINDER)
+    args = ap.parse_args(argv)
+    if args.qemu and args.qemu[0] == "--":
+        args.qemu = args.qemu[1:]
+    if not args.qemu:
+        ap.error("watch needs -- QEMU ARGV")
+    return watch(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

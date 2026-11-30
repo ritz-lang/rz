@@ -1,0 +1,109 @@
+# The GOP backend on the host: the kernel's mode record checked, and
+# pixels packed in the frame's byte order at its stride.
+
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.span { Span, span_from_vec }
+
+import backend.gop { FbInfo, Gop, GopError, GopMode, PixelOrder }
+import backend.scanout { Scanout }
+
+const FB_FORMAT_RGBX: u8 = 0
+const FB_FORMAT_BGRX: u8 = 1
+
+fn info(width: u32, height: u32, pitch: u32, bpp: u8, format: u8) -> FbInfo
+    FbInfo {
+        addr: 0, width: width, height: height, pitch: pitch, bpp: bpp, format: format,
+        _pad: [0; 2]
+    }
+
+[[test_helper]]
+fn mode_of(i: FbInfo) -> GopMode
+    match GopMode.from_info(@i)
+        Ok(m) => m
+        Err(_) =>
+            assert false, "the mode is accepted"
+            GopMode { width: 0, height: 0, stride: 0, order: PixelOrder.Bgrx }
+
+[[test]]
+fn test_fb_info_is_the_kernels_24_bytes() -> i32
+    assert sizeof(FbInfo) == 24, "the kernel writes 24 bytes"
+    0
+
+[[test]]
+fn test_gop_mode_takes_the_stride_from_the_pitch() -> i32
+    let m: GopMode = mode_of(info(64, 40, 320, 32, FB_FORMAT_BGRX))
+    assert m.width == 64
+    assert m.height == 40
+    assert m.stride == 80, "320 bytes a line is 80 pixels"
+    assert m.pixels() == 3200, "stride times height"
+    0
+
+[[test]]
+fn test_gop_mode_refuses_what_it_cannot_paint() -> i32
+    match GopMode.from_info(@info(64, 40, 320, 24, FB_FORMAT_BGRX))
+        Ok(_) =>
+            assert false, "24 bpp is refused"
+        Err(e) => match e
+            Depth(bpp) =>
+                assert bpp == 24
+            _ =>
+                assert false, "a Depth error"
+    match GopMode.from_info(@info(64, 40, 320, 32, 2))
+        Ok(_) =>
+            assert false, "format 2 is refused"
+        Err(e) => match e
+            Format(f) =>
+                assert f == 2
+            _ =>
+                assert false, "a Format error"
+    match GopMode.from_info(@info(16, 40, 320, 32, FB_FORMAT_BGRX))
+        Ok(_) =>
+            assert false, "a 16-pixel-wide mode is refused"
+        Err(e) => match e
+            TooSmall => pass
+            _ =>
+                assert false, "a TooSmall error"
+    match GopMode.from_info(@info(64, 40, 200, 32, FB_FORMAT_BGRX))
+        Ok(_) =>
+            assert false, "a pitch under width * 4 is refused"
+        Err(e) => match e
+            Pitch(p) =>
+                assert p == 200
+            _ =>
+                assert false, "a Pitch error"
+    0
+
+[[test]]
+fn test_gop_refuses_a_mapping_shorter_than_the_mode() -> i32
+    let m: GopMode = mode_of(info(64, 40, 320, 32, FB_FORMAT_BGRX))
+    var mem: Vec<u32> = vec_zeroed<u32>(100)
+    match Gop.new(m, span_from_vec<u32>(@mem))
+        Ok(_) =>
+            assert false, "100 pixels can't hold 3200"
+        Err(e) => match e
+            ShortMapping(n) =>
+                assert n == 100
+            _ =>
+                assert false, "a ShortMapping error"
+    0
+
+# BGRX stores 0x00RRGGBB as is; RGBX swaps red and blue. A pixel lands at
+# y * stride + x, and nothing is written outside the mode.
+[[test]]
+fn test_gop_put_packs_and_strides() -> i32
+    for format in [FB_FORMAT_BGRX, FB_FORMAT_RGBX]
+        let m: GopMode = mode_of(info(64, 40, 320, 32, format))
+        var mem: Vec<u32> = vec_zeroed<u32>(m.pixels())
+        var g: Gop = match Gop.new(m, span_from_vec<u32>(@mem))
+            Ok(g) => g
+            Err(_) =>
+                assert false, "the mapping is big enough"
+                return 1
+        g.put(3, 2, 0x00112233)
+        g.put(64, 0, 0x00FFFFFF)
+        g.put(-1, 0, 0x00FFFFFF)
+        let want: u32 = if format == FB_FORMAT_BGRX then 0x00112233 else 0x00332211
+        assert mem.get(2 * 80 + 3) == want, "packed, at the stride"
+        assert mem.get(64) == 0, "past the width, inside the padding: untouched"
+        assert mem.get(79) == 0, "the line's last padding pixel"
+    0

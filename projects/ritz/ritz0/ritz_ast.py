@@ -460,9 +460,12 @@ class ArrayFill(Expr):
 
     Creates an array with `count` copies of `value`.
     Example: [0; 8] creates [0, 0, 0, 0, 0, 0, 0, 0]
+
+    `count` is an int, or a constant expression (`[0; N]`) until
+    ConstEvalPass folds it, as it does an ArrayType's size.
     """
     value: Expr
-    count: int
+    count: Union[int, 'Expr']
 
 
 @dataclass

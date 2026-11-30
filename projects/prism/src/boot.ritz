@@ -1,0 +1,121 @@
+# Harland entry for the Prism session.
+#
+# Maps the GOP frame (the kernel console stops drawing on it), paints the
+# splash, then the login, then feeds each line of standard input through
+# the session, running terminal lines as `/bin/rzsh -c`. init stays PID 1
+# and waits on this process; if it exits, the console takes the frame back.
+
+import ritzlib.command { Child, Command, command }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, Pipe, fd_stdin, pipe }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.time { sleep_ms }
+
+import backend.gop { Gop }
+import backend.harland_fb { OpenError, gop_open }
+import session.desk { LINE_MAX, Session, session_paint }
+
+# How long the splash stays up, so a poller sees it before the login.
+const SPLASH_HOLD_MS: i64 = 5000
+# The pause between checks once standard input has nothing more to give.
+const IDLE_MS: i64 = 1000
+const READ_CHUNK: i64 = 256
+const RZSH: StrView = "/bin/rzsh"
+
+# Why a terminal line produced no rzsh output.
+enum ShellError
+    Pipe(Errno)
+    Spawn(Errno)
+    Read(Errno)
+
+impl ShellError
+    fn describe(self: ShellError) -> String
+        var out: String = string_new()
+        match self
+            Pipe(e) => format_into(@&out, "rzsh: no pipe: {e.message()}\n")
+            Spawn(e) => format_into(@&out, "rzsh: could not start: {e.message()}\n")
+            Read(e) => format_into(@&out, "rzsh: lost its output: {e.message()}\n")
+        out
+
+# `/bin/rzsh -c line`, and what it wrote to stdout and stderr.
+fn run_rzsh(line: StrView) -> Result<String, ShellError>
+    let argv: [3]StrView = ["rzsh", "-c", line]
+    var out: Pipe = match pipe()
+        Ok(p) => p
+        Err(e) => return Err(ShellError.Pipe(e))
+    defer out.read.close()
+    var cmd: Command = command(RZSH, @argv)
+    cmd.stdout_to(@out.write)
+    cmd.stderr_to(@out.write)
+    let spawned: Result<Child, Errno> = cmd.spawn()
+    # Our copy of the write end closes before the read, or it never sees EOF.
+    let _closed: Result<(), Errno> = out.write.close()
+    var child: Child = match spawned
+        Ok(c) => c
+        Err(e) => return Err(ShellError.Spawn(e))
+    var text: String = string_new()
+    let got: Result<i64, Errno> = out.read.read_to_end(@&text)
+    # rzsh's own failures are in its output; its exit status adds nothing.
+    let _status: Result<i32, Errno> = child.wait()
+    match got
+        Ok(_) => Ok(text)
+        Err(e) => Err(ShellError.Read(e))
+
+# Type `line` into the session, press enter, and run what it hands back.
+fn apply_line(s: @&Session, line: StrView)
+    for b in line
+        s.type_byte(b)
+    match s.enter()
+        Some(entered) =>
+            match run_rzsh(entered.as_view())
+                Ok(output) => s.show_output(output.as_view())
+                Err(e) => s.show_output(e.describe().as_view())
+        None => pass
+
+# Read standard input until it ends, one line at a time into the session.
+# A line split across reads is joined first; past LINE_MAX bytes the rest
+# of it is dropped, as the session drops it.
+fn run_lines(s: @&Session, gop: @&Gop) -> Result<(), Errno>
+    let input: Fd = fd_stdin()
+    var buf: [READ_CHUNK]u8
+    let chunk: Span<u8> = @buf
+    var pending: String = string_new()
+    loop
+        let n: i64 = input.read(chunk)?
+        if n == 0
+            return Ok(())
+        for b in chunk.slice(0, n)
+            if b == '\n' or b == '\r'
+                if pending.len() > 0
+                    apply_line(s, pending.as_view())
+                    session_paint(s, gop)
+                    pending.clear()
+            else if pending.len() < LINE_MAX
+                let _pushed: bool = pending.push(b)
+
+[[target_os = "harland"]]
+pub fn main() -> i32
+    var gop: Gop = match gop_open()
+        Ok(g) => g
+        Err(e) =>
+            print("prism: {e.describe().as_view()}\n")
+            return 1
+    var session: Session = Session.new(gop.mode.width, gop.mode.height)
+    session_paint(@&session, @&gop)
+    sleep_ms(SPLASH_HOLD_MS)
+    session.finish_startup()
+    session_paint(@&session, @&gop)
+    match run_lines(@&session, @&gop)
+        Ok(_) => pass
+        Err(e) =>
+            var why: String = string_new()
+            format_into(@&why, "prism: standard input failed: {e.message()}\n")
+            session.show_output(why.as_view())
+            session_paint(@&session, @&gop)
+    # Exiting would hand the frame back to the kernel console.
+    loop
+        sleep_ms(IDLE_MS)
