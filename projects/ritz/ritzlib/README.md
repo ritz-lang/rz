@@ -73,6 +73,7 @@ pub fn main() -> i32
 | `bigint.ritz` | `ritzlib.bigint` | arbitrary-precision signed integers, Python semantics |
 | `bitset.ritz` | `ritzlib.bitset` | Word-packed growable bit set with rank and set iteration |
 | `box.ritz` | `ritzlib.box` | Owned heap allocation |
+| `btree.ritz` | `ritzlib.btree` | ordered map and set: BTreeMap<K: Ord, V>, BTreeSet<K> |
 | `buf.ritz` | `ritzlib.buf` | Buffer and reader utilities for parsing |
 | `cmp.ritz` | `ritzlib.cmp` | Ordering, the result of a three-way comparison |
 | `command.ritz` | `ritzlib.command` | start a program with its stdin, stdout and stderr |

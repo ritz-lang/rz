@@ -32,9 +32,9 @@ from pathlib import Path
 # ritzlib's core, by import path under `ritzlib.`.  fmt.digits, drop and hash are
 # here because the others use them.
 CORE = frozenset({
-    "arena", "cmp", "crc32", "crc32_tables", "deque", "drop", "fmt.digits", "gvec",
-    "hash", "hashmap", "indexmap", "int_ops", "memory", "net_addr", "option", "ptr",
-    "result", "sha256", "siphash", "span", "str", "string", "strview",
+    "arena", "btree", "cmp", "crc32", "crc32_tables", "deque", "drop", "fmt.digits",
+    "gvec", "hash", "hashmap", "indexmap", "int_ops", "memory", "net_addr", "option",
+    "ptr", "result", "sha256", "siphash", "span", "str", "string", "strview",
 })
 
 # The heap-free core: none imports ritzlib.memory, even transitively.

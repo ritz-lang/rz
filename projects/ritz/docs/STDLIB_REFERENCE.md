@@ -33,9 +33,9 @@ Ritzlib is built on three core principles:
 ### Core and hosted
 
 ritzlib has two layers (AGAST #4119). The **core** (`str`, `strview`, `span`,
-`option`, `result`, `cmp`, `gvec`, `deque`, `arena`, `string`, `hashmap`, `indexmap`,
-`sha256`, `siphash`, `crc32`, `memory`, and `fmt.digits`, `drop` and `hash`, which
-they use) builds for a freestanding target, such as a kernel
+`option`, `result`, `cmp`, `gvec`, `deque`, `arena`, `btree`, `string`, `hashmap`,
+`indexmap`, `sha256`, `siphash`, `crc32`, `memory`, and `fmt.digits`, `drop` and
+`hash`, which they use) builds for a freestanding target, such as a kernel
 with no syscalls: no core module imports a module outside the core, so
 `ritzlib.sys` is never in its import closure. Everything else (`sys`, `io`,
 `fs`, `net`, `uring`, `process`, `os.env`, ...) is **hosted**. The list lives
@@ -90,6 +90,7 @@ itself.
    - [indexmap](#indexmap) - Insertion-ordered hash map (`IndexMap<K, V>`)
    - [sort](#sort) - Stable in-place sorts: by `Ord`, or by a comparison and its state
    - [heap](#heap) - Binary heap priority queue (`BinaryHeap<T: Ord>`)
+   - [btree](#btree) - Ordered map and set (`BTreeMap<K, V>`, `BTreeSet<K>`)
    - [diff](#diff) - Line diff: edit scripts and unified output
    - [span](#span) - Non-owning memory views
 4. [String Utilities](#string-utilities)
@@ -829,6 +830,8 @@ struct Vec<T>
 | `v.get(idx)` | `fn(idx: i64) -> T` | Get element by index (caller ensures in range) |
 | `v.get_ptr(idx)` | `fn(idx: i64) -> *T` | Get pointer to element |
 | `v.set(idx, item)` | `fn(idx: i64, item: T)` | Set element; an index outside `0..len` ends the program with status 101 |
+| `v.insert(idx, item)` | `fn(idx: i64, item: T) -> bool` | Insert at `idx` (0..=len), shifting later elements up; an index outside that range ends the program with status 101, and false means the growth allocation failed |
+| `v.remove(idx)` | `fn(idx: i64) -> T` | Remove and return the element at `idx`, shifting later elements down; caller ensures in range |
 | `v.len()` | `fn() -> i64` | Get length |
 | `v.cap()` | `fn() -> i64` | Get capacity |
 | `v.is_empty()` | `fn() -> bool` | Check if empty |
@@ -1050,6 +1053,7 @@ fn main() -> i32
 | `a.get(h)` | `fn(h: Handle<T>) -> Option<@T>` | The value, or `None` once its slot was freed or reused |
 | `a.get_mut(h)` | `fn(h: Handle<T>) -> Option<@&T>` | The value, writable, with the same `None` |
 | `a.free(h)` | `fn(h: Handle<T>) -> Option<T>` | Remove the value and hand ownership back; `None` for a stale handle |
+| `handle(index, generation)` | `fn<T>(index: i64, generation: i64) -> Handle<T>` | Build a handle from its parts; it resolves only while that slot is live at that generation |
 | `a.len()` | `fn() -> i64` | How many slots hold a value |
 | `a.iter()` | `fn() -> Iter<T>` | Cursor over the live values in slab order; `it.next()` is `Option<@T>` |
 
@@ -1656,6 +1660,102 @@ fn test_heap_example() -> i32
 | `r.into_inner()` | `fn() -> T` | The wrapped value, by value; consumes the `Reverse` |
 | `sort_by<T, C>` | `fn(v: @&Vec<T>, context: @&C, compare: fn(@&C, @T, @T) -> Ordering)` | Stable sort by an infallible comparison |
 | `try_sort_by<T, C, E>` | `fn(v: @&Vec<T>, context: @&C, compare: fn(@&C, @T, @T) -> Result<Ordering, E>) -> Result<(), E>` | Stable sort by a comparison that may stop it |
+
+---
+
+### btree
+
+**Module**: `ritzlib.btree`
+
+`BTreeMap<K: Ord, V>` is a sorted map: keys stay in `K`'s `compare` order
+(`ritzlib.cmp`'s `Ord`), so iteration, `first`/`last`, `pop_first`/`pop_last`
+and bounded ranges need no sorting. Lookup, insert and remove are O(log n).
+`BTreeSet<K>` is the same tree with no value, for membership.
+
+The tree is a B-tree of order B = 6: a node holds at most 11 entries and 12
+children, and every non-root node at least 5 entries. Nodes live in an
+`Arena` and are referred to by `Handle`, not by pointers, so the map is
+move-only and drops the keys and values it still holds at scope end.
+`is_valid` checks every invariant and is meant for tests and debugging.
+
+`Bound` names a range end: `Unbounded` is open, `Included(k)` and `Excluded(k)`
+are closed and open. A range walk yields the entries smallest key first and
+stops at the upper bound.
+
+```ritz
+import ritzlib.btree { BTreeMap, BTreeMapIter, BTreeMapRange, Bound, btreemap_new }
+
+[[test]]
+fn test_btree_example() -> i32
+    var m: BTreeMap<i64, i64> = btreemap_new<i64, i64>()
+    m.insert(2, 20)
+    m.insert(1, 10)
+    m.insert(3, 30)
+    match m.get(1)
+        Some(v) =>
+            assert *v == 10, "get finds the value"
+        None =>
+            assert false, "1 is present"
+
+    var it: BTreeMapIter<i64, i64> = m.iter()
+    var sum: i64 = 0
+    loop
+        match it.next()
+            Some(e) => sum = sum + *e.key
+            None => break
+    assert sum == 6, "every key once, in order"
+
+    var wins: BTreeMapRange<i64, i64> = m.range(Excluded(1), Included(3))
+    var seen: i64 = 0
+    loop
+        match wins.next()
+            Some(e) => seen = seen + *e.value
+            None => break
+    assert seen == 50, "1 < key <= 3"
+
+    match m.pop_first()
+        Some(e) =>
+            assert e.key == 1 and e.value == 10, "the smallest goes first"
+        None =>
+            assert false, "the map is not empty"
+    assert m.len() == 2 and m.is_valid()
+    0
+```
+
+| Item | Signature | Description |
+|------|-----------|-------------|
+| `BTreeMap<K: Ord, V>` | `struct` | A sorted map, owning its keys and values |
+| `btreemap_new<K, V>` | `fn() -> BTreeMap<K, V>` | An empty map |
+| `m.insert(key, value)` | `fn(key: K, value: V) -> Option<V>` | Insert or replace; `Some(old)` when the key was present |
+| `m.get(key)` | `fn(key: K) -> Option<@V>` | The value, lent, or `None` |
+| `m.get_mut(key)` | `fn(key: K) -> Option<@&V>` | The value, borrowed in place, or `None` |
+| `m.remove(key)` | `fn(key: K) -> Option<V>` | Remove and return the value, or `None` |
+| `m.contains(key)` | `fn(key: K) -> bool` | Whether the key is present |
+| `m.first()` | `fn() -> Option<EntryRef<K, V>>` | The smallest entry, lent, or `None` |
+| `m.last()` | `fn() -> Option<EntryRef<K, V>>` | The largest entry, lent, or `None` |
+| `m.pop_first()` | `fn() -> Option<Entry<K, V>>` | Remove and return the smallest entry |
+| `m.pop_last()` | `fn() -> Option<Entry<K, V>>` | Remove and return the largest entry |
+| `m.iter()` | `fn() -> BTreeMapIter<K, V>` | A walk over every entry, smallest first |
+| `m.range(lower, upper)` | `fn(Bound<K>, Bound<K>) -> BTreeMapRange<K, V>` | A walk over the entries the bounds admit |
+| `m.range_inclusive(lo, hi)` | `fn(K, K) -> BTreeMapRange<K, V>` | The entries with `lo <= key <= hi` |
+| `m.range_exclusive(lo, hi)` | `fn(K, K) -> BTreeMapRange<K, V>` | The entries with `lo <= key < hi` |
+| `m.len()` | `fn() -> i64` | Entry count |
+| `m.is_empty()` | `fn() -> bool` | True when no entry is held |
+| `m.is_valid()` | `fn() -> bool` | Check every B-tree invariant, O(n) |
+| `BTreeSet<K: Ord>` | `struct` | A sorted set, owning its keys |
+| `btreeset_new<K>` | `fn() -> BTreeSet<K>` | An empty set |
+| `s.insert(key)` | `fn(key: K) -> bool` | Add; true when it was new |
+| `s.remove(key)` | `fn(key: K) -> bool` | Remove; true when it was there |
+| `s.contains(key)` | `fn(key: K) -> bool` | Whether the key is present |
+| `s.first()` / `s.last()` | `fn() -> Option<@K>` | The smallest or largest key, lent |
+| `s.pop_first()` / `s.pop_last()` | `fn() -> Option<K>` | Remove and return the smallest or largest key |
+| `s.iter()` | `fn() -> BTreeSetIter<K>` | A walk over the keys, smallest first |
+| `s.range(lower, upper)` | `fn(Bound<K>, Bound<K>) -> BTreeSetRange<K>` | A walk over the keys the bounds admit |
+
+A walk yields an `EntryRef<K, V>` whose `key` and `value` are shared
+references into the map; they are valid until the map is mutated. The
+compiler does not track that borrow, so finish a walk before changing the map.
+`pop_first` and `pop_last` return an owned `Entry<K, V>` instead.
 
 ---
 
