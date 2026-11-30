@@ -1,0 +1,480 @@
+# string: JavaScript strings as sequences of UTF-16 code units.
+#
+# JS strings are code units, not scalars: `.length`, indexing and `slice` count
+# UTF-16 units, a lone surrogate is a unit like any other, and a non-BMP
+# character is a surrogate pair. A string whose every unit is below 256 is
+# stored Latin-1 (one byte per unit); otherwise it is stored UTF-16. The two
+# forms have identical semantics, so callers never choose: the representation
+# follows the content. Source UTF-8 decodes into this form, and `to_utf8`
+# encodes back out at a boundary; an unpaired surrogate becomes U+FFFD there,
+# as V8's encoder writes it. See docs/DESIGN.md §7.
+#
+# A string value lives in a `StringStore`, which allocates a heap handle (the
+# object table from lib/heap.ritz) and keeps the code units in a side table
+# indexed by that handle. The store also owns the bounded identifier-intern
+# table and makes property keys, where a canonical array-index string becomes
+# an index and every other text stays a string.
+
+import ritzlib.float { float_from_bits }
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_strview }
+import ritzlib.string { String, string_new, string_with_cap }
+import ritzlib.strview { StrView }
+import ritzlib.utf8 { utf8_unit_at }
+
+import lib.heap { Handle, Heap, HeapError, heap_new }
+
+# The largest code unit Latin-1 can hold; 0x100 and above need UTF-16.
+const LATIN1_MAX_UNIT: u16 = 0xFF
+
+const SURROGATE_HIGH_MIN: u16 = 0xD800
+const SURROGATE_HIGH_MAX: u16 = 0xDBFF
+const SURROGATE_LOW_MIN: u16 = 0xDC00
+const SURROGATE_LOW_MAX: u16 = 0xDFFF
+
+# U+10000, the first code point past the BMP and the base a surrogate pair
+# encodes from.
+const SUPPLEMENTARY_BASE: u32 = 0x10000
+
+# The most a code point in the BMP can be, and the ten bits a low surrogate
+# contributes to a pair.
+const BMP_MAX: u32 = 0xFFFF
+const SURROGATE_SHIFT: u32 = 10
+const SURROGATE_UNIT_MASK: u32 = 0x3FF
+
+# What UTF-8 encoding writes for an unpaired surrogate.
+const REPLACEMENT_CHARACTER: u32 = 0xFFFD
+
+# The quiet NaN charCodeAt gives for an index past the end.
+const QUIET_NAN_BITS: u64 = 0x7FF8000000000000
+
+# ECMAScript's ArrayIndex upper bound: 2^32 - 2. 2^32 - 1 is a property name,
+# not an index, and so is anything above it.
+const ARRAY_INDEX_MAX_DIGITS: i64 = 10
+const DECIMAL_BASE: i64 = 10
+const ASCII_ZERO: u16 = 0x30
+const ASCII_NINE: u16 = 0x39
+
+# The largest canonical array index.
+pub const MAX_ARRAY_INDEX: i64 = 4294967294
+
+# The default number of distinct texts the identifier-intern table keeps.
+pub const DEFAULT_MAX_INTERNED: i64 = 4096
+
+# The backing store of one JSString: one byte per unit below 256, else two.
+enum Repr
+    Latin1(Vec<u8>)
+    Utf16(Vec<u16>)
+
+# A JavaScript string value. Immutable, move-only, and stored in one of the
+# two representations the content selects.
+pub struct JSString
+    repr: Repr
+
+impl JSString
+    # The empty string, in the Latin-1 form.
+    pub fn new() -> JSString
+        JSString { repr: Repr.Latin1(vec_new<u8>()) }
+
+    # The string whose code units are `units`, choosing Latin-1 when every
+    # unit is below 256 and UTF-16 otherwise.
+    pub fn from_units(units: Vec<u16>) -> JSString
+        var wide: bool = false
+        for i in 0..units.len()
+            if units.get(i) > LATIN1_MAX_UNIT
+                wide = true
+                break
+        if wide
+            return JSString { repr: Repr.Utf16(units) }
+        # A failed allocation keeps the UTF-16 form rather than a truncated
+        # Latin-1 one.
+        var bytes: Vec<u8> = vec_zeroed<u8>(units.len())
+        if bytes.len < units.len
+            return JSString { repr: Repr.Utf16(units) }
+        for i in 0..units.len()
+            bytes.set(i, units.get(i) as u8)
+        JSString { repr: Repr.Latin1(bytes) }
+
+    # The string of the UTF-8 `text`, decoded to code units. Malformed bytes
+    # decode through ritzlib.utf8's surrogate escape, so no input is lost.
+    pub fn from_utf8(text: StrView) -> JSString
+        let bytes: Span<u8> = span_from_strview(text)
+        var units: Vec<u16> = vec_new<u16>()
+        var i: i64 = 0
+        while i < bytes.len
+            let unit = utf8_unit_at(bytes, i)
+            i += unit.len
+            append_code_point(@&units, unit.cp)
+        JSString.from_units(units)
+
+    # The string whose code units are `bytes`, one per byte. Every byte is
+    # already a code unit, so this cannot fail.
+    pub fn from_latin1(bytes: Vec<u8>) -> JSString
+        JSString { repr: Repr.Latin1(bytes) }
+
+    # A copy that owns its own code units.
+    pub fn clone(self: @JSString) -> JSString
+        match self.repr
+            Latin1(bytes) => JSString { repr: Repr.Latin1(bytes.clone()) }
+            Utf16(units) => JSString { repr: Repr.Utf16(units.clone()) }
+
+    # The number of UTF-16 code units.
+    pub fn len(self: @JSString) -> i64
+        match self.repr
+            Latin1(bytes) => bytes.len
+            Utf16(units) => units.len
+
+    # True for the empty string.
+    pub fn is_empty(self: @JSString) -> bool
+        self.len() == 0
+
+    # True when every unit fits in one byte (the Latin-1 form).
+    pub fn is_latin1(self: @JSString) -> bool
+        match self.repr
+            Latin1(_) => true
+            Utf16(_) => false
+
+    # True when the string is stored as UTF-16, which it is when some unit is
+    # 256 or above.
+    pub fn is_utf16(self: @JSString) -> bool
+        match self.repr
+            Latin1(_) => false
+            Utf16(_) => true
+
+    # The code unit at `index`, or None before the start and at or past the
+    # end. Indexing is in code units, so a surrogate pair is two units.
+    pub fn code_unit_at(self: @JSString, index: i64) -> Option<u16>
+        if index < 0 or index >= self.len()
+            return None
+        match self.repr
+            Latin1(bytes) => Some(bytes.get(index) as u16)
+            Utf16(units) => Some(units.get(index))
+
+    # `s.charCodeAt(index)`: the code unit as a number, or NaN when `index`
+    # is not in 0..length.
+    pub fn char_code_at(self: @JSString, index: i64) -> f64
+        match self.code_unit_at(index)
+            Some(unit) => unit as f64
+            None => float_from_bits(QUIET_NAN_BITS)
+
+    # `s.slice(start, end)`: the units in the range, where a negative index
+    # counts from the end and both ends clamp to the string. An end before a
+    # start gives the empty string.
+    pub fn slice(self: @JSString, start: i64, end: i64) -> JSString
+        let n: i64 = self.len()
+        let from: i64 = relative_index(n, start)
+        let to: i64 = relative_index(n, end)
+        if to <= from
+            return JSString.new()
+        self.units_between(from, to)
+
+    # `s.substring(start, end)`: both indices clamp to 0..length, and they
+    # swap when start is greater.
+    pub fn substring(self: @JSString, start: i64, end: i64) -> JSString
+        let n: i64 = self.len()
+        let a: i64 = clamped_index(n, start)
+        let b: i64 = clamped_index(n, end)
+        if a >= b
+            return self.units_between(b, a)
+        self.units_between(a, b)
+
+    # `s.substr(start, length)`: a negative start counts from the end, then
+    # `length` units follow or the rest of the string, whichever is shorter.
+    # A negative length gives the empty string.
+    pub fn substr(self: @JSString, start: i64, length: i64) -> JSString
+        let n: i64 = self.len()
+        let from: i64 = relative_index(n, start)
+        var count: i64 = length
+        if count < 0
+            count = 0
+        let remaining: i64 = n - from
+        if count > remaining
+            count = remaining
+        self.units_between(from, from + count)
+
+    # `s.concat(other)`: a new string holding `self`'s units then `other`'s.
+    pub fn concat(self: @JSString, other: @JSString) -> JSString
+        var units: Vec<u16> = vec_new<u16>()
+        for i in 0..self.len()
+            match self.code_unit_at(i)
+                Some(unit) => units.push(unit)
+                None => pass
+        for i in 0..other.len()
+            match other.code_unit_at(i)
+                Some(unit) => units.push(unit)
+                None => pass
+        JSString.from_units(units)
+
+    # The string as UTF-8 text at an engine boundary. A surrogate pair becomes
+    # its four-byte form; an unpaired surrogate becomes U+FFFD, as V8's
+    # encoder does.
+    pub fn to_utf8(self: @JSString) -> String
+        let n: i64 = self.len()
+        var out: String = string_with_cap(n)
+        var i: i64 = 0
+        while i < n
+            let unit: u16 = self.code_unit_at(i).unwrap_or(0)
+            if is_high_surrogate(unit) and i + 1 < n
+                let next: u16 = self.code_unit_at(i + 1).unwrap_or(0)
+                if is_low_surrogate(next)
+                    let code_point: u32 = surrogate_pair_code_point(unit, next)
+                    push_utf8(@&out, code_point)
+                    i += 2
+                    continue
+            if is_surrogate(unit)
+                push_utf8(@&out, REPLACEMENT_CHARACTER)
+            else
+                push_utf8(@&out, unit as u32)
+            i += 1
+        out
+
+    # True when both strings hold the same code units, whatever representation
+    # each uses.
+    pub fn eq_string(self: @JSString, other: @JSString) -> bool
+        let n: i64 = self.len()
+        if n != other.len()
+            return false
+        for i in 0..n
+            if self.code_unit_at(i).unwrap_or(0) != other.code_unit_at(i).unwrap_or(0)
+                return false
+        true
+
+    # The value of this text as an array index, or None when it is not a
+    # canonical decimal one. Mirrors ECMAScript's CanonicalNumericIndexString
+    # over the ArrayIndex range: no sign, no leading zero (except "0"), and
+    # at most 2^32 - 2.
+    pub fn as_array_index(self: @JSString) -> Option<i64>
+        let n: i64 = self.len()
+        if n == 0 or n > ARRAY_INDEX_MAX_DIGITS
+            return None
+        var value: i64 = 0
+        for i in 0..n
+            let unit: u16 = self.code_unit_at(i).unwrap_or(0)
+            if unit < ASCII_ZERO or unit > ASCII_NINE
+                return None
+            if i == 0 and n > 1 and unit == ASCII_ZERO
+                return None
+            value = value * DECIMAL_BASE + (unit - ASCII_ZERO) as i64
+        if value > MAX_ARRAY_INDEX
+            return None
+        Some(value)
+
+    # The bytes the object table charges for this string's code units.
+    fn byte_len(self: @JSString) -> i64
+        match self.repr
+            Latin1(bytes) => bytes.len
+            Utf16(units) => units.len * 2
+
+    # The units at `from..to`, which the caller has clamped to the string.
+    fn units_between(self: @JSString, from: i64, to: i64) -> JSString
+        var units: Vec<u16> = vec_new<u16>()
+        for i in from..to
+            match self.code_unit_at(i)
+                Some(unit) => units.push(unit)
+                None => pass
+        JSString.from_units(units)
+
+# Append `code_point` to `units` as one unit in the BMP or a surrogate pair.
+fn append_code_point(units: @&Vec<u16>, code_point: u32)
+    if code_point <= BMP_MAX
+        units.push(code_point as u16)
+        return
+    let offset: u32 = code_point - SUPPLEMENTARY_BASE
+    let high: u32 = SURROGATE_HIGH_MIN as u32 + (offset >> SURROGATE_SHIFT)
+    let low: u32 = SURROGATE_LOW_MIN as u32 + (offset & SURROGATE_UNIT_MASK)
+    units.push(high as u16)
+    units.push(low as u16)
+
+# The code point a surrogate pair encodes.
+fn surrogate_pair_code_point(high: u16, low: u16) -> u32
+    let high_bits: u32 = (high - SURROGATE_HIGH_MIN) as u32
+    let low_bits: u32 = (low - SURROGATE_LOW_MIN) as u32
+    SUPPLEMENTARY_BASE + (high_bits << SURROGATE_SHIFT) + low_bits
+
+# Append `code_point` to `out` as UTF-8.
+fn push_utf8(out: @&String, code_point: u32)
+    if code_point < 0x80
+        out.push(code_point as u8)
+        return
+    if code_point < 0x800
+        out.push((0xC0 | (code_point >> 6)) as u8)
+        out.push((0x80 | (code_point & 0x3F)) as u8)
+        return
+    if code_point < 0x10000
+        out.push((0xE0 | (code_point >> 12)) as u8)
+        out.push((0x80 | ((code_point >> 6) & 0x3F)) as u8)
+        out.push((0x80 | (code_point & 0x3F)) as u8)
+        return
+    out.push((0xF0 | (code_point >> 18)) as u8)
+    out.push((0x80 | ((code_point >> 12) & 0x3F)) as u8)
+    out.push((0x80 | ((code_point >> 6) & 0x3F)) as u8)
+    out.push((0x80 | (code_point & 0x3F)) as u8)
+
+fn is_high_surrogate(unit: u16) -> bool
+    unit >= SURROGATE_HIGH_MIN and unit <= SURROGATE_HIGH_MAX
+
+fn is_low_surrogate(unit: u16) -> bool
+    unit >= SURROGATE_LOW_MIN and unit <= SURROGATE_LOW_MAX
+
+fn is_surrogate(unit: u16) -> bool
+    unit >= SURROGATE_HIGH_MIN and unit <= SURROGATE_LOW_MAX
+
+# `index` clamped to 0..=len, counting a negative index from the end.
+fn relative_index(len: i64, index: i64) -> i64
+    if index < 0
+        if index < 0 - len
+            return 0
+        return len + index
+    if index > len
+        return len
+    index
+
+# `index` clamped to 0..=len without a negative reading.
+fn clamped_index(len: i64, index: i64) -> i64
+    if index < 0
+        return 0
+    if index > len
+        return len
+    index
+
+# What a property access is keyed by: an array index, or an interned string.
+pub enum PropertyKey
+    Index(i64)
+    Name(Handle)
+
+# The object table a StringStore's handles name, plus the code units itself.
+pub struct StringStore
+    backing: Heap
+    texts: Vec<JSString>       # texts[i] is the string at the handle whose index is i
+    interned: Vec<Handle>      # the handles of interned texts, in intern order
+    max_interned: i64          # distinct texts the intern table keeps
+
+# A store that lets the heap hold `max_heap_bytes` payload bytes and interns up
+# to `max_interned` distinct texts. A negative intern limit means zero.
+pub fn string_store_new(max_heap_bytes: i64, max_interned: i64) -> StringStore
+    let limit: i64 = if max_interned < 0 then 0 else max_interned
+    StringStore {
+        backing: heap_new(max_heap_bytes),
+        texts: vec_new<JSString>(),
+        interned: vec_new<Handle>(),
+        max_interned: limit
+    }
+
+impl StringStore
+    # Store `text` and return the handle naming it, charging its byte length
+    # against the heap cap. Errors are the heap's: BadSize, LimitExceeded,
+    # OutOfMemory.
+    pub fn alloc(self: @&StringStore, text: JSString) -> Result<Handle, HeapError>
+        let bytes: i64 = text.byte_len()
+        let handle: Handle = self.backing.allocate(bytes)?
+        let index: i64 = handle.index()
+        if not self.texts.ensure_cap(index + 1)
+            release_quietly(self, handle)
+            return Err(HeapError.OutOfMemory)
+        while self.texts.len < index
+            if not self.texts.push(JSString.new())
+                release_quietly(self, handle)
+                return Err(HeapError.OutOfMemory)
+        if self.texts.len == index
+            if not self.texts.push(text)
+                release_quietly(self, handle)
+                return Err(HeapError.OutOfMemory)
+        else
+            self.texts.set(index, text)
+        Ok(handle)
+
+    # The handle of `text`, interning it on first sight. Interning the same
+    # text again returns the same handle and allocates nothing. Errors with
+    # Full when the table already holds its limit of distinct texts, or with
+    # the heap's failure when the text cannot be stored.
+    pub fn intern(self: @&StringStore, text: @JSString) -> Result<Handle, InternError>
+        match self.lookup(text)
+            Some(found) => return Ok(found)
+            None => pass
+        if self.interned.len >= self.max_interned
+            return Err(InternError.Full(self.max_interned))
+        if not self.interned.ensure_cap(self.interned.len + 1)
+            return Err(InternError.Heap(HeapError.OutOfMemory))
+        let handle: Handle = match self.alloc(text.clone())
+            Ok(h) => h
+            Err(cause) => return Err(InternError.Heap(cause))
+        if not self.interned.push(handle)
+            release_quietly(self, handle)
+            return Err(InternError.Heap(HeapError.OutOfMemory))
+        Ok(handle)
+
+    # The handle of `text` when it is already interned, or None. Inserts
+    # nothing.
+    pub fn lookup(self: @StringStore, text: @JSString) -> Option<Handle>
+        for i in 0..self.interned.len
+            let handle: Handle = self.interned.get(i)
+            match self.text(handle)
+                Some(stored) =>
+                    if stored.eq_string(text)
+                        return Some(handle)
+                None => pass
+        None
+
+    # The string `handle` names, lent from this store until the handle is
+    # stale or names no entry the store wrote.
+    pub fn text(self: @StringStore, handle: Handle) -> Option<@JSString>
+        match self.backing.deref(handle)
+            Ok(_) => pass
+            Err(_) => return None
+        let index: i64 = handle.index()
+        if index < 0 or index >= self.texts.len
+            return None
+        Some(@self.texts[index])
+
+    # How many distinct texts the intern table holds.
+    pub fn interned_count(self: @StringStore) -> i64
+        self.interned.len
+
+    # The distinct-text limit the intern table was made with.
+    pub fn max_interned(self: @StringStore) -> i64
+        self.max_interned
+
+    # The payload bytes currently charged to the heap.
+    pub fn heap_used(self: @&StringStore) -> i64
+        self.backing.used_bytes()
+
+    # The property key for `text`: a canonical array-index string becomes an
+    # index; every other text is interned and kept whole, so a lone surrogate
+    # is never lost. A full intern table does not fail the key: the text is
+    # still stored, just not shared.
+    pub fn property_key(self: @&StringStore, text: JSString) -> Result<PropertyKey, HeapError>
+        match text.as_array_index()
+            Some(index) => return Ok(PropertyKey.Index(index))
+            None => pass
+        match self.intern(@text)
+            Ok(handle) => Ok(PropertyKey.Name(handle))
+            Err(e) => match e
+                InternError.Full(_) =>
+                    let handle: Handle = self.alloc(text.clone())?
+                    Ok(PropertyKey.Name(handle))
+                InternError.Heap(cause) => Err(cause)
+
+# Return a just-allocated slot whose side-table entry could not be written.
+# The handle is live, so the release cannot fail.
+fn release_quietly(self: @&StringStore, handle: Handle)
+    match self.backing.release(handle)
+        Ok(_) => pass
+        Err(_) => pass
+
+# Why interning a text failed.
+pub enum InternError
+    Full(i64)             # the table already holds this many distinct texts
+    Heap(HeapError)       # the heap could not store the text
+
+impl InternError
+    # A sentence naming the failure, for a diagnostic.
+    pub fn describe(self: InternError) -> String
+        var out: String = string_new()
+        match self
+            Full(limit) =>
+                format_into(@&out, "the intern table holds its {limit}-entry limit")
+            Heap(cause) =>
+                format_into(@&out, "interning failed: {cause.describe().as_view()}")
+        out
