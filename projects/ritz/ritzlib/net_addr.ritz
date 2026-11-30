@@ -1,0 +1,699 @@
+# ritzlib/net_addr.ritz - IPv4, IPv6, IP and socket address value types and their text forms
+#
+# An address is parsed once, at the edge, into one of these values and carried
+# as a value; text is produced only when someone prints it. IPv6 text follows
+# RFC 5952 (lowercase, the longest run of zero groups collapsed to `::`, the
+# first run on a tie, and no collapse of a single zero group); parsing follows
+# RFC 4291 §2.2, including `::`, an embedded IPv4 tail (`::ffff:1.2.3.4`) and
+# a socket form (`1.2.3.4:53`, `[fe80::1%2]:53`). Text that does not spell an
+# address is an `AddrParseError` saying why, never a zero address.
+#
+# An IPv6 address is eight 16-bit groups in host order rather than sixteen
+# bytes: RFC 5952 collapses and prints groups, and the wire form (`to_bytes`)
+# is a straight big-endian serialization of them.
+#
+# These are core ritzlib values and reach no syscall, so a kernel can use
+# them. A zone is therefore not looked up here: `SocketAddr` carries the
+# numeric interface index the kernel already uses, and resolving a name like
+# `%eth0` to that index is the caller's OS query, not a parser's.
+
+import ritzlib.cmp { Ordering, Ord, cmp_i64 }
+import ritzlib.fmt.digits { fmt_u64_hex_into }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+const IPV6_GROUPS: i64 = 8
+const MAX_OCTET: u32 = 255
+const MAX_PORT: u32 = 65535
+const MAX_SCOPE_ID: u64 = 4294967295
+const IPV4_TEXT_MAX: i64 = 15
+const IPV6_TEXT_MAX: i64 = 39
+const SOCKET_TEXT_MAX: i64 = 64
+
+# IPv4 blocks: the network each predicate accepts.
+const IPV4_LOOPBACK: u8 = 127
+const IPV4_PRIVATE_TEN: u8 = 10
+const IPV4_PRIVATE_172: u8 = 172
+const IPV4_PRIVATE_172_LOW: u8 = 16
+const IPV4_PRIVATE_172_HIGH: u8 = 31
+const IPV4_PRIVATE_192: u8 = 192
+const IPV4_PRIVATE_192_168: u8 = 168
+const IPV4_LINK_LOCAL_FIRST: u8 = 169
+const IPV4_LINK_LOCAL_SECOND: u8 = 254
+const IPV4_MULTICAST_MASK: u8 = 0xf0
+const IPV4_MULTICAST_PREFIX: u8 = 0xe0
+
+# IPv6 prefixes, compared against the first group.
+const IPV6_MULTICAST_MASK: u16 = 0xff00
+const IPV6_MULTICAST_PREFIX: u16 = 0xff00
+const IPV6_LINK_LOCAL_MASK: u16 = 0xffc0
+const IPV6_LINK_LOCAL_PREFIX: u16 = 0xfe80
+const IPV6_UNIQUE_LOCAL_MASK: u16 = 0xfe00
+const IPV6_UNIQUE_LOCAL_PREFIX: u16 = 0xfc00
+const IPV6_MAPPED_MARKER: u16 = 0xffff
+
+# Why an address string did not parse. Each caller-visible failure is its own
+# variant so a message can say what to fix; `describe` gives the words.
+pub enum AddrParseError
+    Empty                       # no text, or an empty component
+    InvalidCharacter            # a byte that cannot appear where it is
+    WrongGroupCount             # not four IPv4 octets, or not eight IPv6 groups
+    GroupTooLong                # an IPv6 group over four hex digits
+    OctetTooLarge               # an IPv4 octet over 255
+    LeadingZero                 # an IPv4 octet written like octal (01)
+    MultipleDoubleColon         # `::` more than once
+    DoubleColonEmpty            # `::` with no zero group left to collapse
+    InvalidEmbeddedV4           # a dotted quad inside an IPv6 address that fails
+    MissingBrackets             # an IPv6 host and port written without `[...]`
+    MissingPort                 # a socket address with no `:port`
+    PortTooLarge                # a port over 65535
+    InvalidScope                # a zone that is not a decimal interface index
+    ZoneNotSupported            # a zone on a bare address, which has no scope
+
+impl AddrParseError
+    # The reason in words, for a diagnostic or a log line.
+    pub fn describe(self: AddrParseError) -> String
+        match self
+            Empty => String.from("empty address")
+            InvalidCharacter => String.from("invalid character in address")
+            WrongGroupCount => String.from("wrong number of address groups")
+            GroupTooLong => String.from("IPv6 group longer than four hex digits")
+            OctetTooLarge => String.from("IPv4 octet over 255")
+            LeadingZero => String.from("IPv4 octet with a leading zero")
+            MultipleDoubleColon => String.from("more than one `::`")
+            DoubleColonEmpty => String.from("`::` collapses no group")
+            InvalidEmbeddedV4 => String.from("bad embedded IPv4 address")
+            MissingBrackets => String.from("an IPv6 host and port need brackets")
+            MissingPort => String.from("socket address has no port")
+            PortTooLarge => String.from("port over 65535")
+            InvalidScope => String.from("zone is not a decimal interface index")
+            ZoneNotSupported => String.from("a bare address has no zone")
+
+# A 32-bit IPv4 address, most significant octet first.
+pub struct Ipv4Addr
+    octets: [4]u8
+
+impl Ipv4Addr
+    # The address these four octets spell.
+    pub fn from_octets(octets: [4]u8) -> Ipv4Addr
+        Ipv4Addr { octets: octets }
+
+    # The address with this numeric value: 127.0.0.1 is 0x7f000001.
+    pub fn from_u32(value: u32) -> Ipv4Addr
+        Ipv4Addr { octets: [
+            (value >> 24) as u8,
+            (value >> 16) as u8,
+            (value >> 8) as u8,
+            value as u8,
+        ] }
+
+    # Parse a dotted quad: four decimal octets, each at most three digits and
+    # 255, with no leading zero (so a value read as octal can never sneak in).
+    # Err names the first defect; borrows `s` and returns an owned value.
+    pub fn parse(s: StrView) -> Result<Ipv4Addr, AddrParseError>
+        if s.len == 0
+            return Err(AddrParseError.Empty)
+        var oct: [4]u8 = [0; 4]
+        var n: i64 = 0
+        var val: u32 = 0
+        var digits: i64 = 0
+        for i in 0..s.len
+            let c: u8 = s.get(i)
+            if c >= '0' and c <= '9'
+                if digits == 0 and c == '0' and i + 1 < s.len and s.get(i + 1) != '.'
+                    return Err(AddrParseError.LeadingZero)
+                digits += 1
+                if digits > 3
+                    return Err(AddrParseError.OctetTooLarge)
+                val = val * 10 + (c - '0') as u32
+                if val > MAX_OCTET
+                    return Err(AddrParseError.OctetTooLarge)
+            else if c == '.'
+                if digits == 0
+                    return Err(AddrParseError.InvalidCharacter)
+                if n >= 3
+                    return Err(AddrParseError.WrongGroupCount)
+                oct[n] = val as u8
+                n += 1
+                val = 0
+                digits = 0
+            else
+                return Err(AddrParseError.InvalidCharacter)
+        if digits == 0 or n != 3
+            return Err(AddrParseError.WrongGroupCount)
+        oct[3] = val as u8
+        Ok(Ipv4Addr { octets: oct })
+
+    # The four octets, most significant first.
+    pub fn octets(self: @Ipv4Addr) -> [4]u8
+        [self.octets[0], self.octets[1], self.octets[2], self.octets[3]]
+
+    # The numeric value of the address: 127.0.0.1 is 0x7f000001.
+    pub fn to_u32(self: @Ipv4Addr) -> u32
+        var value: u32 = (self.octets[0] as u32) << 24
+        value = value | ((self.octets[1] as u32) << 16)
+        value = value | ((self.octets[2] as u32) << 8)
+        value | (self.octets[3] as u32)
+
+    # 0.0.0.0.
+    pub fn is_unspecified(self: @Ipv4Addr) -> bool
+        self.octets[0] == 0 and self.octets[1] == 0 and self.octets[2] == 0 and self.octets[3] == 0
+
+    # 127.0.0.0/8.
+    pub fn is_loopback(self: @Ipv4Addr) -> bool
+        self.octets[0] == IPV4_LOOPBACK
+
+    # 224.0.0.0/4.
+    pub fn is_multicast(self: @Ipv4Addr) -> bool
+        (self.octets[0] & IPV4_MULTICAST_MASK) == IPV4_MULTICAST_PREFIX
+
+    # 169.254.0.0/16.
+    pub fn is_link_local(self: @Ipv4Addr) -> bool
+        self.octets[0] == IPV4_LINK_LOCAL_FIRST and self.octets[1] == IPV4_LINK_LOCAL_SECOND
+
+    # 10.0.0.0/8, 172.16.0.0/12 or 192.168.0.0/16.
+    pub fn is_private(self: @Ipv4Addr) -> bool
+        if self.octets[0] == IPV4_PRIVATE_TEN
+            return true
+        if self.octets[0] == IPV4_PRIVATE_172
+            let second: u8 = self.octets[1]
+            if second >= IPV4_PRIVATE_172_LOW and second <= IPV4_PRIVATE_172_HIGH
+                return true
+        self.octets[0] == IPV4_PRIVATE_192 and self.octets[1] == IPV4_PRIVATE_192_168
+
+    # This address as the IPv4-mapped IPv6 address `::ffff:a.b.c.d`.
+    pub fn to_ipv4_mapped(self: @Ipv4Addr) -> Ipv6Addr
+        Ipv6Addr { segments: [
+            0, 0, 0, 0, 0, IPV6_MAPPED_MARKER,
+            ((self.octets[0] as u16) << 8) | (self.octets[1] as u16),
+            ((self.octets[2] as u16) << 8) | (self.octets[3] as u16),
+        ] }
+
+    # Whether `other` has the same octets.
+    pub fn equals(self: @Ipv4Addr, other: @Ipv4Addr) -> bool
+        for i in 0..4
+            if self.octets[i] != other.octets[i]
+                return false
+        true
+
+    # Append the dotted quad to `out`.
+    pub fn write_into(self: @Ipv4Addr, out: @&String)
+        out.push_i64(self.octets[0] as i64)
+        out.push('.')
+        out.push_i64(self.octets[1] as i64)
+        out.push('.')
+        out.push_i64(self.octets[2] as i64)
+        out.push('.')
+        out.push_i64(self.octets[3] as i64)
+
+    # The dotted quad, in a new String the caller drops.
+    pub fn to_string(self: @Ipv4Addr) -> String
+        var out: String = String.with_cap(IPV4_TEXT_MAX)
+        self.write_into(@&out)
+        out
+
+# Octets compare lexicographically, most significant first.
+impl Ord for Ipv4Addr
+    fn compare(self: @Ipv4Addr, other: @Ipv4Addr) -> Ordering
+        for i in 0..4
+            if self.octets[i] != other.octets[i]
+                return cmp_i64(self.octets[i] as i64, other.octets[i] as i64)
+        Ordering.Equal
+
+# A 128-bit IPv6 address as eight 16-bit groups in host order.
+pub struct Ipv6Addr
+    segments: [8]u16
+
+impl Ipv6Addr
+    # The address these eight groups spell.
+    pub fn from_segments(segments: [8]u16) -> Ipv6Addr
+        Ipv6Addr { segments: segments }
+
+    # Parse an RFC 4291 §2.2 address: hex groups separated by `:`, at most one
+    # `::` standing for a run of zero groups, and an optional dotted-quad tail
+    # for the last 32 bits. A zone is refused: a bare address has no scope.
+    pub fn parse(s: StrView) -> Result<Ipv6Addr, AddrParseError>
+        if s.find_byte('%') < s.len
+            return Err(AddrParseError.ZoneNotSupported)
+        parse_ipv6_text(s)
+
+    # The eight groups, first group first.
+    pub fn segments(self: @Ipv6Addr) -> [8]u16
+        var out: [8]u16 = [0; 8]
+        for i in 0..IPV6_GROUPS
+            out[i] = self.segments[i]
+        out
+
+    # The sixteen wire bytes, big-endian within each group.
+    pub fn to_bytes(self: @Ipv6Addr) -> [16]u8
+        var out: [16]u8 = [0; 16]
+        for i in 0..IPV6_GROUPS
+            out[i * 2] = (self.segments[i] >> 8) as u8
+            out[i * 2 + 1] = (self.segments[i] & 0xff) as u8
+        out
+
+    # The address these sixteen network-order bytes spell.
+    pub fn from_bytes(bytes: [16]u8) -> Ipv6Addr
+        var seg: [8]u16 = [0; 8]
+        for i in 0..IPV6_GROUPS
+            seg[i] = ((bytes[i * 2] as u16) << 8) | (bytes[i * 2 + 1] as u16)
+        Ipv6Addr { segments: seg }
+
+    # `::`.
+    pub fn is_unspecified(self: @Ipv6Addr) -> bool
+        for i in 0..IPV6_GROUPS
+            if self.segments[i] != 0
+                return false
+        true
+
+    # `::1`.
+    pub fn is_loopback(self: @Ipv6Addr) -> bool
+        for i in 0..7
+            if self.segments[i] != 0
+                return false
+        self.segments[7] == 1
+
+    # ff00::/8.
+    pub fn is_multicast(self: @Ipv6Addr) -> bool
+        (self.segments[0] & IPV6_MULTICAST_MASK) == IPV6_MULTICAST_PREFIX
+
+    # fe80::/10.
+    pub fn is_link_local(self: @Ipv6Addr) -> bool
+        (self.segments[0] & IPV6_LINK_LOCAL_MASK) == IPV6_LINK_LOCAL_PREFIX
+
+    # fc00::/7.
+    pub fn is_unique_local(self: @Ipv6Addr) -> bool
+        (self.segments[0] & IPV6_UNIQUE_LOCAL_MASK) == IPV6_UNIQUE_LOCAL_PREFIX
+
+    # Whether this is an IPv4-mapped address: `::ffff:a.b.c.d`.
+    pub fn is_ipv4_mapped(self: @Ipv6Addr) -> bool
+        for i in 0..5
+            if self.segments[i] != 0
+                return false
+        self.segments[5] == IPV6_MAPPED_MARKER
+
+    # The embedded IPv4 address of a mapped address, or None.
+    pub fn to_ipv4_mapped(self: @Ipv6Addr) -> Option<Ipv4Addr>
+        if not self.is_ipv4_mapped()
+            return None
+        Some(Ipv4Addr { octets: [
+            (self.segments[6] >> 8) as u8,
+            (self.segments[6] & 0xff) as u8,
+            (self.segments[7] >> 8) as u8,
+            (self.segments[7] & 0xff) as u8,
+        ] })
+
+    # Whether `other` has the same eight groups.
+    pub fn equals(self: @Ipv6Addr, other: @Ipv6Addr) -> bool
+        for i in 0..IPV6_GROUPS
+            if self.segments[i] != other.segments[i]
+                return false
+        true
+
+    # Append the RFC 5952 text form to `out`.
+    pub fn write_into(self: @Ipv6Addr, out: @&String)
+        if self.is_ipv4_mapped()
+            let v4: Ipv4Addr = Ipv4Addr { octets: [
+                (self.segments[6] >> 8) as u8,
+                (self.segments[6] & 0xff) as u8,
+                (self.segments[7] >> 8) as u8,
+                (self.segments[7] & 0xff) as u8,
+            ] }
+            out.push_str("::ffff:")
+            v4.write_into(out)
+            return
+
+        # The longest run of at least two zero groups, first on a tie.
+        var best_start: i64 = 0 - 1
+        var best_len: i64 = 0
+        var i: i64 = 0
+        while i < IPV6_GROUPS
+            if self.segments[i] == 0
+                var j: i64 = i
+                while j < IPV6_GROUPS and self.segments[j] == 0
+                    j += 1
+                if j - i > best_len
+                    best_len = j - i
+                    best_start = i
+                i = j
+            else
+                i += 1
+        if best_len < 2
+            best_start = 0 - 1
+
+        var k: i64 = 0
+        var pending_sep: bool = false
+        while k < IPV6_GROUPS
+            if best_start >= 0 and k == best_start
+                out.push_str("::")
+                k += best_len
+                pending_sep = false
+                continue
+            if pending_sep
+                out.push(':')
+            push_hex_group(out, self.segments[k])
+            pending_sep = true
+            k += 1
+
+    # The RFC 5952 text form, in a new String the caller drops.
+    pub fn to_string(self: @Ipv6Addr) -> String
+        var out: String = String.with_cap(IPV6_TEXT_MAX)
+        self.write_into(@&out)
+        out
+
+# Groups compare numerically, first group first.
+impl Ord for Ipv6Addr
+    fn compare(self: @Ipv6Addr, other: @Ipv6Addr) -> Ordering
+        for i in 0..IPV6_GROUPS
+            if self.segments[i] != other.segments[i]
+                return cmp_i64(self.segments[i] as i64, other.segments[i] as i64)
+        Ordering.Equal
+
+# Either family. V4 sorts before V6 in `compare`.
+pub enum IpAddr
+    V4(Ipv4Addr)
+    V6(Ipv6Addr)
+
+impl IpAddr
+    # Parse a bare IPv4 or IPv6 address. A colon means IPv6, so an IPv4
+    # dotted quad cannot be mistaken for one.
+    pub fn parse(s: StrView) -> Result<IpAddr, AddrParseError>
+        if s.contains(":")
+            let v6: Ipv6Addr = Ipv6Addr.parse(s)?
+            Ok(IpAddr.V6(v6))
+        else
+            let v4: Ipv4Addr = Ipv4Addr.parse(s)?
+            Ok(IpAddr.V4(v4))
+
+    # True for 0.0.0.0 or `::`.
+    pub fn is_unspecified(self: @IpAddr) -> bool
+        match *self
+            V4(v) => v.is_unspecified()
+            V6(v) => v.is_unspecified()
+
+    # True for 127.0.0.0/8 or `::1`.
+    pub fn is_loopback(self: @IpAddr) -> bool
+        match *self
+            V4(v) => v.is_loopback()
+            V6(v) => v.is_loopback()
+
+    # True for an IPv4 or IPv6 multicast address.
+    pub fn is_multicast(self: @IpAddr) -> bool
+        match *self
+            V4(v) => v.is_multicast()
+            V6(v) => v.is_multicast()
+
+    # True for 169.254.0.0/16 or fe80::/10.
+    pub fn is_link_local(self: @IpAddr) -> bool
+        match *self
+            V4(v) => v.is_link_local()
+            V6(v) => v.is_link_local()
+
+    # True for an RFC 1918 address; false for an IPv6 address.
+    pub fn is_private(self: @IpAddr) -> bool
+        match *self
+            V4(v) => v.is_private()
+            V6(_) => false
+
+    # True for fc00::/7; false for an IPv4 address.
+    pub fn is_unique_local(self: @IpAddr) -> bool
+        match *self
+            V4(_) => false
+            V6(v) => v.is_unique_local()
+
+    # Whether `other` is the same family and value.
+    pub fn equals(self: @IpAddr, other: @IpAddr) -> bool
+        match *self
+            V4(a) =>
+                match *other
+                    V4(b) => a.equals(@b)
+                    V6(_) => false
+            V6(a) =>
+                match *other
+                    V4(_) => false
+                    V6(b) => a.equals(@b)
+
+    # Append the address in its family's text form to `out`.
+    pub fn write_into(self: @IpAddr, out: @&String)
+        match *self
+            V4(v) => v.write_into(out)
+            V6(v) => v.write_into(out)
+
+    # The address in its family's text form, in a new String.
+    pub fn to_string(self: @IpAddr) -> String
+        match *self
+            V4(v) => v.to_string()
+            V6(v) => v.to_string()
+
+# V4 sorts before V6; within a family, by the address.
+impl Ord for IpAddr
+    fn compare(self: @IpAddr, other: @IpAddr) -> Ordering
+        match *self
+            V4(a) =>
+                match *other
+                    V4(b) => a.compare(@b)
+                    V6(_) => Ordering.Less
+            V6(a) =>
+                match *other
+                    V4(_) => Ordering.Greater
+                    V6(b) => a.compare(@b)
+
+# An IP address and a port. `scope_id` is the interface index for a link-local
+# IPv6 peer (the kernel's `sockaddr_in6` scope), 0 otherwise.
+pub struct SocketAddr
+    ip: IpAddr
+    port: u16
+    scope_id: u32
+
+impl SocketAddr
+    # A socket address with no scope.
+    pub fn new(ip: IpAddr, port: u16) -> SocketAddr
+        SocketAddr { ip: ip, port: port, scope_id: 0 }
+
+    # A socket address with an explicit scope id, as a link-local IPv6 peer
+    # name resolves to.
+    pub fn with_scope(ip: IpAddr, port: u16, scope_id: u32) -> SocketAddr
+        SocketAddr { ip: ip, port: port, scope_id: scope_id }
+
+    # Parse `1.2.3.4:53`, `[::1]:53` or `[fe80::1%2]:53`. An IPv6 host with a
+    # port must be bracketed, and a scope must be its decimal index.
+    pub fn parse(s: StrView) -> Result<SocketAddr, AddrParseError>
+        if s.len == 0
+            return Err(AddrParseError.Empty)
+        if s.get(0) == '['
+            return parse_bracketed_socket(s)
+        if s.contains("::")
+            return Err(AddrParseError.MissingBrackets)
+        let colon: i64 = s.find_byte(':')
+        if colon >= s.len
+            return Err(AddrParseError.MissingPort)
+        let host: StrView = s.take(colon)
+        let port_text: StrView = s.skip(colon + 1)
+        if port_text.contains(":")
+            return Err(AddrParseError.InvalidCharacter)
+        let v4: Ipv4Addr = Ipv4Addr.parse(host)?
+        let port: u16 = parse_port(port_text)?
+        Ok(SocketAddr { ip: IpAddr.V4(v4), port: port, scope_id: 0 })
+
+    # The address, without the scope.
+    pub fn ip(self: @SocketAddr) -> IpAddr
+        self.ip
+
+    # The port in host order.
+    pub fn port(self: @SocketAddr) -> u16
+        self.port
+
+    # The interface index of a link-local IPv6 address, 0 for none.
+    pub fn scope_id(self: @SocketAddr) -> u32
+        self.scope_id
+
+    # Whether `other` has the same address, port and scope.
+    pub fn equals(self: @SocketAddr, other: @SocketAddr) -> bool
+        self.port == other.port and self.scope_id == other.scope_id and self.ip.equals(@other.ip)
+
+    # Append the text form to `out`: `1.2.3.4:53`, `[::1]:53` or, with a
+    # scope, `[fe80::1%2]:53`.
+    pub fn write_into(self: @SocketAddr, out: @&String)
+        match self.ip
+            V4(v) =>
+                v.write_into(out)
+            V6(v) =>
+                out.push('[')
+                v.write_into(out)
+                if self.scope_id != 0
+                    out.push('%')
+                    out.push_i64(self.scope_id as i64)
+                out.push(']')
+        out.push(':')
+        out.push_i64(self.port as i64)
+
+    # The text form, in a new String the caller drops.
+    pub fn to_string(self: @SocketAddr) -> String
+        var out: String = String.with_cap(SOCKET_TEXT_MAX)
+        self.write_into(@&out)
+        out
+
+# Address, then port, then scope.
+impl Ord for SocketAddr
+    fn compare(self: @SocketAddr, other: @SocketAddr) -> Ordering
+        let by_ip: Ordering = self.ip.compare(@other.ip)
+        if not by_ip.is_eq()
+            return by_ip
+        if self.port != other.port
+            return cmp_i64(self.port as i64, other.port as i64)
+        cmp_i64(self.scope_id as i64, other.scope_id as i64)
+
+# A socket address whose text starts with `[`.
+fn parse_bracketed_socket(s: StrView) -> Result<SocketAddr, AddrParseError>
+    let close: i64 = s.find_byte(']')
+    if close >= s.len
+        return Err(AddrParseError.MissingBrackets)
+    let inner: StrView = s.slice(1, close)
+    let after: StrView = s.skip(close + 1)
+    if after.len == 0
+        return Err(AddrParseError.MissingPort)
+    if after.get(0) != ':'
+        return Err(AddrParseError.InvalidCharacter)
+    let port_text: StrView = after.skip(1)
+    if port_text.len == 0
+        return Err(AddrParseError.MissingPort)
+    var addr_text: StrView = inner
+    var scope: u32 = 0
+    let pct: i64 = inner.find_byte('%')
+    if pct < inner.len
+        addr_text = inner.take(pct)
+        scope = parse_scope(inner.skip(pct + 1))?
+    let v6: Ipv6Addr = Ipv6Addr.parse(addr_text)?
+    let port: u16 = parse_port(port_text)?
+    Ok(SocketAddr { ip: IpAddr.V6(v6), port: port, scope_id: scope })
+
+# The IPv6 text form of an address with no zone, per RFC 4291 §2.2.
+fn parse_ipv6_text(text: StrView) -> Result<Ipv6Addr, AddrParseError>
+    if text.len == 0
+        return Err(AddrParseError.Empty)
+    var seg: [8]u16 = [0; 8]
+    var n: i64 = 0
+    var compress_at: i64 = 0 - 1
+    var i: i64 = 0
+    if text.get(0) == ':'
+        if text.len < 2 or text.get(1) != ':'
+            return Err(AddrParseError.InvalidCharacter)
+        compress_at = 0
+        i = 2
+
+    while i < text.len
+        let start: i64 = i
+        while i < text.len and text.get(i) != ':' and text.get(i) != '.'
+            i += 1
+        let token: StrView = text.slice(start, i)
+        if token.len == 0
+            return Err(AddrParseError.InvalidCharacter)
+        if i < text.len and text.get(i) == '.'
+            # An embedded dotted quad, which must end the address.
+            while i < text.len and text.get(i) != ':'
+                i += 1
+            let quad: StrView = text.slice(start, i)
+            let v4: Ipv4Addr = match Ipv4Addr.parse(quad)
+                Ok(v) => v
+                Err(_) => return Err(AddrParseError.InvalidEmbeddedV4)
+            if n + 2 > IPV6_GROUPS
+                return Err(AddrParseError.WrongGroupCount)
+            seg[n] = ((v4.octets[0] as u16) << 8) | (v4.octets[1] as u16)
+            seg[n + 1] = ((v4.octets[2] as u16) << 8) | (v4.octets[3] as u16)
+            n += 2
+            if i < text.len
+                return Err(AddrParseError.InvalidCharacter)
+        else
+            let group: u16 = parse_hex_group(token)?
+            if n >= IPV6_GROUPS
+                return Err(AddrParseError.WrongGroupCount)
+            seg[n] = group
+            n += 1
+        if i >= text.len
+            break
+        if i + 1 < text.len and text.get(i + 1) == ':'
+            if compress_at >= 0
+                return Err(AddrParseError.MultipleDoubleColon)
+            compress_at = n
+            i += 2
+            if i >= text.len
+                break
+        else
+            i += 1
+            if i >= text.len
+                return Err(AddrParseError.InvalidCharacter)
+
+    finish_ipv6(seg, n, compress_at)
+
+# Place the explicit groups of `seg` around `::`, or require all eight when
+# the text had no `::`. `compress_at` is the index `::` stood at.
+fn finish_ipv6(seg: [8]u16, n: i64, compress_at: i64) -> Result<Ipv6Addr, AddrParseError>
+    if compress_at < 0
+        if n != IPV6_GROUPS
+            return Err(AddrParseError.WrongGroupCount)
+        return Ok(Ipv6Addr { segments: seg })
+    let zero_run: i64 = IPV6_GROUPS - n
+    if zero_run <= 0
+        return Err(AddrParseError.DoubleColonEmpty)
+    var out: [8]u16 = [0; 8]
+    for i in 0..compress_at
+        out[i] = seg[i]
+    for j in compress_at..n
+        out[zero_run + j] = seg[j]
+    Ok(Ipv6Addr { segments: out })
+
+# One 1-4 digit hexadecimal group.
+fn parse_hex_group(token: StrView) -> Result<u16, AddrParseError>
+    if token.len > 4
+        return Err(AddrParseError.GroupTooLong)
+    var value: u16 = 0
+    for i in 0..token.len
+        let c: u8 = token.get(i)
+        var d: u16 = 0
+        if c >= '0' and c <= '9'
+            d = (c - '0') as u16
+        else if c >= 'a' and c <= 'f'
+            d = (c - 'a' + 10) as u16
+        else if c >= 'A' and c <= 'F'
+            d = (c - 'A' + 10) as u16
+        else
+            return Err(AddrParseError.InvalidCharacter)
+        value = (value << 4) | d
+    Ok(value)
+
+# A decimal port, 0..=65535.
+fn parse_port(text: StrView) -> Result<u16, AddrParseError>
+    if text.len == 0
+        return Err(AddrParseError.MissingPort)
+    if text.len > 5
+        return Err(AddrParseError.PortTooLarge)
+    var value: u32 = 0
+    for i in 0..text.len
+        let c: u8 = text.get(i)
+        if c < '0' or c > '9'
+            return Err(AddrParseError.InvalidCharacter)
+        value = value * 10 + (c - '0') as u32
+    if value > MAX_PORT
+        return Err(AddrParseError.PortTooLarge)
+    Ok(value as u16)
+
+# A decimal interface index, 0..=4294967295.
+fn parse_scope(text: StrView) -> Result<u32, AddrParseError>
+    if text.len == 0 or text.len > 10
+        return Err(AddrParseError.InvalidScope)
+    var value: u64 = 0
+    for i in 0..text.len
+        let c: u8 = text.get(i)
+        if c < '0' or c > '9'
+            return Err(AddrParseError.InvalidScope)
+        value = value * 10 + (c - '0') as u64
+    if value > MAX_SCOPE_ID
+        return Err(AddrParseError.InvalidScope)
+    Ok(value as u32)
+
+# Append one lowercase hex group with no leading zeros.
+fn push_hex_group(out: @&String, value: u16)
+    var buf: [16]u8 = [0; 16]
+    out.push_str(fmt_u64_hex_into(@buf, value as u64))
