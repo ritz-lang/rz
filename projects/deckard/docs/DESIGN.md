@@ -1,0 +1,557 @@
+# Deckard design
+
+Deckard is a git client written in idiomatic Ritz: local repositories first
+(objects, packs, index, refs, working tree), then `clone`/`fetch`/`push` over
+smart HTTP and SSH. It is a standalone application in this monorepo, listed in
+`rz.toml` `[workspace.exclude]` and built and tested by the builder matrix
+after merge, non-blocking. It is not part of the compiler regression suite.
+
+A repository and a remote are **untrusted input**. Deckard is a client only:
+it never serves `upload-pack` or `receive-pack`, opens no listening socket, and
+does not reimplement a primitive another package owns. The protocol layers are
+**sans-IO**: they are fed bytes and return bytes or events, and own no socket,
+clock, terminal or random source. This document is the contract the layers are
+built against; git's own format documents are normative where they are cited.
+
+## 1. Layers and where code lives
+
+All library code is under `lib/`; only the binary's argument parsing, wiring
+and exit codes are under `src/`. A package that already does a job keeps it.
+
+| Layer | Files | Job | Depends on |
+|---|---|---|---|
+| object | `lib/object/id.ritz`, `tree.ritz`, `commit.ritz`, `tag.ritz` | `ObjectId`, the four kinds, byte-exact codecs | cryptosec (K1 #5184, SHA-256), `ritzlib` |
+| odb | `lib/odb/store.ritz`, `loose.ritz`, `packed.ritz` | one `ObjectStore` trait over loose and packed stores | `lib/object`, squeeze (G3 #5174) |
+| pack | `lib/pack/idx.ritz`, `reader.ritz`, `delta.ritz`, `writer.ritz` | idx v2 lookup, pack read, delta codec, pack writing | `lib/object`, `ritzlib.mapping` |
+| index | `lib/index.ritz` | `.git/index` v2/v3/v4 read and write, extensions preserved | `lib/object` |
+| refs | `lib/refs.ritz` | loose refs, `packed-refs`, `HEAD`, reflogs, name validation | `lib/object` |
+| config | `lib/config.ritz` | `.git/config` and `~/.gitconfig`, includes, comments kept | `ritzlib` |
+| proto | `lib/proto/pktline.ritz`, `v2.ritz`, `fetch.ritz`, `push.ritz` | pkt-line and protocol v2 as a sans-IO state machine | `lib/object`, `lib/pack` |
+| worktree | `lib/worktree.ritz` | checkout, `.gitignore`, path confinement | ritzlib P2 #5199, D1 #5198 |
+| repo | `lib/repo.ritz` | open/discover a repository and own its stores | every layer above |
+| commands | `src/main.ritz`, `src/cmd_*.ritz`, `src/transport/*.ritz` | argv, wiring, exit codes; HTTP and SSH drivers | `lib/*`, grab #5167, ssh #5136 |
+
+A file that outgrows one job splits along a named seam (S-ORG-3); the table's
+directories are the seams chosen up front.
+
+### What lives in a lower layer
+
+No private copies. Each row names the owner and the card that gives Deckard
+the API it calls:
+
+| Need | Owner | Card |
+|---|---|---|
+| SHA-1 (collision-detecting) and SHA-256 | `projects/cryptosec` | K1 #5184, existing `sha256.ritz` |
+| zlib inflate / deflate (loose objects, packs) | `projects/squeeze` | G3 #5174 (decode), Z-enc #5201 (encode) |
+| line diff and unified output (`diff`, merge) | `projects/ritz/ritzlib` | D1 #5198 |
+| confined path resolution and openat walk | `projects/ritz/ritzlib` | P2 #5199 |
+| URL parse, HTTP/1.1 client, TLS | `projects/grab` epic | #5167 |
+| SSH transport | `projects/ssh` epic | #5136 |
+
+If a needed form is missing (a `StrView` decoder, a bounded read API), the fix
+goes in the owning package first, with its test, and Deckard uses it. A second
+`Vec`, a second inflate, or a second SHA in `lib/` is a reject.
+
+### The object layer
+
+`ObjectId` is an enum so the hash kind travels with the value; it is never a
+bare byte array at a call site. It is a copy type and is passed by value.
+Sketches below show types, signatures and the checks that matter; a body is
+elided where it is not the point.
+
+```ritz
+# object/id: what a repository calls an object, and the hash that names it.
+import cryptosec.sha1 { Sha1 }
+import cryptosec.sha256 { Sha256 }
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+# The hash a repository records object IDs with, from extensions.objectFormat.
+pub enum HashKind
+    Sha1
+    Sha256
+
+impl HashKind
+    pub fn raw_len(self: HashKind) -> i64
+        match self
+            Sha1 => 20
+            Sha256 => 32
+    pub fn hex_len(self: HashKind) -> i64
+        self.raw_len() * 2
+
+# A git object ID. A copy type, passed by value into maps and comparisons.
+pub enum ObjectId
+    Sha1([20]u8)
+    Sha256([32]u8)
+
+impl ObjectId
+    pub fn kind(self: ObjectId) -> HashKind
+        match self
+            Sha1(_) => HashKind.Sha1
+            Sha256(_) => HashKind.Sha256
+
+    # 40 hex digits for SHA-1, 64 for SHA-256; any other length or digit is Err.
+    pub fn parse(text: StrView) -> Result<ObjectId, IdError>
+
+    # The ID as the on-disk name and the wire spell it.
+    pub fn to_hex(self: ObjectId) -> String
+
+    # Append the raw hash bytes to `out` (tree entries, index, pack).
+    pub fn write_raw(self: ObjectId, out: @&Vec<u8>)
+
+    pub fn same(self: ObjectId, other: ObjectId) -> bool
+```
+
+An object ID is the hash of the type, a space, the decimal body length, a NUL,
+and the body. The hash comes from cryptosec, not from Deckard:
+
+```ritz
+# The ID git gives this body. A detected SHA-1 collision is rejected, as git does.
+pub fn hash_object(kind: HashKind, obj: ObjectKind, body: [u8]) -> Result<ObjectId, ObjectError>
+    var header: String = string_new()
+    format_into(@&header, "{obj.name()} {body.len}")
+    header.push(0)
+    match kind
+        Sha1 =>
+            var h = Sha1.new()
+            h.update(header.as_bytes())
+            h.update(body)
+            match h.finish()
+                Ok(sum) => Ok(ObjectId.Sha1(sum))
+                Err(_) => Err(ObjectError.Collision)
+        Sha256 =>
+            var h = Sha256.new()
+            h.update(header.as_bytes())
+            h.update(body)
+            Ok(ObjectId.Sha256(h.finish()))
+```
+
+A decoded object borrows the bytes that were inflated for it. Nothing in
+`lib/` owns an object body; the caller does:
+
+```ritz
+# One decoded object. `body` views an ObjectBuf and must not outlive it.
+pub struct Object
+    kind: ObjectKind
+    body: [u8]
+
+pub enum ObjectKind
+    Blob
+    Tree
+    Commit
+    Tag
+
+impl ObjectKind
+    # The word that starts an object header and a `cat-file -t` line.
+    pub fn name(self: ObjectKind) -> StrView
+        match self
+            Blob => "blob"
+            Tree => "tree"
+            Commit => "commit"
+            Tag => "tag"
+```
+
+Blobs are the body. Trees are repeated `<octal-mode> SP <name> NUL <raw-id>`;
+`name` views the tree body, so parsing allocates only the entry vector. A mode
+is octal text, read as octal:
+
+```ritz
+# One tree entry. `name` views the tree body and must not outlive it.
+pub struct TreeEntry
+    mode: FileMode
+    name: StrView
+    id: ObjectId
+
+# The modes git writes, as the integer a tree entry's octal text names.
+pub enum FileMode: u32
+    Directory = 0x4000       # 040000
+    Regular = 0x81A4         # 100644
+    Executable = 0x81ED      # 100755
+    Symlink = 0xA000         # 120000
+    Submodule = 0xE000       # 160000
+
+impl FileMode
+    # The mode an entry's octal text names, or None for an unknown one.
+    pub fn from_octal(text: StrView) -> Option<FileMode>
+```
+
+Commits and tags are kept as their raw headers in file order:
+
+```ritz
+# One header line, value included verbatim (continuation lines keep "\n ").
+struct Header
+    name: StrView
+    value: StrView
+
+pub struct CommitObject
+    headers: Vec<Header>     # views the object body
+    message: StrView
+
+impl CommitObject
+    pub fn tree(self: @CommitObject) -> Result<ObjectId, ObjectError>
+    pub fn parents(self: @CommitObject) -> Vec<ObjectId>
+    pub fn author(self: @CommitObject) -> Result<Signature, ObjectError>
+    pub fn committer(self: @CommitObject) -> Result<Signature, ObjectError>
+```
+
+A tag is parsed the same way (`TagObject`), with `object`, `type` and `tag`
+accessors over its headers. Keeping every header means an unknown one
+(`gpgsig`, `mergetag`, `encoding`) and the exact order survive a
+parse/serialise round trip, which is what byte-for-byte compatibility with
+real git requires. `Signature` keeps the
+timezone as its literal text (`+hhmm`) for the same reason, and parses the name,
+email and epoch with bounds checks.
+
+Tree modes are octal text read as octal (`40000`, `100644`, `100755`,
+`120000`, `160000`), not decimal. Writing sorts by name with a directory
+compared as `name + "/"`, which is git's order.
+
+### The odb and pack layers
+
+One trait is the only way a caller reads an object, whatever stores it came
+from:
+
+```ritz
+# odb/store: the single object-read interface.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.strview { StrView }
+
+pub enum OdbError
+    NotFound(ObjectId)
+    Corrupt(StrView)          # the layer that found it names the step
+    UnsupportedHash(HashKind)
+    Io(Errno)
+
+# Owns the decompressed bytes of one object; the Object it decodes views them.
+pub struct ObjectBuf
+    bytes: Vec<u8>
+
+impl ObjectBuf
+    pub fn new() -> ObjectBuf
+        ObjectBuf { bytes: vec_new<u8>() }
+
+    # The bytes, as a view that lives while this buffer does.
+    # standard-exempt: raw-alloc: ObjectBuf owns the Vec and is its only view source
+    pub fn view(self: @ObjectBuf) -> [u8]
+        Span<u8> { ptr: self.bytes.as_ptr(), len: self.bytes.len() }
+
+# Decode `id` into `buf`, clearing it first; the Object views `buf`.
+pub trait ObjectStore
+    fn read(self: @Self, id: ObjectId, buf: @&ObjectBuf) -> Result<Object, OdbError>
+    fn contains(self: @Self, id: ObjectId) -> Result<bool, OdbError>
+```
+
+`LooseStore` reads `objects/xx/yyyy…`, inflates with squeeze's idiomatic
+decoder into the `ObjectBuf`, and writes by inflating into a temporary file in
+the same directory, `fsync`, then `rename`, so a reader never sees a half
+object. `PackedStore` maps each pack with `ritzlib.mapping.mmap_shared` and
+looks the object up in its `.idx`.
+
+```ritz
+# pack/reader: one .pack file, mapped, with its .idx.
+pub struct PackFile
+    map: [u8]                # the mapping; munmap in Drop
+    index: PackIndex
+    count: i64
+
+impl PackFile
+    pub fn open(pack_path: StrView) -> Result<PackFile, PackError>
+```
+
+The pack header (`PACK`, version, count) and every object header are checked
+against the mapped length and the caps in §4 before a byte is used. A plain
+object is copied out of the map into the caller's `ObjectBuf`. A delta chain is
+resolved to a base whose kind and size are checked, then `apply`d, with the
+depth capped. The `.idx` version is 2 (or the compatible large-offset table):
+`\xfftOc`, version, a 256-entry big-endian fanout, sorted IDs, CRCs, 32-bit
+offsets with the high bit selecting a 64-bit offset, then the pack and index
+checksums. Lookup is a binary search bounded by the fanout; the fanout must be
+monotonic and its last entry equal to the count, and the count is checked
+against the file size before it is trusted.
+
+The delta codec is a pure library with no I/O and no knowledge of packs:
+
+```ritz
+# pack/delta: git's copy/insert delta, applied to a base object.
+const MAX_DELTA_DEPTH: i64 = 50
+const MAX_OBJECT_BYTES: i64 = 2147483647
+
+pub enum DeltaError
+    Truncated
+    BaseSizeMismatch
+    CopyPastBase(i64, i64)    # offset, size
+    InsertPastEnd(i64)
+    ResultTooBig(i64)
+
+# `base` and `delta` are untrusted. Reads are checked before every index.
+pub fn apply(base: [u8], delta: [u8]) -> Result<Vec<u8>, DeltaError>
+```
+
+`apply` reads the base and result sizes as LEB128, rejects a result over
+`MAX_OBJECT_BYTES` before allocating, and checks each copy command's
+`offset + size <= base.len` and each insert's length against the bytes left in
+the delta. An opcode of 0 is an error. It has round-trip tests and hostile
+delta tests on its own, before any pack reader uses it.
+
+The writer emits objects, deltas, the count, a SHA-1/SHA-256 trailer, the
+matching idx and its trailer; a pack it writes must pass `git verify-pack` and
+`git index-pack`, which is the test, not a byte comparison with git's writer.
+
+### Index, refs, config
+
+| Layer | Must do |
+|---|---|
+| index | Read and write v2, v3 and v4; round-trip real git's entries including stage bits and the skip-worktree / intent-to-add extended flags we do not act on; preserve unknown extensions (`TREE`, `REUC`, `link`, `sdir`) verbatim. A `stat` cache keyed by (path, mtime, size, ino) lets `status` skip hashing unchanged files. |
+| refs | Resolve loose refs and `packed-refs` (loose wins); `HEAD` symbolic or detached; append reflogs in git's line format; validate a name exactly as `git check-ref-format` does (no `..`, no control or `~^:?*[\\`, no leading/trailing `/`, no `//`, no `@{`, no trailing `.lock`). Writing a ref is write-temp-then-rename. |
+| config | Parse `[section]`, `[section "sub"]`, `key = value`, `#`/`;` comments, quotes, escapes, line continuations and `include.path`; expand includes for lookup with `MAX_CONFIG_INCLUDE_DEPTH` and rewrite one key without losing the rest of the file. Multi-valued keys stay ordered. |
+
+### Protocol
+
+`lib/proto` is sans-IO. It is fed reply bytes and asked for request bytes; a
+`Remote` implementation in `src/transport/` performs the round trip. This is
+the same shape as `projects/ssh`'s layers.
+
+```ritz
+# proto/pktline: git's 4-hex-digit length framing.
+const MAX_PKT_LEN: i64 = 65520
+
+pub enum PktError
+    Truncated
+    TooLong(i64)
+    BadHex
+
+pub enum Pkt
+    Flush
+    Delim
+    ResponseEnd
+    Data([u8])               # views the reader's buffer
+    NeedMore
+
+pub struct PktReader
+    buf: Vec<u8>
+    at: i64
+
+impl PktReader
+    pub fn feed(self: @&PktReader, bytes: [u8])
+    pub fn next(self: @&PktReader) -> Result<Pkt, PktError>
+```
+
+`NeedMore` is normal and not an error; a length above `MAX_PKT_LEN` or a
+missing frame is. `v2.ritz` speaks protocol v2: `ls-refs`, `fetch`
+(`want`/`have`/`done`, `thin-pack`, `ofs-delta`, `side-band-64k`), and `push`
+(`update`/`delete`, `report-status-v2`). The side-band demultiplexer routes
+channel 1 to pack data, 2 to progress and 3 to a fatal error. `fetch.ritz`
+holds the negotiation state and never allocates from a length on the wire
+without the §4 cap. The HTTP driver (grab) and the SSH driver (`git-upload-pack`
+over `projects/ssh`) only move bytes.
+
+### Commands
+
+`src/main.ritz` parses argv and dispatches; one file per command group. The
+first milestones need `init`, `add`, `rm`, `status`, `commit`,
+`checkout`/`switch`, `branch`, `tag`, `log`, `diff`/`show`, `hash-object`,
+`cat-file`, `fsck`, `gc`, `merge-base`, `merge`, `rebase`, `cherry-pick`,
+`clone`, `fetch`, `push`.
+
+## 2. Ownership and memory
+
+- **An object borrows its buffer.** `ObjectBuf` owns the decompressed bytes;
+  `Object`, tree entry names and commit headers are `StrView`/`[u8]` views into
+  it. The field comment says the buffer must outlive the value. A command reads
+  one object at a time through one reused `ObjectBuf` (`clear`, decode, use) so
+  a `log` walk allocates one buffer, not one per commit. A bulk walk that needs
+  several live at once uses an arena, not leaked buffers.
+- **Pack bytes are mapped, not read.** `PackFile` owns an `mmap` `Span` and
+  unmaps in `Drop`; its bytes are copied into the caller's `ObjectBuf` only
+  when an object is decoded. A platform without `mmap` uses bounded `pread`
+  into a fixed buffer, with the same length checks.
+- **No raw pointers outside the owning type.** `Span` construction from a
+  `Vec` happens once, in `ObjectBuf::view`, and the `mmap`/`munmap` pair lives
+  in `ritzlib.mapping`. Every other signature takes `[u8]`, `StrView`,
+  `@T`, `@&T` or returns a value.
+- **One owner frees.** `PackFile`, `Repo` and `Checkout` implement `Drop` for
+  what they map or open. A temporary file is released by a `defer` on the line
+  after it is created.
+- **Values are handles.** Tree entries and index entries are values in a
+  `Vec`; nothing points between them.
+
+## 3. Errors and exit codes
+
+Every layer has one error enum naming each failure its caller can act on, and
+every fallible function returns `Result<T, E>`; absence is `Option<T>`.
+Nothing returns `-1`, `null` or an `i32` status, and a library never exits or
+prints. Each enum has `describe() -> String`, so an error is rendered one way.
+
+`src/main.ritz` is the only place that decides to exit. It maps a layer error
+into git's message and status where a script may depend on them:
+
+| Situation | stderr | Exit |
+|---|---|---|
+| success | — | 0 |
+| `diff --exit-code` with differences; a merge left conflicts | the diff / conflict report | 1 |
+| usage error | `usage: …` | 129 |
+| bad object name, corrupt repository, unsafe path, transport failure | `fatal: …` | 128 |
+
+`cat-file` on a missing object prints `fatal: Not a valid object name <x>` and
+exits 128; `diff --exit-code` exits 1 only when the trees differ; a refused
+unsafe tree entry is `fatal:` and 128. These strings and the codes are part of
+the differential tests in §5.
+
+```ritz
+# src/main: the one exit point.
+const EXIT_DIFF: i32 = 1
+const EXIT_FATAL: i32 = 128
+const EXIT_USAGE: i32 = 129
+
+pub fn main(args: Span<StrView>) -> i32
+    match dispatch(args)
+        Ok(code) => code
+        Err(e) =>
+            eprint("fatal: {e.describe().as_view()}\n")
+            EXIT_FATAL
+```
+
+## 4. Safety: untrusted repositories and wires
+
+The rule for every length, offset, count and depth from a file, a pack or a
+socket: **check it against what remains and against a named cap before
+indexing, allocating or recursing**. Compute in `i64` from already ranged
+values, reject `< 0` as well as too large, convert wire bytes to enums through
+`from` and handle the `None`, and parse the whole input (trailing bytes are an
+error unless the format allows them). Fail closed.
+
+Named caps:
+
+| Constant | Value | Why |
+|---|---|---|
+| `MAX_OBJECT_BYTES` | 2147483647 | the most Deckard inflates or resolves for one object; a larger declared size is an error, not an allocation |
+| `MAX_PACK_OBJECTS` | 2^28 | the header count is a memory request |
+| `MAX_DELTA_DEPTH` | 50 | git's repack depth; a deeper chain is an error, not a loop |
+| `DELTA_CACHE_BYTES` | 16 MiB | bound on resolved bases kept while reading a pack |
+| `MAX_PKT_LEN` | 65520 | pkt-line's hard maximum, header included |
+| `MAX_REF_NAME` | 1024 | a ref name from a wire or a file |
+| `MAX_CONFIG_INCLUDE_DEPTH` | 10 | matches git's include limit |
+| `MAX_SYMREF_DEPTH` | 5 | symbolic-ref resolution |
+| `MAX_PATH_BYTES` | 4096 | a tree path before it reaches the filesystem |
+| `MAX_TREE_DEPTH` | 4096 | recursive tree walk depth |
+
+### Path safety
+
+Checkout turns untrusted tree entries into filesystem writes, so it goes
+through ritzlib P2 #5199 (`ConfinedRoot`), which rejects absolute paths, `..`,
+empty and NUL components, and opens each component with `O_NOFOLLOW` under the
+destination. Deckard passes `.git` and its aliases as the deny list. Each class
+below has a planned test, the real-git CVE classes:
+
+| Attack | Rule | Planned test |
+|---|---|---|
+| `..` or an absolute path in a tree or submodule name (CVE-2018-11235, CVE-2019-1349) | reject the component before joining; never resolve lexically past the root | `test_checkout_rejects_dotdot`, `test_checkout_rejects_absolute` |
+| `.git` in any case, Unicode form or NTFS 8.3 short name (CVE-2014-9390, CVE-2019-1353, CVE-2021-21300) | deny list compared case-insensitively, after Unicode normalization, and against `git~1`-style aliases | `test_checkout_rejects_git_aliases` |
+| a symlink that points out of the worktree (CVE-2021-21300, CVE-2022-39253) | write symlinks as links and never follow one during checkout; files open with `O_NOFOLLOW` | `test_checkout_does_not_follow_symlink` |
+| two entries that collide only by case | reject when `core.ignorecase` is set | `test_checkout_rejects_case_collision` |
+| a repository whose `.git` belongs to another user (CVE-2022-24765) | refuse unless the path is in `safe.directory` | `test_open_rejects_foreign_owner` |
+| a URL, host or ref from a server carrying control bytes (CVE-2020-11008, CVE-2024-52006) | reject control bytes; a credential is read from a helper, never echoed, and a secret is never in an error | `test_url_rejects_control_bytes`, `test_credentials_not_logged` |
+| an inflate or delta "bomb" | every declared size checked against its cap before allocating | `test_object_size_cap`, `test_pack_length_caps` |
+| an unknown repository format version or extension | refuse the repository rather than guess | `test_open_rejects_unknown_extension` |
+
+Credentials (an HTTPS token, an SSH passphrase) are held only for the round
+trip and wiped with `secure_zero` on the way out; a failure names the step, not
+the secret.
+
+## 5. Compatibility bar
+
+Real git is the oracle. The differential harness lives in
+`test/differential/`, runs in a temporary directory, and puts the real git
+binary and Deckard on the same inputs.
+
+- **Version.** The oracle is git **2.53.0**, the version on the developer hosts
+  and the builder at the time of writing. The harness records `git --version`
+  and fails on drift until the corpus and the pin move together. Deckard reads
+  and writes repositories and speaks a wire that git **2.34 and later**
+  produces (protocol v2 on by default, SHA-256 interoperable); a repository we
+  write uses `repositoryformatversion` 0 (SHA-1) or 1 (SHA-256) with
+  `extensions.objectFormat`.
+- **Byte-identical** where git's own bytes are the contract: object IDs
+  (`hash-object`), object bodies (`cat-file -p`), tree/commit/tag serialisation,
+  the index bytes we write (real git must read ours, including stages and
+  extended flags), reflog lines, and `diff`/`--no-index` unified output.
+- **Accepted, not identical**, where the format allows freedom: a pack we write
+  passes `git verify-pack` and `git index-pack`; it need not match git's bytes.
+- **Both directions**: git reads a repository Deckard wrote (`git fsck
+  --strict`, `git log`, `git status`), and Deckard reads a repository git
+  wrote, including a fully packed monorepo clone.
+
+| Oracle | Checks |
+|---|---|
+| `git hash-object` / `git cat-file` | object IDs and bodies |
+| `git fsck --strict` | our repositories are connected and well-formed |
+| `git verify-pack -v` / `git index-pack` | our packs and their deltas |
+| `git status` / `git diff --no-index` | index and diff round trips |
+| `git check-ignore`, `git check-ref-format` | ignore rules and ref names |
+| `git merge-base --all` | merge-base, including criss-cross |
+
+The corpus is this monorepo's own objects (about 57,700 objects, 45 MiB packed
+when this was written), a synthetic SHA-256 repository, generated histories
+for merge-base, and deliberately corrupted or hostile repositories (truncated
+packs, oversized lengths, `..` and `.git` entries) for `fsck` and checkout.
+Tests are hermetic; a remote is a local `git http-backend` or a throwaway
+sshd, never a public server.
+
+## 6. Performance targets
+
+Measured against the pinned git on this monorepo, optimised build, warm page
+cache, median of five runs, with the command, the corpus and the host recorded
+beside the number:
+
+| Operation | Ceiling vs git |
+|---|---|
+| `status` on this monorepo | 2x |
+| `add -A` then `commit` on ~10,000 files | 2x |
+| `checkout` a clean tree | 2x |
+| `log -n 1000` | 2x |
+| `cat-file --batch-all-objects` over the pack | 2x |
+| `clone` of a local packed repository | 2x |
+
+The design choices that earn them: memory-mapped packs with an idx binary
+search, the bounded delta cache, one reused `ObjectBuf`, zero-copy tree and
+commit parsing, and the index stat cache so `status` hashes only files whose
+size, mtime or inode changed. A claim without a measurement is not a reason to
+make a function harder to read.
+
+## 7. Milestones
+
+The epic is #5181. Each milestone's first cards are listed; cards without an
+id are the first work the milestone files when it starts.
+
+| Milestone | Card | First cards |
+|---|---|---|
+| DM1 objects | #5188 | X0 skeleton #5194; K0 this design #5195; K1 SHA-1 #5184; squash decode G3 #5174 and encode Z-enc #5201; K2 ObjectId, codecs and loose store #5202 |
+| DM2 packs | #5189 | K3 delta codec #5203; then idx v2 read, pack read (OFS/REF deltas, cache), pack writing, `gc`, `fsck` |
+| DM3 working tree | #5190 | P2 confined paths #5199 and D1 line diff #5198; then index, refs, config, `add`/`status`/`commit`/`checkout`/`branch`/`tag`/`log`/`diff`, path-safety tests |
+| DM4 merging | #5191 | merge-base (incl. criss-cross); tree-level 3-way merge; line-level merge with diff3 conflict markers and index stages 1/2/3; `rebase` and `cherry-pick` |
+| DM5 remotes | #5192 | pkt-line and protocol v2 library; smart-HTTP driver on grab; SSH driver; receive-pack verification before refs move; `clone`/`fetch`/`push`; credential and host-key checks |
+| DM6 Harland | #5193 | Deckard in Harland's `/bin`; TCP #5137, DNS #5116 and TLS wired through the same sans-IO core; `clone` on the guest matches a Linux checkout byte for byte |
+
+DM1's "done" is `hash-object`/`cat-file` matching real git and `git fsck`
+accepting a repository we wrote. DM2's is `git verify-pack` and `index-pack`
+accepting our packs and `fsck` agreeing on good and corrupt ones. DM3's is
+day-to-day interchangeable use on a local repo, including path safety. DM4's
+is the same merges producing the same trees or conflict set as git, and
+conflicted index stages git understands. DM5's is `clone` of this monorepo
+whose checkout matches git's byte for byte, over HTTPS and SSH. DM6's is that
+clone on the guest.
+
+## 8. Out of scope
+
+The server side (`upload-pack`/`receive-pack`), the reftable backend (the
+files backend is the contract), submodule recursion (a gitlink is checked out
+as an empty directory and `.gitmodules` is not followed), interactive rebase,
+GPG signing and verification (a `gpgsig` header is preserved, not checked),
+sparse checkout and partial/promisor clone (their index bits are preserved,
+not acted on), fsmonitor, and native Windows and macOS path semantics beyond
+the safety tests above.
