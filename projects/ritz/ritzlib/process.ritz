@@ -192,6 +192,51 @@ pub fn spawn_env_stdin(cmd: StrView, args: Span<StrView>, env: Span<StrView>, st
     free(envp as *u8)
     r
 
+# spawn_env, but the child's stdin, stdout and stderr are INHERITED from this
+# process instead of going to pipes: the returned Process has `pid` set and
+# every fd -1, so it has nothing to read or write, only wait and cleanup.
+#
+# For a caller that has already pointed its own fd 0/1/2 at the files it wants
+# the child to use (a build whose output goes to a per-unit capture file): the
+# child writes there directly, in its own order, with no drain loop and no
+# pipe buffer that a chatty child can fill and block on.  The child starts
+# with an empty signal mask, as every spawn form does.
+#
+# standard-exempt: raw-alloc, lib-exit: the execve(2) blocks; the child cannot return
+pub fn spawn_env_inherit(cmd: StrView, args: Span<StrView>,
+                         env: Span<StrView>) -> Result<Process, Errno>
+    let envp: **u8 = cstr_array(span_empty<StrView>(), env)
+    if envp == null
+        return Err(Errno.NoMem)
+    var path: String = string_new()
+    match find_command(cmd)
+        Some(found) => path = found
+        None =>
+            free(envp as *u8)
+            return Err(Errno.NoEnt)
+    let acc: i32 = sys_access(path.as_ptr(), X_OK)
+    if acc < 0
+        free(envp as *u8)
+        return Err(errno_from_raw(acc))
+    var argv0: StrView = cmd
+    let argv: **u8 = cstr_array(span_from_ptr<StrView>(@argv0, 1), args)
+    if argv == null
+        free(envp as *u8)
+        return Err(Errno.NoMem)
+
+    let pid: i32 = sys_fork()
+    if pid == 0
+        let none: SigSet = sigset_empty()
+        none.set_mask()
+        sys_execve(path.as_ptr(), argv, envp)
+        sys_exit(127)
+
+    free(argv as *u8)
+    free(envp as *u8)
+    if pid < 0
+        return Err(errno_from_raw(pid))
+    Ok(Process { pid: pid, stdin_fd: -1, stdout_fd: -1, stderr_fd: -1, waited: 0 })
+
 # ============================================================================
 # Exec - execve(2) in place, prepared before fork
 # ============================================================================

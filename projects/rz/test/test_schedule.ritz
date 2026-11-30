@@ -1,0 +1,214 @@
+# test_schedule.ritz - dependency-aware scheduling and in-order printing.
+#
+# The scheduler is a pure state machine: a test feeds it starts and fake
+# completions and reads back which unit may start next. No processes, no
+# clock, so ordering and failure behaviour are exact.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import src.schedule {
+    Edge, Scheduler, Printer,
+    scheduler_new, printer_new,
+}
+
+fn fail(name: StrView) -> i32
+    print("FAIL: {name}\n")
+    1
+
+# `from depends on to` for each pair (from, to).
+# Edge pairs as a flat (from, to, from, to, ...) run.
+fn edges(pairs: Span<i64>) -> Vec<Edge>
+    var out: Vec<Edge> = vec_new<Edge>()
+    var i: i64 = 0
+    while i + 1 < pairs.len
+        out.push(Edge { from: pairs[i], to: pairs[i + 1] })
+        i += 2
+    out
+
+# The index of the lowest-numbered running unit, or -1.
+fn first_running(s: @Scheduler) -> i64
+    for i in 0..s.len()
+        if s.is_running(i)
+            return i
+    -1
+
+# Run a fake sweep: start every eligible unit each round, then finish the
+# lowest-numbered running one successfully. Returns the print order.
+fn simulate(n: i64, es: Vec<Edge>, jobs: i64) -> Vec<i64>
+    var s: Scheduler = scheduler_new(n, es, jobs)
+    var p: Printer = printer_new(n)
+    var printed: Vec<i64> = vec_new<i64>()
+    var guard: i64 = 0
+    while not s.all_done() and guard < 1000
+        guard += 1
+        loop
+            match s.start()
+                Some(_) => pass
+                None => break
+        let u: i64 = first_running(@s)
+        if u < 0
+            break
+        s.finish(u, 0)
+        let ready: Vec<i64> = p.finish(u)
+        for k in 0..ready.len
+            printed.push(ready.get(k))
+    printed
+
+# =============================================================================
+# Dependencies gate a start
+# =============================================================================
+
+[[test]]
+fn test_scheduler_does_not_start_a_dependent_early() -> i32
+    let pairs: [2]i64 = [0, 1]      # 0 depends on 1
+    var s: Scheduler = scheduler_new(2, edges(@pairs), 1)
+    match s.start()
+        Some(u) =>
+            if u != 1
+                return fail("the only ready unit is the dependency")
+        None => return fail("the dependency is ready")
+    # 0 is still blocked; nothing else can start.
+    match s.start()
+        Some(_) => return fail("started a blocked dependent")
+        None => pass
+    s.finish(1, 0)
+    match s.start()
+        Some(u) =>
+            if u != 0
+                return fail("dependent after its dependency")
+        None => return fail("dependent was not released")
+    0
+
+[[test]]
+fn test_scheduler_runs_at_most_jobs() -> i32
+    var s: Scheduler = scheduler_new(3, vec_new<Edge>(), 2)
+    match s.start()
+        Some(_) => pass
+        None => return fail("first start")
+    match s.start()
+        Some(_) => pass
+        None => return fail("second start")
+    match s.start()
+        Some(_) => return fail("third start past -j2")
+        None => pass
+    s.finish(0, 0)
+    match s.start()
+        Some(_) => pass
+        None => return fail("a slot freed by finishing")
+    0
+
+[[test]]
+fn test_scheduler_start_order_puts_dependents_last() -> i32
+    let pairs: [2]i64 = [0, 1]      # 0 depends on 1
+    var s: Scheduler = scheduler_new(2, edges(@pairs), 1)
+    var order: Vec<i64> = vec_new<i64>()
+    loop
+        match s.start()
+            Some(u) =>
+                order.push(u)
+                s.finish(u, 0)
+            None => break
+    if order.len != 2 or order.get(0) != 1 or order.get(1) != 0
+        return fail("dependency runs before its dependent")
+    0
+
+# =============================================================================
+# Failure behaviour matches rz0: a failed dependency still lets the dependent
+# run, and every failure is reported.
+# =============================================================================
+
+[[test]]
+fn test_scheduler_dependent_runs_after_a_failed_dependency() -> i32
+    let pairs: [2]i64 = [0, 1]      # 0 depends on 1
+    var s: Scheduler = scheduler_new(2, edges(@pairs), 1)
+    match s.start()
+        Some(_) => pass
+        None => return fail("dependency ready")
+    s.finish(1, 1)                       # fails
+    match s.start()
+        Some(u) =>
+            if u != 0
+                return fail("dependent after a failed dependency")
+        None => return fail("rz0 still builds the dependent")
+    s.finish(0, 1)
+    let failed: Vec<i64> = s.failed()
+    if failed.len != 2
+        return fail("both failures recorded")
+    0
+
+[[test]]
+fn test_scheduler_reports_a_cycle_instead_of_spinning() -> i32
+    let pairs: [4]i64 = [0, 1, 1, 0]
+    var s: Scheduler = scheduler_new(2, edges(@pairs), 1)
+    match s.start()
+        Some(_) => return fail("a cycle has no ready unit")
+        None => pass
+    if not s.stuck()
+        return fail("cycle must be reported as stuck")
+    0
+
+[[test]]
+fn test_scheduler_all_done_tracks_completion() -> i32
+    var s: Scheduler = scheduler_new(2, vec_new<Edge>(), 1)
+    if s.all_done()
+        return fail("nothing has run yet")
+    match s.start()
+        Some(u) => s.finish(u, 0)
+        None => return fail("start")
+    if s.all_done()
+        return fail("one of two units done")
+    match s.start()
+        Some(u) => s.finish(u, 0)
+        None => return fail("second start")
+    if not s.all_done()
+        return fail("both units done")
+    0
+
+# =============================================================================
+# Output is always in project order, whatever the completion order or -j
+# =============================================================================
+
+[[test]]
+fn test_printer_releases_units_in_order_not_completion_order() -> i32
+    var p: Printer = printer_new(3)
+    let after2: Vec<i64> = p.finish(2)
+    if after2.len != 0
+        return fail("unit 2 finished first: nothing is printable")
+    let after0: Vec<i64> = p.finish(0)
+    if after0.len != 1 or after0.get(0) != 0
+        return fail("unit 0 alone is printable")
+    let after1: Vec<i64> = p.finish(1)
+    if after1.len != 2 or after1.get(0) != 1 or after1.get(1) != 2
+        return fail("1 then the already-finished 2")
+    0
+
+[[test]]
+fn test_j1_and_jn_print_the_same_order() -> i32
+    let pairs: [6]i64 = [0, 2, 1, 2, 3, 0]
+    let one: Vec<i64> = simulate(4, edges(@pairs), 1)
+    let many: Vec<i64> = simulate(4, edges(@pairs), 4)
+    if one.len != 4 or many.len != 4
+        return fail("every unit must be printed once")
+    for i in 0..4
+        if one.get(i) != i
+            return fail("-j1 print order")
+        if many.get(i) != i
+            return fail("-jN print order")
+    0
+
+[[test]]
+fn test_exit_at_reports_each_units_status() -> i32
+    var s: Scheduler = scheduler_new(2, vec_new<Edge>(), 2)
+    match s.start()
+        Some(u1) =>
+            match s.start()
+                Some(u2) =>
+                    s.finish(u1, 0)
+                    s.finish(u2, 3)
+                None => return fail("second start")
+        None => return fail("first start")
+    if s.exit_at(0) != 0
+        return fail("passed exit code")
+    if s.exit_at(1) != 3
+        return fail("setup exit code")
+    0

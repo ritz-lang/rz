@@ -1,0 +1,161 @@
+# schedule.ritz - dependency-aware, bounded-concurrency unit scheduling, and
+# in-order output release, for `rz build --all`.
+#
+# The scheduler is a pure state machine so its ordering and failure rules can
+# be tested without processes: a driver repeatedly asks `start()` for the next
+# unit, runs it, and reports `finish()`. `start` hands out at most `jobs`
+# units at once, and only a unit whose dependencies have all finished; a
+# dependent still starts after a dependency failed, because rz0's sweep builds
+# every project and reports each failure rather than skipping ahead.
+#
+# `Printer` is the other half: units finish in any order, but their output is
+# released in project order, so a log is identical for -j1 and -jN.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+
+const STATE_PENDING: i32 = 0
+const STATE_RUNNING: i32 = 1
+const STATE_PASSED: i32 = 2
+const STATE_FAILED: i32 = 3
+
+# `from` may not start until `to` has finished (a dependency edge).
+pub struct Edge
+    from: i64
+    to: i64
+
+# The scheduling state of a fixed set of units 0..n.
+pub struct Scheduler
+    n: i64
+    edges: Vec<Edge>          # (dependent, dependency) pairs
+    waiting: Vec<i64>         # unfinished dependencies per unit
+    state: Vec<i32>           # STATE_*
+    exits: Vec<i32>           # finish() exit code per unit
+    ready: Vec<i64>           # units whose dependencies have finished, ascending
+    jobs: i64
+    running: i64
+    done: i64
+
+# Insert `unit` into the ascending `ready` queue.
+fn ready_insert(ready: @&Vec<i64>, unit: i64)
+    var pos: i64 = 0
+    while pos < ready.len() and ready.get(pos) < unit
+        pos += 1
+    ready.push(0)
+    var i: i64 = ready.len() - 1
+    while i > pos
+        ready.set(i, ready.get(i - 1))
+        i -= 1
+    ready.set(pos, unit)
+
+# The ready queue's lowest unit, removed.
+fn ready_take_first(ready: @&Vec<i64>) -> i64
+    let first: i64 = ready.get(0)
+    var i: i64 = 0
+    while i < ready.len() - 1
+        ready.set(i, ready.get(i + 1))
+        i += 1
+    ready.truncate(ready.len() - 1)
+    first
+
+# A scheduler over `n` units and their dependency `edges`, running at most
+# `jobs` at once. Every unit with no dependencies starts ready.
+pub fn scheduler_new(n: i64, edges: Vec<Edge>, jobs: i64) -> Scheduler
+    var state: Vec<i32> = vec_new<i32>()
+    var exits: Vec<i32> = vec_new<i32>()
+    var waiting: Vec<i64> = vec_new<i64>()
+    for i in 0..n
+        state.push(STATE_PENDING)
+        exits.push(0)
+        waiting.push(0)
+    for k in 0..edges.len()
+        let e: Edge = edges.get(k)
+        waiting.set(e.from, waiting.get(e.from) + 1)
+    var ready: Vec<i64> = vec_new<i64>()
+    for i in 0..n
+        if waiting.get(i) == 0
+            ready.push(i)
+    Scheduler {
+        n: n, edges: edges, waiting: waiting, state: state, exits: exits,
+        ready: ready, jobs: jobs, running: 0, done: 0,
+    }
+
+impl Scheduler
+    # The number of units in the set.
+    pub fn len(self: @Scheduler) -> i64
+        self.n
+
+    # Whether unit `i` is executing now.
+    pub fn is_running(self: @Scheduler, i: i64) -> bool
+        self.state.get(i) == STATE_RUNNING
+
+    # The next unit to start: the lowest-numbered ready unit, if a worker slot
+    # is free. Marks it running. None when nothing may start right now.
+    pub fn start(self: @&Scheduler) -> Option<i64>
+        if self.running >= self.jobs
+            return None
+        if self.ready.len() == 0
+            return None
+        let unit: i64 = ready_take_first(@&self.ready)
+        self.state.set(unit, STATE_RUNNING)
+        self.running += 1
+        Some(unit)
+
+    # Record unit `unit` finished with `exit` (0: passed). Releases every unit
+    # whose dependencies are now all finished.
+    pub fn finish(self: @&Scheduler, unit: i64, exit: i32)
+        self.exits.set(unit, exit)
+        self.state.set(unit, if exit == 0 then STATE_PASSED else STATE_FAILED)
+        self.running -= 1
+        self.done += 1
+        for k in 0..self.edges.len()
+            let e: Edge = self.edges.get(k)
+            if e.to == unit
+                let left: i64 = self.waiting.get(e.from) - 1
+                self.waiting.set(e.from, left)
+                if left == 0 and self.state.get(e.from) == STATE_PENDING
+                    ready_insert(@&self.ready, e.from)
+
+    # Whether every unit has finished.
+    pub fn all_done(self: @Scheduler) -> bool
+        self.done == self.n
+
+    # True when work remains but nothing can start: a dependency cycle, which
+    # the driver must report rather than wait forever.
+    pub fn stuck(self: @Scheduler) -> bool
+        not self.all_done() and self.running == 0 and self.ready.len() == 0
+
+    # The exit code recorded for `unit`.
+    pub fn exit_at(self: @Scheduler, unit: i64) -> i32
+        self.exits.get(unit)
+
+    # Every failed unit, ascending.
+    pub fn failed(self: @Scheduler) -> Vec<i64>
+        var out: Vec<i64> = vec_new<i64>()
+        for i in 0..self.n
+            if self.state.get(i) == STATE_FAILED
+                out.push(i)
+        out
+
+# Releases finished units' output in project order: finishing unit 2 before
+# unit 0 releases nothing until 0 finishes, then 0 alone, then 1 and 2.
+pub struct Printer
+    done: Vec<bool>
+    next: i64
+
+# A printer for `n` units, none finished yet.
+pub fn printer_new(n: i64) -> Printer
+    var done: Vec<bool> = vec_new<bool>()
+    for i in 0..n
+        done.push(false)
+    Printer { done: done, next: 0 }
+
+impl Printer
+    # Mark `unit` finished; return the units now printable, in order.
+    pub fn finish(self: @&Printer, unit: i64) -> Vec<i64>
+        self.done.set(unit, true)
+        var out: Vec<i64> = vec_new<i64>()
+        while self.next < self.done.len() and self.done.get(self.next)
+            out.push(self.next)
+            self.next += 1
+        out

@@ -1,0 +1,144 @@
+# build_one.ritz - the seam between the workspace scheduler and one package's
+# build: `build_one` is the whole of one package's compile/link.
+#
+# The scheduler calls it once per package in a forked worker whose fds 1 and 2
+# are that package's capture; it prints the package's own output and returns
+# its exit status (0 pass, 1 failure, 3 EXIT_SETUP). The body is the seam the
+# native pipeline fills; today it runs build.py exactly as rz0 does.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs { is_file, path_dirname, path_join, read_link }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.os.env { env_iter }
+import ritzlib.process { Process, spawn_env_inherit }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import src.deps { DepsError }
+import src.env { ChildEnv, child_env }
+
+# Which compiler builds the package.
+pub enum Compiler
+    Ritz0                # the Python bootstrap (the reference default)
+    Ritz1Bootstrap       # ritz1 built by ritz0
+    Ritz1                # ritz1 built by itself
+
+# The `--compiler` spelling of `compiler`.
+pub fn compiler_text(c: Compiler) -> StrView
+    match c
+        Ritz0 => "ritz0"
+        Ritz1Bootstrap => "ritz1_bootstrap"
+        Ritz1 => "ritz1_selfhosted"
+
+# The compiler a `--compiler` value names, or None when it names none. The
+# `ritz1` spelling is the one-release alias #5068 is heading for, accepted
+# here so the native CLI takes every value rz0 does.
+pub fn compiler_from_text(text: StrView) -> Option<Compiler>
+    if text.eq("ritz0")
+        return Some(Compiler.Ritz0)
+    if text.eq("ritz1_bootstrap")
+        return Some(Compiler.Ritz1Bootstrap)
+    if text.eq("ritz1") or text.eq("ritz1_selfhosted")
+        return Some(Compiler.Ritz1)
+    None
+
+# One package build: `project_dir` is what build.py takes ("projects/rz"),
+# and cwd must be the workspace root.
+pub struct BuildRequest
+    project_dir: StrView
+    release: bool
+    compiler: Compiler
+
+# The project id (relative to projects/) a "projects/<id>" path names.
+fn project_id(project_dir: StrView) -> StrView
+    if project_dir.starts_with("projects/")
+        return project_dir.skip(9)
+    project_dir
+
+# `entry` is one "KEY=VALUE" environment entry.
+fn is_key(entry: StrView, key: StrView) -> bool
+    if entry.len <= key.len
+        return false
+    if not entry.take(key.len).eq(key)
+        return false
+    entry.get(key.len) == ('=' as u8)
+
+# The environment for the build.py child: ours, with RITZ_PATH and
+# PYTHONUNBUFFERED replaced (rz0.child_env). The owned strings stay in
+# `owned` until spawn_env_inherit has copied them.
+fn child_environment(project: StrView, entries: @&Vec<StrView>,
+                     owned: @&Vec<String>) -> Result<(), DepsError>
+    let names: [1]StrView = [project]
+    let env: ChildEnv = child_env("projects", @names)?
+    let all: Span<StrView> = env_iter()
+    for i in 0..all.len
+        let entry: StrView = all[i]
+        if not is_key(entry, "RITZ_PATH") and not is_key(entry, "PYTHONUNBUFFERED")
+            entries.push(entry)
+    var path: String = string_new()
+    path.push_str("RITZ_PATH=")
+    path.push_str(env.ritz_path_value().as_view())
+    let path_view: StrView = path.as_view()
+    entries.push(path_view)
+    owned.push(path)
+    entries.push("PYTHONUNBUFFERED=1")
+    Ok(())
+
+# The build.py a delegated single-package build runs. It lives in the real
+# repository, not in the workspace a parity run copies (rz0 resolves it from
+# its own script directory the same way), so it is found from the running
+# executable: <repo>/projects/rz/build/debug/rz.
+fn build_py_path() -> String
+    let exe: String = match read_link("/proc/self/exe")
+        Ok(p) => p
+        Err(_) => return string_new()
+    var dir: StrView = exe.as_view()
+    for i in 0..5
+        dir = path_dirname(dir)
+    let root: String = string_from(dir)
+    let buildpy: String = path_join(root.as_view(), "projects/ritz/build.py")
+    if is_file(buildpy.as_view())
+        return buildpy
+    string_new()
+
+# Build one package, printing its output to this process's stdout/stderr.
+# Returns the build's exit status: 0 on success, build.py's code on failure,
+# 127 when python3/build.py could not be started.
+pub fn build_one(req: BuildRequest) -> i32
+    let buildpy: String = build_py_path()
+    if buildpy.len() == 0
+        eprint("rz: build.py not found\n")
+        return 127
+    let id: StrView = project_id(req.project_dir)
+    var entries: Vec<StrView> = vec_new<StrView>()
+    var owned: Vec<String> = vec_new<String>()
+    match child_environment(id, @&entries, @&owned)
+        Ok(_) => pass
+        Err(e) =>
+            eprint("rz: {e.message().as_view()}\n")
+            return 1
+
+    var argv: Vec<StrView> = vec_new<StrView>()
+    argv.push(buildpy.as_view())
+    argv.push("build")
+    argv.push(req.project_dir)
+    if req.release
+        argv.push("--release")
+    argv.push("--compiler")
+    argv.push(compiler_text(req.compiler))
+
+    let proc: Result<Process, Errno> = spawn_env_inherit("python3",
+        span_from_vec<StrView>(@argv), span_from_vec<StrView>(@entries))
+    match proc
+        Ok(p) =>
+            var child: Process = p
+            match child.wait()
+                Ok(result) => result.exit_code
+                Err(_) =>
+                    eprint("rz: could not wait for build.py\n")
+                    1
+        Err(_) =>
+            eprint("rz: could not start python3 build.py\n")
+            127

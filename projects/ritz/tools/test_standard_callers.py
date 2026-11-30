@@ -79,7 +79,10 @@ PINS = {
     # #5231, so its first caller counts here; named per the policy above —
     # the one reason to raise a pin.
     "ritzunit": 1,
-    "rz": 0,
+    # rz: ritzlib.process.spawn_env_inherit x1 in src/build_one.ritz. The
+    # function is exempt for the argv/envp blocks it owns and was newly added
+    # by #5106, so its first caller counts here; named per the policy above.
+    "rz": 1,
     # rzsh: src/rawio.ritz's sys_getpid x1: src/ also builds the
     # freestanding Harland bin, where ritzlib.process doesn't build (its
     # fork/exec/wait/signalfd syscalls are Linux-only), so the pid stays raw
@@ -133,8 +136,10 @@ RITZLIB_TEST_PINS = {
     "test_string_into_view.ritz": 6,
     # ritzlib.mapping's mmap_shared / munmap: the mmap owner's own API.
     "test_mapping.ritz": 7,
-    # spawn_env / spawn_env_merged (exempt: they own the argv/envp blocks).
-    "test_process_env.ritz": 3,
+    # spawn_env / spawn_env_merged (exempt: they own the argv/envp blocks),
+    # plus spawn_env_inherit (newly exempt, #5106) tested three times: the
+    # environment, inherited stderr and exit, and a missing command.
+    "test_process_env.ritz": 6,
     # spawn_env_merged plus spawn_env_stdin (also exempt: it owns the envp
     # block) one call each (#5231).
     "test_process_pipes.ritz": 2,

@@ -8,7 +8,9 @@ reads `tools/rz-routes` and, per command, runs either this binary (`native`)
 or the Python `rz0` at the workspace root. Today `list`, `clean`, `--help`
 and `--version` are native; `build`, `test` and `run` still run `rz0` and
 will flip to native as the parity harness (`test/`, R2 #5100) passes for
-them. An unlisted command defaults to `rz0`.
+them. `build --all` is already implemented natively (R8 #5106) and parity
+tested, waiting on the routing flip; its per-package build is the R7 seam
+(`src/build_one.ritz`). An unlisted command defaults to `rz0`.
 
 This project was named `projects/rzrz` until the Ritz one took the `rz`
 name. The `rzrz` binary in this package is a one-release alias for the old
@@ -31,8 +33,10 @@ shares: list, help, version, and the "not available" line), `src/main.ritz`
 (the Harland entry point, which runs only the native commands), `src/args.ritz`
 (`parse_args`), `src/workspace.ritz` (workspace discovery for `clean`),
 `lib/manifest.ritz` (the typed `ritz.toml` model), `src/deps.ritz` and
-`src/env.ritz` (dependency resolution), the tests under `test/`, `test.sh`,
-and `ritzlib` as its only dependency.
+`src/env.ritz` (dependency resolution), the `build --all` scheduler
+(`src/schedule.ritz`, `src/graph.ritz`, `src/jobs.ritz`, `src/build_all.ritz`)
+and its per-package seam (`src/build_one.ritz`), the tests under `test/`,
+`test.sh`, and `ritzlib` as its only dependency.
 
 ## The manifest model
 
@@ -161,16 +165,26 @@ the workspace root; clean runs natively.
 
 ## Remaining limitation: some commands re-enter Python
 
-This binary does **not** compile anything yet. `build`, `test` and `run`
-each run `python3 ./rz0` with the child on its own stdin/stdout/stderr, and
-exit with the child's status. `clean` no longer does: it reads only
-`rz.toml`'s `[workspace].members`/`[workspace].exclude` and removes
+This binary does **not** compile a package yet. `build <p>`, `test` and
+`run` each run `python3 ./rz0` with the child on its own
+stdin/stdout/stderr, and exit with the child's status. `clean` no longer
+does: it reads only `rz.toml`'s
+`[workspace].members`/`[workspace].exclude` and removes
 `projects/<id>/build` itself (AGAST #5102, `src/workspace.ritz`).
+
+`build --all` is native (AGAST #5106): it discovers the workspace, builds
+the dependency graph, and schedules the packages on `-j N` workers (default
+`rz.toml` `[build]`'s `parallel`/`max_jobs`, else the CPU count), starting a
+package only after its workspace dependencies finish. Each package's output
+is captured and released in project order, so `-j1` and `-jN` print the same
+lines. One package's build is the R7 seam, `src/build_one.ritz`
+(`build_one(BuildRequest) -> i32`); until R7 lands it runs build.py per
+package, and the route stays `rz0` until R11.
 
 | native rz                          | runs                                                 |
 |------------------------------------|------------------------------------------------------|
 | `build <p> [--release]`            | `./rz0 build <p> --compiler ritz1_bootstrap [--release]`       |
-| `build --all`                      | the above, once per `projects/*/ritz.toml`           |
+| `build --all [-j N]`               | the native scheduler; each package through `build_one` (build.py until R7) |
 | `test <p>` / `test --all`          | `./rz0 test <p>\|--all --compiler ritz1_bootstrap`             |
 | `run <p> [--release] [-- ARGS]`    | `./rz0 run <p> --compiler ritz1_bootstrap [--release] [-- ARGS]` |
 | `clean <p>` / `clean --all`        | nothing: native (removes `projects/<id>/build`)      |

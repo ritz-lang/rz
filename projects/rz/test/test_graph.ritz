@@ -1,0 +1,158 @@
+# test_graph.ritz - the workspace dependency graph over synthetic projects.
+
+import ritzlib.fs { mkdir, path_join, remove_dir_all, write_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_from }
+import ritzlib.testlib { sandbox_path }
+import src.graph { WorkspaceGraph, build_graph }
+import src.schedule { Edge }
+
+fn fail(name: StrView) -> i32
+    print("FAIL: {name}\n")
+    1
+
+fn make(path: StrView) -> bool
+    match mkdir(path, 511)
+        Ok(_) => true
+        Err(_) => false
+
+fn put(path: StrView, text: StrView) -> bool
+    match write_file(path, text)
+        Ok(_) => true
+        Err(_) => false
+
+fn drop_tree(path: StrView)
+    match remove_dir_all(path)
+        Ok(_) => pass
+        Err(_) => pass
+
+# A scratch workspace with `names` packages under it, each holding `body`.
+fn tree(prefix: StrView, names: Span<StrView>, bodies: Span<StrView>) -> Option<String>
+    let root: String = sandbox_path(prefix, "ws")
+    if not make(root.as_view())
+        return None
+    for i in 0..names.len
+        let dir: String = path_join(root.as_view(), names[i])
+        if not make(dir.as_view())
+            return None
+        let toml: String = path_join(dir.as_view(), "ritz.toml")
+        if not put(toml.as_view(), bodies[i])
+            return None
+    Some(root)
+
+# The project ids as owned Strings, in the order given.
+fn ids(names: Span<StrView>) -> Vec<String>
+    var out: Vec<String> = vec_new<String>()
+    for i in 0..names.len
+        out.push(string_from(names[i]))
+    out
+
+fn has_edge(g: @WorkspaceGraph, from: i64, to: i64) -> bool
+    for k in 0..g.edge_count()
+        let e: Edge = g.edge(k)
+        if e.from == from and e.to == to
+            return true
+    false
+
+# =============================================================================
+# Edges map dependency paths onto project indices
+# =============================================================================
+
+[[test]]
+fn test_graph_maps_a_declared_dependency_to_an_edge() -> i32
+    let names: [2]StrView = ["app", "dep"]
+    let bodies: [2]StrView = [
+        "[package]\nname = \"app\"\n[dependencies]\ndep = { path = \"../dep\" }\n",
+        "[package]\nname = \"dep\"\n",
+    ]
+    let root: String = match tree("graph_edge", @names, @bodies)
+        Some(r) => r
+        None => return fail("fixture tree")
+    var list: Vec<String> = ids(@names)
+    defer drop_tree(root.as_view())
+    let g: WorkspaceGraph = match build_graph(root.as_view(), @list)
+        Ok(g) => g
+        Err(_) => return fail("build_graph")
+    if g.edge_count() != 1
+        return fail("one edge")
+    if not has_edge(@g, 0, 1)
+        return fail("app -> dep")
+    0
+
+[[test]]
+fn test_graph_ignores_a_dependency_outside_the_workspace() -> i32
+    let names: [2]StrView = ["app", "other"]
+    let bodies: [2]StrView = [
+        "[package]\nname = \"app\"\n[dependencies]\noutside = { path = \"../elsewhere\" }\n",
+        "[package]\nname = \"other\"\n",
+    ]
+    let root: String = match tree("graph_outside", @names, @bodies)
+        Some(r) => r
+        None => return fail("fixture tree")
+    # The path exists but is not a project? Create it so the resolver keeps
+    # it, then prove it produced no edge.
+    let elsewhere: String = path_join(root.as_view(), "elsewhere")
+    if not make(elsewhere.as_view())
+        return fail("elsewhere")
+    var list: Vec<String> = ids(@names)
+    defer drop_tree(root.as_view())
+    let g: WorkspaceGraph = match build_graph(root.as_view(), @list)
+        Ok(g) => g
+        Err(_) => return fail("build_graph")
+    if g.edge_count() != 0
+        return fail("outside path is not an edge")
+    0
+
+[[test]]
+fn test_graph_reads_a_diamond() -> i32
+    let names: [3]StrView = ["a", "b", "c"]
+    let bodies: [3]StrView = [
+        "[package]\nname=\"a\"\n[dependencies]\nb={path=\"../b\"}\nc={path=\"../c\"}\n",
+        "[package]\nname=\"b\"\n[dependencies]\nc={path=\"../c\"}\n",
+        "[package]\nname=\"c\"\n",
+    ]
+    let root: String = match tree("graph_diamond", @names, @bodies)
+        Some(r) => r
+        None => return fail("fixture tree")
+    var list: Vec<String> = ids(@names)
+    defer drop_tree(root.as_view())
+    let g: WorkspaceGraph = match build_graph(root.as_view(), @list)
+        Ok(g) => g
+        Err(_) => return fail("build_graph")
+    if g.edge_count() != 3
+        return fail("three edges")
+    if not has_edge(@g, 0, 1) or not has_edge(@g, 0, 2) or not has_edge(@g, 1, 2)
+        return fail("diamond edges")
+    0
+
+[[test]]
+fn test_graph_without_dependencies_has_no_edges() -> i32
+    let names: [1]StrView = ["solo"]
+    let bodies: [1]StrView = ["[package]\nname = \"solo\"\n"]
+    let root: String = match tree("graph_solo", @names, @bodies)
+        Some(r) => r
+        None => return fail("fixture tree")
+    var list: Vec<String> = ids(@names)
+    defer drop_tree(root.as_view())
+    let g: WorkspaceGraph = match build_graph(root.as_view(), @list)
+        Ok(g) => g
+        Err(_) => return fail("build_graph")
+    if g.edge_count() != 0
+        return fail("no edges")
+    0
+
+[[test]]
+fn test_graph_reports_a_bad_manifest() -> i32
+    let names: [1]StrView = ["bad"]
+    let bodies: [1]StrView = ["[package\nname = \"bad\"\n"]
+    let root: String = match tree("graph_bad", @names, @bodies)
+        Some(r) => r
+        None => return fail("fixture tree")
+    var list: Vec<String> = ids(@names)
+    defer drop_tree(root.as_view())
+    match build_graph(root.as_view(), @list)
+        Ok(_) => return fail("bad manifest accepted")
+        Err(_) => 0
