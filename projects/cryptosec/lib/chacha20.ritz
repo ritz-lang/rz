@@ -1,8 +1,8 @@
-# ChaCha20 Stream Cipher Implementation
-# RFC 8439 compliant
+# ChaCha20 stream cipher, in both frame layouts
 #
-# ChaCha20 is a stream cipher designed by Daniel J. Bernstein.
-# It operates on 512-bit blocks and uses a 256-bit key and 96-bit nonce.
+# RFC 8439's frame has a 32-bit block counter and a 96-bit nonce. The original
+# DJB frame, which chacha20-poly1305@openssh.com uses, has a 64-bit counter and
+# a 64-bit nonce. Both run the same 20 rounds on a 256-bit key.
 
 import mem
 import crypto_error
@@ -41,27 +41,14 @@ fn quarter_round(state: *u32, a: i64, b: i64, c: i64, d: i64) -> void
     state[c] = state[c] +% state[d]
     state[b] = (state[b] ^ state[c]).rotl(7)
 
-# ChaCha20 block function - generates 64 bytes of keystream.
-# Its frame holds the key and keystream, and spill slots that no secure_zero
-# reaches, so it is [[noinline]]: callers run mem_burn_stack after it returns
-# (chacha20_block below, or once after a loop of blocks). AGAST #2770.
-[[noinline]]
-fn chacha20_block_core(key: *u8, counter: u32, nonce: *u8, out: *u8) -> void
-    # 32-byte key, 12-byte nonce, one 64-byte keystream block (RFC 8439)
+# Load the four constants and the eight key words into state[0..12]. The two
+# ChaCha20 frame layouts differ only in words 12..16 (counter and nonce).
+fn chacha20_key_setup(state: *u32, key: *u8) -> void
     let k: [u8] = span_from_ptr<u8>(key, 32)
-    let n: [u8] = span_from_ptr<u8>(nonce, 12)
-    let o: [u8] = span_from_ptr<u8>(out, 64)
-    var state: [16]u32
-    var working: [16]u32
-
-    # Initialize state
-    # Constants
     state[0] = SIGMA0
     state[1] = SIGMA1
     state[2] = SIGMA2
     state[3] = SIGMA3
-
-    # Key (8 words)
     state[4] = endian_read_u32_le(k, 0)
     state[5] = endian_read_u32_le(k, 4)
     state[6] = endian_read_u32_le(k, 8)
@@ -71,58 +58,101 @@ fn chacha20_block_core(key: *u8, counter: u32, nonce: *u8, out: *u8) -> void
     state[10] = endian_read_u32_le(k, 24)
     state[11] = endian_read_u32_le(k, 28)
 
-    # Counter (1 word)
-    state[12] = counter
-
-    # Nonce (3 words)
-    state[13] = endian_read_u32_le(n, 0)
-    state[14] = endian_read_u32_le(n, 4)
-    state[15] = endian_read_u32_le(n, 8)
-
-    # Copy to working state
+# Copy `state` to `working`, run the 10 double rounds, and add the input
+# state back. One body serves both frame layouts.
+fn chacha20_mix(state: *u32, working: *u32) -> void
     var i: i64 = 0
     while i < 16
         working[i] = state[i]
         i += 1
 
-    # 20 rounds (10 double rounds)
     i = 0
     while i < 10
         # Column rounds
-        quarter_round(@working[0], 0, 4, 8, 12)
-        quarter_round(@working[0], 1, 5, 9, 13)
-        quarter_round(@working[0], 2, 6, 10, 14)
-        quarter_round(@working[0], 3, 7, 11, 15)
+        quarter_round(working, 0, 4, 8, 12)
+        quarter_round(working, 1, 5, 9, 13)
+        quarter_round(working, 2, 6, 10, 14)
+        quarter_round(working, 3, 7, 11, 15)
 
         # Diagonal rounds
-        quarter_round(@working[0], 0, 5, 10, 15)
-        quarter_round(@working[0], 1, 6, 11, 12)
-        quarter_round(@working[0], 2, 7, 8, 13)
-        quarter_round(@working[0], 3, 4, 9, 14)
+        quarter_round(working, 0, 5, 10, 15)
+        quarter_round(working, 1, 6, 11, 12)
+        quarter_round(working, 2, 7, 8, 13)
+        quarter_round(working, 3, 4, 9, 14)
 
         i += 1
 
-    # Add working state to original state
     i = 0
     while i < 16
         working[i] = working[i] +% state[i]
         i += 1
 
-    # Serialize to output
-    i = 0
+# Write the 16 working words as 64 keystream bytes, little-endian.
+fn chacha20_store(working: *u32, out: *u8) -> void
+    let o: [u8] = span_from_ptr<u8>(out, 64)
+    var i: i64 = 0
     while i < 16
         endian_write_u32_le(o, i * 4, working[i])
         i += 1
 
-    # state[4..11] is the key and working is now the keystream: neither may
+# One 64-byte keystream block in the RFC 8439 frame (32-bit counter,
+# 96-bit nonce). Its frame holds the key and keystream, and spill slots that
+# no secure_zero reaches, so it is [[noinline]]: callers run mem_burn_stack
+# after it returns (chacha20_block below, or once after a loop of blocks).
+# AGAST #2770.
+[[noinline]]
+fn chacha20_block_core(key: *u8, counter: u32, nonce: *u8, out: *u8) -> void
+    let n: [u8] = span_from_ptr<u8>(nonce, 12)
+    var state: [16]u32
+    var working: [16]u32
+
+    chacha20_key_setup(@state[0], key)
+    state[12] = counter
+    state[13] = endian_read_u32_le(n, 0)
+    state[14] = endian_read_u32_le(n, 4)
+    state[15] = endian_read_u32_le(n, 8)
+
+    chacha20_mix(@state[0], @working[0])
+    chacha20_store(@working[0], out)
+
+    # state[4..12] is the key and working is the keystream: neither may
     # outlive the call (AGAST #2770). secure_zero's volatile stores are kept.
     let state_view1: [u32] = @state
     state_view1.secure_zero()
     let working_view2: [u32] = @working
     working_view2.secure_zero()
 
+# One 64-byte keystream block in the original DJB frame: a 64-bit counter in
+# words 12-13 and a 64-bit nonce in words 14-15. chacha20-poly1305@openssh.com
+# uses this layout; the [[noinline]]/mem_burn_stack reasoning above applies.
+[[noinline]]
+fn chacha20_block_core64(key: *u8, counter: u64, nonce: *u8, out: *u8) -> void
+    let n: [u8] = span_from_ptr<u8>(nonce, 8)
+    var state: [16]u32
+    var working: [16]u32
+
+    chacha20_key_setup(@state[0], key)
+    state[12] = counter as u32
+    state[13] = (counter >> 32) as u32
+    state[14] = endian_read_u32_le(n, 0)
+    state[15] = endian_read_u32_le(n, 4)
+
+    chacha20_mix(@state[0], @working[0])
+    chacha20_store(@working[0], out)
+
+    let state_view3: [u32] = @state
+    state_view3.secure_zero()
+    let working_view4: [u32] = @working
+    working_view4.secure_zero()
+
 pub fn chacha20_block(key: *u8, counter: u32, nonce: *u8, out: *u8) -> void
     chacha20_block_core(key, counter, nonce, out)
+    mem_burn_stack()
+
+# One keystream block in the original DJB frame (64-bit counter, 64-bit
+# nonce), as chacha20-poly1305@openssh.com uses. `nonce` is 8 bytes.
+pub fn chacha20_block64(key: *u8, counter: u64, nonce: *u8, out: *u8) -> void
+    chacha20_block_core64(key, counter, nonce, out)
     mem_burn_stack()
 
 # One keystream block for a caller that cannot spend 2 KiB of stack on
@@ -222,4 +252,50 @@ pub fn chacha20_xor(key: *u8, nonce: *u8, counter: u32, input: *u8, len: i64, ou
     if len <= 0
         return Ok(0)
     chacha20_keystream_xor(key, nonce, counter as u64, input, len, output)
+    Ok(len)
+
+# Can `len` bytes be produced from block `counter` without the 64-bit counter
+# passing 2^64 - 1? The last block used is counter + blocks - 1.
+fn chacha20_counter64_room(counter: u64, len: i64) -> bool
+    if len <= 0
+        return true
+    var blocks: u64 = (len / 64) as u64
+    if len % 64 != 0
+        blocks += 1
+    let max_counter: u64 = 0xFFFFFFFFFFFFFFFF
+    blocks - 1 <= max_counter - counter
+
+# XOR `len` bytes of the original DJB ChaCha20 keystream into `output`.
+# `nonce` is 8 bytes; `counter` is the 64-bit block counter.
+# Err(CounterExhausted) if the blocks needed would pass 2^64 - 1; then
+# nothing is written.
+pub fn chacha20_xor64(
+    key: *u8,
+    nonce: *u8,
+    counter: u64,
+    input: *u8,
+    len: i64,
+    output: *u8
+) -> Result<i64, CryptoError>
+    if not chacha20_counter64_room(counter, len)
+        return Err(CryptoError.CounterExhausted)
+    if len <= 0
+        return Ok(0)
+    var block: [64]u8
+    var ctr: u64 = counter
+    var i: i64 = 0
+    while i < len
+        chacha20_block_core64(key, ctr, nonce, @block[0])
+        # The room check bounds the blocks used; the trailing increment after
+        # the block at 2^64 - 1 wraps only past the last block.
+        ctr = ctr +% 1
+        var j: i64 = 0
+        while j < 64 and (i + j) < len
+            output[i + j] = input[i + j] ^ block[j]
+            j += 1
+        i = i + 64
+    let block_view5: [u8] = @block
+    block_view5.secure_zero()
+    # One burn for the loop: every block_core64 frame sat at the same depth.
+    mem_burn_stack()
     Ok(len)

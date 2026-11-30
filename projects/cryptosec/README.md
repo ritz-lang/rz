@@ -18,7 +18,9 @@ Cryptosec is also used by Goliath (content-addressable filesystem) for SHA-256 c
 - HMAC-SHA256, HMAC-SHA384
 - HKDF key derivation (RFC 5869)
 - AES-128-GCM and AES-256-GCM (AEAD)
+- AES-256-CTR stream cipher (SSH's `aes256-ctr`)
 - ChaCha20-Poly1305 (AEAD)
+- `chacha20-poly1305@openssh.com` (OpenSSH's SSH cipher, not RFC 8439)
 - X25519 key exchange (Diffie-Hellman); P-256 ECDHE when a TLS server's HelloRetryRequest selects it
 - Ed25519 digital signatures
 - P-256/ECDSA (for TLS compatibility)

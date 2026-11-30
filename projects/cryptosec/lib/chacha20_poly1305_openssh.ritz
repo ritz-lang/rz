@@ -1,0 +1,122 @@
+# chacha20-poly1305@openssh.com
+#
+# OpenSSH's own AEAD (PROTOCOL.chacha20poly1305), not RFC 8439. The 64-byte
+# key splits into K_2 (main, key[0..32]) and K_1 (header, key[32..64]). The
+# nonce is the 64-bit packet sequence number in the original DJB ChaCha20
+# frame, so the block counter is 64 bits: K_1 at counter 0 encrypts the
+# 4-byte packet length, K_2 at counter 0 yields the one-time Poly1305 key,
+# and K_2 from counter 1 encrypts the body. The tag covers the encrypted
+# length followed by the encrypted body.
+
+import chacha20
+import poly1305
+import mem
+import crypto_error
+import ritzlib.endian
+import ritzlib.span
+
+# Key length: K_2 (main) then K_1 (header), 32 bytes each.
+pub const OPENSSH_CHACHA20POLY1305_KEY_LEN: i64 = 64
+
+# The smallest input the cipher defines: the 4-byte packet length.
+const PACKET_LEN_FIELD: i64 = 4
+
+# A chacha20-poly1305@openssh.com cipher under one 64-byte key. The key is
+# wiped on drop.
+pub struct ChaCha20Poly1305Openssh
+    key: [64]u8
+
+impl Drop for ChaCha20Poly1305Openssh
+    fn drop(self: @&ChaCha20Poly1305Openssh)
+        let view: [u8] = @self.key
+        view.secure_zero()
+
+impl ChaCha20Poly1305Openssh
+    # A cipher under a 64-byte key (K_2 || K_1).
+    pub fn new(key: [64]u8) -> ChaCha20Poly1305Openssh
+        ChaCha20Poly1305Openssh { key: key }
+
+    # Decrypt the 4-byte encrypted length, which arrives before the packet
+    # body, and return it as the big-endian wire value. Never fails.
+    pub fn open_length(self: @ChaCha20Poly1305Openssh, seqno: u64, enc_len: [4]u8) -> u32
+        var nonce: [8]u8
+        endian_write_u64_be(@nonce, 0, seqno)
+        var keystream: [64]u8
+        chacha20_block64(@self.key[32], 0, @nonce[0], @keystream[0])
+        var len_bytes: [4]u8
+        for i in 0..4
+            len_bytes[i] = enc_len[i] ^ keystream[i]
+        let keystream_view1: [u8] = @keystream
+        keystream_view1.secure_zero()
+        endian_read_u32_be(@len_bytes, 0)
+
+    # Seal `pt` into `ct` and return the 16-byte tag. `pt` is the plaintext
+    # packet: the 4-byte length followed by the body. `ct` must be exactly
+    # `pt.len` bytes. Err(InvalidLength) when the buffers disagree or
+    # `pt.len` is shorter than the length field; nothing is written then.
+    pub fn seal(
+        self: @ChaCha20Poly1305Openssh,
+        seqno: u64,
+        pt: [u8],
+        ct: [u8]
+    ) -> Result<[16]u8, CryptoError>
+        if ct.len != pt.len or pt.len < PACKET_LEN_FIELD
+            return Err(CryptoError.InvalidLength)
+        var nonce: [8]u8
+        endian_write_u64_be(@nonce, 0, seqno)
+
+        # Length with K_1 at counter 0, body with K_2 from counter 1.
+        chacha20_xor64(
+            @self.key[32], @nonce[0], 0, pt.ptr, PACKET_LEN_FIELD, ct.ptr
+        )?
+        chacha20_xor64(
+            @self.key[0], @nonce[0], 1, pt.ptr + PACKET_LEN_FIELD,
+            pt.len - PACKET_LEN_FIELD, ct.ptr + PACKET_LEN_FIELD
+        )?
+
+        # Poly1305 key: the first 32 bytes of K_2's block 0.
+        var poly_block: [64]u8
+        chacha20_block64(@self.key[0], 0, @nonce[0], @poly_block[0])
+        var tag: [16]u8
+        poly1305_mac(@poly_block[0], ct.ptr, ct.len, @tag[0])
+        let poly_view2: [u8] = @poly_block
+        poly_view2.secure_zero()
+        Ok(tag)
+
+    # Verify `tag` over `ct`, then decrypt `ct` into `pt`. `ct` is the
+    # encrypted length followed by the encrypted body; `pt` must be exactly
+    # `ct.len` bytes. Err(InvalidLength) when the buffers disagree or `ct.len`
+    # is shorter than the length field; Err(AuthenticationFailed) when the tag
+    # does not verify, and `pt` is then left untouched.
+    pub fn open(
+        self: @ChaCha20Poly1305Openssh,
+        seqno: u64,
+        ct: [u8],
+        tag: [16]u8,
+        pt: [u8]
+    ) -> Result<(), CryptoError>
+        if pt.len != ct.len or ct.len < PACKET_LEN_FIELD
+            return Err(CryptoError.InvalidLength)
+        var nonce: [8]u8
+        endian_write_u64_be(@nonce, 0, seqno)
+
+        var poly_block: [64]u8
+        chacha20_block64(@self.key[0], 0, @nonce[0], @poly_block[0])
+        var computed_tag: [16]u8
+        poly1305_mac(@poly_block[0], ct.ptr, ct.len, @computed_tag[0])
+        let tag_ok: i32 = mem_eq(@computed_tag[0], @tag[0], 16)
+        let poly_view3: [u8] = @poly_block
+        poly_view3.secure_zero()
+        let computed_view4: [u8] = @computed_tag
+        computed_view4.secure_zero()
+        if tag_ok == 0
+            return Err(CryptoError.AuthenticationFailed)
+
+        chacha20_xor64(
+            @self.key[32], @nonce[0], 0, ct.ptr, PACKET_LEN_FIELD, pt.ptr
+        )?
+        chacha20_xor64(
+            @self.key[0], @nonce[0], 1, ct.ptr + PACKET_LEN_FIELD,
+            ct.len - PACKET_LEN_FIELD, pt.ptr + PACKET_LEN_FIELD
+        )?
+        Ok(())

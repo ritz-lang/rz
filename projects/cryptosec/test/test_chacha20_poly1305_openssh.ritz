@@ -1,0 +1,258 @@
+# chacha20-poly1305@openssh.com tests
+#
+# Expected bytes: test/vectors/openssh_chacha20poly1305.txt, the OpenSSH
+# construction over an independently implemented ChaCha20 and Poly1305,
+# cross-checked against OpenSSL (test/vectors/README.md).
+#
+# OpenSSH's cipher is not RFC 8439. The 64-byte key is K_2 (main) || K_1
+# (header); the nonce is the 64-bit packet sequence number in the original
+# DJB ChaCha20 layout; K_1 at counter 0 encrypts the 4-byte length; K_2 at
+# counter 0 yields the Poly1305 key and at counter 1 encrypts the body; the
+# tag covers encrypted length || encrypted body.
+
+import cryptosec.chacha20_poly1305_openssh
+import cryptosec.crypto_error
+import ritzlib.strview { StrView }
+
+fn hex_val(c: u8) -> u8
+    if c >= 48 and c <= 57
+        return c - 48
+    if c >= 97 and c <= 102
+        return c - 97 + 10
+    return c - 65 + 10
+
+fn parse_hex(dst: [u8], hex: StrView) -> bool
+    if dst.len * 2 != hex.len
+        return false
+    for i in 0..dst.len
+        let hi: u8 = hex_val(hex.get(i * 2))
+        let lo: u8 = hex_val(hex.get(i * 2 + 1))
+        dst[i] = (hi << 4) | lo
+    true
+
+fn slice_eq_hex(bytes: [u8], expected: StrView) -> bool
+    if bytes.len * 2 != expected.len
+        return false
+    for i in 0..bytes.len
+        let hi: u8 = hex_val(expected.get(i * 2))
+        let lo: u8 = hex_val(expected.get(i * 2 + 1))
+        if bytes[i] != ((hi << 4) | lo)
+            return false
+    true
+
+# ============================================================================
+# Vector case: seqno 0, 32-byte packet
+# ============================================================================
+
+const KEY0: StrView = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f"
+const PT0: StrView = "0000001c000102030405060708090a0b0c0d0e0f101112131415161718191a1b"
+const CT0: StrView = "94450e4518b94032a9e3a0d61b68566aa34e4028e8a0e1e6f5b84d4bf4e1e609"
+const TAG0: StrView = "6944666c68ae1b12d756e8208a905b43"
+
+[[test]]
+fn test_chacha20_poly1305_openssh_seal_matches_seqno_zero_vector() -> i32
+    var key: [64]u8
+    var pt: [32]u8
+    assert parse_hex(@key, KEY0), "key hex"
+    assert parse_hex(@pt, PT0), "plaintext hex"
+    let key_view: [u8] = @key
+    assert key_view.len == OPENSSH_CHACHA20POLY1305_KEY_LEN, "64-byte key"
+    let cipher = ChaCha20Poly1305Openssh.new(key)
+    var ct: [32]u8
+    var tag: [16]u8
+    match cipher.seal(0, @pt, @ct)
+        Ok(t) => tag = t
+        Err(_) => return 1
+    assert slice_eq_hex(@ct, CT0), "ciphertext"
+    assert slice_eq_hex(@tag, TAG0), "tag"
+    0
+
+[[test]]
+fn test_chacha20_poly1305_openssh_open_recovers_the_packet() -> i32
+    var key: [64]u8
+    var ct: [32]u8
+    var tag: [16]u8
+    assert parse_hex(@key, KEY0), "key hex"
+    assert parse_hex(@ct, CT0), "ciphertext hex"
+    assert parse_hex(@tag, TAG0), "tag hex"
+    let cipher = ChaCha20Poly1305Openssh.new(key)
+    var pt: [32]u8
+    match cipher.open(0, @ct, tag, @pt)
+        Ok(_) => pass
+        Err(_) => return 1
+    assert slice_eq_hex(@pt, PT0), "plaintext round-trips"
+    0
+
+[[test]]
+fn test_chacha20_poly1305_openssh_open_length_reads_the_length() -> i32
+    var key: [64]u8
+    var ct: [32]u8
+    assert parse_hex(@key, KEY0), "key hex"
+    assert parse_hex(@ct, CT0), "ciphertext hex"
+    var enc_len: [4]u8
+    for i in 0..4
+        enc_len[i] = ct[i]
+    let cipher = ChaCha20Poly1305Openssh.new(key)
+    let len: u32 = cipher.open_length(0, enc_len)
+    assert len == 28, "the packet length field decrypts to 28"
+    0
+
+# ============================================================================
+# Vector case: a 104-byte packet, body across several ChaCha20 blocks
+# ============================================================================
+
+const KEY1: StrView = "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f"
+const CT1: StrView = "fe884eab30b028b300ea9d9b5ab95ba225d491933837bb6531530e6086097a8f379a893e2344674d06c3de3a8473747e03b8e63d00a0aa49cba4b226a5255ffaa322117b60135dc9cd94011c774db094c5356cc8f96141f75d8f1dd22ced05d657d383bd49dab80f"
+const TAG1: StrView = "53b8a4d711b1f4194c65007997aced66"
+
+[[test]]
+fn test_chacha20_poly1305_openssh_seal_matches_multi_block_vector() -> i32
+    var key: [64]u8
+    var pt: [104]u8
+    assert parse_hex(@key, KEY1), "key hex"
+    # The packet is 20000064 followed by 100 body bytes 00..63.
+    pt[0] = 0
+    pt[1] = 0
+    pt[2] = 0
+    pt[3] = 0x64
+    for i in 0..100
+        pt[4 + i] = i as u8
+    let cipher = ChaCha20Poly1305Openssh.new(key)
+    var ct: [104]u8
+    var tag: [16]u8
+    match cipher.seal(1, @pt, @ct)
+        Ok(t) => tag = t
+        Err(_) => return 1
+    assert slice_eq_hex(@ct, CT1), "ciphertext"
+    assert slice_eq_hex(@tag, TAG1), "tag"
+    0
+
+# ============================================================================
+# The sequence number must be the big-endian 64-bit nonce
+# ============================================================================
+
+const KEY2: StrView = "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf"
+const PT2: StrView = "00000010000102030405060708090a0b0c0d0e0f"
+const CT2: StrView = "a77dcfb2e1b816fb13e071ff579069b735e1b12f"
+const TAG2: StrView = "afe4cce01b1edac8f36382cc6a096bb6"
+
+[[test]]
+fn test_chacha20_poly1305_openssh_encodes_seqno_big_endian() -> i32
+    var key: [64]u8
+    var pt: [20]u8
+    assert parse_hex(@key, KEY2), "key hex"
+    assert parse_hex(@pt, PT2), "plaintext hex"
+    let seqno: u64 = 0x0102030405060708
+    let cipher = ChaCha20Poly1305Openssh.new(key)
+    var ct: [20]u8
+    var tag: [16]u8
+    match cipher.seal(seqno, @pt, @ct)
+        Ok(t) => tag = t
+        Err(_) => return 1
+    assert slice_eq_hex(@ct, CT2), "ciphertext"
+    assert slice_eq_hex(@tag, TAG2), "tag"
+    0
+
+const KEY3: StrView = "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff"
+const PT3: StrView = "00000003a1b2c3"
+const CT3: StrView = "811144896d32f2"
+const TAG3: StrView = "38fe97e5bcdcf1569b2e2b3d03c57f67"
+
+[[test]]
+fn test_chacha20_poly1305_openssh_uses_all_seqno_bytes() -> i32
+    var key: [64]u8
+    var pt: [7]u8
+    assert parse_hex(@key, KEY3), "key hex"
+    assert parse_hex(@pt, PT3), "plaintext hex"
+    let seqno: u64 = 0xFFFFFFFFFFFFFFFE
+    let cipher = ChaCha20Poly1305Openssh.new(key)
+    var ct: [7]u8
+    var tag: [16]u8
+    match cipher.seal(seqno, @pt, @ct)
+        Ok(t) => tag = t
+        Err(_) => return 1
+    assert slice_eq_hex(@ct, CT3), "ciphertext"
+    assert slice_eq_hex(@tag, TAG3), "tag"
+
+    var enc_len: [4]u8
+    for i in 0..4
+        enc_len[i] = ct[i]
+    assert cipher.open_length(seqno, enc_len) == 3, "length field decrypts to 3"
+    0
+
+# ============================================================================
+# Authentication and length failures
+# ============================================================================
+
+[[test]]
+fn test_chacha20_poly1305_openssh_refuses_a_changed_tag() -> i32
+    var key: [64]u8
+    var ct: [32]u8
+    var tag: [16]u8
+    assert parse_hex(@key, KEY0), "key hex"
+    assert parse_hex(@ct, CT0), "ciphertext hex"
+    assert parse_hex(@tag, TAG0), "tag hex"
+    tag[0] = tag[0] ^ 1
+    let cipher = ChaCha20Poly1305Openssh.new(key)
+    var pt: [32]u8
+    for i in 0..32
+        pt[i] = 0xaa
+    let code: i32 = match cipher.open(0, @ct, tag, @pt)
+        Ok(_) => 1
+        Err(e) => if e == CryptoError.AuthenticationFailed then 0 else 2
+    if code != 0
+        return code
+    for i in 0..32
+        if pt[i] != 0xaa
+            return 3  # a failed tag must leave the plaintext untouched
+    0
+
+[[test]]
+fn test_chacha20_poly1305_openssh_refuses_a_changed_length() -> i32
+    var key: [64]u8
+    var ct: [32]u8
+    var tag: [16]u8
+    assert parse_hex(@key, KEY0), "key hex"
+    assert parse_hex(@ct, CT0), "ciphertext hex"
+    assert parse_hex(@tag, TAG0), "tag hex"
+    # The length is inside the tag. Flip a bit in the encrypted length: the
+    # body still decrypts, so only authentication can catch this.
+    ct[3] = ct[3] ^ 1
+    let cipher = ChaCha20Poly1305Openssh.new(key)
+    var pt: [32]u8
+    let code: i32 = match cipher.open(0, @ct, tag, @pt)
+        Ok(_) => 1
+        Err(e) => if e == CryptoError.AuthenticationFailed then 0 else 2
+    return code
+
+[[test]]
+fn test_chacha20_poly1305_openssh_refuses_a_short_packet() -> i32
+    var key: [64]u8
+    var short: [3]u8 = [0, 0, 0]
+    assert parse_hex(@key, KEY0), "key hex"
+    let cipher = ChaCha20Poly1305Openssh.new(key)
+    var ct: [3]u8
+    let seal_code: i32 = match cipher.seal(0, @short, @ct)
+        Ok(_) => 1
+        Err(e) => if e == CryptoError.InvalidLength then 0 else 2
+    if seal_code != 0
+        return seal_code
+    var tag: [16]u8 = [0; 16]
+    var pt: [3]u8
+    let open_code: i32 = match cipher.open(0, @short, tag, @pt)
+        Ok(_) => 1
+        Err(e) => if e == CryptoError.InvalidLength then 0 else 2
+    return open_code
+
+[[test]]
+fn test_chacha20_poly1305_openssh_refuses_mismatched_buffers() -> i32
+    var key: [64]u8
+    var pt: [32]u8
+    assert parse_hex(@key, KEY0), "key hex"
+    assert parse_hex(@pt, PT0), "plaintext hex"
+    let cipher = ChaCha20Poly1305Openssh.new(key)
+    var ct: [31]u8
+    let code: i32 = match cipher.seal(0, @pt, @ct)
+        Ok(_) => 1
+        Err(e) => if e == CryptoError.InvalidLength then 0 else 2
+    return code
