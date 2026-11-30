@@ -1,297 +1,275 @@
-# lib/ca_store.ritz - Root CA Certificate Store
+# ca_store: the trusted root CA certificates a TLS client verifies against.
 #
-# Provides loading and management of trusted root CA certificates
-# from PEM bundle files (like /etc/ssl/certs/ca-certificates.crt).
-#
-# The CA store uses arena allocation for efficient batch loading
-# of potentially hundreds of root certificates.
-#
-# Usage:
-#   var store: CaStore
-#   ca_store_init(@store)
-#   let loaded: i32 = ca_store_load_pem_file(@store, "/etc/ssl/certs/ca-certificates.crt")
-#   # ... use store for certificate verification ...
-#   ca_store_destroy(@store)
+# Certificates live in one mmap'd arena the store owns; the store frees it when
+# it goes out of scope. A bundle is loaded from PEM text or a file, and the
+# system trust store is found at the usual Linux paths (or $SSL_CERT_FILE).
 #
 # References:
 #   - RFC 5280 (X.509 PKI)
 
-import ritzlib.sys
-import ritzlib.io
+import ritzlib.errno { Errno }
+import ritzlib.fs { read_file, file_size }
+import ritzlib.mapping { mmap_anon, munmap }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_empty, span_from_ptr }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.os.env { env_get }
 
-import cryptosec.mem
 import cryptosec.pem
 import cryptosec.x509
-import ritzlib.strview { StrView }
-import ritzlib.gvec
-import ritzlib.span
-import ritzlib.mapping
-import ritzlib.fd { Fd, fd_open, O_RDONLY, SEEK_SET, SEEK_END }
 
-# ============================================================================
-# Constants
-# ============================================================================
+# Most certificates one store holds. A system bundle is ~150 today.
+pub const CA_STORE_MAX_CERTS: i32 = 256
 
-# Maximum certificates in store (can be increased if needed)
-const CA_STORE_MAX_CERTS: i32 = 256
-
-# Default arena size (4MB should hold ~256 certificates)
+# Room for the parsed certificates and their DER. 4 MiB holds the maximum.
 const CA_STORE_ARENA_SIZE: i64 = 4194304
 
-# Maximum PEM file size to load (10MB)
+# A bundle file larger than this is refused rather than read.
 const CA_STORE_MAX_FILE_SIZE: i64 = 10485760
 
-# Buffer size for DER decoding
+# Stack buffer one PEM certificate is decoded into.
 const CA_STORE_DER_BUFFER_SIZE: i64 = 8192
 
-# ============================================================================
-# CA Store Structure
-# ============================================================================
+# The first line of a PEM certificate; a bundle is scanned for it.
+const PEM_CERTIFICATE_BEGIN: StrView = "-----BEGIN CERTIFICATE-----"
 
-# Root CA certificate store
+# Where Linux distributions keep the system trust store, most specific first.
+const SYSTEM_BUNDLE_PATHS: [3]StrView = [
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/cert.pem",
+]
+
+# Why a CA store operation failed. A bad certificate inside a bundle is not an
+# error: the bundle loader counts it as skipped and carries on.
+pub enum CaStoreError
+    BadCertificate          # the DER did not parse as an X.509 certificate
+    Full                    # the store already holds CA_STORE_MAX_CERTS
+    OutOfMemory             # the store's arena could not hold the certificate
+    TooLarge(i64)           # the bundle file is that many bytes
+    Read(Errno)             # the bundle file could not be read
+    NoCertificates          # the text held no certificate at all
+    NoUsableBundle(String)  # none of the paths tried gave a usable bundle
+
+impl CaStoreError
+    # The failure as one sentence, for a caller's diagnostic. Owns its text.
+    pub fn describe(self: @CaStoreError) -> String
+        var out: String = string_new()
+        match *self
+            BadCertificate => format_into(@&out, "not a PEM certificate")
+            Full => format_into(@&out, "CA store is full")
+            OutOfMemory => format_into(@&out, "CA store arena is exhausted")
+            TooLarge(n) => format_into(@&out, "bundle is {n} bytes, over the limit")
+            Read(e) => format_into(@&out, "cannot read the bundle: {e.message()}")
+            NoCertificates => format_into(@&out, "bundle holds no certificate")
+            NoUsableBundle(paths) => format_into(@&out, "no usable CA bundle: {paths.as_view()}")
+        out
+
+# How one bundle load went: added certificates and certificate entries that
+# could not be parsed. A non-zero `skipped` is not success being hidden: every
+# good entry is in the store and the caller can see what was lost.
+pub struct CaBundleReport
+    loaded: u32
+    skipped: u32
+
+# Trusted root certificates, in one arena the store owns.
 pub struct CaStore
-    # Certificate storage - array of pointers to parsed certificates
-    certs: [256]*X509Certificate
+    certs: [256]*X509Certificate   # parsed certificates, in the arena
     cert_count: i32
+    arena: Span<u8>                # mmap'd, empty when none
+    arena_offset: i64              # first free byte of the arena
 
-    # Arena for certificate data: the mapping from mmap_anon, empty when
-    # none (ritzlib.mapping)
-    arena: Span<u8>
-    arena_offset: i64
+impl Drop for CaStore
+    fn drop(self: @&CaStore)
+        if self.arena.len > 0
+            munmap(self.arena)
 
-# ============================================================================
-# Arena Helpers (inline for CA store)
-# ============================================================================
-
-# Allocate from store's arena
-fn ca_arena_alloc(store: *CaStore, size: i64) -> *u8
-    if size <= 0
-        return null
-
-    # Align to 8 bytes
-    let aligned_size: i64 = (size + 7) & (0 - 8)
-
-    if store.arena_offset + aligned_size > store.arena.len
-        return null
-
-    let ptr: *u8 = store.arena.ptr + store.arena_offset
-    store.arena_offset = store.arena_offset + aligned_size
-    return ptr
-
-# Allocate a certificate struct from arena
-fn ca_alloc_cert(store: *CaStore) -> *X509Certificate
-    let cert: *X509Certificate = ca_arena_alloc(store, sizeof(X509Certificate)) as *X509Certificate
-    if cert == null
-        return null
-    # Zero initialize
-    span_from_ptr<X509Certificate>(cert, 1).zero()
-    return cert
-
-# ============================================================================
-# Public API
-# ============================================================================
-
-# Initialize an empty CA store
-pub fn ca_store_init(store: *CaStore)
-    # Zero the certificate pointers
-    var i: i32 = 0
-    while i < CA_STORE_MAX_CERTS
-        store.certs[i] = null
-        i += 1
-    store.cert_count = 0
-
-    # Allocate arena
-    match mmap_anon(CA_STORE_ARENA_SIZE)
-        Ok(m) => store.arena = m
-        Err(_) => store.arena = span_empty<u8>()
-    store.arena_offset = 0
-
-# Destroy CA store and free memory
-pub fn ca_store_destroy(store: *CaStore)
-    if store.arena.len > 0
-        munmap(store.arena)
-    store.arena = span_empty<u8>()
-    store.arena_offset = 0
-    store.cert_count = 0
-
-# Check if store is valid (arena allocated)
-pub fn ca_store_valid(store: *CaStore) -> i32
-    if store.arena.len > 0
-        return 1
-    return 0
-
-# Get number of certificates in store
-pub fn ca_store_count(store: *CaStore) -> i32
-    return store.cert_count
-
-# Add a single certificate to the store (from DER bytes)
-# Returns: 1 on success, 0 on failure
-pub fn ca_store_add_cert_der(store: *CaStore, der_data: *u8, der_len: i64) -> i32
-    if store.cert_count >= CA_STORE_MAX_CERTS
-        return 0
-
-    # Every failure below gives back what this call took from the arena
-    # (GitHub #149 L-1, AGAST #2586): a bundle of unparseable certificates
-    # must not use the arena up.
-    let arena_mark: i64 = store.arena_offset
-
-    # Allocate certificate struct
-    let cert: *X509Certificate = ca_alloc_cert(store)
-    if cert == null
-        store.arena_offset = arena_mark
-        return 0
-
-    # We need to copy DER data to arena since x509_parse_certificate stores
-    # pointers into the DER buffer (for tbs_data, der_data fields)
-    let der_copy: *u8 = ca_arena_alloc(store, der_len)
-    if der_copy == null
-        store.arena_offset = arena_mark
-        return 0
-    mem_copy(der_copy, der_data, der_len as u64)
-
-    # Parse certificate
-    let result: i32 = x509_parse_certificate(der_copy, der_len as u64, cert)
-    if result != 0
-        store.arena_offset = arena_mark
-        return 0
-
-    # Add to store
-    store.certs[store.cert_count] = cert
-    store.cert_count = store.cert_count + 1
-    return 1
-
-# Add a certificate from PEM data
-# Returns: 1 on success, 0 on failure
-pub fn ca_store_add_cert_pem(store: *CaStore, pem_data: *u8, pem_len: i64) -> i32
-    # Allocate DER buffer from arena temporarily
-    var der_buf: [8192]u8
-    var der_len: i64 = 0
-
-    let result: i32 = pem_parse_certificate(pem_data, pem_len, @der_buf[0], 8192, @der_len)
-    if result != 1
-        return 0
-
-    return ca_store_add_cert_der(store, @der_buf[0], der_len)
-
-# Load certificates from PEM bundle data (multiple certificates)
-# Returns: number of certificates loaded (>= 0)
-pub fn ca_store_load_pem_bundle(store: *CaStore, pem_data: *u8, pem_len: i64) -> i32
-    var iter: PemIterator
-    pem_iterator_init(@iter, pem_data, pem_len)
-
-    var loaded: i32 = 0
-    var entry: PemEntry
-    var der_buf: [8192]u8
-
-    loop
-        let result: i32 = pem_iterator_next(@iter, @entry, @der_buf[0], 8192)
-        if result <= 0
-            break
-
-        # Check if this is a certificate
-        if pem_label_is_certificate(@entry.type_label[0], entry.type_len) != 1
-            continue
-
-        # Add certificate to store
-        if ca_store_add_cert_der(store, entry.der_data, entry.der_len) == 1
-            loaded += 1
-
-        # Check capacity
-        if store.cert_count >= CA_STORE_MAX_CERTS
-            break
-
-    return loaded
-
-# Load certificates from a PEM bundle file
-# Returns: number of certificates loaded, or -1 on file error
-pub fn ca_store_load_pem_file(store: *CaStore, path: StrView) -> i32
-    # Paths of 255 bytes or more are refused, as before the Fd port.
-    if path.len >= 255
-        return -1
-
-    var f: Fd = match fd_open(path, O_RDONLY, 0)
-        Ok(opened) => opened
-        Err(_) => return -1
-
-    # Get file size via lseek
-    var size: i64 = -1
-    match f.seek(0, SEEK_END)
-        Ok(end) => size = end
-        Err(_) => pass
-    if size < 0 || size > CA_STORE_MAX_FILE_SIZE
-        f.close()
-        return -1
-
-    # An empty bundle holds no certificates. mmap of length 0 is EINVAL, so
-    # it must not get that far (GitHub #149 L-2, AGAST #2586).
-    if size == 0
-        f.close()
-        return 0
-
-    # Seek back to start
-    f.seek(0, SEEK_SET)
-
-    # Buffer for the file content, freed when `buf` goes
-    let buf: Vec<u8> = vec_zeroed<u8>(size)
-    if buf.len() != size
-        f.close()
-        return -1
-    let file: [u8] = buf[0..size]
-
-    # Read file
-    var total_read: i64 = 0
-    while total_read < size
-        var n: i64 = 0
-        match f.read(file.from(total_read))
-            Ok(k) => n = k
+impl CaStore
+    # An empty store. Its arena is empty if the mapping failed, which makes
+    # `is_valid` false and every add fail with OutOfMemory.
+    pub fn new() -> CaStore
+        var store: CaStore = CaStore { cert_count: 0, arena: span_empty<u8>(), arena_offset: 0 }
+        match mmap_anon(CA_STORE_ARENA_SIZE)
+            Ok(m) => store.arena = m
             Err(_) => pass
-        if n <= 0
-            break
-        total_read = total_read + n
+        store
 
-    f.close()
+    # True when the arena was mapped. An invalid store can hold nothing.
+    pub fn is_valid(self: @CaStore) -> bool
+        self.arena.len > 0
 
-    if total_read != size
-        return -1
+    # Certificates held.
+    pub fn count(self: @CaStore) -> i64
+        self.cert_count as i64
 
-    # Parse PEM bundle
-    return ca_store_load_pem_bundle(store, file.ptr, size)
+    # The certificate at `index`, or None outside 0..count. Borrows the store,
+    # which owns the certificate.
+    pub fn get(self: @CaStore, index: i64) -> Option<@X509Certificate>
+        if index < 0 or index >= self.cert_count as i64
+            return None
+        Some(@(*self.certs[index]))
 
-# ============================================================================
-# Certificate Lookup
-# ============================================================================
+    # Add one certificate from its DER bytes. The bytes are copied into the
+    # arena, which also owns the parsed certificate.
+    pub fn add_der(self: @&CaStore, der: [u8]) -> Result<(), CaStoreError>
+        if der.is_empty()
+            return Err(CaStoreError.BadCertificate)
+        if self.cert_count >= CA_STORE_MAX_CERTS
+            return Err(CaStoreError.Full)
 
-# Find a certificate by subject (for issuer lookup)
-# Returns: pointer to certificate, or null if not found
-pub fn ca_store_find_by_subject(store: *CaStore, subject: *X509Name) -> *X509Certificate
-    var i: i32 = 0
-    while i < store.cert_count
-        let cert: *X509Certificate = store.certs[i]
-        if cert != null
-            if x509_name_equals(@cert.subject, subject) == 1
-                return cert
-        i += 1
-    return null
+        # Every failure below gives back what this call took from the arena.
+        let mark: i64 = self.arena_offset
 
-# Check if a certificate is in the store (by subject match)
-# Returns: 1 if found, 0 if not
-pub fn ca_store_contains(store: *CaStore, cert: *X509Certificate) -> i32
-    let found: *X509Certificate = ca_store_find_by_subject(store, @cert.subject)
-    if found != null
-        return 1
-    return 0
+        var cert_space: [u8] = span_empty<u8>()
+        match self.arena_alloc(sizeof(X509Certificate))
+            Some(s) => cert_space = s
+            None => return Err(CaStoreError.OutOfMemory)
 
-# Get certificate at index
-pub fn ca_store_get(store: *CaStore, index: i32) -> *X509Certificate
-    if index < 0 || index >= store.cert_count
-        return null
-    return store.certs[index]
+        var der_copy: [u8] = span_empty<u8>()
+        match self.arena_alloc(der.len)
+            Some(s) => der_copy = s
+            None =>
+                self.arena_offset = mark
+                return Err(CaStoreError.OutOfMemory)
 
-# ============================================================================
-# Integration with x509_verify
-# ============================================================================
+        # The parsed certificate points into this copy (tbs_data, name DER),
+        # so the copy must live as long as the store.
+        der_copy.copy_from(der)
 
-# Get the certificate array for x509_verify_chain
-# Returns: pointer to array of certificate pointers
-pub fn ca_store_as_array(store: *CaStore) -> **X509Certificate
-    return @store.certs[0]
+        cert_space.zero()
+        let cert: *X509Certificate = cert_space.ptr as *X509Certificate
+        if x509_parse_certificate(der_copy.ptr, der.len as u64, cert) != 0
+            self.arena_offset = mark
+            return Err(CaStoreError.BadCertificate)
+
+        self.certs[self.cert_count] = cert
+        self.cert_count = self.cert_count + 1
+        Ok(())
+
+    # Add the one certificate in `pem`.
+    pub fn add_pem(self: @&CaStore, pem: StrView) -> Result<(), CaStoreError>
+        var der: [8192]u8
+        var der_len: i64 = 0
+        if pem_parse_certificate(pem.ptr, pem.len, @der[0], CA_STORE_DER_BUFFER_SIZE, @der_len) != 1
+            return Err(CaStoreError.BadCertificate)
+        let bytes: [u8] = span_from_ptr<u8>(@der[0], der_len)
+        self.add_der(bytes)
+
+    # Add every certificate in a PEM bundle. Good entries go in; a certificate
+    # entry that does not parse is counted in `skipped` and the load continues.
+    #
+    # Empty text loads nothing and is Ok (an empty bundle is not corrupt). Text
+    # that yields no certificate at all is NoCertificates, so a caller cannot
+    # mistake a failed load for an empty trust store.
+    pub fn load_pem_bundle(self: @&CaStore, pem: StrView) -> Result<CaBundleReport, CaStoreError>
+        if pem.len == 0
+            return Ok(CaBundleReport { loaded: 0, skipped: 0 })
+
+        var report: CaBundleReport = CaBundleReport { loaded: 0, skipped: 0 }
+        var pos: i64 = 0
+        while pos < pem.len
+            let rest: StrView = pem.skip(pos)
+            let at: i64 = rest.find(PEM_CERTIFICATE_BEGIN)
+            if at >= rest.len
+                break
+            let begin: i64 = pos + at
+            let block: StrView = pem.skip(begin)
+
+            var entry: PemEntry
+            var der: [8192]u8
+            let consumed: i64 = pem_parse_entry(
+                block.ptr, block.len, @entry, @der[0], CA_STORE_DER_BUFFER_SIZE)
+            if consumed <= 0
+                report.skipped = report.skipped + 1
+                pos = begin + PEM_CERTIFICATE_BEGIN.len
+                continue
+
+            let bytes: [u8] = span_from_ptr<u8>(@der[0], entry.der_len)
+            match self.add_der(bytes)
+                Ok(_) => report.loaded = report.loaded + 1
+                Err(e) =>
+                    match e
+                        BadCertificate => report.skipped = report.skipped + 1
+                        other => return Err(other)
+            pos = begin + consumed
+
+        if report.loaded == 0
+            return Err(CaStoreError.NoCertificates)
+        Ok(report)
+
+    # Add every certificate in the PEM bundle file at `path`. The file is
+    # measured before it is read, so an oversized path is refused, not loaded.
+    pub fn load_pem_file(self: @&CaStore, path: StrView) -> Result<CaBundleReport, CaStoreError>
+        match file_size(path)
+            Ok(size) =>
+                if size > CA_STORE_MAX_FILE_SIZE
+                    return Err(CaStoreError.TooLarge(size))
+            Err(e) => return Err(CaStoreError.Read(e))
+        var text: String = string_new()
+        match read_file(path)
+            Ok(t) => text = t
+            Err(e) => return Err(CaStoreError.Read(e))
+        if text.len() > CA_STORE_MAX_FILE_SIZE
+            return Err(CaStoreError.TooLarge(text.len()))
+        self.load_pem_bundle(text.as_view())
+
+    # A store holding the certificates of the first path in `paths` that has a
+    # usable bundle. The Err names every path tried and why each was unusable.
+    pub fn load_from(paths: [StrView]) -> Result<CaStore, CaStoreError>
+        var tried: String = string_new()
+        var first: bool = true
+        for path in paths
+            var reason: String = string_new()
+            var store: CaStore = CaStore.new()
+            match store.load_pem_file(path)
+                Ok(report) =>
+                    if report.loaded > 0
+                        return Ok(store)
+                    reason.push_str("no certificate")
+                Err(e) =>
+                    reason = e.describe()
+            if not first
+                tried.push_str(", ")
+            first = false
+            format_into(@&tried, "{path} ({reason.as_view()})")
+        Err(CaStoreError.NoUsableBundle(tried))
+
+    # The system trust store. $SSL_CERT_FILE, when set and non-empty, is the
+    # only bundle tried; otherwise the usual Linux paths, in order.
+    pub fn load_system() -> Result<CaStore, CaStoreError>
+        match env_get("SSL_CERT_FILE")
+            Some(path) =>
+                if not path.is_empty()
+                    var only: [1]StrView = [path]
+                    return CaStore.load_from(@only)
+            None => pass
+        CaStore.load_from(@SYSTEM_BUNDLE_PATHS)
+
+    # The first certificate whose subject is `name`, or None.
+    pub fn find_by_subject(self: @CaStore, name: @X509Name) -> Option<@X509Certificate>
+        for i in 0..(self.cert_count as i64)
+            let cert: *X509Certificate = self.certs[i]
+            if x509_name_equals(@cert.subject, name) == 1
+                return Some(@(*cert))
+        None
+
+    # True when a certificate with `cert`'s subject is in the store.
+    pub fn contains(self: @CaStore, cert: @X509Certificate) -> bool
+        match self.find_by_subject(@cert.subject)
+            Some(_) => true
+            None => false
+
+    # `size` bytes from the arena, 8-byte aligned, or None when it does not fit.
+    # The arena is this store's own mapping, so a pointer into it is valid for
+    # as long as the store lives.
+    fn arena_alloc(self: @&CaStore, size: i64) -> Option<[u8]>
+        if size <= 0
+            return None
+        let aligned: i64 = (size + 7) & (0 - 8)
+        if self.arena_offset + aligned > self.arena.len
+            return None
+        let start: *u8 = self.arena.ptr + self.arena_offset
+        self.arena_offset = self.arena_offset + aligned
+        Some(span_from_ptr<u8>(start, size))

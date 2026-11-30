@@ -1,380 +1,398 @@
-# test/test_ca_store.ritz - Tests for Root CA Store
+# test/test_ca_store.ritz - Tests for the trusted root CA store
 #
-# Tests certificate store initialization, loading, and lookup.
+# Covers loading bundles (whole and with broken entries), the system bundle
+# search order, lookup, and the fail-closed rules.
 
-import ritzlib.strview
+import ritzlib.fs { write_file, unlink }
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.span { Span, span_of_bytes }
+import ritzlib.string { String, string_with_cap }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { sandbox_path }
 
 import cryptosec.ca_store
 import cryptosec.x509
-import cryptosec.mem
-import cryptosec.pem
-import ritzlib.span
 
 # ============================================================================
 # Test Data
 # ============================================================================
 
-# A minimal self-signed certificate for testing (base64 PEM content)
-# This is a simplified test cert - in production you'd use real CA certs
-
-# PEM-encoded test certificate (self-signed, CN=Test CA)
-# Generated with: openssl req -x509 -newkey rsa:2048 -keyout /dev/null -nodes \
-#   -subj "/CN=Test Root CA/O=Test Org/C=US" -days 365 -outform PEM
-fn get_test_pem_data() -> StrView
-    # Small self-signed RSA cert for testing
-    # This is a real PEM certificate for test purposes
-    return "-----BEGIN CERTIFICATE-----\nMIIBkTCB+wIJAKHBfpegPpHGMA0GCSqGSIb3DQEBCwUAMBExDzANBgNVBAMMBlRl\nc3RDQTAeFw0yNTAxMDEwMDAwMDBaFw0yNjAxMDEwMDAwMDBaMBExDzANBgNVBAMM\nBlRlc3RDQTBcMA0GCSqGSIb3DQEBAQUAA0sAMEgCQQC5xr0WmjLNkTv2K3LBoEJB\nVH6qN8yBBm8xNzVsHZLmYm5k5mRVZ5BgKWbZqJpbQvRmVmVmZWZmZmZmZmZmZmZm\nAgMBAAGjUzBRMB0GA1UdDgQWBBQQEBAQEBAQEBAQEBAQEBAQEBAQEDAfBgNVHSME\nGDAWgBQQEBAQEBAQEBAQEBAQEBAQEBAQEDAPBgNVHRMBAf8EBTADAQH/MA0GCSqG\nSIb3DQEBCwUAA0EAqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq\nqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqg==\n-----END CERTIFICATE-----\n"
-
-# ============================================================================
-# Basic Initialization Tests
-# ============================================================================
-
-[[test]]
-fn test_ca_store_init() -> i32
-    var store: CaStore
-    ca_store_init(@store)
-
-    if ca_store_valid(@store) != 1
-        ca_store_destroy(@store)
-        return 1
-
-    if ca_store_count(@store) != 0
-        ca_store_destroy(@store)
-        return 2
-
-    ca_store_destroy(@store)
-    return 0
-
-[[test]]
-fn test_ca_store_destroy() -> i32
-    var store: CaStore
-    ca_store_init(@store)
-
-    if ca_store_valid(@store) != 1
-        return 1
-
-    ca_store_destroy(@store)
-
-    if ca_store_valid(@store) != 0
-        return 2
-
-    return 0
-
-[[test]]
-fn test_ca_store_get_empty() -> i32
-    var store: CaStore
-    ca_store_init(@store)
-
-    # Getting from empty store should return null
-    let cert: *X509Certificate = ca_store_get(@store, 0)
-    if cert != null
-        ca_store_destroy(@store)
-        return 1
-
-    let cert2: *X509Certificate = ca_store_get(@store, -1)
-    if cert2 != null
-        ca_store_destroy(@store)
-        return 2
-
-    ca_store_destroy(@store)
-    return 0
-
-# ============================================================================
-# PEM Bundle Loading Tests
-# ============================================================================
-
-# Test loading a small PEM bundle (multiple certs concatenated)
-fn get_multi_cert_pem() -> StrView
-    # Two minimal PEM certificates concatenated
-    # These are simplified test certs - just header/footer structure
-    return "-----BEGIN CERTIFICATE-----\nMIIBkTCB+wIJAKHBfpegPpHGMA0GCSqGSIb3DQEBCwUAMBExDzANBgNVBAMMBlRl\nc3RDQTAeFw0yNTAxMDEwMDAwMDBaFw0yNjAxMDEwMDAwMDBaMBExDzANBgNVBAMM\nBlRlc3RDQTBcMA0GCSqGSIb3DQEBAQUAA0sAMEgCQQC5xr0WmjLNkTv2K3LBoEJB\nVH6qN8yBBm8xNzVsHZLmYm5k5mRVZ5BgKWbZqJpbQvRmVmVmZWZmZmZmZmZmZmZm\nAgMBAAGjUzBRMB0GA1UdDgQWBBQQEBAQEBAQEBAQEBAQEBAQEBAQEDAfBgNVHSME\nGDAWgBQQEBAQEBAQEBAQEBAQEBAQEBAQEDAPBgNVHRMBAf8EBTADAQH/MA0GCSqG\nSIb3DQEBCwUAA0EAqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq\nqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqg==\n-----END CERTIFICATE-----\n-----BEGIN CERTIFICATE-----\nMIIBkTCB+wIJAKHBfpegPpHGMA0GCSqGSIb3DQEBCwUAMBExDzANBgNVBAMMBlRl\nc3RDQTAeFw0yNTAxMDEwMDAwMDBaFw0yNjAxMDEwMDAwMDBaMBExDzANBgNVBAMM\nBlRlc3RDQTBcMA0GCSqGSIb3DQEBAQUAA0sAMEgCQQC5xr0WmjLNkTv2K3LBoEJB\nVH6qN8yBBm8xNzVsHZLmYm5k5mRVZ5BgKWbZqJpbQvRmVmVmZWZmZmZmZmZmZmZm\nAgMBAAGjUzBRMB0GA1UdDgQWBBQQEBAQEBAQEBAQEBAQEBAQEBAQEDAfBgNVHSME\nGDAWgBQQEBAQEBAQEBAQEBAQEBAQEBAQEDAPBgNVHRMBAf8EBTADAQH/MA0GCSqG\nSIb3DQEBCwUAA0EAqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq\nqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqg==\n-----END CERTIFICATE-----\n"
-
-[[test]]
-fn test_ca_store_count_pem() -> i32
-    let pem = get_multi_cert_pem()
-
-    let count: i32 = pem_count_certificates(pem.ptr, pem.len)
-    if count != 2
-        return 1
-
-    return 0
-
-# ============================================================================
-# Certificate Lookup Tests
-# ============================================================================
-
-[[test]]
-fn test_ca_store_find_by_subject_not_found() -> i32
-    var store: CaStore
-    ca_store_init(@store)
-
-    # Create a fake X509Name to search for
-    var fake_name: X509Name
-    span_of_bytes<X509Name>(@&fake_name).zero()
-    fake_name.common_name[0] = 'X'
-    fake_name.common_name_len = 1
-
-    let found: *X509Certificate = ca_store_find_by_subject(@store, @fake_name)
-    if found != null
-        ca_store_destroy(@store)
-        return 1
-
-    ca_store_destroy(@store)
-    return 0
-
-[[test]]
-fn test_ca_store_contains_empty() -> i32
-    var store: CaStore
-    ca_store_init(@store)
-
-    var dummy_cert: X509Certificate
-    span_of_bytes<X509Certificate>(@&dummy_cert).zero()
-
-    let contains: i32 = ca_store_contains(@store, @dummy_cert)
-    if contains != 0
-        ca_store_destroy(@store)
-        return 1
-
-    ca_store_destroy(@store)
-    return 0
-
-# ============================================================================
-# Array Access Tests
-# ============================================================================
-
-[[test]]
-fn test_ca_store_as_array() -> i32
-    var store: CaStore
-    ca_store_init(@store)
-
-    let arr: **X509Certificate = ca_store_as_array(@store)
-    if arr == null
-        ca_store_destroy(@store)
-        return 1
-
-    # Empty store, first element should be null
-    if arr[0] != null
-        ca_store_destroy(@store)
-        return 2
-
-    ca_store_destroy(@store)
-    return 0
-
-# ============================================================================
-# Edge Case Tests
-# ============================================================================
-
-[[test]]
-fn test_ca_store_get_out_of_bounds() -> i32
-    var store: CaStore
-    ca_store_init(@store)
-
-    let cert: *X509Certificate = ca_store_get(@store, 1000)
-    if cert != null
-        ca_store_destroy(@store)
-        return 1
-
-    let cert2: *X509Certificate = ca_store_get(@store, -5)
-    if cert2 != null
-        ca_store_destroy(@store)
-        return 2
-
-    ca_store_destroy(@store)
-    return 0
-
-[[test]]
-fn test_ca_store_load_empty_bundle() -> i32
-    var store: CaStore
-    ca_store_init(@store)
-
-    # Empty data should load 0 certs
-    let empty = ""
-    let loaded: i32 = ca_store_load_pem_bundle(@store, empty.ptr, empty.len)
-
-    if loaded != 0
-        ca_store_destroy(@store)
-        return 1
-
-    if ca_store_count(@store) != 0
-        ca_store_destroy(@store)
-        return 2
-
-    ca_store_destroy(@store)
-    return 0
-
-[[test]]
-fn test_ca_store_load_garbage() -> i32
-    var store: CaStore
-    ca_store_init(@store)
-
-    # Non-PEM data should load 0 certs
-    let garbage = "This is not PEM data at all.\nJust random text.\n"
-    let loaded: i32 = ca_store_load_pem_bundle(@store, garbage.ptr, garbage.len)
-
-    if loaded != 0
-        ca_store_destroy(@store)
-        return 1
-
-    if ca_store_count(@store) != 0
-        ca_store_destroy(@store)
-        return 2
-
-    ca_store_destroy(@store)
-    return 0
-
-[[test]]
-fn test_ca_store_load_partial_pem() -> i32
-    var store: CaStore
-    ca_store_init(@store)
-
-    # PEM with BEGIN but no END
-    let partial = "-----BEGIN CERTIFICATE-----\nSomeBase64Data\n"
-    let loaded: i32 = ca_store_load_pem_bundle(@store, partial.ptr, partial.len)
-
-    # Should fail gracefully (load 0)
-    if loaded != 0
-        ca_store_destroy(@store)
-        return 1
-
-    ca_store_destroy(@store)
-    return 0
-
-[[test]]
-fn test_ca_store_load_non_cert_pem() -> i32
-    var store: CaStore
-    ca_store_init(@store)
-
-    # PEM with different type (RSA PRIVATE KEY)
-    let key_pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIBogIBAAJBAK==\n-----END RSA PRIVATE KEY-----\n"
-    let loaded: i32 = ca_store_load_pem_bundle(@store, key_pem.ptr, key_pem.len)
-
-    # Should skip non-certificate entries
-    if loaded != 0
-        ca_store_destroy(@store)
-        return 1
-
-    ca_store_destroy(@store)
-    return 0
-
-# ============================================================================
-# File Loading Tests (Conditional)
-# ============================================================================
-
-# This test only works if the system CA bundle exists
-[[test]]
-fn test_ca_store_load_nonexistent_file() -> i32
-    var store: CaStore
-    ca_store_init(@store)
-
-    # File that definitely doesn't exist
-    let path = "/nonexistent/path/to/certs.pem"
-    let loaded: i32 = ca_store_load_pem_file(@store, path)
-
-    if loaded != -1
-        ca_store_destroy(@store)
-        return 1
-
-    ca_store_destroy(@store)
-    return 0
-
-# ============================================================================
-# Stress Tests
-# ============================================================================
-
-[[test]]
-fn test_ca_store_multiple_init_destroy() -> i32
-    # Multiple init/destroy cycles should work
-    var i: i32 = 0
-    while i < 5
-        var store: CaStore
-        ca_store_init(@store)
-
-        if ca_store_valid(@store) != 1
-            return 1
-
-        ca_store_destroy(@store)
-
-        if ca_store_valid(@store) != 0
-            return 2
-
-        i += 1
-
-    return 0
-
-# ============================================================================
-# A real certificate is stored intact (AGAST #1917)
-# ============================================================================
-# ca_alloc_cert took 1200 bytes of arena for a 1416-byte X509Certificate.
-# The DER copy is allocated straight after it, so parsing wrote cert fields
-# over the DER it was reading and no real certificate could be added.
-
-# openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes
-#   -subj "/CN=Ritz Test CA/O=Ritz/C=US" -days 36500
-fn get_real_ec_cert_pem() -> StrView
+# A real P-256 self-signed certificate, CN=Ritz Test CA:
+#   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes
+#     -subj "/CN=Ritz Test CA/O=Ritz/C=US" -days 36500
+fn real_cert_pem() -> StrView
     return "-----BEGIN CERTIFICATE-----\nMIIBvTCCAWOgAwIBAgIUfP1+DMBV/A+m0p3rGzRcxVRqy94wCgYIKoZIzj0EAwIw\nMzEVMBMGA1UEAwwMUml0eiBUZXN0IENBMQ0wCwYDVQQKDARSaXR6MQswCQYDVQQG\nEwJVUzAgFw0yNjEwMzExNDA4MzBaGA8yMTI2MTAwNzE0MDgzMFowMzEVMBMGA1UE\nAwwMUml0eiBUZXN0IENBMQ0wCwYDVQQKDARSaXR6MQswCQYDVQQGEwJVUzBZMBMG\nByqGSM49AgEGCCqGSM49AwEHA0IABIeaJBwDHlO0+pap2TvIQ1t0m92+baQCLyPz\njDLvjGOiIjjo6laU3/2dotedfLT96f4Fu5eyRWqr2mOGH0HHVLWjUzBRMB0GA1Ud\nDgQWBBSbC2AYUWFTrHkv5xRJ9/u/3GtlKzAfBgNVHSMEGDAWgBSbC2AYUWFTrHkv\n5xRJ9/u/3GtlKzAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0gAMEUCIB74\njfMjZcbtSDY6FQ5XOQSVpI12hTLVERL/ZCkd0s6cAiEA6kPDTJYWKuVTmuIkPlvA\n/LjxLkNMIaDItTm6AN3c15o=\n-----END CERTIFICATE-----\n"
 
+# A CERTIFICATE entry whose body decodes to no DER at all.
+fn broken_cert_pem() -> StrView
+    return "-----BEGIN CERTIFICATE-----\n!!!! not base64 !!!!\n-----END CERTIFICATE-----\n"
+
+# ============================================================================
+# Construction and lookup
+# ============================================================================
+
 [[test]]
-fn test_ca_store_adds_real_certs() -> i32
-    var store: CaStore
-    ca_store_init(@store)
-    let pem = get_real_ec_cert_pem()
-    if ca_store_add_cert_pem(@store, pem.ptr, pem.len) != 1
-        ca_store_destroy(@store)
-        return 1
-    if ca_store_add_cert_pem(@store, pem.ptr, pem.len) != 1
-        ca_store_destroy(@store)
-        return 2
-    let first: *X509Certificate = ca_store_get(@store, 0)
-    let second: *X509Certificate = ca_store_get(@store, 1)
-    if first.version != 3 or second.version != 3
-        ca_store_destroy(@store)
-        return 3
-    if x509_name_equals(@first.subject, @second.subject) != 1
-        ca_store_destroy(@store)
-        return 4
-    ca_store_destroy(@store)
+fn test_ca_store_new_is_empty() -> i32
+    let store = CaStore.new()
+    assert store.is_valid(), "the arena is mapped"
+    assert store.count() == 0, "a new store holds nothing"
+    match store.get(0)
+        Some(_) =>
+            assert false, "no certificate at 0"
+        None => pass
+    match store.get(-1)
+        Some(_) =>
+            assert false, "no certificate at a negative index"
+        None => pass
+    match store.get(1000)
+        Some(_) =>
+            assert false, "no certificate past the end"
+        None => pass
     0
 
-# A certificate that fails to parse gives its arena space back (GitHub #149
-# L-1, AGAST #2586): it used to leak the X509Certificate and the DER copy.
+# A certificate that fails to parse gives its arena space back.
 [[test]]
-fn test_ca_store_failed_add_rolls_back_arena_2586() -> i32
-    var store: CaStore
-    ca_store_init(@store)
-    if ca_store_valid(@store) != 1
-        return 1
-
+fn test_ca_store_failed_add_rolls_back_arena() -> i32
+    var store = CaStore.new()
     var junk: [64]u8
-    var i: i32 = 0
-    while i < 64
+    for i in 0..64
         junk[i] = 0x5a
-        i += 1
-
     let before: i64 = store.arena_offset
-    if ca_store_add_cert_der(@store, @junk[0], 64) != 0
-        ca_store_destroy(@store)
-        return 2
-    if store.arena_offset != before
-        ca_store_destroy(@store)
-        return 3
-    if ca_store_count(@store) != 0
-        ca_store_destroy(@store)
-        return 4
-    ca_store_destroy(@store)
-    return 0
+    match store.add_der(@junk)
+        Ok(_) =>
+            assert false, "random bytes are not a certificate"
+        Err(e) =>
+            match e
+                BadCertificate => pass
+                _ =>
+                    assert false, "the reason is BadCertificate"
+    assert store.arena_offset == before, "the arena rolls back"
+    assert store.count() == 0, "nothing was added"
+    0
 
-# An empty bundle file loads no certificates and is not an error (GitHub #149
-# L-2, AGAST #2586): it used to reach sys_mmap with size 0.
+# A DER larger than the whole arena cannot be stored: the add fails with
+# OutOfMemory and leaves the arena as it was.
 [[test]]
-fn test_ca_store_load_empty_file_2586() -> i32
-    var store: CaStore
-    ca_store_init(@store)
-    let path = "/dev/null"
-    let loaded: i32 = ca_store_load_pem_file(@store, path)
-    let count: i32 = ca_store_count(@store)
-    ca_store_destroy(@store)
-    if loaded != 0
-        return 1
-    if count != 0
-        return 2
-    return 0
+fn test_ca_store_add_der_larger_than_the_arena() -> i32
+    var store = CaStore.new()
+    let big: Vec<u8> = vec_zeroed<u8>(5000000)
+    let bytes: [u8] = big[0..big.len]
+    let before: i64 = store.arena_offset
+    match store.add_der(bytes)
+        Ok(_) =>
+            assert false, "a DER larger than the arena cannot be stored"
+        Err(e) =>
+            match e
+                OutOfMemory => pass
+                _ =>
+                    assert false, "the reason is OutOfMemory"
+    assert store.arena_offset == before, "the allocation is rolled back"
+    assert store.count() == 0, "nothing was added"
+    0
+
+[[test]]
+fn test_ca_store_add_pem_adds_real_certificates() -> i32
+    var store = CaStore.new()
+    let pem = real_cert_pem()
+    match store.add_pem(pem)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a real certificate adds"
+    match store.add_pem(pem)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the same certificate adds twice"
+    assert store.count() == 2, "two certificates"
+    let first: @X509Certificate = store.get(0).unwrap()
+    let second: @X509Certificate = store.get(1).unwrap()
+    assert first.version == 3 and second.version == 3, "both parse as v3"
+    assert x509_name_equals(@first.subject, @second.subject) == 1, "same subject"
+    0
+
+[[test]]
+fn test_ca_store_add_pem_rejects_garbage() -> i32
+    var store = CaStore.new()
+    match store.add_pem("this is not PEM\n")
+        Ok(_) =>
+            assert false, "garbage is not a certificate"
+        Err(e) =>
+            match e
+                BadCertificate => pass
+                _ =>
+                    assert false, "the reason is BadCertificate"
+    assert store.count() == 0, "nothing was added"
+    0
+
+[[test]]
+fn test_ca_store_find_by_subject_and_contains() -> i32
+    var store = CaStore.new()
+    match store.add_pem(real_cert_pem())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a real certificate adds"
+    let stored: @X509Certificate = store.get(0).unwrap()
+
+    match store.find_by_subject(@stored.subject)
+        Some(found) =>
+            assert found.version == 3, "the added subject is found"
+        None =>
+            assert false, "the added subject is found"
+    assert store.contains(stored), "the store contains its own certificate"
+
+    var other: X509Name
+    span_of_bytes<X509Name>(@&other).zero()
+    match store.find_by_subject(@other)
+        Some(_) =>
+            assert false, "an unrelated name is not found"
+        None => pass
+
+    var dummy: X509Certificate
+    span_of_bytes<X509Certificate>(@&dummy).zero()
+    assert not store.contains(@dummy), "a zeroed certificate is not in the store"
+    0
+
+# ============================================================================
+# Bundle loading
+# ============================================================================
+
+fn two_cert_bundle() -> String
+    var bundle: String = string_with_cap(4096)
+    bundle.push_str(real_cert_pem())
+    bundle.push_str(real_cert_pem())
+    bundle
+
+[[test]]
+fn test_ca_store_load_pem_bundle_loads_every_certificate() -> i32
+    var store = CaStore.new()
+    let bundle = two_cert_bundle()
+    match store.load_pem_bundle(bundle.as_view())
+        Ok(report) =>
+            assert report.loaded == 2, "two certificates loaded"
+            assert report.skipped == 0, "none skipped"
+        Err(_) =>
+            assert false, "a well-formed bundle loads"
+    assert store.count() == 2, "both are in the store"
+    0
+
+# A broken certificate entry is counted and the good ones still load.
+[[test]]
+fn test_ca_store_load_pem_bundle_skips_broken_entries() -> i32
+    var bundle: String = string_with_cap(4096)
+    bundle.push_str(real_cert_pem())
+    bundle.push_str(broken_cert_pem())
+    bundle.push_str(real_cert_pem())
+    var store = CaStore.new()
+    match store.load_pem_bundle(bundle.as_view())
+        Ok(report) =>
+            assert report.loaded == 2, "the good certificates load"
+            assert report.skipped == 1, "the broken one is reported skipped"
+        Err(_) =>
+            assert false, "a bundle with some good entries loads"
+    assert store.count() == 2, "the good certificates are in the store"
+    0
+
+# An empty bundle loads nothing and is not corrupt.
+[[test]]
+fn test_ca_store_load_empty_bundle() -> i32
+    var store = CaStore.new()
+    match store.load_pem_bundle("")
+        Ok(report) =>
+            assert report.loaded == 0, "nothing loaded"
+            assert report.skipped == 0, "nothing skipped"
+        Err(_) =>
+            assert false, "an empty bundle is not an error"
+    assert store.count() == 0, "the store stays empty"
+    0
+
+# Text that holds no certificate at all is an error: a failed load must not
+# look like an empty trust store.
+[[test]]
+fn test_ca_store_load_non_pem_is_an_error() -> i32
+    var store = CaStore.new()
+    match store.load_pem_bundle("This is not PEM data at all.\nJust random text.\n")
+        Ok(_) =>
+            assert false, "no certificate means NoCertificates"
+        Err(e) =>
+            match e
+                NoCertificates => pass
+                _ =>
+                    assert false, "the reason is NoCertificates"
+    assert store.count() == 0, "nothing was added"
+    0
+
+# BEGIN without END yields no certificate, so the load fails rather than
+# silently succeeding with a partial store.
+[[test]]
+fn test_ca_store_load_partial_pem_is_an_error() -> i32
+    var store = CaStore.new()
+    match store.load_pem_bundle("-----BEGIN CERTIFICATE-----\nSomeBase64Data\n")
+        Ok(_) =>
+            assert false, "a truncated entry is not a load"
+        Err(e) =>
+            match e
+                NoCertificates => pass
+                _ =>
+                    assert false, "the reason is NoCertificates"
+    0
+
+[[test]]
+fn test_ca_store_load_non_cert_pem_is_an_error() -> i32
+    var store = CaStore.new()
+    match store.load_pem_bundle(
+            "-----BEGIN RSA PRIVATE KEY-----\nMIIBogIBAAJBAK==\n-----END RSA PRIVATE KEY-----\n")
+        Ok(_) =>
+            assert false, "a key is not a CA certificate"
+        Err(e) =>
+            match e
+                NoCertificates => pass
+                _ =>
+                    assert false, "the reason is NoCertificates"
+    0
+
+[[test]]
+fn test_ca_store_load_pem_file_missing_path() -> i32
+    var store = CaStore.new()
+    match store.load_pem_file("/nonexistent/path/to/certs.pem")
+        Ok(_) =>
+            assert false, "a missing file does not load"
+        Err(e) =>
+            match e
+                Read(_) => pass
+                _ =>
+                    assert false, "the reason is Read"
+    0
+
+[[test]]
+fn test_ca_store_load_empty_file() -> i32
+    var store = CaStore.new()
+    match store.load_pem_file("/dev/null")
+        Ok(report) =>
+            assert report.loaded == 0, "an empty file loads nothing"
+            assert report.skipped == 0, "nothing skipped"
+        Err(_) =>
+            assert false, "an empty file is not an error"
+    assert store.count() == 0, "the store stays empty"
+    0
+
+[[test]]
+fn test_ca_store_load_pem_file_loads_a_bundle() -> i32
+    let path = sandbox_path("ca5175", "crt")
+    defer unlink(path.as_view())
+    match write_file(path.as_view(), real_cert_pem())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the sandbox file is written"
+
+    var store = CaStore.new()
+    match store.load_pem_file(path.as_view())
+        Ok(report) =>
+            assert report.loaded == 1, "one certificate"
+        Err(_) =>
+            assert false, "the sandbox bundle loads"
+    assert store.count() == 1, "it is in the store"
+    0
+
+[[test]]
+fn test_ca_store_load_file_over_the_limit_is_refused() -> i32
+    let path = sandbox_path("ca5175big", "crt")
+    defer unlink(path.as_view())
+
+    var big: String = string_with_cap(10485761)
+    var chunk: [4096]u8
+    for i in 0..4096
+        chunk[i] = 'A'
+    let piece: Span<u8> = Span<u8> { ptr: @chunk[0], len: 4096 }
+    while big.len() < 10485761
+        big.push_span(piece)
+    match write_file(path.as_view(), big.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the oversized sandbox file is written"
+
+    var store = CaStore.new()
+    match store.load_pem_file(path.as_view())
+        Ok(_) =>
+            assert false, "an oversized bundle is refused"
+        Err(e) =>
+            match e
+                TooLarge(n) =>
+                    assert n > 10485760, "the size is reported"
+                _ =>
+                    assert false, "the reason is TooLarge"
+    0
+
+# ============================================================================
+# Capacity
+# ============================================================================
+
+[[test]]
+fn test_ca_store_refuses_more_than_capacity() -> i32
+    var store = CaStore.new()
+    let pem = real_cert_pem()
+    for _ in 0..256
+        match store.add_pem(pem)
+            Ok(_) => pass
+            Err(_) =>
+                assert false, "every add within capacity succeeds"
+    match store.add_pem(pem)
+        Ok(_) =>
+            assert false, "the store is full"
+        Err(e) =>
+            match e
+                Full => pass
+                _ =>
+                    assert false, "the reason is Full"
+    assert store.count() == 256, "capacity is unchanged by the refused add"
+    0
+
+# ============================================================================
+# System bundle discovery
+# ============================================================================
+
+# The first usable path wins; an empty file is not usable, so the next is tried.
+[[test]]
+fn test_ca_store_load_from_skips_an_empty_bundle() -> i32
+    let empty = sandbox_path("ca5175empty", "crt")
+    defer unlink(empty.as_view())
+    let good = sandbox_path("ca5175good", "crt")
+    defer unlink(good.as_view())
+    match write_file(empty.as_view(), "")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the empty sandbox file is written"
+    match write_file(good.as_view(), real_cert_pem())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the good sandbox file is written"
+
+    var paths: [2]StrView = [empty.as_view(), good.as_view()]
+    match CaStore.load_from(@paths)
+        Ok(store) =>
+            assert store.count() == 1, "the second path was used"
+        Err(_) =>
+            assert false, "the good path loads"
+    0
+
+# With nothing usable, the error names every path tried.
+[[test]]
+fn test_ca_store_load_from_names_the_paths_it_tried() -> i32
+    var paths: [2]StrView = ["/nonexistent/ca5175/first.pem", "/nonexistent/ca5175/second.pem"]
+    match CaStore.load_from(@paths)
+        Ok(_) =>
+            assert false, "neither path exists"
+        Err(e) =>
+            let why: String = e.describe()
+            assert why.contains("/nonexistent/ca5175/first.pem"), "names the first path"
+            assert why.contains("/nonexistent/ca5175/second.pem"), "names the second path"
+    0
+
+# Whatever this host has, load_system either gives a non-empty store or an
+# error that says what it looked for: it never returns an empty "trust all".
+[[test]]
+fn test_ca_store_load_system_is_usable_or_explains_itself() -> i32
+    match CaStore.load_system()
+        Ok(store) =>
+            assert store.count() > 0, "a loaded system store is not empty"
+        Err(e) =>
+            assert not e.describe().is_empty(), "the error says what was tried"
+    0
