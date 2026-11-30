@@ -1,0 +1,307 @@
+# test/test_bytecode.ritz - wordcode packing, cache slots, jumps and `dis`.
+
+import lib.bytecode { BytecodeError, Code, Constant, ExceptionEntry, MAX_ARG, Opcode }
+import lib.bytecode { code_new, word_arg, word_opcode, word_pack }
+import ritzlib.option { Option }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+# Push `op` with `arg`, failing the calling test if it is refused, and return
+# the offset the instruction starts at.
+[[test_helper]]
+fn push_at(code: @&Code, op: Opcode, arg: i64) -> i64
+    match code.push(op, arg)
+        Ok(at) => at
+        Err(_) =>
+            assert false, "push should accept the instruction"
+            0
+
+[[test]]
+fn test_word_pack_puts_the_opcode_low_and_the_argument_high() -> i32
+    let word: u16 = word_pack(Opcode.LoadConst, 42)
+    assert word == 0x2A03, "argument 42 high, opcode 3 low"
+    match word_opcode(word)
+        Some(op) =>
+            assert op == Opcode.LoadConst, "the opcode round-trips"
+        None =>
+            assert false, "LOAD_CONST is an opcode"
+    assert word_arg(word) == 42, "the argument round-trips"
+    0
+
+[[test]]
+fn test_word_opcode_rejects_a_byte_that_names_no_opcode() -> i32
+    assert word_opcode(0x00FF).is_none(), "0xFF is no opcode"
+    match word_opcode(word_pack(Opcode.ExtendedArg, 0))
+        Some(op) =>
+            assert op == Opcode.ExtendedArg, "EXTENDED_ARG round-trips"
+        None =>
+            assert false, "EXTENDED_ARG is an opcode"
+    0
+
+[[test]]
+fn test_opcode_names_are_the_disassembler_spelling() -> i32
+    assert Opcode.Return.name().eq("RETURN_VALUE"), "RETURN_VALUE"
+    assert Opcode.LoadGlobal.name().eq("LOAD_GLOBAL"), "LOAD_GLOBAL"
+    assert Opcode.JumpIfFalse.name().eq("JUMP_IF_FALSE"), "JUMP_IF_FALSE"
+    assert Opcode.ExtendedArg.name().eq("EXTENDED_ARG"), "EXTENDED_ARG"
+    0
+
+[[test]]
+fn test_cache_slots_match_each_specialised_family_width() -> i32
+    assert Opcode.LoadGlobal.cache_slots() == 5, "LOAD_GLOBAL: 5"
+    assert Opcode.LoadAttr.cache_slots() == 4, "LOAD_ATTR: 4"
+    assert Opcode.StoreAttr.cache_slots() == 4, "STORE_ATTR: 4"
+    assert Opcode.BinaryOp.cache_slots() == 1, "BINARY_OP: 1"
+    assert Opcode.CompareOp.cache_slots() == 1, "COMPARE_OP: 1"
+    assert Opcode.Call.cache_slots() == 3, "CALL: 3"
+    assert Opcode.ForIter.cache_slots() == 1, "FOR_ITER: 1"
+    assert Opcode.UnpackSequence.cache_slots() == 1, "UNPACK_SEQUENCE: 1"
+    assert Opcode.Return.cache_slots() == 0, "RETURN_VALUE: no cache"
+    0
+
+[[test]]
+fn test_push_reserves_cache_units_after_the_instruction() -> i32
+    var code: Code = code_new()
+    let first: i64 = push_at(@&code, Opcode.LoadGlobal, 0)
+    assert first == 0, "the first instruction starts at zero"
+    assert code.len() == 6, "one header and five cache units"
+    let second: i64 = push_at(@&code, Opcode.Return, 0)
+    assert second == 6, "the next instruction starts after the caches"
+    assert code.word_at(1).unwrap_or(0xFFFF) == 0, "cache units are zeroed"
+    assert not code.is_boundary(1), "a cache unit starts no instruction"
+    assert code.is_boundary(6), "the next instruction is a boundary"
+    assert code.word_at(-1).is_none(), "a negative offset has no word"
+    assert code.word_at(code.len()).is_none(), "the end has no word"
+    0
+
+[[test]]
+fn test_push_extends_a_wide_constant_index() -> i32
+    var code: Code = code_new()
+    let at: i64 = push_at(@&code, Opcode.LoadConst, 300)
+    assert at == 0 and code.len() == 2, "one EXTENDED_ARG and the instruction"
+    match code.instruction_at(at)
+        Some(ins) =>
+            assert ins.opcode == Opcode.LoadConst, "the opcode survives the prefix"
+            assert ins.arg == 300, "the argument is reassembled"
+            assert ins.width == 2, "the prefix is part of the instruction"
+            assert ins.offset == at, "the instruction still starts at zero"
+        None =>
+            assert false, "a wide LOAD_CONST decodes"
+    assert not code.is_boundary(at + 1), "the opcode after a prefix is not a start"
+    assert code.instruction_at(code.len()).is_none(), "no instruction at the end"
+    0
+
+[[test]]
+fn test_push_refuses_an_argument_wider_than_the_wordcode_can_hold() -> i32
+    var code: Code = code_new()
+    match code.push(Opcode.LoadConst, MAX_ARG + 1)
+        Ok(_) =>
+            assert false, "a 25-bit argument does not fit"
+        Err(e) =>
+            match e
+                ArgTooWide(n) =>
+                    assert n == MAX_ARG + 1, "the refused argument"
+                _ =>
+                    assert false, "a wide argument is the error"
+    0
+
+[[test]]
+fn test_patch_jump_reaches_a_forward_and_a_backward_boundary() -> i32
+    var code: Code = code_new()
+    let back: i64 = push_at(@&code, Opcode.Nop, 0)
+    let jump: i64 = push_at(@&code, Opcode.Jump, 0)
+    let forward: i64 = push_at(@&code, Opcode.Return, 0)
+    assert jump == 1 and forward == 4, "the jump spans three code units"
+    match code.patch_jump(jump, forward)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a forward target inside the code"
+    assert code.jump_target(jump).unwrap_or(-1) == forward, "the forward target"
+    match code.patch_jump(jump, back)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a backward target inside the code"
+    assert code.jump_target(jump).unwrap_or(-1) == back, "the backward target"
+    0
+
+[[test]]
+fn test_patch_jump_encodes_a_target_wider_than_one_byte() -> i32
+    var code: Code = code_new()
+    let jump: i64 = push_at(@&code, Opcode.JumpIfFalse, 0)
+    for _ in 0..300
+        push_at(@&code, Opcode.Nop, 0)
+    let target: i64 = code.len() - 1
+    assert target > 0xFF, "the target does not fit in one argument byte"
+    match code.patch_jump(jump, target)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a wide target inside the code"
+    assert code.jump_target(jump).unwrap_or(-1) == target, "the wide target round-trips"
+    0
+
+[[test]]
+fn test_patch_jump_refuses_a_target_outside_the_code() -> i32
+    var code: Code = code_new()
+    let jump: i64 = push_at(@&code, Opcode.Jump, 0)
+    push_at(@&code, Opcode.Return, 0)
+    match code.patch_jump(jump, code.len() + 1)
+        Ok(_) =>
+            assert false, "a target past the end is out of range"
+        Err(e) =>
+            match e
+                TargetOutOfRange(t) =>
+                    assert t == code.len() + 1, "the refused target"
+                _ =>
+                    assert false, "a target past the end is out of range"
+    0
+
+[[test]]
+fn test_patch_jump_refuses_an_offset_that_is_not_an_instruction() -> i32
+    var code: Code = code_new()
+    push_at(@&code, Opcode.Call, 0)
+    match code.patch_jump(1, 0)
+        Ok(_) =>
+            assert false, "a cache unit cannot be patched"
+        Err(e) =>
+            match e
+                NotAnInstruction(at) =>
+                    assert at == 1, "the cache unit"
+                _ =>
+                    assert false, "a cache unit is not an instruction"
+    0
+
+[[test]]
+fn test_patch_jump_refuses_an_instruction_that_is_not_a_jump() -> i32
+    var code: Code = code_new()
+    let nop: i64 = push_at(@&code, Opcode.Nop, 0)
+    push_at(@&code, Opcode.Return, 0)
+    match code.patch_jump(nop, 1)
+        Ok(_) =>
+            assert false, "NOP carries no target"
+        Err(e) =>
+            match e
+                NotAJump(at) =>
+                    assert at == nop, "the NOP"
+                _ =>
+                    assert false, "NOP is not a jump"
+    0
+
+[[test]]
+fn test_patch_jump_refuses_a_target_inside_an_instruction() -> i32
+    var code: Code = code_new()
+    push_at(@&code, Opcode.LoadAttr, 0)
+    let jump: i64 = push_at(@&code, Opcode.Jump, 0)
+    push_at(@&code, Opcode.Return, 0)
+    match code.patch_jump(jump, 2)
+        Ok(_) =>
+            assert false, "offset 2 is a cache unit"
+        Err(e) =>
+            match e
+                TargetInsideInstruction(t) =>
+                    assert t == 2, "the cache unit"
+                _ =>
+                    assert false, "a target on a cache unit is refused"
+    0
+
+[[test]]
+fn test_add_exception_records_a_checked_range() -> i32
+    var code: Code = code_new()
+    push_at(@&code, Opcode.Nop, 0)
+    push_at(@&code, Opcode.Return, 0)
+    let entry: ExceptionEntry = ExceptionEntry {
+        start: 0,
+        end: 1,
+        target: 1,
+        depth: 0,
+        push_lasti: false,
+    }
+    match code.add_exception(entry)
+        Ok(_) =>
+            assert code.exception_table.len() == 1, "one handler"
+        Err(_) =>
+            assert false, "0..1 -> 1 names boundaries"
+    0
+
+[[test]]
+fn test_add_exception_refuses_an_empty_range() -> i32
+    var code: Code = code_new()
+    push_at(@&code, Opcode.Nop, 0)
+    let entry: ExceptionEntry = ExceptionEntry {
+        start: 1,
+        end: 1,
+        target: 0,
+        depth: 0,
+        push_lasti: false,
+    }
+    match code.add_exception(entry)
+        Ok(_) =>
+            assert false, "an empty range is no handler"
+        Err(e) =>
+            match e
+                BadExceptionRange(start, end) =>
+                    assert start == 1 and end == 1, "the empty range"
+                _ =>
+                    assert false, "an empty range is refused"
+    0
+
+[[test]]
+fn test_disassemble_lists_instructions_with_offsets_and_operands() -> i32
+    var code: Code = code_new()
+    let c42: i64 = code.add_constant(Constant.Int(42))
+    let print_name: i64 = code.add_name("print")
+    let x: i64 = code.add_varname("x")
+    assert print_name == 0 and x == 0, "each table starts at zero"
+    push_at(@&code, Opcode.PushNull, 0)
+    push_at(@&code, Opcode.LoadConst, c42)
+    push_at(@&code, Opcode.LoadName, print_name)
+    push_at(@&code, Opcode.Call, 1)
+    push_at(@&code, Opcode.PopTop, 0)
+    push_at(@&code, Opcode.LoadFast, x)
+    let jump: i64 = push_at(@&code, Opcode.Jump, 0)
+    let ret: i64 = push_at(@&code, Opcode.Return, 0)
+    assert jump == 9 and ret == 12, "calls and jumps carry their reserved units"
+    match code.patch_jump(jump, ret)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the jump lands on RETURN_VALUE"
+
+    var want: String = String.from("0 PUSH_NULL\n")
+    want.push_str("1 LOAD_CONST 0 (42)\n")
+    want.push_str("2 LOAD_NAME 0 (print)\n")
+    want.push_str("3 CALL 1\n")
+    want.push_str("7 POP_TOP\n")
+    want.push_str("8 LOAD_FAST 0 (x)\n")
+    want.push_str("9 JUMP 12 (to 12)\n")
+    want.push_str("12 RETURN_VALUE\n")
+    let got: String = code.disassemble()
+    assert got.eq(want.as_view()), "the golden disassembly"
+    0
+
+[[test]]
+fn test_disassemble_renders_every_constant_kind() -> i32
+    var code: Code = code_new()
+    code.add_constant(Constant.None)
+    code.add_constant(Constant.True)
+    code.add_constant(Constant.False)
+    let n: i64 = code.add_constant(Constant.Int(42))
+    let f: i64 = code.add_constant(Constant.Float(1.5))
+    let s: i64 = code.add_constant(Constant.Text("hi"))
+    push_at(@&code, Opcode.LoadConst, n)
+    push_at(@&code, Opcode.LoadConst, f)
+    push_at(@&code, Opcode.LoadConst, s)
+
+    let want: StrView = "0 LOAD_CONST 3 (42)\n1 LOAD_CONST 4 (1.5)\n2 LOAD_CONST 5 (\"hi\")\n"
+    assert code.disassemble().as_view().eq(want), "each constant renders as dis shows it"
+    0
+
+[[test]]
+fn test_tables_keep_every_name_kind_at_its_own_index() -> i32
+    var code: Code = code_new()
+    assert code.add_varname("x") == 0, "a local"
+    assert code.add_freevar("y") == 0, "a free variable"
+    assert code.add_cellvar("z") == 0, "a cell variable"
+    assert code.add_varname("w") == 1, "locals stay distinct"
+    assert code.varnames.len() == 2, "two locals"
+    assert code.freevars.len() == 1, "one free variable"
+    assert code.cellvars.len() == 1, "one cell variable"
+    0
