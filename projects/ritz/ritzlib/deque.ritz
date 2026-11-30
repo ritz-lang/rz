@@ -1,0 +1,272 @@
+# ritzlib/deque.ritz - Growable ring buffer with O(1) push and pop at both ends
+#
+# VecDeque<T> stores its elements in a circular buffer: the front and the back
+# each cost one slot move, not a shift of the whole run. It owns its buffer and
+# drops every live element, then the buffer, when the owning binding ends.
+#
+# Usage:
+#   var d: VecDeque<i64> = VecDeque.new()
+#   d.push_back(2)
+#   d.push_front(1)
+#   match d.pop_front()
+#       Some(x) => ...
+#       None => ...
+
+import ritzlib.memory { malloc, free }
+import ritzlib.option { Option }
+import ritzlib.ptr { ptr_read }
+import ritzlib.span { Span }
+
+# Capacity a deque grows to from empty.
+const DEQUE_INITIAL_CAP: i64 = 8
+
+# Non-null address the buffer of a zero-size element points at. No element has
+# bytes, so nothing is ever read or written there; it is never freed.
+const DEQUE_ZST_DANGLING: i64 = 1
+
+const CAP_MAX: i64 = 9223372036854775807
+
+# A growable double-ended queue: a ring buffer whose front and back each cost
+# O(1). Owns its elements and drops them when it does.
+pub struct VecDeque<T>
+    data: *T       # The ring buffer: `cap` slots, each one element
+    head: i64      # Slot holding the front element when `len` > 0
+    len: i64       # Live elements, in logical order from `head`
+    cap: i64       # Allocated slots (number of T elements)
+
+# The two contiguous runs that make up a deque, in order. `first` then
+# `second` is the whole deque; either may be empty. Both view the deque's
+# buffer, so they are valid until the deque is changed.
+pub struct DequeSlices<T>
+    first: Span<T>     # From the front to the end of the buffer
+    second: Span<T>    # From the start of the buffer to the back
+
+# A cursor from the front of a deque, as `DequeIter.next` yields.
+# Borrows the deque: it must outlive the walk and must not be changed while
+# the walk is used.
+pub struct DequeIter<T>
+    deque: @VecDeque<T>
+    at: i64
+
+# ============================================================================
+# Construction
+# ============================================================================
+
+impl<T> VecDeque<T>
+    # An empty deque that allocates on its first push.
+    pub fn new() -> VecDeque<T>
+        VecDeque<T> { data: null, head: 0, len: 0, cap: 0 }
+
+    # An empty deque with room for `cap` elements. A non-positive or
+    # unallocatable `cap` gives an empty deque (allocation is retried on push).
+    pub fn with_capacity(cap: i64) -> VecDeque<T>
+        var d: VecDeque<T> = VecDeque<T> { data: null, head: 0, len: 0, cap: 0 }
+        if cap <= 0
+            return d
+        if sizeof(T) == 0
+            d.data = DEQUE_ZST_DANGLING as *T
+            d.cap = cap
+            return d
+        if cap > CAP_MAX / sizeof(T)
+            return d
+        d.data = malloc(cap * sizeof(T)) as *T
+        if d.data == null
+            return d
+        d.cap = cap
+        d
+
+# ============================================================================
+# Reading
+# ============================================================================
+
+impl<T> VecDeque<T>
+    # The number of live elements.
+    pub fn len(self: @VecDeque<T>) -> i64
+        self.len
+
+    # True when the deque holds no element.
+    pub fn is_empty(self: @VecDeque<T>) -> bool
+        self.len == 0
+
+    # The number of slots allocated, which may exceed `len`.
+    pub fn cap(self: @VecDeque<T>) -> i64
+        self.cap
+
+    # The element at logical position `i`, or None when `i` is outside
+    # `0..len`. The borrow is valid until the deque is changed.
+    pub fn get(self: @VecDeque<T>, i: i64) -> Option<@T>
+        if i < 0 or i >= self.len
+            return None
+        let phys: i64 = (self.head + i) % self.cap
+        let slot: *T = self.data + phys
+        Some(@*slot)
+
+    # The front element, or None when the deque is empty. The borrow is valid
+    # until the deque is changed.
+    pub fn front(self: @VecDeque<T>) -> Option<@T>
+        if self.len == 0
+            return None
+        let slot: *T = self.data + self.head
+        Some(@*slot)
+
+    # The back element, or None when the deque is empty. The borrow is valid
+    # until the deque is changed.
+    pub fn back(self: @VecDeque<T>) -> Option<@T>
+        if self.len == 0
+            return None
+        let phys: i64 = (self.head + self.len - 1) % self.cap
+        let slot: *T = self.data + phys
+        Some(@*slot)
+
+    # The two contiguous runs of the deque, in order; see DequeSlices.
+    pub fn as_slices(self: @VecDeque<T>) -> DequeSlices<T>
+        if self.len == 0
+            return DequeSlices<T> {
+                first: Span<T> { ptr: null, len: 0 },
+                second: Span<T> { ptr: null, len: 0 } }
+        var first_len: i64 = self.len
+        if self.len > self.cap - self.head
+            first_len = self.cap - self.head
+        DequeSlices<T> {
+            first: Span<T> { ptr: self.data + self.head, len: first_len },
+            second: Span<T> { ptr: self.data, len: self.len - first_len } }
+
+    # A walk from the front to the back. Borrows the deque; see DequeIter.
+    pub fn iter(self: @VecDeque<T>) -> DequeIter<T>
+        DequeIter<T> { deque: self, at: 0 }
+
+# ============================================================================
+# Writing
+# ============================================================================
+
+impl<T> VecDeque<T>
+    # Add `item` at the back. False only when the growth allocation fails; the
+    # item is then dropped and the deque is unchanged. O(1) amortised.
+    pub fn push_back(self: @&VecDeque<T>, item: T) -> bool
+        if not self.ensure(self.len + 1)
+            return false
+        let phys: i64 = (self.head + self.len) % self.cap
+        *(self.data + phys) = item
+        self.len = self.len + 1
+        true
+
+    # Add `item` at the front. False only when the growth allocation fails; the
+    # item is then dropped and the deque is unchanged. O(1) amortised.
+    pub fn push_front(self: @&VecDeque<T>, item: T) -> bool
+        if not self.ensure(self.len + 1)
+            return false
+        let head: i64 = if self.head == 0 then self.cap - 1 else self.head - 1
+        self.head = head
+        *(self.data + head) = item
+        self.len = self.len + 1
+        true
+
+    # Remove and return the back element, or None when the deque is empty.
+    # O(1).
+    pub fn pop_back(self: @&VecDeque<T>) -> Option<T>
+        if self.len == 0
+            return None
+        self.len = self.len - 1
+        let phys: i64 = (self.head + self.len) % self.cap
+        Some(ptr_read<T>(self.data + phys))
+
+    # Remove and return the front element, or None when the deque is empty.
+    # O(1).
+    pub fn pop_front(self: @&VecDeque<T>) -> Option<T>
+        if self.len == 0
+            return None
+        let value: T = ptr_read<T>(self.data + self.head)
+        self.head = (self.head + 1) % self.cap
+        self.len = self.len - 1
+        Some(value)
+
+    # Drop every element, keeping the buffer for reuse.
+    pub fn clear(self: @&VecDeque<T>)
+        self.drop_all()
+
+    # Move each live element into a local, which drops it at the end of its
+    # iteration; the buffer is left holding no value.
+    fn drop_all(self: @&VecDeque<T>)
+        let base: *T = self.data
+        let cap: i64 = self.cap
+        let head: i64 = self.head
+        let count: i64 = self.len
+        self.len = 0
+        self.head = 0
+        for i in 0..count
+            let phys: i64 = (head + i) % cap
+            let gone: T = ptr_read<T>(base + phys)
+
+    # Room for at least `needed` elements. False when the capacity arithmetic
+    # overflows or the allocation fails.
+    fn ensure(self: @&VecDeque<T>, needed: i64) -> bool
+        if needed < 0
+            return false
+        if needed <= self.cap
+            return true
+        var new_cap: i64 = self.cap
+        if new_cap == 0
+            new_cap = DEQUE_INITIAL_CAP
+        while new_cap < needed
+            if new_cap > CAP_MAX / 2
+                return false
+            new_cap = new_cap * 2
+        self.grow(new_cap)
+
+    # Reallocate to `new_cap` slots, moving the live elements into logical
+    # order from slot 0. False when the allocation fails; the deque then keeps
+    # its old buffer and elements.
+    fn grow(self: @&VecDeque<T>, new_cap: i64) -> bool
+        if new_cap <= self.cap
+            return true
+        if sizeof(T) == 0
+            if self.data == null
+                self.data = DEQUE_ZST_DANGLING as *T
+            self.cap = new_cap
+            return true
+        if new_cap > CAP_MAX / sizeof(T)
+            return false
+        let new_data: *T = malloc(new_cap * sizeof(T)) as *T
+        if new_data == null
+            return false
+        let base: *T = self.data
+        let head: i64 = self.head
+        let cap: i64 = self.cap
+        let count: i64 = self.len
+        for i in 0..count
+            let phys: i64 = (head + i) % cap
+            *(new_data + i) = ptr_read<T>(base + phys)
+        if self.data != null
+            free(self.data as *u8)
+        self.data = new_data
+        self.cap = new_cap
+        self.head = 0
+        true
+
+# ============================================================================
+# Iteration
+# ============================================================================
+
+impl<T> DequeIter<T>
+    # The next element from the front, or None at the end. The borrow is valid
+    # until the deque is changed.
+    pub fn next(self: @&DequeIter<T>) -> Option<@T>
+        if self.at >= self.deque.len
+            return None
+        let phys: i64 = (self.deque.head + self.at) % self.deque.cap
+        self.at = self.at + 1
+        let slot: *T = self.deque.data + phys
+        Some(@*slot)
+
+# ============================================================================
+# Release
+# ============================================================================
+
+# Drop each live element, then the buffer, when the owning binding ends.
+impl<T> Drop for VecDeque<T>
+    fn drop(self: @&VecDeque<T>)
+        self.drop_all()
+        if self.data != null and sizeof(T) != 0
+            free(self.data as *u8)
+        self.data = null
+        self.cap = 0
