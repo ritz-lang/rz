@@ -1,0 +1,465 @@
+# validate: the early errors z8 rejects before compilation.
+#
+# This pass walks a parsed `Ast` and reports every static-semantics violation
+# the tree can express, each against the `NodeId` that causes it
+# (docs/DESIGN.md §3.3). The walk is bounded in depth and in the number of
+# errors, so a malformed or hostile tree cannot exhaust the stack or grow the
+# report without limit. It does not parse and it does not generate code.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+
+import lib.ast {
+    Ast, NodeId, Node, ChildRun, UnOp, VarKind, FunctionKind, FunctionData
+}
+
+# The most errors a report holds. A program with more is already rejected;
+# the list ends with `TooManyErrors` rather than growing with the input.
+pub const MAX_ERRORS: i64 = 64
+
+# The deepest node chain the walk follows. Past this the tree is malformed
+# (or built to exhaust the stack), so the report ends with `TooDeep`.
+pub const MAX_VALIDATE_DEPTH: i64 = 64
+
+# Binding names strict code reserves.
+const STRICT_RESERVED: [9]StrView = [
+    "implements", "interface", "let", "package", "private",
+    "protected", "public", "static", "yield"
+]
+
+# Why a program has an early error.
+pub enum EarlyErrorKind
+    InvalidAssignmentTarget         # `1 = x`, `f() = x`
+    InvalidUpdateTarget             # `1++`, `f()--`
+    ReturnOutsideFunction
+    DuplicateLexicalBinding         # `let x; let x;`, `var x; let x;`
+    MissingConstInitializer         # `const x;`
+    StrictReservedBinding           # `let static = 1` in strict code
+    StrictEvalOrArgumentsBinding    # `let eval = 1` in strict code
+    StrictEvalOrArgumentsAssignment # `eval = 1` in strict code
+    DuplicateParameter              # `(a, a) => a`, strict `function f(a, a)`
+    StrictDeleteIdentifier          # `delete x` in strict code
+    TooDeep                         # the tree outran the walk's depth cap
+    TooManyErrors                   # the report reached MAX_ERRORS
+
+# One early error: what is wrong and the node that says where.
+pub struct EarlyError
+    kind: EarlyErrorKind
+    span: NodeId
+
+impl EarlyError
+    # What is wrong.
+    pub fn kind(self: @EarlyError) -> EarlyErrorKind
+        self.kind
+
+    # The node that causes it.
+    pub fn span(self: @EarlyError) -> NodeId
+        self.span
+
+# Whether the code is strict. Strict code reserves names and refuses some
+# assignments that sloppy code accepts.
+pub enum Strictness
+    Sloppy
+    Strict
+
+# What a name is in its scope. A lexical name conflicts with any binding of
+# the same name; a `var` or function name conflicts only with a lexical one;
+# a parameter conflicts with another parameter, and only where the language
+# says so.
+enum BindingKind
+    Lexical
+    Variable
+    Parameter
+
+# One `var`/`let`/`const`, parameter or catch binding live in a scope.
+struct Binding
+    name: StrView
+    kind: BindingKind
+
+# The walk's state: the mode, the open scopes as start offsets into one flat
+# binding list, and the report so far.
+struct Validator
+    strict: bool
+    function_depth: i64
+    bindings: Vec<Binding>
+    scope_starts: Vec<i64>
+    errors: Vec<EarlyError>
+    stopped: bool
+
+# Validate `root` over `ast` and return every early error in source order.
+# An empty result means the program may be compiled. The caller owns the list.
+[[must_use]]
+pub fn validate(ast: @Ast, root: NodeId, strictness: Strictness) -> Vec<EarlyError>
+    let strict: bool = match strictness
+        Sloppy => false
+        Strict => true
+    var validator: Validator = Validator {
+        strict: strict,
+        function_depth: 0,
+        bindings: vec_new<Binding>(),
+        scope_starts: vec_new<i64>(),
+        errors: vec_new<EarlyError>(),
+        stopped: false
+    }
+    validator.walk(ast, root, 0)
+    validator.finish()
+
+impl Validator
+    # The report, after the walk.
+    fn finish(self: Validator) -> Vec<EarlyError>
+        self.errors
+
+    # Record `kind` unless the report is already at its cap, in which case
+    # record `TooManyErrors` and stop.
+    fn fail(self: @&Validator, kind: EarlyErrorKind, span: NodeId)
+        if self.stopped
+            return
+        let error_kind: EarlyErrorKind = match self.errors.len >= MAX_ERRORS
+            true => EarlyErrorKind.TooManyErrors
+            false => kind
+        let error: EarlyError = EarlyError { kind: error_kind, span: span }
+        if not self.errors.push(error)
+            self.stopped = true
+        if self.errors.len > MAX_ERRORS
+            self.stopped = true
+
+    # Record `kind` and end the walk.
+    fn halt(self: @&Validator, kind: EarlyErrorKind, span: NodeId)
+        self.fail(kind, span)
+        self.stopped = true
+
+    # Start a lexical scope at the current end of the binding list.
+    fn open_scope(self: @&Validator)
+        if not self.scope_starts.push(self.bindings.len)
+            self.stopped = true
+
+    # Drop the bindings the innermost scope added.
+    fn close_scope(self: @&Validator)
+        if self.scope_starts.is_empty()
+            return
+        let start: i64 = self.scope_starts.pop()
+        self.bindings.truncate(start)
+
+    # Whether the innermost scope binds `name`. `wanted` narrows the search
+    # to one kind of binding; None accepts any.
+    fn current_has(self: @Validator, name: StrView, wanted: Option<BindingKind>) -> bool
+        let start: i64 = match self.scope_starts.is_empty()
+            true => 0
+            false => self.scope_starts.get(self.scope_starts.len - 1)
+        for at in start..self.bindings.len
+            if binding_matches(self.bindings.get(at), name, wanted)
+                return true
+        false
+
+    # Bind `name`, reporting the strict-mode and duplicate checks for it.
+    fn declare(self: @&Validator, name: StrView, kind: BindingKind, span: NodeId)
+        if self.strict
+            if name.eq("eval") or name.eq("arguments")
+                self.fail(EarlyErrorKind.StrictEvalOrArgumentsBinding, span)
+            else if is_strict_reserved(name)
+                self.fail(EarlyErrorKind.StrictReservedBinding, span)
+        match kind
+            Lexical =>
+                if self.current_has(name, None)
+                    self.fail(EarlyErrorKind.DuplicateLexicalBinding, span)
+            Variable =>
+                if self.current_has(name, Some(BindingKind.Lexical))
+                    self.fail(EarlyErrorKind.DuplicateLexicalBinding, span)
+            Parameter => pass
+        let binding: Binding = Binding { name: name, kind: kind }
+        if not self.bindings.push(binding)
+            self.stopped = true
+
+    # Walk `id` at `depth` and record what it violates.
+    fn walk(self: @&Validator, ast: @Ast, id: NodeId, depth: i64)
+        if self.stopped
+            return
+        if depth > MAX_VALIDATE_DEPTH
+            self.halt(EarlyErrorKind.TooDeep, id)
+            return
+        let node: Node = match ast.node(id)
+            Some(found) => found
+            None => return
+        match node
+            Program(run) => self.walk_program(ast, id, run, depth)
+            Block(run) => self.walk_block(ast, id, run, depth)
+            Function(data) => self.walk_function(ast, data, id, depth)
+            VariableDeclaration(_, _) => self.walk_declaration(ast, id, depth)
+            VariableDeclarator(_, _) => self.walk_declarator(ast, VarKind.Var, id, depth)
+            Assignment(_, target, value) =>
+                self.check_target(ast, target, EarlyErrorKind.InvalidAssignmentTarget)
+                self.walk(ast, target, depth + 1)
+                self.walk(ast, value, depth + 1)
+            Update(_, _, operand) =>
+                self.check_target(ast, operand, EarlyErrorKind.InvalidUpdateTarget)
+                self.walk(ast, operand, depth + 1)
+            Unary(op, operand) =>
+                self.check_delete(ast, op, operand)
+                self.walk(ast, operand, depth + 1)
+            Return(value) =>
+                match self.function_depth
+                    0 => self.fail(EarlyErrorKind.ReturnOutsideFunction, id)
+                    _ => pass
+                match value
+                    Some(inner) => self.walk(ast, inner, depth + 1)
+                    None => pass
+            Catch(parameter, body) =>
+                self.open_scope()
+                self.declare_parameter(ast, parameter)
+                self.walk(ast, body, depth + 1)
+                self.close_scope()
+            For(data) =>
+                self.open_scope()
+                match data.init
+                    Some(init) => self.walk(ast, init, depth + 1)
+                    None => pass
+                match data.test
+                    Some(test) => self.walk(ast, test, depth + 1)
+                    None => pass
+                match data.update
+                    Some(update) => self.walk(ast, update, depth + 1)
+                    None => pass
+                self.walk(ast, data.body, depth + 1)
+                self.close_scope()
+            Binary(_, _, _) => self.walk_children(ast, id, depth)
+            Call(_, _) => self.walk_children(ast, id, depth)
+            Member(_, _) => self.walk_children(ast, id, depth)
+            Index(_, _) => self.walk_children(ast, id, depth)
+            ArrayLiteral(_) => self.walk_children(ast, id, depth)
+            ObjectLiteral(_) => self.walk_children(ast, id, depth)
+            Property(_, _) => self.walk_children(ast, id, depth)
+            Spread(_) => self.walk_children(ast, id, depth)
+            Conditional(_, _, _) => self.walk_children(ast, id, depth)
+            ExpressionStatement(_) => self.walk_children(ast, id, depth)
+            If(_, _, _) => self.walk_children(ast, id, depth)
+            While(_, _) => self.walk_children(ast, id, depth)
+            DoWhile(_, _) => self.walk_children(ast, id, depth)
+            Throw(_) => self.walk_children(ast, id, depth)
+            Try(_) => self.walk_children(ast, id, depth)
+            NumberLiteral(_) => pass
+            BigIntLiteral(_) => pass
+            StringLiteral(_) => pass
+            BooleanLiteral(_) => pass
+            NullLiteral => pass
+            UndefinedLiteral => pass
+            Identifier(_) => pass
+            This => pass
+            EmptyStatement => pass
+
+    # The statements of a program or block, as one scope of their own.
+    fn walk_program(self: @&Validator, ast: @Ast, id: NodeId, run: ChildRun, depth: i64)
+        self.open_scope()
+        self.walk_run(ast, id, run, depth)
+        self.close_scope()
+
+    fn walk_block(self: @&Validator, ast: @Ast, id: NodeId, run: ChildRun, depth: i64)
+        self.open_scope()
+        self.walk_run(ast, id, run, depth)
+        self.close_scope()
+
+    # Walk a node's variable children in source order.
+    fn walk_run(self: @&Validator, ast: @Ast, id: NodeId, run: ChildRun, depth: i64)
+        for at in 0..run.count
+            match ast.child(id, at)
+                Some(child_id) => self.walk(ast, child_id, depth + 1)
+                None => pass
+
+    # Everything a node refers to, in source order.
+    fn walk_children(self: @&Validator, ast: @Ast, id: NodeId, depth: i64)
+        let count: i64 = ast.child_count(id)
+        for at in 0..count
+            match ast.child(id, at)
+                Some(child_id) => self.walk(ast, child_id, depth + 1)
+                None => pass
+
+    # A function declaration binds its name outside, and its parameters and
+    # body share one scope.
+    fn walk_function(self: @&Validator, ast: @Ast, data: FunctionData, id: NodeId, depth: i64)
+        match data.name
+            Some(name) => self.declare_function(name, data.kind, id)
+            None => pass
+        self.open_scope()
+        self.function_depth += 1
+        self.walk_parameters(ast, data, id)
+        self.walk_function_body(ast, data.body, depth)
+        self.function_depth -= 1
+        self.close_scope()
+
+    # A declaration binds its name outside the function; an expression or
+    # arrow name binds only inside, which this pass does not resolve.
+    fn declare_function(self: @&Validator, name: StrView, kind: FunctionKind, id: NodeId)
+        match kind
+            Declaration => self.declare(name, function_binding_kind(self.strict), id)
+            Expression | Arrow => pass
+
+    # The parameter list. A parameter shares the function's scope, so a
+    # duplicate `let` in the body conflicts with it.
+    fn walk_parameters(self: @&Validator, ast: @Ast, data: FunctionData, id: NodeId)
+        for at in 0..data.params.count
+            match ast.child(id, at)
+                Some(param_id) => self.walk_parameter(ast, data.kind, param_id)
+                None => pass
+
+    # One parameter: a repeated name is an error in strict code and in every
+    # arrow.
+    fn walk_parameter(self: @&Validator, ast: @Ast, kind: FunctionKind, param_id: NodeId)
+        match binding_name(ast, param_id)
+            Some(name) =>
+                if self.strict or kind == FunctionKind.Arrow
+                    if self.current_has(name, Some(BindingKind.Parameter))
+                        self.fail(EarlyErrorKind.DuplicateParameter, param_id)
+                self.declare(name, BindingKind.Parameter, param_id)
+            None => pass
+
+    # A function body's block is the function scope itself; anything else
+    # (a concise arrow body) is just an expression.
+    fn walk_function_body(self: @&Validator, ast: @Ast, body: NodeId, depth: i64)
+        match ast.node(body)
+            Some(node) =>
+                match node
+                    Block(run) => self.walk_run(ast, body, run, depth)
+                    _ => self.walk(ast, body, depth + 1)
+            None => pass
+
+    # A `var`/`let`/`const` declaration's declarators.
+    fn walk_declaration(self: @&Validator, ast: @Ast, id: NodeId, depth: i64)
+        let node: Node = match ast.node(id)
+            Some(found) => found
+            None => return
+        match node
+            VariableDeclaration(kind, run) =>
+                for at in 0..run.count
+                    match ast.child(id, at)
+                        Some(decl_id) => self.walk_declarator(ast, kind, decl_id, depth)
+                        None => pass
+            _ => self.walk_children(ast, id, depth)
+
+    # One declarator: check `const`, bind the target, then walk the value.
+    fn walk_declarator(self: @&Validator, ast: @Ast, kind: VarKind, decl_id: NodeId, depth: i64)
+        let node: Node = match ast.node(decl_id)
+            Some(found) => found
+            None => return
+        match node
+            VariableDeclarator(target, init) =>
+                if missing_const_value(kind, init)
+                    self.fail(EarlyErrorKind.MissingConstInitializer, decl_id)
+                match binding_name(ast, target)
+                    Some(name) => self.declare(name, var_binding_kind(kind), target)
+                    None => pass
+                match init
+                    Some(value) => self.walk(ast, value, depth + 1)
+                    None => pass
+            _ => self.walk_children(ast, decl_id, depth)
+
+    # A catch parameter is a lexical binding in the handler's scope.
+    fn declare_parameter(self: @&Validator, ast: @Ast, parameter: NodeId)
+        match binding_name(ast, parameter)
+            Some(name) => self.declare(name, BindingKind.Lexical, parameter)
+            None => pass
+
+    # An assignment or update target must name a place: a binding, member or
+    # index. Strict code also refuses `eval`/`arguments` here.
+    fn check_target(self: @&Validator, ast: @Ast, target: NodeId, kind: EarlyErrorKind)
+        match ast.node(target)
+            Some(node) =>
+                match node
+                    Identifier(name) =>
+                        if self.strict and (name.eq("eval") or name.eq("arguments"))
+                            self.fail(EarlyErrorKind.StrictEvalOrArgumentsAssignment, target)
+                    Member(_, _) => pass
+                    Index(_, _) => pass
+                    NumberLiteral(_) => self.fail(kind, target)
+                    BigIntLiteral(_) => self.fail(kind, target)
+                    StringLiteral(_) => self.fail(kind, target)
+                    BooleanLiteral(_) => self.fail(kind, target)
+                    NullLiteral => self.fail(kind, target)
+                    UndefinedLiteral => self.fail(kind, target)
+                    This => self.fail(kind, target)
+                    Binary(_, _, _) => self.fail(kind, target)
+                    Unary(_, _) => self.fail(kind, target)
+                    Update(_, _, _) => self.fail(kind, target)
+                    Assignment(_, _, _) => self.fail(kind, target)
+                    Call(_, _) => self.fail(kind, target)
+                    ArrayLiteral(_) => self.fail(kind, target)
+                    ObjectLiteral(_) => self.fail(kind, target)
+                    Property(_, _) => self.fail(kind, target)
+                    Spread(_) => self.fail(kind, target)
+                    Conditional(_, _, _) => self.fail(kind, target)
+                    Function(_) => self.fail(kind, target)
+                    Program(_) => self.fail(kind, target)
+                    Block(_) => self.fail(kind, target)
+                    ExpressionStatement(_) => self.fail(kind, target)
+                    EmptyStatement => self.fail(kind, target)
+                    VariableDeclaration(_, _) => self.fail(kind, target)
+                    VariableDeclarator(_, _) => self.fail(kind, target)
+                    If(_, _, _) => self.fail(kind, target)
+                    For(_) => self.fail(kind, target)
+                    While(_, _) => self.fail(kind, target)
+                    DoWhile(_, _) => self.fail(kind, target)
+                    Return(_) => self.fail(kind, target)
+                    Throw(_) => self.fail(kind, target)
+                    Try(_) => self.fail(kind, target)
+                    Catch(_, _) => self.fail(kind, target)
+            None => pass
+
+    # `delete x` is refused in strict code; `delete obj.p` and `delete a[i]`
+    # are not.
+    fn check_delete(self: @&Validator, ast: @Ast, op: UnOp, operand: NodeId)
+        match op
+            Delete =>
+                if self.strict and is_identifier(ast, operand)
+                    self.fail(EarlyErrorKind.StrictDeleteIdentifier, operand)
+            Negate | Plus | Not | BitNot | Typeof | Void => pass
+
+# The name `id` binds, or None when it is not an identifier node.
+fn binding_name(ast: @Ast, id: NodeId) -> Option<StrView>
+    match ast.node(id)
+        Some(node) =>
+            match node
+                Identifier(name) => Some(name)
+                _ => None
+        None => None
+
+# Whether `id` is an identifier node.
+fn is_identifier(ast: @Ast, id: NodeId) -> bool
+    match binding_name(ast, id)
+        Some(_) => true
+        None => false
+
+# Whether `bound` is a binding named `name` of the kind `wanted` names, or of
+# any kind when `wanted` is None.
+fn binding_matches(bound: Binding, name: StrView, wanted: Option<BindingKind>) -> bool
+    if not bound.name.eq(name)
+        return false
+    match wanted
+        Some(kind) => bound.kind == kind
+        None => true
+
+# What a function declaration binds: lexical in strict code, var-like in
+# sloppy code.
+fn function_binding_kind(strict: bool) -> BindingKind
+    match strict
+        true => BindingKind.Lexical
+        false => BindingKind.Variable
+
+# What a `var`/`let`/`const` declaration binds.
+fn var_binding_kind(kind: VarKind) -> BindingKind
+    match kind
+        Var => BindingKind.Variable
+        Let | Const => BindingKind.Lexical
+
+# Whether a `const` declarator is the one form that cannot stand: no value.
+fn missing_const_value(kind: VarKind, init: Option<NodeId>) -> bool
+    if kind != VarKind.Const
+        return false
+    match init
+        Some(_) => false
+        None => true
+
+# Whether `name` is one strict mode reserves.
+fn is_strict_reserved(name: StrView) -> bool
+    for reserved in STRICT_RESERVED
+        if name.eq(reserved)
+            return true
+    false
