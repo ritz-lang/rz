@@ -7,18 +7,33 @@
 #     sleep_ms(10)
 #     let tv: Timeval = now()             # tv.tv_sec, tv.tv_usec
 #
-# For elapsed-time measurement use ritzlib.timer's monotonic clock
-# (now_nanos, Timer): the wall clock here can jump.
+# A Duration also converts (`as_secs_f64`), does overflow-checked arithmetic
+# (`checked_add`, `checked_sub`, `checked_mul`) and formats (`1.5s`, `250ms`).
+#
+# For elapsed-time measurement use ritzlib.instant's monotonic clock: the
+# wall clock here can jump.
 #
 # Harland: Duration and sleep, on its nanosleep; now() and now_unix_ms()
 # read the wall clock its CMOS RTC set at boot, through
 # clock_gettime(CLOCK_REALTIME).
 
+import ritzlib.fmt.digits { FMT_DEC_MAX, fmt_u64_into }
+import ritzlib.fmt.display { Display }
+import ritzlib.fmt.impls { fmt_count, fmt_show_strview, fmt_show_u64 }
+import ritzlib.fmt.writer { Writer }
+import ritzlib.int_ops { checked_add, checked_sub, checked_mul }
+import ritzlib.option { Option }
 import ritzlib.sys
 import ritzlib.timer { clock_gettime, CLOCK_REALTIME }
+pub import ritzlib.instant
 
 const TIME_EINTR: i32 = 4
 const TIME_NANOS_PER_SEC: i64 = 1000000000
+
+# Display's unit thresholds, in nanoseconds.
+const DISPLAY_NS_PER_US: u64 = 1000
+const DISPLAY_NS_PER_MS: u64 = 1000000
+const DISPLAY_NS_PER_SEC: u64 = 1000000000
 
 # A span of time, in nanoseconds (about 292 years either way).
 pub struct Duration
@@ -50,6 +65,98 @@ impl Duration
 
     pub fn as_secs(self: Duration) -> i64
         self.nanos / TIME_NANOS_PER_SEC
+
+    # `self` in seconds as an f64.
+    pub fn as_secs_f64(self: @Duration) -> f64
+        (self.nanos as f64) / (TIME_NANOS_PER_SEC as f64)
+
+    # `self + other`, or None when the sum leaves a Duration's range.
+    pub fn checked_add(self: @Duration, other: Duration) -> Option<Duration>
+        match checked_add(self.nanos, other.nanos)
+            Some(n) => Some(Duration { nanos: n })
+            None => None
+
+    # `self - other`, or None when the difference leaves a Duration's range.
+    pub fn checked_sub(self: @Duration, other: Duration) -> Option<Duration>
+        match checked_sub(self.nanos, other.nanos)
+            Some(n) => Some(Duration { nanos: n })
+            None => None
+
+    # `self * factor`, or None when the product leaves a Duration's range.
+    pub fn checked_mul(self: @Duration, factor: i64) -> Option<Duration>
+        match checked_mul(self.nanos, factor)
+            Some(n) => Some(Duration { nanos: n })
+            None => None
+
+# `1.5s`, `250ms`, `42ns`: the largest whole unit, up to three fraction
+# digits, trailing zeros trimmed. A Duration spans about 292 years either way.
+impl Display for Duration
+    fn show(self: @Duration, w: @&Writer) -> i64
+        let n: i64 = self.nanos
+        let negative: bool = n < 0
+        # Magnitude in u64: two's-complement negation keeps i64's minimum.
+        let mag: u64 = if negative then 0 -% (n as u64) else n as u64
+        var scale: u64 = 1
+        var unit: StrView = "ns"
+        if mag >= DISPLAY_NS_PER_SEC
+            scale = DISPLAY_NS_PER_SEC
+            unit = "s"
+        else if mag >= DISPLAY_NS_PER_MS
+            scale = DISPLAY_NS_PER_MS
+            unit = "ms"
+        else if mag >= DISPLAY_NS_PER_US
+            scale = DISPLAY_NS_PER_US
+            unit = "µs"
+        var count: i64 = 0
+        if negative
+            let sign: i64 = fmt_count(w.write_byte('-'), 1)
+            if sign < 0
+                return sign
+            count = count + sign
+        let whole_written: i64 = fmt_show_u64(mag / scale, w)
+        if whole_written < 0
+            return whole_written
+        count = count + whole_written
+        let rem: u64 = mag % scale
+        let frac: u64 = rem * DISPLAY_NS_PER_US / scale
+        if frac != 0
+            let dot: i64 = fmt_count(w.write_byte('.'), 1)
+            if dot < 0
+                return dot
+            count = count + dot
+            let fraction_written: i64 = write_fraction(w, frac)
+            if fraction_written < 0
+                return fraction_written
+            count = count + fraction_written
+        let unit_written: i64 = fmt_show_strview(unit, w)
+        if unit_written < 0
+            return unit_written
+        count + unit_written
+
+# The significant fraction digits, zero-padded to a fixed width:
+# 500 -> "5", 250 -> "25", 854 -> "854".
+fn write_fraction(w: @&Writer, frac: u64) -> i64
+    var value: u64 = frac
+    var width: i64 = 3
+    if frac % 100 == 0
+        value = frac / 100
+        width = 1
+    else if (frac / 10) * 10 == frac
+        value = frac / 10
+        width = 2
+    var buf: [FMT_DEC_MAX]u8
+    let digits: StrView = fmt_u64_into(@buf, value)
+    let pad: i64 = width - digits.len
+    var count: i64 = 0
+    if pad > 0
+        let zeros: i64 = fmt_count(w.write_fill('0', pad), pad)
+        if zeros < 0
+            return zeros
+        count = count + zeros
+    let written: i64 = fmt_show_strview(digits, w)
+    if written < 0
+        return written
+    count + written
 
 # standard-exempt: free-fn-method: sleep is the verb and `d` its argument; d.sleep() would read as the Duration sleeping
 # Block this thread for at least `d`. A signal does not cut it short: the
