@@ -1,0 +1,364 @@
+# test/test_fetch.ritz - the exchange over canned bytes, the redirect and
+# error mapping without a socket, and the errors fetch raises before connect.
+
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_ptr }
+import ritzlib.string { string_from }
+import ritzlib.strview { StrView }
+import ritzlib.url { Url }
+
+import http.client { Client, client_new }
+import http.message { HttpError, Method }
+import http.stream { Stream, StreamError }
+
+import lib.exit { ExitCode }
+import lib.fetch { Exchange, FetchError, exchange, fetch }
+import lib.options { Header, Options, Output }
+
+# "hello", `gzip.compress(b"hello", 9, mtime=0)` in Python.
+const GZIP_HELLO: [25]u8 = [
+    0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff,
+    0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00,
+    0x86, 0xa6, 0x10, 0x36, 0x05, 0x00, 0x00, 0x00
+]
+
+# Fixed input bytes; writes are accepted and dropped.
+struct CannedStream
+    input: Vec<u8>
+    pos: i64
+
+impl Stream for CannedStream
+    fn read(self: @&CannedStream, buf: [u8]) -> Result<i64, StreamError>
+        let left: i64 = self.input.len - self.pos
+        let room: i64 = if buf.len < left then buf.len else left
+        for i in 0..room
+            buf[i] = self.input.get(self.pos + i)
+        self.pos += room
+        Ok(room)
+
+    fn write_all(self: @&CannedStream, data: [u8]) -> Result<(), StreamError>
+        Ok(())
+
+[[test_helper]]
+fn client_from(input: Vec<u8>) -> Client<CannedStream>
+    client_new(CannedStream { input: input, pos: 0 })
+
+[[test_helper]]
+fn bytes_of(text: StrView) -> Vec<u8>
+    var out: Vec<u8> = vec_new<u8>()
+    out.push_view(text)
+    out
+
+[[test_helper]]
+fn url_of(text: StrView) -> Url
+    match Url.parse(text)
+        Ok(parsed) => parsed.normalise()
+        Err(_) =>
+            assert false, "the URL should parse"
+            Url.parse("/").unwrap()
+
+[[test_helper]]
+fn default_opts() -> Options
+    Options {
+        url: "", output: Output.Stdout,
+        headers: vec_new<Header>(), head: false, silent: false,
+        verbose: false, compressed: false, fail_on_status: false,
+        max_time_ms: None, max_redirects: 10,
+    }
+
+# ============================================================================
+# One exchange over canned bytes
+# ============================================================================
+
+[[test]]
+fn test_exchange_reads_a_content_length_body() -> i32
+    let input = bytes_of("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")
+    let client: Client<CannedStream> = client_from(input)
+    let url = url_of("http://127.0.0.1/")
+    let opts = default_opts()
+    match exchange(client, @url, Method.Get, @opts)
+        Ok(result) =>
+            match result
+                Exchange.Reply { status, head, body } =>
+                    assert status == 200, "status"
+                    assert head.starts_with("HTTP/1.1 200"), "head"
+                    assert body.as_view().eq("hello"), "body"
+                _ =>
+                    assert false, "a 200 exchange is a reply"
+                    pass
+        Err(_) =>
+            assert false, "the 200 exchange succeeds"
+            pass
+    0
+
+[[test]]
+fn test_exchange_decodes_a_chunked_body() -> i32
+    var input: Vec<u8> = vec_new<u8>()
+    input.push_view("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+    input.push_view("5\r\nhello\r\n0\r\n\r\n")
+    let client: Client<CannedStream> = client_from(input)
+    let url = url_of("http://127.0.0.1/")
+    let opts = default_opts()
+    match exchange(client, @url, Method.Get, @opts)
+        Ok(result) =>
+            match result
+                Exchange.Reply { status, head, body } =>
+                    assert status == 200, "status"
+                    assert head.contains("chunked"), "chunked head"
+                    assert body.as_view().eq("hello"), "chunked body"
+                _ =>
+                    assert false, "a chunked 200 exchange is a reply"
+                    pass
+        Err(_) =>
+            assert false, "the chunked exchange succeeds"
+            pass
+    0
+
+[[test]]
+fn test_exchange_decodes_a_gzip_body() -> i32
+    var input: Vec<u8> = vec_new<u8>()
+    input.push_view("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 25\r\n\r\n")
+    input.push_span(span_from_ptr<u8>(@GZIP_HELLO[0], 25))
+    let client: Client<CannedStream> = client_from(input)
+    let url = url_of("http://127.0.0.1/")
+    let opts = default_opts()
+    match exchange(client, @url, Method.Get, @opts)
+        Ok(result) =>
+            match result
+                Exchange.Reply { status, head, body } =>
+                    assert status == 200, "status"
+                    assert head.contains("Content-Encoding: gzip"), "gzip head"
+                    assert body.as_view().eq("hello"), "gzip is undone"
+                _ =>
+                    assert false, "a gzip 200 exchange is a reply"
+                    pass
+        Err(_) =>
+            assert false, "the gzip exchange succeeds"
+            pass
+    0
+
+[[test]]
+fn test_exchange_head_reads_no_body() -> i32
+    let input = bytes_of("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n")
+    let client: Client<CannedStream> = client_from(input)
+    let url = url_of("http://127.0.0.1/")
+    let opts = default_opts()
+    match exchange(client, @url, Method.Head, @opts)
+        Ok(result) =>
+            match result
+                Exchange.Reply { status, head, body } =>
+                    assert status == 200, "status"
+                    assert head.starts_with("HTTP/1.1 200"), "head"
+                    assert body.is_empty(), "HEAD has no body"
+                _ =>
+                    assert false, "a HEAD exchange is a reply"
+                    pass
+        Err(_) =>
+            assert false, "the HEAD exchange succeeds"
+            pass
+    0
+
+[[test]]
+fn test_exchange_returns_a_redirect_before_the_body() -> i32
+    let input = bytes_of("HTTP/1.1 301 Moved\r\nLocation: /next\r\nContent-Length: 0\r\n\r\n")
+    let client: Client<CannedStream> = client_from(input)
+    let url = url_of("http://127.0.0.1/")
+    let opts = default_opts()
+    match exchange(client, @url, Method.Get, @opts)
+        Ok(result) =>
+            match result
+                Exchange.Redirect { status, location } =>
+                    assert status == 301, "status"
+                    assert location.as_view().eq("/next"), "Location"
+                _ =>
+                    assert false, "a 301 with a Location is a redirect"
+                    pass
+        Err(_) =>
+            assert false, "the 301 exchange succeeds"
+            pass
+    0
+
+[[test]]
+fn test_exchange_keeps_a_404_body() -> i32
+    let input = bytes_of("HTTP/1.1 404 Not Found\r\nContent-Length: 7\r\n\r\nmissing")
+    let client: Client<CannedStream> = client_from(input)
+    let url = url_of("http://127.0.0.1/")
+    let opts = default_opts()
+    match exchange(client, @url, Method.Get, @opts)
+        Ok(result) =>
+            match result
+                Exchange.Reply { status, head, body } =>
+                    assert status == 404, "status"
+                    assert head.starts_with("HTTP/1.1 404"), "head"
+                    assert body.as_view().eq("missing"), "the error body is read"
+                _ =>
+                    assert false, "a 404 exchange is a reply"
+                    pass
+        Err(_) =>
+            assert false, "the 404 exchange succeeds"
+            pass
+    0
+
+[[test]]
+fn test_exchange_reports_a_malformed_head() -> i32
+    let input = bytes_of("NOT A STATUS LINE\r\n\r\n")
+    let client: Client<CannedStream> = client_from(input)
+    let url = url_of("http://127.0.0.1/")
+    let opts = default_opts()
+    match exchange(client, @url, Method.Get, @opts)
+        Err(why) =>
+            match why
+                FetchError.Protocol(_) => pass
+                _ =>
+                    assert false, "a malformed status line is a protocol error"
+                    pass
+        Ok(_) =>
+            assert false, "a malformed status line is not accepted"
+            pass
+    0
+
+[[test_helper]]
+fn code_of(why: FetchError) -> i32
+    why.exit_code().code()
+
+# ============================================================================
+# Exit-code mapping
+# ============================================================================
+
+[[test]]
+fn test_exit_code_maps_every_failure() -> i32
+    assert code_of(FetchError.BadUrl(string_from("x"))) == 2, "bad URL is usage"
+    assert code_of(FetchError.UnsupportedScheme(string_from("ftp"))) == 2, "scheme is usage"
+    assert code_of(FetchError.HttpsUnsupported) == 2, "https is usage"
+    assert code_of(FetchError.NoAuthority) == 2, "no host is usage"
+    assert code_of(FetchError.BadRedirect(string_from("x"))) == 8, "bad Location is protocol"
+    assert code_of(FetchError.Unresolved(string_from("h"))) == 6, "a name is resolve"
+    assert code_of(FetchError.UnsupportedAddress) == 7, "IPv6 is connect"
+    let refused = code_of(FetchError.Connect(StreamError.Failed(Errno.ConnRefused)))
+    assert refused == 7, "refused is connect"
+    assert code_of(FetchError.Protocol(HttpError.BadStatusLine)) == 8, "HTTP parse is protocol"
+    assert code_of(FetchError.TooManyRedirects(10)) == 8, "redirect cap is protocol"
+    assert code_of(FetchError.TooLarge(16)) == 8, "an oversized body is protocol"
+    assert code_of(FetchError.HttpStatus(404)) == 22, "--fail is http status"
+    assert code_of(FetchError.Decode(string_from("x"))) == 8, "decode is protocol"
+    0
+
+[[test]]
+fn test_exit_code_maps_a_timeout() -> i32
+    assert code_of(FetchError.Connect(StreamError.Failed(Errno.TimedOut))) == 28, "connect timeout"
+    let again = StreamError.Failed(Errno.Again)
+    let read_timeout = code_of(FetchError.Protocol(HttpError.Io(again)))
+    assert read_timeout == 28, "read timeout is EAGAIN"
+    let parse_failure = code_of(FetchError.Protocol(HttpError.BadStatusLine))
+    assert parse_failure == 8, "a plain parse failure is not a timeout"
+    0
+
+[[test]]
+fn test_describe_names_the_failure() -> i32
+    let https: FetchError = FetchError.HttpsUnsupported
+    assert https.describe().eq("HTTPS not yet supported (G7)"), "https"
+    let name = FetchError.Unresolved(string_from("example.com")).describe()
+    assert name.contains("cannot resolve 'example.com'"), "a name explains resolution"
+    let again = StreamError.Failed(Errno.Again)
+    let timeout = FetchError.Protocol(HttpError.Io(again)).describe()
+    assert timeout.eq("timed out"), "EAGAIN reads as a timeout"
+    0
+
+# ============================================================================
+# Errors raised before any socket
+# ============================================================================
+
+[[test]]
+fn test_fetch_refuses_https() -> i32
+    let opts = default_opts()
+    match fetch("https://127.0.0.1/", @opts)
+        Err(why) =>
+            match why
+                FetchError.HttpsUnsupported => pass
+                _ =>
+                    assert false, "https is refused with its own error"
+                    pass
+        Ok(_) =>
+            assert false, "https is not fetched"
+            pass
+    0
+
+[[test]]
+fn test_fetch_refuses_a_name_host() -> i32
+    let opts = default_opts()
+    match fetch("http://example.com/", @opts)
+        Err(why) =>
+            match why
+                FetchError.Unresolved(host) =>
+                    assert host.eq("example.com"), "the name is reported"
+                _ =>
+                    assert false, "a reg-name has no resolver yet"
+                    pass
+        Ok(_) =>
+            assert false, "a reg-name is not fetched"
+            pass
+    0
+
+[[test]]
+fn test_fetch_refuses_another_scheme() -> i32
+    let opts = default_opts()
+    match fetch("ftp://127.0.0.1/", @opts)
+        Err(why) =>
+            match why
+                FetchError.UnsupportedScheme(scheme) =>
+                    assert scheme.eq("ftp"), "the scheme is reported"
+                _ =>
+                    assert false, "ftp is not http"
+                    pass
+        Ok(_) =>
+            assert false, "ftp is not fetched"
+            pass
+    0
+
+[[test]]
+fn test_fetch_refuses_ipv6_before_connect() -> i32
+    let opts = default_opts()
+    match fetch("http://[::1]/", @opts)
+        Err(why) =>
+            match why
+                FetchError.UnsupportedAddress => pass
+                _ =>
+                    assert false, "IPv6 has no transport yet"
+                    pass
+        Ok(_) =>
+            assert false, "IPv6 is not fetched"
+            pass
+    0
+
+[[test]]
+fn test_fetch_refuses_a_malformed_url() -> i32
+    let opts = default_opts()
+    match fetch("http://[::1", @opts)
+        Err(why) =>
+            match why
+                FetchError.BadUrl(_) => pass
+                _ =>
+                    assert false, "an unclosed bracket is a bad URL"
+                    pass
+        Ok(_) =>
+            assert false, "a malformed URL is not fetched"
+            pass
+    0
+
+[[test]]
+fn test_fetch_refuses_a_relative_url() -> i32
+    let opts = default_opts()
+    match fetch("/relative", @opts)
+        Err(why) =>
+            match why
+                FetchError.NoAuthority => pass
+                _ =>
+                    assert false, "a relative reference has no host"
+                    pass
+        Ok(_) =>
+            assert false, "a relative reference is not fetched"
+            pass
+    0

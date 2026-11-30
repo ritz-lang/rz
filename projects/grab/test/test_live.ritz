@@ -1,0 +1,197 @@
+# test/test_live.ritz - grab against a real HTTP server on 127.0.0.1.
+#
+# One Python fixture (test/fixture_server.py) prints the port it bound and
+# serves fixed endpoints. The cases: a 200 body, chunked, gzip, a redirect
+# chain, a redirect loop that hits the cap, 404 with and without --fail,
+# HEAD, an atomic -o write and a slow server against --max-time. No public
+# URL is touched.
+
+import ritzlib.fs { read_file, unlink }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.process { Process, spawn }
+import ritzlib.span { span_from_ptr }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { sandbox_path }
+
+import lib.exit { ExitCode }
+import lib.fetch { FetchError, fetch }
+import lib.options { Header, Options, Output }
+import lib.output { Destination }
+
+[[test_helper]]
+fn default_opts() -> Options
+    Options {
+        url: "", output: Output.Stdout,
+        headers: vec_new<Header>(), head: false, silent: false,
+        verbose: false, compressed: false, fail_on_status: false,
+        max_time_ms: None, max_redirects: 10,
+    }
+
+[[test_helper]]
+fn with_path(base: @String, path: StrView) -> String
+    var out: String = base.clone()
+    out.push_str(path)
+    out
+
+[[test]]
+fn test_live_plain_http_endpoints() -> i32
+    let argv: [1]StrView = ["test/fixture_server.py"]
+    var child: Process = match spawn("python3", span_from_ptr<StrView>(@argv[0], 1))
+        Ok(process) => process
+        Err(_) =>
+            assert false, "python3 runs the fixture server"
+            return 1
+    let port_line: Vec<u8> = child.read_line()
+    let port: i64 = port_line.as_view().trim().parse_i64().unwrap_or(0)
+    assert port > 0, "the fixture prints its port"
+    var base: String = string_from("http://127.0.0.1:")
+    base.push_i64(port)
+
+    # A plain 200 body.
+    let body_url = with_path(@base, "/body")
+    let plain = default_opts()
+    match fetch(body_url.as_view(), @plain)
+        Ok(result) =>
+            assert result.status == 200, "200 status"
+            assert result.body.as_view().eq("hello grab\n"), "the body"
+        Err(_) =>
+            assert false, "the 200 body should fetch"
+            pass
+
+    # A chunked body, decoded by http's client.
+    let chunked_url = with_path(@base, "/chunked")
+    match fetch(chunked_url.as_view(), @plain)
+        Ok(result) =>
+            assert result.body.as_view().eq("hello grab\n"), "the chunked body"
+            pass
+        Err(_) =>
+            assert false, "the chunked body should fetch"
+            pass
+
+    # A gzip body, decoded by squeeze.
+    let gzip_url = with_path(@base, "/gzip")
+    match fetch(gzip_url.as_view(), @plain)
+        Ok(result) =>
+            assert result.body.as_view().eq("gzipped body\n"), "the gzip body"
+            pass
+        Err(_) =>
+            assert false, "the gzip body should fetch"
+            pass
+
+    # A redirect chain ends on the body.
+    let redirect_url = with_path(@base, "/redirect1")
+    match fetch(redirect_url.as_view(), @plain)
+        Ok(result) =>
+            assert result.body.as_view().eq("hello grab\n"), "the redirected body"
+            let final = result.final_url.to_string()
+            assert final.as_view().contains("/body"), "the final URL is the 200 one"
+        Err(_) =>
+            assert false, "the redirect chain should fetch"
+            pass
+
+    # A redirect loop hits the cap.
+    let loop_url = with_path(@base, "/loop")
+    match fetch(loop_url.as_view(), @plain)
+        Err(why) =>
+            match why
+                FetchError.TooManyRedirects(limit) =>
+                    assert limit == 10, "the default cap"
+                _ =>
+                    assert false, "a redirect loop is refused"
+                    pass
+        Ok(_) =>
+            assert false, "a redirect loop does not succeed"
+            pass
+
+    # 404 without --fail is a normal reply.
+    let missing_url = with_path(@base, "/notfound")
+    match fetch(missing_url.as_view(), @plain)
+        Ok(result) =>
+            assert result.status == 404, "404 status"
+            assert result.body.as_view().eq("missing\n"), "the 404 body"
+        Err(_) =>
+            assert false, "a 404 without --fail is a reply"
+            pass
+
+    # 404 with --fail is an error.
+    var failing = default_opts()
+    failing.fail_on_status = true
+    match fetch(missing_url.as_view(), @failing)
+        Err(why) =>
+            match why
+                FetchError.HttpStatus(code) =>
+                    assert code == 404, "the failing status"
+                _ =>
+                    assert false, "--fail turns a 404 into an error"
+                    pass
+        Ok(_) =>
+            assert false, "--fail refuses the 404"
+            pass
+
+    # HEAD returns the head and no body.
+    var heading = default_opts()
+    heading.head = true
+    let head_url = with_path(@base, "/head")
+    match fetch(head_url.as_view(), @heading)
+        Ok(result) =>
+            assert result.status == 200, "HEAD status"
+            assert result.head.starts_with("HTTP/1.1 200"), "the head"
+            assert result.body.is_empty(), "HEAD has no body"
+        Err(_) =>
+            assert false, "HEAD should fetch"
+            pass
+
+    # A slow server trips --max-time.
+    var timed = default_opts()
+    timed.max_time_ms = Some(1000)
+    let slow_url = with_path(@base, "/slow")
+    let timed_out: ExitCode = ExitCode.TimedOut
+    match fetch(slow_url.as_view(), @timed)
+        Err(why) =>
+            let code: ExitCode = why.exit_code()
+            assert code.code() == timed_out.code(), "the timeout code"
+            pass
+        Ok(_) =>
+            assert false, "the slow server times out"
+            pass
+
+    # A body over the cap is refused, not buffered whole.
+    let huge_url = with_path(@base, "/huge")
+    match fetch(huge_url.as_view(), @plain)
+        Err(why) =>
+            match why
+                FetchError.TooLarge(limit) =>
+                    assert limit > 0, "the cap is named"
+                _ =>
+                    assert false, "an oversized body is refused"
+                    pass
+        Ok(_) =>
+            assert false, "an oversized body is not buffered"
+            pass
+
+    # -o writes the body atomically.
+    let out_path: String = sandbox_path("grab_live", ".out")
+    unlink(out_path.as_view())
+    match fetch(body_url.as_view(), @plain)
+        Ok(result) =>
+            match Destination.File(out_path.clone()).write(result.body.as_view().as_bytes())
+                Ok(_) => pass
+                Err(_) =>
+                    assert false, "the body writes"
+                    pass
+            match read_file(out_path.as_view())
+                Ok(text) =>
+                    assert text.eq("hello grab\n"), "the file holds the body"
+                    pass
+                Err(_) =>
+                    assert false, "the body reads back"
+                    pass
+        Err(_) =>
+            assert false, "the 200 body should fetch for -o"
+            pass
+    unlink(out_path.as_view())
+
+    child.cleanup()
+    0

@@ -1,0 +1,138 @@
+# lib/protocol.ritz - the pure parts of a grab fetch.
+#
+# Nothing here touches a socket or a file: a URL is turned into a request
+# target and Host field, a response head is rendered for `-I`, a redirect
+# status is classified, a file name is taken from a URL, and a body is
+# decoded by its Content-Encoding. `lib.fetch` is the part that moves bytes.
+
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new, string_with_cap }
+import ritzlib.strview { StrView }
+import ritzlib.url { Url }
+import ritzlib.net_addr { IpAddr }
+
+import http.content_encoding {
+    ContentEncoding, ContentEncodingError, parse_content_encoding,
+}
+import http.message { Headers, Method, Version }
+
+# The origin-form request target: the path, "/" when it is empty, then the
+# query when there is one. The fragment never goes on the wire.
+pub fn request_target(url: @Url) -> String
+    var out: String = string_new()
+    let path: StrView = url.path()
+    if path.is_empty()
+        out.push_str("/")
+    else if path.starts_with("/")
+        out.push_str(path)
+    else
+        out.push('/')
+        out.push_str(path)
+    match url.query()
+        Some(query) =>
+            out.push('?')
+            out.push_str(query)
+        None => pass
+    out
+
+# The Host field: the host in canonical text, bracketed for an IPv6 literal,
+# with a non-default port. The port a scheme uses by default is left off.
+pub fn host_header(url: @Url) -> String
+    var out: String = string_new()
+    match url.host_addr()
+        Some(ip) =>
+            match ip
+                IpAddr.V4(v4) =>
+                    let text: String = v4.to_string()
+                    out.push_str(text.as_view())
+                IpAddr.V6(v6) =>
+                    let text: String = v6.to_string()
+                    out.push('[')
+                    out.push_str(text.as_view())
+                    out.push(']')
+        None =>
+            match url.host_name()
+                Some(name) => out.push_str(name)
+                None => pass
+    match url.port()
+        Some(port) =>
+            if port != 80
+                out.push(':')
+                out.push_i64(port as i64)
+        None => pass
+    out
+
+# Whether `status` asks the client to follow a Location.
+pub fn redirect_status(status: u16) -> bool
+    status == 301 or status == 302 or status == 303 or status == 307 or status == 308
+
+# The method to use after a redirect. 303 asks for a GET in place of any
+# method but HEAD; 301, 302, 307 and 308 keep it. grab only sends GET and
+# HEAD, so in practice this changes nothing, but the rule is stated once.
+pub fn redirect_method(status: u16, method: Method) -> Method
+    if status == 303 and not method.is_head()
+        Method.Get
+    else
+        method
+
+# The last segment of the URL path, for -O, or None when the path has none
+# ("/", "/dir/", "." or ".."). The name is returned undecoded: a percent
+# escape stays escaped so a '%2F' cannot smuggle a directory separator in.
+pub fn derive_output_name(url: @Url) -> Option<String>
+    let path: StrView = url.path()
+    if path.is_empty()
+        return None
+    let slash: i64 = path.rfind("/")
+    let name: StrView = if slash < path.len then path.skip(slash + 1) else path
+    if name.is_empty() or name.eq(".") or name.eq("..")
+        return None
+    Some(String.from(name))
+
+# The response head as it arrived, for -I and -v: status line, every field
+# in order, then the empty line.
+pub fn render_head(version: Version, status: u16, reason: StrView, headers: @Headers) -> String
+    var out: String = string_with_cap(128)
+    match version
+        Version.Http10 => out.push_str("HTTP/1.0 ")
+        Version.Http11 => out.push_str("HTTP/1.1 ")
+    out.push_i64(status as i64)
+    out.push(' ')
+    out.push_str(reason)
+    out.push_str("\r\n")
+    for i in 0..headers.len()
+        out.push_str(headers.name_at(i))
+        out.push_str(": ")
+        out.push_str(headers.value_at(i))
+        out.push_str("\r\n")
+    out.push_str("\r\n")
+    out
+
+# Undo `coding` on `body`. An absent coding and an empty body are both
+# returned unchanged; a coding squeeze cannot decode is the error.
+pub fn decode_content(
+    coding: Option<StrView>,
+    body: Vec<u8>
+) -> Result<Vec<u8>, ContentEncodingError>
+    if body.is_empty()
+        return Ok(body)
+    match coding
+        Some(text) => decode_body(parse_content_encoding(text)?, body)
+        None => Ok(body)
+
+# Decode `body` with the coding `parse_content_encoding` named.
+fn decode_body(encoding: ContentEncoding, body: Vec<u8>) -> Result<Vec<u8>, ContentEncodingError>
+    encoding.decode(body.as_view().as_bytes())
+
+# One line describing why a body was not decoded, owned so it can outlive
+# the header text the error viewed.
+pub fn describe_encoding_error(e: ContentEncodingError) -> String
+    match e
+        ContentEncodingError.Unsupported(coding) =>
+            var out: String = string_new()
+            out.push_str("unsupported Content-Encoding '")
+            out.push_str(coding)
+            out.push('\'')
+            out
+        ContentEncodingError.Decode(_) => string_from("malformed compressed body")
