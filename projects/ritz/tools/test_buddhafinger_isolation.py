@@ -34,7 +34,7 @@ from pathlib import Path
 import pytest
 
 WORKSPACE = Path(__file__).resolve().parents[3]
-RZ_PATH = WORKSPACE / "rz"
+RZ_PATH = WORKSPACE / "rz0"
 PKG_REL = "projects/buddhafinger"
 PKG = WORKSPACE / PKG_REL
 ENTRY = f"make -C {PKG_REL} test"

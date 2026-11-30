@@ -2,8 +2,9 @@
 
 A complete systems programming ecosystem built from scratch in the **Ritz language**, which compiles to LLVM IR with no libc (direct Linux syscalls only).
 
-`./rz list` is the authoritative project list — it reports **26** buildable
-projects. `projects/ritzlib` (a symlink into `projects/ritz/ritzlib`) and
+`./rz0 list` is the authoritative project list — it reads `rz.toml`'s
+members; `./rz list` prints the native top-level summary.
+`projects/ritzlib` (a symlink into `projects/ritz/ritzlib`) and
 `projects/larb` (documentation only) are deliberately excluded.
 
 Counts and status below are measured, with the date. Where a number would go
@@ -17,7 +18,7 @@ stale, the command to regenerate it is given instead.
 | **ritzlib** | Standard library, inside `projects/ritz/ritzlib` (sys, io, memory, async, collections, …) |
 | **ritzunit** | Unit testing framework with ELF symbol auto-discovery and fork-based isolation |
 | **ritz-lsp** | Language Server Protocol implementation with Vim/coc.nvim integration |
-| **rzrz** | `rz` reimplemented in Ritz — see [docs/STACK_MATRIX.md](docs/STACK_MATRIX.md) |
+| **rz** | The Ritz-native workspace CLI (`projects/rz`) — see [docs/STACK_MATRIX.md](docs/STACK_MATRIX.md) |
 | **larb** | Language Architecture Review Board — specs, design decisions, RFCs (docs only, not a build target) |
 
 ## Core Libraries
@@ -72,7 +73,9 @@ stale, the command to regenerate it is given instead.
 
 ## Workspace Tooling
 
-- **`rz`** — Python CLI for building, testing, running, and managing projects
+- **`rz`** — POSIX-sh dispatcher at the workspace root: per command it runs
+  the Ritz `rz` (native) or the Python `rz0`, from `tools/rz-routes`
+- **`rz0`** — Python CLI for building, testing, running, and managing projects
 - **`rz.toml`** — Workspace manifest: member projects and build settings
 - **`known-failures/`** — every failure any gate excuses, one `<agast>.toml`
   per ticket, read by `projects/ritz/tools/known_failures.py` (AGAST #1834)
@@ -134,7 +137,7 @@ vacuously:
 | iris | 0 | 30 passed, 3 files |
 | ritzunit | 0 | 27 passed, 6 files |
 | rzsh | 0 | 15 passed, 3 files |
-| rzrz | 0 | 4 passed, 1 file |
+| rz | 0 | 7 passed, 1 file |
 | ritz | 0 | 11 passed, 2 files — **not the compiler suite**, see above |
 | **spire** | **1** | 13 passed, **10 compile-failed** of 12: missing `spire.http.*` / `spire.app` modules, `headers_get` arity drift, unknown `clock_gettime` / `uuid_to_str` |
 | **prism** | **1** | 14 passed, **6 compile-failed** of 9: parse error at `test/test_text_rendering.ritz:92:26` |

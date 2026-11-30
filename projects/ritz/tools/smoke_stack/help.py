@@ -45,7 +45,7 @@ def linux_bins() -> tuple[list[Bin], dict[str, str]]:
     """Every buildable Linux [[bin]] in the workspace, from the same member
     discovery and binary planning `./rz build --all` uses, plus the
     {project: cite} of the `build` known-failures (known-failures/, AGAST #1834) (those are not built)."""
-    rz = _load("rz_cli_2456", REPO / "rz")
+    rz = _load("rz_cli_2456", REPO / "rz0")
     if str(PROJECTS / "ritz") not in sys.path:
         sys.path.insert(0, str(PROJECTS / "ritz"))  # build.py imports cache, cas, ...
     build = _load("ritz_buildpy_2456", PROJECTS / "ritz" / "build.py")

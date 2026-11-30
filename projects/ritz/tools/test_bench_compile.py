@@ -191,7 +191,7 @@ def test_defaults_sweep_all_three_compilers_and_six_projects(fake):
     r = run(fake, "--dry-run")
     assert r.returncode == 0, r.stderr
     assert "compilers: ritz0 ritz1 ritz1_selfhosted" in r.stderr
-    assert "projects: zeus rzrz tome valet mausoleum nexus" in r.stderr
+    assert "projects: zeus rz tome valet mausoleum nexus" in r.stderr
     assert not (fake / "rz.log").exists(), "--dry-run must build nothing"
 
 

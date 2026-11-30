@@ -3,17 +3,17 @@
 
     python3 projects/builder/stage_tree.py <checkout> <dest>
 
-<dest> becomes a workspace root that `./rz build|test <pkg> --compiler
+<dest> becomes a workspace root that `./rz0 build|test <pkg> --compiler
 ritz1_selfhosted` runs in.  What goes in, and why, is the survey in
 projects/builder/README.md; in short:
 
-- rz, known-failures/*.toml (rz's build verdicts read them), and an rz.toml
+- rz0, known-failures/*.toml (its build verdicts read them), and an rz.toml
   written from the checkout's (write_workspace);
-- the Python modules `rz build` and `rz test` import under ritz1_selfhosted,
+- the Python modules `rz0 build` and `rz0 test` import under ritz1_selfhosted,
   traced with an audit hook (README, "Python");
 - ritzlib and the runtime shims, without their tests;
 - every package another package names as a path dependency, plus ritzunit
-  (which `rz test` links into every test binary) and the harland kernel
+  (which `rz0 test` links into every test binary) and the harland kernel
   (nothing path-depends on the package itself; the entrypoint builds its
   ELF): its ritz.toml and its sources (.ritz, linker scripts, .s, .ll),
   no tests, docs or examples;
@@ -35,13 +35,13 @@ import tomllib
 from collections.abc import Callable, Iterable
 from pathlib import Path
 
-# rz and the modules it imports in-process or runs as a child, traced while
-# `rz build --all` and `rz test` ran under ritz1_selfhosted.  build_pipeline
+# rz0 and the modules it imports in-process or runs as a child, traced while
+# `rz0 build --all` and `rz0 test` ran under ritz1_selfhosted.  build_pipeline
 # imports ritz0/module_interface for its interface hashes, and runs
 # ritz0/list_deps.py for the import graph, so ritz0's front end ships; its
 # back end (emitter_llvmlite and the rest) does not.
 PYTHON_FILES = [
-    "rz",
+    "rz0",
     "projects/ritz/bounded_run.py",
     "projects/ritz/build.py",
     "projects/ritz/build_cli.py",

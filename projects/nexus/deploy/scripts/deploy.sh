@@ -38,15 +38,15 @@ build_binaries() {
 
     # Build mausoleum
     log "Building mausoleum..."
-    python3 projects/ritz/build.py build projects/mausoleum --release --no-cache 2>&1 | tail -5
+    ./rz0 build projects/mausoleum --release --no-cache 2>&1 | tail -5
 
     # Build zeus
     log "Building zeus..."
-    python3 projects/ritz/build.py build projects/zeus --release --no-cache 2>&1 | tail -5
+    ./rz0 build projects/zeus --release --no-cache 2>&1 | tail -5
 
     # Build nexus
     log "Building nexus..."
-    python3 projects/ritz/build.py build projects/nexus --release --no-cache 2>&1 | tail -5
+    ./rz0 build projects/nexus --release --no-cache 2>&1 | tail -5
 
     # Verify binaries exist
     if [[ ! -f "projects/mausoleum/build/release/mausoleum" ]]; then

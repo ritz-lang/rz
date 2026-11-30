@@ -86,7 +86,12 @@
 #                                        test_ci_msix_boot.py after a car
 #                                        changed test_msix_boot.sh, which
 #                                        planned pkg:harland alone)
-#   rz, rz.toml                          build-all
+#   rz                                   build-all, pkg:rz (the dispatcher,
+#                                        and the tests that pin it)
+#   rz0                                  tools-unit, build-all (the Python
+#                                        CLI tools/ tests load as a module)
+#   tools/rz-routes                      pkg:rz (the routing table)
+#   rz.toml                              build-all
 #   anything else (.github, known-failures)  nothing of its own; the
 #                                        train's full gate covers it
 # tools-ratchets, every diff (AGAST #4672): the guards and ratchets, `make
@@ -267,7 +272,10 @@ targets_of() {
                                   fi
                                   echo "pkg:${rest%%/*}"
                                   pkg_of "$p" ;;
-        rz|rz.toml)               echo build-all ;;
+        rz)                       echo build-all; echo pkg:rz ;;
+        rz0)                      echo tools-unit; echo build-all ;;
+        tools/rz-routes)          echo pkg:rz ;;
+        rz.toml)                  echo build-all ;;
     esac
 }
 
@@ -288,7 +296,7 @@ ORDER=(smoke doc-examples tools-ratchets suite-count harness-selftest ritzlib ri
 # plan_targets <range...>: every target for the diff, smoke first, in ORDER,
 # then ci:/entry:/pkg:/skill: targets sorted.
 plan_targets() {
-    local files t o extra=() tip last
+    local files t o p extra=() tip last
     local -A want=()
     files="$(git -C "$ROOT" diff --name-only "$@")" || die "bad range: $*"
     # The commit whose tree says where packages are (pkg_of): the range's
@@ -311,6 +319,21 @@ plan_targets() {
         [[ -n "$f" ]] || continue
         while IFS= read -r t; do [[ -n "$t" ]] && want[$t]=1; done < <(targets_of "$f")
     done <<<"$files"
+    # A deleted package (a rename: projects/rzrz -> projects/rz, AGAST #5101)
+    # still appears in the diff as `projects/rzrz/...`, and targets_of maps
+    # it to pkg:rzrz, which has no directory at the tip and would fail. Drop
+    # a pkg:/entry: target whose package directory the tip's tree lacks; the
+    # added path's target (pkg:rz) is planned on its own. (Directory, not
+    # ritz.toml: the planner's own tests use packages with no manifest.)
+    # `check` runs this same planner, so the room's quote and rz agree.
+    for t in "${!want[@]}"; do
+        case "$t" in
+            pkg:*|entry:*)
+                p="${t#pkg:}"; p="${p#entry:}"
+                git -C "$ROOT" cat-file -e "$tip:projects/$p" 2>/dev/null \
+                    || unset 'want[$t]' ;;
+        esac
+    done
     # tools-unit runs all of tools/ (#4587) and unit all of ritz0, its
     # -m inproc half included (#4622): both, and the ratchets are covered.
     [[ -z "${want[tools-unit]:-}" || -z "${want[unit]:-}" ]] || unset 'want[tools-ratchets]'

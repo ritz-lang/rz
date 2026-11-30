@@ -31,7 +31,7 @@ from types import SimpleNamespace
 
 import pytest
 
-RZ_PATH = Path(__file__).resolve().parents[3] / "rz"
+RZ_PATH = Path(__file__).resolve().parents[3] / "rz0"
 WORKSPACE = RZ_PATH.parent
 
 

@@ -34,7 +34,7 @@ from pathlib import Path
 import pytest
 
 # rz is an extensionless executable script three levels up from tools/.
-RZ_PATH = Path(__file__).resolve().parents[3] / "rz"
+RZ_PATH = Path(__file__).resolve().parents[3] / "rz0"
 
 
 @pytest.fixture(scope="module")
@@ -320,3 +320,29 @@ class TestSurvey:
         rc, calls = self.run(rz, monkeypatch, argv)
         assert rc == 1 and calls == []
         assert "--survey runs rllvm's survey" in capsys.readouterr().err
+
+
+class TestBuildFlags:
+    """`rz0 build` passes build.py's -g/--no-cache through (AGAST #5101).
+
+    regen.sh keeps the .ll files and deploy.sh refuses the cache; both used
+    to call `python3 build.py build ... -g --no-cache` directly. They now go
+    through rz0, which must forward those switches unchanged.
+    """
+
+    @pytest.mark.unit
+    def test_build_parser_accepts_debug_and_no_cache(self, rz):
+        ns = rz.build_parser().parse_args(["build", "p", "-g", "--no-cache"])
+        assert ns.debug and ns.no_cache
+
+    @pytest.mark.unit
+    def test_build_forwards_debug_and_no_cache(self, rz, monkeypatch):
+        seen = {}
+        monkeypatch.setattr(rz, "_resolve_or_report", lambda arg: arg)
+        monkeypatch.setattr(
+            rz, "run_build_many",
+            lambda projects, extra: seen.update(projects=projects, extra=list(extra)) or 0)
+        args = rz.build_parser().parse_args(["build", "p", "-g", "--no-cache"])
+        assert rz.cmd_build(args) == 0
+        assert seen["projects"] == ["p"]
+        assert seen["extra"] == ["--compiler", "ritz0", "--debug", "--no-cache"]

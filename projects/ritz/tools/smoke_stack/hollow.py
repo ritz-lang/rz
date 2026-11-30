@@ -1,4 +1,4 @@
-"""hollow entry points (#2460): sage, goliath, rzrz and ritz-lsp must not
+"""hollow entry points (#2460): sage, goliath, rz and ritz-lsp must not
 report success for work they did not do."""
 
 from __future__ import annotations
@@ -63,13 +63,13 @@ def goliath_unknown(work: Path) -> None:
         raise CheckFailed(f"unknown command, exit 0: {short(res.stdout, 80)}")
 
 
-def rzrz_sub(sub: str) -> None:
-    # rzrz: a subcommand on a project that does not exist did no work, so it
+def rz_sub(sub: str) -> None:
+    # rz: a subcommand on a project that does not exist did no work, so it
     # must not exit 0, whether it is implemented or honestly "not implemented".
-    rzrz = binary("rzrz/build/debug/rzrz")
-    res = run_cmd([str(rzrz), sub, "no-such-project-2456"], REPO)
+    rz = binary("rz/build/debug/rz")
+    res = run_cmd([str(rz), sub, "no-such-project-2456"], REPO)
     if res.returncode == 0:
-        raise CheckFailed(f"rzrz {sub} no-such-project -> exit 0: {short(res.stdout, 80)}")
+        raise CheckFailed(f"rz {sub} no-such-project -> exit 0: {short(res.stdout, 80)}")
 
 
 @dataclass
@@ -115,7 +115,7 @@ def suite_hollow(r: Reporter, tmp: Path) -> None:
     r.run("hollow.sage_no_false_success", partial(sage_no_false_success, work))
     r.run("hollow.goliath_unknown_command", partial(goliath_unknown, work))
     for sub in ("test", "run", "clean"):
-        r.run(f"hollow.rzrz_{sub}", partial(rzrz_sub, sub))
+        r.run(f"hollow.rz_{sub}", partial(rz_sub, sub))
     ctx = LspCtx(work)
     ctx.path.write_text(LSP_SRC)
     r.run("hollow.lsp_hover", partial(lsp_cap, ctx, "hoverProvider", 2, "hover"))

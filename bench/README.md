@@ -97,7 +97,7 @@ what it costs to build, under each of the three compilers: **ritz0**
 (ritz1 built by itself).
 
 ```sh
-# Every compiler, the default projects (zeus rzrz tome valet mausoleum nexus)
+# Every compiler, the default projects (zeus rz tome valet mausoleum nexus)
 ./bench/compile.sh
 
 # ritz0 vs ritz1 only, three samples each, JSON alongside the table

@@ -415,7 +415,7 @@ def test_rz_pack_names_a_package_by_its_package_name():
     named ritzlib (docs/PACKAGES.md §2's CLI)."""
     import importlib.machinery
     import importlib.util
-    loader = importlib.machinery.SourceFileLoader("rz_cli_4865", str(REPO / "rz"))
+    loader = importlib.machinery.SourceFileLoader("rz_cli_4865", str(REPO / "rz0"))
     rz = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
     loader.exec_module(rz)
     assert rz.resolve_package("ritzlib") == "ritz/ritzlib"

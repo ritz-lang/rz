@@ -388,7 +388,10 @@ MEASURED_READ = ("cryptosec", "harland", "indium", "iris", "larb", "prism",
 # plans it by path), angelo/mausoleum/lexis/sage (dependencies of named
 # packages), tempest/tome/http/squeeze (a whole string literal "tempest" may
 # be a path, as ("spire", ...) is in test_corpus_import_modules_resolve).
-NEVER_READ = frozenset({"nexus", "ritz-lsp", "rzrz", "rzsh", "valet"})
+# `rz` (the Ritz package, `projects/rz`) is not listed: since AGAST #5101 the
+# workspace CLI is `./rz`, and the bare word appears in ritz0's sources as
+# that command, so the scan names it. It was `rzrz` before the rename.
+NEVER_READ = frozenset({"nexus", "ritz-lsp", "rzsh", "valet"})
 
 
 # ==========================================================================

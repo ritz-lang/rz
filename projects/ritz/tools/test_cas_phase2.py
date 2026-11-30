@@ -30,7 +30,7 @@ import pytest
 
 PKG_DIR = Path(__file__).resolve().parents[1]
 REPO_ROOT = PKG_DIR.parents[1]
-RZ_PATH = REPO_ROOT / "rz"
+RZ_PATH = REPO_ROOT / "rz0"
 CAS_PY = PKG_DIR / "cas.py"
 HAS_CLANG = shutil.which("clang") is not None
 needs_clang = pytest.mark.skipif(not HAS_CLANG, reason="clang not on PATH")

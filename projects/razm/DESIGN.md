@@ -574,7 +574,7 @@ Semantics, matching `ld.lld`:
 | Linux executable | `link_hosted`: `clang` or `gcc`, `-nostdlib`, the runtime object first, then module objects. The link line also passes `-march=native`, `-msha`, `-O{level}`, optional `-g`, optional `-flto`. On plain ELF objects those flags do not change the file `clang` writes (`-flto` still accepts a non-bitcode `.o`). rld does not take them. | ET_DYN, `DF_1_PIE`, `PT_INTERP` `/lib64/ld-linux-x86-64.so.2`, entry `_start`, no `DT_NEEDED`. This is the file `clang -nostdlib` writes on the hosted toolchain (clang 21, default PIE). It runs on Linux. |
 | Freestanding PIE | `link_freestanding_elf` for a `pic` bin: `ld.lld --pie --no-dynamic-linker`, with `-T` (every `pic` bin has a script) | ET_DYN, `DF_1_PIE`, no `PT_INTERP`, `PT_DYNAMIC` |
 | Freestanding executable with a script | `link_freestanding_elf` with `-T` and no `pic` (the kernel, `minimal_syscall`, `portable_getpid`) | ET_EXEC at the script's addresses, entry from `ENTRY`, no `PT_INTERP`, no `PT_DYNAMIC` |
-| Freestanding executable with no script | `link_freestanding_elf` with neither (`rzrz`, `rzsh.linux`, target `x86_64-unknown-linux-gnu`) | ET_EXEC, base `0x200000`, then read-only, executable, and writable output sections, each starting a new `PT_LOAD` on a new page, entry `_start`. This is `ld.lld`'s default layout without its RELRO split; exact addresses are not part of the contract. These bins run on Linux with no interpreter. |
+| Freestanding executable with no script | `link_freestanding_elf` with neither (`rz`, `rzsh.linux`, target `x86_64-unknown-linux-gnu`) | ET_EXEC, base `0x200000`, then read-only, executable, and writable output sections, each starting a new `PT_LOAD` on a new page, entry `_start`. This is `ld.lld`'s default layout without its RELRO split; exact addresses are not part of the contract. These bins run on Linux with no interpreter. |
 
 Load-time relocations. Both PIE outputs write what `ld.lld` and `clang -nostdlib` write today, which was checked on an initialized pointer (`@tab = global ptr @x`):
 
@@ -621,7 +621,7 @@ rld's tests reuse the rllvm and razm corpora. Each link is done twice, once by t
   rld relaxes GOT loads as `ld.lld` does, so segment bytes compare exactly, with no masks. The allocated section table (name, type, flags, address, size) and the values of the script's symbols must agree too.
 - The other scripts: each of the five tree scripts and the `rld/tests/corpus/scripts` fixtures (AT carried forward, NOLOAD over PROGBITS, PROVIDE, an orphan rank tie, a kept GOT under `.got` and as an orphan) link a corpus program both ways, under the same comparison. The large-model bin (the Harland shim, `freestanding/large.ll` and the razm object through `user/linker.ld`) must agree on its section order, segment permissions and section-to-segment mapping; its `.eh_frame` orphan keeps the addresses from matching (see [Linker scripts](#linker-scripts)).
 - Freestanding PIE: `freestanding/pic.ll` through `user/linker_pie.ld`, with the initialized-pointer fixture above. The two outputs must agree on the `PT_LOAD` table, on the dynamic tags present, and on the multiset of dynamic relocations as (offset, type, addend).
-- No-script executable: a corpus entry in the `rzrz` shape, linked both ways and run on Linux. Output and status must match.
+- No-script executable: a corpus entry in the `rz` shape, linked both ways and run on Linux. Output and status must match.
 
 rld's tests do not add a stack-matrix column.
 

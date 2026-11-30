@@ -29,6 +29,10 @@ present); no version is pinned anywhere, so plain `clang` is what gets used.
 Run everything from the workspace root. `rz` sets `RITZ_PATH` itself — you do
 not need to export it.
 
+`./rz` is a dispatcher: `list`, `clean`, `--help` and `--version` run the Ritz
+`rz`, and every other command runs the Python `rz0` (see `tools/rz-routes`).
+On a fresh clone the first native command builds `rz` with `rz0` and caches it.
+
 ```bash
 # List the projects rz knows about
 ./rz list
@@ -82,8 +86,9 @@ For reference, `projects/ritz` contains 1214 `[[test]]` markers across 208
 
 ## Projects
 
-`./rz list` is the authoritative list — it reports **26** buildable projects.
-Two directories under `projects/` are deliberately not among them:
+`./rz0 list` is the authoritative list — it reads `rz.toml`'s members.
+`./rz list` (the Ritz dispatcher's native route) prints the top-level
+summary. Two directories under `projects/` are deliberately not among them:
 
 - `projects/ritzlib` is a symlink to `projects/ritz/ritzlib`; it is built as part
   of `ritz`, not as a project of its own.
@@ -97,7 +102,7 @@ Two directories under `projects/` are deliberately not among them:
 | **ritz** | Core compiler — Python-based bootstrap (ritz0) compiling to LLVM IR, plus self-hosted compiler (ritz1) and the `ritzlib` standard library |
 | **ritzunit** | Test framework — fork-based isolation, assertions, test discovery, valgrind integration |
 | **ritz-lsp** | Language server — JSON-RPC transport and document sync work; diagnostics, hover, completions are not done |
-| **rzrz** | `rz` reimplemented in Ritz — the Ritz-native workspace CLI (see [docs/STACK_MATRIX.md](docs/STACK_MATRIX.md)) |
+| **rz** | The Ritz-native workspace CLI — the root `./rz` dispatcher runs it or the Python `rz0` (see [docs/STACK_MATRIX.md](docs/STACK_MATRIX.md)) |
 
 ### Core Libraries
 

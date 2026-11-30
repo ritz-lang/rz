@@ -18,10 +18,10 @@ import pytest
 
 PKG_DIR = Path(__file__).resolve().parents[1]
 REPO_ROOT = PKG_DIR.parents[1]
-RZ_PATH = REPO_ROOT / "rz"
+RZ_PATH = REPO_ROOT / "rz0"
 BUILD_PY = PKG_DIR / "build.py"
 
-# The commands `rz` keeps: the gate uses build/test/cache, rzrz delegates
+# The commands `rz` keeps: the gate uses build/test/cache, rz delegates
 # run/clean, and list is the workspace inventory.
 RZ_COMMANDS = {"build", "test", "run", "list", "clean", "cache",
                # docs/PACKAGES.md §2 (AGAST #4865)

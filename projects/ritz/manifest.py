@@ -104,7 +104,7 @@ MANIFEST_PY = "projects/ritz/manifest.py"
 PIPELINE_PY = "projects/ritz/build_pipeline.py"
 CLI_PY = "projects/ritz/build_cli.py"
 RESOLVE = "projects/ritz/resolve.py"
-RZ = "rz"
+RZ = "rz0"
 
 # A retired `sources` spelling's error (PACKAGE_SCHEMA.moved_from).
 _MOVED_SOURCES = ("`sources` belongs in [package] (AGAST #3894): move it "
@@ -132,9 +132,9 @@ PACKAGE_SCHEMA = Table(
                     (f"{MANIFEST_PY}::plan_binaries", f"{PIPELINE_PY}::build_package",
                      f"{RESOLVE}::package_import_namespaces", f"{RZ}::cmd_list"),
                     required=True),
-                "version": Value(STRING, "Package version, shown by `rz list`.",
+                "version": Value(STRING, "Package version, shown by `rz0 list`.",
                                  (f"{RZ}::cmd_list",)),
-                "description": Value(STRING, "One line, shown by `rz list`.",
+                "description": Value(STRING, "One line, shown by `rz0 list`.",
                                      (f"{RZ}::cmd_list",)),
                 "sources": Value(
                     STRING_OR_LIST,
@@ -313,11 +313,11 @@ WORKSPACE_SCHEMA = Table(
         "workspace": Table(
             "The workspace.",
             {
-                "name": Value(STRING, "Workspace name, shown by `rz list`.",
+                "name": Value(STRING, "Workspace name, shown by `rz0 list`.",
                               (f"{RZ}::cmd_list",)),
-                "version": Value(STRING, "Workspace version, shown by `rz list`.",
+                "version": Value(STRING, "Workspace version, shown by `rz0 list`.",
                                  (f"{RZ}::cmd_list",)),
-                "description": Value(STRING, "Shown by `rz list`.",
+                "description": Value(STRING, "Shown by `rz0 list`.",
                                      (f"{RZ}::cmd_list",)),
                 "members": Value(
                     STRING_LIST, "Globs (`**` walks any depth) naming the "

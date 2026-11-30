@@ -1,27 +1,29 @@
 #!/bin/bash
-# rzrz CLI behaviour: exit codes, and what each command delegates to.
+# rz CLI behaviour: exit codes, and what each command delegates to.
 #
-# rzrz must not report success for work it did not do (AGAST #2460).
-# build/test/run delegate to `python3 ./rz <cmd> ...` in the current
+# The Ritz rz must not report success for work it did not do (AGAST #2460).
+# build/test/run delegate to `python3 ./rz0 <cmd> ...` in the current
 # directory and exit with the child's status (AGAST #2790); clean is native
-# (AGAST #5102) and spawns nothing. Most checks run rzrz inside a scratch
-# workspace whose `./rz` is a fake that prints the argv it got, so they pin
-# the exact delegation without recursing into a real `./rz test rzrz` (which
+# (AGAST #5102) and spawns nothing. Most checks run rz inside a scratch
+# workspace whose `./rz0` is a fake that prints the argv it got, so they pin
+# the exact delegation without recursing into a real `./rz test rz` (which
 # runs this script).
+#
+# The last block exercises the root `./rz` dispatcher (AGAST #5101):
+# tools/rz-routes, the rz0 default, and no silent fallback.
 set -u
 cd "$(dirname "$0")"
-# The Ritz binary: `rzrz` before R3, `rz` after (projects/rzrz -> projects/rz).
-BIN=$PWD/build/debug/rzrz
-[ -x "$BIN" ] || BIN=$PWD/build/debug/rz
-[ -x "$BIN" ] || { echo "FAIL: no build/debug/rzrz or rz"; exit 1; }
+ROOT=$(cd ../.. && pwd)
+BIN=$PWD/build/debug/rz
+[ -x "$BIN" ] || { echo "FAIL: $BIN not built"; exit 1; }
 TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
 fails=0
 
-# The fake ./rz: prints its argv, echoes stdin when FAKE_RZ_STDIN=1, writes
+# The fake ./rz0: prints its argv, echoes stdin when FAKE_RZ_STDIN=1, writes
 # a line to stderr, and exits with $FAKE_RZ_EXIT (default 0).
 WS=$TMP/ws
 mkdir -p "$WS"
-cat >"$WS/rz" <<'EOF'
+cat >"$WS/rz0" <<'EOF'
 import os, sys
 print("ARGV:", " ".join(sys.argv[1:]), flush=True)
 if os.environ.get("FAKE_RZ_STDIN") == "1":
@@ -49,20 +51,20 @@ expect() {
     fi
     echo "ok: $name"
 }
-# rzrz run inside the fake workspace.
+# rz run inside the fake workspace.
 inws() { (cd "$WS" && exec "$BIN" "$@"); }
 
 expect help      0       'Usage'           -- "$BIN" --help
 expect version   0       'rz '             -- "$BIN" --version
 expect unknown   nonzero 'Unknown command' -- "$BIN" no-such-command-2460
-# `./rz compare` was deleted as dead code (AGAST #1836): rzrz must not
+# `./rz compare` was deleted as dead code (AGAST #1836): rz must not
 # forward to it, so `compare` is unknown and spawns nothing.
 expect compare   2       'Unknown command' -- inws compare
 if inws compare 2>&1 </dev/null | grep -q '^ARGV:'; then
     echo "FAIL: compare: delegated to a deleted ./rz command"; fails=$((fails+1))
 fi
 # list reads ./projects: run it from the workspace root.
-expect list      0       'rzrz'            -- bash -c 'cd ../.. && exec "$0" list' "$BIN"
+expect list      0       'projects found'  -- bash -c 'cd ../.. && exec "$0" list' "$BIN"
 # --help no longer advertises anything as unimplemented.
 if "$BIN" --help | grep -qi 'not implemented'; then
     echo "FAIL: help-no-stubs: --help still lists unimplemented commands"; fails=$((fails+1))
@@ -178,26 +180,146 @@ else
     echo "FAIL: run-stdin: exit $rc: $out"; fails=$((fails+1))
 fi
 
-# A child that writes 1 MiB to stderr does not hang rzrz (LARB #1874 (b)):
+# A child that writes 1 MiB to stderr does not hang rz (LARB #1874 (b)):
 # a pipe drained stdout-first would fill at 64 KiB and deadlock.
 for sub in build test; do
     expect "$sub-big-stderr" 0 '^ARGV: ' -- env FAKE_RZ_BIG=1 timeout 30 bash -c 'cd "$1" && exec "$2" "$3" p' _ "$WS" "$BIN" "$sub"
 done
 
-# No ./rz to delegate to: an error, not a silent success.
+# No ./rz0 to delegate to: an error, not a silent success.
 mkdir -p "$TMP/empty"
 expect no-rz nonzero '' -- bash -c 'cd "$1" && exec "$2" test p' _ "$TMP/empty" "$BIN"
 
+# The alias: the old binary name still builds and runs for one release.
+ALIAS=$PWD/build/debug/rzrz
+if [ -x "$ALIAS" ] && "$ALIAS" --version >/dev/null 2>&1; then
+    echo "ok: rzrz-alias"
+else
+    echo "FAIL: rzrz-alias: $ALIAS missing or not runnable"; fails=$((fails+1))
+fi
+
+# ---------------------------------------------------------------------------
+# The root ./rz dispatcher (AGAST #5101): tools/rz-routes, the rz0 default,
+# the cached native build, and no silent fallback.
+# ---------------------------------------------------------------------------
+# A sandbox workspace holds the real dispatcher and routing table, a fake rz0
+# that "builds" a fake native binary, and no git (the key is then 'nogit').
+D=$TMP/dispatch
+mkdir -p "$D/tools" "$D/projects/rz/build/debug"
+cp "$ROOT/rz" "$D/rz"
+cp "$ROOT/tools/rz-routes" "$D/tools/rz-routes"
+chmod +x "$D/rz"
+NATIVE=$D/projects/rz/build/debug/rz
+LOG=$D/log
+: > "$LOG"
+cat >"$D/rz0" <<'EOF'
+#!/bin/sh
+# Test double for rz0. `build rz` "compiles" the native binary; any other
+# argv is a routed command and is only logged.
+echo "RZ0 $*" >> "$DISPATCH_LOG"
+if [ "${1-}" = build ] && [ "${2-}" = rz ]; then
+    echo "BUILD" >> "$DISPATCH_LOG"
+    mkdir -p "$(dirname "$DISPATCH_NATIVE")"
+    cat >"$DISPATCH_NATIVE" <<STUB
+#!/bin/sh
+echo "NATIVE \$*"
+exit \${FAKE_NATIVE_EXIT:-0}
+STUB
+    chmod +x "$DISPATCH_NATIVE"
+    exit "${FAKE_BUILD_EXIT:-0}"
+fi
+exit "${FAKE_RZ0_EXIT:-0}"
+EOF
+chmod +x "$D/rz0"
+export DISPATCH_LOG=$LOG DISPATCH_NATIVE=$NATIVE
+# Keep git from finding the enclosing checkout: the sandbox is not a repo.
+export GIT_CEILING_DIRECTORIES=$TMP
+dispatch() { (cd "$D" && exec "$D/rz" "$@"); }
+builds() { grep -c '^BUILD$' "$LOG" || true; }
+
+# A native command builds the binary the first time, then reuses it.
+out=$(dispatch list 2>/dev/null); rc=$?
+if [ $rc -eq 0 ] && grep -qx 'NATIVE list' <<<"$out" && [ "$(builds)" -eq 1 ]; then
+    echo "ok: dispatch-native-build"
+else
+    echo "FAIL: dispatch-native-build: rc=$rc builds=$(builds): $out"; fails=$((fails+1))
+fi
+out=$(dispatch list 2>/dev/null); rc=$?
+if [ $rc -eq 0 ] && grep -qx 'NATIVE list' <<<"$out" && [ "$(builds)" -eq 1 ]; then
+    echo "ok: dispatch-native-cached"
+else
+    echo "FAIL: dispatch-native-cached: rc=$rc builds=$(builds): $out"; fails=$((fails+1))
+fi
+
+# A failing native command is the result; rz0 is never retried in its place.
+: > "$LOG"
+out=$(FAKE_NATIVE_EXIT=7 dispatch list 2>&1); rc=$?
+if [ $rc -eq 7 ] && ! grep -q '^RZ0 list' "$LOG"; then
+    echo "ok: dispatch-no-fallback"
+else
+    echo "FAIL: dispatch-no-fallback: rc=$rc log=$(tr '\n' ';' <"$LOG")"; fails=$((fails+1))
+fi
+
+# A command the table does not list runs rz0.
+: > "$LOG"
+out=$(dispatch build p 2>&1); rc=$?
+if [ $rc -eq 0 ] && grep -qx 'RZ0 build p' "$LOG" && ! grep -q '^NATIVE' <<<"$out"; then
+    echo "ok: dispatch-default-rz0"
+else
+    echo "FAIL: dispatch-default-rz0: rc=$rc: $out"; fails=$((fails+1))
+fi
+
+# RZ_IMPL overrides the table either way.
+: > "$LOG"
+out=$(RZ_IMPL=rz0 dispatch list 2>&1)
+if grep -qx 'RZ0 list' "$LOG"; then
+    echo "ok: dispatch-impl-rz0"
+else
+    echo "FAIL: dispatch-impl-rz0: $out"; fails=$((fails+1))
+fi
+: > "$LOG"
+out=$(RZ_IMPL=native dispatch build p 2>&1)
+if grep -qx 'NATIVE build p' <<<"$out"; then
+    echo "ok: dispatch-impl-native"
+else
+    echo "FAIL: dispatch-impl-native: $out"; fails=$((fails+1))
+fi
+
+# `clean` is native in tools/rz-routes (#5102's native clean lands first).
+out=$(dispatch clean p 2>/dev/null); rc=$?
+if [ $rc -eq 0 ] && grep -qx 'NATIVE clean p' <<<"$out"; then
+    echo "ok: dispatch-clean-native"
+else
+    echo "FAIL: dispatch-clean-native: rc=$rc: $out"; fails=$((fails+1))
+fi
+
+# A failing native build exits with its status; there is no fallback.
+D2=$TMP/dispatch-nobuild
+mkdir -p "$D2/tools" "$D2/projects/rz/build"
+cp "$ROOT/rz" "$D2/rz"
+cp "$ROOT/tools/rz-routes" "$D2/tools/rz-routes"
+chmod +x "$D2/rz"
+cat >"$D2/rz0" <<'EOF'
+#!/bin/sh
+echo "RZ0 $*" >> "$DISPATCH_LOG"
+exit 5
+EOF
+chmod +x "$D2/rz0"
+: > "$LOG"
+out=$(cd "$D2" && DISPATCH_LOG=$LOG DISPATCH_NATIVE="$D2/projects/rz/build/debug/rz" ./rz list 2>&1); rc=$?
+if [ $rc -eq 5 ] && ! grep -q '^RZ0 list' "$LOG"; then
+    echo "ok: dispatch-build-fail"
+else
+    echo "FAIL: dispatch-build-fail: rc=$rc: $out"; fails=$((fails+1))
+fi
+
 # --- rz parity harness (AGAST #5100) ---------------------------------------
-# Run commands through the Python rz and the Ritz rz, each in its own fresh
+# Run commands through the Python rz0 and the Ritz rz, each in its own fresh
 # copy of testdata/fixtures/workspace, and compare exit status, normalised
-# output and produced files. The Python implementation is rz0 after R3, rz
-# before.
-ROOT=$(cd "$PWD/../.." && pwd -P)
+# output and produced files.
 PYRZ=$ROOT/rz0
-[ -x "$PYRZ" ] || PYRZ=$ROOT/rz
 if [ ! -x "$PYRZ" ]; then
-    echo "FAIL: parity: no Python rz (rz0 or rz) at $ROOT"; fails=$((fails+1))
+    echo "FAIL: parity: no Python rz0 at $PYRZ"; fails=$((fails+1))
 elif ! command -v python3 >/dev/null 2>&1; then
     echo "FAIL: parity: python3 not found"; fails=$((fails+1))
 elif python3 "$PWD/test/parity.py" "$PYRZ" "$BIN" \
@@ -234,4 +356,4 @@ else
     echo "ok: parity-broken-diff"
 fi
 
-[ $fails -eq 0 ] || { echo "$fails rzrz CLI check(s) failed"; exit 1; }
+[ $fails -eq 0 ] || { echo "$fails rz CLI check(s) failed"; exit 1; }

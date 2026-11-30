@@ -70,7 +70,7 @@ PINS = {
     "ritz": 806,
     "ritz-lsp": 0,
     "ritzunit": 0,
-    "rzrz": 0,
+    "rz": 0,
     # rzsh: src/rawio.ritz's sys_getpid x1: src/ also builds the
     # freestanding Harland bin, where ritzlib.process doesn't build (its
     # fork/exec/wait/signalfd syscalls are Linux-only), so the pid stays raw
@@ -210,7 +210,7 @@ C_LITERAL_PINS = {
     "ritz": 377,
     "ritz-lsp": 0,
     "ritzunit": 63,
-    "rzrz": 0,
+    "rz": 0,
     "rzsh": 0,
     "sage": 0,
     "spire": 0,

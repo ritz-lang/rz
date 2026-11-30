@@ -1,6 +1,6 @@
 """rld against ld.lld and clang (../../razm/DESIGN.md "rld tests").
 
-Each program is linked by both in the no-script `rzrz` shape and run; stdout
+Each program is linked by both in the no-script `rz` shape and run; stdout
 and exit status must match. The hosted runs link with `clang -nostdlib` and
 with `rld --hosted`, and match the same way. The freestanding PIE, which no
 loader on this host relocates, is compared with ld.lld's on its dynamic tags

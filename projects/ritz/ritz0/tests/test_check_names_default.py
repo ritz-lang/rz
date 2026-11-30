@@ -268,7 +268,7 @@ def test_compile_file_checks_names_by_default():
 ESCAPE_SCAN = [
     RITZ_ROOT / "build.py", *sorted(RITZ_ROOT.glob("build_*.py")),
     RITZ_ROOT / "ritz0" / "test_runner.py", RITZ_ROOT / "Makefile",
-    WORKSPACE / "rz",
+    WORKSPACE / "rz0",
     *sorted((RITZ_ROOT / "tools").rglob("*.py")),
     *sorted((RITZ_ROOT / "tools").rglob("*.sh")),
     *sorted((RITZ_ROOT / "scripts").rglob("*")),

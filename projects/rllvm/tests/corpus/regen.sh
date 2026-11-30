@@ -43,12 +43,11 @@ gen0() {
 }
 
 # gen_pkg <package> <module> <name>: one module of a ritz0 build of a real
-# package (`build.py build -g` keeps each module's .ll in build/debug/obj),
+# package (`rz0 build -g` keeps each module's .ll in build/debug/obj),
 # as corpus/ritz0/<name>.ll: the shell image's userspace (AGAST #5038).
 gen_pkg() {
     local pkg=$1 mod=$2 name=$3 ll
-    (cd "$ROOT" && RITZ_PATH="$RITZ:$ROOT/projects" python3 "$RITZ/build.py" \
-        build "projects/$pkg" -g --no-cache >/dev/null)
+    (cd "$ROOT" && ./rz0 build "projects/$pkg" -g --no-cache >/dev/null)
     ll=$(ls -t "$ROOT/projects/$pkg/build/debug/obj/${mod}_"*.ll | head -1)
     cp "$ll" "ritz0/$name.ll"
     sed -i "s|directory: \"$ROOT/|directory: \"|" "ritz0/$name.ll"

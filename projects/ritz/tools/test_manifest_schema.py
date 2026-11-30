@@ -204,7 +204,7 @@ def test_rz_list_shows_the_identity_keys(monkeypatch, capsys):
     literal-key check above cannot tell the two `"version"` reads apart."""
     import importlib.machinery
     import importlib.util
-    loader = importlib.machinery.SourceFileLoader("rz_cli_1837", str(REPO / "rz"))
+    loader = importlib.machinery.SourceFileLoader("rz_cli_1837", str(REPO / "rz0"))
     rz = importlib.util.module_from_spec(
         importlib.util.spec_from_loader("rz_cli_1837", loader))
     loader.exec_module(rz)
@@ -227,7 +227,7 @@ def workspace(tmp_path):
     ritz.toml has an unknown key on line 4."""
     ws = tmp_path / "ws"
     (ws / "projects" / "bad").mkdir(parents=True)
-    shutil.copy(REPO / "rz", ws / "rz")
+    shutil.copy(REPO / "rz0", ws / "rz0")
     (ws / "projects" / "ritz").symlink_to(RITZ)
     (ws / "rz.toml").write_text('[workspace]\nmembers = ["projects/bad"]\n')
     (ws / "projects" / "bad" / "ritz.toml").write_text(
@@ -236,7 +236,7 @@ def workspace(tmp_path):
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("argv", [["rz", "build", "bad"],
+@pytest.mark.parametrize("argv", [["rz0", "build", "bad"],
                                   ["projects/ritz/build.py", "build", "projects/bad"]])
 def test_unknown_key_fails_the_build_with_file_and_line(workspace, argv):
     env = {k: v for k, v in os.environ.items() if k != "RITZ_PATH"}

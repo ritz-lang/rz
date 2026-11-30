@@ -21,7 +21,7 @@ from pathlib import Path
 import pytest
 
 PKG_DIR = Path(__file__).resolve().parents[1]
-RZ_PATH = PKG_DIR.parents[1] / "rz"
+RZ_PATH = PKG_DIR.parents[1] / "rz0"
 
 
 @pytest.fixture(scope="module")

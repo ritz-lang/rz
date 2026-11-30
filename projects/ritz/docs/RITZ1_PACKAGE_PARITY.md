@@ -48,7 +48,7 @@ causes may be hidden behind the build failure.
 | ritzlib-tests | ok | 36/36, 560 | ok | 36/36, 560 | ok | 36/36, 560 | |
 | ritzunit | ok | 9/9, 60 | ok | 9/9, 60 | ok | 9/9, 60 | |
 | inventory | ok | 1/1, 24 | ok | 1/1, 24 | ok | 1/1, 24 | |
-| rzrz | ok | 1/1, 7 | ok | 1/1, 7 | ok | 1/1, 7 | |
+| rz | ok | 1/1, 7 | ok | 1/1, 7 | ok | 1/1, 7 | |
 | rzsh | ok | 6/6, 43 | ok | 6/6, 43 | ok | 6/6, 43 | |
 | s2_module_init | ok | no tests | ok | no tests | ok | no tests | |
 | s3_param_shadow | ok | no tests | ok | no tests | ok | no tests | |
@@ -109,7 +109,7 @@ not `/tmp`. Run at most 3–4 packages at a time, and pause when load1 > 25.
 make -C projects/ritz/ritz1 bootstrap          # builds ritz1 and ritz1_selfhosted
 export TMPDIR=~/.cache/parity/tmp; mkdir -p "$TMPDIR"
 for c in ritz0 ritz1 ritz1_selfhosted; do
-  for p in $(./rz list | awk 'NF && $2 ~ /^[0-9]/ {print $1}'); do
+  for p in $(./rz0 list | awk 'NF && $2 ~ /^[0-9]/ {print $1}'); do
     /usr/bin/time -v ./rz build "$p" --compiler "$c" > "logs/$c/$p.build.log" 2>&1
     /usr/bin/time -v ./rz test  "$p" --compiler "$c" > "logs/$c/$p.test.log"  2>&1
   done

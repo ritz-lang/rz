@@ -22,7 +22,7 @@ does, after `./rz build --all`, using the debug binaries that step built:
             SIGTERM/SIGINT/SIGKILL to zeus alone stops its workers in 2 s;
             kill -9 of one worker: zeus respawns it in 2 s, and a SIGHUP
             hot reload reaps it; zeus logs each line in one write(2)
-  hollow    sage, goliath, rzrz and ritz-lsp must not report success for
+  hollow    sage, goliath, rz and ritz-lsp must not report success for
             work they did not do
   rzsh      the Linux shell: echo, cd, $X, $?, >, |, external commands, EOF
 

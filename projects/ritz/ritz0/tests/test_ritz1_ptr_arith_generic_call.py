@@ -3,7 +3,7 @@
 ritz1 compiled `*(v.as_ptr() + i)` to `add i64 %base, %i` with no
 `mul`: monomorph left a `-> *T` at T = *u8 as a `*T` named "T", no stride
 lookup resolved "T", and ptr_arith_elem_size's 0 ("not a pointer") made the
-`+ i` a raw BYTE offset.  #2790's rzrz built execve's argv this way and got
+`+ i` a raw BYTE offset.  #2790's rz built execve's argv this way and got
 EFAULT.  ritz0 is the oracle.
 
 The return is now recorded as the `**U` it is, as a written `-> **U` is, and

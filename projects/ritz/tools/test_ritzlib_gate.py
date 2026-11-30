@@ -61,7 +61,7 @@ def _load_path(name, path):
 
 @pytest.fixture(scope="module")
 def rz():
-    return _load_path("rz_cli_1345", WORKSPACE / "rz")
+    return _load_path("rz_cli_1345", WORKSPACE / "rz0")
 
 
 @pytest.fixture(scope="module")

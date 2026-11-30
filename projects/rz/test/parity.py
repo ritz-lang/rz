@@ -18,7 +18,7 @@ reference on every case before its route changes.
     parity.py IMPL_A IMPL_B [--cases FILE] [--fixtures DIR] [--filter RE]
 
 IMPL_A / IMPL_B are command lines (split with shlex), e.g. `./rz` and
-`./projects/rzrz/build/debug/rzrz`. A relative executable is resolved from
+`./projects/rz/build/debug/rz`. A relative executable is resolved from
 the directory parity.py was invoked in, before each run chdirs into its
 fixture copy. The two commands are arguments so this car survives the R3
 rename (`./rz` -> `rz0`, `rzrz` -> `rz`): point it at whatever two

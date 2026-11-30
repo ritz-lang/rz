@@ -105,7 +105,7 @@ COPY --from=bootstrap /toolchain/ /
 COPY --from=bootstrap /stage/ /rz/
 COPY --from=bootstrap /pytest/ /usr/lib/python3/dist-packages/
 # The single-package entrypoint (AGAST #4823). It is not part of /rz: a
-# package build runs ./rz from a private workspace copied out of /rz.
+# package build runs ./rz0 from a private workspace copied out of /rz.
 COPY projects/builder/entrypoint.sh /usr/local/bin/rz-builder
 COPY projects/builder/summary.py /usr/local/lib/rz-builder/summary.py
 RUN chmod 755 /usr/local/bin/rz-builder

@@ -21,7 +21,7 @@ MAX_CC = 30
 
 FILES = [PKG_DIR / f for f in ("build.py", "build_pipeline.py", "build_testrun.py",
                                "build_cli.py", "manifest.py", "resolve.py", "packages.py", "package_link.py",
-                               "bounded_run.py")] + [REPO / "rz"]
+                               "bounded_run.py")] + [REPO / "rz0"]
 
 
 @functools.cache

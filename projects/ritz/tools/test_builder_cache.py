@@ -71,7 +71,7 @@ def test_cache_key_names_the_compiler_sha256_and_clang_version(tmp_path):
 
 # --- concurrent runs on one cache (AGAST #4927) --------------------------------
 
-# The workspace's `./rz`. `build` puts an object in this run's store; with
+# The workspace's `./rz0`. `build` puts an object in this run's store; with
 # $HOLD set it then waits for $HOLD/go (a neighbour's whole run happens
 # meanwhile) and fails if the object is gone.
 FAKE_RZ = """#!/usr/bin/env bash
@@ -88,15 +88,15 @@ fi
 
 def _builder_workspace(tmp_path: Path) -> tuple[Path, Path]:
     """A stand-in for the image's /rz: just enough for the entrypoint to
-    stage a package, find its compiler and run `./rz build`."""
+    stage a package, find its compiler and run `./rz0 build`."""
     root = tmp_path / "rz"
     ritz = root / "projects" / "ritz"
     ritz.mkdir(parents=True)
     (ritz / "build_pipeline.py").write_text(
         'RITZ1_SELFHOSTED_BIN = "projects/ritz/ritz1/build/ritz1_selfhosted"\n')
     (ritz / "cas.py").write_text('print("gc: trimmed nothing")\n')
-    (root / "rz").write_text(FAKE_RZ)
-    (root / "rz").chmod(0o755)
+    (root / "rz0").write_text(FAKE_RZ)
+    (root / "rz0").chmod(0o755)
     (root / "rz.toml").write_text("")
     (root / "projects" / "pkg").mkdir()
     (root / "projects" / "pkg" / "ritz.toml").write_text('[package]\nname = "pkg"\n')

@@ -31,9 +31,9 @@ Package identity.
 
 | Key | Type | Default | Read by | Description |
 |---|---|---|---|---|
-| `name` | string | **required** | `projects/ritz/manifest.py plan_binaries`<br>`projects/ritz/build_pipeline.py build_package`<br>`projects/ritz/resolve.py package_import_namespaces`<br>`rz cmd_list` | Package name. Also its import namespace and, with no [[bin]] or [[lib]], its binary's name. |
-| `version` | string |  | `rz cmd_list` | Package version, shown by `rz list`. |
-| `description` | string |  | `rz cmd_list` | One line, shown by `rz list`. |
+| `name` | string | **required** | `projects/ritz/manifest.py plan_binaries`<br>`projects/ritz/build_pipeline.py build_package`<br>`projects/ritz/resolve.py package_import_namespaces`<br>`rz0 cmd_list` | Package name. Also its import namespace and, with no [[bin]] or [[lib]], its binary's name. |
+| `version` | string |  | `rz0 cmd_list` | Package version, shown by `rz0 list`. |
+| `description` | string |  | `rz0 cmd_list` | One line, shown by `rz0 list`. |
 | `sources` | string or string list | `["src"]` | `projects/ritz/resolve.py package_sources` | Source roots, relative to the package. The only place `sources` is read: one at the top level or under [build] is an error. |
 
 ### `[build]`
@@ -174,16 +174,16 @@ The workspace.
 
 | Key | Type | Default | Read by | Description |
 |---|---|---|---|---|
-| `name` | string |  | `rz cmd_list` | Workspace name, shown by `rz list`. |
-| `version` | string |  | `rz cmd_list` | Workspace version, shown by `rz list`. |
-| `description` | string |  | `rz cmd_list` | Shown by `rz list`. |
-| `members` | string list |  | `rz discover_projects` | Globs (`**` walks any depth) naming the packages `--all` sweeps. A pattern that matches nothing is an error. |
+| `name` | string |  | `rz0 cmd_list` | Workspace name, shown by `rz0 list`. |
+| `version` | string |  | `rz0 cmd_list` | Workspace version, shown by `rz0 list`. |
+| `description` | string |  | `rz0 cmd_list` | Shown by `rz0 list`. |
+| `members` | string list |  | `rz0 discover_projects` | Globs (`**` walks any depth) naming the packages `--all` sweeps. A pattern that matches nothing is an error. |
 
 ### `[workspace.exclude]`
 
 Packages under a member pattern that `--all` skips, each with the gate that covers it instead. An empty reason, or an entry that matches no package, is an error.
 
-Each key is a directory, relative to the workspace; each value a string: Why it is excluded, and what covers it. Read by `rz workspace_exclusions`.
+Each key is a directory, relative to the workspace; each value a string: Why it is excluded, and what covers it. Read by `rz0 workspace_exclusions`.
 
 ### `[build]`
 
@@ -191,5 +191,5 @@ Defaults for `rz build` / `rz test`.
 
 | Key | Type | Default | Read by | Description |
 |---|---|---|---|---|
-| `parallel` | bool | `true` | `rz resolve_jobs` | `false` runs one job at a time. |
-| `max_jobs` | integer | `os.cpu_count()` | `rz resolve_jobs` | Worker count when `-j` is not given. |
+| `parallel` | bool | `true` | `rz0 resolve_jobs` | `false` runs one job at a time. |
+| `max_jobs` | integer | `os.cpu_count()` | `rz0 resolve_jobs` | Worker count when `-j` is not given. |

@@ -26,7 +26,7 @@ from pathlib import Path
 
 import pytest
 
-RZ_PATH = Path(__file__).resolve().parents[3] / "rz"
+RZ_PATH = Path(__file__).resolve().parents[3] / "rz0"
 PKG_DIR = Path(__file__).resolve().parents[1]
 
 

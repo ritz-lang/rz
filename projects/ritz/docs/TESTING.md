@@ -597,7 +597,7 @@ The broader plan lives in AGAST, the task tracker. Testing-relevant items:
    runner is in place.
 6. **Implement `[[test(should_fail)]]`** to formalise expected-fail
    tests instead of relocating files.
-7. **Implement `rzrz cmd_test`** so the native rzrz can drive the
+7. **Implement `rz cmd_test`** so the native rz can drive the
    whole test suite (currently it's a stub that just prints "TODO").
 
 ---

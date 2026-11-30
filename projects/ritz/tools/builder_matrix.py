@@ -48,7 +48,7 @@ from pathlib import Path
 TOOLS_DIR = Path(__file__).resolve().parent
 PKG_DIR = TOOLS_DIR.parent
 WORKSPACE = TOOLS_DIR.parents[2]
-RZ_PATH = WORKSPACE / "rz"
+RZ_PATH = WORKSPACE / "rz0"
 
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))

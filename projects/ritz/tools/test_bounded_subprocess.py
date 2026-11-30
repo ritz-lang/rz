@@ -58,7 +58,7 @@ def _unbounded_calls(path: Path) -> list[str]:
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("rel", GUARDED + ["../../rz"])
+@pytest.mark.parametrize("rel", GUARDED + ["../../rz0"])
 def test_no_unbounded_subprocess(rel):
     found = _unbounded_calls((PKG_DIR / rel).resolve())
     assert not found, ("subprocess call with no timeout; use bounded_run.run "
@@ -259,7 +259,7 @@ def test_hung_test_sh_fails(tmp_path, monkeypatch, capsys):
 
 def _load_rz():
     from importlib.machinery import SourceFileLoader
-    loader = SourceFileLoader("rz_cli_3632_bounds", str(REPO / "rz"))
+    loader = SourceFileLoader("rz_cli_3632_bounds", str(REPO / "rz0"))
     spec = importlib.util.spec_from_loader(loader.name, loader)
     mod = importlib.util.module_from_spec(spec)
     loader.exec_module(mod)

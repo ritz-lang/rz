@@ -11,28 +11,34 @@
 `make -C projects/ritz/ritz1 verify` checks that both Ritz-built binaries
 compile a program. Verified exit 0 on 2026-09-12.
 
-## The two orchestrators
+## The orchestrators
 
-- **`rz`** — Python script at the workspace root. Part of the initial bootstrap.
-  Drives `projects/ritz/build.py`. Selects the compiler with
-  `--compiler {ritz0,ritz1,ritz1_selfhosted}` (default `ritz0`).
-- **`rzrz`** — Ritz program at `projects/rzrz/`, the Ritz-native port of `rz`.
+- **`./rz`** — a POSIX-sh dispatcher at the workspace root (epic #5095,
+  R3 #5101). Per command it runs the Ritz `rz` (native) or the Python `rz0`,
+  from the checked-in table `tools/rz-routes`. `list`, `clean`, `--help` and
+  `--version` are native; everything else is `rz0`.
+- **`rz0`** — Python script at the workspace root (named `./rz` until
+  #5101). Part of the initial bootstrap. Drives `projects/ritz/build.py`.
+  Selects the compiler with `--compiler {ritz0,ritz1,ritz1_selfhosted}`
+  (default `ritz0`).
+- **the Ritz `rz`** — Ritz program at `projects/rz/` (named `projects/rzrz`
+  until #5101), the Ritz-native port of `rz`.
 
-### `rzrz` is not yet an independent orchestrator
+### The Ritz `rz` is not yet an independent orchestrator
 
-Read `projects/rzrz/src/main.ritz:225-248` before treating `rzrz` as a third
-column. `rzrz build <project>` does not compile anything itself — it spawns:
+Read `projects/rz/src/main.ritz` before treating the Ritz `rz` as a third
+column. `rz build <project>` does not compile anything itself — it spawns:
 
 ```
-python3 ./rz build <project> --compiler ritz1
+python3 ./rz0 build <project> --compiler ritz1
 ```
 
 Two consequences, both measured:
 
-1. It still requires Python and the `rz` script. It is a wrapper, not a
+1. It still requires Python and `rz0`. It is a wrapper, not a
    replacement.
 2. The compiler it selects is **ritz1**, not ritz1_selfhosted. Running
-   `rzrz build <project>` therefore measures column 2 a second time. Use
+   `rz build <project>` therefore measures column 2 a second time. Use
    `./rz build <project> --compiler ritz1_selfhosted` for column 3.
 
 ## How to run the stack matrix
@@ -63,15 +69,15 @@ for c in ('.ritz-cache', '.ritz-cache-ritz1', '.ritz-cache-ritz1_selfhosted'):
 EOF
 ```
 
-`rzrz` is **not** the column-3 tool, despite earlier revisions of this document
-saying so:
+The Ritz `rz` is **not** the column-3 tool, despite earlier revisions of this
+document saying so:
 
 ```bash
-# This builds rzrz itself with ritz1 — fine, and it works (exit 0):
-./rz clean rzrz && ./rz build rzrz --compiler ritz1
+# This builds rz itself with ritz1 — fine, and it works (exit 0):
+./rz clean rz && ./rz build rz --compiler ritz1
 
 # But this does NOT give you a ritz1_selfhosted column; it re-runs ritz1:
-./projects/rzrz/build/debug/rzrz build <project>
+./projects/rz/build/debug/rz build <project>
 ```
 
 ## The `--compiler` cache defect (AGAST #1360)
@@ -80,18 +86,19 @@ saying so:
 was last built with ritz0.** It exits 0 and prints the success tick for every
 binary, but nothing is recompiled.
 
-Reproduced 2026-09-12 on both `rzrz` and `zeus`. To see it, start from a
+Reproduced 2026-09-12 on both the Ritz `rz` project (then `rzrz`) and `zeus`.
+To see it, start from a
 ritz0-built state — that is the precondition, and it is the state you are in
 after any ordinary `./rz build`:
 
 ```bash
-./rz clean rzrz && ./rz build rzrz             # ritz0 build, exit 0
-stat -c %Y projects/rzrz/build/debug/rzrz      # note the mtime
+./rz clean rz && ./rz build rz             # ritz0 build, exit 0
+stat -c %Y projects/rz/build/debug/rz      # note the mtime
 
-./rz build rzrz --compiler ritz1               # exit 0, prints "✓ .../rzrz"
-stat -c %Y projects/rzrz/build/debug/rzrz      # UNCHANGED — nothing recompiled
+./rz build rz --compiler ritz1               # exit 0, prints "✓ .../rz"
+stat -c %Y projects/rz/build/debug/rz      # UNCHANGED — nothing recompiled
 python3 -c "import json; d=json.load(open('projects/ritz/.ritz-cache-ritz1/deps.json')); \
-            print(len([k for k in d if 'rzrz' in k]))"   # 0
+            print(len([k for k in d if 'rz' in k]))"   # 0
 ```
 
 The per-compiler dependency cache (`.ritz-cache-ritz1/deps.json`) gains no
@@ -141,13 +148,13 @@ Every cell below was measured on 2026-09-12 by running
 command itself was checked. Without the `clean` these numbers are worthless —
 see #1360 above.
 
-`rz build --compiler ritz1_selfhosted` **does work**; it is the tool for column
-three. `rzrz` is not (it delegates to ritz1 — see above).
+`rz0 build --compiler ritz1_selfhosted` **does work**; it is the tool for
+column three. The Ritz `rz` is not (it delegates to ritz1 — see above).
 
 | Project | ritz0 | ritz1 | ritz1_selfhosted |
 |---|---|---|---|
 | zeus | ✅ exit 0 | ✅ exit 0 (10 cache entries written) | ✅ exit 0 (10 cache entries written) |
-| rzrz | ✅ exit 0 | ✅ exit 0 | ✅ exit 0 |
+| rz | ✅ exit 0 | ✅ exit 0 | ✅ exit 0 |
 | spire | ✅ exit 0 | ✅ exit 0 | ✅ exit 0 |
 | valet | ✅ exit 0 | ❌ exit 1 | ❌ exit 1 |
 | nexus | ✅ exit 0 | ❌ exit 1 | ❌ exit 1 |
@@ -171,12 +178,12 @@ So the remaining blockers are three ritz1 gaps, not four project bugs:
 top-level `const` array parsing, method-receiver type inference, and taking a
 function's address by bare identifier.
 
-An earlier revision of this table recorded `zeus: blocked — rzrz needs
+An earlier revision of this table recorded `zeus: blocked — rz needs
 Span$u8→i64 fix to build with ritz1` in the selfhosted column. That is
-superseded: rzrz builds with ritz1 *and* with ritz1_selfhosted today (exit 0
-each, after `rz clean`), and zeus is green in all three columns. The entry was
-also mis-framed — zeus's selfhosted column never depended on rzrz, because
-`rz build --compiler ritz1_selfhosted` drives it directly.
+superseded: the Ritz `rz` builds with ritz1 *and* with ritz1_selfhosted today
+(exit 0 each, after `rz clean`), and zeus is green in all three columns. The
+entry was also mis-framed — zeus's selfhosted column never depended on it,
+because `rz0 build --compiler ritz1_selfhosted` drives it directly.
 
 ## Why three columns matter
 
@@ -190,7 +197,8 @@ Each column proves a different invariant:
   recompile itself and that binary in turn compiles the stack identically, we
   have a fixed point. This is the canonical "you can throw the Python away"
   milestone. Note that "throw the Python away" is still some distance off for a
-  different reason: `rz` itself is Python, and `rzrz` currently re-enters it.
+  different reason: `rz0` is Python, and the Ritz `rz` still re-enters it for
+  build/test/run/clean (epic #5095).
 
 When a future task spec says "build the stack matrix", it means **all three
 columns** for **all stack projects**, not just the language regression matrix.
@@ -201,5 +209,5 @@ Three things stand between here and there:
 2. **Three ritz1 gaps** — top-level `const` array parsing, method-receiver type
    inference, and function-address-by-bare-identifier. These are what block
    valet, nexus, mausoleum and tome in columns 2 and 3.
-3. **`rzrz` compiling directly** instead of spawning `python3 ./rz`, if the goal
-   is a Python-free orchestrator rather than just a Ritz-language one.
+3. **The Ritz `rz` compiling directly** instead of spawning `python3 ./rz0`, if
+   the goal is a Python-free orchestrator rather than just a Ritz-language one.

@@ -1,6 +1,6 @@
 # builder: the Ritz builder image
 
-A Docker image holding `ritz1_selfhosted`, `rz` and the Ritz sources a
+A Docker image holding `ritz1_selfhosted`, `rz0` and the Ritz sources a
 package imports, plus only the native tools a build calls. It builds and
 tests one package and will become the CI unit (AGAST epic #4783; this
 directory is #4822).
@@ -224,7 +224,7 @@ The gate creates no Docker volumes. Every `docker run` it reaches uses `--rm`
 and mounts only host paths, and the Dockerfile declares no `VOLUME`.
 `projects/ritz/tools/test_builder_prune.py` checks both.
 
-This directory is not a Ritz package and has no `ritz.toml`. `rz`'s
+This directory is not a Ritz package and has no `ritz.toml`. `rz0`'s
 `projects/**` glob only matches directories that have a `ritz.toml`
 (`tools/test_nested_packages.py` passes with it present). smoke-plan.sh maps
 `projects/builder/**` to its own `builder` target, which runs `test.sh`,
@@ -385,28 +385,28 @@ on it. The dedicated agent below is the plan if that changes:
 
 ## Survey: what a build executes
 
-Measured on 6892b71c6 by running `./rz build --all` and `./rz test` (squeeze,
+Measured on 6892b71c6 by running `./rz0 build --all` and `./rz0 test` (squeeze,
 ritzunit, an example) under `--compiler ritz1_selfhosted`, with a Python
 audit hook (`sys.addaudithook`, via `sitecustomize`) logging every module
-loaded, file opened and subprocess started, in `rz` and in every Python
+loaded, file opened and subprocess started, in `rz0` and in every Python
 child process.
 
 ### Python
 
-`rz` runs `projects/ritz/build.py` as a child for each package, and
+`rz0` runs `projects/ritz/build.py` as a child for each package, and
 `build_pipeline` runs `ritz0/list_deps.py` for the import graph. In-process,
 `build_pipeline` imports `ritz0/module_interface` for interface hashes, which
 pulls in ritz0's front end: lexer, parser, AST, monomorph. ritz0's back end
 (`emitter_llvmlite` and the rest) and llvmlite are **not** loaded when the
 compiler is ritz1_selfhosted, so the image has no llvmlite and no ritz0
-compiler. `stage_tree.PYTHON_FILES` lists the 35 files: `rz`, nine
+compiler. `stage_tree.PYTHON_FILES` lists the 35 files: `rz0`, nine
 `projects/ritz/*.py` modules, `tools/known_failures.py`, and 24 ritz0
 modules. Nothing outside the standard library is imported.
 
 The standard library modules include `tomllib`, `shutil`, `tempfile`,
 `concurrent.futures`, `uuid`, `lzma` and `bz2`. Debian's `python3-minimal`
 lacks those, so the runtime installs `python3-minimal` plus
-`libpython3.13-stdlib` (Python 3.13; rz needs ≥ 3.11 for `tomllib`).
+`libpython3.13-stdlib` (Python 3.13; rz0 needs ≥ 3.11 for `tomllib`).
 
 A build never imports pytest, but a package's `test.sh` may: rllvm's and
 razm's run `python3 -m pytest` (AGAST #4847). The bootstrap stage installs

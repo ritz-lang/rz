@@ -20,7 +20,7 @@
 #   bench/compile.sh --dry-run                     # print the plan, build nothing
 #
 # Compilers: ritz0, ritz1, ritz1_selfhosted (default: all three).
-# Projects default to: zeus rzrz tome valet mausoleum nexus.
+# Projects default to: zeus rz tome valet mausoleum nexus.
 #
 # Cold means cold for the PROJECT, not for ritzlib.  Builds use a private
 # artifact store (RITZ_CACHE_DIR in a mktemp dir; the shared one in
@@ -55,7 +55,7 @@ RZ="$REPO_ROOT/rz"
 
 ALL_COMPILERS=(ritz0 ritz1 ritz1_selfhosted)
 COMPILERS_ARG="ritz0,ritz1,ritz1_selfhosted"
-PROJECTS_ARG="zeus,rzrz,tome,valet,mausoleum,nexus"
+PROJECTS_ARG="zeus,rz,tome,valet,mausoleum,nexus"
 REPEAT=1
 JSON_OUT=""
 SKIP_SELF=0

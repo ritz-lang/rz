@@ -52,7 +52,7 @@ def sh(*cmd, check=True):
 # so a new package shows up instead of silently vanishing from the report.
 # ---------------------------------------------------------------------------
 LAYERS = {
-    "1 · Compiler": ["ritz", "ritzlib", "ritzunit", "ritz-lsp", "rzrz"],
+    "1 · Compiler": ["ritz", "ritzlib", "ritzunit", "ritz-lsp", "rz"],
     # AGAST project 71 (epic #4781): the assembler, IR compiler and linker
     # that replace clang/lld for ELF builds. Its own row, so the compiler
     # row's kLOC stays comparable with reports before 2026-11-26.

@@ -101,8 +101,9 @@ Gitea pull request as line comments.
 
 ## Monorepo structure
 
-`./rz list` is the authoritative project list. Each project keeps library
-code in `lib/` and binary entry points in `src/`; `ritz.toml` declares
+`./rz0 list` is the authoritative project list (every `rz.toml` member);
+`./rz list` runs the Ritz CLI's native top-level summary. Each project keeps
+library code in `lib/` and binary entry points in `src/`; `ritz.toml` declares
 `[[bin]]`/`[[lib]]` targets. Using `./rz`, you do not need to set
 `RITZ_PATH` — the workspace CLI sets it. Module resolution lets any project
 import from any other:

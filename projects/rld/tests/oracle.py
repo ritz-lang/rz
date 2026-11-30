@@ -1,7 +1,7 @@
 """rld's oracle driver: link the same objects with `ld.lld` and with rld, run
 both, and compare (../../razm/DESIGN.md "rld tests").
 
-The no-script executable is the `rzrz` shape: `link_freestanding_elf` with no
+The no-script executable is the `rz` shape: `link_freestanding_elf` with no
 `-T` and no `--pie`, the clang-built `ritz_start.x86_64.o` first. Objects
 come from every producer rld reads: `clang -c` with the flags
 `freestanding_target` gives a `x86_64-unknown-linux-gnu` bin, rllvm with the
@@ -27,7 +27,7 @@ RLLVM_CORPUS = PROJECTS / "rllvm" / "tests" / "corpus"
 TOOL_TIMEOUT = 60  # seconds, per compile / link / run
 
 # freestanding_target for a [[bin]] with target = "x86_64-unknown-linux-gnu"
-# (rzrz, rzsh.linux): no -fPIC, which clang 21 makes PIE code anyway.
+# (rz, rzsh.linux): no -fPIC, which clang 21 makes PIE code anyway.
 RZRZ_FLAGS = ["-c", "--target=x86_64-unknown-linux-gnu", "-ffreestanding",
               "-fno-builtin", "-march=native", "-msha"]
 # ensure_runtime_object: the shim is `clang -c` with nothing else.

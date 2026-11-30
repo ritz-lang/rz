@@ -395,10 +395,10 @@ set -e
 [[ $usage_rc -eq 2 ]] && ok "no package argument exits 2" \
     || bad "no package argument exited $usage_rc, want 2"
 
-if run ./rz build --all --compiler ritz1_selfhosted > "$work/all.log" 2>&1; then
-    ok "rz build --all under ritz1_selfhosted: $(grep -c '^PKG PASS' "$work/all.log") packages, every one the image ships"
+if run ./rz0 build --all --compiler ritz1_selfhosted > "$work/all.log" 2>&1; then
+    ok "rz0 build --all under ritz1_selfhosted: $(grep -c '^PKG PASS' "$work/all.log") packages, every one the image ships"
 else
-    bad "rz build --all under ritz1_selfhosted"; grep -E 'PKG FAIL|✗' "$work/all.log" | sed 's/^/     | /'
+    bad "rz0 build --all under ritz1_selfhosted"; grep -E 'PKG FAIL|✗' "$work/all.log" | sed 's/^/     | /'
 fi
 
 # What must not ship.  test/ ships only where a manifest lists it as sources

@@ -19,7 +19,7 @@
 # kernel: the image has no QEMU).
 #
 # The compiler is the image's ritz1_selfhosted, named by $RITZ1 and by
-# `./rz build|test --compiler ritz1_selfhosted`. The default compiler is
+# `./rz0 build|test --compiler ritz1_selfhosted`. The default compiler is
 # never used. The two must be the same file.
 #
 # The workspace is the image's /rz, or $RZ_ROOT: a whole checkout mounted
@@ -180,10 +180,10 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# rz's WORKSPACE_ROOT is the script's own directory after symlinks, so the
+# rz0's WORKSPACE_ROOT is the script's own directory after symlinks, so the
 # script is a real file in the workspace, not a link back to the image.
-cp -aL "$RZ_ROOT/rz" "$WS/rz"
-chmod +x "$WS/rz"
+cp -aL "$RZ_ROOT/rz0" "$WS/rz0"
+chmod +x "$WS/rz0"
 ln -s "$RZ_ROOT/rz.toml" "$WS/rz.toml"
 if [[ -d $RZ_ROOT/known-failures ]]; then
     ln -s "$RZ_ROOT/known-failures" "$WS/known-failures"
@@ -299,7 +299,7 @@ export RITZ1
 
 # Runs on one host share a mounted cache (room and train gates, AGAST #4927),
 # each in the store of its own compiler. A run holds <store>.lock shared for
-# its whole life (the fd is inherited by ./rz and everything it starts), and
+# its whole life (the fd is inherited by ./rz0 and everything it starts), and
 # a store is pruned only under that lock taken exclusively without waiting:
 # never while another run is in it.
 hold_store() {  # <store>
@@ -362,13 +362,20 @@ touch "$WS/run-start"
 export RITZ_BUILD_CACHE_DIR=$WS/bcache
 export PYTHONUNBUFFERED=1
 
+# rz0 reads RZ_ROOT as *its* workspace root (AGAST #5100: the parity harness
+# points it at a fixture copy). For the builder, RZ_ROOT names the mounted
+# checkout, whose sources were just materialized into $WS and must never be
+# built in place (the mount is read-only). The child runs from $WS, which its
+# script directory already makes the workspace root, so clear it.
+unset RZ_ROOT
+
 cd "$WS"
 set +e
-./rz build "$REL" --compiler ritz1_selfhosted 2>&1 | tee "$OUT/build.log"
+./rz0 build "$REL" --compiler ritz1_selfhosted 2>&1 | tee "$OUT/build.log"
 build_rc=${PIPESTATUS[0]}
 test_rc=0
 if [[ $BUILD_ONLY -eq 0 && $build_rc -eq 0 ]]; then
-    ./rz test "$REL" --compiler ritz1_selfhosted 2>&1 | tee "$OUT/test.log"
+    ./rz0 test "$REL" --compiler ritz1_selfhosted 2>&1 | tee "$OUT/test.log"
     test_rc=${PIPESTATUS[0]}
 else
     : > "$OUT/test.log"

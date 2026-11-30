@@ -35,7 +35,7 @@ pytestmark = pytest.mark.unit
 @pytest.fixture(scope="module")
 def rz():
     spec = importlib.util.spec_from_loader(
-        "rz_1875", importlib.machinery.SourceFileLoader("rz_1875", str(WORKSPACE / "rz"))
+        "rz_1875", importlib.machinery.SourceFileLoader("rz_1875", str(WORKSPACE / "rz0"))
     )
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
