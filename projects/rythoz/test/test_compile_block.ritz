@@ -1,0 +1,218 @@
+# test/test_compile_block.ritz - one code block under construction: emission,
+# temporaries, unwinding and the exception table `finish` writes.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+
+import lib.ast { Ast, NodeId, Seq, node_id }
+import lib.bytecode { Code, Constant, ExceptionEntry, Opcode }
+import lib.compile_block { Block, Place, Unwind, fast_place, global_place, named_place }
+import lib.compile_error { CompileError }
+import lib.symtable { ScopeId }
+
+fn function_block() -> Block
+    Block.new(ScopeId { index: 1 }, true)
+
+fn module_block() -> Block
+    Block.new(ScopeId { index: 0 }, false)
+
+# Emit `count` one-unit instructions.
+[[test_helper]]
+fn pad(block: @&Block, count: i64)
+    for _ in 0..count
+        match block.emit(Opcode.Nop, 0)
+            Ok(_) => pass
+            Err(_) =>
+                assert false, "a NOP emits"
+
+# The finished code of `block`, or fails the test.
+[[test_helper]]
+fn finished(block: Block) -> Code
+    match block.finish()
+        Ok(code) => code
+        Err(_) =>
+            assert false, "the block finishes"
+            Block.new(ScopeId { index: 0 }, false).finish().unwrap()
+
+# Temporary `slot` of `owner`, or fails the test.
+[[test_helper]]
+fn temp_of(block: @&Block, ast: @&Ast, owner: NodeId, slot: i64) -> Place
+    match block.temp(ast, owner, slot)
+        Ok(place) => place
+        Err(_) =>
+            assert false, "the temporary is in the reserve"
+            block.temp(ast, owner, slot).unwrap()
+
+[[test_helper]]
+fn entry_is(code: @Code, at: i64, start: i64, end: i64, target: i64)
+    let entry: ExceptionEntry = code.exception_table.get(at)
+    assert entry.start == start, "the range start"
+    assert entry.end == end, "the range end"
+    assert entry.target == target, "the handler"
+
+[[test]]
+fn test_block_tracks_stack_depth_and_patches_jumps_forward() -> i32
+    var block: Block = function_block()
+    let jump: i64 = match block.emit_jump(Opcode.JumpIfFalse)
+        Ok(at) => at
+        Err(_) =>
+            assert false, "the jump emits"
+            0
+    assert block.stack() == -1, "a conditional jump pops its test"
+    match block.emit(Opcode.LoadConst, 0)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "LOAD_CONST emits"
+    assert block.stack() == 0, "LOAD_CONST pushes one"
+    let target: i64 = block.len()
+    match block.patch_here(jump)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the jump patches"
+    let code: Code = finished(block)
+    assert code.jump_target(jump).unwrap_or(-1) == target, "the jump lands on the next instruction"
+    0
+
+[[test]]
+fn test_block_names_each_text_once() -> i32
+    var block: Block = module_block()
+    let first: i64 = block.name_index("x")
+    let second: i64 = block.name_index("y")
+    assert block.name_index("x") == first, "x keeps its index"
+    assert first != second, "y gets its own"
+    0
+
+[[test]]
+fn test_block_gives_a_node_the_same_temporary_each_time() -> i32
+    var ast: Ast = Ast.new()
+    var block: Block = function_block()
+    var none: Vec<StrView> = vec_new<StrView>()
+    match block.declare(@&ast, @none, 2, @none, @none)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "two temporaries declared"
+    let owner: NodeId = node_id(7, 0)
+    let a: Place = temp_of(@&block, @&ast, owner, 0)
+    let again: Place = temp_of(@&block, @&ast, owner, 0)
+    let b: Place = temp_of(@&block, @&ast, owner, 1)
+    assert a.index == again.index, "the same node and slot"
+    assert a.index != b.index, "another slot"
+    match block.temp(@&ast, node_id(8, 0), 0)
+        Ok(_) =>
+            assert false, "the reserve is spent"
+        Err(e) =>
+            match e
+                Malformed => pass
+                _ =>
+                    assert false, "a budget the pre-pass did not reserve"
+    0
+
+[[test]]
+fn test_block_finish_lets_the_innermost_range_win() -> i32
+    var block: Block = function_block()
+    pad(@&block, 10)
+    block.record_guarded(1, 4, 6, 20, 0)
+    block.record_guarded(0, 2, 8, 30, 0)
+    pad(@&block, 40)
+    let code: Code = finished(block)
+    assert code.exception_table.len() == 3, "the outer range is cut around the inner"
+    entry_is(@code, 0, 2, 4, 30)
+    entry_is(@code, 1, 4, 6, 20)
+    entry_is(@code, 2, 6, 8, 30)
+    0
+
+[[test]]
+fn test_block_leaves_unwinding_code_outside_the_ranges_it_leaves() -> i32
+    var block: Block = function_block()
+    let outer: i64 = block.push_unwind(Unwind.Handler)
+    let inner: i64 = block.push_unwind(Unwind.Handler)
+    pad(@&block, 10)
+    block.add_hole(inner, 3, 5)
+    block.add_hole(outer, 6, 7)
+    block.pop_unwind()
+    block.record_guarded(inner, 0, 10, 40, 0)
+    block.drop_holes(inner)
+    block.pop_unwind()
+    block.record_guarded(outer, 0, 10, 50, 0)
+    pad(@&block, 50)
+    let code: Code = finished(block)
+    assert code.exception_table.len() == 4, "the inner cleanup stays in the outer range"
+    entry_is(@code, 0, 0, 3, 40)
+    entry_is(@code, 1, 3, 5, 50)
+    entry_is(@code, 2, 5, 6, 40)
+    entry_is(@code, 3, 7, 10, 40)
+    0
+
+[[test]]
+fn test_block_sets_aside_and_restores_unwind_entries() -> i32
+    var block: Block = function_block()
+    let _ = block.push_unwind(Unwind.Handler)
+    let _ = block.push_unwind(Unwind.Handler)
+    let _ = block.push_unwind(Unwind.Handler)
+    let set_aside: Vec<Unwind> = block.set_aside_from(1)
+    assert block.unwind_depth() == 1, "the entries from level 1 are set aside"
+    block.restore(set_aside)
+    assert block.unwind_depth() == 3, "and put back"
+    0
+
+# `declare` lays out localsplus as varnames, temporaries, cells, frees.
+[[test]]
+fn test_block_declare_lays_out_locals_then_cells_then_frees() -> i32
+    var ast: Ast = Ast.new()
+    var block: Block = function_block()
+    assert block.fast_locals(), "a function body"
+    var vars: Vec<StrView> = vec_new<StrView>()
+    vars.push("a")
+    var cells: Vec<StrView> = vec_new<StrView>()
+    cells.push("a")
+    var frees: Vec<StrView> = vec_new<StrView>()
+    frees.push("outer")
+    match block.declare(@&ast, @vars, 1, @cells, @frees)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the tables are laid out"
+    assert block.varname_index("a").unwrap_or(-1) == 0, "the parameter's slot"
+    assert block.varname_index(".t0").unwrap_or(-1) == 1, "the temporary follows"
+    assert block.cell_index("a").unwrap_or(-1) == 2, "the captured parameter's cell"
+    assert block.free_index("outer").unwrap_or(-1) == 3, "the free variable last"
+    assert block.free_index("a").is_none(), "a is not free"
+    0
+
+# A helper is a global in a function body and a name elsewhere.
+[[test]]
+fn test_block_loads_a_helper_by_the_body_kind() -> i32
+    var in_function: Block = function_block()
+    var in_module: Block = module_block()
+    assert not in_module.fast_locals(), "a module body"
+    match in_function.emit_helper("__getitem__")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the helper loads"
+    match in_module.emit_helper("__getitem__")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the helper loads"
+    match in_module.emit_const(Constant.None)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the constant loads"
+    in_module.set_stack(1)
+    assert in_module.stack() == 1, "the depth a join restores"
+    let function_code: Code = finished(in_function)
+    let module_code: Code = finished(in_module)
+    assert function_code.disassemble().as_view().contains("LOAD_GLOBAL 0 (__getitem__)"), "global"
+    assert module_code.disassemble().as_view().contains("LOAD_NAME 0 (__getitem__)"), "name"
+    0
+
+[[test]]
+fn test_places_name_their_load_and_store_opcodes() -> i32
+    let fast: Place = fast_place(3)
+    let named: Place = named_place(4)
+    let global: Place = global_place(5)
+    assert fast.load == Opcode.LoadFast and fast.store == Opcode.StoreFast, "fast"
+    assert named.load == Opcode.LoadName and named.store == Opcode.StoreName, "named"
+    assert global.load == Opcode.LoadGlobal and global.store == Opcode.StoreGlobal, "global"
+    assert fast.index == 3 and named.index == 4 and global.index == 5, "the operands"
+    0
