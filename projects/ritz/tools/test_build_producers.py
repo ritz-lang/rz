@@ -620,7 +620,11 @@ def test_uefi_stays_on_lld_link(build, fakes, tmp_path):
     assert "linker" not in record
     fakes.write("lld-link")
     build.link_uefi("boot", tmp_path / "BOOT.EFI", [tmp_path / "a.o"], "efi_main")
-    assert fakes.calls("rld") == [] and len(fakes.calls("lld-link")) == 1
+    lld = fakes.calls("lld-link")
+    assert fakes.calls("rld") == [] and len(lld) == 1
+    # AGAST #5187: the PE header timestamp is a content hash, not the clock,
+    # or two links of the same objects are never byte-identical.
+    assert "/Brepro" in lld[0]["args"], lld[0]["args"]
     assert producers.link_identity() == {"rld": producers.sha256_file(fakes.bin / "rld")}
 
 

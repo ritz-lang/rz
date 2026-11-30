@@ -726,7 +726,10 @@ def cas_object(src: Path, out_obj: Path, *, project_root: Path,
         cache.set_import_context(project_root=project_root)
         key = cas_module_key(src, cache, "ritz0")
         material = cas_module_material(src, cache, "ritz0") if key is not None else None
-    ll_path = out_obj.with_suffix(".ll")
+    # The same stem build.py's compile_modules gives it (module_stem), so
+    # whichever entry point fills the store first, every fetch of this key
+    # is one object: clang's STT_FILE records this `.ll` name (AGAST #5187).
+    ll_path = out_obj.with_name(module_stem(src) + ".ll")
 
     def compile_it() -> Optional[str]:
         cmd = [sys.executable, str(RITZ0), str(src), "-o", str(ll_path), "--no-runtime",
@@ -1468,6 +1471,27 @@ def module_compile_cmd(compiler: str, src: Path, ll_path: Path, target: Target, 
     return cmd + target.compiler_args()
 
 
+def module_stem(src: Path) -> str:
+    """The `.ll`/`.o` file stem a module gets in a build's artifact directory.
+
+    Hashed so two `sys.ritz` cannot collide.  The hash covers
+    `cas.file_anchor`'s key where the source has one -- `pkg/<name>/<path>`
+    in a package, else the path below its checkout or workspace root -- so
+    the name is the same in every worktree, the builder image's `git archive`
+    and an installed package (AGAST #5187, as `module_identity` already is).
+    It matters beyond the file name: clang records the `.ll`'s name in the
+    object's STT_FILE symbol (and `ar` in an archive member name), so a name
+    that followed the absolute path made the same module's object differ
+    between checkouts and the store serve either (AGAST #4865, #5187).
+    Outside any checkout or package the absolute path is the only unique
+    key, so it is hashed as before.
+    """
+    resolved = Path(src).resolve()
+    kind, key = cas.file_anchor(str(resolved))
+    name_key = key if kind in ("pkg", "git") else str(resolved)
+    return f"{resolved.stem}_{hashlib.md5(name_key.encode()).hexdigest()[:8]}"
+
+
 def compile_modules(sources: list[Path], artifact_dir: Path, *, cache, store, use_cache: bool,
                     compiler: str, dependencies: dict[str, DependencySpec] = None,
                     source_roots: list[str] = None, pkg_dir: Path = None,
@@ -1488,18 +1512,11 @@ def compile_modules(sources: list[Path], artifact_dir: Path, *, cache, store, us
     compile_failures: List[Tuple[Path, str]] = []
     obj_failures: List[str] = []  # AGAST #1731
     for src in sources:
-        # Use a unique name to avoid collisions (e.g., multiple sys.ritz)
-        # Hash the full path to get a unique identifier. A package's module
-        # hashes its identity (`pkg/<name>/<path>`) instead: clang records
-        # the .ll's name in the object (its STT_FILE symbol) and `ar` the
-        # member name, so a staged tree and any install of it must name it
-        # alike for their objects to be the same bytes (AGAST #4865). One
-        # build holds one version of a package, so identities can't collide.
-        name_key = cas.module_identity(src)
-        if not name_key.startswith("pkg/"):
-            name_key = str(src)
-        path_hash = hashlib.md5(name_key.encode()).hexdigest()[:8]
-        src_name = f"{src.stem}_{path_hash}"
+        # A stable name for this module's .ll/.o (module_stem): clang records
+        # it in the object's STT_FILE symbol and `ar` the member name, so a
+        # worktree, the builder image and an installed copy must name it
+        # alike for their objects to be the same bytes (AGAST #4865, #5187).
+        src_name = module_stem(src)
         ll_path = artifact_dir / f"{src_name}.ll"
         obj_path = artifact_dir / f"{src_name}.o"
 
@@ -2254,10 +2271,14 @@ def link_uefi(name: str, bin_path: Path, object_files: list[Path],
         return False
 
     # Direct PE/COFF linking with lld-link: a proper PE32+ with the
-    # optional header UEFI expects.
+    # optional header UEFI expects.  `/Brepro` writes a content hash as the
+    # PE header timestamp instead of the wall clock (AGAST #5187): without
+    # it the same objects link to a different BOOTX64.EFI every second, so a
+    # reproducible build can never compare two UEFI binaries.
     print("  📦 Linking PE/COFF with lld-link...")
-    link_cmd = [lld_link, "/subsystem:efi_application", f"/entry:{entry_symbol}",
-                f"/out:{bin_path}", *[str(obj) for obj in object_files]]
+    link_cmd = [lld_link, "/Brepro", "/subsystem:efi_application",
+                f"/entry:{entry_symbol}", f"/out:{bin_path}",
+                *[str(obj) for obj in object_files]]
     result = bounded_run.step(link_cmd, capture_output=True, text=True)
     if result.returncode != 0:
         print(f"  ✗ lld-link failed: {result.stderr}", file=sys.stderr)

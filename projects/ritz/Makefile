@@ -13,7 +13,7 @@
 #   make build-<name>  - Build a specific package
 #   make test-<name>   - Build and test a specific package
 
-.PHONY: all test unit ritz ritz1_bootstrap ritz1-bootstrap build clean list help valgrind regression regression-quick check-no-s-strings matrix matrix-full matrix-quick ritzgen regen-check smoke
+.PHONY: all test unit ritz ritz1_bootstrap ritz1-bootstrap build clean list help valgrind regression regression-quick check-no-s-strings matrix matrix-full matrix-quick ritzgen regen-check smoke repro-check
 
 PYTHON ?= python3
 VALGRIND ?= valgrind --error-exitcode=1 --leak-check=full -q
@@ -285,6 +285,15 @@ harness-selftest:
 # run-gate.sh and in main.yml's bootstrap job; rooms run it before a gate.
 smoke:
 	@$(PYTHON) tools/smoke.py
+
+# Reproducible-build gate (AGAST #5187, M1.6a): build the compiler and a
+# freestanding Harland artifact twice, in two checkouts at different absolute
+# paths with different HOME, TMPDIR, locale, -j and environment order, and
+# compare every produced .ll, .o and binary byte for byte (tools/
+# repro_check.py). It builds the whole compiler twice (~10 min), so it is a
+# nightly check, not a `make ci-local` step.
+repro-check:
+	@$(PYTHON) tools/repro_check.py $(ARGS)
 
 # AGAST #2456: start every server/CLI and make real requests, against the
 # debug binaries `./rz build --all` leaves behind. CI runs it in build-all;
@@ -584,6 +593,7 @@ help:
 	@echo "  make matrix       - Pre-commit gate: incremental ritz1 + ritz1-only matrix (~30-60s)"
 	@echo "  make matrix-full  - Pre-push gate: incremental ritz1 + selfhost + full matrix (~4-5min)"
 	@echo "  make regen-check  - Verify the generated ritz1 sources match a fresh regen from the grammar"
+	@echo "  make repro-check  - Build twice in different paths/environments and compare every artifact (nightly)"
 	@echo "  make regression       - Full regression suite (all 4 tiers)"
 	@echo "  make regression-quick - Quick regression (skip bootstrap)"
 	@echo "  make check-no-s-strings - Guard that no s\"...\" literals leak back in"

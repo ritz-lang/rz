@@ -81,6 +81,36 @@ These are not suggestions:
 
 ---
 
+## Reproducible builds
+
+`make repro-check` proves the compiler is deterministic before M1.6 tries the
+same build on Harland (AGAST #5187). It extracts the commit twice with
+`git archive`, at two absolute paths of different lengths, and builds each
+with a different `HOME`, `TMPDIR`, locale, `-j` and environment order, each
+against a private artifact store so nothing is served from a warm cache. It
+then compares, byte for byte:
+
+- the compiler build (`make ritz1-bootstrap`): ritz0's `.ll`, the objects
+  clang made from them, and the linked `ritz1_bootstrap` / `ritz1*` binaries;
+- a freestanding Harland artifact (`./rz build projects/harland --compiler
+  ritz1_selfhosted`), whose objects come from rllvm and whose binary is
+  linked by rld: every kept `.ll` and `.o`, `harland.elf`, `BOOTX64.EFI`,
+  `HWINV.EFI`.
+
+Every difference is a compiler bug, not something the check skips. The
+categories to expect are hash-map iteration order, timestamps, absolute
+paths in symbols or debug info, and uninitialised padding. `tools/
+repro_check.py`'s docstring lists exactly which paths are compared, and the
+build metadata that is not (`*.d`, `*.manifest.json`: they record their
+inputs by design).
+
+It builds the compiler twice, so it is a **nightly** check, not a
+`make ci-local` step. Run it before changing anything that emits IR, symbols
+or debug info, or when a cross-host byte comparison (M1.6b) starts failing:
+the Linux half should be clean first.
+
+---
+
 ## Documentation examples
 
 `make check-doc-examples` extracts every fenced ` ```ritz ` block from the
