@@ -26,9 +26,10 @@
 # that is a ritz0/clang limit, not a language rule, so the payload bytes
 # are kept out of any struct that lives in a dynamically indexed array.
 
-import net_abi.app { AppDesc, APP_DEPTH, APP_DEPTH_MASK, APP_SLOT, APP_BIND, APP_SEND_TO, APP_PING, APP_CLOSE, EV_DATAGRAM, EV_PING_REPLY, EV_BOUND, EV_CLOSED, EV_ERROR, MAX_ENDPOINTS, PING_DEADLINE_MS }
+import net_abi.app { AppDesc, AppAddr, APP_ADDR_NONE, APP_ADDR_V4, APP_ADDR_V6, app_addr_none, app_addr_v4, app_addr_v6, APP_DEPTH, APP_DEPTH_MASK, APP_SLOT, APP_BIND, APP_SEND_TO, APP_PING, APP_CLOSE, EV_DATAGRAM, EV_PING_REPLY, EV_BOUND, EV_CLOSED, EV_ERROR, MAX_ENDPOINTS, PING_DEADLINE_MS }
 import libnet.ring { AppRing, AppProducer, AppConsumer, AppPublish, AppPoll, AppTake, AppBytes }
 import ritzlib.option
+import ritzlib.net_addr { IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr }
 
 pub const ERRNO_IO: i32 = -5
 pub const ERRNO_BADF: i32 = -9
@@ -53,7 +54,7 @@ pub const DATAGRAM_ARENA_SIZE: u64 = 1048576
 # length. `bytes[0..length]` of the row it belongs to is the payload;
 # see the datagram arena on NetExchange.
 pub struct QueueMeta
-    addr: [4]u8
+    addr: AppAddr
     port: u16
     length: u32
 
@@ -61,7 +62,7 @@ pub struct QueueMeta
 # payload itself is copied into the caller's own `@&AppBytes` out
 # parameter, not carried here (see this file's header comment).
 pub struct Datagram
-    addr: [4]u8
+    addr: AppAddr
     port: u16
     length: u32
 
@@ -85,10 +86,26 @@ struct ReplyEvent
     kind: u16
     handle: u32
     status: i16
-    addr: [4]u8
+    addr: AppAddr
     port: u16
     length: u32
     bytes: AppBytes
+
+# The exchange's wire address of `d` (a request or event descriptor).
+fn desc_addr(d: AppDesc) -> AppAddr
+    AppAddr { family: d.family, bytes: d.addr, scope_id: d.scope_id }
+
+# The wire address of `peer`, for the calls that take ritzlib's SocketAddr.
+fn socket_addr(peer: SocketAddr) -> AppAddr
+    match peer.ip()
+        IpAddr.V4(v) => app_addr_v4(v.octets())
+        IpAddr.V6(v) => app_addr_v6(v.to_bytes(), peer.scope_id())
+
+# A received peer as ritzlib's SocketAddr, for the calls that take one.
+pub fn socket_of(addr: AppAddr, port: u16) -> SocketAddr
+    match addr.family
+        APP_ADDR_V6 => SocketAddr.with_scope(IpAddr.V6(Ipv6Addr.from_bytes(addr.bytes)), port, addr.scope_id)
+        _ => SocketAddr.new(IpAddr.V4(Ipv4Addr { octets: addr.v4_octets() }), port)
 
 pub enum BindResult
     Bound(u32)
@@ -217,7 +234,7 @@ impl NetExchange
                 else
                     let slot = ((self.handles[hidx].head + self.handles[hidx].count) as u64) & APP_DEPTH_MASK
                     let row = hidx * APP_DEPTH + slot
-                    self.meta[row].addr = d.addr
+                    self.meta[row].addr = desc_addr(d)
                     self.meta[row].port = d.port
                     self.meta[row].length = len
                     let base = row * APP_SLOT
@@ -254,7 +271,7 @@ impl NetExchange
                             else if self.outstanding_id != 0 and d.id == self.outstanding_id
                                 self.pending_reply = Some(ReplyEvent {
                                     kind: d.kind, handle: d.handle, status: d.status,
-                                    addr: d.addr, port: d.port, length: len, bytes: dst
+                                    addr: desc_addr(d), port: d.port, length: len, bytes: dst
                                 })
                                 return true
 
@@ -268,7 +285,7 @@ impl NetExchange
             return BindResult.Err(ERRNO_IO)
         if self.outstanding_id == 0
             let id = self.alloc_id()
-            let addr: [4]u8 = [0, 0, 0, 0]
+            let addr = app_addr_none()
             let empty: [0]u8 = []
             match self.req.publish(APP_BIND, id, 0, port, 0, addr, @empty)
                 AppPublish.Done =>
@@ -301,11 +318,21 @@ impl NetExchange
         else
             BindResult.Err(ERRNO_IO)
 
-    # `net_send_to(handle, bytes, address, port)`: reject what the
-    # service would, then publish APP_SEND_TO. Returns once the request
-    # is on the ring; it does not wait for an event. `link_mtu` is the
-    # caller's current `NetInfo` MTU, or None for NetInfo's NoDev.
+    # `net_send_to(handle, bytes, address, port)`: the IPv4 form. See
+    # `net_send_addr` for the shared body.
     pub fn net_send_to(self: @&NetExchange, handle: u32, bytes: [u8], addr: [4]u8, port: u16, link_mtu: Option<u32>) -> SendResult
+        self.net_send_addr(handle, bytes, app_addr_v4(addr), port, link_mtu)
+
+    # `net_send_to(handle, bytes, peer)`: a family-neutral peer address, so
+    # the same call sends over IPv4 or IPv6.
+    pub fn net_send_to_socket(self: @&NetExchange, handle: u32, bytes: [u8], peer: SocketAddr, link_mtu: Option<u32>) -> SendResult
+        self.net_send_addr(handle, bytes, socket_addr(peer), peer.port(), link_mtu)
+
+    # Publish APP_SEND_TO for `addr`: reject what the service would, then
+    # return once the request is on the ring; it does not wait for an
+    # event. `link_mtu` is the caller's current `NetInfo` MTU, or None for
+    # NetInfo's NoDev. The MTU check uses the family's header overhead.
+    fn net_send_addr(self: @&NetExchange, handle: u32, bytes: [u8], addr: AppAddr, port: u16, link_mtu: Option<u32>) -> SendResult
         if self.peer_closed
             return SendResult.Err(ERRNO_IO)
         match self.find_handle(handle)
@@ -316,7 +343,11 @@ impl NetExchange
             Some(m) => m
         if bytes.len as u64 > APP_SLOT
             return SendResult.Err(ERRNO_INVAL)
-        if mtu < 28 or bytes.len as u64 > (mtu as u64 - 28)
+        let overhead: u64 = match addr.family
+            APP_ADDR_V4 => 28
+            APP_ADDR_V6 => 48
+            _ => return SendResult.Err(ERRNO_INVAL)
+        if mtu as u64 < overhead or bytes.len as u64 > (mtu as u64 - overhead)
             return SendResult.Err(ERRNO_INVAL)
         let id = self.alloc_id()
         match self.req.publish(APP_SEND_TO, id, handle, port, 0, addr, bytes)
@@ -353,11 +384,11 @@ impl NetExchange
         self.handles[hidx].count -= 1
         RecvResult.Datagram(Datagram { addr: m.addr, port: m.port, length: m.length })
 
-    # `net_ping(address, payload)`: publish APP_PING once, then drain
-    # until EV_PING_REPLY, EV_ERROR, or `PING_DEADLINE_MS` has elapsed
-    # (`now` is the caller's clock each call, so this stays host- and
-    # kernel-testable alike). The echoed bytes land in `dst`.
+    # `net_ping(address, payload)`: the IPv4 form.
     pub fn net_ping(self: @&NetExchange, addr: [4]u8, payload: [u8], now: u64, dst: @&AppBytes) -> PingResult
+        self.ping_addr(app_addr_v4(addr), payload, now, dst)
+
+    fn ping_addr(self: @&NetExchange, addr: AppAddr, payload: [u8], now: u64, dst: @&AppBytes) -> PingResult
         if self.peer_closed
             return PingResult.Err(ERRNO_IO)
         if self.outstanding_id == 0
@@ -405,7 +436,7 @@ impl NetExchange
         let hidx = idx as u64
         if self.outstanding_id == 0 and not self.handles[hidx].closing
             let id = self.alloc_id()
-            let addr: [4]u8 = [0, 0, 0, 0]
+            let addr = app_addr_none()
             let empty: [0]u8 = []
             match self.req.publish(APP_CLOSE, id, handle, 0, 0, addr, @empty)
                 AppPublish.Done =>

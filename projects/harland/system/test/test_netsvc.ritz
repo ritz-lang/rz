@@ -17,15 +17,17 @@ import driver_abi.wait { WaitEvent, WaitSource, EVENT_DATA, EVENT_SPACE, EVENT_P
 import nic.nic { Nic, IrqOn, RxFrame, TxFrame }
 import nic.loopback { LoopNic, LOOP_CAP }
 import netstack.bytes { be16_get, be16_put, be32_get, be32_put }
-import netstack.ethernet { MacAddr, ETH_PAYLOAD_OFF, mac_eq, mac_is_broadcast }
+import netstack.ethernet { MacAddr, EtherType, ETH_PAYLOAD_OFF, mac_eq, mac_is_broadcast, eth_header_write }
 import netstack.ipv4 { IPV4_HEADER_MIN, IPV4_BROADCAST }
-import netstack.udp { UDP_HEADER_LEN, udp_frame_write }
+import netstack.udp { UDP_HEADER_LEN, udp_frame_write, udp6_frame_write, udp6_header_write, udp6_parse }
 import netstack.icmp { icmp_echo_request_write, icmp_echo_reply_write }
 import netstack.ipv4 { IpProto, ipv4_frame_write }
+import netstack.ipv6 { Ipv6Chain, NextHeader, ipv6_header_write, ipv6_chain }
+import ritzlib.net_addr { Ipv6Addr }
 import netstack.arp { ARP_RETRY_INTERVAL_MS, ARP_RETRY_LIMIT }
 import netstack.dhcp { DHCP_MAGIC, DhcpState }
 import system.netsvc { NetSvc, Sent, PENDING_TX_CAP, WAIT_IDLE_MS, RX_BUDGET, RX_FLUSHES, OWED_RETRY_MS, addr_record }
-import net_abi.app { AppDesc, APP_DEPTH, APP_REQ_DESC_OFF, APP_BIND, APP_SEND_TO, APP_PING, APP_CLOSE, APP_CONNECT, APP_WRITE, EV_DATAGRAM, EV_PING_REPLY, EV_BOUND, EV_CLOSED, EV_ERROR, PING_DEADLINE_MS }
+import net_abi.app { AppDesc, AppAddr, app_addr_none, app_addr_v4, APP_ADDR_V4, APP_ADDR_V6, APP_DEPTH, APP_REQ_DESC_OFF, APP_BIND, APP_SEND_TO, APP_PING, APP_CLOSE, APP_CONNECT, APP_WRITE, EV_DATAGRAM, EV_PING_REPLY, EV_BOUND, EV_CLOSED, EV_ERROR, PING_DEADLINE_MS }
 import libnet.ring { AppProducer, AppConsumer, AppPublish, AppPoll, AppTake, AppBytes, app_req_ring, app_ev_ring }
 
 const SERVER_IP: u32 = 0x0A000202      # 10.0.2.2, also the router
@@ -251,6 +253,9 @@ fn bound_tx(now: u64, tx_limit: u32) -> @&NetSvc<LoopNic>
 fn sample() -> AddrSample
     addr_sample(page())
 
+fn desc_ip(d: AppDesc) -> [4]u8
+    [d.addr[0], d.addr[1], d.addr[2], d.addr[3]]
+
 fn bytes_are(b: [4]u8, ip: u32) -> bool
     b[0] == (ip >> 24) as u8 and b[1] == ((ip >> 16) & 0xFF) as u8 and b[2] == ((ip >> 8) & 0xFF) as u8 and b[3] == (ip & 0xFF) as u8
 
@@ -442,7 +447,8 @@ fn test_a_tx_completion_alone_moves_the_queue_in_order() -> i32
 [[test]]
 fn test_every_buffer_busy_and_rx_full_still_fire_the_dhcp_retransmit() -> i32
     let svc = started(0)
-    let first_deadline = svc.dhcp.next_deadline().unwrap_or(0)
+    let deadline: Option<u64> = svc.dhcp.next_deadline()
+    let first_deadline: u64 = deadline.unwrap_or(0)
     if first_deadline == 0 or svc.deadline(0) != first_deadline
         return 12
     # The wire stops completing: fill the rest of the buffers and some queue.
@@ -805,10 +811,10 @@ fn app_attach(svc: @&NetSvc<LoopNic>) -> u64
         return 0
     r
 
-fn no_addr() -> [4]u8
-    [0, 0, 0, 0]
+fn no_addr() -> AppAddr
+    app_addr_none()
 
-fn app_req(kind: u16, id: u32, handle: u32, port: u16, addr: [4]u8, payload: [u8]) -> bool
+fn app_req(kind: u16, id: u32, handle: u32, port: u16, addr: AppAddr, payload: [u8]) -> bool
     match g_req.publish(kind, id, handle, port, 0, addr, payload)
         AppPublish.Done => true
         _ => false
@@ -933,7 +939,7 @@ fn test_datagram_is_delivered_with_its_peer() -> i32
     svc.service(2)
     if not app_event() or not ev_is(EV_DATAGRAM, 0, 0) or g_evd.handle != 1 or g_evd.port != 4000 or g_evd.length != 5
         return 1
-    if not bytes_are(g_evd.addr, PEER_IP) or g_evbuf[0] != 'h' as u8 or g_evbuf[4] != 'o' as u8
+    if not bytes_are(desc_ip(g_evd), PEER_IP) or g_evbuf[0] != 'h' as u8 or g_evbuf[4] != 'o' as u8
         return 2
     match svc.take_notify()
         Some(n) =>
@@ -953,7 +959,8 @@ fn test_full_event_ring_still_fits_a_reply() -> i32
     for i in 0..APP_DEPTH
         drv_udp(4000, 5000, "d")
     svc.service(2)
-    let a = svc.app_slot(APP_H).unwrap_or(0)
+    let slot: Option<i64> = svc.app_slot(APP_H)
+    let a: i64 = slot.unwrap_or(0)
     if svc.apps[a].counters.ev_drops != 1
         return 1
     # The reply still fits, in the last slot.
@@ -981,7 +988,8 @@ fn test_owed_reply_waits_for_an_event_slot() -> i32
         if not app_bind(i as u32 + 1, (6000 + i) as u16)
             return 1
     svc.service(1)
-    let a = svc.app_slot(APP_H).unwrap_or(0)
+    let slot: Option<i64> = svc.app_slot(APP_H)
+    let a: i64 = slot.unwrap_or(0)
     if svc.apps[a].owed_count != OWED_CAP or svc.apps[a].counters.requests != 2 * APP_DEPTH
         return 2
     # The owed replies keep SPACE in the mask and the wait short.
@@ -1015,7 +1023,8 @@ fn test_bad_appdesc_is_skipped() -> i32
     g_req.commit()
     app_bind(2, 5001)
     svc.service(1)
-    let a = svc.app_slot(APP_H).unwrap_or(0)
+    let slot: Option<i64> = svc.app_slot(APP_H)
+    let a: i64 = slot.unwrap_or(0)
     if svc.apps[a].counters.rejects != 1
         return 2
     if not app_event() or not ev_is(EV_BOUND, 2, 0) or g_evd.port != 5001
@@ -1112,7 +1121,7 @@ fn test_send_to_wraps_udp_ipv4_ethernet() -> i32
     svc.service(1)
     app_event()
     let body: [u8] = "abc"
-    let peer: [4]u8 = [10, 0, 2, 3]
+    let peer = app_addr_v4([10, 0, 2, 3])
     if not app_req(APP_SEND_TO, 0, 1, 7000, peer, body)
         return 1
     svc.service(2)
@@ -1139,7 +1148,7 @@ fn test_send_to_failures_count_in_send_drops_with_no_event() -> i32
     let svc = bound(0)
     app_attach(svc)
     let body: [u8] = "abc"
-    let peer: [4]u8 = [10, 0, 2, 3]
+    let peer = app_addr_v4([10, 0, 2, 3])
     # Handle 1 is not bound yet.
     app_req(APP_SEND_TO, 0, 1, 7000, peer, body)
     svc.service(1)
@@ -1150,7 +1159,8 @@ fn test_send_to_failures_count_in_send_drops_with_no_event() -> i32
     let big: [u8] = @g_frame
     app_req(APP_SEND_TO, 0, 1, 7000, peer, big[0..1473])
     svc.service(3)
-    let a = svc.app_slot(APP_H).unwrap_or(0)
+    let slot: Option<i64> = svc.app_slot(APP_H)
+    let a: i64 = slot.unwrap_or(0)
     if svc.apps[a].counters.send_drops != 2 or app_event() or drv_take() != 0
         return 1
     # ARP gives up on an unanswered hop: the waiting datagram is a drop.
@@ -1170,8 +1180,8 @@ fn test_send_to_failures_count_in_send_drops_with_no_event() -> i32
 # echo's publish, exactly one terminal event
 # ---------------------------------------------------------------------------
 
-fn peer_addr() -> [4]u8
-    [10, 0, 2, 3]
+fn peer_addr() -> AppAddr
+    app_addr_v4([10, 0, 2, 3])
 
 fn app_ping(id: u32, body: [u8]) -> bool
     app_req(APP_PING, id, 0, 0, peer_addr(), body)
@@ -1268,7 +1278,7 @@ fn test_ping_reply_is_one_ev_ping_reply() -> i32
     svc.service(600)
     if not app_event() or not ev_is(EV_PING_REPLY, 3, 0) or g_evd.length != 3
         return 3
-    if not bytes_are(g_evd.addr, PEER_IP) or g_evbuf[0] != 'a' as u8 or g_evbuf[2] != 'c' as u8
+    if not bytes_are(desc_ip(g_evd), PEER_IP) or g_evbuf[0] != 'a' as u8 or g_evbuf[2] != 'c' as u8
         return 4
     # A duplicate reply and the deadline post nothing more.
     drv_echo_reply(PEER_IP, id, seq, "abc")
@@ -1323,7 +1333,8 @@ fn test_ping_arp_give_up_is_one_eio_and_no_echo() -> i32
         return 3
     if not app_event() or not ev_is(EV_ERROR, 5, -5) or app_event()
         return 4
-    let a = svc.app_slot(APP_H).unwrap_or(0)
+    let slot: Option<i64> = svc.app_slot(APP_H)
+    let a: i64 = slot.unwrap_or(0)
     if svc.counters.arp_drops != 1 or svc.apps[a].counters.send_drops != 0
         return 5
     # ARP answering late sends no echo and posts nothing.
@@ -1385,7 +1396,8 @@ fn test_in_flight_ping_keeps_an_owed_slot() -> i32
         while app_bind(next_id, (6000 + next_id) as u16)
             next_id += 1
         svc.service(200 + round as u64)
-    let a = svc.app_slot(APP_H).unwrap_or(0)
+    let slot: Option<i64> = svc.app_slot(APP_H)
+    let a: i64 = slot.unwrap_or(0)
     if svc.apps[a].owed_count != OWED_CAP - 1
         return 1
     svc.service(100 + PING_DEADLINE_MS)
@@ -1552,4 +1564,140 @@ fn test_a_timer_send_in_a_poll_is_work() -> i32
         return 3
     if drv_take() == 0 or not got_is_dhcp(1)
         return 4
+    0
+
+# ---------------------------------------------------------------------------
+# IPv6 UDP: the ethertype, the extension chain, the pseudo-header checksum
+# and the family-neutral peer address.
+# ---------------------------------------------------------------------------
+
+fn our_v6() -> Ipv6Addr
+    Ipv6Addr.from_segments([0xFEC0, 0, 0, 0, 0, 0, 0, 0x15])
+
+fn peer_v6() -> Ipv6Addr
+    Ipv6Addr.from_segments([0xFEC0, 0, 0, 0, 0, 0, 0, 3])
+
+# A v6 UDP datagram from peer_v6():`src_port` to us at `dst_port` on the
+# RX ring.
+fn drv_udp6(src_port: u16, dst_port: u16, body: [u8]) -> bool
+    let f: [u8] = @g_frame
+    let peer = NetInfo { mac: peer_mac(), link_up: 1, device_type: 1, mtu: 1500 }
+    match udp6_frame_write(f, peer, our_mac(), peer_v6(), our_v6(), src_port, dst_port, body)
+        Ok(len) => drv_publish(f[0..len])
+        Err(_) => false
+
+[[test]]
+fn test_udp_v6_datagram_is_delivered() -> i32
+    let svc = bound(0)
+    app_attach(svc)
+    app_bind(1, 9999)
+    svc.service(1)
+    if not app_event() or not ev_is(EV_BOUND, 1, 0)
+        return 1
+    svc.take_notify()
+    if not drv_udp6(4000, 9999, "hello")
+        return 2
+    svc.service(2)
+    if not app_event()
+        return 3
+    if not ev_is(EV_DATAGRAM, 0, 0) or g_evd.handle != 1 or g_evd.port != 4000 or g_evd.length != 5
+        return 4
+    if g_evd.family != APP_ADDR_V6
+        return 5
+    let want: [16]u8 = peer_v6().to_bytes()
+    for i in 0..16
+        if g_evd.addr[i] != want[i]
+            return 6
+    if g_evbuf[0] != 'h' as u8 or g_evbuf[4] != 'o' as u8
+        return 7
+    0
+
+[[test]]
+fn test_ipv6_extension_header_is_dispatched() -> i32
+    let svc = bound(0)
+    app_attach(svc)
+    app_bind(1, 9999)
+    svc.service(1)
+    if not app_event() or not ev_is(EV_BOUND, 1, 0)
+        return 1
+    svc.take_notify()
+    # A hop-by-hop header in front of the UDP datagram.
+    let f: [u8] = @g_frame
+    match eth_header_write(f, our_mac(), peer_mac(), EtherType.Ipv6)
+        Ok(_) => pass
+        Err(_) => return 2
+    let ip = f[ETH_PAYLOAD_OFF..f.len]
+    ip[40] = 17                      # hop-by-hop: next is UDP
+    ip[41] = 0                       # eight bytes of header, six PAD1
+    for i in 0..6
+        ip[42 + i] = 0               # PAD1 options, as a real sender pads
+    let udp_at = ETH_PAYLOAD_OFF + 40 + 8
+    let body: [u8] = "ext"
+    for i in 0..body.len
+        f[udp_at + UDP_HEADER_LEN + i] = body[i]
+    let seg = f[udp_at..f.len]
+    match udp6_header_write(seg, peer_v6(), our_v6(), 4000, 9999, 3)
+        Ok(_) => pass
+        Err(_) => return 3
+    match ipv6_header_write(ip, peer_v6(), our_v6(), NextHeader.HopByHop, 64, 8 + UDP_HEADER_LEN + 3)
+        Ok(_) => pass
+        Err(_) => return 4
+    let n = udp_at + UDP_HEADER_LEN + 3
+    if not drv_publish(f[0..n])
+        return 5
+    svc.service(2)
+    if not app_event()
+        return 6
+    if not ev_is(EV_DATAGRAM, 0, 0) or g_evd.handle != 1 or g_evd.port != 4000 or g_evd.length != 3
+        return 7
+    if g_evd.family != APP_ADDR_V6
+        return 8
+    0
+
+[[test]]
+fn test_send_to_v6_builds_ipv6_udp() -> i32
+    let svc = bound(0)
+    app_attach(svc)
+    app_bind(1, 5000)
+    svc.service(1)
+    if not app_event() or not ev_is(EV_BOUND, 1, 0)
+        return 1
+    drv_take_all()
+    let body: [u8] = "abc"
+    let peer = app_addr_v6(peer_v6().to_bytes(), 0)
+    if not app_req(APP_SEND_TO, 0, 1, 7000, peer, body)
+        return 2
+    svc.service(2)
+    let n = drv_take()
+    if n == 0
+        return 3
+    let g = got()
+    if be16_get(g, 12) != 0x86DD
+        return 4
+    # Sent from fec0::15 to fec0::3, next header UDP.
+    match ipv6_chain(g[ETH_PAYLOAD_OFF..n])
+        Ok(pkt) =>
+            let sb: [16]u8 = pkt.src.to_bytes()
+            let db: [16]u8 = pkt.dst.to_bytes()
+            let want_src: [16]u8 = our_v6().to_bytes()
+            let want_dst: [16]u8 = peer_v6().to_bytes()
+            for i in 0..16
+                if sb[i] != want_src[i]
+                    return 5
+            for i in 0..16
+                if db[i] != want_dst[i]
+                    return 12
+            match pkt.chain
+                Ipv6Chain.Upper(next, upper) =>
+                    if next != NextHeader.Udp
+                        return 6
+                    match udp6_parse(upper, our_v6(), peer_v6())
+                        Ok(u) =>
+                            if u.src_port != 5000 or u.dst_port != 7000 or u.payload.len != 3
+                                return 7
+                            if u.payload[0] != 'a' as u8
+                                return 8
+                        Err(_) => return 9
+                _ => return 10
+        Err(_) => return 11
     0
