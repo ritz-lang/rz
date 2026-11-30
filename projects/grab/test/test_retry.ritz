@@ -1,0 +1,305 @@
+# test/test_retry.ritz - the retry policy and the retrying fetch against the
+# fixture server.
+#
+# The policy functions take the clock reading and jitter seed as arguments,
+# so every timing here is stated by the test and nothing sleeps. Only the
+# fixture cases below touch a socket, and they use a zero retry delay.
+
+import ritzlib.errno { Errno }
+import ritzlib.gvec { vec_new }
+import ritzlib.process { Process, spawn }
+import ritzlib.span { span_from_ptr }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.url { Url }
+
+import http.message { HttpError }
+import http.stream { StreamError }
+
+import lib.fetch { FetchError, Fetched }
+import lib.options { Header, Options, Output, UsageError }
+import lib.output { Destination, destination }
+import lib.retry {
+    backoff_ms, fetch_retrying, retry_after_ms, retryable_error,
+    retryable_status,
+}
+
+const BODY: StrView = "hello grab\n"
+
+# The Unix seconds of "Sun, 06 Nov 1994 08:49:37 GMT", the RFC 9110 example.
+const HTTP_DATE_EXAMPLE_SECONDS: i64 = 784111777
+
+[[test_helper]]
+fn retry_opts(count: i64) -> Options
+    Options {
+        url: "", output: Output.Stdout,
+        headers: vec_new<Header>(), head: false, silent: true,
+        verbose: false, compressed: false, fail_on_status: false,
+        max_time_ms: None, max_redirects: 10,
+        retry: count, retry_delay_ms: Some(0), retry_max_time_ms: None,
+    }
+
+[[test_helper]]
+fn with_path(base: @String, path: StrView) -> String
+    var out: String = base.clone()
+    out.push_str(path)
+    out
+
+# A reply carrying `retry_after`, for the accessor test below.
+[[test_helper]]
+fn fetched_with_retry_after(retry_after: Option<String>) -> Fetched
+    let url: Url = match Url.parse("http://127.0.0.1/")
+        Ok(parsed) => parsed.normalise()
+        Err(_) =>
+            assert false, "the URL should parse"
+            Url.parse("/").unwrap()
+    Fetched {
+        status: 200,
+        head: string_new(),
+        body: vec_new<u8>(),
+        final_url: url,
+        content_disposition: None,
+        retry_after: retry_after,
+    }
+
+# Start the fixture, returning its base URL. Panics the calling test if
+# python3 will not run it, since every case below depends on it.
+[[test_helper]]
+fn fixture_base() -> String
+    let argv: [1]StrView = ["test/fixture_server.py"]
+    var child: Process = match spawn("python3", span_from_ptr<StrView>(@argv[0], 1))
+        Ok(process) => process
+        Err(_) =>
+            assert false, "python3 runs the fixture server"
+            return string_from("http://127.0.0.1:0")
+    let port_line = child.read_line()
+    let port: i64 = port_line.as_view().trim().parse_i64().unwrap_or(0)
+    assert port > 0, "the fixture prints its port"
+    var base: String = string_from("http://127.0.0.1:")
+    base.push_i64(port)
+    base
+
+# The number of requests the fixture has served for `path` (leading slash).
+[[test_helper]]
+fn fixture_hits(base: @String, path: StrView) -> i64
+    var url = with_path(base, "/hits")
+    url.push_str(path)
+    let plain = retry_opts(0)
+    match fetch_retrying(url.as_view(), @plain)
+        Ok(result) => result.body.as_view().trim().parse_i64().unwrap_or(-1)
+        Err(_) => -1
+
+# ============================================================================
+# Which failures are transient
+# ============================================================================
+
+[[test]]
+fn test_status_retries_only_429_and_5xx() -> i32
+    assert retryable_status(429), "429 is retryable"
+    assert retryable_status(500), "500 is retryable"
+    assert retryable_status(503), "503 is retryable"
+    assert retryable_status(599), "599 is retryable"
+    assert not retryable_status(404), "404 is permanent"
+    assert not retryable_status(400), "400 is permanent"
+    assert not retryable_status(302), "a redirect is not a failure"
+    assert not retryable_status(600), "600 is not a status"
+    0
+
+[[test]]
+fn test_error_retries_transient_failures_only() -> i32
+    let reset = FetchError.Connect(StreamError.Failed(Errno.ConnReset))
+    assert retryable_error(@reset), "a reset connection"
+    let timed_out = FetchError.Connect(StreamError.Failed(Errno.TimedOut))
+    assert retryable_error(@timed_out), "a connect timeout"
+    let read_again = FetchError.Protocol(HttpError.Io(StreamError.Failed(Errno.Again)))
+    assert retryable_error(@read_again), "a read timeout"
+    let refused = FetchError.Connect(StreamError.Failed(Errno.ConnRefused))
+    assert retryable_error(@refused), "a refused connection"
+    let transient_status = FetchError.HttpStatus(503)
+    assert retryable_error(@transient_status), "a 503 under --fail"
+    let permanent = FetchError.HttpStatus(404)
+    assert not retryable_error(@permanent), "a 404 under --fail"
+    let bad_url = FetchError.BadUrl(string_from("x"))
+    assert not retryable_error(@bad_url), "a bad URL"
+    let malformed = FetchError.Protocol(HttpError.BadStatusLine)
+    assert not retryable_error(@malformed), "a malformed head"
+    0
+
+[[test]]
+fn test_fetched_exposes_its_retry_after() -> i32
+    let fetched = fetched_with_retry_after(Some(String.from("5")))
+    match fetched.retry_after_value()
+        Some(text) =>
+            assert text.eq("5"), "the header value is visible"
+            pass
+        None =>
+            assert false, "a Retry-After value is exposed"
+            pass
+    let plain = fetched_with_retry_after(None)
+    assert plain.retry_after_value().is_none(), "no header means None"
+    0
+
+# ============================================================================
+# How long to wait
+# ============================================================================
+
+[[test]]
+fn test_retry_after_reads_delta_seconds() -> i32
+    assert retry_after_ms("5", 0).unwrap_or(-1) == 5000, "five seconds"
+    assert retry_after_ms("0", 0).unwrap_or(-1) == 0, "zero means at once"
+    assert retry_after_ms(" 7 ", 0).unwrap_or(-1) == 7000, "trimmed"
+    assert retry_after_ms("-1", 0).is_none(), "negative is not a delay"
+    assert retry_after_ms("soon", 0).is_none(), "not a number or a date"
+    0
+
+[[test]]
+fn test_retry_after_clamps_a_huge_delta() -> i32
+    assert retry_after_ms("999999", 0).unwrap_or(-1) == 3600000, "one hour cap"
+    0
+
+[[test]]
+fn test_retry_after_reads_an_http_date() -> i32
+    let now_ms: i64 = (HTTP_DATE_EXAMPLE_SECONDS - 10) * 1000
+    let value: StrView = "Sun, 06 Nov 1994 08:49:37 GMT"
+    assert retry_after_ms(value, now_ms).unwrap_or(-1) == 10000, "ten seconds left"
+    0
+
+[[test]]
+fn test_retry_after_a_past_date_is_zero() -> i32
+    let now_ms: i64 = (HTTP_DATE_EXAMPLE_SECONDS + 10) * 1000
+    let value: StrView = "Sun, 06 Nov 1994 08:49:37 GMT"
+    assert retry_after_ms(value, now_ms).unwrap_or(-1) == 0, "already past"
+    0
+
+[[test]]
+fn test_backoff_doubles_from_the_base() -> i32
+    assert backoff_ms(1, 1000, 0) == 1000, "the first retry waits the base"
+    assert backoff_ms(2, 1000, 0) == 2000, "the second doubles it"
+    assert backoff_ms(3, 1000, 0) == 4000, "the third doubles again"
+    0
+
+[[test]]
+fn test_backoff_is_capped() -> i32
+    assert backoff_ms(100, 1000, 0) == 60000, "growth stops at a minute"
+    0
+
+[[test]]
+fn test_backoff_jitter_is_bounded_and_reproducible() -> i32
+    let low: i64 = backoff_ms(1, 1000, 0)
+    let high: i64 = backoff_ms(1, 1000, 1000)
+    assert high >= low, "seed only adds"
+    assert high <= 1125, "jitter stays within an eighth"
+    assert backoff_ms(1, 1000, 7) == backoff_ms(1, 1000, 7), "same seed, same wait"
+    0
+
+[[test]]
+fn test_backoff_with_no_base_waits_nothing() -> i32
+    assert backoff_ms(3, 0, 99) == 0, "a zero --retry-delay never waits"
+    0
+
+# ============================================================================
+# The retrying fetch against the fixture
+# ============================================================================
+
+[[test]]
+fn test_retrying_fetch_survives_a_500_then_200() -> i32
+    let base: String = fixture_base()
+    let url = with_path(@base, "/flaky500")
+    let opts = retry_opts(2)
+    match fetch_retrying(url.as_view(), @opts)
+        Ok(result) =>
+            assert result.status == 200, "the second reply is the 200"
+            assert result.body.as_view().eq(BODY), "its body"
+        Err(_) =>
+            assert false, "a 500 then 200 is fetched by retrying"
+    assert fixture_hits(@base, "/flaky500") == 2, "exactly one retry"
+    0
+
+[[test]]
+fn test_retrying_fetch_honours_retry_after() -> i32
+    let base: String = fixture_base()
+    let url = with_path(@base, "/flaky429")
+    let opts = retry_opts(2)
+    match fetch_retrying(url.as_view(), @opts)
+        Ok(result) =>
+            assert result.status == 200, "the 429 is retried"
+            assert result.body.as_view().eq(BODY), "then the body"
+        Err(_) =>
+            assert false, "a 429 with Retry-After: 0 is retried at once"
+    0
+
+[[test]]
+fn test_retrying_fetch_survives_a_connection_reset() -> i32
+    let base: String = fixture_base()
+    let url = with_path(@base, "/reset")
+    let opts = retry_opts(2)
+    match fetch_retrying(url.as_view(), @opts)
+        Ok(result) =>
+            assert result.status == 200, "the reset connection is retried"
+            assert result.body.as_view().eq(BODY), "then the body"
+        Err(_) =>
+            assert false, "a reset on the first attempt is retried"
+    0
+
+[[test]]
+fn test_a_permanent_404_is_not_retried() -> i32
+    let base: String = fixture_base()
+    let url = with_path(@base, "/notfound")
+    let opts = retry_opts(5)
+    match fetch_retrying(url.as_view(), @opts)
+        Ok(result) =>
+            assert result.status == 404, "the 404 is the reply"
+            pass
+        Err(_) =>
+            assert false, "a 404 without --fail is a reply"
+            pass
+    assert fixture_hits(@base, "/notfound") == 1, "one attempt, never retried"
+    0
+
+[[test]]
+fn test_content_disposition_names_the_output() -> i32
+    let base: String = fixture_base()
+    let url = with_path(@base, "/named")
+    var opts = retry_opts(0)
+    opts.output = Output.FromUrl
+    match fetch_retrying(url.as_view(), @opts)
+        Ok(result) =>
+            match destination(@opts, @result.final_url, result.dispo_name())
+                Ok(place) =>
+                    match place
+                        Destination.File(path) =>
+                            assert path.eq("report.txt"), "the header's name"
+                            pass
+                        Destination.Stdout =>
+                            assert false, "a name means a file"
+                            pass
+                Err(_) =>
+                    assert false, "the header names a destination"
+                    pass
+        Err(_) =>
+            assert false, "the named endpoint is fetched"
+            pass
+    0
+
+[[test]]
+fn test_a_traversal_name_from_the_header_is_refused() -> i32
+    let base: String = fixture_base()
+    let url = with_path(@base, "/evil")
+    var opts = retry_opts(0)
+    opts.output = Output.FromHeader
+    match fetch_retrying(url.as_view(), @opts)
+        Ok(result) =>
+            match destination(@opts, @result.final_url, result.dispo_name())
+                Ok(_) =>
+                    assert false, "../escape is refused"
+                    pass
+                Err(why) =>
+                    match why
+                        UnsafeOutputName(_) => pass
+                        _ =>
+                            assert false, "the error names the unsafe name"
+                            pass
+        Err(_) =>
+            assert false, "the evil endpoint is fetched"
+            pass
+    0

@@ -23,6 +23,18 @@ const MS_PER_SECOND: i64 = 1000
 # milliseconds value from overflowing when a deadline reaches the socket.
 pub const MAX_TIME_SECONDS: i64 = 86400
 
+# Retries default to none; a caller asks with --retry N, up to this cap.
+pub const DEFAULT_RETRY: i64 = 0
+pub const MAX_RETRY: i64 = 100
+
+# The --retry-delay base, in seconds, and the largest accepted. Backoff
+# doubles it per attempt; the retry module caps the grew value at a minute.
+pub const DEFAULT_RETRY_DELAY_SECONDS: i64 = 1
+pub const MAX_RETRY_DELAY_SECONDS: i64 = 3600
+
+# The largest --retry-max-time accepted, in seconds: a day.
+pub const MAX_RETRY_TIME_SECONDS: i64 = 86400
+
 # One `-H` field. Both names and values view the argv text, which outlives
 # the Options.
 pub struct Header
@@ -34,7 +46,8 @@ pub struct Header
 pub enum Output
     Stdout
     Path(StrView)                     # -o FILE
-    FromUrl                           # -O
+    FromUrl                           # -O: the URL path, or the header's name
+    FromHeader                        # -J / --remote-header-name
 
 # The parsed command line. Every StrView views the argv it was parsed from.
 pub struct Options
@@ -48,6 +61,9 @@ pub struct Options
     fail_on_status: bool               # --fail: a 4xx or 5xx is an error
     max_time_ms: Option<i64>           # --max-time SECONDS, in milliseconds
     max_redirects: i64                 # --max-redirs N
+    retry: i64                         # --retry N: attempts after the first
+    retry_delay_ms: Option<i64>        # --retry-delay SECONDS, in milliseconds
+    retry_max_time_ms: Option<i64>     # --retry-max-time SECONDS, in milliseconds
 
 # Why the command line was refused. A payload views the offending argument.
 pub enum UsageError
@@ -57,8 +73,9 @@ pub enum UsageError
     BadHeader(StrView)                # not "Name: value"
     NoUrl
     ExtraUrl(StrView)
-    OutputConflict                    # -o and -O both given
-    NoOutputName                      # -O and the URL path has no final segment
+    OutputConflict                    # -o, -O and -J ask for one name
+    NoOutputName                      # -O/-J found no file name to use
+    UnsafeOutputName(String)          # a derived name with a separator or dot
 
 impl UsageError
     # One line naming what to fix.
@@ -71,8 +88,10 @@ impl UsageError
             BadHeader(text) => format_into(@&out, "malformed header '{text}' (want 'Name: value')")
             NoUrl => format_into(@&out, "no URL given")
             ExtraUrl(text) => format_into(@&out, "unexpected second URL '{text}'")
-            OutputConflict => format_into(@&out, "-o and -O are mutually exclusive")
-            NoOutputName => format_into(@&out, "-O: the URL path has no file name to use")
+            OutputConflict => format_into(@&out, "-o, -O and -J are mutually exclusive")
+            NoOutputName => format_into(@&out, "-O/-J: no file name to use")
+            UnsafeOutputName(name) =>
+                format_into(@&out, "refusing unsafe output name '{name.as_view()}'")
         out
 
 # What an option and the value after it (or `=value`) mean.
@@ -81,6 +100,9 @@ enum Setting
     Header(Header)
     MaxTime(i64)
     MaxRedirects(i64)
+    Retry(i64)
+    RetryDelay(i64)
+    RetryMaxTime(i64)
 
 # The parser's accumulating state. Every StrView views the argv.
 struct Parser
@@ -94,6 +116,9 @@ struct Parser
     fail_on_status: bool
     max_time_ms: Option<i64>
     max_redirects: i64
+    retry: i64
+    retry_delay_ms: Option<i64>
+    retry_max_time_ms: Option<i64>
 
 impl Parser
     fn new() -> Parser
@@ -108,6 +133,9 @@ impl Parser
             fail_on_status: false,
             max_time_ms: None,
             max_redirects: DEFAULT_MAX_REDIRECTS,
+            retry: DEFAULT_RETRY,
+            retry_delay_ms: None,
+            retry_max_time_ms: None,
         }
 
     fn take_setting(self: @&Parser, setting: Setting) -> Result<(), UsageError>
@@ -122,10 +150,20 @@ impl Parser
             MaxRedirects(count) =>
                 self.max_redirects = count
                 Ok(())
+            Retry(count) =>
+                self.retry = count
+                Ok(())
+            RetryDelay(ms) =>
+                self.retry_delay_ms = Some(ms)
+                Ok(())
+            RetryMaxTime(ms) =>
+                self.retry_max_time_ms = Some(ms)
+                Ok(())
 
     fn set_output_path(self: @&Parser, path: StrView) -> Result<(), UsageError>
         match self.output
             Output.FromUrl => Err(UsageError.OutputConflict)
+            Output.FromHeader => Err(UsageError.OutputConflict)
             _ =>
                 self.output = Output.Path(path)
                 Ok(())
@@ -133,15 +171,24 @@ impl Parser
     fn set_output_from_url(self: @&Parser) -> Result<(), UsageError>
         match self.output
             Output.Path(_) => Err(UsageError.OutputConflict)
+            Output.FromHeader => Err(UsageError.OutputConflict)
             _ =>
                 self.output = Output.FromUrl
+                Ok(())
+
+    fn set_output_from_header(self: @&Parser) -> Result<(), UsageError>
+        match self.output
+            Output.Path(_) => Err(UsageError.OutputConflict)
+            Output.FromUrl => Err(UsageError.OutputConflict)
+            _ =>
+                self.output = Output.FromHeader
                 Ok(())
 
     # Record `arg` if it is a switch. False when it is not one.
     fn take_flag(self: @&Parser, arg: StrView) -> bool
         if arg.eq("-I") or arg.eq("--head")
             self.head = true
-        else if arg.eq("-s") or arg.eq("--silent")
+        else if arg.eq("-s") or arg.eq("--silent") or arg.eq("-q") or arg.eq("--quiet")
             self.silent = true
         else if arg.eq("-v") or arg.eq("--verbose")
             self.verbose = true
@@ -175,6 +222,9 @@ impl Parser
             fail_on_status: self.fail_on_status,
             max_time_ms: self.max_time_ms,
             max_redirects: self.max_redirects,
+            retry: self.retry,
+            retry_delay_ms: self.retry_delay_ms,
+            retry_max_time_ms: self.retry_max_time_ms,
         })
 
 # `argv` is the arguments after the program name. A `--` ends option parsing;
@@ -204,6 +254,9 @@ pub fn parse(argv: Span<StrView>) -> Result<Options, UsageError>
         if arg.eq("-O")
             parser.set_output_from_url()?
             continue
+        if arg.eq("-J") or arg.eq("--remote-header-name")
+            parser.set_output_from_header()?
+            continue
         if is_value_option(arg)
             if i >= argv.len
                 return Err(UsageError.MissingValue(arg))
@@ -217,7 +270,11 @@ pub fn parse(argv: Span<StrView>) -> Result<Options, UsageError>
 
 # Whether `arg` is an option that takes the following argument as its value.
 fn is_value_option(arg: StrView) -> bool
-    arg.eq("-o") or arg.eq("-H") or arg.eq("--max-time") or arg.eq("--max-redirs")
+    if arg.eq("-o") or arg.eq("-H")
+        return true
+    if arg.eq("--max-time") or arg.eq("--max-redirs")
+        return true
+    arg.eq("--retry") or arg.eq("--retry-delay") or arg.eq("--retry-max-time")
 
 # The setting a `--name=value` names. Only the two numeric long options may
 # use that form.
@@ -226,6 +283,12 @@ fn parse_long_setting(name: StrView, value: StrView) -> Result<Setting, UsageErr
         return Ok(Setting.MaxTime(parse_max_time(value)?))
     if name.eq("--max-redirs")
         return Ok(Setting.MaxRedirects(parse_max_redirects(value)?))
+    if name.eq("--retry")
+        return Ok(Setting.Retry(parse_retry(value)?))
+    if name.eq("--retry-delay")
+        return Ok(Setting.RetryDelay(parse_retry_delay(value)?))
+    if name.eq("--retry-max-time")
+        return Ok(Setting.RetryMaxTime(parse_retry_max_time(value)?))
     Err(UsageError.UnknownOption(name))
 
 # The setting a value option and the argument after it name.
@@ -238,6 +301,12 @@ fn parse_setting(option: StrView, value: StrView) -> Result<Setting, UsageError>
         return Ok(Setting.MaxTime(parse_max_time(value)?))
     if option.eq("--max-redirs")
         return Ok(Setting.MaxRedirects(parse_max_redirects(value)?))
+    if option.eq("--retry")
+        return Ok(Setting.Retry(parse_retry(value)?))
+    if option.eq("--retry-delay")
+        return Ok(Setting.RetryDelay(parse_retry_delay(value)?))
+    if option.eq("--retry-max-time")
+        return Ok(Setting.RetryMaxTime(parse_retry_max_time(value)?))
     Err(UsageError.UnknownOption(option))
 
 # A positive whole number of seconds, as milliseconds.
@@ -257,6 +326,33 @@ fn parse_max_redirects(text: StrView) -> Result<i64, UsageError>
                 return Err(UsageError.BadNumber("--max-redirs"))
             Ok(n)
         None => Err(UsageError.BadNumber("--max-redirs"))
+
+# A whole number of retries, zero included.
+fn parse_retry(text: StrView) -> Result<i64, UsageError>
+    match text.parse_i64()
+        Some(n) =>
+            if n < 0 or n > MAX_RETRY
+                return Err(UsageError.BadNumber("--retry"))
+            Ok(n)
+        None => Err(UsageError.BadNumber("--retry"))
+
+# A whole number of seconds between retries, zero included, as milliseconds.
+fn parse_retry_delay(text: StrView) -> Result<i64, UsageError>
+    match text.parse_i64()
+        Some(seconds) =>
+            if seconds < 0 or seconds > MAX_RETRY_DELAY_SECONDS
+                return Err(UsageError.BadNumber("--retry-delay"))
+            Ok(seconds * MS_PER_SECOND)
+        None => Err(UsageError.BadNumber("--retry-delay"))
+
+# A positive whole number of seconds bounding all retries, as milliseconds.
+fn parse_retry_max_time(text: StrView) -> Result<i64, UsageError>
+    match text.parse_i64()
+        Some(seconds) =>
+            if seconds < 1 or seconds > MAX_RETRY_TIME_SECONDS
+                return Err(UsageError.BadNumber("--retry-max-time"))
+            Ok(seconds * MS_PER_SECOND)
+        None => Err(UsageError.BadNumber("--retry-max-time"))
 
 # "Name: value", each side trimmed. The name must be non-empty and free of
 # spaces and controls; the full HTTP check is http's validate() at send time.
