@@ -42,6 +42,9 @@ pub const FBCON_MAX_CELLS: u32 = 32768
 # the next flush redraws a cell marked with it.
 const SHOWN_UNKNOWN: u8 = 0
 
+# g_fbcon_owner's "the kernel draws": no process has pid 0.
+const NO_OWNER: u64 = 0
+
 # Cursor: an underline over the glyph's bottom rows.
 const CURSOR_ROWS: u32 = 2
 
@@ -82,6 +85,9 @@ var g_fbcon_cursor_col: u32 = 0
 var g_fbcon_cursor_shown: bool = false
 
 var g_fbcon_panic: bool = false
+# The process that mapped the frame and owns its pixels, or NO_OWNER while
+# the kernel draws. Read and written under g_fbcon_lock.
+var g_fbcon_owner: u64 = 0
 var g_fbcon_lock: u32 = 0
 var g_fbcon_irqsave: bool = true
 
@@ -219,6 +225,7 @@ pub fn fbcon_init(base: u64, width: u32, height: u32, pitch: u32, bpp: u8, forma
     g_fbcon_fg = pack(format, FG_R, FG_G, FG_B)
     g_fbcon_bg = pack(format, BG_R, BG_G, BG_B)
     g_fbcon_panic = false
+    g_fbcon_owner = NO_OWNER
     grid_init(@g_fbcon_grid, @g_fbcon_cells[0], geom.cols, geom.rows)
     g_fbcon_base = base
     reset_screen()
@@ -228,6 +235,43 @@ pub fn fbcon_init(base: u64, width: u32, height: u32, pitch: u32, bpp: u8, forma
 # Stop drawing (the screen keeps what it shows).
 pub fn fbcon_stop()
     g_fbcon_base = 0
+    g_fbcon_owner = NO_OWNER
+
+# Process `pid` has mapped the frame and owns its pixels. Console text
+# still reaches the grid but is not drawn until fbcon_reclaim(pid); a panic
+# draws regardless.
+pub fn fbcon_yield(pid: u64)
+    if g_fbcon_base == 0
+        return
+    let was_on: bool = lock_irqsave()
+    g_fbcon_owner = pid
+    unlock_irqrestore(was_on)
+
+# Process `pid` is gone. If it owned the frame, the console takes it back
+# and redraws every cell, including the text logged while it was away.
+pub fn fbcon_reclaim(pid: u64)
+    if g_fbcon_base == 0 or pid == NO_OWNER
+        return
+    let was_on: bool = lock_irqsave()
+    if g_fbcon_owner == pid
+        g_fbcon_owner = NO_OWNER
+        repaint()
+    unlock_irqrestore(was_on)
+
+# Redraw every cell: the screen may hold anything.
+fn repaint()
+    let cells: i64 = (g_fbcon_geom.cols as i64) * (g_fbcon_geom.rows as i64)
+    for i in 0..cells
+        g_fbcon_shown[i] = SHOWN_UNKNOWN
+    g_fbcon_cursor_shown = false
+    for row in 0..g_fbcon_geom.rows
+        flush_row(row)
+    flush()
+
+# Put s in the grid without drawing it.
+fn record(s: StrView)
+    for b in s
+        grid_put(@g_fbcon_grid, b)
 
 # Write s at the cursor and bring the screen up to date. Unlocked: callers
 # are fbcon_write and the panic path, or a hosted test.
@@ -265,7 +309,10 @@ pub fn fbcon_write(s: StrView)
         fbcon_draw(s)
         return
     let was_on: bool = lock_irqsave()
-    fbcon_draw(s)
+    if g_fbcon_owner == NO_OWNER
+        fbcon_draw(s)
+    else
+        record(s)
     unlock_irqrestore(was_on)
 
 # Turn the console into the panic screen: white on red, a banner on the

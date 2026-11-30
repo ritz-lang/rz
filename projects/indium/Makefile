@@ -16,7 +16,7 @@ SHELL_DISK = $(BUILD_DIR)/uefi-shell.img
 SHELL_TAR = $(BUILD_DIR)/shell-initramfs.tar
 SHELL_STORAGE ?= $(BUILD_DIR)/shell-storage.qcow2
 # `make prism` (AGAST #5115): its own disk, because its /bin/init is
-# init_prism, and no shell or serial console is wanted.
+# init_prism, and no serial console is wanted.
 PRISM_DISK = $(BUILD_DIR)/uefi-prism.img
 PRISM_TAR = $(BUILD_DIR)/prism-initramfs.tar
 
@@ -276,8 +276,8 @@ $(SHELL_TAR): initramfs-bin
 shell-image: $(SHELL_DISK) $(SHELL_STORAGE)
 
 # Build a UEFI disk whose /bin/init is init_prism (AGAST #5115): init starts
-# /bin/prism_demo and stays alive, so the boot lands on Prism's first frame
-# with no shell.
+# /bin/prism_session and stays alive. The session is the splash, the login,
+# and the terminal.
 $(PRISM_TAR): initramfs-bin
 	python3 $(HARLAND_DIR)/tools/mkinitramfs.py --bin-dir $(INITRAMFS_BIN) \
 		--test-dir $(INITRAMFS_TEST) \
@@ -310,9 +310,10 @@ shell: shell-image
 	$(SHELL_QEMU) -serial mon:stdio $(QEMU_DISPLAY) -no-reboot
 
 # `make prism`: boot straight into Prism on a real QEMU display (gtk/sdl by
-# default; QEMU_DISPLAY overrides it), with no shell and NO serial console
-# (AGAST #5115). The translating machine keeps netd running (#5086); with no
-# COM1 the kernel takes its framebuffer-console path, so there are no
+# default; QEMU_DISPLAY overrides it), with NO serial console (AGAST #5115).
+# The session paints a splash, then a login, then a terminal. The translating
+# machine keeps netd running (#5086); with no COM1 the kernel takes its
+# framebuffer-console path until the session maps the frame, so there are no
 # byte-at-a-time serial port writes on the graphics path. PRISM_LOG=1 keeps
 # build/prism-serial.log for debugging, still not on this terminal. Close the
 # window to quit: without mon:stdio there is no Ctrl-A x.
@@ -422,7 +423,7 @@ help:
 	@echo "  run-iso     - Boot in QEMU (BIOS/GRUB; no IOMMU, so no ring-3 networking)"
 	@echo "  run-uefi    - Boot in QEMU (UEFI, translating IOMMU); headless: QEMU_DISPLAY=\"-display none\""
 	@echo "  shell       - Boot to an rzsh prompt on this terminal (UEFI + IOMMU; Ctrl-A x quits); try ping 10.0.2.2"
-	@echo "  prism       - Boot straight into Prism on a display: no shell, no serial console (close the window to quit); PRISM_LOG=1 keeps build/prism-serial.log"
+	@echo "  prism       - Boot straight into Prism on a display: splash, login, then a terminal; no serial console (close the window to quit); PRISM_LOG=1 keeps build/prism-serial.log"
 	@echo "  debug       - Boot with GDB server on :1234 (BIOS; no ring-3 networking)"
 	@echo "  debug-uefi  - Boot with GDB server on :1234 (UEFI, translating IOMMU)"
 	@echo ""

@@ -14,7 +14,7 @@ Prism uses Angelo for all font rendering and text display, and is in turn used b
 
 ## Features
 
-> **Planned/partial.** The list below describes the design. See [Status](#status) — there is no display-server binary yet, only two Harland demos.
+> **Planned/partial.** The list below describes the design. See [Status](#status) — there is no display-server binary yet; on Harland, Prism runs the boot session.
 
 - Capability-based window security model
 - Hybrid rendering: client-side buffer mode and server-side command mode
@@ -34,20 +34,21 @@ Prism uses Angelo for all font rendering and text display, and is in turn used b
 ./rz build prism
 ```
 
-There is no standalone `prism` display-server binary yet. `ritz.toml` declares
-two freestanding demo binaries, and those are what the build produces:
+There is no `prism` display server yet: the host `prism` binary is a
+compositing self-check on the mock backend. The Harland targets are
+freestanding, `target_os = "harland"` images:
 
 ```
+projects/prism/build/debug/prism_session.elf   # the boot session
 projects/prism/build/debug/prism_demo.elf
 projects/prism/build/debug/hello_gfx.elf
 ```
 
-Both are declared `target_os = "harland"`, `freestanding = true`. They link as
-static-PIE ELF images, so the host shell will launch them, but they need a
-Harland GOP framebuffer: running `prism_demo.elf` on Linux prints
-`ERROR: No framebuffer available` and then segfaults (exit 139). The supported
-way to run them is from inside a booted Harland image via the Indium
-distribution (`make -C projects/indium run`).
+`prism_session` is what `make -C projects/indium prism` boots into: it maps
+the GOP framebuffer (`src/backend/`), paints a splash, a login and a
+terminal that runs each line as `/bin/rzsh -c` (`src/session/`, `src/boot.ritz`).
+`projects/indium/tools/test_prism_boot.sh` drives it in QEMU. These images
+need a booted Harland; they do not run on the host.
 
 ## Usage
 
@@ -90,21 +91,11 @@ match event.kind
 
 ## Status
 
-**Alpha — no display server binary exists yet.** `./rz build prism` exits 0
-(measured 2026-09-12), but it produces only the two Harland-target demos
-(`prism_demo.elf`, `hello_gfx.elf`). The `[[bin]]` for a `prism` server is
-commented out in `ritz.toml`, annotated
-"temporarily disabled while angelo dependency is being fixed".
-
-`./rz test prism` **exits 1**: `Σ 14 passed, 0 failed, 6 compile-failed` out of 9
-files. `test/test_text_rendering.ritz:92:26` fails to parse
-(`Expected expression, got DOT`). Real failures, not excused anywhere.
-
-Framebuffer initialization, window creation and the command protocol are being
-implemented. Full compositor, damage tracking and input routing are still
-planned. Running `prism_demo.elf` on a Linux host fails with
-`ERROR: No framebuffer available` and segfaults — it needs a booted Harland
-image, which is what [indium](../indium) provides.
+**Alpha — no display server yet.** The boot session (`prism_session`) is the
+only Prism program a Harland image runs. `./rz test prism` covers the
+session, the GOP mode and pixel packing on a memory frame, and the
+compositor, text and protocol pieces on the mock backend. The compositor,
+the client protocol and input routing are not wired to a server.
 
 ## License
 

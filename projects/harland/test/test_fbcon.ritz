@@ -17,7 +17,12 @@
 # 0xFF everywhere, which hung the first console read.
 
 import drivers.display.textgrid { TextGrid, GridGeometry, DirtyRows, GRID_BLANK, grid_scale_for, grid_geometry, grid_init, grid_put, grid_at, grid_take_dirty, grid_rows_left }
-import drivers.display.fbcon { FBCON_MAX_CELLS, fbcon_irqsave, fbcon_init, fbcon_draw, fbcon_cell, fbcon_active, fbcon_stop, fbcon_geometry, fbcon_rows_left, fbcon_panic_begin, fbcon_write }
+import drivers.display.fbcon {
+    FBCON_MAX_CELLS,
+    fbcon_irqsave, fbcon_init, fbcon_draw, fbcon_cell, fbcon_active, fbcon_stop,
+    fbcon_geometry, fbcon_rows_left, fbcon_panic_begin, fbcon_write,
+    fbcon_yield, fbcon_reclaim
+}
 import drivers.display.font8x16 { FONT_W, FONT_H, font_row }
 import boot_abi.handoff { FB_FORMAT_RGBX, FB_FORMAT_BGRX, FB_FORMAT_OTHER }
 import arch.x86_64.pat { pat_with_wc }
@@ -300,6 +305,59 @@ fn test_fbcon_scrolls_the_pixels() -> i32
     # A cell that went from a glyph to a blank is redrawn blank.
     assert cell_shows(2, 4, 32, BGRX_FG, BGRX_BG, true)
     assert fbcon_rows_left() == 0
+    0
+
+const SESSION_PID: u64 = 7
+const OTHER_PID: u64 = 9
+
+# Paint the whole frame `color`, as a process that mapped it would.
+fn paint_frame(color: u32)
+    for i in 0..FB_WORDS
+        g_fb[i] = color
+
+# While a process owns the frame, console text reaches the grid but not
+# the pixels the process drew.
+[[test]]
+fn test_fbcon_owned_frame_keeps_its_pixels() -> i32
+    assert console(FB_FORMAT_BGRX)
+    fbcon_write("boot")
+    fbcon_yield(SESSION_PID)
+    paint_frame(0x00123456)
+    fbcon_write("\nlater")
+    assert fbcon_cell(1, 0) == 108, "the grid still records the line"
+    assert px(0, 0) == 0x00123456, "the owner's pixels are untouched"
+    assert px(8, 20) == 0x00123456, "the new line is not drawn"
+    0
+
+# The owner's exit gives the console back: the screen is redrawn from the
+# grid, including what was logged while the process owned it. Another
+# process's exit changes nothing.
+[[test]]
+fn test_fbcon_reclaim_by_the_owner_repaints_the_log() -> i32
+    assert console(FB_FORMAT_BGRX)
+    fbcon_write("boot")
+    fbcon_yield(SESSION_PID)
+    paint_frame(0x00123456)
+    fbcon_write("\nlater")
+    fbcon_reclaim(OTHER_PID)
+    assert px(0, 0) == 0x00123456, "a stranger's exit leaves the frame alone"
+    fbcon_reclaim(SESSION_PID)
+    assert cell_shows(0, 0, 98, BGRX_FG, BGRX_BG, false), "boot is back"
+    assert cell_shows(1, 0, 108, BGRX_FG, BGRX_BG, false), "the line logged meanwhile"
+    assert px(383, 47) == BGRX_BG, "the owner's pixels are gone"
+    fbcon_write("!")
+    assert cell_shows(1, 5, 33, BGRX_FG, BGRX_BG, false), "the console draws again"
+    0
+
+# A panic draws even over a frame a process owns.
+[[test]]
+fn test_fbcon_panic_draws_over_an_owned_frame() -> i32
+    assert console(FB_FORMAT_BGRX)
+    fbcon_yield(SESSION_PID)
+    paint_frame(0x00123456)
+    fbcon_panic_begin()
+    assert fbcon_cell(0, 0) == 42, "the banner's first byte"
+    assert px(383, 47) == PANIC_BG, "the panic screen covers the frame"
     0
 
 [[test]]

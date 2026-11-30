@@ -1,0 +1,112 @@
+# The UEFI GOP framebuffer as a Scanout.
+#
+# FbInfo is the record the kernel's fb_info syscall fills; GopMode is that
+# record checked once, and Gop paints 0x00RRGGBB pixels into the mapped
+# frame in the mode's byte order. The syscalls themselves are
+# backend/harland_fb.ritz, so everything here runs in a host test.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_new }
+
+import backend.scanout { Scanout }
+
+const BYTES_PER_PIXEL: i64 = 4
+const BITS_PER_PIXEL: u8 = 32
+# The smallest edge the session will paint on: one glyph cell.
+const MIN_EDGE: i64 = 32
+
+# The kernel's fb_info record, field for field: 24 bytes.
+pub struct FbInfo
+    addr: u64               # physical address of the frame
+    width: u32
+    height: u32
+    pitch: u32              # bytes per scanline
+    bpp: u8
+    format: u8              # a PixelOrder
+    _pad: [2]u8
+
+# The byte order of a 32-bit pixel, as fb_info numbers it.
+pub enum PixelOrder: u8
+    Rgbx = 0
+    Bgrx = 1
+
+# Why Prism cannot paint on the frame the kernel reported.
+pub enum GopError
+    Depth(u8)               # bits per pixel other than 32
+    Format(u8)              # a byte order fb_info does not define
+    TooSmall                # an edge under MIN_EDGE
+    Pitch(u32)              # a scanline shorter than its pixels
+    ShortMapping(i64)       # the mapping holds this many pixels, too few
+
+impl GopError
+    # One line for the console, naming the value that was refused.
+    pub fn describe(self: GopError) -> String
+        var out: String = string_new()
+        match self
+            Depth(bpp) => format_into(@&out, "{bpp} bits per pixel, not 32")
+            Format(f) => format_into(@&out, "pixel format {f} is not RGBX or BGRX")
+            TooSmall => format_into(@&out, "the mode is too small to draw on")
+            Pitch(p) => format_into(@&out, "a pitch of {p} bytes is shorter than a line")
+            ShortMapping(n) => format_into(@&out, "the mapping holds only {n} pixels")
+        out
+
+# A mode Prism can paint on.
+pub struct GopMode
+    width: i64
+    height: i64
+    stride: i64             # pixels per scanline, padding included
+    order: PixelOrder
+
+impl GopMode
+    # The mode `info` describes, or the first thing about it Prism can't draw.
+    pub fn from_info(info: @FbInfo) -> Result<GopMode, GopError>
+        if info.bpp != BITS_PER_PIXEL
+            return Err(GopError.Depth(info.bpp))
+        let order: PixelOrder = match PixelOrder.from(info.format)
+            Some(o) => o
+            None => return Err(GopError.Format(info.format))
+        let width: i64 = info.width as i64
+        let height: i64 = info.height as i64
+        if width < MIN_EDGE or height < MIN_EDGE
+            return Err(GopError.TooSmall)
+        let pitch: i64 = info.pitch as i64
+        if pitch < width * BYTES_PER_PIXEL
+            return Err(GopError.Pitch(info.pitch))
+        Ok(GopMode { width: width, height: height, stride: pitch / BYTES_PER_PIXEL, order: order })
+
+    # How many pixels the mapped frame spans, the padding of each line included.
+    pub fn pixels(self: @GopMode) -> i64
+        self.stride * self.height
+
+# The mapped frame, painted in its mode.
+pub struct Gop
+    mode: GopMode
+    frame: Span<u32>        # the mapping: valid for the life of the process
+
+impl Gop
+    # A Gop over `frame`, which must hold mode.pixels() pixels.
+    pub fn new(mode: GopMode, frame: Span<u32>) -> Result<Gop, GopError>
+        if frame.len < mode.pixels()
+            return Err(GopError.ShortMapping(frame.len))
+        Ok(Gop { mode: mode, frame: frame })
+
+impl Scanout for Gop
+    fn width(self: @Gop) -> i64
+        self.mode.width
+
+    fn height(self: @Gop) -> i64
+        self.mode.height
+
+    fn put(self: @&Gop, x: i64, y: i64, rgb: u32)
+        if x < 0 or y < 0 or x >= self.mode.width or y >= self.mode.height
+            return
+        self.frame[y * self.mode.stride + x] = pack(self.mode.order, rgb)
+
+# 0x00RRGGBB as the frame stores it. BGRX's bytes B, G, R, X are that
+# value read little-endian; RGBX swaps red and blue.
+fn pack(order: PixelOrder, rgb: u32) -> u32
+    match order
+        Bgrx => rgb
+        Rgbx => ((rgb & 0xFF) << 16) | (rgb & 0xFF00) | ((rgb >> 16) & 0xFF)

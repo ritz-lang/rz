@@ -1,0 +1,63 @@
+# The Harland framebuffer syscalls, as Results.
+#
+# Prism is the only caller of fb_info and fb_map, so their wrappers live
+# here, as harland's libnet owns the net_* ones; ritzlib.sys keeps only the
+# numbers. Harland only: the host build has neither syscall.
+
+import ritzlib.errno { Errno, errno_check }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_ptr }
+import ritzlib.string { String, string_new }
+import ritzlib.sys { syscall1, SYS_FB_INFO, SYS_FB_MAP }
+
+import backend.gop { FbInfo, Gop, GopError, GopMode }
+
+# Why the session has no frame to paint.
+pub enum OpenError
+    Info(Errno)             # fb_info: no display (NoDev)
+    Mode(GopError)          # a mode the session can't paint
+    Map(Errno)              # fb_map: no display capability (Perm), or NoMem
+
+impl OpenError
+    # One line for the console.
+    pub fn describe(self: OpenError) -> String
+        var out: String = string_new()
+        match self
+            Info(e) => format_into(@&out, "no framebuffer: {e.message()}")
+            Mode(m) =>
+                let why: String = m.describe()
+                format_into(@&out, "cannot draw on the framebuffer: {why.as_view()}")
+            Map(e) => format_into(@&out, "cannot map the framebuffer: {e.message()}")
+        out
+
+# The firmware's mode, as the kernel reports it.
+pub fn fb_info() -> Result<FbInfo, Errno>
+    var info: FbInfo = FbInfo {
+        addr: 0, width: 0, height: 0, pitch: 0, bpp: 0, format: 0, _pad: [0; 2]
+    }
+    errno_check(syscall1(SYS_FB_INFO, @info as i64))?
+    Ok(info)
+
+# Map the frame into this process: `mode.pixels()` pixels. From here on the
+# kernel console stops drawing on it, until this process exits.
+pub fn fb_map(mode: @GopMode) -> Result<Span<u32>, Errno>
+    let va: i64 = syscall1(SYS_FB_MAP, 0)
+    errno_check(va)?
+    # Sound: the kernel maps pitch * height bytes at `va`, write-combining,
+    # for the life of the process, and mode.pixels() is pitch / 4 * height.
+    Ok(span_from_ptr<u32>(va as *u32, mode.pixels()))
+
+# The GOP frame, checked and mapped.
+pub fn gop_open() -> Result<Gop, OpenError>
+    let info: FbInfo = match fb_info()
+        Ok(i) => i
+        Err(e) => return Err(OpenError.Info(e))
+    let mode: GopMode = match GopMode.from_info(@info)
+        Ok(m) => m
+        Err(e) => return Err(OpenError.Mode(e))
+    let frame: Span<u32> = match fb_map(@mode)
+        Ok(f) => f
+        Err(e) => return Err(OpenError.Map(e))
+    match Gop.new(mode, frame)
+        Ok(g) => Ok(g)
+        Err(e) => Err(OpenError.Mode(e))
