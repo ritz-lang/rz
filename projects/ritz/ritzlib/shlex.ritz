@@ -1,0 +1,197 @@
+# ritzlib/shlex.ritz - POSIX shell word splitting and quoting
+#
+# `split` reads a command line the way a POSIX shell splits words: single
+# quotes; double quotes, where a backslash escapes `$`, `` ` ``, `"`, `\`
+# or a newline (a line continuation); a backslash that escapes the byte
+# after it outside quotes; and runs of space, tab, CR and LF.
+# `split_with_comments` also treats `#` as a comment to end of line, as
+# Python's `shlex` does. Nothing is expanded: `$x`, `` `cmd` `` and `*`
+# come back as written.
+#
+#     match split("cat \"a b\" 'c d'")       # Ok(["cat", "a b", "c d"])
+#         Ok(words) => ...
+#         Err(e) => e.describe()             # the quote and its byte offset
+#
+# `quote` makes one word safe to paste into `sh`; `join` does that for an
+# argv, so `split(join(words))` gives `words` back.
+
+import ritzlib.gvec
+import ritzlib.result
+import ritzlib.string
+import ritzlib.strview
+
+# Why a command line is not a list of words.
+pub enum ShlexError
+    UnterminatedQuote(u8, i64)   # the quote byte and the offset of its opening
+    TrailingEscape(i64)          # a backslash with no byte after it
+
+impl ShlexError
+    # The failure as one line, for a caller that prints it.
+    pub fn describe(self: ShlexError) -> String
+        var out: String = string_new()
+        match self
+            UnterminatedQuote(q, at) =>
+                if q == '\''
+                    out.push_str("unterminated single quote at byte ")
+                else
+                    out.push_str("unterminated double quote at byte ")
+                out.push_i64(at)
+            TrailingEscape(at) =>
+                out.push_str("trailing backslash at byte ")
+                out.push_i64(at)
+        out
+
+# The bytes a POSIX shell treats as word separators.
+fn is_space(b: u8) -> bool
+    b == ' ' or b == '\t' or b == '\r' or b == '\n'
+
+# True for a byte `quote` can leave bare: Python's `shlex.quote` safe set.
+fn is_safe_unquoted(b: u8) -> bool
+    if (b >= '0' and b <= '9') or (b >= 'A' and b <= 'Z') or (b >= 'a' and b <= 'z')
+        return true
+    if b == '_' or b == '@' or b == '%' or b == '+' or b == '=' or b == ':'
+        return true
+    if b == ',' or b == '.' or b == '/' or b == '-'
+        return true
+    false
+
+fn all_safe(s: StrView) -> bool
+    for b in s
+        if not is_safe_unquoted(b)
+            return false
+    true
+
+# Append `s` quoted so a shell reads it as one word.
+fn quote_into(out: @&String, s: StrView)
+    if s.len == 0
+        out.push('\'')
+        out.push('\'')
+        return
+    if all_safe(s)
+        out.push_str(s)
+        return
+    out.push('\'')
+    for b in s
+        if b == '\''
+            # Close, double-quote the quote itself, reopen.
+            out.push('\'')
+            out.push('"')
+            out.push('\'')
+            out.push('"')
+            out.push('\'')
+        else
+            out.push(b)
+    out.push('\'')
+
+# `s` escaped so `sh` reads it as the single word `s`: `''` for empty text,
+# its own bytes when every one is safe, otherwise single-quoted with each
+# `'` written `'"'"'`.
+pub fn quote(s: StrView) -> String
+    var out: String = string_new()
+    quote_into(@&out, s)
+    out
+
+# `words` as one line a shell splits back into them, each `quote`d and
+# separated by one space.
+pub fn join(words: [StrView]) -> String
+    var out: String = string_new()
+    for i in 0..words.len
+        if i > 0
+            out.push(' ')
+        quote_into(@&out, words[i])
+    out
+
+# Split `s` by POSIX shell word rules, with no `#` comments. An unterminated
+# quote or a trailing backslash is an error naming its byte offset. There is
+# no variable, command or glob expansion.
+pub fn split(s: StrView) -> Result<Vec<String>, ShlexError>
+    split_words(s, false)
+
+# As `split`, and a `#` outside quotes starts a comment that runs to the next
+# newline or the end of `s`.
+pub fn split_with_comments(s: StrView) -> Result<Vec<String>, ShlexError>
+    split_words(s, true)
+
+# Append the bytes of the single-quoted run starting at `i` (its opening
+# quote) to `word`; Ok is the index after the closing quote.
+fn scan_single(s: StrView, i: i64, word: @&String) -> Result<i64, ShlexError>
+    let opening: i64 = i
+    var at: i64 = i + 1
+    while at < s.len
+        let c: u8 = s.get(at)
+        at += 1
+        if c == '\''
+            return Ok(at)
+        word.push(c)
+    Err(ShlexError.UnterminatedQuote('\'', opening))
+
+# Append the bytes of the double-quoted run starting at `i` (its opening
+# quote) to `word`; Ok is the index after the closing quote. A backslash
+# escapes `$`, `` ` ``, `"` and `\`; before a newline it is a line
+# continuation and both bytes vanish. Any other backslash is kept.
+fn scan_double(s: StrView, i: i64, word: @&String) -> Result<i64, ShlexError>
+    let opening: i64 = i
+    var at: i64 = i + 1
+    while at < s.len
+        let c: u8 = s.get(at)
+        if c == '"'
+            return Ok(at + 1)
+        if c == '\\'
+            if at + 1 >= s.len
+                return Err(ShlexError.TrailingEscape(at))
+            let escaped: u8 = s.get(at + 1)
+            if escaped == '$' or escaped == '`' or escaped == '"' or escaped == '\\'
+                word.push(escaped)
+            else if escaped == '\n'
+                pass
+            else
+                word.push('\\')
+                word.push(escaped)
+            at += 2
+        else
+            word.push(c)
+            at += 1
+    Err(ShlexError.UnterminatedQuote('"', opening))
+
+fn split_words(s: StrView, comments: bool) -> Result<Vec<String>, ShlexError>
+    var words: Vec<String> = vec_new<String>()
+    var word: String = string_new()
+    var started: bool = false
+    var i: i64 = 0
+    while i < s.len
+        let b: u8 = s.get(i)
+        if is_space(b)
+            if started
+                words.push(word)
+                word = string_new()
+                started = false
+            i += 1
+        else if comments and b == '#'
+            if started
+                words.push(word)
+                word = string_new()
+                started = false
+            while i < s.len and s.get(i) != '\n'
+                i += 1
+        else if b == '\\'
+            if i + 1 >= s.len
+                return Err(ShlexError.TrailingEscape(i))
+            let escaped: u8 = s.get(i + 1)
+            # A backslash before a newline continues the line; both vanish.
+            if escaped != '\n'
+                word.push(escaped)
+                started = true
+            i += 2
+        else if b == '\''
+            i = scan_single(s, i, @&word)?
+            started = true
+        else if b == '"'
+            i = scan_double(s, i, @&word)?
+            started = true
+        else
+            word.push(b)
+            started = true
+            i += 1
+    if started
+        words.push(word)
+    Ok(words)
