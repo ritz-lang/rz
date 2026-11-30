@@ -1,0 +1,247 @@
+# rythoz: the class table, the C3 merge and the stores behind them.
+#
+# Every MRO and error text here was printed by CPython.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.span { Span }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import lib.value { ObjKind }
+import lib.builtin { builtin_build_class }
+import lib.builtin.exceptions { ExceptionKind, PyError }
+import lib.builtin.handle { PyObject, TypeId }
+import lib.builtin.mro { c3_merge }
+import lib.builtin.object { kind_name }
+import lib.builtin.strings { StringPool }
+import lib.builtin.attrs { AttrId, AttrStore }
+import lib.builtin.classes {
+    BUILTIN_CLASSES, BUILTIN_CLASS_COUNT, FIRST_KIND_ROW, OBJECT_ROW, OBJ_KIND_COUNT, ClassTable,
+    class_table_new, position,
+}
+import lib.builtin.type { NamedValue, TypeTable }
+
+import test.support.type_checks {
+    MAIN, class_of, derives, line_of, line_text, must_bool, must_line, must_type, name_of,
+    new_table, spells, subclass, type_failure,
+}
+
+const MRO_FAILED: StrView = "Cannot create a consistent method resolution order (MRO) for bases "
+
+# --------------------------------------------------------------------------
+# The string pool, the handles and the merge
+# --------------------------------------------------------------------------
+
+[[test]]
+fn test_string_pool_keeps_its_own_copies() -> i32
+    var pool: StringPool = StringPool.new()
+    var source: String = String.new()
+    format_into(@&source, "argv0")
+    let kept: StrView = match pool.add(source.as_view())
+        Ok(view) => view
+        Err(_) =>
+            assert false, "the pool stores it"
+            ""
+    source.clear()
+    assert kept.eq("argv0"), "the view outlives the source"
+    assert pool.len() == 1, "one string"
+    match pool.get(0)
+        Some(found) =>
+            assert found.eq("argv0"), "get(0)"
+        None =>
+            assert false, "the first string is there"
+    assert pool.get(1).is_none(), "past the end"
+    assert pool.get(0 - 1).is_none(), "before the start"
+    0
+
+[[test]]
+fn test_c3_merge_orders_lines_or_names_the_stuck_heads() -> i32
+    let a: TypeId = TypeId { index: 1 }
+    let b: TypeId = TypeId { index: 2 }
+    let c: TypeId = TypeId { index: 3 }
+    assert a.same(TypeId { index: 1 }) and not a.same(b), "handles compare by slot"
+    let b_line: [2]TypeId = [b, a]
+    let c_line: [2]TypeId = [c, a]
+    let direct: [2]TypeId = [b, c]
+    var lines: Vec<Span<TypeId>> = vec_new<Span<TypeId>>()
+    lines.push(line_of(@b_line))
+    lines.push(line_of(@c_line))
+    lines.push(line_of(@direct))
+    match c3_merge(@lines)
+        Ok(merged) =>
+            assert merged.len == 3, "b c a"
+            assert merged[0].same(b) and merged[1].same(c) and merged[2].same(a), "order"
+        Err(_) =>
+            assert false, "a diamond merges"
+    let forward: [2]TypeId = [a, b]
+    let backward: [2]TypeId = [b, a]
+    var crossed: Vec<Span<TypeId>> = vec_new<Span<TypeId>>()
+    crossed.push(line_of(@forward))
+    crossed.push(line_of(@backward))
+    match c3_merge(@crossed)
+        Ok(_) =>
+            assert false, "a before b and b before a cannot merge"
+        Err(reason) =>
+            match reason
+                Inconsistent(heads) =>
+                    assert heads.len == 2, "both heads, once each"
+                    assert heads[0].same(a) and heads[1].same(b), "in line order"
+                OutOfMemory =>
+                    assert false, "the failure is the order"
+    0
+
+[[test]]
+fn test_attr_store_binds_and_replaces_along_one_chain() -> i32
+    var store: AttrStore = AttrStore.new()
+    let none: Option<AttrId> = None
+    let first: AttrId = match store.bind(none, "x", PyObject.OfType(TypeId { index: 1 }))
+        Ok(head) => head
+        Err(_) =>
+            assert false, "the store grows"
+            AttrId { index: 0 }
+    let mark: i64 = store.len()
+    let second: AttrId = match store.bind(Some(first), "y", PyObject.OfType(TypeId { index: 2 }))
+        Ok(head) => head
+        Err(_) =>
+            assert false, "the store grows"
+            first
+    assert store.len() == mark + 1, "a new name links one attribute"
+    match store.bind(Some(second), "x", PyObject.OfType(TypeId { index: 3 }))
+        Ok(head) =>
+            assert head.index == second.index, "a rebinding keeps the head"
+        Err(_) =>
+            assert false, "a rebinding needs no memory"
+    assert store.len() == mark + 1, "a rebinding replaces in place"
+    match store.find(Some(second), "x")
+        Some(found) =>
+            match found
+                OfType(id) =>
+                    assert id.index == 3, "the newest value"
+                OfValue | OfInstance =>
+                    assert false, "a class was bound"
+        None =>
+            assert false, "x is on the chain"
+    assert store.find(Some(first), "y").is_none(), "y is not on the older chain"
+    assert store.find(none, "x").is_none(), "an empty chain"
+    store.truncate(mark)
+    assert store.len() == mark, "truncate forgets the newer attributes"
+    0
+
+[[test]]
+fn test_builtin_class_rows_follow_their_bases() -> i32
+    assert BUILTIN_CLASSES[OBJECT_ROW].name.eq("object"), "object first"
+    for row in 0..BUILTIN_CLASS_COUNT
+        assert (BUILTIN_CLASSES[row].base as i64) < row, "a base precedes its class"
+    assert FIRST_KIND_ROW + OBJ_KIND_COUNT <= BUILTIN_CLASS_COUNT, "every kind has a row"
+    var classes: ClassTable = match class_table_new()
+        Ok(table) => table
+        Err(_) =>
+            assert false, "the classes register"
+            class_table_new().unwrap()
+    let line: Span<TypeId> = must_line(classes.mro(classes.kind_class(ObjKind.Bool)))
+    match position(line, classes.object_class())
+        Some(at) =>
+            assert at == 2, "bool, int, object"
+        None =>
+            assert false, "object is in every MRO"
+    assert position(line, classes.type_class()).is_none(), "type is not"
+    0
+
+# --------------------------------------------------------------------------
+# Builtin classes and type()
+# --------------------------------------------------------------------------
+
+[[test]]
+fn test_type_table_registers_the_builtin_hierarchy() -> i32
+    var table: TypeTable = new_table()
+    let object_id: TypeId = table.classes().object_class()
+    let int_id: TypeId = table.classes().kind_class(ObjKind.Int)
+    let bool_id: TypeId = table.classes().kind_class(ObjKind.Bool)
+    let type_id: TypeId = table.classes().type_class()
+    assert name_of(@table, object_id).eq("object"), "object"
+    assert name_of(@table, type_id).eq("type"), "type"
+    assert derives(@table, bool_id, int_id), "bool is an int"
+    assert derives(@table, bool_id, object_id), "bool is an object"
+    assert not derives(@table, int_id, bool_id), "int is not a bool"
+    assert derives(@table, type_id, object_id), "type is an object"
+    assert must_bool(table.classes().is_builtin_type(int_id)), "int is builtin"
+    let bool_bases: Span<TypeId> = must_line(table.classes().bases_of(bool_id))
+    assert bool_bases.len == 1 and bool_bases[0].same(int_id), "bool's base is int"
+    assert must_line(table.classes().bases_of(object_id)).len == 0, "object has no base"
+    0
+
+[[test]]
+fn test_every_value_kind_has_its_builtin_class() -> i32
+    var table: TypeTable = new_table()
+    var checked: i64 = 0
+    for k in 0..256
+        match ObjKind.from(k as u8)
+            Some(kind) =>
+                let class: TypeId = table.classes().kind_class(kind)
+                assert name_of(@table, class).eq(kind_name(kind)), "kind's class"
+                checked += 1
+            None => pass
+    assert checked == 13, "every ObjKind"
+    0
+
+# --------------------------------------------------------------------------
+# Building classes: the MRO and its errors
+# --------------------------------------------------------------------------
+
+[[test]]
+fn test_c3_linearisation_of_a_diamond() -> i32
+    var table: TypeTable = new_table()
+    let a: TypeId = subclass(@&table, "A", table.classes().object_class())
+    let b: TypeId = subclass(@&table, "B", a)
+    let c: TypeId = subclass(@&table, "C", a)
+    let bases: [2]TypeId = [b, c]
+    let d: TypeId = class_of(@&table, "D", @bases)
+    let line: String = line_text(@table, must_line(table.classes().mro(d)))
+    assert line.eq("D B C A object"), "C3 order"
+    0
+
+[[test]]
+fn test_inconsistent_hierarchy_names_the_stuck_heads() -> i32
+    var table: TypeTable = new_table()
+    let namespace: Vec<NamedValue> = vec_new<NamedValue>()
+    let a: TypeId = subclass(@&table, "A", table.classes().object_class())
+    let b: TypeId = subclass(@&table, "B", a)
+    let c: TypeId = subclass(@&table, "C", a)
+    let d_bases: [2]TypeId = [b, c]
+    let d: TypeId = class_of(@&table, "D", @d_bases)
+    let e_bases: [2]TypeId = [c, b]
+    let e: TypeId = class_of(@&table, "E", @e_bases)
+    let f_bases: [2]TypeId = [d, e]
+    let failed: PyError = type_failure(table.build_class("F", MAIN, @f_bases, @namespace))
+    assert failed.is_kind(ExceptionKind.TypeError), "an inconsistent MRO is a TypeError"
+    assert spells(failed.text(), MRO_FAILED, "B, C"), "CPython names the heads left in the merge"
+    let x_bases: [2]TypeId = [a, b]
+    let crossed: PyError = type_failure(table.build_class("X", MAIN, @x_bases, @namespace))
+    assert spells(crossed.text(), MRO_FAILED, "A, B"), "a base before its own subclass"
+    let after: TypeId = class_of(@&table, "G", @d_bases)
+    let after_line: String = line_text(@table, must_line(table.classes().mro(after)))
+    assert after_line.eq("G B C A object"), "the failures stored nothing"
+    0
+
+[[test]]
+fn test_a_repeated_base_is_a_type_error() -> i32
+    var table: TypeTable = new_table()
+    let namespace: Vec<NamedValue> = vec_new<NamedValue>()
+    let a: TypeId = subclass(@&table, "A", table.classes().object_class())
+    let bases: [2]TypeId = [a, a]
+    let failed: PyError = type_failure(table.build_class("G", MAIN, @bases, @namespace))
+    assert failed.is_kind(ExceptionKind.TypeError), "a TypeError"
+    assert failed.text().eq("duplicate base class A"), "CPython's text"
+    0
+
+[[test]]
+fn test_build_class_defaults_to_object_and_the_builtin_entry_point() -> i32
+    var table: TypeTable = new_table()
+    let namespace: Vec<NamedValue> = vec_new<NamedValue>()
+    let none: Vec<TypeId> = vec_new<TypeId>()
+    let made: TypeId = must_type(builtin_build_class(@&table, "C", MAIN, @none, @namespace))
+    let made_line: String = line_text(@table, must_line(table.classes().mro(made)))
+    assert made_line.eq("C object"), "object is implied"
+    assert not must_bool(table.classes().is_builtin_type(made)), "a user class"
+    0
