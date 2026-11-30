@@ -1,19 +1,81 @@
-# test/test_reverse.ritz - `dig -x` names for IPv4 and IPv6
+# test/test_reverse.ritz - reverse-lookup names (`dig -x`) in both directions
+#
+# test/fixtures/reverse/cases.txt holds the question name system dig asks for
+# each address, trailing root dot removed: the oracle for rendering, for the
+# round trip back to an address, and for what `dig -x` builds.
 
+import ritzlib.fs { read_file }
 import ritzlib.net_addr { IpAddr, Ipv4Addr, Ipv6Addr }
-import ritzlib.strview { StrView }
-import lib.reverse { reverse_name }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_ptr }
+import ritzlib.string { String }
+import ritzlib.strview { SplitPair, StrView }
+import lib.cli { CliError, parse }
+import lib.reverse { ReverseError, parse_reverse_name, reverse_name }
+import lib.types
+
+const CASES: StrView = "test/fixtures/reverse/cases.txt"
+
+# The fixture text, or a failed assertion naming the missing file.
+[[test_helper]]
+fn fixture_text() -> String
+    match read_file(CASES)
+        Ok(text) => text
+        Err(_) =>
+            assert false, "the reverse fixtures are readable"
+            String.new()
+
+# The address `text` spells.
+[[test_helper]]
+fn address_of(text: StrView) -> IpAddr
+    match IpAddr.parse(text)
+        Ok(a) => a
+        Err(_) =>
+            assert false, "a fixture address parses"
+            IpAddr.V4(Ipv4Addr.from_octets([0, 0, 0, 0]))
+
+# The address and its expected reverse name in one fixture line.
+[[test_helper]]
+fn case_of(line: StrView) -> SplitPair
+    match line.split_once(' ')
+        Some(p) => p
+        None =>
+            assert false, "a fixture line is '<address> <name>'"
+            SplitPair { before: "", after: "" }
+
+fn is_unknown_domain(r: Result<IpAddr, ReverseError>) -> bool
+    match r
+        Ok(_) => false
+        Err(e) =>
+            match e
+                ReverseError.UnknownDomain => true
+                _ => false
+
+fn is_wrong_label_count(r: Result<IpAddr, ReverseError>) -> bool
+    match r
+        Ok(_) => false
+        Err(e) =>
+            match e
+                ReverseError.WrongLabelCount(_) => true
+                _ => false
+
+fn is_bad_label(r: Result<IpAddr, ReverseError>) -> bool
+    match r
+        Ok(_) => false
+        Err(e) =>
+            match e
+                ReverseError.BadLabel(_) => true
+                _ => false
+
+fn is_bad_address(e: CliError) -> bool
+    match e
+        CliError.BadAddress(_) => true
+        _ => false
 
 [[test]]
 fn test_reverse_name_ipv4_reverses_octets() -> i32
     let addr: IpAddr = IpAddr.V4(Ipv4Addr.from_octets([1, 2, 3, 4]))
     assert reverse_name(addr).eq("4.3.2.1.in-addr.arpa"), "octets reversed"
-    0
-
-[[test]]
-fn test_reverse_name_ipv4_any_address() -> i32
-    let addr: IpAddr = IpAddr.V4(Ipv4Addr.from_octets([8, 8, 8, 8]))
-    assert reverse_name(addr).eq("8.8.8.8.in-addr.arpa"), "8.8.8.8"
     0
 
 [[test]]
@@ -23,4 +85,132 @@ fn test_reverse_name_ipv6_reverses_nibbles() -> i32
     let addr: IpAddr = IpAddr.V6(v6)
     let want: StrView = "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa"
     assert reverse_name(addr).eq(want), "nibbles reversed"
+    0
+
+[[test]]
+fn test_reverse_names_match_system_dig() -> i32
+    let text: String = fixture_text()
+    var rest: StrView = text.as_view()
+    var checked: i64 = 0
+    while rest.len > 0
+        let nl: i64 = rest.find_byte('\n')
+        let line: StrView = rest.take(nl).trim()
+        rest = rest.skip(nl + 1)
+        if line.len == 0 or line.starts_with("#")
+            continue
+        let pair: SplitPair = case_of(line)
+        let addr: IpAddr = address_of(pair.before)
+        assert reverse_name(addr).eq(pair.after.trim()), "the name system dig asks for"
+        checked += 1
+    assert checked > 0, "the fixtures are not empty"
+    0
+
+[[test]]
+fn test_reverse_name_round_trips() -> i32
+    let text: String = fixture_text()
+    var rest: StrView = text.as_view()
+    var checked: i64 = 0
+    while rest.len > 0
+        let nl: i64 = rest.find_byte('\n')
+        let line: StrView = rest.take(nl).trim()
+        rest = rest.skip(nl + 1)
+        if line.len == 0 or line.starts_with("#")
+            continue
+        let pair: SplitPair = case_of(line)
+        let addr: IpAddr = address_of(pair.before)
+        let name: String = reverse_name(addr)
+        match parse_reverse_name(name.as_view())
+            Ok(back) =>
+                let parsed: IpAddr = back
+                assert parsed.equals(@addr), "the generated name parses back to the address"
+            Err(_) =>
+                assert false, "the generated reverse name parses"
+                return 1
+        checked += 1
+    assert checked > 0, "the fixtures are not empty"
+    0
+
+[[test]]
+fn test_parse_reverse_name_ignores_case_and_a_trailing_dot() -> i32
+    let fe80: IpAddr = IpAddr.V6(Ipv6Addr.from_segments([0xfe80, 0, 0, 0, 0, 0, 0, 1]))
+    let mixed: StrView = "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.E.F.IP6.ARPA."
+    match parse_reverse_name(mixed)
+        Ok(back) =>
+            let parsed: IpAddr = back
+            assert parsed.equals(@fe80), "mixed case and the trailing dot are accepted"
+        Err(_) =>
+            assert false, "a mixed-case name parses"
+    0
+
+[[test]]
+fn test_parse_reverse_name_refuses_other_domains() -> i32
+    assert is_unknown_domain(parse_reverse_name("example.com")), "a forward name"
+    assert is_unknown_domain(parse_reverse_name("4.3.2.1.example.com")), "not arpa"
+    assert is_unknown_domain(parse_reverse_name("xip6.arpa")), "no label before the zone"
+    0
+
+[[test]]
+fn test_parse_reverse_name_refuses_wrong_label_count() -> i32
+    assert is_wrong_label_count(parse_reverse_name("ip6.arpa")), "no nibbles"
+    assert is_wrong_label_count(parse_reverse_name("1.ip6.arpa")), "one nibble"
+    assert is_wrong_label_count(parse_reverse_name("4.3.2.in-addr.arpa")), "three octets"
+    0
+
+[[test]]
+fn test_parse_reverse_name_refuses_bad_labels() -> i32
+    let addr: IpAddr = IpAddr.V6(Ipv6Addr.from_segments([0x2001, 0x0db8, 0, 0, 0, 0, 0, 1]))
+    var non_hex: String = reverse_name(addr)
+    non_hex.set_char(0, 'g')
+    assert is_bad_label(parse_reverse_name(non_hex.as_view())), "a non-hex nibble"
+    var long_label: String = String.from("1x")
+    long_label.push_str(non_hex.as_view().skip(1))
+    assert is_bad_label(parse_reverse_name(long_label.as_view())), "two characters in one label"
+    assert is_bad_label(parse_reverse_name("300.3.2.1.in-addr.arpa")), "an octet over 255"
+    assert is_bad_label(parse_reverse_name("1.2.3.4..ip6.arpa")), "an empty label"
+    0
+
+[[test]]
+fn test_dig_x_builds_the_name_system_dig_asks_for() -> i32
+    let text: String = fixture_text()
+    var rest: StrView = text.as_view()
+    var checked: i64 = 0
+    while rest.len > 0
+        let nl: i64 = rest.find_byte('\n')
+        let line: StrView = rest.take(nl).trim()
+        rest = rest.skip(nl + 1)
+        if line.len == 0 or line.starts_with("#")
+            continue
+        let pair: SplitPair = case_of(line)
+        let a: [2]StrView = ["-x", pair.before]
+        match parse(span_from_ptr<StrView>(@a[0], 2))
+            Ok(o) =>
+                assert o.name.eq(pair.after.trim()), "-x builds the expected name"
+                assert o.qtype.value() == TYPE_PTR, "PTR"
+                assert o.qclass == CLASS_IN, "IN"
+            Err(_) =>
+                assert false, "the fixture address parses as -x input"
+                return 1
+        checked += 1
+    assert checked > 0, "the fixtures are not empty"
+    0
+
+[[test]]
+fn test_dig_x_refuses_a_zone_suffix() -> i32
+    # ritzlib's address parser refuses a zone, so the CLI reports BadAddress.
+    let a: [2]StrView = ["-x", "fe80::1%lo"]
+    match parse(span_from_ptr<StrView>(@a[0], 2))
+        Ok(_) =>
+            assert false, "a zone suffix is not an address"
+        Err(e) =>
+            assert is_bad_address(e), "BadAddress"
+    0
+
+[[test]]
+fn test_reverse_error_describes_each_cause() -> i32
+    let unknown: ReverseError = ReverseError.UnknownDomain
+    assert unknown.describe().eq("not an ip6.arpa or in-addr.arpa name"), "unknown domain"
+    let wrong: ReverseError = ReverseError.WrongLabelCount(5)
+    assert wrong.describe().eq("5 address labels; a reverse name needs 32 or 4"), "wrong count"
+    let bad: ReverseError = ReverseError.BadLabel("g")
+    assert bad.describe().eq("bad reverse-name label 'g'"), "bad label"
     0

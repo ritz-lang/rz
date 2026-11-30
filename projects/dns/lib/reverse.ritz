@@ -1,23 +1,52 @@
-# lib/reverse.ritz - the reverse-lookup name for an address (`dig -x`)
+# lib/reverse.ritz - reverse-lookup names (`dig -x`) in both directions
 #
 # IPv4 reverses its four octets under `in-addr.arpa`; IPv6 reverses its 32
-# nibbles under `ip6.arpa` (RFC 3596 §2.5).  The result is dotted
-# presentation text, without a trailing dot; the query builder accepts it
-# as-is.
+# nibbles under `ip6.arpa` (RFC 3596 §2.5).  `reverse_name` renders the name
+# and `parse_reverse_name` reads one back.  Names are case-insensitive; the
+# rendered form is lowercase with no trailing dot, as the query builder wants.
 
+import ritzlib.net_addr { IpAddr, Ipv4Addr, Ipv6Addr }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
 import ritzlib.string { String, string_new }
-import ritzlib.net_addr { IpAddr }
-import lib.types
+import ritzlib.strview { StrView }
 
 const HEX_DIGITS: StrView = "0123456789abcdef"
+const IP6_ZONE: StrView = "ip6.arpa"
+const IP4_ZONE: StrView = "in-addr.arpa"
+const IP6_LABELS: i64 = 32
+const IP4_LABELS: i64 = 4
+const IP6_BYTES: i64 = 16
+
+# Why a reverse-lookup name did not parse.
+pub enum ReverseError
+    UnknownDomain               # not under ip6.arpa or in-addr.arpa
+    WrongLabelCount(i64)        # the address labels it had (32 and 4 are right)
+    BadLabel(StrView)           # a label that is not one nibble or one octet
+
+impl ReverseError
+    # The failure as one line, for a caller's diagnostic.  `BadLabel` views
+    # the name the caller passed.
+    pub fn describe(self: ReverseError) -> String
+        match self
+            UnknownDomain =>
+                String.from("not an ip6.arpa or in-addr.arpa name")
+            WrongLabelCount(n) =>
+                var out: String = string_new()
+                format_into(@&out, "{n} address labels; a reverse name needs 32 or 4")
+                out
+            BadLabel(label) =>
+                var out: String = string_new()
+                format_into(@&out, "bad reverse-name label '{label}'")
+                out
 
 # Append one address nibble and a dot.
 fn push_nibble(out: @&String, nibble: u8)
     out.push(HEX_DIGITS.get(nibble as i64))
     out.push('.')
 
-# The reverse-lookup name for `addr`: `4.3.2.1.in-addr.arpa` for
-# 1.2.3.4, or 32 nibbles and `ip6.arpa` for an IPv6 address.
+# The reverse-lookup name for `addr`: `4.3.2.1.in-addr.arpa` for 1.2.3.4, or
+# 32 nibbles and `ip6.arpa` for an IPv6 address.
 pub fn reverse_name(addr: IpAddr) -> String
     var out: String = string_new()
     match addr
@@ -40,3 +69,140 @@ pub fn reverse_name(addr: IpAddr) -> String
                 i -= 1
             out.push_str("ip6.arpa")
     out
+
+# The ASCII-lowercase byte for `b`.
+fn ascii_lower(b: u8) -> u8
+    if b >= 'A' and b <= 'Z'
+        return b + 32
+    b
+
+# Whether `text` ends with `suffix`, ignoring ASCII case.
+fn ends_with_ascii_case(text: StrView, suffix: StrView) -> bool
+    if suffix.len > text.len
+        return false
+    let tail: StrView = text.skip(text.len - suffix.len)
+    for i in 0..suffix.len
+        if ascii_lower(tail.get(i)) != ascii_lower(suffix.get(i))
+            return false
+    true
+
+# The labels before `zone` in `name`, or None when `name` is not under it.
+# The zone must follow a dot; the zone alone gives the empty prefix.
+fn zone_prefix(name: StrView, zone: StrView) -> Option<StrView>
+    if not ends_with_ascii_case(name, zone)
+        return None
+    let cut: i64 = name.len - zone.len
+    if cut == 0
+        return Some(name.take(0))
+    if name.get(cut - 1) != '.'
+        return None
+    Some(name.take(cut - 1))
+
+# The number of dot-separated labels in `text`, or BadLabel for an empty one.
+fn label_count(text: StrView) -> Result<i64, ReverseError>
+    if text.len == 0
+        return Ok(0)
+    var count: i64 = 0
+    var rest: StrView = text
+    loop
+        let dot: i64 = rest.find_byte('.')
+        if dot == 0
+            return Err(ReverseError.BadLabel(rest.take(0)))
+        count += 1
+        if dot >= rest.len
+            return Ok(count)
+        rest = rest.skip(dot + 1)
+        if rest.len == 0
+            return Err(ReverseError.BadLabel(rest))
+
+# The value of a one-digit hexadecimal label, or None.
+fn hex_nibble(label: StrView) -> Option<u8>
+    if label.len != 1
+        return None
+    let c: u8 = label.get(0)
+    if c >= '0' and c <= '9'
+        return Some(c - '0')
+    let lower: u8 = ascii_lower(c)
+    if lower >= 'a' and lower <= 'f'
+        return Some(lower - 'a' + 10)
+    None
+
+# A decimal octet 0..255, or None for a sign, a non-digit or an overflow.
+fn parse_octet(label: StrView) -> Option<u8>
+    if label.len == 0 or label.len > 3
+        return None
+    var value: i64 = 0
+    for c in label
+        if c < '0' or c > '9'
+            return None
+        value = value * 10 + (c - '0') as i64
+    if value > 255
+        return None
+    Some(value as u8)
+
+# The address 32 reversed nibble labels spell.
+fn parse_ip6_prefix(prefix: StrView) -> Result<Ipv6Addr, ReverseError>
+    let count: i64 = label_count(prefix)?
+    if count != IP6_LABELS
+        return Err(ReverseError.WrongLabelCount(count))
+    var bytes: [16]u8 = [0; 16]
+    var n: i64 = 0
+    var rest: StrView = prefix
+    # The count above fixed the split at 32 labels, so `at` walks 15..0.
+    loop
+        let dot: i64 = rest.find_byte('.')
+        let label: StrView = rest.take(dot)
+        let nibble: u8 = match hex_nibble(label)
+            Some(v) => v
+            None => return Err(ReverseError.BadLabel(label))
+        let at: i64 = IP6_BYTES - 1 - n / 2
+        if n % 2 == 0
+            bytes[at] = nibble
+        else
+            bytes[at] = bytes[at] | (nibble << 4)
+        n += 1
+        if dot >= rest.len
+            break
+        rest = rest.skip(dot + 1)
+    Ok(Ipv6Addr.from_bytes(bytes))
+
+# The address 4 reversed decimal octet labels spell.
+fn parse_ip4_prefix(prefix: StrView) -> Result<Ipv4Addr, ReverseError>
+    let count: i64 = label_count(prefix)?
+    if count != IP4_LABELS
+        return Err(ReverseError.WrongLabelCount(count))
+    var octets: [4]u8 = [0; 4]
+    var n: i64 = 0
+    var rest: StrView = prefix
+    # The count above fixed the split at 4 labels, so the index walks 3..0.
+    loop
+        let dot: i64 = rest.find_byte('.')
+        let label: StrView = rest.take(dot)
+        let octet: u8 = match parse_octet(label)
+            Some(v) => v
+            None => return Err(ReverseError.BadLabel(label))
+        octets[IP4_LABELS - 1 - n] = octet
+        n += 1
+        if dot >= rest.len
+            break
+        rest = rest.skip(dot + 1)
+    Ok(Ipv4Addr.from_octets(octets))
+
+# The address `name` stands for: the inverse of `reverse_name`.  Accepts
+# either zone, ASCII case and one trailing root dot; `Err` names the part
+# that is malformed.
+pub fn parse_reverse_name(name: StrView) -> Result<IpAddr, ReverseError>
+    var text: StrView = name
+    if name.len > 0 and name.get(name.len - 1) == '.'
+        text = name.take(name.len - 1)
+    match zone_prefix(text, IP6_ZONE)
+        Some(prefix) =>
+            let v6: Ipv6Addr = parse_ip6_prefix(prefix)?
+            Ok(IpAddr.V6(v6))
+        None =>
+            match zone_prefix(text, IP4_ZONE)
+                Some(prefix) =>
+                    let v4: Ipv4Addr = parse_ip4_prefix(prefix)?
+                    Ok(IpAddr.V4(v4))
+                None =>
+                    Err(ReverseError.UnknownDomain)
