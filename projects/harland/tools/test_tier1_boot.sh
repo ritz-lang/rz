@@ -32,6 +32,10 @@
 # dump must be exactly the kernel's serial output up to that point, starting
 # at its first banner: every boot message, numbers included, reached the ring.
 #
+# Every boot's RTC is QEMU's host UTC (-rtc base=utc), and the CMOS read must
+# log a Unix time within a few seconds of the host's (wall_clock, AGAST
+# #5172): CLOCK_REALTIME is a real date, not time since boot.
+#
 # Every boot runs in the kernel's boot-test mode (AGAST #1887): the native
 # ESP carries \harland\boot-test and the grub boots pass `boot-test` on the
 # multiboot2 cmdline. The kernel then runs its self-tests before init, one
@@ -219,6 +223,7 @@ boot() {
     # that a hung guest's monitor is still there to report on.
     timeout "$((TIMEOUT + 30))" qemu-system-x86_64 -cpu "${QEMU_CPU:-Haswell-v1}" -smp "$SMP" -m "$MEM" \
         -display none -no-reboot -monitor "unix:$SOCK_DIR/$name-mon.sock,server,nowait" \
+        -rtc base=utc \
         -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \
         -drive "format=raw,file=fat:rw:$esp" \
         -device "virtio-blk-pci,drive=initramfs$blk_opts" \
@@ -245,6 +250,11 @@ boot() {
             # A failed send (monitor not up yet) retries next second; a key
             # that never lands is reported by key_received.
             send_key "$SOCK_DIR/$name-mon.sock" a 2>/dev/null && key_sent=1
+        fi
+        # Stamp the host's clock the second the kernel logs the RTC's wall
+        # clock (AGAST #5172): wall_clock compares the guest's epoch with it.
+        if [ ! -e "$WORK/$name.rtc-host" ] && grep -aq "\[rtc\] CMOS wall clock" "$serial"; then
+            date +%s > "$WORK/$name.rtc-host"
         fi
         grep -aqE "ALL TESTS PASSED|TESTS FAILED|KERNEL PANIC" "$serial" && { verdict=1; break; }
         # QEMU exited before a verdict: nothing to dump, the checks report it.
@@ -333,6 +343,36 @@ key_received() {
     return $ok
 }
 
+# The wall clock may be a few seconds off the host's: QEMU's RTC tracks host
+# UTC (-rtc base=utc), but the host time is stamped by the boot loop's one-
+# second poll after the kernel logs the line (AGAST #5172).
+RTC_TOLERANCE_S=5
+
+# wall_clock NAME: pass only if the kernel logged the CMOS RTC's Unix time and
+# it matches the host's time (stamped when that line appeared) within
+# RTC_TOLERANCE_S. This is the end-to-end proof that CLOCK_REALTIME is real
+# date and time, not time since boot.
+wall_clock() {
+    local log="$WORK/$1.log" host guest skew
+    guest="$(tr -d '\r' < "$log" | sed -nE 's/.*\[rtc\] CMOS wall clock ([0-9]+) s since the epoch.*/\1/p' | head -1)"
+    if [ -z "$guest" ]; then
+        grep -a '\[rtc\]' "$log" | head -3
+        echo "FAIL ($1): the kernel read no CMOS RTC wall clock"
+        return 1
+    fi
+    host="$(cat "$WORK/$1.rtc-host" 2>/dev/null)"
+    if [ -z "$host" ]; then
+        echo "FAIL ($1): the wall-clock line was not seen while the boot ran"
+        return 1
+    fi
+    skew=$((guest - host))
+    if [ "$skew" -lt $((-RTC_TOLERANCE_S)) ] || [ "$skew" -gt "$RTC_TOLERANCE_S" ]; then
+        echo "FAIL ($1): the guest wall clock is ${skew}s from the host's (tolerance ${RTC_TOLERANCE_S}s)"
+        return 1
+    fi
+    echo "PASS ($1): the CMOS wall clock, ${guest}s since the epoch, is ${skew}s from the host's"
+}
+
 # blk_transport NAME WANT: pass only if virtio-blk device 0 came up on the
 # WANT transport (modern|legacy) with a 256-entry request queue.
 blk_transport() {
@@ -392,7 +432,7 @@ PY
 # boot_self_tests and boot_process_tests). channel-close and
 # channel-debug-print were skipped as page faults until AGAST #1887; the
 # gate now requires both.
-BOOT_TESTS="vmm higher-half heap ipc channel-close channel-debug-print munmap mmap-failure pmm-above-4g mmap-overlap mmap-cursor mmap-driver-window elf-loader sysret nmi-gs ist-nest nmi-nest cap-device shm-map virtio-blk-read proc-create-init driver-enter driver-fault driver-preempt driver-reap drv-irq-wait drv-mmio-map drv-dma-alloc drv-dma-free console-poll shm-wait net-attach net-info shm-retire net-addr frame-ring spawn-pages drv-quiesce smp-user"
+BOOT_TESTS="vmm higher-half heap ipc channel-close channel-debug-print munmap mmap-failure pmm-above-4g mmap-overlap mmap-cursor mmap-driver-window elf-loader clock-realtime sysret nmi-gs ist-nest nmi-nest cap-device shm-map virtio-blk-read proc-create-init driver-enter driver-fault driver-preempt driver-reap drv-irq-wait drv-mmio-map drv-dma-alloc drv-dma-free console-poll shm-wait net-attach net-info shm-retire net-addr frame-ring spawn-pages drv-quiesce smp-user"
 
 # boot_tests_passed NAME: pass only if the kernel's boot-test summary is in
 # the log (before any ring dump, which repeats it) with 0 failed, no test logged FAIL, and every BOOT_TESTS name
@@ -952,6 +992,7 @@ if [ "$MODE" = kvm ]; then
     QEMU_CPU=host boot kvm "$WORK/esp-native" ",disable-legacy=on,queue-size=1024" \
         -accel kvm "${KVM_STORAGE[@]}" || rc=1
     boot_tests_passed kvm || rc=1
+    wall_clock kvm || rc=1
     # The host CPU is where PCID/INVPCID can actually be enabled (AGAST
     # #4878): the owner-side unmap and the kernel-half flush are the proof,
     # and the mailbox round trip is what serves them. They run on every
@@ -972,6 +1013,7 @@ if [ "$MODE" = kvm ]; then
     persisted kvm-reboot 2 || rc=1
     tmp_ok kvm-reboot rebooted || rc=1
     sys_ok kvm-reboot || rc=1
+    wall_clock kvm-reboot || rc=1
     exit $rc
 fi
 
@@ -987,6 +1029,7 @@ if [ "$MODE" != grub ]; then
     tmp_ok native || rc=1
     sys_ok native || rc=1
     boot_tests_passed native || rc=1
+    wall_clock native || rc=1
     smp_stacks native || rc=1
     mbox_round_trip native || rc=1
     tlb_owner_unmap native || rc=1
@@ -1033,6 +1076,7 @@ EOF
     tmp_ok grub || rc=1
     sys_ok grub || rc=1
     boot_tests_passed grub || rc=1
+    wall_clock grub || rc=1
     smp_stacks grub || rc=1
     mbox_round_trip grub || rc=1
     tlb_owner_unmap grub || rc=1
@@ -1056,6 +1100,7 @@ EOF
     tmp_ok grub-reboot rebooted || rc=1
     sys_ok grub-reboot || rc=1
     saved_subtree grub-reboot || rc=1
+    wall_clock grub-reboot || rc=1
 fi
 
 exit $rc

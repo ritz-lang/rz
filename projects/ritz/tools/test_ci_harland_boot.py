@@ -199,7 +199,12 @@ QEMU_STUB = r"""#!/usr/bin/env bash
 echo "$@" >> "$STUB_LOG"
 prev=""
 for a in "$@"; do
-    if [ "$prev" = "-serial" ]; then printf '%b' "$FAKE_SERIAL" > "${a#file:}"; fi
+    if [ "$prev" = "-serial" ]; then
+        printf '%b' "$FAKE_SERIAL" > "${a#file:}"
+        # The wall-clock check compares the kernel's CMOS RTC epoch with the
+        # host time when this line appears, so stamp it as the boot starts.
+        printf '[rtc] CMOS wall clock %s s since the epoch\n' "$(date +%s)" >> "${a#file:}"
+    fi
     # The ESP's files, relative to it (boot options are marker files there).
     case "$a" in *fat:rw:*) d="${a#*fat:rw:}"; (cd "$d" && find . -type f | sed 's|^|ESP |') >> "$STUB_LOG" ;; esac
     prev="$a"
@@ -301,7 +306,7 @@ BOOT_TESTS = (
     "vmm", "higher-half", "heap", "ipc", "channel-close", "channel-debug-print",
     "munmap", "mmap-failure", "pmm-above-4g", "mmap-overlap", "mmap-cursor",
     "mmap-driver-window",
-    "elf-loader", "sysret", "nmi-gs", "ist-nest", "nmi-nest", "cap-device", "shm-map", "virtio-blk-read",
+    "elf-loader", "clock-realtime", "sysret", "nmi-gs", "ist-nest", "nmi-nest", "cap-device", "shm-map", "virtio-blk-read",
     "proc-create-init", "driver-enter", "driver-fault", "driver-preempt", "driver-reap", "drv-irq-wait", "drv-mmio-map", "drv-dma-alloc", "drv-dma-free", "console-poll", "shm-wait", "net-attach", "net-info", "shm-retire", "net-addr", "frame-ring", "spawn-pages", "drv-quiesce", "smp-user",
 )
 BOOT_TEST_OK = "".join(f"[boot-test] PASS {t}\n" for t in BOOT_TESTS) + (

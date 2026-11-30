@@ -144,10 +144,12 @@ fn sys_clock_gettime(clock_id: i32, ts: *Timespec) -> i32
 ```
 
 - `Timespec` is `{ tv_sec: i64, tv_nsec: i64 }`.
-- `clock_gettime`: CLOCK_MONOTONIC (1), CLOCK_MONOTONIC_RAW (4),
-  CLOCK_MONOTONIC_COARSE (6) and CLOCK_BOOTTIME (7) are the TSC since it
-  started counting, in nanoseconds. Harland has no wall clock: every other
-  clock (CLOCK_REALTIME included) is EINVAL.
+- `clock_gettime`: CLOCK_REALTIME (0) is the wall clock: the CMOS RTC's Unix
+  time at boot plus the monotonic elapsed time (AGAST #5172), or EINVAL
+  until a RTC read or the kernel's `set_realtime` has set it. CLOCK_MONOTONIC
+  (1), CLOCK_MONOTONIC_RAW (4), CLOCK_MONOTONIC_COARSE (6) and CLOCK_BOOTTIME
+  (7) are the TSC since it started counting, in nanoseconds. Every other
+  clock is EINVAL.
 - `nanosleep` sleeps until at least `req` has passed; nothing cuts it short,
   so `rem` is never written. A process marked to exit (SYS_KILL) stops
   sleeping and exits.

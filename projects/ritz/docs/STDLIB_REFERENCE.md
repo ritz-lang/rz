@@ -3301,8 +3301,8 @@ forked child (AGAST #4648).
 **Module**: `ritzlib.timer` (Linux and Harland)
 
 High-precision timing with nanosecond resolution. On Harland (syscall 94,
-AGAST #4959) only the monotonic clocks exist (the TSC since boot):
-`CLOCK_REALTIME` is `Err(Inval)`.
+AGAST #4959) the monotonic clocks are the TSC since boot, and CLOCK_REALTIME
+is the wall clock the CMOS RTC set at boot (AGAST #5172).
 
 **Clock Types**: `CLOCK_REALTIME`, `CLOCK_MONOTONIC`, `CLOCK_PROCESS_CPUTIME_ID`, `CLOCK_THREAD_CPUTIME_ID`
 
@@ -3371,8 +3371,8 @@ struct Stopwatch
 
 `Duration`, `sleep` and the wall clock (AGAST #4637), so a program never
 builds a nanosleep timespec array by hand. Harland has `Duration` and
-`sleep` (its nanosleep, 93, AGAST #4959) but no wall clock: `now` and
-`now_unix_ms` are Linux's. For elapsed-time measurement use
+`sleep` (its nanosleep, 93, AGAST #4959), and `now` is the wall clock its
+CMOS RTC set at boot (AGAST #5172). For elapsed-time measurement use
 [timer](#timer)'s monotonic clock: the wall clock can jump.
 
 | Function | Signature | Description |

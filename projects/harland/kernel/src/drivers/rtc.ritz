@@ -1,0 +1,166 @@
+# drivers/rtc.ritz - the MC146818 CMOS real-time clock and the wall clock.
+#
+# The chip is read once at boot, after the TSC is calibrated and the ACPI
+# FADT parsed (its CENTURY field names the register that holds the century).
+# The read waits out update-in-progress, then reads every field twice and
+# keeps only a pair that agrees, so a read that straddles an update is
+# retried. Status B says whether the values are binary or BCD (bit 2) and
+# whether the hours are 24-hour or 12-hour (bit 1). drivers/cmos_calc.ritz
+# turns the agreed registers into Unix seconds.
+#
+# CLOCK_REALTIME is the resulting (realtime_at_boot, monotonic_at_boot) pair
+# plus the monotonic elapsed time, so it never has to touch the chip again.
+# set_realtime rebases it to a new instant: the kernel's SNTP client will call
+# that, and nothing in userspace can.
+
+import ritzlib.option { Option }
+import io { inb, outb }
+import klog { klog, klog_dec }
+import arch.x86_64.tsc { time_ns }
+import drivers.cmos_calc {
+    decode_value, hour_24, unix_seconds, fields_valid, wall_clock_ns
+}
+import drivers.acpi.tables { acpi_fadt_century }
+
+# The chip's index and data ports.
+const CMOS_ADDR: u16 = 0x70
+const CMOS_DATA: u16 = 0x71
+
+# Register indexes (MC146818 datasheet).
+const CMOS_SECOND: u8 = 0x00
+const CMOS_MINUTE: u8 = 0x02
+const CMOS_HOUR: u8 = 0x04
+const CMOS_DAY: u8 = 0x07
+const CMOS_MONTH: u8 = 0x08
+const CMOS_YEAR: u8 = 0x09
+const CMOS_STATUS_A: u8 = 0x0A
+const CMOS_STATUS_B: u8 = 0x0B
+
+const STATUS_A_UPDATE_IN_PROGRESS: u8 = 0x80
+const STATUS_B_HOURS_24: u8 = 0x02
+const STATUS_B_BINARY: u8 = 0x04
+
+# A gate that never ends means no chip: give up after this many status reads
+# (each costs about a microsecond).
+const UIP_POLLS: u32 = 100000
+# How many agreeing two-read snapshots a boot attempts.
+const READ_TRIES: u32 = 10
+
+const NS_PER_SEC: u64 = 1000000000
+
+# The RTC fields one snapshot carries, undecoded.
+struct RawTime
+    second: u8
+    minute: u8
+    hour: u8
+    day: u8
+    month: u8
+    year: u8
+    century: u8
+
+# The (realtime, monotonic) pair CLOCK_REALTIME is measured from.
+var realtime_base_ns: u64 = 0
+var monotonic_base_ns: u64 = 0
+var wall_clock_set: bool = false
+
+fn cmos_read(reg: u8) -> u8
+    outb(CMOS_ADDR, reg)
+    inb(CMOS_DATA)
+
+fn update_in_progress() -> bool
+    return (cmos_read(CMOS_STATUS_A) & STATUS_A_UPDATE_IN_PROGRESS) != 0
+
+fn wait_update_done() -> bool
+    for _ in 0..UIP_POLLS
+        if not update_in_progress()
+            return true
+    false
+
+# Read every field once. With no century register named, the century byte is
+# 0, which decode() reads as "assume 20xx".
+fn read_raw(century_reg: u8) -> RawTime
+    var century: u8 = 0
+    if century_reg != 0
+        century = cmos_read(century_reg)
+    RawTime {
+        second: cmos_read(CMOS_SECOND),
+        minute: cmos_read(CMOS_MINUTE),
+        hour: cmos_read(CMOS_HOUR),
+        day: cmos_read(CMOS_DAY),
+        month: cmos_read(CMOS_MONTH),
+        year: cmos_read(CMOS_YEAR),
+        century: century
+    }
+
+fn same(a: @RawTime, b: @RawTime) -> bool
+    a.second == b.second and a.minute == b.minute and a.hour == b.hour and
+        a.day == b.day and a.month == b.month and a.year == b.year and
+        a.century == b.century
+
+# One snapshot that two consecutive reads agree on, after update-in-progress
+# has cleared; None when the chip never settles.
+fn read_stable() -> Option<RawTime>
+    let century_reg: u8 = acpi_fadt_century()
+    for _ in 0..READ_TRIES
+        if wait_update_done()
+            let first: RawTime = read_raw(century_reg)
+            let second: RawTime = read_raw(century_reg)
+            if same(@first, @second)
+                return Some(second)
+    None
+
+# The snapshot as seconds since the Unix epoch, or None when it is not a real
+# civil time (an unsoldered chip reads 0xFF or all zero).
+fn decode(raw: @RawTime) -> Option<i64>
+    let status_b: u8 = cmos_read(CMOS_STATUS_B)
+    let binary: bool = (status_b & STATUS_B_BINARY) != 0
+    let hours_24: bool = (status_b & STATUS_B_HOURS_24) != 0
+    let second: i64 = decode_value(raw.second, binary) as i64
+    let minute: i64 = decode_value(raw.minute, binary) as i64
+    let hour: i64 = hour_24(raw.hour, binary, hours_24) as i64
+    let day: i64 = decode_value(raw.day, binary) as i64
+    let month: i64 = decode_value(raw.month, binary) as i64
+    let year_of_century: i64 = decode_value(raw.year, binary) as i64
+    let century: i64 = decode_value(raw.century, binary) as i64
+    var year: i64 = 2000 + year_of_century
+    if raw.century != 0 and century >= 19 and century <= 21
+        year = century * 100 + year_of_century
+    if not fields_valid(year, month, day, hour, minute, second)
+        return None
+    Some(unix_seconds(year, month, day, hour, minute, second))
+
+# Read the CMOS RTC and start the wall clock. False when the chip is absent,
+# never settles or reads an impossible date; CLOCK_REALTIME is then Err(Inval)
+# until set_realtime.
+pub fn rtc_init() -> bool
+    let raw: RawTime = match read_stable()
+        Some(r) => r
+        None =>
+            klog("[rtc] no stable CMOS read\n")
+            return false
+    let seconds: i64 = match decode(@raw)
+        Some(s) => s
+        None =>
+            klog("[rtc] CMOS time is not a valid date\n")
+            return false
+    realtime_base_ns = seconds as u64 * NS_PER_SEC
+    monotonic_base_ns = time_ns()
+    wall_clock_set = true
+    klog("[rtc] CMOS wall clock ")
+    klog_dec(seconds)
+    klog(" s since the epoch\n")
+    true
+
+# Set the wall clock to `unix_ns` now, still advancing with the monotonic
+# clock. The kernel's SNTP client calls this; userspace cannot.
+pub fn set_realtime(unix_ns: u64)
+    realtime_base_ns = unix_ns
+    monotonic_base_ns = time_ns()
+    wall_clock_set = true
+
+# The wall clock in nanoseconds since the Unix epoch: the boot base plus the
+# elapsed monotonic time, or None until a source has set it.
+pub fn realtime_ns_now() -> Option<u64>
+    if not wall_clock_set
+        return None
+    Some(wall_clock_ns(realtime_base_ns, monotonic_base_ns, time_ns()))
