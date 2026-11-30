@@ -1,0 +1,125 @@
+# lib/cache.ritz - TTL-bounded answer cache keyed by (name, type, class)
+#
+# An entry holds the response packet and how long it stays fresh, so a hit is
+# a reparse rather than a second query.  A negative entry records which
+# failure the cached response carried (NXDOMAIN or NODATA).  The cache is
+# bounded by entry count: when full, the least recently used entry goes.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import lib.drain { drain_move }
+import lib.name { canonical_name }
+
+# What a cached response says when it is served.
+pub enum CachedKind
+    Answer                  # a positive answer
+    NxDomain                # the name does not exist
+    NoData                  # the name exists but has no record of the type
+
+# The packet a lookup returned and how to read it.  The packet borrows the
+# entry, so the Cache must outlive the Cached.
+pub struct Cached
+    packet: @Vec<u8>
+    kind: CachedKind
+
+# One cached response.
+struct CacheEntry
+    name: String            # canonical, as lib.name spells it
+    qtype: u16
+    qclass: u16
+    stored_at: u64          # the clock reading at the store
+    ttl_ms: u64             # how long it stays fresh from stored_at
+    last_used: u64          # the tick of the last hit, for eviction
+    kind: CachedKind
+    packet: Vec<u8>
+
+# A bounded cache.  `capacity` is the entry count; zero stores nothing.
+pub struct Cache
+    entries: Vec<CacheEntry>
+    capacity: i64
+    tick: u64               # monotonic access counter for LRU
+
+# An empty cache holding at most `capacity` entries.
+pub fn cache_new(capacity: i64) -> Cache
+    Cache { entries: vec_new<CacheEntry>(), capacity: capacity, tick: 0 }
+
+impl Drop for Cache
+    fn drop(self: @&Cache)
+        drain_move<CacheEntry>(@&self.entries)
+
+impl Cache
+    # The number of entries held, expired ones included until they are touched.
+    pub fn len(self: @Cache) -> i64
+        self.entries.len
+
+    # The entry count the cache was built with.
+    pub fn capacity(self: @Cache) -> i64
+        self.capacity
+
+    # The fresh entry for the key, or None.  An expired entry is removed as it
+    # is found, so it never outlives its TTL.
+    pub fn lookup(
+        self: @&Cache, name: StrView, qtype: u16, qclass: u16, now_ms: u64
+    ) -> Option<Cached>
+        let key: String = canonical_name(name)
+        for i in 0..self.entries.len
+            if self.matches(i, key.as_view(), qtype, qclass)
+                if now_ms >= self.entries[i].stored_at + self.entries[i].ttl_ms
+                    let expired: CacheEntry = self.entries.remove(i)
+                    return None
+                self.tick += 1
+                self.entries[i].last_used = self.tick
+                let entry: @CacheEntry = @self.entries[i]
+                return Some(Cached {
+                    packet: @entry.packet,
+                    kind: entry.kind,
+                })
+        None
+
+    # Store a response for the key, replacing an entry the key already has.
+    # A zero TTL or a zero capacity stores nothing.
+    pub fn store(self: @&Cache, name: StrView, qtype: u16, qclass: u16,
+                 now_ms: u64, ttl_ms: u64, kind: CachedKind, packet: Vec<u8>)
+        if self.capacity <= 0 or ttl_ms == 0
+            return
+        let key: String = canonical_name(name)
+        for i in 0..self.entries.len
+            if self.matches(i, key.as_view(), qtype, qclass)
+                let replaced: CacheEntry = self.entries.remove(i)
+                break
+        if self.entries.len >= self.capacity
+            self.evict_one()
+        self.tick += 1
+        self.entries.push(CacheEntry {
+            name: key,
+            qtype: qtype,
+            qclass: qclass,
+            stored_at: now_ms,
+            ttl_ms: ttl_ms,
+            last_used: self.tick,
+            kind: kind,
+            packet: packet,
+        })
+
+    # Drop every entry.
+    pub fn clear(self: @&Cache)
+        while self.entries.len > 0
+            let gone: CacheEntry = self.entries.remove(0)
+
+    # True when entry `i` is the key.
+    fn matches(self: @Cache, i: i64, name: StrView, qtype: u16, qclass: u16) -> bool
+        self.entries[i].qtype == qtype and self.entries[i].qclass == qclass and
+            self.entries[i].name.eq(name)
+
+    # Remove the least recently used entry.
+    fn evict_one(self: @&Cache)
+        if self.entries.len == 0
+            return
+        var oldest: i64 = 0
+        for i in 1..self.entries.len
+            if self.entries[i].last_used < self.entries[oldest].last_used
+                oldest = i
+        let evicted: CacheEntry = self.entries.remove(oldest)
