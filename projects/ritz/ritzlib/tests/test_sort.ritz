@@ -1,7 +1,9 @@
-# Tests for ritzlib/sort.ritz: sort<T: Ord>, a stable merge sort (AGAST #4913).
+# Tests for ritzlib/sort.ritz: sort<T: Ord>, sort_by and try_sort_by, all
+# stable, and the fallible and inconsistent comparators they must survive.
 
 import ritzlib.cmp
 import ritzlib.gvec
+import ritzlib.result
 import ritzlib.sort
 
 # A key and where it started: stability is the order of `at` among equal keys.
@@ -83,4 +85,227 @@ fn test_sort_is_stable() -> i32
         assert a.key <= b.key
         if a.key == b.key
             assert a.at < b.at, "equal keys keep their order"
+    0
+
+# ============================================================================
+# sort_by and try_sort_by: comparators are values, so they carry their state.
+# ============================================================================
+
+# The state a key comparison reads: a shift that is zero in most tests.
+struct KeyOrder
+    bias: i64
+
+fn by_key(ctx: @&KeyOrder, a: @Keyed, b: @Keyed) -> Ordering
+    cmp_i64(a.key + ctx.bias, b.key + ctx.bias)
+
+fn by_key_checked(ctx: @&KeyOrder, a: @Keyed, b: @Keyed) -> Result<Ordering, SortFailure>
+    Ok(by_key(ctx, a, b))
+
+fn by_i64(ctx: @&KeyOrder, a: @i64, b: @i64) -> Ordering
+    cmp_i64(*a + ctx.bias, *b + ctx.bias)
+
+fn by_counting(ctx: @&Counter, a: @i64, b: @i64) -> Ordering
+    ctx.comparisons += 1
+    cmp_i64(*a, *b)
+
+# Answers by the low bits of a linear congruential generator: no consistent
+# order exists, which is the point.
+fn by_random(ctx: @&Random, a: @i64, b: @i64) -> Ordering
+    ctx.state = ctx.state *% 6364136223846793005 +% 1442695040888963407
+    let r: i64 = ctx.state & 3
+    if r == 0
+        return Ordering.Less
+    if r == 1
+        return Ordering.Equal
+    if r == 2
+        return Ordering.Greater
+    return Ordering.Greater
+
+enum SortFailure
+    Triggered
+
+struct Counter
+    comparisons: i64
+
+struct Random
+    state: i64
+
+struct Failer
+    calls: i64
+    at: i64
+
+fn by_failing(ctx: @&Failer, a: @i64, b: @i64) -> Result<Ordering, SortFailure>
+    ctx.calls += 1
+    if ctx.calls == ctx.at
+        return Err(SortFailure.Triggered)
+    Ok(cmp_i64(*a, *b))
+
+# A scrambled Vec of `n` values in 0..999, deterministic for a seed.
+fn scrambled(n: i64, seed: i64) -> Vec<i64>
+    var v: Vec<i64> = vec_new<i64>()
+    var s: i64 = seed
+    for i in 0..n
+        s = s *% 1103515245 +% 12345
+        v.push((s >> 16) % 1000)
+    v
+
+# True when `a` and `b` hold the same integers, each as many times.
+fn same_multiset(a: @Vec<i64>, b: @Vec<i64>) -> bool
+    if a.len() != b.len()
+        return false
+    var left: Vec<i64> = a.clone()
+    var right: Vec<i64> = b.clone()
+    sort<i64>(@&left)
+    sort<i64>(@&right)
+    for i in 0..left.len()
+        if left.get(i) != right.get(i)
+            return false
+    true
+
+[[test]]
+fn test_sort_by_orders_and_is_stable() -> i32
+    var v: Vec<Keyed> = vec_new<Keyed>()
+    for i in 0..64
+        v.push(Keyed { key: i % 32, at: i })
+    var order = KeyOrder { bias: 0 }
+    sort_by<Keyed, KeyOrder>(@&v, @&order, by_key)
+    for i in 1..v.len()
+        let a = v.get(i - 1)
+        let b = v.get(i)
+        assert a.key <= b.key
+        if a.key == b.key
+            assert a.at < b.at, "equal keys keep their order"
+    0
+
+[[test]]
+fn test_try_sort_by_orders_and_is_stable() -> i32
+    var v: Vec<Keyed> = vec_new<Keyed>()
+    for i in 0..64
+        v.push(Keyed { key: i % 32, at: i })
+    var order = KeyOrder { bias: 0 }
+    match try_sort_by<Keyed, KeyOrder, SortFailure>(@&v, @&order, by_key_checked)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "this comparator never fails"
+    for i in 1..v.len()
+        let a = v.get(i - 1)
+        let b = v.get(i)
+        assert a.key <= b.key
+        if a.key == b.key
+            assert a.at < b.at, "equal keys keep their order"
+    0
+
+[[test]]
+fn test_sort_by_handles_empty_and_one() -> i32
+    var none: Vec<i64> = vec_new<i64>()
+    var order = KeyOrder { bias: 0 }
+    sort_by<i64, KeyOrder>(@&none, @&order, by_i64)
+    assert none.len() == 0
+    var one: Vec<i64> = vec_new<i64>()
+    one.push(7)
+    sort_by<i64, KeyOrder>(@&one, @&order, by_i64)
+    assert one.len() == 1 and one.get(0) == 7
+    0
+
+[[test]]
+fn test_sort_by_a_sorted_vec_takes_at_most_n_minus_1_comparisons() -> i32
+    let n: i64 = 100
+    var v: Vec<i64> = vec_new<i64>()
+    for i in 0..n
+        v.push(i)
+    var ctx = Counter { comparisons: 0 }
+    sort_by<i64, Counter>(@&v, @&ctx, by_counting)
+    assert ascending(@v), "already sorted stays sorted"
+    assert ctx.comparisons <= n - 1, "a run scan is one comparison per adjacent pair"
+    0
+
+[[test]]
+fn test_sort_by_reversed_is_linear_and_correct() -> i32
+    let n: i64 = 100
+    var v: Vec<i64> = vec_new<i64>()
+    for i in 0..n
+        v.push(n - i)
+    var ctx = Counter { comparisons: 0 }
+    sort_by<i64, Counter>(@&v, @&ctx, by_counting)
+    assert ascending(@v), "a reversed Vec sorts"
+    assert ctx.comparisons <= n - 1, "a descending run is found in one scan"
+    for i in 0..n
+        assert v.get(i) == i + 1
+    0
+
+[[test]]
+fn test_sort_by_sawtooth_sorts_and_keeps_every_element() -> i32
+    let n: i64 = 200
+    var v: Vec<i64> = vec_new<i64>()
+    var original: Vec<i64> = vec_new<i64>()
+    for i in 0..n
+        let x: i64 = i % 8
+        v.push(x)
+        original.push(x)
+    var order = KeyOrder { bias: 0 }
+    sort_by<i64, KeyOrder>(@&v, @&order, by_i64)
+    assert ascending(@v), "the sawtooth sorts"
+    assert same_multiset(@&original, @&v), "every element is still there once"
+    0
+
+[[test]]
+fn test_sort_by_an_inconsistent_comparator_keeps_a_permutation() -> i32
+    let n: i64 = 160
+    var original: Vec<i64> = scrambled(n, 12345)
+    for seed in 0..8
+        var v: Vec<i64> = original.clone()
+        var ctx = Random { state: seed }
+        sort_by<i64, Random>(@&v, @&ctx, by_random)
+        assert same_multiset(@&original, @&v), "random answers lose and duplicate nothing"
+    0
+
+[[test]]
+fn test_try_sort_by_stops_at_the_first_error_and_keeps_a_permutation() -> i32
+    var v: Vec<i64> = scrambled(200, 777)
+    var original: Vec<i64> = v.clone()
+    var ctx = Failer { calls: 0, at: 7 }
+    match try_sort_by<i64, Failer, SortFailure>(@&v, @&ctx, by_failing)
+        Ok(_) =>
+            assert false, "the comparator was to fail"
+        Err(e) =>
+            match e
+                Triggered =>
+                    assert ctx.calls == 7, "nothing compares after the failure"
+    assert same_multiset(@&original, @&v), "a failed comparison loses nothing"
+    0
+
+# A comparison that fails at every point, deep into run building and merges,
+# must leave the Vec a permutation each time: a merge builds its result in the
+# scratch Vec and copies back only once it completes.
+[[test]]
+fn test_try_sort_by_a_failure_anywhere_keeps_a_permutation() -> i32
+    let n: i64 = 160
+    var original: Vec<i64> = scrambled(n, 4242)
+    for fail_at in 1..600
+        var v: Vec<i64> = original.clone()
+        var ctx = Failer { calls: 0, at: fail_at }
+        match try_sort_by<i64, Failer, SortFailure>(@&v, @&ctx, by_failing)
+            Ok(_) =>
+                pass                # this sort used fewer than `fail_at` comparisons
+            Err(e) =>
+                match e
+                    Triggered =>
+                        pass
+        assert same_multiset(@&original, @&v), "every failure point keeps a permutation"
+    0
+
+[[test]]
+fn test_try_sort_by_a_failure_on_the_first_comparison_leaves_the_vec() -> i32
+    var v: Vec<i64> = vec_new<i64>()
+    v.push(2)
+    v.push(1)
+    var ctx = Failer { calls: 0, at: 1 }
+    match try_sort_by<i64, Failer, SortFailure>(@&v, @&ctx, by_failing)
+        Ok(_) =>
+            assert false, "the comparator was to fail"
+        Err(e) =>
+            match e
+                Triggered =>
+                    assert ctx.calls == 1
+    assert v.len() == 2 and v.get(0) == 2 and v.get(1) == 1
     0

@@ -81,7 +81,7 @@ modules links without sys. A freestanding program defines all three itself.
    - [hashmap](#hashmap) - Hash map for i64 keys
    - [intern](#intern) - Interned strings: `Symbol` and `Interner`
    - [indexmap](#indexmap) - Insertion-ordered hash map (`IndexMap<K, V>`)
-   - [sort](#sort) - Stable in-place sort of a `Vec<T: Ord>`
+   - [sort](#sort) - Stable in-place sorts: by `Ord`, or by a comparison and its state
    - [heap](#heap) - Binary heap priority queue (`BinaryHeap<T: Ord>`)
    - [diff](#diff) - Line diff: edit scripts and unified output
    - [span](#span) - Non-owning memory views
@@ -1064,16 +1064,24 @@ fn main() -> i32
 
 **Module**: `ritzlib.sort`
 
-`sort<T: Ord>(@&v)` sorts a `Vec<T>` in place, ascending by `T`'s `compare`
-(`ritzlib.cmp`'s `Ord`). Stable: elements that compare `Equal` keep their
-order. A bottom-up merge sort, O(n log n) compares with one scratch `Vec` of
-n elements; with no memory for it, an insertion sort (no allocation), so a
-sort never fails. Elements are copied in and out, so `T` is plain data: a
-move-only `T` is refused where `sort` is instantiated.
+`sort<T: Ord>(@&v)`, `sort_by<T, C>(@&v, @context, compare)` and
+`try_sort_by<T, C, E>(@&v, @context, compare)` sort a `Vec<T>` in place,
+stably: elements that compare `Equal` keep their order. `sort` takes the
+order from `T`'s `compare` (`ritzlib.cmp`'s `Ord`); the other two take it from
+a named function plus the state it reads, because Ritz has no closures.
+`try_sort_by` stops at the first `Err` the comparison returns. Timsort:
+natural runs, binary insertion up to a minimum run length, then galloping
+merges; O(n log n) compares with one scratch `Vec` of n elements, and O(n) on
+already-sorted or reversed input. With no memory for it, insertion sort (no
+allocation). Every sort leaves `v` a permutation of what it held, even when
+the comparison is inconsistent or fails partway. Elements are copied in and
+out, so `T` is plain data: a move-only `T` is refused where a sort is
+instantiated.
 
 ```ritz
 import ritzlib.cmp
 import ritzlib.gvec
+import ritzlib.result
 import ritzlib.sort
 
 struct Hit
@@ -1085,6 +1093,20 @@ impl Ord for Hit
     fn compare(self: @Hit, other: @Hit) -> Ordering
         cmp_i64(other.score, self.score)
 
+# What a comparison reads. Ritz has no closures, so the comparator is a named
+# function and what a closure would have captured is a struct beside it.
+struct ByIndex
+    base: i64
+
+fn by_index(ctx: @&ByIndex, a: @Hit, b: @Hit) -> Ordering
+    cmp_i64(a.index - ctx.base, b.index - ctx.base)
+
+enum NoFailure
+    Unreachable
+
+fn by_index_checked(ctx: @&ByIndex, a: @Hit, b: @Hit) -> Result<Ordering, NoFailure>
+    Ok(by_index(ctx, a, b))
+
 [[test]]
 fn test_sort_example() -> i32
     var hits: Vec<Hit> = vec_new<Hit>()
@@ -1094,6 +1116,13 @@ fn test_sort_example() -> i32
     sort<Hit>(@&hits)
     assert hits.get(0).index == 1
     assert hits.get(1).index == 0 and hits.get(2).index == 2   # stable
+    var order = ByIndex { base: 0 }
+    sort_by<Hit, ByIndex>(@&hits, @&order, by_index)
+    assert hits.get(0).index == 0
+    match try_sort_by<Hit, ByIndex, NoFailure>(@&hits, @&order, by_index_checked)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "this comparison never fails"
     var ns: Vec<i64> = vec_new<i64>()
     ns.push(2)
     ns.push(-1)
@@ -1248,6 +1277,8 @@ fn test_heap_example() -> i32
 | `reverse_new<T>` | `fn(value: T) -> Reverse<T>` | Wrap a value with reversed order |
 | `r.inner()` | `fn() -> @T` | Borrow the wrapped value |
 | `r.into_inner()` | `fn() -> T` | The wrapped value, by value; consumes the `Reverse` |
+| `sort_by<T, C>` | `fn(v: @&Vec<T>, context: @&C, compare: fn(@&C, @T, @T) -> Ordering)` | Stable sort by an infallible comparison |
+| `try_sort_by<T, C, E>` | `fn(v: @&Vec<T>, context: @&C, compare: fn(@&C, @T, @T) -> Result<Ordering, E>) -> Result<(), E>` | Stable sort by a comparison that may stop it |
 
 ---
 

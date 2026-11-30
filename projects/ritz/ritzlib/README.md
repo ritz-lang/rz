@@ -117,7 +117,7 @@ pub fn main() -> i32
 | `random.ritz` | `ritzlib.random` | the OS CSPRNG, getrandom(2), as a Result |
 | `regex.ritz` | `ritzlib.regex` | regular expressions that run in linear time. |
 | `result.ritz` | `ritzlib.result` | `Result<T, E>`, a success value or an error |
-| `sort.ritz` | `ritzlib.sort` | sorting a Vec in place (AGAST #4913) |
+| `sort.ritz` | `ritzlib.sort` | stable in-place sorting of a Vec |
 | `span.ritz` | `ritzlib.span` | Non-owning views into contiguous memory |
 | `str.ritz` | `ritzlib.str` | byte predicates and the libc memory symbols |
 | `string.ritz` | `ritzlib.string` | Owned string type |
