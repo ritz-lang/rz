@@ -1,0 +1,515 @@
+# rythoz/marshal.ritz - the versioned on-disk encoding of compiled code.
+#
+# A `__pycache__/*.rythoz-315.pyc` holds one `Image`: a magic word, the format
+# version, compile flags, an interned string table, and a flat table of code
+# objects. Each code object carries its wordcode, constants, name arrays, line
+# table, exception table and the indexes of its nested code objects.
+#
+# Nested code is a flat table, not a nested encoding: a code object's children
+# are indexes that must point *after* it. That makes a cycle impossible and
+# bounds nesting depth by the code count, which is capped, so decoding never
+# recurses and hostile input cannot make it run out of stack.
+#
+# Encoding is deterministic: the string table is built in first-seen order
+# over the code objects, so the same image always produces the same bytes.
+#
+# Decoding treats every byte as hostile. Every length, count and index is
+# checked against the buffer or its cap before it is read or used, an unknown
+# constant tag or format version is a named `MarshalError`, and bytes after the
+# last code object are refused.
+#
+# `Code` exposes its vectors as fields and has no accessor API; this codec
+# reads and rebuilds them directly so that every code unit, cache slot and
+# extended argument survives the round trip unchanged.
+
+import lib.bytecode { Code, Constant, ExceptionEntry }
+import lib.bytecode { code_new }
+import ritzlib.float { float_bits, float_from_bits }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.ptr { ptr_read }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from_bytes, string_new }
+import ritzlib.strview { StrView }
+
+# The first four bytes of a cache file, ASCII "RYTH".
+pub const MAGIC: [4]u8 = [0x52, 0x59, 0x54, 0x48]
+
+# The format this module writes and the only one it reads.
+pub const FORMAT_VERSION: u16 = 1
+
+# Caps on every count, length and depth that comes from a file.
+const MAX_TEXT_LEN: i64 = 1048576
+const MAX_STRINGS: i64 = 65536
+const MAX_CODES: i64 = 65536
+const MAX_CODE_UNITS: i64 = 16777216
+const MAX_CONSTANTS: i64 = 1048576
+const MAX_NAMES: i64 = 1048576
+const MAX_EXCEPTIONS: i64 = 1048576
+const MAX_CHILDREN: i64 = 65536
+
+# A constant's type tag on disk.
+enum ConstTag: u8
+    TagNil = 0
+    TagTrue = 1
+    TagFalse = 2
+    TagInt = 3
+    TagFloat = 4
+    TagText = 5
+
+# Why a cache file could not be encoded or decoded.
+pub enum MarshalError
+    Truncated                       # input ended in the middle of a field
+    BadMagic                        # the first bytes are not MAGIC
+    UnknownVersion(u16)             # a format this build does not read
+    BadTypeTag(u8)                  # a constant tag no kind uses
+    OverCap                         # a count or length is over its cap
+    BadReference(i64)               # a string index past the interned table
+    BadLineTable(i64, i64)          # line entries and code units disagree
+    BadException                    # an exception range outside the code
+    BadChild(i64)                   # a child code that is not after its parent
+    BadParent(i64)                  # a parent index outside the code table
+    TrailingData                    # bytes after the last code object
+
+impl MarshalError
+    # One sentence naming what was wrong, for a report or a log.
+    pub fn describe(self: MarshalError) -> String
+        var out: String = string_new()
+        let version: i64 = FORMAT_VERSION as i64
+        match self
+            Truncated =>
+                format_into(@&out, "the cache file ends mid-field")
+            BadMagic =>
+                format_into(@&out, "not a rythoz cache file")
+            UnknownVersion(v) =>
+                format_into(@&out, "cache version {v}, want {version}")
+            BadTypeTag(t) =>
+                format_into(@&out, "unknown constant tag {t}")
+            OverCap =>
+                format_into(@&out, "a count or length is over its cap")
+            BadReference(i) =>
+                format_into(@&out, "string index {i} is past the table")
+            BadLineTable(units, entries) =>
+                format_into(@&out, "{entries} lines for {units} code units")
+            BadException =>
+                format_into(@&out, "an exception range is outside the code")
+            BadChild(i) =>
+                format_into(@&out, "child code {i} is not after its parent")
+            BadParent(i) =>
+                format_into(@&out, "parent code {i} is outside the table")
+            TrailingData =>
+                format_into(@&out, "bytes follow the last code object")
+        out
+
+# One code object as the cache carries it: the wordcode and its tables, the
+# first source line, a line per code unit, and the indexes of its nested code.
+pub struct CodeImage
+    code: Code
+    first_line: i64
+    lines: Vec<i64>         # one source line per code unit
+    children: Vec<i64>      # indexes into the Image, each after this code
+
+# A code object with no nested code yet.
+pub fn code_image_new(code: Code, first_line: i64, lines: Vec<i64>) -> CodeImage
+    CodeImage { code: code, first_line: first_line, lines: lines, children: vec_new<i64>() }
+
+# One cache file: compile flags and its code objects, plus the interned text
+# that the decoded code objects view.
+pub struct Image
+    flags: i64
+    codes: Vec<CodeImage>
+    text: TextPool          # owns the bytes every decoded string view points into
+
+# An image with no code objects.
+pub fn image_new(flags: i64) -> Image
+    Image { flags: flags, codes: vec_new<CodeImage>(), text: text_pool_new() }
+
+impl Drop for Image
+    fn drop(self: @&Image)
+        # A Vec frees its buffer, not its elements: release each code object.
+        # `ptr_read` moves one out; the binding drops it, with its own vectors.
+        let base: *CodeImage = self.codes.as_ptr()
+        let n: i64 = self.codes.len()
+        self.codes.len = 0
+        for i in 0..n
+            let item: CodeImage = ptr_read<CodeImage>(base + i)
+
+impl Image
+    # Append a code object; its index is `code_count()` after the call.
+    pub fn add_code(self: @&Image, item: CodeImage)
+        self.codes.push(item)
+
+    # How many code objects the image carries.
+    pub fn code_count(self: @Image) -> i64
+        self.codes.len()
+
+    # The code object at `i`, or None outside the table.
+    pub fn code_at(self: @Image, i: i64) -> Option<@CodeImage>
+        if i < 0 or i >= self.codes.len()
+            return None
+        Some(@self.codes[i])
+
+    # Record `child` as nested under `parent`, both indexes into the table.
+    # Err when either is out of range or `child` is not after `parent`: a link
+    # never makes a cycle, so nesting depth stays bounded by the code count.
+    pub fn add_child(self: @&Image, parent: i64, child: i64) -> Result<(), MarshalError>
+        if parent < 0 or parent >= self.codes.len()
+            return Err(MarshalError.BadParent(parent))
+        if child <= parent or child >= self.codes.len()
+            return Err(MarshalError.BadChild(child))
+        self.codes[parent].children.push(child)
+        Ok(())
+
+# The owned bytes that decoded string views point into. The image that holds
+# it keeps it for as long as its views live.
+struct TextPool
+    texts: Vec<String>
+
+fn text_pool_new() -> TextPool
+    TextPool { texts: vec_new<String>() }
+
+impl TextPool
+    # Move `text` in and return a view of it; the pool now owns the bytes.
+    fn keep(self: @&TextPool, text: String) -> StrView
+        self.texts.push(text)
+        let kept: *String = self.texts.get_ptr(self.texts.len() - 1)
+        kept.as_view()
+
+    # The interned text at `idx`, or None past the table.
+    fn view(self: @&TextPool, idx: i64) -> Option<StrView>
+        if idx < 0 or idx >= self.texts.len()
+            return None
+        let kept: *String = self.texts.get_ptr(idx)
+        Some(kept.as_view())
+
+impl Drop for TextPool
+    fn drop(self: @&TextPool)
+        # A Vec frees its buffer, not its elements: move each owned string out
+        # with `ptr_read`; the binding drops it. `len` is cleared first, so the
+        # Vec's own drop frees only the buffer.
+        let base: *String = self.texts.as_ptr()
+        let n: i64 = self.texts.len()
+        self.texts.len = 0
+        for i in 0..n
+            let text: String = ptr_read<String>(base + i)
+
+# A cursor over the input. Every read checks that the bytes are there.
+struct Reader
+    bytes: [u8]
+    pos: i64
+
+impl Reader
+    fn u8(self: @&Reader) -> Result<u8, MarshalError>
+        if self.pos >= self.bytes.len
+            return Err(MarshalError.Truncated)
+        let value: u8 = self.bytes[self.pos]
+        self.pos += 1
+        Ok(value)
+
+    fn u16(self: @&Reader) -> Result<u16, MarshalError>
+        if self.bytes.len - self.pos < 2
+            return Err(MarshalError.Truncated)
+        let value: u16 = self.bytes[self.pos] as u16 | ((self.bytes[self.pos + 1] as u16) << 8)
+        self.pos += 2
+        Ok(value)
+
+    fn u32(self: @&Reader) -> Result<u32, MarshalError>
+        if self.bytes.len - self.pos < 4
+            return Err(MarshalError.Truncated)
+        let b0: u32 = self.bytes[self.pos] as u32
+        let b1: u32 = self.bytes[self.pos + 1] as u32
+        let b2: u32 = self.bytes[self.pos + 2] as u32
+        let b3: u32 = self.bytes[self.pos + 3] as u32
+        self.pos += 4
+        Ok(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24))
+
+    fn u64(self: @&Reader) -> Result<u64, MarshalError>
+        if self.bytes.len - self.pos < 8
+            return Err(MarshalError.Truncated)
+        let lo: u64 = self.u32()? as u64
+        let hi: u64 = self.u32()? as u64
+        Ok(lo | (hi << 32))
+
+    # The next `n` bytes, a view into the input; Truncated when fewer remain.
+    fn take(self: @&Reader, n: i64) -> Result<[u8], MarshalError>
+        if n < 0 or n > self.bytes.len - self.pos
+            return Err(MarshalError.Truncated)
+        let out: [u8] = self.bytes[self.pos..(self.pos + n)]
+        self.pos += n
+        Ok(out)
+
+# A count from the file, refused when it is over `cap` before it is used.
+fn capped(value: u32, cap: i64) -> Result<i64, MarshalError>
+    let n: i64 = value as i64
+    if n > cap
+        return Err(MarshalError.OverCap)
+    Ok(n)
+
+fn put_u16(out: @&Vec<u8>, value: u16)
+    out.push((value & 0xFF) as u8)
+    out.push((value >> 8) as u8)
+
+fn put_u32(out: @&Vec<u8>, value: u32)
+    out.push((value & 0xFF) as u8)
+    out.push(((value >> 8) & 0xFF) as u8)
+    out.push(((value >> 16) & 0xFF) as u8)
+    out.push(((value >> 24) & 0xFF) as u8)
+
+fn put_u64(out: @&Vec<u8>, value: u64)
+    put_u32(out, (value & 0xFFFFFFFF) as u32)
+    put_u32(out, (value >> 32) as u32)
+
+# The index of `text` in the table, adding it in first-seen order if new.
+fn intern(table: @&Vec<StrView>, text: StrView) -> Result<i64, MarshalError>
+    if text.len > MAX_TEXT_LEN
+        return Err(MarshalError.OverCap)
+    for i in 0..table.len()
+        if table.get(i).eq(text)
+            return Ok(i)
+    if table.len() >= MAX_STRINGS
+        return Err(MarshalError.OverCap)
+    table.push(text)
+    Ok(table.len() - 1)
+
+fn intern_names(table: @&Vec<StrView>, names: @Vec<StrView>) -> Result<(), MarshalError>
+    for i in 0..names.len()
+        intern(table, names.get(i))?
+    Ok(())
+
+fn intern_constants(table: @&Vec<StrView>, constants: @Vec<Constant>) -> Result<(), MarshalError>
+    for i in 0..constants.len()
+        match constants.get(i)
+            Constant.None => pass
+            True => pass
+            False => pass
+            Int(_) => pass
+            Float(_) => pass
+            Text(s) =>
+                intern(table, s)?
+    Ok(())
+
+fn encode_constant(
+    out: @&Vec<u8>,
+    table: @&Vec<StrView>,
+    value: Constant
+) -> Result<(), MarshalError>
+    match value
+        Constant.None =>
+            out.push(ConstTag.TagNil as u8)
+        True =>
+            out.push(ConstTag.TagTrue as u8)
+        False =>
+            out.push(ConstTag.TagFalse as u8)
+        Int(n) =>
+            out.push(ConstTag.TagInt as u8)
+            put_u64(out, n as u64)
+        Float(f) =>
+            out.push(ConstTag.TagFloat as u8)
+            put_u64(out, float_bits(f))
+        Text(s) =>
+            out.push(ConstTag.TagText as u8)
+            let idx: i64 = intern(table, s)?
+            put_u32(out, idx as u32)
+    Ok(())
+
+fn encode_names(
+    out: @&Vec<u8>,
+    table: @&Vec<StrView>,
+    names: @Vec<StrView>
+) -> Result<(), MarshalError>
+    if names.len() > MAX_NAMES
+        return Err(MarshalError.OverCap)
+    put_u32(out, names.len() as u32)
+    for i in 0..names.len()
+        let idx: i64 = intern(table, names.get(i))?
+        put_u32(out, idx as u32)
+    Ok(())
+
+fn encode_code(
+    out: @&Vec<u8>,
+    table: @&Vec<StrView>,
+    item: @CodeImage,
+    own: i64,
+    total: i64
+) -> Result<(), MarshalError>
+    let code_len: i64 = item.code.len()
+    if code_len > MAX_CODE_UNITS
+        return Err(MarshalError.OverCap)
+    if item.lines.len() != code_len
+        return Err(MarshalError.BadLineTable(code_len, item.lines.len()))
+    put_u64(out, item.first_line as u64)
+    put_u32(out, code_len as u32)
+    for i in 0..code_len
+        put_u16(out, item.code.code.get(i))
+    if item.code.constants.len() > MAX_CONSTANTS
+        return Err(MarshalError.OverCap)
+    put_u32(out, item.code.constants.len() as u32)
+    for c in 0..item.code.constants.len()
+        encode_constant(out, table, item.code.constants.get(c))?
+    encode_names(out, table, @item.code.names)?
+    encode_names(out, table, @item.code.varnames)?
+    encode_names(out, table, @item.code.freevars)?
+    encode_names(out, table, @item.code.cellvars)?
+    put_u32(out, item.lines.len() as u32)
+    for l in 0..item.lines.len()
+        put_u64(out, item.lines.get(l) as u64)
+    if item.code.exception_table.len() > MAX_EXCEPTIONS
+        return Err(MarshalError.OverCap)
+    put_u32(out, item.code.exception_table.len() as u32)
+    for e in 0..item.code.exception_table.len()
+        let entry: ExceptionEntry = item.code.exception_table.get(e)
+        put_u64(out, entry.start as u64)
+        put_u64(out, entry.end as u64)
+        put_u64(out, entry.target as u64)
+        put_u64(out, entry.depth as u64)
+        out.push(if entry.push_lasti then 1 else 0)
+    if item.children.len() > MAX_CHILDREN
+        return Err(MarshalError.OverCap)
+    put_u32(out, item.children.len() as u32)
+    for ch in 0..item.children.len()
+        let child: i64 = item.children.get(ch)
+        if child <= own or child >= total
+            return Err(MarshalError.BadChild(child))
+        put_u32(out, child as u32)
+    Ok(())
+
+impl Image
+    # Encode this image to its cache bytes. Err when it cannot be represented:
+    # a table over its cap, a line table that does not match its code, or a
+    # child link that does not point forward.
+    pub fn encode(self: @Image) -> Result<Vec<u8>, MarshalError>
+        if self.codes.len() > MAX_CODES
+            return Err(MarshalError.OverCap)
+        var table: Vec<StrView> = vec_new<StrView>()
+        for i in 0..self.codes.len()
+            let item: @CodeImage = @self.codes[i]
+            intern_names(@&table, @item.code.names)?
+            intern_names(@&table, @item.code.varnames)?
+            intern_names(@&table, @item.code.freevars)?
+            intern_names(@&table, @item.code.cellvars)?
+            intern_constants(@&table, @item.code.constants)?
+        if table.len() > MAX_STRINGS
+            return Err(MarshalError.OverCap)
+        var out: Vec<u8> = vec_new<u8>()
+        for b in MAGIC
+            out.push(b)
+        put_u16(@&out, FORMAT_VERSION)
+        put_u64(@&out, self.flags as u64)
+        put_u32(@&out, table.len() as u32)
+        for t in 0..table.len()
+            let text: StrView = table.get(t)
+            put_u32(@&out, text.len as u32)
+            for b in text
+                out.push(b)
+        put_u32(@&out, self.codes.len() as u32)
+        for j in 0..self.codes.len()
+            encode_code(@&out, @&table, @self.codes[j], j, self.codes.len())?
+        Ok(out)
+
+fn decode_constant(r: @&Reader, pool: @&TextPool) -> Result<Constant, MarshalError>
+    let tag: u8 = r.u8()?
+    let kind: ConstTag = match ConstTag.from(tag)
+        Some(k) => k
+        None => return Err(MarshalError.BadTypeTag(tag))
+    match kind
+        TagNil => Ok(Constant.None)
+        TagTrue => Ok(Constant.True)
+        TagFalse => Ok(Constant.False)
+        TagInt => Ok(Constant.Int(r.u64()? as i64))
+        TagFloat => Ok(Constant.Float(float_from_bits(r.u64()?)))
+        TagText =>
+            let idx: i64 = r.u32()? as i64
+            let text: StrView = match pool.view(idx)
+                Some(s) => s
+                None => return Err(MarshalError.BadReference(idx))
+            Ok(Constant.Text(text))
+
+fn decode_names(r: @&Reader, out: @&Vec<StrView>, pool: @&TextPool) -> Result<(), MarshalError>
+    let count: i64 = capped(r.u32()?, MAX_NAMES)?
+    for i in 0..count
+        let idx: i64 = r.u32()? as i64
+        let name: StrView = match pool.view(idx)
+            Some(s) => s
+            None => return Err(MarshalError.BadReference(idx))
+        out.push(name)
+    Ok(())
+
+fn decode_code(
+    r: @&Reader,
+    pool: @&TextPool,
+    own: i64,
+    total: i64
+) -> Result<CodeImage, MarshalError>
+    var code: Code = code_new()
+    let first_line: i64 = r.u64()? as i64
+    let code_len: i64 = capped(r.u32()?, MAX_CODE_UNITS)?
+    for i in 0..code_len
+        let word: u16 = r.u16()?
+        code.code.push(word)
+    let constant_count: i64 = capped(r.u32()?, MAX_CONSTANTS)?
+    for c in 0..constant_count
+        let value: Constant = decode_constant(r, pool)?
+        code.constants.push(value)
+    decode_names(r, @&code.names, pool)?
+    decode_names(r, @&code.varnames, pool)?
+    decode_names(r, @&code.freevars, pool)?
+    decode_names(r, @&code.cellvars, pool)?
+    let line_count: i64 = capped(r.u32()?, MAX_CODE_UNITS)?
+    if line_count != code_len
+        return Err(MarshalError.BadLineTable(code_len, line_count))
+    var lines: Vec<i64> = vec_new<i64>()
+    for l in 0..line_count
+        let line: i64 = r.u64()? as i64
+        lines.push(line)
+    let exception_count: i64 = capped(r.u32()?, MAX_EXCEPTIONS)?
+    for e in 0..exception_count
+        let start: i64 = r.u64()? as i64
+        let end: i64 = r.u64()? as i64
+        let target: i64 = r.u64()? as i64
+        let depth: i64 = r.u64()? as i64
+        let push_lasti: bool = r.u8()? != 0
+        if start < 0 or start >= end or end > code_len or target < 0 or target > code_len
+            return Err(MarshalError.BadException)
+        let entry: ExceptionEntry = ExceptionEntry {
+            start: start,
+            end: end,
+            target: target,
+            depth: depth,
+            push_lasti: push_lasti,
+        }
+        code.exception_table.push(entry)
+    let child_count: i64 = capped(r.u32()?, MAX_CHILDREN)?
+    var children: Vec<i64> = vec_new<i64>()
+    for ch in 0..child_count
+        let child: i64 = r.u32()? as i64
+        if child <= own or child >= total
+            return Err(MarshalError.BadChild(child))
+        children.push(child)
+    Ok(CodeImage { code: code, first_line: first_line, lines: lines, children: children })
+
+# Decode cache bytes into an image. Err on any malformed or hostile input; the
+# returned image owns the text its string views point into.
+pub fn decode(bytes: [u8]) -> Result<Image, MarshalError>
+    var r: Reader = Reader { bytes: bytes, pos: 0 }
+    for i in 0..4
+        let byte: u8 = r.u8()?
+        if byte != MAGIC[i]
+            return Err(MarshalError.BadMagic)
+    let version: u16 = r.u16()?
+    if version != FORMAT_VERSION
+        return Err(MarshalError.UnknownVersion(version))
+    let flags: i64 = r.u64()? as i64
+    let string_count: i64 = capped(r.u32()?, MAX_STRINGS)?
+    var pool: TextPool = text_pool_new()
+    for _ in 0..string_count
+        let length: i64 = capped(r.u32()?, MAX_TEXT_LEN)?
+        let raw: [u8] = r.take(length)?
+        pool.keep(string_from_bytes(raw))
+    let code_count: i64 = capped(r.u32()?, MAX_CODES)?
+    var image: Image = Image { flags: flags, codes: vec_new<CodeImage>(), text: pool }
+    for c in 0..code_count
+        let item: CodeImage = decode_code(@&r, @&image.text, c, code_count)?
+        image.codes.push(item)
+    if r.pos != bytes.len
+        return Err(MarshalError.TrailingData)
+    Ok(image)
