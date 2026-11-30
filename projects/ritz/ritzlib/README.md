@@ -124,6 +124,9 @@ pub fn main() -> i32
 | `math/round.ritz` | `ritzlib.math.round` | f64 rounding, decomposition and exact operations |
 | `math/trig.ritz` | `ritzlib.math.trig` | sine, cosine, tangent, their inverses and atan2 |
 | `memory.ritz` | `ritzlib.memory` | Memory allocation infrastructure |
+| `merge3.ritz` | `ritzlib.merge3` | three-way line merge, matching `git merge-file` |
+| `merge3/options.ritz` | `ritzlib.merge3.options` | the three-way merge's public settings |
+| `merge3/text.ritz` | `ritzlib.merge3.text` | write merged lines and conflict markers |
 | `net.ritz` | `ritzlib.net` | Networking primitives for TCP/IP communication |
 | `net_addr.ritz` | `ritzlib.net_addr` | IPv4, IPv6, IP and socket address value types and their text forms |
 | `option.ritz` | `ritzlib.option` | `Option<T>`, a value that may be absent |
@@ -164,6 +167,8 @@ pub fn main() -> i32
 | `url.ritz` | `ritzlib.url` | RFC 3986 URI references: parse, resolve, normalise, encode |
 | `utf16.ritz` | `ritzlib.utf16` | UTF-16 code units, lone surrogates, and WTF-8 |
 | `utf8.ritz` | `ritzlib.utf8` | decoding UTF-8 text one code point at a time. |
+| `xdiff.ritz` | `ritzlib.xdiff` | the change list git's merge is defined by |
+| `xdiff/split.ritz` | `ritzlib.xdiff.split` | xdiff's split: git's tie-breaking among short scripts |
 <!-- END module table -->
 
 ## Dependencies

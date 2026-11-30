@@ -1,0 +1,226 @@
+# Tests for ritzlib/merge3.ritz: three-way line merge against git's output.
+#
+# Each case under merge3/ is a base/ours/theirs triple; the goldens beside
+# it are what `git merge-file -p` printed for that triple in each style and
+# favor mode. tools/gen_merge3_corpus.py regenerates them.
+
+import ritzlib.diff { split_lines }
+import ritzlib.fs { path_join, read_file }
+import ritzlib.gvec { Vec }
+import ritzlib.io { eprintln }
+import ritzlib.option { Option }
+import ritzlib.merge3
+import ritzlib.merge3.text
+import ritzlib.span
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+# The checked-in triples; every one has a .merge, .diff3 and .zdiff3 golden.
+const CASES: [15]StrView = [
+    "clean",
+    "adjacent",
+    "identical",
+    "conflict",
+    "eof-no-newline",
+    "eof-conflict",
+    "crlf",
+    "delete-modify",
+    "empty-base",
+    "zdiff3-trim",
+    "simplify",
+    "simplify-alnum",
+    "simplify-blank",
+    "repeat-tie",
+    "eof-tie",
+]
+
+# Our labels in every golden: A (ours), O (ancestor), B (theirs).
+const OURS_LABEL: StrView = "A"
+const BASE_LABEL: StrView = "O"
+const THEIRS_LABEL: StrView = "B"
+
+const CORPUS_DIR: StrView = "merge3"
+
+# Where case `name`'s `suffix` file lives.
+fn corpus_path(name: StrView, suffix: StrView) -> String
+    var file: String = string_new()
+    file.push_str(name)
+    file.push_str(".")
+    file.push_str(suffix)
+    path_join(CORPUS_DIR, file.as_view())
+
+# The bytes of one corpus file; fails the calling test when it is missing.
+[[test_helper]]
+fn read_corpus(name: StrView, suffix: StrView) -> String
+    let path: String = corpus_path(name, suffix)
+    match read_file(path.as_view())
+        Ok(text) => text
+        Err(_) =>
+            eprintln("cannot read {path.as_view()}\n")
+            assert false, "corpus file is readable"
+            string_new()
+
+# The options the goldens were made with.
+fn golden_options(style: MergeStyle) -> MergeOptions
+    var opts: MergeOptions = merge_options_default()
+    opts.set_style(style)
+    opts.set_labels(OURS_LABEL, BASE_LABEL, THEIRS_LABEL)
+    opts
+
+fn favor_options(favor: MergeFavor) -> MergeOptions
+    var opts: MergeOptions = merge_options_default()
+    opts.set_labels(OURS_LABEL, BASE_LABEL, THEIRS_LABEL)
+    opts.set_favor(favor)
+    opts
+
+# Merge the triple under `name` and compare with its `variant` golden.
+[[test_helper]]
+fn matches_golden(name: StrView, variant: StrView, base: StrView, ours: StrView,
+                  theirs: StrView, opts: MergeOptions) -> bool
+    let got: MergeResult = merge3(base, ours, theirs, opts)
+    let want: String = read_corpus(name, variant)
+    if got.text().eq(want.as_view())
+        return true
+    eprintln("merge3 {name} {variant}: mismatch\n--- want ---\n")
+    eprintln("{want.as_view()}\n--- got ---\n")
+    eprintln("{got.text()}\n")
+    false
+
+# The number of conflict blocks in `text`: lines opening with the ours marker.
+fn count_markers(text: StrView) -> i64
+    let lines: Vec<StrView> = split_lines(text)
+    var n: i64 = 0
+    for line in lines
+        if line.starts_with("<<<<<<<")
+            n += 1
+    n
+
+# Run one triple through one style and compare with its golden.
+fn check_style(name: StrView, style: MergeStyle, variant: StrView) -> bool
+    let base: String = read_corpus(name, "base")
+    let ours: String = read_corpus(name, "ours")
+    let theirs: String = read_corpus(name, "theirs")
+    matches_golden(name, variant, base.as_view(), ours.as_view(), theirs.as_view(),
+                   golden_options(style))
+
+# Run one conflicting triple through one favor and compare with its golden.
+fn check_favor(name: StrView, favor: MergeFavor, variant: StrView) -> bool
+    let base: String = read_corpus(name, "base")
+    let ours: String = read_corpus(name, "ours")
+    let theirs: String = read_corpus(name, "theirs")
+    let result: MergeResult = merge3(base.as_view(), ours.as_view(), theirs.as_view(),
+                                     favor_options(favor))
+    if result.conflict_count() != 0
+        eprintln("merge3 {name} {variant}: favor left {result.conflict_count()} conflicts\n")
+        return false
+    matches_golden(name, variant, base.as_view(), ours.as_view(), theirs.as_view(),
+                   favor_options(favor))
+
+[[test]]
+fn test_merge3_merge_style_matches_git() -> i32
+    for name in CASES
+        assert check_style(name, MergeStyle.Merge, "merge"), "merge style matches git"
+    0
+
+[[test]]
+fn test_merge3_diff3_style_matches_git() -> i32
+    for name in CASES
+        assert check_style(name, MergeStyle.Diff3, "diff3"), "diff3 style matches git"
+    0
+
+[[test]]
+fn test_merge3_zdiff3_style_matches_git() -> i32
+    for name in CASES
+        assert check_style(name, MergeStyle.ZDiff3, "zdiff3"), "zdiff3 style matches git"
+    0
+
+[[test]]
+fn test_merge3_favors_match_git_and_leave_no_conflict() -> i32
+    for name in CASES
+        let merge_golden: String = read_corpus(name, "merge")
+        if not merge_golden.as_view().contains("<<<<<<<")
+            continue
+        assert check_favor(name, MergeFavor.Ours, "favor-ours"), "favor ours matches git"
+        assert check_favor(name, MergeFavor.Theirs, "favor-theirs"), "favor theirs matches git"
+        assert check_favor(name, MergeFavor.Union, "favor-union"), "favor union matches git"
+    0
+
+[[test]]
+fn test_merge3_conflict_count_is_the_marker_blocks() -> i32
+    for name in CASES
+        let base: String = read_corpus(name, "base")
+        let ours: String = read_corpus(name, "ours")
+        let theirs: String = read_corpus(name, "theirs")
+        let result: MergeResult = merge3(base.as_view(), ours.as_view(), theirs.as_view(),
+                                         golden_options(MergeStyle.Merge))
+        let golden: String = read_corpus(name, "merge")
+        let markers: i64 = count_markers(golden.as_view())
+        let conflicts: i64 = result.conflict_count()
+        assert conflicts == markers, "conflict count is the marker blocks"
+        assert result.has_conflicts() == (conflicts > 0), "has_conflicts agrees with the count"
+    0
+
+[[test]]
+fn test_merge3_marker_size_matches_git() -> i32
+    let name: StrView = "conflict"
+    let base: String = read_corpus(name, "base")
+    let ours: String = read_corpus(name, "ours")
+    let theirs: String = read_corpus(name, "theirs")
+    var opts: MergeOptions = golden_options(MergeStyle.Merge)
+    opts.set_marker_size(3)
+    assert matches_golden(name, "marker3", base.as_view(), ours.as_view(),
+                          theirs.as_view(), opts), "marker size matches git"
+    0
+
+[[test]]
+fn test_merge3_without_labels_writes_bare_markers() -> i32
+    let base: StrView = "l0\nl1\nl2\n"
+    let ours: StrView = "l0\nOURS\nl2\n"
+    let theirs: StrView = "l0\nTHEIRS\nl2\n"
+    let result: MergeResult = merge3(base, ours, theirs, merge_options_default())
+    assert result.text().eq("l0\n<<<<<<<\nOURS\n=======\nTHEIRS\n>>>>>>>\nl2\n"), "bare markers"
+    assert result.conflict_count() == 1, "one conflict"
+    0
+
+[[test]]
+fn test_merge3_identical_sides_are_clean() -> i32
+    let base: StrView = "l0\nl1\nl2\n"
+    let same: StrView = "l0\nSAME\nl2\n"
+    let result: MergeResult = merge3(base, same, same, merge_options_default())
+    assert result.text().eq("l0\nSAME\nl2\n"), "one copy of an identical change"
+    assert result.conflict_count() == 0, "no conflict"
+    0
+
+[[test]]
+fn test_merge3_unchanged_side_is_the_other_side() -> i32
+    let base: StrView = "l0\nl1\n"
+    let theirs: StrView = "l0\nTHEIRS"
+    let result: MergeResult = merge3(base, base, theirs, merge_options_default())
+    assert result.text().eq("l0\nTHEIRS"), "the changed side is taken whole"
+    assert result.conflict_count() == 0, "no conflict"
+    0
+
+[[test]]
+fn test_merge3_text_writes_lines_sides_and_markers() -> i32
+    let lines: Vec<StrView> = split_lines("a\nb")
+    let span: Span<StrView> = span_from_vec<StrView>(@lines)
+    var out: String = string_new()
+    copy_lines(@&out, span, 0, 1)
+    assert out.as_view().eq("a\n"), "one whole line"
+    copy_side(@&out, span, 1, 1, false, true)
+    assert out.as_view().eq("a\nb\n"), "a side with no newline gets one"
+    push_marker(@&out, '<', 7, Some("A"), false)
+    assert out.as_view().eq("a\nb\n<<<<<<< A\n"), "a labelled marker"
+    push_marker(@&out, '=', 3, None, false)
+    assert out.as_view().eq("a\nb\n<<<<<<< A\n===\n"), "a bare marker"
+    0
+
+[[test]]
+fn test_merge3_text_finds_crlf() -> i32
+    let crlf: Vec<StrView> = split_lines("a\r\nb\r\n")
+    let lf: Vec<StrView> = split_lines("a\nb\n")
+    let crlf_span: Span<StrView> = span_from_vec<StrView>(@crlf)
+    let lf_span: Span<StrView> = span_from_vec<StrView>(@lf)
+    assert text_needs_cr(crlf_span, crlf_span, crlf_span, 1, 1), "CRLF"
+    assert not text_needs_cr(lf_span, lf_span, lf_span, 1, 1), "LF"
+    0
