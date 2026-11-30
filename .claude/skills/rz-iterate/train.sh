@@ -157,6 +157,13 @@
 #   RZ_TRAIN_NAME  gate name           (default train)
 #   RZ_GATE_SCRIPT run-gate.sh to use  (default: beside this script)
 #   RZ_GATE_DIR    gate logs/slots     (default ~/dev/ritz-lang/gate-logs)
+#   RZ_LATENCY_LOG latency journal     (default <gate dir>/latency.tsv)
+#
+# Per-car merge latency (AGAST #5065): `build` records when a car is enqueued
+# and `land` records the gate's span (from its log) and the push, in
+# <gate dir>/latency.tsv (latency.sh owns the format).  CI green is filled
+# from `gh run list` afterwards; `latency.sh report` prints p50/p90 over the
+# last 20 green merges.  RZ_TRAIN_NOW stamps a fixed epoch, for tests.
 #
 # DEPTH and HOSTS are read from ~/.config/rz/host.env too (RZ_HOST_ENV
 # overrides the path), the environment winning over the file (AGAST #4409:
@@ -314,6 +321,22 @@ WT="$TRAIN_WT"                      # the train being worked on (use_slot)
 g() { git -C "$WT" "$@"; }
 state() { echo "$(g rev-parse --absolute-git-dir)/RZ_TRAIN"; }
 field() { sed -n "s/^$1=//p" "$2"; }
+
+# --- Per-car latency journal (AGAST #5065) ---------------------------------
+# latency.sh owns the record format and the summary; train.sh only stamps
+# build (enq) and land (car: gate span and push).  A recording failure is a
+# warning, never a build or (after main moves) a land failure.
+LAT="$HERE/latency.sh"
+LATLOG="${RZ_LATENCY_LOG:-$GATES/latency.tsv}"
+lat_span() { bash "$LAT" span "$1" 2>/dev/null || echo "- -"; }
+lat_rec() { bash "$LAT" "$@" >/dev/null 2>&1 || echo "warning: latency record failed: $*" >&2; }
+now() { echo "${RZ_TRAIN_NOW:-$(date +%s)}"; }
+# enq_of <sha>: the first epoch <sha> was seen by a build, '-' if none.
+enq_of() {
+    [[ -f "$LATLOG" ]] || { echo -; return; }
+    awk -F'\t' -v k="$1" '$1 == "enq" && $2 == k { t = $3 + 0; if (m == "" || t < m) m = t }
+                           END { print (m == "" ? "-" : m) }' "$LATLOG"
+}
 
 slot_wt() { if [[ $1 == 1 ]]; then echo "$TRAIN_WT"; else echo "$TRAIN_WT-$1"; fi; }
 SLOT=1
@@ -952,6 +975,7 @@ build_on() {
             g merge -q --ff-only "$pick"
             echo "KEPT     $branch ${shown:0:12}"
             printf 'ITEM=%s %s %s\n' "$branch" "$full" "$pick" >> "$(state)"
+            lat_rec enq "$full"
             n=$((n + 1)); continue
         fi
         # The car's committer date: the same car on the same tail is the
@@ -969,6 +993,7 @@ build_on() {
         fi
         echo "APPLIED  $branch ${shown:0:12} as $(g rev-parse --short=12 HEAD)"
         printf 'ITEM=%s %s %s\n' "$branch" "$shown" "$(g rev-parse HEAD)" >> "$(state)"
+        lat_rec enq "$shown"
         n=$((n + 1)); picked=$((picked + 1))
     done
     finish_train
@@ -1573,7 +1598,8 @@ cmd_pkgs() {
 # land in one fast-forward push, and trains 1..k-1's gates, now redundant,
 # are cancelled.  No log: train 1 alone, which must need no gate.
 cmd_land() {
-    local q log="${1:-}" lsha="" k=1 i st base base1="" tip prev
+    local q log="${1:-}" lsha="" k=1 i st base base1="" tip prev gs ge tlog
+    local -a gsv=() gev=()
     mapfile -t q < <(queue)
     [[ ${#q[@]} -gt 0 ]] || die "no train built"
     if [[ -n "$log" ]]; then
@@ -1594,6 +1620,12 @@ cmd_land() {
             || die "train $((i + 1)) is not on train $i's tail (${base:0:12} != ${prev:0:12}); rebuild"
         [[ -n "$prev" ]] || base1="$base"
         prev="$tip"
+        # The gate covering this train's cars (AGAST #5065).  A train with no
+        # log of its own is covered by the landing train's (below).
+        tlog="$(gate_log)"
+        if [[ -n "$tlog" && -f "$tlog" ]]; then read -r gs ge < <(lat_span "$tlog")
+        else gs=-; ge=-; fi
+        gsv[$i]="$gs"; gev[$i]="$ge"
     done
     [[ "$tip" != "$base1" ]] || die "train is empty; nothing to land"
     if [[ -n "$log" ]]; then
@@ -1611,6 +1643,7 @@ cmd_land() {
     # Not forced: GitHub refuses it if main moved in the meantime.
     g push -q origin "$tip:refs/heads/main"
     local landed_tip="$tip"   # the loop below reuses $tip per slot
+    local push_epoch; push_epoch="$(now)"
     # Hold the gate slot for the next train's gate (run-gate.sh).  Best
     # effort: main has moved already, so a failure here only warns.
     { mkdir -p "$(dirname "$RESERVED")" && date +%s > "$RESERVED.tmp" \
@@ -1620,11 +1653,22 @@ cmd_land() {
     # (AGAST #4337), so the main checkout's catch-up only warns.
     { git -C "$MAIN_WT" fetch -q origin && git -C "$MAIN_WT" merge -q --ff-only origin/main; } \
         || echo "warning: could not fast-forward $MAIN_WT to origin/main" >&2
-    local b room merged spec
+    local b room merged spec enq land_s=- land_e=-
+    [[ -z "$log" ]] || read -r land_s land_e < <(lat_span "$log")
     for ((i = 0; i < k; i++)); do
         use_slot "${q[$i]}"
+        gs="${gsv[$i]:--}"; ge="${gev[$i]:--}"
+        [[ "$gs" != - ]] || { gs="$land_s"; ge="$land_e"; }
         while read -r b room merged; do
             echo "MERGED   $b ${room:0:12} as ${merged:0:12}"
+            # Per-car latency (AGAST #5065): enqueue from build, this train's
+            # gate span and the push.  A car built before the journal (or a
+            # KEPT car picked up from its own gate) falls back to its REAP
+            # commit's committer date.
+            enq="$(enq_of "$room")"
+            [[ "$enq" != - ]] \
+                || enq="$(git -C "$MAIN_WT" log -1 --format=%ct "$room" 2>/dev/null || echo -)"
+            lat_rec car "$merged" "$room" "$b" "$enq" "$gs" "$ge" "$push_epoch"
         done < <(field ITEM "$(state)")
     done
     echo "MAIN     ${tip:0:12}"
