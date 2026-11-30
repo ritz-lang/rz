@@ -13,6 +13,13 @@
 #       memmap.bin, memmap.txt   GetMemoryMap: raw descriptors and one line each
 #       pci.bin, pci.txt         config space of every function (Root Bridge I/O),
 #                                4 KiB where extended config space answers
+#       hda/<bus>-<dev>-<fn>-codec<n>.txt/.bin
+#                                every HD Audio codec behind an HDA controller:
+#                                function groups, widgets, capabilities,
+#                                connection lists, amp caps, pin caps and pin
+#                                default configurations, as Linux's
+#                                /proc/asound/card*/codec#* prints them; the
+#                                .bin holds the raw verb/response pairs
 #       gop.txt, edid-<n>.bin    GOP modes; EDID (active, else discovered)
 #       firmware.txt             vendor, revision, UEFI revision, SecureBoot,
 #                                SetupMode, every configuration table GUID
@@ -31,6 +38,27 @@
 import ritzlib.fmt.digits { fmt_u64_into, fmt_u64_hex_into }
 # StrView ("..." literals): ritzlib's, heap-free since AGAST #4601
 import ritzlib.strview { StrView }
+# The HD Audio registers, verbs and codec decoders the sound driver will
+# share.
+import hda_abi.verbs { REG_GCAP, REG_VMIN, REG_VMAJ, REG_GCTL, REG_STATESTS }
+import hda_abi.verbs { GCTL_CRST, STATESTS_CODECS, MAX_CODEC_ADDRESS }
+import hda_abi.verbs { MAX_CODEC_ADDRESS, REG_CORBLBASE, REG_CORBUBASE, REG_CORBWP, REG_CORBRP }
+import hda_abi.verbs { REG_CORBCTL, REG_CORBSIZE, CORBCTL_RUN, CORBRP_RPRST, CORBSIZE_256 }
+import hda_abi.verbs { CORB_ENTRIES, CORB_ENTRY_BYTES, REG_RIRBLBASE, REG_RIRBUBASE, REG_RIRBWP }
+import hda_abi.verbs { REG_RINTCNT, REG_RIRBCTL, REG_RIRBSIZE, RIRBCTL_RUN, RIRBWP_RPRST }
+import hda_abi.verbs { RIRBSIZE_256, RIRB_ENTRIES, RIRB_ENTRY_BYTES, REG_ICW, REG_IRR, REG_ICS }
+import hda_abi.verbs { ICS_ICB, ICS_IRV, ICS_IRV_CLEAR, Verb, Param, codec_command }
+import hda_abi.verbs { get_parameters, get_connection_list_entry, get_config_default }
+import hda_abi.caps { WidgetType, widget_type, is_pin_complex, NodeRange, node_range }
+import hda_abi.caps { WCAP_STEREO, WCAP_IN_AMP, WCAP_OUT_AMP, WCAP_DIGITAL, WCAP_CONN_LIST }
+import hda_abi.caps { AmpCaps, amp_caps, ConnList, conn_list, short_conn, long_conn }
+import hda_abi.caps { PINCAP_IN, PINCAP_OUT, PINCAP_HP_DRIVE, PINCAP_EAPD, PINCAP_PRESENCE }
+import hda_abi.caps { PINCAP_IMP_SENSE, PINCAP_TRIGGER, PINCAP_BALANCED, PINCAP_HDMI }
+import hda_abi.caps { PINCAP_DP, PINCAP_VREF_LEVELS, PINCAP_VREF_HIZ, PINCAP_VREF_50 }
+import hda_abi.caps { PINCAP_VREF_GROUND, PINCAP_VREF_80, PINCAP_VREF_100 }
+import hda_abi.caps { PinConfig, pin_config, pin_no_presence, location_kind_name }
+import hda_abi.caps { location_geometry_name, connection_type_name, color_name }
+import hda_abi.caps { codec_name, is_audio_function_group, function_group_unsol }
 
 # ============================================================================
 # UEFI types
@@ -49,6 +77,8 @@ const BY_PROTOCOL: u64 = 2
 const EVT_TIMER: u64 = 0x80000000
 const TIMER_RELATIVE: u64 = 2
 const RESET_SHUTDOWN: u64 = 2
+const PCI_WIDTH_U8: u64 = 0
+const PCI_WIDTH_U16: u64 = 1
 const PCI_WIDTH_U32: u64 = 2
 
 [[callconv = "win64"]]
@@ -963,6 +993,772 @@ fn dump_pci(top: u64) -> i32
     return 0
 
 # ============================================================================
+# HD Audio codecs
+# ============================================================================
+#
+# Codecs sit behind an HDA controller's command interface, not in PCI config
+# space. For each class 04:03 function this maps BAR0, takes the controller
+# out of reset, reads STATESTS for the codec addresses, and asks each codec
+# for its function groups and widgets. The Immediate Command interface is
+# tried first; a controller that never answers there gets a CORB/RIRB ring
+# in one page from AllocatePages. The controller is left in reset.
+#
+# The Buf helpers and the UEFI protocol handle are this app's raw-pointer
+# boundary (the boot-services ABI), so the dump code passes them as they
+# are, like the ACPI and PCI steps. The rings are memory the controller DMA
+# reads, so they are read and written through volatile_load/volatile_store.
+
+const PCI_CLASS_AUDIO: u32 = 0x04
+const PCI_SUBCLASS_HDA: u32 = 0x03
+const PCI_COMMAND_MEMORY: u32 = 1 << 1
+const PCI_COMMAND_MASTER: u32 = 1 << 2
+const PCI_BAR_IO: u32 = 0x1
+const PCI_BAR_MEMORY_MASK: u32 = 0xFFFFFFF0
+const PCI_BAR_TYPE_MASK: u32 = 0x6
+const PCI_BAR_TYPE_64: u32 = 0x4
+const PCI_HEADER_MULTIFUNCTION: u32 = 1 << 23
+
+const EFI_ALLOCATE_ANY_PAGES: u64 = 0
+const HDA_PAGE_BYTES: u64 = 4096
+const HDA_RIRB_OFFSET: u64 = 1024
+const HDA_POLLS: u32 = 20000
+const HDA_POLL_US: u64 = 10                 # 200 ms
+const HDA_DETECT_POLLS: u32 = 500
+const HDA_DETECT_US: u64 = 1000             # 500 ms
+
+# BAR0's window, reached through the root bridge's memory access, and the
+# command path: `page` is zero for the Immediate Command interface and the
+# AllocatePages address of the CORB/RIRB rings otherwise.
+struct HdaIo
+    rb: *EfiPciRootBridgeIo               # the UEFI protocol that decodes BAR addresses
+    bar: u64
+    page: u64
+    corb_wp: u32
+    rirb_rp: u32
+
+# A PCI function's address, as config space and the dump's file names use it.
+struct PciAddr
+    seg: u64
+    bus: u64
+    dev: u64
+    func: u64
+
+fn stall_us(us: u64)
+    (g_bs.stall as EfiFn1)(us)
+
+fn pci_write32(rb: *EfiPciRootBridgeIo, bus: u64, dev: u64, func: u64, reg: u64, value: u32) -> bool
+    var addr: u64 = (bus << 24) | (dev << 16) | (func << 8)
+    if reg < 256
+        addr = addr | reg
+    else
+        addr = addr | (reg << 32)
+    var v: u32 = value
+    return (rb.pci_write as EfiFn5)(rb as u64, PCI_WIDTH_U32, addr, 1, @v as u64) == EFI_SUCCESS
+
+fn hda_rd32(io: @&HdaIo, off: u64) -> u32
+    var v: u32 = 0
+    (io.rb.mem_read as EfiFn5)(io.rb as u64, PCI_WIDTH_U32, io.bar + off, 1, @v as u64)
+    v
+
+fn hda_rd16(io: @&HdaIo, off: u64) -> u16
+    var v: u16 = 0
+    (io.rb.mem_read as EfiFn5)(io.rb as u64, PCI_WIDTH_U16, io.bar + off, 1, @v as u64)
+    v
+
+fn hda_rd8(io: @&HdaIo, off: u64) -> u8
+    var v: u8 = 0
+    (io.rb.mem_read as EfiFn5)(io.rb as u64, PCI_WIDTH_U8, io.bar + off, 1, @v as u64)
+    v
+
+fn hda_wr32(io: @&HdaIo, off: u64, value: u32)
+    var v: u32 = value
+    (io.rb.mem_write as EfiFn5)(io.rb as u64, PCI_WIDTH_U32, io.bar + off, 1, @v as u64)
+
+fn hda_wr16(io: @&HdaIo, off: u64, value: u16)
+    var v: u16 = value
+    (io.rb.mem_write as EfiFn5)(io.rb as u64, PCI_WIDTH_U16, io.bar + off, 1, @v as u64)
+
+fn hda_wr8(io: @&HdaIo, off: u64, value: u8)
+    var v: u8 = value
+    (io.rb.mem_write as EfiFn5)(io.rb as u64, PCI_WIDTH_U8, io.bar + off, 1, @v as u64)
+
+# Wait until the controller is not busy with an immediate command. ICS is
+# a 16-bit register (the same width QEMU models).
+fn hda_ic_idle(io: @&HdaIo) -> bool
+    var n: u32 = 0
+    while n < HDA_POLLS
+        if (hda_rd16(io, REG_ICS) & (ICS_ICB as u16)) == 0
+            return true
+        stall_us(HDA_POLL_US)
+        n = n + 1
+    return false
+
+# One command through the Immediate Command registers, or None when ICS
+# never reports a response (the reason the CORB path exists). Software
+# writes ICW, then sets ICS.ICB to start it; the controller clears ICB and
+# sets ICS.IRV with the reply in IRR.
+fn hda_immediate(io: @&HdaIo, cmd: u32) -> Option<u32>
+    if not hda_ic_idle(io)
+        return None
+    hda_wr16(io, REG_ICS, ICS_IRV_CLEAR as u16)
+    hda_wr32(io, REG_ICW, cmd)
+    hda_wr16(io, REG_ICS, ICS_ICB as u16)
+    var n: u32 = 0
+    while n < HDA_POLLS
+        let status: u16 = hda_rd16(io, REG_ICS)
+        if (status & (ICS_ICB as u16)) == 0 and (status & (ICS_IRV as u16)) != 0
+            let response: u32 = hda_rd32(io, REG_IRR)
+            hda_wr16(io, REG_ICS, ICS_IRV_CLEAR as u16)
+            return Some(response)
+        stall_us(HDA_POLL_US)
+        n = n + 1
+    return None
+
+fn hda_wait_crst(io: @&HdaIo) -> bool
+    var n: u32 = 0
+    while n < HDA_POLLS
+        if (hda_rd32(io, REG_GCTL) & GCTL_CRST) != 0
+            return true
+        stall_us(HDA_POLL_US)
+        n = n + 1
+    return false
+
+# One page holds the 256-entry CORB (1 KiB) and the 256-entry RIRB (2 KiB).
+fn hda_corb_setup(io: @&HdaIo) -> bool
+    var page: u64 = 0
+    let allocate: EfiFn4 = g_bs.allocate_pages as EfiFn4
+    let alloc: u64 = allocate(EFI_ALLOCATE_ANY_PAGES, EFI_LOADER_DATA, 1, @page as u64)
+    if alloc != EFI_SUCCESS
+        let e: *Buf = line_reset()
+        buf_str(e, "  hda: CORB AllocatePages failed ")
+        buf_hex(e, alloc)
+        buf_ch(e, 10)
+        say_buf(e)
+        return false
+    for i in 0..HDA_PAGE_BYTES
+        volatile_store((page + i) as *u8, 0)
+    io.page = page
+    io.corb_wp = 0
+    io.rirb_rp = 0
+    hda_wr32(io, REG_CORBLBASE, page as u32)
+    hda_wr32(io, REG_CORBUBASE, (page >> 32) as u32)
+    hda_wr8(io, REG_CORBSIZE, CORBSIZE_256)
+    hda_wr16(io, REG_CORBRP, CORBRP_RPRST)
+    stall_us(1000)
+    hda_wr16(io, REG_CORBRP, 0)
+    hda_wr16(io, REG_CORBWP, 0)
+    hda_wr16(io, REG_CORBRP, 0)
+    hda_wr16(io, REG_CORBWP, 0)
+    hda_wr8(io, REG_CORBCTL, CORBCTL_RUN)
+    hda_wr32(io, REG_RIRBLBASE, (page + HDA_RIRB_OFFSET) as u32)
+    hda_wr32(io, REG_RIRBUBASE, ((page + HDA_RIRB_OFFSET) >> 32) as u32)
+    hda_wr8(io, REG_RIRBSIZE, RIRBSIZE_256)
+    hda_wr16(io, REG_RIRBWP, RIRBWP_RPRST)
+    hda_wr16(io, REG_RIRBWP, 0)
+    hda_wr16(io, REG_RINTCNT, 1)
+    hda_wr8(io, REG_RIRBCTL, RIRBCTL_RUN)
+    return true
+
+fn hda_corb_teardown(io: @&HdaIo)
+    hda_wr8(io, REG_CORBCTL, 0)
+    hda_wr8(io, REG_RIRBCTL, 0)
+    if io.page != 0
+        (g_bs.free_pages as EfiFn2)(io.page, 1)
+        io.page = 0
+
+# One command through the CORB, waiting for the next RIRB entry. CORBWP is
+# the index of the last command written, so the slot advances before the
+# command is stored, as the controller reads from CORBRP+1 through CORBWP.
+fn hda_corb_command(io: @&HdaIo, cmd: u32) -> Option<u32>
+    io.corb_wp = (io.corb_wp + 1) % CORB_ENTRIES
+    let slot: u64 = io.page + (io.corb_wp as u64) * CORB_ENTRY_BYTES
+    volatile_store(slot as *u32, cmd)
+    hda_wr16(io, REG_CORBWP, io.corb_wp as u16)
+    var n: u32 = 0
+    while n < HDA_POLLS
+        let wp: u32 = (hda_rd16(io, REG_RIRBWP) & 0xFF) as u32
+        if wp != io.rirb_rp
+            let next: u32 = (io.rirb_rp + 1) & 0xFF
+            let entry: u64 = io.page + HDA_RIRB_OFFSET + (next as u64) * RIRB_ENTRY_BYTES
+            let response: u32 = volatile_load(entry as *u32)
+            io.rirb_rp = next
+            return Some(response)
+        stall_us(HDA_POLL_US)
+        n = n + 1
+    return None
+
+fn hda_command(io: @&HdaIo, cmd: u32) -> Option<u32>
+    if io.page == 0
+        return hda_immediate(io, cmd)
+    return hda_corb_command(io, cmd)
+
+# One command, recorded as a verb/response pair in the codec's .bin.
+fn hda_record(io: @&HdaIo, bin: *Buf, cmd: u32) -> Option<u32>
+    let response: Option<u32> = hda_command(io, cmd)
+    buf_u32le(bin, cmd)
+    match response
+        Some(v) =>
+            buf_u32le(bin, v)
+            Some(v)
+        None =>
+            buf_u32le(bin, 0xFFFFFFFF)
+            None
+
+fn codec_param(io: @&HdaIo, bin: *Buf, cad: u8, nid: u8, param: Param) -> Option<u32>
+    hda_record(io, bin, get_parameters(cad, nid, param))
+
+fn codec_verb0(io: @&HdaIo, bin: *Buf, cad: u8, nid: u8, verb: Verb) -> Option<u32>
+    hda_record(io, bin, codec_command(cad, nid, verb, 0))
+
+# A little-endian u32 into a buffer (the .bin's record field).
+fn buf_u32le(b: *Buf, v: u32) -> i32
+    var bytes: [4]u8
+    bytes[0] = (v & 0xFF) as u8
+    bytes[1] = ((v >> 8) & 0xFF) as u8
+    bytes[2] = ((v >> 16) & 0xFF) as u8
+    bytes[3] = ((v >> 24) & 0xFF) as u8
+    return buf_bytes(b, @bytes[0], 4)
+
+fn hda_print_pincap(t: *Buf, caps: u32)
+    buf_str(t, "  Pincap 0x")
+    buf_hexw(t, caps as u64, 8)
+    buf_str(t, ":")
+    if (caps & PINCAP_IN) != 0
+        buf_str(t, " IN")
+    if (caps & PINCAP_OUT) != 0
+        buf_str(t, " OUT")
+    if (caps & PINCAP_HP_DRIVE) != 0
+        buf_str(t, " HP")
+    if (caps & PINCAP_EAPD) != 0
+        buf_str(t, " EAPD")
+    if (caps & PINCAP_PRESENCE) != 0
+        buf_str(t, " Detect")
+    if (caps & PINCAP_IMP_SENSE) != 0
+        buf_str(t, " ImpSense")
+    if (caps & PINCAP_TRIGGER) != 0
+        buf_str(t, " Trigger")
+    if (caps & PINCAP_BALANCED) != 0
+        buf_str(t, " Balanced")
+    if (caps & PINCAP_HDMI) != 0
+        buf_str(t, " HDMI")
+    if (caps & PINCAP_DP) != 0
+        buf_str(t, " DP")
+    buf_ch(t, 10)
+    if (caps & PINCAP_VREF_LEVELS) != 0
+        buf_str(t, "    Vref caps:")
+        if (caps & PINCAP_VREF_HIZ) != 0
+            buf_str(t, " HIZ")
+        if (caps & PINCAP_VREF_50) != 0
+            buf_str(t, " 50")
+        if (caps & PINCAP_VREF_GROUND) != 0
+            buf_str(t, " GRD")
+        if (caps & PINCAP_VREF_80) != 0
+            buf_str(t, " 80")
+        if (caps & PINCAP_VREF_100) != 0
+            buf_str(t, " 100")
+        buf_ch(t, 10)
+
+fn hda_print_pin_default(t: *Buf, value: u32)
+    let c: PinConfig = pin_config(value)
+    buf_str(t, "  Pin Default 0x")
+    buf_hexw(t, value as u64, 8)
+    buf_str(t, ": [")
+    buf_str(t, c.port.name())
+    buf_str(t, "] ")
+    match c.device
+        Some(d) =>
+            buf_str(t, d.name())
+        None =>
+            buf_str(t, "Reserved")
+    buf_str(t, " at ")
+    buf_str(t, location_kind_name(c.location))
+    buf_ch(t, 32)
+    buf_str(t, location_geometry_name(c.location))
+    buf_ch(t, 10)
+    buf_str(t, "    Conn = ")
+    buf_str(t, connection_type_name(c.connection_type))
+    buf_str(t, ", Color = ")
+    buf_str(t, color_name(c.color))
+    buf_ch(t, 10)
+    buf_str(t, "    DefAssociation = 0x")
+    buf_hexw(t, c.association as u64, 1)
+    buf_str(t, ", Sequence = 0x")
+    buf_hexw(t, c.sequence as u64, 1)
+    if pin_no_presence(c.misc)
+        buf_str(t, "\n    Misc = NO_PRESENCE")
+    buf_ch(t, 10)
+
+# One amplifier's capability line, for `param` (AmpInCaps or AmpOutCaps).
+fn hda_print_amp(io: @&HdaIo, t: *Buf, bin: *Buf, cad: u8, wid: u8, param: Param, label: StrView)
+    buf_str(t, "  ")
+    buf_str(t, label)
+    match codec_param(io, bin, cad, wid, param)
+        Some(v) =>
+            let a: AmpCaps = amp_caps(v)
+            buf_str(t, " caps: ofs=0x")
+            buf_hexw(t, a.offset as u64, 2)
+            buf_str(t, ", nsteps=0x")
+            buf_hexw(t, a.steps as u64, 2)
+            buf_str(t, ", stepsize=0x")
+            buf_hexw(t, a.step_size as u64, 2)
+            buf_str(t, ", mute=")
+            buf_dec(t, if a.mute then 1 else 0)
+            buf_ch(t, 10)
+        None =>
+            buf_str(t, " caps: N/A\n")
+
+# Print up to four short-form ids from one connection-list response; the
+# value is how many ids remain to print.
+fn hda_conn_short(t: *Buf, resp: u32, left: u32) -> u32
+    var k: u8 = 0
+    var remaining: u32 = left
+    while k < 4 and remaining > 0
+        buf_str(t, "0x")
+        buf_hexw(t, short_conn(resp, k) as u64, 2)
+        buf_ch(t, 32)
+        remaining = remaining - 1
+        k = k + 1
+    remaining
+
+# Print up to two long-form ids from one connection-list response.
+fn hda_conn_long(t: *Buf, resp: u32, left: u32) -> u32
+    var k: u8 = 0
+    var remaining: u32 = left
+    while k < 2 and remaining > 0
+        buf_str(t, "0x")
+        buf_hexw(t, long_conn(resp, k) as u64, 4)
+        buf_ch(t, 32)
+        remaining = remaining - 1
+        k = k + 1
+    remaining
+
+# Every id of a connection list, four or two per response group.
+fn hda_print_conn_entries(io: @&HdaIo, t: *Buf, bin: *Buf, cad: u8, wid: u8, list: ConnList)
+    var left: u32 = list.count as u32
+    var group: u8 = 0
+    while left > 0
+        match hda_record(io, bin, get_connection_list_entry(cad, wid, group))
+            Some(resp) =>
+                if list.long
+                    left = hda_conn_long(t, resp, left)
+                else
+                    left = hda_conn_short(t, resp, left)
+            None =>
+                left = 0
+        group = group + 1
+
+fn hda_print_connections(io: @&HdaIo, t: *Buf, bin: *Buf, cad: u8, wid: u8)
+    match codec_param(io, bin, cad, wid, Param.ConnectionListLength)
+        Some(v) =>
+            let list: ConnList = conn_list(v)
+            buf_str(t, "  Connection: ")
+            buf_dec(t, list.count as u64)
+            buf_ch(t, 10)
+            buf_str(t, "     ")
+            hda_print_conn_entries(io, t, bin, cad, wid, list)
+            buf_ch(t, 10)
+        None =>
+            buf_str(t, "  Connection: ?\n")
+
+# A pin complex's pin capabilities and default configuration.
+fn hda_print_pin(io: @&HdaIo, t: *Buf, bin: *Buf, cad: u8, wid: u8)
+    match codec_param(io, bin, cad, wid, Param.PinCaps)
+        Some(caps) =>
+            hda_print_pincap(t, caps)
+        None =>
+            pass
+    match codec_verb0(io, bin, cad, wid, Verb.GetConfigDefault)
+        Some(value) =>
+            hda_print_pin_default(t, value)
+        None =>
+            pass
+
+fn hda_print_node(io: @&HdaIo, t: *Buf, bin: *Buf, cad: u8, wid: u8, caps: u32)
+    buf_str(t, "Node 0x")
+    buf_hexw(t, wid as u64, 2)
+    buf_str(t, " [")
+    match widget_type(caps)
+        Some(kind) =>
+            buf_str(t, kind.name())
+        None =>
+            buf_str(t, "Reserved Widget")
+    buf_str(t, "] wcaps ")
+    buf_hex(t, caps as u64)
+    buf_str(t, ":")
+    if (caps & WCAP_STEREO) != 0
+        buf_str(t, " Stereo")
+    else
+        buf_str(t, " Mono")
+    if (caps & WCAP_IN_AMP) != 0
+        buf_str(t, " Amp-In")
+    if (caps & WCAP_OUT_AMP) != 0
+        buf_str(t, " Amp-Out")
+    if (caps & WCAP_DIGITAL) != 0
+        buf_str(t, " Digital")
+    buf_ch(t, 10)
+    if (caps & WCAP_IN_AMP) != 0
+        hda_print_amp(io, t, bin, cad, wid, Param.AmpInCaps, "Amp-In")
+    if (caps & WCAP_OUT_AMP) != 0
+        hda_print_amp(io, t, bin, cad, wid, Param.AmpOutCaps, "Amp-Out")
+    if (caps & WCAP_CONN_LIST) != 0
+        hda_print_connections(io, t, bin, cad, wid)
+    if is_pin_complex(caps)
+        hda_print_pin(io, t, bin, cad, wid)
+
+# A codec's identity lines, as Linux prints them.
+fn hda_write_header(io: @&HdaIo, txt: *Buf, bin: *Buf, cad: u8, vendor: u32)
+    buf_str(txt, "Codec: ")
+    match codec_name(vendor)
+        Some(n) =>
+            buf_str(txt, n)
+        None =>
+            buf_str(txt, "vendor 0x")
+            buf_hexw(txt, (vendor >> 16) as u64, 4)
+            buf_str(txt, " device 0x")
+            buf_hexw(txt, (vendor & 0xFFFF) as u64, 4)
+    buf_ch(txt, 10)
+    buf_str(txt, "Address: ")
+    buf_dec(txt, cad as u64)
+    buf_ch(txt, 10)
+    buf_str(txt, "Vendor Id: 0x")
+    buf_hexw(txt, vendor as u64, 8)
+    buf_ch(txt, 10)
+    let subsystem: u32 = codec_param(io, bin, cad, 0, Param.SubsystemId).unwrap_or(0)
+    buf_str(txt, "Subsystem Id: 0x")
+    buf_hexw(txt, subsystem as u64, 8)
+    buf_ch(txt, 10)
+    let revision: u32 = codec_param(io, bin, cad, 0, Param.RevisionId).unwrap_or(0)
+    buf_str(txt, "Revision Id: 0x")
+    buf_hexw(txt, (revision & 0xFFFFFF) as u64, 6)
+    buf_ch(txt, 10)
+
+# Write a codec's .txt and .bin under hda/.
+fn hda_write_files(dir: u64, addr: PciAddr, cad: u8, txt: *Buf, bin: *Buf) -> bool
+    let name: *Buf = line_reset()
+    buf_hexw(name, addr.bus, 2)
+    buf_ch(name, 45)
+    buf_hexw(name, addr.dev, 2)
+    buf_ch(name, 45)
+    buf_hexw(name, addr.func, 1)
+    buf_str(name, "-codec")
+    buf_dec(name, cad as u64)
+    let stem: u64 = name.len
+    buf_str(name, ".txt")
+    let wrote_txt: bool = write_file(dir, "hda/", name.ptr, name.len, txt.ptr, txt.len)
+    name.len = stem
+    buf_str(name, ".bin")
+    let wrote_bin: bool = write_file(dir, "hda/", name.ptr, name.len, bin.ptr, bin.len)
+    wrote_txt and wrote_bin
+
+# Enumerate one codec's function groups and widgets into txt and bin.
+fn hda_dump_codec(io: @&HdaIo, dir: u64, addr: PciAddr, cad: u8) -> bool
+    var bin: Buf
+    if buf_init(@bin, 4096) != 0
+        return false
+    let vendor: u32 = codec_param(io, @bin, cad, 0, Param.VendorId).unwrap_or(0)
+    if vendor == 0
+        pool_free(bin.ptr)
+        let b: *Buf = line_reset()
+        buf_str(b, "  hda: codec ")
+        buf_dec(b, cad as u64)
+        buf_str(b, " did not answer; skipped\n")
+        say_buf(b)
+        return false
+    var txt: Buf
+    buf_init(@txt, 8192)
+    hda_write_header(io, @txt, @bin, cad, vendor)
+
+    let root_count: u32 = codec_param(io, @bin, cad, 0, Param.NodeCount).unwrap_or(0)
+    let root_range: NodeRange = node_range(root_count)
+    var fg_nid: [16]u8
+    var fg_type: [16]u32
+    var fg_start: [16]u8
+    var fg_widgets: [16]u16
+    var fg_count: i64 = 0
+    var nid: u32 = root_range.start as u32
+    var groups: u32 = root_range.count as u32
+    if groups == 0
+        groups = 16
+    var seen: u32 = 0
+    while nid <= 255 and fg_count < 16 and seen < groups
+        let kind: u32 = match codec_param(io, @bin, cad, nid as u8, Param.FunctionGroupType)
+            Some(v) => v
+            None => 0
+        if (kind & 0xFF) == 0 or (kind & 0xFF) > 0x0F
+            break
+        if is_audio_function_group(kind)
+            fg_nid[fg_count] = nid as u8
+            fg_type[fg_count] = kind
+            let nodes: Option<u32> = codec_param(io, @bin, cad, nid as u8, Param.NodeCount)
+            let range: NodeRange = node_range(nodes.unwrap_or(0))
+            fg_start[fg_count] = range.start
+            fg_widgets[fg_count] = range.count
+            fg_count = fg_count + 1
+        nid = nid + 1
+        seen = seen + 1
+    if fg_count == 0
+        buf_str(@txt, "No Function Group found\n")
+    for f in 0..fg_count
+        if f == 0
+            buf_str(@txt, "AFG Function Id: 0x")
+            buf_hexw(@txt, fg_nid[0] as u64, 2)
+            buf_str(@txt, " (unsol ")
+            buf_dec(@txt, if function_group_unsol(fg_type[0]) then 1 else 0)
+            buf_str(@txt, ")\n")
+        else
+            buf_str(@txt, "Function Group 0x")
+            buf_hexw(@txt, fg_nid[f] as u64, 2)
+            buf_ch(@txt, 10)
+        let lo: u32 = fg_start[f] as u32
+        var hi: u32 = 255
+        if fg_widgets[f] > 0
+            hi = lo + (fg_widgets[f] as u32) - 1
+        else if f + 1 < fg_count
+            let next_start: u32 = fg_start[f + 1] as u32
+            if next_start > 0
+                hi = next_start - 1
+        var wid: u32 = lo
+        while lo > 0 and wid <= hi and wid <= 255
+            let nodes: Option<u32> = codec_param(io, @bin, cad, wid as u8, Param.AudioWidgetCaps)
+            let caps: u32 = nodes.unwrap_or(0xFFFFFFFF)
+            if caps == 0xFFFFFFFF
+                break
+            # With no widget count, an unpopulated node after the first
+            # returns zero and ends the group.
+            if caps == 0 and fg_widgets[f] == 0 and wid > lo
+                break
+            hda_print_node(io, @txt, @bin, cad, wid as u8, caps)
+            wid = wid + 1
+
+    let wrote: bool = hda_write_files(dir, addr, cad, @txt, @bin)
+    pool_free(txt.ptr)
+    pool_free(bin.ptr)
+    let b: *Buf = line_reset()
+    buf_str(b, "  hda: ")
+    buf_hexw(b, addr.seg, 4)
+    buf_ch(b, 58)
+    buf_hexw(b, addr.bus, 2)
+    buf_ch(b, 58)
+    buf_hexw(b, addr.dev, 2)
+    buf_ch(b, 46)
+    buf_hexw(b, addr.func, 1)
+    buf_str(b, " codec ")
+    buf_dec(b, cad as u64)
+    buf_str(b, ": vendor 0x")
+    buf_hexw(b, (vendor >> 16) as u64, 4)
+    buf_ch(b, 58)
+    buf_hexw(b, (vendor & 0xFFFF) as u64, 4)
+    buf_ch(b, 10)
+    say_buf(b)
+    wrote
+
+# Reset one HDA controller, dump every codec it reports, leave it in reset.
+fn hda_dump_controller(rb: *EfiPciRootBridgeIo, dir: u64, addr: PciAddr) -> u64
+    let seg: u64 = addr.seg
+    let bus: u64 = addr.bus
+    let dev: u64 = addr.dev
+    let func: u64 = addr.func
+    var bar_lo: u32 = 0
+    if not pci_read32(rb, bus, dev, func, 0x10, @bar_lo as *u8)
+        return 0
+    if (bar_lo & PCI_BAR_IO) != 0
+        say("  hda: BAR0 is I/O space, not memory; skipped\n")
+        return 0
+    var bar: u64 = (bar_lo & PCI_BAR_MEMORY_MASK) as u64
+    if (bar_lo & PCI_BAR_TYPE_MASK) == PCI_BAR_TYPE_64
+        var bar_hi: u32 = 0
+        if pci_read32(rb, bus, dev, func, 0x14, @bar_hi as *u8)
+            bar = bar | ((bar_hi as u64) << 32)
+    if bar == 0
+        say("  hda: BAR0 is zero; skipped\n")
+        return 0
+    var command: u32 = 0
+    if pci_read32(rb, bus, dev, func, 0x04, @command as *u8)
+        let want: u32 = command | PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER
+        if want != command
+            pci_write32(rb, bus, dev, func, 0x04, want)
+    var io = HdaIo { rb: rb, bar: bar, page: 0, corb_wp: 0, rirb_rp: 0 }
+    let gcap: u16 = hda_rd16(@&io, REG_GCAP)
+    let vmin: u8 = hda_rd8(@&io, REG_VMIN)
+    let vmaj: u8 = hda_rd8(@&io, REG_VMAJ)
+    let dbg: *Buf = line_reset()
+    buf_str(dbg, "  hda: ")
+    buf_hexw(dbg, seg, 4)
+    buf_ch(dbg, 58)
+    buf_hexw(dbg, bus, 2)
+    buf_ch(dbg, 58)
+    buf_hexw(dbg, dev, 2)
+    buf_ch(dbg, 46)
+    buf_hexw(dbg, func, 1)
+    buf_str(dbg, " bar ")
+    buf_hex(dbg, bar)
+    buf_str(dbg, " GCAP 0x")
+    buf_hexw(dbg, gcap as u64, 4)
+    buf_str(dbg, " v")
+    buf_dec(dbg, vmaj as u64)
+    buf_ch(dbg, 46)
+    buf_dec(dbg, vmin as u64)
+    buf_ch(dbg, 10)
+    say_buf(dbg)
+    # Take the controller through a reset cycle: firmware may leave it in
+    # reset (CRST clear), and a codec announces itself in STATESTS only
+    # after the link comes up.
+    hda_wr32(@&io, REG_GCTL, 0)
+    stall_us(2000)
+    hda_wr32(@&io, REG_GCTL, GCTL_CRST)
+    if not hda_wait_crst(@&io)
+        say("  hda: controller never left reset\n")
+        hda_wr32(@&io, REG_GCTL, 0)
+        return 0
+    var statests: u16 = 0
+    var polls: u32 = 0
+    while polls < HDA_DETECT_POLLS
+        statests = hda_rd16(@&io, REG_STATESTS) & STATESTS_CODECS
+        if statests != 0
+            break
+        stall_us(HDA_DETECT_US)
+        polls = polls + 1
+    if statests == 0
+        say("  hda: no codec answered after reset\n")
+        hda_wr32(@&io, REG_GCTL, 0)
+        return 0
+    var cad: u8 = 0
+    while cad <= MAX_CODEC_ADDRESS and (((statests as u32) >> (cad as u32)) & 1) == 0
+        cad = cad + 1
+    let first_cad: u8 = cad
+    var path: StrView = "immediate"
+    var usable: bool = false
+    match hda_immediate(@&io, get_parameters(first_cad, 0, Param.VendorId))
+        Some(_) =>
+            usable = true
+        None =>
+            usable = false
+    if not usable
+        if hda_corb_setup(@&io)
+            path = "corb"
+        else
+            say("  hda: no command interface answered\n")
+            hda_wr32(@&io, REG_GCTL, 0)
+            return 0
+    var codecs: u64 = 0
+    cad = 0
+    while cad <= MAX_CODEC_ADDRESS
+        if (((statests as u32) >> (cad as u32)) & 1) != 0
+            if hda_dump_codec(@&io, dir, addr, cad)
+                codecs = codecs + 1
+        cad = cad + 1
+    if io.page != 0
+        hda_corb_teardown(@&io)
+    hda_wr32(@&io, REG_GCTL, 0)
+    let b: *Buf = line_reset()
+    buf_str(b, "  hda: ")
+    buf_hexw(b, bus, 2)
+    buf_ch(b, 58)
+    buf_hexw(b, dev, 2)
+    buf_ch(b, 46)
+    buf_hexw(b, func, 1)
+    buf_str(b, " ")
+    buf_dec(b, codecs)
+    buf_str(b, " codec(s), ")
+    buf_str(b, path)
+    buf_str(b, "\n")
+    say_buf(b)
+    return codecs
+
+# The HDA controllers and codecs found at one scan level, so each level
+# returns a count without an out-parameter.
+struct HdaScan
+    controllers: u64
+    codecs: u64
+
+# Probe one function's class and, when it is an HDA controller, dump it.
+fn hda_probe_function(rb: *EfiPciRootBridgeIo, dir: u64, at: PciAddr) -> HdaScan
+    var found = HdaScan { controllers: 0, codecs: 0 }
+    var class_rev: u32 = 0
+    if pci_read32(rb, at.bus, at.dev, at.func, 0x08, @class_rev as *u8)
+        let base: u32 = (class_rev >> 24) & 0xFF
+        let sub: u32 = (class_rev >> 16) & 0xFF
+        if base == PCI_CLASS_AUDIO and sub == PCI_SUBCLASS_HDA
+            found.controllers = 1
+            found.codecs = hda_dump_controller(rb, dir, at)
+    found
+
+# True when a device's function 0 header says it has more than one function.
+fn hda_multifunction(rb: *EfiPciRootBridgeIo, bus: u64, dev: u64) -> bool
+    var header: u32 = 0
+    if pci_read32(rb, bus, dev, 0, 0x0C, @header as *u8)
+        return (header & PCI_HEADER_MULTIFUNCTION) != 0
+    false
+
+# Walk one PCI device's functions, honouring the multi-function bit.
+fn hda_scan_device(rb: *EfiPciRootBridgeIo, dir: u64, at: PciAddr) -> HdaScan
+    var found = HdaScan { controllers: 0, codecs: 0 }
+    var func: u64 = 0
+    var nfunc: u64 = 8
+    while func < nfunc
+        var id: u32 = 0xFFFFFFFF
+        let ok: bool = pci_read32(rb, at.bus, at.dev, func, 0, @id as *u8)
+        if not ok or (id & 0xFFFF) == 0xFFFF
+            if func == 0
+                nfunc = 0
+        else
+            let one_at = PciAddr { seg: at.seg, bus: at.bus, dev: at.dev, func: func }
+            let one = hda_probe_function(rb, dir, one_at)
+            found.controllers = found.controllers + one.controllers
+            found.codecs = found.codecs + one.codecs
+            if func == 0 and not hda_multifunction(rb, at.bus, at.dev)
+                nfunc = 1
+        func = func + 1
+    found
+
+# Walk every bus a root bridge decodes.
+fn hda_scan_root(rb: *EfiPciRootBridgeIo, dir: u64, seg: u64) -> HdaScan
+    var found = HdaScan { controllers: 0, codecs: 0 }
+    var lo: u64 = 0
+    var hi: u64 = 0
+    bus_range(rb, @lo, @hi)
+    for bus in lo..(hi + 1)
+        for dev in 0..32
+            let at = PciAddr { seg: seg, bus: bus, dev: dev, func: 0 }
+            let one = hda_scan_device(rb, dir, at)
+            found.controllers = found.controllers + one.controllers
+            found.codecs = found.codecs + one.codecs
+    found
+
+fn dump_hda(top: u64)
+    var n: u64 = 0
+    var handles: u64 = 0
+    let locate: EfiFn5 = g_bs.locate_handle_buffer as EfiFn5
+    if locate(BY_PROTOCOL, @guid_root_bridge as u64, 0, @n as u64, @handles as u64) != EFI_SUCCESS
+        say("  hda: no PCI Root Bridge I/O protocol\n")
+        return
+    let dir: u64 = open_dir_sv(top, "hda")
+    if dir == 0
+        say("  hda: cannot create the hda directory\n")
+        pool_free(handles as *u8)
+        return
+    var controllers: u64 = 0
+    var codecs: u64 = 0
+    let handle: EfiFn3 = g_bs.handle_protocol as EfiFn3
+    for h in 0..n
+        let hd: u64 = *((handles as *u64) + h)
+        var rbp: u64 = 0
+        if handle(hd, @guid_root_bridge as u64, @rbp as u64) == EFI_SUCCESS
+            let rb: *EfiPciRootBridgeIo = rbp as *EfiPciRootBridgeIo
+            let one = hda_scan_root(rb, dir, rb.segment_number as u64)
+            controllers = controllers + one.controllers
+            codecs = codecs + one.codecs
+    pool_free(handles as *u8)
+    close_file(dir)
+    let b: *Buf = line_reset()
+    buf_str(b, "  hda: ")
+    buf_dec(b, controllers)
+    buf_str(b, " controller(s), ")
+    buf_dec(b, codecs)
+    buf_str(b, " codec(s)\n")
+    say_buf(b)
+
+# ============================================================================
 # Graphics: GOP modes and EDID
 # ============================================================================
 
@@ -1219,6 +2015,7 @@ pub fn efi_main(image_handle: u64, system_table: *EfiSystemTable) -> u64
     dump_acpi(top)
     dump_smbios(top)
     dump_pci(top)
+    dump_hda(top)
     dump_gop(top)
     dump_memmap(top)
 

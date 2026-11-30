@@ -14,8 +14,9 @@
 #      writes left the FAT consistent, and the files are read back;
 #   5. check_dump.py validates them against what this script told QEMU:
 #      -smp (MADT CPUs), -m (SMBIOS type 17 and the memory map),
-#      -smbios type=1 strings, the q35 host bridge, the xHCI controller and a
-#      virtio-rng device, and the ACPI tables q35 always has.
+#      -smbios type=1 strings, the q35 host bridge, the xHCI controller, a
+#      virtio-rng device, the ACPI tables q35 always has, and the HD Audio
+#      codec the hda-duplex device puts behind the ich9 controller.
 #
 # Steps 2-5 run twice, each on a fresh image: QEMU's SMBIOS entry point
 # 64-bit (SMBIOS3, "_SM3_") and 32-bit (2.x, "_SM_"), so both of the app's
@@ -97,6 +98,8 @@ boot_and_check() {
         -drive if=none,id=stick,format=raw,file="$img" \
         -device usb-storage,bus=xhci.0,drive=stick,removable=on \
         -device virtio-rng-pci \
+        -device ich9-intel-hda,id=hda \
+        -device hda-duplex,bus=hda.0 \
         -vga std \
         -display none -serial file:"$serial" -monitor none \
         -no-reboot 2>"$WORK/qemu-$ep.err" &
@@ -145,7 +148,18 @@ boot_and_check() {
         --expect-smbios "product=$SMBIOS_PRODUCT" \
         --expect-smbios "serial=$SMBIOS_SERIAL" \
         --expect-acpi FACP,APIC,HPET,MCFG,DSDT,FACS \
-        --expect-pci 8086:29c0 --expect-pci 1af4:1005 --expect-pci 1b36:000d
+        --expect-pci 8086:29c0 --expect-pci 1af4:1005 --expect-pci 1b36:000d \
+        --expect-hda-vendor 1af4 \
+        --expect-hda-widget "Audio Output" \
+        --expect-hda-widget "Audio Input" \
+        --expect-hda-widget "Pin Complex" || return 1
+    # The host summary must read the codec and its pins back out.
+    python3 "$SCRIPT_DIR/dump_summary.py" "$out" > "$WORK/summary-$ep.txt" \
+        || { echo "FAIL: dump_summary.py"; return 1; }
+    grep -q "HD Audio codecs" "$WORK/summary-$ep.txt" \
+        || { echo "FAIL: dump_summary.py did not list the HD Audio codec"; return 1; }
+    grep -q "Pin 0x" "$WORK/summary-$ep.txt" \
+        || { echo "FAIL: dump_summary.py did not list a pin"; return 1; }
 }
 
 status=0

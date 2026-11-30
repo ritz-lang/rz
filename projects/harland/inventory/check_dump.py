@@ -12,6 +12,10 @@ HWINV.EFI writes \\INVENTORY\\<timestamp>\\ with:
     smbios/smbios_entry_point, smbios/DMI as /sys/firmware/dmi/tables
     memmap.bin, memmap.txt                GetMemoryMap's descriptors
     pci.bin, pci.txt                      config space of every function
+    hda/<bus>-<dev>-<fn>-codec<n>.txt/.bin every HD Audio codec behind a
+                                          class 04:03 controller, in Linux's
+                                          codec#* shape, and the raw
+                                          verb/response pairs
     gop.txt, edid-<n>.bin                 GOP modes; EDID where firmware has it
     firmware.txt                          vendor, revision, Secure Boot state
     manifest.txt                          every file and its size; written
@@ -35,6 +39,26 @@ from pathlib import Path
 
 RAM_TYPES = {1, 2, 3, 4, 5, 6, 7, 9, 10}   # loader, BS, RT code/data, conventional, ACPI
 NO_CHECKSUM = {"FACS"}
+
+# The widget-type names HWINV.EFI prints and the WCAP type field each stands
+# for (hda_abi/src/caps.ritz, Intel HDA 1.0a section 7.1.2 parameter 09h).
+HDA_WIDGET_TYPES = {
+    "Audio Output": 0x0,
+    "Audio Input": 0x1,
+    "Audio Mixer": 0x2,
+    "Audio Selector": 0x3,
+    "Pin Complex": 0x4,
+    "Power Widget": 0x5,
+    "Volume Knob": 0x6,
+    "Beep Generator": 0x7,
+    "Vendor Defined Widget": 0xF,
+}
+HDA_NODE_RE = re.compile(r"^Node 0x([0-9a-f]{2}) \[(.+?)\] wcaps 0x([0-9a-f]+):(.*)$")
+HDA_HEADER_RE = re.compile(r"^(Codec|Address|Vendor Id|Subsystem Id|Revision Id): (.*)$")
+HDA_PIN_DEFAULT_RE = re.compile(
+    r"^  Pin Default 0x([0-9a-f]{8}): \[(.+?)\] (.+?) at (Ext|Int|Sep|Other) (.+)$")
+HDA_CONNECTION_RE = re.compile(r"^  Connection: (\d+)$")
+HDA_FILE_RE = re.compile(r"^([0-9a-f]{2})-([0-9a-f]{2})-([0-9a-f])-codec(\d+)$")
 
 
 class DumpError(Exception):
@@ -283,6 +307,127 @@ class Checker:
             self.err("pci: no functions found")
         self.facts["pci"] = sorted({d.split()[1] for d in devs})
 
+    # --- HD Audio codecs ------------------------------------------------------
+
+    def hda_codec(self, stem, m, txt_path, bin_path):
+        """One codec's .txt and .bin: the name's bus/dev/fn/address agree
+        with the text, every node's wcaps type matches the type it prints,
+        every pin complex has a default configuration, and the .bin is whole
+        verb/response pairs for this codec whose first reply is the Vendor Id
+        the text prints."""
+        info = {"stem": stem, "bus": int(m[1], 16), "dev": int(m[2], 16),
+                "func": int(m[3], 16), "codec": int(m[4]), "vendor": 0,
+                "address": None, "pins": [], "types": set(), "nodes": []}
+        lines = txt_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        header = {}
+        cur = None
+        i = 0
+        while i < len(lines):
+            line = lines[i]
+            if hm := HDA_HEADER_RE.match(line):
+                header[hm[1]] = hm[2]
+            elif nm := HDA_NODE_RE.match(line):
+                nid, kind, caps = int(nm[1], 16), nm[2], int(nm[3], 16)
+                if kind in HDA_WIDGET_TYPES and ((caps >> 20) & 0xF) != HDA_WIDGET_TYPES[kind]:
+                    self.err(f"hda/{stem}: node 0x{nid:02x} says {kind!r} but "
+                             f"wcaps 0x{caps:x} has type 0x{(caps >> 20) & 0xF:x}")
+                cur = {"nid": nid, "type": kind, "caps": caps, "default": None,
+                       "connection": None}
+                info["nodes"].append(cur)
+                info["types"].add(kind)
+            elif line.startswith("  Pin Default "):
+                pm = HDA_PIN_DEFAULT_RE.match(line)
+                if not pm:
+                    self.err(f"hda/{stem}: malformed Pin Default line {line!r}")
+                elif cur is None or cur["type"] != "Pin Complex":
+                    self.err(f"hda/{stem}: Pin Default outside a pin complex")
+                else:
+                    cur["default"] = int(pm[1], 16)
+                    info["pins"].append((cur["nid"], int(pm[1], 16)))
+            elif cm := HDA_CONNECTION_RE.match(line):
+                count = int(cm[1])
+                entries = []
+                if i + 1 < len(lines) and lines[i + 1].startswith("    "):
+                    entries = re.findall(r"0x([0-9a-f]+)", lines[i + 1])
+                    i += 1
+                if cur is None:
+                    self.err(f"hda/{stem}: Connection outside a node")
+                elif len(entries) != count:
+                    self.err(f"hda/{stem}: node 0x{cur['nid']:02x} says "
+                             f"{count} connections but lists {len(entries)}")
+                else:
+                    cur["connection"] = [int(e, 16) for e in entries]
+            i += 1
+        if "Vendor Id" not in header:
+            self.err(f"hda/{stem}: no Vendor Id line")
+        else:
+            try:
+                info["vendor"] = int(header["Vendor Id"], 16)
+            except ValueError:
+                self.err(f"hda/{stem}: Vendor Id {header['Vendor Id']!r} is not hex")
+        if "Address" not in header:
+            self.err(f"hda/{stem}: no Address line")
+        else:
+            try:
+                info["address"] = int(header["Address"])
+            except ValueError:
+                self.err(f"hda/{stem}: Address {header['Address']!r} is not a number")
+            else:
+                if info["address"] != info["codec"]:
+                    self.err(f"hda/{stem}: file says codec {info['codec']}, "
+                             f"text says address {info['address']}")
+        if not info["nodes"] and not any(line.startswith("No Function Group found") for line in lines):
+            self.err(f"hda/{stem}: no nodes")
+        seen = set()
+        for node in info["nodes"]:
+            if node["nid"] in seen:
+                self.err(f"hda/{stem}: node 0x{node['nid']:02x} appears twice")
+            seen.add(node["nid"])
+            if node["type"] == "Pin Complex" and node["default"] is None:
+                self.err(f"hda/{stem}: pin complex 0x{node['nid']:02x} has no Pin Default")
+            elif node["type"] != "Pin Complex" and node["default"] is not None:
+                self.err(f"hda/{stem}: node 0x{node['nid']:02x} is not a pin but has a Pin Default")
+        data = bin_path.read_bytes()
+        if not data or len(data) % 8:
+            self.err(f"hda/{stem}.bin: {len(data)} bytes is not whole verb/response pairs")
+        else:
+            pairs = [struct.unpack_from("<II", data, off) for off in range(0, len(data), 8)]
+            addr = info["address"] if info["address"] is not None else info["codec"]
+            for cmd, _ in pairs:
+                if ((cmd >> 28) & 0xF) != addr:
+                    self.err(f"hda/{stem}.bin: a command is for codec "
+                             f"{(cmd >> 28) & 0xF}, not {addr}")
+                    break
+            cmd0, resp0 = pairs[0]
+            if (cmd0 >> 20) & 0xFF or ((cmd0 >> 8) & 0xFFF) != 0xF00 or (cmd0 & 0xFF) != 0:
+                self.err(f"hda/{stem}.bin: the first command is not Get Parameters "
+                         f"(Vendor Id) on node 0: 0x{cmd0:08x}")
+            elif resp0 != info["vendor"]:
+                self.err(f"hda/{stem}.bin: first response 0x{resp0:08x} is not the "
+                         f"text's Vendor Id 0x{info['vendor']:08x}")
+        return info
+
+    def hda(self):
+        d = self.d / "hda"
+        files = {}
+        for p in sorted(d.glob("*")) if d.is_dir() else []:
+            if p.suffix in (".txt", ".bin"):
+                files.setdefault(p.stem, {})[p.suffix[1:]] = p
+        if not files:
+            self.hda_codecs = []
+            return
+        self.hda_codecs = []
+        for stem, pair in sorted(files.items()):
+            m = HDA_FILE_RE.match(stem)
+            if not m:
+                self.err(f"hda/{stem}: name is not <bus>-<dev>-<fn>-codec<n>")
+                continue
+            if "txt" not in pair or "bin" not in pair:
+                self.err(f"hda/{stem}: missing its .txt or .bin")
+                continue
+            self.hda_codecs.append(self.hda_codec(stem, m, pair["txt"], pair["bin"]))
+        self.facts["hda"] = [f"{c['vendor']:08x}@{c['stem']}" for c in self.hda_codecs]
+
     def gop(self):
         txt = self.read("gop.txt")
         if txt is None:
@@ -341,6 +486,7 @@ class Checker:
         self.smbios()
         self.memmap()
         self.pci()
+        self.hda()
         self.gop()
         self.firmware()
         self.manifest()
@@ -355,6 +501,10 @@ def main(argv=None):
                     help="SMBIOS type 1 field (manufacturer, product, version, serial)")
     ap.add_argument("--expect-acpi", default="", help="comma-separated table names that must exist")
     ap.add_argument("--expect-pci", action="append", default=[], metavar="VVVV:DDDD")
+    ap.add_argument("--expect-hda-vendor", metavar="VVVV",
+                    help="16-bit HD Audio codec vendor id (the high half of Vendor Id)")
+    ap.add_argument("--expect-hda-widget", action="append", default=[], metavar="TYPE",
+                    help="a widget type that must appear (e.g. 'Audio Output', 'Pin Complex')")
     args = ap.parse_args(argv)
     try:
         d = find_dump_dir(args.dump)
@@ -384,6 +534,17 @@ def main(argv=None):
     for dev in args.expect_pci:
         if dev.lower() not in f.get("pci", []):
             c.err(f"pci: expected device {dev} not found (have {f.get('pci')})")
+    codecs = getattr(c, "hda_codecs", [])
+    if args.expect_hda_vendor:
+        want = int(args.expect_hda_vendor, 16)
+        found = {(i["vendor"] >> 16) for i in codecs}
+        if want not in found:
+            c.err(f"hda: no codec with vendor {want:04x} (have "
+                  + ", ".join(f"{v:04x}" for v in sorted(found)) + ")")
+    for kind in args.expect_hda_widget:
+        kinds = set().union(*(i["types"] for i in codecs)) if codecs else set()
+        if kind not in kinds:
+            c.err(f"hda: no {kind!r} widget in any codec (have {sorted(kinds)})")
     print(f"dump: {d}")
     for k, v in f.items():
         print(f"  {k}: {v}")

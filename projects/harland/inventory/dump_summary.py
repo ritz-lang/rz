@@ -14,6 +14,7 @@ not carry, so they are looked up here.
               the UEFI memory map holds
     PCI       every function in pci.txt: address, IDs, class, vendor and
               device name
+    audio     every HD Audio codec in hda/: name, Vendor Id and pins
     display   the GOP's current mode and each EDID's name and size
 
 Serial numbers and UUIDs are never printed, so the summary of a raw dump is
@@ -76,6 +77,25 @@ def _smbios(d):
         return list(check_dump.smbios_structures((d / "smbios" / "DMI").read_bytes()))
     except (OSError, check_dump.DumpError):
         return []
+
+
+def _hda(d):
+    """Each hda/*.txt as (stem, codec name, Vendor Id, address, pins), where
+    a pin is (node id, default config, port, device, location text)."""
+    codecs = []
+    for p in sorted((d / "hda").glob("*.txt")):
+        header, pins, cur = {}, [], None
+        for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
+            if hm := check_dump.HDA_HEADER_RE.match(line):
+                header[hm[1]] = hm[2]
+            elif nm := check_dump.HDA_NODE_RE.match(line):
+                cur = int(nm[1], 16)
+            elif pm := check_dump.HDA_PIN_DEFAULT_RE.match(line):
+                if cur is not None:
+                    pins.append((cur, pm[1], pm[2], pm[3], f"{pm[4]} {pm[5]}"))
+        codecs.append((p.stem, header.get("Codec", "?"), header.get("Vendor Id", "?"),
+                       header.get("Address", "?"), pins))
+    return codecs
 
 
 def summarize(d, pci_ids=None):
@@ -170,6 +190,14 @@ def summarize(d, pci_ids=None):
         cls = int(parts[3], 16)
         name = ids.name(ven, did, cls)
         out.append(f"  {parts[0]} {parts[1]}" + (f" {name}" if name else f" class {cls:06x}"))
+    hda = _hda(d)
+    if hda:
+        out.append("")
+        out.append("Audio     HD Audio codecs (hda/)")
+        for stem, name, vendor, address, pins in hda:
+            out.append(f"  {stem}: {name} (Vendor Id {vendor}, address {address})")
+            for nid, default, port, device, location in pins:
+                out.append(f"    Pin 0x{nid:02x} Default 0x{default}: [{port}] {device} at {location}")
     out.append("")
     out.append("ACPI      " + " ".join(sorted(c.facts.get("acpi", []))))
     return "\n".join(out) + "\n"

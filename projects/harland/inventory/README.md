@@ -47,6 +47,7 @@ machines can share one stick.
 | `smbios/smbios_entry_point`, `smbios/DMI` | SMBIOS3 when the firmware has it, else 2.x; same layout as `/sys/firmware/dmi/tables` |
 | `memmap.bin`, `memmap.txt` | GetMemoryMap's descriptors, raw and one line each (`type start pages attr`) |
 | `pci.bin`, `pci.txt` | config space of every function on every root bridge (PCI Root Bridge I/O). 4 KiB where extended config space answers, else 256 B. `pci.bin` records are `seg u16, bus, dev, func, 0, len u16`, then the bytes |
+| `hda/<bus>-<dev>-<fn>-codec<n>.txt`, `.bin` | every HD Audio codec behind a class 04:03 controller: Vendor Id, function groups, every widget's capabilities, connection list and amplifier caps, and each pin complex's capabilities and default configuration, in the shape of Linux's `/proc/asound/card*/codec#*` so the two can be diffed. The `.bin` is the raw verb/response pairs the dump read |
 | `gop.txt`, `edid-<n>.bin` | GOP modes and the current mode; EDID (active, else discovered) per GOP handle |
 | `firmware.txt` | vendor, firmware revision, UEFI revision, `SecureBoot`, `SetupMode`, every configuration-table GUID |
 | `hwinv.log` | what each step did |
@@ -68,17 +69,22 @@ python3 projects/harland/inventory/check_dump.py out/
   names, telling an instance number from a digit in the signature (`DBG2`,
   `TPM2`);
 - the SMBIOS entry point and structure table;
-- the memory map, PCI, GOP, each EDID block's checksum, and the manifest.
+- the memory map, PCI, GOP, each EDID block's checksum, and the manifest;
+- each HD Audio codec: its file name against its Address, every node's
+  `wcaps` type against the name it prints, a default configuration on every
+  pin complex, and that the `.bin` is whole verb/response pairs for this
+  codec whose first reply is the Vendor Id the text prints.
 
 `--expect-cpus`, `--expect-mem-mib`, `--expect-smbios field=value`,
-`--expect-acpi` and `--expect-pci` pin known facts. `test.sh` uses them with
-what it told QEMU (`-smp`, `-m`, `-smbios type=1`, the PCI devices it added).
-It boots twice, once with each SMBIOS entry point (64-bit and 32-bit), and
-runs `fsck.fat` on the image after the firmware's writes when `fsck.fat` is
-installed.
+`--expect-acpi`, `--expect-pci`, `--expect-hda-vendor VVVV` and
+`--expect-hda-widget TYPE` pin known facts. `test.sh` uses them with what it
+told QEMU (`-smp`, `-m`, `-smbios type=1`, the PCI devices and the
+`hda-duplex` codec it added). It boots twice, once with each SMBIOS entry
+point (64-bit and 32-bit), and runs `fsck.fat` on the image after the
+firmware's writes when `fsck.fat` is installed.
 
 ```bash
-make -C projects/harland test-inventory      # ~12 s
+make -C projects/harland test-inventory      # ~20 s
 ```
 
 ## Commit a real machine's dump
