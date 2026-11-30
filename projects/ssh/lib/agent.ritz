@@ -1,0 +1,337 @@
+# projects/ssh/lib/agent.ritz - the ssh-agent protocol client
+#
+# The client talks to the user's local agent over `$SSH_AUTH_SOCK`: it asks
+# which identities the agent holds, and has the agent sign data with one of
+# them, so the private key never leaves the agent.  Each message is a
+# four-byte big-endian length followed by a type byte and its fields
+# (PROTOCOL.agent, the OpenSSH protocol draft); the transport is a byte
+# stream, so the protocol is testable without a socket.  See
+# `docs/DESIGN.md` §2 for where the platform supplies the connection.
+
+import ritzlib.endian { endian_read_u32_be, endian_write_u32_be }
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_from_bytes, string_new }
+import ritzlib.strview { StrView }
+
+# The largest message body the client accepts from an agent.  A length field
+# is a request for memory, so it is checked against this before anything is
+# read into a buffer.
+pub const MAX_MESSAGE: i64 = 65536
+
+# The most identities the client will parse from one answer.  A real agent
+# holds a handful; more is a malformed or hostile reply.
+pub const MAX_IDENTITIES: i64 = 256
+
+# The largest key blob and sign payload the client will send.  Together with
+# the three length fields and the type byte, the two stay inside MAX_MESSAGE.
+pub const MAX_KEY_BLOB: i64 = 16384
+pub const MAX_SIGN_DATA: i64 = 16384
+
+# The sign flags for ssh-ed25519: the algorithm has no per-signature options.
+pub const ED25519_SIGN_FLAGS: u32 = 0
+
+# The message types this client speaks.  The wire value is the byte on the
+# stream; an unknown byte is handled as `None` by `from`, never a default.
+pub enum AgentMessage: u8
+    Failure = 5
+    Success = 6
+    RequestIdentities = 11
+    IdentitiesAnswer = 12
+    SignRequest = 13
+    SignResponse = 14
+
+# Where agent bytes come from and go.  A connected socket implements this in
+# the platform layer; a test implements it over a buffer.  `read_exact` fills
+# every byte or fails; a partial fill is never returned as success.
+pub trait AgentStream
+    # Fill all of `bytes`, or fail; a short read is never reported as success.
+    fn read_exact(self: @&Self, bytes: [u8]) -> Result<(), Errno>
+
+    # Send all of `bytes`, or fail.
+    fn write_all(self: @&Self, bytes: [u8]) -> Result<(), Errno>
+
+# Why a request to the agent did not produce its answer.
+pub enum AgentError
+    Io(Errno)                 # writing the request or reading its length failed
+    Incomplete(Errno)         # the answer ended before the length it declared
+    Truncated                 # a field ran past the end of the answer
+    TooBig(i64)               # a declared length over MAX_MESSAGE
+    TooManyIdentities(i64)    # a count over MAX_IDENTITIES
+    Unexpected(u8)            # a message type the request did not expect
+    Failure                   # the agent answered SSH_AGENT_FAILURE
+    Trailing                  # bytes left after the answer's fields
+
+impl AgentError
+    # The error as one line for a caller that prints it.
+    pub fn describe(self: AgentError) -> String
+        var out: String = string_new()
+        match self
+            AgentError.Io(e) => format_into(@&out, "agent i/o: {e.message()}")
+            AgentError.Incomplete(e) => format_into(@&out, "agent reply ended early: {e.message()}")
+            AgentError.Truncated => format_into(@&out, "agent reply is truncated")
+            AgentError.TooBig(n) => format_into(@&out, "agent message of {n} bytes is too large")
+            AgentError.TooManyIdentities(n) => format_into(@&out, "agent offered {n} identities")
+            AgentError.Unexpected(t) => format_into(@&out, "agent sent unexpected message type {t}")
+            AgentError.Failure => format_into(@&out, "agent refused the request")
+            AgentError.Trailing => format_into(@&out, "agent reply has trailing bytes")
+        out
+
+# One identity the agent holds: the public-key blob it signs with and the
+# comment the agent attached to it.
+pub struct Identity
+    blob: Vec<u8>          # the SSH public-key blob the agent expects back
+    comment_text: String   # the agent's own name for this key
+
+impl Identity
+    # The public-key blob, as the agent sent it and as `sign` takes it back.
+    # The view is valid while this identity lives.
+    pub fn key_blob(self: @Identity) -> [u8]
+        Span<u8> { ptr: self.blob.as_ptr(), len: self.blob.len() }
+
+    # The agent's comment for this key (often `user@host`), viewed from self.
+    pub fn comment(self: @Identity) -> StrView
+        self.comment_text.as_view()
+
+    # The 32-byte ed25519 public key inside the blob, or None when the key is
+    # another algorithm or the blob is malformed.
+    pub fn ed25519_public(self: @Identity) -> Option<[32]u8>
+        var reader: Reader = reader_new(self.key_blob())
+        let algorithm: [u8] = reader.take_string()?
+        let key: [u8] = reader.take_string()?
+        if not reader.at_end()
+            return None
+        if not StrView { ptr: algorithm.ptr, len: algorithm.len }.eq("ssh-ed25519")
+            return None
+        if key.len != 32
+            return None
+        var out: [32]u8
+        for i in 0..32
+            out[i] = key[i]
+        Some(out)
+
+# Every identity one `SSH_AGENT_IDENTITIES_ANSWER` carried.
+pub struct Identities
+    entries: Vec<Identity>
+
+impl Identities
+    # How many identities the agent holds.
+    pub fn len(self: @Identities) -> i64
+        self.entries.len()
+
+    # True when the agent holds no identities.
+    pub fn is_empty(self: @Identities) -> bool
+        self.entries.len() == 0
+
+    # The identity at `index` (`0..len`), borrowed from self, or None when
+    # `index` is outside that range.
+    pub fn identity_at(self: @Identities, index: i64) -> Option<@Identity>
+        if index < 0 or index >= self.entries.len()
+            return None
+        let entries: Span<Identity> = span_from_vec<Identity>(@self.entries)
+        Some(@*entries.get_ptr(index))
+
+# A Vec frees its buffer, not its elements: pop each identity out so its own
+# Drop runs.
+impl Drop for Identities
+    fn drop(self: @&Identities)
+        while self.entries.len() > 0
+            let item: Identity = self.entries.pop()
+
+# The signature an agent produced for one `SSH_AGENT_SIGN_RESPONSE`.
+pub struct AgentSignature
+    algorithm_name: String   # e.g. "ssh-ed25519"
+    signature: Vec<u8>       # the raw signature bytes for that algorithm
+
+impl AgentSignature
+    # The signature algorithm name the agent chose, viewed from self.
+    pub fn algorithm(self: @AgentSignature) -> StrView
+        self.algorithm_name.as_view()
+
+    # The raw signature bytes (64 for ssh-ed25519), viewed from self.
+    pub fn bytes(self: @AgentSignature) -> [u8]
+        Span<u8> { ptr: self.signature.as_ptr(), len: self.signature.len() }
+
+# A reader over one message body.  `bytes` views the caller's buffer, which
+# must outlive the reader; every length is checked against what is left.
+struct Reader
+    bytes: [u8]
+    at: i64
+
+fn reader_new(bytes: [u8]) -> Reader
+    Reader { bytes: bytes, at: 0 }
+
+impl Reader
+    fn at_end(self: @Reader) -> bool
+        self.at == self.bytes.len
+
+    fn take_u32(self: @&Reader) -> Option<u32>
+        if self.bytes.len - self.at < 4
+            return None
+        let value: u32 = endian_read_u32_be(self.bytes, self.at)
+        self.at += 4
+        Some(value)
+
+    fn take_string(self: @&Reader) -> Option<[u8]>
+        let n: i64 = match self.take_u32()
+            Some(v) => v as i64
+            None => return None
+        if n > self.bytes.len - self.at
+            return None
+        let start: i64 = self.at
+        self.at += n
+        Some(self.bytes[start..self.at])
+
+# Ask the agent for its identities, or have it sign with one.
+#
+# `stream` is borrowed for the call; each function sends one request and
+# consumes exactly one answer, so a later call starts at a message boundary.
+pub fn identities<S: AgentStream>(stream: @&S) -> Result<Identities, AgentError>
+    let request: [1]u8 = [AgentMessage.RequestIdentities as u8]
+    write_message(stream, @request)?
+    var reply: [MAX_MESSAGE]u8
+    let answer: [u8] = read_message(stream, @reply)?
+    parse_identities_answer(answer)
+
+# Have the agent sign `data` with the key whose public blob is `key_blob` (one
+# from `identities`).  `flags` is the algorithm's sign flags: pass
+# `ED25519_SIGN_FLAGS` for ssh-ed25519.
+pub fn sign<S: AgentStream>(
+    stream: @&S,
+    key_blob: [u8],
+    data: [u8],
+    flags: u32,
+) -> Result<AgentSignature, AgentError>
+    if key_blob.len > MAX_KEY_BLOB
+        return Err(AgentError.TooBig(key_blob.len))
+    if data.len > MAX_SIGN_DATA
+        return Err(AgentError.TooBig(data.len))
+    var body: Vec<u8> = vec_new<u8>()
+    body.push(AgentMessage.SignRequest as u8)
+    append_string(@&body, key_blob)
+    append_string(@&body, data)
+    append_u32(@&body, flags)
+    let payload: [u8] = Span<u8> { ptr: body.as_ptr(), len: body.len() }
+    write_message(stream, payload)?
+    var reply: [MAX_MESSAGE]u8
+    let answer: [u8] = read_message(stream, @reply)?
+    parse_sign_answer(answer)
+
+# Write the four-byte length and then the body.
+fn write_message<S: AgentStream>(stream: @&S, body: [u8]) -> Result<(), AgentError>
+    if body.len > MAX_MESSAGE
+        return Err(AgentError.TooBig(body.len))
+    var header: [4]u8
+    endian_write_u32_be(@header, 0, body.len as u32)
+    to_agent(stream.write_all(@header))?
+    to_agent(stream.write_all(body))?
+    Ok(())
+
+# Read one length-prefixed message into `buf` and return its body.  The body
+# views `buf`, which the caller keeps alive until parsing is done.
+fn read_message<S: AgentStream>(stream: @&S, buf: [u8]) -> Result<[u8], AgentError>
+    var header: [4]u8
+    match stream.read_exact(@header)
+        Ok(_) => pass
+        Err(e) => return Err(AgentError.Io(e))
+    let declared: i64 = endian_read_u32_be(@header, 0) as i64
+    if declared > MAX_MESSAGE
+        return Err(AgentError.TooBig(declared))
+    if declared > buf.len
+        return Err(AgentError.TooBig(declared))
+    match stream.read_exact(buf[0..declared])
+        Ok(_) => pass
+        Err(e) => return Err(AgentError.Incomplete(e))
+    Ok(buf[0..declared])
+
+fn parse_identities_answer(answer: [u8]) -> Result<Identities, AgentError>
+    if answer.len < 1
+        return Err(AgentError.Truncated)
+    match AgentMessage.from(answer[0])
+        Some(m) => match m
+            AgentMessage.IdentitiesAnswer => parse_identities_body(answer[1..answer.len])
+            AgentMessage.Failure => Err(AgentError.Failure)
+            AgentMessage.Success => Err(AgentError.Unexpected(answer[0]))
+            AgentMessage.RequestIdentities => Err(AgentError.Unexpected(answer[0]))
+            AgentMessage.SignRequest => Err(AgentError.Unexpected(answer[0]))
+            AgentMessage.SignResponse => Err(AgentError.Unexpected(answer[0]))
+        None => Err(AgentError.Unexpected(answer[0]))
+
+fn parse_identities_body(body: [u8]) -> Result<Identities, AgentError>
+    var reader: Reader = reader_new(body)
+    let count: i64 = match reader.take_u32()
+        Some(n) => n as i64
+        None => return Err(AgentError.Truncated)
+    if count > MAX_IDENTITIES
+        return Err(AgentError.TooManyIdentities(count))
+    var found: Identities = Identities { entries: vec_new<Identity>() }
+    for _ in 0..count
+        let blob: [u8] = match reader.take_string()
+            Some(s) => s
+            None => return Err(AgentError.Truncated)
+        let comment: [u8] = match reader.take_string()
+            Some(s) => s
+            None => return Err(AgentError.Truncated)
+        found.entries.push(Identity {
+            blob: owned_bytes(blob),
+            comment_text: string_from_bytes(comment),
+        })
+    if not reader.at_end()
+        return Err(AgentError.Trailing)
+    Ok(found)
+
+fn parse_sign_answer(answer: [u8]) -> Result<AgentSignature, AgentError>
+    if answer.len < 1
+        return Err(AgentError.Truncated)
+    match AgentMessage.from(answer[0])
+        Some(m) => match m
+            AgentMessage.SignResponse => parse_sign_body(answer[1..answer.len])
+            AgentMessage.Failure => Err(AgentError.Failure)
+            AgentMessage.Success => Err(AgentError.Unexpected(answer[0]))
+            AgentMessage.RequestIdentities => Err(AgentError.Unexpected(answer[0]))
+            AgentMessage.IdentitiesAnswer => Err(AgentError.Unexpected(answer[0]))
+            AgentMessage.SignRequest => Err(AgentError.Unexpected(answer[0]))
+        None => Err(AgentError.Unexpected(answer[0]))
+
+fn parse_sign_body(body: [u8]) -> Result<AgentSignature, AgentError>
+    var reader: Reader = reader_new(body)
+    let blob: [u8] = match reader.take_string()
+        Some(s) => s
+        None => return Err(AgentError.Truncated)
+    if not reader.at_end()
+        return Err(AgentError.Trailing)
+    var inner: Reader = reader_new(blob)
+    let algorithm: [u8] = match inner.take_string()
+        Some(s) => s
+        None => return Err(AgentError.Truncated)
+    let signature: [u8] = match inner.take_string()
+        Some(s) => s
+        None => return Err(AgentError.Truncated)
+    if not inner.at_end()
+        return Err(AgentError.Trailing)
+    Ok(AgentSignature {
+        algorithm_name: string_from_bytes(algorithm),
+        signature: owned_bytes(signature),
+    })
+
+fn append_u32(out: @&Vec<u8>, value: u32)
+    var bytes: [4]u8
+    endian_write_u32_be(@bytes, 0, value)
+    out.push_span(@bytes)
+
+fn append_string(out: @&Vec<u8>, bytes: [u8])
+    append_u32(out, bytes.len as u32)
+    out.push_span(bytes)
+
+fn owned_bytes(bytes: [u8]) -> Vec<u8>
+    var out: Vec<u8> = vec_new<u8>()
+    out.push_span(bytes)
+    out
+
+fn to_agent(result: Result<(), Errno>) -> Result<(), AgentError>
+    match result
+        Ok(_) => Ok(())
+        Err(e) => Err(AgentError.Io(e))
