@@ -1,0 +1,229 @@
+# ssh client design
+
+An SSH client, structured so every protocol layer is **sans-IO**: it is fed
+bytes or messages and returns bytes or events, and owns no socket, clock,
+terminal or random source. The platform is supplied through five traits. This
+document is the contract the layers are built against; RFC references are
+normative where they are cited.
+
+The client targets OpenSSH servers. It is a **client only**: no listening
+socket, no server.
+
+## 1. Layers
+
+All layers live in `lib/` and none of them calls a syscall. Bytes cross the
+library boundary as `Span<u8>` (`[u8]`); a layer never holds a raw pointer it
+did not receive as a slice. Allocation is bounded by the input: every length
+read from the wire is checked against both the remaining input and a cap
+before anything is allocated or looped over.
+
+| Layer | Module | RFC | Input | Output |
+|---|---|---|---|---|
+| Wire codec | `wire.ritz` | 4251 | bytes | typed values, `WireError` |
+| Key formats | `keys.ritz` | 4253 §6.6, 4251 §6.6 | OpenSSH key blobs | `PublicKey`, `PrivateKey`, fingerprints |
+| Transport | `transport.ritz` | 4253, 8731, 5656 | bytes, KEX messages | packets, `TransportEvent` |
+| Userauth | `auth.ritz` | 4252, 4256, 8332, 8709 | packets | `AuthEvent`, requests |
+| Connection | `connection.ritz` | 4254 | packets | `ChannelEvent`, channel data |
+
+Each layer above the wire codec is a **state machine** with the same shape:
+
+- `feed(self: @&T, input: [u8]) -> Result<(), LayerError>` appends bytes and
+  advances as far as whole messages allow. A partial message is retained, not
+  re-parsed.
+- a `next(self: @&T) -> Option<Event>` that yields completed events until it
+  returns `None`.
+- `take_output(self: @&T, out: [u8]) -> i64` (or a queue drained by the
+  driver) for bytes the layer wants sent. The lower layer never writes to the
+  socket itself.
+
+### Wire codec (`wire.ritz`)
+
+RFC 4251 §5 types: `byte`, `boolean`, `uint32`, `uint64`, `string` (a
+length-prefixed byte run), `mpint` and `name-list`. A `Reader` over a
+`Span<u8>` checks each read against the remaining length and returns
+`WireError.Truncated` rather than reading past the slice; a `Writer` appends
+into a caller-provided buffer and returns `WireError.Full` when it does not
+fit. Known enums (message numbers, disconnect reasons) have `from`/`name`
+methods so an unknown wire value is a handled case, not a default.
+
+### Key formats (`keys.ritz`)
+
+The RFC 4253 §6.6 public-key blob (`string algorithm, string key`) and the
+OpenSSH private-key format. A host key is verified as bytes against
+`known_hosts` **before** it is parsed into a curve point, so a malformed key
+is rejected at the boundary.
+
+### Transport (`transport.ritz`)
+
+Version exchange (RFC 4253 §4.2), binary packet protocol (§6), algorithm
+negotiation (§7.1), key exchange, `NEWKEYS`, rekeying, and the strict-KEX
+sequencing of RFC 4253 as amended by OpenSSH's `kex-strict-*-v00@openssh.com`
+(CVE-2023-48795, "Terrapin"). It produces `TransportEvent.KeyEstablished`,
+`.Packet`, `.Disconnect`, `.NeedRekey`.
+
+### Userauth (`auth.ritz`)
+
+RFC 4252 methods over the `ssh-userauth` service: `publickey` (signed by a
+local key or by the `Agent` trait), `password`, and RFC 4256
+`keyboard-interactive`, with RFC 8308 `ext-info` / `server-sig-algs`. `none`
+is used only to probe the server's method list. RFC 8332 (`rsa-sha2-256/512`)
+and RFC 8709 (`ssh-ed25519`) fix which signature algorithm may sign a
+public-key authentication request.
+
+### Connection (`connection.ritz`)
+
+RFC 4254 channels: open/confirm/failure, window adjust, data, extended data,
+EOF and close, plus global and channel requests. The client offers `session`
+only; `direct-tcpip` and forwarding are out of scope (§6).
+
+## 2. Platform traits
+
+Five traits isolate the platform, plus a sixth for the local authentication
+agent. Each layer that needs one takes it as a generic bound (`<S: Socket>`);
+there are no trait objects, so the binary monomorphises the stack once for the
+platform it targets.
+
+```text
+trait Socket   fn read(self: @&Self, buf: [u8]) -> Result<i64, Errno>
+               fn write(self: @&Self, data: [u8]) -> Result<i64, Errno>
+               fn close(self: @&Self)
+trait Tty      fn is_terminal(self: @&Self) -> bool
+               fn size(self: @&Self) -> Option<TermSize>
+               fn raw(self: @&Self) -> Result<(), Errno>
+               fn restore(self: @&Self)
+trait Clock    fn monotonic_ms(self: @&Self) -> u64
+trait Rng      fn fill(self: @&Self, buf: [u8]) -> Result<(), CryptoError>
+trait KeyStore fn known_host(self: @&Self, host: StrView, port: i64) -> Option<PublicKey>
+               fn remember_host(self: @&Self, host: StrView, port: i64, key: @PublicKey) -> Result<(), KeyStoreError>
+trait Agent    fn sign(self: @&Self, key: @PublicKey, data: [u8]) -> Result<Signature, AgentError>
+```
+
+`Agent` is the client's *local* authentication agent (`$SSH_AUTH_SOCK`): it
+signs a public-key authentication request with a key the agent holds, so the
+private key never enters the client's memory. It is not an agent server, and
+the client does not forward the agent to the far side (§6).
+
+| Platform | Socket | Tty | Clock | Rng | KeyStore | Agent |
+|---|---|---|---|---|---|---|
+| Linux | `ritzlib.net` / `ritzlib.fd` | `ritzlib.term` | `ritzlib.time` | `cryptosec.random` | `~/.ssh/known_hosts` via `ritzlib.fs` | the `$SSH_AUTH_SOCK` UNIX socket |
+| Harland | `libnet.TcpStream` | Harland console | Harland tick clock | Harland entropy source | Harland filesystem | none: `AgentError.Unavailable` |
+
+The test fakes are the second implementation each trait earns its place on
+(§5): a scripted socket, a recording terminal, a fixed clock, a seeded Rng and
+a scripted agent.
+
+## 3. Algorithm set
+
+Negotiation order is best first; the client sends these name-lists and
+refuses a server that offers no algorithm it can use. SHA-1 constructions
+(`ssh-rsa`, `hmac-sha1`, `diffie-hellman-group1/14-sha1`) are not offered and
+not accepted.
+
+**KEX**
+1. `curve25519-sha256` (RFC 8731)
+2. `curve25519-sha256@libssh.org`
+3. `ecdh-sha2-nistp256` (RFC 5656)
+4. `ecdh-sha2-nistp384`
+5. `diffie-hellman-group14-sha256` (RFC 8268)
+
+Pseudo-methods: `ext-info-c` (RFC 8308) and `kex-strict-c-v00@openssh.com`.
+
+**Strict KEX is required.** The client sends `kex-strict-c-v00@openssh.com`
+and, if the server's KEXINIT does not offer `kex-strict-s-v00@openssh.com`,
+**refuses to continue**: it sends a `Disconnect` and returns
+`TransportError.StrictKexUnavailable`. With strict KEX negotiated, the first
+key-exchange message must be `SSH_MSG_KEX_ECDH_INIT`, no IGNORE/DEBUG/unknown
+message may appear inside the key exchange, and the sequence number is reset
+on `NEWKEYS`; any violation disconnects.
+
+**Host key**
+1. `ssh-ed25519` (RFC 8709)
+2. `ecdsa-sha2-nistp256` (RFC 5656)
+3. `ecdsa-sha2-nistp384`
+4. `rsa-sha2-512` (RFC 8332)
+5. `rsa-sha2-256`
+
+**Cipher**
+1. `chacha20-poly1305@openssh.com`
+2. `aes256-gcm@openssh.com`
+3. `aes128-gcm@openssh.com`
+4. `aes256-ctr`
+5. `aes192-ctr`
+6. `aes128-ctr`
+
+**MAC** (used only with a non-AEAD cipher)
+1. `hmac-sha2-512-etm@openssh.com`
+2. `hmac-sha2-256-etm@openssh.com`
+3. `hmac-sha2-512`
+4. `hmac-sha2-256`
+
+**Compression:** `none` only. zlib is not offered.
+
+**Userauth:** `publickey` (`ssh-ed25519`, `ecdsa-sha2-nistp256`,
+`rsa-sha2-512`), `keyboard-interactive`, `password`, `none`. `password` and
+`keyboard-interactive` are full methods, not fallbacks.
+
+Every construction is the cryptosec idiomatic API (fixed arrays and slices,
+`Result`): no layer is built on a `*u8` + length function.
+
+## 4. Threat model
+
+The attacker is on the network (can read, drop, reorder, inject) and may run
+a malicious server. They are not assumed to control the client's machine.
+
+- **Host key: TOFU with a hard failure.** A first contact pins the host key
+  and records it in `known_hosts`. A later mismatch is **fatal**: the client
+  disconnects and reports `HostKeyMismatch`; it never silently accepts, and
+  never prompts when stdin is not a terminal. Accepting a changed key needs an
+  explicit, separate user action outside this client.
+- **Packet framing is bounded before use.** `packet_length` is capped
+  (`MAX_PACKET_LEN`, 256 KiB) and checked for the blocksize and the 4-byte
+  length field before allocation; a packet that does not fit is a protocol
+  error. Every `string`/`name-list`/count from the wire is length-checked
+  against the remaining bytes.
+- **Secrets are zeroed on drop.** Keys and shared secrets are cryptosec
+  `Ed25519SecretKey`, `X25519Secret`, `SharedSecret` and AEAD key types, whose
+  `Drop` wipes them; session keys live in the same kinds of type.
+- **Tag and MAC checks are constant-time.** `open` returns `Result` and the
+  tag comparison is constant-time inside cryptosec (`mem_eq`); a failed tag
+  leaves the plaintext buffer untouched. Host-key fingerprints compare in
+  constant time too.
+- **No agent forwarding by default.** `session` only; agent forwarding and
+  port forwarding are not implemented (§6), and an unknown request is refused
+  (`SSH_MSG_CHANNEL_FAILURE`), never ignored into success.
+- **Strict KEX** (§3) closes the prefix-truncation attack class; without it
+  the client refuses the connection.
+
+## 5. Test strategy
+
+- **Unit: recorded transcripts with fixed randomness.** Every sans-IO layer
+  is driven from hex fixtures captured from a real session: handshake
+  messages, encrypted packets and channel exchanges. `Rng`, `Clock` and the
+  socket fakes are deterministic, so a test asserts the exact bytes a layer
+  emits, not just that it "works". Key-exchange fixtures are the published
+  RFC vectors (RFC 8731, 5656, 8032) and the cryptosec idiomatic-API vectors.
+- **Integration: a throwaway OpenSSH `sshd` on 127.0.0.1.** The test starts a
+  local `sshd` with a generated host key on a scratch port and connects to
+  it. It is hermetic: nothing leaves the host and no external host is
+  contacted. If no `sshd` binary is present the test is **skipped with a
+  stated reason** — it is never reported as passed. A local `ssh`/`sshd`
+  invocation passes `-F /dev/null` so a developer's own config cannot change
+  what the test exercises.
+- **Manual acceptance outside CI: `test.rebex.net` and `git@github.com`.**
+  `test.rebex.net` (user `demo`, password `password`) exercises password and
+  keyboard-interactive authentication, an `exec` command and an interactive
+  `shell` against a real OpenSSH server. `git@github.com` exercises
+  `publickey` authentication with an `ssh-ed25519` key. A human runs these by
+  hand; they are never in CI and never gate a merge.
+- **Failure paths have tests.** A bad tag, a short packet, a changed host key,
+  a missing strict-KEX offer and a truncated name-list each have a test that
+  reaches the error.
+
+## 6. Out of scope
+
+- SSH **server** (no listening side).
+- **Agent server** (`SSH_AUTH_SOCK` serving) and agent forwarding.
+- **Port forwarding**: `direct-tcpip`, `tcpip-forward`, remote forwarding.
+- **scp / sftp** (later epics).
+- **Post-quantum KEX** `mlkem768x25519-sha256` (its own later card).
+- **zlib compression**.

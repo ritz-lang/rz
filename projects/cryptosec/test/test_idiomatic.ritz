@@ -1,0 +1,345 @@
+# test/test_idiomatic.ritz - The idiomatic API on the published vectors
+#
+# Every primitive here is driven through its fixed-array/slice surface, so the
+# RFC vectors that the low-level API already passes are exercised again the
+# way the SSH client will call them: RFC 8032 (Ed25519), RFC 7748 (X25519),
+# RFC 8439 (ChaCha20-Poly1305), RFC 4231 (HMAC), NIST GCM, FIPS 180-4.
+
+import ritzlib.span { span_from_strview }
+import ritzlib.strview { StrView }
+
+import cryptosec.aes_gcm
+import cryptosec.chacha20_poly1305
+import cryptosec.crypto_error
+import cryptosec.ed25519
+import cryptosec.hmac
+import cryptosec.mem
+import cryptosec.sha256
+import cryptosec.sha512
+import cryptosec.x25519
+
+# ============================================================================
+# Helpers
+# ============================================================================
+
+fn hex_val(c: u8) -> u8
+    if c >= 48 and c <= 57
+        return c - 48
+    if c >= 97 and c <= 102
+        return c - 97 + 10
+    return c - 65 + 10
+
+fn parse_hex(dst: [u8], hex: StrView) -> bool
+    if dst.len * 2 != hex.len
+        return false
+    for i in 0..dst.len
+        dst[i] = (hex_val(hex.get(i * 2)) << 4) | hex_val(hex.get(i * 2 + 1))
+    true
+
+fn slice_eq_hex(bytes: [u8], expected: StrView) -> bool
+    if bytes.len * 2 != expected.len
+        return false
+    for i in 0..bytes.len
+        if bytes[i] != ((hex_val(expected.get(i * 2)) << 4) | hex_val(expected.get(i * 2 + 1)))
+            return false
+    true
+
+fn slice_eq_str(bytes: [u8], text: StrView) -> bool
+    if bytes.len != text.len
+        return false
+    for i in 0..bytes.len
+        if bytes[i] != text.get(i)
+            return false
+    true
+
+fn array32_eq_hex(bytes: [32]u8, expected: StrView) -> bool
+    var b: [32]u8 = bytes
+    slice_eq_hex(@b, expected)
+
+# ============================================================================
+# Hashing
+# ============================================================================
+
+[[test]]
+fn test_sha256_streaming_matches_fips_180_4() -> i32
+    var h = Sha256.new()
+    h.update(span_from_strview("ab"))
+    h.update(span_from_strview("c"))
+    var digest: [32]u8 = h.finish()
+    assert slice_eq_hex(@digest, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"), "SHA-256(abc)"
+    0
+
+[[test]]
+fn test_sha512_streaming_matches_fips_180_4() -> i32
+    var h = Sha512.new()
+    h.update(span_from_strview("a"))
+    h.update(span_from_strview("bc"))
+    var digest: [64]u8 = h.finish()
+    assert slice_eq_hex(@digest, "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"), "SHA-512(abc)"
+    0
+
+# ============================================================================
+# HMAC (RFC 4231 test case 1)
+# ============================================================================
+
+[[test]]
+fn test_hmac_sha256_slices_match_rfc4231() -> i32
+    var key: [20]u8
+    for i in 0..20
+        key[i] = 0x0b
+    let mac: [32]u8 = hmac_sha256(@key, span_from_strview("Hi There"))
+    assert slice_eq_hex(@mac, "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"), "HMAC-SHA-256 test 1"
+    0
+
+[[test]]
+fn test_hmac_sha512_slices_match_rfc4231() -> i32
+    var key: [20]u8
+    for i in 0..20
+        key[i] = 0x0b
+    let mac: [64]u8 = hmac_sha512(@key, span_from_strview("Hi There"))
+    assert slice_eq_hex(@mac, "87aa7cdea5ef619d4ff0b4241a1d6cb02379f4e2ce4ec2787ad0b30545e17cdedaa833b7d6b8a702038b274eaea3f4e4be9d914eeb61f1702e696c203a126854"), "HMAC-SHA-512 test 1"
+    0
+
+# ============================================================================
+# Ed25519 (RFC 8032 §7.1 test 1)
+# ============================================================================
+
+const ED_SEED_HEX: StrView = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+const ED_PUB_HEX: StrView = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+const ED_SIG_HEX: StrView = "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+
+[[test]]
+fn test_ed25519_rfc8032_vector1_signs_and_verifies() -> i32
+    var seed: [32]u8
+    assert parse_hex(@seed, ED_SEED_HEX), "seed hex"
+    let sk = Ed25519SecretKey.from_seed(seed)
+    let pk = sk.public()
+    var pk_bytes: [32]u8 = pk.to_bytes()
+    assert slice_eq_hex(@pk_bytes, ED_PUB_HEX), "public key"
+
+    let msg: [u8] = span_from_strview("")
+    let sig = sk.sign(msg)
+    var sig_bytes: [64]u8 = sig.to_bytes()
+    assert slice_eq_hex(@sig_bytes, ED_SIG_HEX), "signature"
+
+    match pk.verify(msg, @sig)
+        Ok(_) => pass
+        Err(_) => return 1
+    0
+
+[[test]]
+fn test_ed25519_verify_refuses_another_message() -> i32
+    var seed: [32]u8
+    assert parse_hex(@seed, ED_SEED_HEX), "seed hex"
+    let sk = Ed25519SecretKey.from_seed(seed)
+    let pk = sk.public()
+    let sig = sk.sign(span_from_strview(""))
+    let code: i32 = match pk.verify(span_from_strview("not empty"), @sig)
+        Ok(_) => 1
+        Err(e) => if e == CryptoError.AuthenticationFailed then 0 else 2
+    return code
+
+[[test]]
+fn test_ed25519_public_key_refuses_a_small_order_point() -> i32
+    var small_order: [32]u8 = [0; 32]
+    let code: i32 = match Ed25519PublicKey.from_bytes(small_order)
+        Ok(_) => 1
+        Err(e) => if e == CryptoError.InvalidPublicKey then 0 else 2
+    return code
+
+[[test]]
+fn test_ed25519_signature_from_bytes_round_trips() -> i32
+    var seed: [32]u8
+    assert parse_hex(@seed, ED_SEED_HEX), "seed hex"
+    let sk = Ed25519SecretKey.from_seed(seed)
+    let pk = sk.public()
+    let sig = sk.sign(span_from_strview(""))
+    let rebuilt = Ed25519Signature.from_bytes(sig.to_bytes())
+    match pk.verify(span_from_strview(""), @rebuilt)
+        Ok(_) => pass
+        Err(_) => return 1
+    0
+
+# ============================================================================
+# X25519 (RFC 7748 §6.1)
+# ============================================================================
+
+const ALICE_SK_HEX: StrView = "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a"
+const ALICE_PK_HEX: StrView = "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+const BOB_SK_HEX: StrView = "5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb"
+const BOB_PK_HEX: StrView = "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f"
+const X25519_SHARED_HEX: StrView = "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742"
+
+[[test]]
+fn test_x25519_rfc7748_shared_secret() -> i32
+    var a_sk: [32]u8
+    var b_sk: [32]u8
+    assert parse_hex(@a_sk, ALICE_SK_HEX), "Alice secret hex"
+    assert parse_hex(@b_sk, BOB_SK_HEX), "Bob secret hex"
+
+    let alice = X25519Secret.from_bytes(a_sk)
+    let bob = X25519Secret.from_bytes(b_sk)
+    let alice_pub = alice.public()
+    let bob_pub = bob.public()
+    var ap: [32]u8 = alice_pub.to_bytes()
+    var bp: [32]u8 = bob_pub.to_bytes()
+    assert slice_eq_hex(@ap, ALICE_PK_HEX), "Alice public key"
+    assert slice_eq_hex(@bp, BOB_PK_HEX), "Bob public key"
+
+    let code: i32 = match alice.diffie_hellman(@bob_pub)
+        Ok(shared) => if array32_eq_hex(shared.to_bytes(), X25519_SHARED_HEX) then 0 else 1
+        Err(_) => 2
+    return code
+
+[[test]]
+fn test_x25519_refuses_a_small_order_peer() -> i32
+    var a_sk: [32]u8
+    assert parse_hex(@a_sk, ALICE_SK_HEX), "Alice secret hex"
+    let alice = X25519Secret.from_bytes(a_sk)
+    var zero: [32]u8 = [0; 32]
+    let peer = X25519PublicKey.from_bytes(zero)
+    let code: i32 = match alice.diffie_hellman(@peer)
+        Ok(_) => 1
+        Err(e) => if e == CryptoError.SmallOrderPoint then 0 else 2
+    return code
+
+[[test]]
+fn test_x25519_secret_random_makes_a_public_key() -> i32
+    match X25519Secret.random()
+        Ok(secret) =>
+            let pk = secret.public()
+            var b: [32]u8 = pk.to_bytes()
+            if mem_is_zero(@b[0], 32) == 1
+                return 1
+        Err(_) => return 2
+    0
+
+# ============================================================================
+# ChaCha20-Poly1305 (RFC 8439 §2.8.2)
+# ============================================================================
+
+const CHACHA_KEY_HEX: StrView = "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f"
+const CHACHA_NONCE_HEX: StrView = "070000004041424344454647"
+const CHACHA_AAD_HEX: StrView = "50515253c0c1c2c3c4c5c6c7"
+const CHACHA_CT_HEX: StrView = "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b6116"
+const CHACHA_TAG_HEX: StrView = "1ae10b594f09e26a7e902ecbd0600691"
+const SUNSCREEN: StrView = "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it."
+
+[[test]]
+fn test_chacha20_poly1305_rfc8439_seal_and_open() -> i32
+    var key: [32]u8
+    var nonce: [12]u8
+    var aad: [12]u8
+    assert parse_hex(@key, CHACHA_KEY_HEX), "key hex"
+    assert parse_hex(@nonce, CHACHA_NONCE_HEX), "nonce hex"
+    assert parse_hex(@aad, CHACHA_AAD_HEX), "aad hex"
+
+    let pt: [u8] = span_from_strview(SUNSCREEN)
+    assert pt.len == 114, "RFC 8439 §2.8.2 plaintext is 114 bytes"
+    var ct: [114]u8
+    let cipher = ChaCha20Poly1305.new(key)
+    var tag: [16]u8 = [0; 16]
+    match cipher.seal(nonce, @aad, pt, @ct)
+        Ok(t) => tag = t
+        Err(_) => return 1
+
+    assert slice_eq_hex(@ct, CHACHA_CT_HEX), "ciphertext"
+    assert slice_eq_hex(@tag, CHACHA_TAG_HEX), "tag"
+
+    var recovered: [114]u8
+    match cipher.open(nonce, @aad, @ct, tag, @recovered)
+        Ok(_) => pass
+        Err(_) => return 2
+    assert slice_eq_str(@recovered, SUNSCREEN), "plaintext round-trips"
+    0
+
+[[test]]
+fn test_chacha20_poly1305_refuses_a_changed_tag() -> i32
+    var key: [32]u8
+    var nonce: [12]u8
+    var aad: [12]u8
+    assert parse_hex(@key, CHACHA_KEY_HEX), "key hex"
+    assert parse_hex(@nonce, CHACHA_NONCE_HEX), "nonce hex"
+    assert parse_hex(@aad, CHACHA_AAD_HEX), "aad hex"
+    let pt: [u8] = span_from_strview(SUNSCREEN)
+    var ct: [114]u8
+    let cipher = ChaCha20Poly1305.new(key)
+    var tag: [16]u8 = [0; 16]
+    match cipher.seal(nonce, @aad, pt, @ct)
+        Ok(t) => tag = t
+        Err(_) => return 1
+
+    var bad_tag: [16]u8 = tag
+    bad_tag[0] = bad_tag[0] ^ 1
+    var recovered: [114]u8
+    let code: i32 = match cipher.open(nonce, @aad, @ct, bad_tag, @recovered)
+        Ok(_) => 1
+        Err(e) => if e == CryptoError.AuthenticationFailed then 0 else 3
+    return code
+
+# ============================================================================
+# AES-GCM (NIST SP 800-38D: zero key, zero nonce, zero plaintext)
+# ============================================================================
+
+const AES128_CT_HEX: StrView = "0388dace60b6a392f328c2b971b2fe78"
+const AES128_TAG_HEX: StrView = "ab6e47d42cec13bdf53a67b21257bddf"
+const AES256_CT_HEX: StrView = "cea7403d4d606b6e074ec5d3baf39d18"
+const AES256_TAG_HEX: StrView = "d0d1c8a799996bf0265b98b5d48ab919"
+
+[[test]]
+fn test_aes128_gcm_nist_zero_vector() -> i32
+    var key: [16]u8 = [0; 16]
+    var nonce: [12]u8 = [0; 12]
+    var pt: [16]u8 = [0; 16]
+    let empty: [u8] = span_from_strview("")
+    var ct: [16]u8
+    let cipher = Aes128Gcm.new(key)
+    var tag: [16]u8 = [0; 16]
+    match cipher.seal(nonce, empty, @pt, @ct)
+        Ok(t) => tag = t
+        Err(_) => return 1
+    assert slice_eq_hex(@ct, AES128_CT_HEX), "ciphertext"
+    assert slice_eq_hex(@tag, AES128_TAG_HEX), "tag"
+
+    var recovered: [16]u8
+    match cipher.open(nonce, empty, @ct, tag, @recovered)
+        Ok(_) => pass
+        Err(_) => return 2
+    assert mem_eq(@pt[0], @recovered[0], 16) == 1, "plaintext round-trips"
+    0
+
+[[test]]
+fn test_aes256_gcm_nist_zero_vector() -> i32
+    var key: [32]u8 = [0; 32]
+    var nonce: [12]u8 = [0; 12]
+    var pt: [16]u8 = [0; 16]
+    let empty: [u8] = span_from_strview("")
+    var ct: [16]u8
+    let cipher = Aes256Gcm.new(key)
+    var tag: [16]u8 = [0; 16]
+    match cipher.seal(nonce, empty, @pt, @ct)
+        Ok(t) => tag = t
+        Err(_) => return 1
+    assert slice_eq_hex(@ct, AES256_CT_HEX), "ciphertext"
+    assert slice_eq_hex(@tag, AES256_TAG_HEX), "tag"
+
+    var recovered: [16]u8
+    match cipher.open(nonce, empty, @ct, tag, @recovered)
+        Ok(_) => pass
+        Err(_) => return 2
+    assert mem_eq(@pt[0], @recovered[0], 16) == 1, "plaintext round-trips"
+    0
+
+# ============================================================================
+# Error text
+# ============================================================================
+
+[[test]]
+fn test_crypto_error_message_names_the_failure() -> i32
+    let auth_err: CryptoError = CryptoError.AuthenticationFailed
+    let small_err: CryptoError = CryptoError.SmallOrderPoint
+    let auth_text: StrView = auth_err.message()
+    let small_text: StrView = small_err.message()
+    assert auth_text.eq("authentication failed"), "authentication failed"
+    assert small_text.eq("small-order point"), "small-order point"
+    0
