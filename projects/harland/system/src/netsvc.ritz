@@ -81,6 +81,7 @@ import netstack.icmp { IcmpRx, IcmpType, icmp_parse, icmp_should_reply, icmp_rep
 import netstack.udp { UdpRx, UDP_HEADER_LEN, udp_parse, udp_frame_write }
 import netstack.dhcp { DhcpClient, DhcpStep, DhcpSend, DhcpRecord, DhcpTx, DhcpLease, DNS_SERVER_MAX }
 import netstack.app { AppPorts, AppOwner, AppReq, PortView, BindError, APP_ATTACH_CAP, APP_EBADF, APP_EEXIST, APP_EINVAL, APP_EIO, APP_ENFILE, APP_ENOSYS, app_request }
+import netstack.tcp.stats { TcpStats }
 import net_abi.app { AppDesc, APP_DEPTH, APP_SLOT, EV_DATAGRAM, EV_PING_REPLY, EV_BOUND, EV_CLOSED, EV_ERROR, PING_DEADLINE_MS }
 import libnet.ring { AppConsumer, AppProducer, AppPoll, AppTake, AppPublish, AppBytes, app_req_ring, app_ev_ring }
 import ritzlib.span
@@ -301,6 +302,9 @@ pub struct NetSvc<N: Nic>
     app_moves: u64
     rand: u32
     counters: NetCounters
+    # TCP connection counters, netd's one block (docs/TCP.md section 8):
+    # /sys/net/tcp reads it, the TCP wiring reports to it.
+    tcp: TcpStats
     out: FrameBytes                  # where a frame is built while no TX buffer is free
     dhcp_buf: [576]u8                # DHCP_BUF_LEN
     # The app exchanges.
@@ -355,6 +359,7 @@ impl<N: Nic> NetSvc<N>
         if self.rand == 0
             self.rand = 0x6E657464           # "netd": xorshift needs a non-zero state
         self.counters = NetCounters { rx_frames: 0, rx_bytes: 0, rx_rejects: 0, rx_drops: 0, udp_unbound: 0, tx_frames: 0, tx_bytes: 0, tx_copies: 0, tx_queued: 0, send_fails: 0, arp_drops: 0 }
+        self.tcp = TcpStats.new()
 
     # The ready state (RING2_NET.md "Frame seat"): the rings are mapped and
     # the wait is about to be installed; publish the cleared record,
@@ -1268,6 +1273,7 @@ impl<N: Nic> NetSvc<N>
             SysNode.If => SysLookup.Dir
             SysNode.Arp => SysLookup.File(self.sys_fmt_arp(out, now))
             SysNode.Sockets => SysLookup.File(self.sys_fmt_sockets(out))
+            SysNode.Tcp => SysLookup.File(self.sys_fmt_tcp(out))
             SysNode.Field(f) => SysLookup.File(self.sys_fmt_field(f, out))
             SysNode.Missing => SysLookup.Missing
 
@@ -1275,10 +1281,11 @@ impl<N: Nic> NetSvc<N>
     # child directory), or NotDir for a file and Missing for no object.
     pub fn sys_list(self: @&NetSvc<N>, path: StrView, out: [u8], now: u64) -> SysLookup
         match sys_node(path)
-            SysNode.Root => SysLookup.Listing(sys_put_str(out, 0, "eth0/\narp\nsockets\n"))
+            SysNode.Root => SysLookup.Listing(sys_put_str(out, 0, "eth0/\narp\nsockets\ntcp\n"))
             SysNode.If => SysLookup.Listing(sys_put_str(out, 0, "addr\nmac\nrx_packets\ntx_packets\nrx_bytes\ntx_bytes\ndrops\n"))
             SysNode.Arp => SysLookup.NotDir
             SysNode.Sockets => SysLookup.NotDir
+            SysNode.Tcp => SysLookup.NotDir
             SysNode.Field(_) => SysLookup.NotDir
             SysNode.Missing => SysLookup.Missing
 
@@ -1325,6 +1332,29 @@ impl<N: Nic> NetSvc<N>
             at = sys_put_u64(out, at, ep.att as u64)
             at = sys_put_byte(out, at, 10)
             nth += 1
+        at
+
+    # "key value\n" per TCP counter, in a stable order (docs/TCP.md section
+    # 8): one read of /sys/net/tcp, generated when it is read.
+    fn sys_fmt_tcp(self: @NetSvc<N>, out: [u8]) -> i64
+        var at: i64 = 0
+        at = sys_put_key_line(out, at, "active_opens", self.tcp.active_opens)
+        at = sys_put_key_line(out, at, "passive_opens", self.tcp.passive_opens)
+        at = sys_put_key_line(out, at, "established", self.tcp.established)
+        at = sys_put_key_line(out, at, "closed", self.tcp.closed)
+        at = sys_put_key_line(out, at, "retransmits", self.tcp.retransmits)
+        at = sys_put_key_line(out, at, "rto_expiries", self.tcp.rto_expiries)
+        at = sys_put_key_line(out, at, "keepalive_probes", self.tcp.keepalive_probes)
+        at = sys_put_key_line(out, at, "zero_window_probes", self.tcp.zero_window_probes)
+        at = sys_put_key_line(out, at, "resets_sent", self.tcp.resets_sent)
+        at = sys_put_key_line(out, at, "resets_received", self.tcp.resets_received)
+        at = sys_put_key_line(out, at, "drops_checksum", self.tcp.drops_checksum)
+        at = sys_put_key_line(out, at, "drops_no_listener", self.tcp.drops_no_listener)
+        at = sys_put_key_line(out, at, "drops_backlog_full", self.tcp.drops_backlog_full)
+        at = sys_put_key_line(out, at, "drops_malformed", self.tcp.drops_malformed)
+        at = sys_put_key_line(out, at, "connections", self.tcp.connections)
+        at = sys_put_key_line(out, at, "bytes_in", self.tcp.bytes_in)
+        at = sys_put_key_line(out, at, "bytes_out", self.tcp.bytes_out)
         at
 
     # Answer one forwarded /sys/net request, the page mapped at `page`
@@ -1398,6 +1428,7 @@ enum SysNode
     If
     Arp
     Sockets
+    Tcp
     Field(IfField)
     Missing
 
@@ -1438,6 +1469,8 @@ fn sys_node(path: StrView) -> SysNode
         return SysNode.Arp
     if rest.eq("sockets")
         return SysNode.Sockets
+    if rest.eq("tcp")
+        return SysNode.Tcp
     if rest.starts_with("eth0/")
         match sys_if_field(rest.skip("eth0/".len))
             Some(f) => return SysNode.Field(f)
@@ -1479,6 +1512,13 @@ fn sys_put_u64(out: [u8], at: i64, v: u64) -> i64
 fn sys_put_u64_line(out: [u8], v: u64) -> i64
     let at: i64 = sys_put_u64(out, 0, v)
     sys_put_byte(out, at, 10)
+
+# `key value\n` at `at`: the next offset, or -1 once a byte does not fit.
+fn sys_put_key_line(out: [u8], at: i64, key: StrView, v: u64) -> i64
+    var n: i64 = sys_put_str(out, at, key)
+    n = sys_put_byte(out, n, ' ')
+    n = sys_put_u64(out, n, v)
+    sys_put_byte(out, n, 10)
 
 fn sys_put_ip(out: [u8], at: i64, ip: u32) -> i64
     var n: i64 = at

@@ -559,13 +559,27 @@ def net_session(con: "Console", host: HostUdp, timeout: float) -> int:
     out = con.expect(PROMPT, timeout)
     fails += _ok(out is not None and b"10.0.2.2" in out,
                  "`cat /sys/net/arp` lists the gateway's neighbour", out)
+    # /sys/net/tcp is netd's one TCP counter block, generated on read
+    # (AGAST #5370). No TCP traffic has been wired into the loop yet, so
+    # every value is zero; the file and its keys are what this checks.
+    con.type_line("cat /sys/net/tcp")
+    out = con.expect(PROMPT, timeout)
+    tcp = _listing(_lines(out[: -len(PROMPT)])) if out is not None else []
+    tcp_keys = {line.split(" ")[0] for line in tcp if " " in line}
+    want_tcp = {"active_opens", "passive_opens", "established", "closed",
+                "retransmits", "rto_expiries", "keepalive_probes",
+                "zero_window_probes", "resets_sent", "resets_received",
+                "drops_checksum", "drops_no_listener", "drops_backlog_full",
+                "drops_malformed", "connections", "bytes_in", "bytes_out"}
+    fails += _ok(out is not None and tcp_keys == want_tcp,
+                 "`cat /sys/net/tcp` lists the TCP counters", out)
     # A service directory lists through the same getdents64/readdir path:
     # the kernel forwards one LIST request and parses its children.
     con.type_line("ls -1 /sys/net")
     out = con.expect(PROMPT, timeout)
     entries = set(_listing(_lines(out[: -len(PROMPT)]))) if out is not None else set()
-    fails += _ok(entries == {"eth0", "arp", "sockets"},
-                 "`ls -1 /sys/net` lists eth0, arp and sockets", out)
+    fails += _ok(entries == {"eth0", "arp", "sockets", "tcp"},
+                 "`ls -1 /sys/net` lists eth0, arp, sockets and tcp", out)
     con.type_line("ls -1 /sys/net/eth0")
     out = con.expect(PROMPT, timeout)
     entries = set(_listing(_lines(out[: -len(PROMPT)]))) if out is not None else set()
