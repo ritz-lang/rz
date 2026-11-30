@@ -1,0 +1,574 @@
+# Tests for ritzlib/tz.ritz: the TZif reader, POSIX TZ rules, and local
+# time resolution.
+#
+# The four zone files under fixtures/tzif are copies of the host's tzdata,
+# and every expected offset and abbreviation was recorded from `zdump -v`
+# (or Python's zoneinfo, which reads the same files) for the instants the
+# tests name -- not from this implementation.
+
+import ritzlib.datetime { UnixTime, days_from_civil }
+import ritzlib.endian { endian_write_u32_be }
+import ritzlib.errno { Errno }
+import ritzlib.fs { cwd, mkdir, read_file, rmdir, symlink, unlink }
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { sandbox_path }
+import ritzlib.tz
+
+const SECS_PER_DAY: i64 = 86400
+
+# `len` bytes of `buf`, copied into an owned string: the TZif view a test
+# parses. String.from_bytes, not a raw pointer, so the caller pin holds.
+[[test_helper]]
+fn bytes_view(buf: [u8], len: i64) -> String
+    String.from_bytes(buf.slice(0, len))
+
+# The UTC second of y-m-d h:mi:s. Also used for a wall-clock reading, which
+# resolve_local treats as the same count.
+[[test_helper]]
+fn instant(y: i64, m: i64, d: i64, h: i64, mi: i64, s: i64) -> i64
+    let days: i64 = match days_from_civil(y, m, d)
+        Ok(n) => n
+        Err(_) =>
+            assert false, "the test names a valid date"
+            0
+    days * SECS_PER_DAY + h * 3600 + mi * 60 + s
+
+# "<cwd>/fixtures/tzif/<name>".
+[[test_helper]]
+fn fixture_path(name: StrView) -> String
+    var path: String = match cwd()
+        Ok(dir) => dir
+        Err(_) =>
+            assert false, "the test's working directory is readable"
+            string_new()
+    path.push_str("/fixtures/tzif/")
+    path.push_str(name)
+    path
+
+# The zone in fixtures/tzif/<name>, parsed; fails the calling test if the
+# fixture is missing or does not parse.
+[[test_helper]]
+fn loaded(name: StrView) -> TimeZone
+    let path: String = fixture_path(name)
+    let text: String = match read_file(path.as_view())
+        Ok(t) => t
+        Err(_) =>
+            assert false, "the fixture zone file is readable"
+            string_new()
+    match TimeZone.parse(text.as_view())
+        Ok(zone) => zone
+        Err(_) =>
+            assert false, "the fixture zone file parses"
+            TimeZone.utc()
+
+[[test_helper]]
+fn check_offset(zone: @TimeZone, seconds: i64, want: i64, want_abbr: StrView, want_dst: bool)
+    let offset: Offset = zone.offset_at(UnixTime { seconds: seconds, nanos: 0 })
+    assert offset.as_seconds() == want, "the offset from UTC"
+    assert offset.abbreviation().eq(want_abbr), "the abbreviation"
+    assert offset.is_dst() == want_dst, "the DST flag"
+
+# A 44-byte TZif header with `version` and the three counts the body uses.
+[[test_helper]]
+fn write_header(buf: [u8], version: u8, timecnt: u32, typecnt: u32, charcnt: u32)
+    endian_write_u32_be(buf, 0, 0x545A6966)          # "TZif"
+    endian_write_u32_be(buf, 4, (version as u32) << 24)
+    endian_write_u32_be(buf, 20, 0)                  # isutcnt
+    endian_write_u32_be(buf, 24, 0)                  # isstdcnt
+    endian_write_u32_be(buf, 28, 0)                  # leapcnt
+    endian_write_u32_be(buf, 32, timecnt)
+    endian_write_u32_be(buf, 36, typecnt)
+    endian_write_u32_be(buf, 40, charcnt)
+
+# ============================================================================
+# Real zones at their transitions (zdump -v)
+# ============================================================================
+
+[[test]]
+fn test_new_york_spring_and_fall_transitions() -> i32
+    let zone: TimeZone = loaded("America/New_York")
+    check_offset(@zone, instant(2024, 3, 10, 6, 59, 59), -18000, "EST", false)
+    check_offset(@zone, instant(2024, 3, 10, 7, 0, 0), -14400, "EDT", true)
+    check_offset(@zone, instant(2024, 11, 3, 5, 59, 59), -14400, "EDT", true)
+    check_offset(@zone, instant(2024, 11, 3, 6, 0, 0), -18000, "EST", false)
+    0
+
+[[test]]
+fn test_london_spring_and_fall_transitions() -> i32
+    let zone: TimeZone = loaded("Europe/London")
+    check_offset(@zone, instant(2024, 3, 31, 0, 59, 59), 0, "GMT", false)
+    check_offset(@zone, instant(2024, 3, 31, 1, 0, 0), 3600, "BST", true)
+    check_offset(@zone, instant(2024, 10, 27, 0, 59, 59), 3600, "BST", true)
+    check_offset(@zone, instant(2024, 10, 27, 1, 0, 0), 0, "GMT", false)
+    0
+
+[[test]]
+fn test_lord_howe_thirty_minute_dst() -> i32
+    let zone: TimeZone = loaded("Australia/Lord_Howe")
+    check_offset(@zone, instant(2024, 4, 6, 14, 59, 59), 39600, "+11", true)
+    check_offset(@zone, instant(2024, 4, 6, 15, 0, 0), 37800, "+1030", false)
+    check_offset(@zone, instant(2024, 10, 5, 15, 29, 59), 37800, "+1030", false)
+    check_offset(@zone, instant(2024, 10, 5, 15, 30, 0), 39600, "+11", true)
+    0
+
+[[test]]
+fn test_kathmandu_fixed_offset() -> i32
+    let zone: TimeZone = loaded("Asia/Kathmandu")
+    check_offset(@zone, instant(2024, 6, 1, 0, 0, 0), 20700, "+0545", false)
+    # Before its 1986 change Kathmandu was +05:30 (zdump -v).
+    check_offset(@zone, instant(1950, 1, 1, 0, 0, 0), 19800, "+0530", false)
+    0
+
+[[test]]
+fn test_before_first_transition_uses_standard_type() -> i32
+    # 1800 is before any transition; zdump and zoneinfo give New York's LMT.
+    let zone: TimeZone = loaded("America/New_York")
+    check_offset(@zone, instant(1800, 1, 1, 0, 0, 0), -17762, "LMT", false)
+    0
+
+# ============================================================================
+# The POSIX footer, past the last transition (zdump's 64-bit block ends 2037)
+# ============================================================================
+
+[[test]]
+fn test_footer_rules_after_last_transition() -> i32
+    let ny: TimeZone = loaded("America/New_York")
+    check_offset(@ny, instant(2050, 7, 1, 12, 0, 0), -14400, "EDT", true)
+    check_offset(@ny, instant(2050, 1, 15, 12, 0, 0), -18000, "EST", false)
+    let london: TimeZone = loaded("Europe/London")
+    check_offset(@london, instant(2050, 7, 1, 12, 0, 0), 3600, "BST", true)
+    check_offset(@london, instant(2050, 1, 15, 12, 0, 0), 0, "GMT", false)
+    let lord_howe: TimeZone = loaded("Australia/Lord_Howe")
+    check_offset(@lord_howe, instant(2050, 1, 15, 12, 0, 0), 39600, "+11", true)
+    check_offset(@lord_howe, instant(2050, 7, 1, 12, 0, 0), 37800, "+1030", false)
+    0
+
+[[test]]
+fn test_footer_start_time_suffix_is_honoured() -> i32
+    # London's footer starts DST at 01:00 (`M3.5.0/1`), not the 02:00 default.
+    let london: TimeZone = loaded("Europe/London")
+    check_offset(@london, instant(2050, 3, 27, 0, 59, 59), 0, "GMT", false)
+    check_offset(@london, instant(2050, 3, 27, 1, 0, 0), 3600, "BST", true)
+    0
+
+# ============================================================================
+# Local time resolution: Python's fold
+# ============================================================================
+
+[[test]]
+fn test_resolve_local_ambiguous_fall_back() -> i32
+    let zone: TimeZone = loaded("America/New_York")
+    let wall: i64 = instant(2024, 11, 3, 1, 30, 0)
+    match zone.resolve_local(UnixTime { seconds: wall, nanos: 0 })
+        LocalResolution.Ambiguous { earlier, later } =>
+            assert earlier.seconds == wall + 14400, "the first 01:30 is EDT"
+            assert later.seconds == wall + 18000, "the second 01:30 is EST"
+            assert zone.offset_at(earlier).as_seconds() == -14400, "earlier EDT"
+            assert zone.offset_at(later).as_seconds() == -18000, "later EST"
+        LocalResolution.Unique(_) =>
+            assert false, "01:30 happens twice"
+        LocalResolution.Nonexistent =>
+            assert false, "01:30 happens twice"
+    0
+
+[[test]]
+fn test_resolve_local_nonexistent_spring_forward() -> i32
+    let zone: TimeZone = loaded("America/New_York")
+    let wall: i64 = instant(2024, 3, 10, 2, 30, 0)
+    match zone.resolve_local(UnixTime { seconds: wall, nanos: 0 })
+        LocalResolution.Nonexistent => pass
+        LocalResolution.Unique(_) =>
+            assert false, "02:30 never happens"
+        LocalResolution.Ambiguous { earlier, later } =>
+            assert false, "02:30 never happens"
+    0
+
+[[test]]
+fn test_resolve_local_unique() -> i32
+    let zone: TimeZone = loaded("America/New_York")
+    let wall: i64 = instant(2024, 7, 1, 12, 0, 0)
+    match zone.resolve_local(UnixTime { seconds: wall, nanos: 0 })
+        LocalResolution.Unique(at) =>
+            assert at.seconds == wall + 14400, "local = UTC - 4h in July"
+            assert zone.offset_at(at).as_seconds() == -14400, "EDT"
+        LocalResolution.Ambiguous { earlier, later } =>
+            assert false, "noon happens once"
+        LocalResolution.Nonexistent =>
+            assert false, "noon happens once"
+    0
+
+# ============================================================================
+# POSIX TZ strings ($TZ's EST5EDT form)
+# ============================================================================
+
+[[test]]
+fn test_from_posix_est5edt() -> i32
+    match TimeZone.from_posix("EST5EDT,M3.2.0,M11.1.0")
+        Ok(zone) =>
+            check_offset(@zone, instant(2024, 7, 1, 12, 0, 0), -14400, "EDT", true)
+            check_offset(@zone, instant(2024, 1, 15, 12, 0, 0), -18000, "EST", false)
+            check_offset(@zone, instant(2024, 3, 10, 6, 59, 59), -18000, "EST", false)
+            check_offset(@zone, instant(2024, 3, 10, 7, 0, 0), -14400, "EDT", true)
+        Err(_) =>
+            assert false, "EST5EDT,M3.2.0,M11.1.0 is a POSIX TZ string"
+    0
+
+[[test]]
+fn test_from_posix_fixed_offsets() -> i32
+    match TimeZone.from_posix("<+0545>-5:45")
+        Ok(zone) =>
+            check_offset(@zone, instant(2024, 6, 1, 0, 0, 0), 20700, "+0545", false)
+        Err(_) =>
+            assert false, "<+0545>-5:45 is a POSIX TZ string"
+    match TimeZone.from_posix("UTC0")
+        Ok(zone) =>
+            check_offset(@zone, instant(2024, 6, 1, 0, 0, 0), 0, "UTC", false)
+        Err(_) =>
+            assert false, "UTC0 is a POSIX TZ string"
+    0
+
+[[test]]
+fn test_from_posix_southern_hemisphere_rules() -> i32
+    # The same footer Lord Howe ships: DST from October to April.
+    match TimeZone.from_posix("<+1030>-10:30<+11>-11,M10.1.0,M4.1.0")
+        Ok(zone) =>
+            check_offset(@zone, instant(2024, 1, 15, 0, 0, 0), 39600, "+11", true)
+            check_offset(@zone, instant(2024, 7, 1, 0, 0, 0), 37800, "+1030", false)
+        Err(_) =>
+            assert false, "Lord Howe's POSIX string parses"
+    0
+
+[[test]]
+fn test_utc_is_fixed() -> i32
+    let zone: TimeZone = TimeZone.utc()
+    check_offset(@zone, instant(2024, 6, 1, 0, 0, 0), 0, "UTC", false)
+    check_offset(@zone, instant(1800, 1, 1, 0, 0, 0), 0, "UTC", false)
+    let wall: i64 = instant(2024, 6, 1, 0, 0, 0)
+    match zone.resolve_local(UnixTime { seconds: wall, nanos: 0 })
+        LocalResolution.Unique(at) =>
+            assert at.seconds == wall, "UTC local time is the instant"
+        LocalResolution.Ambiguous { earlier, later } =>
+            assert false, "UTC never repeats"
+        LocalResolution.Nonexistent =>
+            assert false, "UTC never skips"
+    0
+
+[[test]]
+fn test_from_posix_rejects_malformed_strings() -> i32
+    assert from_posix_kind("EST") == 2, "a name with no offset is BadOffset"
+    assert from_posix_kind("EST5EDT") == 5, "a DST name with no rules"
+    assert from_posix_kind("EST5EDT,M3.2.0") == 5, "a start rule with no end"
+    assert from_posix_kind("EST5EDT,M13.2.0,M11.1.0") == 4, "month 13 is no rule"
+    0
+
+# The PosixError variant index for a malformed string: 0 for a parse, 1 for
+# EmptyName, 2 BadOffset, 3 BadName, 4 BadRule, 5 MissingRules, 6 ExtraText.
+[[test_helper]]
+fn from_posix_kind(text: StrView) -> i32
+    match TimeZone.from_posix(text)
+        Ok(_) => 0
+        Err(e) =>
+            match e
+                TzError.BadPosix(p) => posix_kind(p)
+                _ => 7
+
+fn posix_kind(e: PosixError) -> i32
+    match e
+        EmptyName => 1
+        BadOffset => 2
+        BadName => 3
+        BadRule => 4
+        MissingRules => 5
+        ExtraText => 6
+
+# ============================================================================
+# Reading a zone: confinement, load_file, load_in, local
+# ============================================================================
+
+[[test]]
+fn test_load_rejects_names_that_leave_the_root() -> i32
+    assert load_name_kind("../etc/passwd") == 1, "a .. component"
+    assert load_name_kind("America/../../etc/passwd") == 1, "a .. component"
+    assert load_name_kind("/etc/passwd") == 1, "an absolute path"
+    assert load_name_kind("America//New_York") == 1, "an empty component"
+    assert load_name_kind("America/New_York/") == 1, "a trailing slash"
+    assert load_name_kind("") == 1, "the empty name"
+    0
+
+# 1 for NameInvalid, 0 for any other answer (a load or another error).
+[[test_helper]]
+fn load_name_kind(name: StrView) -> i32
+    match TimeZone.load(name)
+        Ok(_) => 0
+        Err(e) =>
+            match e
+                TzError.NameInvalid => 1
+                _ => 0
+
+[[test]]
+fn test_load_in_reads_a_fixture_tree() -> i32
+    var dir: String = match cwd()
+        Ok(d) => d
+        Err(_) =>
+            assert false, "the test's working directory is readable"
+            string_new()
+    dir.push_str("/fixtures/tzif")
+    match TimeZone.load_in(dir.as_view(), "America/New_York")
+        Ok(zone) =>
+            check_offset(@zone, instant(2024, 7, 1, 12, 0, 0), -14400, "EDT", true)
+        Err(_) =>
+            assert false, "load_in reads a fixture zone"
+    0
+
+[[test]]
+fn test_load_in_refuses_a_symlink_out_of_the_root() -> i32
+    let dir: String = sandbox_path("tz_escape", "dir")
+    unlink(dir.as_view())
+    match mkdir(dir.as_view(), 493)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the sandbox directory is created"
+            return 1
+    var link: String = dir.clone()
+    link.push_str("/escape")
+    let made: Result<(), Errno> = symlink("/etc/passwd", link.as_view())
+    let result: Result<TimeZone, TzError> = match made
+        Ok(_) => TimeZone.load_in(dir.as_view(), "escape")
+        Err(_) => Err(TzError.Unverifiable)
+    unlink(link.as_view())
+    rmdir(dir.as_view())
+    match result
+        Err(e) =>
+            match e
+                TzError.Outside => pass
+                _ =>
+                    assert false, "a symlink out of the root is Outside"
+        Ok(_) =>
+            assert false, "a symlink out of the root is not followed"
+    0
+
+[[test]]
+fn test_load_file_reads_a_path() -> i32
+    let path: String = fixture_path("Europe/London")
+    match TimeZone.load_file(path.as_view())
+        Ok(zone) =>
+            check_offset(@zone, instant(2024, 7, 1, 12, 0, 0), 3600, "BST", true)
+        Err(_) =>
+            assert false, "load_file reads its path"
+    0
+
+[[test]]
+fn test_from_tz_dispatches_posix_and_paths() -> i32
+    match TimeZone.from_tz("EST5EDT,M3.2.0,M11.1.0")
+        Ok(zone) =>
+            check_offset(@zone, instant(2024, 7, 1, 12, 0, 0), -14400, "EDT", true)
+        Err(_) =>
+            assert false, "a POSIX TZ string is parsed"
+    let path: String = fixture_path("Europe/London")
+    var colon_path: String = string_from(":")
+    colon_path.push_str(path.as_view())
+    match TimeZone.from_tz(colon_path.as_view())
+        Ok(zone) =>
+            check_offset(@zone, instant(2024, 7, 1, 12, 0, 0), 3600, "BST", true)
+        Err(_) =>
+            assert false, "a :path names a zone file"
+    match TimeZone.from_tz(path.as_view())
+        Ok(zone) =>
+            check_offset(@zone, instant(2024, 1, 15, 12, 0, 0), 0, "GMT", false)
+        Err(_) =>
+            assert false, "an absolute path names a zone file"
+    0
+
+[[test]]
+fn test_local_returns_a_usable_zone() -> i32
+    match TimeZone.local()
+        Ok(zone) =>
+            let when: UnixTime = UnixTime { seconds: instant(2024, 6, 1, 0, 0, 0), nanos: 0 }
+            let offset: Offset = zone.offset_at(when)
+            assert offset.as_seconds() >= -50400 and offset.as_seconds() <= 50400, "a real offset"
+        Err(_) =>
+            assert false, "$TZ or /etc/localtime gives a zone"
+    0
+
+# ============================================================================
+# Malformed and hostile TZif files
+# ============================================================================
+
+[[test]]
+fn test_parse_a_minimal_v1_file() -> i32
+    var buf: [64]u8 = [0; 64]
+    write_header(@buf, 0, 1, 1, 4)
+    endian_write_u32_be(@buf, 44, 0)       # one transition at the epoch
+    buf[48] = 0                            # its type index
+    endian_write_u32_be(@buf, 49, 3600)    # utoff
+    buf[53] = 0                            # isdst
+    buf[54] = 0                            # abbreviation index
+    buf[55] = 'A'
+    buf[56] = 'B'
+    buf[57] = 'C'
+    buf[58] = 0
+    match TimeZone.parse(bytes_view(@buf, 59).as_view())
+        Ok(zone) =>
+            check_offset(@zone, 0, 3600, "ABC", false)
+            check_offset(@zone, -1, 3600, "ABC", false)
+        Err(_) =>
+            assert false, "a minimal v1 file parses"
+    0
+
+[[test]]
+fn test_parse_rejects_bad_version() -> i32
+    var buf: [64]u8 = [0; 64]
+    write_header(@buf, 57, 0, 1, 1)
+    buf[44] = 0
+    match TimeZone.parse(bytes_view(@buf, 45).as_view())
+        Err(e) =>
+            match e
+                TzError.BadVersion(_) => pass
+                _ =>
+                    assert false, "version '9' is BadVersion"
+        Ok(_) =>
+            assert false, "version '9' is BadVersion"
+    0
+
+[[test]]
+fn test_parse_rejects_impossible_counts() -> i32
+    var buf: [64]u8 = [0; 64]
+    write_header(@buf, 0, 0, 0, 1)         # typecnt 0
+    match TimeZone.parse(bytes_view(@buf, 45).as_view())
+        Err(e) =>
+            match e
+                TzError.BadCount => pass
+                _ =>
+                    assert false, "typecnt 0 is BadCount"
+        Ok(_) =>
+            assert false, "typecnt 0 is BadCount"
+    0
+
+[[test]]
+fn test_parse_rejects_truncation() -> i32
+    var empty: [1]u8 = [0]
+    match TimeZone.parse(bytes_view(@empty, 0).as_view())
+        Err(e) =>
+            match e
+                TzError.Truncated => pass
+                _ =>
+                    assert false, "an empty file is Truncated"
+        Ok(_) =>
+            assert false, "an empty file is Truncated"
+    var short: [10]u8 = [0; 10]
+    match TimeZone.parse(bytes_view(@short, 10).as_view())
+        Err(e) =>
+            match e
+                TzError.Truncated => pass
+                _ =>
+                    assert false, "ten zero bytes are Truncated"
+        Ok(_) =>
+            assert false, "ten zero bytes are Truncated"
+    var blank: [44]u8 = [0; 44]
+    match TimeZone.parse(bytes_view(@blank, 44).as_view())
+        Err(e) =>
+            match e
+                TzError.NotTzif => pass
+                _ =>
+                    assert false, "44 zero bytes are NotTzif"
+        Ok(_) =>
+            assert false, "44 zero bytes are NotTzif"
+    0
+
+[[test]]
+fn test_parse_rejects_out_of_range_type_index() -> i32
+    var buf: [64]u8 = [0; 64]
+    write_header(@buf, 0, 1, 1, 2)
+    endian_write_u32_be(@buf, 44, 0)
+    buf[48] = 1                            # the only type is 0
+    endian_write_u32_be(@buf, 49, 0)
+    buf[53] = 0
+    buf[54] = 0
+    buf[55] = 'X'
+    buf[56] = 0
+    match TimeZone.parse(bytes_view(@buf, 57).as_view())
+        Err(e) =>
+            match e
+                TzError.BadType => pass
+                _ =>
+                    assert false, "a type index past typecnt is BadType"
+        Ok(_) =>
+            assert false, "a type index past typecnt is BadType"
+    0
+
+[[test]]
+fn test_parse_rejects_unsorted_transitions() -> i32
+    var buf: [64]u8 = [0; 64]
+    write_header(@buf, 0, 2, 1, 2)
+    endian_write_u32_be(@buf, 44, 10)      # first transition
+    endian_write_u32_be(@buf, 48, 5)       # then one before it
+    buf[52] = 0
+    buf[53] = 0
+    endian_write_u32_be(@buf, 54, 0)       # utoff
+    buf[58] = 0
+    buf[59] = 0
+    buf[60] = 'X'
+    buf[61] = 0
+    match TimeZone.parse(bytes_view(@buf, 62).as_view())
+        Err(e) =>
+            match e
+                TzError.UnsortedTransition => pass
+                _ =>
+                    assert false, "decreasing transition times are refused"
+        Ok(_) =>
+            assert false, "decreasing transition times are refused"
+    0
+
+[[test]]
+fn test_parse_rejects_an_oversized_file() -> i32
+    # One byte over the 1 MiB cap the parser accepts; it rejects on the
+    # length alone, so no header or body is needed.
+    let big: Vec<u8> = vec_zeroed<u8>(1048577)
+    match TimeZone.parse(big.as_view())
+        Err(e) =>
+            match e
+                TzError.TooBig => pass
+                _ =>
+                    assert false, "an oversized file is TooBig"
+        Ok(_) =>
+            assert false, "an oversized file is TooBig"
+    0
+
+[[test]]
+fn test_parse_rejects_unterminated_abbreviation() -> i32
+    var buf: [64]u8 = [0; 64]
+    write_header(@buf, 0, 1, 1, 1)         # one char, and it is not NUL
+    endian_write_u32_be(@buf, 44, 0)
+    buf[48] = 0
+    endian_write_u32_be(@buf, 49, 0)
+    buf[53] = 0
+    buf[54] = 0
+    buf[55] = 'A'
+    match TimeZone.parse(bytes_view(@buf, 56).as_view())
+        Err(e) =>
+            match e
+                TzError.BadAbbreviation => pass
+                _ =>
+                    assert false, "an abbreviation with no NUL is refused"
+        Ok(_) =>
+            assert false, "an abbreviation with no NUL is refused"
+    0
+
+[[test]]
+fn test_describe_names_each_failure() -> i32
+    let a: TzError = TzError.NameInvalid
+    assert a.describe().eq("the time zone name leaves the zoneinfo directory"), "invalid name"
+    let b: TzError = TzError.BadPosix(PosixError.MissingRules)
+    let want: StrView = "bad POSIX TZ string: a DST name with no start and end rules"
+    assert b.describe().eq(want), "bad posix"
+    var buf: [64]u8 = [0; 64]
+    write_header(@buf, 0, 0, 0, 1)
+    match TimeZone.parse(bytes_view(@buf, 45).as_view())
+        Err(e) =>
+            assert e.describe().eq("the time zone file has an impossible count"), "bad count"
+        Ok(_) =>
+            assert false, "typecnt 0 is BadCount"
+    0
