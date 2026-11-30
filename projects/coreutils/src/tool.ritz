@@ -1,0 +1,129 @@
+# Shared readers for the small /bin tools.
+#
+# A missing path and "-" both mean standard input. Line windows share one
+# argument parser: `-n N` and `-nN`, default 10, `--` ends the flags.
+
+import ritzlib.errno { Errno }
+import ritzlib.fd { fd_stdin }
+import ritzlib.fs { read_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+pub const EXIT_OK: i32 = 0
+pub const EXIT_FAIL: i32 = 1
+pub const EXIT_USAGE: i32 = 2
+
+const DEFAULT_LINES: i64 = 10
+const STDIN_PATH: StrView = "-"
+
+# What a tool prints, and the status it returns.
+pub struct ToolOutput
+    status: i32
+    out: String
+    err: String
+
+# Why a line-window flag was refused.
+pub enum ArgError
+    Flag(StrView)              # not a flag this tool accepts
+    Count(StrView)             # not a non-negative line count
+
+impl ArgError
+    # The error and the usage line for the tool named `which`.
+    pub fn describe(self: ArgError, which: StrView) -> String
+        var out: String = string_new()
+        match self
+            Flag(tok) =>
+                format_into(@&out, "{which}: unknown flag {tok}\n")
+            Count(tok) =>
+                format_into(@&out, "{which}: bad line count {tok}\n")
+        format_into(@&out, "usage: {which} [-n N] [FILE]...\n")
+        out
+
+# How many lines, and the index of the first file argument.
+pub struct Window
+    count: i64
+    files_at: i64
+
+# The bytes of `path`, or of standard input when `path` is empty or "-".
+pub fn read_input(path: StrView) -> Result<String, Errno>
+    if path.len == 0 or path.eq(STDIN_PATH)
+        var text: String = string_new()
+        fd_stdin().read_to_end(@&text)?
+        return Ok(text)
+    read_file(path)
+
+# The file operands from `args[from]` on, or one "-" (standard input) when
+# there are none. The views are `args`'.
+pub fn input_paths(args: Span<StrView>, from: i64) -> Vec<StrView>
+    var paths: Vec<StrView> = vec_new<StrView>()
+    for i in from..args.len
+        paths.push(args[i])
+    if paths.is_empty()
+        paths.push(STDIN_PATH)
+    paths
+
+# Append `{which}: {path}: {why}` to `err`, naming standard input "stdin".
+pub fn report_read_error(err: @&String, which: StrView, path: StrView, e: Errno)
+    let shown: StrView = if path.eq(STDIN_PATH) then "stdin" else path
+    let why: StrView = e.message()
+    format_into(err, "{which}: {shown}: {why}\n")
+
+fn parse_count(text: StrView) -> Result<i64, ArgError>
+    match text.parse_i64()
+        Some(n) =>
+            if n < 0
+                return Err(ArgError.Count(text))
+            Ok(n)
+        None => Err(ArgError.Count(text))
+
+# `-n` / `-nN` from `args`, which include the program name at index 0.
+pub fn parse_window(args: Span<StrView>) -> Result<Window, ArgError>
+    var i: i64 = 1
+    var count: i64 = DEFAULT_LINES
+    while i < args.len
+        let tok: StrView = args[i]
+        if tok.eq("--")
+            return Ok(Window { count: count, files_at: i + 1 })
+        if tok.eq(STDIN_PATH)
+            return Ok(Window { count: count, files_at: i })
+        if tok.eq("-n")
+            if i + 1 >= args.len
+                return Err(ArgError.Count(tok))
+            count = parse_count(args[i + 1])?
+            i += 2
+            continue
+        if tok.starts_with("-n") and tok.len > 2
+            count = parse_count(tok.skip(2))?
+            i += 1
+            continue
+        if tok.starts_with("-")
+            return Err(ArgError.Flag(tok))
+        return Ok(Window { count: count, files_at: i })
+    Ok(Window { count: count, files_at: i })
+
+# Read each input and append `keep(text, count)` to the output. `which`
+# names the tool in errors.
+pub fn run_lines(
+    args: Span<StrView>,
+    which: StrView,
+    keep: fn(StrView, i64) -> StrView
+) -> ToolOutput
+    var out: String = string_new()
+    var err: String = string_new()
+    let window: Window = match parse_window(args)
+        Ok(w) => w
+        Err(e) => return ToolOutput { status: EXIT_USAGE, out: out, err: e.describe(which) }
+    var status: i32 = EXIT_OK
+    let paths: Vec<StrView> = input_paths(args, window.files_at)
+    for i in 0..paths.len()
+        let path: StrView = paths.get(i)
+        match read_input(path)
+            Ok(text) =>
+                out.push_str(keep(text.as_view(), window.count))
+            Err(e) =>
+                report_read_error(@&err, which, path, e)
+                status = EXIT_FAIL
+    ToolOutput { status: status, out: out, err: err }

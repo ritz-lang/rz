@@ -34,11 +34,12 @@ from pathlib import Path
 CORE = frozenset({
     "arena", "btree", "cmp", "crc32", "crc32_tables", "deque", "drop", "fmt.digits",
     "gvec", "hash", "hashmap", "indexmap", "int_ops", "memory", "net_addr", "option",
-    "ptr", "result", "sha256", "siphash", "span", "str", "string", "strview",
+    "path_norm", "ptr", "result", "sha256", "siphash", "span", "str", "string", "strview",
 })
 
 # The heap-free core: none imports ritzlib.memory, even transitively.
-BARE = frozenset({"cmp", "fmt.digits", "int_ops", "option", "result", "strview"})
+BARE = frozenset({"cmp", "fmt.digits", "int_ops", "option", "path_norm", "result",
+                  "strview"})
 
 IMPORT = re.compile(r"\s*(?:pub\s+)?import\s+ritzlib\.([A-Za-z_][\w.]*)")
 

@@ -42,7 +42,8 @@ with no syscalls: no core module imports a module outside the core, so
 in `tools/ritzlib_layers.py`, whose check (`make tools-unit`) fails when a
 core module imports a hosted one.
 
-Inside the core, the **bare** modules (`strview`, `option`, `cmp`, `fmt.digits`)
+Inside the core, the **bare** modules (`strview`, `option`, `cmp`, `fmt.digits`,
+`path_norm`)
 import only each other, so they reach no allocator: a target with no heap at
 all, such as harland's UEFI loader, imports them (AGAST #4601). The same check
 fails when a bare module imports one that is not bare.
@@ -97,6 +98,7 @@ itself.
 4. [String Utilities](#string-utilities)
    - [strview](#strview) - Borrowed string views (`StrView`)
    - [str](#str) - C-string interop
+   - [path_norm](#path_norm) - Lexical path normalisation into a buffer
    - [fmt.digits](#fmtdigits) - Integer-to-text digit routines
    - [fmt](#fmt) - Writer, Display / Debug, format specs
    - [ct](#ct) - Constant-time comparison of secrets
@@ -2202,6 +2204,36 @@ emits calls to those symbols.
 | `memset` | `fn(dest: *u8, c: u8, n: i64) -> *u8` | Fill memory |
 | `memcpy` | `fn(dest: *u8, src: *u8, n: i64) -> *u8` | Copy memory |
 | `memcmp` | `fn(a: *u8, b: *u8, n: i64) -> i32` | Compare memory |
+
+---
+
+### path_norm
+
+**Module**: `ritzlib.path_norm` (core, bare)
+
+Lexical path normalisation with no heap: the one implementation of what a
+path means. `ritzlib.path`'s `path_resolve` and the Harland kernel's path
+syscalls both call it, so userspace and the kernel agree on every path.
+`..` drops the name before it (and stays at the root), `.` and empty names
+change nothing, and the result is absolute with no trailing `/`. The form
+is written at the start of the caller's `[u8]` and returned as a view of it;
+it must be shorter than the buffer. Only the finished path needs room: a
+long name that a later `..` drops takes none.
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `path_normalize_into` | `fn(cwd: StrView, path: StrView, buf: [u8]) -> Result<StrView, PathNormError>` | `path` against `cwd` (ignored when `path` is absolute); `Empty`, `BadCwd` or `TooLong` |
+
+```ritz
+import ritzlib.path_norm
+import ritzlib.result
+
+fn path_norm_example() -> i64
+    var buf: [64]u8
+    match path_normalize_into("/home/user", "../etc/./motd", @buf)
+        Ok(normal) => normal.len    # 14: "/home/etc/motd"
+        Err(_) => -1
+```
 
 ---
 

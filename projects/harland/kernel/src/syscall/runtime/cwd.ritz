@@ -3,13 +3,16 @@
 # syscall/runtime/entry.ritz: syscall_table_init (AGAST #2121).
 
 import fs.kfs { kfs_ns_for, kfs_local, kfs_list }
+import fs.route { route_is_sys }
+import fs.sysdata { sys_is_dir, sys_stat_of }
 import goliath.namespace { Namespace }
 import goliath.dir_entry { NsEntry }
-import ritzlib.strview { strview_from_ptr }
-import mm.uptr { uptr_validate_string, uptr_check_write }
+import goliath.path { GOLIATH_PATH_MAX }
+import mm.uptr { uptr_check_write }
 import serial { StrView }
 import syscall.errno { Errno }
-import proc.table { proc_cwd, proc_set_cwd }
+import syscall.runtime.upath { user_cstr }
+import proc.table { proc_cwd, proc_set_cwd, proc_current_pid }
 
 # ============================================================================
 # Working Directory Syscalls
@@ -42,12 +45,11 @@ fn sys_getcwd_impl(buf: *u8, size: u64) -> i64
     return cwd.len
 
 # sys_chdir_impl: Change current working directory
-# Args: path_view = path to new directory (the handler's validated view)
-# Returns: 0 on success, Errno.NoEnt / Inval / NameTooLong / NoDev on error
+# Args: path_view = the handler's resolved absolute path
+# Returns: 0 on success, Errno.NoEnt / Inval / NameTooLong / NotDir / NoDev
 #
-# The path must be absolute and normal: userspace resolves a relative one,
-# `.` and `..` against its cwd before the syscall (ritzlib.path, AGAST
-# #4776), and the kernel stores it as the cwd verbatim.
+# The handler has already resolved a relative path, `.` and `..` against
+# the process cwd. This stores that absolute directory.
 fn sys_chdir_impl(path_view: StrView) -> i64
     if path_view.len == 0
         return Errno.NoEnt as i64
@@ -55,6 +57,16 @@ fn sys_chdir_impl(path_view: StrView) -> i64
         return Errno.Inval as i64
     if path_view.len >= 255
         return Errno.NameTooLong as i64
+
+    # /sys is the kernel's view, not a namespace directory. A directory
+    # there is a cwd; a file is not; an unknown name is stat's error.
+    if route_is_sys(path_view)
+        let pid: u64 = proc_current_pid()
+        if sys_is_dir(pid, path_view)
+            return proc_set_cwd(path_view) as i64
+        match sys_stat_of(pid, path_view)
+            Ok(_) => return Errno.NotDir as i64
+            Err(e) => return e as i64
 
     # Verify the path exists in the namespace. /var and below are checked in
     # the persistent subtree, where they are "/" and "/x" (fs/kfs.ritz, #4321).
@@ -82,11 +94,10 @@ pub fn sys_getcwd_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
             return Errno.Fault as i64
     return sys_getcwd_impl(rdi as *u8, rsi)
 
-# chdir(path) -> 0 or -errno
+# chdir(path) -> 0 or -errno. A relative path, `.` and `..` resolve
+# against this process's cwd; the view the impl stores is `path_buf`.
 pub fn sys_chdir_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
-    # SECURITY: Validate path string; its length (NUL within 4096 bytes)
-    # makes the one view the impl uses.
-    let path_result: i64 = uptr_validate_string(rdi as *u8, 4096)
-    if path_result < 0
-        return Errno.Fault as i64
-    return sys_chdir_impl(strview_from_ptr(rdi as *u8, path_result))
+    var path_buf: [GOLIATH_PATH_MAX]u8
+    match user_cstr(rdi, @path_buf)
+        Ok(path) => sys_chdir_impl(path)
+        Err(e) => e as i64

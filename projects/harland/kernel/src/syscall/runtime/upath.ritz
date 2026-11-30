@@ -2,30 +2,55 @@
 #
 # mkdir, unlink and rmdir take a path as (bytes, length) in two registers,
 # as open and stat do. user_path is the checks they share, made once, on the
-# caller's bytes, before the kernel reads them.
+# caller's bytes, before the kernel reads them. The path is then the normal
+# absolute form against this process's cwd, written into the caller's
+# buffer: a relative path, `.` and `..` resolve here, and an absolute path
+# is unchanged apart from that normalisation.
 #
 # Its own module: a bare `Ok(...)` is ambiguous in the handler modules,
 # which import enums that declare `Ok` too (syscall/errno.ritz
 # errno_result's note).
 
 import serial { StrView }
+import ritzlib.path_norm { PathNormError, path_normalize_into }
 import ritzlib.result { Result }
 import syscall.errno { Errno }
-import mm.uptr { uptr_check_read }
-import goliath.path { GOLIATH_PATH_MAX, PATH_SEP }
+import mm.uptr { uptr_check_read, uptr_validate_string }
+import goliath.path { GOLIATH_PATH_MAX }
+import proc.table { proc_cwd }
 
-# The (ptr, len) path argument as a view of the caller's bytes: non-empty,
-# at most GOLIATH_PATH_MAX, readable, absolute. The kernel takes absolute
-# paths only: userspace resolves a relative one, `.` and `..` against its
-# cwd first (ritzlib.path, AGAST #4776).
-pub fn user_path(ptr: u64, len: u64) -> Result<StrView, Errno>
+# PathNormError as the syscall errno. Empty is open(2)'s ENOENT.
+pub fn path_norm_errno(err: PathNormError) -> Errno
+    match err
+        Empty => Errno.NoEnt
+        BadCwd => Errno.Inval
+        TooLong => Errno.NameTooLong
+
+# `path` against the running process's cwd, written at the start of `buf`.
+# The view is `buf`'s, which the caller keeps alive while it uses it. An
+# absolute path is only normalised. A form of `buf.len` bytes or more is
+# NameTooLong, so a GOLIATH_PATH_MAX buffer holds any path the kernel takes.
+pub fn resolve_path(path: StrView, buf: [u8]) -> Result<StrView, Errno>
+    match path_normalize_into(proc_cwd(), path, buf)
+        Ok(normal) => Ok(normal)
+        Err(e) => Err(path_norm_errno(e))
+
+# The (ptr, len) path argument, resolved into `buf`: non-empty, at most
+# GOLIATH_PATH_MAX, readable. Empty is NoEnt. The view is `buf`'s.
+pub fn user_path(ptr: u64, len: u64, buf: [u8]) -> Result<StrView, Errno>
     if len == 0
-        return Err(Errno.Inval)
+        return Err(Errno.NoEnt)
     if len > GOLIATH_PATH_MAX as u64
         return Err(Errno.NameTooLong)
     if uptr_check_read(ptr as *u8, len) != 0
         return Err(Errno.Fault)
-    let path: StrView = StrView { ptr: ptr as *u8, len: len as i64 }
-    if path.get(0) != PATH_SEP
-        return Err(Errno.Inval)
-    Ok(path)
+    resolve_path(StrView { ptr: ptr as *u8, len: len as i64 }, buf)
+
+# A NUL-terminated path argument (chdir and readdir take one), resolved into
+# `buf`. A missing NUL, a NULL, or a pointer outside user space is Fault.
+# The view is `buf`'s.
+pub fn user_cstr(ptr: u64, buf: [u8]) -> Result<StrView, Errno>
+    let n: i64 = uptr_validate_string(ptr as *u8, GOLIATH_PATH_MAX as u64)
+    if n < 0
+        return Err(Errno.Fault)
+    user_path(ptr, n as u64, buf)

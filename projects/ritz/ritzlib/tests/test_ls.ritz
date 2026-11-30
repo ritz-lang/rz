@@ -114,25 +114,28 @@ fn make_tree(suffix: StrView) -> String
 # ============================================================================
 
 [[test]]
-fn test_one_per_line_sorted_and_no_dotfiles() -> i32
+fn test_one_per_line_sorted_hides_other_dotfiles() -> i32
     let dir: String = make_tree("sort")
     let r: LsOutput = ls_args1(dir.as_view())
     remove_dir_all(dir.as_view())
     assert r.status == 0
     assert r.err.as_view().is_empty()
-    assert count_lines(r.out.as_view()) == 4
+    assert count_lines(r.out.as_view()) == 6
+    assert has_line(r.out.as_view(), "./")
+    assert has_line(r.out.as_view(), "../")
     assert has_line(r.out.as_view(), "alpha")
     assert has_line(r.out.as_view(), "beta")
     assert has_line(r.out.as_view(), "run")
-    assert has_line(r.out.as_view(), "sub")
+    assert has_line(r.out.as_view(), "sub/")
     assert not r.out.as_view().contains(".hidden")
-    # Sorted: alpha before beta before run before sub.
     let text: StrView = r.out.as_view()
+    let idot: i64 = text.find("./")
+    let idotdot: i64 = text.find("../")
     let ia: i64 = text.find("alpha")
     let ib: i64 = text.find("beta")
     let ir: i64 = text.find("run")
-    let isub: i64 = text.find("sub")
-    assert ia >= 0 and ia < ib and ib < ir and ir < isub
+    let isub: i64 = text.find("sub/")
+    assert idot < ia and idotdot < ia and ia < ib and ib < ir and ir < isub
     0
 
 # ============================================================================
@@ -146,8 +149,8 @@ fn test_all_on_a_named_directory() -> i32
     remove_dir_all(dir.as_view())
     assert r.status == 0
     assert count_lines(r.out.as_view()) == 7
-    assert has_line(r.out.as_view(), ".")
-    assert has_line(r.out.as_view(), "..")
+    assert has_line(r.out.as_view(), "./")
+    assert has_line(r.out.as_view(), "../")
     assert has_line(r.out.as_view(), ".hidden")
     assert has_line(r.out.as_view(), "alpha")
     assert has_line(r.out.as_view(), "beta")
@@ -273,6 +276,31 @@ fn test_bad_option_status_2() -> i32
     assert r.out.as_view().is_empty()
     0
 
+# The stderr line `arg` alone gets, after checking it is a usage error.
+[[test_helper]]
+fn usage_error(arg: StrView) -> String
+    let r: LsOutput = ls_args1(arg)
+    assert r.status == 2, "a usage error"
+    assert r.out.as_view().is_empty(), "nothing listed"
+    string_from(r.err.as_view())
+
+[[test]]
+fn test_bad_long_options_name_the_whole_argument() -> i32
+    assert usage_error("--colr").eq("ls: unrecognized option '--colr'\n"), "unknown option"
+    assert usage_error("--width=0").eq("ls: invalid line width: '0'\n"), "a width below 1"
+    assert usage_error("--width=wide").eq("ls: invalid line width: 'wide'\n"), "not a number"
+    let bad_when: StrView = "ls: invalid argument 'sometimes' for '--color'\n"
+    assert usage_error("--color=sometimes").eq(bad_when), "bad WHEN"
+    assert usage_error("-lz").eq("ls: invalid option -- 'z'\n"), "the short flag in a cluster"
+    0
+
+[[test]]
+fn test_help_stops_parsing_before_a_later_error() -> i32
+    let r: LsOutput = ls_args2("--help", "-z")
+    assert r.status == 0, "help wins when it comes first"
+    assert r.out.as_view().starts_with("Usage: ls"), "the usage"
+    0
+
 [[test]]
 fn test_help_prints_usage_and_exits_0() -> i32
     let r: LsOutput = ls_args1("--help")
@@ -300,20 +328,298 @@ fn test_combined_flags() -> i32
     let r: LsOutput = ls_args2("-la", dir.as_view())
     remove_dir_all(dir.as_view())
     assert r.status == 0
-    assert has_line_ending(r.out.as_view(), " .")
-    assert has_line_ending(r.out.as_view(), " ..")
+    assert has_line_ending(r.out.as_view(), " ./")
+    assert has_line_ending(r.out.as_view(), " ../")
     assert has_line_ending(r.out.as_view(), ".hidden")
     let hidden: StrView = line_containing(r.out.as_view(), ".hidden")
     assert hidden.starts_with("-rw")
     0
 
 [[test]]
-fn test_empty_directory_prints_nothing() -> i32
+fn test_empty_directory_lists_dot_and_dotdot() -> i32
     let dir: String = sandbox_path("ls", "empty")
     remove_dir_all(dir.as_view())
     assert mkdir(dir.as_view(), 493).is_ok()
     let r: LsOutput = ls_args1(dir.as_view())
     remove_dir_all(dir.as_view())
     assert r.status == 0
-    assert r.out.as_view().is_empty()
+    assert count_lines(r.out.as_view()) == 2
+    assert has_line(r.out.as_view(), "./")
+    assert has_line(r.out.as_view(), "../")
+    0
+
+# ============================================================================
+# Default listing: "." and "..", directory marks, type color, columns
+# ============================================================================
+
+# GNU dircolors defaults. A regular file uses a distinct sequence, not the
+# directory or executable one. The reset is "\x1b[0m".
+const DIR_COLOR: StrView = "\x1b[01;34m"
+const EXEC_COLOR: StrView = "\x1b[01;32m"
+const FILE_COLOR: StrView = "\x1b[00m"
+
+fn listing0() -> LsOutput
+    var argv: Vec<StrView> = vec_new<StrView>()
+    argv.push("ls")
+    ls_collect(span_from_vec<StrView>(@argv), false)
+
+fn listing1(arg: StrView) -> LsOutput
+    var argv: Vec<StrView> = vec_new<StrView>()
+    argv.push("ls")
+    argv.push(arg)
+    ls_collect(span_from_vec<StrView>(@argv), false)
+
+# `-C --width=16` on a terminal: color follows the terminal, not a flag.
+fn listing_terminal(dir: StrView) -> LsOutput
+    var argv: Vec<StrView> = vec_new<StrView>()
+    argv.push("ls")
+    argv.push("-C")
+    argv.push("--width=16")
+    argv.push(dir)
+    ls_collect(span_from_vec<StrView>(@argv), true)
+
+# The same grid on a pipe, color forced on.
+fn listing_always(dir: StrView) -> LsOutput
+    var argv: Vec<StrView> = vec_new<StrView>()
+    argv.push("ls")
+    argv.push("-C")
+    argv.push("--color=always")
+    argv.push("--width=16")
+    argv.push(dir)
+    ls_collect(span_from_vec<StrView>(@argv), false)
+
+# Drop ESC ... m sequences. Column math is on what remains.
+fn strip_color(text: StrView) -> String
+    var out: String = string_new()
+    var i: i64 = 0
+    while i < text.len
+        let b: u8 = text.get(i)
+        if b == 0x1b
+            i += 1
+            while i < text.len and text.get(i) != 'm'
+                i += 1
+            if i < text.len
+                i += 1
+        else
+            if not out.push(b)
+                return out
+            i += 1
+    out
+
+fn is_month(name: StrView) -> bool
+    match name
+        "Jan" => true
+        "Feb" => true
+        "Mar" => true
+        "Apr" => true
+        "May" => true
+        "Jun" => true
+        "Jul" => true
+        "Aug" => true
+        "Sep" => true
+        "Oct" => true
+        "Nov" => true
+        "Dec" => true
+        _ => false
+
+# A -l line: mode, a decimal size, then "Mon D HH:MM".
+fn long_has_size_and_time(line: StrView) -> bool
+    if line.len < 11 or line.get(10) != ' '
+        return false
+    let rest: StrView = line.skip(11).trim_start()
+    match rest.split_once(' ')
+        Some(p) =>
+            if p.before.is_empty()
+                return false
+            var i: i64 = 0
+            while i < p.before.len
+                let c: u8 = p.before.get(i)
+                if c < '0' or c > '9'
+                    return false
+                i += 1
+            let month: StrView = p.after
+            is_month(month.take(3)) and month.len > 3 and month.get(3) == ' '
+        None => false
+
+# Column index where each name starts. Spaces separate cells.
+fn token_starts(line: StrView) -> Vec<i64>
+    var starts: Vec<i64> = vec_new<i64>()
+    var i: i64 = 0
+    var in_tok: bool = false
+    while i < line.len
+        let b: u8 = line.get(i)
+        if b == ' '
+            in_tok = false
+        else if not in_tok
+            starts.push(i)
+            in_tok = true
+        i += 1
+    starts
+
+# Every row's names start in the same columns. A short last row may omit
+# a trailing cell; a row of one name is not a grid.
+fn columns_align(visible: StrView) -> bool
+    var first: [8]i64
+    var first_n: i64 = 0
+    var rows: i64 = 0
+    var rest: StrView = visible
+    while not rest.is_empty()
+        let end: i64 = rest.find_byte('\n')
+        let line: StrView = rest.take(end)
+        if end < rest.len
+            rest = rest.skip(end + 1)
+        else
+            rest = rest.take(0)
+        if line.is_empty()
+            continue
+        let starts: Vec<i64> = token_starts(line)
+        if starts.len < 2 or starts.len > 8
+            return false
+        rows += 1
+        if rows == 1
+            var k: i64 = 0
+            while k < starts.len
+                first[k] = starts.get(k)
+                k += 1
+            first_n = starts.len
+        else
+            if starts.len > first_n
+                return false
+            var k: i64 = 0
+            while k < starts.len
+                if starts.get(k) != first[k]
+                    return false
+                k += 1
+    rows >= 2
+
+[[test_helper]]
+fn assert_colored_name(raw: StrView, seq: StrView, name: StrView)
+    var want: String = string_from(seq)
+    assert want.push_str(name), "color prefix"
+    assert raw.contains(want.as_view()), "the name wears its type color"
+
+[[test_helper]]
+fn assert_colored_columns(out: LsOutput)
+    assert out.status == 0, "colored columns"
+    assert out.err.as_view().is_empty(), "no errors"
+    let raw: StrView = out.out.as_view()
+    assert_colored_name(raw, DIR_COLOR, "./")
+    assert_colored_name(raw, DIR_COLOR, "../")
+    assert_colored_name(raw, DIR_COLOR, "sub/")
+    assert_colored_name(raw, EXEC_COLOR, "run")
+    assert not raw.contains("run*"), "the star is only for -F"
+    assert_colored_name(raw, FILE_COLOR, "alpha")
+    assert_colored_name(raw, FILE_COLOR, "beta")
+    assert not raw.contains(".hidden"), "dotfiles stay hidden"
+    let stripped: String = strip_color(raw)
+    assert raw.len > stripped.as_view().len, "color bytes are in the listing"
+    assert columns_align(stripped.as_view()), "columns align on visible characters"
+    assert has_line_in_grid(stripped.as_view(), "./"), "the grid shows ./"
+    assert has_line_in_grid(stripped.as_view(), "../"), "the grid shows ../"
+    assert has_line_in_grid(stripped.as_view(), "sub/"), "the grid marks the directory"
+
+# A column cell, not a whole line: the name sits between spaces or edges.
+fn has_line_in_grid(text: StrView, name: StrView) -> bool
+    var rest: StrView = text
+    while not rest.is_empty()
+        let end: i64 = rest.find_byte('\n')
+        let line: StrView = rest.take(end)
+        if cell_eq(line, name)
+            return true
+        if end >= rest.len
+            break
+        rest = rest.skip(end + 1)
+    false
+
+fn cell_eq(line: StrView, name: StrView) -> bool
+    var i: i64 = 0
+    while i < line.len
+        while i < line.len and line.get(i) == ' '
+            i += 1
+        if i >= line.len
+            break
+        let start: i64 = i
+        while i < line.len and line.get(i) != ' '
+            i += 1
+        if line.slice(start, i).eq(name)
+            return true
+    false
+
+[[test]]
+fn test_default_lists_dot_and_dotdot() -> i32
+    let dir: String = make_tree("dots")
+    assert chdir(dir.as_view()).is_ok(), "enter the fixture"
+    let bare: LsOutput = listing0()
+    let dotted: LsOutput = listing1(".")
+    let lines: LsOutput = listing1("-1")
+    assert chdir("/").is_ok(), "leave the fixture"
+    remove_dir_all(dir.as_view())
+    assert bare.status == 0, "no operand"
+    assert dotted.status == 0, "explicit dot"
+    assert lines.status == 0, "one per line"
+    assert has_line(lines.out.as_view(), "./"), "default listing has ./"
+    assert has_line(lines.out.as_view(), "../"), "default listing has ../"
+    assert has_line(bare.out.as_view(), "./"), "no operand lists ./"
+    assert has_line(bare.out.as_view(), "../"), "no operand lists ../"
+    assert has_line(dotted.out.as_view(), "./"), "'.' lists ./"
+    assert has_line(dotted.out.as_view(), "../"), "'.' lists ../"
+    assert not lines.out.as_view().contains(".hidden"), "other dotfiles stay hidden"
+    assert count_lines(lines.out.as_view()) == 6, "./ ../ alpha beta run sub/"
+    let text: StrView = lines.out.as_view()
+    let idot: i64 = text.find("./")
+    let idotdot: i64 = text.find("../")
+    let ialpha: i64 = text.find("alpha")
+    assert idot < text.len and idot < idotdot and idotdot < ialpha, "sorted . .. alpha"
+    0
+
+[[test]]
+fn test_directories_are_marked() -> i32
+    let dir: String = make_tree("marks")
+    let plain: LsOutput = ls_args2("-1", dir.as_view())
+    let classified: LsOutput = ls_args2("-F", dir.as_view())
+    remove_dir_all(dir.as_view())
+    assert plain.status == 0, "short listing"
+    assert has_line(plain.out.as_view(), "sub/"), "a directory is marked without -F"
+    assert has_line(plain.out.as_view(), "alpha"), "a regular file has no mark"
+    assert not has_line(plain.out.as_view(), "alpha/"), "a file is not a directory"
+    assert has_line(plain.out.as_view(), "run"), "an executable is unmarked without -F"
+    assert not has_line(plain.out.as_view(), "run*"), "the star needs -F"
+    assert has_line(classified.out.as_view(), "run*"), "-F marks an executable"
+    assert has_line(classified.out.as_view(), "sub/"), "-F keeps the directory mark"
+    assert has_line(plain.out.as_view(), "./"), "the directory itself is marked"
+    assert has_line(plain.out.as_view(), "../"), "the parent is marked"
+    0
+
+[[test]]
+fn test_long_lists_mode_size_mtime_and_marked_name() -> i32
+    let dir: String = make_tree("longmark")
+    let r: LsOutput = ls_args2("-l", dir.as_view())
+    remove_dir_all(dir.as_view())
+    assert r.status == 0, "long listing"
+    let alpha: StrView = line_containing(r.out.as_view(), "alpha")
+    assert alpha.starts_with("-rw"), "mode"
+    assert alpha.ends_with("alpha"), "name"
+    assert long_has_size_and_time(alpha), "size and mtime"
+    let sub: StrView = line_containing(r.out.as_view(), "sub")
+    assert sub.starts_with("drwx"), "directory mode"
+    assert sub.ends_with("sub/"), "the long listing marks the directory"
+    assert long_has_size_and_time(sub), "directory size and mtime"
+    assert has_line_ending(r.out.as_view(), " ./"), "long listing includes ./"
+    assert has_line_ending(r.out.as_view(), " ../"), "long listing includes ../"
+    0
+
+[[test]]
+fn test_terminal_colors_and_columns() -> i32
+    let dir: String = make_tree("color")
+    let shown: LsOutput = listing_terminal(dir.as_view())
+    remove_dir_all(dir.as_view())
+    assert_colored_columns(shown)
+    0
+
+[[test]]
+fn test_color_always_aligns_on_a_pipe() -> i32
+    let dir: String = make_tree("colorpipe")
+    let shown: LsOutput = listing_always(dir.as_view())
+    remove_dir_all(dir.as_view())
+    assert_colored_columns(shown)
     0

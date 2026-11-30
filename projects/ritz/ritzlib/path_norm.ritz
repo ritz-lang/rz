@@ -1,0 +1,105 @@
+# ritzlib/path_norm.ritz - lexical path normalisation into a caller's buffer
+#
+# The one implementation of what a path means. ritzlib.path's path_resolve
+# (hosted, returns a String) and the Harland kernel's syscall paths (no
+# heap) both call path_normalize_into, so userspace and the kernel cannot
+# disagree on a path.
+#
+# Resolution is lexical: `..` drops the name before it and never reads the
+# filesystem, and a `..` at the root stays at the root. The normal form is
+# absolute: one `/` between names, no `.` or `..`, and no trailing `/`
+# except on the root itself.
+#
+# The names are read from the last to the first, so each surviving name is
+# written once, right to left, at the end of the buffer, then moved to its
+# start. Only the finished path needs room: a long name that a later `..`
+# drops never takes any. Bare: it imports no allocator.
+
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+
+const SEP: u8 = '/'
+
+# Why a path has no normal form.
+pub enum PathNormError
+    Empty        # `path` is empty (open(2)'s ENOENT)
+    BadCwd       # `path` is relative and `cwd` is not absolute
+    TooLong      # the normal form is not shorter than the buffer
+
+# A path's last name, and the text before the `/` that precedes it.
+struct LastName
+    name: StrView
+    before: StrView
+
+fn last_name(text: StrView) -> LastName
+    var at: i64 = text.len
+    while at > 0 and text.get(at - 1) != SEP
+        at -= 1
+    let before_len: i64 = if at > 0 then at - 1 else 0
+    LastName { name: text.skip(at), before: text.take(before_len) }
+
+# The normal form being written right to left into the end of `buf`.
+struct NormalForm
+    buf: [u8]
+    start: i64          # buf[start..] holds the names written so far
+    skip: i64           # `..`s still to drop a name written before them
+
+impl NormalForm
+    # Take in the names of `text`, from its last to its first.
+    fn take_names(self: @&NormalForm, text: StrView) -> Result<(), PathNormError>
+        var rest: StrView = text
+        while not rest.is_empty()
+            let split: LastName = last_name(rest)
+            self.take(split.name)?
+            rest = split.before
+        Ok(())
+
+    fn take(self: @&NormalForm, name: StrView) -> Result<(), PathNormError>
+        if name.is_empty() or name.eq(".")
+            return Ok(())
+        if name.eq("..")
+            self.skip += 1
+            return Ok(())
+        if self.skip > 0
+            self.skip -= 1
+            return Ok(())
+        self.prepend_name(name)
+
+    # `/` and `name` in front of what is written. Index 0 stays free, so a
+    # finished form is always shorter than the buffer.
+    fn prepend_name(self: @&NormalForm, name: StrView) -> Result<(), PathNormError>
+        let need: i64 = name.len + 1
+        if need >= self.start
+            return Err(PathNormError.TooLong)
+        self.start -= need
+        self.buf[self.start] = SEP
+        for i in 0..name.len
+            self.buf[self.start + 1 + i] = name.get(i)
+        Ok(())
+
+# The normal absolute form of `path`, taken against `cwd` unless `path`
+# starts with `/`, written at the start of `buf`. The view is `buf`'s, valid
+# while `buf` is; no NUL is written. An absolute `path` ignores `cwd`.
+# Err(Empty) for an empty `path`, Err(BadCwd) for a relative `path` when
+# `cwd` is not absolute, Err(TooLong) when the form has `buf.len` bytes or
+# more. A path is at most a few KiB, so `buf` is usually a stack array:
+# pass it as `@buf`.
+pub fn path_normalize_into(cwd: StrView, path: StrView, buf: [u8]) -> Result<StrView, PathNormError>
+    if path.is_empty()
+        return Err(PathNormError.Empty)
+    let relative: bool = not path.starts_with("/")
+    if relative and not cwd.starts_with("/")
+        return Err(PathNormError.BadCwd)
+    var w: NormalForm = NormalForm { buf: buf, start: buf.len, skip: 0 }
+    w.take_names(path)?
+    if relative
+        w.take_names(cwd)?
+    if w.start == buf.len
+        if buf.len < 2
+            return Err(PathNormError.TooLong)
+        buf[0] = SEP
+        return Ok(StrView { ptr: buf.ptr, len: 1 })
+    let len: i64 = buf.len - w.start
+    for i in 0..len
+        buf[i] = buf[w.start + i]
+    Ok(StrView { ptr: buf.ptr, len: len })
