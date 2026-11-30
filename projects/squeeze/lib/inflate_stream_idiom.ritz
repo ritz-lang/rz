@@ -1,0 +1,384 @@
+# lib/inflate_stream_idiom.ritz - Incremental decompression with typed status.
+#
+# `Inflater` takes compressed bytes with `push` and writes uncompressed bytes
+# into the caller's buffer with `pull`. `pull` reports `Done`, `NeedInput` or
+# `NeedOutput`, and a failure is an `InflateError`.
+#
+# The inflate core (lib/inflate.ritz) decodes a whole deflate stream from one
+# contiguous input into one buffer and has no resumable state, so this type
+# accumulates input and decodes when the caller marks the input complete with
+# `finish`. Compressed input is bounded by a limit fixed at construction and
+# uncompressed output by a second, so a small hostile stream cannot make either
+# buffer grow without bound. The cost of the core's shape is that output is
+# produced at `finish`, not spread across the `push` calls.
+
+import ritzlib.endian { endian_read_u32_be, endian_read_u32_le }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result
+import ritzlib.span { Bytes, span_from_vec }
+import ritzlib.strview { StrView }
+
+import crc32
+import adler32
+import inflate
+
+
+# ============================================================================
+# Limits and container constants
+# ============================================================================
+
+# The default bound on compressed input for `Inflater.new`, in bytes.
+pub const DEFAULT_INPUT_LIMIT: i64 = 16 * 1024 * 1024
+
+# The default bound on uncompressed output for `Inflater.new`, in bytes.
+pub const DEFAULT_OUTPUT_LIMIT: i64 = 16 * 1024 * 1024
+
+# The largest LZ77 window deflate defines (RFC 1951).
+pub const MAX_WINDOW: i64 = 32768
+
+# The smallest stream of each container: header, an empty deflate block and
+# the trailer enough for the fixed fields.
+const IS_GZIP_MIN_LEN: i64 = 20
+const IS_GZIP_HEADER_SIZE: i64 = 10
+const IS_GZIP_TRAILER_SIZE: i64 = 8
+
+const IS_ZLIB_MIN_LEN: i64 = 8
+const IS_ZLIB_HEADER_SIZE: i64 = 2
+const IS_ZLIB_TRAILER_SIZE: i64 = 4
+
+const IS_GZIP_MAGIC_1: u8 = 0x1f
+const IS_GZIP_MAGIC_2: u8 = 0x8b
+const IS_GZIP_CM_DEFLATE: u8 = 8
+const IS_GZIP_FHCRC: u8 = 0x02
+const IS_GZIP_FEXTRA: u8 = 0x04
+const IS_GZIP_FNAME: u8 = 0x08
+const IS_GZIP_FCOMMENT: u8 = 0x10
+const IS_GZIP_RESERVED_FLAGS: u8 = 0xe0
+
+const IS_ZLIB_CM_DEFLATE: u8 = 8
+const IS_ZLIB_FDICT: u8 = 0x20
+const IS_ZLIB_HEADER_CHECK_MOD: u32 = 31
+const IS_ZLIB_MAX_CINFO: u8 = 7
+
+# The low 32 bits of a size, for the gzip trailer's modulo-2^32 ISIZE.
+const IS_SIZE_MOD_32: i64 = 0xFFFFFFFF
+
+
+# ============================================================================
+# Types
+# ============================================================================
+
+# The container around the deflate stream.
+pub enum InflateKind
+    Raw       # a bare deflate stream (RFC 1951)
+    Zlib      # the zlib wrapper (RFC 1950)
+    Gzip      # a gzip member (RFC 1952)
+
+
+# What `pull` reports when no error occurred.
+pub enum InflateStatus
+    Done        # the stream decoded; the output is in the caller's buffer
+    NeedInput   # push more compressed bytes, then call `finish`
+    NeedOutput  # the caller's buffer was too small; pull again with a bigger one
+
+
+# Why a stream did not decode.
+pub enum InflateError
+    BadHeader                  # the container header is not gzip or zlib
+    DictionaryUnsupported      # the zlib header asks for a preset dictionary
+    BadChecksum                # the trailer's checksum or size did not match
+    Truncated                  # the input ended before the stream did
+    OutputLimitExceeded        # the output would pass the caller's limit
+    InputLimitExceeded         # the compressed input would pass its limit
+    WindowLimitExceeded        # the declared window is past its limit
+    InvalidBlock               # a deflate block or Huffman code is invalid
+    InvalidDistance            # a back-reference points before the output
+    OutOfMemory                # the input buffer could not be grown
+    Closed                     # input was pushed after `finish`
+
+
+impl InflateError
+    # A short description of the failure, for a caller that prints one.
+    pub fn describe(self: InflateError) -> StrView
+        match self
+            InflateError.BadHeader => "not a gzip, zlib or deflate stream"
+            InflateError.DictionaryUnsupported => "a preset dictionary is not supported"
+            InflateError.BadChecksum => "the trailer checksum or size is wrong"
+            InflateError.Truncated => "the stream ended early"
+            InflateError.OutputLimitExceeded => "the output is past the limit"
+            InflateError.InputLimitExceeded => "the input is past the limit"
+            InflateError.WindowLimitExceeded => "the declared window is past the limit"
+            InflateError.InvalidBlock => "an invalid deflate block or code"
+            InflateError.InvalidDistance => "a back-reference before the output"
+            InflateError.OutOfMemory => "not enough memory"
+            InflateError.Closed => "the input was already finished"
+
+
+# Bounds on one stream, fixed when the inflater is built. `input` caps the
+# compressed bytes accepted, `output` the uncompressed bytes produced, and
+# `window` the LZ77 window a zlib header may declare (never past MAX_WINDOW).
+pub struct InflateLimits
+    input: i64
+    output: i64
+    window: i64
+
+
+impl InflateLimits
+    # The default bounds: 16 MiB each way with the full deflate window.
+    pub fn standard() -> InflateLimits
+        InflateLimits {
+            input: DEFAULT_INPUT_LIMIT,
+            output: DEFAULT_OUTPUT_LIMIT,
+            window: MAX_WINDOW
+        }
+
+    # Explicit bounds. A bound that is not positive, or a window past
+    # MAX_WINDOW, is refused rather than clamped, so a caller cannot turn a
+    # limit off by passing zero.
+    pub fn bounded(input: i64, output: i64, window: i64) -> Result<InflateLimits, InflateError>
+        if input <= 0
+            return Err(InflateError.InputLimitExceeded)
+        if output <= 0
+            return Err(InflateError.OutputLimitExceeded)
+        if window <= 0 or window > MAX_WINDOW
+            return Err(InflateError.WindowLimitExceeded)
+        Ok(InflateLimits { input: input, output: output, window: window })
+
+
+# One stream's decoder. Owns the compressed bytes accepted so far; the caller
+# owns the output buffer `pull` writes into.
+pub struct Inflater
+    kind: InflateKind
+    input: Vec<u8>          # compressed bytes accepted so far
+    input_limit: i64
+    output_limit: i64
+    window_limit: i64
+    finished: bool          # `finish` was called: no more input is accepted
+    done: bool              # the stream decoded successfully
+    produced: i64           # bytes the last successful `pull` wrote
+
+
+impl Inflater
+    # A decoder for `kind` with the standard limits.
+    pub fn new(kind: InflateKind) -> Inflater
+        let limits: InflateLimits = InflateLimits.standard()
+        Inflater.with_limits(kind, @limits)
+
+    # A decoder for `kind` with the given, already-validated limits. Compressed
+    # input past `input_limit` is refused, and output past `output_limit` is
+    # an error rather than a bigger buffer.
+    pub fn with_limits(kind: InflateKind, limits: @InflateLimits) -> Inflater
+        Inflater {
+            kind: kind,
+            input: vec_new<u8>(),
+            input_limit: limits.input,
+            output_limit: limits.output,
+            window_limit: limits.window,
+            finished: false,
+            done: false,
+            produced: 0
+        }
+
+    # Accept the next chunk of compressed bytes. The chunk is refused before
+    # the buffer grows when it would pass the input limit, so a declared
+    # length from the wire cannot request an unbounded allocation.
+    pub fn push(self: @&Inflater, chunk: [u8]) -> Result<(), InflateError>
+        if self.done or self.finished
+            return Err(InflateError.Closed)
+        let room: i64 = self.input_limit - self.input.len
+        if chunk.len > room
+            return Err(InflateError.InputLimitExceeded)
+        if not self.input.push_span(chunk)
+            return Err(InflateError.OutOfMemory)
+        Ok(())
+
+    # The caller will push no more bytes. Returns Truncated when the buffer is
+    # too short to hold even an empty stream of this kind; `pull` catches a
+    # stream that is cut anywhere later.
+    pub fn finish(self: @&Inflater) -> Result<(), InflateError>
+        self.finished = true
+        let shortest: i64 = match self.kind
+            InflateKind.Raw => 1
+            InflateKind.Zlib => IS_ZLIB_MIN_LEN
+            InflateKind.Gzip => IS_GZIP_MIN_LEN
+        if self.input.len < shortest
+            return Err(InflateError.Truncated)
+        Ok(())
+
+    # Decode the buffered input into `out` and report what the caller does
+    # next. Before `finish` the answer is always NeedInput: the core cannot
+    # tell an incomplete prefix from a complete stream. On Done, `out` holds
+    # `output_len` bytes. A caller buffer smaller than the stream is answered
+    # with NeedOutput, and pulling again with a bigger buffer retries the
+    # decode from the start; once the declared output limit is reached the
+    # answer is OutputLimitExceeded instead.
+    pub fn pull(self: @&Inflater, out: [u8]) -> Result<InflateStatus, InflateError>
+        if self.done
+            return Ok(InflateStatus.Done)
+        if not self.finished
+            return Ok(InflateStatus.NeedInput)
+
+        var cap: i64 = out.len
+        if cap > self.output_limit
+            cap = self.output_limit
+
+        let decoded: Decoded = self.decode_into(out, cap)?
+        match decoded
+            Decoded.Produced(n) =>
+                self.produced = n
+                self.done = true
+                Ok(InflateStatus.Done)
+            Decoded.Full =>
+                if cap >= self.output_limit
+                    Err(InflateError.OutputLimitExceeded)
+                else
+                    Ok(InflateStatus.NeedOutput)
+
+    # Bytes the last successful `pull` wrote into the caller's buffer. Zero
+    # until the stream is done, and zero for a stream with no output.
+    pub fn output_len(self: @Inflater) -> i64
+        self.produced
+
+    # Decode the accumulated input into `out`, capped at `cap` bytes.
+    fn decode_into(self: @Inflater, out: [u8], cap: i64) -> Result<Decoded, InflateError>
+        let input: [u8] = span_from_vec<u8>(@self.input)
+        match self.kind
+            InflateKind.Raw => raw_decode(input, out, cap)
+            InflateKind.Zlib => zlib_decode_into(input, out, cap, self.window_limit)
+            InflateKind.Gzip => gzip_decode_into(input, out, cap)
+
+
+# ============================================================================
+# Decoding one buffered stream
+# ============================================================================
+
+# What decoding a whole buffered stream produced.
+enum Decoded
+    Produced(i64)   # the buffer holds this many bytes
+    Full            # the buffer was too small; the stream is not done
+
+
+# The core's result as a Decoded, keeping OUTPUT_FULL distinct from a typed
+# failure so `pull` can answer NeedOutput instead of an error.
+fn inflate_outcome(code: i64) -> Result<Decoded, InflateError>
+    if code >= 0
+        return Ok(Decoded.Produced(code))
+    if code == INFLATE_ERR_OUTPUT_FULL
+        return Ok(Decoded.Full)
+    Err(inflate_error(code))
+
+
+# The typed error for a core failure code.
+fn inflate_error(code: i64) -> InflateError
+    if code == INFLATE_ERR_TRUNCATED
+        return InflateError.Truncated
+    if code == INFLATE_ERR_INVALID_DISTANCE
+        return InflateError.InvalidDistance
+    InflateError.InvalidBlock
+
+
+# Raw deflate (RFC 1951). An empty input is not an empty stream: the core
+# reports success for zero bytes, and a stream still needs a final block.
+fn raw_decode(input: [u8], out: [u8], cap: i64) -> Result<Decoded, InflateError>
+    if input.len == 0
+        return Err(InflateError.Truncated)
+    inflate_outcome(inflate(input.as_ptr(), input.len, out.as_ptr(), cap))
+
+
+# A gzip member (RFC 1952): read the header, inflate the payload, then check
+# the CRC-32 and ISIZE trailer. Every field length is checked against what is
+# left before it is used.
+fn gzip_decode_into(input: [u8], out: [u8], cap: i64) -> Result<Decoded, InflateError>
+    let n: i64 = input.len
+    if n < IS_GZIP_MIN_LEN
+        return Err(InflateError.Truncated)
+    if input.get(0) != IS_GZIP_MAGIC_1 or input.get(1) != IS_GZIP_MAGIC_2
+        return Err(InflateError.BadHeader)
+    if input.get(2) != IS_GZIP_CM_DEFLATE
+        return Err(InflateError.BadHeader)
+    let flags: u8 = input.get(3)
+    if (flags & IS_GZIP_RESERVED_FLAGS) != 0
+        return Err(InflateError.BadHeader)
+
+    let data_end: i64 = n - IS_GZIP_TRAILER_SIZE
+    var pos: i64 = IS_GZIP_HEADER_SIZE
+
+    if (flags & IS_GZIP_FEXTRA) != 0
+        if pos + 2 > data_end
+            return Err(InflateError.Truncated)
+        let xlen: i64 = (input.get(pos) as i64) | ((input.get(pos + 1) as i64) << 8)
+        pos = pos + 2 + xlen
+        if pos > data_end
+            return Err(InflateError.Truncated)
+    if (flags & IS_GZIP_FNAME) != 0
+        pos = skip_nul_terminated(input, pos, data_end)?
+    if (flags & IS_GZIP_FCOMMENT) != 0
+        pos = skip_nul_terminated(input, pos, data_end)?
+    if (flags & IS_GZIP_FHCRC) != 0
+        pos = pos + 2
+        if pos > data_end
+            return Err(InflateError.Truncated)
+
+    if pos > data_end
+        return Err(InflateError.Truncated)
+
+    let decoded: Decoded = raw_decode(input.slice(pos, data_end), out, cap)?
+    match decoded
+        Decoded.Produced(written) =>
+            if crc32(out.as_ptr(), written) != endian_read_u32_le(input, data_end)
+                return Err(InflateError.BadChecksum)
+            let expected_size: u32 = endian_read_u32_le(input, data_end + 4)
+            let actual_size: u32 = (written & IS_SIZE_MOD_32) as u32
+            if actual_size != expected_size
+                return Err(InflateError.BadChecksum)
+            Ok(Decoded.Produced(written))
+        Decoded.Full => Ok(Decoded.Full)
+
+
+# A zlib stream (RFC 1950): validate the header, inflate the payload, then
+# check the Adler-32 trailer. A preset dictionary is a named refusal rather
+# than a feature that silently mis-decodes.
+fn zlib_decode_into(input: [u8], out: [u8], cap: i64, window: i64) -> Result<Decoded, InflateError>
+    let n: i64 = input.len
+    if n < IS_ZLIB_MIN_LEN
+        return Err(InflateError.Truncated)
+
+    let cmf: u8 = input.get(0)
+    if (cmf & 0x0f) != IS_ZLIB_CM_DEFLATE
+        return Err(InflateError.BadHeader)
+    let cinfo: u8 = cmf >> 4
+    if cinfo > IS_ZLIB_MAX_CINFO
+        return Err(InflateError.BadHeader)
+    # RFC 1950: the window is 2^(CINFO + 8) bytes.
+    let declared: i64 = 1 << ((cinfo as i32) + 8)
+    if declared > window
+        return Err(InflateError.WindowLimitExceeded)
+
+    let flg: u8 = input.get(1)
+    if (((cmf as u32) << 8) | (flg as u32)) % IS_ZLIB_HEADER_CHECK_MOD != 0
+        return Err(InflateError.BadHeader)
+    if (flg & IS_ZLIB_FDICT) != 0
+        return Err(InflateError.DictionaryUnsupported)
+
+    let data_end: i64 = n - IS_ZLIB_TRAILER_SIZE
+    let decoded: Decoded = raw_decode(input.slice(IS_ZLIB_HEADER_SIZE, data_end), out, cap)?
+    match decoded
+        Decoded.Produced(written) =>
+            if adler32(out.as_ptr(), written) != endian_read_u32_be(input, data_end)
+                return Err(InflateError.BadChecksum)
+            Ok(Decoded.Produced(written))
+        Decoded.Full => Ok(Decoded.Full)
+
+
+# ============================================================================
+# Container helpers
+# ============================================================================
+
+# The position just past a NUL-terminated optional field that starts at
+# `start` and must end before `limit`.
+fn skip_nul_terminated(input: [u8], start: i64, limit: i64) -> Result<i64, InflateError>
+    let tail: [u8] = input.slice(start, limit)
+    let nul: i64 = tail.find_byte(0)
+    if nul >= tail.len
+        return Err(InflateError.Truncated)
+    Ok(start + nul + 1)
