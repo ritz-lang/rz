@@ -75,6 +75,7 @@ pub fn main() -> i32
 | `confined.ritz` | `ritzlib.confined` | resolve and open untrusted relative paths under a directory root |
 | `cstr.ritz` | `ritzlib.cstr` | C interop only; StrView/String everywhere else |
 | `ct.ritz` | `ritzlib.ct` | Constant-time comparison (AGAST #1863) |
+| `diff.ritz` | `ritzlib.diff` | line diff: edit scripts (Myers, patience) and unified output |
 | `drop.ritz` | `ritzlib.drop` | Drop trait for automatic cleanup |
 | `elf.ritz` | `ritzlib.elf` | ELF Binary Format Parser |
 | `endian.ritz` | `ritzlib.endian` | big- and little-endian integers in a byte span |

@@ -79,6 +79,7 @@ modules links without sys. A freestanding program defines all three itself.
    - [hashmap](#hashmap) - Hash map for i64 keys
    - [sort](#sort) - Stable in-place sort of a `Vec<T: Ord>`
    - [heap](#heap) - Binary heap priority queue (`BinaryHeap<T: Ord>`)
+   - [diff](#diff) - Line diff: edit scripts and unified output
    - [span](#span) - Non-owning memory views
 4. [String Utilities](#string-utilities)
    - [strview](#strview) - Borrowed string views (`StrView`)
@@ -921,6 +922,63 @@ fn test_sort_example() -> i32
 | Function | Signature | Description |
 |----------|-----------|-------------|
 | `sort<T: Ord>` | `fn(v: @&Vec<T>)` | Stable ascending sort in place |
+
+---
+
+### diff
+
+**Module**: `ritzlib.diff`
+
+An edit script is a run-length list of `Equal`, `Delete` and `Insert` ranges
+over two sequences. `split_lines` views newline-terminated lines in place, so
+no text is copied; a line is a `StrView` into the caller's buffer.
+
+`diff` is Myers O(ND) with the linear-space divide and conquer, so memory is
+O(N) on any input and the script is shortest. `diff_patience` matches
+`git diff --patience`: lines unique on both sides are matched, their longest
+increasing run kept, and a gap with no unique line falls back to Myers. Both
+shift change groups into the position GNU diff and git give them.
+
+`format_hunks` writes the unified-diff body; `format_patch` adds the two file
+header lines. Hunks use `DEFAULT_CONTEXT` (3) unchanged lines, a
+`@@ -a,b +c,d @@` header, git's section heading, and
+`\ No newline at end of file`; the caller supplies `--- path` and
+`+++ path` without `a/`/`b/` prefixes.
+
+```ritz
+import ritzlib.diff
+import ritzlib.gvec
+import ritzlib.span
+import ritzlib.strview
+
+[[test]]
+fn test_diff_example() -> i32
+    let old: Vec<StrView> = split_lines("a\nb\nc\n")
+    let new: Vec<StrView> = split_lines("a\nX\nc\n")
+    let script: EditScript = diff_lines(@old, @new)
+    assert script.changed_lines() == 2
+    let patch = script.format_patch("--- a/f", "+++ b/f",
+                                    span_from_vec<StrView>(@old),
+                                    span_from_vec<StrView>(@new),
+                                    DEFAULT_CONTEXT)
+    assert patch.as_view().eq("--- a/f\n+++ b/f\n@@ -1,3 +1,3 @@\n a\n-b\n+X\n c\n")
+    0
+```
+
+| Item | Signature | Description |
+|------|-----------|-------------|
+| `split_lines` | `fn(text: StrView) -> Vec<StrView>` | Lines, each with its `\n` except a last line that has none |
+| `diff<T: Eq>` | `fn(a: [T], b: [T]) -> EditScript` | Shortest script, Myers, O(N) memory |
+| `diff_patience<T: Eq + Hash>` | `fn(a: [T], b: [T]) -> EditScript` | Patience script, as `git diff --patience` |
+| `diff_with<T: Eq + Hash>` | `fn(a, b, algo: DiffAlgorithm) -> EditScript` | `Myers` or `Patience` |
+| `diff_lines`, `diff_lines_patience` | `fn(@Vec<StrView>, @Vec<StrView>) -> EditScript` | The line-list form |
+| `EditScript.len()`, `get(i)`, `is_empty()` | | Its runs, and whether the inputs differ |
+| `EditScript.changed_lines()` | `fn() -> i64` | Deleted plus inserted lines: the edit distance |
+| `EditRange` | `struct { kind, old_start, old_len, new_start, new_len }` | One run; Delete has `new_len` 0, Insert `old_len` 0 |
+| `format_hunks` | `s.format_hunks(old: [StrView], new: [StrView], context: i64) -> String` | The hunk body, no file headers |
+| `format_patch` | `s.format_patch(old_header, new_header, old, new, context) -> String` | Headers plus hunks; empty when the inputs are equal |
+| `DEFAULT_CONTEXT` | `const i64 = 3` | git's default context |
+| `MAX_EDIT_DISTANCE` | `const i64 = 4096` | The Myers cap: beyond it a region is replaced wholesale |
 
 ---
 

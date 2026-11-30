@@ -1,0 +1,781 @@
+# ritzlib/diff.ritz - line diff: edit scripts (Myers, patience) and unified output
+#
+# An edit script is a run-length list of Equal/Delete/Insert ranges over two
+# sequences. No text is copied: a line is a StrView into the caller's buffer,
+# and `split_lines` views newline-terminated lines in place.
+#
+#     let old: Vec<StrView> = split_lines(old_text)
+#     let new: Vec<StrView> = split_lines(new_text)
+#     let script: EditScript = diff_lines(@old, @new)
+#     let patch: String = script.format_patch("--- a/f", "+++ b/f",
+#                                             span_from_vec<StrView>(@old),
+#                                             span_from_vec<StrView>(@new),
+#                                             DEFAULT_CONTEXT)
+#
+# `diff` is Myers O(ND) with the linear-space divide and conquer, so memory is
+# O(old + new) on any input, and the script is a shortest one. A region that
+# needs more than MAX_EDIT_DISTANCE changes stops there and is replaced
+# wholesale, bounding the O(D^2) walk. `diff_patience` selects the patience
+# algorithm: lines unique on both sides are matched, their longest increasing
+# run is kept, and a gap with no unique line falls back to Myers, as
+# `git diff --patience` does.
+#
+# Either script's change groups are then slid into the position GNU diff and
+# git give them (up while the line before matches the last changed line, then
+# down while the first changed line matches the line after), so a run of
+# repeated lines is reported at the same hunk boundary git reports it.
+#
+# The unified formatter emits what `git diff --no-index --no-prefix` prints
+# after its `diff --git` and `index` lines: the caller supplies the two file
+# header lines (`--- path`, `+++ path`), and gets those, the hunks with
+# `DEFAULT_CONTEXT` unchanged lines, the `\ No newline at end of file`
+# markers, and git's hunk-section heading (the nearest preceding line that
+# starts with a letter, `_` or `$`, trimmed and cut at 80 bytes).
+
+import ritzlib.gvec
+import ritzlib.hash
+import ritzlib.hashmap
+import ritzlib.option
+import ritzlib.span
+import ritzlib.string
+import ritzlib.strview
+
+# What one run of the edit script does.
+pub enum EditKind
+    Equal        # the two runs are the same lines
+    Delete       # the old run has no counterpart on the new side
+    Insert       # the new run has no counterpart on the old side
+
+# One run of the edit script. An Equal run has old_len == new_len, a Delete
+# has new_len 0 and an Insert old_len 0. The runs tile both sequences in
+# order, so old_start and new_start are where the run begins in each.
+pub struct EditRange
+    kind: EditKind
+    old_start: i64
+    old_len: i64
+    new_start: i64
+    new_len: i64
+
+# The edit script from one sequence to another. Owns its ranges.
+pub struct EditScript
+    ranges: Vec<EditRange>
+
+# The algorithm `diff_with` runs.
+pub enum DiffAlgorithm
+    Myers
+    Patience
+
+# The unified formatter's default context: three unchanged lines each side.
+pub const DEFAULT_CONTEXT: i64 = 3
+
+# The most diagonals Myers searches in one region before replacing it
+# wholesale. Bounds the O(D^2) walk on a pathological pair.
+pub const MAX_EDIT_DISTANCE: i64 = 4096
+
+# git's hunk-section heading is cut to this many bytes.
+const MAX_HEADING_LENGTH: i64 = 80
+
+# An empty edit script.
+fn edit_script_new() -> EditScript
+    EditScript { ranges: vec_new<EditRange>() }
+
+impl EditScript
+    # The number of runs. Runs of one kind that meet are always merged.
+    pub fn len(self: @EditScript) -> i64
+        self.ranges.len()
+
+    # True when the two sequences are the same.
+    pub fn is_empty(self: @EditScript) -> bool
+        self.ranges.len() == 0
+
+    # The run at `index`. The caller checks `index < len()`.
+    pub fn get(self: @EditScript, index: i64) -> EditRange
+        self.ranges.get(index)
+
+    # The number of lines deleted plus inserted: the edit distance.
+    pub fn changed_lines(self: @EditScript) -> i64
+        var n: i64 = 0
+        for i in 0..self.ranges.len()
+            let r: EditRange = self.ranges.get(i)
+            if r.kind != EditKind.Equal
+                n += r.old_len + r.new_len
+        n
+
+    # The unified diff body: hunks only, no file headers. `context` unchanged
+    # lines surround each change (DEFAULT_CONTEXT is git's default; a negative
+    # `context` is treated as 0). Empty when the sequences do not differ.
+    # `old_lines` and `new_lines` must be the sequences `self` was computed
+    # from.
+    pub fn format_hunks(self: @EditScript, old_lines: [StrView],
+                        new_lines: [StrView], context: i64) -> String
+        var out: String = string_new()
+        format_hunks_into(@&out, self, old_lines, new_lines, context)
+        out
+
+    # A complete unified diff: `old_header` and `new_header` (for example
+    # `"--- a/f"`, `"+++ b/f"`, without their newlines), then the hunks.
+    # Empty when the sequences do not differ, as `git diff` prints nothing.
+    # The arrays must be the sequences `self` was computed from.
+    pub fn format_patch(self: @EditScript, old_header: StrView, new_header: StrView,
+                        old_lines: [StrView], new_lines: [StrView], context: i64) -> String
+        var out: String = string_new()
+        if self.changed_lines() == 0
+            return out
+        out.push_str(old_header)
+        out.push_str("\n")
+        out.push_str(new_header)
+        out.push_str("\n")
+        format_hunks_into(@&out, self, old_lines, new_lines, context)
+        out
+
+    # Add a run, merging it with the last run when both are of one kind and
+    # meet end to start.
+    fn push_range(self: @&EditScript, kind: EditKind, old_start: i64, old_len: i64,
+                  new_start: i64, new_len: i64)
+        if self.ranges.len() > 0
+            let last_index: i64 = self.ranges.len() - 1
+            let last: EditRange = self.ranges.get(last_index)
+            let same_old: bool = last.old_start + last.old_len == old_start
+            let same_new: bool = last.new_start + last.new_len == new_start
+            if last.kind == kind and same_old and same_new
+                let merged: EditRange = EditRange {
+                    kind: kind,
+                    old_start: last.old_start,
+                    old_len: last.old_len + old_len,
+                    new_start: last.new_start,
+                    new_len: last.new_len + new_len,
+                }
+                self.ranges.set(last_index, merged)
+                return
+        let added: EditRange = EditRange {
+            kind: kind,
+            old_start: old_start,
+            old_len: old_len,
+            new_start: new_start,
+            new_len: new_len,
+        }
+        self.ranges.push(added)
+
+    fn push_equal(self: @&EditScript, old_start: i64, n: i64, new_start: i64)
+        self.push_range(EditKind.Equal, old_start, n, new_start, n)
+
+    fn push_delete(self: @&EditScript, old_start: i64, n: i64, new_start: i64)
+        self.push_range(EditKind.Delete, old_start, n, new_start, 0)
+
+    fn push_insert(self: @&EditScript, old_start: i64, new_start: i64, n: i64)
+        self.push_range(EditKind.Insert, old_start, 0, new_start, n)
+
+# The shortest edit script (Myers) from `a` to `b`. Items compare with Eq.
+# Memory is O(a.len + b.len); a region needing more than MAX_EDIT_DISTANCE
+# changes is replaced wholesale rather than searched further.
+pub fn diff<T: Eq>(a: [T], b: [T]) -> EditScript
+    var raw: EditScript = edit_script_new()
+    myers_rec<T>(a, b, 0, a.len(), 0, b.len(), @&raw)
+    compact<T>(a, b, raw)
+
+# The patience algorithm's edit script from `a` to `b`, matching
+# `git diff --patience`: match lines unique on both sides, keep their longest
+# increasing run, and diff the gaps, falling back to Myers where a gap has no
+# unique line. Needs Hash to count occurrences.
+pub fn diff_patience<T: Eq + Hash>(a: [T], b: [T]) -> EditScript
+    var raw: EditScript = edit_script_new()
+    patience_rec<T>(a, b, 0, a.len(), 0, b.len(), @&raw)
+    compact<T>(a, b, raw)
+
+# The edit script `algo` picks. Hash is needed for the patience variant.
+pub fn diff_with<T: Eq + Hash>(a: [T], b: [T], algo: DiffAlgorithm) -> EditScript
+    match algo
+        Myers => diff<T>(a, b)
+        Patience => diff_patience<T>(a, b)
+
+# The Myers edit script for two line lists.
+pub fn diff_lines(old_lines: @Vec<StrView>, new_lines: @Vec<StrView>) -> EditScript
+    diff<StrView>(span_from_vec<StrView>(old_lines), span_from_vec<StrView>(new_lines))
+
+# The patience edit script for two line lists.
+pub fn diff_lines_patience(old_lines: @Vec<StrView>, new_lines: @Vec<StrView>) -> EditScript
+    diff_patience<StrView>(span_from_vec<StrView>(old_lines), span_from_vec<StrView>(new_lines))
+
+# View `text`'s lines, each including its trailing '\n' except a last line
+# that has none. No text is copied; the views live as long as `text`. Because
+# the newline is part of the view, a final line without one compares unequal
+# to the same text with one, so that difference is a changed line.
+pub fn split_lines(text: StrView) -> Vec<StrView>
+    var lines: Vec<StrView> = vec_new<StrView>()
+    var start: i64 = 0
+    for i in 0..text.len
+        if text.get(i) == '\n'
+            lines.push(text.slice(start, i + 1))
+            start = i + 1
+    if start < text.len
+        lines.push(text.slice(start, text.len))
+    lines
+
+# ============================================================================
+# Myers: the linear-space middle snake
+# ============================================================================
+
+# A common run found by middle_snake, in the coordinates of its region: the
+# run is a[x..u] == b[y..v], with u - x == v - y.
+struct Snake
+    x: i64
+    y: i64
+    u: i64
+    v: i64
+
+fn items_eq<T: Eq>(a: [T], i: i64, b: [T], j: i64) -> bool
+    let x: T = a.get(i)
+    let y: T = b.get(j)
+    x.equals(@y)
+
+# One snake on a shortest path from (0,0) to (n,m), found by searching forward
+# and backward until the two paths overlap. None when more than
+# MAX_EDIT_DISTANCE diagonals would be needed.
+fn middle_snake<T: Eq>(a: [T], b: [T]) -> Option<Snake>
+    let n: i64 = a.len()
+    let m: i64 = b.len()
+    let half: i64 = (n + m + 1) / 2
+    let search: i64 = if half < MAX_EDIT_DISTANCE then half else MAX_EDIT_DISTANCE
+    let odd: bool = ((n - m) & 1) == 1
+    let size: i64 = 2 * search + 3
+    let offset: i64 = search + 1
+    var v1: Vec<i64> = vec_zeroed<i64>(size)
+    var v2: Vec<i64> = vec_zeroed<i64>(size)
+    for i in 0..size
+        v1.set(i, -1)
+        v2.set(i, -1)
+    v1.set(offset + 1, 0)
+    v2.set(offset + 1, 0)
+    for d in 0..=search
+        var k: i64 = -d
+        while k <= d
+            var x: i64
+            if k == -d or (k != d and v1.get(offset + k - 1) < v1.get(offset + k + 1))
+                x = v1.get(offset + k + 1)
+            else
+                x = v1.get(offset + k - 1) + 1
+            var y: i64 = x - k
+            let x0: i64 = x
+            let y0: i64 = y
+            while x < n and y < m and items_eq<T>(a, x, b, y)
+                x += 1
+                y += 1
+            v1.set(offset + k, x)
+            let k2: i64 = (n - m) - k
+            let reachable: bool = odd and k2 >= -(d - 1) and k2 <= d - 1
+            let met: bool = reachable and v2.get(offset + k2) >= 0
+            if met and x + v2.get(offset + k2) >= n
+                return Some(Snake { x: x0, y: y0, u: x, v: y })
+            k += 2
+        k = -d
+        while k <= d
+            var x: i64
+            if k == -d or (k != d and v2.get(offset + k - 1) < v2.get(offset + k + 1))
+                x = v2.get(offset + k + 1)
+            else
+                x = v2.get(offset + k - 1) + 1
+            var y: i64 = x - k
+            let x0: i64 = x
+            let y0: i64 = y
+            while x < n and y < m and items_eq<T>(a, n - 1 - x, b, m - 1 - y)
+                x += 1
+                y += 1
+            v2.set(offset + k, x)
+            let k1: i64 = (n - m) - k
+            let reachable: bool = not odd and k1 >= -d and k1 <= d
+            let met: bool = reachable and v1.get(offset + k1) >= 0
+            if met and v2.get(offset + k) + v1.get(offset + k1) >= n
+                return Some(Snake { x: n - x, y: m - y, u: n - x0, v: m - y0 })
+            k += 2
+    None
+
+# A region with its common prefix and suffix removed: what remains is
+# `a[ma..mah]` against `b[mb..mbh]`.
+struct Trimmed
+    prefix: i64
+    suffix: i64
+    ma: i64
+    mb: i64
+    mah: i64
+    mbh: i64
+
+# Strip the common prefix and suffix of a[alo..ahi] and b[blo..bhi].
+fn trim_common<T: Eq>(a: [T], b: [T], alo: i64, ahi: i64, blo: i64, bhi: i64) -> Trimmed
+    var prefix: i64 = 0
+    loop
+        let ia: i64 = alo + prefix
+        let ib: i64 = blo + prefix
+        if ia >= ahi or ib >= bhi
+            break
+        if not items_eq<T>(a, ia, b, ib)
+            break
+        prefix += 1
+    var suffix: i64 = 0
+    loop
+        let ia: i64 = ahi - suffix
+        let ib: i64 = bhi - suffix
+        if ia <= alo + prefix or ib <= blo + prefix
+            break
+        if not items_eq<T>(a, ia - 1, b, ib - 1)
+            break
+        suffix += 1
+    let trimmed: Trimmed = Trimmed {
+        prefix: prefix,
+        suffix: suffix,
+        ma: alo + prefix,
+        mb: blo + prefix,
+        mah: ahi - suffix,
+        mbh: bhi - suffix,
+    }
+    trimmed
+
+# Diff a[alo..ahi] against b[blo..bhi] into out. Common ends are stripped
+# first; the middle is split at a middle snake, or replaced wholesale when
+# the search hits MAX_EDIT_DISTANCE.
+fn myers_rec<T: Eq>(a: [T], b: [T], alo: i64, ahi: i64, blo: i64, bhi: i64, out: @&EditScript)
+    let t: Trimmed = trim_common<T>(a, b, alo, ahi, blo, bhi)
+    if t.prefix > 0
+        out.push_equal(alo, t.prefix, blo)
+    if t.ma >= t.mah and t.mb >= t.mbh
+        pass
+    else if t.ma >= t.mah
+        out.push_insert(t.ma, t.mb, t.mbh - t.mb)
+    else if t.mb >= t.mbh
+        out.push_delete(t.ma, t.mah - t.ma, t.mb)
+    else
+        match middle_snake<T>(a.slice(t.ma, t.mah), b.slice(t.mb, t.mbh))
+            Some(sn) => apply_snake<T>(a, b, t.ma, t.mah, t.mb, t.mbh, sn, out)
+            None =>
+                out.push_delete(t.ma, t.mah - t.ma, t.mb)
+                out.push_insert(t.ma, t.mb, t.mbh - t.mb)
+    if t.suffix > 0
+        out.push_equal(ahi - t.suffix, t.suffix, bhi - t.suffix)
+
+# Diff the two sides of `sn` and emit the common run between them. A
+# degenerate snake makes no progress, so its region is replaced wholesale.
+fn apply_snake<T: Eq>(a: [T], b: [T], ma: i64, mah: i64, mb: i64, mbh: i64,
+                     sn: Snake, out: @&EditScript)
+    if sn.x == 0 and sn.y == 0 and sn.u == 0 and sn.v == 0
+        out.push_delete(ma, mah - ma, mb)
+        out.push_insert(ma, mb, mbh - mb)
+        return
+    myers_rec<T>(a, b, ma, ma + sn.x, mb, mb + sn.y, out)
+    if sn.u > sn.x
+        out.push_equal(ma + sn.x, sn.u - sn.x, mb + sn.y)
+    myers_rec<T>(a, b, ma + sn.u, mah, mb + sn.v, mbh, out)
+
+# ============================================================================
+# Patience: unique common lines and their longest increasing run
+# ============================================================================
+
+# A matched line: index `a` in the old region and `b` in the new.
+struct Anchor
+    a: i64
+    b: i64
+
+# How often one side holds a line, and where its first occurrence is.
+struct LineCount
+    index: i64
+    count: i64
+
+# The patience anchors of a region. A line qualifies when it occurs once on
+# each side; the longest run of such anchors increasing in both is kept.
+fn patience_anchors<T: Eq + Hash>(a: [T], b: [T]) -> Vec<Anchor>
+    var a_count: HashMap<T, LineCount> = hashmap_with_cap<T, LineCount>(a.len() * 2)
+    for i in 0..a.len()
+        match a_count.get(a.get(i))
+            Some(prev) =>
+                let next: LineCount = LineCount { index: prev.index, count: prev.count + 1 }
+                a_count.insert(a.get(i), next)
+            None =>
+                a_count.insert(a.get(i), LineCount { index: i, count: 1 })
+    var b_count: HashMap<T, LineCount> = hashmap_with_cap<T, LineCount>(b.len() * 2)
+    for j in 0..b.len()
+        match b_count.get(b.get(j))
+            Some(prev) =>
+                let next: LineCount = LineCount { index: prev.index, count: prev.count + 1 }
+                b_count.insert(b.get(j), next)
+            None =>
+                b_count.insert(b.get(j), LineCount { index: j, count: 1 })
+    var raw: Vec<Anchor> = vec_new<Anchor>()
+    for i in 0..a.len()
+        match unique_in_b<T>(a, i, @&a_count, @&b_count)
+            Some(j) => raw.push(Anchor { a: i, b: j })
+            None => pass
+    patience_lis(@raw)
+
+# b's index of a[i] when a[i] occurs once on each side, else None.
+fn unique_in_b<T: Eq + Hash>(a: [T], i: i64, a_count: @&HashMap<T, LineCount>,
+                             b_count: @&HashMap<T, LineCount>) -> Option<i64>
+    let mine: LineCount = match a_count.get(a.get(i))
+        Some(seen) => seen
+        None => return None
+    if mine.count != 1 or mine.index != i
+        return None
+    match b_count.get(a.get(i))
+        Some(other) =>
+            if other.count == 1
+                Some(other.index)
+            else
+                None
+        None => None
+
+# The longest run of anchors increasing in b (they are already increasing in
+# a). Patience sorting: tails holds the smallest tail index per length.
+fn patience_lis(anchors: @Vec<Anchor>) -> Vec<Anchor>
+    var out: Vec<Anchor> = vec_new<Anchor>()
+    let n: i64 = anchors.len()
+    if n == 0
+        return out
+    var tails: Vec<i64> = vec_new<i64>()
+    var prev: Vec<i64> = vec_new<i64>()
+    for i in 0..n
+        let bi: i64 = anchors.get(i).b
+        var lo: i64 = 0
+        var hi: i64 = tails.len()
+        while lo < hi
+            let mid: i64 = lo + (hi - lo) / 2
+            if anchors.get(tails.get(mid)).b < bi
+                lo = mid + 1
+            else
+                hi = mid
+        if lo > 0
+            prev.push(tails.get(lo - 1))
+        else
+            prev.push(-1)
+        if lo == tails.len()
+            tails.push(i)
+        else
+            tails.set(lo, i)
+    let count: i64 = tails.len()
+    var chain: Vec<Anchor> = vec_with_cap<Anchor>(count)
+    var idx: i64 = tails.get(count - 1)
+    while idx >= 0
+        chain.push(anchors.get(idx))
+        idx = prev.get(idx)
+    var k: i64 = chain.len() - 1
+    while k >= 0
+        out.push(chain.get(k))
+        k -= 1
+    out
+
+# Patience diff of a[alo..ahi] against b[blo..bhi] into out. Common ends are
+# stripped; the rest is cut at the patience anchors, and a gap with none
+# falls back to Myers.
+fn patience_rec<T: Eq + Hash>(a: [T], b: [T], alo: i64, ahi: i64,
+                              blo: i64, bhi: i64, out: @&EditScript)
+    let t: Trimmed = trim_common<T>(a, b, alo, ahi, blo, bhi)
+    if t.prefix > 0
+        out.push_equal(alo, t.prefix, blo)
+    if t.ma >= t.mah and t.mb >= t.mbh
+        pass
+    else if t.ma >= t.mah
+        out.push_insert(t.ma, t.mb, t.mbh - t.mb)
+    else if t.mb >= t.mbh
+        out.push_delete(t.ma, t.mah - t.ma, t.mb)
+    else
+        let anchors: Vec<Anchor> = patience_anchors<T>(a.slice(t.ma, t.mah),
+                                                      b.slice(t.mb, t.mbh))
+        if anchors.len() == 0
+            myers_rec<T>(a, b, t.ma, t.mah, t.mb, t.mbh, out)
+        else
+            patience_gaps<T>(a, b, t.ma, t.mah, t.mb, t.mbh, @anchors, out)
+    if t.suffix > 0
+        out.push_equal(ahi - t.suffix, t.suffix, bhi - t.suffix)
+
+# Diff the gaps between the patience anchors and emit each anchor itself.
+fn patience_gaps<T: Eq + Hash>(a: [T], b: [T], ma: i64, mah: i64, mb: i64, mbh: i64,
+                               anchors: @Vec<Anchor>, out: @&EditScript)
+    var ca: i64 = ma
+    var cb: i64 = mb
+    for i in 0..anchors.len()
+        let an: Anchor = anchors.get(i)
+        patience_rec<T>(a, b, ca, ma + an.a, cb, mb + an.b, out)
+        out.push_equal(ma + an.a, 1, mb + an.b)
+        ca = ma + an.a + 1
+        cb = mb + an.b + 1
+    patience_rec<T>(a, b, ca, mah, cb, mbh, out)
+
+# ============================================================================
+# Boundary shifting: put each change group where GNU diff and git put it
+# ============================================================================
+
+# A changed flag, with out-of-range indexes reading as unchanged: the scan
+# steps one line past an end at a line it has consumed.
+fn flag_at(changed: @Vec<i64>, k: i64) -> i64
+    if k < 0 or k >= changed.len()
+        return 0
+    changed.get(k)
+
+# Shift one file's change groups as GNU diff and git do: slide a group up
+# while the line before it matches its last line, merging groups; then down
+# while its first line matches the line after; then back to align with a
+# group on the other side. `changed` is this file's flags, `other` the other
+# file's. Group lengths, so the edit distance, never change.
+fn shift_boundaries<T: Eq>(lines: [T], changed: @&Vec<i64>, other: @&Vec<i64>)
+    let n: i64 = lines.len()
+    var i: i64 = 0
+    var j: i64 = 0
+    loop
+        while i < n and flag_at(changed, i) == 0
+            while flag_at(other, j) != 0
+                j += 1
+            j += 1
+            i += 1
+        if i >= n
+            break
+        var start: i64 = i
+        i += 1
+        while flag_at(changed, i) != 0
+            i += 1
+        while flag_at(other, j) != 0
+            j += 1
+        var corresponding: i64 = n
+        loop
+            let runlength: i64 = i - start
+            while start > 0 and items_eq<T>(lines, start - 1, lines, i - 1)
+                start -= 1
+                i -= 1
+                changed.set(start, 1)
+                changed.set(i, 0)
+                while flag_at(changed, start - 1) != 0
+                    start -= 1
+                j -= 1
+                while flag_at(other, j) != 0
+                    j -= 1
+            corresponding = if flag_at(other, j - 1) != 0 then i else n
+            while i < n and items_eq<T>(lines, start, lines, i)
+                changed.set(start, 0)
+                changed.set(i, 1)
+                start += 1
+                i += 1
+                while flag_at(changed, i) != 0
+                    i += 1
+                j += 1
+                while flag_at(other, j) != 0
+                    corresponding = i
+                    j += 1
+            if runlength == i - start
+                break
+        while corresponding < i
+            start -= 1
+            i -= 1
+            if start >= 0
+                changed.set(start, 1)
+            changed.set(i, 0)
+            j -= 1
+            while flag_at(other, j) != 0
+                j -= 1
+
+# `raw` with its change groups shifted into git's position, rebuilt as
+# ranges. Returned unchanged if the shifted flags no longer pair equal lines
+# (which the shift's invariants say cannot happen).
+fn compact<T: Eq>(a: [T], b: [T], raw: EditScript) -> EditScript
+    var ca: Vec<i64> = vec_zeroed<i64>(a.len())
+    var cb: Vec<i64> = vec_zeroed<i64>(b.len())
+    for r in 0..raw.len()
+        let range: EditRange = raw.get(r)
+        match range.kind
+            Delete =>
+                for k in 0..range.old_len
+                    ca.set(range.old_start + k, 1)
+            Insert =>
+                for k in 0..range.new_len
+                    cb.set(range.new_start + k, 1)
+            Equal => pass
+    shift_boundaries<T>(a, @&ca, @&cb)
+    shift_boundaries<T>(b, @&cb, @&ca)
+    var out: EditScript = edit_script_new()
+    var oi: i64 = 0
+    var ni: i64 = 0
+    var ok: bool = true
+    while oi < a.len() or ni < b.len()
+        if oi < a.len() and ca.get(oi) != 0
+            out.push_delete(oi, 1, ni)
+            oi += 1
+        else if ni < b.len() and cb.get(ni) != 0
+            out.push_insert(oi, ni, 1)
+            ni += 1
+        else if oi < a.len() and ni < b.len()
+            if not items_eq<T>(a, oi, b, ni)
+                ok = false
+                break
+            out.push_equal(oi, 1, ni)
+            oi += 1
+            ni += 1
+        else
+            ok = false
+            break
+    if not ok
+        return raw
+    out
+
+# ============================================================================
+# Unified output
+# ============================================================================
+
+# One line of the output, with its index on each side (-1 where absent).
+struct LineOp
+    kind: EditKind
+    old_index: i64
+    new_index: i64
+
+# The script flattened to one op per line, in order.
+fn line_ops(script: @EditScript) -> Vec<LineOp>
+    var ops: Vec<LineOp> = vec_new<LineOp>()
+    for r in 0..script.len()
+        let range: EditRange = script.get(r)
+        match range.kind
+            Equal => append_equal_ops(@&ops, range)
+            Delete => append_delete_ops(@&ops, range)
+            Insert => append_insert_ops(@&ops, range)
+    ops
+
+fn append_equal_ops(ops: @&Vec<LineOp>, range: EditRange)
+    for k in 0..range.old_len
+        let item: LineOp = LineOp {
+            kind: EditKind.Equal,
+            old_index: range.old_start + k,
+            new_index: range.new_start + k,
+        }
+        ops.push(item)
+
+fn append_delete_ops(ops: @&Vec<LineOp>, range: EditRange)
+    for k in 0..range.old_len
+        let item: LineOp = LineOp {
+            kind: EditKind.Delete,
+            old_index: range.old_start + k,
+            new_index: -1,
+        }
+        ops.push(item)
+
+fn append_insert_ops(ops: @&Vec<LineOp>, range: EditRange)
+    for k in 0..range.new_len
+        let item: LineOp = LineOp {
+            kind: EditKind.Insert,
+            old_index: -1,
+            new_index: range.new_start + k,
+        }
+        ops.push(item)
+
+fn format_hunks_into(out: @&String, script: @EditScript, old_lines: [StrView],
+                     new_lines: [StrView], context: i64)
+    let ctx: i64 = if context < 0 then 0 else context
+    let ops: Vec<LineOp> = line_ops(script)
+    let n: i64 = ops.len()
+    var changes: Vec<i64> = vec_new<i64>()
+    for i in 0..n
+        if ops.get(i).kind != EditKind.Equal
+            changes.push(i)
+    var ci: i64 = 0
+    while ci < changes.len()
+        let first: i64 = changes.get(ci)
+        var last_change: i64 = ci
+        while last_change + 1 < changes.len()
+            if changes.get(last_change + 1) - changes.get(last_change) <= 2 * ctx + 1
+                last_change += 1
+            else
+                break
+        let hs: i64 = if first - ctx > 0 then first - ctx else 0
+        var he: i64 = changes.get(last_change) + 1 + ctx
+        if he > n
+            he = n
+        emit_hunk(out, @ops, hs, he, old_lines, new_lines)
+        ci = last_change + 1
+
+fn emit_hunk(out: @&String, ops: @Vec<LineOp>, hs: i64, he: i64,
+             old_lines: [StrView], new_lines: [StrView])
+    var old_before: i64 = 0
+    var new_before: i64 = 0
+    for i in 0..hs
+        let op: LineOp = ops.get(i)
+        if op.kind != EditKind.Insert
+            old_before += 1
+        if op.kind != EditKind.Delete
+            new_before += 1
+    var old_count: i64 = 0
+    var new_count: i64 = 0
+    for i in hs..he
+        let op: LineOp = ops.get(i)
+        if op.kind != EditKind.Insert
+            old_count += 1
+        if op.kind != EditKind.Delete
+            new_count += 1
+    out.push_str("@@ -")
+    push_range_span(out, old_before, old_count)
+    out.push_str(" +")
+    push_range_span(out, new_before, new_count)
+    out.push_str(" @@")
+    let heading: StrView = hunk_heading(old_lines, old_before)
+    if heading.len > 0
+        out.push_str(" ")
+        out.push_str(heading)
+    out.push_str("\n")
+    for i in hs..he
+        let op: LineOp = ops.get(i)
+        match op.kind
+            Equal =>
+                out.push_str(" ")
+                push_line(out, old_lines.get(op.old_index))
+            Delete =>
+                out.push_str("-")
+                push_line(out, old_lines.get(op.old_index))
+            Insert =>
+                out.push_str("+")
+                push_line(out, new_lines.get(op.new_index))
+
+# `first` is the 0-based index of the hunk's first line on this side. git
+# shows that index plus one when the side has lines, the index itself when it
+# has none, and omits `,1`.
+fn push_range_span(out: @&String, first: i64, count: i64)
+    if count > 0
+        out.push_i64(first + 1)
+    else
+        out.push_i64(first)
+    if count != 1
+        out.push_str(",")
+        out.push_i64(count)
+
+# Write one line and, when it has no trailing newline, the line git adds and
+# the marker that says so.
+fn push_line(out: @&String, line: StrView)
+    out.push_str(line)
+    if not line.ends_with("\n")
+        out.push_str("\n")
+        out.push_str("\\ No newline at end of file\n")
+
+# git's hunk-section heading: the nearest line before the hunk whose first
+# byte is a letter, '_' or '$', trimmed of trailing whitespace and cut to 80
+# bytes. Empty when there is none.
+fn hunk_heading(lines: [StrView], before: i64) -> StrView
+    var i: i64 = before - 1
+    while i >= 0
+        let line: StrView = lines.get(i)
+        if is_heading_line(line)
+            return heading_text(line)
+        i -= 1
+    strview_empty()
+
+fn is_heading_line(line: StrView) -> bool
+    if line.len == 0
+        return false
+    let c: u8 = line.get(0)
+    return is_alpha(c) or c == '_' or c == '$'
+
+fn is_alpha(c: u8) -> bool
+    return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z')
+
+fn is_space(c: u8) -> bool
+    return c == ' ' or c == '\t' or c == '\n' or c == '\r' or c == '\x0b' or c == '\x0c'
+
+fn heading_text(line: StrView) -> StrView
+    var t: StrView = line
+    if t.ends_with("\n")
+        t = t.take(t.len - 1)
+    if t.ends_with("\r")
+        t = t.take(t.len - 1)
+    if t.len > MAX_HEADING_LENGTH
+        t = t.take(MAX_HEADING_LENGTH)
+    while t.len > 0 and is_space(t.get(t.len - 1))
+        t = t.take(t.len - 1)
+    t

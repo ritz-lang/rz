@@ -1,0 +1,468 @@
+# Tests for ritzlib/diff.ritz: edit scripts and unified output.
+
+import ritzlib.diff
+import ritzlib.fs
+import ritzlib.gvec
+import ritzlib.hash
+import ritzlib.io
+import ritzlib.option
+import ritzlib.span
+import ritzlib.string
+import ritzlib.strview
+import ritzlib.testlib
+
+# Owner-only directory mode (0700).
+const DIR_MODE: i64 = 448
+
+# The git algorithm flags the oracle is asked for, one per DiffAlgorithm.
+const MYERS_FLAG: StrView = "--diff-algorithm=myers"
+const PATIENCE_FLAG: StrView = "--diff-algorithm=patience"
+
+# `a[i] == b[j]` for a generic item.
+fn same<T: Eq>(a: [T], i: i64, b: [T], j: i64) -> bool
+    let x: T = a.get(i)
+    let y: T = b.get(j)
+    x.equals(@y)
+
+# The script tiles both sequences, its Equal runs really match, and its
+# Delete and Insert runs are one-sided.
+fn script_ok<T: Eq>(script: @EditScript, a: [T], b: [T]) -> bool
+    var oi: i64 = 0
+    var ni: i64 = 0
+    for r in 0..script.len()
+        let range: EditRange = script.get(r)
+        if range.old_start != oi or range.new_start != ni
+            return false
+        if range.old_len < 0 or range.new_len < 0
+            return false
+        match range.kind
+            Equal =>
+                if range.old_len != range.new_len or range.old_len == 0
+                    return false
+                for k in 0..range.old_len
+                    if not same<T>(a, range.old_start + k, b, range.new_start + k)
+                        return false
+            Delete =>
+                if range.new_len != 0 or range.old_len == 0
+                    return false
+            Insert =>
+                if range.old_len != 0 or range.new_len == 0
+                    return false
+        oi += range.old_len
+        ni += range.new_len
+    oi == a.len() and ni == b.len()
+
+# Rebuild the new sequence from the script (Equal runs from `a`, Insert runs
+# from `b`) and check it is `b` element for element: applying the script to
+# `a` gives `b`.
+fn applies<T: Eq>(script: @EditScript, a: [T], b: [T]) -> bool
+    var built: Vec<T> = vec_new<T>()
+    for r in 0..script.len()
+        let range: EditRange = script.get(r)
+        match range.kind
+            Equal =>
+                for k in 0..range.old_len
+                    built.push(a.get(range.old_start + k))
+            Delete => pass
+            Insert =>
+                for k in 0..range.new_len
+                    built.push(b.get(range.new_start + k))
+    if built.len() != b.len
+        return false
+    let out: [T] = span_from_vec<T>(@built)
+    for i in 0..out.len
+        if not same<T>(out, i, b, i)
+            return false
+    true
+
+# The longest common subsequence of two small sequences, by the O(n*m) table:
+# the minimal edit distance is a.len + b.len - 2 * lcs.
+fn lcs_len(a: [i64], b: [i64]) -> i64
+    var row: Vec<i64> = vec_zeroed<i64>(b.len() + 1)
+    for i in 1..=a.len()
+        var diag: i64 = 0
+        for j in 1..=b.len()
+            let above: i64 = row.get(j)
+            if a.get(i - 1) == b.get(j - 1)
+                row.set(j, diag + 1)
+            else if above > row.get(j - 1)
+                row.set(j, above)
+            else
+                row.set(j, row.get(j - 1))
+            diag = above
+    row.get(b.len())
+
+fn ints() -> Vec<i64>
+    var v: Vec<i64> = vec_new<i64>()
+    v.push(1)
+    v.push(2)
+    v.push(3)
+    v
+
+[[test]]
+fn test_split_lines_views_newlines_in_place() -> i32
+    let none: Vec<StrView> = split_lines("")
+    assert none.len() == 0
+    let one: Vec<StrView> = split_lines("a\n")
+    assert one.len() == 1 and one.get(0).eq("a\n")
+    let no_nl: Vec<StrView> = split_lines("a")
+    assert no_nl.len() == 1 and no_nl.get(0).eq("a")
+    let two: Vec<StrView> = split_lines("a\nb")
+    assert two.len() == 2 and two.get(0).eq("a\n") and two.get(1).eq("b")
+    let blank: Vec<StrView> = split_lines("\n")
+    assert blank.len() == 1 and blank.get(0).eq("\n")
+    let crlf: Vec<StrView> = split_lines("a\r\n")
+    assert crlf.len() == 1 and crlf.get(0).eq("a\r\n")
+    0
+
+[[test]]
+fn test_diff_equal_has_one_equal_run() -> i32
+    let a: Vec<StrView> = split_lines("a\nb\nc\n")
+    let b: Vec<StrView> = split_lines("a\nb\nc\n")
+    let s: EditScript = diff_lines(@a, @b)
+    assert s.len() == 1
+    let r: EditRange = s.get(0)
+    assert r.kind == EditKind.Equal and r.old_len == 3 and r.new_len == 3
+    assert s.changed_lines() == 0
+    assert script_ok<StrView>(@s, span_from_vec<StrView>(@a), span_from_vec<StrView>(@b))
+    0
+
+[[test]]
+fn test_diff_insert_and_delete_are_single_runs() -> i32
+    let a: Vec<StrView> = split_lines("a\nc\n")
+    let b: Vec<StrView> = split_lines("a\nb\nc\n")
+    let ins: EditScript = diff_lines(@a, @b)
+    assert ins.changed_lines() == 1
+    assert script_ok<StrView>(@ins, span_from_vec<StrView>(@a), span_from_vec<StrView>(@b))
+    let del: EditScript = diff_lines(@b, @a)
+    assert del.changed_lines() == 1
+    assert script_ok<StrView>(@del, span_from_vec<StrView>(@b), span_from_vec<StrView>(@a))
+    0
+
+[[test]]
+fn test_diff_replace_is_delete_then_insert() -> i32
+    let a: Vec<StrView> = split_lines("a\nb\nc\n")
+    let b: Vec<StrView> = split_lines("a\nX\nc\n")
+    let s: EditScript = diff_lines(@a, @b)
+    assert s.changed_lines() == 2
+    assert script_ok<StrView>(@s, span_from_vec<StrView>(@a), span_from_vec<StrView>(@b))
+    0
+
+[[test]]
+fn test_diff_empty_inputs() -> i32
+    let empty: Vec<StrView> = split_lines("")
+    let some: Vec<StrView> = split_lines("a\nb\n")
+    let grow: EditScript = diff_lines(@empty, @some)
+    assert grow.changed_lines() == 2
+    assert script_ok<StrView>(@grow, span_from_vec<StrView>(@empty), span_from_vec<StrView>(@some))
+    let shrink: EditScript = diff_lines(@some, @empty)
+    assert shrink.changed_lines() == 2
+    assert script_ok<StrView>(@shrink, span_from_vec<StrView>(@some),
+                              span_from_vec<StrView>(@empty))
+    let nothing: EditScript = diff_lines(@empty, @empty)
+    assert nothing.changed_lines() == 0
+    0
+
+[[test]]
+fn test_diff_myers_is_minimal_on_random_pairs() -> i32
+    var seed: i64 = 0x2545f4914f6cdd1d
+    for case in 0..200
+        seed = seed *% 6364136223846793005 +% 1442695040888963407
+        let na: i64 = (seed >> 20) & 7
+        seed = seed *% 6364136223846793005 +% 1442695040888963407
+        let nb: i64 = (seed >> 21) & 7
+        var a: Vec<i64> = vec_new<i64>()
+        var b: Vec<i64> = vec_new<i64>()
+        for i in 0..na
+            seed = seed *% 6364136223846793005 +% 1442695040888963407
+            a.push((seed >> 33) & 3)
+        for j in 0..nb
+            seed = seed *% 6364136223846793005 +% 1442695040888963407
+            b.push((seed >> 34) & 3)
+        let s: EditScript = diff<i64>(span_from_vec<i64>(@a), span_from_vec<i64>(@b))
+        assert script_ok<i64>(@s, span_from_vec<i64>(@a),
+                              span_from_vec<i64>(@b)), "the script tiles the pair"
+        assert applies<i64>(@s, span_from_vec<i64>(@a),
+                            span_from_vec<i64>(@b)), "applying the script gives b"
+        let bound: i64 = na + nb - 2 * lcs_len(span_from_vec<i64>(@a), span_from_vec<i64>(@b))
+        assert s.changed_lines() == bound, "Myers finds a shortest script"
+    0
+
+[[test]]
+fn test_diff_patience_script_is_valid_on_random_pairs() -> i32
+    var seed: i64 = 0x123456789abcdef
+    for case in 0..200
+        seed = seed *% 6364136223846793005 +% 1442695040888963407
+        let na: i64 = (seed >> 20) & 15
+        seed = seed *% 6364136223846793005 +% 1442695040888963407
+        let nb: i64 = (seed >> 21) & 15
+        var a: Vec<i64> = vec_new<i64>()
+        var b: Vec<i64> = vec_new<i64>()
+        for i in 0..na
+            seed = seed *% 6364136223846793005 +% 1442695040888963407
+            a.push((seed >> 33) & 7)
+        for j in 0..nb
+            seed = seed *% 6364136223846793005 +% 1442695040888963407
+            b.push((seed >> 34) & 7)
+        let s: EditScript = diff_patience<i64>(span_from_vec<i64>(@a), span_from_vec<i64>(@b))
+        assert script_ok<i64>(@s, span_from_vec<i64>(@a),
+                              span_from_vec<i64>(@b)), "patience tiles the pair"
+        assert applies<i64>(@s, span_from_vec<i64>(@a),
+                            span_from_vec<i64>(@b)), "applying the patience script gives b"
+    0
+
+[[test]]
+fn test_diff_with_selects_algorithm() -> i32
+    let a: Vec<i64> = ints()
+    var b: Vec<i64> = ints()
+    b.set(1, 9)
+    let m: EditScript = diff_with<i64>(span_from_vec<i64>(@a),
+                                       span_from_vec<i64>(@b), DiffAlgorithm.Myers)
+    let p: EditScript = diff_with<i64>(span_from_vec<i64>(@a),
+                                       span_from_vec<i64>(@b), DiffAlgorithm.Patience)
+    assert m.changed_lines() == 2
+    assert p.changed_lines() == 2
+    assert script_ok<i64>(@m, span_from_vec<i64>(@a), span_from_vec<i64>(@b))
+    assert script_ok<i64>(@p, span_from_vec<i64>(@a), span_from_vec<i64>(@b))
+    0
+
+# ============================================================================
+# Unified formatting
+# ============================================================================
+
+fn body_is(old_text: StrView, new_text: StrView, expected: StrView) -> bool
+    let a: Vec<StrView> = split_lines(old_text)
+    let b: Vec<StrView> = split_lines(new_text)
+    let s: EditScript = diff_lines(@a, @b)
+    let got: String = s.format_patch("--- A", "+++ B",
+                                     span_from_vec<StrView>(@a),
+                                     span_from_vec<StrView>(@b),
+                                     DEFAULT_CONTEXT)
+    got.as_view().eq(expected)
+
+[[test]]
+fn test_format_patch_equal_is_empty() -> i32
+    assert body_is("a\nb\n", "a\nb\n", "")
+    0
+
+[[test]]
+fn test_format_patch_no_newline_markers() -> i32
+    var want: String = string_new()
+    want.push_str("--- A\n+++ B\n@@ -1 +1 @@\n")
+    want.push_str("-a\n\\ No newline at end of file\n")
+    want.push_str("+b\n\\ No newline at end of file\n")
+    assert body_is("a", "b", want.as_view())
+    0
+
+[[test]]
+fn test_format_patch_insert_into_empty() -> i32
+    let want: StrView = "--- A\n+++ B\n@@ -0,0 +1 @@\n+newline\n"
+    assert body_is("", "newline\n", want)
+    0
+
+[[test]]
+fn test_format_patch_delete_to_empty() -> i32
+    let want: StrView = "--- A\n+++ B\n@@ -1 +0,0 @@\n-a\n"
+    assert body_is("a\n", "", want)
+    0
+
+[[test]]
+fn test_format_hunks_omits_file_headers() -> i32
+    let a: Vec<StrView> = split_lines("a\nb\nc\n")
+    let b: Vec<StrView> = split_lines("a\nX\nc\n")
+    let s: EditScript = diff_lines(@a, @b)
+    let hunks: String = s.format_hunks(span_from_vec<StrView>(@a), span_from_vec<StrView>(@b), 1)
+    assert hunks.as_view().eq("@@ -1,3 +1,3 @@\n a\n-b\n+X\n c\n")
+    0
+
+# ============================================================================
+# The oracle: git diff --no-index --no-prefix on the same pair
+# ============================================================================
+
+# Write `old_text` and `new_text` as A and B in `dir`. False when a write
+# fails; the caller reports it.
+fn write_pair(dir: StrView, old_text: StrView, new_text: StrView) -> bool
+    let path_a: String = path_join(dir, "A")
+    let path_b: String = path_join(dir, "B")
+    match write_file(path_a.as_view(), old_text)
+        Ok(_) => pass
+        Err(_) => return false
+    match write_file(path_b.as_view(), new_text)
+        Ok(_) => pass
+        Err(_) => return false
+    true
+
+# Our unified diff for the pair, by the same algorithm git was asked for.
+fn our_patch(old_text: StrView, new_text: StrView, patience: bool) -> String
+    let a: Vec<StrView> = split_lines(old_text)
+    let b: Vec<StrView> = split_lines(new_text)
+    let s: EditScript = if patience then diff_lines_patience(@a, @b) else diff_lines(@a, @b)
+    s.format_patch("--- A", "+++ B",
+                   span_from_vec<StrView>(@a),
+                   span_from_vec<StrView>(@b),
+                   DEFAULT_CONTEXT)
+
+# Compare our output to git's for one pair. git's `diff --git` and `index`
+# preamble is dropped; the caller supplies the same two header lines.
+fn same_as_git(dir: StrView, name: StrView, old_text: StrView,
+               new_text: StrView, patience: bool) -> bool
+    if not write_pair(dir, old_text, new_text)
+        eprintln("case {name}: could not write the pair")
+        return false
+    let algorithm: StrView = if patience then PATIENCE_FLAG else MYERS_FLAG
+    let args: [8]StrView = ["-C", dir, "diff", "--no-index", "--no-prefix", algorithm, "A", "B"]
+    let want: String = our_patch(old_text, new_text, patience)
+    match exec_capture("/usr/bin/git", @args, span_empty<StrView>(), "")
+        Ok(c) =>
+            let out: StrView = c.out.as_view()
+            let at: i64 = out.find("--- ")
+            let got: StrView = if at < out.len then out.skip(at) else strview_empty()
+            if got.eq(want.as_view())
+                return true
+            eprintln("case {name}: mismatch\n--- git ---\n{got}\n--- ours ---\n{want.as_view()}\n")
+            false
+        Err(_) =>
+            eprintln("case {name}: could not run git")
+            false
+
+# A run of `n` numbered lines `l0`.., with `rep1` at index `at1` and `rep2` at
+# `at2` (each replacement includes its newline; index -1 disables it).
+fn append_numbered(out: @&String, n: i64, at1: i64, rep1: StrView, at2: i64, rep2: StrView)
+    for i in 0..n
+        if i == at1
+            out.push_str(rep1)
+        else if i == at2
+            out.push_str(rep2)
+        else
+            out.push_str("l")
+            out.push_i64(i)
+            out.push_str("\n")
+
+fn run_corpus(prefix: StrView, patience: bool) -> bool
+    let dir: String = sandbox_path(prefix, "d")
+    match mkdir(dir.as_view(), DIR_MODE)
+        Ok(_) => pass
+        Err(_) => pass
+    var ok: bool = true
+    if not same_as_git(dir.as_view(), "equal", "same\nlines\n", "same\nlines\n", patience)
+        ok = false
+    if not same_as_git(dir.as_view(), "replace", "a\nb\nc\n", "a\nX\nc\n", patience)
+        ok = false
+    if not same_as_git(dir.as_view(), "insert-start", "b\nc\nd\n", "a\nb\nc\nd\n", patience)
+        ok = false
+    if not same_as_git(dir.as_view(), "delete-start", "a\nb\nc\n", "b\nc\n", patience)
+        ok = false
+    if not same_as_git(dir.as_view(), "insert-end", "a\nb\n", "a\nb\nc\n", patience)
+        ok = false
+    if not same_as_git(dir.as_view(), "delete-end", "a\nb\nc\n", "a\nb\n", patience)
+        ok = false
+    if not same_as_git(dir.as_view(), "no-newline-old", "a\nb", "a\nb\n", patience)
+        ok = false
+    if not same_as_git(dir.as_view(), "no-newline-new", "a\nb\n", "a\nb", patience)
+        ok = false
+    if not same_as_git(dir.as_view(), "no-newline-both", "x\na", "y\na", patience)
+        ok = false
+    if not same_as_git(dir.as_view(), "empty-old", "", "new\n", patience)
+        ok = false
+    if not same_as_git(dir.as_view(), "empty-new", "old\n", "", patience)
+        ok = false
+    if not same_as_git(dir.as_view(), "both-empty", "", "", patience)
+        ok = false
+    if not same_as_git(dir.as_view(), "crlf", "a\r\nb\r\n", "a\r\nB\r\n", patience)
+        ok = false
+    if not same_as_git(dir.as_view(), "duplicates", "a\na\nb\na\n", "a\nb\na\na\n", patience)
+        ok = false
+    if not same_as_git(dir.as_view(), "all-different", "a\nb\nc\n", "x\ny\nz\n", patience)
+        ok = false
+    # git's Myers and patience choose different scripts here, so this pair
+    # proves the option selects the matching algorithm.
+    if not same_as_git(dir.as_view(), "algorithm-choice",
+                       "a\nb\n\nd\nb\nc\nc\n", "\nc\nd\n", patience)
+        ok = false
+    var raw_old: String = string_new()
+    raw_old.push(255)
+    raw_old.push(254)
+    raw_old.push('\n')
+    raw_old.push_str("ok\n")
+    var raw_new: String = string_new()
+    raw_new.push(255)
+    raw_new.push(253)
+    raw_new.push('\n')
+    raw_new.push_str("ok\n")
+    if not same_as_git(dir.as_view(), "byte", raw_old.as_view(), raw_new.as_view(), patience)
+        ok = false
+    # Six equal lines between two changes: one hunk. Seven: two.
+    var merge_old: String = string_new()
+    var merge_new: String = string_new()
+    append_numbered(@&merge_old, 20, -1, "", -1, "")
+    append_numbered(@&merge_new, 20, 2, "X\n", 9, "Y\n")
+    if not same_as_git(dir.as_view(), "merge-six",
+                       merge_old.as_view(), merge_new.as_view(), patience)
+        ok = false
+    var split_old: String = string_new()
+    var split_new: String = string_new()
+    append_numbered(@&split_old, 20, -1, "", -1, "")
+    append_numbered(@&split_new, 20, 2, "X\n", 10, "Y\n")
+    if not same_as_git(dir.as_view(), "split-seven",
+                       split_old.as_view(), split_new.as_view(), patience)
+        ok = false
+    # A long line before the hunk is the section heading, cut to 80 bytes;
+    # an internal space stays.
+    var long_name: String = string_new()
+    for i in 0..91
+        long_name.push('a')
+    var head_old: String = string_new()
+    var head_new: String = string_new()
+    head_old.push_str(" 1\n 2\n")
+    head_old.push_str(long_name.as_view())
+    head_old.push_str("\n 3\n 4\n 5\n 6\nold\n")
+    head_new.push_str(" 1\n 2\n")
+    head_new.push_str(long_name.as_view())
+    head_new.push_str("\n 3\n 4\n 5\n 6\nnew\n")
+    if not same_as_git(dir.as_view(), "heading-truncated",
+                       head_old.as_view(), head_new.as_view(), patience)
+        ok = false
+    let spaced_old: StrView = " 1\n 2\nfunc body\n 3\n 4\n 5\n 6\nold\n"
+    let spaced_new: StrView = " 1\n 2\nfunc body\n 3\n 4\n 5\n 6\nnew\n"
+    if not same_as_git(dir.as_view(), "heading-spaced", spaced_old, spaced_new, patience)
+        ok = false
+    var many_old: String = string_new()
+    var many_new: String = string_new()
+    for i in 0..60
+        many_old.push_str("l")
+        many_old.push_i64(i)
+        many_old.push_str("\n")
+        if i == 5 or i == 25 or i == 45
+            many_new.push_str("changed")
+            many_new.push_i64(i)
+            many_new.push_str("\n")
+        else
+            many_new.push_str("l")
+            many_new.push_i64(i)
+            many_new.push_str("\n")
+    if not same_as_git(dir.as_view(), "many-hunks",
+                       many_old.as_view(), many_new.as_view(), patience)
+        ok = false
+    let path_a: String = path_join(dir.as_view(), "A")
+    let path_b: String = path_join(dir.as_view(), "B")
+    match unlink(path_a.as_view())
+        Ok(_) => pass
+        Err(_) => pass
+    match unlink(path_b.as_view())
+        Ok(_) => pass
+        Err(_) => pass
+    match rmdir(dir.as_view())
+        Ok(_) => pass
+        Err(_) => pass
+    ok
+
+[[test]]
+fn test_git_corpus_myers_matches() -> i32
+    assert run_corpus("diffcorpus-myers", false), "Myers output matches git"
+    0
+
+[[test]]
+fn test_git_corpus_patience_matches() -> i32
+    assert run_corpus("diffcorpus-patience", true), "patience output matches git"
+    0
+
