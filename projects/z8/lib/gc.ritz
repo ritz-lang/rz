@@ -1,0 +1,56 @@
+# gc: non-moving precise mark-sweep over the z8 object table.
+#
+# The collector knows nothing about object kinds: an object's references are
+# supplied by its Trace implementation, so the object model arrives later
+# without changing the algorithm. Marking is iterative with an explicit gray
+# stack; there is no native stack scan. See docs/DESIGN.md §5.2.
+
+import lib.heap { Handle, Heap }
+import ritzlib.gvec { Vec, vec_with_cap }
+import ritzlib.option { Option }
+import ritzlib.string { String, string_new }
+
+# Why a collection could not run.
+pub enum GcError
+    OutOfMemory     # the gray stack could not be reserved
+
+impl GcError
+    # A sentence naming the failure, for a diagnostic.
+    pub fn describe(self: GcError) -> String
+        var out: String = string_new()
+        match self
+            OutOfMemory => format_into(@&out, "the collector is out of memory")
+        out
+
+# An object model the collector can trace: for object `h`, add every handle
+# it references to `gray` with `enqueue`. The object kinds implement this
+# when they land; a test's fake graph implements it now.
+pub trait Trace
+    fn trace(self: @&Self, h: Handle, store: @&Heap, gray: @&Vec<Handle>)
+
+# Mark `h` and, when this is the first time it is reached, add it to the
+# gray stack. The collector calls this for each root and each traced
+# reference.
+pub fn enqueue(store: @&Heap, gray: @&Vec<Handle>, h: Handle)
+    if store.try_mark(h)
+        gray.push(h)
+
+# Mark every entry reachable from the heap's roots, tracing each through
+# `graph`, then sweep the unmarked entries. Returns how many were freed.
+# The gray stack is reserved for every slot before marking starts, so a push
+# never reallocates; Err(OutOfMemory) when that reservation fails, before
+# anything is marked or freed.
+pub fn collect<T: Trace>(store: @&Heap, graph: @&T) -> Result<i64, GcError>
+    let need: i64 = store.slot_count()
+    var gray: Vec<Handle> = vec_with_cap<Handle>(need)
+    if gray.cap() < need
+        return Err(GcError.OutOfMemory)
+    store.clear_marks()
+    for i in 0..store.root_count()
+        match store.root_at(i)
+            Some(root) => enqueue(store, @&gray, root)
+            None => pass
+    while gray.len > 0
+        let h: Handle = gray.pop()
+        graph.trace(h, store, @&gray)
+    Ok(store.sweep())
