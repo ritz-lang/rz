@@ -1,0 +1,384 @@
+# datefmt: git's date grammars, read and written.
+#
+# A commit records its timestamp as `<seconds> <+hhmm>`: UTC seconds and the
+# offset they were written in. `git log --date=` prints that instant and
+# offset in four other spellings, and reads user-supplied dates in several.
+# This module converts between the raw `<seconds> <+hhmm>` form, git's ISO
+# 8601 and RFC 2822 forms, and the short `YYYY-MM-DD` form. The calendar and
+# the instant arithmetic are ritzlib.datetime's; this module only lays the
+# fields out the way git does and refuses an offset it cannot print.
+
+import ritzlib.datetime { CivilDate, ClockTime, DateTimeError, DateTimeField, GitDate }
+import ritzlib.datetime { OffsetSign, UnixTime, UtcDateTime, UtcOffset }
+import ritzlib.fmt.digits { fmt_i64_into }
+import ritzlib.int_ops { checked_add, checked_sub }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_with_cap }
+import ritzlib.strview { SplitPair, StrView }
+
+const SECONDS_PER_HOUR: i64 = 3600
+const SECONDS_PER_MINUTE: i64 = 60
+const NANOS_PER_SECOND: i64 = 1000000000
+const MAX_YEAR: i64 = 9999
+
+const MONTH_ABBRS: [12]StrView = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
+]
+
+# The git date grammars this module writes, and the parseable ones it reads.
+pub enum DateFormat
+    Raw      # `<seconds> <+hhmm>`, the commit encoding
+    Iso      # `YYYY-MM-DD HH:MM:SS +hhmm`
+    Rfc      # `Www, D Mon YYYY HH:MM:SS +hhmm`
+    Short    # `YYYY-MM-DD`; a day, not an instant
+
+# Why a date text did not parse or an instant did not format.
+pub enum DateFmtError
+    BadDate(DateTimeError)   # a field the civil calendar refused
+    InvalidOffset            # not `+hhmm`/`+hh:mm`, or outside +-14:00
+    ShortHasNoTime           # `Short` names a day; it has no instant to parse
+    OutOfRange               # the instant is outside the four-digit years
+
+impl DateFmtError
+    # One line naming the failure, for a caller to print.
+    pub fn describe(self: DateFmtError) -> String
+        match self
+            BadDate(e) => e.describe()
+            InvalidOffset => string_from("the time zone offset is not +-hhmm within +-14:00")
+            ShortHasNoTime => string_from("a short date names a day, not an instant")
+            OutOfRange => string_from("the instant is outside the four-digit years")
+
+impl DateFormat
+    # The instant `text` names in this grammar. Raw, ISO and RFC each carry a
+    # time; `Short` names only a day, so it is `Err(ShortHasNoTime)`. The
+    # returned instant is UTC and the offset is what the text recorded; an
+    # offset that is not a valid `+hhmm` within +-14:00 is
+    # `Err(InvalidOffset)`.
+    pub fn parse(self: DateFormat, text: StrView) -> Result<GitDate, DateFmtError>
+        match self
+            Raw => parse_raw(text)
+            Iso => parse_iso(text)
+            Rfc => parse_rfc(text)
+            Short => Err(DateFmtError.ShortHasNoTime)
+
+    # `date` spelled the way git prints it with `--date=<format>`. `Err` for
+    # an offset outside +-14:00 (`InvalidOffset`) or an instant this format
+    # cannot write as four-digit years and a clock (`OutOfRange`).
+    pub fn format(self: DateFormat, date: GitDate) -> Result<String, DateFmtError>
+        let offset: UtcOffset = match UtcOffset.from_seconds(date.offset.as_seconds())
+            Ok(value) => value
+            Err(_) => return Err(DateFmtError.InvalidOffset)
+        match self
+            Raw => format_raw(date, offset)
+            Iso => format_iso(date, offset)
+            Rfc => format_rfc(date, offset)
+            Short => format_short(date, offset)
+
+# ============================================================================
+# Formatting
+# ============================================================================
+
+# The raw `<seconds> <+hhmm>` form; the seconds are UTC, the offset is printed.
+fn format_raw(date: GitDate, offset: UtcOffset) -> Result<String, DateFmtError>
+    let utc: UtcDateTime = match UtcDateTime.from_unix(date.time)
+        Ok(value) => value
+        Err(e) => return Err(DateFmtError.BadDate(e))
+    match utc.to_git_raw(offset)
+        Ok(text) => Ok(text)
+        Err(e) => Err(DateFmtError.BadDate(e))
+
+fn format_iso(date: GitDate, offset: UtcOffset) -> Result<String, DateFmtError>
+    let local: UtcDateTime = local_datetime(date, offset)?
+    check_year(local.year)?
+    var out: String = string_with_cap(32)
+    push_date(@&out, local.year, local.month, local.day)
+    out.push(' ')
+    push_time(@&out, local.hour, local.minute, local.second)
+    out.push(' ')
+    push_offset(@&out, offset.as_seconds())
+    Ok(out)
+
+fn format_rfc(date: GitDate, offset: UtcOffset) -> Result<String, DateFmtError>
+    let local: UtcDateTime = local_datetime(date, offset)?
+    check_year(local.year)?
+    let weekday: StrView = match local.weekday()
+        Ok(value) => value.short_name()
+        Err(e) => return Err(DateFmtError.BadDate(e))
+    var out: String = string_with_cap(32)
+    out.push_str(weekday)
+    out.push_str(", ")
+    out.push_i64(local.day)
+    out.push(' ')
+    out.push_str(MONTH_ABBRS[local.month - 1])
+    out.push(' ')
+    out.push_i64(local.year)
+    out.push(' ')
+    push_time(@&out, local.hour, local.minute, local.second)
+    out.push(' ')
+    push_offset(@&out, offset.as_seconds())
+    Ok(out)
+
+fn format_short(date: GitDate, offset: UtcOffset) -> Result<String, DateFmtError>
+    let local: UtcDateTime = local_datetime(date, offset)?
+    check_year(local.year)?
+    var out: String = string_with_cap(10)
+    push_date(@&out, local.year, local.month, local.day)
+    Ok(out)
+
+# The civil time in `offset`, which is the clock git prints for an instant.
+fn local_datetime(date: GitDate, offset: UtcOffset) -> Result<UtcDateTime, DateFmtError>
+    if date.time.nanos < 0 or date.time.nanos >= NANOS_PER_SECOND
+        return Err(DateFmtError.BadDate(DateTimeError.NanosOutOfRange(date.time.nanos)))
+    let shifted: i64 = match checked_add(date.time.seconds, offset.as_seconds())
+        Some(value) => value
+        None => return Err(DateFmtError.OutOfRange)
+    match UtcDateTime.from_unix(UnixTime { seconds: shifted, nanos: date.time.nanos })
+        Ok(value) => Ok(value)
+        Err(e) => Err(DateFmtError.BadDate(e))
+
+fn check_year(year: i64) -> Result<(), DateFmtError>
+    if year < 0 or year > MAX_YEAR
+        return Err(DateFmtError.OutOfRange)
+    Ok(())
+
+fn push_date(out: @&String, year: i64, month: i64, day: i64)
+    push_padded(out, year, 4)
+    out.push('-')
+    push_padded(out, month, 2)
+    out.push('-')
+    push_padded(out, day, 2)
+
+fn push_time(out: @&String, hour: i64, minute: i64, second: i64)
+    push_padded(out, hour, 2)
+    out.push(':')
+    push_padded(out, minute, 2)
+    out.push(':')
+    push_padded(out, second, 2)
+
+# `+hhmm` / `-hhmm`, the offset git prints.
+fn push_offset(out: @&String, seconds: i64)
+    var sign: u8 = '+'
+    var magnitude: i64 = seconds
+    if seconds < 0
+        sign = '-'
+        magnitude = 0 - seconds
+    out.push(sign)
+    push_padded(out, magnitude / SECONDS_PER_HOUR, 2)
+    push_padded(out, (magnitude % SECONDS_PER_HOUR) / SECONDS_PER_MINUTE, 2)
+
+# `n` left-padded with '0' to `width` characters; `n` is non-negative.
+fn push_padded(out: @&String, n: i64, width: i64)
+    var buf: [20]u8
+    let digits: StrView = fmt_i64_into(@buf, n)
+    var pad: i64 = width - digits.len
+    while pad > 0
+        out.push('0')
+        pad -= 1
+    out.push_str(digits)
+
+# ============================================================================
+# Parsing
+# ============================================================================
+
+# Space-separated words over the caller's text.
+struct Tokens
+    text: StrView
+    at: i64
+
+impl Tokens
+    fn next(self: @&Tokens) -> Option<StrView>
+        while self.at < self.text.len and self.text.get(self.at) == ' '
+            self.at += 1
+        if self.at >= self.text.len
+            return None
+        var end: i64 = self.at
+        while end < self.text.len and self.text.get(end) != ' '
+            end += 1
+        let word: StrView = self.text.slice(self.at, end)
+        self.at = end
+        Some(word)
+
+fn bad_field(field: DateTimeField, text: StrView) -> DateFmtError
+    DateFmtError.BadDate(DateTimeError.BadField(field, text))
+
+fn too_short() -> DateFmtError
+    DateFmtError.BadDate(DateTimeError.TooShort)
+
+fn trailing(text: StrView) -> DateFmtError
+    DateFmtError.BadDate(DateTimeError.TrailingText(text))
+
+fn next_word(toks: @&Tokens) -> Result<StrView, DateFmtError>
+    match toks.next()
+        Some(word) => Ok(word)
+        None => Err(too_short())
+
+fn require_end(toks: @&Tokens) -> Result<(), DateFmtError>
+    match toks.next()
+        Some(word) => Err(trailing(word))
+        None => Ok(())
+
+fn parse_raw(text: StrView) -> Result<GitDate, DateFmtError>
+    var toks: Tokens = Tokens { text: text, at: 0 }
+    let seconds_word: StrView = next_word(@&toks)?
+    let offset_word: StrView = next_word(@&toks)?
+    require_end(@&toks)?
+    let seconds: i64 = match seconds_word.parse_i64()
+        Some(value) => value
+        None => return Err(bad_field(DateTimeField.Second, seconds_word))
+    let offset: UtcOffset = parse_compact_offset(offset_word)?
+    Ok(GitDate { time: UnixTime { seconds: seconds, nanos: 0 }, offset: offset })
+
+fn parse_iso(text: StrView) -> Result<GitDate, DateFmtError>
+    if text.len < 19
+        return Err(too_short())
+    let year: i64 = digits_at(text, 0, 4, DateTimeField.Year)?
+    expect_byte(text, 4, '-', DateTimeField.Month)?
+    let month: i64 = digits_at(text, 5, 2, DateTimeField.Month)?
+    expect_byte(text, 7, '-', DateTimeField.Day)?
+    let day: i64 = digits_at(text, 8, 2, DateTimeField.Day)?
+    let separator: u8 = text.get(10)
+    if separator != 'T' and separator != 't' and separator != ' '
+        return Err(bad_field(DateTimeField.Hour, text.slice(10, 11)))
+    let hour: i64 = digits_at(text, 11, 2, DateTimeField.Hour)?
+    expect_byte(text, 13, ':', DateTimeField.Minute)?
+    let minute: i64 = digits_at(text, 14, 2, DateTimeField.Minute)?
+    expect_byte(text, 16, ':', DateTimeField.Second)?
+    let second: i64 = digits_at(text, 17, 2, DateTimeField.Second)?
+    var at: i64 = 19
+    if at < text.len and text.get(at) == ' '
+        at += 1
+    let offset: UtcOffset = parse_iso_offset(text, at)?
+    let date: CivilDate = CivilDate { year: year, month: month, day: day }
+    let clock: ClockTime = ClockTime { hour: hour, minute: minute, second: second, nanos: 0 }
+    instant_in_offset(date, clock, offset)
+
+fn parse_rfc(text: StrView) -> Result<GitDate, DateFmtError>
+    var toks: Tokens = Tokens { text: text, at: 0 }
+    let weekday_word: StrView = next_word(@&toks)?
+    let day_word: StrView = next_word(@&toks)?
+    let month_word: StrView = next_word(@&toks)?
+    let year_word: StrView = next_word(@&toks)?
+    let time_word: StrView = next_word(@&toks)?
+    let offset_word: StrView = next_word(@&toks)?
+    require_end(@&toks)?
+    if weekday_word.len != 4 or weekday_word.get(3) != ','
+        return Err(bad_field(DateTimeField.Weekday, weekday_word))
+    let day: i64 = uint_word(day_word, DateTimeField.Day)?
+    let month: i64 = month_number(month_word)?
+    let year: i64 = uint_word(year_word, DateTimeField.Year)?
+    let clock: ClockTime = parse_hms(time_word)?
+    let offset: UtcOffset = parse_compact_offset(offset_word)?
+    let date: CivilDate = CivilDate { year: year, month: month, day: day }
+    instant_in_offset(date, clock, offset)
+
+# The UTC instant of a civil time written in `offset` east of UTC.
+fn instant_in_offset(date: CivilDate, clock: ClockTime,
+                     offset: UtcOffset) -> Result<GitDate, DateFmtError>
+    let local: UtcDateTime = match UtcDateTime.from_civil(date, clock)
+        Ok(value) => value
+        Err(e) => return Err(DateFmtError.BadDate(e))
+    let local_unix: UnixTime = match local.to_unix()
+        Ok(value) => value
+        Err(e) => return Err(DateFmtError.BadDate(e))
+    let utc_seconds: i64 = match checked_sub(local_unix.seconds, offset.as_seconds())
+        Some(value) => value
+        None => return Err(DateFmtError.OutOfRange)
+    Ok(GitDate { time: UnixTime { seconds: utc_seconds, nanos: 0 }, offset: offset })
+
+# `Z` or `+hh:mm` / `+hhmm` at `at`; must reach the end of the text.
+fn parse_iso_offset(text: StrView, at: i64) -> Result<UtcOffset, DateFmtError>
+    if at >= text.len
+        return Err(too_short())
+    let zone: u8 = text.get(at)
+    if zone == 'Z' or zone == 'z'
+        if at + 1 != text.len
+            return Err(trailing(text.skip(at + 1)))
+        return Ok(UtcOffset.zero())
+    if zone != '+' and zone != '-'
+        return Err(DateFmtError.InvalidOffset)
+    let hours: i64 = offset_digits(text, at + 1)?
+    var cursor: i64 = at + 3
+    if cursor < text.len and text.get(cursor) == ':'
+        cursor += 1
+    let minutes: i64 = offset_digits(text, cursor)?
+    if cursor + 2 != text.len
+        return Err(trailing(text.skip(cursor + 2)))
+    let sign: OffsetSign = if zone == '-' then OffsetSign.Minus else OffsetSign.Plus
+    build_offset(hours, minutes, sign)
+
+# `+hhmm` / `-hhmm`, exactly five characters.
+fn parse_compact_offset(word: StrView) -> Result<UtcOffset, DateFmtError>
+    if word.len != 5
+        return Err(DateFmtError.InvalidOffset)
+    let sign_char: u8 = word.get(0)
+    if sign_char != '+' and sign_char != '-'
+        return Err(DateFmtError.InvalidOffset)
+    let hours: i64 = offset_digits(word, 1)?
+    let minutes: i64 = offset_digits(word, 3)?
+    let sign: OffsetSign = if sign_char == '-' then OffsetSign.Minus else OffsetSign.Plus
+    build_offset(hours, minutes, sign)
+
+# Two ASCII digits at `at`, or InvalidOffset.
+fn offset_digits(text: StrView, at: i64) -> Result<i64, DateFmtError>
+    if at < 0 or at + 2 > text.len
+        return Err(DateFmtError.InvalidOffset)
+    let part: StrView = text.slice(at, at + 2)
+    if not all_digits(part)
+        return Err(DateFmtError.InvalidOffset)
+    match part.parse_i64()
+        Some(value) => Ok(value)
+        None => Err(DateFmtError.InvalidOffset)
+
+# The offset those fields name; `UtcOffset.from_parts` rejects any outside
+# +-14:00, which the caller reports as InvalidOffset.
+fn build_offset(hours: i64, minutes: i64, sign: OffsetSign) -> Result<UtcOffset, DateFmtError>
+    match UtcOffset.from_parts(hours, minutes, sign)
+        Ok(offset) => Ok(offset)
+        Err(_) => Err(DateFmtError.InvalidOffset)
+
+fn parse_hms(word: StrView) -> Result<ClockTime, DateFmtError>
+    let first: SplitPair = match word.split_once(':')
+        Some(value) => value
+        None => return Err(bad_field(DateTimeField.Hour, word))
+    let second: SplitPair = match first.after.split_once(':')
+        Some(value) => value
+        None => return Err(bad_field(DateTimeField.Minute, word))
+    let hour: i64 = uint_word(first.before, DateTimeField.Hour)?
+    let minute: i64 = uint_word(second.before, DateTimeField.Minute)?
+    let second_of_minute: i64 = uint_word(second.after, DateTimeField.Second)?
+    Ok(ClockTime { hour: hour, minute: minute, second: second_of_minute, nanos: 0 })
+
+fn digits_at(text: StrView, at: i64, n: i64, field: DateTimeField) -> Result<i64, DateFmtError>
+    if at < 0 or at + n > text.len
+        return Err(too_short())
+    uint_word(text.slice(at, at + n), field)
+
+fn uint_word(word: StrView, field: DateTimeField) -> Result<i64, DateFmtError>
+    if not all_digits(word)
+        return Err(bad_field(field, word))
+    match word.parse_i64()
+        Some(value) => Ok(value)
+        None => Err(bad_field(field, word))
+
+fn all_digits(word: StrView) -> bool
+    if word.is_empty()
+        return false
+    for i in 0..word.len
+        let c: u8 = word.get(i)
+        if c < '0' or c > '9'
+            return false
+    true
+
+fn expect_byte(text: StrView, at: i64, want: u8, field: DateTimeField) -> Result<(), DateFmtError>
+    if at >= text.len
+        return Err(too_short())
+    if text.get(at) != want
+        return Err(bad_field(field, text.slice(at, at + 1)))
+    Ok(())
+
+fn month_number(name: StrView) -> Result<i64, DateFmtError>
+    for i in 0..12
+        if MONTH_ABBRS[i].eq(name)
+            return Ok(i + 1)
+    Err(bad_field(DateTimeField.Month, name))
