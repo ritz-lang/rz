@@ -28,6 +28,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 FBCON_TOOLS = HERE.parents[1] / "harland" / "tools"
 FONT_SRC = ROOT / "projects" / "prism" / "src" / "session" / "font.ritz"
+TILE_SRC = ROOT / "projects" / "prism" / "src" / "session" / "tile.ritz"
 sys.path.insert(0, str(FBCON_TOOLS))
 
 import fbcon_screen  # noqa: E402
@@ -75,6 +76,23 @@ def load_font(src: Path = FONT_SRC) -> tuple[int, int, int, dict[bytes, str]]:
     return width, height, stride, glyphs
 
 
+def load_tile(src: Path = TILE_SRC) -> tuple[int, int]:
+    """(MARGIN, PAD) of the terminal tile, in screen pixels."""
+    text = src.read_text()
+    margin = int(re.search(r"pub const MARGIN: i64 = (\d+)", text).group(1))
+    pad = int(re.search(r"pub const PAD: i64 = (\d+)", text).group(1))
+    return margin, pad
+
+
+MARGIN, PAD = load_tile()
+
+
+def tile_origin(width: int, height: int) -> tuple[int, int]:
+    """Where the tile's text grid starts, as the painter computes it."""
+    margin = min(MARGIN, min(width, height) // 4)
+    return margin + PAD, margin + PAD
+
+
 def pixel(rgb: bytes, width: int, x: int, y: int) -> tuple[int, int, int]:
     i = (y * width + x) * 3
     return rgb[i], rgb[i + 1], rgb[i + 2]
@@ -108,12 +126,14 @@ def decode(
     face: tuple[int, int, int, dict[bytes, str]],
 ) -> list[str]:
     """Session text. Scale matches the painter: 2 at width >= 640, and each
-    glyph bit is read at the top-left of its scaled block."""
+    glyph bit is read at the top-left of its scaled block. The grid starts
+    at the tile's inner origin, not the screen's."""
     font_w, font_h, stride, glyphs = face
     scale = 2 if width >= SCALE_AT else 1
     cw = font_w * scale
     ch = font_h * scale
     cols, rows = width // cw, height // ch
+    ox, oy = tile_origin(width, height)
 
     def on(x: int, y: int) -> bool:
         if x < 0 or y < 0 or x >= width or y >= height:
@@ -125,7 +145,7 @@ def decode(
     for row in range(rows):
         chars = []
         for col in range(cols):
-            x0, y0 = col * cw, row * ch
+            x0, y0 = ox + col * cw, oy + row * ch
             packed = bytearray(font_h * stride)
             for gy in range(font_h):
                 for gx in range(font_w):
