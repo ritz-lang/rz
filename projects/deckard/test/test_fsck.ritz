@@ -1,0 +1,565 @@
+# test/test_fsck.ritz - fsck against real git, the oracle.
+#
+# Every fixture is a scratch repository made by real git, so the corruption
+# recipes and git's verdict cannot drift from the code that checks them. Each
+# test compares our exit status with `git fsck --no-dangling` on the same
+# repository and asserts the finding class we mean to report.
+
+import ritzlib.endian { endian_read_u32_be }
+import ritzlib.fs
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.process { ProcessResult }
+import ritzlib.span
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { Captured, exec_capture, sandbox_path }
+
+import lib.fsck { Finding, FsckError, FsckReport, LooseProblem, ObjectProblem, PackProblem, fsck }
+import lib.object.id { HashKind, ObjectId }
+import lib.object.object { ObjectKind }
+
+const FSCK_GIT: StrView = "/usr/bin/git"
+const FSCK_DIR_MODE: i32 = 493
+const FSCK_FILE_MODE: i32 = 420    # 0644, so a read-only fixture can be corrupted
+const FSCK_ZERO_ID: StrView = "0000000000000000000000000000000000000000"
+
+# The environment git runs with: no host or system configuration.
+fn fsck_git_env() -> [2]StrView
+    ["GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null"]
+
+# A value to hand back after a failed assertion, so the arm still has a type.
+fn fsck_empty_capture() -> Captured
+    let status: ProcessResult = ProcessResult { exit_code: -1, signaled: 0, signal: 0 }
+    Captured { status: status, out: vec_new<u8>(), err: vec_new<u8>() }
+
+# Run `bin` and require exit 0; fails the calling test otherwise.
+[[test_helper]]
+fn fsck_capture_ok(bin: StrView, args: Span<StrView>, env: Span<StrView>) -> Captured
+    match exec_capture(bin, args, env, "")
+        Ok(c) =>
+            if c.status.exit_code != 0
+                assert false, "the child process exits 0"
+            c
+        Err(_) =>
+            assert false, "the child process spawns"
+            fsck_empty_capture()
+
+# Run git with `args` and require exit 0.
+fn fsck_git_ok(args: Span<StrView>) -> Captured
+    let env = fsck_git_env()
+    fsck_capture_ok(FSCK_GIT, args, @env)
+
+# Run git with `args`, feeding `stdin`, and require exit 0.
+[[test_helper]]
+fn fsck_git_stdin(args: Span<StrView>, stdin: StrView) -> Captured
+    let env = fsck_git_env()
+    match exec_capture(FSCK_GIT, args, @env, stdin.as_bytes())
+        Ok(c) =>
+            if c.status.exit_code != 0
+                assert false, "the child process exits 0"
+            c
+        Err(_) =>
+            assert false, "the child process spawns"
+            fsck_empty_capture()
+
+# A command's stdout with surrounding whitespace removed.
+fn fsck_trimmed(c: @Captured) -> StrView
+    c.output().as_strview().trim()
+
+# A hash of zeroes, a valid ID for a placeholder that is never read.
+fn fsck_zero_sha1() -> ObjectId
+    ObjectId.Sha1([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+
+[[test_helper]]
+fn fsck_parse_id_ok(text: StrView) -> ObjectId
+    match ObjectId.parse(text)
+        Ok(id) => id
+        Err(_) =>
+            assert false, "the text is an object ID"
+            fsck_zero_sha1()
+
+# A scratch directory, created; fails the calling test if it cannot be made.
+[[test_helper]]
+fn fsck_sandbox(suffix: StrView) -> String
+    let root: String = sandbox_path("5364", suffix)
+    match mkdir(root.as_view(), FSCK_DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the fsck_sandbox directory is created"
+    root
+
+# A scratch repository with one commit and a tracked file.
+[[test_helper]]
+fn fsck_make_repo(suffix: StrView) -> String
+    let root: String = fsck_sandbox(suffix)
+    let init: [3]StrView = ["init", "-q", root.as_view()]
+    let init_cap: Captured = fsck_git_ok(@init)
+    let name: [5]StrView = ["-C", root.as_view(), "config", "user.name", "A U Thor"]
+    let name_cap: Captured = fsck_git_ok(@name)
+    let email: [5]StrView = ["-C", root.as_view(), "config", "user.email", "a@example.com"]
+    let email_cap: Captured = fsck_git_ok(@email)
+    let file: String = path_join(root.as_view(), "f.txt")
+    match write_file(file.as_view(), "hello\n")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the tracked file is written"
+    let add: [4]StrView = ["-C", root.as_view(), "add", "-A"]
+    let add_cap: Captured = fsck_git_ok(@add)
+    let commit: [6]StrView = ["-C", root.as_view(), "commit", "-q", "-m", "first"]
+    let commit_cap: Captured = fsck_git_ok(@commit)
+    root
+
+# The `.git` directory of a scratch repository.
+fn fsck_git_dir_of(root: StrView) -> String
+    path_join(root, ".git")
+
+# The ID `rev` names at `root`.
+fn fsck_rev_parse(root: StrView, rev: StrView) -> ObjectId
+    let args: [4]StrView = ["-C", root, "rev-parse", rev]
+    let cap: Captured = fsck_git_ok(@args)
+    fsck_parse_id_ok(fsck_trimmed(@cap))
+
+# The branch ref HEAD points at, e.g. `refs/heads/master`.
+fn fsck_head_ref(root: StrView) -> String
+    let args: [4]StrView = ["-C", root, "symbolic-ref", "HEAD"]
+    let cap: Captured = fsck_git_ok(@args)
+    string_from(fsck_trimmed(@cap))
+
+# The exit status of `git fsck --no-dangling` at `root`.
+fn fsck_git_exit(root: StrView) -> i32
+    let args: [4]StrView = ["-C", root, "fsck", "--no-dangling"]
+    let env = fsck_git_env()
+    match exec_capture(FSCK_GIT, @args, @env, "")
+        Ok(c) => c.status.exit_code
+        Err(_) => -1
+
+# Run our fsck over `root` from `tips`, requiring the repository to open.
+[[test_helper]]
+fn fsck_report_for(root: StrView, tips: Span<ObjectId>) -> FsckReport
+    let git_dir: String = fsck_git_dir_of(root)
+    match fsck(git_dir.as_view(), HashKind.Sha1, tips)
+        Ok(report) => report
+        Err(_) =>
+            assert false, "the repository opens"
+            FsckReport.new()
+
+# The path of the loose object `id` under `git_dir`.
+fn fsck_object_path(git_dir: StrView, id: ObjectId) -> String
+    let hex: String = id.to_hex()
+    let view: StrView = hex.as_view()
+    let objects: String = path_join(git_dir, "objects")
+    let fanout: String = path_join(objects.as_view(), view.take(2))
+    path_join(fanout.as_view(), view.skip(2))
+
+# Flip one byte in the zlib stream of a loose object.
+[[test_helper]]
+fn fsck_corrupt_object(root: StrView, id: ObjectId)
+    let git_dir: String = fsck_git_dir_of(root)
+    let path: String = fsck_object_path(git_dir.as_view(), id)
+    match chmod(path.as_view(), FSCK_FILE_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the loose object becomes writable"
+    let raw: String = match read_file(path.as_view())
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the loose object is read"
+            string_new()
+    var bytes: Vec<u8> = vec_new<u8>()
+    bytes.push_span(raw.as_view().as_bytes())
+    let at: i64 = bytes.len / 2
+    bytes.set(at, bytes.get(at) ^ 0xff)
+    match write_file(path.as_view(), bytes.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the corrupt object is written back"
+
+# Remove a loose object file.
+[[test_helper]]
+fn fsck_delete_object(root: StrView, id: ObjectId)
+    let git_dir: String = fsck_git_dir_of(root)
+    let path: String = fsck_object_path(git_dir.as_view(), id)
+    match unlink(path.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the loose object is removed"
+
+# Write `content` as a blob and return its ID.
+fn fsck_hash_stdin(root: StrView, content: StrView) -> ObjectId
+    let args: [5]StrView = ["-C", root, "hash-object", "-w", "--stdin"]
+    let cap: Captured = fsck_git_stdin(@args, content)
+    fsck_parse_id_ok(fsck_trimmed(@cap))
+
+# Write `body` as an object of `kind_name`, bypassing git's validation.
+fn fsck_hash_literal(root: StrView, kind_name: StrView, body: StrView) -> ObjectId
+    let args: [8]StrView = ["-C", root, "hash-object", "-w", "-t", kind_name,
+                            "--literally", "--stdin"]
+    let cap: Captured = fsck_git_stdin(@args, body)
+    fsck_parse_id_ok(fsck_trimmed(@cap))
+
+# Point `ref_name` at `id`.
+fn fsck_update_ref(root: StrView, ref_name: StrView, id: ObjectId)
+    let hex: String = id.to_hex()
+    let args: [5]StrView = ["-C", root, "update-ref", ref_name, hex.as_view()]
+    let cap: Captured = fsck_git_ok(@args)
+
+# A commit body with `tree` and one optional parent (empty to omit it).
+fn fsck_commit_body(tree: ObjectId, parent: StrView) -> String
+    let hex: String = tree.to_hex()
+    var body: String = string_new()
+    body.push_str("tree ")
+    body.push_str(hex.as_view())
+    if parent.len > 0
+        body.push_str("\nparent ")
+        body.push_str(parent)
+    body.push_str("\nauthor A U Thor <a@example.com> 0 +0000")
+    body.push_str("\ncommitter C O Mitter <c@example.com> 0 +0000")
+    body.push_str("\n\nsubject\n")
+    body
+
+# True when a finding of this class is present.
+[[test_helper]]
+fn fsck_has_corrupt_loose(report: @FsckReport) -> bool
+    let findings: @Vec<Finding> = report.findings()
+    for i in 0..findings.len
+        match findings.get(i)
+            Finding.CorruptLoose(_, _) => return true
+            _ => pass
+    false
+
+[[test_helper]]
+fn fsck_has_corrupt_hash(report: @FsckReport) -> bool
+    let findings: @Vec<Finding> = report.findings()
+    for i in 0..findings.len
+        match findings.get(i)
+            Finding.CorruptLoose(_, problem) =>
+                match problem
+                    LooseProblem.HashMismatch => return true
+                    LooseProblem.Unreadable => pass
+            _ => pass
+    false
+
+[[test_helper]]
+fn fsck_has_missing(report: @FsckReport) -> bool
+    let findings: @Vec<Finding> = report.findings()
+    for i in 0..findings.len
+        match findings.get(i)
+            Finding.Missing(_, _) => return true
+            _ => pass
+    false
+
+[[test_helper]]
+fn fsck_has_broken_link(report: @FsckReport) -> bool
+    let findings: @Vec<Finding> = report.findings()
+    for i in 0..findings.len
+        match findings.get(i)
+            Finding.BrokenLink(_, _, _, _) => return true
+            _ => pass
+    false
+
+[[test_helper]]
+fn fsck_has_bad_tree_mode(report: @FsckReport) -> bool
+    let findings: @Vec<Finding> = report.findings()
+    for i in 0..findings.len
+        match findings.get(i)
+            Finding.BadTreeMode(_) => return true
+            _ => pass
+    false
+
+[[test_helper]]
+fn fsck_has_malformed_commit(report: @FsckReport) -> bool
+    let findings: @Vec<Finding> = report.findings()
+    for i in 0..findings.len
+        match findings.get(i)
+            Finding.MalformedCommit(_, _) => return true
+            _ => pass
+    false
+
+[[test_helper]]
+fn fsck_has_dangling(report: @FsckReport) -> bool
+    let findings: @Vec<Finding> = report.findings()
+    for i in 0..findings.len
+        match findings.get(i)
+            Finding.Dangling(_, _) => return true
+            _ => pass
+    false
+
+[[test_helper]]
+fn fsck_has_bad_pack_crc(report: @FsckReport) -> bool
+    let findings: @Vec<Finding> = report.findings()
+    for i in 0..findings.len
+        match findings.get(i)
+            Finding.BadPackCrc(_, _) => return true
+            _ => pass
+    false
+
+[[test]]
+fn test_fsck_clean_repo_agrees_with_git() -> i32
+    let root: String = fsck_make_repo("fsck-clean")
+    let head: ObjectId = fsck_rev_parse(root.as_view(), "HEAD")
+    let tips: [1]ObjectId = [head]
+    let report: FsckReport = fsck_report_for(root.as_view(), @tips)
+
+    assert report.count() == 0, "a clean repository has no findings"
+    assert report.is_clean(), "a clean repository is clean"
+    assert report.exit_status() == 0, "a clean repository exits 0"
+    assert report.exit_status() == fsck_git_exit(root.as_view()), "matching git"
+    assert report.reachable_objects() >= 3, "commit, tree and blob are reached"
+    assert report.loose_objects() >= 3, "the loose objects are inspected"
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_fsck_reports_a_dangling_blob_without_failing() -> i32
+    let root: String = fsck_make_repo("fsck-dangling")
+    let head: ObjectId = fsck_rev_parse(root.as_view(), "HEAD")
+    let blob: ObjectId = fsck_hash_stdin(root.as_view(), "unreachable\n")
+    let tips: [1]ObjectId = [head]
+    let report: FsckReport = fsck_report_for(root.as_view(), @tips)
+
+    assert report.count() == 1, "one dangling object is reported"
+    assert fsck_has_dangling(@report), "the unreachable blob is dangling"
+    assert report.is_clean(), "dangling alone is not an error"
+    assert report.exit_status() == fsck_git_exit(root.as_view()), "matching git"
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_fsck_reports_a_bit_flipped_loose_object() -> i32
+    let root: String = fsck_make_repo("fsck-flip")
+    let head: ObjectId = fsck_rev_parse(root.as_view(), "HEAD")
+    let blob: ObjectId = fsck_hash_stdin(root.as_view(), "also unreachable\n")
+    fsck_corrupt_object(root.as_view(), blob)
+    let tips: [1]ObjectId = [head]
+    let report: FsckReport = fsck_report_for(root.as_view(), @tips)
+
+    assert fsck_has_corrupt_loose(@report), "the bit-flipped object is corrupt"
+    assert report.exit_status() == fsck_git_exit(root.as_view()), "matching git"
+    assert report.exit_status() != 0, "a corrupt object fails"
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_fsck_reports_a_missing_tree() -> i32
+    let root: String = fsck_make_repo("fsck-missing-tree")
+    let head: ObjectId = fsck_rev_parse(root.as_view(), "HEAD")
+    let tree: ObjectId = fsck_rev_parse(root.as_view(), "HEAD^{tree}")
+    let git_dir: String = fsck_git_dir_of(root.as_view())
+    let index: String = path_join(git_dir.as_view(), "index")
+    match unlink(index.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the index is removed"
+    fsck_delete_object(root.as_view(), tree)
+    let tips: [1]ObjectId = [head]
+    let report: FsckReport = fsck_report_for(root.as_view(), @tips)
+
+    assert fsck_has_missing(@report), "the tree is missing"
+    assert fsck_has_broken_link(@report), "the commit links to a missing tree"
+    assert report.exit_status() == fsck_git_exit(root.as_view()), "matching git"
+    assert report.exit_status() == 2, "a missing object is exit 2"
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_fsck_reports_a_broken_parent_link() -> i32
+    let root: String = fsck_make_repo("fsck-broken-link")
+    let tree: ObjectId = fsck_rev_parse(root.as_view(), "HEAD^{tree}")
+    let body: String = fsck_commit_body(tree, FSCK_ZERO_ID)
+    let commit: ObjectId = fsck_hash_literal(root.as_view(), "commit", body.as_view())
+    let branch: String = fsck_head_ref(root.as_view())
+    fsck_update_ref(root.as_view(), branch.as_view(), commit)
+    let tips: [1]ObjectId = [commit]
+    let report: FsckReport = fsck_report_for(root.as_view(), @tips)
+
+    assert fsck_has_missing(@report), "the parent commit is missing"
+    assert fsck_has_broken_link(@report), "the commit links to a missing parent"
+    assert report.exit_status() == fsck_git_exit(root.as_view()), "matching git"
+    assert report.exit_status() == 2, "a broken link is exit 2"
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_fsck_reports_a_bad_tree_mode() -> i32
+    let root: String = fsck_make_repo("fsck-bad-mode")
+    let blob: ObjectId = fsck_hash_stdin(root.as_view(), "x")
+    var tree_body: Vec<u8> = vec_new<u8>()
+    tree_body.push_view("100999 happy.txt")
+    tree_body.push(0)
+    blob.write_raw(@&tree_body)
+    let tree: ObjectId = fsck_hash_literal(root.as_view(), "tree", tree_body.as_view())
+    let body: String = fsck_commit_body(tree, "")
+    let commit: ObjectId = fsck_hash_literal(root.as_view(), "commit", body.as_view())
+    let branch: String = fsck_head_ref(root.as_view())
+    fsck_update_ref(root.as_view(), branch.as_view(), commit)
+    let tips: [1]ObjectId = [commit]
+    let report: FsckReport = fsck_report_for(root.as_view(), @tips)
+
+    assert fsck_has_bad_tree_mode(@report), "the tree entry's mode is bad"
+    assert report.exit_status() == fsck_git_exit(root.as_view()), "matching git"
+    assert report.exit_status() != 0, "a bad mode fails"
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_fsck_reports_a_malformed_commit() -> i32
+    let root: String = fsck_make_repo("fsck-bad-commit")
+    let tree: ObjectId = fsck_rev_parse(root.as_view(), "HEAD^{tree}")
+    let hex: String = tree.to_hex()
+    var body: String = string_new()
+    body.push_str("tree ")
+    body.push_str(hex.as_view())
+    body.push_str("\ncommitter C O Mitter <c@example.com> 0 +0000\n\nno author\n")
+    let commit: ObjectId = fsck_hash_literal(root.as_view(), "commit", body.as_view())
+    let branch: String = fsck_head_ref(root.as_view())
+    fsck_update_ref(root.as_view(), branch.as_view(), commit)
+    let tips: [1]ObjectId = [commit]
+    let report: FsckReport = fsck_report_for(root.as_view(), @tips)
+
+    assert fsck_has_malformed_commit(@report), "the commit has no author"
+    assert report.exit_status() == fsck_git_exit(root.as_view()), "matching git"
+    assert report.exit_status() != 0, "a malformed commit fails"
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_fsck_accepts_a_clean_packed_repo() -> i32
+    let root: String = fsck_make_repo("fsck-packed")
+    let gc: [4]StrView = ["-C", root.as_view(), "gc", "-q"]
+    let gc_cap: Captured = fsck_git_ok(@gc)
+    let head: ObjectId = fsck_rev_parse(root.as_view(), "HEAD")
+    let tips: [1]ObjectId = [head]
+    let report: FsckReport = fsck_report_for(root.as_view(), @tips)
+
+    assert report.packs_checked() == 1, "the packed store is checked"
+    assert report.count() == 0, "a clean pack has no findings"
+    assert report.exit_status() == fsck_git_exit(root.as_view()), "matching git"
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_fsck_reports_a_bad_pack_crc() -> i32
+    let root: String = fsck_make_repo("fsck-bad-crc")
+    let gc: [4]StrView = ["-C", root.as_view(), "gc", "-q"]
+    let gc_cap: Captured = fsck_git_ok(@gc)
+    let head: ObjectId = fsck_rev_parse(root.as_view(), "HEAD")
+
+    let git_dir: String = fsck_git_dir_of(root.as_view())
+    let objects: String = path_join(git_dir.as_view(), "objects")
+    let pack_dir: String = path_join(objects.as_view(), "pack")
+    let names: Vec<String> = match list_dir(pack_dir.as_view())
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the pack directory is listed"
+            vec_new<String>()
+    var index_path: String = string_new()
+    for i in 0..names.len
+        let name: StrView = names[i].as_view()
+        if name.ends_with(".idx")
+            index_path = path_join(pack_dir.as_view(), name)
+
+    match chmod(index_path.as_view(), FSCK_FILE_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the pack index becomes writable"
+    let raw: String = match read_file(index_path.as_view())
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the pack index is read"
+            string_new()
+    var bytes: Vec<u8> = vec_new<u8>()
+    bytes.push_span(raw.as_view().as_bytes())
+    let count: i64 = endian_read_u32_be(bytes.as_view().as_bytes(), 8 + 255 * 4) as i64
+    let crc_at: i64 = 8 + 256 * 4 + count * 20
+    bytes.set(crc_at, bytes.get(crc_at) ^ 0xff)
+    match write_file(index_path.as_view(), bytes.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the corrupt index is written back"
+
+    let tips: [1]ObjectId = [head]
+    let report: FsckReport = fsck_report_for(root.as_view(), @tips)
+    assert fsck_has_bad_pack_crc(@report), "the object's stored CRC does not match"
+    assert report.exit_status() == fsck_git_exit(root.as_view()), "matching git"
+    assert report.exit_status() == 4, "a bad pack CRC is exit 4"
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_fsck_reports_an_object_stored_under_the_wrong_id() -> i32
+    let root: String = fsck_make_repo("fsck-wrong-id")
+    let head: ObjectId = fsck_rev_parse(root.as_view(), "HEAD")
+    let blob: ObjectId = fsck_hash_stdin(root.as_view(), "misnamed\n")
+    let git_dir: String = fsck_git_dir_of(root.as_view())
+
+    let source: String = fsck_object_path(git_dir.as_view(), blob)
+    let raw: String = match read_file(source.as_view())
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the blob object is read"
+            string_new()
+    let target: String = fsck_object_path(git_dir.as_view(), fsck_zero_sha1())
+    let parent: String = string_from(path_dirname(target.as_view()))
+    match mkdir(parent.as_view(), FSCK_DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the zero fanout directory is made"
+    match write_file(target.as_view(), raw.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the misnamed object is written"
+
+    let tips: [1]ObjectId = [head]
+    let report: FsckReport = fsck_report_for(root.as_view(), @tips)
+    assert fsck_has_corrupt_hash(@report), "the content does not hash to its path"
+    assert report.exit_status() == 1, "an ID mismatch is an error"
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_fsck_report_carries_status_and_text() -> i32
+    let id: ObjectId = fsck_zero_sha1()
+    let empty: FsckReport = FsckReport.new()
+    assert empty.count() == 0, "a new report is empty"
+    assert empty.exit_status() == 0, "a new report is clean"
+    assert empty.is_clean(), "a new report is clean"
+
+    let corrupt: Finding = Finding.CorruptLoose(id, LooseProblem.HashMismatch)
+    assert corrupt.status_bit() == 1, "a corrupt object is an error"
+    assert not corrupt.is_dangling(), "a corrupt object is not dangling"
+    assert corrupt.describe().len() > 0, "a finding describes itself"
+
+    let dangling: Finding = Finding.Dangling(ObjectKind.Blob, id)
+    assert dangling.status_bit() == 0, "dangling does not raise the status"
+    assert dangling.is_dangling(), "dangling is dangling"
+
+    let missing: Finding = Finding.Missing(ObjectKind.Tree, id)
+    assert missing.status_bit() == 2, "a missing object is status 2"
+
+    let crc: Finding = Finding.BadPackCrc(0, id)
+    assert crc.status_bit() == 4, "a bad pack CRC is status 4"
+
+    let bad_mode: Finding = Finding.MalformedTree(id, ObjectProblem.BadMode)
+    assert bad_mode.status_bit() == 1, "a malformed tree is an error"
+    assert bad_mode.describe().len() > 0, "the malformed tree describes itself"
+
+    let pack: Finding = Finding.CorruptPack(0, PackProblem.IndexChecksum)
+    assert pack.status_bit() == 4, "an index checksum failure is status 4"
+    assert pack.describe().len() > 0, "the corrupt pack describes itself"
+
+    assert ObjectProblem.BadMode.describe().len() > 0, "a problem describes itself"
+    assert FsckError.NotARepository.describe().len() > 0, "an error describes itself"
+    0
+
+[[test]]
+fn test_fsck_refuses_a_non_repository() -> i32
+    let root: String = fsck_sandbox("fsck-empty")
+    let tips: [1]ObjectId = [fsck_zero_sha1()]
+    match fsck(root.as_view(), HashKind.Sha1, @tips)
+        Ok(_) =>
+            assert false, "a directory with no objects is not a repository"
+        Err(e) =>
+            match e
+                FsckError.NotARepository => pass
+    remove_dir_all(root.as_view())
+    0
