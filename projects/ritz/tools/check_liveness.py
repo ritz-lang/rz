@@ -85,6 +85,10 @@ RITZLIB_ALLOWLIST = {
     "fs/walk.ritz": "the sorted recursive directory walk (AGAST #5241) for "
                     "Deckard's status/add, rz's source walk and Buddhafinger's "
                     "file picker; its first production importer lands with Deckard",
+    "shlex.ritz": "POSIX shell word splitting and quoting for Deckard's "
+                  "core.editor/core.pager and `!`-alias command lines, and "
+                  "Rythoz's shlex (AGAST #5244, epic #5181); its first "
+                  "production importer lands with Deckard",
     "intern.ritz": "the string interner for z8 identifiers and Rythoz names "
                    "(AGAST #5206, epic #5183); its first production importer "
                    "lands with z8",
