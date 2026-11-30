@@ -192,12 +192,19 @@ REPLIES = {
     "ls ..": "bin  etc\n",
     "cd nowhere": "cd: nowhere: cannot change directory\n",
     "echo after-cat": "after-cat\n",
+    # `rz` on Harland (AGAST #5126). The fixture workspace is staged by the
+    # boot script; the cd into it needs no reply (an error would be `cd:`).
+    "rz --version": "rz 0.1.0\n",
+    "rz --help": "Usage:\n",
+    "rz list": "alpha\nbeta\n2 projects found\n",
+    "rz build": "rz: 'build' is not available on Harland yet (#5110)\n",
 }
 # tty_session()'s commands (#4254), kept apart so the wrong-answer cases above
-# stay one per SESSION command.
+# stay one per SESSION command. `echo $?` is a list because SESSION asks it
+# once (build's exit 2) before tty_session asks it twice (both 130).
 TTY_REPLIES = {
     "echo abc": "abc\n",
-    "echo $?": "130\n",
+    "echo $?": ["2\n", "130\n", "130\n"],
     "echo still-here": "still-here\n",
 }
 TTY_PASSES = (
@@ -524,7 +531,7 @@ def _plant_image(root: Path) -> None:
     files = {}
     for rel in ("harland.elf", "BOOTX64.EFI", "HWINV.EFI",
                 "initramfs/init.elf", "initramfs/init_interactive.elf",
-                "initramfs/rzsh.elf", "initramfs/ritz1.elf",
+                "initramfs/rzsh.elf", "initramfs/rz.elf", "initramfs/ritz1.elf",
                 "initramfs/ritz-lsp.elf", "initramfs/ritz_check.elf"):
         p = out / rel
         p.write_bytes(b"\x7fELF")

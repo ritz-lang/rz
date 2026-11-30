@@ -293,6 +293,21 @@ def test_the_toolchain_packages_stage_their_harland_elfs():
         assert harland.get("link_runtime") is True, harland
 
 
+def test_rz_stages_its_harland_elf_as_bin_rz():
+    """AGAST #5126: the workspace CLI is /bin/rz in the shell and Prism
+    images. Only its Harland ELF is staged: the Linux binary and the
+    one-release rzrz alias are not shipped."""
+    assert "rz" in read_pkgs(), read_pkgs()
+    fields = entry_fields("rz")
+    assert fields.get("bin") == ["rz.harland:rz"], fields
+    (harland,) = [b for b in manifest_bins("rz") if b["name"] == "rz.harland"]
+    assert harland.get("target_os") == "harland", harland
+    assert harland.get("freestanding") is True, harland
+    assert harland.get("link_runtime") is True, harland
+    linux = {b["name"] for b in manifest_bins("rz") if b.get("target_os") == "linux"}
+    assert {"rz", "rzrz"} <= linux, linux
+
+
 def test_buddhafinger_is_built_by_ritz1_and_stages_its_harland_elf():
     """AGAST #4834: the editor builds with a ritz1 compiler only (#4813),
     ritz1 itself since #5039, and only its Harland ELFs belong in the image:

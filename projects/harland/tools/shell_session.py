@@ -190,6 +190,24 @@ SESSION = [
     ("cd /", "returns to the root directory",
      lambda ls: not any(line.startswith("cd:") for line in ls)),
 ] + PATH_SESSION + [
+    # `rz` on Harland (AGAST #5126): list, --help and --version run
+    # natively; build says it is not available yet and exits 2. The fixture
+    # workspace is staged at /test/rz-workspace by test_shell_boot.sh.
+    ("rz --version", "the Harland rz prints its version",
+     lambda ls: _only("rz 0.1.0")(ls)),
+    ("rz --help", "the Harland rz prints usage",
+     lambda ls: any("Usage:" in line for line in ls)),
+    ("cd /test/rz-workspace", "enters the staged rz fixture workspace",
+     lambda ls: not any(line.startswith("cd:") for line in ls)),
+    ("rz list", "the Harland rz lists the fixture's two projects",
+     lambda ls: "alpha" in ls and "beta" in ls
+     and "2 projects found" in ls),
+    ("rz build", "build is not available on Harland yet",
+     lambda ls: _only("rz: 'build' is not available on Harland yet (#5110)")(ls)),
+    ("echo $?", "the not-available build exits 2",
+     lambda ls: "2" in ls),
+    ("cd /", "returns to the root directory",
+     lambda ls: not any(line.startswith("cd:") for line in ls)),
     ("echo after-cat", "the shell runs a second command after cat exits",
      lambda ls: "after-cat" in ls),
 ]

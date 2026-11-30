@@ -19,6 +19,13 @@
 #                         (AGAST #4776; userspace resolves, the kernel takes
 #                         absolute paths only)
 #     echo after-cat   -> after-cat (the shell survives a child's exit)
+#     rz --version     -> rz 0.1.0 (AGAST #5126)
+#     rz --help        -> the usage text
+#     cd /test/rz-workspace; rz list
+#                      -> the fixture workspace staged there: alpha, beta,
+#                         "2 projects found"
+#     rz build         -> "rz: 'build' is not available on Harland yet
+#                         (#5110)" and exit 2 (echo $? -> 2)
 #     exit             -> Goodbye!, "[init] Shell exited", "[exit] init
 #                         exited with code 0, powering off", in that order,
 #                         and QEMU exits by itself with status 0.
@@ -73,7 +80,7 @@ fi
 os_out_build
 
 for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/$SHELL_INIT.elf" \
-         "$INITRAMFS_BIN/rzsh.elf"; do
+         "$INITRAMFS_BIN/rzsh.elf" "$INITRAMFS_BIN/rz.elf"; do
     [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
 done
 
@@ -81,6 +88,7 @@ WORK="$(mktemp -d)"
 trap '[ -n "${KEEP_WORK:-}" ] && cp "$WORK"/*.log "$KEEP_WORK"/ 2>/dev/null; rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/bin" "$WORK/esp/EFI/BOOT" "$WORK/esp/harland"
 python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" --init "$SHELL_INIT" \
+    --dir "$ROOT_DIR/projects/rz/testdata/fixtures/harland-workspace:test/rz-workspace" \
     --output "$WORK/initramfs.qcow2" >/dev/null || { echo "FAIL: mkinitramfs failed"; exit 1; }
 cp "$LOADER_EFI" "$WORK/esp/EFI/BOOT/BOOTX64.EFI"
 cp "$KERNEL_ELF" "$WORK/esp/harland/kernel.elf"

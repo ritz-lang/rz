@@ -25,11 +25,13 @@ It is the subject of
 [`docs/STACK_MATRIX.md`](../../docs/STACK_MATRIX.md), which tracks the
 compiler bootstrap layering.
 
-The project is deliberately small: five source files (`src/main.ritz`, the
-commands; `src/args.ritz`, `parse_args`; `src/workspace.ritz`, workspace
-discovery for `clean`; `src/deps.ritz` and `src/env.ritz`, dependency
-resolution), five test files, `test.sh`, and `ritzlib` as its only
-dependency.
+The project is deliberately small: `src/cli.ritz` (the commands every target
+shares: list, help, version, and the "not available" line), `src/main.ritz`
+(the Linux entry point and its delegation to `rz0`), `src/main_harland.ritz`
+(the Harland entry point, which runs only the native commands), `src/args.ritz`
+(`parse_args`), `src/workspace.ritz` (workspace discovery for `clean`),
+`src/deps.ritz` and `src/env.ritz` (dependency resolution), the tests under
+`test/`, `test.sh`, and `ritzlib` as its only dependency.
 
 ## Dependencies and the child environment
 
@@ -95,6 +97,16 @@ python3 projects/rz/test/parity.py ./rz0 projects/rz/build/debug/rz
 
 All four commands above were measured at exit 0 on 2026-09-12 (as `rzrz`);
 they are re-measured for `rz` when the project is smoke-checked.
+
+## Harland
+
+`rz` also ships as `/bin/rz` in the indium shell and Prism images (the one
+`/bin` declaration is `projects/indium/initramfs.pkgs`). The Harland build
+(`rz.harland`, entry `main_harland::main`) runs `list`, `--help` and
+`--version` natively. A command that needs the Python `rz0` (`build`, `test`,
+`run`, `clean`) prints `rz: '<cmd>' is not available on Harland yet (#5110)`
+and exits 2; there is no silent fallback and no hang, and the routing is in
+the binary.
 
 ## Usage
 
