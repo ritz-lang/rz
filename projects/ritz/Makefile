@@ -472,7 +472,36 @@ RITZGEN := tools/ritzgen/build/debug/ritzgen
 ritzgen:
 	@$(PYTHON) build.py build tools/ritzgen
 
-regen-check: ritzgen
+
+# ritzlib's Unicode tables are generated from the pinned UCD files by the
+# Ritz tool in tools/unicode-gen.  Same drift check: regenerate into a temp
+# file and diff it against the committed copy.  Generated code is never
+# hand-edited, so a difference is a stale checkout or a missing regen.
+.PHONY: unicode-regen-check
+unicode-regen-check:
+	@TMP=$$(mktemp) ; \
+	  if ! RITZ_PATH=$$PWD $(PYTHON) build.py build tools/unicode-gen >$$TMP.build.log 2>&1 ; then \
+	    echo "❌ unicode-regen-check FAILED — the generator did not build:" ; \
+	    tail -10 $$TMP.build.log ; \
+	    rm -f $$TMP $$TMP.build.log ; \
+	    exit 1 ; \
+	  fi ; \
+	  if ! tools/unicode-gen/build/debug/unicode-gen ucd/16.0.0 $$TMP ; then \
+	    echo "❌ unicode-regen-check FAILED — the generator failed" ; \
+	    rm -f $$TMP $$TMP.build.log ; \
+	    exit 1 ; \
+	  fi ; \
+	  if ! diff -q $$TMP ritzlib/unicode_tables.ritz >/dev/null 2>&1 ; then \
+	    echo "❌ unicode-regen-check FAILED — ritzlib/unicode_tables.ritz has drifted from ucd/16.0.0." ; \
+	    echo "   Regenerate with:" ; \
+	    echo "     ./rz run projects/ritz/tools/unicode-gen -- projects/ritz/ucd/16.0.0 projects/ritz/ritzlib/unicode_tables.ritz" ; \
+	    diff $$TMP ritzlib/unicode_tables.ritz | head -10 ; \
+	    rm -f $$TMP $$TMP.build.log ; \
+	    exit 1 ; \
+	  fi ; \
+	  rm -f $$TMP $$TMP.build.log
+
+regen-check: ritzgen unicode-regen-check
 	@TMPDIR=$$(mktemp -d) ; \
 	  if ! $(RITZGEN) grammars/ritz1.grammar \
 	    --output-dir $$TMPDIR >$$TMPDIR/.gen.log 2>&1; then \

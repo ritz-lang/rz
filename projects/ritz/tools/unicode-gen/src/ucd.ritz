@@ -1,0 +1,489 @@
+# ucd - parse the Unicode Character Database files ritzlib's tables come from.
+#
+# The formats are UAX #44's. Every parser here returns GenError.Malformed with
+# the 1-based line number of the first line it cannot read; the UCD files are
+# pinned and trusted, so a malformed one is a corrupted checkout, not input.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs { read_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+# The General_Category values in the order the generated tables index them.
+# Each is the UCD abbreviation, which is also the enum variant's name in
+# ritzlib.unicode_categories; the generator emits these names.
+pub const CATEGORY_NAMES: [30]StrView = [
+    "Lu", "Ll", "Lt", "Lm", "Lo",
+    "Mn", "Mc", "Me",
+    "Nd", "Nl", "No",
+    "Pc", "Pd", "Ps", "Pe", "Pi", "Pf", "Po",
+    "Sm", "Sc", "Sk", "So",
+    "Zs", "Zl", "Zp",
+    "Cc", "Cf", "Cs", "Co", "Cn"
+]
+
+# Marks a code point with no decimal digit value in UnicodeData.txt.
+pub const NO_DECIMAL: u8 = 255
+
+# A UCD file: its name for an error message, and its text. The text must
+# outlive the Source; nothing here copies it.
+pub struct Source
+    name: StrView
+    text: StrView
+
+# A contiguous range of code points, endpoints included.
+pub struct Range
+    start: u32
+    end: u32
+
+# One UnicodeData.txt record: a single code point, or a whole First/Last run.
+# `upper`, `lower` and `title` are the simple mappings, 0 for none; `decimal`
+# is 0..=9 or NO_DECIMAL.
+pub struct UcdEntry
+    start: u32
+    end: u32
+    category: u8
+    upper: u32
+    lower: u32
+    title: u32
+    decimal: u8
+
+# A full mapping: one code point to one to three code points.
+pub struct FullMap
+    cp: u32
+    len: u8
+    c0: u32
+    c1: u32
+    c2: u32
+
+# Why the generator stopped.
+pub enum GenError
+    Io(StrView, Errno)          # file name, why it could not be read
+    Malformed(StrView, i64)     # file name, 1-based line number
+    OutOfMemory
+
+impl GenError
+    # The message to print. Owns its text, so it can outlive the file.
+    pub fn describe(self: GenError) -> String
+        var out: String = string_new()
+        match self
+            Io(name, e) => format_into(@&out, "cannot read {name}: {e.message()}")
+            Malformed(name, line) => format_into(@&out, "{name}:{line}: malformed UCD line")
+            OutOfMemory => format_into(@&out, "out of memory")
+        out
+
+# The file's text, or the error naming `name`.
+pub fn read_ucd(name: StrView, path: StrView) -> Result<String, GenError>
+    match read_file(path)
+        Ok(text) => Ok(text)
+        Err(e) => Err(GenError.Io(name, e))
+
+# Append `item`, or report the allocation the Vec could not make.
+fn push_or_oom<T>(items: @&Vec<T>, item: T) -> Result<(), GenError>
+    if items.push(item)
+        Ok(())
+    else
+        Err(GenError.OutOfMemory)
+
+# A line scanner over the whole file. The file is ASCII, so bytes are text.
+struct Lines
+    text: StrView
+    at: i64
+    line_no: i64
+
+impl Lines
+    fn new(text: StrView) -> Lines
+        Lines { text: text, at: 0, line_no: 0 }
+
+    # The next line without its newline, or None at the end.
+    fn next(self: @&Lines) -> Option<StrView>
+        if self.at >= self.text.len
+            return None
+        let rest: StrView = self.text.skip(self.at)
+        let nl: i64 = rest.find_byte('\n')
+        self.line_no += 1
+        if nl >= rest.len
+            self.at = self.text.len
+            Some(rest)
+        else
+            self.at = self.at + nl + 1
+            Some(rest.take(nl))
+
+    # The next line that is not blank after its `#` comment is removed.
+    fn next_content(self: @&Lines) -> Option<StrView>
+        loop
+            match self.next()
+                Some(raw) =>
+                    let line: StrView = content(raw)
+                    if line.len > 0
+                        return Some(line)
+                None => return None
+
+# The line up to its first `#`, trimmed.
+fn content(raw: StrView) -> StrView
+    let hash: i64 = raw.find_byte('#')
+    let body: StrView = if hash >= raw.len then raw else raw.take(hash)
+    body.trim()
+
+# Field `n` of a `;`-separated line, or None when the line has fewer.
+fn field(line: StrView, n: i64) -> Option<StrView>
+    var start: i64 = 0
+    var idx: i64 = 0
+    var i: i64 = 0
+    while i < line.len
+        if line.get(i) == ';'
+            if idx == n
+                return Some(line.slice(start, i))
+            idx += 1
+            start = i + 1
+        i += 1
+    if idx == n
+        Some(line.slice(start, line.len))
+    else
+        None
+
+fn field_or(line: StrView, n: i64, name: StrView, line_no: i64) -> Result<StrView, GenError>
+    match field(line, n)
+        Some(text) => Ok(text)
+        None => Err(GenError.Malformed(name, line_no))
+
+fn hex_digit(c: u8) -> Option<u32>
+    if c >= '0' and c <= '9'
+        return Some((c - '0') as u32)
+    if c >= 'a' and c <= 'f'
+        return Some((c - 'a' + 10) as u32)
+    if c >= 'A' and c <= 'F'
+        return Some((c - 'A' + 10) as u32)
+    None
+
+# An ASCII hex number, as the UCD writes code points.
+pub fn parse_hex(text: StrView) -> Option<u32>
+    let body: StrView = text.trim()
+    if body.len == 0
+        return None
+    var value: u32 = 0
+    for c in body
+        let digit: u32 = hex_digit(c)?
+        value = value * 16 + digit
+    Some(value)
+
+# The required hex field `n`.
+fn hex_field(line: StrView, n: i64, name: StrView, line_no: i64) -> Result<u32, GenError>
+    let raw_text: StrView = field_or(line, n, name, line_no)?
+    let text: StrView = raw_text.trim()
+    match parse_hex(text)
+        Some(value) => Ok(value)
+        None => Err(GenError.Malformed(name, line_no))
+
+# The hex field `n`, or 0 when it is empty (an absent simple mapping).
+fn optional_hex_field(line: StrView, n: i64, name: StrView, line_no: i64) -> Result<u32, GenError>
+    let raw_text: StrView = field_or(line, n, name, line_no)?
+    let text: StrView = raw_text.trim()
+    if text.len == 0
+        return Ok(0)
+    match parse_hex(text)
+        Some(value) => Ok(value)
+        None => Err(GenError.Malformed(name, line_no))
+
+# The decimal digit field `n`, or NO_DECIMAL when it is empty.
+fn digit_field(line: StrView, n: i64, name: StrView, line_no: i64) -> Result<u8, GenError>
+    let raw_text: StrView = field_or(line, n, name, line_no)?
+    let text: StrView = raw_text.trim()
+    if text.len == 0
+        return Ok(NO_DECIMAL)
+    if text.len != 1
+        return Err(GenError.Malformed(name, line_no))
+    let c: u8 = text.get(0)
+    if c < '0' or c > '9'
+        return Err(GenError.Malformed(name, line_no))
+    Ok(c - '0')
+
+fn category_index(text: StrView) -> Option<u8>
+    for i in 0..30
+        if CATEGORY_NAMES[i].eq(text)
+            return Some(i as u8)
+    None
+
+# UnicodeData.txt's accumulating state: the entries so far and the open
+# First/Last pair.
+struct UnicodeData
+    out: Vec<UcdEntry>
+    pending_start: u32
+    pending_category: u8
+    have_pending: bool
+
+impl UnicodeData
+    fn new() -> UnicodeData
+        UnicodeData {
+            out: vec_new<UcdEntry>(),
+            pending_start: 0, pending_category: 0, have_pending: false
+        }
+
+    # Add one non-empty line. A First line opens a run, a Last line closes it,
+    # and anything else is one code point.
+    fn line(self: @&UnicodeData, name: StrView, text: StrView, line_no: i64) -> Result<(), GenError>
+        let field_name: StrView = field_or(text, 1, name, line_no)?
+        let category_text: StrView = field_or(text, 2, name, line_no)?
+        let category: u8 = match category_index(category_text.trim())
+            Some(c) => c
+            None => return Err(GenError.Malformed(name, line_no))
+        if field_name.ends_with(", First>")
+            self.pending_start = hex_field(text, 0, name, line_no)?
+            self.pending_category = category
+            self.have_pending = true
+        else if field_name.ends_with(", Last>")
+            if not self.have_pending
+                return Err(GenError.Malformed(name, line_no))
+            let end: u32 = hex_field(text, 0, name, line_no)?
+            let entry: UcdEntry = UcdEntry {
+                start: self.pending_start, end: end, category: self.pending_category,
+                upper: 0, lower: 0, title: 0, decimal: NO_DECIMAL
+            }
+            push_or_oom(@&self.out, entry)?
+            self.have_pending = false
+        else
+            let code: u32 = hex_field(text, 0, name, line_no)?
+            let upper: u32 = optional_hex_field(text, 12, name, line_no)?
+            let lower: u32 = optional_hex_field(text, 13, name, line_no)?
+            let title: u32 = optional_hex_field(text, 14, name, line_no)?
+            let decimal: u8 = digit_field(text, 6, name, line_no)?
+            let entry: UcdEntry = UcdEntry {
+                start: code, end: code, category: category,
+                upper: upper, lower: lower, title: title, decimal: decimal
+            }
+            push_or_oom(@&self.out, entry)?
+        Ok(())
+
+# The name of the property a DerivedCoreProperties/PropList line assigns.
+fn property_name(line: StrView, name: StrView, line_no: i64) -> Result<StrView, GenError>
+    let semi: i64 = line.find_byte(';')
+    if semi >= line.len
+        return Err(GenError.Malformed(name, line_no))
+    let rest: StrView = line.skip(semi + 1).trim()
+    let space: i64 = rest.find_byte(' ')
+    if space >= rest.len
+        return Ok(rest)
+    Ok(rest.take(space))
+
+# The code points a DerivedCoreProperties/PropList line names, as a run.
+fn named_range(line: StrView, name: StrView, line_no: i64) -> Result<Range, GenError>
+    let semi: i64 = line.find_byte(';')
+    if semi >= line.len
+        return Err(GenError.Malformed(name, line_no))
+    let lhs: StrView = line.take(semi).trim()
+    let dots: i64 = lhs.find("..")
+    if dots >= lhs.len
+        let cp: u32 = match parse_hex(lhs)
+            Some(v) => v
+            None => return Err(GenError.Malformed(name, line_no))
+        return Ok(Range { start: cp, end: cp })
+    let start: u32 = match parse_hex(lhs.take(dots))
+        Some(v) => v
+        None => return Err(GenError.Malformed(name, line_no))
+    let end: u32 = match parse_hex(lhs.skip(dots + 2))
+        Some(v) => v
+        None => return Err(GenError.Malformed(name, line_no))
+    Ok(Range { start: start, end: end })
+
+# The run a line assigns to `property`, or None for another property.
+fn property_range(name: StrView, line: StrView, line_no: i64,
+                  property: StrView) -> Result<Option<Range>, GenError>
+    let assigned: StrView = property_name(line, name, line_no)?
+    if not assigned.eq(property)
+        return Ok(None)
+    let range: Range = named_range(line, name, line_no)?
+    Ok(Some(range))
+
+# A space-separated list of one to three code points, as a FullMap.
+fn mapping_list(cp: u32, text: StrView, name: StrView, line_no: i64) -> Result<FullMap, GenError>
+    var map: FullMap = FullMap { cp: cp, len: 0, c0: 0, c1: 0, c2: 0 }
+    var rest: StrView = text.trim()
+    while rest.len > 0
+        let space: i64 = rest.find_byte(' ')
+        let token: StrView = if space >= rest.len then rest else rest.take(space)
+        let value: u32 = match parse_hex(token)
+            Some(v) => v
+            None => return Err(GenError.Malformed(name, line_no))
+        if map.len == 0
+            map.c0 = value
+        else if map.len == 1
+            map.c1 = value
+        else if map.len == 2
+            map.c2 = value
+        else
+            return Err(GenError.Malformed(name, line_no))
+        map.len += 1
+        if space >= rest.len
+            break
+        rest = rest.skip(space + 1).trim_start()
+    if map.len == 0
+        return Err(GenError.Malformed(name, line_no))
+    Ok(map)
+
+# CaseFolding.txt's C and F entries: the full default case folding. S and T
+# are skipped (S is the simple form of an F entry; T is locale-specific).
+fn folding_map(name: StrView, line: StrView, line_no: i64) -> Result<Option<FullMap>, GenError>
+    let status_text: StrView = field_or(line, 1, name, line_no)?
+    let status: StrView = status_text.trim()
+    if not (status.eq("C") or status.eq("F"))
+        return Ok(None)
+    let cp: u32 = hex_field(line, 0, name, line_no)?
+    let mapping_text: StrView = field_or(line, 2, name, line_no)?
+    let mapping: FullMap = mapping_list(cp, mapping_text, name, line_no)?
+    Ok(Some(mapping))
+
+# The three mappings one unconditional SpecialCasing line gives.
+struct CasingLine
+    lower: FullMap
+    title: FullMap
+    upper: FullMap
+
+# SpecialCasing.txt's unconditional entries, split by direction. Conditional
+# entries (Turkish, Lithuanian, final sigma, after an i) are not applied.
+pub struct SpecialCasing
+    lower: Vec<FullMap>
+    title: Vec<FullMap>
+    upper: Vec<FullMap>
+
+impl SpecialCasing
+    fn new() -> SpecialCasing
+        SpecialCasing {
+            lower: vec_new<FullMap>(),
+            title: vec_new<FullMap>(),
+            upper: vec_new<FullMap>()
+        }
+
+    # Add one unconditional line's three mappings.
+    fn add(self: @&SpecialCasing, casing: CasingLine) -> Result<(), GenError>
+        push_or_oom(@&self.lower, casing.lower)?
+        push_or_oom(@&self.title, casing.title)?
+        push_or_oom(@&self.upper, casing.upper)?
+        Ok(())
+
+fn casing_line(name: StrView, line: StrView, line_no: i64) -> Result<Option<CasingLine>, GenError>
+    let condition: StrView = match field(line, 4)
+        Some(raw_condition) => raw_condition.trim()
+        None => ""
+    if condition.len != 0
+        return Ok(None)
+    let cp: u32 = hex_field(line, 0, name, line_no)?
+    let lower_text: StrView = field_or(line, 1, name, line_no)?
+    let title_text: StrView = field_or(line, 2, name, line_no)?
+    let upper_text: StrView = field_or(line, 3, name, line_no)?
+    let lower_map: FullMap = mapping_list(cp, lower_text, name, line_no)?
+    let title_map: FullMap = mapping_list(cp, title_text, name, line_no)?
+    let upper_map: FullMap = mapping_list(cp, upper_text, name, line_no)?
+    Ok(Some(CasingLine { lower: lower_map, title: title_map, upper: upper_map }))
+
+impl Source
+    # Parse UnicodeData.txt. First/Last pairs become one UcdEntry spanning the
+    # run; the rest are single code points. Fields not needed here are ignored.
+    pub fn unicode_data(self: @Source) -> Result<Vec<UcdEntry>, GenError>
+        var data: UnicodeData = UnicodeData.new()
+        var lines: Lines = Lines.new(self.text)
+        loop
+            match lines.next_content()
+                Some(line) =>
+                    data.line(self.name, line, lines.line_no)?
+                None => break
+        if data.have_pending
+            return Err(GenError.Malformed(self.name, lines.line_no))
+        Ok(data.out)
+
+    # Every run of code points carrying `property`, in file order (ascending).
+    pub fn property(self: @Source, property: StrView) -> Result<Vec<Range>, GenError>
+        var out: Vec<Range> = vec_new<Range>()
+        var lines: Lines = Lines.new(self.text)
+        loop
+            match lines.next_content()
+                Some(line) =>
+                    match property_range(self.name, line, lines.line_no, property)?
+                        Some(range) => push_or_oom(@&out, range)?
+                        None => pass
+                None => break
+        Ok(out)
+
+    # CaseFolding.txt's C and F entries: the full default case folding.
+    pub fn case_folding(self: @Source) -> Result<Vec<FullMap>, GenError>
+        var out: Vec<FullMap> = vec_new<FullMap>()
+        var lines: Lines = Lines.new(self.text)
+        loop
+            match lines.next_content()
+                Some(line) =>
+                    match folding_map(self.name, line, lines.line_no)?
+                        Some(mapping) => push_or_oom(@&out, mapping)?
+                        None => pass
+                None => break
+        Ok(out)
+
+    # SpecialCasing.txt's unconditional entries, split by direction.
+    pub fn special_casing(self: @Source) -> Result<SpecialCasing, GenError>
+        var special: SpecialCasing = SpecialCasing.new()
+        var lines: Lines = Lines.new(self.text)
+        loop
+            match lines.next_content()
+                Some(line) =>
+                    match casing_line(self.name, line, lines.line_no)?
+                        Some(casing) => special.add(casing)?
+                        None => pass
+                None => break
+        Ok(special)
+
+[[test]]
+fn test_parse_unicode_data_reads_single_and_run() -> i32
+    var text: String = string_new()
+    text.push_str("0041;A;Lu;0;L;;;;;N;;;;0061;\n")
+    text.push_str("3400;<X, First>;Lo;0;L;;;;;N;;;;;\n")
+    text.push_str("4DBF;<X, Last>;Lo;0;L;;;;;N;;;;;\n")
+    let src: Source = Source { name: "fixture", text: text.as_view() }
+    let entries: Vec<UcdEntry> = match src.unicode_data()
+        Ok(entries) => entries
+        Err(_) => return 1
+    assert entries.len == 2, "one single code point and one First/Last run"
+    assert entries[0].start == 0x41 and entries[0].lower == 0x61, "A maps to a"
+    assert entries[1].start == 0x3400 and entries[1].end == 0x4DBF, "the run spans"
+    assert CATEGORY_NAMES[entries[1].category as i64].eq("Lo"), "the run is Lo"
+    0
+
+[[test]]
+fn test_parse_property_selects_one_property() -> i32
+    let text: StrView = "0041..005A ; ID_Start\n0030..0039 ; ID_Continue\n0061..007A ; ID_Start\n"
+    let src: Source = Source { name: "fixture", text: text }
+    let starts: Vec<Range> = match src.property("ID_Start")
+        Ok(ranges) => ranges
+        Err(_) => return 1
+    assert starts.len == 2, "two ID_Start runs, the digits skipped"
+    assert starts[0].start == 0x41 and starts[0].end == 0x5A, "the first run"
+    assert starts[1].start == 0x61 and starts[1].end == 0x7A, "the second run"
+    0
+
+[[test]]
+fn test_parse_case_folding_takes_c_and_f() -> i32
+    let text: StrView = "00DF; F; 0073 0073\n00DF; S; 00DF\n0041; C; 0061\n"
+    let src: Source = Source { name: "fixture", text: text }
+    let folds: Vec<FullMap> = match src.case_folding()
+        Ok(folds) => folds
+        Err(_) => return 1
+    assert folds.len == 2, "F and C entries; S is skipped"
+    assert folds[0].cp == 0xDF and folds[0].len == 2, "sharp s folds to two"
+    assert folds[0].c0 == 0x73 and folds[0].c1 == 0x73, "ss"
+    assert folds[1].cp == 0x41 and folds[1].c0 == 0x61, "A folds to a"
+    0
+
+[[test]]
+fn test_parse_special_casing_skips_conditional_lines() -> i32
+    var text: String = string_new()
+    text.push_str("00DF; 00DF; 0053 0073; 0053 0053; # unconditional\n")
+    text.push_str("0130; 0069; 0130; 0130; tr; # conditional\n")
+    let src: Source = Source { name: "fixture", text: text.as_view() }
+    let casing: SpecialCasing = match src.special_casing()
+        Ok(casing) => casing
+        Err(_) => return 1
+    assert casing.lower.len == 1, "only the unconditional line"
+    assert casing.upper[0].len == 2, "sharp s uppercases to two"
+    assert casing.upper[0].c0 == 0x53 and casing.upper[0].c1 == 0x53, "SS"
+    assert casing.title[0].c0 == 0x53 and casing.title[0].c1 == 0x73, "Ss"
+    0

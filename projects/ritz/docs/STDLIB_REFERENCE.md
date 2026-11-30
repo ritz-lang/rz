@@ -126,6 +126,7 @@ modules links without sys. A freestanding program defines all three itself.
     - [regex](#regex) - Regular expressions, linear time
     - [glob](#glob) - Shell-style path patterns (`**/*.ritz`)
     - [utf8](#utf8) - Decoding UTF-8 one code point at a time
+    - [unicode](#unicode) - Character properties: category, identifiers, case, digits
     - [elf](#elf) - ELF binary parsing
     - [endian](#endian) - Big- and little-endian integers in a byte buffer
     - [testing](#testing) - Removed; use `assert`
@@ -4029,6 +4030,52 @@ fn test_utf8_example() -> i32
     let text = span_from_strview("aé")
     let u = utf8_unit_at(text, 1)
     assert u.cp == 0xE9 and u.len == 2
+    0
+```
+
+### unicode
+
+**Module**: `ritzlib.unicode`
+
+Unicode 16.0.0 character properties, generated from the UCD files vendored
+in `ucd/16.0.0`. Code points are `u32`, as in `ritzlib.utf8`. Failures are
+`Option`, never a sentinel.
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `general_category` | `fn(cp: u32) -> GeneralCategory` | The general category; `Cn` when unassigned |
+| `is_id_start` | `fn(cp: u32) -> bool` | Unicode `ID_Start` (identifiers) |
+| `is_id_continue` | `fn(cp: u32) -> bool` | Unicode `ID_Continue` |
+| `is_xid_start` | `fn(cp: u32) -> bool` | Unicode `XID_Start` |
+| `is_xid_continue` | `fn(cp: u32) -> bool` | Unicode `XID_Continue` |
+| `is_white_space` | `fn(cp: u32) -> bool` | Unicode `White_Space` |
+| `to_upper` / `to_lower` / `to_title` | `fn(cp: u32) -> u32` | Simple case mappings |
+| `full_upper` / `full_lower` / `full_title` | `fn(cp: u32) -> Mapping` | Full mappings (one to three code points) |
+| `case_fold` | `fn(cp: u32) -> Mapping` | Default full case folding (C + F) |
+| `decimal_digit` | `fn(cp: u32) -> Option<u8>` | The `Nd` decimal value, or `None` |
+
+`GeneralCategory` and its `abbreviation()` are in `ritzlib.unicode_categories`
+and re-exported here. A `Mapping` has `len()` and `get(i)`; a simple mapping
+is a `Mapping` of length one. Locale- and context-sensitive mappings (Turkish
+`i`, Lithuanian, final sigma) are not applied.
+
+```ritz
+import ritzlib.unicode
+import ritzlib.unicode_categories
+import ritzlib.strview
+
+[[test]]
+fn test_unicode_example() -> i32
+    assert general_category(0x41) == GeneralCategory.Lu, "A is Lu"
+    assert general_category(0x41).abbreviation().eq("Lu"), "and its abbreviation"
+    assert to_upper(0x61) == 0x41, "simple mapping"
+    assert is_id_start(0xE9), "e acute starts an identifier"
+    assert not is_id_start(0x30), "a digit does not"
+    let sharp = full_upper(0xDF)
+    assert sharp.len() == 2, "sharp s expands"
+    assert sharp.get(0) == 0x53 and sharp.get(1) == 0x53, "to SS"
+    assert case_fold(0x41).get(0) == 0x61, "A folds to a"
+    assert decimal_digit(0x660).unwrap_or(255) == 0, "Arabic-Indic zero"
     0
 ```
 

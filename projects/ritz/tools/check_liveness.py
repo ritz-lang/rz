@@ -89,6 +89,8 @@ RITZLIB_ALLOWLIST = {
     "arena.ritz": "the typed generational arena for z8's and Rythoz's syntax "
                   "trees and Deckard's commit graph (#5183); its first "
                   "production importer lands with them",
+    "unicode.ritz": "Unicode character properties for z8 and Rythoz (AGAST #5200); "
+                    "its first production importer lands with them",
 }
 
 # A `.ritz` file with one of these as a directory component, or named test_*,

@@ -1,0 +1,334 @@
+# tables - turn parsed UCD records into the arrays in unicode_tables.ritz.
+#
+# Ranges are sorted by start and merged where they touch, so the runtime does
+# one binary search per lookup. Nothing here is hand-maintained: the emitted
+# module is the source of truth for ritzlib.unicode, and the regen check fails
+# when the committed copy drifts from a fresh run.
+
+import ucd { CATEGORY_NAMES, FullMap, GenError, NO_DECIMAL, Range, UcdEntry }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.string { String, string_from_hex, string_new }
+import ritzlib.strview { StrView }
+
+# A General_Category run; `cat` indexes CATEGORY_NAMES.
+pub struct GcRange
+    start: u32
+    end: u32
+    cat: u8
+
+# A code point with at least one simple case mapping; 0 means none.
+pub struct CaseEntry
+    cp: u32
+    upper: u32
+    lower: u32
+    title: u32
+
+# A run of decimal digits: `value` at `start`, rising by one per code point.
+pub struct DigitRun
+    start: u32
+    end: u32
+    value: u8
+
+# Everything the exporter writes, gathered after parsing.
+pub struct Tables
+    version: StrView
+    gc: Vec<GcRange>
+    cases: Vec<CaseEntry>
+    id_start: Vec<Range>
+    id_continue: Vec<Range>
+    xid_start: Vec<Range>
+    xid_continue: Vec<Range>
+    white_space: Vec<Range>
+    full_lower: Vec<FullMap>
+    full_title: Vec<FullMap>
+    full_upper: Vec<FullMap>
+    case_fold: Vec<FullMap>
+    decimals: Vec<DigitRun>
+
+# General_Category runs, merging adjacent records of the same category.
+pub fn build_gc(entries: [UcdEntry]) -> Vec<GcRange>
+    var out: Vec<GcRange> = vec_new<GcRange>()
+    for e in entries
+        var merged: bool = false
+        if out.len > 0
+            if out[out.len - 1].end + 1 == e.start and out[out.len - 1].cat == e.category
+                out[out.len - 1].end = e.end
+                merged = true
+        if not merged
+            out.push(GcRange { start: e.start, end: e.end, cat: e.category })
+    out
+
+# The code points with an explicit simple upper, lower or title mapping.
+pub fn build_cases(entries: [UcdEntry]) -> Vec<CaseEntry>
+    var out: Vec<CaseEntry> = vec_new<CaseEntry>()
+    for e in entries
+        if e.upper != 0 or e.lower != 0 or e.title != 0
+            out.push(CaseEntry { cp: e.start, upper: e.upper, lower: e.lower, title: e.title })
+    out
+
+# Decimal digit runs, when consecutive code points carry consecutive values.
+pub fn build_decimals(entries: [UcdEntry]) -> Vec<DigitRun>
+    var out: Vec<DigitRun> = vec_new<DigitRun>()
+    for e in entries
+        if e.decimal != NO_DECIMAL
+            var merged: bool = false
+            if out.len > 0
+                let last: DigitRun = out[out.len - 1]
+                let expected: u32 = (last.value as u32) + (e.start - last.start)
+                if e.start == last.end + 1 and (e.decimal as u32) == expected
+                    out[out.len - 1].end = e.start
+                    merged = true
+            if not merged
+                out.push(DigitRun { start: e.start, end: e.start, value: e.decimal })
+    out
+
+# Sort full mappings by code point. SpecialCasing.txt is not in code point
+# order (its ligature entries come before the low ones it also maps), and the
+# runtime binary-searches these arrays.
+pub fn sort_mappings(maps: @&Vec<FullMap>)
+    var i: i64 = 1
+    while i < maps.len
+        let item: FullMap = maps[i]
+        var j: i64 = i
+        while j > 0 and maps[j - 1].cp > item.cp
+            maps[j] = maps[j - 1]
+            j -= 1
+        maps[j] = item
+        i += 1
+
+# Merge touching runs. The caller passes them in ascending start order, as
+# every UCD property file lists them.
+pub fn merge_props(ranges: [Range]) -> Vec<Range>
+    var out: Vec<Range> = vec_new<Range>()
+    for r in ranges
+        var merged: bool = false
+        if out.len > 0
+            if out[out.len - 1].end + 1 == r.start
+                out[out.len - 1].end = r.end
+                merged = true
+        if not merged
+            out.push(Range { start: r.start, end: r.end })
+    out
+
+fn push_hex(out: @&String, value: u32)
+    out.push_str(string_from_hex(value as u64).as_view())
+
+fn emit_begin(out: @&String, name: StrView, count: i64, ty: StrView)
+    out.push_str("pub const ")
+    out.push_str(name)
+    out.push_str(": [")
+    out.push_i64(count)
+    out.push_str("]")
+    out.push_str(ty)
+    out.push_str(" = [\n")
+
+fn emit_gc(out: @&String, ranges: [GcRange])
+    emit_begin(out, "GC_RANGES", ranges.len, "GcRange")
+    for r in ranges
+        out.push_str("    GcRange { start: ")
+        push_hex(out, r.start)
+        out.push_str(", end: ")
+        push_hex(out, r.end)
+        out.push_str(", cat: ")
+        out.push_str(CATEGORY_NAMES[r.cat as i64])
+        out.push_str(" },\n")
+    out.push_str("]\n\n")
+
+fn emit_cases(out: @&String, entries: [CaseEntry])
+    emit_begin(out, "CASE_ENTRIES", entries.len, "CaseEntry")
+    for e in entries
+        out.push_str("    CaseEntry { cp: ")
+        push_hex(out, e.cp)
+        out.push_str(", upper: ")
+        push_hex(out, e.upper)
+        out.push_str(", lower: ")
+        push_hex(out, e.lower)
+        out.push_str(", title: ")
+        push_hex(out, e.title)
+        out.push_str(" },\n")
+    out.push_str("]\n\n")
+
+fn emit_ranges(out: @&String, name: StrView, ranges: [Range])
+    emit_begin(out, name, ranges.len, "Range")
+    for r in ranges
+        out.push_str("    Range { start: ")
+        push_hex(out, r.start)
+        out.push_str(", end: ")
+        push_hex(out, r.end)
+        out.push_str(" },\n")
+    out.push_str("]\n\n")
+
+fn emit_mappings(out: @&String, name: StrView, entries: [FullMap])
+    emit_begin(out, name, entries.len, "MappingEntry")
+    for e in entries
+        out.push_str("    MappingEntry { cp: ")
+        push_hex(out, e.cp)
+        out.push_str(", len: ")
+        out.push_i64(e.len as i64)
+        out.push_str(", c0: ")
+        push_hex(out, e.c0)
+        out.push_str(", c1: ")
+        push_hex(out, e.c1)
+        out.push_str(", c2: ")
+        push_hex(out, e.c2)
+        out.push_str(" },\n")
+    out.push_str("]\n\n")
+
+fn emit_digits(out: @&String, runs: [DigitRun])
+    emit_begin(out, "DECIMAL_RUNS", runs.len, "DigitRun")
+    for r in runs
+        out.push_str("    DigitRun { start: ")
+        push_hex(out, r.start)
+        out.push_str(", end: ")
+        push_hex(out, r.end)
+        out.push_str(", value: ")
+        out.push_i64(r.value as i64)
+        out.push_str(" },\n")
+    out.push_str("]\n\n")
+
+impl Tables
+    # The whole of unicode_tables.ritz. The header names the pinned version
+    # and the licence, and says the file is generated: the U2 normalization
+    # tables will be emitted here too, from the same UCD files.
+    pub fn emit(self: @Tables) -> String
+        var out: String = string_new()
+        out.push_str("# ritzlib/unicode_tables.ritz - generated Unicode properties from UCD ")
+        out.push_str(self.version)
+        out.push_str(".\n")
+        out.push_str("# Generated by tools/unicode-gen from the Unicode Character Database.\n")
+        out.push_str("#\n")
+        out.push_str("# Files: ucd/")
+        out.push_str(self.version)
+        out.push_str("/UnicodeData.txt, DerivedCoreProperties.txt, PropList.txt,\n")
+        out.push_str("#        SpecialCasing.txt and CaseFolding.txt, under the\n")
+        out.push_str("#        Unicode License v3 (ucd/")
+        out.push_str(self.version)
+        out.push_str("/LICENSE.txt).\n")
+        out.push_str("#\n")
+        out.push_str("# Do not edit. Regenerate with:\n")
+        out.push_str("#   ./rz run projects/ritz/tools/unicode-gen -- \\\n")
+        out.push_str("#     projects/ritz/ucd/")
+        out.push_str(self.version)
+        out.push_str(" projects/ritz/ritzlib/unicode_tables.ritz\n")
+        out.push_str("\n")
+        out.push_str("import ritzlib.unicode_categories { GeneralCategory }\n\n")
+        out.push_str("pub struct GcRange\n")
+        out.push_str("    start: u32\n")
+        out.push_str("    end: u32\n")
+        out.push_str("    cat: GeneralCategory\n\n")
+        out.push_str("pub struct CaseEntry\n")
+        out.push_str("    cp: u32\n")
+        out.push_str("    upper: u32\n")
+        out.push_str("    lower: u32\n")
+        out.push_str("    title: u32\n\n")
+        out.push_str("pub struct Range\n")
+        out.push_str("    start: u32\n")
+        out.push_str("    end: u32\n\n")
+        out.push_str("pub struct MappingEntry\n")
+        out.push_str("    cp: u32\n")
+        out.push_str("    len: u8\n")
+        out.push_str("    c0: u32\n")
+        out.push_str("    c1: u32\n")
+        out.push_str("    c2: u32\n\n")
+        out.push_str("pub struct DigitRun\n")
+        out.push_str("    start: u32\n")
+        out.push_str("    end: u32\n")
+        out.push_str("    value: u8\n\n")
+
+        emit_gc(@&out, @self.gc)
+        emit_cases(@&out, @self.cases)
+        emit_ranges(@&out, "ID_START", @self.id_start)
+        emit_ranges(@&out, "ID_CONTINUE", @self.id_continue)
+        emit_ranges(@&out, "XID_START", @self.xid_start)
+        emit_ranges(@&out, "XID_CONTINUE", @self.xid_continue)
+        emit_ranges(@&out, "WHITE_SPACE", @self.white_space)
+        emit_mappings(@&out, "FULL_LOWER", @self.full_lower)
+        emit_mappings(@&out, "FULL_TITLE", @self.full_title)
+        emit_mappings(@&out, "FULL_UPPER", @self.full_upper)
+        emit_mappings(@&out, "CASE_FOLD", @self.case_fold)
+        emit_digits(@&out, @self.decimals)
+        out
+
+fn test_entry(start: u32, end: u32, category: u8, upper: u32, lower: u32) -> UcdEntry
+    UcdEntry {
+        start: start, end: end, category: category,
+        upper: upper, lower: lower, title: 0, decimal: NO_DECIMAL
+    }
+
+[[test]]
+fn test_build_gc_merges_touching_runs() -> i32
+    var entries: Vec<UcdEntry> = vec_new<UcdEntry>()
+    entries.push(test_entry(0x41, 0x41, 0, 0x41, 0x61))
+    entries.push(test_entry(0x42, 0x42, 0, 0, 0))
+    entries.push(test_entry(0x43, 0x43, 1, 0, 0))
+    let runs: Vec<GcRange> = build_gc(@entries)
+    assert runs.len == 2, "A and B are one Lu run"
+    assert runs[0].start == 0x41 and runs[0].end == 0x42, "first run spans A..B"
+    assert runs[1].cat == 1, "C is the second category"
+    0
+
+[[test]]
+fn test_build_cases_keeps_only_mapped_code_points() -> i32
+    var entries: Vec<UcdEntry> = vec_new<UcdEntry>()
+    entries.push(test_entry(0x41, 0x41, 0, 0, 0x61))
+    entries.push(test_entry(0x42, 0x42, 0, 0, 0))
+    let cases: Vec<CaseEntry> = build_cases(@entries)
+    assert cases.len == 1, "only A has a mapping"
+    assert cases[0].cp == 0x41 and cases[0].lower == 0x61, "A lowercases to a"
+    0
+
+[[test]]
+fn test_build_decimals_groups_consecutive_values() -> i32
+    var entries: Vec<UcdEntry> = vec_new<UcdEntry>()
+    var a: UcdEntry = test_entry(0x30, 0x30, 8, 0, 0)
+    a.decimal = 0
+    var b: UcdEntry = test_entry(0x31, 0x31, 8, 0, 0)
+    b.decimal = 1
+    var c: UcdEntry = test_entry(0x41, 0x41, 0, 0, 0)
+    c.decimal = NO_DECIMAL
+    entries.push(a)
+    entries.push(b)
+    entries.push(c)
+    let runs: Vec<DigitRun> = build_decimals(@entries)
+    assert runs.len == 1, "0 and 1 are one run; A has no digit"
+    assert runs[0].start == 0x30 and runs[0].end == 0x31 and runs[0].value == 0, "run starts at '0'"
+    0
+
+[[test]]
+fn test_sort_mappings_orders_by_code_point() -> i32
+    var maps: Vec<FullMap> = vec_new<FullMap>()
+    maps.push(FullMap { cp: 0xFB03, len: 3, c0: 0x46, c1: 0x46, c2: 0x49 })
+    maps.push(FullMap { cp: 0xDF, len: 2, c0: 0x53, c1: 0x53, c2: 0 })
+    maps.push(FullMap { cp: 0x130, len: 2, c0: 0x69, c1: 0x307, c2: 0 })
+    sort_mappings(@&maps)
+    assert maps[0].cp == 0xDF and maps[1].cp == 0x130 and maps[2].cp == 0xFB03, "ascending"
+    0
+
+[[test]]
+fn test_merge_props_joins_adjacent_ranges() -> i32
+    var ranges: Vec<Range> = vec_new<Range>()
+    ranges.push(Range { start: 1, end: 3 })
+    ranges.push(Range { start: 4, end: 6 })
+    ranges.push(Range { start: 9, end: 9 })
+    let out: Vec<Range> = merge_props(@ranges)
+    assert out.len == 2, "1..3 and 4..6 touch"
+    assert out[0].end == 6 and out[1].start == 9, "second run stands alone"
+    0
+
+[[test]]
+fn test_emit_writes_a_counted_array() -> i32
+    var t: Tables = Tables {
+        version: "16.0.0",
+        gc: vec_new<GcRange>(), cases: vec_new<CaseEntry>(),
+        id_start: vec_new<Range>(), id_continue: vec_new<Range>(),
+        xid_start: vec_new<Range>(), xid_continue: vec_new<Range>(),
+        white_space: vec_new<Range>(),
+        full_lower: vec_new<FullMap>(), full_title: vec_new<FullMap>(),
+        full_upper: vec_new<FullMap>(), case_fold: vec_new<FullMap>(),
+        decimals: vec_new<DigitRun>()
+    }
+    t.gc.push(GcRange { start: 0x41, end: 0x5A, cat: 0 })
+    let text: String = t.emit()
+    assert text.contains("GC_RANGES: [1]GcRange"), "the count is in the type"
+    assert text.contains("cat: Lu"), "the category is its variant name"
+    0

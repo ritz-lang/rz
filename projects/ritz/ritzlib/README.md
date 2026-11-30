@@ -128,6 +128,9 @@ pub fn main() -> i32
 | `timedread.ritz` | `ritzlib.timedread` | a read that gives up after a timeout, on Linux and Harland |
 | `timer.ritz` | `ritzlib.timer` | High-performance timing utilities |
 | `toml.ritz` | `ritzlib.toml` | TOML 1.0 core parser: toml_parse(StrView) -> Result<TomlDocument, TomlError> |
+| `unicode.ritz` | `ritzlib.unicode` | Unicode character properties. |
+| `unicode_categories.ritz` | `ritzlib.unicode_categories` | Unicode General_Category values. |
+| `unicode_tables.ritz` | `ritzlib.unicode_tables` | generated Unicode properties from UCD 16.0.0. |
 | `uring.ritz` | `ritzlib.uring` | io_uring bindings for Linux |
 | `url.ritz` | `ritzlib.url` | RFC 3986 URI references: parse, resolve, normalise, encode |
 | `utf8.ritz` | `ritzlib.utf8` | decoding UTF-8 text one code point at a time. |
