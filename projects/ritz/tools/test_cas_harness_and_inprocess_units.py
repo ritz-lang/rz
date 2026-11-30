@@ -329,7 +329,7 @@ def test_in_process_unit_runs_in_the_package_with_the_test_env(tmp_path, monkeyp
     pkg, t = _pkg(tmp_path)
     seen = {}
 
-    def fake(path, verbose=False, compiler="ritz0"):
+    def fake(path, verbose=False, compiler="ritz0", update_snapshots=False):
         seen.update(cwd=os.getcwd(), ritz_path=os.environ.get("RITZ_PATH"),
                     marker=os.environ.get("RITZ_1915_MARKER"), path=path, compiler=compiler)
         return 1, 0, []

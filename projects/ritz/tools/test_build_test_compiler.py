@@ -60,7 +60,7 @@ def stub_ritz0(tmp_path, monkeypatch, buildpy):
     monkeypatch.setenv("RITZ0_STUB_LOG", str(log))
     monkeypatch.setattr(buildpy, "RITZ0", stub)
 
-    def run_files(files, verbose=False, compiler="ritz0"):
+    def run_files(files, verbose=False, compiler="ritz0", update_snapshots=False):
         with open(log, "a") as f:
             for path in files:
                 f.write(f"--test {path}"

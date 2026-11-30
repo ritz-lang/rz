@@ -1,0 +1,285 @@
+# ritzunit/src/snapshot.ritz - golden-file snapshot assertions
+#
+# A snapshot test compares a value the program under test produces (a parser
+# tree dump, a diagnostic, a rendered document) against a file checked in
+# beside the test, so a change shows up as a reviewable diff instead of a
+# hand-written expectation that drifts.
+#
+# The file is `test/snapshots/<test>/<name>.snap`, relative to the package
+# root (the cwd `./rz test` runs a test binary in). It holds a header naming
+# the test, then the expected text with LF line endings:
+#
+#     # ritzunit snapshot: test_dump_tree/tree
+#     (module
+#       (expr 1))
+#
+# A mismatch fails the calling test with a unified diff. A missing file is a
+# failure too, so CI cannot bless its own output; `./rz test <project>
+# --update-snapshots` writes the snapshots that changed (and the missing
+# ones) and lists them.
+#
+# The runner sets the current test's name before each test runs
+# (snapshot_set_context) and whether writes are allowed (snapshot_begin).
+# While it does that it also records, in a state file, every snapshot a test
+# used or wrote; the test driver reads it afterwards to report stale files.
+
+import ritzlib.diff { EditScript, DEFAULT_CONTEXT, diff_lines, split_lines }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, O_APPEND, O_CREAT, O_WRONLY, fd_open }
+import ritzlib.fmt
+import ritzlib.fs
+import ritzlib.gvec
+import ritzlib.option
+import ritzlib.result
+import ritzlib.span
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+# Where a package keeps its snapshots, under the package root.
+const SNAPSHOT_ROOT: StrView = "test/snapshots"
+
+# The first line of a snapshot file: the test (and snapshot name) it belongs
+# to. A hand-written file without it is read as body, not rejected.
+const SNAPSHOT_PREFIX: StrView = "# ritzunit snapshot: "
+
+# 0755: a directory the test driver can create and traverse.
+const SNAPSHOT_DIR_MODE: i32 = 493
+
+const TAB: u8 = 9
+const NEWLINE: u8 = 10
+const CARRIAGE_RETURN: u8 = 13
+const SLASH: u8 = 47
+
+# State-file record kinds, one tab-separated line each: `U\t<test>\t<name>`
+# for a snapshot a test compared against, `W\t...` for one it wrote.
+const RECORD_USED: u8 = 85
+const RECORD_WRITTEN: u8 = 87
+
+# ============================================================================
+# Run context, set by the runner
+# ============================================================================
+
+# The assertion takes only a name and the text, so the test it belongs to
+# and the run's mode are ambient. The runner sets them; nothing else writes
+# them.
+var g_snapshot_test: StrView = ""
+var g_snapshot_update: bool = false
+var g_snapshot_state: StrView = ""
+
+# What the run context holds: the test whose snapshots are compared, whether
+# writes are allowed, and where records go (empty: recording is off).
+pub struct SnapshotContext
+    test: StrView
+    update: bool
+    state: StrView
+
+# A copy of the run context, for tests and diagnostics.
+pub fn snapshot_context() -> SnapshotContext
+    SnapshotContext {
+        test: g_snapshot_test,
+        update: g_snapshot_update,
+        state: g_snapshot_state,
+    }
+
+# The snapshot directory is named after `test_name` until the next call.
+pub fn snapshot_set_context(test_name: StrView)
+    g_snapshot_test = test_name
+
+# Allow (update) or refuse writes, and record runs to `state_path` (empty to
+# record nothing). Called once, before the first test forks.
+pub fn snapshot_begin(update: bool, state_path: StrView)
+    g_snapshot_update = update
+    g_snapshot_state = state_path
+
+# ============================================================================
+# Paths and file format
+# ============================================================================
+
+# `test/snapshots/<test>/<name>.snap`.
+pub fn snapshot_path(test: StrView, name: StrView) -> String
+    var path: String = string_from(SNAPSHOT_ROOT)
+    path.push(SLASH)
+    path.push_str(test)
+    path.push(SLASH)
+    path.push_str(name)
+    path.push_str(".snap")
+    path
+
+# `test/snapshots/<test>`.
+fn snapshot_dir(test: StrView) -> String
+    var dir: String = string_from(SNAPSHOT_ROOT)
+    dir.push(SLASH)
+    dir.push_str(test)
+    dir
+
+# The header line, including its newline: `# ritzunit snapshot: <test>/<name>`.
+pub fn snapshot_header(test: StrView, name: StrView) -> String
+    var header: String = string_from(SNAPSHOT_PREFIX)
+    header.push_str(test)
+    header.push(SLASH)
+    header.push_str(name)
+    header.push(NEWLINE)
+    header
+
+# The expected text `content` holds, without the header line. A file that
+# does not start with the header is all body.
+pub fn snapshot_body(content: StrView) -> StrView
+    if not content.starts_with(SNAPSHOT_PREFIX)
+        return content
+    let end: i64 = content.find_byte(NEWLINE)
+    if end >= content.len
+        return ""
+    content.skip(end + 1)
+
+# `actual` with CRLF turned into LF, for a file that is the same on every
+# platform. A lone CR is kept: it is part of the output being pinned.
+pub fn snapshot_normalise(actual: StrView) -> String
+    var out: String = string_new()
+    var i: i64 = 0
+    while i < actual.len
+        let b: u8 = actual.get(i)
+        if b == CARRIAGE_RETURN and i + 1 < actual.len and actual.get(i + 1) == NEWLINE
+            i += 1
+        else
+            out.push(b)
+            i += 1
+    out
+
+# ============================================================================
+# State records (what the driver reports on)
+# ============================================================================
+
+# Append `<kind>\t<test>\t<name>\n` to the state file, if there is one. A
+# write failure loses a report, never a test.
+fn snapshot_record(kind: u8, test: StrView, name: StrView)
+    if g_snapshot_state.len == 0
+        return
+    var line: String = string_new()
+    line.push(kind)
+    line.push(TAB)
+    line.push_str(test)
+    line.push(TAB)
+    line.push_str(name)
+    line.push(NEWLINE)
+    match fd_open(g_snapshot_state, O_WRONLY | O_CREAT | O_APPEND, 420)
+        Ok(f) =>
+            var file: Fd = f
+            match file.write_str(line.as_view())
+                Ok(_) => pass
+                Err(_) => pass
+            file.close()
+        Err(_) => pass
+
+# ============================================================================
+# Writing
+# ============================================================================
+
+# Create `path` and every directory leading to it, ignoring one that exists.
+fn snapshot_mkdirs(path: StrView)
+    var i: i64 = 0
+    while i <= path.len
+        if i == path.len or path.get(i) == SLASH
+            if i > 0
+                match mkdir(path.take(i), SNAPSHOT_DIR_MODE)
+                    Ok(_) => pass
+                    Err(_) => pass
+        i += 1
+
+# Write header + `body` to `path`, creating the directory. True on success;
+# a failure is reported here and becomes the caller's failed assertion.
+fn snapshot_write(path: StrView, name: StrView, body: StrView) -> bool
+    snapshot_mkdirs(snapshot_dir(g_snapshot_test).as_view())
+    var content: String = snapshot_header(g_snapshot_test, name)
+    content.push_str(body)
+    match write_file(path, content.as_view())
+        Ok(_) =>
+            snapshot_record(RECORD_WRITTEN, g_snapshot_test, name)
+            true
+        Err(e) =>
+            eprints("snapshot: cannot write ")
+            eprints(path)
+            eprints(": ")
+            eprintln(e.message())
+            false
+
+# ============================================================================
+# Mismatch report
+# ============================================================================
+
+# `script` as a unified diff: the expected file against the text produced.
+fn snapshot_patch(script: @EditScript, old_header: StrView,
+                  old_lines: [StrView], new_lines: [StrView]) -> String
+    script.format_patch(old_header, "+++ actual", old_lines, new_lines, DEFAULT_CONTEXT)
+
+# `expected` against `actual` as a unified diff on stderr, under `path` so
+# the reader can open the file.
+fn snapshot_show_mismatch(path: StrView, expected: StrView, actual: StrView)
+    eprints("snapshot mismatch: ")
+    eprintln(path)
+    let old_lines: Vec<StrView> = split_lines(expected)
+    let new_lines: Vec<StrView> = split_lines(actual)
+    let old_span: Span<StrView> = span_from_vec<StrView>(@old_lines)
+    let new_span: Span<StrView> = span_from_vec<StrView>(@new_lines)
+    let script: EditScript = diff_lines(@old_lines, @new_lines)
+    var old_header: String = string_from("--- ")
+    old_header.push_str(path)
+    let patch: String = snapshot_patch(@script, old_header.as_view(), old_span, new_span)
+    eprints(patch.as_view())
+
+# ============================================================================
+# The comparison
+# ============================================================================
+
+# True when `actual` matches the snapshot, or when --update-snapshots wrote
+# it. False, after printing why, when it does not match and may not be
+# written.
+fn snapshot_check(name: StrView, actual: StrView) -> bool
+    let path: String = snapshot_path(g_snapshot_test, name)
+    let normalised: String = snapshot_normalise(actual)
+    match read_file(path.as_view())
+        Ok(content) =>
+            let expected: StrView = snapshot_body(content.as_view())
+            snapshot_compare(path.as_view(), name, expected, normalised.as_view())
+        Err(e) =>
+            snapshot_absent(path.as_view(), name, normalised.as_view(), e)
+
+# `expected` is what the file holds. A difference is written under
+# --update-snapshots, else it is a mismatch report.
+fn snapshot_compare(path: StrView, name: StrView, expected: StrView, actual: StrView) -> bool
+    if expected.eq(actual)
+        return true
+    if g_snapshot_update
+        return snapshot_write(path, name, actual)
+    snapshot_show_mismatch(path, expected, actual)
+    false
+
+# No file at `path`. Missing is a failure unless writes are allowed, then it
+# is created; another error is always a failure.
+fn snapshot_absent(path: StrView, name: StrView, actual: StrView, e: Errno) -> bool
+    match e
+        NoEnt =>
+            if g_snapshot_update
+                return snapshot_write(path, name, actual)
+            eprints("snapshot missing: ")
+            eprintln(path)
+            eprintln("  run `rz test <project> --update-snapshots` to create it")
+            false
+        _ =>
+            eprints("snapshot: cannot read ")
+            eprints(path)
+            eprints(": ")
+            eprintln(e.message())
+            false
+
+# Fail the calling test unless `actual` equals the snapshot `<name>` under
+# the current test's directory, comparing the LF-normalised text. On a
+# mismatch, print a unified diff. With --update-snapshots a missing or
+# different file is written instead of failing.
+[[test_helper]]
+pub fn assert_snapshot(name: StrView, actual: StrView)
+    if g_snapshot_test.len == 0
+        eprintln("snapshot: assert_snapshot called outside a test")
+        assert false, "assert_snapshot"
+    snapshot_record(RECORD_USED, g_snapshot_test, name)
+    if not snapshot_check(name, actual)
+        assert false, "assert_snapshot"

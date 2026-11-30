@@ -716,6 +716,8 @@ def main():
     parser.add_argument('source', nargs='*', help='Source file(s) to compile')
     parser.add_argument('-o', '--output', help='Output file (.ll) - required for compile mode')
     parser.add_argument('--test', action='store_true', help='Run tests for specified file')
+    parser.add_argument('--update-snapshots', action='store_true',
+                        help='With --test: rewrite changed snapshot files instead of failing')
     parser.add_argument('--test-all', action='store_true', help='Discover and run all tests in test/ directory')
     parser.add_argument('--compiler', default='ritz0',
                         choices=('ritz0', 'ritz1_bootstrap', 'ritz1_selfhosted'),
@@ -791,7 +793,8 @@ def main():
             sys.exit(1)
 
         # Shared with build.py's in-process test unit (AGAST #1915).
-        sys.exit(run_files(test_files, args.verbose, args.compiler))
+        sys.exit(run_files(test_files, args.verbose, args.compiler,
+                           update_snapshots=args.update_snapshots))
 
     # Compile mode
     else:
