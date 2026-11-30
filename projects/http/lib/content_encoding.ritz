@@ -1,0 +1,99 @@
+# lib/content_encoding.ritz - HTTP Content-Encoding header to a body decoder
+#
+# Maps a `Content-Encoding` header value to the decoder that undoes it
+# (`identity`, `gzip`, `deflate`) and decodes a body with the HTTP library's
+# decompressed-size limit. Any other coding is a typed error rather than a
+# guess.
+#
+# RFC 9110 spells `deflate` as zlib-wrapped DEFLATE (RFC 1950), so that is
+# what it decodes; a raw DEFLATE stream is not a valid `deflate` body. Only a
+# single coding is handled: a comma-separated stack is `Unsupported` until a
+# caller needs it.
+
+import ritzlib.gvec
+import ritzlib.result
+import ritzlib.span
+import ritzlib.str
+import ritzlib.strview
+
+import squeeze.decompress
+
+import lib.limits
+
+
+# The codings this library decodes.
+pub enum ContentEncoding
+    Identity                    # no transformation
+    Gzip                        # RFC 1952
+    Deflate                     # zlib-wrapped DEFLATE, RFC 1950
+
+# Why a Content-Encoding header or its body was not decoded.
+pub enum ContentEncodingError
+    Unsupported(StrView)        # views the caller's header text
+    Decode(SqueezeError)        # the bytes did not decode
+
+
+# Decode a body according to its coding. `self` is the coding the
+# Content-Encoding header named.
+impl ContentEncoding
+    # Decode `body`, refusing output larger than `H1_MAX_DECOMPRESSED_BODY`.
+    # The returned Vec is owned by the caller.
+    pub fn decode(self: ContentEncoding, body: [u8]) -> Result<Vec<u8>, ContentEncodingError>
+        self.decode_with_limit(body, H1_MAX_DECOMPRESSED_BODY)
+
+    # `decode` with an explicit output cap; a negative `limit` means zero.
+    # `identity` bodies are copied, and are held to the same cap.
+    pub fn decode_with_limit(
+        self: ContentEncoding,
+        body: [u8],
+        limit: i64
+    ) -> Result<Vec<u8>, ContentEncodingError>
+        var max_out: i64 = limit
+        if max_out < 0
+            max_out = 0
+        match self
+            ContentEncoding.Identity =>
+                if body.len > max_out
+                    return Err(ContentEncodingError.Decode(SqueezeError.OutputLimitExceeded))
+                Ok(copy_bytes(body))
+            ContentEncoding.Gzip =>
+                match gzip_decode(body, max_out)
+                    Ok(decoded) => Ok(decoded)
+                    Err(e) => Err(ContentEncodingError.Decode(e))
+            ContentEncoding.Deflate =>
+                match zlib_decode(body, max_out)
+                    Ok(decoded) => Ok(decoded)
+                    Err(e) => Err(ContentEncodingError.Decode(e))
+
+
+# The coding a `Content-Encoding` header value names. An empty value is
+# `Identity`; the comparison is ASCII case-insensitive. `Err(Unsupported)`
+# views the caller's `value`, so it must outlive the error.
+pub fn parse_content_encoding(value: StrView) -> Result<ContentEncoding, ContentEncodingError>
+    let token: StrView = value.trim()
+    if token.is_empty()
+        return Ok(ContentEncoding.Identity)
+    if eq_ascii_case(token, "identity")
+        return Ok(ContentEncoding.Identity)
+    if eq_ascii_case(token, "gzip")
+        return Ok(ContentEncoding.Gzip)
+    if eq_ascii_case(token, "deflate")
+        return Ok(ContentEncoding.Deflate)
+    Err(ContentEncodingError.Unsupported(token))
+
+
+# `text` equals `lower`, which is all lowercase, ignoring ASCII case.
+fn eq_ascii_case(text: StrView, lower: StrView) -> bool
+    if text.len != lower.len
+        return false
+    for i in 0..text.len
+        if tolower(text.get(i)) != lower.get(i)
+            return false
+    true
+
+
+# A copy of `body` as a Vec the caller owns.
+fn copy_bytes(body: [u8]) -> Vec<u8>
+    var out: Vec<u8> = vec_with_cap<u8>(body.len)
+    out.push_span(body)
+    out

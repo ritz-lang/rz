@@ -1,0 +1,368 @@
+# lib/decompress.ritz - Idiomatic decompression: borrowed bytes in, `Result<Vec<u8>, _>` out.
+#
+# The container and raw-deflate decoders. Each takes the compressed bytes as a
+# borrowed slice and a caller-set output limit, and returns the uncompressed
+# bytes in a `Vec` it owns. The limit bounds the output, so a decompression
+# bomb (a small stream that expands to gigabytes) fails with
+# `SqueezeError.OutputLimitExceeded` instead of exhausting memory.
+#
+# `gzip_decode`, `zlib_decode` and `deflate_decode` decode a whole buffer.
+# `GzipDecoder`, `ZlibDecoder` and `DeflateDecoder` take the stream in chunks
+# and decode when `finish` is called; inflate has no resumable form, so output
+# is produced at the end.
+#
+# The older pointer-and-capacity API (`gzip_decompress`, `zlib_decompress`,
+# `deflate`/`inflate`) stays in gzip.ritz, zlib.ritz and inflate.ritz while its
+# remaining callers move to this one.
+
+import ritzlib.gvec
+import ritzlib.result
+import ritzlib.span
+import ritzlib.strview
+
+import crc32
+import adler32
+import inflate
+
+
+# Why compressed bytes did not decode.
+pub enum SqueezeError
+    BadHeader                   # the container header is not gzip/zlib
+    BadChecksum                 # the trailer's checksum or size did not match
+    Truncated                   # the input ended before the stream did
+    OutputLimitExceeded         # the output would pass the caller's limit
+    InvalidBlock                # a deflate block or Huffman code is invalid
+    InvalidDistance             # a back-reference points before the output
+    OutOfMemory                 # a buffer could not be allocated
+
+
+# ============================================================================
+# Constants
+# ============================================================================
+
+# First output buffer an uncertain stream gets. It doubles up to the limit, so
+# the total inflate work stays O(limit) and a small stream never allocates the
+# whole limit.
+const INITIAL_OUTPUT_CAP: i64 = 256
+
+# The smallest gzip stream: 10-byte header, a 2-byte empty deflate block and
+# the 8-byte trailer.
+const GZIP_MIN_LEN: i64 = 20
+const GZIP_HEADER_SIZE: i64 = 10
+const GZIP_TRAILER_SIZE: i64 = 8
+
+const GZIP_MAGIC_1: u8 = 0x1f
+const GZIP_MAGIC_2: u8 = 0x8b
+const GZIP_CM_DEFLATE: u8 = 8
+const GZIP_FHCRC: u8 = 0x02
+const GZIP_FEXTRA: u8 = 0x04
+const GZIP_FNAME: u8 = 0x08
+const GZIP_FCOMMENT: u8 = 0x10
+const GZIP_RESERVED_FLAGS: u8 = 0xe0
+
+# The smallest zlib stream: 2-byte header, a 2-byte empty deflate block and
+# the 4-byte Adler-32 trailer.
+const ZLIB_MIN_LEN: i64 = 8
+const ZLIB_HEADER_SIZE: i64 = 2
+const ZLIB_TRAILER_SIZE: i64 = 4
+
+const ZLIB_CM_DEFLATE: u8 = 8
+const ZLIB_MAX_CINFO: u8 = 7
+const ZLIB_FDICT: u8 = 0x20
+const ZLIB_HEADER_CHECK_MOD: u32 = 31
+
+# The low 32 bits of a size, for the trailers' modulo-2^32 ISIZE.
+const SIZE_MOD_32: i64 = 0xFFFFFFFF
+
+
+impl SqueezeError
+    # A short description of the failure, for a caller that prints one.
+    pub fn describe(self: SqueezeError) -> StrView
+        match self
+            SqueezeError.BadHeader => "not a gzip or zlib stream"
+            SqueezeError.BadChecksum => "the trailer checksum or size is wrong"
+            SqueezeError.Truncated => "the stream ended early"
+            SqueezeError.OutputLimitExceeded => "the output is past the limit"
+            SqueezeError.InvalidBlock => "an invalid deflate block or code"
+            SqueezeError.InvalidDistance => "a back-reference before the output"
+            SqueezeError.OutOfMemory => "not enough memory"
+
+
+# ============================================================================
+# One-shot decoders
+# ============================================================================
+
+# Decode a gzip stream (RFC 1952). `output_limit` caps the uncompressed size.
+# The returned Vec is owned by the caller; `input` is only borrowed.
+pub fn gzip_decode(input: [u8], output_limit: i64) -> Result<Vec<u8>, SqueezeError>
+    let parts: GzipParts = gzip_parts(input)?
+    let payload: [u8] = input.slice(parts.data_start, parts.data_end)
+    let out: Vec<u8> = inflate_limited(payload, output_limit)?
+
+    if crc32(out.as_ptr(), out.len()) != parts.expected_crc
+        return Err(SqueezeError.BadChecksum)
+    let actual_isize: u32 = (out.len() & SIZE_MOD_32) as u32
+    if actual_isize != parts.expected_isize
+        return Err(SqueezeError.BadChecksum)
+    Ok(out)
+
+
+# Decode a zlib stream (RFC 1950). `output_limit` caps the uncompressed size.
+pub fn zlib_decode(input: [u8], output_limit: i64) -> Result<Vec<u8>, SqueezeError>
+    let parts: ZlibParts = zlib_parts(input)?
+    let payload: [u8] = input.slice(parts.data_start, parts.data_end)
+    let out: Vec<u8> = inflate_limited(payload, output_limit)?
+
+    if adler32(out.as_ptr(), out.len()) != parts.expected_adler
+        return Err(SqueezeError.BadChecksum)
+    Ok(out)
+
+
+# Decode a raw deflate stream (RFC 1951), with no container header or trailer.
+# `output_limit` caps the uncompressed size.
+pub fn deflate_decode(input: [u8], output_limit: i64) -> Result<Vec<u8>, SqueezeError>
+    inflate_limited(input, output_limit)
+
+
+# ============================================================================
+# Streaming decoders
+# ============================================================================
+
+# Compressed bytes accumulated from `feed` calls, plus the output limit.
+struct InputBuffer
+    data: Vec<u8>
+    limit: i64
+
+fn input_buffer_new(limit: i64) -> InputBuffer
+    InputBuffer { data: vec_new<u8>(), limit: limit }
+
+impl InputBuffer
+    fn push(self: @&InputBuffer, chunk: [u8]) -> Result<(), SqueezeError>
+        if not self.data.push_span(chunk)
+            return Err(SqueezeError.OutOfMemory)
+        Ok(())
+
+    fn bytes(self: @InputBuffer) -> [u8]
+        span_from_vec<u8>(@self.data)
+
+
+# A gzip stream fed in chunks. Output is produced by `finish`, capped at the
+# limit given to `gzip_decoder_new`.
+pub struct GzipDecoder
+    buffer: InputBuffer
+
+# A gzip decoder whose output may not exceed `output_limit` bytes.
+pub fn gzip_decoder_new(output_limit: i64) -> GzipDecoder
+    GzipDecoder { buffer: input_buffer_new(output_limit) }
+
+impl GzipDecoder
+    # Add the next chunk of compressed bytes. Err(OutOfMemory) if it cannot be
+    # stored; input is never rejected for its content until `finish`.
+    pub fn feed(self: @&GzipDecoder, chunk: [u8]) -> Result<(), SqueezeError>
+        self.buffer.push(chunk)
+
+    # Decode everything fed so far. A failure here is the stream's failure;
+    # the decoded Vec is owned by the caller.
+    pub fn finish(self: @GzipDecoder) -> Result<Vec<u8>, SqueezeError>
+        gzip_decode(self.buffer.bytes(), self.buffer.limit)
+
+
+# A zlib stream fed in chunks. Output is produced by `finish`, capped at the
+# limit given to `zlib_decoder_new`.
+pub struct ZlibDecoder
+    buffer: InputBuffer
+
+# A zlib decoder whose output may not exceed `output_limit` bytes.
+pub fn zlib_decoder_new(output_limit: i64) -> ZlibDecoder
+    ZlibDecoder { buffer: input_buffer_new(output_limit) }
+
+impl ZlibDecoder
+    # Add the next chunk of compressed bytes. Err(OutOfMemory) if it cannot be
+    # stored; input is never rejected for its content until `finish`.
+    pub fn feed(self: @&ZlibDecoder, chunk: [u8]) -> Result<(), SqueezeError>
+        self.buffer.push(chunk)
+
+    # Decode everything fed so far. The decoded Vec is owned by the caller.
+    pub fn finish(self: @ZlibDecoder) -> Result<Vec<u8>, SqueezeError>
+        zlib_decode(self.buffer.bytes(), self.buffer.limit)
+
+
+# A raw deflate stream fed in chunks. Output is produced by `finish`, capped
+# at the limit given to `deflate_decoder_new`.
+pub struct DeflateDecoder
+    buffer: InputBuffer
+
+# A raw-deflate decoder whose output may not exceed `output_limit` bytes.
+pub fn deflate_decoder_new(output_limit: i64) -> DeflateDecoder
+    DeflateDecoder { buffer: input_buffer_new(output_limit) }
+
+impl DeflateDecoder
+    # Add the next chunk of compressed bytes. Err(OutOfMemory) if it cannot be
+    # stored; input is never rejected for its content until `finish`.
+    pub fn feed(self: @&DeflateDecoder, chunk: [u8]) -> Result<(), SqueezeError>
+        self.buffer.push(chunk)
+
+    # Decode everything fed so far. The decoded Vec is owned by the caller.
+    pub fn finish(self: @DeflateDecoder) -> Result<Vec<u8>, SqueezeError>
+        deflate_decode(self.buffer.bytes(), self.buffer.limit)
+
+
+# ============================================================================
+# Inflate with a bounded, growing output buffer
+# ============================================================================
+
+# Inflate `input`, growing the output buffer until the stream ends or `limit`
+# bytes have been produced. `limit` below zero is treated as zero.
+fn inflate_limited(input: [u8], limit: i64) -> Result<Vec<u8>, SqueezeError>
+    if input.len == 0
+        return Err(SqueezeError.Truncated)
+
+    var max_out: i64 = limit
+    if max_out < 0
+        max_out = 0
+    var cap: i64 = INITIAL_OUTPUT_CAP
+    if cap > max_out
+        cap = max_out
+
+    while true
+        var out: Vec<u8> = vec_zeroed<u8>(cap)
+        if out.len() != cap
+            return Err(SqueezeError.OutOfMemory)
+
+        let result: i64 = inflate(input.as_ptr(), input.len, out.as_ptr(), cap)
+        if result >= 0
+            out.truncate(result)
+            return Ok(out)
+        if result != INFLATE_ERR_OUTPUT_FULL
+            return Err(inflate_error(result))
+        if cap >= max_out
+            return Err(SqueezeError.OutputLimitExceeded)
+
+        # Double, but never past the limit and never overflow i64.
+        var next: i64 = max_out
+        if cap <= max_out / 2
+            next = cap * 2
+        cap = next
+
+
+# The typed error for an inflate error code.
+fn inflate_error(code: i64) -> SqueezeError
+    if code == INFLATE_ERR_TRUNCATED
+        return SqueezeError.Truncated
+    if code == INFLATE_ERR_OUTPUT_FULL
+        return SqueezeError.OutputLimitExceeded
+    if code == INFLATE_ERR_INVALID_DISTANCE
+        return SqueezeError.InvalidDistance
+    SqueezeError.InvalidBlock
+
+
+# ============================================================================
+# Container headers
+# ============================================================================
+
+# Where the deflate payload sits and what the trailer promises.
+struct GzipParts
+    data_start: i64
+    data_end: i64
+    expected_crc: u32
+    expected_isize: u32
+
+struct ZlibParts
+    data_start: i64
+    data_end: i64
+    expected_adler: u32
+
+
+# Read the gzip header and trailer, leaving out the deflate payload between
+# them.
+fn gzip_parts(input: [u8]) -> Result<GzipParts, SqueezeError>
+    let n: i64 = input.len
+    if n < GZIP_MIN_LEN
+        return Err(SqueezeError.Truncated)
+    if input.get(0) != GZIP_MAGIC_1 or input.get(1) != GZIP_MAGIC_2
+        return Err(SqueezeError.BadHeader)
+    if input.get(2) != GZIP_CM_DEFLATE
+        return Err(SqueezeError.BadHeader)
+
+    let flags: u8 = input.get(3)
+    if (flags & GZIP_RESERVED_FLAGS) != 0
+        return Err(SqueezeError.BadHeader)
+
+    var pos: i64 = GZIP_HEADER_SIZE
+    if (flags & GZIP_FEXTRA) != 0
+        if pos + 2 > n
+            return Err(SqueezeError.Truncated)
+        let xlen: i64 = (input.get(pos) as i64) | ((input.get(pos + 1) as i64) << 8)
+        pos = pos + 2 + xlen
+        if pos > n
+            return Err(SqueezeError.Truncated)
+    if (flags & GZIP_FNAME) != 0
+        pos = skip_nul_terminated(input, pos)?
+    if (flags & GZIP_FCOMMENT) != 0
+        pos = skip_nul_terminated(input, pos)?
+    if (flags & GZIP_FHCRC) != 0
+        pos = pos + 2
+        if pos > n
+            return Err(SqueezeError.Truncated)
+
+    let data_end: i64 = n - GZIP_TRAILER_SIZE
+    if pos > data_end
+        return Err(SqueezeError.Truncated)
+    Ok(GzipParts {
+        data_start: pos,
+        data_end: data_end,
+        expected_crc: read_u32_le(input, data_end),
+        expected_isize: read_u32_le(input, data_end + 4)
+    })
+
+
+# Read the zlib header and Adler-32 trailer, leaving out the deflate payload.
+fn zlib_parts(input: [u8]) -> Result<ZlibParts, SqueezeError>
+    let n: i64 = input.len
+    if n < ZLIB_MIN_LEN
+        return Err(SqueezeError.Truncated)
+
+    let cmf: u8 = input.get(0)
+    if (cmf & 0x0f) != ZLIB_CM_DEFLATE
+        return Err(SqueezeError.BadHeader)
+    if (cmf >> 4) > ZLIB_MAX_CINFO
+        return Err(SqueezeError.BadHeader)
+
+    let flg: u8 = input.get(1)
+    if (((cmf as u32) << 8) | (flg as u32)) % ZLIB_HEADER_CHECK_MOD != 0
+        return Err(SqueezeError.BadHeader)
+    if (flg & ZLIB_FDICT) != 0
+        return Err(SqueezeError.BadHeader)
+
+    let data_end: i64 = n - ZLIB_TRAILER_SIZE
+    Ok(ZlibParts {
+        data_start: ZLIB_HEADER_SIZE,
+        data_end: data_end,
+        expected_adler: read_u32_be(input, data_end)
+    })
+
+
+# The position just past a NUL-terminated field that starts at `start`.
+fn skip_nul_terminated(input: [u8], start: i64) -> Result<i64, SqueezeError>
+    var pos: i64 = start
+    while pos < input.len
+        if input.get(pos) == 0
+            return Ok(pos + 1)
+        pos = pos + 1
+    Err(SqueezeError.Truncated)
+
+
+fn read_u32_le(input: [u8], at: i64) -> u32
+    let b0: u32 = input.get(at) as u32
+    let b1: u32 = input.get(at + 1) as u32
+    let b2: u32 = input.get(at + 2) as u32
+    let b3: u32 = input.get(at + 3) as u32
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+
+
+fn read_u32_be(input: [u8], at: i64) -> u32
+    let b0: u32 = input.get(at) as u32
+    let b1: u32 = input.get(at + 1) as u32
+    let b2: u32 = input.get(at + 2) as u32
+    let b3: u32 = input.get(at + 3) as u32
+    (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
