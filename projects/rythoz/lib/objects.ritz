@@ -1,0 +1,1644 @@
+# rythoz/objects.ritz - Python's container, text and type operations over the
+# value heap (docs/DESIGN.md sections 4.2 and 4.3).
+#
+# The value model stores one payload per heap object and exposes it through a
+# shared borrow, so a payload is immutable once allocated. Every operation
+# here therefore returns the value it computed and leaves its input live: a
+# list append yields the new list, a dict insert the new dict, and a caller
+# that models Python's rebinding writes the result back. `ListPop` and
+# `DictDelete` carry the two answers those operations have.
+#
+# Indexes and slices use CPython's rules: a negative index counts from the
+# end, a slice clamps and normalises before stepping, and a negative step
+# walks backwards. Text is UTF-8 and indexed by code point, as Python's str
+# is; bytes are indexed by byte. Equality and hashing come from the value
+# model, so an int and a float that are `==` are one dict key.
+#
+# A list, dict or set is unhashable and is refused as a dict key or set
+# member with `Unhashable`. Every failure Python raises becomes the named
+# variant of `ObjectError` a caller can report.
+#
+# Types live beside the values: a `TypeTable` holds the builtin type objects,
+# their C3 MROs and their class attribute dicts, and answers `type(x)` and
+# `x.attr`. The landed value kinds have no per-instance dict and no
+# descriptor payload, so lookup is the type's class attributes through its
+# MRO; a later class card adds the instance and descriptor steps.
+
+import ritzlib.bigint { BigInt, bigint_from_i64 }
+import ritzlib.cmp { Ordering }
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.ptr { ptr_read }
+import ritzlib.result { Result }
+import ritzlib.sort { try_sort_by }
+import ritzlib.span { Span, span_from_strview }
+import ritzlib.string { String, string_from, string_from_i64, string_new, string_with_cap }
+import ritzlib.strview { StrView }
+import ritzlib.utf8 { Utf8Unit, utf8_unit_at }
+
+import lib.value { DictEntry, ObjId, ObjKind, Object, Value, ValueHeap }
+
+# One builtin type per ObjKind, in ObjKind's order, plus `object` at the end
+# of every MRO. The numeric value of a kind is its index in the table.
+const TYPE_INT: i64 = 0
+const TYPE_FLOAT: i64 = 1
+const TYPE_STR: i64 = 2
+const TYPE_BYTES: i64 = 3
+const TYPE_TUPLE: i64 = 4
+const TYPE_LIST: i64 = 5
+const TYPE_DICT: i64 = 6
+const TYPE_SET: i64 = 7
+const TYPE_FUNCTION: i64 = 8
+const TYPE_TYPE: i64 = 9
+const TYPE_GENERATOR: i64 = 10
+const TYPE_NONE: i64 = 11
+const TYPE_BOOL: i64 = 12
+const TYPE_OBJECT: i64 = 13
+
+# The number of types `type_table_new` builds before any user type is added.
+pub const BUILTIN_TYPES: i64 = 14
+
+# Why an object operation produced no value.
+pub enum ObjectError
+    TypeError                  # the operand has no such operation
+    IndexError                 # an index or slice named no position
+    KeyError                   # the dict or set holds no such key
+    BadValue                   # an empty separator, a zero step, a bad format
+    Unhashable                 # a list, dict or set used as a key
+    AttributeError             # the type has no such attribute
+    OutOfMemory                # the heap could not store the result
+
+impl ObjectError
+    # The failure as Python's exception name, for a diff or a caller's report.
+    pub fn describe(self: ObjectError) -> String
+        match self
+            TypeError => string_from("TypeError")
+            IndexError => string_from("IndexError")
+            KeyError => string_from("KeyError")
+            BadValue => string_from("ValueError")
+            Unhashable => string_from("TypeError: unhashable type")
+            AttributeError => string_from("AttributeError")
+            OutOfMemory => string_from("MemoryError")
+
+# A list pop's two answers: the list without the item, and the item.
+pub struct ListPop
+    list: Value
+    item: Value
+
+# A dict delete's two answers: the dict without the key, and its value.
+pub struct DictDelete
+    dict: Value
+    value: Value
+
+# The values one iterable yields, in its own order (dict yields its keys).
+# TypeErrors for an int, float, bool or None.
+pub fn iter_values(h: @&ValueHeap, value: Value) -> Result<Vec<Value>, ObjectError>
+    if value.is_small_int()
+        return Err(ObjectError.TypeError)
+    let id: ObjId = match value.as_obj_id()
+        Some(handle) => handle
+        None => return Err(ObjectError.TypeError)
+    match id.kind()
+        List => list_items(h, value)
+        Tuple => tuple_items(h, value)
+        Set => set_items(h, value)
+        Dict =>
+            let entries: Vec<DictEntry> = dict_entries(h, value)?
+            var out: Vec<Value> = vec_new<Value>()
+            for i in 0..entries.len
+                if not out.push(entries.get(i).key)
+                    return Err(ObjectError.OutOfMemory)
+            Ok(out)
+        Str =>
+            let text: StrView = text_of(h, value)?
+            var out: Vec<Value> = vec_new<Value>()
+            let offsets: Vec<i64> = code_point_offsets(text)?
+            for i in 0..offsets.len
+                let piece: Value = code_point_text(h, text, offsets.get(i))?
+                if not out.push(piece)
+                    return Err(ObjectError.OutOfMemory)
+            Ok(out)
+        Bytes =>
+            let data: StrView = bytes_of(h, value)?
+            var out: Vec<Value> = vec_new<Value>()
+            for i in 0..data.len
+                match h.int(data.get(i) as i64)
+                    Ok(item) =>
+                        if not out.push(item)
+                            return Err(ObjectError.OutOfMemory)
+                    Err(_) => return Err(ObjectError.OutOfMemory)
+            Ok(out)
+        Int | Float | Function | Type | Generator | NoneType | Bool =>
+            Err(ObjectError.TypeError)
+
+# The length of a str, bytes, tuple, list, dict or set; TypeError otherwise.
+pub fn len_of(h: @&ValueHeap, value: Value) -> Result<i64, ObjectError>
+    if value.is_small_int()
+        return Err(ObjectError.TypeError)
+    let id: ObjId = match value.as_obj_id()
+        Some(handle) => handle
+        None => return Err(ObjectError.TypeError)
+    match id.kind()
+        Str => Ok(utf8_count(text_of(h, value)?))
+        Bytes => Ok(bytes_of(h, value)?.len)
+        List => Ok(list_items(h, value)?.len)
+        Tuple => Ok(tuple_items(h, value)?.len)
+        Set => Ok(set_items(h, value)?.len)
+        Dict => Ok(dict_entries(h, value)?.len)
+        Int | Float | Function | Type | Generator | NoneType | Bool =>
+            Err(ObjectError.TypeError)
+
+# The text of a str value; TypeError for anything else.
+pub fn text_of(h: @&ValueHeap, value: Value) -> Result<StrView, ObjectError>
+    match value.as_obj_id()
+        Some(id) =>
+            if id.kind() != ObjKind.Str
+                return Err(ObjectError.TypeError)
+            match view(h).deref(value)
+                Some(object) =>
+                    match *object
+                        Str(text) => Ok(text.as_view())
+                        _ => Err(ObjectError.TypeError)
+                None => Err(ObjectError.TypeError)
+        None => Err(ObjectError.TypeError)
+
+# The bytes of a bytes value; TypeError for anything else.
+pub fn bytes_of(h: @&ValueHeap, value: Value) -> Result<StrView, ObjectError>
+    match value.as_obj_id()
+        Some(id) =>
+            if id.kind() != ObjKind.Bytes
+                return Err(ObjectError.TypeError)
+            match view(h).deref(value)
+                Some(object) =>
+                    match *object
+                        Bytes(data) => Ok(data.as_view())
+                        _ => Err(ObjectError.TypeError)
+                None => Err(ObjectError.TypeError)
+        None => Err(ObjectError.TypeError)
+
+# The elements of a list, copied; TypeError for anything else.
+pub fn list_items(h: @&ValueHeap, value: Value) -> Result<Vec<Value>, ObjectError>
+    copy_items(h, value, ObjKind.List)
+
+# The elements of a tuple, copied; TypeError for anything else.
+pub fn tuple_items(h: @&ValueHeap, value: Value) -> Result<Vec<Value>, ObjectError>
+    copy_items(h, value, ObjKind.Tuple)
+
+# The elements of a set, in insertion order; TypeError for anything else.
+pub fn set_items(h: @&ValueHeap, value: Value) -> Result<Vec<Value>, ObjectError>
+    copy_items(h, value, ObjKind.Set)
+
+# The entries of a dict, in insertion order; TypeError for anything else.
+pub fn dict_entries(h: @&ValueHeap, value: Value) -> Result<Vec<DictEntry>, ObjectError>
+    match value.as_obj_id()
+        Some(id) =>
+            if id.kind() != ObjKind.Dict
+                return Err(ObjectError.TypeError)
+            match view(h).deref(value)
+                Some(object) =>
+                    match *object
+                        Dict(entries) =>
+                            var out: Vec<DictEntry> = vec_new<DictEntry>()
+                            for i in 0..entries.len
+                                if not out.push(entries.get(i))
+                                    return Err(ObjectError.OutOfMemory)
+                            Ok(out)
+                        _ => Err(ObjectError.TypeError)
+                None => Err(ObjectError.TypeError)
+        None => Err(ObjectError.TypeError)
+
+# Copy the elements of a list, tuple or set.
+fn copy_items(h: @&ValueHeap, value: Value, kind: ObjKind) -> Result<Vec<Value>, ObjectError>
+    match value.as_obj_id()
+        Some(id) =>
+            if id.kind() != kind
+                return Err(ObjectError.TypeError)
+            match view(h).deref(value)
+                Some(object) =>
+                    var out: Vec<Value> = vec_new<Value>()
+                    match *object
+                        List(items) =>
+                            for i in 0..items.len
+                                if not out.push(items.get(i))
+                                    return Err(ObjectError.OutOfMemory)
+                        Tuple(items) =>
+                            for i in 0..items.len
+                                if not out.push(items.get(i))
+                                    return Err(ObjectError.OutOfMemory)
+                        Set(items) =>
+                            for i in 0..items.len
+                                if not out.push(items.get(i))
+                                    return Err(ObjectError.OutOfMemory)
+                        _ => return Err(ObjectError.TypeError)
+                    Ok(out)
+                None => Err(ObjectError.TypeError)
+        None => Err(ObjectError.TypeError)
+
+# ============================================================================
+# List
+# ============================================================================
+
+# The list with `item` appended.
+pub fn list_append(h: @&ValueHeap, list: Value, item: Value) -> Result<Value, ObjectError>
+    var items: Vec<Value> = list_items(h, list)?
+    if not items.push(item)
+        return Err(ObjectError.OutOfMemory)
+    store_list(h, items)
+
+# The list with every value `items` yields appended. `items` must be iterable.
+pub fn list_extend(h: @&ValueHeap, list: Value, items: Value) -> Result<Value, ObjectError>
+    var out: Vec<Value> = list_items(h, list)?
+    let extra: Vec<Value> = iter_values(h, items)?
+    for i in 0..extra.len
+        if not out.push(extra.get(i))
+            return Err(ObjectError.OutOfMemory)
+    store_list(h, out)
+
+# The list with `item` inserted before `index`. As in Python, an index past
+# either end clamps to that end.
+pub fn list_insert(h: @&ValueHeap, list: Value, index: i64, item: Value) -> Result<Value, ObjectError>
+    var items: Vec<Value> = list_items(h, list)?
+    let at: i64 = insertion_index(items.len, index)
+    if not items.insert(at, item)
+        return Err(ObjectError.OutOfMemory)
+    store_list(h, items)
+
+# The list without its `index`th item, and that item; IndexError for an
+# index past either end. A missing index defaults to the last item.
+pub fn list_pop(h: @&ValueHeap, list: Value, index: i64) -> Result<ListPop, ObjectError>
+    var items: Vec<Value> = list_items(h, list)?
+    let at: i64 = normalize_index(items.len, index)?
+    let item: Value = items.remove(at)
+    let rest: Value = store_list(h, items)?
+    Ok(ListPop { list: rest, item: item })
+
+# The list without the first item equal to `item`; BadValue when there is
+# none, as Python raises ValueError.
+pub fn list_remove(h: @&ValueHeap, list: Value, item: Value) -> Result<Value, ObjectError>
+    var items: Vec<Value> = list_items(h, list)?
+    for i in 0..items.len
+        if items.get(i).equal(view(h), item)
+            let gone: Value = items.remove(i)
+            return store_list(h, items)
+    Err(ObjectError.BadValue)
+
+# The list's items from `start` to before `stop`, stepping by `step`. Any
+# bound may be negative; None means the Python default. BadValue for step 0.
+pub fn list_slice(
+    h: @&ValueHeap, list: Value, start: Option<i64>, stop: Option<i64>, step: i64
+) -> Result<Value, ObjectError>
+    let items: Vec<Value> = list_items(h, list)?
+    var out: Vec<Value> = vec_new<Value>()
+    let chosen: Vec<i64> = slice_indices(items.len, start, stop, step)?
+    for i in 0..chosen.len
+        if not out.push(items.get(chosen.get(i)))
+            return Err(ObjectError.OutOfMemory)
+    store_list(h, out)
+
+# The position of the first item equal to `item` in `start`..`stop`. BadValue
+# when absent, as Python's list.index raises ValueError.
+pub fn list_index(
+    h: @&ValueHeap, list: Value, item: Value, start: Option<i64>, stop: Option<i64>
+) -> Result<i64, ObjectError>
+    let items: Vec<Value> = list_items(h, list)?
+    let range: IndexRange = index_range(items.len, start, stop)
+    for i in range.start..range.stop
+        if items.get(i).equal(view(h), item)
+            return Ok(i)
+    Err(ObjectError.BadValue)
+
+# An empty list.
+pub fn list_clear(h: @&ValueHeap, list: Value) -> Result<Value, ObjectError>
+    let items: Vec<Value> = list_items(h, list)?
+    var out: Vec<Value> = vec_new<Value>()
+    store_list(h, out)
+
+# How many items equal `item`.
+pub fn list_count(h: @&ValueHeap, list: Value, item: Value) -> Result<i64, ObjectError>
+    let items: Vec<Value> = list_items(h, list)?
+    var n: i64 = 0
+    for i in 0..items.len
+        if items.get(i).equal(view(h), item)
+            n += 1
+    Ok(n)
+
+# The list's items in ascending order, stably: equal items keep their order.
+pub fn list_sort(h: @&ValueHeap, list: Value) -> Result<Value, ObjectError>
+    var items: Vec<Value> = list_items(h, list)?
+    try_sort_by<Value, ValueHeap, ObjectError>(@&items, h, compare_value_refs)?
+    store_list(h, items)
+
+# The list's items ordered by `key`, stably. The key is computed once per
+# item, as CPython caches its sort key.
+pub fn list_sort_with_key(
+    h: @&ValueHeap,
+    list: Value,
+    key: fn(@&ValueHeap, Value) -> Result<Value, ObjectError>
+) -> Result<Value, ObjectError>
+    let items: Vec<Value> = list_items(h, list)?
+    var keyed: Vec<KeyedValue> = vec_new<KeyedValue>()
+    for i in 0..items.len
+        let item: Value = items.get(i)
+        let sort_key: Value = match key(h, item)
+            Ok(found) => found
+            Err(e) => return Err(e)
+        if not keyed.push(KeyedValue { key: sort_key, value: item })
+            return Err(ObjectError.OutOfMemory)
+    try_sort_by<KeyedValue, ValueHeap, ObjectError>(@&keyed, h, compare_keyed)?
+    var out: Vec<Value> = vec_new<Value>()
+    for i in 0..keyed.len
+        if not out.push(keyed.get(i).value)
+            return Err(ObjectError.OutOfMemory)
+    store_list(h, out)
+
+# One item with the key it sorts by. The pair is stable through the sort.
+struct KeyedValue
+    key: Value
+    value: Value
+
+# Compare two decorated items by their keys.
+fn compare_keyed(h: @&ValueHeap, a: @KeyedValue, b: @KeyedValue) -> Result<Ordering, ObjectError>
+    compare_values(h, a.key, b.key)
+
+# The sort comparator form: ritzlib.sort lends its elements.
+fn compare_value_refs(h: @&ValueHeap, a: @Value, b: @Value) -> Result<Ordering, ObjectError>
+    compare_values(h, *a, *b)
+
+# ============================================================================
+# Tuple
+# ============================================================================
+
+# The tuple's `index`th item; IndexError past either end.
+pub fn tuple_index(h: @&ValueHeap, tuple: Value, index: i64) -> Result<Value, ObjectError>
+    let items: Vec<Value> = tuple_items(h, tuple)?
+    let at: i64 = normalize_index(items.len, index)?
+    Ok(items.get(at))
+
+# The tuple's items from `start` to before `stop`, stepping by `step`.
+pub fn tuple_slice(
+    h: @&ValueHeap, tuple: Value, start: Option<i64>, stop: Option<i64>, step: i64
+) -> Result<Value, ObjectError>
+    let items: Vec<Value> = tuple_items(h, tuple)?
+    var out: Vec<Value> = vec_new<Value>()
+    let chosen: Vec<i64> = slice_indices(items.len, start, stop, step)?
+    for i in 0..chosen.len
+        if not out.push(items.get(chosen.get(i)))
+            return Err(ObjectError.OutOfMemory)
+    store_tuple(h, out)
+
+# How many items equal `item`.
+pub fn tuple_count(h: @&ValueHeap, tuple: Value, item: Value) -> Result<i64, ObjectError>
+    let items: Vec<Value> = tuple_items(h, tuple)?
+    var n: i64 = 0
+    for i in 0..items.len
+        if items.get(i).equal(view(h), item)
+            n += 1
+    Ok(n)
+
+# The items of `first` followed by the items of `second`.
+pub fn tuple_concat(h: @&ValueHeap, first: Value, second: Value) -> Result<Value, ObjectError>
+    var out: Vec<Value> = tuple_items(h, first)?
+    let extra: Vec<Value> = tuple_items(h, second)?
+    for i in 0..extra.len
+        if not out.push(extra.get(i))
+            return Err(ObjectError.OutOfMemory)
+    store_tuple(h, out)
+
+# ============================================================================
+# Dict
+# ============================================================================
+
+# The dict with `key` set to `value`. A key already present keeps its
+# position and takes the new value; a new key goes last. Unhashable refuses
+# a list, dict or set key.
+pub fn dict_insert(
+    h: @&ValueHeap, dict: Value, key: Value, value: Value
+) -> Result<Value, ObjectError>
+    require_hashable(h, key)?
+    var entries: Vec<DictEntry> = dict_entries(h, dict)?
+    for i in 0..entries.len
+        if entries.get(i).key.equal(view(h), key)
+            entries.set(i, DictEntry { key: key, value: value })
+            return store_dict(h, entries)
+    if not entries.push(DictEntry { key: key, value: value })
+        return Err(ObjectError.OutOfMemory)
+    store_dict(h, entries)
+
+# The value `key` maps to; KeyError when it maps to nothing.
+pub fn dict_lookup(h: @&ValueHeap, dict: Value, key: Value) -> Result<Value, ObjectError>
+    require_hashable(h, key)?
+    let entries: Vec<DictEntry> = dict_entries(h, dict)?
+    for i in 0..entries.len
+        if entries.get(i).key.equal(view(h), key)
+            return Ok(entries.get(i).value)
+    Err(ObjectError.KeyError)
+
+# The value `key` maps to, or None. An unhashable key is still a TypeError,
+# as Python's dict.get raises for one.
+pub fn dict_get(h: @&ValueHeap, dict: Value, key: Value) -> Result<Option<Value>, ObjectError>
+    require_hashable(h, key)?
+    let entries: Vec<DictEntry> = dict_entries(h, dict)?
+    for i in 0..entries.len
+        if entries.get(i).key.equal(view(h), key)
+            return Ok(Some(entries.get(i).value))
+    Ok(None)
+
+# The dict without `key`, and the value it held; KeyError when absent.
+pub fn dict_delete(h: @&ValueHeap, dict: Value, key: Value) -> Result<DictDelete, ObjectError>
+    require_hashable(h, key)?
+    var entries: Vec<DictEntry> = dict_entries(h, dict)?
+    for i in 0..entries.len
+        if entries.get(i).key.equal(view(h), key)
+            let entry: DictEntry = entries.remove(i)
+            let rest: Value = store_dict(h, entries)?
+            return Ok(DictDelete { dict: rest, value: entry.value })
+    Err(ObjectError.KeyError)
+
+# True when `key` maps to something.
+pub fn dict_contains(h: @&ValueHeap, dict: Value, key: Value) -> Result<bool, ObjectError>
+    require_hashable(h, key)?
+    let entries: Vec<DictEntry> = dict_entries(h, dict)?
+    for i in 0..entries.len
+        if entries.get(i).key.equal(view(h), key)
+            return Ok(true)
+    Ok(false)
+
+# The dict's keys as a list, in insertion order.
+pub fn dict_keys(h: @&ValueHeap, dict: Value) -> Result<Value, ObjectError>
+    let entries: Vec<DictEntry> = dict_entries(h, dict)?
+    var out: Vec<Value> = vec_new<Value>()
+    for i in 0..entries.len
+        if not out.push(entries.get(i).key)
+            return Err(ObjectError.OutOfMemory)
+    store_list(h, out)
+
+# The dict's values as a list, in insertion order.
+pub fn dict_values(h: @&ValueHeap, dict: Value) -> Result<Value, ObjectError>
+    let entries: Vec<DictEntry> = dict_entries(h, dict)?
+    var out: Vec<Value> = vec_new<Value>()
+    for i in 0..entries.len
+        if not out.push(entries.get(i).value)
+            return Err(ObjectError.OutOfMemory)
+    store_list(h, out)
+
+# The dict's (key, value) pairs as a list of two-tuples, in insertion order.
+pub fn dict_items(h: @&ValueHeap, dict: Value) -> Result<Value, ObjectError>
+    let entries: Vec<DictEntry> = dict_entries(h, dict)?
+    var out: Vec<Value> = vec_new<Value>()
+    for i in 0..entries.len
+        var pair: Vec<Value> = vec_new<Value>()
+        if not pair.push(entries.get(i).key)
+            return Err(ObjectError.OutOfMemory)
+        if not pair.push(entries.get(i).value)
+            return Err(ObjectError.OutOfMemory)
+        let item: Value = store_tuple(h, pair)?
+        if not out.push(item)
+            return Err(ObjectError.OutOfMemory)
+    store_list(h, out)
+
+# An empty dict.
+pub fn dict_clear(h: @&ValueHeap, dict: Value) -> Result<Value, ObjectError>
+    let entries: Vec<DictEntry> = dict_entries(h, dict)?
+    var out: Vec<DictEntry> = vec_new<DictEntry>()
+    store_dict(h, out)
+
+# ============================================================================
+# Set
+# ============================================================================
+
+# The set with `item` added. An item already present is a no-op; an
+# unhashable item is a TypeError, as Python's set.add raises.
+pub fn set_add(h: @&ValueHeap, set: Value, item: Value) -> Result<Value, ObjectError>
+    require_hashable(h, item)?
+    var items: Vec<Value> = set_items(h, set)?
+    if not vec_contains(h, @items, item)
+        if not items.push(item)
+            return Err(ObjectError.OutOfMemory)
+    store_set(h, items)
+
+# The set without `item`; absent is a no-op.
+pub fn set_discard(h: @&ValueHeap, set: Value, item: Value) -> Result<Value, ObjectError>
+    require_hashable(h, item)?
+    let items: Vec<Value> = set_items(h, set)?
+    var out: Vec<Value> = vec_new<Value>()
+    for i in 0..items.len
+        if not items.get(i).equal(view(h), item)
+            if not out.push(items.get(i))
+                return Err(ObjectError.OutOfMemory)
+    store_set(h, out)
+
+# The set without `item`; absent is a KeyError, as Python's set.remove raises.
+pub fn set_remove(h: @&ValueHeap, set: Value, item: Value) -> Result<Value, ObjectError>
+    require_hashable(h, item)?
+    let items: Vec<Value> = set_items(h, set)?
+    if not vec_contains(h, @items, item)
+        return Err(ObjectError.KeyError)
+    var out: Vec<Value> = vec_new<Value>()
+    for i in 0..items.len
+        if not items.get(i).equal(view(h), item)
+            if not out.push(items.get(i))
+                return Err(ObjectError.OutOfMemory)
+    store_set(h, out)
+
+# True when `item` is a member.
+pub fn set_contains(h: @&ValueHeap, set: Value, item: Value) -> Result<bool, ObjectError>
+    require_hashable(h, item)?
+    let items: Vec<Value> = set_items(h, set)?
+    Ok(vec_contains(h, @items, item))
+
+# The set of every element of either input.
+pub fn set_union(h: @&ValueHeap, first: Value, second: Value) -> Result<Value, ObjectError>
+    var out: Vec<Value> = set_items(h, first)?
+    let right: Vec<Value> = set_items(h, second)?
+    for i in 0..right.len
+        if not vec_contains(h, @out, right.get(i))
+            if not out.push(right.get(i))
+                return Err(ObjectError.OutOfMemory)
+    store_set(h, out)
+
+# The set of elements present in both inputs.
+pub fn set_intersection(h: @&ValueHeap, first: Value, second: Value) -> Result<Value, ObjectError>
+    let left: Vec<Value> = set_items(h, first)?
+    let right: Vec<Value> = set_items(h, second)?
+    var out: Vec<Value> = vec_new<Value>()
+    for i in 0..left.len
+        if vec_contains(h, @right, left.get(i))
+            if not out.push(left.get(i))
+                return Err(ObjectError.OutOfMemory)
+    store_set(h, out)
+
+# The set of elements of `first` not in `second`.
+pub fn set_difference(h: @&ValueHeap, first: Value, second: Value) -> Result<Value, ObjectError>
+    let left: Vec<Value> = set_items(h, first)?
+    let right: Vec<Value> = set_items(h, second)?
+    var out: Vec<Value> = vec_new<Value>()
+    for i in 0..left.len
+        if not vec_contains(h, @right, left.get(i))
+            if not out.push(left.get(i))
+                return Err(ObjectError.OutOfMemory)
+    store_set(h, out)
+
+# The set of elements in exactly one input.
+pub fn set_symmetric_difference(
+    h: @&ValueHeap, first: Value, second: Value
+) -> Result<Value, ObjectError>
+    let left: Vec<Value> = set_items(h, first)?
+    let right: Vec<Value> = set_items(h, second)?
+    var out: Vec<Value> = vec_new<Value>()
+    for i in 0..left.len
+        if not vec_contains(h, @right, left.get(i))
+            if not out.push(left.get(i))
+                return Err(ObjectError.OutOfMemory)
+    for i in 0..right.len
+        if not vec_contains(h, @left, right.get(i))
+            if not out.push(right.get(i))
+                return Err(ObjectError.OutOfMemory)
+    store_set(h, out)
+
+# An empty set.
+pub fn set_clear(h: @&ValueHeap, set: Value) -> Result<Value, ObjectError>
+    let items: Vec<Value> = set_items(h, set)?
+    var out: Vec<Value> = vec_new<Value>()
+    store_set(h, out)
+
+# True when `items` holds a value equal to `item`.
+fn vec_contains(h: @&ValueHeap, items: @Vec<Value>, item: Value) -> bool
+    for i in 0..items.len
+        if items.get(i).equal(view(h), item)
+            return true
+    false
+
+# Reject a key the value model cannot hash; Unhashable for a list, dict or
+# set. A value of any other kind hashes.
+fn require_hashable(h: @&ValueHeap, key: Value) -> Result<(), ObjectError>
+    match key.hash(view(h))
+        Ok(_) => Ok(())
+        Err(_) => Err(ObjectError.Unhashable)
+
+# ============================================================================
+# Str
+# ============================================================================
+
+# The length of a str in code points.
+pub fn str_len(h: @&ValueHeap, text: Value) -> Result<i64, ObjectError>
+    Ok(utf8_count(text_of(h, text)?))
+
+# The one-code-point str at `index`; IndexError past either end.
+pub fn str_index(h: @&ValueHeap, text: Value, index: i64) -> Result<Value, ObjectError>
+    let source: StrView = text_of(h, text)?
+    let offsets: Vec<i64> = code_point_offsets(source)?
+    let at: i64 = normalize_index(offsets.len, index)?
+    code_point_text(h, source, offsets.get(at))
+
+# The str's code points from `start` to before `stop`, stepping by `step`.
+pub fn str_slice(
+    h: @&ValueHeap, text: Value, start: Option<i64>, stop: Option<i64>, step: i64
+) -> Result<Value, ObjectError>
+    let source: StrView = text_of(h, text)?
+    let offsets: Vec<i64> = code_point_offsets(source)?
+    let chosen: Vec<i64> = slice_indices(offsets.len, start, stop, step)?
+    var out: String = string_with_cap(chosen.len)
+    let span: Span<u8> = span_from_strview(source)
+    for i in 0..chosen.len
+        let unit: Utf8Unit = utf8_unit_at(span, offsets.get(chosen.get(i)))
+        push_code_point(@&out, unit.cp)
+    store_string(h, out.as_view())
+
+# The code point index of the first occurrence of `needle` in
+# `start`..`stop`, or None. Both bounds are code point indexes, as Python's
+# str.find takes.
+pub fn str_find(
+    h: @&ValueHeap,
+    text: Value,
+    needle: Value,
+    start: Option<i64>,
+    stop: Option<i64>
+) -> Result<Option<i64>, ObjectError>
+    let source: StrView = text_of(h, text)?
+    let needle_text: StrView = text_of(h, needle)?
+    let offsets: Vec<i64> = code_point_offsets(source)?
+    let range: IndexRange = index_range(offsets.len, start, stop)
+    if needle_text.len == 0
+        if range.start <= range.stop
+            return Ok(Some(range.start))
+        return Ok(None)
+    let needle_points: i64 = utf8_count(needle_text)
+    var i: i64 = range.start
+    while i + needle_points <= range.stop
+        let at: i64 = offsets.get(i)
+        if source.slice(at, at + needle_text.len).eq(needle_text)
+            return Ok(Some(i))
+        i += 1
+    Ok(None)
+
+# The str split at each occurrence of `sep`, as a list of str. An empty
+# separator is BadValue, as Python raises ValueError.
+pub fn str_split(h: @&ValueHeap, text: Value, sep: Value) -> Result<Value, ObjectError>
+    let source: StrView = text_of(h, text)?
+    let separator: StrView = text_of(h, sep)?
+    if separator.len == 0
+        return Err(ObjectError.BadValue)
+    var parts: Vec<Value> = vec_new<Value>()
+    var start: i64 = 0
+    loop
+        let rest: StrView = source.skip(start)
+        let at: i64 = rest.find(separator)
+        if at >= rest.len
+            let tail: Value = store_string(h, rest)?
+            if not parts.push(tail)
+                return Err(ObjectError.OutOfMemory)
+            break
+        let head: Value = store_string(h, rest.take(at))?
+        if not parts.push(head)
+            return Err(ObjectError.OutOfMemory)
+        start = start + at + separator.len
+    store_list(h, parts)
+
+# The str joining each str in `parts` with `sep`. TypeError unless every
+# part is a str.
+pub fn str_join(h: @&ValueHeap, sep: Value, parts: Value) -> Result<Value, ObjectError>
+    let separator: StrView = text_of(h, sep)?
+    let values: Vec<Value> = iter_values(h, parts)?
+    var out: String = string_new()
+    for i in 0..values.len
+        if i > 0
+            out.push_str(separator)
+        out.push_str(text_of(h, values.get(i))?)
+    store_string(h, out.as_view())
+
+# The str `template.format(args)` for positional `{0}` and automatic `{}`
+# fields, `!r` and `!s` conversions, `{{`/`}}` escapes, and a fill/align/width
+# spec. `args` is a list or tuple. A malformed field or unsupported spec is
+# BadValue, a missing argument IndexError.
+pub fn str_format(h: @&ValueHeap, template: Value, args: Value) -> Result<Value, ObjectError>
+    let source: StrView = text_of(h, template)?
+    let values: Vec<Value> = iter_values(h, args)?
+    var out: String = string_new()
+    var next_auto: i64 = 0
+    var i: i64 = 0
+    while i < source.len
+        let c: u8 = source.get(i)
+        if c == '{'
+            if i + 1 < source.len and source.get(i + 1) == '{'
+                out.push('{')
+                i += 2
+                continue
+            let rest: StrView = source.skip(i + 1)
+            let close: i64 = rest.find_byte('}')
+            if close >= rest.len
+                return Err(ObjectError.BadValue)
+            let field: StrView = rest.take(close)
+            let rendered: String = format_field(h, @values, field, @&next_auto)?
+            out.push_str(rendered.as_view())
+            i = i + close + 2
+        else if c == '}'
+            if i + 1 < source.len and source.get(i + 1) == '}'
+                out.push('}')
+                i += 2
+            else
+                return Err(ObjectError.BadValue)
+        else
+            out.push(c)
+            i += 1
+    store_string(h, out.as_view())
+
+# Render one `{...}` field against the arguments.
+fn format_field(
+    h: @&ValueHeap, args: @Vec<Value>, field: StrView, next_auto: @&i64
+) -> Result<String, ObjectError>
+    let at: i64 = field.find_byte('!')
+    let before: StrView = if at < field.len then field.take(at) else field
+    let conversion: StrView = if at < field.len then field.skip(at + 1) else ""
+    let colon: i64 = before.find_byte(':')
+    let name: StrView = if colon < before.len then before.take(colon) else before
+    let spec: Option<StrView> = if colon < before.len then Some(before.skip(colon + 1)) else None
+    var index: i64 = 0
+    if name.len == 0
+        index = *next_auto
+        *next_auto = *next_auto + 1
+    else
+        index = match name.parse_i64()
+            Some(n) => n
+            None => return Err(ObjectError.BadValue)
+    if index < 0 or index >= args.len
+        return Err(ObjectError.IndexError)
+    let value: Value = args.get(index)
+    var text: String = string_new()
+    if conversion.len == 0
+        text = default_format(h, value)?
+    else if conversion.eq("r")
+        text = value_repr(h, value)?
+    else if conversion.eq("s")
+        text = default_str(h, value)?
+    else
+        return Err(ObjectError.BadValue)
+    match spec
+        Some(s) => apply_format_spec(h, text, s, value)
+        None => Ok(text)
+
+# Python's default formatting: str is itself, everything else its repr.
+fn default_format(h: @&ValueHeap, value: Value) -> Result<String, ObjectError>
+    match value.as_obj_id()
+        Some(id) =>
+            if id.kind() == ObjKind.Str
+                return Ok(string_from(text_of(h, value)?))
+            value_repr(h, value)
+        None => value_repr(h, value)
+
+# str(value): a str is itself, everything else its repr.
+fn default_str(h: @&ValueHeap, value: Value) -> Result<String, ObjectError>
+    match value.as_obj_id()
+        Some(id) =>
+            if id.kind() == ObjKind.Str
+                return Ok(string_from(text_of(h, value)?))
+        None => pass
+    value_repr(h, value)
+
+# Apply a `[[fill]align][width][type]` spec to `text`.
+fn apply_format_spec(
+    h: @&ValueHeap, text: String, spec: StrView, value: Value
+) -> Result<String, ObjectError>
+    var fill: u8 = ' '
+    var align: u8 = if is_numeric(value) then '>' else '<'
+    var i: i64 = 0
+    if spec.len >= 2
+        let second: u8 = spec.get(1)
+        if second == '<' or second == '>' or second == '^'
+            if spec.get(0) != '<' and spec.get(0) != '>' and spec.get(0) != '^'
+                fill = spec.get(0)
+                align = second
+                i = 2
+    if i == 0 and spec.len >= 1
+        let first: u8 = spec.get(0)
+        if first == '<' or first == '>' or first == '^'
+            align = first
+            i = 1
+    var width: i64 = 0
+    while i < spec.len
+        let c: u8 = spec.get(i)
+        if c >= '0' and c <= '9'
+            width = width * 10 + (c - '0') as i64
+            i += 1
+        else
+            if c == 'd' or c == 's'
+                i += 1
+            else
+                return Err(ObjectError.BadValue)
+    if width <= text.len()
+        return Ok(text)
+    let padding: i64 = width - text.len()
+    var out: String = string_with_cap(width)
+    if align == '>'
+        for _ in 0..padding
+            out.push(fill)
+        out.push_str(text.as_view())
+    else if align == '<'
+        out.push_str(text.as_view())
+        for _ in 0..padding
+            out.push(fill)
+    else
+        let left: i64 = padding / 2
+        let right: i64 = padding - left
+        for _ in 0..left
+            out.push(fill)
+        out.push_str(text.as_view())
+        for _ in 0..right
+            out.push(fill)
+    Ok(out)
+
+# True for an int-like or float value, which right-aligns by default.
+fn is_numeric(value: Value) -> bool
+    if value.is_small_int()
+        return true
+    match value.as_obj_id()
+        Some(id) => id.kind() == ObjKind.Int or id.kind() == ObjKind.Float or id.kind() == ObjKind.Bool
+        None => false
+
+# ============================================================================
+# Bytes
+# ============================================================================
+
+# The number of bytes.
+pub fn bytes_len(h: @&ValueHeap, data: Value) -> Result<i64, ObjectError>
+    Ok(bytes_of(h, data)?.len)
+
+# The unsigned byte at `index` as an int; IndexError past either end.
+pub fn bytes_index(h: @&ValueHeap, data: Value, index: i64) -> Result<Value, ObjectError>
+    let source: StrView = bytes_of(h, data)?
+    let at: i64 = normalize_index(source.len, index)?
+    match h.int(source.get(at) as i64)
+        Ok(value) => Ok(value)
+        Err(_) => Err(ObjectError.OutOfMemory)
+
+# The byte range from `start` to before `stop`, stepping by `step`.
+pub fn bytes_slice(
+    h: @&ValueHeap, data: Value, start: Option<i64>, stop: Option<i64>, step: i64
+) -> Result<Value, ObjectError>
+    let source: StrView = bytes_of(h, data)?
+    let chosen: Vec<i64> = slice_indices(source.len, start, stop, step)?
+    var out: Vec<u8> = vec_new<u8>()
+    for i in 0..chosen.len
+        if not out.push(source.get(chosen.get(i)))
+            return Err(ObjectError.OutOfMemory)
+    store_bytes(h, out)
+
+# The byte index of the first occurrence of `needle` in `start`..`stop`, or
+# None, as Python's bytes.find takes byte indexes.
+pub fn bytes_find(
+    h: @&ValueHeap,
+    data: Value,
+    needle: Value,
+    start: Option<i64>,
+    stop: Option<i64>
+) -> Result<Option<i64>, ObjectError>
+    let source: StrView = bytes_of(h, data)?
+    let needle_text: StrView = bytes_of(h, needle)?
+    let range: IndexRange = index_range(source.len, start, stop)
+    let window: StrView = source.slice(range.start, range.stop)
+    let at: i64 = window.find(needle_text)
+    if at >= window.len
+        return Ok(None)
+    Ok(Some(range.start + at))
+
+# The bytes split at each occurrence of `sep`, as a list of bytes. An empty
+# separator is BadValue.
+pub fn bytes_split(h: @&ValueHeap, data: Value, sep: Value) -> Result<Value, ObjectError>
+    let source: StrView = bytes_of(h, data)?
+    let separator: StrView = bytes_of(h, sep)?
+    if separator.len == 0
+        return Err(ObjectError.BadValue)
+    var parts: Vec<Value> = vec_new<Value>()
+    var start: i64 = 0
+    loop
+        let rest: StrView = source.skip(start)
+        let at: i64 = rest.find(separator)
+        if at >= rest.len
+            let tail: Value = store_bytes(h, bytes_of_view(rest))?
+            if not parts.push(tail)
+                return Err(ObjectError.OutOfMemory)
+            break
+        let head: Value = store_bytes(h, bytes_of_view(rest.take(at)))?
+        if not parts.push(head)
+            return Err(ObjectError.OutOfMemory)
+        start = start + at + separator.len
+    store_list(h, parts)
+
+# The bytes joining each bytes in `parts` with `sep`.
+pub fn bytes_join(h: @&ValueHeap, sep: Value, parts: Value) -> Result<Value, ObjectError>
+    let separator: StrView = bytes_of(h, sep)?
+    let values: Vec<Value> = iter_values(h, parts)?
+    var out: Vec<u8> = vec_new<u8>()
+    for i in 0..values.len
+        if i > 0
+            push_view_bytes(@&out, separator)
+        push_view_bytes(@&out, bytes_of(h, values.get(i))?)
+    store_bytes(h, out)
+
+# A byte vector holding a copy of `text`.
+fn bytes_of_view(text: StrView) -> Vec<u8>
+    var out: Vec<u8> = vec_new<u8>()
+    push_view_bytes(@&out, text)
+    out
+
+# Append every byte of `text` to `out`.
+fn push_view_bytes(out: @&Vec<u8>, text: StrView)
+    for i in 0..text.len
+        out.push(text.get(i))
+
+# ============================================================================
+# Comparison and shared slice rules
+# ============================================================================
+
+# Python's ordering of two values for sort and comparison: numbers by value,
+# str/bytes lexicographically, tuples element by element. TypeError for
+# values Python cannot order against each other.
+pub fn compare_values(h: @&ValueHeap, first: Value, second: Value) -> Result<Ordering, ObjectError>
+    let a: Value = first
+    let b: Value = second
+    if is_int_like(a)
+        if is_int_like(b)
+            return compare_ints(h, a, b)
+        if is_float_like(b)
+            return compare_floats(h, int_f64(h, a)?, float_payload(h, b)?)
+        return Err(ObjectError.TypeError)
+    if is_float_like(a)
+        if is_int_like(b)
+            return compare_floats(h, float_payload(h, a)?, int_f64(h, b)?)
+        if is_float_like(b)
+            return compare_floats(h, float_payload(h, a)?, float_payload(h, b)?)
+        return Err(ObjectError.TypeError)
+    match a.as_obj_id()
+        Some(left) =>
+            match b.as_obj_id()
+                Some(right) =>
+                    if left.kind() != right.kind()
+                        return Err(ObjectError.TypeError)
+                    match left.kind()
+                        Str => Ok(text_of(h, a)?.cmp(text_of(h, b)?))
+                        Bytes => Ok(bytes_of(h, a)?.cmp(bytes_of(h, b)?))
+                        Tuple => compare_tuples(h, a, b)
+                        _ => Err(ObjectError.TypeError)
+                None => Err(ObjectError.TypeError)
+        None => Err(ObjectError.TypeError)
+
+# Compare two int-like values by their arbitrary-precision magnitude.
+fn compare_ints(h: @&ValueHeap, a: Value, b: Value) -> Result<Ordering, ObjectError>
+    let left: BigInt = int_bigint(h, a)?
+    let right: BigInt = int_bigint(h, b)?
+    Ok(left.cmp(@right))
+
+# Compare two f64s, where NaN sorts before every number and equals itself.
+fn compare_floats(h: @&ValueHeap, a: f64, b: f64) -> Result<Ordering, ObjectError>
+    if a < b
+        return Ok(Ordering.Less)
+    if a > b
+        return Ok(Ordering.Greater)
+    Ok(Ordering.Equal)
+
+# Compare two tuples element by element, a prefix sorting first.
+fn compare_tuples(h: @&ValueHeap, a: Value, b: Value) -> Result<Ordering, ObjectError>
+    let left: Vec<Value> = tuple_items(h, a)?
+    let right: Vec<Value> = tuple_items(h, b)?
+    var n: i64 = left.len
+    if right.len < n
+        n = right.len
+    for i in 0..n
+        match compare_values(h, left.get(i), right.get(i))?
+            Less => return Ok(Ordering.Less)
+            Greater => return Ok(Ordering.Greater)
+            Equal => pass
+    if left.len < right.len
+        return Ok(Ordering.Less)
+    if left.len > right.len
+        return Ok(Ordering.Greater)
+    Ok(Ordering.Equal)
+
+# True for a small int, a heap Int or a bool.
+fn is_int_like(value: Value) -> bool
+    if value.is_small_int()
+        return true
+    match value.as_obj_id()
+        Some(id) => id.kind() == ObjKind.Int or id.kind() == ObjKind.Bool
+        None => false
+
+# True for a heap Float.
+fn is_float_like(value: Value) -> bool
+    match value.as_obj_id()
+        Some(id) => id.kind() == ObjKind.Float
+        None => false
+
+# Any int-like value as a BigInt; TypeError for anything else.
+fn int_bigint(h: @&ValueHeap, value: Value) -> Result<BigInt, ObjectError>
+    match value.as_small_int()
+        Some(n) => return Ok(bigint_from_i64(n))
+        None => pass
+    match value.as_obj_id()
+        Some(id) =>
+            match view(h).deref(value)
+                Some(object) =>
+                    match *object
+                        Int(n) => Ok(n.clone())
+                        Bool(flag) => Ok(bigint_from_i64(if flag then 1 else 0))
+                        _ => Err(ObjectError.TypeError)
+                None => Err(ObjectError.TypeError)
+        None => Err(ObjectError.TypeError)
+
+# Any int-like value as an f64.
+fn int_f64(h: @&ValueHeap, value: Value) -> Result<f64, ObjectError>
+    match value.as_small_int()
+        Some(n) => return Ok(n as f64)
+        None => pass
+    match value.as_obj_id()
+        Some(id) =>
+            match view(h).deref(value)
+                Some(object) =>
+                    match *object
+                        Int(n) => match n.to_i64()
+                            Some(small) => Ok(small as f64)
+                            None => Err(ObjectError.TypeError)
+                        Bool(flag) => Ok(if flag then 1.0 else 0.0)
+                        _ => Err(ObjectError.TypeError)
+                None => Err(ObjectError.TypeError)
+        None => Err(ObjectError.TypeError)
+
+# The f64 a Float payload holds.
+fn float_payload(h: @&ValueHeap, value: Value) -> Result<f64, ObjectError>
+    match view(h).deref(value)
+        Some(object) =>
+            match *object
+                Float(f) => Ok(f)
+                _ => Err(ObjectError.TypeError)
+        None => Err(ObjectError.TypeError)
+
+# A resolved slice: the first and one-past-last indexes and the step.
+struct SliceBounds
+    start: i64
+    stop: i64
+    step: i64
+
+# A resolved index window [start, stop).
+struct IndexRange
+    start: i64
+    stop: i64
+
+# CPython's slice normalization: bounds are clamped to the collection and a
+# negative step walks down to its stop. None means Python's default.
+fn normalize_slice(
+    length: i64, start: Option<i64>, stop: Option<i64>, step: i64
+) -> Option<SliceBounds>
+    if step == 0
+        return None
+    var first: i64 = if step > 0 then 0 else length - 1
+    var last: i64 = if step > 0 then length else 0 - 1
+    match start
+        Some(n) =>
+            first = n
+            if first < 0
+                first += length
+        None => pass
+    match stop
+        Some(n) =>
+            last = n
+            if last < 0
+                last += length
+        None => pass
+    if step > 0
+        if first < 0
+            first = 0
+        if first > length
+            first = length
+        if last < 0
+            last = 0
+        if last > length
+            last = length
+    else
+        if first < 0
+            first = 0 - 1
+        if first >= length
+            first = length - 1
+        if last < 0
+            last = 0 - 1
+        if last >= length
+            last = length - 1
+    Some(SliceBounds { start: first, stop: last, step: step })
+
+# The indexes a slice selects, in order.
+fn slice_indices(
+    length: i64, start: Option<i64>, stop: Option<i64>, step: i64
+) -> Result<Vec<i64>, ObjectError>
+    let bounds: SliceBounds = match normalize_slice(length, start, stop, step)
+        Some(resolved) => resolved
+        None => return Err(ObjectError.BadValue)
+    var out: Vec<i64> = vec_new<i64>()
+    var i: i64 = bounds.start
+    if bounds.step > 0
+        while i < bounds.stop
+            if not out.push(i)
+                return Err(ObjectError.OutOfMemory)
+            i += bounds.step
+    else
+        while i > bounds.stop
+            if not out.push(i)
+                return Err(ObjectError.OutOfMemory)
+            i += bounds.step
+    Ok(out)
+
+# The start and stop CPython's index() and find() use: negative bounds count
+# from the end, then clamp to 0..length.
+fn index_range(length: i64, start: Option<i64>, stop: Option<i64>) -> IndexRange
+    var first: i64 = 0
+    var last: i64 = length
+    match start
+        Some(n) =>
+            first = n
+            if first < 0
+                first += length
+        None => pass
+    match stop
+        Some(n) =>
+            last = n
+            if last < 0
+                last += length
+        None => pass
+    if first < 0
+        first = 0
+    if first > length
+        first = length
+    if last < 0
+        last = 0
+    if last > length
+        last = length
+    IndexRange { start: first, stop: last }
+
+# A negative index counts from the end; IndexError when it still names no
+# position.
+fn normalize_index(length: i64, index: i64) -> Result<i64, ObjectError>
+    var at: i64 = index
+    if at < 0
+        at += length
+    if at < 0 or at >= length
+        return Err(ObjectError.IndexError)
+    Ok(at)
+
+# Where list.insert puts an item: negative counts from the end, both ends
+# clamp.
+fn insertion_index(length: i64, index: i64) -> i64
+    var at: i64 = index
+    if at < 0
+        at += length
+    if at < 0
+        return 0
+    if at > length
+        return length
+    at
+
+# ============================================================================
+# UTF-8 text helpers
+# ============================================================================
+
+# The number of code points in well-formed UTF-8 `text`.
+fn utf8_count(text: StrView) -> i64
+    let span: Span<u8> = span_from_strview(text)
+    var at: i64 = 0
+    var n: i64 = 0
+    while at < text.len
+        at += utf8_unit_at(span, at).len
+        n += 1
+    n
+
+# The byte offset of every code point in `text`, in order.
+fn code_point_offsets(text: StrView) -> Result<Vec<i64>, ObjectError>
+    let span: Span<u8> = span_from_strview(text)
+    var offsets: Vec<i64> = vec_new<i64>()
+    var at: i64 = 0
+    while at < text.len
+        if not offsets.push(at)
+            return Err(ObjectError.OutOfMemory)
+        at += utf8_unit_at(span, at).len
+    Ok(offsets)
+
+# The one-code-point str beginning at byte offset `at`.
+fn code_point_text(h: @&ValueHeap, text: StrView, at: i64) -> Result<Value, ObjectError>
+    let unit: Utf8Unit = utf8_unit_at(span_from_strview(text), at)
+    store_string(h, text.slice(at, at + unit.len))
+
+# Append `cp` to `out` as UTF-8.
+fn push_code_point(out: @&String, cp: u32)
+    if cp < 0x80
+        out.push(cp as u8)
+    else if cp < 0x800
+        out.push(0xC0 | ((cp >> 6) as u8))
+        out.push(0x80 | ((cp & 0x3F) as u8))
+    else if cp < 0x10000
+        out.push(0xE0 | ((cp >> 12) as u8))
+        out.push(0x80 | (((cp >> 6) & 0x3F) as u8))
+        out.push(0x80 | ((cp & 0x3F) as u8))
+    else
+        out.push(0xF0 | ((cp >> 18) as u8))
+        out.push(0x80 | (((cp >> 12) & 0x3F) as u8))
+        out.push(0x80 | (((cp >> 6) & 0x3F) as u8))
+        out.push(0x80 | ((cp & 0x3F) as u8))
+
+# ============================================================================
+# Value rendering
+# ============================================================================
+
+# Python's repr of any value: scalars from the value model, containers
+# rendered element by element.
+pub fn value_repr(h: @&ValueHeap, value: Value) -> Result<String, ObjectError>
+    if value.is_small_int()
+        match value.as_small_int()
+            Some(n) => return Ok(string_from_i64(n))
+            None => return Err(ObjectError.TypeError)
+    match value.as_obj_id()
+        Some(id) =>
+            match id.kind()
+                List => container_repr(h, value, "[", "]")
+                Tuple => tuple_repr(h, value)
+                Dict => dict_repr(h, value)
+                Set => container_repr(h, value, "{", "}")
+                _ =>
+                    match value.to_repr(view(h))
+                        Ok(text) => Ok(text)
+                        Err(_) => Err(ObjectError.TypeError)
+        None => Err(ObjectError.TypeError)
+
+# "open" + elements joined by ", " + "close".
+fn container_repr(
+    h: @&ValueHeap, value: Value, open: StrView, close: StrView
+) -> Result<String, ObjectError>
+    let items: Vec<Value> = match value.as_obj_id()
+        Some(id) =>
+            if id.kind() == ObjKind.List or id.kind() == ObjKind.Set
+                copy_items(h, value, id.kind())?
+            else
+                return Err(ObjectError.TypeError)
+        None => return Err(ObjectError.TypeError)
+    var out: String = string_new()
+    out.push_str(open)
+    for i in 0..items.len
+        if i > 0
+            out.push_str(", ")
+        out.push_str(value_repr(h, items.get(i))?.as_view())
+    out.push_str(close)
+    Ok(out)
+
+# Python's tuple repr, with the trailing comma a one-tuple needs.
+fn tuple_repr(h: @&ValueHeap, value: Value) -> Result<String, ObjectError>
+    let items: Vec<Value> = tuple_items(h, value)?
+    var out: String = string_new()
+    out.push('(')
+    for i in 0..items.len
+        if i > 0
+            out.push_str(", ")
+        out.push_str(value_repr(h, items.get(i))?.as_view())
+    if items.len == 1
+        out.push(',')
+    out.push(')')
+    Ok(out)
+
+# Python's dict repr, in insertion order.
+fn dict_repr(h: @&ValueHeap, value: Value) -> Result<String, ObjectError>
+    let entries: Vec<DictEntry> = dict_entries(h, value)?
+    var out: String = string_new()
+    out.push('{')
+    for i in 0..entries.len
+        if i > 0
+            out.push_str(", ")
+        out.push_str(value_repr(h, entries.get(i).key)?.as_view())
+        out.push_str(": ")
+        out.push_str(value_repr(h, entries.get(i).value)?.as_view())
+    out.push('}')
+    Ok(out)
+
+# ============================================================================
+# Type and attribute lookup
+# ============================================================================
+
+# One attribute a type's dict holds. `value` is whatever the class definition
+# stored: a function, a descriptor or a plain value.
+struct Attribute
+    name: String
+    value: Value
+
+# One type: its name, bases, cached C3 MRO and class dict.
+struct TypeInfo
+    name: String
+    bases: Vec<i64>
+    mro: Vec<i64>
+    attributes: Vec<Attribute>
+
+# Free the attribute names a type owns; a Vec frees its buffer, not its
+# elements.
+impl Drop for TypeInfo
+    fn drop(self: @&TypeInfo)
+        let base: *Attribute = self.attributes.as_ptr()
+        let count: i64 = self.attributes.len
+        self.attributes.len = 0
+        for i in 0..count
+            let attribute: Attribute = ptr_read<Attribute>(base + i)
+
+# The builtin types and any user type added later, with their MROs and class
+# dicts. The table owns its names; `add_type` appends.
+pub struct TypeTable
+    types: Vec<TypeInfo>
+
+# A table holding the 14 builtin types, each with `object` as its last base
+# (and `bool` with `int` between).
+pub fn type_table_new() -> TypeTable
+    var types: Vec<TypeInfo> = vec_new<TypeInfo>()
+    types.push(builtin_type("int", TYPE_INT))
+    types.push(builtin_type("float", TYPE_FLOAT))
+    types.push(builtin_type("str", TYPE_STR))
+    types.push(builtin_type("bytes", TYPE_BYTES))
+    types.push(builtin_type("tuple", TYPE_TUPLE))
+    types.push(builtin_type("list", TYPE_LIST))
+    types.push(builtin_type("dict", TYPE_DICT))
+    types.push(builtin_type("set", TYPE_SET))
+    types.push(builtin_type("function", TYPE_FUNCTION))
+    types.push(builtin_type("type", TYPE_TYPE))
+    types.push(builtin_type("generator", TYPE_GENERATOR))
+    types.push(builtin_type("NoneType", TYPE_NONE))
+    types.push(bool_type())
+    types.push(object_type())
+    TypeTable { types: types }
+
+# A builtin type at `index` whose only base is `object`.
+fn builtin_type(name: StrView, index: i64) -> TypeInfo
+    var bases: Vec<i64> = vec_new<i64>()
+    bases.push(TYPE_OBJECT)
+    var mro: Vec<i64> = vec_new<i64>()
+    mro.push(index)
+    mro.push(TYPE_OBJECT)
+    TypeInfo {
+        name: string_from(name),
+        bases: bases,
+        mro: mro,
+        attributes: vec_new<Attribute>(),
+    }
+
+# bool: bases [int], MRO [bool, int, object].
+fn bool_type() -> TypeInfo
+    var bases: Vec<i64> = vec_new<i64>()
+    bases.push(TYPE_INT)
+    var mro: Vec<i64> = vec_new<i64>()
+    mro.push(TYPE_BOOL)
+    mro.push(TYPE_INT)
+    mro.push(TYPE_OBJECT)
+    TypeInfo {
+        name: string_from("bool"),
+        bases: bases,
+        mro: mro,
+        attributes: vec_new<Attribute>(),
+    }
+
+# object: no bases, MRO [object].
+fn object_type() -> TypeInfo
+    var mro: Vec<i64> = vec_new<i64>()
+    mro.push(TYPE_OBJECT)
+    TypeInfo {
+        name: string_from("object"),
+        bases: vec_new<i64>(),
+        mro: mro,
+        attributes: vec_new<Attribute>(),
+    }
+
+# Free every type's own allocations.
+impl Drop for TypeTable
+    fn drop(self: @&TypeTable)
+        let base: *TypeInfo = self.types.as_ptr()
+        let count: i64 = self.types.len
+        self.types.len = 0
+        for i in 0..count
+            let info: TypeInfo = ptr_read<TypeInfo>(base + i)
+
+impl TypeTable
+    # The table index of `value`'s type. A kind's index is its ObjKind number,
+    # so a small int is int.
+    pub fn type_index(self: @TypeTable, value: Value) -> i64
+        match value.as_small_int()
+            Some(_) => return TYPE_INT
+            None => pass
+        match value.as_obj_id()
+            Some(id) => (id.kind() as u8) as i64
+            None => 0 - 1
+
+    # The type at `index`, for a caller that checked the index. The table
+    # owns the storage, so reading through its pointer cannot dangle.
+    fn type_ptr(self: @TypeTable, index: i64) -> *TypeInfo
+        self.types.as_ptr() + index
+
+    # The name of `value`'s type, as Python's `type(x).__name__` gives it.
+    pub fn type_name(self: @TypeTable, value: Value) -> Result<StrView, ObjectError>
+        let index: i64 = self.type_index(value)
+        if index < 0 or index >= self.types.len
+            return Err(ObjectError.TypeError)
+        let info: *TypeInfo = self.type_ptr(index)
+        Ok(info.name.as_view())
+
+    # The name of the type at `index`.
+    pub fn index_name(self: @TypeTable, index: i64) -> Result<StrView, ObjectError>
+        if index < 0 or index >= self.types.len
+            return Err(ObjectError.TypeError)
+        let info: *TypeInfo = self.type_ptr(index)
+        Ok(info.name.as_view())
+
+    # A copy of the type's MRO, most-derived first.
+    pub fn mro_of(self: @TypeTable, index: i64) -> Option<Vec<i64>>
+        if index < 0 or index >= self.types.len
+            return None
+        let info: *TypeInfo = self.type_ptr(index)
+        var out: Vec<i64> = vec_new<i64>()
+        for i in 0..info.mro.len
+            out.push(info.mro.get(i))
+        Some(out)
+
+    # The value `name` resolves to on `value`'s type, searching its MRO;
+    # AttributeError when no type in the chain has it. Instance dicts and
+    # descriptors arrive with the class card; the builtin values carry
+    # neither.
+    pub fn lookup_attr(
+        self: @TypeTable, value: Value, name: StrView
+    ) -> Result<Value, ObjectError>
+        let index: i64 = self.type_index(value)
+        if index < 0 or index >= self.types.len
+            return Err(ObjectError.TypeError)
+        self.lookup_on(index, name)
+
+    # The value `name` resolves to on the type at `index`, searching its MRO.
+    pub fn lookup_on(
+        self: @TypeTable, index: i64, name: StrView
+    ) -> Result<Value, ObjectError>
+        if index < 0 or index >= self.types.len
+            return Err(ObjectError.TypeError)
+        let info: *TypeInfo = self.type_ptr(index)
+        for m in 0..info.mro.len
+            let base: *TypeInfo = self.type_ptr(info.mro.get(m))
+            for i in 0..base.attributes.len
+                let attribute: *Attribute = base.attributes.get_ptr(i)
+                if attribute.name.eq(name)
+                    return Ok(attribute.value)
+        Err(ObjectError.AttributeError)
+
+    # Set `name` to `value` in the type's class dict, replacing a value the
+    # name already holds.
+    pub fn set_attr(
+        self: @&TypeTable, index: i64, name: StrView, value: Value
+    ) -> Result<(), ObjectError>
+        if index < 0 or index >= self.types.len
+            return Err(ObjectError.TypeError)
+        let info: *TypeInfo = self.types.get_ptr(index)
+        for i in 0..info.attributes.len
+            let attribute: *Attribute = info.attributes.get_ptr(i)
+            if attribute.name.eq(name)
+                info.attributes.set(i, Attribute { name: string_from(name), value: value })
+                return Ok(())
+        if not info.attributes.push(Attribute { name: string_from(name), value: value })
+            return Err(ObjectError.OutOfMemory)
+        Ok(())
+
+    # Add a type named `name` with `bases` and the C3 MRO their linearisations
+    # merge to; TypeError when the hierarchy is inconsistent. No bases means
+    # `object`. Returns the new table index.
+    pub fn add_type(
+        self: @&TypeTable, name: StrView, bases: Vec<i64>
+    ) -> Result<i64, ObjectError>
+        var actual: Vec<i64> = vec_new<i64>()
+        for i in 0..bases.len
+            let base: i64 = bases.get(i)
+            if base < 0 or base >= self.types.len
+                return Err(ObjectError.TypeError)
+            if not actual.push(base)
+                return Err(ObjectError.OutOfMemory)
+        if actual.len == 0
+            if not actual.push(TYPE_OBJECT)
+                return Err(ObjectError.OutOfMemory)
+        let index: i64 = self.types.len
+        # The pool holds each base's MRO followed by the bases themselves; a
+        # sequence is a start and length into it.
+        var pool: Vec<i64> = vec_new<i64>()
+        var seqs: Vec<SeqRef> = vec_new<SeqRef>()
+        for i in 0..actual.len
+            let base: i64 = actual.get(i)
+            let info: *TypeInfo = self.types.get_ptr(base)
+            let start: i64 = pool.len
+            for j in 0..info.mro.len
+                if not pool.push(info.mro.get(j))
+                    return Err(ObjectError.OutOfMemory)
+            if not seqs.push(SeqRef { start: start, len: pool.len - start })
+                return Err(ObjectError.OutOfMemory)
+        let start: i64 = pool.len
+        for i in 0..actual.len
+            if not pool.push(actual.get(i))
+                return Err(ObjectError.OutOfMemory)
+        if not seqs.push(SeqRef { start: start, len: pool.len - start })
+            return Err(ObjectError.OutOfMemory)
+        let merged: Vec<i64> = c3_merge(@pool, @seqs)?
+        var mro: Vec<i64> = vec_new<i64>()
+        if not mro.push(index)
+            return Err(ObjectError.OutOfMemory)
+        for i in 0..merged.len
+            if not mro.push(merged.get(i))
+                return Err(ObjectError.OutOfMemory)
+        if not self.types.push(TypeInfo {
+            name: string_from(name),
+            bases: actual,
+            mro: mro,
+            attributes: vec_new<Attribute>(),
+        })
+            return Err(ObjectError.OutOfMemory)
+        Ok(index)
+
+# A sequence in the C3 merge pool: its first element and remaining length.
+struct SeqRef
+    start: i64
+    len: i64
+
+# C3 linearisation's merge: repeatedly take the first head that appears in no
+# sequence's tail, then drop it from every head, until the pool is consumed.
+fn c3_merge(pool: @Vec<i64>, input: @Vec<SeqRef>) -> Result<Vec<i64>, ObjectError>
+    var seqs: Vec<SeqRef> = vec_new<SeqRef>()
+    for i in 0..input.len
+        if not seqs.push(input.get(i))
+            return Err(ObjectError.OutOfMemory)
+    var out: Vec<i64> = vec_new<i64>()
+    loop
+        if all_sequences_empty(@seqs)
+            return Ok(out)
+        var chosen: i64 = 0 - 1
+        for i in 0..seqs.len
+            let seq: SeqRef = seqs.get(i)
+            if seq.len == 0
+                continue
+            let head: i64 = pool.get(seq.start)
+            if not head_in_a_tail(pool, @seqs, head)
+                chosen = head
+                break
+        if chosen < 0
+            return Err(ObjectError.TypeError)
+        if not out.push(chosen)
+            return Err(ObjectError.OutOfMemory)
+        for i in 0..seqs.len
+            let seq: SeqRef = seqs.get(i)
+            if seq.len > 0 and pool.get(seq.start) == chosen
+                seqs.set(i, SeqRef { start: seq.start + 1, len: seq.len - 1 })
+
+# True when every merge sequence is consumed.
+fn all_sequences_empty(seqs: @Vec<SeqRef>) -> bool
+    for i in 0..seqs.len
+        if seqs.get(i).len > 0
+            return false
+    true
+
+# True when `head` appears after the head of some sequence.
+fn head_in_a_tail(pool: @Vec<i64>, seqs: @Vec<SeqRef>, head: i64) -> bool
+    for i in 0..seqs.len
+        let seq: SeqRef = seqs.get(i)
+        for j in 1..seq.len
+            if pool.get(seq.start + j) == head
+                return true
+    false
+
+# ============================================================================
+# Heap storage helpers
+# ============================================================================
+
+# The heap as a shared borrow, the form the value model's readers take.
+fn view(h: @&ValueHeap) -> @ValueHeap
+    @*h
+
+# Store a list; the value model's only allocation failure is memory.
+fn store_list(h: @&ValueHeap, items: Vec<Value>) -> Result<Value, ObjectError>
+    match h.list(items)
+        Ok(value) => Ok(value)
+        Err(_) => Err(ObjectError.OutOfMemory)
+
+# Store a tuple.
+fn store_tuple(h: @&ValueHeap, items: Vec<Value>) -> Result<Value, ObjectError>
+    match h.tuple(items)
+        Ok(value) => Ok(value)
+        Err(_) => Err(ObjectError.OutOfMemory)
+
+# Store a dict.
+fn store_dict(h: @&ValueHeap, entries: Vec<DictEntry>) -> Result<Value, ObjectError>
+    match h.dict(entries)
+        Ok(value) => Ok(value)
+        Err(_) => Err(ObjectError.OutOfMemory)
+
+# Store a set.
+fn store_set(h: @&ValueHeap, items: Vec<Value>) -> Result<Value, ObjectError>
+    match h.set(items)
+        Ok(value) => Ok(value)
+        Err(_) => Err(ObjectError.OutOfMemory)
+
+# Store a str copied from `text`.
+fn store_string(h: @&ValueHeap, text: StrView) -> Result<Value, ObjectError>
+    match h.string(text)
+        Ok(value) => Ok(value)
+        Err(_) => Err(ObjectError.OutOfMemory)
+
+# Store bytes that own their buffer.
+fn store_bytes(h: @&ValueHeap, data: Vec<u8>) -> Result<Value, ObjectError>
+    match h.bytes(data)
+        Ok(value) => Ok(value)
+        Err(_) => Err(ObjectError.OutOfMemory)
