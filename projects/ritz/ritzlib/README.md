@@ -134,6 +134,7 @@ pub fn main() -> i32
 | `str.ritz` | `ritzlib.str` | byte predicates and the libc memory symbols |
 | `string.ritz` | `ritzlib.string` | Owned string type |
 | `strview.ritz` | `ritzlib.strview` | Zero-copy string view |
+| `suggest.ritz` | `ritzlib.suggest` | Edit distance and closest-match suggestions. |
 | `sys.ritz` | `ritzlib.sys` | System call wrappers |
 | `term.ritz` | `ritzlib.term` | Terminal attributes and size (Linux termios) -> Result |
 | `termsession.ritz` | `ritzlib.termsession` | Raw mode (Linux and Harland), keys with the Escape timeout, escape output |
