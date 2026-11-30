@@ -147,6 +147,9 @@ ABI = {
     # walk, which keeps an untrusted name under its directory
     # (ritzlib.confined, #5234). The path is NUL-terminated, a syscall path.
     "Openat": 257, "Mkdirat": 258,
+    # SysfsRegister (233): one process owns a /sys prefix and serves reads
+    # under it over IPC (#5097, fs/sysservice.ritz).
+    "SysfsRegister": 233,
     "Smp": 254,
     # The smp-user boot test (AGAST #4881): one forwarded, one SYS_LOCAL.
     "SmpUser": 253, "SmpUserLocal": 252,
@@ -169,7 +172,7 @@ DISPATCHED = {
     "Stat", "Fstat", "SmpUser", "SmpUserLocal", "Getdents64",
     "Rmdir", "Unlink", "Pipe", "SpawnIo",
     "WaitNohang", "Kill", "Nanosleep", "ClockGettime", "Rename",
-    "GetRandom", "Openat", "Mkdirat",
+    "GetRandom", "Openat", "Mkdirat", "SysfsRegister",
 }
 
 

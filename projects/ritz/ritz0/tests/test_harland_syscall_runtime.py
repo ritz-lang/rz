@@ -75,6 +75,8 @@ AREAS = {
         "sys_cap_derive_handler", "sys_cap_info_handler", "sys_cap_check_handler",
         "sys_shm_map_handler",  # ShmMap (227), #4717
     ],
+    # SysfsRegister (233): a service registers a /sys prefix.
+    "sysfs": ["sys_sysfs_register_handler"],
     "memory": [
         "alloc_user_stack", "free_user_stack", "sys_mmap_impl", "sys_munmap_impl",
         "sys_mmap_handler", "sys_munmap_handler",
@@ -264,8 +266,9 @@ def test_table_registers_handlers_imported_from_their_area():
     # Unlink (84, 87, #4957); 58 with Pipe and SpawnIo (29, 90, #4955); 59
     # with DrvNotifyWait (231, #4876); 64 with WaitNohang, Kill, Nanosleep,
     # ClockGettime (91-94) and Rename (82, #4959); 65 with GetRandom (232,
-    # the kernel CSPRNG); 67 with Openat (257) and Mkdirat (258, #5234).
-    assert len(regs) == 67, regs
+    # the kernel CSPRNG); 67 with Openat (257) and Mkdirat (258, #5234);
+    # 68 with SysfsRegister (233, the /sys service mount).
+    assert len(regs) == 68, regs
     for _, handler in regs:
         owner = [a for a, fns in AREAS.items() if handler in fns]
         assert len(owner) == 1, f"{handler} is defined in no area module"

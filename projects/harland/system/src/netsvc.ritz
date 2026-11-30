@@ -75,15 +75,18 @@ import driver_abi.spsc { FrameBytes }
 import driver_abi.wait { WaitEvent, WaitSource, EVENT_DATA, EVENT_SPACE, EVENT_PEER_CLOSE, EVENT_DRIVER_GONE }
 import nic.nic { Nic, IrqOn, RxFrame, TxFrame }
 import netstack.ethernet { MacAddr, EtherType, EthRx, SendError, ETH_PAYLOAD_OFF, eth_demux }
-import netstack.arp { ArpOp, ArpRx, ArpLearn, ArpSend, ArpEvent, ArpTable, ARP_HOP_CAP, arp_parse, arp_request_write, arp_reply_write, arp_should_reply, arp_broadcast_mac }
+import netstack.arp { ArpOp, ArpRx, ArpLearn, ArpSend, ArpEvent, ArpTable, ArpEntryView, ARP_HOP_CAP, arp_parse, arp_request_write, arp_reply_write, arp_should_reply, arp_broadcast_mac }
 import netstack.ipv4 { Ipv4Config, Ipv4Rx, IpProto, IPV4_HEADER_MIN, IPV4_BROADCAST, DHCP_SERVER_PORT, DHCP_CLIENT_PORT, ipv4_parse, ipv4_next_hop }
 import netstack.icmp { IcmpRx, IcmpType, icmp_parse, icmp_should_reply, icmp_reply_next_hop, icmp_echo_reply_frame_write, icmp_echo_request_frame_write }
 import netstack.udp { UdpRx, UDP_HEADER_LEN, udp_parse, udp_frame_write }
 import netstack.dhcp { DhcpClient, DhcpStep, DhcpSend, DhcpRecord, DhcpTx, DhcpLease, DNS_SERVER_MAX }
-import netstack.app { AppPorts, AppOwner, AppReq, BindError, APP_ATTACH_CAP, APP_EBADF, APP_EEXIST, APP_EINVAL, APP_EIO, APP_ENFILE, APP_ENOSYS, app_request }
+import netstack.app { AppPorts, AppOwner, AppReq, PortView, BindError, APP_ATTACH_CAP, APP_EBADF, APP_EEXIST, APP_EINVAL, APP_EIO, APP_ENFILE, APP_ENOSYS, app_request }
 import net_abi.app { AppDesc, APP_DEPTH, APP_SLOT, EV_DATAGRAM, EV_PING_REPLY, EV_BOUND, EV_CLOSED, EV_ERROR, PING_DEADLINE_MS }
 import libnet.ring { AppConsumer, AppProducer, AppPoll, AppTake, AppPublish, AppBytes, app_req_ring, app_ev_ring }
 import ritzlib.span
+import ritzlib.strview { StrView }
+import ritzlib.fmt.digits { fmt_u64_into }
+import sys_abi.sys { SysHeader, SYS_MAGIC, SYS_STATE_REQUEST, SYS_STATE_DONE, SYS_OP_OPEN, SYS_OP_STAT, SYS_OP_LIST, SYS_KIND_FILE, SYS_KIND_DIR, SYS_E_NOENT, SYS_E_NOTDIR, SYS_E_ISDIR, SYS_E_INVAL, SYS_REPLY_MAX, sys_header_at, sys_path_ptr, sys_reply_ptr }
 
 # The pending-TX queue's depth: one virtio posted pool (RING2_NET.md
 # "Ethernet demux").
@@ -149,10 +152,12 @@ pub struct ArpWait
 
 pub struct NetCounters
     rx_frames: u64                   # handed out by the NIC
+    rx_bytes: u64                    # their Ethernet-frame bytes
     rx_rejects: u64                  # bad frames before the stack (the seat's slots)
     rx_drops: u64                    # dropped by a protocol check
     udp_unbound: u64                 # UDP for a port no one serves
     tx_frames: u64                   # submitted to the NIC
+    tx_bytes: u64                    # their Ethernet-frame bytes
     tx_copies: u64                   # of those, copied into the NIC's buffer (not built in it)
     tx_queued: u64                   # sends that waited on the pending-TX queue
     send_fails: u64                  # sends that failed to their caller
@@ -349,7 +354,7 @@ impl<N: Nic> NetSvc<N>
         self.rand = seed
         if self.rand == 0
             self.rand = 0x6E657464           # "netd": xorshift needs a non-zero state
-        self.counters = NetCounters { rx_frames: 0, rx_rejects: 0, rx_drops: 0, udp_unbound: 0, tx_frames: 0, tx_copies: 0, tx_queued: 0, send_fails: 0, arp_drops: 0 }
+        self.counters = NetCounters { rx_frames: 0, rx_bytes: 0, rx_rejects: 0, rx_drops: 0, udp_unbound: 0, tx_frames: 0, tx_bytes: 0, tx_copies: 0, tx_queued: 0, send_fails: 0, arp_drops: 0 }
 
     # The ready state (RING2_NET.md "Frame seat"): the rings are mapped and
     # the wait is about to be installed; publish the cleared record,
@@ -368,6 +373,7 @@ impl<N: Nic> NetSvc<N>
     # as an RX frame does.
     pub fn rx_frame(self: @&NetSvc<N>, frame: [u8], now: u64)
         self.counters.rx_frames += 1
+        self.counters.rx_bytes += frame.len as u64
         self.on_frame(frame, now)
 
     # A TX buffer the NIC handed out before the handoff (netd's seat half
@@ -536,6 +542,7 @@ impl<N: Nic> NetSvc<N>
             self.counters.tx_copies += 1
         self.nic.tx_submit(t, frame.len as u32)
         self.counters.tx_frames += 1
+        self.counters.tx_bytes += frame.len as u64
 
     # ------------------------------------------------------------------
     # The send side
@@ -689,6 +696,7 @@ impl<N: Nic> NetSvc<N>
     # after.
     fn rx_take(self: @&NetSvc<N>, f: RxFrame, now: u64)
         self.counters.rx_frames += 1
+        self.counters.rx_bytes += f.bytes.len as u64
         self.on_frame(f.bytes, now)
         self.nic.rx_release(f)
         self.rx_batch += 1
@@ -1245,3 +1253,250 @@ impl<N: Nic> NetSvc<N>
         x = x ^ (x << 5)
         self.rand = x
         x
+
+    # ------------------------------------------------------------------
+    # /sys/net: what this service owns, as the kernel's mount reads it
+    # The kernel forwards one request per call; these are
+    # the pure formatters, host-tested in test/test_netsvc.ritz.
+    # ------------------------------------------------------------------
+
+    # What `path` names under /sys/net. Root and If are directories; the
+    # rest are one-value files.
+    pub fn sys_get(self: @&NetSvc<N>, path: StrView, out: [u8], now: u64) -> SysLookup
+        match sys_node(path)
+            SysNode.Root => SysLookup.Dir
+            SysNode.If => SysLookup.Dir
+            SysNode.Arp => SysLookup.File(self.sys_fmt_arp(out, now))
+            SysNode.Sockets => SysLookup.File(self.sys_fmt_sockets(out))
+            SysNode.Field(f) => SysLookup.File(self.sys_fmt_field(f, out))
+            SysNode.Missing => SysLookup.Missing
+
+    # The one-level listing of the directory `path` (a trailing '/' marks a
+    # child directory), or NotDir for a file and Missing for no object.
+    pub fn sys_list(self: @&NetSvc<N>, path: StrView, out: [u8], now: u64) -> SysLookup
+        match sys_node(path)
+            SysNode.Root => SysLookup.Listing(sys_put_str(out, 0, "eth0/\narp\nsockets\n"))
+            SysNode.If => SysLookup.Listing(sys_put_str(out, 0, "addr\nmac\nrx_packets\ntx_packets\nrx_bytes\ntx_bytes\ndrops\n"))
+            SysNode.Arp => SysLookup.NotDir
+            SysNode.Sockets => SysLookup.NotDir
+            SysNode.Field(_) => SysLookup.NotDir
+            SysNode.Missing => SysLookup.Missing
+
+    fn sys_fmt_field(self: @&NetSvc<N>, f: IfField, out: [u8]) -> i64
+        match f
+            IfField.Addr =>
+                let at: i64 = sys_put_ip(out, 0, self.address().unwrap_or(0))
+                sys_put_byte(out, at, 10)
+            IfField.Mac =>
+                let at: i64 = sys_put_mac(out, 0, self.link.mac)
+                sys_put_byte(out, at, 10)
+            IfField.RxPackets => sys_put_u64_line(out, self.counters.rx_frames)
+            IfField.TxPackets => sys_put_u64_line(out, self.counters.tx_frames)
+            IfField.RxBytes => sys_put_u64_line(out, self.counters.rx_bytes)
+            IfField.TxBytes => sys_put_u64_line(out, self.counters.tx_bytes)
+            IfField.Drops =>
+                let drops: u64 = self.counters.rx_rejects + self.counters.rx_drops + self.counters.arp_drops + self.counters.send_fails
+                sys_put_u64_line(out, drops)
+
+    # "ip mac\n" per learned, unexpired neighbour.
+    fn sys_fmt_arp(self: @&NetSvc<N>, out: [u8], now: u64) -> i64
+        var views: [64]ArpEntryView          # ARP_CACHE_CAP
+        let n: i64 = self.arp.entries(@views, now)
+        var at: i64 = 0
+        for i in 0..n
+            at = sys_put_ip(out, at, views[i].ip)
+            at = sys_put_byte(out, at, ' ')
+            at = sys_put_mac(out, at, views[i].mac)
+            at = sys_put_byte(out, at, 10)
+        at
+
+    # "port handle att\n" per live UDP endpoint.
+    fn sys_fmt_sockets(self: @&NetSvc<N>, out: [u8]) -> i64
+        var at: i64 = 0
+        var nth: i64 = 0
+        loop
+            let ep: PortView = match self.ports.live_endpoint(nth)
+                Some(v) => v
+                None => break
+            at = sys_put_u64(out, at, ep.port as u64)
+            at = sys_put_byte(out, at, ' ')
+            at = sys_put_u64(out, at, ep.handle as u64)
+            at = sys_put_byte(out, at, ' ')
+            at = sys_put_u64(out, at, ep.att as u64)
+            at = sys_put_byte(out, at, 10)
+            nth += 1
+        at
+
+    # Answer one forwarded /sys/net request, the page mapped at `page`
+    # (sys_abi.sys): read the path and operation, write the
+    # reply in the same page, and mark it DONE. The kernel copies the reply
+    # out and revokes the page, so netd does not.
+    pub fn sys_serve(self: @&NetSvc<N>, page: u64, now: u64)
+        let hdr: *SysHeader = sys_header_at(page)
+        if hdr.magic != SYS_MAGIC
+            return
+        if atomic_load(@hdr.state) != SYS_STATE_REQUEST
+            return
+        fence()
+        let path: StrView = StrView { ptr: sys_path_ptr(page), len: hdr.path_len as i64 }
+        let out: [u8] = span_from_ptr<u8>(sys_reply_ptr(page), SYS_REPLY_MAX as i64)
+        let ans: SysAnswer = self.sys_answer(hdr.op, path, out, now)
+        hdr.status = ans.status
+        hdr.kind = ans.kind
+        hdr.reply_len = ans.reply_len as u32
+        hdr.file_size = ans.file_size as u32
+        # The reply is complete before the state word says so.
+        fence()
+        atomic_store(@hdr.state, SYS_STATE_DONE)
+
+    fn sys_answer(self: @&NetSvc<N>, op: u32, path: StrView, out: [u8], now: u64) -> SysAnswer
+        var a: SysAnswer = SysAnswer { status: SYS_E_INVAL, kind: 0, reply_len: 0, file_size: 0 }
+        if op == SYS_OP_OPEN
+            match self.sys_get(path, out, now)
+                SysLookup.File(n) =>
+                    a.status = 0
+                    a.kind = SYS_KIND_FILE
+                    a.reply_len = n
+                    a.file_size = n as u64
+                SysLookup.Dir => a.status = SYS_E_ISDIR
+                SysLookup.Missing => a.status = SYS_E_NOENT
+                SysLookup.Listing(_) => pass
+                SysLookup.NotDir => a.status = SYS_E_NOTDIR
+        else if op == SYS_OP_STAT
+            match self.sys_get(path, out, now)
+                SysLookup.File(n) =>
+                    a.status = 0
+                    a.kind = SYS_KIND_FILE
+                    a.file_size = n as u64
+                SysLookup.Dir =>
+                    a.status = 0
+                    a.kind = SYS_KIND_DIR
+                SysLookup.Missing => a.status = SYS_E_NOENT
+                SysLookup.Listing(_) => pass
+                SysLookup.NotDir => a.status = SYS_E_NOTDIR
+        else if op == SYS_OP_LIST
+            match self.sys_list(path, out, now)
+                SysLookup.Listing(n) =>
+                    a.status = 0
+                    a.reply_len = n
+                SysLookup.NotDir => a.status = SYS_E_NOTDIR
+                SysLookup.Missing => a.status = SYS_E_NOENT
+                SysLookup.Dir => pass
+                SysLookup.File(_) => pass
+        a
+
+# What a forwarded request answers: the status word, the kind and sizes.
+struct SysAnswer
+    status: i32
+    kind: u32
+    reply_len: i64
+    file_size: u64
+
+# What a /sys/net path names.
+enum SysNode
+    Root
+    If
+    Arp
+    Sockets
+    Field(IfField)
+    Missing
+
+# The files under /sys/net/eth0, one NIC per boot.
+enum IfField
+    Addr
+    Mac
+    RxPackets
+    TxPackets
+    RxBytes
+    TxBytes
+    Drops
+
+# What sys_get/sys_list found: a directory, a file's bytes, a listing's
+# bytes, a file where a directory was wanted, or nothing.
+pub enum SysLookup
+    Dir
+    File(i64)
+    Listing(i64)
+    NotDir
+    Missing
+
+# What `path` names under /sys/net ("/sys/net", "/sys/net/eth0", ...).
+fn sys_node(path: StrView) -> SysNode
+    let prefix: StrView = "/sys/net"
+    if not path.starts_with(prefix)
+        return SysNode.Missing
+    if path.len == prefix.len
+        return SysNode.Root
+    if path.get(prefix.len) != '/'
+        return SysNode.Missing
+    let rest: StrView = path.skip(prefix.len + 1)
+    if rest.len == 0
+        return SysNode.Root
+    if rest.eq("eth0")
+        return SysNode.If
+    if rest.eq("arp")
+        return SysNode.Arp
+    if rest.eq("sockets")
+        return SysNode.Sockets
+    if rest.starts_with("eth0/")
+        match sys_if_field(rest.skip("eth0/".len))
+            Some(f) => return SysNode.Field(f)
+            None => return SysNode.Missing
+    SysNode.Missing
+
+fn sys_if_field(name: StrView) -> Option<IfField>
+    match name
+        "addr" => Some(IfField.Addr)
+        "mac" => Some(IfField.Mac)
+        "rx_packets" => Some(IfField.RxPackets)
+        "tx_packets" => Some(IfField.TxPackets)
+        "rx_bytes" => Some(IfField.RxBytes)
+        "tx_bytes" => Some(IfField.TxBytes)
+        "drops" => Some(IfField.Drops)
+        _ => None
+
+# The formatter's checked writers: `at` is the next offset, -1 if the byte
+# does not fit. A listing this small never fills a reply page.
+fn sys_put_byte(out: [u8], at: i64, b: u8) -> i64
+    if at < 0 or at + 1 > out.len
+        return -1
+    *out.get_ptr(at) = b
+    at + 1
+
+fn sys_put_str(out: [u8], at: i64, s: StrView) -> i64
+    if at < 0 or at + s.len > out.len
+        return -1
+    out.slice(at, at + s.len).copy_from(span_from_strview(s))
+    at + s.len
+
+fn sys_put_u64(out: [u8], at: i64, v: u64) -> i64
+    if at < 0
+        return -1
+    var buf: [32]u8
+    let digits: StrView = fmt_u64_into(@buf, v)
+    sys_put_str(out, at, digits)
+
+fn sys_put_u64_line(out: [u8], v: u64) -> i64
+    let at: i64 = sys_put_u64(out, 0, v)
+    sys_put_byte(out, at, 10)
+
+fn sys_put_ip(out: [u8], at: i64, ip: u32) -> i64
+    var n: i64 = at
+    n = sys_put_u64(out, n, ((ip >> 24) & 0xFF) as u64)
+    n = sys_put_byte(out, n, '.')
+    n = sys_put_u64(out, n, ((ip >> 16) & 0xFF) as u64)
+    n = sys_put_byte(out, n, '.')
+    n = sys_put_u64(out, n, ((ip >> 8) & 0xFF) as u64)
+    n = sys_put_byte(out, n, '.')
+    sys_put_u64(out, n, (ip & 0xFF) as u64)
+
+fn sys_put_mac(out: [u8], at: i64, mac: MacAddr) -> i64
+    let hex: StrView = "0123456789abcdef"
+    var n: i64 = at
+    for i in 0..6
+        if i > 0
+            n = sys_put_byte(out, n, ':')
+        let b: u8 = mac[i]
+        n = sys_put_byte(out, n, hex.get(((b >> 4) & 0x0F) as i64))
+        n = sys_put_byte(out, n, hex.get((b & 0x0F) as i64))
+    n
