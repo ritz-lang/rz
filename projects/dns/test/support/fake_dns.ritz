@@ -1,0 +1,266 @@
+# test/support/fake_dns.ritz - scripted transports and response builders
+#
+# A resolver test says what each server does in turn: answer the incoming
+# query with a canned shape, time out, or fail.  The fake builds the reply
+# from the query it actually receives, so a test wrote no wire bytes and the
+# ID and question always match unless the step deliberately breaks them.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.net_addr { IpAddr, Ipv4Addr, SocketAddr }
+import ritzlib.result { Result }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import lib.build { encode_message, out_text_name }
+import lib.text { name_text }
+import lib.transport { Clock, DnsTransport, Random, Reply, TransportError }
+import lib.types {
+    CLASS_IN, Header, Ipv4, Message, Name, Opcode, Question, RCode, RData,
+    Record, RecordType,
+}
+import lib.wire { parse_message }
+
+# What one exchange does.  Copy type: a step is cheap to read out of the list.
+pub enum Step
+    A(Ipv4, u32)                    # one A answer for the question, this TTL
+    Cname(StrView, u32)             # one CNAME answer, this target and TTL
+    CnameAndA(StrView, Ipv4, u32)   # the CNAME and its target's A in one reply
+    NxDomain(u32)                   # NXDOMAIN with an SOA minimum
+    NoData(u32)                     # NOERROR, no answer, SOA minimum
+    ServFail
+    Refused
+    Truncated
+    WrongId                         # an A answer under a different ID
+    WrongQuestion                   # an A answer for a different name
+    WrongSource                     # an A answer from an unrelated address
+    Timeout
+    Io
+
+# A transport that plays `steps` in order and records what it was asked.
+pub struct FakeTransport
+    steps: Vec<Step>
+    next: i64
+    contacted: Vec<SocketAddr>
+    queries: Vec<Vec<u8>>
+    deadlines: Vec<u64>
+
+pub fn fake_transport() -> FakeTransport
+    FakeTransport {
+        steps: vec_new<Step>(),
+        next: 0,
+        contacted: vec_new<SocketAddr>(),
+        queries: vec_new<Vec<u8>>(),
+        deadlines: vec_new<u64>(),
+    }
+
+impl FakeTransport
+    # Play `step` on the next exchange.
+    pub fn push_step(self: @&FakeTransport, step: Step)
+        self.steps.push(step)
+
+    # How many exchanges were started.
+    pub fn contact_count(self: @FakeTransport) -> i64
+        self.contacted.len
+
+    # The server the `i`th exchange went to.
+    pub fn server_at(self: @FakeTransport, i: i64) -> SocketAddr
+        self.contacted[i]
+
+    # The query bytes of the `i`th exchange.
+    pub fn query_at(self: @FakeTransport, i: i64) -> @Vec<u8>
+        @self.queries[i]
+
+    # The deadline of the `i`th exchange.
+    pub fn deadline_at(self: @FakeTransport, i: i64) -> u64
+        self.deadlines[i]
+
+impl DnsTransport for FakeTransport
+    fn exchange(
+        self: @&FakeTransport, query: [u8], server: SocketAddr, deadline: u64
+    ) -> Result<Reply, TransportError>
+        self.contacted.push(server)
+        var copy: Vec<u8> = vec_new<u8>()
+        copy.push_span(query)
+        self.queries.push(copy)
+        self.deadlines.push(deadline)
+        if self.next >= self.steps.len
+            return Err(TransportError.Timeout)
+        let step: Step = self.steps[self.next]
+        self.next += 1
+        let source: SocketAddr = match step
+            WrongSource => addr("127.0.0.1:1")
+            _ => server
+        match step
+            Timeout => Err(TransportError.Timeout)
+            Io => Err(TransportError.Io)
+            _ => Ok(Reply { source: source, packet: build_response(query, step) })
+
+# A clock the test moves.
+pub struct FakeClock
+    now: u64
+
+pub fn fake_clock(start: u64) -> FakeClock
+    FakeClock { now: start }
+
+impl Clock for FakeClock
+    fn now_ms(self: @&FakeClock) -> u64
+        self.now
+
+impl FakeClock
+    # Move time forward by `ms`.
+    pub fn advance(self: @&FakeClock, ms: u64)
+        self.now += ms
+
+    # The current reading.
+    pub fn now(self: @FakeClock) -> u64
+        self.now
+
+# A deterministic 32-bit generator; the resolver only needs it to vary.
+pub struct FakeRandom
+    state: u32
+
+pub fn fake_random(seed: u32) -> FakeRandom
+    FakeRandom { state: seed }
+
+impl Random for FakeRandom
+    fn next_u32(self: @&FakeRandom) -> u32
+        self.state = self.state *% 1664525 +% 1013904223
+        self.state
+
+    fn next_u16(self: @&FakeRandom) -> u16
+        (self.next_u32() & 0xFFFF) as u16
+
+# A socket address from its text; the zero address when it does not parse.
+pub fn addr(text: StrView) -> SocketAddr
+    match SocketAddr.parse(text)
+        Ok(value) => value
+        Err(_) => SocketAddr.new(IpAddr.V4(Ipv4Addr.from_octets([0, 0, 0, 0])), 0)
+
+# An IPv4 address from its four octets.
+pub fn ip4(a: u8, b: u8, c: u8, d: u8) -> Ipv4
+    Ipv4 { a: a, b: b, c: c, d: d }
+
+# Append a dotted name to `arena` and return its bounds there.
+fn add_name(arena: @&Vec<u8>, text: StrView) -> Name
+    let at: i64 = arena.len
+    match out_text_name(arena, text)
+        Ok(_) => pass
+        Err(_) => pass
+    Name { at: at, len: arena.len - at }
+
+# An SOA authority record for `owner` with the negative TTL the test wants.
+fn soa_record(arena: @&Vec<u8>, owner: Name, minimum: u32) -> Record
+    let mname: Name = add_name(arena, "ns.example.com")
+    let rname: Name = add_name(arena, "hostmaster.example.com")
+    Record {
+        name: owner,
+        rtype: RecordType.Soa,
+        class: CLASS_IN,
+        ttl: 3600,
+        rdata: RData.Soa {
+            mname: mname,
+            rname: rname,
+            serial: 1,
+            refresh: 7200,
+            retry: 3600,
+            expire: 1209600,
+            minimum: minimum,
+        },
+    }
+
+# The response `step` describes to `query`, or empty bytes when the query
+# itself does not parse (which the resolver never sends).
+fn build_response(query: [u8], step: Step) -> Vec<u8>
+    let qm: Message = match parse_message(query)
+        Ok(parsed) => parsed
+        Err(_) => return vec_new<u8>()
+    let question: Question = qm.questions[0]
+    let qname_text: String = name_text(@qm, question.name)
+    var arena: Vec<u8> = vec_new<u8>()
+    let qname: Name = add_name(@&arena, qname_text.as_view())
+    var question_name: Name = qname
+    var answers: Vec<Record> = vec_new<Record>()
+    var authorities: Vec<Record> = vec_new<Record>()
+    var rcode: RCode = RCode.NoError
+    var truncated: bool = false
+    var id: u16 = qm.header.id
+    match step
+        A(ip, ttl) =>
+            answers.push(Record {
+                name: qname, rtype: RecordType.A, class: CLASS_IN, ttl: ttl, rdata: RData.A(ip),
+            })
+        Cname(target, ttl) =>
+            let target_name: Name = add_name(@&arena, target)
+            answers.push(Record {
+                name: qname, rtype: RecordType.Cname, class: CLASS_IN, ttl: ttl,
+                rdata: RData.Cname(target_name),
+            })
+        CnameAndA(target, ip, ttl) =>
+            let target_name: Name = add_name(@&arena, target)
+            answers.push(Record {
+                name: qname, rtype: RecordType.Cname, class: CLASS_IN, ttl: ttl,
+                rdata: RData.Cname(target_name),
+            })
+            answers.push(Record {
+                name: target_name, rtype: RecordType.A, class: CLASS_IN,
+                ttl: ttl, rdata: RData.A(ip),
+            })
+        NxDomain(minimum) =>
+            rcode = RCode.NameError
+            authorities.push(soa_record(@&arena, qname, minimum))
+        NoData(minimum) =>
+            authorities.push(soa_record(@&arena, qname, minimum))
+        ServFail =>
+            rcode = RCode.ServerFailure
+        Refused =>
+            rcode = RCode.Refused
+        Truncated =>
+            truncated = true
+        WrongId =>
+            id = id +% 1
+            answers.push(Record {
+                name: qname, rtype: RecordType.A, class: CLASS_IN, ttl: 300,
+                rdata: RData.A(ip4(1, 2, 3, 4)),
+            })
+        WrongQuestion =>
+            question_name = add_name(@&arena, "other.example")
+            answers.push(Record {
+                name: question_name, rtype: RecordType.A, class: CLASS_IN, ttl: 300,
+                rdata: RData.A(ip4(1, 2, 3, 4)),
+            })
+        WrongSource =>
+            answers.push(Record {
+                name: qname, rtype: RecordType.A, class: CLASS_IN, ttl: 300,
+                rdata: RData.A(ip4(1, 2, 3, 4)),
+            })
+        Timeout =>
+            return vec_new<u8>()
+        Io =>
+            return vec_new<u8>()
+    var questions: Vec<Question> = vec_new<Question>()
+    questions.push(Question { name: question_name, qtype: question.qtype, qclass: question.qclass })
+    let msg: Message = Message {
+        header: Header {
+            id: id,
+            response: true,
+            opcode: Opcode.Query,
+            authoritative: false,
+            truncated: truncated,
+            recursion_desired: true,
+            recursion_available: true,
+            reserved: 0,
+            rcode: rcode,
+            question_count: 1,
+            answer_count: answers.len,
+            authority_count: authorities.len,
+            additional_count: 0,
+        },
+        questions: questions,
+        answers: answers,
+        authorities: authorities,
+        additionals: vec_new<Record>(),
+        arena: arena,
+    }
+    match encode_message(@msg)
+        Ok(bytes) => bytes
+        Err(_) => vec_new<u8>()

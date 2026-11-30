@@ -1,0 +1,119 @@
+# test/test_policy.ritz - split-DNS suffix choice, profiles and the lease
+#
+# Policy decides which servers may answer a name and whether a capability may
+# ask for it at all.  These tests drive it directly, so the longest-suffix
+# rule and the profile whitelist are checked without a resolver.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.net_addr { IpAddr, Ipv4Addr, SocketAddr }
+import ritzlib.strview { StrView }
+
+import lib.policy { Policy, client_profile, policy_new }
+
+# A socket address from its text; the zero address when it does not parse.
+fn addr(text: StrView) -> SocketAddr
+    match SocketAddr.parse(text)
+        Ok(value) => value
+        Err(_) => SocketAddr.new(IpAddr.V4(Ipv4Addr.from_octets([0, 0, 0, 0])), 0)
+
+# One server list holding `text`.
+fn servers_of(text: StrView) -> Vec<SocketAddr>
+    var out: Vec<SocketAddr> = vec_new<SocketAddr>()
+    out.push(addr(text))
+    out
+
+# A policy whose "unrestricted" profile may ask for anything.
+fn unrestricted_policy() -> Policy
+    var policy = policy_new()
+    var profile = client_profile("unrestricted")
+    profile.allow(".")
+    policy.add_profile(profile)
+    policy
+
+[[test]]
+fn test_servers_for_picks_the_longest_suffix() -> i32
+    var policy = unrestricted_policy()
+    policy.add_rule(".", servers_of("1.1.1.1:53"))
+    policy.add_rule("example.com", servers_of("2.2.2.2:53"))
+    policy.add_rule("corp.example.com", servers_of("3.3.3.3:53"))
+    let deep: SocketAddr = addr("3.3.3.3:53")
+    let middle: SocketAddr = addr("2.2.2.2:53")
+    let root: SocketAddr = addr("1.1.1.1:53")
+    match policy.servers_for("host.corp.example.com", "unrestricted")
+        Some(servers) =>
+            assert servers.len == 1 and servers[0].equals(@deep), "the deepest suffix"
+        None =>
+            assert false, "allowed"
+    match policy.servers_for("host.example.com", "unrestricted")
+        Some(servers) =>
+            assert servers.len == 1 and servers[0].equals(@middle), "the middle suffix"
+        None =>
+            assert false, "allowed"
+    match policy.servers_for("other.net", "unrestricted")
+        Some(servers) =>
+            assert servers.len == 1 and servers[0].equals(@root), "the root rule"
+        None =>
+            assert false, "allowed"
+    0
+
+[[test]]
+fn test_servers_for_falls_back_to_the_lease() -> i32
+    var policy = unrestricted_policy()
+    policy.set_lease_servers(servers_of("10.0.0.53:53"))
+    let lease: SocketAddr = addr("10.0.0.53:53")
+    match policy.servers_for("other.net", "unrestricted")
+        Some(servers) =>
+            assert servers.len == 1 and servers[0].equals(@lease), "the lease servers"
+        None =>
+            assert false, "allowed"
+    0
+
+[[test]]
+fn test_profile_refuses_names_outside_its_suffixes() -> i32
+    var policy = policy_new()
+    var corp = client_profile("corp")
+    corp.allow("corp.example.com")
+    policy.add_profile(corp)
+    policy.set_lease_servers(servers_of("10.0.0.53:53"))
+    assert policy.servers_for("host.corp.example.com", "corp").is_some(), "inside the profile"
+    assert policy.servers_for("example.com", "corp").is_none(), "outside the profile"
+    assert policy.servers_for("elsewhere.net", "corp").is_none(), "another zone"
+    assert policy.servers_for("example.com", "missing").is_none(), "an unknown profile"
+    0
+
+[[test]]
+fn test_profile_rules_override_the_shared_rules() -> i32
+    var policy = unrestricted_policy()
+    policy.add_rule("corp.example.com", servers_of("2.2.2.2:53"))
+    var corp = client_profile("corp")
+    corp.allow("corp.example.com")
+    corp.add_rule("corp.example.com", servers_of("3.3.3.3:53"))
+    policy.add_profile(corp)
+    let own: SocketAddr = addr("3.3.3.3:53")
+    match policy.servers_for("host.corp.example.com", "corp")
+        Some(servers) =>
+            assert servers.len == 1 and servers[0].equals(@own), "the profile's own rule"
+        None =>
+            assert false, "allowed"
+    0
+
+[[test]]
+fn test_lease_swap_changes_the_default_and_counts_the_generation() -> i32
+    var policy = policy_new()
+    policy.set_lease_servers(servers_of("10.0.0.53:53"))
+    assert policy.lease_generation() == 1, "the first set is generation one"
+    let first: SocketAddr = addr("10.0.0.53:53")
+    let old = policy.default_servers()
+    assert old.len == 1 and old[0].equals(@first), "the first lease"
+    policy.set_lease_servers(servers_of("10.0.0.99:53"))
+    assert policy.lease_generation() == 2, "the second set bumps the generation"
+    let second: SocketAddr = addr("10.0.0.99:53")
+    let now = policy.default_servers()
+    assert now.len == 1 and now[0].equals(@second), "the new lease"
+    0
+
+[[test]]
+fn test_client_profile_keeps_its_name() -> i32
+    let profile = client_profile("corp")
+    assert profile.name().eq("corp"), "the name"
+    0
