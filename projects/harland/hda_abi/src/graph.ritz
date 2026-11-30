@@ -1,0 +1,275 @@
+# Widget graph and the one analog output path (docs/HDA.md "Codec path").
+#
+# codec.ritz fills a CodecGraph from a live codec and parse.ritz fills one
+# from a Linux codec dump. select_output and output_setup do not care which.
+# The capability words are decoded by caps.ritz; the commands are built by
+# verbs.ritz.
+
+import hda_abi.caps {
+    DefaultDevice, PinConfig, PortConnectivity, WidgetType, PINCAP_EAPD,
+    PINCAP_HP_DRIVE, PINCAP_OUT, WCAP_DIGITAL, pin_config, widget_type
+}
+import hda_abi.verbs { Verb, Verb4, codec_command, codec_command4 }
+import hda_abi.output {
+    EAPD_ENABLE, PCM_FMT_S16_48K_STEREO, PIN_HP_EN, PIN_OUT_EN, POWER_D0,
+    STREAM_TAG, amp_out_unmute, stream_id_payload
+}
+
+pub const WIDGETS_MAX: i64 = 64
+pub const CONNS_MAX: i64 = 8
+pub const PATH_HOPS: i64 = 8
+pub const SETUP_MAX: i64 = 48
+
+# No connection select on this hop.
+pub const SEL_NONE: u8 = 0xFF
+
+# One node. `conns` holds the first CONNS_MAX entries of its list.
+pub struct Widget
+    present: bool
+    nid: u8
+    wcaps: u32
+    pin_caps: u32
+    pin_default: u32
+    conn_len: u8
+    conns: [CONNS_MAX]u8
+    amp_out: bool
+    amp_out_steps: u8       # loudest legal output-amp step, when amp_out
+
+# The audio function group's nodes, indexed by node id, on the codec at
+# address `cad`.
+pub struct CodecGraph
+    cad: u8
+    afg: u8
+    count: i64
+    widgets: [WIDGETS_MAX]Widget
+
+# The DAC and pin to play, and the widgets walked to join them.
+# `hop_sel[i]` is the connection index chosen at `hops[i]`, or SEL_NONE.
+pub struct OutputPath
+    dac: u8
+    pin: u8
+    device: DefaultDevice
+    eapd: bool
+    hop_count: i64
+    hops: [PATH_HOPS]u8
+    hop_sel: [PATH_HOPS]u8
+
+# CORB commands that make `path` audible. `count` of `commands` are live.
+pub struct Setup
+    count: i64
+    commands: [SETUP_MAX]u32
+
+# Why the verb list was not built.
+pub enum SetupError
+    MissingWidget           # a hop's node is not in the graph
+    TooMany                 # more commands than SETUP_MAX
+
+impl Widget
+    # The widget type, or None when the slot was never filled or the type
+    # is a reserved encoding.
+    pub fn kind(self: @Widget) -> Option<WidgetType>
+        if not self.present
+            return None
+        widget_type(self.wcaps)
+
+    # True when the widget is present and of type `t`.
+    pub fn has_type(self: @Widget, t: WidgetType) -> bool
+        match self.kind()
+            Some(k) => k == t
+            None => false
+
+    # True for a digital converter (capability bit 9).
+    pub fn digital(self: @Widget) -> bool
+        (self.wcaps & WCAP_DIGITAL) != 0
+
+    # The pin default configuration, split into its fields.
+    pub fn config(self: @Widget) -> PinConfig
+        pin_config(self.pin_default)
+
+    # True when the pin capability includes EAPD.
+    pub fn has_eapd(self: @Widget) -> bool
+        self.present and (self.pin_caps & PINCAP_EAPD) != 0
+
+    # Where this pin ranks as the output to play: speaker 0, headphone 1,
+    # line-out 2. None for anything that cannot play analog audio: not a
+    # pin, not output-capable, a jack marked unconnected, another device.
+    pub fn output_rank(self: @Widget) -> Option<i64>
+        if not self.has_type(WidgetType.PinComplex)
+            return None
+        if (self.pin_caps & PINCAP_OUT) == 0
+            return None
+        let config: PinConfig = self.config()
+        if config.port == PortConnectivity.NoConnection
+            return None
+        match config.device
+            Some(d) => device_rank(d)
+            None => None
+
+    # A pin that can play analog audio.
+    pub fn is_output_pin(self: @Widget) -> bool
+        match self.output_rank()
+            Some(_) => true
+            None => false
+
+# Speaker, then headphone, then line-out. None for every other device.
+fn device_rank(d: DefaultDevice) -> Option<i64>
+    match d
+        Speaker => Some(0)
+        HpOut => Some(1)
+        LineOut => Some(2)
+        _ => None
+
+# The hops from one widget to a DAC, in walk order.
+struct Walk
+    dac: u8
+    count: i64
+    hops: [PATH_HOPS]u8
+    sels: [PATH_HOPS]u8
+
+# `nid` joined to the DAC `dac` through its connection `sel`.
+fn direct_walk(nid: u8, sel: u8, dac: u8) -> Walk
+    var w = Walk { dac: dac, count: 2 }
+    w.hops[0] = nid
+    w.sels[0] = sel
+    w.hops[1] = dac
+    w.sels[1] = SEL_NONE
+    w
+
+# `deeper` with `nid` and its connection `sel` in front. None when the
+# walk would pass PATH_HOPS.
+fn prepend_hop(deeper: Walk, nid: u8, sel: u8) -> Option<Walk>
+    if deeper.count >= PATH_HOPS
+        return None
+    var w: Walk = deeper
+    var i: i64 = w.count
+    while i > 0
+        w.hops[i] = w.hops[i - 1]
+        w.sels[i] = w.sels[i - 1]
+        i -= 1
+    w.hops[0] = nid
+    w.sels[0] = sel
+    w.count += 1
+    Some(w)
+
+# The widget on connection `i` of `w`, or None when the index is past its
+# list or the node is not in the graph.
+fn child_widget(g: @CodecGraph, w: @Widget, i: i64) -> Option<Widget>
+    if i < 0 or i >= w.conn_len as i64
+        return None
+    g.widget(w.conns[i])
+
+# Analog audio output reached from `nid`, with the hops from `nid` to it.
+# A DAC on `nid`'s own list wins over one behind a mixer or selector.
+fn walk(g: @CodecGraph, nid: u8, depth: i64, seen: u64) -> Option<Walk>
+    if depth >= PATH_HOPS
+        return None
+    let w: Widget = match g.widget(nid)
+        Some(found) => found
+        None => return None
+    let bit: u64 = 1u64 << (nid as u64)       # nid < WIDGETS_MAX: g.widget
+    if (seen & bit) != 0
+        return None
+    let nconn: i64 = w.conn_len as i64
+    for i in 0..nconn
+        match child_widget(g, @w, i)
+            Some(child) =>
+                if child.has_type(WidgetType.AudioOutput) and not child.digital()
+                    return Some(direct_walk(nid, i as u8, child.nid))
+            None => pass
+    for i in 0..nconn
+        match child_widget(g, @w, i)
+            Some(child) =>
+                if child.has_type(WidgetType.AudioMixer) or child.has_type(WidgetType.AudioSelector)
+                    match walk(g, child.nid, depth + 1, seen | bit)
+                        Some(deeper) => return prepend_hop(deeper, nid, i as u8)
+                        None => pass
+            None => pass
+    None
+
+fn push_cmd(s: @&Setup, cmd: u32) -> Result<(), SetupError>
+    if s.count >= SETUP_MAX
+        return Err(SetupError.TooMany)
+    s.commands[s.count] = cmd
+    s.count += 1
+    Ok(())
+
+fn push_widget(s: @&Setup, g: @CodecGraph, nid: u8, sel: u8) -> Result<(), SetupError>
+    let w: Widget = match g.widget(nid)
+        Some(found) => found
+        None => return Err(SetupError.MissingWidget)
+    push_cmd(s, codec_command(g.cad, nid, Verb.SetPowerState, POWER_D0))?
+    if sel != SEL_NONE and w.conn_len > 1
+        push_cmd(s, codec_command(g.cad, nid, Verb.SetConnectionSelect, sel))?
+    if w.amp_out
+        let gain: u16 = amp_out_unmute(w.amp_out_steps)
+        push_cmd(s, codec_command4(g.cad, nid, Verb4.SetAmpGainMute, gain))?
+    Ok(())
+
+impl CodecGraph
+    # The widget stored at `nid`, copied out, or None.
+    pub fn widget(self: @CodecGraph, nid: u8) -> Option<Widget>
+        let i: i64 = nid as i64
+        if i >= WIDGETS_MAX
+            return None
+        if not self.widgets[i].present or self.widgets[i].nid != nid
+            return None
+        Some(self.widgets[i])
+
+    # The output path: speaker before headphone before line-out, then the
+    # first analog DAC in that pin's connection list. None when no pin can
+    # play or no DAC is reachable without crossing an audio input.
+    pub fn select_output(self: @CodecGraph) -> Option<OutputPath>
+        var best: Option<Widget> = None
+        var best_rank: i64 = 0
+        for i in 0..WIDGETS_MAX
+            let w: Widget = self.widgets[i]
+            match w.output_rank()
+                Some(rank) =>
+                    let better: bool = match best
+                        Some(_) => rank < best_rank
+                        None => true
+                    if better
+                        best = Some(w)
+                        best_rank = rank
+                None => pass
+        let pin: Widget = match best
+            Some(w) => w
+            None => return None
+        let device: DefaultDevice = match pin.config().device
+            Some(d) => d
+            None => return None
+        let found: Walk = match walk(self, pin.nid, 0, 0)
+            Some(w) => w
+            None => return None
+        Some(OutputPath {
+            dac: found.dac,
+            pin: pin.nid,
+            device: device,
+            eapd: pin.has_eapd(),
+            hop_count: found.count,
+            hops: found.hops,
+            hop_sel: found.sels
+        })
+
+    # Commands that power, route, unmute and enable `path`, then point the DAC
+    # at STREAM_TAG in 48 kHz 16-bit stereo. The caller sends them in order.
+    pub fn output_setup(self: @CodecGraph, path: @OutputPath) -> Result<Setup, SetupError>
+        var setup = Setup { count: 0 }
+        if self.afg != 0
+            push_cmd(@&setup, codec_command(self.cad, self.afg, Verb.SetPowerState, POWER_D0))?
+        for i in 0..path.hop_count
+            push_widget(@&setup, self, path.hops[i], path.hop_sel[i])?
+        let pin: Widget = match self.widget(path.pin)
+            Some(found) => found
+            None => return Err(SetupError.MissingWidget)
+        var ctl: u8 = PIN_OUT_EN
+        if (pin.pin_caps & PINCAP_HP_DRIVE) != 0
+            ctl = ctl | PIN_HP_EN
+        push_cmd(@&setup, codec_command(self.cad, path.pin, Verb.SetPinWidgetControl, ctl))?
+        if pin.has_eapd()
+            push_cmd(@&setup, codec_command(self.cad, path.pin, Verb.SetEapdBtlEnable, EAPD_ENABLE))?
+        let fmt: u32 = codec_command4(self.cad, path.dac, Verb4.SetConverterFormat, PCM_FMT_S16_48K_STEREO)
+        push_cmd(@&setup, fmt)?
+        let tag: u8 = stream_id_payload(STREAM_TAG)
+        push_cmd(@&setup, codec_command(self.cad, path.dac, Verb.SetChannelStreamId, tag))?
+        Ok(setup)

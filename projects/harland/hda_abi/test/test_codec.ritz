@@ -1,0 +1,197 @@
+# Walking a codec through CodecLink (docs/HDA.md "Codec path"). The fake
+# answers from a parsed codec dump, in the response encodings of the
+# specification's section 7.3, so a walk that decodes a field wrongly
+# reads a different graph than the dump's.
+import ritzlib.fs { read_file }
+import ritzlib.strview { StrView }
+import hda_abi.codec { CodecLink, WalkError, walk_codec }
+import hda_abi.graph { WIDGETS_MAX, CodecGraph, OutputPath, Widget }
+import hda_abi.parse { parse_codec }
+import hda_abi.verbs { Param, Verb, command_nid, command_payload8, command_verb12, get_parameters }
+
+const QEMU_DUMP: StrView = "test/fixtures/qemu-hda-output.txt"
+const ALC256_DUMP: StrView = "test/fixtures/codec-alc256-card1.txt"
+
+# Function group types (parameter 05h, bits 7:0).
+const FG_AUDIO: u32 = 0x01
+const FG_MODEM: u32 = 0x02
+const LONG_FORM: u32 = 0x80
+
+# Amp capabilities bit 31: the amplifier has a mute.
+const AMP_CAPS_MUTE: u32 = 1u32 << 31
+
+# A codec that answers from `g`. Widgets `first` through `last` sit under
+# the audio function group.
+struct FakeCodec
+    g: CodecGraph
+    first: i64
+    last: i64
+    group_type: u32         # what the function group says it is
+    long_form: bool         # connection lists in the 16-bit form
+    silent: Option<u32>     # a command the codec never answers
+    cad: u8                 # the address commands must carry
+    stray: i64              # commands that carried another address
+
+[[test_helper]]
+fn fake_from(path: StrView) -> FakeCodec
+    var g: CodecGraph = CodecGraph { cad: 0, afg: 0, count: 0 }
+    match read_file(path)
+        Ok(text) =>
+            match parse_codec(text.as_view())
+                Ok(parsed) => g = parsed
+                Err(_) =>
+                    assert false, "the dump parses"
+        Err(_) =>
+            assert false, "the dump opens"
+    var first: i64 = WIDGETS_MAX
+    var last: i64 = 0
+    for nid in 0..WIDGETS_MAX
+        if g.widgets[nid].present
+            if nid < first
+                first = nid
+            last = nid
+    FakeCodec {
+        g: g, first: first, last: last, group_type: FG_AUDIO, long_form: false,
+        silent: None, cad: 0, stray: 0
+    }
+
+impl FakeCodec
+    fn widget(self: @FakeCodec, nid: u8) -> Widget
+        self.g.widgets[nid as i64]
+
+    # Node Count: start in 23:16, count in 7:0.
+    fn node_count(self: @FakeCodec, nid: u8) -> u32
+        if nid == 0
+            return ((self.g.afg as u32) << 16) | 1
+        ((self.first as u32) << 16) | ((self.last - self.first + 1) as u32)
+
+    fn parameter(self: @FakeCodec, nid: u8, id: u8) -> Option<u32>
+        let p: Param = match Param.from(id)
+            Some(known) => known
+            None => return None
+        let w: Widget = self.widget(nid)
+        match p
+            NodeCount => Some(self.node_count(nid))
+            FunctionGroupType => Some(self.group_type)
+            AudioWidgetCaps => Some(w.wcaps)
+            PinCaps => Some(w.pin_caps)
+            AmpOutCaps =>
+                let steps: u32 = w.amp_out_steps as u32
+                Some(AMP_CAPS_MUTE | (steps << 8) | steps)
+            ConnectionListLength =>
+                let form: u32 = if self.long_form then LONG_FORM else 0
+                Some((w.conn_len as u32) | form)
+            _ => None
+
+    # The entries from `offset`: four bytes, or two 16-bit halves.
+    fn conn_entries(self: @FakeCodec, nid: u8, offset: u8) -> u32
+        let w: Widget = self.widget(nid)
+        let per: i64 = if self.long_form then 2 else 4
+        let width: u32 = if self.long_form then 16 else 8
+        var packed: u32 = 0
+        for k in 0..per
+            let i: i64 = (offset as i64) + k
+            if i < (w.conn_len as i64)
+                packed = packed | ((w.conns[i] as u32) << (width * (k as u32)))
+        packed
+
+impl CodecLink for FakeCodec
+    fn command(self: @&FakeCodec, cmd: u32) -> Option<u32>
+        if ((cmd >> 28) as u8) != self.cad
+            self.stray += 1
+        match self.silent
+            Some(c) =>
+                if c == cmd
+                    return None
+            None => pass
+        let nid: u8 = command_nid(cmd)
+        let verb: u16 = command_verb12(cmd)
+        if verb == (Verb.GetParameters as u16)
+            return self.parameter(nid, command_payload8(cmd))
+        if verb == (Verb.GetConfigDefault as u16)
+            return Some(self.widget(nid).pin_default)
+        if verb == (Verb.GetConnectionListEntry as u16)
+            return Some(self.conn_entries(nid, command_payload8(cmd)))
+        None
+
+[[test_helper]]
+fn walked(link: @&FakeCodec, cad: u8) -> CodecGraph
+    match walk_codec(link, cad)
+        Ok(g) => g
+        Err(_) =>
+            assert false, "the codec walks"
+            CodecGraph { cad: 0, afg: 0, count: 0 }
+
+[[test_helper]]
+fn assert_same_graph(got: @CodecGraph, want: @CodecGraph)
+    assert got.afg == want.afg, "function group"
+    assert got.count == want.count, "widget count"
+    for nid in 0..WIDGETS_MAX
+        let a: Widget = got.widgets[nid]
+        let b: Widget = want.widgets[nid]
+        assert a.present == b.present, "the same nodes"
+        if b.present
+            assert a.wcaps == b.wcaps, "widget caps"
+            assert a.pin_caps == b.pin_caps, "pin caps"
+            assert a.pin_default == b.pin_default, "pin default"
+            assert a.amp_out == b.amp_out, "output amp"
+            assert a.amp_out_steps == b.amp_out_steps, "amp steps"
+            assert a.conn_len == b.conn_len, "connection count"
+            for i in 0..(b.conn_len as i64)
+                assert a.conns[i] == b.conns[i], "connection entry"
+
+# The ALC256's widgets start at 0x02 and run past 0x20: a walk that reads
+# the Node Count's start and count the wrong way round misses them.
+[[test]]
+fn test_walk_codec_reads_the_alc256_graph() -> i32
+    var codec = fake_from(ALC256_DUMP)
+    codec.cad = 2
+    let g: CodecGraph = walked(@&codec, 2)
+    assert g.cad == 2, "the graph keeps the codec address"
+    assert codec.stray == 0, "every command carries codec address 2"
+    assert_same_graph(@g, @codec.g)
+    match g.select_output()
+        Some(path) =>
+            assert path.pin == 0x14, "the internal speaker"
+            assert path.dac == 0x02, "its converter"
+        None =>
+            assert false, "an output path"
+    0
+
+[[test]]
+fn test_walk_codec_reads_long_form_connection_lists() -> i32
+    var codec = fake_from(QEMU_DUMP)
+    codec.long_form = true
+    let g: CodecGraph = walked(@&codec, 0)
+    assert_same_graph(@g, @codec.g)
+    0
+
+[[test]]
+fn test_walk_codec_names_the_command_that_got_no_answer() -> i32
+    var codec = fake_from(ALC256_DUMP)
+    let unanswered: u32 = get_parameters(0, 0x14, Param.PinCaps)
+    codec.silent = Some(unanswered)
+    match walk_codec(@&codec, 0)
+        Ok(_) =>
+            assert false, "a codec that does not answer is not walked"
+        Err(e) =>
+            match e
+                NoResponse(cmd) =>
+                    assert cmd == unanswered, "the pin caps query"
+                NoAudioGroup =>
+                    assert false, "the group was found"
+    0
+
+[[test]]
+fn test_walk_codec_refuses_a_codec_with_no_audio_group() -> i32
+    var codec = fake_from(QEMU_DUMP)
+    codec.group_type = FG_MODEM
+    match walk_codec(@&codec, 0)
+        Ok(_) =>
+            assert false, "a modem codec has no output path"
+        Err(e) =>
+            match e
+                NoAudioGroup => pass
+                NoResponse(_) =>
+                    assert false, "every command was answered"
+    0

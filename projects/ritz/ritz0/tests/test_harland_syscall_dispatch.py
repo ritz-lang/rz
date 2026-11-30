@@ -150,6 +150,8 @@ ABI = {
     # SysfsRegister (233): one process owns a /sys prefix and serves reads
     # under it over IPC (#5097, fs/sysservice.ritz).
     "SysfsRegister": 233,
+    # PcmPlay (234): one 48 kHz 16-bit stereo buffer on the HD Audio output.
+    "PcmPlay": 234,
     "Smp": 254,
     # The smp-user boot test (AGAST #4881): one forwarded, one SYS_LOCAL.
     "SmpUser": 253, "SmpUserLocal": 252,
@@ -173,6 +175,7 @@ DISPATCHED = {
     "Rmdir", "Unlink", "Pipe", "SpawnIo",
     "WaitNohang", "Kill", "Nanosleep", "ClockGettime", "Rename",
     "GetRandom", "Openat", "Mkdirat", "SysfsRegister",
+    "PcmPlay",
 }
 
 

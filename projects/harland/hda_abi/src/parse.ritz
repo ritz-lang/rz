@@ -1,0 +1,194 @@
+# A Linux /proc/asound codec dump, as a CodecGraph (docs/HDA.md).
+#
+# The kernel does not parse this text. It exists so a host test can feed
+# select_output the same graphs the hardware reports.
+
+import ritzlib.strview { StrView }
+import hda_abi.graph { CONNS_MAX, WIDGETS_MAX, CodecGraph, Widget }
+
+# Why a dump is not a graph.
+pub enum CodecParseError
+    NoAfg                   # no "State of AFG node" line
+    BadNode                 # a node id or capability word is not usable
+    BadHex                  # a field that must be hex is not
+
+# A capability word is 32 bits: eight hex digits.
+const HEX_DIGITS_MAX: i64 = 8
+
+# The largest codec address a link carries (STATESTS has 15 bits).
+const CODEC_ADDRESS_MAX: i64 = 14
+
+const NODE_KEY: StrView = "Node "
+const ADDRESS_KEY: StrView = "Address:"
+
+struct Hex
+    value: i64
+    rest: StrView
+
+struct ParseState
+    afg_seen: bool
+    nid: i64
+    want_conn: bool
+
+# The value of one hex digit, or None for any other byte.
+fn hex_digit(b: u8) -> Option<i64>
+    if b >= '0' and b <= '9'
+        return Some((b - '0') as i64)
+    if b >= 'a' and b <= 'f'
+        return Some((b - 'a') as i64 + 10)
+    if b >= 'A' and b <= 'F'
+        return Some((b - 'A') as i64 + 10)
+    None
+
+# A leading `0x` number, and the text after its digits. None when the
+# text does not start with hex.
+fn hex_prefix(text: StrView) -> Option<Hex>
+    var t: StrView = text
+    if t.starts_with("0x") or t.starts_with("0X")
+        t = t.skip(2)
+    else
+        return None
+    var n: i64 = 0
+    var digits: i64 = 0
+    while digits < t.len
+        let d: i64 = match hex_digit(t.get(digits))
+            Some(v) => v
+            None => break
+        if digits == HEX_DIGITS_MAX
+            return None
+        n = n * 16 + d
+        digits += 1
+    if digits == 0
+        return None
+    Some(Hex { value: n, rest: t.skip(digits) })
+
+fn hex_after(line: StrView, key: StrView) -> Option<i64>
+    let at: i64 = line.find(key)
+    if at >= line.len
+        return None
+    match hex_prefix(line.skip(at + key.len))
+        Some(h) => Some(h.value)
+        None => None
+
+fn u32_of(n: i64) -> Option<u32>
+    if n < 0 or n > 0xFFFFFFFF
+        return None
+    Some(n as u32)
+
+# The 32-bit hex value after `key` on `line`.
+fn hex_u32_after(line: StrView, key: StrView) -> Result<u32, CodecParseError>
+    match hex_after(line, key)
+        Some(n) =>
+            match u32_of(n)
+                Some(v) => Ok(v)
+                None => Err(CodecParseError.BadHex)
+        None => Err(CodecParseError.BadHex)
+
+fn place_node(g: @&CodecGraph, nid: i64, wcaps: u32) -> Result<(), CodecParseError>
+    if nid < 0 or nid >= WIDGETS_MAX
+        return Err(CodecParseError.BadNode)
+    if not g.widgets[nid].present
+        g.count += 1
+    g.widgets[nid] = Widget {
+        present: true,
+        nid: nid as u8,
+        wcaps: wcaps
+    }
+    Ok(())
+
+fn fill_conns(w: @&Widget, line: StrView)
+    var rest: StrView = line
+    var n: i64 = 0
+    while rest.len > 0 and n < CONNS_MAX
+        rest = rest.trim_start()
+        if rest.len == 0
+            break
+        match hex_prefix(rest)
+            Some(h) =>
+                if h.value >= 0 and h.value < WIDGETS_MAX
+                    w.conns[n] = h.value as u8
+                    n += 1
+                rest = h.rest
+            None =>
+                rest = rest.skip(1)
+    w.conn_len = n as u8
+
+# A line inside a `Node` block that sets one of that node's fields.
+fn apply_node_field(w: @&Widget, line: StrView) -> Result<(), CodecParseError>
+    if line.starts_with("Pincap ")
+        w.pin_caps = hex_u32_after(line, "Pincap ")?
+    else if line.starts_with("Pin Default ")
+        w.pin_default = hex_u32_after(line, "Pin Default ")?
+    else if line.starts_with("Amp-Out caps:")
+        match hex_after(line, "nsteps=")
+            Some(n) =>
+                if n < 0 or n > 0x7F
+                    return Err(CodecParseError.BadHex)
+                w.amp_out = true
+                w.amp_out_steps = n as u8
+            None => pass
+    Ok(())
+
+# The codec address on an `Address: N` line.
+fn codec_address(line: StrView) -> Result<u8, CodecParseError>
+    match line.skip(ADDRESS_KEY.len).trim().parse_i64()
+        Some(n) =>
+            if n < 0 or n > CODEC_ADDRESS_MAX
+                return Err(CodecParseError.BadNode)
+            Ok(n as u8)
+        None => Err(CodecParseError.BadNode)
+
+fn apply(g: @&CodecGraph, st: @&ParseState, line: StrView) -> Result<(), CodecParseError>
+    if st.want_conn
+        st.want_conn = false
+        if line.starts_with("0x") or line.starts_with("0X")
+            if st.nid >= 0 and st.nid < WIDGETS_MAX
+                fill_conns(@&g.widgets[st.nid], line)
+            return Ok(())
+    if line.starts_with(ADDRESS_KEY)
+        g.cad = codec_address(line)?
+        return Ok(())
+    if line.starts_with("State of AFG node ")
+        let afg: i64 = match hex_after(line, "State of AFG node ")
+            Some(n) => n
+            None => return Err(CodecParseError.BadHex)
+        if afg < 0 or afg >= WIDGETS_MAX
+            return Err(CodecParseError.BadNode)
+        g.afg = afg as u8
+        st.afg_seen = true
+        return Ok(())
+    if line.starts_with(NODE_KEY)
+        let nid_hex: Hex = match hex_prefix(line.skip(NODE_KEY.len))
+            Some(h) => h
+            None => return Err(CodecParseError.BadNode)
+        let caps: u32 = match hex_u32_after(line, "wcaps ")
+            Ok(v) => v
+            Err(_) => return Err(CodecParseError.BadNode)
+        place_node(g, nid_hex.value, caps)?
+        st.nid = nid_hex.value
+        return Ok(())
+    if line.starts_with("Connection:")
+        st.want_conn = true
+        return Ok(())
+    if st.nid < 0 or st.nid >= WIDGETS_MAX
+        return Ok(())
+    apply_node_field(@&g.widgets[st.nid], line)
+
+# The graph in one codec dump. Views `text`; allocates nothing.
+pub fn parse_codec(text: StrView) -> Result<CodecGraph, CodecParseError>
+    var g: CodecGraph = CodecGraph { cad: 0, afg: 0, count: 0 }
+    var st: ParseState = ParseState { afg_seen: false, nid: -1, want_conn: false }
+    var rest: StrView = text
+    while rest.len > 0
+        let nl: i64 = rest.find_byte('\n')
+        let raw: StrView = rest.take(nl)
+        if nl < rest.len
+            rest = rest.skip(nl + 1)
+        else
+            rest = rest.skip(rest.len)
+        let line: StrView = raw.trim()
+        if line.len != 0
+            apply(@&g, @&st, line)?
+    if not st.afg_seen
+        return Err(CodecParseError.NoAfg)
+    Ok(g)

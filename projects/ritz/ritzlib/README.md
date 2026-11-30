@@ -135,6 +135,7 @@ pub fn main() -> i32
 | `pager.ritz` | `ritzlib.pager` | Send stdout through a pager program (Linux) |
 | `path.ritz` | `ritzlib.path` | lexical path resolution (AGAST #4776) |
 | `path_norm.ritz` | `ritzlib.path_norm` | lexical path normalisation into a caller's buffer |
+| `pcm.ritz` | `ritzlib.pcm` | PCM playback on the HD Audio output, as a Result |
 | `process.ritz` | `ritzlib.process` | Process spawning and I/O |
 | `ptr.ritz` | `ritzlib.ptr` | reads through a raw pointer that take ownership |
 | `rand.ritz` | `ritzlib.rand` | seedable pseudo-random generators, not a CSPRNG |

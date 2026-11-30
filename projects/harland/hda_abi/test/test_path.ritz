@@ -1,0 +1,309 @@
+# Output-path selection on the QEMU hda-output graph and the real
+# ALC256 / ALC287 dumps (docs/HDA.md "Codec path").
+import ritzlib.fs { read_file }
+import ritzlib.strview { StrView }
+import hda_abi.caps {
+    DefaultDevice, PortConnectivity, WidgetType, PINCAP_EAPD, PINCAP_HP_DRIVE,
+    PINCAP_IN, PINCAP_OUT, WCAP_DIGITAL
+}
+import hda_abi.graph {
+    SEL_NONE, CodecGraph, OutputPath, Setup, SetupError, Widget
+}
+import hda_abi.parse { CodecParseError, parse_codec }
+import hda_abi.output {
+    AMP_MUTE, EAPD_ENABLE, PCM_FMT_S16_48K_STEREO, PIN_HP_EN, PIN_OUT_EN
+}
+import hda_abi.verbs {
+    Verb, Verb4, command_nid, command_payload16, command_payload8,
+    command_verb12, command_verb4
+}
+
+const QEMU_DUMP: StrView = "test/fixtures/qemu-hda-output.txt"
+const ALC256_DUMP: StrView = "test/fixtures/codec-alc256-card1.txt"
+const ALC287_DUMP: StrView = "test/fixtures/codec-alc287-card1.txt"
+
+# wcaps: type in bits 23:20. Audio output is 0, pin is 4.
+const WCAP_PIN: u32 = 4 << 20
+
+[[test_helper]]
+fn load_codec(rel: StrView) -> CodecGraph
+    match read_file(rel)
+        Ok(text) =>
+            match parse_codec(text.as_view())
+                Ok(g) => return g
+                Err(_) =>
+                    assert false, "codec text parses"
+        Err(_) =>
+            assert false, "codec file opens"
+    CodecGraph { cad: 0, afg: 0, count: 0 }
+
+[[test_helper]]
+fn must_path(g: @CodecGraph) -> OutputPath
+    match g.select_output()
+        Some(p) => p
+        None =>
+            assert false, "an output path"
+            OutputPath { dac: 0, pin: 0, device: DefaultDevice.Other, eapd: false, hop_count: 0 }
+
+[[test_helper]]
+fn must_setup(g: @CodecGraph, path: @OutputPath) -> Setup
+    match g.output_setup(path)
+        Ok(s) => s
+        Err(_) =>
+            assert false, "verbs for the path"
+            Setup { count: 0 }
+
+fn add_widget(g: @&CodecGraph, nid: u8, wcaps: u32, pin_caps: u32, pin_default: u32,
+               amp: bool, steps: u8, nconn: u8, c0: u8, c1: u8, c2: u8, c3: u8)
+    g.widgets[nid as i64] = Widget {
+        present: true,
+        nid: nid,
+        wcaps: wcaps,
+        pin_caps: pin_caps,
+        pin_default: pin_default,
+        conn_len: nconn,
+        conns: [c0, c1, c2, c3, 0, 0, 0, 0],
+        amp_out: amp,
+        amp_out_steps: steps
+    }
+    g.count += 1
+
+fn targets(s: @Setup, nid: u8) -> bool
+    for i in 0..s.count
+        if command_nid(s.commands[i]) == nid
+            return true
+    false
+
+[[test_helper]]
+fn find_verb(s: @Setup, nid: u8, verb: Verb) -> u32
+    var found: u32 = 0
+    var hits: i64 = 0
+    for i in 0..s.count
+        let cmd: u32 = s.commands[i]
+        if command_nid(cmd) == nid and command_verb12(cmd) == (verb as u16)
+            found = cmd
+            hits += 1
+    assert hits == 1, "one command for this verb"
+    found
+
+[[test_helper]]
+fn find_nibble(s: @Setup, nid: u8, verb: Verb4) -> u32
+    var found: u32 = 0
+    var hits: i64 = 0
+    for i in 0..s.count
+        let cmd: u32 = s.commands[i]
+        if command_nid(cmd) == nid and command_verb4(cmd) == (verb as u8)
+            found = cmd
+            hits += 1
+    assert hits == 1, "one 4-bit verb"
+    found
+
+[[test]]
+fn test_parse_codec_refuses_text_without_an_afg() -> i32
+    match parse_codec("Node 0x02 [Audio Output] wcaps 0x1d: Stereo\n")
+        Ok(_) =>
+            assert false, "no audio function group"
+        Err(e) =>
+            match e
+                NoAfg => pass
+                BadNode | BadHex =>
+                    assert false, "the failure is a missing function group"
+    0
+
+[[test]]
+fn test_select_prefers_speaker_and_walks_a_mixer() -> i32
+    var g: CodecGraph = CodecGraph { cad: 0, afg: 1, count: 0 }
+    add_widget(@&g, 2, 0x1d, 0, 0, true, 0x57, 0, 0, 0, 0, 0)
+    add_widget(@&g, 3, 2 << 20, 0, 0, false, 0, 1, 2, 0, 0, 0)
+    # Mic, input only, lower nid than the speaker.
+    add_widget(@&g, 4, WCAP_PIN, PINCAP_IN, 0x00A00000, false, 0, 0, 0, 0, 0, 0)
+    # Headphone jack.
+    add_widget(@&g, 5, WCAP_PIN, PINCAP_OUT | PINCAP_HP_DRIVE, 0x00200010, false, 0, 1, 2, 0, 0, 0)
+    # Speaker through the mixer. Fixed internal, association 1.
+    add_widget(@&g, 6, WCAP_PIN, PINCAP_OUT | PINCAP_EAPD, 0x90100010, false, 0, 1, 3, 0, 0, 0)
+    let path: OutputPath = must_path(@g)
+    assert path.pin == 6, "speaker, not the mic or the headphone"
+    assert path.dac == 2, "dac behind the mixer"
+    assert path.device == DefaultDevice.Speaker, "speaker"
+    assert path.eapd, "the speaker pin has EAPD"
+    assert path.hop_count == 3, "pin, mixer, dac"
+    assert path.hops[0] == 6, "walk starts at the pin"
+    assert path.hop_sel[0] == 0, "the mixer's index"
+    assert path.hops[1] == 3, "mixer"
+    assert path.hop_sel[1] == 0, "the dac's index"
+    assert path.hops[2] == 2, "dac"
+    assert path.hop_sel[2] == SEL_NONE, "the dac has no connection select"
+    let mic: Widget = match g.widget(4)
+        Some(w) => w
+        None =>
+            assert false, "the mic is in the graph"
+            Widget { present: false, nid: 0, wcaps: 0 }
+    assert mic.has_type(WidgetType.PinComplex), "mic is a pin"
+    assert not mic.is_output_pin(), "an input-only pin is not an output"
+    0
+
+[[test]]
+fn test_qemu_hda_output_selects_the_line_out() -> i32
+    let g: CodecGraph = load_codec(QEMU_DUMP)
+    let path: OutputPath = must_path(@g)
+    assert path.dac == 2, "dac nid 2"
+    assert path.pin == 3, "line-out nid 3"
+    assert path.device == DefaultDevice.LineOut, "QEMU's only output is a line-out"
+    assert not path.eapd, "the QEMU pin has no EAPD"
+    let pin: Widget = match g.widget(path.pin)
+        Some(w) => w
+        None =>
+            assert false, "pin 3"
+            Widget { present: false, nid: 0, wcaps: 0 }
+    assert (pin.pin_caps & PINCAP_OUT) != 0, "output capable"
+    assert (pin.pin_caps & PINCAP_IN) == 0, "not an input"
+    let setup: Setup = must_setup(@g, @path)
+    let amp: u32 = find_nibble(@setup, 2, Verb4.SetAmpGainMute)
+    assert (command_payload16(amp) & AMP_MUTE) == 0, "dac unmuted"
+    assert (command_payload16(amp) & 0x7F) == 0x4a, "gain is the dac step count"
+    let pin_cmd: u32 = find_verb(@setup, 3, Verb.SetPinWidgetControl)
+    assert command_payload8(pin_cmd) == PIN_OUT_EN, "OUT_EN and nothing else"
+    let fmt: u32 = find_nibble(@setup, 2, Verb4.SetConverterFormat)
+    assert command_payload16(fmt) == PCM_FMT_S16_48K_STEREO, "48 kHz 16-bit stereo"
+    assert command_payload16(fmt) == 0x0011, "the format word QEMU parses"
+    let stream: u32 = find_verb(@setup, 2, Verb.SetChannelStreamId)
+    assert command_payload8(stream) == 0x10, "stream tag 1 in bits 7:4, channel 0"
+    let afg: u32 = find_verb(@setup, 1, Verb.SetPowerState)
+    assert command_payload8(afg) == 0, "function group in D0"
+    0
+
+[[test]]
+fn test_alc256_selects_the_internal_speaker() -> i32
+    let g: CodecGraph = load_codec(ALC256_DUMP)
+    let path: OutputPath = must_path(@g)
+    assert path.pin == 0x14, "fixed internal speaker"
+    assert path.dac == 0x02, "the speaker's only converter"
+    assert path.device == DefaultDevice.Speaker, "speaker"
+    assert path.eapd, "ALC256 speaker pin has EAPD"
+    assert path.pin != 0x21, "not the headphone jack"
+    assert path.pin != 0x19, "not the input pin"
+    assert path.pin != 0x12, "not the input-only pin labelled speaker"
+    let setup: Setup = must_setup(@g, @path)
+    let amp: u32 = find_nibble(@setup, 0x02, Verb4.SetAmpGainMute)
+    assert (command_payload16(amp) & AMP_MUTE) == 0, "dac unmuted"
+    assert (command_payload16(amp) & 0x7F) == 0x57, "dac gain is its step count"
+    let eapd: u32 = find_verb(@setup, 0x14, Verb.SetEapdBtlEnable)
+    assert command_payload8(eapd) == EAPD_ENABLE, "EAPD on"
+    let pin_cmd: u32 = find_verb(@setup, 0x14, Verb.SetPinWidgetControl)
+    assert command_payload8(pin_cmd) == PIN_OUT_EN, "speaker is output, not headphone-enable"
+    assert not targets(@setup, 0x19), "no verb touches the input pin"
+    0
+
+[[test]]
+fn test_alc287_selects_the_internal_speaker() -> i32
+    let g: CodecGraph = load_codec(ALC287_DUMP)
+    let path: OutputPath = must_path(@g)
+    assert path.pin == 0x17, "fixed internal speaker"
+    assert path.dac == 0x02, "first analog converter in the pin's list"
+    assert path.device == DefaultDevice.Speaker, "speaker"
+    assert not path.eapd, "this speaker pin has no EAPD"
+    assert path.pin != 0x14, "the disabled 0x411111f0 pin is not the output"
+    assert path.pin != 0x21, "not the headphone jack"
+    assert path.pin != 0x19, "not the mic"
+    let setup: Setup = must_setup(@g, @path)
+    let pin_amp: u32 = find_nibble(@setup, 0x17, Verb4.SetAmpGainMute)
+    assert (command_payload16(pin_amp) & AMP_MUTE) == 0, "speaker switch unmuted"
+    let pin_cmd: u32 = find_verb(@setup, 0x17, Verb.SetPinWidgetControl)
+    assert command_payload8(pin_cmd) == (PIN_OUT_EN | PIN_HP_EN), "the pin drives both"
+    assert not targets(@setup, 0x19), "no verb touches the mic"
+    match g.output_setup(@path)
+        Ok(_) => pass
+        Err(e) =>
+            match e
+                MissingWidget | TooMany =>
+                    assert false, "setup succeeds"
+    0
+
+# digital, connectivity and has_eapd are what the path walk reads off a node.
+[[test]]
+fn test_widget_names_digital_connectivity_and_eapd() -> i32
+    let speaker: Widget = Widget {
+        present: true,
+        nid: 0x14,
+        wcaps: 0,
+        pin_caps: PINCAP_EAPD | PINCAP_OUT,
+        pin_default: (2 << 30) | (1 << 20),
+        conn_len: 0,
+        conns: [0, 0, 0, 0, 0, 0, 0, 0],
+        amp_out: false,
+        amp_out_steps: 0
+    }
+    assert speaker.has_eapd(), "EAPD cap"
+    assert speaker.config().port == PortConnectivity.Fixed, "fixed"
+    match speaker.config().device
+        Some(d) =>
+            assert d == DefaultDevice.Speaker, "speaker"
+        None =>
+            assert false, "device 1 is a speaker"
+    assert not speaker.digital(), "analog"
+    let spdif: Widget = Widget {
+        present: true,
+        nid: 6,
+        wcaps: WCAP_DIGITAL,
+        pin_caps: 0,
+        pin_default: 0,
+        conn_len: 0,
+        conns: [0, 0, 0, 0, 0, 0, 0, 0],
+        amp_out: false,
+        amp_out_steps: 0
+    }
+    assert spdif.digital(), "digital converter"
+    let disabled: Widget = Widget {
+        present: true,
+        nid: 0x1a,
+        wcaps: 0,
+        pin_caps: 0,
+        pin_default: 1 << 30,
+        conn_len: 0,
+        conns: [0, 0, 0, 0, 0, 0, 0, 0],
+        amp_out: false,
+        amp_out_steps: 0
+    }
+    assert disabled.config().port == PortConnectivity.NoConnection, "disabled jack"
+    assert not disabled.has_eapd(), "no EAPD cap"
+    0
+
+# Speaker 0, headphone 1, line-out 2; anything that cannot play has none.
+[[test]]
+fn test_output_rank_orders_speaker_headphone_line_out() -> i32
+    let speaker: Widget = Widget {
+        present: true, nid: 0x14, wcaps: WCAP_PIN, pin_caps: PINCAP_OUT,
+        pin_default: (2 << 30) | (1 << 20)
+    }
+    match speaker.output_rank()
+        Some(r) =>
+            assert r == 0, "speaker first"
+        None =>
+            assert false, "an output speaker ranks"
+    var hp: Widget = speaker
+    hp.pin_default = 2 << 20
+    match hp.output_rank()
+        Some(r) =>
+            assert r == 1, "headphone second"
+        None =>
+            assert false, "an output headphone ranks"
+    var line: Widget = speaker
+    line.pin_default = 0
+    match line.output_rank()
+        Some(r) =>
+            assert r == 2, "line-out third"
+        None =>
+            assert false, "an output line-out ranks"
+    var mic: Widget = speaker
+    mic.pin_default = 0xA << 20
+    assert not mic.is_output_pin(), "a mic is no output"
+    var unplugged: Widget = speaker
+    unplugged.pin_default = (1 << 30) | (1 << 20)
+    assert not unplugged.is_output_pin(), "connectivity none"
+    var input: Widget = speaker
+    input.pin_caps = PINCAP_IN
+    assert not input.is_output_pin(), "no output capability"
+    var dac: Widget = speaker
+    dac.wcaps = 0
+    assert not dac.is_output_pin(), "not a pin"
+    0

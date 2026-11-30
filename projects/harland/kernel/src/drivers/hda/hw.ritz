@@ -1,0 +1,122 @@
+# The HD Audio controller's hardware access: the BAR0 register window, the
+# DMA pages it reads and writes, and the response ring in them
+# (drivers/hda/hda.ritz uses these).
+#
+# The raw access lives here and nowhere else in the driver. Each register
+# access is a volatile load or store at the mapped BAR0 plus a register
+# offset from hda_abi, and each DMA page is the allocator's, mapped
+# through the physmap.
+
+import ritzlib.option
+import ritzlib.span { Span, span_from_ptr }
+import io { cpu_pause }
+import mm.vmm { phys_to_virt }
+import mm.dma { dma_alloc_zeroed, dma_free_pages }
+import mm.pmm { PAGE_SIZE }
+import arch.x86_64.tsc { deadline_after_us, deadline_passed }
+import hda_abi.ring { RirbEntry, RirbMemory, rirb_offset }
+
+const FOUR_GIB: u64 = 0x100000000
+
+# Contiguous DMA pages: the physical address the controller uses and the
+# kernel's mapping of them.
+pub struct DmaPages
+    phys: u64
+    virt: u64
+    pages: u32
+
+impl DmaPages
+    pub fn bytes(self: @DmaPages) -> u64
+        (self.pages as u64) * PAGE_SIZE
+
+    # True when the controller can reach every byte without 64-bit DMA.
+    pub fn below_4g(self: @DmaPages) -> bool
+        self.phys + self.bytes() <= FOUR_GIB
+
+    # The kernel's view of the pages.
+    pub fn span(self: @DmaPages) -> Span<u8>
+        span_from_ptr<u8>(self.virt as *u8, self.bytes() as i64)
+
+    # Store `v` at byte `off` of the pages, where the controller reads it.
+    # `off` is one of the driver's layout constants: inside the pages.
+    pub fn store32(self: @DmaPages, off: u64, v: u32)
+        volatile_store((self.virt + off) as *u32, v)
+
+    pub fn store64(self: @DmaPages, off: u64, v: u64)
+        volatile_store((self.virt + off) as *u64, v)
+
+    # Give the pages back. Bring-up does this once, on its error path, after
+    # the rings are stopped; pages that reach the controller stay for the
+    # kernel's life, so there is no Drop to run when a copy goes out of scope.
+    pub fn free(self: DmaPages)
+        dma_free_pages(self.phys, self.pages)
+
+# `pages` zeroed pages, or None when the DMA allocator has none.
+pub fn dma_pages(pages: u32) -> Option<DmaPages>
+    match dma_alloc_zeroed(pages)
+        Some(phys) => Some(DmaPages { phys: phys, virt: phys_to_virt(phys), pages: pages })
+        None => None
+
+# The controller's register window, BAR0 mapped at `base`. Every access is
+# volatile: the device sees each read and write, in program order.
+pub struct Mmio
+    base: u64
+
+impl Mmio
+    pub fn rd8(self: @Mmio, off: u64) -> u8
+        volatile_load((self.base + off) as *u8)
+
+    pub fn rd16(self: @Mmio, off: u64) -> u16
+        volatile_load((self.base + off) as *u16)
+
+    pub fn rd32(self: @Mmio, off: u64) -> u32
+        volatile_load((self.base + off) as *u32)
+
+    pub fn wr8(self: @Mmio, off: u64, v: u8)
+        volatile_store((self.base + off) as *u8, v)
+
+    pub fn wr16(self: @Mmio, off: u64, v: u16)
+        volatile_store((self.base + off) as *u16, v)
+
+    pub fn wr32(self: @Mmio, off: u64, v: u32)
+        volatile_store((self.base + off) as *u32, v)
+
+    # A 64-bit address into a low and a high register.
+    pub fn wr_addr(self: @Mmio, lo: u64, hi: u64, addr: u64)
+        self.wr32(lo, (addr & 0xFFFFFFFF) as u32)
+        self.wr32(hi, (addr >> 32) as u32)
+
+    # True once (reg & mask) == want, false when `us` passes first.
+    pub fn wait32(self: @Mmio, off: u64, mask: u32, want: u32, us: u64) -> bool
+        let deadline: u64 = deadline_after_us(us)
+        while (self.rd32(off) & mask) != want
+            if deadline_passed(deadline)
+                return false
+            cpu_pause()
+        true
+
+    pub fn wait16(self: @Mmio, off: u64, mask: u16, want: u16, us: u64) -> bool
+        let deadline: u64 = deadline_after_us(us)
+        while (self.rd16(off) & mask) != want
+            if deadline_passed(deadline)
+                return false
+            cpu_pause()
+        true
+
+    pub fn wait8(self: @Mmio, off: u64, mask: u8, want: u8, us: u64) -> bool
+        let deadline: u64 = deadline_after_us(us)
+        while (self.rd8(off) & mask) != want
+            if deadline_passed(deadline)
+                return false
+            cpu_pause()
+        true
+
+# The RIRB in the ring page. Its slots are below the ring's size, which
+# fits the ring page's 2 KiB response area.
+pub struct RirbWindow
+    base: u64
+
+impl RirbMemory for RirbWindow
+    fn entry(self: @RirbWindow, slot: i64) -> RirbEntry
+        let at: u64 = self.base + rirb_offset(slot)
+        RirbEntry { response: volatile_load(at as *u32), ex: volatile_load((at + 4) as *u32) }
