@@ -178,7 +178,7 @@ import ritzlib.utf8 { utf8_unit_at }
 import core.brackets { bracket_from, find_match }
 import core.buffer { Buffer, Change, Pos, Term, buffer_new, buffer_from_bytes, pos, pos_before, term_text }
 import core.commands { Address, Base, Command, Range, parse_command }
-import core.files { FileStore, LoadError, PathList, SaveError }
+import core.files { FileStore, JournalError, LoadError, PathList, SaveError }
 import core.picker { Picker, PickerKind, picker_new }
 import core.quickfix { GrepArgs, MSG_QF_BAD_ARGS, MSG_QF_EMPTY, MSG_QF_NO_MORE, QfError, Quickfix, glob_word, parse_grep, parse_vimgrep, quickfix_new, word_count }
 import core.history { release_all }
@@ -208,6 +208,7 @@ pub const MSG_CONFIRM_KEYS: StrView = " (y/n/a/q/l)?"
 pub const MSG_NO_PLAYED: StrView = "E748: No previously used register"
 pub const MSG_TOO_RECURSIVE: StrView = "E169: Command too recursive"
 pub const MSG_INTERRUPTED: StrView = "Interrupted"
+pub const MSG_JOURNAL_CHANGED: StrView = "E325: file changed since the journal was written"
 
 # The most bytes one put (a count times the register) inserts.
 pub const MAX_PUT: i64 = 64 * 1024 * 1024
@@ -3483,8 +3484,14 @@ fn edit<F: FileStore>(ed: @&Editor, files: @&F, path: StrView) -> bool
     if path.is_empty()
         ed.say(MSG_NO_NAME)
         return false
-    if check_journal<F>(ed, files, path)
-        return true
+    match check_journal<F>(ed, files, path)
+        JournalCheck.Prompted => return true
+        JournalCheck.Refused =>
+            let opened = load_into<F>(ed, files, path)
+            # load_into replaced the message; the refusal is what the user must see.
+            ed.say(MSG_JOURNAL_CHANGED)
+            return opened
+        JournalCheck.Absent => pass
     load_into<F>(ed, files, path)
 
 # The load half of :e, without the journal check.
@@ -3515,10 +3522,18 @@ fn load_into<F: FileStore>(ed: @&Editor, files: @&F, path: StrView) -> bool
                     return false
     true
 
+# What check_journal found for a path.
+pub enum JournalCheck
+    Absent              # no journal: the file opens as usual
+    Prompted            # a journal was found: the E325 prompt waits for a choice
+    Refused             # the file changed under the journal: recovery is refused
+
 # A journal for `path` was found: remember its bytes and wait for the E325
-# choice (R recover, O open read-only, D delete). True when the editor now
-# waits. The platform also calls this at startup (its open_file).
-pub fn check_journal<F: FileStore>(ed: @&Editor, files: @&F, path: StrView) -> bool
+# choice (R recover, O open read-only, D delete). Changed means the file
+# moved under the journal: its edits would clobber the newer file, so the
+# journal stays and the file opens as read. The platform also calls this at
+# startup (its open_file).
+pub fn check_journal<F: FileStore>(ed: @&Editor, files: @&F, path: StrView) -> JournalCheck
     match files.journal_recover(path)
         Ok(bytes) =>
             ed.swap_path.clear()
@@ -3529,8 +3544,14 @@ pub fn check_journal<F: FileStore>(ed: @&Editor, files: @&F, path: StrView) -> b
             msg.push_str(path)
             msg.push_str(": [R]ecover  [O]pen read-only  [D]elete")
             ed.say(msg.as_view())
-            true
-        Err(_) => false
+            JournalCheck.Prompted
+        Err(e) =>
+            match e
+                JournalError.Changed =>
+                    ed.say(MSG_JOURNAL_CHANGED)
+                    JournalCheck.Refused
+                JournalError.Missing => JournalCheck.Absent
+                JournalError.Failed(_) => JournalCheck.Absent
 
 # The E325 choice. R recovers the journal's bytes into the buffer; O opens
 # the file as read (the journal stays); D deletes the journal and opens;
