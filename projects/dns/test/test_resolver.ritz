@@ -1,0 +1,638 @@
+# test/test_resolver.ritz - the resolver core over scripted I/O
+#
+# Every decision is host-exercised: the fake transport answers from a step
+# list, the fake clock moves by hand, and the fake random source is
+# deterministic.  Each test names one rule from the design: TTL freshness,
+# negative caching, failover order and health, suffix and profile choice, the
+# lease swap, hosts precedence, CNAME following and its loop bound.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.net_addr { SocketAddr }
+import ritzlib.strview { StrView }
+
+import lib.hosts { parse_hosts }
+import lib.policy { Policy, client_profile, policy_new }
+import lib.resolver {
+    ResolveConfig, ResolveError, Resolver, resolve_config_default, resolver_new,
+    resolver_with_config,
+}
+import lib.types { Message, RecordType }
+import lib.wire { parse_message }
+
+import test.support.fake_dns {
+    FakeClock, FakeRandom, FakeTransport, Step, addr, fake_clock, fake_random,
+    fake_transport, ip4,
+}
+
+# A resolver over `transport` with a clock starting at 10000 ms.
+fn make_resolver(transport: FakeTransport) -> Resolver<FakeTransport, FakeClock, FakeRandom>
+    resolver_new(transport, fake_clock(10_000), fake_random(7))
+
+# The same, with an explicit config.
+fn make_resolver_with(
+    transport: FakeTransport, config: ResolveConfig
+) -> Resolver<FakeTransport, FakeClock, FakeRandom>
+    resolver_with_config(transport, fake_clock(10_000), fake_random(7), config)
+
+# A config with each knob named at the call site.
+fn config(timeout_ms: u64, tries: i64, cname_depth: i64, cache_capacity: i64) -> ResolveConfig
+    ResolveConfig {
+        timeout_ms: timeout_ms,
+        tries: tries,
+        cname_depth: cname_depth,
+        cache_capacity: cache_capacity,
+    }
+
+# One lease server.
+fn one_server(text: StrView) -> Vec<SocketAddr>
+    var out: Vec<SocketAddr> = vec_new<SocketAddr>()
+    out.push(addr(text))
+    out
+
+# Two lease servers, in preference order.
+fn two_servers(first: StrView, second: StrView) -> Vec<SocketAddr>
+    var out: Vec<SocketAddr> = vec_new<SocketAddr>()
+    out.push(addr(first))
+    out.push(addr(second))
+    out
+
+# A policy with an unrestricted profile over `servers`.
+fn unrestricted_over(servers: Vec<SocketAddr>) -> Policy
+    var policy = policy_new()
+    var profile = client_profile("unrestricted")
+    profile.allow(".")
+    policy.add_profile(profile)
+    policy.set_lease_servers(servers)
+    policy
+
+# Fail the calling test unless answer `index` is the A record a.b.c.d.
+[[test_helper]]
+fn assert_answer_a(msg: @Message, index: i64, a: u8, b: u8, c: u8, d: u8)
+    assert index < msg.answers.len, "the answer exists"
+    match msg.answers[index].rdata
+        A(ip) =>
+            assert ip.a == a and ip.b == b and ip.c == c and ip.d == d, "the address"
+        _ =>
+            assert false, "the answer is an A record"
+
+[[test]]
+fn test_resolve_serves_an_answer_from_the_cache_until_its_ttl() -> i32
+    var transport = fake_transport()
+    transport.push_step(Step.A(ip4(93, 184, 216, 34), 300))
+    transport.push_step(Step.A(ip4(93, 184, 216, 35), 300))
+    var resolver = make_resolver(transport)
+    resolver.set_policy(unrestricted_over(one_server("10.0.0.53:53")))
+    match resolver.resolve("Example.COM.", RecordType.A, "unrestricted")
+        Ok(msg) =>
+            assert_answer_a(@msg, 0, 93, 184, 216, 34)
+        Err(_) =>
+            assert false, "the upstream answers"
+    assert resolver.transport().contact_count() == 1, "one query left the machine"
+    assert resolver.cache_len() == 1, "the answer is cached"
+    resolver.clock().advance(299_000)
+    match resolver.resolve("example.com", RecordType.A, "unrestricted")
+        Ok(msg) =>
+            assert_answer_a(@msg, 0, 93, 184, 216, 34)
+        Err(_) =>
+            assert false, "a fresh entry is served"
+    assert resolver.transport().contact_count() == 1, "the cache answered, not the server"
+    resolver.clock().advance(1_000)
+    match resolver.resolve("example.com", RecordType.A, "unrestricted")
+        Ok(msg) =>
+            assert_answer_a(@msg, 0, 93, 184, 216, 35)
+        Err(_) =>
+            assert false, "the expired entry is refetched"
+    assert resolver.transport().contact_count() == 2, "the TTL elapsed"
+    0
+
+[[test]]
+fn test_resolve_drops_a_reply_with_the_wrong_id() -> i32
+    var transport = fake_transport()
+    transport.push_step(Step.WrongId)
+    transport.push_step(Step.A(ip4(192, 0, 2, 9), 300))
+    var resolver = make_resolver_with(transport, config(2000, 2, 8, 16))
+    resolver.set_policy(unrestricted_over(one_server("10.0.0.53:53")))
+    match resolver.resolve("example.com", RecordType.A, "unrestricted")
+        Ok(msg) =>
+            assert_answer_a(@msg, 0, 192, 0, 2, 9)
+        Err(_) =>
+            assert false, "the second attempt is the real reply"
+    assert resolver.transport().contact_count() == 2, "the spoofed reply was retried"
+    0
+
+[[test]]
+fn test_resolve_drops_a_reply_to_another_question() -> i32
+    var transport = fake_transport()
+    transport.push_step(Step.WrongQuestion)
+    transport.push_step(Step.A(ip4(192, 0, 2, 9), 300))
+    var resolver = make_resolver_with(transport, config(2000, 2, 8, 16))
+    resolver.set_policy(unrestricted_over(one_server("10.0.0.53:53")))
+    match resolver.resolve("example.com", RecordType.A, "unrestricted")
+        Ok(msg) =>
+            assert_answer_a(@msg, 0, 192, 0, 2, 9)
+        Err(_) =>
+            assert false, "the reply to the query is the answer"
+    assert resolver.transport().contact_count() == 2, "the mismatched question was retried"
+    0
+
+[[test]]
+fn test_resolve_drops_a_reply_from_another_source() -> i32
+    var transport = fake_transport()
+    transport.push_step(Step.WrongSource)
+    transport.push_step(Step.A(ip4(192, 0, 2, 9), 300))
+    var resolver = make_resolver_with(transport, config(2000, 2, 8, 16))
+    resolver.set_policy(unrestricted_over(one_server("10.0.0.53:53")))
+    match resolver.resolve("example.com", RecordType.A, "unrestricted")
+        Ok(msg) =>
+            assert_answer_a(@msg, 0, 192, 0, 2, 9)
+        Err(_) =>
+            assert false, "the reply from the queried server is the answer"
+    assert resolver.transport().contact_count() == 2, "the off-path reply was retried"
+    0
+
+[[test]]
+fn test_resolve_fails_over_on_timeout_and_prefers_the_healthy_server() -> i32
+    var transport = fake_transport()
+    transport.push_step(Step.Timeout)
+    transport.push_step(Step.A(ip4(93, 184, 216, 34), 300))
+    transport.push_step(Step.A(ip4(198, 51, 100, 7), 300))
+    var resolver = make_resolver_with(transport, config(2000, 1, 8, 16))
+    resolver.set_policy(unrestricted_over(two_servers("10.0.0.53:53", "10.0.0.54:53")))
+    match resolver.resolve("a.example.com", RecordType.A, "unrestricted")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the second server answers"
+    let first: SocketAddr = addr("10.0.0.53:53")
+    let second: SocketAddr = addr("10.0.0.54:53")
+    assert resolver.transport().server_at(0).equals(@first), "the first server was tried"
+    assert resolver.transport().server_at(1).equals(@second), "then the second"
+    match resolver.resolve("b.example.com", RecordType.A, "unrestricted")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the healthy server answers"
+    assert resolver.transport().server_at(2).equals(@second), "the timed-out server is penalised"
+    0
+
+[[test]]
+fn test_resolve_fails_over_on_servfail() -> i32
+    var transport = fake_transport()
+    transport.push_step(Step.ServFail)
+    transport.push_step(Step.A(ip4(93, 184, 216, 34), 300))
+    var resolver = make_resolver_with(transport, config(2000, 1, 8, 16))
+    resolver.set_policy(unrestricted_over(two_servers("10.0.0.53:53", "10.0.0.54:53")))
+    match resolver.resolve("example.com", RecordType.A, "unrestricted")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the second server answers"
+    assert resolver.transport().contact_count() == 2, "SERVFAIL failed over"
+    0
+
+[[test]]
+fn test_resolve_fails_over_on_refused() -> i32
+    var transport = fake_transport()
+    transport.push_step(Step.Refused)
+    transport.push_step(Step.A(ip4(93, 184, 216, 34), 300))
+    var resolver = make_resolver_with(transport, config(2000, 1, 8, 16))
+    resolver.set_policy(unrestricted_over(two_servers("10.0.0.53:53", "10.0.0.54:53")))
+    match resolver.resolve("example.com", RecordType.A, "unrestricted")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the second server answers"
+    assert resolver.transport().contact_count() == 2, "REFUSED failed over"
+    0
+
+[[test]]
+fn test_resolve_reports_servfail_when_every_server_fails() -> i32
+    var transport = fake_transport()
+    transport.push_step(Step.ServFail)
+    transport.push_step(Step.ServFail)
+    var resolver = make_resolver_with(transport, config(2000, 1, 8, 16))
+    resolver.set_policy(unrestricted_over(two_servers("10.0.0.53:53", "10.0.0.54:53")))
+    match resolver.resolve("example.com", RecordType.A, "unrestricted")
+        Ok(_) =>
+            assert false, "nothing answers"
+        Err(error) =>
+            match error
+                ServFail => pass
+                _ =>
+                    assert false, "SERVFAIL from every server"
+    0
+
+[[test]]
+fn test_resolve_reports_refused_when_every_server_refuses() -> i32
+    var transport = fake_transport()
+    transport.push_step(Step.Refused)
+    var resolver = make_resolver_with(transport, config(2000, 1, 8, 16))
+    resolver.set_policy(unrestricted_over(one_server("10.0.0.53:53")))
+    match resolver.resolve("example.com", RecordType.A, "unrestricted")
+        Ok(_) =>
+            assert false, "nothing answers"
+        Err(error) =>
+            match error
+                Refused => pass
+                _ =>
+                    assert false, "REFUSED from the only server"
+    0
+
+[[test]]
+fn test_resolve_reports_timeout_when_no_server_answers() -> i32
+    var transport = fake_transport()
+    transport.push_step(Step.Timeout)
+    var resolver = make_resolver_with(transport, config(2000, 1, 8, 16))
+    resolver.set_policy(unrestricted_over(one_server("10.0.0.53:53")))
+    match resolver.resolve("example.com", RecordType.A, "unrestricted")
+        Ok(_) =>
+            assert false, "nothing answers"
+        Err(error) =>
+            match error
+                Timeout => pass
+                _ =>
+                    assert false, "the timeout is reported"
+    0
+
+[[test]]
+fn test_resolve_reports_truncation_and_does_not_cache_it() -> i32
+    var transport = fake_transport()
+    transport.push_step(Step.Truncated)
+    var resolver = make_resolver_with(transport, config(2000, 1, 8, 16))
+    resolver.set_policy(unrestricted_over(one_server("10.0.0.53:53")))
+    match resolver.resolve("example.com", RecordType.A, "unrestricted")
+        Ok(_) =>
+            assert false, "a truncated answer is not an answer"
+        Err(error) =>
+            match error
+                Truncated => pass
+                _ =>
+                    assert false, "the truncation is reported"
+    assert resolver.cache_len() == 0, "a truncated answer is never cached"
+    assert resolver.transport().contact_count() == 1, "and never retried here"
+    0
+
+[[test]]
+fn test_resolve_negative_caches_nxdomain_for_the_soa_minimum() -> i32
+    var transport = fake_transport()
+    transport.push_step(Step.NxDomain(60))
+    transport.push_step(Step.NxDomain(60))
+    var resolver = make_resolver(transport)
+    resolver.set_policy(unrestricted_over(one_server("10.0.0.53:53")))
+    match resolver.resolve("nope.example.com", RecordType.A, "unrestricted")
+        Ok(_) =>
+            assert false, "the name does not exist"
+        Err(error) =>
+            match error
+                NxDomain => pass
+                _ =>
+                    assert false, "NXDOMAIN is reported"
+    assert resolver.cache_len() == 1, "the negative answer is cached"
+    resolver.clock().advance(59_000)
+    match resolver.resolve("nope.example.com", RecordType.A, "unrestricted")
+        Ok(_) =>
+            assert false, "still NXDOMAIN"
+        Err(error) =>
+            match error
+                NxDomain => pass
+                _ =>
+                    assert false, "the cached NXDOMAIN"
+    assert resolver.transport().contact_count() == 1, "the negative entry answered"
+    resolver.clock().advance(1_000)
+    match resolver.resolve("nope.example.com", RecordType.A, "unrestricted")
+        Ok(_) =>
+            assert false, "still NXDOMAIN"
+        Err(error) =>
+            match error
+                NxDomain => pass
+                _ =>
+                    assert false, "the refetched NXDOMAIN"
+    assert resolver.transport().contact_count() == 2, "the negative TTL elapsed"
+    0
+
+[[test]]
+fn test_resolve_negative_caches_nodata() -> i32
+    var transport = fake_transport()
+    transport.push_step(Step.NoData(30))
+    var resolver = make_resolver(transport)
+    resolver.set_policy(unrestricted_over(one_server("10.0.0.53:53")))
+    match resolver.resolve("example.com", RecordType.A, "unrestricted")
+        Ok(_) =>
+            assert false, "there is no A record"
+        Err(error) =>
+            match error
+                NoData => pass
+                _ =>
+                    assert false, "NODATA is reported"
+    assert resolver.cache_len() == 1, "NODATA is cached"
+    match resolver.resolve("example.com", RecordType.A, "unrestricted")
+        Ok(_) =>
+            assert false, "still no A record"
+        Err(error) =>
+            match error
+                NoData => pass
+                _ =>
+                    assert false, "the cached NODATA"
+    assert resolver.transport().contact_count() == 1, "the cache answered"
+    0
+
+[[test]]
+fn test_resolve_follows_a_cname_chain() -> i32
+    var transport = fake_transport()
+    transport.push_step(Step.Cname("example.com", 300))
+    transport.push_step(Step.A(ip4(93, 184, 216, 34), 300))
+    var resolver = make_resolver(transport)
+    resolver.set_policy(unrestricted_over(one_server("10.0.0.53:53")))
+    match resolver.resolve("www.example.com", RecordType.A, "unrestricted")
+        Ok(msg) =>
+            assert_answer_a(@msg, 0, 93, 184, 216, 34)
+        Err(_) =>
+            assert false, "the chain ends in an address"
+    assert resolver.transport().contact_count() == 2, "the target was queried"
+    let second: @Vec<u8> = resolver.transport().query_at(1)
+    match parse_message(second.as_view().as_bytes())
+        Ok(query) =>
+            assert query.name_eq_text(query.questions[0].name, "example.com"), "the CNAME target"
+        Err(_) =>
+            assert false, "the second query parses"
+    0
+
+[[test]]
+fn test_resolve_uses_the_target_answer_in_the_same_reply() -> i32
+    var transport = fake_transport()
+    transport.push_step(Step.CnameAndA("example.com", ip4(93, 184, 216, 34), 300))
+    var resolver = make_resolver(transport)
+    resolver.set_policy(unrestricted_over(one_server("10.0.0.53:53")))
+    match resolver.resolve("www.example.com", RecordType.A, "unrestricted")
+        Ok(msg) =>
+            assert_answer_a(@msg, 1, 93, 184, 216, 34)
+        Err(_) =>
+            assert false, "the reply carries the target's address"
+    assert resolver.transport().contact_count() == 1, "no second query"
+    0
+
+[[test]]
+fn test_resolve_rejects_a_cname_loop() -> i32
+    var transport = fake_transport()
+    transport.push_step(Step.Cname("b.example.com", 300))
+    transport.push_step(Step.Cname("a.example.com", 300))
+    var resolver = make_resolver(transport)
+    resolver.set_policy(unrestricted_over(one_server("10.0.0.53:53")))
+    match resolver.resolve("a.example.com", RecordType.A, "unrestricted")
+        Ok(_) =>
+            assert false, "a loop has no answer"
+        Err(error) =>
+            match error
+                Malformed => pass
+                _ =>
+                    assert false, "the loop is malformed"
+    assert resolver.transport().contact_count() == 2, "the loop is caught at the repeat"
+    0
+
+[[test]]
+fn test_resolve_rejects_a_chain_past_the_depth_limit() -> i32
+    var transport = fake_transport()
+    transport.push_step(Step.Cname("b.example.com", 300))
+    transport.push_step(Step.Cname("c.example.com", 300))
+    var resolver = make_resolver_with(transport, config(2000, 1, 1, 16))
+    resolver.set_policy(unrestricted_over(one_server("10.0.0.53:53")))
+    match resolver.resolve("a.example.com", RecordType.A, "unrestricted")
+        Ok(_) =>
+            assert false, "the chain is too deep"
+        Err(error) =>
+            match error
+                Malformed => pass
+                _ =>
+                    assert false, "the depth bound is malformed"
+    assert resolver.transport().contact_count() == 2, "it stops at the limit"
+    0
+
+[[test]]
+fn test_hosts_entries_answer_before_the_cache_and_the_network() -> i32
+    var transport = fake_transport()
+    var resolver = make_resolver(transport)
+    resolver.set_policy(unrestricted_over(one_server("10.0.0.53:53")))
+    match parse_hosts("10.1.2.3 Example.COM.\n")
+        Ok(hosts) => resolver.set_hosts(hosts)
+        Err(_) =>
+            assert false, "the hosts text parses"
+    match resolver.resolve("example.com", RecordType.A, "unrestricted")
+        Ok(msg) =>
+            assert_answer_a(@msg, 0, 10, 1, 2, 3)
+            assert msg.answers[0].ttl == 0, "a hosts answer has no TTL"
+        Err(_) =>
+            assert false, "the hosts file answers"
+    assert resolver.transport().contact_count() == 0, "no query left the machine"
+    match resolver.resolve("example.com", RecordType.A, "unrestricted")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the hosts file still answers"
+    assert resolver.transport().contact_count() == 0, "still no query"
+    0
+
+[[test]]
+fn test_hosts_name_without_the_family_is_nodata() -> i32
+    var transport = fake_transport()
+    var resolver = make_resolver(transport)
+    resolver.set_policy(unrestricted_over(one_server("10.0.0.53:53")))
+    match parse_hosts("10.1.2.3 dual.example\n")
+        Ok(hosts) => resolver.set_hosts(hosts)
+        Err(_) =>
+            assert false, "the hosts text parses"
+    match resolver.resolve("dual.example", RecordType.Aaaa, "unrestricted")
+        Ok(_) =>
+            assert false, "there is no IPv6 address"
+        Err(error) =>
+            match error
+                NoData => pass
+                _ =>
+                    assert false, "a local name with no AAAA is NODATA"
+    assert resolver.transport().contact_count() == 0, "a hosts name never reaches the network"
+    0
+
+[[test]]
+fn test_profile_restricts_names_and_selects_its_servers() -> i32
+    var transport = fake_transport()
+    transport.push_step(Step.A(ip4(10, 0, 0, 9), 300))
+    transport.push_step(Step.A(ip4(192, 0, 2, 9), 300))
+    var resolver = make_resolver(transport)
+    var policy = policy_new()
+    var unrestricted = client_profile("unrestricted")
+    unrestricted.allow(".")
+    policy.add_profile(unrestricted)
+    var corp = client_profile("corp")
+    corp.allow("corp.example.com")
+    corp.add_rule("corp.example.com", one_server("10.0.0.53:53"))
+    policy.add_profile(corp)
+    policy.set_lease_servers(one_server("192.0.2.53:53"))
+    resolver.set_policy(policy)
+    match resolver.resolve("host.corp.example.com", RecordType.A, "corp")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the corp profile may ask"
+    let corp_server: SocketAddr = addr("10.0.0.53:53")
+    assert resolver.transport().server_at(0).equals(@corp_server), "the profile's rule"
+    match resolver.resolve("example.com", RecordType.A, "corp")
+        Ok(_) =>
+            assert false, "outside the profile"
+        Err(error) =>
+            match error
+                Refused => pass
+                _ =>
+                    assert false, "the profile refuses it"
+    assert resolver.transport().contact_count() == 1, "a refused name sends nothing"
+    match resolver.resolve("example.com", RecordType.A, "unrestricted")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the unrestricted profile may ask"
+    let lease_server: SocketAddr = addr("192.0.2.53:53")
+    assert resolver.transport().server_at(1).equals(@lease_server), "the lease's server"
+    match resolver.resolve("example.com", RecordType.A, "missing")
+        Ok(_) =>
+            assert false, "an unknown profile has no authority"
+        Err(error) =>
+            match error
+                Refused => pass
+                _ =>
+                    assert false, "an unknown profile is refused"
+    0
+
+[[test]]
+fn test_lease_swap_takes_effect_without_dropping_other_cache_entries() -> i32
+    var transport = fake_transport()
+    transport.push_step(Step.A(ip4(93, 184, 216, 34), 300))
+    transport.push_step(Step.A(ip4(198, 51, 100, 7), 300))
+    var resolver = make_resolver(transport)
+    resolver.set_policy(unrestricted_over(one_server("10.0.0.53:53")))
+    match resolver.resolve("a.example.com", RecordType.A, "unrestricted")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the first lease answers"
+    let first_lease: SocketAddr = addr("10.0.0.53:53")
+    assert resolver.transport().server_at(0).equals(@first_lease), "the first lease's server"
+    resolver.set_lease_servers(one_server("10.0.0.99:53"))
+    match resolver.resolve("a.example.com", RecordType.A, "unrestricted")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the cached answer survives the swap"
+    assert resolver.transport().contact_count() == 1, "the unrelated entry still hits"
+    match resolver.resolve("b.example.com", RecordType.A, "unrestricted")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the new lease answers"
+    let new_lease: SocketAddr = addr("10.0.0.99:53")
+    assert resolver.transport().server_at(1).equals(@new_lease), "the new lease's server"
+    assert resolver.policy().lease_generation() == 2, "the swap bumped the generation"
+    0
+
+[[test]]
+fn test_cache_bound_holds_and_evicts() -> i32
+    var transport = fake_transport()
+    transport.push_step(Step.A(ip4(1, 1, 1, 1), 300))
+    transport.push_step(Step.A(ip4(2, 2, 2, 2), 300))
+    transport.push_step(Step.A(ip4(3, 3, 3, 3), 300))
+    transport.push_step(Step.A(ip4(4, 4, 4, 4), 300))
+    var resolver = make_resolver_with(transport, config(2000, 1, 8, 2))
+    resolver.set_policy(unrestricted_over(one_server("10.0.0.53:53")))
+    match resolver.resolve("one.example", RecordType.A, "unrestricted")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "one"
+    match resolver.resolve("two.example", RecordType.A, "unrestricted")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "two"
+    match resolver.resolve("three.example", RecordType.A, "unrestricted")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "three"
+    assert resolver.cache_len() == 2, "the bound holds"
+    match resolver.resolve("one.example", RecordType.A, "unrestricted")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the refetched name"
+    assert resolver.transport().contact_count() == 4, "the first name had been evicted"
+    0
+
+[[test]]
+fn test_exchange_uses_the_clock_deadline_and_a_fresh_random_id() -> i32
+    var transport = fake_transport()
+    transport.push_step(Step.A(ip4(1, 1, 1, 1), 300))
+    transport.push_step(Step.A(ip4(2, 2, 2, 2), 300))
+    var resolver = make_resolver_with(transport, config(250, 1, 8, 16))
+    resolver.set_policy(unrestricted_over(one_server("10.0.0.53:53")))
+    match resolver.resolve("one.example", RecordType.A, "unrestricted")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "one answers"
+    match resolver.resolve("two.example", RecordType.A, "unrestricted")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "two answers"
+    assert resolver.transport().deadline_at(0) == 10_250, "the clock plus the timeout"
+    let first: @Vec<u8> = resolver.transport().query_at(0)
+    let second: @Vec<u8> = resolver.transport().query_at(1)
+    match parse_message(first.as_view().as_bytes())
+        Ok(a) =>
+            match parse_message(second.as_view().as_bytes())
+                Ok(b) =>
+                    assert a.header.id != b.header.id, "each query gets a fresh ID"
+                Err(_) =>
+                    assert false, "the second query parses"
+        Err(_) =>
+            assert false, "the first query parses"
+    0
+
+[[test]]
+fn test_resolve_retries_one_server_before_failing_over() -> i32
+    var transport = fake_transport()
+    transport.push_step(Step.Timeout)
+    transport.push_step(Step.A(ip4(93, 184, 216, 34), 300))
+    var resolver = make_resolver_with(transport, config(2000, 2, 8, 16))
+    resolver.set_policy(unrestricted_over(one_server("10.0.0.53:53")))
+    match resolver.resolve("example.com", RecordType.A, "unrestricted")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the retry answers"
+    assert resolver.transport().contact_count() == 2, "tries is two attempts"
+    let only: SocketAddr = addr("10.0.0.53:53")
+    assert resolver.transport().server_at(0).equals(@only), "the first attempt"
+    assert resolver.transport().server_at(1).equals(@only), "the retry is the same server"
+    0
+
+[[test]]
+fn test_resolve_fails_over_on_an_io_error() -> i32
+    var transport = fake_transport()
+    transport.push_step(Step.Io)
+    transport.push_step(Step.A(ip4(93, 184, 216, 34), 300))
+    var resolver = make_resolver_with(transport, config(2000, 1, 8, 16))
+    resolver.set_policy(unrestricted_over(two_servers("10.0.0.53:53", "10.0.0.54:53")))
+    match resolver.resolve("example.com", RecordType.A, "unrestricted")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the second server answers after the I/O error"
+    assert resolver.transport().contact_count() == 2, "the I/O error failed over"
+    0
+
+[[test]]
+fn test_default_config_matches_the_documented_knobs() -> i32
+    let cfg = resolve_config_default()
+    assert cfg.timeout_ms == 2000, "a two second attempt"
+    assert cfg.tries == 3, "three tries per server"
+    assert cfg.cname_depth == 8, "eight CNAME hops"
+    assert cfg.cache_capacity == 256, "256 entries"
+    0
+
+[[test]]
+fn test_resolve_error_describes_every_failure() -> i32
+    let nx: ResolveError = ResolveError.NxDomain
+    let nodata: ResolveError = ResolveError.NoData
+    let timeout: ResolveError = ResolveError.Timeout
+    let servfail: ResolveError = ResolveError.ServFail
+    let refused: ResolveError = ResolveError.Refused
+    let truncated: ResolveError = ResolveError.Truncated
+    let malformed: ResolveError = ResolveError.Malformed
+    assert nx.describe().len() > 0, "NXDOMAIN"
+    assert nodata.describe().len() > 0, "NODATA"
+    assert timeout.describe().len() > 0, "timeout"
+    assert servfail.describe().len() > 0, "server failure"
+    assert refused.describe().len() > 0, "refused"
+    assert truncated.describe().len() > 0, "truncated"
+    assert malformed.describe().len() > 0, "malformed"
+    0
