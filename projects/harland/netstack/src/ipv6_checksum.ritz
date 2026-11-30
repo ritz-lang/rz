@@ -1,0 +1,105 @@
+# Harland netstack: IPv6 UDP and TCP checksums (RFC 8200 §8.1)
+#
+# Over IPv6 the UDP and TCP checksums cover a pseudo-header — the source
+# and destination addresses, the upper-layer length and the next-header
+# value — as well as the datagram. netstack.checksum holds the shared
+# pseudo-header sum (inet_v6_pseudo_sum, which ICMPv6 uses too); this
+# module folds in the upper-layer bytes and fills or verifies the checksum
+# field. It reads only the packet the caller passes and never past it.
+# Addresses are ritzlib.net_addr's Ipv6Addr, a core value a freestanding
+# target may import.
+#
+# The IPv4 UDP rule that a zero field means "no checksum" does not exist
+# over IPv6: a computed 0 is written as 0xFFFF, and a received field of 0
+# is verified like any other. TCP has no zero substitution.
+
+import ritzlib.net_addr { Ipv6Addr }
+
+import netstack.bytes { be16_get, be16_put }
+import netstack.checksum { inet_v6_pseudo_sum, inet_sum, inet_fold }
+import netstack.ipv4 { IPPROTO_TCP, IPPROTO_UDP }
+
+const UDP_MIN_LEN: i64 = 8          # the UDP header, checksum field included
+const UDP_LENGTH_OFFSET: i64 = 4
+const UDP_CHECKSUM_OFFSET: i64 = 6
+const TCP_MIN_LEN: i64 = 20         # the shortest TCP header, checksum field included
+const TCP_CHECKSUM_OFFSET: i64 = 16
+const UDP_CHECKSUM_ONES: u16 = 0xFFFF   # a UDP checksum computed as 0 is sent as all ones
+
+# Why an upper-layer checksum could not be computed or verified.
+pub enum ChecksumError
+    Short       # fewer bytes than the upper-layer header holds the checksum field
+    Length      # UDP: the Length field is under the header or past the slice
+    Mismatch    # the checksum field does not match the data
+
+# The checksum of `upper`, sent from `src` to `dst` with `next_header`:
+# netstack.checksum's RFC 8200 §8.1 pseudo-header sum plus the bytes.
+fn upper_checksum(src: @Ipv6Addr, dst: @Ipv6Addr, next_header: u8, upper: [u8]) -> u16
+    let pseudo = inet_v6_pseudo_sum(
+        0, src.to_bytes(), dst.to_bytes(), next_header, upper.len as u32
+    )
+    inet_fold(inet_sum(pseudo, upper))
+
+# The UDP Length field, checked against the slice. The checksum covers
+# exactly that many bytes; anything after them is padding, not payload.
+fn udp_length(datagram: [u8]) -> Result<i64, ChecksumError>
+    if datagram.len < UDP_MIN_LEN
+        return Err(ChecksumError.Short)
+    let length: i64 = be16_get(datagram, UDP_LENGTH_OFFSET) as i64
+    if length < UDP_MIN_LEN or length > datagram.len
+        return Err(ChecksumError.Length)
+    Ok(length)
+
+# Fill the UDP checksum over IPv6, from `src` to `dst`, and return it. The
+# datagram's ports and Length field must already be set; the computed 0 is
+# written as 0xFFFF as RFC 8200 §8.1 requires. Err(ChecksumError.Length)
+# when the Length field names bytes the slice does not carry.
+pub fn udp_checksum_write(
+    datagram: [u8], src: @Ipv6Addr, dst: @Ipv6Addr
+) -> Result<u16, ChecksumError>
+    let length = udp_length(datagram)?
+    let upper: [u8] = datagram[0..length]
+    be16_put(datagram, UDP_CHECKSUM_OFFSET, 0)
+    var checksum = upper_checksum(src, dst, IPPROTO_UDP, upper)
+    if checksum == 0
+        checksum = UDP_CHECKSUM_ONES
+    be16_put(datagram, UDP_CHECKSUM_OFFSET, checksum)
+    Ok(checksum)
+
+# Verify a received UDP datagram's checksum over IPv6, from `src` to `dst`.
+# A zero field is not "no checksum": it must verify like any other value.
+# A short or over-long datagram is a ChecksumError.Short or .Length; a
+# field that does not match is .Mismatch.
+pub fn udp_checksum_verify(
+    datagram: [u8], src: @Ipv6Addr, dst: @Ipv6Addr
+) -> Result<(), ChecksumError>
+    let length = udp_length(datagram)?
+    let upper: [u8] = datagram[0..length]
+    if upper_checksum(src, dst, IPPROTO_UDP, upper) != 0
+        return Err(ChecksumError.Mismatch)
+    Ok(())
+
+# Fill the TCP checksum over IPv6, from `src` to `dst`, and return it. The
+# header's ports and data offset must already be set. Unlike UDP there is
+# no zero substitution: a computed 0 is written as 0.
+pub fn tcp_checksum_write(
+    segment: [u8], src: @Ipv6Addr, dst: @Ipv6Addr
+) -> Result<u16, ChecksumError>
+    if segment.len < TCP_MIN_LEN
+        return Err(ChecksumError.Short)
+    be16_put(segment, TCP_CHECKSUM_OFFSET, 0)
+    let checksum = upper_checksum(src, dst, IPPROTO_TCP, segment)
+    be16_put(segment, TCP_CHECKSUM_OFFSET, checksum)
+    Ok(checksum)
+
+# Verify a received TCP segment's checksum over IPv6, from `src` to `dst`.
+# A segment under the fixed header is ChecksumError.Short; a field that
+# does not match is .Mismatch.
+pub fn tcp_checksum_verify(
+    segment: [u8], src: @Ipv6Addr, dst: @Ipv6Addr
+) -> Result<(), ChecksumError>
+    if segment.len < TCP_MIN_LEN
+        return Err(ChecksumError.Short)
+    if upper_checksum(src, dst, IPPROTO_TCP, segment) != 0
+        return Err(ChecksumError.Mismatch)
+    Ok(())
