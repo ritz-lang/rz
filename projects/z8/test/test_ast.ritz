@@ -1,0 +1,304 @@
+# test_ast: z8's AST arena, generational node handles and node enums.
+#
+# A program tree is built node by node and walked through the arena; a freed
+# handle must resolve to nothing rather than to whatever reuses its slot.
+
+import ritzlib.option { Option }
+import ritzlib.string { string_from }
+import ritzlib.strview { StrView }
+
+import lib.ast {
+    Ast, NodeId, Node, ChildRun, BinOp, UnOp, UpdateOp, UpdateFixity, AssignOp,
+    VarKind, FunctionKind, FunctionData, ForData, TryData, ast_new
+}
+
+# A literal node, used wherever a child is needed but its shape is not.
+[[test_helper]]
+fn leaf(ast: @&Ast) -> NodeId
+    ast.add(Node.NumberLiteral(0.0))
+
+# The declared number of children of `node`, added to `ast`.
+[[test_helper]]
+fn child_count_of(ast: @&Ast, node: Node) -> i64
+    let id: NodeId = ast.add(node)
+    ast.child_count(id)
+
+# A number literal's value, or fails the calling test.
+[[test_helper]]
+fn number_of(ast: @Ast, id: NodeId) -> f64
+    match ast.node(id)
+        Some(node) =>
+            match node
+                NumberLiteral(value) => value
+                _ =>
+                    assert false, "a number literal node"
+                    0.0
+        None =>
+            assert false, "a live node"
+            0.0
+
+# `id`'s `at`th child is the handle `want`, or fails the calling test.
+[[test_helper]]
+fn child_is(ast: @Ast, id: NodeId, at: i64, want: NodeId)
+    match ast.child(id, at)
+        Some(found) =>
+            assert found.index() == want.index(), "the child's slot"
+            assert found.generation() == want.generation(), "the child's generation"
+        None =>
+            assert false, "a child at that position"
+
+[[test]]
+fn test_add_and_node_round_trip() -> i32
+    var ast: Ast = ast_new("3.5")
+    let id: NodeId = ast.add(Node.NumberLiteral(3.5))
+    assert ast.len() == 1, "one node in the arena"
+    assert number_of(@ast, id) == 3.5, "the node reads back"
+    0
+
+[[test]]
+fn test_source_is_the_callers_view() -> i32
+    let source: StrView = "let x = 1"
+    var ast: Ast = ast_new(source)
+    assert ast.source().eq(source), "the source is kept, not copied"
+    0
+
+[[test]]
+fn test_a_freed_handle_is_rejected() -> i32
+    var ast: Ast = ast_new("x")
+    let id: NodeId = ast.add(Node.Identifier("x"))
+    match ast.free(id)
+        Some(node) =>
+            match node
+                Identifier(text) =>
+                    assert text.eq("x"), "free returns the node"
+                _ =>
+                    assert false, "the freed node is the identifier"
+        None =>
+            assert false, "a live handle frees"
+    assert ast.node(id).is_none(), "a freed handle resolves to nothing"
+    assert ast.child_count(id) == 0, "a freed handle has no children"
+    assert ast.child(id, 0).is_none(), "no child through a freed handle"
+    assert ast.depth(id) == 0, "a freed handle has no depth"
+    assert ast.len() == 0, "the arena has no live node"
+    0
+
+[[test]]
+fn test_a_reused_slot_gets_a_new_generation() -> i32
+    var ast: Ast = ast_new("")
+    let first: NodeId = ast.add(Node.NumberLiteral(1.0))
+    ast.free(first)
+    let second: NodeId = ast.add(Node.NumberLiteral(2.0))
+    assert second.index() == first.index(), "the freed slot is reused"
+    assert second.generation() != first.generation(), "with a new generation"
+    assert ast.node(first).is_none(), "the old handle stays dead"
+    assert number_of(@ast, second) == 2.0, "the new handle sees the new node"
+    0
+
+[[test]]
+fn test_freed_or_missing_handles_have_no_children() -> i32
+    var ast: Ast = ast_new("")
+    let id: NodeId = ast.add(Node.NumberLiteral(1.0))
+    assert ast.free(id).is_some(), "the node frees"
+    assert ast.child_count(id) == 0, "a freed node has no declared children"
+    assert ast.child(id, 0).is_none(), "a freed node has no child"
+    assert ast.child(id, -1).is_none(), "a negative index is no child"
+    assert ast.child(id, 1).is_none(), "past the end is no child"
+    0
+
+[[test]]
+fn test_keep_text_owns_the_text_it_keeps() -> i32
+    var ast: Ast = ast_new("")
+    let text: StrView = ast.keep_text(string_from("hello"))
+    assert text.eq("hello"), "the kept text reads back"
+    let id: NodeId = ast.add(Node.StringLiteral(text))
+    match ast.node(id)
+        Some(node) =>
+            match node
+                StringLiteral(kept) =>
+                    assert kept.eq("hello"), "the node views the pool"
+                _ =>
+                    assert false, "a string literal node"
+        None =>
+            assert false, "the node resolves"
+    0
+
+[[test]]
+fn test_kept_views_survive_pool_growth() -> i32
+    var ast: Ast = ast_new("")
+    let first: StrView = ast.keep_text(string_from("first"))
+    for i in 0..64
+        let kept: StrView = ast.keep_text(string_from("growth"))
+        if not kept.eq("growth")
+            assert false, "every kept view reads back"
+    assert first.eq("first"), "the first view survives the pool growing"
+    0
+
+[[test]]
+fn test_program_tree_walks() -> i32
+    var ast: Ast = ast_new("1 + 2")
+    let one: NodeId = ast.add(Node.NumberLiteral(1.0))
+    let two: NodeId = ast.add(Node.NumberLiteral(2.0))
+    let sum: NodeId = ast.add(Node.Binary(BinOp.Add, one, two))
+    let statement: NodeId = ast.add(Node.ExpressionStatement(sum))
+    let body: ChildRun = ast.add_children(@[statement])
+    let program: NodeId = ast.add(Node.Program(body))
+    assert ast.len() == 5, "five nodes"
+    assert ast.child_count(program) == 1, "the program has one statement"
+    child_is(@ast, program, 0, statement)
+    assert ast.child(program, 1).is_none(), "and no other"
+    assert ast.depth(program) == 4, "program, statement, binary, literal"
+    assert ast.depth(sum) == 2, "binary and its operands"
+    assert ast.depth(one) == 1, "a leaf is one deep"
+    0
+
+# Every Node variant is built and its declared child count checked: a new
+# variant either gains an assertion here or the exhaustive match in ast.ritz
+# refuses to compile first.
+[[test]]
+fn test_child_count_covers_every_variant() -> i32
+    var ast: Ast = ast_new("x")
+    let a: NodeId = leaf(@&ast)
+    let b: NodeId = leaf(@&ast)
+    let c: NodeId = leaf(@&ast)
+    let one: ChildRun = ast.add_children(@[a])
+    let two: ChildRun = ast.add_children(@[a, b])
+    let named: Option<StrView> = Some("f")
+    let anonymous: Option<StrView> = None
+    assert child_count_of(@&ast, Node.NumberLiteral(1.0)) == 0, "number"
+    assert child_count_of(@&ast, Node.BigIntLiteral("1")) == 0, "bigint"
+    assert child_count_of(@&ast, Node.StringLiteral("s")) == 0, "string"
+    assert child_count_of(@&ast, Node.BooleanLiteral(true)) == 0, "boolean"
+    assert child_count_of(@&ast, Node.NullLiteral) == 0, "null"
+    assert child_count_of(@&ast, Node.UndefinedLiteral) == 0, "undefined"
+    assert child_count_of(@&ast, Node.Identifier("x")) == 0, "identifier"
+    assert child_count_of(@&ast, Node.This) == 0, "this"
+    assert child_count_of(@&ast, Node.Binary(BinOp.Multiply, a, b)) == 2, "binary"
+    assert child_count_of(@&ast, Node.Unary(UnOp.Negate, a)) == 1, "unary"
+    let update_node: Node = Node.Update(UpdateOp.Increment, UpdateFixity.Prefix, a)
+    assert child_count_of(@&ast, update_node) == 1, "update"
+    assert child_count_of(@&ast, Node.Assignment(AssignOp.Assign, a, b)) == 2, "assignment"
+    assert child_count_of(@&ast, Node.Call(a, two)) == 3, "callee and arguments"
+    assert child_count_of(@&ast, Node.Member(a, "p")) == 1, "member object"
+    assert child_count_of(@&ast, Node.Index(a, b)) == 2, "object and key"
+    assert child_count_of(@&ast, Node.ArrayLiteral(two)) == 2, "array elements"
+    assert child_count_of(@&ast, Node.ObjectLiteral(two)) == 2, "object properties"
+    assert child_count_of(@&ast, Node.Property(a, b)) == 2, "property key and value"
+    assert child_count_of(@&ast, Node.Spread(a)) == 1, "spread operand"
+    assert child_count_of(@&ast, Node.Conditional(a, b, c)) == 3, "conditional parts"
+    let declared: Node = Node.Function(FunctionData {
+        kind: FunctionKind.Declaration,
+        name: named,
+        params: one,
+        body: a
+    })
+    assert child_count_of(@&ast, declared) == 2, "one param and a body"
+    let arrow: Node = Node.Function(FunctionData {
+        kind: FunctionKind.Arrow,
+        name: anonymous,
+        params: two,
+        body: a
+    })
+    assert child_count_of(@&ast, arrow) == 3, "two params and a body"
+    assert child_count_of(@&ast, Node.Program(two)) == 2, "program statements"
+    assert child_count_of(@&ast, Node.Block(one)) == 1, "block statements"
+    assert child_count_of(@&ast, Node.ExpressionStatement(a)) == 1, "expression statement"
+    assert child_count_of(@&ast, Node.EmptyStatement) == 0, "empty statement"
+    assert child_count_of(@&ast, Node.VariableDeclaration(VarKind.Let, two)) == 2, "declarations"
+    assert child_count_of(@&ast, Node.VariableDeclarator(a, Some(b))) == 2, "target and initializer"
+    assert child_count_of(@&ast, Node.VariableDeclarator(a, None)) == 1, "target only"
+    assert child_count_of(@&ast, Node.If(a, b, Some(c))) == 3, "if with else"
+    assert child_count_of(@&ast, Node.If(a, b, None)) == 2, "if without else"
+    let for_parts: Node = Node.For(ForData {
+        init: Some(a),
+        test: Some(b),
+        update: None,
+        body: c
+    })
+    assert child_count_of(@&ast, for_parts) == 3, "for parts"
+    let for_body: Node = Node.For(ForData {
+        init: None,
+        test: None,
+        update: None,
+        body: c
+    })
+    assert child_count_of(@&ast, for_body) == 1, "for body"
+    assert child_count_of(@&ast, Node.While(a, b)) == 2, "while"
+    assert child_count_of(@&ast, Node.DoWhile(a, b)) == 2, "do while"
+    assert child_count_of(@&ast, Node.Return(Some(a))) == 1, "return value"
+    assert child_count_of(@&ast, Node.Return(None)) == 0, "bare return"
+    assert child_count_of(@&ast, Node.Throw(a)) == 1, "throw"
+    let try_parts: Node = Node.Try(TryData {
+        block: a,
+        handler: Some(b),
+        finalizer: Some(c)
+    })
+    assert child_count_of(@&ast, try_parts) == 3, "try parts"
+    let try_block: Node = Node.Try(TryData {
+        block: a,
+        handler: None,
+        finalizer: None
+    })
+    assert child_count_of(@&ast, try_block) == 1, "try block"
+    assert child_count_of(@&ast, Node.Catch(a, b)) == 2, "catch parameter and body"
+    0
+
+# The children of fixed and run-bearing variants come out in source order:
+# a callee before its arguments, params before a body, and skip a part that
+# is absent without shifting the parts after it.
+[[test]]
+fn test_child_visits_children_in_source_order() -> i32
+    var ast: Ast = ast_new("")
+    let a: NodeId = leaf(@&ast)
+    let b: NodeId = leaf(@&ast)
+    let c: NodeId = leaf(@&ast)
+    let args: ChildRun = ast.add_children(@[b, c])
+    let call: NodeId = ast.add(Node.Call(a, args))
+    child_is(@ast, call, 0, a)
+    child_is(@ast, call, 1, b)
+    child_is(@ast, call, 2, c)
+    assert ast.child(call, 3).is_none(), "then nothing"
+
+    let params: ChildRun = ast.add_children(@[b])
+    let function_data: FunctionData = FunctionData {
+        kind: FunctionKind.Expression,
+        name: None,
+        params: params,
+        body: c
+    }
+    let function: NodeId = ast.add(Node.Function(function_data))
+    child_is(@ast, function, 0, b)
+    child_is(@ast, function, 1, c)
+    assert ast.child(function, 2).is_none(), "then nothing"
+
+    let for_data: ForData = ForData {
+        init: Some(a),
+        test: None,
+        update: None,
+        body: b
+    }
+    let skip: NodeId = ast.add(Node.For(for_data))
+    child_is(@ast, skip, 0, a)
+    child_is(@ast, skip, 1, b)
+    assert ast.child(skip, 2).is_none(), "then nothing"
+
+    let try_data: TryData = TryData {
+        block: a,
+        handler: None,
+        finalizer: Some(b)
+    }
+    let try_node: NodeId = ast.add(Node.Try(try_data))
+    child_is(@ast, try_node, 0, a)
+    child_is(@ast, try_node, 1, b)
+    assert ast.child(try_node, 2).is_none(), "then nothing"
+    0
+
+[[test]]
+fn test_depth_counts_the_deepest_path() -> i32
+    var ast: Ast = ast_new("")
+    let a: NodeId = leaf(@&ast)
+    let b: NodeId = leaf(@&ast)
+    let inner: NodeId = ast.add(Node.Binary(BinOp.Add, a, b))
+    let outer: NodeId = ast.add(Node.Binary(BinOp.Multiply, inner, a))
+    assert ast.depth(inner) == 2, "operator and operands"
+    assert ast.depth(outer) == 3, "the deeper left operand wins"
+    0
