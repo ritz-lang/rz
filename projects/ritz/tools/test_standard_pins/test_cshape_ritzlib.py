@@ -31,7 +31,9 @@ RITZ_ROOT = Path(__file__).resolve().parent.parent.parent
 # ritzlib.confined turns into a Result.
 # #5208's ritz_platform_random_key is the random-key platform hook: a raw byte
 # range and getrandom's count-or-errno, which hashmap draws its seed from.
-PINS = {"out-param": (0, 13), "status-return": (0, 90)}
+# #5265's sys_pcm_play is one more sys_* raw pair: bytes played or -errno
+# from the kernel. Playback exists only on Harland, so Jamz calls this pair.
+PINS = {"out-param": (0, 13), "status-return": (0, 91)}
 
 
 def test_ritzlib_c_shapes_only_go_down():

@@ -31,8 +31,9 @@ def test_every_kernel_module_is_reachable():
     proc = _check(HARLAND)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "0 orphaned" in proc.stdout, proc.stdout
-    # mm/dma's exemption is explicit and counted, not silently skipped.
-    assert "1 allowlisted" in proc.stdout, proc.stdout
+    # mm/dma.ritz is reached from the HDA driver, so nothing is allowlisted.
+    # A new exemption has to be named here.
+    assert "0 allowlisted" in proc.stdout, proc.stdout
 
 
 def test_liveness_check_catches_a_planted_orphan(tmp_path):

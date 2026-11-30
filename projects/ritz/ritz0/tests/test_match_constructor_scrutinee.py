@@ -112,6 +112,10 @@ PAYLOADS = {
     "field_f32": (_T + _on("Some(t.f)", "Some(v) => (v * 2.0) as i32", "_ => 2",
                            before=_T_LOCAL), 5),
     "element": (_on("Some(a[1])", "Some(v) => v", "_ => 2", before="var a: [2]i32\na[1] = 5"), 5),
+    # AGAST #5336: an element of `[N]S` is S. It used to be unnamed, so the
+    # constructor was refused; the payload is the element, not a zero.
+    "element_struct": (_P + _on("Some(a[1])", "Some(v) => v.a + v.b", "_ => 2",
+                                before="var a: [2]Pair\na[1].a = 2\na[1].b = 3"), 5),
     "deref": (_on("Some(*p)", "Some(v) => v", "_ => 2",
                   before="var x: i32 = 5\nlet p: *i32 = @x"), 5),
     "char": (_on("Some('a')", "Some(v) => v as i32", "_ => 2"), 97),
@@ -250,7 +254,6 @@ REFUSED = {
 UNNAMED = {
     "pointer_to_pointer": _on("Some(q)", "Some(v) => 1", "_ => 2",
                               before="var x: i32 = 5\nvar p: *i32 = @x\nlet q: **i32 = @p"),
-    "element_struct": _P + _on("Some(a[1])", "Some(v) => 7", "_ => 2", before="var a: [2]Pair"),
     "deref_struct": _P + _on("Some(*p)", "Some(v) => 7", "_ => 2",
                              before="var x = Pair { a: 2, b: 3 }\nlet p: *Pair = @x"),
     "global_struct": _P + "var G: Pair\n" + _on("Some(G)", "Some(v) => 7", "_ => 2"),

@@ -143,6 +143,8 @@ ABI = {
     # GetRandom (232): the calling CPU's CSPRNG into the caller's buffer
     # (#5121). Errno.Again when the CPU has neither RDSEED nor RDRAND.
     "GetRandom": 232,
+    # PcmPlay (233): one 48 kHz 16-bit stereo buffer on the HD Audio output.
+    "PcmPlay": 233,
     "Smp": 254,
     # The smp-user boot test (AGAST #4881): one forwarded, one SYS_LOCAL.
     "SmpUser": 253, "SmpUserLocal": 252,
@@ -166,6 +168,7 @@ DISPATCHED = {
     "Rmdir", "Unlink", "Pipe", "SpawnIo",
     "WaitNohang", "Kill", "Nanosleep", "ClockGettime", "Rename",
     "GetRandom",
+    "PcmPlay",
 }
 
 
