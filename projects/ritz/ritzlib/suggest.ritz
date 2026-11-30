@@ -1,0 +1,289 @@
+# ritzlib/suggest.ritz - Edit distance and closest-match suggestions.
+#
+# `edit_distance` is the optimal-string-alignment form of the
+# Damerau-Levenshtein distance: one edit per byte inserted, deleted,
+# substituted or transposed with its neighbour, stopping as soon as the
+# result is known to exceed a caller's limit. `edit_distance_chars` measures
+# the same edits in Unicode code points, so one accented letter or one CJK
+# character is one edit rather than its UTF-8 byte count.
+#
+# `closest` picks the candidate nearest a misspelt word, and `closest_cpython`
+# reproduces CPython's `Python/suggestions.c` exactly - its cost model, its
+# length limits and its tie-breaking - so a Ritz port of a CPython "Did you
+# mean" message chooses the same candidate.
+#
+# None of these copies the text: they take views and allocate only their
+# working rows, O(min(n, m)) for the edit distances.
+
+import ritzlib.gvec { Vec, vec_with_cap }
+import ritzlib.option { Option }
+import ritzlib.span { span_from_vec }
+import ritzlib.strview { StrView }
+import ritzlib.utf8 { utf8_unit_at }
+
+# CPython refuses suggestions in a namespace at least this large.
+pub const MAX_CANDIDATE_ITEMS: i64 = 750
+
+# CPython refuses a candidate longer than this, after trimming its common
+# prefix and suffix with the misspelt word.
+pub const MAX_STRING_SIZE: i64 = 40
+
+# CPython charges an insertion, a deletion or an unrelated substitution this
+# much.
+pub const MOVE_COST: i64 = 2
+
+# CPython charges a case-only substitution half of MOVE_COST.
+pub const CASE_COST: i64 = 1
+
+const LEAST_FIVE_BITS: u8 = 31
+const ASCII_CASE_OFFSET: u8 = 32
+
+# What an edit distance counts.
+enum Unit
+    Byte
+    CodePoint
+
+# The edit distance between `a` and `b` in bytes, or None when it exceeds
+# `max`. O(min(a.len, b.len)) memory.
+pub fn edit_distance(a: StrView, b: StrView, max: u32) -> Option<u32>
+    let limit: i64 = max as i64
+    if exceeds(a.len, b.len, limit)
+        return None
+    if a.len <= b.len
+        let units: Vec<u32> = byte_units(a)
+        return edit_core(span_from_vec(@units), b, b.len, Unit.Byte, limit)
+    let units: Vec<u32> = byte_units(b)
+    edit_core(span_from_vec(@units), a, a.len, Unit.Byte, limit)
+
+# The edit distance between `a` and `b` in Unicode code points, or None when
+# it exceeds `max`. Malformed UTF-8 steps one byte at a time, as
+# `ritzlib.utf8` decodes it. O(min(n, m)) memory.
+pub fn edit_distance_chars(a: StrView, b: StrView, max: u32) -> Option<u32>
+    let limit: i64 = max as i64
+    let a_units: i64 = codepoint_count(a)
+    let b_units: i64 = codepoint_count(b)
+    if exceeds(a_units, b_units, limit)
+        return None
+    if a.len <= b.len
+        let units: Vec<u32> = char_units(a)
+        return edit_core(span_from_vec(@units), b, b_units, Unit.CodePoint, limit)
+    let units: Vec<u32> = char_units(b)
+    edit_core(span_from_vec(@units), a, a_units, Unit.CodePoint, limit)
+
+# The candidate nearest `input` within `max` bytes, or None. The result views
+# `candidates`; a candidate equal to the input is not a suggestion. Ties keep
+# the earlier candidate.
+pub fn closest(input: StrView, candidates: [StrView], max: u32) -> Option<StrView>
+    var best: Option<StrView> = None
+    var best_distance: i64 = max as i64
+    for i in 0..candidates.len
+        let candidate: StrView = candidates[i]
+        if candidate.eq(input)
+            continue
+        match edit_distance(input, candidate, max)
+            Some(d) =>
+                if best.is_none() or (d as i64) < best_distance
+                    best = Some(candidate)
+                    best_distance = d as i64
+            None => pass
+    best
+
+# The candidate CPython's `calculate_suggestions` would offer for `input`, or
+# None. The result views `candidates`, which is in the order CPython would see
+# it (a `dir()` is sorted); ties and the cost model are `Python/suggestions.c`'s.
+pub fn closest_cpython(input: StrView, candidates: [StrView]) -> Option<StrView>
+    if candidates.len >= MAX_CANDIDATE_ITEMS
+        return None
+    var best: Option<StrView> = None
+    var best_cost: i64 = 0
+    for i in 0..candidates.len
+        let candidate: StrView = candidates[i]
+        if candidate.eq(input)
+            continue
+        # CPython: no more than a third of the involved characters should
+        # need changing. The +3 rounds the byte count first.
+        var limit: i64 = (input.len + candidate.len + 3) * MOVE_COST / 6
+        if best.is_some() and best_cost - 1 < limit
+            limit = best_cost - 1
+        if limit < 0
+            continue
+        match cpython_distance(input, candidate, limit)
+            Some(d) =>
+                if best.is_none() or d < best_cost
+                    best = Some(candidate)
+                    best_cost = d
+            None => pass
+    best
+
+# True when the two lengths differ by more than `limit`.
+fn exceeds(a: i64, b: i64, limit: i64) -> bool
+    a > b + limit or b > a + limit
+
+# The bytes of `s`, one unit each.
+fn byte_units(s: StrView) -> Vec<u32>
+    var units: Vec<u32> = vec_with_cap<u32>(s.len)
+    for b in s.as_bytes()
+        units.push(b as u32)
+    units
+
+# The code points of `s`, one unit each.
+fn char_units(s: StrView) -> Vec<u32>
+    var units: Vec<u32> = vec_with_cap<u32>(s.len)
+    let bytes = s.as_bytes()
+    var i: i64 = 0
+    while i < bytes.len
+        let u = utf8_unit_at(bytes, i)
+        units.push(u.cp)
+        i += u.len
+    units
+
+# The number of code points in `s`.
+fn codepoint_count(s: StrView) -> i64
+    let bytes = s.as_bytes()
+    var i: i64 = 0
+    var n: i64 = 0
+    while i < bytes.len
+        let u = utf8_unit_at(bytes, i)
+        i += u.len
+        n += 1
+    n
+
+# Optimal string alignment over `short` and the units `long` decodes to.
+# `long_units` is that count; `unit` says whether the units are code points
+# (else bytes). None when the distance exceeds `limit`.
+fn edit_core(short: [u32], long: StrView, long_units: i64, unit: Unit,
+             limit: i64) -> Option<u32>
+    if long_units - short.len > limit
+        return None
+    var prev2: Vec<i64> = vec_with_cap<i64>(short.len + 1)
+    var prev: Vec<i64> = vec_with_cap<i64>(short.len + 1)
+    var cur: Vec<i64> = vec_with_cap<i64>(short.len + 1)
+    for i in 0..=short.len
+        prev.push(i)
+        prev2.push(0)
+        cur.push(0)
+    var at: i64 = 0
+    var previous: u32 = 0
+    var j: i64 = 1
+    while j <= long_units
+        var cp: u32
+        if unit == Unit.CodePoint
+            let u = utf8_unit_at(long.as_bytes(), at)
+            cp = u.cp
+            at += u.len
+        else
+            cp = long.get(at) as u32
+            at += 1
+        cur.set(0, j)
+        var row_min: i64 = j
+        for i in 1..=short.len
+            let here: u32 = short[i - 1]
+            var v: i64 = prev.get(i - 1)
+            if here != cp
+                v += 1
+            let insert: i64 = cur.get(i - 1) + 1
+            if insert < v
+                v = insert
+            let delete: i64 = prev.get(i) + 1
+            if delete < v
+                v = delete
+            if i >= 2 and j >= 2 and here == previous and short[i - 2] == cp
+                let swap: i64 = prev2.get(i - 2) + 1
+                if swap < v
+                    v = swap
+            cur.set(i, v)
+            if v < row_min
+                row_min = v
+        # A further unit can lower a cell by one at most, so nothing left
+        # can come back under the limit.
+        if row_min - (long_units - j) > limit
+            return None
+        var recycled: Vec<i64> = prev2
+        prev2 = prev
+        prev = cur
+        cur = recycled
+        previous = cp
+        j += 1
+    let result: i64 = prev.get(short.len)
+    if result > limit
+        return None
+    Some(result as u32)
+
+# What CPython charges to substitute `b` for `a`.
+fn substitution_cost(a: u8, b: u8) -> i64
+    if (a & LEAST_FIVE_BITS) != (b & LEAST_FIVE_BITS)
+        return MOVE_COST
+    if a == b
+        return 0
+    var lower_a: u8 = a
+    var lower_b: u8 = b
+    if lower_a >= 'A' and lower_a <= 'Z'
+        lower_a += ASCII_CASE_OFFSET
+    if lower_b >= 'A' and lower_b <= 'Z'
+        lower_b += ASCII_CASE_OFFSET
+    if lower_a == lower_b
+        return CASE_COST
+    MOVE_COST
+
+# CPython's byte distance after trimming common affixes, or None when it
+# exceeds `max_cost`.
+fn cpython_distance(a: StrView, b: StrView, max_cost: i64) -> Option<i64>
+    if a.eq(b)
+        return Some(0)
+    var lo: i64 = 0
+    let shorter: i64 = if a.len < b.len then a.len else b.len
+    while lo < shorter and a.get(lo) == b.get(lo)
+        lo += 1
+    var a_end: i64 = a.len
+    var b_end: i64 = b.len
+    while a_end > lo and b_end > lo and a.get(a_end - 1) == b.get(b_end - 1)
+        a_end -= 1
+        b_end -= 1
+    let a_mid: StrView = a.slice(lo, a_end)
+    let b_mid: StrView = b.slice(lo, b_end)
+    if a_mid.len == 0 or b_mid.len == 0
+        let cost: i64 = (a_mid.len + b_mid.len) * MOVE_COST
+        if cost > max_cost
+            return None
+        return Some(cost)
+    if a_mid.len > MAX_STRING_SIZE or b_mid.len > MAX_STRING_SIZE
+        return None
+    if b_mid.len < a_mid.len
+        return cpython_lev(b_mid, a_mid, max_cost)
+    cpython_lev(a_mid, b_mid, max_cost)
+
+# CPython's weighted Levenshtein over the shorter `short` and longer `long`.
+fn cpython_lev(short: StrView, long: StrView, max_cost: i64) -> Option<i64>
+    let m: i64 = short.len
+    let n: i64 = long.len
+    if (n - m) * MOVE_COST > max_cost
+        return None
+    var prev: Vec<i64> = vec_with_cap<i64>(m + 1)
+    var cur: Vec<i64> = vec_with_cap<i64>(m + 1)
+    for i in 0..=m
+        prev.push(i * MOVE_COST)
+        cur.push(0)
+    for j in 1..=n
+        let code: u8 = long.get(j - 1)
+        cur.set(0, j * MOVE_COST)
+        var row_min: i64 = j * MOVE_COST
+        for i in 1..=m
+            let substitute: i64 = prev.get(i - 1) + substitution_cost(code, short.get(i - 1))
+            var v: i64 = prev.get(i) + MOVE_COST
+            let insert: i64 = cur.get(i - 1) + MOVE_COST
+            if insert < v
+                v = insert
+            if substitute < v
+                v = substitute
+            cur.set(i, v)
+            if v < row_min
+                row_min = v
+        if row_min - (n - j) * MOVE_COST > max_cost
+            return None
+        var recycled: Vec<i64> = prev
+        prev = cur
+        cur = recycled
+    let result: i64 = prev.get(m)
+    if result > max_cost
+        return None
+    Some(result)
