@@ -123,8 +123,12 @@ const PCID_LIVE_MAX: i32 = 64
 var g_pcid_enabled: bool = false
 var pcid_gen: [4096]u32
 # pc_seen[cpu * PCID_COUNT + pcid]: the generation of `pcid` that this CPU's
-# TLB reflects; 0 is "nothing yet", and the first load flushes.
-var pc_seen: [262144]u32
+# TLB reflects; 0 is "nothing yet", and the first load flushes. A megabyte,
+# so vmm_set_pcid_seen takes it from the kernel heap at boot instead of .bss:
+# in .bss it alone puts the image past the physical 8 MiB OVMF keeps ACPI NVS
+# in (kernel/linker.ld). 0 until installed; the tagged-TLB path is off then.
+var pc_seen: *u8 = 0 as *u8
+pub const PCID_SEEN_BYTES: u64 = (VMM_MAX_CPUS as u64) * (PCID_COUNT as u64) * 4
 var pcid_live_pml4: [64]u64
 var pcid_live_id: [64]u16
 var pcid_live_n: i32 = 0
@@ -196,6 +200,26 @@ pub fn vmm_pcid_enabled() -> bool
 fn pc_seen_index(cpu: i32, pcid: u32) -> u64
     (cpu as u64) * (PCID_COUNT as u64) + (pcid as u64)
 
+fn pc_seen_get(cpu: i32, pcid: u32) -> u32
+    let slot: *u32 = (pc_seen + pc_seen_index(cpu, pcid) * 4) as *u32
+    *slot
+
+fn pc_seen_put(cpu: i32, pcid: u32, gen: u32)
+    let slot: *u32 = (pc_seen + pc_seen_index(cpu, pcid) * 4) as *u32
+    *slot = gen
+
+# Install pc_seen's storage, zeroed so every CPU's first load of a PCID
+# flushes. `mem` comes from the kernel heap once it is up; without it the
+# tagged-TLB path is turned off, and plain CR3 loads still flush.
+pub fn vmm_set_pcid_seen(mem: *u8)
+    if mem == 0 as *u8
+        g_pcid_enabled = false
+        klog("[vmm] PCID off: no memory for pc_seen\n")
+        return
+    for i in 0..PCID_SEEN_BYTES
+        *(mem + i) = 0
+    pc_seen = mem
+
 fn pcid_ok(pcid: u32) -> bool
     pcid != 0 and pcid < PCID_COUNT
 
@@ -266,12 +290,14 @@ pub fn vmm_pcid_changed(pcid: u32)
 
 # True when `cpu`'s TLB may hold stale entries for `pcid`.
 pub fn vmm_pcid_stale(cpu: i32, pcid: u32) -> bool
-    pc_seen[pc_seen_index(vmm_cpu_of(cpu), pcid)] != pcid_gen[pcid]
+    if pc_seen == 0 as *u8
+        return false
+    pc_seen_get(vmm_cpu_of(cpu), pcid) != pcid_gen[pcid]
 
 # Record that `cpu`'s TLB now reflects `pcid`'s current generation.
 pub fn vmm_pcid_synced(cpu: i32, pcid: u32)
-    if pcid_ok(pcid)
-        pc_seen[pc_seen_index(vmm_cpu_of(cpu), pcid)] = pcid_gen[pcid]
+    if pcid_ok(pcid) and pc_seen != 0 as *u8
+        pc_seen_put(vmm_cpu_of(cpu), pcid, pcid_gen[pcid])
 
 # A CPU index that indexes the per-CPU arrays.
 fn vmm_cpu_of(cpu: i32) -> i32
