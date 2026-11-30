@@ -62,6 +62,11 @@ TERMSESSION = RITZ_ROOT / "ritzlib" / "termsession.ritz"
 PROGRAM = """\
 import tty.ldisc
 
+# Two terminals' line disciplines: the console's and a second, to prove they
+# share no state (#5300).
+var ld: Ldisc
+var ld2: Ldisc
+
 var rbuf: [512]u8
 var ebuf: [512]u8
 
@@ -69,13 +74,13 @@ fn type_str(s: *u8) -> i32
     var p: *u8 = s
     var raised: i32 = 0
     while *p != 0
-        raised = raised + ldisc_input(*p)
+        raised = raised + ld.input(*p)
         p = p + 1
     raised
 
 # The bytes a read of up to max returns equal s (exactly).
 fn read_is(max: i64, s: *u8) -> bool
-    let n: i64 = ldisc_read(@rbuf[0], max)
+    let n: i64 = ld.read(@rbuf[0], max)
     var i: i64 = 0
     while *(s + i) != 0
         if i >= n or rbuf[i] != *(s + i)
@@ -89,12 +94,12 @@ fn type_view(s: StrView) -> i32
     var raised: i32 = 0
     var i: i64 = 0
     while i < s.len
-        raised = raised + ldisc_input(*(s.ptr + i))
+        raised = raised + ld.input(*(s.ptr + i))
         i = i + 1
     raised
 
 fn read_is_view(max: i64, s: StrView) -> bool
-    let n: i64 = ldisc_read(@rbuf[0], max)
+    let n: i64 = ld.read(@rbuf[0], max)
     if n != s.len
         return false
     var i: i64 = 0
@@ -105,7 +110,7 @@ fn read_is_view(max: i64, s: StrView) -> bool
     true
 
 fn echo_is(s: *u8) -> bool
-    let n: i64 = ldisc_take_echo(@ebuf[0], 512)
+    let n: i64 = ld.take_echo(@ebuf[0], 512)
     var i: i64 = 0
     while *(s + i) != 0
         if i >= n or ebuf[i] != *(s + i)
@@ -114,17 +119,17 @@ fn echo_is(s: *u8) -> bool
     i == n
 
 fn main() -> i32
-    ldisc_reset()
-    if ldisc_get_flags() != (TTY_ECHO | TTY_ICANON | TTY_ISIG)
+    ld.reset()
+    if ld.get_flags() != (TTY_ECHO | TTY_ICANON | TTY_ISIG)
         return 1
     # Canonical: nothing readable until the line ends; CR ends it as NL.
     type_str(c"ab")
-    if ldisc_readable()
+    if ld.readable()
         return 2
     type_str(c"\\r")
-    if not ldisc_readable() or not read_is(100, c"ab\\n")
+    if not ld.readable() or not read_is(100, c"ab\\n")
         return 3
-    if ldisc_readable()
+    if ld.readable()
         return 4
     # Echo: the bytes, then CR NL for the line end.
     if not echo_is(c"ab\\r\\n")
@@ -143,11 +148,11 @@ fn main() -> i32
     # Ctrl-C (ISIG): no input, the line is dropped, ^C echoed, interrupt up.
     if type_str(c"sleep\\x03") != 1
         return 10
-    if ldisc_readable() or not ldisc_intr_pending()
+    if ld.readable() or not ld.intr_pending()
         return 11
     if not echo_is(c"sleep^C\\r\\n")
         return 12
-    if not ldisc_take_intr() or ldisc_take_intr()
+    if not ld.take_intr() or ld.take_intr()
         return 13
     type_str(c"ok\\r")
     if not read_is(100, c"ok\\n")
@@ -163,7 +168,7 @@ fn main() -> i32
         return 16
     # Ctrl-D: on an empty line read returns 0 once; else it ends the line.
     type_str(c"\\x04")
-    if not ldisc_readable() or ldisc_read(@rbuf[0], 100) != 0 or ldisc_readable()
+    if not ld.readable() or ld.read(@rbuf[0], 100) != 0 or ld.readable()
         return 17
     type_str(c"hi\\x04")
     if not read_is(100, c"hi")
@@ -172,68 +177,68 @@ fn main() -> i32
     # A long line keeps 255 bytes and its NL.
     var i: i32 = 0
     while i < 300
-        ldisc_input(120)
+        ld.input(120)
         i = i + 1
-    ldisc_input(13)
-    if ldisc_read(@rbuf[0], 512) != 256 or rbuf[254] != 120 or rbuf[255] != 10
+    ld.input(13)
+    if ld.read(@rbuf[0], 512) != 256 or rbuf[254] != 120 or rbuf[255] != 10
         return 19
-    ldisc_take_echo(@ebuf[0], 512)
+    ld.take_echo(@ebuf[0], 512)
     # No ECHO: nothing echoed, editing still works.
-    ldisc_set_flags(TTY_ICANON | TTY_ISIG)
+    ld.set_flags(TTY_ICANON | TTY_ISIG)
     type_str(c"ab\\x7fc\\r")
     if not read_is(100, c"ac\\n") or not echo_is(c"")
         return 20
     # Raw (the shell's line editor): every byte readable at once, Ctrl-C, DEL and
     # CR are data, nothing echoed, no interrupt.
-    ldisc_set_flags(0)
-    if ldisc_get_flags() != 0
+    ld.set_flags(0)
+    if ld.get_flags() != 0
         return 21
-    if type_str(c"a\\x03\\x7f\\r") != 0 or ldisc_intr_pending()
+    if type_str(c"a\\x03\\x7f\\r") != 0 or ld.intr_pending()
         return 22
     if not read_is(2, c"a\\x03") or not read_is(100, c"\\x7f\\r") or not echo_is(c"")
         return 23
     # Raw with ECHO echoes the byte as it is.
-    ldisc_set_flags(TTY_ECHO)
+    ld.set_flags(TTY_ECHO)
     type_str(c"q")
     if not echo_is(c"q") or not read_is(100, c"q")
         return 24
     # Leaving canonical mode makes a half-edited line readable.
-    ldisc_set_flags(TTY_FLAGS_DEFAULT)
+    ld.set_flags(TTY_FLAGS_DEFAULT)
     type_str(c"half")
-    ldisc_set_flags(0)
+    ld.set_flags(0)
     if not read_is(100, c"half")
         return 25
     # Turning ISIG off drops an undelivered interrupt; unknown bits dropped.
-    ldisc_set_flags(TTY_FLAGS_DEFAULT)
+    ld.set_flags(TTY_FLAGS_DEFAULT)
     type_str(c"\\x03")
-    ldisc_set_flags(TTY_ECHO | TTY_ICANON)
-    if ldisc_intr_pending()
+    ld.set_flags(TTY_ECHO | TTY_ICANON)
+    if ld.intr_pending()
         return 26
-    ldisc_set_flags(0xFFFF)
-    if ldisc_get_flags() != TTY_FLAGS_ALL
+    ld.set_flags(0xFFFF)
+    if ld.get_flags() != TTY_FLAGS_ALL
         return 27
     # A small echo take leaves the rest queued.
     echo_is(c"")
     type_str(c"wxyz")
-    if ldisc_take_echo(@ebuf[0], 2) != 2 or ebuf[1] != 120 or not echo_is(c"yz")
+    if ld.take_echo(@ebuf[0], 2) != 2 or ebuf[1] != 120 or not echo_is(c"yz")
         return 28
     # The raw queue holds a 16 KiB paste (#4831) with nobody reading ...
-    ldisc_reset()
-    ldisc_set_flags(0)
+    ld.reset()
+    ld.set_flags(0)
     i = 0
     while i < 16384
-        ldisc_input((97 + i % 26) as u8)
+        ld.input((97 + i % 26) as u8)
         i = i + 1
-    if ldisc_overruns() != 0
+    if ld.overruns() != 0
         return 29
     # ... and each byte past it is dropped and counted, not lost silently.
-    ldisc_input(33)
-    ldisc_input(33)
-    if ldisc_overruns() != 2
+    ld.input(33)
+    ld.input(33)
+    if ld.overruns() != 2
         return 30
     var total: i64 = 0
     var in_order: bool = true
-    var n: i64 = ldisc_read(@rbuf[0], 512)
+    var n: i64 = ld.read(@rbuf[0], 512)
     while n > 0
         var j: i64 = 0
         while j < n
@@ -241,25 +246,42 @@ fn main() -> i32
                 in_order = false
             j = j + 1
         total = total + n
-        n = ldisc_read(@rbuf[0], 512)
+        n = ld.read(@rbuf[0], 512)
     if total != 16384 or not in_order
         return 31
     # Room again: input is taken, and the count stays (it only grows).
-    ldisc_input(120)
-    if not read_is_view(100, "x") or ldisc_overruns() != 2
+    ld.input(120)
+    if not read_is_view(100, "x") or ld.overruns() != 2
         return 32
     # A completed canonical line that does not fit is counted the same.
     i = 0
     while i < 16380
-        ldisc_input(120)
+        ld.input(120)
         i = i + 1
-    ldisc_set_flags(TTY_ICANON)
+    ld.set_flags(TTY_ICANON)
     type_view("abcdef\\r")
-    if ldisc_overruns() != 5
+    if ld.overruns() != 5
         return 33
-    ldisc_reset()
-    if ldisc_overruns() != 0 or ldisc_readable()
+    ld.reset()
+    if ld.overruns() != 0 or ld.readable()
         return 34
+    # Two instances do not share input, echo or flags (#5300).
+    ld2.reset()
+    ld.set_flags(0)
+    ld2.set_flags(0)
+    ld.input(97)
+    ld2.input(98)
+    if not ld.readable() or not ld2.readable()
+        return 35
+    if ld.read(@rbuf[0], 10) != 1 or rbuf[0] != 97
+        return 36
+    if ld.readable()
+        return 37
+    if ld2.read(@rbuf[0], 10) != 1 or rbuf[0] != 98
+        return 38
+    ld2.set_flags(TTY_ECHO)
+    if ld.get_flags() != 0 or ld2.get_flags() != TTY_ECHO
+        return 39
     0
 """
 
@@ -280,7 +302,12 @@ CLAIMS = {1: "cooked by default", 2: "canonical: no partial line readable",
           31: "the queued paste reads back whole, in order",
           32: "input is taken again once read; the count stays",
           33: "a canonical line that does not fit is counted",
-          34: "reset clears the queue and the count"}
+          34: "reset clears the queue and the count",
+          35: "two instances buffer separately",
+          36: "the first instance reads its own byte",
+          37: "... and does not see the second's",
+          38: "the second instance reads its own byte",
+          39: "two instances keep separate flags"}
 
 
 @pytest.mark.integration
@@ -345,7 +372,7 @@ def test_irq4_feeds_the_line_discipline_and_delivers_ctrl_c():
     assert "serial_poll" not in irq
     pull = _body(_code(CONSOLE), "tty_console_pull")
     assert "tty_console_input(" in pull
-    assert "ldisc_input(" in _body(_code(CONSOLE), "tty_console_input")
+    assert "g_ldisc.input(" in _body(_code(CONSOLE), "tty_console_input")
     kill = _body(_code(CONSOLE), "tty_console_kill_foreground")
     assert "process_kill_current(TTY_INTR_STATUS)" in kill
     assert re.search(r"TTY_INTR_STATUS: i32 = 130\b", _code(CONSOLE))
@@ -375,7 +402,7 @@ def test_tty_syscalls_numbered_and_registered():
     get = _body(_code(FILE_RT), "sys_tty_getattr_handler")
     assert "uptr_check_write(rsi as *u8, 8)" in get, "TtyAttrs is 8 bytes: flags, overruns"
     assert "tty_console_overruns()" in get
-    assert "ldisc_overruns()" in _body(_code(CONSOLE), "tty_console_overruns")
+    assert "g_ldisc.overruns()" in _body(_code(CONSOLE), "tty_console_overruns")
     attrs = re.search(r"pub struct TtyAttrs\n((?:    .*\n)+)", sys + "\n").group(1)
     assert re.findall(r"^    (\w+): u32", attrs, re.M) == ["flags", "overruns"]
     ts = _code(TERMSESSION)
@@ -526,7 +553,7 @@ def test_foreground_group(tmp_path):
 def test_ctrl_c_goes_only_to_the_foreground():
     due = _body(_code(CONSOLE), "tty_console_intr_due")
     assert "tty_fg_is_current()" in due, "the console asks tty/fg.ritz whose Ctrl-C it is"
-    assert "ldisc_take_intr()" in due, "a Ctrl-C outside the foreground is dropped"
+    assert "g_ldisc.take_intr()" in due, "a Ctrl-C outside the foreground is dropped"
     assert "proc." not in _code(FG).replace("import proc.table", ""), \
         "fg.ritz keeps pids, not Proc pointers (#3629 rewrites the table)"
 
@@ -565,6 +592,8 @@ import tty.ldisc
 import tty.fg
 import tty.restore
 
+var ld: Ldisc
+
 # tty_fg_set's answers (Result<(), Errno>).
 fn ok(r: Result<(), Errno>) -> bool
     match r
@@ -594,18 +623,18 @@ fn fg_is(pid: u64, root_in: bool) -> bool
 
 fn main() -> i32
     proc_table_reset()
-    ldisc_reset()
+    ld.reset()
     tty_fg_reset()
     tty_restore_reset()
     proc_enter_init(4096)
     let rzsh: i32 = spawn()
     # rzsh edits a line raw, then restores the cooked console itself before
     # a command: its record goes (the setter restored itself).
-    tty_restore_set_attrs(0)
-    if ldisc_get_flags() != 0 or tty_restore_depth() != 1
+    tty_restore_set_attrs(@&ld, 0)
+    if ld.get_flags() != 0 or tty_restore_depth() != 1
         return 1
-    tty_restore_set_attrs(TTY_FLAGS_DEFAULT)
-    if ldisc_get_flags() != TTY_FLAGS_DEFAULT or tty_restore_depth() != 0
+    tty_restore_set_attrs(@&ld, TTY_FLAGS_DEFAULT)
+    if ld.get_flags() != TTY_FLAGS_DEFAULT or tty_restore_depth() != 0
         return 2
     if not ok(tty_restore_set_fg(TTY_FG_CHILDREN, 0)) or not fg_is(2, false)
         return 3
@@ -614,11 +643,11 @@ fn main() -> i32
     # itself the foreground; its death gives rzsh back the cooked console and
     # rzsh's own foreground.
     let ed: i32 = spawn()
-    tty_restore_set_attrs(0)
+    tty_restore_set_attrs(@&ld, 0)
     if not ok(tty_restore_set_fg(TTY_FG_PID, 3)) or not fg_is(3, true)
         return 4
     exit_to(130, rzsh)
-    if ldisc_get_flags() != TTY_FLAGS_DEFAULT
+    if ld.get_flags() != TTY_FLAGS_DEFAULT
         return 5
     if not fg_is(2, false)
         return 6
@@ -630,67 +659,67 @@ fn main() -> i32
 
     # Set then reap: pid 4 goes raw; the kernel marks it PROC_REAP and its
     # next return to user exits through sys_exit_impl like any exit.
-    tty_restore_set_attrs(TTY_ECHO)
+    tty_restore_set_attrs(@&ld, TTY_ECHO)
     match proc_mark_exit(4)
         Ok(_) => pass
         Err(_) => return 8
     if proc_reap_current() != 1
         return 8
     exit_to(137, rzsh)
-    if ldisc_get_flags() != TTY_FLAGS_DEFAULT or tty_restore_depth() != 1
+    if ld.get_flags() != TTY_FLAGS_DEFAULT or tty_restore_depth() != 1
         return 9
 
     # Nested setters unwind LIFO: pid 5 sets echo only, its child pid 6 goes
     # raw; 6's death gives back echo only, then 5's the cooked console.
     let outer: i32 = spawn()
-    tty_restore_set_attrs(TTY_ECHO)
+    tty_restore_set_attrs(@&ld, TTY_ECHO)
     spawn()
-    tty_restore_set_attrs(0)
+    tty_restore_set_attrs(@&ld, 0)
     exit_to(130, outer)
-    if ldisc_get_flags() != TTY_ECHO
+    if ld.get_flags() != TTY_ECHO
         return 10
     exit_to(130, rzsh)
-    if ldisc_get_flags() != TTY_FLAGS_DEFAULT or tty_restore_depth() != 1
+    if ld.get_flags() != TTY_FLAGS_DEFAULT or tty_restore_depth() != 1
         return 11
 
     # Out of order: pid 7 sets echo only, pid 8 (its child) goes raw, and 7
     # dies first. 8's write stands; 8's death goes back to before 7.
     let seven: i32 = spawn()
-    tty_restore_set_attrs(TTY_ECHO)
+    tty_restore_set_attrs(@&ld, TTY_ECHO)
     let eight: i32 = spawn()
-    tty_restore_set_attrs(0)
+    tty_restore_set_attrs(@&ld, 0)
     proc_set_current(seven)
     exit_to(130, eight)
-    if ldisc_get_flags() != 0
+    if ld.get_flags() != 0
         return 12
     exit_to(130, rzsh)
-    if ldisc_get_flags() != TTY_FLAGS_DEFAULT or tty_restore_depth() != 1
+    if ld.get_flags() != TTY_FLAGS_DEFAULT or tty_restore_depth() != 1
         return 13
 
     # A setter that restored itself is not restored again: pid 9 goes raw
     # and back, then rzsh goes raw (for its line editor); 9's death leaves
     # rzsh's raw console alone.
     let nine: i32 = spawn()
-    tty_restore_set_attrs(0)
-    tty_restore_set_attrs(TTY_FLAGS_DEFAULT)
+    tty_restore_set_attrs(@&ld, 0)
+    tty_restore_set_attrs(@&ld, TTY_FLAGS_DEFAULT)
     if tty_restore_depth() != 1
         return 14
     proc_set_current(rzsh)
-    tty_restore_set_attrs(0)
+    tty_restore_set_attrs(@&ld, 0)
     proc_set_current(nine)
     exit_to(0, rzsh)
-    if ldisc_get_flags() != 0
+    if ld.get_flags() != 0
         return 15
 
     # A write that changes nothing saves nothing, and its writer's death
     # changes nothing.
     spawn()
     let depth: i32 = tty_restore_depth()
-    tty_restore_set_attrs(0)
+    tty_restore_set_attrs(@&ld, 0)
     if tty_restore_depth() != depth
         return 16
     exit_to(0, rzsh)
-    if ldisc_get_flags() != 0 or not fg_is(2, false)
+    if ld.get_flags() != 0 or not fg_is(2, false)
         return 17
     0
 """
@@ -751,7 +780,7 @@ def test_every_exit_path_restores_the_console():
     assert "sys_exit_impl(status)" in _body(process, "process_kill_current")
     assert "sys_exit_impl(PROC_REAP_STATUS)" in _body(process, "process_reap_exit")
     console = _code(CONSOLE)
-    assert "tty_restore_set_attrs(flags)" in _body(console, "tty_console_set_flags")
+    assert "tty_restore_set_attrs(@&g_ldisc, flags)" in _body(console, "tty_console_set_flags")
     assert "tty_restore_set_fg(mode, pid)" in _body(console, "tty_console_set_fg")
-    assert "ldisc_set_flags" not in console and "tty_fg_set" not in console, \
+    assert ".set_flags(" not in console and "tty_fg_set" not in console, \
         "every console write is saved for its writer's death"

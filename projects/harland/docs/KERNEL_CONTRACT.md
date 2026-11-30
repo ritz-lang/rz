@@ -80,8 +80,8 @@ fn sys_spawn_bg(path: *u8, argv: **u8, argc: i32) -> i64
   detached: nobody can wait for it, and its exit frees its slot.
 - **Returns**: the child's pid, or a negative errno (ENOENT, ENOEXEC,
   ENOMEM, EAGAIN with 32 processes live, E2BIG, EFAULT)
-- The child's fds 0-2 are the caller's: a pipe end there is shared with it
-  (AGAST #4955). It gets no other fd of the caller's.
+- The child's fds 0-2 are the caller's: a pipe or pty end there is shared
+  with it (AGAST #4955, #5300). It gets no other fd of the caller's.
 
 #### SYS_PIPE (29)
 
@@ -108,11 +108,34 @@ fn sys_spawn_io(path: *u8, argv: **u8, argc: i32, stdio: *SpawnStdio) -> i64
 
 - Like SYS_SPAWN_BG (28). `stdio` is `{ stdin: i32, stdout: i32, stderr:
   i32 }`: each the caller's fd that the child's fd 0, 1 or 2 shares;
-  `{ 0, 1, 2 }` is the caller's own stdio. Each must be a pipe end or a
-  console fd. A child closing a redirected fd 0-2 gets the console back
+  `{ 0, 1, 2 }` is the caller's own stdio. Each must be a pipe end, a pty
+  end or a console fd. A child closing a redirected fd 0-2 gets the console back
   there. `ritzlib.command`'s `Command` is the portable API.
 - **Returns**: as SYS_SPAWN_BG, and EBADF (nothing started) for a stdio fd
   that is not open or is a file
+
+#### SYS_PTY_OPEN (95)
+
+```ritz
+# A pseudo-terminal pair (AGAST #5300): fds[0] master, fds[1] slave
+fn sys_pty_open(fds: *[2]i32) -> i32
+```
+
+- **A syscall, not /dev/ptmx.** Harland's namespace has no device nodes, so
+  the Linux open /dev/ptmx + /dev/pts/<n> sequence has nothing to open. One
+  call returns both ends, as `pipe(2)` returns its two; `ritzlib.term`'s
+  `pty_open` wraps it as a `Pty` that owns both fds.
+- `fds[0]` is the master, `fds[1]` the slave, the lowest free fds. The slave
+  is a tty with its own line discipline (`tty/ldisc.ritz`), echo and window
+  size, so a program spawned on it sees fd 0-2 as a terminal. A write to the
+  master is typed input for the slave, through the slave's line discipline;
+  the echo and the slave's own writes are what a read of the master returns.
+  A read of the slave returns a line (canonical) or a byte (raw), as `read(0)`
+  does on the console. `poll` reports POLLIN/POLLOUT on both ends; `fstat`
+  says S_IFCHR. A closed master gives the slave EOF; a write to the slave
+  without a master is EIO. A pty needs no capability. 8 pairs can be open at
+  once.
+- **Returns**: 0, or ENFILE (no pty or fd free), EFAULT
 
 #### SYS_WAIT_NOHANG (91), SYS_KILL (92)
 
@@ -199,8 +222,29 @@ fn sys_tty_setattr(fd: i32, attrs: *TtyAttrs) -> i32
   (getattr only; #4831): input bytes dropped since boot because the
   console's 16 KiB input queue was full. It only grows; a reader compares
   it with its last look (ritzlib.termsession's `KeyReader.take_overruns()`).
-- **fd**: 0, 1 or 2 when it is not an open file
+- **fd**: any pty end (master or slave) names that pair's discipline; 0, 1
+  or 2 when it is not an open file or pipe end names the console's. Each
+  pty's flags are its own; `tty_setattr` on a slave is how rzsh's line editor
+  enters raw mode.
 - **Returns**: 0, ENOTTY for any other fd, EFAULT for a bad `attrs`
+
+#### SYS_TTY_GETWINSIZE (96), SYS_TTY_SETWINSIZE (97)
+
+```ritz
+# A pty's window size (AGAST #5300): rows, columns, pixels
+fn sys_tty_getwinsize(fd: i32, ws: *Winsize) -> i32
+fn sys_tty_setwinsize(fd: i32, ws: *Winsize) -> i32
+```
+
+- **ws**: eight bytes, four u16s: `{ ws_row, ws_col, ws_xpixel, ws_ypixel }`
+  (Linux's `struct winsize`). A new pty is 24x80 and the pixels are 0. A
+  full-screen program asks its size with `ritzlib.term.get_winsize`; setting
+  it is how a terminal emulator (Prism) tells its shell the window changed.
+  Harland has no signals yet, so a set does not send SIGWINCH; a polled
+  reader sees it through the next `get_winsize` (follow-up when signals
+  land). The console reports 24x80 and keeps it.
+- **fd**: any pty end, or a console fd
+- **Returns**: 0, ENOTTY for any other fd, EFAULT for a bad `ws`
 
 #### SYS_TTY_SETFG (16)
 
