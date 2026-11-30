@@ -1,0 +1,1076 @@
+# Harland netstack: TCP connection state machine (docs/TCP.md section 1;
+# RFC 9293)
+#
+# One connection's RFC 9293 state machine as a sans-I/O value: it reads a
+# parsed Segment, the current time and an app command, and returns the
+# segments to send and the events to post. It never reads a clock, draws a
+# random number, allocates or touches a NIC; the caller (netd or a host
+# test) owns the clock, the generator and the wire.
+#
+# The three entry points are pure functions of the connection's state:
+#
+#   on_segment(seg, now_ms)   one received segment
+#   on_timer(now_ms)          every timer due now: RTO, delayed ACK,
+#                             zero-window probe, TIME_WAIT
+#   on_app(cmd, now_ms)       one decoded app request
+#
+# Actions is a fixed-capacity value: MAX_REPLIES outgoing segments and
+# MAX_EVENTS app events, each with a count. A Reply names the send-buffer
+# bytes it carries; Conn.reply_payload reads them, and they stay valid
+# until the next entry-point call. An Event carries an offset into
+# Conn.recv.arena for EV_STREAM, read with Conn.event_data, valid for the
+# same window. The bounded shape is deliberate: netd has no allocator, so
+# a burst can never make the core grow.
+#
+# The stream kinds mirror docs/TCP.md section 2. They are constants here
+# until the stream ABI lands in net_abi; netstack stays a leaf and only
+# imports what its own decoder needs.
+
+import netstack.tcp.segment {
+    Segment,
+    TCP_FIN, TCP_SYN, TCP_RST, TCP_PSH, TCP_ACK,
+    seq_lt, seq_le, seq_gt, seq_ge, seq_add, seq_diff, seq_between
+}
+
+# ---------------------------------------------------------------------------
+# Capacities and tunables
+
+pub const SND_CAP: i64 = 32768           # unacknowledged app bytes per conn
+pub const RCV_CAP: i64 = 32768           # receive bytes not yet delivered
+pub const OOO_MAX: i64 = 4               # bounded out-of-order queue
+pub const MAX_SEG: i64 = 1460            # the most one queued segment holds
+pub const RCV_ARENA: i64 = MAX_SEG * (OOO_MAX + 1)
+pub const MAX_REPLIES: i64 = 4
+pub const MAX_EVENTS: i64 = 4
+
+pub const OUR_MSS: u16 = 1460            # what we advertise in a SYN
+pub const DEFAULT_PEER_MSS: u16 = 536    # RFC 9293 default when none arrives
+pub const RCV_WINDOW_MAX: u16 = 65535
+
+pub const INITIAL_RTO_MS: u64 = 1000     # RFC 6298 initial RTO
+pub const MAX_RTO_MS: u64 = 60000
+pub const MAX_SYN_RETRIES: i64 = 5
+pub const MAX_DATA_RETRIES: i64 = 5
+pub const DELAYED_ACK_MS: u64 = 200      # at most; or every second full segment
+pub const DELAYED_ACK_SEGS: i64 = 2
+pub const TIME_WAIT_MS: u64 = 120000     # 2 * MSL
+pub const PERSIST_BASE_MS: u64 = 1000    # zero-window probe
+pub const PERSIST_MAX_MS: u64 = 60000
+
+# ---------------------------------------------------------------------------
+# Stream ABI (docs/TCP.md section 2)
+
+pub const APP_CONNECT: u16 = 6
+pub const APP_WRITE: u16 = 7
+pub const APP_LISTEN: u16 = 8
+pub const APP_ACCEPT: u16 = 9
+pub const APP_SHUTDOWN: u16 = 10
+
+pub const EV_BOUND: u16 = 18
+pub const EV_CLOSED: u16 = 19
+pub const EV_ERROR: u16 = 20
+pub const EV_STREAM: u16 = 21
+pub const EV_CONNECTED: u16 = 22
+pub const EV_ACCEPTED: u16 = 23
+pub const EV_WRITABLE: u16 = 24
+pub const EV_EOF: u16 = 25
+
+# AppDesc.status values of an EV_ERROR (the negative Errno numbers).
+pub const APP_ECONNRESET: i16 = -104
+pub const APP_ETIMEDOUT: i16 = -110
+pub const APP_ECONNREFUSED: i16 = -111
+
+# ---------------------------------------------------------------------------
+# The two inputs the core cannot invent
+
+# Monotonic milliseconds. netd reads CLOCK_MONOTONIC; a test advances it.
+pub trait Clock
+    fn now_ms(self: @Self) -> u64
+
+# A 32-bit random value. netd reads GetRandom; a test seeds a
+# deterministic sequence.
+pub trait Rng
+    fn next_u32(self: @&Self) -> u32
+
+# ---------------------------------------------------------------------------
+# States: the eleven of RFC 9293 Figure 4.
+
+pub enum TcpState
+    Closed
+    Listen
+    SynSent
+    SynReceived
+    Established
+    FinWait1
+    FinWait2
+    CloseWait
+    Closing
+    LastAck
+    TimeWait
+
+# ---------------------------------------------------------------------------
+# What the app asks the connection to do.
+
+pub enum AppCommand
+    Connect                          # active open: emit the SYN
+    Write([u8])                      # queue app bytes; Actions.accepted
+    Shutdown                         # half-close: FIN after queued bytes
+    Abort                            # RST now
+
+# ---------------------------------------------------------------------------
+# What the connection returns.
+
+# One outgoing segment. `off`/`len` name bytes in the connection's send
+# buffer (Conn.reply_payload); `len` 0 means no payload.
+pub struct Reply
+    flags: u8
+    seq: u32
+    ack: u32
+    window: u16
+    off: i64
+    len: i64
+    emit_mss: bool
+    mss: u16
+
+# One app event. For EV_STREAM, `arena_off`/`length` name bytes in
+# Conn.recv.arena (Conn.event_data).
+pub struct Event
+    kind: u16
+    handle: u32
+    status: i16
+    addr: [4]u8
+    port: u16
+    arena_off: u32
+    length: u32
+
+# The fixed-capacity result of one entry-point call.
+pub struct Actions
+    replies: [MAX_REPLIES]Reply
+    reply_count: i64
+    events: [MAX_EVENTS]Event
+    event_count: i64
+    accepted: i64                    # APP_WRITE bytes taken
+
+impl Event
+    # A small event about `handle`, with no payload and status 0.
+    pub fn new(kind: u16, handle: u32) -> Event
+        Event {
+            kind: kind,
+            handle: handle,
+            status: 0,
+            addr: [0, 0, 0, 0],
+            port: 0,
+            arena_off: 0,
+            length: 0,
+        }
+
+impl Actions
+    fn push_reply(self: @&Actions, r: Reply)
+        if self.reply_count < MAX_REPLIES
+            self.replies[self.reply_count] = r
+            self.reply_count += 1
+
+    fn push_event(self: @&Actions, e: Event)
+        if self.event_count < MAX_EVENTS
+            self.events[self.event_count] = e
+            self.event_count += 1
+
+fn reply(flags: u8, seq: u32, ack: u32, window: u16) -> Reply
+    Reply {
+        flags: flags,
+        seq: seq,
+        ack: ack,
+        window: window,
+        off: 0,
+        len: 0,
+        emit_mss: false,
+        mss: 0,
+    }
+
+# An Actions with every count zero. A `var x: T` binding is uninitialized
+# in Ritz, so entry points start from this, never from a bare `var`.
+pub fn no_actions() -> Actions
+    Actions { reply_count: 0, event_count: 0, accepted: 0 }
+
+# The RST RFC 9293 section 3.10.7.1 answers a segment with no connection,
+# or None when the segment already was a RST.
+pub fn rst_for(seg: @Segment) -> Option<Reply>
+    if seg.has(TCP_RST)
+        return None
+    if seg.has(TCP_ACK)
+        return Some(reply(TCP_RST, seg.ack, 0, 0))
+    var ack = seq_add(seg.seq, seg.payload.len as u32)
+    if seg.has(TCP_SYN)
+        ack = seq_add(ack, 1)
+    if seg.has(TCP_FIN)
+        ack = seq_add(ack, 1)
+    Some(reply(TCP_RST | TCP_ACK, 0, ack, 0))
+
+# The Actions for a segment that matched no connection: the RFC 9293 RST,
+# or nothing when it already was one.
+pub fn rst_actions(seg: @Segment) -> Actions
+    var a = no_actions()
+    match rst_for(seg)
+        Some(r) => a.push_reply(r)
+        None => pass
+    a
+
+# ---------------------------------------------------------------------------
+# Send ring: application bytes not yet acknowledged, kept contiguous so a
+# Reply can name one slice and retransmission re-reads the same bytes.
+
+struct SendBuf
+    buf: [SND_CAP]u8
+    off: i64                         # index of the first unacked byte
+    len: i64                         # unacked bytes from `off`
+
+impl SendBuf
+    fn init(self: @&SendBuf)
+        self.off = 0
+        self.len = 0
+
+    # Append app bytes, compacting first when the tail is full. Returns how
+    # many were accepted, at most bytes.len.
+    fn append(self: @&SendBuf, bytes: [u8]) -> i64
+        if self.len == SND_CAP
+            return 0
+        if self.off + self.len + bytes.len > SND_CAP
+            self.compact()
+        var room = SND_CAP - (self.off + self.len)
+        var n = bytes.len
+        if n > room
+            n = room
+        for i in 0..n
+            self.buf[self.off + self.len + i] = bytes[i]
+        self.len += n
+        n
+
+    fn compact(self: @&SendBuf)
+        for i in 0..self.len
+            self.buf[i] = self.buf[self.off + i]
+        self.off = 0
+
+    # Mark n unacked bytes acknowledged, oldest first.
+    fn ack(self: @&SendBuf, n: i64)
+        if n >= self.len
+            self.off = 0
+            self.len = 0
+            return
+        self.off += n
+        self.len -= n
+
+    # The buffer index of the logical offset `o` (0 = first unacked byte).
+    fn at(self: @SendBuf, o: i64) -> i64
+        self.off + o
+
+# ---------------------------------------------------------------------------
+# Receive: in-order bytes are staged in `arena` for EV_STREAM events; a gap
+# leaves up to OOO_MAX later segments in the bounded queue, delivered when
+# the gap fills.
+
+struct OooSeg
+    used: bool
+    seq: u32
+    len: i64
+    data: [MAX_SEG]u8
+
+struct RecvBuf
+    ooo: [OOO_MAX]OooSeg
+    ooo_count: i64
+    arena: [RCV_ARENA]u8             # this call's in-order bytes
+    arena_len: i64
+
+impl RecvBuf
+    fn init(self: @&RecvBuf)
+        self.ooo_count = 0
+        self.arena_len = 0
+
+    fn ooo_bytes(self: @RecvBuf) -> i64
+        var total: i64 = 0
+        for i in 0..OOO_MAX
+            if self.ooo[i].used
+                total += self.ooo[i].len
+        total
+
+    # Copy `data` into the staging arena and return where it starts.
+    fn stage(self: @&RecvBuf, data: [u8]) -> i64
+        let at = self.arena_len
+        for i in 0..data.len
+            self.arena[at + i] = data[i]
+        self.arena_len += data.len
+        at
+
+    # Copy a queued out-of-order segment into the staging arena.
+    fn stage_ooo(self: @&RecvBuf, idx: i64) -> i64
+        let at = self.arena_len
+        let n = self.ooo[idx].len
+        for i in 0..n
+            self.arena[at + i] = self.ooo[idx].data[i]
+        self.arena_len += n
+        at
+
+    # Queue a segment that starts past the next in-order byte. Returns
+    # false when the queue is full, which drops it (the peer retransmits).
+    # At most MAX_SEG bytes are kept; a longer segment's tail comes back in
+    # a retransmission.
+    fn queue(self: @&RecvBuf, seq: u32, data: [u8]) -> bool
+        var free: i64 = -1
+        for i in 0..OOO_MAX
+            if not self.ooo[i].used
+                free = i
+                break
+        if free < 0
+            return false
+        var n = data.len
+        if n > MAX_SEG
+            n = MAX_SEG
+        self.ooo[free].used = true
+        self.ooo[free].seq = seq
+        self.ooo[free].len = n
+        for i in 0..n
+            self.ooo[free].data[i] = data[i]
+        self.ooo_count += 1
+        true
+
+    # The queued segment that begins exactly at `nxt`, if any.
+    fn take_ready(self: @&RecvBuf, nxt: u32) -> Option<i64>
+        for i in 0..OOO_MAX
+            if self.ooo[i].used and self.ooo[i].seq == nxt
+                return Some(i)
+        None
+
+    fn take(self: @&RecvBuf, idx: i64)
+        self.ooo[idx].used = false
+        self.ooo_count -= 1
+
+# ---------------------------------------------------------------------------
+# One connection.
+
+pub struct Conn
+    state: TcpState
+    handle: u32
+    passive: bool                    # opened by a listener's SYN
+
+    local_ip: u32
+    local_port: u16
+    remote_ip: u32
+    remote_port: u16
+
+    iss: u32
+    snd_una: u32                     # oldest unacknowledged sequence
+    snd_nxt: u32                     # next sequence to transmit
+    snd_max: u32                     # highest sequence ever sent
+    snd_wnd: u32                     # peer's advertised window
+    snd_wl1: u32                     # segment seq of the last window update
+    snd_wl2: u32                     # ack of the last window update
+    mss: u16                         # peer's maximum segment size
+
+    rcv_nxt: u32
+
+    send: SendBuf
+    recv: RecvBuf
+
+    rto_ms: u64
+    retries: i64
+    retx_at: Option<u64>
+    persist_at: Option<u64>
+    persist_rto: u64
+    delayed_ack_at: Option<u64>
+    timewait_at: Option<u64>
+    full_segs_since_ack: i64
+
+    nagle: bool
+    fin_pending: bool
+    fin_sent: bool
+    fin_seq: u32
+    fin_acked: bool
+
+impl Conn
+    # A connection that will actively open to `remote`. It starts Closed;
+    # on_app(Connect) emits the SYN from `iss`.
+    pub fn new_active(
+        local_ip: u32, local_port: u16,
+        remote_ip: u32, remote_port: u16,
+        iss: u32, handle: u32
+    ) -> Conn
+        var c = Conn {
+            state: TcpState.Closed,
+            handle: handle,
+            passive: false,
+            local_ip: local_ip,
+            local_port: local_port,
+            remote_ip: remote_ip,
+            remote_port: remote_port,
+            iss: iss,
+            snd_una: iss,
+            snd_nxt: iss,
+            snd_max: iss,
+            snd_wnd: 0,
+            snd_wl1: 0,
+            snd_wl2: 0,
+            mss: DEFAULT_PEER_MSS,
+            rcv_nxt: 0,
+            rto_ms: INITIAL_RTO_MS,
+            retries: 0,
+            retx_at: None,
+            persist_at: None,
+            persist_rto: PERSIST_BASE_MS,
+            delayed_ack_at: None,
+            timewait_at: None,
+            full_segs_since_ack: 0,
+            nagle: true,
+            fin_pending: false,
+            fin_sent: false,
+            fin_seq: 0,
+            fin_acked: false,
+        }
+        c.send.init()
+        c.recv.init()
+        c
+
+    # A connection a listener spawns for a SYN from `remote`: it waits in
+    # Listen, and the SYN moves it to SynReceived.
+    pub fn new_passive(
+        local_ip: u32, local_port: u16,
+        remote_ip: u32, remote_port: u16,
+        iss: u32, handle: u32
+    ) -> Conn
+        var c = Conn.new_active(local_ip, local_port, remote_ip, remote_port, iss, handle)
+        c.state = TcpState.Listen
+        c.passive = true
+        c
+
+    # Turn Nagle's algorithm off (or on) for this connection.
+    pub fn set_nagle(self: @&Conn, on: bool)
+        self.nagle = on
+
+    # True once the connection is gone and its slot can be reused.
+    pub fn is_closed(self: @Conn) -> bool
+        self.state == TcpState.Closed
+
+    # The earliest time on_timer has work, or None when nothing is timed.
+    pub fn next_deadline(self: @Conn) -> Option<u64>
+        if self.state == TcpState.Closed
+            return None
+        var at = self.retx_at
+        at = earlier(at, self.persist_at)
+        at = earlier(at, self.delayed_ack_at)
+        at = earlier(at, self.timewait_at)
+        at
+
+    # The bytes Reply `r` carries, as a view into the send buffer. Valid
+    # until the next entry-point call.
+    pub fn reply_payload(self: @Conn, r: @Reply) -> [u8]
+        let buf: [u8] = @self.send.buf
+        if r.len <= 0
+            return buf[0..0]
+        buf[r.off..r.off + r.len]
+
+    # The EV_STREAM bytes Event `e` carries, a view into the receive
+    # arena. Valid until the next entry-point call.
+    pub fn event_data(self: @Conn, e: @Event) -> [u8]
+        let arena: [u8] = @self.recv.arena
+        if e.length == 0
+            return arena[0..0]
+        let at = e.arena_off as i64
+        arena[at..at + e.length as i64]
+
+    # Bytes queued by the app but not yet handed to the wire.
+    fn unsent(self: @Conn) -> i64
+        let in_flight = seq_diff(self.snd_nxt, self.snd_una) as i64
+        self.send.len - in_flight
+
+    # True while application data may still be sent on this connection.
+    fn data_sendable(self: @Conn) -> bool
+        let open = self.state == TcpState.Established or self.state == TcpState.CloseWait
+        not self.fin_sent and open
+
+    # The window we advertise: free receive space, bounded by u16.
+    fn window(self: @Conn) -> u16
+        let used = self.recv.ooo_bytes()
+        if used >= RCV_CAP
+            return 0
+        let free = RCV_CAP - used
+        if free > RCV_WINDOW_MAX as i64
+            return RCV_WINDOW_MAX
+        free as u16
+
+    fn push_event(self: @Conn, kind: u16, a: @&Actions)
+        a.push_event(Event.new(kind, self.handle))
+
+    fn push_error(self: @Conn, status: i16, a: @&Actions)
+        var e = Event.new(EV_ERROR, self.handle)
+        e.status = status
+        a.push_event(e)
+
+    # Stage `data` for the app as one EV_STREAM event.
+    fn deliver(self: @&Conn, data: [u8], a: @&Actions)
+        if data.len == 0
+            return
+        let at = self.recv.stage(data)
+        var e = Event.new(EV_STREAM, self.handle)
+        e.arena_off = at as u32
+        e.length = data.len as u32
+        a.push_event(e)
+
+    # Deliver every queued segment that now begins at rcv_nxt.
+    fn drain_ooo(self: @&Conn, a: @&Actions)
+        loop
+            let idx = match self.recv.take_ready(self.rcv_nxt)
+                Some(i) => i
+                None => break
+            let at = self.recv.stage_ooo(idx)
+            let n = self.recv.ooo[idx].len
+            var e = Event.new(EV_STREAM, self.handle)
+            e.arena_off = at as u32
+            e.length = n as u32
+            a.push_event(e)
+            self.rcv_nxt = seq_add(self.rcv_nxt, n as u32)
+            self.recv.take(idx)
+
+    # -----------------------------------------------------------------------
+    # Entry points
+
+    # One received segment.
+    pub fn on_segment(self: @&Conn, seg: @Segment, now_ms: u64) -> Actions
+        var a = no_actions()
+        self.recv.arena_len = 0
+        if seg.has(TCP_RST)
+            self.on_rst(seg, @&a)
+            return a
+        match self.state
+            Closed => pass
+            Listen => self.on_listen(seg, now_ms, @&a)
+            SynSent => self.on_syn_sent(seg, now_ms, @&a)
+            SynReceived => self.on_syn_received(seg, now_ms, @&a)
+            Established | FinWait1 | FinWait2 | CloseWait | Closing | LastAck | TimeWait =>
+                self.on_sync(seg, now_ms, @&a)
+        a
+
+    # Every timer due at now_ms.
+    pub fn on_timer(self: @&Conn, now_ms: u64) -> Actions
+        var a = no_actions()
+        self.recv.arena_len = 0
+        if self.state == TcpState.Closed
+            return a
+        if self.state == TcpState.TimeWait
+            match self.timewait_at
+                Some(t) =>
+                    if now_ms >= t
+                        self.state = TcpState.Closed
+                None => pass
+            return a
+        match self.delayed_ack_at
+            Some(t) =>
+                if now_ms >= t
+                    self.delayed_ack_at = None
+                    self.full_segs_since_ack = 0
+                    self.emit_ack(@&a)
+            None => pass
+        self.tick_persist(now_ms, @&a)
+        self.tick_retx(now_ms, @&a)
+        a
+
+    # One decoded app command.
+    pub fn on_app(self: @&Conn, cmd: AppCommand, now_ms: u64) -> Actions
+        var a = no_actions()
+        self.recv.arena_len = 0
+        match cmd
+            AppCommand.Connect => self.app_connect(now_ms, @&a)
+            AppCommand.Write(bytes) => self.app_write(bytes, now_ms, @&a)
+            AppCommand.Shutdown => self.app_shutdown(now_ms, @&a)
+            AppCommand.Abort => self.app_abort(@&a)
+        a
+
+    # -----------------------------------------------------------------------
+    # App commands
+
+    fn app_connect(self: @&Conn, now_ms: u64, a: @&Actions)
+        if self.state != TcpState.Closed
+            return
+        self.snd_una = self.iss
+        self.snd_nxt = seq_add(self.iss, 1)
+        self.snd_max = self.snd_nxt
+        self.state = TcpState.SynSent
+        self.retries = 0
+        self.rto_ms = INITIAL_RTO_MS
+        self.retx_at = Some(now_ms + self.rto_ms)
+        self.send_syn(a)
+
+    fn app_write(self: @&Conn, bytes: [u8], now_ms: u64, a: @&Actions)
+        if not self.data_sendable()
+            return
+        a.accepted = self.send.append(bytes)
+        self.flush_send(now_ms, a)
+        self.maybe_send_fin(now_ms, a)
+
+    fn app_shutdown(self: @&Conn, now_ms: u64, a: @&Actions)
+        if self.fin_pending or self.fin_sent
+            return
+        self.fin_pending = true
+        self.flush_send(now_ms, a)
+        self.maybe_send_fin(now_ms, a)
+
+    fn app_abort(self: @&Conn, a: @&Actions)
+        if self.state == TcpState.Closed
+            return
+        a.push_reply(reply(TCP_RST | TCP_ACK, self.snd_nxt, self.rcv_nxt, 0))
+        self.state = TcpState.Closed
+
+    # -----------------------------------------------------------------------
+    # Segment transmission
+
+    fn send_syn(self: @&Conn, a: @&Actions)
+        if a.reply_count >= MAX_REPLIES
+            return
+        self.snd_una = self.iss
+        self.snd_nxt = seq_add(self.iss, 1)
+        if seq_lt(self.snd_max, self.snd_nxt)
+            self.snd_max = self.snd_nxt
+        var r = reply(TCP_SYN, self.iss, 0, self.window())
+        r.emit_mss = true
+        r.mss = OUR_MSS
+        a.push_reply(r)
+
+    fn send_synack(self: @&Conn, a: @&Actions)
+        if a.reply_count >= MAX_REPLIES
+            return
+        self.snd_una = self.iss
+        self.snd_nxt = seq_add(self.iss, 1)
+        if seq_lt(self.snd_max, self.snd_nxt)
+            self.snd_max = self.snd_nxt
+        var r = reply(TCP_SYN | TCP_ACK, self.iss, self.rcv_nxt, self.window())
+        r.emit_mss = true
+        r.mss = OUR_MSS
+        a.push_reply(r)
+
+    fn emit_ack(self: @&Conn, a: @&Actions)
+        if a.reply_count >= MAX_REPLIES
+            return
+        a.push_reply(reply(TCP_ACK, self.snd_nxt, self.rcv_nxt, self.window()))
+
+    # Send buffered data allowed by the peer's window, the MSS and Nagle.
+    fn flush_send(self: @&Conn, now_ms: u64, a: @&Actions)
+        if not self.data_sendable()
+            return
+        if self.snd_wnd == 0
+            if self.unsent() > 0
+                self.arm_persist(now_ms)
+            return
+        var in_flight = seq_diff(self.snd_nxt, self.snd_una) as i64
+        while a.reply_count < MAX_REPLIES
+            let buffered = self.send.len - in_flight
+            if buffered <= 0
+                break
+            if in_flight >= self.snd_wnd as i64
+                break
+            var n = self.mss as i64
+            if n > buffered
+                n = buffered
+            let window_left = self.snd_wnd as i64 - in_flight
+            if n > window_left
+                n = window_left
+            # Nagle: a short segment waits while earlier bytes are unacked.
+            if self.nagle and in_flight > 0 and n < self.mss as i64
+                break
+            self.send_segment(in_flight, n, now_ms, a)
+            in_flight += n
+
+    # One data segment of n bytes, starting at logical offset `at`.
+    fn send_segment(self: @&Conn, at: i64, n: i64, now_ms: u64, a: @&Actions)
+        var r = reply(TCP_ACK | TCP_PSH, self.snd_nxt, self.rcv_nxt, self.window())
+        r.off = self.send.at(at)
+        r.len = n
+        a.push_reply(r)
+        self.snd_nxt = seq_add(self.snd_nxt, n as u32)
+        if seq_lt(self.snd_max, self.snd_nxt)
+            self.snd_max = self.snd_nxt
+        if self.retx_at.is_none()
+            self.retx_at = Some(now_ms + self.rto_ms)
+
+    # Emit the FIN once every queued byte has been handed to the wire.
+    fn maybe_send_fin(self: @&Conn, now_ms: u64, a: @&Actions)
+        if not self.fin_pending or self.fin_sent
+            return
+        if self.unsent() > 0
+            return
+        if a.reply_count >= MAX_REPLIES
+            return
+        let fin = self.snd_nxt
+        a.push_reply(reply(TCP_FIN | TCP_ACK, fin, self.rcv_nxt, self.window()))
+        self.fin_sent = true
+        self.fin_seq = fin
+        self.snd_nxt = seq_add(fin, 1)
+        if seq_lt(self.snd_max, self.snd_nxt)
+            self.snd_max = self.snd_nxt
+        match self.state
+            Established => self.state = TcpState.FinWait1
+            CloseWait => self.state = TcpState.LastAck
+            _ => pass
+        if self.retx_at.is_none()
+            self.retx_at = Some(now_ms + self.rto_ms)
+
+    # -----------------------------------------------------------------------
+    # States
+
+    fn on_listen(self: @&Conn, seg: @Segment, now_ms: u64, a: @&Actions)
+        if seg.has(TCP_ACK)
+            # RFC 9293: an ACK to a listener is answered with a RST whose
+            # sequence is SEG.ACK.
+            a.push_reply(reply(TCP_RST, seg.ack, 0, 0))
+            return
+        if not seg.has(TCP_SYN)
+            return
+        self.rcv_nxt = seq_add(seg.seq, 1)
+        self.learn_peer(seg)
+        self.snd_una = self.iss
+        self.snd_nxt = seq_add(self.iss, 1)
+        self.snd_max = self.snd_nxt
+        self.state = TcpState.SynReceived
+        self.retries = 0
+        self.rto_ms = INITIAL_RTO_MS
+        self.send_synack(a)
+        self.retx_at = Some(now_ms + self.rto_ms)
+
+    fn on_syn_sent(self: @&Conn, seg: @Segment, now_ms: u64, a: @&Actions)
+        if seg.has(TCP_ACK)
+            if seg.ack != seq_add(self.iss, 1)
+                a.push_reply(reply(TCP_RST, seg.ack, 0, 0))
+                return
+            self.snd_una = seq_add(self.iss, 1)
+            if seq_lt(self.snd_nxt, self.snd_una)
+                self.snd_nxt = self.snd_una
+            if not seg.has(TCP_SYN)
+                return
+            self.rcv_nxt = seq_add(seg.seq, 1)
+            self.learn_peer(seg)
+            self.state = TcpState.Established
+            self.retx_at = None
+            self.retries = 0
+            self.rto_ms = INITIAL_RTO_MS
+            self.push_event(EV_CONNECTED, a)
+            self.emit_ack(a)
+            return
+        if seg.has(TCP_SYN)
+            # Simultaneous open: both sides sent a SYN.
+            self.rcv_nxt = seq_add(seg.seq, 1)
+            self.learn_peer(seg)
+            self.state = TcpState.SynReceived
+            self.retries = 0
+            self.rto_ms = INITIAL_RTO_MS
+            self.send_synack(a)
+            self.retx_at = Some(now_ms + self.rto_ms)
+
+    fn on_syn_received(self: @&Conn, seg: @Segment, now_ms: u64, a: @&Actions)
+        if not seg.has(TCP_ACK)
+            if seg.has(TCP_SYN)
+                self.send_synack(a)      # a duplicate SYN: resend the SYN-ACK
+            return
+        if seg.ack != seq_add(self.iss, 1)
+            a.push_reply(reply(TCP_RST, seg.ack, 0, 0))
+            return
+        self.snd_una = seq_add(self.iss, 1)
+        if seq_lt(self.snd_nxt, self.snd_una)
+            self.snd_nxt = self.snd_una
+        self.state = TcpState.Established
+        self.retx_at = None
+        self.retries = 0
+        self.rto_ms = INITIAL_RTO_MS
+        self.push_event(EV_CONNECTED, a)
+        self.emit_ack(a)
+        self.flush_send(now_ms, a)
+
+    fn on_sync(self: @&Conn, seg: @Segment, now_ms: u64, a: @&Actions)
+        if not seg.has(TCP_ACK)
+            return
+        if seq_gt(seg.ack, self.snd_max)
+            self.emit_ack(a)
+            return
+        if seq_lt(seg.ack, self.snd_una)
+            return
+        if seq_gt(seg.ack, self.snd_una)
+            self.advance_ack(seg.ack, now_ms, a)
+            if self.state == TcpState.Closed
+                return
+        let window_open = self.update_window(seg)
+        var ack_now = false
+        if seg.has(TCP_SYN)
+            ack_now = true
+        ack_now = self.on_data(seg, now_ms, a) or ack_now
+        if seg.has(TCP_FIN)
+            ack_now = self.on_fin(seg, now_ms, a) or ack_now
+        if window_open
+            self.push_event(EV_WRITABLE, a)
+        self.flush_send(now_ms, a)
+        self.maybe_send_fin(now_ms, a)
+        if a.reply_count > 0
+            self.delayed_ack_at = None
+            self.full_segs_since_ack = 0
+        if ack_now and a.reply_count == 0
+            self.emit_ack(a)
+
+    # An acceptable ACK advances snd_una; free the send ring and the timer.
+    fn advance_ack(self: @&Conn, ack: u32, now_ms: u64, a: @&Actions)
+        let n = seq_diff(ack, self.snd_una) as i64
+        self.send.ack(n)
+        self.snd_una = ack
+        if seq_lt(self.snd_nxt, self.snd_una)
+            self.snd_nxt = self.snd_una
+        if self.fin_sent and seq_gt(ack, self.fin_seq)
+            self.fin_acked = true
+        self.retries = 0
+        self.rto_ms = INITIAL_RTO_MS
+        if self.snd_una == self.snd_max
+            self.retx_at = None
+        else
+            self.retx_at = Some(now_ms + self.rto_ms)
+        match self.state
+            FinWait1 =>
+                if self.fin_acked
+                    self.state = TcpState.FinWait2
+            Closing =>
+                if self.fin_acked
+                    self.enter_timewait(now_ms)
+            LastAck =>
+                if self.fin_acked
+                    self.push_event(EV_CLOSED, a)
+                    self.state = TcpState.Closed
+            _ => pass
+
+    # Take a new advertised window from the segment. Returns true when a
+    # zero window opened.
+    fn update_window(self: @&Conn, seg: @Segment) -> bool
+        let wl1_older = seq_lt(self.snd_wl1, seg.seq)
+        let same_seq = self.snd_wl1 == seg.seq and seq_le(self.snd_wl2, seg.ack)
+        if not (wl1_older or same_seq)
+            return false
+        let old = self.snd_wnd
+        self.snd_wnd = seg.window as u32
+        self.snd_wl1 = seg.seq
+        self.snd_wl2 = seg.ack
+        if old == 0 and self.snd_wnd > 0
+            self.persist_at = None
+            self.persist_rto = PERSIST_BASE_MS
+            return true
+        false
+
+    # In-order and out-of-order bytes. Returns true when an ACK is due
+    # immediately rather than after the delayed-ACK timer.
+    fn on_data(self: @&Conn, seg: @Segment, now_ms: u64, a: @&Actions) -> bool
+        let total = seg.payload.len
+        if total == 0
+            return false
+        let lo = self.rcv_nxt
+        var skip: i64 = 0
+        var start = seg.seq
+        if seq_lt(seg.seq, lo)
+            skip = seq_diff(lo, seg.seq) as i64
+            if skip >= total
+                return true                 # entirely old: duplicate ACK
+            start = lo
+        let hi = seq_add(lo, self.window() as u32)
+        if seq_ge(start, hi)
+            return true                     # beyond the window: drop + ACK
+        var n = total - skip
+        let room = seq_diff(hi, start) as i64
+        if n > room
+            n = room
+        if start == lo
+            # Leave room for the out-of-order queue to drain after this
+            # segment: a long segment is accepted only as far as it fits.
+            let stage_room = RCV_ARENA - self.recv.ooo_bytes() - self.recv.arena_len
+            if n > stage_room
+                n = stage_room
+            if n <= 0
+                return true
+            let data = seg.payload[skip..skip + n]
+            self.deliver(data, a)
+            self.rcv_nxt = seq_add(self.rcv_nxt, n as u32)
+            self.drain_ooo(a)
+            if n >= self.mss as i64
+                self.full_segs_since_ack += 1
+            if self.full_segs_since_ack >= DELAYED_ACK_SEGS
+                return true
+            if self.delayed_ack_at.is_none()
+                self.delayed_ack_at = Some(now_ms + DELAYED_ACK_MS)
+            return false
+        # Out of order: queue at most one segment's worth; the peer
+        # retransmits anything longer once the gap fills.
+        if n > MAX_SEG
+            n = MAX_SEG
+        let queued = seg.payload[skip..skip + n]
+        self.recv.queue(start, queued)
+        true
+
+    # A FIN in the sequence: advance rcv_nxt and change state. Returns true
+    # when an ACK is due.
+    fn on_fin(self: @&Conn, seg: @Segment, now_ms: u64, a: @&Actions) -> bool
+        if self.state == TcpState.TimeWait
+            # A retransmitted FIN restarts the 2 MSL clock.
+            self.timewait_at = Some(now_ms + TIME_WAIT_MS)
+            return true
+        let fin_at = seq_add(seg.seq, seg.payload.len as u32)
+        if fin_at != self.rcv_nxt
+            return true                     # FIN out of order: ACK, peer retries
+        self.rcv_nxt = seq_add(self.rcv_nxt, 1)
+        match self.state
+            Established =>
+                self.state = TcpState.CloseWait
+                self.push_event(EV_EOF, a)
+            FinWait1 =>
+                if self.fin_acked
+                    self.enter_timewait(now_ms)
+                else
+                    self.state = TcpState.Closing
+            FinWait2 =>
+                self.enter_timewait(now_ms)
+            Closing =>
+                if self.fin_acked
+                    self.enter_timewait(now_ms)
+            _ => pass
+        true
+
+    fn enter_timewait(self: @&Conn, now_ms: u64)
+        self.state = TcpState.TimeWait
+        self.timewait_at = Some(now_ms + TIME_WAIT_MS)
+        self.retx_at = None
+        self.persist_at = None
+        self.delayed_ack_at = None
+
+    # A RST, with RFC 5961's sequence validation in the synchronized states.
+    fn on_rst(self: @&Conn, seg: @Segment, a: @&Actions)
+        match self.state
+            Closed => pass
+            Listen => pass
+            SynSent =>
+                if seg.has(TCP_ACK) and seg.ack == seq_add(self.iss, 1)
+                    self.fail(APP_ECONNREFUSED, a)
+            SynReceived =>
+                if self.passive
+                    self.state = TcpState.Listen
+                    self.rto_ms = INITIAL_RTO_MS
+                    self.retries = 0
+                else
+                    self.state = TcpState.Closed
+            TimeWait => pass                 # a late RST is ignored
+            Established | FinWait1 | FinWait2 | CloseWait | Closing | LastAck =>
+                let lo = self.rcv_nxt
+                let hi = seq_add(lo, self.window() as u32)
+                if seg.seq == lo
+                    self.fail(APP_ECONNRESET, a)
+                else if seq_between(seg.seq, lo, hi)
+                    self.emit_ack(a)         # challenge ACK (RFC 5961)
+                # else: out of window, dropped silently
+
+    fn fail(self: @&Conn, status: i16, a: @&Actions)
+        self.push_error(status, a)
+        self.state = TcpState.Closed
+        self.retx_at = None
+        self.persist_at = None
+        self.delayed_ack_at = None
+        self.timewait_at = None
+
+    # -----------------------------------------------------------------------
+    # Timers
+
+    fn arm_persist(self: @&Conn, now_ms: u64)
+        if self.persist_at.is_none()
+            self.persist_at = Some(now_ms + self.persist_rto)
+
+    fn tick_persist(self: @&Conn, now_ms: u64, a: @&Actions)
+        let due = match self.persist_at
+            Some(t) => now_ms >= t
+            None => false
+        if not due
+            return
+        self.persist_at = None
+        if self.snd_wnd != 0 or not self.data_sendable()
+            return
+        if self.unsent() <= 0
+            return
+        # Probe with one byte past the closed window; the ACK opens it.
+        var in_flight = seq_diff(self.snd_nxt, self.snd_una) as i64
+        if a.reply_count < MAX_REPLIES
+            self.send_segment(in_flight, 1, now_ms, a)
+        if self.persist_rto < PERSIST_MAX_MS / 2
+            self.persist_rto = self.persist_rto * 2
+        else
+            self.persist_rto = PERSIST_MAX_MS
+        self.persist_at = Some(now_ms + self.persist_rto)
+
+    fn tick_retx(self: @&Conn, now_ms: u64, a: @&Actions)
+        let due = match self.retx_at
+            Some(t) => now_ms >= t
+            None => false
+        if not due
+            return
+        self.retx_at = None
+        match self.state
+            SynSent =>
+                self.retries += 1
+                if self.retries > MAX_SYN_RETRIES
+                    self.fail(APP_ETIMEDOUT, a)
+                else
+                    self.backoff()
+                    self.send_syn(a)
+                    self.retx_at = Some(now_ms + self.rto_ms)
+            SynReceived =>
+                self.retries += 1
+                if self.retries > MAX_SYN_RETRIES
+                    self.fail(APP_ETIMEDOUT, a)
+                else
+                    self.backoff()
+                    self.send_synack(a)
+                    self.retx_at = Some(now_ms + self.rto_ms)
+            Established | FinWait1 | FinWait2 | CloseWait | Closing | LastAck =>
+                self.retries += 1
+                if self.retries > MAX_DATA_RETRIES
+                    self.fail(APP_ETIMEDOUT, a)
+                else
+                    self.backoff()
+                    self.resend_oldest(a)
+                    self.retx_at = Some(now_ms + self.rto_ms)
+            _ => pass
+
+    # Retransmit the oldest unacknowledged byte: the FIN when it is the only
+    # thing outstanding, else one data segment from snd_una.
+    fn resend_oldest(self: @&Conn, a: @&Actions)
+        if a.reply_count >= MAX_REPLIES
+            return
+        if self.fin_sent and self.snd_una == self.fin_seq
+            a.push_reply(reply(TCP_FIN | TCP_ACK, self.fin_seq, self.rcv_nxt, self.window()))
+            return
+        if self.send.len <= 0
+            return
+        self.snd_nxt = self.snd_una
+        var n = self.mss as i64
+        if n > self.send.len
+            n = self.send.len
+        var r = reply(TCP_ACK | TCP_PSH, self.snd_una, self.rcv_nxt, self.window())
+        r.off = self.send.at(0)
+        r.len = n
+        a.push_reply(r)
+        if seq_lt(self.snd_max, seq_add(self.snd_una, n as u32))
+            self.snd_max = seq_add(self.snd_una, n as u32)
+        self.snd_nxt = seq_add(self.snd_una, n as u32)
+
+    fn backoff(self: @&Conn)
+        if self.rto_ms >= MAX_RTO_MS / 2
+            self.rto_ms = MAX_RTO_MS
+        else
+            self.rto_ms = self.rto_ms * 2
+
+    fn learn_peer(self: @&Conn, seg: @Segment)
+        self.mss = match seg.mss()
+            Some(m) => if m == 0 then DEFAULT_PEER_MSS else m
+            None => DEFAULT_PEER_MSS
+        self.snd_wnd = seg.window as u32
+
+# The earlier of two optional deadlines.
+fn earlier(a: Option<u64>, b: Option<u64>) -> Option<u64>
+    match a
+        Some(x) =>
+            match b
+                Some(y) => Some(if y < x then y else x)
+                None => Some(x)
+        None => b

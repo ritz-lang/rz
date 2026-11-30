@@ -1,0 +1,179 @@
+# Harland netstack: TCP connection table (docs/TCP.md sections 1 and 5)
+#
+# The 4-tuple table netd routes to. It owns MAX_CONN fixed connection
+# slots and a small listener registry; a segment is matched on
+# (local_ip, local_port, remote_ip, remote_port) and a segment for no
+# connection is answered with the RFC 9293 RST (conn.rst_actions).
+#
+# A found connection's Actions name its send buffer through the slot the
+# routed result carries: the caller reads the bytes with
+# `table.conn(routed.index).reply_payload(reply)`. Replies with no
+# payload (a pure ACK, a RST) need no slot, which is what lets the
+# no-connection path answer without one.
+#
+# Ephemeral ports and initial sequence numbers come from a caller-owned
+# Rng, never from a clock or a static counter inside the table.
+
+import netstack.tcp.segment { Segment }
+import netstack.tcp.conn {
+    Conn, Actions, Rng,
+    rst_actions, no_actions,
+}
+
+pub const MAX_CONN: i64 = 16
+pub const MAX_LISTENERS: i64 = 8
+
+# RFC 6056's ephemeral range, excluding the DHCP client's 67 and 68.
+pub const EPHEMERAL_MIN: u16 = 49152
+pub const EPHEMERAL_MAX: u16 = 65535
+
+# One bound listening port. Accepting the backlog is the stream ABI's job;
+# the table only knows a port is listening.
+struct Listener
+    used: bool
+    local_ip: u32
+    port: u16
+    backlog: i64
+
+# One connection, keyed by the 4-tuple in its Conn.
+pub struct ConnTable
+    conns: [MAX_CONN]Conn
+    used: [MAX_CONN]bool
+    listeners: [MAX_LISTENERS]Listener
+
+# What a routed segment produced, and whose send buffer the replies read.
+# `index` is -1 when no connection matched (the actions then carry only a
+# RST, which has no payload).
+pub struct Routed
+    index: i64
+    actions: Actions
+
+impl ConnTable
+    pub fn init(self: @&ConnTable)
+        for i in 0..MAX_CONN
+            self.used[i] = false
+        for i in 0..MAX_LISTENERS
+            self.listeners[i].used = false
+
+    # The number of live connection slots.
+    pub fn count(self: @ConnTable) -> i64
+        var n: i64 = 0
+        for i in 0..MAX_CONN
+            if self.used[i]
+                n += 1
+        n
+
+    pub fn is_used(self: @ConnTable, i: i64) -> bool
+        i >= 0 and i < MAX_CONN and self.used[i]
+
+    # The connection in slot `i`, lent. `i` must be live.
+    pub fn conn(self: @&ConnTable, i: i64) -> @&Conn
+        @&self.conns[i]
+
+    # The slot whose 4-tuple matches, if any.
+    pub fn lookup(
+        self: @ConnTable,
+        local_ip: u32, local_port: u16,
+        remote_ip: u32, remote_port: u16
+    ) -> Option<i64>
+        for i in 0..MAX_CONN
+            if self.used[i]
+                let c: @Conn = @self.conns[i]
+                let same_local = c.local_ip == local_ip and c.local_port == local_port
+                let same_peer = c.remote_ip == remote_ip and c.remote_port == remote_port
+                if same_local and same_peer
+                    return Some(i)
+        None
+
+    # Put `c` in a free slot and return it, or None when the table is full.
+    pub fn insert(self: @&ConnTable, c: Conn) -> Option<i64>
+        for i in 0..MAX_CONN
+            if not self.used[i]
+                self.conns[i] = c
+                self.used[i] = true
+                return Some(i)
+        None
+
+    # Free slot `i`. Its 4-tuple stops matching immediately.
+    pub fn remove(self: @&ConnTable, i: i64)
+        if i >= 0 and i < MAX_CONN
+            self.used[i] = false
+
+    # Listen on `port` for `local_ip`, with at most `backlog` connections.
+    # False when the same port is already listening or the registry is full.
+    pub fn listen(self: @&ConnTable, local_ip: u32, port: u16, backlog: i64) -> bool
+        if self.port_listening(port)
+            return false
+        for i in 0..MAX_LISTENERS
+            if not self.listeners[i].used
+                self.listeners[i] = Listener {
+                    used: true,
+                    local_ip: local_ip,
+                    port: port,
+                    backlog: backlog,
+                }
+                return true
+        false
+
+    pub fn port_listening(self: @ConnTable, port: u16) -> bool
+        for i in 0..MAX_LISTENERS
+            if self.listeners[i].used and self.listeners[i].port == port
+                return true
+        false
+
+    # Route one segment: the matching connection's actions, or the RST for
+    # no connection. `src_ip`/`dst_ip` are wire-order addresses.
+    pub fn on_segment(
+        self: @&ConnTable,
+        seg: @Segment,
+        src_ip: u32, dst_ip: u32,
+        now_ms: u64
+    ) -> Routed
+        match self.lookup(dst_ip, seg.dst_port, src_ip, seg.src_port)
+            Some(i) =>
+                let acts = self.conns[i].on_segment(seg, now_ms)
+                Routed { index: i, actions: acts }
+            None =>
+                Routed { index: -1, actions: rst_actions(seg) }
+
+    # One connection's due timers. The caller checks `is_closed` after and
+    # removes the slot.
+    pub fn on_timer(self: @&ConnTable, i: i64, now_ms: u64) -> Actions
+        if not self.is_used(i)
+            return no_actions()
+        self.conns[i].on_timer(now_ms)
+
+    # The earliest deadline over every live connection.
+    pub fn next_deadline(self: @ConnTable) -> Option<u64>
+        var at: Option<u64> = None
+        for i in 0..MAX_CONN
+            if self.used[i]
+                at = earliest(at, self.conns[i].next_deadline())
+        at
+
+# An active open: pick a free ephemeral port and an initial sequence
+# number from `rng`, insert the connection, and return its slot. The
+# caller then drives on_app(Connect). None when no port is free or the
+# table is full.
+pub fn table_open_active<R: Rng>(
+    t: @&ConnTable,
+    local_ip: u32, remote_ip: u32, remote_port: u16,
+    handle: u32, rng: @&R
+) -> Option<i64>
+    let span: u32 = (EPHEMERAL_MAX - EPHEMERAL_MIN) as u32 + 1
+    let start: u32 = rng.next_u32() % span
+    for i in 0..span
+        let port: u16 = (EPHEMERAL_MIN as u32 + (start + i) % span) as u16
+        if t.lookup(local_ip, port, remote_ip, remote_port).is_none() and not t.port_listening(port)
+            let iss = rng.next_u32()
+            return t.insert(Conn.new_active(local_ip, port, remote_ip, remote_port, iss, handle))
+    None
+
+# The earlier of two optional deadlines.
+fn earliest(a: Option<u64>, b: Option<u64>) -> Option<u64>
+    match a
+        Some(x) =>
+            match b
+                Some(y) => Some(if y < x then y else x)
+                None => Some(x)
+        None => b

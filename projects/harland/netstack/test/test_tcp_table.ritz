@@ -1,0 +1,153 @@
+# Harland netstack: TCP connection table (docs/TCP.md section 1). A
+# segment is routed by its 4-tuple; one that matches no connection is
+# answered with the RFC 9293 RST; an active open takes its ephemeral port
+# and ISN from the caller's Rng.
+
+import netstack.tcp.segment { Segment, TCP_SYN, TCP_RST, TCP_ACK }
+import netstack.tcp.conn {
+    Conn, TcpState, AppCommand, Rng,
+}
+import netstack.tcp.table {
+    ConnTable, table_open_active,
+    EPHEMERAL_MIN, EPHEMERAL_MAX, MAX_CONN,
+}
+
+const CLIENT_IP: u32 = 0x0A00020F
+const SERVER_IP: u32 = 0x0A000202
+const CLIENT_PORT: u16 = 40000
+const SERVER_PORT: u16 = 80
+
+var g_table: ConnTable
+
+struct SeededRng
+    s: u32
+
+impl Rng for SeededRng
+    fn next_u32(self: @&SeededRng) -> u32
+        var x = self.s
+        x = x ^ (x << 13)
+        x = x ^ (x >> 17)
+        x = x ^ (x << 5)
+        self.s = x
+        x
+
+fn ours(handle: u32) -> Conn
+    Conn.new_active(CLIENT_IP, CLIENT_PORT, SERVER_IP, SERVER_PORT, 1000, handle)
+
+fn theirs(handle: u32) -> Conn
+    Conn.new_passive(SERVER_IP, SERVER_PORT, CLIENT_IP, CLIENT_PORT, 5000, handle)
+
+[[test]]
+fn test_insert_lookup_and_count() -> i32
+    g_table.init()
+    assert g_table.count() == 0, "an empty table"
+    let a = match g_table.insert(ours(1))
+        Some(i) => i
+        None => return 1
+    let b = match g_table.insert(theirs(2))
+        Some(i) => i
+        None => return 2
+    assert a != b, "two slots"
+    assert g_table.count() == 2, "two live connections"
+    assert g_table.is_used(a) and g_table.is_used(b), "both slots are live"
+    assert not g_table.is_used(MAX_CONN), "an out-of-range slot is not live"
+    let client = g_table.lookup(CLIENT_IP, CLIENT_PORT, SERVER_IP, SERVER_PORT)
+    let server = g_table.lookup(SERVER_IP, SERVER_PORT, CLIENT_IP, CLIENT_PORT)
+    assert client.is_some(), "the client's tuple"
+    assert server.is_some(), "the server's tuple"
+    assert g_table.lookup(CLIENT_IP, 1, SERVER_IP, SERVER_PORT).is_none(), "a tuple no one owns"
+    0
+
+[[test]]
+fn test_listen_registers_a_port_once() -> i32
+    g_table.init()
+    assert not g_table.port_listening(SERVER_PORT), "not listening yet"
+    assert g_table.listen(SERVER_IP, SERVER_PORT, 4), "the first listen succeeds"
+    assert g_table.port_listening(SERVER_PORT), "the port is live"
+    assert not g_table.listen(SERVER_IP, SERVER_PORT, 4), "a second listen on it is refused"
+    0
+
+[[test]]
+fn test_remove_frees_the_four_tuple() -> i32
+    g_table.init()
+    let i = match g_table.insert(ours(1))
+        Some(i) => i
+        None => return 1
+    g_table.remove(i)
+    assert g_table.count() == 0, "no connections left"
+    let gone = g_table.lookup(CLIENT_IP, CLIENT_PORT, SERVER_IP, SERVER_PORT)
+    assert gone.is_none(), "the tuple is free"
+    0
+
+[[test]]
+fn test_a_matching_segment_reaches_its_connection() -> i32
+    g_table.init()
+    let i = match g_table.insert(theirs(2))
+        Some(i) => i
+        None => return 1
+    let empty: [0]u8 = []
+    let syn = Segment.new(CLIENT_PORT, SERVER_PORT, 1000, 0, TCP_SYN, 4096, @empty)
+    let r = g_table.on_segment(@syn, CLIENT_IP, SERVER_IP, 0)
+    assert r.index == i, "the routed slot"
+    assert r.actions.reply_count == 1, "the connection answered"
+    assert r.actions.replies[0].flags == (TCP_SYN | TCP_ACK), "a SYN-ACK"
+    assert g_table.conn(i).state == TcpState.SynReceived, "the connection advanced"
+    0
+
+[[test]]
+fn test_no_connection_gets_the_rfc_rst() -> i32
+    g_table.init()
+    let empty: [0]u8 = []
+    # A plain ACK: the RST names its acknowledgement as the sequence.
+    let ack = Segment.new(1, 2, 100, 0x2222, TCP_ACK, 0, @empty)
+    let r = g_table.on_segment(@ack, CLIENT_IP, SERVER_IP, 0)
+    assert r.index == -1, "no slot"
+    assert r.actions.reply_count == 1, "one segment back"
+    assert r.actions.replies[0].flags == TCP_RST, "a bare RST"
+    assert r.actions.replies[0].seq == 0x2222, "from the offending ACK"
+    # A segment without ACK: RST|ACK acknowledging its last byte.
+    let plain = Segment.new(1, 2, 4000, 0, 0, 0, @empty)
+    let p = g_table.on_segment(@plain, CLIENT_IP, SERVER_IP, 0)
+    assert p.actions.replies[0].flags == (TCP_RST | TCP_ACK), "RST and ACK"
+    assert p.actions.replies[0].ack == 4000, "acknowledges the segment"
+    # A RST is never answered.
+    let rst = Segment.new(1, 2, 4000, 0, TCP_RST, 0, @empty)
+    let q = g_table.on_segment(@rst, CLIENT_IP, SERVER_IP, 0)
+    assert q.index == -1 and q.actions.reply_count == 0, "no RST for a RST"
+    0
+
+[[test]]
+fn test_active_open_takes_a_port_and_isn_from_the_rng() -> i32
+    g_table.init()
+    var rng = SeededRng { s: 0x0BADC0DE }
+    let first = match table_open_active(@&g_table, CLIENT_IP, SERVER_IP, SERVER_PORT, 1, @&rng)
+        Some(i) => i
+        None => return 1
+    let second = match table_open_active(@&g_table, CLIENT_IP, SERVER_IP, SERVER_PORT, 2, @&rng)
+        Some(i) => i
+        None => return 2
+    assert first != second, "two slots"
+    let port1 = g_table.conn(first).local_port
+    assert port1 >= EPHEMERAL_MIN and port1 <= EPHEMERAL_MAX, "an ephemeral port"
+    assert g_table.conn(first).state == TcpState.Closed, "it opens on the app's Connect"
+    let iss = g_table.conn(first).iss
+    let a = g_table.conn(first).on_app(AppCommand.Connect, 0)
+    assert a.replies[0].seq == iss, "the ISN the table took from the Rng"
+    assert g_table.conn(second).local_port != port1, "the ports differ"
+    0
+
+[[test]]
+fn test_next_deadline_and_timer_reach_the_connection() -> i32
+    g_table.init()
+    assert g_table.next_deadline().is_none(), "nothing timed in an empty table"
+    let i = match g_table.insert(ours(1))
+        Some(i) => i
+        None => return 1
+    g_table.conn(i).on_app(AppCommand.Connect, 100)
+    let at = match g_table.next_deadline()
+        Some(t) => t
+        None => return 2
+    assert at == 1100, "the initial RTO after the SYN"
+    let a = g_table.on_timer(i, at)
+    assert a.reply_count == 1 and a.replies[0].flags == TCP_SYN, "the SYN is retransmitted"
+    0
