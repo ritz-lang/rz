@@ -1,0 +1,200 @@
+# ic: the inline-cache side table of z8's bytecode VM.
+#
+# Each property load, store and call site has one feedback site, keyed by its
+# bytecode offset in the function's table. The bytecode stays immutable; this
+# table is the separate, writable feedback. A site is uninitialized, caches one
+# (shape, kind) key when monomorphic, holds up to IC_MAX_POLY keys when
+# polymorphic, and goes megamorphic (no layout data, a runtime lookup) once a
+# further shape is seen. See docs/DESIGN.md §6.3 and §4.1.
+#
+# Two events invalidate cached layout. A retired shape drops the entries that
+# name it (invalidate_shape). A change anywhere in a prototype chain advances
+# the realm's invalidation epoch; the caller compares its stored epoch against
+# the realm's validity cell and, on a mismatch, calls invalidate_epoch. That
+# compare is why a hit never walks a prototype chain.
+#
+# A lookup only reads: it searches the pc-sorted sites and scans at most
+# IC_MAX_POLY entries, inserting no site and allocating nothing on a miss.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+
+# The most (shape, kind) keys a polymorphic site caches before it widens to
+# megamorphic. DESIGN.md §6.3 fixes it at 4.
+pub const IC_MAX_POLY: i64 = 4
+
+# What an inline cache knows about one site.
+pub enum IcState: u8
+    Uninit       # nothing cached yet
+    Mono         # one (shape, kind) key
+    Poly         # two to IC_MAX_POLY keys, checked in fill order
+    Mega         # too many shapes: no layout data, a runtime lookup
+
+# The access a cached entry accelerates. One site is one kind in practice; the
+# entry carries it so lookup matches the whole key.
+pub enum IcKind: u8
+    Load
+    Store
+    Call
+
+# What an entry caches: the receiver's shape and the access kind.
+pub struct IcKey
+    shape: u32
+    kind: IcKind
+
+# One cached key and the slot a hit reads: a property slot for a load or a
+# store, a callee identity for a call.
+pub struct IcEntry
+    key: IcKey
+    slot: u32
+
+# One site's feedback: its bytecode offset, its state, and up to IC_MAX_POLY
+# cached entries in fill order. `count` is how many of `entries` are live.
+pub struct IcSite
+    pc: u32
+    state: IcState
+    count: i64
+    entries: [IC_MAX_POLY]IcEntry
+
+# One function's feedback side table, keyed by bytecode offset. Sites are kept
+# sorted by pc; `epoch` is the invalidation epoch the cached entries are valid
+# at (see invalidate_epoch).
+pub struct IcTable
+    sites: Vec<IcSite>
+    epoch: u32
+
+# An empty table that is valid at `epoch`. Every lookup misses; nothing
+# allocates until a site is filled.
+pub fn ic_table_new(epoch: u32) -> IcTable
+    IcTable { sites: vec_new<IcSite>(), epoch: epoch }
+
+# An entry that names no shape: the value a blank site holds until it is
+# filled.
+const NO_ENTRY: IcEntry = IcEntry { key: IcKey { shape: 0, kind: IcKind.Load }, slot: 0 }
+
+# A site at `pc` with nothing cached.
+fn blank_site(pc: u32) -> IcSite
+    IcSite { pc: pc, state: IcState.Uninit, count: 0,
+             entries: [NO_ENTRY, NO_ENTRY, NO_ENTRY, NO_ENTRY] }
+
+# The state of a site with `count` live entries.
+fn state_for(count: i64) -> IcState
+    if count == 0
+        IcState.Uninit
+    else if count == 1
+        IcState.Mono
+    else
+        IcState.Poly
+
+impl IcEntry
+    # True when this entry caches exactly `key`.
+    fn matches(self: IcEntry, key: IcKey) -> bool
+        self.key.shape == key.shape and self.key.kind == key.kind
+
+impl IcTable
+    # The invalidation epoch the table is valid at.
+    pub fn epoch(self: @IcTable) -> u32
+        self.epoch
+
+    # How many sites the table holds.
+    pub fn site_count(self: @IcTable) -> i64
+        self.sites.len()
+
+    # The state of the site at `pc`, or None when no site exists there.
+    pub fn state_at(self: @IcTable, pc: u32) -> Option<IcState>
+        let (idx, found) = self.site_index(pc)
+        if not found
+            return None
+        Some(self.sites[idx].state)
+
+    # The entry for `key` at `pc`, or None on any miss: no site at `pc`, an
+    # uninitialized or megamorphic site, or no entry with that key. Reads
+    # only; allocates nothing and inserts nothing.
+    pub fn lookup(self: @IcTable, pc: u32, key: IcKey) -> Option<IcEntry>
+        let (idx, found) = self.site_index(pc)
+        if not found
+            return None
+        let site: @IcSite = @self.sites[idx]
+        for k in 0..site.count
+            let entry: IcEntry = site.entries[k]
+            if entry.matches(key)
+                return Some(entry)
+        None
+
+    # Record that `key` resolved to `slot` at `pc`, after a miss. A further
+    # shape widens Mono to Poly, and the (IC_MAX_POLY + 1)th distinct shape
+    # leaves the site Mega with no entries; a mega site stays mega. An
+    # existing key only updates its slot. Returns without caching when the
+    # site could not be inserted (out of memory), which is a miss next time,
+    # never a wrong answer.
+    pub fn fill(self: @&IcTable, pc: u32, key: IcKey, slot: u32)
+        let (idx, found) = self.site_index(pc)
+        if not found
+            if not self.sites.insert(idx, blank_site(pc))
+                return
+        var site: IcSite = self.sites[idx]
+        if site.state == IcState.Mega
+            return
+        let n: i64 = site.count
+        for k in 0..n
+            if site.entries[k].matches(key)
+                site.entries[k].slot = slot
+                self.sites.set(idx, site)
+                return
+        if n >= IC_MAX_POLY
+            site.state = IcState.Mega
+            site.count = 0
+            self.sites.set(idx, site)
+            return
+        site.entries[n] = IcEntry { key: key, slot: slot }
+        site.count = n + 1
+        site.state = if n == 0 then IcState.Mono else IcState.Poly
+        self.sites.set(idx, site)
+
+    # Drop every cached entry whose shape is `shape`, keeping each site's
+    # other entries in order. A site left with none returns to Uninit. A
+    # megamorphic site caches no shape, so it is unchanged.
+    pub fn invalidate_shape(self: @&IcTable, shape: u32)
+        for i in 0..self.sites.len()
+            var site: IcSite = self.sites[i]
+            if site.state == IcState.Mega
+                continue
+            var kept: i64 = 0
+            let n: i64 = site.count
+            for k in 0..n
+                let entry: IcEntry = site.entries[k]
+                if entry.key.shape != shape
+                    site.entries[kept] = entry
+                    kept += 1
+            site.count = kept
+            site.state = state_for(kept)
+            self.sites.set(i, site)
+
+    # Discard every cached entry when the realm's invalidation epoch advances.
+    # `epoch` equal to the table's is a no-op. Otherwise every site returns to
+    # Uninit in place (no allocation) and the table records `epoch`.
+    pub fn invalidate_epoch(self: @&IcTable, epoch: u32)
+        if epoch == self.epoch
+            return
+        for i in 0..self.sites.len()
+            var site: IcSite = self.sites[i]
+            site.state = IcState.Uninit
+            site.count = 0
+            self.sites.set(i, site)
+        self.epoch = epoch
+
+    # The index of the site for `pc` and whether it exists. An absent site's
+    # index is where it belongs in pc order, the insertion point.
+    fn site_index(self: @IcTable, pc: u32) -> (i64, bool)
+        var lo: i64 = 0
+        var hi: i64 = self.sites.len()
+        while lo < hi
+            let mid: i64 = lo + (hi - lo) / 2
+            let key: u32 = self.sites[mid].pc
+            if key < pc
+                lo = mid + 1
+            else if key > pc
+                hi = mid
+            else
+                return (mid, true)
+        (lo, false)
