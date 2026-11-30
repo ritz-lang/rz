@@ -1,0 +1,524 @@
+# Harland netstack: RFC 6724 source and destination address selection
+# (RFC 6724 sections 5, 6 and 10)
+#
+# Every expected order below is the RFC's own: the section 10 worked examples
+# and, where a section changes the policy table, that table's rows. The
+# candidate records carry the flags the RFC's examples name (deprecated,
+# home, care-of, temporary) and, for the configured tables, the added
+# prefixes.
+
+import netstack.addr_select { Destination, PolicyEntry, Registration, Source,
+    label_of, order_destinations, order_destinations_with, precedence_of,
+    scope_of, select_destination, select_destination_with, select_source,
+    select_source_with }
+import ritzlib.net_addr { IpAddr, Ipv4Addr }
+
+# The address `text` spells; a helper that asserts on a bad fixture.
+[[test_helper]]
+fn ip(text: StrView) -> IpAddr
+    match IpAddr.parse(text)
+        Ok(a) => a
+        Err(_) =>
+            assert false, "test fixture address parses"
+            IpAddr.V4(Ipv4Addr.from_u32(0))
+
+# A source on no particular interface, with the address's default scope.
+[[test_helper]]
+fn src_at(text: StrView) -> Source
+    let addr: IpAddr = ip(text)
+    Source.new(addr, scope_of(addr), 0)
+
+# A destination with the address's default scope and no policy override.
+[[test_helper]]
+fn dst_at(text: StrView) -> Destination
+    let addr: IpAddr = ip(text)
+    Destination.new(addr, scope_of(addr))
+
+[[test_helper]]
+fn assert_order(dests: [Destination], sources: [Source], expected: [i64])
+    var out: [8]i64 = [0; 8]
+    let n: i64 = order_destinations(dests, sources, @out)
+    assert n == expected.len, "every destination is ordered"
+    for i in 0..expected.len
+        assert out[i] == expected[i], "destination at this position"
+
+[[test_helper]]
+fn assert_order_with(dests: [Destination], sources: [Source],
+                     policies: [PolicyEntry], expected: [i64])
+    var out: [8]i64 = [0; 8]
+    let n: i64 = order_destinations_with(dests, sources, @out, policies)
+    assert n == expected.len, "every destination is ordered"
+    for i in 0..expected.len
+        assert out[i] == expected[i], "destination at this position"
+
+[[test_helper]]
+fn assert_selected(dests: [Destination], sources: [Source], expected: i64)
+    match select_destination(dests, sources)
+        Some(i) =>
+            assert i == expected, "the preferred destination"
+        None =>
+            assert false, "a non-empty list has a destination"
+
+[[test_helper]]
+fn assert_selected_with(dests: [Destination], sources: [Source],
+                        policies: [PolicyEntry], expected: i64)
+    match select_destination_with(dests, sources, policies)
+        Some(i) =>
+            assert i == expected, "the preferred destination"
+        None =>
+            assert false, "a non-empty list has a destination"
+
+[[test_helper]]
+fn assert_source(dest: Destination, sources: [Source], expected: i64)
+    match select_source(dest, sources)
+        Some(i) =>
+            assert i == expected, "the preferred source"
+        None =>
+            assert false, "a non-empty list has a source"
+
+# ---------------------------------------------------------------------------
+# Address properties and the default policy table
+# ---------------------------------------------------------------------------
+
+[[test]]
+fn test_scope_of_derives_from_the_address() -> i32
+    assert scope_of(ip("::1")).value() == 2, "the IPv6 loopback is link-local"
+    assert scope_of(ip("fe80::1")).value() == 2, "fe80::/10"
+    assert scope_of(ip("ff02::1")).value() == 2, "multicast link-local"
+    assert scope_of(ip("ff05::1")).value() == 5, "multicast site-local"
+    assert scope_of(ip("ff0e::1")).value() == 14, "multicast global"
+    assert scope_of(ip("2001:db8::1")).value() == 14, "unicast global"
+    assert scope_of(ip("fd11:1111:1111:1::1")).value() == 14, "a ULA is global"
+    assert scope_of(ip("127.0.0.1")).value() == 2, "the IPv4 loopback is link-local"
+    assert scope_of(ip("169.254.13.78")).value() == 2, "169.254/16"
+    assert scope_of(ip("10.1.2.3")).value() == 14, "private IPv4 is global"
+    0
+
+[[test]]
+fn test_default_policy_precedence_and_label() -> i32
+    assert precedence_of(ip("::1")) == 50, "loopback precedence"
+    assert label_of(ip("::1")) == 0, "loopback label"
+    assert precedence_of(ip("2001:db8::1")) == 40, "the default row"
+    assert label_of(ip("2001:db8::1")) == 1, "the default label"
+    assert precedence_of(ip("198.51.100.121")) == 35, "IPv4-mapped precedence"
+    assert label_of(ip("198.51.100.121")) == 4, "IPv4-mapped label"
+    assert precedence_of(ip("2002:c633:6401::1")) == 30, "6to4 precedence"
+    assert label_of(ip("2002:c633:6401::1")) == 2, "6to4 label"
+    assert precedence_of(ip("2001::1")) == 5, "Teredo precedence"
+    assert label_of(ip("2001::1")) == 5, "Teredo label"
+    assert precedence_of(ip("fc00::1")) == 3, "ULA precedence"
+    assert label_of(ip("fc00::1")) == 13, "ULA label"
+    assert precedence_of(ip("fec0::1")) == 1, "site-local precedence"
+    assert label_of(ip("fec0::1")) == 11, "site-local label"
+    assert precedence_of(ip("3ffe::1")) == 1, "6bone precedence"
+    assert label_of(ip("3ffe::1")) == 12, "6bone label"
+    0
+
+[[test]]
+fn test_empty_candidate_list_selects_none() -> i32
+    let sources: [1]Source = [src_at("2001:db8::1")]
+    let no_dests: [0]Destination = []
+    let no_sources: [0]Source = []
+    assert select_destination(@no_dests, @sources).is_none(), "no destination"
+    assert select_source(dst_at("2001:db8::2"), @no_sources).is_none(), "no source"
+    0
+
+[[test]]
+fn test_ties_keep_input_order() -> i32
+    let sources: [1]Source = [src_at("2001:db8::1")]
+    let dests: [3]Destination = [dst_at("2001:db8::2"), dst_at("2001:db8::2"),
+                                 dst_at("2001:db8::2")]
+    let expected: [3]i64 = [0, 1, 2]
+    assert_order(@dests, @sources, @expected)
+    assert_selected(@dests, @sources, 0)
+    0
+
+# ---------------------------------------------------------------------------
+# RFC 6724 section 10.1: source address selection
+# ---------------------------------------------------------------------------
+
+[[test]]
+fn test_10_1_1_prefers_the_scope_matching_the_destination() -> i32
+    let sources: [2]Source = [src_at("2001:db8:3::1"), src_at("fe80::1")]
+    assert_source(dst_at("2001:db8:1::1"), @sources, 0)
+    0
+
+[[test]]
+fn test_10_1_2_prefers_a_global_source_for_a_global_destination() -> i32
+    let sources: [2]Source = [src_at("2001:db8:3::1"), src_at("fe80::1")]
+    assert_source(dst_at("ff05::1"), @sources, 0)
+    0
+
+[[test]]
+fn test_10_1_3_same_address_beats_deprecated() -> i32
+    var deprecated = src_at("2001:db8:1::1")
+    deprecated.deprecated = true
+    let sources: [2]Source = [deprecated, src_at("2001:db8:2::1")]
+    assert_source(dst_at("2001:db8:1::1"), @sources, 0)
+    0
+
+[[test]]
+fn test_10_1_4_matching_scope_beats_deprecation() -> i32
+    var link = src_at("fe80::2")
+    link.deprecated = true
+    let sources: [2]Source = [link, src_at("2001:db8:1::1")]
+    assert_source(dst_at("fe80::1"), @sources, 0)
+    0
+
+[[test]]
+fn test_10_1_5_longest_matching_prefix_breaks_a_full_tie() -> i32
+    let sources: [2]Source = [src_at("2001:db8:1::2"), src_at("2001:db8:3::2")]
+    assert_source(dst_at("2001:db8:1::1"), @sources, 0)
+    0
+
+[[test]]
+fn test_10_1_6_home_beats_care_of() -> i32
+    var care_of = src_at("2001:db8:1::2")
+    care_of.registration = Registration.CareOf
+    var home = src_at("2001:db8:3::2")
+    home.registration = Registration.Home
+    let sources: [2]Source = [care_of, home]
+    assert_source(dst_at("2001:db8:1::1"), @sources, 1)
+    0
+
+[[test]]
+fn test_10_1_7_matching_label_beats_a_non_matching_one() -> i32
+    var temporary = src_at("2002:c633:6401::d5e3:7953:13eb:22e8")
+    temporary.temporary = true
+    let sources: [2]Source = [temporary, src_at("2001:db8:1::2")]
+    assert_source(dst_at("2002:c633:6401::1"), @sources, 0)
+    0
+
+[[test]]
+fn test_10_1_8_temporary_beats_public() -> i32
+    var public = src_at("2001:db8:1::2")
+    var temporary = src_at("2001:db8:1::d5e3:7953:13eb:22e8")
+    temporary.temporary = true
+    let sources: [2]Source = [public, temporary]
+    assert_source(dst_at("2001:db8:1::d5e3:0:0:1"), @sources, 1)
+    0
+
+[[test]]
+fn test_source_rule5_prefers_the_outgoing_interface() -> i32
+    var on_one = src_at("2001:db8:1::2")
+    on_one.interface = 1
+    var on_two = src_at("2001:db8:2::2")
+    on_two.interface = 2
+    let sources: [2]Source = [on_one, on_two]
+    var dest = dst_at("2001:db8:1::1")
+    dest.interface = 2
+    assert_source(dest, @sources, 1)
+    0
+
+# ---------------------------------------------------------------------------
+# RFC 6724 section 10.2: destination address selection, default table
+# ---------------------------------------------------------------------------
+
+[[test]]
+fn test_10_2_1_matching_scope_keeps_the_native_destination_first() -> i32
+    let sources: [3]Source = [src_at("2001:db8:1::2"), src_at("fe80::1"), src_at("169.254.13.78")]
+    let dests: [2]Destination = [dst_at("2001:db8:1::1"), dst_at("198.51.100.121")]
+    let expected: [2]i64 = [0, 1]
+    assert_order(@dests, @sources, @expected)
+    0
+
+[[test]]
+fn test_10_2_2_matching_scope_beats_a_native_family_mismatch() -> i32
+    let sources: [2]Source = [src_at("fe80::1"), src_at("198.51.100.117")]
+    let dests: [2]Destination = [dst_at("2001:db8:1::1"), dst_at("198.51.100.121")]
+    let expected: [2]i64 = [1, 0]
+    assert_order(@dests, @sources, @expected)
+    0
+
+[[test]]
+fn test_10_2_3_higher_precedence_breaks_a_matching_scope_tie() -> i32
+    let sources: [3]Source = [src_at("2001:db8:1::2"), src_at("fe80::1"), src_at("10.1.2.4")]
+    let dests: [2]Destination = [dst_at("2001:db8:1::1"), dst_at("10.1.2.3")]
+    let expected: [2]i64 = [0, 1]
+    assert_order(@dests, @sources, @expected)
+    0
+
+[[test]]
+fn test_10_2_4_smaller_scope_is_preferred_under_the_default_table() -> i32
+    let sources: [2]Source = [src_at("2001:db8:1::2"), src_at("fe80::2")]
+    let dests: [2]Destination = [dst_at("2001:db8:1::1"), dst_at("fe80::1")]
+    let expected: [2]i64 = [1, 0]
+    assert_order(@dests, @sources, @expected)
+    0
+
+[[test]]
+fn test_10_2_5_home_source_orders_its_destination_first() -> i32
+    var care_of_one = src_at("2001:db8:1::2")
+    care_of_one.registration = Registration.CareOf
+    var home = src_at("2001:db8:3::1")
+    home.registration = Registration.Home
+    var care_of_link = src_at("fe80::2")
+    care_of_link.registration = Registration.CareOf
+    let sources: [3]Source = [care_of_one, home, care_of_link]
+    let dests: [2]Destination = [dst_at("2001:db8:1::1"), dst_at("fe80::1")]
+    let expected: [2]i64 = [0, 1]
+    assert_order(@dests, @sources, @expected)
+    0
+
+[[test]]
+fn test_10_2_6_a_deprecated_source_sinks_its_destination() -> i32
+    var deprecated = src_at("fe80::2")
+    deprecated.deprecated = true
+    let sources: [2]Source = [src_at("2001:db8:1::2"), deprecated]
+    let dests: [2]Destination = [dst_at("2001:db8:1::1"), dst_at("fe80::1")]
+    let expected: [2]i64 = [0, 1]
+    assert_order(@dests, @sources, @expected)
+    0
+
+[[test]]
+fn test_10_2_7_longest_matching_prefix_orders_the_destinations() -> i32
+    let sources: [3]Source = [src_at("2001:db8:1::2"), src_at("2001:db8:3f44::2"),
+                              src_at("fe80::2")]
+    let dests: [2]Destination = [dst_at("2001:db8:1::1"), dst_at("2001:db8:3ffe::1")]
+    let expected: [2]i64 = [0, 1]
+    assert_order(@dests, @sources, @expected)
+    0
+
+[[test]]
+fn test_10_2_8_matching_label_orders_the_destination_first() -> i32
+    let sources: [2]Source = [src_at("2002:c633:6401::2"), src_at("fe80::2")]
+    let dests: [2]Destination = [dst_at("2002:c633:6401::1"), dst_at("2001:db8:1::1")]
+    let expected: [2]i64 = [0, 1]
+    assert_order(@dests, @sources, @expected)
+    0
+
+[[test]]
+fn test_10_2_9_precedence_orders_a_matching_label_destination() -> i32
+    let sources: [3]Source = [src_at("2002:c633:6401::2"), src_at("2001:db8:1::2"),
+                              src_at("fe80::2")]
+    let dests: [2]Destination = [dst_at("2002:c633:6401::1"), dst_at("2001:db8:1::1")]
+    let expected: [2]i64 = [1, 0]
+    assert_order(@dests, @sources, @expected)
+    0
+
+# ---------------------------------------------------------------------------
+# RFC 6724 section 10.3: raising IPv4 precedence to 100
+# ---------------------------------------------------------------------------
+
+[[test]]
+fn test_10_3_1_matching_scope_beats_the_raised_ipv4_precedence() -> i32
+    var v4: [1]PolicyEntry = [PolicyEntry {
+        prefix: [0, 0, 0, 0, 0, 0xffff, 0, 0],
+        prefix_len: 96, precedence: 100, label: 4 }]
+    let sources: [3]Source = [src_at("2001:db8::2"), src_at("fe80::1"), src_at("169.254.13.78")]
+    let dests: [2]Destination = [dst_at("2001:db8::1"), dst_at("198.51.100.121")]
+    let expected: [2]i64 = [0, 1]
+    assert_order_with(@dests, @sources, @v4, @expected)
+    0
+
+[[test]]
+fn test_10_3_2_matching_scope_still_orders_ipv4_first() -> i32
+    var v4: [1]PolicyEntry = [PolicyEntry {
+        prefix: [0, 0, 0, 0, 0, 0xffff, 0, 0],
+        prefix_len: 96, precedence: 100, label: 4 }]
+    let sources: [2]Source = [src_at("fe80::1"), src_at("198.51.100.117")]
+    let dests: [2]Destination = [dst_at("2001:db8::1"), dst_at("198.51.100.121")]
+    let expected: [2]i64 = [1, 0]
+    assert_order_with(@dests, @sources, @v4, @expected)
+    0
+
+[[test]]
+fn test_10_3_3_raised_ipv4_precedence_orders_ipv4_first() -> i32
+    var v4: [1]PolicyEntry = [PolicyEntry {
+        prefix: [0, 0, 0, 0, 0, 0xffff, 0, 0],
+        prefix_len: 96, precedence: 100, label: 4 }]
+    let sources: [3]Source = [src_at("2001:db8::2"), src_at("fe80::1"), src_at("10.1.2.4")]
+    let dests: [2]Destination = [dst_at("2001:db8::1"), dst_at("10.1.2.3")]
+    let expected: [2]i64 = [1, 0]
+    assert_order_with(@dests, @sources, @v4, @expected)
+    0
+
+# ---------------------------------------------------------------------------
+# RFC 6724 section 10.4: lowering link-local precedence to 33
+# ---------------------------------------------------------------------------
+
+[[test]]
+fn test_10_4_1_lower_link_local_precedence_reverses_the_default_order() -> i32
+    var link: [1]PolicyEntry = [PolicyEntry {
+        prefix: [0xfe80, 0, 0, 0, 0, 0, 0, 0],
+        prefix_len: 10, precedence: 33, label: 1 }]
+    let sources: [2]Source = [src_at("2001:db8::2"), src_at("fe80::2")]
+    let dests: [2]Destination = [dst_at("2001:db8::1"), dst_at("fe80::1")]
+    let expected: [2]i64 = [0, 1]
+    assert_order_with(@dests, @sources, @link, @expected)
+    0
+
+[[test]]
+fn test_10_4_2_a_deprecated_source_still_sinks_its_destination() -> i32
+    var link: [1]PolicyEntry = [PolicyEntry {
+        prefix: [0xfe80, 0, 0, 0, 0, 0, 0, 0],
+        prefix_len: 10, precedence: 33, label: 1 }]
+    var deprecated = src_at("2001:db8::2")
+    deprecated.deprecated = true
+    let sources: [2]Source = [deprecated, src_at("fe80::2")]
+    let dests: [2]Destination = [dst_at("2001:db8::1"), dst_at("fe80::1")]
+    let expected: [2]i64 = [1, 0]
+    assert_order_with(@dests, @sources, @link, @expected)
+    0
+
+# ---------------------------------------------------------------------------
+# RFC 6724 section 10.5: policy entries for a multi-homed site
+# ---------------------------------------------------------------------------
+
+[[test]]
+fn test_10_5_1_default_table_orders_on_the_longest_matching_prefix() -> i32
+    let sources: [3]Source = [src_at("2001:db8:1aaa::a"), src_at("2001:db8:70aa::a"),
+                              src_at("fe80::a")]
+    let dests: [2]Destination = [dst_at("2001:db8:1bbb::b"), dst_at("2001:db8:70bb::b")]
+    let expected: [2]i64 = [1, 0]
+    assert_order(@dests, @sources, @expected)
+    0
+
+[[test]]
+fn test_10_5_2_default_table_orders_the_closer_destination() -> i32
+    let sources: [3]Source = [src_at("2001:db8:1aaa::a"), src_at("2001:db8:70aa::a"),
+                              src_at("fe80::a")]
+    let dests: [2]Destination = [dst_at("2001:db8:1ccc::c"), dst_at("2001:db8:6ccc::c")]
+    let expected: [2]i64 = [0, 1]
+    assert_order(@dests, @sources, @expected)
+    0
+
+[[test]]
+fn test_10_5_3_configured_precedence_orders_site_a_first() -> i32
+    var site: [2]PolicyEntry = [
+        PolicyEntry { prefix: [0x2001, 0x0db8, 0x1aaa, 0, 0, 0, 0, 0],
+                      prefix_len: 48, precedence: 43, label: 6 },
+        PolicyEntry { prefix: [0x2001, 0x0db8, 0x1bbb, 0, 0, 0, 0, 0],
+                      prefix_len: 48, precedence: 43, label: 6 },
+    ]
+    let sources: [3]Source = [src_at("2001:db8:1aaa::a"), src_at("2001:db8:70aa::a"),
+                              src_at("fe80::a")]
+    let dests: [2]Destination = [dst_at("2001:db8:1bbb::b"), dst_at("2001:db8:70bb::b")]
+    let expected: [2]i64 = [0, 1]
+    assert_order_with(@dests, @sources, @site, @expected)
+    0
+
+[[test]]
+fn test_10_5_4_configured_table_orders_on_the_source_prefix() -> i32
+    var site: [2]PolicyEntry = [
+        PolicyEntry { prefix: [0x2001, 0x0db8, 0x1aaa, 0, 0, 0, 0, 0],
+                      prefix_len: 48, precedence: 43, label: 6 },
+        PolicyEntry { prefix: [0x2001, 0x0db8, 0x1bbb, 0, 0, 0, 0, 0],
+                      prefix_len: 48, precedence: 43, label: 6 },
+    ]
+    let sources: [3]Source = [src_at("2001:db8:1aaa::a"), src_at("2001:db8:70aa::a"),
+                              src_at("fe80::a")]
+    let dests: [2]Destination = [dst_at("2001:db8:1ccc::c"), dst_at("2001:db8:6ccc::c")]
+    let expected: [2]i64 = [1, 0]
+    assert_order_with(@dests, @sources, @site, @expected)
+    0
+
+# ---------------------------------------------------------------------------
+# RFC 6724 section 10.6: preferring a unique local address
+# ---------------------------------------------------------------------------
+
+[[test]]
+fn test_10_6_1_default_table_prefers_the_global_pair() -> i32
+    let sources: [2]Source = [src_at("2001:db8:1::1"), src_at("fd11:1111:1111:1::1")]
+    let dests: [2]Destination = [dst_at("2001:db8:2::2"), dst_at("fd22:2222:2222:2::2")]
+    let expected: [2]i64 = [0, 1]
+    assert_order(@dests, @sources, @expected)
+    0
+
+[[test]]
+fn test_10_6_2_configured_ula_keeps_the_global_pair_first() -> i32
+    var ula: [1]PolicyEntry = [PolicyEntry {
+        prefix: [0xfd11, 0x1111, 0x1111, 0, 0, 0, 0, 0],
+        prefix_len: 48, precedence: 45, label: 14 }]
+    let sources: [2]Source = [src_at("2001:db8:1::1"), src_at("fd11:1111:1111:1::1")]
+    let dests: [2]Destination = [dst_at("2001:db8:2::2"), dst_at("fd22:2222:2222:2::2")]
+    let expected: [2]i64 = [0, 1]
+    assert_order_with(@dests, @sources, @ula, @expected)
+    0
+
+[[test]]
+fn test_10_6_3_configured_ula_prefers_the_matching_ula_pair() -> i32
+    var ula: [1]PolicyEntry = [PolicyEntry {
+        prefix: [0xfd11, 0x1111, 0x1111, 0, 0, 0, 0, 0],
+        prefix_len: 48, precedence: 45, label: 14 }]
+    let sources: [2]Source = [src_at("2001:db8:1::1"), src_at("fd11:1111:1111:1::1")]
+    let dests: [2]Destination = [dst_at("2001:db8:2::2"), dst_at("fd11:1111:1111:2::2")]
+    let expected: [2]i64 = [1, 0]
+    assert_order_with(@dests, @sources, @ula, @expected)
+    0
+
+# ---------------------------------------------------------------------------
+# RFC 6724 section 10.7: preferring a 6to4 path
+# ---------------------------------------------------------------------------
+
+[[test]]
+fn test_10_7_1_default_table_orders_the_ipv4_destination_first() -> i32
+    let sources: [2]Source = [src_at("2002:c633:6401::2"), src_at("10.1.2.3")]
+    let dests: [2]Destination = [dst_at("2001:db8:1::1"), dst_at("203.0.113.1")]
+    let expected: [2]i64 = [1, 0]
+    assert_order(@dests, @sources, @expected)
+    0
+
+[[test]]
+fn test_10_7_2_configured_6to4_orders_the_6to4_destination_first() -> i32
+    var six_to_four: [1]PolicyEntry = [PolicyEntry {
+        prefix: [0x2002, 0xc633, 0x6401, 0, 0, 0, 0, 0],
+        prefix_len: 48, precedence: 45, label: 14 }]
+    let sources: [2]Source = [src_at("2002:c633:6401:1::1"), src_at("10.1.2.3")]
+    let dests: [2]Destination = [dst_at("2002:c633:6401:2::2"), dst_at("203.0.113.1")]
+    let expected: [2]i64 = [0, 1]
+    assert_order_with(@dests, @sources, @six_to_four, @expected)
+    0
+
+# ---------------------------------------------------------------------------
+# Per-address overrides and the unusable rule
+# ---------------------------------------------------------------------------
+
+[[test]]
+fn test_per_address_precedence_override_beats_the_table() -> i32
+    let sources: [1]Source = [src_at("2001:db8::1")]
+    var low = dst_at("2001:db8:1::1")
+    low.precedence = Some(1)
+    var high = dst_at("2001:db8:1::2")
+    high.precedence = Some(9)
+    let dests: [2]Destination = [low, high]
+    let expected: [2]i64 = [1, 0]
+    assert_order(@dests, @sources, @expected)
+    assert_selected(@dests, @sources, 1)
+    0
+
+[[test]]
+fn test_per_address_label_override_selects_the_source() -> i32
+    let sources: [2]Source = [src_at("2001:db8:1::2"), src_at("2002:c633:6401::2")]
+    var dest = dst_at("2001:db8:1::1")
+    dest.label = Some(2)
+    assert_source(dest, @sources, 1)
+    0
+
+[[test]]
+fn test_an_unreachable_destination_is_ordered_last() -> i32
+    let sources: [1]Source = [src_at("2001:db8::1")]
+    var unreachable = dst_at("2001:db8::2")
+    unreachable.reachable = false
+    let dests: [2]Destination = [unreachable, dst_at("2001:db8::3")]
+    let expected: [2]i64 = [1, 0]
+    assert_order(@dests, @sources, @expected)
+    0
+
+[[test]]
+fn test_a_destination_with_no_source_of_its_family_is_unusable() -> i32
+    let sources: [1]Source = [src_at("2001:db8::1")]
+    let dests: [2]Destination = [dst_at("198.51.100.121"), dst_at("2001:db8::3")]
+    let expected: [2]i64 = [1, 0]
+    assert_order(@dests, @sources, @expected)
+    0
+
+[[test]]
+fn test_native_transport_beats_a_nat64_destination() -> i32
+    let sources: [1]Source = [src_at("2001:db8::1")]
+    var nat64 = dst_at("2001:db8::2")
+    nat64.transition = true
+    let dests: [2]Destination = [nat64, dst_at("2001:db8::3")]
+    let expected: [2]i64 = [1, 0]
+    assert_order(@dests, @sources, @expected)
+    0
