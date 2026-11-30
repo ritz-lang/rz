@@ -1,0 +1,119 @@
+# lib/tcp_frame.ritz - DNS over TCP framing (RFC 1035 §4.2.1)
+#
+# A DNS message on a TCP stream is a two-byte big-endian length followed by
+# that many bytes.  Framer reassembles whole messages from a stream of pushes
+# into one reused buffer, and a delivered frame is a view into it, so no frame
+# is copied.  write_frame emits the same framing into a caller's buffer.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_new }
+
+# The largest frame the two-byte length field can name.
+pub const MAX_FRAME: i64 = 65535
+
+# The big-endian length that precedes every frame.
+const PREFIX_LEN: i64 = 2
+
+# Why a byte stream is not a sequence of DNS frames.
+pub enum FrameError
+    ZeroLength                 # a frame must carry at least one byte
+    TooLarge(i64)              # the declared or offered length, over the cap
+
+impl FrameError
+    # The failure as one line of text, for a caller's diagnostic.
+    pub fn describe(self: @FrameError) -> String
+        var out: String = string_new()
+        match *self
+            ZeroLength =>
+                format_into(@&out, "zero-length frame")
+            TooLarge(n) =>
+                format_into(@&out, "frame of {n} bytes is over the cap")
+        out
+
+# What next() found: one whole frame, or not enough bytes yet.
+pub enum FrameRead
+    Frame(Span<u8>)            # one message; valid until the next push
+    NeedMore                   # the prefix or the payload is incomplete
+
+# Reassembles length-prefixed frames from pushes of a stream.  One buffer is
+# reused for every frame, and next() never allocates.  A Frame view points
+# into that buffer and stops being valid at the next push().
+pub struct Framer
+    buf: Vec<u8>               # unread bytes: start..len holds the current frame
+    start: i64                 # where the current frame begins in buf
+    limit: i64                 # largest frame this framer accepts
+
+# A framer that accepts every frame DNS can carry.
+pub fn framer_new() -> Framer
+    framer_with_limit(MAX_FRAME)
+
+# A framer that rejects a declared length over `limit`, to bound memory.  The
+# limit is clamped to 1..=MAX_FRAME.
+pub fn framer_with_limit(limit: i64) -> Framer
+    var cap: i64 = limit
+    if cap < 1
+        cap = 1
+    if cap > MAX_FRAME
+        cap = MAX_FRAME
+    Framer { buf: vec_new<u8>(), start: 0, limit: cap }
+
+impl Framer
+    # Add bytes received from the peer.  Call next() until it returns NeedMore.
+    pub fn push(self: @&Framer, data: [u8])
+        self.compact()
+        # An append fails only on unrecoverable OOM; there is no caller to
+        # hand it to, and the process is at its end when it happens.
+        self.buf.push_span(data)
+
+    # The next whole frame, or NeedMore when the prefix or payload is
+    # incomplete.  ZeroLength and TooLarge are protocol errors: the stream is
+    # desynchronised, so the caller should discard this framer.
+    pub fn next(self: @&Framer) -> Result<FrameRead, FrameError>
+        let available: i64 = self.buf.len - self.start
+        if available < PREFIX_LEN
+            return Ok(FrameRead.NeedMore)
+        let hi: i64 = self.buf[self.start] as i64
+        let lo: i64 = self.buf[self.start + 1] as i64
+        let declared: i64 = (hi << 8) | lo
+        if declared == 0
+            return Err(FrameError.ZeroLength)
+        if declared > self.limit
+            return Err(FrameError.TooLarge(declared))
+        if available < PREFIX_LEN + declared
+            return Ok(FrameRead.NeedMore)
+        let begin: i64 = self.start + PREFIX_LEN
+        let end: i64 = begin + declared
+        let payload: Span<u8> = self.buf[begin..end]
+        self.start = end
+        Ok(FrameRead.Frame(payload))
+
+    # Move the unread bytes to the front so the buffer does not grow with
+    # delivered frames.  Runs before an append, after the caller has finished
+    # with any view a previous next() returned.
+    fn compact(self: @&Framer)
+        if self.start == 0
+            return
+        if self.start >= self.buf.len
+            self.buf.clear()
+            self.start = 0
+            return
+        let tail_len: i64 = self.buf.len - self.start
+        let whole: Span<u8> = span_from_vec(@self.buf)
+        whole.copy_from(whole.slice(self.start, whole.len))
+        self.buf.truncate(tail_len)
+        self.start = 0
+
+# Append the length prefix and `message` to `out`.  ZeroLength rejects an
+# empty message; TooLarge rejects one over MAX_FRAME, which the two-byte
+# length cannot name.
+pub fn write_frame(out: @&Vec<u8>, message: [u8]) -> Result<(), FrameError>
+    if message.len == 0
+        return Err(FrameError.ZeroLength)
+    if message.len > MAX_FRAME
+        return Err(FrameError.TooLarge(message.len))
+    out.push((message.len >> 8) as u8)
+    out.push((message.len & 0xFF) as u8)
+    out.push_span(message)
+    Ok(())

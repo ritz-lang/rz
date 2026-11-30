@@ -16,6 +16,8 @@ and raw rdata are bounds into it, and a failed parse frees everything it built.
 - `lib/types.ritz`: the message tree, per-type rdata, and `DnsError`.
 - `lib/wire.ritz`: `parse_message`, `encode_message`, and `build_query`.
 - `lib/text.ritz`: RFC 1035 presentation text and RFC 3597 generic rdata.
+- `lib/tcp_frame.ritz`: RFC 1035 §4.2.1 two-byte length framing for DNS over
+  a TCP byte stream, both the streaming reader and `write_frame`.
 
 Supported rdata: A, AAAA, NS, CNAME, PTR, MX, TXT, SOA, SRV, and OPT (EDNS0).
 Any other type is kept as bytes and printed as `\# <len> <hex>`.
