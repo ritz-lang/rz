@@ -10,10 +10,12 @@ Each row is
 
     <op> TAB <arg> TAB <base> TAB <status> TAB <result>
 
-`arg` is text, or `@N` for the integer N. `base` is an integer for `int_base`
-and empty otherwise. `status` is `ok` or the exception class name. `result` is
-`repr(value)` for a success and `str(exception)` for a failure. The test that
-consumes it is test/test_builtin.ritz; run this from the package directory:
+`arg` is text, or `@N` for the integer N; a backslash, newline or tab in the
+text is written as its two-character escape so each row stays one line of
+five fields. `base` is an integer for `int_base` and empty otherwise.
+`status` is `ok` or the exception class name. `result` is `repr(value)` for a
+success and `str(exception)` for a failure. The test that consumes it is
+test/test_builtin.ritz; run this from the package directory:
 
     python3 tools/gen_builtin_goldens.py
 """
@@ -28,8 +30,16 @@ OUT = ROOT / "test" / "builtin" / "goldens.txt"
 rows = []
 
 
+def escape(text):
+    """`text` with the three characters the row format reserves escaped."""
+    return text.replace("\\", "\\\\").replace("\n", "\\n").replace("\t", "\\t")
+
+
 def add(op, arg, base, status, result):
-    rows.append("\t".join([op, str(arg), str(base), status, str(result)]))
+    result = str(result)
+    if "\t" in result or "\n" in result:
+        sys.exit(f"gen_builtin_goldens: {op} {arg!r} gives a result with a tab or newline")
+    rows.append("\t".join([op, escape(str(arg)), str(base), status, result]))
 
 
 def fail(op, arg, base, exc):
@@ -83,7 +93,7 @@ def main():
 
     # repr(text): CPython's quoting and escaping rules.
     for text in ["", "a", "a'b", 'a"b', "a\\b", "tab\ttab", "héllo"]:
-        outcome("repr_str", text, "", lambda text=text: repr(text))
+        outcome("repr_str", text, "", lambda text=text: text)
 
     header = (
         "# The builtin namespace's differential fixture.\n"
@@ -92,9 +102,10 @@ def main():
         f"{sys.version.split()[0]}.\n"
         "# Regenerate with tools/gen_builtin_goldens.py. Each row is\n"
         "#   <op> TAB <arg> TAB <base> TAB <status> TAB <result>\n"
-        "# where `arg` is text or @N for the integer N, `base` is an integer\n"
-        "# for int_base and empty otherwise, `status` is ok or the exception\n"
-        "# class, and `result` is repr(value) or str(exception).\n"
+        "# where `arg` is text (backslash, newline and tab escaped) or @N for\n"
+        "# the integer N, `base` is an integer for int_base and empty otherwise,\n"
+        "# `status` is ok or the exception class, and `result` is repr(value)\n"
+        "# or str(exception).\n"
     )
     OUT.parent.mkdir(parents=True, exist_ok=True)
     OUT.write_text(header + "\n".join(rows) + "\n")
