@@ -9,3 +9,4 @@ build:
 
 test:
 	../../rz test rythoz
+	python3 -m pytest -q test/test_vendor_lib.py
