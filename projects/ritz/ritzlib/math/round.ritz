@@ -1,0 +1,566 @@
+# ritzlib/math/round.ritz - f64 rounding, decomposition and exact operations
+#
+# IEEE 754 binary64 operations that need no libm: rounding to an integer,
+# the exact remainders, decomposition (frexp, modf), spacing (nextafter, ulp)
+# and the composite hypot/cbrt/fma. bit-level work replaces the C library.
+# The algorithm shapes follow musl and FreeBSD's msun (permissive licences).
+import ritzlib.math.bits { f64_to_bits, bits_to_f64, is_nan, is_inf, copysign, scalbn, sqrt }
+
+# ============================================================================
+# Constants
+# ============================================================================
+
+const SIGN_MASK: u64 = 0x8000000000000000
+const EXP_MASK: u64 = 0x7ff0000000000000
+const FRAC_MASK: u64 = 0x000fffffffffffff
+const HIDDEN: u64 = 0x0010000000000000
+const ALL_EXP: i64 = 0x7ff
+const EXP_BIAS: i64 = 1023
+const MANT_BITS: i64 = 52
+const MIN_NORMAL_EXP: i64 = -1022
+const MIN_SUBNORMAL_EXP: i64 = -1074
+const INF_BITS: u64 = 0x7ff0000000000000
+const QNAN_BITS: u64 = 0x7ff8000000000000
+const SMALLEST_SUBNORMAL_BITS: u64 = 1
+
+# 2^54, used to normalize a subnormal before its exponent is read.
+const TWO54: f64 = 18014398509481984.0
+
+# Exponent gaps past which one term cannot change the other's rounding.
+const HYPOT_NEGLIGIBLE_GAP: i64 = 64
+const FMA_NEGLIGIBLE_GAP: i64 = 55
+
+# ============================================================================
+# Raw representation
+# ============================================================================
+
+fn exp_field(b: u64) -> i64
+    ((b & EXP_MASK) >> 52) as i64
+
+fn sign_of(b: u64) -> u64
+    b & SIGN_MASK
+
+fn magnitude(b: u64) -> u64
+    b & ~SIGN_MASK
+
+# The u64 classifiers: ours test raw bits, while `math.bits` exports the
+# f64 forms over a whole value.
+fn is_nan_bits(b: u64) -> bool
+    is_nan(bits_to_f64(b))
+
+fn is_inf_bits(b: u64) -> bool
+    is_inf(bits_to_f64(b))
+
+fn nan_f64() -> f64
+    bits_to_f64(QNAN_BITS)
+
+fn inf_f64(sign: u64) -> f64
+    bits_to_f64(sign | INF_BITS)
+
+# A zero carrying `sign`.
+fn signed_zero(sign: u64) -> f64
+    bits_to_f64(sign)
+
+# ============================================================================
+# Rounding to an integer
+# ============================================================================
+
+# `x` rounded toward zero. Exact. NaN and the infinities pass through; a
+# value in (-1, 1) becomes a signed zero.
+pub fn trunc(x: f64) -> f64
+    let b: u64 = f64_to_bits(x)
+    if exp_field(b) == ALL_EXP
+        return x
+    let e: i64 = exp_field(b) - EXP_BIAS
+    if e >= MANT_BITS
+        return x
+    if e < 0
+        return signed_zero(sign_of(b))
+    let drop: u64 = (MANT_BITS - e) as u64
+    let mask: u64 = (1u64 << drop) - 1
+    bits_to_f64(b & ~mask)
+
+# The largest integer not greater than `x`.
+pub fn floor(x: f64) -> f64
+    let b: u64 = f64_to_bits(x)
+    if exp_field(b) == ALL_EXP
+        return x
+    if magnitude(b) == 0
+        return x
+    if exp_field(b) - EXP_BIAS >= MANT_BITS
+        return x
+    let t: f64 = trunc(x)
+    if sign_of(b) == 0
+        return t
+    if t == x
+        return x
+    t - 1.0
+
+# The smallest integer not less than `x`.
+pub fn ceil(x: f64) -> f64
+    let b: u64 = f64_to_bits(x)
+    if exp_field(b) == ALL_EXP
+        return x
+    if magnitude(b) == 0
+        return x
+    if exp_field(b) - EXP_BIAS >= MANT_BITS
+        return x
+    let t: f64 = trunc(x)
+    if sign_of(b) != 0
+        return t
+    if t == x
+        return x
+    t + 1.0
+
+# `x` rounded to the nearest integer, ties away from zero.
+pub fn round(x: f64) -> f64
+    let b: u64 = f64_to_bits(x)
+    if exp_field(b) == ALL_EXP
+        return x
+    if exp_field(b) - EXP_BIAS >= MANT_BITS
+        return x
+    let t: f64 = trunc(x)
+    let frac: f64 = (x - t).abs()
+    if frac < 0.5
+        return t
+    t + copysign(1.0, x)
+
+# `x` rounded to the nearest integer, ties to the even integer.
+pub fn round_half_even(x: f64) -> f64
+    let b: u64 = f64_to_bits(x)
+    if exp_field(b) == ALL_EXP
+        return x
+    if exp_field(b) - EXP_BIAS >= MANT_BITS
+        return x
+    let t: f64 = trunc(x)
+    let frac: f64 = (x - t).abs()
+    if frac < 0.5
+        return t
+    if frac > 0.5
+        return t + copysign(1.0, x)
+    if integer_is_even(t)
+        return t
+    t + copysign(1.0, x)
+
+# True when the integral value `t` has an even integer value. `t` is an
+# integer of magnitude below 2^52, so its parity is one significand bit.
+fn integer_is_even(t: f64) -> bool
+    let b: u64 = f64_to_bits(t)
+    let e: i64 = exp_field(b)
+    if e == 0
+        return true
+    let unbiased: i64 = e - EXP_BIAS
+    if unbiased < 0
+        return true
+    let sig: u64 = (b & FRAC_MASK) | HIDDEN
+    let shift: u64 = (MANT_BITS - unbiased) as u64
+    ((sig >> shift) & 1) == 0
+
+# ============================================================================
+# Decomposition
+# ============================================================================
+
+# `m * 2^e` from `x`: `m` in [0.5, 1) (or `x` itself for zero, NaN and the
+# infinities, with `exp` 0).
+pub struct Frexp
+    frac: f64
+    exp: i64
+
+pub fn frexp(x: f64) -> Frexp
+    let b: u64 = f64_to_bits(x)
+    let e: i64 = exp_field(b)
+    if e == ALL_EXP or magnitude(b) == 0
+        return Frexp { frac: x, exp: 0 }
+    if e == 0
+        let scaled: u64 = f64_to_bits(bits_to_f64(b) * TWO54)
+        let frac: u64 = (scaled & ~EXP_MASK) | (((EXP_BIAS - 1) as u64) << 52)
+        return Frexp { frac: bits_to_f64(frac), exp: exp_field(scaled) - EXP_BIAS + 1 - 54 }
+    let frac: u64 = (b & ~EXP_MASK) | (((EXP_BIAS - 1) as u64) << 52)
+    Frexp { frac: bits_to_f64(frac), exp: e - EXP_BIAS + 1 }
+
+# The integral and fractional parts of `x`, each carrying `x`'s sign.
+pub struct Modf
+    integral: f64
+    fractional: f64
+
+pub fn modf(x: f64) -> Modf
+    let t: f64 = trunc(x)
+    if t == x
+        return Modf { integral: t, fractional: signed_zero(sign_of(f64_to_bits(x))) }
+    Modf { integral: t, fractional: x - t }
+
+# `x * 2^n`, correctly rounded: exact when the result is normal, and rounded
+# once into the subnormal range otherwise.
+pub fn ldexp(x: f64, n: i64) -> f64
+    scalbn(x, n)
+
+# ============================================================================
+# Spacing
+# ============================================================================
+
+# The next representable f64 from `x` toward `y`. NaN when either is NaN; `y`
+# when they are equal. Crosses zero through the smallest subnormal.
+pub fn nextafter(x: f64, y: f64) -> f64
+    let xb: u64 = f64_to_bits(x)
+    let yb: u64 = f64_to_bits(y)
+    if is_nan_bits(xb) or is_nan_bits(yb)
+        return nan_f64()
+    if x == y
+        return y
+    if magnitude(xb) == 0
+        return bits_to_f64(sign_of(yb) | SMALLEST_SUBNORMAL_BITS)
+    let away: bool = (y > x) == (sign_of(xb) == 0)
+    if away
+        return bits_to_f64(xb + 1)
+    bits_to_f64(xb - 1)
+
+# The spacing between `x` and the next f64 of larger magnitude. 2^-1074 for a
+# zero, infinities and NaN for those inputs.
+pub fn ulp(x: f64) -> f64
+    let b: u64 = f64_to_bits(x)
+    if exp_field(b) == ALL_EXP
+        return x.abs()
+    let e: i64 = exp_field(b)
+    if e == 0
+        return bits_to_f64(SMALLEST_SUBNORMAL_BITS)
+    let spacing_exp: i64 = e - EXP_BIAS - MANT_BITS
+    if spacing_exp < MIN_NORMAL_EXP
+        return bits_to_f64(1u64 << ((spacing_exp - MIN_SUBNORMAL_EXP) as u64))
+    bits_to_f64(((spacing_exp + EXP_BIAS) as u64) << 52)
+
+# ============================================================================
+# Composite operations
+# ============================================================================
+
+# The hardware sqrt is exact; the sum of squares is carried in a double-double
+# so `hypot` rounds once, and the scaling keeps the intermediate in range.
+pub fn hypot(x: f64, y: f64) -> f64
+    let bx: u64 = f64_to_bits(x)
+    let by: u64 = f64_to_bits(y)
+    if is_inf_bits(bx) or is_inf_bits(by)
+        return inf_f64(0)
+    if is_nan_bits(bx) or is_nan_bits(by)
+        return nan_f64()
+    var ax: f64 = x.abs()
+    var ay: f64 = y.abs()
+    if ax < ay
+        let t: f64 = ax
+        ax = ay
+        ay = t
+    if ax == 0.0
+        return 0.0
+    if ay == 0.0
+        return ax
+    let k: i64 = binade(ax)
+    if k - binade(ay) > HYPOT_NEGLIGIBLE_GAP
+        return ax
+    let sx: f64 = ldexp(ax, -k)
+    let sy: f64 = ldexp(ay, -k)
+    let p: Two = two_prod(sx, sx)
+    let q: Two = two_prod(sy, sy)
+    let s: Two = two_sum(p.hi, q.hi)
+    let lo: f64 = (s.lo + p.lo) + q.lo
+    let r: f64 = sqrt(s.hi)
+    let rr: Two = two_prod(r, r)
+    let e: f64 = ((s.hi - rr.hi) - rr.lo) + lo
+    let c: f64 = e / (2.0 * r)
+    ldexp(r + c, k)
+
+# `x * y + z` with a single rounding. The product and the sum are split into
+# exact doubles and the low terms are combined with round-to-odd, so the final
+# addition rounds the exact value once. Operands are scaled by a power of two
+# first so no intermediate overflows or underflows.
+pub fn fma(x: f64, y: f64, z: f64) -> f64
+    let bx: u64 = f64_to_bits(x)
+    let by: u64 = f64_to_bits(y)
+    let bz: u64 = f64_to_bits(z)
+    if is_nan_bits(bx) or is_nan_bits(by) or is_nan_bits(bz)
+        return nan_f64()
+    if magnitude(bx) == 0 or magnitude(by) == 0
+        if is_inf_bits(bx) or is_inf_bits(by)
+            return nan_f64()
+        return fma_zero_product(bx, by, bz, z)
+    if is_inf_bits(bx) or is_inf_bits(by)
+        let psign: u64 = sign_of(bx) ^ sign_of(by)
+        if is_inf_bits(bz) and sign_of(bz) != psign
+            return nan_f64()
+        return inf_f64(psign)
+    if is_inf_bits(bz)
+        return z
+    if magnitude(bz) == 0
+        return x * y
+    let ex: i64 = binade(x)
+    let ey: i64 = binade(y)
+    let ep: i64 = ex + ey
+    let ez: i64 = binade(z)
+    if ez - ep > FMA_NEGLIGIBLE_GAP
+        return z
+    if ep - ez > FMA_NEGLIGIBLE_GAP
+        # The product dominates; scale by its exponent, keeping `z` as the
+        # subnormal remainder where it is representable.
+        let ux: f64 = ldexp(x, -ex)
+        let uy: f64 = ldexp(y, -ey)
+        let uz: f64 = ldexp(z, -ep)
+        return ldexp(fma_fast(ux, uy, uz), ep)
+    let ux: f64 = ldexp(x, -ex)
+    let uy: f64 = ldexp(y, -(ez - ex))
+    let uz: f64 = ldexp(z, -ez)
+    ldexp(fma_fast(ux, uy, uz), ez)
+
+# The zero-product fma: a zero times a finite gives a signed zero to add.
+fn fma_zero_product(bx: u64, by: u64, bz: u64, z: f64) -> f64
+    if magnitude(bz) != 0
+        return z
+    let psign: u64 = sign_of(bx) ^ sign_of(by)
+    if psign == sign_of(bz)
+        return bits_to_f64(psign)
+    bits_to_f64(0)
+
+# `x*y+z` for scaled operands whose intermediates stay in range.
+fn fma_fast(x: f64, y: f64, z: f64) -> f64
+    let p: Two = two_prod(x, y)
+    let s: Two = two_sum(z, p.hi)
+    let u: f64 = round_to_odd(s.lo, p.lo)
+    s.hi + u
+
+# The cube root, correctly rounded to about one ulp. Newton's method on the
+# reduced mantissa, then one residual correction; the reduction keeps the
+# cube root of the mantissa in [1, 2).
+pub fn cbrt(x: f64) -> f64
+    let b: u64 = f64_to_bits(x)
+    if exp_field(b) == ALL_EXP
+        return x + x
+    if magnitude(b) == 0
+        return x
+    let a: f64 = x.abs()
+    let e: i64 = binade(a)
+    let j: i64 = floor_div3(e)
+    let m: f64 = ldexp(a, -3 * j)
+    let md: Two = Two { hi: m, lo: 0.0 }
+    var y: Two = Two { hi: 1.0 + (m - 1.0) / 3.0, lo: 0.0 }
+    for _i in 0..8
+        let y2: Two = dd_mul(y, y)
+        let q: Two = dd_div(md, y2)
+        let n: Two = dd_add(dd_add(y, y), q)
+        y = dd_div(n, dd_from(3.0))
+    copysign(ldexp(y.hi + y.lo, j), x)
+
+# floor(v / 3) for the binade reduction.
+fn floor_div3(v: i64) -> i64
+    let t: i64 = v / 3
+    if t * 3 == v or v >= 0
+        return t
+    t - 1
+
+# The binary exponent of a nonzero finite `x`: floor(log2 |x|).
+fn binade(x: f64) -> i64
+    let b: u64 = f64_to_bits(x)
+    let e: i64 = exp_field(b)
+    if e != 0
+        return e - EXP_BIAS
+    let frac: u64 = b & FRAC_MASK
+    (63 - (frac.clz() as i64)) + MIN_SUBNORMAL_EXP
+
+# ============================================================================
+# Exact arithmetic primitives (split, TwoSum, TwoProduct)
+# ============================================================================
+
+# A double-double: the exact sum of two doubles, `hi + lo`.
+struct Two
+    hi: f64
+    lo: f64
+
+const SPLITTER: f64 = 134217729.0
+
+# `a + b` and its exact error.
+fn two_sum(a: f64, b: f64) -> Two
+    let s: f64 = a + b
+    let bb: f64 = s - a
+    let e: f64 = (a - (s - bb)) + (b - bb)
+    Two { hi: s, lo: e }
+
+# `a * b` and its exact error (Dekker), for operands without overflow.
+fn two_prod(a: f64, b: f64) -> Two
+    let p: f64 = a * b
+    let ca: f64 = a * SPLITTER
+    let ah: f64 = ca - (ca - a)
+    let al: f64 = a - ah
+    let cb: f64 = b * SPLITTER
+    let bh: f64 = cb - (cb - b)
+    let bl: f64 = b - bh
+    let e: f64 = (((ah * bh - p) + ah * bl) + al * bh) + al * bl
+    Two { hi: p, lo: e }
+
+# `a + b` rounded to odd: one ulp toward `b` when the sum is inexact and
+# even. Preserves the sign of a value too small to represent.
+fn round_to_odd(a: f64, b: f64) -> f64
+    let s: Two = two_sum(a, b)
+    if s.lo == 0.0
+        return s.hi
+    if (f64_to_bits(s.hi) & 1) == 0
+        return nextafter(s.hi, copysign(inf_f64(0), s.lo))
+    s.hi
+
+# Double-double arithmetic, accurate to about 104 bits: enough for a Newton
+# iteration that leaves the final f64 rounding to the last add.
+fn dd_from(v: f64) -> Two
+    Two { hi: v, lo: 0.0 }
+
+fn dd_add(a: Two, b: Two) -> Two
+    let s: Two = two_sum(a.hi, b.hi)
+    Two { hi: s.hi, lo: s.lo + (a.lo + b.lo) }
+
+fn dd_mul(a: Two, b: Two) -> Two
+    let p: Two = two_prod(a.hi, b.hi)
+    Two { hi: p.hi, lo: p.lo + (a.hi * b.lo + a.lo * b.hi) }
+
+fn dd_div(a: Two, b: Two) -> Two
+    let q1: f64 = a.hi / b.hi
+    let p: Two = two_prod(q1, b.hi)
+    let r: Two = two_sum(a.hi, -p.hi)
+    let rlo: f64 = (r.lo + a.lo) - (p.lo + q1 * b.lo)
+    let q2: f64 = (r.hi + rlo) / b.hi
+    Two { hi: q1, lo: q2 }
+
+# ============================================================================
+# Remainders
+# ============================================================================
+
+# `x - trunc(x / y) * y`, with `x`'s sign: the C `fmod`. Exact. NaN when `y`
+# is zero or either is infinite.
+pub fn fmod(x: f64, y: f64) -> f64
+    let ux: u64 = f64_to_bits(x)
+    let uy: u64 = f64_to_bits(y)
+    if magnitude(uy) == 0 or is_nan_bits(uy) or exp_field(ux) == ALL_EXP
+        return nan_f64()
+    if (ux << 1) <= (uy << 1)
+        if (ux << 1) == (uy << 1)
+            return signed_zero(sign_of(ux))
+        return x
+    fmod_core(ux, uy)
+
+# The magnitude of `x mod y` with `x`'s sign: the C `fmod`. `|x| > |y|`.
+fn fmod_core(ux: u64, uy: u64) -> f64
+    let m: ModResult = mod_magnitude(ux, uy)
+    bits_to_f64(f64_to_bits(m.rem) | sign_of(ux))
+
+# A subnormal significand normalized to bit 52, in the long division's
+# bookkeeping: value = sig * 2^(exp-1075).
+struct Normalized
+    sig: u64
+    exp: i64
+
+fn norm_subnormal(sig: u64) -> Normalized
+    if sig == 0
+        return Normalized { sig: 0, exp: 0 }
+    var e: i64 = 0
+    var i: u64 = sig << 12
+    while (i >> 63) == 0
+        e -= 1
+        i = i << 1
+    Normalized { sig: sig << ((1 - e) as u64), exp: e }
+
+# Both significands normalized, with their exponents in that bookkeeping.
+struct NormPair
+    sx: u64
+    sy: u64
+    ex: i64
+    ey: i64
+
+fn normalize_pair(ux: u64, uy: u64) -> NormPair
+    var ex: i64 = exp_field(ux)
+    var ey: i64 = exp_field(uy)
+    var sx: u64 = (ux & FRAC_MASK) | HIDDEN
+    var sy: u64 = (uy & FRAC_MASK) | HIDDEN
+    if ex == 0
+        let nx: Normalized = norm_subnormal(ux & FRAC_MASK)
+        sx = nx.sig
+        ex = nx.exp
+    if ey == 0
+        let ny: Normalized = norm_subnormal(uy & FRAC_MASK)
+        sy = ny.sig
+        ey = ny.exp
+    NormPair { sx: sx, sy: sy, ex: ex, ey: ey }
+
+# The magnitude of `x mod y`, in [0, |y|), with the parity of the quotient
+# floor(|x|/|y|). `|x| > |y|`, both finite, `y` nonzero.
+struct ModResult
+    rem: f64
+    quotient_odd: bool
+
+fn mod_magnitude(ux: u64, uy: u64) -> ModResult
+    if magnitude(ux) == 0
+        return ModResult { rem: 0.0, quotient_odd: false }
+    let p: NormPair = normalize_pair(ux, uy)
+    var sx: u64 = p.sx
+    var ex: i64 = p.ex
+    let sy: u64 = p.sy
+    let ey: i64 = p.ey
+    # Long division. The subtraction wraps on purpose: a borrow sets the top
+    # bit, which is how the loop tests "the divisor does not fit" without a
+    # second comparison.
+    while ex > ey
+        let diff: u64 = sx -% sy
+        if (diff >> 63) == 0
+            if diff == 0
+                return ModResult { rem: 0.0, quotient_odd: false }
+            sx = diff
+        sx = sx << 1
+        ex -= 1
+    let diff: u64 = sx -% sy
+    var quotient_odd: bool = false
+    if (diff >> 63) == 0
+        quotient_odd = true
+        if diff == 0
+            return ModResult { rem: 0.0, quotient_odd: false }
+        sx = diff
+    while (sx >> 52) == 0
+        if sx == 0
+            return ModResult { rem: 0.0, quotient_odd: false }
+        sx = sx << 1
+        ex -= 1
+    var bits: u64 = 0
+    if ex > 0
+        bits = (sx - HIDDEN) | ((ex as u64) << 52)
+    else
+        bits = sx >> ((1 - ex) as u64)
+    ModResult { rem: bits_to_f64(bits), quotient_odd: quotient_odd }
+
+# The IEEE remainder: `x - n*y` with `n` the nearest integer to `x/y`, ties to
+# even. Exact. NaN when `y` is zero or either is infinite.
+pub fn remainder(x: f64, y: f64) -> f64
+    let ux: u64 = f64_to_bits(x)
+    let uy: u64 = f64_to_bits(y)
+    if magnitude(uy) == 0 or is_nan_bits(uy) or exp_field(ux) == ALL_EXP
+        return nan_f64()
+    if magnitude(ux) == 0
+        return x
+    if (ux << 1) < (uy << 1)
+        return remainder_below(x, y)
+    if (ux << 1) == (uy << 1)
+        return signed_zero(sign_of(ux))
+    let m: ModResult = mod_magnitude(ux, uy)
+    remainder_round(m, bits_to_f64(magnitude(uy)), x)
+
+# `|x| < |y|`: the quotient is 0 or `±1`, so the remainder is `x` or `|y|-|x|`
+# with the opposite sign. Exact; the subtraction is in Sterbenz's range.
+fn remainder_below(x: f64, y: f64) -> f64
+    let ax: f64 = x.abs()
+    let ay: f64 = y.abs()
+    let twice: f64 = ax + ax
+    if twice < ay
+        return x
+    if twice > ay
+        return copysign(ay - ax, -x)
+    x
+
+# Pick the IEEE remainder from `|x| mod |y|` and the quotient parity.
+fn remainder_round(m: ModResult, abs_y: f64, x: f64) -> f64
+    let twice: f64 = m.rem + m.rem
+    if twice < abs_y
+        return copysign(m.rem, x)
+    if twice > abs_y
+        return copysign(abs_y - m.rem, -x)
+    if m.quotient_odd
+        return copysign(m.rem, -x)
+    copysign(m.rem, x)

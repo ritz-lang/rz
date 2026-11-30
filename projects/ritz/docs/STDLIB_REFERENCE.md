@@ -125,6 +125,7 @@ modules links without sys. A freestanding program defines all three itself.
     - [math.pow](#mathpow) - `pow(x, y)` = x^y
 11. [Utilities](#utilities)
     - [timer](#timer) - High-precision timing
+    - [math.round](#mathround) - f64 rounding, decomposition and exact operations
     - [time](#time) - Duration, sleep, wall clock
     - [json](#json) - JSON parsing
     - [regex](#regex) - Regular expressions, linear time
@@ -4510,6 +4511,48 @@ fn main() -> i32
 
 Swapping the bytes of an integer value is the language's `x.swap_bytes()`
 (`ritzlib/tests/test_bitops.ritz`), not this module.
+
+---
+
+### math.round
+
+`ritzlib.math.round` is the IEEE 754 binary64 core that needs no libc: rounding
+to an integer, the exact remainders, decomposition, spacing, and the composite
+`hypot` / `cbrt` / `fma`. Every result is exact where the operation is exact and
+rounds once otherwise; infinities, NaN and signed zeros follow IEEE 754 / C
+Annex F. It imports nothing, so it builds freestanding.
+
+| Function | Signature | Result |
+|---|---|---|
+| `trunc`, `floor`, `ceil` | `fn(f64) -> f64` | Round toward zero, down, up |
+| `round` | `fn(f64) -> f64` | Nearest integer, ties away from zero |
+| `round_half_even` | `fn(f64) -> f64` | Nearest integer, ties to even |
+| `fmod` | `fn(f64, f64) -> f64` | `x - trunc(x/y)*y`, sign of `x` |
+| `remainder` | `fn(f64, f64) -> f64` | IEEE remainder, nearest quotient, ties to even |
+| `frexp` | `fn(f64) -> Frexp` | `.frac` in [0.5, 1) and `.exp`, `x = frac * 2^exp` |
+| `ldexp` | `fn(f64, i64) -> f64` | `x * 2^n`, correctly rounded |
+| `modf` | `fn(f64) -> Modf` | `.integral` and `.fractional`, each signed like `x` |
+| `nextafter` | `fn(f64, f64) -> f64` | The next f64 from `x` toward `y` |
+| `ulp` | `fn(f64) -> f64` | Spacing at `x` |
+| `hypot` | `fn(f64, f64) -> f64` | `sqrt(x^2 + y^2)` without intermediate overflow |
+| `cbrt` | `fn(f64) -> f64` | Cube root, correctly rounded |
+| `fma` | `fn(f64, f64, f64) -> f64` | `x*y + z` with a single rounding |
+
+```ritz
+import ritzlib.math.round { floor, cbrt, hypot }
+
+fn main() -> i32
+    let a: f64 = floor(-2.5)
+    let b: f64 = cbrt(27.0)
+    let c: f64 = hypot(3.0, 4.0)
+    if a == -3.0 and b == 3.0 and c == 5.0
+        0
+    else
+        1
+```
+
+`math.exp` (exp/log/pow) and `math.trig` are the transcendental layers on top
+of the shared `math.bits` primitives (`frexp`, `ldexp`, `sqrt`).
 
 ---
 

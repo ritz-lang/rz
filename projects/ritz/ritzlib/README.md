@@ -108,6 +108,7 @@ pub fn main() -> i32
 | `math/bits.ritz` | `ritzlib.math.bits` | IEEE-754 double bit primitives and 2^n scaling |
 | `math/exp.ritz` | `ritzlib.math.exp` | exponential and logarithm family for f64 |
 | `math/pow.ritz` | `ritzlib.math.pow` | x^y for f64, with the full IEEE-754 special cases |
+| `math/round.ritz` | `ritzlib.math.round` | f64 rounding, decomposition and exact operations |
 | `memory.ritz` | `ritzlib.memory` | Memory allocation infrastructure |
 | `net.ritz` | `ritzlib.net` | Networking primitives for TCP/IP communication |
 | `net_addr.ritz` | `ritzlib.net_addr` | IPv4, IPv6, IP and socket address value types and their text forms |
