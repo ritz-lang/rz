@@ -1,0 +1,1435 @@
+# regexp: JS-dialect regular expressions for z8.
+#
+# A pattern compiles to a small instruction stream (groups, alternation,
+# greedy and lazy quantifiers, classes, anchors, back-references and
+# lookaround) that an explicit-stack backtracking executor runs over UTF-16
+# code units. The engine is separate from `ritzlib.regex`: that Pike VM is
+# linear-time and cannot express back-references or lookaround, and JS
+# patterns come from untrusted scripts, so execution is bounded by
+# MAX_REGEXP_STEPS instructions and MAX_REGEXP_FRAMES choice points and
+# reports StepLimit / StackLimit instead of exhausting the native stack.
+
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.span { span_from_vec }
+import ritzlib.strview { StrView }
+import ritzlib.utf16 { utf8_to_utf16, utf16_unit_at, Utf16Unit }
+
+# The instruction budget of one search, shared by every start and lookaround.
+pub const MAX_REGEXP_STEPS: i64 = 1_000_000
+
+# The choice points one anchored run may hold.
+pub const MAX_REGEXP_FRAMES: i64 = 10_000
+
+const MAX_GROUPS: i64 = 512
+const MAX_REPEAT: i64 = 1_000_000_000
+const MAX_PROGRAM_INSNS: i64 = 100_000
+const MAX_PARSE_DEPTH: i64 = 256
+const MAX_LOOKAROUND_DEPTH: i64 = 64
+
+const RX_FIRST_SURROGATE: u32 = 0xD800
+const RX_LAST_SURROGATE: u32 = 0xDFFF
+const RX_HIGH_SURROGATE_FIRST: u32 = 0xD800
+const RX_HIGH_SURROGATE_LAST: u32 = 0xDBFF
+const RX_LOW_SURROGATE_FIRST: u32 = 0xDC00
+const RX_LOW_SURROGATE_LAST: u32 = 0xDFFF
+const RX_SUPPLEMENTARY_FIRST: u32 = 0x10000
+
+# The flags a compiled pattern carries.
+pub struct RegExpFlags
+    global: bool
+    sticky: bool
+    ignore_case: bool
+    multiline: bool
+    dot_all: bool
+    unicode: bool
+
+impl RegExpFlags
+    pub fn is_global(self: @RegExpFlags) -> bool
+        self.global
+
+    pub fn is_sticky(self: @RegExpFlags) -> bool
+        self.sticky
+
+    pub fn is_unicode(self: @RegExpFlags) -> bool
+        self.unicode
+
+# The syntactic position that made a pattern invalid.
+pub enum RegExpSyntaxKind
+    UnexpectedEnd
+    UnmatchedParen
+    UnmatchedBracket
+    InvalidGroup
+    InvalidQuantifier
+    NothingToRepeat
+    InvalidEscape
+    InvalidBackReference
+    DuplicateName
+    InvalidClassRange
+    QuantifierTooLarge
+    InvalidFlag
+    TooManyGroups
+    ProgramTooLarge
+
+pub struct RegExpSyntaxError
+    kind: RegExpSyntaxKind
+    offset: i64
+
+# Why a compile or a search failed. Syntax faults come from the pattern;
+# StepLimit and StackLimit come from the budget on untrusted input.
+pub enum RegExpError
+    Syntax(RegExpSyntaxError)
+    StepLimit
+    StackLimit
+
+impl RegExpError
+    pub fn name(self: @RegExpError) -> StrView
+        match self
+            Syntax(_) => "syntax"
+            StepLimit => "step-limit"
+            StackLimit => "stack-limit"
+
+    pub fn is_syntax(self: @RegExpError) -> bool
+        match self
+            Syntax(_) => true
+            StepLimit => false
+            StackLimit => false
+
+# The instruction set. Every jump is an absolute instruction index.
+enum Insn
+    Char(u16)                            # one code unit, non-unicode mode
+    Codepoint(u32)                       # one code point, unicode mode
+    Any                                  # `.`
+    Class(i64, i64, bool)                # first ClassItem, count, negated
+    Split(i64, i64)                      # try the first target, then the second
+    Jmp(i64)
+    Save(i64)                            # capture slot
+    Start                                # `^`
+    End                                  # `$`
+    WordBoundary(bool)                   # `\b`, or `\B` when true
+    BackRef(i64)                         # capture group number
+    Repeat(i64)                          # repeat spec id
+    RepeatBody(i64, i64)                 # spec id, body start
+    RepeatIter(i64)                      # spec id
+    LookAhead(i64, bool)                 # sub-program start, negated
+    LookBehind(i64, bool)                # sub-program start, negated
+    Accept
+    Fail
+    Nop
+
+# One quantified term. The body is compiled once; execution counts
+# iterations, and clear_lo..clear_hi drops the captures inside the body at
+# the start of each iteration so a group that does not take part in the last
+# pass is unset, as the spec's RepeatMatcher requires.
+struct RepeatSpec
+    min: i64
+    max: i64                             # -1 for unbounded
+    greedy: bool
+    body_enter: i64                      # the RepeatBody instruction
+    after: i64
+    repeat_pc: i64                       # the Repeat instruction
+    clear_lo: i64
+    clear_hi: i64
+
+# One member of a character class: a range, or a predicate with the set's
+# negation built in (`\D` is Digit(true)).
+enum ClassItem
+    Range(u32, u32)
+    Digit(bool)
+    Word(bool)
+    Space(bool)
+
+# A named capturing group: its name lives in RegExp.name_bytes.
+struct RegExpName
+    start: i64
+    len: i64
+    group: i64
+
+# A named back-reference whose group is found after the whole pattern is read.
+struct PendingRef
+    pc: i64
+    name_start: i64                      # the name's units in the pattern
+    name_len: i64
+
+# A capturing range in UTF-16 code units.
+pub struct RegExpCapture
+    start: i64
+    end: i64
+
+impl RegExpCapture
+    pub fn start(self: @RegExpCapture) -> i64
+        self.start
+
+    pub fn end(self: @RegExpCapture) -> i64
+        self.end
+
+    pub fn len(self: @RegExpCapture) -> i64
+        self.end - self.start
+
+# The result of one successful exec. `captures[0]` is the whole match;
+# a group that did not take part is None.
+pub struct RegExpMatch
+    index: i64
+    end: i64
+    captures: Vec<Option<RegExpCapture>>
+
+impl RegExpMatch
+    pub fn index(self: @RegExpMatch) -> i64
+        self.index
+
+    pub fn end(self: @RegExpMatch) -> i64
+        self.end
+
+    pub fn len(self: @RegExpMatch) -> i64
+        self.end - self.index
+
+    pub fn group_count(self: @RegExpMatch) -> i64
+        self.captures.len()
+
+    pub fn capture(self: @RegExpMatch, group: i64) -> Option<RegExpCapture>
+        if group < 0 or group >= self.captures.len()
+            return None
+        self.captures.get(group)
+
+# A compiled pattern. It owns its program and name text; exec keeps the
+# stateful lastIndex that `g` and `y` use.
+pub struct RegExp
+    program: Vec<Insn>
+    repeats: Vec<RepeatSpec>
+    class_items: Vec<ClassItem>
+    names: Vec<RegExpName>
+    name_bytes: String
+    flags: RegExpFlags
+    group_count: i64
+    last_index: i64
+
+impl RegExp
+    # The number of capturing groups, excluding the whole match.
+    pub fn group_count(self: @RegExp) -> i64
+        self.group_count
+
+    pub fn flags(self: @RegExp) -> RegExpFlags
+        self.flags
+
+    pub fn last_index(self: @RegExp) -> i64
+        self.last_index
+
+    pub fn set_last_index(self: @&RegExp, value: i64)
+        self.last_index = value
+
+    # The capture-group number a name denotes, or None when no group has it.
+    pub fn group_index(self: @RegExp, name: StrView) -> Option<i64>
+        for n in self.names
+            let part: StrView = self.name_bytes.as_view().slice(n.start, n.start + n.len)
+            if part.eq(name)
+                return Some(n.group)
+        None
+
+    # The capture named `name` in `m`, or None when the group is absent,
+    # unset, or undeclared.
+    pub fn capture_named(self: @RegExp, m: @RegExpMatch, name: StrView) -> Option<RegExpCapture>
+        match self.group_index(name)
+            Some(group) => m.capture(group)
+            None => None
+
+    # Search `text` from `from` (inclusive) for the leftmost match. With `y`
+    # only `from` is tried; with `g` and no `y` the search walks forward.
+    # Pure: lastIndex is untouched, and captures are UTF-16 code units.
+    pub fn search_units(self: @RegExp, text: [u16], from: i64) -> Result<Option<RegExpMatch>, RegExpError>
+        let first: i64 = if from < 0 then 0 else from
+        if first > text.len
+            return Ok(None)
+        var machine: Machine = machine_new(self)
+        var candidate: i64 = first
+        loop
+            if candidate > text.len
+                return Ok(None)
+            machine_reset_attempt(@&machine)
+            let attempt: Result<Option<i64>, RegExpError> = run_program(self, text, 0, candidate, -1, @&machine)
+            match attempt
+                Ok(found) =>
+                    match found
+                        Some(end) =>
+                            return Ok(Some(build_match(self, @&machine, end)))
+                        None =>
+                            if self.flags.sticky
+                                return Ok(None)
+                            candidate += 1
+                Err(e) =>
+                    return Err(e)
+
+    # exec for UTF-16 input, honouring and updating lastIndex for g and y.
+    pub fn exec_units(self: @&RegExp, text: [u16]) -> Result<Option<RegExpMatch>, RegExpError>
+        let stateful: bool = self.flags.global or self.flags.sticky
+        let from: i64 = if stateful then self.last_index else 0
+        if stateful and (from < 0 or from > text.len)
+            self.last_index = 0
+            return Ok(None)
+        let found: Result<Option<RegExpMatch>, RegExpError> = self.search_units(text, from)
+        match found
+            Ok(matched) =>
+                match matched
+                    Some(m) =>
+                        if stateful
+                            self.last_index = m.end
+                        Ok(Some(m))
+                    None =>
+                        if stateful
+                            self.last_index = 0
+                        Ok(None)
+            Err(e) =>
+                Err(e)
+
+    # exec for UTF-8 text: z8's strings are UTF-16, so the text is decoded
+    # once at this boundary.
+    pub fn exec(self: @&RegExp, text: StrView) -> Result<Option<RegExpMatch>, RegExpError>
+        let units: Vec<u16> = utf8_to_utf16(text)
+        let view: [u16] = span_from_vec(@units)
+        self.exec_units(view)
+
+# Compile `pattern` under `flags` (a `gimsuy` string). Errors name the
+# syntax fault and its offset, or a compile limit.
+pub fn compile(pattern: StrView, flags: StrView) -> Result<RegExp, RegExpError>
+    let parsed: RegExpFlags = parse_flags(flags)?
+    let units: Vec<u16> = utf8_to_utf16(pattern)
+    var c = Compiler {
+        units: units,
+        pos: 0,
+        unicode: parsed.unicode,
+        program: vec_new<Insn>(),
+        repeats: vec_new<RepeatSpec>(),
+        class_items: vec_new<ClassItem>(),
+        names: vec_new<RegExpName>(),
+        name_bytes: string_new(),
+        named_refs: vec_new<PendingRef>(),
+        numeric_refs: vec_new<i64>(),
+        group_count: 0
+    }
+    c.emit(Insn.Save(0))
+    c.parse_disjunction(0)?
+    if c.pos < c.units.len()
+        return Err(RegExpError.Syntax(RegExpSyntaxError { kind: RegExpSyntaxKind.UnmatchedParen, offset: c.pos }))
+    c.emit(Insn.Save(1))
+    c.emit(Insn.Accept)
+    c.emit(Insn.Fail)
+    if c.program.len() > MAX_PROGRAM_INSNS
+        return Err(RegExpError.Syntax(RegExpSyntaxError { kind: RegExpSyntaxKind.ProgramTooLarge, offset: c.pos }))
+    c.resolve_refs()?
+    Ok(RegExp {
+        program: c.program,
+        repeats: c.repeats,
+        class_items: c.class_items,
+        names: c.names,
+        name_bytes: c.name_bytes,
+        flags: parsed,
+        group_count: c.group_count,
+        last_index: 0
+    })
+
+# The flags a `gimsuy` string names. A repeated or unknown letter is an
+# error; d and v are not implemented.
+fn parse_flags(flags: StrView) -> Result<RegExpFlags, RegExpError>
+    var f = RegExpFlags {
+        global: false,
+        sticky: false,
+        ignore_case: false,
+        multiline: false,
+        dot_all: false,
+        unicode: false
+    }
+    var at: i64 = 0
+    for ch in flags
+        if ch == 'g'
+            if f.global
+                return Err(flag_error(at))
+            f.global = true
+        else if ch == 'y'
+            if f.sticky
+                return Err(flag_error(at))
+            f.sticky = true
+        else if ch == 'i'
+            if f.ignore_case
+                return Err(flag_error(at))
+            f.ignore_case = true
+        else if ch == 'm'
+            if f.multiline
+                return Err(flag_error(at))
+            f.multiline = true
+        else if ch == 's'
+            if f.dot_all
+                return Err(flag_error(at))
+            f.dot_all = true
+        else if ch == 'u'
+            if f.unicode
+                return Err(flag_error(at))
+            f.unicode = true
+        else
+            return Err(flag_error(at))
+        at += 1
+    Ok(f)
+
+fn flag_error(offset: i64) -> RegExpError
+    RegExpError.Syntax(RegExpSyntaxError { kind: RegExpSyntaxKind.InvalidFlag, offset: offset })
+
+# The pattern reader and instruction emitter.
+struct Compiler
+    units: Vec<u16>
+    pos: i64
+    unicode: bool
+    program: Vec<Insn>
+    repeats: Vec<RepeatSpec>
+    class_items: Vec<ClassItem>
+    names: Vec<RegExpName>
+    name_bytes: String
+    named_refs: Vec<PendingRef>
+    numeric_refs: Vec<i64>
+    group_count: i64
+
+# The result of reading `{m,n}` after an atom.
+enum CountedParse
+    NotCounted
+    Counted
+        min: i64
+        max: i64
+        next: i64
+    TooLarge
+
+# One class member as read: a single code point that can be a range end, or
+# a predicate that cannot.
+struct ClassElement
+    single: bool
+    value: u32
+    item: ClassItem
+
+impl Compiler
+    fn emit(self: @&Compiler, insn: Insn) -> i64
+        let at: i64 = self.program.len()
+        self.program.push(insn)
+        at
+
+    fn syntax(self: @Compiler, kind: RegExpSyntaxKind) -> RegExpError
+        RegExpError.Syntax(RegExpSyntaxError { kind: kind, offset: self.pos })
+
+    fn at(self: @Compiler, unit: u16) -> bool
+        self.pos < self.units.len() and self.units.get(self.pos) == unit
+
+    fn eat(self: @&Compiler, unit: u16) -> bool
+        if self.pos < self.units.len() and self.units.get(self.pos) == unit
+            self.pos += 1
+            return true
+        false
+
+    fn parse_disjunction(self: @&Compiler, depth: i64) -> Result<(), RegExpError>
+        if depth > MAX_PARSE_DEPTH
+            return Err(RegExpError.StackLimit)
+        let split_at: i64 = self.emit(Insn.Nop)
+        let first_start: i64 = self.program.len()
+        self.parse_alternative(depth)?
+        if self.at('|' as u16)
+            let jump_at: i64 = self.emit(Insn.Nop)
+            let second_start: i64 = self.program.len()
+            self.pos += 1
+            self.parse_disjunction(depth + 1)?
+            let end: i64 = self.program.len()
+            self.program.set(jump_at, Insn.Jmp(end))
+            self.program.set(split_at, Insn.Split(first_start, second_start))
+        Ok(())
+
+    fn parse_alternative(self: @&Compiler, depth: i64) -> Result<(), RegExpError>
+        loop
+            if self.pos >= self.units.len()
+                return Ok(())
+            let unit: u16 = self.units.get(self.pos)
+            if unit == '|' as u16 or unit == ')' as u16
+                return Ok(())
+            self.parse_term(depth)?
+
+    fn parse_term(self: @&Compiler, depth: i64) -> Result<(), RegExpError>
+        let slot: i64 = self.emit(Insn.Nop)
+        let groups_lo: i64 = self.group_count
+        let atom_start: i64 = self.program.len()
+        let is_assertion: bool = self.parse_atom(depth)?
+        let groups_hi: i64 = self.group_count
+        self.parse_quantifier(slot, atom_start, groups_lo, groups_hi, is_assertion)
+
+    # Read one atom. Returns true when it was an assertion (which cannot be
+    # quantified).
+    fn parse_atom(self: @&Compiler, depth: i64) -> Result<bool, RegExpError>
+        if self.pos >= self.units.len()
+            return Err(self.syntax(RegExpSyntaxKind.UnexpectedEnd))
+        let unit: u16 = self.units.get(self.pos)
+        if unit == '(' as u16
+            self.pos += 1
+            return self.parse_group(depth)
+        if unit == '[' as u16
+            self.pos += 1
+            self.parse_class()?
+            return Ok(false)
+        if unit == '.' as u16
+            self.pos += 1
+            self.emit(Insn.Any)
+            return Ok(false)
+        if unit == '^' as u16
+            self.pos += 1
+            self.emit(Insn.Start)
+            return Ok(true)
+        if unit == '$' as u16
+            self.pos += 1
+            self.emit(Insn.End)
+            return Ok(true)
+        if unit == '\\' as u16
+            return self.parse_escape_atom()
+        if unit == '*' as u16 or unit == '+' as u16 or unit == '?' as u16
+            return Err(self.syntax(RegExpSyntaxKind.NothingToRepeat))
+        if unit == '{' as u16 and self.unicode
+            return Err(self.syntax(RegExpSyntaxKind.InvalidQuantifier))
+        if self.unicode and (unit == ']' as u16 or unit == '}' as u16)
+            return Err(self.syntax(RegExpSyntaxKind.InvalidQuantifier))
+        if self.unicode
+            let (cp, width) = pattern_cp_at(span_from_vec(@self.units), self.pos)
+            self.pos += width
+            self.emit(Insn.Codepoint(cp))
+        else
+            self.pos += 1
+            self.emit(Insn.Char(unit))
+        Ok(false)
+
+    fn parse_quantifier(self: @&Compiler, slot: i64, atom_start: i64, groups_lo: i64, groups_hi: i64, is_assertion: bool) -> Result<(), RegExpError>
+        if self.pos >= self.units.len()
+            return Ok(())
+        var min_q: i64 = 0
+        var max_q: i64 = 0
+        var greedy: bool = true
+        let unit: u16 = self.units.get(self.pos)
+        if unit == '*' as u16
+            min_q = 0
+            max_q = -1
+            self.pos += 1
+        else if unit == '+' as u16
+            min_q = 1
+            max_q = -1
+            self.pos += 1
+        else if unit == '?' as u16
+            min_q = 0
+            max_q = 1
+            self.pos += 1
+        else if unit == '{' as u16
+            match self.parse_counted()?
+                CountedParse.Counted { min, max, next } =>
+                    min_q = min
+                    max_q = max
+                    self.pos = next
+                CountedParse.TooLarge =>
+                    return Err(self.syntax(RegExpSyntaxKind.QuantifierTooLarge))
+                CountedParse.NotCounted =>
+                    if self.unicode
+                        return Err(self.syntax(RegExpSyntaxKind.InvalidQuantifier))
+                    return Ok(())
+        else
+            return Ok(())
+        if is_assertion
+            return Err(self.syntax(RegExpSyntaxKind.NothingToRepeat))
+        if max_q >= 0 and min_q > max_q
+            return Err(self.syntax(RegExpSyntaxKind.InvalidQuantifier))
+        if self.at('?' as u16)
+            greedy = false
+            self.pos += 1
+        let id: i64 = self.repeats.len()
+        let iter_at: i64 = self.emit(Insn.Nop)
+        let body_enter: i64 = self.emit(Insn.RepeatBody(id, atom_start))
+        let after: i64 = self.program.len()
+        self.repeats.push(RepeatSpec {
+            min: min_q,
+            max: max_q,
+            greedy: greedy,
+            body_enter: body_enter,
+            after: after,
+            repeat_pc: slot,
+            clear_lo: 2 * (groups_lo + 1),
+            clear_hi: 2 * (groups_hi + 1)
+        })
+        self.program.set(iter_at, Insn.RepeatIter(id))
+        self.program.set(slot, Insn.Repeat(id))
+        Ok(())
+
+    # `{m,n}` at the cursor: the counts and the index after `}`, NotCounted
+    # when it is no quantifier, TooLarge when a count exceeds MAX_REPEAT.
+    fn parse_counted(self: @&Compiler) -> Result<CountedParse, RegExpError>
+        var i: i64 = self.pos + 1
+        var lo: i64 = 0
+        var lo_digits: i64 = 0
+        var too_big: bool = false
+        while i < self.units.len() and is_ascii_digit(self.units.get(i))
+            if not too_big
+                lo = lo * 10 + (self.units.get(i) - 48) as i64
+                if lo > MAX_REPEAT
+                    too_big = true
+                    lo = MAX_REPEAT + 1
+            lo_digits += 1
+            i += 1
+        if lo_digits == 0
+            return Ok(CountedParse.NotCounted)
+        var hi: i64 = lo
+        if i < self.units.len() and self.units.get(i) == ',' as u16
+            i += 1
+            var hi_digits: i64 = 0
+            hi = 0
+            while i < self.units.len() and is_ascii_digit(self.units.get(i))
+                if not too_big
+                    hi = hi * 10 + (self.units.get(i) - 48) as i64
+                    if hi > MAX_REPEAT
+                        too_big = true
+                        hi = MAX_REPEAT + 1
+                hi_digits += 1
+                i += 1
+            if hi_digits == 0
+                hi = -1
+        if i < self.units.len() and self.units.get(i) == '}' as u16
+            if too_big
+                return Ok(CountedParse.TooLarge)
+            return Ok(CountedParse.Counted { min: lo, max: hi, next: i + 1 })
+        Ok(CountedParse.NotCounted)
+
+    fn parse_group(self: @&Compiler, depth: i64) -> Result<bool, RegExpError>
+        if self.pos >= self.units.len()
+            return Err(self.syntax(RegExpSyntaxKind.UnexpectedEnd))
+        let ch: u16 = self.units.get(self.pos)
+        if ch != '?' as u16
+            if self.group_count >= MAX_GROUPS
+                return Err(self.syntax(RegExpSyntaxKind.TooManyGroups))
+            self.group_count += 1
+            let index: i64 = self.group_count
+            self.emit(Insn.Save(2 * index))
+            self.parse_disjunction(depth + 1)?
+            if not self.eat(')' as u16)
+                return Err(self.syntax(RegExpSyntaxKind.UnmatchedParen))
+            self.emit(Insn.Save(2 * index + 1))
+            return Ok(false)
+        self.pos += 1
+        if self.pos >= self.units.len()
+            return Err(self.syntax(RegExpSyntaxKind.UnexpectedEnd))
+        let kind: u16 = self.units.get(self.pos)
+        if kind == ':' as u16
+            self.pos += 1
+            self.parse_disjunction(depth + 1)?
+            if not self.eat(')' as u16)
+                return Err(self.syntax(RegExpSyntaxKind.UnmatchedParen))
+            return Ok(false)
+        if kind == '=' as u16
+            self.pos += 1
+            return self.parse_lookahead(depth, false, false)
+        if kind == '!' as u16
+            self.pos += 1
+            return self.parse_lookahead(depth, true, false)
+        if kind == '<' as u16
+            self.pos += 1
+            if self.at('=' as u16)
+                self.pos += 1
+                return self.parse_lookahead(depth, false, true)
+            if self.at('!' as u16)
+                self.pos += 1
+                return self.parse_lookahead(depth, true, true)
+            return self.parse_named_group(depth)
+        Err(self.syntax(RegExpSyntaxKind.InvalidGroup))
+
+    fn parse_lookahead(self: @&Compiler, depth: i64, negated: bool, behind: bool) -> Result<bool, RegExpError>
+        let at: i64 = self.emit(Insn.Nop)
+        let jump_at: i64 = self.emit(Insn.Nop)
+        let sub_start: i64 = self.program.len()
+        self.parse_disjunction(depth + 1)?
+        if not self.eat(')' as u16)
+            return Err(self.syntax(RegExpSyntaxKind.UnmatchedParen))
+        self.emit(Insn.Accept)
+        let after: i64 = self.program.len()
+        self.program.set(jump_at, Insn.Jmp(after))
+        if behind
+            self.program.set(at, Insn.LookBehind(sub_start, negated))
+        else
+            self.program.set(at, Insn.LookAhead(sub_start, negated))
+        Ok(true)
+
+    fn parse_named_group(self: @&Compiler, depth: i64) -> Result<bool, RegExpError>
+        let name_start: i64 = self.pos
+        var name_len: i64 = 0
+        loop
+            if self.pos >= self.units.len()
+                return Err(self.syntax(RegExpSyntaxKind.UnexpectedEnd))
+            let unit: u16 = self.units.get(self.pos)
+            if unit == '>' as u16
+                break
+            let byte: u8 = unit as u8
+            if not is_name_byte(byte, name_len == 0)
+                return Err(self.syntax(RegExpSyntaxKind.InvalidGroup))
+            self.pos += 1
+            name_len += 1
+        if name_len == 0
+            return Err(self.syntax(RegExpSyntaxKind.InvalidGroup))
+        self.pos += 1
+        if self.group_count >= MAX_GROUPS
+            return Err(self.syntax(RegExpSyntaxKind.TooManyGroups))
+        self.group_count += 1
+        let index: i64 = self.group_count
+        self.record_name(name_start, name_len, index)?
+        self.emit(Insn.Save(2 * index))
+        self.parse_disjunction(depth + 1)?
+        if not self.eat(')' as u16)
+            return Err(self.syntax(RegExpSyntaxKind.UnmatchedParen))
+        self.emit(Insn.Save(2 * index + 1))
+        Ok(false)
+
+    # Copy a group name out of the pattern and reject a duplicate.
+    fn record_name(self: @&Compiler, name_start: i64, name_len: i64, group: i64) -> Result<(), RegExpError>
+        let pool_start: i64 = self.name_bytes.len()
+        for k in 0..name_len
+            let byte: u8 = self.units.get(name_start + k) as u8
+            self.name_bytes.push(byte)
+        let view: StrView = self.name_bytes.as_view()
+        let fresh: StrView = view.slice(pool_start, pool_start + name_len)
+        for n in self.names
+            if view.slice(n.start, n.start + n.len).eq(fresh)
+                return Err(self.syntax(RegExpSyntaxKind.DuplicateName))
+        self.names.push(RegExpName { start: pool_start, len: name_len, group: group })
+        Ok(())
+
+    fn parse_escape_atom(self: @&Compiler) -> Result<bool, RegExpError>
+        self.pos += 1
+        if self.pos >= self.units.len()
+            return Err(self.syntax(RegExpSyntaxKind.UnexpectedEnd))
+        let kind: u16 = self.units.get(self.pos)
+        if kind == 'b' as u16
+            self.pos += 1
+            self.emit(Insn.WordBoundary(false))
+            return Ok(true)
+        if kind == 'B' as u16
+            self.pos += 1
+            self.emit(Insn.WordBoundary(true))
+            return Ok(true)
+        if kind == 'd' as u16 or kind == 'D' as u16
+            self.pos += 1
+            self.emit_escape_class(ClassItem.Digit(kind == 'D' as u16))
+            return Ok(false)
+        if kind == 'w' as u16 or kind == 'W' as u16
+            self.pos += 1
+            self.emit_escape_class(ClassItem.Word(kind == 'W' as u16))
+            return Ok(false)
+        if kind == 's' as u16 or kind == 'S' as u16
+            self.pos += 1
+            self.emit_escape_class(ClassItem.Space(kind == 'S' as u16))
+            return Ok(false)
+        if kind == 'k' as u16
+            self.pos += 1
+            return self.parse_named_ref()
+        if is_ascii_digit(kind) and kind != '0' as u16
+            var group: i64 = 0
+            while self.pos < self.units.len() and is_ascii_digit(self.units.get(self.pos))
+                let digit: i64 = (self.units.get(self.pos) - 48) as i64
+                group = group * 10 + digit
+                self.pos += 1
+                if group > MAX_GROUPS
+                    return Err(self.syntax(RegExpSyntaxKind.InvalidBackReference))
+            self.numeric_refs.push(group)
+            self.emit(Insn.BackRef(group))
+            return Ok(false)
+        let cp: u32 = self.parse_char_escape()?
+        self.emit_char(cp)
+        Ok(false)
+
+    fn emit_escape_class(self: @&Compiler, item: ClassItem)
+        let start: i64 = self.class_items.len()
+        self.class_items.push(item)
+        self.emit(Insn.Class(start, 1, false))
+
+    fn emit_char(self: @&Compiler, cp: u32)
+        if self.unicode
+            self.emit(Insn.Codepoint(cp))
+        else
+            self.emit(Insn.Char(cp as u16))
+
+    fn parse_named_ref(self: @&Compiler) -> Result<bool, RegExpError>
+        if not self.eat('<' as u16)
+            return Err(self.syntax(RegExpSyntaxKind.InvalidBackReference))
+        let name_start: i64 = self.pos
+        var name_len: i64 = 0
+        loop
+            if self.pos >= self.units.len()
+                return Err(self.syntax(RegExpSyntaxKind.InvalidBackReference))
+            let unit: u16 = self.units.get(self.pos)
+            if unit == '>' as u16
+                break
+            if not is_name_byte(unit as u8, name_len == 0)
+                return Err(self.syntax(RegExpSyntaxKind.InvalidBackReference))
+            self.pos += 1
+            name_len += 1
+        if name_len == 0
+            return Err(self.syntax(RegExpSyntaxKind.InvalidBackReference))
+        self.pos += 1
+        let placeholder: i64 = self.emit(Insn.Fail)
+        self.named_refs.push(PendingRef { pc: placeholder, name_start: name_start, name_len: name_len })
+        Ok(false)
+
+    # One character escape at the cursor, as a code point.
+    fn parse_char_escape(self: @&Compiler) -> Result<u32, RegExpError>
+        let kind: u16 = self.units.get(self.pos)
+        if kind == 'n' as u16
+            self.pos += 1
+            return Ok(0x0A)
+        if kind == 'r' as u16
+            self.pos += 1
+            return Ok(0x0D)
+        if kind == 't' as u16
+            self.pos += 1
+            return Ok(0x09)
+        if kind == 'f' as u16
+            self.pos += 1
+            return Ok(0x0C)
+        if kind == 'v' as u16
+            self.pos += 1
+            return Ok(0x0B)
+        if kind == '0' as u16
+            self.pos += 1
+            if self.pos < self.units.len() and is_ascii_digit(self.units.get(self.pos)) and self.unicode
+                return Err(self.syntax(RegExpSyntaxKind.InvalidEscape))
+            return Ok(0)
+        if kind == 'x' as u16
+            self.pos += 1
+            return self.read_hex(2)
+        if kind == 'u' as u16
+            self.pos += 1
+            return self.read_unicode_escape()
+        if kind == 'c' as u16
+            self.pos += 1
+            if self.pos >= self.units.len()
+                return Err(self.syntax(RegExpSyntaxKind.InvalidEscape))
+            let letter: u16 = self.units.get(self.pos)
+            if not is_ascii_letter(letter)
+                return Err(self.syntax(RegExpSyntaxKind.InvalidEscape))
+            self.pos += 1
+            return Ok((letter - 64) as u32)
+        self.pos += 1
+        if self.unicode and not is_identity_escape(kind)
+            return Err(self.syntax(RegExpSyntaxKind.InvalidEscape))
+        Ok(kind as u32)
+
+    fn read_hex(self: @&Compiler, n: i64) -> Result<u32, RegExpError>
+        let start: i64 = self.pos
+        if start + n > self.units.len()
+            return Err(self.syntax(RegExpSyntaxKind.InvalidEscape))
+        var value: u32 = 0
+        var k: i64 = 0
+        while k < n
+            let digit: u32 = match hex_value(self.units.get(start + k))
+                Some(v) => v
+                None => return Err(self.syntax(RegExpSyntaxKind.InvalidEscape))
+            value = value * 16 + digit
+            k += 1
+        self.pos = start + n
+        Ok(value)
+
+    fn read_unicode_escape(self: @&Compiler) -> Result<u32, RegExpError>
+        if self.unicode and self.at('{' as u16)
+            self.pos += 1
+            let start: i64 = self.pos
+            var value: u32 = 0
+            var digits: i64 = 0
+            while self.pos < self.units.len() and self.units.get(self.pos) != '}' as u16
+                let digit: u32 = match hex_value(self.units.get(self.pos))
+                    Some(v) => v
+                    None => return Err(self.syntax(RegExpSyntaxKind.InvalidEscape))
+                if value > 0x10FFFF
+                    return Err(self.syntax(RegExpSyntaxKind.InvalidEscape))
+                value = value * 16 + digit
+                self.pos += 1
+                digits += 1
+            if digits == 0 or digits > 6 or not self.eat('}' as u16)
+                return Err(self.syntax(RegExpSyntaxKind.InvalidEscape))
+            if value > 0x10FFFF or (value >= RX_FIRST_SURROGATE and value <= RX_LAST_SURROGATE)
+                return Err(self.syntax(RegExpSyntaxKind.InvalidEscape))
+            return Ok(value)
+        let unit_value: u32 = self.read_hex(4)?
+        if self.unicode and unit_value >= RX_HIGH_SURROGATE_FIRST and unit_value <= RX_HIGH_SURROGATE_LAST
+            return Ok(self.combine_low_surrogate(unit_value))
+        Ok(unit_value)
+
+    # `😀` in unicode mode is one code point.
+    fn combine_low_surrogate(self: @&Compiler, high: u32) -> u32
+        if not self.at('\\' as u16)
+            return high
+        if self.pos + 1 >= self.units.len() or self.units.get(self.pos + 1) != 'u' as u16
+            return high
+        if self.pos + 6 > self.units.len()
+            return high
+        var value: u32 = 0
+        var k: i64 = 0
+        while k < 4
+            let digit: u32 = match hex_value(self.units.get(self.pos + 2 + k))
+                Some(v) => v
+                None => return high
+            value = value * 16 + digit
+            k += 1
+        if value < RX_LOW_SURROGATE_FIRST or value > RX_LOW_SURROGATE_LAST
+            return high
+        self.pos += 6
+        RX_SUPPLEMENTARY_FIRST + ((high - RX_HIGH_SURROGATE_FIRST) << 10) + (value - RX_LOW_SURROGATE_FIRST)
+
+    fn parse_class(self: @&Compiler) -> Result<(), RegExpError>
+        var negated: bool = false
+        if self.at('^' as u16)
+            negated = true
+            self.pos += 1
+        let start: i64 = self.class_items.len()
+        var count: i64 = 0
+        loop
+            if self.pos >= self.units.len()
+                return Err(self.syntax(RegExpSyntaxKind.UnmatchedBracket))
+            if self.at(']' as u16)
+                break
+            let first: ClassElement = self.parse_class_element()?
+            if first.single and self.at('-' as u16) and self.pos + 1 < self.units.len() and self.units.get(self.pos + 1) != ']' as u16
+                self.pos += 1
+                let second: ClassElement = self.parse_class_element()?
+                if not second.single
+                    return Err(self.syntax(RegExpSyntaxKind.InvalidClassRange))
+                if first.value > second.value
+                    return Err(self.syntax(RegExpSyntaxKind.InvalidClassRange))
+                self.class_items.push(ClassItem.Range(first.value, second.value))
+            else
+                self.class_items.push(first.item)
+            count += 1
+        self.pos += 1
+        self.emit(Insn.Class(start, count, negated))
+        Ok(())
+
+    fn parse_class_element(self: @&Compiler) -> Result<ClassElement, RegExpError>
+        if self.pos >= self.units.len()
+            return Err(self.syntax(RegExpSyntaxKind.UnmatchedBracket))
+        let unit: u16 = self.units.get(self.pos)
+        if unit == '\\' as u16
+            self.pos += 1
+            return self.parse_class_escape()
+        if self.unicode
+            let (cp, width) = pattern_cp_at(span_from_vec(@self.units), self.pos)
+            self.pos += width
+            return Ok(ClassElement { single: true, value: cp, item: ClassItem.Range(cp, cp) })
+        self.pos += 1
+        let code: u32 = unit as u32
+        Ok(ClassElement { single: true, value: code, item: ClassItem.Range(code, code) })
+
+    fn parse_class_escape(self: @&Compiler) -> Result<ClassElement, RegExpError>
+        if self.pos >= self.units.len()
+            return Err(self.syntax(RegExpSyntaxKind.UnexpectedEnd))
+        let kind: u16 = self.units.get(self.pos)
+        if kind == 'd' as u16 or kind == 'D' as u16
+            self.pos += 1
+            return Ok(ClassElement { single: false, value: 0, item: ClassItem.Digit(kind == 'D' as u16) })
+        if kind == 'w' as u16 or kind == 'W' as u16
+            self.pos += 1
+            return Ok(ClassElement { single: false, value: 0, item: ClassItem.Word(kind == 'W' as u16) })
+        if kind == 's' as u16 or kind == 'S' as u16
+            self.pos += 1
+            return Ok(ClassElement { single: false, value: 0, item: ClassItem.Space(kind == 'S' as u16) })
+        if kind == 'b' as u16
+            self.pos += 1
+            return Ok(ClassElement { single: true, value: 0x08, item: ClassItem.Range(0x08, 0x08) })
+        if kind == 'k' as u16
+            return Err(self.syntax(RegExpSyntaxKind.InvalidEscape))
+        let cp: u32 = self.parse_char_escape()?
+        Ok(ClassElement { single: true, value: cp, item: ClassItem.Range(cp, cp) })
+
+    # Point every named reference at its group, and check numeric ones exist.
+    fn resolve_refs(self: @&Compiler) -> Result<(), RegExpError>
+        var found: Vec<i64> = vec_new<i64>()
+        let unit_view: [u16] = span_from_vec(@self.units)
+        let name_view: StrView = self.name_bytes.as_view()
+        for p in self.named_refs
+            var group: i64 = -1
+            for n in self.names
+                let name_part: StrView = name_view.slice(n.start, n.start + n.len)
+                if units_equal_name(unit_view, p.name_start, p.name_len, name_part)
+                    group = n.group
+                    break
+            found.push(group)
+        if found.len() != self.named_refs.len()
+            return Err(self.syntax(RegExpSyntaxKind.InvalidBackReference))
+        var index: i64 = 0
+        for p in self.named_refs
+            let group: i64 = found.get(index)
+            if group < 1
+                return Err(self.syntax(RegExpSyntaxKind.InvalidBackReference))
+            self.program.set(p.pc, Insn.BackRef(group))
+            index += 1
+        for group in self.numeric_refs
+            if group < 1 or group > self.group_count
+                return Err(self.syntax(RegExpSyntaxKind.InvalidBackReference))
+        Ok(())
+
+# The code point and unit width at `at` in a pattern.
+fn pattern_cp_at(units: [u16], at: i64) -> (u32, i64)
+    match utf16_unit_at(units, at)
+        Utf16Unit.CodePoint(cp, width) => (cp, width)
+        Utf16Unit.LoneSurrogate(unit) => (unit as u32, 1)
+
+# The code point and width at `at` in input text. Non-unicode mode is one
+# code unit even when it is half of a surrogate pair.
+fn read_cp(text: [u16], at: i64, unicode: bool) -> (u32, i64)
+    if unicode
+        return pattern_cp_at(text, at)
+    (text[at] as u32, 1)
+
+fn is_ascii_digit(unit: u16) -> bool
+    unit >= '0' as u16 and unit <= '9' as u16
+
+fn is_ascii_letter(unit: u16) -> bool
+    (unit >= 'a' as u16 and unit <= 'z' as u16) or (unit >= 'A' as u16 and unit <= 'Z' as u16)
+
+fn is_name_byte(byte: u8, first: bool) -> bool
+    if byte == '_' or byte == '$'
+        return true
+    if byte >= 'a' and byte <= 'z' or byte >= 'A' and byte <= 'Z'
+        return true
+    if not first and byte >= '0' and byte <= '9'
+        return true
+    false
+
+fn hex_value(unit: u16) -> Option<u32>
+    if unit >= '0' as u16 and unit <= '9' as u16
+        return Some((unit - 48) as u32)
+    if unit >= 'a' as u16 and unit <= 'f' as u16
+        return Some((unit - 87) as u32)
+    if unit >= 'A' as u16 and unit <= 'F' as u16
+        return Some((unit - 55) as u32)
+    None
+
+# The punctuation a unicode-mode `\` may put in front of as an identity
+# escape (S-TEXT-1's pattern equivalent: every other one is a syntax error).
+const IDENTITY_ESCAPES: [15]u16 = [
+    '^' as u16, '$' as u16, '\\' as u16, '.' as u16, '*' as u16,
+    '+' as u16, '?' as u16, '(' as u16, ')' as u16, '[' as u16,
+    ']' as u16, '{' as u16, '}' as u16, '|' as u16, '/' as u16
+]
+
+fn is_identity_escape(unit: u16) -> bool
+    for allowed in IDENTITY_ESCAPES
+        if unit == allowed
+            return true
+    false
+
+# Whether a pattern name (UTF-16 units, ASCII by construction) is `text`.
+fn units_equal_name(units: [u16], start: i64, len: i64, text: StrView) -> bool
+    if text.len != len
+        return false
+    for i in 0..len
+        if (units[start + i] as u8) != text.get(i)
+            return false
+    true
+
+# The mutable state of one search: capture slots, repeat counters, the
+# explicit backtracking stack, and the budgets spent so far.
+struct Machine
+    caps: Vec<i64>                       # 2 per group, -1 unset
+    reps: Vec<i64>                       # count, iteration start, per repeat
+    stack: Vec<i64>                      # flat frames: pc, pos, caps, reps
+    stack_stride: i64
+    steps: i64
+    look_depth: i64
+    resume_pc: i64
+    resume_pos: i64
+
+fn machine_new(re: @RegExp) -> Machine
+    let slots: i64 = 2 * (re.group_count + 1)
+    var caps: Vec<i64> = vec_zeroed<i64>(slots)
+    for i in 0..slots
+        caps.set(i, -1)
+    let rep_stride: i64 = 2 + slots
+    let rep_slots: i64 = re.repeats.len() * rep_stride
+    let reps: Vec<i64> = vec_zeroed<i64>(rep_slots)
+    Machine {
+        caps: caps,
+        reps: reps,
+        stack: vec_new<i64>(),
+        stack_stride: 2 + slots + rep_slots,
+        steps: 0,
+        look_depth: 0,
+        resume_pc: 0,
+        resume_pos: 0
+    }
+
+# Clear the per-attempt state but keep the step budget, which is shared by
+# every start position of one search.
+fn machine_reset_attempt(m: @&Machine)
+    let slots: i64 = m.caps.len()
+    for i in 0..slots
+        m.caps.set(i, -1)
+    let rep_slots: i64 = m.reps.len()
+    for i in 0..rep_slots
+        m.reps.set(i, 0)
+    m.stack.clear()
+
+fn reps_clear(m: @&Machine)
+    let rep_slots: i64 = m.reps.len()
+    for i in 0..rep_slots
+        m.reps.set(i, 0)
+
+# A repeat's counters and the capture state at the start of its current
+# iteration, which an empty optional iteration must restore.
+fn rep_base(m: @Machine, id: i64) -> i64
+    id * (2 + m.caps.len())
+
+fn repeat_snapshot(m: @&Machine, id: i64)
+    let base: i64 = rep_base(m, id) + 2
+    let slots: i64 = m.caps.len()
+    for i in 0..slots
+        let value: i64 = m.caps.get(i)
+        m.reps.set(base + i, value)
+
+fn repeat_restore(m: @&Machine, id: i64)
+    let base: i64 = rep_base(m, id) + 2
+    let slots: i64 = m.caps.len()
+    for i in 0..slots
+        let value: i64 = m.reps.get(base + i)
+        m.caps.set(i, value)
+
+fn push_frame(m: @&Machine, pc: i64, pos: i64) -> Result<(), RegExpError>
+    let frames: i64 = m.stack.len() / m.stack_stride
+    if frames >= MAX_REGEXP_FRAMES
+        return Err(RegExpError.StackLimit)
+    m.stack.push(pc)
+    m.stack.push(pos)
+    let slots: i64 = m.caps.len()
+    for i in 0..slots
+        let value: i64 = m.caps.get(i)
+        m.stack.push(value)
+    let rep_slots: i64 = m.reps.len()
+    for i in 0..rep_slots
+        let value: i64 = m.reps.get(i)
+        m.stack.push(value)
+    Ok(())
+
+fn backtrack(m: @&Machine) -> bool
+    if m.stack.is_empty()
+        return false
+    let base: i64 = m.stack.len() - m.stack_stride
+    m.resume_pc = m.stack.get(base)
+    m.resume_pos = m.stack.get(base + 1)
+    let slots: i64 = m.caps.len()
+    for i in 0..slots
+        let value: i64 = m.stack.get(base + 2 + i)
+        m.caps.set(i, value)
+    let rep_slots: i64 = m.reps.len()
+    let rep_base: i64 = base + 2 + slots
+    for i in 0..rep_slots
+        let value: i64 = m.stack.get(rep_base + i)
+        m.reps.set(i, value)
+    m.stack.truncate(base)
+    true
+
+fn caps_clone(m: @&Machine) -> Vec<i64>
+    var out: Vec<i64> = vec_new<i64>()
+    let slots: i64 = m.caps.len()
+    for i in 0..slots
+        out.push(m.caps.get(i))
+    out
+
+fn reps_clone(m: @&Machine) -> Vec<i64>
+    var out: Vec<i64> = vec_new<i64>()
+    let rep_slots: i64 = m.reps.len()
+    for i in 0..rep_slots
+        out.push(m.reps.get(i))
+    out
+
+fn caps_restore(m: @&Machine, saved: @Vec<i64>)
+    let slots: i64 = m.caps.len()
+    for i in 0..slots
+        m.caps.set(i, saved.get(i))
+
+fn reps_restore(m: @&Machine, saved: @Vec<i64>)
+    let rep_slots: i64 = m.reps.len()
+    for i in 0..rep_slots
+        m.reps.set(i, saved.get(i))
+
+# Run the program from `start_pc` at `start_pos` until Accept. Returns the
+# end position of the first path that accepts, or None when every path
+# fails. `require_end` is -1, or the position Accept must land on (a
+# lookbehind's left edge). Captures are left as the accepting path set them.
+fn run_program(re: @RegExp, text: [u16], start_pc: i64, start_pos: i64, require_end: i64, m: @&Machine) -> Result<Option<i64>, RegExpError>
+    var pc: i64 = start_pc
+    var pos: i64 = start_pos
+    loop
+        if m.steps >= MAX_REGEXP_STEPS
+            return Err(RegExpError.StepLimit)
+        m.steps += 1
+        let insn: Insn = re.program.get(pc)
+        var ok: bool = true
+        match insn
+            Insn.Char(want) =>
+                if pos >= text.len
+                    ok = false
+                else if units_equal(text[pos], want, re.flags.ignore_case)
+                    pos += 1
+                    pc += 1
+                else
+                    ok = false
+            Insn.Codepoint(want) =>
+                if pos >= text.len
+                    ok = false
+                else
+                    let (got, width) = read_cp(text, pos, true)
+                    if code_points_equal(got, want, re.flags.ignore_case)
+                        pos += width
+                        pc += 1
+                    else
+                        ok = false
+            Insn.Any =>
+                if pos >= text.len
+                    ok = false
+                else
+                    let (got, width) = read_cp(text, pos, re.flags.unicode)
+                    if is_line_terminator(got) and not re.flags.dot_all
+                        ok = false
+                    else
+                        pos += width
+                        pc += 1
+            Insn.Class(start, count, negated) =>
+                if pos >= text.len
+                    ok = false
+                else
+                    let (got, width) = read_cp(text, pos, re.flags.unicode)
+                    if class_matches(re, start, count, got, re.flags.ignore_case) != negated
+                        pos += width
+                        pc += 1
+                    else
+                        ok = false
+            Insn.Split(first, second) =>
+                push_frame(m, second, pos)?
+                pc = first
+            Insn.Jmp(to) =>
+                pc = to
+            Insn.Save(slot) =>
+                m.caps.set(slot, pos)
+                pc += 1
+            Insn.Start =>
+                if pos == 0 or (re.flags.multiline and line_terminator_before(text, pos))
+                    pc += 1
+                else
+                    ok = false
+            Insn.End =>
+                if pos == text.len or (re.flags.multiline and is_line_terminator_unit(text, pos))
+                    pc += 1
+                else
+                    ok = false
+            Insn.WordBoundary(negated) =>
+                let before: bool = pos > 0 and is_word_unit(text[pos - 1])
+                let after: bool = pos < text.len and is_word_unit(text[pos])
+                if (before != after) != negated
+                    pc += 1
+                else
+                    ok = false
+            Insn.BackRef(group) =>
+                let cap_start: i64 = m.caps.get(2 * group)
+                let cap_end: i64 = m.caps.get(2 * group + 1)
+                if cap_start < 0 or cap_end < 0
+                    pc += 1
+                else
+                    let width: i64 = cap_end - cap_start
+                    if pos + width <= text.len and unit_runs_equal(text, cap_start, pos, width, re.flags.ignore_case)
+                        pos += width
+                        pc += 1
+                    else
+                        ok = false
+            Insn.Repeat(id) =>
+                let spec: RepeatSpec = re.repeats.get(id)
+                let count: i64 = m.reps.get(rep_base(m, id))
+                if count < spec.min
+                    pc = spec.body_enter
+                else if spec.max >= 0 and count >= spec.max
+                    pc = spec.after
+                else if spec.greedy
+                    push_frame(m, spec.after, pos)?
+                    pc = spec.body_enter
+                else
+                    push_frame(m, spec.body_enter, pos)?
+                    pc = spec.after
+            Insn.RepeatBody(id, body) =>
+                let spec: RepeatSpec = re.repeats.get(id)
+                let base: i64 = rep_base(m, id)
+                repeat_snapshot(m, id)
+                for slot in spec.clear_lo..spec.clear_hi
+                    m.caps.set(slot, -1)
+                m.reps.set(base + 1, pos)
+                pc = body
+            Insn.RepeatIter(id) =>
+                let spec: RepeatSpec = re.repeats.get(id)
+                let base: i64 = rep_base(m, id)
+                let count: i64 = m.reps.get(base) + 1
+                m.reps.set(base, count)
+                if pos == m.reps.get(base + 1) and count >= spec.min
+                    repeat_restore(m, id)
+                    pc = spec.after
+                else
+                    pc = spec.repeat_pc
+            Insn.LookAhead(sub, negated) =>
+                let saved_caps: Vec<i64> = caps_clone(m)
+                let saved_reps: Vec<i64> = reps_clone(m)
+                reps_clear(m)
+                m.look_depth += 1
+                let attempted: Result<Option<i64>, RegExpError> = run_program(re, text, sub, pos, -1, m)
+                m.look_depth -= 1
+                let sub_end: Option<i64> = attempted?
+                reps_restore(m, @saved_reps)
+                match sub_end
+                    Some(_) =>
+                        if negated
+                            caps_restore(m, @saved_caps)
+                            ok = false
+                        else
+                            pc += 1
+                    None =>
+                        caps_restore(m, @saved_caps)
+                        if negated
+                            pc += 1
+                        else
+                            ok = false
+            Insn.LookBehind(sub, negated) =>
+                let saved_caps: Vec<i64> = caps_clone(m)
+                let saved_reps: Vec<i64> = reps_clone(m)
+                var matched: bool = false
+                var edge: i64 = 0
+                loop
+                    if edge > pos
+                        break
+                    caps_restore(m, @saved_caps)
+                    reps_clear(m)
+                    m.look_depth += 1
+                    let attempted: Result<Option<i64>, RegExpError> = run_program(re, text, sub, edge, pos, m)
+                    m.look_depth -= 1
+                    match attempted?
+                        Some(_) =>
+                            matched = true
+                            break
+                        None =>
+                            edge += 1
+                reps_restore(m, @saved_reps)
+                if matched
+                    if negated
+                        caps_restore(m, @saved_caps)
+                        ok = false
+                    else
+                        pc += 1
+                else
+                    caps_restore(m, @saved_caps)
+                    if negated
+                        pc += 1
+                    else
+                        ok = false
+            Insn.Accept =>
+                if require_end < 0 or pos == require_end
+                    return Ok(Some(pos))
+                ok = false
+            Insn.Fail =>
+                ok = false
+            Insn.Nop =>
+                pc += 1
+        if not ok
+            if not backtrack(m)
+                return Ok(None)
+            pc = m.resume_pc
+            pos = m.resume_pos
+
+fn build_match(re: @RegExp, m: @&Machine, end: i64) -> RegExpMatch
+    let groups: i64 = re.group_count + 1
+    var captures: Vec<Option<RegExpCapture>> = vec_new<Option<RegExpCapture>>()
+    for g in 0..groups
+        let cap_start: i64 = m.caps.get(2 * g)
+        let cap_end: i64 = m.caps.get(2 * g + 1)
+        if cap_start >= 0 and cap_end >= 0
+            captures.push(Some(RegExpCapture { start: cap_start, end: cap_end }))
+        else
+            captures.push(None)
+    let whole_start: i64 = m.caps.get(0)
+    let origin: i64 = if whole_start >= 0 then whole_start else 0
+    RegExpMatch { index: origin, end: end, captures: captures }
+
+fn class_matches(re: @RegExp, start: i64, count: i64, cp: u32, ignore_case: bool) -> bool
+    for i in 0..count
+        if class_item_matches(re.class_items.get(start + i), cp, ignore_case)
+            return true
+    false
+
+fn class_item_matches(item: ClassItem, cp: u32, ignore_case: bool) -> bool
+    match item
+        ClassItem.Range(lo, hi) =>
+            if cp >= lo and cp <= hi
+                return true
+            if ignore_case
+                let lowered: u32 = ascii_lower(cp)
+                let raised: u32 = ascii_upper(cp)
+                if (lowered >= lo and lowered <= hi) or (raised >= lo and raised <= hi)
+                    return true
+            return false
+        ClassItem.Digit(negated) =>
+            let is_digit: bool = cp >= 0x30 and cp <= 0x39
+            return if negated then not is_digit else is_digit
+        ClassItem.Word(negated) =>
+            let is_word: bool = is_word_cp(cp)
+            return if negated then not is_word else is_word
+        ClassItem.Space(negated) =>
+            let is_space: bool = is_space_cp(cp)
+            return if negated then not is_space else is_space
+
+fn units_equal(a: u16, b: u16, ignore_case: bool) -> bool
+    if a == b
+        return true
+    if ignore_case
+        return ascii_lower(a as u32) == ascii_lower(b as u32)
+    false
+
+fn code_points_equal(a: u32, b: u32, ignore_case: bool) -> bool
+    if a == b
+        return true
+    if ignore_case
+        return ascii_lower(a) == ascii_lower(b)
+    false
+
+fn unit_runs_equal(text: [u16], base: i64, at: i64, width: i64, ignore_case: bool) -> bool
+    for i in 0..width
+        if not units_equal(text[base + i], text[at + i], ignore_case)
+            return false
+    true
+
+fn ascii_lower(cp: u32) -> u32
+    if cp >= 65 and cp <= 90
+        return cp + 32
+    cp
+
+fn ascii_upper(cp: u32) -> u32
+    if cp >= 97 and cp <= 122
+        return cp - 32
+    cp
+
+fn is_word_cp(cp: u32) -> bool
+    (cp >= 0x30 and cp <= 0x39) or (cp >= 0x41 and cp <= 0x5A) or
+        (cp >= 0x61 and cp <= 0x7A) or cp == 0x5F
+
+fn is_word_unit(unit: u16) -> bool
+    is_word_cp(unit as u32)
+
+fn is_space_cp(cp: u32) -> bool
+    cp == 0x09 or cp == 0x0A or cp == 0x0B or cp == 0x0C or cp == 0x0D or
+        cp == 0x20 or cp == 0xA0 or cp == 0x1680 or
+        (cp >= 0x2000 and cp <= 0x200A) or
+        cp == 0x2028 or cp == 0x2029 or cp == 0x202F or cp == 0x205F or
+        cp == 0x3000 or cp == 0xFEFF
+
+fn is_line_terminator(cp: u32) -> bool
+    cp == 0x0A or cp == 0x0D or cp == 0x2028 or cp == 0x2029
+
+fn is_line_terminator_unit(text: [u16], at: i64) -> bool
+    if at < 0 or at >= text.len
+        return false
+    is_line_terminator(text[at] as u32)
+
+fn line_terminator_before(text: [u16], at: i64) -> bool
+    if at <= 0
+        return false
+    is_line_terminator_unit(text, at - 1)
