@@ -501,7 +501,33 @@ unicode-regen-check:
 	  fi ; \
 	  rm -f $$TMP $$TMP.build.log
 
-regen-check: ritzgen unicode-regen-check
+# ritzlib's CRC slice-by-8 tables are generated from the two reflected
+# polynomials by the Ritz tool in tools/crc32-gen. Same drift check.
+.PHONY: crc32-regen-check
+crc32-regen-check:
+	@TMP=$$(mktemp) ; \
+	  if ! RITZ_PATH=$$PWD $(PYTHON) build.py build tools/crc32-gen >$$TMP.build.log 2>&1 ; then \
+	    echo "❌ crc32-regen-check FAILED — the generator did not build:" ; \
+	    tail -10 $$TMP.build.log ; \
+	    rm -f $$TMP $$TMP.build.log ; \
+	    exit 1 ; \
+	  fi ; \
+	  if ! tools/crc32-gen/build/debug/crc32-gen $$TMP ; then \
+	    echo "❌ crc32-regen-check FAILED — the generator failed" ; \
+	    rm -f $$TMP $$TMP.build.log ; \
+	    exit 1 ; \
+	  fi ; \
+	  if ! diff -q $$TMP ritzlib/crc32_tables.ritz >/dev/null 2>&1 ; then \
+	    echo "❌ crc32-regen-check FAILED — ritzlib/crc32_tables.ritz has drifted from tools/crc32-gen." ; \
+	    echo "   Regenerate with:" ; \
+	    echo "     ./rz run projects/ritz/tools/crc32-gen -- projects/ritz/ritzlib/crc32_tables.ritz" ; \
+	    diff $$TMP ritzlib/crc32_tables.ritz | head -10 ; \
+	    rm -f $$TMP $$TMP.build.log ; \
+	    exit 1 ; \
+	  fi ; \
+	  rm -f $$TMP $$TMP.build.log
+
+regen-check: ritzgen unicode-regen-check crc32-regen-check
 	@TMPDIR=$$(mktemp -d) ; \
 	  if ! $(RITZGEN) grammars/ritz1.grammar \
 	    --output-dir $$TMPDIR >$$TMPDIR/.gen.log 2>&1; then \
