@@ -1,0 +1,109 @@
+# Harland ring-3 TCP stream API (docs/TCP.md "libnet API")
+#
+# TcpStream and TcpListener, the typed face of libnet.client's
+# APP_CONNECT / APP_WRITE / APP_LISTEN / APP_ACCEPT / APP_SHUTDOWN engine.
+# Every call is non-blocking like the datagram calls: Ok(None) means the
+# service has not answered yet, so the caller waits for DATA and calls
+# again; a failure is a NetError, never an errno number.
+#
+# A stream keeps a pointer to the exchange it was opened on, so that
+# exchange (the app's mapped region, alive for the process) must outlive
+# every stream and listener.
+
+import net_abi.app { APP_SLOT }
+import libnet.addr { SocketAddr }
+import libnet.client { NetExchange, TcpConnectOutcome, TcpListenOutcome, TcpAcceptOutcome, TcpReadOutcome, TcpWriteOutcome, TcpShutdownOutcome }
+import libnet.error { NetError }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+# A connected TCP stream. The engine's state lives in the exchange's handle
+# table; this carries the handle, the peer and the exchange it belongs to.
+pub struct TcpStream
+    ex: *NetExchange                 # the app's exchange; it outlives every stream on it
+    handle: u32
+    peer: SocketAddr
+
+impl TcpStream
+    # A stream to `addr` once the handshake completes. Ok(None) while it is
+    # still connecting; the caller waits for DATA and calls again.
+    pub fn connect(ex: @&NetExchange, addr: SocketAddr) -> Result<Option<TcpStream>, NetError>
+        match ex.tcp_connect(addr.addr, addr.port)
+            TcpConnectOutcome.Connected(h) =>
+                Ok(Some(TcpStream { ex: ex as *NetExchange, handle: h, peer: addr }))
+            TcpConnectOutcome.Pending => Ok(None)
+            TcpConnectOutcome.Failed(e) => Err(e)
+
+    # The next in-order bytes, at most buf.len. Ok(Some(0)) is EOF,
+    # Ok(Some(n)) is n bytes, Ok(None) is nothing available yet.
+    pub fn read(self: @TcpStream, buf: [u8]) -> Result<Option<i64>, NetError>
+        match self.ex.tcp_read(self.handle, buf)
+            TcpReadOutcome.Data(n) => Ok(Some(n))
+            TcpReadOutcome.Eof => Ok(Some(0))
+            TcpReadOutcome.Empty => Ok(None)
+            TcpReadOutcome.Failed(e) => Err(e)
+
+    # Queue at most one arena slot (APP_SLOT bytes) of `bytes`; Ok(n) is the
+    # bytes the service took, less than asked for backpressure, 0 while the
+    # request ring is full. The caller waits for EV_WRITABLE and retries.
+    pub fn write(self: @TcpStream, bytes: [u8]) -> Result<i64, NetError>
+        let n: i64 = if bytes.len < APP_SLOT as i64 then bytes.len else APP_SLOT as i64
+        match self.ex.tcp_write(self.handle, bytes[0..n])
+            TcpWriteOutcome.Written(sent) => Ok(sent)
+            TcpWriteOutcome.Failed(e) => Err(e)
+
+    # Queue all of `bytes`, across as many arena slots as the request ring
+    # takes; Ok(n) is the bytes accepted, less than asked for backpressure.
+    pub fn write_all(self: @TcpStream, bytes: [u8]) -> Result<i64, NetError>
+        match self.ex.tcp_write(self.handle, bytes)
+            TcpWriteOutcome.Written(sent) => Ok(sent)
+            TcpWriteOutcome.Failed(e) => Err(e)
+
+    # Half-close: no more writes, reads drain what the peer already sent.
+    # Ok(None) while the request ring is full; call again.
+    pub fn shutdown(self: @TcpStream) -> Result<Option<()>, NetError>
+        match self.ex.tcp_shutdown(self.handle)
+            TcpShutdownOutcome.Sent => Ok(Some(()))
+            TcpShutdownOutcome.Pending => Ok(None)
+            TcpShutdownOutcome.Failed(e) => Err(e)
+
+    # The remote end of this stream.
+    pub fn peer(self: @TcpStream) -> SocketAddr
+        self.peer
+
+impl Drop for TcpStream
+    # Close the handle when the stream leaves scope. The APP_CLOSE is best
+    # effort: Drop cannot wait on a full ring, and the service reaps every
+    # handle when the attachment detaches.
+    fn drop(self: @&TcpStream)
+        self.ex.tcp_release(self.handle)
+
+# A listening socket on one exchange.
+pub struct TcpListener
+    ex: *NetExchange                 # the app's exchange; it outlives every listener on it
+    handle: u32
+    addr: SocketAddr
+
+impl TcpListener
+    # Bind and listen on `addr`. Ok(None) while EV_BOUND is still due; the
+    # caller waits for DATA and calls again.
+    pub fn bind(ex: @&NetExchange, addr: SocketAddr) -> Result<Option<TcpListener>, NetError>
+        match ex.tcp_listen(addr.addr, addr.port)
+            TcpListenOutcome.Bound(h) =>
+                Ok(Some(TcpListener { ex: ex as *NetExchange, handle: h, addr: addr }))
+            TcpListenOutcome.Pending => Ok(None)
+            TcpListenOutcome.Failed(e) => Err(e)
+
+    # The next completed connection. Ok(None) while none has arrived; wait
+    # for DATA and call again.
+    pub fn accept(self: @TcpListener) -> Result<Option<TcpStream>, NetError>
+        match self.ex.tcp_accept(self.handle)
+            TcpAcceptOutcome.Accepted(h, peer) =>
+                let at = SocketAddr { addr: peer.addr, port: peer.port }
+                Ok(Some(TcpStream { ex: self.ex, handle: h, peer: at }))
+            TcpAcceptOutcome.Pending => Ok(None)
+            TcpAcceptOutcome.Failed(e) => Err(e)
+
+impl Drop for TcpListener
+    fn drop(self: @&TcpListener)
+        self.ex.tcp_release(self.handle)

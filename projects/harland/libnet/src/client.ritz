@@ -2,7 +2,11 @@
 # exchange" and "Userspace interface")
 #
 # net_bind, net_send_to, net_recv_from, net_ping and net_close, the five
-# calls the first cutover's ring-3 tools use. Each call is non-blocking:
+# datagram calls the first cutover's ring-3 tools use, plus the TCP stream
+# calls (tcp_connect, tcp_listen, tcp_accept, tcp_read, tcp_write,
+# tcp_shutdown, tcp_release) of docs/TCP.md "App ABI". Both use the same
+# exchange, pump and one-outstanding-reply rule; libnet.tcp is the typed
+# face of the stream calls. Each call is non-blocking:
 # a reply-producing call (net_bind, net_ping, net_close) returns Pending
 # until the matching event has arrived, and the caller is the one who
 # waits (ShmWait, 229) and calls again. NetAttach, ShmMap and the
@@ -26,8 +30,10 @@
 # that is a ritz0/clang limit, not a language rule, so the payload bytes
 # are kept out of any struct that lives in a dynamically indexed array.
 
-import net_abi.app { AppDesc, APP_DEPTH, APP_DEPTH_MASK, APP_SLOT, APP_BIND, APP_SEND_TO, APP_PING, APP_CLOSE, EV_DATAGRAM, EV_PING_REPLY, EV_BOUND, EV_CLOSED, EV_ERROR, MAX_ENDPOINTS, PING_DEADLINE_MS }
+import net_abi.app { AppDesc, APP_DEPTH, APP_DEPTH_MASK, APP_SLOT, APP_BIND, APP_SEND_TO, APP_PING, APP_CLOSE, APP_CONNECT, APP_WRITE, APP_LISTEN, APP_ACCEPT, APP_SHUTDOWN, EV_DATAGRAM, EV_PING_REPLY, EV_BOUND, EV_CLOSED, EV_ERROR, EV_STREAM, EV_CONNECTED, EV_ACCEPTED, EV_WRITABLE, EV_EOF, MAX_ENDPOINTS, PING_DEADLINE_MS }
 import libnet.ring { AppRing, AppProducer, AppConsumer, AppPublish, AppPoll, AppTake, AppBytes }
+import libnet.error { NetError, net_error }
+import libnet.addr { SocketAddr }
 import ritzlib.option
 
 pub const ERRNO_IO: i32 = -5
@@ -37,6 +43,13 @@ pub const ERRNO_NODEV: i32 = -19
 pub const ERRNO_INVAL: i32 = -22
 pub const ERRNO_NFILE: i32 = -23
 pub const ERRNO_NOSYS: i32 = -38
+
+# What a live handle slot is. EP_FREE also reads as "handle 0", so a
+# free-slot scan and a by-handle lookup stay the one find_handle call.
+const EP_FREE: u8 = 0
+const EP_UDP: u8 = 1
+const EP_STREAM: u8 = 2
+const EP_LISTENER: u8 = 3
 
 # MAX_ENDPOINTS (16) * APP_DEPTH (32) rows of queue metadata, one per
 # (handle slot, queue slot) pair. A named const, not MAX_ENDPOINTS *
@@ -72,10 +85,18 @@ pub struct Datagram
 # `handle_slot * APP_DEPTH .. + APP_DEPTH`.
 struct HandleQueue
     handle: u32
-    head: u32                        # next queue slot net_recv_from takes
+    head: u32                        # next queue slot a read takes
     count: u32                       # live entries, 0..=APP_DEPTH
-    drops: u64                       # datagrams dropped for a full queue
+    drops: u64                       # chunks dropped for a full queue
+    read_off: u32                    # stream: bytes of the head chunk already returned
+    kind: u8                         # EP_*; EP_FREE whenever handle is 0
+    eof: bool                        # stream: the peer's FIN arrived
+    reset: bool                      # stream: a valid RST dropped it
+    writable: bool                   # stream: EV_WRITABLE seen, the window reopened
+    half_closed: bool                # stream: APP_SHUTDOWN was published
     closing: bool                    # net_close is waiting on this handle
+    peer: [4]u8                      # stream: the remote address; listener: the bound one
+    peer_port: u16                   # stream: the remote port; listener: the bound port
 
 # A decoded reply-producing event (EV_BOUND, EV_PING_REPLY, EV_CLOSED or
 # EV_ERROR), copied out of the event ring once drain() matches it to the
@@ -118,6 +139,40 @@ pub enum CloseResult
     Pending
     BadF
 
+# What the stream calls found. Pending (or Empty) means the exchange has no
+# answer yet: the caller waits for DATA and calls again, as with the
+# datagram calls. Failed carries the typed reason; the status numbers never
+# leave this module (libnet.tcp maps them to NetError).
+pub enum TcpConnectOutcome
+    Connected(u32)
+    Pending
+    Failed(NetError)
+
+pub enum TcpListenOutcome
+    Bound(u32)
+    Pending
+    Failed(NetError)
+
+pub enum TcpAcceptOutcome
+    Accepted(u32, SocketAddr)
+    Pending
+    Failed(NetError)
+
+pub enum TcpReadOutcome
+    Data(i64)                        # bytes copied into the caller's buffer
+    Eof                              # every byte delivered
+    Empty                            # nothing has arrived yet
+    Failed(NetError)
+
+pub enum TcpWriteOutcome
+    Written(i64)                     # bytes published; less than asked is backpressure
+    Failed(NetError)
+
+pub enum TcpShutdownOutcome
+    Sent
+    Pending                          # the request ring is full; retry
+    Failed(NetError)
+
 # One app's attachment: the two rings plus every bit of state the five
 # calls share. One outstanding reply-producing call at a time (net_abi:
 # "One attachment has one outstanding reply"); `outstanding_id` is 0 when
@@ -159,11 +214,7 @@ impl NetExchange
         self.published = 0
         self.pending_reply = None
         for i in 0..MAX_ENDPOINTS as u64
-            self.handles[i].handle = 0
-            self.handles[i].head = 0
-            self.handles[i].count = 0
-            self.handles[i].drops = 0
-            self.handles[i].closing = false
+            self.free_slot(i)
 
     # The slot holding `handle`, or (passing 0) the first free slot: 0 is
     # never a live handle, so both lookups are this one scan.
@@ -172,6 +223,36 @@ impl NetExchange
             if self.handles[i].handle == handle
                 return Some(i as u32)
         None
+
+    # Clear handle slot `idx` back to free. Its queued bytes are never read
+    # again while `count` is 0, so only the scalars are reset (init's note).
+    fn free_slot(self: @&NetExchange, idx: u64)
+        self.handles[idx].handle = 0
+        self.handles[idx].head = 0
+        self.handles[idx].count = 0
+        self.handles[idx].drops = 0
+        self.handles[idx].read_off = 0
+        self.handles[idx].kind = EP_FREE
+        self.handles[idx].eof = false
+        self.handles[idx].reset = false
+        self.handles[idx].writable = false
+        self.handles[idx].half_closed = false
+        self.handles[idx].closing = false
+        self.handles[idx].peer_port = 0
+
+    # Take a free slot for `handle` as an endpoint of `kind`, recording the
+    # peer (or bound address) it came with. None when all MAX_ENDPOINTS
+    # slots are live.
+    fn claim_slot(self: @&NetExchange, handle: u32, kind: u8, peer: [4]u8, peer_port: u16) -> Option<u32>
+        match self.find_handle(0)
+            None => None
+            Some(idx) =>
+                self.free_slot(idx as u64)
+                self.handles[idx as u64].handle = handle
+                self.handles[idx as u64].kind = kind
+                self.handles[idx as u64].peer = peer
+                self.handles[idx as u64].peer_port = peer_port
+                Some(idx)
 
     # The number of drops recorded for `handle`'s datagram queue, or 0
     # for a handle this attachment does not hold. Exposed for tests and
@@ -205,25 +286,79 @@ impl NetExchange
     # (a stale datagram for a handle this attachment has since closed or
     # never held). `len` is the validated payload length already copied
     # into `bytes`.
+    # Append one validated chunk to handle slot `hidx`'s queue, counting a
+    # drop when the queue is full. `len` bytes are already in `bytes`.
+    fn queue_chunk(self: @&NetExchange, hidx: u64, addr: [4]u8, port: u16, bytes: @AppBytes, len: u32)
+        if self.handles[hidx].count == APP_DEPTH as u32
+            self.handles[hidx].drops += 1
+            return
+        let slot = ((self.handles[hidx].head + self.handles[hidx].count) as u64) & APP_DEPTH_MASK
+        let row = hidx * APP_DEPTH + slot
+        self.meta[row].addr = addr
+        self.meta[row].port = port
+        self.meta[row].length = len
+        let base = row * APP_SLOT
+        for i in 0..len as u64
+            self.arena[base + i] = bytes[i]
+        self.handles[hidx].count += 1
+
+    # Route one decoded EV_DATAGRAM to its UDP handle's queue, dropping and
+    # counting it when that queue is full or the handle does not exist (a
+    # stale datagram for a handle this attachment has since closed or never
+    # held). `len` is the validated payload length already copied into
+    # `bytes`.
     fn route_datagram(self: @&NetExchange, d: AppDesc, bytes: @AppBytes, len: u32)
         match self.find_handle(d.handle)
             None => pass
             Some(idx) =>
                 let hidx = idx as u64
-                if self.handles[hidx].closing
+                if self.handles[hidx].kind != EP_UDP
+                    pass          # a stream or listener handle carries no datagrams
+                else if self.handles[hidx].closing
                     pass          # net_abi: discarded while net_close waits, not queued
-                else if self.handles[hidx].count == APP_DEPTH as u32
-                    self.handles[hidx].drops += 1
                 else
-                    let slot = ((self.handles[hidx].head + self.handles[hidx].count) as u64) & APP_DEPTH_MASK
-                    let row = hidx * APP_DEPTH + slot
-                    self.meta[row].addr = d.addr
-                    self.meta[row].port = d.port
-                    self.meta[row].length = len
-                    let base = row * APP_SLOT
-                    for i in 0..len as u64
-                        self.arena[base + i] = bytes[i]
-                    self.handles[hidx].count += 1
+                    self.queue_chunk(hidx, d.addr, d.port, bytes, len)
+
+    # Route one decoded EV_STREAM to its stream handle's byte queue. An
+    # empty slot carries no bytes and is skipped, so a read never mistakes
+    # it for EOF. The receive window should keep the queue from filling; a
+    # chunk that still does not fit is dropped and counted.
+    fn route_stream(self: @&NetExchange, d: AppDesc, bytes: @AppBytes, len: u32)
+        if len == 0
+            return
+        match self.find_handle(d.handle)
+            None => pass
+            Some(idx) =>
+                let hidx = idx as u64
+                if self.handles[hidx].kind != EP_STREAM or self.handles[hidx].closing
+                    pass
+                else
+                    self.queue_chunk(hidx, d.addr, d.port, bytes, len)
+
+    # A stream's peer FIN: every earlier byte is queued, so reads drain the
+    # queue and then report EOF.
+    fn mark_eof(self: @&NetExchange, handle: u32)
+        match self.find_handle(handle)
+            None => pass
+            Some(idx) =>
+                if self.handles[idx as u64].kind == EP_STREAM
+                    self.handles[idx as u64].eof = true
+
+    # A stream's valid RST: queued bytes are abandoned, every call fails.
+    fn mark_reset(self: @&NetExchange, handle: u32)
+        match self.find_handle(handle)
+            None => pass
+            Some(idx) =>
+                if self.handles[idx as u64].kind == EP_STREAM
+                    self.handles[idx as u64].reset = true
+
+    # The peer's window reopened; a caller that saw a short write may retry.
+    fn mark_writable(self: @&NetExchange, handle: u32)
+        match self.find_handle(handle)
+            None => pass
+            Some(idx) =>
+                if self.handles[idx as u64].kind == EP_STREAM
+                    self.handles[idx as u64].writable = true
 
     # Copy every event off the ring that is available right now. A
     # datagram is routed to its handle's queue; a reply-producing event
@@ -233,30 +368,55 @@ impl NetExchange
     # `pending_reply` holds the awaited reply, whether this call found it
     # or an earlier one did.
     fn drain(self: @&NetExchange) -> bool
-        if self.pending_reply.is_some()
-            return true
         var dst: AppBytes = [0; 2048]       # APP_SLOT written out; see init()'s note
         loop
             match self.ev.poll()
-                AppPoll.Empty => return false
+                AppPoll.Empty => break
                 AppPoll.Close(_) =>
                     self.peer_closed = true
-                    return false
+                    break
                 AppPoll.Ready(desc) =>
-                    match self.ev.take(desc, @&dst)
-                        AppTake.Rejected(_) => continue
-                        AppTake.Close(_) =>
-                            self.peer_closed = true
-                            return false
-                        AppTake.Desc(d, len) =>
-                            if d.kind == EV_DATAGRAM
-                                self.route_datagram(d, @dst, len)
-                            else if self.outstanding_id != 0 and d.id == self.outstanding_id
-                                self.pending_reply = Some(ReplyEvent {
-                                    kind: d.kind, handle: d.handle, status: d.status,
-                                    addr: d.addr, port: d.port, length: len, bytes: dst
-                                })
-                                return true
+                    if not self.take_event(desc, @&dst)
+                        break
+        self.pending_reply.is_some()
+
+    # Take the polled descriptor into `dst` and route it. False when the
+    # peer closed while taking, which ends the drain.
+    fn take_event(self: @&NetExchange, desc: AppDesc, dst: @&AppBytes) -> bool
+        match self.ev.take(desc, dst)
+            AppTake.Rejected(_) => true
+            AppTake.Close(_) =>
+                self.peer_closed = true
+                false
+            AppTake.Desc(d, len) =>
+                self.route_event(d, dst, len)
+                true
+
+    # One validated event: queue its payload or record its stream signal,
+    # and cache it when it is the reply the one outstanding call waits for.
+    fn route_event(self: @&NetExchange, d: AppDesc, bytes: @AppBytes, len: u32)
+        if d.kind == EV_DATAGRAM
+            self.route_datagram(d, bytes, len)
+            return
+        if self.outstanding_id != 0 and d.id == self.outstanding_id
+            match self.pending_reply
+                None =>
+                    self.pending_reply = Some(ReplyEvent {
+                        kind: d.kind, handle: d.handle, status: d.status,
+                        addr: d.addr, port: d.port, length: len, bytes: *bytes
+                    })
+                Some(_) => pass
+            return
+        if d.kind == EV_STREAM
+            self.route_stream(d, bytes, len)
+        else if d.kind == EV_EOF
+            self.mark_eof(d.handle)
+        else if d.kind == EV_WRITABLE
+            self.mark_writable(d.handle)
+        else if d.kind == EV_CLOSED
+            self.mark_eof(d.handle)
+        else if d.kind == EV_ERROR
+            self.mark_reset(d.handle)
 
     # `net_bind(port)`: publish APP_BIND once, then drain until EV_BOUND
     # or EV_ERROR for it arrives. Port 0 asks the service to assign one;
@@ -287,15 +447,9 @@ impl NetExchange
         self.pending_reply = None
         self.outstanding_id = 0
         if ev.kind == EV_BOUND
-            match self.find_handle(0)
+            match self.claim_slot(ev.handle, EP_UDP, ev.addr, ev.port)
                 None => BindResult.Err(ERRNO_NFILE)
-                Some(idx) =>
-                    self.handles[idx as u64].handle = ev.handle
-                    self.handles[idx as u64].head = 0
-                    self.handles[idx as u64].count = 0
-                    self.handles[idx as u64].drops = 0
-                    self.handles[idx as u64].closing = false
-                    BindResult.Bound(ev.handle)
+                Some(_) => BindResult.Bound(ev.handle)
         else if ev.kind == EV_ERROR
             BindResult.Err(ev.status as i32)
         else
@@ -310,7 +464,9 @@ impl NetExchange
             return SendResult.Err(ERRNO_IO)
         match self.find_handle(handle)
             None => return SendResult.BadF
-            Some(_) => pass
+            Some(idx) =>
+                if self.handles[idx as u64].kind != EP_UDP
+                    return SendResult.BadF
         let mtu = match link_mtu
             None => return SendResult.Err(ERRNO_NODEV)
             Some(m) => m
@@ -337,6 +493,8 @@ impl NetExchange
         let idx = match self.find_handle(handle)
             None => return RecvResult.BadF
             Some(i) => i
+        if self.handles[idx as u64].kind != EP_UDP
+            return RecvResult.BadF
         self.drain()
         if self.peer_closed
             return RecvResult.Err(ERRNO_IO)
@@ -425,14 +583,242 @@ impl NetExchange
         self.pending_reply = None
         self.outstanding_id = 0
         if ev.kind == EV_CLOSED
-            self.handles[hidx].handle = 0
-            self.handles[hidx].head = 0
-            self.handles[hidx].count = 0
-            self.handles[hidx].drops = 0
-            self.handles[hidx].closing = false
+            self.free_slot(hidx)
             CloseResult.Closed
         else if ev.kind == EV_ERROR
             self.handles[hidx].closing = false
             CloseResult.Err(ev.status as i32)
         else
             CloseResult.Err(ERRNO_IO)
+
+    # ---- TCP streams (docs/TCP.md "App ABI") ----------------------------
+    #
+    # The same pump as the datagram calls: publish one reply-producing
+    # request, drain until its event arrives, return Pending while it has
+    # not. A stream and a listener are handles in the same table as a UDP
+    # endpoint; a caller waits for DATA and calls again.
+
+    # `APP_CONNECT` to `addr:port`. Connected(handle) once the handshake
+    # finished; the stream's peer is the address asked for.
+    pub fn tcp_connect(self: @&NetExchange, addr: [4]u8, port: u16) -> TcpConnectOutcome
+        if self.peer_closed
+            return TcpConnectOutcome.Failed(NetError.Io)
+        if self.outstanding_id == 0
+            let id = self.alloc_id()
+            let empty: [0]u8 = []
+            match self.req.publish(APP_CONNECT, id, 0, port, 0, addr, @empty)
+                AppPublish.Done =>
+                    self.published += 1
+                AppPublish.Full => return TcpConnectOutcome.Pending
+                AppPublish.BadLength => return TcpConnectOutcome.Failed(NetError.Io)
+                AppPublish.Close(_) =>
+                    self.peer_closed = true
+                    return TcpConnectOutcome.Failed(NetError.Io)
+            self.outstanding_id = id
+        if not self.drain()
+            return TcpConnectOutcome.Pending
+        let ev = match self.pending_reply
+            Some(e) => e
+            None => return TcpConnectOutcome.Pending
+        self.pending_reply = None
+        self.outstanding_id = 0
+        if ev.kind == EV_CONNECTED
+            match self.claim_slot(ev.handle, EP_STREAM, addr, port)
+                None => return TcpConnectOutcome.Failed(NetError.Io)
+                Some(_) => return TcpConnectOutcome.Connected(ev.handle)
+        if ev.kind == EV_ERROR
+            return TcpConnectOutcome.Failed(net_error(ev.status as i32))
+        TcpConnectOutcome.Failed(NetError.Io)
+
+    # `APP_LISTEN` on `addr:port` (port 0 asks the service to assign one).
+    # Bound(handle) once EV_BOUND arrives; the handle is the listener.
+    pub fn tcp_listen(self: @&NetExchange, addr: [4]u8, port: u16) -> TcpListenOutcome
+        if self.peer_closed
+            return TcpListenOutcome.Failed(NetError.Io)
+        if self.outstanding_id == 0
+            let id = self.alloc_id()
+            let empty: [0]u8 = []
+            match self.req.publish(APP_LISTEN, id, 0, port, 0, addr, @empty)
+                AppPublish.Done =>
+                    self.published += 1
+                AppPublish.Full => return TcpListenOutcome.Pending
+                AppPublish.BadLength => return TcpListenOutcome.Failed(NetError.Io)
+                AppPublish.Close(_) =>
+                    self.peer_closed = true
+                    return TcpListenOutcome.Failed(NetError.Io)
+            self.outstanding_id = id
+        if not self.drain()
+            return TcpListenOutcome.Pending
+        let ev = match self.pending_reply
+            Some(e) => e
+            None => return TcpListenOutcome.Pending
+        self.pending_reply = None
+        self.outstanding_id = 0
+        if ev.kind == EV_BOUND
+            match self.claim_slot(ev.handle, EP_LISTENER, addr, ev.port)
+                None => return TcpListenOutcome.Failed(NetError.Io)
+                Some(_) => return TcpListenOutcome.Bound(ev.handle)
+        if ev.kind == EV_ERROR
+            return TcpListenOutcome.Failed(net_error(ev.status as i32))
+        TcpListenOutcome.Failed(NetError.Io)
+
+    # `APP_ACCEPT` on a listener. Accepted(handle, peer) once a connection
+    # completed; the new stream's peer is the event's address and port.
+    pub fn tcp_accept(self: @&NetExchange, listener: u32) -> TcpAcceptOutcome
+        match self.find_handle(listener)
+            None => return TcpAcceptOutcome.Failed(NetError.Io)
+            Some(idx) =>
+                if self.handles[idx as u64].kind != EP_LISTENER
+                    return TcpAcceptOutcome.Failed(NetError.Io)
+        if self.peer_closed
+            return TcpAcceptOutcome.Failed(NetError.Io)
+        if self.outstanding_id == 0
+            let id = self.alloc_id()
+            let empty: [0]u8 = []
+            let none: [4]u8 = [0, 0, 0, 0]
+            match self.req.publish(APP_ACCEPT, id, listener, 0, 0, none, @empty)
+                AppPublish.Done =>
+                    self.published += 1
+                AppPublish.Full => return TcpAcceptOutcome.Pending
+                AppPublish.BadLength => return TcpAcceptOutcome.Failed(NetError.Io)
+                AppPublish.Close(_) =>
+                    self.peer_closed = true
+                    return TcpAcceptOutcome.Failed(NetError.Io)
+            self.outstanding_id = id
+        if not self.drain()
+            return TcpAcceptOutcome.Pending
+        let ev = match self.pending_reply
+            Some(e) => e
+            None => return TcpAcceptOutcome.Pending
+        self.pending_reply = None
+        self.outstanding_id = 0
+        if ev.kind == EV_ACCEPTED
+            match self.claim_slot(ev.handle, EP_STREAM, ev.addr, ev.port)
+                None => return TcpAcceptOutcome.Failed(NetError.Io)
+                Some(_) =>
+                    let peer = SocketAddr { addr: ev.addr, port: ev.port }
+                    return TcpAcceptOutcome.Accepted(ev.handle, peer)
+        if ev.kind == EV_ERROR
+            return TcpAcceptOutcome.Failed(net_error(ev.status as i32))
+        TcpAcceptOutcome.Failed(NetError.Io)
+
+    # The next in-order bytes for a stream, at most buf.len. Data(n) is n
+    # bytes, Eof once the queue is drained after the peer's FIN, Empty when
+    # nothing has arrived. A reset abandons the queue and fails the read.
+    pub fn tcp_read(self: @&NetExchange, handle: u32, buf: [u8]) -> TcpReadOutcome
+        let idx = match self.find_handle(handle)
+            None => return TcpReadOutcome.Failed(NetError.Io)
+            Some(i) => i
+        let hidx = idx as u64
+        if self.handles[hidx].kind != EP_STREAM
+            return TcpReadOutcome.Failed(NetError.Io)
+        self.drain()
+        if self.handles[hidx].reset
+            return TcpReadOutcome.Failed(NetError.Reset)
+        if self.handles[hidx].count > 0 and buf.len > 0
+            let slot = self.handles[hidx].head as u64
+            let row = hidx * APP_DEPTH + slot
+            let remaining = self.meta[row].length - self.handles[hidx].read_off
+            let room = buf.len as u64
+            let n: u64 = if room < remaining as u64 then room else remaining as u64
+            let base = row * APP_SLOT + self.handles[hidx].read_off as u64
+            for i in 0..n
+                buf[i] = self.arena[base + i]
+            self.handles[hidx].read_off += n as u32
+            if self.handles[hidx].read_off == self.meta[row].length
+                self.handles[hidx].head = (self.handles[hidx].head + 1) & (APP_DEPTH_MASK as u32)
+                self.handles[hidx].read_off = 0
+                self.handles[hidx].count -= 1
+            return TcpReadOutcome.Data(n as i64)
+        if self.handles[hidx].eof
+            return TcpReadOutcome.Eof
+        TcpReadOutcome.Empty
+
+    # Queue `bytes` as APP_WRITE, one arena slot per request, until the
+    # bytes are on the ring or the request ring is full. Written(n) is the
+    # bytes published; n < bytes.len is backpressure, retried after
+    # EV_WRITABLE.
+    pub fn tcp_write(self: @&NetExchange, handle: u32, bytes: [u8]) -> TcpWriteOutcome
+        let idx = match self.find_handle(handle)
+            None => return TcpWriteOutcome.Failed(NetError.Io)
+            Some(i) => i
+        let hidx = idx as u64
+        if self.handles[hidx].kind != EP_STREAM
+            return TcpWriteOutcome.Failed(NetError.Io)
+        if self.handles[hidx].reset
+            return TcpWriteOutcome.Failed(NetError.Reset)
+        if self.handles[hidx].half_closed
+            return TcpWriteOutcome.Failed(NetError.Closed)
+        if self.peer_closed
+            return TcpWriteOutcome.Failed(NetError.Io)
+        var sent: i64 = 0
+        let none: [4]u8 = [0, 0, 0, 0]
+        loop
+            if sent >= bytes.len
+                break
+            let rest: i64 = bytes.len - sent
+            let n: i64 = if rest < APP_SLOT as i64 then rest else APP_SLOT as i64
+            let id = self.alloc_id()
+            let chunk: [u8] = bytes[sent..sent + n]
+            match self.req.publish(APP_WRITE, id, handle, 0, 0, none, chunk)
+                AppPublish.Done =>
+                    self.published += 1
+                    sent += n
+                AppPublish.Full => break
+                AppPublish.BadLength => return TcpWriteOutcome.Failed(NetError.Io)
+                AppPublish.Close(_) =>
+                    self.peer_closed = true
+                    return TcpWriteOutcome.Failed(NetError.Io)
+        TcpWriteOutcome.Written(sent)
+
+    # `APP_SHUTDOWN`: half-close, emit FIN, no more writes. Once published
+    # the stream's reads drain what the peer already sent. Pending when the
+    # request ring is full; call again.
+    pub fn tcp_shutdown(self: @&NetExchange, handle: u32) -> TcpShutdownOutcome
+        let idx = match self.find_handle(handle)
+            None => return TcpShutdownOutcome.Failed(NetError.Io)
+            Some(i) => i
+        let hidx = idx as u64
+        if self.handles[hidx].kind != EP_STREAM
+            return TcpShutdownOutcome.Failed(NetError.Io)
+        if self.handles[hidx].reset
+            return TcpShutdownOutcome.Failed(NetError.Reset)
+        if self.handles[hidx].half_closed
+            return TcpShutdownOutcome.Sent
+        if self.peer_closed
+            return TcpShutdownOutcome.Failed(NetError.Io)
+        let id = self.alloc_id()
+        let empty: [0]u8 = []
+        let none: [4]u8 = [0, 0, 0, 0]
+        var outcome: TcpShutdownOutcome = TcpShutdownOutcome.Pending
+        match self.req.publish(APP_SHUTDOWN, id, handle, 0, 0, none, @empty)
+            AppPublish.Done =>
+                self.published += 1
+                self.handles[hidx].half_closed = true
+                outcome = TcpShutdownOutcome.Sent
+            AppPublish.Full => pass
+            AppPublish.BadLength =>
+                outcome = TcpShutdownOutcome.Failed(NetError.Io)
+            AppPublish.Close(_) =>
+                self.peer_closed = true
+                outcome = TcpShutdownOutcome.Failed(NetError.Io)
+        outcome
+
+    # Close `handle` locally and tell the service, best effort. Drop cannot
+    # wait, so a full request ring loses the APP_CLOSE; the service reaps
+    # every handle when the attachment detaches anyway.
+    pub fn tcp_release(self: @&NetExchange, handle: u32)
+        let idx = match self.find_handle(handle)
+            None => return
+            Some(i) => i
+        let hidx = idx as u64
+        if self.handles[hidx].kind == EP_FREE
+            return
+        let id = self.alloc_id()
+        let empty: [0]u8 = []
+        let none: [4]u8 = [0, 0, 0, 0]
+        match self.req.publish(APP_CLOSE, id, handle, 0, 0, none, @empty)
+            AppPublish.Done =>
+                self.published += 1
+            _ => pass
+        self.free_slot(hidx)
