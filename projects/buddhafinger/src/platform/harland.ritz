@@ -8,8 +8,9 @@
 #   - Raw mode is ritzlib.termsession's: TTY_ECHO, TTY_ICANON and TTY_ISIG
 #     cleared, so Ctrl-C is a key, and restored by finish() on every way
 #     out of the loop.
-#   - Harland reports no window size: the viewport is --rows x --cols
-#     (24 x 80 by default) for the whole session.
+#   - The viewport is the terminal's answer to a size query, 24 x 80 when
+#     it does not answer. --rows and --cols override the dimensions they
+#     name, and both set skips the query.
 #   - termsession's KeyReader waits on the console in place of Linux's poll
 #     on a signalfd: Harland has no signals and no subprocess pipes yet.
 #     After an ESC it waits ESCAPE_TIMEOUT_MS with poll on fd 0 (the timed
@@ -24,6 +25,7 @@
 # hook): rzsh restores the console flags at its next prompt.
 
 import ritzlib.errno { Errno }
+import ritzlib.fd { fd_borrow }
 import ritzlib.gvec
 import ritzlib.io { eprints }
 import ritzlib.option
@@ -31,8 +33,11 @@ import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_strview, span_from_vec }
 import ritzlib.strview { StrView }
 import ritzlib.string
-import ritzlib.termsession { InputEnd, KeyReader, TermOut, TermState, key_reader, term_out, term_state_raw }
-import ritzlib.timedread { wait_readable }
+import ritzlib.termsession {
+    InputEnd, Key, KeyReader, TermOut, TermState, key_decoder, key_reader, term_out,
+    term_state_raw
+}
+import ritzlib.timedread { TimedRead, read_timeout, wait_readable }
 
 import core.editor { Editor, editor_new, editor_open, handle_key, handle_timeout, start_config }
 import core.mappings { MAP_TIMEOUT_MS }
@@ -52,6 +57,17 @@ const DEFAULT_COLS: i32 = 80
 const MIN_ROWS: i64 = 3
 const MIN_COLS: i64 = 10
 const MAX_DIM: i64 = 1000
+const BAD_ROWS: StrView = "--rows takes a number from 3 to 1000"
+const BAD_COLS: StrView = "--cols takes a number from 10 to 1000"
+
+# CSI 18 t: the terminal reports its character grid. 30 ms is long enough
+# for a local answer and short enough that a console which never answers
+# still starts.
+const SIZE_QUERY: StrView = "\e[18t"
+const PROBE_MS: i32 = 30
+const PROBE_MARK: StrView = "\e[8;"
+# One read of the reply: `\e[8;1000;1000t` and some keys typed with it.
+const PROBE_BYTES: i64 = 64
 
 pub const HARLAND_USAGE: StrView = "usage: buddhafinger [--rows N] [--cols N] [FILE]\n"
 
@@ -62,7 +78,8 @@ pub const HARLAND_USAGE: StrView = "usage: buddhafinger [--rows N] [--cols N] [F
 # What the command line asks for.
 pub struct HarlandArgs
     path: StrView           # "" for a new, unnamed buffer
-    size: Size              # the viewport
+    rows: Option<i32>       # --rows; otherwise the size probe's, or 24
+    cols: Option<i32>       # --cols; otherwise the size probe's, or 80
     pause: SavePause        # --pause-save: the acceptance test's kill point
 
 # Parse `buddhafinger [--rows N] [--cols N] [--pause-save WHEN] [FILE]`
@@ -70,16 +87,16 @@ pub struct HarlandArgs
 # each save there (platform/harland_save's SavePause) for the QEMU test.
 # Err: what is wrong, for the usage message.
 pub fn harland_args(args: Span<StrView>) -> Result<HarlandArgs, StrView>
-    var a = HarlandArgs { path: "", size: Size { rows: DEFAULT_ROWS, cols: DEFAULT_COLS }, pause: SavePause.Never }
+    var a = HarlandArgs { path: "", rows: None, cols: None, pause: SavePause.Never }
     var have_path = false
     var i: i64 = 1
     while i < args.len
         let arg: StrView = args[i]
         if arg.eq("--rows")
-            a.size.rows = dimension(option_value(args, i)?, MIN_ROWS, "--rows takes a number from 3 to 1000")?
+            a.rows = Some(dimension(option_value(args, i)?, MIN_ROWS, BAD_ROWS)?)
             i += 2
         else if arg.eq("--cols")
-            a.size.cols = dimension(option_value(args, i)?, MIN_COLS, "--cols takes a number from 10 to 1000")?
+            a.cols = Some(dimension(option_value(args, i)?, MIN_COLS, BAD_COLS)?)
             i += 2
         else if arg.eq("--pause-save")
             a.pause = pause_point(option_value(args, i)?)?
@@ -111,6 +128,87 @@ fn pause_point(value: StrView) -> Result<SavePause, StrView>
     if value.eq("after-write")
         return Ok(SavePause.AfterWrite)
     Err("--pause-save takes before-write or after-write")
+
+fn in_viewport(n: i64, min: i64) -> bool
+    n >= min and n <= MAX_DIM
+
+# What one read after the size query held: the grid a CSI 8 reply named,
+# when there was one inside the viewport limits, and every other byte,
+# which was typed and is the editor's to see.
+pub struct SizeReply
+    grid: Option<Size>
+    typeahead: String
+
+# `read` split into the CSI 8 reply (`\e[8;<rows>;<cols>t`) and the rest.
+# Without a whole reply, all of it is typeahead.
+pub fn split_size_reply(read: StrView) -> SizeReply
+    let mark = read.find(PROBE_MARK)
+    if mark >= read.len
+        return SizeReply { grid: None, typeahead: string_from(read) }
+    let rows = read.skip(mark + PROBE_MARK.len).split_digits()
+    if rows.before.len == 0 or not rows.after.starts_with(";")
+        return SizeReply { grid: None, typeahead: string_from(read) }
+    let cols = rows.after.skip(1).split_digits()
+    if cols.before.len == 0 or not cols.after.starts_with("t")
+        return SizeReply { grid: None, typeahead: string_from(read) }
+    var typeahead = string_from(read.take(mark))
+    typeahead.push_str(cols.after.skip(1))
+    SizeReply { grid: grid_of(rows.before, cols.before), typeahead: typeahead }
+
+# The grid `rows` x `cols` (decimal digits) names, when both are inside the
+# viewport limits.
+fn grid_of(rows: StrView, cols: StrView) -> Option<Size>
+    let r: i64 = rows.parse_i64().unwrap_or(0)
+    let c: i64 = cols.parse_i64().unwrap_or(0)
+    if not in_viewport(r, MIN_ROWS) or not in_viewport(c, MIN_COLS)
+        return None
+    Some(Size { rows: r as i32, cols: c as i32 })
+
+# --rows and --cols where given, the probe's grid for the rest, and 24 x 80
+# where neither names a dimension.
+pub fn viewport_size(rows: Option<i32>, cols: Option<i32>, probed: Option<Size>) -> Size
+    let fallback = probed.unwrap_or(Size { rows: DEFAULT_ROWS, cols: DEFAULT_COLS })
+    Size { rows: rows.unwrap_or(fallback.rows), cols: cols.unwrap_or(fallback.cols) }
+
+# The keys in `bytes`, in order, as the console's reader would decode them.
+pub fn keys_in(bytes: StrView) -> Vec<Key>
+    var keys: Vec<Key> = vec_new<Key>()
+    var d = key_decoder()
+    for b in bytes
+        match d.feed(b)
+            Some(k) => keys.push(k)
+            None => pass
+        match d.take_held()
+            Some(k) => keys.push(k)
+            None => pass
+    match d.flush()
+        Some(k) => keys.push(k)
+        None => pass
+    keys
+
+# Ask the console for its grid and read the answer, waiting at most
+# PROBE_MS. None when the query can't be written, nothing answers or the
+# read fails.
+fn probe_size(tty: i32) -> Option<SizeReply>
+    match fd_borrow(tty).write_all(span_from_strview(SIZE_QUERY))
+        Ok(_) => pass
+        Err(_) => return None
+    var buf: Vec<u8> = vec_zeroed<u8>(PROBE_BYTES)
+    match read_timeout(tty, span_from_vec<u8>(@buf), PROBE_MS)
+        Ok(r) =>
+            match r
+                TimedRead.Read(n) => Some(split_size_reply(buf.as_view().take(n)))
+                TimedRead.TimedOut => None
+        Err(_) => None
+
+# The probe's answer, unless --rows and --cols name both dimensions: then
+# nothing is asked, so a harness that does not answer is not kept waiting.
+fn session_probe(tty: i32, args: @HarlandArgs) -> SizeReply
+    if args.rows.is_some() and args.cols.is_some()
+        return SizeReply { grid: None, typeahead: string_new() }
+    match probe_size(tty)
+        Some(r) => r
+        None => SizeReply { grid: None, typeahead: string_new() }
 
 # ============================================================================
 # Start and finish
@@ -148,9 +246,20 @@ pub fn run_harland_editor(tty: i32, args: @HarlandArgs) -> i32
             report("not a terminal")
             return HARLAND_EXIT_FAILED
     files.console = Some(term)
-    var c = Console { tty: tty, term: term, reader: key_reader(tty), painter: painter_new(args.size), out: term_out() }
-    ed.resize(args.size)
+    let probe = session_probe(tty, args)
+    let size = viewport_size(args.rows, args.cols, probe.grid)
+    var c = Console {
+        tty: tty,
+        term: term,
+        reader: key_reader(tty),
+        painter: painter_new(size),
+        out: term_out(),
+    }
+    ed.resize(size)
     c.enter_screen()
+    let early = keys_in(probe.typeahead.as_view())
+    for i in 0..early.len()
+        handle_key<HarlandFiles>(@&ed, @&files, early.get(i))
     let exit = c.run(@&ed, @&files)
     c.finish()
     match exit

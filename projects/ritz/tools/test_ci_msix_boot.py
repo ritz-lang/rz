@@ -1231,7 +1231,7 @@ def test_vtd_shell_boots_init_interactive_with_a_udp_hostfwd(tree):
     assert "esp-shell" in shell
     port = shell.split("hostfwd=udp:127.0.0.1:")[1].split("-:")[0]
     assert f"hostfwd=udp:127.0.0.1:{port}-:{port}" in shell
-    assert "-chardev socket,id=con," in shell and "-serial chardev:con" in shell
+    assert "-chardev socket,id=con," in shell and "baudbase=921600" in shell and "isa-serial" in shell
     # AGAST #5013: below the ephemeral range, so no bind(0), this session's
     # HostUdp or another's, can be handed the hostfwd's port.
     assert int(port) < _ephemeral_low(), port

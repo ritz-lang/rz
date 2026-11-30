@@ -1,0 +1,297 @@
+# core/tree.ritz - a hierarchical file tree for :Files.
+#
+# The tree owns the FileStore's flat PathList it was opened over, and a node
+# is a handful of integers into it: a node's path is a prefix of one listed
+# path, and its name the last component of that prefix. So the Vec of nodes
+# owns nothing that needs releasing. Node 0 is the workspace itself, never
+# shown. A directory starts collapsed: its entries are visible only while
+# it, and every directory above it, is expanded. Rows are in depth-first
+# order, each directory's entries in the order the list named them.
+
+import ritzlib.gvec
+import ritzlib.indexmap { IndexMap, indexmap_with_cap }
+import ritzlib.option
+import ritzlib.string
+import ritzlib.strview { StrView }
+
+import core.files { PathList, path_list_new }
+import core.layout { first_row_showing }
+
+# The node every top-level entry hangs from.
+const ROOT: i64 = 0
+
+# A file, or a directory and whether its entries show.
+enum NodeKind
+    File
+    Dir(bool)
+
+# One file or directory's place in the list: listed path `entry`'s bytes
+# [0, end) are its path, and [name_at, end) its name.
+struct Prefix
+    entry: i64
+    end: i64
+    name_at: i64
+    depth: i64                  # 0 for a top-level entry
+
+struct Node
+    at: Prefix
+    parent: Option<i64>         # None only for ROOT
+    kind: NodeKind
+    first_child: Option<i64>
+    last_child: Option<i64>
+    next_sibling: Option<i64>
+
+fn node_new(at: Prefix, parent: Option<i64>, kind: NodeKind) -> Node
+    Node {
+        at: at,
+        parent: parent,
+        kind: kind,
+        first_child: None,
+        last_child: None,
+        next_sibling: None,
+    }
+
+impl Node
+    fn is_dir(self: @Node) -> bool
+        match self.kind
+            NodeKind.File => false
+            NodeKind.Dir(_) => true
+
+    fn is_open(self: @Node) -> bool
+        match self.kind
+            NodeKind.File => false
+            NodeKind.Dir(open) => open
+
+# :Files' tree over the list it was opened with, and the rows it shows.
+pub struct Tree
+    list: PathList
+    nodes: Vec<Node>
+    visible: Vec<i64>           # node indexes, in row order
+    selected: i64               # an index into visible
+
+# An empty tree: no rows.
+pub fn tree_new() -> Tree
+    var t = Tree {
+        list: path_list_new(),
+        nodes: vec_new<Node>(),
+        visible: vec_new<i64>(),
+        selected: 0,
+    }
+    t.clear()
+    t
+
+impl Tree
+    # Forget the list and every row.
+    pub fn clear(self: @&Tree)
+        self.list = path_list_new()
+        self.nodes.clear()
+        let whole = Prefix { entry: 0, end: 0, name_at: 0, depth: -1 }
+        self.nodes.push(node_new(whole, None, NodeKind.Dir(true)))
+        self.visible.clear()
+        self.selected = 0
+
+    # Build a collapsed tree from `list`, which the tree keeps. Directories
+    # come from the path prefixes; nothing is expanded.
+    pub fn open(self: @&Tree, list: PathList)
+        self.clear()
+        self.list = list
+        # Each node's path, a view into self.list, which open does not change.
+        var by_path: IndexMap<StrView, i64> = indexmap_with_cap<StrView, i64>(self.list.len() * 2)
+        for k in 0..self.list.len()
+            self.add_path(k, @&by_path)
+        self.rebuild()
+
+    # The listing stopped at its bound: there are more files than rows.
+    pub fn truncated(self: @Tree) -> bool
+        self.list.truncated
+
+    pub fn visible_count(self: @Tree) -> i64
+        self.visible.len()
+
+    # True when `path` is a visible row.
+    pub fn shows(self: @Tree, path: StrView) -> bool
+        for i in 0..self.visible.len()
+            if self.path_of(self.visible.get(i)).eq(path)
+                return true
+        false
+
+    # The selected row's path; "" when there are no rows.
+    pub fn chosen_path(self: @Tree) -> StrView
+        match self.chosen()
+            Some(k) => self.path_of(k)
+            None => ""
+
+    # True when the selected row is a directory.
+    pub fn chosen_dir(self: @Tree) -> bool
+        match self.chosen()
+            Some(k) => self.nodes.get(k).is_dir()
+            None => false
+
+    # Visible row `vis`: two spaces per depth, `+` or `-` on a directory,
+    # then its name. Empty outside the rows.
+    pub fn row_label(self: @Tree, vis: i64) -> String
+        if vis < 0 or vis >= self.visible.len()
+            return string_new()
+        let n = self.nodes.get(self.visible.get(vis))
+        var s = string_new()
+        for _ in 0..n.at.depth
+            s.push_str("  ")
+        match n.kind
+            NodeKind.File => pass
+            NodeKind.Dir(open) => s.push_str(if open then "- " else "+ ")
+        s.push_str(self.name_of(@n))
+        s
+
+    # Move the selection `delta` rows, stopping at the first and the last.
+    pub fn move_by(self: @&Tree, delta: i64)
+        let n = self.visible.len()
+        if n == 0
+            return
+        var s = self.selected + delta
+        if s < 0
+            s = 0
+        if s >= n
+            s = n - 1
+        self.selected = s
+
+    # Expand the selected directory. A file stays as it is.
+    pub fn expand_selected(self: @&Tree)
+        match self.chosen()
+            Some(k) => self.set_open(k, true)
+            None => pass
+
+    # Collapse the selected directory, or select the directory it is in.
+    pub fn collapse_selected(self: @&Tree)
+        let k: i64 = match self.chosen()
+            Some(c) => c
+            None => return
+        let n = self.nodes.get(k)
+        if n.is_open()
+            self.set_open(k, false)
+            return
+        match n.parent
+            Some(p) =>
+                if p != ROOT
+                    self.select_node(p)
+            None => pass
+
+    # Enter on a directory: open it, or close it when it is open.
+    pub fn toggle_selected(self: @&Tree)
+        match self.chosen()
+            Some(k) => self.set_open(k, not self.nodes.get(k).is_open())
+            None => pass
+
+    # The first visible row a pane of `rows` shows, with the selection in it.
+    pub fn scroll(self: @Tree, rows: i64) -> i64
+        first_row_showing(self.selected, self.visible.len(), rows)
+
+    # The node of the selected row, if there are rows.
+    fn chosen(self: @Tree) -> Option<i64>
+        if self.visible.len() == 0
+            return None
+        Some(self.visible.get(self.selected))
+
+    # Each directory that listed path `k` passes through, then its file.
+    fn add_path(self: @&Tree, k: i64, by_path: @&IndexMap<StrView, i64>)
+        let path = self.list.get(k)
+        var parent: i64 = ROOT
+        var depth: i64 = 0
+        var start: i64 = 0
+        for i in 0..path.len + 1
+            let at_end = i == path.len
+            if at_end or path.get(i) == '/'
+                if i > start
+                    let at = Prefix { entry: k, end: i, name_at: start, depth: depth }
+                    parent = self.node_at(at, parent, not at_end, by_path)
+                    depth += 1
+                start = i + 1
+
+    # The node for `at`: the one already made for that path, or a new last
+    # entry of `parent`. `dir` when more of the path follows.
+    fn node_at(
+        self: @&Tree,
+        at: Prefix,
+        parent: i64,
+        dir: bool,
+        by_path: @&IndexMap<StrView, i64>
+    ) -> i64
+        let path = self.list.get(at.entry).take(at.end)
+        let known: Option<i64> = match by_path.get(path)
+            Some(node) => Some(*node)
+            None => None
+        match known
+            Some(node) =>
+                if dir
+                    self.make_dir(node)
+                node
+            None =>
+                let node = self.add_node(at, parent, dir)
+                by_path.insert(path, node)
+                node
+
+    # A node for `at`, the last of `parent`'s entries.
+    fn add_node(self: @&Tree, at: Prefix, parent: i64, dir: bool) -> i64
+        let kind = if dir then NodeKind.Dir(false) else NodeKind.File
+        let k = self.nodes.len()
+        self.nodes.push(node_new(at, Some(parent), kind))
+        var p = self.nodes.get(parent)
+        match p.last_child
+            Some(last) =>
+                var prev = self.nodes.get(last)
+                prev.next_sibling = Some(k)
+                self.nodes.set(last, prev)
+            None => p.first_child = Some(k)
+        p.last_child = Some(k)
+        self.nodes.set(parent, p)
+        k
+
+    # A path listed as a file and later as a directory is a directory.
+    fn make_dir(self: @&Tree, k: i64)
+        var n = self.nodes.get(k)
+        if not n.is_dir()
+            n.kind = NodeKind.Dir(false)
+            self.nodes.set(k, n)
+
+    fn set_open(self: @&Tree, k: i64, open: bool)
+        var n = self.nodes.get(k)
+        if not n.is_dir() or n.is_open() == open
+            return
+        n.kind = NodeKind.Dir(open)
+        self.nodes.set(k, n)
+        self.rebuild()
+
+    fn select_node(self: @&Tree, k: i64)
+        for i in 0..self.visible.len()
+            if self.visible.get(i) == k
+                self.selected = i
+                return
+
+    fn name_of(self: @Tree, n: @Node) -> StrView
+        self.list.get(n.at.entry).slice(n.at.name_at, n.at.end)
+
+    fn path_of(self: @Tree, k: i64) -> StrView
+        let n = self.nodes.get(k)
+        self.list.get(n.at.entry).take(n.at.end)
+
+    # The visible rows again, the selection kept on its node while that
+    # node is still a row.
+    fn rebuild(self: @&Tree)
+        let keep = self.chosen()
+        self.visible.clear()
+        self.show_entries(ROOT)
+        self.selected = 0
+        match keep
+            Some(k) => self.select_node(k)
+            None => pass
+
+    # Directory `dir`'s entries, each followed by its own when it is open.
+    fn show_entries(self: @&Tree, dir: i64)
+        var next = self.nodes.get(dir).first_child
+        loop
+            match next
+                Some(k) =>
+                    self.visible.push(k)
+                    if self.nodes.get(k).is_open()
+                        self.show_entries(k)
+                    next = self.nodes.get(k).next_sibling
+                None => break

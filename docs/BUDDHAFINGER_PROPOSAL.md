@@ -158,8 +158,8 @@ scheduler tick, with no wall clock.
 
 The console attribute ABI (`tty_getattr`/`tty_setattr`) carries three flags:
 `TTY_ECHO`, `TTY_ICANON`, and `TTY_ISIG`. Clear all three while editing
-through the shared terminal-session module. Harland reports no window size,
-so use a configurable viewport. Escape sequences reach a terminal only on the
+through the shared terminal-session module. The console asks the terminal
+for its size; `--rows` and `--cols` override that. Escape sequences reach a terminal only on the
 serial console, so Buddhafinger runs there. Exercise the adapter under QEMU.
 
 The raw input queue holds `LDISC_QUEUE_SIZE` (16 KiB, #4831) bytes, about

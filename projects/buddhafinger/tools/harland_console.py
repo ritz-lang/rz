@@ -424,33 +424,49 @@ def first(con: Console, timeout: float) -> int:
 VAR_FILES = ["notes.txt", "empty.txt", "kill-before-write.txt", "kill-after-write.txt", "hl.ritz"]
 
 
-def picker_rows(ed: Editor) -> list[str]:
-    """The open picker's title (` Files  hits/candidates`) and hit names."""
-    rows = ed.scr.text()
-    for i, row in enumerate(rows):
-        m = re.match(r"\s*Files\s+\d+/\d+", row)
-        if m:
-            return [row.strip()] + [r[2:].strip() for r in rows[i + 1:] if r.startswith(("  ", "> "))]
-    return []
+# The left pane is a quarter of an 80-column screen, and at least 16.
+TREE_PANE = 20
+
+
+def tree_label(ed: Editor, row: int) -> str:
+    """The file-tree text of one screen row, without the editor pane."""
+    return ed.scr.row(row)[:TREE_PANE].rstrip()
+
+
+def tree_selected(ed: Editor) -> str:
+    return tree_label(ed, ed.scr.r).strip()
+
+
+def seek_tree(ed: Editor, name: str, moves: int = 40) -> bool:
+    """Move to the visible row whose name is `name`. k does not wrap."""
+    ed.keys(b"k" * moves)
+    for _ in range(moves):
+        parts = tree_selected(ed).split()
+        if parts and parts[-1] == name:
+            return True
+        ed.keys(b"j")
+    return False
 
 
 def files_picker(con: Console, timeout: float) -> int:
-    """`:Files` lists the working directory's tree (AGAST #4947): from /, a
-    file staged in the image (`bin/buddhafinger`) and one under /var's mount
-    (`var/notes.txt`); from /var, each file the first session saved, as
-    relative paths. Enter on a hit opens it."""
+    """`:Files` is a tree of the working directory (AGAST #4947): from /,
+    expand `bin` and `var` to see `buddhafinger` and `notes.txt`; from /var,
+    the files the first session saved are roots, and Enter opens hl.ritz."""
     fails = 0
     ed = Editor(con, timeout)
     fails += _ok(ed.start(NOTES), "`:Files` from /: the editor starts", ed.raw)
     ed.keys(b":Files\r")
-    title = picker_rows(ed)
-    fails += _ok(bool(title) and not title[0].endswith(" 0/0"),
-                 "`:Files` from / lists files (not 0/0)", repr(ed.scr.text()).encode())
-    for query, want in (("bin/buddhafinger", "bin/buddhafinger"), ("var/notes", "var/notes.txt")):
-        ed.keys(query.encode())
-        rows = picker_rows(ed)
-        fails += _ok(want in rows[1:], f"`:Files` from / lists {want}", repr(rows).encode())
-        ed.keys(b"\x7f" * len(query))
+    fails += _ok("FILES" in ed.scr.status(), "`:Files` from / opens the tree",
+                 ed.scr.status().encode())
+    fails += _ok(seek_tree(ed, "bin"), "`:Files` from / lists bin",
+                 repr([tree_label(ed, r) for r in range(ed.scr.rows - 2)]).encode())
+    ed.keys(b"l")
+    fails += _ok(seek_tree(ed, "buddhafinger"), "`:Files` from / lists bin/buddhafinger",
+                 repr([tree_label(ed, r) for r in range(ed.scr.rows - 2)]).encode())
+    fails += _ok(seek_tree(ed, "var"), "`:Files` from / lists var", b"")
+    ed.keys(b"l")
+    fails += _ok(seek_tree(ed, "notes.txt"), "`:Files` from / lists var/notes.txt",
+                 repr([tree_label(ed, r) for r in range(ed.scr.rows - 2)]).encode())
     ed.keys(b"\x1b")
     ed.quit()
     if shell(con, "cd /var", timeout) is None:
@@ -458,10 +474,11 @@ def files_picker(con: Console, timeout: float) -> int:
     ed = Editor(con, timeout)
     fails += _ok(ed.start("notes.txt"), "`:Files` from /var: the editor starts on notes.txt", ed.raw)
     ed.keys(b":Files\r")
-    rows = picker_rows(ed)
+    shown = "\n".join(tree_label(ed, r) for r in range(ed.scr.rows - 2))
     for name in VAR_FILES:
-        fails += _ok(name in rows[1:], f"`:Files` from /var lists {name}", repr(rows).encode())
-    ed.keys(b"hl.ritz\r")
+        fails += _ok(name in shown, f"`:Files` from /var lists {name}", shown.encode())
+    fails += _ok(seek_tree(ed, "hl.ritz"), "hl.ritz is a row of the tree", shown.encode())
+    ed.keys(b"\r")
     # Its load message, not its first row: the kernel's klog shares the console.
     fails += _ok("hl.ritz" in ed.scr.status() and '"hl.ritz" 1L, 3B' in ed.scr.message(),
                  "Enter on hl.ritz opens it", repr([ed.scr.status(), ed.scr.message()]).encode())
@@ -556,7 +573,9 @@ def main(argv: list[str]) -> int:
     srv.bind(sock_path)
     srv.listen(1)
     srv.settimeout(30)
-    qemu += ["-chardev", f"socket,id=con,path={sock_path}", "-serial", "chardev:con"]
+    qemu += ["-chardev", f"socket,id=con,path={sock_path}",
+             "-serial", "none",
+             "-device", "isa-serial,chardev=con,iobase=0x3f8,irq=4,baudbase=921600"]
     try:
         proc = subprocess.Popen(qemu, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     except OSError as e:

@@ -19,6 +19,7 @@ import ritzlib.errno
 import ritzlib.fd
 import ritzlib.fs
 import ritzlib.gvec
+import ritzlib.io { prints }
 import ritzlib.option
 import ritzlib.process { ForkResult, ProcessResult, fork, kill, new_session, process_id, try_wait_pid }
 import ritzlib.result
@@ -77,6 +78,22 @@ fn spawn_editor_config(dir: StrView, path: StrView, config: StrView, rows: u16, 
                 Some(Child { pid: pid, pty: pty, before: before, seen: string_new(), mark: 0 })
         Err(_) => None
 
+# The number at the start of a CSI parameter, or 1 when it is empty.
+fn csi_number(text: StrView) -> i64
+    var n: i64 = 0
+    var i: i64 = 0
+    var any = false
+    while i < text.len()
+        let c = text.get(i)
+        if c < '0' or c > '9'
+            break
+        any = true
+        n = n * 10 + (c as i64) - ('0' as i64)
+        i += 1
+    if not any or n < 1
+        return 1
+    n
+
 # The child: a session of its own with the slave as its terminal, then the
 # editor. 120 and up: the terminal or directory could not be set up.
 fn editor_child(pty: @&Pty, dir: StrView, path: StrView, config: StrView) -> i32
@@ -97,6 +114,60 @@ fn editor_child(pty: @&Pty, dir: StrView, path: StrView, config: StrView) -> i32
     run_editor_configured(tty.raw(), path, lang_config_from_env(), config)
 
 impl Child
+    # `seen` as the screen reads it. Style sequences are dropped. A cursor
+    # address that skips a column leaves the blank the emitter did not send
+    # (a plain space matches the cleared cell), so "+ src" stays two words.
+    fn flat(self: @Child) -> String
+        let src = self.seen.as_view()
+        var out = string_new()
+        var i: i64 = 0
+        var row: i64 = 1
+        var col: i64 = 1
+        while i < src.len()
+            let c = src.get(i)
+            if c == 27 and i + 1 < src.len() and src.get(i + 1) == '['
+                var j = i + 2
+                while j < src.len() and (src.get(j) < 0x40 or src.get(j) > 0x7e)
+                    j += 1
+                if j >= src.len()
+                    break
+                if src.get(j) == 'H' or src.get(j) == 'f'
+                    let params = src.slice(i + 2, j)
+                    let semi = params.find_byte(';')
+                    var nrow: i64 = 1
+                    var ncol: i64 = 1
+                    if semi >= params.len()
+                        nrow = csi_number(params)
+                    else
+                        nrow = csi_number(params.take(semi))
+                        ncol = csi_number(params.skip(semi + 1))
+                    if nrow == row and ncol > col and ncol - col <= 200
+                        var gap = ncol - col
+                        while gap > 0
+                            out.push(' ' as u8)
+                            gap -= 1
+                    row = nrow
+                    col = ncol
+                i = j + 1
+            else
+                out.push(c)
+                col += 1
+                i += 1
+        out
+
+    # True once `needle` has been written, waiting up to `ms`. The search
+    # starts at the beginning of the capture, so an earlier frame still counts.
+    fn appears(self: @&Child, needle: StrView, ms: i64) -> bool
+        let deadline = now_millis() + ms
+        loop
+            if self.seen.as_view().find(needle) < self.seen.len()
+                return true
+            let left = deadline - now_millis()
+            if left <= 0
+                return false
+            if not self.pump(left)
+                return false
+
     # Read what the editor wrote, waiting up to `ms`. False once the
     # editor has exited and closed the terminal.
     fn pump(self: @&Child, ms: i64) -> bool
@@ -398,8 +469,9 @@ fn test_resize_relayouts() -> i32
     c.close()
     0
 
-# `:Files` in a real directory: the walk lists its files and not .git's or
-# build's, typing narrows, Enter opens the one selected.
+# `:Files` in a real directory: a tree of the walk, not .git or build.
+# Enter on walked.ritz opens it. Directory order follows the filesystem,
+# so the test expands whichever root is the directory.
 [[test]]
 fn test_file_picker_lists_and_opens() -> i32
     let dir = fixture_dir("picker")
@@ -418,14 +490,20 @@ fn test_file_picker_lists_and_opens() -> i32
         None => return 0     # no ptys here
     assert c.expect("NORMAL")
     assert c.send(":Files\r")
-    assert c.expect("Files  2/2"), "notes.txt and src/walked.ritz, nothing in .git or build"
-    assert c.expect("PICKER")
-    assert c.send("wal")
-    assert c.expect("1/2")
-    assert c.expect("> src/walked.ritz")
-    assert c.send("\r")
-    # Open, in Normal mode again: the status line's mode, then its name
-    # (the frame skips the unchanged blanks between them).
+    assert c.appears("FILES", WAIT_MS), "the tree's status"
+    assert c.appears("notes.txt", WAIT_MS)
+    let shown = c.flat()
+    if shown.as_view().find("+ src") >= shown.len()
+        prints(shown.as_view())
+        prints("\n")
+    assert shown.as_view().find("+ src") < shown.len(), "a directory starts collapsed"
+    assert not c.appears("HEAD", 200), ".git is not listed"
+    assert not c.appears("out.o", 200), "build is not listed"
+    assert c.send("l")
+    if not c.appears("walked.ritz", 1000)
+        assert c.send("jl"), "the other root is the directory"
+        assert c.appears("walked.ritz", WAIT_MS)
+    assert c.send("j\r")
     assert c.expect("NORMAL")
     assert c.expect("src/walked.ritz")
     assert c.send(":q\r")
