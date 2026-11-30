@@ -3172,9 +3172,10 @@ absolute URI or a relative reference; `join` resolves a reference against a
 base (§5.2, including `remove_dot_segments`); `normalise` lowercases the
 scheme and host, drops default ports and uppercases percent-encoding
 (§6.2.2). Every part is an owned `String`, so normalise rewrites each one
-independently. `Host` has a `Name` and an `IpLiteral` variant; the latter
-holds IPv4 dotted-quad or bracketless IPv6 text until the address parser
-validates it.
+independently. `Host` has a `Name` variant for a reg-name and typed `Ipv4`
+and `Ipv6` variants; an IP host is parsed by `net_addr` while the reference
+is parsed, so its text is net_addr's canonical form. RFC 3986 IPvFuture and
+RFC 6874 zone ids are refused, since neither names a plain address.
 
 ```ritz
 import ritzlib.string
@@ -3205,7 +3206,9 @@ fn main() -> i32
 | `u.normalise()` | `fn() -> Url` | §6.2.2 normal form: lower scheme/host, default port dropped, percent-encoding uppercased |
 | `u.to_string()` | `fn() -> String` | The URL as text; an IPv6 host is bracketed |
 | `u.clone()` | `fn() -> Url` | An independent copy |
-| `u.scheme()` / `u.userinfo()` / `u.host()` / `u.query()` / `u.fragment()` | `fn() -> Option<StrView>` | The component, borrowed from `u`; `None` when absent |
+| `u.scheme()` / `u.userinfo()` / `u.query()` / `u.fragment()` | `fn() -> Option<StrView>` | The component, borrowed from `u`; `None` when absent |
+| `u.host_name()` | `fn() -> Option<StrView>` | The reg-name host; `None` for an IP host or no authority |
+| `u.host_addr()` | `fn() -> Option<IpAddr>` | The parsed IP host; `None` for a reg-name or no authority |
 | `u.port()` | `fn() -> Option<u16>` | The port; `None` when absent or empty |
 | `u.path()` | `fn() -> StrView` | The path (empty when absent) |
 | `u.is_absolute()` / `u.has_authority()` | `fn() -> bool` | Whether the reference has a scheme / an authority |

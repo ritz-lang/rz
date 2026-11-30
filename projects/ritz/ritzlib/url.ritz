@@ -22,9 +22,11 @@
 #         Ok(next) => ...
 #         Err(e) => ...
 #
-# The `Host` enum has a `Name` and an `IpLiteral` variant; when the ritzlib
-# address parser lands, `IpLiteral` becomes the parsed address.
+# The `Host` enum has a `Name` variant for a reg-name and typed `Ipv4` and
+# `Ipv6` variants: an IP host is parsed while the reference is parsed, and
+# its text is net_addr's canonical form.
 
+import ritzlib.net_addr { IpAddr, Ipv4Addr, Ipv6Addr }
 import ritzlib.option
 import ritzlib.result
 import ritzlib.string
@@ -34,7 +36,7 @@ import ritzlib.fmt.impls    # fmt_show_strview
 import ritzlib.fmt.writer   # Writer
 
 # A port is 16 bits; a longer decimal is rejected by parse.
-const MAX_PORT: i64 = 65535
+const MAX_URI_PORT: i64 = 65535
 
 # RFC 3986 sub-delims: allowed unencoded, but only where a component's
 # grammar permits them.
@@ -53,12 +55,12 @@ const DEFAULT_PORTS: [5]SchemePort = [
     SchemePort { scheme: "ftp", port: 21 }
 ]
 
-# The host of an authority.  `IpLiteral` holds an IPv4 dotted-quad or an
-# IPv6 colon form without brackets; the address parser replaces the text
-# with a validated address when it lands.
+# The host of an authority: a reg-name to resolve, or an address already
+# parsed from a bracketed IPv6 literal or a dotted IPv4 reg-name.
 pub enum Host
     Name(String)
-    IpLiteral(String)
+    Ipv4(Ipv4Addr)
+    Ipv6(Ipv6Addr)
 
 # The authority component: `[userinfo "@"] host [":" port]`.
 pub struct Authority
@@ -84,7 +86,9 @@ pub enum UrlError
     BadHost(StrView)              # a byte not allowed in a reg-name
     BadPort(StrView)              # not a decimal port in 0..=65535
     UnclosedBracket               # "[" with no "]"
-    BadIpLiteral(StrView)         # bracketed text that is not an IPv6 literal
+    BadIpLiteral(StrView)         # bracketed text that is not an IPv6 address
+    IpvFutureUnsupported(StrView) # RFC 3986 IPvFuture (`[v...]`) is refused
+    ZoneIdUnsupported(StrView)    # RFC 6874 zone id (`[addr%25iface]`) is refused
     BadPath(StrView)              # a byte not allowed in a path
     BadQuery(StrView)             # a byte not allowed in a query
     BadFragment(StrView)          # a byte not allowed in a fragment
@@ -110,30 +114,31 @@ enum Scan
 # ============================================================================
 
 impl Host
-    # The normal form of the host text: ASCII letters lowercased, except
-    # that a percent-encoded triplet's hex digits are uppercased.
+    # The normal form of the host: a reg-name is lowercased (percent-encoded
+    # hex uppercased); an address is already canonical.
     fn normalised(self: @Host) -> Host
         match *self
             Name(n) => Host.Name(host_normalise(n.as_view()))
-            IpLiteral(p) => Host.IpLiteral(host_normalise(p.as_view()))
+            Ipv4(a) => Host.Ipv4(a)
+            Ipv6(a) => Host.Ipv6(a)
 
     # An independent copy of the host.
     fn duplicate(self: @Host) -> Host
         match *self
             Name(n) => Host.Name(String.from(n.as_view()))
-            IpLiteral(p) => Host.IpLiteral(String.from(p.as_view()))
+            Ipv4(a) => Host.Ipv4(a)
+            Ipv6(a) => Host.Ipv6(a)
 
-    # Append the host text to `out`, bracketing an IPv6 literal.
+    # Append the host text: a reg-name as is, an IPv4 address dotted, an IPv6
+    # address bracketed.
     fn emit(self: @Host, out: @&String)
         match *self
             Name(n) => out.push_str(n.as_view())
-            IpLiteral(p) =>
-                if p.as_view().find_byte(':') < p.len()
-                    out.push('[')
-                    out.push_str(p.as_view())
-                    out.push(']')
-                else
-                    out.push_str(p.as_view())
+            Ipv4(a) => a.write_into(out)
+            Ipv6(a) =>
+                out.push('[')
+                a.write_into(out)
+                out.push(']')
 
 impl Authority
     # The normal form of the authority: lowercased host, uppercased
@@ -260,14 +265,26 @@ impl Url
                     None => None
             None => None
 
-    # The host text without brackets, or None when there is no authority.
-    # The view borrows self.
-    pub fn host(self: @Url) -> Option<StrView>
+    # The reg-name host, or None for an IP host or no authority.  The view
+    # borrows self; resolve the name before connecting.
+    pub fn host_name(self: @Url) -> Option<StrView>
         match self.authority
             Some(a) =>
                 match a.host
                     Name(n) => Some(n.as_view())
-                    IpLiteral(p) => Some(p.as_view())
+                    Ipv4(_) => None
+                    Ipv6(_) => None
+            None => None
+
+    # The IP host already parsed from a bracketed IPv6 literal or a dotted
+    # IPv4 reg-name, or None for a reg-name or no authority.
+    pub fn host_addr(self: @Url) -> Option<IpAddr>
+        match self.authority
+            Some(a) =>
+                match a.host
+                    Ipv4(v) => Some(IpAddr.V4(v))
+                    Ipv6(v) => Some(IpAddr.V6(v))
+                    Name(_) => None
             None => None
 
     # The port, or None when absent or empty.
@@ -284,7 +301,8 @@ impl Url
             Some(a) =>
                 match a.host
                     Name(_) => false
-                    IpLiteral(_) => true
+                    Ipv4(_) => true
+                    Ipv6(_) => true
             None => false
 
     # The path; empty when absent.  The view borrows self.
@@ -386,9 +404,9 @@ impl Url
             out.query = dup_opt(r.query())
         Ok(out)
 
-    # The URL as text.  A bracketed IPv6 host keeps its brackets; a default
-    # port is printed as stored (call normalise to drop it).  The caller
-    # owns the String.
+    # The URL as text.  An IPv6 host is bracketed in net_addr's canonical
+    # form; a default port is printed as stored (call normalise to drop it).
+    # The caller owns the String.
     pub fn to_string(self: @Url) -> String
         var out: String = string_with_cap(64)
         match self.scheme
@@ -426,6 +444,10 @@ impl UrlError
             BadPort(s) => format_into(@&out, "invalid port `{s}`")
             UnclosedBracket => format_into(@&out, "unclosed '[' in host")
             BadIpLiteral(s) => format_into(@&out, "invalid IP literal `{s}`")
+            IpvFutureUnsupported(s) =>
+                format_into(@&out, "IPvFuture literal `{s}` is not supported")
+            ZoneIdUnsupported(s) =>
+                format_into(@&out, "zone id in IP literal `{s}` is not supported")
             BadPath(s) => format_into(@&out, "invalid path `{s}`")
             BadQuery(s) => format_into(@&out, "invalid query `{s}`")
             BadFragment(s) => format_into(@&out, "invalid fragment `{s}`")
@@ -526,14 +548,12 @@ fn parse_authority(text: StrView) -> Result<Authority, UrlError>
         if close >= rest.len
             return Err(UrlError.UnclosedBracket)
         let literal: StrView = rest.slice(1, close)
-        if not is_ipv6_literal(literal)
-            return Err(UrlError.BadIpLiteral(literal))
-        host = Host.IpLiteral(String.from(literal))
+        host = Host.Ipv6(parse_ipv6_host(literal)?)
         let after: StrView = rest.skip(close + 1)
         if after.len > 0
             if after.get(0) != ':'
                 return Err(UrlError.BadHost(after))
-            port = parse_port(after.skip(1))?
+            port = parse_uri_port(after.skip(1))?
     else
         let colon: i64 = rest.find_byte(':')
         let host_text: StrView = rest.take(colon)
@@ -541,17 +561,17 @@ fn parse_authority(text: StrView) -> Result<Authority, UrlError>
             Scan.Valid => pass
             Scan.BadChar => return Err(UrlError.BadHost(host_text))
             Scan.BadPercent => return Err(UrlError.BadPercentEncoding(host_text))
-        if is_ipv4(host_text)
-            host = Host.IpLiteral(String.from(host_text))
-        else
-            host = Host.Name(String.from(host_text))
+        # A dotted quad is an IPv4address; any other reg-name stays text.
+        match Ipv4Addr.parse(host_text)
+            Ok(a) => host = Host.Ipv4(a)
+            Err(_) => host = Host.Name(String.from(host_text))
         if colon < rest.len
-            port = parse_port(rest.skip(colon + 1))?
+            port = parse_uri_port(rest.skip(colon + 1))?
 
     Ok(Authority { userinfo: userinfo, host: host, port: port })
 
 # A decimal port in 0..=65535; None for an empty one (RFC 3986 allows it).
-fn parse_port(text: StrView) -> Result<Option<u16>, UrlError>
+fn parse_uri_port(text: StrView) -> Result<Option<u16>, UrlError>
     if text.is_empty()
         return Ok(None)
     var n: i64 = 0
@@ -559,7 +579,7 @@ fn parse_port(text: StrView) -> Result<Option<u16>, UrlError>
         if b < '0' or b > '9'
             return Err(UrlError.BadPort(text))
         n = n * 10 + (b - 48) as i64
-        if n > MAX_PORT
+        if n > MAX_URI_PORT
             return Err(UrlError.BadPort(text))
     Ok(Some(n as u16))
 
@@ -572,50 +592,19 @@ fn is_scheme(s: StrView) -> bool
             return false
     true
 
-# A dotted-quad of four decimal octets, each 0..=255 with no leading zero.
-fn is_ipv4(s: StrView) -> bool
-    var part: i64 = 0
-    var value: i64 = 0
-    var digits: i64 = 0
-    for b in s
-        if b == '.'
-            if digits == 0 or value > 255
-                return false
-            part += 1
-            value = 0
-            digits = 0
-        else if b >= '0' and b <= '9'
-            if digits == 1 and value == 0
-                return false
-            value = value * 10 + (b - 48) as i64
-            digits += 1
-            if digits > 3
-                return false
-        else
-            return false
-    part == 3 and digits > 0 and value <= 255
-
-# The colon form of an IPv6 literal, without brackets, shape-checked only:
-# hex digits, ':' and an embedded IPv4's '.', at least one ':', and at most
-# one "::".  The address parser tightens this to a validated address.
-fn is_ipv6_literal(s: StrView) -> bool
-    if s.is_empty() or s.find_byte(':') >= s.len
-        return false
-    var doubles: i64 = 0
-    var i: i64 = 0
-    while i < s.len
-        let b: u8 = s.get(i)
-        if b == ':'
-            if i + 1 < s.len and s.get(i + 1) == ':'
-                doubles += 1
-                if doubles > 1
-                    return false
-                i += 2
-                continue
-        else if not is_hex(b) and b != '.'
-            return false
-        i += 1
-    true
+# The address inside `[...]`: a plain IPv6 literal.  IPvFuture (RFC 3986
+# §3.2.2) and zone ids (RFC 6874) are refused, because neither is an address
+# this can carry; the error says which form was seen.
+fn parse_ipv6_host(literal: StrView) -> Result<Ipv6Addr, UrlError>
+    if literal.len > 0
+        let first: u8 = literal.get(0)
+        if (first == 'v' or first == 'V') and literal.find_byte('.') < literal.len
+            return Err(UrlError.IpvFutureUnsupported(literal))
+    if literal.find_byte('%') < literal.len
+        return Err(UrlError.ZoneIdUnsupported(literal))
+    match Ipv6Addr.parse(literal)
+        Ok(addr) => Ok(addr)
+        Err(_) => Err(UrlError.BadIpLiteral(literal))
 
 # Validate one component's bytes: every byte allowed for `part`, and every
 # '%' a complete hex triplet.
@@ -709,9 +698,6 @@ fn is_alpha(b: u8) -> bool
 
 fn is_digit_byte(b: u8) -> bool
     b >= '0' and b <= '9'
-
-fn is_hex(b: u8) -> bool
-    is_digit_byte(b) or (b >= 'a' and b <= 'f') or (b >= 'A' and b <= 'F')
 
 fn is_unreserved(b: u8) -> bool
     is_alpha(b) or is_digit_byte(b) or b == '-' or b == '.' or b == '_' or b == '~'
