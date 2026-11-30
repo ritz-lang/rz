@@ -162,6 +162,7 @@ pub fn main() -> i32
 | `timer.ritz` | `ritzlib.timer` | High-performance timing utilities |
 | `toml.ritz` | `ritzlib.toml` | TOML 1.0 core parser and writer: toml_parse, toml_write |
 | `tty.ritz` | `ritzlib.tty` | Terminal detection and whether output should carry colour |
+| `tz.ritz` | `ritzlib.tz` | time zones: TZif v2/v3 files, POSIX TZ rules, local time |
 | `unicode.ritz` | `ritzlib.unicode` | Unicode character properties. |
 | `unicode_categories.ritz` | `ritzlib.unicode_categories` | Unicode General_Category values. |
 | `unicode_normalization.ritz` | `ritzlib.unicode_normalization` | Unicode normalization: NFC, NFD, NFKC, NFKD. |

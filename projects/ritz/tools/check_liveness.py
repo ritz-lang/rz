@@ -100,8 +100,6 @@ RITZLIB_ALLOWLIST = {
     "rand.ritz": "seedable PRNGs for Rythoz's random module, z8's Math.random "
                  "and the fuzzer (AGAST #5237); their first importers land with "
                  "those tasks",
-    "datetime.ritz": "civil-time conversion for Deckard and grab (epic #5188); "
-                     "its first production importers land with them",
     "math/exp.ritz": "the f64 exp/log API; its first production importer "
                      "lands with the interpreters",
     "math/pow.ritz": "the f64 x^y API; its first production importer "
