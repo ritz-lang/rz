@@ -1,0 +1,650 @@
+# rythoz/ast.ritz - the Python 3.15 abstract syntax tree.
+#
+# A tree is built into an append-only generational arena. A node refers to its
+# children by `NodeId` (arena index plus generation), never by pointer, and
+# names and literal spellings live in a text pool the tree owns. Everything a
+# node holds is a copy type, so a node is cheap to read and a handle to a freed
+# node resolves to nothing. The node shapes and field names follow CPython's
+# `ast` module (DESIGN.md §2.4); a parser fills the arena one node at a time.
+#
+# Text is a `TextId` into the pool, not a `StrView` a node carries, so a node
+# cannot outlive the text it names and interning makes equal names share an id.
+# `Ast.text` is the only way back to a `StrView`, and it borrows the tree.
+
+import ritzlib.arena { Arena, handle }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.hashmap { HashMap, hashmap_new }
+import ritzlib.option { Option }
+import ritzlib.ptr { ptr_read }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+# The deepest node chain the parser, this walker and the compiler accept
+# (DESIGN.md §2.3). It is checked before recursing, so hostile input is a named
+# error, never a stack overflow.
+pub const MAX_NEST_DEPTH: i64 = 200
+
+# A handle to one node in an `Ast`. Copy type; the generation must still match
+# the slot for the handle to resolve.
+pub struct NodeId
+    index: i64
+    generation: i64
+
+impl NodeId
+    # The arena slot this handle names.
+    pub fn index(self: NodeId) -> i64
+        self.index
+
+    # The generation its slot must still hold for the handle to resolve.
+    pub fn generation(self: NodeId) -> i64
+        self.generation
+
+# A handle built from its slot index and generation, for a caller that keeps
+# the pair as integers. It resolves only while that slot is live and still
+# holds that generation.
+pub fn node_id(index: i64, generation: i64) -> NodeId
+    NodeId { index: index, generation: generation }
+
+# An interned name or literal spelling. Copy type.
+pub struct TextId
+    index: i64
+
+impl TextId
+    # The pool slot this id names.
+    pub fn index(self: TextId) -> i64
+        self.index
+
+# A run of child node handles in `Ast.seq_items`.
+pub struct Seq
+    start: i64
+    len: i64
+
+# A run of comparison operators in `Ast.op_items`.
+pub struct OpSeq
+    start: i64
+    len: i64
+
+# A run of interned names in `Ast.text_items`.
+pub struct TextSeq
+    start: i64
+    len: i64
+
+# How a name is used: read, bound, or deleted.
+pub enum ExprCtx
+    Load
+    Store
+    Del
+
+# A unary operator.
+pub enum UnaryOp
+    Invert
+    Not
+    UAdd
+    USub
+
+# A binary or augmented-assignment operator.
+pub enum BinaryOp
+    Add
+    Sub
+    Mult
+    MatMult
+    Div
+    Mod
+    Pow
+    LShift
+    RShift
+    BitOr
+    BitXor
+    BitAnd
+    FloorDiv
+
+# A short-circuiting boolean operator.
+pub enum BoolOp
+    And
+    Or
+
+# A comparison operator.
+pub enum CompareOp
+    Eq
+    NotEq
+    Lt
+    LtE
+    Gt
+    GtE
+    In
+    NotIn
+    Is
+    IsNot
+
+# A constant's value. Integer, float, imaginary, string and bytes literals
+# keep their value's text (`TextId`), so a decimal int is never rounded
+# through `i64`; the compiler converts it to the pinned Python int type.
+pub enum Literal
+    NoneLit
+    Bool(bool)
+    Ellipsis
+    Int(TextId)
+    Float(TextId)
+    Imag(TextId)
+    Str(TextId)
+    Bytes(TextId)
+
+# One node of the tree. Field names follow CPython 3.15's `ast`. A list-typed
+# field is a `Seq` of child handles; an optional child or name is a run of
+# zero or one, so a node stays a plain copy type and a pass asks `seq_items`
+# how many it found. Comprehensions carry their kind so the symbol table names
+# the surviving generator-expression scope correctly.
+pub enum Node
+    Module(Seq)
+    ExprStmt(NodeId)
+    Assign
+        targets: Seq
+        value: NodeId
+    AugAssign
+        target: NodeId
+        op: BinaryOp
+        value: NodeId
+    If
+        test: NodeId
+        body: Seq
+        orelse: Seq
+    While
+        test: NodeId
+        body: Seq
+        orelse: Seq
+    For
+        target: NodeId
+        iter: NodeId
+        body: Seq
+        orelse: Seq
+        is_async: bool
+    With
+        items: Seq
+        body: Seq
+        is_async: bool
+    Try
+        body: Seq
+        handlers: Seq
+        orelse: Seq
+        finalbody: Seq
+    FunctionDef
+        name: TextId
+        args: NodeId
+        body: Seq
+        decorators: Seq
+        is_async: bool
+    ClassDef
+        name: TextId
+        bases: Seq
+        keywords: Seq
+        body: Seq
+        decorators: Seq
+    Return
+        value: Seq
+    Raise
+        exc: Seq
+        cause: Seq
+    Import
+        names: Seq
+    ImportFrom
+        module: TextSeq
+        names: Seq
+        level: i64
+    Global
+        names: TextSeq
+    Nonlocal
+        names: TextSeq
+    Pass
+    Break
+    Continue
+    Delete
+        targets: Seq
+    Constant(Literal)
+    Name
+        id: TextId
+        ctx: ExprCtx
+    Unary
+        op: UnaryOp
+        operand: NodeId
+    Binary
+        op: BinaryOp
+        left: NodeId
+        right: NodeId
+    Bool
+        op: BoolOp
+        values: Seq
+    Compare
+        left: NodeId
+        ops: OpSeq
+        comparators: Seq
+    Call
+        func: NodeId
+        args: Seq
+        keywords: Seq
+    Attribute
+        value: NodeId
+        attr: TextId
+        ctx: ExprCtx
+    Subscript
+        value: NodeId
+        slice: NodeId
+        ctx: ExprCtx
+    Slice
+        lower: Seq
+        upper: Seq
+        step: Seq
+    Starred
+        value: NodeId
+        ctx: ExprCtx
+    List
+        elts: Seq
+        ctx: ExprCtx
+    Tuple
+        elts: Seq
+        ctx: ExprCtx
+    Set
+        elts: Seq
+    Dict
+        items: Seq
+    DictEntry
+        key: Seq
+        value: NodeId
+    IfExp
+        test: NodeId
+        body: NodeId
+        orelse: NodeId
+    ListComp
+        elt: NodeId
+        generators: Seq
+    SetComp
+        elt: NodeId
+        generators: Seq
+    DictComp
+        key: NodeId
+        value: NodeId
+        generators: Seq
+    GeneratorExp
+        elt: NodeId
+        generators: Seq
+    Generator
+        target: NodeId
+        iter: NodeId
+        ifs: Seq
+        is_async: bool
+    Lambda
+        args: NodeId
+        body: NodeId
+    NamedExpr
+        target: NodeId
+        value: NodeId
+    Arguments
+        posonlyargs: Seq
+        args: Seq
+        vararg: Seq
+        kwonlyargs: Seq
+        kw_defaults: Seq
+        kwarg: Seq
+        defaults: Seq
+    Arg
+        name: TextId
+    Keyword
+        arg: TextSeq
+        value: NodeId
+    Alias
+        name: TextId
+        asname: TextSeq
+    WithItem
+        context_expr: NodeId
+        optional_vars: Seq
+    ExceptHandler
+        exc_type: Seq
+        name: TextSeq
+        body: Seq
+
+# Why a tree or a walk over it was rejected.
+pub enum AstError
+    DanglingNode(NodeId)          # a child handle whose slot is free or reused
+    Malformed                     # a pool range that does not lie inside its pool
+    DepthExceeded(i64)            # a node chain deeper than MAX_NEST_DEPTH
+
+impl AstError
+    # The diagnostic this error prints; no line, since the holder knows where.
+    pub fn describe(self: AstError) -> String
+        var out: String = string_new()
+        match self
+            DanglingNode(id) =>
+                format_into(@&out, "dangling node id {id.index} (generation {id.generation})")
+            Malformed =>
+                format_into(@&out, "malformed arena range")
+            DepthExceeded(limit) =>
+                format_into(@&out, "nesting exceeds {limit} levels")
+        out
+
+# Interned text. The `StrView`s handed out view the `String` buffers, which
+# never move or change while the pool lives.
+struct TextPool
+    texts: Vec<String>
+
+impl Drop for TextPool
+    # The Vec frees its buffer, not the Strings; move each out so its own
+    # Drop runs once.
+    fn drop(self: @&TextPool)
+        let base: *String = self.texts.as_ptr()
+        let n: i64 = self.texts.len
+        self.texts.len = 0
+        for i in 0..n
+            let kept: String = ptr_read<String>(base + i)
+
+impl TextPool
+    fn new() -> TextPool
+        TextPool { texts: vec_new<String>() }
+
+    # Copy `text` in and return a view of the stored buffer, or None when
+    # the push could not allocate.
+    fn keep(self: @&TextPool, text: StrView) -> Option<StrView>
+        if not self.texts.push(string_from(text))
+            return None
+        let kept: *String = self.texts.get_ptr(self.texts.len - 1)
+        Some(kept.as_view())
+
+    fn len(self: @TextPool) -> i64
+        self.texts.len
+
+    # The view named by `index`, or None when it is not in the pool.
+    fn view(self: @TextPool, index: i64) -> Option<StrView>
+        if index < 0 or index >= self.texts.len
+            return None
+        Some(self.texts[index].as_view())
+
+# One frame of the validation walk. Nested so a caller cannot forge one.
+struct Walk
+    id: NodeId
+    depth: i64
+
+# The arena and the pools a tree's handles point into. Owns every node and
+# every interned byte; dropping it releases all of them.
+pub struct Ast
+    nodes: Arena<Node>
+    seq_items: Vec<NodeId>
+    op_items: Vec<CompareOp>
+    text_items: Vec<TextId>
+    strings: TextPool
+    index: HashMap<StrView, i64>
+
+impl Ast
+    # An empty tree.
+    pub fn new() -> Ast
+        let nodes: Arena<Node> = Arena.new()
+        Ast {
+            nodes: nodes,
+            seq_items: vec_new<NodeId>(),
+            op_items: vec_new<CompareOp>(),
+            text_items: vec_new<TextId>(),
+            strings: TextPool.new(),
+            index: hashmap_new<StrView, i64>()
+        }
+
+    # `text`'s id, copying it into the pool the first time. Equal text always
+    # shares one id, which is what makes two names equal by id. An allocation
+    # failure returns an id `text` resolves to None for.
+    pub fn intern(self: @&Ast, text: StrView) -> TextId
+        match self.index.get(text)
+            Some(at) => TextId { index: at }
+            None =>
+                match self.strings.keep(text)
+                    Some(kept) =>
+                        let at: i64 = self.strings.len() - 1
+                        self.index.insert(kept, at)
+                        TextId { index: at }
+                    None => TextId { index: -1 }
+
+    # The text an id names, or None when the id is not in this tree's pool.
+    # The view lives as long as the tree.
+    pub fn text(self: @Ast, id: TextId) -> Option<StrView>
+        self.strings.view(id.index)
+
+    # Store `node` and return its handle. As with `Vec.push`, a failed
+    # allocation leaves a handle that resolves to None; `validate` reports it.
+    pub fn add(self: @&Ast, node: Node) -> NodeId
+        let h = self.nodes.alloc(node)
+        NodeId { index: h.index(), generation: h.generation() }
+
+    # The node `id` names, or None once its slot was freed or reused.
+    pub fn get(self: @Ast, id: NodeId) -> Option<@Node>
+        match self.nodes.get(handle<Node>(id.index, id.generation))
+            Some(node) => Some(node)
+            None => None
+
+    # Free the node `id` names and hand it to the caller. A subtree that still
+    # refers to it is now dangling; only a tree nobody walks can be cut.
+    pub fn free(self: @&Ast, id: NodeId) -> Option<Node>
+        self.nodes.free(handle<Node>(id.index, id.generation))
+
+    # How many slots currently hold a node.
+    pub fn len(self: @Ast) -> i64
+        self.nodes.len()
+
+    # Record `items` as one child run and return its handle.
+    pub fn seq(self: @&Ast, items: [NodeId]) -> Seq
+        let start: i64 = self.seq_items.len
+        for item in items
+            self.seq_items.push(item)
+        Seq { start: start, len: items.len }
+
+    # The children `seq` names, or None when the range is not in this tree.
+    pub fn seq_items(self: @Ast, seq: Seq) -> Option<[NodeId]>
+        if seq.start < 0 or seq.start > self.seq_items.len or seq.len < 0 or
+                seq.len > self.seq_items.len - seq.start
+            return None
+        Some(self.seq_items[seq.start..seq.start + seq.len])
+
+    # Record `ops` as one operator run and return its handle.
+    pub fn op_seq(self: @&Ast, ops: [CompareOp]) -> OpSeq
+        let start: i64 = self.op_items.len
+        for op in ops
+            self.op_items.push(op)
+        OpSeq { start: start, len: ops.len }
+
+    # The operators `seq` names, or None when the range is not in this tree.
+    pub fn op_items(self: @Ast, seq: OpSeq) -> Option<[CompareOp]>
+        if seq.start < 0 or seq.start > self.op_items.len or seq.len < 0 or
+                seq.len > self.op_items.len - seq.start
+            return None
+        Some(self.op_items[seq.start..seq.start + seq.len])
+
+    # Record `names` as one name run and return its handle.
+    pub fn text_seq(self: @&Ast, names: [TextId]) -> TextSeq
+        let start: i64 = self.text_items.len
+        for name in names
+            self.text_items.push(name)
+        TextSeq { start: start, len: names.len }
+
+    # The names `seq` names, or None when the range is not in this tree.
+    pub fn text_items(self: @Ast, seq: TextSeq) -> Option<[TextId]>
+        if seq.start < 0 or seq.start > self.text_items.len or seq.len < 0 or
+                seq.len > self.text_items.len - seq.start
+            return None
+        Some(self.text_items[seq.start..seq.start + seq.len])
+
+    # Check `root` and everything it reaches: every handle resolves, every
+    # pool range lies inside its pool, and no chain is deeper than
+    # MAX_NEST_DEPTH. The walk keeps its own stack, so a deep tree costs heap,
+    # not the call stack.
+    pub fn validate(self: @Ast, root: NodeId) -> Result<(), AstError>
+        var stack: Vec<Walk> = vec_new<Walk>()
+        stack.push(Walk { id: root, depth: 1 })
+        while stack.len > 0
+            let frame: Walk = stack.pop()
+            if frame.depth > MAX_NEST_DEPTH
+                return Err(AstError.DepthExceeded(MAX_NEST_DEPTH))
+            let node: @Node = match self.get(frame.id)
+                Some(n) => n
+                None => return Err(AstError.DanglingNode(frame.id))
+            self.push_children(node, @&stack, frame.depth + 1)?
+        Ok(())
+
+    # Append every structural child of `node` to `out` at `depth`. Range
+    # handles are checked, so this is also the malformed-pool guard.
+    fn push_children(self: @Ast, node: @Node, out: @&Vec<Walk>, depth: i64) -> Result<(), AstError>
+        match node
+            Module(body) => self.walk_seq(body, out, depth)?
+            ExprStmt(value) => out.push(Walk { id: value, depth: depth })
+            Assign { targets, value } =>
+                self.walk_seq(targets, out, depth)?
+                out.push(Walk { id: value, depth: depth })
+            AugAssign { target, op, value } =>
+                out.push(Walk { id: target, depth: depth })
+                out.push(Walk { id: value, depth: depth })
+            If { test, body, orelse } =>
+                out.push(Walk { id: test, depth: depth })
+                self.walk_seq(body, out, depth)?
+                self.walk_seq(orelse, out, depth)?
+            While { test, body, orelse } =>
+                out.push(Walk { id: test, depth: depth })
+                self.walk_seq(body, out, depth)?
+                self.walk_seq(orelse, out, depth)?
+            For { target, iter, body, orelse, is_async } =>
+                out.push(Walk { id: target, depth: depth })
+                out.push(Walk { id: iter, depth: depth })
+                self.walk_seq(body, out, depth)?
+                self.walk_seq(orelse, out, depth)?
+            With { items, body, is_async } =>
+                self.walk_seq(items, out, depth)?
+                self.walk_seq(body, out, depth)?
+            Try { body, handlers, orelse, finalbody } =>
+                self.walk_seq(body, out, depth)?
+                self.walk_seq(handlers, out, depth)?
+                self.walk_seq(orelse, out, depth)?
+                self.walk_seq(finalbody, out, depth)?
+            FunctionDef { name, args, body, decorators, is_async } =>
+                out.push(Walk { id: args, depth: depth })
+                self.walk_seq(decorators, out, depth)?
+                self.walk_seq(body, out, depth)?
+            ClassDef { name, bases, keywords, body, decorators } =>
+                self.walk_seq(bases, out, depth)?
+                self.walk_seq(keywords, out, depth)?
+                self.walk_seq(decorators, out, depth)?
+                self.walk_seq(body, out, depth)?
+            Return { value } => self.walk_seq(value, out, depth)?
+            Raise { exc, cause } =>
+                self.walk_seq(exc, out, depth)?
+                self.walk_seq(cause, out, depth)?
+            Import { names } => self.walk_seq(names, out, depth)?
+            ImportFrom { module, names, level } =>
+                let _ = self.text_items(module)
+                self.walk_seq(names, out, depth)?
+            Global { names } =>
+                let _ = self.text_items(names)
+            Nonlocal { names } =>
+                let _ = self.text_items(names)
+            Pass => pass
+            Break => pass
+            Continue => pass
+            Delete { targets } => self.walk_seq(targets, out, depth)?
+            Constant(lit) => self.walk_literal(lit)?
+            Name { id, ctx } => pass
+            Unary { op, operand } => out.push(Walk { id: operand, depth: depth })
+            Binary { op, left, right } =>
+                out.push(Walk { id: left, depth: depth })
+                out.push(Walk { id: right, depth: depth })
+            Bool { op, values } => self.walk_seq(values, out, depth)?
+            Compare { left, ops, comparators } =>
+                let _ = self.op_items(ops)
+                out.push(Walk { id: left, depth: depth })
+                self.walk_seq(comparators, out, depth)?
+            Call { func, args, keywords } =>
+                out.push(Walk { id: func, depth: depth })
+                self.walk_seq(args, out, depth)?
+                self.walk_seq(keywords, out, depth)?
+            Attribute { value, attr, ctx } =>
+                out.push(Walk { id: value, depth: depth })
+            Subscript { value, slice, ctx } =>
+                out.push(Walk { id: value, depth: depth })
+                out.push(Walk { id: slice, depth: depth })
+            Slice { lower, upper, step } =>
+                self.walk_seq(lower, out, depth)?
+                self.walk_seq(upper, out, depth)?
+                self.walk_seq(step, out, depth)?
+            Starred { value, ctx } => out.push(Walk { id: value, depth: depth })
+            List { elts, ctx } => self.walk_seq(elts, out, depth)?
+            Tuple { elts, ctx } => self.walk_seq(elts, out, depth)?
+            Set { elts } => self.walk_seq(elts, out, depth)?
+            Dict { items } => self.walk_seq(items, out, depth)?
+            DictEntry { key, value } =>
+                self.walk_seq(key, out, depth)?
+                out.push(Walk { id: value, depth: depth })
+            IfExp { test, body, orelse } =>
+                out.push(Walk { id: test, depth: depth })
+                out.push(Walk { id: body, depth: depth })
+                out.push(Walk { id: orelse, depth: depth })
+            ListComp { elt, generators } =>
+                out.push(Walk { id: elt, depth: depth })
+                self.walk_seq(generators, out, depth)?
+            SetComp { elt, generators } =>
+                out.push(Walk { id: elt, depth: depth })
+                self.walk_seq(generators, out, depth)?
+            DictComp { key, value, generators } =>
+                out.push(Walk { id: key, depth: depth })
+                out.push(Walk { id: value, depth: depth })
+                self.walk_seq(generators, out, depth)?
+            GeneratorExp { elt, generators } =>
+                out.push(Walk { id: elt, depth: depth })
+                self.walk_seq(generators, out, depth)?
+            Generator { target, iter, ifs, is_async } =>
+                out.push(Walk { id: target, depth: depth })
+                out.push(Walk { id: iter, depth: depth })
+                self.walk_seq(ifs, out, depth)?
+            Lambda { args, body } =>
+                out.push(Walk { id: args, depth: depth })
+                out.push(Walk { id: body, depth: depth })
+            NamedExpr { target, value } =>
+                out.push(Walk { id: target, depth: depth })
+                out.push(Walk { id: value, depth: depth })
+            Arguments { posonlyargs, args, vararg, kwonlyargs, kw_defaults, kwarg, defaults } =>
+                self.walk_seq(posonlyargs, out, depth)?
+                self.walk_seq(args, out, depth)?
+                self.walk_seq(vararg, out, depth)?
+                self.walk_seq(kwonlyargs, out, depth)?
+                self.walk_seq(kw_defaults, out, depth)?
+                self.walk_seq(kwarg, out, depth)?
+                self.walk_seq(defaults, out, depth)?
+            Arg { name } => pass
+            Keyword { arg, value } =>
+                let _ = self.text_items(arg)
+                out.push(Walk { id: value, depth: depth })
+            Alias { name, asname } =>
+                let _ = self.text_items(asname)
+            WithItem { context_expr, optional_vars } =>
+                out.push(Walk { id: context_expr, depth: depth })
+                self.walk_seq(optional_vars, out, depth)?
+            ExceptHandler { exc_type, name, body } =>
+                self.walk_seq(exc_type, out, depth)?
+                let _ = self.text_items(name)
+                self.walk_seq(body, out, depth)?
+        Ok(())
+
+    fn walk_seq(self: @Ast, seq: Seq, out: @&Vec<Walk>, depth: i64) -> Result<(), AstError>
+        match self.seq_items(seq)
+            Some(items) =>
+                for item in items
+                    out.push(Walk { id: item, depth: depth })
+            None => return Err(AstError.Malformed)
+        Ok(())
+
+    fn walk_literal(self: @Ast, lit: Literal) -> Result<(), AstError>
+        match lit
+            Int(id) => self.require_text(id)
+            Float(id) => self.require_text(id)
+            Imag(id) => self.require_text(id)
+            Str(id) => self.require_text(id)
+            Bytes(id) => self.require_text(id)
+            NoneLit => Ok(())
+            Bool(_) => Ok(())
+            Ellipsis => Ok(())
+
+    # Ok when `id` names pool text, Malformed otherwise.
+    fn require_text(self: @Ast, id: TextId) -> Result<(), AstError>
+        match self.text(id)
+            Some(_) => Ok(())
+            None => Err(AstError.Malformed)

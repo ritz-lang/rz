@@ -1,0 +1,1190 @@
+# rythoz/symtable.ritz - CPython-compatible symbol tables over the AST.
+#
+# Two passes, as CPython's `symtable.c` does. The first walks the tree and
+# records, per lexical block, every name it binds, uses, imports, declares
+# global or nonlocal, and every nested block (module, function, lambda, class,
+# comprehension). The second resolves each name to free, local, cell, global
+# implicit or global explicit, propagating free variables upward and turning a
+# capturing local into a cell; a non-generator comprehension is inlined into
+# its parent (PEP 709), and a class gives its methods no closure except the
+# implicit `__class__` cell that `super` and `__class__` need.
+#
+# The result is a `SymTable` of blocks and `Symbol`s whose accessors answer
+# the same questions as Python's `symtable` module. `render` prints a stable
+# textual table; the golden files under test/ast/goldens are generated from
+# the pinned CPython 3.15.2 by tools/gen_symtable_goldens.py, so a fixture's
+# tree is checked against CPython's own answer.
+
+import ritzlib.cmp { Ordering }
+import ritzlib.gvec { Vec, vec_new, vec_with_cap }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import lib.ast { Ast, ExprCtx, MAX_NEST_DEPTH, Node, NodeId, Seq, TextId, TextSeq }
+
+# The kind of a lexical block. CPython reports lambdas and comprehensions as
+# functions through the public `symtable` API and keeps the distinction
+# internally, which is what this enum does.
+pub enum ScopeKind
+    Module
+    Function
+    Lambda
+    Class
+    Comprehension
+
+# A symbol's resolved scope, mirroring CPython's FREE/LOCAL/GLOBAL_IMPLICIT/
+# GLOBAL_EXPLICIT/CELL classification. `Unresolved` exists only while the tree
+# is still being built.
+pub enum BindingScope
+    Unresolved
+    Free
+    Local
+    GlobalImplicit
+    GlobalExplicit
+    Cell
+
+# A handle to one block in a `SymTable`.
+pub struct ScopeId
+    index: i64
+
+impl ScopeId
+    # The block's slot in the table.
+    pub fn index(self: ScopeId) -> i64
+        self.index
+
+# What a name is in one block: its bound or free resolution plus the raw facts
+# the first pass recorded.
+pub struct Symbol
+    name: TextId
+    resolution: BindingScope
+    used: bool
+    local: bool            # assigned, defined, deleted or a for/with target
+    param: bool
+    import_: bool
+    global_: bool
+    nonlocal_: bool
+    comp_iter: bool        # an inlined comprehension's iteration variable
+    comp_cell: bool        # a cell because a comprehension's nested scope captured it
+    free_class: bool       # a class local a method names
+    namespace: bool        # the name of a nested function or class
+    module_scope: bool
+
+impl Symbol
+    # The symbol's name.
+    pub fn name(self: @Symbol) -> TextId
+        self.name
+
+    # The resolved scope classification of the name.
+    pub fn resolution(self: @Symbol) -> BindingScope
+        self.resolution
+
+    # True when the name is local to its block (a local or a cell).
+    pub fn is_local(self: @Symbol) -> bool
+        match self.resolution
+            Local => true
+            Cell => true
+            _ => self.module_scope and self.is_bound()
+
+    # True when the name is a global in its block: implicit when nothing
+    # encloses it, explicit when a `global` statement declares it.
+    pub fn is_global(self: @Symbol) -> bool
+        match self.resolution
+            GlobalImplicit => true
+            GlobalExplicit => true
+            _ => self.module_scope and self.is_bound()
+
+    # True when a `nonlocal` statement declared the name.
+    pub fn is_nonlocal(self: @Symbol) -> bool
+        self.nonlocal_
+
+    # True when the name is referenced here but bound in an enclosing block.
+    pub fn is_free(self: @Symbol) -> bool
+        self.resolution == BindingScope.Free
+
+    # True when the name is a cell: a local an enclosed block captures.
+    pub fn is_cell(self: @Symbol) -> bool
+        self.resolution == BindingScope.Cell
+
+    # True when an import statement bound the name.
+    pub fn is_imported(self: @Symbol) -> bool
+        self.import_
+
+    # True when the name is a parameter.
+    pub fn is_parameter(self: @Symbol) -> bool
+        self.param
+
+    # True when the name is assigned (not merely a parameter or import).
+    pub fn is_assigned(self: @Symbol) -> bool
+        self.local
+
+    # True when the block reads the name.
+    pub fn is_referenced(self: @Symbol) -> bool
+        self.used
+
+    # True when the name introduces a nested function or class namespace.
+    pub fn is_namespace(self: @Symbol) -> bool
+        self.namespace
+
+    # True when the name is an inlined comprehension's iteration variable.
+    pub fn is_comp_iter(self: @Symbol) -> bool
+        self.comp_iter
+
+    # True when the name is a cell an inlined comprehension's nested scope
+    # captured.
+    pub fn is_comp_cell(self: @Symbol) -> bool
+        self.comp_cell
+
+    # True when a method names a local of the enclosing class block.
+    pub fn is_free_class(self: @Symbol) -> bool
+        self.free_class
+
+    fn is_bound(self: @Symbol) -> bool
+        self.local or self.param or self.import_
+
+# One lexical block. Its `symbols` are in first-seen order; `render` sorts
+# them, as CPython's `get_identifiers` does.
+pub struct Scope
+    kind: ScopeKind
+    name: Option<TextId>
+    parent: Option<ScopeId>
+    children: Vec<ScopeId>
+    symbols: Vec<Symbol>
+    is_generator: bool
+    needs_class_closure: bool
+
+impl Scope
+    # The block's kind.
+    pub fn kind(self: @Scope) -> ScopeKind
+        self.kind
+
+    # The block's name; a module has none.
+    pub fn name(self: @Scope) -> Option<TextId>
+        self.name
+
+    # The block that encloses this one; the module has none.
+    pub fn parent(self: @Scope) -> Option<ScopeId>
+        self.parent
+
+    # The blocks nested directly in this one, in source order. A generated
+    # comprehension is not here: analysis inlines it into its parent.
+    pub fn children(self: @Scope) -> [ScopeId]
+        self.children[0..self.children.len]
+
+    # Every symbol, in first-seen order.
+    pub fn symbols(self: @Scope) -> [Symbol]
+        self.symbols[0..self.symbols.len]
+
+    # The symbol named `name`, or None.
+    pub fn find(self: @Scope, name: TextId) -> Option<@Symbol>
+        for i in 0..self.symbols.len
+            if self.symbols[i].name.index() == name.index()
+                return Some(@self.symbols[i])
+        None
+
+    # True when the first pass saw this as a generator expression. Only a
+    # generator survives analysis as its own block; the others are inlined.
+    pub fn is_generator(self: @Scope) -> bool
+        self.is_generator
+
+    # True when methods of this class need the implicit `__class__` cell
+    # because one names `__class__` or calls zero-argument `super`.
+    pub fn needs_class_closure(self: @Scope) -> bool
+        self.needs_class_closure
+
+# How a `global` or `nonlocal` statement conflicts with an earlier use of the
+# name in the same block. Every one is CPython's SyntaxError.
+pub enum DeclConflict
+    GlobalAfterParameter
+    GlobalAfterUse
+    GlobalAfterAssign
+    NonlocalAfterParameter
+    NonlocalAfterUse
+    NonlocalAfterAssign
+
+# Why analysing a tree failed. A malformed tree is a caller bug; the rest are
+# the SyntaxErrors CPython's symbol-table pass reports.
+pub enum SymError
+    DanglingNode(NodeId)
+    Malformed
+    DepthExceeded(i64)
+    NotAModule
+    NonlocalAtModule(TextId)
+    NoBindingForNonlocal(TextId)
+    NonlocalAndGlobal(TextId)
+    DeclaredAfterUse(TextId, DeclConflict)
+    NamedExprInIterable
+    NamedExprInClass(TextId)
+
+impl SymError
+    # The diagnostic this error prints, with the offending name rendered from
+    # `ast`.
+    pub fn describe(self: SymError, ast: @Ast) -> String
+        var out: String = string_new()
+        match self
+            DanglingNode(id) =>
+                format_into(@&out, "dangling node id {id.index}")
+            Malformed =>
+                format_into(@&out, "malformed arena range")
+            DepthExceeded(limit) =>
+                format_into(@&out, "nesting exceeds {limit} levels")
+            NotAModule =>
+                format_into(@&out, "the root node is not a module")
+            NonlocalAtModule(name) =>
+                let shown: StrView = text_of(ast, name)
+                format_into(@&out, "nonlocal declaration not allowed at module level: {shown}")
+            NoBindingForNonlocal(name) =>
+                let shown: StrView = text_of(ast, name)
+                format_into(@&out, "no binding for nonlocal '{shown}' found")
+            NonlocalAndGlobal(name) =>
+                let shown: StrView = text_of(ast, name)
+                format_into(@&out, "name '{shown}' is nonlocal and global")
+            DeclaredAfterUse(name, conflict) =>
+                let shown: StrView = text_of(ast, name)
+                let why: StrView = conflict_message(conflict)
+                format_into(@&out, "name '{shown}' {why}")
+            NamedExprInIterable =>
+                format_into(@&out, "assignment expression in a comprehension iterable")
+            NamedExprInClass(name) =>
+                let shown: StrView = text_of(ast, name)
+                format_into(@&out, "assignment expression in a class comprehension: {shown}")
+        out
+
+# Which conflict a declaration is, for a global or a nonlocal statement.
+fn conflict_after(is_global: bool, when_global: DeclConflict,
+                  when_nonlocal: DeclConflict) -> DeclConflict
+    if is_global then when_global else when_nonlocal
+
+# The phrase a declaration conflict adds after the quoted name.
+fn conflict_message(conflict: DeclConflict) -> StrView
+    match conflict
+        GlobalAfterParameter => "is parameter and global"
+        GlobalAfterUse => "is used prior to global declaration"
+        GlobalAfterAssign => "is assigned to before global declaration"
+        NonlocalAfterParameter => "is parameter and nonlocal"
+        NonlocalAfterUse => "is used prior to nonlocal declaration"
+        NonlocalAfterAssign => "is assigned to before nonlocal declaration"
+
+# A text's content, or the empty view while a malformed id is rendered. Only a
+# tree with a bad id reaches the fallback, and `validate` rejects it earlier.
+fn text_of(ast: @Ast, id: TextId) -> StrView
+    ast.text(id).unwrap_or("")
+
+# A set of interned names. Scope-sized, so a linear scan beats a hash table's
+# allocation; the comparison is an integer identity because names are interned.
+struct NameSet
+    items: Vec<TextId>
+
+impl NameSet
+    fn new() -> NameSet
+        NameSet { items: vec_new<TextId>() }
+
+    fn contains(self: @NameSet, name: TextId) -> bool
+        for item in self.items
+            if item.index() == name.index()
+                return true
+        false
+
+    # Add `name`; returns false when it was already there.
+    fn add(self: @&NameSet, name: TextId) -> bool
+        if self.contains(name)
+            return false
+        self.items.push(name)
+        true
+
+    # Remove `name`; returns true when it was there.
+    fn discard(self: @&NameSet, name: TextId) -> bool
+        for i in 0..self.items.len
+            if self.items[i].index() == name.index()
+                let _ = self.items.remove(i)
+                return true
+        false
+
+    fn clone(self: @NameSet) -> NameSet
+        var out: NameSet = NameSet.new()
+        for item in self.items
+            out.items.push(item)
+        out
+
+    fn union_from(self: @&NameSet, other: @NameSet)
+        for item in other.items
+            let _ = self.add(item)
+
+# Names the analysis needs but no fixture spells: the class closure and the
+# class-body helpers CPython seeds every class block with.
+struct Special
+    class_: TextId
+    classdict: TextId
+    conditional_annotations: TextId
+
+impl Special
+    fn init(ast: @&Ast) -> Special
+        Special {
+            class_: ast.intern("__class__"),
+            classdict: ast.intern("__classdict__"),
+            conditional_annotations: ast.intern("__conditional_annotations__")
+        }
+
+# What an add_def records.
+enum DefKind
+    Local
+    Param
+    Import
+    Global
+    Nonlocal
+
+# The first-pass builder: the block stack, the current block, and the two
+# comprehension flags the CPython visitor carries.
+struct Builder
+    scopes: Vec<Scope>
+    current: ScopeId
+    comp_iter_target: bool
+    comp_iter_expr: i64
+    root: ScopeId
+
+impl Builder
+    fn new() -> Builder
+        var scopes: Vec<Scope> = vec_new<Scope>()
+        let root: ScopeId = ScopeId { index: 0 }
+        scopes.push(Scope {
+            kind: ScopeKind.Module,
+            name: None,
+            parent: None,
+            children: vec_new<ScopeId>(),
+            symbols: vec_new<Symbol>(),
+            is_generator: false,
+            needs_class_closure: false
+        })
+        Builder {
+            scopes: scopes,
+            current: root,
+            comp_iter_target: false,
+            comp_iter_expr: 0,
+            root: root
+        }
+
+    # Build the block tree from `root`, which must be a module.
+    fn run(self: @&Builder, ast: @&Ast, root: NodeId) -> Result<(), SymError>
+        match ast.get(root)
+            Some(node) =>
+                match node
+                    Module(body) => self.visit_seq(ast, body, 1)
+                    _ => Err(SymError.NotAModule)
+            None => Err(SymError.DanglingNode(root))
+
+    # ========================================================================
+    # The first pass: record facts into the block tree
+    # ========================================================================
+
+    fn enter(self: @&Builder, kind: ScopeKind, name: Option<TextId>, is_generator: bool) -> ScopeId
+        let id: ScopeId = ScopeId { index: self.scopes.len }
+        self.scopes.push(Scope {
+            kind: kind,
+            name: name,
+            parent: Some(self.current),
+            children: vec_new<ScopeId>(),
+            symbols: vec_new<Symbol>(),
+            is_generator: is_generator,
+            needs_class_closure: false
+        })
+        self.scopes[self.current.index].children.push(id)
+        self.current = id
+        id
+
+    fn exit(self: @&Builder)
+        match self.scopes[self.current.index].parent
+            Some(parent) => self.current = parent
+            None => pass
+
+    fn is_function_like(self: @Builder, kind: ScopeKind) -> bool
+        match kind
+            Function => true
+            Lambda => true
+            Comprehension => true
+            Module => false
+            Class => false
+
+    fn find_symbol(self: @Builder, scope: ScopeId, name: TextId) -> Option<i64>
+        for i in 0..self.scopes[scope.index].symbols.len
+            if self.scopes[scope.index].symbols[i].name.index() == name.index()
+                return Some(i)
+        None
+
+    fn find_or_add(self: @&Builder, scope: ScopeId, name: TextId) -> i64
+        match self.find_symbol(scope, name)
+            Some(at) => at
+            None =>
+                let module_scope: bool = self.scopes[scope.index].kind == ScopeKind.Module
+                self.scopes[scope.index].symbols.push(Symbol {
+                    name: name,
+                    resolution: BindingScope.Unresolved,
+                    used: false,
+                    local: false,
+                    param: false,
+                    import_: false,
+                    global_: false,
+                    nonlocal_: false,
+                    comp_iter: false,
+                    comp_cell: false,
+                    free_class: false,
+                    namespace: false,
+                    module_scope: module_scope
+                })
+                self.scopes[scope.index].symbols.len - 1
+
+    fn add_def_in(self: @&Builder, scope: ScopeId, name: TextId, kind: DefKind)
+        let at: i64 = self.find_or_add(scope, name)
+        var sym: Symbol = self.scopes[scope.index].symbols[at]
+        match kind
+            Local => sym.local = true
+            Param => sym.param = true
+            Import => sym.import_ = true
+            Global => sym.global_ = true
+            Nonlocal => sym.nonlocal_ = true
+        if self.comp_iter_target and scope.index == self.current.index
+            sym.comp_iter = true
+        self.scopes[scope.index].symbols[at] = sym
+
+    fn add_def(self: @&Builder, name: TextId, kind: DefKind)
+        self.add_def_in(self.current, name, kind)
+
+    fn add_use(self: @&Builder, name: TextId)
+        let at: i64 = self.find_or_add(self.current, name)
+        var sym: Symbol = self.scopes[self.current.index].symbols[at]
+        sym.used = true
+        self.scopes[self.current.index].symbols[at] = sym
+
+    fn mark_namespace(self: @&Builder, name: TextId)
+        let at: i64 = self.find_or_add(self.current, name)
+        var sym: Symbol = self.scopes[self.current.index].symbols[at]
+        sym.namespace = true
+        self.scopes[self.current.index].symbols[at] = sym
+
+    fn visit_seq(self: @&Builder, ast: @&Ast, seq: Seq, depth: i64) -> Result<(), SymError>
+        match ast.seq_items(seq)
+            Some(items) =>
+                for item in items
+                    self.visit(ast, item, depth)?
+            None => return Err(SymError.Malformed)
+        Ok(())
+
+    fn visit_name(self: @&Builder, ast: @&Ast, name: TextId, ctx: ExprCtx) -> Result<(), SymError>
+        match ctx
+            Load =>
+                self.add_use(name)
+                let kind: ScopeKind = self.scopes[self.current.index].kind
+                if self.is_function_like(kind) and text_of(ast, name).eq("super")
+                    self.add_use(ast.intern("__class__"))
+            Store => self.add_def(name, DefKind.Local)
+            Del => self.add_def(name, DefKind.Local)
+        Ok(())
+
+    fn visit_function(self: @&Builder, ast: @&Ast, name: TextId, args: NodeId, body: Seq,
+                      decorators: Seq, depth: i64) -> Result<(), SymError>
+        self.add_def(name, DefKind.Local)
+        self.mark_namespace(name)
+        self.visit_defaults(ast, args, depth)?
+        self.visit_seq(ast, decorators, depth)?
+        let _ = self.enter(ScopeKind.Function, Some(name), false)
+        self.visit_arguments(ast, args, depth)?
+        self.visit_seq(ast, body, depth)?
+        self.exit()
+        Ok(())
+
+    fn visit_class(self: @&Builder, ast: @&Ast, name: TextId, bases: Seq, keywords: Seq,
+                   body: Seq, decorators: Seq, depth: i64) -> Result<(), SymError>
+        self.add_def(name, DefKind.Local)
+        self.mark_namespace(name)
+        self.visit_seq(ast, decorators, depth)?
+        self.visit_seq(ast, bases, depth)?
+        self.visit_seq(ast, keywords, depth)?
+        let _ = self.enter(ScopeKind.Class, Some(name), false)
+        self.visit_seq(ast, body, depth)?
+        self.exit()
+        Ok(())
+
+    fn visit_lambda(self: @&Builder, ast: @&Ast, args: NodeId, body: NodeId,
+                     depth: i64) -> Result<(), SymError>
+        self.visit_defaults(ast, args, depth)?
+        let _ = self.enter(ScopeKind.Lambda, Some(ast.intern("<lambda>")), false)
+        self.visit_arguments(ast, args, depth)?
+        self.visit(ast, body, depth)?
+        self.exit()
+        Ok(())
+
+    # Defaults and keyword defaults are evaluated in the enclosing block,
+    # before the new one exists.
+    fn visit_defaults(self: @&Builder, ast: @&Ast, arguments_id: NodeId,
+                       depth: i64) -> Result<(), SymError>
+        match ast.get(arguments_id)
+            Some(node) =>
+                match node
+                    Arguments { posonlyargs, args, vararg, kwonlyargs, kw_defaults,
+                                kwarg, defaults } =>
+                        self.visit_seq(ast, defaults, depth)?
+                        self.visit_seq(ast, kw_defaults, depth)
+                    _ => Err(SymError.Malformed)
+            None => Err(SymError.DanglingNode(arguments_id))
+
+    fn visit_arguments(self: @&Builder, ast: @&Ast, arguments_id: NodeId,
+                        depth: i64) -> Result<(), SymError>
+        match ast.get(arguments_id)
+            Some(node) =>
+                match node
+                    Arguments { posonlyargs, args, vararg, kwonlyargs, kw_defaults,
+                                kwarg, defaults } =>
+                        self.add_param_seq(ast, posonlyargs)?
+                        self.add_param_seq(ast, args)?
+                        self.add_param_seq(ast, kwonlyargs)?
+                        self.add_param_seq(ast, vararg)?
+                        self.add_param_seq(ast, kwarg)
+                    _ => Err(SymError.Malformed)
+            None => Err(SymError.DanglingNode(arguments_id))
+
+    fn add_param_seq(self: @&Builder, ast: @&Ast, seq: Seq) -> Result<(), SymError>
+        match ast.seq_items(seq)
+            Some(items) =>
+                for item in items
+                    self.add_param(ast, item)?
+            None => return Err(SymError.Malformed)
+        Ok(())
+
+    fn add_param(self: @&Builder, ast: @&Ast, arg: NodeId) -> Result<(), SymError>
+        match ast.get(arg)
+            Some(node) =>
+                match node
+                    Arg { name } =>
+                        self.add_def(name, DefKind.Param)
+                        Ok(())
+                    _ => Err(SymError.Malformed)
+            None => Err(SymError.DanglingNode(arg))
+
+    fn visit_alias(self: @&Builder, ast: @&Ast, name: TextId, asname: TextSeq)
+        let written: TextId = match ast.text_items(asname)
+            Some(items) =>
+                if items.len == 1 then items[0] else name
+            None => name
+        let text: StrView = text_of(ast, written)
+        if text.eq("*")
+            return
+        let dot: i64 = text.find_byte('.')
+        let store: TextId = if dot < text.len then ast.intern(text.take(dot)) else written
+        self.add_def(store, DefKind.Import)
+
+    fn visit_global(self: @&Builder, ast: @&Ast, names: TextSeq) -> Result<(), SymError>
+        match ast.text_items(names)
+            Some(items) =>
+                for name in items
+                    self.check_declaration(ast, name, true)?
+                    self.add_def(name, DefKind.Global)
+            None => return Err(SymError.Malformed)
+        Ok(())
+
+    fn visit_nonlocal(self: @&Builder, ast: @&Ast, names: TextSeq) -> Result<(), SymError>
+        match ast.text_items(names)
+            Some(items) =>
+                for name in items
+                    self.check_declaration(ast, name, false)?
+                    self.add_def(name, DefKind.Nonlocal)
+            None => return Err(SymError.Malformed)
+        Ok(())
+
+    # A `global`/`nonlocal` after a parameter, a use or an assignment is the
+    # SyntaxError CPython reports.
+    fn check_declaration(self: @&Builder, ast: @&Ast, name: TextId,
+                         is_global: bool) -> Result<(), SymError>
+        match self.find_symbol(self.current, name)
+            Some(at) =>
+                let sym: Symbol = self.scopes[self.current.index].symbols[at]
+                if sym.param
+                    let why: DeclConflict = conflict_after(
+                        is_global,
+                        DeclConflict.GlobalAfterParameter,
+                        DeclConflict.NonlocalAfterParameter)
+                    return Err(SymError.DeclaredAfterUse(name, why))
+                if sym.used
+                    let why: DeclConflict = conflict_after(
+                        is_global,
+                        DeclConflict.GlobalAfterUse,
+                        DeclConflict.NonlocalAfterUse)
+                    return Err(SymError.DeclaredAfterUse(name, why))
+                if sym.local
+                    let why: DeclConflict = conflict_after(
+                        is_global,
+                        DeclConflict.GlobalAfterAssign,
+                        DeclConflict.NonlocalAfterAssign)
+                    return Err(SymError.DeclaredAfterUse(name, why))
+            None => pass
+        Ok(())
+
+    # A comprehension: the outermost iterable is evaluated where the
+    # comprehension appears; everything else runs in a new block whose first
+    # parameter is ".0", the iterator.
+    fn visit_comp(self: @&Builder, ast: @&Ast, key: NodeId, value: Option<NodeId>,
+                  generators: Seq, is_generator: bool, kind_name: StrView,
+                  depth: i64) -> Result<(), SymError>
+        let gens: [NodeId] = match ast.seq_items(generators)
+            Some(items) => items
+            None => return Err(SymError.Malformed)
+        if gens.len == 0
+            return Err(SymError.Malformed)
+        let outer_id: NodeId = gens[0]
+        var outer_iter: NodeId = outer_id
+        var outer_target: NodeId = outer_id
+        var outer_ifs: Seq = Seq { start: 0, len: 0 }
+        match ast.get(outer_id)
+            Some(node) =>
+                match node
+                    Generator { target, iter, ifs, is_async } =>
+                        outer_iter = iter
+                        outer_target = target
+                        outer_ifs = ifs
+                    _ => return Err(SymError.Malformed)
+            None => return Err(SymError.DanglingNode(outer_id))
+
+        self.comp_iter_expr += 1
+        self.visit(ast, outer_iter, depth)?
+        self.comp_iter_expr -= 1
+
+        let _ = self.enter(ScopeKind.Comprehension, Some(ast.intern(kind_name)), is_generator)
+        self.add_def(ast.intern(".0"), DefKind.Param)
+        self.comp_iter_target = true
+        self.visit(ast, outer_target, depth)?
+        self.comp_iter_target = false
+        self.visit_seq(ast, outer_ifs, depth)?
+
+        for i in 1..gens.len
+            match ast.get(gens[i])
+                Some(extra) =>
+                    match extra
+                        Generator { target, iter, ifs, is_async } =>
+                            self.comp_iter_target = true
+                            self.visit(ast, target, depth)?
+                            self.comp_iter_target = false
+                            self.comp_iter_expr += 1
+                            self.visit(ast, iter, depth)?
+                            self.comp_iter_expr -= 1
+                            self.visit_seq(ast, ifs, depth)?
+                        _ => return Err(SymError.Malformed)
+                None => return Err(SymError.DanglingNode(gens[i]))
+
+        match value
+            Some(dict_value) =>
+                self.visit(ast, dict_value, depth)?
+                self.visit(ast, key, depth)?
+            None => self.visit(ast, key, depth)?
+        self.exit()
+        Ok(())
+
+    # A named expression binds in the nearest enclosing non-comprehension
+    # block (PEP 572). In a class body that is an error; in a function it is
+    # local there and nonlocal at the comprehension's level; at module level
+    # it is global.
+    fn visit_namedexpr(self: @&Builder, ast: @&Ast, target: NodeId, value: NodeId,
+                       depth: i64) -> Result<(), SymError>
+        if self.comp_iter_expr > 0
+            return Err(SymError.NamedExprInIterable)
+        if self.scopes[self.current.index].kind == ScopeKind.Comprehension
+            var owner: ScopeId = self.current
+            loop
+                match self.scopes[owner.index].parent
+                    Some(parent) => owner = parent
+                    None => break
+                if self.scopes[owner.index].kind != ScopeKind.Comprehension
+                    break
+            let named: TextId = match ast.get(target)
+                Some(node) =>
+                    match node
+                        Name { id, ctx } => id
+                        _ => return Err(SymError.Malformed)
+                None => return Err(SymError.DanglingNode(target))
+            match self.scopes[owner.index].kind
+                Class => return Err(SymError.NamedExprInClass(named))
+                Module =>
+                    self.add_def_in(self.current, named, DefKind.Global)
+                    self.add_def_in(owner, named, DefKind.Global)
+                Function | Lambda =>
+                    let declared_global: bool = match self.find_symbol(owner, named)
+                        Some(at) => self.scopes[owner.index].symbols[at].global_
+                        None => false
+                    if declared_global
+                        self.add_def_in(self.current, named, DefKind.Global)
+                    else
+                        self.add_def_in(self.current, named, DefKind.Nonlocal)
+                    self.add_def_in(owner, named, DefKind.Local)
+                Comprehension =>
+                    return Err(SymError.Malformed)
+        self.visit(ast, value, depth)?
+        self.visit(ast, target, depth)
+
+    fn visit(self: @&Builder, ast: @&Ast, id: NodeId, depth: i64) -> Result<(), SymError>
+        if depth > MAX_NEST_DEPTH
+            return Err(SymError.DepthExceeded(MAX_NEST_DEPTH))
+        match ast.get(id)
+            Some(node) => self.visit_node(ast, node, depth)
+            None => Err(SymError.DanglingNode(id))
+
+    fn visit_node(self: @&Builder, ast: @&Ast, node: @Node, depth: i64) -> Result<(), SymError>
+        match node
+            Module(_) => Err(SymError.NotAModule)
+            ExprStmt(value) => self.visit(ast, value, depth + 1)
+            Assign { targets, value } =>
+                self.visit_seq(ast, targets, depth + 1)?
+                self.visit(ast, value, depth + 1)
+            AugAssign { target, op, value } =>
+                self.visit(ast, target, depth + 1)?
+                self.visit(ast, value, depth + 1)
+            If { test, body, orelse } =>
+                self.visit(ast, test, depth + 1)?
+                self.visit_seq(ast, body, depth + 1)?
+                self.visit_seq(ast, orelse, depth + 1)
+            While { test, body, orelse } =>
+                self.visit(ast, test, depth + 1)?
+                self.visit_seq(ast, body, depth + 1)?
+                self.visit_seq(ast, orelse, depth + 1)
+            For { target, iter, body, orelse, is_async } =>
+                self.visit(ast, target, depth + 1)?
+                self.visit(ast, iter, depth + 1)?
+                self.visit_seq(ast, body, depth + 1)?
+                self.visit_seq(ast, orelse, depth + 1)
+            With { items, body, is_async } =>
+                self.visit_seq(ast, items, depth + 1)?
+                self.visit_seq(ast, body, depth + 1)
+            Try { body, handlers, orelse, finalbody } =>
+                self.visit_seq(ast, body, depth + 1)?
+                self.visit_seq(ast, handlers, depth + 1)?
+                self.visit_seq(ast, orelse, depth + 1)?
+                self.visit_seq(ast, finalbody, depth + 1)
+            FunctionDef { name, args, body, decorators, is_async } =>
+                self.visit_function(ast, name, args, body, decorators, depth + 1)
+            ClassDef { name, bases, keywords, body, decorators } =>
+                self.visit_class(ast, name, bases, keywords, body, decorators, depth + 1)
+            Return { value } => self.visit_seq(ast, value, depth + 1)
+            Raise { exc, cause } =>
+                self.visit_seq(ast, exc, depth + 1)?
+                self.visit_seq(ast, cause, depth + 1)
+            Import { names } => self.visit_seq(ast, names, depth + 1)
+            ImportFrom { module, names, level } => self.visit_seq(ast, names, depth + 1)
+            Global { names } => self.visit_global(ast, names)
+            Nonlocal { names } => self.visit_nonlocal(ast, names)
+            Pass => Ok(())
+            Break => Ok(())
+            Continue => Ok(())
+            Delete { targets } => self.visit_seq(ast, targets, depth + 1)
+            Constant(_) => Ok(())
+            Name { id, ctx } => self.visit_name(ast, id, ctx)
+            Unary { op, operand } => self.visit(ast, operand, depth + 1)
+            Binary { op, left, right } =>
+                self.visit(ast, left, depth + 1)?
+                self.visit(ast, right, depth + 1)
+            Bool { op, values } => self.visit_seq(ast, values, depth + 1)
+            Compare { left, ops, comparators } =>
+                self.visit(ast, left, depth + 1)?
+                self.visit_seq(ast, comparators, depth + 1)
+            Call { func, args, keywords } =>
+                self.visit(ast, func, depth + 1)?
+                self.visit_seq(ast, args, depth + 1)?
+                self.visit_seq(ast, keywords, depth + 1)
+            Attribute { value, attr, ctx } => self.visit(ast, value, depth + 1)
+            Subscript { value, slice, ctx } =>
+                self.visit(ast, value, depth + 1)?
+                self.visit(ast, slice, depth + 1)
+            Slice { lower, upper, step } =>
+                self.visit_seq(ast, lower, depth + 1)?
+                self.visit_seq(ast, upper, depth + 1)?
+                self.visit_seq(ast, step, depth + 1)
+            Starred { value, ctx } => self.visit(ast, value, depth + 1)
+            List { elts, ctx } => self.visit_seq(ast, elts, depth + 1)
+            Tuple { elts, ctx } => self.visit_seq(ast, elts, depth + 1)
+            Set { elts } => self.visit_seq(ast, elts, depth + 1)
+            Dict { items } => self.visit_seq(ast, items, depth + 1)
+            DictEntry { key, value } =>
+                self.visit_seq(ast, key, depth + 1)?
+                self.visit(ast, value, depth + 1)
+            IfExp { test, body, orelse } =>
+                self.visit(ast, test, depth + 1)?
+                self.visit(ast, body, depth + 1)?
+                self.visit(ast, orelse, depth + 1)
+            ListComp { elt, generators } =>
+                self.visit_comp(ast, elt, None, generators, false, "<listcomp>", depth + 1)
+            SetComp { elt, generators } =>
+                self.visit_comp(ast, elt, None, generators, false, "<setcomp>", depth + 1)
+            DictComp { key, value, generators } =>
+                self.visit_comp(ast, key, Some(value), generators, false, "<dictcomp>", depth + 1)
+            GeneratorExp { elt, generators } =>
+                self.visit_comp(ast, elt, None, generators, true, "<genexpr>", depth + 1)
+            Generator { target, iter, ifs, is_async } =>
+                self.comp_iter_target = true
+                self.visit(ast, target, depth + 1)?
+                self.comp_iter_target = false
+                self.comp_iter_expr += 1
+                self.visit(ast, iter, depth + 1)?
+                self.comp_iter_expr -= 1
+                self.visit_seq(ast, ifs, depth + 1)
+            Lambda { args, body } => self.visit_lambda(ast, args, body, depth + 1)
+            NamedExpr { target, value } => self.visit_namedexpr(ast, target, value, depth + 1)
+            Arguments { posonlyargs, args, vararg, kwonlyargs, kw_defaults, kwarg, defaults } =>
+                self.add_param_seq(ast, posonlyargs)?
+                self.add_param_seq(ast, args)?
+                self.add_param_seq(ast, kwonlyargs)?
+                self.add_param_seq(ast, vararg)?
+                self.add_param_seq(ast, kwarg)
+            Arg { name } =>
+                self.add_def(name, DefKind.Param)
+                Ok(())
+            Keyword { arg, value } => self.visit(ast, value, depth + 1)
+            Alias { name, asname } =>
+                self.visit_alias(ast, name, asname)
+                Ok(())
+            WithItem { context_expr, optional_vars } =>
+                self.visit(ast, context_expr, depth + 1)?
+                self.visit_seq(ast, optional_vars, depth + 1)
+            ExceptHandler { exc_type, name, body } =>
+                self.visit_seq(ast, exc_type, depth + 1)?
+                match ast.text_items(name)
+                    Some(items) =>
+                        for handler in items
+                            self.add_def(handler, DefKind.Local)
+                    None => return Err(SymError.Malformed)
+                self.visit_seq(ast, body, depth + 1)
+
+    # ========================================================================
+    # The second pass: resolve every name against its enclosing blocks
+    # ========================================================================
+
+    fn resolve(self: @&Builder, ast: @&Ast) -> Result<(), SymError>
+        let sp: Special = Special.init(ast)
+        var free: NameSet = NameSet.new()
+        var global: NameSet = NameSet.new()
+        var bound: NameSet = NameSet.new()
+        self.analyze_block(self.root.index, @&bound, true, @&free, @&global, @sp)
+
+    # Decide one symbol's scope from its raw facts, as CPython's analyze_name
+    # does, and record what that decision changes for the block's children.
+    fn analyze_name(self: @Builder, sym: Symbol, bound: @&NameSet,
+                    bound_null: bool, local: @&NameSet, free: @&NameSet,
+                    global: @&NameSet) -> Result<BindingScope, SymError>
+        if sym.global_
+            if sym.nonlocal_
+                return Err(SymError.NonlocalAndGlobal(sym.name))
+            let _ = global.add(sym.name)
+            if not bound_null
+                let _ = bound.discard(sym.name)
+            return Ok(BindingScope.GlobalExplicit)
+        if sym.nonlocal_
+            if bound_null
+                return Err(SymError.NonlocalAtModule(sym.name))
+            if not bound.contains(sym.name)
+                return Err(SymError.NoBindingForNonlocal(sym.name))
+            let _ = free.add(sym.name)
+            return Ok(BindingScope.Free)
+        if sym.is_bound()
+            let _ = local.add(sym.name)
+            let _ = global.discard(sym.name)
+            return Ok(BindingScope.Local)
+        if not bound_null and bound.contains(sym.name)
+            let _ = free.add(sym.name)
+            return Ok(BindingScope.Free)
+        Ok(BindingScope.GlobalImplicit)
+
+    fn analyze_block(self: @&Builder, index: i64, bound: @&NameSet, bound_null: bool,
+                     free: @&NameSet, global: @&NameSet, sp: @Special) -> Result<(), SymError>
+        let kind: ScopeKind = self.scopes[index].kind
+        var local: NameSet = NameSet.new()
+        var newglobal: NameSet = NameSet.new()
+        var newfree: NameSet = NameSet.new()
+        var newbound: NameSet = NameSet.new()
+        var inlined_cells: NameSet = NameSet.new()
+
+        # A class's bindings are invisible to its methods, so the class seeds
+        # its children with the outer bindings before analysing its own names.
+        if kind == ScopeKind.Class
+            newglobal.union_from(global)
+            if not bound_null
+                newbound.union_from(bound)
+
+        var resolutions: Vec<BindingScope> = vec_new<BindingScope>()
+        for i in 0..self.scopes[index].symbols.len
+            let sym: Symbol = self.scopes[index].symbols[i]
+            let resolution: BindingScope = self.analyze_name(
+                sym, bound, bound_null, @&local, free, global)?
+            resolutions.push(resolution)
+
+        if kind == ScopeKind.Class
+            let _ = newbound.add(sp.class_)
+            let _ = newbound.add(sp.classdict)
+            let _ = newbound.add(sp.conditional_annotations)
+        else
+            if self.is_function_like(kind)
+                newbound.union_from(@local)
+            if not bound_null
+                newbound.union_from(bound)
+            newglobal.union_from(global)
+
+        var kept: Vec<ScopeId> = vec_new<ScopeId>()
+        for ci in 0..self.scopes[index].children.len
+            let child: ScopeId = self.scopes[index].children[ci]
+            var child_free: NameSet = self.analyze_child(
+                child, @&newbound, @&newfree, @&newglobal, sp)?
+            let inlined: bool = self.scopes[child.index].kind == ScopeKind.Comprehension and
+                                not self.scopes[child.index].is_generator
+            if inlined
+                self.inline_comprehension(index, child.index, @&child_free,
+                                          @&inlined_cells, sp, @&resolutions)
+                for grandchild in self.scopes[child.index].children
+                    self.scopes[grandchild.index].parent = Some(ScopeId { index: index })
+                    kept.push(grandchild)
+            else
+                kept.push(child)
+            newfree.union_from(@child_free)
+        self.scopes[index].children = kept
+
+        if self.is_function_like(kind)
+            self.analyze_cells(index, @&resolutions, @&newfree, @&inlined_cells)
+        else if kind == ScopeKind.Class
+            self.drop_class_free(index, @&newfree, sp)
+
+        self.update_symbols(index, @&resolutions, bound, bound_null, @&newfree, @&inlined_cells,
+                            kind == ScopeKind.Class)?
+        free.union_from(@newfree)
+        Ok(())
+
+    fn analyze_child(self: @&Builder, child: ScopeId, bound: @&NameSet, free: @&NameSet,
+                     global: @&NameSet, sp: @Special) -> Result<NameSet, SymError>
+        var temp_bound: NameSet = NameSet.new()
+        temp_bound.union_from(bound)
+        var temp_free: NameSet = NameSet.new()
+        temp_free.union_from(free)
+        var temp_global: NameSet = NameSet.new()
+        temp_global.union_from(global)
+        self.analyze_block(child.index, @&temp_bound, false, @&temp_free, @&temp_global, sp)?
+        Ok(temp_free)
+
+    # A local a child captured becomes a cell; its name leaves the free set it
+    # was only passing upward.
+    fn analyze_cells(self: @&Builder, index: i64, resolutions: @&Vec<BindingScope>,
+                     newfree: @&NameSet, inlined_cells: @&NameSet)
+        for i in 0..resolutions.len
+            if resolutions[i] == BindingScope.Local
+                let name: TextId = self.scopes[index].symbols[i].name
+                if newfree.contains(name) or inlined_cells.contains(name)
+                    resolutions.set(i, BindingScope.Cell)
+                    let _ = newfree.discard(name)
+
+    # `__class__` is a class's closure, not one of its ordinary locals: it
+    # leaves the free set and becomes the class's implicit cell.
+    fn drop_class_free(self: @&Builder, index: i64, newfree: @&NameSet, sp: @Special)
+        if newfree.discard(sp.class_)
+            self.scopes[index].needs_class_closure = true
+        let _ = newfree.discard(sp.classdict)
+        let _ = newfree.discard(sp.conditional_annotations)
+
+    # Merge a non-generator comprehension's block into its parent (PEP 709):
+    # its symbols become the parent's, and a name it only used is a use of the
+    # parent's binding.
+    fn inline_comprehension(self: @&Builder, parent: i64, comp: i64,
+                            comp_free: @&NameSet, inlined_cells: @&NameSet,
+                            sp: @Special, resolutions: @&Vec<BindingScope>)
+        let class_block: bool = self.scopes[parent].kind == ScopeKind.Class
+        for k in 0..self.scopes[comp].symbols.len
+            self.merge_inlined_symbol(parent, comp, k, class_block, comp_free,
+                                      inlined_cells, sp, resolutions)
+
+    # One comprehension symbol becomes a parent symbol: its resolution and
+    # flags copy over, and a name the parent already binds stops the free
+    # variable from travelling further up.
+    fn merge_inlined_symbol(self: @&Builder, parent: i64, comp: i64, k: i64,
+                            class_block: bool, comp_free: @&NameSet,
+                            inlined_cells: @&NameSet, sp: @Special,
+                            resolutions: @&Vec<BindingScope>)
+        let cs: Symbol = self.scopes[comp].symbols[k]
+        if cs.param
+            return
+        let scope: BindingScope = cs.resolution
+        if scope == BindingScope.Cell or cs.comp_cell
+            let _ = inlined_cells.add(cs.name)
+        let class_special: bool = class_block and scope == BindingScope.Free and
+                                 cs.name.index() == sp.class_.index()
+        if class_special
+            if not self.is_free_in_any_child(comp, cs.name)
+                let _ = comp_free.discard(cs.name)
+            return
+        match self.find_symbol(ScopeId { index: parent }, cs.name)
+            Some(at) =>
+                var existing: Symbol = self.scopes[parent].symbols[at]
+                if scope == BindingScope.Free and not class_block and
+                        cs.used and not existing.used
+                    existing.used = true
+                    self.scopes[parent].symbols[at] = existing
+                if existing.is_bound() and not class_block
+                    if not self.is_free_in_any_child(comp, cs.name)
+                        let _ = comp_free.discard(cs.name)
+            None =>
+                var copy: Symbol = cs
+                copy.module_scope = self.scopes[parent].kind == ScopeKind.Module
+                self.scopes[parent].symbols.push(copy)
+                resolutions.push(copy.resolution)
+
+    fn is_free_in_any_child(self: @&Builder, scope: i64, name: TextId) -> bool
+        for child in self.scopes[scope].children
+            match self.find_symbol(child, name)
+                Some(at) =>
+                    if self.scopes[child.index].symbols[at].resolution == BindingScope.Free
+                        return true
+                None => pass
+        false
+
+    fn update_symbols(self: @&Builder, index: i64, resolutions: @&Vec<BindingScope>,
+                      bound: @&NameSet, bound_null: bool, newfree: @&NameSet,
+                      inlined_cells: @&NameSet, classflag: bool) -> Result<(), SymError>
+        for i in 0..self.scopes[index].symbols.len
+            if i >= resolutions.len
+                return Err(SymError.Malformed)
+            var sym: Symbol = self.scopes[index].symbols[i]
+            if inlined_cells.contains(sym.name)
+                sym.comp_cell = true
+            sym.resolution = resolutions[i]
+            self.scopes[index].symbols[i] = sym
+
+        # A free name a child asked for either names a cell here or, when
+        # this block has no binding for it, passes further up.
+        for j in 0..newfree.items.len
+            self.record_free(index, newfree.items[j], bound, bound_null, classflag)
+        Ok(())
+
+    fn record_free(self: @&Builder, index: i64, name: TextId, bound: @&NameSet,
+                   bound_null: bool, classflag: bool)
+        match self.find_symbol(ScopeId { index: index }, name)
+            Some(at) =>
+                if classflag
+                    var sym: Symbol = self.scopes[index].symbols[at]
+                    sym.free_class = true
+                    self.scopes[index].symbols[at] = sym
+            None =>
+                if bound_null or bound.contains(name)
+                    let module_scope: bool = self.scopes[index].kind == ScopeKind.Module
+                    self.scopes[index].symbols.push(Symbol {
+                        name: name,
+                        resolution: BindingScope.Free,
+                        used: false,
+                        local: false,
+                        param: false,
+                        import_: false,
+                        global_: false,
+                        nonlocal_: false,
+                        comp_iter: false,
+                        comp_cell: false,
+                        free_class: false,
+                        namespace: false,
+                        module_scope: module_scope
+                    })
+
+# A module's resolved symbol table. Its arena also holds the comprehension
+# blocks analysis inlined; those are not reachable through `root`'s children.
+pub struct SymTable
+    builder: Builder
+
+impl SymTable
+    # The module block.
+    pub fn root(self: @SymTable) -> ScopeId
+        self.builder.root
+
+    # The block `id` names, or None when it is not in this table.
+    pub fn scope(self: @SymTable, id: ScopeId) -> Option<@Scope>
+        if id.index < 0 or id.index >= self.builder.scopes.len
+            return None
+        Some(@self.builder.scopes[id.index])
+
+    # Every block ever built, including the inlined comprehensions that are
+    # not reachable from the root.
+    pub fn arena_len(self: @SymTable) -> i64
+        self.builder.scopes.len
+
+    # The stable textual form the golden files record: one line per block
+    # (`<kind> <name>`) and one per symbol, sorted by name, with its scope
+    # facts. A lambda or a surviving comprehension prints as `function`,
+    # which is how CPython's `symtable` reports them.
+    pub fn render(self: @SymTable, ast: @Ast) -> String
+        var out: String = string_new()
+        self.render_scope(ast, self.builder.root.index, 0, @&out)
+        out
+
+    fn render_scope(self: @SymTable, ast: @Ast, index: i64, depth: i64, out: @&String)
+        push_indent(out, depth)
+        let scope: @Scope = @self.builder.scopes[index]
+        match scope.name
+            Some(name) =>
+                let name_text: StrView = ast.text(name).unwrap_or("")
+                match scope.kind
+                    Module =>
+                        out.push_str("module\n")
+                    Class =>
+                        out.push_str("class ")
+                        out.push_str(name_text)
+                        out.push('\n')
+                    Function | Lambda | Comprehension =>
+                        out.push_str("function ")
+                        out.push_str(name_text)
+                        out.push('\n')
+            None =>
+                out.push_str("module\n")
+
+        for sym in self.sorted_symbols(index, ast)
+            push_indent(out, depth + 1)
+            out.push_str(ast.text(sym.name).unwrap_or(""))
+            push_flag(out, " local=", sym.is_local())
+            push_flag(out, " global=", sym.is_global())
+            push_flag(out, " nonlocal=", sym.is_nonlocal())
+            push_flag(out, " free=", sym.is_free())
+            push_flag(out, " cell=", sym.is_cell())
+            push_flag(out, " imported=", sym.is_imported())
+            push_flag(out, " parameter=", sym.is_parameter())
+            push_flag(out, " assigned=", sym.is_assigned())
+            push_flag(out, " referenced=", sym.is_referenced())
+            push_flag(out, " namespace=", sym.is_namespace())
+            push_flag(out, " comp_iter=", sym.is_comp_iter())
+            push_flag(out, " comp_cell=", sym.is_comp_cell())
+            push_flag(out, " free_class=", sym.is_free_class())
+            out.push('\n')
+
+        for child in self.builder.scopes[index].children
+            self.render_scope(ast, child.index, depth + 1, out)
+
+    fn sorted_symbols(self: @SymTable, index: i64, ast: @Ast) -> Vec<Symbol>
+        var out: Vec<Symbol> = vec_with_cap<Symbol>(self.builder.scopes[index].symbols.len)
+        for sym in self.builder.scopes[index].symbols
+            out.push(sym)
+        for i in 1..out.len
+            let item: Symbol = out[i]
+            let item_text: StrView = ast.text(item.name).unwrap_or("")
+            var j: i64 = i
+            while j > 0
+                let previous: Symbol = out[j - 1]
+                let previous_text: StrView = ast.text(previous.name).unwrap_or("")
+                match item_text.cmp(previous_text)
+                    Ordering.Less =>
+                        out.set(j, previous)
+                        j -= 1
+                    _ => break
+            out.set(j, item)
+        out
+
+fn push_indent(out: @&String, depth: i64)
+    for i in 0..depth
+        out.push_str("  ")
+
+fn push_flag(out: @&String, label: StrView, flag: bool)
+    out.push_str(label)
+    out.push_i64(bit(flag))
+
+fn bit(flag: bool) -> i64
+    flag as i64
+
+# Build the symbol table for the module at `root`. Fails on a malformed tree
+# or on the same source-level errors CPython's symbol-table pass reports.
+pub fn analyze(ast: @&Ast, root: NodeId) -> Result<SymTable, SymError>
+    var builder: Builder = Builder.new()
+    builder.run(ast, root)?
+    builder.resolve(ast)?
+    Ok(SymTable { builder: builder })
