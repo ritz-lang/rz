@@ -79,6 +79,9 @@ NON_BLOCKING = {
     # (AGAST #5097); it returns, and the kernel's forwards arrive on the one
     # wait as EVENT_SYS records.
     "SysfsRegister",
+    # ClockGettime (94) and ClockSettime (95): read or rebase the kernel's
+    # wall clock and return; netd's SNTP client calls both.
+    "ClockGettime", "ClockSettime",
 }
 ALLOWED = NON_BLOCKING | {"DrvNotifyWait"}
 

@@ -94,6 +94,8 @@ ABI = {
     # The clock, sleeping and stopping a child (#4959): ritz-lsp's bounded
     # ritz1 check. 91-94, since Linux's 228 (clock_gettime) is NetAttach here.
     "WaitNohang": 91, "Kill": 92, "Nanosleep": 93, "ClockGettime": 94,
+    # ClockSettime (95): rebase CLOCK_REALTIME, CAP_TYPE_CLOCK (#5288).
+    "ClockSettime": 95,
     # Rename (82, Linux's number): ritz1's atomic cache writes (#4959).
     "Rename": 82,
     "IpcSend": 30, "IpcRecv": 31, "IpcClose": 33,
@@ -173,7 +175,7 @@ DISPATCHED = {
     "ShmWait", "ShmNotify", "NetPublish", "DrvNotifyWait",
     "Stat", "Fstat", "SmpUser", "SmpUserLocal", "Getdents64",
     "Rmdir", "Unlink", "Pipe", "SpawnIo",
-    "WaitNohang", "Kill", "Nanosleep", "ClockGettime", "Rename",
+    "WaitNohang", "Kill", "Nanosleep", "ClockGettime", "ClockSettime", "Rename",
     "GetRandom", "Openat", "Mkdirat", "SysfsRegister",
     "PcmPlay",
 }
