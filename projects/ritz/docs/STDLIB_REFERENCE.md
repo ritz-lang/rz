@@ -134,7 +134,7 @@ itself.
     - [time](#time) - Duration, sleep, wall clock
     - [json](#json) - JSON parsing
     - [regex](#regex) - Regular expressions, linear time
-    - [glob](#glob) - Shell-style path patterns (`**/*.ritz`)
+    - [glob](#glob) - Shell-style path patterns (`**/*.ritz`) and git wildmatch
     - [utf8](#utf8) - Decoding UTF-8 one code point at a time
     - [unicode](#unicode) - Character properties: category, identifiers, case, digits
     - [utf16](#utf16) - UTF-16 code units, lone surrogates, and WTF-8
@@ -4446,6 +4446,33 @@ fn test_glob_example() -> i32
 | Method | Signature | Description |
 |--------|-----------|-------------|
 | `g.matches(path)` | `fn(path: StrView) -> bool` | True when the pattern matches all of `path` |
+
+`wildmatch` is the same module's other dialect, git's `wildmatch.c`. It reads
+bytes, as `.gitignore`, `.gitattributes` and pathspecs do: `*` and `?` stop at
+`/` under `WM_PATHNAME`, `**` is special only as a whole path component,
+classes take POSIX names (`[[:alpha:]]`), `WM_CASEFOLD` folds ASCII case, and a
+malformed pattern (an unclosed class, a trailing `\`) matches nothing at all.
+It runs the same state set, so a pattern stays linear in the text.
+
+```ritz
+import ritzlib.glob { WM_CASEFOLD, WM_PATHNAME, wildmatch }
+
+[[test]]
+fn test_wildmatch_example() -> i32
+    assert wildmatch("a/**/b", "a/x/b", WM_PATHNAME)      # `**/` spans segments
+    assert not wildmatch("*.log", "a/b.log", WM_PATHNAME) # `*` stops at `/`
+    assert wildmatch("*.LOG", "a.log", WM_CASEFOLD)
+    0
+```
+
+| Function | Signature | Description |
+|---|---|---|
+| `wildmatch` | `fn(pattern: StrView, text: StrView, flags: u32) -> bool` | Compile and match once |
+| `wildmatch_compile` | `fn(pattern: StrView, flags: u32) -> Wildmatch` | Compile, to match many texts |
+
+Constants: `WM_PATHNAME` (`*`, `?` and classes stop at `/`) and `WM_CASEFOLD`
+(ASCII case folding). **Methods** (`impl Wildmatch`): `w.matches(text)`, which
+is false for a malformed pattern.
 
 ### utf8
 

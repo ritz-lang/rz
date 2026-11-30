@@ -93,7 +93,7 @@ pub fn main() -> i32
 | `fmt/spec.ritz` | `ritzlib.fmt.spec` | the `{x:spec}` format specifiers, parsed |
 | `fmt/writer.ritz` | `ritzlib.fmt.writer` | Writer: one byte sink for every formatter |
 | `fs.ritz` | `ritzlib.fs` | Filesystem utility functions |
-| `glob.ritz` | `ritzlib.glob` | shell-style path patterns: `*.ritz`, `src/**/test_*`. |
+| `glob.ritz` | `ritzlib.glob` | path patterns: shell-style `*.ritz`, and git's wildmatch. |
 | `gvec.ritz` | `ritzlib.gvec` | Generic dynamic array |
 | `hash.ritz` | `ritzlib.hash` | keyed hashing: the Hash trait, and FNV-1a |
 | `hashmap.ritz` | `ritzlib.hashmap` | Hash maps: HashMap<K, V>, and HashMapI64 |

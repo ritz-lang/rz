@@ -1,0 +1,291 @@
+# ignore: which paths a repository ignores, layered as git layers them.
+#
+# A `.gitignore`, `.git/info/exclude` and `core.excludesFile` hold patterns in
+# git's wildmatch syntax. This module parses those files and answers whether a
+# path is ignored, with the rule that decided it, the way
+# `git check-ignore -v` reports it.
+#
+# Precedence, lowest to highest: the global excludes file, `.git/info/exclude`,
+# then the `.gitignore` of each ancestor directory, deeper above shallower, and
+# within one file the last matching line. A negation in a deeper file overrides
+# a shallower match. A path under an excluded directory stays excluded: git
+# never reads the files below it, so a negation there cannot re-include it.
+#
+# Text is matched by ritzlib.glob's wildmatch (git's own semantics), so a
+# pattern's `*`, `?`, `[...]`, `**/` and escapes mean what git means. Paths are
+# worktree-relative, as `git check-ignore` takes them: no leading slash.
+
+import ritzlib.glob { WM_PATHNAME, wildmatch }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+# Where one file of patterns sits in git's precedence order.
+pub enum IgnoreOrigin
+    Global          # core.excludesFile
+    Info            # .git/info/exclude
+    Directory       # a .gitignore in `base`
+
+# One pattern file to add. `text` is the file's content and must outlive the
+# Ignore: the rules view it. `base` is the directory the file sits in, relative
+# to the worktree root, with no trailing slash ("" for the root).
+pub struct IgnoreSource
+    origin: IgnoreOrigin
+    base: StrView
+    text: StrView
+
+struct IgnoreRule
+    pattern: StrView         # views the source text; `!` and trailing `/` gone
+    origin: IgnoreOrigin
+    base: StrView
+    depth: i64               # components in `base`
+    line: i64                # 1-based line in the source
+    negative: bool
+    dir_only: bool
+    basename_only: bool      # no slash: matches a basename at any depth
+
+# The rule that decided a path, as `git check-ignore -v` shows it.
+pub struct IgnoreMatch
+    origin: IgnoreOrigin
+    base: StrView
+    line: i64
+    pattern: StrView
+    negative: bool
+    dir_only: bool
+
+# The rules parsed from one worktree's pattern files.
+pub struct Ignore
+    rules: Vec<IgnoreRule>
+
+pub fn ignore_new() -> Ignore
+    Ignore { rules: vec_new<IgnoreRule>() }
+
+fn path_depth(path: StrView) -> i64
+    if path.len == 0
+        return 0
+    var depth: i64 = 1
+    for b in path
+        if b == '/' as u8
+            depth += 1
+    depth
+
+fn basename(path: StrView) -> StrView
+    var i = path.len
+    while i > 0
+        if path.get(i - 1) == '/' as u8
+            return path.skip(i)
+        i -= 1
+    path
+
+# True when `base` is a directory on the way to `path`.
+fn under(path: StrView, base: StrView) -> bool
+    if base.len == 0
+        return true
+    path.len > base.len and path.starts_with(base) and path.get(base.len) == '/' as u8
+
+# git's trailing-space rule: trailing spaces are dropped except an escaped
+# one, and a line ending in a lone backslash is taken as written.
+fn trim_trailing_spaces(line: StrView) -> StrView
+    var last: i64 = -1
+    var i: i64 = 0
+    while i < line.len
+        let c = line.get(i)
+        if c == ' ' as u8
+            if last < 0
+                last = i
+            i += 1
+        else if c == '\\' as u8
+            if i + 1 >= line.len
+                return line
+            last = -1
+            i += 2
+        else
+            last = -1
+            i += 1
+    if last >= 0 then line.take(last) else line
+
+fn group_rank(origin: IgnoreOrigin) -> i64
+    match origin
+        IgnoreOrigin.Global => 0
+        IgnoreOrigin.Info => 1
+        IgnoreOrigin.Directory => 2
+
+fn outranks(a: IgnoreRule, b: IgnoreRule) -> bool
+    let ra = group_rank(a.origin)
+    let rb = group_rank(b.origin)
+    if ra != rb
+        return ra > rb
+    if a.depth != b.depth
+        return a.depth > b.depth
+    a.line > b.line
+
+# True when a rule from `r`'s file is in scope for `path`: its directory is an
+# ancestor of the path, shallower than `max_depth`.
+fn rule_in_scope(r: IgnoreRule, path: StrView, max_depth: i64) -> bool
+    match r.origin
+        IgnoreOrigin.Directory => r.depth < max_depth and under(path, r.base)
+        IgnoreOrigin.Global => true
+        IgnoreOrigin.Info => true
+
+impl Ignore
+    # Parse one pattern file and add its rules.
+    pub fn add_source(self: @&Ignore, source: IgnoreSource)
+        var text = source.text
+        if text.len >= 3 and text.get(0) == 0xEF and text.get(1) == 0xBB and text.get(2) == 0xBF
+            text = text.skip(3)
+        var start: i64 = 0
+        var line_no: i64 = 1
+        while start < text.len
+            var end = start
+            while end < text.len and text.get(end) != '\n' as u8
+                end += 1
+            var line = text.slice(start, end)
+            if line.len > 0 and line.get(line.len - 1) == '\r' as u8
+                line = line.take(line.len - 1)
+            self.add_line(source, line, line_no)
+            start = end + 1
+            line_no += 1
+
+    fn add_line(self: @&Ignore, source: IgnoreSource, line: StrView, line_no: i64)
+        if line.len == 0 or line.get(0) == '#' as u8
+            return
+        var text = trim_trailing_spaces(line)
+        var negative = false
+        if text.len > 0 and text.get(0) == '!' as u8
+            negative = true
+            text = text.skip(1)
+        var dir_only = false
+        if text.len > 0 and text.get(text.len - 1) == '/' as u8
+            dir_only = true
+            text = text.take(text.len - 1)
+        var basename_only = true
+        for b in text
+            if b == '/' as u8
+                basename_only = false
+        self.rules.push(IgnoreRule {
+            pattern: text,
+            origin: source.origin,
+            base: source.base,
+            depth: path_depth(source.base),
+            line: line_no,
+            negative: negative,
+            dir_only: dir_only,
+            basename_only: basename_only,
+        })
+
+    # The highest-precedence rule that matches `path` among the sources whose
+    # directory is an ancestor of it, excluding any whose depth is `max_depth`
+    # or more. The depth limit is how an ancestor directory is judged without
+    # its own `.gitignore`: a deeper file decides its subtree on its own, but
+    # an excluded parent stops the search before its files.
+    fn best_match(self: @Ignore, path: StrView, is_dir: bool, max_depth: i64) -> Option<IgnoreMatch>
+        var have = false
+        var best = IgnoreRule {
+            pattern: "",
+            origin: IgnoreOrigin.Global,
+            base: "",
+            depth: 0,
+            line: 0,
+            negative: false,
+            dir_only: false,
+            basename_only: false,
+        }
+        for idx in 0..self.rules.len()
+            let r = self.rules.get(idx)
+            if not rule_in_scope(r, path, max_depth)
+                continue
+            if r.dir_only and not is_dir
+                continue
+            var hit = false
+            if r.basename_only
+                hit = wildmatch(r.pattern, basename(path), WM_PATHNAME)
+            else
+                var rel = path
+                if r.base.len > 0
+                    rel = path.skip(r.base.len + 1)
+                var pat = r.pattern
+                if pat.len > 0 and pat.get(0) == '/' as u8
+                    pat = pat.skip(1)
+                hit = wildmatch(pat, rel, WM_PATHNAME)
+            if hit and (not have or outranks(r, best))
+                best = r
+                have = true
+        if not have
+            return None
+        Some(IgnoreMatch {
+            origin: best.origin,
+            base: best.base,
+            line: best.line,
+            pattern: best.pattern,
+            negative: best.negative,
+            dir_only: best.dir_only,
+        })
+
+    # The rule that decides the ancestor directory itself, if one is ignored.
+    fn decided_ancestor(self: @Ignore, ancestor: StrView) -> Option<IgnoreMatch>
+        let hit = self.best_match(ancestor, true, path_depth(ancestor))?
+        if hit.negative then None else Some(hit)
+
+    # The first ignored ancestor directory, or None. A negation leaves the
+    # search running; a positive rule decides every path below it.
+    fn ignored_ancestor(self: @Ignore, path: StrView) -> Option<IgnoreMatch>
+        for i in 0..path.len
+            if path.get(i) == '/' as u8
+                match self.decided_ancestor(path.take(i))
+                    Some(hit) => return Some(hit)
+                    None => pass
+        None
+
+    # The rule that decides `path`, or None when nothing matches it. A matched
+    # rule may be negative (re-included). An ancestor directory that is ignored
+    # decides first, so a negation inside it is never consulted.
+    pub fn matches(self: @Ignore, path_text: StrView, is_dir: bool) -> Option<IgnoreMatch>
+        var path = path_text
+        if path.len > 0 and path.get(path.len - 1) == '/' as u8
+            path = path.take(path.len - 1)
+        match self.ignored_ancestor(path)
+            Some(hit) => Some(hit)
+            None => self.best_match(path, is_dir, path_depth(path))
+
+    # True when `path` is ignored.
+    pub fn is_ignored(self: @Ignore, path: StrView, is_dir: bool) -> bool
+        match self.matches(path, is_dir)
+            Some(hit) => not hit.negative
+            None => false
+
+impl IgnoreMatch
+    # True when the deciding rule re-includes the path.
+    pub fn is_negative(self: @IgnoreMatch) -> bool
+        self.negative
+
+    # The file the rule came from: `global`, `info`, or a `.gitignore`'s
+    # directory (`root` for the worktree root).
+    pub fn source_label(self: @IgnoreMatch) -> StrView
+        match self.origin
+            IgnoreOrigin.Global => "global"
+            IgnoreOrigin.Info => "info"
+            IgnoreOrigin.Directory => if self.base.len == 0 then "root" else self.base
+
+    # The rule as `git check-ignore -v` prints its third field: `!pattern/`.
+    pub fn pattern_text(self: @IgnoreMatch) -> String
+        var out = string_new()
+        if self.negative
+            out.push('!' as u8)
+        out.push_str(self.pattern)
+        if self.dir_only
+            out.push('/' as u8)
+        out
+
+    # `<source>:<line>:<pattern>`, the half of `git check-ignore -v`'s line
+    # before the path.
+    pub fn label(self: @IgnoreMatch) -> String
+        var out = string_new()
+        let src = self.source_label()
+        out.push_str(src)
+        out.push(':' as u8)
+        out.push_i64(self.line)
+        out.push(':' as u8)
+        let pat = self.pattern_text()
+        out.push_str(pat.as_view())
+        out
