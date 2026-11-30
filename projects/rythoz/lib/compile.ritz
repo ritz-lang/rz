@@ -1,0 +1,1471 @@
+# rythoz/compile.ritz - compile a validated AST and its symbol table to wordcode.
+#
+# `compile` runs the binding pre-pass (lib.compile_bind), then lowers each
+# block into a `Block` (lib.compile_block) and collects the finished code in a
+# `CompiledModule` (lib.compiled). Constructs the wordcode has no opcode for
+# lower to calls on the runtime surface (lib.compile_surface).
+#
+# Function bodies keep locals, cells and temporaries in `localsplus`; module
+# and class bodies keep them by name. A `break`, `continue` or `return` that
+# leaves a `with` or `finally` runs the cleanup inline.
+#
+# Two lowerings fall short of CPython until the wordcode or tree grows: a
+# generator expression's block builds a list for `__build_generator__`
+# (there is no yield), and an inlined comprehension's variables are not
+# isolated from the enclosing block (AGAST #5397).
+#
+# DESIGN.md §2.4 (compiler), §3.1 (wordcode, inline caches), §3.3 (frames,
+# exception tables).
+
+import ritzlib.float { parse_f64 }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import lib.ast { Ast, BinaryOp, BoolOp, CompareOp, ExprCtx, Literal,
+                 MAX_NEST_DEPTH, Node, NodeId, OpSeq, Seq, TextId, TextSeq,
+                 UnaryOp }
+import lib.bytecode { Code, Constant, ExceptionEntry, Opcode }
+import lib.compile_bind { Bindings, bindings_for }
+import lib.compiled { CompiledCode, CompiledModule }
+import lib.compile_block { Block, LoopFrame, Place, Range, Unwind, fast_place,
+                           global_place, named_place }
+import lib.compile_error { CompileError, items_of, text_of }
+import lib.compile_literal { binary_op_code, compare_op_code, parse_integer }
+import lib.compile_surface
+import lib.symtable { BindingScope, Scope, ScopeId, ScopeKind, SymTable, Symbol }
+
+# The implicit module block's label in a rendered module.
+pub const MODULE_LABEL: StrView = "<module>"
+const LAMBDA_LABEL: StrView = "<lambda>"
+const GENEXPR_LABEL: StrView = "<genexpr>"
+
+# The body a block compiles.
+enum BlockBody
+    Module(Seq)
+    Statements(Seq)
+    Expr(NodeId)
+    GenExpr
+        owner: NodeId
+        elt: NodeId
+        generators: Seq
+
+# The compiler's state: the blocks being emitted, innermost last, the blocks
+# completed so far and what the pre-pass learned.
+struct Compiler
+    blocks: Vec<Block>
+    completed: Vec<CompiledCode>
+    bindings: Bindings
+    depth: i64
+
+impl Drop for Compiler
+    # Release the blocks an error left behind.
+    fn drop(self: @&Compiler)
+        while self.blocks.len() > 0
+            self.blocks.pop().discard()
+        self.completed.clear_owned()
+
+impl Compiler
+    fn new(bindings: Bindings) -> Compiler
+        Compiler {
+            blocks: vec_new<Block>(),
+            completed: vec_new<CompiledCode>(),
+            bindings: bindings,
+            depth: 0
+        }
+
+    fn leave(self: @&Compiler)
+        self.depth -= 1
+
+    # The block being emitted.
+    fn block(self: @&Compiler) -> @&Block
+        @&*self.blocks.get_ptr(self.blocks.len() - 1)
+
+    # ---------------------------------------------------------- unwinding
+
+    # Emit, innermost first, the cleanup a jump out of every unwind entry at
+    # `depth` and above runs: each `with` exits, each `finally` body runs.
+    fn unwind_to(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                 depth: i64) -> Result<(), CompileError>
+        var level: i64 = self.block().unwind_depth() - 1
+        while level >= depth
+            let entry: Unwind = self.block().unwind_at(level)
+            let start: i64 = self.block().len()
+            match entry
+                Handler => pass
+                With(manager) =>
+                    self.emit_exit(manager, None)?
+                    self.block().emit(Opcode.PopTop, 0)?
+                Finally(body) => self.inline_finally(ast, table, level, body)?
+            let end: i64 = self.block().len()
+            self.block().add_hole(level, start, end)
+            level -= 1
+        Ok(())
+
+    # Compile a `finally` body in place with its own entry and those inside
+    # it set aside, so a jump within the copy does not run it again.
+    fn inline_finally(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                      level: i64, body: Seq) -> Result<(), CompileError>
+        let set_aside: Vec<Unwind> = self.block().set_aside_from(level)
+        let compiled: Result<(), CompileError> = self.compile_seq(ast, table, body)
+        self.block().restore(set_aside)
+        compiled
+
+    # ------------------------------------------------------------- tables
+
+    # Lay out a block's varnames, cellvars and freevars before any code. A
+    # function's parameters come first, in the symbol table's order, which is
+    # CPython's; a captured parameter is also a cell.
+    fn prepare_tables(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                      scope: ScopeId) -> Result<(), CompileError>
+        let s: @Scope = match table.scope(scope)
+            Some(x) => x
+            None => return Err(CompileError.Malformed)
+        var vars: Vec<StrView> = vec_new<StrView>()
+        var cells: Vec<StrView> = vec_new<StrView>()
+        var frees: Vec<StrView> = vec_new<StrView>()
+        for sym in s.symbols()
+            if sym.is_parameter()
+                vars.push(text_of(ast, sym.name())?)
+        for sym in s.symbols()
+            let shown: StrView = text_of(ast, sym.name())?
+            match sym.resolution()
+                Local =>
+                    if not sym.is_parameter()
+                        vars.push(shown)
+                Cell => cells.push(shown)
+                Free => frees.push(shown)
+                GlobalImplicit | GlobalExplicit => pass
+                Unresolved => return Err(CompileError.UnresolvedName(sym.name()))
+        let temp_n: i64 = self.bindings.temps_of(scope)
+        self.block().declare(ast, @vars, temp_n, @cells, @frees)
+
+    # Compile one block into a fresh `Code` and append it to the module.
+    fn compile_block(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                     scope: ScopeId, body: BlockBody,
+                     label: StrView) -> Result<i64, CompileError>
+        let kind: ScopeKind = match table.scope(scope)
+            Some(s) => s.kind()
+            None => return Err(CompileError.Malformed)
+        let fast: bool = match kind
+            Module | Class => false
+            Function | Lambda | Comprehension => true
+        self.blocks.push(Block.new(scope, fast))
+        self.prepare_tables(ast, table, scope)?
+        match body
+            Module(seq) =>
+                self.compile_seq(ast, table, seq)?
+                self.block().emit_const(Constant.None)?
+            Statements(seq) =>
+                self.compile_seq(ast, table, seq)?
+                self.block().emit_const(Constant.None)?
+            Expr(expr) => self.compile_node(ast, table, expr)?
+            GenExpr { owner, elt, generators } =>
+                self.compile_genexpr_body(ast, table, owner, elt, generators)?
+        self.block().emit(Opcode.Return, 0)?
+        let code: Code = self.blocks.pop().finish()?
+        self.completed.push(CompiledCode { code: code, name: label })
+        Ok(self.completed.len() - 1)
+
+    fn compile_seq(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                   seq: Seq) -> Result<(), CompileError>
+        let items: [NodeId] = items_of(ast, seq)?
+        for item in items
+            self.compile_node(ast, table, item)?
+        Ok(())
+
+    # ------------------------------------------------------------- compiler
+
+    fn compile_node(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                    node_id: NodeId) -> Result<(), CompileError>
+        if self.depth >= MAX_NEST_DEPTH
+            return Err(CompileError.DepthExceeded(MAX_NEST_DEPTH))
+        self.depth += 1
+        defer self.leave()
+        let node: @Node = match ast.get(node_id)
+            Some(n) => n
+            None => return Err(CompileError.DanglingNode(node_id))
+        match node
+            Module(body) => return Err(CompileError.Malformed)
+            ExprStmt(value) =>
+                self.compile_node(ast, table, value)?
+                self.block().emit(Opcode.PopTop, 0)?
+            Assign { targets, value } =>
+                self.compile_assign(ast, table, node_id, targets, value)?
+            AugAssign { target, op, value } =>
+                self.compile_augassign(ast, table, node_id, target, op, value)?
+            If { test, body, orelse } =>
+                self.compile_if(ast, table, test, body, orelse)?
+            While { test, body, orelse } =>
+                self.compile_while(ast, table, test, body, orelse)?
+            For { target, iter, body, orelse, is_async } =>
+                self.compile_for(ast, table, target, iter, body, orelse)?
+            With { items, body, is_async } =>
+                self.compile_with(ast, table, node_id, items, body)?
+            Try { body, handlers, orelse, finalbody } =>
+                self.compile_try(ast, table, node_id, body, handlers, orelse, finalbody)?
+            FunctionDef { name, args, body, decorators, is_async } =>
+                self.compile_function(ast, table, node_id, name, args, body, decorators)?
+            ClassDef { name, bases, keywords, body, decorators } =>
+                self.compile_class(ast, table, node_id, name, bases, keywords, body,
+                                   decorators)?
+            Return { value } => self.compile_return(ast, table, value)?
+            Raise { exc, cause } =>
+                self.compile_raise(ast, table, exc, cause)?
+            Import { names } =>
+                self.compile_import(ast, table, names)?
+            ImportFrom { module, names, level } =>
+                self.compile_import_from(ast, table, node_id, module, names, level)?
+            Global { names } => pass
+            Nonlocal { names } => pass
+            Pass => pass
+            Break => self.compile_break(ast, table)?
+            Continue => self.compile_continue(ast, table)?
+            Delete { targets } =>
+                self.compile_delete(ast, table, targets)?
+            Constant(lit) =>
+                let value: Constant = literal_constant(ast, lit)?
+                self.block().emit_const(value)?
+            Name { id, ctx } =>
+                match ctx
+                    Load => self.load_name(ast, table, id)?
+                    Store => return Err(CompileError.Unsupported("name in store context"))
+                    Del => self.delete_name(ast, table, id)?
+            Unary { op, operand } =>
+                self.compile_unary(ast, table, op, operand)?
+            Binary { op, left, right } =>
+                self.compile_node(ast, table, left)?
+                self.compile_node(ast, table, right)?
+                self.block().emit(Opcode.BinaryOp, binary_op_code(op))?
+            Bool { op, values } =>
+                self.compile_bool(ast, table, node_id, op, values)?
+            Compare { left, ops, comparators } =>
+                self.compile_compare(ast, table, node_id, left, ops, comparators)?
+            Call { func, args, keywords } =>
+                self.compile_call(ast, table, func, args, keywords)?
+            Attribute { value, attr, ctx } => self.compile_attribute(ast, table, value, attr, ctx)?
+            Subscript { value, slice, ctx } =>
+                self.compile_subscript(ast, table, value, slice, ctx)?
+            Slice { lower, upper, step } =>
+                self.block().emit_helper(BUILD_SLICE)?
+                self.compile_optional(ast, table, lower)?
+                self.compile_optional(ast, table, upper)?
+                self.compile_optional(ast, table, step)?
+                self.block().emit(Opcode.Call, 3)?
+            Starred { value, ctx } =>
+                self.block().emit_helper(STAR)?
+                self.compile_node(ast, table, value)?
+                self.block().emit(Opcode.Call, 1)?
+            List { elts, ctx } =>
+                self.compile_build(ast, table, BUILD_LIST, elts)?
+            Tuple { elts, ctx } =>
+                self.compile_build(ast, table, BUILD_TUPLE, elts)?
+            Set { elts } =>
+                self.compile_build(ast, table, BUILD_SET, elts)?
+            Dict { items } =>
+                self.compile_dict(ast, table, items)?
+            DictEntry { key, value } =>
+                return Err(CompileError.Malformed)
+            IfExp { test, body, orelse } => self.compile_if_expr(ast, table, test, body, orelse)?
+            ListComp { elt, generators } =>
+                self.compile_inlined_comp(ast, table, node_id, BUILD_LIST, elt, None,
+                                          generators)?
+            SetComp { elt, generators } =>
+                self.compile_inlined_comp(ast, table, node_id, BUILD_SET, elt, None,
+                                          generators)?
+            DictComp { key, value, generators } =>
+                self.compile_inlined_comp(ast, table, node_id, BUILD_DICT, key,
+                                          Some(value), generators)?
+            GeneratorExp { elt, generators } =>
+                self.compile_genexpr(ast, table, node_id, elt, generators)?
+            Generator { target, iter, ifs, is_async } =>
+                return Err(CompileError.Malformed)
+            Lambda { args, body } =>
+                self.compile_lambda(ast, table, node_id, args, body)?
+            NamedExpr { target, value } =>
+                self.compile_named_expr(ast, table, target, value)?
+            Arguments { posonlyargs, args, vararg, kwonlyargs, kw_defaults,
+                        kwarg, defaults } =>
+                return Err(CompileError.Malformed)
+            Arg { name } => return Err(CompileError.Malformed)
+            Keyword { arg, value } => return Err(CompileError.Malformed)
+            Alias { name, asname } => return Err(CompileError.Malformed)
+            WithItem { context_expr, optional_vars } =>
+                return Err(CompileError.Malformed)
+            ExceptHandler { exc_type, name, body } =>
+                return Err(CompileError.Malformed)
+        Ok(())
+
+    # `return` runs every enclosing `finally` and `with` exit first.
+    fn compile_return(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                      value: Seq) -> Result<(), CompileError>
+        let items: [NodeId] = items_of(ast, value)?
+        if items.len == 1
+            self.compile_node(ast, table, items[0])?
+        else
+            self.block().emit_const(Constant.None)?
+        self.unwind_to(ast, table, 0)?
+        self.block().emit(Opcode.Return, 0)
+
+    fn compile_if_expr(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                       test: NodeId, body: NodeId, orelse: NodeId) -> Result<(), CompileError>
+        let saved: i64 = self.block().stack()
+        self.compile_node(ast, table, test)?
+        let jump_else: i64 = self.block().emit_jump(Opcode.JumpIfFalse)?
+        self.compile_node(ast, table, body)?
+        let jump_end: i64 = self.block().emit_jump(Opcode.Jump)?
+        let else_at: i64 = self.block().len()
+        self.block().set_stack(saved)
+        self.compile_node(ast, table, orelse)?
+        let end: i64 = self.block().len()
+        self.block().set_stack(saved + 1)
+        self.block().patch(jump_else, else_at)?
+        self.block().patch(jump_end, end)
+
+    # A read or `del` of `value.attr`; a store is `store_target`'s.
+    fn compile_attribute(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                         value: NodeId, attr: TextId, ctx: ExprCtx) -> Result<(), CompileError>
+        match ctx
+            Load =>
+                self.compile_node(ast, table, value)?
+                let text: StrView = text_of(ast, attr)?
+                let at: i64 = self.block().name_index(text)
+                self.block().emit(Opcode.LoadAttr, at)?
+            Store => return Err(CompileError.Unsupported("attribute in store context"))
+            Del => self.delete_attribute(ast, table, value, attr)?
+        Ok(())
+
+    # A read or `del` of `value[slice]`; a store is `store_target`'s.
+    fn compile_subscript(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                         value: NodeId, slice: NodeId, ctx: ExprCtx) -> Result<(), CompileError>
+        match ctx
+            Load =>
+                self.block().emit_helper(GET_ITEM)?
+                self.compile_node(ast, table, value)?
+                self.compile_node(ast, table, slice)?
+                self.block().emit(Opcode.Call, 2)?
+            Store => return Err(CompileError.Unsupported("subscript in store context"))
+            Del =>
+                self.block().emit_helper(DELETE_ITEM)?
+                self.compile_node(ast, table, value)?
+                self.compile_node(ast, table, slice)?
+                self.block().emit(Opcode.Call, 2)?
+                self.block().emit(Opcode.PopTop, 0)?
+        Ok(())
+
+    # --------------------------------------------------------- names and cells
+
+    fn load_name(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                 name: TextId) -> Result<(), CompileError>
+        let slot: Place = self.name_place(ast, table, name)?
+        self.block().load(slot)
+
+    # Where the current block keeps `name`: a cell or free variable is always
+    # a fast slot; a local is one in a function and a name in a module or
+    # class body; a global is a name the global opcodes reach.
+    fn name_place(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                  name: TextId) -> Result<Place, CompileError>
+        let s: @Scope = match table.scope(self.block().scope())
+            Some(x) => x
+            None => return Err(CompileError.Malformed)
+        let sym: @Symbol = match s.find(name)
+            Some(x) => x
+            None => return Err(CompileError.UnresolvedName(name))
+        let text: StrView = text_of(ast, name)?
+        let fast: bool = self.block().fast_locals()
+        let slot: Option<i64> = match sym.resolution()
+            Local =>
+                if not fast
+                    return Ok(named_place(self.block().name_index(text)))
+                self.block().varname_index(text)
+            Cell => self.block().cell_index(text)
+            Free => self.block().free_index(text)
+            GlobalImplicit =>
+                let at: i64 = self.block().name_index(text)
+                if fast
+                    return Ok(global_place(at))
+                return Ok(named_place(at))
+            GlobalExplicit => return Ok(global_place(self.block().name_index(text)))
+            Unresolved => None
+        match slot
+            Some(at) => Ok(fast_place(at))
+            None => Err(CompileError.UnresolvedName(name))
+
+    fn store_name(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                  name: TextId) -> Result<(), CompileError>
+        let slot: Place = self.name_place(ast, table, name)?
+        self.block().store(slot)
+
+    fn delete_name(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                   name: TextId) -> Result<(), CompileError>
+        let text: StrView = text_of(ast, name)?
+        self.block().emit_helper(DELETE_NAME)?
+        self.block().emit_const(Constant.Text(text))?
+        self.block().emit(Opcode.Call, 1)?
+        self.block().emit(Opcode.PopTop, 0)?
+        Ok(())
+
+    # ----------------------------------------------------------- statements
+
+    # `a = b = value` evaluates `value` once and stores it into each target,
+    # left to right, through a temporary when there is more than one.
+    fn compile_assign(self: @&Compiler, ast: @&Ast, table: @&SymTable, node_id: NodeId,
+                      targets: Seq, value: NodeId) -> Result<(), CompileError>
+        let items: [NodeId] = items_of(ast, targets)?
+        if items.len == 0
+            return Err(CompileError.Malformed)
+        self.compile_node(ast, table, value)?
+        if items.len == 1
+            return self.store_target(ast, table, items[0])
+        let shared: Place = self.block().temp(ast, node_id, 0)?
+        self.block().store(shared)?
+        for item in items
+            self.block().load(shared)?
+            self.store_target(ast, table, item)?
+        Ok(())
+
+    # Store the value on top of the stack into `target`, unpacking it into a
+    # tuple or list target element by element.
+    fn store_target(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                    target: NodeId) -> Result<(), CompileError>
+        let node: @Node = match ast.get(target)
+            Some(n) => n
+            None => return Err(CompileError.DanglingNode(target))
+        match node
+            Name { id, ctx } => self.store_name(ast, table, id)?
+            Attribute { value, attr, ctx } =>
+                self.compile_node(ast, table, value)?
+                let text: StrView = text_of(ast, attr)?
+                let at: i64 = self.block().name_index(text)
+                self.block().emit(Opcode.StoreAttr, at)?
+            Subscript { value, slice, ctx } =>
+                let stored: Place = self.block().temp(ast, target, 0)?
+                self.block().store(stored)?
+                self.block().emit_helper(SET_ITEM)?
+                self.compile_node(ast, table, value)?
+                self.compile_node(ast, table, slice)?
+                self.block().load(stored)?
+                self.block().emit(Opcode.Call, 3)?
+                self.block().emit(Opcode.PopTop, 0)?
+            Tuple { elts, ctx } => self.unpack_into(ast, table, elts)?
+            List { elts, ctx } => self.unpack_into(ast, table, elts)?
+            Starred { value, ctx } =>
+                return Err(CompileError.Unsupported("starred assignment target"))
+            _ => return Err(CompileError.Unsupported("assignment target"))
+        Ok(())
+
+    fn unpack_into(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                   elts: Seq) -> Result<(), CompileError>
+        let items: [NodeId] = items_of(ast, elts)?
+        self.block().emit(Opcode.UnpackSequence, items.len)?
+        for item in items
+            self.store_target(ast, table, item)?
+        Ok(())
+
+    # `target op= rhs` reads the target once and writes it once.
+    fn compile_augassign(self: @&Compiler, ast: @&Ast, table: @&SymTable, node_id: NodeId,
+                         target: NodeId, op: BinaryOp, rhs: NodeId) -> Result<(), CompileError>
+        let node: @Node = match ast.get(target)
+            Some(n) => n
+            None => return Err(CompileError.DanglingNode(target))
+        let code: i64 = binary_op_code(op)
+        match node
+            Name { id, ctx } =>
+                self.load_name(ast, table, id)?
+                self.compile_node(ast, table, rhs)?
+                self.block().emit(Opcode.BinaryOp, code)?
+                self.store_name(ast, table, id)
+            Attribute { value, attr, ctx } =>
+                self.augassign_attribute(ast, table, node_id, value, attr, code, rhs)
+            Subscript { value, slice, ctx } =>
+                self.augassign_subscript(ast, table, node_id, value, slice, code, rhs)
+            _ => Err(CompileError.Unsupported("augmented assignment target"))
+
+    # `value.attr op= rhs`, the object held in a temporary.
+    fn augassign_attribute(self: @&Compiler, ast: @&Ast, table: @&SymTable, node_id: NodeId,
+                           value: NodeId, attr: TextId, code: i64,
+                           rhs: NodeId) -> Result<(), CompileError>
+        let object: Place = self.block().temp(ast, node_id, 0)?
+        let result: Place = self.block().temp(ast, node_id, 1)?
+        let at: i64 = self.block().name_index(text_of(ast, attr)?)
+        self.compile_node(ast, table, value)?
+        self.block().store(object)?
+        self.block().load(object)?
+        self.block().emit(Opcode.LoadAttr, at)?
+        self.compile_node(ast, table, rhs)?
+        self.block().emit(Opcode.BinaryOp, code)?
+        self.block().store(result)?
+        self.block().load(result)?
+        self.block().load(object)?
+        self.block().emit(Opcode.StoreAttr, at)
+
+    # `value[slice] op= rhs`, the object and key held in temporaries.
+    fn augassign_subscript(self: @&Compiler, ast: @&Ast, table: @&SymTable, node_id: NodeId,
+                           value: NodeId, slice: NodeId, code: i64,
+                           rhs: NodeId) -> Result<(), CompileError>
+        let object: Place = self.block().temp(ast, node_id, 0)?
+        let key: Place = self.block().temp(ast, node_id, 1)?
+        let result: Place = self.block().temp(ast, node_id, 2)?
+        self.compile_node(ast, table, value)?
+        self.block().store(object)?
+        self.compile_node(ast, table, slice)?
+        self.block().store(key)?
+        self.block().emit_helper(GET_ITEM)?
+        self.block().load(object)?
+        self.block().load(key)?
+        self.block().emit(Opcode.Call, 2)?
+        self.compile_node(ast, table, rhs)?
+        self.block().emit(Opcode.BinaryOp, code)?
+        self.block().store(result)?
+        self.block().emit_helper(SET_ITEM)?
+        self.block().load(object)?
+        self.block().load(key)?
+        self.block().load(result)?
+        self.block().emit(Opcode.Call, 3)?
+        self.block().emit(Opcode.PopTop, 0)
+
+    fn compile_if(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                  test: NodeId, body: Seq, orelse: Seq) -> Result<(), CompileError>
+        let saved: i64 = self.block().stack()
+        self.compile_node(ast, table, test)?
+        let jump_else: i64 = self.block().emit_jump(Opcode.JumpIfFalse)?
+        self.compile_seq(ast, table, body)?
+        let else_body: [NodeId] = items_of(ast, orelse)?
+        if else_body.len > 0
+            let jump_end: i64 = self.block().emit_jump(Opcode.Jump)?
+            let else_at: i64 = self.block().len()
+            self.block().set_stack(saved)
+            self.compile_seq(ast, table, orelse)?
+            let end: i64 = self.block().len()
+            self.block().set_stack(saved)
+            self.block().patch(jump_else, else_at)?
+            self.block().patch(jump_end, end)?
+        else
+            let end: i64 = self.block().len()
+            self.block().set_stack(saved)
+            self.block().patch(jump_else, end)?
+        Ok(())
+
+    fn compile_while(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                     test: NodeId, body: Seq, orelse: Seq) -> Result<(), CompileError>
+        let saved: i64 = self.block().stack()
+        let start: i64 = self.block().len()
+        self.compile_node(ast, table, test)?
+        let jump_end: i64 = self.block().emit_jump(Opcode.JumpIfFalse)?
+        self.block().push_loop(start, false)
+        self.compile_seq(ast, table, body)?
+        let frame: LoopFrame = self.block().pop_loop()
+        self.block().emit(Opcode.Jump, start)?
+        let exited: i64 = self.block().len()
+        self.block().set_stack(saved)
+        self.block().patch(jump_end, exited)?
+        self.compile_seq(ast, table, orelse)?
+        let after: i64 = self.block().len()
+        self.block().set_stack(saved)
+        for at in frame.breaks
+            self.block().patch(at, after)?
+        Ok(())
+
+    fn compile_for(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                   target: NodeId, iter: NodeId, body: Seq,
+                   orelse: Seq) -> Result<(), CompileError>
+        let saved: i64 = self.block().stack()
+        self.call_helper(ast, table, GET_ITER, iter)?
+        let start: i64 = self.block().len()
+        let jump_end: i64 = self.block().emit_jump(Opcode.ForIter)?
+        self.block().push_loop(start, true)
+        self.store_target(ast, table, target)?
+        self.compile_seq(ast, table, body)?
+        let frame: LoopFrame = self.block().pop_loop()
+        self.block().emit(Opcode.Jump, start)?
+        let exited: i64 = self.block().len()
+        self.block().set_stack(saved)
+        self.block().patch(jump_end, exited)?
+        self.compile_seq(ast, table, orelse)?
+        let after: i64 = self.block().len()
+        self.block().set_stack(saved)
+        for at in frame.breaks
+            self.block().patch(at, after)?
+        Ok(())
+
+    # Leave the innermost loop: clean up the constructs inside it, drop a
+    # `for` loop's iterator and jump past its `else`.
+    fn compile_break(self: @&Compiler, ast: @&Ast, table: @&SymTable) -> Result<(), CompileError>
+        var depth: i64 = 0
+        var pops: bool = false
+        match self.block().top_loop()
+            Some(active) =>
+                depth = active.unwind_depth
+                pops = active.pops_iterator
+            None => return Err(CompileError.Unsupported("break outside a loop"))
+        let saved: i64 = self.block().stack()
+        self.unwind_to(ast, table, depth)?
+        if pops
+            self.block().emit(Opcode.PopTop, 0)?
+        let at: i64 = self.block().emit_jump(Opcode.Jump)?
+        self.block().set_stack(saved)
+        match self.block().top_loop()
+            Some(active) => active.breaks.push(at)
+            None => return Err(CompileError.Malformed)
+        Ok(())
+
+    fn compile_continue(self: @&Compiler, ast: @&Ast, table: @&SymTable) -> Result<(), CompileError>
+        var depth: i64 = 0
+        var target: i64 = 0
+        match self.block().top_loop()
+            Some(active) =>
+                depth = active.unwind_depth
+                target = active.continue_at
+            None => return Err(CompileError.Unsupported("continue outside a loop"))
+        self.unwind_to(ast, table, depth)?
+        self.block().emit(Opcode.Jump, target)
+
+    fn compile_delete(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                      targets: Seq) -> Result<(), CompileError>
+        let items: [NodeId] = items_of(ast, targets)?
+        for item in items
+            self.delete_target(ast, table, item)?
+        Ok(())
+
+    fn delete_target(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                     target: NodeId) -> Result<(), CompileError>
+        let node: @Node = match ast.get(target)
+            Some(n) => n
+            None => return Err(CompileError.DanglingNode(target))
+        match node
+            Name { id, ctx } => self.delete_name(ast, table, id)?
+            Attribute { value, attr, ctx } =>
+                self.delete_attribute(ast, table, value, attr)?
+            Subscript { value, slice, ctx } =>
+                self.block().emit_helper(DELETE_ITEM)?
+                self.compile_node(ast, table, value)?
+                self.compile_node(ast, table, slice)?
+                self.block().emit(Opcode.Call, 2)?
+                self.block().emit(Opcode.PopTop, 0)?
+            Tuple { elts, ctx } =>
+                self.compile_delete(ast, table, elts)?
+            List { elts, ctx } =>
+                self.compile_delete(ast, table, elts)?
+            _ => return Err(CompileError.Unsupported("delete target"))
+        Ok(())
+
+    fn delete_attribute(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                        value: NodeId, attr: TextId) -> Result<(), CompileError>
+        let text: StrView = text_of(ast, attr)?
+        self.block().emit_helper(DELETE_ATTR)?
+        self.compile_node(ast, table, value)?
+        self.block().emit_const(Constant.Text(text))?
+        self.block().emit(Opcode.Call, 2)?
+        self.block().emit(Opcode.PopTop, 0)?
+        Ok(())
+
+    fn compile_raise(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                     exc: Seq, cause: Seq) -> Result<(), CompileError>
+        let excs: [NodeId] = items_of(ast, exc)?
+        let causes: [NodeId] = items_of(ast, cause)?
+        if causes.len == 1
+            self.block().emit_helper(RAISE_FROM)?
+            self.compile_optional(ast, table, exc)?
+            self.compile_node(ast, table, causes[0])?
+            self.block().emit(Opcode.Call, 2)?
+        else
+            self.block().emit_helper(RAISE)?
+            self.compile_optional(ast, table, exc)?
+            self.block().emit(Opcode.Call, 1)?
+        self.block().emit(Opcode.PopTop, 0)?
+        Ok(())
+
+    # ------------------------------------------------------------- expressions
+
+    # `not` is a truth test; `-`, `+` and `~` call the runtime, except that a
+    # negated numeric literal folds to its constant.
+    fn compile_unary(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                     op: UnaryOp, operand: NodeId) -> Result<(), CompileError>
+        match op
+            Not =>
+                let saved: i64 = self.block().stack()
+                self.compile_node(ast, table, operand)?
+                let jump_false: i64 = self.block().emit_jump(Opcode.JumpIfFalse)?
+                self.block().emit_const(Constant.False)?
+                let jump_end: i64 = self.block().emit_jump(Opcode.Jump)?
+                let true_at: i64 = self.block().len()
+                self.block().set_stack(saved)
+                self.block().emit_const(Constant.True)?
+                let end: i64 = self.block().len()
+                self.block().set_stack(saved + 1)
+                self.block().patch(jump_false, true_at)?
+                self.block().patch(jump_end, end)?
+            USub => self.compile_numeric_unary(ast, table, op, UNARY_NEGATIVE, operand)?
+            UAdd => self.compile_numeric_unary(ast, table, op, UNARY_POSITIVE, operand)?
+            Invert => self.compile_numeric_unary(ast, table, op, UNARY_INVERT, operand)?
+        Ok(())
+
+    fn compile_numeric_unary(self: @&Compiler, ast: @&Ast, table: @&SymTable, op: UnaryOp,
+                             helper: StrView, operand: NodeId) -> Result<(), CompileError>
+        match folded_unary(ast, op, operand)?
+            Some(value) => self.block().emit_const(value)
+            None => self.call_helper(ast, table, helper, operand)
+
+    fn call_helper(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                   helper: StrView, operand: NodeId) -> Result<(), CompileError>
+        self.block().emit_helper(helper)?
+        self.compile_node(ast, table, operand)?
+        self.block().emit(Opcode.Call, 1)
+
+    # `a and b or c` yields the first operand that decides it, as Python does.
+    fn compile_bool(self: @&Compiler, ast: @&Ast, table: @&SymTable, node_id: NodeId,
+                    op: BoolOp, values: Seq) -> Result<(), CompileError>
+        let items: [NodeId] = items_of(ast, values)?
+        if items.len == 0
+            return Err(CompileError.Malformed)
+        if items.len == 1
+            return self.compile_node(ast, table, items[0])
+        let saved: i64 = self.block().stack()
+        let held: Place = self.block().temp(ast, node_id, 0)?
+        var jumps: Vec<i64> = vec_new<i64>()
+        for i in 0..items.len - 1
+            self.compile_node(ast, table, items[i])?
+            self.block().store(held)?
+            self.block().load(held)?
+            let jump: i64 = match op
+                And => self.block().emit_jump(Opcode.JumpIfFalse)?
+                Or => self.block().emit_jump(Opcode.JumpIfTrue)?
+            jumps.push(jump)
+        self.compile_node(ast, table, items[items.len - 1])?
+        let jump_end: i64 = self.block().emit_jump(Opcode.Jump)?
+        let short_at: i64 = self.block().len()
+        self.block().set_stack(saved)
+        self.block().load(held)?
+        let after: i64 = self.block().len()
+        self.block().set_stack(saved + 1)
+        for jump in jumps
+            self.block().patch(jump, short_at)?
+        self.block().patch(jump_end, after)?
+        Ok(())
+
+    # `a < b` compares once; `a < b < c` evaluates each operand once and
+    # yields the first false comparison's result, or the last one's.
+    fn compile_compare(self: @&Compiler, ast: @&Ast, table: @&SymTable, node_id: NodeId,
+                       left: NodeId, ops: OpSeq, comparators: Seq) -> Result<(), CompileError>
+        let codes: [CompareOp] = match ast.op_items(ops)
+            Some(x) => x
+            None => return Err(CompileError.Malformed)
+        let cmps: [NodeId] = items_of(ast, comparators)?
+        if codes.len != cmps.len or cmps.len == 0
+            return Err(CompileError.Malformed)
+        self.compile_node(ast, table, left)?
+        if cmps.len == 1
+            self.compile_node(ast, table, cmps[0])?
+            return self.block().emit(Opcode.CompareOp, compare_op_code(codes[0]))
+        self.compile_compare_chain(ast, table, node_id, codes, cmps)
+
+    # The chain after its left operand, which is on the stack. `previous`
+    # holds each left operand in turn, and the result that stopped the chain.
+    fn compile_compare_chain(self: @&Compiler, ast: @&Ast, table: @&SymTable, node_id: NodeId,
+                             codes: [CompareOp], cmps: [NodeId]) -> Result<(), CompileError>
+        let saved: i64 = self.block().stack() - 1
+        let previous: Place = self.block().temp(ast, node_id, 0)?
+        let operand: Place = self.block().temp(ast, node_id, 1)?
+        self.block().store(previous)?
+        var false_jumps: Vec<i64> = vec_new<i64>()
+        let last: i64 = cmps.len - 1
+        for i in 0..last
+            self.compile_node(ast, table, cmps[i])?
+            self.block().store(operand)?
+            self.block().load(previous)?
+            self.block().load(operand)?
+            self.block().emit(Opcode.CompareOp, compare_op_code(codes[i]))?
+            self.block().store(previous)?
+            self.block().load(previous)?
+            false_jumps.push(self.block().emit_jump(Opcode.JumpIfFalse)?)
+            self.block().load(operand)?
+            self.block().store(previous)?
+        self.block().load(previous)?
+        self.compile_node(ast, table, cmps[last])?
+        self.block().emit(Opcode.CompareOp, compare_op_code(codes[last]))?
+        let jump_end: i64 = self.block().emit_jump(Opcode.Jump)?
+        let false_at: i64 = self.block().len()
+        self.block().set_stack(saved)
+        self.block().load(previous)?
+        self.block().set_stack(saved + 1)
+        for jump in false_jumps
+            self.block().patch(jump, false_at)?
+        self.block().patch_here(jump_end)
+
+    fn compile_call(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                    func: NodeId, args: Seq, keywords: Seq) -> Result<(), CompileError>
+        let pos: [NodeId] = items_of(ast, args)?
+        let kws: [NodeId] = items_of(ast, keywords)?
+        var starred: bool = false
+        for arg in pos
+            if is_starred(ast, arg)
+                starred = true
+        if kws.len == 0 and not starred
+            self.compile_node(ast, table, func)?
+            for arg in pos
+                self.compile_node(ast, table, arg)?
+            self.block().emit(Opcode.Call, pos.len)?
+        else
+            self.block().emit_helper(CALL_KEYWORDS)?
+            self.block().emit_const(Constant.Int(pos.len))?
+            self.compile_node(ast, table, func)?
+            for arg in pos
+                self.compile_node(ast, table, arg)?
+            for key in kws
+                let node: @Node = match ast.get(key)
+                    Some(n) => n
+                    None => return Err(CompileError.DanglingNode(key))
+                match node
+                    Keyword { arg, value } =>
+                        let names: [TextId] = match ast.text_items(arg)
+                            Some(x) => x
+                            None => return Err(CompileError.Malformed)
+                        let shown: StrView = if names.len == 1 then text_of(ast, names[0])? else ""
+                        self.block().emit_const(Constant.Text(shown))?
+                        self.compile_node(ast, table, value)?
+                    _ => return Err(CompileError.Malformed)
+            let argc: i64 = 2 + pos.len + 2 * kws.len
+            self.block().emit(Opcode.Call, argc)?
+        Ok(())
+
+    # `(target := value)` stores the value and leaves it as the result.
+    fn compile_named_expr(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                          target: NodeId, value: NodeId) -> Result<(), CompileError>
+        let name: TextId = match ast.get(target)
+            Some(node) =>
+                match node
+                    Name { id, ctx } => id
+                    _ => return Err(CompileError.Malformed)
+            None => return Err(CompileError.DanglingNode(target))
+        self.compile_node(ast, table, value)?
+        self.store_name(ast, table, name)?
+        self.load_name(ast, table, name)
+
+    fn compile_build(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                     helper: StrView, elts: Seq) -> Result<(), CompileError>
+        let items: [NodeId] = items_of(ast, elts)?
+        self.block().emit_helper(helper)?
+        for item in items
+            self.compile_node(ast, table, item)?
+        self.block().emit(Opcode.Call, items.len)?
+        Ok(())
+
+    # `__build_dict__` takes key, value pairs; a `**mapping` entry is the pair
+    # (`__star__(mapping)`, None), which no literal key can spell.
+    fn compile_dict(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                    items: Seq) -> Result<(), CompileError>
+        let entries: [NodeId] = items_of(ast, items)?
+        self.block().emit_helper(BUILD_DICT)?
+        for entry in entries
+            let node: @Node = match ast.get(entry)
+                Some(n) => n
+                None => return Err(CompileError.DanglingNode(entry))
+            match node
+                DictEntry { key, value } =>
+                    let keys: [NodeId] = items_of(ast, key)?
+                    if keys.len == 1
+                        self.compile_node(ast, table, keys[0])?
+                        self.compile_node(ast, table, value)?
+                    else
+                        self.call_helper(ast, table, STAR, value)?
+                        self.block().emit_const(Constant.None)?
+                _ => return Err(CompileError.Malformed)
+        self.block().emit(Opcode.Call, 2 * entries.len)
+
+    fn compile_optional(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                        seq: Seq) -> Result<(), CompileError>
+        let items: [NodeId] = items_of(ast, seq)?
+        if items.len == 1
+            self.compile_node(ast, table, items[0])?
+        else
+            self.block().emit_const(Constant.None)?
+        Ok(())
+
+    # ---------------------------------------------------------------- imports
+
+    fn compile_import(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                      names: Seq) -> Result<(), CompileError>
+        let aliases: [NodeId] = items_of(ast, names)?
+        for alias in aliases
+            let node: @Node = match ast.get(alias)
+                Some(n) => n
+                None => return Err(CompileError.DanglingNode(alias))
+            match node
+                Alias { name, asname } =>
+                    let module_text: StrView = text_of(ast, name)?
+                    let written: [TextId] = match ast.text_items(asname)
+                        Some(x) => x
+                        None => return Err(CompileError.Malformed)
+                    self.block().emit_helper(IMPORT)?
+                    self.block().emit_const(Constant.Text(module_text))?
+                    var bound: TextId = name
+                    var fromlist: StrView = ""
+                    if written.len == 1
+                        bound = written[0]
+                        fromlist = last_component(module_text)
+                    else
+                        bound = ast.intern(first_component(module_text))
+                    self.block().emit_const(Constant.Text(fromlist))?
+                    self.block().emit_const(Constant.Int(0))?
+                    self.block().emit(Opcode.Call, 3)?
+                    self.store_name(ast, table, bound)?
+                _ => return Err(CompileError.Malformed)
+        Ok(())
+
+    fn compile_import_from(self: @&Compiler, ast: @&Ast, table: @&SymTable, node_id: NodeId,
+                           module: TextSeq, names: Seq, level: i64) -> Result<(), CompileError>
+        let aliases: [NodeId] = items_of(ast, names)?
+        let module_text: StrView = join_text_ids(ast, module, ".")?
+        let fromlist: StrView = join_aliases(ast, names)?
+        self.block().emit_helper(IMPORT)?
+        self.block().emit_const(Constant.Text(module_text))?
+        self.block().emit_const(Constant.Text(fromlist))?
+        self.block().emit_const(Constant.Int(level))?
+        self.block().emit(Opcode.Call, 3)?
+        if aliases.len == 0
+            self.block().emit(Opcode.PopTop, 0)?
+            return Ok(())
+        let imported: Place = self.block().temp(ast, node_id, 0)?
+        self.block().store(imported)?
+        for alias in aliases
+            let node: @Node = match ast.get(alias)
+                Some(n) => n
+                None => return Err(CompileError.DanglingNode(alias))
+            match node
+                Alias { name, asname } =>
+                    let shown: StrView = text_of(ast, name)?
+                    let written: [TextId] = match ast.text_items(asname)
+                        Some(x) => x
+                        None => return Err(CompileError.Malformed)
+                    if shown.eq("*")
+                        self.block().emit_helper(IMPORT_STAR)?
+                        self.block().load(imported)?
+                        self.block().emit(Opcode.Call, 1)?
+                        self.block().emit(Opcode.PopTop, 0)?
+                    else
+                        self.block().load(imported)?
+                        let at: i64 = self.block().name_index(shown)
+                        self.block().emit(Opcode.LoadAttr, at)?
+                        let bound: TextId = if written.len == 1 then written[0] else name
+                        self.store_name(ast, table, bound)?
+                _ => return Err(CompileError.Malformed)
+        Ok(())
+
+    # -------------------------------------------------------- with and try
+
+    # `with a as x, b:` nests one protected range per item. Leaving a body
+    # normally calls `__with_exit__(manager, None)`; an exception calls it
+    # with the exception and re-raises unless the result is true.
+    fn compile_with(self: @&Compiler, ast: @&Ast, table: @&SymTable, node_id: NodeId,
+                    items: Seq, body: Seq) -> Result<(), CompileError>
+        let entries: [NodeId] = items_of(ast, items)?
+        if entries.len == 0
+            return self.compile_seq(ast, table, body)
+        let caught: Place = self.block().temp(ast, node_id, 0)?
+        self.compile_with_level(ast, table, entries, 0, body, caught)
+
+    fn compile_with_level(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                          entries: [NodeId], at: i64, body: Seq,
+                          caught: Place) -> Result<(), CompileError>
+        if at >= entries.len
+            return self.compile_seq(ast, table, body)
+        let node: @Node = match ast.get(entries[at])
+            Some(n) => n
+            None => return Err(CompileError.DanglingNode(entries[at]))
+        match node
+            WithItem { context_expr, optional_vars } =>
+                let manager: Place = self.block().temp(ast, entries[at], 0)?
+                self.compile_node(ast, table, context_expr)?
+                self.block().store(manager)?
+                self.block().emit_helper(WITH_ENTER)?
+                self.block().load(manager)?
+                self.block().emit(Opcode.Call, 1)?
+                let bound: [NodeId] = items_of(ast, optional_vars)?
+                if bound.len == 0
+                    self.block().emit(Opcode.PopTop, 0)?
+                else if bound.len == 1
+                    self.store_target(ast, table, bound[0])?
+                else
+                    return Err(CompileError.Malformed)
+                let depth: i64 = self.block().stack()
+                let body_start: i64 = self.block().len()
+                let level: i64 = self.block().push_unwind(Unwind.With(manager))
+                self.compile_with_level(ast, table, entries, at + 1, body, caught)?
+                self.block().pop_unwind()
+                let body_end: i64 = self.block().len()
+                self.emit_exit(manager, None)?
+                self.block().emit(Opcode.PopTop, 0)?
+                let jump: i64 = self.block().emit_jump(Opcode.Jump)?
+                let handler: i64 = self.block().len()
+                self.block().record_guarded(level, body_start, body_end, handler, depth)
+                self.block().drop_holes(level)
+                self.block().set_stack(depth + 1)
+                self.block().store(caught)?
+                self.emit_exit(manager, Some(caught))?
+                let suppressed: i64 = self.block().emit_jump(Opcode.JumpIfTrue)?
+                self.emit_reraise(caught)?
+                let after: i64 = self.block().len()
+                self.block().set_stack(depth)
+                self.block().patch(jump, after)?
+                self.block().patch(suppressed, after)?
+                Ok(())
+            _ => Err(CompileError.Malformed)
+
+    # Push `__with_exit__(manager, exception or None)`'s result.
+    fn emit_exit(self: @&Compiler, manager: Place,
+                 caught: Option<Place>) -> Result<(), CompileError>
+        self.block().emit_helper(WITH_EXIT)?
+        self.block().load(manager)?
+        match caught
+            Some(exc) => self.block().load(exc)?
+            None => self.block().emit_const(Constant.None)?
+        self.block().emit(Opcode.Call, 2)
+
+    # Raise `caught` again. The block's code ends there, so a `Return` closes
+    # it for a reader that walks straight-line code.
+    fn emit_reraise(self: @&Compiler, caught: Place) -> Result<(), CompileError>
+        self.block().emit_helper(RERAISE)?
+        self.block().load(caught)?
+        self.block().emit(Opcode.Call, 1)?
+        self.block().emit(Opcode.PopTop, 0)?
+        self.block().emit_const(Constant.None)?
+        self.block().emit(Opcode.Return, 0)
+
+    # `try` lowers to protected ranges. The body's range goes to the `except`
+    # dispatch; with a `finally`, the body (or the dispatch, handlers and
+    # `else`) go to a path that runs the final body and re-raises.
+    fn compile_try(self: @&Compiler, ast: @&Ast, table: @&SymTable, node_id: NodeId,
+                   try_body: Seq, handlers: Seq, orelse: Seq,
+                   finalbody: Seq) -> Result<(), CompileError>
+        let hs: [NodeId] = items_of(ast, handlers)?
+        let has_f: bool = items_of(ast, finalbody)?.len > 0
+        if hs.len == 0 and not has_f
+            return Err(CompileError.Malformed)
+        let caught: Place = self.block().temp(ast, node_id, 0)?
+        let depth: i64 = self.block().stack()
+        var guards: Vec<Range> = vec_new<Range>()
+        var final_level: i64 = 0
+        if has_f
+            final_level = self.block().push_unwind(Unwind.Finally(finalbody))
+        if hs.len > 0
+            self.compile_try_except(ast, table, try_body, hs, orelse, caught, @&guards)?
+        else
+            let body_start: i64 = self.block().len()
+            self.compile_seq(ast, table, try_body)?
+            guards.push(Range { start: body_start, end: self.block().len() })
+        self.block().set_stack(depth)
+        if not has_f
+            return Ok(())
+        self.block().pop_unwind()
+        let raised: Place = self.block().temp(ast, node_id, 1)?
+        self.compile_finally(ast, table, finalbody, final_level, caught, raised, @guards)
+
+    # The body, protected by the `except` dispatch; the dispatch, which
+    # re-raises when no clause matches; and the `else`. Adds to `guards` the
+    # ranges an enclosing `finally` protects.
+    fn compile_try_except(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                          try_body: Seq, handlers: [NodeId], orelse: Seq,
+                          caught: Place, guards: @&Vec<Range>) -> Result<(), CompileError>
+        let depth: i64 = self.block().stack()
+        let body_start: i64 = self.block().len()
+        let level: i64 = self.block().push_unwind(Unwind.Handler)
+        self.compile_seq(ast, table, try_body)?
+        self.block().pop_unwind()
+        let body_end: i64 = self.block().len()
+        let jump_else: i64 = self.block().emit_jump(Opcode.Jump)?
+        let dispatch: i64 = self.block().len()
+        self.block().record_guarded(level, body_start, body_end, dispatch, depth)
+        self.block().drop_holes(level)
+        self.block().set_stack(depth + 1)
+        self.block().store(caught)?
+        var handler_jumps: Vec<i64> = vec_new<i64>()
+        for handler in handlers
+            handler_jumps.push(self.compile_handler(ast, table, handler, caught)?)
+        self.emit_reraise(caught)?
+        let dispatch_end: i64 = self.block().len()
+        guards.push(Range { start: dispatch, end: dispatch_end })
+        self.block().set_stack(depth)
+        self.block().patch(jump_else, dispatch_end)?
+        self.compile_seq(ast, table, orelse)?
+        let after_else: i64 = self.block().len()
+        guards.push(Range { start: dispatch_end, end: after_else })
+        for jump in handler_jumps
+            self.block().patch(jump, after_else)?
+        Ok(())
+
+    # Run `finalbody` on both paths: leaving normally with `raised` false,
+    # and from an exception in `guards` with it true, re-raising after.
+    fn compile_finally(self: @&Compiler, ast: @&Ast, table: @&SymTable, finalbody: Seq,
+                       level: i64, caught: Place, raised: Place,
+                       guards: @Vec<Range>) -> Result<(), CompileError>
+        let depth: i64 = self.block().stack()
+        self.block().emit_const(Constant.False)?
+        self.block().store(raised)?
+        let jump_finally: i64 = self.block().emit_jump(Opcode.Jump)?
+        let error_start: i64 = self.block().len()
+        for i in 0..guards.len()
+            let guard: Range = guards.get(i)
+            self.block().record_guarded(level, guard.start, guard.end, error_start, depth)
+        self.block().drop_holes(level)
+        self.block().set_stack(depth + 1)
+        self.block().store(caught)?
+        self.block().emit_const(Constant.True)?
+        self.block().store(raised)?
+        self.block().set_stack(depth)
+        self.block().patch_here(jump_finally)?
+        self.compile_seq(ast, table, finalbody)?
+        self.block().load(raised)?
+        let skip_raise: i64 = self.block().emit_jump(Opcode.JumpIfFalse)?
+        self.emit_reraise(caught)?
+        self.block().set_stack(depth)
+        self.block().patch_here(skip_raise)
+
+    # One `except` clause: test `caught` against its type, bind it, run the
+    # body, unbind the name as CPython does and jump past the statement.
+    # Returns that jump; a failed test falls through to the next clause.
+    fn compile_handler(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                       handler: NodeId, caught: Place) -> Result<i64, CompileError>
+        let node: @Node = match ast.get(handler)
+            Some(n) => n
+            None => return Err(CompileError.DanglingNode(handler))
+        match node
+            ExceptHandler { exc_type, name, body } =>
+                let types: [NodeId] = items_of(ast, exc_type)?
+                let written: [TextId] = match ast.text_items(name)
+                    Some(x) => x
+                    None => return Err(CompileError.Malformed)
+                self.block().emit_helper(EXCEPT_MATCH)?
+                self.block().load(caught)?
+                if types.len == 1
+                    self.compile_node(ast, table, types[0])?
+                else
+                    self.block().emit_const(Constant.None)?
+                self.block().emit(Opcode.Call, 2)?
+                let jump_next: i64 = self.block().emit_jump(Opcode.JumpIfFalse)?
+                if written.len == 1
+                    self.block().load(caught)?
+                    self.store_name(ast, table, written[0])?
+                self.compile_seq(ast, table, body)?
+                if written.len == 1
+                    self.block().emit_const(Constant.None)?
+                    self.store_name(ast, table, written[0])?
+                    self.delete_name(ast, table, written[0])?
+                let jump: i64 = self.block().emit_jump(Opcode.Jump)?
+                let next_clause: i64 = self.block().len()
+                self.block().patch(jump_next, next_clause)?
+                Ok(jump)
+            _ => Err(CompileError.Malformed)
+
+    # ------------------------------------------------------ nested blocks
+
+    fn nested_scope(self: @&Compiler, id: NodeId) -> Result<ScopeId, CompileError>
+        match self.bindings.scope_of(id)
+            Some(scope) => Ok(scope)
+            None => Err(CompileError.MissingScope(id))
+
+    fn compile_function(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                        id: NodeId, name: TextId, args: NodeId, body: Seq,
+                        decorators: Seq) -> Result<(), CompileError>
+        let decs: [NodeId] = items_of(ast, decorators)?
+        for dec in decs
+            self.compile_node(ast, table, dec)?
+        let label: StrView = text_of(ast, name)?
+        let scope: ScopeId = self.nested_scope(id)?
+        self.block().emit_helper(MAKE_FUNCTION)?
+        let code_id: i64 = self.compile_block(
+            ast, table, scope, BlockBody.Statements(body), label)?
+        self.emit_make_function(ast, table, code_id, label, args)?
+        for i in 0..decs.len
+            self.block().emit(Opcode.Call, 1)?
+        self.store_name(ast, table, name)
+
+    # `__build_class__` takes the body's code index, the name, the number of
+    # bases, the bases and then each keyword as a (name, value) pair.
+    fn compile_class(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                     id: NodeId, name: TextId, bases: Seq, keywords: Seq,
+                     body: Seq, decorators: Seq) -> Result<(), CompileError>
+        let decs: [NodeId] = items_of(ast, decorators)?
+        let base_items: [NodeId] = items_of(ast, bases)?
+        let kw_items: [NodeId] = items_of(ast, keywords)?
+        for dec in decs
+            self.compile_node(ast, table, dec)?
+        let label: StrView = text_of(ast, name)?
+        let scope: ScopeId = self.nested_scope(id)?
+        self.block().emit_helper(BUILD_CLASS)?
+        let code_id: i64 = self.compile_block(
+            ast, table, scope, BlockBody.Statements(body), label)?
+        self.block().emit_const(Constant.Int(code_id))?
+        self.block().emit_const(Constant.Text(label))?
+        self.block().emit_const(Constant.Int(base_items.len))?
+        for base in base_items
+            self.compile_node(ast, table, base)?
+        for key in kw_items
+            self.compile_keyword(ast, table, key)?
+        self.block().emit(Opcode.Call, 3 + base_items.len + 2 * kw_items.len)?
+        for i in 0..decs.len
+            self.block().emit(Opcode.Call, 1)?
+        self.store_name(ast, table, name)
+
+    # A keyword argument as its (name, value) pair; `**mapping` has the name "".
+    fn compile_keyword(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                       key: NodeId) -> Result<(), CompileError>
+        let node: @Node = match ast.get(key)
+            Some(n) => n
+            None => return Err(CompileError.DanglingNode(key))
+        match node
+            Keyword { arg, value } =>
+                let names: [TextId] = match ast.text_items(arg)
+                    Some(x) => x
+                    None => return Err(CompileError.Malformed)
+                let shown: StrView = if names.len == 1 then text_of(ast, names[0])? else ""
+                self.block().emit_const(Constant.Text(shown))?
+                self.compile_node(ast, table, value)
+            _ => Err(CompileError.Malformed)
+
+    fn compile_lambda(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                      id: NodeId, args: NodeId, body: NodeId) -> Result<(), CompileError>
+        let scope: ScopeId = self.nested_scope(id)?
+        self.block().emit_helper(MAKE_FUNCTION)?
+        let code_id: i64 = self.compile_block(
+            ast, table, scope, BlockBody.Expr(body), LAMBDA_LABEL)?
+        self.emit_make_function(ast, table, code_id, LAMBDA_LABEL, args)
+
+    # `__make_function__`'s operands, after the helper: the code index, the
+    # name, CPython's argcount, posonlyargcount and kwonlyargcount, the
+    # `co_flags` bits for `*args` and `**kwargs`, the number of positional
+    # defaults, those defaults, and each keyword-only default as a
+    # (name, value) pair.
+    fn emit_make_function(self: @&Compiler, ast: @&Ast, table: @&SymTable, code_id: i64,
+                          label: StrView, args_id: NodeId) -> Result<(), CompileError>
+        let node: @Node = match ast.get(args_id)
+            Some(n) => n
+            None => return Err(CompileError.DanglingNode(args_id))
+        match node
+            Arguments { posonlyargs, args, vararg, kwonlyargs, kw_defaults,
+                        kwarg, defaults } =>
+                let posonly: [NodeId] = items_of(ast, posonlyargs)?
+                let plain: [NodeId] = items_of(ast, args)?
+                let kwonly: [NodeId] = items_of(ast, kwonlyargs)?
+                let ds: [NodeId] = items_of(ast, defaults)?
+                let kds: [NodeId] = items_of(ast, kw_defaults)?
+                if kds.len != 0 and kds.len != kwonly.len
+                    return Err(CompileError.Unsupported("unplaced keyword-only defaults"))
+                var flags: i64 = 0
+                if items_of(ast, vararg)?.len > 0
+                    flags = flags | CO_VARARGS
+                if items_of(ast, kwarg)?.len > 0
+                    flags = flags | CO_VARKEYWORDS
+                self.block().emit_const(Constant.Int(code_id))?
+                self.block().emit_const(Constant.Text(label))?
+                self.block().emit_const(Constant.Int(posonly.len + plain.len))?
+                self.block().emit_const(Constant.Int(posonly.len))?
+                self.block().emit_const(Constant.Int(kwonly.len))?
+                self.block().emit_const(Constant.Int(flags))?
+                self.block().emit_const(Constant.Int(ds.len))?
+                for item in ds
+                    self.compile_node(ast, table, item)?
+                for i in 0..kds.len
+                    self.block().emit_const(Constant.Text(arg_name(ast, kwonly[i])?))?
+                    self.compile_node(ast, table, kds[i])?
+                self.block().emit(Opcode.Call, 7 + ds.len + 2 * kds.len)
+            _ => Err(CompileError.Malformed)
+
+    # ------------------------------------------------------ comprehensions
+
+    fn compile_genexpr(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                       id: NodeId, elt: NodeId, generators: Seq) -> Result<(), CompileError>
+        let gens: [NodeId] = items_of(ast, generators)?
+        if gens.len == 0
+            return Err(CompileError.Malformed)
+        let outer: @Node = match ast.get(gens[0])
+            Some(n) => n
+            None => return Err(CompileError.DanglingNode(gens[0]))
+        let first_iter: NodeId = match outer
+            Generator { target, iter, ifs, is_async } => iter
+            _ => return Err(CompileError.Malformed)
+        let scope: ScopeId = self.nested_scope(id)?
+        self.block().emit_helper(BUILD_GENERATOR)?
+        let body: BlockBody = BlockBody.GenExpr { owner: id, elt: elt, generators: generators }
+        let code_id: i64 = self.compile_block(ast, table, scope, body, GENEXPR_LABEL)?
+        self.block().emit_const(Constant.Int(code_id))?
+        self.call_helper(ast, table, GET_ITER, first_iter)?
+        self.block().emit(Opcode.Call, 2)
+
+    # A generator expression's block collects its elements into a list that
+    # `__build_generator__` iterates: the landed wordcode has no yield.
+    fn compile_genexpr_body(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                            owner: NodeId, elt: NodeId,
+                            generators: Seq) -> Result<(), CompileError>
+        let gens: [NodeId] = items_of(ast, generators)?
+        let collected: Place = self.block().temp(ast, owner, 0)?
+        self.block().emit_helper(BUILD_LIST)?
+        self.block().emit(Opcode.Call, 0)?
+        self.block().store(collected)?
+        self.compile_generator(ast, table, gens, 0, true, collected, elt, None)?
+        self.block().load(collected)
+
+    # A list, set or dict comprehension runs inline in the enclosing block
+    # (PEP 709), collecting into a temporary.
+    fn compile_inlined_comp(self: @&Compiler, ast: @&Ast, table: @&SymTable, owner: NodeId,
+                            build: StrView, elt: NodeId, key: Option<NodeId>,
+                            generators: Seq) -> Result<(), CompileError>
+        let gens: [NodeId] = items_of(ast, generators)?
+        if gens.len == 0
+            return Err(CompileError.Malformed)
+        let collected: Place = self.block().temp(ast, owner, 0)?
+        self.block().emit_helper(build)?
+        self.block().emit(Opcode.Call, 0)?
+        self.block().store(collected)?
+        self.compile_generator(ast, table, gens, 0, false, collected, elt, key)?
+        self.block().load(collected)
+
+    # The loop for `gens[index]` and, inside it, the loops after it; the
+    # innermost body adds an element to `collected`. The first iterator of a
+    # generator expression is its `.0` parameter.
+    fn compile_generator(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                         gens: [NodeId], index: i64, first_is_param: bool,
+                         collected: Place, elt: NodeId,
+                         key: Option<NodeId>) -> Result<(), CompileError>
+        var bound: NodeId = gens[index]
+        var iterable: NodeId = gens[index]
+        var filters: Seq = Seq { start: 0, len: 0 }
+        match ast.get(gens[index])
+            Some(node) =>
+                match node
+                    Generator { target, iter, ifs, is_async } =>
+                        bound = target
+                        iterable = iter
+                        filters = ifs
+                    _ => return Err(CompileError.Malformed)
+            None => return Err(CompileError.DanglingNode(gens[index]))
+        let saved: i64 = self.block().stack()
+        if index == 0 and first_is_param
+            let dot0: TextId = ast.intern(".0")
+            self.load_name(ast, table, dot0)?
+        else
+            self.call_helper(ast, table, GET_ITER, iterable)?
+        let start: i64 = self.block().len()
+        let jump_end: i64 = self.block().emit_jump(Opcode.ForIter)?
+        self.store_target(ast, table, bound)?
+        for cond in items_of(ast, filters)?
+            self.compile_node(ast, table, cond)?
+            let jump: i64 = self.block().emit_jump(Opcode.JumpIfFalse)?
+            self.block().patch(jump, start)?
+        if index + 1 < gens.len
+            self.compile_generator(ast, table, gens, index + 1, false, collected, elt, key)?
+        else
+            self.emit_collect(ast, table, collected, elt, key)?
+        self.block().emit(Opcode.Jump, start)?
+        self.block().set_stack(saved)
+        self.block().patch_here(jump_end)
+
+    # `collected = __collect__(collected, elt)`, or `__collect_pair__` with
+    # `elt` as the key for a dict comprehension.
+    fn emit_collect(self: @&Compiler, ast: @&Ast, table: @&SymTable, collected: Place,
+                    elt: NodeId, key: Option<NodeId>) -> Result<(), CompileError>
+        match key
+            Some(value) =>
+                self.block().emit_helper(COLLECT_PAIR)?
+                self.block().load(collected)?
+                self.compile_node(ast, table, elt)?
+                self.compile_node(ast, table, value)?
+                self.block().emit(Opcode.Call, 3)?
+            None =>
+                self.block().emit_helper(COLLECT)?
+                self.block().load(collected)?
+                self.compile_node(ast, table, elt)?
+                self.block().emit(Opcode.Call, 2)?
+        self.block().store(collected)
+
+
+
+fn is_starred(ast: @&Ast, id: NodeId) -> bool
+    match ast.get(id)
+        Some(node) =>
+            match node
+                Starred { value, ctx } => true
+                _ => false
+        None => false
+
+fn join_text_ids(ast: @&Ast, ids: TextSeq,
+                 sep: StrView) -> Result<StrView, CompileError>
+    let items: [TextId] = match ast.text_items(ids)
+        Some(x) => x
+        None => return Err(CompileError.Malformed)
+    var out: String = string_new()
+    for i in 0..items.len
+        if i > 0
+            out.push_str(sep)
+        out.push_str(text_of(ast, items[i])?)
+    let id: TextId = ast.intern(out.as_view())
+    text_of(ast, id)
+
+fn join_aliases(ast: @&Ast, names: Seq) -> Result<StrView, CompileError>
+    let items: [NodeId] = items_of(ast, names)?
+    var out: String = string_new()
+    for i in 0..items.len
+        if i > 0
+            out.push_str(",")
+        let node: @Node = match ast.get(items[i])
+            Some(n) => n
+            None => return Err(CompileError.DanglingNode(items[i]))
+        match node
+            Alias { name, asname } => out.push_str(text_of(ast, name)?)
+            _ => return Err(CompileError.Malformed)
+    let id: TextId = ast.intern(out.as_view())
+    text_of(ast, id)
+
+fn arg_name(ast: @&Ast, arg: NodeId) -> Result<StrView, CompileError>
+    match ast.get(arg)
+        Some(node) =>
+            match node
+                Arg { name } => text_of(ast, name)
+                _ => Err(CompileError.Malformed)
+        None => Err(CompileError.DanglingNode(arg))
+
+fn first_component(text: StrView) -> StrView
+    let dot: i64 = text.find_byte('.')
+    if dot < text.len
+        return text.take(dot)
+    text
+
+fn last_component(text: StrView) -> StrView
+    var last: i64 = -1
+    for i in 0..text.len
+        if text.get(i) == '.'
+            last = i
+    if last >= 0
+        return text.skip(last + 1)
+    ""
+
+impl Compiler
+    fn compile_module(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                      root: NodeId) -> Result<(), CompileError>
+        let body: Seq = match ast.get(root)
+            Some(node) =>
+                match node
+                    Module(seq) => seq
+                    _ => return Err(CompileError.NotAModule)
+            None => return Err(CompileError.DanglingNode(root))
+        let _ = self.compile_block(ast, table, table.root(), BlockBody.Module(body), MODULE_LABEL)?
+        Ok(())
+
+    # The module block completes last; the nested blocks keep their order.
+    fn take_module(self: @&Compiler) -> CompiledModule
+        let root_block: CompiledCode = self.completed.pop()
+        var nested: Vec<CompiledCode> = vec_new<CompiledCode>()
+        while self.completed.len() > 0
+            nested.push(self.completed.pop())
+        let n: i64 = nested.len()
+        for i in 0..n / 2
+            let _ = nested.swap(i, n - 1 - i)
+        CompiledModule { root: root_block, nested: nested }
+
+# Compile the module at `root`, which must be the tree `table` analysed.
+# The returned code borrows `ast`'s text pool.
+pub fn compile(ast: @&Ast, table: @&SymTable, root: NodeId) -> Result<CompiledModule, CompileError>
+    var compiler: Compiler = Compiler.new(bindings_for(ast, table, root)?)
+    compiler.compile_module(ast, table, root)?
+    Ok(compiler.take_module())

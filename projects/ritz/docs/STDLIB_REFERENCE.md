@@ -838,7 +838,8 @@ struct Vec<T>
 | `v.valid()` | `fn() -> bool` | Always true: an empty Vec with null data is valid |
 | `v.grow(new_cap)` | `fn(new_cap: i64) -> bool` | Grow to `new_cap`; true when the Vec has the capacity |
 | `v.ensure_cap(needed)` | `fn(needed: i64) -> bool` | Ensure at least `needed` capacity; true on success |
-| `v.clear()` | `fn()` | Clear (keeps capacity) |
+| `v.clear()` | `fn()` | Forget the elements (keeps capacity); a move-only element's resources leak |
+| `v.clear_owned()` | `fn()` | Drop every element, each `Drop` running once, and empty the Vec (keeps capacity) |
 | `v.deinit()` | `fn()` | Free the Vec now, for one in raw memory; an owned Vec is freed by its `Drop` impl at scope end (AGAST #2159) |
 
 A zero-size element (a field-less struct) allocates nothing: `len` and `cap`
@@ -855,7 +856,7 @@ count elements as usual, and `data` is a non-null dangling pointer that
 | `v.as_view()` | `fn() -> StrView` | Borrow the elements' bytes (`len * sizeof(T)`); a `Vec<u8>` views as its text |
 | `v.slice(start, end)` | `fn(start: i64, end: i64) -> Vec<T>` | Copy of `[start, end)`, bounds clamped |
 | `v.clone()` | `fn() -> Vec<T>` | Copy every element; shallow, so a heap-owning `T` ends up owned twice |
-| `v.swap(i, j)` | `fn(i: i64, j: i64) -> bool` | Swap elements; false if either index is out of range |
+| `v.swap(i, j)` | `fn(i: i64, j: i64) -> bool` | Swap two elements by moving them (a move-only T is fine); false if either index is out of range |
 | `v.push_bytes(data, len)` | `fn(data: *T, len: i64) -> bool` | Push `len` elements (the print-sink protocol, LANGUAGE_SPEC §2.6) |
 | `v.push_span(data)` | `fn(data: Span<T>) -> bool` | Push every element of a span |
 

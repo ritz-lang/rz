@@ -1,0 +1,433 @@
+# rythoz/compile_block.ritz - one code block under construction.
+#
+# A `Block` is the `Code` being emitted for one module, class, function,
+# lambda or generator-expression body, with what emission needs beside it:
+# the value-stack depth, the active loops, the constructs a jump out of must
+# unwind, the protected ranges recorded so far and the temporaries handed
+# out. `finish` turns it into the `Code` with its exception table.
+#
+# Protected ranges are recorded innermost first. Code a jump emits while
+# unwinding (an inlined `finally`, a `with` exit) is a hole: it lies outside
+# the ranges of the constructs it leaves.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.hashmap { HashMap, HashMapI64, hashmap_i64_new, hashmap_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import lib.ast { Ast, NodeId, Seq, TextId }
+import lib.bytecode { Code, Constant, ExceptionEntry, Opcode, code_new }
+import lib.compile_error { CompileError, text_of }
+import lib.symtable { ScopeId }
+
+# A node's lowering owns at most this many temporaries, numbered from 0.
+const TEMP_SLOTS: i64 = 4
+
+# How many values an opcode leaves on the value stack.
+fn stack_effect(op: Opcode, arg: i64) -> i64
+    match op
+        Nop => 0
+        PopTop => -1
+        PushNull => 1
+        LoadConst => 1
+        LoadName => 1
+        StoreName => -1
+        LoadFast => 1
+        StoreFast => -1
+        LoadGlobal => 1
+        StoreGlobal => -1
+        LoadAttr => 0
+        StoreAttr => -2
+        BinaryOp => -1
+        CompareOp => -1
+        Jump => 0
+        JumpIfFalse => -1
+        JumpIfTrue => -1
+        Call => 0 - arg
+        Return => -1
+        ForIter => 1
+        UnpackSequence => arg - 1
+        ExtendedArg => 0
+
+# Where a value lives: the opcodes that load and store it and their operand.
+pub struct Place
+    load: Opcode
+    store: Opcode
+    index: i64
+
+# A `localsplus` slot of a function body.
+pub fn fast_place(index: i64) -> Place
+    Place { load: Opcode.LoadFast, store: Opcode.StoreFast, index: index }
+
+# The name at `index` in a module or class body's names.
+pub fn named_place(index: i64) -> Place
+    Place { load: Opcode.LoadName, store: Opcode.StoreName, index: index }
+
+# The global name at `index` in the block's names.
+pub fn global_place(index: i64) -> Place
+    Place { load: Opcode.LoadGlobal, store: Opcode.StoreGlobal, index: index }
+
+# The jumps of one active loop.
+pub struct LoopFrame
+    continue_at: i64
+    breaks: Vec<i64>
+    unwind_depth: i64           # the block's unwind entries when the loop began
+    pops_iterator: bool         # a `for`: leaving it drops its iterator
+
+# A construct whose body a jump out of must clean up after.
+pub enum Unwind
+    Handler                     # a `try` body with `except` clauses
+    With(Place)                 # the context manager to exit
+    Finally(Seq)                # the `finally` body to run
+
+# Code emitted while unwinding to `level`: outside the protected range of the
+# unwind entry at `level` and of every entry above it.
+struct Hole
+    level: i64
+    start: i64
+    end: i64
+
+# A half-open run of code offsets.
+pub struct Range
+    start: i64
+    end: i64
+
+# One block being emitted.
+pub struct Block
+    code: Code
+    scope: ScopeId
+    fast_locals: bool           # a function body: temporaries are fast slots
+    stack: i64
+    loops: Vec<LoopFrame>
+    unwinds: Vec<Unwind>
+    holes: Vec<Hole>
+    exceptions: Vec<ExceptionEntry>     # innermost range first
+    name_slots: HashMap<StrView, i64>   # names table text -> its index
+    temps: HashMapI64           # owner node and slot -> temporary's operand
+    temp_base: i64
+    temp_n: i64
+    temp_count: i64
+
+impl Block
+    # An empty block for the symbol-table block `scope`; `fast_locals` for a
+    # function, lambda or comprehension body.
+    pub fn new(scope: ScopeId, fast_locals: bool) -> Block
+        Block {
+            code: code_new(),
+            scope: scope,
+            fast_locals: fast_locals,
+            stack: 0,
+            loops: vec_new<LoopFrame>(),
+            unwinds: vec_new<Unwind>(),
+            holes: vec_new<Hole>(),
+            exceptions: vec_new<ExceptionEntry>(),
+            name_slots: hashmap_new<StrView, i64>(),
+            temps: hashmap_i64_new(),
+            temp_base: 0,
+            temp_n: 0,
+            temp_count: 0
+        }
+
+    # The symbol-table block this code belongs to.
+    pub fn scope(self: @Block) -> ScopeId
+        self.scope
+
+    # True for a function, lambda or comprehension body.
+    pub fn fast_locals(self: @Block) -> bool
+        self.fast_locals
+
+    # The code units emitted so far: the offset the next instruction gets.
+    pub fn len(self: @Block) -> i64
+        self.code.len()
+
+    # The value-stack depth after the code emitted so far.
+    pub fn stack(self: @Block) -> i64
+        self.stack
+
+    # Restore the depth where control arrives from a jump, not from the
+    # instruction before.
+    pub fn set_stack(self: @&Block, depth: i64)
+        self.stack = depth
+
+    # ---------------------------------------------------------- emitting
+
+    # Append one instruction, keeping the stack depth in step.
+    pub fn emit(self: @&Block, op: Opcode, arg: i64) -> Result<(), CompileError>
+        let _ = self.emit_at(op, arg)?
+        Ok(())
+
+    # Append a forward jump whose target `patch` fills in; its offset.
+    pub fn emit_jump(self: @&Block, op: Opcode) -> Result<i64, CompileError>
+        self.emit_at(op, 0)
+
+    fn emit_at(self: @&Block, op: Opcode, arg: i64) -> Result<i64, CompileError>
+        match self.code.push(op, arg)
+            Ok(at) =>
+                self.stack += stack_effect(op, arg)
+                Ok(at)
+            Err(e) => Err(CompileError.Wordcode(e))
+
+    # Point the jump at `at` to `target`.
+    pub fn patch(self: @&Block, at: i64, target: i64) -> Result<(), CompileError>
+        match self.code.patch_jump(at, target)
+            Ok(_) => Ok(())
+            Err(e) => Err(CompileError.Wordcode(e))
+
+    # Point the jump at `at` to the next instruction.
+    pub fn patch_here(self: @&Block, at: i64) -> Result<(), CompileError>
+        let here: i64 = self.code.len()
+        self.patch(at, here)
+
+    pub fn emit_const(self: @&Block, value: Constant) -> Result<(), CompileError>
+        let at: i64 = self.code.add_constant(value)
+        self.emit(Opcode.LoadConst, at)
+
+    pub fn load(self: @&Block, place: Place) -> Result<(), CompileError>
+        self.emit(place.load, place.index)
+
+    pub fn store(self: @&Block, place: Place) -> Result<(), CompileError>
+        self.emit(place.store, place.index)
+
+    # The index of `text` in the names table, adding it if new.
+    pub fn name_index(self: @&Block, text: StrView) -> i64
+        match self.name_slots.get(text)
+            Some(at) => at
+            None =>
+                let at: i64 = self.code.add_name(text)
+                self.name_slots.insert(text, at)
+                at
+
+    # Load a runtime helper by name: a global in a function body, where there
+    # is no locals mapping to consult first.
+    pub fn emit_helper(self: @&Block, helper: StrView) -> Result<(), CompileError>
+        let at: i64 = self.name_index(helper)
+        if self.fast_locals
+            return self.emit(Opcode.LoadGlobal, at)
+        self.emit(Opcode.LoadName, at)
+
+    # ---------------------------------------------------------- tables
+
+    # Lay out a function body's `localsplus` before any code: `vars`, then
+    # `temp_n` temporaries `.t0`, `.t1`, ..., then the cells and the free
+    # variables. A module or class body names its locals and temporaries, so
+    # only its cells and free variables are laid out.
+    pub fn declare(self: @&Block, ast: @&Ast, vars: @Vec<StrView>, temp_n: i64,
+                   cells: @Vec<StrView>, frees: @Vec<StrView>) -> Result<(), CompileError>
+        if self.fast_locals
+            for i in 0..vars.len()
+                let _ = self.code.add_varname(vars.get(i))
+            self.temp_base = self.code.varnames.len()
+            self.temp_n = temp_n
+            for j in 0..temp_n
+                var name: String = string_new()
+                format_into(@&name, ".t{j}")
+                let id: TextId = ast.intern(name.as_view())
+                let _ = self.code.add_varname(text_of(ast, id)?)
+        for i in 0..cells.len()
+            let _ = self.code.add_cellvar(cells.get(i))
+        for i in 0..frees.len()
+            let _ = self.code.add_freevar(frees.get(i))
+        Ok(())
+
+    # The `localsplus` slot of the local `text`, or None.
+    pub fn varname_index(self: @Block, text: StrView) -> Option<i64>
+        for i in 0..self.code.varnames.len()
+            if self.code.varnames.get(i).eq(text)
+                return Some(i)
+        None
+
+    # The `localsplus` slot of the cell `text`, or None.
+    pub fn cell_index(self: @Block, text: StrView) -> Option<i64>
+        let base: i64 = self.code.varnames.len()
+        for i in 0..self.code.cellvars.len()
+            if self.code.cellvars.get(i).eq(text)
+                return Some(base + i)
+        None
+
+    # The `localsplus` slot of the free variable `text`, or None.
+    pub fn free_index(self: @Block, text: StrView) -> Option<i64>
+        let base: i64 = self.code.varnames.len() + self.code.cellvars.len()
+        for i in 0..self.code.freevars.len()
+            if self.code.freevars.get(i).eq(text)
+                return Some(base + i)
+        None
+
+    # Temporary `slot` of the lowering of the node `owner`. Compiling the node
+    # again, as an inlined `finally` does, gets the same temporary back.
+    pub fn temp(self: @&Block, ast: @&Ast, owner: NodeId, slot: i64) -> Result<Place, CompileError>
+        let key: i64 = owner.index() * TEMP_SLOTS + slot
+        let index: i64 = match self.temps.get(key)
+            Some(at) => at
+            None =>
+                let at: i64 = self.allocate_temp(ast)?
+                self.temps.insert(key, at)
+                at
+        if self.fast_locals
+            return Ok(fast_place(index))
+        Ok(named_place(index))
+
+    # A function body draws its temporaries from the varnames `declare`
+    # reserved; a module or class body names a new `.tN`. Past the reserve
+    # the pre-pass and the lowering disagree, which is Malformed.
+    fn allocate_temp(self: @&Block, ast: @&Ast) -> Result<i64, CompileError>
+        let n: i64 = self.temp_count
+        if self.fast_locals
+            if n >= self.temp_n
+                return Err(CompileError.Malformed)
+            self.temp_count += 1
+            return Ok(self.temp_base + n)
+        self.temp_count += 1
+        var name: String = string_new()
+        format_into(@&name, ".t{n}")
+        let id: TextId = ast.intern(name.as_view())
+        let text: StrView = text_of(ast, id)?
+        Ok(self.name_index(text))
+
+    # ---------------------------------------------------------- loops
+
+    # Enter a loop whose `continue` jumps to `continue_at`.
+    pub fn push_loop(self: @&Block, continue_at: i64, pops_iterator: bool)
+        self.loops.push(LoopFrame {
+            continue_at: continue_at,
+            breaks: vec_new<i64>(),
+            unwind_depth: self.unwinds.len(),
+            pops_iterator: pops_iterator
+        })
+
+    # Leave the innermost loop; its `break` jumps still need their target.
+    pub fn pop_loop(self: @&Block) -> LoopFrame
+        self.loops.pop()
+
+    # The innermost active loop, or None outside every loop.
+    pub fn top_loop(self: @&Block) -> Option<@&LoopFrame>
+        let n: i64 = self.loops.len()
+        if n == 0
+            return None
+        Some(@&*self.loops.get_ptr(n - 1))
+
+    # ---------------------------------------------------------- unwinding
+
+    # Enter a construct a jump out of must clean up after; its level.
+    pub fn push_unwind(self: @&Block, entry: Unwind) -> i64
+        self.unwinds.push(entry)
+        self.unwinds.len() - 1
+
+    pub fn pop_unwind(self: @&Block)
+        let _ = self.unwinds.pop()
+
+    # How many unwind entries are active.
+    pub fn unwind_depth(self: @Block) -> i64
+        self.unwinds.len()
+
+    # The unwind entry at `level`, which must be below `unwind_depth`.
+    pub fn unwind_at(self: @Block, level: i64) -> Unwind
+        self.unwinds.get(level)
+
+    # Take the entries from `level` up out of the active set, innermost
+    # first, while a `finally` body is copied inline.
+    pub fn set_aside_from(self: @&Block, level: i64) -> Vec<Unwind>
+        var set_aside: Vec<Unwind> = vec_new<Unwind>()
+        while self.unwinds.len() > level
+            set_aside.push(self.unwinds.pop())
+        set_aside
+
+    # Put back what `set_aside_from` took.
+    pub fn restore(self: @&Block, set_aside: Vec<Unwind>)
+        var rest: Vec<Unwind> = set_aside
+        while rest.len() > 0
+            self.unwinds.push(rest.pop())
+
+    # Mark `start..end`, emitted while unwinding to `level`, as a hole.
+    pub fn add_hole(self: @&Block, level: i64, start: i64, end: i64)
+        if end > start
+            self.holes.push(Hole { level: level, start: start, end: end })
+
+    # Protect `start..end`, less the holes the unwind entry at `level` leaves:
+    # an exception there goes to `target` with the stack cut to `depth`.
+    pub fn record_guarded(self: @&Block, level: i64, start: i64, end: i64,
+                          target: i64, depth: i64)
+        var from: i64 = start
+        for i in 0..self.holes.len()
+            let hole: Hole = self.holes.get(i)
+            if hole.level <= level and hole.start >= from and hole.end <= end
+                if hole.start > from
+                    self.exceptions.push(exception_entry(from, hole.start, target, depth))
+                from = hole.end
+        if end > from
+            self.exceptions.push(exception_entry(from, end, target, depth))
+
+    # Forget the holes of the unwind entry at `level` and those above it,
+    # once its ranges are recorded.
+    pub fn drop_holes(self: @&Block, level: i64)
+        var i: i64 = self.holes.len() - 1
+        while i >= 0
+            if self.holes.get(i).level >= level
+                self.holes.remove_at(i)
+            i -= 1
+
+    # ---------------------------------------------------------- finishing
+
+    # The finished code, its protected ranges cut so none overlap and added
+    # to the exception table in offset order.
+    pub fn finish(self: Block) -> Result<Code, CompileError>
+        var ranges: Vec<ExceptionEntry> = without_overlaps(@self.exceptions)
+        sort_exceptions(@&ranges)
+        var code: Code = self.code
+        for i in 0..ranges.len()
+            match code.add_exception(ranges.get(i))
+                Ok(_) => pass
+                Err(e) => return Err(CompileError.Wordcode(e))
+        Ok(code)
+
+    # Release a block left unfinished by an error: its open loops own the
+    # jumps still waiting for a target.
+    pub fn discard(self: Block)
+        var block: Block = self
+        block.loops.clear_owned()
+
+fn exception_entry(start: i64, end: i64, target: i64, depth: i64) -> ExceptionEntry
+    ExceptionEntry { start: start, end: end, target: target, depth: depth, push_lasti: false }
+
+# The recorded ranges cut so no two overlap. Ranges are recorded innermost
+# first, so where two cover an offset the earlier one keeps it.
+fn without_overlaps(recorded: @Vec<ExceptionEntry>) -> Vec<ExceptionEntry>
+    var kept: Vec<ExceptionEntry> = vec_new<ExceptionEntry>()
+    for i in 0..recorded.len()
+        let entry: ExceptionEntry = recorded.get(i)
+        var pieces: Vec<Range> = vec_new<Range>()
+        pieces.push(Range { start: entry.start, end: entry.end })
+        for j in 0..kept.len()
+            pieces = cut_out(@pieces, kept.get(j))
+        for k in 0..pieces.len()
+            let piece: Range = pieces.get(k)
+            kept.push(exception_entry(piece.start, piece.end, entry.target, entry.depth))
+    kept
+
+# `pieces` less the offsets `cut` covers.
+fn cut_out(pieces: @Vec<Range>, cut: ExceptionEntry) -> Vec<Range>
+    var out: Vec<Range> = vec_new<Range>()
+    for i in 0..pieces.len()
+        let piece: Range = pieces.get(i)
+        if cut.end <= piece.start or cut.start >= piece.end
+            out.push(piece)
+        else
+            if cut.start > piece.start
+                out.push(Range { start: piece.start, end: cut.start })
+            if cut.end < piece.end
+                out.push(Range { start: cut.end, end: piece.end })
+    out
+
+fn sort_exceptions(entries: @&Vec<ExceptionEntry>)
+    for i in 1..entries.len()
+        let item: ExceptionEntry = entries.get(i)
+        var j: i64 = i
+        while j > 0
+            let previous: ExceptionEntry = entries.get(j - 1)
+            if previous.start > item.start
+                entries.set(j, previous)
+                j -= 1
+            else
+                break
+        entries.set(j, item)

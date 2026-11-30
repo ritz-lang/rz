@@ -69,6 +69,7 @@ VEC_METHODS = {
     "pop", "get", "get_ptr", "set", "insert", "remove", "clear", "truncate",
     "remove_at", "first", "last", "as_ptr", "slice", "clone", "push_bytes",
     "push_span", "push_view", "swap", "replace", "find_lines", "as_view",
+    "clear_owned",
 }
 # The operations that were free fns at 60b73372, whose names the twin check
 # below looks for.  Two methods spell a differently named twin: the manual

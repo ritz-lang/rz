@@ -1,0 +1,296 @@
+# test/test_compile.ritz - the AST-to-wordcode compiler.
+#
+# Each program under test/compile/fixtures is rebuilt by
+# test/support/compile_fixtures.ritz, analysed, compiled and rendered; the
+# text must equal its reviewed snapshot under test/snapshots. The unit tests
+# below pin the module API and every error a caller can act on.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import ritzunit.snapshot
+
+import lib.ast { Ast, ExprCtx, Literal, Node, NodeId, Seq, TextId, UnaryOp, node_id }
+import lib.compile { MODULE_LABEL, compile }
+import lib.compiled { CompiledModule }
+import lib.compile_error { CompileError }
+import lib.symtable { SymTable, analyze }
+
+import support.compile_fixtures { build, fixture_count, fixture_name }
+
+# ---- small AST builders ---------------------------------------------------
+
+fn empty_seq(ast: @&Ast) -> Seq
+    var none: Vec<NodeId> = vec_new<NodeId>()
+    ast.seq(@none)
+
+fn one(ast: @&Ast, item: NodeId) -> Seq
+    var items: [1]NodeId
+    items[0] = item
+    ast.seq(@items)
+
+fn two(ast: @&Ast, first: NodeId, second: NodeId) -> Seq
+    var items: [2]NodeId
+    items[0] = first
+    items[1] = second
+    ast.seq(@items)
+
+fn name_node(ast: @&Ast, text: StrView, ctx: ExprCtx) -> NodeId
+    let id: TextId = ast.intern(text)
+    ast.add(Node.Name { id: id, ctx: ctx })
+
+fn int_node(ast: @&Ast, digits: StrView) -> NodeId
+    let spelling: TextId = ast.intern(digits)
+    ast.add(Node.Constant(Literal.Int(spelling)))
+
+fn assign(ast: @&Ast, target: StrView, value: NodeId) -> NodeId
+    let store: NodeId = name_node(ast, target, ExprCtx.Store)
+    let targets: Seq = one(ast, store)
+    ast.add(Node.Assign { targets: targets, value: value })
+
+fn load_stmt(ast: @&Ast, text: StrView) -> NodeId
+    let value: NodeId = name_node(ast, text, ExprCtx.Load)
+    ast.add(Node.ExprStmt(value))
+
+fn return_name(ast: @&Ast, text: StrView) -> NodeId
+    let value: NodeId = name_node(ast, text, ExprCtx.Load)
+    let values: Seq = one(ast, value)
+    ast.add(Node.Return { value: values })
+
+# A module whose body is the one statement `stmt`.
+fn module_with(ast: @&Ast, stmt: NodeId) -> NodeId
+    let body: Seq = one(ast, stmt)
+    ast.add(Node.Module(body))
+
+fn function_of(ast: @&Ast, text: StrView, body: Seq) -> NodeId
+    let arguments: NodeId = ast.add(Node.Arguments {
+        posonlyargs: empty_seq(ast),
+        args: empty_seq(ast),
+        vararg: empty_seq(ast),
+        kwonlyargs: empty_seq(ast),
+        kw_defaults: empty_seq(ast),
+        kwarg: empty_seq(ast),
+        defaults: empty_seq(ast)
+    })
+    ast.add(Node.FunctionDef {
+        name: ast.intern(text),
+        args: arguments,
+        body: body,
+        decorators: empty_seq(ast),
+        is_async: false
+    })
+
+# `def f(): x = 1; def g(): return <read>` - `x` is a cell of f, free in g
+# when `read` is "x".
+fn closure_module(ast: @&Ast, read: StrView) -> NodeId
+    let read_back: NodeId = return_name(ast, read)
+    let inner_body: Seq = one(ast, read_back)
+    let inner: NodeId = function_of(ast, "g", inner_body)
+    let one_literal: NodeId = int_node(ast, "1")
+    let bind: NodeId = assign(ast, "x", one_literal)
+    let outer_body: Seq = two(ast, bind, inner)
+    let outer: NodeId = function_of(ast, "f", outer_body)
+    module_with(ast, outer)
+
+# The symbol table of the tree at `root`, or fails the test.
+[[test_helper]]
+fn table_for(ast: @&Ast, root: NodeId) -> SymTable
+    match analyze(ast, root)
+        Ok(table) => table
+        Err(e) =>
+            let message: String = e.describe(ast)
+            let reason: StrView = message.as_view()
+            print("analysis failed: {reason}\n")
+            assert false, "the tree analyses"
+            analyze(ast, root).unwrap()
+
+# The error compiling `root` against `table` reports, or fails the test.
+[[test_helper]]
+fn compile_error(ast: @&Ast, table: @&SymTable, root: NodeId) -> CompileError
+    match compile(ast, table, root)
+        Ok(_) =>
+            assert false, "compiling fails"
+            CompileError.Malformed
+        Err(e) => e
+
+fn spells(ast: @Ast, id: TextId, want: StrView) -> bool
+    match ast.text(id)
+        Some(text) => text.eq(want)
+        None => false
+
+[[test_helper]]
+fn describes(ast: @Ast, error: CompileError, want: StrView)
+    let message: String = error.describe(ast)
+    assert message.as_view().eq(want), "the error message"
+
+# ---- the snapshots --------------------------------------------------------
+
+[[test_helper]]
+fn check_fixture(at: i64)
+    var ast: Ast = Ast.new()
+    let root: NodeId = build(@&ast, at)
+    var table: SymTable = table_for(@&ast, root)
+    match compile(@&ast, @&table, root)
+        Ok(module) =>
+            let rendered: String = module.render()
+            assert_snapshot(fixture_name(at), rendered.as_view())
+        Err(e) =>
+            let message: String = e.describe(@ast)
+            let reason: StrView = message.as_view()
+            let name: StrView = fixture_name(at)
+            print("fixture {name} does not compile: {reason}\n")
+            assert false, "the fixture compiles"
+
+[[test]]
+fn test_compile_fixtures_match_their_snapshots() -> i32
+    for i in 0..fixture_count()
+        check_fixture(i)
+    0
+
+# ---- the module API -------------------------------------------------------
+
+[[test]]
+fn test_compiled_module_lists_nested_blocks_in_completion_order() -> i32
+    var ast: Ast = Ast.new()
+    let root: NodeId = closure_module(@&ast, "x")
+    var table: SymTable = table_for(@&ast, root)
+    match compile(@&ast, @&table, root)
+        Ok(module) =>
+            assert module.root().name().eq(MODULE_LABEL), "the root is the module"
+            assert module.nested_len() == 2, "f and g"
+            match module.nested_at(0)
+                Some(block) =>
+                    assert block.name().eq("g"), "g completes first"
+                None =>
+                    assert false, "block 0 exists"
+            match module.nested_at(1)
+                Some(block) =>
+                    assert block.name().eq("f"), "f completes last"
+                None =>
+                    assert false, "block 1 exists"
+            assert module.nested_at(2).is_none(), "past the end"
+            assert module.nested_at(-1).is_none(), "before the start"
+        Err(_) =>
+            assert false, "the closure compiles"
+    0
+
+# ---- the errors -----------------------------------------------------------
+
+[[test]]
+fn test_compile_names_a_name_the_symbol_table_does_not_know() -> i32
+    var ast: Ast = Ast.new()
+    let one_literal: NodeId = int_node(@&ast, "1")
+    let bind: NodeId = assign(@&ast, "a", one_literal)
+    let analysed: NodeId = module_with(@&ast, bind)
+    var table: SymTable = table_for(@&ast, analysed)
+    let read_b: NodeId = load_stmt(@&ast, "b")
+    let other: NodeId = module_with(@&ast, read_b)
+    let error: CompileError = compile_error(@&ast, @&table, other)
+    match error
+        UnresolvedName(name) =>
+            assert spells(@ast, name, "b"), "the name is b"
+        _ =>
+            assert false, "an unresolved name"
+    describes(@ast, error, "unresolved name or cell 'b'")
+    0
+
+[[test]]
+fn test_compile_names_a_free_variable_with_no_cell() -> i32
+    var ast: Ast = Ast.new()
+    let analysed: NodeId = closure_module(@&ast, "x")
+    var table: SymTable = table_for(@&ast, analysed)
+    let other: NodeId = closure_module(@&ast, "y")
+    match compile_error(@&ast, @&table, other)
+        UnresolvedName(name) =>
+            assert spells(@ast, name, "y"), "the free name is y"
+        _ =>
+            assert false, "an unresolved cell"
+    0
+
+[[test]]
+fn test_compile_refuses_a_root_that_is_not_a_module() -> i32
+    var ast: Ast = Ast.new()
+    let pass_stmt: NodeId = ast.add(Node.Pass)
+    let analysed: NodeId = module_with(@&ast, pass_stmt)
+    var table: SymTable = table_for(@&ast, analysed)
+    let stray: NodeId = ast.add(Node.Pass)
+    match compile_error(@&ast, @&table, stray)
+        NotAModule => pass
+        _ =>
+            assert false, "not a module"
+    0
+
+[[test]]
+fn test_compile_reports_a_dangling_root() -> i32
+    var ast: Ast = Ast.new()
+    let pass_stmt: NodeId = ast.add(Node.Pass)
+    let analysed: NodeId = module_with(@&ast, pass_stmt)
+    var table: SymTable = table_for(@&ast, analysed)
+    let missing: NodeId = node_id(9999, 0)
+    match compile_error(@&ast, @&table, missing)
+        DanglingNode(id) =>
+            assert id.index() == 9999, "the missing id"
+        _ =>
+            assert false, "a dangling node"
+    0
+
+[[test]]
+fn test_compile_refuses_break_outside_a_loop() -> i32
+    var ast: Ast = Ast.new()
+    let break_stmt: NodeId = ast.add(Node.Break)
+    let root: NodeId = module_with(@&ast, break_stmt)
+    var table: SymTable = table_for(@&ast, root)
+    let error: CompileError = compile_error(@&ast, @&table, root)
+    describes(@ast, error, "unsupported construct: break outside a loop")
+    0
+
+[[test]]
+fn test_compile_reports_an_integer_literal_wider_than_i64() -> i32
+    var ast: Ast = Ast.new()
+    let wide: NodeId = int_node(@&ast, "9223372036854775808")
+    let bind: NodeId = assign(@&ast, "n", wide)
+    let root: NodeId = module_with(@&ast, bind)
+    var table: SymTable = table_for(@&ast, root)
+    let error: CompileError = compile_error(@&ast, @&table, root)
+    match error
+        IntegerOutOfRange(text) =>
+            assert spells(@ast, text, "9223372036854775808"), "the literal"
+        _ =>
+            assert false, "an integer out of range"
+    describes(@ast, error, "integer literal '9223372036854775808' does not fit i64")
+    0
+
+[[test]]
+fn test_compile_reads_the_widest_i64_literal() -> i32
+    var ast: Ast = Ast.new()
+    let widest: NodeId = int_node(@&ast, "0x7fff_ffff_ffff_ffff")
+    let bind: NodeId = assign(@&ast, "n", widest)
+    let root: NodeId = module_with(@&ast, bind)
+    var table: SymTable = table_for(@&ast, root)
+    match compile(@&ast, @&table, root)
+        Ok(module) =>
+            let text: String = module.render()
+            assert text.as_view().contains("9223372036854775807"), "the constant"
+        Err(_) =>
+            assert false, "i64::MAX fits"
+    0
+
+[[test]]
+fn test_compile_folds_the_most_negative_i64_literal() -> i32
+    var ast: Ast = Ast.new()
+    let magnitude: NodeId = int_node(@&ast, "9223372036854775808")
+    let negated: NodeId = ast.add(Node.Unary { op: UnaryOp.USub, operand: magnitude })
+    let bind: NodeId = assign(@&ast, "n", negated)
+    let root: NodeId = module_with(@&ast, bind)
+    var table: SymTable = table_for(@&ast, root)
+    match compile(@&ast, @&table, root)
+        Ok(module) =>
+            let text: String = module.render()
+            let folded: StrView = "LOAD_CONST 0 (-9223372036854775808)"
+            assert text.as_view().contains(folded), "the folded constant"
+            assert not text.as_view().contains("__unary_negative__"), "no runtime negation"
+        Err(_) =>
+            assert false, "i64's minimum fits"
+    0
