@@ -1,0 +1,176 @@
+# lib/hosts.ritz - the hosts file, answered before the cache
+#
+# A hosts entry is local truth: a query it covers never leaves the machine.
+# The parser reads the `/etc/hosts` shape - an address followed by one or more
+# names, `#` starting a comment, blank lines ignored - and keeps IPv4 and IPv6
+# addresses apart so an A query and an AAAA query get only their own family.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.net_addr { Ipv4Addr, Ipv6Addr }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { SplitPair, StrView }
+
+import lib.drain { drain_move }
+import lib.name { canonical_name }
+import lib.types { Ipv4, Ipv6 }
+
+# Why a hosts file did not parse.
+pub enum HostsError
+    BadLine(i64)            # the 1-based line with no address or no name
+
+impl HostsError
+    # The failure as one line, naming the line number.
+    pub fn describe(self: HostsError) -> String
+        var out: String = string_new()
+        match self
+            BadLine(line) => format_into(@&out, "hosts line {line} has no address or name")
+        out
+
+# One name and the addresses written for it.
+struct HostEntry
+    name: String            # canonical, as lib.name spells it
+    v4: Vec<Ipv4>
+    v6: Vec<Ipv6>
+
+# The parsed hosts file.
+pub struct Hosts
+    entries: Vec<HostEntry>
+
+# The address text of one hosts line, parsed into the codec's types.
+enum HostAddr
+    V4(Ipv4)
+    V6(Ipv6)
+
+# An empty hosts file.
+pub fn hosts_new() -> Hosts
+    Hosts { entries: vec_new<HostEntry>() }
+
+impl Drop for Hosts
+    fn drop(self: @&Hosts)
+        drain_move<HostEntry>(@&self.entries)
+
+# The leading whitespace-free token of `rest`, and what follows it.
+fn next_token(rest: StrView) -> SplitPair
+    let text: StrView = rest.trim_start()
+    var n: i64 = 0
+    while n < text.len
+        let c: u8 = text.get(n)
+        if c == ' ' or c == '\t' or c == '\r'
+            break
+        n += 1
+    SplitPair { before: text.take(n), after: text.skip(n) }
+
+# The address token in either family, or None.
+fn parse_host_addr(text: StrView) -> Option<HostAddr>
+    match Ipv4Addr.parse(text)
+        Ok(addr) =>
+            let octets: [4]u8 = addr.octets()
+            return Some(HostAddr.V4(Ipv4 {
+                a: octets[0], b: octets[1], c: octets[2], d: octets[3],
+            }))
+        Err(_) => pass
+    match Ipv6Addr.parse(text)
+        Ok(addr) => return Some(HostAddr.V6(Ipv6 { bytes: addr.to_bytes() }))
+        Err(_) => pass
+    None
+
+# One hosts line into `hosts`.  A line already stripped of its comment and
+# whitespace; `line_no` is 1-based for the error.
+fn parse_host_line(line: StrView, line_no: i64, hosts: @&Hosts) -> Result<(), HostsError>
+    let first: SplitPair = next_token(line)
+    let second: SplitPair = next_token(first.after)
+    if first.before.len == 0 or second.before.len == 0
+        return Err(HostsError.BadLine(line_no))
+    match parse_host_addr(first.before)
+        Some(address) =>
+            var names: StrView = second.before
+            var after: StrView = second.after
+            loop
+                match address
+                    V4(ip) => hosts.add_v4(names, ip)
+                    V6(ip) => hosts.add_v6(names, ip)
+                let next: SplitPair = next_token(after)
+                names = next.before
+                after = next.after
+                if names.len == 0
+                    break
+            Ok(())
+        None =>
+            return Err(HostsError.BadLine(line_no))
+
+# A hosts file from its text.
+pub fn parse_hosts(text: StrView) -> Result<Hosts, HostsError>
+    var hosts: Hosts = hosts_new()
+    var pos: i64 = 0
+    var line_no: i64 = 0
+    while pos <= text.len
+        line_no += 1
+        let rest: StrView = text.skip(pos)
+        let newline: i64 = rest.find_byte('\n')
+        var line: StrView = rest.take(newline)
+        pos += if newline < rest.len then newline + 1 else rest.len + 1
+        line = line.take(line.find_byte('#')).trim()
+        if line.len > 0
+            parse_host_line(line, line_no, @&hosts)?
+    Ok(hosts)
+
+impl Hosts
+    # Record an IPv4 address for `name`.
+    pub fn add_v4(self: @&Hosts, name: StrView, ip: Ipv4)
+        let key: String = canonical_name(name)
+        match self.entry_at(key.as_view())
+            Some(i) =>
+                self.entries[i].v4.push(ip)
+            None =>
+                var entry: HostEntry = HostEntry {
+                    name: key,
+                    v4: vec_new<Ipv4>(),
+                    v6: vec_new<Ipv6>(),
+                }
+                entry.v4.push(ip)
+                self.entries.push(entry)
+
+    # Record an IPv6 address for `name`.
+    pub fn add_v6(self: @&Hosts, name: StrView, ip: Ipv6)
+        let key: String = canonical_name(name)
+        match self.entry_at(key.as_view())
+            Some(i) =>
+                self.entries[i].v6.push(ip)
+            None =>
+                var entry: HostEntry = HostEntry {
+                    name: key,
+                    v4: vec_new<Ipv4>(),
+                    v6: vec_new<Ipv6>(),
+                }
+                entry.v6.push(ip)
+                self.entries.push(entry)
+
+    # True when the file names `name`.
+    pub fn contains_name(self: @Hosts, name: StrView) -> bool
+        let key: String = canonical_name(name)
+        match self.entry_at(key.as_view())
+            Some(_) => true
+            None => false
+
+    # The IPv4 addresses for `name`, or None when the file does not name it.
+    pub fn lookup_v4(self: @Hosts, name: StrView) -> Option<Vec<Ipv4>>
+        let key: String = canonical_name(name)
+        match self.entry_at(key.as_view())
+            Some(i) => Some(self.entries[i].v4.clone())
+            None => None
+
+    # The IPv6 addresses for `name`, or None when the file does not name it.
+    pub fn lookup_v6(self: @Hosts, name: StrView) -> Option<Vec<Ipv6>>
+        let key: String = canonical_name(name)
+        match self.entry_at(key.as_view())
+            Some(i) => Some(self.entries[i].v6.clone())
+            None => None
+
+    # The index of the entry for canonical `name`, or None.
+    fn entry_at(self: @Hosts, name: StrView) -> Option<i64>
+        for i in 0..self.entries.len
+            if self.entries[i].name.eq(name)
+                return Some(i)
+        None

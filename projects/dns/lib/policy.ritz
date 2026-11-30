@@ -1,0 +1,145 @@
+# lib/policy.ritz - split DNS rules and client profiles
+#
+# Policy maps a query to the servers that may answer it.  A rule names a
+# suffix and an ordered server set; the longest matching suffix wins, and "."
+# is every name.  The fallback set is the DHCP lease's, replaceable at
+# runtime.  A client profile is the set of suffixes one resolver capability
+# may ask for, plus an optional rule set of its own; a request outside the
+# profile is refused before any query leaves.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.net_addr { SocketAddr }
+import ritzlib.option { Option }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+
+import lib.drain { drain_move }
+import lib.name { canonical_name, in_zone, suffix_rank }
+
+# One suffix and the servers that answer names under it, in preference order.
+struct Rule
+    suffix: String          # canonical; "." is every name
+    servers: Vec<SocketAddr>
+
+# The rules one resolver capability may use.  `suffixes` is a whitelist of
+# what it may ask for; its own `rules` override the shared ones when they
+# match.
+pub struct ClientProfile
+    name: String
+    suffixes: Vec<String>
+    rules: Vec<Rule>
+
+# The resolver's name policy.
+pub struct Policy
+    default_servers: Vec<SocketAddr>    # the DHCP lease's servers
+    lease_generation: u64
+    rules: Vec<Rule>
+    profiles: Vec<ClientProfile>
+
+# An empty policy: no rules, no profiles, no lease servers.
+pub fn policy_new() -> Policy
+    Policy {
+        default_servers: vec_new<SocketAddr>(),
+        lease_generation: 0,
+        rules: vec_new<Rule>(),
+        profiles: vec_new<ClientProfile>(),
+    }
+
+# A profile called `name` that may ask for no name yet.
+pub fn client_profile(name: StrView) -> ClientProfile
+    ClientProfile {
+        name: string_from(name),
+        suffixes: vec_new<String>(),
+        rules: vec_new<Rule>(),
+    }
+
+# A rule for canonical `suffix`, which `make_rule` makes from the caller's text.
+fn make_rule(suffix: StrView, servers: Vec<SocketAddr>) -> Rule
+    Rule { suffix: canonical_name(suffix), servers: servers }
+
+impl Drop for ClientProfile
+    fn drop(self: @&ClientProfile)
+        drain_move<String>(@&self.suffixes)
+        drain_move<Rule>(@&self.rules)
+
+impl Drop for Policy
+    fn drop(self: @&Policy)
+        drain_move<Rule>(@&self.rules)
+        drain_move<ClientProfile>(@&self.profiles)
+
+impl ClientProfile
+    # Let this profile ask for names at or below `suffix`.
+    pub fn allow(self: @&ClientProfile, suffix: StrView)
+        self.suffixes.push(canonical_name(suffix))
+
+    # Add a rule this profile prefers over the shared rules.
+    pub fn add_rule(self: @&ClientProfile, suffix: StrView, servers: Vec<SocketAddr>)
+        self.rules.push(make_rule(suffix, servers))
+
+    # The profile's name.
+    pub fn name(self: @ClientProfile) -> StrView
+        self.name.as_view()
+
+    # True when the profile may ask for canonical `name`.
+    fn allows(self: @ClientProfile, name: StrView) -> bool
+        for i in 0..self.suffixes.len
+            if in_zone(name, self.suffixes[i].as_view())
+                return true
+        false
+
+impl Policy
+    # Add a shared split-DNS rule.
+    pub fn add_rule(self: @&Policy, suffix: StrView, servers: Vec<SocketAddr>)
+        self.rules.push(make_rule(suffix, servers))
+
+    # Add a client profile.
+    pub fn add_profile(self: @&Policy, profile: ClientProfile)
+        self.profiles.push(profile)
+
+    # Replace the lease's server set; the generation tells a stale reader
+    # that it is looking at a different lease.
+    pub fn set_lease_servers(self: @&Policy, servers: Vec<SocketAddr>)
+        self.default_servers = servers
+        self.lease_generation += 1
+
+    # The lease's server set, copied.
+    pub fn default_servers(self: @Policy) -> Vec<SocketAddr>
+        self.default_servers.clone()
+
+    # The number of times the lease's server set has been replaced.
+    pub fn lease_generation(self: @Policy) -> u64
+        self.lease_generation
+
+    # The servers for `name` under `profile`, or None when the profile does
+    # not exist or may not ask for the name.  An empty list means allowed but
+    # no server is configured.
+    pub fn servers_for(self: @Policy, name: StrView, profile: StrView) -> Option<Vec<SocketAddr>>
+        let key: String = canonical_name(name)
+        var at: i64 = -1
+        for i in 0..self.profiles.len
+            if self.profiles[i].name.eq(profile)
+                at = i
+                break
+        if at < 0
+            return None
+        if not self.profiles[at].allows(key.as_view())
+            return None
+        match best_rule(@self.profiles[at].rules, key.as_view())
+            Some(i) => return Some(self.profiles[at].rules[i].servers.clone())
+            None => pass
+        match best_rule(@self.rules, key.as_view())
+            Some(i) => return Some(self.rules[i].servers.clone())
+            None => return Some(self.default_servers.clone())
+
+# The index of the longest rule matching `name`, or None when none does.
+fn best_rule(rules: @Vec<Rule>, name: StrView) -> Option<i64>
+    var best: i64 = -1
+    var best_rank: i64 = -1
+    for i in 0..rules.len
+        let rank: i64 = suffix_rank(rules[i].suffix.as_view())
+        if rank > best_rank and in_zone(name, rules[i].suffix.as_view())
+            best = i
+            best_rank = rank
+    if best < 0
+        return None
+    Some(best)
