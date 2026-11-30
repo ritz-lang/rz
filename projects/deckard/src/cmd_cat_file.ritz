@@ -1,9 +1,19 @@
-# cmd_cat_file: `deckard cat-file -t|-s|-p <object>`.
+# cmd_cat_file: `deckard cat-file (-t|-s|-e|-p) <object>` and the batch
+# forms `--batch`, `--batch-check` and `--batch-all-objects`.
+#
+# Batch input is one object name per line on stdin; a name that is absent or
+# unreadable prints `<input> missing` and the stream continues, as git does.
+# --batch-all-objects sorts every loose object by ID, matching git's order.
 
+import ritzlib.cmp { Ordering }
+import ritzlib.fd { fd_stdin }
+import ritzlib.fs { list_dir, path_join }
 import ritzlib.gvec { Vec, vec_new }
+import ritzlib.io { prints }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
-import ritzlib.string { String, string_from_i64, string_new }
+import ritzlib.sort { sort_by }
+import ritzlib.string { String, string_from, string_from_i64, string_new }
 import ritzlib.strview { StrView }
 
 import lib.object.id { HashKind, ObjectId }
@@ -12,16 +22,25 @@ import lib.object.tree { Tree, parse_tree }
 import lib.odb.loose { LooseStore }
 import lib.odb.store { ObjectBuf, ObjectStore, OdbError }
 import lib.repo { RepoError, discover_git_dir_here }
+import src.stream { LineReader, StreamError }
 
 const LF: u8 = 10
 const SPACE: u8 = 32
 const TAB: u8 = 9
+const FANOUT_NAME_LEN: i64 = 2
+const OBJECT_FILE_NAME_LEN: i64 = 38
 
 # Which `cat-file` question was asked.
 pub enum CatMode
     Type
     Size
     Pretty
+    Exists
+
+# What a batch request asks for: the header alone, or the header and content.
+pub enum BatchMode
+    Check
+    Contents
 
 # Why `cat-file` could not answer.
 pub enum CatFileError
@@ -29,6 +48,7 @@ pub enum CatFileError
     NotFound(StrView)           # no object with that name
     Repo(RepoError)             # no repository, or an unreadable one
     Odb(OdbError)               # the store failed
+    Stream(StreamError)         # reading stdin's line stream failed
 
 impl CatFileError
     # One sentence naming what was wrong, for a command's fatal message.
@@ -47,7 +67,49 @@ impl CatFileError
                 let inner: String = e.describe()
                 let text: StrView = inner.as_view()
                 format_into(@&out, "{text}")
+            Stream(e) =>
+                let inner: String = e.describe()
+                let text: StrView = inner.as_view()
+                format_into(@&out, "{text}")
         out
+
+# The `.git` directory of the current repository.
+fn git_dir_here() -> Result<String, CatFileError>
+    match discover_git_dir_here()
+        Ok(value) => Ok(value)
+        Err(e) => Err(CatFileError.Repo(e))
+
+# The loose store under `git_dir`.
+fn open_store(git_dir: StrView) -> Result<LooseStore, CatFileError>
+    match LooseStore.open(git_dir, HashKind.Sha1)
+        Ok(value) => Ok(value)
+        Err(e) => Err(CatFileError.Odb(e))
+
+# Whether `id` is present, as `-e` answers it: nothing on success.
+fn object_exists(store: @LooseStore, id: ObjectId, name: StrView) -> Result<Vec<u8>, CatFileError>
+    match store.contains(id)
+        Ok(present) =>
+            if present
+                Ok(vec_new<u8>())
+            else
+                Err(CatFileError.NotFound(name))
+        Err(e) =>
+            Err(CatFileError.Odb(e))
+
+# Decode `id` into `buf`; an absent object is NotFound, anything else Odb.
+# The returned Object views `buf`, which the caller keeps alive.
+fn read_object(
+    store: @LooseStore,
+    id: ObjectId,
+    name: StrView,
+    buf: @&ObjectBuf
+) -> Result<Object, CatFileError>
+    match store.read(id, buf)
+        Ok(value) => Ok(value)
+        Err(e) =>
+            match e
+                OdbError.NotFound(_) => Err(CatFileError.NotFound(name))
+                _ => Err(CatFileError.Odb(e))
 
 # Copy `body` into a Vec the caller owns.
 fn copy_bytes(body: [u8]) -> Vec<u8>
@@ -87,41 +149,136 @@ pub fn format_tree_body(body: [u8], kind: HashKind) -> Result<Vec<u8>, CatFileEr
 
 # The bytes `cat-file <mode> <name>` prints. A blob's pretty form is its raw
 # bytes; a commit's and a tag's is their raw body; a tree's is formatted.
+# Exists prints nothing and succeeds iff the object is present.
 pub fn run_cat_file(mode: CatMode, name: StrView) -> Result<Vec<u8>, CatFileError>
     let id: ObjectId = match ObjectId.parse(name)
         Ok(value) => value
         Err(_) => return Err(CatFileError.InvalidName(name))
 
-    let git_dir: String = match discover_git_dir_here()
-        Ok(value) => value
-        Err(e) => return Err(CatFileError.Repo(e))
-    let store: LooseStore = match LooseStore.open(git_dir.as_view(), HashKind.Sha1)
-        Ok(value) => value
-        Err(e) => return Err(CatFileError.Odb(e))
-
+    let git_dir: String = git_dir_here()?
+    let store: LooseStore = open_store(git_dir.as_view())?
     var buf: ObjectBuf = ObjectBuf.new()
-    let obj: Object = match store.read(id, @&buf)
-        Ok(value) => value
-        Err(e) =>
-            match e
-                OdbError.NotFound(_) => return Err(CatFileError.NotFound(name))
-                _ => return Err(CatFileError.Odb(e))
-
     match mode
+        CatMode.Exists =>
+            object_exists(@store, id, name)
         CatMode.Type =>
+            let obj: Object = read_object(@store, id, name, @&buf)?
             var out: Vec<u8> = vec_new<u8>()
             out.push_view(obj.kind().name())
             out.push(LF)
             Ok(out)
         CatMode.Size =>
+            let obj: Object = read_object(@store, id, name, @&buf)?
             let digits: String = string_from_i64(obj.size())
             var out: Vec<u8> = vec_new<u8>()
             out.push_view(digits.as_view())
             out.push(LF)
             Ok(out)
         CatMode.Pretty =>
+            let obj: Object = read_object(@store, id, name, @&buf)?
             match obj.kind()
                 Blob => Ok(copy_bytes(obj.body()))
                 Tree => format_tree_body(obj.body(), id.kind())
                 Commit => Ok(copy_bytes(obj.body()))
                 Tag => Ok(copy_bytes(obj.body()))
+
+# True when `text` is all hex digits (empty counts; callers check length).
+fn is_hex(text: StrView) -> bool
+    for i in 0..text.len
+        let c: u8 = text.get(i)
+        let digit: bool = c >= 48 and c <= 57
+        let lower: bool = c >= 97 and c <= 102
+        let upper: bool = c >= 65 and c <= 70
+        if not digit and not lower and not upper
+            return false
+    true
+
+# Print one batch response for `input`; false when the object is absent or
+# unreadable, in which case the caller prints the `missing` line.
+fn emit_one(store: @LooseStore, mode: BatchMode, input: StrView, buf: @&ObjectBuf) -> bool
+    let id: ObjectId = match ObjectId.parse(input)
+        Ok(value) => value
+        Err(_) => return false
+    let obj: Object = match store.read(id, buf)
+        Ok(value) => value
+        Err(_) => return false
+
+    let hex: String = id.to_hex()
+    var header: String = string_new()
+    format_into(@&header, "{hex.as_view()} {obj.kind().name()} {obj.size()}\n")
+    prints(header.as_view())
+    match mode
+        BatchMode.Contents =>
+            prints(obj.body().as_strview())
+            print("\n")
+        BatchMode.Check =>
+            pass
+    true
+
+# Ascending object-ID order. Both sides are fixed-length lower-case hex, so
+# byte order is hash order.
+fn compare_hex(order: @&i64, a: @StrView, b: @StrView) -> Ordering
+    (*a).cmp(*b)
+
+impl BatchMode
+    # The `--batch` forms over stdin: one object name per line, each answered
+    # as it is read. A line that names nothing prints `<line> missing`; it
+    # does not end the stream.
+    pub fn run_stdin(self: BatchMode) -> Result<(), CatFileError>
+        let git_dir: String = git_dir_here()?
+        let store: LooseStore = open_store(git_dir.as_view())?
+
+        var reader: LineReader = LineReader.new(fd_stdin())
+        var buf: ObjectBuf = ObjectBuf.new()
+        loop
+            let line: Option<StrView> = match reader.next()
+                Ok(value) => value
+                Err(e) => return Err(CatFileError.Stream(e))
+            let input: StrView = match line
+                Some(value) => value
+                None => break
+            if not emit_one(@store, self, input, @&buf)
+                print("{input} missing\n")
+        Ok(())
+
+    # The `--batch-all-objects` forms: every loose object in the repository,
+    # in the ID order git uses. Packed objects wait for the pack layer.
+    pub fn run_all(self: BatchMode) -> Result<(), CatFileError>
+        let git_dir: String = git_dir_here()?
+        let store: LooseStore = open_store(git_dir.as_view())?
+        let objects: String = path_join(git_dir.as_view(), "objects")
+        let fanouts: Vec<String> = match list_dir(objects.as_view())
+            Ok(value) => value
+            Err(e) => return Err(CatFileError.Odb(OdbError.Io(e)))
+
+        var ids: Vec<String> = vec_new<String>()
+        for i in 0..fanouts.len()
+            let fanout: StrView = fanouts[i].as_view()
+            if fanout.len != FANOUT_NAME_LEN or not is_hex(fanout)
+                continue
+            let dir: String = path_join(objects.as_view(), fanout)
+            let files: Vec<String> = match list_dir(dir.as_view())
+                Ok(value) => value
+                Err(_) => continue    # a directory removed under us is skipped
+            for j in 0..files.len()
+                let name: StrView = files[j].as_view()
+                if name.len != OBJECT_FILE_NAME_LEN or not is_hex(name)
+                    continue
+                var hex: String = string_from(fanout)
+                hex.push_str(name)
+                ids.push(hex)
+
+        # Views into the IDs, sorted by hex without moving the strings they
+        # view. The comparator needs a context argument it does not use.
+        var views: Vec<StrView> = vec_new<StrView>()
+        for i in 0..ids.len()
+            views.push(ids[i].as_view())
+        var order: i64 = 0
+        sort_by<StrView, i64>(@&views, @&order, compare_hex)
+
+        var buf: ObjectBuf = ObjectBuf.new()
+        for i in 0..views.len()
+            let text: StrView = views.get(i)
+            if not emit_one(@store, self, text, @&buf)
+                print("{text} missing\n")
+        Ok(())

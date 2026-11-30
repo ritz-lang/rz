@@ -1,0 +1,118 @@
+# stream: read one line at a time from a descriptor over a bounded buffer.
+#
+# `hash-object --stdin-paths` and `cat-file --batch` both take a request per
+# line and must not grow with the input: one read buffer is refilled and the
+# consumed prefix is dropped, so a hundred thousand requests cost the same
+# memory as one. A returned line views the reader's buffer and is valid only
+# until the next call.
+
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+# Bytes taken from the descriptor per read.
+const READ_CHUNK: i64 = 4096
+
+# The longest line accepted. A path is bounded by PATH_MAX; an object name is
+# a few dozen bytes. A longer line is refused rather than allowed to grow the
+# buffer without bound.
+pub const MAX_LINE_BYTES: i64 = 65536
+
+const LF: u8 = 10
+const CR: u8 = 13
+
+# Why a line could not be read.
+pub enum StreamError
+    Io(Errno)                   # read(2) failed
+    LineTooLong                 # a line grew past MAX_LINE_BYTES
+
+impl StreamError
+    # One sentence naming what was wrong, for a command's fatal message.
+    pub fn describe(self: StreamError) -> String
+        var out: String = string_new()
+        match self
+            Io(e) =>
+                let text: StrView = e.message()
+                format_into(@&out, "{text}")
+            LineTooLong =>
+                format_into(@&out, "the input line is over {MAX_LINE_BYTES} bytes")
+        out
+
+# A descriptor read one LF-terminated line at a time.
+pub struct LineReader
+    fd: Fd
+    buf: Vec<u8>                # bytes read but not yet consumed
+    start: i64                  # first unconsumed byte in `buf`
+    eof: bool                   # a read returned 0
+
+impl LineReader
+    # A reader over `fd`, which the caller keeps open while the reader lives.
+    pub fn new(fd: Fd) -> LineReader
+        LineReader { fd: fd, buf: vec_new<u8>(), start: 0, eof: false }
+
+    # The next line, without its LF. The final line of an input that does not
+    # end in LF is returned once. None once every byte has been consumed.
+    # The view is valid until the next call.
+    pub fn next(self: @&LineReader) -> Result<Option<StrView>, StreamError>
+        loop
+            let nl: i64 = find_lf(self.buf.as_view().as_bytes(), self.start)
+            if nl < self.buf.len()
+                let text: StrView = self.buf.as_view().slice(self.start, nl)
+                # An LF-terminated line drops one trailing CR, as git's own
+                # line reader does; a final unterminated line keeps every byte.
+                let line: StrView = if text.len > 0 and text.get(text.len - 1) == CR
+                    text.take(text.len - 1)
+                else
+                    text
+                self.start = nl + 1
+                if self.start == self.buf.len()
+                    self.buf.clear()
+                    self.start = 0
+                return Ok(Some(line))
+            if self.eof
+                if self.start < self.buf.len()
+                    let line: StrView = self.buf.as_view().slice(self.start, self.buf.len())
+                    self.start = self.buf.len()
+                    self.buf.clear()
+                    self.start = 0
+                    return Ok(Some(line))
+                return Ok(None)
+            self.compact()
+            if self.buf.len() > MAX_LINE_BYTES
+                return Err(StreamError.LineTooLong)
+            var chunk: [4096]u8 = [0; 4096]
+            let n: i64 = match self.fd.read(Span<u8> { ptr: @chunk[0], len: READ_CHUNK })
+                Ok(value) => value
+                Err(e) => return Err(StreamError.Io(e))
+            if n == 0
+                self.eof = true
+            else
+                self.buf.push_span(Span<u8> { ptr: @chunk[0], len: n })
+
+    # How many bytes the reader currently holds. Memory stays bounded by
+    # MAX_LINE_BYTES plus READ_CHUNK however long the input is.
+    pub fn buffered(self: @LineReader) -> i64
+        self.buf.len()
+
+    # Move the unconsumed tail to the front so a stream that always ends a
+    # read mid-line does not keep the consumed prefix.
+    fn compact(self: @&LineReader)
+        if self.start == 0
+            return
+        let remaining: i64 = self.buf.len() - self.start
+        for i in 0..remaining
+            let b: u8 = self.buf.get(self.start + i)
+            self.buf.set(i, b)
+        self.buf.truncate(remaining)
+        self.start = 0
+
+# The index of the first LF at or after `from`, or bytes.len when there is none.
+fn find_lf(bytes: [u8], from: i64) -> i64
+    for i in from..bytes.len
+        if bytes[i] == LF
+            return i
+    bytes.len

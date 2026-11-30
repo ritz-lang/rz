@@ -76,9 +76,6 @@ RITZLIB_ALLOWLIST = {
                    "importers are grab and Deckard, and cryptosec after S1",
     "hex.ritz": "hex for byte dumps and wire tooling (AGAST #5246); its first "
                 "production importers land with grab and Deckard",
-    "confined.ritz": "the ConfinedRoot untrusted-path walk (AGAST #5199); its "
-                     "first production importers are the archive and checkout "
-                     "writers (squeeze, Deckard), landed after this module",
     "heap.ritz": "BinaryHeap, the H1 priority queue (epic #5191); its "
                  "production importers (Deckard's history walk, timer queues) "
                  "land with those tasks",
