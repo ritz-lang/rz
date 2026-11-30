@@ -16,9 +16,11 @@ CPU-seconds per test file.  The budget file sets
                             a higher cap for one file, naming the ticket that
                             pays it down; it fails once the file is gone
 
-Exit 1 with one line per breach, 0 when everything fits, 2 when the
-calibration named is missing.  Every limit is multiplied by
-$RITZ_TEST_BUDGET_SCALE (default 1) for a slower machine.
+Exit EXIT_BUDGET (6) with one line per breach -- correctness passed and only
+a cap was exceeded, so a runner can keep its other steps going and report the
+breach apart from a failed test (ci_local.py, AGAST #5391) -- 0 when
+everything fits, 2 when the calibration named is missing.  Every limit is
+multiplied by $RITZ_TEST_BUDGET_SCALE (default 1) for a slower machine.
 
 CPU-seconds are not the same number on every host (AGAST #3897: the same suite
 measured 1,454.5 on toffee, 2,347 on omegalisk).  CPU_CALIBRATION is what
@@ -57,6 +59,11 @@ import tomllib
 from pathlib import Path
 
 DEFAULT_BUDGET = Path(__file__).resolve().parent / "test_budget.toml"
+
+# A breach is not a test failure: the suite passed and a cap was exceeded, so
+# a runner may record it and keep going (ci_local.py).  Outside pytest's 0-5
+# so a step that also runs pytest cannot pass a usage error off as a breach.
+EXIT_BUDGET = 6
 
 
 def load_budget(path: Path) -> dict:
@@ -174,7 +181,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  {e}")
         print("Size the matrix to the rule and batch it: docs/TESTING.md, "
               "\"What a ritz0 pytest case costs\".")
-        return 1
+        return EXIT_BUDGET
     print(f"test budget: ok, {figures} across {len(report['files'])} files "
           f"({a.budget.name}, scale {scale:g}{scope})")
     return 0
