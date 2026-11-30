@@ -18,7 +18,11 @@ import ritzlib.string
 import ritzlib.termsession { Key }
 
 import core.buffer { Buffer, pos }
-import core.editor { Editor, LangAsk, editor_new, editor_open, handle_key, jump_to, MSG_NO_JUMP, MSG_NOT_SAVED, MSG_TOO_LONG, MAX_JUMPS, MAX_PICKER_FILES }
+import core.editor {
+    Editor, JournalCheck, LangAsk, MSG_JOURNAL_CHANGED, check_journal, editor_new,
+    editor_open, handle_key, journal_write_now, jump_to, MSG_NO_JUMP,
+    MSG_NOT_SAVED, MSG_TOO_LONG, MAX_JUMPS, MAX_PICKER_FILES
+}
 import core.files { FileStore, JournalError, LoadError, PathList, SaveError, path_list_new }
 import core.modes { Mode, mode_label }
 import core.picker { PickerKind }
@@ -183,15 +187,17 @@ fn run_new(keys: StrView) -> Editor
     feed(@&ed, @&d, keys)
     ed
 
-fn holds(ed: @Editor, want: StrView) -> bool
-    let out = ed.buf().serialize()
-    let got = span_from_vec<u8>(@out)
+fn bytes_are(got: [u8], want: StrView) -> bool
     if got.len != want.len
         return false
     for i in 0..got.len
         if got[i] != want.get(i)
             return false
     true
+
+fn holds(ed: @Editor, want: StrView) -> bool
+    let out = ed.buf().serialize()
+    bytes_are(span_from_vec<u8>(@out), want)
 
 fn at(ed: @Editor, line: i64, col: i64) -> bool
     ed.cursor.line == line and ed.cursor.col == col
@@ -205,13 +211,15 @@ fn says(ed: @Editor, want: StrView) -> bool
     ed.message.as_view().eq(want)
 
 fn saved(d: @Disk, want: StrView) -> bool
-    let got = span_from_vec<u8>(@d.saved)
-    if got.len != want.len
-        return false
-    for i in 0..got.len
-        if got[i] != want.get(i)
-            return false
-    true
+    bytes_are(span_from_vec<u8>(@d.saved), want)
+
+# Reopen `d`'s file after an interrupted session: the editor the platform
+# builds from the file as it is on disk, before the journal check.
+fn reopen(d: @Disk) -> Editor
+    editor_open(d.disk_path.as_view(), span_from_vec<u8>(@d.disk))
+
+fn disk_holds(d: @Disk, want: StrView) -> bool
+    bytes_are(span_from_vec<u8>(@d.disk), want)
 
 # ============================================================================
 # Modes
@@ -2633,4 +2641,63 @@ fn test_at_errors() -> i32
     # A macro that plays itself before its last key nests; it is stopped.
     let deep = run("@ax", "\"ay$@a")
     assert says(@deep, "E169: Command too recursive") and holds(@deep, "@ax")
+    0
+
+# ============================================================================
+# Session recovery: the journal and its E325 prompt.
+# ============================================================================
+
+# A dirty buffer's journal survives a crash; reopening the file offers the
+# E325 prompt and R restores the journalled edits, dirty and ready to save.
+[[test]]
+fn test_recovery_prompt_restores_the_journalled_edits() -> i32
+    var d = disk_with("f.txt", "one\n")
+    var ed = open("one\n")
+    feed(@&ed, @&d, "cwtwo<esc>")
+    assert holds(@ed, "two\n") and ed.buf().is_dirty()
+    journal_write_now<Disk>(@&ed, @&d)
+    assert d.journal.len() > 0, "the journal was written"
+    # No save and no clean quit: the session dies with the journal in place.
+    var recovered = reopen(@d)
+    assert check_journal<Disk>(@&recovered, @&d, "f.txt") == JournalCheck.Prompted
+    assert recovered.mode == Mode.SwapPrompt
+    assert recovered.message.as_view().contains("Found a swap file")
+    feed(@&recovered, @&d, "r")
+    assert recovered.mode == Mode.Normal
+    assert holds(@recovered, "two\n"), "the journalled edits are restored"
+    assert recovered.buf().is_dirty()
+    0
+
+# The file changed while the session was away: recovery refuses, says so,
+# and opens the file as it is, leaving its bytes and the journal alone.
+[[test]]
+fn test_recovery_refuses_a_journal_for_a_file_changed_on_disk() -> i32
+    var d = disk_with("f.txt", "new\n")
+    d.journal.push_view("stale\n")
+    d.journal_changed = true
+    var ed = editor_open("g.txt", span_from_strview("start\n"))
+    feed(@&ed, @&d, ":e f.txt<cr>")
+    assert says(@ed, MSG_JOURNAL_CHANGED) and ed.message.as_view().contains("file changed")
+    assert holds(@ed, "new\n"), "the file on disk, not the stale journal"
+    assert disk_holds(@d, "new\n"), "the file is left untouched"
+    assert d.journal.len() > 0, "the journal is not consumed"
+    assert ed.mode == Mode.Normal
+    # The platform's startup path checks the same way: no prompt, and the
+    # refusal is said.
+    var started = reopen(@d)
+    assert check_journal<Disk>(@&started, @&d, "f.txt") == JournalCheck.Refused
+    assert says(@started, MSG_JOURNAL_CHANGED)
+    0
+
+# Declining recovery deletes the journal and opens the file as it is.
+[[test]]
+fn test_declining_recovery_discards_the_journal() -> i32
+    var d = disk_with("f.txt", "one\n")
+    d.journal.push_view("two\n")
+    var ed = reopen(@d)
+    assert check_journal<Disk>(@&ed, @&d, "f.txt") == JournalCheck.Prompted
+    feed(@&ed, @&d, "d")
+    assert d.journal.len() == 0, "the journal is discarded"
+    assert holds(@ed, "one\n") and not ed.buf().is_dirty()
+    assert ed.mode == Mode.Normal
     0
