@@ -30,7 +30,9 @@ imports).
 |---|---|---|
 | `netstack/src/tcp/segment.ritz` | The segment codec: header, options, the IPv4 pseudo-header checksum, sequence arithmetic | #5144 (T1) |
 | `netstack/src/tcp/conn.ritz` | One connection's RFC 9293 state machine, and `on_segment` / `on_timer` / `on_app` | T2 |
-| `netstack/src/tcp/table.ritz` | The connection table: 4-tuple lookup, listeners, ephemeral-port assignment | T3 |
+| `netstack/src/tcp/table.ritz` | The connection table: 4-tuple lookup, listeners, ephemeral-port assignment | T2 |
+| `net_abi/src/app.ritz` | The stream request and event kinds (section 2) | T3 |
+| `libnet/src/tcp.ritz` | `TcpStream` and `TcpListener` over the app exchange (section 6) | T3 |
 
 The state machine never blocks and never owns a thread. Its three entry
 points are pure functions of the connection's state, the input and the
@@ -222,6 +224,11 @@ syscall, on the same calls `RING2_NET.md "Userspace interface"` already
 names. Text and bytes are spans; nothing takes a status code or an
 out-param (STANDARD.md S-RESULT-1, S-PTR-1).
 
+`libnet` never blocks, the same as its datagram calls: a call that needs
+the service's answer and has not got it returns `Ok(None)`, the caller
+waits on the attachment's `DATA` and calls again. Pending is not an error,
+so it is an `Option`, not a `NetError`.
+
 ```ritz
 # A TCP endpoint address: an IPv4 address and a port.
 pub struct SocketAddr
@@ -235,23 +242,27 @@ pub enum NetError
     Reset
     TimedOut
     Unreachable
-    Closed                           # the peer closed and the stream is done
+    Closed                           # the peer closed, or this side half-closed
     Io                               # the exchange ring failed validation
 
 pub struct TcpStream
-    # handle, attachment, and the bytes of one read not yet returned
+    # handle, the exchange it was opened on, and its peer
     ...
 
 impl TcpStream
-    # Connect, returning after the handshake or the failure that ended it.
-    pub fn connect(addr: SocketAddr) -> Result<TcpStream, NetError>
-    # The next in-order bytes, at most buf.len; Ok(0) is EOF.
-    pub fn read(self: @&TcpStream, buf: [u8]) -> Result<i64, NetError>
-    # Queue bytes; returns how many were accepted, less than len when the
-    # window or the send ring is full.
-    pub fn write(self: @&TcpStream, bytes: [u8]) -> Result<i64, NetError>
+    # Connect to addr; Ok(None) while the handshake is still in flight.
+    pub fn connect(ex: @&NetExchange, addr: SocketAddr) -> Result<Option<TcpStream>, NetError>
+    # The next in-order bytes, at most buf.len. Ok(Some(0)) is EOF,
+    # Ok(None) is nothing available yet.
+    pub fn read(self: @TcpStream, buf: [u8]) -> Result<Option<i64>, NetError>
+    # Queue bytes; Ok(n) is the bytes accepted, less than len when the
+    # window or the request ring is full. write takes one arena slot,
+    # write_all fills the ring.
+    pub fn write(self: @TcpStream, bytes: [u8]) -> Result<i64, NetError>
+    pub fn write_all(self: @TcpStream, bytes: [u8]) -> Result<i64, NetError>
     # Half-close: no more writes; reads drain what the peer already sent.
-    pub fn shutdown(self: @&TcpStream) -> Result<(), NetError>
+    # Ok(None) while the request ring is full.
+    pub fn shutdown(self: @TcpStream) -> Result<Option<()>, NetError>
     # The remote end of this stream.
     pub fn peer(self: @TcpStream) -> SocketAddr
 
@@ -259,18 +270,20 @@ pub struct TcpListener
     ...
 
 impl TcpListener
-    pub fn bind(addr: SocketAddr) -> Result<TcpListener, NetError>
-    # The next completed connection. Blocks in the attachment's wait until
-    # one completes or the listener is closed.
-    pub fn accept(self: @&TcpListener) -> Result<TcpStream, NetError>
+    pub fn bind(ex: @&NetExchange, addr: SocketAddr) -> Result<Option<TcpListener>, NetError>
+    # The next completed connection. Ok(None) until one completes; the
+    # caller waits on DATA and calls again.
+    pub fn accept(self: @TcpListener) -> Result<Option<TcpStream>, NetError>
 ```
 
-`read` returns `Ok(0)` at end of stream, the POSIX byte-stream convention,
-because zero is a real answer and not a failure. `write` returning less
-than `bytes.len` is the window being full, and the caller waits for
-`EV_WRITABLE`; it is not an error. `accept` blocks in the attachment's
-wait until a connection completes or the listener is closed, and returns
-the stream; `peer()` names its remote end.
+`read` returns `Ok(Some(0))` at end of stream, the POSIX byte-stream
+convention, because zero is a real answer and not a failure. `write`
+returning less than `bytes.len` is the window or the request ring being
+full, and the caller waits for `EV_WRITABLE`; it is not an error.
+`accept` returns the next completed connection, and `peer()` names its
+remote end. Dropping a stream or a listener publishes `APP_CLOSE` for its
+handle, best effort: a drop cannot wait on a full request ring, and the
+service reaps every handle when the attachment detaches.
 
 No HTTP, TLS or DNS is defined here. DNS stays an application on UDP, as
 `RING2_NET.md` already says.
