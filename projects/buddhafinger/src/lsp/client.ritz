@@ -22,8 +22,8 @@
 #     the next (Outbox coalescing); didOpen and didClose keep their place.
 #     Above SYNC_LIMIT_BYTES a document is closed on the server instead
 #     (sync suspended) until it shrinks again.
-#   - Requests: hover and definition, each tied to the document and the
-#     revision it was asked at. An answer for another document or an older
+#   - Requests: hover, definition and completion, each tied to the document
+#     and the revision it was asked at. An answer for another document or an older
 #     revision than the one the editor shows, or for a request since
 #     replaced, is dropped; one that doesn't come in REQUEST_TIMEOUT_MS is
 #     Reply.TimedOut.
@@ -32,6 +32,7 @@
 #     is the buffer's revision.
 
 import ritzlib.gvec
+import ritzlib.intern { Interner, interner_with_limits }
 import ritzlib.json { Json, json_parse, json_emit_string, json_emit_bytes }
 import ritzlib.option
 import ritzlib.result { Result }
@@ -55,6 +56,11 @@ pub const REQUEST_TIMEOUT_MS: i64 = 5000
 # The most diagnostics kept for one version; the rest are dropped.
 pub const MAX_DIAGNOSTICS: i64 = 1000
 
+# The most completion labels, and label bytes, one answer is kept to: the
+# rest of a longer list is dropped.
+pub const MAX_COMPLETIONS: i64 = 1000
+pub const MAX_COMPLETION_BYTES: i64 = 65536
+
 pub enum Phase
     Starting            # initialize sent, not answered
     Ready
@@ -63,6 +69,7 @@ pub enum Phase
 pub enum AskKind
     Hover
     Definition
+    Completion
 
 # Why ask() sent nothing.
 pub enum Refused
@@ -80,6 +87,8 @@ pub enum Reply
     NoHover
     Definition          # target_uri(), target_line, target_char
     NoDefinition
+    Completion          # completions()
+    NoCompletion
     Failed(AskKind)     # the server answered with an error: error_text()
     TimedOut(AskKind)
     InitFailed          # initialize timed out or failed: the session is over
@@ -142,13 +151,16 @@ pub struct Client
     init_deadline: i64
     hover_ok: bool              # the server's capabilities
     definition_ok: bool
+    completion_ok: bool
     sync_ok: bool
     docs: Vec<Doc>
     next_key: i64
     no_diags: Vec<Diag>         # empty: the list of a document the client hasn't
     hover: Ask
     definition: Ask
+    completion: Ask
     hover_text: String
+    completion_labels: Interner # the last completion answer's labels
     target: String
     target_line: i64
     target_char: i64
@@ -163,7 +175,32 @@ impl Drop for Client
             let gone = self.docs.pop()
 
 pub fn client_new() -> Client
-    Client { out: outbox_new(QUEUE_CAP_BYTES), reader: frame_reader(), phase: Phase.Starting, next_id: 1, init_id: 0, init_deadline: 0, hover_ok: false, definition_ok: false, sync_ok: false, docs: vec_new<Doc>(), next_key: 1, no_diags: vec_new<Diag>(), hover: no_ask(), definition: no_ask(), hover_text: string_new(), target: string_new(), target_line: 0, target_char: 0, error: string_new(), stale: 0, json: vec_new<u8>() }
+    Client {
+        out: outbox_new(QUEUE_CAP_BYTES),
+        reader: frame_reader(),
+        phase: Phase.Starting,
+        next_id: 1,
+        init_id: 0,
+        init_deadline: 0,
+        hover_ok: false,
+        definition_ok: false,
+        completion_ok: false,
+        sync_ok: false,
+        docs: vec_new<Doc>(),
+        next_key: 1,
+        no_diags: vec_new<Diag>(),
+        hover: no_ask(),
+        definition: no_ask(),
+        completion: no_ask(),
+        hover_text: string_new(),
+        completion_labels: no_completions(),
+        target: string_new(),
+        target_line: 0,
+        target_char: 0,
+        error: string_new(),
+        stale: 0,
+        json: vec_new<u8>(),
+    }
 
 # ============================================================================
 # JSON reading helpers
@@ -400,14 +437,16 @@ impl Client
     # Requests
     # ------------------------------------------------------------------
 
-    # Ask for hover or definition at (line, UTF-16 char) of document `uri`
-    # at `revision`. A request of the same kind still out is forgotten.
+    # Ask for hover, definition or completion at (line, UTF-16 char) of
+    # document `uri` at `revision`. A request of the same kind still out
+    # is forgotten.
     pub fn ask(self: @&Client, kind: AskKind, uri: StrView, revision: i64, line: i64, ch: i64, now: i64) -> Result<(), Refused>
         if self.phase != Phase.Ready
             return Err(Refused.NotReady)
         let supported = match kind
             AskKind.Hover => self.hover_ok
             AskKind.Definition => self.definition_ok
+            AskKind.Completion => self.completion_ok
         if not supported
             return Err(Refused.Unsupported)
         let k: i64 = match self.doc_of(uri)
@@ -419,6 +458,7 @@ impl Client
         let method: StrView = match kind
             AskKind.Hover => "textDocument/hover"
             AskKind.Definition => "textDocument/definition"
+            AskKind.Completion => "textDocument/completion"
         let saved_id = self.next_id
         let id = self.begin_request(method)
         self.doc_params(uri)
@@ -434,6 +474,7 @@ impl Client
         match kind
             AskKind.Hover => self.hover = a
             AskKind.Definition => self.definition = a
+            AskKind.Completion => self.completion = a
         Ok(())
 
     # The earliest deadline to wake up for, if anything is waiting.
@@ -445,6 +486,8 @@ impl Client
             at = self.hover.deadline
         if self.definition.id != 0 and (at < 0 or self.definition.deadline < at)
             at = self.definition.deadline
+        if self.completion.id != 0 and (at < 0 or self.completion.deadline < at)
+            at = self.completion.deadline
         if at < 0 then None else Some(at)
 
     # What ran out of time by `now`, one at a time: Reply.Nothing when
@@ -461,6 +504,9 @@ impl Client
         if self.definition.id != 0 and now >= self.definition.deadline
             self.definition = no_ask()
             return Reply.TimedOut(AskKind.Definition)
+        if self.completion.id != 0 and now >= self.completion.deadline
+            self.completion = no_ask()
+            return Reply.TimedOut(AskKind.Completion)
         Reply.Nothing
 
     # ------------------------------------------------------------------
@@ -538,6 +584,15 @@ impl Client
             if failed
                 return self.fail(AskKind.Definition, @msg)
             return self.take_definition(@msg)
+        if id == self.completion.id
+            let asked = self.completion
+            self.completion = no_ask()
+            if asked.revision != revision or not self.asked_about(asked, uri)
+                self.stale += 1
+                return Reply.Nothing
+            if failed
+                return self.fail(AskKind.Completion, @msg)
+            return self.take_completion(@msg)
         self.stale += 1                 # a request since replaced, or never made
         Reply.Nothing
 
@@ -549,6 +604,7 @@ impl Client
     fn take_capabilities(self: @&Client, caps: @Json)
         self.hover_ok = provided(caps.get_field("hoverProvider"))
         self.definition_ok = provided(caps.get_field("definitionProvider"))
+        self.completion_ok = provided(caps.get_field("completionProvider"))
         self.sync_ok = syncs(caps.get_field("textDocumentSync"))
 
     fn take_hover(self: @&Client, msg: @Json) -> Reply
@@ -594,6 +650,40 @@ impl Client
         self.target_line = number_of(start.get_field("line"), 0)
         self.target_char = number_of(start.get_field("character"), 0)
         Reply.Definition
+
+    # CompletionList (`items`) or a bare array of items. insertText when
+    # the server sent one, otherwise the label. An empty list is no menu.
+    fn take_completion(self: @&Client, msg: @Json) -> Reply
+        self.completion_labels = no_completions()
+        let r: @Json = match msg.get_field("result")
+            Some(v) => v
+            None => return Reply.NoCompletion
+        var list: @Json = r
+        match r.get_field("items")
+            Some(found) => list = found
+            None => pass
+        if list.array_len() == 0
+            return Reply.NoCompletion
+        for i in 0..list.array_len()
+            match list.get_index(i)
+                Some(item) =>
+                    if not self.take_completion_item(item)
+                        break
+                None => pass
+        if self.completion_labels.len() == 0
+            return Reply.NoCompletion
+        Reply.Completion
+
+    # One item's text into the labels. False once the labels are full.
+    fn take_completion_item(self: @&Client, item: @Json) -> bool
+        let insert = string_of(item.get_field("insertText"))
+        let label = string_of(item.get_field("label"))
+        let text = if insert.len() > 0 then insert else label
+        if text.len() == 0
+            return true
+        match self.completion_labels.intern(text)
+            Ok(_) => true
+            Err(_) => false
 
     # A document's list: taken only for the version last sent to it.
     fn take_diagnostics(self: @&Client, p: @Json) -> Reply
@@ -668,6 +758,15 @@ impl Client
 
     pub fn error_text(self: @Client) -> StrView
         self.error.as_view()
+
+    # The last completion answer's labels, each once, in the server's order:
+    # label i is `resolve(Symbol.from_index(i))`.
+    pub fn completions(self: @Client) -> @Interner
+        @self.completion_labels
+
+# An empty label list, bounded by MAX_COMPLETIONS and MAX_COMPLETION_BYTES.
+fn no_completions() -> Interner
+    interner_with_limits(MAX_COMPLETION_BYTES, MAX_COMPLETIONS)
 
 # An error response's message.
 fn error_message(msg: @Json) -> Option<@Json>

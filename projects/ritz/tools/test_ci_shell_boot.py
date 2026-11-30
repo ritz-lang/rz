@@ -12,7 +12,7 @@ These tests pin, as test_ci_nvme_boot.py does for its boot:
 
   * the wiring: the step runs after the NVMe boots and before the log
     upload, gates for real and has a timeout; `make shell` boots the same
-    image on -serial mon:stdio;
+    image on the interactive COM1 (isa-serial baudbase 921600);
   * the verdicts: a missing tool is a SETUP ERROR (exit 3), a missing prompt
     or a wrong answer is exit 1. The script runs against a stub QEMU that
     plays a guest on the serial socket, so no QEMU, OVMF or kernel build is
@@ -280,7 +280,9 @@ def test_make_shell_boots_init_interactive_on_a_serial_stdio_console():
                        capture_output=True, text=True, timeout=60)
     assert r.returncode == 0, r.stderr
     assert "--init init_interactive" in r.stdout
-    assert "-serial mon:stdio" in r.stdout
+    assert "baudbase=921600" in r.stdout
+    assert "isa-serial" in r.stdout
+    assert "-serial none" in r.stdout
     assert "-display none" in r.stdout
     assert "uefi-shell.img" in r.stdout
     assert "shell-storage.qcow2" in r.stdout
@@ -384,7 +386,7 @@ def test_a_scripted_session_passes(tree):
     transcript = (keep / "shell.log").read_text()
     assert "Welcome to Harland!" in transcript and "Goodbye!" in transcript
     argv = (tree["tmp"] / "stub.log").read_text()
-    assert "-serial chardev:con" in argv and "-display none" in argv
+    assert "baudbase=921600" in argv and "isa-serial" in argv and "-display none" in argv
 
 
 @pytest.mark.integration

@@ -1,0 +1,154 @@
+# test_completion.ritz - textDocument/completion for three cursor contexts.
+#
+# A keyword can come next only where the line so far is blank. A name can
+# come next after an operator. A field can come next right after `.`.
+# The three answers are different sets.
+
+import ritzlib.fs { read_file }
+import ritzlib.gvec { Vec }
+import ritzlib.result
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import src.completion { completion_json }
+
+# The fixture the three positions share.
+#   0 struct Name
+#   1     first: StrView
+#   2     last: StrView
+#   3
+#   4 fn greet(who: Name) -> i32
+#   5     let name = who
+#   6     name.
+const SRC: StrView = "struct Name\n    first: StrView\n    last: StrView\n\nfn greet(who: Name) -> i32\n    let name = who\n    name.\n"
+
+# Line 3 is empty: a keyword may start it.
+const KEYWORD_LINE: i64 = 3
+const KEYWORD_CHAR: i64 = 0
+
+# Line 5, the space after `=`: `    let name = who` column 14.
+const NAME_LINE: i64 = 5
+const NAME_CHAR: i64 = 14
+
+# Line 5, after the `w` of `who`: names that start with `w`.
+const PREFIX_CHAR: i64 = 16
+
+# Line 6, one past `name.`: a field.
+const FIELD_LINE: i64 = 6
+const FIELD_CHAR: i64 = 9
+
+fn listed(line: i64, character: i64) -> String
+    var out: Vec<u8> = vec_new<u8>()
+    completion_json(SRC, line, character, @&out)
+    string_from(out.as_view())
+
+fn has_label(body: StrView, name: StrView) -> bool
+    var needle: String = string_from("\"label\":\"")
+    needle.push_str(name)
+    needle.push('"')
+    body.contains(needle.as_view())
+
+[[test]]
+fn test_keyword_position_offers_keywords() -> i32
+    let body = listed(KEYWORD_LINE, KEYWORD_CHAR)
+    let text = body.as_view()
+    assert has_label(text, "fn"), "fn is a keyword"
+    assert has_label(text, "let"), "let is a keyword"
+    assert has_label(text, "struct"), "struct is a keyword"
+    assert not has_label(text, "greet"), "a function name is not a keyword here"
+    assert not has_label(text, "first"), "a field is not a keyword here"
+    0
+
+[[test]]
+fn test_name_position_offers_in_scope_names() -> i32
+    let body = listed(NAME_LINE, NAME_CHAR)
+    let text = body.as_view()
+    assert has_label(text, "greet"), "the function is in scope"
+    assert has_label(text, "who"), "the parameter is in scope"
+    assert has_label(text, "name"), "the binding is in scope"
+    assert not has_label(text, "fn"), "a keyword is not a name here"
+    assert not has_label(text, "struct"), "a keyword is not a name here"
+    assert not has_label(text, "first"), "a field is not a name here"
+    0
+
+[[test]]
+fn test_field_position_offers_struct_fields() -> i32
+    let body = listed(FIELD_LINE, FIELD_CHAR)
+    let text = body.as_view()
+    assert has_label(text, "first"), "first is a field"
+    assert has_label(text, "last"), "last is a field"
+    assert not has_label(text, "greet"), "a function is not a field here"
+    assert not has_label(text, "fn"), "a keyword is not a field here"
+    assert not has_label(text, "who"), "a parameter is not a field here"
+    0
+
+[[test]]
+fn test_the_three_contexts_return_different_sets() -> i32
+    let keywords = listed(KEYWORD_LINE, KEYWORD_CHAR)
+    let names = listed(NAME_LINE, NAME_CHAR)
+    let fields = listed(FIELD_LINE, FIELD_CHAR)
+    assert not keywords.as_view().eq(names.as_view()), "keywords and names differ"
+    assert not names.as_view().eq(fields.as_view()), "names and fields differ"
+    assert not keywords.as_view().eq(fields.as_view()), "keywords and fields differ"
+    0
+
+[[test]]
+fn test_the_word_typed_so_far_narrows_the_names() -> i32
+    let body = listed(NAME_LINE, PREFIX_CHAR)
+    let text = body.as_view()
+    assert has_label(text, "who"), "who starts with w"
+    assert not has_label(text, "greet"), "greet does not"
+    assert not has_label(text, "name"), "name does not"
+    0
+
+# ritz1's keyword table, for the drift test. `rz test` runs in the package
+# directory.
+const KEYWORD_TABLE: StrView = "../ritz/ritz1/src/lexer_scan_gen.ritz"
+
+# Every `c"<word>"` between `fn lexer_keyword(` and the next top-level fn.
+[[test_helper]]
+fn compiler_table_words(src: StrView) -> Vec<StrView>
+    var words: Vec<StrView> = vec_new<StrView>()
+    let at = src.find("fn lexer_keyword(")
+    assert at < src.len, "ritz1 has a keyword table"
+    let rest = src.skip(at + 1)
+    let next_fn = rest.find("\nfn ")
+    let next_pub = rest.find("\npub fn ")
+    let body = rest.take(if next_fn < next_pub then next_fn else next_pub)
+    var i: i64 = 0
+    while i + 1 < body.len
+        if body.get(i) == 'c' and body.get(i + 1) == '"'
+            let word = body.skip(i + 2)
+            let n = word.find_byte('"')
+            words.push(word.take(n))
+            i += n + 2
+        i += 1
+    words
+
+# How many items a CompletionList holds.
+fn labels_in(body: StrView) -> i64
+    var n: i64 = 0
+    var rest = body
+    loop
+        let at = rest.find("\"label\":")
+        if at >= rest.len
+            return n
+        n += 1
+        rest = rest.skip(at + 1)
+
+# Every ritz1 keyword is offered where a keyword may start a line, and
+# nothing else is: the two tables agree.
+[[test]]
+fn test_keywords_offered_are_ritz1s() -> i32
+    var src = string_new()
+    match read_file(KEYWORD_TABLE)
+        Ok(t) => src = t
+        Err(_) =>
+            assert false, "ritz1's lexer_scan_gen.ritz is readable"
+    let compiler = compiler_table_words(src.as_view())
+    assert compiler.len() > 40, "the extraction found the table"
+    let body = listed(KEYWORD_LINE, KEYWORD_CHAR)
+    let text = body.as_view()
+    for i in 0..compiler.len()
+        assert has_label(text, compiler.get(i)), "every ritz1 keyword is offered"
+    assert labels_in(text) == compiler.len(), "and no other word"
+    0

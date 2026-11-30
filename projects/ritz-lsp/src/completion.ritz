@@ -1,0 +1,286 @@
+# completion.ritz - candidates for the next token in an open document.
+#
+# textDocument/completion reads the buffer the editor sent, the same way
+# hover and definition do: the text need not parse. Where the line so far
+# is blank, the candidates are keywords. After a `.` they are the fields of
+# every struct in the document. Anywhere else a name can be written, they
+# are the functions, parameters and `let` / `var` bindings in the document.
+# Each starts with the identifier already typed before the cursor. The
+# answer is a CompletionList; an empty one is
+# `{"isIncomplete":false,"items":[]}`, never null.
+
+import ritzlib.gvec { Vec }
+import ritzlib.intern { Interner, Symbol, interner_with_limits }
+import ritzlib.json { json_emit_string }
+import ritzlib.option
+import ritzlib.strview { StrView }
+
+import symbols {
+    doc_offset, is_blank, is_ident_char, is_ident_start, line_end, line_start, push_i64,
+    utf16_col
+}
+
+# The most candidates, and candidate bytes, one answer holds.
+const MAX_ITEMS: i64 = 2000
+const MAX_ITEM_BYTES: i64 = 65536
+
+const EMPTY_LIST: StrView = "{\"isIncomplete\":false,\"items\":[]}"
+
+# ritz1's reserved words, the same table as buddhafinger's lexer; the
+# tests hold both to ritz1/src/lexer_scan_gen.ritz.
+const KEYWORDS: [49]StrView = [
+    "as", "fn", "i8", "if", "in", "or", "u8",
+    "and", "asm", "for", "i16", "i32", "i64", "let", "mut", "nil", "not",
+    "pub", "u16", "u32", "u64", "var",
+    "bool", "else", "enum", "heap", "impl", "loop", "null", "self", "then",
+    "true", "type",
+    "async", "await", "break", "const", "defer", "false", "match", "trait",
+    "while",
+    "assert", "extern", "import", "return", "struct", "unsafe",
+    "continue"
+]
+
+# The words that may come before `fn` in a declaration.
+const FN_MODIFIERS: [3]StrView = ["pub", "extern", "async"]
+
+# What the cursor is ready to write.
+enum Site
+    Keyword
+    Name
+    Field
+
+struct Place
+    site: Site
+    prefix: StrView
+
+# What a candidate is, as LSP's CompletionItemKind numbers it.
+enum ItemKind
+    Function
+    Field
+    Variable
+    Keyword
+
+impl ItemKind
+    fn code(self: ItemKind) -> i64
+        match self
+            ItemKind.Function => 3
+            ItemKind.Field => 5
+            ItemKind.Variable => 6
+            ItemKind.Keyword => 14
+
+# The candidates, each label once: kinds[i] is label i's kind.
+struct Items
+    labels: Interner
+    kinds: Vec<ItemKind>
+    prefix: StrView
+
+impl Items
+    # `label` as a candidate, unless it doesn't start with the prefix, is
+    # already one, or the answer is full.
+    fn add(self: @&Items, label: StrView, kind: ItemKind)
+        if label.len == 0 or not label.starts_with(self.prefix)
+            return
+        match self.labels.intern(label)
+            Ok(sym) =>
+                if sym.index == self.kinds.len
+                    self.kinds.push(kind)
+            Err(_) => pass
+
+# The byte offset of the cursor. One past the last character of the line
+# is the line's end: that is where a completion is asked for, and
+# doc_offset reports no character there.
+fn cursor_offset(text: StrView, line: i64, character: i64) -> Option<i64>
+    let off: i64 = doc_offset(text, line, character)
+    if off >= 0
+        return Some(off)
+    let start: i64 = line_start(text, line)
+    if start < 0 or character < 0
+        return None
+    let end: i64 = line_end(text, start)
+    if character == utf16_col(text, start, end)
+        return Some(end)
+    None
+
+# The offset of the start of the line holding `off`.
+fn start_of_line(text: StrView, off: i64) -> i64
+    var i: i64 = off
+    while i > 0 and text.get(i - 1) != '\n'
+        i -= 1
+    i
+
+fn place_at(text: StrView, off: i64) -> Place
+    let start: i64 = start_of_line(text, off)
+    var i: i64 = off
+    while i > start and is_ident_char(text.get(i - 1))
+        i -= 1
+    let prefix: StrView = text.slice(i, off)
+    if i > start and text.get(i - 1) == '.'
+        return Place { site: Site.Field, prefix: prefix }
+    if skip_blanks(text, start, i) == i
+        return Place { site: Site.Keyword, prefix: prefix }
+    Place { site: Site.Name, prefix: prefix }
+
+fn add_keywords(items: @&Items)
+    for kw in KEYWORDS
+        items.add(kw, ItemKind.Keyword)
+
+# The offset after keyword `kw` at `i` and the blanks that follow it. None
+# when `kw` and a blank are not there.
+fn skip_keyword(text: StrView, i: i64, end: i64, kw: StrView) -> Option<i64>
+    let n: i64 = kw.len
+    if i + n >= end or not text.slice(i, i + n).eq(kw) or not is_blank(text.get(i + n))
+        return None
+    Some(skip_blanks(text, i + n, end))
+
+# The offset after any modifiers (`pub`, `extern`, `async`) at `i`.
+fn skip_modifiers(text: StrView, i: i64, end: i64) -> i64
+    var at: i64 = i
+    var more: bool = true
+    while more
+        more = false
+        for kw in FN_MODIFIERS
+            match skip_keyword(text, at, end, kw)
+                Some(next) =>
+                    at = next
+                    more = true
+                None => pass
+    at
+
+fn skip_blanks(text: StrView, i: i64, end: i64) -> i64
+    var j: i64 = i
+    while j < end and is_blank(text.get(j))
+        j += 1
+    j
+
+fn ident_end(text: StrView, i: i64, end: i64) -> i64
+    var e: i64 = i
+    while e < end and is_ident_char(text.get(e))
+        e += 1
+    e
+
+# True when the identifier at `i` is `kw` and not a longer name.
+fn word_is(text: StrView, i: i64, end: i64, kw: StrView) -> bool
+    let n: i64 = kw.len
+    if i + n > end or not text.slice(i, i + n).eq(kw)
+        return false
+    i + n == end or not is_ident_char(text.get(i + n))
+
+fn opens_struct(text: StrView, start: i64, end: i64) -> bool
+    let i: i64 = skip_blanks(text, start, end)
+    let after_pub: i64 = match skip_keyword(text, i, end, "pub")
+        Some(next) => next
+        None => i
+    word_is(text, after_pub, end, "struct")
+
+# The `name:` at `i`, as the end of the name. None when there is no
+# identifier followed by a colon.
+fn typed_name_end(text: StrView, i: i64, end: i64) -> Option<i64>
+    if i >= end or not is_ident_start(text.get(i))
+        return None
+    let name_end: i64 = ident_end(text, i, end)
+    let colon: i64 = skip_blanks(text, name_end, end)
+    if colon < end and text.get(colon) == ':'
+        return Some(name_end)
+    None
+
+# A `fn` declaration on the line [start, end): its name and its parameters.
+fn take_signature(text: StrView, start: i64, end: i64, items: @&Items)
+    let at_fn: i64 = skip_modifiers(text, skip_blanks(text, start, end), end)
+    let i: i64 = match skip_keyword(text, at_fn, end, "fn")
+        Some(next) => next
+        None => return
+    if i >= end or not is_ident_start(text.get(i))
+        return
+    let name_end: i64 = ident_end(text, i, end)
+    items.add(text.slice(i, name_end), ItemKind.Function)
+    let open: i64 = name_end + text.slice(name_end, end).find_byte('(')
+    if open >= end
+        return
+    var p: i64 = open + 1
+    while p < end and text.get(p) != ')'
+        if is_blank(text.get(p)) or text.get(p) == ','
+            p += 1
+            continue
+        match typed_name_end(text, p, end)
+            Some(param_end) =>
+                items.add(text.slice(p, param_end), ItemKind.Variable)
+                p = param_end
+            None =>
+                p += 1
+
+# A `let` or `var` binding on the line [start, end): its name.
+fn take_binding(text: StrView, start: i64, end: i64, items: @&Items)
+    let i: i64 = skip_blanks(text, start, end)
+    let name_at: i64 = match skip_keyword(text, i, end, "let")
+        Some(next) => next
+        None =>
+            match skip_keyword(text, i, end, "var")
+                Some(next) => next
+                None => return
+    if name_at >= end or not is_ident_start(text.get(name_at))
+        return
+    items.add(text.slice(name_at, ident_end(text, name_at, end)), ItemKind.Variable)
+
+fn add_names(text: StrView, items: @&Items)
+    var start: i64 = 0
+    while start < text.len
+        let end: i64 = line_end(text, start)
+        take_signature(text, start, end, items)
+        take_binding(text, start, end, items)
+        start = end + 1
+
+# A struct's lines are the indented ones after its `struct` line; each
+# `name:` there is a field.
+fn add_fields(text: StrView, items: @&Items)
+    var in_struct: bool = false
+    var start: i64 = 0
+    while start < text.len
+        let end: i64 = line_end(text, start)
+        let head: i64 = skip_blanks(text, start, end)
+        if opens_struct(text, start, end)
+            in_struct = true
+        else if head < end and head == start
+            in_struct = false
+        else if in_struct
+            match typed_name_end(text, head, end)
+                Some(name_end) => items.add(text.slice(head, name_end), ItemKind.Field)
+                None => pass
+        start = end + 1
+
+fn emit(items: @Items, out: @&Vec<u8>)
+    out.clear()
+    out.push_view("{\"isIncomplete\":false,\"items\":[")
+    for i in 0..items.kinds.len
+        if i > 0
+            out.push(',')
+        let label: StrView = items.labels.resolve(Symbol.from_index(i))
+        out.push_view("{\"label\":")
+        json_emit_string(label, out)
+        out.push_view(",\"kind\":")
+        push_i64(out, items.kinds.get(i).code())
+        out.push_view(",\"insertText\":")
+        json_emit_string(label, out)
+        out.push('}')
+    out.push_view("]}")
+
+# The CompletionList JSON for the cursor at LSP position (line, character)
+# in `text`, written into `out` (replaced). `character` counts UTF-16 code
+# units. A position off the text yields an empty list.
+pub fn completion_json(text: StrView, line: i64, character: i64, out: @&Vec<u8>)
+    let off: i64 = match cursor_offset(text, line, character)
+        Some(found) => found
+        None =>
+            out.clear()
+            out.push_view(EMPTY_LIST)
+            return
+    let place: Place = place_at(text, off)
+    var items: Items = Items {
+        labels: interner_with_limits(MAX_ITEM_BYTES, MAX_ITEMS),
+        kinds: vec_new<ItemKind>(),
+        prefix: place.prefix,
+    }
+    match place.site
+        Site.Keyword => add_keywords(@&items)
+        Site.Name => add_names(text, @&items)
+        Site.Field => add_fields(text, @&items)
+    emit(@items, out)

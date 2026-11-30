@@ -4,7 +4,8 @@
     shell_session.py [--net auto] LOG TIMEOUT -- QEMU_ARGV...
 
 Listens on a unix socket, starts QEMU with its first serial port connected to
-it (`-chardev socket,id=con,path=SOCK -serial chardev:con`, appended to
+it (`-chardev socket,id=con,path=SOCK -serial none -device
+isa-serial,chardev=con,iobase=0x3f8,irq=4,baudbase=921600`, appended to
 QEMU_ARGV), and then plays the session below: wait for the `rzsh> ` prompt,
 type a command a byte at a time (COM1's receive interrupt drains a 16-byte
 FIFO into the console's ring buffer; pacing keeps that FIFO from overrunning),
@@ -719,7 +720,9 @@ def main(argv: list[str]) -> int:
     srv.bind(sock_path)
     srv.listen(1)
     srv.settimeout(30)
-    qemu += ["-chardev", f"socket,id=con,path={sock_path}", "-serial", "chardev:con"]
+    qemu += ["-chardev", f"socket,id=con,path={sock_path}",
+             "-serial", "none",
+             "-device", "isa-serial,chardev=con,iobase=0x3f8,irq=4,baudbase=921600"]
     try:
         proc = subprocess.Popen(qemu, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     except OSError as e:

@@ -8,7 +8,8 @@
 # release" table, then counts, operators, Visual mode, buffers and windows
 # from "Everyday code editing" (Vim behaviour throughout):
 #
-#   Motion        h j k l, arrows, w b e, 0 $, gg G, gj gk, Ctrl-F Ctrl-B
+#   Motion        h j k l, arrows, w b e, 0 $, gg G, gj gk, Ctrl-F Ctrl-B,
+#                 PageUp PageDown
 #   Insert        i a o O, Escape, Backspace, Enter, Tab
 #   Operators     d c y with any motion, dd cc yy; x D C Y; p P
 #   Registers     "x before an operator, a put or a Visual command, with
@@ -25,7 +26,11 @@
 #   Macros        q{reg} ... q records, @{reg} plays (with a count), @@
 #                 the last played, @: the last command line
 #   Undo          u Ctrl-R; an Insert session (with the c that opened it)
-#                 is one undo step
+#                 is one undo step, and so is one R session
+#   Replace       R: each character overwrites the one under the cursor,
+#                 past the end of the line it extends it; Backspace restores
+#                 the last overwrite; Escape returns to Normal. A count
+#                 types the session that many times, and `.` repeats it
 #   Search        / ? (Vim's regular expressions: ritzlib.regex), n N
 #                 (the last search's way, and the other), * # (the word
 #                 under the cursor); each a motion for an operator (d/pat)
@@ -35,9 +40,11 @@
 #   Buffers       :ls  :b [N | name]  :bn  :bp  :bd[!] [N]
 #   Windows       :sp [path]  :vs [path]  :close  :only;  Ctrl-W h j k l
 #                 w W (a count names the window), s v, c o q
-#   Language      K (hover), gd (go to definition), Ctrl-O / Ctrl-T (jump back)
-#   Pickers       :Files  :Buffers; then type to narrow, Up Down Ctrl-P
-#                 Ctrl-N, Backspace, Enter (open), Escape (close)
+#   Language      K (hover), gd (go to definition), Ctrl-N (completion),
+#                 Ctrl-O / Ctrl-T (jump back)
+#   Pickers       :Files is a tree in the left pane (j k move, h l collapse
+#                 and expand, Enter opens a file); :Buffers is an overlay:
+#                 type to narrow, Up Down Ctrl-P Ctrl-N, Enter, Escape
 #   Quickfix      :vimgrep /pat/[gj] [glob ...]  :grep pat [glob ...]
 #                 :cn [N]  :cp [N]  :cN [N]  :cc [N]  :cfirst [N]  :crewind [N]
 #                 :clast [N]  :copen  :cclose
@@ -65,17 +72,20 @@
 # notes (Buffer.changes), so they stay on the same text. The search pattern
 # is the editor's, shared by every window as Vim's last pattern is.
 #
-# K and gd only raise a request (take_ask): the event loop asks the language
-# server and, for gd, calls jump_to with the answer. Each jump_to pushes
-# where the cursor was onto the window's jump stack, and Ctrl-O or Ctrl-T
-# goes back there, showing the file's buffer again (loading it only when it
-# was deleted).
+# K, gd and Ctrl-N only raise a request (take_ask): the event loop asks the
+# language server and, for gd, calls jump_to with the answer. A completion
+# answer is a menu (show_completions): Enter inserts the selected label at
+# the cursor, Escape leaves the buffer. Each jump_to pushes where the cursor
+# was onto the window's jump stack, and Ctrl-O or Ctrl-T goes back there,
+# showing the file's buffer again (loading it only when it was deleted).
 #
-# Pickers (AGAST #4913). `:Files` opens core/picker.ritz's Picker over the
-# FileStore's list of the workspace (at most MAX_PICKER_FILES), `:Buffers`
-# over the buffer list, its dirty buffers marked; Mode.Picker sends every
-# key to it until Enter opens the selected file (as `:e` would) or shows
-# the selected buffer (as `:b` would), or Escape closes it.
+# Pickers. `:Files` opens core/tree.ritz in the left pane over
+# the FileStore's list of the workspace (at most MAX_PICKER_FILES). A
+# directory starts collapsed. `:Buffers` and `:copen` stay overlays
+# (core/picker.ritz), dirty buffers marked; Mode.Picker sends every key to
+# the overlay until Enter opens the selected buffer (as `:b` would) or the
+# quickfix entry, or Escape closes it. Enter on a file in the tree opens it
+# as `:e` would.
 #
 # Workspace search (AGAST #4972). `:vimgrep` and `:grep` search the
 # FileStore's list of the workspace (at most MAX_PICKER_FILES files, only
@@ -173,10 +183,12 @@ import ritzlib.span
 import ritzlib.strview { StrView }
 import ritzlib.string
 import ritzlib.termsession { Key }
+import ritzlib.intern { Interner }
 import ritzlib.utf8 { utf8_unit_at }
 
 import core.brackets { bracket_from, find_match }
 import core.buffer { Buffer, Change, Pos, Term, buffer_new, buffer_from_bytes, pos, pos_before, term_text }
+import core.complete { Menu, Toward, completion_rest, menu_new }
 import core.commands { Address, Base, Command, Range, parse_command }
 import core.files { FileStore, JournalError, LoadError, PathList, SaveError }
 import core.picker { Picker, PickerKind, picker_new }
@@ -193,6 +205,8 @@ import core.registers { REGISTER_ORDER, RegKind, Register, Registers, is_writabl
 import core.substitute { MSG_INVALID_RANGE, MSG_MARK_NOT_SET, MSG_NO_PREVIOUS_RE, SubSpec, Substitution, expand_tilde, parse_substitute, substitution_new, substitution_over }
 import core.screen { BLOCK_EOL, ByteRange, LineSource, SelShape, Selection, Size, Status, byte_of_cell, bytes_over, cells_before, cells_in, cells_of, gutter_width, wrap_row_of, wrap_rows, wrap_starts }
 import core.theme { Theme, theme_by_name, theme_dark }
+import core.replace { Strokes, strokes_new }
+import core.tree { Tree, tree_new }
 import core.utf8 { utf8_encode, utf8_next, utf8_prev }
 import syntax.blocks { opens_block }
 
@@ -239,6 +253,7 @@ pub enum LangAsk
     Nothing
     Hover
     Definition
+    Completion
 
 # A selection as Visual mode left it, for gv: its ends and shape (and for
 # a block whether $ took it to each line's end).
@@ -406,6 +421,11 @@ pub struct Editor
     theme_name: String      # its name
     swap_path: String       # the path a journal's E325 prompt waits on (empty: none)
     swap_bytes: Vec<u8>     # and its recovered bytes
+    menu: Menu              # Complete mode's labels
+    menu_from: Mode         # the mode Complete returns to
+    tree: Tree              # :Files, the left-hand tree
+    strokes: Strokes        # this Replace session's overwrites, for Backspace
+    replace_times: i64      # the count before R: how often the session types
 
 impl Drop for Editor
     fn drop(self: @&Editor)
@@ -424,7 +444,72 @@ fn editor_with(path: String, buf: Buffer) -> Editor
     bufs.push(listed(1, buf, path))
     var wins: Vec<Window> = vec_new<Window>()
     wins.push(Window { id: 0, number: 1, alt: None, cursor: pos(0, 0), want: 0, top: 0, jumps: jumps_new() })
-    Editor { bufs: bufs, at: 0, wins: wins, cur: 0, layout: layout_new(0), size: DEFAULT_SIZE, next_number: 2, next_id: 1, mode: Mode.Normal, cursor: pos(0, 0), want: 0, top: 0, regs: registers_new(), pattern: vec_new<u8>(), forward: true, cmdline: string_new(), search_op: None, search_count: 0, search_reg: None, inserted: vec_new<u8>(), typed: vec_new<Key>(), insert_times: 1, insert_opens: false, spread: None, spread_lines: vec_new<i64>(), block_eol: false, change: None, change_pattern: vec_new<u8>(), dot: None, dot_keys: vec_new<Key>(), dot_pattern: vec_new<u8>(), recorder: None, recorded: vec_new<u8>(), typing: false, frames: vec_new<Frame>(), played: vec_new<Key>(), last_played: None, failed: false, ctrl_r: false, subst: substitution_new(), sub_from: pos(0, 0), sub_quiet: false, asking: Extent { from: pos(0, 0), to: pos(0, 0) }, keys: normal_keys_new(), anchor: pos(0, 0), message: string_new(), quit: false, ask: LangAsk.Nothing, watched: vec_new<Watched>(), picker: picker_new(), qf: quickfix_new(), maps: keymaps_new(), typeahead: typeahead_new(), opts: options_new(), ai_line: None, theme: theme_dark(), theme_name: string_from("dark"), swap_path: string_new(), swap_bytes: vec_new<u8>() }
+    Editor {
+        bufs: bufs,
+        at: 0,
+        wins: wins,
+        cur: 0,
+        layout: layout_new(0),
+        size: DEFAULT_SIZE,
+        next_number: 2,
+        next_id: 1,
+        mode: Mode.Normal,
+        cursor: pos(0, 0),
+        want: 0,
+        top: 0,
+        regs: registers_new(),
+        pattern: vec_new<u8>(),
+        forward: true,
+        cmdline: string_new(),
+        search_op: None,
+        search_count: 0,
+        search_reg: None,
+        inserted: vec_new<u8>(),
+        typed: vec_new<Key>(),
+        insert_times: 1,
+        insert_opens: false,
+        spread: None,
+        spread_lines: vec_new<i64>(),
+        block_eol: false,
+        change: None,
+        change_pattern: vec_new<u8>(),
+        dot: None,
+        dot_keys: vec_new<Key>(),
+        dot_pattern: vec_new<u8>(),
+        recorder: None,
+        recorded: vec_new<u8>(),
+        typing: false,
+        frames: vec_new<Frame>(),
+        played: vec_new<Key>(),
+        last_played: None,
+        failed: false,
+        ctrl_r: false,
+        subst: substitution_new(),
+        sub_from: pos(0, 0),
+        sub_quiet: false,
+        asking: Extent { from: pos(0, 0), to: pos(0, 0) },
+        keys: normal_keys_new(),
+        anchor: pos(0, 0),
+        message: string_new(),
+        quit: false,
+        ask: LangAsk.Nothing,
+        watched: vec_new<Watched>(),
+        picker: picker_new(),
+        qf: quickfix_new(),
+        maps: keymaps_new(),
+        typeahead: typeahead_new(),
+        opts: options_new(),
+        ai_line: None,
+        theme: theme_dark(),
+        theme_name: string_from("dark"),
+        swap_path: string_new(),
+        swap_bytes: vec_new<u8>(),
+        menu: menu_new(),
+        menu_from: Mode.Normal,
+        tree: tree_new(),
+        strokes: strokes_new(),
+        replace_times: 1,
+    }
 
 # ============================================================================
 # Characters and columns
@@ -1047,6 +1132,8 @@ impl Editor
             Key.Ctrl(c) =>
                 if c == 'r'
                     self.ctrl_r = true
+                else if c == 'n' and self.lexical()
+                    self.ask = LangAsk.Completion
             _ =>
                 self.typed.push(key)
                 self.insert_effect(key)
@@ -2092,10 +2179,41 @@ impl Editor
     pub fn picker_top(self: @&Editor, rows: i64) -> i64
         self.picker.scroll(rows)
 
-    # `:Files`: the picker over the workspace's files.
-    pub fn open_file_picker(self: @&Editor, list: PathList)
-        self.picker.open_files(list)
-        self.mode = Mode.Picker
+    # `:Files`: the workspace's files as a tree in the left pane.
+    pub fn open_file_tree(self: @&Editor, list: PathList)
+        self.tree.open(list)
+        self.mode = Mode.Tree
+
+    # Leave the file tree. The buffer showing is unchanged.
+    pub fn close_tree(self: @&Editor)
+        self.tree.clear()
+        self.mode = Mode.Normal
+
+    # True when `path` is a row of the open tree.
+    pub fn tree_shows(self: @Editor, path: StrView) -> bool
+        self.tree.shows(path)
+
+    # The listing stopped at its bound.
+    pub fn tree_truncated(self: @Editor) -> bool
+        self.tree.truncated()
+
+    pub fn tree_visible(self: @Editor) -> i64
+        self.tree.visible_count()
+
+    # The path of the selected row, "" when the tree is empty.
+    pub fn tree_chosen(self: @Editor) -> StrView
+        self.tree.chosen_path()
+
+    pub fn tree_selected(self: @Editor) -> i64
+        self.tree.selected
+
+    # The first visible row a pane of `rows` shows.
+    pub fn tree_top(self: @Editor, rows: i64) -> i64
+        self.tree.scroll(rows)
+
+    # The text of visible row `i`.
+    pub fn tree_row(self: @Editor, i: i64) -> String
+        self.tree.row_label(i)
 
     # `:Buffers`: the picker over the buffer list, by number.
     pub fn open_buffer_picker(self: @&Editor)
@@ -2393,10 +2511,31 @@ impl Editor
     pub fn resize(self: @&Editor, size: Size)
         self.size = size
 
-    # The area the windows share: all of the terminal but the command line.
+    # How wide the :Files tree is. Zero outside that mode, and never so wide
+    # that the buffer pane has no columns left.
+    pub fn tree_cols(self: @Editor) -> i64
+        if self.mode != Mode.Tree
+            return 0
+        let cols = self.size.cols as i64
+        var w = cols / 4
+        if w < 16
+            w = 16
+        let limit = cols - 8
+        if w > limit
+            w = limit
+        if w < 1 then 0 else w
+
+    # The area the windows share: all of the terminal but the command line,
+    # and but the file tree when :Files is open.
     fn area(self: @Editor) -> Rect
         let rows = self.size.rows as i64 - 1
-        rect(0, 0, if rows > 0 then rows else 0, self.size.cols as i64)
+        let height = if rows > 0 then rows else 0
+        let cols = self.size.cols as i64
+        let pane = self.tree_cols()
+        if pane > 0
+            let left = pane + 1
+            return rect(0, left, height, cols - left)
+        rect(0, 0, height, cols)
 
     # Each window's rectangle (its status line its last row), in order,
     # and the separators.
@@ -3008,6 +3147,9 @@ fn step<F: FileStore>(ed: @&Editor, files: @&F, key: Key)
         Mode.Picker => picker_key<F>(ed, files, key)
         Mode.Confirm => ed.confirm_key(key)
         Mode.SwapPrompt => swap_prompt_key<F>(ed, files, key)
+        Mode.Complete => ed.complete_key(key)
+        Mode.Replace => ed.replace_key(key)
+        Mode.Tree => tree_key<F>(ed, files, key)
     ed.after_key()
 
 # The keys the macros played queued, each as if typed (so through the
@@ -3102,6 +3244,10 @@ fn run_normal<F: FileStore>(ed: @&Editor, files: @&F, cmd: NormalCommand)
         Action.OperateSearch(op, forward) => ed.open_search(Some(op), forward, cmd.count, reg)
         Action.Hover => ed.ask = LangAsk.Hover
         Action.Definition => ed.ask = LangAsk.Definition
+        Action.Complete =>
+            if ed.lexical()
+                ed.ask = LangAsk.Completion
+        Action.ReplaceMode => ed.start_replace(times)
         Action.JumpBack =>
             var k: i64 = 0
             while k < times and jump_back<F>(ed, files)
@@ -3123,7 +3269,7 @@ fn run_normal<F: FileStore>(ed: @&Editor, files: @&F, cmd: NormalCommand)
         Action.Record(c) => ed.start_recording(c)
         Action.StopRecording => ed.stop_recording()
         Action.Play(c) => play_register<F>(ed, files, c, times)
-    if changes and ed.mode != Mode.Insert
+    if changes and ed.mode != Mode.Insert and ed.mode != Mode.Replace
         ed.commit_change()
 
 # `.`: the last change again (the module comment has how), a count
@@ -3153,6 +3299,10 @@ fn repeat_change<F: FileStore>(ed: @&Editor, files: @&F, count: i64)
         for i in 0..keys.len()
             ed.insert_key(keys.get(i))
         ed.insert_key(Key.Escape)
+    else if ed.mode == Mode.Replace
+        for i in 0..keys.len()
+            ed.replace_key(keys.get(i))
+        ed.replace_key(Key.Escape)
 
 # @{reg} (`times` over): its keys queued to play; @@ the register played
 # last, @: the last command line run again (E748 with none played yet). An
@@ -3277,7 +3427,7 @@ fn run_command<F: FileStore>(ed: @&Editor, files: @&F, text: StrView)
             Command.VSplit(p) => split_edit<F>(ed, files, Split.Row, p)
             Command.Close => ed.close_current()
             Command.Only => ed.only()
-            Command.PickFiles => ed.open_file_picker(files.list(MAX_PICKER_FILES))
+            Command.PickFiles => ed.open_file_tree(files.list(MAX_PICKER_FILES))
             Command.PickBuffers => ed.open_buffer_picker()
             Command.Vimgrep(arg) => grep<F>(ed, files, parse_vimgrep(arg))
             Command.Grep(arg) => grep<F>(ed, files, parse_grep(arg))
@@ -3317,9 +3467,41 @@ fn picker_key<F: FileStore>(ed: @&Editor, files: @&F, key: Key)
             ed.picker.type_text(bytes.as_view())
         _ => pass
 
-# Enter in the picker: it closes, then the selected file opens (as `:e`
-# would: its buffer if it has one) or the selected buffer shows. Nothing
-# more when no candidate matches.
+# A key in the file tree: move, expand or collapse, open the file, or close.
+fn tree_key<F: FileStore>(ed: @&Editor, files: @&F, key: Key)
+    match key
+        Key.Escape => ed.close_tree()
+        Key.Enter => tree_enter<F>(ed, files)
+        Key.Up => ed.tree.move_by(-1)
+        Key.Down => ed.tree.move_by(1)
+        Key.Left => ed.tree.collapse_selected()
+        Key.Right => ed.tree.expand_selected()
+        Key.Char(_) =>
+            match ascii_of(key)
+                'q' => ed.close_tree()
+                'j' => ed.tree.move_by(1)
+                'k' => ed.tree.move_by(-1)
+                'h' => ed.tree.collapse_selected()
+                'l' => ed.tree.expand_selected()
+                _ => pass
+        _ => pass
+
+# Enter on a directory opens or closes it. Enter on a file leaves the tree
+# and shows that file, as `:e` would.
+fn tree_enter<F: FileStore>(ed: @&Editor, files: @&F)
+    if ed.tree.chosen_dir()
+        ed.tree.toggle_selected()
+        return
+    let path = string_from(ed.tree.chosen_path())
+    if path.len() == 0
+        return
+    ed.close_tree()
+    # edit reports a file that does not open on the message line.
+    let opened = edit<F>(ed, files, path.as_view())
+
+# Enter in the picker: it closes, then the selected buffer shows or the
+# selected quickfix entry is gone to. Nothing more when no candidate
+# matches.
 fn open_picked<F: FileStore>(ed: @&Editor, files: @&F)
     let c: i64 = match ed.picker.chosen()
         Some(found) => found
@@ -3327,10 +3509,6 @@ fn open_picked<F: FileStore>(ed: @&Editor, files: @&F)
             ed.close_picker()
             return
     match ed.picker.kind
-        PickerKind.Files =>
-            let path = string_from(ed.picker.name_of(c))
-            ed.close_picker()
-            let opened = edit<F>(ed, files, path.as_view())
         PickerKind.Buffers =>
             let number = ed.picker.number_of(c)
             ed.close_picker()
@@ -3658,6 +3836,161 @@ impl Editor
         self.ask = LangAsk.Nothing
         a
 
+    # Offer `labels` as the completion menu at the cursor, in Normal or
+    # Insert mode; an answer that arrives in any other mode, or with no
+    # labels, is dropped. Enter finishes the word before the cursor with the
+    # selected label; Escape leaves the buffer as it was.
+    pub fn show_completions(self: @&Editor, labels: @Interner)
+        if labels.len() == 0
+            return
+        if self.mode != Mode.Normal and self.mode != Mode.Insert and self.mode != Mode.Complete
+            return
+        if self.mode != Mode.Complete
+            self.menu_from = self.mode
+        self.menu.fill(labels)
+        self.mode = Mode.Complete
+
+    pub fn completion_count(self: @Editor) -> i64
+        self.menu.count()
+
+    pub fn completion_selected(self: @Editor) -> i64
+        self.menu.selected
+
+    pub fn completion_label(self: @Editor, i: i64) -> StrView
+        self.menu.label(i)
+
+    pub fn completion_top(self: @Editor, rows: i64) -> i64
+        self.menu.scroll(rows)
+
+    fn complete_key(self: @&Editor, key: Key)
+        match key
+            Key.Escape => self.end_completion()
+            Key.Enter => self.accept_completion()
+            Key.Up => self.menu.move_toward(Toward.Up)
+            Key.Down => self.menu.move_toward(Toward.Down)
+            Key.Ctrl(c) =>
+                if c == 'p'
+                    self.menu.move_toward(Toward.Up)
+                else if c == 'n'
+                    self.menu.move_toward(Toward.Down)
+            _ => pass
+
+    # The menu closed, back to the mode it opened from.
+    fn end_completion(self: @&Editor)
+        self.menu.clear()
+        self.mode = self.menu_from
+
+    # Enter: the word before the cursor finished as the selected label. In
+    # Insert mode it is typed, so `.` and a count repeat it.
+    fn accept_completion(self: @&Editor)
+        let label = string_from(self.menu.selected_text())
+        self.end_completion()
+        if label.len() == 0
+            return
+        let line = self.buf().line(self.cursor.line)
+        var start = self.cursor.col
+        while start > 0 and class_of(line, start - 1) == CharClass.Word
+            start -= 1
+        let typed = string_from(line.slice(start, self.cursor.col).as_strview())
+        if self.mode == Mode.Insert
+            match completion_rest(label.as_view(), typed.as_view())
+                Some(rest) => self.type_completion(rest)
+                None =>
+                    while self.cursor.col > start
+                        self.typed.push(Key.Backspace)
+                        self.insert_effect(Key.Backspace)
+                    self.type_completion(label.as_view())
+            return
+        let word = pos(self.cursor.line, start)
+        let end = self.buf_mut().replace(word, self.cursor, span_from_strview(label.as_view()))
+        self.place(self.buf().prev_char(end))
+
+    # Completion text typed in Insert mode, as Ctrl-R's register is.
+    fn type_completion(self: @&Editor, text: StrView)
+        self.note_typed(span_from_strview(text))
+        self.type_text(span_from_strview(text))
+
+    # R, typed `times` over: each character overwrites the code point under
+    # the cursor, or extends the line at its end. The session is one undo
+    # step and the change `.` repeats.
+    fn start_replace(self: @&Editor, times: i64)
+        self.strokes.clear()
+        self.replace_times = times
+        self.buf_mut().begin_group()
+        self.mode = Mode.Replace
+
+    fn replace_key(self: @&Editor, key: Key)
+        match key
+            Key.Escape => self.finish_replace()
+            Key.Backspace =>
+                self.typed.push(key)
+                self.replace_back()
+            Key.Char(c) =>
+                self.typed.push(key)
+                self.replace_one(c)
+            _ => pass
+
+    fn replace_one(self: @&Editor, c: u32)
+        let line = self.buf().line(self.cursor.line)
+        let col = self.cursor.col
+        let end = if col < line.len then utf8_next(line, col) else col
+        let old = string_from(line.slice(col, end).as_strview())
+        let bytes = utf8_encode(c)
+        self.strokes.push(bytes.len(), span_from_strview(old.as_view()))
+        let written = span_from_vec<u8>(@bytes)
+        if end == col
+            self.cursor = self.buf_mut().insert(self.cursor, written)
+        else
+            self.cursor = self.buf_mut().replace(self.cursor, pos(self.cursor.line, end), written)
+
+    # Backspace: the session's last overwrite taken back, the cursor before
+    # it. Nothing when the session has written nothing.
+    fn replace_back(self: @&Editor)
+        match self.strokes.pop()
+            Some(u) =>
+                let from = pos(self.cursor.line, self.cursor.col - u.wrote)
+                if u.old.len() == 0
+                    self.buf_mut().delete(from, self.cursor)
+                else
+                    self.buf_mut().replace(from, self.cursor, span_from_vec<u8>(@u.old))
+                self.cursor = from
+            None => pass
+
+    # Escape: the session typed again for a count, one undo step closed and
+    # the change `.` repeats noted; the cursor back onto the last code point
+    # written.
+    fn finish_replace(self: @&Editor)
+        self.repeat_replace()
+        let wrote = not self.strokes.is_empty()
+        self.strokes.clear()
+        self.buf_mut().end_group()
+        self.mode = Mode.Normal
+        if wrote
+            var col = self.cursor.col
+            if col > 0
+                col = utf8_prev(self.buf().line(self.cursor.line), col)
+            self.place(pos(self.cursor.line, col))
+        self.commit_change()
+
+    # A count before R: the keys typed, that many times in all, MSG_TOO_LONG
+    # past MAX_PUT keys.
+    fn repeat_replace(self: @&Editor)
+        let more = self.replace_times - 1
+        self.replace_times = 1
+        let n = self.typed.len()
+        if more <= 0 or n == 0
+            return
+        if more > MAX_PUT / n
+            self.err(MSG_TOO_LONG)
+            return
+        let keys = self.typed.clone()
+        for k in 0..more
+            for i in 0..n
+                match keys.get(i)
+                    Key.Char(c) => self.replace_one(c)
+                    Key.Backspace => self.replace_back()
+                    _ => pass
+
     # How many jumps Ctrl-O / Ctrl-T can go back in the current window.
     pub fn jump_depth(self: @Editor) -> i64
         self.wins[self.cur].jumps.depth()
@@ -3851,6 +4184,7 @@ impl Editor
             Mode.Insert => if self.ctrl_r then None else Some(MapMode.Insert)
             Mode.CommandLine => if self.ctrl_r then None else Some(MapMode.CmdLine)
             Mode.Picker | Mode.Confirm | Mode.SwapPrompt => None
+            Mode.Complete | Mode.Replace | Mode.Tree => None
 
     # A Ritz file: its blocks and strings come from the lexer.
     fn lexical(self: @Editor) -> bool

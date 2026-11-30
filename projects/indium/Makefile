@@ -87,6 +87,12 @@ NETDEV ?= user,id=net0
 # build/prism-serial.log for debugging, still never on this terminal.
 PRISM_LOG ?= 0
 PRISM_SERIAL ?= $(if $(filter 1,$(PRISM_LOG)),file:$(BUILD_DIR)/prism-serial.log,none)
+
+# Interactive COM1, the editor's serial console. The guest divisor latch
+# stays 1; QEMU's isa-serial baudbase is what sets the rate (COM1_BAUD).
+# Prism stays on PRISM_SERIAL and does not use this. Words hold no spaces.
+COM1_BAUD := 921600
+SERIAL_MON = -chardev stdio,mux=on,id=con,signal=off -mon chardev=con,mode=readline -serial none -device isa-serial,chardev=con,iobase=0x3f8,irq=4,baudbase=$(COM1_BAUD)
 # The ELF installed as the prism image's /bin/init: the one place its init is
 # chosen (mkinitramfs.py --init).
 PRISM_INIT ?= init_prism
@@ -267,7 +273,7 @@ run-iso: iso $(INITRAMFS) $(STORAGE)
 		-device virtio-mouse-pci \
 		-m 4G \
 		-smp 4 \
-		-serial mon:stdio \
+		$(SERIAL_MON) \
 		-no-reboot
 
 # Run with UEFI (uses mtools-based disk image) on the translating machine,
@@ -287,7 +293,7 @@ run-uefi: $(UEFI_DISK) $(INITRAMFS) $(STORAGE)
 		-device virtio-mouse-pci \
 		-m 2G \
 		-smp 4 \
-		-serial mon:stdio $(QEMU_DISPLAY) \
+		$(SERIAL_MON) $(QEMU_DISPLAY) \
 		-no-reboot
 
 # The Harland entry-object shim rld links into a guest program.
@@ -341,7 +347,7 @@ shell: QEMU_DISPLAY = -display none
 shell: shell-image
 	@if [ -z "$(OVMF_CODE)" ]; then echo "ERROR: OVMF not found. Install ovmf package."; exit 1; fi
 	@echo "=== Booting to rzsh on this terminal (Ctrl-A x quits QEMU) ==="
-	$(SHELL_QEMU) -serial mon:stdio $(QEMU_DISPLAY) -no-reboot
+	$(SHELL_QEMU) $(SERIAL_MON) $(QEMU_DISPLAY) -no-reboot
 
 # Boot the same image under a scripted session and check, from its serial
 # log, that /bin holds the tools, `rz` runs, and the guest compiles and runs
@@ -394,7 +400,7 @@ debug: iso $(INITRAMFS) $(STORAGE)
 		-netdev $(NETDEV) \
 		-m 4G \
 		-smp 4 \
-		-serial mon:stdio \
+		$(SERIAL_MON) \
 		-no-reboot \
 		-d int,cpu_reset \
 		-S -s
@@ -413,7 +419,7 @@ debug-uefi: $(UEFI_DISK) $(INITRAMFS) $(STORAGE)
 		-netdev $(NETDEV) \
 		-m 2G \
 		-smp 4 \
-		-serial mon:stdio \
+		$(SERIAL_MON) \
 		-no-reboot \
 		-d int,cpu_reset \
 		-S -s

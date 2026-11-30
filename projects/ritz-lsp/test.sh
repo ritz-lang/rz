@@ -2,9 +2,9 @@
 # ritz-lsp: what it advertises, it answers (AGAST #2460, #2789).
 #
 # - The command line answers before the server starts (AGAST #3159).
-# - initialize advertises textDocumentSync, hoverProvider and
-#   definitionProvider, and nothing it cannot do: an unimplemented request
-#   (completion) gets MethodNotFound (-32601), not a fake empty answer.
+# - initialize advertises textDocumentSync, hoverProvider,
+#   definitionProvider and completionProvider. An unknown method gets
+#   MethodNotFound (-32601).
 # - hover / definition on a function name in the open document answer with
 #   its signature / its declaration; on anything else they answer null.
 # - ... and on a function the document imports, the same from the imported
@@ -244,7 +244,7 @@ reqs = [
     req(10, "textDocument/definition", uri, 1, 5),    # the declaration itself
     req(11, "textDocument/hover", uri, 6, 10),        # just past `helper`: `(`
     req(12, "textDocument/definition", "file:///tmp/not-open.ritz", 0, 0),
-    req(13, "textDocument/completion", uri, 6, 6),    # not implemented
+    req(13, "textDocument/completion", uri, 6, 14),   # after `helper() + `
     req(14, "textDocument/hover", uri, 0, 20),        # helper, in a comment
     req(15, "textDocument/definition", uri, 5, 20),   # helper, in a string
 ]
@@ -279,9 +279,12 @@ for argv in ([], ["--stdio"]):
     check(tag + "textDocumentSync advertised", caps.get("textDocumentSync") == 1, repr(caps))
     check(tag + "hoverProvider advertised", caps.get("hoverProvider") is True, repr(caps))
     check(tag + "definitionProvider advertised", caps.get("definitionProvider") is True, repr(caps))
-    check(tag + "completion not advertised", "completionProvider" not in caps, repr(caps))
-    check(tag + "completion -> MethodNotFound",
-          r.get(13, {}).get("error", {}).get("code") == -32601, repr(r.get(13)))
+    check(tag + "completionProvider advertised",
+          isinstance(caps.get("completionProvider"), dict), repr(caps))
+    comp = r.get(13, {}).get("result") or {}
+    labels = [item.get("label") for item in comp.get("items", [])]
+    check(tag + "completion at a name offers helper",
+          "helper" in labels and "struct" not in labels, repr(comp))
     check(tag + "shutdown answered", 99 in r, repr(sorted(r)))
     check(tag + "clean exit", rc == 0, f"exit {rc}")
     if argv:

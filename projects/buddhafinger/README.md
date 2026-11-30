@@ -11,12 +11,16 @@ serial console (AGAST #4833).
 
 ## Pickers
 
-`:Files` opens a picker over the working directory's files (`.git` and
-`build` left out, at most 20000), `:Buffers` one over the buffer list, a
-buffer with pending edits marked `[+]`. Type to narrow it: the letters in
-order anywhere in the name, runs and word starts ranked first. Up/Down or
-Ctrl-P/Ctrl-N move, Enter opens (as `:e` or `:b` would), Escape closes.
-Vim's lower-case `:files` and `:buffers` are still `:ls`.
+`:Files` opens the working directory's files (`.git` and `build` left
+out, at most 20000) as a tree in a pane on the left, each directory
+collapsed until opened: `j`/`k` or Up/Down move, `l`/`h` or Right/Left
+expand and collapse (on a file, `h` goes to its directory), Enter opens a
+directory or the file (as `:e` would), `q` or Escape closes the pane.
+`:Buffers` opens a picker over the buffer list, a buffer with pending
+edits marked `[+]`. Type to narrow it: the letters in order anywhere in
+the name, runs and word starts ranked first. Up/Down or Ctrl-P/Ctrl-N
+move, Enter shows the buffer (as `:b` would), Escape closes. Vim's
+lower-case `:files` and `:buffers` are still `:ls`.
 
 ## Workspace search and quickfix
 
@@ -113,10 +117,15 @@ reach it, `A` pads them out); `o` and `O` go to the other corners; `gv`
 selects it again. `p` and `P` of a block register put its pieces on the
 lines from the cursor down, at the cursor's column.
 
+`R` overwrites: each character typed replaces the one under the cursor,
+and past the end of the line extends it; Backspace puts back the last one
+overwritten, Escape ends it. The session is one undo step.
+
 `.` repeats the last change with its count (a count typed before it
-replaces it), its register, its motion and what its Insert session
-typed; a Visual change repeats on a selection the same size from the
-cursor. A count before `i` `a` `o` `O` types the text that many times.
+replaces it), its register, its motion and what its Insert or `R`
+session typed; a Visual change repeats on a selection the same size from
+the cursor. A count before `i` `a` `o` `O` or `R` types the text that
+many times.
 
 `q` and a register (`a`-`z`, `A`-`Z` to append, `0`-`9`, `"`) records
 the keys typed into it, `q` again stops (`recording @a` shows meanwhile);
@@ -143,6 +152,9 @@ the monorepo's `ritz1_selfhosted`, else the one on `$PATH`.
   its buffer's diagnostics.
 - `K` shows hover on the message line; `gd` goes to the definition, in this
   file's buffer or another's; `Ctrl-O` or `Ctrl-T` goes back.
+- `Ctrl-N`, in Normal or Insert mode, asks for completions at the cursor
+  and shows them in a menu: Up/Down or Ctrl-P/Ctrl-N move, Enter finishes
+  the word before the cursor with the selected one, Escape closes the menu.
 - Files over 1 MiB are not synced (`lsp: off (large file)`): colors and
   editing are unaffected.
 - When the server fails or exits the status line says so (`lsp: exited
@@ -156,8 +168,10 @@ the monorepo's `ritz1_selfhosted`, else the one on `$PATH`.
   which decodes Normal- and Visual-mode keys (counts, operators, motions
   and Ctrl-W window commands) into commands, `layout`, the windows' frame
   tree sized equally as Vim's, `editor`, which applies typed keys to the
-  buffer list and its windows, `picker`, the `:Files` / `:Buffers` / `:copen` overlay
-  with its fuzzy matcher and ranking, `quickfix`, the `:vimgrep` list and
+  buffer list and its windows, `picker`, the `:Buffers` / `:copen` overlay
+  with its fuzzy matcher and ranking, `tree`, the `:Files` pane, `complete`,
+  the completion menu, `replace`, an `R` session's overwrites, `quickfix`,
+  the `:vimgrep` list and
   the way through it, `registers`, where yanks and deletes go and puts come
   from, `substitute`, `:s`'s argument, replacement and the substitution
   over a range, `mappings`, the key notation, the `:map` table and the
@@ -192,8 +206,9 @@ the monorepo's `ritz1_selfhosted`, else the one on `$PATH`.
   `lsp` (ritz-lsp on nonblocking pipes in the same poll, a bounded amount of
   pipe work per loop turn, a bounded stderr log, EOF and EPIPE ending the
   session),
-  `harland` (the console session: termsession's raw mode, a `--rows` x
-  `--cols` viewport since Harland reports no window size, KeyReader's timed
+  `harland` (the console session: termsession's raw mode, the terminal's
+  size when it answers, else 24 x 80, with `--rows` and `--cols` overriding,
+  KeyReader's timed
   console read for the Escape timeout, input overruns reported) and
   `harland_save` (`HarlandFiles`: the whole file in one write, opened
   `O_SYNC` so that for `/var` the checked close is the durable commit, all

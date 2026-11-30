@@ -4,8 +4,9 @@ Language Server Protocol (LSP) server for Ritz, written in Ritz. **What works
 today:** JSON-RPC 2.0 over stdio, the initialize/shutdown handshake, and
 full-text document sync, diagnostics from a ritz1 compile of the buffer,
 hover and go-to-definition for function names the open document declares
-or imports (AGAST #2789, #3884), plus Vim syntax highlighting via `install.sh`. **No completion
-yet**: anything it does not advertise gets MethodNotFound.
+or imports (AGAST #2789, #3884), completion for the next token (a keyword,
+a name in scope, or a field after `.`), plus Vim syntax highlighting via
+`install.sh`. Anything it does not advertise gets MethodNotFound.
 
 **Part of the [Ritz Ecosystem](../ritz/docs/ECOSYSTEM.md)**
 
@@ -189,7 +190,7 @@ binary answers an `initialize` request over stdio at exit 0.
 | Diagnostics | Working: ritz1 errors on open/change (#2789) |
 | Hover | Working: function names in the open document and its imports (#2789, #3884) |
 | Go to definition | Working: function names in the open document and its imports (#2789, #3884) |
-| Completions | Planned, not advertised: MethodNotFound |
+| Completions | Working: keywords, in-scope names, and fields after `.` |
 
 Hover and definition used to be advertised and answered `null` for every
 position (#2460); they were unadvertised until #2789 gave them real answers.
