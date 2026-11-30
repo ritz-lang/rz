@@ -2690,6 +2690,63 @@ fn f(x: f64) -> f64
     x +% 1.0
 ```
 
+#### Checked and overflowing operations
+
+`ritzlib.int_ops` answers *whether* an operation overflowed instead of
+stopping the program, for every integer type. `checked_add`, `checked_sub`,
+`checked_mul`, `checked_div`, `checked_rem`, `checked_neg`, `checked_shl` and
+`checked_shr` return `Option<T>`: `None` where the trapping operator would
+stop the program (an add, subtract or multiply that leaves `T`; division or
+remainder by zero or a signed minimum over -1; a negation that leaves `T`; a
+shift count outside `0..bits-1`). `overflowing_add`, `overflowing_sub` and
+`overflowing_mul` return `(T, bool)`: the wrapped result and whether it
+wrapped. Both operands are the same `T`, and the arithmetic runs at `T`, as
+the operator does. The flag comes from the same overflow test `+` uses, not
+from a comparison in Ritz.
+
+```ritz
+import ritzlib.option { Option }
+import ritzlib.int_ops { checked_add, overflowing_mul }
+
+fn checked_example() -> bool
+    match checked_add(250 as u8, 10 as u8)
+        Some(_) => false
+        None => true                 # 260 leaves u8
+
+fn wrapped_example() -> bool
+    let (product, wrapped) = overflowing_mul(250 as u8, 10 as u8)
+    wrapped and product == 196       # 2500 wraps
+
+fn main() -> i32
+    if checked_example() and wrapped_example() then 0 else 1
+```
+
+A shift is checked for its count only: bits `<<` shifts out are not an
+overflow (§ Wrapping operators), so `checked_shl(1 as u8, 7)` is `Some(128)`
+and `checked_shl(1 as u8, 8)` is `None`.
+
+```ritz
+import ritzlib.option { Option }
+import ritzlib.int_ops { checked_shl, checked_neg }
+
+fn shift_example() -> bool
+    match checked_shl(1 as u8, 7)
+        Some(v) =>
+            if v != 128
+                return false
+        None => return false
+    match checked_shl(1 as u8, 8)
+        Some(_) => return false
+        None => pass
+    true
+
+fn neg_example() -> bool
+    let min: i8 = -127 - 1
+    match checked_neg(min)
+        Some(_) => false
+        None => true                 # 128 leaves i8
+```
+
 #### `f32` meeting `f64`
 
 When an `f32` and an `f64` meet in `+ - * / %`, the `f32` widens to `f64`

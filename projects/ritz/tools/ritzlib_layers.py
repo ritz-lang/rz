@@ -32,12 +32,12 @@ from pathlib import Path
 # here because the others use them.
 CORE = frozenset({
     "arena", "cmp", "drop", "fmt.digits", "gvec", "hash", "hashmap", "indexmap",
-    "memory",
+    "int_ops", "memory",
     "net_addr", "option", "ptr", "result", "span", "str", "string", "strview",
 })
 
 # The heap-free core: none imports ritzlib.memory, even transitively.
-BARE = frozenset({"cmp", "fmt.digits", "option", "result", "strview"})
+BARE = frozenset({"cmp", "fmt.digits", "int_ops", "option", "result", "strview"})
 
 IMPORT = re.compile(r"\s*(?:pub\s+)?import\s+ritzlib\.([A-Za-z_][\w.]*)")
 

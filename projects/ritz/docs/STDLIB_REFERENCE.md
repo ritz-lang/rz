@@ -68,6 +68,7 @@ modules links without sys. A freestanding program defines all three itself.
 1. [Core Types](#core-types)
    - [option](#option) - Optional values
    - [result](#result) - Error handling
+   - [int_ops](#int_ops) - Checked and overflowing integer arithmetic
    - [drop](#drop) - Automatic cleanup trait
    - [hash](#hash) - Hashing utilities
 2. [Memory Management](#memory-management)
@@ -212,6 +213,48 @@ fn parse_int(s: StrView) -> Result<i64, i32>
     match s.parse_i64()
         Some(n) => Ok(n)
         None => Err(1)             # error code: not a whole decimal number
+```
+
+---
+
+### int_ops
+
+**Module**: `ritzlib.int_ops`
+
+Checked and overflowing arithmetic on every integer type: `checked_*` return
+`Option<T>` where the trapping operator would stop the program, and
+`overflowing_add` / `overflowing_sub` / `overflowing_mul` return `(T, bool)`.
+Both operands are the same `T`. Division by zero and a signed minimum over
+-1 give `None`; so does a shift count outside `0..bits-1`.
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `checked_add` | `fn<T>(a: T, b: T) -> Option<T>` | The sum, or None on overflow |
+| `checked_sub` | `fn<T>(a: T, b: T) -> Option<T>` | The difference, or None on overflow |
+| `checked_mul` | `fn<T>(a: T, b: T) -> Option<T>` | The product, or None on overflow |
+| `checked_div` | `fn<T>(a: T, b: T) -> Option<T>` | The quotient, or None on zero / MIN over -1 |
+| `checked_rem` | `fn<T>(a: T, b: T) -> Option<T>` | The remainder, or None on zero / MIN over -1 |
+| `checked_neg` | `fn<T>(a: T) -> Option<T>` | The negation, or None when it leaves T |
+| `checked_shl` | `fn<T>(a: T, n: i64) -> Option<T>` | `a << n`, or None for a count outside `0..bits-1` |
+| `checked_shr` | `fn<T>(a: T, n: i64) -> Option<T>` | `a >> n`, or None for a count outside `0..bits-1` |
+| `overflowing_add` | `fn<T>(a: T, b: T) -> (T, bool)` | The wrapped sum and whether it wrapped |
+| `overflowing_sub` | `fn<T>(a: T, b: T) -> (T, bool)` | The wrapped difference and whether it wrapped |
+| `overflowing_mul` | `fn<T>(a: T, b: T) -> (T, bool)` | The wrapped product and whether it wrapped |
+
+**Example**:
+```ritz
+import ritzlib.option { Option }
+import ritzlib.int_ops { checked_add, overflowing_mul }
+
+# The sum as an i64, or None when it leaves u16.
+fn widened(a: u16, b: u16) -> Option<i64>
+    match checked_add(a, b)
+        Some(sum) => Some(sum as i64)
+        None => None
+
+# The wrapped product and whether it wrapped: a checksum must not stop.
+fn fold(a: u32, b: u32) -> (u32, bool)
+    overflowing_mul(a, b)
 ```
 
 ---

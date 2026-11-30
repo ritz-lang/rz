@@ -4,6 +4,7 @@
 # register index, or 0 on an error path.
 
 import ast
+import ast_query
 import types           # the one primitive type table (AGAST #1889)
 import ast_helpers   # is_enum_type (AGAST #2539)
 import emitter_core
@@ -1817,6 +1818,68 @@ fn arith_trap_guard(s: *EmitterState, e: *Expr, left: i32, right: i32) -> Option
                 return Some(0)
         _ => pass
     None
+
+# The declaration-only `@llvm.<s|u><op>.with.overflow.iN` helper ritzlib.int_ops
+# names: the operator index an `_overflows` builtin yields, or None.
+pub fn overflow_probe_op(name: StrView) -> Option<i32>
+    if name.eq("__ritz_add_overflows")
+        return Some(0)
+    if name.eq("__ritz_sub_overflows")
+        return Some(1)
+    if name.eq("__ritz_mul_overflows")
+        return Some(2)
+    None
+
+# The same for the `_wrapped` builtins, which yield element 0 of the pair.
+pub fn overflow_wrapped_op(name: StrView) -> Option<i32>
+    if name.eq("__ritz_add_wrapped")
+        return Some(0)
+    if name.eq("__ritz_sub_wrapped")
+        return Some(1)
+    if name.eq("__ritz_mul_wrapped")
+        return Some(2)
+    None
+
+# Element `field` of `a op b`'s `with.overflow` pair at the operands' type, as
+# an i64 register in ritz1's value model.  Field 0 is the wrapped value,
+# extended by the operands' signedness; field 1 is the flag as an i64 0 or 1.
+# No trap is emitted: the caller chose to ask.
+pub fn emit_overflow_field(s: *EmitterState, e: *Expr, opi: i32, field: i32) -> i32
+    let a_expr: *Expr = e.args
+    var b_expr: *Expr = null
+    if a_expr != null
+        b_expr = a_expr.next
+    if a_expr == null or b_expr == null
+        emit_ir_error_sv(s, e.span, "an overflow probe takes exactly 2 arguments")
+        return 0
+    let operand: TypeKind = expr_slot_ty(a_expr)
+    if operand != TypeKind.Unknown and not ty_is_int(operand)
+        emit_ir_error_sv(s, e.span, "an overflow probe takes integer arguments")
+        return 0
+    let shape: IntShape = int_operand_shape(s, a_expr)
+    let bits: i32 = shape.bits
+    var a: i32 = emit_expr(s, a_expr)
+    var b: i32 = emit_expr(s, b_expr)
+    if bits < 64
+        a = ovf_trunc(s, a, bits)
+        b = ovf_trunc(s, b, bits)
+    let uns: i32 = if shape.unsigned then 1 else 0
+    g_ovf_used = g_ovf_used | (1 << ((opi * 2 + uns) * 4 + ovf_width_index(bits)))
+    let pair: i32 = next_reg(s)
+    let callee: String = ovf_intrinsic(opi, shape.unsigned, bits)
+    format_into(s, "  %.{pair} = call {{ i{bits}, i1 }} {callee.as_view()}")
+    format_into(s, "(i{bits} %.{a}, i{bits} %.{b})\n")
+    let part: i32 = ovf_extract(s, pair, bits, field)
+    if field == 1
+        let wide: i32 = next_reg(s)
+        format_into(s, "  %.{wide} = zext i1 %.{part} to i64\n")
+        return wide
+    if bits == 64
+        return part
+    let wide: i32 = next_reg(s)
+    let extend: StrView = if shape.unsigned then "zext" else "sext"
+    format_into(s, "  %.{wide} = {extend} i{bits} %.{part} to i64\n")
+    wide
 
 # The declarations of the intrinsics this module called and its trap fn;
 # resets the record for the next module.  `cold` keeps the trap blocks off

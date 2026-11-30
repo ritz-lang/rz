@@ -49,6 +49,19 @@ INTRINSICS = frozenset({
     'xgetbv',
 })
 
+# Integer overflow probes: ritzlib.int_ops's `overflowing_*`
+# wrappers call these.  Each lowers to
+# `llvm.{s,u}{add,sub,mul}.with.overflow` at its operands' type: the `_wrapped`
+# form is element 0 of the pair, the operation's value at `T`; the `_overflows`
+# form is element 1, the flag, as an i64 0 or 1.  Reserved, like sizeof: a call
+# always lowers.
+INT_WRAPPED_INTS = frozenset({
+    '__ritz_add_wrapped', '__ritz_sub_wrapped', '__ritz_mul_wrapped',
+})
+INT_OVERFLOW_PROBES = frozenset({
+    '__ritz_add_overflows', '__ritz_sub_overflows', '__ritz_mul_overflows',
+})
+
 # The variants of the generics the emitter instantiates itself. `syscallN`
 # (AGAST #3397) and `write`, `read`, `open`, `close` and `nanosleep` (AGAST
 # #3243) are ordinary identifiers: ritzlib.sys defines `syscallN`, `sys_write`
@@ -104,7 +117,7 @@ class NameResolver:
         'atomic_fetch_and', 'atomic_fetch_or', 'atomic_fetch_xor', 'fence',
         # Poll an `@&Future` through its header (LARB R79, AGAST #4006)
         'future_poll',
-    } | INTRINSICS
+    } | INTRINSICS | INT_OVERFLOW_PROBES | INT_WRAPPED_INTS
 
     # Built-in types
     BUILTIN_TYPES = {

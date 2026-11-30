@@ -12,6 +12,7 @@ C9, F1-F2. Spec §3.1, §6.2-6.4, §7.
 | A literal takes the type of what it meets. | With `m: u32`, `m + 1` is a `u32`. A literal that doesn't fit is an error (`x + 300` with `x: u8`). |
 | `+ - *` stop the program on overflow (exit 1, a message naming the operator). So do `/ %` by zero and a shift by the width or more. In every build. | Arithmetic on a value from outside can end the process: check the range first. |
 | `+% -% *%` wrap, and `+%= -%= *%=`. | Use them where wrapping is the algorithm: hashes, checksums, PRNGs, sequence numbers. Never to quiet an overflow you did not think about. |
+| `ritzlib.int_ops`'s `checked_*` return `Option<T>` and `overflowing_*` return `(T, bool)`. | Ask whether an operation leaves its type instead of stopping the program; the value comes from the wrapping operator and the flag from `+`'s own overflow test. |
 | An operation used directly in a wider typed slot runs at the slot's width. | `let big: i64 = m * 1000` with `m: u32` is an `i64` multiply. A cast is not a slot: `(m + 1) as i64` adds at 32 bits first. |
 | `as` binds tighter than every binary operator. | `a + b as i64` is `a + (b as i64)`. Write `(a + b) as i64`. |
 | Bitwise operators bind looser than `==`. | `x & 1 == 1` is an error. Write `(x & 1) == 1`. |
@@ -56,6 +57,27 @@ fn main() -> i32
     match field_at(@wire, 0)
         Some(f) => if f.len == 3 and midpoint(2, 6) == 4 and is_odd(7) and fnv1a(f) != 0 then 0 else 1
         None => 2
+```
+
+## Asking whether an operation overflowed
+
+`+ - *` stop the program on overflow, which is wrong for a value from outside:
+you want to promote it, reject it, or retry wide. `ritzlib.int_ops` has
+`checked_*` (`Option<T>`) and `overflowing_*` (`(T, bool)`) for every integer
+type, so the caller need not widen to i128 or compute the result twice to find
+out.
+
+```ritz
+import ritzlib.option { Option }
+import ritzlib.int_ops { checked_add, overflowing_mul }
+
+# A decoded length plus its header, or None when it does not fit an i64.
+pub fn add_len(a: i64, b: i64) -> Option<i64>
+    checked_add(a, b)
+
+# The wrapped product and whether it wrapped: a checksum must not stop.
+pub fn fold(a: u32, b: u32) -> (u32, bool)
+    overflowing_mul(a, b)
 ```
 
 ## Choosing a type

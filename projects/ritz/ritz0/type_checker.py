@@ -29,7 +29,8 @@ import ritz_ast as rast
 from instance_site import add_notes
 from monomorph import bind_type_params, mangle_generic_name, TypeSubstitution
 from monomorph_core import display_generic_name, instance_display_name
-from name_resolver import BUILTIN_GENERICS, BUILTIN_VARIANTS, INTRINSICS, NameResolver
+from name_resolver import (BUILTIN_GENERICS, BUILTIN_VARIANTS, INTRINSICS,
+                           INT_OVERFLOW_PROBES, INT_WRAPPED_INTS, NameResolver)
 from tail_value import arm_diverges
 from typed import Typed
 from type_queries import FloatLitType, TypeQueriesMixin
@@ -965,6 +966,19 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
                 return self._print_value_type(expr.span)
 
             # Instructions the emitter lowers by name
+            if fn_name in INT_OVERFLOW_PROBES:
+                # The overflow flag as an i64 0 or 1.
+                for arg in expr.args:
+                    self._infer_type(arg)
+                return rast.NamedType(expr.span, 'i64', [])
+
+            if fn_name in INT_WRAPPED_INTS:
+                # The wrapped value at its operands' type.
+                arg_types = [self._infer_type(arg) for arg in expr.args]
+                if arg_types:
+                    return arg_types[0]
+                return rast.NamedType(expr.span, 'unknown', [])
+
             if fn_name in INTRINSICS or fn_name in (
                     'simd_load', 'simd_loadu', 'simd_store', 'simd_storeu',
                     'simd_shuffle', 'simd_extract', 'simd_insert', 'simd_sad',

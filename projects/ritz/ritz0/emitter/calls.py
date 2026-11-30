@@ -39,6 +39,18 @@ import binder_names
 from emitter.common import (EmitError, InternalError, UnknownFunction,
                             MEM_BUILTINS, _llvm_callconv)
 
+# Integer overflow probes: the builtin name -> the operator and
+# the field of its `with.overflow` pair.  ritzlib.int_ops wraps them into
+# Option and a (value, bool) pair.
+_OVERFLOW_PROBES = {
+    '__ritz_add_wrapped': ('+', 0),
+    '__ritz_sub_wrapped': ('-', 0),
+    '__ritz_mul_wrapped': ('*', 0),
+    '__ritz_add_overflows': ('+', 1),
+    '__ritz_sub_overflows': ('-', 1),
+    '__ritz_mul_overflows': ('*', 1),
+}
+
 
 class CallEmitter:
     """Call emission for `LLVMEmitter`; mixed in ahead of its other bases."""
@@ -196,6 +208,11 @@ class CallEmitter:
         if fname == 'sizeof':
             return ir.Constant(self.i64, self._sizeof_operand_size(call))
 
+        # The overflow pair of `a op b` at the operands' type.
+        probe = _OVERFLOW_PROBES.get(fname)
+        if probe is not None:
+            return self._emit_overflow_field(call, *probe)
+
         # Volatile / atomic memory builtins (AGAST #1879). Reserved names, like
         # sizeof: checked before user functions.
         if fname in MEM_BUILTINS:
@@ -238,6 +255,33 @@ class CallEmitter:
         if fname == "main" and main_abi.ADAPTED_NAME in self.functions:
             raise EmitError(main_abi.MSG_CALL, self._call_span(call))
         return None
+
+    def _emit_overflow_field(self, call: rast.Call, op: str, field: int) -> ir.Value:
+        """A field of `a op b`'s `with.overflow` pair.
+
+        The operands are unified exactly as a `+ - *` binop's are, so the pair
+        is the one that operation would trap on at its own type.  Field 0 is
+        the wrapped value at that type; field 1 is the flag, as an i64 0 or 1.
+        """
+        if len(call.args) != 2:
+            raise self._err(
+                f"{call.func.name}() requires exactly 2 arguments", call.span)
+        expr = rast.BinOp(op=op, left=call.args[0], right=call.args[1],
+                          span=call.span)
+        left, right, wider_slot = self._emit_binop_operands(expr)
+        if not isinstance(left.type, ir.IntType):
+            raise self._err(
+                f"{call.func.name}() requires integer arguments", call.span)
+        unsigned = self._arith_unsigned(expr, left, wider_slot)
+        name = self._OVERFLOW_INTRINSICS[op][1 if unsigned else 0]
+        pair_ty = ir.LiteralStructType([left.type, ir.IntType(1)])
+        fn = self.module.declare_intrinsic(
+            name, [left.type], fnty=ir.FunctionType(pair_ty, [left.type, left.type]))
+        pair = self.builder.call(fn, [left, right])
+        value = self.builder.extract_value(pair, field)
+        if field == 1:
+            return self.builder.zext(value, self.i64)
+        return value
 
     def _emit_print_call(self, call: rast.Call, fname: str) -> Optional[ir.Value]:
         """`print` / `eprint` / interpolated `println` / `eprintln`, or None."""
