@@ -100,8 +100,6 @@ RITZLIB_ALLOWLIST = {
                      "lands with the interpreters",
     "math/pow.ritz": "the f64 x^y API; its first production importer "
                      "lands with the interpreters",
-    "int_ops.ritz": "checked and overflowing integer arithmetic (AGAST #5224); "
-                    "its first production importer is Rythoz's BigInt (#5186)",
     "math/trig.ritz": "the f64 trig API; its first production importer "
                       "lands with the interpreters",
     "math/hyperbolic.ritz": "the f64 hyperbolic API; its first production "

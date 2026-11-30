@@ -1,0 +1,653 @@
+# test/test_config.ritz - git config parsing, lookup and editing.
+#
+# The oracle for what git accepts and how it renders a value is the real git
+# binary (2.53.0, the version DESIGN.md pins): the list test and the
+# "git reads what we wrote" test run it on a fixture in a sandbox. Everything
+# else states the expected parse directly, including every failure the API
+# returns.
+
+import ritzlib.fs { unlink, write_file }
+import ritzlib.gvec { Vec }
+import ritzlib.span { span_empty }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { buf_eq, exec_capture, sandbox_path }
+
+import lib.config {
+    ConfigError,
+    ConfigFile,
+    ConfigLevel,
+    ConfigSet,
+    ConfigValue,
+    config_parse,
+    config_set_new,
+    global_config_paths,
+    system_config_path,
+}
+
+# A parsed repository-level file. The fixture is the test's own, so a parse
+# failure is the fixture's bug: print the file and line and carry on with an
+# empty file so the assertion that wanted a value is the one that reports.
+[[test_helper]]
+fn parse_file(text: StrView) -> ConfigFile
+    match config_parse(ConfigLevel.Repo, "test.cfg", text)
+        Ok(parsed) => parsed
+        Err(e) =>
+            let described: String = e.describe()
+            print("FAIL: {described.as_view()}\n")
+            assert false, "the fixture must parse"
+            config_parse(ConfigLevel.Repo, "test.cfg", "").unwrap()
+
+# A parsed set from one repository-level file.
+[[test_helper]]
+fn load_set(text: StrView) -> ConfigSet
+    var set: ConfigSet = config_set_new()
+    match config_parse(ConfigLevel.Repo, "test.cfg", text)
+        Ok(parsed) => set.add_file(parsed)
+        Err(_) =>
+            assert false, "the fixture must parse"
+    set
+
+# Add one file at a level to a set being built across levels.
+[[test_helper]]
+fn add_text(set: @&ConfigSet, level: ConfigLevel, path: StrView, text: StrView)
+    match config_parse(level, path, text)
+        Ok(parsed) => set.add_file(parsed)
+        Err(_) =>
+            assert false, "the fixture must parse"
+
+[[test_helper]]
+fn expect_string(set: @ConfigSet, name: StrView, want: StrView)
+    match set.get_string(name)
+        Some(got) =>
+            assert got.eq(want), "the value matches"
+        None =>
+            assert false, "the value is present"
+
+[[test_helper]]
+fn expect_no_string(set: @ConfigSet, name: StrView)
+    match set.get_string(name)
+        Some(_) =>
+            assert false, "the value is absent"
+        None =>
+            pass
+
+[[test_helper]]
+fn expect_bool(set: @ConfigSet, name: StrView, want: bool)
+    match set.get_bool(name)
+        Ok(found) =>
+            match found
+                Some(got) =>
+                    assert got == want, "the boolean matches"
+                None =>
+                    assert false, "the boolean is present"
+        Err(_) =>
+            assert false, "the boolean parses"
+
+[[test_helper]]
+fn expect_int(set: @ConfigSet, name: StrView, want: i64)
+    match set.get_int(name)
+        Ok(found) =>
+            match found
+                Some(got) =>
+                    assert got == want, "the integer matches"
+                None =>
+                    assert false, "the integer is present"
+        Err(_) =>
+            assert false, "the integer parses"
+
+# The text an edit produced. On failure, print why and return an empty string,
+# which cannot equal any expected file text.
+fn set_value(f: @ConfigFile, name: StrView, value: StrView) -> String
+    match f.set(name, value)
+        Ok(text) => text
+        Err(e) =>
+            let described: String = e.describe()
+            print("FAIL: {described.as_view()}\n")
+            string_new()
+
+fn add_value(f: @ConfigFile, name: StrView, value: StrView) -> String
+    match f.add(name, value)
+        Ok(text) => text
+        Err(e) =>
+            let described: String = e.describe()
+            print("FAIL: {described.as_view()}\n")
+            string_new()
+
+fn unset_value(f: @ConfigFile, name: StrView) -> String
+    match f.unset(name)
+        Ok(text) => text
+        Err(e) =>
+            let described: String = e.describe()
+            print("FAIL: {described.as_view()}\n")
+            string_new()
+
+fn unset_all_values(f: @ConfigFile, name: StrView) -> String
+    match f.unset_all(name)
+        Ok(text) => text
+        Err(e) =>
+            let described: String = e.describe()
+            print("FAIL: {described.as_view()}\n")
+            string_new()
+
+# Remove a sandbox file. A failure here cannot change a test's verdict, and
+# the gate's $TMPDIR is scratch space.
+fn best_effort_unlink(path: StrView)
+    match unlink(path)
+        Ok(_) => pass
+        Err(_) => pass
+
+# Join fixture pieces, one per logical line, so a long fixture stays readable.
+fn concat(parts: [StrView]) -> String
+    var out: String = string_new()
+    for part in parts
+        out.push_str(part)
+    out
+
+# ============================================================================
+# Syntax
+# ============================================================================
+
+[[test]]
+fn test_parse_section_and_key() -> i32
+    let set: ConfigSet = load_set("[core]\n\teditor = vim\n")
+    expect_string(@set, "core.editor", "vim")
+    0
+
+[[test]]
+fn test_section_and_key_are_case_insensitive() -> i32
+    let set: ConfigSet = load_set("[Core]\n\tEditor = Vim\n")
+    expect_string(@set, "CORE.EDITOR", "Vim")
+    expect_string(@set, "core.editor", "Vim")
+    0
+
+[[test]]
+fn test_quoted_subsection_is_case_sensitive() -> i32
+    let parts: [4]StrView = [
+        "[remote \"Origin\"]\n",
+        "\turl = U\n",
+        "[remote \"origin\"]\n",
+        "\turl = L\n"
+    ]
+    let text: String = concat(@parts)
+    let set: ConfigSet = load_set(text.as_view())
+    expect_string(@set, "remote.Origin.url", "U")
+    expect_string(@set, "remote.origin.url", "L")
+    expect_no_string(@set, "remote.ORIGIN.url")
+    0
+
+[[test]]
+fn test_legacy_subsection_is_lowercased() -> i32
+    let set: ConfigSet = load_set("[Branch.Main]\n\tMerge = refs/heads/main\n")
+    expect_string(@set, "branch.main.merge", "refs/heads/main")
+    expect_no_string(@set, "branch.MAIN.merge")
+    0
+
+[[test]]
+fn test_comments_end_at_hash_or_semicolon_outside_quotes() -> i32
+    let set: ConfigSet = load_set("[f]\n\tv = a # tail\n\tq = \"a # b\" ; tail\n\ts = a;b\n")
+    expect_string(@set, "f.v", "a")
+    expect_string(@set, "f.q", "a # b")
+    expect_string(@set, "f.s", "a")
+    0
+
+[[test]]
+fn test_quoted_value_escapes() -> i32
+    let parts: [6]StrView = [
+        "[f]\n",
+        "\tn = a\\nb\n",
+        "\tt = a\\tb\n",
+        "\tq = a\\\"b\n",
+        "\tbs = a\\\\b\n",
+        "\tb = a\\bb\n"
+    ]
+    let text: String = concat(@parts)
+    let set: ConfigSet = load_set(text.as_view())
+    expect_string(@set, "f.n", "a\nb")
+    expect_string(@set, "f.t", "a\tb")
+    expect_string(@set, "f.q", "a\"b")
+    expect_string(@set, "f.bs", "a\\b")
+    match set.get_string("f.b")
+        Some(v) =>
+            assert v.len == 3, "three bytes"
+            assert v.get(1) == 8, "the backspace escape is byte 8"
+        None =>
+            assert false, "the backspace value is present"
+    0
+
+[[test]]
+fn test_line_continuation_joins_the_value() -> i32
+    let set: ConfigSet = load_set("[f]\n\tc = one\\\n  two\n")
+    expect_string(@set, "f.c", "one  two")
+    0
+
+[[test]]
+fn test_internal_whitespace_is_kept_and_trailing_is_trimmed() -> i32
+    let set: ConfigSet = load_set("[f]\n\tv = a\tb\n\tw = a   b\n\tt = a\t\t\n")
+    expect_string(@set, "f.v", "a\tb")
+    expect_string(@set, "f.w", "a   b")
+    expect_string(@set, "f.t", "a")
+    0
+
+[[test]]
+fn test_section_header_may_end_with_a_comment() -> i32
+    let set: ConfigSet = load_set("[f] # a header comment\n\tv = x\n")
+    expect_string(@set, "f.v", "x")
+    0
+
+[[test]]
+fn test_include_path_is_parsed_but_not_followed() -> i32
+    let parts: [4]StrView = [
+        "[include]\n",
+        "\tpath = other.cfg\n",
+        "[includeIf \"gitdir:~/work/\"]\n",
+        "\tpath = work.cfg\n"
+    ]
+    let text: String = concat(@parts)
+    let set: ConfigSet = load_set(text.as_view())
+    expect_string(@set, "include.path", "other.cfg")
+    expect_string(@set, "includeIf.gitdir:~/work/.path", "work.cfg")
+    0
+
+# ============================================================================
+# Typed getters and errors
+# ============================================================================
+
+[[test]]
+fn test_bare_key_is_true_and_empty_value_is_false() -> i32
+    let set: ConfigSet = load_set("[f]\n\tbare\n\tempty =\n")
+    expect_bool(@set, "f.bare", true)
+    expect_bool(@set, "f.empty", false)
+    0
+
+[[test]]
+fn test_boolean_words_are_case_insensitive() -> i32
+    let parts: [9]StrView = [
+        "[f]\n",
+        "\ta = yes\n",
+        "\tb = ON\n",
+        "\tc = True\n",
+        "\td = 1\n",
+        "\te = no\n",
+        "\tg = OFF\n",
+        "\th = false\n",
+        "\ti = 0\n"
+    ]
+    let text: String = concat(@parts)
+    let set: ConfigSet = load_set(text.as_view())
+    expect_bool(@set, "f.a", true)
+    expect_bool(@set, "f.b", true)
+    expect_bool(@set, "f.c", true)
+    expect_bool(@set, "f.d", true)
+    expect_bool(@set, "f.e", false)
+    expect_bool(@set, "f.g", false)
+    expect_bool(@set, "f.h", false)
+    expect_bool(@set, "f.i", false)
+    0
+
+[[test]]
+fn test_bad_boolean_error_names_the_file_and_line() -> i32
+    let set: ConfigSet = load_set("[f]\n\tv = maybe\n")
+    match set.get_bool("f.v")
+        Ok(_) =>
+            assert false, "maybe is not a boolean"
+        Err(e) =>
+            let described: String = e.describe()
+            let text: StrView = described.as_view()
+            assert text.contains("test.cfg:2"), "the file and line"
+            assert text.contains("maybe"), "the offending value"
+    0
+
+[[test]]
+fn test_integer_units_and_bases() -> i32
+    let parts: [8]StrView = [
+        "[i]\n",
+        "\ta = 1k\n",
+        "\tb = 2m\n",
+        "\tc = -1g\n",
+        "\td = 0x10\n",
+        "\te = 010\n",
+        "\tf = +42\n",
+        "\tg = 1K\n"
+    ]
+    let text: String = concat(@parts)
+    let set: ConfigSet = load_set(text.as_view())
+    expect_int(@set, "i.a", 1024)
+    expect_int(@set, "i.b", 2097152)
+    expect_int(@set, "i.c", -1073741824)
+    expect_int(@set, "i.d", 16)
+    expect_int(@set, "i.e", 8)
+    expect_int(@set, "i.f", 42)
+    expect_int(@set, "i.g", 1024)
+    0
+
+[[test]]
+fn test_bad_integer_error_names_the_file_and_line() -> i32
+    let set: ConfigSet = load_set("[i]\n\tv = 1kb\n")
+    match set.get_int("i.v")
+        Ok(_) =>
+            assert false, "1kb is not an integer"
+        Err(e) =>
+            let described: String = e.describe()
+            let text: StrView = described.as_view()
+            assert text.contains("test.cfg:2"), "the file and line"
+            assert text.contains("invalid unit"), "why"
+    0
+
+[[test]]
+fn test_integer_overflow_is_an_error_not_a_wrapped_value() -> i32
+    let set: ConfigSet = load_set("[i]\n\tv = 9223372036854775808\n")
+    match set.get_int("i.v")
+        Ok(_) =>
+            assert false, "the value does not fit an i64"
+        Err(e) =>
+            assert e.describe().as_view().contains("out of range"), "why"
+    0
+
+[[test]]
+fn test_missing_typed_values_are_none() -> i32
+    let set: ConfigSet = load_set("[f]\n\tv = 1\n")
+    match set.get_bool("f.nope")
+        Ok(found) =>
+            assert found.is_none(), "absent"
+        Err(_) =>
+            assert false, "absence is not an error"
+    match set.get_int("f.nope")
+        Ok(found) =>
+            assert found.is_none(), "absent"
+        Err(_) =>
+            assert false, "absence is not an error"
+    0
+
+# ============================================================================
+# Multi-values and levels
+# ============================================================================
+
+[[test]]
+fn test_multi_values_get_the_last_and_get_all_in_order() -> i32
+    let set: ConfigSet = load_set("[m]\n\tk = one\n\tk = two\n")
+    expect_string(@set, "m.k", "two")
+    let all: Vec<ConfigValue> = set.get_all("m.k")
+    assert all.len() == 2, "two values"
+    assert all.get(0).as_view().eq("one"), "first"
+    assert all.get(1).as_view().eq("two"), "second"
+    assert all.get(0).path().eq("test.cfg"), "the origin file"
+    assert all.get(0).line() == 2, "the origin line"
+    0
+
+[[test]]
+fn test_levels_last_wins_and_get_all_spans_them() -> i32
+    var set: ConfigSet = config_set_new()
+    add_text(@&set, ConfigLevel.System, "system.cfg", "[core]\n\teditor = system\n")
+    add_text(@&set, ConfigLevel.Global, "global.cfg", "[core]\n\teditor = global\n")
+    add_text(@&set, ConfigLevel.Repo, "repo.cfg", "[core]\n\teditor = repo\n")
+    expect_string(@set, "core.editor", "repo")
+    let all: Vec<ConfigValue> = set.get_all("core.editor")
+    assert all.len() == 3, "three values"
+    assert all.get(0).as_view().eq("system"), "system first"
+    assert all.get(2).as_view().eq("repo"), "repo last"
+    0
+
+# ============================================================================
+# Parse errors
+# ============================================================================
+
+[[test]]
+fn test_bad_escape_reports_its_line() -> i32
+    match config_parse(ConfigLevel.Repo, "bad.cfg", "[f]\n\tv = a\\qb\n")
+        Ok(_) =>
+            assert false, "a bad escape must not parse"
+        Err(e) =>
+            assert e.describe().as_view().contains("bad.cfg:2"), "the file and line"
+    0
+
+[[test]]
+fn test_variable_before_a_section_reports_its_line() -> i32
+    match config_parse(ConfigLevel.Repo, "bad.cfg", "v = 1\n")
+        Ok(_) =>
+            assert false, "a variable needs a section"
+        Err(e) =>
+            assert e.describe().as_view().contains("bad.cfg:1"), "the file and line"
+    0
+
+# ============================================================================
+# Editing: the untouched bytes stay identical
+# ============================================================================
+
+[[test]]
+fn test_set_replaces_one_value_and_preserves_the_rest() -> i32
+    let f: ConfigFile = parse_file("# top\n[core]\n  editor = vim   # keep\n[other]\n\tx = y\n")
+    let edited: String = set_value(@f, "core.editor", "nano")
+    let expected_parts: [5]StrView = [
+        "# top\n",
+        "[core]\n",
+        "  editor = nano   # keep\n",
+        "[other]\n",
+        "\tx = y\n"
+    ]
+    let expected: String = concat(@expected_parts)
+    assert edited.as_view().eq(expected.as_view()), "only the value changed"
+    let again: ConfigFile = parse_file(edited.as_view())
+    var set: ConfigSet = config_set_new()
+    set.add_file(again)
+    expect_string(@set, "core.editor", "nano")
+    0
+
+[[test]]
+fn test_set_inserts_a_new_key_under_an_existing_section() -> i32
+    let f: ConfigFile = parse_file("[core]\n\ta = 1\n[other]\n\tx = y\n")
+    let edited: String = set_value(@f, "core.editor", "vim")
+    let expected_parts: [5]StrView = [
+        "[core]\n",
+        "\ta = 1\n",
+        "\teditor = vim\n",
+        "[other]\n",
+        "\tx = y\n"
+    ]
+    let expected: String = concat(@expected_parts)
+    assert edited.as_view().eq(expected.as_view()), "inserted after the section's last entry"
+    0
+
+[[test]]
+fn test_set_creates_a_section_at_the_end() -> i32
+    let f: ConfigFile = parse_file("[core]\n\ta = 1\n")
+    let edited: String = set_value(@f, "remote.origin.url", "https://x/y")
+    let expected_parts: [4]StrView = [
+        "[core]\n",
+        "\ta = 1\n",
+        "[remote \"origin\"]\n",
+        "\turl = https://x/y\n"
+    ]
+    let expected: String = concat(@expected_parts)
+    assert edited.as_view().eq(expected.as_view()), "a new section and key"
+    0
+
+[[test]]
+fn test_add_keeps_the_existing_value_and_appends() -> i32
+    let f: ConfigFile = parse_file("[f]\n\tk = one\n")
+    let edited: String = add_value(@f, "f.k", "two")
+    let expected_parts: [3]StrView = ["[f]\n", "\tk = one\n", "\tk = two\n"]
+    let expected: String = concat(@expected_parts)
+    assert edited.as_view().eq(expected.as_view()), "both values, original intact"
+    let again: ConfigFile = parse_file(edited.as_view())
+    var set: ConfigSet = config_set_new()
+    set.add_file(again)
+    let all: Vec<ConfigValue> = set.get_all("f.k")
+    assert all.len() == 2, "two values"
+    assert all.get(0).as_view().eq("one"), "first"
+    assert all.get(1).as_view().eq("two"), "second"
+    0
+
+[[test]]
+fn test_unset_removes_only_its_line() -> i32
+    let f: ConfigFile = parse_file("[f]\n\ta = 1\n\tk = two\n\tb = 3\n")
+    let edited: String = unset_value(@f, "f.k")
+    let expected_parts: [3]StrView = ["[f]\n", "\ta = 1\n", "\tb = 3\n"]
+    let expected: String = concat(@expected_parts)
+    assert edited.as_view().eq(expected.as_view()), "only the key's line is gone"
+    0
+
+[[test]]
+fn test_unset_all_removes_every_value() -> i32
+    let f: ConfigFile = parse_file("[f]\n\tk = one\n\tk = two\n\tz = z\n")
+    let edited: String = unset_all_values(@f, "f.k")
+    let expected_parts: [2]StrView = ["[f]\n", "\tz = z\n"]
+    let expected: String = concat(@expected_parts)
+    assert edited.as_view().eq(expected.as_view()), "both k lines are gone"
+    0
+
+[[test]]
+fn test_unset_missing_is_an_error() -> i32
+    let f: ConfigFile = parse_file("[f]\n\ta = 1\n")
+    match f.unset("f.nope")
+        Ok(_) =>
+            assert false, "there is nothing to remove"
+        Err(e) =>
+            assert e.describe().as_view().contains("is not set"), "why"
+    0
+
+[[test]]
+fn test_set_with_multiple_values_is_an_error() -> i32
+    let f: ConfigFile = parse_file("[f]\n\tk = one\n\tk = two\n")
+    match f.set("f.k", "x")
+        Ok(_) =>
+            assert false, "one value cannot replace two"
+        Err(e) =>
+            assert e.describe().as_view().contains("multiple values"), "why"
+    0
+
+[[test]]
+fn test_set_quotes_a_value_that_needs_it() -> i32
+    let f: ConfigFile = parse_file("[f]\n\ta = 1\n")
+    let edited: String = set_value(@f, "f.x", "a b#c")
+    let expected_parts: [3]StrView = ["[f]\n", "\ta = 1\n", "\tx = \"a b#c\"\n"]
+    let expected: String = concat(@expected_parts)
+    assert edited.as_view().eq(expected.as_view()), "the value is quoted"
+    let again: ConfigFile = parse_file(edited.as_view())
+    var set: ConfigSet = config_set_new()
+    set.add_file(again)
+    expect_string(@set, "f.x", "a b#c")
+    0
+
+# ============================================================================
+# Real git as the oracle
+# ============================================================================
+
+[[test]]
+fn test_list_matches_git_config_list() -> i32
+    let fixture_parts: [16]StrView = [
+        "# comment\n",
+        "[core]\n",
+        "\teditor = vim\n",
+        "[remote \"origin\"]\n",
+        "\turl = https://x/y\n",
+        "[Branch.Main]\n",
+        "\tMerge = refs/heads/main\n",
+        "[esc]\n",
+        "\tv = a\\tb\n",
+        "\tcont = one\\\n",
+        " two\n",
+        "[bools]\n",
+        "\tbare\n",
+        "\tempty =\n",
+        "[quoted]\n",
+        "\tv = \"a # b\"\n"
+    ]
+    let fixture: String = concat(@fixture_parts)
+    let path: String = sandbox_path("5217", "list.cfg")
+    match write_file(path.as_view(), fixture.as_view())
+        Ok(_) => pass
+        Err(_) => return 1
+    let f: ConfigFile = parse_file(fixture.as_view())
+    var ours: String = string_new()
+    f.list_into(@&ours)
+    var args: [4]StrView = ["config", "--file", path.as_view(), "--list"]
+    let verdict: i32 = match exec_capture("/usr/bin/git", @args, span_empty<StrView>(), "")
+        Ok(c) =>
+            if buf_eq(c.output(), ours.as_view().as_bytes()) then 0 else 1
+        Err(_) => 1
+    best_effort_unlink(path.as_view())
+    verdict
+
+[[test]]
+fn test_git_reads_the_value_our_edit_wrote() -> i32
+    let path: String = sandbox_path("5217", "edit.cfg")
+    match write_file(path.as_view(), "[core]\n\teditor = vim\n")
+        Ok(_) => pass
+        Err(_) => return 1
+    let first: ConfigFile = parse_file("[core]\n\teditor = vim\n")
+    let changed: String = set_value(@first, "core.editor", "nano")
+    let second: ConfigFile = parse_file(changed.as_view())
+    let added: String = set_value(@second, "remote.origin.url", "https://x/y")
+    match write_file(path.as_view(), added.as_view())
+        Ok(_) => pass
+        Err(_) => return 1
+    let want: StrView = "core.editor=nano\nremote.origin.url=https://x/y\n"
+    var args: [4]StrView = ["config", "--file", path.as_view(), "--list"]
+    let verdict: i32 = match exec_capture("/usr/bin/git", @args, span_empty<StrView>(), "")
+        Ok(c) =>
+            if buf_eq(c.output(), want.as_bytes()) then 0 else 1
+        Err(_) => 1
+    best_effort_unlink(path.as_view())
+    verdict
+
+# ============================================================================
+# The paths git reads
+# ============================================================================
+
+[[test]]
+fn test_file_accessors_report_path_text_and_level() -> i32
+    let f: ConfigFile = parse_file("[f]\n\ta = 1\n")
+    assert f.path().eq("test.cfg"), "the path given to the parser"
+    assert f.text().eq("[f]\n\ta = 1\n"), "the text it owns"
+    match f.level()
+        Repo =>
+            pass
+        System =>
+            assert false, "the level given to the parser"
+        Global =>
+            assert false, "the level given to the parser"
+    0
+
+[[test]]
+fn test_load_reads_a_file_and_optional_tolerates_absence() -> i32
+    let path: String = sandbox_path("5217", "load.cfg")
+    match write_file(path.as_view(), "[core]\n\teditor = emacs\n")
+        Ok(_) => pass
+        Err(_) => return 1
+    var set: ConfigSet = config_set_new()
+    match set.load(ConfigLevel.Global, path.as_view())
+        Ok(_) => pass
+        Err(err_load) =>
+            let described: String = err_load.describe()
+            print("FAIL: {described.as_view()}\n")
+            return 1
+    expect_string(@set, "core.editor", "emacs")
+    assert set.len() == 1, "one file loaded"
+    let missing: String = sandbox_path("5217", "missing.cfg")
+    match set.load_optional(ConfigLevel.System, missing.as_view())
+        Ok(_) => pass
+        Err(err_optional) =>
+            let described: String = err_optional.describe()
+            print("FAIL: {described.as_view()}\n")
+            return 1
+    assert set.len() == 1, "a missing optional file adds nothing"
+    match set.load(ConfigLevel.Repo, missing.as_view())
+        Ok(_) =>
+            assert false, "a missing required file is an error"
+        Err(_) =>
+            pass
+    best_effort_unlink(path.as_view())
+    0
+
+[[test]]
+fn test_system_config_path_is_named() -> i32
+    let path: String = system_config_path()
+    assert path.len() > 0, "there is always a system path"
+    0
+
+[[test]]
+fn test_global_config_paths_are_lowest_first() -> i32
+    let paths: Vec<String> = global_config_paths()
+    assert paths.len() >= 1, "at least ~/.gitconfig when HOME is set"
+    0
