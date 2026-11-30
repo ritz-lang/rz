@@ -1,0 +1,197 @@
+# rythoz/source.ritz - decode Python source bytes to UTF-8 text.
+#
+# A UTF-8 BOM is stripped; a PEP 263 `coding:` cookie in the first two lines
+# selects UTF-8, ASCII or ISO-8859-1. A cookie naming anything else, invalid
+# UTF-8 and a null byte are the typed errors reported before any token.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_strview }
+import ritzlib.string { String, string_from, string_from_bytes, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.utf8 { Utf8Unit, utf8_unit_at }
+
+import lib.chars { ascii_lower, is_dec_digit, is_hspace, is_letter }
+import lib.token { TokenizeError, TokenizeErrorKind }
+
+# The bytes of a UTF-8 byte-order mark.
+const BOM_LEN: i64 = 3
+const BOM_0: u8 = 0xEF
+const BOM_1: u8 = 0xBB
+const BOM_2: u8 = 0xBF
+
+const MSG_INVALID_ENCODING: StrView = "invalid or missing encoding declaration"
+const MSG_NULL_BYTES: StrView = "source code cannot contain null bytes"
+
+# The text to tokenize and the encoding its ENCODING token names. `source_decode`
+# owns the text; a tokenizer takes it over.
+pub struct Decoded
+    text: String
+    encoding: StrView
+
+fn syntax_error(message: String) -> TokenizeError
+    TokenizeError { kind: TokenizeErrorKind.Syntax, message: message, line: 0, column: 0 }
+
+fn lookup_error(message: String) -> TokenizeError
+    TokenizeError { kind: TokenizeErrorKind.Lookup, message: message, line: 0, column: 0 }
+
+# ASCII case-insensitive equality.
+fn eq_ci(a: StrView, b: StrView) -> bool
+    if a.len() != b.len()
+        return false
+    for i in 0..a.len()
+        if ascii_lower(a.get(i)) != ascii_lower(b.get(i))
+            return false
+    true
+
+# The line beginning at `start`, without its newline or a trailing CR.
+fn raw_line(raw: StrView, start: i64) -> StrView
+    var end: i64 = start
+    while end < raw.len() and raw.get(end) != '\n'
+        end += 1
+    var line: StrView = raw.slice(start, end)
+    if line.len() > 0 and line.get(line.len() - 1) == '\r'
+        line = line.take(line.len() - 1)
+    line
+
+# The byte index one past the newline that ends the line at `start`.
+fn next_line_start(raw: StrView, start: i64) -> i64
+    var i: i64 = start
+    while i < raw.len() and raw.get(i) != '\n'
+        i += 1
+    if i < raw.len()
+        i += 1
+    i
+
+fn is_cookie_name_char(b: u8) -> bool
+    is_letter(b) or is_dec_digit(b) or b == '-' or b == '_' or b == '.'
+
+# The encoding name a `coding[:=]` cookie on `line` declares.
+fn cookie_in_line(line: StrView) -> Option<StrView>
+    var i: i64 = 0
+    while i < line.len() and is_hspace(line.get(i))
+        i += 1
+    if i >= line.len() or line.get(i) != '#'
+        return None
+    var j: i64 = i
+    while j + 6 <= line.len()
+        if line.slice(j, j + 6).eq("coding")
+            let k: i64 = j + 6
+            if k < line.len() and (line.get(k) == ':' or line.get(k) == '=')
+                var m: i64 = k + 1
+                while m < line.len() and is_hspace(line.get(m))
+                    m += 1
+                var e: i64 = m
+                while e < line.len() and is_cookie_name_char(line.get(e))
+                    e += 1
+                if e > m
+                    return Some(line.slice(m, e))
+                return None
+        j += 1
+    None
+
+fn blank_or_comment(line: StrView) -> bool
+    var i: i64 = 0
+    while i < line.len() and is_hspace(line.get(i))
+        i += 1
+    if i >= line.len()
+        return true
+    line.get(i) == '#'
+
+# The declared encoding name in the first two lines, per PEP 263.
+fn find_cookie(raw: StrView) -> Option<StrView>
+    let first: StrView = raw_line(raw, 0)
+    match cookie_in_line(first)
+        Some(name) => return Some(name)
+        None => pass
+    if not blank_or_comment(first)
+        return None
+    let second_start: i64 = next_line_start(raw, 0)
+    if second_start >= raw.len()
+        return None
+    cookie_in_line(raw_line(raw, second_start))
+
+# The normalized name of a supported source encoding, or the message CPython
+# reports for one it cannot decode.
+fn resolve_encoding(name: StrView) -> Result<StrView, String>
+    if eq_ci(name, "utf-8") or eq_ci(name, "utf8") or eq_ci(name, "utf-8-sig") or
+            eq_ci(name, "utf8-sig") or eq_ci(name, "u8")
+        return Ok("utf-8")
+    if eq_ci(name, "latin-1") or eq_ci(name, "latin1") or eq_ci(name, "iso-8859-1") or
+            eq_ci(name, "iso8859-1") or eq_ci(name, "iso_8859_1") or eq_ci(name, "l1")
+        return Ok("iso-8859-1")
+    if eq_ci(name, "ascii") or eq_ci(name, "us-ascii") or eq_ci(name, "us_ascii") or
+            eq_ci(name, "646")
+        return Ok("ascii")
+    var message: String = string_new()
+    format_into(@&message, "unknown encoding: {name}")
+    Err(message)
+
+# The decoded text. `encoding` is one of the names resolve_encoding returns.
+# A null byte anywhere is CPython's SyntaxError; invalid UTF-8 is its
+# "invalid or missing encoding declaration".
+fn decode_text(raw: StrView, encoding: StrView) -> Result<String, TokenizeError>
+    var out: String = string_new()
+    if encoding.eq("utf-8")
+        var i: i64 = 0
+        while i < raw.len()
+            let b: u8 = raw.get(i)
+            if b < 0x80
+                i += 1
+                continue
+            let u: Utf8Unit = utf8_unit_at(span_from_strview(raw), i)
+            if u.len == 1 and u.cp >= 0xDC00 and u.cp <= 0xDCFF
+                return Err(syntax_error(string_from(MSG_INVALID_ENCODING)))
+            i += u.len
+        out = string_from_bytes(span_from_strview(raw))
+    else if encoding.eq("ascii")
+        var i: i64 = 0
+        while i < raw.len()
+            if raw.get(i) >= 0x80
+                return Err(syntax_error(string_from(MSG_INVALID_ENCODING)))
+            i += 1
+        out = string_from_bytes(span_from_strview(raw))
+    else
+        var i: i64 = 0
+        while i < raw.len()
+            let b: u8 = raw.get(i)
+            if b < 0x80
+                out.push(b)
+            else
+                out.push(0xC0 | (b >> 6))
+                out.push(0x80 | (b & 0x3F))
+            i += 1
+    var j: i64 = 0
+    while j < out.len()
+        if out.get(j) == 0
+            return Err(syntax_error(string_from(MSG_NULL_BYTES)))
+        j += 1
+    Ok(out)
+
+# The length of a leading UTF-8 BOM, or 0.
+fn bom_len(raw: StrView) -> i64
+    if raw.len() >= BOM_LEN and raw.get(0) == BOM_0 and raw.get(1) == BOM_1 and raw.get(2) == BOM_2
+        return BOM_LEN
+    0
+
+# The encoding a cookie names, or UTF-8 when there is none.
+fn choose_encoding(body: StrView) -> Result<StrView, TokenizeError>
+    match find_cookie(body)
+        Some(name) =>
+            match resolve_encoding(name)
+                Ok(chosen) => Ok(chosen)
+                Err(message) => Err(lookup_error(message))
+        None => Ok("utf-8")
+
+# Decode `raw` to the text the tokenizer scans, and the encoding name to
+# report. A BOM wins over a cookie; without either the encoding is UTF-8.
+pub fn source_decode(raw: StrView) -> Result<Decoded, TokenizeError>
+    var body: StrView = raw
+    var encoding: StrView = "utf-8"
+    let bom: i64 = bom_len(raw)
+    if bom > 0
+        body = body.skip(bom)
+    else
+        encoding = choose_encoding(body)?
+    let text: String = decode_text(body, encoding)?
+    Ok(Decoded { text: text, encoding: encoding })
