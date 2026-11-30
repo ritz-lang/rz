@@ -102,6 +102,8 @@ itself.
    - [Program entry](#program-entry) - `_start` and the `main` signatures
 6. [I/O Operations](#io-operations)
    - [io](#io) - Console I/O
+   - [random](#random) - The OS CSPRNG (`getrandom`)
+   - [rand](#rand) - Seedable pseudo-random generators
    - [fs](#fs) - Filesystem operations
    - [fs.walk](#fswalk) - Recursive, sorted directory walk
    - [fd](#fd) - Owned file descriptors, pipes
@@ -2620,6 +2622,42 @@ fn read_seed() -> i32
 | Function | Signature | Description |
 |----------|-----------|-------------|
 | `getrandom` | `fn(buf: Span<u8>) -> Result<u64, Errno>` | Fill `buf` from the OS CSPRNG; `Ok(bytes)`, or `Err(errno)`. Harland's `Again` means the CPU has no RDSEED/RDRAND: the kernel refuses weak bytes. A Linux short read is possible; Harland fills all of `buf` |
+
+---
+
+### rand
+
+**Module**: `ritzlib.rand`
+
+Seedable pseudo-random generators: SplitMix64, xoshiro256** and MT19937,
+behind the `Rng` trait. None is a CSPRNG; keys and nonces come from
+`ritzlib.random`. `Mt19937` is bit-exact with CPython's `random`: a seed
+reproduces `random.seed(n)` followed by `random.random()` or
+`random.getrandbits(k)`.
+
+```ritz
+import ritzlib.rand { Rng, Xoshiro256StarStar }
+
+# Roll a six-sided die from a reproducible stream.
+fn roll() -> u64
+    var rng = Xoshiro256StarStar.new(2024)
+    rng.range(0, 6) + 1
+```
+
+| Item | Signature | Description |
+|------|-----------|-------------|
+| `SplitMix64.new` | `fn(seed: u64) -> SplitMix64` | A 64-bit-state generator |
+| `Xoshiro256StarStar.new` | `fn(seed: u64) -> Xoshiro256StarStar` | State expanded from `seed` by SplitMix64 |
+| `Xoshiro256StarStar.jump` | `fn(self: @&Xoshiro256StarStar)` | Advance 2^128 steps, to an independent stream |
+| `Mt19937.new` | `fn(seed: u64) -> Mt19937` | As CPython's `random.seed(seed)` |
+| `Mt19937.from_i64` | `fn(seed: i64) -> Mt19937` | As `new`, from the seed's magnitude |
+| `Mt19937.from_words` | `fn(words: [u32]) -> Mt19937` | init_by_array over little-endian words |
+| `Mt19937.getrandbits` | `fn(self: @&Mt19937, k: i64) -> u64` | CPython's `getrandbits(k)`, 1 <= k <= 64 |
+| `Rng.next_u64` | `fn(self: @&Self) -> u64` | The next 64 bits |
+| `Rng.next_u32` | `fn(self: @&Self) -> u32` | The next 32 bits |
+| `Rng.fill` | `fn(self: @&Self, bytes: [u8])` | Fill bytes with little-endian words |
+| `Rng.next_f64` | `fn(self: @&Self) -> f64` | A value in [0, 1), from 53 bits |
+| `Rng.range` | `fn(self: @&Self, lo: u64, hi: u64) -> u64` | A value in `lo..hi`, without modulo bias |
 
 ---
 
