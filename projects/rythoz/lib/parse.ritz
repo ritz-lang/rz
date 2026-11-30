@@ -20,6 +20,8 @@ import lib.parse_error { ParseError, SyntaxFault, syntax_fault_at, tokenize_erro
 import lib.token { Pos, Token, TokenKind, TokenizeError, TokenizeErrorKind }
 import lib.tokenize { Tokenizer, tokenizer_new }
 
+const BARE_WALRUS: StrView = "an assignment expression needs parentheses here"
+const ELLIPSIS_LEVELS: i64 = 3
 const MIXED_EXCEPT_STAR: StrView = "cannot have both 'except' and 'except*' on the same 'try'"
 const AUGMENTED_TARGET: StrView = "an augmented assignment needs a name, attribute or subscript"
 
@@ -415,14 +417,13 @@ impl Parser
                     exc_type = self.expr.seq_one(tuple)
                 if self.expr.is_name("as")
                     self.expr.advance()
-                    if self.expr.kind() != TokenKind.Name
-                        return Err(self.expr.unexpected("an exception name"))
-                    name = self.expr.text_seq_one(self.expr.intern(self.expr.text()))
-                    self.expr.advance()
+                    name = self.expr.text_seq_one(self.expr.name_id("an exception name")?)
             let handler_body: Seq = self.parse_suite()?
             handlers.push(self.expr.add(Node.ExceptHandler {
                 exc_type: exc_type, name: name, body: handler_body
             }))
+        if handlers.len == 0 and not self.expr.is_name("finally")
+            return Err(self.expr.fault("expected 'except' or 'finally' block"))
         var orelse: Seq = self.expr.seq_empty()
         var finalbody: Seq = self.expr.seq_empty()
         if self.expr.is_name("else")
@@ -431,23 +432,14 @@ impl Parser
         if self.expr.is_name("finally")
             self.expr.advance()
             finalbody = self.parse_suite()?
-        if handlers.len == 0 and self.count_seq(finalbody) == 0
-            return Err(self.expr.fault("try needs an except or finally clause"))
         Ok(self.expr.add(Node.Try { body: body, handlers: self.expr.ast.seq(@handlers),
                                orelse: orelse, finalbody: finalbody, is_star: is_star }))
 
-    fn count_seq(self: @&Parser, seq: Seq) -> i64
-        match self.expr.ast.seq_items(seq)
-            Some(items) => items.len
-            None => 0
 
     fn parse_function(self: @&Parser, is_async: bool,
                       decorators: @&Vec<NodeId>) -> Result<NodeId, ParseError>
         self.expr.expect_name("def")?
-        if self.expr.kind() != TokenKind.Name
-            return Err(self.expr.unexpected("a function name"))
-        let name: TextId = self.expr.intern(self.expr.text())
-        self.expr.advance()
+        let name: TextId = self.expr.name_id("a function name")?
         self.expr.expect_op("(")?
         let args: NodeId = self.expr.parse_parameters(ParamList.Def)?
         self.expr.expect_op(")")?
@@ -462,10 +454,7 @@ impl Parser
 
     fn parse_class(self: @&Parser, decorators: @&Vec<NodeId>) -> Result<NodeId, ParseError>
         self.expr.expect_name("class")?
-        if self.expr.kind() != TokenKind.Name
-            return Err(self.expr.unexpected("a class name"))
-        let name: TextId = self.expr.intern(self.expr.text())
-        self.expr.advance()
+        let name: TextId = self.expr.name_id("a class name")?
         var bases: Vec<NodeId> = vec_new<NodeId>()
         var keywords: Vec<NodeId> = vec_new<NodeId>()
         if self.expr.is_op("(")
@@ -547,10 +536,7 @@ impl Parser
             var asname: TextSeq = self.expr.text_seq_empty()
             if self.expr.is_name("as")
                 self.expr.advance()
-                if self.expr.kind() != TokenKind.Name
-                    return Err(self.expr.unexpected("an alias"))
-                asname = self.expr.text_seq_one(self.expr.intern(self.expr.text()))
-                self.expr.advance()
+                asname = self.expr.text_seq_one(self.expr.name_id("an alias")?)
             names.push(self.expr.add(Node.Alias { name: name, asname: asname }))
             if not self.expr.is_op(",")
                 break
@@ -558,28 +544,26 @@ impl Parser
         Ok(self.expr.add(Node.Import { names: self.expr.ast.seq(@names) }))
 
     fn parse_dotted_name(self: @&Parser) -> Result<TextId, ParseError>
-        if self.expr.kind() != TokenKind.Name
-            return Err(self.expr.unexpected("a module name"))
         var buf: String = string_new()
-        buf.push_str(self.expr.text())
-        self.expr.advance()
-        while self.expr.is_op(".")
-            self.expr.advance()
-            if self.expr.kind() != TokenKind.Name
-                return Err(self.expr.unexpected("a module name"))
+        buf.push_str(self.expr.identifier("a module name")?)
+        while self.expr.eat_op(".")
             buf.push('.')
-            buf.push_str(self.expr.text())
-            self.expr.advance()
+            buf.push_str(self.expr.identifier("a module name")?)
         Ok(self.expr.intern(buf.as_view()))
 
     fn parse_import_from(self: @&Parser) -> Result<NodeId, ParseError>
         self.expr.expect_name("from")?
+        # `...` is one token, three levels.
         var level: i64 = 0
-        while self.expr.is_op(".")
-            level += 1
-            self.expr.advance()
+        loop
+            if self.expr.eat_op(".")
+                level += 1
+            else if self.expr.eat_op("...")
+                level += ELLIPSIS_LEVELS
+            else
+                break
         var module: TextSeq = self.expr.text_seq_empty()
-        if self.expr.kind() == TokenKind.Name and not self.expr.is_name("import")
+        if level == 0 or not self.expr.is_name("import")
             module = self.expr.text_seq_one(self.parse_dotted_name()?)
         self.expr.expect_name("import")?
         var names: Vec<NodeId> = vec_new<NodeId>()
@@ -594,17 +578,11 @@ impl Parser
                 parenthesised = true
                 self.expr.advance()
             loop
-                if self.expr.kind() != TokenKind.Name
-                    return Err(self.expr.unexpected("an imported name"))
-                let name: TextId = self.expr.intern(self.expr.text())
-                self.expr.advance()
+                let name: TextId = self.expr.name_id("an imported name")?
                 var asname: TextSeq = self.expr.text_seq_empty()
                 if self.expr.is_name("as")
                     self.expr.advance()
-                    if self.expr.kind() != TokenKind.Name
-                        return Err(self.expr.unexpected("an alias"))
-                    asname = self.expr.text_seq_one(self.expr.intern(self.expr.text()))
-                    self.expr.advance()
+                    asname = self.expr.text_seq_one(self.expr.name_id("an alias")?)
                 names.push(self.expr.add(Node.Alias { name: name, asname: asname }))
                 if not self.expr.is_op(",")
                     break
@@ -624,10 +602,7 @@ impl Parser
             self.expr.expect_name("global")?
         var ids: Vec<TextId> = vec_new<TextId>()
         loop
-            if self.expr.kind() != TokenKind.Name
-                return Err(self.expr.unexpected("a name"))
-            ids.push(self.expr.intern(self.expr.text()))
-            self.expr.advance()
+            ids.push(self.expr.name_id("a name")?)
             if not self.expr.is_op(",")
                 break
             self.expr.advance()
@@ -681,8 +656,13 @@ impl Parser
         # `(x): int` annotates a parenthesized name, which is not `simple`.
         let parenthesized: bool = self.expr.is_op("(")
         let first_start: Pos = self.expr.peek().start
+        if self.expr.kind() == TokenKind.Name and self.expr.is_op_at(1, ":=")
+            let walrus: Pos = self.expr.peek_at(1).start
+            return Err(self.expr.fault_at(walrus, BARE_WALRUS))
         let first: NodeId = self.expr.parse_testlist_star()?
         if self.expr.is_op(":")
+            if not self.expr.is_simple_target(first)
+                return Err(self.expr.fault_at(first_start, "only a single target can be annotated"))
             self.expr.advance()
             let annotation: NodeId = self.expr.parse_expression()?
             var value: Seq = self.expr.seq_empty()

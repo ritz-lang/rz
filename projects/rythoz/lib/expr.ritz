@@ -37,6 +37,10 @@ const FSTRING_ASCII: i64 = 97           # !a
 const FSTRING_BARE_LAMBDA: StrView = "f-string: a lambda in a field needs parentheses"
 const FSTRING_BAD_CONVERSION: StrView = "f-string: the conversion must be 's', 'r' or 'a'"
 
+const POSITIONAL_AFTER_KEYWORD: StrView = "positional argument follows keyword argument"
+const POSITIONAL_AFTER_KWARGS: StrView = "positional argument follows keyword argument unpacking"
+const UNPACK_AFTER_KWARGS: StrView = "iterable unpacking follows keyword argument unpacking"
+
 const UTF8_CONTINUATION_MASK: u8 = 0xC0
 const UTF8_CONTINUATION: u8 = 0x80
 
@@ -62,11 +66,65 @@ pub enum ParamList
     Def
     Lambda
 
+# How far a parameter list has got: each marker may appear once, in order.
+enum ParamPhase
+    Positional                   # before `/` and `*`
+    PastSlash                    # after `/`: positional-or-keyword
+    KeywordOnly                  # after `*` or `*args`
+    Closed                       # after `**kwargs`: nothing may follow
+
+# How far a call's argument list has got: positional arguments come first.
+enum ArgPhase
+    Positional
+    Keywords                     # after a `name=value`
+    Unpacked                     # after a `**mapping`
+
 # Where one parameter sits, which decides the annotation it may carry.
 enum ParamPlace
     Def                          # `name: expression`
     DefVararg                    # `*args: *Ts`: the annotation may be starred
     Lambda                       # no annotation
+
+# True for a word Python reserves everywhere (`keyword.kwlist`); the soft
+# keywords `match`, `case`, `type` and `_` are names.
+fn is_hard_keyword(word: StrView) -> bool
+    match word
+        "False" => true
+        "None" => true
+        "True" => true
+        "and" => true
+        "as" => true
+        "assert" => true
+        "async" => true
+        "await" => true
+        "break" => true
+        "class" => true
+        "continue" => true
+        "def" => true
+        "del" => true
+        "elif" => true
+        "else" => true
+        "except" => true
+        "finally" => true
+        "for" => true
+        "from" => true
+        "global" => true
+        "if" => true
+        "import" => true
+        "in" => true
+        "is" => true
+        "lambda" => true
+        "nonlocal" => true
+        "not" => true
+        "or" => true
+        "pass" => true
+        "raise" => true
+        "return" => true
+        "try" => true
+        "while" => true
+        "with" => true
+        "yield" => true
+        _ => false
 
 # One call or class argument list, split as CPython's AST splits it.
 pub struct CallArguments
@@ -114,6 +172,12 @@ impl ExprParser
         *self.tokens.get_ptr(self.at)
 
     # The token `ahead` positions after the cursor, clamped to the EndMarker.
+    # The token before the cursor, or the first token at the start.
+    fn previous(self: @&ExprParser) -> Token
+        if self.at == 0
+            return *self.tokens.get_ptr(0)
+        *self.tokens.get_ptr(self.at - 1)
+
     pub fn peek_at(self: @&ExprParser, ahead: i64) -> Token
         let last: i64 = self.tokens.len - 1
         let at: i64 = self.at + ahead
@@ -157,6 +221,20 @@ impl ExprParser
         if self.eat_op(op)
             return Ok(())
         Err(self.unexpected(op))
+
+    # The identifier at the cursor, consumed; `what` names it in the error
+    # when the cursor holds anything else, a hard keyword included.
+    pub fn identifier(self: @&ExprParser, what: StrView) -> Result<StrView, ParseError>
+        let tok: Token = self.peek()
+        if tok.kind != TokenKind.Name or is_hard_keyword(tok.text)
+            return Err(self.unexpected(what))
+        self.advance()
+        Ok(tok.text)
+
+    # `identifier`, interned.
+    pub fn name_id(self: @&ExprParser, what: StrView) -> Result<TextId, ParseError>
+        let text: StrView = self.identifier(what)?
+        Ok(self.intern(text))
 
     pub fn eat_name(self: @&ExprParser, word: StrView) -> bool
         if self.is_name(word)
@@ -252,10 +330,7 @@ impl ExprParser
     # One parameter's name and, inside a `def`'s parentheses, its annotation.
     # `*args: *Ts` is the one place an annotation may be starred.
     fn parse_param(self: @&ExprParser, place: ParamPlace) -> Result<NodeId, ParseError>
-        if self.kind() != TokenKind.Name
-            return Err(self.unexpected("a parameter name"))
-        let name: TextId = self.intern(self.text())
-        self.advance()
+        let name: TextId = self.name_id("a parameter name")?
         var annotation: Seq = self.seq_empty()
         if place != ParamPlace.Lambda and self.eat_op(":")
             if place == ParamPlace.DefVararg
@@ -274,9 +349,8 @@ impl ExprParser
         var kw_defaults: Vec<NodeId> = vec_new<NodeId>()
         var vararg: Seq = self.seq_empty()
         var kwarg: Seq = self.seq_empty()
-        var in_kwonly: bool = false
+        var phase: ParamPhase = ParamPhase.Positional
         var seen_default: bool = false
-        var seen_star: bool = false
         let stop: StrView = match list
             Def => ")"
             Lambda => ":"
@@ -289,22 +363,34 @@ impl ExprParser
         loop
             if self.is_op(stop)
                 break
+            if phase == ParamPhase.Closed
+                return Err(self.fault("parameters cannot follow var-keyword parameter"))
             if self.is_op("**")
                 self.advance()
                 kwarg = self.seq_one(self.parse_param(place)?)
+                phase = ParamPhase.Closed
             else if self.is_op("*")
+                if phase == ParamPhase.KeywordOnly
+                    return Err(self.fault("* may appear only once"))
                 self.advance()
-                seen_star = true
-                in_kwonly = true
+                phase = ParamPhase.KeywordOnly
                 if self.kind() == TokenKind.Name
                     vararg = self.seq_one(self.parse_param(vararg_place)?)
             else if self.is_op("/")
+                match phase
+                    Positional =>
+                        if plain.len == 0
+                            return Err(self.fault("at least one parameter must precede /"))
+                    PastSlash => return Err(self.fault("/ may appear only once"))
+                    KeywordOnly => return Err(self.fault("/ must be ahead of *"))
+                    Closed => pass
                 self.advance()
-                for i in 0..plain.len
-                    let item: NodeId = *plain.get_ptr(i)
+                phase = ParamPhase.PastSlash
+                for item in @plain
                     posonly.push(item)
                 plain.clear()
             else
+                let in_kwonly: bool = phase == ParamPhase.KeywordOnly
                 let arg: NodeId = self.parse_param(place)?
                 var has_default: bool = false
                 if self.is_op("=")
@@ -328,7 +414,7 @@ impl ExprParser
             if not self.is_op(",")
                 break
             self.advance()
-        if seen_star and kwonly.len == 0 and self.seq_is_empty(vararg)
+        if phase == ParamPhase.KeywordOnly and kwonly.len == 0 and self.seq_is_empty(vararg)
             return Err(self.fault("a bare `*` needs a keyword-only argument"))
         Ok(self.add(Node.Arguments {
             posonlyargs: self.ast.seq(@posonly),
@@ -423,6 +509,8 @@ impl ExprParser
         let first: NodeId = self.parse_ternary()?
         if not self.is_op(":=")
             return Ok(first)
+        if not self.is_name_form(first)
+            return Err(self.fault_at(first_start, "an assignment expression assigns only a name"))
         self.advance()
         let value: NodeId = self.parse_expression()?
         let target: NodeId = self.as_target(first, ExprCtx.Store, first_start)?
@@ -653,10 +741,7 @@ impl ExprParser
                 node = self.parse_subscript(node)?
             else if self.is_op(".")
                 self.advance()
-                if self.kind() != TokenKind.Name
-                    return Err(self.unexpected("an attribute name"))
-                let attr: TextId = self.intern(self.text())
-                self.advance()
+                let attr: TextId = self.name_id("an attribute name")?
                 node = self.add(Node.Attribute { value: node, attr: attr, ctx: ExprCtx.Load })
             else
                 break
@@ -688,6 +773,8 @@ impl ExprParser
                 else if tok.text.eq("None")
                     self.advance()
                     Ok(self.add(Node.Constant(Literal.NoneLit)))
+                else if is_hard_keyword(tok.text)
+                    Err(self.unexpected("an expression"))
                 else
                     self.advance()
                     let id: TextId = self.intern(tok.text)
@@ -881,13 +968,18 @@ impl ExprParser
         var keywords: Vec<NodeId> = vec_new<NodeId>()
         if self.is_op(")")
             return Ok(CallArguments { positional: positional, keywords: keywords })
+        var phase: ArgPhase = ArgPhase.Positional
         loop
             if self.is_op("*")
+                if phase == ArgPhase.Unpacked
+                    let comma: Pos = self.previous().start
+                    return Err(self.fault_at(comma, UNPACK_AFTER_KWARGS))
                 self.advance()
                 let value: NodeId = self.parse_expression()?
                 positional.push(self.add(Node.Starred { value: value, ctx: ExprCtx.Load }))
             else if self.is_op("**")
                 self.advance()
+                phase = ArgPhase.Unpacked
                 let value: NodeId = self.parse_expression()?
                 keywords.push(self.add(Node.Keyword {
                     arg: self.text_seq_empty(), value: value
@@ -896,12 +988,20 @@ impl ExprParser
                 let name: TextId = self.intern(self.text())
                 self.advance()
                 self.advance()
+                if phase == ArgPhase.Positional
+                    phase = ArgPhase.Keywords
                 let value: NodeId = self.parse_expression()?
                 keywords.push(self.add(Node.Keyword {
                     arg: self.text_seq_one(name), value: value
                 }))
             else
                 let value: NodeId = self.parse_expression()?
+                # CPython points just past the misplaced argument.
+                let end: Pos = self.previous().end
+                match phase
+                    Positional => pass
+                    Keywords => return Err(self.fault_at(end, POSITIONAL_AFTER_KEYWORD))
+                    Unpacked => return Err(self.fault_at(end, POSITIONAL_AFTER_KWARGS))
                 if allow_genexp and positional.len == 0 and keywords.len == 0 and
                         self.is_comprehension_start()
                     let gens: Vec<NodeId> = self.parse_generators()?
@@ -918,7 +1018,7 @@ impl ExprParser
         Ok(CallArguments { positional: positional, keywords: keywords })
 
     fn keyword_start(self: @&ExprParser) -> bool
-        self.kind() == TokenKind.Name and self.is_op_at(1, "=")
+        self.kind() == TokenKind.Name and not is_hard_keyword(self.text()) and self.is_op_at(1, "=")
 
     fn parse_subscript(self: @&ExprParser, value: NodeId) -> Result<NodeId, ParseError>
         self.expect_op("[")?
