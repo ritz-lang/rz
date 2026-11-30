@@ -1,0 +1,289 @@
+# test/test_edns.ritz - the EDNS0 OPT pseudo-RR: a dig capture and its
+# options round-trip, the builder writes RFC 6891 framing, and malformed
+# option lists are errors while an unknown option is kept for the caller.
+
+import ritzlib.span { span_empty, span_from_strview }
+import lib.edns
+import lib.wire
+
+# `dig +edns=0 +nsid +padding=64 example.com A`, captured on a local UDP
+# socket.  One question and one OPT: an empty NSID request, dig's eight-byte
+# client cookie, and four zero bytes of padding to the 64-byte block.  The
+# id and the client cookie are dig's random values from that run.
+const DIG_QUERY: [64]u8 = [
+    0xD9, 0x6E, 0x01, 0x20, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+    0x07, 0x65, 0x78, 0x61, 0x6D, 0x70, 0x6C, 0x65, 0x03, 0x63, 0x6F, 0x6D,
+    0x00, 0x00, 0x01, 0x00, 0x01,
+    0x00, 0x00, 0x29, 0x04, 0xD0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x18,
+    0x00, 0x03, 0x00, 0x00,
+    0x00, 0x0A, 0x00, 0x08, 0x87, 0xD3, 0x30, 0x41, 0xA1, 0xA6, 0xBB, 0x1D,
+    0x00, 0x0C, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00
+]
+
+# The capture's OPT follows the 12-byte header and the 17-byte question.
+const DIG_OPT_AT: i64 = 29
+
+# The same header and question with no additional section.
+const NO_OPT_QUERY: [29]u8 = [
+    0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x07, 0x65, 0x78, 0x61, 0x6D, 0x70, 0x6C, 0x65, 0x03, 0x63, 0x6F, 0x6D,
+    0x00, 0x00, 0x01, 0x00, 0x01
+]
+
+const SHORT_OPTION: [3]u8 = [0x00, 0x03, 0x00]
+const OPTION_PAST_END: [5]u8 = [0x00, 0x03, 0x00, 0x05, 0x01]
+
+const UNKNOWN_OPTION: [6]u8 = [0xFF, 0x00, 0x00, 0x02, 0xAA, 0xBB]
+
+# A COOKIE (10) of twelve bytes: neither eight nor sixteen to forty.
+const BAD_COOKIE: [16]u8 = [
+    0x00, 0x0A, 0x00, 0x0C,
+    0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+    0x09, 0x0A, 0x0B, 0x0C
+]
+
+# Two client cookies in one option list.
+const TWO_COOKIES: [24]u8 = [
+    0x00, 0x0A, 0x00, 0x08, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+    0x00, 0x0A, 0x00, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10
+]
+
+# A client cookie and an eight-byte server cookie.
+const SERVER_COOKIE: [20]u8 = [
+    0x00, 0x0A, 0x00, 0x10,
+    0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+    0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8
+]
+
+[[test]]
+fn test_opt_new_starts_empty_with_no_dnssec_ok() -> i32
+    let opt: OptRecord = OptRecord.new(1232)
+    assert opt.udp_size == 1232, "advertised size"
+    assert opt.ext_rcode == 0 and opt.version == 0, "extended rcode and version"
+    assert opt.flags == 0, "no flags"
+    assert not opt.dnssec_ok(), "DO is off"
+    assert opt.options.len == 0, "no options"
+    0
+
+[[test]]
+fn test_build_opt_writes_framing_and_the_dnssec_ok_flag() -> i32
+    var opt: OptRecord = OptRecord.new(4096)
+    opt.flags = FLAG_DO
+    assert opt.dnssec_ok(), "DO is the flags word's top bit"
+    match opt.add_option(EdnsOption.Nsid(span_from_strview("srv")))
+        Ok(_) =>
+            pass
+        Err(_) =>
+            assert false, "adding an option in a test cannot fail"
+    match opt.to_wire()
+        Ok(rr) =>
+            assert rr.len == OPT_RR_LEN + 7, "11 framing bytes and a seven-byte NSID"
+            assert rr[0] == 0, "the owner is the root"
+            assert rr[1] == 0 and rr[2] == 41, "type OPT"
+            assert rr[3] == 0x10 and rr[4] == 0x00, "payload size 4096"
+            assert rr[5] == 0 and rr[6] == 0, "extended rcode and version are zero"
+            assert rr[7] == 0x80 and rr[8] == 0x00, "DO in the TTL's flags"
+            assert rr[9] == 0 and rr[10] == 7, "rdlength 7"
+            assert rr[11] == 0x00 and rr[12] == 0x03, "NSID option code"
+            assert rr[13] == 0x00 and rr[14] == 0x03, "NSID option length"
+            assert rr[15] == 's' and rr[16] == 'r' and rr[17] == 'v', "NSID bytes"
+        Err(_) =>
+            assert false, "a well-formed OPT builds"
+    0
+
+[[test]]
+fn test_parse_opt_unpacks_the_ttl() -> i32
+    match parse_opt(1232, 0x01020304, span_empty<u8>())
+        Ok(opt) =>
+            assert opt.udp_size == 1232, "payload size from the class"
+            assert opt.ext_rcode == 1, "the TTL's high byte"
+            assert opt.version == 2, "the TTL's second byte"
+            assert opt.flags == 0x0304, "the TTL's low word"
+            assert opt.options.len == 0, "no option bytes"
+        Err(_) =>
+            assert false, "zero option bytes are an empty option list"
+    0
+
+[[test]]
+fn test_dig_capture_parses_its_options() -> i32
+    match parse_message(@DIG_QUERY)
+        Ok(msg) =>
+            match message_opt(@msg)
+                Ok(found) =>
+                    match found
+                        Some(opt) =>
+                            assert opt.udp_size == 1232, "dig advertises 1232"
+                            assert opt.ext_rcode == 0 and opt.version == 0, "EDNS version 0"
+                            assert opt.options.len == 3, "NSID, COOKIE and PADDING"
+                            match opt.options[0]
+                                Nsid(nsid) =>
+                                    assert nsid.len == 0, "an empty NSID requests one"
+                                _ =>
+                                    assert false, "first option is NSID"
+                            match opt.options[1]
+                                Cookie(client, server) =>
+                                    assert client.len == COOKIE_CLIENT_LEN, "client cookie"
+                                    assert server.len == 0, "a query has no server cookie"
+                                    assert client[0] == 0x87, "client cookie first byte"
+                                    assert client[7] == 0x1D, "client cookie last byte"
+                                _ =>
+                                    assert false, "second option is COOKIE"
+                            match opt.options[2]
+                                Padding(n) =>
+                                    assert n == 4, "four bytes pad the message to 64"
+                                _ =>
+                                    assert false, "third option is PADDING"
+                        None =>
+                            assert false, "the capture carries an OPT"
+                Err(_) =>
+                    assert false, "the capture's OPT parses"
+        Err(_) =>
+            assert false, "the dig capture parses"
+    0
+
+[[test]]
+fn test_dig_capture_opt_rebuilds_identically() -> i32
+    match parse_message(@DIG_QUERY)
+        Ok(msg) =>
+            match message_opt(@msg)
+                Ok(found) =>
+                    match found
+                        Some(opt) =>
+                            match opt.to_wire()
+                                Ok(rr) =>
+                                    assert rr.len == OPT_RR_LEN + 24, "framing and options"
+                                    for i in 0..rr.len
+                                        assert rr[i] == DIG_QUERY[DIG_OPT_AT + i], "round trip"
+                                Err(_) =>
+                                    assert false, "rebuilding the capture's OPT cannot fail"
+                        None =>
+                            assert false, "the capture carries an OPT"
+                Err(_) =>
+                    assert false, "the capture's OPT parses"
+        Err(_) =>
+            assert false, "the dig capture parses"
+    0
+
+[[test]]
+fn test_message_opt_is_none_without_an_additional() -> i32
+    match parse_message(@NO_OPT_QUERY)
+        Ok(msg) =>
+            match message_opt(@msg)
+                Ok(found) =>
+                    match found
+                        Some(_) =>
+                            assert false, "there is no OPT in the additional section"
+                        None =>
+                            pass
+                Err(_) =>
+                    assert false, "a message without an OPT is not an error"
+        Err(_) =>
+            assert false, "the bare query parses"
+    0
+
+[[test]]
+fn test_parse_options_rejects_a_short_header() -> i32
+    match parse_options(@SHORT_OPTION)
+        Ok(_) =>
+            assert false, "three bytes are not an option header"
+        Err(e) =>
+            let ok: bool = match e
+                Truncated => true
+                _ => false
+            assert ok, "Truncated for a short header"
+    0
+
+[[test]]
+fn test_parse_options_rejects_a_payload_past_the_end() -> i32
+    match parse_options(@OPTION_PAST_END)
+        Ok(_) =>
+            assert false, "a five-byte payload does not fit one byte of data"
+        Err(e) =>
+            let ok: bool = match e
+                Truncated => true
+                _ => false
+            assert ok, "Truncated for a length past the end"
+    0
+
+[[test]]
+fn test_parse_options_keeps_an_unknown_option() -> i32
+    match parse_options(@UNKNOWN_OPTION)
+        Ok(options) =>
+            assert options.len == 1, "the option is kept"
+            match options[0]
+                Unknown(code, data) =>
+                    assert code == 0xFF00, "its code"
+                    assert data.len == 2, "its payload"
+                    assert data[0] == 0xAA and data[1] == 0xBB, "its bytes"
+                _ =>
+                    assert false, "the option is Unknown"
+        Err(_) =>
+            assert false, "RFC 6891 ignores an unknown option, it does not fail"
+    0
+
+[[test]]
+fn test_parse_options_rejects_a_bad_cookie_length() -> i32
+    match parse_options(@BAD_COOKIE)
+        Ok(_) =>
+            assert false, "a twelve-byte cookie is malformed"
+        Err(e) =>
+            let ok: bool = match e
+                BadCookieLength(n) => n == 12
+                _ => false
+            assert ok, "BadCookieLength(12)"
+    0
+
+[[test]]
+fn test_parse_options_rejects_a_duplicate_cookie() -> i32
+    match parse_options(@TWO_COOKIES)
+        Ok(_) =>
+            assert false, "one OPT carries at most one cookie"
+        Err(e) =>
+            let ok: bool = match e
+                DuplicateCookie => true
+                _ => false
+            assert ok, "DuplicateCookie"
+    0
+
+[[test]]
+fn test_parse_options_splits_a_server_cookie() -> i32
+    match parse_options(@SERVER_COOKIE)
+        Ok(options) =>
+            assert options.len == 1, "one cookie"
+            match options[0]
+                Cookie(client, server) =>
+                    assert client.len == COOKIE_CLIENT_LEN, "client half"
+                    assert server.len == 8, "server half"
+                    assert client[0] == 0x01 and server[0] == 0xA1, "halves start where they should"
+                    assert server[7] == 0xA8, "server tail"
+                _ =>
+                    assert false, "the option is COOKIE"
+        Err(_) =>
+            assert false, "a client and server cookie is well formed"
+    0
+
+[[test]]
+fn test_build_opt_rejects_padding_past_16_bits() -> i32
+    var opt: OptRecord = OptRecord.new(1232)
+    match opt.add_option(EdnsOption.Padding(70000))
+        Ok(_) =>
+            pass
+        Err(_) =>
+            assert false, "the vector accepts the option; build rejects its size"
+    match opt.to_wire()
+        Ok(_) =>
+            assert false, "70000 padding bytes do not fit a u16 length"
+        Err(e) =>
+            let ok: bool = match e
+                TooLarge(n) => n == 70000
+                _ => false
+            assert ok, "TooLarge names the padding length"
+    0
+
+[[test]]
+fn test_edns_error_describe_names_the_failure() -> i32
+    let duplicate: EdnsError = EdnsError.DuplicateCookie
+    let length: EdnsError = EdnsError.BadCookieLength(12)
+    assert duplicate.describe().eq("more than one cookie option"), "duplicate cookie text"
+    assert length.describe().eq("cookie option of 12 bytes"), "cookie length text"
+    0
