@@ -854,7 +854,7 @@ Options considered:
 - **(a) Keep the driver and netd as two processes (the design as built).** Not chosen. It pays 4 switches per echo for crash containment between two halves that cannot run without each other. It also keeps a second death path: `DRIVER_GONE`, `ATTACH` of a replacement frame object, and the detach timeout.
 - **(b) Fold the driver into netd as a library behind a NIC interface.** Chosen. netd is granted the NIC's MMIO, IRQ, and DMA domain. Frames are direct calls with no copy, with the virtio buffer-ownership rules standing in for the one-private-copy rule. Death and restart are netd's one path, and the NIC is reset before a replacement maps it.
 - **(c) Keep two processes and fold the stack into the kernel's seat instead.** Not chosen. That is the in-kernel stack this substrate moves out of ring 0.
-- **(d) Keep two processes and cut switches with PCID and polling only.** Not chosen as the first lever. PCID makes a switch cheaper but does not remove it, and this host's CPU model exposes no PCID (#4878, parked). Polling needs APs that run user processes (#4874, #4877). Both still apply after D9.
+- **(d) Keep two processes and cut switches with PCID and polling only.** Not chosen as the first lever. PCID makes a switch cheaper but does not remove it; its mechanism landed (#4878, tagged CR3 with INVPCID invalidation, `SMP_USER.md` §3 "PCID"), and it cannot be measured on this host's CPU model, which exposes no PCID. Polling needs APs that run user processes (#4874, #4877). Both still apply after D9.
 
 `RING2_NET.md` "Drivers inside netd (D9)" specifies the authority, the NIC interface, what goes away, what is unchanged, and the wait. PR 8 is the implementation (#4875).
 

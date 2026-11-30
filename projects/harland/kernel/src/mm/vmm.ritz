@@ -64,6 +64,77 @@ var pc_edit_pml4: [64]u64
 # when the process it ran leaves it (SMP_USER.md §3 "lazy-CR3 drop").
 var g_kernel_pml4_phys: u64 = 0
 
+# ============================================================================
+# PCID: tagged TLB entries (AGAST #4878)
+# ============================================================================
+#
+# With CR4.PCIDE set, a CR3 load whose bit 63 is set keeps the translations
+# of every other PCID; the low 12 bits name the address space. A space that
+# is switched back in finds its translations still cached instead of
+# re-walking its page tables.
+#
+# It changes the §3 invariant "only the owner CPU can hold a space's
+# translations": a CPU that a process leaves keeps its tagged entries. So
+# invalidation is by PCID, and a space has a generation:
+#
+# - A space's PCID is assigned when it is created (vmm_create_user_pml4,
+#   on the BSP, so the live table needs no lock) and released by
+#   vmm_free_pml4. A switch only looks it up. PCID 0 is the kernel's; it is
+#   loaded with bit 63 too, and is never lazily flushed: a kernel-half unmap
+#   invalidates every PCID on every CPU instead.
+# - Every mapping change that can change an *existing* translation bumps the
+#   space's generation (vmm_pcid_changed). A CPU records the generation its
+#   TLB reflects per PCID (pc_seen), so vmm_switch_pml4 flushes the PCID on
+#   that CPU with INVPCID type 1 when its record is behind. That is the
+#   "stale mark a CPU acts on at its next load of the space" SMP_USER.md §3
+#   describes: entries left behind by a process that moved are dropped
+#   before it runs there again.
+# - An unmap flushes the space's PCID on the CPU serving it (INVPCID type 0
+#   per page, or type 1 past VMM_INVLPG_MAX) and bumps the generation, so
+#   every other CPU flushes at its next load.
+# - A kernel-half unmap invalidates every PCID on every CPU (type 2): the
+#   translation is copied into every address space and may be tagged under
+#   any of them.
+#
+# Enabled only when both CPUID.01H:ECX[17] (PCID) and CPUID.07H:EBX[10]
+# (INVPCID) are set, on every CPU. Without them the old plain-CR3 path runs
+# unchanged: a CR3 load flushes, so the owner-side unmap above needs no PCID
+# invalidation (the pre-#4878 invariant).
+
+# 12-bit address-space IDs; 0 is the kernel's.
+pub const PCID_COUNT: u32 = 4096
+const CR4_PCIDE: u64 = 1 << 17
+const CR3_PCID_NOFLUSH: u64 = 1 << 63
+const CPUID1_ECX_PCID: u32 = 1 << 17
+const CPUID7_EBX_INVPCID: u32 = 1 << 10
+
+# INVPCID types (Intel SDM: INVPCID r64, m128; m128 = {pcid, addr}).
+const INVPCID_INDIV: u64 = 0          # that linear address in that PCID
+const INVPCID_SINGLE: u64 = 1         # every entry of that PCID
+const INVPCID_ALL: u64 = 2            # every PCID, globals included
+# Pages invalidated one INVPCID each; past this, the whole PCID is cheaper.
+const VMM_INVLPG_MAX: u64 = 32
+
+# Live address spaces (MAX_PROCS 32 plus the boot tests' temporary tables)
+# and their PCIDs. Linear-scan lookup: a switch is far heavier than 64
+# compares, and a roomy table is never the reason a space loses its cache.
+const PCID_LIVE_MAX: i32 = 64
+
+var g_pcid_enabled: bool = false
+var pcid_gen: [4096]u32
+# pc_seen[cpu * PCID_COUNT + pcid]: the generation of `pcid` that this CPU's
+# TLB reflects; 0 is "nothing yet", and the first load flushes.
+var pc_seen: [262144]u32
+var pcid_live_pml4: [64]u64
+var pcid_live_id: [64]u16
+var pcid_live_n: i32 = 0
+# Free PCIDs 1..4095 as a FIFO ring: a released ID is the last reused, so
+# tagged entries of a dead space age out before its ID aliases a new one.
+var pcid_freeq: [4096]u32
+var pcid_free_head: u32 = 0
+var pcid_free_tail: u32 = 0
+var pcid_pool_ready: bool = false
+
 fn vmm_cpu() -> i32
     let c: i32 = cpu_index()
     if c < 0 or c >= VMM_MAX_CPUS
@@ -101,6 +172,10 @@ pub fn vmm_cpu_init()
     let c: i32 = vmm_cpu()
     pc_active_pml4[c] = cr3
     pc_edit_pml4[c] = cr3
+    # CR4.PCIDE is per logical processor; the trampoline loaded a plain CR3,
+    # so the AP joins the tagged-TLB path here too.
+    if g_pcid_enabled
+        pcid_enable_here()
 
 # The first CPU (by cpu_map index) other than `except` whose CR3 holds
 # `pml4`, or -1. Racy against a CPU loading it at the same moment: the
@@ -112,6 +187,162 @@ pub fn vmm_pml4_loaded_on(pml4: u64, except: i32) -> i32
             return c
         c = c + 1
     -1
+
+# True when the tagged-TLB path is active (CR4.PCIDE set on this CPU).
+pub fn vmm_pcid_enabled() -> bool
+    g_pcid_enabled
+
+# The flat pc_seen index for `cpu` and `pcid`.
+fn pc_seen_index(cpu: i32, pcid: u32) -> u64
+    (cpu as u64) * (PCID_COUNT as u64) + (pcid as u64)
+
+fn pcid_ok(pcid: u32) -> bool
+    pcid != 0 and pcid < PCID_COUNT
+
+# The PCID `pml4` is tagged with, or 0 (absent, or the kernel's).
+pub fn vmm_pcid_of(pml4: u64) -> u32
+    var i: i32 = 0
+    while i < pcid_live_n
+        if pcid_live_pml4[i] == pml4
+            return pcid_live_id[i] as u32
+        i = i + 1
+    0
+
+# Fill the free ring with PCIDs 1..4095, once.
+fn pcid_pool_init()
+    if pcid_pool_ready
+        return
+    var i: u32 = 1
+    while i < PCID_COUNT
+        pcid_freeq[i - 1] = i
+        i = i + 1
+    pcid_free_head = 0
+    pcid_free_tail = PCID_COUNT - 1
+    pcid_pool_ready = true
+
+# Give `pml4` a PCID (vmm_create_user_pml4, on the BSP): the existing one, a
+# fresh one, or 0 when the live table or the pool is exhausted (a switch then
+# writes a flushing CR3, which is correct but loses the cache). A recycled
+# ID's generation is bumped so entries left from its old space are stale.
+pub fn vmm_pcid_assign(pml4: u64) -> u32
+    if pml4 == 0 or pml4 == g_kernel_pml4_phys
+        return 0
+    let have: u32 = vmm_pcid_of(pml4)
+    if have != 0
+        return have
+    pcid_pool_init()
+    if pcid_live_n >= PCID_LIVE_MAX or pcid_free_head == pcid_free_tail
+        return 0
+    let id: u32 = pcid_freeq[pcid_free_head]
+    pcid_free_head = (pcid_free_head + 1) % PCID_COUNT
+    pcid_gen[id] = pcid_gen[id] + 1
+    pcid_live_pml4[pcid_live_n] = pml4
+    pcid_live_id[pcid_live_n] = id as u16
+    pcid_live_n = pcid_live_n + 1
+    id
+
+# Forget `pml4`'s PCID (vmm_free_pml4): its entries are made stale for every
+# CPU, whether or not the ID is later reused.
+pub fn vmm_pcid_release(pml4: u64)
+    var i: i32 = 0
+    while i < pcid_live_n
+        if pcid_live_pml4[i] == pml4
+            let id: u32 = pcid_live_id[i] as u32
+            pcid_gen[id] = pcid_gen[id] + 1
+            pcid_live_n = pcid_live_n - 1
+            pcid_live_pml4[i] = pcid_live_pml4[pcid_live_n]
+            pcid_live_id[i] = pcid_live_id[pcid_live_n]
+            pcid_live_pml4[pcid_live_n] = 0
+            pcid_freeq[pcid_free_tail] = id
+            pcid_free_tail = (pcid_free_tail + 1) % PCID_COUNT
+            return
+        i = i + 1
+
+# Note that an *existing* translation in `pcid` may have changed: every CPU
+# with tagged entries for it is stale until it reloads the space.
+pub fn vmm_pcid_changed(pcid: u32)
+    if pcid_ok(pcid)
+        pcid_gen[pcid] = pcid_gen[pcid] + 1
+
+# True when `cpu`'s TLB may hold stale entries for `pcid`.
+pub fn vmm_pcid_stale(cpu: i32, pcid: u32) -> bool
+    pc_seen[pc_seen_index(vmm_cpu_of(cpu), pcid)] != pcid_gen[pcid]
+
+# Record that `cpu`'s TLB now reflects `pcid`'s current generation.
+pub fn vmm_pcid_synced(cpu: i32, pcid: u32)
+    if pcid_ok(pcid)
+        pc_seen[pc_seen_index(vmm_cpu_of(cpu), pcid)] = pcid_gen[pcid]
+
+# A CPU index that indexes the per-CPU arrays.
+fn vmm_cpu_of(cpu: i32) -> i32
+    if cpu < 0 or cpu >= VMM_MAX_CPUS
+        return 0
+    cpu
+
+# INVPCID `kind` for `pcid` and `addr` on this CPU (CPL 0 only). The
+# descriptor is {pcid, addr} (Intel SDM; Linux asm/invpcid.h).
+fn pcid_invpcid(kind: u64, pcid: u32, addr: u64)
+    var desc: [2]u64 = [pcid as u64, addr]
+    var dptr: *u64 = @desc[0]
+    asm x86_64:
+        movq {kind}, %rax
+        movq {dptr}, %rcx
+        invpcid (%rcx), %rax
+
+# Set CR4.PCIDE on this CPU. CR3[63] is 0 here (the boot/AP CR3), as the
+# architecture requires before enabling.
+fn pcid_enable_here()
+    var cr4: u64 = 0
+    var p: *u64 = @cr4
+    asm x86_64:
+        movq %cr4, %rax
+        movq {p}, %rcx
+        movq %rax, (%rcx)
+    if (cr4 & CR4_PCIDE) == 0
+        cr4 = cr4 | CR4_PCIDE
+        asm x86_64:
+            movq {cr4}, %rax
+            movq %rax, %cr4
+
+fn vmm_pcid_detect() -> bool
+    let top: CpuidResult = cpuid(0)
+    if top.eax < 7
+        return false
+    let one: CpuidResult = cpuid(1)
+    if (one.ecx & CPUID1_ECX_PCID) == 0
+        return false
+    let seven: CpuidResult = cpuid(7)   # cpuid() asks subleaf 0
+    (seven.ebx & CPUID7_EBX_INVPCID) != 0
+
+# Turn the tagged-TLB path on for this CPU when the features are there
+# (vmm_init on the BSP, vmm_cpu_init on an AP). Logs the choice once per
+# boot/AP so the boot tests can tell which path ran.
+fn vmm_enable_pcid()
+    if not vmm_pcid_detect()
+        if vmm_cpu() == 0
+            klog("[vmm] PCID off: no PCID+INVPCID, plain CR3 loads\n")
+        return
+    pcid_enable_here()
+    g_pcid_enabled = true
+    if vmm_cpu() == 0
+        klog("[vmm] PCID on: tagged TLB, INVPCID invalidation\n")
+
+# The CR3 value that loads `pml4` on `cpu`: its PCID with bit 63 set, after
+# invalidating this CPU's copy of that PCID if its generation is behind. A
+# space with no PCID (the kernel's, or one the table had no room for) is
+# loaded with a flushing CR3 instead.
+fn pcid_cr3_for(cpu: i32, pml4: u64) -> u64
+    if pml4 == g_kernel_pml4_phys
+        return (pml4 & PTE_ADDR_MASK) | CR3_PCID_NOFLUSH
+    # Look up only: the live table is written where an address space is
+    # created/freed (the BSP), never by a CPU that merely switches to it.
+    let id: u32 = vmm_pcid_of(pml4)
+    if id == 0
+        return pml4
+    if vmm_pcid_stale(cpu, id)
+        pcid_invpcid(INVPCID_SINGLE, id, 0)
+        vmm_pcid_synced(cpu, id)
+    (pml4 & PTE_ADDR_MASK) | CR3_PCID_NOFLUSH | (id as u64)
 
 # ============================================================================
 # Physmap (AGAST #3530)
@@ -192,6 +423,8 @@ pub fn vmm_init()
     pc_active_pml4[vmm_cpu()] = g_kernel_pml4_phys
     pc_edit_pml4[vmm_cpu()] = g_kernel_pml4_phys
     vmm_enable_nx()
+    # Tagged TLB entries (#4878), after g_kernel_pml4_phys is known.
+    vmm_enable_pcid()
 
 # Turn on EFER.NXE if the CPU has NX (CPUID 0x80000001 EDX bit 20). Only the
 # BSP runs page tables with NX set: APs halt in ap_entry.
@@ -338,14 +571,28 @@ fn vmm_alloc_low_table() -> u64
         i = i + 1
     return t
 
-# Flush TLB for a single page
+# Flush one page of the space the walkers edit (vmm_pml4_phys). With PCID
+# that is an individual-address INVPCID for its PCID; the kernel's space, or
+# one the table had no room for, can be tagged under any PCID, so every
+# context is invalidated instead.
 pub fn vmm_flush_tlb(vaddr: u64)
+    if g_pcid_enabled
+        let id: u32 = vmm_pcid_of(vmm_pml4_phys())
+        if id != 0
+            pcid_invpcid(INVPCID_INDIV, id, vaddr)
+        else
+            pcid_invpcid(INVPCID_ALL, 0, 0)
+        return
     asm x86_64:
         movq {vaddr}, %rax
         invlpg (%rax)
 
-# Flush entire TLB (reload CR3)
+# Flush this CPU's whole TLB: every PCID, globals included (INVPCID type 2),
+# or the flushing CR3 reload without PCID.
 pub fn vmm_flush_tlb_all()
+    if g_pcid_enabled
+        pcid_invpcid(INVPCID_ALL, 0, 0)
+        return
     var cr3_val: u64 = 0
     var cr3_ptr: *u64 = @cr3_val
     asm x86_64:
@@ -353,6 +600,37 @@ pub fn vmm_flush_tlb_all()
         movq {cr3_ptr}, %rcx
         movq %rax, (%rcx)
         movq %rax, %cr3
+
+# Invalidate this CPU's translations for `pages` pages at `vaddr` in space
+# `pml4`, then mark the space stale for every other CPU. `pages` 0 (or past
+# VMM_INVLPG_MAX) flushes its whole PCID. Without PCID this is the old
+# owner-only flush: a space that is not loaded here has no entries here.
+pub fn vmm_flush_space(pml4: u64, vaddr: u64, pages: u64)
+    if not g_pcid_enabled
+        if pml4 == vmm_get_current_pml4()
+            if pages == 0 or pages > VMM_INVLPG_MAX
+                vmm_flush_tlb_all()
+            else
+                var q: u64 = 0
+                while q < pages
+                    vmm_flush_tlb(vaddr + q * PAGE_SIZE)
+                    q = q + 1
+        return
+    let id: u32 = vmm_pcid_of(pml4)
+    if id == 0
+        # The kernel's space, or one loaded with a flushing CR3: a kernel
+        # half VA may be tagged under any PCID.
+        pcid_invpcid(INVPCID_ALL, 0, 0)
+        return
+    if pages == 0 or pages > VMM_INVLPG_MAX
+        pcid_invpcid(INVPCID_SINGLE, id, 0)
+    else
+        var q: u64 = 0
+        while q < pages
+            pcid_invpcid(INVPCID_INDIV, id, vaddr + q * PAGE_SIZE)
+            q = q + 1
+    vmm_pcid_changed(id)
+    vmm_pcid_synced(vmm_cpu(), id)
 
 # ============================================================================
 # Page Table Entry Access
@@ -551,6 +829,9 @@ pub fn vmm_map_page(vaddr: u64, paddr: u64, flags: u64) -> i32
     # (SMP_USER.md §3 "Mapping needs no message"). Replacing a present one,
     # or adding PTE_USER to a present upper entry above, does.
     if (old_leaf & PTE_PRESENT) != 0 or need_user != 0
+        # A replacement or permission change is stale on every CPU that has
+        # tagged this space (with PCID); the local flush is for this one.
+        vmm_pcid_changed(vmm_pcid_of(vmm_pml4_phys()))
         vmm_flush_tlb(vaddr)
 
     return 0
@@ -592,6 +873,7 @@ pub fn vmm_unmap_page(vaddr: u64) -> u64
 
     # Clear the entry
     vmm_set_entry(pt_phys, pti, 0)
+    vmm_pcid_changed(vmm_pcid_of(vmm_pml4_phys()))
     vmm_flush_tlb(vaddr)
 
     return paddr
@@ -972,6 +1254,11 @@ pub fn vmm_create_user_pml4() -> u64
         vmm_free_pml4(new_pml4)
         return 0
 
+    # Assign the PCID here, on the CPU that creates address spaces (the
+    # BSP), not lazily at the first switch: a process may first run on an
+    # AP (#4881), and the live table is only written on this side.
+    if g_pcid_enabled
+        vmm_pcid_assign(new_pml4)
     return new_pml4
 
 # True if any PML4 entry below the kernel half (index 256) is present.
@@ -994,15 +1281,22 @@ pub fn vmm_switch_pml4(pml4_phys: u64)
     volatile_store(@pc_active_pml4[c], pml4_phys)
     pc_edit_pml4[c] = pml4_phys
 
-    # Write to CR3 - this automatically flushes the TLB
+    # With PCID the load keeps every other space's entries (bit 63 set) and
+    # tags this one; this CPU's stale copy of the PCID is dropped first
+    # (pcid_cr3_for). Without PCID the bare load flushes, which is what the
+    # owner-side unmap relies on.
+    var cr3: u64 = pml4_phys
+    if g_pcid_enabled
+        cr3 = pcid_cr3_for(c, pml4_phys)
     asm x86_64:
-        movq {pml4_phys}, %rax
+        movq {cr3}, %rax
         movq %rax, %cr3
 
 # Load the kernel's PML4 on this CPU: a CPU that a process leaves for good
 # (exit, and from #4881 a forward or return) drops its space before it
-# publishes the move, so only the CPU a process is on holds its
-# translations (SMP_USER.md §3). A no-op when it is already loaded.
+# publishes the move. Without PCID that load flushes the space's
+# translations; with PCID they stay tagged and are invalidated by PCID on
+# the next change (SMP_USER.md §3). A no-op when it is already loaded.
 pub fn vmm_load_kernel_pml4()
     if pc_active_pml4[vmm_cpu()] != g_kernel_pml4_phys
         vmm_switch_pml4(g_kernel_pml4_phys)
@@ -1058,19 +1352,22 @@ pub fn vmm_map_page_in(pml4: u64, vaddr: u64, paddr: u64, flags: u64) -> i32
     return result
 
 # vmm_unmap_page in a specific page table: the frame that was mapped at
-# vaddr, or 0. The tables stay. It invlpgs only when `pml4` is loaded on
-# this CPU: one that is not has no TLB entries here (no PCID, no
-# PTE_GLOBAL). Another CPU that has it loaded is not reached: an unmap from
-# a space loaded elsewhere is a request to that CPU (mm/tlb.ritz).
+# vaddr, or 0. The tables stay. This CPU's TLB is flushed for the space
+# (vmm_flush_space): with PCID it may hold tagged entries here even when
+# `pml4` is not current, and the space is marked stale for every other CPU.
+# Another CPU that has it loaded is not reached: an unmap from a space
+# loaded elsewhere is a request to that CPU (mm/tlb.ritz).
 pub fn vmm_unmap_page_in(pml4: u64, vaddr: u64) -> u64
     let paddr: u64 = vmm_clear_leaf_in(pml4, vaddr)
-    if paddr != 0 and pml4 == vmm_get_current_pml4()
-        vmm_flush_tlb(vaddr)
+    if paddr != 0
+        vmm_flush_space(pml4, vaddr, 1)
     return paddr
 
 # Clear the present 4 KiB leaf at vaddr in `pml4`, with no TLB flush: the
-# frame it mapped, or 0 (nothing changed). The caller flushes where the
-# space is loaded (mm/tlb.ritz batches one invlpg per page, or a CR3 reload).
+# frame it mapped, or 0 (nothing changed). The space's PCID generation is
+# bumped, so any CPU that tagged it flushes at its next load; the caller
+# flushes where the space is live (mm/tlb.ritz batches one INVPCID per page,
+# or a whole PCID).
 pub fn vmm_clear_leaf_in(pml4: u64, vaddr: u64) -> u64
     let pt: u64 = match vmm_leaf_table_in(pml4, vaddr)
         Some(t) => t
@@ -1079,6 +1376,7 @@ pub fn vmm_clear_leaf_in(pml4: u64, vaddr: u64) -> u64
     if (pt_entry & PTE_PRESENT) == 0
         return 0
     vmm_set_entry(pt, vmm_pt_index(vaddr), 0)
+    vmm_pcid_changed(vmm_pcid_of(pml4))
     pt_entry & PTE_ADDR_MASK
 
 # The address just past the highest leaf mapped in the 512 GiB PML4 slot at
@@ -1159,8 +1457,7 @@ pub fn vmm_quarantine_page_in(pml4: u64, vaddr: u64) -> Option<u64>
     let paddr: u64 = match vmm_quarantine_leaf_in(pml4, vaddr)
         Some(p) => p
         None => return None
-    if pml4 == vmm_get_current_pml4()
-        vmm_flush_tlb(vaddr)
+    vmm_flush_space(pml4, vaddr, 1)
     Some(paddr)
 
 # vmm_quarantine_page_in with no TLB flush, as vmm_clear_leaf_in.
@@ -1253,6 +1550,9 @@ pub fn vmm_free_pml4(pml4: u64)
         klog_dec(loaded as i64)
         klog(": not freed\n")
         return
+    # Retire the space's PCID before its frames can be reused: entries still
+    # tagged with it are made stale for every CPU.
+    vmm_pcid_release(pml4)
     # First free all user pages
     vmm_free_user_pages(pml4)
 

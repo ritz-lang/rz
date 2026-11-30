@@ -699,10 +699,10 @@ Two more runs agree. At a 20 ms interval the medians are 694, 953, and 1021 µs.
 - **The levers**, in order:
   1. **Merge the driver and netd into one process.** The kernel-ring numbers bound this: 2 of the 4 switches go, worth about 50–100 µs of the 300 µs gap here.
   2. **Cut netd's syscalls per echo, and batch per wake-up.** This is the other half of the gap. At one echo in flight there is nothing to batch, so it would help throughput more than this test's latency.
-  3. **PCID.** It cannot be tested on this host, because the CPU QEMU exposes has no PCID.
+  3. **PCID.** It cannot be measured on this host, because the CPU QEMU exposes has no PCID. The mechanism landed under #4878 (tagged CR3, INVPCID invalidation, CPUID-gated with the plain-CR3 fallback; `SMP_USER.md` §3 "PCID"); a latency run on a PCID-capable host has not been made.
   4. **Polling on a dedicated core.**
 
-**Decision.** Whether a gap of about 300 µs (1.6–1.9× the guest's share) under nested KVM matters is Aaron's call, flagged on #4768. Decided 2026-11-27 (M2.9b, #4872). Lever 1 is D9, network drivers inside netd ("Drivers inside netd (D9)", #4875). Batching is #4876. Polling on a dedicated core is #4877, after APs run user processes (#4874). PCID is parked (#4878). Each landed lever adds its own dated entry here.
+**Decision.** Whether a gap of about 300 µs (1.6–1.9× the guest's share) under nested KVM matters is Aaron's call, flagged on #4768. Decided 2026-11-27 (M2.9b, #4872). Lever 1 is D9, network drivers inside netd ("Drivers inside netd (D9)", #4875). Batching is #4876. Polling on a dedicated core is #4877, after APs run user processes (#4874). PCID's mechanism landed (#4878); it is not yet measured. Each landed lever adds its own dated entry here.
 
 **UDP round-trip**: the next entry.
 

@@ -8,13 +8,20 @@
 # hold a space's translations. An unmap needs no broadcast shootdown: it
 # needs the owner to do it.
 #
+# With PCID (#4878) the CPU a process leaves keeps its tagged entries, so
+# "the owner" is no longer the only CPU that can hold them. The owner flushes
+# its copy of the space's PCID, and bumps the space's generation; any other
+# CPU drops its stale copy with INVPCID at the next load of the space
+# (mm/vmm.ritz vmm_switch_pml4). See mm/vmm.ritz's PCID block.
+#
 # - Owner-side unmap (tlb_unmap_on): the requester posts UNMAP{pid, pml4,
 #   va, pages} to the CPU the process is on. That CPU serves it at its next
-#   safe point (sync/mbox.ritz mbox_drain): it clears the leaves, then, if
-#   the space is loaded there, runs one invlpg per page up to
-#   TLB_INVLPG_MAX or reloads CR3 beyond that, then replies UNMAP_DONE. The
-#   requester waits for the reply and only then may give the frames back. A
-#   process on the requester's own CPU is unmapped locally.
+#   safe point (sync/mbox.ritz mbox_drain): it clears the leaves, then
+#   invalidates them in the space's PCID (one INVPCID per page up to
+#   TLB_INVLPG_MAX, or the whole PCID beyond that; invlpg/CR3 reload
+#   without PCID), then replies UNMAP_DONE. The requester waits for the
+#   reply and only then may give the frames back. A process on the
+#   requester's own CPU is unmapped locally.
 # - A move during the request is harmless: a process that forwards to the
 #   BSP after UNMAP was posted left its old CPU's CR3 before it posted the
 #   move, and cannot run anywhere until the waiting BSP has its UNMAP_DONE.
@@ -38,7 +45,7 @@ import arch.x86_64.tsc { deadline_after_us, deadline_passed }
 import arch.x86_64.cpu_map { MAX_CPUS, num_cpus, cpu_map_started }
 import sync.mbox { MboxMsg, MBOX_UNMAP, MBOX_UNMAP_DONE, MBOX_KERNEL_INVLPG, MBOX_KERNEL_INVLPG_DONE, mbox_msg, mbox_post, mbox_take, mbox_drop_stray, mbox_set_aside }
 import mm.pmm { PAGE_SIZE }
-import mm.vmm { vmm_clear_leaf_in, vmm_quarantine_leaf_in, vmm_get_current_pml4, vmm_unmap_kernel_page, vmm_flush_tlb, vmm_flush_tlb_all }
+import mm.vmm { vmm_clear_leaf_in, vmm_quarantine_leaf_in, vmm_flush_space, vmm_unmap_kernel_page, vmm_flush_tlb, vmm_flush_tlb_all, vmm_pcid_enabled }
 
 # The kernel's is arch/x86_64/percpu.ritz cpu_index.
 extern fn cpu_index() -> i32
@@ -57,9 +64,14 @@ const TLB_SLOW_US: u64 = 10000000   # 10 s
 # late one and is dropped. Only the BSP sends requests (§2).
 var tlb_request_id: u64 = 0
 
-# Flush `pages` pages from `vaddr` on this CPU: one invlpg each up to
-# TLB_INVLPG_MAX, else (or with `pages` 0) a CR3 reload.
+# Flush `pages` kernel-half pages from `vaddr` on this CPU. Without PCID:
+# one invlpg each up to TLB_INVLPG_MAX, else (or with `pages` 0) a CR3
+# reload. With PCID a kernel-half translation is copied into every address
+# space and may be tagged under any PCID, so every context is invalidated.
 fn tlb_flush_here(vaddr: u64, pages: u64)
+    if vmm_pcid_enabled()
+        vmm_flush_tlb_all()
+        return
     if pages == 0 or pages > TLB_INVLPG_MAX
         vmm_flush_tlb_all()
         return
@@ -69,9 +81,10 @@ fn tlb_flush_here(vaddr: u64, pages: u64)
         p = p + 1
 
 # The owner's side of UNMAP: clear (or quarantine) the `pages` leaves from
-# `vaddr` in `pml4`, then flush them if that space is loaded on this CPU (a
-# space that is not loaded here has no TLB entries here). How many leaves
-# changed.
+# `vaddr` in `pml4`, then flush the space (vmm_flush_space). With PCID this
+# CPU may hold its tagged entries even when it is not current, and every
+# other CPU is left a stale mark; without PCID it flushes only if `pml4` is
+# loaded here. How many leaves changed.
 fn tlb_unmap_here(pml4: u64, vaddr: u64, pages: u64, mode: u64) -> u64
     var changed: u64 = 0
     var p: u64 = 0
@@ -84,8 +97,8 @@ fn tlb_unmap_here(pml4: u64, vaddr: u64, pages: u64, mode: u64) -> u64
         else if vmm_clear_leaf_in(pml4, va) != 0
             changed = changed + 1
         p = p + 1
-    if changed != 0 and pml4 == vmm_get_current_pml4()
-        tlb_flush_here(vaddr, pages)
+    if changed != 0
+        vmm_flush_space(pml4, vaddr, pages)
     changed
 
 # sync/mbox.ritz's handler for UNMAP and KERNEL_INVLPG, on the owner (its

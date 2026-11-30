@@ -59,7 +59,10 @@
 # mtools, mkfs.vfat and xorriso are not needed.
 #
 # Usage: tools/test_tier1_boot.sh [native|grub|kvm|all]   (default: all)
-#        kvm: only the native ESP, under KVM (-accel kvm -cpu host). It
+#        kvm: only the native ESP, under KVM (-accel kvm -cpu host). The
+#             host CPU usually has PCID and INVPCID, so this is the run that
+#             exercises the tagged-TLB path (AGAST #4878): it also checks
+#             the mailbox round trip and the owner-side unmap verdicts. It
 #             requires the "sysret" self-test's non-canonical return RIP to
 #             fault in ring 0 ("... CS 8"): only an IRETQ that checks the RIP
 #             (KVM, hardware) takes #4610's syscall_exit_iret fixup, and TCG
@@ -809,12 +812,16 @@ mbox_round_trip() {
 # from a space it had loaded, on the BSP's UNMAP request, and saw a
 # kernel-half unmap (AGAST #4880, docs/SMP_USER.md §3, §6): per AP one
 # "[tlb] owner unmap OK: cpu K saw the unmap" and one "[tlb] kernel invlpg
-# OK: cpu K saw the unmap" line, K distinct, and no FAIL. At one CPU the
-# kernel must say "[tlb] no APs for the owner unmap" instead. At any count,
-# vmm_free_pml4's lazy-CR3 assert ("[vmm] vmm_free_pml4: ... still loaded")
-# must never fire: a CPU kept a space loaded that was being freed.
+# OK: cpu K saw the unmap" line, K distinct, and no FAIL. With PCID
+# (AGAST #4878) each AP must also pass "[tlb] lazy reload OK: cpu K saw the
+# unmap": it keeps tagged entries after it drops the space, and the
+# load-time generation check must drop them before it reads the remapped
+# page (without PCID the drop's CR3 load flushes and it passes too). At one
+# CPU the kernel must say "[tlb] no APs for the owner unmap" instead. At any
+# count, vmm_free_pml4's lazy-CR3 assert ("[vmm] vmm_free_pml4: ... still
+# loaded") must never fire: a CPU kept a space loaded that was being freed.
 tlb_owner_unmap() {
-    local want=$((SMP_NCPUS - 1)) owner kernel
+    local want=$((SMP_NCPUS - 1)) owner kernel lazy
     if grep -aq '\[vmm\] vmm_free_pml4: .* still loaded' "$WORK/$1.log"; then
         grep -a '\[vmm\] vmm_free_pml4' "$WORK/$1.log" | head -5
         echo "FAIL ($1): a PML4 was freed while a CPU still had it loaded"
@@ -835,12 +842,13 @@ tlb_owner_unmap() {
     fi
     owner="$(grep -aoE '\[tlb\] owner unmap OK: cpu [0-9]+ saw the unmap' "$WORK/$1.log" | sort -u | wc -l)"
     kernel="$(grep -aoE '\[tlb\] kernel invlpg OK: cpu [0-9]+ saw the unmap' "$WORK/$1.log" | sort -u | wc -l)"
-    if [ "$owner" = "$want" ] && [ "$kernel" = "$want" ]; then
-        echo "PASS ($1): all $want APs saw the owner-side unmap and the kernel-half one"
+    lazy="$(grep -aoE '\[tlb\] lazy reload OK: cpu [0-9]+ saw the unmap' "$WORK/$1.log" | sort -u | wc -l)"
+    if [ "$owner" = "$want" ] && [ "$kernel" = "$want" ] && [ "$lazy" = "$want" ]; then
+        echo "PASS ($1): all $want APs saw the owner-side unmap, the kernel-half one and the lazy reload"
         return 0
     fi
-    grep -a '\[tlb\]' "$WORK/$1.log" | head -5
-    echo "FAIL ($1): $owner (owner) and $kernel (kernel) of $want APs saw the unmap"
+    grep -a '\[tlb\]' "$WORK/$1.log" | head -8
+    echo "FAIL ($1): $owner (owner), $kernel (kernel) and $lazy (lazy) of $want APs passed"
     return 1
 }
 
@@ -929,6 +937,12 @@ if [ "$MODE" = kvm ]; then
     QEMU_CPU=host boot kvm "$WORK/esp-native" ",disable-legacy=on,queue-size=1024" \
         -accel kvm "${KVM_STORAGE[@]}" || rc=1
     boot_tests_passed kvm || rc=1
+    # The host CPU is where PCID/INVPCID can actually be enabled (AGAST
+    # #4878): the owner-side unmap and the kernel-half flush are the proof,
+    # and the mailbox round trip is what serves them. They run on every
+    # boot; check their verdicts here, where the tagged path is live.
+    mbox_round_trip kvm || rc=1
+    tlb_owner_unmap kvm || rc=1
     smp_user kvm || rc=1
     sysret_ring0 kvm || rc=1
     no_exception kvm || rc=1

@@ -27,7 +27,7 @@ import arch.x86_64.percpu { cpu_index }
 import sync.mbox { MboxMsg, MBOX_CALL, MBOX_CALL_DONE, MBOX_PING, MBOX_PONG, mbox_msg, mbox_post, mbox_take, mbox_set_aside }
 import drivers.nvme.nvme { nvme_ap_probe }
 import mm.pmm { PAGE_SIZE, pmm_alloc_page, pmm_free_page }
-import mm.vmm { PTE_WRITABLE, PTE_WRITE_THROUGH, PTE_CACHE_DISABLE, PHYSMAP_BASE, phys_to_virt, vmm_create_user_pml4, vmm_free_pml4, vmm_map_page, vmm_map_page_in, vmm_map_mmio, vmm_switch_pml4, vmm_load_kernel_pml4, vmm_pml4_loaded_on }
+import mm.vmm { PTE_WRITABLE, PTE_WRITE_THROUGH, PTE_CACHE_DISABLE, PHYSMAP_BASE, phys_to_virt, vmm_create_user_pml4, vmm_free_pml4, vmm_map_page, vmm_map_page_in, vmm_map_mmio, vmm_switch_pml4, vmm_load_kernel_pml4, vmm_pml4_loaded_on, vmm_pcid_enabled, vmm_pcid_of, vmm_pcid_stale }
 import mm.tlb { TLB_CLEAR, tlb_unmap_on, tlb_unmap_kernel_page }
 
 const AP_CALL_NVME: u32 = 1
@@ -36,6 +36,7 @@ const AP_CALL_TLB_LOAD_A: u32 = 2   # load the test PML4, map VA -> A, read A
 const AP_CALL_TLB_MAP_B: u32 = 3    # map VA -> B, read
 const AP_CALL_TLB_KREAD: u32 = 4    # read the kernel-half test VA
 const AP_CALL_TLB_DROP: u32 = 5     # load the kernel's PML4 again
+const AP_CALL_TLB_RELOAD: u32 = 6   # load the test PML4 again, read the VA
 
 # How long the BSP waits for an AP to finish one call, and for one AP's pings.
 const AP_CALL_TIMEOUT_US: u64 = 10000000   # 10 s
@@ -63,7 +64,7 @@ pub fn ap_call_run(kind: u32) -> i32
     var status: i32 = -1
     if kind == AP_CALL_NVME
         status = nvme_ap_probe()
-    else if kind >= AP_CALL_TLB_LOAD_A and kind <= AP_CALL_TLB_DROP
+    else if kind >= AP_CALL_TLB_LOAD_A and kind <= AP_CALL_TLB_RELOAD
         status = tlb_test_step(kind)
     if not was_on
         disable_interrupts()
@@ -189,12 +190,17 @@ pub fn ap_ping_all() -> i32
 # not present), and reads: B's marker only if the owner's invlpg dropped the
 # stale entry. Then the same for the kernel half: the AP reads a kernel VA
 # mapped to A, the BSP unmaps it with tlb_unmap_kernel_page (KERNEL_INVLPG
-# to every AP), maps it to B, and the AP must read B. Last, AP call DROP
-# loads the kernel's PML4 on the AP, and the test PML4 must be loaded
-# nowhere before vmm_free_pml4 frees it. Lines, per AP:
+# to every AP), maps it to B, and the AP must read B. Then the stale-mark
+# at the next load (AGAST #4878): the AP drops the space (DROP), the BSP
+# clears and remaps the VA, and the AP reloads it: with PCID it must flush
+# the tagged copy it kept when it dropped the space before it reads the new
+# frame. Last, AP call DROP loads the kernel's PML4 on the AP, and the test
+# PML4 must be loaded nowhere before vmm_free_pml4 frees it. Lines, per AP:
 #   [tlb] owner unmap OK: cpu N saw the unmap
 #   [tlb] kernel invlpg OK: cpu N saw the unmap
-# or "[tlb] owner unmap FAIL: cpu N <why>" ("[tlb] kernel invlpg FAIL: ...").
+#   [tlb] lazy reload OK: cpu N saw the unmap
+# or "[tlb] owner unmap FAIL: cpu N <why>" ("[tlb] kernel invlpg FAIL: ...",
+# "[tlb] lazy reload FAIL: ...").
 # With no AP: "[tlb] no APs for the owner unmap".
 #
 # The AP's steps use BSP-owned state (the test's globals below), lent for
@@ -250,6 +256,13 @@ fn tlb_test_step(kind: u32) -> i32
         return tlb_test_read(TLB_TEST_VA)
     if kind == AP_CALL_TLB_KREAD
         return tlb_test_read(tlb_kva)
+    if kind == AP_CALL_TLB_RELOAD
+        if not tlb_on_kernel_stack()
+            return TLB_STEP_LOW_STACK
+        # Loading the space again is where the PCID generation check runs
+        # (mm/vmm.ritz): a stale tagged entry must be flushed first.
+        vmm_switch_pml4(tlb_pml4)
+        return tlb_test_read(TLB_TEST_VA)
     vmm_load_kernel_pml4()
     TLB_STEP_OK
 
@@ -309,6 +322,41 @@ fn tlb_owner_unmap(cpu: i32) -> Option<StrView>
         return Some("cleared no leaf")
     tlb_ap_step(cpu, AP_CALL_TLB_MAP_B, TLB_MARK_B, TLB_MARK_A)
 
+# The stale mark at the next load on `cpu` (AGAST #4878): a CPU that tagged
+# a space keeps its entries after it drops it (with PCID). Another CPU
+# clears and remaps the test VA; the first must read the new frame only if
+# the load-time generation check flushed the tagged copy. Without PCID the
+# drop's CR3 load flushed it already, so this holds on both paths.
+#
+# Two checks, because a hypervisor may flush CR3 loads itself (one that
+# shadow-pages guest CR3 writes does), hiding a missing load-time flush from
+# the read:
+# the BSP reads the generation bookkeeping directly (mm/vmm.ritz pc_seen vs
+# pcid_gen), and the AP reads the frame. tlb_owner_unmap leaves the AP on the
+# test PML4 with VA -> B.
+fn tlb_lazy_reload(cpu: i32) -> Option<StrView>
+    if not tlb_step_ok(ap_call_status(cpu, AP_CALL_TLB_DROP))
+        return Some("did not drop the test PML4")
+    # The BSP is not the owner and has no entries here; the AP's copy is now
+    # stale but it will not serve this request.
+    if tlb_unmap_on(0, 0, tlb_pml4, TLB_TEST_VA, 1, TLB_CLEAR) != 1
+        return Some("cleared no leaf")
+    if vmm_map_page_in(tlb_pml4, TLB_TEST_VA, tlb_frame_a, PTE_WRITABLE) != 0
+        return Some("could not remap the test page")
+    # The bookkeeping: the clear/generation bump must leave the AP stale,
+    # and the AP's load must record the new generation (pcid_cr3_for's
+    # INVPCID + vmm_pcid_synced). Checked on any CPU, TLB or no TLB.
+    let q: u32 = vmm_pcid_of(tlb_pml4)
+    let tagged: bool = vmm_pcid_enabled() and q != 0
+    if tagged and not vmm_pcid_stale(cpu, q)
+        return Some("the remap left no stale mark")
+    match tlb_ap_step(cpu, AP_CALL_TLB_RELOAD, TLB_MARK_A, TLB_MARK_B)
+        Some(w) => return Some(w)
+        None => pass
+    if tagged and vmm_pcid_stale(cpu, q)
+        return Some("the load did not clear the stale mark")
+    None
+
 # The kernel-half unmap seen from `cpu`: None when it passed, else why not.
 fn tlb_kernel_invlpg(cpu: i32) -> Option<StrView>
     tlb_kva = vmm_map_mmio(tlb_frame_a, PAGE_SIZE)
@@ -344,6 +392,17 @@ fn tlb_selftest_one(cpu: i32) -> bool
 
     let owner: Option<StrView> = tlb_owner_unmap(cpu)
     tlb_verdict("owner unmap", cpu, owner)
+    # Before the kernel-half test: its KERNEL_INVLPG is an all-context flush
+    # on the AP (a kernel-half VA may be tagged under any PCID), which would
+    # wipe the very tagged entry the lazy check needs to find stale.
+    var stale: Option<StrView> = tlb_lazy_reload(cpu)
+    # Put the test PML4's one leaf back on frame B, whatever the lazy check
+    # left it as, so vmm_free_pml4 below frees B (with the tree) and frame A
+    # is freed explicitly.
+    let restore: i32 = vmm_map_page_in(tlb_pml4, TLB_TEST_VA, tlb_frame_b, PTE_WRITABLE)
+    if stale.is_none() and restore != 0
+        stale = Some("could not restore the test page")
+    tlb_verdict("lazy reload", cpu, stale)
     let kernel: Option<StrView> = tlb_kernel_invlpg(cpu)
     tlb_verdict("kernel invlpg", cpu, kernel)
 
@@ -361,7 +420,7 @@ fn tlb_selftest_one(cpu: i32) -> bool
         vmm_free_pml4(tlb_pml4)
         pmm_free_page(tlb_frame_a)
     tlb_pml4 = 0
-    owner.is_none() and kernel.is_none() and dropped
+    owner.is_none() and kernel.is_none() and stale.is_none() and dropped
 
 # The boot's owner-unmap test on every started AP (SMP_USER.md §6), after the
 # mailbox round trip. How many APs passed.

@@ -2,12 +2,13 @@
 
 mm/tlb.ritz unmaps from a process's space on the CPU the process is on: an
 UNMAP request to another CPU, or locally. The cross-CPU path needs real APs,
-so its proof is the `[tlb] owner unmap OK` / `[tlb] kernel invlpg OK` boot
-lines (arch/x86_64/apcall.ritz tlb_selftest_all, tools/test_tier1_boot.sh
-tlb_owner_unmap). The host program below runs the local path, the one every
-process takes until #4881. The source checks pin what the design relies on:
-no PTE_GLOBAL, every CR3 load recorded in PC_ACTIVE_PML4, and vmm_free_pml4
-refusing a PML4 that is still loaded.
+so its proof is the `[tlb] owner unmap OK` / `[tlb] kernel invlpg OK` /
+`[tlb] lazy reload OK` boot lines (arch/x86_64/apcall.ritz tlb_selftest_all,
+tools/test_tier1_boot.sh tlb_owner_unmap). The host program below runs the
+local path, the one every process takes until #4881. The source checks pin
+what the design relies on: no PTE_GLOBAL, every CR3 load recorded in
+PC_ACTIVE_PML4, and vmm_free_pml4 refusing a PML4 that is still loaded.
+PCID's tagged-TLB bookkeeping is in test_harland_pcid.py.
 """
 
 import re
@@ -162,11 +163,14 @@ def _pin_vmm_free_pml4_refuses_a_loaded_pml4():
     assert "return" in body[check:body.find("vmm_free_user_pages")]
 
 
-def _pin_owner_flushes_before_the_reply_and_only_where_loaded():
-    """The UNMAP_DONE is posted after tlb_serve returns (sync/mbox.ritz), and
-    the owner flushes only a space loaded on it."""
+def _pin_owner_flushes_before_the_reply():
+    """The UNMAP_DONE is posted after tlb_serve returns (sync/mbox.ritz). The
+    owner flushes through vmm_flush_space: with PCID (#4878) this CPU can
+    still hold the space's tagged entries when it is no longer current, so
+    the flush is no longer gated on `pml4 == vmm_get_current_pml4()`."""
     here = _fn_body(TLB_SRC.read_text(), "tlb_unmap_here")
-    assert "pml4 == vmm_get_current_pml4()" in here and "tlb_flush_here" in here
+    assert "vmm_flush_space(pml4, vaddr, pages)" in here
+    assert "vmm_get_current_pml4()" not in here
     handle = _fn_body((KERNEL_SRC / "sync" / "mbox.ritz").read_text(), "mbox_handle")
     serve = handle.find("tlb_serve(")
     assert serve != -1 and serve < handle.find("mbox_post(msg.from as i32, done)", serve)
@@ -178,7 +182,7 @@ SOURCE_PINS = [
     _pin_no_pte_global,
     _pin_every_cr3_load_goes_through_vmm_switch_pml4,
     _pin_vmm_free_pml4_refuses_a_loaded_pml4,
-    _pin_owner_flushes_before_the_reply_and_only_where_loaded,
+    _pin_owner_flushes_before_the_reply,
 ]
 
 
