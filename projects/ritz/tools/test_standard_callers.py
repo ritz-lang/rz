@@ -48,6 +48,10 @@ PROJECTS = RITZ_ROOT.parent
 
 PINS = {
     "angelo": 0,
+    # deckard: ritzlib.mapping's mmap_read x1 + munmap x2, lib/pack/reader.ritz.
+    # PackFile maps the .pack private read-only and owns the mapping; munmap is
+    # its parse-failure release and Drop (the pair of mmap_read, #5361).
+    "deckard": 3,
     # cryptosec: ritzlib.mapping's munmap x1, lib/ca_store.ritz
     # ca_store_destroy: the certificate arena is an mmap_anon mapping that
     # hands out *X509Certificate slots by bump allocation; munmap(span) is
@@ -143,8 +147,9 @@ RITZLIB_TEST_PINS = {
     # free(result.ptr) (the same exempt hand-off as strview_join2/3, AGAST
     # #4915): each test frees the view it took.
     "test_string_into_view.ritz": 6,
-    # ritzlib.mapping's mmap_shared / munmap: the mmap owner's own API.
-    "test_mapping.ritz": 7,
+    # ritzlib.mapping's mmap_read / mmap_shared / munmap: the mmap owner's own
+    # API, tested directly (#5361 added mmap_read's tests).
+    "test_mapping.ritz": 11,
     # spawn_env / spawn_env_merged (exempt: they own the argv/envp blocks),
     # plus spawn_env_inherit (newly exempt, #5106) tested three times: the
     # environment, inherited stderr and exit, and a missing command.
