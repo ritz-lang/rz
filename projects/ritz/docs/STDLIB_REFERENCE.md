@@ -158,6 +158,8 @@ itself.
     - [suggest](#suggest) - Edit distance and closest-match suggestions
     - [unicode](#unicode) - Character properties: category, identifiers, case, digits
     - [unicode_normalization](#unicode_normalization) - NFC, NFD, NFKC and NFKD normalization
+    - [unicode.grapheme](#unicodegrapheme) - Extended grapheme clusters (UAX #29)
+    - [unicode.width](#unicodewidth) - Terminal cell widths from East_Asian_Width
     - [utf16](#utf16) - UTF-16 code units, lone surrogates, and WTF-8
     - [elf](#elf) - ELF binary parsing
     - [endian](#endian) - Big- and little-endian integers in a byte buffer
@@ -5695,6 +5697,7 @@ in `ucd/16.0.0`. Code points are `u32`, as in `ritzlib.utf8`. Failures are
 | `full_upper` / `full_lower` / `full_title` | `fn(cp: u32) -> Mapping` | Full mappings (one to three code points) |
 | `case_fold` | `fn(cp: u32) -> Mapping` | Default full case folding (C + F) |
 | `decimal_digit` | `fn(cp: u32) -> Option<u8>` | The `Nd` decimal value, or `None` |
+| `in_ranges` | `fn(ranges: [Range], cp: u32) -> bool` | True when `cp` is inside one of the ascending runs |
 
 `GeneralCategory` and its `abbreviation()` are in `ritzlib.unicode_categories`
 and re-exported here. A `Mapping` has `len()` and `get(i)`; a simple mapping
@@ -5754,6 +5757,64 @@ fn test_unicode_normalization_example() -> i32
     assert not is_normalized(decomposed.as_view(), NormalizationForm.Nfc), "not NFC"
     let ascii: String = nfkc("①")
     assert ascii.eq("1"), "a compatibility character folds to ASCII"
+    0
+```
+
+### unicode.grapheme
+
+**Module**: `ritzlib.unicode.grapheme`
+
+Extended grapheme clusters (UAX #29) over UTF-8 text, zero copy: each cluster
+is a `StrView` into the caller's text. `graphemes(text)` returns a
+`GraphemeIter`; `next()` yields the next cluster or `None` at the end. The
+Unicode 16.0.0 rules keep emoji ZWJ sequences, regional-indicator flag pairs,
+Hangul jamo syllables and Indic conjuncts together. `grapheme_class(cp)` is
+the `GraphemeClass` (the `Grapheme_Cluster_Break` value; `Other` when
+unlisted) of one code point.
+
+```ritz
+import ritzlib.unicode.grapheme { GraphemeIter, graphemes }
+import ritzlib.unicode_tables { GraphemeClass }
+import ritzlib.strview { StrView }
+
+[[test]]
+fn test_grapheme_example() -> i32
+    var it: GraphemeIter = graphemes("á🇺🇸")
+    var n: i64 = 0
+    loop
+        match it.next()
+            Some(_) =>
+                n += 1
+            None => break
+    assert n == 2, "a plus a combining mark, then a flag"
+    assert grapheme_class(0x0D) == GraphemeClass.CR, "CR is its own class"
+    0
+```
+
+### unicode.width
+
+**Module**: `ritzlib.unicode.width`
+
+Terminal cell widths, 0/1/2, from `East_Asian_Width`. `char_width(cp)` counts
+one code point: combining marks (`Mn`, `Me`) and control or format characters
+(`Cc`, `Cf`) are 0, `W` and `F` are 2, ambiguous `A` is 1, and the rest is 1.
+`char_width_cjk` counts `A` as 2 instead. `str_width(text)` and
+`str_width_cjk(text)` sum by grapheme cluster, so a combining mark adds no
+cell and an emoji ZWJ sequence or a flag is one glyph. A cluster is as wide
+as its widest code point; a pair of regional indicators is two cells.
+
+```ritz
+import ritzlib.unicode.width { char_width, char_width_cjk, str_width }
+
+[[test]]
+fn test_width_example() -> i32
+    assert char_width(0x41) == 1, "A is one cell"
+    assert char_width(0x0301) == 0, "a combining mark adds none"
+    assert char_width(0x4E00) == 2, "a CJK ideograph is two"
+    assert char_width(0x00A1) == 1, "an ambiguous mark is narrow by default"
+    assert char_width_cjk(0x00A1) == 2, "and wide in a CJK context"
+    assert str_width("á") == 1, "one letter and its mark"
+    assert str_width("🇺🇸") == 2, "a flag is one double-width glyph"
     0
 ```
 

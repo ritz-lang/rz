@@ -92,6 +92,12 @@ RITZLIB_ALLOWLIST = {
     "btree.ritz": "the ordered map and set for Deckard's tree entries, "
                   "references in order and index (BT1, AGAST #5228); its first "
                   "production importer lands with Deckard",
+    "unicode/grapheme.ritz": "UAX #29 extended grapheme clusters for "
+                             "Buddhafinger's cursor and Deckard's columns (#5253, "
+                             "epic #5183); their first importers land with them",
+    "unicode/width.ritz": "terminal cell widths for Buddhafinger's cursor and "
+                          "Deckard's diff/stat alignment (#5253, epic #5183); "
+                          "their first importers land with them",
     "math/exp.ritz": "the f64 exp/log API; its first production importer "
                      "lands with the interpreters",
     "math/pow.ritz": "the f64 x^y API; its first production importer "

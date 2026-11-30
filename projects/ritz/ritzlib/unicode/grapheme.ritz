@@ -1,0 +1,182 @@
+# ritzlib/unicode/grapheme.ritz - extended grapheme clusters (UAX #29).
+#
+# Extended grapheme cluster boundaries over UTF-8 text, zero copy: each
+# cluster is a view into the caller's text. The rules are UAX #29's GB1..GB13
+# and GB999 for Unicode 16.0.0, so emoji ZWJ sequences (GB11), regional
+# indicator flag pairs (GB12, GB13) and Indic conjuncts (GB9c) stay together.
+#
+#     var it = graphemes(text)
+#     loop
+#         match it.next()
+#             Some(cluster) => ...
+#             None => break
+#
+# The property tables are ritzlib.unicode_tables' generated ones.
+
+import ritzlib.option { Option }
+import ritzlib.span { span_from_strview }
+import ritzlib.strview { StrView }
+import ritzlib.unicode { in_ranges }
+import ritzlib.unicode_tables
+import ritzlib.utf8 { Utf8Unit, utf8_unit_at }
+
+# The class of `cp` among the ascending, disjoint `ranges`; Other in a gap.
+fn find_gcb(ranges: [GcbRange], cp: u32) -> GraphemeClass
+    var lo: i64 = 0
+    var hi: i64 = ranges.len - 1
+    var found: i64 = -1
+    while lo <= hi
+        let mid: i64 = lo + (hi - lo) / 2
+        if ranges[mid].start <= cp
+            found = mid
+            lo = mid + 1
+        else
+            hi = mid - 1
+    if found < 0
+        return GraphemeClass.Other
+    if cp > ranges[found].end
+        return GraphemeClass.Other
+    ranges[found].cls
+
+# The Grapheme_Cluster_Break class of `cp`; Other when no run lists it.
+pub fn grapheme_class(cp: u32) -> GraphemeClass
+    find_gcb(@GCB_RANGES, cp)
+
+fn is_extended_pictographic(cp: u32) -> bool
+    in_ranges(@EXTENDED_PICTOGRAPHIC, cp)
+
+fn is_incb_consonant(cp: u32) -> bool
+    in_ranges(@INCB_CONSONANT, cp)
+
+fn is_incb_extend(cp: u32) -> bool
+    in_ranges(@INCB_EXTEND, cp)
+
+fn is_incb_linker(cp: u32) -> bool
+    in_ranges(@INCB_LINKER, cp)
+
+# GB11's look-back chain: an Extended_Pictographic, any Extend marks after it,
+# then a ZWJ.
+enum EmojiChain
+    None
+    Pictograph
+    Zwj
+
+# GB9c's look-back chain: an InCB Consonant, then Extend/Linker marks once a
+# Linker has appeared.
+enum IncbChain
+    None
+    Consonant
+    Linker
+
+# The state of the cluster built so far, for the rules that look back more
+# than one code point: GB11's chain, GB9c's chain and GB12/GB13's run of
+# regional indicators.
+struct State
+    ri: i64              # consecutive regional indicators ending at the last
+    emoji: EmojiChain
+    incb: IncbChain
+
+impl State
+    fn new() -> State
+        State { ri: 0, emoji: EmojiChain.None, incb: IncbChain.None }
+
+    # The state after `cp` follows the sequence it currently describes.
+    fn push(self: @&State, cp: u32)
+        let cls: GraphemeClass = grapheme_class(cp)
+        if cls == GraphemeClass.Regional_Indicator
+            self.ri += 1
+        else
+            self.ri = 0
+        if is_extended_pictographic(cp)
+            self.emoji = EmojiChain.Pictograph
+        else if cls == GraphemeClass.Extend and self.emoji == EmojiChain.Pictograph
+            pass
+        else if cls == GraphemeClass.ZWJ and self.emoji == EmojiChain.Pictograph
+            self.emoji = EmojiChain.Zwj
+        else
+            self.emoji = EmojiChain.None
+        if is_incb_consonant(cp)
+            self.incb = IncbChain.Consonant
+        else if is_incb_linker(cp) and self.incb != IncbChain.None
+            self.incb = IncbChain.Linker
+        else if is_incb_extend(cp) and self.incb != IncbChain.None
+            pass
+        else
+            self.incb = IncbChain.None
+
+# True for a class that breaks a cluster on either side (GB4, GB5).
+fn is_line_break(cls: GraphemeClass) -> bool
+    cls == GraphemeClass.Control or cls == GraphemeClass.CR or cls == GraphemeClass.LF
+
+# GB6..GB8: a Hangul jamo syllable stays together.
+fn hangul_joins(a: GraphemeClass, b: GraphemeClass) -> bool
+    if a == GraphemeClass.L
+        if b == GraphemeClass.L or b == GraphemeClass.V or b == GraphemeClass.LV
+            return true
+        return b == GraphemeClass.LVT
+    if a == GraphemeClass.LV or a == GraphemeClass.V
+        return b == GraphemeClass.V or b == GraphemeClass.T
+    if a == GraphemeClass.LVT or a == GraphemeClass.T
+        return b == GraphemeClass.T
+    false
+
+# True when UAX #29 puts a boundary between `prev`, whose sequence `state`
+# describes, and `next`. The rules are checked in their numbered order.
+fn should_break(prev: u32, next: u32, state: @State) -> bool
+    let a: GraphemeClass = grapheme_class(prev)
+    let b: GraphemeClass = grapheme_class(next)
+    if a == GraphemeClass.CR and b == GraphemeClass.LF
+        return false
+    if is_line_break(a) or is_line_break(b)
+        return true
+    if hangul_joins(a, b)
+        return false
+    if b == GraphemeClass.Extend or b == GraphemeClass.ZWJ
+        return false
+    if b == GraphemeClass.SpacingMark
+        return false
+    if a == GraphemeClass.Prepend
+        return false
+    if state.incb == IncbChain.Linker and is_incb_consonant(next)
+        return false
+    if state.emoji == EmojiChain.Zwj and is_extended_pictographic(next)
+        return false
+    if a == GraphemeClass.Regional_Indicator and b == GraphemeClass.Regional_Indicator
+        if state.ri % 2 == 1
+            return false
+    true
+
+# Walk the extended grapheme clusters of `text` in order.
+pub struct GraphemeIter
+    text: StrView
+    at: i64
+
+impl GraphemeIter
+    # Iterate the clusters of `text`.
+    pub fn new(text: StrView) -> GraphemeIter
+        GraphemeIter { text: text, at: 0 }
+
+    # The next cluster, or None at the end. The view borrows `text`.
+    pub fn next(self: @&GraphemeIter) -> Option<StrView>
+        if self.at >= self.text.len
+            return None
+        let start: i64 = self.at
+        let bytes: [u8] = span_from_strview(self.text)
+        let first: Utf8Unit = utf8_unit_at(bytes, start)
+        var state: State = State.new()
+        state.push(first.cp)
+        var prev: u32 = first.cp
+        var at: i64 = start + first.len
+        while at < self.text.len
+            let unit: Utf8Unit = utf8_unit_at(bytes, at)
+            if should_break(prev, unit.cp, @state)
+                break
+            state.push(unit.cp)
+            prev = unit.cp
+            at += unit.len
+        self.at = at
+        Some(self.text.slice(start, at))
+
+# The extended grapheme clusters of `text`.
+pub fn graphemes(text: StrView) -> GraphemeIter
+    GraphemeIter.new(text)
