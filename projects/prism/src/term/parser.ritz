@@ -1,0 +1,209 @@
+# A VT/ANSI byte parser: bytes in, actions out.
+#
+# The parser knows nothing of a screen. It turns the byte stream into the
+# printable characters, C0 controls, two-byte escapes and CSI commands a
+# screen applies (term/screen.ritz). UTF-8 is decoded here, so a codepoint
+# outside printable ASCII arrives as one REPLACEMENT. Unknown or malformed
+# sequences produce no action: their bytes are never shown as text.
+
+import ritzlib.option { Option }
+
+const ESC: u8 = 27
+const BEL: u8 = 7
+const MAX_PARAMS: i64 = 16
+# A digit run longer than this cannot be a useful parameter; stop growing.
+const PARAM_CAP: i64 = 1000000
+
+# The glyph for a codepoint the 1-bit face cannot draw.
+pub const REPLACEMENT: u8 = '?'
+
+# One CSI command: its final byte, a private marker ('?', '>', '=' and '<'
+# before the parameters; 0 for none), and its parameters in order.
+pub struct Csi
+    final_byte: u8
+    private_marker: u8
+    params: [16]i64
+    count: i64
+
+# What one byte completed.
+pub enum Action
+    Print(u8)
+    Control(u8)
+    Esc(u8)
+    Csi(Csi)
+
+enum State
+    Ground
+    Esc
+    Csi
+    Osc
+    OscEsc
+    Charset
+    Utf8
+
+# The parser's position in the stream. One per screen; feed it bytes in order.
+pub struct Parser
+    state: State
+    params: [16]i64
+    count: i64
+    cur: i64
+    has_cur: bool
+    private_marker: u8
+    codepoint: u32
+    need: i64
+    min_codepoint: u32
+
+# A parser at the start of the stream.
+pub fn parser_new() -> Parser
+    Parser {
+        state: State.Ground,
+        params: [0; 16],
+        count: 0,
+        cur: 0,
+        has_cur: false,
+        private_marker: 0,
+        codepoint: 0,
+        need: 0,
+        min_codepoint: 0
+    }
+
+impl Parser
+    # Feed one byte: the action it completes, or None while a sequence is open.
+    pub fn feed(self: @&Parser, b: u8) -> Option<Action>
+        match self.state
+            State.Ground => self.ground(b)
+            State.Esc => self.after_esc(b)
+            State.Csi => self.csi(b)
+            State.Osc => self.osc(b)
+            State.OscEsc => self.osc_esc(b)
+            State.Charset => self.charset(b)
+            State.Utf8 => self.utf8(b)
+
+    fn ground(self: @&Parser, b: u8) -> Option<Action>
+        if b == ESC
+            self.state = State.Esc
+            return None
+        if b < 0x20
+            return Some(Action.Control(b))
+        if b == 0x7F
+            return None
+        if b < 0x80
+            return Some(Action.Print(b))
+        if b >= 0xC2 and b <= 0xDF
+            self.utf8_start((b & 0x1F) as u32, 1, 0x80)
+            return None
+        if b >= 0xE0 and b <= 0xEF
+            self.utf8_start((b & 0x0F) as u32, 2, 0x800)
+            return None
+        if b >= 0xF0 and b <= 0xF4
+            self.utf8_start((b & 0x07) as u32, 3, 0x10000)
+            return None
+        Some(Action.Print(REPLACEMENT))
+
+    fn utf8_start(self: @&Parser, seed: u32, need: i64, min_codepoint: u32)
+        self.state = State.Utf8
+        self.codepoint = seed
+        self.need = need
+        self.min_codepoint = min_codepoint
+
+    fn utf8(self: @&Parser, b: u8) -> Option<Action>
+        if b < 0x80 or b > 0xBF
+            self.state = State.Ground
+            return Some(Action.Print(REPLACEMENT))
+        self.codepoint = (self.codepoint << 6) | ((b & 0x3F) as u32)
+        self.need -= 1
+        if self.need > 0
+            return None
+        self.state = State.Ground
+        let cp: u32 = self.codepoint
+        if cp < self.min_codepoint or cp > 0x10FFFF
+            return Some(Action.Print(REPLACEMENT))
+        if cp >= 0xD800 and cp <= 0xDFFF
+            return Some(Action.Print(REPLACEMENT))
+        if cp >= 0x20 and cp <= 0x7E
+            return Some(Action.Print(cp as u8))
+        Some(Action.Print(REPLACEMENT))
+
+    fn after_esc(self: @&Parser, b: u8) -> Option<Action>
+        self.state = State.Ground
+        if b == '['
+            self.begin_csi()
+            return None
+        if b == ']' or b == 'P' or b == 'X' or b == '^' or b == '_'
+            self.state = State.Osc
+            return None
+        if b == '(' or b == ')' or b == '*' or b == '+'
+            self.state = State.Charset
+            return None
+        if b == '-' or b == '.' or b == '/' or b == '#'
+            self.state = State.Charset
+            return None
+        Some(Action.Esc(b))
+
+    fn charset(self: @&Parser, _b: u8) -> Option<Action>
+        self.state = State.Ground
+        None
+
+    fn osc(self: @&Parser, b: u8) -> Option<Action>
+        if b == BEL
+            self.state = State.Ground
+        else if b == ESC
+            self.state = State.OscEsc
+        None
+
+    fn osc_esc(self: @&Parser, b: u8) -> Option<Action>
+        if b == '\\'
+            self.state = State.Ground
+        else
+            self.state = State.Osc
+        None
+
+    fn begin_csi(self: @&Parser)
+        self.state = State.Csi
+        self.count = 0
+        self.cur = 0
+        self.has_cur = false
+        self.private_marker = 0
+
+    fn csi(self: @&Parser, b: u8) -> Option<Action>
+        if b == ESC
+            self.state = State.Esc
+            return None
+        if b < 0x20
+            return Some(Action.Control(b))
+        if b >= '0' and b <= '9'
+            if self.cur < PARAM_CAP
+                self.cur = self.cur * 10 + ((b - '0') as i64)
+            self.has_cur = true
+            return None
+        if b == ';'
+            self.push_param()
+            return None
+        if b == '?' or b == '>' or b == '=' or b == '<'
+            self.private_marker = b
+            return None
+        if b >= 0x20 and b <= 0x2F
+            return None
+        if b >= 0x40 and b <= 0x7E
+            if self.has_cur
+                self.push_param()
+            let command: Csi = Csi {
+                final_byte: b,
+                private_marker: self.private_marker,
+                params: self.params,
+                count: self.count
+            }
+            self.state = State.Ground
+            self.count = 0
+            self.cur = 0
+            self.has_cur = false
+            self.private_marker = 0
+            return Some(Action.Csi(command))
+        None
+
+    fn push_param(self: @&Parser)
+        if self.count < MAX_PARAMS
+            self.params[self.count] = self.cur
+            self.count += 1
+        self.cur = 0
+        self.has_cur = false
