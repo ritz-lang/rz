@@ -388,6 +388,17 @@ ritzlib-tests-ritz1: ritz1-bootstrap
 	cd ../.. && ./rz test ritz/ritzlib/tests --compiler ritz1_bootstrap $(GATE_J)
 	cd ../.. && ./rz test ritz/ritzlib/tests --compiler ritz1_selfhosted $(GATE_J)
 
+# The enum-layout differential (AGAST #5383): ritz0 and ritz1_selfhosted must
+# agree on the payload-layout corpus under tools/enum_layout/, and neither may
+# store a scalar where a payload aggregate belongs (#5336, #5341).  It links
+# and runs real binaries, so it needs clang, a built ritz1_selfhosted and the
+# runtime start object; this target builds the latter two.  Without clang the
+# pytest skips, so the target is non-gating only on a host that cannot link.
+.PHONY: enum-layout-diff
+enum-layout-diff: ritz1-bootstrap
+	@$(MAKE) -C runtime ritz_start.x86_64.o
+	@$(PYTHON) -m pytest -q tools/test_enum_layout_diff.py
+
 # Every workspace package built by ritz1 (AGAST #4272) and ritz1_selfhosted
 # (#4317): goal 2 of the self-hosting loop, "ritz1 builds every package ritz0
 # builds".  --all, not a list, so a new package is covered the day it lands;
