@@ -1,0 +1,498 @@
+# ast: z8's syntax tree, as node enums in one arena.
+#
+# A parse builds a tree of `Node` values in an `Ast`. A node refers to another
+# by `NodeId`, a small copy-type handle, so moving the tree never invalidates
+# a reference and no node holds a raw pointer. Text is a `StrView`: an
+# identifier views the source, and a decoded literal views the `Ast`'s text
+# pool. Both must outlive the `Ast`.
+#
+# The handle carries a generation. Freeing a node retires the generation its
+# handle held, so a stale handle resolves to `None` instead of to the node
+# that reuses the slot; the generational slab is `ritzlib.arena`.
+#
+# Nodes for a variable number of children (`Program`'s statements, a call's
+# arguments) carry a `ChildRun`: a range of one `Ast`-owned children vector.
+# `child` and `child_count` walk either kind, so the parser and the validator
+# need no per-variant traversal.
+
+import ritzlib.arena { Arena, Handle, handle }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.ptr { ptr_read }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+# A handle to one node of an `Ast`: an index and the generation its slot must
+# still hold. Copy; store and pass it freely.
+pub struct NodeId
+    index: i64
+    generation: i64
+
+impl NodeId
+    # The arena slot this handle names.
+    pub fn index(self: @NodeId) -> i64
+        self.index
+
+    # The generation its slot must hold for the handle to resolve.
+    pub fn generation(self: @NodeId) -> i64
+        self.generation
+
+# A binary operator. Every operator binds its two operands; precedence is the
+# parser's, not this enum's.
+pub enum BinOp
+    Add
+    Subtract
+    Multiply
+    Divide
+    Remainder
+    Exponentiate
+    Equal
+    NotEqual
+    StrictEqual
+    StrictNotEqual
+    Less
+    LessEqual
+    Greater
+    GreaterEqual
+    ShiftLeft
+    ShiftRight
+    ShiftRightUnsigned
+    BitAnd
+    BitOr
+    BitXor
+    LogicalAnd
+    LogicalOr
+    Nullish
+    In
+    Instanceof
+
+# A unary operator that is not `++`/`--`.
+pub enum UnOp
+    Negate
+    Plus
+    Not
+    BitNot
+    Typeof
+    Void
+    Delete
+
+# `++` or `--`.
+pub enum UpdateOp
+    Increment
+    Decrement
+
+# Where a `++`/`--` operator stands relative to its operand.
+pub enum UpdateFixity
+    Prefix
+    Postfix
+
+# An assignment operator: `=`, or a compound form that reads the target too.
+pub enum AssignOp
+    Assign
+    Add
+    Subtract
+    Multiply
+    Divide
+    Remainder
+    Exponentiate
+    ShiftLeft
+    ShiftRight
+    ShiftRightUnsigned
+    BitAnd
+    BitOr
+    BitXor
+    LogicalAnd
+    LogicalOr
+    Nullish
+
+# How a `var`/`let`/`const` declaration binds its names.
+pub enum VarKind
+    Var
+    Let
+    Const
+
+# What a function node is: a declaration with a name, a function expression,
+# or an arrow function whose body may be an expression.
+pub enum FunctionKind
+    Declaration
+    Expression
+    Arrow
+
+# A run of child handles in the `Ast`'s children vector. Copy; it names a
+# range, it does not own it.
+pub struct ChildRun
+    start: i64
+    count: i64
+
+# What a function node is: its kind, name, parameter run and body.
+pub struct FunctionData
+    kind: FunctionKind
+    name: Option<StrView>           # a view into the source; None if anonymous
+    params: ChildRun
+    body: NodeId                    # a Block, or a concise arrow's expression
+
+# A `for` header and body; a part is absent when its clause is.
+pub struct ForData
+    init: Option<NodeId>
+    test: Option<NodeId>
+    update: Option<NodeId>
+    body: NodeId
+
+# A `try` statement: its block and the optional handler and finalizer.
+pub struct TryData
+    block: NodeId
+    handler: Option<NodeId>         # a Catch
+    finalizer: Option<NodeId>       # a Block
+
+# One node of the syntax tree. A variant carries only the data its production
+# has; every reference to another node is a `NodeId`.
+pub enum Node
+    # Expressions
+    NumberLiteral(f64)
+    BigIntLiteral(StrView)          # the digits, a view into the source
+    StringLiteral(StrView)          # decoded text, a view into the text pool
+    BooleanLiteral(bool)
+    NullLiteral
+    UndefinedLiteral
+    Identifier(StrView)             # a view into the source
+    This
+    Binary(BinOp, NodeId, NodeId)   # operator, left, right
+    Unary(UnOp, NodeId)
+    Update(UpdateOp, UpdateFixity, NodeId)  # operator, fixity, operand
+    Assignment(AssignOp, NodeId, NodeId)   # target, value
+    Call(NodeId, ChildRun)          # callee, arguments
+    Member(NodeId, StrView)         # object, the property name after `.`
+    Index(NodeId, NodeId)           # object, computed key
+    ArrayLiteral(ChildRun)          # elements
+    ObjectLiteral(ChildRun)         # Property and Spread children
+    Property(NodeId, NodeId)        # key, value
+    Spread(NodeId)
+    Conditional(NodeId, NodeId, NodeId)    # test, consequent, alternate
+    Function(FunctionData)
+
+    # Statements
+    Program(ChildRun)               # the root's statements
+    Block(ChildRun)                 # statements
+    ExpressionStatement(NodeId)
+    EmptyStatement
+    VariableDeclaration(VarKind, ChildRun)  # VariableDeclarator children
+    VariableDeclarator(NodeId, Option<NodeId>)  # target, initializer
+    If(NodeId, NodeId, Option<NodeId>)  # test, consequent, alternate
+    For(ForData)
+    While(NodeId, NodeId)           # test, body
+    DoWhile(NodeId, NodeId)         # body, test
+    Return(Option<NodeId>)
+    Throw(NodeId)
+    Try(TryData)
+    Catch(NodeId, NodeId)           # parameter, body
+
+# Text an `Ast` made and owns: a decoded string literal, for example. A `Vec`
+# frees its buffer, not its elements, so the pool drops each `String` itself.
+# The views it hands out stay valid while the pool lives: moving a `String`
+# into the vector does not move its bytes.
+struct TextPool
+    texts: Vec<String>
+
+impl Drop for TextPool
+    fn drop(self: @&TextPool)
+        let base: *String = self.texts.as_ptr()
+        let n: i64 = self.texts.len
+        self.texts.len = 0
+        for i in 0..n
+            let text: String = ptr_read<String>(base + i)
+
+impl TextPool
+    fn keep(self: @&TextPool, text: String) -> StrView
+        self.texts.push(text)
+        let kept: *String = self.texts.get_ptr(self.texts.len - 1)
+        kept.as_view()
+
+# One parsed program: every node and every owned literal, plus the source the
+# nodes' views point into. The source must outlive the `Ast`.
+pub struct Ast
+    nodes: Arena<Node>
+    children: Vec<NodeId>       # the runs ChildRun names
+    texts: TextPool
+    source: StrView             # views in nodes point here; caller owns it
+
+# An empty tree over `source`.
+pub fn ast_new(source: StrView) -> Ast
+    var nodes: Arena<Node> = Arena.new()
+    Ast {
+        nodes: nodes,
+        children: vec_new<NodeId>(),
+        texts: TextPool { texts: vec_new<String>() },
+        source: source
+    }
+
+# The arena handle a `NodeId` names.
+fn handle_of(id: NodeId) -> Handle<Node>
+    handle<Node>(id.index, id.generation)
+
+# 1 when `child` is present, 0 otherwise, for counting optional children.
+fn present(child: Option<NodeId>) -> i64
+    match child
+        Some(_) => 1
+        None => 0
+
+impl Ast
+    # Add `node` and return its handle. Reuses a freed slot with a new
+    # generation, so old handles to that slot stay dead.
+    pub fn add(self: @&Ast, node: Node) -> NodeId
+        let added: Handle<Node> = self.nodes.alloc(node)
+        NodeId { index: added.index(), generation: added.generation() }
+
+    # Remove the node `id` names and hand it back to the caller. None when the
+    # handle was already freed or its slot reused.
+    pub fn free(self: @&Ast, id: NodeId) -> Option<Node>
+        self.nodes.free(handle_of(id))
+
+    # The node `id` names, or None once its handle is freed. The value is a
+    # copy: a `Node` holds only copy types.
+    pub fn node(self: @Ast, id: NodeId) -> Option<Node>
+        match self.nodes.get(handle_of(id))
+            Some(node) => Some(*node)
+            None => None
+
+    # How many live nodes the tree holds.
+    pub fn len(self: @Ast) -> i64
+        self.nodes.len()
+
+    # The source the tree was parsed from; its node views point into it.
+    pub fn source(self: @Ast) -> StrView
+        self.source
+
+    # Move `text` into the tree's text pool and return a view of it. The view
+    # lives as long as the `Ast`.
+    pub fn keep_text(self: @&Ast, text: String) -> StrView
+        self.texts.keep(text)
+
+    # Append `ids` as one child run and return the range. The run is the
+    # children of a variable-arity node, in source order.
+    pub fn add_children(self: @&Ast, ids: [NodeId]) -> ChildRun
+        let start: i64 = self.children.len
+        for id in ids
+            self.children.push(id)
+        ChildRun { start: start, count: ids.len }
+
+    # How many children `id` declares: the fixed operands of its production
+    # plus, for a variable-arity node, its run. A freed handle has none.
+    pub fn child_count(self: @Ast, id: NodeId) -> i64
+        let node: Node = match self.node(id)
+            Some(found) => found
+            None => return 0
+        match node
+            NumberLiteral(_) => 0
+            BigIntLiteral(_) => 0
+            StringLiteral(_) => 0
+            BooleanLiteral(_) => 0
+            NullLiteral => 0
+            UndefinedLiteral => 0
+            Identifier(_) => 0
+            This => 0
+            Binary(_, _, _) => 2
+            Unary(_, _) => 1
+            Update(_, _, _) => 1
+            Assignment(_, _, _) => 2
+            Call(_, args) => 1 + args.count
+            Member(_, _) => 1
+            Index(_, _) => 2
+            ArrayLiteral(run) => run.count
+            ObjectLiteral(run) => run.count
+            Property(_, _) => 2
+            Spread(_) => 1
+            Conditional(_, _, _) => 3
+            Function(data) =>
+                data.params.count + 1
+            Program(run) => run.count
+            Block(run) => run.count
+            ExpressionStatement(_) => 1
+            EmptyStatement => 0
+            VariableDeclaration(_, run) => run.count
+            VariableDeclarator(_, init) =>
+                match init
+                    Some(_) => 2
+                    None => 1
+            If(_, _, alternate) =>
+                match alternate
+                    Some(_) => 3
+                    None => 2
+            For(data) =>
+                present(data.init) + present(data.test) + present(data.update) + 1
+            While(_, _) => 2
+            DoWhile(_, _) => 2
+            Return(value) =>
+                match value
+                    Some(_) => 1
+                    None => 0
+            Throw(_) => 1
+            Try(data) =>
+                1 + present(data.handler) + present(data.finalizer)
+            Catch(_, _) => 2
+
+    # The `at`th child of `id`, in source order, or None past the last one.
+    pub fn child(self: @Ast, id: NodeId, at: i64) -> Option<NodeId>
+        if at < 0
+            return None
+        let node: Node = match self.node(id)
+            Some(found) => found
+            None => return None
+        match node
+            Binary(_, left, right) =>
+                match at
+                    0 => Some(left)
+                    1 => Some(right)
+                    _ => None
+            Unary(_, operand) =>
+                if at == 0
+                    return Some(operand)
+                None
+            Update(_, _, operand) =>
+                if at == 0
+                    return Some(operand)
+                None
+            Assignment(_, target, value) =>
+                match at
+                    0 => Some(target)
+                    1 => Some(value)
+                    _ => None
+            Call(callee, args) =>
+                if at == 0
+                    return Some(callee)
+                self.run_child(args, at - 1)
+            Member(object, _) =>
+                if at == 0
+                    return Some(object)
+                None
+            Index(object, key) =>
+                match at
+                    0 => Some(object)
+                    1 => Some(key)
+                    _ => None
+            ArrayLiteral(run) => self.run_child(run, at)
+            ObjectLiteral(run) => self.run_child(run, at)
+            Property(key, value) =>
+                match at
+                    0 => Some(key)
+                    1 => Some(value)
+                    _ => None
+            Spread(operand) =>
+                if at == 0
+                    return Some(operand)
+                None
+            Conditional(test, consequent, alternate) =>
+                match at
+                    0 => Some(test)
+                    1 => Some(consequent)
+                    2 => Some(alternate)
+                    _ => None
+            Function(data) =>
+                if at < data.params.count
+                    return self.run_child(data.params, at)
+                if at == data.params.count
+                    return Some(data.body)
+                None
+            Program(run) => self.run_child(run, at)
+            Block(run) => self.run_child(run, at)
+            ExpressionStatement(expression) =>
+                if at == 0
+                    return Some(expression)
+                None
+            EmptyStatement => None
+            VariableDeclaration(_, run) => self.run_child(run, at)
+            VariableDeclarator(target, init) =>
+                if at == 0
+                    return Some(target)
+                if at == 1
+                    match init
+                        Some(value) => return Some(value)
+                        None => pass
+                None
+            If(test, consequent, alternate) =>
+                match at
+                    0 => Some(test)
+                    1 => Some(consequent)
+                    2 => alternate
+                    _ => None
+            For(data) =>
+                let has_init: i64 = present(data.init)
+                let has_test: i64 = present(data.test)
+                let has_update: i64 = present(data.update)
+                let test_at: i64 = has_init
+                let update_at: i64 = test_at + has_test
+                let body_at: i64 = update_at + has_update
+                if at == 0 and has_init == 1
+                    return data.init
+                if at == test_at and has_test == 1
+                    return data.test
+                if at == update_at and has_update == 1
+                    return data.update
+                if at == body_at
+                    return Some(data.body)
+                None
+            While(test, body) =>
+                match at
+                    0 => Some(test)
+                    1 => Some(body)
+                    _ => None
+            DoWhile(body, test) =>
+                match at
+                    0 => Some(body)
+                    1 => Some(test)
+                    _ => None
+            Return(value) =>
+                if at == 0
+                    return value
+                None
+            Throw(argument) =>
+                if at == 0
+                    return Some(argument)
+                None
+            Try(data) =>
+                let has_handler: i64 = present(data.handler)
+                if at == 0
+                    return Some(data.block)
+                if at == 1 and has_handler == 1
+                    return data.handler
+                if at == (1 + has_handler) and present(data.finalizer) == 1
+                    return data.finalizer
+                None
+            Catch(parameter, body) =>
+                match at
+                    0 => Some(parameter)
+                    1 => Some(body)
+                    _ => None
+            NumberLiteral(_) => None
+            BigIntLiteral(_) => None
+            StringLiteral(_) => None
+            BooleanLiteral(_) => None
+            Identifier(_) => None
+            NullLiteral | UndefinedLiteral | This => None
+
+    # The number of nodes on the longest path from `id` down to a leaf. A leaf
+    # is 1 and a freed handle is 0; the parser caps this to bound recursion
+    # on untrusted source.
+    pub fn depth(self: @Ast, id: NodeId) -> i64
+        if self.node(id).is_none()
+            return 0
+        var deepest: i64 = 0
+        let count: i64 = self.child_count(id)
+        for at in 0..count
+            match self.child(id, at)
+                Some(child_id) =>
+                    let child_depth: i64 = self.depth(child_id)
+                    if child_depth > deepest
+                        deepest = child_depth
+                None => pass
+        1 + deepest
+
+    # The `at`th handle of a run. A run from another tree, or one that has
+    # outgrown the children vector, resolves to None rather than indexing out
+    # of bounds.
+    fn run_child(self: @Ast, run: ChildRun, at: i64) -> Option<NodeId>
+        if at < 0 or at >= run.count
+            return None
+        let index: i64 = run.start + at
+        if index < 0 or index >= self.children.len
+            return None
+        Some(self.children.get(index))
