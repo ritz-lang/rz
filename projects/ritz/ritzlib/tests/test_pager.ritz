@@ -1,69 +1,226 @@
-# ritzlib.pager: our stdout sent through a pager program.
+# ritzlib.pager: stdout through a pager program.
 #
-# The harness has no terminal, so the tests use Pager.spawn, the forced form
-# that skips the terminal policy. `cat` echoes what we print back to the
-# capture pipe; `true` exits before reading, so the writer must see EPIPE
-# (with SIGPIPE ignored) instead of dying on the signal. Each body runs under
-# testlib's capture: a forked child with stdout and stderr on pipes.
+# The harness has no terminal, so these tests call Pager.open_with, which
+# takes the policy's inputs (the command line, whether stdout is a TTY, and
+# the child's environment) instead of reading them from the process. A fake
+# pager is a shell script written to a sandbox path and made executable:
+# a script records the argv or the environment it got, `wc` counts a stream,
+# and one that exits at once makes the writer see EPIPE.
+#
+# Each body runs under testlib's capture: a forked child whose stdout and
+# stderr are pipes, so "goes straight to stdout" is the capture's stdout.
 
-import ritzlib.fd
-import ritzlib.errno
-import ritzlib.io
+import ritzlib.fs { write_file, chmod, unlink }
 import ritzlib.pager
 import ritzlib.span
-import ritzlib.testlib
+import ritzlib.strview { StrView }
+import ritzlib.string { String, string_from }
+import ritzlib.testlib { capture, sandbox_path }
 
-const E_INVAL: i32 = 22
+# A fake pager whose body is `body`, executable, under a sandbox path named
+# partly by `tag` so tests do not collide.
+fn fake_pager(body: StrView, tag: StrView) -> String
+    let path: String = sandbox_path("pager", tag)
+    match write_file(path.as_view(), body)
+        Ok(_) => pass
+        Err(_) => pass
+    match chmod(path.as_view(), 493)
+        Ok(_) => pass
+        Err(_) => pass
+    path
 
-# Print through a forced `cat` pager, pty-less: the bytes come back out of
-# the pager's stdout, which is this child's capture pipe.
-fn cat_pager_body() -> i32
-    match Pager.spawn("cat")
-        Ok(p) =>
-            var pager: Pager = p
-            if not pager.active()
-                return 2
-            prints("hello pager\n")
-            # dropped here: EOF to cat, wait, and our stdout is restored
-        Err(_) =>
-            return 1
-    # after the drop: straight to the capture pipe, not into cat
-    prints("after pager\n")
+fn remove(path: @String)
+    match unlink(path.as_view())
+        Ok(_) => pass
+        Err(_) => pass
+
+# A pager that lists the arguments after its own name, one per line.
+const ARGV_PAGER: StrView = "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done\n"
+
+# Start the pager with `args` appended to its path, as a shell would split them.
+fn command_with(script: @String, args: StrView) -> String
+    var cmd: String = string_from(script.as_view())
+    cmd.push(' ')
+    cmd.push_str(args)
+    cmd
+
+fn open_non_tty_body() -> i32
+    let env: [1]StrView = ["PATH=/usr/bin:/bin"]
+    let script: String = fake_pager("#!/bin/sh\nprintf 'pager ran\\n'\n", "non-tty")
+    var pager: Pager = Pager.open_with(script.as_view(), false, @env)
+    if pager.active()
+        return 2
+    match pager.write(span_from_strview("direct\n"))
+        Ok(_) => pass
+        Err(_) => return 3
+    remove(@script)
+    if pager.finish() != 0
+        return 4
     0
 
 [[test]]
-fn test_pager_cat_into_a_pipe_reaches_its_output() -> i32
-    match capture(cat_pager_body)
+fn test_a_non_tty_writes_straight_to_stdout() -> i32
+    match capture(open_non_tty_body)
         Ok(c) =>
             assert c.status.success()
-            assert buf_eq(c.output(), span_from_strview("hello pager\nafter pager\n"))
+            assert buf_eq(c.output(), span_from_strview("direct\n"))
+            assert c.err_output().len == 0
         Err(_) =>
             assert false, "fork"
     0
 
-# The pager has gone before we write: the writes fail with EPIPE and the
-# process survives, rather than dying on SIGPIPE. A 4096-byte block into a
-# pipe nobody reads fails at once; the loop tolerates the pipe being drained
-# before `true` exits.
-fn early_exit_body() -> i32
-    match Pager.spawn("true")
-        Ok(p) =>
-            var pager: Pager = p
-            var out: Fd = fd_stdout()
-            var buf: [4096]u8
-            let block: Span<u8> = span_from_ptr<u8>(@buf[0], 4096)
-            for _ in 0..1000
-                match out.write_all(block)
-                    Ok(_) => pass
-                    Err(e) => match e
-                        Pipe => return 0
-                        _ => return 2
-            return 3
-        Err(_) =>
-            return 1
+fn open_body() -> i32
+    var pager: Pager = Pager.open()
+    if pager.active()
+        return 2
+    match pager.write(span_from_strview("direct\n"))
+        Ok(_) => pass
+        Err(_) => return 3
+    if pager.finish() != 0
+        return 4
+    0
 
 [[test]]
-fn test_pager_writer_sees_a_broken_pipe_when_the_pager_exits() -> i32
+fn test_open_without_a_terminal_pages_nothing() -> i32
+    match capture(open_body)
+        Ok(c) =>
+            assert c.status.success()
+            assert buf_eq(c.output(), span_from_strview("direct\n"))
+            assert c.err_output().len == 0
+        Err(_) =>
+            assert false, "fork"
+    0
+
+fn argv_body() -> i32
+    let env: [1]StrView = ["PATH=/usr/bin:/bin"]
+    let script: String = fake_pager(ARGV_PAGER, "argv")
+    let cmd: String = command_with(@script, "\"two words\" -R")
+    var pager: Pager = Pager.open_with(cmd.as_view(), true, @env)
+    if not pager.active()
+        remove(@script)
+        return 2
+    let status: i32 = pager.finish()
+    remove(@script)
+    if status != 0
+        return 3
+    0
+
+[[test]]
+fn test_the_pager_gets_an_argv_not_a_shell_string() -> i32
+    match capture(argv_body)
+        Ok(c) =>
+            assert c.status.success()
+            assert buf_eq(c.output(), span_from_strview("two words\n-R\n"))
+        Err(_) =>
+            assert false, "fork"
+    0
+
+fn env_default_body() -> i32
+    let env: [1]StrView = ["PATH=/usr/bin:/bin"]
+    let script: String = fake_pager("#!/bin/sh\nprintf '%s\\n' \"${LESS-unset}\"\n", "less-default")
+    var pager: Pager = Pager.open_with(script.as_view(), true, @env)
+    if not pager.active()
+        remove(@script)
+        return 2
+    let status: i32 = pager.finish()
+    remove(@script)
+    if status != 0
+        return 3
+    0
+
+[[test]]
+fn test_less_frx_is_set_when_the_caller_has_none() -> i32
+    match capture(env_default_body)
+        Ok(c) =>
+            assert c.status.success()
+            assert buf_eq(c.output(), span_from_strview("FRX\n"))
+        Err(_) =>
+            assert false, "fork"
+    0
+
+fn env_kept_body() -> i32
+    let env: [2]StrView = ["PATH=/usr/bin:/bin", "LESS=caller"]
+    let script: String = fake_pager("#!/bin/sh\nprintf '%s\\n' \"${LESS-unset}\"\n", "less-kept")
+    var pager: Pager = Pager.open_with(script.as_view(), true, @env)
+    if not pager.active()
+        remove(@script)
+        return 2
+    let status: i32 = pager.finish()
+    remove(@script)
+    if status != 0
+        return 3
+    0
+
+[[test]]
+fn test_the_callers_less_is_left_alone() -> i32
+    match capture(env_kept_body)
+        Ok(c) =>
+            assert c.status.success()
+            assert buf_eq(c.output(), span_from_strview("caller\n"))
+        Err(_) =>
+            assert false, "fork"
+    0
+
+fn ten_mib_body() -> i32
+    let env: [1]StrView = ["PATH=/usr/bin:/bin"]
+    let script: String = fake_pager("#!/bin/sh\n/usr/bin/wc -c\n", "ten-mib")
+    var pager: Pager = Pager.open_with(script.as_view(), true, @env)
+    if not pager.active()
+        remove(@script)
+        return 2
+    var block: [65536]u8
+    for i in 0..65536
+        block[i] = 120
+    # 160 blocks of 64 KiB is 10 MiB, streamed from one fixed buffer.
+    for _ in 0..160
+        match pager.write(span_from_ptr<u8>(@block[0], 65536))
+            Ok(_) => pass
+            Err(_) =>
+                remove(@script)
+                return 3
+    let status: i32 = pager.finish()
+    remove(@script)
+    if status != 0
+        return 4
+    0
+
+[[test]]
+fn test_ten_mib_streams_in_bounded_chunks() -> i32
+    match capture(ten_mib_body)
+        Ok(c) =>
+            assert c.status.success()
+            assert buf_eq(c.output(), span_from_strview("10485760\n"))
+        Err(_) =>
+            assert false, "fork"
+    0
+
+fn early_exit_body() -> i32
+    let env: [1]StrView = ["PATH=/usr/bin:/bin"]
+    let script: String = fake_pager("#!/bin/sh\nexit 0\n", "early-exit")
+    var pager: Pager = Pager.open_with(script.as_view(), true, @env)
+    if not pager.active()
+        remove(@script)
+        return 2
+    var block: [65536]u8
+    for i in 0..65536
+        block[i] = 120
+    # The pager reads nothing and exits; once its end is closed each write is
+    # EPIPE. write turns that into Ok, so nothing here fails and SIGPIPE did
+    # not kill the process.
+    for _ in 0..16
+        match pager.write(span_from_ptr<u8>(@block[0], 65536))
+            Ok(_) => pass
+            Err(_) =>
+                remove(@script)
+                return 3
+    let status: i32 = pager.finish()
+    remove(@script)
+    if status != 0
+        return 4
+    0
+
+[[test]]
+fn test_a_pager_that_exits_early_is_not_an_error() -> i32
     match capture(early_exit_body)
         Ok(c) =>
             assert c.status.success()
@@ -71,28 +228,86 @@ fn test_pager_writer_sees_a_broken_pipe_when_the_pager_exits() -> i32
             assert false, "fork"
     0
 
-[[test]]
-fn test_start_declines_a_command_that_cannot_page() -> i32
-    match Pager.start("cat")
-        Ok(p) =>
-            var cat_pager: Pager = p
-            assert not cat_pager.active()
-        Err(_) =>
-            assert false, "start cat"
-    match Pager.start("   ")
-        Ok(p) =>
-            var empty_pager: Pager = p
-            assert not empty_pager.active()
-        Err(_) =>
-            assert false, "start empty"
+fn exit_status_body() -> i32
+    let env: [1]StrView = ["PATH=/usr/bin:/bin"]
+    let script: String = fake_pager("#!/bin/sh\nexit 3\n", "exit-status")
+    var pager: Pager = Pager.open_with(script.as_view(), true, @env)
+    if not pager.active()
+        remove(@script)
+        return 2
+    let status: i32 = pager.finish()
+    remove(@script)
+    if status != 3
+        return 3
     0
 
 [[test]]
-fn test_spawn_with_an_empty_command_is_invalid() -> i32
-    match Pager.spawn("")
-        Ok(p) =>
-            var pager: Pager = p
-            assert false, "an empty pager command starts nothing"
-        Err(e) =>
-            assert e.code() == E_INVAL
+fn test_finish_returns_the_pagers_exit_status() -> i32
+    match capture(exit_status_body)
+        Ok(c) =>
+            assert c.status.success()
+        Err(_) =>
+            assert false, "fork"
     0
+
+fn fallback_body() -> i32
+    let env: [1]StrView = ["PATH=/usr/bin:/bin"]
+    var pager: Pager = Pager.open_with("/x", true, @env)
+    if pager.active()
+        return 2
+    match pager.write(span_from_strview("fallback\n"))
+        Ok(_) => pass
+        Err(_) => return 3
+    if pager.finish() != 0
+        return 4
+    0
+
+[[test]]
+fn test_a_pager_that_cannot_start_warns_and_writes_stdout() -> i32
+    match capture(fallback_body)
+        Ok(c) =>
+            assert c.status.success()
+            assert buf_eq(c.output(), span_from_strview("fallback\n"))
+            assert buf_eq(c.err_output(),
+                span_from_strview("warning: pager '/x' failed: ENOENT; writing to stdout\n"))
+        Err(_) =>
+            assert false, "fork"
+    0
+
+fn declines_body(cmd: StrView) -> i32
+    let env: [1]StrView = ["PATH=/usr/bin:/bin"]
+    var pager: Pager = Pager.open_with(cmd, true, @env)
+    if pager.active()
+        return 2
+    match pager.write(span_from_strview("plain\n"))
+        Ok(_) => pass
+        Err(_) => return 3
+    if pager.finish() != 0
+        return 4
+    0
+
+[[test]]
+fn test_cat_declines_to_page() -> i32
+    match capture(declines_cat_body)
+        Ok(c) =>
+            assert c.status.success()
+            assert buf_eq(c.output(), span_from_strview("plain\n"))
+        Err(_) =>
+            assert false, "fork"
+    0
+
+[[test]]
+fn test_an_empty_command_declines_to_page() -> i32
+    match capture(declines_empty_body)
+        Ok(c) =>
+            assert c.status.success()
+            assert buf_eq(c.output(), span_from_strview("plain\n"))
+        Err(_) =>
+            assert false, "fork"
+    0
+
+fn declines_cat_body() -> i32
+    declines_body("cat")
+
+fn declines_empty_body() -> i32
+    declines_body("   ")
