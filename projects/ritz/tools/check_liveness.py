@@ -112,6 +112,12 @@ RITZLIB_ALLOWLIST = {
     "btree.ritz": "the ordered map and set for Deckard's tree entries, "
                   "references in order and index (BT1, AGAST #5228); its first "
                   "production importer lands with Deckard",
+    "unicode/grapheme.ritz": "UAX #29 extended grapheme clusters for "
+                             "Buddhafinger's cursor and Deckard's columns (#5253, "
+                             "epic #5183); their first importers land with them",
+    "unicode/width.ritz": "terminal cell widths for Buddhafinger's cursor and "
+                          "Deckard's diff/stat alignment (#5253, epic #5183); "
+                          "their first importers land with them",
     "bigint.ritz": "general-purpose arbitrary-precision integers for Rythoz "
                    "(epic #5182); its first production importer lands with Rythoz",
     "rand.ritz": "seedable PRNGs for Rythoz's random module, z8's Math.random "

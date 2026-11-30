@@ -157,6 +157,8 @@ pub fn main() -> i32
 | `toml.ritz` | `ritzlib.toml` | TOML 1.0 core parser: toml_parse(StrView) -> Result<TomlDocument, TomlError> |
 | `tty.ritz` | `ritzlib.tty` | Terminal detection and whether output should carry colour |
 | `unicode.ritz` | `ritzlib.unicode` | Unicode character properties. |
+| `unicode/grapheme.ritz` | `ritzlib.unicode.grapheme` | extended grapheme clusters (UAX #29). |
+| `unicode/width.ritz` | `ritzlib.unicode.width` | terminal cell widths from East_Asian_Width. |
 | `unicode_categories.ritz` | `ritzlib.unicode_categories` | Unicode General_Category values. |
 | `unicode_normalization.ritz` | `ritzlib.unicode_normalization` | Unicode normalization: NFC, NFD, NFKC, NFKD. |
 | `unicode_tables.ritz` | `ritzlib.unicode_tables` | generated Unicode properties from UCD 16.0.0. |
