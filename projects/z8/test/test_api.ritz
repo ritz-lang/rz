@@ -1,0 +1,476 @@
+# test_api: the embedder boundary — Host fakes, realms, handles and natives.
+#
+# A FakeHost records what the engine asks of the outside world and answers a
+# fixed clock, so the tests decide what the host does without an OS. A
+# FailingHost returns each of the four host errors in turn.
+
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+import ritzlib.string { String, string_new }
+
+import lib.api {
+    Engine, Fault, Goal, Host, HostError, NativeCall, NativeFunction,
+    NativeResult, RealmId, TimerId, ValueHandle, config_default, engine_new
+}
+
+# ============================================================================
+# Fakes
+# ============================================================================
+
+# A host that records console writes, answers a fixed clock, hands out timer
+# ids from a counter and fetches a module source that names the request.
+struct FakeHost
+    console: String
+    now: f64
+    scheduled: i64
+    last_delay: i64
+    fetched: i64
+
+fn fake_host() -> FakeHost
+    FakeHost {
+        console: string_new(),
+        now: 1000.0,
+        scheduled: 0,
+        last_delay: 0,
+        fetched: 0
+    }
+
+impl FakeHost
+    # What the engine has written to the console, back to back.
+    fn console_text(self: @FakeHost) -> StrView
+        self.console.as_view()
+
+impl Host for FakeHost
+    fn write_console(self: @&FakeHost, text: StrView) -> Result<(), HostError>
+        let pushed = self.console.push_str(text)
+        Ok(())
+
+    fn now_ms(self: @FakeHost) -> Result<f64, HostError>
+        Ok(self.now)
+
+    fn schedule_timer(self: @&FakeHost, delay_ms: i64) -> Result<TimerId, HostError>
+        self.last_delay = delay_ms
+        let id = TimerId.new(self.scheduled)
+        self.scheduled = self.scheduled + 1
+        Ok(id)
+
+    fn fetch_module(self: @&FakeHost, specifier: StrView,
+                    referrer: StrView) -> Result<String, HostError>
+        self.fetched = self.fetched + 1
+        var source: String = string_new()
+        format_into(@&source, "// {referrer} -> {specifier}\n")
+        Ok(source)
+
+# A host whose every operation fails, naming the operation that failed.
+struct FailingHost
+
+impl Host for FailingHost
+    fn write_console(self: @&FailingHost, text: StrView) -> Result<(), HostError>
+        Err(HostError.Console)
+
+    fn now_ms(self: @FailingHost) -> Result<f64, HostError>
+        Err(HostError.Clock)
+
+    fn schedule_timer(self: @&FailingHost, delay_ms: i64) -> Result<TimerId, HostError>
+        Err(HostError.Timer)
+
+    fn fetch_module(self: @&FailingHost, specifier: StrView,
+                    referrer: StrView) -> Result<String, HostError>
+        Err(HostError.Fetch)
+
+# ============================================================================
+# Helpers
+# ============================================================================
+
+# Whether the engine still honours `handle`.
+fn handle_is_live(engine: @Engine<FakeHost>, handle: ValueHandle) -> bool
+    match engine.validate(handle)
+        Ok(_) => true
+        Err(_) => false
+
+# A native that hands its receiver back unchanged.
+fn native_this(call: NativeCall) -> NativeResult
+    NativeResult.Value(call.this)
+
+# A native that throws its receiver.
+fn native_throw(call: NativeCall) -> NativeResult
+    NativeResult.Throw(call.this)
+
+# A native that returns its receiver only when it got exactly one argument.
+fn native_argc(call: NativeCall) -> NativeResult
+    if call.args.len == 1
+        NativeResult.Value(call.this)
+    else
+        NativeResult.Throw(call.this)
+
+# A native that reports an engine fault.
+fn native_fault(call: NativeCall) -> NativeResult
+    NativeResult.EngineFault(Fault.StaleHandle)
+
+# ============================================================================
+# Host
+# ============================================================================
+
+[[test]]
+fn test_fake_host_records_console_writes() -> i32
+    var host = fake_host()
+    match host.write_console("hello ")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the fake console accepts"
+    match host.write_console("world")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the fake console accepts"
+    assert host.console_text().eq("hello world"), "the writes are recorded in order"
+    0
+
+[[test]]
+fn test_fake_host_supplies_a_fixed_clock() -> i32
+    let host = fake_host()
+    match host.now_ms()
+        Ok(t) =>
+            assert t == 1000.0, "the fixed clock"
+        Err(_) =>
+            assert false, "the fake clock reads"
+    0
+
+[[test]]
+fn test_fake_host_hands_out_increasing_timer_ids() -> i32
+    var host = fake_host()
+    let zero = match host.schedule_timer(25)
+        Ok(t) => t
+        Err(_) =>
+            assert false, "the fake schedules"
+            return 1
+    let one = match host.schedule_timer(50)
+        Ok(t) => t
+        Err(_) =>
+            assert false, "the fake schedules"
+            return 1
+    assert zero.index() == 0, "the first timer id"
+    assert one.index() == 1, "the second timer id"
+    assert host.last_delay == 50, "the last delay is recorded"
+    0
+
+[[test]]
+fn test_fake_host_fetches_a_module_source() -> i32
+    var host = fake_host()
+    let source = match host.fetch_module("mod.js", "main.js")
+        Ok(s) => s
+        Err(_) =>
+            assert false, "the fake fetches"
+            return 1
+    assert source.eq("// main.js -> mod.js\n"), "the source names the request"
+    assert host.fetched == 1, "one fetch"
+    0
+
+[[test]]
+fn test_each_failing_host_operation_names_its_error() -> i32
+    var host = FailingHost {}
+    match host.write_console("x")
+        Ok(_) =>
+            assert false, "this host never writes"
+        Err(e) =>
+            match e
+                Console => pass
+                Clock | Timer | Fetch =>
+                    assert false, "the console error"
+    match host.now_ms()
+        Ok(_) =>
+            assert false, "this host has no clock"
+        Err(e) =>
+            match e
+                Clock => pass
+                Console | Timer | Fetch =>
+                    assert false, "the clock error"
+    match host.schedule_timer(5)
+        Ok(_) =>
+            assert false, "this host never schedules"
+        Err(e) =>
+            match e
+                Timer => pass
+                Console | Clock | Fetch =>
+                    assert false, "the timer error"
+    match host.fetch_module("a", "b")
+        Ok(_) =>
+            assert false, "this host never fetches"
+        Err(e) =>
+            match e
+                Fetch => pass
+                Console | Clock | Timer =>
+                    assert false, "the module error"
+    0
+
+# ============================================================================
+# Engine: realms and the host seam
+# ============================================================================
+
+[[test]]
+fn test_a_new_engine_owns_one_realm() -> i32
+    var engine: Engine<FakeHost> = match engine_new(fake_host(), config_default())
+        Ok(e) => e
+        Err(_) =>
+            assert false, "a default config builds an engine"
+            return 1
+    assert engine.realm_count() == 1, "one realm to start"
+    assert engine.default_realm().index() == 0, "the default realm is the first"
+    0
+
+[[test]]
+fn test_adding_a_realm_gives_it_a_new_id() -> i32
+    var engine: Engine<FakeHost> = match engine_new(fake_host(), config_default())
+        Ok(e) => e
+        Err(_) =>
+            assert false, "a default config builds an engine"
+            return 1
+    let second: RealmId = engine.add_realm()
+    assert engine.realm_count() == 2, "a second realm"
+    assert second.index() == 1, "the second realm's id"
+    assert second.index() != engine.default_realm().index(), "the ids differ"
+    0
+
+[[test]]
+fn test_engine_refuses_a_zero_heap() -> i32
+    let built: Result<Engine<FakeHost>, Fault> = engine_new(fake_host(),
+        config_default().with_max_heap_bytes(0))
+    match built
+        Ok(_) =>
+            assert false, "a zero heap is refused"
+        Err(f) =>
+            match f
+                InvalidConfig => pass
+                StaleHandle =>
+                    assert false, "not a handle fault"
+    0
+
+[[test]]
+fn test_engine_refuses_a_zero_stack() -> i32
+    let built: Result<Engine<FakeHost>, Fault> = engine_new(fake_host(),
+        config_default().with_max_stack_depth(0))
+    match built
+        Ok(_) =>
+            assert false, "a zero stack is refused"
+        Err(f) =>
+            match f
+                InvalidConfig => pass
+                StaleHandle =>
+                    assert false, "not a handle fault"
+    0
+
+[[test]]
+fn test_engine_refuses_negative_regexp_steps() -> i32
+    let built: Result<Engine<FakeHost>, Fault> = engine_new(fake_host(),
+        config_default().with_max_regexp_steps(-1))
+    match built
+        Ok(_) =>
+            assert false, "a negative regexp budget is refused"
+        Err(f) =>
+            match f
+                InvalidConfig => pass
+                StaleHandle =>
+                    assert false, "not a handle fault"
+    0
+
+[[test]]
+fn test_a_module_goal_config_builds_an_engine() -> i32
+    let built: Result<Engine<FakeHost>, Fault> = engine_new(fake_host(),
+        config_default().with_goal(Goal.Module))
+    match built
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a module goal is a usable choice"
+    0
+
+[[test]]
+fn test_engine_console_write_reaches_its_host() -> i32
+    var engine: Engine<FakeHost> = match engine_new(fake_host(), config_default())
+        Ok(e) => e
+        Err(_) =>
+            assert false, "a default config builds an engine"
+            return 1
+    match engine.write_console("hello")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the fake console accepts"
+    assert engine.host().console_text().eq("hello"), "the host saw the text"
+    0
+
+[[test]]
+fn test_engine_clock_read_reaches_its_host() -> i32
+    let engine: Engine<FakeHost> = match engine_new(fake_host(), config_default())
+        Ok(e) => e
+        Err(_) =>
+            assert false, "a default config builds an engine"
+            return 1
+    match engine.now_ms()
+        Ok(t) =>
+            assert t == 1000.0, "the fixed clock"
+        Err(_) =>
+            assert false, "the fake clock reads"
+    0
+
+# ============================================================================
+# Value handles
+# ============================================================================
+
+[[test]]
+fn test_a_new_handle_is_live() -> i32
+    var engine: Engine<FakeHost> = match engine_new(fake_host(), config_default())
+        Ok(e) => e
+        Err(_) =>
+            assert false, "a default config builds an engine"
+            return 1
+    let h: ValueHandle = engine.new_handle(engine.default_realm())
+    assert handle_is_live(@engine, h), "a new handle resolves"
+    0
+
+[[test]]
+fn test_a_released_handle_is_rejected() -> i32
+    var engine: Engine<FakeHost> = match engine_new(fake_host(), config_default())
+        Ok(e) => e
+        Err(_) =>
+            assert false, "a default config builds an engine"
+            return 1
+    let h: ValueHandle = engine.new_handle(engine.default_realm())
+    match engine.release(h)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a live handle releases"
+    assert not handle_is_live(@engine, h), "a released handle is dead"
+    match engine.validate(h)
+        Ok(_) =>
+            assert false, "a released handle is rejected"
+        Err(f) =>
+            match f
+                StaleHandle => pass
+                InvalidConfig =>
+                    assert false, "not a config fault"
+    0
+
+[[test]]
+fn test_a_reused_slot_keeps_the_old_handle_dead() -> i32
+    var engine: Engine<FakeHost> = match engine_new(fake_host(), config_default())
+        Ok(e) => e
+        Err(_) =>
+            assert false, "a default config builds an engine"
+            return 1
+    let realm: RealmId = engine.default_realm()
+    let old: ValueHandle = engine.new_handle(realm)
+    match engine.release(old)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a live handle releases"
+    let fresh: ValueHandle = engine.new_handle(realm)
+    assert handle_is_live(@engine, fresh), "the new handle resolves"
+    assert not handle_is_live(@engine, old), "the reused slot does not revive the old handle"
+    0
+
+[[test]]
+fn test_releasing_a_released_handle_is_stale() -> i32
+    var engine: Engine<FakeHost> = match engine_new(fake_host(), config_default())
+        Ok(e) => e
+        Err(_) =>
+            assert false, "a default config builds an engine"
+            return 1
+    let h: ValueHandle = engine.new_handle(engine.default_realm())
+    match engine.release(h)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a live handle releases"
+    match engine.release(h)
+        Ok(_) =>
+            assert false, "a released handle cannot release again"
+        Err(f) =>
+            match f
+                StaleHandle => pass
+                InvalidConfig =>
+                    assert false, "not a config fault"
+    0
+
+# ============================================================================
+# Native functions
+# ============================================================================
+
+[[test]]
+fn test_native_function_returns_its_receiver() -> i32
+    var engine: Engine<FakeHost> = match engine_new(fake_host(), config_default())
+        Ok(e) => e
+        Err(_) =>
+            assert false, "a default config builds an engine"
+            return 1
+    let h: ValueHandle = engine.new_handle(engine.default_realm())
+    let args: [1]ValueHandle = [h]
+    let call = NativeCall.new(h, @args)
+    let native: NativeFunction = native_this
+    match native(call)
+        Value(v) =>
+            assert handle_is_live(@engine, v), "the returned handle is live"
+        Throw(_) =>
+            assert false, "this native returns a value"
+        EngineFault(_) =>
+            assert false, "this native does not fault"
+    0
+
+[[test]]
+fn test_native_function_can_throw_its_receiver() -> i32
+    var engine: Engine<FakeHost> = match engine_new(fake_host(), config_default())
+        Ok(e) => e
+        Err(_) =>
+            assert false, "a default config builds an engine"
+            return 1
+    let h: ValueHandle = engine.new_handle(engine.default_realm())
+    let args: [0]ValueHandle = []
+    let call = NativeCall.new(h, @args)
+    let native: NativeFunction = native_throw
+    match native(call)
+        Value(_) =>
+            assert false, "this native throws"
+        Throw(v) =>
+            assert handle_is_live(@engine, v), "the thrown handle is live"
+        EngineFault(_) =>
+            assert false, "this native does not fault"
+    0
+
+[[test]]
+fn test_native_function_sees_its_arguments() -> i32
+    var engine: Engine<FakeHost> = match engine_new(fake_host(), config_default())
+        Ok(e) => e
+        Err(_) =>
+            assert false, "a default config builds an engine"
+            return 1
+    let h: ValueHandle = engine.new_handle(engine.default_realm())
+    let args: [1]ValueHandle = [h]
+    let call = NativeCall.new(h, @args)
+    let native: NativeFunction = native_argc
+    match native(call)
+        Value(v) =>
+            assert handle_is_live(@engine, v), "one argument selects the value"
+        Throw(_) =>
+            assert false, "one argument selects the value"
+        EngineFault(_) =>
+            assert false, "this native does not fault"
+    0
+
+[[test]]
+fn test_native_function_can_fault_the_engine() -> i32
+    var engine: Engine<FakeHost> = match engine_new(fake_host(), config_default())
+        Ok(e) => e
+        Err(_) =>
+            assert false, "a default config builds an engine"
+            return 1
+    let h: ValueHandle = engine.new_handle(engine.default_realm())
+    let args: [0]ValueHandle = []
+    let call = NativeCall.new(h, @args)
+    let native: NativeFunction = native_fault
+    match native(call)
+        Value(_) =>
+            assert false, "this native faults"
+        Throw(_) =>
+            assert false, "this native faults"
+        EngineFault(f) =>
+            match f
+                StaleHandle => pass
+                InvalidConfig =>
+                    assert false, "the fault the native named"
+    0
