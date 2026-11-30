@@ -1,0 +1,644 @@
+# Harland netstack: Neighbor Discovery message codec (RFC 4861)
+#
+# Parse and build the five ICMPv6 Neighbor Discovery messages: Router
+# Solicitation, Router Advertisement, Neighbor Solicitation, Neighbor
+# Advertisement and Redirect. Options are a bounded, typed list: the
+# source and target link-layer addresses, prefix information, MTU, and the
+# RFC 8106 RDNSS and DNSSL options; an option type this file does not name
+# is kept verbatim, since a receiver must ignore one it does not know.
+#
+# Validation is RFC 4861 section 6.1: a hop limit of 255, code zero, a
+# message of at least eight bytes, and every option length non-zero and
+# inside the message. A message that fails any check is an NdpDrop naming
+# the first that failed. Every length is checked before it is indexed.
+
+import netstack.bytes { be16_get, be16_put, be32_get, be32_put }
+import netstack.ethernet { MacAddr }
+import netstack.icmpv6 { ICMPV6_MIN_MSG, icmpv6_checksum, icmpv6_checksum_valid }
+import ritzlib.net_addr { Ipv6Addr }
+import ritzlib.option { Option }
+
+# The hop limit every Neighbor Discovery message must arrive with.
+pub const NDP_HOP_LIMIT: u8 = 255
+
+# The five message types (RFC 4861 section 4).
+pub enum NdpKind: u8
+    RouterSolicitation = 133
+    RouterAdvertisement = 134
+    NeighborSolicitation = 135
+    NeighborAdvertisement = 136
+    Redirect = 137
+
+# Option types (RFC 4861 section 4.6; RFC 8106 sections 5.1 and 5.2).
+const OPT_SOURCE_LINK_LAYER: u8 = 1
+const OPT_TARGET_LINK_LAYER: u8 = 2
+const OPT_PREFIX_INFORMATION: u8 = 3
+const OPT_MTU: u8 = 5
+const OPT_RDNSS: u8 = 25
+const OPT_DNSSL: u8 = 31
+
+# A link-layer address option is one 8-octet unit: type, length, six bytes.
+const LINK_LAYER_OPTION_LEN: i64 = 8
+# A prefix information option is four units.
+const PREFIX_OPTION_LEN: i64 = 32
+# An MTU option is one unit.
+const MTU_OPTION_LEN: i64 = 8
+# RDNSS and DNSSL share an 8-octet fixed part before their payload.
+const ADDRESS_OPTION_FIXED: i64 = 8
+# Each RDNSS server is one IPv6 address.
+const RDNSS_SERVER_LEN: i64 = 16
+# The option length field counts 8-octet units in a u8.
+const OPTION_UNIT: i64 = 8
+const OPTION_UNITS_MAX: i64 = 255
+
+# Bounds on the typed lists. A message that carries more is refused rather
+# than silently truncated.
+pub const NDP_OPTION_MAX: i64 = 8
+pub const NDP_RDNSS_MAX: i64 = 8
+
+# The default-router preference in a Router Advertisement's flags
+# (RFC 4191 section 2.2).
+pub enum RouterPreference
+    Medium
+    High
+    Low
+    Reserved
+
+# A Router Advertisement's flags byte: managed, other and home-agent
+# configuration, and the default-router preference.
+pub struct RouterFlags
+    managed: bool
+    other: bool
+    home_agent: bool
+    preference: RouterPreference
+
+# A prefix information option's flags.
+pub struct PrefixFlags
+    on_link: bool
+    autonomous: bool
+
+# A prefix information option (RFC 4861 section 4.6.2).
+pub struct PrefixInformation
+    prefix: Ipv6Addr
+    prefix_len: u8
+    flags: PrefixFlags
+    valid_lifetime: u32
+    preferred_lifetime: u32
+
+# An RDNSS option's recursive DNS servers and their lifetime (RFC 8106
+# section 5.1).
+pub struct RdnsOption
+    lifetime: u32
+    count: i64
+    servers: [NDP_RDNSS_MAX]Ipv6Addr
+
+impl RdnsOption
+    # An option with `lifetime` and no servers; add them with add_server.
+    pub fn new(lifetime: u32) -> RdnsOption
+        RdnsOption { lifetime: lifetime, count: 0 }
+
+    # How many servers the option carries.
+    pub fn len(self: @RdnsOption) -> i64
+        self.count
+
+    # The `index`-th server, or None.
+    pub fn server(self: @RdnsOption, index: i64) -> Option<Ipv6Addr>
+        if index < 0 or index >= self.count
+            return None
+        Some(self.servers[index])
+
+    # Append one server; Full when the list is at NDP_RDNSS_MAX.
+    pub fn add_server(self: @&RdnsOption, server: Ipv6Addr) -> Result<(), NdpBuildError>
+        if self.count >= NDP_RDNSS_MAX
+            return Err(NdpBuildError.Full)
+        self.servers[self.count] = server
+        self.count += 1
+        Ok(())
+
+# A DNSSL option's search domains and their lifetime (RFC 8106 section
+# 5.2). `names` is the RFC 1035 label data of every name, each terminated
+# by a zero byte, the last terminator included and the alignment padding
+# excluded; encode restores the padding. It views the caller's bytes,
+# which must outlive the option.
+pub struct DnsslOption
+    lifetime: u32
+    count: i64
+    names: [u8]
+
+impl DnsslOption
+    # An option carrying `names` in the label form described above. The
+    # option views `names`, which must outlive it.
+    pub fn with_names(lifetime: u32, names: [u8]) -> DnsslOption
+        DnsslOption { lifetime: lifetime, count: dnssl_count(names), names: names }
+
+    # How many domain names the option carries.
+    pub fn len(self: @DnsslOption) -> i64
+        self.count
+
+    # The label bytes of the `index`-th name, its terminator excluded, or
+    # None when there is no such name.
+    pub fn name(self: @DnsslOption, index: i64) -> Option<[u8]>
+        if index < 0
+            return None
+        var start: i64 = 0
+        var seen: i64 = 0
+        for i in 0..self.names.len
+            if self.names[i] == 0
+                if seen == index
+                    return Some(self.names[start..i])
+                seen += 1
+                start = i + 1
+        None
+
+# One Neighbor Discovery option. A parsed option's byte view (`Unknown`'s
+# data) points into the caller's message.
+pub enum NdpOption
+    SourceLinkLayerAddress(MacAddr)
+    TargetLinkLayerAddress(MacAddr)
+    PrefixInformation(PrefixInformation)
+    Mtu(u32)
+    Rdns(RdnsOption)
+    Dnssl(DnsslOption)
+    Unknown
+        kind: u8
+        data: [u8]
+
+# A bounded list of options, in wire order.
+pub struct NdpOptions
+    count: i64
+    items: [NDP_OPTION_MAX]NdpOption
+
+impl NdpOptions
+    # An empty list.
+    pub fn new() -> NdpOptions
+        NdpOptions { count: 0 }
+
+    # How many options the list holds.
+    pub fn len(self: @NdpOptions) -> i64
+        self.count
+
+    # The `index`-th option, or None.
+    pub fn get(self: @NdpOptions, index: i64) -> Option<NdpOption>
+        if index < 0 or index >= self.count
+            return None
+        Some(self.items[index])
+
+    # Append one option; Full when the list is at NDP_OPTION_MAX.
+    pub fn push(self: @&NdpOptions, option: NdpOption) -> Result<(), NdpBuildError>
+        if self.count >= NDP_OPTION_MAX
+            return Err(NdpBuildError.Full)
+        self.items[self.count] = option
+        self.count += 1
+        Ok(())
+
+# One parsed Neighbor Discovery message. Each `options` view is into the
+# caller's message.
+pub enum NdpMessage
+    RouterSolicitation
+        options: NdpOptions
+    RouterAdvertisement
+        cur_hop_limit: u8
+        flags: RouterFlags
+        router_lifetime: u16
+        reachable_time: u32
+        retrans_timer: u32
+        options: NdpOptions
+    NeighborSolicitation
+        target: Ipv6Addr
+        options: NdpOptions
+    NeighborAdvertisement
+        router: bool
+        solicited: bool
+        override: bool
+        target: Ipv6Addr
+        options: NdpOptions
+    Redirect
+        target: Ipv6Addr
+        destination: Ipv6Addr
+        options: NdpOptions
+
+impl NdpMessage
+    # The wire kind of this message.
+    pub fn kind(self: @NdpMessage) -> NdpKind
+        match self
+            NdpMessage.RouterSolicitation(_) => NdpKind.RouterSolicitation
+            NdpMessage.RouterAdvertisement(_, _, _, _, _, _) => NdpKind.RouterAdvertisement
+            NdpMessage.NeighborSolicitation(_, _) => NdpKind.NeighborSolicitation
+            NdpMessage.NeighborAdvertisement(_, _, _, _, _) => NdpKind.NeighborAdvertisement
+            NdpMessage.Redirect(_, _, _) => NdpKind.Redirect
+
+# Why a message did not parse.
+pub enum NdpDrop
+    Short                            # under the message's fixed part
+    Checksum                         # the pseudo-header checksum does not verify
+    HopLimit                         # not NDP_HOP_LIMIT
+    Code                             # not zero
+    Type                             # another ICMPv6 type
+    SourceAddress                    # not a legal source for this message
+    OptionLength                     # an option whose length field is zero
+    OptionOverrun                    # an option past the end of the message
+    OptionField                      # a known option with a malformed payload
+    PrefixLength                     # a prefix length over 128
+    TooManyOptions                   # over NDP_OPTION_MAX in one message
+    TooManyServers                   # over NDP_RDNSS_MAX in one RDNSS option
+
+# Why a message or list could not be built.
+pub enum NdpBuildError
+    TooBig                           # the destination buffer is too short
+    Full                             # a bounded list is at capacity
+
+# Parse one Neighbor Discovery message that arrived with `hop_limit`,
+# sent `src` to `dst`.
+pub fn ndp_parse(
+    hop_limit: u8,
+    src: @Ipv6Addr,
+    dst: @Ipv6Addr,
+    message: [u8]
+) -> Result<NdpMessage, NdpDrop>
+    if hop_limit != NDP_HOP_LIMIT
+        return Err(NdpDrop.HopLimit)
+    if message.len < ICMPV6_MIN_MSG
+        return Err(NdpDrop.Short)
+    if not icmpv6_checksum_valid(src, dst, message)
+        return Err(NdpDrop.Checksum)
+    if message[1] != 0
+        return Err(NdpDrop.Code)
+    let kind = match NdpKind.from(message[0])
+        Some(k) => k
+        None => return Err(NdpDrop.Type)
+    match kind
+        NdpKind.RouterSolicitation =>
+            if not solicit_source_ok(src)
+                return Err(NdpDrop.SourceAddress)
+            Ok(NdpMessage.RouterSolicitation {
+                options: ndp_options_parse(message[ICMPV6_MIN_MSG..message.len])?,
+            })
+        NdpKind.RouterAdvertisement =>
+            if not src.is_link_local()
+                return Err(NdpDrop.SourceAddress)
+            if message.len < 16
+                return Err(NdpDrop.Short)
+            Ok(NdpMessage.RouterAdvertisement {
+                cur_hop_limit: message[4],
+                flags: router_flags_parse(message[5]),
+                router_lifetime: be16_get(message, 6),
+                reachable_time: be32_get(message, 8),
+                retrans_timer: be32_get(message, 12),
+                options: ndp_options_parse(message[16..message.len])?,
+            })
+        NdpKind.NeighborSolicitation =>
+            if not solicit_source_ok(src)
+                return Err(NdpDrop.SourceAddress)
+            if message.len < 24
+                return Err(NdpDrop.Short)
+            Ok(NdpMessage.NeighborSolicitation {
+                target: ipv6_at(message, ICMPV6_MIN_MSG),
+                options: ndp_options_parse(message[24..message.len])?,
+            })
+        NdpKind.NeighborAdvertisement =>
+            if not src.is_link_local()
+                return Err(NdpDrop.SourceAddress)
+            if message.len < 24
+                return Err(NdpDrop.Short)
+            let flags = be32_get(message, 4)
+            Ok(NdpMessage.NeighborAdvertisement {
+                router: (flags & 0x8000_0000) != 0,
+                solicited: (flags & 0x4000_0000) != 0,
+                override: (flags & 0x2000_0000) != 0,
+                target: ipv6_at(message, ICMPV6_MIN_MSG),
+                options: ndp_options_parse(message[24..message.len])?,
+            })
+        NdpKind.Redirect =>
+            if not src.is_link_local()
+                return Err(NdpDrop.SourceAddress)
+            if message.len < 40
+                return Err(NdpDrop.Short)
+            Ok(NdpMessage.Redirect {
+                target: ipv6_at(message, ICMPV6_MIN_MSG),
+                destination: ipv6_at(message, 24),
+                options: ndp_options_parse(message[40..message.len])?,
+            })
+
+# Write one message with its checksum into the start of `buf`, sent `src`
+# to `dst`, and return its length. Nothing is written when it does not fit.
+pub fn ndp_write(
+    buf: [u8],
+    src: @Ipv6Addr,
+    dst: @Ipv6Addr,
+    msg: NdpMessage
+) -> Result<i64, NdpBuildError>
+    let len = match msg
+        NdpMessage.RouterSolicitation { options } =>
+            if buf.len < ICMPV6_MIN_MSG
+                return Err(NdpBuildError.TooBig)
+            write_header(buf, NdpKind.RouterSolicitation as u8)
+            ICMPV6_MIN_MSG + ndp_options_write(buf, ICMPV6_MIN_MSG, @options)?
+        NdpMessage.RouterAdvertisement(hop, flags, life, reach, retrans, options) =>
+            if buf.len < 16
+                return Err(NdpBuildError.TooBig)
+            write_header(buf, NdpKind.RouterAdvertisement as u8)
+            buf[4] = hop
+            buf[5] = router_flags_byte(flags)
+            be16_put(buf, 6, life)
+            be32_put(buf, 8, reach)
+            be32_put(buf, 12, retrans)
+            16 + ndp_options_write(buf, 16, @options)?
+        NdpMessage.NeighborSolicitation { target, options } =>
+            if buf.len < 24
+                return Err(NdpBuildError.TooBig)
+            write_header(buf, NdpKind.NeighborSolicitation as u8)
+            put_ipv6(buf, ICMPV6_MIN_MSG, target)
+            24 + ndp_options_write(buf, 24, @options)?
+        NdpMessage.NeighborAdvertisement { router, solicited, override, target, options } =>
+            if buf.len < 24
+                return Err(NdpBuildError.TooBig)
+            write_header(buf, NdpKind.NeighborAdvertisement as u8)
+            var flags: u32 = 0
+            if router
+                flags = flags | 0x8000_0000
+            if solicited
+                flags = flags | 0x4000_0000
+            if override
+                flags = flags | 0x2000_0000
+            be32_put(buf, 4, flags)
+            put_ipv6(buf, ICMPV6_MIN_MSG, target)
+            24 + ndp_options_write(buf, 24, @options)?
+        NdpMessage.Redirect { target, destination, options } =>
+            if buf.len < 40
+                return Err(NdpBuildError.TooBig)
+            write_header(buf, NdpKind.Redirect as u8)
+            put_ipv6(buf, ICMPV6_MIN_MSG, target)
+            put_ipv6(buf, 24, destination)
+            40 + ndp_options_write(buf, 40, @options)?
+    be16_put(buf, 2, icmpv6_checksum(src, dst, buf[0..len]))
+    Ok(len)
+
+# Type, zero code and a zero checksum place, plus the 4-byte reserved
+# word every Neighbor Discovery message starts with.
+fn write_header(buf: [u8], kind: u8)
+    buf[0] = kind
+    buf[1] = 0
+    be16_put(buf, 2, 0)
+    be32_put(buf, 4, 0)
+
+fn solicit_source_ok(src: @Ipv6Addr) -> bool
+    src.is_link_local() or src.is_unspecified()
+
+fn router_flags_parse(byte: u8) -> RouterFlags
+    let prf: u8 = (byte >> 3) & 0x03
+    let preference = match prf
+        1 => RouterPreference.High
+        2 => RouterPreference.Low
+        3 => RouterPreference.Reserved
+        _ => RouterPreference.Medium
+    RouterFlags {
+        managed: (byte & 0x80) != 0,
+        other: (byte & 0x40) != 0,
+        home_agent: (byte & 0x20) != 0,
+        preference: preference,
+    }
+
+fn router_flags_byte(flags: RouterFlags) -> u8
+    var byte: u8 = 0
+    if flags.managed
+        byte = byte | 0x80
+    if flags.other
+        byte = byte | 0x40
+    if flags.home_agent
+        byte = byte | 0x20
+    match flags.preference
+        RouterPreference.Medium => pass
+        RouterPreference.High => byte = byte | 0x08
+        RouterPreference.Low => byte = byte | 0x10
+        RouterPreference.Reserved => byte = byte | 0x18
+    byte
+
+# Parse the option area of a message. An empty area is an empty list.
+fn ndp_options_parse(area: [u8]) -> Result<NdpOptions, NdpDrop>
+    var options = NdpOptions.new()
+    var at: i64 = 0
+    while at < area.len
+        if area.len - at < 2
+            return Err(NdpDrop.OptionOverrun)
+        let units: i64 = area[at + 1] as i64
+        if units == 0
+            return Err(NdpDrop.OptionLength)
+        let len = units * OPTION_UNIT
+        if len > area.len - at
+            return Err(NdpDrop.OptionOverrun)
+        let option = ndp_option_parse(area[at], area[at..at + len])?
+        if options.count >= NDP_OPTION_MAX
+            return Err(NdpDrop.TooManyOptions)
+        options.items[options.count] = option
+        options.count += 1
+        at += len
+    Ok(options)
+
+# Parse one option, `body` running from its type byte through its length.
+fn ndp_option_parse(kind: u8, body: [u8]) -> Result<NdpOption, NdpDrop>
+    match kind
+        OPT_SOURCE_LINK_LAYER =>
+            if body.len != LINK_LAYER_OPTION_LEN
+                return Err(NdpDrop.OptionField)
+            let mac = mac_at(body, 2)
+            Ok(NdpOption.SourceLinkLayerAddress(mac))
+        OPT_TARGET_LINK_LAYER =>
+            if body.len != LINK_LAYER_OPTION_LEN
+                return Err(NdpDrop.OptionField)
+            let mac = mac_at(body, 2)
+            Ok(NdpOption.TargetLinkLayerAddress(mac))
+        OPT_PREFIX_INFORMATION =>
+            if body.len != PREFIX_OPTION_LEN
+                return Err(NdpDrop.OptionField)
+            let prefix_len = body[2]
+            if prefix_len > 128
+                return Err(NdpDrop.PrefixLength)
+            let flag_byte = body[3]
+            Ok(NdpOption.PrefixInformation(PrefixInformation {
+                prefix: ipv6_at(body, 16),
+                prefix_len: prefix_len,
+                flags: PrefixFlags {
+                    on_link: (flag_byte & 0x80) != 0,
+                    autonomous: (flag_byte & 0x40) != 0,
+                },
+                valid_lifetime: be32_get(body, 4),
+                preferred_lifetime: be32_get(body, 8),
+            }))
+        OPT_MTU =>
+            if body.len != MTU_OPTION_LEN
+                return Err(NdpDrop.OptionField)
+            Ok(NdpOption.Mtu(be32_get(body, 4)))
+        OPT_RDNSS =>
+            let servers_bytes = body.len - ADDRESS_OPTION_FIXED
+            if servers_bytes < RDNSS_SERVER_LEN or servers_bytes % RDNSS_SERVER_LEN != 0
+                return Err(NdpDrop.OptionField)
+            let count = servers_bytes / RDNSS_SERVER_LEN
+            if count > NDP_RDNSS_MAX
+                return Err(NdpDrop.TooManyServers)
+            var servers = RdnsOption.new(be32_get(body, 4))
+            for i in 0..count
+                let server = ipv6_at(body, ADDRESS_OPTION_FIXED + i * RDNSS_SERVER_LEN)
+                servers.servers[i] = server
+            servers.count = count
+            Ok(NdpOption.Rdns(servers))
+        OPT_DNSSL =>
+            if body.len < 16
+                return Err(NdpDrop.OptionField)
+            let names = match dnssl_names(body[ADDRESS_OPTION_FIXED..body.len])
+                Some(n) => n
+                None => return Err(NdpDrop.OptionField)
+            Ok(NdpOption.Dnssl(DnsslOption.with_names(be32_get(body, 4), names)))
+        _ =>
+            Ok(NdpOption.Unknown { kind: kind, data: body[2..body.len] })
+
+# Write the options of `options` at `start`, returning how many bytes they
+# took. Nothing is written when they do not fit.
+fn ndp_options_write(buf: [u8], start: i64, options: @NdpOptions) -> Result<i64, NdpBuildError>
+    var at = start
+    for i in 0..options.count
+        at += ndp_option_write(buf, at, options.items[i])?
+    Ok(at - start)
+
+fn ndp_option_write(buf: [u8], at: i64, option: NdpOption) -> Result<i64, NdpBuildError>
+    match option
+        NdpOption.SourceLinkLayerAddress(mac) =>
+            if at + LINK_LAYER_OPTION_LEN > buf.len
+                return Err(NdpBuildError.TooBig)
+            buf[at] = OPT_SOURCE_LINK_LAYER
+            buf[at + 1] = 1
+            for i in 0..6
+                buf[at + 2 + i] = mac[i]
+            Ok(LINK_LAYER_OPTION_LEN)
+        NdpOption.TargetLinkLayerAddress(mac) =>
+            if at + LINK_LAYER_OPTION_LEN > buf.len
+                return Err(NdpBuildError.TooBig)
+            buf[at] = OPT_TARGET_LINK_LAYER
+            buf[at + 1] = 1
+            for i in 0..6
+                buf[at + 2 + i] = mac[i]
+            Ok(LINK_LAYER_OPTION_LEN)
+        NdpOption.PrefixInformation(info) =>
+            if at + PREFIX_OPTION_LEN > buf.len
+                return Err(NdpBuildError.TooBig)
+            buf[at] = OPT_PREFIX_INFORMATION
+            buf[at + 1] = 4
+            buf[at + 2] = info.prefix_len
+            var flags: u8 = 0
+            if info.flags.on_link
+                flags = flags | 0x80
+            if info.flags.autonomous
+                flags = flags | 0x40
+            buf[at + 3] = flags
+            be32_put(buf, at + 4, info.valid_lifetime)
+            be32_put(buf, at + 8, info.preferred_lifetime)
+            be32_put(buf, at + 12, 0)
+            let prefix = info.prefix.to_bytes()
+            for i in 0..16
+                buf[at + 16 + i] = prefix[i]
+            Ok(PREFIX_OPTION_LEN)
+        NdpOption.Mtu(mtu) =>
+            if at + MTU_OPTION_LEN > buf.len
+                return Err(NdpBuildError.TooBig)
+            buf[at] = OPT_MTU
+            buf[at + 1] = 1
+            be16_put(buf, at + 2, 0)
+            be32_put(buf, at + 4, mtu)
+            Ok(MTU_OPTION_LEN)
+        NdpOption.Rdns(rdns) =>
+            let len = ADDRESS_OPTION_FIXED + rdns.count * RDNSS_SERVER_LEN
+            if at + len > buf.len
+                return Err(NdpBuildError.TooBig)
+            buf[at] = OPT_RDNSS
+            buf[at + 1] = (len / OPTION_UNIT) as u8
+            be16_put(buf, at + 2, 0)
+            be32_put(buf, at + 4, rdns.lifetime)
+            for i in 0..rdns.count
+                put_ipv6(buf, at + ADDRESS_OPTION_FIXED + i * RDNSS_SERVER_LEN, rdns.servers[i])
+            Ok(len)
+        NdpOption.Dnssl(dnssl) =>
+            let units = (ADDRESS_OPTION_FIXED + dnssl.names.len + OPTION_UNIT - 1) / OPTION_UNIT
+            if units > OPTION_UNITS_MAX
+                return Err(NdpBuildError.TooBig)
+            let len = units * OPTION_UNIT
+            if at + len > buf.len
+                return Err(NdpBuildError.TooBig)
+            buf[at] = OPT_DNSSL
+            buf[at + 1] = units as u8
+            be16_put(buf, at + 2, 0)
+            be32_put(buf, at + 4, dnssl.lifetime)
+            for i in 0..dnssl.names.len
+                buf[at + ADDRESS_OPTION_FIXED + i] = dnssl.names[i]
+            for i in (ADDRESS_OPTION_FIXED + dnssl.names.len)..len
+                buf[at + i] = 0
+            Ok(len)
+        NdpOption.Unknown { kind, data } =>
+            let units = (2 + data.len + OPTION_UNIT - 1) / OPTION_UNIT
+            if units > OPTION_UNITS_MAX
+                return Err(NdpBuildError.TooBig)
+            let len = units * OPTION_UNIT
+            if at + len > buf.len
+                return Err(NdpBuildError.TooBig)
+            buf[at] = kind
+            buf[at + 1] = units as u8
+            for i in 0..data.len
+                buf[at + 2 + i] = data[i]
+            for i in (2 + data.len)..len
+                buf[at + i] = 0
+            Ok(len)
+
+# The number of zero-terminated names in `names`.
+fn dnssl_count(names: [u8]) -> i64
+    var count: i64 = 0
+    for b in names
+        if b == 0
+            count += 1
+    count
+
+# The label area up to the last name's terminator, or None when `area` is
+# not a sequence of RFC 1035 names followed by zero padding.
+fn dnssl_names(area: [u8]) -> Option<[u8]>
+    var i: i64 = 0
+    var names_end: i64 = 0
+    var count: i64 = 0
+    while i < area.len
+        loop
+            if i >= area.len
+                return None
+            let label: i64 = area[i] as i64
+            if label == 0
+                i += 1
+                count += 1
+                names_end = i
+                break
+            if label > 63 or i + 1 + label > area.len
+                return None
+            i += 1 + label
+        var padding: bool = true
+        for k in i..area.len
+            if area[k] != 0
+                padding = false
+        if padding
+            i = area.len
+    if count == 0
+        return None
+    Some(area[0..names_end])
+
+# The six link-layer bytes at `at`.
+fn mac_at(s: [u8], at: i64) -> MacAddr
+    var mac: [6]u8 = [0; 6]
+    for i in 0..6
+        mac[i] = s[at + i]
+    mac
+
+# The IPv6 address whose 16 wire bytes start at `at`.
+fn ipv6_at(s: [u8], at: i64) -> Ipv6Addr
+    var bytes: [16]u8 = [0; 16]
+    for i in 0..16
+        bytes[i] = s[at + i]
+    Ipv6Addr.from_bytes(bytes)
+
+# Write `addr`'s 16 wire bytes at `at`.
+fn put_ipv6(buf: [u8], at: i64, addr: Ipv6Addr)
+    let bytes = addr.to_bytes()
+    for i in 0..16
+        buf[at + i] = bytes[i]

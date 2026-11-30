@@ -1,0 +1,666 @@
+# Harland netstack: the NDP neighbour cache and Neighbor Unreachability
+# Detection (RFC 4861 sections 6-7). Every reachability transition, the
+# pending queue, router lifetimes and the cache cap are walked here, and
+# the wire bytes of a Linux Neighbor Solicitation and Advertisement are
+# pinned.
+
+import netstack.neighbor {
+    MAX_MULTICAST_SOLICIT, MAX_UNICAST_SOLICIT, DELAY_FIRST_PROBE_TIME_MS,
+    REACHABLE_TIME_MS, RETRANS_TIMER_MS, NEIGHBOR_CACHE_CAP,
+    NEIGHBOR_PENDING_CAP, NeighborState, NeighborEventKind, NeighborObserved,
+    NeighborTable, NeighborTimers, Lookup, NaFlags, ns_write, na_write,
+    neighbor_table_new,
+}
+import netstack.ndp {
+    NDP_HOP_LIMIT, NdpMessage, NdpOption, NdpOptions, NdpBuildError,
+    RouterPreference, RouterFlags, ndp_parse,
+}
+import netstack.ethernet { MacAddr, mac_eq }
+import netstack.mcast { solicited_node }
+import ritzlib.net_addr { Ipv6Addr }
+import ritzlib.option { Option }
+import ritzlib.rand { SplitMix64 }
+
+# A Linux Neighbor Solicitation: fe80::1 asks for fe80::abcd's link-layer
+# address, sending to ff02::1:ff00:abcd with its own address as the source
+# link-layer option. Checksum computed over the RFC 4443 pseudo-header.
+var g_captured_ns: [32]u8 = [
+    0x87, 0x00, 0x9E, 0x44, 0x00, 0x00, 0x00, 0x00,
+    0xFE, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xAB, 0xCD,
+    0x01, 0x01, 0x52, 0x54, 0x00, 0x12, 0x34, 0x56,
+]
+
+# A Linux Neighbor Advertisement: fe80::abcd answers fe80::1, solicited and
+# overriding, with its own link-layer address as the target option.
+var g_captured_na: [32]u8 = [
+    0x88, 0x00, 0xB3, 0xB9, 0x60, 0x00, 0x00, 0x00,
+    0xFE, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xAB, 0xCD,
+    0x02, 0x01, 0x52, 0x54, 0x00, 0xAA, 0xBB, 0xCC,
+]
+
+var g_ns: [128]u8
+var g_na: [128]u8
+
+# Two-byte pending packets, one pair per index, so a queued view keeps an
+# identity distinct from its neighbours.
+var g_packets: [32]u8 = [
+    0x00, 0x00, 0x01, 0x01, 0x02, 0x02, 0x03, 0x03,
+    0x04, 0x04, 0x05, 0x05, 0x06, 0x06, 0x07, 0x07,
+    0x08, 0x08, 0x09, 0x09, 0x0A, 0x0A, 0x0B, 0x0B,
+    0x0C, 0x0C, 0x0D, 0x0D, 0x0E, 0x0E, 0x0F, 0x0F,
+]
+
+fn packet(index: i64) -> [u8]
+    let all: [u8] = @g_packets
+    all[(index * 2)..(index * 2 + 2)]
+
+fn link_local(last: u16) -> Ipv6Addr
+    Ipv6Addr.from_segments([0xFE80, 0, 0, 0, 0, 0, 0, last])
+
+fn our_mac() -> MacAddr
+    [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]
+
+fn peer_mac() -> MacAddr
+    [0x52, 0x54, 0x00, 0xAA, 0xBB, 0xCC]
+
+fn other_mac() -> MacAddr
+    [0x52, 0x54, 0x00, 0x11, 0x22, 0x33]
+
+# The wait before the `attempt`-th solicitation, matching the cache's
+# RetransTimer doubling.
+fn backoff(attempt: i64) -> u64
+    (RETRANS_TIMER_MS as u64) * ((1 << (attempt - 1)) as u64)
+
+fn new_table() -> NeighborTable<SplitMix64>
+    neighbor_table_new(SplitMix64.new(0x5372), REACHABLE_TIME_MS, RETRANS_TIMER_MS)
+
+[[test_helper]]
+fn wrote(r: Result<i64, NdpBuildError>) -> i64
+    match r
+        Ok(n) => n
+        Err(_) =>
+            assert false, "writing the message should succeed"
+            0
+
+[[test_helper]]
+fn pushed(r: Result<(), NdpBuildError>)
+    match r
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "an empty option list takes one option"
+
+[[test_helper]]
+fn is_state(t: @NeighborTable<SplitMix64>, addr: Ipv6Addr, want: NeighborState)
+    match t.state_of(addr)
+        Some(state) =>
+            assert state == want, "the expected neighbour state"
+        None =>
+            assert false, "the neighbour is cached"
+
+[[test_helper]]
+fn has_mac(t: @NeighborTable<SplitMix64>, addr: Ipv6Addr, want: MacAddr)
+    match t.mac_of(addr)
+        Some(mac) =>
+            assert mac_eq(mac, want), "the expected link-layer address"
+        None =>
+            assert false, "the neighbour has a link-layer address"
+
+fn event_count(timers: NeighborTimers, kind: NeighborEventKind) -> i64
+    var n: i64 = 0
+    for i in 0..timers.len()
+        match timers.get(i)
+            Some(event) =>
+                if event.kind() == kind
+                    n += 1
+            None => pass
+    n
+
+fn same(a: [u8], b: [u8]) -> bool
+    if a.len != b.len
+        return false
+    for i in 0..a.len
+        if a[i] != b[i]
+            return false
+    true
+
+fn ns_message(target: Ipv6Addr, mac: MacAddr) -> NdpMessage
+    var options = NdpOptions.new()
+    pushed(options.push(NdpOption.SourceLinkLayerAddress(mac)))
+    NdpMessage.NeighborSolicitation { target: target, options: options }
+
+fn na_message(
+    target: Ipv6Addr,
+    mac: MacAddr,
+    router: bool,
+    solicited: bool,
+    override: bool,
+) -> NdpMessage
+    var options = NdpOptions.new()
+    pushed(options.push(NdpOption.TargetLinkLayerAddress(mac)))
+    NdpMessage.NeighborAdvertisement {
+        router: router,
+        solicited: solicited,
+        override: override,
+        target: target,
+        options: options,
+    }
+
+fn ra_message(
+    router_lifetime: u16,
+    preference: RouterPreference,
+    reachable: u32,
+    retrans: u32,
+) -> NdpMessage
+    NdpMessage.RouterAdvertisement {
+        cur_hop_limit: 64,
+        flags: RouterFlags {
+            managed: false,
+            other: false,
+            home_agent: false,
+            preference: preference,
+        },
+        router_lifetime: router_lifetime,
+        reachable_time: reachable,
+        retrans_timer: retrans,
+        options: NdpOptions.new(),
+    }
+
+# An INCOMPLETE target with one queued packet, ready to be resolved.
+[[test_helper]]
+fn resolving(target: Ipv6Addr) -> NeighborTable<SplitMix64>
+    var t = new_table()
+    match t.resolve(target, 1000, packet(0))
+        Lookup.Solicit => pass
+        _ =>
+            assert false, "a missing neighbour needs a solicitation"
+    t
+
+# A REACHABLE entry created by a solicited advertisement.
+[[test_helper]]
+fn reachable(target: Ipv6Addr) -> NeighborTable<SplitMix64>
+    var t = resolving(target)
+    match t.observe(na_message(target, peer_mac(), false, true, true), target, 1100)
+        NeighborObserved.Resolved(_) => pass
+        _ =>
+            assert false, "the solicited NA resolves it"
+    t
+
+# A REACHABLE entry whose jitter comes from `seed`.
+[[test_helper]]
+fn reachable_with_seed(target: Ipv6Addr, seed: u64) -> NeighborTable<SplitMix64>
+    var t = neighbor_table_new(SplitMix64.new(seed), REACHABLE_TIME_MS, RETRANS_TIMER_MS)
+    match t.resolve(target, 1000, packet(0))
+        Lookup.Solicit => pass
+        _ =>
+            assert false, "a missing neighbour needs a solicitation"
+    match t.observe(na_message(target, peer_mac(), false, true, true), target, 1000)
+        NeighborObserved.Resolved(_) => pass
+        _ =>
+            assert false, "the solicited NA resolves it"
+    t
+
+[[test_helper]]
+fn deadline_of(t: @NeighborTable<SplitMix64>) -> u64
+    match t.next_deadline()
+        Some(deadline) => deadline
+        None =>
+            assert false, "a live entry has a deadline"
+            0
+
+# ---------------------------------------------------------------------------
+# Wire bytes
+# ---------------------------------------------------------------------------
+
+[[test]]
+fn test_ns_write_matches_a_captured_linux_solicitation() -> i32
+    let src = link_local(1)
+    let target = link_local(0xABCD)
+    let dst = solicited_node(@target)
+    let out: [u8] = @g_ns
+    let n = wrote(ns_write(@src, our_mac(), target, @dst, out))
+    let captured: [u8] = @g_captured_ns
+    assert n == 32, "an NS with a source link-layer option is 32 bytes"
+    assert same(out[0..n], captured), "the Linux NS bytes, checksum included"
+    0
+
+[[test]]
+fn test_na_write_matches_a_captured_linux_advertisement() -> i32
+    let target = link_local(0xABCD)
+    let dst = link_local(1)
+    let out: [u8] = @g_na
+    let n = wrote(na_write(target, peer_mac(), NaFlags {
+        router: false,
+        solicited: true,
+        override: true,
+    }, @dst, out))
+    let captured: [u8] = @g_captured_na
+    assert n == 32, "an NA with a target link-layer option is 32 bytes"
+    assert same(out[0..n], captured), "the Linux NA bytes, checksum included"
+    0
+
+[[test]]
+fn test_a_captured_na_parses_and_resolves_the_neighbour() -> i32
+    let target = link_local(0xABCD)
+    var t = resolving(target)
+    let src = link_local(0xABCD)
+    let dst = link_local(1)
+    let raw: [u8] = @g_captured_na
+    let msg = match ndp_parse(NDP_HOP_LIMIT, @src, @dst, raw)
+        Ok(m) => m
+        Err(_) =>
+            assert false, "the captured NA parses"
+            NdpMessage.RouterSolicitation { options: NdpOptions.new() }
+    match t.observe(msg, src, 1100)
+        NeighborObserved.Resolved(n) =>
+            assert n == 1, "the captured NA resolves the queue"
+        _ =>
+            assert false, "a solicited NA resolves an INCOMPLETE entry"
+    is_state(@t, target, NeighborState.Reachable)
+    has_mac(@t, target, peer_mac())
+    0
+
+# ---------------------------------------------------------------------------
+# INCOMPLETE -> REACHABLE
+# ---------------------------------------------------------------------------
+
+[[test]]
+fn test_resolve_missing_queues_the_packet_and_reports_solicit() -> i32
+    var t = new_table()
+    let target = link_local(0x1001)
+    match t.resolve(target, 1000, packet(0))
+        Lookup.Solicit => pass
+        _ =>
+            assert false, "a missing neighbour needs a solicitation"
+    is_state(@t, target, NeighborState.Incomplete)
+    assert t.pending_len(target) == 1, "the packet is queued"
+    match t.resolve(target, 1001, packet(1))
+        Lookup.Queued => pass
+        _ =>
+            assert false, "an outstanding solicitation queues the next packet"
+    assert t.pending_len(target) == 2, "both packets are queued"
+    0
+
+[[test]]
+fn test_solicited_na_moves_incomplete_to_reachable() -> i32
+    let target = link_local(0x1002)
+    var t = resolving(target)
+    match t.observe(na_message(target, peer_mac(), false, true, true), target, 1100)
+        NeighborObserved.Resolved(n) =>
+            assert n == 1, "one queued packet is ready"
+        _ =>
+            assert false, "a solicited NA resolves the entry"
+    is_state(@t, target, NeighborState.Reachable)
+    has_mac(@t, target, peer_mac())
+    match t.take_pending(target)
+        Some(p) =>
+            assert same(p, packet(0)), "the queued packet comes back"
+        None =>
+            assert false, "the packet was queued"
+    match t.take_pending(target)
+        Some(_) =>
+            assert false, "the queue is empty"
+        None => pass
+    0
+
+[[test]]
+fn test_unsolicited_na_does_not_resolve_an_incomplete_entry() -> i32
+    let target = link_local(0x1003)
+    var t = resolving(target)
+    match t.observe(na_message(target, peer_mac(), false, false, true), target, 1100)
+        NeighborObserved.Ignored => pass
+        _ =>
+            assert false, "an unsolicited NA is ignored in INCOMPLETE"
+    is_state(@t, target, NeighborState.Incomplete)
+    assert t.pending_len(target) == 1, "the packet stays queued"
+    0
+
+[[test]]
+fn test_solicited_na_for_an_unknown_neighbour_adds_it() -> i32
+    var t = new_table()
+    let target = link_local(0x1005)
+    match t.observe(na_message(target, peer_mac(), false, true, true), target, 1000)
+        NeighborObserved.Added => pass
+        _ =>
+            assert false, "a solicited NA for an unknown neighbour adds it"
+    is_state(@t, target, NeighborState.Reachable)
+    has_mac(@t, target, peer_mac())
+    assert t.pending_len(target) == 0, "nothing is queued for a direct advertisement"
+    0
+
+[[test]]
+fn test_na_for_a_new_neighbour_is_full_when_the_cache_is_full() -> i32
+    var t = new_table()
+    for i in 0..NEIGHBOR_CACHE_CAP
+        let target = link_local(i as u16)
+        match t.resolve(target, 1000, packet(0))
+            Lookup.Solicit => pass
+            _ =>
+                assert false, "a fresh slot takes the entry"
+    let fresh = link_local(NEIGHBOR_CACHE_CAP as u16)
+    match t.observe(na_message(fresh, peer_mac(), false, true, true), fresh, 1000)
+        NeighborObserved.Full => pass
+        _ =>
+            assert false, "a full cache refuses a new neighbour"
+    assert t.entry_count() == NEIGHBOR_CACHE_CAP, "still at the cap"
+    0
+
+[[test]]
+fn test_incomplete_retries_up_to_the_multicast_limit_then_fails() -> i32
+    let target = link_local(0x1004)
+    var t = resolving(target)
+    var now: u64 = 1000
+    for sent in 1..MAX_MULTICAST_SOLICIT
+        now += backoff(sent)
+        let timers = t.on_timer(now)
+        assert event_count(timers, NeighborEventKind.Solicit) == 1, "one retransmission is due"
+    now += backoff(MAX_MULTICAST_SOLICIT)
+    let timers = t.on_timer(now)
+    assert event_count(timers, NeighborEventKind.Failed) == 1, "the entry fails"
+    assert t.send_drops() == 1, "its queued packet is counted as dropped"
+    match t.state_of(target)
+        Some(_) =>
+            assert false, "a failed entry is gone"
+        None => pass
+    0
+
+# ---------------------------------------------------------------------------
+# REACHABLE -> STALE -> DELAY -> PROBE
+# ---------------------------------------------------------------------------
+
+# Past the top of a jittered reachable time (1.5x).
+fn stale_at() -> u64
+    1100 + REACHABLE_TIME_MS as u64 * 2
+
+[[test]]
+fn test_reachable_expiry_moves_to_stale() -> i32
+    let target = link_local(0x2001)
+    var t = reachable(target)
+    let timers = t.on_timer(stale_at())
+    assert event_count(timers, NeighborEventKind.Stale) == 1, "the reachable timer reports stale"
+    is_state(@t, target, NeighborState.Stale)
+    0
+
+[[test]]
+fn test_reachable_deadline_is_jittered_from_the_injected_rng() -> i32
+    let target = link_local(0x2006)
+    let a = reachable_with_seed(target, 1)
+    let b = reachable_with_seed(target, 2)
+    let da = deadline_of(@a)
+    let db = deadline_of(@b)
+    let low: u64 = 1000 + REACHABLE_TIME_MS as u64 / 2
+    let high: u64 = 1000 + REACHABLE_TIME_MS as u64 * 3 / 2
+    assert da >= low and da < high, "the reachable deadline is in [0.5, 1.5) of the reachable time"
+    assert db >= low and db < high, "and so is the other seed's"
+    assert da != db, "different injected randomness gives different jitter"
+    0
+
+[[test]]
+fn test_use_of_stale_moves_to_delay_then_probe() -> i32
+    let target = link_local(0x2002)
+    var t = reachable(target)
+    let _age = t.on_timer(stale_at())
+    is_state(@t, target, NeighborState.Stale)
+    let now: u64 = stale_at()
+    match t.resolve(target, now, packet(0))
+        Lookup.Send(mac) =>
+            assert mac_eq(mac, peer_mac()), "the cached MAC sends immediately"
+        _ =>
+            assert false, "a stale entry still has its MAC"
+    is_state(@t, target, NeighborState.Delay)
+    let timers = t.on_timer(now + DELAY_FIRST_PROBE_TIME_MS)
+    assert event_count(timers, NeighborEventKind.Probe) == 1, "the delay expires into a probe"
+    is_state(@t, target, NeighborState.Probe)
+    0
+
+[[test]]
+fn test_probe_success_returns_to_reachable() -> i32
+    let target = link_local(0x2003)
+    var t = reachable(target)
+    let _age = t.on_timer(stale_at())
+    match t.resolve(target, stale_at(), packet(0))
+        Lookup.Send(_) => pass
+        _ =>
+            assert false, "stale sends with the cached MAC"
+    let first = stale_at() + DELAY_FIRST_PROBE_TIME_MS
+    let _probe = t.on_timer(first)
+    match t.observe(na_message(target, peer_mac(), false, true, true), target, first + 1)
+        NeighborObserved.Confirmed => pass
+        _ =>
+            assert false, "a solicited NA confirms a probe"
+    is_state(@t, target, NeighborState.Reachable)
+    0
+
+[[test]]
+fn test_probe_failure_removes_the_entry() -> i32
+    let target = link_local(0x2004)
+    var t = reachable(target)
+    let _age = t.on_timer(stale_at())
+    match t.resolve(target, stale_at(), packet(0))
+        Lookup.Send(_) => pass
+        _ =>
+            assert false, "stale sends with the cached MAC"
+    var now: u64 = stale_at() + DELAY_FIRST_PROBE_TIME_MS
+    let _probe = t.on_timer(now)
+    is_state(@t, target, NeighborState.Probe)
+    for sent in 1..MAX_UNICAST_SOLICIT
+        now += backoff(sent)
+        let timers = t.on_timer(now)
+        assert event_count(timers, NeighborEventKind.Probe) == 1, "one probe retry is due"
+    now += backoff(MAX_UNICAST_SOLICIT)
+    let timers = t.on_timer(now)
+    assert event_count(timers, NeighborEventKind.Failed) == 1, "the probe fails"
+    match t.state_of(target)
+        Some(_) =>
+            assert false, "a failed entry is gone"
+        None => pass
+    0
+
+[[test]]
+fn test_resolve_reachable_returns_the_cached_mac() -> i32
+    let target = link_local(0x2005)
+    var t = reachable(target)
+    match t.resolve(target, 1200, packet(0))
+        Lookup.Send(mac) =>
+            assert mac_eq(mac, peer_mac()), "the cached MAC"
+        _ =>
+            assert false, "a reachable entry sends immediately"
+    is_state(@t, target, NeighborState.Reachable)
+    0
+
+# ---------------------------------------------------------------------------
+# NA flags
+# ---------------------------------------------------------------------------
+
+[[test]]
+fn test_override_updates_a_reachable_mac_but_a_plain_na_does_not() -> i32
+    let target = link_local(0x3001)
+    var t = reachable(target)
+    match t.observe(na_message(target, other_mac(), false, false, false), target, 1200)
+        NeighborObserved.Ignored => pass
+        _ =>
+            assert false, "an NA without override leaves a reachable MAC alone"
+    has_mac(@t, target, peer_mac())
+    match t.observe(na_message(target, other_mac(), false, false, true), target, 1300)
+        NeighborObserved.Updated => pass
+        _ =>
+            assert false, "override updates the cached MAC"
+    has_mac(@t, target, other_mac())
+    0
+
+[[test]]
+fn test_solicited_na_records_the_router_flag() -> i32
+    let target = link_local(0x3002)
+    var t = resolving(target)
+    match t.observe(na_message(target, peer_mac(), true, true, true), target, 1100)
+        NeighborObserved.Resolved(_) => pass
+        _ =>
+            assert false, "a solicited NA resolves the entry"
+    assert t.neighbor_is_router(target), "the router flag is recorded"
+    match t.observe(na_message(target, peer_mac(), false, true, true), target, 1200)
+        NeighborObserved.Confirmed => pass
+        _ =>
+            assert false, "a later solicited NA confirms"
+    assert not t.neighbor_is_router(target), "and clears the flag"
+    0
+
+# ---------------------------------------------------------------------------
+# Pending queue
+# ---------------------------------------------------------------------------
+
+[[test]]
+fn test_pending_queue_is_bounded_and_drops_the_oldest() -> i32
+    let target = link_local(0x4001)
+    var t = resolving(target)
+    for round in 1..(NEIGHBOR_PENDING_CAP + 1)
+        match t.resolve(target, 1000 + round as u64, packet(round))
+            Lookup.Queued => pass
+            _ =>
+                assert false, "the solicitation is outstanding"
+    assert t.pending_len(target) == NEIGHBOR_PENDING_CAP, "the queue never exceeds its cap"
+    assert t.queue_drops() == 1, "the oldest packet was dropped once"
+    match t.take_pending(target)
+        Some(p) =>
+            assert same(p, packet(1)), "the oldest surviving packet comes out first"
+        None =>
+            assert false, "the queue holds the survivors"
+    0
+
+[[test]]
+fn test_take_pending_returns_packets_in_order() -> i32
+    let target = link_local(0x4002)
+    var t = resolving(target)
+    for round in 1..3
+        match t.resolve(target, 1000 + round as u64, packet(round))
+            Lookup.Queued => pass
+            _ =>
+                assert false, "the solicitation is outstanding"
+    for round in 0..3
+        match t.take_pending(target)
+            Some(p) =>
+                assert same(p, packet(round)), "queued packets come back in order"
+            None =>
+                assert false, "every queued packet comes back"
+    0
+
+# ---------------------------------------------------------------------------
+# Routers
+# ---------------------------------------------------------------------------
+
+[[test]]
+fn test_next_deadline_is_none_when_nothing_is_pending() -> i32
+    let t = new_table()
+    match t.next_deadline()
+        Some(_) =>
+            assert false, "an empty table has no deadline"
+        None => pass
+    0
+
+[[test]]
+fn test_ra_records_a_default_router_with_its_lifetime() -> i32
+    var t = new_table()
+    let router = link_local(0x5001)
+    match t.observe(ra_message(1800, RouterPreference.High, 20000, 500), router, 1000)
+        NeighborObserved.RouterRecorded => pass
+        _ =>
+            assert false, "an RA records its sender as a default router"
+    assert t.router_count() == 1, "one router"
+    match t.router_deadline(router)
+        Some(deadline) =>
+            assert deadline == 1000 + 1800 * 1000, "the advertised lifetime in ms"
+        None =>
+            assert false, "the router is recorded"
+    match t.router_preference(router)
+        Some(pref) =>
+            assert pref == RouterPreference.High, "the advertised preference"
+        None =>
+            assert false, "the router is recorded"
+    match t.next_deadline()
+        Some(next) =>
+            assert next == 1000 + 1800 * 1000, "the router's lifetime is the next deadline"
+        None =>
+            assert false, "a router gives the table a deadline"
+    0
+
+[[test]]
+fn test_router_lifetime_expiry_removes_the_default_router() -> i32
+    var t = new_table()
+    let router = link_local(0x5002)
+    let _ra = t.observe(ra_message(1, RouterPreference.Medium, 0, 0), router, 1000)
+    let before = t.on_timer(1999)
+    assert event_count(before, NeighborEventKind.RouterExpired) == 0, "not yet due"
+    assert t.router_count() == 1, "still recorded"
+    let after = t.on_timer(2000)
+    assert event_count(after, NeighborEventKind.RouterExpired) == 1, "the lifetime expires"
+    assert t.router_count() == 0, "the router is removed"
+    0
+
+[[test]]
+fn test_zero_lifetime_ra_removes_the_router() -> i32
+    var t = new_table()
+    let router = link_local(0x5003)
+    let _first = t.observe(ra_message(1800, RouterPreference.Low, 0, 0), router, 1000)
+    match t.observe(ra_message(0, RouterPreference.Low, 0, 0), router, 2000)
+        NeighborObserved.RouterRemoved => pass
+        _ =>
+            assert false, "a zero lifetime withdraws the router"
+    assert t.router_count() == 0, "no router remains"
+    0
+
+[[test]]
+fn test_ra_updates_the_reachable_and_retrans_defaults_for_new_entries() -> i32
+    var t = new_table()
+    let router = link_local(0x5004)
+    let _ra = t.observe(ra_message(1800, RouterPreference.Medium, 15000, 500), router, 1000)
+    assert t.reachable_time() == 15000, "the RA's reachable time becomes the default"
+    assert t.retrans_timer() == 500, "the RA's retrans timer becomes the default"
+    0
+
+# ---------------------------------------------------------------------------
+# Bounded tables
+# ---------------------------------------------------------------------------
+
+[[test]]
+fn test_thousand_entry_flood_stays_at_the_cache_cap() -> i32
+    var t = new_table()
+    for i in 0..1000
+        let target = Ipv6Addr.from_segments([0xFE80, 0, 0, 0, 0, 0, 0, i as u16])
+        match t.resolve(target, 1000, packet(0))
+            Lookup.Solicit => pass
+            Lookup.Queued => pass
+            Lookup.Dropped => pass
+            Lookup.Send(_) =>
+                assert false, "a fresh address has no MAC"
+    assert t.entry_count() == NEIGHBOR_CACHE_CAP, "the cache stays at its cap"
+    0
+
+[[test]]
+fn test_stale_entry_is_evicted_at_the_cache_cap() -> i32
+    var t = new_table()
+    for i in 0..NEIGHBOR_CACHE_CAP
+        let target = link_local(i as u16)
+        match t.resolve(target, 1000, packet(0))
+            Lookup.Solicit => pass
+            _ =>
+                assert false, "a fresh slot takes the entry"
+    assert t.entry_count() == NEIGHBOR_CACHE_CAP, "the cache is full"
+    let first = link_local(0)
+    match t.observe(na_message(first, peer_mac(), false, true, true), first, 1000)
+        NeighborObserved.Resolved(_) => pass
+        _ =>
+            assert false, "the first entry resolves"
+    # The resolved entry ages stale; the incomplete ones only retransmit.
+    let _aged = t.on_timer(stale_at())
+    is_state(@t, first, NeighborState.Stale)
+    let fresh = link_local(NEIGHBOR_CACHE_CAP as u16)
+    match t.resolve(fresh, stale_at(), packet(1))
+        Lookup.Solicit => pass
+        _ =>
+            assert false, "a stale slot is reused"
+    assert t.entry_count() == NEIGHBOR_CACHE_CAP, "still at the cap"
+    match t.state_of(first)
+        Some(_) =>
+            assert false, "the stale entry was evicted"
+        None => pass
+    0
