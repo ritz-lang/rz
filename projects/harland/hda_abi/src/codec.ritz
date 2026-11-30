@@ -1,0 +1,115 @@
+# A codec's audio function group, walked into a CodecGraph (docs/HDA.md
+# "Codec path").
+#
+# The driver supplies the link: one command out, one response back. A host
+# test supplies a fake codec. Nothing here touches a register or DMA memory.
+
+import hda_abi.verbs { Param, get_config_default, get_connection_list_entry, get_parameters }
+import hda_abi.caps {
+    ConnList, NodeRange, WCAP_CONN_LIST, WCAP_OUT_AMP, amp_caps, conn_list,
+    is_audio_function_group, is_pin_complex, long_conn, node_range, short_conn
+}
+import hda_abi.graph { CONNS_MAX, WIDGETS_MAX, CodecGraph, Widget }
+
+# The root node, whose Node Count names the function groups.
+const ROOT_NODE: u8 = 0
+
+# Node ids a short-form connection-list response packs, and a long-form one.
+const SHORT_PER_RESPONSE: i64 = 4
+const LONG_PER_RESPONSE: i64 = 2
+
+# A long-form entry too wide for this graph keeps its index with this id:
+# node 0 is the root, never a widget, so the walk passes over it.
+const UNREACHABLE_NODE: u8 = 0
+
+# One codec, as the walk sees it.
+pub trait CodecLink
+    # Send `cmd` and return the codec's response, or None when none came.
+    fn command(self: @&Self, cmd: u32) -> Option<u32>
+
+# Why a codec could not be walked.
+pub enum WalkError
+    NoResponse(u32)         # the command the codec did not answer
+    NoAudioGroup            # no function group below the root is audio
+
+impl WalkError
+    # What went wrong, for the boot log. A NoResponse's command is the
+    # caller's to print.
+    pub fn describe(self: WalkError) -> StrView
+        match self
+            NoResponse(_) => "codec did not answer"
+            NoAudioGroup => "no audio function group"
+
+fn ask<L: CodecLink>(link: @&L, cmd: u32) -> Result<u32, WalkError>
+    match link.command(cmd)
+        Some(v) => Ok(v)
+        None => Err(WalkError.NoResponse(cmd))
+
+fn param<L: CodecLink>(link: @&L, cad: u8, nid: u8, p: Param) -> Result<u32, WalkError>
+    ask(link, get_parameters(cad, nid, p))
+
+# One past the last node of `r` this graph can hold.
+fn node_end(r: NodeRange) -> i64
+    let end: i64 = (r.start as i64) + (r.count as i64)
+    if end > WIDGETS_MAX then WIDGETS_MAX else end
+
+# The first audio function group below the root.
+fn find_afg<L: CodecLink>(link: @&L, cad: u8) -> Result<u8, WalkError>
+    let groups: NodeRange = node_range(param(link, cad, ROOT_NODE, Param.NodeCount)?)
+    for nid in (groups.start as i64)..node_end(groups)
+        if nid > 0
+            let kind: u32 = param(link, cad, nid as u8, Param.FunctionGroupType)?
+            if is_audio_function_group(kind)
+                return Ok(nid as u8)
+    Err(WalkError.NoAudioGroup)
+
+# The first CONNS_MAX entries of `nid`'s connection list into `w`. An
+# entry keeps its index, so a connection select names the same entry the
+# codec does.
+fn read_conns<L: CodecLink>(link: @&L, cad: u8, nid: u8, w: @&Widget) -> Result<(), WalkError>
+    let list: ConnList = conn_list(param(link, cad, nid, Param.ConnectionListLength)?)
+    let total: i64 = if (list.count as i64) > CONNS_MAX then CONNS_MAX else list.count as i64
+    let per_response: i64 = if list.long then LONG_PER_RESPONSE else SHORT_PER_RESPONSE
+    var got: i64 = 0
+    while got < total
+        let resp: u32 = ask(link, get_connection_list_entry(cad, nid, got as u8))?
+        for k in 0..per_response
+            if got < total
+                w.conns[got] = conn_entry(list.long, resp, k as u8)
+                got += 1
+    w.conn_len = total as u8
+    Ok(())
+
+# Entry `k` of one connection-list response.
+fn conn_entry(long: bool, resp: u32, k: u8) -> u8
+    if not long
+        return short_conn(resp, k)
+    let id: u16 = long_conn(resp, k)
+    if (id as i64) >= WIDGETS_MAX then UNREACHABLE_NODE else id as u8
+
+# Widget `nid`: its capabilities, and for a pin its pin capabilities and
+# default configuration.
+fn read_widget<L: CodecLink>(link: @&L, cad: u8, nid: u8) -> Result<Widget, WalkError>
+    let wcaps: u32 = param(link, cad, nid, Param.AudioWidgetCaps)?
+    var w = Widget { present: true, nid: nid, wcaps: wcaps }
+    if is_pin_complex(wcaps)
+        w.pin_caps = param(link, cad, nid, Param.PinCaps)?
+        w.pin_default = ask(link, get_config_default(cad, nid))?
+    if (wcaps & WCAP_OUT_AMP) != 0
+        w.amp_out = true
+        w.amp_out_steps = amp_caps(param(link, cad, nid, Param.AmpOutCaps)?).steps
+    if (wcaps & WCAP_CONN_LIST) != 0
+        read_conns(link, cad, nid, @&w)?
+    Ok(w)
+
+# The audio function group of the codec at address `cad`, every widget
+# below it that the graph can hold.
+pub fn walk_codec<L: CodecLink>(link: @&L, cad: u8) -> Result<CodecGraph, WalkError>
+    let afg: u8 = find_afg(link, cad)?
+    var g = CodecGraph { cad: cad, afg: afg, count: 0 }
+    let widgets: NodeRange = node_range(param(link, cad, afg, Param.NodeCount)?)
+    for nid in (widgets.start as i64)..node_end(widgets)
+        if nid > 0
+            g.widgets[nid] = read_widget(link, cad, nid as u8)?
+            g.count += 1
+    Ok(g)

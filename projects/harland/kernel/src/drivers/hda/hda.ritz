@@ -1,0 +1,502 @@
+# Intel HD Audio: one output stream (docs/HDA.md).
+#
+# The controller is kernel-owned: there is no translated DMA domain on the
+# proof boot, so a ring-1 driver would not be spawned. The register map,
+# the codec walk, the command-ring bookkeeping, the output path and the
+# buffer descriptor list are hda_abi's, tested on the host. This file maps
+# BAR0, owns the DMA pages, sends commands through the CORB, and runs the
+# one stream.
+#
+# BSP-owned, like xHCI. Bring-up runs from kernel_main with interrupts off.
+# PcmPlay is forwarded to the BSP, the stream's MSI is aimed at the BSP, and
+# hda_tick ignores every other CPU, so the playback state is only ever
+# touched by one CPU and needs no lock. It is read and written volatile
+# because the interrupt and the syscall it wakes share it.
+
+import ritzlib.option
+import ritzlib.result
+import ritzlib.span { Span }
+import klog { klog, klog_dec, klog_hex }
+import io {
+    cpu_pause, memory_barrier, enable_interrupts, disable_interrupts, interrupts_enabled
+}
+import drivers.pci {
+    PciDevice, PCI_CLASS_MULTIMEDIA, pci_get_device_count, pci_get_device,
+    pci_enable_bus_master, pci_enable_memory, pci_disable_intx
+}
+import drivers.msix { msi_probe, msi_enable, msix_vector_alloc }
+import mm.vmm { vmm_map_mmio }
+import drivers.hda.hw { DmaPages, Mmio, RirbWindow, dma_pages }
+import proc.waitq { waitq_can_park, waitq_park, waitq_wake_irq }
+import arch.x86_64.tsc { deadline_after_us, deadline_passed }
+import arch.x86_64.apic { lapic_is_bsp }
+import hda_abi.verbs {
+    CORBCTL_RUN, CORBRP_RPRST, GCTL_CRST, INTCTL_GIE, REG_CORBCTL, REG_CORBLBASE,
+    REG_CORBRP, REG_CORBSIZE, REG_CORBUBASE, REG_CORBWP, REG_GCAP, REG_GCTL,
+    REG_INTCTL, REG_RINTCNT, REG_RIRBCTL, REG_RIRBLBASE, REG_RIRBSIZE,
+    REG_RIRBSTS, REG_RIRBUBASE, REG_RIRBWP, REG_STATESTS, RIRBCTL_INTCTL,
+    RIRBCTL_RUN, RIRBSTS_OVERRUN, RIRBSTS_RINTFL, RIRBWP_RPRST, first_codec
+}
+import hda_abi.ring { CommandRing, RingSize, corb_offset, ring_size, take_response }
+import hda_abi.stream {
+    GCAP_64OK, SDCTL_RUN, SDCTL_SRST, SDSTS_BCIS, SD_BDPL, SD_BDPU, SD_CBL,
+    SD_CTL, SD_FMT, SD_LPIB, SD_LVI, SD_STS, first_output_stream, sdctl_control,
+    sdctl_with_tag, stream_base
+}
+import hda_abi.codec { CodecLink, WalkError, walk_codec }
+import hda_abi.graph { CodecGraph, OutputPath, Setup, SetupError }
+import hda_abi.bdl {
+    BDL_ALIGN, BDL_ENTRY_BYTES, BDL_FLAGS_AT, BDL_LENGTH_AT, Bdl, BdlEntry, BdlError, build_bdl
+}
+import hda_abi.output { PCM_FMT_S16_48K_STEREO, STREAM_TAG }
+
+const PCI_SUBCLASS_HDA: u8 = 0x03
+
+# One page holds the command ring, the response ring and the descriptor
+# list, each 128-byte aligned. The 1 KiB after BDL_OFF is BDL_MAX entries
+# of BDL_ENTRY_BYTES. The PCM window is its own pages.
+const CORB_OFF: u64 = 0
+const RIRB_OFF: u64 = 1024
+const BDL_OFF: u64 = 3072
+const RING_PAGES: u32 = 1
+const PCM_PAGES: u32 = 64
+
+# Responses before RIRBSTS.RINTFL pauses the command ring. send() clears
+# the flag before each command, so the pause never holds one back.
+const RINTCNT_MAX: u16 = 0xFF
+
+# 48 kHz stereo 16-bit is 192 bytes per millisecond. A fragment is at
+# most 64 KiB, so the 256 KiB window is at most four descriptors.
+const PCM_BYTES_PER_MS: u64 = 192
+const FRAG_MAX: i64 = 65536
+const PLAY_SLACK_MS: u64 = 500
+const US_PER_MS: u64 = 1000
+
+const HDA_RESET_US: u64 = 100000
+const CODEC_US: u64 = 50000
+const CMD_US: u64 = 10000
+
+# Why bring-up stopped. Playback stays unavailable; the boot continues.
+enum HdaError
+    BadBar                  # BAR0 is missing, I/O space, or did not map
+    NoMemory                # no DMA pages
+    Above4G                 # DMA pages the controller cannot address
+    ResetTimeout            # the link did not leave reset
+    NoCodec                 # no codec answered the reset
+    RingTimeout             # a command ring did not stop for programming
+    NoStream                # the controller has no output stream
+    Walk(WalkError)         # the codec could not be walked
+    NoPath                  # no pin can play, or no DAC reaches one
+    Setup(SetupError)       # the path's commands were not built
+    Command(u32)            # a setup command the codec did not answer
+
+impl HdaError
+    fn describe(self: HdaError) -> StrView
+        match self
+            BadBar => "BAR0 unusable"
+            NoMemory => "out of DMA memory"
+            Above4G => "DMA page above 4 GiB"
+            ResetTimeout => "reset timed out"
+            NoCodec => "no codec"
+            RingTimeout => "command ring did not stop"
+            NoStream => "no output stream"
+            Walk(e) => e.describe()
+            NoPath => "no output path"
+            Setup(_) => "too many setup commands"
+            Command(_) => "codec command unanswered"
+
+# Why a playback did not run.
+pub enum PlayError
+    NotReady                # no controller came up
+    BadLength               # empty, larger than the window, or not 128-byte units
+    Fragments(BdlError)     # the buffer did not split into descriptors
+    StreamReset             # the stream did not stop or leave reset
+    Timeout                 # no completion before the deadline
+
+# How the stream's completion reaches the driver.
+pub enum HdaIrqMode
+    Msi                     # an MSI aimed at the BSP, the tick as the fallback
+    Poll                    # the BSP tick only
+
+enum HdaIrq
+    Polled
+    Msi(u8)                 # the vector
+
+# Where the stream is. Stored as its u8 in `play_state`.
+enum PlayState: u8
+    Idle = 0
+    Playing = 1
+    Done = 2
+    TimedOut = 3
+
+# The one controller, once brought up.
+struct Hda
+    regs: Mmio
+    cad: u8                 # the codec's address on the link
+    rings: DmaPages         # CORB, RIRB and BDL
+    pcm: DmaPages           # the playback window
+    ring: CommandRing
+    sd: u64                 # the output stream's register window, from BAR0
+    sd_index: i64
+    cbl: u32                # the bytes the running stream plays
+    irq: HdaIrq
+    noted: bool             # the first command has been logged
+
+var hda: Hda
+var hda_ready: bool = false
+# The interrupt side writes these and the waiting syscall reads them, both
+# on the BSP: volatile, so neither copy is cached in a register.
+var play_state: u8 = 0      # a PlayState
+var play_deadline: u64 = 0
+
+fn state() -> PlayState
+    match PlayState.from(volatile_load(@play_state))
+        Some(s) => s
+        None => PlayState.Idle
+
+fn set_state(s: PlayState)
+    volatile_store(@play_state, s as u8)
+
+impl Hda
+    # The first command and its response, so a dead codec shows on the
+    # serial line.
+    fn note(self: @&Hda, cmd: u32, resp: Option<u32>)
+        if self.noted
+            return
+        self.noted = true
+        klog("[hda] cmd ")
+        klog_hex(cmd as u64)
+        match resp
+            Some(v) =>
+                klog(" -> ")
+                klog_hex(v as u64)
+            None => klog(" -> timeout")
+        klog("\n")
+
+    # One command through the CORB and its response, or None after CMD_US.
+    fn send(self: @&Hda, cmd: u32) -> Option<u32>
+        self.regs.wr8(REG_RIRBSTS, RIRBSTS_RINTFL | RIRBSTS_OVERRUN)
+        let slot: i64 = self.ring.next_command_slot()
+        self.rings.store32(CORB_OFF + corb_offset(slot), cmd)
+        memory_barrier()
+        self.regs.wr16(REG_CORBWP, slot as u16)
+        let rirb = RirbWindow { base: self.rings.virt + RIRB_OFF }
+        let deadline: u64 = deadline_after_us(CMD_US)
+        while not deadline_passed(deadline)
+            match take_response(@&self.ring, @rirb, self.regs.rd16(REG_RIRBWP))
+                Some(resp) =>
+                    self.note(cmd, Some(resp))
+                    return Some(resp)
+                None => pass
+            cpu_pause()
+        self.note(cmd, None)
+        None
+
+    # Leave reset, then wait until a codec sets a STATESTS bit.
+    fn reset_link(self: @Hda) -> Result<(), HdaError>
+        let r: Mmio = self.regs
+        r.wr32(REG_GCTL, r.rd32(REG_GCTL) & ~GCTL_CRST)
+        if not r.wait32(REG_GCTL, GCTL_CRST, 0, HDA_RESET_US)
+            return Err(HdaError.ResetTimeout)
+        r.wr32(REG_GCTL, r.rd32(REG_GCTL) | GCTL_CRST)
+        if not r.wait32(REG_GCTL, GCTL_CRST, GCTL_CRST, HDA_RESET_US)
+            return Err(HdaError.ResetTimeout)
+        let deadline: u64 = deadline_after_us(CODEC_US)
+        while r.rd16(REG_STATESTS) == 0
+            if deadline_passed(deadline)
+                return Err(HdaError.NoCodec)
+            cpu_pause()
+        Ok(())
+
+    # Stop both rings, size them to what both support, point them at the
+    # ring page and start them. Both read and write pointers are reset.
+    fn program_rings(self: @&Hda) -> Result<(), HdaError>
+        let r: Mmio = self.regs
+        r.wr8(REG_CORBCTL, 0)
+        r.wr8(REG_RIRBCTL, 0)
+        if not r.wait8(REG_CORBCTL, CORBCTL_RUN, 0, CMD_US)
+            return Err(HdaError.RingTimeout)
+        if not r.wait8(REG_RIRBCTL, RIRBCTL_RUN, 0, CMD_US)
+            return Err(HdaError.RingTimeout)
+        let corb_cap: u8 = r.rd8(REG_CORBSIZE)
+        let rirb_cap: u8 = r.rd8(REG_RIRBSIZE)
+        let size: RingSize = ring_size(corb_cap, rirb_cap)
+        r.wr8(REG_CORBSIZE, size.select(corb_cap))
+        r.wr8(REG_RIRBSIZE, size.select(rirb_cap))
+        r.wr_addr(REG_CORBLBASE, REG_CORBUBASE, self.rings.phys + CORB_OFF)
+        r.wr_addr(REG_RIRBLBASE, REG_RIRBUBASE, self.rings.phys + RIRB_OFF)
+        r.wr16(REG_CORBRP, CORBRP_RPRST)
+        if not r.wait16(REG_CORBRP, CORBRP_RPRST, CORBRP_RPRST, CMD_US)
+            return Err(HdaError.RingTimeout)
+        r.wr16(REG_CORBRP, 0)
+        if not r.wait16(REG_CORBRP, CORBRP_RPRST, 0, CMD_US)
+            return Err(HdaError.RingTimeout)
+        r.wr16(REG_RIRBWP, RIRBWP_RPRST)
+        r.wr16(REG_RINTCNT, RINTCNT_MAX)
+        self.ring = CommandRing.new(size)
+        r.wr8(REG_CORBCTL, CORBCTL_RUN)
+        r.wr8(REG_RIRBCTL, RIRBCTL_RUN | RIRBCTL_INTCTL)
+        Ok(())
+
+    # Stop the rings' DMA, before their pages go back.
+    fn stop_rings(self: @Hda)
+        self.regs.wr8(REG_CORBCTL, 0)
+        self.regs.wr8(REG_RIRBCTL, 0)
+
+    # The codec walked, its output path chosen, and the path's commands sent.
+    fn open_path(self: @&Hda) -> Result<(), HdaError>
+        let cad: u8 = self.cad
+        let g: CodecGraph = match walk_codec(self, cad)
+            Ok(walked) => walked
+            Err(e) => return Err(HdaError.Walk(e))
+        let path: OutputPath = match g.select_output()
+            Some(p) => p
+            None => return Err(HdaError.NoPath)
+        klog("[hda] pin ")
+        klog_hex(path.pin as u64)
+        klog(" dac ")
+        klog_hex(path.dac as u64)
+        klog("\n")
+        let setup: Setup = match g.output_setup(@path)
+            Ok(s) => s
+            Err(e) => return Err(HdaError.Setup(e))
+        for i in 0..setup.count
+            match self.send(setup.commands[i])
+                Some(_) => pass
+                None => return Err(HdaError.Command(setup.commands[i]))
+        Ok(())
+
+    # Stop the stream, then pulse its reset. RUN must read back clear
+    # before SRST is set.
+    fn stream_reset(self: @Hda) -> Result<(), PlayError>
+        let r: Mmio = self.regs
+        let ctl: u64 = self.sd + SD_CTL
+        r.wr32(ctl, sdctl_control(r.rd32(ctl)) & ~SDCTL_RUN)
+        if not r.wait32(ctl, SDCTL_RUN, 0, CMD_US)
+            return Err(PlayError.StreamReset)
+        r.wr32(ctl, sdctl_control(r.rd32(ctl)) | SDCTL_SRST)
+        if not r.wait32(ctl, SDCTL_SRST, SDCTL_SRST, CMD_US)
+            return Err(PlayError.StreamReset)
+        r.wr32(ctl, sdctl_control(r.rd32(ctl)) & ~SDCTL_SRST)
+        if not r.wait32(ctl, SDCTL_SRST, 0, CMD_US)
+            return Err(PlayError.StreamReset)
+        Ok(())
+
+    # Reset the stopped stream and point it at `list`, `nbytes` long. RUN
+    # stays clear: start() sets the state before the DMA begins.
+    fn program_stream(self: @&Hda, list: @Bdl, nbytes: u32) -> Result<(), PlayError>
+        self.stream_reset()?
+        for i in 0..list.count
+            let e: BdlEntry = list.entries[i]
+            let at: u64 = BDL_OFF + (i as u64) * BDL_ENTRY_BYTES
+            self.rings.store64(at, e.addr)
+            self.rings.store32(at + BDL_LENGTH_AT, e.length)
+            self.rings.store32(at + BDL_FLAGS_AT, e.flags())
+        let r: Mmio = self.regs
+        r.wr_addr(self.sd + SD_BDPL, self.sd + SD_BDPU, self.rings.phys + BDL_OFF)
+        r.wr32(self.sd + SD_CBL, nbytes)
+        r.wr16(self.sd + SD_LVI, (list.count - 1) as u16)
+        r.wr16(self.sd + SD_FMT, PCM_FMT_S16_48K_STEREO)
+        r.wr32(self.sd + SD_LPIB, 0)
+        r.wr8(self.sd + SD_STS, SDSTS_BCIS)
+        r.wr32(self.sd + SD_CTL, sdctl_with_tag(r.rd32(self.sd + SD_CTL), STREAM_TAG))
+        r.wr32(REG_INTCTL, INTCTL_GIE | ((1 as u32) << (self.sd_index as u32)))
+        self.cbl = nbytes
+        Ok(())
+
+    fn start(self: @Hda, deadline: u64)
+        play_deadline = deadline
+        set_state(PlayState.Playing)
+        memory_barrier()
+        let ctl: u64 = self.sd + SD_CTL
+        self.regs.wr32(ctl, sdctl_control(self.regs.rd32(ctl)) | SDCTL_RUN)
+
+    # Clear RUN and the completion bit, and leave `end` for the waiter.
+    fn finish(self: @Hda, end: PlayState)
+        let ctl: u64 = self.sd + SD_CTL
+        self.regs.wr32(ctl, sdctl_control(self.regs.rd32(ctl)) & ~SDCTL_RUN)
+        self.regs.wr8(self.sd + SD_STS, SDSTS_BCIS)
+        set_state(end)
+        waitq_wake_irq()
+
+    # True when the stream has played its buffer: the completion bit is
+    # set, or the link position reached the buffer's end. QEMU wraps the
+    # position back to 0 as it sets the bit, so the bit is the one that stays.
+    fn completed(self: @Hda) -> bool
+        let sts: u8 = self.regs.rd8(self.sd + SD_STS)
+        (sts & SDSTS_BCIS) != 0 or self.regs.rd32(self.sd + SD_LPIB) >= self.cbl
+
+# The codec walk sends its commands through the CORB.
+impl CodecLink for Hda
+    fn command(self: @&Hda, cmd: u32) -> Option<u32>
+        self.send(cmd)
+
+# Interrupt side, from the MSI or the BSP tick. It does not log: the serial
+# lock taken from an interrupt can deadlock the syscall that is waiting.
+fn on_complete(timer: bool)
+    if not hda_ready or state() != PlayState.Playing
+        return
+    if hda.completed()
+        hda.finish(PlayState.Done)
+    else if timer and deadline_passed(play_deadline)
+        hda.finish(PlayState.TimedOut)
+
+fn is_hda(d: @PciDevice) -> bool
+    d.class_code == PCI_CLASS_MULTIMEDIA and d.subclass == PCI_SUBCLASS_HDA
+
+fn use_poll(pci: *PciDevice, why: StrView) -> HdaIrq
+    pci_disable_intx(pci)
+    klog("[hda] no vector (")
+    klog(why)
+    klog("): the BSP tick polls it\n")
+    HdaIrq.Polled
+
+# The stream's completion: an MSI aimed at the BSP, or the tick.
+fn arm_irq(pci: *PciDevice, mode: HdaIrqMode) -> HdaIrq
+    match mode
+        Poll => return use_poll(pci, "hda-poll")
+        Msi => pass
+    let msg = match msi_probe(pci)
+        Some(m) => m
+        None => return use_poll(pci, "no MSI")
+    let v: u8 = msix_vector_alloc()
+    if v == 0
+        return use_poll(pci, "out of MSI vectors")
+    match msi_enable(msg, v)
+        Ok(_) => HdaIrq.Msi(v)
+        Err(_) => use_poll(pci, "MSI not aimed")
+
+# Everything after the DMA pages: the link, the rings, the stream and the
+# codec path. On an error the caller stops the rings and frees the pages.
+fn start_controller(h: @&Hda) -> Result<(), HdaError>
+    h.reset_link()?
+    if (h.regs.rd16(REG_GCAP) & GCAP_64OK) == 0
+        if not (h.rings.below_4g() and h.pcm.below_4g())
+            return Err(HdaError.Above4G)
+    h.cad = match first_codec(h.regs.rd16(REG_STATESTS))
+        Some(cad) => cad
+        None => return Err(HdaError.NoCodec)
+    h.program_rings()?
+    h.sd_index = match first_output_stream(h.regs.rd16(REG_GCAP))
+        Some(i) => i
+        None => return Err(HdaError.NoStream)
+    h.sd = stream_base(h.sd_index)
+    klog("[hda] out ")
+    klog_dec(h.sd_index)
+    klog("\n")
+    h.open_path()
+
+# The PCI layer hands out its table entries as `*PciDevice` and takes them
+# back that way, so `pci` stays raw only to be passed back to it.
+fn bring_up(pci: *PciDevice, mode: HdaIrqMode) -> Result<(), HdaError>
+    let d: PciDevice = *pci
+    if d.bar[0] == 0 or d.bar_is_io[0] != 0 or d.bar_size[0] == 0
+        return Err(HdaError.BadBar)
+    let mmio: u64 = vmm_map_mmio(d.bar[0], d.bar_size[0])
+    if mmio == 0
+        return Err(HdaError.BadBar)
+    pci_enable_memory(pci)
+    pci_enable_bus_master(pci)
+    klog("[hda] ")
+    d.log()
+    klog("\n")
+    let rings: DmaPages = match dma_pages(RING_PAGES)
+        Some(p) => p
+        None => return Err(HdaError.NoMemory)
+    let pcm: DmaPages = match dma_pages(PCM_PAGES)
+        Some(p) => p
+        None =>
+            rings.free()
+            return Err(HdaError.NoMemory)
+    var h = Hda {
+        regs: Mmio { base: mmio }, cad: 0, rings: rings, pcm: pcm,
+        ring: CommandRing.new(RingSize.Two), sd: 0, sd_index: 0, cbl: 0,
+        irq: HdaIrq.Polled, noted: false
+    }
+    match start_controller(@&h)
+        Ok(_) => pass
+        Err(e) =>
+            h.stop_rings()
+            h.rings.free()
+            h.pcm.free()
+            return Err(e)
+    h.irq = arm_irq(pci, mode)
+    hda = h
+    hda_ready = true
+    Ok(())
+
+# kernel_main's HDA step, after USB. No controller is a normal boot: the
+# line says so and the kernel continues. The first multimedia/HDA function
+# is the one this slice claims.
+pub fn hda_boot(mode: HdaIrqMode)
+    klog("  [..] HDA")
+    for i in 0..pci_get_device_count()
+        let pci: *PciDevice = pci_get_device(i)
+        let d: PciDevice = *pci
+        if is_hda(@d)
+            match bring_up(pci, mode)
+                Ok(_) => klog("\r  [OK] HDA\n")
+                Err(e) =>
+                    klog("\r  [!!] HDA (")
+                    klog(e.describe())
+                    klog(")\n")
+            return
+    klog("\r  [..] HDA (no controller)\n")
+
+# The MSI handler's share: complete the stream when `vector` is its vector.
+pub fn hda_irq(vector: u64)
+    if not hda_ready
+        return
+    match hda.irq
+        Msi(v) =>
+            if vector == (v as u64)
+                on_complete(false)
+        Polled => pass
+
+# The BSP tick's share: complete a polled stream, and stop one that has
+# run past its deadline whatever its interrupt.
+pub fn hda_tick()
+    if lapic_is_bsp()
+        on_complete(true)
+
+# Wait, parked when this CPU can park, until the interrupt side ends the
+# playback. Interrupts are on while waiting and as the caller had them after.
+fn wait_for_stream() -> PlayState
+    let was_on: bool = interrupts_enabled()
+    while state() == PlayState.Playing
+        disable_interrupts()
+        let park: bool = state() == PlayState.Playing and waitq_can_park()
+        if park
+            waitq_park()
+        enable_interrupts()
+        if not park
+            cpu_pause()
+    if not was_on
+        disable_interrupts()
+    state()
+
+# Play `pcm`, 48 kHz 16-bit stereo, on the output stream: the bytes played,
+# or why not. The bytes are copied into the DMA window first, so `pcm` may
+# be user memory the caller has checked. Runs on the BSP.
+pub fn hda_pcm_play(pcm: [u8]) -> Result<i64, PlayError>
+    if not hda_ready or not lapic_is_bsp()
+        return Err(PlayError.NotReady)
+    let window: Span<u8> = hda.pcm.span()
+    if pcm.len == 0 or pcm.len > window.len or pcm.len % BDL_ALIGN != 0
+        return Err(PlayError.BadLength)
+    window.copy_from(pcm)
+    let list: Bdl = match build_bdl(hda.pcm.phys, pcm.len, FRAG_MAX)
+        Ok(l) => l
+        Err(e) => return Err(PlayError.Fragments(e))
+    hda.program_stream(@list, pcm.len as u32)?
+    let play_ms: u64 = (pcm.len as u64) / PCM_BYTES_PER_MS + PLAY_SLACK_MS
+    hda.start(deadline_after_us(play_ms * US_PER_MS))
+    let end: PlayState = wait_for_stream()
+    set_state(PlayState.Idle)
+    match end
+        Done =>
+            match hda.irq
+                Msi(_) => klog("[hda] stream ran, MSI\n")
+                Polled => klog("[hda] stream ran, polled\n")
+            Ok(pcm.len)
+        Idle | Playing | TimedOut => Err(PlayError.Timeout)

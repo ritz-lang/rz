@@ -1,0 +1,104 @@
+# The CORB and RIRB command rings' bookkeeping (sections 3.3.18-3.3.32,
+# 4.4.1 and 4.4.2).
+#
+# The controller reads commands from the CORB and writes responses into
+# the RIRB, both in DMA memory the driver owns. This module decides the
+# ring size, the CORB slot each command goes in, and which RIRB entries are
+# new. The memory and the registers stay with the caller.
+
+import hda_abi.verbs { CORB_ENTRY_BYTES, RIRB_ENTRY_BYTES }
+
+# CORBSIZE and RIRBSIZE: bits 6:4 say which sizes the ring supports, and
+# bits 1:0 select one.
+pub const RINGSIZE_CAP_16: u8 = 1 << 5
+pub const RINGSIZE_CAP_256: u8 = 1 << 6
+pub const RINGSIZE_SELECT_MASK: u8 = 0x03
+
+# A response's extended word: bit 4 marks an unsolicited response.
+pub const RIRB_EX_UNSOL: u32 = 1 << 4
+
+# A ring size, as the size-select field encodes it.
+pub enum RingSize: u8
+    Two = 0
+    Sixteen = 1
+    TwoFiftySix = 2
+
+impl RingSize
+    # Entries in a ring of this size.
+    pub fn entries(self: RingSize) -> i64
+        match self
+            Two => 2
+            Sixteen => 16
+            TwoFiftySix => 256
+
+    # The CORBSIZE or RIRBSIZE value that selects this size, keeping the
+    # read-only capability bits of `reg`.
+    pub fn select(self: RingSize, reg: u8) -> u8
+        (reg & ~RINGSIZE_SELECT_MASK) | (self as u8)
+
+# The largest size both rings support, from the CORBSIZE and RIRBSIZE
+# registers. Two entries when they share no larger size.
+pub fn ring_size(corb_cap: u8, rirb_cap: u8) -> RingSize
+    let both: u8 = corb_cap & rirb_cap
+    if (both & RINGSIZE_CAP_256) != 0
+        return RingSize.TwoFiftySix
+    if (both & RINGSIZE_CAP_16) != 0
+        return RingSize.Sixteen
+    RingSize.Two
+
+# One RIRB entry: the response and its extended word.
+pub struct RirbEntry
+    response: u32
+    ex: u32
+
+impl RirbEntry
+    # True for a response the codec sent unasked, not the answer to a command.
+    pub fn unsolicited(self: @RirbEntry) -> bool
+        (self.ex & RIRB_EX_UNSOL) != 0
+
+# The response ring's memory.
+pub trait RirbMemory
+    # The entry in `slot`, which is below the ring's size.
+    fn entry(self: @Self, slot: i64) -> RirbEntry
+
+# Where both rings are. The pointers start at slot 0 after a reset, which
+# is also the hardware's.
+pub struct CommandRing
+    size: RingSize
+    corb_wp: i64            # the slot of the last command written
+    rirb_rp: i64            # the slot of the last response read
+
+impl CommandRing
+    # A ring of `size` entries, just reset.
+    pub fn new(size: RingSize) -> CommandRing
+        CommandRing { size: size, corb_wp: 0, rirb_rp: 0 }
+
+    # The CORB slot for the next command. The controller reads from CORBRP+1
+    # through CORBWP, so the slot advances before the command is stored; the
+    # caller stores it there and then writes the slot to CORBWP.
+    pub fn next_command_slot(self: @&CommandRing) -> i64
+        self.corb_wp = (self.corb_wp + 1) % self.size.entries()
+        self.corb_wp
+
+# The byte offset of CORB `slot` from the CORB's base.
+pub fn corb_offset(slot: i64) -> u64
+    (slot as u64) * CORB_ENTRY_BYTES
+
+# The byte offset of RIRB `slot` from the RIRB's base.
+pub fn rirb_offset(slot: i64) -> u64
+    (slot as u64) * RIRB_ENTRY_BYTES
+
+# The last solicited response written up to `hw_wp`, the RIRBWP register,
+# or None when there is none. Every entry passed is consumed, unsolicited
+# ones included. The controller advances RIRBWP before it writes, so after
+# a reset the first response is in slot 1.
+pub fn take_response<M: RirbMemory>(ring: @&CommandRing, mem: @M, hw_wp: u16) -> Option<u32>
+    let entries: i64 = ring.size.entries()
+    let wp: i64 = (hw_wp as i64) % entries
+    var found: Option<u32> = None
+    while ring.rirb_rp != wp
+        ring.rirb_rp = (ring.rirb_rp + 1) % entries
+        let e: RirbEntry = mem.entry(ring.rirb_rp)
+        if not e.unsolicited()
+            found = Some(e.response)
+    found

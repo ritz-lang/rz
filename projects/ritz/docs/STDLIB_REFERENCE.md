@@ -2944,6 +2944,32 @@ fn read_if_present(path: StrView) -> i32
 
 ---
 
+### pcm
+
+**Module**: `ritzlib.pcm`
+
+PCM playback on the HD Audio output, as a `Result`: Harland's PcmPlay (234)
+plays one buffer of 48 kHz 16-bit stereo to its end. Linux has no device
+behind this API and answers ENODEV.
+
+```ritz
+import ritzlib.pcm
+import ritzlib.errno
+
+# Play a 128-byte buffer of silence: 32 frames.
+fn play_silence() -> i32
+    var buf: [128]u8 = [0; 128]
+    match pcm_play(@buf)
+        Ok(_) => 0
+        Err(_) => 1
+```
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `pcm_play` | `fn(pcm: Span<u8>) -> Result<i64, Errno>` | Play `pcm` and return the bytes played. `Inval`: empty, larger than the device window, or not whole 128-byte units. `Other(19)` (ENODEV): no output, and always on Linux. `Io`: the stream did not complete |
+
+---
+
 ### random
 
 **Module**: `ritzlib.random`

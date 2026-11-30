@@ -1,0 +1,102 @@
+# The CORB and RIRB bookkeeping (docs/HDA.md "Device model"), against a
+# response ring held in an array.
+import hda_abi.ring {
+    RINGSIZE_CAP_16, RINGSIZE_CAP_256, RIRB_EX_UNSOL, CommandRing, RingSize,
+    RirbEntry, RirbMemory, corb_offset, ring_size, rirb_offset, take_response
+}
+
+# Sixteen response slots, as a controller with a 16-entry RIRB writes them.
+struct FakeRirb
+    slots: [16]RirbEntry
+
+impl RirbMemory for FakeRirb
+    fn entry(self: @FakeRirb, slot: i64) -> RirbEntry
+        self.slots[slot]
+
+fn empty_rirb() -> FakeRirb
+    var r: FakeRirb
+    for i in 0..16
+        r.slots[i] = RirbEntry { response: 0, ex: 0 }
+    r
+
+[[test]]
+fn test_ring_size_is_the_largest_both_rings_support() -> i32
+    let both: u8 = RINGSIZE_CAP_16 | RINGSIZE_CAP_256
+    assert ring_size(both, both).entries() == 256, "both take 256"
+    assert ring_size(both, RINGSIZE_CAP_16).entries() == 16, "the RIRB only takes 16"
+    assert ring_size(0, both).entries() == 2, "the CORB names no larger size"
+    assert ring_size(RINGSIZE_CAP_256, RINGSIZE_CAP_16).entries() == 2, "no common larger size"
+    0
+
+# The size field is bits 1:0; the capability bits above it are read-only.
+[[test]]
+fn test_ring_size_select_keeps_the_capability_bits() -> i32
+    assert RingSize.TwoFiftySix.select(0x42) == 0x42, "256 is field 2"
+    assert RingSize.Sixteen.select(0x63) == 0x61, "16 is field 1, the old field replaced"
+    assert RingSize.Two.select(0x23) == 0x20, "2 is field 0"
+    0
+
+# CORBWP names the last command written, so the first command after a
+# reset goes in slot 1, and the slot wraps at the ring's size.
+[[test]]
+fn test_command_slots_start_at_one_and_wrap() -> i32
+    var ring = CommandRing.new(RingSize.Sixteen)
+    assert ring.next_command_slot() == 1, "first command"
+    for k in 0..14
+        assert ring.next_command_slot() == k + 2, "one slot per command"
+    assert ring.next_command_slot() == 0, "the 16th command wraps to slot 0"
+    assert corb_offset(3) == 12, "4 bytes per command"
+    assert rirb_offset(3) == 24, "8 bytes per response"
+    0
+
+[[test]]
+fn test_take_response_reads_the_slot_after_the_reset() -> i32
+    var mem = empty_rirb()
+    mem.slots[1] = RirbEntry { response: 0x10EC0256, ex: 0 }
+    var ring = CommandRing.new(RingSize.Sixteen)
+    match take_response(@&ring, @mem, 0)
+        Some(_) =>
+            assert false, "RIRBWP has not moved"
+        None => pass
+    match take_response(@&ring, @mem, 1)
+        Some(v) =>
+            assert v == 0x10EC0256, "the response in slot 1"
+        None =>
+            assert false, "one response arrived"
+    match take_response(@&ring, @mem, 1)
+        Some(_) =>
+            assert false, "slot 1 was taken already"
+        None => pass
+    0
+
+# An unsolicited response is consumed and passed over; a wrap from slot 15
+# to slot 1 drains 0 and 1.
+[[test]]
+fn test_take_response_skips_unsolicited_and_wraps() -> i32
+    var mem = empty_rirb()
+    var ring = CommandRing.new(RingSize.Sixteen)
+    ring.rirb_rp = 14
+    mem.slots[15] = RirbEntry { response: 0xAAAA, ex: 0 }
+    mem.slots[0] = RirbEntry { response: 0xBBBB, ex: RIRB_EX_UNSOL }
+    mem.slots[1] = RirbEntry { response: 0xCCCC, ex: RIRB_EX_UNSOL }
+    match take_response(@&ring, @mem, 1)
+        Some(v) =>
+            assert v == 0xAAAA, "the solicited response before the unsolicited ones"
+        None =>
+            assert false, "slot 15 is solicited"
+    assert ring.rirb_rp == 1, "every entry up to RIRBWP is consumed"
+    0
+
+# RIRBWP is 8 bits; a 16-entry ring reads it modulo 16.
+[[test]]
+fn test_take_response_reads_rirbwp_modulo_the_ring() -> i32
+    var mem = empty_rirb()
+    mem.slots[2] = RirbEntry { response: 7, ex: 0 }
+    var ring = CommandRing.new(RingSize.Sixteen)
+    ring.rirb_rp = 1
+    match take_response(@&ring, @mem, 0x12)
+        Some(v) =>
+            assert v == 7, "0x12 is slot 2 of 16"
+        None =>
+            assert false, "slot 2"
+    0
