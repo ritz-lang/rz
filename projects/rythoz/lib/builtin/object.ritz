@@ -1,0 +1,256 @@
+# builtin/object.ritz - the operations every Python value shares.
+#
+# `len`, `repr`, `str`, truthiness, equality, hashing and the type name of a
+# heap value, over the tags `lib.value` defines. A container's repr is built
+# from its elements' reprs, so `[1, 'a']` prints the way CPython prints it.
+# The failure of each is a `PyError` carrying CPython's message, which is what
+# the differential fixture compares.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_from_i64, string_new }
+import ritzlib.strview { StrView }
+
+import lib.value { DictEntry, Object, ObjKind, Value, ValueHeap, ValueError }
+import lib.builtin.exceptions { ExceptionKind, PyError, type_error }
+
+# The Python type name of a heap kind.
+pub fn kind_name(kind: ObjKind) -> StrView
+    match kind
+        Int => "int"
+        Float => "float"
+        Str => "str"
+        Bytes => "bytes"
+        Tuple => "tuple"
+        List => "list"
+        Dict => "dict"
+        Set => "set"
+        Function => "function"
+        Type => "type"
+        Generator => "generator"
+        NoneType => "NoneType"
+        Bool => "bool"
+
+# The Python type name of any value.
+pub fn value_type_name(value: Value) -> StrView
+    if value.is_small_int()
+        return "int"
+    match value.as_obj_id()
+        Some(id) => kind_name(id.kind())
+        None => "int"
+
+# "object of type 'X' has no len()", CPython's TypeError text.
+pub fn no_len(type_name: StrView) -> PyError
+    var message: String = string_new()
+    format_into(@&message, "object of type '{type_name}' has no len()")
+    type_error(message.as_view())
+
+# "'X' object has no attribute 'name'", CPython's AttributeError text.
+pub fn no_attribute(type_name: StrView, name: StrView) -> PyError
+    var message: String = string_new()
+    format_into(@&message, "'{type_name}' object has no attribute '{name}'")
+    PyError.new(ExceptionKind.AttributeError, message.as_view())
+
+# "'X' object is not callable", CPython's TypeError text.
+pub fn not_callable(type_name: StrView) -> PyError
+    var message: String = string_new()
+    format_into(@&message, "'{type_name}' object is not callable")
+    type_error(message.as_view())
+
+# "unhashable type: 'X'", CPython's TypeError text.
+pub fn unhashable(type_name: StrView) -> PyError
+    var message: String = string_new()
+    format_into(@&message, "unhashable type: '{type_name}'")
+    type_error(message.as_view())
+
+# The number of code points in UTF-8 text: CPython's len(str).
+pub fn utf8_len(text: StrView) -> i64
+    var count: i64 = 0
+    for byte in text
+        if (byte & 192) != 128
+            count += 1
+    count
+
+# The byte offset of the code point after the one starting at `at`.
+pub fn utf8_advance(text: StrView, at: i64) -> i64
+    var i: i64 = at + 1
+    while i < text.len
+        let byte: u8 = text.get(i)
+        if (byte & 192) != 128
+            break
+        i += 1
+    i
+
+# The code point starting at byte `at` as a view of `text`.
+pub fn utf8_codepoint(text: StrView, at: i64) -> StrView
+    text.slice(at, utf8_advance(text, at))
+
+# The payload of `value`, or None for an immediate or a freed handle.
+pub fn payload(h: @ValueHeap, value: Value) -> Option<@Object>
+    h.deref(value)
+
+# len(value), or CPython's TypeError for a value without one.
+pub fn value_len(h: @ValueHeap, value: Value) -> Result<i64, PyError>
+    if value.is_small_int()
+        return Err(no_len("int"))
+    let object: @Object = match h.deref(value)
+        Some(found) => found
+        None => return Err(no_len("object"))
+    match *object
+        Str(text) => Ok(utf8_len(text.as_view()))
+        Bytes(data) => Ok(data.len)
+        Tuple(items) => Ok(items.len)
+        List(items) => Ok(items.len)
+        Dict(entries) => Ok(entries.len)
+        Set(items) => Ok(items.len)
+        Int(_) => Err(no_len("int"))
+        Float(_) => Err(no_len("float"))
+        Bool(_) => Err(no_len("bool"))
+        NoneObject => Err(no_len("NoneType"))
+        Function => Err(no_len("function"))
+        Type => Err(no_len("type"))
+        Generator => Err(no_len("generator"))
+
+# CPython's truthiness of a value.
+pub fn value_truthy(h: @ValueHeap, value: Value) -> bool
+    value.truthy(h)
+
+# CPython's `==` of two values.
+pub fn value_equal(h: @ValueHeap, left: Value, right: Value) -> bool
+    left.equal(h, right)
+
+# A stable identity for a value: the fixnum, or the heap slot index. CPython
+# uses the address, which this cannot reproduce; equal runs are all a test
+# may rely on.
+pub fn value_id(h: @ValueHeap, value: Value) -> i64
+    match value.as_small_int()
+        Some(n) => n
+        None => match value.as_obj_id()
+            Some(id) => id.index() as i64
+            None => 0
+
+# CPython's hash(value), or its unhashable-type TypeError.
+pub fn value_hash(h: @ValueHeap, value: Value) -> Result<i64, PyError>
+    match value.hash(h)
+        Ok(n) => Ok(n)
+        Err(reason) =>
+            match reason
+                TypeError => Err(type_error("unhashable type"))
+                Unhashable => Err(unhashable(value_type_name(value)))
+                DivideByZero => Err(PyError.new(ExceptionKind.ZeroDivisionError, "division by zero"))
+                Overflow => Err(PyError.new(ExceptionKind.OverflowError, "integer too large to convert to float"))
+                OutOfMemory => Err(PyError.new(ExceptionKind.MemoryError, ""))
+                NotScalar => Err(type_error("value has no scalar representation"))
+
+# The repr of a run of values, comma-separated.
+fn items_repr(h: @ValueHeap, items: @Vec<Value>) -> Result<String, PyError>
+    var out: String = string_new()
+    for i in 0..items.len
+        if i > 0
+            let comma: bool = out.push_str(", ")
+        let item: Value = items.get(i)
+        let text: String = value_repr(h, item)?
+        let appended: bool = out.push_str(text.as_view())
+    Ok(out)
+
+# CPython's repr(value), containers included.
+pub fn value_repr(h: @ValueHeap, value: Value) -> Result<String, PyError>
+    if value.is_small_int()
+        let immediate: i64 = value.as_small_int().unwrap_or(0)
+        return Ok(string_from_i64(immediate))
+    let object: @Object = match h.deref(value)
+        Some(found) => found
+        None => return Ok(string_from("<freed object>"))
+    match *object
+        Str(_) =>
+            match value.to_repr(h)
+                Ok(text) => Ok(text)
+                Err(reason) => Err(repr_error(reason))
+        Bytes(_) =>
+            match value.to_repr(h)
+                Ok(text) => Ok(text)
+                Err(reason) => Err(repr_error(reason))
+        Int(_) =>
+            match value.to_repr(h)
+                Ok(text) => Ok(text)
+                Err(reason) => Err(repr_error(reason))
+        Float(_) =>
+            match value.to_repr(h)
+                Ok(text) => Ok(text)
+                Err(reason) => Err(repr_error(reason))
+        Bool(_) =>
+            match value.to_repr(h)
+                Ok(text) => Ok(text)
+                Err(reason) => Err(repr_error(reason))
+        NoneObject =>
+            match value.to_repr(h)
+                Ok(text) => Ok(text)
+                Err(reason) => Err(repr_error(reason))
+        List(items) =>
+            var out: String = string_new()
+            let opened: bool = out.push_str("[")
+            let body: String = items_repr(h, @items)?
+            let appended: bool = out.push_str(body.as_view())
+            let closed: bool = out.push_str("]")
+            Ok(out)
+        Tuple(items) =>
+            var out: String = string_new()
+            let opened: bool = out.push_str("(")
+            let body: String = items_repr(h, @items)?
+            let appended: bool = out.push_str(body.as_view())
+            if items.len == 1
+                let comma: bool = out.push_str(",")
+            let closed: bool = out.push_str(")")
+            Ok(out)
+        Dict(entries) =>
+            var out: String = string_new()
+            let opened: bool = out.push_str("{")
+            for i in 0..entries.len
+                if i > 0
+                    let comma: bool = out.push_str(", ")
+                let entry: DictEntry = entries.get(i)
+                let key: String = value_repr(h, entry.key)?
+                let colon: bool = out.push_str(": ")
+                let val: String = value_repr(h, entry.value)?
+                let k: bool = out.push_str(key.as_view())
+                let v: bool = out.push_str(val.as_view())
+            let closed: bool = out.push_str("}")
+            Ok(out)
+        Set(items) =>
+            if items.len == 0
+                return Ok(string_from("set()"))
+            var out: String = string_new()
+            let opened: bool = out.push_str("{")
+            let body: String = items_repr(h, @items)?
+            let appended: bool = out.push_str(body.as_view())
+            let closed: bool = out.push_str("}")
+            Ok(out)
+        Function => Ok(string_from("<function>"))
+        Type => Ok(string_from("<class>"))
+        Generator => Ok(string_from("<generator object>"))
+
+# CPython's str(value): a str's own text, everything else like repr.
+pub fn value_str(h: @ValueHeap, value: Value) -> Result<String, PyError>
+    match value.as_obj_id()
+        Some(id) =>
+            if id.kind() == ObjKind.Str
+                match value.to_str(h)
+                    Ok(text) => return Ok(text)
+                    Err(reason) => return Err(repr_error(reason))
+        None => pass
+    value_repr(h, value)
+
+# A `lib.value` failure as the Python exception CPython would raise.
+fn repr_error(reason: ValueError) -> PyError
+    match reason
+        TypeError => type_error("value has no representation")
+        DivideByZero => PyError.new(ExceptionKind.ZeroDivisionError, "division by zero")
+        Overflow => PyError.new(ExceptionKind.OverflowError, "integer too large to convert to float")
+        OutOfMemory => PyError.new(ExceptionKind.MemoryError, "")
+        Unhashable => type_error("unhashable type")
+        NotScalar => type_error("value has no scalar representation")
+
+# An allocation failure from the value heap.
+pub fn memory_error() -> PyError
+    PyError.new(ExceptionKind.MemoryError, "")

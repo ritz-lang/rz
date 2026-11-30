@@ -1,0 +1,884 @@
+# rythoz: the builtin namespace, its differential fixture and its seams.
+#
+# `test/builtin/goldens.txt` is generated from CPython by
+# tools/gen_builtin_goldens.py: each row is a call, the exception or value
+# CPython produced, and the message it printed. The fixture test runs every
+# row through the same builtin. The other tests pin the parts a text fixture
+# cannot encode: the type table, attribute lookup, iteration, printing
+# through a buffer, and the sys state.
+
+import ritzlib.diff { split_lines }
+import ritzlib.fs { read_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from_i64, string_new }
+import ritzlib.strview { StrView }
+
+import lib.value { DictEntry, ObjKind, Value, ValueHeap, ValueError, obj_id }
+
+import lib.builtin {
+    BUILTIN_COUNT, BUILTIN_NAMES, builtin_bool, builtin_dict,
+    builtin_float, builtin_from_name, builtin_int, builtin_len, builtin_list,
+    builtin_repr, builtin_set, builtin_str, builtin_tuple, print_values,
+}
+import lib.builtin.exceptions {
+    EXCEPTION_COUNT, EXCEPTION_NAMES, ExceptionKind, PyError,
+    exception_from_name, type_error,
+}
+import lib.builtin.iter {
+    IterArena, IterHandle, collect, enumerate_of, filter_of, is_iterable,
+    iter_arena_new, iter_of, map_of, next_or_stop, range_between, range_to,
+    range_with_step, zip_of,
+}
+import lib.builtin.object { memory_error, value_len, value_repr }
+import lib.builtin.sys {
+    BufferOutput, ExitRequest, Sys, TextOutput, buffer_output, exit_code,
+    exit_request, exit_text, sys_new,
+}
+import lib.builtin.type {
+    InstanceId, NamedValue, PyObject, SuperView, TypeId, TypeTable, named,
+    super_of, type_table_new,
+}
+
+const FIXTURE: StrView = "test/builtin/goldens.txt"
+
+# The `n`th tab-separated field of a fixture row.
+fn field(line: StrView, n: i64) -> StrView
+    var rest: StrView = line
+    var i: i64 = 0
+    while i < n
+        match rest.split_once('\t')
+            Some(pair) => rest = pair.after
+            None => return ""
+        i += 1
+    match rest.split_once('\t')
+        Some(pair) => pair.before
+        None => rest
+
+# A comment, an empty line, or whitespace only.
+fn blank(line: StrView) -> bool
+    let trimmed: StrView = line.trim()
+    if trimmed.len == 0
+        return true
+    trimmed.get(0) == '#'
+
+# A value to stand in for one the test expected to build; a helper that has
+# already failed its assert returns it, so the caller keeps type-checking.
+fn fallback_value() -> Value
+    Value.handle(obj_id(0, ObjKind.Int))
+
+fn fallback_object() -> PyObject
+    PyObject.OfValue(fallback_value())
+
+[[test_helper]]
+fn heap_value(result: Result<Value, ValueError>) -> Value
+    match result
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the value allocates"
+            fallback_value()
+
+[[test_helper]]
+fn heap_string(h: @&ValueHeap, text: StrView) -> Value
+    match h.string(text)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the string allocates"
+            fallback_value()
+
+[[test_helper]]
+fn must_value(result: Result<Value, PyError>) -> Value
+    match result
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the call succeeds"
+            fallback_value()
+
+[[test_helper]]
+fn must_error(result: Result<Value, PyError>) -> PyError
+    match result
+        Ok(_) =>
+            assert false, "the call fails"
+            PyError.new(ExceptionKind.TypeError, "")
+        Err(reason) => reason
+
+[[test_helper]]
+fn must_object(result: Result<PyObject, PyError>) -> PyObject
+    match result
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the call succeeds"
+            fallback_object()
+
+[[test_helper]]
+fn object_error(result: Result<PyObject, PyError>) -> PyError
+    match result
+        Ok(_) =>
+            assert false, "the call fails"
+            PyError.new(ExceptionKind.TypeError, "")
+        Err(reason) => reason
+
+[[test_helper]]
+fn must_type(result: Result<TypeId, PyError>) -> TypeId
+    match result
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the class builds"
+            TypeId { index: 0 }
+
+[[test_helper]]
+fn must_instance(result: Result<InstanceId, PyError>) -> InstanceId
+    match result
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the instance allocates"
+            InstanceId { index: 0 }
+
+[[test_helper]]
+fn must_items(result: Result<Vec<Value>, PyError>) -> Vec<Value>
+    match result
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the iterator runs"
+            vec_new<Value>()
+
+[[test_helper]]
+fn type_named(table: @TypeTable, name: StrView) -> TypeId
+    match table.find_type(name)
+        Some(found) => found
+        None =>
+            assert false, "the builtin type is registered"
+            TypeId { index: 0 }
+
+# The repr of `value`; a value that does not render fails the caller.
+[[test_helper]]
+fn render(h: @ValueHeap, value: Value) -> String
+    match value_repr(h, value)
+        Ok(text) => text
+        Err(_) =>
+            assert false, "the value renders"
+            String.new()
+
+# The call's value rendered as CPython's repr; one mutable borrow of the
+# store serves both the call and the render.
+[[test_helper]]
+fn int_text(store: @&ValueHeap, text: StrView, base: Option<i64>) -> String
+    let value: Value = must_value(int_call(store, text, base))
+    render(store, value)
+
+[[test_helper]]
+fn float_text(store: @&ValueHeap, text: StrView) -> String
+    let value: Value = must_value(float_call(store, text))
+    render(store, value)
+
+[[test_helper]]
+fn call_one_text(store: @&ValueHeap, value: Value, which: i64) -> String
+    let result: Value = must_value(call_one(store, value, which))
+    render(store, result)
+
+[[test_helper]]
+fn list_text(arena: @&IterArena, store: @&ValueHeap, args: @Vec<Value>) -> String
+    let value: Value = must_value(builtin_list(arena, store, args))
+    render(store, value)
+
+[[test_helper]]
+fn tuple_text(arena: @&IterArena, store: @&ValueHeap, args: @Vec<Value>) -> String
+    let value: Value = must_value(builtin_tuple(arena, store, args))
+    render(store, value)
+
+[[test_helper]]
+fn set_text(arena: @&IterArena, store: @&ValueHeap, args: @Vec<Value>) -> String
+    let value: Value = must_value(builtin_set(arena, store, args))
+    render(store, value)
+
+[[test_helper]]
+fn dict_text(arena: @&IterArena, store: @&ValueHeap, args: @Vec<Value>) -> String
+    let value: Value = must_value(builtin_dict(arena, store, args))
+    render(store, value)
+
+# The values of an item run as "a, b, c".
+[[test_helper]]
+fn items_text(h: @ValueHeap, items: @Vec<Value>) -> String
+    var out: String = string_new()
+    for i in 0..items.len
+        if i > 0
+            let comma: bool = out.push_str(", ")
+        let item: String = render(h, items.get(i))
+        let appended: bool = out.push_str(item.as_view())
+    out
+
+# One Python argument list holding `value`.
+fn one_arg(value: Value) -> Vec<Value>
+    var args: Vec<Value> = vec_new<Value>()
+    let pushed: bool = args.push(value)
+    args
+
+# Build a fixture operand: `@N` is the integer N, anything else is text.
+[[test_helper]]
+fn value_arg(h: @&ValueHeap, text: StrView) -> Value
+    if text.starts_with("@")
+        let number: i64 = match text.skip(1).parse_i64()
+            Some(found) => found
+            None => 0
+        match h.int(number)
+            Ok(value) => value
+            Err(_) =>
+                assert false, "the integer operand allocates"
+                fallback_value()
+    else
+        heap_string(h, text)
+
+[[test_helper]]
+fn int_call(h: @&ValueHeap, text: StrView, base: Option<i64>) -> Result<Value, PyError>
+    let args: Vec<Value> = one_arg(heap_string(h, text))
+    builtin_int(h, @args, base)
+
+[[test_helper]]
+fn float_call(h: @&ValueHeap, text: StrView) -> Result<Value, PyError>
+    let args: Vec<Value> = one_arg(heap_string(h, text))
+    builtin_float(h, @args)
+
+[[test_helper]]
+fn call_one(h: @&ValueHeap, value: Value, which: i64) -> Result<Value, PyError>
+    let args: Vec<Value> = one_arg(value)
+    match which
+        1 => builtin_str(h, @args)
+        2 => builtin_repr(h, @args)
+        3 => builtin_bool(h, @args)
+        _ => builtin_len(h, @args)
+
+# Compare one call's outcome with a fixture row.
+[[test_helper]]
+fn check_result(h: @ValueHeap, result: Result<Value, PyError>, status: StrView, expected: StrView)
+    match result
+        Ok(value) =>
+            assert status.eq("ok"), "the fixture expects a value"
+            let text: String = render(h, value)
+            assert text.as_view().eq(expected), "the value matches CPython"
+        Err(reason) =>
+            assert not status.eq("ok"), "the fixture expects an error"
+            assert reason.kind().name().eq(status), "the exception class"
+            assert reason.text().eq(expected), "the exception text"
+
+# Run one fixture row.
+[[test_helper]]
+fn check_row(h: @&ValueHeap, line: StrView)
+    let op: StrView = field(line, 0)
+    let arg: StrView = field(line, 1)
+    let base_text: StrView = field(line, 2)
+    let status: StrView = field(line, 3)
+    let expected: StrView = field(line, 4)
+    let operand: Value = value_arg(h, arg)
+    if op.eq("len_str")
+        let length: i64 = match value_len(h, operand)
+            Ok(found) => found
+            Err(_) =>
+                assert false, "len() succeeds"
+                0
+        assert string_from_i64(length).eq(expected), "len matches CPython"
+        return
+    if op.eq("repr_str")
+        let text: String = render(h, operand)
+        assert text.as_view().eq(expected), "repr matches CPython"
+        return
+    let args: Vec<Value> = one_arg(operand)
+    if op.eq("int")
+        check_result(h, builtin_int(h, @args, None), status, expected)
+    else if op.eq("int_base")
+        let base: i64 = base_text.parse_i64().unwrap_or(0)
+        check_result(h, builtin_int(h, @args, Some(base)), status, expected)
+    else if op.eq("float")
+        check_result(h, builtin_float(h, @args), status, expected)
+    else
+        assert false, "the fixture names a known operation"
+
+# --------------------------------------------------------------------------
+# The registered namespace
+# --------------------------------------------------------------------------
+
+[[test]]
+fn test_every_builtin_name_resolves_and_round_trips() -> i32
+    var seen: i64 = 0
+    for name in BUILTIN_NAMES
+        match builtin_from_name(name)
+            Some(found) =>
+                assert found.name().eq(name), "the name round-trips"
+                seen += 1
+            None =>
+                assert false, "every registered name resolves"
+    assert seen == BUILTIN_COUNT, "every registered name ran"
+    assert builtin_from_name("not_a_builtin").is_none(), "an unknown name is no builtin"
+    0
+
+# --------------------------------------------------------------------------
+# Scalar constructors
+# --------------------------------------------------------------------------
+
+[[test]]
+fn test_scalar_constructors_with_no_arguments() -> i32
+    var store: ValueHeap = ValueHeap.new()
+    let no_args: Vec<Value> = vec_new<Value>()
+    let zero: Value = must_value(builtin_int(@&store, @no_args, None))
+    assert render(@store, zero).eq("0"), "int()"
+    let zero_float: Value = must_value(builtin_float(@&store, @no_args))
+    assert render(@store, zero_float).eq("0.0"), "float()"
+    let false_value: Value = must_value(builtin_bool(@&store, @no_args))
+    assert render(@store, false_value).eq("False"), "bool()"
+    let empty_text: Value = must_value(builtin_str(@&store, @no_args))
+    assert render(@store, empty_text).eq("''"), "str()"
+    0
+
+[[test]]
+fn test_int_reads_text_and_every_radix() -> i32
+    var store: ValueHeap = ValueHeap.new()
+    assert int_text(@&store, "42", None).eq("42"), "decimal"
+    assert int_text(@&store, "-17", None).eq("-17"), "negative"
+    assert int_text(@&store, "+5", None).eq("5"), "explicit plus"
+    assert int_text(@&store, "  7  ", None).eq("7"), "surrounding space"
+    assert int_text(@&store, "101", Some(2)).eq("5"), "base 2"
+    assert int_text(@&store, "1f", Some(16)).eq("31"), "base 16"
+    assert int_text(@&store, "z", Some(36)).eq("35"), "base 36"
+    assert int_text(@&store, "0x1f", Some(0)).eq("31"), "base 0 reads a prefix"
+    0
+
+[[test]]
+fn test_int_errors_match_cpython() -> i32
+    var store: ValueHeap = ValueHeap.new()
+    let bad: PyError = must_error(int_call(@&store, "abc", None))
+    assert bad.kind() == ExceptionKind.ValueError, "a bad literal is a ValueError"
+    assert bad.text().eq("invalid literal for int() with base 10: 'abc'"), "the literal text"
+
+    let base: PyError = must_error(int_call(@&store, "10", Some(1)))
+    assert base.kind() == ExceptionKind.ValueError, "an out-of-range base is a ValueError"
+    assert base.text().eq("int() base must be >= 2 and <= 36, or 0"), "the base text"
+
+    let three: Value = heap_value(store.int(3))
+    let args: Vec<Value> = one_arg(three)
+    let non_string: PyError = must_error(builtin_int(@&store, @args, Some(2)))
+    assert non_string.kind() == ExceptionKind.TypeError, "a non-string with a base is a TypeError"
+    assert non_string.text().eq("int() can't convert non-string with explicit base"), "the operand text"
+    0
+
+[[test]]
+fn test_float_reads_numbers_and_reports_bad_text() -> i32
+    var store: ValueHeap = ValueHeap.new()
+    assert float_text(@&store, "2.5").eq("2.5"), "a decimal"
+    assert float_text(@&store, "1e3").eq("1000.0"), "an exponent"
+    assert float_text(@&store, "nan").eq("nan"), "nan"
+    assert float_text(@&store, "-inf").eq("-inf"), "negative infinity"
+    let bad: PyError = must_error(float_call(@&store, "abc"))
+    assert bad.kind() == ExceptionKind.ValueError, "bad text is a ValueError"
+    assert bad.text().eq("could not convert string to float: 'abc'"), "the conversion text"
+    0
+
+# --------------------------------------------------------------------------
+# len, repr and str
+# --------------------------------------------------------------------------
+
+[[test]]
+fn test_len_counts_code_points() -> i32
+    var store: ValueHeap = ValueHeap.new()
+    let hello: Value = heap_string(@&store, "héllo")
+    assert call_one_text(@&store, hello, 0).eq("5"), "five letters"
+    let one: Value = heap_value(store.int(1))
+    let bad: PyError = must_error(call_one(@&store, one, 0))
+    assert bad.kind() == ExceptionKind.TypeError, "an int has no len"
+    assert bad.text().eq("object of type 'int' has no len()"), "the TypeError text"
+    0
+
+[[test]]
+fn test_repr_and_str_of_containers() -> i32
+    var store: ValueHeap = ValueHeap.new()
+    var parts: Vec<Value> = vec_new<Value>()
+    let stored_int: bool = parts.push(heap_value(store.int(1)))
+    let stored_text: bool = parts.push(heap_string(@&store, "a"))
+    let inner: Value = heap_value(store.list(parts))
+    assert render(@store, inner).eq("[1, 'a']"), "a list repr"
+    assert call_one_text(@&store, inner, 1).eq("[1, 'a']"), "str(list) is its repr"
+
+    var single_items: Vec<Value> = vec_new<Value>()
+    let single_stored: bool = single_items.push(heap_value(store.int(1)))
+    let single: Value = heap_value(store.tuple(single_items))
+    assert render(@store, single).eq("(1,)"), "a one-element tuple keeps its comma"
+
+    var entries: Vec<DictEntry> = vec_new<DictEntry>()
+    let entry_key: Value = heap_value(store.int(1))
+    let entry_value: Value = heap_string(@&store, "a")
+    let entry: DictEntry = DictEntry { key: entry_key, value: entry_value }
+    let entries_stored: bool = entries.push(entry)
+    let mapping: Value = heap_value(store.dict(entries))
+    assert render(@store, mapping).eq("{1: 'a'}"), "a dict repr"
+    0
+
+# --------------------------------------------------------------------------
+# Container constructors
+# --------------------------------------------------------------------------
+
+[[test]]
+fn test_list_tuple_and_set_consume_iterables() -> i32
+    var store: ValueHeap = ValueHeap.new()
+    var arena: IterArena = iter_arena_new()
+    let source: Value = heap_string(@&store, "aba")
+
+    let listed: Vec<Value> = one_arg(source)
+    assert list_text(@&arena, @&store, @listed).eq("['a', 'b', 'a']"), "list(str)"
+    let tupled: Vec<Value> = one_arg(source)
+    assert tuple_text(@&arena, @&store, @tupled).eq("('a', 'b', 'a')"), "tuple(str)"
+    let setted: Vec<Value> = one_arg(source)
+    assert set_text(@&arena, @&store, @setted).eq("{'a', 'b'}"), "set(str) collapses equals"
+    0
+
+[[test]]
+fn test_dict_builds_from_pairs() -> i32
+    var store: ValueHeap = ValueHeap.new()
+    var arena: IterArena = iter_arena_new()
+    var pair_parts: Vec<Value> = vec_new<Value>()
+    let key_one: bool = pair_parts.push(heap_value(store.int(1)))
+    let val_one: bool = pair_parts.push(heap_string(@&store, "a"))
+    let pair_one: Value = heap_value(store.tuple(pair_parts))
+    var pair_two_parts: Vec<Value> = vec_new<Value>()
+    let key_two: bool = pair_two_parts.push(heap_value(store.int(2)))
+    let val_two: bool = pair_two_parts.push(heap_string(@&store, "b"))
+    let pair_two: Value = heap_value(store.tuple(pair_two_parts))
+    var pairs: Vec<Value> = vec_new<Value>()
+    let first_stored: bool = pairs.push(pair_one)
+    let second_stored: bool = pairs.push(pair_two)
+    let source: Value = heap_value(store.list(pairs))
+    let args: Vec<Value> = one_arg(source)
+    assert dict_text(@&arena, @&store, @args).eq("{1: 'a', 2: 'b'}"), "dict(pairs)"
+    0
+
+# --------------------------------------------------------------------------
+# Iteration
+# --------------------------------------------------------------------------
+
+[[test]]
+fn test_range_walks_both_directions() -> i32
+    var store: ValueHeap = ValueHeap.new()
+    var arena: IterArena = iter_arena_new()
+    let forward: IterHandle = range_between(@&arena, 0, 3)
+    let forward_items: Vec<Value> = must_items(collect(@&arena, forward, @&store))
+    assert items_text(@store, @forward_items).eq("0, 1, 2"), "positive step"
+    let backward: IterHandle = must_handle(range_with_step(@&arena, 10, 0, 0 - 3))
+    let backward_items: Vec<Value> = must_items(collect(@&arena, backward, @&store))
+    assert items_text(@store, @backward_items).eq("10, 7, 4, 1"), "negative step"
+    let empty: IterHandle = range_to(@&arena, 0)
+    assert must_items(collect(@&arena, empty, @&store)).len == 0, "an empty range"
+    let zero: PyError = must_handle_error(range_with_step(@&arena, 0, 3, 0))
+    assert zero.kind() == ExceptionKind.ValueError, "a zero step is a ValueError"
+    assert zero.text().eq("range() arg 3 must not be zero"), "the step text"
+    0
+
+[[test]]
+fn test_string_iterator_yields_code_points() -> i32
+    var store: ValueHeap = ValueHeap.new()
+    var arena: IterArena = iter_arena_new()
+    let text: Value = heap_string(@&store, "hé!")
+    let handle: IterHandle = must_handle(iter_of(@&arena, @&store, text))
+    let collected: Vec<Value> = must_items(collect(@&arena, handle, @&store))
+    assert items_text(@store, @collected).eq("'h', 'é', '!'"), "three code points"
+    0
+
+[[test]]
+fn test_enumerate_and_zip_pair_items() -> i32
+    var store: ValueHeap = ValueHeap.new()
+    var arena: IterArena = iter_arena_new()
+    let numbers: IterHandle = range_to(@&arena, 2)
+    let numbered: IterHandle = enumerate_of(@&arena, numbers)
+    let numbered_items: Vec<Value> = must_items(collect(@&arena, numbered, @&store))
+    assert items_text(@store, @numbered_items).eq("(0, 0), (1, 1)"), "enumerate pairs"
+    let left: IterHandle = range_to(@&arena, 3)
+    let letters: Value = heap_string(@&store, "ab")
+    let right: IterHandle = must_handle(iter_of(@&arena, @&store, letters))
+    let zipped: IterHandle = zip_of(@&arena, left, right)
+    let zipped_items: Vec<Value> = must_items(collect(@&arena, zipped, @&store))
+    assert items_text(@store, @zipped_items).eq("(0, 'a'), (1, 'b')"), "zip stops at the shorter"
+    0
+
+# map's callback: one more than the item.
+fn bump(h: @&ValueHeap, value: Value) -> Result<Value, PyError>
+    match value.as_small_int()
+        Some(n) =>
+            match h.int(n + 1)
+                Ok(grown) => Ok(grown)
+                Err(_) => Err(memory_error())
+        None => Err(type_error("map() item is not an int"))
+
+# filter's callback: the item is even.
+fn even(h: @&ValueHeap, value: Value) -> Result<bool, PyError>
+    match value.as_small_int()
+        Some(n) => Ok((n % 2) == 0)
+        None => Err(type_error("filter() item is not an int"))
+
+[[test]]
+fn test_map_and_filter_transform_items() -> i32
+    var store: ValueHeap = ValueHeap.new()
+    var arena: IterArena = iter_arena_new()
+    let base_range: IterHandle = range_to(@&arena, 3)
+    let mapped: IterHandle = map_of(@&arena, base_range, bump)
+    let mapped_items: Vec<Value> = must_items(collect(@&arena, mapped, @&store))
+    assert items_text(@store, @mapped_items).eq("1, 2, 3"), "map"
+    let even_range: IterHandle = range_between(@&arena, 0, 6)
+    let filtered: IterHandle = filter_of(@&arena, even_range, even)
+    let filtered_items: Vec<Value> = must_items(collect(@&arena, filtered, @&store))
+    assert items_text(@store, @filtered_items).eq("0, 2, 4"), "filter"
+    0
+
+[[test]]
+fn test_next_raises_stop_and_non_iterables_are_type_errors() -> i32
+    var store: ValueHeap = ValueHeap.new()
+    var arena: IterArena = iter_arena_new()
+    let nothing: IterHandle = range_to(@&arena, 0)
+    let exhausted: PyError = must_error(next_or_stop(@&arena, nothing, @&store))
+    assert exhausted.kind() == ExceptionKind.StopIteration, "next raises StopIteration"
+    let one: Value = heap_value(store.int(1))
+    assert not is_iterable(@&store, one), "an int is not iterable"
+    let bad: PyError = must_handle_error(iter_of(@&arena, @&store, one))
+    assert bad.kind() == ExceptionKind.TypeError, "iter(int) is a TypeError"
+    assert bad.text().eq("'int' object is not iterable"), "the iterable text"
+    0
+
+[[test_helper]]
+fn must_handle_error(result: Result<IterHandle, PyError>) -> PyError
+    match result
+        Ok(_) =>
+            assert false, "the call fails"
+            PyError.new(ExceptionKind.TypeError, "")
+        Err(reason) => reason
+
+[[test_helper]]
+fn must_handle(result: Result<IterHandle, PyError>) -> IterHandle
+    match result
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the iterator is built"
+            IterHandle { index: 0 }
+
+# --------------------------------------------------------------------------
+# Types, attributes and classes
+# --------------------------------------------------------------------------
+
+[[test]]
+fn test_type_table_registers_the_builtin_hierarchy() -> i32
+    var table: TypeTable = type_table_new()
+    let object_id: TypeId = type_named(@table, "object")
+    let int_id: TypeId = type_named(@table, "int")
+    let bool_id: TypeId = type_named(@table, "bool")
+    let type_id: TypeId = type_named(@table, "type")
+    let value_error_id: TypeId = type_named(@table, "ValueError")
+    let exception_id: TypeId = type_named(@table, "Exception")
+    let base_id: TypeId = type_named(@table, "BaseException")
+    assert table.issubclass(bool_id, int_id), "bool is an int"
+    assert table.issubclass(bool_id, object_id), "bool is an object"
+    assert not table.issubclass(int_id, bool_id), "int is not a bool"
+    assert table.issubclass(value_error_id, exception_id), "ValueError is an Exception"
+    assert table.issubclass(exception_id, base_id), "Exception is a BaseException"
+    assert not table.issubclass(exception_id, value_error_id), "Exception is not a ValueError"
+    assert table.issubclass(type_id, object_id), "type is an object"
+    0
+
+[[test]]
+fn test_isinstance_reads_values_types_and_instances() -> i32
+    var table: TypeTable = type_table_new()
+    var store: ValueHeap = ValueHeap.new()
+    let int_id: TypeId = type_named(@table, "int")
+    let bool_id: TypeId = type_named(@table, "bool")
+    let type_id: TypeId = type_named(@table, "type")
+    let object_id: TypeId = type_named(@table, "object")
+    let three: Value = heap_value(store.int(3))
+    let yes: Value = heap_value(store.boolean(true))
+    let text: Value = heap_string(@&store, "x")
+    assert table.isinstance(PyObject.OfValue(three), int_id), "3 is an int"
+    assert table.isinstance(PyObject.OfValue(yes), int_id), "True is an int"
+    assert table.isinstance(PyObject.OfValue(yes), bool_id), "True is a bool"
+    assert not table.isinstance(PyObject.OfValue(text), int_id), "a str is not an int"
+    assert table.isinstance(PyObject.OfType(int_id), type_id), "int is a type"
+    assert table.isinstance(PyObject.OfValue(text), object_id), "everything is an object"
+    0
+
+# Build class `name` with `base` and no attributes.
+[[test_helper]]
+fn simple_class(table: @&TypeTable, name: StrView, base: TypeId) -> TypeId
+    var bases: Vec<TypeId> = vec_new<TypeId>()
+    let stored: bool = bases.push(base)
+    let namespace: Vec<NamedValue> = vec_new<NamedValue>()
+    must_type(table.build_class(name, @bases, @namespace))
+
+[[test]]
+fn test_getattr_and_setattr_on_instances_and_classes() -> i32
+    var table: TypeTable = type_table_new()
+    var store: ValueHeap = ValueHeap.new()
+    let object_id: TypeId = type_named(@table, "object")
+    var bases: Vec<TypeId> = vec_new<TypeId>()
+    let base_stored: bool = bases.push(object_id)
+    var namespace: Vec<NamedValue> = vec_new<NamedValue>()
+    let answer: Value = heap_value(store.int(42))
+    let named_stored: bool = namespace.push(named("answer", PyObject.OfValue(answer)))
+    let class_id: TypeId = must_type(table.build_class("C", @bases, @namespace))
+    let instance: InstanceId = must_instance(table.new_instance(class_id))
+    let target: PyObject = PyObject.OfInstance(instance)
+
+    let inherited: PyObject = must_object(table.getattr(@&store, target, "answer"))
+    assert object_value_text(@store, inherited).eq("42"), "an instance sees its class attribute"
+    assert table.hasattr(@&store, target, "answer"), "hasattr finds it"
+    assert not table.hasattr(@&store, target, "missing"), "hasattr misses an absent name"
+
+    let shadow: Value = heap_value(store.int(7))
+    match table.setattr(target, "answer", PyObject.OfValue(shadow))
+        Ok(_) =>
+            pass
+        Err(_) =>
+            assert false, "an instance attribute is settable"
+    let changed: PyObject = must_object(table.getattr(@&store, target, "answer"))
+    assert object_value_text(@store, changed).eq("7"), "the instance attribute shadows the class"
+    let second: InstanceId = must_instance(table.new_instance(class_id))
+    let unchanged: PyObject = must_object(table.getattr(@&store, PyObject.OfInstance(second), "answer"))
+    assert object_value_text(@store, unchanged).eq("42"), "the class attribute is unshadowed"
+
+    let missing: PyError = object_error(table.getattr(@&store, target, "nope"))
+    assert missing.kind() == ExceptionKind.AttributeError, "a missing attribute is an AttributeError"
+    assert missing.text().eq("'C' object has no attribute 'nope'"), "the attribute text"
+    0
+
+# The store text of a PyObject that is a value.
+[[test_helper]]
+fn object_value_text(h: @ValueHeap, obj: PyObject) -> String
+    match obj
+        OfValue(value) => render(h, value)
+        OfType(_) =>
+            assert false, "the attribute is a value"
+            String.new()
+        OfInstance(_) =>
+            assert false, "the attribute is a value"
+            String.new()
+
+[[test]]
+fn test_type_attributes_and_immutable_builtin_classes() -> i32
+    var table: TypeTable = type_table_new()
+    var store: ValueHeap = ValueHeap.new()
+    let object_id: TypeId = type_named(@table, "object")
+    let class_id: TypeId = simple_class(@&table, "C", object_id)
+    let name_attr: PyObject = must_object(table.getattr(@&store, PyObject.OfType(class_id), "__name__"))
+    assert object_value_text(@store, name_attr).eq("C"), "a class reports its __name__"
+    let missing: PyError = object_error(table.getattr(@&store, PyObject.OfType(class_id), "nope"))
+    assert missing.kind() == ExceptionKind.AttributeError, "a missing class attribute is an AttributeError"
+    assert missing.text().eq("type object 'C' has no attribute 'nope'"), "the class attribute text"
+
+    let int_id: TypeId = type_named(@table, "int")
+    let one: Value = heap_value(store.int(1))
+    let immutable: PyError = match table.setattr(PyObject.OfType(int_id), "x", PyObject.OfValue(one))
+        Ok(_) =>
+            assert false, "a builtin class rejects a new attribute"
+            PyError.new(ExceptionKind.TypeError, "")
+        Err(reason) => reason
+    assert immutable.kind() == ExceptionKind.TypeError, "the builtin class is immutable"
+    assert immutable.text().eq("cannot set 'x' attribute of immutable type 'int'"), "the immutable text"
+    0
+
+[[test]]
+fn test_c3_linearisation_of_a_diamond() -> i32
+    var table: TypeTable = type_table_new()
+    let object_id: TypeId = type_named(@table, "object")
+    let a: TypeId = simple_class(@&table, "A", object_id)
+    let b: TypeId = simple_class(@&table, "B", a)
+    let c: TypeId = simple_class(@&table, "C", a)
+    var bases: Vec<TypeId> = vec_new<TypeId>()
+    let first: bool = bases.push(b)
+    let second: bool = bases.push(c)
+    let namespace: Vec<NamedValue> = vec_new<NamedValue>()
+    let d: TypeId = must_type(table.build_class("D", @bases, @namespace))
+    let line: Vec<TypeId> = table.mro(d)
+    assert line.len == 5, "D, B, C, A, object"
+    assert table.type_name(line.get(0)).eq("D"), "D first"
+    assert table.type_name(line.get(1)).eq("B"), "B before C"
+    assert table.type_name(line.get(2)).eq("C"), "C after B"
+    assert table.type_name(line.get(3)).eq("A"), "the shared base"
+    assert table.type_name(line.get(4)).eq("object"), "object last"
+    0
+
+[[test]]
+fn test_inconsistent_hierarchy_is_a_type_error() -> i32
+    var table: TypeTable = type_table_new()
+    let object_id: TypeId = type_named(@table, "object")
+    let a: TypeId = simple_class(@&table, "A", object_id)
+    let b: TypeId = simple_class(@&table, "B", a)
+    let c: TypeId = simple_class(@&table, "C", a)
+    let namespace: Vec<NamedValue> = vec_new<NamedValue>()
+    var d_bases: Vec<TypeId> = vec_new<TypeId>()
+    let b_in_d: bool = d_bases.push(b)
+    let c_in_d: bool = d_bases.push(c)
+    let d: TypeId = must_type(table.build_class("D", @d_bases, @namespace))
+    var e_bases: Vec<TypeId> = vec_new<TypeId>()
+    let c_in_e: bool = e_bases.push(c)
+    let b_in_e: bool = e_bases.push(b)
+    let e: TypeId = must_type(table.build_class("E", @e_bases, @namespace))
+    var f_bases: Vec<TypeId> = vec_new<TypeId>()
+    let d_in_f: bool = f_bases.push(d)
+    let e_in_f: bool = f_bases.push(e)
+    let failed: PyError = must_type_error(table.build_class("F", @f_bases, @namespace))
+    assert failed.kind() == ExceptionKind.TypeError, "an inconsistent MRO is a TypeError"
+    0
+
+[[test_helper]]
+fn must_type_error(result: Result<TypeId, PyError>) -> PyError
+    match result
+        Ok(_) =>
+            assert false, "the hierarchy is inconsistent"
+            PyError.new(ExceptionKind.TypeError, "")
+        Err(reason) => reason
+
+[[test]]
+fn test_super_starts_after_its_class() -> i32
+    var table: TypeTable = type_table_new()
+    var store: ValueHeap = ValueHeap.new()
+    let object_id: TypeId = type_named(@table, "object")
+    let a_value: Value = heap_value(store.int(1))
+    var a_namespace: Vec<NamedValue> = vec_new<NamedValue>()
+    let a_named: bool = a_namespace.push(named("x", PyObject.OfValue(a_value)))
+    let a_bases: Vec<TypeId> = one_base(object_id)
+    let a: TypeId = must_type(table.build_class("A", @a_bases, @a_namespace))
+    var b_namespace: Vec<NamedValue> = vec_new<NamedValue>()
+    let b_named: bool = b_namespace.push(named("x", PyObject.OfValue(a_value)))
+    let b_bases: Vec<TypeId> = one_base(a)
+    let b: TypeId = must_type(table.build_class("B", @b_bases, @b_namespace))
+    let instance: InstanceId = must_instance(table.new_instance(b))
+    let view: SuperView = super_of(b, PyObject.OfInstance(instance))
+    let found: PyObject = must_object(table.super_getattr(@view, "x"))
+    assert object_value_text(@store, found).eq("1"), "super finds the base attribute"
+    let missing: PyError = object_error(table.super_getattr(@view, "y"))
+    assert missing.kind() == ExceptionKind.AttributeError, "a missing super attribute"
+    assert missing.text().eq("'super' object has no attribute 'y'"), "the super text"
+    0
+
+# A one-element base list, built fresh: a Vec is move-only, so a helper cannot
+# hand out a shared one.
+fn one_base(id: TypeId) -> Vec<TypeId>
+    var bases: Vec<TypeId> = vec_new<TypeId>()
+    let stored: bool = bases.push(id)
+    bases
+
+# --------------------------------------------------------------------------
+# print through the output trait, and the sys state
+# --------------------------------------------------------------------------
+
+[[test]]
+fn test_print_writes_through_the_buffer_sink() -> i32
+    var store: ValueHeap = ValueHeap.new()
+    var out: BufferOutput = buffer_output()
+    var args: Vec<Value> = vec_new<Value>()
+    let first: bool = args.push(heap_value(store.int(1)))
+    let second: bool = args.push(heap_string(@&store, "a"))
+    let third: bool = args.push(heap_value(store.float(2.5)))
+    match print_values(@&out, @&store, @args, "-", "!")
+        Ok(_) =>
+            pass
+        Err(_) =>
+            assert false, "print succeeds"
+    assert out.view().eq("1-a-2.5!"), "the sink sees exactly the printed bytes"
+    0
+
+[[test]]
+fn test_buffer_output_keeps_and_clears_text() -> i32
+    var out: BufferOutput = buffer_output()
+    out.write("hello")
+    out.write(" world")
+    assert out.view().eq("hello world"), "writes append"
+    out.clear()
+    assert out.view().eq(""), "clear empties it"
+    0
+
+[[test]]
+fn test_sys_state_holds_argv_path_and_executable() -> i32
+    var system: Sys<BufferOutput, BufferOutput> = sys_new(buffer_output(), buffer_output())
+    let args: [2]StrView = ["prog", "x"]
+    system.set_argv(@args)
+    assert system.argv_len() == 2, "two arguments"
+    match system.argv_at(0)
+        Some(found) =>
+            assert found.eq("prog"), "argv[0]"
+        None =>
+            assert false, "argv[0] is there"
+    assert system.argv_at(2).is_none(), "past the end is None"
+    system.add_path("/mods")
+    system.add_path("/lib")
+    assert system.path_len() == 2, "two path entries"
+    match system.path_at(1)
+        Some(found) =>
+            assert found.eq("/lib"), "path[1]"
+        None =>
+            assert false, "path[1] is there"
+    system.set_executable("/bin/rythoz")
+    assert system.executable().eq("/bin/rythoz"), "executable"
+    0
+
+[[test]]
+fn test_exit_requests_carry_their_status() -> i32
+    assert exit_request().code() == 0, "sys.exit() is success"
+    assert exit_code(3).code() == 3, "sys.exit(3) is status 3"
+    let message: ExitRequest = exit_text("boom")
+    assert message.code() == 1, "sys.exit(text) is status 1"
+    match message.message()
+        Some(found) =>
+            assert found.eq("boom"), "the message"
+        None =>
+            assert false, "a text exit has a message"
+    0
+
+# --------------------------------------------------------------------------
+# The exception hierarchy
+# --------------------------------------------------------------------------
+
+[[test]]
+fn test_exception_classes_name_their_parents() -> i32
+    let found: ExceptionKind = match exception_from_name("TypeError")
+        Some(kind) => kind
+        None =>
+            assert false, "TypeError is a builtin exception"
+            ExceptionKind.TypeError
+    assert found.name().eq("TypeError"), "the name"
+    match found.parent()
+        Some(parent) =>
+            assert parent == ExceptionKind.Exception, "TypeError is an Exception"
+        None =>
+            assert false, "TypeError has a parent"
+    assert found.is_subclass_of(ExceptionKind.Exception), "is_subclass_of walks up"
+    assert not found.is_subclass_of(ExceptionKind.ValueError), "a sibling is not an ancestor"
+    let line: Vec<ExceptionKind> = found.ancestry()
+    assert line.len == 3, "TypeError, Exception, BaseException"
+    assert exception_from_name("NotAnException").is_none(), "an unknown name"
+    0
+
+[[test]]
+fn test_the_exception_table_names_are_unique() -> i32
+    var seen: i64 = 0
+    for i in 0..EXCEPTION_COUNT
+        let name: StrView = EXCEPTION_NAMES[i]
+        match exception_from_name(name)
+            Some(_) =>
+                seen += 1
+            None =>
+                assert false, "every table name resolves"
+    assert seen == EXCEPTION_COUNT, "every name resolves"
+    0
+
+# --------------------------------------------------------------------------
+# The differential fixture
+# --------------------------------------------------------------------------
+
+[[test]]
+fn test_builtin_fixture_matches_cpython() -> i32
+    let text: String = match read_file(FIXTURE)
+        Ok(found) => found
+        Err(_) =>
+            assert false, "the builtin fixture is readable"
+            string_new()
+    assert text.as_view().contains("CPython 3.15.2"), "the fixture names the pin"
+    var store: ValueHeap = ValueHeap.new()
+    var rows: i64 = 0
+    for line in split_lines(text.as_view())
+        if not blank(line)
+            check_row(@&store, line)
+            rows += 1
+    assert rows == 51, "every fixture row ran"
+    0

@@ -1,0 +1,654 @@
+# builtin/type.ritz - Python's types, instances and attribute lookup.
+#
+# A `PyType` is a name, its bases and its class attributes; a `PyInstance` is
+# its class and shares one attribute store keyed by owner. The type table
+# registers the builtin classes and CPython's exception hierarchy, computes a
+# C3 method resolution order, and implements `getattr`/`setattr`/`hasattr`,
+# `isinstance`/`issubclass`, `super` and the body-complete step of
+# `__build_class__`.
+#
+# The store is append-only and scanned: a class or instance name maps to the
+# newest attribute with that owner. The shape/offset cache DESIGN 4.2 wants
+# belongs to the VM's `LOAD_ATTR`; this module owns the semantics it caches.
+#
+# A `PyObject` is the union the VM's stack will carry: a heap value from
+# `lib.value`, a type, or an instance. Values stay in the value model; a type
+# or instance is a handle into this table, so nothing here is a raw pointer.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.ptr { ptr_read }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_from_hex, string_new }
+import ritzlib.strview { StrView }
+
+import lib.value { Value, ValueHeap, ValueError }
+import lib.builtin.exceptions {
+    EXCEPTION_COUNT, EXCEPTION_NAMES, ExceptionKind, PyError, attribute_error,
+    exception_from_name, type_error,
+}
+import lib.builtin.object {
+    kind_name, no_attribute, no_len, value_equal, value_hash, value_id,
+    value_len, value_repr, value_str, value_truthy, value_type_name,
+}
+
+# A handle to one type in the table: a copy type, stored freely.
+pub struct TypeId
+    index: i64
+
+# A handle to one instance in the table.
+pub struct InstanceId
+    index: i64
+
+# An object on the interpreter's stack: a value, a class or an instance.
+pub enum PyObject
+    OfValue(Value)
+    OfType(TypeId)
+    OfInstance(InstanceId)
+
+# A name/value pair a class body produced.
+pub struct NamedValue
+    name: StrView
+    value: PyObject
+
+pub fn named(name: StrView, value: PyObject) -> NamedValue
+    NamedValue { name: name, value: value }
+
+# One stored attribute. `owner` says whose it is; the newest match wins.
+pub struct Attr
+    owner: AttrOwner
+    name: StrView
+    value: PyObject
+
+# Whose attribute an entry is.
+pub enum AttrOwner
+    Type(i64)
+    Instance(i64)
+
+# One class: its name, its bases and whether it is a builtin. The bases and
+# attributes live in the table's flat stores, addressed by a range.
+pub struct PyType
+    name: StrView
+    base_start: i64
+    base_count: i64
+    builtin: bool
+
+# One instance: its class. Its attributes live in the shared store.
+pub struct PyInstance
+    class: TypeId
+
+# Owns every type, instance and name of one interpreter run.
+pub struct TypeTable
+    types: Vec<PyType>
+    base_entries: Vec<TypeId>
+    instances: Vec<PyInstance>
+    attrs: Vec<Attr>
+    names: Vec<String>
+    object_type: TypeId
+    type_type: TypeId
+
+impl Drop for TypeTable
+    fn drop(self: @&TypeTable)
+        let base: *String = self.names.as_ptr()
+        let count: i64 = self.names.len
+        self.names.len = 0
+        for i in 0..count
+            let name: String = ptr_read<String>(base + i)
+
+# A fresh table with every builtin class registered.
+pub fn type_table_new() -> TypeTable
+    var table: TypeTable = TypeTable {
+        types: vec_new<PyType>(),
+        base_entries: vec_new<TypeId>(),
+        instances: vec_new<PyInstance>(),
+        attrs: vec_new<Attr>(),
+        names: vec_new<String>(),
+        object_type: TypeId { index: 0 },
+        type_type: TypeId { index: 0 },
+    }
+    var empty: Vec<NamedValue> = vec_new<NamedValue>()
+    let object_id: TypeId = table.register_builtin("object", None, @empty)
+    table.object_type = object_id
+    let type_id: TypeId = table.register_builtin("type", Some(object_id), @empty)
+    table.type_type = type_id
+    let int_id: TypeId = table.register_builtin("int", Some(object_id), @empty)
+    let bool_id: TypeId = table.register_builtin("bool", Some(int_id), @empty)
+    let float_id: TypeId = table.register_builtin("float", Some(object_id), @empty)
+    let str_id: TypeId = table.register_builtin("str", Some(object_id), @empty)
+    let bytes_id: TypeId = table.register_builtin("bytes", Some(object_id), @empty)
+    let tuple_id: TypeId = table.register_builtin("tuple", Some(object_id), @empty)
+    let list_id: TypeId = table.register_builtin("list", Some(object_id), @empty)
+    let dict_id: TypeId = table.register_builtin("dict", Some(object_id), @empty)
+    let set_id: TypeId = table.register_builtin("set", Some(object_id), @empty)
+    let range_id: TypeId = table.register_builtin("range", Some(object_id), @empty)
+    let enumerate_id: TypeId = table.register_builtin("enumerate", Some(object_id), @empty)
+    let zip_id: TypeId = table.register_builtin("zip", Some(object_id), @empty)
+    let map_id: TypeId = table.register_builtin("map", Some(object_id), @empty)
+    let filter_id: TypeId = table.register_builtin("filter", Some(object_id), @empty)
+    let none_id: TypeId = table.register_builtin("NoneType", Some(object_id), @empty)
+    let function_id: TypeId = table.register_builtin("function", Some(object_id), @empty)
+    let generator_id: TypeId = table.register_builtin("generator", Some(object_id), @empty)
+    table.register_exceptions(object_id)
+    table
+
+impl TypeTable
+    # Register one builtin value class under `base` (object when None).
+    fn register_builtin(self: @&TypeTable, name: StrView, base: Option<TypeId>, namespace: @Vec<NamedValue>) -> TypeId
+        var bases: Vec<TypeId> = vec_new<TypeId>()
+        match base
+            Some(id) =>
+                let stored: bool = bases.push(id)
+            None => pass
+        match self.add_type(name, @bases, namespace, true)
+            Ok(id) => id
+            Err(_) => TypeId { index: 0 }
+
+    # Register CPython's exception classes, each under its parent.
+    fn register_exceptions(self: @&TypeTable, object_id: TypeId)
+        var empty: Vec<NamedValue> = vec_new<NamedValue>()
+        for i in 0..EXCEPTION_COUNT
+            let name: StrView = EXCEPTION_NAMES[i]
+            match self.find(name)
+                Some(_) => pass
+                None =>
+                    let kind: ExceptionKind = match ExceptionKind.from(i as u8)
+                        Some(found) => found
+                        None => ExceptionKind.Exception
+                    var base: TypeId = object_id
+                    match kind.parent()
+                        Some(parent) =>
+                            match self.find(parent.name())
+                                Some(id) => base = id
+                                None => pass
+                        None => pass
+                    let registered: TypeId = self.register_builtin(name, Some(base), @empty)
+
+    # Store `name` in the pool and return a view of it.
+    fn intern(self: @&TypeTable, name: StrView) -> StrView
+        let stored: bool = self.names.push(string_from(name))
+        self.names[self.names.len - 1].as_view()
+
+    # Add a type whose body is complete: validate its bases, store it, compute its
+    # MRO and add its attributes. On an inconsistent hierarchy nothing is stored.
+    fn add_type(self: @&TypeTable, name: StrView, bases: @Vec<TypeId>, namespace: @Vec<NamedValue>, builtin: bool) -> Result<TypeId, PyError>
+        for i in 0..bases.len
+            let base: TypeId = bases.get(i)
+            match self.get_type(base)
+                Some(_) => pass
+                None => return Err(type_error("bases must be types"))
+        let old_types: i64 = self.types.len
+        let old_bases: i64 = self.base_entries.len
+        let start: i64 = old_bases
+        for i in 0..bases.len
+            let base_stored: bool = self.base_entries.push(bases.get(i))
+        let id: TypeId = TypeId { index: old_types }
+        let type_stored: bool = self.types.push(PyType {
+            name: self.intern(name),
+            base_start: start,
+            base_count: bases.len,
+            builtin: builtin,
+        })
+        match self.c3(id)
+            Ok(_) => pass
+            Err(_) =>
+                self.types.truncate(old_types)
+                self.base_entries.truncate(old_bases)
+                return Err(self.mro_error(bases))
+        for i in 0..namespace.len
+            let item: NamedValue = namespace.get(i)
+            self.put_attr(AttrOwner.Type(id.index), item.name, item.value)
+        Ok(id)
+
+    # The type with this name, or None. The newest registration wins.
+    pub fn find_type(self: @TypeTable, name: StrView) -> Option<TypeId>
+        var i: i64 = self.types.len - 1
+        while i >= 0
+            let found: PyType = self.types.get(i)
+            if found.name.eq(name)
+                return Some(TypeId { index: i })
+            i -= 1
+        None
+
+    # The type with this name.
+    fn find(self: @TypeTable, name: StrView) -> Option<TypeId>
+        self.find_type(name)
+
+    # The class of an object.
+    pub fn type_of(self: @TypeTable, obj: PyObject) -> TypeId
+        match obj
+            OfValue(value) =>
+                let name: StrView = value_type_name(value)
+                match self.find(name)
+                    Some(id) => id
+                    None => self.object_type
+            OfType(_) => self.type_type
+            OfInstance(inst) =>
+                match self.instance(inst)
+                    Some(found) => found.class
+                    None => self.object_type
+
+    # The type object itself, as `object.__class__` or `type(x)` returns it.
+    pub fn type_object(self: @TypeTable, obj: PyObject) -> PyObject
+        PyObject.OfType(self.type_of(obj))
+
+    # The root class.
+    pub fn object_class(self: @TypeTable) -> TypeId
+        self.object_type
+
+    # The class of classes.
+    pub fn type_class(self: @TypeTable) -> TypeId
+        self.type_type
+
+    # One type, or None for a stale handle.
+    pub fn get_type(self: @TypeTable, id: TypeId) -> Option<PyType>
+        if id.index < 0 or id.index >= self.types.len
+            return None
+        Some(self.types.get(id.index))
+
+    # The name of a type, or "object" for a stale handle.
+    pub fn type_name(self: @TypeTable, id: TypeId) -> StrView
+        match self.get_type(id)
+            Some(found) => found.name
+            None => "object"
+
+    # True when the type was registered as a builtin (and so is immutable).
+    pub fn is_builtin_type(self: @TypeTable, id: TypeId) -> bool
+        match self.get_type(id)
+            Some(found) => found.builtin
+            None => true
+
+    # A type's direct bases.
+    pub fn bases_of(self: @TypeTable, id: TypeId) -> Vec<TypeId>
+        var out: Vec<TypeId> = vec_new<TypeId>()
+        let found: PyType = match self.get_type(id)
+            Some(t) => t
+            None => return out
+        for i in 0..found.base_count
+            let stored: bool = out.push(self.base_entries.get(found.base_start + i))
+        out
+
+# One input sequence of the C3 merge: `len` entries starting at `start` in the
+# flat entry store.
+struct MroSeq
+    start: i64
+    len: i64
+
+impl TypeTable
+    # C3 linearisation of `id`, most-derived first.
+    fn c3(self: @TypeTable, id: TypeId) -> Result<Vec<TypeId>, PyError>
+        let type_info: PyType = match self.get_type(id)
+            Some(t) => t
+            None => return Err(type_error("not a type"))
+        let base_list: Vec<TypeId> = self.bases_of(id)
+        var line_out: Vec<TypeId> = vec_new<TypeId>()
+        if type_info.base_count == 0
+            let root_stored: bool = line_out.push(id)
+            return Ok(line_out)
+        var entries: Vec<TypeId> = vec_new<TypeId>()
+        var seqs: Vec<MroSeq> = vec_new<MroSeq>()
+        for i in 0..base_list.len
+            let base_id: TypeId = base_list.get(i)
+            let base_mro: Vec<TypeId> = self.c3(base_id)?
+            let seq_start: i64 = entries.len
+            for j in 0..base_mro.len
+                let base_stored: bool = entries.push(base_mro.get(j))
+            let base_seq: bool = seqs.push(MroSeq { start: seq_start, len: base_mro.len })
+        let direct_start: i64 = entries.len
+        for i in 0..base_list.len
+            let direct_stored: bool = entries.push(base_list.get(i))
+        let direct_seq: bool = seqs.push(MroSeq { start: direct_start, len: base_list.len })
+        let merged: Vec<TypeId> = match merge_sequences(@entries, @seqs)
+            Some(merged_line) => merged_line
+            None => return Err(self.mro_error(@base_list))
+        let self_stored: bool = line_out.push(id)
+        for i in 0..merged.len
+            let merged_stored: bool = line_out.push(merged.get(i))
+        Ok(line_out)
+
+# True when `candidate` appears after the head of any sequence.
+fn in_tail(entries: @Vec<TypeId>, seqs: @Vec<MroSeq>, heads: @Vec<i64>, candidate: TypeId) -> bool
+    for s in 0..seqs.len
+        let seq: MroSeq = seqs.get(s)
+        var j: i64 = heads.get(s) + 1
+        while j < seq.len
+            if entries.get(seq.start + j).index == candidate.index
+                return true
+            j += 1
+    false
+
+# C3's merge of the sequences, or None when no consistent order exists.
+fn merge_sequences(entries: @Vec<TypeId>, seqs: @Vec<MroSeq>) -> Option<Vec<TypeId>>
+    var heads: Vec<i64> = vec_new<i64>()
+    var remaining: i64 = 0
+    for s in 0..seqs.len
+        let head_stored: bool = heads.push(0)
+        remaining += seqs.get(s).len
+    var out: Vec<TypeId> = vec_new<TypeId>()
+    while remaining > 0
+        var chosen: i64 = 0 - 1
+        for s in 0..seqs.len
+            let candidate_seq: MroSeq = seqs.get(s)
+            let candidate_head: i64 = heads.get(s)
+            if candidate_head < candidate_seq.len
+                let candidate: TypeId = entries.get(candidate_seq.start + candidate_head)
+                if not in_tail(entries, seqs, @heads, candidate)
+                    chosen = candidate.index
+                    break
+        if chosen < 0
+            return None
+        let placed: bool = out.push(TypeId { index: chosen })
+        for s in 0..seqs.len
+            let advance_seq: MroSeq = seqs.get(s)
+            loop
+                let advance_head: i64 = heads.get(s)
+                if advance_head < advance_seq.len and entries.get(advance_seq.start + advance_head).index == chosen
+                    heads.set(s, advance_head + 1)
+                    remaining -= 1
+                else
+                    break
+    Some(out)
+
+impl TypeTable
+    # The TypeError an inconsistent hierarchy raises, naming the bases.
+    fn mro_error(self: @TypeTable, bases: @Vec<TypeId>) -> PyError
+        var names: String = string_new()
+        for i in 0..bases.len
+            if i > 0
+                let comma: bool = names.push_str(", ")
+            let appended: bool = names.push_str(self.type_name(bases.get(i)))
+        var message: String = string_new()
+        format_into(@&message, "Cannot create a consistent method resolution order (MRO) for bases {names.as_view()}")
+        type_error(message.as_view())
+
+    # `issubclass(a, b)`: True when `b` is `a` or one of its ancestors.
+    pub fn issubclass(self: @TypeTable, a: TypeId, b: TypeId) -> bool
+        if a.index == b.index
+            return true
+        match self.get_type(a)
+            Some(_) => pass
+            None => return false
+        match self.get_type(b)
+            Some(_) => pass
+            None => return false
+        let line: Vec<TypeId> = match self.c3(a)
+            Ok(found) => found
+            Err(_) => return false
+        for i in 0..line.len
+            if line.get(i).index == b.index
+                return true
+        false
+
+    # `isinstance(obj, cls)`.
+    pub fn isinstance(self: @TypeTable, obj: PyObject, cls: TypeId) -> bool
+        let actual: TypeId = self.type_of(obj)
+        self.issubclass(actual, cls)
+
+    # Store an attribute, replacing the newest one with the same owner and name.
+    fn put_attr(self: @&TypeTable, owner: AttrOwner, name: StrView, value: PyObject)
+        var i: i64 = self.attrs.len - 1
+        while i >= 0
+            let found: Attr = self.attrs.get(i)
+            if same_owner(found.owner, owner) and found.name.eq(name)
+                self.attrs.set(i, Attr { owner: owner, name: found.name, value: value })
+                return
+            i -= 1
+        let stored: bool = self.attrs.push(Attr { owner: owner, name: self.intern(name), value: value })
+
+    # The newest attribute `owner` has named `name`, or None.
+    fn get_attr(self: @TypeTable, owner: AttrOwner, name: StrView) -> Option<PyObject>
+        var i: i64 = self.attrs.len - 1
+        while i >= 0
+            let found: Attr = self.attrs.get(i)
+            if same_owner(found.owner, owner) and found.name.eq(name)
+                return Some(found.value)
+            i -= 1
+        None
+
+fn same_owner(a: AttrOwner, b: AttrOwner) -> bool
+    match a
+        Type(x) =>
+            match b
+                Type(y) => x == y
+                Instance(_) => false
+        Instance(x) =>
+            match b
+                Type(_) => false
+                Instance(y) => x == y
+
+impl TypeTable
+    # A class attribute, searched along its MRO.
+    fn class_attr(self: @TypeTable, id: TypeId, name: StrView) -> Option<PyObject>
+        let line: Vec<TypeId> = match self.c3(id)
+            Ok(found_line) => found_line
+            Err(_) => return None
+        for i in 0..line.len
+            let cls: TypeId = line.get(i)
+            match self.get_attr(AttrOwner.Type(cls.index), name)
+                Some(attr) => return Some(attr)
+                None => pass
+        None
+
+# A `PyObject` from a heap string, or MemoryError.
+fn string_object(h: @&ValueHeap, text: StrView) -> Result<PyObject, PyError>
+    match h.string(text)
+        Ok(value) => Ok(PyObject.OfValue(value))
+        Err(_) => Err(PyError.new(ExceptionKind.MemoryError, ""))
+
+impl TypeTable
+    # `getattr(obj, name)` with CPython's text for each failure.
+    pub fn getattr(self: @TypeTable, h: @&ValueHeap, target: PyObject, name: StrView) -> Result<PyObject, PyError>
+        if name.eq("__class__")
+            return Ok(PyObject.OfType(self.type_of(target)))
+        match target
+            OfValue(value) =>
+                Err(no_attribute(value_type_name(value), name))
+            OfType(id) =>
+                if name.eq("__name__") or name.eq("__qualname__")
+                    return string_object(h, self.type_name(id))
+                match self.class_attr(id, name)
+                    Some(found) => Ok(found)
+                    None =>
+                        var message: String = string_new()
+                        format_into(@&message, "type object '{self.type_name(id)}' has no attribute '{name}'")
+                        Err(PyError.new(ExceptionKind.AttributeError, message.as_view()))
+            OfInstance(handle) =>
+                let instance: PyInstance = match self.instance(handle)
+                    Some(info) => info
+                    None => return Err(type_error("invalid instance"))
+                match self.get_attr(AttrOwner.Instance(handle.index), name)
+                    Some(own) => return Ok(own)
+                    None => pass
+                match self.class_attr(instance.class, name)
+                    Some(inherited) => Ok(inherited)
+                    None => Err(no_attribute(self.type_name(instance.class), name))
+
+    # `setattr(obj, name, value)`.
+    pub fn setattr(self: @&TypeTable, target: PyObject, name: StrView, value: PyObject) -> Result<(), PyError>
+        match target
+            OfValue(found) =>
+                Err(no_attribute(value_type_name(found), name))
+            OfInstance(handle) =>
+                match self.instance(handle)
+                    Some(_) =>
+                        self.put_attr(AttrOwner.Instance(handle.index), name, value)
+                        Ok(())
+                    None => Err(type_error("invalid instance"))
+            OfType(id) =>
+                match self.get_type(id)
+                    Some(found) =>
+                        if found.builtin
+                            var message: String = string_new()
+                            format_into(@&message, "cannot set '{name}' attribute of immutable type '{found.name}'")
+                            Err(type_error(message.as_view()))
+                        else
+                            self.put_attr(AttrOwner.Type(id.index), name, value)
+                            Ok(())
+                    None => Err(type_error("invalid type"))
+
+    # `hasattr(obj, name)`: only AttributeError is swallowed, as CPython does.
+    pub fn hasattr(self: @TypeTable, h: @&ValueHeap, target: PyObject, name: StrView) -> bool
+        match self.getattr(h, target, name)
+            Ok(_) => true
+            Err(_) => false
+
+    # A new instance of `class`, or TypeError for a stale handle.
+    pub fn new_instance(self: @&TypeTable, class: TypeId) -> Result<InstanceId, PyError>
+        match self.get_type(class)
+            Some(_) => pass
+            None => return Err(type_error("not a type"))
+        let stored: bool = self.instances.push(PyInstance { class: class })
+        Ok(InstanceId { index: self.instances.len - 1 })
+
+    # A new instance of `object`.
+    pub fn object_new(self: @&TypeTable) -> Result<InstanceId, PyError>
+        self.new_instance(self.object_type)
+
+    # One instance, or None for a stale handle.
+    pub fn instance(self: @TypeTable, id: InstanceId) -> Option<PyInstance>
+        if id.index < 0 or id.index >= self.instances.len
+            return None
+        Some(self.instances.get(id.index))
+
+    # The body-complete step of `__build_class__`: a class with `name`, `bases`
+    # and the namespace its body filled. `bases` must be types.
+    pub fn build_class(self: @&TypeTable, name: StrView, bases: @Vec<TypeId>, namespace: @Vec<NamedValue>) -> Result<TypeId, PyError>
+        var effective: Vec<TypeId> = vec_new<TypeId>()
+        if bases.len == 0
+            let object_stored: bool = effective.push(self.object_type)
+        else
+            for i in 0..bases.len
+                let base_stored: bool = effective.push(bases.get(i))
+        self.add_type(name, @effective, namespace, false)
+
+# `super(type, obj)`: attribute lookup continues after `start_after` in the
+# receiver's MRO. The receiver is the instance or the type.
+pub struct SuperView
+    start_after: TypeId
+    receiver: PyObject
+
+pub fn super_of(start_after: TypeId, receiver: PyObject) -> SuperView
+    SuperView { start_after: start_after, receiver: receiver }
+
+impl TypeTable
+    # The attribute `name` from `view`, or CPython's AttributeError.
+    pub fn super_getattr(self: @TypeTable, view: @SuperView, name: StrView) -> Result<PyObject, PyError>
+        let receiver_class: TypeId = match view.receiver
+            OfInstance(handle) =>
+                match self.instance(handle)
+                    Some(info) => info.class
+                    None => return Err(type_error("super(type, obj): obj must be an instance or subtype of type"))
+            OfType(id) => id
+            OfValue(_) => return Err(type_error("super() argument 1 must be a type"))
+        let line: Vec<TypeId> = match self.c3(receiver_class)
+            Ok(found_line) => found_line
+            Err(_) => return Err(type_error("super(type, obj): obj must be an instance or subtype of type"))
+        var start: i64 = 0 - 1
+        for i in 0..line.len
+            if line.get(i).index == view.start_after.index
+                start = i
+        if start < 0
+            return Err(type_error("super(type, obj): obj must be an instance or subtype of type"))
+        var i: i64 = start + 1
+        while i < line.len
+            let cls: TypeId = line.get(i)
+            match self.get_attr(AttrOwner.Type(cls.index), name)
+                Some(attr) => return Ok(attr)
+                None => pass
+            i += 1
+        var message: String = string_new()
+        format_into(@&message, "'super' object has no attribute '{name}'")
+        Err(attribute_error(message.as_view()))
+
+    # `repr(obj)` for a value, class or instance.
+    pub fn object_repr(self: @TypeTable, h: @ValueHeap, obj: PyObject) -> Result<String, PyError>
+        match obj
+            OfValue(value) => value_repr(h, value)
+            OfType(id) =>
+                var class_text: String = string_new()
+                format_into(@&class_text, "<class '{self.type_name(id)}'>")
+                Ok(class_text)
+            OfInstance(handle) =>
+                let instance: PyInstance = match self.instance(handle)
+                    Some(info) => info
+                    None => return Ok(string_from("<instance>"))
+                let address: String = string_from_hex(handle.index as u64)
+                var instance_text: String = string_new()
+                format_into(@&instance_text, "<{self.type_name(instance.class)} object at 0x{address.as_view()}>")
+                Ok(instance_text)
+
+    # `str(obj)` for a value, class or instance.
+    pub fn object_str(self: @TypeTable, h: @ValueHeap, obj: PyObject) -> Result<String, PyError>
+        match obj
+            OfValue(value) => value_str(h, value)
+            OfType(_) => self.object_repr(h, obj)
+            OfInstance(_) => self.object_repr(h, obj)
+
+    # `len(obj)`, or the TypeError every class and instance without `__len__` gets.
+    pub fn object_len(self: @TypeTable, h: @ValueHeap, obj: PyObject) -> Result<i64, PyError>
+        match obj
+            OfValue(value) => value_len(h, value)
+            OfType(_) => Err(no_len("type"))
+            OfInstance(handle) =>
+                let instance: PyInstance = match self.instance(handle)
+                    Some(found) => found
+                    None => return Err(no_len("object"))
+                Err(no_len(self.type_name(instance.class)))
+
+    # `bool(obj)`: every class and instance is true.
+    pub fn object_truthy(self: @TypeTable, h: @ValueHeap, obj: PyObject) -> bool
+        match obj
+            OfValue(value) => value_truthy(h, value)
+            OfType(_) => true
+            OfInstance(_) => true
+
+    # `hash(obj)`: values use the value model's hash; a class or instance uses its
+    # slot index, which is stable for the run.
+    pub fn object_hash(self: @TypeTable, h: @ValueHeap, obj: PyObject) -> Result<i64, PyError>
+        match obj
+            OfValue(value) => value_hash(h, value)
+            OfType(id) => Ok(id.index)
+            OfInstance(handle) => Ok(handle.index)
+
+    # `id(obj)`.
+    pub fn object_id(self: @TypeTable, h: @ValueHeap, obj: PyObject) -> i64
+        match obj
+            OfValue(value) => value_id(h, value)
+            OfType(id) => id.index
+            OfInstance(handle) => handle.index
+
+    # `a == b` across values, classes and instances.
+    pub fn object_equal(self: @TypeTable, h: @ValueHeap, left: PyObject, right: PyObject) -> bool
+        match left
+            OfValue(a) =>
+                match right
+                    OfValue(b) => value_equal(h, a, b)
+                    OfType(_) => false
+                    OfInstance(_) => false
+            OfType(a) =>
+                match right
+                    OfValue(_) => false
+                    OfType(b) => a.index == b.index
+                    OfInstance(_) => false
+            OfInstance(a) =>
+                match right
+                    OfValue(_) => false
+                    OfType(_) => false
+                    OfInstance(b) => a.index == b.index
+
+
+impl TypeId
+    # The table slot this handle names.
+    pub fn index(self: TypeId) -> i64
+        self.index
+
+impl InstanceId
+    # The table slot this handle names.
+    pub fn index(self: InstanceId) -> i64
+        self.index
+
+impl TypeTable
+    # The C3 linearisation of a type, empty for a stale handle.
+    pub fn mro(self: @TypeTable, id: TypeId) -> Vec<TypeId>
+        match self.c3(id)
+            Ok(line) => line
+            Err(_) => vec_new<TypeId>()
