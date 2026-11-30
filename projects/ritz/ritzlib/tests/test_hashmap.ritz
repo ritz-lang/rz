@@ -1,0 +1,128 @@
+# Host tests of ritzlib.hashmap's generic HashMap: the OS-seeded default, a
+# fixed seed's reproducible layout, and keys that share one bucket under
+# unkeyed FNV-1a spreading under the map's keyed SipHash-1-3.
+import ritzlib.hash { fnv1a_str }
+import ritzlib.hashmap
+import ritzlib.siphash { siphash13_seeded }
+import ritzlib.span { Span }
+import ritzlib.strview { StrView }
+import ritzlib.sys   # ritz_platform_random_key, the OS RNG hashmap_new uses
+
+const FLOOD_SEED: u64 = 0x5208
+const FLOOD_MASK: i64 = 255
+
+# 64 printable eight-byte keys, each with FNV-1a low byte 0: under the old
+# unkeyed FNV every one probes the same slot of a 256-slot table.
+const FLOOD_KEYS: [64]StrView = [
+    "8Qo.<2re", "ApliFyuu", "HC*<Kbc0", "JIjRQRNG",
+    "2((<>}z,", "8eULMm`3", "qYv:n)w7", ";5dF<qXx",
+    "F77tqtOa", "!1f+Wxu.", "W5_7@4;`", "-qe]e6OG",
+    "v!<(xRD*", "?_?4#h}:", "+K3-i3[p", "{*`kTtF%",
+    "<kQr_M]B", "~Vx^NEeQ", "dth`D>!2", "H/L$+Ml`",
+    "|$S9yCPK", "'Y{yK8BP", "72W&!mdU", "pJ'ORvxs",
+    "/>g&]pFV", "Ke*SktP7", "aV-tKdJN", "U,9HYnX*",
+    "57ur:Gd7", "S;OO`_WQ", "i!WTT8%'", "RIa~^ySk",
+    "=b*r1cYM", "Zc/Cw0Sh", "s6z}$)#O", "*k~F=yic",
+    "1.]fm'X_", "mA&=}wZ`", "6!/UQiEA", "<Wh)-^I{",
+    "q7[DAweA", "7Qp}X6]+", "9O3?pm5c", "'`sg'j-T",
+    "By%yA*!<", ",jNvlBy|", "@WZ71.v:", "bJ=RQi35",
+    "GqBP)=$k", "K.!.TkIq", "<EQ};Gmi", "gl*WK0M5",
+    "v/^Tm7-G", "'y$_xIL)", "V=[0|v;b", "iuh(}9#V",
+    "IlV%L04G", "9VK:hYTx", "},Pn8=!d", "f;Zi=|k'",
+    "4x5{7]d/", "*?gIlM3&", "|iHQkj'1", "ZUxvRk^}",
+]
+
+fn as_bytes(s: StrView) -> [u8]
+    Span<u8> { ptr: s.ptr, len: s.len }
+
+[[test]]
+fn test_os_seeded_map_stores_and_finds() -> i32
+    var m: HashMap<StrView, i64> = hashmap_new<StrView, i64>()
+    m.insert("one", 1)
+    m.insert("two", 2)
+    if m.len() != 2
+        return 1
+    if m.get("one").unwrap_or(-1) != 1 or m.get("two").unwrap_or(-1) != 2
+        return 2
+    if m.contains("three")
+        return 3
+    m.free()
+    0
+
+[[test]]
+fn test_fixed_seed_reproduces_its_slot_layout() -> i32
+    var a: HashMap<StrView, i64> = hashmap_with_seed<StrView, i64>(77, 64)
+    var b: HashMap<StrView, i64> = hashmap_with_seed<StrView, i64>(77, 64)
+    for i in 0..64
+        let k: StrView = FLOOD_KEYS[i]
+        a.insert(k, i)
+        b.insert(k, i)
+    if a.cap() != b.cap()
+        return 1
+    for i in 0..a.cap()
+        if a.slot_state(i) != b.slot_state(i)
+            return 2
+        if a.slot_state(i) == Slot.Full and a.slot_value(i) != b.slot_value(i)
+            return 3
+    a.free()
+    b.free()
+    0
+
+[[test]]
+fn test_fnv_colliding_keys_spread_under_siphash() -> i32
+    for k in FLOOD_KEYS
+        if ((fnv1a_str(as_bytes(k)) as i64) & FLOOD_MASK) != 0
+            return 1
+    var counts: [256]i64 = [0; 256]
+    for k in FLOOD_KEYS
+        let bucket: i64 = (siphash13_seeded(FLOOD_SEED, as_bytes(k)) as i64) & FLOOD_MASK
+        counts[bucket] += 1
+    var distinct: i64 = 0
+    var busiest: i64 = 0
+    for i in 0..256
+        if counts[i] > 0
+            distinct += 1
+        if counts[i] > busiest
+            busiest = counts[i]
+    if distinct < 48
+        return 2
+    if busiest > 4
+        return 3
+    # The map itself places each key by that seeded hash: every key sits at
+    # or within a few probes of its home, and most sit at home.  A map still
+    # hashing with FNV would put all 64 at home 0, so almost none would be at
+    # home and the rest far from it.
+    var m: HashMap<StrView, i64> = hashmap_with_seed<StrView, i64>(FLOOD_SEED, 256)
+    for i in 0..64
+        m.insert(FLOOD_KEYS[i], i)
+    if m.len() != 64
+        return 4
+    var at_home: i64 = 0
+    for i in 0..m.cap()
+        let e: *HashMapEntry<StrView, i64> = m.slots.data + i
+        if e.state == Slot.Full
+            let home: i64 = (siphash13_seeded(FLOOD_SEED, as_bytes(e.key)) as i64) & FLOOD_MASK
+            let step: i64 = (i - home) & FLOOD_MASK
+            if step == 0
+                at_home += 1
+            if step > 8
+                return 5
+    if at_home < 48
+        return 6
+    for i in 0..64
+        if m.get(FLOOD_KEYS[i]).unwrap_or(-1) != i
+            return 7
+    m.free()
+    0
+
+[[test]]
+fn test_random_seed_keys_a_working_map() -> i32
+    # hashmap_random_seed is the seed hashmap_new draws; it must return a
+    # usable key even where the CSPRNG hook supplies nothing (the fixed seed).
+    let seed: u64 = hashmap_random_seed()
+    var m: HashMap<StrView, i64> = hashmap_with_seed<StrView, i64>(seed, 16)
+    m.insert("k", 1)
+    if m.get("k").unwrap_or(-1) != 1
+        return 1
+    m.free()
+    0

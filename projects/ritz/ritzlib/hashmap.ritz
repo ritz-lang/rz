@@ -1,5 +1,12 @@
 # ritzlib/hashmap.ritz - Hash maps: HashMap<K, V>, and HashMapI64
 #
+# HashMap keys are hashed with keyed SipHash-1-3 under a per-map seed, so a
+# map fed attacker-chosen keys cannot be flooded into one chain: the seed
+# comes from the OS CSPRNG by default.  `hashmap_with_seed` takes the seed
+# explicitly, for tests and for a build that must reproduce its output (use
+# HASHMAP_FIXED_SEED).  HashMapI64 is the explicit unkeyed-FNV map for
+# trusted i64 keys, such as pointers and interned name hashes.
+#
 # HashMap<K: Hash + Eq, V> (AGAST #1858) takes any key type with ritzlib's
 # Hash and Eq (hash.ritz):
 #   var m: HashMap<StrView, i64> = hashmap_new<StrView, i64>()
@@ -37,6 +44,18 @@ import ritzlib.option   # Option<V>, HashMap.get
 # ends the program through this platform hook.  ritzlib.sys defines it for a
 # hosted program (stderr, then exit); a freestanding one defines its own.
 extern fn ritz_platform_fatal(msg: *u8, len: i64, status: i32)
+
+# The OS CSPRNG hook: fill `len` bytes at `dest`, returning how many were
+# written or a negative errno.  ritzlib.sys defines it for a hosted program
+# (Linux's getrandom(2), or Harland's GetRandom); a freestanding program
+# defines its own.  Only a seeded constructor calls it, so a program that
+# uses HashMapI64 alone need not define it.
+extern fn ritz_platform_random_key(dest: *u8, len: i64) -> i64
+
+# The seed a deterministic map uses: the compiler and any build that must
+# reproduce its output pass this to hashmap_with_seed.  It is public, so it
+# offers no flood resistance; a map of untrusted keys must not use it.
+pub const HASHMAP_FIXED_SEED: u64 = 0x52080f1c3a9d5e77
 
 # What a table slot holds.  A lookup stops at Empty and steps over Tomb, so a
 # removal leaves Tomb to keep the probe chains through it intact; insert
@@ -366,12 +385,31 @@ struct HashMap<K: Hash + Eq, V>
     slots: Vec<HashMapEntry<K, V>>
     len: i64          # Full slots
     tombstones: i64   # Tomb slots
+    seed: u64         # keyed SipHash-1-3's seed, fixed for the map's life
 
-# An empty map with 16 slots.
+# A seed for a keyed map, drawn once from the OS CSPRNG.  HASHMAP_FIXED_SEED
+# when the CSPRNG cannot supply a word.  Both keyed maps draw their seed here:
+# a caller that must not run with a known key passes its own to
+# hashmap_with_seed or indexmap_with_seed instead.
+pub fn hashmap_random_seed() -> u64
+    var raw: [8]u8 = [0; 8]
+    var tries: i64 = 0
+    while tries < 8
+        let got: i64 = ritz_platform_random_key(@raw[0], 8)
+        if got == 8
+            var seed: u64 = 0
+            for i in 0..8
+                seed = seed | ((raw[i] as u64) << (i * 8))
+            return seed
+        tries += 1
+    HASHMAP_FIXED_SEED
+
+# An empty map with 16 slots, keyed by a seed from the OS CSPRNG.
 pub fn hashmap_new<K: Hash + Eq, V>() -> HashMap<K, V>
     hashmap_with_cap<K, V>(16)
 
-# An empty map with room for cap slots, rounded up to a power of 2 (min 16).
+# An empty map with room for cap slots, rounded up to a power of 2 (min 16),
+# keyed by a seed from the OS CSPRNG.
 pub fn hashmap_with_cap<K: Hash + Eq, V>(cap: i64) -> HashMap<K, V>
     hashmap_with_cap_in<K, V>(null, cap)
 
@@ -382,16 +420,30 @@ pub fn hashmap_with_cap<K: Hash + Eq, V>(cap: i64) -> HashMap<K, V>
 pub fn hashmap_new_in<K: Hash + Eq, V>(a: *Allocator) -> HashMap<K, V>
     hashmap_with_cap_in<K, V>(a, 16)
 
-# hashmap_with_cap, with the table from `a`.
+# hashmap_with_cap, with the table from `a` and a fresh seed.  The seed is
+# drawn once here; every grow keeps it, so the map's placement is stable for
+# its life.
 # standard-exempt: ptr-len-param: allocator: `cap` sizes the allocation this *Allocator creates
 # standard-exempt: raw-ptr-param: allocator: the *Allocator and cap that size the table
 pub fn hashmap_with_cap_in<K: Hash + Eq, V>(a: *Allocator, cap: i64) -> HashMap<K, V>
+    hashmap_with_seed_in<K, V>(a, hashmap_random_seed(), cap)
+
+# An empty map with room for cap slots, keyed by `seed`.  Deterministic:
+# tests and builds that must reproduce their output use this; the compiler
+# passes HASHMAP_FIXED_SEED.
+pub fn hashmap_with_seed<K: Hash + Eq, V>(seed: u64, cap: i64) -> HashMap<K, V>
+    hashmap_with_seed_in<K, V>(null, seed, cap)
+
+# hashmap_with_seed with the table from `a`.
+# standard-exempt: ptr-len-param: allocator: `cap` sizes the allocation this *Allocator creates
+# standard-exempt: raw-ptr-param: allocator: the *Allocator, seed and cap that size the table
+pub fn hashmap_with_seed_in<K: Hash + Eq, V>(a: *Allocator, seed: u64, cap: i64) -> HashMap<K, V>
     var n: i64 = 16
     while n < cap
         n *= 2
     # A move-only HashMap has to start from a whole value (§13.6).
     let slots: Vec<HashMapEntry<K, V>> = vec_with_cap_in<HashMapEntry<K, V>>(a, n)
-    var m: HashMap<K, V> = HashMap<K, V> { slots: slots, len: 0, tombstones: 0 }
+    var m: HashMap<K, V> = HashMap<K, V> { slots: slots, len: 0, tombstones: 0, seed: seed }
     m.slots.len = n
     for i in 0..n
         let e: *HashMapEntry<K, V> = m.slots.get_ptr(i)
@@ -499,7 +551,7 @@ fn hashmap_slot<K: Hash + Eq, V>(m: @HashMap<K, V>, i: i64) -> *HashMapEntry<K, 
 # slot and steps over Tomb ones.
 fn hashmap_find<K: Hash + Eq, V>(m: @HashMap<K, V>, key: @K) -> i64
     let mask: i64 = m.slots.len - 1
-    var idx: i64 = (key.hash() as i64) & mask
+    var idx: i64 = (key.hash(m.seed) as i64) & mask
     for i in 0..m.slots.len
         let e: *HashMapEntry<K, V> = hashmap_slot<K, V>(m, idx)
         if e.state == Slot.Empty
@@ -513,7 +565,7 @@ fn hashmap_find<K: Hash + Eq, V>(m: @HashMap<K, V>, key: @K) -> i64
 # else the Empty slot ending it; -1 if the table has neither.
 fn hashmap_find_slot<K: Hash + Eq, V>(m: @HashMap<K, V>, key: @K) -> i64
     let mask: i64 = m.slots.len - 1
-    var idx: i64 = (key.hash() as i64) & mask
+    var idx: i64 = (key.hash(m.seed) as i64) & mask
     var first_tomb: i64 = -1
     for i in 0..m.slots.len
         let e: *HashMapEntry<K, V> = hashmap_slot<K, V>(m, idx)
@@ -533,7 +585,7 @@ fn hashmap_find_slot<K: Hash + Eq, V>(m: @HashMap<K, V>, key: @K) -> i64
 fn hashmap_grow<K: Hash + Eq, V>(m: @&HashMap<K, V>)
     # In the old table's Allocator (null, the global heap, for hashmap_new).
     let a: *Allocator = allocator_of(m.slots.data as *u8)
-    var bigger: HashMap<K, V> = hashmap_with_cap_in<K, V>(a, m.slots.len * 2)
+    var bigger: HashMap<K, V> = hashmap_with_seed_in<K, V>(a, m.seed, m.slots.len * 2)
     for i in 0..m.slots.len
         let e: *HashMapEntry<K, V> = m.slots.data + i
         if e.state == Slot.Full

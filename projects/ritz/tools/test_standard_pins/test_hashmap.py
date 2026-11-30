@@ -1,6 +1,7 @@
 """AGAST #4539: hashmap.ritz raw *T parameters are converted or exempt.
 
-4 exemptions: allocator.
+5 exemptions: allocator (hashmap_with_seed_in's is #5208's seeded twin of
+hashmap_with_cap_in).
 """
 
 import sys
@@ -20,7 +21,7 @@ RITZ_ROOT = Path(__file__).resolve().parent.parent.parent
 def test_hashmap_module_has_no_raw_pointer_parameters():
     """AGAST #4539: every raw *T parameter is converted or exempted with a reason."""
     summary = summarise(scan_tree([RITZ_ROOT / "ritzlib" / "hashmap.ritz"]))
-    assert summary["raw-ptr-param"] == {"violations": 0, "exempt": 4}
+    assert summary["raw-ptr-param"] == {"violations": 0, "exempt": 5}
     assert summary["exempt-malformed"] == {"violations": 0, "exempt": 0}
 
 

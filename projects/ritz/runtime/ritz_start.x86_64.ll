@@ -52,7 +52,7 @@ entry:
 ; defines them; these weak copies stand when a program imports no hosted
 ; module and so never links sys. Same as sys's: anonymous mmap/munmap (9, 11,
 ; PROT_READ|PROT_WRITE = 3, MAP_PRIVATE|MAP_ANONYMOUS = 0x22, the same on
-; Linux), and msg plus a newline on stderr, then exit(60).
+; Linux), getrandom (318), and msg plus a newline on stderr, then exit(60).
 define weak i8* @ritz_platform_page_map(i64 %len) {
 entry:
   %r = call i64 asm sideeffect "syscall", "={rax},{rax},{rdi},{rsi},{rdx},{r10},{r8},{r9},~{rcx},~{r11},~{memory}"(i64 9, i64 0, i64 %len, i64 3, i64 34, i64 -1, i64 0)
@@ -79,4 +79,12 @@ entry:
   %s = sext i32 %status to i64
   %x = call i64 asm sideeffect "syscall", "={rax},{rax},{rdi},~{rcx},~{r11},~{memory}"(i64 60, i64 %s)
   unreachable
+}
+
+; getrandom(2): fill the buffer, return bytes written or -errno.
+define weak i64 @ritz_platform_random_key(i8* %dest, i64 %len) {
+entry:
+  %d = ptrtoint i8* %dest to i64
+  %r = call i64 asm sideeffect "syscall", "={rax},{rax},{rdi},{rsi},{rdx},~{rcx},~{r11},~{memory}"(i64 318, i64 %d, i64 %len, i64 0)
+  ret i64 %r
 }

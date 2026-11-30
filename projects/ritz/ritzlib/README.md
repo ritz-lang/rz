@@ -12,7 +12,7 @@ The library is organized as individual `.ritz` files, each providing a focused s
 
 Ritzlib spans from low-level syscall wrappers to high-level abstractions like async I/O with io_uring, JSON parsing, and hash maps. It targets Linux userspace and Harland userspace programs; the Harland kernel does not link it, and imports only `ritzlib.option`. Syscall numbers live only in `sys.ritz`, each under a `[[target_os]]`; `memory` gets its pages from a pluggable `PageSource` so a host without mmap can supply them.
 
-Ritzlib's **core** (`str`, `strview`, `span`, `option`, `result`, `cmp`, `gvec`, `string`, `hashmap`, `memory`, `fmt`, `drop`, `hash`) builds freestanding: it imports nothing outside the core, so never `ritzlib.sys`, and reaches the platform only through three `extern fn ritz_platform_*` hooks that `sys` (or, weakly, every hosted `_start`) defines and a kernel defines for itself. The rest is **hosted**. `tools/ritzlib_layers.py` holds the list and fails when a core module imports a hosted one (docs/STDLIB_REFERENCE.md, "Core and hosted").
+Ritzlib's **core** (`str`, `strview`, `span`, `option`, `result`, `cmp`, `gvec`, `string`, `hashmap`, `siphash`, `int_ops`, `memory`, `fmt`, `drop`, `hash`) builds freestanding: it imports nothing outside the core, so never `ritzlib.sys`, and reaches the platform only through four `extern fn ritz_platform_*` hooks that `sys` (or, weakly, every hosted `_start`) defines and a kernel defines for itself. The rest is **hosted**. `tools/ritzlib_layers.py` holds the list and fails when a core module imports a hosted one (docs/STDLIB_REFERENCE.md, "Core and hosted").
 
 ## Features
 
@@ -95,7 +95,7 @@ pub fn main() -> i32
 | `fs.ritz` | `ritzlib.fs` | Filesystem utility functions |
 | `glob.ritz` | `ritzlib.glob` | shell-style path patterns: `*.ritz`, `src/**/test_*`. |
 | `gvec.ritz` | `ritzlib.gvec` | Generic dynamic array |
-| `hash.ritz` | `ritzlib.hash` | Hashing utilities |
+| `hash.ritz` | `ritzlib.hash` | keyed hashing: the Hash trait, and FNV-1a |
 | `hashmap.ritz` | `ritzlib.hashmap` | Hash maps: HashMap<K, V>, and HashMapI64 |
 | `heap.ritz` | `ritzlib.heap` | Binary heap priority queue (BinaryHeap<T: Ord>) |
 | `indexmap.ritz` | `ritzlib.indexmap` | Insertion-ordered hash map, IndexMap<K, V> |
@@ -124,6 +124,7 @@ pub fn main() -> i32
 | `random.ritz` | `ritzlib.random` | the OS CSPRNG, getrandom(2), as a Result |
 | `regex.ritz` | `ritzlib.regex` | regular expressions that run in linear time. |
 | `result.ritz` | `ritzlib.result` | `Result<T, E>`, a success value or an error |
+| `siphash.ritz` | `ritzlib.siphash` | SipHash-1-3 and SipHash-2-4 over a byte span |
 | `sort.ritz` | `ritzlib.sort` | stable in-place sorting of a Vec |
 | `span.ritz` | `ritzlib.span` | Non-owning views into contiguous memory |
 | `str.ritz` | `ritzlib.str` | byte predicates and the libc memory symbols |

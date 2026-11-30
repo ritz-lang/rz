@@ -8,8 +8,9 @@ by any path.  Every module not listed is hosted (Linux or Harland userland).
 
 Core reaches the platform only through the hooks ritzlib.memory and
 ritzlib.hashmap declare `extern fn` (ritz_platform_page_map,
-ritz_platform_page_unmap, ritz_platform_fatal): ritzlib.sys defines them for a
-hosted program, and a freestanding one defines its own.
+ritz_platform_page_unmap, ritz_platform_fatal, ritz_platform_random_key):
+ritzlib.sys defines them for a hosted program, and a freestanding one defines
+its own.
 
 BARE is the heap-free part of the core: modules that import only BARE
 modules, so they reach no allocator and a target with no heap (the UEFI
@@ -32,8 +33,8 @@ from pathlib import Path
 # here because the others use them.
 CORE = frozenset({
     "arena", "cmp", "drop", "fmt.digits", "gvec", "hash", "hashmap", "indexmap",
-    "int_ops", "memory",
-    "net_addr", "option", "ptr", "result", "span", "str", "string", "strview",
+    "int_ops", "memory", "net_addr", "option", "ptr", "result", "siphash", "span",
+    "str", "string", "strview",
 })
 
 # The heap-free core: none imports ritzlib.memory, even transitively.

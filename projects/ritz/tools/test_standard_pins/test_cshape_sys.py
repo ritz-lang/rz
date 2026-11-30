@@ -27,7 +27,9 @@ RITZ_ROOT = Path(__file__).resolve().parent.parent.parent
 # kernel ABI, wrapped as Result by ritzlib.random.getrandom.
 # sys_openat and sys_mkdirat (#5199) are the same: the parent-relative raw ABI
 # that ritzlib.confined wraps as Result<_, ConfineError>.
-PINS = {"out-param": (0, 9), "status-return": (0, 74)}
+# ritz_platform_random_key (#5208) is the same pair as the hosted hook
+# hashmap's seeded constructors call; it fills a raw range or returns -errno.
+PINS = {"out-param": (0, 9), "status-return": (0, 75)}
 
 
 def test_sys_c_shapes_only_go_down():

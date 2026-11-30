@@ -29,7 +29,9 @@ RITZ_ROOT = Path(__file__).resolve().parent.parent.parent
 # kernel returns, with ritzlib.random.getrandom the Result wrapper.
 # #5199's sys_openat and sys_mkdirat are the same shape for the walk that
 # ritzlib.confined turns into a Result.
-PINS = {"out-param": (0, 13), "status-return": (0, 89)}
+# #5208's ritz_platform_random_key is the random-key platform hook: a raw byte
+# range and getrandom's count-or-errno, which hashmap draws its seed from.
+PINS = {"out-param": (0, 13), "status-return": (0, 90)}
 
 
 def test_ritzlib_c_shapes_only_go_down():

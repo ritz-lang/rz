@@ -1,0 +1,112 @@
+# ritzlib/siphash.ritz - SipHash-1-3 and SipHash-2-4 over a byte span
+#
+# SipHash (Aumasson and Bernstein, 2012) turns a message and a 128-bit key
+# into a 64-bit value with no known shortcut, cheap enough for a hash map.
+# That is what a map needs when its keys come from outside: an unkeyed hash
+# lets an attacker find many keys that share a bucket, so every lookup walks
+# one long chain (hash flooding).  SipHash-1-3 (one compression round, three
+# finalisation rounds) is the variant used for that; SipHash-2-4 is here for
+# the paper's published test vectors.
+#
+# `siphash13_seeded` takes one u64 seed and derives the key from it, so a map
+# can store a single word.  `siphash13` and `siphash24` take the key words
+# directly, which is what the reference vectors exercise.
+
+# The four initialisation words, XORed with the key halves.
+const SIP_C0: u64 = 0x736f6d6570736575
+const SIP_C1: u64 = 0x646f72616e646f6d
+const SIP_C2: u64 = 0x6c7967656e657261
+const SIP_C3: u64 = 0x7465646279746573
+
+# SplitMix64's increment, which spreads a seed word before the finaliser.
+const SPLITMIX_GOLDEN: u64 = 0x9e3779b97f4a7c15
+
+# The keyed four-word state: initialised from the key, fed message blocks,
+# then folded to one output word.
+struct SipState
+    v0: u64
+    v1: u64
+    v2: u64
+    v3: u64
+
+impl SipState
+    # One SipRound, the add-rotate-xor mix every block passes through.
+    fn round(self: @&SipState)
+        self.v0 = self.v0 +% self.v1
+        self.v1 = (self.v1 << 13) | (self.v1 >> 51)
+        self.v1 = self.v1 ^ self.v0
+        self.v0 = (self.v0 << 32) | (self.v0 >> 32)
+        self.v2 = self.v2 +% self.v3
+        self.v3 = (self.v3 << 16) | (self.v3 >> 48)
+        self.v3 = self.v3 ^ self.v2
+        self.v0 = self.v0 +% self.v3
+        self.v3 = (self.v3 << 21) | (self.v3 >> 43)
+        self.v3 = self.v3 ^ self.v0
+        self.v2 = self.v2 +% self.v1
+        self.v1 = (self.v1 << 17) | (self.v1 >> 47)
+        self.v1 = self.v1 ^ self.v2
+        self.v2 = (self.v2 << 32) | (self.v2 >> 32)
+
+    # XOR one block in, run `c` rounds, XOR it back out.
+    fn absorb(self: @&SipState, m: u64, c: i64)
+        self.v3 = self.v3 ^ m
+        for _ in 0..c
+            self.round()
+        self.v0 = self.v0 ^ m
+
+    # Finalise with `d` rounds and fold the four words together.
+    fn finish(self: @&SipState, d: i64) -> u64
+        self.v2 = self.v2 ^ 0xff
+        for _ in 0..d
+            self.round()
+        self.v0 ^ self.v1 ^ self.v2 ^ self.v3
+
+fn siphash(k0: u64, k1: u64, data: [u8], c: i64, d: i64) -> u64
+    var state: SipState = SipState {
+        v0: k0 ^ SIP_C0,
+        v1: k1 ^ SIP_C1,
+        v2: k0 ^ SIP_C2,
+        v3: k1 ^ SIP_C3
+    }
+    let n: i64 = data.len
+    var i: i64 = 0
+    while n - i >= 8
+        var m: u64 = 0
+        var shift: i64 = 0
+        for j in 0..8
+            m = m | ((data[i + j] as u64) << shift)
+            shift += 8
+        state.absorb(m, c)
+        i += 8
+    # The last block carries the message length in its top byte.
+    var last: u64 = ((n & 0xff) as u64) << 56
+    var bit: i64 = 0
+    while i < n
+        last = last | ((data[i] as u64) << bit)
+        bit += 8
+        i += 1
+    state.absorb(last, c)
+    state.finish(d)
+
+# SipHash-1-3 of `data` under the 128-bit key (k0, k1).
+pub fn siphash13(k0: u64, k1: u64, data: [u8]) -> u64
+    siphash(k0, k1, data, 1, 3)
+
+# SipHash-2-4 of `data` under the 128-bit key (k0, k1).  The SipHash paper
+# publishes vectors for this variant.
+pub fn siphash24(k0: u64, k1: u64, data: [u8]) -> u64
+    siphash(k0, k1, data, 2, 4)
+
+# SplitMix64's finaliser: a low-entropy seed becomes a well-mixed word.
+fn splitmix64(x: u64) -> u64
+    var z: u64 = x +% SPLITMIX_GOLDEN
+    z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) *% 0x94d049bb133111eb
+    z ^ (z >> 31)
+
+# SipHash-1-3 under a key derived from a single seed word: k0 is the seed's
+# mix, k1 that mix's mix.  A map stores one u64 and the two key halves
+# change together with it.
+pub fn siphash13_seeded(seed: u64, data: [u8]) -> u64
+    let k0: u64 = splitmix64(seed)
+    siphash13(k0, splitmix64(k0), data)

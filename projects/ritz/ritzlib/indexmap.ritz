@@ -15,8 +15,10 @@
 # compacts, moving the live entries into a fresh dense array and rebuilding the
 # index (remove and insert stay amortised O(1)).
 #
-# Hashing goes through ritzlib's `Hash` and `Eq` traits (hash.ritz), so a key
-# type implements them once and works here and in HashMap<K, V>.
+# Hashing goes through ritzlib's `Hash` and `Eq` traits (hash.ritz) under a
+# per-map seed drawn from the OS CSPRNG, so a key type implements them once,
+# works here and in HashMap<K, V>, and attacker-chosen keys cannot be flooded
+# into one chain.  `indexmap_with_seed` takes the seed explicitly.
 #
 # Usage:
 #   var m: IndexMap<StrView, i64> = indexmap_new<StrView, i64>()
@@ -34,6 +36,7 @@
 
 import ritzlib.gvec       # Vec<T>, the dense entries and the index table
 import ritzlib.hash       # Hash, Eq: what a key must implement
+import ritzlib.hashmap    # hashmap_random_seed: the OS-CSPRNG seed both keyed maps use
 import ritzlib.option     # Option<T>: get, get_mut, get_index, iter
 import ritzlib.ptr        # ptr_read: move an entry out for compaction/removal
 
@@ -72,6 +75,7 @@ pub struct IndexMap<K: Hash + Eq, V>
     len: i64                        # Live entries
     tombstones: i64                 # Removed dense entries
     index_tombs: i64                # Deleted slots in `index`
+    seed: u64                       # keyed SipHash-1-3's seed, fixed for the map's life
 
 # A shared view of one entry's key and value, as `iter` and `get_index` return
 # them.  The references borrow the map and are valid until it is mutated.
@@ -90,13 +94,22 @@ pub struct IndexMapIter<K: Hash + Eq, V>
 # Construction
 # ============================================================================
 
-# An empty map with INDEXMAP_MIN_CAP index slots.
+# An empty map with INDEXMAP_MIN_CAP index slots, keyed by a seed from the OS
+# CSPRNG.
 pub fn indexmap_new<K: Hash + Eq, V>() -> IndexMap<K, V>
     return indexmap_with_cap<K, V>(INDEXMAP_MIN_CAP)
 
 # An empty map whose index table has at least `cap` slots, rounded up to a
-# power of 2 and never below INDEXMAP_MIN_CAP.
+# power of 2 and never below INDEXMAP_MIN_CAP, keyed by a seed from the OS
+# CSPRNG.
 pub fn indexmap_with_cap<K: Hash + Eq, V>(cap: i64) -> IndexMap<K, V>
+    return indexmap_with_seed<K, V>(hashmap_random_seed(), cap)
+
+# An empty map with at least `cap` index slots, keyed by `seed`.  Deterministic:
+# tests and builds that must reproduce their output use this (HASHMAP_FIXED_SEED
+# names the shared fixed seed); a map of untrusted keys must use
+# indexmap_with_cap instead.
+pub fn indexmap_with_seed<K: Hash + Eq, V>(seed: u64, cap: i64) -> IndexMap<K, V>
     var n: i64 = INDEXMAP_MIN_CAP
     while n < cap
         n *= 2
@@ -106,6 +119,7 @@ pub fn indexmap_with_cap<K: Hash + Eq, V>(cap: i64) -> IndexMap<K, V>
         len: 0,
         tombstones: 0,
         index_tombs: 0,
+        seed: seed,
     }
 
 # ============================================================================
@@ -207,7 +221,7 @@ impl<K: Hash + Eq, V> IndexMap<K, V>
         if self.tombstones > 0 and self.tombstones * 100 > self.entries.len * COMPACT_PERCENT
             self.compact()
 
-        let hash: u64 = key.hash()
+        let hash: u64 = key.hash(self.seed)
         let slot: i64 = match self.find_slot(@key, hash)
             Some(s) => s
             None => return
@@ -316,7 +330,7 @@ impl<K: Hash + Eq, V> IndexMap<K, V>
         let cap: i64 = self.index.len
         if cap == 0
             return None
-        let hash: u64 = key.hash()
+        let hash: u64 = key.hash(self.seed)
         let mask: i64 = cap - 1
         let table: *i64 = self.index.data
         var idx: i64 = (hash as i64) & mask

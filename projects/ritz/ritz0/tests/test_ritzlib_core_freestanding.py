@@ -4,7 +4,7 @@ ritzlib.memory took its default pages from ritzlib.sys (sys_mmap_anon), and
 gvec and hashmap imported sys too, so the whole core dragged the syscall layer
 in and a target with no syscalls (the Harland kernel) could not use it.  The
 core (tools/ritzlib_layers.py CORE) now reaches the platform only through
-three `extern fn` hooks, which ritzlib.sys defines for a hosted program.
+four `extern fn` hooks, which ritzlib.sys defines for a hosted program.
 
 One program, compiled as harland's kernel is (`--target x86_64-none-elf
 --no-runtime`), imports every core module, uses the allocator, Vec, String
@@ -50,6 +50,14 @@ pub fn ritz_platform_page_unmap(p: *u8, len: i64) -> i32
 pub fn ritz_platform_fatal(msg: *u8, len: i64, status: i32)
     loop
         g_next = g_next
+
+# A kernel's entropy source; this test's map never asks for a key.
+pub fn ritz_platform_random_key(dest: *u8, len: i64) -> i64
+    var i: i64 = 0
+    while i < len
+        *(dest + i) = 0
+        i += 1
+    return len
 
 pub fn kmain() -> i32
     let p: *u8 = malloc(64)

@@ -37,7 +37,7 @@ from test_ritz1_for_header import _new
 # A `String`'s `string_new`/`String_drop` are linked from ritzlib/string, whose
 # byte Vec (and its Drop) come from gvec (#2159), as test_slice_value_local's
 # String rows already do.
-STRING_UNITS = ("string", "strview", "hash")
+STRING_UNITS = ("string", "strview", "hash", "siphash")
 
 
 def _string_objects(compiler, ritz1_bin) -> tuple:

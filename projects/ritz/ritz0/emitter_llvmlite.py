@@ -6419,11 +6419,11 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         """Weak definitions of ritzlib's core platform hooks (AGAST #4119).
 
         ritzlib.memory and ritzlib.hashmap declare `extern fn
-        ritz_platform_page_map / _page_unmap / _fatal` rather than import
-        ritzlib.sys, so the core builds freestanding.  ritzlib.sys defines
-        them; these weak copies stand in a program that links no sys, as the
-        runtime/ritz_start*.ll shims' do.  mmap 9, munmap 11 and write 1 are
-        the same on Linux and Harland; only exit differs.  A hook this module
+        ritz_platform_page_map / _page_unmap / _fatal / _random_key` rather
+        than import ritzlib.sys, so the core builds freestanding.  ritzlib.sys
+        defines them; these weak copies stand in a program that links no sys,
+        as the runtime/ritz_start*.ll shims' do.  mmap 9, munmap 11, write 1
+        and getrandom 318 are Linux's; only exit differs.  A hook this module
         already defines (sys compiled in, or the program's own) is left alone.
         """
         def syscall(b, *args):
@@ -6463,6 +6463,11 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             syscall(b, i64(1), i64(2), b.ptrtoint(nl, self.i64), i64(1))
             syscall(b, i64(exit_syscall), b.sext(fn.args[2], self.i64))
             b.unreachable()
+
+        fn, b = hook("ritz_platform_random_key", self.i64, [self.i8_ptr, self.i64])
+        if fn is not None:
+            r = syscall(b, i64(318), b.ptrtoint(fn.args[0], self.i64), fn.args[1], i64(0))
+            b.ret(r)
 
     def _emit_memset_function(self) -> None:
         """Emit a memset implementation for -nostdlib linking.

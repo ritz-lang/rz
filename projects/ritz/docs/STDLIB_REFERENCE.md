@@ -33,9 +33,9 @@ Ritzlib is built on three core principles:
 ### Core and hosted
 
 ritzlib has two layers (AGAST #4119). The **core** (`str`, `strview`, `span`,
-`option`, `result`, `cmp`, `gvec`, `arena`, `string`, `hashmap`, `indexmap`, `memory`,
-and `fmt.digits`, `drop` and `hash`, which they use) builds for a freestanding
-target, such as a kernel
+`option`, `result`, `cmp`, `gvec`, `arena`, `string`, `hashmap`, `indexmap`,
+`siphash`, `memory`, and `fmt.digits`, `drop` and `hash`, which they use)
+builds for a freestanding target, such as a kernel
 with no syscalls: no core module imports a module outside the core, so
 `ritzlib.sys` is never in its import closure. Everything else (`sys`, `io`,
 `fs`, `net`, `uring`, `process`, `os.env`, ...) is **hosted**. The list lives
@@ -47,7 +47,7 @@ import only each other, so they reach no allocator: a target with no heap at
 all, such as harland's UEFI loader, imports them (AGAST #4601). The same check
 fails when a bare module imports one that is not bare.
 
-The core reaches the platform only through three hooks it declares
+The core reaches the platform only through four hooks it declares
 `extern fn`:
 
 | Hook | Signature | Used by |
@@ -55,11 +55,13 @@ The core reaches the platform only through three hooks it declares
 | `ritz_platform_page_map` | `fn(len: i64) -> *u8` | `memory`'s default page source |
 | `ritz_platform_page_unmap` | `fn(p: *u8, len: i64) -> i32` | `memory`'s default page source |
 | `ritz_platform_fatal` | `fn(msg: *u8, len: i64, status: i32)` | `hashmap`'s missing key (status 101) |
+| `ritz_platform_random_key` | `fn(dest: *u8, len: i64) -> i64` | `hashmap`'s map seed (the OS CSPRNG) |
 
 `ritzlib.sys` defines them (anonymous mmap; `msg` and a newline on stderr, then
-exit). Every hosted `_start` (`runtime/ritz_start*.ll`, and the one ritz0 or
-ritz1 emits) also carries weak copies, so a program that imports only core
-modules links without sys. A freestanding program defines all three itself.
+exit; getrandom). Every hosted `_start` (`runtime/ritz_start*.ll`, and the one
+ritz0 or ritz1 emits) also carries weak copies, so a program that imports only
+core modules links without sys. A freestanding program defines all four
+itself.
 
 ---
 
@@ -297,7 +299,12 @@ ritz0 (AGAST #2157) and ritz1 (AGAST #2158) don't implement all of this yet.
 
 **Module**: `ritzlib.hash`
 
-FNV-1a hash functions for use in HashMap and other data structures.
+The keyed `Hash` trait, and the unkeyed FNV-1a functions.
+
+`Hash` implementations hash through keyed SipHash-1-3 (`ritzlib.siphash`): the
+`seed` is the map's secret word, so keys chosen by an attacker cannot be
+placed in one bucket. A map of trusted integer keys that wants the cheaper
+unkeyed hash uses `HashMapI64`, which hashes with FNV-1a.
 
 **Constants**:
 - FNV offset basis: 14695981039346656037
@@ -321,17 +328,44 @@ implements both, here in the traits' file (LARB R65).
 
 ```ritz
 trait Hash
-    fn hash(self: @Self) -> u64
+    fn hash(self: @Self, seed: u64) -> u64
 
 trait Eq
     fn equals(self: @Self, other: @Self) -> bool
 ```
+
+`hash` takes the map's seed and must mix it into the key's bytes; an
+implementation that ignores it gives an attacker a hash he can compute
+offline. `StrView`'s and `i64`'s feed their bytes to `siphash13_seeded`.
 
 `Eq`'s method is `equals`, not `eq`: a type has one method per name, and
 `StrView` already has a by-value `s.eq(t)`. A primitive can implement either
 now, but only in the trait's file (LARB R36's revisit, #4294). This file is
 that file, so it carries `impl Hash for i64` and `impl Eq for i64`, and
 `HashMap<i64, V>` is legal.
+
+### siphash
+
+**Module**: `ritzlib.siphash`
+
+SipHash, the keyed 64-bit hash a map uses for attacker-chosen keys.
+`siphash13_seeded` derives its 128-bit key from one seed word, which is what a
+map stores; `siphash13` and `siphash24` take the key halves directly.
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `siphash13` | `fn(k0: u64, k1: u64, data: [u8]) -> u64` | SipHash-1-3 under the 128-bit key |
+| `siphash24` | `fn(k0: u64, k1: u64, data: [u8]) -> u64` | SipHash-2-4, the variant the paper's vectors use |
+| `siphash13_seeded` | `fn(seed: u64, data: [u8]) -> u64` | SipHash-1-3 under a key derived from one seed word |
+
+```ritz
+import ritzlib.siphash
+
+fn main() -> i32
+    var msg: [3]u8 = ['a', 'b', 'c']
+    let mac: u64 = siphash13_seeded(0x5208, @msg)
+    (mac != 0) as i32
+```
 
 ---
 
@@ -861,12 +895,20 @@ the type argument. `ritzlib.hash` provides both for `StrView` and `i64` (the
 latter only there, the trait's file, #4294). `get` returns `Option<V>`, so a
 missing key is `None`.
 
+Each map has a seed, used by keyed SipHash-1-3; `hashmap_new`,
+`hashmap_with_cap` and their `_in` forms draw it from the OS CSPRNG, so
+attacker-chosen keys cannot be flooded into one chain. `hashmap_with_seed`
+takes the seed and is deterministic: use it with `HASHMAP_FIXED_SEED` for a
+test, or for a build (the compiler) that must reproduce its output.
+
 | Function | Signature | Description |
 |----------|-----------|-------------|
-| `hashmap_new<K, V>` | `fn() -> HashMap<K, V>` | Create with 16 slots |
+| `hashmap_new<K, V>` | `fn() -> HashMap<K, V>` | Create with 16 slots, keyed from the OS CSPRNG |
 | `hashmap_with_cap<K, V>` | `fn(cap: i64) -> HashMap<K, V>` | Create with `cap` slots, rounded up to a power of 2 |
 | `hashmap_new_in<K, V>` | `fn(a: *Allocator) -> HashMap<K, V>` | 16 slots, every grow from `a` |
 | `hashmap_with_cap_in<K, V>` | `fn(a: *Allocator, cap: i64) -> HashMap<K, V>` | With capacity, from `a` |
+| `hashmap_with_seed<K, V>` | `fn(seed: u64, cap: i64) -> HashMap<K, V>` | With `cap` slots, keyed by `seed` |
+| `hashmap_with_seed_in<K, V>` | `fn(a: *Allocator, seed: u64, cap: i64) -> HashMap<K, V>` | As `hashmap_with_seed`, table from `a` |
 
 Operations are methods (AGAST #4445):
 
@@ -914,7 +956,10 @@ fn main() -> i32
     (one + two - 2) as i32
 ```
 
-**`HashMapI64`**:
+**`HashMapI64`** is the map for trusted i64 keys (pointers, interned name
+hashes). It is the explicit opt-in to unkeyed FNV-1a: integer keys it did not
+take from outside do not need a secret seed, and a stable hash keeps a build's
+output reproducible.
 
 ```ritz
 enum Slot
@@ -998,10 +1043,17 @@ and shifts the later entries down (O(n)); the order is kept but later entries
 change position. The map is move-only and drops the keys and values it still
 holds at scope end.
 
+Each map has a seed, used by keyed SipHash-1-3; `indexmap_new` and
+`indexmap_with_cap` draw it from the OS CSPRNG, so attacker-chosen keys cannot
+be flooded into one chain. `indexmap_with_seed` takes the seed and is
+deterministic: use it with `HASHMAP_FIXED_SEED` for a test, or for a build that
+must reproduce its output.
+
 | Function | Signature | Description |
 |----------|-----------|-------------|
-| `indexmap_new<K, V>` | `fn() -> IndexMap<K, V>` | Create with 8 index slots |
-| `indexmap_with_cap<K, V>` | `fn(cap: i64) -> IndexMap<K, V>` | Create with at least `cap` slots, rounded up to a power of 2 |
+| `indexmap_new<K, V>` | `fn() -> IndexMap<K, V>` | Create with 8 index slots, keyed from the OS CSPRNG |
+| `indexmap_with_cap<K, V>` | `fn(cap: i64) -> IndexMap<K, V>` | Create with at least `cap` slots, rounded up to a power of 2, keyed from the OS CSPRNG |
+| `indexmap_with_seed<K, V>` | `fn(seed: u64, cap: i64) -> IndexMap<K, V>` | Create with at least `cap` slots, keyed by `seed` |
 
 Operations are methods:
 

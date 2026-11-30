@@ -43,7 +43,7 @@ RITZ1S = ("ritz1_bootstrap", "ritz1_selfhosted")
 
 # A String slice calls string_slice, which neither compiler emits into main.ll:
 # it's linked from ritzlib/string, as a program would, with what string needs.
-STRING_UNITS = ("string", "strview", "hash")
+STRING_UNITS = ("string", "strview", "hash", "siphash")
 
 
 def _string_objects(compiler, ritz1_bin) -> tuple:
