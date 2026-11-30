@@ -1,0 +1,784 @@
+# test_vm: the register dispatch loop, call frames and closures, run against
+# hand-built bytecode (docs/DESIGN.md §4.1, §4.3, §4.4).
+#
+# A program is built from bytecode.Function instructions directly, so no
+# compiler is involved. Register values are the VM's Value; a closure reaches
+# a program's registers through its arguments, which is the one path the
+# current opcode set offers for a heap value.
+
+import ritzlib.float { float_bits }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+
+import lib.bytecode { Function, FrameShape, Insn, Opcode, SourceSpan }
+import lib.heap { Handle }
+import lib.closure { FunctionDef, FunctionKind, function_object_bytes }
+import lib.value { Value, ValueTag }
+import lib.vm { Completion, Fault, Vm }
+
+fn zero_span() -> SourceSpan
+    SourceSpan { start: 0, end: 0 }
+
+# A function whose frame declares `arity` parameters and `n_regs` slots.
+fn new_function(arity: i64, n_regs: i64) -> Function
+    Function.new(FrameShape { arity: arity, n_regs: n_regs }, zero_span())
+
+fn intern_number(f: @&Function, n: f64) -> u16
+    f.intern(float_bits(n)) as u16
+
+fn emit_load_number(f: @&Function, reg: u16, n: f64)
+    f.emit(Insn { op: Opcode.LoadConstant, a: reg, b: intern_number(f, n) })
+
+fn emit_return(f: @&Function, reg: u16)
+    f.emit(Insn { op: Opcode.Return, a: reg })
+
+# The completion a run must produce, failing the test at its line otherwise.
+[[test_helper]]
+fn ran(vm: @&Vm, callee: Value, args: [Value]) -> Completion
+    match vm.run(callee, args)
+        Ok(c) => c
+        Err(_) =>
+            assert false, "the program runs to a completion"
+            Completion.Normal(Value.from_undefined())
+
+# The Fault a run must end with, failing the test at its line otherwise.
+[[test_helper]]
+fn ran_fault(vm: @&Vm, callee: Value, args: [Value]) -> Fault
+    match vm.run(callee, args)
+        Ok(_) =>
+            assert false, "the program faults"
+            Fault.OutOfMemory
+        Err(f) => f
+
+# The completion construct must produce, failing the test at its line otherwise.
+[[test_helper]]
+fn constructed(vm: @&Vm, callee: Value, args: [Value]) -> Completion
+    match vm.construct(callee, args)
+        Ok(c) => c
+        Err(_) =>
+            assert false, "construct reaches a completion"
+            Completion.Normal(Value.from_undefined())
+
+# The Number a Normal completion carries.
+[[test_helper]]
+fn normal_number(c: Completion) -> f64
+    match c
+        Completion.Normal(v) =>
+            match v.as_number()
+                Some(n) => n
+                None =>
+                    assert false, "a Normal completion carries a Number"
+                    0.0
+        Completion.Throw(_) =>
+            assert false, "the program does not throw"
+            0.0
+        Completion.Return(_) =>
+            assert false, "a return is fulfilled at the top-level call"
+            0.0
+        Completion.Break(_) =>
+            assert false, "nothing breaks here"
+            0.0
+        Completion.Continue(_) =>
+            assert false, "nothing continues here"
+            0.0
+
+# A Vm with room for `depth` frames and a 64 KiB heap.
+fn small_vm(depth: i64) -> Vm
+    Vm.new(depth, 65536)
+
+fn no_args() -> Vec<Value>
+    vec_new<Value>()
+
+# ============================================================================
+# Loading and moving
+# ============================================================================
+
+[[test]]
+fn test_run_returns_a_constant() -> i32
+    var f: Function = new_function(0, 1)
+    emit_load_number(@&f, 0, 2.5)
+    emit_return(@&f, 0)
+    var vm: Vm = small_vm(8)
+    let callee: Value = match vm.make_closure(FunctionDef.new(f, FunctionKind.Normal))
+        Ok(v) => v
+        Err(_) =>
+            assert false, "a Normal closure fits the heap"
+            Value.from_undefined()
+    assert normal_number(ran(@&vm, callee, @no_args())) == 2.5, "the constant loads"
+    0
+
+[[test]]
+fn test_load_undefined_and_move() -> i32
+    var f: Function = new_function(0, 2)
+    f.emit(Insn { op: Opcode.LoadUndefined, a: 1 })
+    f.emit(Insn { op: Opcode.Move, a: 0, b: 1 })
+    emit_return(@&f, 0)
+    var vm: Vm = small_vm(8)
+    let callee: Value = match vm.make_closure(FunctionDef.new(f, FunctionKind.Normal))
+        Ok(v) => v
+        Err(_) =>
+            assert false, "a Normal closure fits the heap"
+            Value.from_undefined()
+    match ran(@&vm, callee, @no_args())
+        Completion.Normal(v) =>
+            assert v.tag() == ValueTag.Undefined, "Move copies the undefined"
+        Completion.Throw(_) =>
+            assert false, "the program does not throw"
+        Completion.Return(_) =>
+            assert false, "a return is fulfilled at the top-level call"
+        Completion.Break(_) =>
+            assert false, "nothing breaks here"
+        Completion.Continue(_) =>
+            assert false, "nothing continues here"
+    0
+
+[[test]]
+fn test_falling_off_the_end_returns_undefined() -> i32
+    var f: Function = new_function(0, 1)
+    f.emit(Insn { op: Opcode.Nop, a: 0 })
+    var vm: Vm = small_vm(8)
+    let callee: Value = match vm.make_closure(FunctionDef.new(f, FunctionKind.Normal))
+        Ok(v) => v
+        Err(_) =>
+            assert false, "a Normal closure fits the heap"
+            Value.from_undefined()
+    match ran(@&vm, callee, @no_args())
+        Completion.Normal(v) =>
+            assert v.tag() == ValueTag.Undefined, "an empty return is undefined"
+        Completion.Throw(_) =>
+            assert false, "the program does not throw"
+        Completion.Return(_) =>
+            assert false, "a return is fulfilled at the top-level call"
+        Completion.Break(_) =>
+            assert false, "nothing breaks here"
+        Completion.Continue(_) =>
+            assert false, "nothing continues here"
+    0
+
+# ============================================================================
+# Arithmetic
+# ============================================================================
+
+[[test]]
+fn test_add_sums_two_numbers() -> i32
+    var f: Function = new_function(0, 3)
+    emit_load_number(@&f, 0, 40.0)
+    emit_load_number(@&f, 1, 2.0)
+    f.emit(Insn { op: Opcode.Add, a: 2, b: 0, c: 1 })
+    emit_return(@&f, 2)
+    var vm: Vm = small_vm(8)
+    let callee: Value = match vm.make_closure(FunctionDef.new(f, FunctionKind.Normal))
+        Ok(v) => v
+        Err(_) =>
+            assert false, "a Normal closure fits the heap"
+            Value.from_undefined()
+    assert normal_number(ran(@&vm, callee, @no_args())) == 42.0, "40 + 2"
+    0
+
+[[test]]
+fn test_add_converts_its_operands_with_to_number() -> i32
+    var f: Function = new_function(2, 3)
+    f.emit(Insn { op: Opcode.Add, a: 2, b: 0, c: 1 })
+    emit_return(@&f, 2)
+    var vm: Vm = small_vm(8)
+    let callee: Value = match vm.make_closure(FunctionDef.new(f, FunctionKind.Normal))
+        Ok(v) => v
+        Err(_) =>
+            assert false, "a Normal closure fits the heap"
+            Value.from_undefined()
+    var args: Vec<Value> = vec_new<Value>()
+    args.push(Value.from_bool(true))
+    args.push(Value.from_null())
+    assert normal_number(ran(@&vm, callee, @args)) == 1.0, "true + null"
+    0
+
+[[test]]
+fn test_add_of_undefined_is_nan() -> i32
+    var f: Function = new_function(1, 2)
+    emit_load_number(@&f, 1, 1.0)
+    f.emit(Insn { op: Opcode.Add, a: 1, b: 0, c: 1 })
+    emit_return(@&f, 1)
+    var vm: Vm = small_vm(8)
+    let callee: Value = match vm.make_closure(FunctionDef.new(f, FunctionKind.Normal))
+        Ok(v) => v
+        Err(_) =>
+            assert false, "a Normal closure fits the heap"
+            Value.from_undefined()
+    var args: Vec<Value> = vec_new<Value>()
+    args.push(Value.from_undefined())
+    let n: f64 = normal_number(ran(@&vm, callee, @args))
+    assert n != n, "undefined + 1 is NaN"
+    0
+
+[[test]]
+fn test_add_of_an_object_throws_a_type_error_object() -> i32
+    var f: Function = new_function(1, 2)
+    f.emit(Insn { op: Opcode.Add, a: 1, b: 0, c: 0 })
+    emit_return(@&f, 1)
+    var vm: Vm = small_vm(8)
+    let callee: Value = match vm.make_closure(FunctionDef.new(f, FunctionKind.Normal))
+        Ok(v) => v
+        Err(_) =>
+            assert false, "a Normal closure fits the heap"
+            Value.from_undefined()
+    var args: Vec<Value> = vec_new<Value>()
+    args.push(callee)
+    match ran(@&vm, callee, @args)
+        Completion.Throw(v) =>
+            assert v.tag() == ValueTag.Object, "a coercion failure throws an Object"
+        Completion.Normal(_) =>
+            assert false, "an object does not convert to a number"
+        Completion.Return(_) =>
+            assert false, "a return is fulfilled at the top-level call"
+        Completion.Break(_) =>
+            assert false, "nothing breaks here"
+        Completion.Continue(_) =>
+            assert false, "nothing continues here"
+    0
+
+# ============================================================================
+# Control flow and the step budget
+# ============================================================================
+
+[[test]]
+fn test_jump_skips_instructions() -> i32
+    var f: Function = new_function(0, 2)
+    emit_load_number(@&f, 0, 1.0)
+    let at: i64 = f.emit(Insn.forward_jump(Opcode.Jump))
+    emit_load_number(@&f, 0, 99.0)
+    emit_return(@&f, 0)
+    match f.patch_jump(at, 3)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the test's jump target is inside its function"
+    var vm: Vm = small_vm(8)
+    let callee: Value = match vm.make_closure(FunctionDef.new(f, FunctionKind.Normal))
+        Ok(v) => v
+        Err(_) =>
+            assert false, "a Normal closure fits the heap"
+            Value.from_undefined()
+    assert normal_number(ran(@&vm, callee, @no_args())) == 1.0, "the jump skips the 99"
+    0
+
+[[test]]
+fn test_step_budget_yields_and_an_unlimited_run_resumes() -> i32
+    var f: Function = new_function(0, 1)
+    for _ in 0..5
+        f.emit_op(Opcode.Nop)
+    emit_load_number(@&f, 0, 2.5)
+    emit_return(@&f, 0)
+    var vm: Vm = small_vm(8)
+    let callee: Value = match vm.make_closure(FunctionDef.new(f, FunctionKind.Normal))
+        Ok(v) => v
+        Err(_) =>
+            assert false, "a Normal closure fits the heap"
+            Value.from_undefined()
+    vm.set_budget(4)
+    let nothing: Vec<Value> = no_args()
+    match ran_fault(@&vm, callee, @nothing)
+        Fault.BudgetExhausted => pass
+        _ =>
+            assert false, "the budget, not another fault, stops the run"
+    assert vm.executed() == 4, "the budget counted four instructions"
+    assert vm.frames() == 1, "the frame stays for the next slice"
+    vm.set_budget(-1)
+    assert normal_number(ran(@&vm, callee, @no_args())) == 2.5, "the resumed run finishes"
+    assert vm.executed() == 7, "five Nops, the load and the return"
+    0
+
+[[test]]
+fn test_a_jump_outside_the_code_is_an_internal_fault() -> i32
+    var f: Function = new_function(0, 1)
+    f.emit(Insn { op: Opcode.Jump, a: 0, b: 0, c: 999, aux: 0 })
+    var vm: Vm = small_vm(8)
+    let callee: Value = match vm.make_closure(FunctionDef.new(f, FunctionKind.Normal))
+        Ok(v) => v
+        Err(_) =>
+            assert false, "a Normal closure fits the heap"
+            Value.from_undefined()
+    let nothing: Vec<Value> = no_args()
+    match ran_fault(@&vm, callee, @nothing)
+        Fault.Internal(_) => pass
+        _ =>
+            assert false, "an out-of-range target is the engine's fault"
+    assert vm.frames() == 0, "an internal fault abandons the frames"
+    0
+
+[[test]]
+fn test_a_register_outside_the_frame_is_an_internal_fault() -> i32
+    var f: Function = new_function(0, 1)
+    emit_load_number(@&f, 9, 1.0)
+    var vm: Vm = small_vm(8)
+    let callee: Value = match vm.make_closure(FunctionDef.new(f, FunctionKind.Normal))
+        Ok(v) => v
+        Err(_) =>
+            assert false, "a Normal closure fits the heap"
+            Value.from_undefined()
+    let nothing: Vec<Value> = no_args()
+    match ran_fault(@&vm, callee, @nothing)
+        Fault.Internal(_) => pass
+        _ =>
+            assert false, "a register past n_regs is the engine's fault"
+    0
+
+[[test]]
+fn test_suspend_outside_a_generator_is_an_internal_fault() -> i32
+    var f: Function = new_function(0, 0)
+    f.emit(Insn { op: Opcode.Suspend, a: 0, b: 0, c: 0, aux: 0 })
+    var vm: Vm = small_vm(8)
+    let callee: Value = match vm.make_closure(FunctionDef.new(f, FunctionKind.Normal))
+        Ok(v) => v
+        Err(_) =>
+            assert false, "a Normal closure fits the heap"
+            Value.from_undefined()
+    let nothing: Vec<Value> = no_args()
+    match ran_fault(@&vm, callee, @nothing)
+        Fault.Internal(_) => pass
+        _ =>
+            assert false, "a suspension needs the generator machinery"
+    0
+
+# ============================================================================
+# Calls, arity and frames
+# ============================================================================
+
+[[test]]
+fn test_call_runs_the_callee_and_returns_its_value() -> i32
+    var callee_code: Function = new_function(1, 1)
+    emit_return(@&callee_code, 0)
+    var f: Function = new_function(1, 2)
+    emit_load_number(@&f, 1, 7.0)
+    f.emit(Insn { op: Opcode.Call, a: 0, b: 1, c: 1 })
+    emit_return(@&f, 0)
+    var vm: Vm = small_vm(8)
+    let callee_fn: Value = match vm.make_closure(FunctionDef.new(callee_code, FunctionKind.Normal))
+        Ok(v) => v
+        Err(_) =>
+            assert false, "a Normal closure fits the heap"
+            Value.from_undefined()
+    let root: Value = match vm.make_closure(FunctionDef.new(f, FunctionKind.Normal))
+        Ok(v) => v
+        Err(_) =>
+            assert false, "a Normal closure fits the heap"
+            Value.from_undefined()
+    var args: Vec<Value> = vec_new<Value>()
+    args.push(callee_fn)
+    let outcome: Completion = ran(@&vm, root, @args)
+    assert vm.executed() == 4, "load, call, callee return and the root return"
+    assert normal_number(outcome) == 7.0, "the callee returns its argument"
+    0
+
+[[test]]
+fn test_a_missing_argument_binds_undefined() -> i32
+    var callee_code: Function = new_function(2, 2)
+    emit_return(@&callee_code, 1)
+    var f: Function = new_function(1, 1)
+    f.emit(Insn { op: Opcode.Call, a: 0, b: 0, c: 0 })
+    emit_return(@&f, 0)
+    var vm: Vm = small_vm(8)
+    let callee_fn: Value = match vm.make_closure(FunctionDef.new(callee_code, FunctionKind.Normal))
+        Ok(v) => v
+        Err(_) =>
+            assert false, "a Normal closure fits the heap"
+            Value.from_undefined()
+    let root: Value = match vm.make_closure(FunctionDef.new(f, FunctionKind.Normal))
+        Ok(v) => v
+        Err(_) =>
+            assert false, "a Normal closure fits the heap"
+            Value.from_undefined()
+    var args: Vec<Value> = vec_new<Value>()
+    args.push(callee_fn)
+    match ran(@&vm, root, @args)
+        Completion.Normal(v) =>
+            assert v.tag() == ValueTag.Undefined, "the second parameter is undefined"
+        Completion.Throw(_) =>
+            assert false, "a short argument list is not an error"
+        Completion.Return(_) =>
+            assert false, "a return is fulfilled at the top-level call"
+        Completion.Break(_) =>
+            assert false, "nothing breaks here"
+        Completion.Continue(_) =>
+            assert false, "nothing continues here"
+    0
+
+[[test]]
+fn test_calling_a_non_function_throws_a_type_error_object() -> i32
+    var f: Function = new_function(1, 1)
+    f.emit(Insn { op: Opcode.Call, a: 0, b: 0, c: 0 })
+    var vm: Vm = small_vm(8)
+    let callee: Value = match vm.make_closure(FunctionDef.new(f, FunctionKind.Normal))
+        Ok(v) => v
+        Err(_) =>
+            assert false, "a Normal closure fits the heap"
+            Value.from_undefined()
+    var args: Vec<Value> = vec_new<Value>()
+    args.push(Value.from_number(1.0))
+    match ran(@&vm, callee, @args)
+        Completion.Throw(v) =>
+            assert v.tag() == ValueTag.Object, "a number is not callable"
+        Completion.Normal(_) =>
+            assert false, "a number call does not produce a value"
+        Completion.Return(_) =>
+            assert false, "a return is fulfilled at the top-level call"
+        Completion.Break(_) =>
+            assert false, "nothing breaks here"
+        Completion.Continue(_) =>
+            assert false, "nothing continues here"
+    0
+
+[[test]]
+fn test_recursion_reaches_the_depth_cap_and_overflows() -> i32
+    var f: Function = new_function(1, 2)
+    f.emit(Insn { op: Opcode.Call, a: 0, b: 0, c: 1 })
+    emit_return(@&f, 0)
+    var vm: Vm = small_vm(4)
+    let callee: Value = match vm.make_closure(FunctionDef.new(f, FunctionKind.Normal))
+        Ok(v) => v
+        Err(_) =>
+            assert false, "a Normal closure fits the heap"
+            Value.from_undefined()
+    var args: Vec<Value> = vec_new<Value>()
+    args.push(callee)
+    match ran_fault(@&vm, callee, @args)
+        Fault.StackOverflow => pass
+        _ =>
+            assert false, "unbounded recursion overflows the stack"
+    assert vm.frames() == 0, "the overflow abandons the frames"
+    0
+
+[[test]]
+fn test_every_depth_cap_overflows_without_passing_its_budget() -> i32
+    for cap in [1, 2, 8, 33]
+        var f: Function = new_function(1, 2)
+        f.emit(Insn { op: Opcode.Call, a: 0, b: 0, c: 1 })
+        emit_return(@&f, 0)
+        var vm: Vm = small_vm(cap)
+        let callee: Value = match vm.make_closure(FunctionDef.new(f, FunctionKind.Normal))
+            Ok(v) => v
+            Err(_) =>
+                assert false, "a Normal closure fits the heap"
+                Value.from_undefined()
+        var args: Vec<Value> = vec_new<Value>()
+        args.push(callee)
+        match ran_fault(@&vm, callee, @args)
+            Fault.StackOverflow => pass
+            _ =>
+                assert false, "each cap overflows rather than failing otherwise"
+        assert vm.frames() == 0, "the frames are released at the cap"
+    0
+
+[[test]]
+fn test_a_generator_cannot_run_as_a_plain_call() -> i32
+    var f: Function = new_function(0, 0)
+    emit_return(@&f, 0)
+    var vm: Vm = small_vm(8)
+    let callee: Value = match vm.make_closure(FunctionDef.new(f, FunctionKind.Generator))
+        Ok(v) => v
+        Err(_) =>
+            assert false, "a generator closure fits the heap"
+            Value.from_undefined()
+    let nothing: Vec<Value> = no_args()
+    match ran_fault(@&vm, callee, @nothing)
+        Fault.Internal(_) => pass
+        _ =>
+            assert false, "a generator needs the state machine"
+    0
+
+# ============================================================================
+# Construct and new.target
+# ============================================================================
+
+[[test]]
+fn test_construct_returns_the_new_object_for_an_undefined_body_result() -> i32
+    var f: Function = new_function(0, 1)
+    emit_return(@&f, 0)
+    var vm: Vm = small_vm(8)
+    let callee: Value = match vm.make_closure(FunctionDef.new(f, FunctionKind.Normal))
+        Ok(v) => v
+        Err(_) =>
+            assert false, "a Normal closure fits the heap"
+            Value.from_undefined()
+    match constructed(@&vm, callee, @no_args())
+        Completion.Normal(v) =>
+            assert v.tag() == ValueTag.Object, "construct yields an object"
+            match vm.closure_info(v)
+                Some(_) =>
+                    assert false, "the constructed object is not the callee"
+                None => pass
+        Completion.Throw(_) =>
+            assert false, "a body returning undefined constructs `this`"
+        Completion.Return(_) =>
+            assert false, "construct does not return"
+        Completion.Break(_) =>
+            assert false, "nothing breaks here"
+        Completion.Continue(_) =>
+            assert false, "nothing continues here"
+    0
+
+[[test]]
+fn test_construct_refuses_a_non_constructor() -> i32
+    var f: Function = new_function(0, 0)
+    emit_return(@&f, 0)
+    var vm: Vm = small_vm(8)
+    let callee: Value = match vm.make_closure(FunctionDef.new(f, FunctionKind.Arrow))
+        Ok(v) => v
+        Err(_) =>
+            assert false, "an arrow closure fits the heap"
+            Value.from_undefined()
+    match constructed(@&vm, callee, @no_args())
+        Completion.Throw(v) =>
+            assert v.tag() == ValueTag.Object, "an arrow is not a constructor"
+        Completion.Normal(_) =>
+            assert false, "an arrow cannot be constructed"
+        Completion.Return(_) =>
+            assert false, "construct does not return"
+        Completion.Break(_) =>
+            assert false, "nothing breaks here"
+        Completion.Continue(_) =>
+            assert false, "nothing continues here"
+    0
+
+[[test]]
+fn test_construct_of_a_non_function_throws() -> i32
+    var vm: Vm = small_vm(8)
+    match constructed(@&vm, Value.from_number(3.0), @no_args())
+        Completion.Throw(v) =>
+            assert v.tag() == ValueTag.Object, "a number is not a constructor"
+        Completion.Normal(_) =>
+            assert false, "a number cannot be constructed"
+        Completion.Return(_) =>
+            assert false, "construct does not return"
+        Completion.Break(_) =>
+            assert false, "nothing breaks here"
+        Completion.Continue(_) =>
+            assert false, "nothing continues here"
+    0
+
+[[test]]
+fn test_a_throw_inside_a_constructor_leaves_no_frames() -> i32
+    var f: Function = new_function(0, 1)
+    f.emit(Insn { op: Opcode.Call, a: 0, b: 0, c: 0 })
+    emit_return(@&f, 0)
+    var vm: Vm = small_vm(8)
+    let callee: Value = match vm.make_closure(FunctionDef.new(f, FunctionKind.Normal))
+        Ok(v) => v
+        Err(_) =>
+            assert false, "a Normal closure fits the heap"
+            Value.from_undefined()
+    match constructed(@&vm, callee, @no_args())
+        Completion.Throw(v) =>
+            assert v.tag() == ValueTag.Object, "calling undefined throws a TypeError"
+        Completion.Normal(_) =>
+            assert false, "the body throws before it returns"
+        Completion.Return(_) =>
+            assert false, "construct does not return"
+        Completion.Break(_) =>
+            assert false, "nothing breaks here"
+        Completion.Continue(_) =>
+            assert false, "nothing continues here"
+    assert vm.frames() == 0, "the thrown-through frames are gone"
+    0
+
+# ============================================================================
+# Closures as data
+# ============================================================================
+
+[[test]]
+fn test_a_closure_carries_its_environment_kind_and_capture() -> i32
+    var f: Function = new_function(2, 1)
+    emit_return(@&f, 0)
+    var vm: Vm = small_vm(8)
+    let home: Handle = Handle.new(1, 0)
+    var spec: FunctionDef = FunctionDef.new(f, FunctionKind.Method)
+    spec = spec.with_env(Some(7))
+    spec = spec.with_strict(true)
+    spec = spec.with_home_object(Some(home))
+    spec = spec.with_this(Value.from_number(9.0))
+    let callee: Value = match vm.make_closure(spec)
+        Ok(v) => v
+        Err(_) =>
+            assert false, "a method closure fits the heap"
+            Value.from_undefined()
+    match vm.closure_info(callee)
+        Some(info) =>
+            assert info.kind == FunctionKind.Method, "the kind"
+            assert info.arity == 2, "the arity comes from the frame shape"
+            assert info.strict, "strict"
+            match info.env
+                Some(at) =>
+                    assert at == 7, "the environment handle"
+                None =>
+                    assert false, "the captured environment is there"
+            match info.home_object
+                Some(h) =>
+                    assert h.index() == 1, "the home object"
+                None =>
+                    assert false, "the home object is there"
+            match info.this.as_number()
+                Some(n) =>
+                    assert n == 9.0, "the captured this"
+                None =>
+                    assert false, "the captured this is a number"
+        None =>
+            assert false, "the value resolves to its closure"
+    0
+
+[[test]]
+fn test_a_default_closure_is_a_non_strict_function() -> i32
+    var f: Function = new_function(0, 0)
+    var vm: Vm = small_vm(8)
+    let callee: Value = match vm.make_closure(FunctionDef.new(f, FunctionKind.Normal))
+        Ok(v) => v
+        Err(_) =>
+            assert false, "a Normal closure fits the heap"
+            Value.from_undefined()
+    match vm.closure_info(callee)
+        Some(info) =>
+            assert info.kind == FunctionKind.Normal, "the default kind"
+            assert not info.strict, "the default is sloppy"
+            assert info.arity == 0, "no parameters"
+            match info.env
+                Some(_) =>
+                    assert false, "nothing is captured by default"
+                None => pass
+            match info.home_object
+                Some(_) =>
+                    assert false, "no home object by default"
+                None => pass
+        None =>
+            assert false, "the value resolves to its closure"
+    0
+
+[[test]]
+fn test_a_value_that_is_not_a_closure_has_no_info() -> i32
+    var vm: Vm = small_vm(8)
+    let plain: Value = match vm.allocate_object()
+        Ok(v) => v
+        Err(_) =>
+            assert false, "a bare object fits the heap"
+            Value.from_undefined()
+    match vm.closure_info(plain)
+        Some(_) =>
+            assert false, "a bare object is not a closure"
+        None => pass
+    0
+
+# ============================================================================
+# Heap and collector roots
+# ============================================================================
+
+# A program that jumps to itself and never returns.
+[[test_helper]]
+fn spin_program() -> Function
+    var f: Function = new_function(1, 1)
+    let at: i64 = f.emit(Insn.forward_jump(Opcode.Jump))
+    match f.patch_jump(at, 0)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the spin jumps to itself"
+    f
+
+[[test]]
+fn test_collection_keeps_frame_values_and_sweeps_the_rest() -> i32
+    var vm: Vm = small_vm(8)
+    let spin: Function = spin_program()
+    let callee: Value = match vm.make_closure(FunctionDef.new(spin, FunctionKind.Normal))
+        Ok(v) => v
+        Err(_) =>
+            assert false, "a Normal closure fits the heap"
+            Value.from_undefined()
+    let rooted: Value = match vm.allocate_object()
+        Ok(v) => v
+        Err(_) =>
+            assert false, "a rooted object fits the heap"
+            Value.from_undefined()
+    var args: Vec<Value> = vec_new<Value>()
+    args.push(rooted)
+    vm.set_budget(2)
+    match ran_fault(@&vm, callee, @args)
+        Fault.BudgetExhausted => pass
+        _ =>
+            assert false, "the spin stops on its budget"
+    let doomed: Value = match vm.allocate_object()
+        Ok(v) => v
+        Err(_) =>
+            assert false, "a doomed object fits the heap"
+            Value.from_undefined()
+    assert doomed.tag() == ValueTag.Object, "allocate_object makes an object"
+    assert vm.live_objects() == 3, "the closure, the rooted object and the doomed one"
+    match vm.collect()
+        Ok(freed) =>
+            assert freed == 1, "only the unrooted object is freed"
+        Err(_) =>
+            assert false, "the collection runs"
+    assert vm.live_objects() == 2, "the frame's values survive"
+    match vm.closure_info(callee)
+        Some(_) => pass
+        None =>
+            assert false, "the callee is rooted by its frame"
+    match vm.closure_info(rooted)
+        Some(_) =>
+            assert false, "the rooted object is still not a closure"
+        None => pass
+    0
+
+[[test]]
+fn test_gc_stress_keeps_the_live_heap_bounded() -> i32
+    var vm: Vm = small_vm(8)
+    for round in 0..10
+        for _ in 0..100
+            match vm.allocate_object()
+                Ok(_) => pass
+                Err(_) =>
+                    assert false, "a transient object fits the heap"
+        assert vm.live_objects() == 100, "the round's objects are live until collection"
+        match vm.collect()
+            Ok(freed) =>
+                assert freed == 100, "the round's objects are all unreachable"
+            Err(_) =>
+                assert false, "the collection runs"
+        assert vm.live_objects() == 0, "nothing survives without a root"
+    0
+
+[[test]]
+fn test_an_allocation_past_the_heap_cap_is_out_of_memory() -> i32
+    var vm: Vm = Vm.new(8, 0)
+    var f: Function = new_function(0, 0)
+    match vm.make_closure(FunctionDef.new(f, FunctionKind.Normal))
+        Ok(_) =>
+            assert false, "a closure payload does not fit a zero-byte heap"
+        Err(fault) =>
+            match fault
+                Fault.OutOfMemory => pass
+                _ =>
+                    assert false, "the cap refusal is OutOfMemory"
+    0
+
+[[test]]
+fn test_a_function_object_is_charged_its_payload_bytes() -> i32
+    var vm: Vm = Vm.new(8, function_object_bytes())
+    let first: Function = new_function(0, 0)
+    match vm.make_closure(FunctionDef.new(first, FunctionKind.Normal))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "one function fits a heap of one function's bytes"
+    let second: Function = new_function(0, 0)
+    match vm.make_closure(FunctionDef.new(second, FunctionKind.Normal))
+        Ok(_) =>
+            assert false, "a second function does not fit"
+        Err(fault) =>
+            match fault
+                Fault.OutOfMemory => pass
+                _ =>
+                    assert false, "the cap refusal is OutOfMemory"
+    0
+
+[[test]]
+fn test_fault_describe_names_each_failure() -> i32
+    assert Fault.OutOfMemory.describe().as_view().eq("the VM is out of memory"), "memory"
+    assert Fault.StackOverflow.describe().as_view().eq("the call stack overflowed"), "stack"
+    assert Fault.BudgetExhausted.describe().as_view().eq("the instruction budget ran out"), "budget"
+    let internal: Fault = Fault.Internal("the pool is empty")
+    assert internal.describe().as_view().eq("the pool is empty"), "internal"
+    0
