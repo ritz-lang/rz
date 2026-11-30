@@ -143,6 +143,10 @@ ABI = {
     # GetRandom (232): the calling CPU's CSPRNG into the caller's buffer
     # (#5121). Errno.Again when the CPU has neither RDSEED nor RDRAND.
     "GetRandom": 232,
+    # Openat (257) and Mkdirat (258): Linux's numbers and parent-relative
+    # walk, which keeps an untrusted name under its directory
+    # (ritzlib.confined, #5234). The path is NUL-terminated, a syscall path.
+    "Openat": 257, "Mkdirat": 258,
     "Smp": 254,
     # The smp-user boot test (AGAST #4881): one forwarded, one SYS_LOCAL.
     "SmpUser": 253, "SmpUserLocal": 252,
@@ -165,7 +169,7 @@ DISPATCHED = {
     "Stat", "Fstat", "SmpUser", "SmpUserLocal", "Getdents64",
     "Rmdir", "Unlink", "Pipe", "SpawnIo",
     "WaitNohang", "Kill", "Nanosleep", "ClockGettime", "Rename",
-    "GetRandom",
+    "GetRandom", "Openat", "Mkdirat",
 }
 
 

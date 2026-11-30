@@ -234,6 +234,8 @@ pub fn ns_stub_get() -> *Namespace
     if g_files == 0
         add(c"/a", 2, c"alpha", 5)
         add(c"/b", 2, c"bravo", 5)
+        # A file under the /d directory: an openat walk's target (#5234).
+        add(c"/d/x", 4, c"ex", 2)
     @g_ns
 
 # "/d" is a directory: blob 200, which only fs/dirent.ritz's stand-in reads.
@@ -345,6 +347,34 @@ pub fn kfs_rename(from: StrView, to: StrView) -> Result<(), Errno>
 
 pub fn kfs_persist_mkdir(path: StrView) -> i32
     0
+
+# mkdirat's mode: the last path and mode a create asked for, so a test can
+# see that openat/mkdirat composed under the directory fd (#5234).
+var g_mkdir_path: [64]u8
+var g_mkdir_len: i64 = 0
+var g_mkdir_mode: u32 = 0
+
+pub fn kfs_persist_mkdir_mode(path: StrView, mode: u32) -> i32
+    var i: i64 = 0
+    while i < path.len and i < 64
+        g_mkdir_path[i] = *(path.ptr + i)
+        i = i + 1
+    g_mkdir_len = path.len
+    g_mkdir_mode = mode
+    0
+
+pub fn stub_mkdir_was(path: StrView) -> bool
+    if g_mkdir_len != path.len
+        return false
+    var i: i64 = 0
+    while i < path.len
+        if g_mkdir_path[i] != *(path.ptr + i)
+            return false
+        i = i + 1
+    true
+
+pub fn stub_mkdir_mode() -> u32
+    g_mkdir_mode
 
 pub fn kfs_write(ns: *Namespace, path: StrView, data: *u8, size: u64) -> i32
     ns_stub_write(path, data, size)
@@ -699,6 +729,85 @@ DIRECTORY_CLAIMS = {1: "init gets a table", 2: "a directory opens and holds its 
 def test_directory_fd_lists_with_getdents64(compiler, tmp_path):
     rc = _run(compiler, tmp_path, DIRECTORY, FS_MODULES)
     assert rc == 0, f"{compiler}: {DIRECTORY_CLAIMS.get(rc, f'exit {rc}')}"
+
+
+# openat/mkdirat (AGAST #5234): an operation names its path relative to an
+# O_DIRECTORY fd, the walk ritzlib.confined uses to keep an untrusted name
+# under its root. The base is the fd's own absolute path; an absolute name
+# ignores it, as openat(2)'s does; mkdirat gives the new directory its mode.
+# The flags are Linux's numbers, so one walk is the same code on both.
+OPENAT = FS_PRELUDE + """\
+import fs.vfs { O_NOFOLLOW, O_CLOEXEC }
+import fs.kfs { stub_mkdir_was, stub_mkdir_mode }
+
+fn main() -> i32
+    if O_NOFOLLOW != 131072 or O_CLOEXEC != 524288 or O_DIRECTORY != 65536
+        return 1
+    let base_live: i64 = heap_live()
+    if fs_process_start(1) != 0
+        return 2
+    let d: i64 = sys_open(c"/d", 2, O_RDONLY | O_DIRECTORY, 0)
+    if d != 3
+        return 3
+    let dpath: StrView = match fs_dir_abs_path(d as i32)
+        Some(p) => p
+        None => return 4
+    if not dpath.eq("/d")
+        return 5
+    # Only an O_DIRECTORY fd names a base: not the console, not a closed fd.
+    if fs_dir_abs_path(1).is_some() or fs_dir_abs_path(99).is_some()
+        return 6
+    let f: i64 = sys_open_at(dpath, "x", O_RDONLY, 0)
+    if f != 4 or not reads(f as i32, c"ex", 2)
+        return 7
+    # An absolute path ignores the base, as openat(2)'s does.
+    let a: i64 = sys_open_at(dpath, "/a", O_RDONLY, 0)
+    if a != 5 or not reads(a as i32, c"alpha", 5)
+        return 8
+    if sys_open_at(dpath, "", O_RDONLY, 0) != Errno.NoEnt as i64
+        return 9
+    # A file fd is no base; this is what the handler answers BadF for.
+    if fs_dir_abs_path(f as i32).is_some()
+        return 10
+    if sys_mkdir_at(dpath, "made", 493) != 0
+        return 11
+    if not stub_mkdir_was("/d/made") or stub_mkdir_mode() != 493
+        return 12
+    if sys_close(d as i32) != 0 or sys_close(f as i32) != 0 or sys_close(a as i32) != 0
+        return 13
+    if fs_process_end() != 0 or heap_live() != base_live
+        return 14
+    0
+"""
+
+OPENAT_CLAIMS = {1: "O_NOFOLLOW/O_CLOEXEC/O_DIRECTORY are Linux's numbers",
+                 2: "init gets a table", 3: "a directory opens",
+                 4: "a directory fd knows its absolute path", 5: "the path is the one opened",
+                 6: "only an O_DIRECTORY fd is a base", 7: "openat opens under the base",
+                 8: "an absolute path ignores the base", 9: "an empty name is NoEnt",
+                 10: "a file fd is no base", 11: "mkdirat creates under the base",
+                 12: "mkdirat gives the new directory its mode",
+                 13: "the fds close", 14: "nothing left allocated"}
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("compiler", COMPILERS)
+def test_openat_and_mkdirat_walk_from_a_directory_fd(compiler, tmp_path):
+    rc = _run(compiler, tmp_path, OPENAT, FS_MODULES)
+    assert rc == 0, f"{compiler}: {OPENAT_CLAIMS.get(rc, f'exit {rc}')}"
+
+
+# The handlers convert the caller's dirfd once, at the boundary: AT_FDCWD is
+# the cwd, a real fd is its own directory path, and anything else is BadF.
+def test_openat_and_mkdirat_handlers_resolve_the_base():
+    file = KERNEL_SRC / "syscall" / "runtime" / "file.ritz"
+    for name in ("sys_openat_handler", "sys_mkdirat_handler"):
+        body = _fn(file, name)
+        assert "at_base(rdi as i32)" in body, body
+        assert "uptr_validate_string(rsi as *u8, 4096)" in body, body
+    base = _fn(file, "at_base")
+    assert "proc_cwd()" in base, base
+    assert "fs_dir_abs_path(dirfd)" in base, base
 
 
 # More children than FS_MAX_PROCS, one after another, each leaving an fd open:

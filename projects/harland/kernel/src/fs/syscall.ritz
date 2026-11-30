@@ -14,7 +14,7 @@ import fs.fd { FdTable, FileDescriptor, MAX_FDS, FD_KIND_PIPE, FD_KIND_STDIO, fd
 import fs.pipe { PipeEnd, PipeSide, pipe_create, pipe_reader, pipe_writer, pipe_hold, pipe_release, pipe_read, pipe_write }
 import ritzlib.span { Span }
 import syscall.errno { Errno }
-import fs.kfs { KFS_OK, kfs_get, kfs_ns_for, kfs_local, kfs_is_persist, kfs_is_durable, kfs_persist_write, kfs_persist_create, kfs_persist_mkdir, kfs_unlink, kfs_rmdir, kfs_rename, kfs_commit_durable, kfs_save, kfs_save_later }
+import fs.kfs { KFS_OK, kfs_get, kfs_ns_for, kfs_local, kfs_is_persist, kfs_is_durable, kfs_persist_write, kfs_persist_create, kfs_persist_mkdir, kfs_persist_mkdir_mode, kfs_unlink, kfs_rmdir, kfs_rename, kfs_commit_durable, kfs_save, kfs_save_later }
 import fs.open_plan { WriteMode, OpenPlan, open_plan }
 import fs.stat { Stat, stat_of_entry, stat_console, stat_pipe }
 import fs.dirent { dirent_fill }
@@ -332,11 +332,14 @@ fn sys_open_sys(p: *FsProc, path: StrView, flags: i32) -> i64
 #   < 0: error code
 
 pub fn sys_open(path_ptr: *u8, path_len: u64, flags: i32, mode: u32) -> i64
+    sys_open_view(StrView { ptr: path_ptr, len: path_len as i64 }, flags, mode)
+
+# sys_open of a path already converted from the caller's registers; openat's
+# composed path arrives here too.
+fn sys_open_view(path: StrView, flags: i32, mode: u32) -> i64
     let p: *FsProc = fs_current_proc()
     if p == 0 as *FsProc
         return Errno.Srch as i64
-
-    let path: StrView = StrView { ptr: path_ptr, len: path_len as i64 }
 
     # /sys is the kernel's own view (fs/sysdata.ritz, #5096): generated on
     # read, never stored, and never written.
@@ -351,7 +354,7 @@ pub fn sys_open(path_ptr: *u8, path_len: u64, flags: i32, mode: u32) -> i64
         return Errno.Inval as i64
     let local: StrView = kfs_local(path)
     if (flags & O_DIRECTORY) != 0
-        return fs_open_dir(p, ns, local, flags)
+        return fs_open_dir(p, ns, local, path, flags)
 
     # Resolve the path to a blob ID, and decide what O_CREAT / O_EXCL do
     # about it (fs/persist.ritz open_plan): an O_SYNC create on /var is
@@ -428,19 +431,19 @@ pub fn sys_open(path_ptr: *u8, path_len: u64, flags: i32, mode: u32) -> i64
 
     # Store path for write-back on close
     if (flags & O_WRONLY) != 0 or (flags & O_RDWR) != 0
-        let copy: *u8 = kalloc(path_len + 1)
+        let copy: *u8 = kalloc(path.len as u64 + 1)
         if copy == 0 as *u8
             if not deferred
                 namespace_unhold(ns, @blob_id)
             fd_free(@(*p).table, fd)
             return Errno.NoMem as i64
-        var i: u64 = 0
-        while i < path_len
-            *(copy + i) = *(path_ptr + i)
+        var i: i64 = 0
+        while i < path.len
+            *(copy + i) = *(path.ptr + i)
             i = i + 1
-        *(copy + path_len) = 0
+        *(copy + path.len) = 0
         (*f).path = copy
-        (*f).path_len = path_len
+        (*f).path_len = path.len as u64
 
     fd as i64
 
@@ -448,8 +451,10 @@ pub fn sys_open(path_ptr: *u8, path_len: u64, flags: i32, mode: u32) -> i64
 # getdents64. The fd or an Errno as i64, because it is sys_open's return
 # (the open syscall's register, as every branch of sys_open). It holds the directory's blob, so it lists the directory as it
 # was at this open (fs/dirent.ritz). Read-only: a write, create or truncate
-# flag is Inval; a path that is not a directory is NotDir.
-fn fs_open_dir(p: *FsProc, ns: *Namespace, local: StrView, flags: i32) -> i64
+# flag is Inval; a path that is not a directory is NotDir. `abs` is the
+# path as the caller named it ("/d", "/var/a"): the fd keeps its own copy,
+# which openat and mkdirat use as their base (fs_dir_abs_path).
+fn fs_open_dir(p: *FsProc, ns: *Namespace, local: StrView, abs: StrView, flags: i32) -> i64
     if (flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND)) != 0
         return Errno.Inval as i64
     let meta: NsStat = match namespace_stat(ns, local)
@@ -460,8 +465,18 @@ fn fs_open_dir(p: *FsProc, ns: *Namespace, local: StrView, flags: i32) -> i64
     var blob_id: BlobId = namespace_resolve(ns, local)
     if not namespace_hold(ns, @blob_id)
         return Errno.NoEnt as i64
+    let copy: *u8 = kalloc(abs.len as u64 + 1)
+    if copy == 0 as *u8
+        namespace_unhold(ns, @blob_id)
+        return Errno.NoMem as i64
+    var i: i64 = 0
+    while i < abs.len
+        *(copy + i) = *(abs.ptr + i)
+        i = i + 1
+    *(copy + abs.len) = 0
     let fd: i32 = fd_alloc(@(*p).table)
     if fd < 0
+        kfree(copy)
         namespace_unhold(ns, @blob_id)
         return fd as i64
     let f: *FsFile = @(*p).files[fd]
@@ -474,14 +489,79 @@ fn fs_open_dir(p: *FsProc, ns: *Namespace, local: StrView, flags: i32) -> i64
     (*f).wbuf = 0 as *u8
     (*f).wbuf_size = 0
     (*f).wbuf_cap = 0
-    (*f).path = 0 as *u8
-    (*f).path_len = 0
+    (*f).path = copy
+    (*f).path_len = abs.len as u64
     (*f).meta = meta
     (*f).create = WriteMode.Keep
     (*f).dir = true
     (*f).sys = false
     (*f).sysdir = false
     fd as i64
+
+# The absolute path of the directory the current process's fd names, or None
+# if fd is not an open O_DIRECTORY fd (a file, a pipe, the console, or no
+# fd). The view is the fd's own copy, valid while the fd is open; openat and
+# mkdirat walk from it.
+pub fn fs_dir_abs_path(fd: i32) -> Option<StrView>
+    let f: *FsFile = fs_file(fs_current_proc(), fd)
+    if f == 0 as *FsFile or not (*f).dir or (*f).path == 0 as *u8
+        return None
+    Some(StrView { ptr: (*f).path, len: (*f).path_len as i64 })
+
+# The longest path openat/mkdirat compose, with its NUL: PATH_MAX, the limit
+# an absolute namespace path has (goliath path_validate).
+const AT_PATH_MAX: i64 = 4096
+
+# `path` as a namespace path seen from the directory fd's absolute path
+# `base`: `path` itself when absolute (as openat(2) ignores the base then),
+# else the two joined with one '/'. Writes it and its NUL into `out` and
+# returns its length. Err(NoEnt) for an empty name, Err(NameTooLong) when it
+# does not fit, Err(Inval) for a base that is not absolute. The name is a
+# goliath path, so a `.` or `..` component finds no entry there: it can
+# never step outside the base.
+fn at_compose(base: StrView, path: StrView, out: Span<u8>) -> Result<i64, Errno>
+    let cap: i64 = out.len()
+    let buf: *u8 = out.ptr
+    if path.len == 0
+        return Err(Errno.NoEnt)
+    var n: i64 = 0
+    if *(path.ptr) == '/'
+        if path.len >= cap
+            return Err(Errno.NameTooLong)
+        while n < path.len
+            *(buf + n) = *(path.ptr + n)
+            n = n + 1
+    else
+        if base.len == 0 or *(base.ptr) != '/'
+            return Err(Errno.Inval)
+        if base.len + 1 + path.len >= cap
+            return Err(Errno.NameTooLong)
+        var i: i64 = 0
+        while i < base.len
+            *(buf + i) = *(base.ptr + i)
+            i = i + 1
+        n = base.len
+        # One separator, even from the root "/" or a base that ends in one.
+        if *(buf + n - 1) != '/'
+            *(buf + n) = '/'
+            n = n + 1
+        i = 0
+        while i < path.len
+            *(buf + n) = *(path.ptr + i)
+            n = n + 1
+            i = i + 1
+    *(buf + n) = 0
+    Ok(n)
+
+# openat(2) of `path` relative to the directory at absolute path `base`,
+# through the same open as sys_open: the open flags and O_CREAT's mode. The
+# fd or an Errno as i64.
+pub fn sys_open_at(base: StrView, path: StrView, flags: i32, mode: u32) -> i64
+    var buf: [4096]u8
+    let n: i64 = match at_compose(base, path, span_from_ptr<u8>(@buf[0], AT_PATH_MAX))
+        Ok(len) => len
+        Err(e) => return e as i64
+    sys_open_view(StrView { ptr: @buf[0], len: n }, flags, mode)
 
 # The entry at `local` in `ns` as an fd opened on it records it. The path
 # resolved a moment ago, so a failure here is not expected: then a regular
@@ -892,6 +972,27 @@ pub fn sys_mkdir(path: StrView) -> i64
     if result == KFS_OK and kfs_is_persist(path)
         kfs_save_later()
     result as i64
+
+# mkdir with permission bits `mode` (07777): what mkdirat(2) creates a
+# directory with. 0 or an Errno; /sys is read-only.
+fn sys_mkdir_mode(path: StrView, mode: u32) -> i64
+    if route_is_sys(path)
+        return Errno.Perm as i64
+    if kfs_get() == 0 as *Namespace
+        return Errno.Inval as i64
+    let result: i32 = kfs_persist_mkdir_mode(path, mode)
+    if result == KFS_OK and kfs_is_persist(path)
+        kfs_save_later()
+    result as i64
+
+# mkdirat(2) of `path` relative to the directory at absolute path `base`,
+# as sys_mkdir makes an absolute one: 0 or an Errno as i64.
+pub fn sys_mkdir_at(base: StrView, path: StrView, mode: u32) -> i64
+    var buf: [4096]u8
+    let n: i64 = match at_compose(base, path, span_from_ptr<u8>(@buf[0], AT_PATH_MAX))
+        Ok(len) => len
+        Err(e) => return e as i64
+    sys_mkdir_mode(StrView { ptr: @buf[0], len: n }, mode)
 
 # ============================================================================
 # sys_unlink / sys_rmdir - Remove a file or an empty directory (AGAST #4957)
