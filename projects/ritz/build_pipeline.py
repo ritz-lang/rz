@@ -2707,7 +2707,7 @@ def link_convenience_binary(pkg_dir: Path, name: str, bin_path: Path) -> None:
               file=sys.stderr)
 
 
-def build_package(pkg_dir: Path, config: dict, keep_artifacts: bool = False, use_cache: bool = True, profile_name: str = None, compiler: str = "ritz0", invoked_as: Path | None = None) -> PackageBuildResult:
+def build_package(pkg_dir: Path, config: dict, keep_artifacts: bool = False, use_cache: bool = True, profile_name: str = None, compiler: str = "ritz0", invoked_as: Path | None = None, bins: list[str] | None = None) -> PackageBuildResult:
     """Build all binaries and libraries in a package.
 
     Args:
@@ -2724,6 +2724,11 @@ def build_package(pkg_dir: Path, config: dict, keep_artifacts: bool = False, use
         invoked_as:  The path the package was named by, symlinks unresolved
                      (invoked_package_path). Reached through another tree's
                      symlink, its outputs go to a per-root dir (#3818).
+        bins:        Build only these [[bin]] names, in order, when given. A
+                     producer build (producers.py) names the one binary it
+                     publishes; a name the package does not declare buildable
+                     fails the build, so a selector can never publish nothing
+                     (#5094: a second rllvm bin once doubled a cold build).
     """
     pkg_name = config["package"]["name"]
     profile = get_build_profile(config, profile_name)
@@ -2755,8 +2760,19 @@ def build_package(pkg_dir: Path, config: dict, keep_artifacts: bool = False, use
                   compiler=compiler)
 
     plan = plan_binaries(pkg_dir, config)
+    # A requested [[bin]] the package does not declare buildable is a failure,
+    # not a quiet no-op: the caller asked for a binary it must receive.
+    missing_bins: list[str] = []
+    if bins:
+        wanted = list(dict.fromkeys(bins))
+        by_name = {b.name: b for b in plan.buildable}
+        missing_bins = [name for name in wanted if name not in by_name]
+        plan.buildable = [by_name[name] for name in wanted if name in by_name]
     # A target that could not even be resolved is a failure, not an absence.
     tally = _PackageTally(failed=[u.name for u in plan.unresolved])
+    for name in missing_bins:
+        print(f"  ✗ {name}: not a buildable [[bin]] of {pkg_name}", file=sys.stderr)
+        tally.failed.append(name)
     _SETUP_MISSES.clear()   # a miss belongs to the package that recorded it
     _REACHED.reset()        # as is a reached module (#2210)
 
@@ -2786,11 +2802,14 @@ def build_package(pkg_dir: Path, config: dict, keep_artifacts: bool = False, use
             tally.fail(f"lib{lib.name}")
         _REACHED.modules.update(lib.modules)
 
-    orphans = report_orphans(pkg_dir, attempted=bool(plan.buildable or plan.libraries),
-                             display_path=_display_path,
-                             test_reached=lambda: test_reached_modules(
-                                 pkg_dir, config, dependencies=namespaces,
-                                 source_roots=common["source_roots"]))
+    # A filtered build deliberately skipped the other bins, so their sources
+    # are not orphans and must not be reported as such (#5094).
+    orphans = [] if bins else report_orphans(
+        pkg_dir, attempted=bool(plan.buildable or plan.libraries),
+        display_path=_display_path,
+        test_reached=lambda: test_reached_modules(
+            pkg_dir, config, dependencies=namespaces,
+            source_roots=common["source_roots"]))
     return PackageBuildResult(built=tally.built, failed=tally.failed,
                               skipped=plan.skipped, setup_failed=tally.setup_failed,
                               orphans=orphans)

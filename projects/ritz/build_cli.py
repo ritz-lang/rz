@@ -53,6 +53,17 @@ def cmd_build(args):
     use_cache = not getattr(args, 'no_cache', False)
     profile_name = "release" if getattr(args, 'release', False) else None
     compiler = getattr(args, 'compiler', 'ritz0')
+    # `--bin NAME` (repeatable): build only these [[bin]]s. A producer build
+    # (producers.py) names the one binary it publishes, so a package's other
+    # bins (rllvm's harland twin, its ir printer) are not compiled for it.
+    bins = getattr(args, 'bins', None)
+    # The selector names a target within one package; it cannot mean anything
+    # across a workspace. Refuse it instead of failing every other package on
+    # a [[bin]] it never declared.
+    if bins and (args.all or len(args.name) > 1):
+        print("--bin selects a target within one package; name exactly one "
+              "package and drop --all", file=sys.stderr)
+        return 1
 
     # (pkg_dir, config, invoked_as): several names build in one process
     # (AGAST #5067), so the build modules are imported once.
@@ -103,7 +114,7 @@ def cmd_build(args):
             continue
 
         result = build_package(pkg_dir, config, keep_artifacts=keep_artifacts, use_cache=use_cache, profile_name=profile_name, compiler=compiler,
-                               invoked_as=invoked_as if invoked_as else pkg_dir)
+                               invoked_as=invoked_as if invoked_as else pkg_dir, bins=bins)
         # `result.ok` is "every declared binary produced an artifact", NOT
         # "at least one did" — see PackageBuildResult (AGAST #1314).
         if not result.ok:
@@ -412,6 +423,9 @@ def main():
     build_parser.add_argument("--compiler", choices=["ritz0", "ritz1", "ritz1_selfhosted"], default="ritz0",
                               help="Which compiler to use (default: ritz0). ritz1 is the self-hosted "
                                    "compiler; ritz1_selfhosted is ritz1 compiled by itself.")
+    build_parser.add_argument("--bin", dest="bins", action="append", metavar="NAME",
+                              help="Build only this [[bin]] (repeatable). The build fails if the "
+                                   "package declares no such buildable target.")
 
     # test
     test_parser = subparsers.add_parser("test", help="Build and test packages")

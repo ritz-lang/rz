@@ -362,6 +362,19 @@ def _compiler_hash(compiler: str) -> str:
         return _MEMO[key]
 
 
+def build_command(name: str, pkg: Path, compiler: str) -> list[str]:
+    """The build.py argv that produces <pkg>'s <name> binary.
+
+    `--bin` narrows the build to that one target. A package may declare
+    several [[bin]]s (rllvm's Harland twin and its ir printer), and a producer
+    build needs exactly the binary it publishes. Building them all made a cold
+    rllvm 1.7x the cost to the first test that needed it (#5094: the per-file
+    CPU budget for test_rllvm_takes_ritz0_ir.py).
+    """
+    return [sys.executable, str(BUILD_PY), "build", str(pkg),
+            "--compiler", compiler, "--bin", name]
+
+
 def _build(name: str, dest: Path) -> None:
     """Build projects/<name> with `tool_compiler()`, clang and as, and
     publish its binary and manifest at `dest`. One process builds while the
@@ -382,7 +395,7 @@ def _build(name: str, dest: Path) -> None:
         env[ASM_PRODUCER_ENV] = "as"
         env[LINK_PRODUCER_ENV] = "ld"
         env.setdefault("RITZ_PATH", f"{ROOT}{os.pathsep}{PROJECTS}")
-        cmd = [sys.executable, str(BUILD_PY), "build", str(pkg), "--compiler", compiler]
+        cmd = build_command(name, pkg, compiler)
         try:
             result = subprocess.run(cmd, capture_output=True, text=True, env=env,
                                     cwd=str(pkg), timeout=TOOL_BUILD_TIMEOUT)

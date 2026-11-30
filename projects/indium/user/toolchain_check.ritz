@@ -1,0 +1,213 @@
+# toolchain_check: the Harland toolchain builds and runs a program on the
+# guest (AGAST #5094). projects/harland/tools/test_toolchain_boot.sh boots
+# it as /bin/init beside /bin/ritz1, /bin/rllvm, /bin/razm and /bin/rld and
+# reads its "[toolchain_check]" lines on the serial console.
+#
+#   ritz1     /bin/ritz1 compiles /tmp/toolchain/hello.ritz to a .ll that
+#             defines main: exit 0
+#   rllvm     /bin/rllvm -c writes /tmp/toolchain/hello.o: exit 0
+#   rld       /bin/rld links it with the image's runtime shim and linker
+#             script (/bin/ritz_start.o, /bin/linker_pie.ld): exit 0
+#   run       the linked /tmp/toolchain/hello prints "Hello, world!"
+#   razm      /bin/razm assembles /bin/isr_stubs.s to an object byte-equal
+#             to the Linux-built one, /bin/isr_stubs.linux.o (#4788)
+#   ritzlib   /share/ritzlib's sources are readable (what a program that
+#             imports ritzlib compiles against)
+#
+# The pipeline is the freestanding one the build runs on Linux: ritz1 for
+# the Harland triple, rllvm for the object, rld for the PIE link.
+#
+# Exit 0 (init's exit powers the machine off) once every check passed;
+# "[toolchain_check] PASS <name>" or "[toolchain_check] FAIL <name>: <why>"
+# for each, and "[toolchain_check] ALL PASSED" or "FAILED" at the end.
+
+import ritzlib.strview { StrView }
+import ritzlib.string { String, string_new }
+import ritzlib.span { Span }
+import ritzlib.option
+import ritzlib.result
+import ritzlib.fd
+import ritzlib.fs { mkdir, write_file, read_file }
+import ritzlib.command
+import ritzlib.timer { now_nanos }
+
+const DIR: StrView = "/tmp/toolchain"
+const HELLO: StrView = "/tmp/toolchain/hello.ritz"
+const HELLO_LL: StrView = "/tmp/toolchain/hello.ll"
+const HELLO_O: StrView = "/tmp/toolchain/hello.o"
+const HELLO_ELF: StrView = "/tmp/toolchain/hello"
+const SHIM: StrView = "/bin/ritz_start.o"
+const SCRIPT: StrView = "/bin/linker_pie.ld"
+const KERNEL_S: StrView = "/bin/isr_stubs.s"
+const KERNEL_O: StrView = "/tmp/toolchain/isr_stubs.o"
+const KERNEL_LINUX_O: StrView = "/bin/isr_stubs.linux.o"
+const RITZLIB: StrView = "/share/ritzlib/sys.ritz"
+const TARGET: StrView = "x86_64-unknown-none"
+const HELLO_OUT: StrView = "Hello, world!\n"
+const NS_PER_MS: i64 = 1000000
+
+# A self-contained program: no imports, so the .ll depends on nothing but
+# the runtime shim. It is the smallest whole ritz1 -> rllvm -> rld pipeline.
+const HELLO_TEXT: StrView = "fn main() -> i32\n    print(\"Hello, world!\\n\")\n    0\n"
+
+var g_failed: i32 = 0
+
+fn pass(name: StrView)
+    print("[toolchain_check] PASS {name}\n")
+
+fn fail(name: StrView, why: StrView)
+    print("[toolchain_check] FAIL {name}: {why}\n")
+    g_failed = g_failed + 1
+
+fn new_pipe() -> Option<Pipe>
+    match pipe()
+        Ok(p) => Some(p)
+        Err(_) => None
+
+fn no_fds() -> Pipe
+    Pipe { read: fd_adopt(-1), write: fd_adopt(-1) }
+
+# What a run of a program printed and how it exited.
+struct Run
+    code: i32
+    out: String
+    err: String
+
+# Run `path` with `args` (args[0] is argv[0]), stdout and stderr into pipes
+# read to EOF: Some(Run), or None if it could not be started.
+fn run(path: StrView, args: Span<StrView>) -> Option<Run>
+    var out: Pipe = new_pipe().unwrap_or(no_fds())
+    var err: Pipe = new_pipe().unwrap_or(no_fds())
+    var cmd: Command = command(path, args)
+    cmd.stdout_to(@out.write)
+    cmd.stderr_to(@err.write)
+    let started: Result<Child, Errno> = cmd.spawn()
+    out.write.close()
+    err.write.close()
+    var child: Child = match started
+        Ok(c) => c
+        Err(e) =>
+            print("[toolchain_check] spawn {path}: errno {e.code()}\n")
+            return None
+    var err_text: String = string_new()
+    err.read.read_to_end(@&err_text)
+    var out_text: String = string_new()
+    out.read.read_to_end(@&out_text)
+    out.read.close()
+    err.read.close()
+    let code: i32 = match child.wait()
+        Ok(c) => c
+        Err(e) => -1000 - e.code()
+    Some(Run { code: code, out: out_text, err: err_text })
+
+fn check_ritz1() -> bool
+    let args: [10]StrView = ["ritz1", HELLO, "-o", HELLO_LL,
+                             "--target", TARGET, "--target-os", "harland",
+                             "-I", "/share"]
+    let r: Run = match run("/bin/ritz1", @args)
+        Some(x) => x
+        None => return fail_bool("ritz1", "/bin/ritz1 did not start")
+    if r.code != 0
+        print("[toolchain_check] ritz1: exit {r.code}, stderr:\n{r.err.as_view()}\n")
+        return fail_bool("ritz1", "a good file did not compile (exit != 0)")
+    let ll: String = match read_file(HELLO_LL)
+        Ok(s) => s
+        Err(_) => return fail_bool("ritz1", "no .ll written")
+    if ll.as_view().find("define") >= ll.len() or ll.as_view().find("main") >= ll.len()
+        return fail_bool("ritz1", "the .ll defines no main")
+    pass("ritz1")
+    true
+
+fn check_rllvm() -> bool
+    let args: [5]StrView = ["rllvm", "-c", HELLO_LL, "-o", HELLO_O]
+    let r: Run = match run("/bin/rllvm", @args)
+        Some(x) => x
+        None => return fail_bool("rllvm", "/bin/rllvm did not start")
+    if r.code != 0
+        print("[toolchain_check] rllvm: exit {r.code}, stderr:\n{r.err.as_view()}\n")
+        return fail_bool("rllvm", "the .ll did not compile (exit != 0)")
+    if read_file(HELLO_O).is_err()
+        return fail_bool("rllvm", "no object written")
+    pass("rllvm")
+    true
+
+fn check_rld() -> bool
+    let args: [9]StrView = ["rld", "--pie", "--no-dynamic-linker",
+                            "-T", SCRIPT, "-o", HELLO_ELF, SHIM, HELLO_O]
+    let r: Run = match run("/bin/rld", @args)
+        Some(x) => x
+        None => return fail_bool("rld", "/bin/rld did not start")
+    if r.code != 0
+        print("[toolchain_check] rld: exit {r.code}, stderr:\n{r.err.as_view()}\n")
+        return fail_bool("rld", "the link failed (exit != 0)")
+    if read_file(HELLO_ELF).is_err()
+        return fail_bool("rld", "no executable written")
+    pass("rld")
+    true
+
+fn check_run() -> bool
+    let args: [1]StrView = ["hello"]
+    let r: Run = match run(HELLO_ELF, @args)
+        Some(x) => x
+        None => return fail_bool("run", "the linked program did not start")
+    print("[toolchain_check] run: exit {r.code}, stdout: {r.out.as_view()}")
+    if r.code != 0
+        return fail_bool("run", "the linked program exited non-zero")
+    if not r.out.as_view().eq(HELLO_OUT)
+        return fail_bool("run", "the linked program did not print Hello, world!")
+    pass("run")
+    true
+
+fn check_razm() -> bool
+    let args: [5]StrView = ["razm", "--64", "-o", KERNEL_O, KERNEL_S]
+    let r: Run = match run("/bin/razm", @args)
+        Some(x) => x
+        None => return fail_bool("razm", "/bin/razm did not start")
+    if r.code != 0
+        print("[toolchain_check] razm: exit {r.code}, stderr:\n{r.err.as_view()}\n")
+        return fail_bool("razm", "the kernel .s did not assemble (exit != 0)")
+    let got: String = match read_file(KERNEL_O)
+        Ok(s) => s
+        Err(_) => return fail_bool("razm", "no object written")
+    let want: String = match read_file(KERNEL_LINUX_O)
+        Ok(s) => s
+        Err(_) => return fail_bool("razm", "no Linux-built object to compare")
+    if not got.as_view().eq(want.as_view())
+        print("[toolchain_check] razm: guest object {got.len()} bytes, Linux {want.len()}\n")
+        return fail_bool("razm", "the object is not byte-identical to the Linux-built one")
+    pass("razm")
+    true
+
+fn check_ritzlib() -> bool
+    match read_file(RITZLIB)
+        Ok(text) =>
+            if text.len() == 0
+                return fail_bool("ritzlib", "the shipped source is empty")
+            pass("ritzlib")
+            true
+        Err(_) => fail_bool("ritzlib", "no /share/ritzlib sources in the image")
+
+fn fail_bool(name: StrView, why: StrView) -> bool
+    fail(name, why)
+    false
+
+pub fn main() -> i32
+    print("[toolchain_check] ritz1 -> rllvm -> rld on Harland\n")
+    let t0: i64 = now_nanos()
+    mkdir(DIR, 493)   # Err(Exist) on a rerun: the files are rewritten anyway
+    if write_file(HELLO, HELLO_TEXT).is_err()
+        print("[toolchain_check] FAIL setup: cannot write under /tmp\n[toolchain_check] FAILED\n")
+        return 1
+    if check_ritz1()
+        if check_rllvm()
+            if check_rld()
+                check_run()
+    let elapsed_ms: i64 = (now_nanos() - t0) / NS_PER_MS
+    print("[toolchain_check] hello build: {elapsed_ms} ms\n")
+    check_razm()
+    check_ritzlib()
+    if g_failed != 0
+        print("[toolchain_check] FAILED\n")
+        return 1
+    print("[toolchain_check] ALL PASSED\n")
+    0

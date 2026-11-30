@@ -73,6 +73,7 @@ BOOT_CONSUMERS = tuple(
         "test_ps2_boot.sh", "test_usb_boot.sh", "test_msix_boot.sh",
         "test_esp_initramfs_boot.sh", "test_ahci_boot.sh", "test_nvme_boot.sh",
         "test_nvme_ap_boot.sh", "test_irq_dest_boot.sh", "test_ritz1_boot.sh",
+        "test_toolchain_boot.sh",
     )
 ) + (PROJECTS / "buddhafinger" / "tools" / "test_harland_console.sh",)
 
@@ -270,6 +271,21 @@ def test_boot_scripts_consume_the_os_image(consumer: Path):
     assert 'os_out.sh' in code, f"{consumer} does not consume the OS image"
     assert "stage_initramfs.sh" not in code, f"{consumer} stages by hand"
     assert not re.search(r"\brz\S*\s+build\b", code), f"{consumer} builds by hand"
+
+
+def test_the_toolchain_packages_stage_their_harland_elfs():
+    """AGAST #5094: razm, rllvm and rld are packaged as the Harland ELFs
+    /bin/razm, /bin/rllvm and /bin/rld, so ritz1 -> rllvm -> rld can build a
+    program on the guest."""
+    for tool in ("razm", "rllvm", "rld"):
+        assert tool in read_pkgs(), read_pkgs()
+        fields = entry_fields(tool)
+        assert fields.get("bin") == [f"{tool}.harland:{tool}"], fields
+        (harland,) = [b for b in manifest_bins(tool)
+                      if b["name"] == f"{tool}.harland"]
+        assert harland.get("target_os") == "harland", harland
+        assert harland.get("freestanding") is True, harland
+        assert harland.get("link_runtime") is True, harland
 
 
 def test_buddhafinger_is_built_by_ritz1_and_stages_its_harland_elf():
