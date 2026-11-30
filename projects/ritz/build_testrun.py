@@ -570,6 +570,14 @@ def run_tests(pkg_dir: Path, config: dict, compiler: str = "ritz0",
         if not replay_fuzz(pkg_dir, compiler):
             all_passed = False
 
+    # Run every [[bench]] once, untimed (AGAST #5249). A bench that no longer
+    # builds, or traps, fails the package as a failing test does; the timing
+    # itself is `rz bench`'s.
+    if has_bench_files(pkg_dir):
+        tests_found = True
+        if not smoke_benches(pkg_dir):
+            all_passed = False
+
     # Run test.sh if it exists
     if (pkg_dir / "test.sh").exists():
         tests_found = True
@@ -605,6 +613,45 @@ def _fuzz_runner():
         import fuzz_runner
         _FUZZ_RUNNER = fuzz_runner
     return _FUZZ_RUNNER
+
+
+_BENCH_RUNNER = None
+
+
+def has_bench_files(pkg_dir: Path) -> bool:
+    """True when `pkg_dir/bench` holds at least one bench file.
+
+    A plain glob, not an import of bench_runner (which loads the test
+    runner): almost none of the packages' unit-plans have benches.
+    """
+    bench_dir = pkg_dir / "bench"
+    return bench_dir.is_dir() and any(bench_dir.glob("*.ritz"))
+
+
+def _bench_runner():
+    """ritz0/bench_runner.py, imported once. Its build path is test_runner's."""
+    global _BENCH_RUNNER
+    if _BENCH_RUNNER is None:
+        ritz0_dir = Path(__file__).resolve().parent / "ritz0"
+        if str(ritz0_dir) not in sys.path:
+            sys.path.insert(0, str(ritz0_dir))
+        import bench_runner
+        _BENCH_RUNNER = bench_runner
+    return _BENCH_RUNNER
+
+
+def smoke_benches(pkg_dir: Path) -> bool:
+    """Run every bench once; print the run's verdict; True when all ran.
+
+    The one set of lines both the serial test run and the `--unit-bench`
+    worker print, so `rz test --all` reads like `rz test <package>`.
+    """
+    count, failures = _bench_runner().smoke_package(pkg_dir)
+    for failure in failures:
+        print(f"    ✗ bench: {failure}")
+    mark = "✓" if not failures else "✗"
+    print(f"    {mark} bench: ran {count} benchmark(s)")
+    return not failures
 
 
 def replay_fuzz(pkg_dir: Path, compiler: str = "ritz0") -> bool:
@@ -678,6 +725,7 @@ def unit_plan(pkg_dir: Path, config: dict, plan_path: Path, *,
         "files": [str(f) for f in files],
         "test_sh": built and (pkg_dir / "test.sh").exists(),
         "fuzz": built and has_fuzz_targets(pkg_dir),
+        "bench": built and has_bench_files(pkg_dir),
     }
     plan_path.write_text(json.dumps(plan))
     return 0 if built else 1
@@ -700,3 +748,10 @@ def unit_fuzz(pkg_dir: Path, compiler: str = "ritz0") -> int:
     Prints the same lines the serial `run_tests` prints, so the parallel
     sweep's log reads like the serial one (AGAST #1809, #5230)."""
     return 0 if replay_fuzz(pkg_dir, compiler) else 1
+
+
+def unit_bench(pkg_dir: Path) -> int:
+    """Run every bench once, untimed (the --unit-bench unit).
+
+    Prints the same lines the serial `run_tests` prints (AGAST #5249)."""
+    return 0 if smoke_benches(pkg_dir) else 1

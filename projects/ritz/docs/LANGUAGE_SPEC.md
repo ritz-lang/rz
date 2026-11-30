@@ -7646,6 +7646,7 @@ The attributes are a closed set:
 | `[[test]]` | `fn` | a test ([§17.1](#171-test-attribute)) |
 | `[[test_helper]]` | `fn` | may `assert`; a failure reports the calling test's line ([§17.1](#171-test-attribute)) |
 | `[[fuzz]]` | `fn` | a fuzz target: one `[u8]` input, an integer or nothing ([§17.1](#171-test-attribute)) |
+| `[[bench]]` | `fn` | a benchmark: one `b: @&Bencher`, an integer or nothing ([§17.1](#171-test-attribute)) |
 | `[[target_os = "<os>"]]` | `fn`, `struct`, `const` | the item exists only when compiling for `<os>` ([§17.2](#172-target-attribute)) |
 | `[[target_arch = "<arch>"]]` | `fn`, `struct`, `const` | the item exists only when compiling for `<arch>` ([§17.2](#172-target-attribute)) |
 | `[[packed]]` | `struct` | no padding; alignment 1 ([§17.4](#174-packed-structs)) |
@@ -7793,6 +7794,25 @@ accessor exists because Ritz has no `extern` data declarations. A fuzz binary
 links the file in fuzz mode with ritzunit's fuzz driver as its `main`; the
 driver runs each entry in a forked child and treats a non-zero result, a
 signal, a deadline overrun or the memory cap as a finding.
+
+**Benchmarks and the bench table.** A function carrying `[[bench]]` is a
+benchmark (AGAST #5249). It takes exactly one parameter, `b: @&Bencher`, and
+returns an integer type or nothing; the integer is ignored. In bench mode
+(ritz0 `--bench-table`) the compiler omits the file's `main`, and emits the
+file's bench table in source order:
+
+| Symbol | Type | Meaning |
+|---|---|---|
+| `__ritz_benches` | `[N]{ name: StrView, run: fn(@&Bencher) }` | one entry per `[[bench]]` function |
+| `__ritz_benches_count` | `i64` | N |
+| `__ritz_bench_table` | `fn(count: *i64) -> *{ StrView, fn(@&Bencher) }` | stores N, returns the first entry |
+
+The driver gives each entry a fresh `Bencher` (ritzunit.bench), timing the
+routines the bench hands it. A bench file lives in its package's `bench/`
+directory; `rz bench <package>` times them, and `rz test` runs each once,
+untimed, so a bench that no longer builds or traps fails the package. Outside
+bench mode a `[[bench]]` function is an ordinary function: ritz1 has no bench
+mode and compiles it as one.
 
 ### 17.2 Target Attribute
 

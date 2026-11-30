@@ -2867,11 +2867,17 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         if getattr(self, 'fuzz_mode', False):
             self._emit_fuzz_table(module)
 
+        # Bench mode (AGAST #5249): the `[[bench]]` table that the ritzunit
+        # bench driver, linked in as `main`, iterates.
+        if getattr(self, 'bench_mode', False):
+            self._emit_bench_table(module)
+
         # Emit _start entry point if we have main and runtime is enabled.
-        # In test or fuzz mode `main` belongs to the harness object, so
-        # _start is emitted without a local definition.
+        # In test, fuzz or bench mode `main` belongs to the harness object,
+        # so _start is emitted without a local definition.
         if (self.main_fn_def or getattr(self, 'test_mode', False)
-                or getattr(self, 'fuzz_mode', False)) \
+                or getattr(self, 'fuzz_mode', False)
+                or getattr(self, 'bench_mode', False)) \
                 and not getattr(self, 'no_runtime', False):
             self._emit_start_function()
 
@@ -6329,6 +6335,110 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             self.module,
             ir.FunctionType(entry_ty.as_pointer(), [self.i64.as_pointer()]),
             name="__ritz_fuzz_table")
+        b = ir.IRBuilder(accessor.append_basic_block('entry'))
+        b.store(ir.Constant(self.i64, len(entries)), accessor.args[0])
+        b.ret(table.bitcast(entry_ty.as_pointer()))
+
+    def _emit_bench_table(self, module: rast.Module) -> None:
+        """Emit the `[[bench]]` table of a bench binary root (AGAST #5249).
+
+            @__ritz_benches       = constant [N x { StrView, void (Bencher*)* }]
+            @__ritz_benches_count = constant i64 N
+            define { StrView, void (Bencher*)* }* @__ritz_bench_table(i64* %count)
+
+        One entry per `[[bench]]` function defined in this file, in source
+        order. A bench takes exactly one parameter, `b: @&Bencher`, from
+        ritzunit.bench; the driver gives it a fresh Bencher and reads the
+        result afterwards. An integer result is ignored through a void
+        wrapper, as a wide `[[test]]` gets an i32 one. The accessor exists
+        because Ritz has no `extern` data declarations.
+
+        With no benchmarks the table is empty and its entry is typed with a
+        pointer to a byte: no row is ever read, so its type never matters.
+        """
+        benches = []
+        for item in module.items:
+            if not (isinstance(item, rast.FnDef) and item.has_attr('bench')):
+                continue
+            if getattr(item, 'source_file', None) not in (None, self._current_source_file):
+                continue  # declared from an import: not this file's bench
+            if len(item.params) != 1:
+                raise EmitError(
+                    f"[[bench]] function '{item.name}' must take exactly one "
+                    f"parameter, `b: @&Bencher`", item.span)
+            param = item.params[0].type
+            if not (isinstance(param, rast.RefType) and param.mutable
+                    and isinstance(param.inner, rast.NamedType)
+                    and param.inner.name == 'Bencher'):
+                raise EmitError(
+                    f"[[bench]] function '{item.name}' must take `b: @&Bencher`, "
+                    f"not {type_to_string(param)}", item.params[0].span)
+            fn = self.functions[item.name][0]
+            if not isinstance(fn.function_type.return_type,
+                              (ir.VoidType, ir.IntType)):
+                raise EmitError(
+                    f"[[bench]] function '{item.name}' must return nothing or an "
+                    f"integer, not {fn.function_type.return_type}", item.span)
+            benches.append(item)
+
+        strview_ty = self._ensure_strview_type()
+        runs = []
+        for i, fn_def in enumerate(benches):
+            fn = self.functions[fn_def.name][0]
+            ret = fn.function_type.return_type
+            if isinstance(ret, ir.VoidType):
+                runs.append(fn)
+                continue
+            # A bench may declare an integer result (a no-annotation `fn` is
+            # i32 in this ABI); the driver ignores it. Uniform entries need a
+            # void wrapper, as the `[[test]]` table gives a wide test one.
+            run = ir.Function(
+                self.module,
+                ir.FunctionType(self.void, list(fn.function_type.args)),
+                name=f"__ritz_bench_run.{i}")
+            run.linkage = 'internal'
+            b = ir.IRBuilder(run.append_basic_block('entry'))
+            b.call(fn, list(run.args))
+            b.ret_void()
+            runs.append(run)
+
+        run_ty = runs[0].function_type if runs else ir.FunctionType(self.void, [self.i8_ptr])
+        for i in range(1, len(runs)):
+            if runs[i].function_type != run_ty:
+                raise EmitError(
+                    f"[[bench]] function '{benches[i].name}' must take one "
+                    f"`@&Bencher` and return nothing, like "
+                    f"'{benches[0].name}'", benches[i].span)
+
+        entry_ty = ir.LiteralStructType([strview_ty, run_ty.as_pointer()])
+        entries = []
+        for i, fn_def in enumerate(benches):
+            run = runs[i]
+            data = bytearray(fn_def.name.encode('utf-8') + b'\x00')
+            name_ty = ir.ArrayType(self.i8, len(data))
+            name_g = ir.GlobalVariable(self.module, name_ty, name=f"__ritz_bench_name.{i}")
+            name_g.linkage = 'private'
+            name_g.global_constant = True
+            name_g.initializer = ir.Constant(name_ty, data)
+            name_ptr = name_g.bitcast(self.i8_ptr)
+            entries.append(ir.Constant(entry_ty, [
+                ir.Constant(strview_ty, [name_ptr, ir.Constant(self.i64, len(data) - 1)]),
+                run,
+            ]))
+
+        table_ty = ir.ArrayType(entry_ty, len(entries))
+        table = ir.GlobalVariable(self.module, table_ty, name="__ritz_benches")
+        table.global_constant = True
+        table.initializer = ir.Constant(table_ty, entries)
+
+        count = ir.GlobalVariable(self.module, self.i64, name="__ritz_benches_count")
+        count.global_constant = True
+        count.initializer = ir.Constant(self.i64, len(entries))
+
+        accessor = ir.Function(
+            self.module,
+            ir.FunctionType(entry_ty.as_pointer(), [self.i64.as_pointer()]),
+            name="__ritz_bench_table")
         b = ir.IRBuilder(accessor.append_basic_block('entry'))
         b.store(ir.Constant(self.i64, len(entries)), accessor.args[0])
         b.ret(table.bitcast(entry_ty.as_pointer()))
@@ -15148,6 +15258,7 @@ def emit(module: rast.Module, no_runtime: bool = False,
          main_source_path: Optional[str] = None,
          test_mode: bool = False,
          fuzz_mode: bool = False,
+         bench_mode: bool = False,
          target: str = 'x86_64-unknown-linux-gnu',
          target_os: str = 'linux',
          fn_cache_data: Optional[Dict] = None,
@@ -15170,6 +15281,8 @@ def emit(module: rast.Module, no_runtime: bool = False,
         test_mode: If True, generate test main instead of regular main
         fuzz_mode: If True, emit the `[[fuzz]]` table and no source `main`
                    (AGAST #5230)
+        bench_mode: If True, emit the `[[bench]]` table and no source `main`
+                   (AGAST #5249)
         target: Target triple (default: x86_64-unknown-linux-gnu)
                 Use x86_64-none-elf for freestanding/kernel builds.
         target_os: Target OS for conditional compilation (default: linux)
@@ -15201,6 +15314,7 @@ def emit(module: rast.Module, no_runtime: bool = False,
     emitter.no_runtime = no_runtime
     emitter.test_mode = test_mode
     emitter.fuzz_mode = fuzz_mode
+    emitter.bench_mode = bench_mode
     emitter.stack_protector = stack_protector
     emitter.no_red_zone = no_red_zone
     emitter.generic_fn_names = generics.fn_names

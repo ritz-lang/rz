@@ -68,13 +68,14 @@ def _arch_from_triple(target: str) -> str:
 def _compile_mode(no_runtime, check_names, check_ownership,
                   dependencies, source_roots, project_root, target, target_os,
                   target_arch, test_mode, stack_protector=False,
-                  no_red_zone=False, fuzz_mode=False) -> dict:
+                  no_red_zone=False, fuzz_mode=False, bench_mode=False) -> dict:
     """Every compile_file input, besides the sources themselves, that shapes
     the output or whether the compile succeeds (AGAST #2020).
 
     The source-level fast path may only reuse an output built under the same
-    mode.  Covered: the emit flags (no_runtime, test_mode, target, target_os,
-    target_arch, stack_protector, no_red_zone);
+    mode.  Covered: the emit flags (no_runtime, test_mode, fuzz_mode,
+    bench_mode, target, target_os, target_arch, stack_protector,
+    no_red_zone);
     the import roots, which decide WHICH file an import resolves to (the
     import hashes only vouch for the files the last compile resolved), as
     ImportResolver resolves them; and the checks, since a skip would stand in
@@ -96,6 +97,9 @@ def _compile_mode(no_runtime, check_names, check_ownership,
         'no_runtime': bool(no_runtime),
         'test_mode': bool(test_mode),
         'fuzz_mode': bool(fuzz_mode),
+        # Only when set: every existing mode key stays valid (AGAST #5249,
+        # as for no_red_zone below).
+        **({'bench_mode': True} if bench_mode else {}),
         'target': target,
         'target_os': target_os,
         # The arch the triple names is already implied by `target`; record a
@@ -172,6 +176,7 @@ class _Compile:
     stack_protector: bool = False
     no_red_zone: bool = False
     fuzz_mode: bool = False
+    bench_mode: bool = False
     # Set up by compile_file before the passes run.
     source: str = ''
     source_abs_path: str = ''
@@ -264,9 +269,9 @@ def _lower_main(ctx: _Compile) -> bool:
     """The entry ABI (main_abi.py, AGAST #200): refuse a `main` of no
     accepted shape; give a Ritz-native one its C-entry adapter. Before
     _resolve, so the adapter is checked and emitted like any fn. Not in
-    test or fuzz mode: the runner supplies `main` and the file's own is
-    dropped."""
-    if ctx.test_mode or ctx.fuzz_mode:
+    test, fuzz or bench mode: the runner supplies `main` and the file's own
+    is dropped."""
+    if ctx.test_mode or ctx.fuzz_mode or ctx.bench_mode:
         return True
     before = main_abi.find_main(ctx.module)
     if not _report(main_abi.lower_main(ctx.module, ctx.source_path)):
@@ -430,9 +435,10 @@ def _check_ownership(ctx: _Compile) -> bool:
 
 def _monomorph(ctx: _Compile) -> bool:
     """Monomorphise (instantiate.monomorphize_module): one copy of each
-    generic per type args used, the templates dropped.  In test or fuzz mode
-    the file's own `main` goes too: the harness supplies it (§17.1)."""
-    ctx.module = monomorphize_module(ctx.module, ctx.test_mode or ctx.fuzz_mode)
+    generic per type args used, the templates dropped.  In test, fuzz or
+    bench mode the file's own `main` goes too: the harness supplies it (§17.1)."""
+    ctx.module = monomorphize_module(
+        ctx.module, ctx.test_mode or ctx.fuzz_mode or ctx.bench_mode)
     return True
 
 
@@ -515,12 +521,13 @@ def _emit(ctx: _Compile) -> bool:
         main_source_path=ctx.source_abs_path,
         target=ctx.target, target_os=ctx.target_os, test_mode=ctx.test_mode,
         fuzz_mode=ctx.fuzz_mode,
+        bench_mode=ctx.bench_mode,
         stack_protector=ctx.stack_protector, no_red_zone=ctx.no_red_zone,
         # Per-fn IR reuse is keyed on the source alone, so it cannot tell a
-        # test-mode compile (no `main`) from a normal one: test mode always
-        # emits fresh.
+        # test-mode compile (no `main`) from a normal one: test, fuzz and
+        # bench mode always emit fresh.
         # The adapter's `main` is not the source's: no per-fn reuse either.
-        fn_cache_data=None if (ctx.test_mode or ctx.fuzz_mode
+        fn_cache_data=None if (ctx.test_mode or ctx.fuzz_mode or ctx.bench_mode
                                or ctx.main_lowered) else fn_cache_data)
 
     if fn_cache_data is not None and isinstance(emit_result, tuple):
@@ -619,14 +626,16 @@ def compile_file(source_path: str, output_path: str, no_runtime: bool = False,
                   test_mode: bool = False,
                   fuzz_mode: bool = False,
                   stack_protector: bool = False,
-                  no_red_zone: bool = False) -> bool:
+                  no_red_zone: bool = False,
+                  bench_mode: bool = False) -> bool:
     """Compile a single Ritz source file to LLVM IR, by running PASSES.
 
     Each .ritz file compiles to one .ll file; imports are resolved and
     emitted as external declarations for linking.  The arguments are
     _Compile's inputs; see ritz0.py's argument parser for each flag.
     `test_mode` compiles the root of a test binary (LANGUAGE_SPEC §17.1);
-    `fuzz_mode` compiles the root of a fuzz binary (AGAST #5230).
+    `fuzz_mode` compiles the root of a fuzz binary (AGAST #5230);
+    `bench_mode` compiles the root of a bench binary (AGAST #5249).
     `target_arch` defaults to the arch of `target`'s triple (§17.2).
     """
     if target_arch is None:
@@ -635,13 +644,14 @@ def compile_file(source_path: str, output_path: str, no_runtime: bool = False,
         ctx = _Compile(source_path, output_path, no_runtime, check_names,
                        check_ownership, dependencies, source_roots,
                        project_root, target, target_os, target_arch, test_mode,
-                       stack_protector, no_red_zone, fuzz_mode)
+                       stack_protector, no_red_zone, fuzz_mode, bench_mode)
         ctx.source = Path(source_path).read_text()
         ctx.source_abs_path = str(Path(source_path).resolve())
         ctx.mode_key = compile_mode_key(_compile_mode(
             no_runtime, check_names, check_ownership,
             dependencies, source_roots, project_root, target, target_os,
-            target_arch, test_mode, stack_protector, no_red_zone, fuzz_mode))
+            target_arch, test_mode, stack_protector, no_red_zone, fuzz_mode,
+            bench_mode))
         if _up_to_date(ctx):
             print(f"Skipped {source_path} (unchanged)")
             return True
@@ -719,6 +729,9 @@ def main():
     parser.add_argument('--fuzz-table', action='store_true',
                         help='Compile as a fuzz binary root: emit the [[fuzz]] table for the '
                              'ritzunit fuzz driver (LANGUAGE_SPEC §17.1, AGAST #5230)')
+    parser.add_argument('--bench-table', action='store_true',
+                        help='Compile as a bench binary root: emit the [[bench]] table for the '
+                             'ritzunit bench driver (LANGUAGE_SPEC §17.1, AGAST #5249)')
     # On by default (AGAST #1823). The escape is for bisecting a checker bug
     # only: build.py, the test runner, tools and gates never pass it (a test
     # greps for it).
@@ -830,6 +843,7 @@ def main():
                                target_arch=args.target_arch,
                                test_mode=args.test_table,
                                fuzz_mode=args.fuzz_table,
+                               bench_mode=args.bench_table,
                                stack_protector=args.stack_protector,
                                no_red_zone=args.no_red_zone)
         sys.exit(0 if success else 1)

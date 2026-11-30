@@ -1,0 +1,210 @@
+# ritzunit/src/bench.ritz - the Bencher a [[bench]] function drives
+#
+# A bench binary is one `bench/*.ritz` file compiled in bench mode, which
+# emits its `[[bench]]` table, linked with src/bench_main.ritz. The driver
+# calls each bench once with a fresh Bencher; the bench hands `iter` the
+# routine to time. Ritz has no closures, so a routine is a named `fn` and a
+# per-iteration setup and its routine are two named `fn`s (iter_batched).
+#
+# A sample is one timed batch of calls; its value is the batch's elapsed
+# time divided by the batch size, in nanoseconds per call. That keeps a
+# fast routine from producing millions of one-call samples while still
+# giving the distribution (median, p95, min, MAD) a real set to describe.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.strview { StrView }
+import ritzlib.timer { now_nanos }
+import ritzunit.bench_stats { median, percentile, minimum, mad, ops_per_sec }
+
+# The most calls one sample times. A sample large enough to measure a very
+# fast routine is still bounded, so one slow sample cannot stall a run.
+const MAX_ITERS_PER_SAMPLE: i64 = 1000000
+
+# The run stops at budget_ns, but no later than this multiple of it even if
+# min_samples is somehow larger than the budget would allow.
+const MAX_BUDGET_FACTOR: i64 = 4
+
+# One `[[bench]]` function from the compiler-emitted table. The field order
+# is the table ABI the emitter writes (emitter_llvmlite._emit_bench_table).
+pub struct BenchEntry
+    name: StrView
+    run: fn(@&Bencher)
+
+# How long and how often to sample. The defaults suit a real run; a test
+# or a smoke check sets small, exact values and a fake clock.
+pub struct BenchConfig
+    warmup_iters: i64       # untimed calls before sampling
+    budget_ns: i64          # stop after about this much timed work
+    min_samples: i64        # never report fewer samples than this
+    max_samples: i64        # never take more than this many
+    sample_target_ns: i64   # size each sample to about this long
+    iters_per_sample: i64   # 0: choose from a probe call
+
+impl BenchConfig
+    pub fn new() -> BenchConfig
+        BenchConfig {
+            warmup_iters: 1,
+            budget_ns: 50000000,
+            min_samples: 10,
+            max_samples: 100,
+            sample_target_ns: 1000000,
+            iters_per_sample: 0,
+        }
+
+    # The one-call configuration a `./rz test` smoke check uses: no warmup,
+    # no probe, one sample of one call.
+    pub fn smoke() -> BenchConfig
+        BenchConfig {
+            warmup_iters: 0,
+            budget_ns: 0,
+            min_samples: 1,
+            max_samples: 1,
+            sample_target_ns: 1,
+            iters_per_sample: 1,
+        }
+
+# One routine's measured result.
+pub struct BenchSample
+    name: StrView
+    iterations: i64         # calls timed in all
+    samples: i64            # batches the figures were computed from
+    median_ns: i64          # per call
+    p95_ns: i64
+    min_ns: i64
+    mad_ns: i64             # median absolute deviation
+    ops_per_sec: i64
+
+# The clock a Bencher reads: monotonic nanoseconds. Injectable so a test can
+# drive the sampler exactly.
+pub fn bench_clock() -> i64
+    now_nanos()
+
+pub struct Bencher
+    samples: Vec<i64>       # one nanosecond-per-call value per batch
+    iterations: i64
+    total_ns: i64
+    config: BenchConfig
+    now: fn() -> i64
+
+# A fresh Bencher reading `now`. `iter` overwrites its previous result, so a
+# bench reports the measurement it made last.
+pub fn bencher_new(config: BenchConfig, now: fn() -> i64) -> Bencher
+    Bencher {
+        samples: vec_new<i64>(),
+        iterations: 0,
+        total_ns: 0,
+        config: config,
+        now: now,
+    }
+
+# A fresh Bencher on the monotonic clock, for the driver and for tests that
+# need no exact schedule.
+pub fn bencher_new_monotonic() -> Bencher
+    bencher_new(BenchConfig.new(), bench_clock)
+
+# The batch size for a sample: the configured one, or the number of calls
+# that fill sample_target_ns at `call_ns` apiece.
+fn sample_size(b: @&Bencher, call_ns: i64) -> i64
+    if b.config.iters_per_sample > 0
+        return b.config.iters_per_sample
+    var one: i64 = call_ns
+    if one < 1
+        one = 1
+    var n: i64 = b.config.sample_target_ns / one
+    if n < 1
+        n = 1
+    if n > MAX_ITERS_PER_SAMPLE
+        n = MAX_ITERS_PER_SAMPLE
+    n
+
+fn push_sample(b: @&Bencher, elapsed_ns: i64, per_sample: i64)
+    var elapsed: i64 = elapsed_ns
+    if elapsed < 0
+        elapsed = 0
+    b.samples.push(elapsed / per_sample)
+    b.iterations += per_sample
+    b.total_ns += elapsed
+
+fn stop_sampling(b: @&Bencher) -> bool
+    if b.samples.len() >= b.config.max_samples
+        return true
+    if b.samples.len() >= b.config.min_samples and b.total_ns >= b.config.budget_ns
+        return true
+    b.total_ns >= b.config.budget_ns * MAX_BUDGET_FACTOR
+
+impl Bencher
+    # Time `f`, untimed-warm up, until the budget or sample limit is reached.
+    pub fn iter(self: @&Bencher, f: fn())
+        self.samples.clear()
+        self.iterations = 0
+        self.total_ns = 0
+        for i in 0..self.config.warmup_iters
+            f()
+        let clock: fn() -> i64 = self.now
+        var per_sample: i64 = self.config.iters_per_sample
+        if per_sample <= 0
+            let t0: i64 = clock()
+            f()
+            let t1: i64 = clock()
+            per_sample = sample_size(self, t1 - t0)
+        loop
+            let t0: i64 = clock()
+            for i in 0..per_sample
+                f()
+            let t1: i64 = clock()
+            push_sample(self, t1 - t0, per_sample)
+            if stop_sampling(self)
+                break
+
+    # The measurement `self` has taken, under `name`.
+    pub fn result(self: @&Bencher, name: StrView) -> BenchSample
+        let all: [i64] = self.samples[0..self.samples.len()]
+        BenchSample {
+            name: name,
+            iterations: self.iterations,
+            samples: self.samples.len(),
+            median_ns: median(all),
+            p95_ns: percentile(all, 95),
+            min_ns: minimum(all),
+            mad_ns: mad(all),
+            ops_per_sec: ops_per_sec(self.iterations, self.total_ns),
+        }
+
+# Time `routine` on each value `setup` makes, with setup outside the timed
+# span: the cost of producing the input is not part of the routine's time.
+# A free function because a method cannot carry its own type parameter.
+pub fn iter_batched<T>(b: @&Bencher, setup: fn() -> T, routine: fn(T))
+    b.samples.clear()
+    b.iterations = 0
+    b.total_ns = 0
+    for i in 0..b.config.warmup_iters
+        let warm: T = setup()
+        routine(warm)
+    let clock: fn() -> i64 = b.now
+    var per_sample: i64 = b.config.iters_per_sample
+    if per_sample <= 0
+        let value: T = setup()
+        let t0: i64 = clock()
+        routine(value)
+        let t1: i64 = clock()
+        per_sample = sample_size(b, t1 - t0)
+    loop
+        var elapsed: i64 = 0
+        for i in 0..per_sample
+            let value: T = setup()
+            let t0: i64 = clock()
+            routine(value)
+            let t1: i64 = clock()
+            elapsed += t1 - t0
+        push_sample(b, elapsed, per_sample)
+        if stop_sampling(b)
+            break
+
+# `x`, through an inline-asm barrier: the optimiser may not see which value
+# was produced or drop the work that produced it. Returns its input.
+[[inline]]
+pub fn black_box(x: i64) -> i64
+    var v: i64 = x
+    asm x86_64 (inout v: rax):
+        nop
+    v

@@ -27,7 +27,9 @@ RZ_COMMANDS = {"build", "test", "run", "list", "clean", "cache",
                # docs/PACKAGES.md §2 (AGAST #4865)
                "pack", "install", "uninstall",
                # rz fuzz: the campaign entry point (AGAST #5230)
-               "fuzz"}
+               "fuzz",
+               # rz bench: the benchmark entry point (AGAST #5249)
+               "bench"}
 
 DELETED_RZ_SYMBOLS = (
     "run_pipeline", "compile_with_ritz1", "compile_with_ritz0", "link_llvm_ir",

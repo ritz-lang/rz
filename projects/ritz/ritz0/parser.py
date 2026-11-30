@@ -80,6 +80,9 @@ class ParseError(Exception):
 # keeps the same table in ritz1/src/ast_helpers.ritz.
 ATTRS = {
     "test": (False, ("fn",)),
+    # LANGUAGE_SPEC §17.1 (AGAST #5249): a benchmark. In bench mode
+    # (--bench-table) the compiler emits its table for ritzunit's driver.
+    "bench": (False, ("fn",)),
     # LANGUAGE_SPEC §17.1 (AGAST #5230): a fuzz target. In fuzz mode
     # (--fuzz-table) the compiler emits its table for ritzunit's driver.
     "fuzz": (False, ("fn",)),
@@ -2456,6 +2459,9 @@ class Parser:
                                  f"transform its body", span)
             if any(a.name == "test" for a in attrs):
                 raise ParseError(f"[[test]] fn '{name}' {DECL_REFUSED}: a test "
+                                 f"needs its body", span)
+            if any(a.name == "bench" for a in attrs):
+                raise ParseError(f"[[bench]] fn '{name}' {DECL_REFUSED}: a bench "
                                  f"needs its body", span)
             return rast.FnDef(span, name_tok.value, params, ret_type,
                               rast.Block(span, [], None), attrs,

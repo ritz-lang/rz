@@ -17,6 +17,7 @@ Each test runs in a forked process for complete isolation: a crashing test canno
 - Exit status 0 iff every selected test passed, else 1
 - Fork-based process isolation - crashes don't abort the test run
 - Fuzz targets (`[[fuzz]]`) with a seeded mutator, minimised findings and corpus replay in `./rz test`
+- Benchmarks (`[[bench]]`) with warmup, a time budget, median/p95/min/MAD and ops/s, saved baselines and a regression threshold
 - `-j N`: up to N tests at once, each in its own child with its own capture; reported in run order, so the report does not depend on scheduling
 - Glob pattern and boolean expression filtering
 - Attribute-based test tagging via naming conventions (`@slow`, `@ignore`, `@fast`)
@@ -220,6 +221,69 @@ time.
 
 Coverage-guided feedback is out of scope (AGAST #5230): it needs the compiler
 to add edge counters first.
+
+## Benchmarking
+
+Ritzunit also drives benchmarks (AGAST #5249). A bench is a function declared
+the way a test is, carrying `[[bench]]`, in a file under the package's
+`bench/` directory. It takes one `b: @&Bencher` and returns nothing (an
+integer is ignored):
+
+```ritz
+import ritzlib.span
+import ritzunit.bench { Bencher, iter_batched, black_box }
+
+fn sum_100()
+    var total: i64 = 0
+    for i in 0..100
+        total += i
+    black_box(total)
+
+fn make_size() -> i64
+    64
+
+fn fill(n: i64)
+    var total: i64 = 0
+    for i in 0..n
+        total += i
+    black_box(total)
+
+[[bench]]
+fn sum_first_hundred(b: @&Bencher)
+    b.iter(sum_100)
+
+[[bench]]
+fn fill_a_sized_buffer(b: @&Bencher)
+    iter_batched<i64>(b, make_size, fill)
+```
+
+Ritz has no closures, so a routine is a named `fn()`. `b.iter(f)` times `f`
+in batches; `iter_batched(setup, routine)` runs `setup` before each timed
+call, outside the timed span, so making the input is not part of the
+routine's cost. `black_box(x)` passes a value through an inline-asm barrier
+the optimiser cannot see through.
+
+The driver warms up once, then sizes each sample from a probe call so it
+takes about a millisecond, and samples until the timed work reaches the
+budget (50 ms by default, `--time MS`). A sample's value is its batch's
+elapsed time divided by the batch size, in nanoseconds per call. The report
+gives median, p95, min, MAD and ops/s, all from the monotonic clock.
+
+```bash
+./rz bench <project> [filter] [--time MS]
+./rz bench <project> --save v1
+./rz bench <project> --compare v1 --threshold 10%
+```
+
+`--save NAME` writes `bench/NAME.json`; `--compare NAME` reads it and exits
+non-zero when a bench's median is more than `--threshold` (default 10%)
+slower. A bench new to the saved file is reported, not failed. The output
+format is deterministic: `bench <file>/<name>: <median> ns/op ...` per line.
+
+`./rz test <project>` compiles every bench and runs it once, untimed, as a
+smoke test: a bench that no longer builds or traps fails the package.
+Bench mode is ritz0's; a `[[bench]]` function is an ordinary function when
+compiled any other way.
 
 ## Dependencies
 

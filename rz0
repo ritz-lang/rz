@@ -6,6 +6,7 @@ Usage:
     rz build [PROJECT]     Build a project (or all with --all)
     rz test [PROJECT]      Run tests for a project (or all with --all)
     rz fuzz PROJECT [TARGET]  Fuzz a project's fuzz targets (seeded mutations)
+    rz bench PROJECT [FILTER] Benchmark a project's bench/ files
     rz run PROJECT         Build and run a project
     rz list                List all projects in workspace
     rz clean [PROJECT]     Clean build artifacts
@@ -648,14 +649,15 @@ class _ProjectRun:
     files: list = field(default_factory=list)   # file Units, serial order
     test_sh: Unit = None
     fuzz: Unit = None
+    bench: Unit = None
     pending: int = 0
 
 
 def _plan_follow_units(r, plan, i, tmpdir, base, pkg_dir, env, compiler):
     """The units a finished --unit-plan schedules for `_ProjectRun` `r`.
 
-    One per test file, then test.sh, then the fuzz replay (AGAST #5230). A
-    failed build schedules nothing.
+    One per test file, then test.sh, then the fuzz replay (AGAST #5230),
+    then the bench smoke run (AGAST #5249). A failed build schedules nothing.
     """
     follow = []
     if not plan.get("built"):
@@ -680,6 +682,12 @@ def _plan_follow_units(r, plan, i, tmpdir, base, pkg_dir, env, compiler):
             kind="fuzz", env=env,
             cmd=[*base, pkg_dir, "--compiler", compiler, "--unit-fuzz"])
         follow.append(r.fuzz)
+    if plan.get("bench"):
+        r.bench = Unit(
+            project=r.project, order=(i, 4), sched=(1, i, -3),
+            kind="bench", env=env,
+            cmd=[*base, pkg_dir, "--unit-bench"])
+        follow.append(r.bench)
     return follow
 
 
@@ -738,11 +746,15 @@ def test_projects_parallel(projects, jobs, compiler):
             _emit(r.test_sh.output)
         if r.fuzz:
             _emit(r.fuzz.output)
-        if plan.get("built") and not r.files and not r.test_sh and not r.fuzz:
+        if r.bench:
+            _emit(r.bench.output)
+        if (plan.get("built") and not r.files and not r.test_sh and not r.fuzz
+                and not r.bench):
             _emit("  ⚠ No tests found, skipping")
         units = [r.plan_unit, *r.files,
                  *([r.test_sh] if r.test_sh else []),
-                 *([r.fuzz] if r.fuzz else [])]
+                 *([r.fuzz] if r.fuzz else []),
+                 *([r.bench] if r.bench else [])]
         rc = next((u.rc for u in units if u.rc != 0), 0)
         _emit("\n✓ All tests passed!" if rc == 0 else "\n✗ Some tests failed")
         if rc != 0:
@@ -772,7 +784,7 @@ def test_projects_parallel(projects, jobs, compiler):
     finally:
         tmp.cleanup()
     n_units = sum(1 + len(r.files) + bool(r.test_sh) + bool(r.fuzz)
-                  for r in runs)
+                  + bool(r.bench) for r in runs)
     _emit(f"rz: tested {len(projects)} project(s), {n_units} unit(s) on "
           f"{jobs} worker(s) in {time.monotonic() - t0:.1f}s")
     return failed
@@ -951,6 +963,24 @@ def cmd_fuzz(args):
         PROJECTS_DIR / project, args.target, compiler=args.compiler,
         runs=args.runs, seed=args.seed, seconds=args.time,
         timeout_ms=args.timeout, memory_mb=args.mem)
+
+
+def cmd_bench(args):
+    """Handle 'rz bench': build and run a project's [[bench]] files.
+
+    The build-and-run half lives in ritz0/bench_runner.py, beside the test
+    runner whose build path it reuses (AGAST #5249). Bench mode is ritz0's.
+    """
+    project = _resolve_or_report(args.project)
+    if project is None:
+        return 1
+    if str(_RITZ_DIR / "ritz0") not in sys.path:
+        sys.path.insert(0, str(_RITZ_DIR / "ritz0"))
+    import bench_runner
+    return bench_runner.bench_project(
+        PROJECTS_DIR / project, args.filter,
+        save=args.save, compare=args.compare, threshold=args.threshold,
+        budget_ms=args.time)
 
 
 def cmd_run(args):
@@ -1194,6 +1224,23 @@ def build_parser():
                              default="ritz0",
                              help="Compiler that builds the fuzz binary (default: ritz0)")
 
+    # bench
+    bench_parser = subparsers.add_parser(
+        "bench", help="Benchmark a project's bench/ files")
+    bench_parser.add_argument("project", help="Project to benchmark")
+    bench_parser.add_argument("filter", nargs="?",
+                              help="Only benches whose name matches FILTER")
+    bench_parser.add_argument("--save", metavar="NAME",
+                              help="Write the results to bench/<NAME>.json")
+    bench_parser.add_argument("--compare", metavar="NAME",
+                              help="Compare with bench/<NAME>.json")
+    bench_parser.add_argument("--threshold", metavar="PCT", default="10%",
+                              help="Regression threshold for --compare "
+                                   "(default: 10%%)")
+    bench_parser.add_argument("--time", type=_positive_int, metavar="MS",
+                              help="Timed work budget per bench in milliseconds "
+                                   "(default: 50)")
+
     # run
     run_parser = subparsers.add_parser("run", help="Build and run a project")
     run_parser.add_argument("project", help="Project to run")
@@ -1248,6 +1295,7 @@ def build_parser():
         "build": cmd_build,
         "test": cmd_test,
         "fuzz": cmd_fuzz,
+        "bench": cmd_bench,
         "run": cmd_run,
         "list": cmd_list,
         "clean": cmd_clean,

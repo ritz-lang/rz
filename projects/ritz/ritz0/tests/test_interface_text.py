@@ -88,6 +88,17 @@ class TestShape:
         i = lines.index("pub fn plain(x: i64) -> i64 = extern")
         assert lines[i + 1:i + 3] == ["", ""]
 
+    def test_bench_fn_keeps_its_body(self):
+        """A [[bench]] fn can't be declaration-only: its body stays, as a test's."""
+        src = ("struct Bencher\n    n: i64\n\n"
+               "[[bench]]\nfn b(x: @&Bencher)\n    x.n = x.n + 1\n")
+        text = _text(src)
+        assert "[[bench]]" in text
+        assert "= extern" not in text
+        assert "x.n = x.n + 1" in text
+        # The text parses back: a bench declared-only is refused.
+        Parser(Lexer(text, "t.ritz").tokenize()).parse_module()
+
     def test_plain_impl_method_declared(self):
         lines = _text(LIB).split("\n")
         i = lines.index("    pub fn sum(self: *Pair) -> i64 = extern")
@@ -237,8 +248,8 @@ class TestStore:
         """The language-neutral key ritz1 recomputes (main.ritz iface_text_path)."""
         src = b"fn f() -> i32\n    1\n"
         inner = hashlib.sha256(src).hexdigest()
-        want = hashlib.sha256(f"ritz-iface-text-v2\n{inner}".encode()).hexdigest()
-        assert mi.TEXT_SCHEMA == "ritz-iface-text-v2"
+        want = hashlib.sha256(f"ritz-iface-text-v3\n{inner}".encode()).hexdigest()
+        assert mi.TEXT_SCHEMA == "ritz-iface-text-v3"
         assert mi.text_key(src) == want
 
     def test_interface_hash_writes_text(self, proj, store):

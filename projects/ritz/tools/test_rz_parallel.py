@@ -618,7 +618,7 @@ class TestBuildPyUnits:
         assert rc == 1
         assert json.loads(plan_path.read_text()) == {
             "built": False, "files": [],
-            "test_sh": False, "fuzz": False}
+            "test_sh": False, "fuzz": False, "bench": False}
 
     def test_plan_lists_files_and_test_sh(self, buildpy, tmp_path):
         pkg = _pkg(tmp_path, files=[("a.ritz", "")], test_sh=True)
@@ -631,7 +631,7 @@ class TestBuildPyUnits:
         plan = json.loads(plan_path.read_text())
         assert plan == {"built": True,
                         "files": [str(pkg / "test" / "a.ritz")],
-                        "test_sh": True, "fuzz": False}
+                        "test_sh": True, "fuzz": False, "bench": False}
 
     def test_plan_reports_fuzz_targets(self, buildpy, tmp_path):
         pkg = _pkg(tmp_path, files=[("a.ritz", "")])
@@ -645,6 +645,18 @@ class TestBuildPyUnits:
         assert rc == 0
         assert json.loads(plan_path.read_text())["fuzz"] is True
 
+    def test_plan_reports_bench_files(self, buildpy, tmp_path):
+        pkg = _pkg(tmp_path, files=[("a.ritz", "")])
+        (pkg / "bench").mkdir()
+        (pkg / "bench" / "one.ritz").write_text("")
+        plan_path = tmp_path / "plan.json"
+        cfg = {"package": {"name": "pkg"}, "build": {"test_only": True}}
+        rc = buildpy.unit_plan(pkg, cfg, plan_path, keep_artifacts=False,
+                               use_cache=True, profile_name=None,
+                               compiler="ritz0")
+        assert rc == 0
+        assert json.loads(plan_path.read_text())["bench"] is True
+
     def test_plan_ritz1_lists_its_files(self, buildpy, tmp_path, capsys):
         pkg = _pkg(tmp_path, files=[("a.ritz", "")], test_sh=True)
         plan_path = tmp_path / "plan.json"
@@ -657,7 +669,7 @@ class TestBuildPyUnits:
         plan = json.loads(plan_path.read_text())
         assert plan == {"built": True,
                         "files": [str(pkg / "test" / "a.ritz")],
-                        "test_sh": True, "fuzz": False}
+                        "test_sh": True, "fuzz": False, "bench": False}
         assert "has no --test harness" not in capsys.readouterr().out
 
 

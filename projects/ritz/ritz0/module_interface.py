@@ -316,9 +316,9 @@ def strip_module(module: rast.Module) -> rast.Module:
 # Line numbers and columns of everything kept are therefore the source's, so
 # the interface parses to the stripped module with the source's spans, and
 # the reader names the import's real path in diagnostics: the text holds no
-# path. Kept as written, besides what body_needed keeps: [[test]] fns, which
-# can't be declaration-only (ritz1 strips them after parsing anyway, and
-# ritz0's importers never read them).
+# path. Kept as written, besides what body_needed keeps: [[test]] and
+# [[bench]] fns, which can't be declaration-only (ritz1 strips them after
+# parsing anyway, and ritz0's importers never read them).
 #
 # The text is a function of the source bytes alone, so it is stored under a
 # key both compilers compute without knowing anything of the writer:
@@ -329,7 +329,7 @@ def strip_module(module: rast.Module) -> rast.Module:
 # TEXT_SCHEMA changes whenever the stripping rule does. ritz1 must use
 # the same constant (ritz1/src/main.ritz IFACE_TEXT_SCHEMA).
 
-TEXT_SCHEMA = "ritz-iface-text-v2"   # v2: keeps inline_kept bodies (#3585)
+TEXT_SCHEMA = "ritz-iface-text-v3"   # v3: keeps [[bench]] bodies (#5249)
 TEXT_EXT = "rzi.ritz"
 
 
@@ -368,7 +368,8 @@ def _fns_to_declare(module: rast.Module) -> List[rast.FnDef]:
         # strip: parsing the interface text regenerates it from the enum.
         return (not body_needed(fn, impl) and not getattr(fn, "is_decl", False)
                 and not getattr(fn, "generated", False)
-                and not any(a.name == "test" for a in fn.attrs))
+                and not any(a.name == "test" for a in fn.attrs)
+                and not any(a.name == "bench" for a in fn.attrs))
     out = []
     for item in module.items:
         if isinstance(item, rast.FnDef) and wanted(item):
