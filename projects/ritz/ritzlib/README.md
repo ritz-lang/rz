@@ -75,6 +75,8 @@ pub fn main() -> i32
 | `cmp.ritz` | `ritzlib.cmp` | Ordering, the result of a three-way comparison |
 | `command.ritz` | `ritzlib.command` | start a program with its stdin, stdout and stderr |
 | `confined.ritz` | `ritzlib.confined` | resolve and open untrusted relative paths under a directory root |
+| `crc32.ritz` | `ritzlib.crc32` | CRC-32 (IEEE 802.3) and CRC-32C (Castagnoli), slice by 8 |
+| `crc32_tables.ritz` | `ritzlib.crc32_tables` | generated slice-by-8 tables for CRC-32 and CRC-32C. |
 | `cstr.ritz` | `ritzlib.cstr` | C interop only; StrView/String everywhere else |
 | `ct.ritz` | `ritzlib.ct` | Constant-time comparison (AGAST #1863) |
 | `datetime.ritz` | `ritzlib.datetime` | civil time: UTC calendar, RFC 3339, HTTP and git date text |

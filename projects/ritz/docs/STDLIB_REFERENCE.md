@@ -34,8 +34,8 @@ Ritzlib is built on three core principles:
 
 ritzlib has two layers (AGAST #4119). The **core** (`str`, `strview`, `span`,
 `option`, `result`, `cmp`, `gvec`, `arena`, `string`, `hashmap`, `indexmap`,
-`siphash`, `memory`, and `fmt.digits`, `drop` and `hash`, which they use)
-builds for a freestanding target, such as a kernel
+`siphash`, `crc32`, `memory`, and `fmt.digits`, `drop` and `hash`, which they
+use) builds for a freestanding target, such as a kernel
 with no syscalls: no core module imports a module outside the core, so
 `ritzlib.sys` is never in its import closure. Everything else (`sys`, `io`,
 `fs`, `net`, `uring`, `process`, `os.env`, ...) is **hosted**. The list lives
@@ -73,6 +73,7 @@ itself.
    - [int_ops](#int_ops) - Checked and overflowing integer arithmetic
    - [drop](#drop) - Automatic cleanup trait
    - [hash](#hash) - Hashing utilities
+   - [crc32](#crc32) - CRC-32 and CRC-32C checksums
 2. [Memory Management](#memory-management)
    - [ptr](#ptr) - Taking a value out of raw memory
    - [memory](#memory) - Allocators (Arena, Heap, malloc/free)
@@ -365,6 +366,39 @@ fn main() -> i32
     var msg: [3]u8 = ['a', 'b', 'c']
     let mac: u64 = siphash13_seeded(0x5208, @msg)
     (mac != 0) as i32
+```
+
+### crc32
+
+**Module**: `ritzlib.crc32`
+
+CRC-32 (IEEE 802.3) and CRC-32C (Castagnoli), the two reflected 32-bit
+checksums gzip, zip and pack indexes write. Each is a streaming hasher
+(`new`, `update`, `finish`) and a one-shot function; `combine` folds the CRCs
+of two runs into the CRC of their concatenation. The tables are slice by
+eight, and nothing here imports a hosted module.
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `crc32` | `fn(bytes: [u8]) -> u32` | CRC-32 of the bytes (gzip, zip, pack index) |
+| `crc32c` | `fn(bytes: [u8]) -> u32` | CRC-32C (Castagnoli) of the bytes |
+| `combine` | `fn(crc_a: u32, crc_b: u32, len_b: i64) -> u32` | CRC of `a ++ b` from the two CRCs and `len_b` |
+
+| Method | Signature | Description |
+|--------|-----------|-------------|
+| `v.new()` | `fn() -> Crc32` / `Crc32c` | A hasher with no bytes fed; its finish is 0 |
+| `v.update(...)` | `fn(self: @&T, bytes: [u8])` | Feed the next bytes; any split gives the same finish |
+| `v.finish()` | `fn(self: @T) -> u32` | The checksum of everything fed so far |
+
+```ritz
+import ritzlib.crc32
+
+fn main() -> i32
+    var msg: [9]u8 = ['1', '2', '3', '4', '5', '6', '7', '8', '9']
+    let whole: u32 = crc32(@msg)
+    var hasher: Crc32 = Crc32.new()
+    hasher.update(@msg)
+    if whole == 0xCBF43926 and hasher.finish() == whole then 0 else 1
 ```
 
 ---

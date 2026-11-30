@@ -106,6 +106,10 @@ RITZLIB_ALLOWLIST = {
                       "lands with the interpreters",
     "math/hyperbolic.ritz": "the f64 hyperbolic API; its first production "
                             "importer lands with the interpreters",
+    "crc32.ritz": "the shared CRC-32 and CRC-32C checksums for Deckard's pack "
+                  "index v2, gzip and zip (AGAST #5236); the callers migrate "
+                  "in follow-up cards, since squeeze and cryptosec have rooms "
+                  "running",
 }
 
 # A `.ritz` file with one of these as a directory component, or named test_*,
