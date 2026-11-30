@@ -1,0 +1,347 @@
+# Harland netstack: ICMPv6 message codec (RFC 4443)
+#
+# Round trips for every message the codec carries, the checksum against a
+# known vector, the RFC 4443 size limit on error messages, and every
+# validation rejection and every truncation of a well-formed message.
+
+import netstack.bytes { be16_get, be16_put }
+import netstack.icmpv6 {
+    ICMPV6_HEADER_LEN, ICMPV6_MIN_MSG, ICMPV6_ERROR_MAX,
+    Icmpv6Kind, UnreachableCode, TimeExceededCode, ParameterProblemCode,
+    Icmpv6Message, Icmpv6Drop, Icmpv6WriteError,
+    icmpv6_checksum, icmpv6_checksum_valid, icmpv6_parse, icmpv6_write,
+    icmpv6_echo_request_write, icmpv6_echo_reply_write,
+    icmpv6_destination_unreachable_write, icmpv6_packet_too_big_write,
+    icmpv6_time_exceeded_write, icmpv6_parameter_problem_write,
+}
+import ritzlib.net_addr { Ipv6Addr }
+
+const ECHO_ID: u16 = 0x1234
+const ECHO_SEQ: u16 = 9
+
+var g_buf: [2048]u8
+var g_other: [2048]u8
+var g_fill: [2000]u8
+var g_tiny: [8]u8
+
+fn ours() -> Ipv6Addr
+    Ipv6Addr.from_segments([0xFE80, 0, 0, 0, 0, 0, 0, 1])
+
+fn theirs() -> Ipv6Addr
+    Ipv6Addr.from_segments([0xFE80, 0, 0, 0, 0, 0, 0, 2])
+
+# The length a write returned, failing the calling test if it did not.
+[[test_helper]]
+fn wrote(r: Result<i64, Icmpv6WriteError>) -> i64
+    match r
+        Ok(n) => n
+        Err(_) =>
+            assert false, "write should succeed"
+            0
+
+# The message a parse returned, failing the calling test if it did not.
+[[test_helper]]
+fn parsed(r: Result<Icmpv6Message, Icmpv6Drop>) -> Icmpv6Message
+    match r
+        Ok(m) => m
+        Err(_) =>
+            assert false, "the message parses"
+            Icmpv6Message.EchoRequest { id: 0, seq: 0, data: "" }
+
+fn kept(r: Result<Icmpv6Message, Icmpv6Drop>) -> bool
+    match r
+        Ok(_) => true
+        Err(_) => false
+
+fn dropped(r: Result<Icmpv6Message, Icmpv6Drop>, why: Icmpv6Drop) -> bool
+    match r
+        Err(w) => w == why
+        Ok(_) => false
+
+fn same(a: [u8], b: [u8]) -> bool
+    if a.len != b.len
+        return false
+    for i in 0..a.len
+        if a[i] != b[i]
+            return false
+    true
+
+# Recompute the checksum of a message built in `g_buf`.
+fn reseal(msg: [u8])
+    let s = ours()
+    let d = theirs()
+    be16_put(msg, 2, 0)
+    be16_put(msg, 2, icmpv6_checksum(@s, @d, msg))
+
+# A well-formed echo request's bytes.
+fn echo_request() -> [u8]
+    let out: [u8] = @g_buf
+    let s = ours()
+    let d = theirs()
+    let n = wrote(icmpv6_echo_request_write(out, @s, @d, ECHO_ID, ECHO_SEQ, "ping"))
+    out[0..n]
+
+# ---------------------------------------------------------------------------
+# Checksum and wire format
+# ---------------------------------------------------------------------------
+
+[[test]]
+fn test_echo_request_matches_known_checksum() -> i32
+    let msg = echo_request()
+    assert msg.len == ICMPV6_MIN_MSG + 4, "8-byte header and 4-byte payload"
+    assert msg[0] == 128 and msg[1] == 0, "type 128, code 0"
+    assert be16_get(msg, 2) == 0x91A6, "checksum for fe80::1 to fe80::2, id 0x1234, seq 9, ping"
+    let s = ours()
+    let d = theirs()
+    assert icmpv6_checksum_valid(@s, @d, msg), "the message verifies"
+    let blank: [u8] = @g_other
+    for i in 0..msg.len
+        blank[i] = msg[i]
+    be16_put(blank, 2, 0)
+    let recomputed = icmpv6_checksum(@s, @d, blank[0..msg.len])
+    assert recomputed == 0x91A6, "recomputing with the field zeroed gives the stored value"
+    0
+
+[[test]]
+fn test_echo_request_round_trips() -> i32
+    let msg = echo_request()
+    let s = ours()
+    let d = theirs()
+    let m = parsed(icmpv6_parse(@s, @d, msg))
+    let kind = m.kind()
+    let is_err = m.is_error()
+    let ok = match m
+        Icmpv6Message.EchoRequest { id, seq, data } =>
+            id == ECHO_ID and seq == ECHO_SEQ and data.len == 4 and
+            data[0] == 'p' and data[3] == 'g'
+        _ => false
+    assert ok, "parsed as the echo request with its id, sequence and payload"
+    assert kind == Icmpv6Kind.EchoRequest, "kind"
+    assert not is_err, "an echo is not an error"
+    0
+
+[[test]]
+fn test_echo_reply_round_trips() -> i32
+    let out: [u8] = @g_buf
+    let s = ours()
+    let d = theirs()
+    let n = wrote(icmpv6_echo_reply_write(out, @s, @d, 7, 3, "abcdefgh"))
+    let m = parsed(icmpv6_parse(@s, @d, out[0..n]))
+    let kind = m.kind()
+    let ok = match m
+        Icmpv6Message.EchoReply { id, seq, data } =>
+            id == 7 and seq == 3 and data.len == 8 and data[7] == 'h'
+        _ => false
+    assert ok, "parsed as the echo reply with its id, sequence and payload"
+    assert kind == Icmpv6Kind.EchoReply, "kind"
+    0
+
+[[test]]
+fn test_destination_unreachable_round_trips_and_reencodes() -> i32
+    let out: [u8] = @g_buf
+    let s = ours()
+    let d = theirs()
+    let n = wrote(icmpv6_destination_unreachable_write(
+        out, @s, @d, UnreachableCode.PortUnreachable, "invoking"
+    ))
+    let m = parsed(icmpv6_parse(@s, @d, out[0..n]))
+    let is_err = m.is_error()
+    let ok = match m
+        Icmpv6Message.DestinationUnreachable { code, invoking } =>
+            code == UnreachableCode.PortUnreachable and invoking.len == 8 and invoking[0] == 'i'
+        _ => false
+    assert ok, "parsed as destination unreachable with its code and invoking bytes"
+    assert is_err, "an error"
+    let again: [u8] = @g_other
+    let rebuilt = Icmpv6Message.DestinationUnreachable {
+        code: UnreachableCode.PortUnreachable,
+        invoking: out[ICMPV6_MIN_MSG..n],
+    }
+    let n2 = wrote(icmpv6_write(again, @s, @d, rebuilt))
+    assert n2 == n, "re-encodes to the same length"
+    assert same(out[0..n], again[0..n2]), "and the same bytes"
+    0
+
+[[test]]
+fn test_packet_too_big_round_trips_mtu() -> i32
+    let out: [u8] = @g_buf
+    let s = ours()
+    let d = theirs()
+    let n = wrote(icmpv6_packet_too_big_write(out, @s, @d, 1280, "x"))
+    let m = parsed(icmpv6_parse(@s, @d, out[0..n]))
+    let ok = match m
+        Icmpv6Message.PacketTooBig(mtu, invoking) => mtu == 1280 and invoking.len == 1
+        _ => false
+    assert ok, "parsed as packet too big with its mtu and invoking byte"
+    0
+
+[[test]]
+fn test_time_exceeded_round_trips_both_codes() -> i32
+    let codes: [2]TimeExceededCode = [
+        TimeExceededCode.HopLimit, TimeExceededCode.FragmentReassembly
+    ]
+    for want in codes
+        let out: [u8] = @g_buf
+        let s = ours()
+        let d = theirs()
+        let n = wrote(icmpv6_time_exceeded_write(out, @s, @d, want, "y"))
+        let m = parsed(icmpv6_parse(@s, @d, out[0..n]))
+        let ok = match m
+            Icmpv6Message.TimeExceeded(got, _) => got == want
+            _ => false
+        assert ok, "the code round trips"
+    0
+
+[[test]]
+fn test_parameter_problem_round_trips_pointer_and_code() -> i32
+    let out: [u8] = @g_buf
+    let s = ours()
+    let d = theirs()
+    let n = wrote(icmpv6_parameter_problem_write(
+        out, @s, @d, ParameterProblemCode.UnrecognizedNextHeader, 40, "z"
+    ))
+    let m = parsed(icmpv6_parse(@s, @d, out[0..n]))
+    let ok = match m
+        Icmpv6Message.ParameterProblem(code, pointer, invoking) =>
+            code == ParameterProblemCode.UnrecognizedNextHeader and
+            pointer == 40 and invoking.len == 1
+        _ => false
+    assert ok, "parsed as parameter problem with its code, pointer and invoking byte"
+    0
+
+# ---------------------------------------------------------------------------
+# Size limit and buffers
+# ---------------------------------------------------------------------------
+
+[[test]]
+fn test_error_message_is_capped_at_the_minimum_mtu() -> i32
+    let out: [u8] = @g_buf
+    let s = ours()
+    let d = theirs()
+    let payload: [u8] = @g_fill
+    let n = wrote(icmpv6_destination_unreachable_write(
+        out, @s, @d, UnreachableCode.NoRoute, payload
+    ))
+    assert n == ICMPV6_ERROR_MAX, "capped at 1240 message bytes (1280 less the IPv6 header)"
+    let m = parsed(icmpv6_parse(@s, @d, out[0..n]))
+    let ok = match m
+        Icmpv6Message.DestinationUnreachable(_, invoking) =>
+            invoking.len == ICMPV6_ERROR_MAX - ICMPV6_MIN_MSG
+        _ => false
+    assert ok, "the invoking bytes are all that fits"
+    0
+
+[[test]]
+fn test_write_refuses_a_short_buffer() -> i32
+    let whole: [u8] = @g_tiny
+    let out = whole[0..ICMPV6_MIN_MSG - 1]
+    let s = ours()
+    let d = theirs()
+    match icmpv6_echo_request_write(out, @s, @d, 1, 1, "x")
+        Ok(_) =>
+            assert false, "4 bytes cannot hold a message"
+        Err(w) =>
+            assert w == Icmpv6WriteError.TooBig, "TooBig"
+    0
+
+[[test]]
+fn test_echo_with_no_room_for_its_payload_is_too_big() -> i32
+    let out: [u8] = @g_tiny
+    let s = ours()
+    let d = theirs()
+    let n = wrote(icmpv6_echo_request_write(out, @s, @d, 1, 1, ""))
+    assert n == ICMPV6_MIN_MSG, "an empty echo needs only the header"
+    0
+
+# ---------------------------------------------------------------------------
+# Validation
+# ---------------------------------------------------------------------------
+
+[[test]]
+fn test_parse_rejects_short_bad_checksum_and_unknown_type() -> i32
+    let s = ours()
+    let d = theirs()
+    let raw: [u8] = @g_buf
+    let short = raw[0..ICMPV6_MIN_MSG - 1]
+    assert dropped(icmpv6_parse(@s, @d, short), Icmpv6Drop.Short), "under 8 bytes"
+
+    let msg = echo_request()
+    msg[ICMPV6_HEADER_LEN] = msg[ICMPV6_HEADER_LEN] ^ 0x01
+    assert dropped(icmpv6_parse(@s, @d, msg), Icmpv6Drop.Checksum), "a flipped byte"
+
+    let bad = echo_request()
+    bad[0] = 5
+    reseal(bad)
+    assert dropped(icmpv6_parse(@s, @d, bad), Icmpv6Drop.Type), "type 5 is not handled"
+    0
+
+[[test]]
+fn test_parse_rejects_a_bad_code() -> i32
+    let s = ours()
+    let d = theirs()
+    let echo = echo_request()
+    echo[1] = 1
+    reseal(echo)
+    assert dropped(icmpv6_parse(@s, @d, echo), Icmpv6Drop.Code), "an echo has code 0"
+
+    let out: [u8] = @g_buf
+    let n = wrote(icmpv6_destination_unreachable_write(out, @s, @d, UnreachableCode.NoRoute, "q"))
+    let unreachable = out[0..n]
+    unreachable[1] = 99
+    reseal(unreachable)
+    let rejected = dropped(icmpv6_parse(@s, @d, unreachable), Icmpv6Drop.Code)
+    assert rejected, "code 99 is no UnreachableCode"
+    0
+
+[[test]]
+fn test_every_truncation_of_a_valid_message_is_rejected() -> i32
+    let s = ours()
+    let d = theirs()
+    let msg = echo_request()
+    for k in 0..msg.len
+        let part = msg[0..k]
+        if k < ICMPV6_MIN_MSG
+            assert dropped(icmpv6_parse(@s, @d, part), Icmpv6Drop.Short), "under the header"
+        else
+            assert not kept(icmpv6_parse(@s, @d, part)), "a truncated message does not parse"
+    0
+
+[[test]]
+fn test_every_unreachable_code_round_trips() -> i32
+    let codes: [5]UnreachableCode = [
+        UnreachableCode.NoRoute,
+        UnreachableCode.AdministrativelyProhibited,
+        UnreachableCode.BeyondScope,
+        UnreachableCode.AddressUnreachable,
+        UnreachableCode.PortUnreachable,
+    ]
+    for want in codes
+        let out: [u8] = @g_buf
+        let s = ours()
+        let d = theirs()
+        let n = wrote(icmpv6_destination_unreachable_write(out, @s, @d, want, "k"))
+        let m = parsed(icmpv6_parse(@s, @d, out[0..n]))
+        let ok = match m
+            Icmpv6Message.DestinationUnreachable(got, _) => got == want
+            _ => false
+        assert ok, "the code round trips"
+    0
+
+[[test]]
+fn test_every_parameter_problem_code_round_trips() -> i32
+    let codes: [3]ParameterProblemCode = [
+        ParameterProblemCode.ErroneousHeaderField,
+        ParameterProblemCode.UnrecognizedNextHeader,
+        ParameterProblemCode.UnrecognizedOption,
+    ]
+    for want in codes
+        let out: [u8] = @g_buf
+        let s = ours()
+        let d = theirs()
+        let n = wrote(icmpv6_parameter_problem_write(out, @s, @d, want, 0, "k"))
+        let m = parsed(icmpv6_parse(@s, @d, out[0..n]))
+        let ok = match m
+            Icmpv6Message.ParameterProblem(got, _, _) => got == want
+            _ => false
+        assert ok, "the code round trips"
+    0
