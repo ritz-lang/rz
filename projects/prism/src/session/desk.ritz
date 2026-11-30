@@ -15,6 +15,7 @@ import ritzlib.strview { StrView }
 
 import types.rect { Rect }
 import backend.scanout { Scanout }
+import input.keyboard { ScrollKey, SequenceMatch, scroll_sequence }
 import session.font { FONT_W, FONT_H, glyph_on }
 import session.heading { HEAD_W, HEAD_H, head_on }
 import session.tile { TILE_BG, inner_rect, tile_colour }
@@ -45,6 +46,10 @@ const DENIED: StrView = "denied"
 const PROMPT: StrView = "rzsh> "
 const PASSWORD_ROW: i64 = 2
 const DENIED_ROW: i64 = 4
+# The longest scroll sequence the input parser waits on.
+const KEY_SEQ_MAX: i64 = 8
+# The escape byte that starts a key sequence from the tty.
+const KEY_ESC: u8 = 0x1B
 
 # The screen that is up.
 pub enum Phase
@@ -85,6 +90,8 @@ pub struct Session
     cells: Cells
     pass: Secret
     line: String            # the terminal line being typed
+    key_buf: [8]u8          # a scroll sequence arriving from the tty
+    key_len: i64
     stale: bool             # the whole screen must be painted, not only dirty rows
 
 impl Session
@@ -108,6 +115,8 @@ impl Session
             cells: Cells.new(cols, rows),
             pass: Secret { bytes: [0; PASS_MAX], len: 0 },
             line: string_new(),
+            key_buf: [0; 8],
+            key_len: 0,
             stale: true
         }
 
@@ -120,6 +129,32 @@ impl Session
 
     pub fn rows(self: @Session) -> i64
         self.cells.rows()
+
+    # Resize the session to a width-by-height screen, keeping the terminal's
+    # scrollback and repainting everything.
+    pub fn resize(self: @&Session, width: i64, height: i64)
+        let w: i64 = clamp(width, 1, MAX_EDGE)
+        let h: i64 = clamp(height, 1, MAX_EDGE)
+        let scale: i64 = if w >= SCALE_AT then 2 else 1
+        let cols: i64 = clamp(w / (FONT_W * scale), 1, MAX_COLS)
+        let rows: i64 = clamp(h / (FONT_H * scale), 1, MAX_ROWS)
+        self.width = w
+        self.height = h
+        self.scale = scale
+        self.cells.resize(cols, rows)
+        self.stale = true
+
+    # The number of lines in the terminal's scrollback.
+    pub fn history_len(self: @Session) -> i64
+        self.cells.history_len()
+
+    # How many lines the terminal is scrolled up from the live bottom.
+    pub fn view_offset(self: @Session) -> i64
+        self.cells.view_offset()
+
+    # Move the terminal's scrollback viewport.
+    pub fn scroll(self: @&Session, key: ScrollKey)
+        self.cells.scroll(key)
 
     # True when some row of the screen, trailing blanks removed, is `want`.
     pub fn shows_line(self: @Session, want: StrView) -> bool
@@ -141,6 +176,8 @@ impl Session
 
     # One byte from the keyboard: part of the password on the login, echoed
     # on the terminal. Line ends are for `enter`; the splash ignores keys.
+    # On the terminal a shift-page or home/end sequence moves the viewport
+    # instead of being typed.
     pub fn type_byte(self: @&Session, b: u8)
         if b == '\n' or b == '\r'
             return
@@ -148,10 +185,33 @@ impl Session
             Splash => pass
             Login => self.pass.push(b)
             Terminal =>
-                if self.line.len() >= LINE_MAX
-                    return
-                let _pushed: bool = self.line.push(b)
-                self.cells.write_byte(b)
+                if b == KEY_ESC or self.key_len > 0
+                    self.key_byte(b)
+                else
+                    self.terminal_byte(b)
+
+    # A byte of the line being typed: echoed and kept for `enter`.
+    fn terminal_byte(self: @&Session, b: u8)
+        if self.line.len() >= LINE_MAX
+            return
+        let _pushed: bool = self.line.push(b)
+        self.cells.write_byte(b)
+
+    # A byte that may be part of a scroll sequence. A complete one moves the
+    # viewport and is not typed; a run that is no sequence is dropped.
+    fn key_byte(self: @&Session, b: u8)
+        if self.key_len >= KEY_SEQ_MAX
+            self.key_len = 0
+        self.key_buf[self.key_len] = b
+        self.key_len += 1
+        let matched: SequenceMatch = scroll_sequence(@self.key_buf, self.key_len)
+        match matched
+            SequenceMatch.Scroll(key) =>
+                self.cells.scroll(key)
+                self.key_len = 0
+            SequenceMatch.More => pass
+            SequenceMatch.NotASequence =>
+                self.key_len = 0
 
     # Enter. On the login it checks the password: the terminal opens, or
     # the login says `denied`. On the terminal it hands back the line to

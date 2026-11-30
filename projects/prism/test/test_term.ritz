@@ -3,13 +3,19 @@
 # One test per sequence family, then golden transcripts for what `clear`, a
 # `ps` line with tabs, a coloured `ls` and a buddhafinger startup send.
 
-import ritzlib.string { String }
+import ritzlib.option { Option }
+import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
 
+import input.keyboard { ScrollKey, SequenceMatch, scroll_key, scroll_sequence }
+import input.router { HotkeyAction, InputRouter }
+import protocol.event { KeyCode, Modifiers }
+import types.id { WindowId }
 import term.cell {
     ATTR_BOLD, ATTR_REVERSE, ATTR_UNDERLINE, Cell, ColorSpec, color_palette, color_rgb,
 }
-import term.screen { Cells }
+import term.grid { HISTORY_CAP }
+import term.screen { Cells, RowRange }
 
 fn feed(c: @&Cells, text: StrView)
     for b in text
@@ -406,4 +412,188 @@ fn test_golden_buddhafinger_startup() -> i32
     feed(@&c, "\e[?1049l\e[?25h")
     assert not c.is_alt() and c.cursor_visible(), "leaving restores the terminal"
     assert c.shows_line("shell"), "and the shell's screen"
+    0
+
+# ============================================================================
+# Scrollback
+# ============================================================================
+
+# The number that names a ScrollKey, for comparisons.
+fn scroll_code(key: ScrollKey) -> i64
+    match key
+        ScrollKey.PageUp => 0
+        ScrollKey.PageDown => 1
+        ScrollKey.Top => 2
+        ScrollKey.Bottom => 3
+
+# A key binding's code, or 5 when the key is the program's.
+fn binding_code(key: Option<ScrollKey>) -> i64
+    match key
+        Some(k) => scroll_code(k)
+        None => 5
+
+# A sequence match's code, or 4 for an unfinished prefix, 5 for no sequence.
+fn match_code(m: SequenceMatch) -> i64
+    match m
+        SequenceMatch.More => 4
+        SequenceMatch.Scroll(k) => scroll_code(k)
+        SequenceMatch.NotASequence => 5
+
+[[test]]
+fn test_scrollback_evicts_the_oldest_line_at_the_cap() -> i32
+    var c: Cells = Cells.new(16, 1)
+    var text: String = string_new()
+    let end: i64 = HISTORY_CAP + 5
+    for i in 0..end
+        text.push_str("line ")
+        text.push_i64(i)
+        let _nl: bool = text.push('\n')
+        c.write(text.as_view())
+        text.clear()
+    assert c.history_cap() == HISTORY_CAP, "the named cap"
+    assert c.history_len() == HISTORY_CAP, "the ring is full and bounded"
+    c.scroll(ScrollKey.Top)
+    assert c.row_eq(0, "line 5"), "the five oldest lines were evicted"
+    c.scroll(ScrollKey.Bottom)
+    c.scroll(ScrollKey.PageUp)
+    assert c.row_eq(0, "line 1004"), "the newest line is kept and wraps the ring"
+    c.scroll(ScrollKey.Bottom)
+    assert not c.row_eq(0, "line 5"), "the bottom shows the live screen"
+    0
+
+[[test]]
+fn test_scroll_moves_the_viewport_and_stops_following() -> i32
+    var c: Cells = Cells.new(6, 2)
+    c.write("l0\nl1\nl2\nl3\nl4\n")
+    assert c.view_offset() == 0, "at the bottom by default"
+    assert c.shows_line("l4"), "following the live bottom"
+    c.scroll(ScrollKey.PageUp)
+    assert c.view_offset() == c.rows(), "one page up"
+    assert c.row_eq(0, "l2") and c.row_eq(1, "l3"), "the page above the bottom"
+    # A new line while scrolled leaves the viewport alone.
+    c.write("l5\n")
+    assert c.row_eq(0, "l2") and c.row_eq(1, "l3"), "the viewport stayed put"
+    assert c.view_offset() > c.rows(), "the live bottom moved further away"
+    c.scroll(ScrollKey.PageDown)
+    assert c.view_offset() == 0, "one page down reaches the bottom"
+    assert c.shows_line("l5"), "and shows the new line"
+    c.write("l6\n")
+    assert c.shows_line("l6"), "output follows once more"
+    0
+
+[[test]]
+fn test_scroll_nothing_without_history() -> i32
+    var c: Cells = Cells.new(6, 2)
+    c.write("only\n")
+    c.scroll(ScrollKey.PageUp)
+    c.scroll(ScrollKey.Top)
+    assert c.view_offset() == 0, "no history to scroll into"
+    assert c.shows_line("only"), "the live screen is unchanged"
+    0
+
+[[test]]
+fn test_reset_forgets_the_scrollback() -> i32
+    var c: Cells = Cells.new(6, 2)
+    c.write("l0\nl1\nl2\n")
+    assert c.history_len() > 0, "history first"
+    feed(@&c, "\ec")
+    assert c.history_len() == 0, "RIS clears the scrollback"
+    0
+
+[[test]]
+fn test_scrollback_belongs_to_the_primary_screen() -> i32
+    var c: Cells = Cells.new(6, 2)
+    c.write("p0\np1\np2\np3\n")
+    let primary_history: i64 = c.history_len()
+    assert primary_history > 0, "the primary keeps history"
+    feed(@&c, "\e[?1049h")
+    assert c.is_alt(), "on the alternate screen"
+    c.write("a0\na1\na2\na3\na4\n")
+    assert c.history_len() == primary_history, "the alternate screen adds no history"
+    c.scroll(ScrollKey.PageUp)
+    assert c.view_offset() == 0, "the alternate screen does not scroll"
+    feed(@&c, "\e[?1049l")
+    assert not c.is_alt(), "back on the primary screen"
+    assert c.history_len() == primary_history, "the primary history survived"
+    c.scroll(ScrollKey.Top)
+    assert c.shows_line("p0"), "and is still readable"
+    0
+
+[[test]]
+fn test_resize_preserves_history() -> i32
+    var c: Cells = Cells.new(8, 2)
+    c.write("wide00\nwide01\nwide02\nwide03\n")
+    let before: i64 = c.history_len()
+    assert before > 0, "history before the resize"
+    c.resize(8, 4)
+    assert c.history_len() == before, "growing keeps the history"
+    c.resize(4, 4)
+    c.resize(8, 4)
+    assert c.history_len() == before, "changing the width keeps it"
+    c.scroll(ScrollKey.Top)
+    assert c.row_eq(0, "wide"), "history lines keep the width they were given"
+    0
+
+[[test]]
+fn test_shrink_saves_the_rows_it_drops() -> i32
+    var c: Cells = Cells.new(8, 2)
+    c.write("long0\nlong1\nlong2\nlong3\n")
+    let before: i64 = c.history_len()
+    c.resize(8, 1)
+    assert c.history_len() == before + 1, "the visible top row moved into history"
+    c.scroll(ScrollKey.Bottom)
+    c.scroll(ScrollKey.PageUp)
+    assert c.row_eq(0, "long3"), "the dropped row is still readable"
+    0
+
+[[test]]
+fn test_scrolling_repaints_through_the_damage_path() -> i32
+    var c: Cells = Cells.new(6, 2)
+    c.write("l0\nl1\nl2\n")
+    let start: RowRange = c.take_dirty()
+    assert start.lo == 0 and start.hi == c.rows(), "the write marked its rows"
+    c.scroll(ScrollKey.PageUp)
+    let d: RowRange = c.take_dirty()
+    assert d.lo == 0 and d.hi == c.rows(), "the viewport marks every row dirty"
+    0
+
+[[test]]
+fn test_scroll_keys_are_shift_page_and_home_end() -> i32
+    let shift: Modifiers = Modifiers.none().with_shift()
+    assert binding_code(scroll_key(KeyCode.PageUp, shift)) == 0, "Shift+PgUp"
+    assert binding_code(scroll_key(KeyCode.PageDown, shift)) == 1, "Shift+PgDn"
+    assert binding_code(scroll_key(KeyCode.Home, Modifiers.none())) == 2, "Home"
+    assert binding_code(scroll_key(KeyCode.Home, shift)) == 2, "Shift+Home"
+    assert binding_code(scroll_key(KeyCode.End, Modifiers.none())) == 3, "End"
+    let plain: Modifiers = Modifiers.none()
+    assert binding_code(scroll_key(KeyCode.PageUp, plain)) == 5, "unshifted PgUp is the program's"
+    assert binding_code(scroll_key(KeyCode.A, shift)) == 5, "a letter is the program's"
+    0
+
+[[test]]
+fn test_scroll_key_sequences_parse() -> i32
+    let page_up: [6]u8 = [0x1B, '[', '5', ';', '2', '~']
+    assert match_code(scroll_sequence(@page_up, 6)) == 0, "Shift+PgUp's bytes"
+    assert match_code(scroll_sequence(@page_up, 3)) == 4, "a prefix asks for more"
+    let page_down: [6]u8 = [0x1B, '[', '6', ';', '2', '~']
+    assert match_code(scroll_sequence(@page_down, 6)) == 1, "Shift+PgDn's bytes"
+    let home: [3]u8 = [0x1B, '[', 'H']
+    assert match_code(scroll_sequence(@home, 3)) == 2, "Home's bytes"
+    let end: [3]u8 = [0x1B, '[', 'F']
+    assert match_code(scroll_sequence(@end, 3)) == 3, "End's bytes"
+    let text: [2]u8 = ['a', 'b']
+    assert match_code(scroll_sequence(@text, 2)) == 5, "text is not a sequence"
+    0
+
+[[test]]
+fn test_router_takes_scroll_keys_from_the_program() -> i32
+    var r = InputRouter.new()
+    r.set_focused_window(WindowId.new(1))
+    r.take_pending_events()
+    let _shift: Option<HotkeyAction> = r.handle_key_down(KeyCode.ShiftLeft)
+    r.take_pending_events()
+    let _page: Option<HotkeyAction> = r.handle_key_down(KeyCode.PageUp)
+    assert r.pending_event_count() == 0, "the scroll key is not the program's"
+    assert binding_code(r.take_scroll_request()) == 0, "Shift+PgUp scrolls up"
+    assert r.take_scroll_request().is_none(), "the request is taken once"
     0

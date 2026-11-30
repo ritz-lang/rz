@@ -9,9 +9,11 @@ scaled by 2 when the frame is at least 640 wide. This is not the kernel
 
 Polls screendumps and, in order, requires a filled splash, a login naming
 harland, a wrong password that stays on that login, the password harland,
-then a terminal, then `echo hi` showing a line `hi` and a prompt. Prints
-`FRAME <seconds>` when the splash is first seen, and `PASS` when the
-terminal has run the line. Exit 0 pass; 1 a phase failed; 3 QEMU could not
+then a terminal, then `echo hi` showing a line `hi` and a prompt, then
+/test/numbered printing `line 1` to `line 200`, then Shift+PgUp, typed as
+the tty's escape sequence, showing an earlier line and not the last.
+Prints `FRAME <seconds>` when the splash is first seen, and `PASS` when the
+scrollback has shown the earlier line. Exit 0 pass; 1 a phase failed; 3 QEMU could not
 be started.
 """
 
@@ -49,6 +51,12 @@ EXIT_SETUP = 3
 WRONG = "n o p e ret"
 PASSWORD = "h a r l a n d ret"
 ECHO = "e c h o spc h i ret"
+NUMBERED_COUNT = 200
+NUMBERED = "slash t e s t slash n u m b e r e d spc 2 0 0 ret"
+# Shift+PgUp as the tty sends it, ESC [ 5 ; 2 ~, then the line end that
+# hands the line to the session.
+SCROLL_UP = "esc bracket_left 5 semicolon 2 shift-grave_accent ret"
+NUMBERED_LINE = re.compile(r"line (\d+)")
 
 
 def load_font(src: Path = FONT_SRC) -> tuple[int, int, int, dict[bytes, str]]:
@@ -187,6 +195,34 @@ def echo_done(lines: list[str]) -> bool:
     )
 
 
+def numbered_lines(lines: list[str]) -> list[int]:
+    """The numbers of the `line N` rows on the screen."""
+    found = []
+    for line in lines:
+        m = NUMBERED_LINE.fullmatch(line)
+        if m is not None:
+            found.append(int(m.group(1)))
+    return found
+
+
+def numbered_done(lines: list[str]) -> bool:
+    return NUMBERED_COUNT in numbered_lines(lines) and lines_end_at_prompt(lines)
+
+
+def lines_end_at_prompt(lines: list[str]) -> bool:
+    shown = [line for line in lines if line]
+    return bool(shown) and shown[-1].startswith("rzsh>")
+
+
+def scrolled_back(lines: list[str], lowest_live: int) -> int | None:
+    """The earlier line the viewport shows once scrolled up: one below the
+    lowest the live screen held, with the last line gone. None until then."""
+    seen = numbered_lines(lines)
+    if not seen or NUMBERED_COUNT in seen or min(seen) >= lowest_live:
+        return None
+    return min(seen)
+
+
 def sample_text(width: int, height: int, rgb: bytes) -> str:
     c = pixel(rgb, width, 0, 0)
     m = pixel(rgb, width, width // 2, height // 2)
@@ -219,6 +255,7 @@ def watch(args: argparse.Namespace) -> int:
 
     deadline = start + args.timeout
     phase = "splash"
+    lowest_live = 0
     why = "timeout"
     rc = EXIT_FAIL
     qmp = None
@@ -270,9 +307,27 @@ def watch(args: argparse.Namespace) -> int:
                     phase = "echo"
                 time.sleep(0.1)
                 continue
-            if phase == "echo" and echo_done(lines):
-                save(shots, "echo", shot, text)
-                print("ECHO")
+            if phase == "echo":
+                if echo_done(lines):
+                    save(shots, "echo", shot, text)
+                    print("ECHO")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(NUMBERED))
+                    phase = "numbered"
+                time.sleep(0.1)
+                continue
+            if phase == "numbered":
+                if numbered_done(lines):
+                    save(shots, "numbered", shot, text)
+                    lowest_live = min(numbered_lines(lines))
+                    print(f"NUMBERED lowest on screen: line {lowest_live}")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(SCROLL_UP))
+                    phase = "scrollback"
+                time.sleep(0.1)
+                continue
+            earlier = scrolled_back(lines, lowest_live)
+            if phase == "scrollback" and earlier is not None:
+                save(shots, "scrollback", shot, text)
+                print(f"SCROLLBACK line {earlier}")
                 print("PASS")
                 rc = 0
                 why = "pass"
