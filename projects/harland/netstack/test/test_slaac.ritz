@@ -1,0 +1,616 @@
+# Harland netstack: IPv6 address configuration (RFC 4862, RFC 4291, RFC 7217)
+#
+# Link-local formation and stable identifiers, DAD success and conflict, an
+# advertisement's two prefixes walking preferred -> deprecated -> expired, a
+# withdrawn and a changed prefix, RFC 7217 stability across reboots, a
+# hostile advertisement (bad option length, zero lifetime, 100 prefixes)
+# staying bounded, RDNSS/DNSSL reaching the DNS lease, and the RFC 6724
+# source address for a destination.
+
+import ritzlib.net_addr { Ipv6Addr }
+import ritzlib.option { Option }
+
+import netstack.bytes { be16_put }
+import netstack.ethernet { MacAddr }
+import netstack.icmpv6 { icmpv6_checksum }
+import netstack.mcast { ALL_ROUTERS, solicited_node }
+import netstack.ndp {
+    NDP_HOP_LIMIT, DnsslOption, NdpDrop, NdpMessage, NdpOptions, NdpOption,
+    PrefixFlags, PrefixInformation, RdnsOption, RouterFlags, RouterPreference,
+    ndp_parse,
+}
+import netstack.slaac {
+    DnsLease, SLAAC_MAX_ADDRESSES, SLAAC_MAX_RTR_SOLICITATIONS,
+    SLAAC_RETRANS_TIMER_MS, SLAAC_RTR_SOLICITATION_INTERVAL_MS, Slaac,
+    SlaacConfig, SlaacError, SlaacIid, SlaacOutcome, SlaacPrefixUpdate,
+    SlaacRng, SlaacState, slaac_accept_ra, slaac_start,
+}
+
+fn our_mac() -> MacAddr
+    [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]
+
+fn secret_a() -> [16]u8
+    [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
+     0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x00]
+
+fn secret_b() -> [16]u8
+    [0x12, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
+     0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x00]
+
+fn default_config() -> SlaacConfig
+    SlaacConfig.new(our_mac(), secret_a(), 0)
+
+fn addr(segments: [8]u16) -> Ipv6Addr
+    Ipv6Addr.from_segments(segments)
+
+fn unspecified() -> Ipv6Addr
+    addr([0, 0, 0, 0, 0, 0, 0, 0])
+
+fn prefix_a_segments() -> [8]u16
+    [0x2001, 0x0DB8, 0, 1, 0, 0, 0, 0]
+
+fn prefix_b_segments() -> [8]u16
+    [0x2001, 0x0DB8, 0, 2, 0, 0, 0, 0]
+
+fn prefix_info(segments: [8]u16, prefix_len: u8, on_link: bool, autonomous: bool,
+               valid: u32, preferred: u32) -> PrefixInformation
+    PrefixInformation {
+        prefix: addr(segments),
+        prefix_len: prefix_len,
+        flags: PrefixFlags { on_link: on_link, autonomous: autonomous },
+        valid_lifetime: valid,
+        preferred_lifetime: preferred,
+    }
+
+fn prefix_a() -> PrefixInformation
+    prefix_info(prefix_a_segments(), 64, true, true, 300, 100)
+
+fn prefix_b() -> PrefixInformation
+    prefix_info(prefix_b_segments(), 64, true, true, 400, 200)
+
+fn router_flags() -> RouterFlags
+    RouterFlags {
+        managed: false,
+        other: false,
+        home_agent: false,
+        preference: RouterPreference.Medium,
+    }
+
+fn ra_message(options: NdpOptions) -> NdpMessage
+    NdpMessage.RouterAdvertisement {
+        cur_hop_limit: 64,
+        flags: router_flags(),
+        router_lifetime: 1800,
+        reachable_time: 30000,
+        retrans_timer: 1000,
+        options: options,
+    }
+
+# A fixed value for the delay draw, so a test can name the deadline.
+struct FixedRng
+    value: u32
+
+impl SlaacRng for FixedRng
+    fn next_u32(self: @&FixedRng) -> u32
+        self.value
+
+# The DNS lease's memory of the last RDNSS and DNSSL option it saw.
+struct FakeDns
+    rdnss: i64
+    dnssl: i64
+    lifetime: u32
+    servers: i64
+    names: i64
+
+impl DnsLease for FakeDns
+    fn set_rdnss(self: @&FakeDns, option: @RdnsOption)
+        self.rdnss += 1
+        self.lifetime = option.lifetime
+        self.servers = option.len()
+
+    fn set_dnssl(self: @&FakeDns, option: @DnsslOption)
+        self.dnssl += 1
+        self.lifetime = option.lifetime
+        self.names = option.len()
+
+[[test_helper]]
+fn started(s: @&Slaac, now: u64)
+    var rng: FixedRng = FixedRng { value: 0 }
+    match slaac_start<FixedRng>(s, now, @&rng)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the link-local address fits the table"
+
+# With the default one DAD solicitation, send every due probe and run the
+# retransmit timer once, which completes DAD for every tentative address.
+[[test_helper]]
+fn complete_dad(s: @&Slaac, now: u64)
+    loop
+        match s.next_probe(now)
+            Some(p) =>
+                assert s.probe_sent(@p.target, now), "a probe belongs to a tentative address"
+            None => break
+    s.tick(now + SLAAC_RETRANS_TIMER_MS)
+
+[[test_helper]]
+fn addr_at(s: @Slaac, index: i64) -> Ipv6Addr
+    match s.get(index)
+        Some(a) => a.addr
+        None =>
+            assert false, "an address at this index"
+            unspecified()
+
+[[test_helper]]
+fn state_of(s: @Slaac, a: Ipv6Addr) -> SlaacState
+    match s.find(@a)
+        Some(configured) => configured.state
+        None =>
+            assert false, "the address is configured"
+            SlaacState.Duplicate
+
+[[test_helper]]
+fn accepted(s: @&Slaac, info: PrefixInformation, now: u64) -> SlaacPrefixUpdate
+    match s.accept_prefix(@info, now)
+        Ok(update) => update
+        Err(_) =>
+            assert false, "the prefix is accepted"
+            SlaacPrefixUpdate.Ignored
+
+[[test_helper]]
+fn rejected(s: @&Slaac, info: PrefixInformation, now: u64) -> SlaacError
+    match s.accept_prefix(@info, now)
+        Ok(_) =>
+            assert false, "the prefix is rejected"
+            SlaacError.Full
+        Err(e) => e
+
+[[test_helper]]
+fn ra_with(prefixes: [PrefixInformation]) -> NdpMessage
+    var options: NdpOptions = NdpOptions.new()
+    for i in 0..prefixes.len
+        match options.push(NdpOption.PrefixInformation(prefixes[i]))
+            Ok(_) => pass
+            Err(_) =>
+                assert false, "the options list has room"
+    ra_message(options)
+
+[[test_helper]]
+fn apply_ra(s: @&Slaac, ra: NdpMessage, now: u64, dns: @&FakeDns) -> SlaacOutcome
+    match slaac_accept_ra<FakeDns>(s, @ra, now, dns)
+        Ok(outcome) => outcome
+        Err(_) =>
+            assert false, "a router advertisement is accepted"
+            SlaacOutcome { prefixes: 0 }
+
+# ---------------------------------------------------------------------------
+# Link-local formation and transparent identifiers
+# ---------------------------------------------------------------------------
+
+[[test]]
+fn test_link_local_eui64_forms_from_the_mac() -> i32
+    var config: SlaacConfig = SlaacConfig.new(our_mac(), secret_a(), 0)
+    config.iid = SlaacIid.Eui64
+    var s: Slaac = Slaac.new(config)
+    started(@&s, 0)
+    let want: Ipv6Addr = addr([0xFE80, 0, 0, 0, 0x5054, 0x00FF, 0xFE12, 0x3456])
+    assert addr_at(@s, 0).equals(@want), "fe80::5054:ff:fe12:3456 from the MAC"
+    assert s.len() == 1, "the link-local address is the only one"
+    0
+
+[[test]]
+fn test_stable_iid_is_the_same_across_reboots() -> i32
+    var first: Slaac = Slaac.new(default_config())
+    var second: Slaac = Slaac.new(default_config())
+    started(@&first, 0)
+    started(@&second, 0)
+    let a: Ipv6Addr = addr_at(@first, 0)
+    let b: Ipv6Addr = addr_at(@second, 0)
+    assert a.equals(@b), "the same secret gives the same link-local address"
+    0
+
+[[test]]
+fn test_stable_iid_changes_with_the_secret() -> i32
+    var other: SlaacConfig = SlaacConfig.new(our_mac(), secret_b(), 0)
+    var first: Slaac = Slaac.new(default_config())
+    var second: Slaac = Slaac.new(other)
+    started(@&first, 0)
+    started(@&second, 0)
+    let a: Ipv6Addr = addr_at(@first, 0)
+    let b: Ipv6Addr = addr_at(@second, 0)
+    assert not a.equals(@b), "a new secret gives another link-local address"
+    0
+
+[[test]]
+fn test_stable_iid_is_reproducible_for_a_global_prefix() -> i32
+    var config: SlaacConfig = default_config()
+    config.dad_transmits = 0
+    var first: Slaac = Slaac.new(config)
+    var second: Slaac = Slaac.new(config)
+    started(@&first, 0)
+    started(@&second, 0)
+    assert accepted(@&first, prefix_a(), 100) == SlaacPrefixUpdate.Formed, "formed"
+    assert accepted(@&second, prefix_a(), 100) == SlaacPrefixUpdate.Formed, "formed"
+    let a: Ipv6Addr = addr_at(@first, 1)
+    let b: Ipv6Addr = addr_at(@second, 1)
+    assert a.equals(@b), "the same secret gives the same global address"
+
+    var changed: SlaacConfig = SlaacConfig.new(our_mac(), secret_b(), 0)
+    changed.dad_transmits = 0
+    var third: Slaac = Slaac.new(changed)
+    started(@&third, 0)
+    assert accepted(@&third, prefix_a(), 100) == SlaacPrefixUpdate.Formed, "formed"
+    let c: Ipv6Addr = addr_at(@third, 1)
+    assert not a.equals(@c), "a new secret gives another global address"
+    0
+
+# ---------------------------------------------------------------------------
+# Duplicate Address Detection
+# ---------------------------------------------------------------------------
+
+[[test]]
+fn test_dad_probes_the_solicited_node_group_then_prefers() -> i32
+    var s: Slaac = Slaac.new(default_config())
+    started(@&s, 100)
+    let ll: Ipv6Addr = addr_at(@s, 0)
+    match s.next_probe(100)
+        Some(p) =>
+            assert p.target.equals(@ll), "the tentative address is the target"
+            assert p.destination.equals(@solicited_node(@ll)), "the solicited-node group"
+        None =>
+            assert false, "a probe is waiting"
+    assert state_of(@s, ll) == SlaacState.Tentative, "DAD is running"
+    assert s.probe_sent(@ll, 100), "the probe goes out"
+    assert not s.probe_sent(@ll, 100), "one solicitation is all DAD sends"
+    s.tick(100 + SLAAC_RETRANS_TIMER_MS - 1)
+    assert state_of(@s, ll) == SlaacState.Tentative, "not before the retransmit timer"
+    s.tick(100 + SLAAC_RETRANS_TIMER_MS)
+    assert state_of(@s, ll) == SlaacState.Preferred, "no duplicate, so preferred"
+    0
+
+[[test]]
+fn test_dad_sends_each_configured_transmit_then_completes() -> i32
+    var config: SlaacConfig = default_config()
+    config.dad_transmits = 2
+    var s: Slaac = Slaac.new(config)
+    started(@&s, 0)
+    let ll: Ipv6Addr = addr_at(@s, 0)
+    assert s.probe_sent(@ll, 0), "the first solicitation"
+    assert s.next_probe(0).is_none(), "the second waits for the timer"
+    assert s.next_probe(SLAAC_RETRANS_TIMER_MS).is_some(), "the second is due"
+    assert s.probe_sent(@ll, SLAAC_RETRANS_TIMER_MS), "the second solicitation"
+    s.tick(2 * SLAAC_RETRANS_TIMER_MS - 1)
+    assert state_of(@s, ll) == SlaacState.Tentative, "the timer runs after the last"
+    s.tick(2 * SLAAC_RETRANS_TIMER_MS)
+    assert state_of(@s, ll) == SlaacState.Preferred, "DAD finished"
+    0
+
+[[test]]
+fn test_dad_duplicate_disables_the_address() -> i32
+    var s: Slaac = Slaac.new(default_config())
+    started(@&s, 0)
+    let ll: Ipv6Addr = addr_at(@s, 0)
+    assert s.on_dad_conflict(@ll), "the tentative address is a duplicate"
+    s.tick(SLAAC_RETRANS_TIMER_MS)
+    assert state_of(@s, ll) == SlaacState.Duplicate, "a duplicate stays disabled"
+    let destination: Ipv6Addr = addr([0xFE80, 0, 0, 0, 0, 0, 0, 1])
+    assert s.pick_source(@destination, SLAAC_RETRANS_TIMER_MS).is_none(), "never a source"
+    let other: Ipv6Addr = addr([0xFE80, 0, 0, 0, 0, 0, 0, 2])
+    assert not s.on_dad_conflict(@other), "only a tentative address conflicts"
+    0
+
+# ---------------------------------------------------------------------------
+# Router advertisement prefixes
+# ---------------------------------------------------------------------------
+
+[[test]]
+fn test_ra_prefixes_prefer_deprecate_then_expire() -> i32
+    var s: Slaac = Slaac.new(default_config())
+    started(@&s, 0)
+    complete_dad(@&s, 0)
+    var dns: FakeDns
+    let prefixes: [2]PrefixInformation = [prefix_a(), prefix_b()]
+    let ra: NdpMessage = ra_with(@prefixes)
+    let now: u64 = 2000
+    let outcome: SlaacOutcome = apply_ra(@&s, ra, now, @&dns)
+    assert outcome.prefixes == 2, "two prefix options"
+    assert outcome.formed == 2, "two addresses"
+    assert s.len() == 3, "link-local and both prefixes"
+    complete_dad(@&s, now)
+
+    let a: Ipv6Addr = addr_at(@s, 1)
+    let b: Ipv6Addr = addr_at(@s, 2)
+    assert state_of(@s, a) == SlaacState.Preferred, "A is preferred"
+    assert state_of(@s, b) == SlaacState.Preferred, "B is preferred"
+
+    s.tick(now + 100 * 1000)
+    assert state_of(@s, a) == SlaacState.Deprecated, "A deprecates at its preferred lifetime"
+    assert state_of(@s, b) == SlaacState.Preferred, "B still preferred"
+    assert s.find(@a).is_some(), "a deprecated address is still configured"
+
+    s.tick(now + 300 * 1000)
+    assert s.find(@a).is_none(), "A expires at its valid lifetime"
+    assert state_of(@s, b) == SlaacState.Deprecated, "B deprecates next"
+    assert s.len() == 2, "the link-local and B"
+
+    s.tick(now + 400 * 1000)
+    assert s.find(@b).is_none(), "B expires at its valid lifetime"
+    assert s.len() == 1, "the link-local alone remains"
+    0
+
+[[test]]
+fn test_withdrawn_prefix_removes_its_address() -> i32
+    var s: Slaac = Slaac.new(default_config())
+    started(@&s, 0)
+    complete_dad(@&s, 0)
+    assert accepted(@&s, prefix_a(), 1000) == SlaacPrefixUpdate.Formed, "formed"
+    complete_dad(@&s, 1000)
+    let a: Ipv6Addr = addr_at(@s, 1)
+    assert s.len() == 2, "the link-local and the prefix"
+    let gone: PrefixInformation = prefix_info(prefix_a_segments(), 64, true, true, 0, 0)
+    assert accepted(@&s, gone, 2000) == SlaacPrefixUpdate.Withdrawn, "withdrawn"
+    assert s.find(@a).is_none(), "its address is gone"
+    assert s.len() == 1, "the link-local alone remains"
+
+    let absent: PrefixInformation = prefix_info(prefix_a_segments(), 64, true, true, 0, 0)
+    assert accepted(@&s, absent, 3000) == SlaacPrefixUpdate.Ignored, "nothing to withdraw"
+    0
+
+[[test]]
+fn test_prefix_change_forms_the_new_address_and_keeps_the_old() -> i32
+    var s: Slaac = Slaac.new(default_config())
+    started(@&s, 0)
+    complete_dad(@&s, 0)
+    assert accepted(@&s, prefix_a(), 1000) == SlaacPrefixUpdate.Formed, "A formed"
+    assert accepted(@&s, prefix_b(), 2000) == SlaacPrefixUpdate.Formed, "B formed"
+    complete_dad(@&s, 2000)
+    let a: Ipv6Addr = addr_at(@s, 1)
+    let b: Ipv6Addr = addr_at(@s, 2)
+    assert not a.equals(@b), "a changed prefix gives another address"
+    let gone: PrefixInformation = prefix_info(prefix_a_segments(), 64, true, true, 0, 0)
+    assert accepted(@&s, gone, 3000) == SlaacPrefixUpdate.Withdrawn, "A withdrawn"
+    assert s.find(@a).is_none(), "A's address is gone"
+    assert s.find(@b).is_some(), "B's address stays"
+    0
+
+[[test]]
+fn test_a_refreshed_prefix_keeps_one_address() -> i32
+    var s: Slaac = Slaac.new(default_config())
+    started(@&s, 0)
+    complete_dad(@&s, 0)
+    assert accepted(@&s, prefix_a(), 1000) == SlaacPrefixUpdate.Formed, "formed"
+    let a: Ipv6Addr = addr_at(@s, 1)
+    let refreshed: PrefixInformation = prefix_info(prefix_a_segments(), 64, false, true, 600, 300)
+    assert accepted(@&s, refreshed, 2000) == SlaacPrefixUpdate.Refreshed, "refreshed"
+    assert s.len() == 2, "no second address for the same prefix"
+    match s.find(@a)
+        Some(configured) =>
+            assert not configured.on_link, "the L flag is carried"
+            assert configured.valid_until == 2000 + 600 * 1000, "the new valid lifetime"
+            assert configured.preferred_until == 2000 + 300 * 1000, "the new preferred lifetime"
+        None =>
+            assert false, "the address remains"
+    0
+
+[[test]]
+fn test_infinite_lifetimes_never_expire() -> i32
+    var s: Slaac = Slaac.new(default_config())
+    started(@&s, 0)
+    complete_dad(@&s, 0)
+    let forever: PrefixInformation = prefix_info(
+        prefix_a_segments(), 64, true, true, 0xFFFF_FFFF, 0xFFFF_FFFF)
+    assert accepted(@&s, forever, 1000) == SlaacPrefixUpdate.Formed, "formed"
+    complete_dad(@&s, 1000)
+    let a: Ipv6Addr = addr_at(@s, 1)
+    s.tick(1_000_000_000_000)
+    assert s.find(@a).is_some(), "an infinite lifetime does not expire"
+    assert state_of(@s, a) == SlaacState.Preferred, "still preferred"
+    0
+
+# ---------------------------------------------------------------------------
+# Hostile and malformed options stay bounded
+# ---------------------------------------------------------------------------
+
+[[test]]
+fn test_prefix_options_outside_the_autonomous_form_are_ignored() -> i32
+    var s: Slaac = Slaac.new(default_config())
+    started(@&s, 0)
+    let no_autonomous: PrefixInformation = prefix_info(
+        prefix_a_segments(), 64, true, false, 300, 100)
+    assert accepted(@&s, no_autonomous, 100) == SlaacPrefixUpdate.Ignored, "A clear: no address"
+    let wrong_length: PrefixInformation = prefix_info(prefix_a_segments(), 48, true, true, 300, 100)
+    assert accepted(@&s, wrong_length, 100) == SlaacPrefixUpdate.Ignored, "only a /64 forms"
+    let bad_lifetimes: PrefixInformation = prefix_info(
+        prefix_a_segments(), 64, true, true, 100, 200)
+    assert accepted(@&s, bad_lifetimes, 100) == SlaacPrefixUpdate.Ignored, "preferred > valid"
+    assert s.len() == 1, "none of them formed an address"
+    0
+
+[[test]]
+fn test_malformed_prefixes_are_rejected() -> i32
+    var s: Slaac = Slaac.new(default_config())
+    started(@&s, 0)
+    let long: PrefixInformation = prefix_info(prefix_a_segments(), 129, true, true, 300, 100)
+    assert rejected(@&s, long, 100) == SlaacError.BadPrefixLength, "over 128 bits"
+    let link_local: PrefixInformation = prefix_info(
+        [0xFE80, 0, 0, 0, 0, 0, 0, 0], 64, true, true, 300, 100)
+    assert rejected(@&s, link_local, 100) == SlaacError.LinkLocalPrefix, "fe80::/10"
+    let multicast: PrefixInformation = prefix_info(
+        [0xFF02, 0, 0, 0, 0, 0, 0, 0], 64, true, true, 300, 100)
+    assert rejected(@&s, multicast, 100) == SlaacError.NotUnicastPrefix, "multicast"
+    let none: PrefixInformation = prefix_info([0, 0, 0, 0, 0, 0, 0, 0], 64, true, true, 300, 100)
+    assert rejected(@&s, none, 100) == SlaacError.NotUnicastPrefix, "unspecified"
+    assert s.len() == 1, "nothing malformed formed an address"
+    0
+
+[[test]]
+fn test_a_hundred_prefixes_stay_at_the_table_cap() -> i32
+    var s: Slaac = Slaac.new(default_config())
+    started(@&s, 0)
+    var accepted_count: i64 = 0
+    for i in 0..100
+        let info: PrefixInformation = prefix_info(
+            [0x2001, 0x0DB8, i as u16, 0, 0, 0, 0, 0], 64, true, true, 1000, 500)
+        match s.accept_prefix(@info, 100)
+            Ok(_) =>
+                accepted_count += 1
+            Err(e) =>
+                assert e == SlaacError.Full, "the only refusal is a full table"
+    assert s.len() == SLAAC_MAX_ADDRESSES, "the table stays at its cap"
+    assert accepted_count == SLAAC_MAX_ADDRESSES - 1, "the link-local address took a slot"
+    assert s.dropped() == 100 - accepted_count, "every refused prefix is counted"
+    0
+
+[[test]]
+fn test_a_bad_option_length_never_reaches_configuration() -> i32
+    var s: Slaac = Slaac.new(default_config())
+    started(@&s, 0)
+    complete_dad(@&s, 0)
+    let before: i64 = s.len()
+
+    var buf: [24]u8 = [0; 24]
+    let msg: [u8] = @buf
+    msg[0] = 134                     # Router Advertisement
+    msg[4] = 64                      # cur hop limit
+    msg[16] = 3                      # prefix information option
+    msg[17] = 0                      # its length field must not be zero
+    let src: Ipv6Addr = addr([0xFE80, 0, 0, 0, 0, 0, 0, 1])
+    let dst: Ipv6Addr = addr([0xFF02, 0, 0, 0, 0, 0, 0, 1])
+    be16_put(msg, 2, icmpv6_checksum(@src, @dst, msg))
+    match ndp_parse(NDP_HOP_LIMIT, @src, @dst, msg)
+        Err(why) =>
+            assert why == NdpDrop.OptionLength, "the codec rejects it"
+        Ok(_) =>
+            assert false, "a zero option length does not parse"
+    assert s.len() == before, "the address table did not move"
+    0
+
+# ---------------------------------------------------------------------------
+# DNS options and non-advertisements
+# ---------------------------------------------------------------------------
+
+[[test]]
+fn test_ra_hands_rdnss_and_dnssl_to_the_dns_lease() -> i32
+    var s: Slaac = Slaac.new(default_config())
+    started(@&s, 0)
+    complete_dad(@&s, 0)
+    var dns: FakeDns
+
+    var options: NdpOptions = NdpOptions.new()
+    match options.push(NdpOption.PrefixInformation(prefix_a()))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the options list has room"
+    var rdns: RdnsOption = RdnsOption.new(600)
+    let server1: Ipv6Addr = addr([0x2001, 0x0DB8, 0, 3, 0, 0, 0, 3])
+    let server2: Ipv6Addr = addr([0x2001, 0x0DB8, 0, 3, 0, 0, 0, 4])
+    match rdns.add_server(server1)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "room for the first server"
+    match rdns.add_server(server2)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "room for the second server"
+    match options.push(NdpOption.Rdns(rdns))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "room for the RDNSS option"
+    var names: [3]u8 = [1, 'a', 0]
+    let dnssl: DnsslOption = DnsslOption.with_names(600, @names)
+    match options.push(NdpOption.Dnssl(dnssl))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "room for the DNSSL option"
+
+    let outcome: SlaacOutcome = apply_ra(@&s, ra_message(options), 1000, @&dns)
+    assert outcome.rdnss == 1 and dns.rdnss == 1, "one RDNSS option reached the lease"
+    assert dns.servers == 2, "both servers"
+    assert dns.lifetime == 600, "its lifetime"
+    assert outcome.dnssl == 1 and dns.dnssl == 1, "one DNSSL option reached the lease"
+    assert dns.names == 1, "one search name"
+    0
+
+[[test]]
+fn test_a_message_that_is_not_an_advertisement_is_refused() -> i32
+    var s: Slaac = Slaac.new(default_config())
+    started(@&s, 0)
+    var dns: FakeDns
+    let rs: NdpMessage = NdpMessage.RouterSolicitation { options: NdpOptions.new() }
+    match slaac_accept_ra<FakeDns>(@&s, @rs, 0, @&dns)
+        Err(e) =>
+            assert e == SlaacError.NotRouterAdvertisement, "a router solicitation"
+        Ok(_) =>
+            assert false, "only an advertisement configures addresses"
+    0
+
+# ---------------------------------------------------------------------------
+# Source address selection and router solicitations
+# ---------------------------------------------------------------------------
+
+[[test]]
+fn test_pick_source_uses_rfc_6724_over_the_usable_addresses() -> i32
+    var s: Slaac = Slaac.new(default_config())
+    started(@&s, 0)
+    complete_dad(@&s, 0)
+    assert accepted(@&s, prefix_a(), 1000) == SlaacPrefixUpdate.Formed, "A formed"
+    assert accepted(@&s, prefix_b(), 1000) == SlaacPrefixUpdate.Formed, "B formed"
+    complete_dad(@&s, 1000)
+    let ll: Ipv6Addr = addr_at(@s, 0)
+    let a: Ipv6Addr = addr_at(@s, 1)
+    let b: Ipv6Addr = addr_at(@s, 2)
+
+    let in_a: Ipv6Addr = addr([0x2001, 0x0DB8, 0, 1, 0, 0, 0, 5])
+    match s.pick_source(@in_a, 2000)
+        Some(chosen) =>
+            assert chosen.equals(@a), "the address sharing A's prefix"
+        None =>
+            assert false, "a global source exists"
+
+    let link_dest: Ipv6Addr = addr([0xFE80, 0, 0, 0, 0, 0, 0, 1])
+    match s.pick_source(@link_dest, 2000)
+        Some(chosen) =>
+            assert chosen.equals(@ll), "a link-local destination uses the link-local source"
+        None =>
+            assert false, "a link-local source exists"
+
+    s.tick(1000 + 150 * 1000)
+    match s.pick_source(@in_a, 1000 + 150 * 1000)
+        Some(chosen) =>
+            assert chosen.equals(@b), "a preferred source beats a deprecated one"
+        None =>
+            assert false, "a usable global source exists"
+    0
+
+[[test]]
+fn test_pick_source_never_offers_a_tentative_address() -> i32
+    var s: Slaac = Slaac.new(default_config())
+    started(@&s, 0)
+    let destination: Ipv6Addr = addr([0x2001, 0x0DB8, 0, 1, 0, 0, 0, 1])
+    assert s.pick_source(@destination, 0).is_none(), "the link-local address is tentative"
+    0
+
+[[test]]
+fn test_router_solicitations_are_delayed_and_bounded() -> i32
+    var rng: FixedRng = FixedRng { value: 500 }
+    var s: Slaac = Slaac.new(default_config())
+    match slaac_start<FixedRng>(@&s, 0, @&rng)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the link-local address fits"
+    assert s.next_router_solicitation(499).is_none(), "before the random delay"
+    match s.next_router_solicitation(500)
+        Some(rs) =>
+            assert rs.destination.equals(@ALL_ROUTERS), "sent to all routers"
+        None =>
+            assert false, "due at the delay"
+    assert s.router_solicitation_sent(500), "the first solicitation"
+    let second_due: u64 = 500 + SLAAC_RTR_SOLICITATION_INTERVAL_MS
+    assert s.next_router_solicitation(second_due - 1).is_none(), "not yet"
+    var now: u64 = 500
+    for _ in 1..(SLAAC_MAX_RTR_SOLICITATIONS as i64)
+        now = now + SLAAC_RTR_SOLICITATION_INTERVAL_MS
+        assert s.router_solicitation_sent(now), "the solicitation is due"
+    let fourth_due: u64 = now + SLAAC_RTR_SOLICITATION_INTERVAL_MS
+    assert s.next_router_solicitation(fourth_due).is_none(), "no fourth"
+    assert not s.router_solicitation_sent(fourth_due), "the limit holds"
+    0

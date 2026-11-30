@@ -1,0 +1,628 @@
+# Harland netstack: IPv6 address configuration (RFC 4862 SLAAC, RFC 4291
+# address formation, RFC 7217 stable interface identifiers)
+#
+# Sans-IO and heap-free: a fixed table owns the addresses, every transition
+# is a function of the caller's monotonic milliseconds, and the random delay
+# before the first router solicitation comes from an injected SlaacRng. The
+# caller drives DAD: next_probe names the neighbor solicitation to send,
+# probe_sent records that it went out, and on_dad_conflict marks a tentative
+# address duplicate when its neighbor advertisement arrives. A duplicate is
+# disabled, never used and never handed out as a source.
+#
+# A router advertisement is the landed NdpMessage. Its prefix options form
+# link-local-independent addresses (only a /64, the RFC 4862 autonomous
+# form), their valid and preferred lifetimes drive preferred -> deprecated
+# -> expired, a zero valid lifetime withdraws the prefix and its addresses,
+# and the L and A flags are carried. RDNSS and DNSSL options go to an
+# injected DnsLease, so this module names the hook and does not import DNS.
+#
+# Source selection is RFC 6724 over the addresses currently usable: a
+# tentative or duplicate address is never offered, a deprecated one is
+# offered behind a preferred one, and the caller gets the address, not an
+# index. Nothing here allocates per packet and no length comes from the wire
+# unchecked: a prefix option is bounded by the codec before it arrives here.
+
+import ritzlib.net_addr { IpAddr, Ipv6Addr }
+import ritzlib.option { Option }
+import ritzlib.siphash { siphash24 }
+
+import netstack.addr_select {
+    Destination, Source, scope_of, select_source,
+}
+import netstack.ethernet { MacAddr }
+import netstack.mcast { ALL_ROUTERS, solicited_node }
+import netstack.ndp {
+    DnsslOption, NdpMessage, NdpOption, NdpOptions, PrefixInformation,
+    RdnsOption,
+}
+
+# The address table: enough for the link-local address and the prefixes of a
+# few routers, small enough to live in a static.
+pub const SLAAC_MAX_ADDRESSES: i64 = 16
+
+# RFC 4862 section 5.1's DupAddrDetectTransmits default and the RetransTimer
+# a router advertisement overrides for its own link.
+pub const SLAAC_DAD_TRANSMITS: u8 = 1
+pub const SLAAC_RETRANS_TIMER_MS: u64 = 1000
+
+# RFC 4861 section 6.3.7: at most three solicitations, the first after a
+# random delay bounded by MAX_RTR_SOLICITATION_DELAY.
+pub const SLAAC_MAX_RTR_SOLICITATIONS: i32 = 3
+pub const SLAAC_MAX_RTR_SOLICITATION_DELAY_MS: u64 = 1000
+pub const SLAAC_RTR_SOLICITATION_INTERVAL_MS: u64 = 4000
+
+# RFC 4291 section 2.5.3: the address this module forms is a 64-bit prefix
+# followed by a 64-bit interface identifier.
+pub const SLAAC_PREFIX_LEN: u8 = 64
+
+# A lifetime field of all ones means infinity (RFC 4861 section 4.6.2).
+pub const SLAAC_INFINITE_MS: u64 = 0xFFFF_FFFF_FFFF_FFFF
+const LIFETIME_INFINITE_S: u32 = 0xFFFF_FFFF
+const MS_PER_SECOND: u64 = 1000
+
+# How the interface identifier is formed.
+pub enum SlaacIid
+    Eui64                       # the MAC, RFC 4291 appendix A
+    Stable                      # RFC 7217, keyed by the host secret
+
+# Where an address came from.
+pub enum SlaacSource
+    LinkLocal
+    RouterAdvertisement
+
+# Where an address is in its life. Expired addresses are removed by tick, so
+# they are absent from the table rather than a state.
+pub enum SlaacState
+    Tentative                   # DAD is running; not usable
+    Preferred                   # usable, and preferred for new work
+    Deprecated                  # usable for existing work, not preferred
+    Duplicate                   # DAD failed; disabled
+
+# What a router advertisement did to the address table.
+pub enum SlaacPrefixUpdate
+    Formed
+    Refreshed
+    Withdrawn
+    Ignored                     # not an autonomous /64, or malformed lifetimes
+
+# Why a prefix or a message could not be accepted.
+pub enum SlaacError
+    Full                        # the address table is at SLAAC_MAX_ADDRESSES
+    BadPrefixLength             # a prefix length over 128
+    LinkLocalPrefix             # an advertisement must not name fe80::/10
+    NotUnicastPrefix            # multicast or the unspecified address
+    NotRouterAdvertisement      # a message that carries no prefix options
+
+# The host facts an interface identifier is formed from. The secret is the
+# RFC 7217 secret_key; it never leaves this value.
+pub struct SlaacConfig
+    mac: MacAddr                # the EUI-64 source when iid is Eui64
+    secret: [16]u8              # RFC 7217 secret_key
+    interface: u32              # RFC 7217 Net_Iface; 0 for the only interface
+    iid: SlaacIid
+    dad_transmits: u8           # DupAddrDetectTransmits; 0 disables DAD
+    retrans_timer_ms: u64
+
+impl SlaacConfig
+    # The defaults of RFC 4862 and RFC 7217: a stable identifier keyed by
+    # `secret`, one DAD solicitation, and a one-second retransmit timer.
+    pub fn new(mac: MacAddr, secret: [16]u8, interface: u32) -> SlaacConfig
+        SlaacConfig {
+            mac: mac,
+            secret: secret,
+            interface: interface,
+            iid: SlaacIid.Stable,
+            dad_transmits: SLAAC_DAD_TRANSMITS,
+            retrans_timer_ms: SLAAC_RETRANS_TIMER_MS,
+        }
+
+# One configured address and the timers DAD and the lifetimes run on.
+pub struct SlaacAddress
+    addr: Ipv6Addr
+    prefix_len: u8              # the prefix the address was formed from
+    source: SlaacSource
+    on_link: bool               # the RA's L flag
+    state: SlaacState
+    preferred_until: u64        # SLAAC_INFINITE_MS for the link-local address
+    valid_until: u64
+    dad_sends_left: u8
+    dad_due: u64                # when the next solicitation may go out
+    dad_done: u64               # when the last one's timer ends
+
+impl SlaacAddress
+    # Move this address to its state at `now`; false when it has expired and
+    # the table should drop it.
+    fn advance(self: @&SlaacAddress, now: u64) -> bool
+        match self.state
+            SlaacState.Tentative =>
+                if self.dad_sends_left != 0 or now < self.dad_done
+                    return true
+                if now >= self.valid_until
+                    return false
+                if now < self.preferred_until
+                    self.state = SlaacState.Preferred
+                else
+                    self.state = SlaacState.Deprecated
+                true
+            SlaacState.Preferred =>
+                if now >= self.valid_until
+                    return false
+                if now >= self.preferred_until
+                    self.state = SlaacState.Deprecated
+                true
+            SlaacState.Deprecated =>
+                now < self.valid_until
+            SlaacState.Duplicate =>
+                now < self.valid_until
+
+# One neighbor solicitation a tentative address is waiting on: the address
+# under test and the solicited-node group the packet goes to, from the
+# unspecified source (RFC 4862 section 5.4.2).
+pub struct SlaacProbe
+    target: Ipv6Addr
+    destination: Ipv6Addr       # the target's solicited-node group
+
+# The first router solicitation, sent to the all-routers group.
+pub struct SlaacRouterSolicitation
+    destination: Ipv6Addr
+
+# What one router advertisement added to the table. Every prefix option is
+# counted once, and DNS options are counted as they are handed over.
+pub struct SlaacOutcome
+    prefixes: i64               # prefix information options seen
+    formed: i64
+    refreshed: i64
+    withdrawn: i64
+    ignored: i64                # not an autonomous /64, malformed or full
+    rdnss: i64
+    dnssl: i64
+
+impl SlaacOutcome
+    # Count one accepted prefix update.
+    fn add_prefix(self: @&SlaacOutcome, update: SlaacPrefixUpdate)
+        match update
+            SlaacPrefixUpdate.Formed =>
+                self.formed += 1
+            SlaacPrefixUpdate.Refreshed =>
+                self.refreshed += 1
+            SlaacPrefixUpdate.Withdrawn =>
+                self.withdrawn += 1
+            SlaacPrefixUpdate.Ignored =>
+                self.ignored += 1
+
+    # Count one option's effect.
+    fn add_option(self: @&SlaacOutcome, result: SlaacOptionResult)
+        match result
+            Prefix(update) =>
+                self.prefixes += 1
+                self.add_prefix(update)
+            FailedPrefix =>
+                self.prefixes += 1
+                self.ignored += 1
+            Rdnss =>
+                self.rdnss += 1
+            Dnssl =>
+                self.dnssl += 1
+            Other => pass
+
+# What one option did: a prefix update, a prefix the table refused, a DNS
+# hand-over, or an option configuration does not read.
+enum SlaacOptionResult
+    Prefix(SlaacPrefixUpdate)
+    FailedPrefix
+    Rdnss
+    Dnssl
+    Other
+
+# The DNS lease a router advertisement's RDNSS and DNSSL options go to.
+# netd's lease implements it; this module never imports DNS.
+pub trait DnsLease
+    # Take a recursive DNS server list and its lifetime.
+    fn set_rdnss(self: @&Self, option: @RdnsOption)
+
+    # Take a DNS search list and its lifetime.
+    fn set_dnssl(self: @&Self, option: @DnsslOption)
+
+# A source of the random delay before the first router solicitation. Not a
+# security boundary: RFC 4861 asks only that hosts not synchronise.
+pub trait SlaacRng
+    # The next 32 bits; the delay uses it modulo the RFC 4861 bound.
+    fn next_u32(self: @&Self) -> u32
+
+# The address-configuration state machine for one interface.
+pub struct Slaac
+    config: SlaacConfig
+    count: i64                   # live entries in addresses
+    dropped: i64                 # addresses the table had no room for
+    addresses: [SLAAC_MAX_ADDRESSES]SlaacAddress
+    rs_due: u64                  # when the next solicitation may go out
+    rs_left: i32                 # solicitations left to send
+
+impl Slaac
+    # An empty state machine; slaac_start forms the link-local address.
+    pub fn new(config: SlaacConfig) -> Slaac
+        Slaac { config: config }
+
+    # How many addresses the table holds, expired ones already removed.
+    pub fn len(self: @Slaac) -> i64
+        self.count
+
+    # The address at `index`, or None past the end. A copy: the table keeps
+    # the live one.
+    pub fn get(self: @Slaac, index: i64) -> Option<SlaacAddress>
+        if index < 0 or index >= self.count
+            return None
+        Some(self.addresses[index])
+
+    # The configured address `addr`, or None when it is not in the table.
+    pub fn find(self: @Slaac, addr: @Ipv6Addr) -> Option<SlaacAddress>
+        for i in 0..self.count
+            if self.addresses[i].addr.equals(addr)
+                return Some(self.addresses[i])
+        None
+
+    # How many addresses were refused because the table was full.
+    pub fn dropped(self: @Slaac) -> i64
+        self.dropped
+
+    # The neighbor solicitation a tentative address is waiting on, or None
+    # when every probe is in flight or DAD is done.
+    pub fn next_probe(self: @Slaac, now: u64) -> Option<SlaacProbe>
+        for i in 0..self.count
+            let a: SlaacAddress = self.addresses[i]
+            if a.state == SlaacState.Tentative and a.dad_sends_left > 0 and now >= a.dad_due
+                let target: Ipv6Addr = a.addr
+                return Some(SlaacProbe {
+                    target: target,
+                    destination: solicited_node(@target),
+                })
+        None
+
+    # Record that the probe for `target` went out. False when no tentative
+    # address with that target is waiting to send one.
+    pub fn probe_sent(self: @&Slaac, target: @Ipv6Addr, now: u64) -> bool
+        for i in 0..self.count
+            let a: SlaacAddress = self.addresses[i]
+            if a.state == SlaacState.Tentative and a.dad_sends_left > 0 and a.addr.equals(target)
+                self.addresses[i].dad_sends_left -= 1
+                let due: u64 = add_ms(now, self.config.retrans_timer_ms)
+                if self.addresses[i].dad_sends_left == 0
+                    self.addresses[i].dad_done = due
+                else
+                    self.addresses[i].dad_due = due
+                return true
+        false
+
+    # A neighbor advertisement claimed `target` while it was tentative: the
+    # address is a duplicate, so it is disabled and never used. True when a
+    # tentative address matched.
+    pub fn on_dad_conflict(self: @&Slaac, target: @Ipv6Addr) -> bool
+        for i in 0..self.count
+            if self.addresses[i].state == SlaacState.Tentative and
+                    self.addresses[i].addr.equals(target)
+                self.addresses[i].state = SlaacState.Duplicate
+                self.addresses[i].dad_sends_left = 0
+                return true
+        false
+
+    # The router solicitation due now, or None before the random delay or
+    # after SLAAC_MAX_RTR_SOLICITATIONS have gone out.
+    pub fn next_router_solicitation(self: @Slaac, now: u64) -> Option<SlaacRouterSolicitation>
+        if self.rs_left > 0 and now >= self.rs_due
+            return Some(SlaacRouterSolicitation { destination: ALL_ROUTERS })
+        None
+
+    # Record that the due solicitation went out and schedule the next one
+    # four seconds later, if the limit allows another.
+    pub fn router_solicitation_sent(self: @&Slaac, now: u64) -> bool
+        if self.rs_left <= 0 or now < self.rs_due
+            return false
+        self.rs_left -= 1
+        if self.rs_left > 0
+            self.rs_due = add_ms(now, SLAAC_RTR_SOLICITATION_INTERVAL_MS)
+        true
+
+    # Advance the clocks to `now`: finish DAD, deprecate a preferred address
+    # whose preferred lifetime is spent, and remove expired ones. A
+    # duplicate stays disabled until its valid lifetime ends.
+    pub fn tick(self: @&Slaac, now: u64)
+        var write: i64 = 0
+        for read in 0..self.count
+            var a: SlaacAddress = self.addresses[read]
+            if a.advance(now)
+                self.addresses[write] = a
+                write += 1
+        self.count = write
+
+    # Accept one prefix information option (RFC 4862 section 5.5.3). A held
+    # prefix is refreshed in place; a new autonomous /64 forms an address
+    # and starts DAD; a zero valid lifetime withdraws the prefix and every
+    # address it formed.
+    pub fn accept_prefix(self: @&Slaac, info: @PrefixInformation,
+            now: u64) -> Result<SlaacPrefixUpdate, SlaacError>
+        if info.prefix_len > 128
+            return Err(SlaacError.BadPrefixLength)
+        if info.prefix.is_link_local()
+            return Err(SlaacError.LinkLocalPrefix)
+        if info.prefix.is_multicast() or info.prefix.is_unspecified()
+            return Err(SlaacError.NotUnicastPrefix)
+        if info.preferred_lifetime > info.valid_lifetime
+            return Ok(SlaacPrefixUpdate.Ignored)
+        if info.valid_lifetime == 0
+            return Ok(self.withdraw_prefix(info))
+        if not info.flags.autonomous
+            return Ok(SlaacPrefixUpdate.Ignored)
+        if info.prefix_len != SLAAC_PREFIX_LEN
+            return Ok(SlaacPrefixUpdate.Ignored)
+
+        let valid_until: u64 = lifetime_deadline(now, info.valid_lifetime)
+        let preferred_until: u64 = lifetime_deadline(now, info.preferred_lifetime)
+        for i in 0..self.count
+            let a: SlaacAddress = self.addresses[i]
+            if a.source == SlaacSource.RouterAdvertisement and
+                    a.prefix_len == info.prefix_len and
+                    same_prefix(@a.addr, @info.prefix, a.prefix_len)
+                self.addresses[i].valid_until = valid_until
+                self.addresses[i].preferred_until = preferred_until
+                self.addresses[i].on_link = info.flags.on_link
+                return Ok(SlaacPrefixUpdate.Refreshed)
+
+        if self.count >= SLAAC_MAX_ADDRESSES
+            self.dropped += 1
+            return Err(SlaacError.Full)
+        let addr: Ipv6Addr = address_for_prefix(@info.prefix, @self.config)
+        self.add(
+            addr,
+            info.prefix_len,
+            SlaacSource.RouterAdvertisement,
+            info.flags.on_link,
+            preferred_until,
+            valid_until,
+            now,
+        )
+        Ok(SlaacPrefixUpdate.Formed)
+
+    # The source address RFC 6724 picks for `destination` among the usable
+    # addresses, or None when no address is usable. Call tick first if the
+    # lifetimes moved.
+    pub fn pick_source(self: @Slaac, destination: @Ipv6Addr, now: u64) -> Option<Ipv6Addr>
+        var sources: [SLAAC_MAX_ADDRESSES]Source
+        var n: i64 = 0
+        for i in 0..self.count
+            let a: SlaacAddress = self.addresses[i]
+            if not selectable(@a, now)
+                continue
+            let ip: IpAddr = IpAddr.V6(a.addr)
+            var source: Source = Source.new(ip, scope_of(ip), self.config.interface)
+            source.deprecated = a.state == SlaacState.Deprecated or now >= a.preferred_until
+            sources[n] = source
+            n += 1
+        let dest_ip: IpAddr = IpAddr.V6(*destination)
+        let dest: Destination = Destination.new(dest_ip, scope_of(dest_ip))
+        let candidates: Span<Source> = Span<Source> { ptr: @sources[0], len: n }
+        match select_source(dest, candidates)
+            Some(i) => match sources[i].addr
+                IpAddr.V6(addr) => Some(addr)
+                IpAddr.V4(_) => None
+            None => None
+
+    # Append an address and start its DAD. Table room is the only failure.
+    fn add(self: @&Slaac, addr: Ipv6Addr, prefix_len: u8, source: SlaacSource,
+           on_link: bool, preferred_until: u64, valid_until: u64,
+           now: u64) -> Result<(), SlaacError>
+        if self.count >= SLAAC_MAX_ADDRESSES
+            self.dropped += 1
+            return Err(SlaacError.Full)
+        var a: SlaacAddress
+        a.addr = addr
+        a.prefix_len = prefix_len
+        a.source = source
+        a.on_link = on_link
+        a.state = SlaacState.Tentative
+        a.preferred_until = preferred_until
+        a.valid_until = valid_until
+        a.dad_sends_left = self.config.dad_transmits
+        a.dad_due = now
+        a.dad_done = now
+        self.addresses[self.count] = a
+        self.count += 1
+        Ok(())
+
+    # Remove every address the prefix formed; Withdrawn only when one was
+    # there to remove.
+    fn withdraw_prefix(self: @&Slaac, info: @PrefixInformation) -> SlaacPrefixUpdate
+        var removed: bool = false
+        var write: i64 = 0
+        for read in 0..self.count
+            let a: SlaacAddress = self.addresses[read]
+            let gone: bool = a.source == SlaacSource.RouterAdvertisement and
+                a.prefix_len == info.prefix_len and
+                same_prefix(@a.addr, @info.prefix, a.prefix_len)
+            if gone
+                removed = true
+            else
+                if write != read
+                    self.addresses[write] = a
+                write += 1
+        self.count = write
+        if removed
+            SlaacPrefixUpdate.Withdrawn
+        else
+            SlaacPrefixUpdate.Ignored
+
+# Form the link-local address and schedule the first router solicitation.
+# Call once per interface; a second call adds no second link-local address
+# and leaves the existing one alone.
+pub fn slaac_start<R: SlaacRng>(s: @&Slaac, now: u64, rng: @&R) -> Result<(), SlaacError>
+    if s.len() == 0
+        let ll: Ipv6Addr = link_local(@s.config)
+        s.add(
+            ll,
+            SLAAC_PREFIX_LEN,
+            SlaacSource.LinkLocal,
+            true,
+            SLAAC_INFINITE_MS,
+            SLAAC_INFINITE_MS,
+            now,
+        )?
+        let delay: u64 = (rng.next_u32() as u64) %
+            (SLAAC_MAX_RTR_SOLICITATION_DELAY_MS + 1)
+        s.rs_due = add_ms(now, delay)
+        s.rs_left = SLAAC_MAX_RTR_SOLICITATIONS
+    Ok(())
+
+# Apply a router advertisement: every prefix option, and every RDNSS and
+# DNSSL option to the DNS lease. A message that is not an advertisement
+# applies nothing.
+pub fn slaac_accept_ra<D: DnsLease>(s: @&Slaac, ra: @NdpMessage, now: u64,
+        dns: @&D) -> Result<SlaacOutcome, SlaacError>
+    let options: NdpOptions = match ra
+        NdpMessage.RouterAdvertisement(_, _, _, _, _, options) => options
+        NdpMessage.RouterSolicitation(_) =>
+            return Err(SlaacError.NotRouterAdvertisement)
+        NdpMessage.NeighborSolicitation(_, _) =>
+            return Err(SlaacError.NotRouterAdvertisement)
+        NdpMessage.NeighborAdvertisement(_, _, _, _, _) =>
+            return Err(SlaacError.NotRouterAdvertisement)
+        NdpMessage.Redirect(_, _, _) =>
+            return Err(SlaacError.NotRouterAdvertisement)
+    Ok(apply_options(s, @options, now, dns))
+
+# Every option of an advertisement, in wire order. A private helper because
+# the DNS lease makes it generic, and Ritz has no method generics.
+fn apply_options<D: DnsLease>(s: @&Slaac, options: @NdpOptions, now: u64,
+        dns: @&D) -> SlaacOutcome
+    var outcome: SlaacOutcome = SlaacOutcome {
+        prefixes: 0,
+        formed: 0,
+        refreshed: 0,
+        withdrawn: 0,
+        ignored: 0,
+        rdnss: 0,
+        dnssl: 0,
+    }
+    for i in 0..options.len()
+        match options.get(i)
+            Some(option) =>
+                outcome.add_option(apply_option(s, option, now, dns))
+            None => pass
+    outcome
+
+# One option: a prefix into the table, RDNSS/DNSSL into the lease.
+fn apply_option<D: DnsLease>(s: @&Slaac, option: NdpOption, now: u64,
+        dns: @&D) -> SlaacOptionResult
+    match option
+        NdpOption.PrefixInformation(info) =>
+            match s.accept_prefix(@info, now)
+                Ok(update) => SlaacOptionResult.Prefix(update)
+                Err(_) => SlaacOptionResult.FailedPrefix
+        NdpOption.Rdns(rdns) =>
+            dns.set_rdnss(@rdns)
+            SlaacOptionResult.Rdnss
+        NdpOption.Dnssl(dnssl) =>
+            dns.set_dnssl(@dnssl)
+            SlaacOptionResult.Dnssl
+        NdpOption.SourceLinkLayerAddress(_) => SlaacOptionResult.Other
+        NdpOption.TargetLinkLayerAddress(_) => SlaacOptionResult.Other
+        NdpOption.Mtu(_) => SlaacOptionResult.Other
+        NdpOption.Unknown(_, _) => SlaacOptionResult.Other
+
+# True when the address may carry new traffic now: not tentative (or its DAD
+# has finished), not a duplicate, not past its valid lifetime.
+fn selectable(a: @SlaacAddress, now: u64) -> bool
+    if a.state == SlaacState.Duplicate
+        return false
+    if a.state == SlaacState.Tentative
+        if a.dad_sends_left != 0 or now < a.dad_done
+            return false
+    now < a.valid_until
+
+# `now` plus `ms`, saturating at infinity.
+fn add_ms(now: u64, ms: u64) -> u64
+    if ms == SLAAC_INFINITE_MS or now > SLAAC_INFINITE_MS - ms
+        return SLAAC_INFINITE_MS
+    now + ms
+
+# The deadline an RFC 4861 lifetime (seconds, all ones for infinity) names.
+fn lifetime_deadline(now: u64, seconds: u32) -> u64
+    if seconds == LIFETIME_INFINITE_S
+        return SLAAC_INFINITE_MS
+    add_ms(now, (seconds as u64) * MS_PER_SECOND)
+
+# The link-local address for the configured identifier policy.
+fn link_local(config: @SlaacConfig) -> Ipv6Addr
+    let prefix: Ipv6Addr = Ipv6Addr.from_segments([0xFE80, 0, 0, 0, 0, 0, 0, 0])
+    let iid: [4]u16 = match config.iid
+        SlaacIid.Eui64 => eui64_iid(config.mac)
+        SlaacIid.Stable => stable_iid(@prefix, config)
+    Ipv6Addr.from_segments([0xFE80, 0, 0, 0, iid[0], iid[1], iid[2], iid[3]])
+
+# A global address: the advertised /64 and the same identifier policy.
+fn address_for_prefix(prefix: @Ipv6Addr, config: @SlaacConfig) -> Ipv6Addr
+    let iid: [4]u16 = match config.iid
+        SlaacIid.Eui64 => eui64_iid(config.mac)
+        SlaacIid.Stable => stable_iid(prefix, config)
+    let seg: [8]u16 = prefix.segments()
+    Ipv6Addr.from_segments([seg[0], seg[1], seg[2], seg[3], iid[0], iid[1], iid[2], iid[3]])
+
+# RFC 4291 appendix A: the MAC with ff:fe in the middle and the
+# universal/local bit inverted, as four segments.
+fn eui64_iid(mac: MacAddr) -> [4]u16
+    let first: u8 = mac[0] ^ 0x02
+    [
+        ((first as u16) << 8) | (mac[1] as u16),
+        ((mac[2] as u16) << 8) | 0x00FF,
+        0xFE00 | (mac[3] as u16),
+        ((mac[4] as u16) << 8) | (mac[5] as u16),
+    ]
+
+# RFC 7217: SipHash-2-4 of the prefix, its length, the interface and the DAD
+# counter, keyed by the host secret; the low 64 bits are the identifier, so
+# the same secret and prefix give the same identifier across reboots and a
+# new secret gives another. The universal/local bit is not special here
+# (RFC 7217 section 5).
+fn stable_iid(prefix: @Ipv6Addr, config: @SlaacConfig) -> [4]u16
+    var data: [22]u8 = [0; 22]
+    let bytes: [16]u8 = prefix.to_bytes()
+    for i in 0..16
+        data[i] = bytes[i]
+    data[16] = SLAAC_PREFIX_LEN
+    data[17] = (config.interface >> 24) as u8
+    data[18] = ((config.interface >> 16) & 0xFF) as u8
+    data[19] = ((config.interface >> 8) & 0xFF) as u8
+    data[20] = (config.interface & 0xFF) as u8
+    data[21] = 0                     # DAD_Counter; a duplicate disables instead
+    let k0: u64 = secret_word(config.secret, 0)
+    let k1: u64 = secret_word(config.secret, 8)
+    let span: [u8] = Span<u8> { ptr: @data[0], len: 22 }
+    let rid: u64 = siphash24(k0, k1, span)
+    [
+        (rid >> 48) as u16,
+        ((rid >> 32) & 0xFFFF) as u16,
+        ((rid >> 16) & 0xFFFF) as u16,
+        (rid & 0xFFFF) as u16,
+    ]
+
+# Eight big-endian bytes of `secret` from `at`, as a SipHash key word.
+fn secret_word(secret: [16]u8, at: i64) -> u64
+    var v: u64 = 0
+    for i in 0..8
+        v = (v << 8) | (secret[at + i] as u64)
+    v
+
+# True when `a` and `b` agree in the first `len` bits.
+fn same_prefix(a: @Ipv6Addr, b: @Ipv6Addr, len: u8) -> bool
+    if len > 128
+        return false
+    let ab: [16]u8 = a.to_bytes()
+    let bb: [16]u8 = b.to_bytes()
+    let whole: i64 = (len as i64) / 8
+    for i in 0..whole
+        if ab[i] != bb[i]
+            return false
+    let bits: i64 = (len as i64) % 8
+    if bits != 0
+        let mask: u8 = ((0xFF as u16) << (8 - bits)) as u8
+        if (ab[whole] & mask) != (bb[whole] & mask)
+            return false
+    true
