@@ -1,0 +1,620 @@
+# lib/cache_key.ritz - the shared build cache's key derivation.
+#
+# The key is the sha256 of a module's canonical material: the compact,
+# key-sorted JSON of the compiler's codegen fingerprint, the target, the
+# object flags, the module's worktree-independent identity and source digest,
+# and the sorted (identity, digest) of each import. It is identical to rz0's
+# `cas.py` so that a module either CLI built is a hit for the other.
+#
+# Imports are digested one of two ways, and the key differs: by source sha256
+# (`material_from_source`, cas.py's `module_key` default) or by interface hash
+# (`material_from_interface`, the build's usual mode). An interface hash can
+# only come from the front end that reads the import; the assembly around it
+# is what this module shares with rz0.
+
+import ritzlib.cmp { Ordering }
+import ritzlib.fs { cwd, is_file, path_basename, path_dirname, path_exists,
+                    path_join, read_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.process { Process, spawn }
+import ritzlib.ptr { ptr_read }
+import ritzlib.result { Result }
+import ritzlib.sort { sort_by }
+import ritzlib.span { Span, span_from_strview, span_from_vec }
+import ritzlib.string { String, string_from, string_from_bytes, string_new,
+                        string_with_cap }
+import ritzlib.strview { StrView }
+import cryptosec.sha256 { Sha256 }
+import lib.cache { CacheError, file_sha256, hex_digest, sha256_hex }
+
+# The key's schema: cas.py's `KEY_SCHEMA`.
+const SCHEMA: StrView = "ritz-cas-v1"
+# The hosted object compile's flags, part of every no-runtime object key.
+const HOSTED_TRIPLE: StrView = "x86_64-unknown-linux-gnu"
+
+# ============================================================================
+# Paths and identities
+# ============================================================================
+
+# `path` as an absolute path, against the working directory when it is
+# relative. Symlinks are not resolved (the build never hands the store a
+# symlinked source).
+fn absolute(path: StrView) -> String
+    if path.len > 0 and path.get(0) == 47
+        return string_from(path)
+    match cwd()
+        Ok(here) =>
+            var out: String = string_from(here.as_view())
+            out.push(47)
+            out.push_str(path)
+            out
+        Err(_) => string_from(path)
+
+# `path` below `root`, or None when it is not below it.
+fn relative_under(root: StrView, path: StrView) -> Option<StrView>
+    if not path.starts_with(root)
+        return None
+    if path.len == root.len
+        return Some(path.take(0))
+    if path.get(root.len) != 47
+        return None
+    Some(path.skip(root.len + 1))
+
+# The nearest ancestor of `start` holding a workspace's `rz.toml`, or "".
+fn workspace_root(start: StrView) -> String
+    var dir: StrView = start
+    loop
+        if path_exists(path_join(dir, "rz.toml").as_view())
+            return string_from(dir)
+        let parent: StrView = path_dirname(dir)
+        if parent.eq(dir)
+            return string_new()
+        dir = parent
+
+# The name a `ritz-package.toml` at `path` declares: the first `name = "..."`
+# line of its `[package]` table, letters, digits, `_` and `-` only.
+fn package_marker_name(path: StrView) -> Option<String>
+    let text: String = match read_file(path)
+        Ok(t) => t
+        Err(_) => return None
+    var rest: StrView = text.as_view()
+    var in_package: bool = false
+    loop
+        let nl: i64 = rest.find_byte(10)
+        let line: StrView = if nl < rest.len then rest.take(nl) else rest
+        let head: StrView = line.trim()
+        if head.starts_with("[")
+            in_package = head.eq("[package]")
+        else if in_package
+            match marker_name_on(line)
+                Some(name) => return Some(name)
+                None => pass
+        if nl >= rest.len
+            return None
+        rest = rest.skip(nl + 1)
+
+# The package name on one `name = "..."` line, or None.
+fn marker_name_on(line: StrView) -> Option<String>
+    let eq: i64 = line.find_byte(61)  # '='
+    if eq >= line.len
+        return None
+    if not line.take(eq).trim().eq("name")
+        return None
+    let after: StrView = line.skip(eq + 1).trim_start()
+    if after.len == 0 or after.get(0) != 34  # '"'
+        return None
+    let body: StrView = after.skip(1)
+    let close: i64 = body.find_byte(34)
+    if close >= body.len
+        return None
+    let name: StrView = body.take(close)
+    if name.len == 0
+        return None
+    for b in name
+        if not marker_char(b)
+            return None
+    let tail: StrView = body.skip(close + 1).trim_start()
+    if tail.len > 0 and tail.get(0) != 35  # '#'
+        return None
+    Some(string_from(name))
+
+# A letter, digit, `_` or `-`: what a package name may hold.
+fn marker_char(b: u8) -> bool
+    if b >= 65 and b <= 90
+        return true
+    if b >= 97 and b <= 122
+        return true
+    if b >= 48 and b <= 57
+        return true
+    b == 95 or b == 45
+
+# `name`'s package identity for `abs`, which sits below package root `dir`:
+# `pkg/<name>/<path below dir>`.
+fn package_identity(name: StrView, dir: StrView, abs: StrView) -> String
+    let rel: StrView = match relative_under(dir, abs)
+        Some(r) => r
+        None => path_basename(abs)
+    var out: String = string_new()
+    out.push_str("pkg/")
+    out.push_str(name)
+    out.push(47)
+    out.push_str(rel)
+    out
+
+# A module's worktree-independent identity, as cas.py's `module_identity`.
+#
+# The nearest ancestor holding a `ritz-package.toml` naming a package gives
+# `pkg/<name>/<path below it>`; else the path below `repo_root` (the nearest
+# workspace root when None); else `ext/<basename>`.
+pub fn module_identity(path: StrView, repo_root: Option<StrView>) -> String
+    let abs: String = absolute(path)
+    var dir: StrView = path_dirname(abs.as_view())
+    loop
+        let marker: String = path_join(dir, "ritz-package.toml")
+        if path_exists(marker.as_view())
+            match package_marker_name(marker.as_view())
+                Some(name) => return package_identity(name.as_view(), dir, abs.as_view())
+                None => pass
+        let git: bool = path_exists(path_join(dir, ".git").as_view())
+        let ws: bool = path_exists(path_join(dir, "rz.toml").as_view())
+        if git or ws
+            break
+        let parent: StrView = path_dirname(dir)
+        if parent.eq(dir)
+            break
+        dir = parent
+    let root: String = match repo_root
+        Some(r) => string_from(r)
+        None =>
+            match cwd()
+                Ok(here) => workspace_root(here.as_view())
+                Err(_) => string_new()
+    if root.len() > 0
+        match relative_under(root.as_view(), abs.as_view())
+            Some(rel) => return string_from(rel)
+            None => pass
+    var ext: String = string_new()
+    ext.push_str("ext/")
+    ext.push_str(path_basename(abs.as_view()))
+    ext
+
+# The first line of `text`, trimmed at the end.
+fn first_line(text: StrView) -> StrView
+    let nl: i64 = text.find_byte(10)
+    let line: StrView = if nl < text.len then text.take(nl) else text
+    line.trim_end()
+
+# `cmd`'s stdout, or None when it could not be started.
+fn capture(cmd: StrView, args: Span<StrView>) -> Option<String>
+    match spawn(cmd, args)
+        Ok(p) =>
+            var proc: Process = p
+            let out: Vec<u8> = proc.read_stdout_all()
+            match proc.wait()
+                Ok(_) => pass
+                Err(_) => return None
+            Some(string_from_bytes(span_from_vec(@out)))
+        Err(_) => None
+
+# The target identity cas.py's `target_id` produces: platform, machine and
+# the first line of `clang --version` ("clang-missing" when it cannot run).
+pub fn target_id() -> String
+    var margs: Vec<StrView> = vec_new<StrView>()
+    margs.push("-m")
+    let machine: String = match capture("uname", span_from_vec(@margs))
+        Some(text) =>
+            let line: StrView = first_line(text.as_view())
+            if line.len > 0 then string_from(line) else string_from("unknown")
+        None => string_from("unknown")
+    var cargs: Vec<StrView> = vec_new<StrView>()
+    cargs.push("--version")
+    let clang: String = match capture("clang", span_from_vec(@cargs))
+        Some(text) =>
+            let line: StrView = first_line(text.as_view())
+            if line.len > 0 then string_from(line) else string_from("clang-unknown")
+        None => string_from("clang-missing")
+    var out: String = string_new()
+    out.push_str("linux/")
+    out.push_str(machine.as_view())
+    out.push(47)
+    out.push_str(clang.as_view())
+    out
+
+# The part of `target_id` after its second `/`: clang's version line, as
+# cas.py's `producers.clang_version` reads it.
+pub fn clang_line_of(target: StrView) -> StrView
+    let first: i64 = target.find_byte(47)
+    if first >= target.len
+        return target
+    let rest: StrView = target.skip(first + 1)
+    let second: i64 = rest.find_byte(47)
+    if second >= rest.len
+        return rest
+    rest.skip(second + 1)
+
+# ============================================================================
+# Compiler fingerprint
+# ============================================================================
+
+# A compiler the native build can drive.
+pub enum Compiler
+    Ritz0
+    Ritz1Bootstrap
+    Ritz1Selfhosted
+
+impl Compiler
+    # The name the cache and the build use.
+    pub fn name(self: Compiler) -> StrView
+        match self
+            Ritz0 => "ritz0"
+            Ritz1Bootstrap => "ritz1_bootstrap"
+            Ritz1Selfhosted => "ritz1_selfhosted"
+
+    # The compiler `name` names, or None.
+    pub fn from_name(name: StrView) -> Option<Compiler>
+        match name
+            "ritz0" => Some(Compiler.Ritz0)
+            "ritz1_bootstrap" => Some(Compiler.Ritz1Bootstrap)
+            "ritz1_selfhosted" => Some(Compiler.Ritz1Selfhosted)
+            _ => None
+
+# The part of a compiler's identity that changes compiled output:
+# cas.py's `compute_codegen_hash`. A ritz1 build's is its binary; ritz0's
+# hashes its Python source closure, which only the ritz0 front end can name,
+# so it is reported as unsupported.
+pub fn codegen_hash(project_root: StrView, compiler: Compiler) -> Result<String, CacheError>
+    var ctx: Sha256 = Sha256.new()
+    let name: StrView = compiler.name()
+    var prefix: String = string_new()
+    format_into(@&prefix, "codegen-compiler={name}\n")
+    ctx.update(span_from_strview(prefix.as_view()))
+    match compiler
+        Ritz0 => Err(CacheError.UnsupportedCompiler(name))
+        Ritz1Bootstrap => binary_fingerprint(@&ctx, name, project_root)
+        Ritz1Selfhosted => binary_fingerprint(@&ctx, name, project_root)
+
+# `ctx` continues with `name`'s binary under `project_root/ritz1/build/`.
+fn binary_fingerprint(ctx: @&Sha256, name: StrView,
+                      project_root: StrView) -> Result<String, CacheError>
+    var path: String = string_from(project_root)
+    path.push_str("/ritz1/build/")
+    path.push_str(name)
+    if not is_file(path.as_view())
+        var missing: String = string_new()
+        missing.push_str(name)
+        missing.push_str("-missing")
+        return Ok(missing)
+    let data: String = match read_file(path.as_view())
+        Ok(t) => t
+        Err(e) => return Err(CacheError.Io(e))
+    var tag: String = string_new()
+    tag.push_str(name)
+    tag.push_str("-binary")
+    tag.push(0)
+    ctx.update(span_from_strview(tag.as_view()))
+    ctx.update(span_from_strview(data.as_view()))
+    Ok(hex_digest(ctx.finish()))
+
+# ============================================================================
+# Key material
+# ============================================================================
+
+# The object flags a key covers: cas.py's `_cas_module_key_material` set for
+# a `--no-runtime` object. Field order in JSON is sorted by key.
+pub struct Flags
+    compiler: StrView
+    emit: StrView
+    obj: Vec<StrView>
+    verify_ir: bool
+    producer_clang: StrView
+    deps: Option<StrView>
+    symbol_paths: Vec<StrView>
+
+# The hosted `--no-runtime` object flags for `compiler`, whose `.ll` producer
+# is clang `clang_line`.
+pub fn hosted_flags(compiler: StrView, clang_line: StrView, verify_ir: bool) -> Flags
+    var obj: Vec<StrView> = vec_new<StrView>()
+    obj.push("-c")
+    obj.push("--target=x86_64-unknown-linux-gnu")
+    obj.push("-O2")
+    obj.push("-fPIC")
+    obj.push("-ffreestanding")
+    obj.push("-fno-builtin")
+    Flags {
+        compiler: compiler,
+        emit: "no-runtime",
+        obj: obj,
+        verify_ir: verify_ir,
+        producer_clang: clang_line,
+        deps: None,
+        symbol_paths: vec_new<StrView>()
+    }
+
+impl Flags
+    # The imports are digested by interface (`deps` in the key), not source.
+    pub fn with_deps(self: @&Flags, schema: StrView)
+        self.deps = Some(schema)
+
+    # An `ext/` module whose private fns a generic instance can reach: its
+    # absolute path joins the key so two directories' copies never collide.
+    pub fn add_symbol_path(self: @&Flags, path: StrView)
+        self.symbol_paths.push(path)
+
+# One import: its identity and the digest the caller keyed it by.
+pub struct DepDigest
+    identity: StrView
+    digest: StrView
+
+# A `(identity, digest)` import pair.
+pub fn dep(identity: StrView, digest: StrView) -> DepDigest
+    DepDigest { identity: identity, digest: digest }
+
+# The canonical key material of one module, as cas.py's `module_key_material`:
+# compact JSON, keys sorted, no spaces. `deps` may arrive in any order; the
+# imports are sorted by (identity, digest) here.
+pub fn material_json(compiler_fp: StrView, target: StrView, flags: @Flags,
+                     module_id: StrView, module_digest: StrView,
+                     deps: [DepDigest]) -> String
+    var ordered: Vec<DepDigest> = vec_new<DepDigest>()
+    for i in 0..deps.len
+        ordered.push(deps[i])
+    var dummy: i64 = 0
+    sort_by(@&ordered, @&dummy, cmp_dep)
+    emit_material(compiler_fp, target, flags, module_id, module_digest, @&ordered)
+
+# The store key of one module: sha256 of `material_json`.
+pub fn module_key(compiler_fp: StrView, target: StrView, flags: @Flags,
+                  module_id: StrView, module_digest: StrView,
+                  deps: [DepDigest]) -> String
+    let json: String = material_json(compiler_fp, target, flags, module_id,
+                                     module_digest, deps)
+    sha256_hex(json.as_view())
+
+# cmp_dep orders imports by identity, then digest, as Python's sorted tuples.
+fn cmp_dep(_ctx: @&i64, a: @DepDigest, b: @DepDigest) -> Ordering
+    match a.identity.cmp(b.identity)
+        Ordering.Equal => a.digest.cmp(b.digest)
+        o => o
+
+# One import as both strings are owned while the key is built.
+struct OwnedDep
+    identity: String
+    digest: String
+
+# The canonical material of `source` built with `compiler_fp`, its `closure`
+# digested by source sha256. `closure` is the transitive import set (the
+# module itself may be in it and is skipped). `repo_root` names the checkout
+# the identities are relative to; None discovers the workspace root under the
+# current directory.
+#
+# This is cas.py's `module_key_material` with the default (source) dependency
+# digest. A caller keying imports by interface passes its own `DepDigest`s to
+# `module_key` instead.
+pub fn material_from_source(compiler_fp: StrView, target: StrView, flags: @Flags,
+                            source: StrView, closure: [StrView],
+                            repo_root: Option<StrView>) -> Result<String, CacheError>
+    let src_abs: String = absolute(source)
+    let src_id: String = module_identity(src_abs.as_view(), repo_root)
+    let src_digest: String = file_sha256(src_abs.as_view())?
+    var owned: Vec<OwnedDep> = vec_new<OwnedDep>()
+    for i in 0..closure.len
+        let cand_abs: String = absolute(closure[i])
+        if not cand_abs.eq(src_abs.as_view())
+            match file_sha256(cand_abs.as_view())
+                Ok(dg) =>
+                    owned.push(OwnedDep {
+                        identity: module_identity(cand_abs.as_view(), repo_root),
+                        digest: dg
+                    })
+                Err(_) =>
+                    # A closure names files that exist; a vanished one is
+                    # not part of the key the build would compute.
+                    pass
+    var views: Vec<DepDigest> = vec_new<DepDigest>()
+    let base: *OwnedDep = owned.as_ptr()
+    for i in 0..owned.len
+        let d: *OwnedDep = base + i
+        views.push(dep(d.identity.as_view(), d.digest.as_view()))
+    let json: String = material_json(compiler_fp, target, flags, src_id.as_view(),
+                                     src_digest.as_view(), span_from_vec(@views))
+    drain_owned(@&owned)
+    Ok(json)
+
+# The store key of `source`, sha256 of `material_from_source`.
+pub fn module_key_from_source(compiler_fp: StrView, target: StrView, flags: @Flags,
+                              source: StrView, closure: [StrView],
+                              repo_root: Option<StrView>) -> Result<String, CacheError>
+    let json: String = material_from_source(compiler_fp, target, flags, source,
+                                            closure, repo_root)?
+    Ok(sha256_hex(json.as_view()))
+
+# One import in interface mode: its path and the interface hash the caller
+# obtained for it (the source itself is still digested by sha256).
+pub struct InterfaceDep
+    path: StrView
+    digest: StrView
+
+# An `(import path, interface digest)` pair.
+pub fn iface_dep(path: StrView, digest: StrView) -> InterfaceDep
+    InterfaceDep { path: path, digest: digest }
+
+# The canonical material of `source` with its imports digested by interface
+# (build_pipeline's default for ritz0-with-interfaces and for ritz1), rather
+# than by source sha256. `deps` names each import's path and interface hash;
+# the caller obtained those from whatever proves it (the compiler, or an
+# rz0-produced record). `flags` must already carry `"deps"`, the interface
+# schema (`Flags.with_deps`), or the key is not the one the build computes.
+pub fn material_from_interface(compiler_fp: StrView, target: StrView, flags: @Flags,
+                               source: StrView, deps: [InterfaceDep],
+                               repo_root: Option<StrView>) -> Result<String, CacheError>
+    let src_abs: String = absolute(source)
+    let src_id: String = module_identity(src_abs.as_view(), repo_root)
+    let src_digest: String = file_sha256(src_abs.as_view())?
+    var owned: Vec<OwnedDep> = vec_new<OwnedDep>()
+    for i in 0..deps.len
+        let cand_abs: String = absolute(deps[i].path)
+        if not cand_abs.eq(src_abs.as_view())
+            owned.push(OwnedDep {
+                identity: module_identity(cand_abs.as_view(), repo_root),
+                digest: string_from(deps[i].digest)
+            })
+    var views: Vec<DepDigest> = vec_new<DepDigest>()
+    let base: *OwnedDep = owned.as_ptr()
+    for i in 0..owned.len
+        let d: *OwnedDep = base + i
+        views.push(dep(d.identity.as_view(), d.digest.as_view()))
+    let json: String = material_json(compiler_fp, target, flags, src_id.as_view(),
+                                     src_digest.as_view(), span_from_vec(@views))
+    drain_owned(@&owned)
+    Ok(json)
+
+# The store key of `source`, sha256 of `material_from_interface`.
+pub fn module_key_from_interface(compiler_fp: StrView, target: StrView, flags: @Flags,
+                                 source: StrView, deps: [InterfaceDep],
+                                 repo_root: Option<StrView>) -> Result<String, CacheError>
+    let json: String = material_from_interface(compiler_fp, target, flags, source,
+                                               deps, repo_root)?
+    Ok(sha256_hex(json.as_view()))
+
+# Move each OwnedDep out so its Strings drop: a Vec frees its buffer, not the
+# elements, so this is the owning type's own cleanup (as json.ritz's is).
+fn drain_owned(xs: @&Vec<OwnedDep>)
+    let base: *OwnedDep = xs.as_ptr()
+    let n: i64 = xs.len
+    xs.len = 0
+    for i in 0..n
+        let owned: OwnedDep = ptr_read<OwnedDep>(base + i)
+
+# ============================================================================
+# Canonical JSON
+# ============================================================================
+
+# Append `s` as a JSON string literal, escaped as Python's `json.dumps` with
+# its default `ensure_ascii`: `"` and `\`, the short control escapes, and any
+# other byte below 0x20 as `\u00XX`. Keys, digests, paths, flags and compiler
+# version lines are ASCII; a byte above 0x7f is written `\u00XX` too.
+fn quote(s: StrView, out: @&String)
+    out.push(34)
+    for b in s
+        if b == 34
+            out.push(92)
+            out.push(34)
+        else if b == 92
+            out.push(92)
+            out.push(92)
+        else if b == 10
+            out.push(92)
+            out.push(110)
+        else if b == 9
+            out.push(92)
+            out.push(116)
+        else if b == 13
+            out.push(92)
+            out.push(114)
+        else if b == 8
+            out.push(92)
+            out.push(98)
+        else if b == 12
+            out.push(92)
+            out.push(102)
+        else if b < 32 or b >= 128
+            out.push(92)
+            out.push(117)
+            out.push(48)
+            out.push(48)
+            out.push(hex_hi(b))
+            out.push(hex_lo(b))
+        else
+            out.push(b)
+    out.push(34)
+
+fn hex_hi(b: u8) -> u8
+    hex_digit((b >> 4) & 15)
+
+fn hex_lo(b: u8) -> u8
+    hex_digit(b & 15)
+
+fn hex_digit(n: u8) -> u8
+    if n < 10
+        n + 48
+    else
+        n + 87
+
+fn emit_bool(b: bool, out: @&String)
+    if b
+        out.push_str("true")
+    else
+        out.push_str("false")
+
+fn emit_str_vec(xs: @Vec<StrView>, out: @&String)
+    out.push(91)
+    let base: *StrView = xs.as_ptr()
+    for i in 0..xs.len
+        if i > 0
+            out.push(44)
+        let s: *StrView = base + i
+        quote(*s, out)
+    out.push(93)
+
+# The flags object, every key in sorted order and only the keys Python sets.
+fn emit_flags(flags: @Flags, out: @&String)
+    out.push(123)
+    out.push_str("\"compiler\":")
+    quote(flags.compiler, out)
+    match flags.deps
+        Some(schema) =>
+            out.push(44)
+            out.push_str("\"deps\":")
+            quote(schema, out)
+        None => pass
+    out.push(44)
+    out.push_str("\"emit\":")
+    quote(flags.emit, out)
+    out.push(44)
+    out.push_str("\"obj\":")
+    emit_str_vec(@flags.obj, out)
+    out.push(44)
+    out.push_str("\"producer\":{\"clang\":")
+    quote(flags.producer_clang, out)
+    out.push(125)
+    if flags.symbol_paths.len > 0
+        out.push(44)
+        out.push_str("\"symbol_paths\":")
+        emit_str_vec(@flags.symbol_paths, out)
+    out.push(44)
+    out.push_str("\"verify_ir\":")
+    emit_bool(flags.verify_ir, out)
+    out.push(125)
+
+# The module's material: `compiler`, `flags`, `imports`, `module`, `schema`,
+# `target`, all sorted.
+fn emit_material(compiler_fp: StrView, target: StrView, flags: @Flags,
+                 module_id: StrView, module_digest: StrView,
+                 deps: @Vec<DepDigest>) -> String
+    var out: String = string_with_cap(512)
+    out.push_str("{\"compiler\":")
+    quote(compiler_fp, @&out)
+    out.push_str(",\"flags\":")
+    emit_flags(flags, @&out)
+    out.push_str(",\"imports\":[")
+    let base: *DepDigest = deps.as_ptr()
+    for i in 0..deps.len
+        if i > 0
+            out.push(44)
+        let d: *DepDigest = base + i
+        out.push(91)
+        quote(d.identity, @&out)
+        out.push(44)
+        quote(d.digest, @&out)
+        out.push(93)
+    out.push_str("],\"module\":[")
+    quote(module_id, @&out)
+    out.push(44)
+    quote(module_digest, @&out)
+    out.push_str("],\"schema\":")
+    quote(SCHEMA, @&out)
+    out.push_str(",\"target\":")
+    quote(target, @&out)
+    out.push(125)
+    out

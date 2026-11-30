@@ -1,0 +1,275 @@
+# test_cache_store.ritz - the shared artifact store's layout and I/O.
+#
+# The store here is the on-disk one rz0's cas.py uses: paths, atomic writes,
+# the per-key lock, and a cross-implementation hit in both directions (rz0
+# writes then the native store reads, and the reverse) through
+# tools/cache_store_peer.py.
+
+import ritzlib.fd { Fd, fd_open, LOCK_EX, LOCK_NB, O_RDWR }
+import ritzlib.fs { DirIter, cwd, dir_open, is_file, mkdir, path_dirname, path_join,
+                    read_file, remove_dir_all, write_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_empty, span_from_strview, span_from_vec }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { Captured, buf_eq, exec_capture, sandbox_path }
+import lib.cache { ArtifactStore, KeyLock, hex_digest, sha256_hex }
+
+const FILE_MODE: i32 = 420
+
+fn drop_tree(path: StrView)
+    match remove_dir_all(path)
+        Ok(_) => pass
+        Err(_) => pass
+
+# A sandbox root nobody else is using, with any stale copy removed.
+fn fresh_root(suffix: StrView) -> String
+    let root: String = sandbox_path("cache", suffix)
+    drop_tree(root.as_view())
+    root
+
+# `<package>/tools/cache_store_peer.py`, the test's cwd being the package.
+fn peer_path() -> String
+    match cwd()
+        Ok(here) =>
+            var p: String = string_from(here.as_view())
+            p.push_str("/tools/cache_store_peer.py")
+            p
+        Err(_) => string_from("tools/cache_store_peer.py")
+
+fn key_a() -> StrView
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+fn key_b() -> StrView
+    "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+
+[[test]]
+fn test_cache_store_roundtrip() -> i32
+    let root: String = fresh_root("roundtrip")
+    defer drop_tree(root.as_view())
+    let store: ArtifactStore = ArtifactStore.with_root(root.as_view())
+    assert store.get(key_a(), "o").is_none(), "a fresh store misses the key"
+    match store.put_bytes(key_a(), "o", "artifact bytes")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "put stores the artifact"
+            return 1
+    let stored: String = match store.get(key_a(), "o")
+        Some(p) => p
+        None =>
+            assert false, "the stored key hits"
+            return 1
+    let data: String = match read_file(stored.as_view())
+        Ok(t) => t
+        Err(_) =>
+            assert false, "the stored artifact reads"
+            return 1
+    assert data.as_view().eq("artifact bytes"), "the artifact round-trips"
+    assert stored.as_view().eq(store.path(key_a(), "o").as_view()), "get returns the layout path"
+    0
+
+[[test]]
+fn test_cache_store_paths_match_rz0_layout() -> i32
+    let root: String = fresh_root("paths")
+    defer drop_tree(root.as_view())
+    let store: ArtifactStore = ArtifactStore.with_root(root.as_view())
+
+    var want_obj: String = string_from(root.as_view())
+    want_obj.push_str("/objects/01/")
+    want_obj.push_str(key_a())
+    want_obj.push_str(".o")
+    let obj_ok: bool = store.path(key_a(), "o").as_view().eq(want_obj.as_view())
+    assert obj_ok, "the object path is objects/<k[:2]>/<k>.<ext>"
+
+    var want_meta: String = string_from(root.as_view())
+    want_meta.push_str("/meta/01/")
+    want_meta.push_str(key_a())
+    want_meta.push_str(".json")
+    let meta_ok: bool = store.meta_path(key_a()).as_view().eq(want_meta.as_view())
+    assert meta_ok, "the meta path is meta/<k[:2]>/<k>.json"
+
+    var want_lock: String = string_from(root.as_view())
+    want_lock.push_str("/objects/01/.")
+    want_lock.push_str(key_a())
+    want_lock.push_str(".lock")
+    let lock_ok: bool = store.lock_path(key_a()).as_view().eq(want_lock.as_view())
+    assert lock_ok, "the lock path is a dotfile beside the objects"
+    0
+
+[[test]]
+fn test_cache_store_overwrite_leaves_no_temp_file() -> i32
+    let root: String = fresh_root("atomic")
+    defer drop_tree(root.as_view())
+    let store: ArtifactStore = ArtifactStore.with_root(root.as_view())
+    match store.put_bytes(key_a(), "o", "first")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the first put stores"
+            return 1
+    match store.put_bytes(key_a(), "o", "second")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the second put replaces it"
+            return 1
+    let stored: String = match store.get(key_a(), "o")
+        Some(p) => p
+        None =>
+            assert false, "the replaced key hits"
+            return 1
+    let data: String = match read_file(stored.as_view())
+        Ok(t) => t
+        Err(_) =>
+            assert false, "the replaced artifact reads"
+            return 1
+    assert data.as_view().eq("second"), "a later put wins"
+
+    let dir: String = string_from(path_dirname(store.path(key_a(), "o").as_view()))
+    var iter: DirIter = match dir_open(dir.as_view())
+        Ok(d) => d
+        Err(_) =>
+            assert false, "the object directory opens"
+            return 1
+    defer iter.close()
+    while iter.next()
+        let name: StrView = iter.entry().name
+        assert not name.ends_with(".tmp"), "no write temp file survives"
+    0
+
+[[test]]
+fn test_cache_store_meta_is_written() -> i32
+    let root: String = fresh_root("meta")
+    defer drop_tree(root.as_view())
+    let store: ArtifactStore = ArtifactStore.with_root(root.as_view())
+    match store.put_meta(key_a(), "{\"schema\":\"test\"}")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "put_meta stores the record"
+            return 1
+    assert is_file(store.meta_path(key_a()).as_view()), "the meta file exists"
+    let data: String = match read_file(store.meta_path(key_a()).as_view())
+        Ok(t) => t
+        Err(_) =>
+            assert false, "the meta file reads"
+            return 1
+    assert data.as_view().eq("{\"schema\":\"test\"}"), "the record round-trips"
+    0
+
+# Take the lock, prove a second description is refused, then return: the
+# guard is a plain local, so its drop must release the lock.
+[[test_helper]]
+fn held_lock_refuses_a_second(fd_path: StrView, store: @ArtifactStore) -> bool
+    let held: KeyLock = match store.lock(key_a())
+        Ok(h) => h
+        Err(_) => return false
+    var fd: Fd = match fd_open(fd_path, O_RDWR, FILE_MODE)
+        Ok(f) => f
+        Err(_) => return false
+    let second = fd.lock(LOCK_EX | LOCK_NB)
+    match fd.close()
+        Ok(_) => pass
+        Err(_) => pass
+    match second
+        Ok(_) => false
+        Err(_) => true
+
+[[test]]
+fn test_cache_store_lock_is_exclusive() -> i32
+    let root: String = fresh_root("lock")
+    defer drop_tree(root.as_view())
+    let store: ArtifactStore = ArtifactStore.with_root(root.as_view())
+    let lock_path: String = store.lock_path(key_a())
+    let refused: bool = held_lock_refuses_a_second(lock_path.as_view(), @store)
+    assert refused, "a held lock refuses a second description"
+    # Non-blocking, so a guard that was not released fails instead of hanging.
+    var free_fd: Fd = match fd_open(lock_path.as_view(), O_RDWR, FILE_MODE)
+        Ok(f) => f
+        Err(_) =>
+            assert false, "the lock file reopens"
+            return 1
+    match free_fd.lock(LOCK_EX | LOCK_NB)
+        Ok(_) =>
+            match free_fd.close()
+                Ok(_) => pass
+                Err(_) => pass
+        Err(_) =>
+            assert false, "the guard's lock is gone once it drops"
+            return 1
+    0
+
+[[test]]
+fn test_cache_store_interops_with_rz0() -> i32
+    let root: String = fresh_root("interop")
+    defer drop_tree(root.as_view())
+    let store: ArtifactStore = ArtifactStore.with_root(root.as_view())
+    let peer: String = peer_path()
+    match mkdir(root.as_view(), 493)
+        Ok(_) => pass
+        Err(_) => pass
+    let payload: String = path_join(root.as_view(), "payload.txt")
+    match write_file(payload.as_view(), "cross-impl payload")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the payload file is written"
+            return 1
+
+    # rz0 stores, the native store hits.
+    var put_args: Vec<StrView> = vec_new<StrView>()
+    put_args.push(peer.as_view())
+    put_args.push("put")
+    put_args.push(root.as_view())
+    put_args.push(key_a())
+    put_args.push("o")
+    put_args.push(payload.as_view())
+    let put: Captured = match exec_capture("python3", span_from_vec(@put_args),
+                                           span_empty<StrView>(), span_empty<u8>())
+        Ok(c) => c
+        Err(_) =>
+            assert false, "python3 ran rz0's put"
+            return 1
+    assert put.status.success(), "rz0 stored the entry"
+    let stored: String = match store.get(key_a(), "o")
+        Some(p) => p
+        None =>
+            assert false, "the native store hits rz0's entry"
+            return 1
+    let data: String = match read_file(stored.as_view())
+        Ok(t) => t
+        Err(_) =>
+            assert false, "rz0's entry reads through the native store"
+            return 1
+    assert data.as_view().eq("cross-impl payload"), "rz0's bytes arrive intact"
+
+    # The native store stores, rz0 hits.
+    match store.put_bytes(key_b(), "o", "native payload")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the native store stores an entry"
+            return 1
+    var get_args: Vec<StrView> = vec_new<StrView>()
+    get_args.push(peer.as_view())
+    get_args.push("get")
+    get_args.push(root.as_view())
+    get_args.push(key_b())
+    get_args.push("o")
+    let got: Captured = match exec_capture("python3", span_from_vec(@get_args),
+                                           span_empty<StrView>(), span_empty<u8>())
+        Ok(c) => c
+        Err(_) =>
+            assert false, "python3 ran rz0's get"
+            return 1
+    assert got.status.success(), "rz0 hit the native store's entry"
+    assert buf_eq(got.output(), span_from_strview("native payload")), "rz0 reads the native bytes"
+    0
+
+# The hash helpers the key module builds on: a published vector and the
+# all-zero digest's hex.
+[[test]]
+fn test_cache_hash_helpers() -> i32
+    let abc: StrView = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert sha256_hex("abc").as_view().eq(abc), "SHA-256 of abc"
+    let zeros: [32]u8 = [0; 32]
+    let zero_hex: StrView = "0000000000000000000000000000000000000000000000000000000000000000"
+    assert hex_digest(zeros).as_view().eq(zero_hex), "hex of a zero digest"
+    0

@@ -1,0 +1,242 @@
+# test_cache_key.ritz - key parity with rz0's cas.py, for every project.
+#
+# Runs projects/rz/tools/cache_key_reference.py (which computes each entry's
+# canonical material and store key with rz0's own cas.py), then recomputes
+# every entry with lib.cache_key and compares both strings byte for byte. A drift
+# in the key derivation fails here instead of silently missing the shared
+# store.
+
+import ritzlib.fs { chdir, cwd, path_basename, path_dirname, path_exists, path_join }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.json { Json, json_parse }
+import ritzlib.option { Option }
+import ritzlib.os.env { env_get }
+import ritzlib.result { Result }
+import ritzlib.span { span_empty, span_from_vec }
+import ritzlib.string { String, string_from, string_from_bytes, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { Captured, exec_capture, sandbox_path }
+import lib.cache { file_sha256 }
+import lib.cache_key { Compiler, DepDigest, Flags, InterfaceDep, clang_line_of,
+                       codegen_hash, dep, hosted_flags, iface_dep,
+                       material_from_interface, material_from_source,
+                       material_json, module_identity, module_key,
+                       module_key_from_interface, module_key_from_source, target_id }
+
+# The nearest ancestor of the working directory holding the workspace's
+# rz.toml; "" when there is none.
+fn workspace_root(start: StrView) -> String
+    var dir: StrView = start
+    loop
+        if path_exists(path_join(dir, "rz.toml").as_view())
+            return string_from(dir)
+        let parent: StrView = path_dirname(dir)
+        if parent.eq(dir)
+            return string_new()
+        dir = parent
+
+fn find_root() -> String
+    match cwd()
+        Ok(here) => workspace_root(here.as_view())
+        Err(_) => string_new()
+
+# RITZ_VERIFY_IR, as build_pipeline's `_verify_ir_enabled` reads it.
+fn verify_ir_enabled() -> bool
+    match env_get("RITZ_VERIFY_IR")
+        Some(v) => v.eq("1") or v.eq("true") or v.eq("yes") or v.eq("on")
+        None => false
+
+# The string field `name` of object `j` (the reference always emits it).
+# Annotated and unwrapped: ritz1 does not type the payload of a match here.
+fn str_field(j: @Json, name: StrView) -> StrView
+    let v: @Json = j.get_field(name).unwrap()
+    match v.get_string()
+        Some(s) => s
+        None => ""
+
+# Print a byte-level difference and fail.
+fn differ(what: StrView, source: StrView, want: StrView, got: StrView) -> i32
+    print("FAIL: {what} differs for {source}\n")
+    print("  want {want}\n")
+    print("  got  {got}\n")
+    1
+
+[[test]]
+fn test_cache_key_matches_python_for_every_project() -> i32
+    let root: String = find_root()
+    assert root.len() > 0, "the workspace root is found before the store"
+    var tool: String = string_from(root.as_view())
+    tool.push_str("/projects/rz/tools/cache_key_reference.py")
+    var args: Vec<StrView> = vec_new<StrView>()
+    args.push(tool.as_view())
+    # exec_capture gives the child only this environment; the reference needs
+    # PATH so its own `clang --version` probe matches the native one.
+    var path_var: String = string_new()
+    path_var.push_str("PATH=")
+    match env_get("PATH")
+        Some(p) => path_var.push_str(p)
+        None => path_var.push_str("/usr/local/bin:/usr/bin:/bin")
+    var penv: Vec<StrView> = vec_new<StrView>()
+    penv.push(path_var.as_view())
+    let cap: Captured = match exec_capture("python3", span_from_vec(@args),
+                                           span_from_vec(@penv), span_empty<u8>())
+        Ok(c) => c
+        Err(_) =>
+            assert false, "python3 ran the key reference"
+            return 1
+    assert cap.status.success(), "the key reference succeeded"
+    let text: String = string_from_bytes(cap.output())
+    let doc: Json = match json_parse(text.as_view())
+        Ok(d) => d
+        Err(_) =>
+            assert false, "the key reference printed JSON"
+            return 1
+
+    let target: String = target_id()
+    let want_target: StrView = str_field(@doc, "target")
+    if not target.as_view().eq(want_target)
+        print("FAIL: target differs\n  want {want_target}\n  got  {target.as_view()}\n")
+        return 1
+
+    let compiler_name: StrView = str_field(@doc, "compiler")
+    let compiler: Compiler = match Compiler.from_name(compiler_name)
+        Some(c) => c
+        None =>
+            assert false, "the reference names a known compiler"
+            return 1
+    var ritz: String = string_from(root.as_view())
+    ritz.push_str("/projects/ritz")
+    let want_fp: StrView = str_field(@doc, "compiler_fp")
+    let fp: String = match codegen_hash(ritz.as_view(), compiler)
+        Ok(h) => h
+        Err(_) =>
+            assert false, "the compiler fingerprint is supported"
+            return 1
+    if not fp.as_view().eq(want_fp)
+        print("FAIL: compiler fingerprint differs\n  want {want_fp}\n  got  {fp.as_view()}\n")
+        return 1
+
+    let flags: Flags = hosted_flags(compiler_name, clang_line_of(target.as_view()),
+                                    verify_ir_enabled())
+    # The reference's paths are repository-relative; resolve them there.
+    match chdir(root.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the key test enters the repository root"
+            return 1
+
+    let entries: @Json = doc.get_field("entries").unwrap()
+    var checked: i64 = 0
+    for i in 0..entries.array_len()
+        let e: @Json = entries.get_index(i).unwrap()
+        let source: StrView = str_field(e, "source")
+        var closure: Vec<StrView> = vec_new<StrView>()
+        let list: @Json = e.get_field("closure").unwrap()
+        for k in 0..list.array_len()
+            let item: @Json = list.get_index(k).unwrap()
+            match item.get_string()
+                Some(s) => closure.push(s)
+                None => pass
+        let got_material: String = match material_from_source(
+                want_fp, want_target, @flags, source,
+                span_from_vec(@closure), Some(root.as_view()))
+            Ok(s) => s
+            Err(err) =>
+                print("FAIL: material for {source}: {err.message().as_view()}\n")
+                return 1
+        let want_material: StrView = str_field(e, "material")
+        if not got_material.as_view().eq(want_material)
+            return differ("material", source, want_material, got_material.as_view())
+        let got_key: String = match module_key_from_source(
+                want_fp, want_target, @flags, source,
+                span_from_vec(@closure), Some(root.as_view()))
+            Ok(s) => s
+            Err(err) =>
+                print("FAIL: key for {source}: {err.message().as_view()}\n")
+                return 1
+        let want_key: StrView = str_field(e, "key")
+        if not got_key.as_view().eq(want_key)
+            return differ("key", source, want_key, got_key.as_view())
+        checked += 1
+    # The same assembly with imports digested by interface: the caller owns
+    # those digests, so this proves the key is identical once a pipeline has
+    # them (the input the native build must still obtain from the compiler).
+    let ifaces: @Json = doc.get_field("interface_entries").unwrap()
+    for i in 0..ifaces.array_len()
+        let e: @Json = ifaces.get_index(i).unwrap()
+        let source: StrView = str_field(e, "source")
+        let schema: StrView = str_field(e, "deps")
+        var iflags: Flags = hosted_flags(compiler_name,
+                clang_line_of(target.as_view()), verify_ir_enabled())
+        iflags.with_deps(schema)
+        var deps: Vec<InterfaceDep> = vec_new<InterfaceDep>()
+        let list: @Json = e.get_field("closure").unwrap()
+        for k in 0..list.array_len()
+            let item: @Json = list.get_index(k).unwrap()
+            let path: StrView = str_field(item, "path")
+            if not path.eq(source)
+                deps.push(iface_dep(path, str_field(item, "digest")))
+        let got_material: String = match material_from_interface(
+                want_fp, want_target, @iflags, source,
+                span_from_vec(@deps), Some(root.as_view()))
+            Ok(s) => s
+            Err(err) =>
+                print("FAIL: interface material for {source}: {err.message().as_view()}\n")
+                return 1
+        let want_material: StrView = str_field(e, "material")
+        if not got_material.as_view().eq(want_material)
+            return differ("interface material", source, want_material, got_material.as_view())
+        let got_key: String = match module_key_from_interface(
+                want_fp, want_target, @iflags, source,
+                span_from_vec(@deps), Some(root.as_view()))
+            Ok(s) => s
+            Err(err) =>
+                print("FAIL: interface key for {source}: {err.message().as_view()}\n")
+                return 1
+        let want_key: StrView = str_field(e, "key")
+        if not got_key.as_view().eq(want_key)
+            return differ("interface key", source, want_key, got_key.as_view())
+        checked += 1
+    assert checked > 0, "at least one project's key was compared"
+    0
+
+# Direct calls to the public key surface: identity, flags, material and the
+# key itself, in the shapes the pipeline hands them in.
+[[test]]
+fn test_cache_key_material_shapes() -> i32
+    let root: String = find_root()
+    assert root.len() > 0, "the workspace root is found"
+    match chdir(root.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the test enters the repository root"
+            return 1
+    let inside: String = module_identity("projects/rz/src/main.ritz", Some(root.as_view()))
+    let inside_ok: bool = inside.as_view().eq("projects/rz/src/main.ritz")
+    assert inside_ok, "a repository file is repository-relative"
+    let outside_path: String = sandbox_path("cachekey", "x.ritz")
+    let outside: String = module_identity(outside_path.as_view(), Some(root.as_view()))
+    var want: String = string_new()
+    want.push_str("ext/")
+    want.push_str(path_basename(outside_path.as_view()))
+    assert outside.as_view().eq(want.as_view()), "a file outside the repository is ext/<name>"
+
+    var flags: Flags = hosted_flags("ritz1_bootstrap", "clang version x", false)
+    flags.add_symbol_path("ext-symbol/x.ritz")
+    var deps: Vec<DepDigest> = vec_new<DepDigest>()
+    deps.push(dep("pkg/x.ritz", "abc"))
+    let material: String = material_json("fp", "linux/x86_64/clang version x",
+            @flags, "projects/rz/src/main.ritz", "00", span_from_vec(@deps))
+    let has_symbols: bool = material.as_view().contains("\"symbol_paths\":[\"ext-symbol/x.ritz\"]")
+    assert has_symbols, "symbol_paths is emitted"
+    let has_import: bool = material.as_view().contains("\"imports\":[[\"pkg/x.ritz\",\"abc\"]]")
+    assert has_import, "one import as a sorted pair"
+    let has_schema: bool = material.as_view().contains("\"schema\":\"ritz-cas-v1\"")
+    assert has_schema, "the schema names the key layout"
+    let key: String = module_key("fp", "linux/x86_64/clang version x", @flags,
+            "projects/rz/src/main.ritz", "00", span_from_vec(@deps))
+    assert key.len() == 64, "a key is 64 hex characters"
+    let bare: String = module_key("fp", "linux/x86_64/clang version x", @flags,
+            "projects/rz/src/main.ritz", "00", span_empty<DepDigest>())
+    assert not key.as_view().eq(bare.as_view()), "an import changes the key"
+    0
