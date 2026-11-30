@@ -1,0 +1,232 @@
+# elements: an object's indexed property store and its kind transitions
+# (docs/DESIGN.md §6.2).
+#
+# The store is packed or holey and holds smis, doubles or arbitrary values;
+# the class only widens, so a homogeneous array keeps its fast path. An index
+# at or past ELEMENTS_FAST_MAX, or a store already in dictionary mode, uses an
+# insertion-ordered sparse map instead. A hole is not `undefined`: it is an
+# absent own property, so it disappears from the own keys while reading it
+# yields undefined.
+
+import lib.value { Value, ValueTag }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.indexmap { IndexMap, indexmap_new }
+import ritzlib.option { Option }
+import ritzlib.sort { sort }
+
+# An element index at or past this is too sparse for a packed backing store,
+# so the store moves to its sparse map.
+pub const ELEMENTS_FAST_MAX: i64 = 65_536
+
+# The smi range: integers a packed-smi element store keeps as integers.
+const SMI_MIN: f64 = -2_147_483_648.0
+const SMI_MAX: f64 = 2_147_483_647.0
+
+# The layout of the indexed store. The packed kinds have no holes; the holey
+# kinds do. The class (smi, double, object) is sticky: widening a store never
+# narrows it, so a homogeneous array keeps its fast path.
+pub enum ElementsKind: u8
+    PackedSmi = 0
+    HoleySmi = 1
+    PackedDouble = 2
+    HoleyDouble = 3
+    PackedObject = 4
+    HoleyObject = 5
+    Dictionary = 6
+
+# What the indexed store can hold, ordered by how general it is.
+enum ElementsClass: u8
+    Smi = 0
+    Double = 1
+    Object = 2
+
+# One element slot: a value or a hole.
+enum Element
+    Present(Value)
+    Hole
+
+# The indexed store: a packed Vec until an index is too large or too sparse,
+# then an insertion-ordered sparse map. `items` holds contiguous indices from
+# zero; `sparse` is authoritative in dictionary mode.
+pub struct Elements
+    kind: ElementsKind
+    items: Vec<Element>
+    sparse: IndexMap<i64, Value>
+
+# An empty packed-smi store.
+pub fn elements_new() -> Elements
+    Elements {
+        kind: ElementsKind.PackedSmi,
+        items: vec_new<Element>(),
+        sparse: indexmap_new<i64, Value>()
+    }
+
+# True for a Number value that fits a packed-smi element slot.
+fn value_is_smi(value: @Value) -> bool
+    match value.as_number()
+        Some(n) =>
+            if n != n
+                return false
+            if n < SMI_MIN or n > SMI_MAX
+                return false
+            n == (n as i64) as f64
+        None => false
+
+# The class `value` needs an element store to hold it.
+fn class_of_value(value: @Value) -> ElementsClass
+    if value.tag() != ValueTag.Number
+        return ElementsClass.Object
+    if value_is_smi(value)
+        return ElementsClass.Smi
+    ElementsClass.Double
+
+# The kind for a class and whether holes are present.
+fn kind_of(class: ElementsClass, holey: bool) -> ElementsKind
+    match class
+        ElementsClass.Smi =>
+            if holey then ElementsKind.HoleySmi else ElementsKind.PackedSmi
+        ElementsClass.Double =>
+            if holey then ElementsKind.HoleyDouble else ElementsKind.PackedDouble
+        ElementsClass.Object =>
+            if holey then ElementsKind.HoleyObject else ElementsKind.PackedObject
+
+# True when the kind stores holes.
+fn kind_is_holey(kind: ElementsKind) -> bool
+    match kind
+        ElementsKind.PackedSmi => false
+        ElementsKind.HoleySmi => true
+        ElementsKind.PackedDouble => false
+        ElementsKind.HoleyDouble => true
+        ElementsKind.PackedObject => false
+        ElementsKind.HoleyObject => true
+        ElementsKind.Dictionary => true
+
+# The class a kind stores. A dictionary is class-agnostic; Object is the
+# widest answer and is never narrowed back.
+fn kind_class(kind: ElementsKind) -> ElementsClass
+    match kind
+        ElementsKind.PackedSmi | ElementsKind.HoleySmi => ElementsClass.Smi
+        ElementsKind.PackedDouble | ElementsKind.HoleyDouble => ElementsClass.Double
+        ElementsKind.PackedObject | ElementsKind.HoleyObject => ElementsClass.Object
+        ElementsKind.Dictionary => ElementsClass.Object
+
+# The sparse indices at or past `from`, for truncation.
+fn sparse_indices_from(map: @IndexMap<i64, Value>, from: i64) -> Vec<i64>
+    var out: Vec<i64> = vec_new<i64>()
+    var it = map.iter()
+    loop
+        match it.next()
+            Some(entry) =>
+                if *entry.key >= from
+                    out.push(*entry.key)
+            None => break
+    out
+
+impl Elements
+    # The store's layout: packed or holey smi/double/object, or dictionary.
+    pub fn kind(self: @Elements) -> ElementsKind
+        self.kind
+
+    # The value at `index`, or None for a hole or an absent index.
+    pub fn get(self: @Elements, index: i64) -> Option<Value>
+        if self.kind == ElementsKind.Dictionary
+            match self.sparse.get(index)
+                Some(stored) => return Some(*stored)
+                None => return None
+        if index < 0 or index >= self.items.len
+            return None
+        match self.items[index]
+            Element.Present(stored) => Some(stored)
+            Element.Hole => None
+
+    # Store `value` at `index`. A gap makes the store holey, a wider value
+    # widens its class, an index past ELEMENTS_FAST_MAX moves it to the sparse
+    # map. False only when the packed store cannot grow.
+    pub fn set(self: @&Elements, index: i64, value: Value) -> bool
+        if self.kind == ElementsKind.Dictionary or index >= ELEMENTS_FAST_MAX
+            self.to_dictionary()
+            self.sparse.insert(index, value)
+            return true
+        if index > self.items.len
+            self.make_holey()
+        if index >= self.items.len
+            if not self.items.ensure_cap(index + 1)
+                return false
+            while self.items.len <= index
+                self.items.push(Element.Hole)
+        let current: ElementsClass = kind_class(self.kind)
+        var widened: ElementsClass = current
+        let added: ElementsClass = class_of_value(@value)
+        if (added as i64) > (widened as i64)
+            widened = added
+        self.kind = kind_of(widened, kind_is_holey(self.kind))
+        self.items.set(index, Element.Present(value))
+        true
+
+    # Delete element `index`, leaving a hole. An absent index is a no-op; the
+    # length is the caller's, never the store's.
+    pub fn delete(self: @&Elements, index: i64)
+        if self.kind == ElementsKind.Dictionary
+            self.sparse.remove(index)
+            return
+        if index >= 0 and index < self.items.len
+            match self.items[index]
+                Element.Present(_) =>
+                    self.make_holey()
+                    self.items.set(index, Element.Hole)
+                Element.Hole => pass
+
+    # Drop every element at or past `length`.
+    pub fn truncate(self: @&Elements, length: i64)
+        if self.kind == ElementsKind.Dictionary
+            let doomed: Vec<i64> = sparse_indices_from(@self.sparse, length)
+            for i in 0..doomed.len
+                self.sparse.remove(doomed[i])
+            return
+        if length < self.items.len
+            self.items.truncate(length)
+
+    # Move the store to its insertion-ordered sparse map, keeping every
+    # present element. One-way, as §6.2 requires.
+    pub fn to_dictionary(self: @&Elements)
+        if self.kind == ElementsKind.Dictionary
+            return
+        var map: IndexMap<i64, Value> = indexmap_new<i64, Value>()
+        for i in 0..self.items.len
+            match self.items[i]
+                Element.Present(stored) => map.insert(i, stored)
+                Element.Hole => pass
+        self.sparse = map
+        self.items = vec_new<Element>()
+        self.kind = ElementsKind.Dictionary
+
+    # Make a packed store holey, keeping its element class.
+    pub fn make_holey(self: @&Elements)
+        if self.kind == ElementsKind.Dictionary
+            return
+        if kind_is_holey(self.kind)
+            return
+        let class: ElementsClass = kind_class(self.kind)
+        self.kind = kind_of(class, true)
+
+    # True when growing to `length` would leave indices the packed store does
+    # not hold, so the store must record holes.
+    pub fn holes_needed_for(self: @Elements, length: i64) -> bool
+        self.kind != ElementsKind.Dictionary and length > self.items.len
+
+    # Every present index, ascending: the array part of own_keys.
+    pub fn indices(self: @Elements) -> Vec<i64>
+        var out: Vec<i64> = vec_new<i64>()
+        if self.kind == ElementsKind.Dictionary
+            var it = self.sparse.iter()
+            loop
+                match it.next()
+                    Some(entry) => out.push(*entry.key)
+                    None => break
+            sort<i64>(@&out)
+            return out
+        for i in 0..self.items.len
+            match self.items[i]
+                Element.Present(_) => out.push(i)
+                Element.Hole => pass
+        out
