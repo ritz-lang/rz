@@ -1,0 +1,662 @@
+# vm: the register virtual machine that executes z8's bytecode
+# (docs/DESIGN.md §4.1, §4.3, §4.4).
+#
+# A Function's instructions name frame registers and constant-pool indices;
+# the dispatch loop runs one call frame at a time and pushes another on Call.
+# Local state is a register; a closure is a heap object naming compiled code
+# and the environment it captured. A JS `throw` is a Completion, not a Fault:
+# only the engine itself failing is a Fault.
+#
+# Frames are bounded by the cap the Vm was built with (Fault.StackOverflow),
+# and an instruction budget lets a host run the machine in slices
+# (Fault.BudgetExhausted, with the frames kept for the next slice). The Vm
+# registers every live frame value with the heap before a collection, so the
+# collector sees exactly the roots it should.
+#
+# The object model is not here yet: a bare object is a zero-byte heap entry,
+# a closure's payload lives in a typed side table keyed by its heap slot, and
+# a coercion failure throws a bare object as the TypeError placeholder.
+
+import ritzlib.float { float_from_bits }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+
+import lib.bytecode { Function, Insn, Opcode, UNPATCHED_TARGET }
+import lib.gc { collect, enqueue, Trace }
+import lib.heap { Handle, Heap, HeapError, heap_new }
+import lib.value { Value, ValueTag, ValueStore, to_number }
+
+# The default frame cap and heap cap of an embedder's Vm. DESIGN.md §5.4.
+pub const DEFAULT_MAX_DEPTH: i64 = 1024
+pub const DEFAULT_MAX_HEAP_BYTES: i64 = 268435456
+
+# A step budget that never runs out.
+const UNLIMITED: i64 = -1
+
+# How the VM finished, or how a JS-level transfer left an expression. A
+# Throw is a language value, not an engine failure; Return, Break and
+# Continue unwinds do not escape a completed top-level call.
+pub enum Completion
+    Normal(Value)
+    Throw(Value)
+    Return(Value)
+    Break(Option<Handle>)       # label, interned; None for an unlabelled break
+    Continue(Option<Handle>)
+
+# Why the engine could not finish a run. StackOverflow is what a call site
+# converts to a JS RangeError; Internal is an engine invariant the script
+# cannot reach, so it names what failed.
+pub enum Fault
+    OutOfMemory                 # the heap or an internal table could not grow
+    StackOverflow               # a call would pass the frame cap
+    BudgetExhausted             # the step budget ran out; call run again to resume
+    Internal(StrView)           # an engine invariant failed
+
+impl Fault
+    # A sentence naming the failure, for a diagnostic. The caller owns the
+    # returned String.
+    pub fn describe(self: Fault) -> String
+        let sentence: StrView = match self
+            OutOfMemory => "the VM is out of memory"
+            StackOverflow => "the call stack overflowed"
+            BudgetExhausted => "the instruction budget ran out"
+            Internal(detail) => detail
+        string_from(sentence)
+
+# What a function object is: which operations may call it and which may
+# construct it. Constructability is a method on the kind, so a flag cannot
+# disagree with it (DESIGN.md §4.4).
+pub enum FunctionKind
+    Normal                      # callable and constructable
+    Method                      # has a home object; callable, not constructable
+    Arrow                       # lexical `this`; not constructable
+    Generator
+    Async
+    AsyncGenerator
+    Native                      # a host function, callable only
+    NativeConstructor           # a host function, callable and constructable
+
+impl FunctionKind
+    # True when `new` may use a function of this kind.
+    pub fn can_construct(self: FunctionKind) -> bool
+        match self
+            Normal => true
+            NativeConstructor => true
+            Method => false
+            Arrow => false
+            Generator => false
+            Async => false
+            AsyncGenerator => false
+            Native => false
+
+# The parts a caller supplies to make a function object. The common case is
+# the code and its kind; a capture, a home object, strictness and a lexical
+# `this` are set with the `with_` methods.
+pub struct FunctionDef
+    code: Function
+    env: Option<i64>
+    home_object: Option<Handle>
+    kind: FunctionKind
+    strict: bool
+    this: Value
+
+impl FunctionDef
+    # A function running `code` whose kind is `kind`, capturing nothing.
+    pub fn new(code: Function, kind: FunctionKind) -> FunctionDef
+        FunctionDef {
+            code: code,
+            env: None,
+            home_object: None,
+            kind: kind,
+            strict: false,
+            this: Value.from_undefined()
+        }
+
+    # This definition with `env` as the environment record it captured.
+    pub fn with_env(self: FunctionDef, env: Option<i64>) -> FunctionDef
+        FunctionDef {
+            code: self.code,
+            env: env,
+            home_object: self.home_object,
+            kind: self.kind,
+            strict: self.strict,
+            this: self.this
+        }
+
+    # This definition with `home` as the object `super` resolves through.
+    pub fn with_home_object(self: FunctionDef, home: Option<Handle>) -> FunctionDef
+        FunctionDef {
+            code: self.code,
+            env: self.env,
+            home_object: home,
+            kind: self.kind,
+            strict: self.strict,
+            this: self.this
+        }
+
+    # This definition running in strict mode when `strict` is true.
+    pub fn with_strict(self: FunctionDef, strict: bool) -> FunctionDef
+        FunctionDef {
+            code: self.code,
+            env: self.env,
+            home_object: self.home_object,
+            kind: self.kind,
+            strict: strict,
+            this: self.this
+        }
+
+    # This definition whose lexical `this` is `captured`, as an arrow's is.
+    pub fn with_this(self: FunctionDef, captured: Value) -> FunctionDef
+        FunctionDef {
+            code: self.code,
+            env: self.env,
+            home_object: self.home_object,
+            kind: self.kind,
+            strict: self.strict,
+            this: captured
+        }
+
+# The data behind a function value: its compiled code, the environment it
+# captured, its home object and its kind. It is a copy.
+struct Closure
+    code: i64
+    env: Option<i64>
+    home_object: Option<Handle>
+    kind: FunctionKind
+    strict: bool
+    this: Value
+
+# What a caller can learn about a function value: the shape of the function
+# object, never its registers. `code` is the VM's internal compiled-code
+# index; the rest describe the JS function itself.
+pub struct ClosureInfo
+    kind: FunctionKind
+    env: Option<i64>
+    home_object: Option<Handle>
+    strict: bool
+    arity: i64
+    this: Value
+    code: i64
+
+# One object-table slot's function payload. The generation ties it to the
+# handle the heap issued, so a reused slot cannot resolve an old value.
+struct ClosureEntry
+    generation: i64
+    closure: Option<Closure>
+
+# One live call: the compiled code it runs, the instruction it is at, its
+# register file and where its result goes in the caller's registers.
+struct Frame
+    code: i64
+    pc: i64
+    regs: Vec<Value>
+    ret: i64
+    callee: Value               # the function value, rooted while the frame lives
+    this: Value
+    new_target: Option<Value>
+
+# What a call needs to push a frame.
+struct CallSpec
+    callee: Value
+    args: [Value]
+    this: Value
+    new_target: Option<Value>
+    ret: i64
+
+# What pushing a call did: it pushed a frame, or the callee is not callable
+# and the VM has a TypeError object to throw in its place.
+enum CallOutcome
+    Pushed
+    Threw(Value)
+
+# What finishing a frame did: the caller continues, or the top-level call is
+# done with this completion.
+enum FrameResult
+    Continue
+    Done(Completion)
+
+# Everything the VM owns: the heap, the compiled code it runs, the function
+# side table, the frame stack and the limit counters.
+pub struct Vm
+    store: Heap
+    state: VmState
+
+struct VmState
+    codes: Vec<Function>
+    closures: Vec<ClosureEntry>
+    stack: Vec<Frame>
+    max_depth: i64
+    budget: i64                # instructions left; negative is unlimited
+    executed: i64
+
+impl Vm
+    # A machine with `max_depth` call frames and `max_heap_bytes` of heap.
+    pub fn new(max_depth: i64, max_heap_bytes: i64) -> Vm
+        Vm {
+            store: heap_new(max_heap_bytes),
+            state: VmState {
+                codes: vec_new<Function>(),
+                closures: vec_new<ClosureEntry>(),
+                stack: vec_new<Frame>(),
+                max_depth: max_depth,
+                budget: UNLIMITED,
+                executed: 0
+            }
+        }
+
+    # Make `def` into a function value: allocate its heap slot, record its
+    # payload under that slot and return the Object Value that names it. Fails
+    # with OutOfMemory when the heap cap or the side table refuses it.
+    pub fn make_closure(self: @&Vm, def: FunctionDef) -> Result<Value, Fault>
+        let env: Option<i64> = def.env
+        let home: Option<Handle> = def.home_object
+        let kind: FunctionKind = def.kind
+        let strict: bool = def.strict
+        let captured: Value = def.this
+        let h: Handle = match self.store.allocate(sizeof(Closure))
+            Ok(handle) => handle
+            Err(_) => return Err(Fault.OutOfMemory)
+        let code: i64 = self.state.codes.len
+        if not self.state.codes.push(def.code)
+            match self.store.release(h)
+                Ok(_) => pass
+                Err(_) => pass
+            return Err(Fault.OutOfMemory)
+        let entry: ClosureEntry = ClosureEntry {
+            generation: h.generation(),
+            closure: Some(Closure {
+                code: code,
+                env: env,
+                home_object: home,
+                kind: kind,
+                strict: strict,
+                this: captured
+            })
+        }
+        let at: i64 = h.index()
+        while self.state.closures.len <= at
+            self.state.closures.push(ClosureEntry { generation: 0, closure: None })
+        self.state.closures.set(at, entry)
+        Ok(Value.from_object(h))
+
+    # What `value` is, when it is a function; None for every other value and
+    # for a handle that no longer names its slot.
+    pub fn closure_info(self: @Vm, value: Value) -> Option<ClosureInfo>
+        resolve(@self.state, value)
+
+    # A bare object with no properties yet, as a zero-byte heap entry. Fails
+    # with OutOfMemory when the heap refuses the entry.
+    pub fn allocate_object(self: @&Vm) -> Result<Value, Fault>
+        match self.store.allocate(0)
+            Ok(h) => Ok(Value.from_object(h))
+            Err(_) => Err(Fault.OutOfMemory)
+
+    # Run at most `steps` further instructions before the next call to `run`
+    # yields; a negative budget is unlimited.
+    pub fn set_budget(self: @&Vm, steps: i64)
+        self.state.budget = steps
+
+    # Instructions this Vm has dispatched.
+    pub fn executed(self: @Vm) -> i64
+        self.state.executed
+
+    # Call frames currently live.
+    pub fn frames(self: @Vm) -> i64
+        self.state.stack.len
+
+    # Live entries in the heap.
+    pub fn live_objects(self: @&Vm) -> i64
+        self.store.live_count()
+
+    # Call `callee` with `args` and run to a completion, or until the step
+    # budget runs out. A run after BudgetExhausted resumes the frames already
+    # on the stack and ignores its arguments. A completed call is Normal; an
+    # uncaught JS throw is Throw; a non-callable callee throws a TypeError.
+    # Err is the engine failing, and it abandons the frames.
+    pub fn run(self: @&Vm, callee: Value, args: [Value]) -> Result<Completion, Fault>
+        if self.state.stack.len == 0
+            let spec: CallSpec = CallSpec {
+                callee: callee,
+                args: args,
+                this: Value.from_undefined(),
+                new_target: None,
+                ret: 0
+            }
+            match push_call(@&self.store, @&self.state, spec)
+                Ok(outcome) =>
+                    match outcome
+                        CallOutcome.Pushed => pass
+                        CallOutcome.Threw(v) => return Ok(Completion.Throw(v))
+                Err(f) => return Err(f)
+        match dispatch(@&self.store, @&self.state)
+            Ok(c) =>
+                match c
+                    Completion.Normal(v) => Ok(Completion.Normal(v))
+                    Completion.Throw(v) =>
+                        self.state.stack.clear()
+                        Ok(Completion.Throw(v))
+                    Completion.Return(_) =>
+                        self.state.stack.clear()
+                        Err(Fault.Internal("a return crossed the top-level call"))
+                    Completion.Break(_) =>
+                        self.state.stack.clear()
+                        Err(Fault.Internal("a break crossed the top-level call"))
+                    Completion.Continue(_) =>
+                        self.state.stack.clear()
+                        Err(Fault.Internal("a continue crossed the top-level call"))
+            Err(f) =>
+                match f
+                    Fault.BudgetExhausted => Err(Fault.BudgetExhausted)
+                    _ =>
+                        self.state.stack.clear()
+                        Err(f)
+
+    # Construct `callee` with `args`: run its body with `this` bound to a new
+    # bare object, `new.target` naming the callee, and return that object
+    # unless the body returns an object of its own. A callee that is not a
+    # constructor throws a TypeError object. The step budget does not apply:
+    # construct runs to completion. Err when a call is already in progress.
+    pub fn construct(self: @&Vm, callee: Value, args: [Value]) -> Result<Completion, Fault>
+        if self.state.stack.len != 0
+            return Err(Fault.Internal("construct while a call is in progress"))
+        let possible: ClosureInfo = match resolve(@self.state, callee)
+            Some(info) => info
+            None => return Ok(Completion.Throw(type_error(@&self.store)?))
+        if not possible.kind.can_construct()
+            return Ok(Completion.Throw(type_error(@&self.store)?))
+        let this: Value = match self.store.allocate(0)
+            Ok(h) => Value.from_object(h)
+            Err(_) => return Err(Fault.OutOfMemory)
+        let saved: i64 = self.state.budget
+        self.state.budget = UNLIMITED
+        let spec: CallSpec = CallSpec {
+            callee: callee,
+            args: args,
+            this: this,
+            new_target: Some(callee),
+            ret: 0
+        }
+        match push_call(@&self.store, @&self.state, spec)
+            Err(f) =>
+                self.state.budget = saved
+                Err(f)
+            Ok(outcome) =>
+                match outcome
+                    CallOutcome.Threw(v) =>
+                        self.state.budget = saved
+                        Ok(Completion.Throw(v))
+                    CallOutcome.Pushed =>
+                        let done: Result<Completion, Fault> = dispatch(@&self.store, @&self.state)
+                        self.state.budget = saved
+                        match done
+                            Ok(c) =>
+                                match c
+                                    Completion.Normal(v) =>
+                                        if v.tag() == ValueTag.Object
+                                            return Ok(Completion.Normal(v))
+                                        Ok(Completion.Normal(this))
+                                    other => Ok(other)
+                            Err(f) =>
+                                self.state.stack.clear()
+                                Err(f)
+
+    # Mark every value a live frame holds, then collect through the heap's
+    # roots, tracing each reachable function's capture. Returns how many
+    # heap entries the collector freed, or OutOfMemory if it could not run.
+    pub fn collect(self: @&Vm) -> Result<i64, Fault>
+        self.store.clear_roots()
+        for f in 0..self.state.stack.len
+            for r in 0..self.state.stack[f].regs.len
+                root_value(@&self.store, self.state.stack[f].regs[r])?
+            root_value(@&self.store, self.state.stack[f].callee)?
+            root_value(@&self.store, self.state.stack[f].this)?
+            match self.state.stack[f].new_target
+                Some(v) => root_value(@&self.store, v)?
+                None => pass
+        match collect(@&self.store, @&self.state)
+            Ok(freed) => Ok(freed)
+            Err(_) => Err(Fault.OutOfMemory)
+
+# What the object table's entries contain, as far as the collector is
+# concerned. A function value references its home object and its captured
+# `this`; no other heap reference exists until the object model lands.
+impl Trace for VmState
+    fn trace(self: @&VmState, h: Handle, store: @&Heap, gray: @&Vec<Handle>)
+        let at: i64 = h.index()
+        if at < 0 or at >= self.closures.len
+            return
+        let entry: ClosureEntry = self.closures[at]
+        if entry.generation != h.generation()
+            return
+        let closure: Closure = match entry.closure
+            Some(c) => c
+            None => return
+        match closure.home_object
+            Some(home) => enqueue(store, gray, home)
+            None => pass
+        match closure.this.handle()
+            Some(captured) => enqueue(store, gray, captured)
+            None => pass
+
+# Until the object model lands, the VM creates no String or BigInt payloads,
+# so ToNumber's object side is never reached. The answers below are placeholders
+# for the engine's real object table.
+impl ValueStore for VmState
+    fn string_text(self: @VmState, handle: Handle) -> StrView
+        ""
+
+    fn bigint_is_zero(self: @VmState, handle: Handle) -> bool
+        false
+
+fn resolve(state: @VmState, value: Value) -> Option<ClosureInfo>
+    let h: Handle = match value.handle()
+        Some(handle) => handle
+        None => return None
+    let at: i64 = h.index()
+    if at < 0 or at >= state.closures.len
+        return None
+    let entry: ClosureEntry = state.closures[at]
+    if entry.generation != h.generation()
+        return None
+    let closure: Closure = match entry.closure
+        Some(c) => c
+        None => return None
+    if closure.code < 0 or closure.code >= state.codes.len
+        return None
+    Some(ClosureInfo {
+        kind: closure.kind,
+        env: closure.env,
+        home_object: closure.home_object,
+        strict: closure.strict,
+        arity: state.codes[closure.code].frame.arity,
+        this: closure.this,
+        code: closure.code
+    })
+
+# Add `v` to the heap's roots when it names a heap object. Two registers may
+# name one object, so already-rooted is success.
+fn root_value(store: @&Heap, v: Value) -> Result<(), Fault>
+    let h: Handle = match v.handle()
+        Some(handle) => handle
+        None => return Ok(())
+    match store.add_root(h)
+        Ok(_) => Ok(())
+        Err(e) =>
+            match e
+                HeapError.AlreadyRooted => Ok(())
+                _ => Err(Fault.OutOfMemory)
+
+# Push a frame for `spec`, or report the TypeError a non-callable callee
+# throws. Generator and native kinds need machinery this card does not have,
+# so calling one is an engine fault rather than a JS error.
+fn push_call(store: @&Heap, state: @&VmState, spec: CallSpec) -> Result<CallOutcome, Fault>
+    let info: ClosureInfo = match resolve(state, spec.callee)
+        Some(i) => i
+        None => return Ok(CallOutcome.Threw(type_error(store)?))
+    match info.kind
+        Normal => pass
+        Method => pass
+        Arrow => pass
+        Generator => return Err(Fault.Internal("a generator needs the state machine"))
+        Async => return Err(Fault.Internal("an async function needs the job queue"))
+        AsyncGenerator => return Err(Fault.Internal("an async generator needs the job queue"))
+        Native => return Err(Fault.Internal("no host function is bound"))
+        NativeConstructor => return Err(Fault.Internal("no host function is bound"))
+    if state.stack.len >= state.max_depth
+        return Err(Fault.StackOverflow)
+    let frame_this: Value = if info.kind == FunctionKind.Arrow then info.this else spec.this
+    let n_regs: i64 = state.codes[info.code].frame.n_regs
+    var regs: Vec<Value> = vec_new<Value>()
+    while regs.len < n_regs
+        regs.push(Value.from_undefined())
+    var i: i64 = 0
+    while i < spec.args.len and i < n_regs
+        regs.set(i, spec.args[i])
+        i += 1
+    state.stack.push(Frame {
+        code: info.code,
+        pc: 0,
+        regs: regs,
+        ret: spec.ret,
+        callee: spec.callee,
+        this: frame_this,
+        new_target: spec.new_target
+    })
+    Ok(CallOutcome.Pushed)
+
+# The dispatch loop: one instruction per turn until the top-level call
+# completes, a JS throw escapes, or the engine faults.
+fn dispatch(store: @&Heap, state: @&VmState) -> Result<Completion, Fault>
+    loop
+        let f: i64 = state.stack.len - 1
+        if f < 0
+            return Err(Fault.Internal("the dispatch loop has no frame"))
+        if state.budget == 0
+            return Err(Fault.BudgetExhausted)
+        if state.budget > 0
+            state.budget -= 1
+        state.executed += 1
+        let code_index: i64 = state.stack[f].code
+        if code_index < 0 or code_index >= state.codes.len
+            return Err(Fault.Internal("the frame names no compiled code"))
+        let pc: i64 = state.stack[f].pc
+        let code_len: i64 = state.codes[code_index].len()
+        if pc < 0 or pc > code_len
+            return Err(Fault.Internal("the program counter is outside the code"))
+        if pc == code_len
+            match finish_frame(state, Value.from_undefined())?
+                FrameResult.Continue => continue
+                FrameResult.Done(done) => return Ok(done)
+        let insn: Insn = match state.codes[code_index].at(pc)
+            Some(i) => i
+            None => return Err(Fault.Internal("no instruction at the program counter"))
+        state.stack[f].pc = pc + 1
+        match insn.op
+            Opcode.Nop => pass
+            Opcode.LoadUndefined =>
+                set_reg(state, f, insn.a as i64, Value.from_undefined())?
+            Opcode.LoadConstant =>
+                let word: u64 = match state.codes[code_index].constant(insn.b as u32)
+                    Some(w) => w
+                    None => return Err(Fault.Internal("the constant is outside the pool"))
+                set_reg(state, f, insn.a as i64, Value.from_number(float_from_bits(word)))?
+            Opcode.Move =>
+                let v: Value = get_reg(state, f, insn.b as i64)?
+                set_reg(state, f, insn.a as i64, v)?
+            Opcode.Add =>
+                match add(store, state, f, insn)?
+                    Some(thrown) => return Ok(Completion.Throw(thrown))
+                    None => pass
+            Opcode.Call =>
+                match call(store, state, f, insn)?
+                    Some(thrown) => return Ok(Completion.Throw(thrown))
+                    None => pass
+            Opcode.Return =>
+                let v: Value = get_reg(state, f, insn.a as i64)?
+                match finish_frame(state, v)?
+                    FrameResult.Continue => pass
+                    FrameResult.Done(done) => return Ok(done)
+            Opcode.Jump =>
+                if insn.c == UNPATCHED_TARGET
+                    return Err(Fault.Internal("an unpatched jump target"))
+                let target: i64 = insn.c as i64
+                if target > state.codes[code_index].len()
+                    return Err(Fault.Internal("the jump target is outside the code"))
+                state.stack[f].pc = target
+            Opcode.Suspend =>
+                return Err(Fault.Internal("suspend outside a generator"))
+
+# ToNumber both operands and add them as the f64 JavaScript numbers are. A
+# coercion failure is a thrown TypeError object; the String concatenation
+# and BigInt paths arrive with the object model.
+fn add(store: @&Heap, state: @&VmState, f: i64, insn: Insn) -> Result<Option<Value>, Fault>
+    let left: Value = get_reg(state, f, insn.b as i64)?
+    let right: Value = get_reg(state, f, insn.c as i64)?
+    let x: f64 = match to_number(left, state)
+        Ok(n) => n
+        Err(_) => return Ok(Some(type_error(store)?))
+    let y: f64 = match to_number(right, state)
+        Ok(n) => n
+        Err(_) => return Ok(Some(type_error(store)?))
+    set_reg(state, f, insn.a as i64, Value.from_number(x + y))?
+    Ok(None)
+
+# Read the callee and its argument registers and push its frame. A
+# non-callable callee is a thrown TypeError object.
+fn call(store: @&Heap, state: @&VmState, f: i64, insn: Insn) -> Result<Option<Value>, Fault>
+    let callee: Value = get_reg(state, f, insn.a as i64)?
+    let start: i64 = insn.b as i64
+    var args: Vec<Value> = vec_new<Value>()
+    var i: i64 = 0
+    while i < insn.c as i64
+        args.push(get_reg(state, f, start + i)?)
+        i += 1
+    let spec: CallSpec = CallSpec {
+        callee: callee,
+        args: span_from_vec<Value>(@args),
+        this: Value.from_undefined(),
+        new_target: None,
+        ret: insn.a as i64
+    }
+    match push_call(store, state, spec)
+        Ok(outcome) =>
+            match outcome
+                CallOutcome.Pushed => Ok(None)
+                CallOutcome.Threw(v) => Ok(Some(v))
+        Err(fault) => Err(fault)
+
+# Pop the top frame and either continue the caller or complete the run. The
+# register the result goes to is the Call instruction's destination.
+fn finish_frame(state: @&VmState, value: Value) -> Result<FrameResult, Fault>
+    if state.stack.len == 0
+        return Err(Fault.Internal("no frame to finish"))
+    let gone: Frame = state.stack.pop()          # drops the finished frame
+    if state.stack.len == 0
+        return Ok(FrameResult.Done(Completion.Normal(value)))
+    let caller: i64 = state.stack.len - 1
+    let ret: i64 = state.stack[caller].ret
+    set_reg(state, caller, ret, value)?
+    Ok(FrameResult.Continue)
+
+# A bare object to throw where the error model will later put a TypeError.
+fn type_error(store: @&Heap) -> Result<Value, Fault>
+    match store.allocate(0)
+        Ok(h) => Ok(Value.from_object(h))
+        Err(_) => Err(Fault.OutOfMemory)
+
+fn get_reg(state: @VmState, frame: i64, reg: i64) -> Result<Value, Fault>
+    let n: i64 = state.stack[frame].regs.len
+    if reg < 0 or reg >= n
+        return Err(Fault.Internal("a register is outside the frame"))
+    Ok(state.stack[frame].regs[reg])
+
+fn set_reg(state: @&VmState, frame: i64, reg: i64, v: Value) -> Result<(), Fault>
+    let n: i64 = state.stack[frame].regs.len
+    if reg < 0 or reg >= n
+        return Err(Fault.Internal("a register is outside the frame"))
+    state.stack[frame].regs.set(reg, v)
+    Ok(())
