@@ -1,0 +1,369 @@
+# rythoz/importer.ritz - find a Python module, read it and cache its code.
+#
+# A dotted name resolves across the ordered `sys.path` roots from
+# `lib.syspath`: `<root>/a/b.py`, or a package's `<root>/a/b/__init__.py`.
+# The source is read as bytes, decoded per PEP 263 by `lib.source`, parsed and
+# compiled through the `Compiler` the VM installs, and the code is cached
+# under `(path, mtime_ns, size)`; a changed file misses the cache and is
+# compiled again (DESIGN.md §6.4). File access goes through the `FileSystem`
+# trait, so the library never makes a syscall and a test can supply a tree.
+#
+# Namespace packages, extension modules and zip imports are named refusals:
+# this stage loads plain source only. A name that could leave the roots is
+# refused before it becomes a path.
+
+import ritzlib.fs { path_join }
+import ritzlib.indexmap { IndexMap, indexmap_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_with_cap }
+import ritzlib.strview { StrView }
+
+import lib.bytecode { Code }
+import lib.source { Decoded, source_decode }
+import lib.syspath { SysPath }
+import lib.token { TokenizeError }
+
+const SOURCE_SUFFIX: StrView = ".py"
+const INIT_SUFFIX: StrView = "/__init__.py"
+const MAX_MODULE_NAME: i64 = 1024
+const EXTENSION_SUFFIXES: [2]StrView = [".so", ".pyd"]
+const ZIP_SUFFIXES: [3]StrView = [".zip", ".egg", ".whl"]
+
+# Bytes below the printable range and DEL are never part of a module name.
+const FIRST_PRINTABLE: u8 = 0x20
+const DELETE_BYTE: u8 = 0x7F
+
+const FNV_OFFSET: u64 = 14695981039346656037
+const FNV_PRIME: u64 = 1099511628211
+
+# What a `FileSystem` found at a path.
+pub enum FileKind
+    File
+    Directory
+    Other
+
+# One path's metadata, as the cache validates it.
+pub struct FileInfo
+    kind: FileKind
+    mtime_ns: i64
+    size: i64
+
+# Why a file could not be read or statted.
+pub enum FileError
+    NotFound
+    PermissionDenied
+    Io
+
+# The file access the importer needs. A disk tree implements it over the
+# host; a test implements it over an in-memory map.
+pub trait FileSystem
+    # The bytes at `path` as a byte buffer (not yet known to be UTF-8), or
+    # the failure. The caller owns the result.
+    fn read(self: @Self, path: StrView) -> Result<String, FileError>
+
+    # Metadata for `path`, or the failure. A missing path is
+    # `Err(FileError.NotFound)`.
+    fn stat(self: @Self, path: StrView) -> Result<FileInfo, FileError>
+
+# Why the parser or compiler could not produce code.
+pub enum CompileError
+    Syntax(String)          # the parser's message, with its line and column
+    Unsupported(String)     # a construct this stage cannot compile yet
+
+# The parse-and-compile pipeline the VM installs. The code it returns may
+# view `source`, so the caller keeps that text alive as long as the code.
+pub trait Compiler
+    # Parse and compile one source file. `filename` is where it came from, for
+    # positions in a `Syntax` message. The returned code may view `source`,
+    # so the caller keeps that text alive as long as the code.
+    fn compile(self: @&Self, source: StrView, filename: StrView) -> Result<Code, CompileError>
+
+# What a module name resolved to: a plain source file, or a package's
+# `__init__.py` and the directory it opens.
+pub enum ModuleKind
+    Module
+    Package(String)         # the package's directory, for __path__
+
+impl ModuleKind
+    # True when the source is a package's `__init__.py`.
+    pub fn is_package(self: @ModuleKind) -> bool
+        match self
+            Package(_) => true
+            Module => false
+
+    # The package's directory, or None for a plain module.
+    pub fn directory(self: @ModuleKind) -> Option<StrView>
+        match self
+            Package(dir) => Some(dir.as_view())
+            Module => None
+
+# The source a module name resolved to.
+pub struct FoundModule
+    path: String            # the source file
+    kind: ModuleKind        # a module, or a package and its directory
+
+# Why an import did not load. A variant that carries a `StrView` views the
+# caller's module name, which must outlive the error.
+pub enum ImportError
+    InvalidName(StrView)        # cannot be a module name; would escape a root
+    ModuleNotFound(StrView)     # maps to Python's ModuleNotFoundError
+    NamespacePackage(StrView)   # a directory with no __init__.py
+    ExtensionModule(StrView)    # a .so or .pyd this stage cannot load
+    ZipImport(String)           # a zip/egg root this stage cannot search
+    Unreadable
+        path: String
+        cause: FileError
+    Decode
+        path: String
+        error: TokenizeError
+    CompileFailed
+        path: String
+        cause: CompileError
+    OutOfMemory                 # the cache refused the compiled entry
+
+# One compiled module. `text` is kept because the code's names may view it.
+pub struct Compiled
+    text: String
+    code: Code
+
+impl Compiled
+    # The decoded source the code was compiled from.
+    pub fn source(self: @Compiled) -> StrView
+        self.text.as_view()
+
+    # The compiled code.
+    pub fn code(self: @Compiled) -> @Code
+        @self.code
+
+struct Entry
+    path: String
+    kind: ModuleKind
+    mtime_ns: i64
+    size: i64
+    compiled: Compiled
+
+# The compiled modules this importer has loaded, by path.
+pub struct ImportCache
+    entries: IndexMap<i64, Entry>
+
+# An empty cache.
+pub fn import_cache_new() -> ImportCache
+    ImportCache { entries: indexmap_new<i64, Entry>() }
+
+# One loaded module: where it came from and its cached code. The code borrows
+# an entry in the cache, so it is valid until any later import inserts a
+# compiled module: an insert can move the entries. Read what you need from a
+# `Loaded` before loading again.
+pub struct Loaded
+    name: String
+    entry: @Entry           # borrowed from the cache; see the type's doc
+
+impl Loaded
+    # The absolute dotted name that was loaded.
+    pub fn name(self: @Loaded) -> StrView
+        self.name.as_view()
+
+    # The source file the module was read from.
+    pub fn origin(self: @Loaded) -> StrView
+        self.entry.path.as_view()
+
+    # True when the source is a package's `__init__.py`.
+    pub fn is_package(self: @Loaded) -> bool
+        self.entry.kind.is_package()
+
+    # A package's directory, for `__path__`; None for a plain module.
+    pub fn package_dir(self: @Loaded) -> Option<StrView>
+        self.entry.kind.directory()
+
+    # The compiled code, lent from the cache.
+    pub fn compiled(self: @Loaded) -> @Compiled
+        @self.entry.compiled
+
+# True when a path names a zip-style archive root.
+fn is_zip_root(path: StrView) -> bool
+    for suffix in ZIP_SUFFIXES
+        if path.ends_with(suffix)
+            return true
+    false
+
+# The path a dotted name spells below a root, with '/' between segments, or
+# None when the name is empty, has an empty segment or holds a byte that
+# could leave the root. A refused name is never turned into a path.
+fn module_rel_path(name: StrView) -> Option<String>
+    if name.is_empty() or name.len > MAX_MODULE_NAME
+        return None
+    var out: String = string_with_cap(name.len)
+    var segment: i64 = 0
+    for b in name
+        if b == '.'
+            if segment == 0
+                return None
+            out.push('/')
+            segment = 0
+        else
+            if b == '/' or b == '\\' or b == 0 or b < FIRST_PRINTABLE or b == DELETE_BYTE
+                return None
+            out.push(b)
+            segment += 1
+    if segment == 0
+        return None
+    Some(out)
+
+# The absolute name `from <level dots> import <name>` resolves to inside
+# `package` (a module's `__package__`). Level 1 is the package itself, level
+# 2 its parent. None when the level rises above the top-level package.
+pub fn resolve_relative(package: StrView, level: i64, name: StrView) -> Option<String>
+    if level < 1 or package.is_empty()
+        return None
+    var base: StrView = package
+    var stripped: i64 = 0
+    while stripped < level - 1
+        let dot: i64 = base.rfind(".")
+        if dot >= base.len
+            return None
+        base = base.take(dot)
+        stripped += 1
+    if name.is_empty()
+        return Some(String.from(base))
+    var out: String = String.from(base)
+    out.push('.')
+    out.push_str(name)
+    Some(out)
+
+# What one root holds for a name's relative path. `NamespacePackage` and
+# `ZipArchive` are remembered while the search goes on: a later root's
+# regular module still wins over them.
+enum RootProbe
+    Source(FoundModule)
+    ExtensionModule
+    NamespacePackage
+    ZipArchive
+    Nothing
+
+# The first source `name` finds under `path`, in order: `<rel>.py` before a
+# `<rel>/__init__.py` package at the same root. A later root's regular module
+# still wins over an earlier namespace directory, as CPython's path finder
+# lets it. A name that could leave a root is `InvalidName`.
+pub fn find_module<F: FileSystem>(fs: @F, name: StrView,
+        path: @SysPath) -> Result<FoundModule, ImportError>
+    let relative: String = match module_rel_path(name)
+        Some(r) => r
+        None => return Err(ImportError.InvalidName(name))
+    var namespace_seen: bool = false
+    var zip_seen: bool = false
+    for i in 0..path.len()
+        let root: @String = match path.get(i)
+            Some(r) => r
+            None => break
+        match probe_root(fs, root.as_view(), relative.as_view())
+            RootProbe.Source(found) => return Ok(found)
+            RootProbe.ExtensionModule => return Err(ImportError.ExtensionModule(name))
+            RootProbe.NamespacePackage => namespace_seen = true
+            RootProbe.ZipArchive => zip_seen = true
+            RootProbe.Nothing => pass
+    if namespace_seen
+        return Err(ImportError.NamespacePackage(name))
+    if zip_seen
+        return Err(ImportError.ZipImport(String.from(name)))
+    Err(ImportError.ModuleNotFound(name))
+
+# True when `path` is a regular file.
+fn is_regular<F: FileSystem>(fs: @F, path: StrView) -> bool
+    match fs.stat(path)
+        Ok(info) => info.kind == FileKind.File
+        Err(_) => false
+
+# True when `path` is a directory.
+fn is_directory<F: FileSystem>(fs: @F, path: StrView) -> bool
+    match fs.stat(path)
+        Ok(info) => info.kind == FileKind.Directory
+        Err(_) => false
+
+# What one root of the search path holds for `relative`. Extension files are
+# probed first: CPython's file finder ranks them above source, so a name that
+# names a native module is refused even when a `.py` sits beside it.
+fn probe_root<F: FileSystem>(fs: @F, root: StrView, relative: StrView) -> RootProbe
+    let base: String = path_join(root, relative)
+
+    for suffix in EXTENSION_SUFFIXES
+        var native: String = String.from(base.as_view())
+        native.push_str(suffix)
+        if is_regular(fs, native.as_view())
+            return RootProbe.ExtensionModule
+
+    var file: String = String.from(base.as_view())
+    file.push_str(SOURCE_SUFFIX)
+    if is_regular(fs, file.as_view())
+        let found = FoundModule { path: file, kind: ModuleKind.Module }
+        return RootProbe.Source(found)
+
+    var init: String = String.from(base.as_view())
+    init.push_str(INIT_SUFFIX)
+    if is_regular(fs, init.as_view())
+        let directory: String = String.from(base.as_view())
+        let found = FoundModule { path: init, kind: ModuleKind.Package(directory) }
+        return RootProbe.Source(found)
+
+    if is_directory(fs, base.as_view())
+        return RootProbe.NamespacePackage
+    if is_zip_root(root) and is_regular(fs, root)
+        return RootProbe.ZipArchive
+    RootProbe.Nothing
+
+# FNV-1a over a path: the cache's map key. A collision with another path is
+# treated as a miss, which costs one recompile and nothing else.
+fn path_key(path: StrView) -> i64
+    var h: u64 = FNV_OFFSET
+    for b in path
+        h = (h ^ (b as u64)) *% FNV_PRIME
+    h as i64
+
+# The cached entry for `path` when its recorded source is still current, or
+# None when it is missing or stale.
+fn find_current(cache: @ImportCache, path: StrView, mtime_ns: i64, size: i64) -> Option<@Entry>
+    let key: i64 = path_key(path)
+    match cache.entries.get(key)
+        Some(entry) =>
+            if entry.path.eq(path) and entry.mtime_ns == mtime_ns and entry.size == size
+                return Some(entry)
+            None
+        None => None
+
+# Load `name` from `path`: find it, compile it if the cache is missing or
+# stale, and lend the cached code. The `Compiler` and the search path are the
+# caller's; the cache and its metadata are this importer's.
+pub fn import_load<F: FileSystem, C: Compiler>(cache: @&ImportCache, fs: @F, compiler: @&C,
+        name: StrView, path: @SysPath) -> Result<Loaded, ImportError>
+    let found: FoundModule = find_module(fs, name, path)?
+    let info: FileInfo = match fs.stat(found.path.as_view())
+        Ok(i) => i
+        Err(cause) => return Err(ImportError.Unreadable { path: found.path, cause: cause })
+
+    match find_current(cache, found.path.as_view(), info.mtime_ns, info.size)
+        Some(entry) =>
+            return Ok(Loaded { name: String.from(name), entry: entry })
+        None => pass
+
+    let raw: String = match fs.read(found.path.as_view())
+        Ok(bytes) => bytes
+        Err(cause) => return Err(ImportError.Unreadable { path: found.path, cause: cause })
+    let decoded: Decoded = match source_decode(raw.as_view())
+        Ok(d) => d
+        Err(error) => return Err(ImportError.Decode { path: found.path, error: error })
+    let code: Code = match compiler.compile(decoded.text.as_view(), found.path.as_view())
+        Ok(c) => c
+        Err(cause) => return Err(ImportError.CompileFailed { path: found.path, cause: cause })
+
+    let key: i64 = path_key(found.path.as_view())
+    cache.entries.insert(key, Entry {
+        path: found.path,
+        kind: found.kind,
+        mtime_ns: info.mtime_ns,
+        size: info.size,
+        compiled: Compiled { text: decoded.text, code: code },
+    })
+    match cache.entries.get(key)
+        Some(entry) => Ok(Loaded { name: String.from(name), entry: entry })
+        None => Err(ImportError.OutOfMemory)
+

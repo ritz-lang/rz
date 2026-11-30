@@ -1,0 +1,509 @@
+# test/test_importer.ritz - module resolution, relative imports and the parse
+# cache, over an in-memory file tree. No test touches a real file.
+
+import ritzlib.deque { VecDeque }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.bytecode { Code, code_new }
+import lib.importer { CompileError, Compiler, FileError, FileInfo, FileKind, FileSystem,
+                      ImportCache, ImportError, find_module, import_cache_new, import_load,
+                      resolve_relative }
+import lib.syspath { PathOptions, SysPath, sys_path_build }
+
+# ============================================================================
+# Fake tree
+# ============================================================================
+
+struct FakeFile
+    path: String
+    data: String
+    mtime_ns: i64
+    size: i64
+    kind: FileKind
+    readable: bool
+
+struct FakeFs
+    files: VecDeque<FakeFile>
+
+impl FakeFs
+    fn new() -> FakeFs
+        var files: VecDeque<FakeFile> = VecDeque.new()
+        FakeFs { files: files }
+
+    # Add or replace a regular file; the newest entry for a path wins.
+    fn add(self: @&FakeFs, path: StrView, data: StrView)
+        self.add_at(path, data, 1)
+
+    fn add_at(self: @&FakeFs, path: StrView, data: StrView, mtime_ns: i64)
+        self.files.push_back(FakeFile {
+            path: String.from(path),
+            data: String.from(data),
+            mtime_ns: mtime_ns,
+            size: data.len,
+            kind: FileKind.File,
+            readable: true,
+        })
+
+    fn add_unreadable(self: @&FakeFs, path: StrView, data: StrView)
+        self.files.push_back(FakeFile {
+            path: String.from(path),
+            data: String.from(data),
+            mtime_ns: 1,
+            size: data.len,
+            kind: FileKind.File,
+            readable: false,
+        })
+
+    fn add_dir(self: @&FakeFs, path: StrView)
+        self.files.push_back(FakeFile {
+            path: String.from(path),
+            data: string_new(),
+            mtime_ns: 1,
+            size: 0,
+            kind: FileKind.Directory,
+            readable: false,
+        })
+
+    fn find(self: @FakeFs, path: StrView) -> Option<@FakeFile>
+        var i: i64 = self.files.len()
+        while i > 0
+            i -= 1
+            match self.files.get(i)
+                Some(file) =>
+                    if file.path.eq(path)
+                        return Some(file)
+                None => pass
+        None
+
+impl FileSystem for FakeFs
+    fn read(self: @FakeFs, path: StrView) -> Result<String, FileError>
+        match self.find(path)
+            Some(file) =>
+                if file.kind != FileKind.File or not file.readable
+                    return Err(FileError.PermissionDenied)
+                Ok(String.from(file.data.as_view()))
+            None => Err(FileError.NotFound)
+
+    fn stat(self: @FakeFs, path: StrView) -> Result<FileInfo, FileError>
+        match self.find(path)
+            Some(file) => Ok(FileInfo { kind: file.kind, mtime_ns: file.mtime_ns, size: file.size })
+            None => Err(FileError.NotFound)
+
+# A compiler that counts calls and can fail on request.
+struct FakeCompiler
+    calls: i64
+    fail: bool
+
+impl FakeCompiler
+    fn new() -> FakeCompiler
+        FakeCompiler { calls: 0, fail: false }
+
+impl Compiler for FakeCompiler
+    fn compile(self: @&FakeCompiler, source: StrView,
+            filename: StrView) -> Result<Code, CompileError>
+        self.calls += 1
+        if self.fail
+            return Err(CompileError.Syntax(String.from("boom")))
+        Ok(code_new())
+
+# ============================================================================
+# Fixtures and helpers
+# ============================================================================
+
+# A tree with a module and a package at `lib/`, plus the same module name at a
+# later root.
+fn basic_fs() -> FakeFs
+    var fs: FakeFs = FakeFs.new()
+    fs.add("lib/app.py", "x = 1\n")
+    fs.add("lib/pkg/__init__.py", "# pkg\n")
+    fs.add("lib/pkg/mod.py", "y = 2\n")
+    fs.add("other/app.py", "x = 9\n")
+    fs
+
+fn path_of(roots: [StrView]) -> SysPath
+    var path: SysPath = SysPath.new()
+    for root in roots
+        path.push(root)
+    path
+
+fn path_one(root: StrView) -> SysPath
+    var path: SysPath = SysPath.new()
+    path.push(root)
+    path
+
+# The origin of a module that must load.
+[[test_helper]]
+fn load_origin(cache: @&ImportCache, fs: @FakeFs, compiler: @&FakeCompiler,
+        name: StrView, path: @SysPath) -> String
+    match import_load(cache, fs, compiler, name, path)
+        Ok(loaded) => String.from(loaded.origin())
+        Err(_) =>
+            assert false, "the module loads"
+            string_new()
+
+# The decoded source of a module that must load.
+[[test_helper]]
+fn load_source(cache: @&ImportCache, fs: @FakeFs, compiler: @&FakeCompiler,
+        name: StrView, path: @SysPath) -> String
+    match import_load(cache, fs, compiler, name, path)
+        Ok(loaded) => String.from(loaded.compiled().source())
+        Err(_) =>
+            assert false, "the module loads"
+            string_new()
+
+fn is_invalid_name(cache: @&ImportCache, fs: @FakeFs, compiler: @&FakeCompiler,
+        name: StrView, path: @SysPath) -> bool
+    match import_load(cache, fs, compiler, name, path)
+        Ok(_) => false
+        Err(error) =>
+            match error
+                ImportError.InvalidName(_) => true
+                _ => false
+
+fn is_module_not_found(cache: @&ImportCache, fs: @FakeFs, compiler: @&FakeCompiler,
+        name: StrView, path: @SysPath) -> bool
+    match import_load(cache, fs, compiler, name, path)
+        Ok(_) => false
+        Err(error) =>
+            match error
+                ImportError.ModuleNotFound(_) => true
+                _ => false
+
+# ============================================================================
+# Resolution
+# ============================================================================
+
+[[test]]
+fn test_resolves_top_level_module() -> i32
+    var fs = basic_fs()
+    var compiler = FakeCompiler.new()
+    var cache = import_cache_new()
+    let path = path_one("lib")
+    match import_load(@&cache, @fs, @&compiler, "app", @path)
+        Ok(loaded) =>
+            assert loaded.name().eq("app"), "the dotted name"
+            assert loaded.origin().eq("lib/app.py"), "lib/app.py"
+            assert loaded.compiled().code().len() == 0, "the fake compiler's empty code"
+        Err(_) =>
+            assert false, "app loads"
+    0
+
+[[test]]
+fn test_find_module_returns_the_source_path() -> i32
+    var fs = basic_fs()
+    let path = path_one("lib")
+    match find_module(@fs, "pkg.mod", @path)
+        Ok(found) =>
+            assert found.path.eq("lib/pkg/mod.py"), "the source path"
+            assert not found.kind.is_package(), "a submodule is not a package"
+        Err(_) =>
+            assert false, "find_module resolves pkg.mod"
+    match find_module(@fs, "pkg", @path)
+        Ok(found) =>
+            assert found.kind.is_package(), "pkg is a package"
+            match found.kind.directory()
+                Some(dir) =>
+                    assert dir.eq("lib/pkg"), "the package directory"
+                None =>
+                    assert false, "a package has a directory"
+        Err(_) =>
+            assert false, "find_module resolves pkg"
+    0
+
+[[test]]
+fn test_resolves_package_init() -> i32
+    var fs = basic_fs()
+    var compiler = FakeCompiler.new()
+    var cache = import_cache_new()
+    let path = path_one("lib")
+    match import_load(@&cache, @fs, @&compiler, "pkg", @path)
+        Ok(loaded) =>
+            assert loaded.is_package(), "pkg is a package"
+            assert loaded.origin().eq("lib/pkg/__init__.py"), "the package's __init__.py"
+            match loaded.package_dir()
+                Some(dir) =>
+                    assert dir.eq("lib/pkg"), "the package directory"
+                None =>
+                    assert false, "a package has a directory"
+        Err(_) =>
+            assert false, "pkg loads"
+    0
+
+[[test]]
+fn test_resolves_submodule_of_package() -> i32
+    var fs = basic_fs()
+    var compiler = FakeCompiler.new()
+    var cache = import_cache_new()
+    let path = path_one("lib")
+    match import_load(@&cache, @fs, @&compiler, "pkg.mod", @path)
+        Ok(loaded) =>
+            assert loaded.origin().eq("lib/pkg/mod.py"), "lib/pkg/mod.py"
+            assert not loaded.is_package(), "a submodule is not a package"
+        Err(_) =>
+            assert false, "pkg.mod loads"
+    0
+
+[[test]]
+fn test_sys_path_order_decides() -> i32
+    var fs = basic_fs()
+    var compiler = FakeCompiler.new()
+    var cache = import_cache_new()
+    let roots_a: [2]StrView = ["lib", "other"]
+    let roots_b: [2]StrView = ["other", "lib"]
+    let a = path_of(@roots_a)
+    let b = path_of(@roots_b)
+    assert load_origin(@&cache, @fs, @&compiler, "app", @a).eq("lib/app.py"), "the first root wins"
+    let from_b: String = load_origin(@&cache, @fs, @&compiler, "app", @b)
+    assert from_b.eq("other/app.py"), "the later root never shadows"
+    0
+
+[[test]]
+fn test_relative_import_resolves_inside_package() -> i32
+    match resolve_relative("a.b.c", 1, "d")
+        Some(abs) =>
+            assert abs.as_view().eq("a.b.c.d"), "level 1 is the package"
+        None =>
+            assert false, "level 1 resolves"
+    match resolve_relative("a.b.c", 2, "d")
+        Some(abs) =>
+            assert abs.as_view().eq("a.b.d"), "level 2 strips one segment"
+        None =>
+            assert false, "level 2 resolves"
+    match resolve_relative("a.b.c", 3, "")
+        Some(abs) =>
+            assert abs.as_view().eq("a"), "level 3 with no name is the top package"
+        None =>
+            assert false, "level 3 resolves"
+    0
+
+[[test]]
+fn test_relative_import_above_top_is_refused() -> i32
+    assert resolve_relative("a.b", 3, "c").is_none(), "level 3 from a.b is above the top"
+    assert resolve_relative("", 1, "c").is_none(), "a top-level module has no package"
+    assert resolve_relative("a", 0, "c").is_none(), "level 0 is not an import level"
+    0
+
+[[test]]
+fn test_missing_module_is_module_not_found() -> i32
+    var fs = basic_fs()
+    var compiler = FakeCompiler.new()
+    var cache = import_cache_new()
+    let path = path_one("lib")
+    assert is_module_not_found(@&cache, @fs, @&compiler, "nope", @path), "nope is missing"
+    0
+
+[[test]]
+fn test_traversal_name_is_refused() -> i32
+    var fs = basic_fs()
+    var compiler = FakeCompiler.new()
+    var cache = import_cache_new()
+    let path = path_one("lib")
+    assert is_invalid_name(@&cache, @fs, @&compiler, "../evil", @path), "a parent escape"
+    assert is_invalid_name(@&cache, @fs, @&compiler, "a/b", @path), "a separator"
+    assert is_invalid_name(@&cache, @fs, @&compiler, ".a", @path), "a leading dot"
+    assert is_invalid_name(@&cache, @fs, @&compiler, "a..b", @path), "an empty segment"
+    assert is_invalid_name(@&cache, @fs, @&compiler, "", @path), "an empty name"
+    0
+
+# ============================================================================
+# The parse cache
+# ============================================================================
+
+[[test]]
+fn test_unchanged_source_is_loaded_from_the_cache() -> i32
+    var fs = basic_fs()
+    var compiler = FakeCompiler.new()
+    var cache = import_cache_new()
+    let path = path_one("lib")
+    assert load_source(@&cache, @fs, @&compiler, "app", @path).eq("x = 1\n"), "the first compile"
+    assert compiler.calls == 1, "compiled once"
+    assert load_source(@&cache, @fs, @&compiler, "app", @path).eq("x = 1\n"), "the cached text"
+    assert compiler.calls == 1, "the cache hits"
+    0
+
+[[test]]
+fn test_stale_source_is_recompiled() -> i32
+    var fs = basic_fs()
+    var compiler = FakeCompiler.new()
+    var cache = import_cache_new()
+    let path = path_one("lib")
+    assert load_source(@&cache, @fs, @&compiler, "app", @path).eq("x = 1\n"), "the first compile"
+    assert compiler.calls == 1, "compiled once"
+    # The same size, a newer mtime: the file changed, so the cache misses.
+    fs.add_at("lib/app.py", "x = 2\n", 7)
+    assert load_source(@&cache, @fs, @&compiler, "app", @path).eq("x = 2\n"), "the newer source"
+    assert compiler.calls == 2, "a changed file recompiles"
+    0
+
+[[test]]
+fn test_a_size_change_alone_is_stale() -> i32
+    var fs = basic_fs()
+    var compiler = FakeCompiler.new()
+    var cache = import_cache_new()
+    let path = path_one("lib")
+    assert load_source(@&cache, @fs, @&compiler, "app", @path).eq("x = 1\n"), "the first compile"
+    # The same mtime, a longer file: only the size names the change.
+    fs.add_at("lib/app.py", "x = 22\n", 1)
+    assert load_source(@&cache, @fs, @&compiler, "app", @path).eq("x = 22\n"), "the longer source"
+    assert compiler.calls == 2, "a size change alone recompiles"
+    0
+
+# ============================================================================
+# Refusals
+# ============================================================================
+
+[[test]]
+fn test_decode_failure_is_named() -> i32
+    var fs: FakeFs = FakeFs.new()
+    var bad: String = string_new()
+    bad.push_str("x = \"")
+    bad.push(0xff)
+    bad.push_str("\"\n")
+    fs.add("lib/bad.py", bad.as_view())
+    var compiler = FakeCompiler.new()
+    var cache = import_cache_new()
+    let path = path_one("lib")
+    let is_decode: bool = match import_load(@&cache, @fs, @&compiler, "bad", @path)
+        Ok(_) => false
+        Err(error) =>
+            match error
+                ImportError.Decode(_, _) => true
+                _ => false
+    assert is_decode, "invalid UTF-8 is a Decode error"
+    assert compiler.calls == 0, "the parser is never reached"
+    0
+
+[[test]]
+fn test_unreadable_file_is_named() -> i32
+    var fs: FakeFs = FakeFs.new()
+    fs.add_unreadable("lib/secret.py", "x = 1\n")
+    var compiler = FakeCompiler.new()
+    var cache = import_cache_new()
+    let path = path_one("lib")
+    let is_unreadable: bool = match import_load(@&cache, @fs, @&compiler, "secret", @path)
+        Ok(_) => false
+        Err(error) =>
+            match error
+                ImportError.Unreadable(_, _) => true
+                _ => false
+    assert is_unreadable, "a permission failure is Unreadable"
+    0
+
+[[test]]
+fn test_compile_failure_is_named() -> i32
+    var fs = basic_fs()
+    var compiler = FakeCompiler.new()
+    compiler.fail = true
+    var cache = import_cache_new()
+    let path = path_one("lib")
+    let is_compile: bool = match import_load(@&cache, @fs, @&compiler, "app", @path)
+        Ok(_) => false
+        Err(error) =>
+            match error
+                ImportError.CompileFailed(_, _) => true
+                _ => false
+    assert is_compile, "the compiler's failure is CompileFailed"
+    assert compiler.calls == 1, "the compiler was asked once"
+    0
+
+[[test]]
+fn test_namespace_package_is_named() -> i32
+    var fs: FakeFs = FakeFs.new()
+    fs.add_dir("lib/ns")
+    var compiler = FakeCompiler.new()
+    var cache = import_cache_new()
+    let path = path_one("lib")
+    let is_namespace: bool = match import_load(@&cache, @fs, @&compiler, "ns", @path)
+        Ok(_) => false
+        Err(error) =>
+            match error
+                ImportError.NamespacePackage(_) => true
+                _ => false
+    assert is_namespace, "a directory without __init__.py is a namespace package"
+    0
+
+[[test]]
+fn test_extension_module_is_named() -> i32
+    var fs: FakeFs = FakeFs.new()
+    fs.add("lib/accel.so", "native\n")
+    fs.add("lib/accel.py", "x = 1\n")
+    var compiler = FakeCompiler.new()
+    var cache = import_cache_new()
+    let path = path_one("lib")
+    let is_extension: bool = match import_load(@&cache, @fs, @&compiler, "accel", @path)
+        Ok(_) => false
+        Err(error) =>
+            match error
+                ImportError.ExtensionModule(_) => true
+                _ => false
+    assert is_extension, "a .so is an extension module"
+    0
+
+[[test]]
+fn test_zip_root_is_named() -> i32
+    var fs: FakeFs = FakeFs.new()
+    fs.add("packages.zip", "PK\n")
+    var compiler = FakeCompiler.new()
+    var cache = import_cache_new()
+    let path = path_one("packages.zip")
+    let is_zip: bool = match import_load(@&cache, @fs, @&compiler, "app", @path)
+        Ok(_) => false
+        Err(error) =>
+            match error
+                ImportError.ZipImport(_) => true
+                _ => false
+    assert is_zip, "a zip root cannot be searched"
+    0
+
+# ============================================================================
+# sys.path construction
+# ============================================================================
+
+fn no_options() -> PathOptions
+    PathOptions { ignore_environment: false, safe_path: false, isolated: false }
+
+fn root_is(path: @SysPath, i: i64, want: StrView) -> bool
+    match path.get(i)
+        Some(root) => root.eq(want)
+        None => false
+
+[[test]]
+fn test_sys_path_build_order() -> i32
+    let stdlib: [1]StrView = ["/stdlib"]
+    let path = sys_path_build(Some("scripts"), Some("a:b"), @stdlib, no_options())
+    assert path.len() == 4, "path0, two environment entries and the stdlib"
+    assert root_is(@path, 0, "scripts"), "path0 first"
+    assert root_is(@path, 1, "a"), "the first PYTHONPATH entry"
+    assert root_is(@path, 2, "b"), "the second PYTHONPATH entry"
+    assert root_is(@path, 3, "/stdlib"), "stdlib last"
+    0
+
+[[test]]
+fn test_sys_path_empty_path0_is_the_current_directory() -> i32
+    let stdlib: [1]StrView = ["/stdlib"]
+    let path = sys_path_build(Some(""), None, @stdlib, no_options())
+    assert path.len() == 2, "the empty path0 and the stdlib"
+    assert root_is(@path, 0, ""), "an empty root is the current directory"
+    0
+
+[[test]]
+fn test_sys_path_safe_path_drops_path0() -> i32
+    let stdlib: [1]StrView = ["/stdlib"]
+    let options = PathOptions { ignore_environment: false, safe_path: true, isolated: false }
+    let path = sys_path_build(Some("scripts"), Some("a"), @stdlib, options)
+    assert path.len() == 2, "no path0"
+    assert root_is(@path, 0, "a"), "PYTHONPATH survives -P"
+    assert root_is(@path, 1, "/stdlib"), "stdlib survives -P"
+    0
+
+[[test]]
+fn test_sys_path_isolated_drops_environment_and_path0() -> i32
+    let stdlib: [1]StrView = ["/stdlib"]
+    let options = PathOptions { ignore_environment: false, safe_path: false, isolated: true }
+    let path = sys_path_build(Some("scripts"), Some("a"), @stdlib, options)
+    assert path.len() == 1, "only the stdlib"
+    assert root_is(@path, 0, "/stdlib"), "stdlib survives -I"
+    0

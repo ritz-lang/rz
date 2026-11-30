@@ -89,6 +89,12 @@ RITZLIB_ALLOWLIST = {
     "deque.ritz": "VecDeque, the growable double-ended queue (epic #5183); its "
                   "first production importers are z8's job and microtask queues "
                   "and Deckard's breadth-first history walks",
+    "intern.ritz": "the string interner for z8 identifiers and Rythoz names "
+                   "(AGAST #5206, epic #5183); its first production importer "
+                   "lands with z8",
+    "arena.ritz": "the typed generational arena for z8's and Rythoz's syntax "
+                  "trees and Deckard's commit graph (#5183); its first "
+                  "production importer lands with them",
     "btree.ritz": "the ordered map and set for Deckard's tree entries, "
                   "references in order and index (BT1, AGAST #5228); its first "
                   "production importer lands with Deckard",
