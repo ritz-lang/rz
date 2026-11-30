@@ -130,6 +130,7 @@ itself.
     - [math.hyperbolic](#mathhyperbolic) - sinh, cosh, tanh, asinh, acosh, atanh
 11. [Utilities](#utilities)
     - [timer](#timer) - High-precision timing
+    - [instant](#instant) - Monotonic clock, time that cannot be set back
     - [math.round](#mathround) - f64 rounding, decomposition and exact operations
     - [time](#time) - Duration, sleep, wall clock
     - [json](#json) - JSON parsing
@@ -4130,6 +4131,37 @@ struct Stopwatch
 
 ---
 
+### instant
+
+**Module**: `ritzlib.instant` (Linux and Harland)
+
+A reading of `CLOCK_MONOTONIC`: nanoseconds since an origin the program never
+sees, so a wall-clock change cannot move it. Linux reads the kernel's clock
+and Harland its clock syscall's (the TSC since boot).
+[time](#time) re-exports it for a program that already imports that.
+
+| Method | Signature | Description |
+|--------|-----------|-------------|
+| `Instant.now()` | `fn() -> Instant` | The clock now (a static constructor) |
+| `i.elapsed()` | `fn() -> Duration` | The time from `i` to now |
+| `i.duration_since(earlier)` | `fn(earlier: Instant) -> Option<Duration>` | The time from `earlier` to `i`; `None` when `earlier` is later |
+| `i.checked_add(d)` | `fn(d: Duration) -> Option<Instant>` | `i + d`; `None` when it leaves the clock's range |
+| `i.checked_sub(d)` | `fn(d: Duration) -> Option<Instant>` | `i - d`; `None` when it leaves the clock's range |
+| `a.compare(@b)` | `fn(other: @Instant) -> Ordering` | The total order (`Ord`) |
+
+```ritz
+import ritzlib.instant
+import ritzlib.time { Duration, duration_ms, sleep }
+
+# How long a 10 ms sleep actually took on the monotonic clock.
+fn measure() -> Duration
+    let start: Instant = Instant.now()
+    sleep(duration_ms(10))
+    start.elapsed()
+```
+
+---
+
 ### time
 
 **Module**: `ritzlib.time`
@@ -4138,7 +4170,7 @@ struct Stopwatch
 builds a nanosleep timespec array by hand. Harland has `Duration` and
 `sleep` (its nanosleep, 93, AGAST #4959), and `now` is the wall clock its
 CMOS RTC set at boot (AGAST #5172). For elapsed-time measurement use
-[timer](#timer)'s monotonic clock: the wall clock can jump.
+[instant](#instant), the monotonic clock: the wall clock can jump.
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
@@ -4151,6 +4183,12 @@ CMOS RTC set at boot (AGAST #5172). For elapsed-time measurement use
 | Method | Signature | Description |
 |--------|-----------|-------------|
 | `d.as_nanos()` / `as_micros()` / `as_millis()` / `as_secs()` | `fn() -> i64` | Converted, truncating toward zero |
+| `d.as_secs_f64()` | `fn() -> f64` | The same as seconds, as an f64 |
+| `d.checked_add(other)` / `checked_sub(other)` | `fn(other: Duration) -> Option<Duration>` | The sum / difference; `None` on overflow |
+| `d.checked_mul(n)` | `fn(n: i64) -> Option<Duration>` | The product; `None` on overflow |
+
+`Duration`'s `Display` writes the largest whole unit, up to three fraction
+digits with trailing zeros trimmed: `1.5s`, `250ms`, `42ns`, `-1.5s`.
 
 ```ritz
 import ritzlib.time
