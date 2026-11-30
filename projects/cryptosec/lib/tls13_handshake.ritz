@@ -26,6 +26,7 @@ import sha512
 import ed25519
 import rsa
 import hkdf
+import crypto_error
 import tls13_kdf
 import ritzlib.span
 
@@ -98,7 +99,7 @@ pub struct Transcript
 
 # Initialize transcript hash (defaults to SHA-256)
 pub fn transcript_init(t: *Transcript)
-    sha256_init(@t.sha_ctx)
+    t.sha_ctx = Sha256.new()
     t.hash_alg = 0
     t.bytes_hashed = 0
 
@@ -114,16 +115,14 @@ pub fn transcript_init_for_suite(t: *Transcript, cipher_suite: u16) -> i32
 
 # Update transcript with handshake message data
 pub fn transcript_update(t: *Transcript, data: *u8, len: i64)
-    sha256_update(@t.sha_ctx, data, len as u64)
+    t.sha_ctx.update(span_from_ptr<u8>(data, len))
     t.bytes_hashed = t.bytes_hashed + len
 
 # Get current transcript hash without finalizing
-# (Creates a copy of state, finalizes copy, returns hash)
+# (Finishes a copy of the state, so the transcript keeps absorbing.)
 pub fn transcript_hash(t: *Transcript, out: *u8)
-    # Copy the context so we can finalize without affecting original
-    var ctx_copy: Sha256
-    mem_copy(@ctx_copy as *u8, @t.sha_ctx as *u8, sizeof(Sha256))
-    sha256_final(@ctx_copy, out)
+    let digest: [32]u8 = t.sha_ctx.finish()
+    mem_copy(out, @digest[0], 32)
 
 # Replace the transcript with message_hash(ClientHello1), as a server's
 # HelloRetryRequest requires (RFC 8446 4.4.1): a synthetic handshake message
@@ -197,8 +196,9 @@ pub fn client_hello_init(ch: *ClientHello) -> i32
     # Generate X25519 key pair
     if random_bytes(@ch.x25519_private[0], 32) != 0
         return client_hello_rng_failed(ch)
-    x25519_clamp(@ch.x25519_private[0])
-    x25519_pubkey(@ch.x25519_public[0], @ch.x25519_private[0])
+    let x_secret = X25519Secret.from_bytes(ch.x25519_private)
+    let x_public_bytes: [32]u8 = x_secret.public().to_bytes()
+    mem_copy(@ch.x25519_public[0], @x_public_bytes[0], 32)
     ch.key_share_group = GROUP_X25519
     ch.cookie_len = 0
 
@@ -1057,10 +1057,22 @@ pub fn certificate_verify_content(transcript_hash: *u8, out: *u8)
     out[97] = 0
     mem_copy(@out[98], transcript_hash, 32)
 
+# Why a CertificateVerify was refused. The caller maps every variant to the
+# same TLS alert; the variant names the step that failed.
+pub enum CertificateVerifyError
+    # No supported scheme, or one TLS 1.3 forbids.
+    UnsupportedAlgorithm
+    # The key is not the type or curve the scheme requires.
+    KeyMismatch
+    # The signature could not be decoded.
+    BadSignatureEncoding
+    # The signature did not verify.
+    BadSignature
+
 # Verify CertificateVerify signature
 # transcript_hash: hash of handshake up to but not including CertificateVerify
 # pubkey: server's public key from certificate
-# Returns 0 if the signature verifies under pubkey, negative otherwise.
+# Ok(()) if the signature verifies under pubkey, else the step that failed.
 #
 # Fails closed: only ecdsa_secp256r1_sha256, ecdsa_secp384r1_sha384,
 # ed25519 and rsa_pss_rsae_sha256 are verified; each ECDSA scheme requires a
@@ -1068,71 +1080,89 @@ pub fn certificate_verify_content(transcript_hash: *u8, out: *u8)
 # rsa_pkcs1_* is forbidden in TLS 1.3 CertificateVerify (RFC 8446 §4.2.3);
 # rsa_pss_rsae_sha384/512 and rsa_pss_pss_* are not implemented (and not
 # advertised), so all of those are rejected.
-pub fn certificate_verify_verify(cv: *CertificateVerify, transcript_hash: *u8, pubkey: *X509PublicKey) -> i32
+[[must_use]]
+pub fn certificate_verify_verify(
+    cv: @CertificateVerify,
+    transcript_hash: [u8],
+    pubkey: @X509PublicKey
+) -> Result<(), CertificateVerifyError>
+    if transcript_hash.len != 32
+        return Err(CertificateVerifyError.BadSignatureEncoding)
     var content: [130]u8
-    certificate_verify_content(transcript_hash, @content[0])
+    certificate_verify_content(transcript_hash.ptr, @content[0])
 
     if cv.algorithm == SIG_ECDSA_SECP256R1_SHA256
         if pubkey.algorithm != PUBKEY_TYPE_EC || pubkey.curve != EC_CURVE_P256
-            return -2
+            return Err(CertificateVerifyError.KeyMismatch)
         # Uncompressed point: 0x04 || X || Y
         if pubkey.key_len != 65 || pubkey.key_data[0] != 0x04
-            return -2
+            return Err(CertificateVerifyError.KeyMismatch)
         var qx: FeP256
         var qy: FeP256
         fep256_from_bytes(@qx, @pubkey.key_data[1])
         fep256_from_bytes(@qy, @pubkey.key_data[33])
         if p256_affine_on_curve(@qx, @qy) != 1
-            return -2
+            return Err(CertificateVerifyError.KeyMismatch)
         var q: P256Point
         p256_point_from_affine(@q, @qx, @qy)
 
         var sig: EcdsaSignature
         if ecdsa_sig_from_der(@cv.signature[0], cv.signature_len, @sig) != 0
-            return -3
+            return Err(CertificateVerifyError.BadSignatureEncoding)
 
-        var hash: [32]u8
-        sha256(@content[0], CV_CONTENT_LEN as i64, @hash[0])
+        var h = Sha256.new()
+        h.update(span_from_ptr<u8>(@content[0], CV_CONTENT_LEN as i64))
+        var hash: [32]u8 = h.finish()
         if ecdsa_p256_verify(@hash[0], @sig, @q) != 1
-            return -4
-        return 0
+            return Err(CertificateVerifyError.BadSignature)
+        return Ok(())
 
     if cv.algorithm == SIG_ECDSA_SECP384R1_SHA384
         if pubkey.algorithm != PUBKEY_TYPE_EC || pubkey.curve != EC_CURVE_P384
-            return -2
+            return Err(CertificateVerifyError.KeyMismatch)
         var q384: P384Point
         if p384_point_from_bytes(@q384, @pubkey.key_data[0], pubkey.key_len as i64) != 1
-            return -2
+            return Err(CertificateVerifyError.KeyMismatch)
         var sig384: EcdsaSignature384
         if ecdsa_p384_sig_from_der(@cv.signature[0], cv.signature_len, @sig384) != 0
-            return -3
+            return Err(CertificateVerifyError.BadSignatureEncoding)
+        # No streaming Sha384 type: Sha384 is Sha512's alias, so its IV is
+        # reached through the one-shot below.
         var hash384: [48]u8
         sha384(@content[0], CV_CONTENT_LEN as i64, @hash384[0])
         if ecdsa_p384_verify(@hash384[0], 48, @sig384, @q384) != 1
-            return -4
-        return 0
+            return Err(CertificateVerifyError.BadSignature)
+        return Ok(())
 
     if cv.algorithm == SIG_ED25519
         if pubkey.algorithm != PUBKEY_TYPE_ED25519 || pubkey.key_len != 32
-            return -2
+            return Err(CertificateVerifyError.KeyMismatch)
         if cv.signature_len != 64
-            return -3
-        if ed25519_verify(@cv.signature[0], @content[0], CV_CONTENT_LEN as u64, @pubkey.key_data[0]) != 1
-            return -4
-        return 0
+            return Err(CertificateVerifyError.BadSignatureEncoding)
+        var sig_bytes: [64]u8
+        mem_copy(@sig_bytes[0], @cv.signature[0], 64)
+        var key_bytes: [32]u8
+        mem_copy(@key_bytes[0], @pubkey.key_data[0], 32)
+        match Ed25519PublicKey.from_bytes(key_bytes)
+            Ok(ed_key) =>
+                let ed_sig = Ed25519Signature.from_bytes(sig_bytes)
+                match ed_key.verify(span_from_ptr<u8>(@content[0], CV_CONTENT_LEN as i64), @ed_sig)
+                    Ok(_) => return Ok(())
+                    Err(_) => return Err(CertificateVerifyError.BadSignature)
+            Err(_) => return Err(CertificateVerifyError.KeyMismatch)
 
     if cv.algorithm == SIG_RSA_PSS_RSAE_SHA256
         if pubkey.algorithm != PUBKEY_TYPE_RSA
-            return -2
+            return Err(CertificateVerifyError.KeyMismatch)
         var rsa_key: RsaPublicKey
         if rsa_parse_public_key(@pubkey.key_data[0], pubkey.key_len as i32, @rsa_key) != 0
-            return -2
+            return Err(CertificateVerifyError.KeyMismatch)
         if rsa_verify_pss_sha256(@rsa_key, @content[0], CV_CONTENT_LEN as i64, @cv.signature[0], cv.signature_len as i32) != 1
-            return -4
-        return 0
+            return Err(CertificateVerifyError.BadSignature)
+        return Ok(())
 
     # RSA-PKCS1 (forbidden), other RSA-PSS variants and anything else: refuse.
-    return -1
+    Err(CertificateVerifyError.UnsupportedAlgorithm)
 
 # ============================================================================
 # Finished Message
@@ -1142,38 +1172,45 @@ pub fn certificate_verify_verify(cv: *CertificateVerify, transcript_hash: *u8, p
 # finished_key = HKDF-Expand-Label(base_key, "finished", "", Hash.length)
 # verify_data = HMAC(finished_key, Transcript-Hash(handshake_context))
 #
-# Returns 0, or -1 when HKDF-Expand-Label refuses; out is then left
-# untouched and must not be sent (#2763).
+# Ok(()) with `out` (32 bytes) filled, or the HKDF-Expand-Label error; `out`
+# is then left untouched and must not be sent.
 [[must_use]]
-pub fn finished_compute(base_key: *u8, transcript_hash: *u8, out: *u8) -> i32
+pub fn finished_compute(base_key: [u8], transcript_hash: [u8], out: [u8]) -> Result<(), CryptoError>
+    if out.len != 32
+        return Err(CryptoError.InvalidLength)
     var finished_key: [32]u8
 
-    # Derive finished key
-    match hkdf_expand_label(base_key, "finished", null, 0, @finished_key[0], 32)
-        Ok(_) => pass
-        Err(_) => return -1
+    hkdf_expand_label(base_key, "finished", span_from_strview(""), @finished_key)?
 
-    # Compute HMAC
-    hmac_sha256_raw(@finished_key[0], 32, transcript_hash, 32, out)
+    let verify_data: [32]u8 = hmac_sha256(@finished_key, transcript_hash)
+    mem_copy(out.ptr, @verify_data[0], 32)
 
-    # Zero sensitive data
-    let finished_key_view4: [u8] = @finished_key
-    finished_key_view4.secure_zero()
-    return 0
+    let key_view: [u8] = @finished_key
+    key_view.secure_zero()
+    let data_view: [u8] = @verify_data
+    data_view.secure_zero()
+    Ok(())
 
-# Verify received Finished message
-# Returns 1 on match, 0 on mismatch, -1 when verify_data cannot be computed
-# (callers accept only 1).
-pub fn finished_verify(base_key: *u8, transcript_hash: *u8, received: *u8) -> i32
+# Verify received Finished message: Ok(()) on match, else
+# Err(AuthenticationFailed) for a mismatch or the derivation's error.
+[[must_use]]
+pub fn finished_verify(
+    base_key: [u8],
+    transcript_hash: [u8],
+    received: [u8]
+) -> Result<(), CryptoError>
+    if received.len != 32
+        return Err(CryptoError.InvalidLength)
     var expected: [32]u8
-    if finished_compute(base_key, transcript_hash, @expected[0]) != 0
-        return -1
+    finished_compute(base_key, transcript_hash, @expected)?
 
-    let result: i32 = mem_eq(@expected[0], received, 32)
-    let expected_view5: [u8] = @expected
-    expected_view5.secure_zero()
+    let match_code: i32 = mem_eq(@expected[0], received.ptr, 32)
+    let expected_view: [u8] = @expected
+    expected_view.secure_zero()
 
-    return result
+    if match_code != 1
+        return Err(CryptoError.AuthenticationFailed)
+    Ok(())
 
 # Serialize Finished message (just the verify_data)
 pub fn finished_serialize(verify_data: *u8, out: *u8) -> i64

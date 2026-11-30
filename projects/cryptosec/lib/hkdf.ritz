@@ -10,6 +10,7 @@
 
 import ritzlib.sys
 import ritzlib.strview
+import ritzlib.gvec { Vec, vec_zeroed }
 
 import crypto_error
 import hmac
@@ -178,3 +179,106 @@ pub fn hkdf_expand_str(prk: StrView, info: StrView, okm: *u8, okm_len: u64) -> R
 # Combined HKDF with StrView inputs (idiomatic Ritz API)
 pub fn hkdf_sha256_str(salt: StrView, ikm: StrView, info: StrView, okm: *u8, okm_len: u64) -> Result<i64, CryptoError>
     return hkdf_sha256(salt.ptr, salt.len as u64, ikm.ptr, ikm.len as u64, info.ptr, info.len as u64, okm, okm_len)
+
+# ============================================================================
+# Idiomatic API: slices in, an owning result out
+# ============================================================================
+
+# HKDF-Extract's output, a 32-byte PRK for SHA-256. Wiped on drop.
+pub struct Prk
+    bytes: [32]u8
+
+impl Drop for Prk
+    fn drop(self: @&Prk)
+        let view: [u8] = @self.bytes
+        view.secure_zero()
+
+# The output of HKDF-Expand: up to 255 * HashLen bytes (RFC 5869 §2.3),
+# owned and wiped on drop.
+pub struct Okm
+    data: Vec<u8>
+
+impl Drop for Okm
+    fn drop(self: @&Okm)
+        if self.data.len() > 0
+            let view: [u8] = span_from_ptr<u8>(self.data.as_ptr(), self.data.len())
+            view.secure_zero()
+
+# The HKDF construction, as a namespace for its two stages.
+pub struct Hkdf
+
+impl Hkdf
+    # HKDF-Extract (RFC 5869 §2.2): PRK = HMAC-SHA256(salt, ikm). An empty
+    # `salt` is the HashLen zero salt the RFC defines for "no salt".
+    pub fn extract(salt: [u8], ikm: [u8]) -> Prk
+        var prk: [32]u8
+        hkdf_extract(salt.ptr, salt.len as u64, ikm.ptr, ikm.len as u64, @prk[0])
+        let out: Prk = Prk { bytes: prk }
+        let view: [u8] = @prk
+        view.secure_zero()
+        out
+
+impl Prk
+    # A PRK from the 32 bytes a key schedule already holds. A TLS 1.3 traffic
+    # secret is used exactly this way, as HKDF-Expand's PRK.
+    pub fn from_bytes(bytes: [32]u8) -> Prk
+        Prk { bytes: bytes }
+
+    # The 32 bytes of the PRK.
+    pub fn to_bytes(self: @Prk) -> [32]u8
+        self.bytes
+
+    # Copy the PRK into `dst`, which must be 32 bytes long.
+    pub fn copy_to(self: @Prk, dst: [u8]) -> Result<(), CryptoError>
+        if dst.len != 32
+            return Err(CryptoError.InvalidLength)
+        let view: [u8] = @self.bytes
+        mem_copy(dst.ptr, view.ptr, 32)
+        Ok(())
+
+    # HKDF-Expand (RFC 5869 §2.3): the first `len` bytes of
+    # T(1) || T(2) || ..., where T(i) = HMAC-SHA256(PRK, T(i-1) || info || i).
+    # Err(InvalidLength) when `len` is negative or over 255 * HashLen, and no
+    # output is produced then.
+    pub fn expand(self: @Prk, info: [u8], len: i64) -> Result<Okm, CryptoError>
+        if len < 0 or len > HKDF_SHA256_MAX_OKM_LEN as i64
+            return Err(CryptoError.InvalidLength)
+        if info.ptr == null and info.len > 0
+            return Err(CryptoError.InvalidLength)
+        let okm: Okm = match Okm.alloc(len)
+            Some(o) => o
+            None => return Err(CryptoError.AllocationFailed)
+        let prk: [u8] = @self.bytes
+        let dst: [u8] = span_from_ptr<u8>(okm.data.as_ptr(), okm.data.len())
+        let ilen: u64 = info.len as u64
+        let olen: u64 = len as u64
+        let r: Result<i64, CryptoError> = hkdf_expand(prk.ptr, info.ptr, ilen, dst.ptr, olen)
+        match r
+            Ok(_) => pass
+            Err(e) => return Err(e)
+        Ok(okm)
+
+impl Okm
+    # An owned output buffer of `len` zeroed bytes. None when the allocator
+    # cannot supply it.
+    fn alloc(len: i64) -> Option<Okm>
+        let data: Vec<u8> = vec_zeroed<u8>(len)
+        if data.len() != len
+            return None
+        Some(Okm { data: data })
+
+    # Number of derived bytes.
+    pub fn len(self: @Okm) -> i64
+        self.data.len()
+
+    # The derived bytes as a slice of `len`.
+    pub fn bytes(self: @Okm) -> [u8]
+        span_from_ptr<u8>(self.data.as_ptr(), self.data.len())
+
+    # Copy the derived bytes into `dst`, which must be exactly `len` long.
+    pub fn copy_to(self: @Okm, dst: [u8]) -> Result<(), CryptoError>
+        if dst.len != self.data.len()
+            return Err(CryptoError.InvalidLength)
+        let view: [u8] = span_from_ptr<u8>(self.data.as_ptr(), self.data.len())
+        mem_copy(dst.ptr, view.ptr, self.data.len())
+        Ok(())
