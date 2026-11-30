@@ -1,0 +1,487 @@
+# Harland netstack: TCP segment codec (docs/TCP.md section 1)
+#
+# The golden segments are the bytes Linux puts on the wire for a loopback
+# 10.0.2.15 -> 10.0.2.2 connection whose SYN carries MSS, SACK-permitted,
+# timestamps and window scale in Linux's order, with the checksums from an
+# independent implementation of RFC 1071 (the oracle the pinned bytes came
+# from). Each is parsed and re-serialised byte for byte.
+
+import netstack.tcp.segment {
+    Segment, SegError, SackBlock,
+    TCP_FIN, TCP_SYN, TCP_RST, TCP_PSH, TCP_ACK, TCP_ECE, TCP_CWR,
+    parse, seq_lt, seq_le, seq_gt, seq_ge, seq_between, seq_add, seq_diff
+}
+
+const OUR_IP: u32 = 0x0A00020F       # 10.0.2.15
+const PEER_IP: u32 = 0x0A000202      # 10.0.2.2
+
+# SYN, 44000 -> 80, all four options in Linux's order. data offset 10.
+const SYN: [40]u8 = [
+    0xAB, 0xE0, 0x00, 0x50, 0x12, 0x34, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0xA0, 0x02, 0xFA, 0xF0,
+    0x32, 0x34, 0x00, 0x00, 0x02, 0x04, 0x05, 0xB4,
+    0x04, 0x02, 0x08, 0x0A, 0x11, 0x22, 0x33, 0x44,
+    0x00, 0x00, 0x00, 0x00, 0x01, 0x03, 0x03, 0x07
+]
+
+# PSH|ACK, 80 -> 44000, nine bytes of application data, no options.
+const DATA: [29]u8 = [
+    0x00, 0x50, 0xAB, 0xE0, 0x12, 0x34, 0x00, 0x01,
+    0x12, 0x34, 0x00, 0x01, 0x50, 0x18, 0x01, 0xF6,
+    0x9C, 0xBF, 0x00, 0x00, 0x68, 0x65, 0x6C, 0x6C,
+    0x6F, 0x2D, 0x74, 0x63, 0x70
+]
+
+# FIN|ACK with three payload bytes, 44000 -> 80.
+const FIN: [23]u8 = [
+    0xAB, 0xE0, 0x00, 0x50, 0x12, 0x34, 0x00, 0x0A,
+    0x12, 0x34, 0x00, 0x0A, 0x50, 0x11, 0xFA, 0xF0,
+    0x04, 0xA9, 0x00, 0x00, 0x62, 0x79, 0x65
+]
+
+# RST|ACK, 80 -> 44000, zero window, no options.
+const RST: [20]u8 = [
+    0x00, 0x50, 0xAB, 0xE0, 0x22, 0x22, 0x22, 0x22,
+    0x12, 0x34, 0x00, 0x01, 0x50, 0x14, 0x00, 0x00,
+    0x95, 0x16, 0x00, 0x00
+]
+
+# ACK, 80 -> 44000, NOP NOP then one SACK option with two blocks.
+const SACK: [40]u8 = [
+    0x00, 0x50, 0xAB, 0xE0, 0x12, 0x34, 0x00, 0x09,
+    0x12, 0x34, 0x00, 0x0A, 0xA0, 0x10, 0x01, 0xF6,
+    0x25, 0x8B, 0x00, 0x00, 0x01, 0x01, 0x05, 0x12,
+    0x12, 0x34, 0x00, 0x10, 0x12, 0x34, 0x00, 0x20,
+    0x12, 0x34, 0x00, 0x30, 0x12, 0x34, 0x00, 0x40
+]
+
+# SYN, an unknown option (kind 254, length 4) before MSS, then NOP NOP and
+# two padding bytes: the unknown option is skipped by its length, not a
+# reason to reject the segment.
+const UNKNOWN: [32]u8 = [
+    0xAB, 0xE0, 0x00, 0x50, 0x00, 0x00, 0x00, 0x01,
+    0x00, 0x00, 0x00, 0x00, 0x80, 0x02, 0x04, 0x00,
+    0x06, 0x1B, 0x00, 0x00, 0xFE, 0x04, 0xAA, 0xBB,
+    0x02, 0x04, 0x05, 0xB4, 0x01, 0x01, 0x00, 0x00
+]
+
+var g_out: [2048]u8
+
+fn same(a: [u8], b: [u8]) -> bool
+    if a.len != b.len
+        return false
+    for i in 0..a.len
+        if a[i] != b[i]
+            return false
+    true
+
+fn dropped(r: Result<Segment, SegError>, why: SegError) -> bool
+    match r
+        Err(w) => w == why
+        Ok(_) => false
+
+fn mss_is(got: Option<u16>, want: u16) -> bool
+    match got
+        Some(v) => v == want
+        None => false
+
+fn scale_is(got: Option<u8>, want: u8) -> bool
+    match got
+        Some(v) => v == want
+        None => false
+
+fn block_is(got: Option<SackBlock>, left: u32, right: u32) -> bool
+    match got
+        Some(b) => b.left == left and b.right == right
+        None => false
+
+# Parse `bytes` and write it back unchanged into g_out.
+fn round_trips(bytes: [u8], src: u32, dst: u32) -> bool
+    match parse(bytes, src, dst)
+        Ok(s) =>
+            let out: [u8] = @g_out
+            match s.write_to(out, src, dst)
+                Ok(n) => n == bytes.len and same(out[0..n], bytes)
+                Err(_) => false
+        Err(_) => false
+
+[[test]]
+fn test_syn_header_fields_and_options() -> i32
+    match parse(@SYN, OUR_IP, PEER_IP)
+        Ok(s) =>
+            assert s.src_port == 44000, "source port"
+            assert s.dst_port == 80, "destination port"
+            assert s.seq == 0x12340000, "sequence number"
+            assert s.ack == 0, "acknowledgement"
+            assert s.window == 64240, "window"
+            assert s.urgent == 0, "urgent pointer"
+            assert s.header_len() == 40, "data offset of ten words"
+            assert s.payload.len == 0, "no payload"
+            assert s.has(TCP_SYN), "SYN"
+            assert not s.has(TCP_ACK), "not ACK"
+            assert not s.has(TCP_RST), "not RST"
+            assert not s.has(TCP_ECE), "not ECE"
+            assert not s.has(TCP_CWR), "not CWR"
+            assert mss_is(s.mss(), 1460), "MSS 1460"
+            assert s.sack_permitted(), "SACK permitted"
+            assert scale_is(s.window_scale(), 7), "window scale 7"
+            match s.timestamps()
+                Some(t) =>
+                    assert t.val == 0x11223344, "timestamp value"
+                    assert t.ecr == 0, "timestamp echo"
+                None =>
+                    assert false, "timestamp option"
+        Err(_) =>
+            assert false, "the SYN parses"
+    0
+
+[[test]]
+fn test_data_and_fin_read_the_flags_bits() -> i32
+    match parse(@DATA, PEER_IP, OUR_IP)
+        Ok(s) =>
+            assert s.has(TCP_PSH) and s.has(TCP_ACK), "PSH and ACK"
+            assert not s.has(TCP_SYN) and not s.has(TCP_FIN), "neither SYN nor FIN"
+            assert s.payload.len == 9, "nine payload bytes"
+            assert s.ack == 0x12340001, "acknowledgement"
+        Err(_) =>
+            assert false, "the data segment parses"
+    match parse(@FIN, OUR_IP, PEER_IP)
+        Ok(s) =>
+            assert s.has(TCP_FIN) and s.has(TCP_ACK), "FIN and ACK"
+            assert s.payload.len == 3, "three payload bytes"
+            assert s.payload[0] == 'b', "payload is the wire's: b"
+        Err(_) =>
+            assert false, "the FIN parses"
+    match parse(@RST, PEER_IP, OUR_IP)
+        Ok(s) =>
+            assert s.has(TCP_RST) and s.has(TCP_ACK), "RST and ACK"
+            assert s.window == 0, "zero window"
+        Err(_) =>
+            assert false, "the RST parses"
+    0
+
+[[test]]
+fn test_golden_segments_round_trip() -> i32
+    assert round_trips(@SYN, OUR_IP, PEER_IP), "SYN with every option"
+    assert round_trips(@DATA, PEER_IP, OUR_IP), "PSH with data"
+    assert round_trips(@FIN, OUR_IP, PEER_IP), "FIN with data"
+    assert round_trips(@RST, PEER_IP, OUR_IP), "RST"
+    assert round_trips(@SACK, PEER_IP, OUR_IP), "ACK with a SACK option"
+    0
+
+[[test]]
+fn test_builders_reproduce_the_linux_syn() -> i32
+    let empty: [0]u8 = []
+    var s = Segment.new(44000, 80, 0x12340000, 0, TCP_SYN, 64240, @empty)
+    match s.add_mss(1460)
+        Ok(_) => pass
+        Err(_) => return 1
+    match s.add_sack_permitted()
+        Ok(_) => pass
+        Err(_) => return 2
+    match s.add_timestamps(0x11223344, 0)
+        Ok(_) => pass
+        Err(_) => return 3
+    match s.add_nop()
+        Ok(_) => pass
+        Err(_) => return 4
+    match s.add_window_scale(7)
+        Ok(_) => pass
+        Err(_) => return 5
+    let out: [u8] = @g_out
+    match s.write_to(out, OUR_IP, PEER_IP)
+        Ok(n) =>
+            assert n == 40, "forty bytes with the options"
+            assert same(out[0..n], @SYN), "the bytes Linux emits"
+        Err(_) =>
+            assert false, "the SYN serialises"
+    0
+
+[[test]]
+fn test_builders_reproduce_the_data_segment() -> i32
+    let payload: [9]u8 = ['h', 'e', 'l', 'l', 'o', '-', 't', 'c', 'p']
+    let s = Segment.new(80, 44000, 0x12340001, 0x12340001, TCP_ACK | TCP_PSH, 502, @payload)
+    let out: [u8] = @g_out
+    match s.write_to(out, PEER_IP, OUR_IP)
+        Ok(n) =>
+            assert n == 29, "header and payload"
+            assert same(out[0..n], @DATA), "the checksum and header are the wire's"
+        Err(_) =>
+            assert false, "the data segment serialises"
+    0
+
+[[test]]
+fn test_sack_blocks_are_decoded() -> i32
+    match parse(@SACK, PEER_IP, OUR_IP)
+        Ok(s) =>
+            assert s.sack_block_count() == 2, "two blocks"
+            assert block_is(s.sack_block(0), 0x12340010, 0x12340020), "first block"
+            assert block_is(s.sack_block(1), 0x12340030, 0x12340040), "second block"
+            assert s.sack_block(2).is_none(), "no third block"
+        Err(_) =>
+            assert false, "the SACK segment parses"
+    0
+
+[[test]]
+fn test_add_sack_serialises_the_golden() -> i32
+    let blocks: [2]SackBlock = [
+        SackBlock { left: 0x12340010, right: 0x12340020 },
+        SackBlock { left: 0x12340030, right: 0x12340040 }
+    ]
+    let empty: [0]u8 = []
+    var s = Segment.new(80, 44000, 0x12340009, 0x1234000A, TCP_ACK, 502, @empty)
+    match s.add_nop()
+        Ok(_) => pass
+        Err(_) => return 1
+    match s.add_nop()
+        Ok(_) => pass
+        Err(_) => return 2
+    match s.add_sack(@blocks)
+        Ok(_) => pass
+        Err(_) => return 3
+    let out: [u8] = @g_out
+    match s.write_to(out, PEER_IP, OUR_IP)
+        Ok(n) =>
+            assert n == 40, "twenty bytes of options"
+            assert same(out[0..n], @SACK), "the bytes the oracle pinned"
+        Err(_) =>
+            assert false, "the SACK segment serialises"
+    0
+
+[[test]]
+fn test_an_option_area_is_padded_to_a_word() -> i32
+    let empty: [0]u8 = []
+    var s = Segment.new(1, 2, 3, 4, TCP_SYN, 100, @empty)
+    match s.add_window_scale(7)
+        Ok(_) =>
+            pass
+        Err(_) =>
+            return 1
+    assert s.header_len() == 24, "three option bytes round up to four"
+    let out: [u8] = @g_out
+    match s.write_to(out, OUR_IP, PEER_IP)
+        Ok(n) =>
+            assert n == 24, "header and the pad"
+            assert out[12] == 0x60, "data offset six words"
+            assert out[23] == 0, "the pad byte is zero, an EOL"
+            match parse(out[0..n], OUR_IP, PEER_IP)
+                Ok(back) =>
+                    assert scale_is(back.window_scale(), 7), "the option reads back"
+                Err(_) =>
+                    return 2
+        Err(_) =>
+            return 3
+    0
+
+[[test]]
+fn test_add_eol_ends_the_option_area() -> i32
+    let empty: [0]u8 = []
+    var s = Segment.new(1, 2, 3, 4, TCP_SYN, 100, @empty)
+    match s.add_window_scale(7)
+        Ok(_) =>
+            pass
+        Err(_) =>
+            return 1
+    match s.add_eol()
+        Ok(_) =>
+            pass
+        Err(_) =>
+            return 2
+    assert s.header_len() == 24, "four option bytes"
+    let out: [u8] = @g_out
+    match s.write_to(out, OUR_IP, PEER_IP)
+        Ok(n) =>
+            assert n == 24, "header and options"
+            assert out[23] == 0, "the EOL byte"
+            match parse(out[0..n], OUR_IP, PEER_IP)
+                Ok(back) =>
+                    assert scale_is(back.window_scale(), 7), "the option before the EOL"
+                Err(_) =>
+                    return 3
+        Err(_) =>
+            return 4
+    0
+
+[[test]]
+fn test_unknown_option_is_skipped_by_length() -> i32
+    assert round_trips(@UNKNOWN, OUR_IP, PEER_IP), "an unknown option round-trips"
+    match parse(@UNKNOWN, OUR_IP, PEER_IP)
+        Ok(s) =>
+            assert mss_is(s.mss(), 1460), "MSS after an unknown option"
+            assert not s.sack_permitted(), "no SACK permitted"
+        Err(_) =>
+            assert false, "the unknown option is skipped"
+    0
+
+[[test]]
+fn test_checksum_is_verified_over_the_pseudo_header() -> i32
+    assert round_trips(@DATA, PEER_IP, OUR_IP), "the checksum verifies"
+    # The same bytes from another source are a different pseudo-header.
+    if not dropped(parse(@DATA, 0x0A000203, OUR_IP), SegError.Checksum)
+        return 1
+    # And a payload byte flipped after the checksum was written.
+    let d: [u8] = @DATA
+    for i in 0..d.len
+        g_out[i] = d[i]
+    g_out[20] = g_out[20] ^ 0x20
+    let scratch: [u8] = @g_out
+    let bad: [u8] = scratch[0..d.len]
+    if not dropped(parse(bad, PEER_IP, OUR_IP), SegError.Checksum)
+        return 2
+    0
+
+[[test]]
+fn test_untrusted_offsets_and_options_are_typed_errors() -> i32
+    let d: [u8] = @DATA
+    for i in 0..d.len
+        g_out[i] = d[i]
+    let scratch: [u8] = @g_out
+    let seg: [u8] = scratch[0..d.len]
+    # A data offset below five: 0x40 is four words.
+    g_out[12] = 0x40
+    if not dropped(parse(seg, PEER_IP, OUR_IP), SegError.Offset)
+        return 1
+    # A data offset past the end of the segment: fifteen words is sixty bytes.
+    g_out[12] = 0xF0
+    if not dropped(parse(seg, PEER_IP, OUR_IP), SegError.Offset)
+        return 2
+    if not dropped(parse(seg[0..19], PEER_IP, OUR_IP), SegError.Short)
+        return 3
+    # Six words of header, four option bytes: a length of 0 or 1 is refused.
+    for i in 0..24
+        g_out[i] = 0
+    g_out[12] = 0x60
+    g_out[13] = TCP_SYN
+    g_out[20] = 0x02
+    g_out[21] = 0x00
+    let six: [u8] = scratch[0..24]
+    if not dropped(parse(six, OUR_IP, PEER_IP), SegError.OptionLength)
+        return 4
+    g_out[21] = 0x01
+    if not dropped(parse(six, OUR_IP, PEER_IP), SegError.OptionLength)
+        return 5
+    # A length that overruns the option area, and a kind with no room for
+    # its length byte at all.
+    g_out[20] = 0x08
+    g_out[21] = 0x0C
+    if not dropped(parse(six, OUR_IP, PEER_IP), SegError.OptionLength)
+        return 6
+    g_out[20] = 0x01
+    g_out[21] = 0x01
+    g_out[22] = 0x01
+    g_out[23] = 0x08
+    if not dropped(parse(six, OUR_IP, PEER_IP), SegError.OptionLength)
+        return 7
+    0
+
+[[test]]
+fn test_write_to_refuses_a_buffer_that_does_not_fit() -> i32
+    let payload: [9]u8 = ['h', 'e', 'l', 'l', 'o', '-', 't', 'c', 'p']
+    let s = Segment.new(80, 44000, 0x12340001, 0x12340001, TCP_ACK | TCP_PSH, 502, @payload)
+    let out: [u8] = @g_out
+    match s.write_to(out[0..28], PEER_IP, OUR_IP)
+        Ok(_) => 1
+        Err(e) => if e == SegError.TooBig then 0 else 2
+
+[[test]]
+fn test_builder_errors_are_typed() -> i32
+    let empty: [0]u8 = []
+    let no_blocks: [0]SackBlock = []
+    let too_many: [5]SackBlock = [
+        SackBlock { left: 1, right: 2 },
+        SackBlock { left: 3, right: 4 },
+        SackBlock { left: 5, right: 6 },
+        SackBlock { left: 7, right: 8 },
+        SackBlock { left: 9, right: 10 }
+    ]
+    var s = Segment.new(1, 2, 0, 0, TCP_ACK, 100, @empty)
+    match s.add_sack(@no_blocks)
+        Err(e) =>
+            if e != SegError.BlockCount
+                return 1
+        Ok(_) =>
+            return 2
+    match s.add_sack(@too_many)
+        Err(e) =>
+            if e != SegError.BlockCount
+                return 3
+        Ok(_) =>
+            return 4
+    for _ in 0..10
+        match s.add_mss(1460)
+            Ok(_) =>
+                pass
+            Err(_) =>
+                return 5
+    match s.add_mss(1460)
+        Err(e) =>
+            if e != SegError.TooBig
+                return 6
+        Ok(_) =>
+            return 7
+    0
+
+[[test]]
+fn test_a_segment_longer_than_ipv4_can_carry_is_refused() -> i32
+    var big: [65536]u8
+    let bytes: [u8] = @big
+    match parse(bytes, OUR_IP, PEER_IP)
+        Err(e) =>
+            if e == SegError.Length then 0 else 1
+        Ok(_) =>
+            2
+
+[[test]]
+fn test_sequence_arithmetic_wraps() -> i32
+    assert seq_lt(1, 2), "1 is before 2"
+    assert not seq_lt(2, 1), "2 is not before 1"
+    assert not seq_lt(5, 5), "equal is not before"
+    assert seq_lt(0xFFFFFFFF, 0), "the last value is before zero"
+    assert not seq_lt(0, 0xFFFFFFFF), "zero is after the last value"
+    assert seq_le(5, 5), "equal is at or before"
+    assert seq_le(0xFFFFFFFF, 0), "the wrap is at or before zero"
+    assert not seq_le(0, 0xFFFFFFFF), "zero is not at or before the last value"
+    assert seq_gt(2, 1), "2 is after 1"
+    assert seq_ge(5, 5), "equal is at or after"
+    assert seq_add(0xFFFFFFFE, 3) == 1, "three on from the penultimate wraps"
+    assert seq_diff(1, 0xFFFFFFFF) == 2, "the distance across the wrap"
+    assert seq_between(15, 10, 20), "inside"
+    assert not seq_between(5, 10, 20), "before"
+    assert not seq_between(20, 10, 20), "the end is exclusive"
+    assert seq_between(0xFFFFFFFF, 0xFFFFFFFE, 1), "inside across the wrap"
+    assert seq_between(0, 0xFFFFFFFE, 1), "the far side of the wrap"
+    assert not seq_between(1, 0xFFFFFFFE, 1), "the end is exclusive across the wrap"
+    0
+
+[[test]]
+fn test_random_and_truncated_buffers_never_crash() -> i32
+    var state: u32 = 0x12345678
+    for _ in 0..4000
+        state = state *% 1664525 +% 1013904223
+        let len: i64 = (state % 80) as i64
+        for i in 0..len
+            state = state *% 1664525 +% 1013904223
+            g_out[i] = (state >> 24) as u8
+        let scratch: [u8] = @g_out
+        let bytes: [u8] = scratch[0..len]
+        match parse(bytes, OUR_IP, PEER_IP)
+            Ok(s) =>
+                let out: [u8] = scratch[1024..2048]
+                match s.write_to(out, OUR_IP, PEER_IP)
+                    Ok(n) =>
+                        if n != len or not same(out[0..n], bytes)
+                            return 1
+                    Err(_) =>
+                        return 2
+            Err(_) =>
+                pass
+    # Every truncation of a valid SYN fails before it reads past the end.
+    let syn: [u8] = @SYN
+    for n in 0..syn.len
+        let cut: [u8] = syn[0..n]
+        match parse(cut, OUR_IP, PEER_IP)
+            Ok(_) =>
+                return 3
+            Err(_) =>
+                pass
+    0

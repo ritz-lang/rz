@@ -89,7 +89,7 @@ Indium is a distribution, not the kernel. Code that the kernel spawns, or that d
 
 | Path | Contents |
 |---|---|
-| `projects/harland/netstack/` | The protocol leaf package: Ethernet demux, ARP, IPv4, ICMP, UDP, DHCP. No kernel imports. Host-tested. It is the port of `docs/stack_example/`. |
+| `projects/harland/netstack/` | The protocol leaf package: Ethernet demux, ARP, IPv4, ICMP, UDP, DHCP. No kernel imports. Host-tested. It is the port of `docs/stack_example/`. The TCP milestone's pure core joins it under `src/tcp/`, designed in `docs/TCP.md`. |
 | `projects/harland/net_abi/` | `AppDesc`, the request and event records, and the app-exchange layout below. A leaf package on the `boot_abi` / `driver_abi` pattern. |
 | `projects/harland/system/` | The package for the programs the kernel spawns. `src/netd.ritz` is `[[bin]] netd`, this service with the NIC's driver inside it. `src/netsvc.ritz` is its stack, generic over `Nic`, and `src/seat.ritz` its half of the frame seat until the handoff. It uses the same freestanding user target and linker script as Indium's bins. The Indium image build installs it as `/bin/netd`. D9 (#4875) removed `[[bin]] virtio-net`. |
 | `projects/harland/nic/` | Added by D9 (#4875): the NIC interface (`src/nic.ritz`: `trait Nic`, `RxFrame`, `TxFrame`), its virtio-net implementation (`src/virtio.ritz`, moved from `system/src/virtio_net.ritz` and `system/src/vnet.ritz`), and a loopback `Nic` the host tests run netd on (`src/loopback.ritz`). A leaf package on the `virtio_abi` pattern, with no kernel imports and no syscalls. netd does the syscalls and passes in the mapped windows and DMA runs. ENA and e1000e implement the same trait later. |
@@ -387,6 +387,13 @@ flowchart TB
 The service stores only the options the ACK contains. A missing router leaves the gateway unset, and off-link destinations stay unreachable. A missing netmask installs no prefix, so only the host address is on-link. The QEMU user-net fixture supplies 10.0.2.2 and 255.255.255.0 when a test needs those values. `dhcp_on_ack` stops inventing them.
 
 ## TCP
+
+The TCP milestone's design is [`TCP.md`](TCP.md): the sans-I/O core in
+`netstack/src/tcp/` (segment codec, per-connection state machine driven by
+`on_segment`, `on_timer` and `on_app`, connection table), the app ABI's new
+kinds, the send and receive buffers, the timers, ISN and ephemeral-port
+generation, and the `libnet` stream API. This section keeps the milestone's
+status and the service's place in the stack; `TCP.md` decides the rest.
 
 TCP is not part of the first cutover named in the overview. The kernel's TCP arm returns 0 today, and it keeps returning 0 until the work below is its own change.
 
@@ -867,6 +874,7 @@ ARP lifetime, the pending-send cap, the ping deadline, DHCP retransmission, and 
 - `projects/harland/system/src/netd.ritz` (`/bin/netd`) and `projects/harland/system/src/virtio_net.ritz` (`/bin/virtio-net`) — the programs the kernel spawns. Under D9 only `/bin/netd`, with the driver in `projects/harland/nic/`
 - `projects/harland/docs/RING1_DRIVER.md` "Decision D9" and PR 8 — the options D9 weighed, and the fold
 - `projects/harland/netstack/`, `projects/harland/net_abi/`, `projects/harland/libnet/` — the protocol leaf, the app-exchange records, and the ring-3 library
+- `projects/harland/docs/TCP.md` — the TCP milestone: sans-I/O core, app ABI, buffers, timers, ISNs, ports and the `libnet` stream API
 - `projects/harland/docs/ARCHITECTURE.md` — phase 5, the ring-2 stack; rings 1 and 2 as capability tiers at CPL 3
 - `projects/harland/docs/NETWORK_DESIGN.md` — ring-2 section; syscall 40/41 and the IOPORT line are stale
 - `projects/harland/kernel/src/net/stack.ritz` — `net_poll`, `handle_ipv4_packet`, `handle_udp_packet`

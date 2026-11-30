@@ -1,0 +1,433 @@
+# Harland netstack: TCP segment codec (docs/TCP.md section 1)
+#
+# Parse and serialise one TCP segment from the IPv4 body: ports, sequence
+# and acknowledgement numbers, the data offset, every flag bit, window,
+# checksum and urgent pointer, plus the option area. The checksum covers
+# the IPv4 pseudo-header, so a segment verifies only against the addresses
+# it was sent between. Parse keeps the option area exactly as it sits on
+# the wire, padding included, so a segment parses and serialises back byte
+# for byte; the typed accessors (MSS, window scale, SACK, timestamps) read
+# it without a copy.
+#
+# Untrusted input: every length is checked before it is indexed. A data
+# offset under 5 or past the segment, an option length under 2, an option
+# past the option area, and a segment longer than an IPv4 packet can carry
+# are typed errors, never a read past the end. Unknown options are skipped
+# by their length, which is what RFC 9293 requires of a receiver.
+#
+# Sequence numbers are u32 modulo 2^32; compare and advance them through
+# the helpers at the end of this file, never with `<` or `+`.
+
+import netstack.bytes { be16_get, be16_put, be32_get, be32_put }
+import netstack.checksum { inet_sum, inet_sum_word, inet_fold }
+import netstack.ipv4 { IPPROTO_TCP, IPV4_TOTAL_MAX }
+
+pub const TCP_HEADER_MIN: i64 = 20
+pub const TCP_OPTIONS_MAX: i64 = 40
+pub const TCP_MAX_SACK_BLOCKS: i64 = 4
+
+# The flag byte at offset 13. Every bit is a name; ECE and CWR are carried
+# and compared, and their ECN behaviour is not this milestone's.
+pub const TCP_FIN: u8 = 0x01
+pub const TCP_SYN: u8 = 0x02
+pub const TCP_RST: u8 = 0x04
+pub const TCP_PSH: u8 = 0x08
+pub const TCP_ACK: u8 = 0x10
+pub const TCP_URG: u8 = 0x20
+pub const TCP_ECE: u8 = 0x40
+pub const TCP_CWR: u8 = 0x80
+
+# Option kinds (RFC 9293 section 3.1).
+const OPT_END: u8 = 0
+const OPT_NOP: u8 = 1
+const OPT_MSS: u8 = 2
+const OPT_WINDOW_SCALE: u8 = 3
+const OPT_SACK_PERMITTED: u8 = 4
+const OPT_SACK: u8 = 5
+const OPT_TIMESTAMPS: u8 = 8
+
+# A SACK option is its kind and length byte, then eight bytes per block.
+const SACK_OPTION_FIXED: i64 = 2
+const SACK_BLOCK_BYTES: i64 = 8
+
+# The first u32 with the high bit set: a sequence difference at or above
+# this reads as negative, so `a` is before `b`.
+const SEQ_HALF_SPACE: u32 = 0x80000000
+
+# Why a segment did not parse, or could not be written.
+pub enum SegError
+    Short                            # under TCP_HEADER_MIN bytes
+    Offset                           # data offset under 5, or the header past the segment
+    OptionLength                     # an option length under 2, or an option past the area
+    Length                           # longer than an IPv4 packet can carry
+    Checksum                         # the pseudo-header checksum does not verify
+    TooBig                           # serialise: the segment does not fit `out`
+    BlockCount                       # serialise: a SACK option with 0 or over 4 blocks
+
+# One SACK block: the two edges of a contiguous received range.
+pub struct SackBlock
+    left: u32
+    right: u32
+
+# The timestamps option's two values.
+pub struct Timestamps
+    val: u32                         # TSval: the sender's clock
+    ecr: u32                         # TSecr: the sender's echo of the peer's
+
+# One TCP segment. `options` is the wire option area, padding included;
+# `payload` is the bytes after the header, a view into the caller's
+# segment on parse and into the caller's buffer on a constructed one.
+pub struct Segment
+    src_port: u16
+    dst_port: u16
+    seq: u32
+    ack: u32
+    flags: u8
+    window: u16
+    urgent: u16
+    options: [40]u8
+    options_len: i64
+    payload: [u8]
+
+# Where an option sits in the option area.
+struct OptAt
+    at: i64
+    len: i64
+
+impl Segment
+    # A segment with no options and no urgent pointer; options are added
+    # with add_mss and its siblings.
+    pub fn new(
+        src_port: u16, dst_port: u16, seq: u32, ack: u32,
+        flags: u8, window: u16, payload: [u8]
+    ) -> Segment
+        Segment {
+            src_port: src_port,
+            dst_port: dst_port,
+            seq: seq,
+            ack: ack,
+            flags: flags,
+            window: window,
+            options: [0; 40],
+            options_len: 0,
+            payload: payload
+        }
+
+    # The header length the segment serialises to: TCP_HEADER_MIN plus the
+    # option area rounded up to a 32-bit word.
+    pub fn header_len(self: @Segment) -> i64
+        TCP_HEADER_MIN + option_area_len(self.options_len)
+
+    # True when `flag` is set. `flag` is one TCP_* bit.
+    pub fn has(self: @Segment, flag: u8) -> bool
+        (self.flags & flag) != 0
+
+    # Write the header, options and payload into the start of `out`,
+    # filling the checksum over the pseudo-header `src` to `dst`, and
+    # return the segment length. Nothing is written when it does not fit.
+    pub fn write_to(self: @Segment, out: [u8], src: u32, dst: u32) -> Result<i64, SegError>
+        let opt_len = option_area_len(self.options_len)
+        if opt_len > TCP_OPTIONS_MAX
+            return Err(SegError.TooBig)
+        let header_len = TCP_HEADER_MIN + opt_len
+        let total = header_len + self.payload.len
+        if total > IPV4_TOTAL_MAX
+            return Err(SegError.Length)
+        if total > out.len
+            return Err(SegError.TooBig)
+        be16_put(out, 0, self.src_port)
+        be16_put(out, 2, self.dst_port)
+        be32_put(out, 4, self.seq)
+        be32_put(out, 8, self.ack)
+        out[12] = ((header_len / 4) as u8) << 4
+        out[13] = self.flags
+        be16_put(out, 14, self.window)
+        be16_put(out, 16, 0)
+        be16_put(out, 18, self.urgent)
+        let opts: [u8] = @self.options
+        for i in 0..opt_len
+            out[TCP_HEADER_MIN + i] = opts[i]
+        for i in 0..self.payload.len
+            out[header_len + i] = self.payload[i]
+        let segment: [u8] = out[0..total]
+        be16_put(out, 16, inet_fold(tcp_sum(src, dst, segment)))
+        Ok(total)
+
+    # The negotiated MSS, when the peer sent a well-formed one.
+    pub fn mss(self: @Segment) -> Option<u16>
+        let slot = match option_at(self, OPT_MSS)
+            Some(o) => o
+            None => return None
+        if slot.len != 4
+            return None
+        let opts: [u8] = @self.options
+        Some(be16_get(opts, slot.at + 2))
+
+    # The window-scale shift, when the peer sent one. A legal value is
+    # 0..=14 (RFC 7323); the shift is the caller's to clamp.
+    pub fn window_scale(self: @Segment) -> Option<u8>
+        let slot = match option_at(self, OPT_WINDOW_SCALE)
+            Some(o) => o
+            None => return None
+        if slot.len != 3
+            return None
+        let opts: [u8] = @self.options
+        Some(opts[slot.at + 2])
+
+    # True when the peer's SYN carried SACK-permitted.
+    pub fn sack_permitted(self: @Segment) -> bool
+        match option_at(self, OPT_SACK_PERMITTED)
+            Some(o) => o.len == 2
+            None => false
+
+    # The timestamps option's values, when the peer sent a well-formed one.
+    pub fn timestamps(self: @Segment) -> Option<Timestamps>
+        let slot = match option_at(self, OPT_TIMESTAMPS)
+            Some(o) => o
+            None => return None
+        if slot.len != 10
+            return None
+        let opts: [u8] = @self.options
+        Some(Timestamps { val: be32_get(opts, slot.at + 2), ecr: be32_get(opts, slot.at + 6) })
+
+    # How many SACK blocks the segment carries, across every SACK option.
+    pub fn sack_block_count(self: @Segment) -> i64
+        let opts: [u8] = @self.options
+        var count: i64 = 0
+        var i: i64 = 0
+        while i < self.options_len
+            let kind = opts[i]
+            if kind == OPT_END
+                return count
+            let step = match option_step(opts, i, self.options_len)
+                Some(n) => n
+                None => return count
+            if kind == OPT_SACK and step >= SACK_OPTION_FIXED + SACK_BLOCK_BYTES
+                count += (step - SACK_OPTION_FIXED) / SACK_BLOCK_BYTES
+            i += step
+        count
+
+    # The `index`-th SACK block, counting from 0 across every SACK option.
+    pub fn sack_block(self: @Segment, index: i64) -> Option<SackBlock>
+        if index < 0
+            return None
+        let opts: [u8] = @self.options
+        var seen: i64 = 0
+        var i: i64 = 0
+        while i < self.options_len
+            let kind = opts[i]
+            if kind == OPT_END
+                return None
+            let step = match option_step(opts, i, self.options_len)
+                Some(n) => n
+                None => return None
+            if kind == OPT_SACK
+                let blocks: i64 = (step - SACK_OPTION_FIXED) / SACK_BLOCK_BYTES
+                if index < seen + blocks
+                    let at = i + SACK_OPTION_FIXED + (index - seen) * SACK_BLOCK_BYTES
+                    let left = be32_get(opts, at)
+                    let right = be32_get(opts, at + 4)
+                    return Some(SackBlock { left: left, right: right })
+                seen += blocks
+            i += step
+        None
+
+    # Append an MSS option: kind 2, length 4.
+    pub fn add_mss(self: @&Segment, mss: u16) -> Result<(), SegError>
+        let at = self.reserve(4)?
+        self.options[at] = OPT_MSS
+        self.options[at + 1] = 4
+        be16_put(@self.options, at + 2, mss)
+        Ok(())
+
+    # Append a window-scale option: kind 3, length 3.
+    pub fn add_window_scale(self: @&Segment, shift: u8) -> Result<(), SegError>
+        let at = self.reserve(3)?
+        self.options[at] = OPT_WINDOW_SCALE
+        self.options[at + 1] = 3
+        self.options[at + 2] = shift
+        Ok(())
+
+    # Append a SACK-permitted option: kind 4, length 2.
+    pub fn add_sack_permitted(self: @&Segment) -> Result<(), SegError>
+        let at = self.reserve(2)?
+        self.options[at] = OPT_SACK_PERMITTED
+        self.options[at + 1] = 2
+        Ok(())
+
+    # Append a timestamps option: kind 8, length 10, TSval then TSecr.
+    pub fn add_timestamps(self: @&Segment, val: u32, ecr: u32) -> Result<(), SegError>
+        let at = self.reserve(10)?
+        self.options[at] = OPT_TIMESTAMPS
+        self.options[at + 1] = 10
+        be32_put(@self.options, at + 2, val)
+        be32_put(@self.options, at + 6, ecr)
+        Ok(())
+
+    # Append one SACK option holding `blocks` (1..=TCP_MAX_SACK_BLOCKS):
+    # kind 5, length 2 + 8 per block.
+    pub fn add_sack(self: @&Segment, blocks: [SackBlock]) -> Result<(), SegError>
+        if blocks.len < 1 or blocks.len > TCP_MAX_SACK_BLOCKS
+            return Err(SegError.BlockCount)
+        let len = SACK_OPTION_FIXED + blocks.len * SACK_BLOCK_BYTES
+        let at = self.reserve(len)?
+        self.options[at] = OPT_SACK
+        self.options[at + 1] = len as u8
+        for i in 0..blocks.len
+            let block = at + SACK_OPTION_FIXED + i * SACK_BLOCK_BYTES
+            be32_put(@self.options, block, blocks[i].left)
+            be32_put(@self.options, block + 4, blocks[i].right)
+        Ok(())
+
+    # Append a no-op: one byte, kind 1.
+    pub fn add_nop(self: @&Segment) -> Result<(), SegError>
+        let at = self.reserve(1)?
+        self.options[at] = OPT_NOP
+        Ok(())
+
+    # Append an end-of-list byte: one byte, kind 0. Parsers stop here.
+    pub fn add_eol(self: @&Segment) -> Result<(), SegError>
+        let at = self.reserve(1)?
+        self.options[at] = OPT_END
+        Ok(())
+
+    # Reserve `n` option bytes at the end of the area and return where
+    # they start. Nothing is reserved when they do not fit.
+    fn reserve(self: @&Segment, n: i64) -> Result<i64, SegError>
+        if self.options_len + n > TCP_OPTIONS_MAX
+            return Err(SegError.TooBig)
+        let at = self.options_len
+        self.options_len = at + n
+        Ok(at)
+
+# Parse one TCP segment (the IPv4 body) sent from `src` to `dst`.
+# The checksum is verified, so a segment passed with the wrong addresses
+# is a SegError.Checksum.
+pub fn parse(bytes: [u8], src: u32, dst: u32) -> Result<Segment, SegError>
+    if bytes.len > IPV4_TOTAL_MAX
+        return Err(SegError.Length)
+    if bytes.len < TCP_HEADER_MIN
+        return Err(SegError.Short)
+    let data_offset = bytes[12] >> 4
+    if data_offset < 5
+        return Err(SegError.Offset)
+    let header_len: i64 = (data_offset as i64) * 4
+    if header_len > bytes.len
+        return Err(SegError.Offset)
+    let opts_len = header_len - TCP_HEADER_MIN
+    validate_options(bytes[TCP_HEADER_MIN..header_len])?
+    if inet_fold(tcp_sum(src, dst, bytes)) != 0
+        return Err(SegError.Checksum)
+    var segment = Segment {
+        src_port: be16_get(bytes, 0),
+        dst_port: be16_get(bytes, 2),
+        seq: be32_get(bytes, 4),
+        ack: be32_get(bytes, 8),
+        flags: bytes[13],
+        window: be16_get(bytes, 14),
+        urgent: be16_get(bytes, 18),
+        options: [0; 40],
+        options_len: opts_len,
+        payload: bytes[header_len..bytes.len]
+    }
+    for i in 0..opts_len
+        segment.options[i] = bytes[TCP_HEADER_MIN + i]
+    Ok(segment)
+
+# The one's-complement sum of the pseudo-header and `segment`, its
+# checksum field as it stands, before the final fold.
+fn tcp_sum(src: u32, dst: u32, segment: [u8]) -> u32
+    var sum = inet_sum_word(0, (src >> 16) as u16)
+    sum = inet_sum_word(sum, (src & 0xFFFF) as u16)
+    sum = inet_sum_word(sum, (dst >> 16) as u16)
+    sum = inet_sum_word(sum, (dst & 0xFFFF) as u16)
+    sum = inet_sum_word(sum, IPPROTO_TCP as u16)
+    sum = inet_sum_word(sum, segment.len as u16)
+    inet_sum(sum, segment)
+
+# Check the option area's structure: EOL ends it, NOP is one byte, every
+# other kind has a length of at least 2 that stays inside the area.
+fn validate_options(opts: [u8]) -> Result<(), SegError>
+    var i: i64 = 0
+    while i < opts.len
+        let kind = opts[i]
+        if kind == OPT_END
+            return Ok(())
+        let step = match option_step(opts, i, opts.len)
+            Some(n) => n
+            None => return Err(SegError.OptionLength)
+        i += step
+    Ok(())
+
+# The bytes the option at `i` occupies, or None when it does not fit:
+# NOP is one byte, EOL is not expected here, and every other kind reads a
+# length byte and requires it to be at least 2 and stay inside `len`.
+fn option_step(opts: [u8], i: i64, len: i64) -> Option<i64>
+    if i >= len
+        return None
+    let kind = opts[i]
+    if kind == OPT_NOP
+        return Some(1)
+    if i + 1 >= len
+        return None
+    let step: i64 = opts[i + 1] as i64
+    if step < 2 or i + step > len
+        return None
+    Some(step)
+
+# The first option of `kind`, with where it sits.
+fn option_at(s: @Segment, kind: u8) -> Option<OptAt>
+    let opts: [u8] = @s.options
+    var i: i64 = 0
+    while i < s.options_len
+        let here = opts[i]
+        if here == OPT_END
+            return None
+        let step = match option_step(opts, i, s.options_len)
+            Some(n) => n
+            None => return None
+        if here == kind
+            return Some(OptAt { at: i, len: step })
+        i += step
+    None
+
+# The option area rounded up to a 32-bit word, which is what the data
+# offset counts.
+fn option_area_len(n: i64) -> i64
+    (n + 3) / 4 * 4
+
+# Sequence numbers are u32 values modulo 2^32. `seq_lt` is "before" in
+# the sequence space RFC 9293 defines: the difference is negative when
+# read as signed. A distance of 2^31 is undefined and reads as not-before.
+
+# True when `a` is before `b`.
+pub fn seq_lt(a: u32, b: u32) -> bool
+    (a -% b) >= SEQ_HALF_SPACE
+
+# True when `a` is at or before `b`.
+pub fn seq_le(a: u32, b: u32) -> bool
+    a == b or seq_lt(a, b)
+
+# True when `a` is after `b`.
+pub fn seq_gt(a: u32, b: u32) -> bool
+    seq_lt(b, a)
+
+# True when `a` is at or after `b`.
+pub fn seq_ge(a: u32, b: u32) -> bool
+    seq_le(b, a)
+
+# `a` advanced by `n`, wrapping at 2^32.
+pub fn seq_add(a: u32, n: u32) -> u32
+    a +% n
+
+# The distance from `b` forward to `a`, wrapping at 2^32.
+pub fn seq_diff(a: u32, b: u32) -> u32
+    a -% b
+
+# True when `a` is in [lo, hi) in the sequence space, across the wrap.
+# The interval must be shorter than 2^31.
+pub fn seq_between(a: u32, lo: u32, hi: u32) -> bool
+    if seq_le(lo, hi)
+        seq_le(lo, a) and seq_lt(a, hi)
+    else
+        seq_le(lo, a) or seq_lt(a, hi)
