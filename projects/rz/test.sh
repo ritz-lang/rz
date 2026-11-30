@@ -403,6 +403,16 @@ out = [re.sub(r"\d+(?:\.\d+)?\s*(?:ns|us|µs|ms|s)(?=\b)", "<T>", line) for line
 sys.stdout.buffer.write(("\n".join(out) + ("\n" if out else "")).encode("utf-8", "surrogateescape"))
 PY
 }
+# The exit codes are the check, so a mismatch is the whole report unless the
+# runs say why: name the failed verdicts and the tails that carry them.
+why_differ() {
+    echo "---- $1 under $PYRZ ----"
+    grep -E '^ *(✗|Σ|✓ All|✗ Some)' "$TMP/r0-$1.out" | tail -n 12
+    tail -n 10 "$TMP/r0-$1.out"
+    echo "---- $1 under $BIN ----"
+    grep -E '^ *(✗|Σ|✓ All|✗ Some)' "$TMP/nm-$1.out" | tail -n 12
+    tail -n 10 "$TMP/nm-$1.out"
+}
 for p in deckard rythoz; do
     (cd "$ROOT" && "$PYRZ" test "$p") >"$TMP/r0-$p.out" 2>&1; rc0=$?
     (cd "$ROOT" && "$BIN" test "$p") >"$TMP/nm-$p.out" 2>&1; rcn=$?
@@ -410,6 +420,7 @@ for p in deckard rythoz; do
     summ "$TMP/nm-$p.out" >"$TMP/nm-$p.sum"
     if [ $rc0 -ne $rcn ]; then
         echo "FAIL: test-real-$p: exit $rcn, want $rc0"; fails=$((fails+1))
+        why_differ "$p"
     elif ! diff -u "$TMP/r0-$p.sum" "$TMP/nm-$p.sum" >"$TMP/d-$p"; then
         echo "FAIL: test-real-$p: verdict lines differ"; sed 's/^/    /' "$TMP/d-$p"; fails=$((fails+1))
     else
