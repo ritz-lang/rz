@@ -1,0 +1,668 @@
+# test/test_index.ritz - the `.git/index` codec against indexes real git wrote.
+#
+# test/data holds index files produced by git 2.53.0 and the matching
+# `git ls-files --stage` output; test/differential/make_indexes.sh records how
+# they were made. A fixture that round-trips byte for byte proves the writer
+# reproduces git's entries, padding, prefix compression and checksum; the
+# listing proves the parsed paths, modes, ids and stages.
+
+import cryptosec.sha1 { sha1_plain }
+import lib.index { Index, IndexEntry, Stat, index_entry_new, index_new }
+import lib.index_ext { parse_cache_tree, parse_resolve_undo }
+import lib.index_io { IndexError }
+import lib.index_path { validate_path }
+import lib.object.id { HashKind, ObjectId }
+import ritzlib.fmt.digits { fmt_u64_radix_into }
+import ritzlib.fs { read_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_strview }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+# ============================================================================
+# Fixtures
+# ============================================================================
+
+# The bytes of a fixture under test/data, owned.
+[[test_helper]]
+fn read_fixture(name: StrView) -> String
+    var path: String = string_from("test/data/")
+    path.push_str(name)
+    match read_file(path.as_view())
+        Ok(text) => text
+        Err(_) =>
+            assert false, "the fixture is present"
+            string_new()
+
+# The parsed index `name` under `kind`; fails the calling test otherwise.
+[[test_helper]]
+fn parse_fixture_kind(name: StrView, kind: HashKind) -> Index
+    let text: String = read_fixture(name)
+    match Index.parse(span_from_strview(text.as_view()), kind)
+        Ok(index) => index
+        Err(_) =>
+            assert false, "the fixture parses"
+            index_new(2, kind)
+
+# The parsed SHA-1 index `name`.
+[[test_helper]]
+fn parse_fixture(name: StrView) -> Index
+    parse_fixture_kind(name, HashKind.Sha1)
+
+# The fixture's bytes as an owned buffer, for corrupting and truncating.
+fn fixture_bytes(name: StrView) -> Vec<u8>
+    let text: String = read_fixture(name)
+    var bytes: Vec<u8> = vec_new<u8>()
+    for b in text.as_view()
+        bytes.push(b)
+    bytes
+
+# A copy of `source`.
+fn copy_bytes(source: @Vec<u8>) -> Vec<u8>
+    var out: Vec<u8> = vec_new<u8>()
+    for b in source.as_view()
+        out.push(b)
+    out
+
+# The mode as the six octal digits `git ls-files --stage` prints, padded with
+# leading zeros. `{mode:o}` is parsed but not yet printed (AGAST #202), so the
+# radix formatter fills the digits and this pads them.
+fn octal_mode(mode: u32) -> String
+    var digits: [64]u8 = [0; 64]
+    let text: StrView = fmt_u64_radix_into(@digits, mode as u64, 8, false)
+    var out: String = string_new()
+    var pad: i64 = 6 - text.len
+    if pad < 0
+        pad = 0
+    for i in 0..pad
+        out.push('0')
+    out.push_str(text)
+    out
+
+# The index `index` in `git ls-files --stage` form.
+fn stage_text(index: @Index) -> String
+    var out: String = string_new()
+    for i in 0..index.entry_count()
+        match index.entry(i)
+            Some(entry) =>
+                let mode: String = octal_mode(entry.stat.mode)
+                let hex: String = entry.id.to_hex()
+                let stage: u8 = entry.stage
+                let path: StrView = entry.path.as_view()
+                format_into(@&out, "{mode.as_view()} {hex.as_view()} {stage}\t{path}\n")
+            None => pass
+    out
+
+# An all-zero SHA-1 ID, for entries whose ID is not what the test checks.
+fn zero_id() -> ObjectId
+    var raw: [20]u8 = [0; 20]
+    ObjectId.Sha1(raw)
+
+# Assert that `id` is present and spells `want` in hex.
+[[test_helper]]
+fn assert_id_hex(id: Option<ObjectId>, want: StrView)
+    match id
+        Some(value) =>
+            assert value.to_hex().as_view().eq(want), "the object id"
+        None =>
+            assert false, "the object id is present"
+
+# ============================================================================
+# Round trips: bytes git wrote come back identical
+# ============================================================================
+
+[[test_helper]]
+fn round_trips_kind(name: StrView, kind: HashKind)
+    let text: String = read_fixture(name)
+    let index: Index = match Index.parse(span_from_strview(text.as_view()), kind)
+        Ok(parsed) => parsed
+        Err(_) =>
+            assert false, "the fixture parses"
+            index_new(2, kind)
+    let encoded: Vec<u8> = match index.to_bytes()
+        Ok(bytes) => bytes
+        Err(_) =>
+            assert false, "the fixture re-encodes"
+            vec_new<u8>()
+    assert encoded.as_view().eq(text.as_view()), "re-encodes byte for byte"
+
+[[test_helper]]
+fn round_trips(name: StrView)
+    round_trips_kind(name, HashKind.Sha1)
+
+[[test]]
+fn test_v2_round_trips_byte_identical() -> i32
+    round_trips("index.v2")
+    0
+
+[[test]]
+fn test_v3_round_trips_byte_identical() -> i32
+    round_trips("index.v3")
+    0
+
+[[test]]
+fn test_v4_round_trips_byte_identical() -> i32
+    round_trips("index.v4")
+    0
+
+[[test]]
+fn test_tree_extension_index_round_trips_byte_identical() -> i32
+    round_trips("index.tree")
+    0
+
+[[test]]
+fn test_reuc_extension_index_round_trips_byte_identical() -> i32
+    round_trips("index.reuc")
+    0
+
+[[test]]
+fn test_conflict_index_round_trips_byte_identical() -> i32
+    round_trips("index.conflict")
+    0
+
+[[test]]
+fn test_sha256_index_round_trips_byte_identical() -> i32
+    round_trips_kind("index.sha256", HashKind.Sha256)
+    0
+
+# ============================================================================
+# Listings match git's own
+# ============================================================================
+
+[[test_helper]]
+fn listing_matches_kind(name: StrView, kind: HashKind)
+    let index: Index = parse_fixture_kind(name, kind)
+    var listing: String = string_from(name)
+    listing.push_str(".ls-files")
+    let expected: String = read_fixture(listing.as_view())
+    let got: String = stage_text(@index)
+    assert got.as_view().eq(expected.as_view()), "matches git ls-files --stage"
+
+[[test_helper]]
+fn listing_matches(name: StrView)
+    listing_matches_kind(name, HashKind.Sha1)
+
+[[test]]
+fn test_v2_listing_matches_git() -> i32
+    listing_matches("index.v2")
+    0
+
+[[test]]
+fn test_v3_listing_matches_git() -> i32
+    listing_matches("index.v3")
+    0
+
+[[test]]
+fn test_v4_listing_matches_git() -> i32
+    listing_matches("index.v4")
+    0
+
+[[test]]
+fn test_conflict_listing_matches_git() -> i32
+    listing_matches("index.conflict")
+    0
+
+[[test]]
+fn test_sha256_listing_matches_git() -> i32
+    listing_matches_kind("index.sha256", HashKind.Sha256)
+    0
+
+[[test]]
+fn test_sha256_entries_carry_32_byte_ids() -> i32
+    let index: Index = parse_fixture_kind("index.sha256", HashKind.Sha256)
+    assert index.hash_kind() == HashKind.Sha256, "SHA-256"
+    assert index.extension_count() == 0, "no extensions"
+    match index.entry(0)
+        Some(entry) =>
+            assert entry.id.raw_len() == 32, "a 32-byte id"
+        None =>
+            assert false, "an entry"
+    0
+
+# ============================================================================
+# The parsed structure
+# ============================================================================
+
+[[test]]
+fn test_conflict_entries_are_sorted_by_path_then_stage() -> i32
+    let index: Index = parse_fixture("index.conflict")
+    assert index.entry_count() == 3, "three stages of one path"
+    for i in 0..3
+        match index.entry(i)
+            Some(entry) =>
+                assert entry.path.as_view().eq("conf"), "the same path"
+                assert entry.stage == (i + 1) as u8, "stage in order"
+            None =>
+                assert false, "the entry is there"
+    0
+
+[[test]]
+fn test_extended_flags_survive_the_round_trip() -> i32
+    let index: Index = parse_fixture("index.v3")
+    match index.entry(1)
+        Some(entry) =>
+            assert entry.path.as_view().eq("added.txt"), "the intent-to-add entry"
+            assert entry.intent_to_add, "intent-to-add is set"
+            assert not entry.skip_worktree, "and skip-worktree is not"
+        None =>
+            assert false, "added.txt is there"
+    match index.entry(4)
+        Some(entry) =>
+            assert entry.path.as_view().eq("src/a.txt"), "the skip-worktree entry"
+            assert entry.skip_worktree, "skip-worktree is set"
+            assert not entry.intent_to_add, "and intent-to-add is not"
+        None =>
+            assert false, "src/a.txt is there"
+    0
+
+[[test]]
+fn test_file_modes_survive_the_round_trip() -> i32
+    let index: Index = parse_fixture("index.v2")
+    # Sorted: README (100644), link (120000), run.sh (100755), src/a.txt.
+    match index.entry(0)
+        Some(entry) =>
+            assert entry.stat.mode == 0x81A4, "regular 100644"
+        None =>
+            assert false, "README"
+    match index.entry(1)
+        Some(entry) =>
+            assert entry.stat.mode == 0xA000, "symlink 120000"
+        None =>
+            assert false, "link"
+    match index.entry(2)
+        Some(entry) =>
+            assert entry.stat.mode == 0x81ED, "executable 100755"
+        None =>
+            assert false, "run.sh"
+    0
+
+[[test]]
+fn test_tree_extension_parses() -> i32
+    let index: Index = parse_fixture("index.tree")
+    match index.cache_tree()
+        Ok(tree) =>
+            match tree
+                Some(cached) =>
+                    assert cached.count() == 3, "root, src, deep"
+                    match cached.node(0)
+                        Some(node) =>
+                            assert node.path.eq(""), "root path"
+                            assert node.parent == -1, "the root has no parent"
+                            assert node.entry_count == 5, "five entries under root"
+                            match node.id
+                                Some(id) =>
+                                    assert id.kind() == HashKind.Sha1, "a SHA-1 tree"
+                                None =>
+                                    assert false, "the root is cached"
+                        None =>
+                            assert false, "the root node"
+                    match cached.node(1)
+                        Some(node) =>
+                            assert node.path.eq("src"), "the src subtree"
+                            assert node.parent == 0, "under the root"
+                            assert node.entry_count == 2, "two entries under src"
+                        None =>
+                            assert false, "the src node"
+                    match cached.node(2)
+                        Some(node) =>
+                            assert node.path.eq("deep"), "the deep subtree"
+                            assert node.parent == 1, "under src"
+                            assert node.entry_count == 1, "one entry under deep"
+                            assert node.id.is_some(), "cached"
+                        None =>
+                            assert false, "the deep node"
+                None =>
+                    assert false, "a TREE extension is present"
+        Err(_) =>
+            assert false, "the TREE payload parses"
+    0
+
+[[test]]
+fn test_reuc_extension_parses() -> i32
+    let index: Index = parse_fixture("index.reuc")
+    match index.resolve_undo()
+        Ok(records) =>
+            match records
+                Some(undo) =>
+                    assert undo.count() == 1, "one conflicted path"
+                    match undo.entry(0)
+                        Some(entry) =>
+                            assert entry.path.eq("conf"), "the path"
+                            assert entry.modes[0] == 0x81A4, "stage 1 mode"
+                            assert entry.modes[1] == 0x81A4, "stage 2 mode"
+                            assert entry.modes[2] == 0x81A4, "stage 3 mode"
+                            assert_id_hex(entry.ids[0], "df967b96a579e45a18b8251732d16804b2e56a55")
+                            assert_id_hex(entry.ids[1], "ba2906d0666cf726c7eaadd2cd3db615dedfdf3a")
+                            assert_id_hex(entry.ids[2], "2299c37978265a95cbe835a4b0f0bbf15aad5549")
+                        None =>
+                            assert false, "the record"
+                None =>
+                    assert false, "a REUC extension is present"
+        Err(_) =>
+            assert false, "the REUC payload parses"
+    0
+
+# ============================================================================
+# Accessors and the extension parsers directly
+# ============================================================================
+
+[[test]]
+fn test_accessors_report_the_header_and_zero_stat() -> i32
+    let index: Index = parse_fixture("index.v2")
+    assert index.version() == 2, "version 2"
+    assert index.hash_kind() == HashKind.Sha1, "SHA-1"
+    let zero: Stat = Stat.zero()
+    assert zero.mode == 0, "a zero stat has no mode"
+    0
+
+[[test]]
+fn test_extension_parsers_are_usable_directly() -> i32
+    let tree_index: Index = parse_fixture("index.tree")
+    match tree_index.extension(0)
+        Some(ext) =>
+            let tree_data: [u8] = span_from_strview(ext.data.as_view())
+            match parse_cache_tree(tree_data, HashKind.Sha1, ext.signature)
+                Ok(tree) =>
+                    assert tree.count() == 3, "the TREE payload"
+                Err(_) =>
+                    assert false, "the TREE payload parses"
+        None =>
+            assert false, "the TREE extension"
+    let reuc_index: Index = parse_fixture("index.reuc")
+    match reuc_index.extension(1)
+        Some(ext) =>
+            let undo_data: [u8] = span_from_strview(ext.data.as_view())
+            match parse_resolve_undo(undo_data, HashKind.Sha1, ext.signature)
+                Ok(undo) =>
+                    assert undo.count() == 1, "the REUC payload"
+                Err(_) =>
+                    assert false, "the REUC payload parses"
+        None =>
+            assert false, "the REUC extension"
+    0
+
+# ============================================================================
+# Writing: order, flags, paths and version
+# ============================================================================
+
+[[test]]
+fn test_write_refuses_unsorted_entries() -> i32
+    var index: Index = index_new(2, HashKind.Sha1)
+    index.add(index_entry_new("b", zero_id(), 0x81A4))
+    index.add(index_entry_new("a", zero_id(), 0x81A4))
+    match index.to_bytes()
+        Ok(_) =>
+            assert false, "an unsorted index is refused"
+        Err(e) =>
+            match e
+                Unordered => pass
+                _ =>
+                    assert false, "the reason is the order"
+    0
+
+[[test]]
+fn test_write_refuses_extended_flags_in_version_two() -> i32
+    var index: Index = index_new(2, HashKind.Sha1)
+    var entry: IndexEntry = index_entry_new("a", zero_id(), 0x81A4)
+    entry.skip_worktree = true
+    index.add(entry)
+    match index.to_bytes()
+        Ok(_) =>
+            assert false, "version 2 cannot carry extended flags"
+        Err(e) =>
+            match e
+                ExtendedInV2 => pass
+                _ =>
+                    assert false, "the reason is the version"
+    0
+
+[[test]]
+fn test_write_refuses_an_unsafe_path() -> i32
+    var index: Index = index_new(2, HashKind.Sha1)
+    index.add(index_entry_new("../escape", zero_id(), 0x81A4))
+    match index.to_bytes()
+        Ok(_) =>
+            assert false, "an unsafe path is refused"
+        Err(e) =>
+            match e
+                BadPath => pass
+                _ =>
+                    assert false, "the reason is the path"
+    0
+
+[[test]]
+fn test_validate_path_accepts_worktree_paths() -> i32
+    assert validate_path("README"), "a top-level file"
+    assert validate_path("src/deep/b.txt"), "a nested file"
+    assert validate_path(".gitignore"), "a name that begins with .git"
+    assert validate_path("a.b/c-d_e"), "punctuation is fine"
+    0
+
+[[test]]
+fn test_validate_path_rejects_unsafe_names() -> i32
+    assert not validate_path(""), "the empty path"
+    assert not validate_path("/etc/passwd"), "an absolute path"
+    assert not validate_path("../escape"), "a leading .."
+    assert not validate_path("a/../b"), "an inner .."
+    assert not validate_path("./a"), "a . component"
+    assert not validate_path("a/.git/config"), "a .git component"
+    assert not validate_path(".GIT/config"), "a .git component in another case"
+    assert not validate_path("git~1/config"), "the 8.3 .git alias"
+    assert not validate_path("a//b"), "an empty component"
+    assert not validate_path("a/"), "a trailing slash"
+    0
+
+# ============================================================================
+# Version 4 prefix compression, including a multi-byte strip length
+# ============================================================================
+
+[[test]]
+fn test_v4_round_trips_a_multi_byte_prefix_strip() -> i32
+    var long_a: String = string_new()
+    var long_b: String = string_new()
+    for i in 0..200
+        long_a.push('a')
+        long_b.push('b')
+    var index: Index = index_new(4, HashKind.Sha1)
+    index.add(index_entry_new(long_a.as_view(), zero_id(), 0x81A4))
+    index.add(index_entry_new(long_b.as_view(), zero_id(), 0x81A4))
+    let encoded: Vec<u8> = match index.to_bytes()
+        Ok(bytes) => bytes
+        Err(_) =>
+            assert false, "the v4 index writes"
+            vec_new<u8>()
+    let again: Index = match Index.parse(span_from_strview(encoded.as_view()), HashKind.Sha1)
+        Ok(parsed) => parsed
+        Err(_) =>
+            assert false, "the v4 index parses"
+            index_new(4, HashKind.Sha1)
+    assert again.entry_count() == 2, "two entries"
+    match again.entry(0)
+        Some(entry) =>
+            assert entry.path.as_view().eq(long_a.as_view()), "the first path"
+        None =>
+            assert false, "the first entry"
+    match again.entry(1)
+        Some(entry) =>
+            assert entry.path.as_view().eq(long_b.as_view()), "the second path"
+        None =>
+            assert false, "the second entry"
+    0
+
+# ============================================================================
+# Extensions: optional kept, required refused
+# ============================================================================
+
+[[test]]
+fn test_unknown_optional_extension_is_preserved() -> i32
+    var index: Index = index_new(2, HashKind.Sha1)
+    index.add_extension(['X', 'Y', 'Z', 'W'], "payload")
+    let encoded: Vec<u8> = match index.to_bytes()
+        Ok(bytes) => bytes
+        Err(_) =>
+            assert false, "the index writes"
+            vec_new<u8>()
+    let again: Index = match Index.parse(span_from_strview(encoded.as_view()), HashKind.Sha1)
+        Ok(parsed) => parsed
+        Err(_) =>
+            assert false, "an upper-case extension is optional"
+            index_new(2, HashKind.Sha1)
+    assert again.extension_count() == 1, "the extension is kept"
+    match again.extension(0)
+        Some(ext) =>
+            assert ext.signature[0] == 'X', "the signature"
+            assert ext.data.as_view().eq("payload"), "the payload, byte for byte"
+        None =>
+            assert false, "the extension is there"
+    match again.to_bytes()
+        Ok(rewritten) =>
+            assert rewritten.as_view().eq(encoded.as_view()), "re-emitted unchanged"
+        Err(_) =>
+            assert false, "the extension writes back"
+    0
+
+[[test]]
+fn test_unknown_required_extension_is_rejected() -> i32
+    # The writer refuses to emit one: git could not read it back.
+    var index: Index = index_new(2, HashKind.Sha1)
+    index.add_extension(['x', 'y', 'z', 'w'], "payload")
+    match index.to_bytes()
+        Ok(_) =>
+            assert false, "the writer refuses a required extension"
+        Err(e) =>
+            match e
+                UnknownRequiredExtension(sig) =>
+                    assert sig[0] == 'x', "names the extension"
+                _ =>
+                    assert false, "the reason is the required extension"
+    # And the parser refuses bytes that carry one: write a well-formed optional
+    # extension, lower-case its signature, and fix the checksum.
+    var optional: Index = index_new(2, HashKind.Sha1)
+    optional.add_extension(['X', 'Y', 'Z', 'W'], "payload")
+    var bytes: Vec<u8> = match optional.to_bytes()
+        Ok(encoded) => encoded
+        Err(_) =>
+            assert false, "an optional extension writes"
+            vec_new<u8>()
+    bytes.set(12, 'x')
+    bytes.set(13, 'y')
+    bytes.set(14, 'z')
+    bytes.set(15, 'w')
+    var body: Vec<u8> = vec_new<u8>()
+    for i in 0..(bytes.len() - 20)
+        body.push(bytes.get(i))
+    let digest: [20]u8 = sha1_plain(span_from_strview(body.as_view()))
+    for i in 0..20
+        body.push(digest[i])
+    match Index.parse(span_from_strview(body.as_view()), HashKind.Sha1)
+        Ok(_) =>
+            assert false, "a lower-case extension is required"
+        Err(e) =>
+            match e
+                UnknownRequiredExtension(sig) =>
+                    assert sig[0] == 'x', "names the parsed extension"
+                _ =>
+                    assert false, "the reason is the required extension"
+    0
+
+# ============================================================================
+# Hostile input: every corruption is an error, never a crash
+# ============================================================================
+
+[[test]]
+fn test_bad_signature_is_rejected() -> i32
+    var bytes: Vec<u8> = fixture_bytes("index.v2")
+    bytes.set(0, 'X')
+    match Index.parse(span_from_strview(bytes.as_view()), HashKind.Sha1)
+        Ok(_) =>
+            assert false, "the signature is not DIRC"
+        Err(e) =>
+            match e
+                BadSignature => pass
+                _ =>
+                    assert false, "the reason is the signature"
+    0
+
+[[test]]
+fn test_unsupported_version_is_rejected() -> i32
+    var bytes: Vec<u8> = fixture_bytes("index.v2")
+    bytes.set(7, 5)
+    match Index.parse(span_from_strview(bytes.as_view()), HashKind.Sha1)
+        Ok(_) =>
+            assert false, "version 5 is not supported"
+        Err(e) =>
+            match e
+                UnsupportedVersion(v) =>
+                    assert v == 5, "names the version"
+                _ =>
+                    assert false, "the reason is the version"
+    0
+
+[[test]]
+fn test_a_changed_body_byte_fails_the_checksum() -> i32
+    var bytes: Vec<u8> = fixture_bytes("index.v2")
+    let at: i64 = 40
+    bytes.set(at, bytes.get(at) ^ 1)
+    match Index.parse(span_from_strview(bytes.as_view()), HashKind.Sha1)
+        Ok(_) =>
+            assert false, "a changed byte must not parse"
+        Err(e) =>
+            match e
+                ChecksumMismatch => pass
+                _ =>
+                    assert false, "the reason is the checksum"
+    0
+
+[[test]]
+fn test_a_huge_entry_count_is_rejected() -> i32
+    let text: String = read_fixture("index.v2")
+    let all: StrView = text.as_view()
+    var body: Vec<u8> = vec_new<u8>()
+    for i in 0..(all.len() - 20)
+        body.push(all.get(i))
+    bytes_set_count(@&body, 2147483647)
+    let digest: [20]u8 = sha1_plain(span_from_strview(body.as_view()))
+    for i in 0..20
+        body.push(digest[i])
+    match Index.parse(span_from_strview(body.as_view()), HashKind.Sha1)
+        Ok(_) =>
+            assert false, "a count larger than the file is refused"
+        Err(e) =>
+            match e
+                CountTooLarge(_) => pass
+                _ =>
+                    assert false, "the reason is the count"
+    0
+
+# Write the 32-bit entry count at its header offset, big-endian.
+fn bytes_set_count(bytes: @&Vec<u8>, value: u32)
+    bytes.set(8, ((value >> 24) & 0xff) as u8)
+    bytes.set(9, ((value >> 16) & 0xff) as u8)
+    bytes.set(10, ((value >> 8) & 0xff) as u8)
+    bytes.set(11, (value & 0xff) as u8)
+
+[[test]]
+fn test_every_single_byte_corruption_is_an_error() -> i32
+    let original: Vec<u8> = fixture_bytes("index.v2")
+    for at in 0..original.len()
+        var copy: Vec<u8> = copy_bytes(@original)
+        copy.set(at, copy.get(at) ^ 1)
+        match Index.parse(span_from_strview(copy.as_view()), HashKind.Sha1)
+            Ok(_) =>
+                assert false, "a corrupted index must not parse"
+            Err(_) => pass
+    0
+
+[[test]]
+fn test_every_truncation_is_an_error() -> i32
+    let original: Vec<u8> = fixture_bytes("index.v2")
+    for n in 0..original.len()
+        var copy: Vec<u8> = copy_bytes(@original)
+        copy.truncate(n)
+        match Index.parse(span_from_strview(copy.as_view()), HashKind.Sha1)
+            Ok(_) =>
+                assert false, "a truncated index must not parse"
+            Err(_) => pass
+    0
