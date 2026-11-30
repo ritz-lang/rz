@@ -1,0 +1,221 @@
+# test/test_difftest.ritz - the differential-test harness
+#
+# A pair is run through /bin/sh, which every Linux host and the builder
+# image carry.  A mismatching pair's report goes through the runner's report
+# buffer, so the test that inspects it runs the pair in a capture child
+# (ritzlib.testlib) and reads what it wrote.
+
+import ritzlib.span
+import ritzlib.strview
+import ritzlib.string
+import ritzlib.process
+import ritzlib.testlib { capture }
+import ritzunit.assertions
+import ritzunit.reporter
+import ritzunit.types { TEST_SKIP_EXIT }
+import ritzunit.difftest
+
+# `/bin/sh -c script`.
+fn sh(script: StrView) -> Command
+    var c: Command = program("/bin/sh")
+    c.arg("-c")
+    c.arg(script)
+    c
+
+# ============================================================================
+# A passing pair
+# ============================================================================
+
+[[test]]
+fn identical_programs_pass() -> i32
+    let norm = identity()
+    var case: Case = case_new(sh("printf hello"), sh("printf hello"))
+    assert run_pair(@case, @norm) == 0
+    0
+
+[[test]]
+fn the_shared_stdin_reaches_both_programs() -> i32
+    # cat echoes it; printf ignores it.  An undelivered stdin makes cat
+    # print nothing and the pair differ.
+    let norm = identity()
+    var case: Case = case_new(program("/bin/cat"), sh("printf abc"))
+    case.set_stdin("abc")
+    assert run_pair(@case, @norm) == 0
+    0
+
+[[test]]
+fn the_shared_environment_reaches_both_programs() -> i32
+    let norm = identity()
+    var env: [1]StrView
+    env[0] = "FOO=bar"
+    var case: Case = case_new(sh("printf \"$FOO\""), sh("printf \"$FOO\""))
+    case.set_env(@env)
+    assert run_pair(@case, @norm) == 0
+    0
+
+[[test]]
+fn a_file_both_sides_write_can_be_compared() -> i32
+    let norm = identity()
+    var case: Case = case_new(sh("printf same > out.txt"), sh("printf same > out.txt"))
+    case.watch_file("out.txt")
+    assert run_pair(@case, @norm) == 0
+    0
+
+[[test]]
+fn a_watched_file_that_differs_fails_the_pair() -> i32
+    let norm = identity()
+    var case: Case = case_new(sh("printf one > out.txt"), sh("printf two > out.txt"))
+    case.watch_file("out.txt")
+    assert run_pair(@case, @norm) == 1
+    0
+
+# ============================================================================
+# A failing pair and its diff
+# ============================================================================
+
+fn differing_pair_body() -> i32
+    out_discard()
+    let norm = identity()
+    var case: Case = case_new(sh("printf alpha"), sh("printf beta"))
+    run_pair(@case, @norm)
+    0
+
+[[test]]
+fn a_differing_stdout_prints_a_unified_diff() -> i32
+    match capture(differing_pair_body)
+        Ok(c) =>
+            assert c.status.success()
+            let report: StrView = c.output().as_strview()
+            assert_contains_sv(report, "difftest: stdout differs (normaliser: identity)")
+            assert_contains_sv(report, "-alpha")
+            assert_contains_sv(report, "+beta")
+        Err(_) =>
+            assert false, "capture forked"
+    0
+
+fn status_pair_body() -> i32
+    out_discard()
+    let norm = identity()
+    var case: Case = case_new(sh("exit 0"), sh("exit 3"))
+    run_pair(@case, @norm)
+    0
+
+[[test]]
+fn a_differing_exit_status_is_reported() -> i32
+    match capture(status_pair_body)
+        Ok(c) =>
+            assert c.status.success()
+            assert_contains_sv(c.output().as_strview(), "exit status differs")
+        Err(_) =>
+            assert false, "capture forked"
+    0
+
+# ============================================================================
+# Skips
+# ============================================================================
+
+fn skip_body() -> i32
+    skip("no reference here")
+
+[[test]]
+fn skip_returns_the_sentinel_after_naming_the_reason() -> i32
+    match capture(skip_body)
+        Ok(c) =>
+            assert c.status.exit_code == TEST_SKIP_EXIT
+            assert_contains_sv(c.err_output().as_strview(), "skip: no reference here")
+        Err(_) =>
+            assert false, "capture forked"
+    0
+
+[[test]]
+fn an_unknown_reference_says_so_and_names_the_list() -> i32
+    match reference("not-a-reference-program")
+        Missing(why) =>
+            assert_contains_sv(why.as_view(), "unknown reference")
+            assert_contains_sv(why.as_view(), "git")
+        Found(_) =>
+            assert false, "an invented name is not a reference"
+    0
+
+[[test]]
+fn a_known_reference_is_found_or_explained() -> i32
+    # Host-dependent: the contract is Found with a path, or Missing with a
+    # reason; never an empty either.
+    match reference("git")
+        Found(c) =>
+            assert c.path.len > 0
+        Missing(why) =>
+            assert why.as_view().len > 0
+    0
+
+# ============================================================================
+# Normalisers
+# ============================================================================
+
+[[test]]
+fn timestamps_are_replaced() -> i32
+    let norm = timestamps()
+    let got: String = norm.normalise("built 2026-11-30T06:12:03Z")
+    assert_str_eq_sv(got.as_view(), "built <timestamp>Z")
+    0
+
+[[test]]
+fn temp_paths_are_replaced() -> i32
+    let norm = temp_paths()
+    let got: String = norm.normalise("at /tmp/ritz_difftest_7_1/ref")
+    assert_str_eq_sv(got.as_view(), "at <tmp>")
+    0
+
+[[test]]
+fn object_ids_are_replaced() -> i32
+    let norm = object_ids()
+    let got: String = norm.normalise("commit da39a3ee5e6b4b0d3255bfef95601890afd80709 done")
+    assert_str_eq_sv(got.as_view(), "commit <oid> done")
+    0
+
+[[test]]
+fn addresses_are_replaced() -> i32
+    let norm = addresses()
+    let got: String = norm.normalise("buf at 0xdeadbeef end")
+    assert_str_eq_sv(got.as_view(), "buf at <address> end")
+    0
+
+[[test]]
+fn a_chain_names_and_applies_both_normalisers() -> i32
+    let chain = all(timestamps(), object_ids())
+    let name: String = chain.name()
+    assert_str_eq_sv(name.as_view(), "timestamps+object-ids")
+    let got: String = chain.normalise("2026-11-30 da39a3ee5e6b4b0d3255bfef95601890afd80709")
+    assert_str_eq_sv(got.as_view(), "<timestamp> <oid>")
+    0
+
+fn timestamp_pair_body() -> i32
+    out_discard()
+    # Same shape, different clock reading: a timestamp normaliser makes the
+    # pair match, Identity does not.
+    let norm = timestamps()
+    let ref = sh("printf 'at 2026-11-30T06:12:03Z'")
+    let ours = sh("printf 'at 2027-01-01T00:00:00Z'")
+    var case: Case = case_new(ref, ours)
+    run_pair(@case, @norm)
+    0
+
+[[test]]
+fn a_normaliser_makes_an_allowed_difference_pass() -> i32
+    match capture(timestamp_pair_body)
+        Ok(c) =>
+            assert c.status.success()
+            # Nothing was reported: the normalised streams matched.
+            assert c.output().as_strview().len == 0
+        Err(_) =>
+            assert false, "capture forked"
+    0
+
+[[test]]
+fn the_same_difference_fails_without_its_normaliser() -> i32
+    let norm = identity()
+    let ref = sh("printf 'at 2026-11-30T06:12:03Z'")
+    let ours = sh("printf 'at 2027-01-01T00:00:00Z'")
+    var case: Case = case_new(ref, ours)
+    assert run_pair(@case, @norm) == 1
+    0

@@ -453,6 +453,28 @@ installed by `.github/actions/setup` from the distro or apt.llvm.org).
 Debian 13 has no clang-21, so the image uses apt.llvm.org's
 `llvm-toolchain-trixie-21`, with the signing key pinned by checksum.
 
+### Reference programs for differential tests
+
+Ritzunit's differential tests (AGAST #5231) compare a program under test with
+a reference implementation. The image carries:
+
+| Reference | Path in the image | `RITZ_REF_*` override |
+|---|---|---|
+| CPython | `/usr/bin/python3` (`python3-minimal` + `libpython3.13-stdlib`) | `RITZ_REF_CPYTHON` |
+| `sh` (used by the harness's own tests) | `/bin/sh` | — |
+
+It does **not** carry `git`, `node` or `ssh-keygen`: they are large and no
+build needs them. Their differential tests resolve the reference through
+`ritzunit/difftest.ritz`'s explicit table, find nothing, and report SKIPPED
+with the reason (`./rz test` prints the count), never a pass. To run them on
+a host that has the program, set the variable to its path:
+
+```bash
+RITZ_REF_GIT=/usr/bin/git ./rz test deckard
+RITZ_REF_NODE=/usr/bin/node ./rz test z8
+RITZ_REF_SSH_KEYGEN=/usr/bin/ssh-keygen ./rz test <package>
+```
+
 ### Ritz sources
 
 - **ritzlib** (`projects/ritz/ritzlib`, without `tests/`): every hosted

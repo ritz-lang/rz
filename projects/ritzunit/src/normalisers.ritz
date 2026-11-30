@@ -1,0 +1,245 @@
+# ritzunit/normalisers.ritz - output a differential test allows to differ
+#
+# A differential test (difftest.ritz) compares a reference program's output
+# with ours.  Some of that output is expected to change run to run: a
+# timestamp, a temp path, an object id, a pointer address.  A normaliser
+# rewrites those parts; the rest must match.  Normalisers are trait values,
+# not closures, so each is a named type with static dispatch, and it names
+# itself so the mismatch report says which one produced it.
+
+import ritzlib.string
+import ritzlib.strview
+
+# Rewrites the parts of an output that are allowed to differ.  `name` is the
+# short label the mismatch report prints; `normalise` returns an owned copy
+# with those parts replaced.
+pub trait Normaliser
+    fn name(self: @Self) -> String
+    fn normalise(self: @Self, text: StrView) -> String
+
+# Leaves text unchanged: the normaliser for a case that must match exactly.
+pub struct Identity
+
+pub fn identity() -> Identity
+    Identity {}
+
+impl Normaliser for Identity
+    fn name(self: @Identity) -> String
+        string_from("identity")
+    fn normalise(self: @Identity, text: StrView) -> String
+        string_from(text)
+
+fn is_digit(c: u8) -> bool
+    c >= '0' and c <= '9'
+
+fn is_hex(c: u8) -> bool
+    (c >= '0' and c <= '9') or (c >= 'a' and c <= 'f') or (c >= 'A' and c <= 'F')
+
+fn is_hex_lower(c: u8) -> bool
+    (c >= '0' and c <= '9') or (c >= 'a' and c <= 'f')
+
+fn is_space(c: u8) -> bool
+    c == ' ' or c == '\t' or c == '\n' or c == '\r'
+
+fn digits_at(text: StrView, start: i64, count: i64) -> bool
+    if start + count > text.len
+        return false
+    for i in 0..count
+        if not is_digit(text.get(start + i))
+            return false
+    true
+
+# True when `text[start..]` begins with `YYYY-MM-DD`.
+fn is_date_at(text: StrView, start: i64) -> bool
+    if start + 10 > text.len
+        return false
+    if not digits_at(text, start, 4)
+        return false
+    if text.get(start + 4) != '-'
+        return false
+    if not digits_at(text, start + 5, 2)
+        return false
+    if text.get(start + 7) != '-'
+        return false
+    digits_at(text, start + 8, 2)
+
+# True when `text[start..]` begins with `THH:MM:SS` (or a space for the T).
+fn is_time_at(text: StrView, start: i64) -> bool
+    if start + 9 > text.len
+        return false
+    if text.get(start) != 'T' and text.get(start) != ' '
+        return false
+    if not digits_at(text, start + 1, 2)
+        return false
+    if text.get(start + 3) != ':'
+        return false
+    if not digits_at(text, start + 4, 2)
+        return false
+    if text.get(start + 6) != ':'
+        return false
+    digits_at(text, start + 7, 2)
+
+# One past the timestamp at `start`, which is_date_at says begins there.
+fn timestamp_end(text: StrView, start: i64) -> i64
+    var j: i64 = start + 10
+    if not is_time_at(text, j)
+        return j
+    j = j + 9
+    if j < text.len and text.get(j) == '.'
+        j += 1
+        while j < text.len and is_digit(text.get(j))
+            j += 1
+    j
+
+# Replace every `YYYY-MM-DD[THH:MM:SS[.fff]]` with "<timestamp>".
+pub struct Timestamps
+
+pub fn timestamps() -> Timestamps
+    Timestamps {}
+
+impl Normaliser for Timestamps
+    fn name(self: @Timestamps) -> String
+        string_from("timestamps")
+    fn normalise(self: @Timestamps, text: StrView) -> String
+        var out: String = string_new()
+        var i: i64 = 0
+        while i < text.len
+            if is_date_at(text, i)
+                out.push_str("<timestamp>")
+                i = timestamp_end(text, i)
+            else
+                out.push(text.get(i))
+                i += 1
+        out
+
+# One past the non-space, unquoted token starting at `start`.
+fn token_end(text: StrView, start: i64) -> i64
+    var j: i64 = start
+    while j < text.len
+        let c: u8 = text.get(j)
+        if is_space(c) or c == '"' or c == 39
+            return j
+        j += 1
+    j
+
+fn is_temp_token(token: StrView) -> bool
+    if token.starts_with("/tmp/") or token.starts_with("/var/tmp/")
+        return true
+    token.find("ritz_") < token.len
+
+# Replace a whitespace-delimited temp path with "<tmp>".  It recognises the
+# usual temp roots and ritzlib.testlib's sandbox names.
+pub struct TempPaths
+
+pub fn temp_paths() -> TempPaths
+    TempPaths {}
+
+impl Normaliser for TempPaths
+    fn name(self: @TempPaths) -> String
+        string_from("temp-paths")
+    fn normalise(self: @TempPaths, text: StrView) -> String
+        var out: String = string_new()
+        var i: i64 = 0
+        while i < text.len
+            if text.get(i) == '/'
+                let end: i64 = token_end(text, i)
+                let token: StrView = text.slice(i, end)
+                if is_temp_token(token)
+                    out.push_str("<tmp>")
+                    i = end
+                else
+                    out.push(text.get(i))
+                    i += 1
+            else
+                out.push(text.get(i))
+                i += 1
+        out
+
+# A git object id is 40 hex digits (SHA-1) or 64 (SHA-256).
+const SHA1_HEX_LEN: i64 = 40
+const SHA256_HEX_LEN: i64 = 64
+
+# Replace a 40- or 64-character lowercase hex run (a git object id) with
+# "<oid>".
+pub struct ObjectIds
+
+pub fn object_ids() -> ObjectIds
+    ObjectIds {}
+
+impl Normaliser for ObjectIds
+    fn name(self: @ObjectIds) -> String
+        string_from("object-ids")
+    fn normalise(self: @ObjectIds, text: StrView) -> String
+        var out: String = string_new()
+        var i: i64 = 0
+        while i < text.len
+            if is_hex_lower(text.get(i))
+                var j: i64 = i
+                while j < text.len and is_hex_lower(text.get(j))
+                    j += 1
+                let n: i64 = j - i
+                if n == SHA1_HEX_LEN or n == SHA256_HEX_LEN
+                    out.push_str("<oid>")
+                    i = j
+                else
+                    out.push(text.get(i))
+                    i += 1
+            else
+                out.push(text.get(i))
+                i += 1
+        out
+
+# True when `text[start..]` begins with `0x` and a hex digit.
+fn is_address_at(text: StrView, start: i64) -> bool
+    if start + 2 >= text.len
+        return false
+    if text.get(start) != '0'
+        return false
+    if text.get(start + 1) != 'x' and text.get(start + 1) != 'X'
+        return false
+    is_hex(text.get(start + 2))
+
+# Replace `0x` followed by hex digits (a pointer) with "<address>".
+pub struct Addresses
+
+pub fn addresses() -> Addresses
+    Addresses {}
+
+impl Normaliser for Addresses
+    fn name(self: @Addresses) -> String
+        string_from("addresses")
+    fn normalise(self: @Addresses, text: StrView) -> String
+        var out: String = string_new()
+        var i: i64 = 0
+        while i < text.len
+            if is_address_at(text, i)
+                var j: i64 = i + 2
+                while j < text.len and is_hex(text.get(j))
+                    j += 1
+                out.push_str("<address>")
+                i = j
+            else
+                out.push(text.get(i))
+                i += 1
+        out
+
+# Two normalisers applied in order: `All` is the chain, so a case can strip
+# temp paths and then timestamps without a second trait.
+pub struct All<A, B>
+    first: A
+    second: B
+
+pub fn all<A: Normaliser, B: Normaliser>(first: A, second: B) -> All<A, B>
+    All { first: first, second: second }
+
+impl<A: Normaliser, B: Normaliser> Normaliser for All<A, B>
+    fn name(self: @All<A, B>) -> String
+        let first: String = self.first.name()
+        let second: String = self.second.name()
+        var joined: String = string_from(first.as_view())
+        joined.push('+')
+        joined.push_str(second.as_view())
+        joined
+    fn normalise(self: @All<A, B>, text: StrView) -> String
+        let once: String = self.first.normalise(text)
+        self.second.normalise(once.as_view())

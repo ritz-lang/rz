@@ -1,0 +1,502 @@
+# ritzunit/difftest.ritz - differential tests against a reference program
+#
+# A differential test runs two programs on the same argv, stdin, environment
+# and a scratch working directory of their own, then compares exit status,
+# stdout, stderr and any files each leaves behind.  Deckard checks itself
+# against git, Rythoz against CPython, z8 against node and ssh-keygen against
+# OpenSSH; this module is the one harness they share.
+#
+#   match reference("git")
+#       Missing(why) => skip(why.as_view())
+#       Found(ref) =>
+#           var ours: Command = program("./deckard")
+#           ref.arg("--version")
+#           ours.arg("--version")
+#           var case: Case = case_new(ref, ours)
+#           let norm = timestamps()
+#           run_pair(@case, @norm)
+#
+# The reference program comes from REFERENCES, an explicit table, overridden
+# per entry by a RITZ_REF_* environment variable; nothing is found on PATH by
+# default.  A reference that is absent is not a failure: `reference` says
+# Missing with the reason, and the test returns `skip(reason)` (the
+# TEST_SKIP_EXIT status the runner reports as SKIPPED).
+#
+# A normaliser is a trait value, not a closure: it rewrites output that is
+# allowed to differ (timestamps, temp paths, object ids, addresses) and names
+# itself in the mismatch report.  `All` chains two of them.
+#
+# A mismatch prints a unified diff of each stream that differs.  The hunk is
+# one block from the first differing line to the last, not D1's minimal line
+# diff; replace print_diff with D1 (#5198) when it lands.
+
+import ritzlib.io
+import ritzlib.fs
+import ritzlib.string
+import ritzlib.strview
+import ritzlib.span
+import ritzlib.option
+import ritzlib.result
+import ritzlib.errno
+import ritzlib.gvec
+import ritzlib.fd
+import ritzlib.process
+import ritzlib.os.env { env_get, env_iter }
+import ritzlib.testlib { sandbox_path }
+import ritzunit.types { TEST_SKIP_EXIT }
+import ritzunit.reporter { out_str, out_int, out_flush }
+# Re-exported so one `import ritzunit.difftest` reaches the normalisers.
+pub import ritzunit.normalisers
+
+# ============================================================================
+# Command and Case
+# ============================================================================
+
+# One program invocation: a path and argv[1..].  `path` is used as given,
+# so a reference's absolute path comes from REFERENCES and an in-tree binary
+# is "./name".
+pub struct Command
+    path: StrView
+    args: Vec<StrView>
+
+# A command with no arguments yet.
+pub fn program(path: StrView) -> Command
+    Command { path: path, args: vec_new<StrView>() }
+
+impl Command
+    # Append one argument; false (only) when memory for it could not be
+    # allocated, and then it was not appended.
+    pub fn arg(self: @&Command, a: StrView) -> bool
+        self.args.push(a)
+
+# The two programs and the input they share.  Each side runs in its own
+# scratch directory; the watched files are relative to it.
+pub struct Case
+    reference: Command
+    ours: Command
+    stdin: Vec<u8>
+    env: Option<Vec<StrView>>   # None: inherit the test's environment
+    files: Vec<StrView>         # relative paths compared after the run
+
+# A case with an empty stdin, the test's environment and no watched files.
+pub fn case_new(reference: Command, ours: Command) -> Case
+    var c: Case
+    c.reference = reference
+    c.ours = ours
+    c.stdin = vec_new<u8>()
+    c.env = None
+    c.files = vec_new<StrView>()
+    c
+
+impl Case
+    # Give both programs `data` as their whole stdin (replacing any before);
+    # false (only) when memory for it could not be allocated.
+    pub fn set_stdin(self: @&Case, data: StrView) -> bool
+        self.stdin.clear()
+        self.stdin.push_view(data)
+
+    # Give both programs exactly `env` ("KEY=VALUE" views) instead of ours;
+    # false (only) when memory for the copy could not be allocated.
+    pub fn set_env(self: @&Case, env: [StrView]) -> bool
+        var copy: Vec<StrView> = vec_new<StrView>()
+        for v in env
+            if not copy.push(v)
+                return false
+        self.env = Some(copy)
+        true
+
+    # Compare `rel` (a path below each side's working directory) afterwards;
+    # false (only) when memory for the entry could not be allocated.
+    pub fn watch_file(self: @&Case, rel: StrView) -> bool
+        self.files.push(rel)
+
+# ============================================================================
+# Named references
+# ============================================================================
+
+# A reference program the builder image and developers are expected to have.
+# `default_path` is the explicit fallback; `env_var` overrides it.
+struct ReferenceEntry
+    name: StrView
+    default_path: StrView
+    env_var: StrView
+
+const REFERENCES: [4]ReferenceEntry = [
+    ReferenceEntry { name: "git", default_path: "/usr/bin/git", env_var: "RITZ_REF_GIT" },
+    ReferenceEntry { name: "python3", default_path: "/usr/bin/python3", env_var: "RITZ_REF_CPYTHON" },
+    ReferenceEntry { name: "node", default_path: "/usr/bin/node", env_var: "RITZ_REF_NODE" },
+    ReferenceEntry { name: "ssh-keygen", default_path: "/usr/bin/ssh-keygen", env_var: "RITZ_REF_SSH_KEYGEN" }
+]
+
+const ACCESS_X_OK: i32 = 1
+
+# A resolved reference, or why it is absent.  Missing is not an error: a
+# test turns it into a skip, naming the path and the variable that overrides
+# it.
+pub enum Reference
+    Found(Command)
+    Missing(String)
+
+# The path an entry names: its environment override when set and non-empty,
+# else its default.
+fn chosen_path(entry: @ReferenceEntry) -> StrView
+    match env_get(entry.env_var)
+        Some(v) =>
+            if v.is_empty()
+                return entry.default_path
+            return v
+        None => return entry.default_path
+
+# The named reference, resolved through REFERENCES and its RITZ_REF_* variable.
+pub fn reference(name: StrView) -> Reference
+    for entry in REFERENCES
+        if entry.name.eq(name)
+            let path: StrView = chosen_path(@entry)
+            match access(path, ACCESS_X_OK)
+                Ok(_) => return Reference.Found(program(path))
+                Err(_) =>
+                    let env_var: StrView = entry.env_var
+                    var why: String = string_new()
+                    format_into(@&why, "reference '{name}' not found at {path} (set {env_var})")
+                    return Reference.Missing(why)
+    var unknown: String = string_new()
+    format_into(@&unknown, "unknown reference '{name}' (git, python3, node, ssh-keygen)")
+    Reference.Missing(unknown)
+
+# Return TEST_SKIP_EXIT after reporting `reason`, the status the runner maps
+# to SKIPPED.  A test returns it directly:
+#
+#   match reference("git")
+#       Missing(why) => skip(why.as_view())
+#       Found(ref) => ...
+pub fn skip(reason: StrView) -> i32
+    eprint("skip: {reason}\n")
+    TEST_SKIP_EXIT
+
+# ============================================================================
+# Running one side
+# ============================================================================
+
+# What one program did.  `ok` is 0 when it could not be started or waited for;
+# that reason was already printed.
+struct Run
+    ok: i32
+    status: ProcessResult
+    out: Vec<u8>
+    err: Vec<u8>
+
+const DIR_MODE: i32 = 493   # 0755
+
+# A scratch base.  The pid keeps concurrent test processes apart; run_pair
+# removes the tree before it returns, so sequential calls in one process reuse
+# the name safely.
+fn pair_base() -> String
+    sandbox_path("difftest", "pair")
+
+fn report_failure(what: StrView, path: StrView, e: Errno)
+    out_str("difftest: ")
+    out_str(what)
+    out_str(path)
+    out_str(": ")
+    out_str(e.name())
+    out_str("\n")
+
+fn cleanup(base: StrView)
+    match remove_dir_all(base)
+        Ok(_) => pass
+        Err(_) => pass
+
+# Create the base tree: `<base>/ref`, `<base>/ours` and the shared stdin file.
+fn prepare(base: StrView, stdin_text: StrView) -> bool
+    let ref_dir: String = path_join(base, "ref")
+    let ours_dir: String = path_join(base, "ours")
+    let stdin_path: String = path_join(base, "stdin")
+    match mkdir(base, DIR_MODE)
+        Ok(_) => pass
+        Err(e) =>
+            report_failure("cannot create ", base, e)
+            return false
+    match mkdir(ref_dir.as_view(), DIR_MODE)
+        Ok(_) => pass
+        Err(e) =>
+            report_failure("cannot create ", ref_dir.as_view(), e)
+            return false
+    match mkdir(ours_dir.as_view(), DIR_MODE)
+        Ok(_) => pass
+        Err(e) =>
+            report_failure("cannot create ", ours_dir.as_view(), e)
+            return false
+    match write_file(stdin_path.as_view(), stdin_text)
+        Ok(_) => return true
+        Err(e) =>
+            report_failure("cannot write ", stdin_path.as_view(), e)
+            false
+
+# The most of each stream kept for comparison.  A program under test can
+# write without end; the rest is drained and dropped so one runaway test
+# cannot exhaust memory.  A difference past this point is not seen.
+const MAX_OUTPUT: i64 = 1048576
+
+# Read one chunk from `fd` onto `into` until `into` reaches MAX_OUTPUT: false
+# at EOF (or on an error).
+fn read_into(fd: Fd, into: @&Vec<u8>) -> bool
+    var chunk: [4096]u8
+    match fd.read(span_from_ptr<u8>(@chunk[0], 4096))
+        Ok(n) =>
+            if n <= 0
+                return false
+            if into.len() < MAX_OUTPUT
+                into.push_span(span_from_ptr<u8>(@chunk[0], n))
+            true
+        Err(_) => false
+
+# Read stdout and stderr together, so a child that fills one pipe while we
+# wait on the other cannot deadlock.
+fn drain_process(p: @&Process, out: @&Vec<u8>, err: @&Vec<u8>)
+    var fds: [2]PollFd
+    fds[0] = PollFd { fd: p.stdout().raw(), events: POLLIN, revents: 0 }
+    fds[1] = PollFd { fd: p.stderr().raw(), events: POLLIN, revents: 0 }
+    while fds[0].fd >= 0 or fds[1].fd >= 0
+        fds[0].revents = 0
+        fds[1].revents = 0
+        match poll(@fds, -1)
+            Ok(_) => pass
+            Err(e) =>
+                match e
+                    Intr => continue
+                    _ => return
+        if fds[0].revents != 0 and not read_into(p.stdout(), out)
+            fds[0].fd = -1
+        if fds[1].revents != 0 and not read_into(p.stderr(), err)
+            fds[1].fd = -1
+
+# Run `cmd` in `dir`, with `env`, `stdin_path` as its whole stdin, capturing
+# the two streams apart.
+fn run_one(dir: StrView, cmd: @Command, env: Span<StrView>, stdin_path: StrView) -> Run
+    var r: Run
+    r.ok = 0
+    r.status = ProcessResult { exit_code: -1, signaled: 0, signal: 0 }
+    r.out = vec_new<u8>()
+    r.err = vec_new<u8>()
+
+    var in_fd: Fd = fd_adopt(-1)
+    match fd_open(stdin_path, O_RDONLY, 0)
+        Ok(f) => in_fd = f
+        Err(e) =>
+            report_failure("cannot open ", stdin_path, e)
+            return r
+
+    match chdir(dir)
+        Ok(_) => pass
+        Err(e) =>
+            in_fd.close()
+            report_failure("cannot enter ", dir, e)
+            return r
+
+    match spawn_env_stdin(cmd.path, span_from_vec<StrView>(@cmd.args), env, in_fd.raw())
+        Ok(spawned) =>
+            in_fd.close()
+            var p: Process = spawned
+            drain_process(@&p, @&r.out, @&r.err)
+            match p.wait()
+                Ok(st) =>
+                    r.status = st
+                    r.ok = 1
+                Err(e) => report_failure("cannot wait for ", cmd.path, e)
+            p.cleanup()
+        Err(e) =>
+            in_fd.close()
+            report_failure("cannot run ", cmd.path, e)
+    r
+
+# ============================================================================
+# Comparing
+# ============================================================================
+
+fn same_status(a: @ProcessResult, b: @ProcessResult) -> bool
+    if a.signaled != b.signaled
+        return false
+    if a.signaled != 0
+        return a.signal == b.signal
+    a.exit_code == b.exit_code
+
+fn print_status(pr: @ProcessResult)
+    if pr.signaled != 0
+        out_str("signal ")
+        out_int(pr.signal as i64)
+    else
+        out_str("exit ")
+        out_int(pr.exit_code as i64)
+
+fn print_status_mismatch(ref: @ProcessResult, ours: @ProcessResult)
+    out_str("difftest: exit status differs\n  reference: ")
+    print_status(ref)
+    out_str("\n  ours:      ")
+    print_status(ours)
+    out_str("\n")
+
+# Split `text` into lines (no terminators), into `into`.
+fn push_lines(text: StrView, into: @&Vec<StrView>)
+    var start: i64 = 0
+    while start < text.len
+        let rel: i64 = text.skip(start).find_byte(10)
+        let end: i64 = start + rel
+        into.push(text.slice(start, end))
+        start = end + 1
+
+# A unified diff of `a` against `b`: one hunk covering the changed middle.
+# The TODO is the open D1 ticket (#5198), whose line diff will replace this.
+fn print_diff(a: StrView, b: StrView)
+    out_str("--- reference\n+++ ours\n")
+
+    var al: Vec<StrView> = vec_new<StrView>()
+    var bl: Vec<StrView> = vec_new<StrView>()
+    push_lines(a, @&al)
+    push_lines(b, @&bl)
+    let an: i64 = al.len()
+    let bn: i64 = bl.len()
+
+    var prefix: i64 = 0
+    while prefix < an and prefix < bn and al.get(prefix).eq(bl.get(prefix))
+        prefix += 1
+    let a_left: i64 = an - prefix
+    var limit: i64 = bn - prefix
+    if a_left < limit
+        limit = a_left
+    var suffix: i64 = 0
+    while suffix < limit and al.get(an - 1 - suffix).eq(bl.get(bn - 1 - suffix))
+        suffix += 1
+
+    let ac: i64 = an - prefix - suffix
+    let bc: i64 = bn - prefix - suffix
+    if ac == 0 and bc == 0
+        out_str("(the outputs differ only in their trailing newline)\n")
+        return
+
+    out_str("@@ -")
+    out_int(prefix + 1)
+    out_str(",")
+    out_int(ac)
+    out_str(" +")
+    out_int(prefix + 1)
+    out_str(",")
+    out_int(bc)
+    out_str(" @@\n")
+    for i in 0..ac
+        out_str("-")
+        out_str(al.get(prefix + i))
+        out_str("\n")
+    for i in 0..bc
+        out_str("+")
+        out_str(bl.get(prefix + i))
+        out_str("\n")
+
+# Compare one stream after normalisation; print the diff and return false
+# when they differ.  `label` names the stream in the report.
+fn compare_text<T: Normaliser>(label: StrView, a: StrView, b: StrView, normaliser: @T) -> bool
+    let na: String = normaliser.normalise(a)
+    let nb: String = normaliser.normalise(b)
+    if na.as_view().eq(nb.as_view())
+        return true
+    let nname: String = normaliser.name()
+    out_str("difftest: ")
+    out_str(label)
+    out_str(" differs (normaliser: ")
+    out_str(nname.as_view())
+    out_str(")\n")
+    print_diff(na.as_view(), nb.as_view())
+    false
+
+# Compare one watched file, absent on both sides counting as equal.
+fn compare_watched<T: Normaliser>(rel: StrView, pa: StrView, pb: StrView, normaliser: @T) -> bool
+    let ra: Result<String, Errno> = read_file(pa)
+    let rb: Result<String, Errno> = read_file(pb)
+    match ra
+        Ok(ca) =>
+            match rb
+                Ok(cb) => compare_text(rel, ca.as_view(), cb.as_view(), normaliser)
+                Err(_) =>
+                    out_str("difftest: file ")
+                    out_str(rel)
+                    out_str(" is missing from ours\n")
+                    false
+        Err(_) =>
+            match rb
+                Ok(_) =>
+                    out_str("difftest: file ")
+                    out_str(rel)
+                    out_str(" is missing from the reference\n")
+                    false
+                Err(_) => true
+
+# Every watched file must match.
+fn compare_files<T: Normaliser>(case: @Case, base: StrView, normaliser: @T) -> bool
+    let ref_dir: String = path_join(base, "ref")
+    let ours_dir: String = path_join(base, "ours")
+    var same: bool = true
+    for i in 0..case.files.len()
+        let rel: StrView = case.files.get(i)
+        let pa: String = path_join(ref_dir.as_view(), rel)
+        let pb: String = path_join(ours_dir.as_view(), rel)
+        if not compare_watched(rel, pa.as_view(), pb.as_view(), normaliser)
+            same = false
+    same
+
+fn env_for(case: @Case) -> Span<StrView>
+    match @case.env
+        Some(v) => span_from_vec<StrView>(@v)
+        None => env_iter()
+
+# ============================================================================
+# The pair
+# ============================================================================
+
+# Run both programs of `case` and compare them.  Prints a unified diff for
+# each stream or file that differs, with the normaliser named, and returns
+# the test's status: 0 when everything matched, 1 otherwise.
+pub fn run_pair<T: Normaliser>(case: @Case, normaliser: @T) -> i32
+    let base: String = pair_base()
+    let ref_dir: String = path_join(base.as_view(), "ref")
+    let ours_dir: String = path_join(base.as_view(), "ours")
+    let stdin_path: String = path_join(base.as_view(), "stdin")
+    let stdin_text: StrView = span_from_vec<u8>(@case.stdin).as_strview()
+
+    if not prepare(base.as_view(), stdin_text)
+        cleanup(base.as_view())
+        return 1
+
+    let env: Span<StrView> = env_for(case)
+    let original: String = match cwd()
+        Ok(d) => d
+        Err(_) => string_from("/")
+
+    let rref: Run = run_one(ref_dir.as_view(), @case.reference, env, stdin_path.as_view())
+    let rours: Run = run_one(ours_dir.as_view(), @case.ours, env, stdin_path.as_view())
+    match chdir(original.as_view())
+        Ok(_) => pass
+        Err(_) => pass
+
+    var status: i32 = 0
+    if rref.ok == 0 or rours.ok == 0
+        status = 1
+    else
+        var same: bool = true
+        if not same_status(@rref.status, @rours.status)
+            print_status_mismatch(@rref.status, @rours.status)
+            same = false
+        let rout: StrView = span_from_vec<u8>(@rref.out).as_strview()
+        let oout: StrView = span_from_vec<u8>(@rours.out).as_strview()
+        let rerr: StrView = span_from_vec<u8>(@rref.err).as_strview()
+        let oerr: StrView = span_from_vec<u8>(@rours.err).as_strview()
+        if not compare_text("stdout", rout, oout, normaliser)
+            same = false
+        if not compare_text("stderr", rerr, oerr, normaliser)
+            same = false
+        if not compare_files(case, base.as_view(), normaliser)
+            same = false
+        if not same
+            status = 1
+
+    cleanup(base.as_view())
+    out_flush()
+    status

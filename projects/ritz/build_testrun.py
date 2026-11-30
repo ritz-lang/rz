@@ -23,7 +23,7 @@ from build_pipeline import (RITZ0, build_package, relay_compiler_warnings,
 from manifest import discover_test_files, plan_binaries, wants_convenience_link
 
 
-_HARNESS_SUMMARY = re.compile(r"(\d+) passed, (\d+) failed(?:, (\d+) errored)?")
+_HARNESS_SUMMARY = re.compile(r"(\d+) passed, (\d+) failed(?:, (\d+) errored)?(?:, (\d+) skipped)?")
 
 
 def failure_lines(stdout: str) -> list[str]:
@@ -52,24 +52,26 @@ def classify_test_file(returncode: int, stdout: str) -> tuple[str, int, int]:
     """Classify one `ritz0 --test <file>` run as (status, passed, failed).
 
     status is one of:
-      pass   exited 0, printed a harness summary, at least one test ran, none failed
+      pass   exited 0, printed a harness summary, at least one test ran (or
+             skipped), none failed
       fail   the harness ran and at least one test failed
       error  non-zero exit, no harness summary, or "K errored": a file
              that did not compile or link (AGAST #3795), or a crash
-      empty  exited 0 and ran ZERO tests
+      empty  exited 0 and ran ZERO tests: neither passed nor skipped
 
     `empty` is a failure, not a pass (AGAST #1345). `ritz0 --test` prints
     "0 passed, 0 failed" and exits 0 for a file with no [[test]] function,
     and this used to be reported as "✓ file — 0 passed". A test file that
     cannot fail cannot be told apart from one that does not exist.
     """
-    passed = failed = errored = 0
+    passed = failed = errored = skipped = 0
     seen = False
     for line in stdout.splitlines():
         m = _HARNESS_SUMMARY.search(line)
         if m:  # last matching line wins
             passed, failed = int(m.group(1)), int(m.group(2))
             errored = int(m.group(3) or 0)
+            skipped = int(m.group(4) or 0)
             seen = True
     # A file that did not build ran no test: not an assertion failure.
     if errored > 0:
@@ -82,7 +84,9 @@ def classify_test_file(returncode: int, stdout: str) -> tuple[str, int, int]:
         return "fail", passed, failed
     if returncode != 0 or not seen:
         return "error", passed, failed
-    if passed == 0:
+    # Zero passes is "empty" only when nothing else ran either: a file whose
+    # only tests skipped is not a file with no tests (#5231).
+    if passed == 0 and skipped == 0:
         return "empty", passed, failed
     return "pass", passed, failed
 
@@ -137,12 +141,28 @@ def _print_slow_tests(slow: list[tuple[str, int]]) -> None:
         print(f"        {name} {format_duration_ms(ms)}")
 
 
+def skipped_from_summary(stdout: str) -> int:
+    """`N` from the harness's last "..., N skipped" summary, else 0.
+
+    A skipped test could not run (a missing reference program) and is neither
+    a pass nor a failure; `./rz test` still prints how many there were.
+    """
+    skipped = 0
+    for line in stdout.splitlines():
+        m = _HARNESS_SUMMARY.search(line)
+        if m:
+            skipped = int(m.group(4) or 0)
+    return skipped
+
+
 def _file_outcome(status: str, passed: int, failed: int, wall_ms: int,
-                  binary_ms: Optional[int], slow: list[tuple[str, int]]) -> dict:
+                  binary_ms: Optional[int], slow: list[tuple[str, int]],
+                  skipped: int = 0) -> dict:
     return {
         "status": status,
         "passed": passed,
         "failed": failed,
+        "skipped": skipped,
         "wall_ms": wall_ms,
         "binary_ms": 0 if binary_ms is None else binary_ms,
         "slow": [{"name": name, "duration_ms": ms} for name, ms in slow],
@@ -151,7 +171,8 @@ def _file_outcome(status: str, passed: int, failed: int, wall_ms: int,
 
 def format_test_summary(n_files: int, tests_passed: int, tests_failed: int,
                         n_fail: int, n_error: int, n_empty: int,
-                        n_timeout: int, suite_ms: Optional[int] = None) -> str:
+                        n_timeout: int, suite_ms: Optional[int] = None,
+                        tests_skipped: int = 0) -> str:
     """The Σ line for a package's .ritz test files.
 
     The headline counts FILES that did not pass. It used to read
@@ -166,8 +187,9 @@ def format_test_summary(n_files: int, tests_passed: int, tests_failed: int,
     1.234s`). Callers that predate the field omit it and the line is unchanged.
     """
     not_passing = n_fail + n_error + n_empty + n_timeout
+    skipped_note = f", {tests_skipped} skipped" if tests_skipped else ""
     if not_passing == 0:
-        line = f"  Σ ✓ {n_files} of {n_files} files passed ({tests_passed} tests)"
+        line = f"  Σ ✓ {n_files} of {n_files} files passed ({tests_passed} tests{skipped_note})"
     else:
         parts = []
         if n_fail:
@@ -180,7 +202,7 @@ def format_test_summary(n_files: int, tests_passed: int, tests_failed: int,
             parts.append(f"{n_timeout} timed-out")
         ok = n_files - not_passing
         line = (f"  Σ ✗ {not_passing} of {n_files} files FAILED: {', '.join(parts)}"
-                f" | {ok} file(s) passed, {tests_passed} tests passed")
+                f" | {ok} file(s) passed, {tests_passed} tests passed{skipped_note}")
     if suite_ms is not None:
         line += f" — suite {format_duration_ms(suite_ms)}"
     return line
@@ -324,8 +346,11 @@ def run_test_file(tfile: Path, pkg_dir: Path, test_env: dict,
     status, file_passed, file_failed = classify_test_file(
         result.returncode, result.stdout)
     binary_ms, slow = parse_report_timings(result.stdout)
+    skipped = skipped_from_summary(result.stdout)
     suffix = _timing_suffix(wall_ms, binary_ms)
-    outcome = _file_outcome(status, file_passed, file_failed, wall_ms, binary_ms, slow)
+    outcome = _file_outcome(status, file_passed, file_failed, wall_ms, binary_ms,
+                            slow, skipped)
+    skip_note = f", {skipped} skipped" if skipped else ""
 
     if status == "empty":
         print(f"    ✗ {tfile.name} — ran 0 tests: no [[test]] functions "
@@ -337,12 +362,13 @@ def run_test_file(tfile: Path, pkg_dir: Path, test_env: dict,
     elif status == "fail":
         # Compiled and ran but some tests failed: name each one and how it
         # failed (AGAST #4052), from the report's "Failures:" block.
-        print(f"    ✗ {tfile.name} — {file_passed} passed, {file_failed} failed{suffix}")
+        print(f"    ✗ {tfile.name} — {file_passed} passed, {file_failed} failed"
+              f"{skip_note}{suffix}")
         _print_slow_tests(slow)
         for line in failure_lines(result.stdout):
             print(f"        {line}")
     else:
-        print(f"    ✓ {tfile.name} — {file_passed} passed{suffix}")
+        print(f"    ✓ {tfile.name} — {file_passed} passed{skip_note}{suffix}")
         _print_slow_tests(slow)
     return outcome
 
@@ -419,6 +445,7 @@ def summarize_file_outcomes(outcomes: list[dict],
         n_files=len(outcomes),
         tests_passed=sum(o["passed"] for o in counted),
         tests_failed=sum(o["failed"] for o in counted),
+        tests_skipped=sum(o.get("skipped", 0) for o in counted),
         n_fail=by("fail"),
         n_error=by("error"),
         n_empty=by("empty"),

@@ -74,7 +74,11 @@ PINS = {
     # process.exec (execve; owns the argv block) in 35_nohup.
     "ritz": 806,
     "ritz-lsp": 0,
-    "ritzunit": 0,
+    # ritzunit: ritzlib.process.spawn_env_stdin x1 in difftest.ritz. The
+    # function is exempt for the envp block it owns and was newly added by
+    # #5231, so its first caller counts here; named per the policy above —
+    # the one reason to raise a pin.
+    "ritzunit": 1,
     "rz": 0,
     # rzsh: src/rawio.ritz's sys_getpid x1: src/ also builds the
     # freestanding Harland bin, where ritzlib.process doesn't build (its
@@ -131,7 +135,9 @@ RITZLIB_TEST_PINS = {
     "test_mapping.ritz": 7,
     # spawn_env / spawn_env_merged (exempt: they own the argv/envp blocks).
     "test_process_env.ritz": 3,
-    "test_process_pipes.ritz": 1,
+    # spawn_env_merged plus spawn_env_stdin (also exempt: it owns the envp
+    # block) one call each (#5231).
+    "test_process_pipes.ritz": 2,
     # process.exec (exempt for the same reason) x2: the exec tests; and
     # process.spawn_fn x2 (exempt: its child exits with the body's value,
     # AGAST #4928): the spawn_fn tests.

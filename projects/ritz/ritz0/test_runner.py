@@ -765,12 +765,15 @@ class FileResult(tuple):
     `run_test_file(...)[:2]` keep working. `binary_ms` is ritzunit's
     `summary.duration_ms`, or None when the binary did not report one.
     `slow` is `(name, duration_ms)` for every test at or over `SLOW_TEST_MS`.
+    `skipped` is `summary.skipped`: tests that could not run (a missing
+    reference program), neither passed nor failed.
     """
 
-    def __new__(cls, passed, failed, failures, binary_ms=None, slow=()):
+    def __new__(cls, passed, failed, failures, binary_ms=None, slow=(), skipped=0):
         self = super().__new__(cls, (passed, failed, list(failures)))
         self.binary_ms = binary_ms
         self.slow = tuple(slow)
+        self.skipped = int(skipped)
         return self
 
 
@@ -1040,7 +1043,7 @@ def failures_from_report(report: dict) -> List[str]:
     failures = []
     for t in report.get("tests", []):
         status = t.get("status")
-        if status == "pass":
+        if status in ("pass", "skip"):
             continue
         name = t.get("name", "?")
         if status == "crash":
@@ -1084,13 +1087,15 @@ def run_test_binary(exe_path: str, cwd: Optional[str] = None) -> FileResult:
         return FileResult(0, 1, [msg])
     passed = summary["passed"]
     failed = summary["failed"] + summary["crashed"] + summary["timeout"]
+    skipped = int(summary.get("skipped", 0) or 0)
     failures = failures_from_report(report)
     if (failed > 0) != (result.returncode == 1):
         failures.append(f"test runner exit code {result.returncode} disagrees with "
                         f"its report ({failed} failed)")
         failed = max(failed, 1)
     binary_ms, slow = _report_timings(report)
-    return FileResult(passed, failed, failures, binary_ms=binary_ms, slow=slow)
+    return FileResult(passed, failed, failures, binary_ms=binary_ms, slow=slow,
+                      skipped=skipped)
 
 
 class BuildFailedError(Exception):
@@ -1190,6 +1195,7 @@ def run_files(files: List[str], verbose: bool = False, compiler: str = "ritz0") 
     """
     total_passed = 0
     total_failed = 0
+    total_skipped = 0
     errored = 0
     all_failures = []
 
@@ -1202,6 +1208,7 @@ def run_files(files: List[str], verbose: bool = False, compiler: str = "ritz0") 
             _print_timings(result)
             total_passed += passed
             total_failed += failed
+            total_skipped += getattr(result, "skipped", 0)
             all_failures.extend(failures)
         except BuildFailedError as e:
             _print_error(file_path, str(e))
@@ -1215,6 +1222,9 @@ def run_files(files: List[str], verbose: bool = False, compiler: str = "ritz0") 
     summary = f"\n{total_passed} passed, {total_failed} failed"
     if errored:
         summary += f", {errored} errored"
+    # After errored so build_testrun's _HARNESS_SUMMARY still reads its group.
+    if total_skipped:
+        summary += f", {total_skipped} skipped"
     print(summary)
 
     if all_failures:

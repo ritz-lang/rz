@@ -24,6 +24,7 @@ Each test runs in a forked process for complete isolation: a crashing test canno
 - Configurable per-test timeouts
 - Shuffle mode with reproducible seeds
 - Fail-fast mode for quick feedback
+- Differential tests against a reference program, with named normalisers and honest skips
 - ANSI color output with TTY auto-detection
 
 ## Installation
@@ -125,6 +126,43 @@ runner's own dumpable flag and core limit, so raise the limit first:
 ulimit -c unlimited
 $BIN --core -f 'crashing_test'
 ```
+
+### Differential tests
+
+`ritzunit/difftest.ritz` runs a reference implementation and ours on the same
+argv, stdin, environment and a scratch working directory of their own, then
+compares exit status, stdout, stderr and any files each leaves behind. It is
+for Deckard against `git`, Rythoz against CPython, z8 against `node`, and
+`ssh-keygen` against OpenSSH.
+
+```ritz
+import ritzunit.difftest
+
+[[test]]
+fn version_matches_git() -> i32
+    match reference("git")
+        Missing(why) =>
+            # Absent, not wrong: honest skip, never a pass.
+            return skip(why.as_view())
+        Found(ref) =>
+            var ours: Command = program("./deckard")
+            ours.arg("--version")
+            ref.arg("--version")
+            let norm = timestamps()
+            var case: Case = case_new(ref, ours)
+            run_pair(@case, @norm)
+```
+
+- A mismatch prints a unified diff per stream or watched file, with the
+  normaliser named. `run_pair` returns 1; a match returns 0.
+- References come from an explicit table (`git`, `python3`, `node`,
+  `ssh-keygen`), overridden by `RITZ_REF_GIT`, `RITZ_REF_CPYTHON`,
+  `RITZ_REF_NODE`, `RITZ_REF_SSH_KEYGEN`. Nothing is found on `PATH` by
+  default.
+- A normaliser is a trait value (no closures): `identity()`, `timestamps()`,
+  `temp_paths()`, `object_ids()`, `addresses()`, or `all(a, b)` to chain two.
+- A test that returns `skip(reason)` (status 77) is reported SKIPPED with its
+  reason: neither a pass nor a failure. `./rz test` prints the count.
 
 ## Dependencies
 
