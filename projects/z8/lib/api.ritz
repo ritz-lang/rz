@@ -1,0 +1,267 @@
+# api: the embedder boundary of z8.
+#
+# This module fixes the seam between an embedder and the engine before the VM
+# exists. A Host supplies the outside world — the console, the clock, timers
+# and module source — and each call fails with the HostError that names it.
+# Values cross the boundary only as an opaque ValueHandle, which the Engine
+# validates against its realm and generation; a retired handle is a Fault,
+# never a pointer into the heap. NativeFunction is the signature a host gives
+# its own methods.
+#
+# The Engine owns its realms and its value table. engine_new builds the default
+# realm and add_realm makes another. Execution (eval, call, jobs) lands with
+# the VM and is not part of this surface.
+
+import ritzlib.arena { Arena, Handle }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+# ============================================================================
+# Configuration
+# ============================================================================
+
+# Which goal an Engine compiles for.
+pub enum Goal
+    Script
+    Module
+
+# The limits and goal an Engine starts with.
+pub struct Config
+    max_heap_bytes: i64
+    max_stack_depth: i64
+    max_regexp_steps: i64
+    goal: Goal
+
+const DEFAULT_MAX_HEAP_BYTES: i64 = 268435456
+const DEFAULT_MAX_STACK_DEPTH: i64 = 1024
+const DEFAULT_MAX_REGEXP_STEPS: i64 = 1000000
+
+impl Config
+    # This config with `bytes` as its heap cap.
+    pub fn with_max_heap_bytes(self: Config, bytes: i64) -> Config
+        Config {
+            max_heap_bytes: bytes,
+            max_stack_depth: self.max_stack_depth,
+            max_regexp_steps: self.max_regexp_steps,
+            goal: self.goal
+        }
+
+    # This config with `depth` as its frame-stack cap.
+    pub fn with_max_stack_depth(self: Config, depth: i64) -> Config
+        Config {
+            max_heap_bytes: self.max_heap_bytes,
+            max_stack_depth: depth,
+            max_regexp_steps: self.max_regexp_steps,
+            goal: self.goal
+        }
+
+    # This config with `steps` as its regexp step budget.
+    pub fn with_max_regexp_steps(self: Config, steps: i64) -> Config
+        Config {
+            max_heap_bytes: self.max_heap_bytes,
+            max_stack_depth: self.max_stack_depth,
+            max_regexp_steps: steps,
+            goal: self.goal
+        }
+
+    # This config with `goal` as its goal.
+    pub fn with_goal(self: Config, goal: Goal) -> Config
+        Config {
+            max_heap_bytes: self.max_heap_bytes,
+            max_stack_depth: self.max_stack_depth,
+            max_regexp_steps: self.max_regexp_steps,
+            goal: goal
+        }
+
+# The config an embedder gets without choosing one: a 256 MiB heap, a 1024
+# frame stack, a million regexp steps and the script goal.
+pub fn config_default() -> Config
+    Config {
+        max_heap_bytes: DEFAULT_MAX_HEAP_BYTES,
+        max_stack_depth: DEFAULT_MAX_STACK_DEPTH,
+        max_regexp_steps: DEFAULT_MAX_REGEXP_STEPS,
+        goal: Goal.Script
+    }
+
+# ============================================================================
+# Host
+# ============================================================================
+
+# A realm's identity. A realm is its own intrinsics, global object and module
+# map within one engine; the id names one.
+pub struct RealmId
+    index: i64
+
+impl RealmId
+    # The realm's position in its engine's realm list.
+    pub fn index(self: @RealmId) -> i64
+        self.index
+
+# A timer the host scheduled, so the engine can name it when it fires.
+pub struct TimerId
+    index: i64
+
+impl TimerId
+    # A timer id chosen by the host.
+    pub fn new(index: i64) -> TimerId
+        TimerId { index: index }
+
+    # The id's index.
+    pub fn index(self: @TimerId) -> i64
+        self.index
+
+# Why a host operation failed, named by the operation.
+pub enum HostError
+    Console         # the console would not take the text
+    Clock           # the clock could not be read
+    Timer           # the timer could not be scheduled
+    Fetch           # the module source could not be fetched
+
+# The outside world, as the engine sees it. Each call fails with the
+# HostError naming it. The engine owns its Host, so the host's state lives as
+# long as the engine does.
+pub trait Host
+    # Append `text` to the embedder's console.
+    fn write_console(self: @&Self, text: StrView) -> Result<(), HostError>
+
+    # The host clock, in milliseconds since whatever epoch it chooses.
+    fn now_ms(self: @Self) -> Result<f64, HostError>
+
+    # Schedule a timer `delay_ms` from now and return the id it will fire as.
+    fn schedule_timer(self: @&Self, delay_ms: i64) -> Result<TimerId, HostError>
+
+    # The source of module `specifier` imported by `referrer`. Owned, so the
+    # engine can compile it after the call returns.
+    fn fetch_module(self: @&Self, specifier: StrView,
+                    referrer: StrView) -> Result<String, HostError>
+
+# ============================================================================
+# Value handles
+# ============================================================================
+
+# Why an Engine operation failed.
+pub enum Fault
+    InvalidConfig   # a cap is not a usable limit
+    StaleHandle     # released, or its slot was reused
+
+# What the engine keeps for a live handle: the realm that issued it. The
+# arena's generation, not this field, retires the handle on release.
+struct ValueSlot
+    realm: RealmId
+
+# An opaque reference to a value the engine owns. Only the Engine makes one;
+# release retires it and validate rejects it afterwards. Copying a handle does
+# not keep the value alive: the engine's slot is the root.
+pub struct ValueHandle
+    realm: RealmId
+    slot: Handle<ValueSlot>
+
+# A call to a host native method: its receiver and arguments, borrowed for
+# the call.
+pub struct NativeCall
+    this: ValueHandle
+    args: [ValueHandle]
+
+impl NativeCall
+    # A call with receiver `this` and arguments `args`.
+    pub fn new(this: ValueHandle, args: [ValueHandle]) -> NativeCall
+        NativeCall { this: this, args: args }
+
+# What a native method returns to the engine.
+pub enum NativeResult
+    Value(ValueHandle)      # a JavaScript value the engine owns
+    Throw(ValueHandle)      # a JavaScript value to throw
+    EngineFault(Fault)      # an engine fault, not a JavaScript exception
+
+# The signature a host gives each of its native methods.
+pub type NativeFunction = fn(call: NativeCall) -> NativeResult
+
+# ============================================================================
+# Engine
+# ============================================================================
+
+# A realm inside an engine. Its intrinsics, global object and module map
+# arrive with the VM; the id is what the boundary names today.
+struct Realm
+    id: RealmId
+
+# One JavaScript engine: its host, the limits it was built with, its realms
+# and the value table. It always owns at least the default realm. It exposes
+# no execution yet; eval and call land with the VM.
+pub struct Engine<H: Host>
+    host: H
+    config: Config
+    realms: Vec<Realm>
+    values: Arena<ValueSlot>
+
+# An engine with the default realm and no values, or the first cap that is not
+# a usable limit. Free because a generic type's associated constructor cannot
+# take its type argument from a `Result` slot.
+pub fn engine_new<H: Host>(host: H, config: Config) -> Result<Engine<H>, Fault>
+    if config.max_heap_bytes <= 0 or config.max_stack_depth <= 0
+        return Err(Fault.InvalidConfig)
+    if config.max_regexp_steps < 0
+        return Err(Fault.InvalidConfig)
+    var values: Arena<ValueSlot> = Arena.new()
+    var realms: Vec<Realm> = vec_new<Realm>()
+    realms.push(Realm { id: RealmId { index: 0 } })
+    Ok(Engine<H> {
+        host: host,
+        config: config,
+        realms: realms,
+        values: values
+    })
+
+impl<H: Host> Engine<H>
+    # The host the engine was built with, so an embedder can reach its own
+    # state.
+    pub fn host(self: @Engine<H>) -> @H
+        @self.host
+
+    # How many realms the engine owns.
+    pub fn realm_count(self: @Engine<H>) -> i64
+        self.realms.len
+
+    # The realm an engine starts with. An engine always owns it.
+    pub fn default_realm(self: @Engine<H>) -> RealmId
+        self.realms[0].id
+
+    # Add an empty realm and return its id.
+    pub fn add_realm(self: @&Engine<H>) -> RealmId
+        let id = RealmId { index: self.realms.len }
+        self.realms.push(Realm { id: id })
+        id
+
+    # Write to the host's console through the engine.
+    pub fn write_console(self: @&Engine<H>, text: StrView) -> Result<(), HostError>
+        self.host.write_console(text)
+
+    # Read the host's clock through the engine.
+    pub fn now_ms(self: @Engine<H>) -> Result<f64, HostError>
+        self.host.now_ms()
+
+    # A fresh live handle in `realm`, which the caller releases with release.
+    pub fn new_handle(self: @&Engine<H>, realm: RealmId) -> ValueHandle
+        let slot: Handle<ValueSlot> = self.values.alloc(ValueSlot { realm: realm })
+        ValueHandle { realm: realm, slot: slot }
+
+    # Retire `handle`. One already retired, or whose slot was reused, is a
+    # StaleHandle.
+    pub fn release(self: @&Engine<H>, handle: ValueHandle) -> Result<(), Fault>
+        match self.values.free(handle.slot)
+            Some(_) => Ok(())
+            None => Err(Fault.StaleHandle)
+
+    # Ok while `handle` still names a live value in its realm.
+    pub fn validate(self: @Engine<H>, handle: ValueHandle) -> Result<(), Fault>
+        match self.values.get(handle.slot)
+            Some(slot) =>
+                if slot.realm.index == handle.realm.index
+                    Ok(())
+                else
+                    Err(Fault.StaleHandle)
+            None =>
+                Err(Fault.StaleHandle)
