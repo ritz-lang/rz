@@ -45,9 +45,7 @@ const STRINGS_INIT_CAP: i32 = 4096  # Self-hosting: merged modules have >256 str
 # declared.  One array of views (AGAST #4919), read and written by value
 # through `*(items + i)`.
 struct NameList
-    items: *StrView
-    count: i32
-    cap: i32
+    items: Vec<StrView>   # AGAST #5048: one Vec, not a `*T` + count + `_cap`
 
 # A let/var seen so far in the current function, with the integer type its
 # annotation WROTE (TypeKind.NarrowUnknown when unannotated or not an integer).
@@ -98,16 +96,12 @@ struct IrBuf
     # DYNAMIC alloca (`alloca i8, i64 %.N`) is still written to s.ir.out.
     # entry_out_saved is s.ir.out while a redirect is in effect.
     entry_allocas: *String   # in the module's arena, like `out`
-    ea_marks: *FrameMark
-    ea_count: i32
-    ea_cap: i32
+    ea_marks: Vec<FrameMark>
     entry_out_saved: *String
     # AGAST #4461 — the deferred large-struct loads of this fn (see
     # DeferredLoad).  Grown for reuse across fns; reset when the body's loads
     # are spliced at the end of each.
-    dloads: *DeferredLoad
-    dload_count: i32
-    dload_cap: i32
+    dloads: Vec<DeferredLoad>
     # String literals; entry i is emitted as @.str.i (AGAST #1905).
     strings: NameList
     externs: NameList
@@ -158,11 +152,10 @@ struct IrBuf
 struct FnCtx
     reg_counter: i32
     label_counter: i32
-    # Heap array of `locals_cap` LocalVars (AGAST #1905); index it with
-    # local_at.  Grown by add_local_full; never shrinks across fns.
-    locals: *LocalVar
-    locals_cap: i32
-    local_count: i32
+    # The LocalVars of the fn being emitted, in declaration order (AGAST
+    # #1905; AGAST #5048: a Vec, not a `*T` + count + `_cap`).  Grown by
+    # add_local_full; never shrinks across fns.
+    locals: Vec<LocalVar>
     break_label: i32
     continue_label: i32
     # Track last expression value for if/else phi nodes
@@ -277,20 +270,18 @@ struct FnCtx
     void_arm_col: i32
     # ritz-task-193 — O(1) local lookup (SymTab has the other four maps).
     # `local_map`  : fnv1a(name)  -> i32 index into `locals[]`.  Cleared at
-    #                each fn/method start (because `local_count` resets to 0)
+    #                each fn/method start (because `(s.fcx.locals.len() as i32)` resets to 0)
     #                and rebuilt by emit_match_arm_body after scope unwind.
     #                Shadowing: insert overwrites; outer bindings re-found via
     #                the array-scan fallback when the map points to a stale
-    #                (idx >= local_count) or name-mismatched entry.
+    #                (idx >= (s.fcx.locals.len() as i32)) or name-mismatched entry.
     local_map: HashMapI64
     match_scrut_kind: i32   # BK_* of the scrutinee of the match being emitted
     match_scrut_int: TypeKind    # AGAST #3358: its integer type kind, or 0
     match_scrut_str: i32    # AGAST #1876: 1 when it is a StrView, which string arms compare
     # AGAST #2255, #2260 — the expressions whose value the statements being
     # emitted use, innermost statement last; see want_stmt_values.
-    wanted: **Expr
-    wanted_count: i32
-    wanted_cap: i32
+    wanted: Vec<*Expr>
     # AGAST #4462 — per-register packed provenance (index = register), 1 when
     # the register is a pointer derived from a `[[packed]]` struct: a
     # getelementptr whose source type is packed, or whose base is itself
@@ -325,14 +316,10 @@ struct FnCtx
     # enter and leave; an alloca line belongs to the last mark at or before
     # it.  fm_line / fm_col: the span now in force.  fs: (alloca reg, name)
     # of every local add_local_full registered this fn, never rolled back.
-    fm: *FrameMark
-    fm_count: i32
-    fm_cap: i32
+    fm: Vec<FrameMark>
     fm_line: i32
     fm_col: i32
-    fs: *FrameSlot
-    fs_count: i32
-    fs_cap: i32
+    fs: Vec<FrameSlot>
 
 # AGAST #4697 — the module's symbols (EmitterState.sym).  The maps are built
 # once by build_symbol_maps; `mono` still grows as emission names a new
@@ -471,17 +458,21 @@ struct OwnBinding
     seq: i32
 
 # Per-function ownership state (ownership.ritz).
+# One registered deferred statement (§13.7): the Defer stmt, the `live` and
+# `temps` counts when it was reached, and the enclosing fn's return type.
+struct OwnDefer
+    stmt: *Stmt
+    pos: i32
+    tpos: i32
+    ret: TypeKind
+
 struct OwnState
     # The bindings in scope, innermost last.
-    live: *OwnBinding
-    live_count: i32
-    live_cap: i32
+    live: Vec<OwnBinding>
     # One entry per open block: the index into `live` where it starts, and
     # 1 once a `return` was emitted directly in it (what follows is dead).
-    scope_start: *i32
-    scope_dead: *i32
-    scope_count: i32
-    scope_cap: i32
+    scope_start: Vec<i32>
+    scope_dead: Vec<i32>
     # The next OwnBinding.seq (AGAST #3508).
     seq_next: i32
     # `live` index where the innermost loop body starts; -1 outside a loop.
@@ -489,8 +480,7 @@ struct OwnState
     # AGAST #4387: `temps` index where it starts, per loop depth as
     # loop_dstart is for defers.  `break` / `continue` drop the pending
     # temporaries from here too.
-    loop_tbase: *i32
-    loop_tcap: i32
+    loop_tbase: Vec<i32>
     # Label counter for the drops own_before_ret emits before each `ret`.
     ret_seq: i32
     # AGAST #2165.  -1 until known, then 1 when the module has an `impl
@@ -498,9 +488,7 @@ struct OwnState
     has_drop: i32
     # Call expressions own_walk found to yield a move-only temporary
     # nobody owns; emit_expr spills each one and moves it to `temps`.
-    temp_exprs: **Expr
-    temp_expr_count: i32
-    temp_expr_cap: i32
+    temp_exprs: Vec<*Expr>
     # The register own_note_temp spilled last, and its slot: a method
     # receiver that is that temporary is passed as the slot itself, so the
     # method and the drop see one value (AGAST #2262).
@@ -508,9 +496,7 @@ struct OwnState
     temp_last_slot: i32
     # Temporaries awaiting their drop at the end of their statement (or
     # condition), innermost statement last.  Each is also in `all`.
-    temps: *OwnBinding
-    temp_count: i32
-    temp_cap: i32
+    temps: Vec<OwnBinding>
     # `temps` index where the statement being emitted starts.
     stmt_mark: i32
     # The current loop nesting depth (loop_dstart's index).
@@ -526,22 +512,12 @@ struct OwnState
     fa_path: i32
     fa_mask: i32
     # AGAST #1625 (`defer`, LANGUAGE_SPEC §13.7): the registered deferred
-    # statements, innermost last: each one's StmtKind.Defer, the `live` count when
-    # it was reached (bindings below it were declared before it) and the
-    # enclosing fn's return type.  scope_dstart is, per open block, the
-    # defer_count where it starts; loop_dstart, per loop depth, the
-    # defer_count where the loop body starts (what `break` / `continue` run).
-    defer_stmts: **Stmt
-    defer_pos: *i32
-    # AGAST #4387: the `temps` count when it was reached, as defer_pos is
-    # for `live`: a temporary newer than this was made after the defer.
-    defer_tpos: *i32
-    defer_ret: *TypeKind
-    defer_count: i32
-    defer_cap: i32
-    scope_dstart: *i32
-    loop_dstart: *i32
-    loop_dcap: i32
+    # statements, innermost last.  scope_dstart is, per open block, the
+    # defer count where it starts; loop_dstart, per loop depth, the defer
+    # count where the loop body starts (what `break` / `continue` run).
+    defers: Vec<OwnDefer>
+    scope_dstart: Vec<i32>
+    loop_dstart: Vec<i32>
     # 1 while a `ret` runs them.
     in_ret: i32
 
@@ -964,8 +940,8 @@ pub fn next_reg(s: *EmitterState) -> i32
 
 fn dload_note_use(s: *EmitterState, reg: i32)
     var i: i32 = 0
-    while i < s.ir.dload_count
-        let r: *DeferredLoad = s.ir.dloads + (i as i64)
+    while i < (s.ir.dloads.len() as i32)
+        let r: *DeferredLoad = s.ir.dloads.get_ptr(i as i64)
         if r.state != DLOAD_DROPPED and r.reg == reg
             r.used = 1
             return
@@ -1035,13 +1011,7 @@ fn dload_dup(v: StrView) -> StrView
     StrView { ptr: d, len: v.len }
 
 pub fn dload_add(s: *EmitterState, reg: i32, ty: StrView, src_reg: i32, src_name: StrView)
-    if s.ir.dload_count >= s.ir.dload_cap
-        var cap: i32 = 8
-        if s.ir.dload_cap > 0
-            cap = s.ir.dload_cap * 2
-        s.ir.dloads = realloc(s.ir.dloads as *u8, (cap as i64) * sizeof(DeferredLoad)) as *DeferredLoad
-        s.ir.dload_cap = cap
-    let r: *DeferredLoad = s.ir.dloads + (s.ir.dload_count as i64)
+    var r: DeferredLoad
     r.reg = reg
     r.off = s.ir.out.data.len
     r.src_reg = src_reg
@@ -1049,27 +1019,27 @@ pub fn dload_add(s: *EmitterState, reg: i32, ty: StrView, src_reg: i32, src_name
     r.ty = dload_dup(ty)
     r.state = DLOAD_PENDING
     r.used = 0
-    s.ir.dload_count = s.ir.dload_count + 1
+    let _: bool = s.ir.dloads.push(r)
 
 # splice_entry_allocas inserted `n` bytes at body_start: every deferred line
 # moved with the body.
 pub fn defer_loads_shift(s: *EmitterState, n: i64)
     var i: i32 = 0
-    while i < s.ir.dload_count
-        let r: *DeferredLoad = s.ir.dloads + (i as i64)
+    while i < (s.ir.dloads.len() as i32)
+        let r: *DeferredLoad = s.ir.dloads.get_ptr(i as i64)
         r.off = r.off + n
         i += 1
 
 # The function body is complete: write each kept load back at its offset,
 # drop the rest, and forget the fn.
 pub fn splice_deferred_struct_loads(s: *EmitterState)
-    if s.ir.dload_count <= 0
+    if (s.ir.dloads.len() as i32) <= 0
         return
     # Whatever is still pending was never paired with a store: dead if no
     # reader, kept (written back) if one.
     var j: i32 = 0
-    while j < s.ir.dload_count
-        let r: *DeferredLoad = s.ir.dloads + (j as i64)
+    while j < (s.ir.dloads.len() as i32)
+        let r: *DeferredLoad = s.ir.dloads.get_ptr(j as i64)
         if r.state == DLOAD_PENDING
             if r.used == 0
                 r.state = DLOAD_DROPPED
@@ -1078,8 +1048,8 @@ pub fn splice_deferred_struct_loads(s: *EmitterState)
         j += 1
     var i: i32 = 0
     var shift: i64 = 0
-    while i < s.ir.dload_count
-        let r: *DeferredLoad = s.ir.dloads + (i as i64)
+    while i < (s.ir.dloads.len() as i32)
+        let r: *DeferredLoad = s.ir.dloads.get_ptr(i as i64)
         if r.state == DLOAD_KEEP
             # Render through the ordinary emitters into a scratch buffer, so
             # the line is spelled exactly as the load site spells it.
@@ -1104,14 +1074,14 @@ pub fn splice_deferred_struct_loads(s: *EmitterState)
             # buffer is freed once, by the compiler.
         i += 1
     var k: i32 = 0
-    while k < s.ir.dload_count
-        let r2: *DeferredLoad = s.ir.dloads + (k as i64)
+    while k < (s.ir.dloads.len() as i32)
+        let r2: *DeferredLoad = s.ir.dloads.get_ptr(k as i64)
         if r2.ty.ptr != null
             free(r2.ty.ptr)
         if r2.src_name.ptr != null
             free(r2.src_name.ptr)
         k += 1
-    s.ir.dload_count = 0
+    s.ir.dloads.clear()
 
 # =============================================================================
 # Entry-block alloca buffer (AGAST #4460)
@@ -1132,17 +1102,11 @@ pub fn splice_deferred_struct_loads(s: *EmitterState)
 # Record where the next alloca line starts in the entry buffer and the source
 # span in force, so frame_limit can still name/bound the largest alloca.
 pub fn entry_alloca_mark(s: *EmitterState)
-    if s.ir.ea_count >= s.ir.ea_cap
-        var cap: i32 = 64
-        if s.ir.ea_cap > 0
-            cap = s.ir.ea_cap * 2
-        s.ir.ea_marks = realloc(s.ir.ea_marks as *u8, (cap as i64) * sizeof(FrameMark)) as *FrameMark
-        s.ir.ea_cap = cap
-    let m: *FrameMark = s.ir.ea_marks + (s.ir.ea_count as i64)
+    var m: FrameMark
     m.off = s.ir.entry_allocas.data.len
     m.line = s.fcx.fm_line
     m.col = s.fcx.fm_col
-    s.ir.ea_count = s.ir.ea_count + 1
+    let _: bool = s.ir.ea_marks.push(m)
 
 # Begin a static alloca whose type the caller emits itself (a compound array
 # or struct type through emit_llvm_type_struct and friends): redirect the
@@ -1287,25 +1251,20 @@ pub fn last_expr_here(s: *EmitterState) -> i32
 # The idx-th entry of the locals table.  Indexes through a local copy of the
 # pointer field: ritz1 cannot lower `@s.fcx.locals[idx]` on a pointer field.
 pub fn local_at(s: *EmitterState, idx: i32) -> *LocalVar
-    let base: *LocalVar = s.fcx.locals
-    return @base[idx]
+    s.fcx.locals.get_ptr(idx as i64)
 
 # Allocate the locals table (emit_module).
 pub fn locals_init(s: *EmitterState, cap: i32)
-    s.fcx.locals = malloc((cap as i64) * sizeof(LocalVar)) as *LocalVar
-    s.fcx.locals_cap = cap
-    s.fcx.local_count = 0
-    s.fcx.fm_cap = 256   # AGAST #3739: frame_limit's marks and slots
-    s.fcx.fm = malloc((s.fcx.fm_cap as i64) * sizeof(FrameMark)) as *FrameMark
-    s.fcx.fs_cap = cap
-    s.fcx.fs = malloc((s.fcx.fs_cap as i64) * sizeof(FrameSlot)) as *FrameSlot
+    s.fcx.locals = vec_with_cap<LocalVar>(cap as i64)
+    s.fcx.fm = vec_with_cap<FrameMark>(256)   # AGAST #3739: frame_limit's marks and slots
+    s.fcx.fs = vec_with_cap<FrameSlot>(cap as i64)
     frame_begin_fn(s, 0, 0)
 
 # AGAST #3739: forget the last fn's marks and slots; until a statement or
 # expression says otherwise, the fn's allocas are at line:col (its `fn`).
 pub fn frame_begin_fn(s: *EmitterState, line: i32, col: i32)
-    s.fcx.fm_count = 0
-    s.fcx.fs_count = 0
+    s.fcx.fm.clear()
+    s.fcx.fs.clear()
     s.fcx.fm_line = 0
     s.fcx.fm_col = 0
     frame_mark(s, line, col)
@@ -1316,26 +1275,23 @@ pub fn frame_mark(s: *EmitterState, line: i32, col: i32)
     s.fcx.fm_line = line
     s.fcx.fm_col = col
     let off: i64 = s.ir.out.data.len
-    if s.fcx.fm_count > 0
-        let last: *FrameMark = s.fcx.fm + ((s.fcx.fm_count - 1) as i64)
+    if s.fcx.fm.len() > 0
+        let last: *FrameMark = s.fcx.fm.get_ptr(s.fcx.fm.len() - 1)
         if last.off == off
             last.line = line
             last.col = col
             return
-    if s.fcx.fm_count >= s.fcx.fm_cap
-        s.fcx.fm_cap = s.fcx.fm_cap * 2
-        s.fcx.fm = realloc(s.fcx.fm as *u8, (s.fcx.fm_cap as i64) * sizeof(FrameMark)) as *FrameMark
-    let m: *FrameMark = s.fcx.fm + (s.fcx.fm_count as i64)
+    var m: FrameMark
     m.off = off
     m.line = line
     m.col = col
-    s.fcx.fm_count = s.fcx.fm_count + 1
+    let _: bool = s.fcx.fm.push(m)
 
 # ritz-task-193 — Resolve `name` to an index into `s.fcx.locals[]` using the
 # per-fn HashMap (fnv1a hash of name bytes).  Falls back to a from-end
 # linear scan to handle two cases the map can't:
 #   1. Stale map entry: emit_match_arm_body's scope rollback drops bindings
-#      from `locals[]` (by decrementing `local_count`) and rebuilds the map,
+#      from `locals[]` (by decrementing `(s.fcx.locals.len() as i32)`) and rebuilds the map,
 #      but during the inner-arm window the map already has the inner binding
 #      pointing past the rolled-back count.
 #   2. Hash collision: FNV1a-64 collisions are rare but not impossible —
@@ -1352,12 +1308,12 @@ pub fn find_local_idx(s: *EmitterState, name_sv: StrView) -> Option<i32>
     let stored: i64 = s.fcx.local_map.get(key).unwrap_or(0)
     if stored > 0
         let idx: i32 = (stored - 1) as i32
-        if idx >= 0 and idx < s.fcx.local_count
+        if idx >= 0 and idx < (s.fcx.locals.len() as i32)
             let loc: *LocalVar = local_at(s, idx)
             if name_eq(loc.name, name_sv) == 1
                 return Some(idx)
     # Fallback: linear scan from end (innermost scope wins).
-    var i: i32 = s.fcx.local_count - 1
+    var i: i32 = (s.fcx.locals.len() as i32) - 1
     while i >= 0
         let loc: *LocalVar = local_at(s, i)
         if name_eq(loc.name, name_sv) == 1
@@ -1538,15 +1494,15 @@ pub fn deref_operand_is_ptr(s: *EmitterState, e: *Expr) -> i32
         return 1
     return 0
 
-# ritz-task-193 — rebuild `local_map` from the current `locals[0..local_count]`.
-# Called by emit_match_arm_body after `local_count` is rolled back to drop
+# ritz-task-193 — rebuild `local_map` from the current `locals[0..(s.fcx.locals.len() as i32)]`.
+# Called by emit_match_arm_body after `(s.fcx.locals.len() as i32)` is rolled back to drop
 # arm-scoped bindings; without this rebuild the map would still hold the
 # inner binding's index (now past the count) for the entire fn body, costing
 # us the fast-path on every subsequent lookup of that name.
 pub fn rebuild_local_map(s: *EmitterState)
     s.fcx.local_map.clear()
     var i: i32 = 0
-    while i < s.fcx.local_count
+    while i < (s.fcx.locals.len() as i32)
         let loc: *LocalVar = local_at(s, i)
         let key: i64 = fnv1a_str(Span<u8> { ptr: loc.name.ptr, len: loc.name.len }) as i64
         # Store `i + 1` so 0 unambiguously means miss in find_local_idx.
@@ -1654,7 +1610,7 @@ pub fn add_array_view(s: *EmitterState, name_sv: StrView, reg: i32, kind: TypeKi
     var view_name: String = string_from(name_sv)
     view_name.push('#')   # no identifier has one, so `p#` names only this
     add_local_full(s, view_name.into_view(), reg, TypeKind.Ptr, type_name_sv, elem, 0, TypeKind.Void)
-    let view: *LocalVar = local_at(s, s.fcx.local_count - 1)
+    let view: *LocalVar = local_at(s, (s.fcx.locals.len() as i32) - 1)
     lv_mark_array_view(view)
 
 # 1 when an array of `elem` gets a view: a scalar, or a struct ritz1 knows.
@@ -1713,24 +1669,17 @@ pub fn unscoped_array_view(s: *EmitterState, root: *Expr, elem: TypeKind, name_s
     v
 
 pub fn add_local_full(s: *EmitterState, name_sv: StrView, reg: i32, var_type: TypeKind, type_name_sv: StrView, pointee: TypeKind, arr_size: i32, arr_elem: TypeKind)
-    if s.fcx.local_count >= s.fcx.locals_cap
-        let cap: i64 = (s.fcx.locals_cap as i64) * 2
-        s.fcx.locals = realloc(s.fcx.locals as *u8, cap * sizeof(LocalVar)) as *LocalVar
-        s.fcx.locals_cap = cap as i32
-    if s.fcx.fs_count >= s.fcx.fs_cap   # AGAST #3739: frame_limit names reg's slot
-        s.fcx.fs_cap = s.fcx.fs_cap * 2
-        s.fcx.fs = realloc(s.fcx.fs as *u8, (s.fcx.fs_cap as i64) * sizeof(FrameSlot)) as *FrameSlot
-    let fslot: *FrameSlot = s.fcx.fs + (s.fcx.fs_count as i64)
+    var fslot: FrameSlot   # AGAST #3739: frame_limit names reg's slot
     fslot.reg = reg
     fslot.name = name_sv
-    s.fcx.fs_count = s.fcx.fs_count + 1
-    let idx: i32 = s.fcx.local_count
-    let loc: *LocalVar = local_at(s, idx)
+    let _: bool = s.fcx.fs.push(fslot)
+    let idx: i32 = s.fcx.locals.len() as i32
+    var loc: LocalVar
     # AGAST #4528: name + slot + the one `*TypeRef`; lv_loc_init clears the
     # binding flags and builds the chain the flat arguments describe.
-    lv_loc_init(loc, name_sv, var_type, type_name_sv, pointee, arr_size, arr_elem)
+    lv_loc_init(@loc, name_sv, var_type, type_name_sv, pointee, arr_size, arr_elem)
     loc.reg = reg
-    s.fcx.local_count = idx + 1
+    let _: bool = s.fcx.locals.push(loc)
     # ritz-task-193 — mirror into HashMap so find_local* hits O(1).
     # Store `idx + 1` so the value is non-zero (0 = miss in
     # hashmap_i64_get).  Same name overwrites (inner shadows outer);
@@ -1874,18 +1823,14 @@ pub fn global_ref(s: *EmitterState, name: StrView) -> StrView
 # AGAST #2260: is `e`'s value used by a statement being emitted?
 fn value_wanted(s: *EmitterState, e: *Expr) -> i32
     var i: i32 = 0
-    while i < s.fcx.wanted_count
-        if s.fcx.wanted[i] == e
+    while i < (s.fcx.wanted.len() as i32)
+        if s.fcx.wanted.get(i as i64) == e
             return 1
         i += 1
     0
 
 fn want_push(s: *EmitterState, e: *Expr)
-    if s.fcx.wanted_count == s.fcx.wanted_cap
-        s.fcx.wanted_cap = s.fcx.wanted_cap * 2 + 16
-        s.fcx.wanted = realloc(s.fcx.wanted as *u8, s.fcx.wanted_cap as i64 * 8) as **Expr
-    s.fcx.wanted[s.fcx.wanted_count] = e
-    s.fcx.wanted_count += 1
+    let _: bool = s.fcx.wanted.push(e)
 
 fn want_list(s: *EmitterState, list: *Expr)
     var cur: *Expr = list
@@ -2018,36 +1963,26 @@ struct ForElem
     pointee_name: StrView
 
 pub fn namelist_init(l: *NameList, cap: i32)
-    l.items = malloc((cap as i64) * sizeof(StrView)) as *StrView
-    l.count = 0
-    l.cap = cap
+    l.items = vec_with_cap<StrView>(cap as i64)
 
 # Index of `name` in the list, or None.
 pub fn namelist_find(l: *NameList, name: StrView) -> Option<i32>
-    let items: *StrView = l.items
     var i: i32 = 0
-    while i < l.count
-        if name_eq(*(items + i), name) == 1
+    while i < (l.items.len() as i32)
+        if name_eq(l.items.get(i as i64), name) == 1
             return Some(i)
         i = i + 1
     None
 
 pub fn namelist_push(l: *NameList, name: StrView)
-    if l.count >= l.cap
-        let cap: i64 = (l.cap as i64) * 2
-        l.items = realloc(l.items as *u8, cap * sizeof(StrView)) as *StrView
-        l.cap = cap as i32
-    let items: *StrView = l.items
-    *(items + l.count) = name
-    l.count = l.count + 1
+    let _: bool = l.items.push(name)
 
 pub fn namelist_count(l: *NameList) -> i32
-    l.count
+    l.items.len() as i32
 
 # The `i`th name, as pushed.
 pub fn namelist_view(l: *NameList, i: i32) -> StrView
-    let items: *StrView = l.items
-    *(items + i)
+    l.items.get(i as i64)
 
 # AGAST #1737, #4852 — EmitterState.fcx.x86_features bits: the CPU feature
 # an x86 intrinsic the fn calls needs (llvm.x86.sse2.* is baseline: none).

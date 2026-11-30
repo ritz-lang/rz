@@ -39,6 +39,39 @@ import ritzlib.option
 # reads the instance tables) and the emitter (EmitterState.mono: a generic
 # enum first named at emission is recorded here).  These were 50 module
 # globals; where one stood, a `# (MonoCtx.<field>)` comment still says more.
+# One tracked generic fn instance: its name, "$T" suffix, generation
+# (AGAST #3330) and the site it was first named at (AGAST #4844).
+pub struct FnInstance
+    name: StrView
+    suffix: StrView
+    gen: i32
+    site: *InstSite
+
+# One tracked generic struct instance.
+pub struct StructInstance
+    name: StrView
+    suffix: StrView
+    gen: i32
+
+# One generic-typed local of the fn being specialised.
+pub struct MonoLocal
+    name: StrView
+    collection: Option<CollectionKind>  # Vec / Span; None = plain struct
+    suffix: StrView       # the "$T" portion (with leading $)
+    type_name: StrView    # a plain struct's name (e.g. "R")
+    by_value: i32         # 1: the local IS the struct, not *T / @T (AGAST #2451)
+    shared: i32           # 1: an `@T` param or local, which refuses writes (§3.2)
+
+# An array-typed local: name -> element type.
+pub struct ArrayLocal
+    name: StrView
+    elem: StrView
+
+# clone_expr's memo: template node -> its clone.
+pub struct CloneMemo
+    from: *Expr
+    to: *Expr
+
 pub struct MonoCtx
     pctx: *ParseCtx   # AGAST #4623: the parse state; the emitter's too
     # AGAST #4697: how a print placeholder's text is parsed, for the method
@@ -46,37 +79,18 @@ pub struct MonoCtx
     # interp_parse_expr, passed in by main.ritz, so monomorph and mono_clone,
     # which the emitter imports, do not import the parser.
     interp_parse: fn(*ParseCtx, StrView, i32, i32) -> *Expr
-    # Function instantiations, as parallel (name, "$T" suffix) arrays.
-    inst_names: *StrView
-    inst_suffixes: *StrView     # "$u8", "$i32", ...
-    inst_count: i32
-    inst_cap: i32
-    # Struct instantiations, likewise ("Pair", "Vec" + suffix).
-    struct_names: *StrView
-    struct_suffixes: *StrView
-    struct_count: i32
-    struct_cap: i32
-    # Each instance's generation (AGAST #3330, below).
-    inst_gens: *i32
-    struct_gens: *i32
+    # Function instantiations (AGAST #5048: one Vec<FnInstance>, not four
+    # parallel `*T` arrays with a count and a `_cap`).
+    insts: Vec<FnInstance>
+    # Struct instantiations ("Pair", "Vec" + suffix), likewise.
+    structs: Vec<StructInstance>
     cur_gen: i32            # generation being specialised; -1 outside
     mono_errors: i32
     # Generic-typed locals of the fn being specialised ("Local Variable Type
     # Tracking" below).
-    lv_names: *StrView
-    lv_collection: *Option<CollectionKind>  # Vec / Span; None = plain struct
-    lv_suffixes: *StrView       # the "$T" portion (with leading $)
-    lv_type_names: *StrView     # a plain struct's name (e.g. "R")
-    lv_by_value: *i32       # 1: the local IS the struct, not *T / @T (AGAST #2451)
-    lv_shared: *i32         # 1: an `@T` param or local, which refuses writes (§3.2)
-    lv_count: i32
-    lv_cap: i32
-    lv_initialized: i32
-    # Array-typed locals: name -> element type.
-    al_names: *StrView
-    al_elems: *StrView
-    al_count: i32
-    al_cap: i32
+    locals: Vec<MonoLocal>
+    # `[N]S` locals, name -> element type.
+    array_locals: Vec<ArrayLocal>
     slice_kept: *Expr
     # The fn being specialised: its return type name and tail statement.
     mono_ret_name: StrView
@@ -85,10 +99,7 @@ pub struct MonoCtx
     tuple_module: *Module      # the module being monomorphized (AGAST #2975)
     mono_module: *Module       # the module being specialised (AGAST #1926)
     # clone_expr's memo of already-cloned nodes.
-    clone_memo_from: **Expr
-    clone_memo_to: **Expr
-    clone_memo_count: i32
-    clone_memo_cap: i32
+    clone_memo: Vec<CloneMemo>
     clone_memo_on: i32
     # Impl methods wanted by an instance, and those already specialised.
     wanted_methods: *WantedMethod
@@ -114,16 +125,14 @@ pub fn mono_ctx_new(ctx: *ParseCtx, interp_parse: fn(*ParseCtx, StrView, i32, i3
     mono.interp_parse = interp_parse
     mono
 
+# The number of entries in clone_expr's memo.
+pub fn clone_memo_count(mono: *MonoCtx) -> i32
+    mono.clone_memo.len() as i32
+
 # ============================================================================
 # Instantiation Tracking
 # ============================================================================
 # Track generic function AND struct instantiations as (name, type_suffix) pairs
-
-# Initial capacity; the fn and struct tables each grow by doubling (AGAST
-# #1813).  add_instantiation used to return -1 when full and every caller
-# ignored it, so instantiations past 256 were silently never specialised
-# (#1325's root cause).
-const INST_INIT_CAP: i32 = 256
 
 # AGAST #3330: each instance's generation.  One named in the program is 0; one
 # first named while specialising a generation-g instance (its fields, its impl
@@ -135,44 +144,33 @@ const INST_INIT_CAP: i32 = 256
 const MAX_INSTANCE_DEPTH: i32 = 64
 
 pub fn init_instantiation_tracker(mono: *MonoCtx)
-    # Initialize function tracking
-    mono.inst_cap = INST_INIT_CAP
-    mono.inst_names = malloc((mono.inst_cap as i64) * sizeof(StrView)) as *StrView
-    mono.inst_suffixes = malloc((mono.inst_cap as i64) * sizeof(StrView)) as *StrView
-    mono.inst_gens = malloc((mono.inst_cap as i64) * 4) as *i32
-    mono.inst_sites = malloc((mono.inst_cap as i64) * 8) as **InstSite
-    mono.inst_count = 0
-    # Initialize struct tracking
-    mono.struct_cap = INST_INIT_CAP
-    mono.struct_names = malloc((mono.struct_cap as i64) * sizeof(StrView)) as *StrView
-    mono.struct_suffixes = malloc((mono.struct_cap as i64) * sizeof(StrView)) as *StrView
-    mono.struct_gens = malloc((mono.struct_cap as i64) * 4) as *i32
-    mono.struct_count = 0
+    # Everything is empty: the tables are Vecs, so there is nothing to size.
+    mono.insts.clear()
+    mono.structs.clear()
     mono.cur_gen = -1
     mono.mono_errors = 0
 
 pub fn add_instantiation(mono: *MonoCtx, name_sv: StrView, suffix_sv: StrView) -> i32
     # Check if already tracked
-    for i in 0..mono.inst_count
-        if (*(mono.inst_names + i)).eq(name_sv) and (*(mono.inst_suffixes + i)).eq(suffix_sv)
-            inst_site_again(mono, *(mono.inst_sites + i))
+    for i in 0..inst_count(mono)
+        let it: FnInstance = mono.insts.get(i as i64)
+        if it.name.eq(name_sv) and it.suffix.eq(suffix_sv)
+            inst_site_again(mono, it.site)
             return 0  # Already tracked
 
     # Add new entry
-    if mono.inst_count >= mono.inst_cap
-        let cap: i64 = (mono.inst_cap as i64) * 2
-        mono.inst_names = realloc(mono.inst_names as *u8, cap * sizeof(StrView)) as *StrView
-        mono.inst_suffixes = realloc(mono.inst_suffixes as *u8, cap * sizeof(StrView)) as *StrView
-        mono.inst_gens = realloc(mono.inst_gens as *u8, cap * 4) as *i32
-        mono.inst_sites = realloc(mono.inst_sites as *u8, cap * 8) as **InstSite
-        mono.inst_cap = cap as i32
-
-    *(mono.inst_names + mono.inst_count) = name_sv
-    *(mono.inst_suffixes + mono.inst_count) = suffix_sv
-    *(mono.inst_gens + mono.inst_count) = mono.cur_gen + 1
-    *(mono.inst_sites + mono.inst_count) = inst_site_new(mono)
-    mono.inst_count = mono.inst_count + 1
+    var it: FnInstance
+    it.name = name_sv
+    it.suffix = suffix_sv
+    it.gen = mono.cur_gen + 1
+    it.site = inst_site_new(mono)
+    if not mono.insts.push(it)
+        return 0
     return 1  # Added new
+
+# The number of tracked fn instances.
+pub fn inst_count(mono: *MonoCtx) -> i32
+    mono.insts.len() as i32
 
 # AGAST #4844: the request being made now, at mono's site in its body.
 pub fn inst_site_new(mono: *MonoCtx) -> *InstSite
@@ -228,17 +226,17 @@ pub fn inst_site_at(mono: *MonoCtx, e: *Expr)
     mono.site_col = e.span.col
 
 pub fn get_instantiation_count(mono: *MonoCtx) -> i32
-    mono.inst_count
+    inst_count(mono)
 
 pub fn get_instantiation_name(mono: *MonoCtx, idx: i32) -> StrView
-    if idx >= mono.inst_count
+    if idx >= inst_count(mono)
         return strview_empty()
-    *(mono.inst_names + idx)
+    mono.insts.get(idx as i64).name
 
 pub fn get_instantiation_suffix(mono: *MonoCtx, idx: i32) -> StrView
-    if idx >= mono.inst_count
+    if idx >= inst_count(mono)
         return strview_empty()
-    *(mono.inst_suffixes + idx)
+    mono.insts.get(idx as i64).suffix
 
 # ============================================================================
 # Struct Instantiation Tracking
@@ -246,36 +244,35 @@ pub fn get_instantiation_suffix(mono: *MonoCtx, idx: i32) -> StrView
 
 pub fn add_struct_instantiation(mono: *MonoCtx, name_sv: StrView, suffix_sv: StrView) -> i32
     # Check if already tracked
-    for i in 0..mono.struct_count
-        if (*(mono.struct_names + i)).eq(name_sv) and (*(mono.struct_suffixes + i)).eq(suffix_sv)
+    for i in 0..struct_count(mono)
+        let it: StructInstance = mono.structs.get(i as i64)
+        if it.name.eq(name_sv) and it.suffix.eq(suffix_sv)
             return 0  # Already tracked
 
     # Add new entry
-    if mono.struct_count >= mono.struct_cap
-        let cap: i64 = (mono.struct_cap as i64) * 2
-        mono.struct_names = realloc(mono.struct_names as *u8, cap * sizeof(StrView)) as *StrView
-        mono.struct_suffixes = realloc(mono.struct_suffixes as *u8, cap * sizeof(StrView)) as *StrView
-        mono.struct_gens = realloc(mono.struct_gens as *u8, cap * 4) as *i32
-        mono.struct_cap = cap as i32
-
-    *(mono.struct_names + mono.struct_count) = name_sv
-    *(mono.struct_suffixes + mono.struct_count) = suffix_sv
-    *(mono.struct_gens + mono.struct_count) = mono.cur_gen + 1
-    mono.struct_count = mono.struct_count + 1
+    var it: StructInstance
+    it.name = name_sv
+    it.suffix = suffix_sv
+    it.gen = mono.cur_gen + 1
+    if not mono.structs.push(it)
+        return 0
     return 1  # Added new
 
+pub fn struct_count(mono: *MonoCtx) -> i32
+    mono.structs.len() as i32
+
 pub fn get_struct_instantiation_count(mono: *MonoCtx) -> i32
-    mono.struct_count
+    struct_count(mono)
 
 pub fn get_struct_instantiation_name(mono: *MonoCtx, idx: i32) -> StrView
-    if idx >= mono.struct_count
+    if idx >= struct_count(mono)
         return strview_empty()
-    *(mono.struct_names + idx)
+    mono.structs.get(idx as i64).name
 
 pub fn get_struct_instantiation_suffix(mono: *MonoCtx, idx: i32) -> StrView
-    if idx >= mono.struct_count
+    if idx >= struct_count(mono)
         return strview_empty()
-    *(mono.struct_suffixes + idx)
+    mono.structs.get(idx as i64).suffix
 
 # Find generic struct by name
 pub fn find_generic_struct(m: *Module, name_sv: StrView) -> *StructDef
@@ -690,81 +687,63 @@ pub fn ensure_builtin_span_template(m: *Module)
 # instantiation when a matching generic template exists.
 
 # Holds the Vec/Span locals AND the plain-struct locals (no collection) that field
-# receivers resolve through (AGAST #1512).  Grows by doubling: entries past
-# the old fixed cap of 256 used to be dropped silently (AGAST #1813).
-const LOCAL_VARS_INIT_CAP: i32 = 256
-
-                                       # 2: a *T, @T or @&T of it, one level (AGAST #2448)
+# receivers resolve through (AGAST #1512).  A Vec now (AGAST #5048), so entries
+# past the old fixed cap of 256 are no longer dropped (AGAST #1813).
 
 pub fn init_local_var_tracker(mono: *MonoCtx)
-    if mono.lv_initialized == 1
-        return
-    mono.lv_cap = LOCAL_VARS_INIT_CAP
-    mono.lv_names = malloc((mono.lv_cap as i64) * sizeof(StrView)) as *StrView
-    mono.lv_collection = malloc((mono.lv_cap as i64) * sizeof(Option<CollectionKind>)) as *Option<CollectionKind>
-    mono.lv_suffixes = malloc((mono.lv_cap as i64) * sizeof(StrView)) as *StrView
-    mono.lv_type_names = malloc((mono.lv_cap as i64) * sizeof(StrView)) as *StrView
-    mono.lv_by_value = malloc((mono.lv_cap as i64) * 4) as *i32
-    mono.lv_shared = malloc((mono.lv_cap as i64) * 4) as *i32
-    mono.lv_initialized = 1
-    mono.lv_count = 0
+    # The tables are Vecs, so there is nothing to size; clear in case a
+    # reused context still holds entries.
+    mono.locals.clear()
+    mono.array_locals.clear()
 
 pub fn reset_local_var_tracker(mono: *MonoCtx)
-    mono.lv_count = 0
-    mono.al_count = 0
+    mono.locals.clear()
+    mono.array_locals.clear()
 
 # `[N]S` locals (and `[N]*S`, `[N]@S`), name -> S, so `a[i].m()` is typed
 # (AGAST #4231, receiver_instance).  Reset with the tracker above.
-# (MonoCtx.al_names, .al_elems, .al_count, .al_cap)
 
 pub fn track_array_local(mono: *MonoCtx, name_sv: StrView, elem_sv: StrView)
     if elem_sv.ptr == null or elem_sv.len <= 0
         return
-    if mono.al_count >= mono.al_cap
-        var cap: i32 = mono.al_cap * 2
-        if cap == 0
-            cap = 16
-        mono.al_names = realloc(mono.al_names as *u8, (cap as i64) * sizeof(StrView)) as *StrView
-        mono.al_elems = realloc(mono.al_elems as *u8, (cap as i64) * sizeof(StrView)) as *StrView
-        mono.al_cap = cap
-    *(mono.al_names + mono.al_count) = name_sv
-    *(mono.al_elems + mono.al_count) = elem_sv
-    mono.al_count = mono.al_count + 1
+    var it: ArrayLocal
+    it.name = name_sv
+    it.elem = elem_sv
+    let _: bool = mono.array_locals.push(it)
+
+pub fn al_count(mono: *MonoCtx) -> i32
+    mono.array_locals.len() as i32
 
 # The element type name of `[N]S` local `name`, or null.  The latest
 # declaration of the name wins.
 pub fn array_local_elem(mono: *MonoCtx, name_sv: StrView) -> StrView
-    var i: i32 = mono.al_count - 1
+    var i: i32 = al_count(mono) - 1
     while i >= 0
-        if (*(mono.al_names + i)).eq(name_sv)
-            return *(mono.al_elems + i)
+        let it: ArrayLocal = mono.array_locals.get(i as i64)
+        if it.name.eq(name_sv)
+            return it.elem
         i = i - 1
     strview_empty()
 
 # Track local `name_sv`: a Vec or Span (`coll`) at `suffix_sv`, or, with
-# `coll` None, a plain struct whose name the caller sets in lv_type_names.
+# `coll` None, a plain struct whose name the caller sets in type_name.
 pub fn add_local_var(mono: *MonoCtx, name_sv: StrView, coll: Option<CollectionKind>, suffix_sv: StrView)
-    if mono.lv_count >= mono.lv_cap
-        let cap: i64 = (mono.lv_cap as i64) * 2
-        mono.lv_names = realloc(mono.lv_names as *u8, cap * sizeof(StrView)) as *StrView
-        mono.lv_collection = realloc(mono.lv_collection as *u8, cap * sizeof(Option<CollectionKind>)) as *Option<CollectionKind>
-        mono.lv_suffixes = realloc(mono.lv_suffixes as *u8, cap * sizeof(StrView)) as *StrView
-        mono.lv_type_names = realloc(mono.lv_type_names as *u8, cap * sizeof(StrView)) as *StrView
-        mono.lv_by_value = realloc(mono.lv_by_value as *u8, cap * 4) as *i32
-        mono.lv_shared = realloc(mono.lv_shared as *u8, cap * 4) as *i32
-        mono.lv_cap = cap as i32
-    *(mono.lv_names + mono.lv_count) = name_sv
-    *(mono.lv_collection + mono.lv_count) = coll
-    *(mono.lv_suffixes + mono.lv_count) = suffix_sv
-    *(mono.lv_type_names + mono.lv_count) = strview_empty()
-    *(mono.lv_by_value + mono.lv_count) = 0
-    *(mono.lv_shared + mono.lv_count) = 0
-    mono.lv_count = mono.lv_count + 1
+    var it: MonoLocal
+    it.name = name_sv
+    it.collection = coll
+    it.suffix = suffix_sv
+    it.type_name = strview_empty()
+    it.by_value = 0
+    it.shared = 0
+    let _: bool = mono.locals.push(it)
+
+pub fn lv_count(mono: *MonoCtx) -> i32
+    mono.locals.len() as i32
 
 # The local just added holds the struct itself, not a pointer to one.
 pub fn mark_last_local_by_value(mono: *MonoCtx)
-    if mono.lv_count > 0
-        *(mono.lv_by_value + mono.lv_count - 1) = 1
+    if lv_count(mono) > 0
+        mono.locals.get_ptr(lv_count(mono) - 1).by_value = 1
 
 # Record a local/param whose type is a (non-collection) struct or a pointer
 # or reference to one, so a field receiver rooted at it — `r.raw.push(9)` —
@@ -774,7 +753,7 @@ pub fn add_local_struct_var(mono: *MonoCtx, name_sv: StrView, type_name_sv: StrV
     if type_name_sv.ptr == null or type_name_sv.len <= 0
         return
     add_local_var(mono, name_sv, None, strview_empty())
-    *(mono.lv_type_names + mono.lv_count - 1) = type_name_sv
+    mono.locals.get_ptr(lv_count(mono) - 1).type_name = type_name_sv
 
 # Record a binding of type `type_kind`/`type_name`: Vec/Span by-value go to
 # the UFCS kinds; any other named struct (by value, *T, @T, @&T) is a plain
@@ -800,14 +779,14 @@ pub fn track_typed_local(mono: *MonoCtx, name_sv: StrView, type_kind: TypeKind, 
 # itself (not `**T`) is marked as one, so `p[lo..hi]` can slice what it points
 # at (AGAST #2448).  `pointee` is the param's or let's pointee type.
 pub fn track_typed_local_through(mono: *MonoCtx, name_sv: StrView, type_kind: TypeKind, pointee: TypeKind, type_name_sv: StrView)
-    let before: i32 = mono.lv_count
+    let before: i32 = lv_count(mono)
     track_typed_local(mono, name_sv, type_kind, type_name_sv)
-    if mono.lv_count == before or pointee != TypeKind.Struct
+    if lv_count(mono) == before or pointee != TypeKind.Struct
         return
     if type_kind == TypeKind.Ptr or type_kind == TypeKind.Ref or type_kind == TypeKind.MutRef
-        *(mono.lv_by_value + mono.lv_count - 1) = 2
+        mono.locals.get_ptr(lv_count(mono) - 1).by_value = 2
     if type_kind == TypeKind.Ref
-        *(mono.lv_shared + mono.lv_count - 1) = 1
+        mono.locals.get_ptr(lv_count(mono) - 1).shared = 1
 
 # Un-annotated `let p = @v` / `@&v` of a by-value Vec, Span or String local:
 # `p` points at it, one level, as `let p: @Vec<T> = @v` would (AGAST #2448).
@@ -815,11 +794,11 @@ pub fn track_address_of_local(mono: *MonoCtx, name_sv: StrView, of: *Expr)
     if of == null or of.kind != ExprKind.Ident
         return
     let idx: i32 = find_local_var_idx(mono, of.ident).unwrap_or(-1)
-    if idx < 0 or *(mono.lv_by_value + idx) != 1
+    if idx < 0 or mono.locals.get(idx as i64).by_value != 1
         return
-    add_local_var(mono, name_sv, local_collection(mono, idx), *(mono.lv_suffixes + idx))
-    *(mono.lv_type_names + mono.lv_count - 1) = *(mono.lv_type_names + idx)
-    *(mono.lv_by_value + mono.lv_count - 1) = 2
+    add_local_var(mono, name_sv, local_collection(mono, idx), mono.locals.get(idx as i64).suffix)
+    mono.locals.get_ptr(lv_count(mono) - 1).type_name = mono.locals.get(idx as i64).type_name
+    mono.locals.get_ptr(lv_count(mono) - 1).by_value = 2
 
 # A field holding an `@T` or `@&T`: one level, like a `*T` (AGAST #2383).
 pub fn field_is_ref(f: *StructField) -> i32
@@ -862,12 +841,12 @@ pub fn track_method_init_local(mono: *MonoCtx, m: *Module, name_sv: StrView, ini
         return
     match local_collection(mono, idx)
         Some(kind) =>
-            track_collection_method_local(mono, m, name_sv, kind, *(mono.lv_suffixes + idx), init)
+            track_collection_method_local(mono, m, name_sv, kind, mono.locals.get(idx as i64).suffix, init)
             return
         None => pass
     # Struct receiver (by value or pointer): its non-generic impl method's
     # return type, recorded like an annotation of that type.
-    let tn: StrView = *(mono.lv_type_names + idx)
+    let tn: StrView = mono.locals.get(idx as i64).type_name
     # `s.slice(lo, hi)` on a String is string_slice, a String (no impl method
     # says so), and what `let t = s[lo..hi]` became (AGAST #2451).
     if tn.eq("String") and init.ident.eq("slice")
@@ -918,14 +897,14 @@ pub fn track_impl_method_local(mono: *MonoCtx, m: *Module, name_sv: StrView, tn_
         ib = ib.next
 
 pub fn find_local_var_idx(mono: *MonoCtx, name_sv: StrView) -> Option<i32>
-    for i in 0..mono.lv_count
-        if (*(mono.lv_names + i)).eq(name_sv)
+    for i in 0..lv_count(mono)
+        if (mono.locals.get(i as i64).name).eq(name_sv)
             return Some(i)
     None
 
 # The collection tracked local `idx` is, or None for a plain struct.
 pub fn local_collection(mono: *MonoCtx, idx: i32) -> Option<CollectionKind>
-    *(mono.lv_collection + idx)
+    mono.locals.get(idx as i64).collection
 
 # Whether `k` is the collection `want` (Option of a payload enum has no `==`).
 pub fn collection_is(k: Option<CollectionKind>, want: CollectionKind) -> bool
@@ -1182,9 +1161,9 @@ pub fn scrutinee_type_name(mono: *MonoCtx, m: *Module, e: *Expr) -> StrView
         return strview_empty()
     if e.kind == ExprKind.Ident
         let idx: i32 = find_local_var_idx(mono, e.ident).unwrap_or(-1)
-        if idx < 0 or *(mono.lv_by_value + idx) != 1 or local_collection(mono, idx).is_some()
+        if idx < 0 or mono.locals.get(idx as i64).by_value != 1 or local_collection(mono, idx).is_some()
             return strview_empty()
-        return *(mono.lv_type_names + idx)
+        return mono.locals.get(idx as i64).type_name
     if e.kind == ExprKind.Call and e.call_type_suffix.len == 0
         let f: *FnDef = find_fn_in_module(m, e.func_name)
         if f == null or f.type_params != null or f.return_type != TypeKind.Struct or f.return_type_name.ptr == null
