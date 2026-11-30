@@ -90,7 +90,6 @@ LOCAL_MODULES = {
     "sweep_pytest_tmp",  # ages out /tmp/pytest-of-$USER (AGAST #4274)
     "standard_report",  # docs/STANDARD.md's conformance report (AGAST #1344)
     "toml_corpus",  # tools/toml_corpus.py, the tomllib corpus reference (#5099)
-    "ritzgen_py",
     # ritz0's compiler and ritz/resolve.py, on sys.path by the test that
     # imports them (test_nexus_r59_worlds.py, AGAST #4158)
     "ritz0",

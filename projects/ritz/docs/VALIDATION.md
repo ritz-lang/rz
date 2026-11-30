@@ -66,11 +66,11 @@ These are not suggestions:
    skip it.
 4. **Never hand-edit `ritz1/src/parser_gen.ritz`.** The grammar (in
    `grammars/ritz1.grammar`) is the source of truth. Edit the grammar, then
-   regenerate via `tools/ritzgen_py/ritz_generator.py grammars/ritz1.grammar
-   --monolithic --output-dir <tmp>` and copy the output. `make matrix` and
-   `make matrix-full` run `make regen-check` automatically and refuse to run
-   the matrix if drift is detected — but you can also run `make regen-check`
-   directly any time to verify.
+   regenerate by building `tools/ritzgen` and running it against the grammar
+   (`make regen-check` builds it for you) and copying the output. `make
+   matrix` and `make matrix-full` run `make regen-check` automatically and
+   refuse to run the matrix if drift is detected — but you can also run `make
+   regen-check` directly any time to verify.
 5. **Never change documented syntax without running `make check-doc-examples`.**
    Every fenced ` ```ritz ` block in the four documents listed in the Makefile's
    `DOC_EXAMPLE_DOCS` is compiled by ritz0 on every build. This rule exists
@@ -210,8 +210,9 @@ iteration, not fifty.
 If you edited `grammars/ritz1.grammar`, **yes**:
 
 ```
-python3 tools/ritzgen_py/ritz_generator.py grammars/ritz1.grammar \
-    --monolithic --output-dir /tmp/regen_test
+python3 build.py build tools/ritzgen
+tools/ritzgen/build/debug/ritzgen grammars/ritz1.grammar \
+    --output-dir /tmp/regen_test
 cp /tmp/regen_test/parser.ritz ritz1/src/parser_gen.ritz
 ```
 

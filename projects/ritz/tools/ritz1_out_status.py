@@ -18,7 +18,7 @@ A site is a non-test fn returning an integer or bool, with a parameter
 
 The Ritz form is `Option<T>` / `Result<T, E>` / a struct of the results
 (docs/STANDARD.md S-RESULT-3).  Generated files are scanned too: ritzgen
-emits the same shape as hand-written code (tools/ritzgen_py).
+emits the same shape as hand-written code (tools/ritzgen).
 
 #5047 widens the scan: a `-1` / `0 - 1` "not found" sentinel return *without*
 an out-param is the same C habit (`int find(...)` returning -1), so it is
@@ -28,7 +28,7 @@ counted too and must be `Option<T>` / `Result<T, E>` / an enum (S-RESULT-1).
 integer return is exactly the literal `0` and the literal `1` is a `bool`
 spelled as a code (S-BOOL-2).  A constant `0` or `1` is not a decision, so
 it is left to the `-> ()` rule (#4991).  Generated files are scanned too:
-`p_expect` and `lexer_same` are the two this catches (tools/ritzgen_py).
+`p_expect` and `lexer_same` are the two this catches (tools/ritzgen).
 
     ritz1_out_status.py [DIR]    # list every site set; exit 1 if any
 """

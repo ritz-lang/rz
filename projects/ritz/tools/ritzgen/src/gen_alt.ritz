@@ -1,0 +1,362 @@
+# gen_alt: emit one grammar alternative's symbols and semantic action, and
+# the return/default values its rule needs.
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import grammar { Grammar, GrammarAlt, GrammarRule, GrammarSymbol, SymbolKind, name_is_upper }
+import gen_common { TokenSet, emit, push_bits }
+
+# ============================================================================
+# Parser generation
+# ============================================================================
+
+pub fn return_type_of(rule: @GrammarRule) -> StrView
+    match rule.return_type
+        Some(rt) => rt
+        None => "i32"
+
+fn kind_enum_zero(rt: StrView) -> StrView
+    if rt.eq("ExprKind")
+        return "ExprKind.Unset"
+    if rt.eq("StmtKind")
+        return "StmtKind.Unset"
+    if rt.eq("OpKind")
+        return "OpKind.Unset"
+    if rt.eq("TypeKind")
+        return "TypeKind.Void"
+    ""
+
+# The zero value a rule of type `rt` returns when nothing matched.
+pub fn default_return(rt: StrView) -> StrView
+    if rt.starts_with("*")
+        return "null"
+    if rt.eq("Token")
+        return "p_current_token(p)"
+    if rt.eq("i32")
+        return "0"
+    if rt.eq("bool")
+        return "false"
+    let zero: StrView = kind_enum_zero(rt)
+    if zero.len > 0
+        return zero
+    "null"
+
+fn symbol_type(g: @Grammar, sym: GrammarSymbol) -> StrView
+    if name_is_upper(sym.name)
+        return "Token"
+    match g.rule_index(sym.name)
+        Some(ri) =>
+            let rule: GrammarRule = g.rules.get(ri)
+            match rule.return_type
+                Some(rt) => rt
+                None => "i32"
+        None => "i32"
+
+fn symbol_default(g: @Grammar, sym: GrammarSymbol) -> StrView
+    let ty: StrView = symbol_type(g, sym)
+    if ty.starts_with("*")
+        return "null"
+    if ty.eq("Token")
+        return "p_current_token(p)"
+    if ty.eq("bool")
+        return "false"
+    let zero: StrView = kind_enum_zero(ty)
+    if zero.len > 0
+        return zero
+    "0"
+
+fn recovery_has(g: @Grammar, name: StrView) -> bool
+    match g.recovery_index(name)
+        Some(_) => true
+        None => false
+
+fn action_is_void_call(action: StrView) -> bool
+    action.starts_with("module_add_")
+
+# True for an ASCII letter, digit or underscore.
+pub fn is_word_byte(c: u8) -> bool
+    var word: bool = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z')
+    word or (c >= '0' and c <= '9') or c == '_'
+
+fn is_digit_byte(c: u8) -> bool
+    c >= '0' and c <= '9'
+
+fn replace_all(text: @String, needle: StrView, repl: StrView) -> String
+    var out: String = string_new()
+    let src: StrView = text.as_view()
+    var i: i64 = 0
+    while i < src.len
+        if src.slice(i, i + needle.len).eq(needle)
+            out.push_str(repl)
+            i += needle.len
+        else
+            out.push(src.get(i))
+            i += 1
+    out
+
+# `$N`/`$N.field` become `result_N`/`result_N.field`; the `0 as *Type`
+# placeholders become `null`.
+fn translate_action(action: StrView, prefix: StrView) -> String
+    var out: String = string_new()
+    var i: i64 = 0
+    while i < action.len
+        let c: u8 = action.get(i)
+        if c == '$' and i + 1 < action.len and is_digit_byte(action.get(i + 1))
+            var j: i64 = i + 1
+            while j < action.len and is_digit_byte(action.get(j))
+                j += 1
+            out.push_str(prefix)
+            out.push_str(action.slice(i + 1, j))
+            var dotted: bool = j < action.len and action.get(j) == '.'
+            dotted = dotted and j + 1 < action.len and is_word_byte(action.get(j + 1))
+            if dotted
+                out.push('.')
+                j += 1
+                while j < action.len and is_word_byte(action.get(j))
+                    out.push(action.get(j))
+                    j += 1
+                var more: bool = j + 1 < action.len and action.get(j) == '.'
+                more = more and is_word_byte(action.get(j + 1))
+                while more
+                    out.push('.')
+                    j += 1
+                    while j < action.len and is_word_byte(action.get(j))
+                        out.push(action.get(j))
+                        j += 1
+                    more = j + 1 < action.len and action.get(j) == '.'
+                    more = more and is_word_byte(action.get(j + 1))
+            i = j
+        else
+            out.push(c)
+            i += 1
+
+    var cur: String = out
+    cur = replace_all(@cur, "0 as *StructField", "null")
+    cur = replace_all(@cur, "0 as *Stmt", "null")
+    cur = replace_all(@cur, "0 as *Expr", "null")
+    cur = replace_all(@cur, "0 as *ImportPath", "null")
+    cur = replace_all(@cur, "0 as *BinaryOp", "null")
+    cur = replace_all(@cur, "0 as *CastTail", "null")
+    cur = replace_all(@cur, "0 as *PostfixOp", "null")
+    cur = replace_all(@cur, "0 as *FieldInit", "null")
+    cur = replace_all(@cur, "0 as *FnDef", "null")
+    cur = replace_all(@cur, "0 as *u8", "null")
+    cur
+
+# `$N` references in an action, and the pass-through return's symbol.
+fn used_symbols(g: @Grammar, alt: GrammarAlt) -> Vec<i64>
+    var used: Vec<i64> = vec_new<i64>()
+    match alt.action
+        Some(action) =>
+            var i: i64 = 0
+            while i < action.len
+                var expands: bool = action.get(i) == '$' and i + 1 < action.len
+                expands = expands and is_digit_byte(action.get(i + 1))
+                if expands
+                    var n: i64 = 0
+                    var j: i64 = i + 1
+                    while j < action.len and is_digit_byte(action.get(j))
+                        if n <= 1000000
+                            n = n * 10 + ((action.get(j) - '0') as i64)
+                        j += 1
+                    used.push(n)
+                    i = j
+                else
+                    i += 1
+        None =>
+            var lone: bool = alt.sym_count == 1
+            lone = lone and g.symbol_at(@alt, 0).kind == SymbolKind.Nonterminal
+            if lone
+                used.push(1)
+    used
+
+fn is_used(used: @Vec<i64>, n: i64) -> bool
+    for i in 0..used.len
+        if used.get(i) == n
+            return true
+    false
+
+fn result_name(prefix: StrView, n: i64) -> String
+    var out: String = string_new()
+    out.push_str(prefix)
+    out.push_i64(n)
+    out
+
+# The miss branch of a guarded alternative: record what trying it would have expected.
+pub fn emit_guard_else(out: @&String, first_test: StrView, first: TokenSet,
+                   second: Option<TokenSet>)
+    emit(out, "    else")
+    match second
+        Some(sec) =>
+            out.push_str("        if ")
+            out.push_str(first_test)
+            out.push('\n')
+            out.push_str("            p_record_second(p, ")
+            push_bits(out, sec)
+            out.push_str(")\n")
+            emit(out, "        else")
+            out.push_str("            p_record_first(p, ")
+            push_bits(out, first)
+            out.push_str(")\n")
+        None =>
+            out.push_str("        p_record_first(p, ")
+            push_bits(out, first)
+            out.push_str(")\n")
+
+fn emit_terminal(out: @&String, sym: GrammarSymbol, name_var: StrView, read: bool)
+    if read
+        out.push_str("    let ")
+        out.push_str(name_var)
+        out.push_str(": Token = p_take(p, TOK_")
+        out.push_str(sym.name)
+        out.push_str(")\n")
+    else
+        out.push_str("    p_expect(p, TOK_")
+        out.push_str(sym.name)
+        out.push_str(")\n")
+
+fn emit_nonterminal(out: @&String, g: @Grammar, sym: GrammarSymbol,
+                    name_var: StrView, read: bool)
+    if read
+        out.push_str("    let ")
+        out.push_str(name_var)
+        out.push_str(": ")
+        out.push_str(symbol_type(g, sym))
+        out.push_str(" = parse_")
+        out.push_str(sym.name)
+        out.push_str("(p)\n")
+    else
+        out.push_str("    parse_")
+        out.push_str(sym.name)
+        out.push_str("(p)\n")
+
+fn emit_optional(out: @&String, g: @Grammar, sym: GrammarSymbol,
+                 name_var: StrView, read: bool)
+    if read
+        out.push_str("    var ")
+        out.push_str(name_var)
+        out.push_str(": ")
+        out.push_str(symbol_type(g, sym))
+        out.push_str(" = ")
+        out.push_str(symbol_default(g, sym))
+        out.push('\n')
+    if name_is_upper(sym.name)
+        out.push_str("    if p.error == 0 and p_peek(p) == TOK_")
+        out.push_str(sym.name)
+        out.push('\n')
+        if read
+            out.push_str("        ")
+            out.push_str(name_var)
+            out.push_str(" = p_current_token(p)\n")
+        emit(out, "        p_advance(p)")
+    else
+        emit(out, "    if p.error == 0")
+        if read
+            out.push_str("        ")
+            out.push_str(name_var)
+            out.push_str(" = parse_")
+            out.push_str(sym.name)
+            out.push_str("(p)  # optional\n")
+        else
+            out.push_str("        parse_")
+            out.push_str(sym.name)
+            out.push_str("(p)  # optional\n")
+        emit(out, "        p.error = 0")
+
+fn emit_star(out: @&String, g: @Grammar, sym: GrammarSymbol)
+    if name_is_upper(sym.name)
+        out.push_str("    while p.error == 0 and p_peek(p) == TOK_")
+        out.push_str(sym.name)
+        out.push('\n')
+        emit(out, "        p_advance(p)")
+    else
+        emit(out, "    while p.error == 0")
+        if recovery_has(g, sym.name)
+            emit(out, "        p_clear_fail(p)")
+        out.push_str("        if parse_")
+        out.push_str(sym.name)
+        out.push_str("(p) == 0\n")
+        emit(out, "            p.error = 0")
+        emit(out, "            break")
+
+fn emit_plus(out: @&String, g: @Grammar, sym: GrammarSymbol,
+             name_var: StrView, read: bool)
+    if read
+        out.push_str("    let ")
+        out.push_str(name_var)
+        out.push_str(": ")
+        out.push_str(symbol_type(g, sym))
+        out.push_str(" = parse_")
+        out.push_str(sym.name)
+        out.push_str("(p)\n")
+    else
+        out.push_str("    parse_")
+        out.push_str(sym.name)
+        out.push_str("(p)\n")
+    emit_star(out, g, sym)
+
+fn emit_symbol(out: @&String, g: @Grammar, sym: GrammarSymbol,
+               name_var: StrView, read: bool)
+    match sym.kind
+        Terminal => emit_terminal(out, sym, name_var, read)
+        Nonterminal => emit_nonterminal(out, g, sym, name_var, read)
+        Optional => emit_optional(out, g, sym, name_var, read)
+        Star => emit_star(out, g, sym)
+        Plus => emit_plus(out, g, sym, name_var, read)
+
+fn is_void_action(rule: @GrammarRule, alt: GrammarAlt) -> bool
+    match alt.action
+        Some(action) =>
+            match rule.return_type
+                Some(_) => false
+                None => action_is_void_call(action)
+        None => false
+
+fn emit_action(out: @&String, g: @Grammar, rule: @GrammarRule, alt: GrammarAlt,
+               prefix: StrView, is_multi: bool, is_void: bool)
+    match alt.action
+        Some(action) =>
+            let code: String = translate_action(action, prefix)
+            if is_void
+                emit(out, "    if p.error == 0")
+                out.push_str("        ")
+                out.push_str(code.as_view())
+                out.push('\n')
+                if is_multi
+                    emit(out, "    if p.error == 0 and p.pos > start_pos")
+                    emit(out, "        return 1")
+            else
+                emit(out, "    if p.error == 0")
+                out.push_str("        return ")
+                out.push_str(code.as_view())
+                out.push('\n')
+        None =>
+            var lone: bool = alt.sym_count == 1
+            lone = lone and g.symbol_at(@alt, 0).kind == SymbolKind.Nonterminal
+            if lone
+                let name_str: String = result_name(prefix, 1)
+                emit(out, "    if p.error == 0")
+                out.push_str("        return ")
+                out.push_str(name_str.as_view())
+                out.push('\n')
+
+# Emit one alternative's symbol sequence and its action.
+pub fn generate_alternative(out: @&String, g: @Grammar, rule: @GrammarRule,
+                            alt: GrammarAlt, idx: i64)
+    let is_multi: bool = rule.alt_count > 1
+    let is_void: bool = is_void_action(rule, alt)
+    var prefix: String = string_new()
+    if is_multi
+        prefix.push_str("result_a")
+        prefix.push_i64(idx + 1)
+        prefix.push('_')
+    else
+        prefix.push_str("result_")
+    let pre: StrView = prefix.as_view()
+    let used: Vec<i64> = used_symbols(g, alt)
+    for k in 0..alt.sym_count
+        let sym: GrammarSymbol = g.symbol_at(@alt, k)
+        let name_str: String = result_name(pre, k + 1)
+        emit_symbol(out, g, sym, name_str.as_view(), is_used(@used, k + 1))
+    emit_action(out, g, rule, alt, pre, is_multi, is_void)

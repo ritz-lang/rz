@@ -1,0 +1,207 @@
+# ritzgen's grammar reader, its emitters and the helpers they share.
+#
+# The byte-for-byte check against ritz1's committed sources is
+# `make -C projects/ritz regen-check`; these pin that each construct the
+# generator must support reaches the output.
+import ritzlib.fs { read_file }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import grammar { Grammar, GrammarRule, name_is_upper, parse_grammar }
+import gen_common { TokenSet, hand_id, set_empty, unmapped_tokens }
+import gen_alt {
+    default_return, emit_guard_else, generate_alternative, is_word_byte,
+    return_type_of,
+}
+import gen_lexer { generate_lexer_scan }
+import gen_parser { generate_parser }
+import gen_tokens { generate_tokens }
+
+const SAMPLE: StrView = "test/support/sample.grammar"
+const PLUS_SAMPLE: StrView = "test/support/plus_sample.grammar"
+
+[[test_helper]]
+fn read_grammar(path: StrView) -> String
+    match read_file(path)
+        Ok(text) => text
+        Err(_) =>
+            assert false, "read test/support grammar"
+            string_new()
+
+[[test_helper]]
+fn tokens_or_fail(g: @Grammar) -> String
+    match generate_tokens(g)
+        Ok(code) => code
+        Err(_) =>
+            assert false, "tokens generation failed"
+            string_new()
+
+[[test_helper]]
+fn lexer_or_fail(g: @Grammar) -> String
+    match generate_lexer_scan(g)
+        Ok(code) => code
+        Err(_) =>
+            assert false, "lexer generation failed"
+            string_new()
+
+[[test]]
+fn test_parses_tokens_rules_and_recovery() -> i32
+    let text: String = read_grammar(SAMPLE)
+    let g: Grammar = parse_grammar(text.as_view())
+    assert g.tokens.len == 11, "6 builtins, TYPE, THEN, PLUS, IDENT and WHITESPACE"
+    assert g.rules.len == 3, "item, name and expr"
+    assert g.alts.len == 6, "3 + 1 + 2 alternatives"
+    assert name_is_upper("TYPE"), "a token name"
+    assert not name_is_upper("name"), "a rule name"
+    match g.token_named("TYPE")
+        Some(tok) =>
+            assert tok.is_literal, "TYPE is a literal"
+            assert tok.pattern.eq("type"), "TYPE = \"type\""
+        None =>
+            assert false, "TYPE is a token"
+    match g.rule_index("item")
+        Some(ri) =>
+            let rule_ret = g.rules.get(ri).return_type
+            match rule_ret
+                Some(rt) =>
+                    assert rt.eq("i32"), "item -> i32"
+                None =>
+                    assert false, "item has a return type"
+            let alt = g.alt_at(ri, 0)
+            let sym = g.symbol_at(@alt, 0)
+            match sym.kind
+                Terminal => pass
+                Nonterminal =>
+                    assert false, "TYPE is a terminal"
+                Optional =>
+                    assert false, "TYPE is not optional"
+                Star =>
+                    assert false, "TYPE is not a star"
+                Plus =>
+                    assert false, "TYPE is not a plus"
+            let optional = g.symbol_at(@alt, 1)
+            match optional.kind
+                Optional => pass
+                _ =>
+                    assert false, "name? is optional"
+        None =>
+            assert false, "item is a rule"
+    match g.recovery_index("item")
+        Some(ri) =>
+            assert g.recovery.get(ri).tok_count == 2, "anchors TYPE and THEN"
+        None =>
+            assert false, "item has a recovery directive"
+    0
+
+[[test]]
+fn test_tokens_emits_constants_and_display_names() -> i32
+    let text: String = read_grammar(SAMPLE)
+    let g: Grammar = parse_grammar(text.as_view())
+    let code: String = tokens_or_fail(@g)
+    assert code.contains("const TOK_TYPE: i32 = 46"), "TYPE keeps its ritz1 id"
+    assert code.contains("pub fn tok_display_name(kind: i32) -> StrView"), "display function"
+    assert code.contains("return \"type\""), "a literal's spelling is its text"
+    0
+
+[[test]]
+fn test_parser_emits_first_and_second_dispatch_and_recovery() -> i32
+    let text: String = read_grammar(SAMPLE)
+    let g: Grammar = parse_grammar(text.as_view())
+    let code: String = generate_parser(@g)
+    assert code.contains("p_first_has("), "a wide FIRST set is a bitset test"
+    assert code.contains("p_record_second("), "item and expr share a first token"
+    assert code.contains("parser_report_dropped_item(p)"), "item's recovery block"
+    assert code.contains("parse_name(p)  # optional"), "the optional nonterminal"
+    assert code.contains("while p.error == 0"), "`name*` loops"
+    0
+
+[[test]]
+fn test_parser_emits_one_plus_loop_for_plus() -> i32
+    let text: String = read_grammar(PLUS_SAMPLE)
+    let g: Grammar = parse_grammar(text.as_view())
+    let code: String = generate_parser(@g)
+    let wanted: StrView = "    parse_name(p)\n    while p.error == 0"
+    assert code.contains(wanted), "one required then zero or more"
+    0
+
+[[test]]
+fn test_lexer_emits_keyword_and_operator_tables() -> i32
+    let text: String = read_grammar(SAMPLE)
+    let g: Grammar = parse_grammar(text.as_view())
+    let code: String = lexer_or_fail(@g)
+    assert code.contains("pub fn lexer_keyword(p: *u8, n: i64) -> i32"), "keyword lookup"
+    assert code.contains("lexer_same(p, c\"type\", 4)"), "a four-byte keyword"
+    assert code.contains("pub fn lexer_operator(src: StrView) -> Option<Lexeme>"), "operator match"
+    assert code.contains("return Some(Lexeme { kind: TOK_PLUS, len: 1 })"), "the plus operator"
+    0
+
+[[test]]
+fn test_a_regex_the_hand_scanner_lacks_is_refused() -> i32
+    let text: String = read_grammar("test/support/bad_regex.grammar")
+    let g: Grammar = parse_grammar(text.as_view())
+    match generate_lexer_scan(@g)
+        Ok(_) =>
+            assert false, "IDENT's regex is not ritz1's"
+        Err(_) => pass
+    0
+
+[[test]]
+fn test_an_unmapped_token_is_reported() -> i32
+    let text: String = read_grammar("test/support/unmapped.grammar")
+    let g: Grammar = parse_grammar(text.as_view())
+    match unmapped_tokens(@g)
+        Some(name) =>
+            assert name.eq("MADE_UP"), "names the token"
+        None =>
+            assert false, "MADE_UP has no ritz1 id"
+    0
+
+[[test]]
+fn test_token_ids_and_return_defaults() -> i32
+    match hand_id("TYPE")
+        Some(id) =>
+            assert id == 46, "TYPE is token 46"
+        None =>
+            assert false, "TYPE has an id"
+    assert return_type_of_rule("item", "i32"), "an explicit return type"
+    assert default_return("i32").eq("0"), "i32's default"
+    assert default_return("*Expr").eq("null"), "a pointer's default"
+    assert default_return("bool").eq("false"), "bool's default"
+    assert default_return("ExprKind").eq("ExprKind.Unset"), "an enum's zero variant"
+    assert is_word_byte('_'), "an underscore is a word byte"
+    assert not is_word_byte('+'), "a plus is not"
+    0
+
+[[test_helper]]
+fn return_type_of_rule(name: StrView, want: StrView) -> bool
+    let text: String = read_grammar(SAMPLE)
+    let g: Grammar = parse_grammar(text.as_view())
+    match g.rule_index(name)
+        Some(ri) =>
+            let rule: GrammarRule = g.rules.get(ri)
+            return_type_of(@rule).eq(want)
+        None => false
+
+[[test]]
+fn test_generate_alternative_captures_what_the_action_reads() -> i32
+    let text: String = read_grammar(SAMPLE)
+    let g: Grammar = parse_grammar(text.as_view())
+    match g.rule_index("item")
+        Some(ri) =>
+            let rule: GrammarRule = g.rules.get(ri)
+            let alt = g.alt_at(ri, 0)
+            var body: String = string_new()
+            generate_alternative(@&body, @g, @rule, alt, 0)
+            let wanted: StrView = "let result_a1_1: Token = p_take(p, TOK_TYPE)"
+            assert body.contains(wanted), "$1.line reads TYPE"
+        None =>
+            assert false, "item is a rule"
+    0
+
+[[test]]
+fn test_guard_else_records_the_expected_first_set() -> i32
+    let one: TokenSet = set_empty().add(46)
+    var out: String = string_new()
+    emit_guard_else(@&out, "la == TOK_TYPE", one, None)
+    assert out.contains("    else\n"), "the miss branch"
+    assert out.contains("p_record_first(p, "), "it records the FIRST set"
+    0

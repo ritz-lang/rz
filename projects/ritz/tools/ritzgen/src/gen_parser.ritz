@@ -1,0 +1,376 @@
+# gen_parser: emit parser.ritz -- the parser init and helpers, and one
+# parse_<rule> function per grammar rule with FIRST-set dispatch.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import grammar { Grammar, GrammarAlt, GrammarRule, GrammarSymbol, RecoveryRule }
+import gen_common {
+    TokenSet, alt_first, alt_nullable, append_indented, build_first,
+    build_nullable, emit, first_of, hand_id, is_public_rule, is_transparent,
+    lookahead_test, nullable_of, push_bits, set_empty, symbol_nullable,
+}
+import gen_alt { default_return, emit_guard_else, generate_alternative, return_type_of }
+
+fn alt_dispatch(g: @Grammar, nullable: @Vec<bool>, first: @Vec<TokenSet>,
+                alt: GrammarAlt) -> Option<TokenSet>
+    if alt_nullable(g, nullable, alt)
+        return None
+    # A leading `x?`/`x*`/`x+`, or a nullable nonterminal whose action may be
+    # observable, can run without consuming, so the alternative always runs.
+    var k: i64 = 0
+    var stop: bool = false
+    while k < alt.sym_count and not stop
+        let sym: GrammarSymbol = g.symbol_at(@alt, k)
+        match sym.kind
+            Terminal => stop = true
+            Nonterminal =>
+                if not nullable_of(g, nullable, sym.name)
+                    stop = true
+                else if not is_transparent(sym.name)
+                    return None
+            Optional => return None
+            Star => return None
+            Plus => return None
+        k += 1
+    let firsts: TokenSet = alt_first(g, nullable, first, alt)
+    if firsts.is_empty()
+        return None
+    Some(firsts)
+
+fn alt_second(g: @Grammar, nullable: @Vec<bool>, first: @Vec<TokenSet>,
+              alt: GrammarAlt) -> Option<TokenSet>
+    var second: TokenSet = set_empty()
+    var seen_first: bool = false
+    for k in 0..alt.sym_count
+        let sym: GrammarSymbol = g.symbol_at(@alt, k)
+        match sym.kind
+            Terminal =>
+                if not seen_first
+                    seen_first = true
+                else
+                    match hand_id(sym.name)
+                        Some(id) => return Some(second.add(id))
+                        None => pass
+            Nonterminal | Optional | Star | Plus =>
+                if not seen_first
+                    return None
+                second = second.union(first_of(g, first, sym.name))
+                if not symbol_nullable(g, nullable, sym)
+                    return Some(second)
+    None
+
+fn alt_second_dispatch(g: @Grammar, nullable: @Vec<bool>, first: @Vec<TokenSet>,
+                       dispatch: @Vec<Option<TokenSet>>, alt_idx: i64,
+                       alt: GrammarAlt) -> Option<TokenSet>
+    let mine: Option<TokenSet> = dispatch.get(alt_idx)
+    match mine
+        Some(m) =>
+            for i in 0..dispatch.len
+                if i == alt_idx
+                    continue
+                match dispatch.get(i)
+                    Some(d) =>
+                        if m.intersects(d)
+                            return alt_second(g, nullable, first, alt)
+                    None => pass
+            None
+        None => None
+
+fn build_dispatch(g: @Grammar, nullable: @Vec<bool>, first: @Vec<TokenSet>,
+                  ri: i64, n: i64) -> Vec<Option<TokenSet>>
+    var dispatch: Vec<Option<TokenSet>> = vec_new<Option<TokenSet>>()
+    for k in 0..n
+        if n <= 1
+            dispatch.push(None)
+        else
+            dispatch.push(alt_dispatch(g, nullable, first, g.alt_at(ri, k)))
+    dispatch
+
+fn build_seconds(g: @Grammar, nullable: @Vec<bool>, first: @Vec<TokenSet>,
+                 ri: i64, n: i64, dispatch: @Vec<Option<TokenSet>>) -> Vec<Option<TokenSet>>
+    var seconds: Vec<Option<TokenSet>> = vec_new<Option<TokenSet>>()
+    for k in 0..n
+        var one: Option<TokenSet> = None
+        if n > 1
+            let alt: GrammarAlt = g.alt_at(ri, k)
+            one = alt_second_dispatch(g, nullable, first, dispatch, k, alt)
+        seconds.push(one)
+    seconds
+
+fn has_some(sets: @Vec<Option<TokenSet>>) -> bool
+    for k in 0..sets.len
+        match sets.get(k)
+            Some(_) => return true
+            None => pass
+    false
+
+fn all_some(sets: @Vec<Option<TokenSet>>) -> bool
+    for k in 0..sets.len
+        match sets.get(k)
+            Some(_) => pass
+            None => return false
+    true
+
+fn emit_condition(out: @&String, g: @Grammar, first_test: StrView,
+                  second: Option<TokenSet>)
+    out.push_str("    if ")
+    out.push_str(first_test)
+    match second
+        Some(sec) =>
+            let second_test: String = lookahead_test(g, sec, "la2")
+            out.push_str(" and ")
+            out.push_str(second_test.as_view())
+        None => pass
+    out.push('\n')
+
+fn emit_guarded_alternative(out: @&String, g: @Grammar, rule: @GrammarRule,
+                            alt: GrammarAlt, k: i64, firsts: TokenSet,
+                            second: Option<TokenSet>)
+    let first_test: String = lookahead_test(g, firsts, "la")
+    emit_condition(out, g, first_test.as_view(), second)
+    var body: String = string_new()
+    generate_alternative(@&body, g, rule, alt, k)
+    append_indented(out, body.as_view(), 1)
+    emit_guard_else(out, first_test.as_view(), firsts, second)
+
+fn emit_alternatives(out: @&String, g: @Grammar, rule: @GrammarRule, ri: i64,
+                     dispatch: @Vec<Option<TokenSet>>,
+                     seconds: @Vec<Option<TokenSet>>)
+    for k in 0..rule.alt_count
+        if k > 0
+            emit(out, "    p_rewind(p, start_pos)")
+        let alt: GrammarAlt = g.alt_at(ri, k)
+        match dispatch.get(k)
+            Some(firsts) =>
+                let second: Option<TokenSet> = seconds.get(k)
+                emit_guarded_alternative(out, g, rule, alt, k, firsts, second)
+            None => generate_alternative(out, g, rule, alt, k)
+
+fn emit_guard_failure(out: @&String, g: @Grammar, nullable: @Vec<bool>,
+                      first: @Vec<TokenSet>, ri: i64, n: i64)
+    var union_set: TokenSet = set_empty()
+    for k in 0..n
+        let add: TokenSet = alt_first(g, nullable, first, g.alt_at(ri, k))
+        union_set = union_set.union(add)
+    out.push_str("    p_record_first(p, ")
+    push_bits(out, union_set)
+    out.push_str(")\n")
+    emit(out, "    p.error = 1")
+
+fn emit_recovery(out: @&String, g: @Grammar, rule: @GrammarRule, rt: StrView,
+                 default_ret: StrView)
+    match g.recovery_index(rule.name)
+        Some(ridx) =>
+            let rec: RecoveryRule = g.recovery.get(ridx)
+            var rec_ret: StrView = default_ret
+            if rt.eq("i32")
+                rec_ret = "1"
+            else if rt.eq("bool")
+                rec_ret = "true"
+            emit(out, "")
+            emit(out, "    # Recovery: report the failure, skip to the next anchor token,")
+            emit(out, "    # then report progress so the enclosing loop keeps going.")
+            emit(out, "    # parser_report_dropped_item records the drop; the rule that")
+            emit(out, "    # closes the enclosing loop turns it into a hard parse error, so")
+            emit(out, "    # skipped input can never yield a silently partial parse tree.")
+            emit(out, "    if p.pos < p.token_count and p_peek(p) != TOK_EOF")
+            emit(out, "        parser_report_dropped_item(p)")
+            emit(out, "        p.pos = p.pos + 1")
+            emit(out, "        while p.pos < p.token_count")
+            emit(out, "            let t: Token = p_current_token(p)")
+            for k in 0..rec.tok_count
+                out.push_str("            if t.kind == TOK_")
+                out.push_str(g.recovery_tokens.get(rec.tok_start + k))
+                out.push('\n')
+                emit(out, "                break")
+            emit(out, "            p.pos = p.pos + 1")
+            emit(out, "        p.error = 0")
+            out.push_str("        return ")
+            out.push_str(rec_ret)
+            out.push('\n')
+        None => pass
+
+fn emit_rule_head(out: @&String, rule: @GrammarRule, rt: StrView,
+                  default_ret: StrView)
+    if is_public_rule(rule.name)
+        out.push_str("pub ")
+    out.push_str("fn parse_")
+    out.push_str(rule.name)
+    out.push_str("(p: *Parser) -> ")
+    out.push_str(rt)
+    out.push('\n')
+    emit(out, "    if p.error != 0")
+    out.push_str("        return ")
+    out.push_str(default_ret)
+    out.push('\n')
+    emit(out, "    let start_pos: i32 = p.pos")
+
+fn generate_parse_function(out: @&String, g: @Grammar, nullable: @Vec<bool>,
+                           first: @Vec<TokenSet>, ri: i64)
+    let rule: GrammarRule = g.rules.get(ri)
+    let rt: StrView = return_type_of(@rule)
+    let default_ret: StrView = default_return(rt)
+    emit_rule_head(out, @rule, rt, default_ret)
+
+    let n: i64 = rule.alt_count
+    let dispatch: Vec<Option<TokenSet>> = build_dispatch(g, nullable, first, ri, n)
+    let seconds: Vec<Option<TokenSet>> = build_seconds(g, nullable, first, ri, n, @dispatch)
+    if has_some(@dispatch)
+        emit(out, "    let la: i32 = p_peek(p)")
+    if has_some(@seconds)
+        emit(out, "    let la2: i32 = p_peek2(p)")
+    emit_alternatives(out, g, @rule, ri, @dispatch, @seconds)
+    if n > 1
+        emit(out, "    p.pos = start_pos")
+    if has_some(@dispatch) and all_some(@dispatch)
+        emit_guard_failure(out, g, nullable, first, ri, n)
+    emit_recovery(out, g, @rule, rt, default_ret)
+    out.push_str("    return ")
+    out.push_str(default_ret)
+    out.push('\n')
+
+fn generate_parser_init(out: @&String)
+    out.push_str("pub fn parser_init(p: *Parser, ctx: *ParseCtx,")
+    out.push_str(" tokens: *Token, count: i32, arena: Arena)\n")
+    emit(out, "    p.ctx = ctx")
+    emit(out, "    p.tokens = tokens")
+    emit(out, "    p.token_count = count")
+    emit(out, "    p.pos = 0")
+    emit(out, "    p.error = 0")
+    emit(out, "    p.arena = arena")
+    emit(out, "    p.alloc = p.arena.allocator()")
+    emit(out, "    p.module = null")
+    emit(out, "    # Initialize all remaining Parser fields to prevent garbage values")
+    emit(out, "    p.var_type_name = strview_empty()")
+    emit(out, "    p.var_pointee = TypeKind.Void")
+    emit(out, "    p.var_inner_pointee = 0")
+    emit(out, "    p.var_inner_ref = 0")
+    emit(out, "    # Conditional-compilation skip flag. MUST be zeroed — if left")
+    emit(out, "    # garbage we drop every parsed item and produce an empty module.")
+    emit(out, "    # Symptom: with RITZ_PATH set (different heap layout), the first")
+    emit(out, "    # parsed fn lands on a non-zero skip_item and silently disappears,")
+    emit(out, "    # leaving callers with extern declarations only at link time.")
+    emit(out, "    p.skip_item = 0")
+    emit(out, "    p.var_fn_sig = null")
+    emit(out, "    p.max_pos = 0")
+    emit(out, "    p.fail_pos = -1")
+    emit(out, "    p.fail_b0 = 0 as u64")
+    emit(out, "    p.fail_b1 = 0 as u64")
+    emit(out, "    p.fail_b2 = 0 as u64")
+
+fn generate_parser_helpers(out: @&String)
+    emit(out, "pub fn p_peek(p: *Parser) -> i32")
+    emit(out, "    if p.pos >= p.token_count")
+    emit(out, "        return TOK_EOF")
+    emit(out, "    return (p.tokens + p.pos).kind")
+    emit(out, "")
+    emit(out, "fn p_peek2(p: *Parser) -> i32")
+    emit(out, "    let i: i32 = p.pos + 1")
+    emit(out, "    if i >= p.token_count")
+    emit(out, "        return TOK_EOF")
+    emit(out, "    return (p.tokens + i).kind")
+    emit(out, "")
+    emit(out, "pub fn p_advance(p: *Parser) -> i32")
+    emit(out, "    let k: i32 = p_peek(p)")
+    emit(out, "    if p.pos < p.token_count")
+    emit(out, "        p.pos = p.pos + 1")
+    emit(out, "        if p.pos > p.max_pos")
+    emit(out, "            p.max_pos = p.pos")
+    emit(out, "    return k")
+    emit(out, "")
+    emit(out, "fn p_expect(p: *Parser, kind: i32) -> bool")
+    emit(out, "    if p.error != 0")
+    emit(out, "        return false")
+    emit(out, "    if p_peek(p) == kind")
+    emit(out, "        p_advance(p)")
+    emit(out, "        return true")
+    emit(out, "    p_record_fail(p, kind)")
+    emit(out, "    p.error = 1")
+    emit(out, "    return false")
+    emit(out, "")
+    emit(out, "fn p_rewind(p: *Parser, start_pos: i32)")
+    emit(out, "    p.pos = start_pos")
+    emit(out, "    p.error = 0")
+    emit(out, "")
+    emit(out, "fn p_take(p: *Parser, kind: i32) -> Token")
+    emit(out, "    let t: Token = p_current_token(p)")
+    emit(out, "    if p.error != 0")
+    emit(out, "        return t")
+    emit(out, "    if t.kind == kind")
+    emit(out, "        p_advance(p)")
+    emit(out, "        return t")
+    emit(out, "    p_record_fail(p, kind)")
+    emit(out, "    p.error = 1")
+    emit(out, "    return t")
+    emit(out, "")
+    emit(out, "fn p_current_token(p: *Parser) -> Token")
+    emit(out, "    if p.pos >= p.token_count")
+    emit(out, "        var eof: Token")
+    emit(out, "        eof.kind = TOK_EOF")
+    emit(out, "        eof.text = strview_empty()")
+    emit(out, "        eof.string_val = strview_empty()")
+    emit(out, "        eof.line = 0")
+    emit(out, "        eof.col = 0")
+    emit(out, "        return eof")
+    emit(out, "    return *(p.tokens + p.pos)")
+    emit(out, "")
+    emit(out, "fn p_first_has(kind: i32, b0: u64, b1: u64, b2: u64) -> i32")
+    emit(out, "    if kind < 0")
+    emit(out, "        return 0")
+    emit(out, "    if kind < 64")
+    emit(out, "        return ((b0 >> (kind as u64)) & (1 as u64)) as i32")
+    emit(out, "    if kind < 128")
+    emit(out, "        return ((b1 >> ((kind - 64) as u64)) & (1 as u64)) as i32")
+    emit(out, "    if kind < 192")
+    emit(out, "        return ((b2 >> ((kind - 128) as u64)) & (1 as u64)) as i32")
+    emit(out, "    0")
+    emit(out, "")
+    emit(out, "fn p_record_first(p: *Parser, b0: u64, b1: u64, b2: u64)")
+    emit(out, "    if p.fail_pos < 0 or p.pos > p.fail_pos")
+    emit(out, "        p.fail_pos = p.pos")
+    emit(out, "        p.fail_b0 = b0")
+    emit(out, "        p.fail_b1 = b1")
+    emit(out, "        p.fail_b2 = b2")
+    emit(out, "        return")
+    emit(out, "    if p.pos < p.fail_pos")
+    emit(out, "        return")
+    emit(out, "    p.fail_b0 = p.fail_b0 | b0")
+    emit(out, "    p.fail_b1 = p.fail_b1 | b1")
+    emit(out, "    p.fail_b2 = p.fail_b2 | b2")
+    emit(out, "")
+    emit(out, "fn p_record_second(p: *Parser, b0: u64, b1: u64, b2: u64)")
+    emit(out, "    let save: i32 = p.pos")
+    emit(out, "    p.pos = p.pos + 1")
+    emit(out, "    if p.pos > p.max_pos")
+    emit(out, "        p.max_pos = p.pos")
+    emit(out, "    p_record_first(p, b0, b1, b2)")
+    emit(out, "    p.pos = save")
+
+# parser.ritz: the recursive-descent parser and its helpers.
+pub fn generate_parser(g: @Grammar) -> String
+    var out: String = string_new()
+    emit(@&out, "# Generated by ritzgen - Ritz recursive descent parser")
+    emit(@&out, "#")
+    emit(@&out, "# This is auto-generated code. Do not edit.")
+    emit(@&out, "")
+    emit(@&out, "# Import dependencies")
+    emit(@&out, "import ast")
+    emit(@&out, "import ast_helpers")
+    emit(@&out, "import tokens_gen")
+    emit(@&out, "import ritzlib.strview")
+    emit(@&out, "import ritzlib.memory")
+    emit(@&out, "")
+    emit(@&out, "# Parser helper functions")
+    emit(@&out, "")
+    generate_parser_init(@&out)
+    emit(@&out, "")
+    generate_parser_helpers(@&out)
+    emit(@&out, "")
+
+    let nullable: Vec<bool> = build_nullable(g)
+    let first: Vec<TokenSet> = build_first(g, @nullable)
+    for ri in 0..g.rules.len
+        generate_parse_function(@&out, g, @nullable, @first, ri)
+        emit(@&out, "")
+    out

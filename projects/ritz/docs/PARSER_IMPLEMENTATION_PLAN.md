@@ -240,13 +240,13 @@ sources = ["src", "src/ast_helpers"]  # Add subdirectory
 GRAMMAR=grammars/ritz1.grammar
 OUTPUT_DIR=ritz1/src
 
-# Generate split parser files
-python3 tools/ritzgen_py/ritz_generator.py $GRAMMAR \
-    --output-dir $OUTPUT_DIR \
-    --split
+# Build the Ritz generator and emit the monolithic parser plus its tables
+python3 build.py build tools/ritzgen
+tools/ritzgen/build/debug/ritzgen $GRAMMAR \
+    --output-dir $OUTPUT_DIR
 
 echo "Generated:"
-ls -la $OUTPUT_DIR/parser_*.ritz
+ls -la $OUTPUT_DIR/parser_gen.ritz
 ```
 
 ---

@@ -1,0 +1,431 @@
+# grammar: read a `.grammar` file into the token, rule and recovery tables
+# ritzgen generates from.
+#
+# The model is flat so every value is a copy type: a rule names a range of
+# alternatives, an alternative a range of symbols, and one `Grammar` owns the
+# four `Vec`s. Nothing is linked by pointer, so there is no cleanup beyond the
+# `Vec`s' own drop.
+#
+# The grammar format is documented in README.md.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.strview { StrView, strview_empty }
+
+# Where a symbol appears in a rule.
+pub enum SymbolKind
+    Terminal        # a token, named in capitals
+    Nonterminal     # a rule reference
+    Optional        # `x?`
+    Star            # `x*`
+    Plus            # `x+`
+
+# One `%tokens` / `%skip` definition.
+pub struct TokenDef
+    name: StrView
+    pattern: StrView        # a literal's text, or a regex source, verbatim
+    is_literal: bool
+    is_skip: bool
+
+# One symbol of one alternative.
+pub struct GrammarSymbol
+    kind: SymbolKind
+    name: StrView
+
+# One alternative: a range of `Grammar.symbols` and its `{ ... }` action.
+pub struct GrammarAlt
+    sym_start: i64
+    sym_count: i64
+    action: Option<StrView>
+
+# One rule: a range of `Grammar.alts`.
+pub struct GrammarRule
+    name: StrView
+    return_type: Option<StrView>
+    alt_start: i64
+    alt_count: i64
+
+# One `%recovery` declaration: a rule and the tokens it may resynchronise to.
+pub struct RecoveryRule
+    name: StrView
+    tok_start: i64
+    tok_count: i64
+
+# A whole parsed grammar file.
+pub struct Grammar
+    tokens: Vec<TokenDef>
+    rules: Vec<GrammarRule>
+    alts: Vec<GrammarAlt>
+    symbols: Vec<GrammarSymbol>
+    recovery: Vec<RecoveryRule>
+    recovery_tokens: Vec<StrView>
+
+impl Grammar
+    # The rule named `name`, or None.
+    pub fn rule_index(self: @Grammar, name: StrView) -> Option<i64>
+        for i in 0..self.rules.len
+            if self.rules.get(i).name.eq(name)
+                return Some(i)
+        None
+
+    # Alternative `k` of rule `ri`.
+    pub fn alt_at(self: @Grammar, ri: i64, k: i64) -> GrammarAlt
+        let rule: GrammarRule = self.rules.get(ri)
+        self.alts.get(rule.alt_start + k)
+
+    # Symbol `k` of `alt`.
+    pub fn symbol_at(self: @Grammar, alt: @GrammarAlt, k: i64) -> GrammarSymbol
+        self.symbols.get(alt.sym_start + k)
+
+    # The `%recovery` declaration for `name`, or None.
+    pub fn recovery_index(self: @Grammar, name: StrView) -> Option<i64>
+        for i in 0..self.recovery.len
+            if self.recovery.get(i).name.eq(name)
+                return Some(i)
+        None
+
+    # The token named `name`, or None.
+    pub fn token_named(self: @Grammar, name: StrView) -> Option<TokenDef>
+        for i in 0..self.tokens.len
+            let tok: TokenDef = self.tokens.get(i)
+            if tok.name.eq(name)
+                return Some(tok)
+        None
+# True when `name` has at least one letter and no lowercase one, as Python's
+# `str.isupper` decides a terminal from a nonterminal.
+pub fn name_is_upper(name: StrView) -> bool
+    var has_letter: bool = false
+    var has_lower: bool = false
+    for c in name
+        if c >= 'a' and c <= 'z'
+            has_lower = true
+            has_letter = true
+        else if c >= 'A' and c <= 'Z'
+            has_letter = true
+    has_letter and not has_lower
+
+fn is_upper(c: u8) -> bool
+    (c >= 'A' and c <= 'Z') or c == '_'
+
+fn is_upper_rest(c: u8) -> bool
+    is_upper(c) or (c >= '0' and c <= '9')
+
+fn is_lower(c: u8) -> bool
+    (c >= 'a' and c <= 'z') or c == '_'
+
+fn is_lower_rest(c: u8) -> bool
+    is_lower(c) or (c >= '0' and c <= '9')
+
+fn is_alpha(c: u8) -> bool
+    (c >= 'A' and c <= 'Z') or (c >= 'a' and c <= 'z') or c == '_'
+
+fn is_alnum(c: u8) -> bool
+    is_alpha(c) or (c >= '0' and c <= '9')
+
+fn scan_upper_ident(text: StrView, at: i64) -> StrView
+    if at >= text.len or not is_upper(text.get(at))
+        return strview_empty()
+    var i: i64 = at + 1
+    while i < text.len and is_upper_rest(text.get(i))
+        i += 1
+    text.slice(at, i)
+
+fn scan_lower_ident(text: StrView, at: i64) -> StrView
+    if at >= text.len or not is_lower(text.get(at))
+        return strview_empty()
+    var i: i64 = at + 1
+    while i < text.len and is_lower_rest(text.get(i))
+        i += 1
+    text.slice(at, i)
+
+fn scan_alpha_ident(text: StrView, at: i64) -> StrView
+    if at >= text.len or not is_alpha(text.get(at))
+        return strview_empty()
+    var i: i64 = at + 1
+    while i < text.len and is_alnum(text.get(i))
+        i += 1
+    text.slice(at, i)
+
+# The parser: the file's text and how far into it we have read.
+struct GrammarParser
+    text: StrView
+    pos: i64
+
+fn push_builtin(g: @&Grammar, name: StrView, pattern: StrView, is_skip: bool)
+    g.tokens.push(TokenDef {
+        name: name,
+        pattern: pattern,
+        is_literal: true,
+        is_skip: is_skip,
+    })
+
+impl GrammarParser
+    fn at_end(self: @GrammarParser) -> bool
+        self.pos >= self.text.len
+
+    # Skip spaces, newlines and `#` comments.
+    fn skip_ws(self: @&GrammarParser)
+        while self.pos < self.text.len
+            let c: u8 = self.text.get(self.pos)
+            if c == '#'
+                while self.pos < self.text.len and self.text.get(self.pos) != '\n'
+                    self.pos += 1
+            else if c == ' ' or c == '\t' or c == '\r' or c == '\n'
+                self.pos += 1
+            else
+                break
+
+    # Consume `s` at the cursor when it is there.
+    fn match_str(self: @&GrammarParser, s: StrView) -> bool
+        if self.text.slice(self.pos, self.pos + s.len).eq(s)
+            self.pos += s.len
+            return true
+        false
+
+    # `NAME = "literal"` or `NAME = /regex/`.
+    fn parse_token_def(self: @&GrammarParser, is_skip: bool) -> Option<TokenDef>
+        self.skip_ws()
+        if self.at_end()
+            return None
+        let name: StrView = scan_upper_ident(self.text, self.pos)
+        if name.len == 0
+            return None
+        self.pos += name.len
+        self.skip_ws()
+        if not self.match_str("=")
+            return None
+        self.skip_ws()
+        if self.at_end()
+            return None
+        let quote: u8 = self.text.get(self.pos)
+        if quote != '"' and quote != '/'
+            return None
+        self.pos += 1
+        let start: i64 = self.pos
+        while self.pos < self.text.len and self.text.get(self.pos) != quote
+            if self.text.get(self.pos) == '\\' and self.pos + 1 < self.text.len
+                self.pos += 2
+            else
+                self.pos += 1
+        let pattern: StrView = self.text.slice(start, self.pos)
+        self.pos += 1
+        Some(TokenDef {
+            name: name,
+            pattern: pattern,
+            is_literal: quote == '"',
+            is_skip: is_skip,
+        })
+
+    # `rule = TOKEN TOKEN ... ;` lines after `%recovery`.
+    fn parse_recovery(self: @&GrammarParser, g: @&Grammar)
+        while self.pos < self.text.len
+            self.skip_ws()
+            if self.at_end()
+                return
+            if self.text.get(self.pos) == '%'
+                return
+            let name: StrView = scan_lower_ident(self.text, self.pos)
+            if name.len == 0
+                return
+            self.pos += name.len
+            self.skip_ws()
+            if not self.match_str("=")
+                return
+            self.skip_ws()
+            let tok_start: i64 = g.recovery_tokens.len
+            while self.pos < self.text.len
+                self.skip_ws()
+                if self.at_end()
+                    break
+                if self.match_str(";")
+                    break
+                let tok: StrView = scan_upper_ident(self.text, self.pos)
+                if tok.len == 0
+                    break
+                g.recovery_tokens.push(tok)
+                self.pos += tok.len
+            let tok_count: i64 = g.recovery_tokens.len - tok_start
+            if tok_count > 0
+                g.recovery.push(RecoveryRule {
+                    name: name,
+                    tok_start: tok_start,
+                    tok_count: tok_count,
+                })
+
+    # Everything after `%grammar`.
+    fn parse_rules(self: @&GrammarParser, g: @&Grammar)
+        while self.pos < self.text.len
+            self.skip_ws()
+            if self.at_end()
+                break
+            if not self.parse_rule(g)
+                break
+
+    # `name -> Type : alt | alt ;`
+    fn parse_rule(self: @&GrammarParser, g: @&Grammar) -> bool
+        self.skip_ws()
+        if self.at_end()
+            return false
+        let name: StrView = scan_lower_ident(self.text, self.pos)
+        if name.len == 0
+            return false
+        self.pos += name.len
+        self.skip_ws()
+
+        var return_type: Option<StrView> = None
+        if self.match_str("->")
+            self.skip_ws()
+            var at: i64 = self.pos
+            if at < self.text.len and self.text.get(at) == '*'
+                at += 1
+            if at < self.text.len and is_alpha(self.text.get(at))
+                at += 1
+                while at < self.text.len and is_alnum(self.text.get(at))
+                    at += 1
+                return_type = Some(self.text.slice(self.pos, at))
+                self.pos = at
+
+        self.skip_ws()
+        if not self.match_str(":")
+            return false
+
+        let alt_start: i64 = g.alts.len
+        while true
+            self.skip_ws()
+            self.parse_alternative(g)
+            self.skip_ws()
+            if self.match_str("|")
+                continue
+            if self.match_str(";")
+                break
+            break
+        let alt_count: i64 = g.alts.len - alt_start
+        g.rules.push(GrammarRule {
+            name: name,
+            return_type: return_type,
+            alt_start: alt_start,
+            alt_count: alt_count,
+        })
+        true
+
+    # One alternative, up to `|`, `;` or its action.
+    fn parse_alternative(self: @&GrammarParser, g: @&Grammar)
+        let sym_start: i64 = g.symbols.len
+        var action: Option<StrView> = None
+        while true
+            self.skip_ws()
+            if self.at_end()
+                break
+            let c: u8 = self.text.get(self.pos)
+            if c == '|' or c == ';'
+                break
+            if c == '{'
+                action = Some(self.parse_action())
+                break
+            if not self.parse_symbol(g)
+                break
+        let sym_count: i64 = g.symbols.len - sym_start
+        match action
+            Some(_) =>
+                g.alts.push(GrammarAlt {
+                    sym_start: sym_start,
+                    sym_count: sym_count,
+                    action: action,
+                })
+            None =>
+                if sym_count > 0
+                    g.alts.push(GrammarAlt {
+                        sym_start: sym_start,
+                        sym_count: sym_count,
+                        action: None,
+                    })
+
+    # One `NAME`, `NAME?`, `NAME*` or `NAME+`.
+    fn parse_symbol(self: @&GrammarParser, g: @&Grammar) -> bool
+        self.skip_ws()
+        if self.at_end()
+            return false
+        let name: StrView = scan_alpha_ident(self.text, self.pos)
+        if name.len == 0
+            return false
+        self.pos += name.len
+
+        var kind: SymbolKind = SymbolKind.Nonterminal
+        if name_is_upper(name)
+            kind = SymbolKind.Terminal
+        if self.pos < self.text.len
+            let q: u8 = self.text.get(self.pos)
+            if q == '?'
+                kind = SymbolKind.Optional
+                self.pos += 1
+            else if q == '*'
+                kind = SymbolKind.Star
+                self.pos += 1
+            else if q == '+'
+                kind = SymbolKind.Plus
+                self.pos += 1
+
+        g.symbols.push(GrammarSymbol { kind: kind, name: name })
+        true
+
+    # A `{ ... }` action body, trimmed; `{` at the cursor.
+    fn parse_action(self: @&GrammarParser) -> StrView
+        self.match_str("{")
+        var depth: i64 = 1
+        let start: i64 = self.pos
+        while self.pos < self.text.len and depth > 0
+            let c: u8 = self.text.get(self.pos)
+            if c == '{'
+                depth += 1
+            else if c == '}'
+                depth -= 1
+            self.pos += 1
+        self.text.slice(start, self.pos - 1).trim()
+
+    # Parse the whole file.
+    fn parse(self: @&GrammarParser) -> Grammar
+        var g: Grammar = Grammar {
+            tokens: vec_new<TokenDef>(),
+            rules: vec_new<GrammarRule>(),
+            alts: vec_new<GrammarAlt>(),
+            symbols: vec_new<GrammarSymbol>(),
+            recovery: vec_new<RecoveryRule>(),
+            recovery_tokens: vec_new<StrView>(),
+        }
+        push_builtin(@&g, "EOF", "", false)
+        push_builtin(@&g, "ERROR", "", false)
+        push_builtin(@&g, "SKIP", "", true)
+        push_builtin(@&g, "NEWLINE", "\n", false)
+        push_builtin(@&g, "INDENT", "", false)
+        push_builtin(@&g, "DEDENT", "", false)
+        var in_skip: bool = false
+
+        while self.pos < self.text.len
+            self.skip_ws()
+            if self.at_end()
+                break
+            if self.match_str("%tokens")
+                in_skip = false
+                continue
+            if self.match_str("%skip")
+                in_skip = true
+                continue
+            if self.match_str("%recovery")
+                in_skip = false
+                self.parse_recovery(@&g)
+                continue
+            if self.match_str("%grammar")
+                self.parse_rules(@&g)
+                break
+
+            match self.parse_token_def(in_skip)
+                Some(tok) =>
+                    match g.token_named(tok.name)
+                        Some(_) => pass
+                        None => g.tokens.push(tok)
+                None => pass
+        g
+
+# Parse the grammar in `text`.
+pub fn parse_grammar(text: StrView) -> Grammar
+    var p: GrammarParser = GrammarParser { text: text, pos: 0 }
+    p.parse()

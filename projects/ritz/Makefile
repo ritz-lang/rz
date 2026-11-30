@@ -13,7 +13,7 @@
 #   make build-<name>  - Build a specific package
 #   make test-<name>   - Build and test a specific package
 
-.PHONY: all test unit ritz ritz1 ritz1-bootstrap build clean list help valgrind regression regression-quick check-no-s-strings matrix matrix-full matrix-quick regen-check smoke
+.PHONY: all test unit ritz ritz1 ritz1-bootstrap build clean list help valgrind regression regression-quick check-no-s-strings matrix matrix-full matrix-quick ritzgen regen-check smoke
 
 PYTHON ?= python3
 VALGRIND ?= valgrind --error-exitcode=1 --leak-check=full -q
@@ -119,7 +119,7 @@ tools-unit:
 #
 # Not test_ritz1_incremental_deps.py (AGAST #4672): it builds ritz1 four
 # times, ~50 s, and is a build test, not a source ratchet.  tools-unit runs it.
-TOOLS_RATCHETS = tools/test_ritz1_*.py tools/test_ritz0_*.py tools/test_ritzgen_*.py \
+TOOLS_RATCHETS = tools/test_ritz1_*.py tools/test_ritz0_*.py \
 	tools/test_grammar_*.py tools/test_enum_ast_nodes.py tools/test_corpus_parses.py \
 	tools/test_known_failures.py tools/test_ci_local.py tools/test_standard_callers.py \
 	tools/test_standard_pins/*.py tools/test_tools_no_package_builds.py
@@ -464,10 +464,18 @@ matrix-full: regen-check | _matrix_ritz1_built
 #
 # See docs/VALIDATION.md "Hard rules" — the grammar is the source of truth.
 REGEN_PAIRS := parser.ritz:parser_gen.ritz tokens.ritz:tokens_gen.ritz lexer_scan_gen.ritz:lexer_scan_gen.ritz
-regen-check:
+RITZGEN := tools/ritzgen/build/debug/ritzgen
+
+# Build the generator from its Ritz sources. It is written in Ritz; the
+# bootstrap compiler builds it, and Harland's toolchain builds the same sources.
+.PHONY: ritzgen
+ritzgen:
+	@$(PYTHON) build.py build tools/ritzgen
+
+regen-check: ritzgen
 	@TMPDIR=$$(mktemp -d) ; \
-	  if ! $(PYTHON) tools/ritzgen_py/ritz_generator.py grammars/ritz1.grammar \
-	    --monolithic --output-dir $$TMPDIR >$$TMPDIR/.gen.log 2>&1; then \
+	  if ! $(RITZGEN) grammars/ritz1.grammar \
+	    --output-dir $$TMPDIR >$$TMPDIR/.gen.log 2>&1; then \
 	    echo "❌ regen-check FAILED — the generator itself failed:" ; \
 	    tail -10 $$TMPDIR/.gen.log ; \
 	    rm -rf $$TMPDIR ; \
@@ -479,7 +487,7 @@ regen-check:
 	    if ! diff -q $$TMPDIR/$$gen $$committed >/dev/null 2>&1; then \
 	      echo "❌ regen-check FAILED — $$committed has drifted from grammars/ritz1.grammar + the generator." ; \
 	      echo "   Either:" ; \
-	      echo "     (a) edit the grammar or tools/ritzgen_py and regenerate," ; \
+	      echo "     (a) edit the grammar or tools/ritzgen and regenerate," ; \
 	      echo "     (b) revert hand-edits to $$committed." ; \
 	      echo "   First few diff lines:" ; \
 	      diff $$TMPDIR/$$gen $$committed | head -10 ; \

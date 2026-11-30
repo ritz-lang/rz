@@ -1,0 +1,283 @@
+# gen_lexer: emit lexer_scan_gen.ritz -- the direct-coded keyword lookup and
+# longest-match operator scanner.
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import grammar { Grammar, TokenDef }
+import gen_common { GenError, emit, hand_id, push_num, push_spaces }
+import gen_alt { is_word_byte }
+
+# ============================================================================
+# Lexer scanner generation
+# ============================================================================
+
+# A literal the scanner can produce: its text and its token name.
+struct LexLiteral
+    text: StrView
+    tok: StrView
+
+struct Scanner
+    keywords: Vec<LexLiteral>
+    operators: Vec<LexLiteral>
+
+fn is_scanner_skip(name: StrView) -> bool
+    var skip: bool = name.eq("EOF") or name.eq("ERROR") or name.eq("SKIP")
+    skip = skip or name.eq("NEWLINE") or name.eq("INDENT") or name.eq("DEDENT")
+    skip or name.eq("ASM_LINE")
+
+# The regex tokens ritz1's hand-written scanner implements, verbatim.
+fn scanned_regex(name: StrView) -> Option<StrView>
+    if name.eq("IDENT")
+        return Some("[a-zA-Z_][a-zA-Z0-9_]*")
+    if name.eq("NUMBER")
+        return Some("0x[0-9a-fA-F]+|0b[01]+|[0-9]+")
+    if name.eq("FLOAT")
+        return Some("[0-9]+\\.[0-9]+([eE][+-]?[0-9]+)?|[0-9]+[eE][+-]?[0-9]+")
+    if name.eq("STRING")
+        return Some("\"([^\"\\\\]|\\\\.)*\"")
+    if name.eq("CHAR")
+        return Some("'([^'\\\\]|\\\\.|\\\\x[^'\\n]*)'")
+    if name.eq("CSTRING")
+        return Some("c\"([^\"\\\\]|\\\\.)*\"")
+    if name.eq("WHITESPACE")
+        return Some("[ \\t\\r]+")
+    if name.eq("COMMENT")
+        return Some("#[^\\n]*")
+    None
+
+fn is_ident_text(text: StrView) -> bool
+    if text.len == 0
+        return false
+    let c0: u8 = text.get(0)
+    if not ((c0 >= 'A' and c0 <= 'Z') or (c0 >= 'a' and c0 <= 'z') or c0 == '_')
+        return false
+    for i in 1..text.len
+        let c: u8 = text.get(i)
+        var ok: bool = (c >= 'A' and c <= 'Z') or (c >= 'a' and c <= 'z')
+        ok = ok or (c >= '0' and c <= '9') or c == '_'
+        if not ok
+            return false
+    true
+
+fn is_dispatched_byte(c: u8) -> bool
+    var hit: bool = c == '"' or c == '\'' or c == '#' or c == '$' or c == ' '
+    hit or c == '\t' or c == '\r' or c == '\n'
+
+fn scanner_tokens(g: @Grammar) -> Result<Scanner, GenError>
+    var keywords: Vec<LexLiteral> = vec_new<LexLiteral>()
+    var operators: Vec<LexLiteral> = vec_new<LexLiteral>()
+    for i in 0..g.tokens.len
+        let tok: TokenDef = g.tokens.get(i)
+        if is_scanner_skip(tok.name)
+            continue
+        let known: bool = match hand_id(tok.name)
+            Some(_) => true
+            None => false
+        if not known or tok.pattern.len == 0
+            continue
+        if not tok.is_literal
+            match scanned_regex(tok.name)
+                Some(want) =>
+                    if not want.eq(tok.pattern)
+                        return Err(GenError.UnsupportedRegex(tok.name))
+                None => return Err(GenError.UnsupportedRegex(tok.name))
+            continue
+        if is_ident_text(tok.pattern)
+            keywords.push(LexLiteral { text: tok.pattern, tok: tok.name })
+        else
+            let c0: u8 = tok.pattern.get(0)
+            if is_dispatched_byte(c0) or is_word_byte(c0)
+                return Err(GenError.UnsupportedOperator(tok.name))
+            for k in 0..tok.pattern.len
+                let c: u8 = tok.pattern.get(k)
+                if c < 33 or c > 126
+                    return Err(GenError.UnsupportedOperator(tok.name))
+            if tok.pattern.len > 64
+                return Err(GenError.UnsupportedOperator(tok.name))
+            for k in 0..operators.len
+                if operators.get(k).text.eq(tok.pattern)
+                    return Err(GenError.DuplicateOperator(tok.name))
+            operators.push(LexLiteral { text: tok.pattern, tok: tok.name })
+    Ok(Scanner { keywords: keywords, operators: operators })
+
+fn less_text(a: StrView, b: StrView) -> bool
+    var i: i64 = 0
+    while i < a.len and i < b.len
+        if a.get(i) != b.get(i)
+            return a.get(i) < b.get(i)
+        i += 1
+    a.len < b.len
+
+fn has_prefix(text: StrView, prefix: StrView) -> bool
+    if text.len < prefix.len
+        return false
+    text.take(prefix.len).eq(prefix)
+
+# The longest operator `prefix` extends by one byte, grouped by that byte.
+fn emit_operator_node(out: @&String, ops: @Vec<LexLiteral>, depth: i64,
+                      indent: i64, prefix: StrView)
+    var chars: Vec<u8> = vec_new<u8>()
+    for i in 0..ops.len
+        let text: StrView = ops.get(i).text
+        if has_prefix(text, prefix) and text.len > depth
+            let c: u8 = text.get(depth)
+            var seen: bool = false
+            for k in 0..chars.len
+                if chars.get(k) == c
+                    seen = true
+            if not seen
+                chars.push(c)
+    # Sorted ascending, so the match tries a stable order.
+    var a: i64 = 1
+    while a < chars.len
+        let cur: u8 = chars.get(a)
+        var b: i64 = a - 1
+        while b >= 0 and chars.get(b) > cur
+            chars.set(b + 1, chars.get(b))
+            b -= 1
+        chars.set(b + 1, cur)
+        a += 1
+
+    for ci in 0..chars.len
+        let c: u8 = chars.get(ci)
+        var child_prefix: StrView = prefix
+        for i in 0..ops.len
+            let text: StrView = ops.get(i).text
+            if has_prefix(text, prefix) and text.len > depth and text.get(depth) == c
+                child_prefix = text.take(depth + 1)
+                break
+        push_spaces(out, indent)
+        out.push_str("if ")
+        if depth == 0
+            out.push_str("c0 == ")
+            push_num(out, c as i64)
+        else
+            out.push_str("src.len > ")
+            push_num(out, depth)
+            out.push_str(" and lexer_byte(src.ptr, ")
+            push_num(out, depth)
+            out.push_str(") == ")
+            push_num(out, c as i64)
+        out.push_str("  # ")
+        out.push_str(child_prefix)
+        out.push('\n')
+        emit_operator_node(out, ops, depth + 1, indent + 4, child_prefix)
+
+    for i in 0..ops.len
+        let op: LexLiteral = ops.get(i)
+        if op.text.len == depth and op.text.eq(prefix)
+            push_spaces(out, indent)
+            out.push_str("return Some(Lexeme { kind: TOK_")
+            out.push_str(op.tok)
+            out.push_str(", len: ")
+            push_num(out, depth)
+            out.push_str(" })\n")
+
+# lexer_scan_gen.ritz: the direct-coded keyword lookup and operator scanner.
+pub fn generate_lexer_scan(g: @Grammar) -> Result<String, GenError>
+    let scanner: Scanner = scanner_tokens(g)?
+    var out: String = string_new()
+    emit(@&out, "# Generated by ritzgen - Lexer scanner (AGAST #1821)")
+    emit(@&out, "#")
+    emit(@&out, "# This is auto-generated code. Do not edit.")
+    emit(@&out, "#")
+    emit(@&out, "# The grammar's literal tokens, direct-coded.  Its regex tokens (IDENT,")
+    emit(@&out, "# NUMBER, FLOAT, STRING, CHAR, CSTRING, WHITESPACE, COMMENT) are")
+    emit(@&out, "# scanned by hand in lexer.ritz; the generator refuses a grammar")
+    emit(@&out, "# whose patterns differ from the ones those functions implement.")
+    emit(@&out, "")
+    emit(@&out, "import tokens_gen")
+    emit(@&out, "import ritzlib.option")
+    emit(@&out, "")
+    emit(@&out, "# A token a scanner found: its kind (TOK_*) and its length in bytes.")
+    emit(@&out, "# lexer.ritz's hand-written scanners return one too; it is declared here")
+    emit(@&out, "# so that lexer_operator, below, can (lexer imports this module).")
+    emit(@&out, "pub struct Lexeme")
+    emit(@&out, "    kind: i32")
+    emit(@&out, "    len: i32")
+    emit(@&out, "")
+    emit(@&out, "# Byte k of p, 0-255.")
+    emit(@&out, "fn lexer_byte(p: *u8, k: i64) -> i32")
+    emit(@&out, "    ((*(p + k)) as i32) & 255")
+    emit(@&out, "")
+    emit(@&out, "# True if the n bytes at p are those of the NUL-terminated `word`.")
+    emit(@&out, "fn lexer_same(p: *u8, word: *u8, n: i64) -> bool")
+    emit(@&out, "    var k: i64 = 1")
+    emit(@&out, "    while k < n")
+    emit(@&out, "        if *(p + k) != *(word + k)")
+    emit(@&out, "            return false")
+    emit(@&out, "        k = k + 1")
+    emit(@&out, "    true")
+    emit(@&out, "")
+    emit(@&out, "# The keyword spelled by the identifier p[0..n), or TOK_IDENT.  A keyword")
+    emit(@&out, "# and an identifier of the same text are the same length, and the")
+    emit(@&out, "# keyword wins: `fn` is TOK_FN, `fnx` an identifier.")
+    emit(@&out, "pub fn lexer_keyword(p: *u8, n: i64) -> i32")
+    emit(@&out, "    let c0: i32 = lexer_byte(p, 0)")
+
+    # Keywords: by length, then by text.
+    var lengths: Vec<i64> = vec_new<i64>()
+    for i in 0..scanner.keywords.len
+        let len: i64 = scanner.keywords.get(i).text.len
+        var seen: bool = false
+        for k in 0..lengths.len
+            if lengths.get(k) == len
+                seen = true
+        if not seen
+            lengths.push(len)
+    var a: i64 = 1
+    while a < lengths.len
+        let cur: i64 = lengths.get(a)
+        var b: i64 = a - 1
+        while b >= 0 and lengths.get(b) > cur
+            lengths.set(b + 1, lengths.get(b))
+            b -= 1
+        lengths.set(b + 1, cur)
+        a += 1
+
+    for li in 0..lengths.len
+        let n: i64 = lengths.get(li)
+        out.push_str("    if n == ")
+        push_num(@&out, n)
+        out.push('\n')
+        var group: Vec<LexLiteral> = vec_new<LexLiteral>()
+        for i in 0..scanner.keywords.len
+            if scanner.keywords.get(i).text.len == n
+                group.push(scanner.keywords.get(i))
+        var g1: i64 = 1
+        while g1 < group.len
+            let cur: LexLiteral = group.get(g1)
+            var g2: i64 = g1 - 1
+            while g2 >= 0 and less_text(cur.text, group.get(g2).text)
+                group.set(g2 + 1, group.get(g2))
+                g2 -= 1
+            group.set(g2 + 1, cur)
+            g1 += 1
+        for i in 0..group.len
+            let kw: LexLiteral = group.get(i)
+            let c0: u8 = kw.text.get(0)
+            out.push_str("        if c0 == ")
+            push_num(@&out, c0 as i64)
+            if n > 1
+                out.push_str(" and lexer_same(p, c\"")
+                out.push_str(kw.text)
+                out.push_str("\", ")
+                push_num(@&out, n)
+                out.push_str(")")
+            out.push('\n')
+            out.push_str("            return TOK_")
+            out.push_str(kw.tok)
+            out.push('\n')
+        emit(@&out, "        return TOK_IDENT")
+    emit(@&out, "    TOK_IDENT")
+    emit(@&out, "")
+    emit(@&out, "# The longest operator `src` starts with, or None if none does.")
+    emit(@&out, "pub fn lexer_operator(src: StrView) -> Option<Lexeme>")
+    emit(@&out, "    if src.len <= 0")
+    emit(@&out, "        return None")
+    emit(@&out, "    let c0: i32 = lexer_byte(src.ptr, 0)")
+    emit_operator_node(@&out, @scanner.operators, 0, 4, "")
+    emit(@&out, "    None")
+    Ok(out)
