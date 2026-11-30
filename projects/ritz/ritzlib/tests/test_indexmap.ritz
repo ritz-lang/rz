@@ -1,0 +1,472 @@
+# Tests for IndexMap<K, V>: insertion order, lookup, removal, compaction.
+import ritzlib.indexmap
+import ritzlib.gvec
+import ritzlib.option
+import ritzlib.strview
+
+# A value that counts its drops, so the tests can prove the map releases the
+# keys/values it removes and never releases one twice.
+var g_drops: i32 = 0
+
+struct Tracked
+    id: i32
+
+impl Drop for Tracked
+    fn drop(self: @&Tracked)
+        g_drops = g_drops + 1
+
+# The keys of an i64-keyed map, in iteration order.
+fn collect_i64_keys(m: @IndexMap<i64, i64>) -> Vec<i64>
+    var out: Vec<i64> = vec_new<i64>()
+    var it: IndexMapIter<i64, i64> = m.iter()
+    loop
+        match it.next()
+            Some(e) => out.push(*e.key)
+            None => break
+    return out
+
+# ============================================================================
+# Insertion order
+# ============================================================================
+
+[[test]]
+fn test_indexmap_iterates_in_insertion_order() -> i32
+    var m: IndexMap<i64, i64> = indexmap_new<i64, i64>()
+    m.insert(30, 300)
+    m.insert(10, 100)
+    m.insert(20, 200)
+    let keys: Vec<i64> = collect_i64_keys(@m)
+    assert keys.len() == 3, "three keys"
+    assert keys.get(0) == 30, "first inserted first"
+    assert keys.get(1) == 10, "second inserted second"
+    assert keys.get(2) == 20, "third inserted third"
+    0
+
+[[test]]
+fn test_indexmap_update_keeps_position() -> i32
+    var m: IndexMap<i64, i64> = indexmap_new<i64, i64>()
+    m.insert(5, 50)
+    m.insert(6, 60)
+    m.insert(7, 70)
+    m.insert(6, 66)
+    let keys: Vec<i64> = collect_i64_keys(@m)
+    assert keys.len() == 3, "an update is not a new entry"
+    assert keys.get(0) == 5, "5 stays first"
+    assert keys.get(1) == 6, "6 stays in its position"
+    assert keys.get(2) == 7, "7 stays last"
+    match m.get(6)
+        Some(v) =>
+            assert *v == 66, "the value is the latest"
+        None =>
+            assert false, "6 is present"
+    0
+
+[[test]]
+fn test_indexmap_missing_key_is_none() -> i32
+    var m: IndexMap<i64, i64> = indexmap_new<i64, i64>()
+    assert m.get(1).is_none(), "an empty map has nothing"
+    m.insert(1, 10)
+    assert m.get(2).is_none(), "a different key is missing"
+    assert m.get(1).is_some(), "the inserted key is present"
+    0
+
+# ============================================================================
+# Removal
+# ============================================================================
+
+[[test]]
+fn test_indexmap_remove_keeps_order_of_rest() -> i32
+    var m: IndexMap<i64, i64> = indexmap_new<i64, i64>()
+    for i in 0..5
+        m.insert(i, i)
+    assert m.remove(2), "2 was present"
+    let keys: Vec<i64> = collect_i64_keys(@m)
+    assert keys.len() == 4, "four keys left"
+    assert keys.get(0) == 0, "0 unchanged"
+    assert keys.get(1) == 1, "1 unchanged"
+    assert keys.get(2) == 3, "the rest keep their order"
+    assert keys.get(3) == 4
+    assert m.get(2).is_none(), "the removed key is gone"
+    assert m.len() == 4, "len follows"
+    0
+
+[[test]]
+fn test_indexmap_remove_missing_returns_false() -> i32
+    var m: IndexMap<i64, i64> = indexmap_new<i64, i64>()
+    assert not m.remove(9), "nothing to remove"
+    m.insert(1, 1)
+    assert not m.remove(9), "a missing key stays missing"
+    assert m.len() == 1, "the present key is untouched"
+    0
+
+[[test]]
+fn test_indexmap_reinsert_after_remove_goes_to_end() -> i32
+    var m: IndexMap<i64, i64> = indexmap_new<i64, i64>()
+    m.insert(0, 0)
+    m.insert(1, 1)
+    m.insert(2, 2)
+    assert m.remove(1), "1 was present"
+    m.insert(1, 11)
+    let keys: Vec<i64> = collect_i64_keys(@m)
+    assert keys.len() == 3, "three keys again"
+    assert keys.get(0) == 0, "0 first"
+    assert keys.get(1) == 2, "2 moved up in the walk"
+    assert keys.get(2) == 1, "the reinserted key is now last"
+    match m.get(1)
+        Some(v) =>
+            assert *v == 11, "the new value"
+        None =>
+            assert false, "1 is present again"
+    0
+
+[[test]]
+fn test_indexmap_shift_remove_keeps_order_and_returns_value() -> i32
+    var m: IndexMap<i64, i64> = indexmap_new<i64, i64>()
+    m.insert(1, 10)
+    m.insert(2, 20)
+    m.insert(3, 30)
+    match m.shift_remove(2)
+        Some(v) =>
+            assert v == 20, "shift_remove returns the value"
+        None =>
+            assert false, "2 is present"
+    let keys: Vec<i64> = collect_i64_keys(@m)
+    assert keys.len() == 2, "two keys left"
+    assert keys.get(0) == 1, "1 unchanged"
+    assert keys.get(1) == 3, "3 shifted down into place"
+    assert m.get(2).is_none(), "2 is gone"
+    assert m.shift_remove(2).is_none(), "removing it again is None"
+    0
+
+# ============================================================================
+# Positional access
+# ============================================================================
+
+[[test]]
+fn test_indexmap_get_index_by_insertion_order() -> i32
+    var m: IndexMap<i64, i64> = indexmap_new<i64, i64>()
+    m.insert(10, 1)
+    m.insert(20, 2)
+    m.insert(30, 3)
+    match m.get_index(0)
+        Some(e) =>
+            assert *e.key == 10, "index 0 is the oldest"
+        None =>
+            assert false, "index 0 exists"
+    match m.get_index(1)
+        Some(e) =>
+            assert *e.key == 20, "index 1 is the middle"
+        None =>
+            assert false, "index 1 exists"
+    match m.get_index(2)
+        Some(e) =>
+            assert *e.key == 30, "index 2 is the newest"
+            assert *e.value == 3, "the value comes with it"
+        None =>
+            assert false, "index 2 exists"
+    assert m.get_index(3).is_none(), "past the end is None"
+    assert m.get_index(-1).is_none(), "a negative index is None"
+    assert m.remove(20), "20 was present"
+    match m.get_index(1)
+        Some(e) =>
+            assert *e.key == 30, "removal renumbers the live order"
+        None =>
+            assert false, "one live entry follows index 0"
+    0
+
+# ============================================================================
+# Mutation in place
+# ============================================================================
+
+[[test]]
+fn test_indexmap_get_mut_changes_in_place() -> i32
+    var m: IndexMap<i64, i64> = indexmap_new<i64, i64>()
+    m.insert(1, 10)
+    m.insert(2, 20)
+    match m.get_mut(1)
+        Some(v) =>
+            *v = 111
+        None =>
+            assert false, "1 is present"
+    match m.get(1)
+        Some(v) =>
+            assert *v == 111, "the write is visible"
+        None =>
+            assert false, "1 is still present"
+    assert m.get_mut(3).is_none(), "a missing key has no slot"
+    0
+
+[[test]]
+fn test_indexmap_contains_and_is_empty() -> i32
+    var m: IndexMap<i64, i64> = indexmap_new<i64, i64>()
+    assert m.is_empty(), "a new map is empty"
+    assert not m.contains(1), "and holds nothing"
+    m.insert(1, 1)
+    assert not m.is_empty(), "one key"
+    assert m.contains(1), "the key is there"
+    assert not m.contains(2), "another key is not"
+    m.remove(1)
+    assert m.is_empty(), "empty again"
+    assert not m.contains(1), "the key is gone"
+    0
+
+# ============================================================================
+# Clear
+# ============================================================================
+
+[[test]]
+fn test_indexmap_clear_empties_and_reuses() -> i32
+    var m: IndexMap<i64, i64> = indexmap_new<i64, i64>()
+    for i in 0..4
+        m.insert(i, i)
+    m.clear()
+    assert m.len() == 0, "len is zero"
+    assert m.is_empty(), "empty"
+    assert m.get(0).is_none(), "the keys are gone"
+    assert collect_i64_keys(@m).len() == 0, "nothing to iterate"
+    m.insert(7, 70)
+    match m.get(7)
+        Some(v) =>
+            assert *v == 70, "a cleared map is usable again"
+        None =>
+            assert false, "7 was just inserted"
+    0
+
+# ============================================================================
+# Capacity and compaction
+# ============================================================================
+
+[[test]]
+fn test_indexmap_with_cap_rounds_up() -> i32
+    var m: IndexMap<i64, i64> = indexmap_with_cap<i64, i64>(40)
+    assert m.cap() >= 40, "at least the requested slots"
+    assert m.cap() == 64, "rounded up to a power of 2"
+    0
+
+[[test]]
+fn test_indexmap_compaction_preserves_order() -> i32
+    var m: IndexMap<i64, i64> = indexmap_new<i64, i64>()
+    for i in 0..8
+        m.insert(i, i)
+    # The fifth removal leaves 5 tombstones of 8, past COMPACT_PERCENT (50):
+    # the map compacts inside remove, discarding the tombstones.
+    for i in 0..5
+        assert m.remove(i), "each of 0..4 is present"
+    assert m.tombstones() == 0, "compaction cleared the tombstones"
+    assert m.len() == 3, "three live entries remain"
+    let keys: Vec<i64> = collect_i64_keys(@m)
+    assert keys.len() == 3, "three keys walk"
+    assert keys.get(0) == 5, "5 is first"
+    assert keys.get(1) == 6, "6 is second"
+    assert keys.get(2) == 7, "7 is third"
+    # New inserts after compaction still append in order.
+    m.insert(8, 8)
+    let after: Vec<i64> = collect_i64_keys(@m)
+    assert after.get(3) == 8, "the new key is last"
+    0
+
+# ============================================================================
+# Scale
+# ============================================================================
+
+[[test]]
+fn test_indexmap_one_million_keys() -> i32
+    let n: i64 = 1000000
+    var m: IndexMap<i64, i64> = indexmap_new<i64, i64>()
+    for i in 0..n
+        m.insert(i, i * 2)
+    assert m.len() == n, "every key is inserted"
+    match m.get(0)
+        Some(v) =>
+            assert *v == 0, "first value"
+        None =>
+            assert false, "the first key is present"
+    match m.get(500000)
+        Some(v) =>
+            assert *v == 1000000, "middle value"
+        None =>
+            assert false, "the middle key is present"
+    match m.get(n - 1)
+        Some(v) =>
+            assert *v == 2 * (n - 1), "last value"
+        None =>
+            assert false, "the last key is present"
+    var it: IndexMapIter<i64, i64> = m.iter()
+    var count: i64 = 0
+    var first: i64 = -1
+    var last: i64 = -1
+    loop
+        match it.next()
+            Some(e) =>
+                if count == 0
+                    first = *e.key
+                last = *e.key
+                count = count + 1
+            None => break
+    assert count == n, "every key walks exactly once"
+    assert first == 0, "insertion order starts at the oldest"
+    assert last == n - 1, "and ends at the newest"
+    0
+
+[[test]]
+fn test_indexmap_heavy_delete_churn() -> i32
+    let n: i64 = 20000
+    var m: IndexMap<i64, i64> = indexmap_new<i64, i64>()
+    for i in 0..n
+        m.insert(i, i)
+    # Delete every even key; the odd keys stay in their insertion order.
+    for k in 0..(n / 2)
+        let even: i64 = k * 2
+        if not m.remove(even)
+            assert false, "an even key was present"
+    assert m.len() == n / 2, "half the keys remain"
+    let keys: Vec<i64> = collect_i64_keys(@m)
+    assert keys.len() == n / 2, "half the keys walk"
+    assert keys.get(0) == 1, "1 is first"
+    assert keys.get(1) == 3, "3 is second"
+    assert keys.get(n / 2 - 1) == n - 1, "the last odd key is last"
+    # Reinserting every even key appends them after the surviving odds.
+    for k in 0..(n / 2)
+        let even: i64 = k * 2
+        m.insert(even, even + 1)
+    assert m.len() == n, "every key is back"
+    let all: Vec<i64> = collect_i64_keys(@m)
+    assert all.get(0) == 1, "the odds are still first"
+    assert all.get(n / 2 - 1) == n - 1, "the last odd key ends the old run"
+    assert all.get(n / 2) == 0, "the first reinserted even starts the new run"
+    assert all.get(n - 1) == n - 2, "the last reinserted even is last"
+    match m.get(0)
+        Some(v) =>
+            assert *v == 1, "the reinserted value"
+        None =>
+            assert false, "0 is back"
+    0
+
+# ============================================================================
+# Drop counts
+# ============================================================================
+
+[[test]]
+fn test_indexmap_drop_counts_overwrite_remove_and_map_drop() -> i32
+    g_drops = 0
+    if true
+        var m: IndexMap<i64, Tracked> = indexmap_new<i64, Tracked>()
+        m.insert(1, Tracked { id: 1 })
+        m.insert(2, Tracked { id: 2 })
+        assert g_drops == 0, "the map owns what it holds"
+        m.insert(1, Tracked { id: 3 })
+        assert g_drops == 1, "the overwritten value is dropped"
+        assert m.remove(2), "2 is present"
+        assert g_drops == 2, "the removed value is dropped"
+        assert m.len() == 1, "one live value"
+    assert g_drops == 3, "dropping the map drops the remaining value"
+    0
+
+[[test]]
+fn test_indexmap_compaction_does_not_double_drop() -> i32
+    g_drops = 0
+    if true
+        var m: IndexMap<i64, Tracked> = indexmap_new<i64, Tracked>()
+        for i in 0..8
+            m.insert(i, Tracked { id: i as i32 })
+        assert g_drops == 0, "held by the map"
+        for i in 0..5
+            assert m.remove(i), "each of 0..4 was present"
+        assert g_drops == 5, "each removed value dropped exactly once"
+        assert m.tombstones() == 0, "compaction ran"
+        assert m.len() == 3, "three survivors"
+        # The survivors moved to a fresh dense array; none was dropped.
+        var it: IndexMapIter<i64, Tracked> = m.iter()
+        var expect: i64 = 5
+        loop
+            match it.next()
+                Some(e) =>
+                    assert *e.key == expect, "survivor order"
+                    expect = expect + 1
+                None => break
+        assert expect == 8, "saw 5, 6 and 7"
+        assert g_drops == 5, "compaction moves survivors without dropping"
+    assert g_drops == 8, "the map drop releases the three survivors"
+    0
+
+[[test]]
+fn test_indexmap_clear_drops_every_value() -> i32
+    g_drops = 0
+    if true
+        var m: IndexMap<i64, Tracked> = indexmap_new<i64, Tracked>()
+        m.insert(1, Tracked { id: 1 })
+        m.insert(2, Tracked { id: 2 })
+        m.insert(3, Tracked { id: 3 })
+        m.clear()
+        assert g_drops == 3, "clear drops every value exactly once"
+        assert m.len() == 0, "clear empties the map"
+        m.insert(9, Tracked { id: 9 })
+        assert g_drops == 3, "the reused map owns its new value"
+    assert g_drops == 4, "the reused map drops its value too"
+    0
+
+[[test]]
+fn test_indexmap_shift_remove_drops_each_value_once() -> i32
+    g_drops = 0
+    if true
+        var m: IndexMap<i64, Tracked> = indexmap_new<i64, Tracked>()
+        m.insert(1, Tracked { id: 1 })
+        m.insert(2, Tracked { id: 2 })
+        m.insert(3, Tracked { id: 3 })
+        # Bind the result before matching: ritz0 does not drop a move-only
+        # payload read from a method-call temporary.
+        let removed: Option<Tracked> = m.shift_remove(2)
+        match removed
+            Some(v) =>
+                assert v.id == 2, "the returned value"
+            None =>
+                assert false, "2 is present"
+        var it: IndexMapIter<i64, Tracked> = m.iter()
+        match it.next()
+            Some(e) =>
+                assert *e.key == 1, "1 first"
+            None =>
+                assert false, "not empty"
+        match it.next()
+            Some(e) =>
+                assert *e.key == 3, "3 shifted down"
+            None =>
+                assert false, "two survivors"
+    assert g_drops == 3, "all three values dropped exactly once"
+    0
+
+# ============================================================================
+# StrView keys use the Hash/Eq traits
+# ============================================================================
+
+[[test]]
+fn test_indexmap_strview_keys() -> i32
+    var m: IndexMap<StrView, i64> = indexmap_new<StrView, i64>()
+    m.insert("alpha", 1)
+    m.insert("beta", 2)
+    m.insert("alpha", 11)
+    assert m.len() == 2, "alpha was an update"
+    match m.get("alpha")
+        Some(v) =>
+            assert *v == 11, "the updated value"
+        None =>
+            assert false, "alpha is present"
+    match m.get("gamma")
+        Some(_) =>
+            assert false, "gamma was never inserted"
+        None =>
+            assert true, "gamma is missing"
+    var it: IndexMapIter<StrView, i64> = m.iter()
+    match it.next()
+        Some(e) =>
+            assert e.key.eq("alpha"), "alpha keeps its position"
+        None =>
+            assert false, "not empty"
+    match it.next()
+        Some(e) =>
+            assert e.key.eq("beta"), "beta second"
+        None =>
+            assert false, "beta is present"
+    assert m.remove("alpha"), "alpha is present"
+    assert m.len() == 1, "beta alone remains"
+    0

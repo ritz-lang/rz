@@ -33,8 +33,9 @@ Ritzlib is built on three core principles:
 ### Core and hosted
 
 ritzlib has two layers (AGAST #4119). The **core** (`str`, `strview`, `span`,
-`option`, `result`, `cmp`, `gvec`, `string`, `hashmap`, `memory`, and `fmt.digits`,
-`drop` and `hash`, which they use) builds for a freestanding target, such as a kernel
+`option`, `result`, `cmp`, `gvec`, `string`, `hashmap`, `indexmap`, `memory`,
+and `fmt.digits`, `drop` and `hash`, which they use) builds for a freestanding
+target, such as a kernel
 with no syscalls: no core module imports a module outside the core, so
 `ritzlib.sys` is never in its import closure. Everything else (`sys`, `io`,
 `fs`, `net`, `uring`, `process`, `os.env`, ...) is **hosted**. The list lives
@@ -78,6 +79,7 @@ modules links without sys. A freestanding program defines all three itself.
    - [string](#string) - Owned UTF-8 strings
    - [hashmap](#hashmap) - Hash map for i64 keys
    - [intern](#intern) - Interned strings: `Symbol` and `Interner`
+   - [indexmap](#indexmap) - Insertion-ordered hash map (`IndexMap<K, V>`)
    - [sort](#sort) - Stable in-place sort of a `Vec<T: Ord>`
    - [heap](#heap) - Binary heap priority queue (`BinaryHeap<T: Ord>`)
    - [diff](#diff) - Line diff: edit scripts and unified output
@@ -874,6 +876,73 @@ fn main() -> i32
     if not m.contains(8)
         m[8] = 0
     (m[7] + m[8] - 3) as i32
+```
+
+---
+
+### indexmap
+
+**Module**: `ritzlib.indexmap`
+
+`IndexMap<K: Hash + Eq, V>` is a hash map that iterates in insertion order,
+like Python's `dict` and JavaScript's `Map`. It uses CPython 3.6+'s compact
+layout: a dense `Vec` of `(hash, key, value)` entries in insertion order, and
+a sparse power-of-2 index table of open-addressed slots pointing into it.
+`K` needs `Hash` and `Eq` from `ritzlib.hash`, as `HashMap<K, V>`'s does.
+
+An update or a re-insert of a present key keeps its position and drops the
+old value. `remove` is the O(1) removal: it marks a tombstone so the order
+and positions of the other keys are unchanged. Once tombstones pass half the
+dense entries the map compacts automatically, moving the live entries into a
+fresh array and rebuilding the index. `shift_remove` instead returns the value
+and shifts the later entries down (O(n)); the order is kept but later entries
+change position. The map is move-only and drops the keys and values it still
+holds at scope end.
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `indexmap_new<K, V>` | `fn() -> IndexMap<K, V>` | Create with 8 index slots |
+| `indexmap_with_cap<K, V>` | `fn(cap: i64) -> IndexMap<K, V>` | Create with at least `cap` slots, rounded up to a power of 2 |
+
+Operations are methods:
+
+| Method | Signature | Description |
+|--------|-----------|-------------|
+| `m.insert(key, value)` | `fn(key: K, value: V)` | Insert, or update in place (a present key keeps its position) |
+| `m.get(key)` | `fn(key: K) -> Option<@V>` | The value, lent, or `None` |
+| `m.get_mut(key)` | `fn(key: K) -> Option<@&V>` | The value, borrowed in place, or `None` |
+| `m.contains(key)` | `fn(key: K) -> bool` | Whether the key is present |
+| `m.remove(key)` | `fn(key: K) -> bool` | Remove key, leaving a tombstone (true if it was there) |
+| `m.shift_remove(key)` | `fn(key: K) -> Option<V>` | Remove key and return its value, shifting later entries down |
+| `m.get_index(i)` | `fn(i: i64) -> Option<IndexEntryRef<K, V>>` | The i-th live entry in insertion order, or `None` |
+| `m.iter()` | `fn() -> IndexMapIter<K, V>` | A walk over the live entries, oldest first |
+| `m.len()` | `fn() -> i64` | The number of live keys |
+| `m.is_empty()` | `fn() -> bool` | Whether the map holds no key |
+| `m.cap()` | `fn() -> i64` | The number of index slots (a power of 2) |
+| `m.tombstones()` | `fn() -> i64` | Removed dense entries awaiting compaction |
+| `m.clear()` | `fn()` | Remove and drop every key and value, keeping the buffers |
+
+Iteration returns an `IndexEntryRef<K, V>` whose `key` and `value` are shared
+references into the map; they are valid until the map is mutated. The
+compiler does not track that borrow, so finish a walk before inserting or
+removing.
+
+```ritz
+import ritzlib.indexmap
+import ritzlib.option
+
+fn main() -> i32
+    var m: IndexMap<i64, i64> = indexmap_new<i64, i64>()
+    m.insert(10, 1)
+    m.insert(20, 2)
+    m.insert(10, 11)            # keeps 10's position, value becomes 11
+    var it: IndexMapIter<i64, i64> = m.iter()
+    var sum: i64 = 0
+    loop
+        match it.next()
+            Some(e) => sum = sum + *e.key + *e.value
+            None => break
+    (sum - 43) as i32           # (10 + 11) + (20 + 2)
 ```
 
 ---

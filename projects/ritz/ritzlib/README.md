@@ -95,6 +95,7 @@ pub fn main() -> i32
 | `hash.ritz` | `ritzlib.hash` | Hashing utilities |
 | `hashmap.ritz` | `ritzlib.hashmap` | Hash maps: HashMap<K, V>, and HashMapI64 |
 | `heap.ritz` | `ritzlib.heap` | Binary heap priority queue (BinaryHeap<T: Ord>) |
+| `indexmap.ritz` | `ritzlib.indexmap` | Insertion-ordered hash map, IndexMap<K, V> |
 | `intern.ritz` | `ritzlib.intern` | Interned strings: Symbol and Interner |
 | `io.ritz` | `ritzlib.io` | High-level I/O functions |
 | `iovec.ritz` | `ritzlib.iovec` | Vectored I/O for scatter/gather writes |

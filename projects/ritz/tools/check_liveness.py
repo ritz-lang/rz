@@ -83,6 +83,9 @@ RITZLIB_ALLOWLIST = {
     "intern.ritz": "the string interner for z8 identifiers and Rythoz names "
                    "(AGAST #5206, epic #5183); its first production importer "
                    "lands with z8",
+    "indexmap.ritz": "the insertion-ordered map for Deckard's config and "
+                     "Buddhafinger's registers (#5207); its first production "
+                     "importer lands with them",
 }
 
 # A `.ritz` file with one of these as a directory component, or named test_*,

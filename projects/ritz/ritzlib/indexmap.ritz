@@ -1,0 +1,425 @@
+# ritzlib/indexmap.ritz - Insertion-ordered hash map, IndexMap<K, V>
+#
+# Python's dict and JavaScript's Map iterate in insertion order. IndexMap does
+# the same: `insert`, `get`, `remove`, `iter` and `get_index` behave like
+# `HashMap<K, V>` (hashmap.ritz) except that the entries come back in the order
+# their keys were first inserted, and re-inserting or updating a present key
+# keeps its position.
+#
+# Layout is CPython 3.6+'s compact dict (LANGUAGE_SPEC §11.5): a dense `Vec` of
+# (hash, key, value) entries in insertion order, and a sparse power-of-2 index
+# table of open-addressed slots holding dense positions (0 empty, -1 deleted,
+# `pos + 1` otherwise).  A removal clears the index slot and marks the dense
+# entry a tombstone, so the remaining entries keep their order and positions;
+# once tombstones are more than COMPACT_PERCENT of the dense entries the map
+# compacts, moving the live entries into a fresh dense array and rebuilding the
+# index (remove and insert stay amortised O(1)).
+#
+# Hashing goes through ritzlib's `Hash` and `Eq` traits (hash.ritz), so a key
+# type implements them once and works here and in HashMap<K, V>.
+#
+# Usage:
+#   var m: IndexMap<StrView, i64> = indexmap_new<StrView, i64>()
+#   m.insert("one", 1)
+#   m.insert("two", 2)
+#   m.insert("one", 10)        # "one" keeps its position, value becomes 10
+#   match m.get("one")
+#       Some(v) => *v          # 10
+#       None => 0
+#   var it: IndexMapIter<StrView, i64> = m.iter()
+#   loop
+#       match it.next()
+#           Some(e) => e.key        # "one", then "two"
+#           None => break
+
+import ritzlib.gvec       # Vec<T>, the dense entries and the index table
+import ritzlib.hash       # Hash, Eq: what a key must implement
+import ritzlib.option     # Option<T>: get, get_mut, get_index, iter
+import ritzlib.ptr        # ptr_read: move an entry out for compaction/removal
+
+# A fresh index table has this many slots, rounded up to a power of 2.
+const INDEXMAP_MIN_CAP: i64 = 8
+
+# Compact once tombstones exceed this percentage of the dense entries, so a
+# delete-heavy map does not keep walking dead slots forever.
+const COMPACT_PERCENT: i64 = 50
+
+# Index-table slot values.  A live slot is `dense_position + 1`; these two are
+# the hole markers a probe steps over or reuses.
+const INDEX_EMPTY: i64 = 0
+const INDEX_DELETED: i64 = -1
+
+# Whether a dense entry still holds a key.  Removal leaves a tombstone rather
+# than shifting, so every other entry keeps its dense position and order.
+enum EntryState
+    Live
+    Removed
+
+# One dense entry: the cached hash, the key and value, and its liveness.  The
+# dense Vec is the insertion order; the index table points into it.
+struct IndexEntry<K, V>
+    hash: u64
+    key: K
+    value: V
+    state: EntryState
+
+# A hash map that iterates in insertion order.  Move-only: dropping it drops
+# the keys and values it still holds.  `K` needs `Hash + Eq`, as HashMap<K, V>'s
+# does.
+pub struct IndexMap<K: Hash + Eq, V>
+    entries: Vec<IndexEntry<K, V>>  # Dense, insertion order; Removed marks a tombstone
+    index: Vec<i64>                 # Sparse open-addressed table of dense positions
+    len: i64                        # Live entries
+    tombstones: i64                 # Removed dense entries
+    index_tombs: i64                # Deleted slots in `index`
+
+# A shared view of one entry's key and value, as `iter` and `get_index` return
+# them.  The references borrow the map and are valid until it is mutated.
+pub struct IndexEntryRef<K, V>
+    key: @K
+    value: @V
+
+# An insertion-order walk over an IndexMap.  Borrows the map by convention: it
+# holds a shared reference and reads the dense array live, so finish the walk
+# before inserting or removing (the compiler does not enforce that here).
+pub struct IndexMapIter<K: Hash + Eq, V>
+    map: @IndexMap<K, V>
+    pos: i64
+
+# ============================================================================
+# Construction
+# ============================================================================
+
+# An empty map with INDEXMAP_MIN_CAP index slots.
+pub fn indexmap_new<K: Hash + Eq, V>() -> IndexMap<K, V>
+    return indexmap_with_cap<K, V>(INDEXMAP_MIN_CAP)
+
+# An empty map whose index table has at least `cap` slots, rounded up to a
+# power of 2 and never below INDEXMAP_MIN_CAP.
+pub fn indexmap_with_cap<K: Hash + Eq, V>(cap: i64) -> IndexMap<K, V>
+    var n: i64 = INDEXMAP_MIN_CAP
+    while n < cap
+        n *= 2
+    return IndexMap<K, V> {
+        entries: vec_new<IndexEntry<K, V>>(),
+        index: vec_zeroed<i64>(n),
+        len: 0,
+        tombstones: 0,
+        index_tombs: 0,
+    }
+
+# ============================================================================
+# Release
+# ============================================================================
+
+# Dropping an IndexMap drops the keys and values it still holds (its Vec fields
+# then free their buffers).
+impl<K: Hash + Eq, V> Drop for IndexMap<K, V>
+    fn drop(self: @&IndexMap<K, V>)
+        self.clear()
+
+# ============================================================================
+# Reading
+# ============================================================================
+
+impl<K: Hash + Eq, V> IndexMap<K, V>
+    # The number of live keys.
+    pub fn len(self: @IndexMap<K, V>) -> i64
+        return self.len
+
+    # True when the map holds no live key.  May be true while tombstones remain.
+    pub fn is_empty(self: @IndexMap<K, V>) -> bool
+        return self.len == 0
+
+    # The number of slots in the index table, a power of 2.
+    pub fn cap(self: @IndexMap<K, V>) -> i64
+        return self.index.len
+
+    # The number of removed dense entries still awaiting compaction.  Normally
+    # below COMPACT_PERCENT of the dense entries; at most one removal can leave
+    # it there before the next insertion compacts.
+    pub fn tombstones(self: @IndexMap<K, V>) -> i64
+        return self.tombstones
+
+    # The value for `key`, lent, or None when the key is missing.  The map
+    # keeps ownership; the reference is valid until the map is mutated.  This
+    # works for a copy type and a move-only V alike.
+    pub fn get(self: @IndexMap<K, V>, key: K) -> Option<@V>
+        let pos: i64 = match self.find(@key)
+            Some(p) => p
+            None => return None
+        let e: *IndexEntry<K, V> = self.entries.data + pos
+        return Some(@e.value)
+
+    # A borrowed value for `key` to change in place, or None when the key is
+    # missing.  The map keeps ownership; the reference is valid until the map
+    # is mutated.
+    pub fn get_mut(self: @&IndexMap<K, V>, key: K) -> Option<@&V>
+        let pos: i64 = match self.find(@key)
+            Some(p) => p
+            None => return None
+        let e: *IndexEntry<K, V> = self.entries.data + pos
+        return Some(@&e.value)
+
+    # True when `key` is present.
+    pub fn contains(self: @IndexMap<K, V>, key: K) -> bool
+        match self.find(@key)
+            Some(_) => true
+            None => false
+
+    # The i-th live entry in insertion order, or None past the end or when `i`
+    # is negative.  Skips tombstones, so `get_index(0)` is the oldest key still
+    # present and `get_index(len - 1)` the newest.  O(dense entries) per call:
+    # `iter` walks the whole map in one pass.
+    pub fn get_index(self: @IndexMap<K, V>, i: i64) -> Option<IndexEntryRef<K, V>>
+        if i < 0
+            return None
+        var seen: i64 = 0
+        for pos in 0..self.entries.len
+            let e: *IndexEntry<K, V> = self.entries.data + pos
+            if e.state == EntryState.Live
+                if seen == i
+                    return Some(IndexEntryRef<K, V> { key: @e.key, value: @e.value })
+                seen = seen + 1
+        return None
+
+    # A walk over the live entries, oldest key first.  Borrows the map; see
+    # IndexMapIter.
+    pub fn iter(self: @IndexMap<K, V>) -> IndexMapIter<K, V>
+        return IndexMapIter<K, V> { map: self, pos: 0 }
+
+# ============================================================================
+# Writing
+# ============================================================================
+
+impl<K: Hash + Eq, V> IndexMap<K, V>
+    # Insert `key` with `value`.  A key already present keeps its position and
+    # its old value is dropped; a new key is appended at the end.  Does nothing
+    # if the table cannot be allocated.
+    pub fn insert(self: @&IndexMap<K, V>, key: K, value: V)
+        if self.index.len == 0
+            self.grow_index()
+            if self.index.len == 0
+                return
+        # Keep live plus deleted index slots at most 75% of the table.
+        if (self.len + self.index_tombs + 1) * 100 / self.index.len > 75
+            self.grow_index()
+        if self.tombstones > 0 and self.tombstones * 100 > self.entries.len * COMPACT_PERCENT
+            self.compact()
+
+        let hash: u64 = key.hash()
+        let slot: i64 = match self.find_slot(@key, hash)
+            Some(s) => s
+            None => return
+        let table: *i64 = self.index.data
+        let mark: i64 = *(table + slot)
+        if mark > 0
+            let e: *IndexEntry<K, V> = self.entries.data + (mark - 1)
+            # The store through the pointer does not drop the old value; move
+            # it out so it is released here.
+            let old: V = ptr_read<V>(@e.value)
+            e.value = value
+            return
+
+        if not self.entries.push(IndexEntry<K, V> {
+            hash: hash, key: key, value: value, state: EntryState.Live })
+            return
+        let pos: i64 = self.entries.len - 1
+        if mark == INDEX_DELETED
+            self.index_tombs = self.index_tombs - 1
+        *(table + slot) = pos + 1
+        self.len = self.len + 1
+
+    # Remove `key` and drop its key and value, keeping the order of the rest.
+    # Its dense entry becomes a tombstone and its index slot a hole, so later
+    # keys keep their positions; true if the key was there.
+    pub fn remove(self: @&IndexMap<K, V>, key: K) -> bool
+        let pos: i64 = match self.find(@key)
+            Some(p) => p
+            None => return false
+        self.remove_at(pos)
+        return true
+
+    # Remove `key` and return its value, shifting the later entries down.  The
+    # insertion order is kept, but every entry after `key` moves one position
+    # down; O(n) because the index is rebuilt.  None when the key is missing.
+    # `remove` is the O(1) alternative that leaves a tombstone instead.
+    pub fn shift_remove(self: @&IndexMap<K, V>, key: K) -> Option<V>
+        let pos: i64 = match self.find(@key)
+            Some(p) => p
+            None => return None
+        let e: *IndexEntry<K, V> = self.entries.data + pos
+        let value: V = ptr_read<V>(@e.value)
+        let gone_key: K = ptr_read<K>(@e.key)
+        let count: i64 = self.entries.len
+        var i: i64 = pos
+        while i + 1 < count
+            *(self.entries.data + i) = ptr_read<IndexEntry<K, V>>(self.entries.data + i + 1)
+            i = i + 1
+        self.entries.len = self.entries.len - 1
+        self.len = self.len - 1
+        # Every dense position after pos changed, so rebuild from scratch.
+        self.reindex()
+        return Some(value)
+
+    # Remove every key and value, keeping the allocated buffers.
+    pub fn clear(self: @&IndexMap<K, V>)
+        for pos in 0..self.entries.len
+            let e: *IndexEntry<K, V> = self.entries.data + pos
+            if e.state == EntryState.Live
+                let gone_key: K = ptr_read<K>(@e.key)
+                let gone_value: V = ptr_read<V>(@e.value)
+                e.state = EntryState.Removed
+        self.entries.clear()
+        self.len = 0
+        self.tombstones = 0
+        self.reindex()
+
+    # Move the live entries into a fresh dense array, discarding the
+    # tombstones, and rebuild the index.  Called automatically when tombstones
+    # pass COMPACT_PERCENT of the dense entries.
+    fn compact(self: @&IndexMap<K, V>)
+        var fresh: Vec<IndexEntry<K, V>> = vec_with_cap<IndexEntry<K, V>>(self.len)
+        for pos in 0..self.entries.len
+            let e: *IndexEntry<K, V> = self.entries.data + pos
+            if e.state == EntryState.Live
+                fresh.push(IndexEntry<K, V> {
+                    hash: e.hash,
+                    key: ptr_read<K>(@e.key),
+                    value: ptr_read<V>(@e.value),
+                    state: EntryState.Live })
+        # The old buffer holds only moved-from and already-dropped slots, so
+        # free it without dropping its elements.
+        self.entries.deinit()
+        self.entries = fresh
+        self.tombstones = 0
+        self.reindex()
+
+    # Remove the live entry at dense position `pos`, dropping its key and value
+    # and compacting if tombstones now dominate.
+    fn remove_at(self: @&IndexMap<K, V>, pos: i64)
+        let e: *IndexEntry<K, V> = self.entries.data + pos
+        let hash: u64 = e.hash
+        let gone_key: K = ptr_read<K>(@e.key)
+        let gone_value: V = ptr_read<V>(@e.value)
+        e.state = EntryState.Removed
+        self.len = self.len - 1
+        self.tombstones = self.tombstones + 1
+        self.mark_deleted(pos, hash)
+        if self.tombstones * 100 > self.entries.len * COMPACT_PERCENT
+            self.compact()
+
+    # The dense position holding `key`, or None.  Probes the index table from
+    # the key's home slot, stopping at the first empty one and stepping over
+    # deleted ones.
+    fn find(self: @IndexMap<K, V>, key: @K) -> Option<i64>
+        let cap: i64 = self.index.len
+        if cap == 0
+            return None
+        let hash: u64 = key.hash()
+        let mask: i64 = cap - 1
+        let table: *i64 = self.index.data
+        var idx: i64 = (hash as i64) & mask
+        for i in 0..cap
+            let mark: i64 = *(table + idx)
+            if mark == INDEX_EMPTY
+                return None
+            if mark != INDEX_DELETED
+                let e: *IndexEntry<K, V> = self.entries.data + (mark - 1)
+                if e.state == EntryState.Live and e.hash == hash and e.key.equals(key)
+                    return Some(mark - 1)
+            idx = (idx + 1) & mask
+        return None
+
+    # The index slot insert writes `key` to: the key's own slot when present,
+    # else the first deleted slot on its probe chain, else the empty slot that
+    # ends it.  None if the table has none (it is grown first).
+    fn find_slot(self: @IndexMap<K, V>, key: @K, hash: u64) -> Option<i64>
+        let cap: i64 = self.index.len
+        if cap == 0
+            return None
+        let mask: i64 = cap - 1
+        let table: *i64 = self.index.data
+        var idx: i64 = (hash as i64) & mask
+        var first_deleted: i64 = -1
+        for i in 0..cap
+            let mark: i64 = *(table + idx)
+            if mark == INDEX_EMPTY
+                if first_deleted >= 0
+                    return Some(first_deleted)
+                return Some(idx)
+            if mark == INDEX_DELETED
+                if first_deleted < 0
+                    first_deleted = idx
+            else
+                let e: *IndexEntry<K, V> = self.entries.data + (mark - 1)
+                if e.state == EntryState.Live and e.hash == hash and e.key.equals(key)
+                    return Some(idx)
+            idx = (idx + 1) & mask
+        if first_deleted < 0
+            return None
+        return Some(first_deleted)
+
+    # Turn the index slot pointing at dense position `pos` into a hole.
+    fn mark_deleted(self: @&IndexMap<K, V>, pos: i64, hash: u64)
+        let cap: i64 = self.index.len
+        if cap == 0
+            return
+        let mask: i64 = cap - 1
+        let table: *i64 = self.index.data
+        var idx: i64 = (hash as i64) & mask
+        for i in 0..cap
+            let mark: i64 = *(table + idx)
+            if mark == pos + 1
+                *(table + idx) = INDEX_DELETED
+                self.index_tombs = self.index_tombs + 1
+                return
+            if mark == INDEX_EMPTY
+                return
+            idx = (idx + 1) & mask
+
+    # Double the index table and reinsert every live entry.  Keeps the old
+    # table if the new one cannot be allocated.
+    fn grow_index(self: @&IndexMap<K, V>)
+        var cap: i64 = self.index.len * 2
+        if cap < INDEXMAP_MIN_CAP
+            cap = INDEXMAP_MIN_CAP
+        var fresh: Vec<i64> = vec_zeroed<i64>(cap)
+        if fresh.len == 0
+            return
+        self.index = fresh
+        self.reindex()
+
+    # Empty the index table and place every live dense entry again.  Called
+    # after growing, compacting, clearing and shifting.
+    fn reindex(self: @&IndexMap<K, V>)
+        let cap: i64 = self.index.len
+        if cap == 0
+            return
+        let table: *i64 = self.index.data
+        for i in 0..cap
+            *(table + i) = INDEX_EMPTY
+        self.index_tombs = 0
+        let mask: i64 = cap - 1
+        for pos in 0..self.entries.len
+            let e: *IndexEntry<K, V> = self.entries.data + pos
+            if e.state == EntryState.Live
+                var idx: i64 = (e.hash as i64) & mask
+                while *(table + idx) != INDEX_EMPTY
+                    idx = (idx + 1) & mask
+                *(table + idx) = pos + 1
+
+# ============================================================================
+# Iteration
+# ============================================================================
+
+impl<K: Hash + Eq, V> IndexMapIter<K, V>
+    # The next live entry, oldest first, or None at the end.  The references
+    # borrow the map; a mutation before the walk ends invalidates them.
+    pub fn next(self: @&IndexMapIter<K, V>) -> Option<IndexEntryRef<K, V>>
+        while self.pos < self.map.entries.len
+            let e: *IndexEntry<K, V> = self.map.entries.data + self.pos
+            self.pos = self.pos + 1
+            if e.state == EntryState.Live
+                return Some(IndexEntryRef<K, V> { key: @e.key, value: @e.value })
+        return None
