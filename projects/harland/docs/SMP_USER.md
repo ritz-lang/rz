@@ -95,6 +95,7 @@ The dispatch table gets a per-syscall flag, `SYS_LOCAL`. On the BSP every syscal
 | CapInfo, CapCheck, CapDerive | its own cap table |
 | Mmap, Munmap | its own PML4, and frames from its CPU's cache. Only the CPU the process is on loads that PML4 (§3) |
 | DebugPrint | `klog_lock` |
+| GetRandom (232) | its CPU's own CSPRNG state and the caller's own buffer (#5121) |
 | Smp (254) | the #4192 self-test barrier. Every CPU is spinning in that handler, the BSP included, so a forwarded call would never be served (the survey's point 1) |
 | SmpUserLocal (252) | the smp-user boot test's local half (§6): it bumps only its CPU's own counter. Its forwarded twin, SmpUser (253), bumps a BSP-owned one |
 

@@ -140,6 +140,9 @@ ABI = {
     # DrvIrqWait, in one call, as seL4's ReplyRecv (#4876, RING1_DRIVER.md
     # "Wait and notify").
     "DrvNotifyWait": 231,
+    # GetRandom (232): the calling CPU's CSPRNG into the caller's buffer
+    # (#5121). Errno.Again when the CPU has neither RDSEED nor RDRAND.
+    "GetRandom": 232,
     "Smp": 254,
     # The smp-user boot test (AGAST #4881): one forwarded, one SYS_LOCAL.
     "SmpUser": 253, "SmpUserLocal": 252,
@@ -162,6 +165,7 @@ DISPATCHED = {
     "Stat", "Fstat", "SmpUser", "SmpUserLocal", "Getdents64",
     "Rmdir", "Unlink", "Pipe", "SpawnIo",
     "WaitNohang", "Kill", "Nanosleep", "ClockGettime", "Rename",
+    "GetRandom",
 }
 
 
@@ -400,8 +404,21 @@ def _ritzlib_harland_numbers(src):
 
 
 def _variant(sys_name):
-    """SYS_SPAWN_ARGS -> SpawnArgs: the Syscall variant a ritzlib constant names."""
-    return "".join(w.capitalize() for w in sys_name[len("SYS_"):].split("_"))
+    """SYS_SPAWN_ARGS -> SpawnArgs: the Syscall variant a ritzlib constant names.
+
+    A constant whose variant spells a word in CamelCase (SYS_GETRANDOM ->
+    GetRandom, the Linux call's own spelling) matches case-insensitively.
+    """
+    words = sys_name[len("SYS_"):].split("_")
+    guess = "".join(w.capitalize() for w in words)
+    enum = _kernel_enum()
+    if guess in enum:
+        return guess
+    key = "".join(words).lower()
+    for name in enum:
+        if name.lower() == key:
+            return name
+    return guess
 
 
 def test_ritzlib_harland_numbers_match_kernel():
@@ -441,7 +458,7 @@ def test_every_declared_syscall_is_dispatched():
 SYS_LOCAL_ALLOWLIST = {
     "Getpid", "Yield", "ShmWait", "ShmNotify", "DrvIrqWait", "DrvNotifyWait",
     "CapInfo", "CapCheck", "CapDerive", "Mmap", "Munmap", "DebugPrint", "Smp",
-    "SmpUserLocal",
+    "SmpUserLocal", "GetRandom",
 }
 
 

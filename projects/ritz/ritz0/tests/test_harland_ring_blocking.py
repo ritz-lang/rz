@@ -72,6 +72,9 @@ BLOCKING = {"netd": "DrvNotifyWait"}
 NON_BLOCKING = {
     "Yield", "ShmNotify", "ShmMap", "DrvMmioMap", "DrvDmaAlloc", "DrvDmaFree",
     "Mmap", "Munmap", "NetPublish", "NetInfo", "CapRevoke", "Exit", "Write",
+    # GetRandom: the per-CPU CSPRNG fills the caller's buffer and returns;
+    # a CPU with no hardware entropy answers Errno.Again (never parks).
+    "GetRandom",
 }
 ALLOWED = NON_BLOCKING | {"DrvNotifyWait"}
 

@@ -1862,6 +1862,32 @@ fn read_if_present(path: StrView) -> i32
 
 ---
 
+### random
+
+**Module**: `ritzlib.random`
+
+The OS CSPRNG, as a `Result`: Linux's `getrandom(2)`, or Harland's GetRandom
+(232), the kernel's per-CPU ChaCha20 CSPRNG. Use it for query IDs, source
+ports, keys and nonces; never for a seed an attacker may observe.
+
+```ritz
+import ritzlib.random
+
+# Fill a 32-byte seed. On Harland Ok writes all 32; Again means this CPU
+# has no RDSEED/RDRAND, and the kernel would not return weak bytes.
+fn read_seed() -> i32
+    var seed: [32]u8 = [0; 32]
+    match getrandom(@seed)
+        Ok(_) => 0
+        Err(_) => 1
+```
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `getrandom` | `fn(buf: Span<u8>) -> Result<u64, Errno>` | Fill `buf` from the OS CSPRNG; `Ok(bytes)`, or `Err(errno)`. Harland's `Again` means the CPU has no RDSEED/RDRAND: the kernel refuses weak bytes. A Linux short read is possible; Harland fills all of `buf` |
+
+---
+
 ### fs
 
 **Module**: `ritzlib.fs`

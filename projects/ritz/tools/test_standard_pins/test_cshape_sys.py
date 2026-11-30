@@ -23,7 +23,9 @@ pytestmark = pytest.mark.unit
 
 RITZ_ROOT = Path(__file__).resolve().parent.parent.parent
 
-PINS = {"out-param": (0, 9), "status-return": (0, 71)}
+# sys_getrandom (#5121) is one more sys_* raw pair: bytes-or--errno from the
+# kernel ABI, wrapped as Result by ritzlib.random.getrandom.
+PINS = {"out-param": (0, 9), "status-return": (0, 72)}
 
 
 def test_sys_c_shapes_only_go_down():
