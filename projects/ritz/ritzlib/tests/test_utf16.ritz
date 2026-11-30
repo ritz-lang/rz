@@ -1,0 +1,525 @@
+# Tests for ritzlib/utf16.ritz: UTF-16 units, lone surrogates and WTF-8.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String }
+import ritzlib.utf16
+
+const GENERATED_ROUNDS: i64 = 256
+
+# The encoding of `cp`, for a test that expects it to be a code point.
+[[test_helper]]
+fn encoded(cp: u32) -> Utf16Encoded
+    match utf16_encode_cp(cp)
+        Some(e) => e
+        None =>
+            assert false, "this value is a code point"
+            Utf16Encoded { first: 0, second: 0, len: 0 }
+
+# True when `cp` is refused as not a code point.
+[[test_helper]]
+fn not_a_code_point(cp: u32) -> bool
+    match utf16_encode_cp(cp)
+        Some(_) => false
+        None => true
+
+# True when the two unit runs hold the same units.
+[[test_helper]]
+fn same_units(got: [u16], want: [u16]) -> bool
+    if got.len != want.len
+        return false
+    for i in 0..want.len
+        if got[i] != want[i]
+            return false
+    true
+
+# True when the two byte runs hold the same bytes.
+[[test_helper]]
+fn same_bytes(got: [u8], want: [u8]) -> bool
+    if got.len != want.len
+        return false
+    for i in 0..want.len
+        if got[i] != want[i]
+            return false
+    true
+
+# The error those bytes decode to, for a test that expects malformed WTF-8.
+[[test_helper]]
+fn wtf8_error(bytes: [u8]) -> Wtf8Error
+    match wtf8_to_utf16(bytes)
+        Ok(_) =>
+            assert false, "these bytes are not WTF-8"
+            Wtf8Error.Truncated(0)
+        Err(e) => e
+
+[[test_helper]]
+fn is_truncated(e: Wtf8Error, index: i64) -> bool
+    match e
+        Wtf8Error.Truncated(at) => at == index
+        Wtf8Error.UnexpectedByte(_, _) => false
+        Wtf8Error.Overlong(_) => false
+        Wtf8Error.AboveMax(_) => false
+
+[[test_helper]]
+fn is_unexpected(e: Wtf8Error, index: i64, byte: u8) -> bool
+    match e
+        Wtf8Error.Truncated(_) => false
+        Wtf8Error.UnexpectedByte(at, got) => at == index and got == byte
+        Wtf8Error.Overlong(_) => false
+        Wtf8Error.AboveMax(_) => false
+
+[[test_helper]]
+fn is_overlong(e: Wtf8Error, index: i64) -> bool
+    match e
+        Wtf8Error.Truncated(_) => false
+        Wtf8Error.UnexpectedByte(_, _) => false
+        Wtf8Error.Overlong(at) => at == index
+        Wtf8Error.AboveMax(_) => false
+
+[[test_helper]]
+fn is_above_max(e: Wtf8Error, index: i64) -> bool
+    match e
+        Wtf8Error.Truncated(_) => false
+        Wtf8Error.UnexpectedByte(_, _) => false
+        Wtf8Error.Overlong(_) => false
+        Wtf8Error.AboveMax(at) => at == index
+
+# ============================================================================
+# Code point <-> UTF-16 units
+# ============================================================================
+
+[[test]]
+fn test_utf16_encode_cp_bmp_is_one_unit() -> i32
+    let nul: Utf16Encoded = encoded(0)
+    assert nul.first == 0 and nul.len == 1
+    let a: Utf16Encoded = encoded(0x41)
+    assert a.first == 0x41 and a.len == 1
+    let last_before: Utf16Encoded = encoded(0xD7FF)
+    assert last_before.first == 0xD7FF and last_before.len == 1
+    let first_after: Utf16Encoded = encoded(0xE000)
+    assert first_after.first == 0xE000 and first_after.len == 1
+    let top: Utf16Encoded = encoded(0xFFFF)
+    assert top.first == 0xFFFF and top.len == 1
+    0
+
+[[test]]
+fn test_utf16_encode_cp_astral_is_a_pair() -> i32
+    let first: Utf16Encoded = encoded(0x10000)
+    assert first.first == 0xD800 and first.second == 0xDC00 and first.len == 2
+    let clef: Utf16Encoded = encoded(0x1D11E)
+    assert clef.first == 0xD834 and clef.second == 0xDD1E and clef.len == 2
+    let top: Utf16Encoded = encoded(0x10FFFF)
+    assert top.first == 0xDBFF and top.second == 0xDFFF and top.len == 2
+    0
+
+[[test]]
+fn test_utf16_encode_cp_refuses_non_code_points() -> i32
+    assert not_a_code_point(0xD800), "the first high surrogate"
+    assert not_a_code_point(0xDBFF), "the last high surrogate"
+    assert not_a_code_point(0xDC00), "the first low surrogate"
+    assert not_a_code_point(0xDFFF), "the last low surrogate"
+    assert not_a_code_point(0x110000), "one past U+10FFFF"
+    0
+
+[[test]]
+fn test_utf16_unit_at_reads_bmp_code_points() -> i32
+    let a: [1]u16 = [0x61]
+    match utf16_unit_at(@a, 0)
+        Utf16Unit.CodePoint(cp, len) =>
+            assert cp == 0x61 and len == 1
+        Utf16Unit.LoneSurrogate(_) =>
+            assert false, "a is a code point"
+    let euro: [1]u16 = [0x20AC]
+    match utf16_unit_at(@euro, 0)
+        Utf16Unit.CodePoint(cp, len) =>
+            assert cp == 0x20AC and len == 1
+        Utf16Unit.LoneSurrogate(_) =>
+            assert false, "the euro sign is a code point"
+    0
+
+[[test]]
+fn test_utf16_unit_at_combines_valid_pairs() -> i32
+    let clef: [2]u16 = [0xD834, 0xDD1E]
+    match utf16_unit_at(@clef, 0)
+        Utf16Unit.CodePoint(cp, len) =>
+            assert cp == 0x1D11E and len == 2
+        Utf16Unit.LoneSurrogate(_) =>
+            assert false, "the clef is a surrogate pair"
+    let first: [2]u16 = [0xD800, 0xDC00]
+    match utf16_unit_at(@first, 0)
+        Utf16Unit.CodePoint(cp, len) =>
+            assert cp == 0x10000 and len == 2
+        Utf16Unit.LoneSurrogate(_) =>
+            assert false, "U+10000 is a surrogate pair"
+    let top: [2]u16 = [0xDBFF, 0xDFFF]
+    match utf16_unit_at(@top, 0)
+        Utf16Unit.CodePoint(cp, len) =>
+            assert cp == 0x10FFFF and len == 2
+        Utf16Unit.LoneSurrogate(_) =>
+            assert false, "U+10FFFF is a surrogate pair"
+    0
+
+[[test]]
+fn test_utf16_unit_at_reports_every_lone_surrogate() -> i32
+    let high: [1]u16 = [0xD800]
+    match utf16_unit_at(@high, 0)
+        Utf16Unit.CodePoint(_, _) =>
+            assert false, "D800 alone is a lone surrogate"
+        Utf16Unit.LoneSurrogate(unit) =>
+            assert unit == 0xD800
+    let last_high: [1]u16 = [0xDBFF]
+    match utf16_unit_at(@last_high, 0)
+        Utf16Unit.CodePoint(_, _) =>
+            assert false, "DBFF alone is a lone surrogate"
+        Utf16Unit.LoneSurrogate(unit) =>
+            assert unit == 0xDBFF
+    let low: [1]u16 = [0xDC00]
+    match utf16_unit_at(@low, 0)
+        Utf16Unit.CodePoint(_, _) =>
+            assert false, "DC00 alone is a lone surrogate"
+        Utf16Unit.LoneSurrogate(unit) =>
+            assert unit == 0xDC00
+    let last_low: [1]u16 = [0xDFFF]
+    match utf16_unit_at(@last_low, 0)
+        Utf16Unit.CodePoint(_, _) =>
+            assert false, "DFFF alone is a lone surrogate"
+        Utf16Unit.LoneSurrogate(unit) =>
+            assert unit == 0xDFFF
+    let high_then_a: [2]u16 = [0xD800, 0x41]
+    match utf16_unit_at(@high_then_a, 0)
+        Utf16Unit.CodePoint(_, _) =>
+            assert false, "a high surrogate and A are not a pair"
+        Utf16Unit.LoneSurrogate(unit) =>
+            assert unit == 0xD800
+    let low_then_high: [2]u16 = [0xDC00, 0xD800]
+    match utf16_unit_at(@low_then_high, 0)
+        Utf16Unit.CodePoint(_, _) =>
+            assert false, "a low surrogate starts no pair"
+        Utf16Unit.LoneSurrogate(unit) =>
+            assert unit == 0xDC00
+    let pair: [2]u16 = [0xD834, 0xDD1E]
+    match utf16_unit_at(@pair, 1)
+        Utf16Unit.CodePoint(_, _) =>
+            assert false, "the second unit of a pair is not a pair start"
+        Utf16Unit.LoneSurrogate(unit) =>
+            assert unit == 0xDD1E
+    0
+
+# ============================================================================
+# UTF-8 text <-> UTF-16 units
+# ============================================================================
+
+[[test]]
+fn test_utf8_to_utf16_converts_text() -> i32
+    let a: Vec<u16> = utf8_to_utf16("a")
+    let wa: [1]u16 = [0x61]
+    assert same_units(span_from_vec<u16>(@a), @wa), "a"
+    let euro: Vec<u16> = utf8_to_utf16("€")
+    let we: [1]u16 = [0x20AC]
+    assert same_units(span_from_vec<u16>(@euro), @we), "the euro sign"
+    let clef: Vec<u16> = utf8_to_utf16("𝄞")
+    let wc: [2]u16 = [0xD834, 0xDD1E]
+    assert same_units(span_from_vec<u16>(@clef), @wc), "the clef"
+    let mixed: Vec<u16> = utf8_to_utf16("aé€𝄞")
+    let wm: [5]u16 = [0x61, 0xE9, 0x20AC, 0xD834, 0xDD1E]
+    assert same_units(span_from_vec<u16>(@mixed), @wm), "mixed text"
+    0
+
+[[test]]
+fn test_utf8_to_utf16_replaces_malformed_bytes() -> i32
+    let bad: [2]u8 = [0xFF, 0x41]
+    let bad_text: String = String.from_bytes(@bad)
+    let got: Vec<u16> = utf8_to_utf16(bad_text.as_view())
+    let want: [2]u16 = [0xFFFD, 0x41]
+    assert same_units(span_from_vec<u16>(@got), @want), "a bad lead is U+FFFD"
+    let cut: [2]u8 = [0xE2, 0x82]
+    let cut_text: String = String.from_bytes(@cut)
+    let truncated: Vec<u16> = utf8_to_utf16(cut_text.as_view())
+    let want2: [2]u16 = [0xFFFD, 0xFFFD]
+    assert same_units(span_from_vec<u16>(@truncated), @want2), "a cut sequence is two replacements"
+    0
+
+[[test]]
+fn test_utf16_len_counts_units_without_converting() -> i32
+    assert utf16_len("") == 0
+    assert utf16_len("a") == 1
+    assert utf16_len("€") == 1
+    assert utf16_len("𝄞") == 2
+    assert utf16_len("aé€𝄞") == 5
+    let bad: [1]u8 = [0xFF]
+    let bad_text: String = String.from_bytes(@bad)
+    assert utf16_len(bad_text.as_view()) == 1, "a malformed byte is one unit"
+    0
+
+[[test]]
+fn test_utf16_to_string_converts_units() -> i32
+    let empty: [0]u16 = []
+    let e: String = match utf16_to_string(@empty)
+        Ok(s) => s
+        Err(_) =>
+            assert false, "no units is valid UTF-8"
+            String.from("wrong")
+    assert e.eq(""), "empty text"
+    let units: [5]u16 = [0x61, 0xE9, 0x20AC, 0xD834, 0xDD1E]
+    let s: String = match utf16_to_string(@units)
+        Ok(s) => s
+        Err(_) =>
+            assert false, "these units are valid UTF-8"
+            String.from("wrong")
+    assert s.eq("aé€𝄞"), "the units become their text"
+    0
+
+[[test]]
+fn test_utf16_to_string_errors_on_lone_surrogates() -> i32
+    let high: [1]u16 = [0xD800]
+    match utf16_to_string(@high)
+        Ok(_) =>
+            assert false, "a lone high surrogate is not UTF-8"
+        Err(e) =>
+            match e
+                Utf16Error.LoneSurrogate(index, unit) =>
+                    assert index == 0 and unit == 0xD800
+    let low: [2]u16 = [0x41, 0xDC00]
+    match utf16_to_string(@low)
+        Ok(_) =>
+            assert false, "a lone low surrogate is not UTF-8"
+        Err(e) =>
+            match e
+                Utf16Error.LoneSurrogate(index, unit) =>
+                    assert index == 1 and unit == 0xDC00
+    let split: [2]u16 = [0xD800, 0x41]
+    match utf16_to_string(@split)
+        Ok(_) =>
+            assert false, "a high surrogate before A is lone"
+        Err(e) =>
+            match e
+                Utf16Error.LoneSurrogate(index, unit) =>
+                    assert index == 0 and unit == 0xD800
+    0
+
+[[test]]
+fn test_utf16_to_string_lossy_replaces_lone_surrogates() -> i32
+    let split: [3]u16 = [0x61, 0xD800, 0x62]
+    assert utf16_to_string_lossy(@split).eq("a�b"), "a lone surrogate becomes U+FFFD"
+    let low: [1]u16 = [0xDC00]
+    assert utf16_to_string_lossy(@low).eq("�"), "a lone low surrogate becomes U+FFFD"
+    let pair: [2]u16 = [0xD834, 0xDD1E]
+    assert utf16_to_string_lossy(@pair).eq("𝄞"), "a valid pair is kept"
+    0
+
+# ============================================================================
+# WTF-8
+# ============================================================================
+
+[[test]]
+fn test_utf16_to_wtf8_encodes_scalars() -> i32
+    let empty: [0]u16 = []
+    let we: [0]u8 = []
+    let e: Vec<u8> = utf16_to_wtf8(@empty)
+    assert same_bytes(span_from_vec<u8>(@e), @we), "no units, no bytes"
+    let a: [1]u16 = [0x61]
+    let wa: [1]u8 = [0x61]
+    let ab: Vec<u8> = utf16_to_wtf8(@a)
+    assert same_bytes(span_from_vec<u8>(@ab), @wa), "ASCII is itself"
+    let euro: [1]u16 = [0x20AC]
+    let wc: [3]u8 = [0xE2, 0x82, 0xAC]
+    let cb: Vec<u8> = utf16_to_wtf8(@euro)
+    assert same_bytes(span_from_vec<u8>(@cb), @wc), "the euro sign's UTF-8"
+    let clef: [2]u16 = [0xD834, 0xDD1E]
+    let w4: [4]u8 = [0xF0, 0x9D, 0x84, 0x9E]
+    let c4: Vec<u8> = utf16_to_wtf8(@clef)
+    assert same_bytes(span_from_vec<u8>(@c4), @w4), "a pair is one four-byte sequence"
+    0
+
+[[test]]
+fn test_utf16_to_wtf8_encodes_lone_surrogates() -> i32
+    let high: [1]u16 = [0xD800]
+    let wh: [3]u8 = [0xED, 0xA0, 0x80]
+    let hb: Vec<u8> = utf16_to_wtf8(@high)
+    assert same_bytes(span_from_vec<u8>(@hb), @wh), "D800's three-byte form"
+    let last_high: [1]u16 = [0xDBFF]
+    let wlh: [3]u8 = [0xED, 0xAF, 0xBF]
+    let lhb: Vec<u8> = utf16_to_wtf8(@last_high)
+    assert same_bytes(span_from_vec<u8>(@lhb), @wlh), "DBFF's three-byte form"
+    let low: [1]u16 = [0xDC00]
+    let wl: [3]u8 = [0xED, 0xB0, 0x80]
+    let lb: Vec<u8> = utf16_to_wtf8(@low)
+    assert same_bytes(span_from_vec<u8>(@lb), @wl), "DC00's three-byte form"
+    let last_low: [1]u16 = [0xDFFF]
+    let wll: [3]u8 = [0xED, 0xBF, 0xBF]
+    let llb: Vec<u8> = utf16_to_wtf8(@last_low)
+    assert same_bytes(span_from_vec<u8>(@llb), @wll), "DFFF's three-byte form"
+    0
+
+[[test]]
+fn test_wtf8_to_utf16_decodes_scalars() -> i32
+    let a: [1]u8 = [0x61]
+    let ua: [1]u16 = [0x61]
+    let got: Vec<u16> = match wtf8_to_utf16(@a)
+        Ok(v) => v
+        Err(_) =>
+            assert false, "a is well-formed WTF-8"
+            vec_new<u16>()
+    assert same_units(span_from_vec<u16>(@got), @ua), "ASCII"
+    let four: [4]u8 = [0xF0, 0x9D, 0x84, 0x9E]
+    let pair: [2]u16 = [0xD834, 0xDD1E]
+    let clef: Vec<u16> = match wtf8_to_utf16(@four)
+        Ok(v) => v
+        Err(_) =>
+            assert false, "the clef's four-byte form is well-formed"
+            vec_new<u16>()
+    assert same_units(span_from_vec<u16>(@clef), @pair), "a four-byte sequence is a pair"
+    0
+
+[[test]]
+fn test_wtf8_to_utf16_decodes_lone_surrogates() -> i32
+    let high: [3]u8 = [0xED, 0xA0, 0x80]
+    let uh: [1]u16 = [0xD800]
+    let got: Vec<u16> = match wtf8_to_utf16(@high)
+        Ok(v) => v
+        Err(_) =>
+            assert false, "a surrogate's three-byte form is WTF-8"
+            vec_new<u16>()
+    assert same_units(span_from_vec<u16>(@got), @uh), "D800"
+    let low: [3]u8 = [0xED, 0xB0, 0x80]
+    let ul: [1]u16 = [0xDC00]
+    let lb: Vec<u16> = match wtf8_to_utf16(@low)
+        Ok(v) => v
+        Err(_) =>
+            assert false, "a low surrogate's three-byte form is WTF-8"
+            vec_new<u16>()
+    assert same_units(span_from_vec<u16>(@lb), @ul), "DC00"
+    0
+
+[[test]]
+fn test_wtf8_to_utf16_reports_malformed_bytes() -> i32
+    let cut: [2]u8 = [0xE2, 0x82]
+    assert is_truncated(wtf8_error(@cut), 0), "a cut sequence is truncated"
+    let lone_lead: [1]u8 = [0xE2]
+    assert is_truncated(wtf8_error(@lone_lead), 0), "a lead with no continuation is truncated"
+    let stray: [1]u8 = [0x80]
+    assert is_unexpected(wtf8_error(@stray), 0, 0x80), "a stray continuation byte"
+    let bad_tail: [3]u8 = [0xE2, 0x41, 0x80]
+    assert is_unexpected(wtf8_error(@bad_tail), 1, 0x41), "a non-continuation byte"
+    let bad_third: [3]u8 = [0xE2, 0x82, 0x41]
+    assert is_unexpected(wtf8_error(@bad_third), 2, 0x41), "a later non-continuation byte"
+    let overlong: [3]u8 = [0xE0, 0x80, 0x80]
+    assert is_overlong(wtf8_error(@overlong), 0), "an overlong three-byte form"
+    let overlong_two: [2]u8 = [0xC0, 0x80]
+    assert is_overlong(wtf8_error(@overlong_two), 0), "a C0 lead"
+    let overlong_four: [4]u8 = [0xF0, 0x80, 0x80, 0x80]
+    assert is_overlong(wtf8_error(@overlong_four), 0), "an overlong four-byte form"
+    let above: [4]u8 = [0xF4, 0x90, 0x80, 0x80]
+    assert is_above_max(wtf8_error(@above), 0), "past U+10FFFF"
+    let above_lead: [4]u8 = [0xF5, 0x80, 0x80, 0x80]
+    assert is_above_max(wtf8_error(@above_lead), 0), "an F5 lead"
+    let no_lead: [1]u8 = [0xF8]
+    assert is_unexpected(wtf8_error(@no_lead), 0, 0xF8), "a byte that is no lead"
+    0
+
+[[test]]
+fn test_wtf8_concat_joins_a_split_surrogate() -> i32
+    let head: [2]u16 = [0x41, 0xD800]
+    let tail: [2]u16 = [0xDC00, 0x42]
+    let joined: [4]u16 = [0x41, 0xD800, 0xDC00, 0x42]
+    let ah: Vec<u8> = utf16_to_wtf8(@head)
+    let bt: Vec<u8> = utf16_to_wtf8(@tail)
+    let got: Vec<u8> = match wtf8_concat(span_from_vec<u8>(@ah), span_from_vec<u8>(@bt))
+        Ok(v) => v
+        Err(_) =>
+            assert false, "both halves are well-formed WTF-8"
+            vec_new<u8>()
+    let want: Vec<u8> = utf16_to_wtf8(@joined)
+    let got_bytes = span_from_vec<u8>(@got)
+    let want_bytes = span_from_vec<u8>(@want)
+    assert same_bytes(got_bytes, want_bytes), "the split pair becomes one code point"
+    let back: Vec<u16> = match wtf8_to_utf16(span_from_vec<u8>(@got))
+        Ok(v) => v
+        Err(_) =>
+            assert false, "the joined WTF-8 decodes"
+            vec_new<u16>()
+    assert same_units(span_from_vec<u16>(@back), @joined), "the joined units round-trip"
+    0
+
+[[test]]
+fn test_wtf8_concat_keeps_separate_text_apart() -> i32
+    let a: [1]u16 = [0x61]
+    let b: [1]u16 = [0x62]
+    let wa: Vec<u8> = utf16_to_wtf8(@a)
+    let wb: Vec<u8> = utf16_to_wtf8(@b)
+    let got: Vec<u8> = match wtf8_concat(span_from_vec<u8>(@wa), span_from_vec<u8>(@wb))
+        Ok(v) => v
+        Err(_) =>
+            assert false, "ASCII is well-formed WTF-8"
+            vec_new<u8>()
+    let want: [2]u8 = [0x61, 0x62]
+    assert same_bytes(span_from_vec<u8>(@got), @want), "no pair at the boundary"
+    0
+
+[[test]]
+fn test_wtf8_concat_reports_malformed_input() -> i32
+    let good: [1]u16 = [0x61]
+    let wire: Vec<u8> = utf16_to_wtf8(@good)
+    let cut: [2]u8 = [0xE2, 0x82]
+    match wtf8_concat(span_from_vec<u8>(@wire), @cut)
+        Ok(_) =>
+            assert false, "a cut sequence is not WTF-8"
+        Err(e) =>
+            assert is_truncated(e, 0), "the bad byte is in the second half"
+    0
+
+[[test]]
+fn test_wtf8_round_trips_generated_units() -> i32
+    var state: u64 = 0x9E3779B97F4A7C15
+    for round in 0..GENERATED_ROUNDS
+        state = state *% 6364136223846793005 +% 1442695040888963407
+        let n: i64 = (state % 25) as i64
+        var units: Vec<u16> = vec_new<u16>()
+        for j in 0..n
+            state = state *% 6364136223846793005 +% 1442695040888963407
+            units.push((state >> 33) as u16)
+        let wire: Vec<u8> = utf16_to_wtf8(@units)
+        match wtf8_to_utf16(span_from_vec<u8>(@wire))
+            Ok(back) =>
+                let got_units = span_from_vec<u16>(@back)
+                let want_units = span_from_vec<u16>(@units)
+                assert same_units(got_units, want_units), "every [u16] round-trips through WTF-8"
+            Err(_) =>
+                assert false, "our own WTF-8 decodes"
+    0
+
+# ============================================================================
+# Descriptions
+# ============================================================================
+
+[[test]]
+fn test_utf16_error_describes_the_lone_surrogate() -> i32
+    let units: [2]u16 = [0x41, 0xD800]
+    match utf16_to_string(@units)
+        Ok(_) =>
+            assert false, "a lone surrogate is not UTF-8"
+        Err(e) =>
+            assert e.describe().eq("lone surrogate U+D800 at UTF-16 index 1")
+    0
+
+[[test]]
+fn test_wtf8_error_describes_bad_bytes() -> i32
+    let cut: [2]u8 = [0xE2, 0x82]
+    match wtf8_to_utf16(@cut)
+        Ok(_) =>
+            assert false, "a cut sequence is not WTF-8"
+        Err(e) =>
+            assert e.describe().eq("truncated WTF-8 sequence at byte 0")
+    let stray: [1]u8 = [0x80]
+    match wtf8_to_utf16(@stray)
+        Ok(_) =>
+            assert false, "a stray continuation is not WTF-8"
+        Err(e) =>
+            assert e.describe().eq("unexpected WTF-8 byte 80 at byte 0")
+    let above: [4]u8 = [0xF4, 0x90, 0x80, 0x80]
+    match wtf8_to_utf16(@above)
+        Ok(_) =>
+            assert false, "F4 90 80 80 is past U+10FFFF"
+        Err(e) =>
+            assert e.describe().eq("WTF-8 code point above U+10FFFF at byte 0")
+    0

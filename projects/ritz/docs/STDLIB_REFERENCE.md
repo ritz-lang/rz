@@ -127,6 +127,7 @@ modules links without sys. A freestanding program defines all three itself.
     - [glob](#glob) - Shell-style path patterns (`**/*.ritz`)
     - [utf8](#utf8) - Decoding UTF-8 one code point at a time
     - [unicode](#unicode) - Character properties: category, identifiers, case, digits
+    - [utf16](#utf16) - UTF-16 code units, lone surrogates, and WTF-8
     - [elf](#elf) - ELF binary parsing
     - [endian](#endian) - Big- and little-endian integers in a byte buffer
     - [testing](#testing) - Removed; use `assert`
@@ -4159,6 +4160,42 @@ fn test_unicode_example() -> i32
     assert sharp.get(0) == 0x53 and sharp.get(1) == 0x53, "to SS"
     assert case_fold(0x41).get(0) == 0x61, "A folds to a"
     assert decimal_digit(0x660).unwrap_or(255) == 0, "Arabic-Indic zero"
+    0
+```
+
+### utf16
+
+**Module**: `ritzlib.utf16`
+
+UTF-16 code units, the lone surrogates JS strings may hold, and WTF-8, the
+generalised UTF-8 that carries them. `utf16_unit_at(units, i)` decodes one
+position of a `[u16]` as `Utf16Unit.CodePoint(cp, len)` (a valid pair is one
+code point of width 2) or `Utf16Unit.LoneSurrogate(unit)`, never hiding an
+unpaired surrogate. `utf16_encode_cp(cp)` is the inverse, `None` for a value
+that is not a code point. `utf8_to_utf16(text)` converts UTF-8 text (a byte
+that starts no well-formed sequence becomes U+FFFD); `utf16_to_string` is
+strict and `Err`s on a lone surrogate, `utf16_to_string_lossy` writes U+FFFD
+instead. `utf16_to_wtf8` and `wtf8_to_utf16` round-trip every `[u16]`
+losslessly, and `wtf8_concat` joins a high surrogate ending one string with a
+low surrogate starting the next into one code point. `utf16_len(text)` counts
+the units UTF-8 text occupies without allocating.
+
+```ritz
+import ritzlib.gvec
+import ritzlib.span
+import ritzlib.utf16
+
+[[test]]
+fn test_utf16_example() -> i32
+    let units = utf8_to_utf16("𝄞")
+    assert units.len() == 2 and utf16_len("𝄞") == 2
+    let wire = utf16_to_wtf8(span_from_vec<u16>(@units))
+    assert wire.len() == 4
+    match utf16_to_string(span_from_vec<u16>(@units))
+        Ok(s) =>
+            assert s.eq("𝄞")
+        Err(_) =>
+            assert false, "the clef converts"
     0
 ```
 

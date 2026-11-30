@@ -92,6 +92,8 @@ RITZLIB_ALLOWLIST = {
                     "its first production importer lands with them",
     "bigint.ritz": "general-purpose arbitrary-precision integers for Rythoz "
                    "(epic #5182); its first production importer lands with Rythoz",
+    "utf16.ritz": "UTF-16 units and WTF-8 for z8 and ritz-lsp (epic #5183); "
+                  "its first production importer lands with them",
 }
 
 # A `.ritz` file with one of these as a directory component, or named test_*,

@@ -134,6 +134,7 @@ pub fn main() -> i32
 | `unicode_tables.ritz` | `ritzlib.unicode_tables` | generated Unicode properties from UCD 16.0.0. |
 | `uring.ritz` | `ritzlib.uring` | io_uring bindings for Linux |
 | `url.ritz` | `ritzlib.url` | RFC 3986 URI references: parse, resolve, normalise, encode |
+| `utf16.ritz` | `ritzlib.utf16` | UTF-16 code units, lone surrogates, and WTF-8 |
 | `utf8.ritz` | `ritzlib.utf8` | decoding UTF-8 text one code point at a time. |
 <!-- END module table -->
 
