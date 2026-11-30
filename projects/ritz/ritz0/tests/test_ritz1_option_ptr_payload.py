@@ -20,7 +20,7 @@ every `Option<*T>` arm that binds and passes the payload on was affected.
 THE FIX
 
 emitter_match's payload bind (`emit_arm_payload_bind`) only knew a pointer to
-a struct (carrier_payload_ptr_struct): a pointer to a primitive fell through
+a struct (carrier_payload_ptr_aggregate): a pointer to a primitive fell through
 to the scalar i64 binding.  It now binds a one-level `*T` as the pointer
 local a `let n: *T` makes, and Sema's `sema_arm_payload_ty` types the same
 binding as TYPE_PTR so the checks agree with the emitter (#4280's rule).
