@@ -1,0 +1,258 @@
+# gen_mode_lexer: emit lexer_scan_gen.ritz for a grammar that declares
+# `%mode` sections -- a lazy scanner whose token set the parser switches.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import grammar { Grammar, TokenDef }
+import gen_common { GenError, emit, push_num }
+import gen_lexer { LexLiteral, Scanner, emit_operator_node, is_ident_text }
+import gen_alt { is_word_byte }
+
+# ============================================================================
+# Lexer modes
+# ============================================================================
+#
+# lexer_next reads one token at a time in the mode the parser has pushed, so
+# no token is scanned in a mode the parser had not chosen yet. Each mode's
+# literal tokens are direct-coded here; its regex tokens are scanned by the
+# host lexer's `lexer_regex_<TOKEN>`, which advances the same Lexer and
+# returns None when its pattern does not match at the cursor.
+
+# True for the six tokens ritzgen adds itself.
+fn is_builtin_token(name: StrView) -> bool
+    var builtin: bool = name.eq("EOF") or name.eq("ERROR") or name.eq("SKIP")
+    builtin = builtin or name.eq("NEWLINE") or name.eq("INDENT")
+    builtin or name.eq("DEDENT")
+
+# The literal tokens of one mode, split into keywords and operators. A
+# mode's regex tokens are not here; the host scans them. Refuses the same
+# malformed literals scanner_tokens does.
+fn mode_scanner(g: @Grammar, mode: i64) -> Result<Scanner, GenError>
+    var keywords: Vec<LexLiteral> = vec_new<LexLiteral>()
+    var operators: Vec<LexLiteral> = vec_new<LexLiteral>()
+    for i in 0..g.tokens.len
+        let tok: TokenDef = g.tokens.get(i)
+        if tok.mode != mode or tok.is_skip or is_builtin_token(tok.name)
+            continue
+        if not tok.is_literal
+            continue
+        if tok.pattern.len == 0
+            continue
+        if is_ident_text(tok.pattern)
+            keywords.push(LexLiteral { text: tok.pattern, tok: tok.name })
+        else
+            let c0: u8 = tok.pattern.get(0)
+            if is_word_byte(c0)
+                return Err(GenError.UnsupportedOperator(tok.name))
+            for k in 0..tok.pattern.len
+                let c: u8 = tok.pattern.get(k)
+                if c < 33 or c > 126
+                    return Err(GenError.UnsupportedOperator(tok.name))
+            if tok.pattern.len > 64
+                return Err(GenError.UnsupportedOperator(tok.name))
+            for k in 0..operators.len
+                if operators.get(k).text.eq(tok.pattern)
+                    return Err(GenError.DuplicateOperator(tok.name))
+            operators.push(LexLiteral { text: tok.pattern, tok: tok.name })
+    Ok(Scanner { keywords: keywords, operators: operators })
+
+# The regex tokens of one mode, in declaration order. The host scans each.
+fn mode_regex_tokens(g: @Grammar, mode: i64) -> Vec<StrView>
+    var out: Vec<StrView> = vec_new<StrView>()
+    for i in 0..g.tokens.len
+        let tok: TokenDef = g.tokens.get(i)
+        if tok.mode != mode or tok.is_skip or is_builtin_token(tok.name)
+            continue
+        if not tok.is_literal
+            out.push(tok.name)
+    out
+
+fn any_mode_regex(g: @Grammar) -> bool
+    for i in 0..g.tokens.len
+        let tok: TokenDef = g.tokens.get(i)
+        if tok.is_skip or is_builtin_token(tok.name)
+            continue
+        if not tok.is_literal
+            return true
+    false
+
+# The function-name suffix a mode's scanners take: lowercase of its name,
+# and `default` for mode 0.
+fn mode_suffix(g: @Grammar, mode: i64) -> String
+    var out: String = string_new()
+    if mode == 0
+        out.push_str("default")
+        return out
+    let name: StrView = g.mode_name(mode)
+    for c in name
+        if c >= 'A' and c <= 'Z'
+            out.push((c - 'A' + 'a') as u8)
+        else
+            out.push(c)
+    out
+
+fn emit_mode_operator(out: @&String, suffix: StrView, scanner: @Scanner)
+    out.push_str("fn lexer_operator_")
+    out.push_str(suffix)
+    out.push_str("(src: StrView) -> Option<Lexeme>\n")
+    out.push_str("    if src.len <= 0\n")
+    out.push_str("        return None\n")
+    out.push_str("    let c0: i32 = lexer_byte(src.ptr, 0)\n")
+    emit_operator_node(out, @scanner.operators, 0, 4, "")
+    out.push_str("    None\n")
+    out.push('\n')
+
+fn emit_mode_keywords(out: @&String, keywords: @Vec<LexLiteral>)
+    out.push_str("    let n: i64 = lexer_ident_len(rest)\n")
+    out.push_str("    if n > 0\n")
+    out.push_str("        let word: StrView = rest.take(n)\n")
+    for i in 0..keywords.len
+        let kw: LexLiteral = keywords.get(i)
+        out.push_str("        if word.eq(\"")
+        out.push_str(kw.text)
+        out.push_str("\")\n")
+        out.push_str("            return lexer_advance(lex, Lexeme { kind: TOK_")
+        out.push_str(kw.tok)
+        out.push_str(", len: n as i32 })\n")
+
+fn emit_mode_scan(out: @&String, suffix: StrView, scanner: @Scanner,
+                  regexes: @Vec<StrView>)
+    out.push_str("fn lexer_scan_")
+    out.push_str(suffix)
+    out.push_str("(lex: *Lexer) -> Option<Lexeme>\n")
+    out.push_str("    let rest: StrView = lex.src.skip(lex.pos)\n")
+    out.push_str("    if rest.len <= 0\n")
+    out.push_str("        return None\n")
+    if scanner.operators.len > 0
+        out.push_str("    match lexer_operator_")
+        out.push_str(suffix)
+        out.push_str("(rest)\n")
+        out.push_str("        Some(m) => return lexer_advance(lex, m)\n")
+        out.push_str("        None => pass\n")
+    if scanner.keywords.len > 0
+        emit_mode_keywords(out, @scanner.keywords)
+    for i in 0..regexes.len
+        out.push_str("    match lexer_regex_")
+        out.push_str(regexes.get(i))
+        out.push_str("(lex)\n")
+        out.push_str("        Some(m) => return Some(m)\n")
+        out.push_str("        None => pass\n")
+    out.push_str("    None\n")
+    out.push('\n')
+
+fn emit_mode_dispatch(out: @&String, g: @Grammar)
+    out.push_str("pub fn lexer_next(lex: *Lexer) -> Option<Lexeme>\n")
+    out.push_str("    if lex.pos >= lex.src.len\n")
+    out.push_str("        return None\n")
+    out.push_str("    match lexer_current_mode(lex)\n")
+    for m in 0..(g.modes.len + 1)
+        out.push_str("        ")
+        push_num(out, m)
+        out.push_str(" => lexer_scan_")
+        let suffix: String = mode_suffix(g, m)
+        out.push_str(suffix.as_view())
+        out.push_str("(lex)\n")
+    out.push_str("        _ => None\n")
+    out.push('\n')
+
+fn emit_mode_lexer_helpers(out: @&String)
+    out.push_str("pub struct Lexeme\n")
+    out.push_str("    kind: i32\n")
+    out.push_str("    len: i32\n")
+    out.push('\n')
+    out.push_str("# Byte k of p, 0-255.\n")
+    out.push_str("fn lexer_byte(p: *u8, k: i64) -> i32\n")
+    out.push_str("    ((*(p + k)) as i32) & 255\n")
+    out.push('\n')
+    out.push_str("# Source position and the stack of modes the parser has pushed.\n")
+    out.push_str("pub struct Lexer\n")
+    out.push_str("    src: StrView\n")
+    out.push_str("    pos: i64\n")
+    out.push_str("    line: i32\n")
+    out.push_str("    col: i32\n")
+    out.push_str("    modes: Vec<i32>\n")
+    out.push('\n')
+    out.push_str("# A lazy scanner over `src`, in the default mode.\n")
+    out.push_str("pub fn lexer_new(src: StrView) -> Lexer\n")
+    out.push_str("    var modes: Vec<i32> = vec_new<i32>()\n")
+    out.push_str("    modes.push(LEX_MODE_DEFAULT)\n")
+    out.push_str("    Lexer { src: src, pos: 0, line: 1, col: 1, modes: modes }\n")
+    out.push('\n')
+    out.push_str("# Push `mode`: the next token is scanned in it.\n")
+    out.push_str("pub fn lexer_push_mode(lex: *Lexer, mode: i32)\n")
+    out.push_str("    lex.modes.push(mode)\n")
+    out.push('\n')
+    out.push_str("# Pop the current mode. The default mode stays.\n")
+    out.push_str("pub fn lexer_pop_mode(lex: *Lexer)\n")
+    out.push_str("    if lex.modes.len() > 1\n")
+    out.push_str("        lex.modes.pop()\n")
+    out.push('\n')
+    out.push_str("# The mode the next token is scanned in.\n")
+    out.push_str("pub fn lexer_current_mode(lex: *Lexer) -> i32\n")
+    out.push_str("    lex.modes.last()\n")
+    out.push('\n')
+    out.push_str("# The bytes of the identifier at the start of `src`, 0 if none.\n")
+    out.push_str("fn lexer_ident_len(src: StrView) -> i64\n")
+    out.push_str("    if src.len == 0\n")
+    out.push_str("        return 0\n")
+    out.push_str("    let c0: u8 = src.get(0)\n")
+    out.push_str("    var ok: bool = (c0 >= 'A' and c0 <= 'Z') or (c0 >= 'a' and c0 <= 'z')\n")
+    out.push_str("    if not (ok or c0 == '_')\n")
+    out.push_str("        return 0\n")
+    out.push_str("    var i: i64 = 1\n")
+    out.push_str("    while i < src.len\n")
+    out.push_str("        let c: u8 = src.get(i)\n")
+    out.push_str("        ok = (c >= 'A' and c <= 'Z') or (c >= 'a' and c <= 'z')\n")
+    out.push_str("        ok = ok or (c >= '0' and c <= '9') or c == '_'\n")
+    out.push_str("        if not ok\n")
+    out.push_str("            break\n")
+    out.push_str("        i += 1\n")
+    out.push_str("    i\n")
+    out.push('\n')
+    out.push_str("# Advance past `m` and return it.\n")
+    out.push_str("fn lexer_advance(lex: *Lexer, m: Lexeme) -> Option<Lexeme>\n")
+    out.push_str("    lex.pos = lex.pos + (m.len as i64)\n")
+    out.push_str("    lex.col = lex.col + m.len\n")
+    out.push_str("    Some(m)\n")
+    out.push('\n')
+
+# lexer_scan_gen.ritz for a grammar with parser-driven lexer modes.
+pub fn generate_mode_lexer(g: @Grammar) -> Result<String, GenError>
+    var out: String = string_new()
+    emit(@&out, "# Generated by ritzgen - Lexer scanner with parser-driven modes")
+    emit(@&out, "#")
+    emit(@&out, "# This is auto-generated code. Do not edit.")
+    emit(@&out, "#")
+    emit(@&out, "# The parser pushes a lexer mode before it reads a token that only")
+    emit(@&out, "# makes sense in it (a regex body, a template chunk) and pops it after;")
+    emit(@&out, "# lexer_next scans one token at a time in the current mode, so nothing is")
+    emit(@&out, "# scanned in a mode the parser had not chosen yet. A mode's literal")
+    emit(@&out, "# tokens are direct-coded here; its regex tokens are scanned by the")
+    emit(@&out, "# host's lexer_regex_<TOKEN>, which advances the same Lexer.")
+    emit(@&out, "import tokens_gen")
+    if any_mode_regex(g)
+        emit(@&out, "import lex")
+    emit(@&out, "import ritzlib.option")
+    emit(@&out, "import ritzlib.gvec")
+    emit(@&out, "import ritzlib.strview")
+    emit(@&out, "")
+    emit(@&out, "# The lexer modes a parser action pushes and pops.")
+    emit(@&out, "const LEX_MODE_DEFAULT: i32 = 0")
+    for i in 0..g.modes.len
+        out.push_str("const LEX_MODE_")
+        out.push_str(g.modes.get(i).name)
+        out.push_str(": i32 = ")
+        push_num(@&out, i + 1)
+        out.push('\n')
+    emit(@&out, "")
+    emit_mode_lexer_helpers(@&out)
+    for m in 0..(g.modes.len + 1)
+        let scanner: Scanner = mode_scanner(g, m)?
+        let suffix: String = mode_suffix(g, m)
+        if scanner.operators.len > 0
+            emit_mode_operator(@&out, suffix.as_view(), @scanner)
+        let regexes: Vec<StrView> = mode_regex_tokens(g, m)
+        emit_mode_scan(@&out, suffix.as_view(), @scanner, @regexes)
+    emit_mode_dispatch(@&out, g)
+    Ok(out)
