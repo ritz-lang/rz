@@ -1,0 +1,476 @@
+# projects/ssh/lib/config_file.ritz - reading ssh_config(5) files into the
+# flat table of directives and sections the resolver walks.
+#
+# Include expands in place and carries the section it appears in, so an
+# included file's Host line starts a new section for the lines after it, in
+# the including file too, as OpenSSH's reader does. Sections are ranges of
+# the one directive list; a condition's patterns and criteria are ranges of
+# two more lists, so nothing nests.
+
+import ritzlib.cmp { Ordering }
+import ritzlib.fs { list_dir, path_basename, path_dirname, path_exists, path_join, read_file }
+import ritzlib.glob { glob_match }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.sort { sort_by }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import ssh.config_scan {
+    ConfigError, KeyValue, Keyword, Value,
+    has_wildcard, keyword_from_name, lower_eq, split_keyword,
+    strip_comment, tokenize
+}
+
+# How many Include files may nest. OpenSSH's own cap is the same order.
+const MAX_INCLUDE_DEPTH: i64 = 16
+const COMMAND_LINE: StrView = "<command line>"
+
+# One `keyword value` pair, with where it came from.
+pub struct Directive
+    keyword: Keyword
+    value: Value
+    path: StrView
+    line: i64
+
+# One `*`/`?` pattern of a Host or Match condition; `!` negates it.
+pub struct Pattern
+    text: StrView
+    negated: bool
+
+pub enum CriterionKind
+    Host
+    User
+
+# One `host` or `user` argument of a Match line: a comma-separated list of
+# patterns, all of which must match.
+pub struct Criterion
+    kind: CriterionKind
+    first: i64          # into Parsed.patterns
+    count: i64
+
+pub enum SectionKind
+    Always
+    Conditional
+
+# A block: every directive from `first` up to the next section's `first`.
+pub struct Section
+    first: i64
+    kind: SectionKind
+    criteria_first: i64     # into Parsed.criteria
+    criteria_count: i64
+    match_all: bool
+
+# An option ignored with a note, as OpenSSH reports one it does not know.
+# Its path and keyword view the Parsed that recorded it.
+pub struct Warning
+    path: StrView
+    line: i64
+    keyword: StrView
+
+impl Warning
+    pub fn describe(self: Warning) -> String
+        var out: String = string_new()
+        let p: StrView = self.path
+        let k: StrView = self.keyword
+        let n: i64 = self.line
+        format_into(@&out, "{p}:{n}: unknown option `{k}`")
+        out
+
+# Every file's text and path, and the flat tables parsed out of them. All
+# views in a Directive, Section or Warning are into this Parsed.
+pub struct Parsed
+    texts: Vec<String>          # every file's bytes; every view here is into one
+    paths: Vec<String>          # each file's path, as an error and warning names it
+    directives: Vec<Directive>  # in file order, Include expanded in place
+    options: Vec<Directive>     # -o, which is read before the files
+    sections: Vec<Section>
+    criteria: Vec<Criterion>
+    patterns: Vec<Pattern>
+    warnings: Vec<Warning>
+    home: String                # for `~/` in an Include path and UserKnownHostsFile
+
+# An empty configuration: one global section, which everything matches.
+pub fn parsed_new(home: StrView) -> Parsed
+    var parsed: Parsed = Parsed {
+        texts: vec_new<String>(),
+        paths: vec_new<String>(),
+        directives: vec_new<Directive>(),
+        options: vec_new<Directive>(),
+        sections: vec_new<Section>(),
+        criteria: vec_new<Criterion>(),
+        patterns: vec_new<Pattern>(),
+        warnings: vec_new<Warning>(),
+        home: string_from(home)
+    }
+    parsed.sections.push(Section {
+        first: 0,
+        kind: SectionKind.Always,
+        criteria_first: 0,
+        criteria_count: 0,
+        match_all: true
+    })
+    parsed
+
+# A Vec frees its buffer, not its elements: the file texts and paths are
+# dropped here.
+impl Drop for Parsed
+    fn drop(self: @&Parsed)
+        while self.texts.len > 0
+            let gone: String = self.texts.pop()
+        while self.paths.len > 0
+            let gone: String = self.paths.pop()
+
+impl Parsed
+    # Read and parse the configuration at `path`. A relative Include starts
+    # at `include_dir` (the caller's config directory: ~/.ssh for a user file
+    # or -F, /etc/ssh for the system one).
+    pub fn add_file(self: @&Parsed, path: StrView, include_dir: StrView) -> Result<(), ConfigError>
+        self.load_file(path, include_dir, 0, 0)?
+        Ok(())
+
+    # Parse one command-line `-o "Keyword=Value"`. Options are obtained
+    # before any file, so one here wins over every file value.
+    pub fn add_option(self: @&Parsed, text: StrView) -> Result<(), ConfigError>
+        let body: StrView = strip_comment(text).trim()
+        if body.len == 0
+            return Ok(())
+        let kv: KeyValue = split_keyword(body)
+        if kv.key.len == 0
+            return Err(ConfigError.Syntax(COMMAND_LINE, 1, "missing keyword"))
+        match keyword_from_name(kv.key)
+            Some(kw) => self.parse_option(kw, kv.value)
+            None =>
+                self.warnings.push(Warning { path: COMMAND_LINE, line: 1, keyword: kv.key })
+                Ok(())
+
+    # One keyword from `-o`: an option, never a section.
+    fn parse_option(self: @&Parsed, kw: Keyword, value: StrView) -> Result<(), ConfigError>
+        match kw
+            Host | Match | Include =>
+                Err(ConfigError.Syntax(
+                    COMMAND_LINE, 1, "only options may be given with -o"))
+            _ =>
+                let d: Directive = self.scalar_directive(kw, value, COMMAND_LINE, 1)?
+                self.options.push(d)
+                Ok(())
+
+    # How many options were ignored as unknown.
+    pub fn warning_count(self: @Parsed) -> i64
+        self.warnings.len
+
+    # Warning `i`, or None past the end.
+    pub fn warning(self: @Parsed, i: i64) -> Option<Warning>
+        if i < 0 or i >= self.warnings.len
+            return None
+        Some(self.warnings[i])
+
+    # ---- parsing ---------------------------------------------------------
+
+    # Read `path` into the owned texts and parse it at `depth`, starting in
+    # section `section`. Returns the section the last line left current, so
+    # it flows back out through Include.
+    fn load_file(
+        self: @&Parsed, path: StrView, include_dir: StrView, depth: i64, section: i64
+    ) -> Result<i64, ConfigError>
+        let content: String = match read_file(path)
+            Ok(c) => c
+            Err(e) => return Err(ConfigError.Unreadable(string_from(path), e))
+        self.texts.push(content)
+        let text: StrView = self.stored_text(self.texts.len - 1)
+        self.paths.push(string_from(path))
+        let file_path: StrView = self.stored_path(self.paths.len - 1)
+        self.parse_lines(text, file_path, include_dir, depth, section)
+
+    # The bytes of file `at`, as a view. The view lives until the Parsed does.
+    fn stored_text(self: @Parsed, at: i64) -> StrView
+        let s: @String = @self.texts[at]
+        s.as_view()
+
+    # A path at `at`, as a view.
+    fn stored_path(self: @Parsed, at: i64) -> StrView
+        let s: @String = @self.paths[at]
+        s.as_view()
+
+    fn parse_lines(
+        self: @&Parsed, text: StrView, path: StrView, include_dir: StrView,
+        depth: i64, section: i64
+    ) -> Result<i64, ConfigError>
+        var rest: StrView = text
+        var line_no: i64 = 0
+        var current: i64 = section
+        while rest.len > 0
+            let nl: i64 = rest.find_byte('\n')
+            let raw: StrView = rest.take(nl)
+            line_no += 1
+            rest = rest.skip(nl + 1)
+            current = self.parse_line(raw, path, line_no, include_dir, depth, current)?
+        Ok(current)
+
+    fn parse_line(
+        self: @&Parsed, line: StrView, path: StrView, line_no: i64,
+        include_dir: StrView, depth: i64, section: i64
+    ) -> Result<i64, ConfigError>
+        let body: StrView = strip_comment(line).trim()
+        if body.len == 0
+            return Ok(section)
+        let kv: KeyValue = split_keyword(body)
+        if kv.key.len == 0
+            return Err(ConfigError.Syntax(path, line_no, "missing keyword"))
+        match keyword_from_name(kv.key)
+            Some(kw) =>
+                match kw
+                    Host => self.parse_host(kv.value, path, line_no)
+                    Match => self.parse_match(kv.value, path, line_no)
+                    Include =>
+                        self.parse_include(
+                            kv.value, path, line_no, include_dir, depth, section)
+                    _ =>
+                        let d: Directive = self.scalar_directive(kw, kv.value, path, line_no)?
+                        self.directives.push(d)
+                        Ok(section)
+            None =>
+                self.warnings.push(Warning { path: path, line: line_no, keyword: kv.key })
+                Ok(section)
+
+    # `Host pattern...`: one pattern-list criterion, then a new section.
+    fn parse_host(
+        self: @&Parsed, value: StrView, path: StrView, line: i64
+    ) -> Result<i64, ConfigError>
+        let toks: Vec<StrView> = match tokenize(value)
+            Ok(t) => t
+            Err(why) => return Err(ConfigError.Syntax(path, line, why))
+        if toks.len == 0
+            return Err(ConfigError.MissingArgument(path, line, "host"))
+        let criteria_first: i64 = self.criteria.len
+        let first: i64 = self.patterns.len
+        for i in 0..toks.len
+            self.add_pattern(toks[i])
+        self.criteria.push(Criterion {
+            kind: CriterionKind.Host,
+            first: first,
+            count: self.patterns.len - first
+        })
+        let index: i64 = self.sections.len
+        self.sections.push(Section {
+            first: self.directives.len,
+            kind: SectionKind.Conditional,
+            criteria_first: criteria_first,
+            criteria_count: 1,
+            match_all: false
+        })
+        Ok(index)
+
+    # `Match (all | (host|user) pattern-list)...`: every criterion is ANDed.
+    fn parse_match(
+        self: @&Parsed, value: StrView, path: StrView, line: i64
+    ) -> Result<i64, ConfigError>
+        let toks: Vec<StrView> = match tokenize(value)
+            Ok(t) => t
+            Err(why) => return Err(ConfigError.Syntax(path, line, why))
+        if toks.len == 0
+            return Err(ConfigError.MissingArgument(path, line, "match"))
+        let criteria_first: i64 = self.criteria.len
+        var match_all: bool = false
+        var i: i64 = 0
+        while i < toks.len
+            let crit: StrView = toks[i]
+            if lower_eq(crit, "all")
+                if toks.len != 1
+                    return Err(ConfigError.Syntax(
+                        path, line, "`all` must be the only Match criterion"))
+                match_all = true
+                i += 1
+            else
+                var kind: CriterionKind = CriterionKind.Host
+                if lower_eq(crit, "host")
+                    kind = CriterionKind.Host
+                else if lower_eq(crit, "user")
+                    kind = CriterionKind.User
+                else
+                    return Err(ConfigError.BadMatch(path, line, crit))
+                if i + 1 >= toks.len
+                    return Err(ConfigError.Syntax(
+                        path, line, "a Match criterion has no pattern list"))
+                let first: i64 = self.patterns.len
+                self.add_pattern_list(toks[i + 1])
+                self.criteria.push(Criterion {
+                    kind: kind,
+                    first: first,
+                    count: self.patterns.len - first
+                })
+                i += 2
+        let index: i64 = self.sections.len
+        self.sections.push(Section {
+            first: self.directives.len,
+            kind: SectionKind.Conditional,
+            criteria_first: criteria_first,
+            criteria_count: self.criteria.len - criteria_first,
+            match_all: match_all
+        })
+        Ok(index)
+
+    # `Include pattern...`: each pattern's matches are read here, in place,
+    # in sorted order, so their sections keep the position the Include had.
+    fn parse_include(
+        self: @&Parsed, value: StrView, path: StrView, line: i64,
+        include_dir: StrView, depth: i64, section: i64
+    ) -> Result<i64, ConfigError>
+        let toks: Vec<StrView> = match tokenize(value)
+            Ok(t) => t
+            Err(why) => return Err(ConfigError.Syntax(path, line, why))
+        if toks.len == 0
+            return Err(ConfigError.MissingArgument(path, line, "include"))
+        if depth >= MAX_INCLUDE_DEPTH
+            return Err(ConfigError.IncludeDepth(path, line))
+        var current: i64 = section
+        for i in 0..toks.len
+            current = self.include_pattern(toks[i], include_dir, depth, current, path, line)?
+        Ok(current)
+
+    # Expand and read one Include pattern. A wildcard is allowed only in the
+    # last path component; a pattern that matches nothing is not an error.
+    fn include_pattern(
+        self: @&Parsed, pattern: StrView, include_dir: StrView, depth: i64,
+        section: i64, path: StrView, line: i64
+    ) -> Result<i64, ConfigError>
+        let full: String = self.include_path(pattern, include_dir)
+        let view: StrView = full.as_view()
+        let dir: StrView = path_dirname(view)
+        let name: StrView = path_basename(view)
+        if name.len == 0
+            return Ok(section)
+        if has_wildcard(dir)
+            return Err(ConfigError.IncludeGlob(path, line, pattern))
+        if not has_wildcard(name)
+            return self.load_optional(view, include_dir, depth + 1, section)
+        self.load_glob(dir, name, include_dir, depth, section)
+
+    # Read a literal Include path, ignoring a file that is not there.
+    fn load_optional(
+        self: @&Parsed, path: StrView, include_dir: StrView, depth: i64, section: i64
+    ) -> Result<i64, ConfigError>
+        if not path_exists(path)
+            return Ok(section)
+        self.load_file(path, include_dir, depth, section)
+
+    # Read every file in `dir` whose name matches `name`, in sorted order.
+    fn load_glob(
+        self: @&Parsed, dir: StrView, name: StrView, include_dir: StrView,
+        depth: i64, section: i64
+    ) -> Result<i64, ConfigError>
+        var listed: Vec<String> = match list_dir(dir)
+            Ok(l) => l
+            Err(_) => return Ok(section)
+        # The matched paths go into one buffer, so the views of them stay
+        # valid while it is filled; only then are they split out and sorted.
+        var pool: String = string_new()
+        for i in 0..listed.len
+            let entry: @String = @listed[i]
+            if glob_match(name, entry.as_view())
+                let child: String = path_join(dir, entry.as_view())
+                pool.push_str(child.as_view())
+                pool.push('\n')
+        while listed.len > 0
+            let gone: String = listed.pop()
+        var paths: Vec<StrView> = vec_new<StrView>()
+        var rest: StrView = pool.as_view()
+        while rest.len > 0
+            let nl: i64 = rest.find_byte('\n')
+            let path: StrView = rest.take(nl)
+            if path.len > 0
+                paths.push(path)
+            rest = rest.skip(nl + 1)
+        var unused: i64 = 0
+        sort_by<StrView, i64>(@&paths, @&unused, compare_views)
+        var current: i64 = section
+        for i in 0..paths.len
+            current = self.load_file(paths[i], include_dir, depth + 1, current)?
+        Ok(current)
+
+    # The whole path an Include pattern names, with `~/` and a relative path
+    # resolved the way OpenSSH resolves them.
+    fn include_path(self: @Parsed, pattern: StrView, include_dir: StrView) -> String
+        if pattern.starts_with("~/")
+            return path_join(self.home.as_view(), pattern.skip(2))
+        if pattern.eq("~")
+            return string_from(self.home.as_view())
+        if pattern.starts_with("/")
+            return string_from(pattern)
+        path_join(include_dir, pattern)
+
+    # A scalar line as a Directive with its value checked and converted.
+    # Each keyword's Value variant is fixed by validate; the caller appends
+    # it to the file's directives or to the -o options.
+    fn scalar_directive(
+        self: @&Parsed, kw: Keyword, raw: StrView, path: StrView, line: i64
+    ) -> Result<Directive, ConfigError>
+        let v: StrView = kw.scalar_value(raw, path, line)?
+        var text: StrView = v
+        match kw
+            UserKnownHostsFile =>
+                if v.starts_with("~/")
+                    self.texts.push(path_join(self.home.as_view(), v.skip(2)))
+                    text = self.stored_text(self.texts.len - 1)
+            _ => pass
+        let value: Value = kw.validate(text, path, line)?
+        Ok(Directive { keyword: kw, value: value, path: path, line: line })
+
+    # ---- matching --------------------------------------------------------
+
+    # Add one Host/Match pattern token; a leading `!` negates it.
+    fn add_pattern(self: @&Parsed, token: StrView)
+        var text: StrView = token
+        var negated: bool = false
+        if token.len > 0 and token.get(0) == '!'
+            negated = true
+            text = token.skip(1)
+        self.patterns.push(Pattern { text: text, negated: negated })
+
+    # Add a comma-separated pattern-list's elements.
+    fn add_pattern_list(self: @&Parsed, list: StrView)
+        var rest: StrView = list
+        loop
+            let comma: i64 = rest.find_byte(',')
+            let item: StrView = rest.take(comma).trim()
+            if item.len > 0
+                self.add_pattern(item)
+            if comma >= rest.len
+                break
+            rest = rest.skip(comma + 1)
+
+    # Whether `section` applies to this host and user.
+    pub fn section_matches(self: @Parsed, s: Section, host: StrView, user: StrView) -> bool
+        match s.kind
+            Always => true
+            Conditional =>
+                if s.match_all
+                    return true
+                for i in s.criteria_first..s.criteria_first + s.criteria_count
+                    let c: Criterion = self.criteria[i]
+                    if not self.criterion_matches(c, host, user)
+                        return false
+                true
+
+    fn criterion_matches(self: @Parsed, c: Criterion, host: StrView, user: StrView) -> bool
+        match c.kind
+            Host => self.patterns_match(c.first, c.count, host)
+            User => self.patterns_match(c.first, c.count, user)
+
+    # A Host/Match pattern-list: at least one positive pattern matches and no
+    # negated one does.
+    fn patterns_match(self: @Parsed, first: i64, count: i64, text: StrView) -> bool
+        var matched: bool = false
+        for i in first..first + count
+            let p: Pattern = self.patterns[i]
+            if p.negated
+                if glob_match(p.text, text)
+                    return false
+            else
+                if glob_match(p.text, text)
+                    matched = true
+        matched
+
+fn compare_views(ctx: @&i64, a: @StrView, b: @StrView) -> Ordering
+    a.cmp(*b)

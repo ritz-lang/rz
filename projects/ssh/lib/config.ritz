@@ -1,0 +1,372 @@
+# projects/ssh/lib/config.ritz - the OpenSSH client configuration parser
+# (ssh_config(5)), for the options the client reads; see docs/DESIGN.md.
+#
+# The model is OpenSSH's: configuration is a sequence of sections, each a
+# Host or Match block or the global top level, and options are read in file
+# order with the first obtained value for a keyword winning. Include expands
+# in place, so it carries the section it appears in. Unknown keywords are
+# warnings, as OpenSSH reports them; a malformed value is an error naming the
+# file and line. Resolved values are views into the files the Config owns, so
+# a Resolved must not outlive its Config.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+pub import ssh.config_scan { ConfigError, LogLevel, StrictHostKeyChecking }
+import ssh.config_scan { Keyword, Value, lower_eq }
+pub import ssh.config_file { Warning }
+import ssh.config_file { Directive, Parsed, Section, parsed_new }
+
+# The user a client was asked to log in as. `Explicit` is a `-l`: it outranks
+# every User directive. `Local` is the machine's own user, which a User
+# directive may replace; either way it is what `Match user` is tested against,
+# because config-time User directives are not yet in effect there.
+pub enum UserSource
+    Explicit(StrView)
+    Local(StrView)
+
+# The options this client reads for one target, each the value of the first
+# matching directive that set it. Values (and identity_files' elements) view
+# the Config's file texts.
+pub struct Resolved
+    hostname: Option<StrView>
+    user: Option<StrView>
+    port: Option<i64>
+    identity_files: Vec<StrView>
+    identities_only: Option<bool>
+    proxy_jump: Option<StrView>
+    server_alive_interval: Option<i64>
+    server_alive_count_max: Option<i64>
+    strict_host_key_checking: Option<StrictHostKeyChecking>
+    user_known_hosts_file: Option<StrView>
+    ciphers: Option<StrView>
+    macs: Option<StrView>
+    kex_algorithms: Option<StrView>
+    log_level: Option<LogLevel>
+    compression: Option<bool>
+
+impl Resolved
+    # The configured HostName, or None when it is the host given to resolve.
+    pub fn hostname(self: @Resolved) -> Option<StrView>
+        self.hostname
+
+    # The configured User (an explicit -l is already in here).
+    pub fn user(self: @Resolved) -> Option<StrView>
+        self.user
+
+    # The port to connect to, or None for ssh's 22.
+    pub fn port(self: @Resolved) -> Option<i64>
+        self.port
+
+    # Every IdentityFile from every matching block, in file order.
+    pub fn identity_file_count(self: @Resolved) -> i64
+        self.identity_files.len
+
+    # IdentityFile `i`, or None past the end.
+    pub fn identity_file(self: @Resolved, i: i64) -> Option<StrView>
+        if i < 0 or i >= self.identity_files.len
+            return None
+        Some(self.identity_files[i])
+
+    pub fn identities_only(self: @Resolved) -> Option<bool>
+        self.identities_only
+
+    pub fn proxy_jump(self: @Resolved) -> Option<StrView>
+        self.proxy_jump
+
+    pub fn server_alive_interval(self: @Resolved) -> Option<i64>
+        self.server_alive_interval
+
+    pub fn server_alive_count_max(self: @Resolved) -> Option<i64>
+        self.server_alive_count_max
+
+    pub fn strict_host_key_checking(self: @Resolved) -> Option<StrictHostKeyChecking>
+        self.strict_host_key_checking
+
+    pub fn user_known_hosts_file(self: @Resolved) -> Option<StrView>
+        self.user_known_hosts_file
+
+    pub fn ciphers(self: @Resolved) -> Option<StrView>
+        self.ciphers
+
+    pub fn macs(self: @Resolved) -> Option<StrView>
+        self.macs
+
+    pub fn kex_algorithms(self: @Resolved) -> Option<StrView>
+        self.kex_algorithms
+
+    pub fn log_level(self: @Resolved) -> Option<LogLevel>
+        self.log_level
+
+    pub fn compression(self: @Resolved) -> Option<bool>
+        self.compression
+
+    # The resolved options as `ssh -G`'s `keyword value` lines, one option
+    # per line and every IdentityFile on its own. Unset options are absent.
+    pub fn render(self: @Resolved) -> String
+        var out: String = string_new()
+        render_text(@&out, self)
+        render_scalars(@&out, self)
+        out
+
+fn render_text(out: @&String, r: @Resolved)
+    match r.hostname
+        Some(v) => append_text(out, "hostname", v)
+        None => pass
+    match r.user
+        Some(v) => append_text(out, "user", v)
+        None => pass
+    for i in 0..r.identity_files.len
+        let file: StrView = r.identity_files[i]
+        append_text(out, "identityfile", file)
+    match r.proxy_jump
+        Some(v) =>
+            # `ProxyJump none` disables jumping; ssh -G prints no line.
+            if not lower_eq(v, "none")
+                append_text(out, "proxyjump", v)
+        None => pass
+    match r.user_known_hosts_file
+        Some(v) => append_text(out, "userknownhostsfile", v)
+        None => pass
+    match r.ciphers
+        Some(v) => append_text(out, "ciphers", v)
+        None => pass
+    match r.macs
+        Some(v) => append_text(out, "macs", v)
+        None => pass
+    match r.kex_algorithms
+        Some(v) => append_text(out, "kexalgorithms", v)
+        None => pass
+
+fn render_scalars(out: @&String, r: @Resolved)
+    match r.port
+        Some(v) => append_int(out, "port", v)
+        None => pass
+    match r.identities_only
+        Some(v) => append_flag(out, "identitiesonly", v)
+        None => pass
+    match r.server_alive_interval
+        Some(v) => append_int(out, "serveraliveinterval", v)
+        None => pass
+    match r.server_alive_count_max
+        Some(v) => append_int(out, "serveralivecountmax", v)
+        None => pass
+    match r.strict_host_key_checking
+        Some(v) => append_text(out, "stricthostkeychecking", v.name())
+        None => pass
+    match r.log_level
+        Some(v) => append_text(out, "loglevel", v.name())
+        None => pass
+    match r.compression
+        Some(v) => append_flag(out, "compression", v)
+        None => pass
+
+fn append_text(out: @&String, key: StrView, value: StrView)
+    format_into(out, "{key} {value}\n")
+
+fn append_int(out: @&String, key: StrView, value: i64)
+    format_into(out, "{key} {value}\n")
+
+fn append_flag(out: @&String, key: StrView, value: bool)
+    if value
+        append_text(out, key, "yes")
+    else
+        append_text(out, key, "no")
+
+# A configuration: the parsed table and the home a `~` resolves to.
+pub struct Config
+    parsed: Parsed
+
+# An empty configuration with one global section, which everything matches.
+# `home` is what `~/` means in an Include path and UserKnownHostsFile.
+pub fn config_new(home: StrView) -> Config
+    Config { parsed: parsed_new(home) }
+
+impl Config
+    # Read and parse the configuration at `path`. A relative Include inside
+    # it starts at `include_dir` (the caller's config directory: ~/.ssh for a
+    # user file or -F, /etc/ssh for the system one). Sources accumulate in
+    # the order added, which is the order OpenSSH reads them, so an earlier
+    # source's value wins. Describe an Err before dropping this Config: the
+    # error's text views it.
+    pub fn add_file(self: @&Config, path: StrView, include_dir: StrView) -> Result<(), ConfigError>
+        self.parsed.add_file(path, include_dir)
+
+    # Parse one command-line `-o "Keyword=Value"`. Options are obtained
+    # before any file, so one here wins over every file value; errors match a
+    # file line's, with `<command line>` as the path.
+    pub fn add_option(self: @&Config, text: StrView) -> Result<(), ConfigError>
+        self.parsed.add_option(text)
+
+    # The options one target host gets. `host` is the argument the client was
+    # given (not a HostName); `user` is its -l or local user. The result views
+    # this Config's text, so it must not outlive it.
+    pub fn resolve(self: @Config, host: StrView, user: UserSource) -> Resolved
+        let match_user: StrView = match user
+            Explicit(u) => u
+            Local(u) => u
+        var r: Resolved = Resolved {
+            hostname: None,
+            user: None,
+            port: None,
+            identity_files: vec_new<StrView>(),
+            identities_only: None,
+            proxy_jump: None,
+            server_alive_interval: None,
+            server_alive_count_max: None,
+            strict_host_key_checking: None,
+            user_known_hosts_file: None,
+            ciphers: None,
+            macs: None,
+            kex_algorithms: None,
+            log_level: None,
+            compression: None
+        }
+        match user
+            Explicit(u) => r.user = Some(u)
+            Local(_) => pass
+        for i in 0..self.parsed.options.len
+            let d: @Directive = @self.parsed.options[i]
+            apply_option(@&r, d)
+        for si in 0..self.parsed.sections.len
+            let s: Section = self.parsed.sections[si]
+            if self.parsed.section_matches(s, host, match_user)
+                var end: i64 = self.parsed.directives.len
+                if si + 1 < self.parsed.sections.len
+                    end = self.parsed.sections[si + 1].first
+                for di in s.first..end
+                    let d: @Directive = @self.parsed.directives[di]
+                    apply_option(@&r, d)
+        r
+
+    # How many options were ignored as unknown.
+    pub fn warning_count(self: @Config) -> i64
+        self.parsed.warning_count()
+
+    # Warning `i`, or None past the end. Its text views this Config, so
+    # describe it before dropping the Config.
+    pub fn warning(self: @Config, i: i64) -> Option<Warning>
+        self.parsed.warning(i)
+
+# Copy one option into `r` unless an earlier one already set it.
+# IdentityFile accumulates, as it does in OpenSSH. The parser fixes each
+# keyword's Value variant, so a helper's other arms cannot happen.
+fn apply_option(r: @&Resolved, d: @Directive)
+    match d.keyword
+        HostName | User | ProxyJump | UserKnownHostsFile | Ciphers | Macs | KexAlgorithms =>
+            apply_text(r, d.keyword, d.value)
+        Port | ServerAliveInterval | ServerAliveCountMax =>
+            apply_int(r, d.keyword, d.value)
+        IdentitiesOnly | Compression =>
+            apply_flag(r, d.keyword, d.value)
+        StrictHostKeyChecking | LogLevel =>
+            apply_choice(r, d.keyword, d.value)
+        IdentityFile =>
+            match d.value
+                Value.Text(v) => r.identity_files.push(v)
+                _ => pass
+        Host | Match | Include => pass
+
+fn apply_text(r: @&Resolved, kw: Keyword, value: Value)
+    match value
+        Value.Text(v) =>
+            match kw
+                HostName => set_hostname(r, v)
+                User => set_user(r, v)
+                ProxyJump => set_proxy_jump(r, v)
+                UserKnownHostsFile => set_user_known_hosts_file(r, v)
+                Ciphers => set_ciphers(r, v)
+                Macs => set_macs(r, v)
+                KexAlgorithms => set_kex_algorithms(r, v)
+                _ => pass
+        _ => pass
+
+fn apply_int(r: @&Resolved, kw: Keyword, value: Value)
+    match value
+        Value.Integer(n) =>
+            match kw
+                Port => set_port(r, n)
+                ServerAliveInterval => set_server_alive_interval(r, n)
+                ServerAliveCountMax => set_server_alive_count_max(r, n)
+                _ => pass
+        _ => pass
+
+fn apply_flag(r: @&Resolved, kw: Keyword, value: Value)
+    match value
+        Value.Flag(b) =>
+            match kw
+                IdentitiesOnly => set_identities_only(r, b)
+                Compression => set_compression(r, b)
+                _ => pass
+        _ => pass
+
+fn apply_choice(r: @&Resolved, kw: Keyword, value: Value)
+    match kw
+        StrictHostKeyChecking =>
+            match value
+                Value.HostKeyCheck(s) => set_strict_host_key_checking(r, s)
+                _ => pass
+        LogLevel =>
+            match value
+                Value.Level(l) => set_log_level(r, l)
+                _ => pass
+        _ => pass
+
+fn set_hostname(r: @&Resolved, v: StrView)
+    if r.hostname.is_none()
+        r.hostname = Some(v)
+
+fn set_user(r: @&Resolved, v: StrView)
+    if r.user.is_none()
+        r.user = Some(v)
+
+fn set_proxy_jump(r: @&Resolved, v: StrView)
+    if r.proxy_jump.is_none()
+        r.proxy_jump = Some(v)
+
+fn set_user_known_hosts_file(r: @&Resolved, v: StrView)
+    if r.user_known_hosts_file.is_none()
+        r.user_known_hosts_file = Some(v)
+
+fn set_ciphers(r: @&Resolved, v: StrView)
+    if r.ciphers.is_none()
+        r.ciphers = Some(v)
+
+fn set_macs(r: @&Resolved, v: StrView)
+    if r.macs.is_none()
+        r.macs = Some(v)
+
+fn set_kex_algorithms(r: @&Resolved, v: StrView)
+    if r.kex_algorithms.is_none()
+        r.kex_algorithms = Some(v)
+
+fn set_port(r: @&Resolved, n: i64)
+    if r.port.is_none()
+        r.port = Some(n)
+
+fn set_server_alive_interval(r: @&Resolved, n: i64)
+    if r.server_alive_interval.is_none()
+        r.server_alive_interval = Some(n)
+
+fn set_server_alive_count_max(r: @&Resolved, n: i64)
+    if r.server_alive_count_max.is_none()
+        r.server_alive_count_max = Some(n)
+
+fn set_identities_only(r: @&Resolved, b: bool)
+    if r.identities_only.is_none()
+        r.identities_only = Some(b)
+
+fn set_compression(r: @&Resolved, b: bool)
+    if r.compression.is_none()
+        r.compression = Some(b)
+
+fn set_strict_host_key_checking(r: @&Resolved, s: StrictHostKeyChecking)
+    if r.strict_host_key_checking.is_none()
+        r.strict_host_key_checking = Some(s)
+
+fn set_log_level(r: @&Resolved, l: LogLevel)
+    if r.log_level.is_none()
+        r.log_level = Some(l)
