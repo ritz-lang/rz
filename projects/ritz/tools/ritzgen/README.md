@@ -52,6 +52,68 @@ A symbol is `NAME` (a terminal in capitals, a rule in lowercase), `NAME?`,
 `$N.field` for one of its fields; the generator renames them to the captured
 locals.
 
+## Lexer modes
+
+A language whose lexer depends on parser state — JavaScript's `/` (regex or
+divide) and its nested template literals — declares the extra token sets as
+named modes. A mode's tokens are those definitions that follow its `%mode`
+line; definitions before any `%mode` are mode 0, the default set.
+
+```
+%mode REGEX
+REGEX_BODY  = /[^\/\n]+/
+REGEX_FLAGS = /[a-z]*/
+
+%mode TEMPLATE
+TEMPLATE_CHUNK = /[^`$]+/
+TEMPLATE_TAIL  = "`"
+```
+
+A parser action switches modes with `push_mode(NAME)` or `pop_mode()`.
+`DEFAULT` names mode 0. A mode switch is the whole action of a helper rule
+with no return type, because it emits as a statement rather than a value:
+
+```
+regex_literal
+    : SLASH push_regex REGEX_BODY SLASH REGEX_FLAGS pop_regex
+    ;
+
+push_regex
+    : { push_mode(REGEX) }
+    ;
+pop_regex
+    : { pop_mode() }
+    ;
+```
+
+The template case nests: `BACKTICK push_template template`, and inside the
+template `DOLLAR_LBRACE push_default expr RBRACE pop_default`, so the
+expression between `${` and `}` is read in the default mode again. See
+`test/support/modes.grammar` for the whole shape.
+
+A grammar with modes generates a different pair of files from the one ritz1
+consumes:
+
+- `lexer_scan_gen.ritz` is a lazy scanner. `Lexer` holds the source position
+  and a stack of pushed modes; `lexer_next` scans **one** token in the mode
+  `lexer_current_mode` names, so nothing is scanned across a mode boundary
+  before the parser has chosen the mode. Each mode's literal tokens are
+  direct-coded. A mode's regex tokens are scanned by the host lexer's
+  `lexer_regex_<TOKEN>` (the generated file `import lex`s it), which advances
+  the same `Lexer` and returns `None` when its pattern does not match at the
+  cursor. `%skip` tokens (whitespace, comments) are the host's, as they are
+  in ritz1's lexer: it skips them before calling `lexer_next`.
+- `parser.ritz` pulls tokens from that lexer (`p_fill`, `p_peek`) instead of
+  indexing a pre-lexed array, and exposes `p_push_mode`/`p_pop_mode`. Its
+  `parser_init` takes the `*Lexer` rather than a token array.
+
+A grammar with modes also emits its own token ids: a token ritz1 does not
+name gets the next free id from 160 up, in declaration order, so a mode
+grammar needs no hand-written id table. A grammar **without** modes is
+unchanged: it still targets ritz1's hand-written scanner and its token ids,
+and `make -C projects/ritz regen-check` requires its output to be
+byte-identical.
+
 ## Layout
 
 ```
@@ -59,7 +121,11 @@ tools/ritzgen/
 ├── ritz.toml
 ├── src/
 │   ├── grammar.ritz     # the parser and its flat token/rule/alt/symbol tables
-│   ├── generator.ritz   # FIRST sets and the three emitters
+│   ├── gen_common.ritz  # token ids, FIRST sets, the output helpers
+│   ├── gen_tokens.ritz  # tokens.ritz: constants, Token, token_new
+│   ├── gen_parser.ritz  # parser.ritz: FIRST-set dispatch, one fn per rule
+│   ├── gen_lexer.ritz   # lexer_scan_gen.ritz: keywords, operators, modes
+│   ├── gen_alt.ritz     # one alternative's symbols and its action
 │   └── main.ritz        # the CLI
 └── test/test_ritzgen.ritz
 ```
