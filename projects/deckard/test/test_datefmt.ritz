@@ -1,0 +1,256 @@
+# test/test_datefmt.ritz - git's date grammars (lib/datefmt).
+#
+# The format table is the output of git 2.53.0, the pinned oracle, for the
+# same fixed timestamps: `git log --date=raw|iso|rfc|short`. A positive and a
+# negative offset, a leap day, and a single-digit RFC day are all covered.
+
+import ritzlib.datetime { GitDate, UnixTime, UtcOffset, days_from_civil }
+import ritzlib.result { Result }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import lib.datefmt { DateFmtError, DateFormat }
+
+const SECONDS_PER_DAY: i64 = 86400
+
+# One fixed commit timestamp and what git prints for it in each format.
+struct DateCase
+    seconds: i64
+    offset_seconds: i64
+    raw: StrView
+    iso: StrView
+    rfc: StrView
+    short: StrView
+
+const CASES: [4]DateCase = [
+    DateCase {
+        seconds: 1700000000, offset_seconds: 7200,
+        raw: "1700000000 +0200",
+        iso: "2023-11-15 00:13:20 +0200",
+        rfc: "Wed, 15 Nov 2023 00:13:20 +0200",
+        short: "2023-11-15"
+    },
+    DateCase {
+        seconds: 1700000000, offset_seconds: -18000,
+        raw: "1700000000 -0500",
+        iso: "2023-11-14 17:13:20 -0500",
+        rfc: "Tue, 14 Nov 2023 17:13:20 -0500",
+        short: "2023-11-14"
+    },
+    DateCase {
+        seconds: 1709164800, offset_seconds: 0,
+        raw: "1709164800 +0000",
+        iso: "2024-02-29 00:00:00 +0000",
+        rfc: "Thu, 29 Feb 2024 00:00:00 +0000",
+        short: "2024-02-29"
+    },
+    DateCase {
+        seconds: 1707100000, offset_seconds: 19800,
+        raw: "1707100000 +0530",
+        iso: "2024-02-05 07:56:40 +0530",
+        rfc: "Mon, 5 Feb 2024 07:56:40 +0530",
+        short: "2024-02-05"
+    }
+]
+
+# The instant `seconds` with `offset_seconds` east of UTC.
+[[test_helper]]
+fn git_date(seconds: i64, offset_seconds: i64) -> GitDate
+    match UtcOffset.from_seconds(offset_seconds)
+        Ok(offset) =>
+            GitDate { time: UnixTime { seconds: seconds, nanos: 0 }, offset: offset }
+        Err(_) =>
+            assert false, "the test offset is valid"
+            GitDate { time: UnixTime { seconds: 0, nanos: 0 }, offset: UtcOffset.zero() }
+
+[[test]]
+fn test_format_matches_git_log_dates() -> i32
+    for c in CASES
+        let date: GitDate = git_date(c.seconds, c.offset_seconds)
+        match DateFormat.Raw.format(date)
+            Ok(text) =>
+                assert text.eq(c.raw), "raw matches git log --date=raw"
+            Err(_) =>
+                assert false, "a raw date formats"
+        match DateFormat.Iso.format(date)
+            Ok(text) =>
+                assert text.eq(c.iso), "iso matches git log --date=iso"
+            Err(_) =>
+                assert false, "an iso date formats"
+        match DateFormat.Rfc.format(date)
+            Ok(text) =>
+                assert text.eq(c.rfc), "rfc matches git log --date=rfc"
+            Err(_) =>
+                assert false, "an rfc date formats"
+        match DateFormat.Short.format(date)
+            Ok(text) =>
+                assert text.eq(c.short), "short matches git log --date=short"
+            Err(_) =>
+                assert false, "a short date formats"
+    0
+
+[[test]]
+fn test_parse_reads_each_grammar() -> i32
+    for c in CASES
+        match DateFormat.Raw.parse(c.raw)
+            Ok(date) =>
+                assert date.time.seconds == c.seconds, "raw seconds"
+                assert date.offset.as_seconds() == c.offset_seconds, "raw offset"
+            Err(_) =>
+                assert false, "a raw timestamp parses"
+        match DateFormat.Iso.parse(c.iso)
+            Ok(date) =>
+                assert date.time.seconds == c.seconds, "iso seconds"
+                assert date.offset.as_seconds() == c.offset_seconds, "iso offset"
+            Err(_) =>
+                assert false, "an iso timestamp parses"
+        match DateFormat.Rfc.parse(c.rfc)
+            Ok(date) =>
+                assert date.time.seconds == c.seconds, "rfc seconds"
+                assert date.offset.as_seconds() == c.offset_seconds, "rfc offset"
+            Err(_) =>
+                assert false, "an rfc timestamp parses"
+    0
+
+[[test]]
+fn test_iso_parse_accepts_t_and_colon_offset() -> i32
+    match DateFormat.Iso.parse("2023-11-15T00:13:20+02:00")
+        Ok(date) =>
+            assert date.time.seconds == 1700000000, "the instant is UTC"
+            assert date.offset.as_seconds() == 7200, "the offset is +02:00"
+        Err(_) =>
+            assert false, "an extended iso timestamp parses"
+    match DateFormat.Iso.parse("2023-11-15T00:13:20Z")
+        Ok(date) =>
+            assert date.time.seconds == 1700007200, "Z is the same civil time in UTC"
+            assert date.offset.as_seconds() == 0, "Z is a zero offset"
+        Err(_) =>
+            assert false, "an iso timestamp with Z parses"
+    0
+
+[[test]]
+fn test_parse_rejects_an_invalid_offset() -> i32
+    let bad_raw: [3]StrView = ["1700000000 +2500", "1700000000 +1460", "1700000000 +02:0"]
+    for text in bad_raw
+        match DateFormat.Raw.parse(text)
+            Ok(_) =>
+                assert false, "a raw timestamp past +14:00 is rejected"
+            Err(e) =>
+                match e
+                    InvalidOffset => pass
+                    _ =>
+                        assert false, "the reason is InvalidOffset"
+    let bad_iso: [3]StrView = [
+        "2023-11-15 00:13:20 +2500",
+        "2023-11-15T00:13:20+14:30",
+        "2023-11-15 00:13:20 +02:0"
+    ]
+    for text in bad_iso
+        match DateFormat.Iso.parse(text)
+            Ok(_) =>
+                assert false, "an iso offset past +14:00 is rejected"
+            Err(e) =>
+                match e
+                    InvalidOffset => pass
+                    _ =>
+                        assert false, "the reason is InvalidOffset"
+    let bad_rfc: [2]StrView = ["Wed, 15 Nov 2023 00:13:20 +2500", "Wed, 15 Nov 2023 00:13:20 GMT"]
+    for text in bad_rfc
+        match DateFormat.Rfc.parse(text)
+            Ok(_) =>
+                assert false, "an rfc offset that is not numeric +hhmm is rejected"
+            Err(e) =>
+                match e
+                    InvalidOffset => pass
+                    _ =>
+                        assert false, "the reason is InvalidOffset"
+    0
+
+[[test]]
+fn test_format_rejects_an_invalid_offset() -> i32
+    let bad: GitDate = GitDate {
+        time: UnixTime { seconds: 1700000000, nanos: 0 },
+        offset: UtcOffset { seconds: 90000 }
+    }
+    match DateFormat.Iso.format(bad)
+        Ok(_) =>
+            assert false, "an offset past +14:00 is rejected"
+        Err(e) =>
+            match e
+                InvalidOffset => pass
+                _ =>
+                    assert false, "the reason is InvalidOffset"
+    0
+
+[[test]]
+fn test_parse_rejects_impossible_fields() -> i32
+    let cases: [4]StrView = [
+        "2023-02-30 00:00:00 +0000",
+        "2023-13-01 00:00:00 +0000",
+        "2023-11-15 24:00:00 +0000",
+        "2023-11-15 00:00:00"
+    ]
+    for text in cases
+        match DateFormat.Iso.parse(text)
+            Ok(_) =>
+                assert false, "an impossible iso date is rejected"
+            Err(e) =>
+                match e
+                    BadDate(_) => pass
+                    _ =>
+                        assert false, "the reason is a bad date field"
+    0
+
+[[test]]
+fn test_parse_rejects_malformed_text() -> i32
+    let cases: [4]StrView = ["", "1700000000", "nope +0000", "1700000000 +0000 extra"]
+    for text in cases
+        match DateFormat.Raw.parse(text)
+            Ok(_) =>
+                assert false, "malformed raw text is rejected"
+            Err(e) =>
+                match e
+                    BadDate(_) => pass
+                    _ =>
+                        assert false, "the reason is a bad date"
+    0
+
+[[test]]
+fn test_short_parse_has_no_instant() -> i32
+    match DateFormat.Short.parse("2024-02-29")
+        Ok(_) =>
+            assert false, "a short date names no instant"
+        Err(e) =>
+            match e
+                ShortHasNoTime => pass
+                _ =>
+                    assert false, "the reason is ShortHasNoTime"
+    0
+
+[[test]]
+fn test_format_rejects_an_unrepresentable_year() -> i32
+    let days: i64 = match days_from_civil(10000, 1, 1)
+        Ok(v) => v
+        Err(_) =>
+            assert false, "the probe year is in the calendar"
+            return 1
+    let date: GitDate = git_date(days * SECONDS_PER_DAY, 0)
+    match DateFormat.Iso.format(date)
+        Ok(_) =>
+            assert false, "a five-digit year is out of range"
+        Err(e) =>
+            match e
+                OutOfRange => pass
+                _ =>
+                    assert false, "the reason is OutOfRange"
+    0
+
+[[test]]
+fn test_describe_names_each_failure() -> i32
+    let offset_text: String = DateFmtError.InvalidOffset.describe()
+    assert offset_text.eq("the time zone offset is not +-hhmm within +-14:00"), "invalid offset"
+    let short_text: String = DateFmtError.ShortHasNoTime.describe()
+    assert short_text.eq("a short date names a day, not an instant"), "short date"
+    let range_text: String = DateFmtError.OutOfRange.describe()
+    assert range_text.eq("the instant is outside the four-digit years"), "out of range"
+    0
