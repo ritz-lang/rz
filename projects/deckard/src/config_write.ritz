@@ -1,0 +1,474 @@
+# config_write: the editing half of `deckard config`.
+#
+# Read the target file (an absent one is empty), let lib.config replace,
+# append or remove a value in place, or remove or rename a section here, and
+# write the file back. Untouched bytes are the original's; an include is
+# never followed, because a write edits the one file the scope names.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs { is_file, read_file, write_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new, string_with_cap }
+import ritzlib.strview { StrView }
+
+import lib.config { ConfigError, ConfigErrorKind, ConfigFile, ConfigLevel, config_parse }
+
+import config_types {
+    Action,
+    ConfigFail,
+    ConfigSources,
+    EditKind,
+    Scope,
+    is_hspace,
+    is_section_char,
+    lower_string,
+    skip_hspace,
+}
+import config_read { parse_name, parse_section_name }
+
+# A file loaded for a write, with the path it will be written back to.
+struct LoadedConfig
+    path: String
+    file: ConfigFile
+
+# A section header located in a file's own bytes.
+struct HeaderSpan
+    line_start: i64
+    bracket_start: i64
+    token_end: i64          # just past the closing `]`
+    body_end: i64           # the next header's line start, or the text length
+    section: String
+    subsection: String
+    has_subsection: bool
+
+# A section header parsed from its raw line, keeping the written case.
+struct RawHeader
+    section: String
+    subsection: String
+    has_subsection: bool
+    bracket_start: i64
+    token_end: i64
+
+# One scanned double-quoted subsection, and the byte after its closing quote.
+struct QuotedRaw
+    text: String
+    next: i64
+
+# ============================================================================
+
+pub fn write_action(
+    action: Action,
+    scope: Scope,
+    sources: @ConfigSources
+) -> Result<String, ConfigFail>
+    match action
+        Set(name, value) =>
+            validate_key(name)?
+            edit_set(scope, sources, name, value)
+        Add(name, value) =>
+            validate_key(name)?
+            edit_add(scope, sources, name, value)
+        Unset(name) =>
+            validate_key(name)?
+            edit_unset(scope, sources, name)
+        UnsetAll(name) =>
+            validate_key(name)?
+            edit_unset_all(scope, sources, name)
+        RemoveSection(name) =>
+            edit_remove_section(scope, sources, name)
+        RenameSection(old, new) =>
+            let target: SectionName = parse_section_name(new)
+            if not target.is_valid()
+                return Err(ConfigFail.InvalidSection(new))
+            edit_rename_section(scope, sources, old, new, @target)
+        List =>
+            return Err(ConfigFail.Usage)
+        Get(_) =>
+            return Err(ConfigFail.Usage)
+        GetAll(_) =>
+            return Err(ConfigFail.Usage)
+
+fn validate_key(name: StrView) -> Result<(), ConfigFail>
+    match parse_name(name)
+        Ok(_) =>
+            Ok(())
+        Err(fail) =>
+            Err(fail)
+
+fn edit_set(
+    scope: Scope,
+    sources: @ConfigSources,
+    name: StrView,
+    value: StrView
+) -> Result<String, ConfigFail>
+    let loaded: LoadedConfig = load_target(scope, sources)?
+    let edited: String = match loaded.file.set(name, value)
+        Ok(text) =>
+            text
+        Err(e) =>
+            return Err(edit_failure(e, name, EditKind.Set))
+    write_and_ok(loaded.path.as_view(), edited.as_view())
+
+fn edit_add(
+    scope: Scope,
+    sources: @ConfigSources,
+    name: StrView,
+    value: StrView
+) -> Result<String, ConfigFail>
+    let loaded: LoadedConfig = load_target(scope, sources)?
+    let edited: String = match loaded.file.add(name, value)
+        Ok(text) =>
+            text
+        Err(e) =>
+            return Err(edit_failure(e, name, EditKind.Set))
+    write_and_ok(loaded.path.as_view(), edited.as_view())
+
+fn edit_unset(
+    scope: Scope,
+    sources: @ConfigSources,
+    name: StrView
+) -> Result<String, ConfigFail>
+    let loaded: LoadedConfig = load_target(scope, sources)?
+    let edited: String = match loaded.file.unset(name)
+        Ok(text) =>
+            text
+        Err(e) =>
+            return Err(edit_failure(e, name, EditKind.Unset))
+    write_and_ok(loaded.path.as_view(), edited.as_view())
+
+fn edit_unset_all(
+    scope: Scope,
+    sources: @ConfigSources,
+    name: StrView
+) -> Result<String, ConfigFail>
+    let loaded: LoadedConfig = load_target(scope, sources)?
+    let edited: String = match loaded.file.unset_all(name)
+        Ok(text) =>
+            text
+        Err(e) =>
+            return Err(edit_failure(e, name, EditKind.Unset))
+    write_and_ok(loaded.path.as_view(), edited.as_view())
+
+fn edit_remove_section(
+    scope: Scope,
+    sources: @ConfigSources,
+    name: StrView
+) -> Result<String, ConfigFail>
+    let wanted: SectionName = parse_section_name(name)
+    let loaded: LoadedConfig = load_target(scope, sources)?
+    let edited: String = remove_section(@loaded.file, @wanted, name)?
+    write_and_ok(loaded.path.as_view(), edited.as_view())
+
+fn edit_rename_section(
+    scope: Scope,
+    sources: @ConfigSources,
+    old: StrView,
+    new: StrView,
+    target: @SectionName
+) -> Result<String, ConfigFail>
+    let wanted: SectionName = parse_section_name(old)
+    let new_header: String = format_section_header(target)
+    let loaded: LoadedConfig = load_target(scope, sources)?
+    let edited: String = rename_section(@loaded.file, @wanted, new_header.as_view(), old)?
+    write_and_ok(loaded.path.as_view(), edited.as_view())
+
+# Read the target file (an absent one is empty) and parse it for editing.
+fn load_target(scope: Scope, sources: @ConfigSources) -> Result<LoadedConfig, ConfigFail>
+    let path: String = write_target(scope, sources)?
+    let level: ConfigLevel = target_level(scope)
+    let text: String = match read_file(path.as_view())
+        Ok(found) =>
+            found
+        Err(e) =>
+            match e
+                NoEnt =>
+                    string_new()
+                _ =>
+                    return Err(ConfigFail.ReadFile(path, e))
+    let parsed: ConfigFile = match config_parse(level, path.as_view(), text.as_view())
+        Ok(file) =>
+            file
+        Err(e) =>
+            let described: String = e.describe()
+            return Err(ConfigFail.ParseFile(described))
+    Ok(LoadedConfig { path: path, file: parsed })
+
+fn write_target(scope: Scope, sources: @ConfigSources) -> Result<String, ConfigFail>
+    match scope
+        Scope.File(path) =>
+            Ok(string_from(path))
+        Scope.Local =>
+            match sources.local
+                Some(local) =>
+                    Ok(string_from(local.as_view()))
+                None =>
+                    Err(ConfigFail.NoLocalRepository)
+        Scope.Global =>
+            global_write_target(sources)
+        Scope.System =>
+            Ok(string_from(sources.system.as_view()))
+        Scope.All =>
+            match sources.local
+                Some(local) =>
+                    Ok(string_from(local.as_view()))
+                None =>
+                    Err(ConfigFail.NotInGitDir)
+
+# `--global` writes the XDG file when it exists, else `~/.gitconfig`.
+fn global_write_target(sources: @ConfigSources) -> Result<String, ConfigFail>
+    let paths: @Vec<String> = @sources.global
+    if paths.len() == 0
+        return Err(ConfigFail.HomeUnset)
+    var chosen: i64 = paths.len() - 1
+    for i in 0..paths.len()
+        let path = @paths[i]
+        if is_file(path.as_view())
+            chosen = i
+            break
+    let target = @paths[chosen]
+    Ok(string_from(target.as_view()))
+
+fn target_level(scope: Scope) -> ConfigLevel
+    match scope
+        Scope.System =>
+            ConfigLevel.System
+        Scope.Global =>
+            ConfigLevel.Global
+        _ =>
+            ConfigLevel.Repo
+
+fn edit_failure(e: ConfigError, name: StrView, kind: EditKind) -> ConfigFail
+    let described: String = e.describe()
+    match e.kind
+        MultipleValues(_) =>
+            match kind
+                EditKind.Set =>
+                    ConfigFail.MultipleSet(name)
+                EditKind.Unset =>
+                    ConfigFail.MultipleUnset(name)
+        NotSet(_) =>
+            ConfigFail.NotSet
+        BadName =>
+            ConfigFail.InvalidKey(name)
+        _ =>
+            ConfigFail.ParseFile(described)
+
+fn write_and_ok(path: StrView, text: StrView) -> Result<String, ConfigFail>
+    match write_file(path, text)
+        Ok(_) =>
+            Ok(string_new())
+        Err(e) =>
+            Err(ConfigFail.WriteFile(string_from(path), e))
+
+# ============================================================================
+# Section removal and renaming
+# ============================================================================
+
+fn remove_section(
+    file: @ConfigFile,
+    wanted: @SectionName,
+    display: StrView
+) -> Result<String, ConfigFail>
+    let text: StrView = file.text()
+    let headers: Vec<HeaderSpan> = header_spans(file)
+    var out: String = string_new()
+    var at: i64 = 0
+    var found: bool = false
+    for i in 0..headers.len()
+        let span = @headers[i]
+        if raw_matches(span, wanted)
+            found = true
+            out.push_str(text.slice(at, span.line_start))
+            at = span.body_end
+    if not found
+        return Err(ConfigFail.NoSection(display))
+    out.push_str(text.skip(at))
+    Ok(out)
+
+fn rename_section(
+    file: @ConfigFile,
+    wanted: @SectionName,
+    new_header: StrView,
+    display: StrView
+) -> Result<String, ConfigFail>
+    let text: StrView = file.text()
+    let headers: Vec<HeaderSpan> = header_spans(file)
+    var out: String = string_new()
+    var at: i64 = 0
+    var found: bool = false
+    for i in 0..headers.len()
+        let span = @headers[i]
+        if raw_matches(span, wanted)
+            found = true
+            out.push_str(text.slice(at, span.bracket_start))
+            out.push_str(new_header)
+            at = span.token_end
+    if not found
+        return Err(ConfigFail.NoSection(display))
+    out.push_str(text.skip(at))
+    Ok(out)
+
+fn raw_matches(span: @HeaderSpan, wanted: @SectionName) -> bool
+    if not span.section.as_view().eq(wanted.section)
+        return false
+    if span.has_subsection != wanted.has_subsection
+        return false
+    if wanted.has_subsection and not span.subsection.as_view().eq(wanted.subsection)
+        return false
+    true
+
+fn header_spans(file: @ConfigFile) -> Vec<HeaderSpan>
+    let text: StrView = file.text()
+    var out: Vec<HeaderSpan> = vec_new<HeaderSpan>()
+    for i in 0..file.sections.len()
+        let header = @file.sections[i]
+        let line_start: i64 = line_start_of(text, header.line_end)
+        var body_end: i64 = text.len
+        if i + 1 < file.sections.len()
+            let next = @file.sections[i + 1]
+            body_end = line_start_of(text, next.line_end)
+        match parse_raw_header(text, line_start)
+            Some(raw) =>
+                out.push(HeaderSpan {
+                    line_start: line_start,
+                    bracket_start: raw.bracket_start,
+                    token_end: raw.token_end,
+                    body_end: body_end,
+                    section: raw.section,
+                    subsection: raw.subsection,
+                    has_subsection: raw.has_subsection
+                })
+            None =>
+                out.push(HeaderSpan {
+                    line_start: line_start,
+                    bracket_start: line_start,
+                    token_end: line_start,
+                    body_end: body_end,
+                    section: string_new(),
+                    subsection: string_new(),
+                    has_subsection: false
+                })
+    out
+
+# The start of the physical line a section header ends on. `line_end` is just
+# past its newline (or the text's length).
+fn line_start_of(text: StrView, line_end: i64) -> i64
+    var body_end: i64 = line_end
+    if body_end > 0 and text.get(body_end - 1) == '\n'
+        body_end -= 1
+        if body_end > 0 and text.get(body_end - 1) == '\r'
+            body_end -= 1
+    var i: i64 = body_end
+    while i > 0
+        if text.get(i - 1) == '\n'
+            break
+        i -= 1
+    i
+
+fn parse_raw_header(text: StrView, line_start: i64) -> Option<RawHeader>
+    var i: i64 = line_start
+    while i < text.len and is_hspace(text.get(i))
+        i += 1
+    if i >= text.len or text.get(i) != '['
+        return None
+    let bracket_start: i64 = i
+    i += 1
+    let name_start: i64 = i
+    while i < text.len and is_section_char(text.get(i))
+        i += 1
+    if i == name_start
+        return None
+    let raw_name: StrView = text.slice(name_start, i)
+    i = skip_hspace(text, i)
+    var subsection: String = string_new()
+    var has_subsection: bool = false
+    if i < text.len and text.get(i) == '"'
+        has_subsection = true
+        match scan_raw_quoted(text, i + 1)
+            Some(quoted) =>
+                subsection = quoted.text
+                i = skip_hspace(text, quoted.next)
+            None =>
+                return None
+    if i >= text.len or text.get(i) != ']'
+        return None
+    let token_end: i64 = i + 1
+    if not has_subsection
+        let dot: i64 = raw_name.find_byte('.')
+        if dot < raw_name.len
+            return Some(RawHeader {
+                section: string_from(raw_name.take(dot)),
+                subsection: lower_string(raw_name.skip(dot + 1)),
+                has_subsection: true,
+                bracket_start: bracket_start,
+                token_end: token_end
+            })
+    Some(RawHeader {
+        section: string_from(raw_name),
+        subsection: subsection,
+        has_subsection: has_subsection,
+        bracket_start: bracket_start,
+        token_end: token_end
+    })
+
+# A scanner over a quoted header: a backslash consumes its escaped byte.
+fn scan_raw_quoted(text: StrView, at: i64) -> Option<QuotedRaw>
+    var i: i64 = at
+    var out: String = string_new()
+    while i < text.len
+        let c: u8 = text.get(i)
+        if c == '"'
+            return Some(QuotedRaw { text: out, next: i + 1 })
+        if c == '\n'
+            return None
+        if c == '\\'
+            if i + 1 >= text.len
+                return None
+            let escaped: u8 = text.get(i + 1)
+            match escaped
+                'n' =>
+                    out.push('\n')
+                't' =>
+                    out.push('\t')
+                'b' =>
+                    out.push(8)
+                '"' =>
+                    out.push('"')
+                '\\' =>
+                    out.push('\\')
+                _ =>
+                    return None
+            i += 2
+        else
+            out.push(c)
+            i += 1
+    None
+
+fn format_section_header(section: @SectionName) -> String
+    var out: String = string_new()
+    out.push('[')
+    out.push_str(section.section)
+    if section.has_subsection
+        out.push_str(" \"")
+        append_quoted(@&out, section.subsection)
+        out.push('"')
+    out.push(']')
+    out
+
+fn append_quoted(out: @&String, value: StrView)
+    for c in value
+        match c
+            '"' =>
+                out.push_str("\\\"")
+            '\\' =>
+                out.push_str("\\\\")
+            '\n' =>
+                out.push_str("\\n")
+            '\t' =>
+                out.push_str("\\t")
+            8 =>
+                out.push_str("\\b")
+            _ =>
+                out.push(c)
