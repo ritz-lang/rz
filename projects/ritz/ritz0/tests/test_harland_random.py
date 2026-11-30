@@ -315,12 +315,17 @@ def test_boot_reports_the_entropy_source():
     tier1 = TIER1.read_text()
     line = next((l for l in tier1.splitlines() if l.startswith("BOOT_TESTS=")), "")
     assert re.search(r"\brandom\b", line), "tier1's BOOT_TESTS names the random self-test"
-    # Boot samples the feature bits before the self-tests and says which
-    # source answered, or that GetRandom will fail.
+    # Boot calls random.ritz, which samples the feature bits before the
+    # self-tests and says which source answered, or that GetRandom will fail.
     main = _code(MAIN)
-    assert re.search(r"random_init\(\)", main), "boot must sample the feature bits"
+    assert re.search(r"\brandom_init_and_report\(\)", main), \
+        "boot must sample the feature bits"
+    assert main.index("random_init_and_report()") < main.index("boot_self_tests()"), \
+        "the source is sampled before the self-tests"
+    code = _code(RANDOM)
+    assert re.search(r"\brandom_init\(\)", code), "random.ritz samples the feature bits"
     for what in ("Entropy source: RDSEED", "Entropy source: RDRAND", "GetRandom fails"):
-        assert what in main, f"boot does not report {what}"
+        assert what in code, f"boot does not report {what}"
 
 
 @pytest.mark.unit
