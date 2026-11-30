@@ -79,9 +79,6 @@ RITZLIB_ALLOWLIST = {
                  "land with those tasks",
     "pager.ritz": "the pager for Deckard's log/diff (AGAST #5248); its first "
                   "production importer lands with Deckard",
-    "fs/walk.ritz": "the sorted recursive directory walk (AGAST #5241) for "
-                    "Deckard's status/add, rz's source walk and Buddhafinger's "
-                    "file picker; its first production importer lands with Deckard",
     "shlex.ritz": "POSIX shell word splitting and quoting for Deckard's "
                   "core.editor/core.pager and `!`-alias command lines, and "
                   "Rythoz's shlex (AGAST #5244, epic #5181); its first "

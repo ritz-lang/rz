@@ -281,3 +281,45 @@ def test_gate_prism_step_is_a_real_gate_with_a_timeout():
     assert "SKIP_BUILD=1" in step["run"], step["run"]
     parsed = [s for s in ci_local.load_steps() if BOOT_SCRIPT_PATH in s.run]
     assert len(parsed) == 1 and not parsed[0].is_setup
+
+
+# --------------------------------------------------------------------------
+# The scrollback check in the boot driver
+# --------------------------------------------------------------------------
+
+
+def _prism_session():
+    sys.path.insert(0, str(INDIUM / "tools"))
+    import prism_session
+
+    return prism_session
+
+
+@pytest.mark.unit
+def test_boot_driver_waits_for_the_last_numbered_line_and_the_prompt():
+    ps = _prism_session()
+    live = [f"line {n}" for n in range(178, 201)] + ["rzsh>"]
+    assert ps.numbered_done(live)
+    assert not ps.numbered_done(live[:-1]), "output still streaming: no prompt yet"
+    assert not ps.numbered_done(["line 1", "rzsh>"])
+
+
+@pytest.mark.unit
+def test_boot_driver_reads_an_earlier_line_only_once_scrolled_back():
+    ps = _prism_session()
+    live = [f"line {n}" for n in range(178, 201)] + ["rzsh>"]
+    lowest = min(ps.numbered_lines(live))
+    assert ps.scrolled_back(live, lowest) is None, "the live screen is not scrollback"
+    page_up = [f"line {n}" for n in range(155, 179)]
+    assert ps.scrolled_back(page_up, lowest) == 155
+    assert ps.scrolled_back(page_up + ["line 200"], lowest) is None
+
+
+@pytest.mark.unit
+def test_prism_image_stages_the_numbered_fixture():
+    """The boot driver runs /test/numbered to fill the scrollback."""
+    pkgs = (INDIUM / "initramfs.pkgs").read_text()
+    assert "test=numbered" in pkgs
+    bins = {b["name"] for b in tomllib.loads((INDIUM / "ritz.toml").read_text())["bin"]}
+    assert "numbered" in bins
+    assert _prism_session().NUMBERED.startswith("slash t e s t slash n u m b e r e d spc")

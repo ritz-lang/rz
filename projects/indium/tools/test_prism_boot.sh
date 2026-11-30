@@ -107,7 +107,7 @@ done
 
 # One boot: name, then the -serial argument. Prints prism_session.py's
 # `FRAME <seconds>` when the splash is up, and PASS when the terminal has
-# run `echo hi`.
+# run `echo hi` and /test/numbered, and Shift+PgUp shows an earlier line.
 boot() {
     local name="$1" serial="$2"
     local dir="$WORK/$name"
