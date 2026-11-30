@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# test/fixture_server.py - the hermetic HTTP server the live grab test fetches.
+# test/fixture_server.py - the hermetic HTTP server the live grab tests fetch.
 #
 # Binds 127.0.0.1 on an ephemeral port, prints that port as its first line,
 # then serves until killed or 60 seconds pass (so a failed test cannot leave
@@ -14,6 +14,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 BODY = b"hello grab\n"
 GZIPPED = gzip.compress(b"gzipped body\n", 9, mtime=0)
+# 36 bytes, so a range over it has readable endpoints.
+RANGE_CONTENT = b"0123456789abcdefghijklmnopqrstuvwxyz"
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -23,16 +25,28 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
+        self.handled()
+
+    def do_HEAD(self):
+        self.handled()
+
+    def do_POST(self):
+        self.handled()
+
+    def do_PUT(self):
+        self.handled()
+
+    def handled(self):
         try:
-            self.respond(head=False)
+            self.respond(head=(self.command == "HEAD"))
         except (BrokenPipeError, ConnectionResetError):
             pass
 
-    def do_HEAD(self):
-        try:
-            self.respond(head=True)
-        except (BrokenPipeError, ConnectionResetError):
-            pass
+    def request_body(self):
+        length = int(self.headers.get("Content-Length", "0") or "0")
+        if length <= 0:
+            return b""
+        return self.rfile.read(length)
 
     def respond(self, head):
         if self.path == "/body":
@@ -56,8 +70,77 @@ class Handler(BaseHTTPRequestHandler):
             self.plain(200, BODY, head)
         elif self.path == "/huge":
             self.huge(head)
+        elif self.path == "/echo":
+            self.echo(head)
+        elif self.path == "/echo-headers":
+            self.echo_headers(head)
+        elif self.path == "/postredirect":
+            self.redirect(303, "/echo")
+        elif self.path == "/range":
+            self.ranged(RANGE_CONTENT, head)
+        elif self.path == "/range-wrong":
+            self.ranged(RANGE_CONTENT, head, corrupt=True)
+        elif self.path == "/range-ignore":
+            self.plain(200, RANGE_CONTENT, head)
+        elif self.path == "/range-416":
+            self.unsatisfiable(head)
         else:
             self.plain(404, b"not found\n", head)
+
+    # The request method and body, so a test can see what the follow-up of a
+    # redirect carried.
+    def echo(self, head):
+        body = (self.command + "\n").encode() + self.request_body()
+        self.plain(200, body, head)
+
+    # The Range and If-Range the request carried, for the resume tests.
+    def echo_headers(self, head):
+        byte_range = self.headers.get("Range") or "-"
+        if_range = self.headers.get("If-Range") or "-"
+        body = ("Range: %s\nIf-Range: %s\n" % (byte_range, if_range)).encode()
+        self.plain(200, body, head)
+
+    def parse_range(self, spec, total):
+        raw = spec.split("=", 1)[1] if "=" in spec else spec
+        first, last = raw.split("-", 1)
+        if first == "":
+            count = int(last)
+            return (max(0, total - count), total - 1)
+        start = int(first)
+        if last == "":
+            return (start, total - 1)
+        return (start, int(last))
+
+    # A 206 over `content` honouring the request's Range; `corrupt` shifts the
+    # Content-Range start by one so the client must refuse it.
+    def ranged(self, content, head, corrupt=False):
+        total = len(content)
+        spec = self.headers.get("Range")
+        if spec is None:
+            self.plain(200, content, head)
+            return
+        start, end = self.parse_range(spec, total)
+        if start >= total:
+            self.unsatisfiable(head)
+            return
+        start = max(0, start)
+        end = min(end, total - 1)
+        chunk = content[start:end + 1]
+        named_start = start + 1 if corrupt else start
+        self.send_response(206)
+        self.send_header(
+            "Content-Range", "bytes %d-%d/%d" % (named_start, end, total)
+        )
+        self.send_header("Content-Length", str(len(chunk)))
+        self.end_headers()
+        if not head:
+            self.wfile.write(chunk)
+
+    def unsatisfiable(self, head):
+        self.send_response(416)
+        self.send_header("Content-Range", "bytes */%d" % len(RANGE_CONTENT))
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
     def huge(self, head):
         size = 16 * 1024 * 1024 + 1

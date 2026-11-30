@@ -10,6 +10,12 @@ import ritzlib.span { Span }
 import ritzlib.strview { StrView }
 import ritzlib.string { String, string_new }
 
+import http.message { Method }
+
+import lib.protocol {
+    RangeError, RangeSpec, form_urlencode, method_from_name, parse_range,
+}
+
 # How many redirects grab follows before giving up, matching curl's default.
 pub const DEFAULT_MAX_REDIRECTS: i64 = 10
 
@@ -36,7 +42,21 @@ pub enum Output
     Path(StrView)                     # -o FILE
     FromUrl                           # -O
 
-# The parsed command line. Every StrView views the argv it was parsed from.
+# Where a -C/--continue-at download continues from. Auto takes the local
+# file's current size, so a re-run fetches only what is missing.
+pub enum ContinueAt
+    Auto                              # -C -
+    Offset(i64)                       # -C N
+
+# How the request body was given, which picks its default Content-Type.
+pub enum BodyKind
+    None
+    Form                              # --data, --data-binary, --data-urlencode
+    Json                              # --json
+    Upload                            # -T/--upload-file
+
+# The parsed command line. Every StrView views the argv it was parsed from;
+# the body text is owned because --data-urlencode rewrites it.
 pub struct Options
     url: StrView                       # the one positional argument
     output: Output
@@ -48,6 +68,35 @@ pub struct Options
     fail_on_status: bool               # --fail: a 4xx or 5xx is an error
     max_time_ms: Option<i64>           # --max-time SECONDS, in milliseconds
     max_redirects: i64                 # --max-redirs N
+    method: Option<Method>             # -X/--request METHOD
+    body: String                       # the joined --data* text
+    body_kind: BodyKind                # what --data* or -T gave
+    upload: Option<StrView>            # -T FILE, read by the fetch
+    continue_at: Option<ContinueAt>    # -C/--continue-at
+    range: Option<RangeSpec>           # --range RANGE
+
+impl Options
+    # The method the request carries: -X, else the one the body, -T or -I
+    # implies.
+    pub fn request_method(self: @Options) -> Method
+        match self.method
+            Some(chosen) => return chosen
+            None => pass
+        match self.upload
+            Some(_) => return Method.Put
+            None => pass
+        match self.body_kind
+            BodyKind.None => if self.head then Method.Head else Method.Get
+            _ => Method.Post
+
+    # True when a request body is present, even an empty one.
+    pub fn has_body(self: @Options) -> bool
+        match self.body_kind
+            BodyKind.None =>
+                match self.upload
+                    Some(_) => true
+                    None => false
+            _ => true
 
 # Why the command line was refused. A payload views the offending argument.
 pub enum UsageError
@@ -55,6 +104,13 @@ pub enum UsageError
     MissingValue(StrView)
     BadNumber(StrView)                # not a whole number in the option's range
     BadHeader(StrView)                # not "Name: value"
+    BadMethod(StrView)                # not a method the HTTP client knows
+    BadRange(StrView)                 # --range that is not one byte range
+    BadContinueAt(StrView)            # -C that is not "-" or an offset
+    BadUpload(StrView)                # -T "-" or an empty path
+    ContinueNeedsFile                 # -C with stdout: there is no file to add to
+    RangeConflict                     # -C and --range name two different ranges
+    BodyConflict                      # -T with --data*: one body, not two
     NoUrl
     ExtraUrl(StrView)
     OutputConflict                    # -o and -O both given
@@ -69,6 +125,15 @@ impl UsageError
             MissingValue(opt) => format_into(@&out, "option '{opt}' needs a value")
             BadNumber(opt) => format_into(@&out, "option '{opt}' needs a whole number in range")
             BadHeader(text) => format_into(@&out, "malformed header '{text}' (want 'Name: value')")
+            BadMethod(text) => format_into(@&out, "unknown HTTP method '{text}'")
+            BadRange(text) => format_into(@&out, "malformed range '{text}'")
+            BadContinueAt(text) => format_into(@&out, "'{text}' is not '-' or a byte offset")
+            BadUpload(text) =>
+                format_into(@&out, "-T '{text}': reading the body from stdin is unsupported")
+            ContinueNeedsFile =>
+                format_into(@&out, "-C needs -o or -O: there is no file to continue")
+            RangeConflict => format_into(@&out, "-C and --range name two different ranges")
+            BodyConflict => format_into(@&out, "-T and --data* both give a body; use one")
             NoUrl => format_into(@&out, "no URL given")
             ExtraUrl(text) => format_into(@&out, "unexpected second URL '{text}'")
             OutputConflict => format_into(@&out, "-o and -O are mutually exclusive")
@@ -81,6 +146,14 @@ enum Setting
     Header(Header)
     MaxTime(i64)
     MaxRedirects(i64)
+    Request(Method)
+    Data(StrView)                     # --data: literal, form encoded already
+    DataBinary(StrView)               # --data-binary: literal
+    DataUrlencode(StrView)            # --data-urlencode: encode the value
+    Json(StrView)                     # --json: literal, JSON default headers
+    Upload(StrView)                   # -T FILE
+    Continue(ContinueAt)
+    Range(RangeSpec)
 
 # The parser's accumulating state. Every StrView views the argv.
 struct Parser
@@ -94,6 +167,12 @@ struct Parser
     fail_on_status: bool
     max_time_ms: Option<i64>
     max_redirects: i64
+    method: Option<Method>
+    body: String
+    body_kind: BodyKind
+    upload: Option<StrView>
+    continue_at: Option<ContinueAt>
+    range: Option<RangeSpec>
 
 impl Parser
     fn new() -> Parser
@@ -108,6 +187,12 @@ impl Parser
             fail_on_status: false,
             max_time_ms: None,
             max_redirects: DEFAULT_MAX_REDIRECTS,
+            method: None,
+            body: string_new(),
+            body_kind: BodyKind.None,
+            upload: None,
+            continue_at: None,
+            range: None,
         }
 
     fn take_setting(self: @&Parser, setting: Setting) -> Result<(), UsageError>
@@ -122,6 +207,67 @@ impl Parser
             MaxRedirects(count) =>
                 self.max_redirects = count
                 Ok(())
+            Request(method) =>
+                self.method = Some(method)
+                Ok(())
+            Data(text) =>
+                self.add_body(BodyKind.Form, text)
+                Ok(())
+            DataBinary(text) =>
+                self.add_body(BodyKind.Form, text)
+                Ok(())
+            DataUrlencode(text) =>
+                self.add_urlencoded(text)
+                Ok(())
+            Json(text) =>
+                self.add_body(BodyKind.Json, text)
+                Ok(())
+            Upload(path) => self.set_upload(path)
+            Continue(at) =>
+                self.continue_at = Some(at)
+                Ok(())
+            Range(spec) =>
+                self.range = Some(spec)
+                Ok(())
+
+    # Append `text` to the body, separating data options with '&'. The first
+    # data option fixes the default Content-Type; a later --json makes it
+    # JSON, because asking for JSON is the more specific request.
+    fn add_body(self: @&Parser, kind: BodyKind, text: StrView)
+        match self.body_kind
+            BodyKind.None => pass
+            _ => self.body.push('&')
+        self.body.push_str(text)
+        match self.body_kind
+            BodyKind.None =>
+                self.body_kind = kind
+            BodyKind.Json => pass
+            _ =>
+                match kind
+                    BodyKind.Json => self.body_kind = BodyKind.Json
+                    _ => pass
+
+    # `--data-urlencode`: "name=value" keeps the name unencoded and encodes
+    # the value; "value" and "=value" encode the whole value.
+    fn add_urlencoded(self: @&Parser, text: StrView)
+        match text.split_once('=')
+            Some(pair) =>
+                var encoded: String = string_new()
+                if not pair.before.is_empty()
+                    encoded.push_str(pair.before)
+                    encoded.push('=')
+                let value: String = form_urlencode(pair.after)
+                encoded.push_str(value.as_view())
+                self.add_body(BodyKind.Form, encoded.as_view())
+            None =>
+                let value: String = form_urlencode(text)
+                self.add_body(BodyKind.Form, value.as_view())
+
+    fn set_upload(self: @&Parser, path: StrView) -> Result<(), UsageError>
+        if path.is_empty() or path.eq("-")
+            return Err(UsageError.BadUpload(path))
+        self.upload = Some(path)
+        Ok(())
 
     fn set_output_path(self: @&Parser, path: StrView) -> Result<(), UsageError>
         match self.output
@@ -164,6 +310,21 @@ impl Parser
         let url: StrView = match self.url
             Some(url) => url
             None => return Err(UsageError.NoUrl)
+        match self.upload
+            Some(_) =>
+                match self.body_kind
+                    BodyKind.None => pass
+                    _ => return Err(UsageError.BodyConflict)
+            None => pass
+        match self.continue_at
+            Some(_) =>
+                match self.range
+                    Some(_) => return Err(UsageError.RangeConflict)
+                    None => pass
+                match self.output
+                    Output.Stdout => return Err(UsageError.ContinueNeedsFile)
+                    _ => pass
+            None => pass
         Ok(Options {
             url: url,
             output: self.output,
@@ -175,6 +336,12 @@ impl Parser
             fail_on_status: self.fail_on_status,
             max_time_ms: self.max_time_ms,
             max_redirects: self.max_redirects,
+            method: self.method,
+            body: self.body,
+            body_kind: self.body_kind,
+            upload: self.upload,
+            continue_at: self.continue_at,
+            range: self.range,
         })
 
 # `argv` is the arguments after the program name. A `--` ends option parsing;
@@ -195,7 +362,7 @@ pub fn parse(argv: Span<StrView>) -> Result<Options, UsageError>
         if not end_of_options and arg.starts_with("--")
             match arg.split_once('=')
                 Some(pair) =>
-                    parser.take_setting(parse_long_setting(pair.before, pair.after)?)?
+                    parser.take_setting(parse_setting(pair.before, pair.after)?)?
                     continue
                 None => pass
         if end_of_options or not arg.starts_with("-") or arg.eq("-")
@@ -217,18 +384,17 @@ pub fn parse(argv: Span<StrView>) -> Result<Options, UsageError>
 
 # Whether `arg` is an option that takes the following argument as its value.
 fn is_value_option(arg: StrView) -> bool
-    arg.eq("-o") or arg.eq("-H") or arg.eq("--max-time") or arg.eq("--max-redirs")
+    if arg.eq("-o") or arg.eq("-H") or arg.eq("-X") or arg.eq("-T") or arg.eq("-C")
+        return true
+    if arg.eq("--max-time") or arg.eq("--max-redirs") or arg.eq("--request")
+        return true
+    if arg.eq("--data") or arg.eq("--data-binary") or arg.eq("--data-urlencode")
+        return true
+    if arg.eq("--json") or arg.eq("--upload-file") or arg.eq("--continue-at")
+        return true
+    arg.eq("--range")
 
-# The setting a `--name=value` names. Only the two numeric long options may
-# use that form.
-fn parse_long_setting(name: StrView, value: StrView) -> Result<Setting, UsageError>
-    if name.eq("--max-time")
-        return Ok(Setting.MaxTime(parse_max_time(value)?))
-    if name.eq("--max-redirs")
-        return Ok(Setting.MaxRedirects(parse_max_redirects(value)?))
-    Err(UsageError.UnknownOption(name))
-
-# The setting a value option and the argument after it name.
+# The setting a value option and the argument after it (or `=value`) name.
 fn parse_setting(option: StrView, value: StrView) -> Result<Setting, UsageError>
     if option.eq("-o")
         return Ok(Setting.OutputPath(value))
@@ -238,7 +404,46 @@ fn parse_setting(option: StrView, value: StrView) -> Result<Setting, UsageError>
         return Ok(Setting.MaxTime(parse_max_time(value)?))
     if option.eq("--max-redirs")
         return Ok(Setting.MaxRedirects(parse_max_redirects(value)?))
+    if option.eq("-X") or option.eq("--request")
+        return Ok(Setting.Request(parse_method(value)?))
+    if option.eq("--data")
+        return Ok(Setting.Data(value))
+    if option.eq("--data-binary")
+        return Ok(Setting.DataBinary(value))
+    if option.eq("--data-urlencode")
+        return Ok(Setting.DataUrlencode(value))
+    if option.eq("--json")
+        return Ok(Setting.Json(value))
+    if option.eq("-T") or option.eq("--upload-file")
+        return Ok(Setting.Upload(value))
+    if option.eq("-C") or option.eq("--continue-at")
+        return Ok(Setting.Continue(parse_continue_at(value)?))
+    if option.eq("--range")
+        return Ok(Setting.Range(parse_range_setting(value)?))
     Err(UsageError.UnknownOption(option))
+
+# A method name the HTTP client knows, case-insensitively.
+fn parse_method(text: StrView) -> Result<Method, UsageError>
+    match method_from_name(text)
+        Some(method) => Ok(method)
+        None => Err(UsageError.BadMethod(text))
+
+# "-" for the local file's size, or a non-negative byte offset.
+fn parse_continue_at(text: StrView) -> Result<ContinueAt, UsageError>
+    if text.eq("-")
+        return Ok(ContinueAt.Auto)
+    match text.parse_i64()
+        Some(offset) =>
+            if offset < 0
+                return Err(UsageError.BadContinueAt(text))
+            Ok(ContinueAt.Offset(offset))
+        None => Err(UsageError.BadContinueAt(text))
+
+# One byte range, as protocol's parser names it.
+fn parse_range_setting(text: StrView) -> Result<RangeSpec, UsageError>
+    match parse_range(text)
+        Ok(spec) => Ok(spec)
+        Err(_) => Err(UsageError.BadRange(text))
 
 # A positive whole number of seconds, as milliseconds.
 fn parse_max_time(text: StrView) -> Result<i64, UsageError>

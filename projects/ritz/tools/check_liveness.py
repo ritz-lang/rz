@@ -117,8 +117,6 @@ RITZLIB_ALLOWLIST = {
                  "those tasks",
     "utf16.ritz": "UTF-16 units and WTF-8 for z8 and ritz-lsp (epic #5183); "
                   "its first production importer lands with them",
-    "datetime.ritz": "civil-time conversion for Deckard and grab (epic #5188); "
-                     "its first production importers land with them",
     "math/exp.ritz": "the f64 exp/log API; its first production importer "
                      "lands with the interpreters",
     "math/pow.ritz": "the f64 x^y API; its first production importer "
