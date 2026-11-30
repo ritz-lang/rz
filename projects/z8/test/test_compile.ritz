@@ -1,0 +1,602 @@
+# test_compile: hand-built AST fixtures lower to committed golden functions.
+#
+# The parser does not exist yet, so each fixture builds its tree with the
+# builders below. The golden is the disassembly render() produces, one block
+# per function with its frame shape; it changes only when the lowering does.
+
+import ritzlib.fs { read_file, path_join }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import lib.ast {
+    Ast, Node, NodeId, ast_new, BinOp, UnOp, UpdateOp, UpdateFixity,
+    AssignOp, VarKind, FunctionKind, FunctionData, ForData, ChildRun
+}
+import lib.bytecode { PatchError }
+import lib.compile {
+    CompiledProgram, CompileError, compile_program, compile_function,
+    MAX_COMPILE_DEPTH
+}
+
+const GOLDEN_DIR: StrView = "test/compile"
+
+# Builders -----------------------------------------------------------------
+
+fn number(ast: @&Ast, value: f64) -> NodeId
+    ast.add(Node.NumberLiteral(value))
+
+fn string_lit(ast: @&Ast, text: StrView) -> NodeId
+    ast.add(Node.StringLiteral(text))
+
+fn bigint_lit(ast: @&Ast, digits: StrView) -> NodeId
+    ast.add(Node.BigIntLiteral(digits))
+
+fn boolean_lit(ast: @&Ast, value: bool) -> NodeId
+    ast.add(Node.BooleanLiteral(value))
+
+fn null_lit(ast: @&Ast) -> NodeId
+    ast.add(Node.NullLiteral)
+
+fn undefined_lit(ast: @&Ast) -> NodeId
+    ast.add(Node.UndefinedLiteral)
+
+fn identifier(ast: @&Ast, name: StrView) -> NodeId
+    ast.add(Node.Identifier(name))
+
+fn this_expr(ast: @&Ast) -> NodeId
+    ast.add(Node.This)
+
+fn binary(ast: @&Ast, op: BinOp, left: NodeId, right: NodeId) -> NodeId
+    ast.add(Node.Binary(op, left, right))
+
+fn unary(ast: @&Ast, op: UnOp, operand: NodeId) -> NodeId
+    ast.add(Node.Unary(op, operand))
+
+fn update(ast: @&Ast, op: UpdateOp, fixity: UpdateFixity, operand: NodeId) -> NodeId
+    ast.add(Node.Update(op, fixity, operand))
+
+fn assign(ast: @&Ast, op: AssignOp, target: NodeId, value: NodeId) -> NodeId
+    ast.add(Node.Assignment(op, target, value))
+
+fn call(ast: @&Ast, callee: NodeId, args: [NodeId]) -> NodeId
+    let run: ChildRun = ast.add_children(args)
+    ast.add(Node.Call(callee, run))
+
+fn member(ast: @&Ast, object: NodeId, name: StrView) -> NodeId
+    ast.add(Node.Member(object, name))
+
+fn index(ast: @&Ast, object: NodeId, key: NodeId) -> NodeId
+    ast.add(Node.Index(object, key))
+
+fn conditional(ast: @&Ast, test: NodeId, consequent: NodeId, alternate: NodeId) -> NodeId
+    ast.add(Node.Conditional(test, consequent, alternate))
+
+fn array_lit(ast: @&Ast, elements: [NodeId]) -> NodeId
+    let run: ChildRun = ast.add_children(elements)
+    ast.add(Node.ArrayLiteral(run))
+
+fn object_lit(ast: @&Ast, members: [NodeId]) -> NodeId
+    let run: ChildRun = ast.add_children(members)
+    ast.add(Node.ObjectLiteral(run))
+
+fn property(ast: @&Ast, key: NodeId, value: NodeId) -> NodeId
+    ast.add(Node.Property(key, value))
+
+fn spread(ast: @&Ast, operand: NodeId) -> NodeId
+    ast.add(Node.Spread(operand))
+
+fn function_node(ast: @&Ast, kind: FunctionKind, name: Option<StrView>, params: [NodeId], body: NodeId) -> NodeId
+    let run: ChildRun = ast.add_children(params)
+    ast.add(Node.Function(FunctionData {
+        kind: kind,
+        name: name,
+        params: run,
+        body: body
+    }))
+
+fn expr_stmt(ast: @&Ast, expression: NodeId) -> NodeId
+    ast.add(Node.ExpressionStatement(expression))
+
+fn block(ast: @&Ast, statements: [NodeId]) -> NodeId
+    let run: ChildRun = ast.add_children(statements)
+    ast.add(Node.Block(run))
+
+fn program_of(ast: @&Ast, statements: [NodeId]) -> NodeId
+    let run: ChildRun = ast.add_children(statements)
+    ast.add(Node.Program(run))
+
+fn declarator(ast: @&Ast, target: NodeId, init: Option<NodeId>) -> NodeId
+    ast.add(Node.VariableDeclarator(target, init))
+
+fn var_decl(ast: @&Ast, kind: VarKind, declarators: [NodeId]) -> NodeId
+    let run: ChildRun = ast.add_children(declarators)
+    ast.add(Node.VariableDeclaration(kind, run))
+
+fn if_stmt(ast: @&Ast, test: NodeId, consequent: NodeId, alternate: Option<NodeId>) -> NodeId
+    ast.add(Node.If(test, consequent, alternate))
+
+fn while_stmt(ast: @&Ast, test: NodeId, body: NodeId) -> NodeId
+    ast.add(Node.While(test, body))
+
+fn do_while(ast: @&Ast, body: NodeId, test: NodeId) -> NodeId
+    ast.add(Node.DoWhile(body, test))
+
+fn for_stmt(ast: @&Ast, init: Option<NodeId>, test: Option<NodeId>, step: Option<NodeId>, body: NodeId) -> NodeId
+    ast.add(Node.For(ForData {
+        init: init,
+        test: test,
+        update: step,
+        body: body
+    }))
+
+fn return_stmt(ast: @&Ast, value: Option<NodeId>) -> NodeId
+    ast.add(Node.Return(value))
+
+fn throw_stmt(ast: @&Ast, value: NodeId) -> NodeId
+    ast.add(Node.Throw(value))
+
+# A `var obj = null; var k = 0; obj.x = obj[k] + 1;` program.
+fn build_properties(ast: @&Ast) -> NodeId
+    let obj_target: NodeId = identifier(ast, "obj")
+    let nothing: NodeId = null_lit(ast)
+    let obj_declarator: NodeId = declarator(ast, obj_target, Some(nothing))
+    let obj_declarators: [1]NodeId = [obj_declarator]
+    let obj_declaration: NodeId = var_decl(ast, VarKind.Var, @obj_declarators)
+    let k_target: NodeId = identifier(ast, "k")
+    let zero: NodeId = number(ast, 0.0)
+    let k_declarator: NodeId = declarator(ast, k_target, Some(zero))
+    let k_declarators: [1]NodeId = [k_declarator]
+    let k_declaration: NodeId = var_decl(ast, VarKind.Var, @k_declarators)
+    let member_object: NodeId = identifier(ast, "obj")
+    let member_expression: NodeId = member(ast, member_object, "x")
+    let index_object: NodeId = identifier(ast, "obj")
+    let index_key: NodeId = identifier(ast, "k")
+    let index_expression: NodeId = index(ast, index_object, index_key)
+    let one: NodeId = number(ast, 1.0)
+    let sum: NodeId = binary(ast, BinOp.Add, index_expression, one)
+    let assignment: NodeId = assign(ast, AssignOp.Assign, member_expression, sum)
+    let statement: NodeId = expr_stmt(ast, assignment)
+    let statements: [3]NodeId = [obj_declaration, k_declaration, statement]
+    program_of(ast, @statements)
+
+# Rendering and goldens ----------------------------------------------------
+
+fn render(program: @CompiledProgram) -> String
+    var out: String = string_new()
+    for i in 0..program.function_count()
+        match program.function(i)
+            Some(func) =>
+                out.push_str("-- function ")
+                out.push_i64(i)
+                out.push_str(" arity ")
+                out.push_i64(func.frame.arity)
+                out.push_str(" regs ")
+                out.push_i64(func.frame.n_regs)
+                out.push_str(" --\n")
+                func.disassemble_into(@&out)
+            None =>
+                pass
+    out
+
+[[test_helper]]
+fn golden(name: StrView) -> String
+    let path: String = path_join(GOLDEN_DIR, name)
+    match read_file(path.as_view())
+        Ok(text) => text
+        Err(_) =>
+            print("cannot read {path.as_view()}\n")
+            assert false, "a golden file is readable"
+            string_new()
+
+[[test_helper]]
+fn assert_golden(ast: @Ast, root: NodeId, name: StrView)
+    match compile_program(ast, root)
+        Ok(program) =>
+            let actual: String = render(@program)
+            let expected: String = golden(name)
+            if not actual.eq_string(@expected)
+                print("actual:\n{actual.as_view()}\nexpected:\n{expected.as_view()}\n")
+            assert actual.eq_string(@expected), "the golden disassembly"
+        Err(error) =>
+            print("compile error: {error.describe().as_view()}\n")
+            assert false, "the fixture compiles"
+
+# Fixtures -----------------------------------------------------------------
+
+[[test]]
+fn test_compile_arithmetic_precedence() -> i32
+    var ast: Ast = ast_new("var x = 1 + 2 * 3; x;")
+    let one: NodeId = number(@&ast, 1.0)
+    let two: NodeId = number(@&ast, 2.0)
+    let three: NodeId = number(@&ast, 3.0)
+    let product: NodeId = binary(@&ast, BinOp.Multiply, two, three)
+    let sum: NodeId = binary(@&ast, BinOp.Add, one, product)
+    let target: NodeId = identifier(@&ast, "x")
+    let initializer: NodeId = declarator(@&ast, target, Some(sum))
+    let declarations: [1]NodeId = [initializer]
+    let declaration: NodeId = var_decl(@&ast, VarKind.Var, @declarations)
+    let read_value: NodeId = identifier(@&ast, "x")
+    let read: NodeId = expr_stmt(@&ast, read_value)
+    let statements: [2]NodeId = [declaration, read]
+    let root: NodeId = program_of(@&ast, @statements)
+    assert_golden(@ast, root, "arithmetic.golden")
+    0
+
+[[test]]
+fn test_compile_if_else_and_while() -> i32
+    var ast: Ast = ast_new("var x = 1; if (x) { x = 2; } else { x = 3; } while (x) { x = x - 1; }")
+    let initial_target: NodeId = identifier(@&ast, "x")
+    let one: NodeId = number(@&ast, 1.0)
+    let initializer: NodeId = declarator(@&ast, initial_target, Some(one))
+    let initializers: [1]NodeId = [initializer]
+    let declaration: NodeId = var_decl(@&ast, VarKind.Var, @initializers)
+    let test_value: NodeId = identifier(@&ast, "x")
+    let two: NodeId = number(@&ast, 2.0)
+    let then_target: NodeId = identifier(@&ast, "x")
+    let then_assignment: NodeId = assign(@&ast, AssignOp.Assign, then_target, two)
+    let then_statement: NodeId = expr_stmt(@&ast, then_assignment)
+    let then_statements: [1]NodeId = [then_statement]
+    let then_block: NodeId = block(@&ast, @then_statements)
+    let three: NodeId = number(@&ast, 3.0)
+    let else_target: NodeId = identifier(@&ast, "x")
+    let else_assignment: NodeId = assign(@&ast, AssignOp.Assign, else_target, three)
+    let else_statement: NodeId = expr_stmt(@&ast, else_assignment)
+    let else_statements: [1]NodeId = [else_statement]
+    let else_block: NodeId = block(@&ast, @else_statements)
+    let conditional: NodeId = if_stmt(@&ast, test_value, then_block, Some(else_block))
+    let loop_test: NodeId = identifier(@&ast, "x")
+    let left: NodeId = identifier(@&ast, "x")
+    let decrement: NodeId = number(@&ast, 1.0)
+    let difference: NodeId = binary(@&ast, BinOp.Subtract, left, decrement)
+    let body_target: NodeId = identifier(@&ast, "x")
+    let body_assignment: NodeId = assign(@&ast, AssignOp.Assign, body_target, difference)
+    let body_statement: NodeId = expr_stmt(@&ast, body_assignment)
+    let body_statements: [1]NodeId = [body_statement]
+    let body_block: NodeId = block(@&ast, @body_statements)
+    let loop_node: NodeId = while_stmt(@&ast, loop_test, body_block)
+    let statements: [3]NodeId = [declaration, conditional, loop_node]
+    let root: NodeId = program_of(@&ast, @statements)
+    assert_golden(@ast, root, "control_flow.golden")
+    0
+
+[[test]]
+fn test_compile_closures_capture_through_environments() -> i32
+    var ast: Ast = ast_new("function outer(){let x=1;return function(){return x;};}")
+    var no_params: Vec<NodeId> = vec_new<NodeId>()
+    let one: NodeId = number(@&ast, 1.0)
+    let x_target: NodeId = identifier(@&ast, "x")
+    let x_declarator: NodeId = declarator(@&ast, x_target, Some(one))
+    let x_declarators: [1]NodeId = [x_declarator]
+    let x_declaration: NodeId = var_decl(@&ast, VarKind.Let, @x_declarators)
+    let x_read: NodeId = identifier(@&ast, "x")
+    let inner_return: NodeId = return_stmt(@&ast, Some(x_read))
+    let inner_statements: [1]NodeId = [inner_return]
+    let inner_body: NodeId = block(@&ast, @inner_statements)
+    let inner: NodeId = function_node(@&ast, FunctionKind.Expression, None, @no_params, inner_body)
+    let outer_return: NodeId = return_stmt(@&ast, Some(inner))
+    let outer_statements: [2]NodeId = [x_declaration, outer_return]
+    let outer_body: NodeId = block(@&ast, @outer_statements)
+    let outer: NodeId = function_node(@&ast, FunctionKind.Declaration, Some("outer"), @no_params, outer_body)
+    let statements: [1]NodeId = [outer]
+    let root: NodeId = program_of(@&ast, @statements)
+    assert_golden(@ast, root, "closure.golden")
+    0
+
+[[test]]
+fn test_compile_for_with_lexical_loop_variable() -> i32
+    var ast: Ast = ast_new("for (let i = 0; i < 3; i++) {}")
+    let zero: NodeId = number(@&ast, 0.0)
+    let i_target: NodeId = identifier(@&ast, "i")
+    let i_declarator: NodeId = declarator(@&ast, i_target, Some(zero))
+    let i_declarators: [1]NodeId = [i_declarator]
+    let init: NodeId = var_decl(@&ast, VarKind.Let, @i_declarators)
+    let i_test: NodeId = identifier(@&ast, "i")
+    let three: NodeId = number(@&ast, 3.0)
+    let test: NodeId = binary(@&ast, BinOp.Less, i_test, three)
+    let i_update: NodeId = identifier(@&ast, "i")
+    let step: NodeId = update(@&ast, UpdateOp.Increment, UpdateFixity.Postfix, i_update)
+    var empty: Vec<NodeId> = vec_new<NodeId>()
+    let body: NodeId = block(@&ast, @empty)
+    let loop_node: NodeId = for_stmt(@&ast, Some(init), Some(test), Some(step), body)
+    let statements: [1]NodeId = [loop_node]
+    let root: NodeId = program_of(@&ast, @statements)
+    assert_golden(@ast, root, "for_let.golden")
+    0
+
+[[test]]
+fn test_compile_logical_and_conditional() -> i32
+    var ast: Ast = ast_new("var a = 1; var b = 2; var c = 0; a && b; a || b; a ?? b; c ? a : b;")
+    let a_target: NodeId = identifier(@&ast, "a")
+    let one: NodeId = number(@&ast, 1.0)
+    let a_declarator: NodeId = declarator(@&ast, a_target, Some(one))
+    let a_declarators: [1]NodeId = [a_declarator]
+    let a_declaration: NodeId = var_decl(@&ast, VarKind.Var, @a_declarators)
+    let b_target: NodeId = identifier(@&ast, "b")
+    let two: NodeId = number(@&ast, 2.0)
+    let b_declarator: NodeId = declarator(@&ast, b_target, Some(two))
+    let b_declarators: [1]NodeId = [b_declarator]
+    let b_declaration: NodeId = var_decl(@&ast, VarKind.Var, @b_declarators)
+    let c_target: NodeId = identifier(@&ast, "c")
+    let zero: NodeId = number(@&ast, 0.0)
+    let c_declarator: NodeId = declarator(@&ast, c_target, Some(zero))
+    let c_declarators: [1]NodeId = [c_declarator]
+    let c_declaration: NodeId = var_decl(@&ast, VarKind.Var, @c_declarators)
+    let and_left: NodeId = identifier(@&ast, "a")
+    let and_right: NodeId = identifier(@&ast, "b")
+    let and_expression: NodeId = binary(@&ast, BinOp.LogicalAnd, and_left, and_right)
+    let and_statement: NodeId = expr_stmt(@&ast, and_expression)
+    let or_left: NodeId = identifier(@&ast, "a")
+    let or_right: NodeId = identifier(@&ast, "b")
+    let or_expression: NodeId = binary(@&ast, BinOp.LogicalOr, or_left, or_right)
+    let or_statement: NodeId = expr_stmt(@&ast, or_expression)
+    let nullish_left: NodeId = identifier(@&ast, "a")
+    let nullish_right: NodeId = identifier(@&ast, "b")
+    let nullish_expression: NodeId = binary(@&ast, BinOp.Nullish, nullish_left, nullish_right)
+    let nullish_statement: NodeId = expr_stmt(@&ast, nullish_expression)
+    let condition: NodeId = identifier(@&ast, "c")
+    let consequent: NodeId = identifier(@&ast, "a")
+    let alternate: NodeId = identifier(@&ast, "b")
+    let select: NodeId = conditional(@&ast, condition, consequent, alternate)
+    let select_statement: NodeId = expr_stmt(@&ast, select)
+    let statements: [7]NodeId = [a_declaration, b_declaration, c_declaration,
+        and_statement, or_statement, nullish_statement, select_statement]
+    let root: NodeId = program_of(@&ast, @statements)
+    assert_golden(@ast, root, "logical_conditional.golden")
+    0
+
+[[test]]
+fn test_compile_property_and_index_sites() -> i32
+    var ast: Ast = ast_new("var obj = null; var k = 0; obj.x = obj[k] + 1;")
+    let root: NodeId = build_properties(@&ast)
+    assert_golden(@ast, root, "properties.golden")
+    0
+
+[[test]]
+fn test_compile_reserves_one_feedback_slot_per_site() -> i32
+    var ast: Ast = ast_new("var obj = null; var k = 0; obj.x = obj[k] + 1;")
+    let root: NodeId = build_properties(@&ast)
+    match compile_program(@&ast, root)
+        Ok(program) =>
+            match program.function(0)
+                Some(entry) =>
+                    assert entry.feedback_count() == 2, "one load and one store site"
+                None =>
+                    assert false, "the entry function exists"
+        Err(error) =>
+            print("compile error: {error.describe().as_view()}\n")
+            assert false, "the fixture compiles"
+    0
+
+[[test]]
+fn test_compile_calls_keep_their_receiver() -> i32
+    var ast: Ast = ast_new("var f = null; var obj = null; var k = 0; f(1, 2); obj.m(3); obj[k](4);")
+    let f_target: NodeId = identifier(@&ast, "f")
+    let nothing_f: NodeId = null_lit(@&ast)
+    let f_declarator: NodeId = declarator(@&ast, f_target, Some(nothing_f))
+    let f_declarators: [1]NodeId = [f_declarator]
+    let f_declaration: NodeId = var_decl(@&ast, VarKind.Var, @f_declarators)
+    let obj_target: NodeId = identifier(@&ast, "obj")
+    let nothing_obj: NodeId = null_lit(@&ast)
+    let obj_declarator: NodeId = declarator(@&ast, obj_target, Some(nothing_obj))
+    let obj_declarators: [1]NodeId = [obj_declarator]
+    let obj_declaration: NodeId = var_decl(@&ast, VarKind.Var, @obj_declarators)
+    let k_target: NodeId = identifier(@&ast, "k")
+    let zero: NodeId = number(@&ast, 0.0)
+    let k_declarator: NodeId = declarator(@&ast, k_target, Some(zero))
+    let k_declarators: [1]NodeId = [k_declarator]
+    let k_declaration: NodeId = var_decl(@&ast, VarKind.Var, @k_declarators)
+    let callee: NodeId = identifier(@&ast, "f")
+    let arg_one: NodeId = number(@&ast, 1.0)
+    let arg_two: NodeId = number(@&ast, 2.0)
+    let call_args: [2]NodeId = [arg_one, arg_two]
+    let plain_call: NodeId = call(@&ast, callee, @call_args)
+    let plain_statement: NodeId = expr_stmt(@&ast, plain_call)
+    let method_object: NodeId = identifier(@&ast, "obj")
+    let method_callee: NodeId = member(@&ast, method_object, "m")
+    let method_arg: NodeId = number(@&ast, 3.0)
+    let method_args: [1]NodeId = [method_arg]
+    let method_call: NodeId = call(@&ast, method_callee, @method_args)
+    let method_statement: NodeId = expr_stmt(@&ast, method_call)
+    let computed_object: NodeId = identifier(@&ast, "obj")
+    let computed_key: NodeId = identifier(@&ast, "k")
+    let computed_callee: NodeId = index(@&ast, computed_object, computed_key)
+    let computed_arg: NodeId = number(@&ast, 4.0)
+    let computed_args: [1]NodeId = [computed_arg]
+    let computed_call: NodeId = call(@&ast, computed_callee, @computed_args)
+    let computed_statement: NodeId = expr_stmt(@&ast, computed_call)
+    let statements: [6]NodeId = [f_declaration, obj_declaration, k_declaration,
+        plain_statement, method_statement, computed_statement]
+    let root: NodeId = program_of(@&ast, @statements)
+    assert_golden(@ast, root, "calls.golden")
+    0
+
+[[test]]
+fn test_compile_compound_assignment_and_update() -> i32
+    var ast: Ast = ast_new("var x = 0; x += 2; x++; --x;")
+    let x_target: NodeId = identifier(@&ast, "x")
+    let zero: NodeId = number(@&ast, 0.0)
+    let x_declarator: NodeId = declarator(@&ast, x_target, Some(zero))
+    let x_declarators: [1]NodeId = [x_declarator]
+    let x_declaration: NodeId = var_decl(@&ast, VarKind.Var, @x_declarators)
+    let add_target: NodeId = identifier(@&ast, "x")
+    let two: NodeId = number(@&ast, 2.0)
+    let add_expression: NodeId = assign(@&ast, AssignOp.Add, add_target, two)
+    let add_statement: NodeId = expr_stmt(@&ast, add_expression)
+    let increment_target: NodeId = identifier(@&ast, "x")
+    let increment: NodeId = update(@&ast, UpdateOp.Increment, UpdateFixity.Postfix, increment_target)
+    let increment_statement: NodeId = expr_stmt(@&ast, increment)
+    let decrement_target: NodeId = identifier(@&ast, "x")
+    let decrement: NodeId = update(@&ast, UpdateOp.Decrement, UpdateFixity.Prefix, decrement_target)
+    let decrement_statement: NodeId = expr_stmt(@&ast, decrement)
+    let statements: [4]NodeId = [x_declaration, add_statement,
+        increment_statement, decrement_statement]
+    let root: NodeId = program_of(@&ast, @statements)
+    assert_golden(@ast, root, "assign_update.golden")
+    0
+
+[[test]]
+fn test_compile_literal_kinds() -> i32
+    var ast: Ast = ast_new("\"s\"; 42n; true; null; undefined; [1, 2]; ({a: 1});")
+    let text: NodeId = string_lit(@&ast, "s")
+    let text_statement: NodeId = expr_stmt(@&ast, text)
+    let digits: NodeId = bigint_lit(@&ast, "42")
+    let digits_statement: NodeId = expr_stmt(@&ast, digits)
+    let truth: NodeId = boolean_lit(@&ast, true)
+    let truth_statement: NodeId = expr_stmt(@&ast, truth)
+    let nothing: NodeId = null_lit(@&ast)
+    let nothing_statement: NodeId = expr_stmt(@&ast, nothing)
+    let missing: NodeId = undefined_lit(@&ast)
+    let missing_statement: NodeId = expr_stmt(@&ast, missing)
+    let first: NodeId = number(@&ast, 1.0)
+    let second: NodeId = number(@&ast, 2.0)
+    let elements: [2]NodeId = [first, second]
+    let array: NodeId = array_lit(@&ast, @elements)
+    let array_statement: NodeId = expr_stmt(@&ast, array)
+    let key: NodeId = identifier(@&ast, "a")
+    let value: NodeId = number(@&ast, 1.0)
+    let entry: NodeId = property(@&ast, key, value)
+    let members: [1]NodeId = [entry]
+    let object: NodeId = object_lit(@&ast, @members)
+    let object_statement: NodeId = expr_stmt(@&ast, object)
+    let statements: [7]NodeId = [text_statement, digits_statement, truth_statement,
+        nothing_statement, missing_statement, array_statement, object_statement]
+    let root: NodeId = program_of(@&ast, @statements)
+    assert_golden(@ast, root, "literals.golden")
+    0
+
+[[test]]
+fn test_compile_unresolved_name_is_a_global_load() -> i32
+    var ast: Ast = ast_new("foo;")
+    let global: NodeId = identifier(@&ast, "foo")
+    let statement: NodeId = expr_stmt(@&ast, global)
+    let statements: [1]NodeId = [statement]
+    let root: NodeId = program_of(@&ast, @statements)
+    assert_golden(@ast, root, "globals.golden")
+    0
+
+[[test]]
+fn test_compile_function_reports_arity_and_registers() -> i32
+    var ast: Ast = ast_new("function f(a, b) { return a + b; }")
+    let a_target: NodeId = identifier(@&ast, "a")
+    let b_target: NodeId = identifier(@&ast, "b")
+    let params: [2]NodeId = [a_target, b_target]
+    let left: NodeId = identifier(@&ast, "a")
+    let right: NodeId = identifier(@&ast, "b")
+    let sum: NodeId = binary(@&ast, BinOp.Add, left, right)
+    let ret: NodeId = return_stmt(@&ast, Some(sum))
+    let body_statements: [1]NodeId = [ret]
+    let body: NodeId = block(@&ast, @body_statements)
+    let function_id: NodeId = function_node(@&ast, FunctionKind.Declaration, Some("f"), @params, body)
+    match compile_function(@ast, function_id)
+        Ok(program) =>
+            match program.function(program.entry())
+                Some(func) =>
+                    assert func.frame.arity == 2, "two parameters"
+                    assert func.frame.n_regs == 5, "five register slots"
+                None =>
+                    assert false, "the entry function exists"
+        Err(error) =>
+            print("compile error: {error.describe().as_view()}\n")
+            assert false, "the function compiles"
+    0
+
+[[test]]
+fn test_compile_rejects_a_declaration_target_that_is_not_a_name() -> i32
+    var ast: Ast = ast_new("var 1;")
+    let target: NodeId = number(@&ast, 1.0)
+    let declaration_target: NodeId = declarator(@&ast, target, None)
+    let declarators: [1]NodeId = [declaration_target]
+    let declaration: NodeId = var_decl(@&ast, VarKind.Var, @declarators)
+    let statements: [1]NodeId = [declaration]
+    let root: NodeId = program_of(@&ast, @statements)
+    match compile_program(@&ast, root)
+        Ok(_) =>
+            assert false, "a non-name declaration target is an error"
+        Err(error) =>
+            match error
+                MissingBinding(_) =>
+                    pass
+                _ =>
+                    assert false, "the error names the missing binding"
+    0
+
+[[test]]
+fn test_compile_rejects_an_invalid_assignment_target() -> i32
+    var ast: Ast = ast_new("1 = 2;")
+    let target: NodeId = number(@&ast, 1.0)
+    let value: NodeId = number(@&ast, 2.0)
+    let expression: NodeId = assign(@&ast, AssignOp.Assign, target, value)
+    let statement: NodeId = expr_stmt(@&ast, expression)
+    let statements: [1]NodeId = [statement]
+    let root: NodeId = program_of(@&ast, @statements)
+    match compile_program(@&ast, root)
+        Ok(_) =>
+            assert false, "a literal is not an assignment target"
+        Err(error) =>
+            match error
+                InvalidTarget(_) =>
+                    pass
+                _ =>
+                    assert false, "the error names the invalid target"
+    0
+
+[[test]]
+fn test_compile_rejects_a_construct_this_stage_does_not_lower() -> i32
+    var ast: Ast = ast_new("throw 1;")
+    let value: NodeId = number(@&ast, 1.0)
+    let throwing: NodeId = throw_stmt(@&ast, value)
+    let statements: [1]NodeId = [throwing]
+    let root: NodeId = program_of(@&ast, @statements)
+    match compile_program(@&ast, root)
+        Ok(_) =>
+            assert false, "throw is not lowered yet"
+        Err(error) =>
+            match error
+                UnsupportedNode(_) =>
+                    pass
+                _ =>
+                    assert false, "the error names the unsupported construct"
+    0
+
+[[test]]
+fn test_compile_stops_at_the_depth_cap() -> i32
+    var ast: Ast = ast_new("nested unary")
+    var expression: NodeId = number(@&ast, 1.0)
+    for i in 0..(MAX_COMPILE_DEPTH + 2)
+        expression = unary(@&ast, UnOp.Negate, expression)
+    let statement: NodeId = expr_stmt(@&ast, expression)
+    let statements: [1]NodeId = [statement]
+    let root: NodeId = program_of(@&ast, @statements)
+    match compile_program(@&ast, root)
+        Ok(_) =>
+            assert false, "a tree past the cap is an error"
+        Err(error) =>
+            match error
+                DepthCap =>
+                    pass
+                _ =>
+                    assert false, "the error names the depth cap"
+    0
+
+[[test]]
+fn test_compile_bad_jump_describes_the_patch_error() -> i32
+    let error: CompileError = CompileError.BadJump(PatchError.TargetOutOfRange(70000))
+    let text: String = error.describe()
+    assert text.as_view().eq("bad jump: jump target 70000 is not an instruction boundary"), "the jump failure carries its target"
+    0
+
+[[test]]
+fn test_compile_error_messages_name_the_failure() -> i32
+    let missing: CompileError = CompileError.MissingBinding("x")
+    assert missing.describe().as_view().eq("no binding: x"), "a missing binding"
+    let invalid: CompileError = CompileError.InvalidTarget("++/--")
+    assert invalid.describe().as_view().eq("not an assignment target: ++/--"), "an invalid target"
+    let unsupported: CompileError = CompileError.UnsupportedNode("throw")
+    assert unsupported.describe().as_view().eq("not lowered by this stage: throw"), "an unsupported node"
+    let depth: CompileError = CompileError.DepthCap
+    assert depth.describe().as_view().eq("nesting exceeds the compile depth cap"), "the depth cap"
+    let slots: CompileError = CompileError.TooManySlots
+    assert slots.describe().as_view().eq("more slots than an operand can name"), "too many slots"
+    0
