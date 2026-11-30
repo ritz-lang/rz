@@ -11,6 +11,7 @@ import ritzlib.memory
 import ritzlib.string   # String: an error message, ir_name (AGAST #4760)
 
 import ast
+import diag            # fn_display_name, for a store error's place
 import types           # the one primitive type table (AGAST #1889)
 import ast_helpers
 import tokens_gen
@@ -875,6 +876,105 @@ fn assign_to_deref(s: *EmitterState, stmt: *Stmt, target_expr: *Expr) -> bool
             return true
     false
 
+# The place a store error names, as far as the AST spells it: `self.data + i`
+# for `*(self.data + i)`.  The span locates the exact character.
+fn store_place_into(out: @&String, e: *Expr)
+    if e == null
+        format_into(out, "..")
+        return
+    match e.kind
+        ExprKind.Ident =>
+            format_into(out, "{e.ident}")
+        ExprKind.Member =>
+            store_place_into(out, e.left)
+            format_into(out, ".{e.ident}")
+        ExprKind.Index =>
+            store_place_into(out, e.left)
+            format_into(out, "[..]")
+        ExprKind.Unary =>
+            match e.op
+                OpKind.Deref =>
+                    format_into(out, "*")
+                    store_place_into(out, e.operand)
+                OpKind.Addr =>
+                    format_into(out, "@")
+                    store_place_into(out, e.operand)
+                OpKind.AddrMut =>
+                    format_into(out, "@&")
+                    store_place_into(out, e.operand)
+                _ => format_into(out, "..")
+        ExprKind.Call =>
+            format_into(out, "{e.func_name}(..)")
+        ExprKind.Method =>
+            store_place_into(out, e.left)
+            format_into(out, ".{e.ident}(..)")
+        ExprKind.Binary =>
+            store_place_into(out, e.left)
+            format_into(out, " {store_op_spelling(e.op)} ")
+            store_place_into(out, e.right)
+        ExprKind.Cast =>
+            store_place_into(out, e.left)
+            format_into(out, " as ..")
+        _ => format_into(out, "..")
+
+fn store_op_spelling(op: OpKind) -> StrView
+    match op
+        OpKind.Add => "+"
+        OpKind.Sub => "-"
+        OpKind.Mul => "*"
+        OpKind.Div => "/"
+        OpKind.Mod => "%"
+        OpKind.Eq => "=="
+        OpKind.Ne => "!="
+        OpKind.Lt => "<"
+        OpKind.Gt => ">"
+        OpKind.Le => "<="
+        OpKind.Ge => ">="
+        OpKind.And => "and"
+        OpKind.Or => "or"
+        OpKind.BitAnd => "&"
+        OpKind.BitOr => "|"
+        OpKind.BitXor => "^"
+        OpKind.Shl => "<<"
+        OpKind.Shr => ">>"
+        OpKind.Unset => "?"
+        OpKind.Neg => "?"
+        OpKind.Not => "?"
+        OpKind.Deref => "?"
+        OpKind.Addr => "?"
+        OpKind.BitNot => "?"
+        OpKind.AddrMut => "?"
+        OpKind.AddWrap => "?"
+        OpKind.SubWrap => "?"
+        OpKind.MulWrap => "?"
+
+# True when `store %name` names a real type: a primitive or SIMD spelling, a
+# tagged enum, an enum, or a declared struct.  A type parameter (`T`) and an
+# unsubstituted instance (`Vec$T`) answer false; `store %T` is not IR.
+fn store_name_is_emittable(s: *EmitterState, name_sv: StrView) -> bool
+    if name_sv.ptr == null or name_sv.len == 0
+        return false
+    if is_primitive_type_name(name_sv) or is_simd_vector_type_name(name_sv)
+        return true
+    if is_tagged_enum_type(name_sv)
+        return true
+    if name_sv.eq("StrView") or name_sv.eq("Span$u8")
+        return true
+    if find_struct(s, name_sv) != null
+        return true
+    is_enum_type(s.sym.mono.pctx, name_sv) == 1
+
+# A store whose value type is not its destination's pointee type: reported at
+# the statement, naming the fn and the place.  The driver refuses to write the
+# module, so no mismatched store reaches clang.
+fn reject_untyped_store(s: *EmitterState, stmt: *Stmt, target_expr: *Expr, reason: StrView)
+    let fn_name: StrView = fn_display_name(emitter_current_fn())
+    var place: String = string_new()
+    store_place_into(@&place, target_expr)
+    var msg: String = string_new()
+    format_into(@&msg, "cannot type the store through `{place.as_view()}` in `{fn_name}`: {reason}")
+    emit_ir_error_sv(s, stmt.span, msg.as_view())
+
 # The generic store: evaluate the place's address and the value, store at its type.
 fn assign_to_expr_generic(s: *EmitterState, stmt: *Stmt, target_expr: *Expr, orig_target: *Expr, orig_reach: OwnReach)
     # Determine the store type. For `*ptr = value` we want the POINTEE
@@ -883,6 +983,11 @@ fn assign_to_expr_generic(s: *EmitterState, stmt: *Stmt, target_expr: *Expr, ori
     var value_type: TypeKind = TypeKind.I64
     var struct_name: StrView = no_name()
     var dst_is_i64: bool = false   # AGAST #3097
+    # The destination slot as far as it is known: TypeKind.Void and no name
+    # is unknown.
+    var dst_type: TypeKind = TypeKind.Void
+    var dst_name: StrView = no_name()
+    var stores_through_ptr: bool = false
 
     # Prefer the destination's pointee type when available
     if target_expr.kind == ExprKind.Ident
@@ -892,29 +997,17 @@ fn assign_to_expr_generic(s: *EmitterState, stmt: *Stmt, target_expr: *Expr, ori
             if lv_pointee_type(dst_loc) == TypeKind.Struct
                 struct_name = lv_name(dst_loc)
     else if target_expr.kind == ExprKind.Unary and target_expr.op == OpKind.Deref
-        # AGAST #1304: this is now the ONLY shape stmt_assign_deref
-        # produces.  Resolve the destination slot's width so `*p = v`
-        # stores exactly as wide as `*p` reads — covering locals,
-        # globals, `*(base + i)` and `*s.field` uniformly.  The old code
-        # only understood a bare ident operand, so `*ring.sq_tail = ...`
-        # (a *i32 field) fell back to `store i64` and scribbled 4 bytes
-        # past the slot.  get_deref_store_type reports TypeKind.Void rather
-        # than guessing when it cannot tell, so an unresolved pointee
-        # still defers to the RHS's own type below.
-        #
-        # One exception: the destination width is used to TRUNCATE an
-        # i64 RHS register.  A monomorph-substituted value is already
-        # native-width — in `vec_push<u16>`, `*(v.data + v.len) = item`
-        # loads `item: T` as `i16`, so `trunc i64 %item to i16` is
-        # invalid IR.  Such a value's local carries var_type TypeKind.Struct
-        # with a primitive type_name ("u16"); leave value_type alone and
-        # let the TypeKind.Struct arm below store it at its own width via
-        # emit_llvm_type_struct.
+        stores_through_ptr = true
+        # A monomorph-substituted value is already native-width: in
+        # `vec_push<u16>`, `*(v.data + v.len) = item` loads `item: T` as
+        # `i16`, so `trunc i64 %item to i16` is invalid IR.  Such a value's
+        # local carries var_type TypeKind.Struct with a primitive type_name
+        # ("u16"); store it at its own width through emit_llvm_type_struct.
         var rhs_is_named_type: bool = false
         if stmt.assign_value.kind == ExprKind.Ident
             let rhs_loc: *LocalVar = find_local_struct_name(s, stmt.assign_value.ident)
             rhs_is_named_type = rhs_loc != null and lv_var_type(rhs_loc) == TypeKind.Struct
-        let dst_type: TypeKind = get_deref_store_type(s, target_expr.operand)
+        dst_type = get_deref_store_type(s, target_expr.operand)
         if not rhs_is_named_type
             if dst_type == TypeKind.Void or dst_type == TypeKind.I64
                 # AGAST #3097: a known `*i64` slot stores all 8 bytes; the RHS's
@@ -927,18 +1020,23 @@ fn assign_to_expr_generic(s: *EmitterState, stmt: *Stmt, target_expr: *Expr, ori
         # AGAST #1505: resolve it exactly as the `*p` load does, so
         # `*(h.items + j) = *other` stores the %S the RHS deref loaded
         # (pointer arithmetic, let-local `*S`, struct-pointer fields).
-        let dst_sname: StrView = deref_pointee_struct_name(s, target_expr.operand)
-        if dst_sname.len > 0
+        dst_name = deref_pointee_struct_name(s, target_expr.operand)
+        if dst_name.len > 0
+            dst_type = TypeKind.Struct
             value_type = TypeKind.Struct
-            struct_name = dst_sname
+            struct_name = dst_name
         # Bare-ident fallback: a monomorphised `*T` param can record
         # pointee TypeKind.Struct with a primitive name ("u16") that
         # find_struct rejects; emit_llvm_type_struct maps it to i16.
         else if target_expr.operand.kind == ExprKind.Ident
             let dst_loc2: *LocalVar = find_local_struct_name(s, target_expr.operand.ident)
             if dst_loc2 != null and lv_pointee_type(dst_loc2) == TypeKind.Struct
+                dst_type = TypeKind.Struct
+                dst_name = lv_name(dst_loc2)
                 value_type = TypeKind.Struct
-                struct_name = lv_name(dst_loc2)
+                struct_name = dst_name
+        if dst_is_i64
+            dst_type = TypeKind.I64
 
     # Fall back to value's type if destination pointee was unknown (TypeKind.I64 default)
     if value_type == TypeKind.I64 and not dst_is_i64
@@ -950,7 +1048,9 @@ fn assign_to_expr_generic(s: *EmitterState, stmt: *Stmt, target_expr: *Expr, ori
                     value_type = lv_var_type(local)
                     if lv_var_type(local) == TypeKind.Struct
                         struct_name = lv_name(local)
-            # Check if value is a function call - look up the function's return type
+            # A call is resolved through its substituted instance: the generic
+            # template's return names the type parameter, not what the call
+            # returns (`ptr_read<*u8>(..)` returns a `*u8`, not `T`).
             ExprKind.Call =>
                 # A call in a monomorphised body carries its type argument as
                 # a suffix.  The bare name finds the generic template, whose
@@ -958,14 +1058,34 @@ fn assign_to_expr_generic(s: *EmitterState, stmt: *Stmt, target_expr: *Expr, ori
                 # return names what the call actually returns.
                 let fn_def: *FnDef = find_call_fn(s, stmt.assign_value)
                 if fn_def != null
-                    if fn_def.return_type == TypeKind.Struct
-                        value_type = TypeKind.Struct
-                        struct_name = fn_def.return_type_name
+                    match fn_def.return_type
+                        TypeKind.Struct =>
+                            value_type = TypeKind.Struct
+                            struct_name = fn_def.return_type_name
+                        TypeKind.Ptr =>
+                            value_type = TypeKind.Ptr
+                        TypeKind.PtrPtr =>
+                            value_type = TypeKind.PtrPtr
+                        _ => pass
             # Check if value is a struct literal
             ExprKind.StructLit =>
                 value_type = TypeKind.Struct
                 struct_name = stmt.assign_value.ident
             _ => pass
+
+    # The typed-store check: a store's value type must equal the destination
+    # slot's pointee type.  When the slot cannot be typed, refuse and name the
+    # place: typing it from the value is what wrote a template's `T` into the
+    # IR as `store %T`.
+    if stores_through_ptr
+        if value_type == TypeKind.Struct and not store_name_is_emittable(s, struct_name)
+            reject_untyped_store(s, stmt, target_expr, "the value's type names no type")
+            return
+        match store_type_mismatch(dst_type, dst_name, value_type, struct_name)
+            Some(reason) =>
+                reject_untyped_store(s, stmt, target_expr, reason)
+                return
+            None => pass
 
     # LARB R61 (§13.6): the place, then the value.  `*f() = v` calls
     # `f` before it emits `v`, as `f()[i] = v` does (AGAST #1740).
