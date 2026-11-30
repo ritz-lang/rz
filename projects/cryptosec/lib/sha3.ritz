@@ -1,0 +1,320 @@
+# lib/sha3.ritz - SHA-3 (FIPS 202) and the SHAKE extendable-output functions
+#
+# Keccak-f[1600] is 24 rounds of XOR, rotate, permute and chi over a 5x5 grid
+# of 64-bit lanes.  SHA3-224/256/384/512 differ only in the rate (bytes
+# absorbed per block) and the digest length; SHAKE128/256 absorb and then emit
+# as many bytes as the caller asks for.  Every branch and every index here is
+# decided by a public length, never by message bytes, so the permutation and
+# its input handling are constant-time by construction.
+
+import ritzlib.endian
+
+# Bytes absorbed between permutations, from FIPS 202 section 6.2.
+const RATE_SHA3_224: i64 = 144
+const RATE_SHA3_256: i64 = 136
+const RATE_SHA3_384: i64 = 104
+const RATE_SHA3_512: i64 = 72
+const RATE_SHAKE128: i64 = 168
+const RATE_SHAKE256: i64 = 136
+
+# Pad10*1's first byte: 0x06 ends a fixed digest, 0x1f an XOF (FIPS 202 6.1).
+const DOMAIN_SHA3: u8 = 0x06
+const DOMAIN_SHAKE: u8 = 0x1f
+
+# The last padding byte, folded in at rate-1 whether or not the message
+# reached it.
+const PAD_END: u64 = 0x80
+
+const ROUNDS: i64 = 24
+
+# Rotation counts and lane order for the combined rho/pi walk, and the iota
+# round constants.  These are the FIPS 202 tables.
+const ROTC: [24]i64 = [
+    1, 3, 6, 10, 15, 21, 28, 36, 45, 55, 2, 14,
+    27, 41, 56, 8, 25, 43, 62, 18, 39, 61, 20, 44
+]
+
+const PILN: [24]i64 = [
+    10, 7, 11, 17, 18, 3, 5, 16, 8, 21, 24, 4,
+    15, 23, 19, 13, 12, 2, 20, 14, 22, 9, 6, 1
+]
+
+const RC: [24]u64 = [
+    0x0000000000000001, 0x0000000000008082, 0x800000000000808a, 0x8000000080008000,
+    0x000000000000808b, 0x0000000080000001, 0x8000000080008081, 0x8000000000008009,
+    0x000000000000008a, 0x0000000000000088, 0x0000000080008009, 0x000000008000000a,
+    0x000000008000808b, 0x800000000000008b, 0x8000000000008089, 0x8000000000008003,
+    0x8000000000008002, 0x8000000000000080, 0x000000000000800a, 0x800000008000000a,
+    0x8000000080008081, 0x8000000000008080, 0x0000000080000001, 0x8000000080008008
+]
+
+# Rotate left by `n`, a rotation count in 1..62 (a shift by 64 is a fault).
+fn rotl64(x: u64, n: i64) -> u64
+    (x << n) | (x >> (64 - n))
+
+# The sponge shared by every variant.  `pos` is the byte position of the next
+# byte within the current block while absorbing, and the position of the next
+# byte to emit while squeezing.
+struct Keccak
+    state: [25]u64
+    rate: i64
+    domain: u8
+    pos: i64
+    squeezing: bool
+
+impl Keccak
+    fn new(rate: i64, domain: u8) -> Keccak
+        Keccak { state: [0; 25], rate: rate, domain: domain, pos: 0, squeezing: false }
+
+    # Keccak-f[1600]: theta, rho/pi, chi, iota, 24 times.
+    fn permute(self: @&Keccak)
+        var bc: [5]u64
+        var t: u64 = 0
+        for round in 0..ROUNDS
+            # Theta: mix each column's parity into every lane.
+            for i in 0..5
+                bc[i] = self.state[i] ^ self.state[i + 5] ^ self.state[i + 10]
+                bc[i] = bc[i] ^ self.state[i + 15] ^ self.state[i + 20]
+            for i in 0..5
+                t = bc[(i + 4) % 5] ^ rotl64(bc[(i + 1) % 5], 1)
+                for j in 0..5
+                    self.state[j * 5 + i] = self.state[j * 5 + i] ^ t
+            # Rho and pi: rotate each lane and move it to its new position.
+            t = self.state[1]
+            for i in 0..24
+                let j: i64 = PILN[i]
+                bc[0] = self.state[j]
+                self.state[j] = rotl64(t, ROTC[i])
+                t = bc[0]
+            # Chi: the only non-linear step, one row at a time.
+            for j in 0..5
+                for i in 0..5
+                    bc[i] = self.state[j * 5 + i]
+                for i in 0..5
+                    let mixed: u64 = (~bc[(i + 1) % 5]) & bc[(i + 2) % 5]
+                    self.state[j * 5 + i] = self.state[j * 5 + i] ^ mixed
+            # Iota: break the symmetry with a round constant.
+            self.state[0] = self.state[0] ^ RC[round]
+
+    # XOR `data` into the sponge, permuting whenever a block fills.
+    fn absorb(self: @&Keccak, data: [u8])
+        for b in data
+            let lane: i64 = self.pos / 8
+            let shift: i64 = (self.pos % 8) * 8
+            self.state[lane] = self.state[lane] ^ ((b as u64) << shift)
+            self.pos += 1
+            if self.pos == self.rate
+                self.permute()
+                self.pos = 0
+
+    # Apply the domain padding and permute: the message is complete and the
+    # next squeeze reads the first output block.  Calling it again does
+    # nothing, so a caller may finalise defensively.
+    fn pad_to_squeeze(self: @&Keccak)
+        if self.squeezing
+            return
+        let lane: i64 = self.pos / 8
+        let shift: i64 = (self.pos % 8) * 8
+        self.state[lane] = self.state[lane] ^ ((self.domain as u64) << shift)
+        let last: i64 = self.rate - 1
+        let last_lane: i64 = last / 8
+        let last_shift: i64 = (last % 8) * 8
+        self.state[last_lane] = self.state[last_lane] ^ (PAD_END << last_shift)
+        self.permute()
+        self.pos = 0
+        self.squeezing = true
+
+    # Write the next `out.len` output bytes, permuting at each rate boundary.
+    # Repeatable: consecutive calls continue the same output stream.
+    fn squeeze(self: @&Keccak, out: [u8])
+        var written: i64 = 0
+        while written < out.len
+            if self.pos == self.rate
+                self.permute()
+                self.pos = 0
+            let avail: i64 = self.rate - self.pos
+            var take: i64 = out.len - written
+            if take > avail
+                take = avail
+            for i in 0..take
+                let at: i64 = self.pos + i
+                let lane: i64 = at / 8
+                let shift: i64 = (at % 8) * 8
+                out[written + i] = ((self.state[lane] >> shift) & 0xff) as u8
+            self.pos += take
+            written += take
+
+    # Finalise a copy and squeeze `out.len` bytes from it, leaving `self` as
+    # it was.  This is what a fixed-length hasher's `finish` calls, so the
+    # hasher stays usable afterwards.
+    fn squeeze_copy(self: @Keccak, out: [u8])
+        var c: Keccak = *self
+        c.pad_to_squeeze()
+        c.squeeze(out)
+
+# ============================================================================
+# Fixed-length hashers
+# ============================================================================
+
+# SHA3-224: a streaming hasher with a 28-byte digest.
+pub struct Sha3_224
+    core: Keccak
+
+impl Sha3_224
+    # A fresh hasher.
+    pub fn new() -> Sha3_224
+        Sha3_224 { core: Keccak.new(RATE_SHA3_224, DOMAIN_SHA3) }
+
+    # Absorb `data`; call again for more, in any chunking.
+    pub fn update(self: @&Sha3_224, data: [u8])
+        self.core.absorb(data)
+
+    # The 28-byte digest of everything absorbed so far.  Finalises a copy, so
+    # the hasher may keep absorbing afterwards.
+    pub fn finish(self: @Sha3_224) -> [28]u8
+        var out: [28]u8
+        self.core.squeeze_copy(@out)
+        out
+
+# SHA3-256: a streaming hasher with a 32-byte digest.
+pub struct Sha3_256
+    core: Keccak
+
+impl Sha3_256
+    # A fresh hasher.
+    pub fn new() -> Sha3_256
+        Sha3_256 { core: Keccak.new(RATE_SHA3_256, DOMAIN_SHA3) }
+
+    # Absorb `data`; call again for more, in any chunking.
+    pub fn update(self: @&Sha3_256, data: [u8])
+        self.core.absorb(data)
+
+    # The 32-byte digest of everything absorbed so far.  Finalises a copy.
+    pub fn finish(self: @Sha3_256) -> [32]u8
+        var out: [32]u8
+        self.core.squeeze_copy(@out)
+        out
+
+# SHA3-384: a streaming hasher with a 48-byte digest.
+pub struct Sha3_384
+    core: Keccak
+
+impl Sha3_384
+    # A fresh hasher.
+    pub fn new() -> Sha3_384
+        Sha3_384 { core: Keccak.new(RATE_SHA3_384, DOMAIN_SHA3) }
+
+    # Absorb `data`; call again for more, in any chunking.
+    pub fn update(self: @&Sha3_384, data: [u8])
+        self.core.absorb(data)
+
+    # The 48-byte digest of everything absorbed so far.  Finalises a copy.
+    pub fn finish(self: @Sha3_384) -> [48]u8
+        var out: [48]u8
+        self.core.squeeze_copy(@out)
+        out
+
+# SHA3-512: a streaming hasher with a 64-byte digest.
+pub struct Sha3_512
+    core: Keccak
+
+impl Sha3_512
+    # A fresh hasher.
+    pub fn new() -> Sha3_512
+        Sha3_512 { core: Keccak.new(RATE_SHA3_512, DOMAIN_SHA3) }
+
+    # Absorb `data`; call again for more, in any chunking.
+    pub fn update(self: @&Sha3_512, data: [u8])
+        self.core.absorb(data)
+
+    # The 64-byte digest of everything absorbed so far.  Finalises a copy.
+    pub fn finish(self: @Sha3_512) -> [64]u8
+        var out: [64]u8
+        self.core.squeeze_copy(@out)
+        out
+
+# One-shot SHA3-224 of `data`.
+pub fn sha3_224(data: [u8]) -> [28]u8
+    var h: Sha3_224 = Sha3_224.new()
+    h.update(data)
+    h.finish()
+
+# One-shot SHA3-256 of `data`.
+pub fn sha3_256(data: [u8]) -> [32]u8
+    var h: Sha3_256 = Sha3_256.new()
+    h.update(data)
+    h.finish()
+
+# One-shot SHA3-384 of `data`.
+pub fn sha3_384(data: [u8]) -> [48]u8
+    var h: Sha3_384 = Sha3_384.new()
+    h.update(data)
+    h.finish()
+
+# One-shot SHA3-512 of `data`.
+pub fn sha3_512(data: [u8]) -> [64]u8
+    var h: Sha3_512 = Sha3_512.new()
+    h.update(data)
+    h.finish()
+
+# ============================================================================
+# SHAKE extendable-output functions
+# ============================================================================
+
+# SHAKE128: an extendable-output function; squeeze as many bytes as needed.
+pub struct Shake128
+    core: Keccak
+
+impl Shake128
+    # A fresh XOF.
+    pub fn new() -> Shake128
+        Shake128 { core: Keccak.new(RATE_SHAKE128, DOMAIN_SHAKE) }
+
+    # Absorb `data`; call again for more, in any chunking.
+    pub fn absorb(self: @&Shake128, data: [u8])
+        self.core.absorb(data)
+
+    # End the message and begin the output stream.
+    pub fn finalize(self: @&Shake128)
+        self.core.pad_to_squeeze()
+
+    # Write the next `out.len` output bytes.  Repeatable: each call continues
+    # where the last left off, permuting at each rate boundary.
+    pub fn squeeze(self: @&Shake128, out: [u8])
+        self.core.squeeze(out)
+
+# SHAKE256: an extendable-output function; squeeze as many bytes as needed.
+pub struct Shake256
+    core: Keccak
+
+impl Shake256
+    # A fresh XOF.
+    pub fn new() -> Shake256
+        Shake256 { core: Keccak.new(RATE_SHAKE256, DOMAIN_SHAKE) }
+
+    # Absorb `data`; call again for more, in any chunking.
+    pub fn absorb(self: @&Shake256, data: [u8])
+        self.core.absorb(data)
+
+    # End the message and begin the output stream.
+    pub fn finalize(self: @&Shake256)
+        self.core.pad_to_squeeze()
+
+    # Write the next `out.len` output bytes.  Repeatable: each call continues
+    # where the last left off, permuting at each rate boundary.
+    pub fn squeeze(self: @&Shake256, out: [u8])
+        self.core.squeeze(out)
+
+# One-shot SHAKE128: absorb `data` and fill `out`.
+pub fn shake128(data: [u8], out: [u8])
+    var x: Shake128 = Shake128.new()
+    x.absorb(data)
+    x.finalize()
+    x.squeeze(out)
+
+# One-shot SHAKE256: absorb `data` and fill `out`.
+pub fn shake256(data: [u8], out: [u8])
+    var x: Shake256 = Shake256.new()
+    x.absorb(data)
+    x.finalize()
+    x.squeeze(out)
