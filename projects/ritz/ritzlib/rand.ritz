@@ -1,0 +1,343 @@
+# ritzlib/rand.ritz - seedable pseudo-random generators, not a CSPRNG
+#
+# SplitMix64, xoshiro256** and MT19937 behind one `Rng` trait, so a caller
+# that needs reproducible values (a fuzzer, a differential test, a shuffled
+# map) seeds once and writes against the trait.  None of these is a CSPRNG:
+# an attacker who sees an output can predict the rest.  Secrets and keys come
+# from ritzlib.random (getrandom), not from here.
+#
+# MT19937 is bit-exact with CPython's `random`: `Mt19937.new(n)` seeds from
+# the integer's 32-bit words exactly as `random.seed(n)` does, and `next_f64`
+# / `getrandbits` reproduce `random.random()` / `random.getrandbits(k)` for
+# the same seed.
+#
+# Usage:
+#     var rng = Xoshiro256StarStar.new(2024)
+#     let roll: u64 = rng.range(0, 6) + 1
+#     let chance: f64 = rng.next_f64()
+
+# SplitMix64's odd increment and the multipliers of its finaliser.
+const SPLITMIX_GOLDEN: u64 = 0x9e3779b97f4a7c15
+const SPLITMIX_MUL1: u64 = 0xbf58476d1ce4e5b9
+const SPLITMIX_MUL2: u64 = 0x94d049bb133111eb
+
+# xoshiro256**'s state advance for jump(): 2^128 steps.
+const XOSHIRO_JUMP: [4]u64 = [
+    0x180ec6d33cfd0aba,
+    0xd5a61266f0c9392c,
+    0xa9582618e03fc9aa,
+    0x39abdc4529b1661c,
+]
+
+# MT19937's period parameters and the tempering constants.
+const MT_N: i64 = 624
+const MT_M: i64 = 397
+const MT_UPPER: u32 = 0x80000000
+const MT_LOWER: u32 = 0x7fffffff
+const MT_MATRIX: u32 = 0x9908b0df
+const MT_INIT_SEED: u32 = 19650218
+const MT_INIT_MUL: u32 = 1812433253
+const MT_SEED_MUL1: u32 = 1664525
+const MT_SEED_MUL2: u32 = 1566083941
+const MT_TEMPER_B: u32 = 0x9d2c5680
+const MT_TEMPER_C: u32 = 0xefc60000
+
+const MASK32: u64 = 0xffffffff
+const TWO_POW_26: f64 = 67108864.0
+const TWO_POW_53: f64 = 9007199254740992.0
+
+# A source of uniformly distributed bits.  SplitMix64 and xoshiro256** fill
+# next_u32 from the upper half of a 64-bit draw; MT19937 emits its own
+# tempered word.
+pub trait Rng
+    # The next 64 bits.
+    fn next_u64(self: @&Self) -> u64
+
+    # The next 32 bits.
+    fn next_u32(self: @&Self) -> u32
+
+    # Fill `bytes` in order.  Words go in little-endian; a trailing partial
+    # word consumes a whole next_u64 and writes its low bytes.
+    fn fill(self: @&Self, bytes: [u8])
+
+    # A value in [0, 1) built from 53 random bits.
+    fn next_f64(self: @&Self) -> f64
+
+    # A value in lo..hi, without modulo bias.  `lo` must be below `hi`.
+    fn range(self: @&Self, lo: u64, hi: u64) -> u64
+
+# SplitMix64, a 64-bit-state generator whose output is a permutation of the
+# 2^64 words.  Fast and tiny; its consecutive outputs are also what expands a
+# seed into xoshiro256**'s four-word state.
+pub struct SplitMix64
+    state: u64
+
+impl SplitMix64
+    # A generator that starts at `seed`.
+    pub fn new(seed: u64) -> SplitMix64
+        SplitMix64 { state: seed }
+
+    fn u64_once(self: @&SplitMix64) -> u64
+        self.state = self.state +% SPLITMIX_GOLDEN
+        var z: u64 = self.state
+        z = (z ^ (z >> 30)) *% SPLITMIX_MUL1
+        z = (z ^ (z >> 27)) *% SPLITMIX_MUL2
+        z ^ (z >> 31)
+
+impl Rng for SplitMix64
+    fn next_u64(self: @&SplitMix64) -> u64
+        self.u64_once()
+
+    fn next_u32(self: @&SplitMix64) -> u32
+        (self.u64_once() >> 32) as u32
+
+    fn fill(self: @&SplitMix64, bytes: [u8])
+        rng_fill(self, bytes)
+
+    fn next_f64(self: @&SplitMix64) -> f64
+        f64_from_top_53(self.u64_once())
+
+    fn range(self: @&SplitMix64, lo: u64, hi: u64) -> u64
+        rng_range(self, lo, hi)
+
+# xoshiro256**: four 64-bit state words, the recommended member of the
+# xoshiro family for floating-point work.
+pub struct Xoshiro256StarStar
+    state: [4]u64
+
+impl Xoshiro256StarStar
+    # A generator whose state is four SplitMix64 outputs from `seed`, the
+    # seeding the reference implementation recommends.  The state is never
+    # all zero, which this generator cannot run from.
+    pub fn new(seed: u64) -> Xoshiro256StarStar
+        var source = SplitMix64.new(seed)
+        var state: [4]u64 = [0; 4]
+        for i in 0..4
+            state[i] = source.next_u64()
+        Xoshiro256StarStar { state: state }
+
+    # Advance the state 2^128 steps, the distance between independent streams.
+    pub fn jump(self: @&Xoshiro256StarStar)
+        var s0: u64 = 0
+        var s1: u64 = 0
+        var s2: u64 = 0
+        var s3: u64 = 0
+        for word in XOSHIRO_JUMP
+            for bit in 0..64
+                if ((word >> bit) & 1) != 0
+                    s0 = s0 ^ self.state[0]
+                    s1 = s1 ^ self.state[1]
+                    s2 = s2 ^ self.state[2]
+                    s3 = s3 ^ self.state[3]
+                self.step()
+        self.state[0] = s0
+        self.state[1] = s1
+        self.state[2] = s2
+        self.state[3] = s3
+
+    fn step(self: @&Xoshiro256StarStar) -> u64
+        let result: u64 = rotl(self.state[1] *% 5, 7) *% 9
+        let t: u64 = self.state[1] << 17
+        self.state[2] = self.state[2] ^ self.state[0]
+        self.state[3] = self.state[3] ^ self.state[1]
+        self.state[1] = self.state[1] ^ self.state[2]
+        self.state[0] = self.state[0] ^ self.state[3]
+        self.state[2] = self.state[2] ^ t
+        self.state[3] = rotl(self.state[3], 45)
+        result
+
+impl Rng for Xoshiro256StarStar
+    fn next_u64(self: @&Xoshiro256StarStar) -> u64
+        self.step()
+
+    fn next_u32(self: @&Xoshiro256StarStar) -> u32
+        (self.step() >> 32) as u32
+
+    fn fill(self: @&Xoshiro256StarStar, bytes: [u8])
+        rng_fill(self, bytes)
+
+    fn next_f64(self: @&Xoshiro256StarStar) -> f64
+        f64_from_top_53(self.step())
+
+    fn range(self: @&Xoshiro256StarStar, lo: u64, hi: u64) -> u64
+        rng_range(self, lo, hi)
+
+# The Mersenne Twister, bit-exact with CPython's `random`: its seeding and
+# its two output shapes are CPython's, so a seed reproduces its values.
+pub struct Mt19937
+    mt: [MT_N]u32
+    index: i64
+
+impl Mt19937
+    # A generator seeded from one word, as `random.seed(n)` seeds from an
+    # integer: the word's little-endian 32-bit halves through init_by_array.
+    pub fn new(seed: u64) -> Mt19937
+        if seed == 0
+            var zero: [1]u32 = [0]
+            Mt19937.from_words(@zero)
+        else if (seed >> 32) == 0
+            var one: [1]u32 = [seed as u32]
+            Mt19937.from_words(@one)
+        else
+            var two: [2]u32 = [seed as u32, (seed >> 32) as u32]
+            Mt19937.from_words(@two)
+
+    # A generator seeded from an integer's absolute value, as CPython does:
+    # a negative seed and its magnitude give the same stream.
+    pub fn from_i64(seed: i64) -> Mt19937
+        if seed < 0
+            Mt19937.new(0 -% (seed as u64))
+        else
+            Mt19937.new(seed as u64)
+
+    # A generator seeded by init_by_array over the caller's 32-bit words,
+    # least significant first, which is CPython's seeding for a big integer.
+    # An empty slice seeds as the word [0].
+    pub fn from_words(words: [u32]) -> Mt19937
+        # The array fill needs a literal; 624 is MT_N.
+        var mt: Mt19937 = Mt19937 { mt: [0; 624], index: MT_N }
+        if words.len == 0
+            var zero: [1]u32 = [0]
+            mt_init_array(@&mt, @zero)
+        else
+            mt_init_array(@&mt, words)
+        mt
+
+    # `k` random bits, 1 <= k <= 64, most significant bit first: CPython's
+    # `random.getrandbits(k)`.  For k below 32 the word's top k bits are the
+    # result; a larger k takes whole 32-bit words, least significant first.
+    pub fn getrandbits(self: @&Mt19937, k: i64) -> u64
+        let words: i64 = (k - 1) / 32 + 1
+        var result: u64 = 0
+        var remaining: i64 = k
+        for i in 0..words
+            var r: u64 = self.u32_once() as u64
+            if remaining < 32
+                r = r >> (32 - remaining)
+            result = result | (r << (32 * i))
+            remaining -= 32
+        result
+
+    fn twist(self: @&Mt19937)
+        for i in 0..MT_N
+            let y: u32 = (self.mt[i] & MT_UPPER) | (self.mt[(i + 1) % MT_N] & MT_LOWER)
+            var next: u32 = self.mt[(i + MT_M) % MT_N] ^ (y >> 1)
+            if (y & 1) != 0
+                next = next ^ MT_MATRIX
+            self.mt[i] = next
+        self.index = 0
+
+    fn u32_once(self: @&Mt19937) -> u32
+        if self.index >= MT_N
+            self.twist()
+        var y: u32 = self.mt[self.index]
+        self.index += 1
+        y = y ^ (y >> 11)
+        y = y ^ ((y << 7) & MT_TEMPER_B)
+        y = y ^ ((y << 15) & MT_TEMPER_C)
+        y ^ (y >> 18)
+
+impl Rng for Mt19937
+    fn next_u64(self: @&Mt19937) -> u64
+        let lo: u64 = self.u32_once() as u64
+        let hi: u64 = self.u32_once() as u64
+        lo | (hi << 32)
+
+    fn next_u32(self: @&Mt19937) -> u32
+        self.u32_once()
+
+    fn fill(self: @&Mt19937, bytes: [u8])
+        rng_fill(self, bytes)
+
+    fn next_f64(self: @&Mt19937) -> f64
+        let a: u32 = self.u32_once()
+        let b: u32 = self.u32_once()
+        (((a >> 5) as f64) * TWO_POW_26 + ((b >> 6) as f64)) / TWO_POW_53
+
+    fn range(self: @&Mt19937, lo: u64, hi: u64) -> u64
+        rng_range(self, lo, hi)
+
+# The 128-bit product `a * b` split into its high and low words.  Every
+# intermediate stays below 2^64, so the plain operators never trap.
+struct Wide
+    hi: u64
+    lo: u64
+
+fn mul_wide(a: u64, b: u64) -> Wide
+    let a_lo: u64 = a & MASK32
+    let a_hi: u64 = a >> 32
+    let b_lo: u64 = b & MASK32
+    let b_hi: u64 = b >> 32
+    let w0: u64 = a_lo * b_lo
+    let t: u64 = a_hi * b_lo + (w0 >> 32)
+    let w1: u64 = a_lo * b_hi + (t & MASK32)
+    Wide {
+        hi: a_hi * b_hi + (t >> 32) + (w1 >> 32),
+        lo: (w1 << 32) | (w0 & MASK32)
+    }
+
+# A value in [0, 1) from 53 bits: the integer is exactly representable, and
+# the divisor is a power of two.
+fn f64_from_top_53(bits: u64) -> f64
+    ((bits >> 11) as f64) / TWO_POW_53
+
+# Lemire's method: take the high word of `x * span`, retrying only in the
+# rare corner where the low word is below `(-span) mod span`.
+fn rng_range<R: Rng>(rng: @&R, lo: u64, hi: u64) -> u64
+    let span: u64 = hi - lo
+    var wide: Wide = mul_wide(rng.next_u64(), span)
+    if wide.lo < span
+        let threshold: u64 = (0 -% span) % span
+        while wide.lo < threshold
+            wide = mul_wide(rng.next_u64(), span)
+    lo + wide.hi
+
+fn rng_fill<R: Rng>(rng: @&R, bytes: [u8])
+    var at: i64 = 0
+    while bytes.len - at >= 8
+        let word: u64 = rng.next_u64()
+        for i in 0..8
+            bytes[at + i] = ((word >> (8 * i)) & 0xff) as u8
+        at += 8
+    if at < bytes.len
+        let word: u64 = rng.next_u64()
+        var i: i64 = 0
+        while at + i < bytes.len
+            bytes[at + i] = ((word >> (8 * i)) & 0xff) as u8
+            i += 1
+
+# init_by_array, the seeding CPython applies to an integer's words.  `mt[0]`
+# is init_genrand(19650218); the key words are then mixed in twice, and the
+# final top bit keeps the state out of the all-zero case.
+fn mt_init_array(self: @&Mt19937, key: [u32])
+    self.mt[0] = MT_INIT_SEED
+    for i in 1..MT_N
+        self.mt[i] = MT_INIT_MUL *% (self.mt[i - 1] ^ (self.mt[i - 1] >> 30)) +% (i as u32)
+    var i: i64 = 1
+    var j: i64 = 0
+    var k: i64 = if MT_N > key.len then MT_N else key.len
+    while k > 0
+        let mixed: u32 = (self.mt[i - 1] ^ (self.mt[i - 1] >> 30)) *% MT_SEED_MUL1
+        self.mt[i] = (self.mt[i] ^ mixed) +% key[j] +% (j as u32)
+        i += 1
+        j += 1
+        if i >= MT_N
+            self.mt[0] = self.mt[MT_N - 1]
+            i = 1
+        if j >= key.len
+            j = 0
+        k -= 1
+    k = MT_N - 1
+    while k > 0
+        let mixed: u32 = (self.mt[i - 1] ^ (self.mt[i - 1] >> 30)) *% MT_SEED_MUL2
+        self.mt[i] = (self.mt[i] ^ mixed) -% (i as u32)
+        i += 1
+        if i >= MT_N
+            self.mt[0] = self.mt[MT_N - 1]
+            i = 1
+        k -= 1
+    self.mt[0] = MT_UPPER
+
+# Rotate `x` left by `k` bits, 1 <= k < 64.
+fn rotl(x: u64, k: i64) -> u64
+    (x << k) | (x >> (64 - k))
