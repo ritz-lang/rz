@@ -164,7 +164,9 @@ def test_real_budget_file_loads_and_every_override_names_a_ticket():
 # (measured on huburght at c552928b; 25,634 passed + 11 skipped + 32 xfailed
 # before, 25,489 passed + 11 + 32 after, and the one regression the first
 # after-run found in a scheduling meta-test is fixed).
-COLLECTED_AT_LAST_CAP = 25_533
+# 2026-11-30: 26,801 collected on train tip 15765fbb7e9e (main d2bfc2b04479 +
+# #5077/#5071/#5065/#5057/#5048/#5099); Aaron raised the cap to 27,500.
+COLLECTED_AT_LAST_CAP = 26_801
 
 
 # Reference-host CPU-s the cap is set from.  The cap is in normalised CPU-s
