@@ -303,7 +303,7 @@ class Emitter:
         orelse = self.seq([self.emit(s) for s in node.orelse])
         finalbody = self.seq([self.emit(s) for s in node.finalbody])
         return self.node(
-            f"Node.Try {{ body: {body}, handlers: {handlers}, orelse: {orelse}, finalbody: {finalbody} }}")
+            f"Node.Try {{ body: {body}, handlers: {handlers}, orelse: {orelse}, finalbody: {finalbody}, is_star: false }}")
 
     def check_plain_arguments(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
         if node.returns is not None:
@@ -320,8 +320,9 @@ class Emitter:
         args = self.emit(node.args)
         body = self.seq([self.emit(s) for s in node.body])
         decorators = self.seq([self.emit(d) for d in node.decorator_list])
+        returns = self.maybe_seq(None if node.returns is None else self.emit(node.returns))
         return self.node(
-            f"Node.FunctionDef {{ name: {name}, args: {args}, body: {body}, decorators: {decorators}, is_async: false }}")
+            f"Node.FunctionDef {{ name: {name}, args: {args}, body: {body}, decorators: {decorators}, is_async: false, returns: {returns} }}")
 
     def emit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> str:
         self.check_plain_arguments(node)
@@ -329,8 +330,9 @@ class Emitter:
         args = self.emit(node.args)
         body = self.seq([self.emit(s) for s in node.body])
         decorators = self.seq([self.emit(d) for d in node.decorator_list])
+        returns = self.maybe_seq(None if node.returns is None else self.emit(node.returns))
         return self.node(
-            f"Node.FunctionDef {{ name: {name}, args: {args}, body: {body}, decorators: {decorators}, is_async: true }}")
+            f"Node.FunctionDef {{ name: {name}, args: {args}, body: {body}, decorators: {decorators}, is_async: true, returns: {returns} }}")
 
     def emit_ClassDef(self, node: ast.ClassDef) -> str:
         if getattr(node, "type_params", []):
@@ -545,7 +547,8 @@ class Emitter:
             f"Node.Arguments {{ posonlyargs: {posonly}, args: {plain}, vararg: {vararg}, kwonlyargs: {kwonly}, kw_defaults: {kw_defaults}, kwarg: {kwarg}, defaults: {defaults} }}")
 
     def emit_arg(self, node: ast.arg) -> str:
-        return self.node(f"Node.Arg {{ name: {self.text(node.arg)} }}")
+        annotation = self.maybe_seq(None if node.annotation is None else self.emit(node.annotation))
+        return self.node(f"Node.Arg {{ name: {self.text(node.arg)}, annotation: {annotation} }}")
 
     def emit_alias(self, node: ast.alias) -> str:
         asname = self.maybe_text_seq(node.asname)

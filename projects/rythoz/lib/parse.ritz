@@ -882,8 +882,11 @@ fn render(ast: @Ast, node: @Node, out: @&String) -> Result<(), ParseError>
             field(out, @&first, "body")
             render_seq(ast, body, out)?
             put_char(out, ')')
-        Try { body, handlers, orelse, finalbody } =>
-            put_text(out, "Try(")
+        Try { body, handlers, orelse, finalbody, is_star } =>
+            if is_star
+                put_text(out, "TryStar(")
+            else
+                put_text(out, "Try(")
             field(out, @&first, "body")
             render_seq(ast, body, out)?
             if seq_len(ast, handlers)? > 0
@@ -896,7 +899,7 @@ fn render(ast: @Ast, node: @Node, out: @&String) -> Result<(), ParseError>
                 field(out, @&first, "finalbody")
                 render_seq(ast, finalbody, out)?
             put_char(out, ')')
-        FunctionDef { name, args, body, decorators, is_async } =>
+        FunctionDef { name, args, body, decorators, is_async, returns } =>
             if is_async
                 put_text(out, "AsyncFunctionDef(")
             else
@@ -910,6 +913,9 @@ fn render(ast: @Ast, node: @Node, out: @&String) -> Result<(), ParseError>
             if seq_len(ast, decorators)? > 0
                 field(out, @&first, "decorator_list")
                 render_seq(ast, decorators, out)?
+            if seq_len(ast, returns)? > 0
+                field(out, @&first, "returns")
+                render_seq_only(ast, returns, out)?
             put_char(out, ')')
         ClassDef { name, bases, keywords, body, decorators } =>
             put_text(out, "ClassDef(")
@@ -1249,9 +1255,12 @@ fn render(ast: @Ast, node: @Node, out: @&String) -> Result<(), ParseError>
                 field(out, @&first, "defaults")
                 render_seq(ast, defaults, out)?
             put_char(out, ')')
-        Arg { name } =>
+        Arg { name, annotation } =>
             put_text(out, "arg(arg=")
             append_text(ast, name, out)?
+            if seq_len(ast, annotation)? > 0
+                put_text(out, ", annotation=")
+                render_seq_only(ast, annotation, out)?
             put_char(out, ')')
         NoValue => put_text(out, "None")
         Keyword { arg, value } =>
@@ -1535,8 +1544,16 @@ impl Parser
         self.expect_name("try")?
         let body: Seq = self.parse_suite()?
         var handlers: Vec<NodeId> = vec_new<NodeId>()
+        var is_star: bool = false
         while self.is_name("except")
             self.advance()
+            let starred: bool = self.eat_op("*")
+            if handlers.len == 0
+                is_star = starred
+            else if starred != is_star
+                return Err(self.fault("cannot have both 'except' and 'except*' on the same 'try'"))
+            if starred and self.is_op(":")
+                return Err(self.fault("expected one or more exception types"))
             var exc_type: Seq = self.seq_empty()
             var name: TextSeq = self.text_seq_empty()
             if not self.is_op(":")
@@ -1574,7 +1591,7 @@ impl Parser
         if handlers.len == 0 and self.count_seq(finalbody) == 0
             return Err(self.fault("try needs an except or finally clause"))
         Ok(self.add(Node.Try { body: body, handlers: self.ast.seq(@handlers),
-                               orelse: orelse, finalbody: finalbody }))
+                               orelse: orelse, finalbody: finalbody, is_star: is_star }))
 
     fn count_seq(self: @&Parser, seq: Seq) -> i64
         match self.ast.seq_items(seq)
@@ -1591,12 +1608,13 @@ impl Parser
         self.expect_op("(")?
         let args: NodeId = self.parse_parameters(true)?
         self.expect_op(")")?
-        if self.is_op("->")
-            return Err(self.fault("return annotations are not supported by the YM1 AST"))
+        var returns: Seq = self.seq_empty()
+        if self.eat_op("->")
+            returns = self.seq_one(self.parse_expression()?)
         let body: Seq = self.parse_suite()?
         Ok(self.add(Node.FunctionDef {
             name: name, args: args, body: body,
-            decorators: self.ast.seq(decorators), is_async: is_async
+            decorators: self.ast.seq(decorators), is_async: is_async, returns: returns
         }))
 
     fn parse_class(self: @&Parser, decorators: @&Vec<NodeId>) -> Result<NodeId, ParseError>
@@ -1622,8 +1640,23 @@ impl Parser
             decorators: self.ast.seq(decorators)
         }))
 
-    # A parameter list ending at `)` (or `:` for a lambda). Arguments that
-    # type annotations would decorate are refused: the YM1 AST has no field.
+    # One parameter's name and, inside a `def`'s parentheses, its annotation.
+    # `*args: *Ts` is the one place an annotation may be starred.
+    fn parse_param(self: @&Parser, in_parens: bool, star_annotation: bool) -> Result<NodeId, ParseError>
+        if self.kind() != TokenKind.Name
+            return Err(self.unexpected("a parameter name"))
+        let name: TextId = self.intern(self.text())
+        self.advance()
+        var annotation: Seq = self.seq_empty()
+        if in_parens and self.eat_op(":")
+            if star_annotation
+                annotation = self.seq_one(self.parse_star_expression()?)
+            else
+                annotation = self.seq_one(self.parse_expression()?)
+        Ok(self.add(Node.Arg { name: name, annotation: annotation }))
+
+    # A parameter list ending at `)` (or `:` for a lambda, whose parameters
+    # take no annotations).
     fn parse_parameters(self: @&Parser, in_parens: bool) -> Result<NodeId, ParseError>
         var posonly: Vec<NodeId> = vec_new<NodeId>()
         var plain: Vec<NodeId> = vec_new<NodeId>()
@@ -1641,19 +1674,13 @@ impl Parser
                 break
             if self.is_op("**")
                 self.advance()
-                if self.kind() != TokenKind.Name
-                    return Err(self.unexpected("a keyword argument name"))
-                let name: TextId = self.intern(self.text())
-                self.advance()
-                kwarg = self.seq_one(self.add(Node.Arg { name: name }))
+                kwarg = self.seq_one(self.parse_param(in_parens, false)?)
             else if self.is_op("*")
                 self.advance()
                 seen_star = true
                 in_kwonly = true
                 if self.kind() == TokenKind.Name
-                    let name: TextId = self.intern(self.text())
-                    self.advance()
-                    vararg = self.seq_one(self.add(Node.Arg { name: name }))
+                    vararg = self.seq_one(self.parse_param(in_parens, true)?)
             else if self.is_op("/")
                 self.advance()
                 for i in 0..plain.len
@@ -1661,12 +1688,7 @@ impl Parser
                     posonly.push(item)
                 plain.clear()
             else
-                if self.kind() != TokenKind.Name
-                    return Err(self.unexpected("a parameter name"))
-                let name: TextId = self.intern(self.text())
-                self.advance()
-                if self.is_op(":")
-                    return Err(self.fault("parameter annotations are not supported by the YM1 AST"))
+                let arg: NodeId = self.parse_param(in_parens, false)?
                 var has_default: bool = false
                 if self.is_op("=")
                     self.advance()
@@ -1676,7 +1698,6 @@ impl Parser
                     else
                         defaults.push(default)
                     has_default = true
-                let arg: NodeId = self.add(Node.Arg { name: name })
                 if in_kwonly
                     kwonly.push(arg)
                     if not has_default
