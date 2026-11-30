@@ -1,0 +1,400 @@
+# Tests for ritzlib/net_addr.ritz: IPv4, IPv6, IP and socket address values,
+# their RFC 4291 parsing, RFC 5952 text form, predicates and conversions.
+
+import ritzlib.cmp
+import ritzlib.net_addr
+import ritzlib.option
+import ritzlib.result
+import ritzlib.string
+import ritzlib.strview
+
+# One number per AddrParseError variant, so a test compares a single value.
+const E_EMPTY: i32 = 1
+const E_INVALID_CHAR: i32 = 2
+const E_WRONG_GROUPS: i32 = 3
+const E_GROUP_TOO_LONG: i32 = 4
+const E_OCTET_TOO_LARGE: i32 = 5
+const E_LEADING_ZERO: i32 = 6
+const E_MULTIPLE_DC: i32 = 7
+const E_DC_EMPTY: i32 = 8
+const E_EMBEDDED_V4: i32 = 9
+const E_MISSING_BRACKETS: i32 = 10
+const E_MISSING_PORT: i32 = 11
+const E_PORT_TOO_LARGE: i32 = 12
+const E_INVALID_SCOPE: i32 = 13
+const E_ZONE_NOT_SUPPORTED: i32 = 14
+
+# How many generated addresses each round-trip test checks.
+const GENERATED_ROUNDS: i64 = 100
+
+fn err_code(e: AddrParseError) -> i32
+    match e
+        Empty => E_EMPTY
+        InvalidCharacter => E_INVALID_CHAR
+        WrongGroupCount => E_WRONG_GROUPS
+        GroupTooLong => E_GROUP_TOO_LONG
+        OctetTooLarge => E_OCTET_TOO_LARGE
+        LeadingZero => E_LEADING_ZERO
+        MultipleDoubleColon => E_MULTIPLE_DC
+        DoubleColonEmpty => E_DC_EMPTY
+        InvalidEmbeddedV4 => E_EMBEDDED_V4
+        MissingBrackets => E_MISSING_BRACKETS
+        MissingPort => E_MISSING_PORT
+        PortTooLarge => E_PORT_TOO_LARGE
+        InvalidScope => E_INVALID_SCOPE
+        ZoneNotSupported => E_ZONE_NOT_SUPPORTED
+
+[[test_helper]]
+fn expect_v4(text: StrView) -> Ipv4Addr
+    match Ipv4Addr.parse(text)
+        Ok(a) => a
+        Err(_) =>
+            assert false, "the text must parse as IPv4"
+            Ipv4Addr.from_octets([0, 0, 0, 0])
+
+[[test_helper]]
+fn expect_v6(text: StrView) -> Ipv6Addr
+    match Ipv6Addr.parse(text)
+        Ok(a) => a
+        Err(_) =>
+            assert false, "the text must parse as IPv6"
+            Ipv6Addr.from_segments([0, 0, 0, 0, 0, 0, 0, 0])
+
+[[test_helper]]
+fn expect_socket(text: StrView) -> SocketAddr
+    match SocketAddr.parse(text)
+        Ok(a) => a
+        Err(_) =>
+            assert false, "the text must parse as a socket address"
+            SocketAddr.new(IpAddr.V4(Ipv4Addr.from_octets([0, 0, 0, 0])), 0)
+
+[[test_helper]]
+fn expect_v4_error(text: StrView, code: i32) -> bool
+    match Ipv4Addr.parse(text)
+        Ok(_) =>
+            assert false, "the text must not parse as IPv4"
+            false
+        Err(e) =>
+            assert err_code(e) == code, "the expected IPv4 error kind"
+            true
+
+[[test_helper]]
+fn expect_v6_error(text: StrView, code: i32) -> bool
+    match Ipv6Addr.parse(text)
+        Ok(_) =>
+            assert false, "the text must not parse as IPv6"
+            false
+        Err(e) =>
+            assert err_code(e) == code, "the expected IPv6 error kind"
+            true
+
+[[test_helper]]
+fn expect_socket_error(text: StrView, code: i32) -> bool
+    match SocketAddr.parse(text)
+        Ok(_) =>
+            assert false, "the text must not parse as a socket address"
+            false
+        Err(e) =>
+            assert err_code(e) == code, "the expected socket error kind"
+            true
+
+[[test_helper]]
+fn expect_v6_text(text: StrView, want: StrView) -> bool
+    let a: Ipv6Addr = expect_v6(text)
+    let got: String = a.to_string()
+    assert got.as_view().eq(want), "the RFC 5952 text form"
+    true
+
+[[test]]
+fn test_ipv4_parse_and_format() -> i32
+    let loopback: Ipv4Addr = expect_v4("127.0.0.1")
+    let oct: [4]u8 = loopback.octets()
+    assert oct[0] == 127 and oct[1] == 0 and oct[2] == 0 and oct[3] == 1, "octets"
+    assert loopback.to_string().as_view().eq("127.0.0.1"), "loopback text"
+    assert expect_v4("0.0.0.0").to_string().as_view().eq("0.0.0.0"), "any"
+    assert expect_v4("255.255.255.255").to_string().as_view().eq("255.255.255.255"), "broadcast"
+    assert expect_v4("10.20.30.40").to_u32() == 169090600, "10.20.30.40 is 0x0a141e28"
+    0
+
+[[test]]
+fn test_ipv4_rejects_bad_text() -> i32
+    assert expect_v4_error("", E_EMPTY), "empty"
+    assert expect_v4_error("1.2.3", E_WRONG_GROUPS), "three octets"
+    assert expect_v4_error("1.2.3.4.5", E_WRONG_GROUPS), "five octets"
+    assert expect_v4_error("1..2.3", E_INVALID_CHAR), "an empty octet"
+    assert expect_v4_error("1.2.3.256", E_OCTET_TOO_LARGE), "256"
+    assert expect_v4_error("1.2.3.1000", E_OCTET_TOO_LARGE), "four digits"
+    assert expect_v4_error("01.2.3.4", E_LEADING_ZERO), "leading zero"
+    assert expect_v4_error("1.2.3.04", E_LEADING_ZERO), "leading zero last"
+    assert expect_v4_error("1.2.3.x", E_INVALID_CHAR), "not a digit"
+    0
+
+[[test]]
+fn test_ipv4_predicates() -> i32
+    assert expect_v4("0.0.0.0").is_unspecified(), "0.0.0.0 is the unspecified address"
+    assert not expect_v4("0.0.0.1").is_unspecified(), "0.0.0.1 is specified"
+    assert expect_v4("127.0.0.1").is_loopback(), "127.0.0.1 is loopback"
+    assert expect_v4("127.255.255.255").is_loopback(), "127.0.0.0/8 is loopback"
+    assert not expect_v4("128.0.0.1").is_loopback(), "128.0.0.1 is not loopback"
+    assert expect_v4("224.0.0.1").is_multicast(), "224.0.0.0/4 is multicast"
+    assert not expect_v4("223.255.255.255").is_multicast(), "223/8 is not"
+    assert expect_v4("169.254.1.2").is_link_local(), "169.254/16 is link-local"
+    assert not expect_v4("169.253.1.2").is_link_local(), "169.253/16 is not"
+    assert expect_v4("10.1.2.3").is_private(), "10/8 is private"
+    assert expect_v4("172.16.0.1").is_private(), "172.16/12 is private"
+    assert expect_v4("172.31.255.255").is_private(), "172.31 is private"
+    assert not expect_v4("172.32.0.1").is_private(), "172.32 is not"
+    assert expect_v4("192.168.1.1").is_private(), "192.168/16 is private"
+    assert not expect_v4("192.169.1.1").is_private(), "192.169 is not"
+    0
+
+[[test]]
+fn test_ipv4_round_trips_u32() -> i32
+    let a: Ipv4Addr = expect_v4("192.0.2.128")
+    let n: u32 = a.to_u32()
+    assert n == 3221226112, "192.0.2.128 is 0xc0000280"
+    assert Ipv4Addr.from_u32(n).equals(@a), "from_u32 inverts to_u32"
+    let manual: Ipv4Addr = Ipv4Addr.from_octets([192, 0, 2, 128])
+    assert manual.equals(@a), "from_octets spells the same address"
+    0
+
+[[test]]
+fn test_ipv4_mapped_conversion() -> i32
+    let v4: Ipv4Addr = expect_v4("192.0.2.128")
+    let mapped: Ipv6Addr = v4.to_ipv4_mapped()
+    assert mapped.is_ipv4_mapped(), "the mapped form is mapped"
+    assert mapped.to_string().as_view().eq("::ffff:192.0.2.128"), "mixed text"
+    match mapped.to_ipv4_mapped()
+        Some(back) =>
+            assert back.equals(@v4), "the conversion round-trips"
+        None =>
+            assert false, "a mapped address has an IPv4 form"
+    0
+
+[[test]]
+fn test_ipv6_rfc5952_examples() -> i32
+    assert expect_v6_text("2001:0db8:0000:0000:0000:0000:0000:0001", "2001:db8::1"), "leading zeros"
+    assert expect_v6_text("2001:DB8::1", "2001:db8::1"), "lowercase"
+    assert expect_v6_text("2001:db8:0:0:1:0:0:1", "2001:db8::1:0:0:1"), "first of equal runs"
+    assert expect_v6_text("1:0:0:2:0:0:3:4", "1::2:0:0:3:4"), "first run on a tie"
+    assert expect_v6_text("1:0:0:2:0:0:0:3", "1:0:0:2::3"), "the longest run wins"
+    assert expect_v6_text("1:0:2:3:4:5:6:7", "1:0:2:3:4:5:6:7"), "a single zero is not collapsed"
+    assert expect_v6_text("::", "::"), "all zeros"
+    assert expect_v6_text("::1", "::1"), "loopback"
+    assert expect_v6_text("2001:db8::", "2001:db8::"), "a trailing run"
+    assert expect_v6_text("1:2:3:4:5:6:7:8", "1:2:3:4:5:6:7:8"), "no zero run"
+    0
+
+[[test]]
+fn test_ipv6_v4_mapped_and_embedded() -> i32
+    let a: Ipv6Addr = expect_v6("::ffff:192.0.2.128")
+    assert a.is_ipv4_mapped(), "the embedded form is mapped"
+    let hexform: Ipv6Addr = expect_v6("::ffff:c000:0280")
+    assert a.equals(@hexform), "the same address in hex groups"
+    assert hexform.to_string().as_view().eq("::ffff:192.0.2.128"), "mapped prints mixed"
+    match expect_v6("2001:db8::1").to_ipv4_mapped()
+        Some(_) =>
+            assert false, "an ordinary address is not mapped"
+        None =>
+            pass
+    0
+
+[[test]]
+fn test_ipv6_rejects_bad_text() -> i32
+    assert expect_v6_error("", E_EMPTY), "empty"
+    assert expect_v6_error("1::2::3", E_MULTIPLE_DC), "two `::`"
+    assert expect_v6_error("12345::", E_GROUP_TOO_LONG), "five hex digits"
+    assert expect_v6_error("1:2:3:4:5:6:7", E_WRONG_GROUPS), "seven groups without `::`"
+    assert expect_v6_error("1:2:3:4:5:6:7:8:9", E_WRONG_GROUPS), "nine groups"
+    assert expect_v6_error("1:2:3:4:5:6:7:8::", E_DC_EMPTY), "`::` collapsing nothing"
+    assert expect_v6_error(":", E_INVALID_CHAR), "a lone colon"
+    assert expect_v6_error(":::", E_INVALID_CHAR), "three colons"
+    assert expect_v6_error("1:g::", E_INVALID_CHAR), "a non-hex group"
+    assert expect_v6_error("fe80::1%eth0", E_ZONE_NOT_SUPPORTED), "a zone on a bare address"
+    assert expect_v6_error("::ffff:1.2.3.999", E_EMBEDDED_V4), "a bad embedded quad"
+    assert expect_v6_error("1:2:3:4:5:6:7:1.2.3.4", E_WRONG_GROUPS), "too many with embedded v4"
+    0
+
+[[test]]
+fn test_ipv6_predicates() -> i32
+    assert expect_v6("::").is_unspecified(), ":: is unspecified"
+    assert not expect_v6("::1").is_unspecified(), "::1 is specified"
+    assert expect_v6("::1").is_loopback(), "::1 is loopback"
+    assert not expect_v6("::2").is_loopback(), "::2 is not loopback"
+    assert expect_v6("ff02::1").is_multicast(), "ff00::/8 is multicast"
+    assert not expect_v6("fe80::1").is_multicast(), "fe80::/10 is not"
+    assert expect_v6("fe80::1").is_link_local(), "fe80::/10 is link-local"
+    assert not expect_v6("fec0::1").is_link_local(), "fec0::/10 is not"
+    assert expect_v6("fc00::1").is_unique_local(), "fc00::/7 is unique local"
+    assert expect_v6("fd12:3456::1").is_unique_local(), "fd00::/8 is unique local"
+    assert not expect_v6("fe80::1").is_unique_local(), "fe80::/10 is not"
+    0
+
+[[test]]
+fn test_ipv6_bytes_round_trip() -> i32
+    let a: Ipv6Addr = expect_v6("2001:db8::1")
+    let wire: [16]u8 = a.to_bytes()
+    assert wire[0] == 0x20 and wire[1] == 0x01, "the first group is big-endian"
+    assert wire[2] == 0x0d and wire[3] == 0xb8, "the second group is big-endian"
+    assert wire[15] == 1, "the last byte"
+    assert Ipv6Addr.from_bytes(wire).equals(@a), "from_bytes inverts to_bytes"
+    let loopback: Ipv6Addr = expect_v6("::1")
+    assert loopback.to_bytes()[15] == 1, "::1 ends in 1"
+    0
+
+[[test]]
+fn test_ipv4_round_trips_generated() -> i32
+    var state: u64 = 1442695040888963407
+    for round in 0..GENERATED_ROUNDS
+        state = state +% (round as u64)
+        var oct: [4]u8 = [0; 4]
+        for j in 0..4
+            state = state *% 6364136223846793005 +% 1442695040888963407
+            oct[j] = (state >> 56) as u8
+        let a: Ipv4Addr = Ipv4Addr.from_octets(oct)
+        let text: String = a.to_string()
+        let b: Ipv4Addr = expect_v4(text.as_view())
+        assert a.equals(@b), "an IPv4 address round-trips through text"
+    0
+
+[[test]]
+fn test_ipv6_round_trips_generated() -> i32
+    var state: u64 = 88172645463325252
+    for round in 0..GENERATED_ROUNDS
+        state = state +% (round as u64)
+        var seg: [8]u16 = [0; 8]
+        for j in 0..8
+            state = state *% 6364136223846793005 +% 1442695040888963407
+            seg[j] = (state >> 33) as u16
+        let a: Ipv6Addr = Ipv6Addr.from_segments(seg)
+        let text: String = a.to_string()
+        let b: Ipv6Addr = expect_v6(text.as_view())
+        assert a.equals(@b), "an IPv6 address round-trips through text"
+    0
+
+[[test]]
+fn test_ipaddr_parse_picks_family() -> i32
+    match IpAddr.parse("127.0.0.1")
+        Ok(a) =>
+            assert a.is_loopback(), "a v4 loopback"
+            assert not a.is_private(), "127/8 is loopback, not private"
+            assert a.to_string().as_view().eq("127.0.0.1"), "v4 text"
+        Err(_) =>
+            assert false, "127.0.0.1 parses"
+    match IpAddr.parse("::1")
+        Ok(a) =>
+            assert a.is_loopback(), "a v6 loopback"
+            assert not a.is_unique_local(), "::1 is not unique local"
+            assert a.to_string().as_view().eq("::1"), "v6 text"
+        Err(_) =>
+            assert false, "::1 parses"
+    match IpAddr.parse("256.1.1.1")
+        Ok(_) =>
+            assert false, "256.1.1.1 does not parse"
+        Err(e) =>
+            assert err_code(e) == E_OCTET_TOO_LARGE, "the octet error"
+    0
+
+[[test]]
+fn test_ipaddr_predicates() -> i32
+    assert IpAddr.V4(expect_v4("224.0.0.1")).is_multicast(), "v4 multicast through IpAddr"
+    assert IpAddr.V6(expect_v6("ff02::1")).is_multicast(), "v6 multicast through IpAddr"
+    assert IpAddr.V6(expect_v6("fe80::1")).is_link_local(), "v6 link-local through IpAddr"
+    assert IpAddr.V4(expect_v4("10.0.0.1")).is_private(), "v4 private through IpAddr"
+    assert IpAddr.V6(expect_v6("fc00::1")).is_unique_local(), "v6 unique local through IpAddr"
+    assert IpAddr.V4(expect_v4("0.0.0.0")).is_unspecified(), "v4 unspecified through IpAddr"
+    0
+
+[[test]]
+fn test_ipaddr_equality_and_order() -> i32
+    let a: IpAddr = IpAddr.V4(expect_v4("1.2.3.4"))
+    let same: IpAddr = IpAddr.V4(expect_v4("1.2.3.4"))
+    let higher: IpAddr = IpAddr.V4(expect_v4("1.2.3.5"))
+    let v6: IpAddr = IpAddr.V6(expect_v6("::1"))
+    assert a.equals(@same), "the same address is equal"
+    assert not a.equals(@higher), "a different address is not"
+    assert not a.equals(@v6), "a different family is not"
+    assert a.compare(@higher).is_lt(), "v4 ordering"
+    assert a.compare(@v6).is_lt(), "V4 sorts before V6"
+    assert v6.compare(@a).is_gt(), "the reverse compares opposite"
+    0
+
+[[test]]
+fn test_socket_parse_v4() -> i32
+    let a: SocketAddr = expect_socket("1.2.3.4:53")
+    assert a.ip().equals(@IpAddr.V4(expect_v4("1.2.3.4"))), "the v4 address alone"
+    assert a.port() == 53, "the port"
+    assert a.scope_id() == 0, "no scope"
+    assert a.to_string().as_view().eq("1.2.3.4:53"), "the v4 socket text"
+    0
+
+[[test]]
+fn test_socket_parse_v6() -> i32
+    let a: SocketAddr = expect_socket("[::1]:8080")
+    assert a.ip().equals(@IpAddr.V6(expect_v6("::1"))), "the v6 address alone"
+    assert a.port() == 8080, "the port"
+    assert a.scope_id() == 0, "no scope"
+    assert a.to_string().as_view().eq("[::1]:8080"), "the v6 socket text needs brackets"
+    let scoped: SocketAddr = expect_socket("[fe80::1%2]:53")
+    assert scoped.scope_id() == 2, "the scope index"
+    assert scoped.to_string().as_view().eq("[fe80::1%2]:53"), "a scoped link-local text"
+    let built: SocketAddr = SocketAddr.with_scope(IpAddr.V6(expect_v6("fe80::1")), 53, 2)
+    assert built.equals(@scoped), "with_scope matches the parsed form"
+    let plain: SocketAddr = SocketAddr.new(IpAddr.V4(expect_v4("127.0.0.1")), 80)
+    assert plain.scope_id() == 0, "new has no scope"
+    0
+
+[[test]]
+fn test_socket_rejects_bad_text() -> i32
+    assert expect_socket_error("", E_EMPTY), "empty"
+    assert expect_socket_error("1.2.3.4", E_MISSING_PORT), "no port"
+    assert expect_socket_error("1.2.3.4:", E_MISSING_PORT), "an empty port"
+    assert expect_socket_error("1.2.3.4:70000", E_PORT_TOO_LARGE), "a port over 65535"
+    assert expect_socket_error("1.2.3.4:53:54", E_INVALID_CHAR), "two colons after a v4 host"
+    assert expect_socket_error("::1:53", E_MISSING_BRACKETS), "an unbracketed v6 with a port"
+    assert expect_socket_error("[::1]", E_MISSING_PORT), "brackets but no port"
+    assert expect_socket_error("[fe80::1%]:53", E_INVALID_SCOPE), "an empty scope"
+    assert expect_socket_error("[fe80::1%eth0]:53", E_INVALID_SCOPE), "a named scope needs the OS"
+    assert expect_socket_error("[1.2.3.4]:53", E_WRONG_GROUPS), "brackets hold an IPv6 address"
+    0
+
+[[test]]
+fn test_socket_equality_and_order() -> i32
+    let a: SocketAddr = expect_socket("1.2.3.4:53")
+    let same: SocketAddr = expect_socket("1.2.3.4:53")
+    let higher_port: SocketAddr = expect_socket("1.2.3.4:54")
+    let higher_ip: SocketAddr = expect_socket("1.2.3.5:53")
+    let scoped: SocketAddr = expect_socket("[fe80::1%2]:53")
+    let unscoped: SocketAddr = expect_socket("[fe80::1]:53")
+    assert a.equals(@same), "the same socket address is equal"
+    assert not a.equals(@higher_port), "a different port is not equal"
+    assert a.compare(@higher_port).is_lt(), "the lower port sorts first"
+    assert a.compare(@higher_ip).is_lt(), "the lower address sorts first"
+    assert unscoped.compare(@scoped).is_lt(), "the lower scope sorts first"
+    0
+
+[[test]]
+fn test_write_into_appends() -> i32
+    var out: String = String.from("addr=")
+    let v4: Ipv4Addr = expect_v4("192.0.2.1")
+    v4.write_into(@&out)
+    let v6: Ipv6Addr = expect_v6("::1")
+    v6.write_into(@&out)
+    let ip: IpAddr = IpAddr.V4(v4)
+    ip.write_into(@&out)
+    let socket: SocketAddr = expect_socket("[::1]:53")
+    socket.write_into(@&out)
+    assert out.as_view().eq("addr=192.0.2.1::1192.0.2.1[::1]:53"), "each write_into appends"
+    0
+
+[[test]]
+fn test_error_describe_names_each_reason() -> i32
+    let errors: [14]AddrParseError = [
+        Empty, InvalidCharacter, WrongGroupCount, GroupTooLong,
+        OctetTooLarge, LeadingZero, MultipleDoubleColon, DoubleColonEmpty,
+        InvalidEmbeddedV4, MissingBrackets, MissingPort, PortTooLarge,
+        InvalidScope, ZoneNotSupported,
+    ]
+    for i in 0..14
+        assert errors[i].describe().len() > 0, "every error describes itself"
+    0

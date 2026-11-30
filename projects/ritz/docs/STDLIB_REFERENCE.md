@@ -95,6 +95,7 @@ modules links without sys. A freestanding program defines all three itself.
    - [fd](#fd) - Owned file descriptors, pipes
    - [iovec](#iovec) - Vectored I/O for scatter/gather writes
 7. [Networking](#networking)
+   - [net_addr](#net_addr) - IPv4, IPv6, IP and socket address value types
    - [net](#net) - TCP/IP socket operations
    - [async_net](#async_net) - Async TCP networking
 8. [Async Runtime](#async-runtime)
@@ -2230,6 +2231,59 @@ Every append returns `Result<i32, IovecError>`, written `R` below;
 ---
 
 ## Networking
+
+### net_addr
+
+**Module**: `ritzlib.net_addr`
+
+IP addresses as values, parsed once at the edge and formatted only when
+printed. IPv4 text is a dotted quad. IPv6 text follows RFC 5952 (lowercase,
+the longest run of zero groups collapsed to `::`, the first on a tie, and a
+single zero group left alone), and parsing follows RFC 4291 §2.2 including
+an embedded IPv4 tail. A socket address may carry a numeric IPv6 scope
+(`[fe80::1%2]:53`). A failure is an `AddrParseError` naming why; there is no
+zero-address sentinel. These are core ritzlib values, so a kernel can use
+them; a named zone is an OS interface lookup and is refused here.
+
+```ritz
+import ritzlib.net_addr
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+
+# The port of `1.2.3.4:53` or `[fe80::1%2]:53`.
+fn port_of(text: StrView) -> Result<u16, AddrParseError>
+    match SocketAddr.parse(text)
+        Ok(a) => Ok(a.port())
+        Err(e) => Err(e)
+
+# Whether the text spells a loopback address in either family.
+fn is_loopback(text: StrView) -> bool
+    match IpAddr.parse(text)
+        Ok(a) => a.is_loopback()
+        Err(_) => false
+```
+
+**Types**: `Ipv4Addr` (four octets), `Ipv6Addr` (eight 16-bit groups),
+`IpAddr` (`V4` or `V6`), `SocketAddr` (address, port, scope id).
+
+| Method | Signature | Description |
+|--------|-----------|-------------|
+| `Ipv4Addr.parse(s)` | `fn(s: StrView) -> Result<Ipv4Addr, AddrParseError>` | Dotted quad; no leading zero |
+| `Ipv6Addr.parse(s)` | `fn(s: StrView) -> Result<Ipv6Addr, AddrParseError>` | RFC 4291 §2.2, `::`, embedded IPv4 |
+| `IpAddr.parse(s)` | `fn(s: StrView) -> Result<IpAddr, AddrParseError>` | Either family; a colon means IPv6 |
+| `SocketAddr.parse(s)` | `fn(s: StrView) -> Result<SocketAddr, AddrParseError>` | `1.2.3.4:53`, `[::1]:53`, `[fe80::1%2]:53` |
+| `addr.to_string()` | `fn() -> String` | The text form in a new `String` |
+| `addr.write_into(out)` | `fn(out: @&String)` | Append the text form to a `String` |
+
+**Predicates**: `is_unspecified`, `is_loopback`, `is_multicast`,
+`is_link_local` on every address type; `is_private` on `Ipv4Addr`,
+`is_unique_local` on `Ipv6Addr` (and on `IpAddr`, where the other family
+yields `false`).
+
+**Bytes and conversions**: `Ipv4Addr.octets`, `to_u32`, `from_u32`,
+`from_octets`; `Ipv6Addr.segments`, `to_bytes`, `from_bytes`,
+`from_segments`; `Ipv4Addr.to_ipv4_mapped`, `Ipv6Addr.is_ipv4_mapped` and
+`to_ipv4_mapped`.
 
 ### net
 

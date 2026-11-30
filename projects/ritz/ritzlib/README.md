@@ -97,6 +97,7 @@ pub fn main() -> i32
 | `mapping.ritz` | `ritzlib.mapping` | mmap_anon, mmap_shared and munmap: mappings as Result<Span<u8>, Errno> |
 | `memory.ritz` | `ritzlib.memory` | Memory allocation infrastructure |
 | `net.ritz` | `ritzlib.net` | Networking primitives for TCP/IP communication |
+| `net_addr.ritz` | `ritzlib.net_addr` | IPv4, IPv6, IP and socket address value types and their text forms |
 | `option.ritz` | `ritzlib.option` | `Option<T>`, a value that may be absent |
 | `os/env.ritz` | `ritzlib.os.env` | Environment variable access (Ritz-native) |
 | `os/user.ritz` | `ritzlib.os.user` | who this process runs as (AGAST #4959) |
