@@ -107,7 +107,10 @@ def build_fuzz_binary(source_path: str, tmpdir: str,
     ll_cache = {}
     _compiled, error = test_runner.compile_dependencies(
         test_plan.compiled(dep_files), tmpdir, ll_cache,
-        dependencies=dependencies, project_root=project_root, compiler=compiler)
+        dependencies=dependencies, project_root=project_root, compiler=compiler,
+        # The target's dependencies count edges too, so the campaign sees the
+        # parser's branches, not just the fuzz function's.
+        extra_flags=("--fuzz-counters",))
     if error:
         return None, error
 
@@ -146,7 +149,10 @@ def build_fuzz_binary(source_path: str, tmpdir: str,
 # ---------------------------------------------------------------------------
 
 def _run(exe: str, args: List[str]) -> int:
-    return subprocess.run([exe, *args], check=False).returncode
+    # A killed process has a negative return code; it is a failed campaign,
+    # not a status below EXIT_OK that `max` would hide.
+    status = subprocess.run([exe, *args], check=False).returncode
+    return 1 if status < 0 else status
 
 
 def campaign_args(runs: Optional[int], seed: Optional[int],
@@ -176,10 +182,6 @@ def fuzz_project(pkg_dir: Path, target: Optional[str] = None, *,
                  timeout_ms: Optional[int] = None,
                  memory_mb: Optional[int] = None) -> int:
     """Build and run `pkg_dir`'s targets (or the one called `target`)."""
-    if compiler != "ritz0":
-        print("rz fuzz: fuzz mode is ritz0-only for now (AGAST #5230)",
-              file=sys.stderr)
-        return 1
     targets = discover_targets(pkg_dir)
     if target is not None:
         targets = [t for t in targets if target_name(t) == target]
@@ -219,16 +221,16 @@ class ReplayResult:
 def replay_package(pkg_dir: Path, compiler: str = "ritz0") -> ReplayResult:
     """Replay every corpus and crash file of every target in `pkg_dir`.
 
-    The fuzz binary is always built by ritz0: fuzz mode is ritz0's, and this
-    is a separate artefact from the package's test binaries, so a
-    `rz test --compiler ritz1` run still replays the corpus.
+    The fuzz binary is built by the same compiler as the package's test
+    binaries, so `rz test --compiler ritz1_bootstrap` replays what that
+    compiler's campaign found.
     """
     result = ReplayResult()
     for source in discover_targets(pkg_dir):
         name = target_name(source)
         data = target_dir(pkg_dir, name)
         with tempfile.TemporaryDirectory(prefix=f"rz-fuzz-{name}-") as tmp:
-            exe, error = build_fuzz_binary(str(source), tmp, "ritz0")
+            exe, error = build_fuzz_binary(str(source), tmp, compiler)
             result.targets += 1
             if error:
                 result.failures.append(f"{name}: {error}")

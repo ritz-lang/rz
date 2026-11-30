@@ -8,6 +8,7 @@ only inputs the target accepts must replay clean.
 """
 
 import os
+import re
 import subprocess
 import sys
 import textwrap
@@ -166,3 +167,128 @@ def test_replay_reports_a_hang_as_a_timeout(package):
     result = fuzz_runner.replay_package(pkg)
     assert result.findings == 1
     assert any("timed out" in f for f in result.failures), result.failures
+
+
+# Coverage-guided (AGAST #5256): a target with several reachable branches, all
+# accepting, so every execution is a clean pass and only coverage admits it.
+BRANCH_TARGET = """\
+[[fuzz]]
+fn fuzz_branchy(input: [u8]) -> i32
+    if input.len == 0
+        return 0
+    if input.len == 1
+        return 0
+    if input.len > 8
+        return 0
+    0
+"""
+
+EDGE_LINE = re.compile(r"(\d+) edge\(s\)")
+
+
+def _edges(stdout: str) -> int:
+    match = EDGE_LINE.search(stdout)
+    assert match, stdout
+    return int(match.group(1))
+
+
+@pytest.mark.integration
+def test_campaign_keeps_inputs_that_reach_a_new_edge(package, capfd):
+    pkg = package()
+    package.add_target("branchy", BRANCH_TARGET)
+    status = fuzz_runner.fuzz_project(pkg, "branchy", runs=200, seed=5)
+    out = capfd.readouterr().out
+    assert status == 0
+    assert _edges(out) > 0, out
+    kept = sorted((pkg / "fuzz" / "branchy" / "corpus").glob("*.bin"))
+    assert kept, "an input that reaches a new edge joins the corpus"
+
+
+@pytest.mark.integration
+def test_campaign_keeps_the_same_inputs_for_the_same_seed(package, capfd):
+    pkg = package()
+    package.add_target("branchy", BRANCH_TARGET)
+    corpus = pkg / "fuzz" / "branchy" / "corpus"
+
+    fuzz_runner.fuzz_project(pkg, "branchy", runs=150, seed=11)
+    first_out = capfd.readouterr().out
+    first = sorted(p.name for p in corpus.glob("*.bin"))
+    for p in corpus.glob("*.bin"):
+        p.unlink()
+
+    fuzz_runner.fuzz_project(pkg, "branchy", runs=150, seed=11)
+    second_out = capfd.readouterr().out
+    second = sorted(p.name for p in corpus.glob("*.bin"))
+
+    assert first, "the campaign admitted at least one new-edge input"
+    assert first == second, "the same seed replays the same admissions"
+    assert _edges(first_out) == _edges(second_out)
+
+
+@pytest.mark.integration
+def test_campaign_prints_the_seed_it_replays_from(package, capfd):
+    pkg = package()
+    package.add_target("branchy", BRANCH_TARGET)
+    fuzz_runner.fuzz_project(pkg, "branchy", runs=10, seed=99)
+    out = capfd.readouterr().out
+    assert "seed 99" in out, out
+
+
+@pytest.mark.integration
+def test_ritz1_campaign_counts_edges_and_keeps_them(package, capfd, ritz1_bin):
+    """The self-hosted compiler builds the same coverage-guided fuzz binary."""
+    pkg = package()
+    package.add_target("branchy", BRANCH_TARGET)
+    status = fuzz_runner.fuzz_project(pkg, "branchy", compiler="ritz1_bootstrap",
+                                      runs=100, seed=3)
+    out = capfd.readouterr().out
+    assert status == 0
+    assert _edges(out) > 0, out
+    assert sorted((pkg / "fuzz" / "branchy" / "corpus").glob("*.bin"))
+
+
+# The proof target's shape: a real parser, so coverage spans an instrumented
+# dependency, not just the fuzz function (AGAST #5256).
+JSON_TARGET = """\
+import ritzlib.json { json_parse }
+import ritzlib.span { Span }
+import ritzlib.strview { StrView }
+
+[[fuzz]]
+fn fuzz_json_parse(input: [u8]) -> i32
+    let text: StrView = input.as_strview()
+    match json_parse(text)
+        Ok(_) => pass
+        Err(_) => pass
+    0
+"""
+
+
+@pytest.mark.integration
+def test_json_campaign_replays_the_same_admissions(package, capfd):
+    """The printed seed rebuilds the same edges and the same corpus.
+
+    This is the regression test for a campaign whose coverage leaked the
+    driver's own instrumented execution: the counts matched by luck while
+    the admitted inputs did not.
+    """
+    pkg = package()
+    package.add_target("json", JSON_TARGET)
+    corpus = pkg / "fuzz" / "json" / "corpus"
+    corpus.mkdir(parents=True)
+    (corpus / "object.json").write_bytes(b'{"a": [1, 2], "b": true}')
+    (corpus / "array.json").write_bytes(b'[1, "x", null]')
+
+    def replay():
+        fuzz_runner.fuzz_project(pkg, "json", runs=2000, seed=424242)
+        out = capfd.readouterr().out
+        names = sorted(p.name for p in corpus.glob("*.bin"))
+        for path in corpus.glob("*.bin"):
+            path.unlink()
+        return _edges(out), names
+
+    first_edges, first_names = replay()
+    second_edges, second_names = replay()
+    assert first_names, "the campaign reached new edges and kept the inputs"
+    assert first_edges == second_edges
+    assert first_names == second_names
