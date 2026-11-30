@@ -29,6 +29,8 @@ import mm.uptr { uptr_validate_string, uptr_check_read }
 import fs.kfs { kfs_ns_for, kfs_local, kfs_read, kfs_flush_pending }
 import fs.vfs { O_CREAT }
 import goliath.namespace { Namespace }
+import goliath.path { GOLIATH_PATH_MAX }
+import syscall.runtime.upath { resolve_path, user_path }
 import ritzlib.strview { strview_from_ptr }
 import ritzlib.span { Span, span_from_ptr }
 import fs.syscall { SpawnStdio, sys_open, fs_process_end, fs_process_start, fs_process_select, fs_process_give_stdio, spawn_stdio_inherit }
@@ -212,19 +214,25 @@ fn spawn_child_begin(parent_pid: u64, inherit_caps: bool, stdio: Option<SpawnStd
 # ISOLATION: each child gets its own page table (CR3); it cannot read or
 # write the parent's user memory.
 fn spawn_process(path_view: StrView, argc: i32, argv_bytes: i64, inherit_caps: bool, home: i32, start: bool, stdio: Option<SpawnStdio>) -> i64
+    # One resolution for every spawn entry: a relative program name is this
+    # process's cwd, and an absolute one is unchanged. The view is `prog_buf`.
+    var prog_buf: [GOLIATH_PATH_MAX]u8
+    let program: StrView = match resolve_path(path_view, @prog_buf)
+        Ok(p) => p
+        Err(e) => return e as i64
     # Read file from namespace (using kernel's page table). A path under
     # /var comes from the persistent subtree (fs/kfs.ritz, #4321).
-    let ns: *Namespace = kfs_ns_for(path_view)
+    let ns: *Namespace = kfs_ns_for(program)
     if ns == 0 as *Namespace
         klog("[spawn_args] No namespace\n")
         return Errno.NoDev as i64
 
     var file_size: u64 = 0
-    let elf_data: *u8 = kfs_read(ns, kfs_local(path_view), @file_size)
+    let elf_data: *u8 = kfs_read(ns, kfs_local(program), @file_size)
     if elf_data == 0 as *u8
         if argc > 0
             klog("[spawn_args] File not found: ")
-            klog(path_view)
+            klog(program)
             klog("\n")
         return Errno.NoEnt as i64
 
@@ -243,7 +251,7 @@ fn spawn_process(path_view: StrView, argc: i32, argv_bytes: i64, inherit_caps: b
     let child_pid: u64 = proc_at(slot).pid
     let child_pml4: u64 = proc_at(slot).pml4
     # The basename is the process's name (/sys/proc/<pid>/name, ps; #5096).
-    proc_set_name(slot, path_view)
+    proc_set_name(slot, program)
 
     # Load in the child's address space, so elf_load maps its pages there.
     vmm_switch_pml4(child_pml4)
@@ -712,12 +720,13 @@ pub fn sys_open_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     if (flags & O_CREAT) != 0 and not cap_process_has(pid, CAP_TYPE_NAMESPACE, CAP_RIGHT_CREATE)
         klog("[syscall] open(O_CREAT) denied (no create right)\n")
         return Errno.Perm as i64
-    # SECURITY: Validate path buffer
-    if rsi > 0
-        let path_result: i64 = uptr_check_read(rdi as *u8, rsi as u64)
-        if path_result != 0
-            return Errno.Fault as i64
-    return sys_open(rdi as *u8, rsi, flags, r10 as u32)
+    # The path, resolved against this process's cwd. sys_open uses it
+    # before returning, and a /sys directory fd copies the bytes it keeps.
+    var path_buf: [GOLIATH_PATH_MAX]u8
+    let path: StrView = match user_path(rdi, rsi, @path_buf)
+        Ok(p) => p
+        Err(e) => return e as i64
+    return sys_open(path.ptr, path.len as u64, flags, r10 as u32)
 
 # spawn(path)
 pub fn sys_spawn_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64

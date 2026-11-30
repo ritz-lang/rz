@@ -127,11 +127,12 @@ SOURCES = \
 #   and the `{x}` formatting of main.ritz (AGAST #4690).
 # - errno: io.ritz's vec_read_all_fd returns Err(errno).
 # - path: fn_def_file_abs normalises a fn's defining file (AGAST #5044).
+# - path_norm: path.ritz resolves through it.
 # - sha256: the interface-text store key (iface_text.ritz, AGAST #1901).
 # - fs/fd: every path ritz1 opens, stats, makes or renames is a StrView;
 #   fd_open and fs terminate it for the kernel (AGAST #4774).
 RITZLIB_DIR = ../ritzlib
-RITZLIB_MODULES = sys io str cstr fs fd fmt_digits string strview cmp hash siphash hashmap memory gvec drop option result json span os_env timer errno float fmt_display fmt_impls fmt_writer fmt_spec path sha256
+RITZLIB_MODULES = sys io str cstr fs fd fmt_digits string strview cmp hash siphash hashmap memory gvec drop option result json span os_env timer errno float fmt_display fmt_impls fmt_writer fmt_spec path path_norm sha256
 
 # Build artifacts
 BUILD_DIR = build

@@ -18,7 +18,6 @@ import fs.route { route_is_sys }
 import fs.sysdata { sys_stat_of, sys_readdir_names }
 import goliath.namespace { Namespace }
 import goliath.dir_entry { NsEntry }
-import ritzlib.strview { strview_from_ptr }
 import fs.syscall { sys_close, sys_fs_read, sys_fs_write, sys_fstat, sys_lseek, sys_mkdir, sys_mkdir_at, sys_open_at, fs_dir_abs_path, sys_unlink, sys_rmdir, sys_rename, sys_getdents64, is_fs_fd, is_pipe_fd, fs_sync }
 import syscall.runtime.pipe { pipe_read_wait, pipe_write_wait, pipe_changed }
 import ritzlib.span { span_from_ptr }
@@ -26,7 +25,8 @@ import fs.stat { Stat, stat_at }
 import ritzlib.result
 import ritzlib.option
 import syscall.errno { Errno, errno_rc }
-import syscall.runtime.upath { user_path }
+import goliath.path { GOLIATH_PATH_MAX }
+import syscall.runtime.upath { user_path, user_cstr }
 import syscall.runtime.process { current_pid }
 import proc.table { proc_cwd }
 import cap.table { cap_process_has, cap_process_has_any }
@@ -125,8 +125,9 @@ pub fn sys_stat_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     if not cap_process_has(current_pid(), CAP_TYPE_NAMESPACE, CAP_RIGHT_READ)
         klog("[syscall] stat denied (no namespace capability)\n")
         return Errno.Perm as i64
-    # SECURITY: Validate the path (same contract as mkdir) and the record
-    let path: StrView = match user_path(rdi, rsi)
+    # The path, resolved against this process's cwd, and the record.
+    var path_buf: [GOLIATH_PATH_MAX]u8
+    let path: StrView = match user_path(rdi, rsi, @path_buf)
         Ok(p) => p
         Err(e) => return e as i64
     if uptr_check_write(rdx as *u8, sizeof(Stat) as u64) != 0
@@ -180,7 +181,8 @@ pub fn sys_mkdir_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     if not cap_process_has(current_pid(), CAP_TYPE_NAMESPACE, CAP_RIGHT_CREATE)
         klog("[syscall] mkdir denied (no namespace capability)\n")
         return Errno.Perm as i64
-    match user_path(rdi, rsi)
+    var path_buf: [GOLIATH_PATH_MAX]u8
+    match user_path(rdi, rsi, @path_buf)
         Ok(path) => sys_mkdir(path)
         Err(e) => e as i64
 
@@ -245,7 +247,8 @@ pub fn sys_unlink_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     if not cap_process_has(current_pid(), CAP_TYPE_NAMESPACE, CAP_RIGHT_DELETE)
         klog("[syscall] unlink denied (no namespace capability)\n")
         return Errno.Perm as i64
-    match user_path(rdi, rsi)
+    var path_buf: [GOLIATH_PATH_MAX]u8
+    match user_path(rdi, rsi, @path_buf)
         Ok(path) => errno_rc(sys_unlink(path))
         Err(e) => e as i64
 
@@ -253,7 +256,8 @@ pub fn sys_rmdir_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     if not cap_process_has(current_pid(), CAP_TYPE_NAMESPACE, CAP_RIGHT_DELETE)
         klog("[syscall] rmdir denied (no namespace capability)\n")
         return Errno.Perm as i64
-    match user_path(rdi, rsi)
+    var path_buf: [GOLIATH_PATH_MAX]u8
+    match user_path(rdi, rsi, @path_buf)
         Ok(path) => errno_rc(sys_rmdir(path))
         Err(e) => e as i64
 
@@ -265,10 +269,12 @@ pub fn sys_rename_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     if not cap_process_has(pid, CAP_TYPE_NAMESPACE, CAP_RIGHT_DELETE) or not cap_process_has(pid, CAP_TYPE_NAMESPACE, CAP_RIGHT_CREATE)
         klog("[syscall] rename denied (no namespace capability)\n")
         return Errno.Perm as i64
-    let from: StrView = match user_path(rdi, rsi)
+    var from_buf: [GOLIATH_PATH_MAX]u8
+    var to_buf: [GOLIATH_PATH_MAX]u8
+    let from: StrView = match user_path(rdi, rsi, @from_buf)
         Ok(p) => p
         Err(e) => return e as i64
-    match user_path(rdx, r10)
+    match user_path(rdx, r10, @to_buf)
         Ok(to) => errno_rc(sys_rename(from, to))
         Err(e) => e as i64
 
@@ -351,15 +357,16 @@ pub fn sys_readdir_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     if not cap_process_has(current_pid(), CAP_TYPE_NAMESPACE, CAP_RIGHT_LIST)
         klog("[syscall] readdir denied (no namespace capability)\n")
         return Errno.Perm as i64
-    # SECURITY: Validate path string and output buffer
-    let path_result: i64 = uptr_validate_string(rdi as *u8, 4096)
-    if path_result < 0
-        return Errno.Fault as i64
+    # The path, resolved against this process's cwd, and the output buffer.
+    var path_buf: [GOLIATH_PATH_MAX]u8
+    let path: StrView = match user_cstr(rdi, @path_buf)
+        Ok(p) => p
+        Err(e) => return e as i64
     if rdx > 0
         let buf_result: i64 = uptr_check_write(rsi as *u8, rdx as u64)
         if buf_result != 0
             return Errno.Fault as i64
-    return sys_readdir_impl(strview_from_ptr(rdi as *u8, path_result), rsi as *u8, rdx as i64)
+    return sys_readdir_impl(path, rsi as *u8, rdx as i64)
 
 # getdents64(fd, buf, size): an O_DIRECTORY fd's entries (fs/syscall.ritz
 # sys_getdents64, AGAST #4947). Listing needs CAP_RIGHT_LIST, as readdir.
