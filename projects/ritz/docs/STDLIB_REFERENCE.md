@@ -136,6 +136,7 @@ itself.
     - [regex](#regex) - Regular expressions, linear time
     - [glob](#glob) - Shell-style path patterns (`**/*.ritz`)
     - [utf8](#utf8) - Decoding UTF-8 one code point at a time
+    - [suggest](#suggest) - Edit distance and closest-match suggestions
     - [unicode](#unicode) - Character properties: category, identifiers, case, digits
     - [utf16](#utf16) - UTF-16 code units, lone surrogates, and WTF-8
     - [elf](#elf) - ELF binary parsing
@@ -4469,6 +4470,58 @@ fn test_utf8_example() -> i32
     assert u.cp == 0xE9 and u.len == 2
     0
 ```
+
+### suggest
+
+**Module**: `ritzlib.suggest`
+
+`edit_distance(a, b, max)` is the optimal-string-alignment form of the
+Damerau-Levenshtein distance: one edit per byte inserted, deleted,
+substituted or transposed with its neighbour. It returns `None` as soon as
+the distance is known to exceed `max`, and needs O(min(n, m)) memory.
+`edit_distance_chars` counts Unicode code points, so one accented letter or
+one CJK character is one edit instead of its UTF-8 byte count.
+
+`closest(input, candidates, max)` picks the nearest candidate, skipping one
+equal to the input; ties keep the earlier candidate. `closest_cpython`
+reproduces CPython's `Python/suggestions.c` — its costs (a case-only
+substitution is `CASE_COST`, everything else `MOVE_COST`), its
+`MAX_CANDIDATE_ITEMS` and `MAX_STRING_SIZE` limits, and its tie-breaking —
+so a Ritz port of a "Did you mean" message chooses the same candidate. Pass
+candidates in the order CPython would see them (a `dir()` is sorted).
+
+```ritz
+import ritzlib.strview
+import ritzlib.suggest
+
+[[test]]
+fn test_suggest_example() -> i32
+    let d: u32 = match edit_distance("kitten", "sitting", 5)
+        Some(n) => n
+        None => 0
+    assert d == 3, "kitten/sitting"
+    let commands: [3]StrView = ["start", "stash", "status"]
+    let picked: StrView = match closest("stauts", @commands, 4)
+        Some(s) => s
+        None => ""
+    assert picked.eq("status"), "the transposed word wins"
+    let attrs: [2]StrView = ["blach", "bluc"]
+    let chosen: StrView = match closest_cpython("bluch", @attrs)
+        Some(s) => s
+        None => ""
+    assert chosen.eq("blach"), "CPython's substitution over elimination"
+    0
+```
+
+| Item | Signature | Description |
+|------|-----------|-------------|
+| `edit_distance` | `fn(a: StrView, b: StrView, max: u32) -> Option<u32>` | Byte distance, None over `max` |
+| `edit_distance_chars` | `fn(a: StrView, b: StrView, max: u32) -> Option<u32>` | Code-point distance, None over `max` |
+| `closest` | `fn(input: StrView, candidates: [StrView], max: u32) -> Option<StrView>` | Nearest candidate in bytes; ties keep the earlier one |
+| `closest_cpython` | `fn(input: StrView, candidates: [StrView]) -> Option<StrView>` | `Python/suggestions.c`'s choice |
+| `MAX_CANDIDATE_ITEMS` | `const i64 = 750` | CPython's namespace cap |
+| `MAX_STRING_SIZE` | `const i64 = 40` | CPython's candidate cap, after trimming |
+| `MOVE_COST`, `CASE_COST` | `const i64 = 2`, `= 1` | CPython's edit costs |
 
 ### unicode
 
