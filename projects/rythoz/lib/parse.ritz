@@ -112,53 +112,46 @@ fn malformed() -> ParseError
         column: 0
     })
 
-# The innermost bracket or f-string still open after `tokens`: an Op `(`,
-# `[` or `{` (a replacement field's `{` among them), or an FSTRING_START.
-fn innermost_open(tokens: [Token]) -> Option<Opener>
+# CPython's tokenize message for input that ends inside brackets; the
+# parser names the innermost unclosed bracket instead.
+const EOF_IN_STATEMENT: StrView = "unexpected EOF in multi-line statement"
+
+# The innermost `(`, `[` or `{` still open after `tokens`, f-string
+# replacement fields included, or None when every bracket closed.
+fn innermost_bracket(tokens: [Token]) -> Option<Token>
     var opens: Vec<Token> = vec_new<Token>()
     for tok in tokens
-        match tok.kind
-            Op =>
-                if tok.text.eq("(") or tok.text.eq("[") or tok.text.eq("{")
-                    opens.push(tok)
-                else if tok.text.eq(")") or tok.text.eq("]") or tok.text.eq("}")
-                    if opens.len > 0
-                        let _ = opens.pop()
-            FStringStart =>
-                let _ = opens.push(tok)
-            FStringEnd =>
+        if tok.kind == TokenKind.Op
+            if tok.text.eq("(") or tok.text.eq("[") or tok.text.eq("{")
+                opens.push(tok)
+            else if tok.text.eq(")") or tok.text.eq("]") or tok.text.eq("}")
                 if opens.len > 0
                     let _ = opens.pop()
-            _ => pass
     if opens.len == 0
         return None
-    let top: Token = opens.last()
-    let in_fstring: bool = opens.len > 1 and opens.get(opens.len - 2).kind == TokenKind.FStringStart
-    Some(Opener { token: top, is_field: in_fstring and top.kind == TokenKind.Op })
+    Some(opens.last())
 
-# A bracket left open when the tokenizer stopped.
-struct Opener
-    token: Token
-    is_field: bool               # the `{` of an f-string replacement field
-
-# The tokenizer's failure as `ast.parse` names it. CPython's tokenize module
-# and its parser word some failures differently: at end of input inside a
-# bracket the parser names the innermost bracket, and a string that cannot
-# end inside an open replacement field is a missing `}` after the field's
-# last token.
+# The tokenizer's failure as `ast.parse` reports it. The tokenizer follows
+# CPython's tokenize module, whose positions differ from the parser's in
+# three ways: a TokenError's column is CPython's 1-based offset, a TabError
+# is reported at the start of its line, and end of input inside brackets
+# names the innermost unclosed one.
 fn diagnose_tokenize_failure(tokens: [Token], e: TokenizeError) -> ParseError
-    let open: Opener = match innermost_open(tokens)
-        Some(o) => o
-        None => return tokenize_error(e)
-    if open.is_field and tokens.len > 0
-        let last: Token = tokens[tokens.len - 1]
-        if last.end.line == e.line
-            return syntax_fault_at(last.end, string_from("f-string: expecting '}'"))
-    if e.kind == TokenizeErrorKind.TokenError and open.token.kind == TokenKind.Op
-        var message: String = string_new()
-        format_into(@&message, "'{open.token.text}' was never closed")
-        return syntax_fault_at(open.token.start, message)
-    tokenize_error(e)
+    match e.kind
+        TokenError =>
+            if e.message.as_view().eq(EOF_IN_STATEMENT)
+                match innermost_bracket(tokens)
+                    Some(open) =>
+                        var message: String = string_new()
+                        format_into(@&message, "'{open.text}' was never closed")
+                        return syntax_fault_at(open.start, message)
+                    None => pass
+            var column: i64 = e.column - 1
+            if column < 0
+                column = 0
+            ParseError.Syntax(SyntaxFault { message: e.message, line: e.line, column: column })
+        Tab => ParseError.Syntax(SyntaxFault { message: e.message, line: e.line, column: 0 })
+        _ => tokenize_error(e)
 
 fn syntax_fault_at(at: Pos, message: String) -> ParseError
     ParseError.Syntax(SyntaxFault { message: message, line: at.line, column: at.col })
@@ -336,19 +329,52 @@ struct DecodedText
     text: String
     bytes: bool
 
-fn hex_digit(b: u8) -> i64
-    if b >= '0' and b <= '9'
-        return (b - '0') as i64
-    if b >= 'a' and b <= 'f'
-        return (b - 'a') as i64 + 10
-    if b >= 'A' and b <= 'F'
-        return (b - 'A') as i64 + 10
-    -1
+# Why a string literal's escapes do not decode.
+enum LiteralError
+    TruncatedEscape          # `\x`, `\u` or `\U` with too few hex digits
+    NotAScalar(i64)          # a `\U` or octal value that is no Unicode scalar
+    ByteOutOfRange(i64)      # an octal escape past 0o377 in a bytes literal
+    NonAsciiByte             # a bytes literal may hold only ASCII characters
+    NamedEscape              # `\N{...}`: Rythoz has no Unicode name table yet
+    Unquoted                 # a STRING token with no quote, which the tokenizer refuses
 
-# Append Unicode scalar `cp` as UTF-8; false when it is not a scalar value.
-fn append_codepoint(out: @&String, cp: i64) -> bool
-    if cp < 0 or cp > 0x10FFFF or (cp >= 0xD800 and cp <= 0xDFFF)
-        return false
+impl LiteralError
+    # The failure as a sentence, CPython's wording where it has one.
+    fn describe(self: @LiteralError) -> String
+        match self
+            TruncatedEscape => string_from("truncated \\xXX, \\uXXXX or \\UXXXXXXXX escape")
+            NotAScalar(cp) =>
+                var out: String = string_new()
+                format_into(@&out, "illegal Unicode character {cp}")
+                out
+            ByteOutOfRange(value) =>
+                var out: String = string_new()
+                format_into(@&out, "octal escape value {value} is not a byte")
+                out
+            NonAsciiByte => string_from("bytes can only contain ASCII literal characters")
+            NamedEscape => string_from("\\N{...} escapes are not supported: no Unicode name table")
+            Unquoted => string_from("a string literal without quotes")
+
+const MAX_SCALAR: i64 = 0x10FFFF
+const SURROGATE_FIRST: i64 = 0xD800
+const SURROGATE_LAST: i64 = 0xDFFF
+const ASCII_LIMIT: u8 = 0x80
+const MAX_OCTAL_DIGITS: i64 = 3
+const MAX_BYTE: i64 = 0xFF
+
+fn hex_digit(b: u8) -> Option<i64>
+    if b >= '0' and b <= '9'
+        return Some((b - '0') as i64)
+    if b >= 'a' and b <= 'f'
+        return Some((b - 'a') as i64 + 10)
+    if b >= 'A' and b <= 'F'
+        return Some((b - 'A') as i64 + 10)
+    None
+
+# Append Unicode scalar `cp` as UTF-8.
+fn append_codepoint(out: @&String, cp: i64) -> Result<(), LiteralError>
+    if cp < 0 or cp > MAX_SCALAR or (cp >= SURROGATE_FIRST and cp <= SURROGATE_LAST)
+        return Err(LiteralError.NotAScalar(cp))
     if cp < 0x80
         put_char(out, cp as u8)
     else if cp < 0x800
@@ -363,26 +389,43 @@ fn append_codepoint(out: @&String, cp: i64) -> bool
         put_char(out, (0x80 | ((cp >> 12) & 0x3F)) as u8)
         put_char(out, (0x80 | ((cp >> 6) & 0x3F)) as u8)
         put_char(out, (0x80 | (cp & 0x3F)) as u8)
-    true
+    Ok(())
 
-# Read `n` hexadecimal digits at `at`; the value, or -1 past the end.
-fn read_hex(body: StrView, at: i64, n: i64) -> i64
+# The value of the `n` hexadecimal digits at `at`.
+fn read_hex(body: StrView, at: i64, n: i64) -> Result<i64, LiteralError>
     if at + n > body.len
-        return -1
+        return Err(LiteralError.TruncatedEscape)
     var value: i64 = 0
     for i in at..(at + n)
-        let digit: i64 = hex_digit(body.get(i))
-        if digit < 0
-            return -1
-        value = value * 16 + digit
-    value
+        match hex_digit(body.get(i))
+            Some(digit) => value = value * 16 + digit
+            None => return Err(LiteralError.TruncatedEscape)
+    Ok(value)
 
-# Append the value of `body` with backslash escapes processed, unless `raw`.
-# False on a malformed escape for the literal's kind.
-fn append_decoded(out: @&String, body: StrView, raw: bool, bytes: bool) -> bool
+# The byte a simple one-character escape (`\n`, `\t`, ...) stands for.
+fn simple_escape(e: u8) -> Option<u8>
+    match e
+        '\\' => Some('\\')
+        '\'' => Some('\'')
+        '"' => Some('"')
+        'a' => Some(7)
+        'b' => Some(8)
+        'f' => Some(12)
+        'n' => Some(10)
+        'r' => Some(13)
+        't' => Some(9)
+        'v' => Some(11)
+        _ => None
+
+# Append the value of a literal's `body` (the text between its quotes), with
+# backslash escapes processed unless `raw`. An escape Python does not know
+# stays as written, backslash and all, as CPython keeps it.
+fn append_decoded(out: @&String, body: StrView, raw: bool, bytes: bool) -> Result<(), LiteralError>
     var i: i64 = 0
     while i < body.len
         let c: u8 = body.get(i)
+        if bytes and c >= ASCII_LIMIT
+            return Err(LiteralError.NonAsciiByte)
         if c != '\\' or raw
             put_char(out, c)
             i += 1
@@ -392,72 +435,46 @@ fn append_decoded(out: @&String, body: StrView, raw: bool, bytes: bool) -> bool
             put_char(out, '\\')
             break
         let e: u8 = body.get(i)
+        i += 1
         if e == '\n'
+            continue
+        if e == '\r' and i < body.len and body.get(i) == '\n'
             i += 1
             continue
-        if e == '\r' and i + 1 < body.len and body.get(i + 1) == '\n'
-            i += 2
-            continue
-        if e == '\\'
-            put_char(out, '\\')
-        else if e == '\''
-            put_char(out, '\'')
-        else if e == '"'
-            put_char(out, '"')
-        else if e == 'a'
-            put_char(out, 7)
-        else if e == 'b'
-            put_char(out, 8)
-        else if e == 'f'
-            put_char(out, 12)
-        else if e == 'n'
-            put_char(out, 10)
-        else if e == 'r'
-            put_char(out, 13)
-        else if e == 't'
-            put_char(out, 9)
-        else if e == 'v'
-            put_char(out, 11)
-        else if e == 'x'
-            let value: i64 = read_hex(body, i + 1, 2)
-            if value < 0
-                return false
-            put_char(out, value as u8)
+        match simple_escape(e)
+            Some(value) =>
+                put_char(out, value)
+                continue
+            None => pass
+        if e == 'x'
+            put_char(out, read_hex(body, i, 2)? as u8)
             i += 2
         else if e >= '0' and e <= '7'
-            var value: i64 = 0
-            var taken: i64 = 0
-            while taken < 3 and i < body.len
-                let d: u8 = body.get(i)
-                if d < '0' or d > '7'
-                    break
-                value = value * 8 + ((d - '0') as i64)
+            var value: i64 = (e - '0') as i64
+            var taken: i64 = 1
+            while taken < MAX_OCTAL_DIGITS and i < body.len and body.get(i) >= '0' and body.get(i) <= '7'
+                value = value * 8 + ((body.get(i) - '0') as i64)
                 i += 1
                 taken += 1
-            if bytes and value > 0xFF
-                return false
-            i -= 1
             if bytes
+                if value > MAX_BYTE
+                    return Err(LiteralError.ByteOutOfRange(value))
                 put_char(out, value as u8)
-            else if not append_codepoint(out, value)
-                return false
-        else if e == 'u' or e == 'U'
-            if bytes
-                return false
+            else
+                append_codepoint(out, value)?
+        else if not bytes and (e == 'u' or e == 'U')
             let width: i64 = if e == 'u' then 4 else 8
-            let value: i64 = read_hex(body, i + 1, width)
-            if value < 0 or not append_codepoint(out, value)
-                return false
+            append_codepoint(out, read_hex(body, i, width)?)?
             i += width
+        else if not bytes and e == 'N'
+            return Err(LiteralError.NamedEscape)
         else
             put_char(out, '\\')
             put_char(out, e)
-        i += 1
-    true
+    Ok(())
 
-# Decode one plain string token (prefix and quotes included), or None when
-# its escapes are malformed for its kind.
-fn decode_string(raw: StrView) -> Option<DecodedText>
+# Decode one plain string token (prefix and quotes included).
+fn decode_string(raw: StrView) -> Result<DecodedText, LiteralError>
     var i: i64 = 0
     var raw_flag: bool = false
     var is_bytes: bool = false
@@ -472,16 +489,15 @@ fn decode_string(raw: StrView) -> Option<DecodedText>
             is_bytes = true
         i += 1
     if i >= raw.len
-        return None
+        return Err(LiteralError.Unquoted)
     let q: u8 = raw.get(i)
     var quote_width: i64 = 1
     if i + 2 < raw.len and raw.get(i + 1) == q and raw.get(i + 2) == q
         quote_width = 3
     let body: StrView = raw.slice(i + quote_width, raw.len - quote_width)
     var out: String = string_new()
-    if not append_decoded(@&out, body, raw_flag, is_bytes)
-        return None
-    Some(DecodedText { text: out, bytes: is_bytes })
+    append_decoded(@&out, body, raw_flag, is_bytes)?
+    Ok(DecodedText { text: out, bytes: is_bytes })
 
 # How Python spells a float: `repr(1.0)` is `1.0`, but the imaginary part of
 # `repr(1j)` drops the `.0`.
@@ -2166,8 +2182,8 @@ impl Parser
             var piece_is_bytes: bool = false
             if tok.kind == TokenKind.StringLit
                 let decoded: DecodedText = match decode_string(tok.text)
-                    Some(d) => d
-                    None => return Err(self.fault("invalid string literal"))
+                    Ok(d) => d
+                    Err(e) => return Err(self.fault(e.describe().as_view()))
                 piece_is_bytes = decoded.bytes
                 literal.push_str(decoded.text.as_view())
             else if tok.kind != TokenKind.FStringStart
@@ -2527,10 +2543,9 @@ impl Parser
         loop
             let kind: TokenKind = self.kind()
             if kind == TokenKind.FStringMiddle
-                let chunk: StrView = self.text()
-                self.advance()
-                if not append_decoded(literal, chunk, raw_flag, false)
-                    return Err(self.fault("bad escape in an f-string"))
+                match append_decoded(literal, self.text(), raw_flag, false)
+                    Ok(_) => self.advance()
+                    Err(e) => return Err(self.fault(e.describe().as_view()))
                 continue
             if self.is_op("{")
                 self.advance()
@@ -2556,6 +2571,8 @@ impl Parser
                            literal: @&String) -> Result<(), ParseError>
         if self.is_op("}")
             return Err(self.fault("an empty f-string field"))
+        if self.is_name("lambda")
+            return Err(self.fault("f-string: lambda expressions are not allowed without parentheses"))
         let expression_start: Pos = self.peek().start
         let value: NodeId = self.parse_expression()?
         let debug: bool = self.eat_op("=")
@@ -2595,10 +2612,9 @@ impl Parser
         loop
             let kind: TokenKind = self.kind()
             if kind == TokenKind.FStringMiddle
-                let chunk: StrView = self.text()
-                self.advance()
-                if not append_decoded(@&literal, chunk, raw_flag, false)
-                    return Err(self.fault("bad escape in a format spec"))
+                match append_decoded(@&literal, self.text(), raw_flag, false)
+                    Ok(_) => self.advance()
+                    Err(e) => return Err(self.fault(e.describe().as_view()))
                 continue
             if self.is_op("{")
                 self.advance()
