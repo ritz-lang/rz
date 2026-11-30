@@ -1,0 +1,199 @@
+# lib/md5.ritz - MD5 (RFC 1321), a legacy checksum
+#
+# MD5 is broken for collision resistance: anyone can produce two different
+# messages with the same digest, so it is not a signature or integrity check
+# against an attacker. It survives only where an existing format demands its
+# digest - Python's `hashlib.md5`, HTTP Digest authentication, old package
+# checksums. Use SHA-256 or SHA-512 for anything that must resist an attacker.
+#
+# `Md5` streams: `new`, then `update` for each chunk, then `finish`. Nothing
+# is allocated per block; the message words of each 64-byte block live on the
+# stack.
+
+const BLOCK_SIZE: i64 = 64
+
+const H0: u32 = 0x67452301
+const H1: u32 = 0xEFCDAB89
+const H2: u32 = 0x98BADCFE
+const H3: u32 = 0x10325476
+
+# K[i] = floor(2^32 * abs(sin(i + 1))), the sine table of RFC 1321 §3.4.
+const MD5_K: [64]u32 = [
+    0xD76AA478, 0xE8C7B756, 0x242070DB, 0xC1BDCEEE,
+    0xF57C0FAF, 0x4787C62A, 0xA8304613, 0xFD469501,
+    0x698098D8, 0x8B44F7AF, 0xFFFF5BB1, 0x895CD7BE,
+    0x6B901122, 0xFD987193, 0xA679438E, 0x49B40821,
+    0xF61E2562, 0xC040B340, 0x265E5A51, 0xE9B6C7AA,
+    0xD62F105D, 0x02441453, 0xD8A1E681, 0xE7D3FBC8,
+    0x21E1CDE6, 0xC33707D6, 0xF4D50D87, 0x455A14ED,
+    0xA9E3E905, 0xFCEFA3F8, 0x676F02D9, 0x8D2A4C8A,
+    0xFFFA3942, 0x8771F681, 0x6D9D6122, 0xFDE5380C,
+    0xA4BEEA44, 0x4BDECFA9, 0xF6BB4B60, 0xBEBFBC70,
+    0x289B7EC6, 0xEAA127FA, 0xD4EF3085, 0x04881D05,
+    0xD9D4D039, 0xE6DB99E5, 0x1FA27CF8, 0xC4AC5665,
+    0xF4292244, 0x432AFF97, 0xAB9423A7, 0xFC93A039,
+    0x655B59C3, 0x8F0CCC92, 0xFFEFF47D, 0x85845DD1,
+    0x6FA87E4F, 0xFE2CE6E0, 0xA3014314, 0x4E0811A1,
+    0xF7537E82, 0xBD3AF235, 0x2AD7D2BB, 0xEB86D391
+]
+
+# The left rotation applied at step `i`.
+const MD5_SHIFT: [64]u32 = [
+    7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+    5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+    4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+    6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21
+]
+
+fn rotl(x: u32, n: u32) -> u32
+    (x << n) | (x >> (32 - n))
+
+# The nonlinear function of step `i` (RFC 1321 §3.4's F, G, H, I).
+fn md5_round_f(i: i64, b: u32, c: u32, d: u32) -> u32
+    if i < 16
+        return (b & c) | (~b & d)
+    if i < 32
+        return (b & d) | (c & ~d)
+    if i < 48
+        return b ^ c ^ d
+    c ^ (b | ~d)
+
+# The message word step `i` reads (RFC 1321 §3.4).
+fn md5_message_index(i: i64) -> i64
+    if i < 16
+        return i
+    if i < 32
+        return (5 * i + 1) % 16
+    if i < 48
+        return (3 * i + 5) % 16
+    (7 * i) % 16
+
+# The 64-step compression of one block, added to chaining value `ihv`. The
+# message words are little-endian, unlike SHA-1's.
+fn md5_compress(ihv: [4]u32, block: [u8]) -> [4]u32
+    var m: [16]u32
+    for i in 0..16
+        let b0: u32 = block[i * 4] as u32
+        let b1: u32 = block[i * 4 + 1] as u32
+        let b2: u32 = block[i * 4 + 2] as u32
+        let b3: u32 = block[i * 4 + 3] as u32
+        m[i] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+    var a: u32 = ihv[0]
+    var b: u32 = ihv[1]
+    var c: u32 = ihv[2]
+    var d: u32 = ihv[3]
+    for i in 0..64
+        let f: u32 = md5_round_f(i, b, c, d)
+        let g: i64 = md5_message_index(i)
+        let rotated: u32 = rotl(a +% f +% MD5_K[i] +% m[g], MD5_SHIFT[i])
+        a = d
+        d = c
+        c = b
+        b = b +% rotated
+    [ihv[0] +% a, ihv[1] +% b, ihv[2] +% c, ihv[3] +% d]
+
+# The one or two padded blocks of a message ending with `buflen` buffered
+# bytes. The caller processes one block when `buflen < 56`, two otherwise.
+# The bit length is little-endian.
+fn md5_pad(buffer: [64]u8, buflen: i64, total: u64) -> [128]u8
+    var out: [128]u8 = [0; 128]
+    for i in 0..buflen
+        out[i] = buffer[i]
+    out[buflen] = 0x80
+    let nblocks: i64 = if buflen >= 56 then 2 else 1
+    let at: i64 = nblocks * BLOCK_SIZE - 8
+    let bits: u64 = total *% 8
+    for j in 0..8
+        let shift: u32 = (j * 8) as u32
+        out[at + j] = (bits >> shift) as u8
+    out
+
+# The digest of `ihv`, little-endian as MD5 defines it.
+fn md5_digest(ihv: [4]u32) -> [16]u8
+    var out: [16]u8
+    for i in 0..4
+        let word: u32 = ihv[i]
+        out[i * 4] = word as u8
+        out[i * 4 + 1] = (word >> 8) as u8
+        out[i * 4 + 2] = (word >> 16) as u8
+        out[i * 4 + 3] = (word >> 24) as u8
+    out
+
+# The buffering and compression behind `Md5`.
+struct Md5Core
+    ihv: [4]u32
+    buffer: [64]u8
+    buflen: i64
+    total: u64
+
+impl Md5Core
+    fn new() -> Md5Core
+        Md5Core { ihv: [H0, H1, H2, H3], buffer: [0; 64], buflen: 0, total: 0 }
+
+    fn update(self: @&Md5Core, data: [u8])
+        if data.len == 0
+            return
+        self.total = self.total +% (data.len as u64)
+        var offset: i64 = 0
+        if self.buflen > 0
+            let space: i64 = BLOCK_SIZE - self.buflen
+            var take: i64 = data.len
+            if take > space
+                take = space
+            for i in 0..take
+                self.buffer[self.buflen + i] = data[i]
+            self.buflen += take
+            offset = take
+            if self.buflen == BLOCK_SIZE
+                var block: [64]u8 = self.buffer
+                let view: [u8] = @block
+                self.process(view)
+                self.buflen = 0
+        while offset + BLOCK_SIZE <= data.len
+            self.process(data[offset..offset + BLOCK_SIZE])
+            offset += BLOCK_SIZE
+        for i in offset..data.len
+            self.buffer[self.buflen] = data[i]
+            self.buflen += 1
+
+    fn process(self: @&Md5Core, block: [u8])
+        self.ihv = md5_compress(self.ihv, block)
+
+    # Absorb the padding into this state and return the digest. Callers pass
+    # a copy so the hasher keeps absorbing afterwards.
+    fn finalize(self: @&Md5Core) -> [16]u8
+        let padded: [128]u8 = md5_pad(self.buffer, self.buflen, self.total)
+        let view: [u8] = @padded
+        self.process(view[0..BLOCK_SIZE])
+        if self.buflen >= 56
+            self.process(view[BLOCK_SIZE..BLOCK_SIZE * 2])
+        md5_digest(self.ihv)
+
+    fn finish(self: @Md5Core) -> [16]u8
+        var ctx: Md5Core = *self
+        ctx.finalize()
+
+# A streaming MD5 hasher. A legacy checksum only: MD5 collisions are cheap to
+# construct, so never use it for signatures or integrity against an attacker.
+pub struct Md5
+    core: Md5Core
+
+impl Md5
+    # A fresh hasher.
+    pub fn new() -> Md5
+        Md5 { core: Md5Core.new() }
+
+    # Absorb `data`. Call again for more, in any chunking.
+    pub fn update(self: @&Md5, data: [u8])
+        self.core.update(data)
+
+    # The 16-byte digest of everything absorbed so far. Finalises a copy, so
+    # the hasher can keep absorbing afterwards.
+    pub fn finish(self: @Md5) -> [16]u8
+        self.core.finish()
+
+# The 16-byte MD5 digest of `data`. A legacy checksum only.
+pub fn md5(data: [u8]) -> [16]u8
+    var h: Md5 = Md5.new()
+    h.update(data)
+    h.finish()
