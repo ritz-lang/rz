@@ -41,6 +41,14 @@ name: `list`, `--help`, `--version`, `build app`, ...
 
     exact     (default; use it wherever you can) exit status, stdout,
               stderr and the whole file tree must be identical.
+    build     for `build`: exit status, stdout and stderr exactly, and the
+              SET of produced paths, but not their contents. A built archive
+              and its manifest embed the workspace root (a member name hashes
+              the source path), and the two implementations run in two
+              different copies, so their bytes cannot match by construction;
+              what a build must reproduce is the output, the verdict and
+              which files appear. Content parity belongs to a build's own
+              hashes on real projects, not to this harness.
     projects  transitional `list` comparison. The Ritz `rz` has no TOML
               model yet, so it prints a plain project list while the
               Python one prints its metadata table. Compare exit status,
@@ -151,10 +159,10 @@ def parse_cases(path: Path) -> list[Case]:
                 f"{path}:{lineno}: want '<name> <fixture> <mode> <argv...>', "
                 f"got {raw!r}")
         name, fixture, mode = parts[0], parts[1], parts[2]
-        if mode not in ("exact", "projects", "help"):
+        if mode not in ("exact", "build", "projects", "help"):
             raise UsageError(
                 f"{path}:{lineno}: unknown mode {mode!r} "
-                f"(want exact, projects or help)")
+                f"(want exact, build, projects or help)")
         cases.append(Case(name, fixture, mode, parts[3:], lineno))
     if not cases:
         raise UsageError(f"{path}: no cases")
@@ -306,6 +314,23 @@ def compare(case: Case, a: Run, b: Run) -> list[str]:
                     problems.append(
                         f"    content differs: {path} "
                         f"({tree_a[path][:12]} vs {tree_b[path][:12]})")
+
+    elif case.mode == "build":
+        if a.rc != b.rc:
+            problems.append(f"  exit: A={a.rc} B={b.rc}")
+        if a.out != b.out:
+            problems.append("  stdout differs:")
+            problems.extend("    " + l.rstrip("\n")
+                            for l in unified("stdout", a.out, b.out))
+        if a.err != b.err:
+            problems.append("  stderr differs:")
+            problems.extend("    " + l.rstrip("\n")
+                            for l in unified("stderr", a.err, b.err))
+        paths_a, paths_b = set(a.tree), set(b.tree)
+        for path in sorted(paths_a - paths_b):
+            problems.append(f"    only in A: {path}")
+        for path in sorted(paths_b - paths_a):
+            problems.append(f"    only in B: {path}")
 
     elif case.mode == "projects":
         if a.rc != b.rc:

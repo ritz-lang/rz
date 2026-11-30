@@ -1,0 +1,97 @@
+# jobs.ritz - how many build units `rz build --all` runs at once.
+#
+# The reference is rz0.resolve_jobs: an explicit -j wins; else rz.toml
+# [build] parallel = false means one; else [build] max_jobs; else the
+# machine's CPU count. An explicit value that is not a positive integer is an
+# error, not a silent fallback to serial.
+
+import ritzlib.fs { read_file }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import ritzlib.toml { TomlDocument, TomlValue, toml_parse }
+
+# Why a worker count could not be chosen.
+pub enum JobsError
+    BadCli(i64)          # -j was not a positive integer
+    BadMaxJobs           # [build].max_jobs was not a positive integer
+    BadConfig            # rz.toml did not parse
+
+impl JobsError
+    # The one-line diagnostic rz prints before exiting 2.
+    pub fn message(self: @JobsError) -> StrView
+        match self
+            BadCli(_) =>
+                "rz: -j must be a positive integer"
+            BadMaxJobs =>
+                "rz.toml [build] max_jobs must be a positive integer"
+            BadConfig =>
+                "rz.toml: [build] could not be parsed"
+
+# The [build] table of a parsed workspace manifest, if there is one.
+fn build_table(doc: @TomlDocument) -> Option<@TomlValue>
+    doc.get("build")
+
+# The worker count: `cli` when set, else the [build] configuration in
+# `config_text`, else `cpus`. `cpus` is the fallback the caller measured.
+pub fn resolve_jobs(cli: Option<i64>, config_text: StrView, cpus: i64) -> Result<i64, JobsError>
+    match cli
+        Some(n) =>
+            if n < 1
+                return Err(JobsError.BadCli(n))
+            return Ok(n)
+        None => pass
+    let doc: TomlDocument = match toml_parse(config_text)
+        Ok(d) => d
+        Err(_) => return Err(JobsError.BadConfig)
+    let table: Option<@TomlValue> = build_table(@doc)
+    match table
+        Some(t) =>
+            let build: @TomlValue = t
+            let parallel_value: Option<@TomlValue> = build.get_field("parallel")
+            match parallel_value
+                Some(p) =>
+                    let pv: @TomlValue = p
+                    let on: Option<bool> = pv.get_bool()
+                    match on
+                        Some(flag) =>
+                            match flag
+                                true => pass
+                                false => return Ok(1)
+                        None => pass
+                None => pass
+            let max_value: Option<@TomlValue> = build.get_field("max_jobs")
+            match max_value
+                Some(mj) =>
+                    let mv: @TomlValue = mj
+                    match mv.get_integer()
+                        Some(n) =>
+                            if n < 1
+                                return Err(JobsError.BadMaxJobs)
+                            return Ok(n)
+                        None => return Err(JobsError.BadMaxJobs)
+                None => pass
+        None => pass
+    if cpus < 1
+        return Ok(1)
+    Ok(cpus)
+
+# The number of CPUs this machine has, from /proc/cpuinfo. 1 when it cannot be
+# read, which keeps an odd container serial rather than failing.
+pub fn cpu_count() -> i64
+    let text: String = match read_file("/proc/cpuinfo")
+        Ok(t) => t
+        Err(_) => return 1
+    var count: i64 = 0
+    var i: i64 = 0
+    while i < text.len()
+        var end: i64 = i
+        while end < text.len() and text.get(end) != ('\n' as u8)
+            end += 1
+        if text.as_view().slice(i, end).starts_with("processor")
+            count += 1
+        i = end + 1
+    if count < 1
+        return 1
+    count

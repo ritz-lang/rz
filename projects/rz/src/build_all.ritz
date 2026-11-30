@@ -1,0 +1,357 @@
+# build_all.ritz - native `rz build --all`: schedule every workspace package
+# on at most -j workers, releasing each package's buffered output in project
+# order, then print rz0's verdict and exit with its status.
+#
+# Each package runs in its own forked worker (a build_one call) whose stdout
+# and stderr are captured to a memfd, so a chatty compiler cannot fill a pipe
+# and block. -j1 captures the two streams apart, as rz0's serial sweep
+# inherits them; -jN merges them, as rz0's parallel sweep does. The scheduler
+# and printer are src.schedule.
+
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, SEEK_SET, fd_adopt, memfd_create }
+import ritzlib.fs { path_join, read_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.io { eprints, prints }
+import ritzlib.option { Option }
+import ritzlib.process { ForkResult, Reaped, fork, try_wait_any }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_ptr }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.sys { sys_exit }
+import ritzlib.time { now_unix_ms, sleep_ms }
+import src.build_one { BuildRequest, Compiler, build_one, compiler_from_text, compiler_text }
+import src.graph { WorkspaceGraph, build_graph }
+import src.jobs { cpu_count, resolve_jobs }
+import src.schedule { Edge, Printer, Scheduler, printer_new, scheduler_new }
+import src.workspace { discover_projects }
+
+const MFD_CLOEXEC: i32 = 1
+
+# One package's captured output: where it starts and how long it is in the
+# sweep's stdout or stderr buffer.
+struct Capture
+    start: i64
+    len: i64
+
+# A running package build.
+struct Slot
+    pid: i32
+    unit: i64
+    out: Fd
+    err: Fd            # invalid when the streams are merged
+
+# A package's captured streams for the whole sweep.
+struct Captures
+    out: String
+    err: String
+    out_at: Vec<Capture>
+    err_at: Vec<Capture>
+
+fn captures_new(n: i64) -> Captures
+    var out_at: Vec<Capture> = vec_new<Capture>()
+    var err_at: Vec<Capture> = vec_new<Capture>()
+    for i in 0..n
+        out_at.push(Capture { start: 0, len: 0 })
+        err_at.push(Capture { start: 0, len: 0 })
+    Captures { out: string_new(), err: string_new(), out_at: out_at, err_at: err_at }
+
+impl Captures
+    # Empty this package's records, so the next read appends fresh bytes.
+    fn begin(self: @&Captures, unit: i64)
+        self.out_at.set(unit, Capture { start: self.out.len(), len: 0 })
+        self.err_at.set(unit, Capture { start: self.err.len(), len: 0 })
+
+    fn end(self: @&Captures, unit: i64)
+        let out_c: Capture = self.out_at.get(unit)
+        self.out_at.set(unit, Capture { start: out_c.start, len: self.out.len() - out_c.start })
+        let err_c: Capture = self.err_at.get(unit)
+        self.err_at.set(unit, Capture { start: err_c.start, len: self.err.len() - err_c.start })
+
+# A memfd to capture one worker's output; invalid (-1) when it could not be
+# made, which makes the worker launch fail rather than interleave output.
+fn capture_open() -> Fd
+    match memfd_create("rz-build-capture", MFD_CLOEXEC)
+        Ok(fd) => fd
+        Err(_) => fd_adopt(-1)
+
+# Append everything `fd` holds to `into`, from the start.
+fn capture_read(fd: @Fd, into: @&String)
+    if not fd.valid()
+        return
+    match fd.seek(0, SEEK_SET)
+        Ok(_) => pass
+        Err(_) => return
+    var buf: [4096]u8
+    loop
+        match fd.read(span_from_ptr<u8>(@buf[0], 4096))
+            Ok(n) =>
+                if n <= 0
+                    break
+                into.push_span(span_from_ptr<u8>(@buf[0], n))
+            Err(_) => break
+
+# Fork a worker that builds `unit`. stdout and stderr are the capture fds; in
+# merged mode they are the same memfd, as rz0's parallel unit merges them.
+fn launch(unit: i64, project_dir: StrView, release: bool, compiler: Compiler,
+          merged: bool) -> Result<Slot, Errno>
+    var out: Fd = capture_open()
+    if not out.valid()
+        return Err(Errno.NoMem)
+    var err: Fd = fd_adopt(-1)
+    if not merged
+        err = capture_open()
+        if not err.valid()
+            out.close()
+            return Err(Errno.NoMem)
+    var pid: i32 = -1
+    match fork()
+        Ok(side) =>
+            match side
+                Child =>
+                    out.dup_to(1)
+                    if merged
+                        out.dup_to(2)
+                    else
+                        err.dup_to(2)
+                    let code: i32 = build_one(BuildRequest {
+                        project_dir: project_dir, release: release, compiler: compiler })
+                    sys_exit(code)
+                    return Err(Errno.Other(0))
+                Parent(child) => pid = child
+        Err(e) =>
+            out.close()
+            if err.valid()
+                err.close()
+            return Err(e)
+    Ok(Slot { pid: pid, unit: unit, out: out, err: err })
+
+# The slot for `pid`, if one is open.
+fn slot_of(slots: @Vec<Slot>, pid: i32) -> Option<i64>
+    for i in 0..slots.len()
+        if slots[i].pid == pid
+            return Some(i)
+    None
+
+# Remove slot `i`, keeping the last element in its place.
+fn slot_remove(slots: @&Vec<Slot>, i: i64)
+    let last_index: i64 = slots.len() - 1
+    let last: Slot = slots.pop()
+    if i != last_index
+        slots.set(i, last)
+
+# Print one package's banner, buffered output and failure verdict.
+fn emit_unit(unit: i64, projects: @Vec<String>, compiler: Compiler, merged: bool,
+             caps: @Captures, exit: i32)
+    let id: StrView = projects[unit].as_view()
+    let ctext: StrView = compiler_text(compiler)
+    print("\n============================================================\n")
+    print("Building: {id}  (compiler={ctext})\n")
+    print("============================================================\n")
+    let oc: Capture = caps.out_at.get(unit)
+    if oc.len > 0
+        prints(caps.out.as_view().slice(oc.start, oc.start + oc.len))
+    if not merged
+        let ec: Capture = caps.err_at.get(unit)
+        if ec.len > 0
+            eprints(caps.err.as_view().slice(ec.start, ec.start + ec.len))
+    if exit != 0
+        print("✗ {id}: build failed (exit {exit})\n")
+
+# Release and print whatever finishing `unit` made printable, in order.
+fn emit_released(sched: @&Scheduler, printer: @&Printer, caps: @&Captures,
+                 projects: @Vec<String>, compiler: Compiler, merged: bool,
+                 unit: i64)
+    let released: Vec<i64> = printer.finish(unit)
+    for k in 0..released.len()
+        let ready: i64 = released.get(k)
+        emit_unit(ready, projects, compiler, merged, caps, sched.exit_at(ready))
+
+# Launch every unit the scheduler has ready and a worker slot for, recording
+# each in `slots`. A worker that cannot start is a failed unit, released at
+# once so the in-order printer is not held behind it.
+fn start_ready(sched: @&Scheduler, printer: @&Printer, slots: @&Vec<Slot>,
+               caps: @&Captures, projects: @Vec<String>, release: bool,
+               compiler: Compiler, merged: bool)
+    loop
+        match sched.start()
+            Some(unit) =>
+                let dir: String = path_join("projects", projects[unit].as_view())
+                match launch(unit, dir.as_view(), release, compiler, merged)
+                    Ok(slot) => slots.push(slot)
+                    Err(_) =>
+                        eprint("rz: could not start a build worker\n")
+                        sched.finish(unit, 1)
+                        emit_released(sched, printer, caps, projects, compiler, merged, unit)
+            None => break
+
+# The `rz build --all` end-of-sweep verdict, as rz0.summarize_gate prints it
+# with no known-failing build entries, and its exit status.
+fn summarize(projects: @Vec<String>, sched: @Scheduler) -> i32
+    let n: i64 = sched.len()
+    let failed: Vec<i64> = sched.failed()
+    print("\n")
+    for i in 0..n
+        var bad: bool = false
+        for k in 0..failed.len()
+            if failed.get(k) == i
+                bad = true
+        if not bad
+            let id: StrView = projects[i].as_view()
+            print("PKG PASS {id}\n")
+    var setup: Vec<i64> = vec_new<i64>()
+    var hard: Vec<i64> = vec_new<i64>()
+    for k in 0..failed.len()
+        let i: i64 = failed.get(k)
+        if sched.exit_at(i) == 3
+            setup.push(i)
+        else
+            hard.push(i)
+    for k in 0..setup.len()
+        let id: StrView = projects[setup.get(k)].as_view()
+        print("PKG SETUP {id}: a missing tool, not a regression\n")
+    for k in 0..hard.len()
+        let id: StrView = projects[hard.get(k)].as_view()
+        print("PKG FAIL {id}\n")
+    print("\n")
+    if failed.len() == 0
+        print("✓ All {n} project(s) passed build.\n")
+        return 0
+    if hard.len() > 0
+        let names: String = join_ids(projects, @hard)
+        print("✗ Failed build: {names.as_view()}\n")
+        return 1
+    let names: String = join_ids(projects, @setup)
+    var message: String = string_new()
+    message.push_str("⚠ SETUP ERROR — not verified on this machine ")
+    message.push_str("(a missing tool, not a regression; see the project's log above): ")
+    message.push_str(names.as_view())
+    message.push('\n')
+    prints(message.as_view())
+    3
+
+# The project ids at the given indices, comma-separated.
+fn join_ids(projects: @Vec<String>, which: @Vec<i64>) -> String
+    var out: String = string_new()
+    for k in 0..which.len()
+        if k > 0
+            out.push_str(", ")
+        out.push_str(projects[which.get(k)].as_view())
+    out
+
+# Print the parallel sweep's timing line (rz0 prints it only when -j > 1).
+fn print_built(n: i64, jobs: i64, started_ms: i64)
+    let elapsed: i64 = now_unix_ms() - started_ms
+    let whole: i64 = elapsed / 1000
+    let tenths: i64 = (elapsed % 1000) / 100
+    print("rz: built {n} project(s) on {jobs} worker(s) in {whole}.{tenths}s\n")
+
+# Discover, schedule and build every workspace package. Returns the sweep's
+# exit status: 0 all passed, 1 a build failed, 3 every failure was a missing
+# tool, 2 a bad -j, and 1 for a discovery or dependency-cycle error.
+pub fn cmd_build_all(cli_jobs: Option<i64>, compiler_name: Option<StrView>,
+                     release: bool) -> i32
+    let compiler: Compiler = match compiler_name
+        Some(name) =>
+            match compiler_from_text(name)
+                Some(c) => c
+                None =>
+                    eprint("rz: unknown compiler '{name}'\n")
+                    return 2
+        None => Compiler.Ritz0
+
+    let config: String = match read_file("rz.toml")
+        Ok(t) => t
+        Err(_) =>
+            eprint("Error: rz.toml not found\n")
+            return 1
+    let projects: Vec<String> = match discover_projects()
+        Ok(p) => p
+        Err(msg) =>
+            eprint("{msg}\n")
+            return 1
+    let jobs: i64 = match resolve_jobs(cli_jobs, config.as_view(), cpu_count())
+        Ok(j) => j
+        Err(e) =>
+            eprint("{e.message()}\n")
+            return 2
+    let graph: WorkspaceGraph = match build_graph("projects", @projects)
+        Ok(g) => g
+        Err(e) =>
+            eprint("{e.message()}\n")
+            return 1
+    run_sweep(@projects, @graph, jobs, release, compiler)
+
+# Run the sweep: launch workers as the scheduler allows, reap them, release
+# each package's output in order, and print rz0's verdict. Returns its exit
+# status, or 1 for a dependency cycle.
+fn run_sweep(projects: @Vec<String>, graph: @WorkspaceGraph, jobs: i64,
+             release: bool, compiler: Compiler) -> i32
+    let n: i64 = projects.len()
+    var edges: Vec<Edge> = vec_new<Edge>()
+    for k in 0..graph.edge_count()
+        edges.push(graph.edge(k))
+    let merged: bool = jobs > 1
+    var sched: Scheduler = scheduler_new(n, edges, jobs)
+    var printer: Printer = printer_new(n)
+    var caps: Captures = captures_new(n)
+    var slots: Vec<Slot> = vec_new<Slot>()
+    let started: i64 = now_unix_ms()
+    var cycle: bool = false
+
+    loop
+        start_ready(@&sched, @&printer, @&slots, @&caps, projects, release,
+                    compiler, merged)
+        if sched.all_done()
+            break
+        if sched.stuck()
+            cycle = true
+            break
+        match try_wait_any()
+            Ok(reaped) =>
+                match reaped
+                    Some(r) =>
+                        let done: Option<i64> = finish_reaped(@&sched, @&printer, @&slots, r,
+                                                             @&caps, projects, compiler, merged)
+                        match done
+                            Some(i) => slot_remove(@&slots, i)
+                            None => pass
+                    None =>
+                        sleep_ms(2)
+            Err(_) =>
+                cycle = true
+                break
+
+    if cycle
+        eprint("rz: circular dependency among workspace projects\n")
+        return 1
+    if merged
+        print_built(n, jobs, started)
+    summarize(projects, @sched)
+
+# Reap one finished worker: read its captures, release its output in project
+# order, and record its verdict. Returns the slot index it occupied.
+fn finish_reaped(sched: @&Scheduler, printer: @&Printer, slots: @Vec<Slot>,
+                 r: Reaped, caps: @&Captures, projects: @Vec<String>,
+                 compiler: Compiler, merged: bool) -> Option<i64>
+    let i: i64 = match slot_of(slots, r.pid)
+        Some(index) => index
+        None => return None
+    var slot: Slot = slots.get(i)
+    let unit: i64 = slot.unit
+    caps.begin(unit)
+    capture_read(@slot.out, @&caps.out)
+    if slot.err.valid()
+        capture_read(@slot.err, @&caps.err)
+    caps.end(unit)
+    slot.out.close()
+    if slot.err.valid()
+        slot.err.close()
+    # A worker killed by a signal has no exit code; rz0 reports 128+N.
+    var exit: i32 = r.result.exit_code
+    if r.result.signaled != 0
+        exit = 128 + r.result.signal
+    sched.finish(unit, exit)
+    emit_released(sched, printer, caps, projects, compiler, merged, unit)
+    Some(i)
