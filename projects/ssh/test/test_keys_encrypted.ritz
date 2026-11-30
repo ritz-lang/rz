@@ -1,0 +1,275 @@
+# projects/ssh/test/test_keys_encrypted.ritz - openssh-key-v1 decryption
+#
+# The fixtures under test/fixtures/keys are ed25519 keys made by ssh-keygen,
+# two with a passphrase and one without. Each .bin is the decoded container
+# and each .inner is the private-key section an independent decryptor
+# (bcrypt_pbkdf + AES-256-CTR) recovers from it. The .inner files are the
+# oracle: the module must return exactly what OpenSSH holds inside.
+
+import ritzlib.fs { read_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.span { Bytes, span_from_strview }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import ssh.keys_encrypted { MAX_BCRYPT_ROUNDS, PrivateKeyError, decrypt_private_key }
+
+const PASS_A: StrView = "ritz-test-pass-a"
+const PASS_B: StrView = "ritz-test-pass-b"
+
+[[test_helper]]
+fn read_fixture(path: StrView) -> String
+    match read_file(path)
+        Ok(text) => text
+        Err(_) =>
+            print("cannot read fixture {path}\n")
+            assert false, "fixture present"
+            string_new()
+
+[[test_helper]]
+fn assert_decrypts(name: StrView, passphrase: StrView)
+    var container_path: String = string_new()
+    var inner_path: String = string_new()
+    format_into(@&container_path, "test/fixtures/keys/{name}.bin")
+    format_into(@&inner_path, "test/fixtures/keys/{name}.inner")
+    let container: String = read_fixture(container_path.as_view())
+    let expected: String = read_fixture(inner_path.as_view())
+    let want: [u8] = span_from_strview(expected.as_view())
+    match decrypt_private_key(span_from_strview(container.as_view()), passphrase)
+        Ok(section) =>
+            assert section.bytes().eq(@want), "the section OpenSSH holds"
+        Err(error) =>
+            print("{name}: {error.describe().as_view()}\n")
+            assert false, "decryption succeeds"
+
+# A container built field by field, for the failure cases no real key can
+# show. The magic, the four length-prefixed strings and the key count are the
+# whole container an OpenSSH file holds.
+fn push_u32(out: @&Vec<u8>, value: u32)
+    out.push((value >> 24) as u8)
+    out.push((value >> 16) as u8)
+    out.push((value >> 8) as u8)
+    out.push(value as u8)
+
+fn push_bytes(out: @&Vec<u8>, data: [u8])
+    push_u32(out, data.len as u32)
+    for byte in data
+        out.push(byte)
+
+fn push_text(out: @&Vec<u8>, text: StrView)
+    push_bytes(out, span_from_strview(text))
+
+# The magic is the container's first bytes, not a length-prefixed string.
+fn push_raw(out: @&Vec<u8>, data: [u8])
+    for byte in data
+        out.push(byte)
+
+fn kdf_options(salt: StrView, rounds: u32) -> Vec<u8>
+    var out: Vec<u8> = vec_new<u8>()
+    push_text(@&out, salt)
+    push_u32(@&out, rounds)
+    out
+
+fn build_container(
+    cipher: StrView,
+    kdf: StrView,
+    options: [u8],
+    key_count: u32,
+    public_key: [u8],
+    section: [u8]
+) -> Vec<u8>
+    var out: Vec<u8> = vec_new<u8>()
+    push_raw(@&out, span_from_strview("openssh-key-v1\0"))
+    push_text(@&out, cipher)
+    push_text(@&out, kdf)
+    push_bytes(@&out, options)
+    push_u32(@&out, key_count)
+    push_bytes(@&out, public_key)
+    push_bytes(@&out, section)
+    out
+
+[[test]]
+fn test_openssh_encrypted_keys_decrypt() -> i32
+    assert_decrypts("ed25519_pass_a", PASS_A)
+    assert_decrypts("ed25519_pass_b", PASS_B)
+    0
+
+[[test]]
+fn test_openssh_unencrypted_key_is_returned() -> i32
+    assert_decrypts("ed25519_none", "")
+    0
+
+[[test]]
+fn test_wrong_passphrase_is_named_error() -> i32
+    let key: String = read_fixture("test/fixtures/keys/ed25519_pass_a.bin")
+    match decrypt_private_key(span_from_strview(key.as_view()), "not the passphrase")
+        Ok(_) =>
+            assert false, "a wrong passphrase is refused"
+        Err(error) =>
+            match error
+                PrivateKeyError.WrongPassphrase => pass
+                _ =>
+                    assert false, "WrongPassphrase"
+    0
+
+[[test]]
+fn test_unknown_cipher_is_named_error() -> i32
+    let empty: [u8] = span_from_strview("")
+    let section: [u8] = span_from_strview("0123456789abcdef")
+    let options: Vec<u8> = kdf_options("0123456789abcdef", 16)
+    let file: Vec<u8> = build_container("aes512-ctr", "bcrypt", @options, 1, empty, section)
+    match decrypt_private_key(@file, PASS_A)
+        Ok(_) =>
+            assert false, "an unknown cipher is refused"
+        Err(error) =>
+            match error
+                PrivateKeyError.UnknownCipher(name) =>
+                    assert name.eq("aes512-ctr"), "the cipher that was refused"
+                    pass
+                _ =>
+                    assert false, "UnknownCipher"
+    0
+
+[[test]]
+fn test_unknown_kdf_is_named_error() -> i32
+    let empty: [u8] = span_from_strview("")
+    let section: [u8] = span_from_strview("0123456789abcdef")
+    let file: Vec<u8> = build_container("aes256-ctr", "argon2", empty, 1, empty, section)
+    match decrypt_private_key(@file, PASS_A)
+        Ok(_) =>
+            assert false, "an unknown kdf is refused"
+        Err(error) =>
+            match error
+                PrivateKeyError.UnknownKdf(name) =>
+                    assert name.eq("argon2"), "the kdf that was refused"
+                    pass
+                _ =>
+                    assert false, "UnknownKdf"
+    0
+
+[[test]]
+fn test_bad_round_count_is_named_error() -> i32
+    let empty: [u8] = span_from_strview("")
+    let section: [u8] = span_from_strview("0123456789abcdef")
+    let zero: Vec<u8> = kdf_options("salt", 0)
+    let high: Vec<u8> = kdf_options("salt", MAX_BCRYPT_ROUNDS + 1)
+    let zero_file: Vec<u8> = build_container("aes256-ctr", "bcrypt", @zero, 1, empty, section)
+    let high_file: Vec<u8> = build_container("aes256-ctr", "bcrypt", @high, 1, empty, section)
+    match decrypt_private_key(@zero_file, PASS_A)
+        Ok(_) =>
+            assert false, "zero rounds is refused"
+        Err(error) =>
+            match error
+                PrivateKeyError.BadRounds(rounds) =>
+                    assert rounds == 0, "the round count"
+                    pass
+                _ =>
+                    assert false, "BadRounds"
+    match decrypt_private_key(@high_file, PASS_A)
+        Ok(_) =>
+            assert false, "too many rounds is refused"
+        Err(error) =>
+            match error
+                PrivateKeyError.BadRounds(rounds) =>
+                    assert rounds == MAX_BCRYPT_ROUNDS + 1, "the round count"
+                    pass
+                _ =>
+                    assert false, "BadRounds"
+    0
+
+[[test]]
+fn test_section_that_is_not_block_aligned_is_named_error() -> i32
+    let empty: [u8] = span_from_strview("")
+    let section: [9]u8 = [0; 9]
+    let file: Vec<u8> = build_container("none", "none", empty, 1, empty, @section)
+    match decrypt_private_key(@file, "")
+        Ok(_) =>
+            assert false, "a misaligned section is refused"
+        Err(error) =>
+            match error
+                PrivateKeyError.BadPadding => pass
+                _ =>
+                    assert false, "BadPadding"
+    0
+
+[[test]]
+fn test_unencrypted_section_uses_eight_byte_blocks() -> i32
+    let empty: [u8] = span_from_strview("")
+    # 24 bytes is two "none" blocks (8) but not one and a half AES blocks
+    # (16); all-zero check integers match.
+    let section: [24]u8 = [0; 24]
+    let file: Vec<u8> = build_container("none", "none", empty, 1, empty, @section)
+    match decrypt_private_key(@file, "")
+        Ok(decrypted) =>
+            assert decrypted.bytes().len == 24, "the section is returned whole"
+        Err(error) =>
+            print("{error.describe().as_view()}\n")
+            assert false, "a 24-byte section is whole none blocks"
+    0
+
+[[test]]
+fn test_unsupported_key_count_is_named_error() -> i32
+    let empty: [u8] = span_from_strview("")
+    let section: [u8] = span_from_strview("0123456789abcdef")
+    let file: Vec<u8> = build_container("none", "none", empty, 2, empty, section)
+    match decrypt_private_key(@file, "")
+        Ok(_) =>
+            assert false, "more than one key is refused"
+        Err(error) =>
+            match error
+                PrivateKeyError.UnsupportedKeyCount(count) =>
+                    assert count == 2, "the key count"
+                    pass
+                _ =>
+                    assert false, "UnsupportedKeyCount"
+    0
+
+[[test]]
+fn test_trailing_bytes_are_named_error() -> i32
+    let key: String = read_fixture("test/fixtures/keys/ed25519_pass_a.bin")
+    var extended: Vec<u8> = vec_new<u8>()
+    for byte in span_from_strview(key.as_view())
+        extended.push(byte)
+    extended.push(0)
+    match decrypt_private_key(@extended, PASS_A)
+        Ok(_) =>
+            assert false, "trailing bytes are refused"
+        Err(error) =>
+            match error
+                PrivateKeyError.TrailingBytes => pass
+                _ =>
+                    assert false, "TrailingBytes"
+    0
+
+[[test]]
+fn test_truncated_container_is_named_error() -> i32
+    let key: String = read_fixture("test/fixtures/keys/ed25519_pass_a.bin")
+    let bytes: [u8] = span_from_strview(key.as_view())
+    let short: [u8] = bytes.slice(0, bytes.len - 20)
+    match decrypt_private_key(short, PASS_A)
+        Ok(_) =>
+            assert false, "a truncated container is refused"
+        Err(error) =>
+            match error
+                PrivateKeyError.Truncated => pass
+                _ =>
+                    assert false, "Truncated"
+    0
+
+[[test]]
+fn test_foreign_bytes_are_not_an_openssh_key() -> i32
+    match decrypt_private_key(span_from_strview("definitely not a key"), "")
+        Ok(_) =>
+            assert false, "a foreign file is refused"
+        Err(error) =>
+            match error
+                PrivateKeyError.NotOpenSshKey => pass
+                _ =>
+                    assert false, "NotOpenSshKey"
+    0
+
+[[test]]
+fn test_describe_names_what_was_refused() -> i32
+    let error: PrivateKeyError = PrivateKeyError.WrongPassphrase
+    assert error.describe().as_view().eq("wrong passphrase or corrupt key"), "the message"
+    0
