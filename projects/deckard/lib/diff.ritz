@@ -1,0 +1,168 @@
+# diff: git's unified diff block for one file, over ritzlib's line diff.
+#
+# `render_file` prints what `git diff --no-index --no-color` prints for a
+# path: `diff --git`, the mode header, `---`/`+++`, and ritzlib's hunks with
+# their function-context headings and `\ No newline at end of file` markers.
+# It omits git's `index` line: its two blob IDs are the object layer's, and
+# this text-only layer has nothing to fill them with.
+
+import ritzlib.diff { DEFAULT_CONTEXT, EditScript, diff_lines, split_lines }
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import lib.object.tree { FileMode }
+
+# git's default prefixes for the two sides of a path.
+pub const DEFAULT_SRC_PREFIX: StrView = "a/"
+pub const DEFAULT_DST_PREFIX: StrView = "b/"
+
+# git names a side that does not exist this way.
+pub const DEV_NULL: StrView = "/dev/null"
+
+# One side of a file comparison: the mode it exists with and its text. A side
+# that does not exist is `None` at the call site, not a flag here.
+pub struct FileSide
+    mode: FileMode
+    text: StrView               # views the caller's buffer; outlives the render
+
+impl FileSide
+    # A side that exists with `mode` and `text`; `text` is borrowed.
+    pub fn new(mode: FileMode, text: StrView) -> FileSide
+        FileSide { mode: mode, text: text }
+
+# How to render: the two path prefixes and the unchanged lines kept around
+# each change.
+pub struct DiffOptions
+    src_prefix: StrView
+    dst_prefix: StrView
+    context: i64
+
+impl DiffOptions
+    # git's defaults: `a/` and `b/`, three context lines.
+    pub fn new() -> DiffOptions
+        DiffOptions {
+            src_prefix: DEFAULT_SRC_PREFIX,
+            dst_prefix: DEFAULT_DST_PREFIX,
+            context: DEFAULT_CONTEXT,
+        }
+
+    # The same with other prefixes; a negative `context` counts as zero.
+    pub fn with_prefixes(src_prefix: StrView, dst_prefix: StrView, context: i64) -> DiffOptions
+        DiffOptions {
+            src_prefix: src_prefix,
+            dst_prefix: dst_prefix,
+            context: context,
+        }
+
+# The block git prints for `path` from `old` to `new`, or "" when nothing
+# changed. `None` on a side means the file does not exist there. The result
+# owns its text; the sides may be dropped once it returns.
+pub fn render_file(path: StrView, old: Option<FileSide>, new: Option<FileSide>,
+                   opts: @DiffOptions) -> String
+    var out: String = string_new()
+    match old
+        None => render_when_absent(path, new, opts, @&out)
+        Some(old_side) => render_when_present(path, old_side, new, opts, @&out)
+    out
+
+# `old` does not exist: the only block is a create, or none when `new` is
+# absent too.
+fn render_when_absent(path: StrView, new: Option<FileSide>,
+                      opts: @DiffOptions, out: @&String)
+    match new
+        None => pass
+        Some(side) => render_created(path, side, opts, out)
+
+# `old` exists: a delete, a mode-or-content change, or, when the kind of
+# entry changed, both a delete and a create.
+fn render_when_present(path: StrView, old: FileSide, new: Option<FileSide>,
+                       opts: @DiffOptions, out: @&String)
+    match new
+        None => render_deleted(path, old, opts, out)
+        Some(new_side) =>
+            if same_type(old.mode, new_side.mode)
+                render_changed(path, old, new_side, opts, out)
+            else
+                render_deleted(path, old, opts, out)
+                render_created(path, new_side, opts, out)
+
+# True when git treats the two modes as one kind of entry: the regular-file
+# modes differ only in the executable bit. Across kinds git reports a delete
+# and a create, not a mode change.
+fn same_type(a: FileMode, b: FileMode) -> bool
+    if is_regular(a) and is_regular(b)
+        return true
+    a == b
+
+fn is_regular(mode: FileMode) -> bool
+    match mode
+        Regular => true
+        Executable => true
+        Symlink => false
+        Submodule => false
+        Directory => false
+
+fn render_created(path: StrView, new: FileSide, opts: @DiffOptions, out: @&String)
+    push_file_header(out, path, opts)
+    let mode: StrView = new.mode.to_octal()
+    format_into(out, "new file mode {mode}\n")
+    if new.text.is_empty()
+        return
+    var new_header: String = string_new()
+    format_into(@&new_header, "{opts.dst_prefix}{path}")
+    push_content(out, "", new.text, DEV_NULL, new_header.as_view(), opts.context)
+
+fn render_deleted(path: StrView, old: FileSide, opts: @DiffOptions, out: @&String)
+    push_file_header(out, path, opts)
+    let mode: StrView = old.mode.to_octal()
+    format_into(out, "deleted file mode {mode}\n")
+    if old.text.is_empty()
+        return
+    var old_header: String = string_new()
+    format_into(@&old_header, "{opts.src_prefix}{path}")
+    push_content(out, old.text, "", old_header.as_view(), DEV_NULL, opts.context)
+
+fn render_changed(path: StrView, old: FileSide, new: FileSide,
+                  opts: @DiffOptions, out: @&String)
+    let same_text: bool = old.text.eq(new.text)
+    let same_mode: bool = old.mode == new.mode
+    if same_text and same_mode
+        return
+    push_file_header(out, path, opts)
+    if not same_mode
+        let old_mode: StrView = old.mode.to_octal()
+        let new_mode: StrView = new.mode.to_octal()
+        format_into(out, "old mode {old_mode}\nnew mode {new_mode}\n")
+    if not same_text
+        var old_header: String = string_new()
+        var new_header: String = string_new()
+        format_into(@&old_header, "{opts.src_prefix}{path}")
+        format_into(@&new_header, "{opts.dst_prefix}{path}")
+        push_content(out, old.text, new.text, old_header.as_view(),
+                     new_header.as_view(), opts.context)
+
+# `diff --git <src><path> <dst><path>`: the line every block starts with.
+fn push_file_header(out: @&String, path: StrView, opts: @DiffOptions)
+    let src: StrView = opts.src_prefix
+    let dst: StrView = opts.dst_prefix
+    format_into(out, "diff --git {src}{path} {dst}{path}\n")
+
+# The two file header lines, then the hunks for the pair.
+fn push_content(out: @&String, old_text: StrView, new_text: StrView,
+                old_header: StrView, new_header: StrView, context: i64)
+    out.push_str("--- ")
+    out.push_str(old_header)
+    out.push('\n')
+    out.push_str("+++ ")
+    out.push_str(new_header)
+    out.push('\n')
+    let old_lines: Vec<StrView> = split_lines(old_text)
+    let new_lines: Vec<StrView> = split_lines(new_text)
+    let script: EditScript = diff_lines(@old_lines, @new_lines)
+    let old_span: Span<StrView> = span_from_vec<StrView>(@old_lines)
+    let new_span: Span<StrView> = span_from_vec<StrView>(@new_lines)
+    let hunks: String = script.format_hunks(old_span, new_span, context)
+    out.push_str(hunks.as_view())

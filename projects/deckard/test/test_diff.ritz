@@ -1,0 +1,147 @@
+# test/test_diff.ritz - the git-shaped unified diff over ritzlib's line diff.
+#
+# The corpus is `test/fixtures/diff/`: `cases.tsv` names each pair and its
+# options, and `<name>.expected` is byte-for-byte what
+# `git diff --no-index --no-color` printed, minus the `index` line (whose blob
+# IDs are the object layer's input, not this renderer's).
+
+import ritzlib.diff { split_lines }
+import ritzlib.fs { read_file }
+import ritzlib.gvec { Vec }
+import ritzlib.io
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView, strview_empty }
+
+import lib.diff { DiffOptions, FileSide, render_file }
+import lib.object.tree { FileMode }
+
+# The options one manifest row names.
+struct DiffCase
+    name: StrView
+    path: StrView
+    old_present: bool
+    new_present: bool
+    old_mode: FileMode
+    new_mode: FileMode
+    src_prefix: StrView
+    dst_prefix: StrView
+    context: i64
+
+# The `n`th tab-separated field of `line`, empty when there are fewer.
+fn field(line: StrView, n: i64) -> StrView
+    var rest: StrView = line
+    for _ in 0..n
+        match rest.split_once('\t')
+            Some(pair) => rest = pair.after
+            None => return strview_empty()
+    match rest.split_once('\t')
+        Some(pair) => pair.before
+        None => rest
+
+# One manifest row; None when a column is not what it claims to be.
+fn parse_case(line: StrView) -> Option<DiffCase>
+    let old_mode: FileMode = FileMode.from_octal(field(line, 4))?
+    let new_mode: FileMode = FileMode.from_octal(field(line, 5))?
+    let context: i64 = field(line, 8).parse_i64()?
+    Some(DiffCase {
+        name: field(line, 0),
+        path: field(line, 1),
+        old_present: field(line, 2).eq("1"),
+        new_present: field(line, 3).eq("1"),
+        old_mode: old_mode,
+        new_mode: new_mode,
+        src_prefix: field(line, 6),
+        dst_prefix: field(line, 7),
+        context: context,
+    })
+
+# `name` + `suffix`, the file name of one fixture part.
+fn fixture_name(name: StrView, suffix: StrView) -> String
+    var out: String = string_new()
+    format_into(@&out, "{name}{suffix}")
+    out
+
+# The bytes of a fixture file, or a failed assertion.
+[[test_helper]]
+fn fixture_text(name: StrView) -> String
+    var path: String = string_new()
+    format_into(@&path, "test/fixtures/diff/{name}")
+    match read_file(path.as_view())
+        Ok(text) => text
+        Err(_) =>
+            eprintln("cannot read fixture {name}")
+            assert false, "the fixture is readable"
+            string_new()
+
+# The block our renderer produces for one manifest row. The fixture texts
+# stay alive for the duration of the call, which the side views borrow.
+fn render_case(c: @DiffCase) -> String
+    let old_path: String = fixture_name(c.name, ".before")
+    let new_path: String = fixture_name(c.name, ".after")
+    let old_text: String = if c.old_present then fixture_text(old_path.as_view()) else string_new()
+    let new_text: String = if c.new_present then fixture_text(new_path.as_view()) else string_new()
+    var old_side: Option<FileSide> = None
+    if c.old_present
+        old_side = Some(FileSide.new(c.old_mode, old_text.as_view()))
+    var new_side: Option<FileSide> = None
+    if c.new_present
+        new_side = Some(FileSide.new(c.new_mode, new_text.as_view()))
+    let opts: DiffOptions = DiffOptions.with_prefixes(c.src_prefix, c.dst_prefix, c.context)
+    render_file(c.path, old_side, new_side, @opts)
+
+[[test]]
+fn test_corpus_matches_git() -> i32
+    let manifest: String = fixture_text("cases.tsv")
+    let lines: Vec<StrView> = split_lines(manifest.as_view())
+    var seen: i64 = 0
+    for raw in lines
+        let line: StrView = raw.trim_end()
+        if line.is_empty() or line.starts_with("#")
+            continue
+        match parse_case(line)
+            Some(c) =>
+                let got: String = render_case(@c)
+                let expected_path: String = fixture_name(c.name, ".expected")
+                let expected: String = fixture_text(expected_path.as_view())
+                if not got.eq(expected.as_view())
+                    eprintln("case {c.name}:")
+                    eprintln("--- expected ---")
+                    eprintln("{expected.as_view()}--- got ---")
+                    eprintln("{got.as_view()}---")
+                    assert false, "the case matches git"
+                seen += 1
+            None =>
+                eprintln("unparseable fixture row: {line}")
+                assert false, "every row parses"
+    assert seen > 0, "the corpus ran"
+    0
+
+[[test]]
+fn test_unchanged_sides_print_nothing() -> i32
+    let opts: DiffOptions = DiffOptions.new()
+    let got: String = render_file("f.txt",
+                                  Some(FileSide.new(FileMode.Regular, "same\n")),
+                                  Some(FileSide.new(FileMode.Regular, "same\n")),
+                                  @opts)
+    assert got.as_view().eq(""), "identical text and mode print nothing"
+    0
+
+[[test]]
+fn test_rename_pair_matches_git() -> i32
+    let old_text: String = fixture_text("rename_delete.before")
+    let new_text: String = fixture_text("rename_create.after")
+    let expected: String = fixture_text("rename_pair.expected")
+    let opts: DiffOptions = DiffOptions.new()
+    let deleted: String = render_file("old.txt",
+                                      Some(FileSide.new(FileMode.Regular, old_text.as_view())),
+                                      None, @opts)
+    let created: String = render_file("new.txt", None,
+                                      Some(FileSide.new(FileMode.Regular, new_text.as_view())),
+                                      @opts)
+    var got: String = string_new()
+    got.push_str(deleted.as_view())
+    got.push_str(created.as_view())
+    assert got.eq(expected.as_view()), "a delete then a create is git's rename pair"
+    0
