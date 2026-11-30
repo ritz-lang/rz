@@ -18,11 +18,13 @@ import fs.kfs { KFS_OK, kfs_get, kfs_ns_for, kfs_local, kfs_is_persist, kfs_is_d
 import fs.open_plan { WriteMode, OpenPlan, open_plan }
 import fs.stat { Stat, stat_of_entry, stat_console, stat_pipe }
 import fs.dirent { dirent_fill }
+import fs.route { route, Tree, route_is_sys }
+import fs.sysdata { sys_is_dir, sys_snapshot, sys_stat_of, sys_dirent_fill, SysSnapshot }
 import goliath.namespace { Namespace, NsStat, namespace_resolve, namespace_store, namespace_hold, namespace_unhold, namespace_stat }
 import ritzlib.result
 import ritzlib.option
 import ritzlib.span { Span, span_from_ptr }
-import goliath.blob_id { BlobId, blob_id_is_zero, blob_id_copy }
+import goliath.blob_id { BlobId, blob_id_zero, blob_id_is_zero, blob_id_copy }
 import goliath.blob_store { MemoryBlobStore, memory_store_get, memory_store_get_size }
 import mm.heap { kalloc, kfree }
 
@@ -65,6 +67,9 @@ struct FsFile
     create: WriteMode       # Set(mode): the open deferred its create to the close
     dir: bool               # An O_DIRECTORY fd: blob_id is the directory's,
                             # position the index of the next entry getdents64 lists
+    sys: bool               # A /sys file: data_ptr is a heap snapshot freed on close
+    sysdir: bool            # A /sys directory: path holds its /sys path, position
+                            # the index of the next child getdents64/readdir lists
 
 struct FsProc
     pid: u64
@@ -243,6 +248,74 @@ pub fn fs_process_count() -> i32
         i = i + 1
     n
 
+# open(2) of a /sys path (#5096). The kernel view is read-only: a write,
+# create, truncate or append flag is Perm, before anything else. A file's
+# one value is snapshotted now, into a heap buffer the fd reads (so one read
+# sees one consistent value); a directory is opened for getdents64/readdir
+# and lists its live children. The fd or an Errno as i64.
+fn sys_open_sys(p: *FsProc, path: StrView, flags: i32) -> i64
+    if (flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND)) != 0
+        return Errno.Perm as i64
+    let reader: u64 = p.pid
+    let want_dir: bool = (flags & O_DIRECTORY) != 0
+    let is_dir: bool = sys_is_dir(reader, path)
+    if want_dir and not is_dir
+        # A file is NotDir; a path the table does not name (or a PID/CPU/
+        # device that is gone) is NoEnt, as stat reports it.
+        match sys_stat_of(reader, path)
+            Ok(_) => return Errno.NotDir as i64
+            Err(e) => return e as i64
+    if not want_dir and is_dir
+        return Errno.IsDir as i64
+
+    let fd: i32 = fd_alloc(@(*p).table)
+    if fd < 0
+        return fd as i64
+    let f: *FsFile = @(*p).files[fd]
+    (*f).ns = 0 as *Namespace
+    (*f).blob_id = blob_id_zero()
+    (*f).position = 0
+    (*f).flags = flags
+    (*f).wbuf = 0 as *u8
+    (*f).wbuf_size = 0
+    (*f).wbuf_cap = 0
+    (*f).create = WriteMode.Keep
+    (*f).sys = false
+    (*f).sysdir = false
+
+    if want_dir
+        let copy: *u8 = kalloc(path.len as u64 + 1)
+        if copy == 0 as *u8
+            fd_free(@(*p).table, fd)
+            return Errno.NoMem as i64
+        var i: i64 = 0
+        while i < path.len
+            *(copy + i) = path.get(i)
+            i = i + 1
+        *(copy + path.len) = 0
+        (*f).data_ptr = 0 as *u8
+        (*f).size = 0
+        (*f).path = copy
+        (*f).path_len = path.len as u64
+        (*f).meta = NsStat { is_dir: true, size: 0, modified: 0, mode: 493 }
+        (*f).dir = true
+        (*f).sysdir = true
+        return fd as i64
+
+    let snap: SysSnapshot = match sys_snapshot(reader, path)
+        Ok(s) => s
+        Err(e) =>
+            fd_free(@(*p).table, fd)
+            return e as i64
+    (*f).data_ptr = snap.ptr
+    (*f).size = snap.len
+    (*f).path = 0 as *u8
+    (*f).path_len = 0
+    (*f).meta = NsStat { is_dir: false, size: snap.len, modified: 0, mode: 292 }
+    (*f).dir = false
+    (*f).sys = true
+    fd as i64
+
 # ============================================================================
 # sys_open - Open a file
 # ============================================================================
@@ -264,6 +337,11 @@ pub fn sys_open(path_ptr: *u8, path_len: u64, flags: i32, mode: u32) -> i64
         return Errno.Srch as i64
 
     let path: StrView = StrView { ptr: path_ptr, len: path_len as i64 }
+
+    # /sys is the kernel's own view (fs/sysdata.ritz, #5096): generated on
+    # read, never stored, and never written.
+    if route(path, kfs_has_storage()).tree == Tree.Sys
+        return sys_open_sys(p, path, flags)
 
     # A path at or below /var lives in the persistent subtree's namespace
     # (fs/kfs.ritz, #4321): there it is "/x", not "/var/x", and it is what
@@ -330,6 +408,8 @@ pub fn sys_open(path_ptr: *u8, path_len: u64, flags: i32, mode: u32) -> i64
     (*f).path_len = 0
     (*f).create = create
     (*f).dir = false
+    (*f).sys = false
+    (*f).sysdir = false
     if deferred
         # What the close will create: an empty regular file of this mode
         (*f).meta = NsStat { is_dir: false, size: 0, modified: 0, mode: mode }
@@ -399,6 +479,8 @@ fn fs_open_dir(p: *FsProc, ns: *Namespace, local: StrView, flags: i32) -> i64
     (*f).meta = meta
     (*f).create = WriteMode.Keep
     (*f).dir = true
+    (*f).sys = false
+    (*f).sysdir = false
     fd as i64
 
 # The entry at `local` in `ns` as an fd opened on it records it. The path
@@ -495,6 +577,12 @@ fn fs_close_file(p: *FsProc, fd: i32, by: CloseBy) -> i32
     let ns: *Namespace = (*f).ns
     if ns != 0 as *Namespace and not blob_id_is_zero(@(*f).blob_id)
         namespace_unhold(ns, @(*f).blob_id)
+    # A /sys file's snapshot is the fd's own heap buffer (#5096); a /sys
+    # directory's path copy is freed just above with every fd's path.
+    if (*f).sys and (*f).data_ptr != 0 as *u8
+        kfree((*f).data_ptr)
+    (*f).sys = false
+    (*f).sysdir = false
     (*f).ns = 0 as *Namespace
     (*f).data_ptr = 0 as *u8
     (*f).position = 0
@@ -520,6 +608,8 @@ fn fs_file_move(src: *FsFile, dst: *FsFile)
     (*dst).meta = (*src).meta
     (*dst).create = (*src).create
     (*dst).dir = (*src).dir
+    (*dst).sys = (*src).sys
+    (*dst).sysdir = (*src).sysdir
 
 # ============================================================================
 # sys_read - Read from a file
@@ -742,6 +832,15 @@ pub fn sys_getdents64(fd: i32, out: Span<u8>) -> Result<i64, Errno>
         return Err(Errno.BadF)
     if not (*f).dir
         return Err(Errno.NotDir)
+    # A /sys directory lists its live children (#5096), not a held blob.
+    if (*f).sysdir
+        let reader: u64 = fs_current_proc().pid
+        let path: StrView = StrView { ptr: (*f).path, len: (*f).path_len as i64 }
+        match sys_dirent_fill(reader, path, (*f).position as i32, out)
+            Ok(fill) =>
+                (*f).position = fill.next as u64
+                return Ok(fill.bytes)
+            Err(e) => return Err(e)
     match dirent_fill((*f).ns, @(*f).blob_id, (*f).position as i32, out)
         Ok(fill) =>
             (*f).position = fill.next as u64
@@ -784,6 +883,9 @@ pub fn sys_lseek(fd: i32, offset: i64, whence: i32) -> i64
 # ============================================================================
 
 pub fn sys_mkdir(path: StrView) -> i64
+    # /sys is read-only (#5096): nothing may be created under it.
+    if route_is_sys(path)
+        return Errno.Perm as i64
     if kfs_get() == 0 as *Namespace
         return Errno.Inval as i64
     let result: i32 = kfs_persist_mkdir(path)
@@ -807,6 +909,8 @@ fn fs_removed(path: StrView, r: Result<(), Errno>) -> Result<(), Errno>
 
 # Remove the file at `path`: IsDir for a directory, NoEnt if it is missing.
 pub fn sys_unlink(path: StrView) -> Result<(), Errno>
+    if route_is_sys(path)
+        return Err(Errno.Perm)
     if kfs_get() == 0 as *Namespace
         return Err(Errno.Inval)
     fs_removed(path, kfs_unlink(path))
@@ -814,6 +918,8 @@ pub fn sys_unlink(path: StrView) -> Result<(), Errno>
 # Remove the empty directory at `path`: NotDir for a file, NotEmpty if it
 # holds anything.
 pub fn sys_rmdir(path: StrView) -> Result<(), Errno>
+    if route_is_sys(path)
+        return Err(Errno.Perm)
     if kfs_get() == 0 as *Namespace
         return Err(Errno.Inval)
     fs_removed(path, kfs_rmdir(path))
@@ -826,6 +932,8 @@ pub fn sys_rmdir(path: StrView) -> Result<(), Errno>
 # rest); under /var the save is owed. An fd open on either keeps reading
 # what it opened.
 pub fn sys_rename(from: StrView, to: StrView) -> Result<(), Errno>
+    if route_is_sys(from) or route_is_sys(to)
+        return Err(Errno.Perm)
     if kfs_get() == 0 as *Namespace
         return Err(Errno.Inval)
     fs_removed(from, kfs_rename(from, to))

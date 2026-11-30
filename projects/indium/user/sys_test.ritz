@@ -1,0 +1,245 @@
+# sys_test: /sys through the ordinary file syscalls (AGAST #5096)
+#
+# /sys is the kernel's read-only view: proc, cpu, mem, pci (with the bound
+# driver), irq and the log ring. This program reads it as any other tree:
+# open/read/stat/getdents64, no new syscall. It checks
+#
+#   1. /sys/proc/1/name is "init"
+#   2. its own /sys/proc/<pid>/{name,pid,state} agree with getpid and RUNNING
+#   3. /sys/klog holds the boot banner (a dmesg is cat /sys/klog)
+#   4. dir_open("/sys/proc") lists pid 1 and this process
+#   5. stat: /sys/klog a 0444 regular file with bytes; /sys/proc a directory
+#   6. /sys/cpu/count and /sys/mem/free_pages are positive numbers
+#   7. dir_open("/sys/pci") lists devices and each driver file is non-empty;
+#      when netd owns the ring NIC, its driver reads "netd"
+#   8. /sys is read-only: write_file, mkdir, unlink and rename are refused
+#
+# The exit code names the failing step (10 + step). The final PASS line is
+# what tools/test_tier1_boot.sh requires (sys_ok), so the fs paths are
+# proven on a real boot, not just on the host (test_sys.ritz).
+
+import ritzlib.fs { DirIter, DirEntry, dir_open, read_file, write_file, stat, mkdir, unlink, rename }
+import ritzlib.sys { DT_DIR }
+import ritzlib.errno { Errno }
+import ritzlib.strview { StrView }
+import ritzlib.string { String, string_from }
+import ritzlib.option
+import ritzlib.result
+
+# `dir` + "/" + `name`.
+fn child(dir: StrView, name: StrView) -> String
+    var s: String = string_from(dir)
+    s.push('/')
+    s.push_str(name)
+    s
+
+# The trimmed value at `path`, or "" if it is gone. An owned copy: the
+# String read_file returns is freed here, so a view into it would dangle.
+fn value(path: StrView) -> String
+    match read_file(path)
+        Ok(s) => string_from(s.as_view().trim())
+        Err(_) => string_from("")
+
+# Fail step `step`.
+fn fail(step: i32, what: StrView) -> i32
+    print("[sys_test] FAIL step {step}: {what}\n")
+    10 + step
+
+# The state bits of a Stat's mode.
+fn mode_type(mode: i32) -> i32
+    mode & 61440   # 0xF000
+
+fn step_proc_init() -> i32
+    let name: String = value("/sys/proc/1/name")
+    if not name.as_view().eq("init")
+        print("[sys_test] /sys/proc/1/name = '{name.as_view()}'\n")
+        return fail(1, "cat /sys/proc/1/name is not init")
+    0
+
+# This process finds itself in the listing (the capability rule's guarantee)
+# without a getpid: its entry is the one named "sys_test", and its pid, ppid
+# and state files agree with the directory name.
+fn step_self() -> i32
+    var it: DirIter = match dir_open("/sys/proc")
+        Ok(d) => d
+        Err(_) => return fail(2, "dir_open(/sys/proc) failed")
+    var found: bool = false
+    loop
+        let e: DirEntry = match it.next_entry()
+            Some(entry) => entry
+            None => break
+        if e.kind != DT_DIR
+            continue
+        let row: String = child("/sys/proc", e.name)
+        let name_path: String = child(row.as_view(), "name")
+        if not value(name_path.as_view()).as_view().eq("sys_test")
+            continue
+        found = true
+        let pid_path: String = child(row.as_view(), "pid")
+        let ppid_path: String = child(row.as_view(), "ppid")
+        let state_path: String = child(row.as_view(), "state")
+        let pid: String = value(pid_path.as_view())
+        if not pid.as_view().eq(e.name)
+            return fail(2, "own /sys/proc/<pid>/pid disagrees with its directory name")
+        if not value(state_path.as_view()).as_view().eq("RUNNING")
+            return fail(2, "own /sys/proc/<pid>/state is not RUNNING")
+        if value(ppid_path.as_view()).len() == 0
+            return fail(2, "own /sys/proc/<pid>/ppid is empty")
+    it.close()
+    if not found
+        return fail(2, "/sys/proc does not list this process")
+    0
+
+fn step_klog() -> i32
+    match read_file("/sys/klog")
+        Ok(log) =>
+            # The ring holds the newest 16 KiB, so the banner may have
+            # wrapped out on a verbose boot; the last line logged before
+            # init runs is always there.
+            if not log.as_view().contains("[init] Starting init process")
+                return fail(3, "/sys/klog does not hold the kernel log")
+            if log.len() == 0 or log.as_view().get(log.len() - 1) != 10
+                return fail(3, "/sys/klog is empty or does not end in a newline")
+        Err(_) => return fail(3, "/sys/klog cannot be read")
+    0
+
+fn step_proc_listing() -> i32
+    var it: DirIter = match dir_open("/sys/proc")
+        Ok(d) => d
+        Err(_) => return fail(4, "dir_open(/sys/proc) failed")
+    var saw_init: bool = false
+    var dirs: i32 = 0
+    loop
+        let e: DirEntry = match it.next_entry()
+            Some(found) => found
+            None => break
+        if e.kind != DT_DIR
+            continue
+        dirs = dirs + 1
+        if e.name.eq("1")
+            saw_init = true
+    it.close()
+    # init plus at least this process (AGAST #5096's capability rule).
+    if not saw_init or dirs < 2
+        return fail(4, "/sys/proc does not list pid 1 and this process")
+    0
+
+fn step_stat() -> i32
+    match stat("/sys/klog")
+        Ok(st) =>
+            if mode_type(st.st_mode) != 0x8000
+                return fail(5, "/sys/klog is not a regular file")
+            if st.st_size <= 0
+                return fail(5, "/sys/klog stat size is not positive")
+            if (st.st_mode & 511) != 292     # 0444
+                return fail(5, "/sys/klog mode is not 0444")
+        Err(_) => return fail(5, "stat(/sys/klog) failed")
+    match stat("/sys/proc")
+        Ok(st) =>
+            if mode_type(st.st_mode) != 0x4000
+                return fail(5, "/sys/proc is not a directory")
+        Err(_) => return fail(5, "stat(/sys/proc) failed")
+    0
+
+fn step_mem_cpu() -> i32
+    match value("/sys/cpu/count").as_view().parse_i64()
+        Some(n) =>
+            if n <= 0
+                return fail(6, "/sys/cpu/count is not positive")
+        None => return fail(6, "/sys/cpu/count is not a number")
+    match value("/sys/mem/free_pages").as_view().parse_i64()
+        Some(n) =>
+            if n <= 0
+                return fail(6, "/sys/mem/free_pages is not positive")
+        None => return fail(6, "/sys/mem/free_pages is not a number")
+    0
+
+fn step_pci() -> i32
+    var it: DirIter = match dir_open("/sys/pci")
+        Ok(d) => d
+        Err(_) => return fail(7, "dir_open(/sys/pci) failed")
+    var devices: i32 = 0
+    var saw_netd: bool = false
+    loop
+        let e: DirEntry = match it.next_entry()
+            Some(found) => found
+            None => break
+        if e.kind != DT_DIR
+            continue
+        let row: String = child("/sys/pci", e.name)
+        let driver_path: String = child(row.as_view(), "driver")
+        let vendor_path: String = child(row.as_view(), "vendor")
+        let driver: String = value(driver_path.as_view())
+        let vendor: String = value(vendor_path.as_view())
+        if driver.len() == 0 or vendor.len() == 0
+            return fail(7, "a /sys/pci device has an empty vendor or driver")
+        if driver.as_view().eq("netd")
+            saw_netd = true
+            # A stable line for the boot tests: the device's address, its
+            # vendor ID (virtio-net is 0x1af4) and the bound driver.
+            print("[sys_test] pci {e.name} driver netd vendor {vendor.as_view()}\n")
+        devices = devices + 1
+    it.close()
+    if devices == 0
+        return fail(7, "/sys/pci lists no devices")
+    if saw_netd
+        print("[sys_test] netd owns a PCI device\n")
+    0
+
+# Whether an Errno is Perm (an enum with payloads compares by match).
+fn is_perm(e: Errno) -> bool
+    match e
+        Errno.Perm => true
+        _ => false
+
+fn step_read_only() -> i32
+    match write_file("/sys/klog", "x")
+        Ok(_) => return fail(8, "write_file(/sys/klog) succeeded")
+        Err(e) =>
+            if not is_perm(e)
+                return fail(8, "write_file(/sys/klog) is not Perm")
+    match mkdir("/sys/new", 493)
+        Ok(_) => return fail(8, "mkdir(/sys/new) succeeded")
+        Err(e) =>
+            if not is_perm(e)
+                return fail(8, "mkdir(/sys/new) is not Perm")
+    match unlink("/sys/klog")
+        Ok(_) => return fail(8, "unlink(/sys/klog) succeeded")
+        Err(e) =>
+            if not is_perm(e)
+                return fail(8, "unlink(/sys/klog) is not Perm")
+    match rename("/sys/klog", "/sys/log2")
+        Ok(_) => return fail(8, "rename under /sys succeeded")
+        Err(e) =>
+            if not is_perm(e)
+                return fail(8, "rename under /sys is not Perm")
+    0
+
+pub fn main() -> i32
+    # Run the steps in order; each returns 0 or its exit code.
+    let r1: i32 = step_proc_init()
+    if r1 != 0
+        return r1
+    let r2: i32 = step_self()
+    if r2 != 0
+        return r2
+    let r3: i32 = step_klog()
+    if r3 != 0
+        return r3
+    let r4: i32 = step_proc_listing()
+    if r4 != 0
+        return r4
+    let r5: i32 = step_stat()
+    if r5 != 0
+        return r5
+    let r6: i32 = step_mem_cpu()
+    if r6 != 0
+        return r6
+    let r7: i32 = step_pci()
+    if r7 != 0
+        return r7
+    let r8: i32 = step_read_only()
+    if r8 != 0
+        return r8
+    print("[sys_test] PASS: /sys proc, klog, stat, cpu, mem, pci, read-only\n")
+    0

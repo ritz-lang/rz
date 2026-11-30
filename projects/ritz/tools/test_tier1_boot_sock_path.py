@@ -93,6 +93,7 @@ FAKE_QEMU = textwrap.dedent("""\
                 "[test] stat_test ... [stat_test] PASS: /tmp and /var\\nPASS (exit=0)\\n"
                 "[test] dir_test ... [dir_test] PASS: /tmp and /var\\nPASS (exit=0)\\n"
                 "[test] tmp_test ... [tmp_test] PASS: /tmp write, read, list, remove, rename\\nPASS (exit=0)\\n"
+                "[test] sys_test ... [sys_test] PASS: /sys proc, klog, stat, cpu, mem, pci, read-only\\nPASS (exit=0)\\n"
                 "ALL TESTS PASSED\\n"
                 "[exit] init exited with code 0\\n")
     """)

@@ -126,6 +126,14 @@ BLOB_ID_STUB = """\
 pub struct BlobId
     hash: [32]u8
 
+pub fn blob_id_zero() -> BlobId
+    var z: BlobId
+    var i: i32 = 0
+    while i < 32
+        z.hash[i] = 0
+        i = i + 1
+    z
+
 pub fn blob_id_is_zero(id: *BlobId) -> bool
     var i: i32 = 0
     while i < 32
@@ -313,6 +321,9 @@ pub fn kfs_ns_for(path: StrView) -> *Namespace
 pub fn kfs_local(path: StrView) -> StrView
     path
 
+pub fn kfs_has_storage() -> bool
+    false
+
 pub fn kfs_is_persist(path: StrView) -> bool
     false
 
@@ -380,6 +391,36 @@ pub fn dirent_fill(ns: *Namespace, dir: *BlobId, start: i32, out: Span<u8>) -> R
     Ok(DirentFill { bytes: 8, next: start + 1 })
 """
 
+# fs/syscall.ritz's /sys tree (AGAST #5096) is fs/sysdata.ritz's; these tests
+# are about fds, so it is a stand-in: no /sys object exists and every /sys
+# open/stat/list is NoEnt/NotDir. /sys itself is covered by
+# harland/test/test_sys.ritz on the host and indium's sys_test on a boot.
+SYSDATA_STUB = """\
+import serial { StrView }
+import ritzlib.span { Span }
+import ritzlib.result
+import ritzlib.option
+import syscall.errno { Errno }
+import fs.stat { Stat }
+import fs.dirent { DirentFill }
+
+pub struct SysSnapshot
+    ptr: *u8
+    len: u64
+
+pub fn sys_is_dir(reader: u64, path: StrView) -> bool
+    false
+
+pub fn sys_snapshot(reader: u64, path: StrView) -> Result<SysSnapshot, Errno>
+    Err(Errno.NoEnt)
+
+pub fn sys_stat_of(reader: u64, path: StrView) -> Result<Stat, Errno>
+    Err(Errno.NoEnt)
+
+pub fn sys_dirent_fill(reader: u64, path: StrView, start: i32, out: Span<u8>) -> Result<DirentFill, Errno>
+    Err(Errno.NotDir)
+"""
+
 # goliath's error enum, as far as the stubs use it.
 ERROR_STUB = """\
 pub enum ErrorCode: i32
@@ -397,8 +438,9 @@ STUBS = {
     "fs/kfs.ritz": KFS_STUB,
     "goliath/error.ritz": ERROR_STUB,
     "fs/dirent.ritz": DIRENT_STUB,
+    "fs/sysdata.ritz": SYSDATA_STUB,
 }
-REAL = ["fs/fd.ritz", "fs/pipe.ritz", "fs/syscall.ritz", "fs/vfs.ritz", "fs/stat.ritz", "fs/open_plan.ritz", "syscall/errno.ritz"]
+REAL = ["fs/fd.ritz", "fs/pipe.ritz", "fs/syscall.ritz", "fs/vfs.ritz", "fs/stat.ritz", "fs/open_plan.ritz", "fs/route.ritz", "syscall/errno.ritz"]
 
 
 def _compile(compiler, tmp_path, path, name, extra=()):
@@ -440,9 +482,12 @@ FD_MODULES = ["fs/fd.ritz", "syscall/errno.ritz"]
 FS_MODULES = ["serial.ritz", "klog.ritz", "mm/heap.ritz", "goliath/blob_id.ritz", "goliath/blob_store.ritz",
               "goliath/error.ritz", "goliath/namespace.ritz", "fs/kfs.ritz", "fs/dirent.ritz", "fs/fd.ritz",
               "fs/pipe.ritz", "fs/syscall.ritz", "fs/vfs.ritz", "fs/stat.ritz", "fs/open_plan.ritz",
-              "syscall/errno.ritz",
+              "fs/route.ritz", "fs/sysdata.ritz", "syscall/errno.ritz",
               # fs/pipe.ritz's Span.copy_from calls memmove, ritzlib/str.ritz's (AGAST #4955)
-              str(RITZ_ROOT / "ritzlib" / "str.ritz")]
+              str(RITZ_ROOT / "ritzlib" / "str.ritz"),
+              # fs/route.ritz and fs/syscall.ritz's /sys open call StrView's
+              # methods (starts_with, get, skip); they live here (AGAST #5096).
+              str(RITZ_ROOT / "ritzlib" / "strview.ritz")]
 
 # --- FdTable (fs/fd.ritz) ---------------------------------------------------------
 

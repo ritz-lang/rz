@@ -363,10 +363,15 @@ KERNEL_NIC_UP = r"[virtio-net] Initialization complete!\n"
 # (The fixtures' r"\n" is for the serial stub's printf %b; this one is sent
 # as is.)
 SHELL_OK = (RING1_PARKED + SEAT_OK).replace(r"\n", "\r\n")
+# /sys/pci reports the ring NIC's bound driver as netd (AGAST #5096); indium's
+# sys_test prints the device with its vendor ID, which separates the two NIC
+# kinds.
+SYS_NETD_VIRTIO = r"[sys_test] pci 0000:00:04.0 driver netd vendor 0x1af4\n"
+SYS_NETD_E1000E = r"[sys_test] pci 0000:00:04.0 driver netd vendor 0x8086\n"
 VTD_OK = (NVME_TABLE.replace(PCI_PORT_IO, "") + IR_ON + TE_ON + NET_MODERN + NIC_DMA_OK + NIC_ON
           + RING1_PARKED + NET_PLATFORM + RX_CAPPED + DRIVER_UP + DHCP_OK + TX_BURST_OK + interrupts(8)
           + driver_parks(41) + NVME_OK + BLK_MODERN + BLK_ON + INPUT_ON + blk_waits() + SEAT_OK + NETD_AP_OK + RESTART_OK
-          + SUITE_PASSED)
+          + SYS_NETD_VIRTIO + SUITE_PASSED)
 
 
 # The e1000e boot (AGAST #4893): the same machine as vtd with QEMU's 82574L
@@ -393,7 +398,7 @@ def e1000e_parks(p: int) -> str:
 E1000E_OK = (NVME_TABLE.replace(PCI_PORT_IO, "") + IR_ON + TE_ON + E1000E_PROBE + E1000E_DMA_OK + E1000E_ON
              + E1000E_BAR0 + RING1_PARKED + E1000E_UP + DHCP_OK + TX_BURST_OK + e1000e_interrupts(9)
              + e1000e_parks(24) + NVME_OK + BLK_MODERN + BLK_ON + INPUT_ON + blk_waits() + SEAT_OK + NETD_AP_OK + RESTART_OK
-             + SUITE_PASSED)
+             + SYS_NETD_E1000E + SUITE_PASSED)
 SHELL_E1000E_OK = (RING1_PARKED + E1000E_UP + SEAT_OK).replace(r"\n", "\r\n")
 
 # The e1000e-msi boots (AGAST #4895): the e1000e boots with nic-msi, on the

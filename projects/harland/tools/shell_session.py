@@ -172,6 +172,14 @@ SESSION = [
     ("cat /etc/motd", "/bin/cat (a spawned program) prints /etc/motd",
      lambda ls: "Welcome to Harland!" in ls
      and not any(line.startswith(("[spawn]", "[spawn_args]")) for line in ls)),
+    # /sys, the kernel's read-only view (AGAST #5096): the name is one
+    # value, ls lists the live PCI devices, ps lists the live processes.
+    ("cat /sys/proc/1/name", "cat reads init's name from /sys",
+     lambda ls: _listing(ls) == ["init"]),
+    ("ps", "ps lists the processes from /sys/proc",
+     lambda ls: any("rzsh" in line for line in ls)),
+    ("ls -1 /sys/pci", "ls lists the guest's PCI devices under /sys/pci",
+     lambda ls: any(line.startswith("0000:") for line in _listing(ls))),
     ("ping --help", "prints usage",
      lambda ls: [line for line in ls if line] == ["Usage: ping [-c N] <address>"]),
     # No network service runs in this boot, so ping's first call (NetAttach)

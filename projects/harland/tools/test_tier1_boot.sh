@@ -709,6 +709,21 @@ dir_ok() {
     return 1
 }
 
+# sys_ok NAME: pass only if indium's /test/sys_test reported PASS (AGAST
+# #5096): /sys's proc, klog, cpu, mem and pci (with each device's bound
+# driver) read through open/stat/getdents64, and the read-only rule refused
+# a write, create, unlink and rename. Its exit code already fails the suite;
+# this names the tree in the boot's own checks, as stat_ok does.
+sys_ok() {
+    if grep -aq "\[sys_test\] PASS:" "$WORK/$1.log"; then
+        echo "PASS ($1): /sys served proc, klog, cpu, mem, pci and refused writes"
+        return 0
+    fi
+    grep -a "\[sys_test\]" "$WORK/$1.log" | head -5
+    echo "FAIL ($1): sys_test did not report /sys PASS"
+    return 1
+}
+
 # tmp_ok NAME [rebooted]: pass only if indium's tmp_test passed (AGAST #4957):
 # TMPDIR=/tmp, /tmp a 01777 directory, and a file written, read, listed,
 # removed and renamed there (rename: AGAST #4959). With `rebooted` (a second boot of the same storage disk), it
@@ -949,12 +964,14 @@ if [ "$MODE" = kvm ]; then
     all_passed kvm || rc=1
     persisted kvm 1 || rc=1
     tmp_ok kvm || rc=1
+    sys_ok kvm || rc=1
     QEMU_CPU=host boot kvm-reboot "$WORK/esp-native" ",disable-legacy=on,queue-size=1024" \
         -accel kvm "${KVM_STORAGE[@]}" || rc=1
     all_passed kvm-reboot || rc=1
     no_exception kvm-reboot || rc=1
     persisted kvm-reboot 2 || rc=1
     tmp_ok kvm-reboot rebooted || rc=1
+    sys_ok kvm-reboot || rc=1
     exit $rc
 fi
 
@@ -968,6 +985,7 @@ if [ "$MODE" != grub ]; then
     stat_ok native || rc=1
     dir_ok native || rc=1
     tmp_ok native || rc=1
+    sys_ok native || rc=1
     boot_tests_passed native || rc=1
     smp_stacks native || rc=1
     mbox_round_trip native || rc=1
@@ -1013,6 +1031,7 @@ EOF
     stat_ok grub || rc=1
     dir_ok grub || rc=1
     tmp_ok grub || rc=1
+    sys_ok grub || rc=1
     boot_tests_passed grub || rc=1
     smp_stacks grub || rc=1
     mbox_round_trip grub || rc=1
@@ -1035,6 +1054,7 @@ EOF
     smp_user grub-reboot || rc=1
     persisted grub-reboot 2 || rc=1
     tmp_ok grub-reboot rebooted || rc=1
+    sys_ok grub-reboot || rc=1
     saved_subtree grub-reboot || rc=1
 fi
 

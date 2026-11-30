@@ -1,0 +1,499 @@
+# /sys: the kernel's read-only view (AGAST #5096)
+#
+# The third tree of fs/route.ritz (Tree.Sys): everything at or below /sys is
+# generated on read, never stored, and never written. This module is the
+# pure half: the one table that names every file under /sys and its format,
+# the path grammar that turns a /sys path into what it names, and the
+# formatters that write one value and its trailing newline. fs/sysdata.ritz
+# binds the table to the kernel (proc/table, drivers/pci, mm/pmm,
+# arch/cpu_map, net/ring1, klog); fs/syscall.ritz serves the fds.
+#
+# Why the split: the table and the formatters are tested on the host
+# (test/test_sys.ritz) and docs/SYS.md is checked against the table
+# (ritz0/tests/test_harland_sys_doc.py). The kernel-only data lives in
+# fs/sysdata.ritz, which imports this module.
+#
+# The table is the specification: a path appears here once, with the kind
+# of object readdir lists it as and the format of the one value it
+# generates. Every generated value ends in exactly one '\n'; a directory
+# has no value of its own and lists its live children instead.
+#
+# Capability rule (docs/SYS.md "Who may read it"): reading /sys needs
+# CAP_TYPE_NAMESPACE with CAP_RIGHT_READ, as every file read does; and the
+# module always includes the reader's own /sys/proc/<pid> in a process
+# listing, so a process can never lose sight of itself. fs/sysdata.ritz
+# applies the filter with the reader's pid.
+
+import serial { StrView }
+import ritzlib.span { Span, span_from_strview }
+import ritzlib.strview { StrView, SplitPair }
+import ritzlib.option { Option }
+import ritzlib.fmt.digits { fmt_u64_into, fmt_u64_radix_into }
+
+# ============================================================================
+# The table
+# ============================================================================
+
+# What readdir lists an object as.
+pub enum SysKind
+    File
+    Dir
+
+# What a file's one value is. A directory's is Dir: its children are listed
+# live, not from a value. The names are for the table and docs; the content
+# each one builds is fs/sysdata.ritz's.
+pub enum SysFormat
+    Dir
+    Klog                # the whole crash ring, oldest first
+    ProcName            # the process's name ("init", "rzsh")
+    ProcPid             # its pid
+    ProcPpid            # its parent's pid, or 0 for init
+    ProcState           # NEW, RUNNING, BLOCKED or ZOMBIE
+    CpuCount            # how many CPUs the MADT recorded
+    CpuApicId           # that CPU's Local APIC ID
+    CpuStarted          # 1 once the AP has started, 0 otherwise
+    MemFreePages        # pages free now (bitmap pool + per-CPU caches)
+    MemTotalPages       # pages the allocator manages
+    MemFreeBytes        # MemFreePages * 4 KiB
+    MemHeapUsed         # kernel heap bytes mapped
+    PciVendor           # 0x + vendor ID
+    PciDevice           # 0x + device ID
+    PciClass            # 0x + class << 16 | subclass << 8 | prog_if
+    PciDriver           # the driver bound to it ("netd", "virtio-blk", ...)
+    IrqIoapicPins       # the I/O APIC's redirection-entry count
+    IrqNicVector        # the ring NIC's vector, or 0 with no NIC
+    IrqNicDriver        # "virtio-net", "e1000e" or "none"
+
+# One row of the table. `path` is the exact path, or for an object that
+# exists once per live thing, a template with <pid>, <n> (CPU index) or
+# <addr> (the PCI address). `doc` is the one line docs/SYS.md repeats.
+pub struct SysEntry
+    path: StrView
+    kind: SysKind
+    format: SysFormat
+    doc: StrView
+
+# The row count (array lengths must be literals; the doc check keeps this
+# and the table's declared length in step).
+pub const SYS_TABLE_LEN: i64 = 28
+
+pub const SYS_TABLE: [28]SysEntry = [
+    SysEntry { path: "/sys", kind: SysKind.Dir, format: SysFormat.Dir, doc: "the kernel view's root" },
+    SysEntry { path: "/sys/klog", kind: SysKind.File, format: SysFormat.Klog, doc: "the whole kernel log ring, oldest first (dmesg)" },
+    SysEntry { path: "/sys/proc", kind: SysKind.Dir, format: SysFormat.Dir, doc: "one directory per live process, named by pid" },
+    SysEntry { path: "/sys/proc/<pid>", kind: SysKind.Dir, format: SysFormat.Dir, doc: "a process's files: name, pid, ppid, state" },
+    SysEntry { path: "/sys/proc/<pid>/name", kind: SysKind.File, format: SysFormat.ProcName, doc: "the process's name" },
+    SysEntry { path: "/sys/proc/<pid>/pid", kind: SysKind.File, format: SysFormat.ProcPid, doc: "the process's pid" },
+    SysEntry { path: "/sys/proc/<pid>/ppid", kind: SysKind.File, format: SysFormat.ProcPpid, doc: "the pid of its parent, 0 for init" },
+    SysEntry { path: "/sys/proc/<pid>/state", kind: SysKind.File, format: SysFormat.ProcState, doc: "NEW, RUNNING, BLOCKED or ZOMBIE" },
+    SysEntry { path: "/sys/cpu", kind: SysKind.Dir, format: SysFormat.Dir, doc: "one directory per CPU, plus count" },
+    SysEntry { path: "/sys/cpu/count", kind: SysKind.File, format: SysFormat.CpuCount, doc: "the CPUs the MADT recorded" },
+    SysEntry { path: "/sys/cpu/<n>", kind: SysKind.Dir, format: SysFormat.Dir, doc: "a CPU's files: apic_id, started" },
+    SysEntry { path: "/sys/cpu/<n>/apic_id", kind: SysKind.File, format: SysFormat.CpuApicId, doc: "that CPU's Local APIC ID" },
+    SysEntry { path: "/sys/cpu/<n>/started", kind: SysKind.File, format: SysFormat.CpuStarted, doc: "1 once the AP has started, else 0" },
+    SysEntry { path: "/sys/mem", kind: SysKind.Dir, format: SysFormat.Dir, doc: "the memory counters" },
+    SysEntry { path: "/sys/mem/free_pages", kind: SysKind.File, format: SysFormat.MemFreePages, doc: "pages free now" },
+    SysEntry { path: "/sys/mem/total_pages", kind: SysKind.File, format: SysFormat.MemTotalPages, doc: "pages the allocator manages" },
+    SysEntry { path: "/sys/mem/free_bytes", kind: SysKind.File, format: SysFormat.MemFreeBytes, doc: "free_pages times 4096" },
+    SysEntry { path: "/sys/mem/heap_used", kind: SysKind.File, format: SysFormat.MemHeapUsed, doc: "kernel heap bytes mapped" },
+    SysEntry { path: "/sys/pci", kind: SysKind.Dir, format: SysFormat.Dir, doc: "one directory per device, named by PCI address" },
+    SysEntry { path: "/sys/pci/<addr>", kind: SysKind.Dir, format: SysFormat.Dir, doc: "a device's files: vendor, device, class, driver" },
+    SysEntry { path: "/sys/pci/<addr>/vendor", kind: SysKind.File, format: SysFormat.PciVendor, doc: "the vendor ID, hexadecimal" },
+    SysEntry { path: "/sys/pci/<addr>/device", kind: SysKind.File, format: SysFormat.PciDevice, doc: "the device ID, hexadecimal" },
+    SysEntry { path: "/sys/pci/<addr>/class", kind: SysKind.File, format: SysFormat.PciClass, doc: "class, subclass and prog_if, hexadecimal" },
+    SysEntry { path: "/sys/pci/<addr>/driver", kind: SysKind.File, format: SysFormat.PciDriver, doc: "the driver bound to it, or none" },
+    SysEntry { path: "/sys/irq", kind: SysKind.Dir, format: SysFormat.Dir, doc: "the interrupt view" },
+    SysEntry { path: "/sys/irq/ioapic_pins", kind: SysKind.File, format: SysFormat.IrqIoapicPins, doc: "the I/O APIC's redirection-entry count" },
+    SysEntry { path: "/sys/irq/nic_vector", kind: SysKind.File, format: SysFormat.IrqNicVector, doc: "the ring NIC's vector, 0 with no NIC" },
+    SysEntry { path: "/sys/irq/nic_driver", kind: SysKind.File, format: SysFormat.IrqNicDriver, doc: "the ring NIC's driver kind, or none" },
+]
+
+# The table's row count.
+pub fn sys_table_len() -> i64
+    SYS_TABLE_LEN
+
+# The row at `i`, or the first row for a bad index (tests walk 0..len).
+pub fn sys_table_at(i: i64) -> SysEntry
+    if i < 0 or i >= SYS_TABLE_LEN
+        return SYS_TABLE[0]
+    SYS_TABLE[i]
+
+# ============================================================================
+# What a path names
+# ============================================================================
+
+# The per-process files under /sys/proc/<pid>/.
+pub enum ProcField
+    Name
+    Pid
+    Ppid
+    State
+
+# The per-CPU files under /sys/cpu/<n>/.
+pub enum CpuField
+    ApicId
+    Started
+
+# The files under /sys/mem/.
+pub enum MemField
+    FreePages
+    TotalPages
+    FreeBytes
+    HeapUsed
+
+# The per-device files under /sys/pci/<addr>/.
+pub enum PciField
+    Vendor
+    Device
+    Class
+    Driver
+
+# The files under /sys/irq/.
+pub enum IrqField
+    IoapicPins
+    NicVector
+    NicDriver
+
+# What a /sys path names. Unknown is a path that is not under /sys at all,
+# or is under /sys but names nothing the table has.
+pub enum SysPath
+    Unknown
+    Root
+    Klog
+    ProcRoot
+    Proc(u64)
+    ProcField(u64, ProcField)
+    CpuRoot
+    CpuCount
+    Cpu(i32)
+    CpuField(i32, CpuField)
+    MemRoot
+    MemField(MemField)
+    PciRoot
+    PciAddr(StrView)
+    PciAddrField(StrView, PciField)
+    IrqRoot
+    IrqField(IrqField)
+
+# The one table entry a SysPath names, or None for Unknown.
+pub fn sys_format_of(p: SysPath) -> Option<SysFormat>
+    match p
+        Unknown => None
+        Root => Some(SysFormat.Dir)
+        Klog => Some(SysFormat.Klog)
+        ProcRoot => Some(SysFormat.Dir)
+        Proc(_) => Some(SysFormat.Dir)
+        ProcField(_, f) =>
+            match f
+                ProcField.Name => Some(SysFormat.ProcName)
+                ProcField.Pid => Some(SysFormat.ProcPid)
+                ProcField.Ppid => Some(SysFormat.ProcPpid)
+                ProcField.State => Some(SysFormat.ProcState)
+        CpuRoot => Some(SysFormat.Dir)
+        CpuCount => Some(SysFormat.CpuCount)
+        Cpu(_) => Some(SysFormat.Dir)
+        CpuField(_, f) =>
+            match f
+                CpuField.ApicId => Some(SysFormat.CpuApicId)
+                CpuField.Started => Some(SysFormat.CpuStarted)
+        MemRoot => Some(SysFormat.Dir)
+        MemField(f) =>
+            match f
+                MemField.FreePages => Some(SysFormat.MemFreePages)
+                MemField.TotalPages => Some(SysFormat.MemTotalPages)
+                MemField.FreeBytes => Some(SysFormat.MemFreeBytes)
+                MemField.HeapUsed => Some(SysFormat.MemHeapUsed)
+        PciRoot => Some(SysFormat.Dir)
+        PciAddr(_) => Some(SysFormat.Dir)
+        PciAddrField(_, f) =>
+            match f
+                PciField.Vendor => Some(SysFormat.PciVendor)
+                PciField.Device => Some(SysFormat.PciDevice)
+                PciField.Class => Some(SysFormat.PciClass)
+                PciField.Driver => Some(SysFormat.PciDriver)
+        IrqRoot => Some(SysFormat.Dir)
+        IrqField(f) =>
+            match f
+                IrqField.IoapicPins => Some(SysFormat.IrqIoapicPins)
+                IrqField.NicVector => Some(SysFormat.IrqNicVector)
+                IrqField.NicDriver => Some(SysFormat.IrqNicDriver)
+
+# The field a name selects, if any.
+pub fn proc_field_of(name: StrView) -> Option<ProcField>
+    if name.eq("name")
+        return Some(ProcField.Name)
+    if name.eq("pid")
+        return Some(ProcField.Pid)
+    if name.eq("ppid")
+        return Some(ProcField.Ppid)
+    if name.eq("state")
+        return Some(ProcField.State)
+    None
+
+pub fn cpu_field_of(name: StrView) -> Option<CpuField>
+    if name.eq("apic_id")
+        return Some(CpuField.ApicId)
+    if name.eq("started")
+        return Some(CpuField.Started)
+    None
+
+pub fn mem_field_of(name: StrView) -> Option<MemField>
+    if name.eq("free_pages")
+        return Some(MemField.FreePages)
+    if name.eq("total_pages")
+        return Some(MemField.TotalPages)
+    if name.eq("free_bytes")
+        return Some(MemField.FreeBytes)
+    if name.eq("heap_used")
+        return Some(MemField.HeapUsed)
+    None
+
+pub fn pci_field_of(name: StrView) -> Option<PciField>
+    if name.eq("vendor")
+        return Some(PciField.Vendor)
+    if name.eq("device")
+        return Some(PciField.Device)
+    if name.eq("class")
+        return Some(PciField.Class)
+    if name.eq("driver")
+        return Some(PciField.Driver)
+    None
+
+pub fn irq_field_of(name: StrView) -> Option<IrqField>
+    if name.eq("ioapic_pins")
+        return Some(IrqField.IoapicPins)
+    if name.eq("nic_vector")
+        return Some(IrqField.NicVector)
+    if name.eq("nic_driver")
+        return Some(IrqField.NicDriver)
+    None
+
+# Whether `path` is /sys or below.
+pub fn sys_is_under_sys(path: StrView) -> bool
+    let root: StrView = "/sys"
+    path.starts_with(root) and (path.len() == root.len or path.get(root.len) == '/')
+
+# The part of `path` after "/sys/" (the whole path for "/sys").
+fn sys_rest(path: StrView) -> StrView
+    let root: StrView = "/sys"
+    if path.len() == root.len
+        return ""
+    path.skip(root.len + 1)
+
+# `rest` split at its first '/': (before, after); after is "" with no '/'.
+fn split_slash(rest: StrView) -> SplitPair
+    let at: i64 = rest.find_byte('/')
+    if at < 0
+        return SplitPair { before: rest, after: "" }
+    SplitPair { before: rest.take(at), after: rest.skip(at + 1) }
+
+# A decimal object name: all digits, nonzero length, within i64. None for
+# "12x", "-1" or "".
+fn object_number(s: StrView) -> Option<i64>
+    if s.len == 0
+        return None
+    var i: i64 = 0
+    while i < s.len
+        if s.get(i) < '0' or s.get(i) > '9'
+            return None
+        i = i + 1
+    s.parse_i64()
+
+# What `path` names (fs/route.ritz's Tree.Sys).
+pub fn sys_parse(path: StrView) -> SysPath
+    if not sys_is_under_sys(path)
+        return SysPath.Unknown
+    let rest: StrView = sys_rest(path)
+    if rest.len == 0
+        return SysPath.Root
+    let first: SplitPair = split_slash(rest)
+    let head: StrView = first.before
+    let tail: StrView = first.after
+    if head.eq("klog")
+        if tail.len == 0
+            return SysPath.Klog
+        return SysPath.Unknown
+    if head.eq("proc")
+        return sys_parse_proc(tail)
+    if head.eq("cpu")
+        return sys_parse_cpu(tail)
+    if head.eq("mem")
+        return sys_parse_mem(tail)
+    if head.eq("pci")
+        return sys_parse_pci(tail)
+    if head.eq("irq")
+        return sys_parse_irq(tail)
+    SysPath.Unknown
+
+fn sys_parse_proc(tail: StrView) -> SysPath
+    if tail.len == 0
+        return SysPath.ProcRoot
+    let first: SplitPair = split_slash(tail)
+    let number: Option<i64> = object_number(first.before)
+    match number
+        None => return SysPath.Unknown
+        Some(pid) =>
+            if pid < 0
+                return SysPath.Unknown
+            if first.after.len == 0
+                return SysPath.Proc(pid as u64)
+            match proc_field_of(first.after)
+                Some(field) => SysPath.ProcField(pid as u64, field)
+                None => SysPath.Unknown
+
+fn sys_parse_cpu(tail: StrView) -> SysPath
+    if tail.len == 0
+        return SysPath.CpuRoot
+    if tail.eq("count")
+        return SysPath.CpuCount
+    let first: SplitPair = split_slash(tail)
+    match object_number(first.before)
+        None => return SysPath.Unknown
+        Some(n) =>
+            if n < 0 or n > 2147483647
+                return SysPath.Unknown
+            if first.after.len == 0
+                return SysPath.Cpu(n as i32)
+            match cpu_field_of(first.after)
+                Some(field) => SysPath.CpuField(n as i32, field)
+                None => SysPath.Unknown
+
+fn sys_parse_mem(tail: StrView) -> SysPath
+    if tail.len == 0
+        return SysPath.MemRoot
+    match mem_field_of(tail)
+        Some(field) => SysPath.MemField(field)
+        None => SysPath.Unknown
+
+fn sys_parse_pci(tail: StrView) -> SysPath
+    if tail.len == 0
+        return SysPath.PciRoot
+    let first: SplitPair = split_slash(tail)
+    if first.before.len == 0
+        return SysPath.Unknown
+    if first.after.len == 0
+        return SysPath.PciAddr(first.before)
+    match pci_field_of(first.after)
+        Some(field) => SysPath.PciAddrField(first.before, field)
+        None => SysPath.Unknown
+
+fn sys_parse_irq(tail: StrView) -> SysPath
+    if tail.len == 0
+        return SysPath.IrqRoot
+    match irq_field_of(tail)
+        Some(field) => SysPath.IrqField(field)
+        None => SysPath.Unknown
+
+# ============================================================================
+# Formatters: one value and its trailing newline
+# ============================================================================
+#
+# Each returns the bytes written, or -1 if `out` is too small (nothing is
+# promised then; the caller's snapshot fails). A value ends in exactly one
+# '\n', as the table's contract says.
+
+fn put(out: Span<u8>, at: i64, s: StrView) -> i64
+    if at < 0 or at + s.len > out.len()
+        return -1
+    out.slice(at, at + s.len).copy_from(span_from_strview(s))
+    at + s.len
+
+fn put_byte(out: Span<u8>, at: i64, b: u8) -> i64
+    if at < 0 or at + 1 > out.len()
+        return -1
+    *out.get_ptr(at) = b
+    at + 1
+
+fn put_newline(out: Span<u8>, at: i64) -> i64
+    put_byte(out, at, 10)
+
+# `v` in decimal, then '\n'.
+pub fn fmt_u64_line(v: u64, out: Span<u8>) -> i64
+    var buf: [64]u8
+    let digits: StrView = fmt_u64_into(@buf, v)
+    let at: i64 = put(out, 0, digits)
+    if at < 0
+        return -1
+    put_newline(out, at)
+
+# `v` in lowercase hex in exactly `width` digits (zero-padded), then '\n'.
+pub fn fmt_hex_line(v: u64, width: i32, out: Span<u8>) -> i64
+    var buf: [64]u8
+    let digits: StrView = fmt_u64_radix_into(@buf, v, 16, false)
+    var at: i64 = 0
+    var pad: i64 = width as i64 - digits.len
+    while pad > 0
+        at = put_byte(out, at, '0')
+        if at < 0
+            return -1
+        pad = pad - 1
+    at = put(out, at, digits)
+    if at < 0
+        return -1
+    put_newline(out, at)
+
+# "0x" then `v` in lowercase hex with no leading zeros, then '\n'.
+pub fn fmt_hex_prefixed_line(v: u64, out: Span<u8>) -> i64
+    var buf: [64]u8
+    let digits: StrView = fmt_u64_radix_into(@buf, v, 16, false)
+    var at: i64 = put(out, 0, "0x")
+    at = put(out, at, digits)
+    if at < 0
+        return -1
+    put_newline(out, at)
+
+# `s` verbatim, then '\n'.
+pub fn fmt_text_line(s: StrView, out: Span<u8>) -> i64
+    let at: i64 = put(out, 0, s)
+    if at < 0
+        return -1
+    put_newline(out, at)
+
+# "ssss:bb:dd.f" (a PCI address as sysfs spells it), then '\n'. `seg` is
+# zero-padded to 4 hex digits, `bus` and `dev` to 2, `func` to 1.
+pub fn fmt_pci_addr(seg: u16, bus: u8, dev: u8, func: u8, out: Span<u8>) -> i64
+    var at: i64 = 0
+    at = put_hex_padded(out, at, seg as u64, 4)
+    at = put_byte(out, at, ':')
+    at = put_hex_padded(out, at, bus as u64, 2)
+    at = put_byte(out, at, ':')
+    at = put_hex_padded(out, at, dev as u64, 2)
+    at = put_byte(out, at, '.')
+    at = put_hex_padded(out, at, func as u64, 1)
+    if at < 0
+        return -1
+    put_newline(out, at)
+
+fn put_hex_padded(out: Span<u8>, at: i64, v: u64, width: i32) -> i64
+    if at < 0
+        return -1
+    var buf: [64]u8
+    let digits: StrView = fmt_u64_radix_into(@buf, v, 16, false)
+    var padded: i64 = at
+    var pad: i64 = width as i64 - digits.len
+    while pad > 0
+        padded = put_byte(out, padded, '0')
+        pad = pad - 1
+    put(out, padded, digits)
+
+# The state name a proc/table.ritz state byte spells, for /state and ps:
+# NEW, RUNNING, BLOCKED, ZOMBIE, or FREE for a slot with no process.
+pub fn state_name(state: u8) -> StrView
+    if state == 1
+        return "RUNNING"
+    if state == 2
+        return "BLOCKED"
+    if state == 3
+        return "ZOMBIE"
+    if state == 4
+        return "NEW"
+    "FREE"
+
+# The PCI address as a directory name would spell it (no trailing newline),
+# written into `out`; the caller keeps the buffer while the view is used.
+pub fn pci_addr_view(out: Span<u8>, seg: u16, bus: u8, dev: u8, func: u8) -> StrView
+    let n: i64 = fmt_pci_addr(seg, bus, dev, func, out)
+    if n <= 0
+        return ""
+    # Drop the trailing newline: this is a name, not a value.
+    out.slice(0, n - 1).as_strview()

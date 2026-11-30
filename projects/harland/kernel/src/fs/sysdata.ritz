@@ -1,0 +1,558 @@
+# /sys bound to the kernel (AGAST #5096)
+#
+# fs/sys.ritz is the pure half: the table of every file under /sys, the
+# path grammar, and the one-value formatters. This module is the kernel
+# half: it resolves a path to a live object (a process, a CPU, a PCI
+# device, an allocator counter, the log ring), snapshots a file's text at
+# open, and lists the children of a directory. fs/syscall.ritz serves the
+# fds.
+#
+# Snapshots: sys_snapshot builds the file's one value when the file is
+# opened, and the fd reads that heap buffer. A read therefore sees one
+# consistent value even if the live data changes afterwards (the log grows,
+# a process exits), as fs/syscall.ritz's "open snapshots" contract says.
+#
+# Capability rule (fs/sys.ritz's header, docs/SYS.md "Who may read it"): a
+# process always sees its own /sys/proc/<pid>; the rest of the process
+# table is listed when it holds CAP_TYPE_NAMESPACE READ, which the syscall
+# layer already requires to read /sys at all. sysdata applies the filter
+# with the reader's pid passed in by the fs layer.
+#
+# Imports are kept to modules below the fs layer. net/ring1.ritz imports
+# the process layer, which imports fs/syscall.ritz, so its three scalar
+# accessors are `extern` here (as fs/kfs.ritz does for the wait queue).
+
+import klog { ring_copy, RING_BUFFER_SIZE }
+import serial { StrView }
+import fs.sys { SysPath, ProcField, CpuField, MemField, PciField, IrqField, sys_parse, state_name, fmt_u64_line, fmt_hex_prefixed_line, fmt_text_line, fmt_pci_addr, pci_addr_view }
+import fs.stat { Stat, stat_record }
+import fs.vfs { S_IFREG, S_IFDIR }
+import fs.dirent { DirentFill, dirent_put, DT_REG, DT_DIR }
+import mm.heap { kalloc, kfree, heap_get_used }
+import mm.pmm { pmm_get_free_pages, pmm_get_total_pages }
+import arch.x86_64.cpu_map { num_cpus, cpu_apic_ids, cpu_map_started }
+import drivers.pci { PciDevice, pci_get_device_count, pci_get_device, pci_dev_sid, pci_virtio_modern_id, PCI_VENDOR_REDHAT, PCI_VENDOR_AMAZON, PCI_VENDOR_INTEL, VIRTIO_DEVICE_NET, VIRTIO_DEVICE_BLOCK, VIRTIO_DEVICE_CONSOLE, VIRTIO_DEVICE_RNG, VIRTIO_DEVICE_GPU, VIRTIO_DEVICE_INPUT, E1000E_DEVICE_82574L, E1000E_DEVICE_I218V }
+import proc.table { MAX_PROCS, proc_at, proc_state, proc_name, PROC_FREE }
+import cap.types { CAP_TYPE_NAMESPACE, CAP_RIGHT_READ }
+import ritzlib.span { Span, span_from_strview }
+import ritzlib.strview { StrView }
+import ritzlib.result
+import ritzlib.option
+import syscall.errno { Errno }
+
+# net/ring1.ritz's scalar state (see the header). 0 when no NIC was handed
+# to the ring-1 driver.
+extern fn net_ring1_pci_sid() -> u32
+extern fn net_ring1_vector_num() -> u8
+extern fn net_ring1_kind() -> u16
+# The I/O APIC's redirection-entry count (arch/x86_64/apic.ritz); declared,
+# not imported, so this module stays below the interrupt layer.
+extern fn ioapic_pin_count() -> u32
+# cap/table.ritz; declared for the same reason (its import graph reaches
+# the process layer).
+extern fn cap_process_has(pid: u32, cap_type: u8, right: u32) -> bool
+
+# A file's text, owned by the caller (kfree(ptr)) once read.
+pub struct SysSnapshot
+    ptr: *u8
+    len: u64
+
+const SECTOR_BYTES: u64 = 4096
+# driver_abi.boot's NIC_KIND_* (/sys/irq/nic_driver).
+const NIC_KIND_VIRTIO: u16 = 1
+const NIC_KIND_E1000E: u16 = 2
+
+# ============================================================================
+# Live objects
+# ============================================================================
+
+# Whether `reader` (a pid) may list process `pid`: always its own, and any
+# other with CAP_TYPE_NAMESPACE READ (the header's rule).
+fn proc_visible(reader: u64, pid: u64) -> bool
+    if pid == reader
+        return true
+    cap_process_has(reader as u32, CAP_TYPE_NAMESPACE, CAP_RIGHT_READ)
+
+# The slot of live process `pid`, or -1.
+fn proc_slot(pid: u64) -> i32
+    var i: i32 = 0
+    while i < MAX_PROCS
+        if proc_state(i) != PROC_FREE and proc_at(i).pid == pid
+            return i
+        i = i + 1
+    -1
+
+# The slot of the `index`th process `reader` may see, or -1.
+fn proc_slot_at(reader: u64, index: i32) -> i32
+    var seen: i32 = 0
+    var i: i32 = 0
+    while i < MAX_PROCS
+        if proc_state(i) != PROC_FREE and proc_visible(reader, proc_at(i).pid)
+            if seen == index
+                return i
+            seen = seen + 1
+        i = i + 1
+    -1
+
+# The PCI device whose formatted address is `name`, or -1.
+fn pci_index_of(name: StrView) -> i32
+    var buf: [64]u8
+    var i: i32 = 0
+    let count: i32 = pci_get_device_count()
+    while i < count
+        let dev: *PciDevice = pci_get_device(i)
+        if dev != 0 as *PciDevice
+            let addr: StrView = pci_addr_view(@buf, (*dev).segment, (*dev).bus, (*dev).device, (*dev).function)
+            if addr.len > 0 and addr.eq(name)
+                return i
+        i = i + 1
+    -1
+
+# Whether a device carries a virtio device ID (transitional or modern).
+fn is_virtio(dev: *PciDevice, virtio_id: u16) -> bool
+    (*dev).vendor_id == PCI_VENDOR_REDHAT and ((*dev).device_id == virtio_id or (*dev).device_id == pci_virtio_modern_id(virtio_id))
+
+# Whether `dev` is an e1000e this kernel knows.
+fn is_e1000e(dev: *PciDevice) -> bool
+    (*dev).vendor_id == PCI_VENDOR_INTEL and ((*dev).device_id == E1000E_DEVICE_82574L or (*dev).device_id == E1000E_DEVICE_I218V)
+
+# The driver bound to `dev`, as /sys/pci/<addr>/driver reports it: netd for
+# the ring NIC (net/ring1.ritz's grant), the kernel's own driver library
+# for the virtio devices, and none otherwise.
+fn driver_name(dev: *PciDevice) -> StrView
+    let sid: u32 = net_ring1_pci_sid()
+    let is_nic: bool = is_virtio(dev, VIRTIO_DEVICE_NET) or is_e1000e(dev)
+    if is_nic and sid != 0 and pci_dev_sid(dev) == sid
+        return "netd"
+    if is_virtio(dev, VIRTIO_DEVICE_NET)
+        return "virtio-net"
+    if is_virtio(dev, VIRTIO_DEVICE_BLOCK)
+        return "virtio-blk"
+    if is_virtio(dev, VIRTIO_DEVICE_INPUT)
+        return "virtio-input"
+    if is_virtio(dev, VIRTIO_DEVICE_CONSOLE)
+        return "virtio-console"
+    if is_virtio(dev, VIRTIO_DEVICE_RNG)
+        return "virtio-rng"
+    if is_virtio(dev, VIRTIO_DEVICE_GPU)
+        return "virtio-gpu"
+    if is_e1000e(dev)
+        return "e1000e"
+    if (*dev).vendor_id == PCI_VENDOR_AMAZON
+        return "ena"
+    "none"
+
+# The ring NIC's driver kind, for /sys/irq/nic_driver.
+fn nic_driver_name() -> StrView
+    let kind: u16 = net_ring1_kind()
+    if kind == NIC_KIND_VIRTIO
+        return "virtio-net"
+    if kind == NIC_KIND_E1000E
+        return "e1000e"
+    "none"
+
+# The PCI class field /sys/pci/<addr>/class reports: class, subclass and
+# prog_if packed as Linux's config-space class register.
+fn pci_class(dev: *PciDevice) -> u64
+    (((*dev).class_code as u64) << 16) | (((*dev).subclass as u64) << 8) | (*dev).prog_if as u64
+
+# ============================================================================
+# Snapshots: a file's text at open
+# ============================================================================
+
+# `v` formatted into a fresh heap snapshot, or Range/NoMem.
+fn snapshot_u64(v: u64) -> Result<SysSnapshot, Errno>
+    var buf: [128]u8
+    let out: Span<u8> = @buf
+    copy_snapshot(out, fmt_u64_line(v, out))
+
+fn snapshot_text(s: StrView) -> Result<SysSnapshot, Errno>
+    var buf: [128]u8
+    let out: Span<u8> = @buf
+    copy_snapshot(out, fmt_text_line(s, out))
+
+fn snapshot_hex(v: u64) -> Result<SysSnapshot, Errno>
+    var buf: [128]u8
+    let out: Span<u8> = @buf
+    copy_snapshot(out, fmt_hex_prefixed_line(v, out))
+
+# Move the `n` formatted bytes out of a stack buffer into a heap snapshot.
+fn copy_snapshot(buf: Span<u8>, n: i64) -> Result<SysSnapshot, Errno>
+    if n <= 0
+        return Err(Errno.Range)
+    let ptr: *u8 = kalloc(n as u64)
+    if ptr == 0 as *u8
+        return Err(Errno.NoMem)
+    var i: i64 = 0
+    while i < n
+        *(ptr + i) = buf.get(i)
+        i = i + 1
+    Ok(SysSnapshot { ptr: ptr, len: n as u64 })
+
+# The snapshot of the file `path` names, or the Errno an open reports:
+# NoEnt for a path the table does not name or a PID/CPU/device that is not
+# live, IsDir for a directory, Range if the value cannot be written.
+pub fn sys_snapshot(reader: u64, path: StrView) -> Result<SysSnapshot, Errno>
+    match sys_parse(path)
+        SysPath.Klog => snapshot_klog()
+        SysPath.CpuCount => snapshot_u64(num_cpus as u64)
+        SysPath.ProcField(pid, field) => snapshot_proc(pid, field)
+        SysPath.CpuField(index, field) => snapshot_cpu(index, field)
+        SysPath.MemField(field) => snapshot_mem(field)
+        SysPath.PciAddrField(name, field) => snapshot_pci(name, field)
+        SysPath.IrqField(field) => snapshot_irq(field)
+        SysPath.Unknown => Err(Errno.NoEnt)
+        SysPath.Root => Err(Errno.IsDir)
+        SysPath.ProcRoot => Err(Errno.IsDir)
+        SysPath.Proc(_) => Err(Errno.IsDir)
+        SysPath.CpuRoot => Err(Errno.IsDir)
+        SysPath.Cpu(_) => Err(Errno.IsDir)
+        SysPath.MemRoot => Err(Errno.IsDir)
+        SysPath.PciRoot => Err(Errno.IsDir)
+        SysPath.PciAddr(_) => Err(Errno.IsDir)
+        SysPath.IrqRoot => Err(Errno.IsDir)
+
+fn snapshot_klog() -> Result<SysSnapshot, Errno>
+    let ptr: *u8 = kalloc(RING_BUFFER_SIZE)
+    if ptr == 0 as *u8
+        return Err(Errno.NoMem)
+    let n: i64 = ring_copy(ptr, RING_BUFFER_SIZE as i64)
+    if n < 0
+        kfree(ptr)
+        return Err(Errno.Io)
+    Ok(SysSnapshot { ptr: ptr, len: n as u64 })
+
+fn snapshot_proc(pid: u64, field: ProcField) -> Result<SysSnapshot, Errno>
+    let slot: i32 = proc_slot(pid)
+    if slot < 0
+        return Err(Errno.NoEnt)
+    match field
+        ProcField.Name => snapshot_text(proc_name(slot))
+        ProcField.Pid => snapshot_u64(pid)
+        ProcField.Ppid => snapshot_u64(proc_parent_pid(slot))
+        ProcField.State => snapshot_text(state_name(proc_state(slot)))
+
+fn proc_parent_pid(slot: i32) -> u64
+    let parent: i32 = proc_at(slot).parent
+    if parent < 0 or parent >= MAX_PROCS
+        return 0
+    proc_at(parent).pid
+
+fn snapshot_cpu(index: i32, field: CpuField) -> Result<SysSnapshot, Errno>
+    if index < 0 or index as u32 >= num_cpus
+        return Err(Errno.NoEnt)
+    match field
+        CpuField.ApicId => snapshot_u64(cpu_apic_ids[index] as u64)
+        CpuField.Started => snapshot_u64(cpu_map_started(index) as u64)
+
+fn snapshot_mem(field: MemField) -> Result<SysSnapshot, Errno>
+    match field
+        MemField.FreePages => snapshot_u64(pmm_get_free_pages())
+        MemField.TotalPages => snapshot_u64(pmm_get_total_pages())
+        MemField.FreeBytes => snapshot_u64(pmm_get_free_pages() * SECTOR_BYTES)
+        MemField.HeapUsed => snapshot_u64(heap_get_used())
+
+fn snapshot_pci(name: StrView, field: PciField) -> Result<SysSnapshot, Errno>
+    let index: i32 = pci_index_of(name)
+    if index < 0
+        return Err(Errno.NoEnt)
+    let dev: *PciDevice = pci_get_device(index)
+    if dev == 0 as *PciDevice
+        return Err(Errno.NoEnt)
+    match field
+        PciField.Vendor => snapshot_hex((*dev).vendor_id as u64)
+        PciField.Device => snapshot_hex((*dev).device_id as u64)
+        PciField.Class => snapshot_hex(pci_class(dev))
+        PciField.Driver => snapshot_text(driver_name(dev))
+
+fn snapshot_irq(field: IrqField) -> Result<SysSnapshot, Errno>
+    match field
+        IrqField.IoapicPins => snapshot_u64(ioapic_pin_count() as u64)
+        IrqField.NicVector => snapshot_u64(net_ring1_vector_num() as u64)
+        IrqField.NicDriver => snapshot_text(nic_driver_name())
+
+# ============================================================================
+# stat
+# ============================================================================
+
+# The Stat of the object `path` names: 0755 for a directory, 0444 for a
+# file whose size is its snapshot's. NoEnt for what the table does not name.
+pub fn sys_stat_of(reader: u64, path: StrView) -> Result<Stat, Errno>
+    match sys_parse(path)
+        SysPath.Unknown => return Err(Errno.NoEnt)
+        SysPath.Root => return Ok(stat_record(S_IFDIR, 493, 0, 0))
+        SysPath.ProcRoot => return Ok(stat_record(S_IFDIR, 493, 0, 0))
+        SysPath.Proc(pid) =>
+            if proc_slot(pid) < 0
+                return Err(Errno.NoEnt)
+            return Ok(stat_record(S_IFDIR, 493, 0, 0))
+        SysPath.CpuRoot => return Ok(stat_record(S_IFDIR, 493, 0, 0))
+        SysPath.Cpu(index) =>
+            if index < 0 or index as u32 >= num_cpus
+                return Err(Errno.NoEnt)
+            return Ok(stat_record(S_IFDIR, 493, 0, 0))
+        SysPath.MemRoot => return Ok(stat_record(S_IFDIR, 493, 0, 0))
+        SysPath.PciRoot => return Ok(stat_record(S_IFDIR, 493, 0, 0))
+        SysPath.PciAddr(name) =>
+            if pci_index_of(name) < 0
+                return Err(Errno.NoEnt)
+            return Ok(stat_record(S_IFDIR, 493, 0, 0))
+        SysPath.IrqRoot => return Ok(stat_record(S_IFDIR, 493, 0, 0))
+        SysPath.Klog => pass
+        SysPath.CpuCount => pass
+        SysPath.ProcField(_, _) => pass
+        SysPath.CpuField(_, _) => pass
+        SysPath.MemField(_) => pass
+        SysPath.PciAddrField(_, _) => pass
+        SysPath.IrqField(_) => pass
+    match sys_snapshot(reader, path)
+        Ok(snap) =>
+            let size: u64 = snap.len
+            kfree(snap.ptr)
+            Ok(stat_record(S_IFREG, 292, size, 0))   # 0444
+        Err(e) => Err(e)
+
+# ============================================================================
+# readdir: the live children
+# ============================================================================
+
+# One directory child: its name (in the caller's buffer) and kind.
+struct Child
+    name: StrView
+    dir: bool
+
+# Whether `path` names a directory (and so lists children).
+pub fn sys_is_dir(reader: u64, path: StrView) -> bool
+    match sys_parse(path)
+        SysPath.Root => true
+        SysPath.ProcRoot => true
+        SysPath.Proc(pid) => proc_slot(pid) >= 0
+        SysPath.CpuRoot => true
+        SysPath.Cpu(index) => index >= 0 and index as u32 < num_cpus
+        SysPath.MemRoot => true
+        SysPath.PciRoot => true
+        SysPath.PciAddr(name) => pci_index_of(name) >= 0
+        SysPath.IrqRoot => true
+        SysPath.Unknown => false
+        SysPath.Klog => false
+        SysPath.ProcField(_, _) => false
+        SysPath.CpuCount => false
+        SysPath.CpuField(_, _) => false
+        SysPath.MemField(_) => false
+        SysPath.PciAddrField(_, _) => false
+        SysPath.IrqField(_) => false
+
+# Whether the `index`th child of the directory `path` is a directory.
+fn child_is_dir(path: StrView, index: i32) -> bool
+    match sys_parse(path)
+        SysPath.Root => index != 0                     # klog is the file
+        SysPath.ProcRoot => true
+        SysPath.CpuRoot => index != 0                  # count is the file
+        SysPath.PciRoot => true
+        SysPath.Unknown => false
+        SysPath.Klog => false
+        SysPath.Proc(_) => false
+        SysPath.ProcField(_, _) => false
+        SysPath.Cpu(_) => false
+        SysPath.CpuCount => false
+        SysPath.CpuField(_, _) => false
+        SysPath.MemRoot => false
+        SysPath.MemField(_) => false
+        SysPath.PciAddr(_) => false
+        SysPath.PciAddrField(_, _) => false
+        SysPath.IrqRoot => false
+        SysPath.IrqField(_) => false
+
+# The child `index` of the directory `path`: its name written into `out`
+# (the caller keeps the buffer while the Child is used). None past the last
+# child or for a path that is not a listable directory.
+fn sys_child(reader: u64, path: StrView, index: i32, out: Span<u8>) -> Option<Child>
+    let n: i64 = match sys_parse(path)
+        SysPath.Root => root_child(index, out)
+        SysPath.ProcRoot => proc_root_child(reader, index, out)
+        SysPath.Proc(pid) => proc_dir_child(pid, index, out)
+        SysPath.CpuRoot => cpu_root_child(index, out)
+        SysPath.Cpu(cpu) => cpu_dir_child(cpu, index, out)
+        SysPath.MemRoot => mem_root_child(index, out)
+        SysPath.PciRoot => pci_root_child(index, out)
+        SysPath.PciAddr(name) =>
+            if pci_index_of(name) < 0
+                0
+            else
+                pci_dir_child(index, out)
+        SysPath.IrqRoot => irq_root_child(index, out)
+        _ => 0
+    if n <= 0
+        return None
+    Some(Child { name: out.slice(0, n).as_strview(), dir: child_is_dir(path, index) })
+
+fn root_child(index: i32, out: Span<u8>) -> i64
+    if index == 0
+        return copy_name(out, "klog")
+    if index == 1
+        return copy_name(out, "proc")
+    if index == 2
+        return copy_name(out, "cpu")
+    if index == 3
+        return copy_name(out, "mem")
+    if index == 4
+        return copy_name(out, "pci")
+    if index == 5
+        return copy_name(out, "irq")
+    0
+
+fn proc_root_child(reader: u64, index: i32, out: Span<u8>) -> i64
+    let slot: i32 = proc_slot_at(reader, index)
+    if slot < 0
+        return 0
+    var buf: [32]u8
+    let n: i64 = fmt_u64_line(proc_at(slot).pid, @buf)
+    if n <= 0
+        return 0
+    copy_bytes(out, @buf[0], n - 1)   # drop the newline: a name
+
+fn proc_dir_child(pid: u64, index: i32, out: Span<u8>) -> i64
+    if proc_slot(pid) < 0
+        return 0
+    if index == 0
+        return copy_name(out, "name")
+    if index == 1
+        return copy_name(out, "pid")
+    if index == 2
+        return copy_name(out, "ppid")
+    if index == 3
+        return copy_name(out, "state")
+    0
+
+fn cpu_root_child(index: i32, out: Span<u8>) -> i64
+    if index == 0
+        return copy_name(out, "count")
+    let which: i32 = index - 1
+    if which < 0 or which as u32 >= num_cpus
+        return 0
+    var buf: [32]u8
+    let n: i64 = fmt_u64_line(which as u64, @buf)
+    if n <= 0
+        return 0
+    copy_bytes(out, @buf[0], n - 1)
+
+fn cpu_dir_child(cpu: i32, index: i32, out: Span<u8>) -> i64
+    if cpu < 0 or cpu as u32 >= num_cpus
+        return 0
+    if index == 0
+        return copy_name(out, "apic_id")
+    if index == 1
+        return copy_name(out, "started")
+    0
+
+fn mem_root_child(index: i32, out: Span<u8>) -> i64
+    if index == 0
+        return copy_name(out, "free_pages")
+    if index == 1
+        return copy_name(out, "total_pages")
+    if index == 2
+        return copy_name(out, "free_bytes")
+    if index == 3
+        return copy_name(out, "heap_used")
+    0
+
+fn pci_root_child(index: i32, out: Span<u8>) -> i64
+    let dev: *PciDevice = pci_get_device(index)
+    if dev == 0 as *PciDevice
+        return 0
+    let n: i64 = fmt_pci_addr((*dev).segment, (*dev).bus, (*dev).device, (*dev).function, out)
+    if n <= 0
+        return 0
+    n - 1   # drop the newline: a name
+
+fn pci_dir_child(index: i32, out: Span<u8>) -> i64
+    if index == 0
+        return copy_name(out, "vendor")
+    if index == 1
+        return copy_name(out, "device")
+    if index == 2
+        return copy_name(out, "class")
+    if index == 3
+        return copy_name(out, "driver")
+    0
+
+fn irq_root_child(index: i32, out: Span<u8>) -> i64
+    if index == 0
+        return copy_name(out, "ioapic_pins")
+    if index == 1
+        return copy_name(out, "nic_vector")
+    if index == 2
+        return copy_name(out, "nic_driver")
+    0
+
+fn copy_name(out: Span<u8>, s: StrView) -> i64
+    if s.len > out.len()
+        return 0
+    out.slice(0, s.len).copy_from(span_from_strview(s))
+    s.len
+
+fn copy_bytes(out: Span<u8>, src: *u8, n: i64) -> i64
+    if n < 0 or n > out.len()
+        return 0
+    var i: i64 = 0
+    while i < n
+        *out.get_ptr(i) = *(src + i)
+        i = i + 1
+    n
+
+# Fill `out` with linux_dirent64 records for the children of `path` from
+# index `start` on, as many as fit: Ok(the records), Err(Inval) if `out`
+# cannot hold the next one, Err(NotDir) if `path` is not a directory.
+pub fn sys_dirent_fill(reader: u64, path: StrView, start: i32, out: Span<u8>) -> Result<DirentFill, Errno>
+    if not sys_is_dir(reader, path)
+        return Err(Errno.NotDir)
+    var at: i64 = 0
+    var index: i32 = start
+    loop
+        var namebuf: [64]u8
+        let child: Option<Child> = sys_child(reader, path, index, @namebuf)
+        let found: Child = match child
+            Some(c) => c
+            None => break
+        var kind: u8 = DT_REG
+        if found.dir
+            kind = DT_DIR
+        match dirent_put(out, at, index as u64 + 1, index as i64 + 1, kind, found.name)
+            Some(n) => at = at + n
+            None =>
+                if at == 0
+                    return Err(Errno.Inval)
+                break
+        index = index + 1
+    Ok(DirentFill { bytes: at, next: index })
+
+# readdir(2)'s form for a /sys directory: each child name NUL-terminated in
+# `dst`, as many as fit. The bytes written; NoEnt for a path the table does
+# not name or a live object that is gone, NotDir for a file.
+pub fn sys_readdir_names(reader: u64, path: StrView, dst: Span<u8>) -> Result<i64, Errno>
+    let known: bool = match sys_parse(path)
+        SysPath.Unknown => false
+        _ => true
+    if not known
+        return Err(Errno.NoEnt)
+    if not sys_is_dir(reader, path)
+        return Err(Errno.NotDir)
+    var written: i64 = 0
+    var index: i32 = 0
+    loop
+        var namebuf: [64]u8
+        let child: Option<Child> = sys_child(reader, path, index, @namebuf)
+        let found: Child = match child
+            Some(c) => c
+            None => break
+        if written + found.name.len + 1 > dst.len()
+            break
+        var i: i64 = 0
+        while i < found.name.len
+            *dst.get_ptr(written) = found.name.get(i)
+            written = written + 1
+            i = i + 1
+        *dst.get_ptr(written) = 0
+        written = written + 1
+        index = index + 1
+    Ok(written)

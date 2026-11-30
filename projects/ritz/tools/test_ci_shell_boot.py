@@ -180,6 +180,10 @@ REPLIES = {
     "ls": "cat   init  rzsh\n",
     "ls -1": "cat\ninit\nrzsh\n",
     "cat /etc/motd": "Welcome to Harland!\n",
+    # /sys, the kernel's read-only view (AGAST #5096).
+    "cat /sys/proc/1/name": "init\n",
+    "ps": "PID\tPPID\tSTATE\tNAME\n1\t0\tRUNNING\tinit\n2\t1\tRUNNING\trzsh\n",
+    "ls -1 /sys/pci": "0000:00:03.0\n0000:00:04.0\n",
     "ping --help": "Usage: ping [-c N] <address>\n",
     "ping 1.1.1.1": "ping: NetAttach: Errno.NoDev (no network service) (-19)\n",
     "ls -1 /shell-fs-test": "child\n",

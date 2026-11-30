@@ -1,0 +1,96 @@
+# /sys: the kernel's read-only view (AGAST #5096)
+
+`/sys` is the third tree of `fs/route.ritz` (`Tree.Sys`). Everything at or
+below it is generated when it is read, never stored, and it is read-only: a
+write, create, truncate, unlink or rename under `/sys` fails with
+`Errno.Perm` (`-1`). Reading it needs no new syscall — `open`, `read`,
+`stat`, `getdents64` and `readdir` are the same calls every other tree uses.
+
+A file's text is **one value with a trailing newline**. `open` snapshots it
+into the fd: a read after the live data changes (the log grows, a process
+exits) still sees the value taken at open, so one read sees one consistent
+result. A directory has no value; `getdents64` and `readdir` list its live
+children.
+
+The table below is the specification. It is copied from
+`kernel/src/fs/sys.ritz`'s `SYS_TABLE`, and
+`ritz0/tests/test_harland_sys_doc.py` fails if the two drift — the module
+and this page name the same files, kinds, formats and one-line descriptions.
+
+| Path | Kind | Format | Value |
+|------|------|--------|-------|
+| `/sys` | Dir | Dir | the kernel view's root |
+| `/sys/klog` | File | Klog | the whole kernel log ring, oldest first (dmesg) |
+| `/sys/proc` | Dir | Dir | one directory per live process, named by pid |
+| `/sys/proc/<pid>` | Dir | Dir | a process's files: name, pid, ppid, state |
+| `/sys/proc/<pid>/name` | File | ProcName | the process's name |
+| `/sys/proc/<pid>/pid` | File | ProcPid | the process's pid |
+| `/sys/proc/<pid>/ppid` | File | ProcPpid | the pid of its parent, 0 for init |
+| `/sys/proc/<pid>/state` | File | ProcState | NEW, RUNNING, BLOCKED or ZOMBIE |
+| `/sys/cpu` | Dir | Dir | one directory per CPU, plus count |
+| `/sys/cpu/count` | File | CpuCount | the CPUs the MADT recorded |
+| `/sys/cpu/<n>` | Dir | Dir | a CPU's files: apic_id, started |
+| `/sys/cpu/<n>/apic_id` | File | CpuApicId | that CPU's Local APIC ID |
+| `/sys/cpu/<n>/started` | File | CpuStarted | 1 once the AP has started, else 0 |
+| `/sys/mem` | Dir | Dir | the memory counters |
+| `/sys/mem/free_pages` | File | MemFreePages | pages free now |
+| `/sys/mem/total_pages` | File | MemTotalPages | pages the allocator manages |
+| `/sys/mem/free_bytes` | File | MemFreeBytes | free_pages times 4096 |
+| `/sys/mem/heap_used` | File | MemHeapUsed | kernel heap bytes mapped |
+| `/sys/pci` | Dir | Dir | one directory per device, named by PCI address |
+| `/sys/pci/<addr>` | Dir | Dir | a device's files: vendor, device, class, driver |
+| `/sys/pci/<addr>/vendor` | File | PciVendor | the vendor ID, hexadecimal |
+| `/sys/pci/<addr>/device` | File | PciDevice | the device ID, hexadecimal |
+| `/sys/pci/<addr>/class` | File | PciClass | class, subclass and prog_if, hexadecimal |
+| `/sys/pci/<addr>/driver` | File | PciDriver | the driver bound to it, or none |
+| `/sys/irq` | Dir | Dir | the interrupt view |
+| `/sys/irq/ioapic_pins` | File | IrqIoapicPins | the I/O APIC's redirection-entry count |
+| `/sys/irq/nic_vector` | File | IrqNicVector | the ring NIC's vector, 0 with no NIC |
+| `/sys/irq/nic_driver` | File | IrqNicDriver | the ring NIC's driver kind, or none |
+
+`<pid>` is a decimal pid, `<n>` a decimal CPU index, and `<addr>` a PCI
+address as sysfs spells it (`0000:00:03.0`).
+
+## The driver a PCI device is bound to
+
+`/sys/pci/<addr>/driver` is the program or kernel library that owns the
+device: `netd` for the ring NIC the translating boot hands `/bin/netd`
+(`net/ring1.ritz`); `virtio-blk`, `virtio-input`, `virtio-console`,
+`virtio-rng`, `virtio-gpu` or `virtio-net` for the kernel's own virtio
+drivers; `e1000e` and `ena` for those drivers; and `none` otherwise.
+
+## Who may read it
+
+Reading `/sys` needs `CAP_TYPE_NAMESPACE` with `CAP_RIGHT_READ`, the same
+right every file read needs, so a program the kernel gives no filesystem
+access reads nothing there. Within the process table the rule is:
+
+* a process always sees its own `/sys/proc/<pid>` — listing `/sys/proc`
+  includes it and the visibility filter never hides it;
+* any other process appears when the reader holds `CAP_TYPE_NAMESPACE`
+  `READ`.
+
+`fs/sysdata.ritz` applies the filter with the reader's pid, so the guarantee
+holds inside the tree: a process is never hidden from itself, whatever its
+other rights. Reaching `/sys` at all still needs the namespace `READ` the
+syscall layer checks, as every file read does.
+
+## Examples
+
+```text
+$ cat /sys/proc/1/name
+init
+$ ls /sys/pci
+0000:00:03.0
+0000:00:04.0
+$ cat /sys/pci/0000:00:04.0/driver
+netd
+$ ps
+PID	PPID	STATE	NAME
+1	0	RUNNING	init
+2	1	RUNNING	rzsh
+$ cat /sys/klog          # the whole kernel log, as dmesg
+```
+
+`/bin/ps` (`projects/indium/user/ps.ritz`) is `/sys/proc` walked with
+`open`, `getdents64` and `read`.

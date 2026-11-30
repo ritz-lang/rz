@@ -1049,6 +1049,24 @@ check() {
         seat_checks "$SERIAL"
         busy_checks "$name" "$SERIAL"
         restart_checks "$SERIAL"
+        # /sys/pci names the device's bound driver (AGAST #5096): on a
+        # translating boot the ring NIC is netd's, so `cat
+        # /sys/pci/<addr>/driver` reads netd. sys_test prints it with the
+        # vendor ID, which separates virtio-net (0x1af4) from e1000e
+        # (0x8086).
+        local want
+        if [ "$nic" = e1000e ]; then
+            want="\\[sys_test\\] pci .* driver netd vendor 0x8086"
+        else
+            want="\\[sys_test\\] pci .* driver netd vendor 0x1af4"
+        fi
+        if grep -aqE "$want" "$SERIAL"; then
+            echo "PASS: /sys/pci reports the ring NIC's driver as netd"
+        else
+            grep -a "\[sys_test\]" "$SERIAL" | head -3
+            echo "FAIL: /sys/pci did not report the ring NIC's driver as netd"
+            rc=1
+        fi
     fi
     if grep -aq "ALL TESTS PASSED" "$SERIAL"; then
         echo "PASS: init Tier-1 suite: ALL TESTS PASSED"
