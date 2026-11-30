@@ -97,7 +97,9 @@ def test_tools_budget_uses_the_same_reference_workload_as_ritz0():
 # ~792 raw / 0.487 = ~1,627 normalised, and this cap would have caught it).
 MEASURED_SUITE_CPU_S = 1336.6
 # Collected with this ticket's tests: `pytest --collect-only -q tools/`.
-MEASURED_TESTS = 3438
+# 2026-11-30: 3,629 on train tip 87600287dfae, when Aaron raised the cap to
+# 3,800 (tools_budget.toml).
+MEASURED_TESTS = 3629
 # The costliest file is test_cas_harness_and_inprocess_units.py, an in-process
 # compile cost of 153.5 raw / 0.487 = 315.2 normalised CPU-s.  The default
 # must clear it; test_ci_msix_boot.py, the file #5059 cut, reads 55.6.
