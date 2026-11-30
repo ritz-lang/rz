@@ -26,13 +26,14 @@ THE TESTS
 
   * registered: the monomorphised enum's field is the instance, `Box$i64`,
     and that instance's payload is `i64`.
-  * option_struct_payload: the ticket's program, built and run by ritz0.  The
+  * generic_enum_payload: the same, for a generic enum whose payload names an
+    instance only after its type parameter is substituted (`Holder<i64>`'s
+    `H(Box<T>)` names `Box<i64>`).
+  * option_struct_payload: the reported program, built and run by ritz0.  The
     `Some("f")` payload is an `Option<StrView>`; the method reading the next
     field (`run.count`) must see 3, not 0 from the 32-byte `Option<SplitPair>`
     layout it used to resolve to.
 """
-
-from pathlib import Path
 
 import pytest
 
@@ -40,8 +41,6 @@ import ritz_ast as rast
 from monomorph import monomorphize
 from parser import parse
 from test_ritz1_builtin_struct_shadow import _run_pkg
-
-RITZ_ROOT = Path(__file__).resolve().parents[2]
 
 BOX = """\
 enum Box<T>

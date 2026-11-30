@@ -297,10 +297,9 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
                 self._visit_type(field_type)
         elif isinstance(item, rast.EnumDef):
             # A generic type named only as an enum payload (`Func(Box<i64>)`)
-            # is an instance like a struct's field: unvisited, the rewrite
-            # kept the bare `Box` and dropped the arguments (AGAST #5341).
-            # Skip generic enums, as for structs above: a payload naming a
-            # type parameter is an instance only once a specialization
+            # is an instance like a struct's field, so visit it too.  Skip
+            # generic enums, as for structs above: a payload naming a type
+            # parameter is an instance only once a specialization
             # substitutes it.
             if item.is_generic():
                 return
@@ -744,7 +743,7 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
                 # instance (`Holder<T>`'s `H(Box<T>)`) is one only once T is
                 # substituted; register `Box<i64>` before Holder$i64's
                 # payload is mangled, or it keeps the template name and
-                # drops its arguments (AGAST #5341).
+                # drops its arguments.
                 self._register_enum_payload_instances(generic_def, mapping, struct_manglings)
                 subst = TypeSubstitution(mapping, struct_manglings)
                 specialized = self._specialize_enum(generic_def, mangled_name, subst)
