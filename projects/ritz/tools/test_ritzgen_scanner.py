@@ -56,7 +56,7 @@ def test_keyword_lookup_compares_the_whole_word(tmp_path):
     """`lexer_keyword` checks length first, so `fn` never matches `fnord`."""
     src = _scan_source(tmp_path, GRAMMAR.read_text())
     assert re.search(
-        r'    if n == 2\n(?:.*\n)*?        if c0 == 102 and lexer_same\(p, c"fn", 2\) == 1\n'
+        r'    if n == 2\n(?:.*\n)*?        if c0 == 102 and lexer_same\(p, c"fn", 2\)\n'
         r"            return TOK_FN",
         src,
     )

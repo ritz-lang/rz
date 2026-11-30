@@ -40,7 +40,7 @@ import ritzlib.str     # memset
 import ast
 import ast_helpers
 import diag
-import ast_query   # name_eq & co., off emitter_core (AGAST #3513)
+import ast_query   # query helpers, off emitter_core (AGAST #3513)
 import sema
 import sema_type
 import bool_check     # sbk_method_def, sbk_global
@@ -137,7 +137,7 @@ fn rl_local_idx(sm: *Sema, name_sv: StrView) -> Option<i32>
     var i: i32 = (sm.scope.len() as i32) - 1
     while i >= 0
         let v: *SemaVar = sm.scope.get_ptr(i as i64)
-        if name_eq(v.name, name_sv) == 1
+        if v.name.eq(name_sv)
             return Some(i)
         i = i - 1
     None
@@ -181,7 +181,7 @@ fn rl_root(sm: *Sema, e0: *Expr) -> Option<i32>
         let base: SemaTy = match rs_loan_ty(sm, e.left)
             Some(t) => t
             None => return None
-        if ref_is_pointer(base.kind) == 1
+        if ref_is_pointer(base.kind)
             return None
         if e.kind == ExprKind.Index
             if e.right == null or e.right.kind == ExprKind.Range
@@ -207,18 +207,18 @@ fn rl_depth(e0: *Expr) -> i32
 
 # Two steps are the same: one field, or any two indexes, or two `*` steps.  A `*`
 # step overlaps any own field of its root, which may re-aim it (R17 rule 6).
-fn rl_step_eq(a: *Expr, b: *Expr) -> i32
+fn rl_step_eq(a: *Expr, b: *Expr) -> bool
     if df_deref_step_recv(a) != null or df_deref_step_recv(b) != null
-        return 1
+        return true
     if a.kind != b.kind
-        return 0
+        return false
     if a.kind == ExprKind.Index
-        return 1
-    name_eq(a.ident, b.ident)
+        return true
+    a.ident.eq(b.ident)
 
 # Do places `a0` and `b0`, of one root, overlap: is one's path a prefix of the
 # other's?  Trim the longer to the shorter's length, then compare step by step.
-fn rl_overlap(a0: *Expr, b0: *Expr) -> i32
+fn rl_overlap(a0: *Expr, b0: *Expr) -> bool
     var a: *Expr = a0
     var b: *Expr = b0
     var da: i32 = rl_depth(a)
@@ -230,12 +230,12 @@ fn rl_overlap(a0: *Expr, b0: *Expr) -> i32
         b = rl_up(b)
         db = db - 1
     while da > 0
-        if rl_step_eq(a, b) == 0
-            return 0
+        if not rl_step_eq(a, b)
+            return false
         a = rl_up(a)
         b = rl_up(b)
         da = da - 1
-    1
+    true
 
 # The loan a new borrow of `place` on local `root` (`mutable` or not) conflicts
 # with, or null: an overlapping mutable loan first, else, for a mutable borrow, an
@@ -245,7 +245,7 @@ fn rl_conflict(root: i32, place: *Expr, mutable: i32) -> *RefLoan
     var shared: *RefLoan = null
     for i in 0..RL_COUNT
         let l: *RefLoan = loans + i
-        if l.root == root and rl_overlap(l.place, place) == 1 and (l.outer == 0 or rl_depth(place) <= rl_depth(l.place))
+        if l.root == root and rl_overlap(l.place, place) and (l.outer == 0 or rl_depth(place) <= rl_depth(l.place))
             if l.mutable == 1
                 return l
             if shared == null
@@ -278,14 +278,14 @@ fn rl_eprint_place(e: *Expr)
 # 1 for a write and 2 for a move (LARB R57: moving a place conflicts with a
 # live `@` of an overlapping one, as a mutable borrow does).  1 if there's no
 # conflict, so the borrow can be lent; 0 otherwise.
-fn rl_use(sm: *Sema, line: i32, col: i32, root: i32, place: *Expr, mutable: i32, what: i32) -> i32
+fn rl_use(sm: *Sema, line: i32, col: i32, root: i32, place: *Expr, mutable: i32, what: i32) -> bool
     if root < 0
-        return 0
+        return false
     let l: *RefLoan = rl_conflict(root, place, mutable)
     if l == null
-        return 1
+        return true
     if line == RL_LAST_LINE and col == RL_LAST_COL
-        return 0
+        return false
     RL_LAST_LINE = line
     RL_LAST_COL = col
     diag_error_at(sema_file(sm), diag_span(line, col))
@@ -308,7 +308,7 @@ fn rl_use(sm: *Sema, line: i32, col: i32, root: i32, place: *Expr, mutable: i32,
         eprints("` is already borrowed as mutable\n")
     else
         eprints("` is already borrowed as immutable\n")
-    0
+    false
 
 # LARB R57 (AGAST #3473): a move of the place `place` is refused while a live
 # loan of an overlapping place is held, as a mutable borrow of it would be.
@@ -319,22 +319,22 @@ pub fn ref_loan_move_conflict(sm: *Sema, place: *Expr) -> i32
     let root: i32 = rl_root(sm, place).unwrap_or(-1)
     if root < 0
         return 0
-    (rl_use(sm, place.span.line, place.span.col, root, place, 1, 2) == 0) as i32
+    (not rl_use(sm, place.span.line, place.span.col, root, place, 1, 2)) as i32
 
 # --- Borrows -----------------------------------------------------------------------
 
 # A place (a local, a field or an element) passed bare into the `:&` param `p` is
 # an `@&` of it (#2335, R11a).  A pointer into a `:& U` isn't a place of `U`: it
 # passes what it points at.  As ritz0's MoveChecker._check_place_borrow.
-fn rl_lends_place(sm: *Sema, a: *Expr, p: *Param) -> i32
+fn rl_lends_place(sm: *Sema, a: *Expr, p: *Param) -> bool
     if a.kind != ExprKind.Ident and a.kind != ExprKind.Member and a.kind != ExprKind.Index
-        return 0
+        return false
     match rs_ty(sm, a)
         Some(t) =>
-            if ref_is_pointer(t.kind) == 1 and p.param_pointee_type != TypeKind.Ptr
-                return 0
+            if ref_is_pointer(t.kind) and p.param_pointee_type != TypeKind.Ptr
+                return false
         None => pass
-    1
+    true
 
 # 1 when param `p`, the first of fn `f`, lends its argument as a `:&` one does.
 # AGAST #3278: a free call of a method taking `self:& C` (typed, or bare in a
@@ -343,7 +343,7 @@ fn rl_lends_place(sm: *Sema, a: *Expr, p: *Param) -> i32
 pub fn rl_param_lends(sm: *Sema, f: *FnDef, p: *Param) -> i32
     if p.is_borrow == 1
         return 1
-    if p != f.params or param_is_self(p) == 0 or p.is_self_borrow == 0
+    if p != f.params or not param_is_self(p) or p.is_self_borrow == 0
         return 0
     if p.param_type == TypeKind.MutRef and p.param_type_name.len > 0
         return 1
@@ -361,9 +361,9 @@ fn rl_args(sm: *Sema, a0: *Expr, f: *FnDef, p0: *Param)
     var p: *Param = p0
     while a != null
         if p != null
-            if rl_param_lends(sm, f, p) == 1 and rl_lends_place(sm, a, p) == 1
+            if rl_param_lends(sm, f, p) == 1 and rl_lends_place(sm, a, p)
                 let root: i32 = rl_root(sm, a).unwrap_or(-1)
-                if rl_use(sm, a.span.line, a.span.col, root, a, 1, 0) == 1
+                if rl_use(sm, a.span.line, a.span.col, root, a, 1, 0)
                     rl_add(root, a, 1, RL_ARG)
             p = p.next
         rl_walk(sm, a)
@@ -386,7 +386,7 @@ fn rl_receiver(sm: *Sema, e: *Expr, p: *Param)
     let t: SemaTy = match rs_ty(sm, e.left)
         Some(found) => found
         None => return
-    if ref_is_pointer(t.kind) == 1
+    if ref_is_pointer(t.kind)
         return
     rl_use(sm, e.left.span.line, e.left.span.col, rl_root(sm, e.left).unwrap_or(-1), e.left, 1, 0)
 
@@ -410,7 +410,7 @@ fn rl_walk(sm: *Sema, e: *Expr)
     let k: ExprKind = e.kind
     match k
         ExprKind.Call =>
-            if e.func_name.len == 6 and name_eq(e.func_name, "sizeof") == 1
+            if e.func_name.len == 6 and e.func_name.eq("sizeof")
                 return
             # AGAST #3015: `S_deref(@b)` made for `b.f` (R17) is a step of the
             # place `b.f`, which the borrow it's in is of; it lends nothing itself.
@@ -448,7 +448,7 @@ fn rl_walk(sm: *Sema, e: *Expr)
                 # the arguments lend nothing, as in ritz0.
                 mp = m.params
                 rl_receiver(sm, e, mp)
-                if mp != null and name_eq(mp.name, "self") == 1
+                if mp != null and mp.name.eq("self")
                     mp = mp.next
                 else
                     mp = null
@@ -468,7 +468,7 @@ fn rl_walk(sm: *Sema, e: *Expr)
                 if e.op == OpKind.AddrMut
                     mutable = 1
                 let root: i32 = rl_root(sm, e.operand).unwrap_or(-1)
-                if rl_use(sm, e.span.line, e.span.col, root, e.operand, mutable, 0) == 1 and RL_IN_ARGS > 0
+                if rl_use(sm, e.span.line, e.span.col, root, e.operand, mutable, 0) and RL_IN_ARGS > 0
                     rl_add(root, e.operand, mutable, RL_ARG)
             rl_walk(sm, e.operand)
         ExprKind.Binary | ExprKind.Index | ExprKind.Range =>
@@ -492,7 +492,7 @@ fn rl_index_step(sm: *Sema, e: *Expr)
     if st.addr == 1
         # `@m[k]` / `@&m[k]`, as the `@x` of rl_walk.
         let mutable: i32 = (st.use == SI_USE_ADDR_MUT) as i32
-        if rl_use(sm, e.span.line, e.span.col, root, st.place, mutable, 0) == 1 and RL_IN_ARGS > 0
+        if rl_use(sm, e.span.line, e.span.col, root, st.place, mutable, 0) and RL_IN_ARGS > 0
             rl_add(root, st.place, mutable, RL_ARG)
     else if st.use == SI_USE_ASSIGN or st.use == SI_USE_COMPOUND
         rl_use(sm, st.at.line, st.at.col, root, st.place, 1, 1)
