@@ -1784,6 +1784,10 @@ fn get_member_pointee_type(s: *EmitterState, e: *Expr) -> TypeKind
         return TypeKind.U8
     return exact
 
+# True for a pointee kind whose store/load width is known.
+fn is_scalar_pointee(t: TypeKind) -> bool
+    ty_int_in(t, 8, 64) == 1 or ty_is_float(t) == 1 or t == TypeKind.Bool
+
 # Like get_member_pointee_type but returns TypeKind.Void (0) rather than
 # guessing TypeKind.U8 when the field's pointee type is not recorded.
 pub fn get_member_pointee_type_exact(s: *EmitterState, e: *Expr) -> TypeKind
@@ -1806,21 +1810,15 @@ pub fn get_member_pointee_type_exact(s: *EmitterState, e: *Expr) -> TypeKind
     # — `nfa.state_trans_offset` is `*i32`; reading it as i8
     # gave bogus offsets and the lexer matched no patterns.
     if field != null and field.field_type == TypeKind.Ptr
-        let pe: TypeKind = field.array_elem_type
-        if ty_int_in(pe, 8, 16) == 1
-            return pe
-        if ty_int_in(pe, 32, 64) == 1
-            return pe
-        # AGAST #2053: a `*f32` / `*f64` / `*bool` field.  These fell to
-        # the unknown case, so `*r.p` loaded `i8` (the u8 guess) and
-        # `*r.p = v` stored `i64 %double`.
-        if pe == TypeKind.F32 or pe == TypeKind.F64 or pe == TypeKind.Bool
-            return pe
-        # Pointee not recorded — e.g. `data: *T` in a
-        # monomorphised generic, where the substituted field
-        # carries no array_elem_type.  Report "unknown" and let
-        # the caller decide; get_member_pointee_type still
-        # guesses u8 for the load paths that relied on it.
+        # `array_elem_type` is where make_ptr_prim_field records a written
+        # pointer's pointee (NFA's *i64 indices, Vec$T data, ...); a
+        # substituted `v: T` field at T = `*i32` records it in ptr_pointee.
+        if is_scalar_pointee(field.array_elem_type)
+            return field.array_elem_type
+        if is_scalar_pointee(field.ptr_pointee)
+            return field.ptr_pointee
+        # Pointee not recorded.  Report "unknown" and let the caller decide;
+        # get_member_pointee_type still guesses u8 for load paths.
         return TypeKind.Void
     # `data: *T` of a monomorphised `Vec<T>` at T = `*E` is the `**E` field:
     # its slot holds a pointer, so its pointee is a pointer.  Unknown, a store
@@ -1869,6 +1867,10 @@ pub fn get_deref_store_type(s: *EmitterState, ptr_expr: *Expr) -> TypeKind
         ExprKind.Binary =>
             # `*(base + i) = v` — the slot width comes from `base`.
             let base: *Expr = find_base_expr(ptr_expr)
+            # `*(@a[i] + k)`: the base's own pointee, as the load path reads it.
+            let off_pt: TypeKind = inline_deref_scalar_pointee(s, base)
+            if off_pt != TypeKind.Void
+                return off_pt
             match base.kind
                 ExprKind.Ident =>
                     let blpt: TypeKind = find_local_pointee_type(s, base.ident)
@@ -1881,13 +1883,94 @@ pub fn get_deref_store_type(s: *EmitterState, ptr_expr: *Expr) -> TypeKind
                 ExprKind.Member =>
                     return get_member_pointee_type_exact(s, base)
                 _ => pass
+            # `*(b[i] + k)` with `b: [N]**T`: the slot is the `*T` b[i]
+            # points at, one level below b[i]'s own pointer depth.
+            let levels: i32 = ptr_levels_of(s, base).levels
+            if levels >= 2
+                if levels >= 3
+                    return TypeKind.PtrPtr
+                return TypeKind.Ptr
             # AGAST #1815: `*(*(pp + i) + k) = v`.
             return deref_ptr_ptr_elem_type(s, base)
         ExprKind.Unary =>
             # AGAST #1815: `**pp = v`.
             return deref_ptr_ptr_elem_type(s, ptr_expr)
+        ExprKind.Call | ExprKind.Method =>
+            return call_deref_store_type(s, ptr_expr)
+        ExprKind.Cast =>
+            # `*(p as *T)`: the cast's pointee.  A single `*T` records it flat
+            # (`cast_ptr_kind`, a struct named by ident); a deeper `**T` keeps
+            # the immediate pointee in cast_pointee.
+            if ty_is_ptr(ptr_expr.type_kind) == 1
+                if ptr_expr.type_kind == TypeKind.Ptr
+                    return ptr_slot_flat(ptr_expr.cast_ptr_kind)
+                return ptr_expr.cast_pointee
+            return TypeKind.Void
         _ => pass
     return TypeKind.Void
+
+# The slot `*(f())` stores into, from the callee's substituted return: a
+# `-> **E` returns a `*E` (a pointer slot), a `-> *E` returns an `E` whose
+# primitive width is known here and whose struct name is
+# deref_pointee_struct_name's.  Void when the return names neither.
+fn call_deref_store_type(s: *EmitterState, call: *Expr) -> TypeKind
+    var fd: *FnDef = null
+    if call.kind == ExprKind.Call
+        fd = find_call_fn(s, call)
+    else
+        fd = method_call_def(s, call)
+    if fd == null
+        return TypeKind.Void
+    match fd.return_type
+        TypeKind.PtrPtr =>
+            return TypeKind.Ptr
+        TypeKind.Ptr | TypeKind.Ref | TypeKind.MutRef =>
+            return primitive_type_from_name(fd.return_type_name)
+        _ => pass
+    TypeKind.Void
+
+# The store kind a `kind`/`name` pair really names: a primitive spelled
+# through the struct slot after monomorphisation (`u16`) is that scalar.
+# TypeKind.Void stays "unknown".
+pub fn store_type_class(kind: TypeKind, name: StrView) -> TypeKind
+    if kind != TypeKind.Struct
+        return kind
+    let prim: TypeKind = ty_from_name(name)
+    if prim != TypeKind.Void
+        return prim
+    TypeKind.Struct
+
+# None when a store of the value (`val_kind`, `val_name`) into a slot whose
+# pointee is (`dst_kind`, `dst_name`) is type-identical, else why it is not.
+# TypeKind.Void is "unknown" on either side and never agrees.  A pointer and
+# an i64 agree: ritz1 holds a pointer as an i64 and converts at the store.
+pub fn store_type_mismatch(
+    dst_kind: TypeKind, dst_name: StrView,
+    val_kind: TypeKind, val_name: StrView
+) -> Option<StrView>
+    let dk: TypeKind = store_type_class(dst_kind, dst_name)
+    let vk: TypeKind = store_type_class(val_kind, val_name)
+    if dk == TypeKind.Void or vk == TypeKind.Void
+        return Some("the pointee type is unknown")
+    if dk == TypeKind.Struct or vk == TypeKind.Struct
+        if dk == TypeKind.Struct and vk == TypeKind.Struct
+            if dst_name.eq(val_name)
+                return None
+        return Some("the value's type is not the pointee's")
+    if ty_is_ptr(dk) == 1
+        if ty_is_ptr(vk) == 1 or ty_int_bits(vk) == 64
+            return None
+        return Some("a pointer slot holds a pointer")
+    if ty_is_ptr(vk) == 1
+        if ty_int_bits(dk) == 64
+            return None
+        return Some("a pointer value needs a pointer slot")
+    if dk == vk
+        return None
+    let dbits: i32 = ty_int_bits(dk)
+    if dbits > 0 and dbits == ty_int_bits(vk)
+        return None
+    Some("the value's width differs from the pointee's")
 
 # AGAST #4180: the struct a `(*p).m()` or `(p as @S).m()` receiver reaches,
 # as emit_expr_method's deref and cast arms (#2145, #4161) dispatch it, or
