@@ -42,7 +42,8 @@ HOSTED = ["-c", "-O2", "-fPIC", "-ffreestanding", "-fno-builtin"]
 # A small-PIC userland module's flags (freestanding_target): what rllvm takes.
 PIC = ["-c", "--target=x86_64-unknown-none", "-ffreestanding", "-fno-builtin",
        "-march=native", "-msha", "-fPIC"]
-# Harland's kernel modules: clang's until rllvm's frames fit 4 KiB stacks.
+# Harland's kernel modules: rllvm's since AGAST #5055 (within clang -O0's
+# size and boot-speed bar), with the exit-2 clang fallback.
 KERNEL = ["-c", "--target=x86_64-none-elf", "-ffreestanding", "-fno-builtin",
           "-march=native", "-msha", "-mcmodel=kernel", "-mno-red-zone"]
 # A `*-uefi` bin's modules (freestanding_target): COFF, the Win64 ABI.
@@ -225,14 +226,30 @@ def test_hosted_O2_stays_on_clang(build, fakes, tmp_path):
     assert [c["tool"] for c in fakes.calls()] == ["clang", "clang"]
 
 
-def test_kernel_model_stays_on_clang(build, fakes, tmp_path):
-    """rllvm's v1 frames overflowed harland's 4 KiB kernel stacks (AGAST
-    #4808): a kernel-model compile is clang's."""
+def test_kernel_model_goes_to_rllvm(build, fakes, tmp_path):
+    """Kernel-model code is within clang -O0's size and boot-speed bar
+    (AGAST #5055), so a kernel-model compile is rllvm's, with the flags clang
+    gets, unchanged."""
     ll, obj = _ll(tmp_path)
     assert build.compile_ll_to_obj(ll, obj, ll, KERNEL) is None
-    assert [c["tool"] for c in fakes.calls()] == ["clang"]
+    calls = fakes.calls()
+    assert [c["tool"] for c in calls] == ["rllvm"]
+    assert calls[0]["args"] == [*KERNEL, str(ll), "-o", str(obj)]
     import producers
-    assert set(producers.obj_identity(KERNEL)) == {"clang"}
+    assert set(producers.obj_identity(KERNEL)) == {"rllvm", "razm_lib", "clang"}
+
+
+def test_kernel_model_exit_2_falls_back_to_clang(build, fakes, tmp_path,
+                                                 monkeypatch, capsys):
+    """Outside rllvm's subset, a kernel-model file still compiles with clang
+    (AGAST #5055)."""
+    monkeypatch.setenv("FAKE_RLLVM_MODE", "unsupported")
+    ll, obj = _ll(tmp_path)
+    assert build.compile_ll_to_obj(ll, obj, ll, KERNEL) is None
+    calls = fakes.calls()
+    assert [c["tool"] for c in calls] == ["rllvm", "clang"]
+    assert calls[1]["args"] == calls[0]["args"]
+    assert "compiled by clang" in capsys.readouterr().err
 
 
 def test_uefi_goes_to_rllvm(build, fakes, tmp_path):

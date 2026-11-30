@@ -2,12 +2,14 @@
 links them (AGAST #4812).
 
 projects/razm/DESIGN.md "Cutover": an unoptimized `.ll` (the small-PIC
-and large profiles' modules, both `_start` shims, and a UEFI bin's modules)
-goes to rllvm, and a freestanding bin's `.s` goes to razm. They write
+and large profiles' modules, both `_start` shims, a kernel-model
+(`-mcmodel=kernel`) module, and a UEFI bin's modules) goes to rllvm, and a
+freestanding bin's `.s` goes to razm. They write
 relocatable ELF64 that the same linkers take, or for UEFI the COFF that
 lld-link takes (DESIGN "UEFI", AGAST #4983). A hosted module's `-O2` object
-stays on clang until rllvm optimizes (`is_optimized`), and a kernel-model one
-until its code is fast enough (`is_kernel`, AGAST #5055). Routing:
+stays on clang until rllvm optimizes (`is_optimized`). Kernel-model
+(`-mcmodel=kernel`) modules route to rllvm too: its code is within the
+kernel's size and boot-speed bar (AGAST #5055). Routing:
 
 * rllvm exit 0: its object is used.
 * rllvm exit 2: the input is outside rllvm's subset, which takes both
@@ -16,9 +18,8 @@ until its code is fast enough (`is_kernel`, AGAST #5055). Routing:
   same flags, after one line naming the file and the construct.
 * rllvm exit 1, a signal or a timeout: a build failure, with no fallback
   (AGAST #1731: an object failure is never silent).
-* An optimized (hosted `-O2`) compile and a kernel-model
-  (`-mcmodel=kernel`) one stay on clang. UEFI went to clang until rllvm
-  wrote COFF (AGAST #4983).
+* An optimized (hosted `-O2`) compile stays on clang. UEFI went to clang
+  until rllvm wrote COFF (AGAST #4983).
 
 The back-out switches are RITZ_OBJ_PRODUCER=clang (every `.ll` to clang)
 and RITZ_ASM_PRODUCER=as (every `.s` to `as --64`). razm has no per-file
@@ -147,24 +148,11 @@ def is_optimized(flags) -> bool:
     return any(flag in OPTIMIZED for flag in flags)
 
 
-def is_kernel(flags) -> bool:
-    """True for a kernel-model compile (harland's kernel, -mcmodel=kernel).
-    It stays on clang until rllvm's code is fast enough (AGAST #5055). Its
-    frames fit harland's 4 KiB kernel stacks since #4982 (values share
-    slots by liveness: 1.2x clang -O0's in total), but keeping every value
-    in memory makes its code ~3.6x clang -O0's in hot loops
-    (sha256_transform_soft: 1562 instructions against 438), and on GitHub's
-    runners the ritz1-built kernel's TCG boot stalled hashing its
-    initramfs."""
-    return "-mcmodel=kernel" in flags
-
-
 def routes_to_rllvm(flags) -> bool:
     """Whether a `.ll` compiled with `flags` goes to rllvm first: an
-    unoptimized, non-kernel compile (the small-PIC and large profiles, both
-    shims, UEFI's COFF), when RITZ_OBJ_PRODUCER does not say clang."""
-    return (obj_producer() == "rllvm"
-            and not is_optimized(flags) and not is_kernel(flags))
+    unoptimized compile (the small-PIC and large profiles, both shims, the
+    kernel model, UEFI's COFF), when RITZ_OBJ_PRODUCER does not say clang."""
+    return obj_producer() == "rllvm" and not is_optimized(flags)
 
 
 def unsupported_construct(stderr: str) -> str:
