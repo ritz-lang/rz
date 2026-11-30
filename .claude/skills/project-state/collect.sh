@@ -56,16 +56,19 @@ LAYERS = {
     # AGAST project 71 (epic #4781): the assembler, IR compiler and linker
     # that replace clang/lld for ELF builds. Its own row, so the compiler
     # row's kLOC stays comparable with reports before 2026-11-26.
-    "1b · Native toolchain": ["razm", "rllvm"],
+    "1b · Native toolchain": ["razm", "rllvm", "rld"],
     "2 · Kernel": ["harland"],
-    "3 · OS / userland": ["indium", "rzsh"],
+    "3 · OS / userland": ["indium", "rzsh", "ls"],
     "4 · Desktop": ["prism", "angelo", "iris"],
     # buddhafinger: AGAST project 72 (epic #4782), the editor.
-    "5 · Productivity": ["tempest", "lexis", "sage", "nexus", "buddhafinger"],
+    # deckard: our git. rythoz (Python) and z8 (JavaScript): language runtimes,
+    # here until P9/P10 get a row of their own.
+    "5 · Productivity": ["tempest", "lexis", "sage", "nexus", "buddhafinger",
+                         "deckard", "rythoz", "z8"],
     # builder: AGAST project 73 (epic #4783), the CI builder image (no .ritz).
     "Foundation · Server & infra": ["valet", "zeus", "spire", "http", "cryptosec",
                                     "squeeze", "mausoleum", "tome", "goliath",
-                                    "builder"],
+                                    "builder", "dns", "ssh"],
     "Not a layer (reviews/docs)": ["larb"],
 }
 # Paths that are tracked but are not live code (rz.toml [workspace.exclude]).
@@ -88,12 +91,32 @@ py_lines = collections.Counter()     # "ritz0" (the compiler M1.4 retires) / "to
 examples_lines = 0
 
 
+# Count lines in REF's blobs, not the local checkout: a worktree behind main
+# would otherwise report stale (or zero) counts for packages that landed.
+def _ref_line_counts():
+    wanted = [f for f in files if f.startswith("projects/")
+              and f.endswith((".ritz", ".py"))]
+    proc = subprocess.run(["git", "cat-file", "--batch"],
+                          input="".join(f"{REF}:{f}\n" for f in wanted).encode(),
+                          capture_output=True, check=True)
+    out, pos, counts = proc.stdout, 0, {}
+    for f in wanted:
+        nl = out.index(b"\n", pos)
+        header = out[pos:nl].split()
+        if header[-1] == b"missing":
+            pos = nl + 1
+            continue
+        size = int(header[2])
+        counts[f] = out[nl + 1:nl + 1 + size].count(b"\n")
+        pos = nl + 1 + size + 1
+    return counts
+
+
+_LINES = _ref_line_counts()
+
+
 def nlines(path):
-    try:
-        with open(path, "rb") as fh:
-            return fh.read().count(b"\n")
-    except FileNotFoundError:   # in origin/main but not this worktree
-        return 0
+    return _LINES.get(path, 0)
 
 
 for f in files:
@@ -116,9 +139,10 @@ for f in files:
 # gitignored) is not a layer, and reporting it as "unmapped" hides the real
 # signal: a package that landed in projects/ without a layer assignment.
 tracked_projects = {f.split("/")[1] for f in files if f.startswith("projects/")}
-projects = sorted(d for d in os.listdir("projects")
-                  if d in tracked_projects and os.path.isdir(f"projects/{d}")
-                  and not d.startswith("."))
+# Enumerate from REF's tree, not the local checkout: a planning worktree that
+# is behind main would otherwise drop packages that already landed there.
+projects = sorted(d for d in tracked_projects
+                  if f"projects/{d}" not in files and not d.startswith("."))
 mapped = {p for ps in LAYERS.values() for p in ps}
 layers = []
 for name, pkgs in LAYERS.items():
