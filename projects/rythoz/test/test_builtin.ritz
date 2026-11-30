@@ -8,11 +8,12 @@
 # through a buffer, and the sys state.
 
 import ritzlib.diff { split_lines }
+import ritzlib.float { parse_f64 }
 import ritzlib.fs { read_file }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
-import ritzlib.string { String, string_from_i64, string_new, string_with_cap }
+import ritzlib.string { String, string_new, string_with_cap }
 import ritzlib.strview { StrView }
 
 import lib.value { DictEntry, ObjKind, Value, ValueHeap, ValueError, obj_id }
@@ -31,7 +32,7 @@ import lib.builtin.iter {
     iter_arena_new, iter_of, map_of, next_or_stop, range_between, range_to,
     range_with_step, zip_of,
 }
-import lib.builtin.object { memory_error, value_len, value_repr, value_str }
+import lib.builtin.object { memory_error, value_repr, value_str }
 import lib.builtin.sys {
     BufferOutput, ExitRequest, Sys, TextOutput, buffer_output, exit_code,
     exit_request, exit_text, sys_new,
@@ -42,6 +43,7 @@ import lib.builtin.type {
 }
 
 const FIXTURE: StrView = "test/builtin/goldens.txt"
+const FIXTURE_ROWS: i64 = 130                # the rows the generator writes
 
 # The `n`th tab-separated field of a fixture row.
 fn field(line: StrView, n: i64) -> StrView
@@ -232,21 +234,26 @@ fn one_arg(value: Value) -> Vec<Value>
     let pushed: bool = args.push(value)
     args
 
-# Build a fixture operand: `@N` is the integer N, anything else is text.
+# A fixture operand: `@N` is the integer N, `%F` the float F, and anything
+# else is text with its escapes decoded.
 [[test_helper]]
 fn value_arg(h: @&ValueHeap, text: StrView) -> Value
     if text.starts_with("@")
         let number: i64 = match text.skip(1).parse_i64()
             Some(found) => found
-            None => 0
-        match h.int(number)
-            Ok(value) => value
+            None =>
+                assert false, "an @ operand is an integer"
+                0
+        return heap_value(h.int(number))
+    if text.starts_with("%")
+        let number: f64 = match parse_f64(text.skip(1))
+            Ok(found) => found
             Err(_) =>
-                assert false, "the integer operand allocates"
-                fallback_value()
-    else
-        let decoded: String = unescape(text)
-        heap_string(h, decoded.as_view())
+                assert false, "a % operand is a float"
+                0.0
+        return heap_value(h.float(number))
+    let decoded: String = unescape(text)
+    heap_string(h, decoded.as_view())
 
 [[test_helper]]
 fn int_call(h: @&ValueHeap, text: StrView, base: Option<i64>) -> Result<Value, PyError>
@@ -267,50 +274,51 @@ fn call_one(h: @&ValueHeap, value: Value, which: i64) -> Result<Value, PyError>
         3 => builtin_bool(h, @args)
         _ => builtin_len(h, @args)
 
-# Compare one call's outcome with a fixture row.
-[[test_helper]]
-fn check_result(h: @ValueHeap, result: Result<Value, PyError>, status: StrView, expected: StrView)
+# The outcome of the fixture's `op` called with `args`, or None for an op the
+# fixture should not name. `base` is the int_base row's radix.
+fn call_builtin(arena: @&IterArena, h: @&ValueHeap, op: StrView, args: @Vec<Value>, base: Option<i64>) -> Option<Result<Value, PyError>>
+    match op
+        "int" => Some(builtin_int(h, args, None))
+        "int_base" => Some(builtin_int(h, args, base))
+        "float" => Some(builtin_float(h, args))
+        "str" => Some(builtin_str(h, args))
+        "repr" => Some(builtin_repr(h, args))
+        "bool" => Some(builtin_bool(h, args))
+        "len" => Some(builtin_len(h, args))
+        "list" => Some(builtin_list(arena, h, args))
+        "tuple" => Some(builtin_tuple(arena, h, args))
+        "set" => Some(builtin_set(arena, h, args))
+        "dict" => Some(builtin_dict(arena, h, args))
+        _ => None
+
+# An outcome in the fixture's `<status> TAB <result>` form.
+fn outcome_text(h: @ValueHeap, result: Result<Value, PyError>) -> String
+    var out: String = string_new()
     match result
         Ok(value) =>
-            assert status.eq("ok"), "the fixture expects a value"
-            let text: String = render(h, value)
-            assert text.as_view().eq(expected), "the value matches CPython"
-        Err(reason) =>
-            assert not status.eq("ok"), "the fixture expects an error"
-            assert reason.kind().name().eq(status), "the exception class"
-            assert reason.text().eq(expected), "the exception text"
+            match value_repr(h, value)
+                Ok(text) => format_into(@&out, "ok\t{text.as_view()}")
+                Err(reason) => format_into(@&out, "unrenderable\t{reason.text()}")
+        Err(reason) => format_into(@&out, "{reason.kind().name()}\t{reason.text()}")
+    out
 
-# Run one fixture row.
-[[test_helper]]
-fn check_row(h: @&ValueHeap, line: StrView)
+# Run one fixture row. A row that mismatches prints itself and what Rythoz
+# gave, and returns false.
+fn check_row(arena: @&IterArena, h: @&ValueHeap, line: StrView) -> bool
     let op: StrView = field(line, 0)
-    let arg: StrView = field(line, 1)
-    let base_text: StrView = field(line, 2)
-    let status: StrView = field(line, 3)
-    let expected: StrView = field(line, 4)
-    let operand: Value = value_arg(h, arg)
-    if op.eq("len_str")
-        let length: i64 = match value_len(h, operand)
-            Ok(found) => found
-            Err(_) =>
-                assert false, "len() succeeds"
-                0
-        assert string_from_i64(length).eq(expected), "len matches CPython"
-        return
-    if op.eq("repr_str")
-        let text: String = render(h, operand)
-        assert text.as_view().eq(expected), "repr matches CPython"
-        return
-    let args: Vec<Value> = one_arg(operand)
-    if op.eq("int")
-        check_result(h, builtin_int(h, @args, None), status, expected)
-    else if op.eq("int_base")
-        let base: i64 = base_text.parse_i64().unwrap_or(0)
-        check_result(h, builtin_int(h, @args, Some(base)), status, expected)
-    else if op.eq("float")
-        check_result(h, builtin_float(h, @args), status, expected)
-    else
-        assert false, "the fixture names a known operation"
+    let args: Vec<Value> = one_arg(value_arg(h, field(line, 1)))
+    let result: Result<Value, PyError> = match call_builtin(arena, h, op, @args, field(line, 2).parse_i64())
+        Some(found) => found
+        None =>
+            print("builtin fixture: unknown op: {line}\n")
+            return false
+    let got: String = outcome_text(@*h, result)
+    var want: String = string_new()
+    format_into(@&want, "{field(line, 3)}\t{field(line, 4)}")
+    if got.eq(want.as_view())
+        return true
+    print("builtin fixture: {line}\n    rythoz: {got.as_view()}\n")
+    false
 
 # --------------------------------------------------------------------------
 # The registered namespace
@@ -900,11 +908,16 @@ fn test_builtin_fixture_matches_cpython() -> i32
             string_new()
     assert text.as_view().contains("CPython 3.15.2"), "the fixture names the pin"
     var store: ValueHeap = ValueHeap.new()
+    var arena: IterArena = iter_arena_new()
     var rows: i64 = 0
+    var failures: i64 = 0
     for line in split_lines(text.as_view())
         let row: StrView = if line.ends_with("\n") then line.take(line.len - 1) else line
-        if not blank(row)
-            check_row(@&store, row)
-            rows += 1
-    assert rows == 51, "every fixture row ran"
+        if blank(row)
+            continue
+        rows += 1
+        if not check_row(@&arena, @&store, row)
+            failures += 1
+    assert rows == FIXTURE_ROWS, "every fixture row ran"
+    assert failures == 0, "every fixture row matches CPython"
     0

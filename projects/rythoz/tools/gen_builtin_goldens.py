@@ -6,13 +6,14 @@ messages and conversions this fixture records are unchanged since 3.12, the
 oldest interpreter the tool accepts, and the generating version is written in
 the header.
 
-Each row is
+Each row is one call of a builtin with one argument:
 
     <op> TAB <arg> TAB <base> TAB <status> TAB <result>
 
-`arg` is text, or `@N` for the integer N; a backslash, newline or tab in the
-text is written as its two-character escape so each row stays one line of
-five fields. `base` is an integer for `int_base` and empty otherwise.
+`op` is the builtin called (`int_base` is `int` with an explicit base). `arg`
+is text, `@N` for the integer N or `%F` for the float F; a backslash, newline
+or tab in text is written as its two-character escape so each row stays one
+line of five fields. `base` is an integer for `int_base` and empty otherwise.
 `status` is `ok` or the exception class name. `result` is `repr(value)` for a
 success and `str(exception)` for a failure. The test that consumes it is
 test/test_builtin.ritz; run this from the package directory:
@@ -27,6 +28,19 @@ PIN = "3.15.2"
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "test" / "builtin" / "goldens.txt"
 
+CALLS = {
+    "int": int,
+    "float": float,
+    "str": str,
+    "repr": repr,
+    "bool": bool,
+    "len": len,
+    "list": list,
+    "tuple": tuple,
+    "set": set,
+    "dict": dict,
+}
+
 rows = []
 
 
@@ -35,65 +49,81 @@ def escape(text):
     return text.replace("\\", "\\\\").replace("\n", "\\n").replace("\t", "\\t")
 
 
+def operand(arg):
+    """The Python value an `arg` field stands for."""
+    if arg.startswith("@"):
+        return int(arg[1:])
+    if arg.startswith("%"):
+        return float(arg[1:])
+    return arg
+
+
 def add(op, arg, base, status, result):
     result = str(result)
     if "\t" in result or "\n" in result:
         sys.exit(f"gen_builtin_goldens: {op} {arg!r} gives a result with a tab or newline")
-    rows.append("\t".join([op, escape(str(arg)), str(base), status, result]))
-
-
-def fail(op, arg, base, exc):
-    add(op, arg, base, type(exc).__name__, str(exc))
+    rows.append("\t".join([op, escape(arg), str(base), status, result]))
 
 
 def outcome(op, arg, base, fn):
     try:
         add(op, arg, base, "ok", repr(fn()))
     except Exception as exc:  # noqa: BLE001 - the fixture records every error
-        fail(op, arg, base, exc)
+        add(op, arg, base, type(exc).__name__, str(exc))
+
+
+def call(op, args):
+    for arg in args:
+        outcome(op, arg, "", lambda arg=arg: CALLS[op](operand(arg)))
 
 
 def main():
     if sys.version_info < (3, 12):
         sys.exit("gen_builtin_goldens: CPython 3.12 or newer is required")
 
-    # int(text): decimal, whitespace, sign, prefixed, and bad literals.
-    for text in [
-        "0", "1", "42", "-17", "+5", "  7  ", "-0", "0x1f", "0X1F",
-        "0o17", "0b101", "-0x10", "z", "1.5", "", "  ",
-    ]:
-        outcome("int", text, "", lambda text=text: int(text))
+    # int(x): decimal text, whitespace, sign, underscores, prefixes that need
+    # base 0, bad literals, a value past i64, and floats truncated or refused.
+    call("int", [
+        "0", "1", "42", "-17", "+5", "  7  ", "-0", "010", "1_000", "1__0",
+        "_1", "1_", "0x1f", "0X1F", "0o17", "0b101", "-0x10", "z", "1.5", "",
+        "  ", "99999999999999999999", "@7", "%2.7", "%-2.7", "%1e20", "%nan",
+        "%inf",
+    ])
 
-    # int(text, base): each radix, the base bounds, and a non-string operand.
+    # int(text, base): each radix, the base bounds, prefixes under base 0 and
+    # a non-string operand.
     for text, base in [
-        ("101", 2), ("1f", 16), ("z", 36), ("Z", 36), ("2", 2),
-        ("10", 3), ("777", 8), ("10", 1), ("10", 37), ("0x1f", 0),
-        ("@3", 2),
+        ("101", 2), ("1f", 16), ("z", 36), ("Z", 36), ("2", 2), ("10", 3),
+        ("777", 8), ("10", 1), ("10", 37), ("0x1f", 0), ("0x1f", 16),
+        ("0b11", 0), ("-0o17", 0), ("010", 0), ("0", 0), ("1_0", 0), ("@3", 2),
     ]:
-        if text.startswith("@"):
-            value = int(text[1:])
-            outcome("int_base", text, base, lambda value=value, base=base: int(value, base))
-        else:
-            outcome("int_base", text, base, lambda text=text, base=base: int(text, base))
+        outcome("int_base", text, base,
+                lambda text=text, base=base: int(operand(text), base))
 
-    # float(text) and float(int): the numeric forms and bad text.
-    for text in [
-        "2.5", "1e3", "-0.0", "nan", "inf", "-inf", "  3.0  ", "abc", "",
-        "@1", "@0",
-    ]:
-        if text.startswith("@"):
-            value = int(text[1:])
-            outcome("float", text, "", lambda value=value: float(value))
-        else:
-            outcome("float", text, "", lambda text=text: float(text))
+    # float(x): the numeric forms, special values, underscores and bad text.
+    call("float", [
+        "2.5", "1e3", "-0.0", ".5", "5.", "1_0.5", "nan", "NaN", "+nan",
+        "inf", "-inf", "Infinity", "  3.0  ", "1e", "abc", "", "@1", "@0",
+        "%2.5",
+    ])
 
-    # len(text): code points, not bytes, and unicode text.
-    for text in ["", "a", "hello", "héllo", "日本語", "a\nb"]:
-        outcome("len_str", text, "", lambda text=text: len(text))
+    # str(x) and repr(x): text quoting and escapes, ints and floats.
+    texts = ["", "a", "a'b", 'a"b', "a'b\"c", "a\\b", "tab\ttab", "line\nbreak", "héllo"]
+    numbers = ["@0", "@-5", "%2.5", "%1e16", "%1e-5", "%-0.0", "%nan", "%inf", "%0.1"]
+    call("str", texts + numbers)
+    call("repr", texts + numbers)
 
-    # repr(text): CPython's quoting and escaping rules.
-    for text in ["", "a", "a'b", 'a"b', "a\\b", "tab\ttab", "héllo"]:
-        outcome("repr_str", text, "", lambda text=text: text)
+    # bool(x): falsy and truthy text and numbers.
+    call("bool", ["", "a", "@0", "@3", "%0.0", "%-0.0", "%0.5"])
+
+    # len(x): code points, not bytes, and a value with no length.
+    call("len", ["", "a", "hello", "héllo", "日本語", "a\nb", "@5", "%1.0"])
+
+    # Containers from one iterable. Set order is only stable for one element.
+    call("list", ["", "ab", "日本", "@5", "%1.0"])
+    call("tuple", ["", "a", "ab", "@5"])
+    call("set", ["", "aaa", "@5"])
+    call("dict", ["", "ab", "@5"])
 
     header = (
         "# The builtin namespace's differential fixture.\n"
@@ -102,10 +132,10 @@ def main():
         f"{sys.version.split()[0]}.\n"
         "# Regenerate with tools/gen_builtin_goldens.py. Each row is\n"
         "#   <op> TAB <arg> TAB <base> TAB <status> TAB <result>\n"
-        "# where `arg` is text (backslash, newline and tab escaped) or @N for\n"
-        "# the integer N, `base` is an integer for int_base and empty otherwise,\n"
-        "# `status` is ok or the exception class, and `result` is repr(value)\n"
-        "# or str(exception).\n"
+        "# where `op` is the builtin called, `arg` is text (backslash, newline\n"
+        "# and tab escaped), @N for the integer N or %F for the float F, `base`\n"
+        "# is an integer for int_base and empty otherwise, `status` is ok or the\n"
+        "# exception class, and `result` is repr(value) or str(exception).\n"
     )
     OUT.parent.mkdir(parents=True, exist_ok=True)
     OUT.write_text(header + "\n".join(rows) + "\n")
