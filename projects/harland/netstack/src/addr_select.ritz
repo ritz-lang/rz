@@ -1,0 +1,533 @@
+# netstack/addr_select.ritz - RFC 6724 source and destination address selection
+#
+# Given a destination and the source addresses a host has, section 5 of
+# RFC 6724 picks the source; given a list of destinations and a source list,
+# section 6 orders the destinations. Both are pure: the candidates carry
+# their scope, interface, label and flag data as values, the policy
+# table is an argument, and nothing here allocates, opens a socket or reads
+# a global.
+#
+# The policy table is the RFC's default table (section 2.1). A caller passes
+# extra rows to a `_with` function; a matching caller row takes precedence
+# over the default table, longest caller row first, so a configured table
+# adds rows rather than replacing it. A per-address `label` override, or a
+# destination's `precedence` override, beats the table for that address.
+#
+# Rule 5.5 of section 5 (a source in a prefix the next-hop advertised) is not
+# applied: the module carries no next-hop prefix information. Rule 7 of
+# section 6 is applied through the destination's `transition` flag, which a
+# caller sets for a destination reached through NAT64 or another transition.
+
+import ritzlib.cmp { Ordering }
+import ritzlib.net_addr { IpAddr, Ipv4Addr, Ipv6Addr }
+import ritzlib.option { Option }
+
+# RFC 4007 section 2.7 scope values, least to most global. The numeric values
+# are the wire values a multicast destination's low nibble carries.
+pub enum Scope: u8
+    InterfaceLocal = 1
+    LinkLocal = 2
+    AdminLocal = 4
+    SiteLocal = 5
+    OrganizationLocal = 8
+    Global = 14
+
+impl Scope
+    # The RFC 4007 numeric value of this scope.
+    pub fn value(self: Scope) -> u8
+        self as u8
+
+# Mobile IP registration state of a source address (RFC 6724 section 5 rule
+# 4). An address that is neither is the common, fixed case.
+pub enum Registration
+    NotMobile
+    Home
+    CareOf
+    HomeAndCareOf
+
+# One candidate source address and the facts the selection rules read.
+pub struct Source
+    addr: IpAddr
+    scope: Scope
+    interface: u32                  # the interface it is assigned to; 0 unknown
+    label: Option<u8>               # per-address policy override
+    registration: Registration
+    temporary: bool
+    deprecated: bool
+
+impl Source
+    # A source with the address's policy values and no flags set.
+    pub fn new(addr: IpAddr, scope: Scope, interface: u32) -> Source
+        Source {
+            addr: addr,
+            scope: scope,
+            interface: interface,
+            label: None,
+            registration: Registration.NotMobile,
+            temporary: false,
+            deprecated: false,
+        }
+
+# One candidate destination address and the facts the selection rules read.
+pub struct Destination
+    addr: IpAddr
+    scope: Scope
+    interface: u32                  # outgoing interface; 0 unknown
+    label: Option<u8>
+    precedence: Option<u8>
+    reachable: bool
+    transition: bool                # reached through NAT64 or another transition
+
+impl Destination
+    # A reachable destination with the address's policy values.
+    pub fn new(addr: IpAddr, scope: Scope) -> Destination
+        Destination {
+            addr: addr,
+            scope: scope,
+            interface: 0,
+            label: None,
+            precedence: None,
+            reachable: true,
+            transition: false,
+        }
+
+# One row of the policy table: the RFC 6724 section 2.1 longest-matching-
+# prefix lookup. The prefix is the IPv6 (or IPv4-mapped IPv6) form.
+pub struct PolicyEntry
+    prefix: [8]u16
+    prefix_len: u8
+    precedence: u8
+    label: u8
+
+# RFC 6724 section 2.1 default policy table. IPv4 uses its IPv4-mapped form,
+# so the `::ffff:0:0/96` row applies to it. The `::/0` row matches every
+# address; the search always takes the longest match.
+const DEFAULT_POLICY: [9]PolicyEntry = [
+    PolicyEntry { prefix: [0, 0, 0, 0, 0, 0, 0, 1], prefix_len: 128, precedence: 50, label: 0 },
+    PolicyEntry { prefix: [0, 0, 0, 0, 0, 0, 0, 0], prefix_len: 0, precedence: 40, label: 1 },
+    PolicyEntry { prefix: [0, 0, 0, 0, 0, 0xffff, 0, 0], prefix_len: 96, precedence: 35, label: 4 },
+    PolicyEntry { prefix: [0x2002, 0, 0, 0, 0, 0, 0, 0], prefix_len: 16, precedence: 30, label: 2 },
+    PolicyEntry { prefix: [0x2001, 0, 0, 0, 0, 0, 0, 0], prefix_len: 32, precedence: 5, label: 5 },
+    PolicyEntry { prefix: [0xfc00, 0, 0, 0, 0, 0, 0, 0], prefix_len: 7, precedence: 3, label: 13 },
+    PolicyEntry { prefix: [0, 0, 0, 0, 0, 0, 0, 0], prefix_len: 96, precedence: 1, label: 3 },
+    PolicyEntry { prefix: [0xfec0, 0, 0, 0, 0, 0, 0, 0], prefix_len: 10, precedence: 1, label: 11 },
+    PolicyEntry { prefix: [0x3ffe, 0, 0, 0, 0, 0, 0, 0], prefix_len: 16, precedence: 1, label: 12 },
+]
+
+const IPV6_GROUPS: i64 = 8
+const SITE_LOCAL_MASK: u16 = 0xffc0
+const SITE_LOCAL_PREFIX: u16 = 0xfec0
+const MULTICAST_SCOPE_MASK: u16 = 0x000f
+
+# The scope RFC 4007 section 3.1 assigns to `addr`: a multicast scope nibble,
+# link-local for fe80::/10, ::1, 127/8 and 169.254/16, site-local for the
+# deprecated fec0::/10, and global for everything else (unique local included).
+pub fn scope_of(addr: IpAddr) -> Scope
+    match addr
+        V4(v) =>
+            if v.is_link_local() or v.is_loopback()
+                LinkLocal
+            else
+                Global
+        V6(v) =>
+            if v.is_multicast()
+                multicast_scope(v)
+            else if v.is_link_local() or v.is_loopback()
+                LinkLocal
+            else
+                let first: u16 = v.segments()[0]
+                if (first & SITE_LOCAL_MASK) == SITE_LOCAL_PREFIX
+                    SiteLocal
+                else
+                    Global
+
+fn multicast_scope(addr: Ipv6Addr) -> Scope
+    let nibble: u8 = (addr.segments()[0] & MULTICAST_SCOPE_MASK) as u8
+    match Scope.from(nibble)
+        Some(s) => s
+        None => Global
+
+# The sixteen-bit groups a policy lookup compares: an IPv4 address in its
+# IPv4-mapped IPv6 form (RFC 6724 section 2.2.1).
+fn addr_segments(addr: IpAddr) -> [8]u16
+    match addr
+        V4(v) => v.to_ipv4_mapped().segments()
+        V6(v) => v.segments()
+
+# Whether a policy prefix of `prefix_len` bits matches the address groups.
+fn prefix_matches(addr: [8]u16, prefix: [8]u16, prefix_len: u8) -> bool
+    var remaining: i64 = prefix_len as i64
+    for i in 0..IPV6_GROUPS
+        if remaining <= 0
+            return true
+        if remaining >= 16
+            if addr[i] != prefix[i]
+                return false
+            remaining -= 16
+        else
+            let mask: u16 = ((1 << remaining) - 1) as u16
+            let high: u16 = (mask << (16 - remaining)) as u16
+            return (addr[i] & high) == (prefix[i] & high)
+    true
+
+# The most specific row of `policies` that contains `addr`, or None.
+fn best_in(addr: IpAddr, policies: [PolicyEntry]) -> Option<PolicyEntry>
+    let groups: [8]u16 = addr_segments(addr)
+    var best: i64 = 0 - 1
+    var best_len: i64 = 0 - 1
+    for i in 0..policies.len
+        let entry: PolicyEntry = policies[i]
+        let inside: bool = prefix_matches(groups, entry.prefix, entry.prefix_len)
+        if inside and entry.prefix_len as i64 > best_len
+            best = i
+            best_len = entry.prefix_len as i64
+    if best < 0
+        None
+    else
+        Some(policies[best])
+
+# The most specific row of the default table that contains `addr`. The
+# `::/0` row guarantees a match.
+fn default_lookup(addr: IpAddr) -> PolicyEntry
+    let groups: [8]u16 = addr_segments(addr)
+    var best: PolicyEntry = DEFAULT_POLICY[0]
+    var best_len: i64 = 0 - 1
+    for entry in DEFAULT_POLICY
+        let inside: bool = prefix_matches(groups, entry.prefix, entry.prefix_len)
+        if inside and entry.prefix_len as i64 > best_len
+            best = entry
+            best_len = entry.prefix_len as i64
+    best
+
+# `addr`'s policy row: the caller's rows first, then the default table.
+fn lookup(addr: IpAddr, policies: [PolicyEntry]) -> PolicyEntry
+    match best_in(addr, policies)
+        Some(entry) => entry
+        None => default_lookup(addr)
+
+# The precedence the default policy table gives `addr`.
+pub fn precedence_of(addr: IpAddr) -> u8
+    default_lookup(addr).precedence
+
+# The label the default policy table gives `addr`.
+pub fn label_of(addr: IpAddr) -> u8
+    default_lookup(addr).label
+
+fn candidate_label(override_label: Option<u8>, addr: IpAddr, policies: [PolicyEntry]) -> u8
+    match override_label
+        Some(value) => value
+        None => lookup(addr, policies).label
+
+fn candidate_precedence(override_precedence: Option<u8>, addr: IpAddr,
+        policies: [PolicyEntry]) -> u8
+    match override_precedence
+        Some(value) => value
+        None => lookup(addr, policies).precedence
+
+# Whether two addresses are of one family. A source of another family cannot
+# serve a destination, so source selection ignores it.
+fn same_family(a: IpAddr, b: IpAddr) -> bool
+    match a
+        V4(_) =>
+            match b
+                V4(_) => true
+                V6(_) => false
+        V6(_) =>
+            match b
+                V4(_) => false
+                V6(_) => true
+
+# The number of leading bits two addresses share, of their IPv4-mapped IPv6
+# forms: the quantity RFC 6724 rule 8 of section 5 and rule 9 of section 6
+# compare.
+fn common_prefix_len(a: IpAddr, b: IpAddr) -> i64
+    let sa: [8]u16 = addr_segments(a)
+    let sb: [8]u16 = addr_segments(b)
+    var bits: i64 = 0
+    for i in 0..IPV6_GROUPS
+        let diff: u16 = sa[i] ^ sb[i]
+        if diff == 0
+            bits += 16
+            continue
+        for k in 0..16
+            let mask: u16 = (0x8000 >> k) as u16
+            if (diff & mask) != 0
+                return bits
+            bits += 1
+    bits
+
+fn is_both(registration: Registration) -> bool
+    match registration
+        HomeAndCareOf => true
+        NotMobile => false
+        Home => false
+        CareOf => false
+
+fn is_home_only(registration: Registration) -> bool
+    match registration
+        Home => true
+        NotMobile | CareOf | HomeAndCareOf => false
+
+fn is_care_of_only(registration: Registration) -> bool
+    match registration
+        CareOf => true
+        NotMobile | Home | HomeAndCareOf => false
+
+# RFC 6724 section 5 rule 4: an address that is both home and care-of beats
+# one that is not; a home-only address beats a care-of-only address. Any
+# other pair is equal.
+fn registration_preference(a: Registration, b: Registration) -> Ordering
+    if is_both(a) != is_both(b)
+        if is_both(a)
+            return Ordering.Less
+        return Ordering.Greater
+    if is_home_only(a) and is_care_of_only(b)
+        return Ordering.Less
+    if is_home_only(b) and is_care_of_only(a)
+        return Ordering.Greater
+    Ordering.Equal
+
+# RFC 6724 section 5, rules in order: Less when `a` is the better source for
+# `dest`, Greater when `b` is, Equal when every rule ties.
+fn compare_sources(dest: Destination, a: Source, b: Source, policies: [PolicyEntry]) -> Ordering
+    # Rule 1: prefer the destination's own address.
+    let aa: IpAddr = a.addr
+    let bb: IpAddr = b.addr
+    let dd: IpAddr = dest.addr
+    let a_same: bool = aa.equals(@dd)
+    let b_same: bool = bb.equals(@dd)
+    if a_same != b_same
+        if a_same
+            return Ordering.Less
+        return Ordering.Greater
+
+    # Rule 2: prefer the scope that matches the destination's.
+    let sa: u8 = a.scope.value()
+    let sb: u8 = b.scope.value()
+    let sd: u8 = dest.scope.value()
+    if sa < sb
+        if sa < sd
+            return Ordering.Greater
+        return Ordering.Less
+    else if sb < sa
+        if sb < sd
+            return Ordering.Less
+        return Ordering.Greater
+
+    # Rule 3: prefer a source that is not deprecated.
+    if a.deprecated != b.deprecated
+        if a.deprecated
+            return Ordering.Greater
+        return Ordering.Less
+
+    # Rule 4: prefer home addresses.
+    let home: Ordering = registration_preference(a.registration, b.registration)
+    if home != Ordering.Equal
+        return home
+
+    # Rule 5: prefer a source assigned to the outgoing interface.
+    if dest.interface != 0
+        let a_on: bool = a.interface == dest.interface
+        let b_on: bool = b.interface == dest.interface
+        if a_on != b_on
+            if a_on
+                return Ordering.Less
+            return Ordering.Greater
+
+    # Rule 6: prefer a source whose label matches the destination's.
+    let label: u8 = candidate_label(dest.label, dest.addr, policies)
+    let a_matches: bool = candidate_label(a.label, a.addr, policies) == label
+    let b_matches: bool = candidate_label(b.label, b.addr, policies) == label
+    if a_matches != b_matches
+        if a_matches
+            return Ordering.Less
+        return Ordering.Greater
+
+    # Rule 7: prefer a temporary source over a public one.
+    if a.temporary != b.temporary
+        if a.temporary
+            return Ordering.Less
+        return Ordering.Greater
+
+    # Rule 8: prefer the source sharing the longer prefix with the destination.
+    let a_prefix: i64 = common_prefix_len(a.addr, dest.addr)
+    let b_prefix: i64 = common_prefix_len(b.addr, dest.addr)
+    if a_prefix > b_prefix
+        return Ordering.Less
+    if b_prefix > a_prefix
+        return Ordering.Greater
+    Ordering.Equal
+
+# The best source for `dest`, as an index into `sources`, or None when no
+# source is of the destination's family. Ties keep the earlier candidate.
+pub fn select_source_with(dest: Destination, sources: [Source],
+        policies: [PolicyEntry]) -> Option<i64>
+    var best: i64 = 0 - 1
+    for i in 0..sources.len
+        if not same_family(sources[i].addr, dest.addr)
+            continue
+        if best < 0
+            best = i
+        else if compare_sources(dest, sources[i], sources[best], policies) == Ordering.Less
+            best = i
+    if best < 0
+        None
+    else
+        Some(best)
+
+# `select_source_with` against the default policy table.
+pub fn select_source(dest: Destination, sources: [Source]) -> Option<i64>
+    let none: [0]PolicyEntry = []
+    select_source_with(dest, sources, @none)
+
+# The source selected for `dest`, or None when no source of its family exists.
+fn source_of(dest: Destination, sources: [Source], policies: [PolicyEntry]) -> Option<Source>
+    match select_source_with(dest, sources, policies)
+        Some(i) => Some(sources[i])
+        None => None
+
+# RFC 6724 section 6, rules in order: Less when `a` precedes `b`, Greater
+# when `b` precedes `a`, Equal when every rule ties (so the caller keeps the
+# input order, rule 10).
+fn compare_destinations(a: Destination, b: Destination, sources: [Source],
+        policies: [PolicyEntry]) -> Ordering
+    let a_source: Option<Source> = source_of(a, sources, policies)
+    let b_source: Option<Source> = source_of(b, sources, policies)
+
+    # Rule 1: prefer a destination that can be used. A destination with no
+    # source of its family is unusable.
+    let a_usable: bool = match a_source
+        Some(_) => a.reachable
+        None => false
+    let b_usable: bool = match b_source
+        Some(_) => b.reachable
+        None => false
+    if a_usable != b_usable
+        if a_usable
+            return Ordering.Less
+        return Ordering.Greater
+    if not a_usable
+        return Ordering.Equal
+
+    let sa: Source = match a_source
+        Some(s) => s
+        None => return Ordering.Equal
+    let sb: Source = match b_source
+        Some(s) => s
+        None => return Ordering.Equal
+
+    # Rule 2: prefer a destination whose scope matches its source's.
+    let a_matches_scope: bool = a.scope.value() == sa.scope.value()
+    let b_matches_scope: bool = b.scope.value() == sb.scope.value()
+    if a_matches_scope != b_matches_scope
+        if a_matches_scope
+            return Ordering.Less
+        return Ordering.Greater
+
+    # Rule 3: prefer a destination whose source is not deprecated.
+    if sa.deprecated != sb.deprecated
+        if sa.deprecated
+            return Ordering.Greater
+        return Ordering.Less
+
+    # Rule 4: prefer a destination whose source is a home address.
+    let home: Ordering = registration_preference(sa.registration, sb.registration)
+    if home != Ordering.Equal
+        return home
+
+    # Rule 5: prefer a destination whose source label matches it.
+    let a_source_label: u8 = candidate_label(sa.label, sa.addr, policies)
+    let a_dest_label: u8 = candidate_label(a.label, a.addr, policies)
+    let b_source_label: u8 = candidate_label(sb.label, sb.addr, policies)
+    let b_dest_label: u8 = candidate_label(b.label, b.addr, policies)
+    let a_label_matches: bool = a_source_label == a_dest_label
+    let b_label_matches: bool = b_source_label == b_dest_label
+    if a_label_matches != b_label_matches
+        if a_label_matches
+            return Ordering.Less
+        return Ordering.Greater
+
+    # Rule 6: prefer the higher policy precedence.
+    let a_precedence: u8 = candidate_precedence(a.precedence, a.addr, policies)
+    let b_precedence: u8 = candidate_precedence(b.precedence, b.addr, policies)
+    if a_precedence > b_precedence
+        return Ordering.Less
+    if b_precedence > a_precedence
+        return Ordering.Greater
+
+    # Rule 7: prefer a natively reached destination over a transition one.
+    if a.transition != b.transition
+        if a.transition
+            return Ordering.Greater
+        return Ordering.Less
+
+    # Rule 8: prefer the smaller destination scope.
+    let a_scope: u8 = a.scope.value()
+    let b_scope: u8 = b.scope.value()
+    if a_scope < b_scope
+        return Ordering.Less
+    if b_scope < a_scope
+        return Ordering.Greater
+
+    # Rule 9: among one family, prefer the longer shared prefix with the
+    # destination's source.
+    if same_family(a.addr, b.addr)
+        let a_prefix: i64 = common_prefix_len(sa.addr, a.addr)
+        let b_prefix: i64 = common_prefix_len(sb.addr, b.addr)
+        if a_prefix > b_prefix
+            return Ordering.Less
+        if b_prefix > a_prefix
+            return Ordering.Greater
+
+    # Rule 10: no rule decided; the caller keeps the input order.
+    Ordering.Equal
+
+# The preferred destination, as an index into `dests`, or None for an empty
+# list. Ties keep the earlier candidate.
+pub fn select_destination_with(dests: [Destination], sources: [Source],
+        policies: [PolicyEntry]) -> Option<i64>
+    var best: i64 = 0 - 1
+    for i in 0..dests.len
+        if best < 0
+            best = i
+        else if compare_destinations(dests[i], dests[best], sources, policies) == Ordering.Less
+            best = i
+    if best < 0
+        None
+    else
+        Some(best)
+
+# `select_destination_with` against the default policy table.
+pub fn select_destination(dests: [Destination], sources: [Source]) -> Option<i64>
+    let none: [0]PolicyEntry = []
+    select_destination_with(dests, sources, @none)
+
+# True when destination `a` is ordered before `b`.
+fn ordered_before(a: Destination, b: Destination, sources: [Source],
+        table: [PolicyEntry]) -> bool
+    compare_destinations(a, b, sources, table) == Ordering.Less
+
+# Write the indexes of `dests` into `out`, best first, and return how many.
+# The order is stable: equal destinations keep their input order (rule 10).
+# `out` must hold at least `dests.len` entries; extra ones are untouched.
+pub fn order_destinations_with(dests: [Destination], sources: [Source],
+        out: [i64], policies: [PolicyEntry]) -> i64
+    var n: i64 = 0
+    for i in 0..dests.len
+        if n >= out.len
+            break
+        var j: i64 = n
+        while j > 0
+            let previous: i64 = out[j - 1]
+            if not ordered_before(dests[i], dests[previous], sources, policies)
+                break
+            out[j] = previous
+            j -= 1
+        out[j] = i
+        n += 1
+    n
+
+# `order_destinations_with` against the default policy table.
+pub fn order_destinations(dests: [Destination], sources: [Source], out: [i64]) -> i64
+    let none: [0]PolicyEntry = []
+    order_destinations_with(dests, sources, out, @none)
