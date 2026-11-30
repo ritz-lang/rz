@@ -1,12 +1,14 @@
 #!/bin/bash
 # z8's ported sage corpus gate (epic #5183).
 #
-# The 174 cases in test/js/ are sage's tests ported to end-to-end JavaScript,
-# with expected stdout/exit/stderr generated under the pinned Node 22 LTS
-# (test/js/README.md). z8 does not run scripts yet, so every case is a tracked
-# expected failure, listed by name: green now means "all still failing for the
-# expected reason", not "JavaScript works". An unexpected pass (XPASS) fails
-# this gate so the case is promoted the moment the engine makes it true.
+# The 172 cases in test/js/ are the sage tests that belong to z8, ported to
+# end-to-end JavaScript; sage's two float.ritz tests moved to F1's ritzlib
+# suite, so together the 174 are ported. Expectations were generated under
+# the pinned Node 22 LTS (test/js/README.md). z8 does not run scripts yet, so
+# every case is a tracked expected failure, listed by name: green now means
+# "all still failing for the expected reason", not "JavaScript works". An
+# unexpected pass (XPASS) fails this gate so the case is promoted the moment
+# the engine makes it true.
 #
 # RITZ_REF_NODE=/path/to/node re-runs every case against the reference and
 # fails if an expectation has drifted. An unset or missing reference is a
@@ -16,7 +18,7 @@ cd "$(dirname "$0")"
 
 BIN=build/debug/z8
 CASES=test/js
-TOTAL_WANT=174
+TOTAL_WANT=172
 
 if [ ! -x "$BIN" ]; then
     echo "FAIL: $BIN not built; run ../../rz build z8" >&2
@@ -103,7 +105,7 @@ if [ "$node_state" = running ]; then
 else
     echo "node reference: SKIPPED ($node_skipped cases; RITZ_REF_NODE unset; expectations from node v22.23.5)"
 fi
-echo "sage corpus: $total ported cases, $expected_fail tracked expected failures (#5183), $xpass XPASS"
+echo "sage corpus: $total cases here (+2 in F1's float suite), $expected_fail tracked expected failures (#5183), $xpass XPASS"
 
 [ "$missing" -eq 0 ] || { echo "FAIL: $missing case(s) missing .out" >&2; exit 1; }
 [ "$node_bad" -eq 0 ] || { echo "FAIL: $node_bad expectation(s) drifted from the reference" >&2; exit 1; }

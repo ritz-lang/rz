@@ -1,9 +1,12 @@
 # z8's ported sage corpus
 
-The 174 tests in `projects/sage/test/` (`test_lexer.ritz` 29,
-`test_parser.ritz` 66, `test_interp.ritz` 79) ported to z8's first
-regression corpus, per `docs/DESIGN.md` section 8.2. Sage is frozen, not
-deleted; every case here names its sage test in a first-line comment.
+The 172 tests in `projects/sage/test/` that belong to z8 (`test_lexer.ritz`
+27 of 29, `test_parser.ritz` 66, `test_interp.ritz` 79) ported to z8's first
+regression corpus, per `docs/DESIGN.md` section 8.2. The other two, sage's
+`src/float.ritz` tests, moved to F1's suite
+(`projects/ritz/ritzlib/tests/test_float.ritz::test_parse_sage_float_corpus`);
+with them the full 174 are ported. Sage is frozen, not deleted; every case
+here names its sage test in a first-line comment.
 
 ## Format
 
@@ -43,7 +46,16 @@ expected failure in `../test.sh`, listed by name and citing epic #5183. The
 runner fails on an unexpected pass (XPASS), so a case is promoted out of the
 expected-failure set the moment the engine makes it green.
 
-## The 174 cases
+## The two float tests in F1
+
+`test_strview_to_f64_is_correctly_rounded` and
+`test_strview_to_f64_exact_beyond_10_22` test sage's `src/float.ritz`, whose
+capability F1 moved to ritzlib (`docs/DESIGN.md` sections 8.1 and 10 ZM1).
+Their cases live in
+`projects/ritz/ritzlib/tests/test_float.ritz::test_parse_sage_float_corpus`,
+not here. Together with the 172 below they are all 174.
+
+## The 172 cases here
 
 - `sage_lexer__test_empty_source.js` <- `projects/sage/test/test_lexer.ritz::test_empty_source`
 - `sage_lexer__test_single_number.js` <- `projects/sage/test/test_lexer.ritz::test_single_number`
@@ -70,8 +82,6 @@ expected-failure set the moment the engine makes it green.
 - `sage_lexer__test_operator_longest_match.js` <- `projects/sage/test/test_lexer.ritz::test_operator_longest_match`
 - `sage_lexer__test_unknown_character_is_error.js` <- `projects/sage/test/test_lexer.ritz::test_unknown_character_is_error`
 - `sage_lexer__test_token_type_name.js` <- `projects/sage/test/test_lexer.ritz::test_token_type_name`
-- `sage_lexer__test_strview_to_f64_is_correctly_rounded.js` <- `projects/sage/test/test_lexer.ritz::test_strview_to_f64_is_correctly_rounded`
-- `sage_lexer__test_strview_to_f64_exact_beyond_10_22.js` <- `projects/sage/test/test_lexer.ritz::test_strview_to_f64_exact_beyond_10_22`
 - `sage_lexer__test_number_trailing_dot.js` <- `projects/sage/test/test_lexer.ritz::test_number_trailing_dot`
 - `sage_lexer__test_number_trailing_dot_with_exponent.js` <- `projects/sage/test/test_lexer.ritz::test_number_trailing_dot_with_exponent`
 - `sage_parser__test_ast_node_type_name.js` <- `projects/sage/test/test_parser.ritz::test_ast_node_type_name`
