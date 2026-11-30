@@ -10,8 +10,9 @@ import ritzlib.gvec { Vec, vec_zeroed }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 
+import input.keyboard { ScrollKey }
 import term.cell { Cell }
-import term.grid { Grid, Screens }
+import term.grid { Screens }
 import term.parser { Action, Csi, Parser, parser_new }
 import term.pen { Pen }
 
@@ -45,6 +46,7 @@ pub struct Cells
     parser: Parser
     reply: String           # query replies not yet taken
     dirty: RowRange
+    view_top: i64           # absolute line shown at the viewport's top row
 
 impl Cells
     # A blank grid, cursor at the top left. Each edge is at least 1.
@@ -73,7 +75,8 @@ impl Cells
             wrap_pending: false,
             parser: parser_new(),
             reply: string_new(),
-            dirty: RowRange { lo: 0, hi: r }
+            dirty: RowRange { lo: 0, hi: r },
+            view_top: 0
         }
 
     # The screen's width in columns.
@@ -83,6 +86,41 @@ impl Cells
     # The screen's height in rows.
     pub fn rows(self: @Cells) -> i64
         self.rows
+
+    # Resize to cols-by-rows, keeping the scrollback and the cursor near its
+    # text. On the primary screen a shrink pushes the rows that fall off the
+    # top into history; on the alternate screen there is no history.
+    pub fn resize(self: @&Cells, cols: i64, rows: i64)
+        let c: i64 = if cols < 1 then 1 else cols
+        let r: i64 = if rows < 1 then 1 else rows
+        if c == self.cols and r == self.rows
+            return
+        let old_rows: i64 = self.rows
+        let old_total: i64 = self.screens.total()
+        let following: bool = self.view_top == old_total
+        var src_top: i64 = 0
+        if r < old_rows and not self.screens.on_alt()
+            src_top = old_rows - r
+            for k in 0..src_top
+                self.screens.push_history_row(k)
+        self.screens.resize(c, r, src_top)
+        self.cols = c
+        self.rows = r
+        self.row = clamp_i64(self.row - src_top, 0, r - 1)
+        self.col = clamp_i64(self.col, 0, c - 1)
+        self.scroll_top = 0
+        self.scroll_bottom = r - 1
+        var tabs: Vec<bool> = vec_zeroed<bool>(c)
+        for i in 0..c
+            tabs.set(i, (i % TAB_STOP) == 0)
+        self.tabs = tabs
+        self.wrap_pending = false
+        if following
+            self.view_top = self.screens.total()
+        else
+            let oldest: i64 = self.screens.total() - self.screens.history_len()
+            self.view_top = clamp_i64(self.view_top, oldest, self.screens.total())
+        self.mark(0, r)
 
     # The cursor's row, 0-based.
     pub fn cursor_row(self: @Cells) -> i64
@@ -96,23 +134,57 @@ impl Cells
     pub fn is_alt(self: @Cells) -> bool
         self.screens.on_alt()
 
+    # The number of lines in the primary screen's scrollback.
+    pub fn history_len(self: @Cells) -> i64
+        self.screens.history_len()
+
+    # The fixed scrollback cap.
+    pub fn history_cap(self: @Cells) -> i64
+        self.screens.history_cap()
+
+    # How many lines the viewport is above the live bottom; 0 while it
+    # follows output.
+    pub fn view_offset(self: @Cells) -> i64
+        self.screens.total() - self.view_top
+
     # Whether the terminal shows its cursor (DEC private mode 25).
     pub fn cursor_visible(self: @Cells) -> bool
         self.cursor_visible
+
+    # Move the viewport: a page up or down, or to the oldest or newest line.
+    # The alternate screen has no scrollback, so this does nothing there.
+    pub fn scroll(self: @&Cells, key: ScrollKey)
+        if self.screens.on_alt()
+            return
+        match key
+            ScrollKey.PageUp => self.scroll_pages(-1)
+            ScrollKey.PageDown => self.scroll_pages(1)
+            ScrollKey.Top => self.set_view(self.screens.total() - self.screens.history_len())
+            ScrollKey.Bottom => self.set_view(self.screens.total())
 
     # The character shown at (row, col), or a blank outside the grid.
     pub fn at(self: @Cells, row: i64, col: i64) -> u8
         self.cell_at(row, col).ch
 
-    # The whole cell at (row, col), or a blank one outside the grid.
+    # The whole cell shown at (row, col), or a blank one outside the grid.
+    # It reads through the viewport, so a scrolled-back terminal shows the
+    # history rather than the live screen.
     pub fn cell_at(self: @Cells, row: i64, col: i64) -> Cell
-        if row < 0 or col < 0 or row >= self.rows or col >= self.cols
-            return Cell.blank()
-        self.get_raw(row, col)
+        self.view_cell(row, col)
 
     # True when `row`, trailing blanks removed, is exactly `want`.
     pub fn row_eq(self: @Cells, row: i64, want: StrView) -> bool
-        self.screens.current().row_eq(row, want)
+        if row < 0 or row >= self.rows
+            return false
+        var end: i64 = self.cols
+        while end > 0 and self.view_cell(row, end - 1).ch == ' '
+            end -= 1
+        if end != want.len()
+            return false
+        for i in 0..end
+            if self.view_cell(row, i).ch != want.get(i)
+                return false
+        true
 
     # True when some row, trailing blanks removed, is exactly `want`.
     pub fn shows_line(self: @Cells, want: StrView) -> bool
@@ -280,6 +352,8 @@ impl Cells
     # RIS: back to the state a fresh terminal is in.
     fn reset(self: @&Cells)
         self.screens.clear_both()
+        self.screens.clear_history()
+        self.view_top = 0
         self.row = 0
         self.col = 0
         self.saved_row = 0
@@ -435,6 +509,23 @@ impl Cells
     fn region_scroll_up(self: @&Cells, n: i64)
         let span: i64 = self.scroll_bottom - self.scroll_top + 1
         let count: i64 = clamp_i64(n, 0, span)
+        if count == 0
+            return
+        # Only the primary screen's full region leaves a history line; a
+        # program's smaller scroll region or the alternate screen does not.
+        let full: bool = self.scroll_top == 0 and self.scroll_bottom == self.rows - 1
+        let pushed: bool = full and not self.screens.on_alt()
+        let following: bool = self.view_top == self.screens.total()
+        if pushed
+            for k in 0..count
+                self.screens.push_history_row(k)
+            if following
+                self.view_top = self.screens.total()
+            else
+                let oldest: i64 = self.screens.total() - self.screens.history_len()
+                if self.view_top < oldest
+                    self.view_top = oldest
+                    self.mark(0, self.rows)
         self.screens.current_mut().scroll_up(self.scroll_top, self.scroll_bottom, count)
         self.mark(self.scroll_top, self.scroll_bottom + 1)
 
@@ -499,6 +590,7 @@ impl Cells
         if self.screens.on_alt()
             return
         self.screens.show_alt()
+        self.view_top = self.screens.total()
         self.mark(0, self.rows)
 
     fn alt_enter_clear(self: @&Cells)
@@ -506,12 +598,14 @@ impl Cells
             return
         self.screens.blank_alt()
         self.screens.show_alt()
+        self.view_top = self.screens.total()
         self.mark(0, self.rows)
 
     fn alt_leave(self: @&Cells)
         if not self.screens.on_alt()
             return
         self.screens.show_main()
+        self.view_top = self.screens.total()
         self.mark(0, self.rows)
 
     fn alt_leave_clear(self: @&Cells)
@@ -519,6 +613,7 @@ impl Cells
             return
         self.screens.show_main()
         self.screens.blank_alt()
+        self.view_top = self.screens.total()
         self.mark(0, self.rows)
 
     fn alt_enter_saved(self: @&Cells)
@@ -531,6 +626,7 @@ impl Cells
         self.row = 0
         self.col = 0
         self.wrap_pending = false
+        self.view_top = self.screens.total()
         self.mark(0, self.rows)
 
     fn alt_leave_saved(self: @&Cells)
@@ -540,6 +636,7 @@ impl Cells
         self.row = clamp_i64(self.alt_saved_row, 0, self.rows - 1)
         self.col = clamp_i64(self.alt_saved_col, 0, self.cols - 1)
         self.wrap_pending = false
+        self.view_top = self.screens.total()
         self.mark(0, self.rows)
 
     # --- queries ---------------------------------------------------------
@@ -563,9 +660,6 @@ impl Cells
 
     # --- grid ------------------------------------------------------------
 
-    fn get_raw(self: @Cells, row: i64, col: i64) -> Cell
-        self.screens.current().get(row, col)
-
     fn put_raw(self: @&Cells, row: i64, col: i64, cell: Cell)
         self.screens.current_mut().set(row, col, cell)
 
@@ -577,6 +671,46 @@ impl Cells
             self.dirty.lo = lo
         if hi > self.dirty.hi
             self.dirty.hi = hi
+
+    # --- scrollback viewport ---------------------------------------------
+
+    # Move the viewport a page; a down move that lands within a page of the
+    # live bottom snaps to it, so one PageDown returns to following output.
+    fn scroll_pages(self: @&Cells, direction: i64)
+        let total: i64 = self.screens.total()
+        let oldest: i64 = total - self.screens.history_len()
+        var target: i64 = self.view_top + direction * self.rows
+        if direction > 0 and target + self.rows >= total
+            target = total
+        if target < oldest
+            target = oldest
+        if target > total
+            target = total
+        self.set_view(target)
+
+    fn set_view(self: @&Cells, top: i64)
+        let total: i64 = self.screens.total()
+        let oldest: i64 = total - self.screens.history_len()
+        let clamped: i64 = clamp_i64(top, oldest, total)
+        if clamped != self.view_top
+            self.view_top = clamped
+            self.mark(0, self.rows)
+
+    # The cell at visible (row, col), read from history while the viewport is
+    # over it and from the live grid below. Absolute line `total` is the live
+    # top row, so an anchored viewport does not move as output arrives.
+    fn view_cell(self: @Cells, row: i64, col: i64) -> Cell
+        if row < 0 or col < 0 or row >= self.rows or col >= self.cols
+            return Cell.blank()
+        let absolute: i64 = self.view_top + row
+        let total: i64 = self.screens.total()
+        if absolute < total
+            let line: i64 = absolute - (total - self.screens.history_len())
+            return self.screens.history().cell_at(line, col)
+        let live_row: i64 = absolute - total
+        if live_row >= self.rows
+            return Cell.blank()
+        self.screens.current().get(live_row, col)
 
 fn clamp_i64(n: i64, lo: i64, hi: i64) -> i64
     if n < lo

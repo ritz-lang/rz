@@ -103,6 +103,7 @@ LOCAL_MODULES = {
     "builder_src_key",  # tools/builder_src_key.py, the image's content key (AGAST #4903)
     "stage_tree",  # projects/builder/stage_tree.py, on sys.path by builder_src_key.py
     "fbcon_screen",  # projects/harland/tools/, the screendump decoder (AGAST #4868)
+    "prism_session",  # projects/indium/tools/, the Prism boot driver
 }
 
 # Packages under tools/ whose modules are scanned too. smoke_stack was one
