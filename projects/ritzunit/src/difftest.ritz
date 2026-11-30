@@ -26,15 +26,16 @@
 # allowed to differ (timestamps, temp paths, object ids, addresses) and names
 # itself in the mismatch report.  `All` chains two of them.
 #
-# A mismatch prints a unified diff of each stream that differs.  The hunk is
-# one block from the first differing line to the last, not D1's minimal line
-# diff; replace print_diff with D1 (#5198) when it lands.
+# A mismatch prints a unified diff of each stream that differs, from
+# ritzlib.diff: three lines of context, and at most MAX_PRINTED_HUNKS hunks
+# with the rest counted.
 
 import ritzlib.io
 import ritzlib.fs
 import ritzlib.string
 import ritzlib.strview
 import ritzlib.span
+import ritzlib.diff { DEFAULT_CONTEXT, EditScript, diff_lines, split_lines }
 import ritzlib.option
 import ritzlib.result
 import ritzlib.errno
@@ -335,61 +336,54 @@ fn print_status_mismatch(ref: @ProcessResult, ours: @ProcessResult)
     print_status(ours)
     out_str("\n")
 
-# Split `text` into lines (no terminators), into `into`.
-fn push_lines(text: StrView, into: @&Vec<StrView>)
+# The most hunks printed for one differing stream.  A runaway output can
+# differ in thousands of places; the first few show the shape of the
+# mismatch, and the rest are counted.
+const MAX_PRINTED_HUNKS: i64 = 20
+
+# True when `line` is a unified-diff hunk header.  Every content line carries
+# a ' ', '-' or '+' prefix, so only a header can start with "@@ ".
+fn is_hunk_header(line: StrView) -> bool
+    line.starts_with("@@ ")
+
+# Write the first `max_hunks` hunks of `patch`, then a line naming how many
+# were left out when it has more.
+fn print_capped_patch(patch: StrView, max_hunks: i64)
     var start: i64 = 0
-    while start < text.len
-        let rel: i64 = text.skip(start).find_byte(10)
-        let end: i64 = start + rel
-        into.push(text.slice(start, end))
+    var printed: i64 = 0
+    var cut: i64 = patch.len
+    while start < patch.len
+        let end: i64 = start + patch.skip(start).find_byte(10)
+        if is_hunk_header(patch.slice(start, end))
+            if printed == max_hunks
+                cut = start
+                break
+            printed += 1
         start = end + 1
+    out_str(patch.take(cut))
+    if cut < patch.len
+        var omitted: i64 = 0
+        var s: i64 = cut
+        while s < patch.len
+            let end: i64 = s + patch.skip(s).find_byte(10)
+            if is_hunk_header(patch.slice(s, end))
+                omitted += 1
+            s = end + 1
+        out_str("... ")
+        out_int(omitted)
+        out_str(" more hunks omitted\n")
 
-# A unified diff of `a` against `b`: one hunk covering the changed middle.
-# The TODO is the open D1 ticket (#5198), whose line diff will replace this.
+# A unified diff of `a` against `b`, from ritzlib.diff with three lines of
+# context.
 fn print_diff(a: StrView, b: StrView)
-    out_str("--- reference\n+++ ours\n")
-
-    var al: Vec<StrView> = vec_new<StrView>()
-    var bl: Vec<StrView> = vec_new<StrView>()
-    push_lines(a, @&al)
-    push_lines(b, @&bl)
-    let an: i64 = al.len()
-    let bn: i64 = bl.len()
-
-    var prefix: i64 = 0
-    while prefix < an and prefix < bn and al.get(prefix).eq(bl.get(prefix))
-        prefix += 1
-    let a_left: i64 = an - prefix
-    var limit: i64 = bn - prefix
-    if a_left < limit
-        limit = a_left
-    var suffix: i64 = 0
-    while suffix < limit and al.get(an - 1 - suffix).eq(bl.get(bn - 1 - suffix))
-        suffix += 1
-
-    let ac: i64 = an - prefix - suffix
-    let bc: i64 = bn - prefix - suffix
-    if ac == 0 and bc == 0
-        out_str("(the outputs differ only in their trailing newline)\n")
-        return
-
-    out_str("@@ -")
-    out_int(prefix + 1)
-    out_str(",")
-    out_int(ac)
-    out_str(" +")
-    out_int(prefix + 1)
-    out_str(",")
-    out_int(bc)
-    out_str(" @@\n")
-    for i in 0..ac
-        out_str("-")
-        out_str(al.get(prefix + i))
-        out_str("\n")
-    for i in 0..bc
-        out_str("+")
-        out_str(bl.get(prefix + i))
-        out_str("\n")
+    let al: Vec<StrView> = split_lines(a)
+    let bl: Vec<StrView> = split_lines(b)
+    let script: EditScript = diff_lines(@al, @bl)
+    let patch: String = script.format_patch("--- reference", "+++ ritz",
+                                            span_from_vec<StrView>(@al),
+                                            span_from_vec<StrView>(@bl),
+                                            DEFAULT_CONTEXT)
+    print_capped_patch(patch.as_view(), MAX_PRINTED_HUNKS)
 
 # Compare one stream after normalisation; print the diff and return false
 # when they differ.  `label` names the stream in the report.
