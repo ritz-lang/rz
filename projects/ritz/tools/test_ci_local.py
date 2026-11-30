@@ -738,7 +738,9 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
     test_ci_ahci_boot.py), the xHCI keyboard boot (#4887;
     test_ci_usb_boot.py), typing into rzsh on that keyboard (#4888;
     test_ci_usb_boot.py) and on its plain-MSI and polled fallbacks (#4891;
-    test_ci_usb_boot.py), and Buddhafinger on harland's serial console
+    test_ci_usb_boot.py), Prism's first frame with no shell and no serial
+    console (#5115; projects/indium/tools/test_prism_boot.sh, held to it by
+    test_ci_indium_prism.py), and Buddhafinger on harland's serial console
     (#4833, a step of its own since #4920; tools/test_harland_console.sh
     exits 3 only for a missing tool), and ritz1 and ritz-lsp on Harland
     (#4959; tools/test_ritz1_boot.sh likewise, SKIP without KVM), and the
@@ -790,6 +792,8 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
         "bash projects/harland/tools/test_shell_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_fbcon_boot.sh",
+        'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
+        "bash projects/indium/tools/test_prism_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_irq_dest_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
@@ -1527,9 +1531,10 @@ def test_boot_steps_without_a_diff_base_all_run(boots, capsys):
 
 def test_is_boot_step_matches_the_workflows_boot_steps():
     """Every `Boot ...` step is a boot step, "Bootstrap ..." is not, and there
-    are 22 of them (AGAST #5060's "~21", plus the toolchain boot #5094)."""
+    are 23 of them (AGAST #5060's "~21", plus the toolchain boot #5094 and
+    #5115's Prism boot)."""
     names = [s.name for s in ci_local.load_steps() if s.name.startswith("Boot ")]
-    assert len(names) == 22, names
+    assert len(names) == 23, names
     for s in ci_local.load_steps():
         assert ci_local.is_boot_step(s.name) == s.name.startswith("Boot "), s.name
     assert not ci_local.is_boot_step("Bootstrap chain + regression matrix")

@@ -15,6 +15,10 @@ UEFI_DISK = $(BUILD_DIR)/uefi-boot.img
 SHELL_DISK = $(BUILD_DIR)/uefi-shell.img
 SHELL_TAR = $(BUILD_DIR)/shell-initramfs.tar
 SHELL_STORAGE ?= $(BUILD_DIR)/shell-storage.qcow2
+# `make prism` (AGAST #5115): its own disk, because its /bin/init is
+# init_prism, and no shell or serial console is wanted.
+PRISM_DISK = $(BUILD_DIR)/uefi-prism.img
+PRISM_TAR = $(BUILD_DIR)/prism-initramfs.tar
 
 # The compiler, picked once for everything this Makefile builds (AGAST
 # #5039): ritz1 when it is built, else ritz0. `make shell-image
@@ -49,6 +53,19 @@ NET_DEV = virtio-net-pci,netdev=net0,romfile=,disable-legacy=on,rx_queue_size=10
 # through tools/shell_session.py --net (which fills in @PORT@).
 NETDEV ?= user,id=net0
 
+# `make prism`'s console (AGAST #5115). No serial device by default: with no
+# COM1 the kernel logs to its ring and the framebuffer console and every
+# console write is a memory write, not the byte-at-a-time COM1 port writes
+# (each a VM exit) that made the serial console slow in graphics mode. The
+# 16550 has no baud limit under QEMU, so raising the divisor would change
+# nothing; not driving COM1 is the fix. PRISM_LOG=1 keeps a transcript in
+# build/prism-serial.log for debugging, still never on this terminal.
+PRISM_LOG ?= 0
+PRISM_SERIAL ?= $(if $(filter 1,$(PRISM_LOG)),file:$(BUILD_DIR)/prism-serial.log,none)
+# The ELF installed as the prism image's /bin/init: the one place its init is
+# chosen (mkinitramfs.py --init).
+PRISM_INIT ?= init_prism
+
 # Find OVMF firmware
 OVMF_CODE := $(shell for p in /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_CODE.fd /usr/share/edk2/x64/OVMF_CODE.4m.fd; do [ -f "$$p" ] && echo "$$p" && break; done)
 
@@ -72,7 +89,7 @@ STORAGE = $(BUILD_DIR)/storage.qcow2
 # Phony targets
 # ============================================================================
 
-.PHONY: all clean compiler kernel userspace initramfs-bin iso run run-iso run-uefi shell shell-image debug test test-uefi test-uefi-gui ec2-disk ec2-boot print-net-dev print-shell-qemu help
+.PHONY: all clean compiler kernel userspace initramfs-bin iso run run-iso run-uefi shell shell-image prism prism-image debug test test-uefi test-uefi-gui ec2-disk ec2-boot print-net-dev print-shell-qemu help
 
 all: iso
 
@@ -107,7 +124,8 @@ iso: kernel
 # Create UEFI boot disk (uses mtools, no root required)
 $(UEFI_DISK): BOOT_TAR = $(BUILD_DIR)/initramfs.tar
 $(SHELL_DISK): BOOT_TAR = $(SHELL_TAR)
-$(UEFI_DISK) $(SHELL_DISK): kernel
+$(PRISM_DISK): BOOT_TAR = $(PRISM_TAR)
+$(UEFI_DISK) $(SHELL_DISK) $(PRISM_DISK): kernel
 	@echo "=== Creating UEFI Boot Disk ==="
 	@mkdir -p $(BUILD_DIR)
 	@# 64MB FAT32 image: BOOTX64.EFI, harland/kernel.elf, startup.nsh and
@@ -121,6 +139,7 @@ $(UEFI_DISK) $(SHELL_DISK): kernel
 
 $(UEFI_DISK): $(BUILD_DIR)/initramfs.tar
 $(SHELL_DISK): $(SHELL_TAR)
+$(PRISM_DISK): $(PRISM_TAR)
 
 # Create EC2-compatible UEFI boot disk with GPT partition table
 # EC2 requires a proper GPT with EFI System Partition for UEFI boot
@@ -255,6 +274,16 @@ $(SHELL_TAR): initramfs-bin
 
 shell-image: $(SHELL_DISK) $(SHELL_STORAGE)
 
+# Build a UEFI disk whose /bin/init is init_prism (AGAST #5115): init starts
+# /bin/prism_demo and stays alive, so the boot lands on Prism's first frame
+# with no shell.
+$(PRISM_TAR): initramfs-bin
+	python3 $(HARLAND_DIR)/tools/mkinitramfs.py --bin-dir $(INITRAMFS_BIN) \
+		--test-dir $(INITRAMFS_TEST) \
+		--init $(PRISM_INIT) --output $@
+
+prism-image: $(PRISM_DISK)
+
 # The shell target's QEMU argv, without its serial port or display (AGAST
 # #5086): `shell` puts COM1 on the terminal, and `make print-shell-qemu`
 # hands the same machine to tools/shell_session.py --net, which plugs in a
@@ -278,6 +307,25 @@ shell: shell-image
 	@if [ -z "$(OVMF_CODE)" ]; then echo "ERROR: OVMF not found. Install ovmf package."; exit 1; fi
 	@echo "=== Booting to rzsh on this terminal (Ctrl-A x quits QEMU) ==="
 	$(SHELL_QEMU) -serial mon:stdio $(QEMU_DISPLAY) -no-reboot
+
+# `make prism`: boot straight into Prism on a real QEMU display (gtk/sdl by
+# default; QEMU_DISPLAY overrides it), with no shell and NO serial console
+# (AGAST #5115). The translating machine keeps netd running (#5086); with no
+# COM1 the kernel takes its framebuffer-console path, so there are no
+# byte-at-a-time serial port writes on the graphics path. PRISM_LOG=1 keeps
+# build/prism-serial.log for debugging, still not on this terminal. Close the
+# window to quit: without mon:stdio there is no Ctrl-A x.
+PRISM_QEMU = $(QEMU) $(QEMU_CPU) -smp 4 -m 2G $(QEMU_MACHINE) $(QEMU_IOMMU) \
+	-drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE) \
+	-drive file=$(PRISM_DISK),format=raw,if=none,id=boot \
+	-device virtio-blk-pci,drive=boot,bootindex=1 \
+	-device $(NET_DEV) \
+	-netdev $(NETDEV)
+
+prism: prism-image
+	@if [ -z "$(OVMF_CODE)" ]; then echo "ERROR: OVMF not found. Install ovmf package."; exit 1; fi
+	@echo "=== Booting straight into Prism (close the window to quit) ==="
+	$(PRISM_QEMU) -serial $(PRISM_SERIAL) $(QEMU_DISPLAY) -no-reboot
 
 # `mapfile -t qemu < <(make -s -C projects/indium print-shell-qemu ...)`
 # gives shell_session.py the shell machine's argv; NETDEV adds QEMU's UDP
@@ -364,6 +412,7 @@ help:
 	@echo "  initramfs-bin - Build and stage every package in initramfs.pkgs"
 	@echo "  iso         - Create bootable ISO with GRUB"
 	@echo "  shell-image - Build the UEFI shell image and create its Goliath disk"
+	@echo "  prism-image - Build the UEFI image whose init starts Prism (init_prism)"
 	@echo "  ec2-disk    - Create EC2-compatible UEFI disk (GPT + ESP), rootless"
 	@echo "  ec2-boot    - Boot it once on a t3.micro, save the serial log (iac/run.sh)"
 	@echo ""
@@ -372,6 +421,7 @@ help:
 	@echo "  run-iso     - Boot in QEMU (BIOS/GRUB; no IOMMU, so no ring-3 networking)"
 	@echo "  run-uefi    - Boot in QEMU (UEFI, translating IOMMU); headless: QEMU_DISPLAY=\"-display none\""
 	@echo "  shell       - Boot to an rzsh prompt on this terminal (UEFI + IOMMU; Ctrl-A x quits); try ping 10.0.2.2"
+	@echo "  prism       - Boot straight into Prism on a display: no shell, no serial console (close the window to quit); PRISM_LOG=1 keeps build/prism-serial.log"
 	@echo "  debug       - Boot with GDB server on :1234 (BIOS; no ring-3 networking)"
 	@echo "  debug-uefi  - Boot with GDB server on :1234 (UEFI, translating IOMMU)"
 	@echo ""

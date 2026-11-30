@@ -42,6 +42,8 @@ Run `make -C projects/indium shell` again and read the file with `cat /var/shell
 
 Pass `QEMU_DISPLAY=` to show the framebuffer in a QEMU window alongside the serial shell. The current `hello_gfx` demo uses an embedded bitmap font. An Angelo demo should load a packaged TrueType font and render its glyph outlines through Prism.
 
+`make -C projects/indium prism` is the graphics-only boot: QEMU's display opens on Prism's first frame (`prism_demo`: a grey background with a white triangle), with no shell and **no serial console**. Its image installs `init_prism` as `/bin/init`, which starts `/bin/prism_demo` and then stays alive, so there is no `rzsh` prompt; close the QEMU window to quit. The machine is the same translating one as `shell` (q35 + Intel IOMMU + VirtIO NIC), so `/bin/netd` still starts. COM1 is absent (`-serial none`), which is the point: with no UART the kernel's console output goes to its ring buffer and the framebuffer, instead of a byte-at-a-time port write per character (each a VM exit) to a serial line nobody is reading in graphics mode. Under QEMU the 16550 is emulated with no baud limit, so a higher divisor would change nothing. Set `PRISM_LOG=1` to keep a transcript in `build/prism-serial.log` while debugging; it still never takes over the terminal. `QEMU_DISPLAY=` overrides the window target, e.g. `QEMU_DISPLAY="-display none"` for a headless run.
+
 The shell VM boots the translating machine (q35 with an Intel IOMMU, and the VirtIO NIC behind it). Ring-3 networking then works: at the prompt,
 
 ```sh
@@ -92,6 +94,8 @@ make run          # Boot in QEMU (UEFI, translating IOMMU: ring-3 networking)
 make run-iso      # Boot in QEMU (BIOS/GRUB; no IOMMU, no ring-3 networking)
 make shell        # Boot to an rzsh prompt (UEFI + IOMMU); try: ping 10.0.2.2
 make shell-image  # Build the UEFI shell image and create its Goliath disk
+make prism        # Boot straight into Prism: display, no shell, no serial console
+make prism-image  # Build the UEFI Prism image (init_prism as /bin/init)
 make test-uefi-gui # Boot with display (shows graphics)
 make debug        # Boot with GDB server on :1234 (BIOS; no ring-3 networking)
 make debug-uefi   # Boot with GDB server on :1234 (UEFI + IOMMU)

@@ -1,0 +1,253 @@
+#!/usr/bin/env python3
+"""CI and the Makefile: `make -C projects/indium prism` boots into Prism
+with a display and no serial console (AGAST #5115).
+
+What the ticket asks for, and what these pin:
+
+  * projects/indium/Makefile's `prism` target boots the translating machine
+    (#5086: q35, intel-iommu, NET_DEV, so netd still starts), a real QEMU
+    display (QEMU_DISPLAY overridable, never forced to `-display none`) and
+    NO serial device (`-serial none`): the kernel then takes its no-COM1
+    path (framebuffer console) and does no byte-at-a-time COM1 port writes,
+    each a VM exit. PRISM_LOG=1 routes COM1 to a host file for debugging,
+    still never to stdio.
+  * the image's /bin/init is init_prism (projects/indium/user/init_prism.ritz),
+    which starts Prism and never a shell; the program it starts
+    (/bin/prism_demo) is staged in /bin, and the Tier-1 fixtures stay in
+    /test (AGAST #5092).
+  * projects/indium/tools/test_prism_boot.sh boots the image headless and
+    reads Prism's first frame back from QMP screendumps
+    (projects/indium/tools/prism_frame.py): the demo's grey background and
+    white triangle, and no rzsh prompt.
+  * the gate runs that boot, with a timeout, consuming the one OS build in
+    out/<compiler>/<profile>/ (AGAST #5062) and uploading its screenshot.
+
+The paths below are spelled out so smoke-plan.sh maps a diff that touches
+projects/indium/Makefile, projects/indium/user/init_prism.ritz,
+projects/indium/initramfs.pkgs, projects/indium/ritz.toml,
+projects/indium/tools/test_prism_boot.sh or
+projects/indium/tools/prism_frame.py to ci:test_ci_indium_prism.py.
+
+Run with:
+    python3 -m pytest projects/ritz/tools/test_ci_indium_prism.py -q
+"""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+
+import pytest
+import yaml
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+import ci_local  # noqa: E402
+
+REPO = ci_local.REPO_ROOT
+PROJECTS = REPO / "projects"
+INDIUM = PROJECTS / "indium"
+MAKEFILE = INDIUM / "Makefile"
+INIT = INDIUM / "user" / "init_prism.ritz"
+BOOT_SCRIPT = INDIUM / "tools" / "test_prism_boot.sh"
+FRAME_TOOL = INDIUM / "tools" / "prism_frame.py"
+README = INDIUM / "README.md"
+WORKFLOW = ci_local.WORKFLOW
+
+# The translating machine's one device line (AGAST #5086), the same pins
+# test_ci_indium_run.py keeps for the other hand-run targets.
+NET_DEV = ("virtio-net-pci,netdev=net0,romfile=,disable-legacy=on,"
+           "rx_queue_size=1024,iommu_platform=on")
+IOMMU = "-device intel-iommu,intremap=on,eim=on"
+MACHINE = "-machine q35,kernel-irqchip=split"
+
+BOOT_SCRIPT_PATH = "projects/indium/tools/test_prism_boot.sh"
+
+
+def _make(target: str, *, dry_run: bool = True, force: bool = False,
+          extra: tuple[str, ...] = ()) -> subprocess.CompletedProcess:
+    cmd = ["make", "--no-print-directory", "-C", str(INDIUM)]
+    if dry_run:
+        cmd.append("-n")
+    if force:
+        cmd.append("-B")
+    cmd += [target, "OVMF_CODE=/x/OVMF_CODE.fd", "QEMU_DISPLAY="]
+    cmd += list(extra)
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+
+
+def _qemu_line(recipe: str) -> str:
+    """The QEMU command in a `make -n` recipe, joined across continuations."""
+    lines = recipe.splitlines()
+    starts = [i for i, ln in enumerate(lines) if ln.lstrip().startswith("qemu-system-x86_64")]
+    assert len(starts) == 1, f"expected one QEMU command, found {len(starts)}:\n{recipe}"
+    i = starts[0]
+    parts = [lines[i]]
+    while parts[-1].rstrip().endswith("\\"):
+        i += 1
+        parts.append(lines[i])
+    return " ".join(p.strip().rstrip("\\").strip() for p in parts)
+
+
+# --------------------------------------------------------------------------
+# The Makefile target
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.integration
+def test_prism_target_boots_the_translating_machine_on_a_display():
+    """AGAST #5115: #5086's machine (netd still starts), and QEMU's default
+    display, which QEMU_DISPLAY can override."""
+    r = _make("prism")
+    assert r.returncode == 0, r.stderr
+    qemu = _qemu_line(r.stdout)
+    assert MACHINE in qemu, qemu
+    assert IOMMU in qemu, qemu
+    assert qemu.index("intel-iommu") < qemu.index("virtio-blk-pci"), qemu
+    assert f"-device {NET_DEV}" in qemu, qemu
+    assert "iommu_platform=on" in qemu and "disable-legacy=on" in qemu
+    # The prism image, not the shell's or the BIOS one.
+    assert "uefi-prism.img" in qemu, qemu
+    assert "uefi-shell.img" not in qemu and "indium.iso" not in qemu, qemu
+    assert "-cdrom" not in qemu, qemu
+
+
+@pytest.mark.integration
+def test_prism_target_has_no_serial_console():
+    """AGAST #5115: the console goes to the screen, never to COM1/stdio."""
+    r = _make("prism")
+    assert r.returncode == 0, r.stderr
+    qemu = _qemu_line(r.stdout)
+    assert "-serial none" in qemu, qemu
+    assert "mon:stdio" not in qemu, qemu
+    assert "stdio" not in qemu, qemu
+    assert "-display none" not in qemu, qemu
+
+
+@pytest.mark.integration
+def test_prism_log_routes_serial_to_a_file_and_never_stdio():
+    """AGAST #5115: PRISM_LOG=1 keeps a COM1 transcript for debugging."""
+    r = _make("prism", extra=("PRISM_LOG=1",))
+    assert r.returncode == 0, r.stderr
+    qemu = _qemu_line(r.stdout)
+    assert "-serial file:build/prism-serial.log" in qemu, qemu
+    assert "-serial none" not in qemu, qemu
+    assert "stdio" not in qemu, qemu
+
+
+@pytest.mark.integration
+def test_prism_image_installs_init_prism_as_bin_init():
+    """AGAST #5115: the image's init config is one place, the Makefile's
+    PRISM_INIT, and it is init_prism."""
+    r = _make("build/prism-initramfs.tar", force=True)
+    assert r.returncode == 0, r.stderr
+    assert "--init init_prism" in r.stdout, r.stdout
+    assert "mkinitramfs.py" in r.stdout, r.stdout
+    assert "prism-initramfs.tar" in r.stdout, r.stdout
+
+
+# --------------------------------------------------------------------------
+# init_prism: Prism, never a shell; prism_demo stays in /bin
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+def test_init_prism_starts_prism_and_never_rzsh():
+    source = INIT.read_text()
+    assert '"/bin/prism_demo"' in source, source
+    # A Harland process start goes through ritzlib.command's StrView API
+    # (AGAST #4955), command(path, argv) + Child.wait(): no raw sys_spawn /
+    # sys_wait at the call site, and no c"" (S-TEXT-1).
+    assert "import ritzlib.command" in source, source
+    assert "command(" in source and ".spawn()" in source, source
+    assert ".wait()" in source, source
+    assert "sys_spawn" not in source and "sys_wait" not in source, source
+    assert 'c"' not in source, source
+    assert "/bin/rzsh" not in source, source
+    # It must not exit: init's exit powers the machine off (AGAST #2755).
+    assert "stay_alive" in source, source
+
+
+@pytest.mark.unit
+def _prism_pkg_entry() -> list[str]:
+    """initramfs.pkgs' `prism` entry fields (`#` starts a comment)."""
+    for line in (INDIUM / "initramfs.pkgs").read_text().splitlines():
+        fields = line.split("#", 1)[0].split()
+        if fields and fields[0] == "prism":
+            return fields[1:]
+    raise AssertionError("prism is not in initramfs.pkgs")
+
+
+def test_init_prism_is_declared_and_prism_demo_is_a_bin_tool():
+    bins = {b["name"] for b in tomllib.loads((INDIUM / "ritz.toml").read_text())["bin"]}
+    assert "init_prism" in bins, sorted(bins)
+    # prism_demo is what init_prism runs. The prism entry names hello_gfx a
+    # `test=` fixture and no `bin=`, so prism_demo stays in /bin and the
+    # Tier-1 fixture hello_gfx stays in /test (AGAST #5092).
+    prism_bins = {b["name"] for b in
+                  tomllib.loads((PROJECTS / "prism" / "ritz.toml").read_text())["bin"]}
+    assert {"prism_demo", "hello_gfx"} <= prism_bins, prism_bins
+    entry = _prism_pkg_entry()
+    assert "test=hello_gfx:hello_gfx" in entry, entry
+    assert not any(f.startswith("bin=") for f in entry), entry
+
+
+@pytest.mark.unit
+def test_prism_boot_script_reads_the_first_frame_headless():
+    text = BOOT_SCRIPT.read_text()
+    assert "-serial none" in text, "the gate boot must have no COM1"
+    assert "-display none" in text, "the gate boot must be headless"
+    assert "init_prism" in text, text
+    assert "prism_frame.py" in text, text
+    # The measured machine is the target's: the NIC behind the IOMMU.
+    assert NET_DEV in text, "the boot script's NIC drifted from NET_DEV"
+    assert IOMMU in text, text
+    assert "mkinitramfs.py" in text and "harland/initramfs.tar" in text, text
+    assert FRAME_TOOL.is_file()
+
+
+@pytest.mark.integration
+def test_readme_and_help_document_make_prism():
+    readme = README.read_text()
+    assert "make -C projects/indium prism" in readme, readme
+    assert "no shell" in readme and "serial" in readme, readme
+    help_out = _make("help", dry_run=False)
+    assert help_out.returncode == 0, help_out.stderr
+    assert "prism" in help_out.stdout.lower(), help_out.stdout
+    assert "no serial" in help_out.stdout.lower(), help_out.stdout
+
+
+# --------------------------------------------------------------------------
+# Gate wiring
+# --------------------------------------------------------------------------
+
+
+def _steps() -> list[dict]:
+    return yaml.safe_load(WORKFLOW.read_text())["jobs"]["build-all"]["steps"]
+
+
+def _indices(steps: list[dict], script: str) -> list[int]:
+    return [i for i, s in enumerate(steps) if script in str(s.get("run", ""))]
+
+
+def test_gate_boots_prism_after_the_os_build_before_the_upload():
+    steps = _steps()
+    [prism] = _indices(steps, BOOT_SCRIPT_PATH)
+    os_build = _indices(steps, "projects/indium/tools/build_os.sh")
+    assert os_build and prism > max(os_build), "the boot must consume the built image"
+    uploads = [i for i, s in enumerate(steps) if "upload-artifact" in str(s.get("uses", ""))]
+    assert uploads and min(uploads) > prism, "the screenshot must be uploaded"
+
+
+def test_gate_prism_step_is_a_real_gate_with_a_timeout():
+    steps = _steps()
+    [step] = [steps[i] for i in _indices(steps, BOOT_SCRIPT_PATH)]
+    assert "continue-on-error" not in step
+    assert "|| true" not in step["run"]
+    assert step.get("timeout-minutes")
+    assert "SKIP_BUILD=1" in step["run"], step["run"]
+    parsed = [s for s in ci_local.load_steps() if BOOT_SCRIPT_PATH in s.run]
+    assert len(parsed) == 1 and not parsed[0].is_setup

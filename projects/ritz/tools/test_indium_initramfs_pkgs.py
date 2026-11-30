@@ -75,7 +75,12 @@ BOOT_CONSUMERS = tuple(
         "test_nvme_ap_boot.sh", "test_irq_dest_boot.sh", "test_ritz1_boot.sh",
         "test_toolchain_boot.sh",
     )
-) + (PROJECTS / "buddhafinger" / "tools" / "test_harland_console.sh",)
+) + (
+    # `make prism`'s headless screenshot boot (AGAST #5115): it consumes the
+    # same out/<compiler>/<profile>/ image as the harland boot scripts.
+    PROJECTS / "indium" / "tools" / "test_prism_boot.sh",
+    PROJECTS / "buddhafinger" / "tools" / "test_harland_console.sh",
+)
 
 
 def read_entries() -> list[list[str]]:

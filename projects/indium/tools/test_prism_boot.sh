@@ -1,0 +1,140 @@
+#!/bin/bash
+# Boot the `make -C projects/indium prism` image headless and prove it lands
+# on Prism's first frame with no shell and no serial console (AGAST #5115).
+#
+# The image is the real one: every package in indium/initramfs.pkgs, with
+# init_prism installed as /bin/init (mkinitramfs.py --init), packed on the
+# ESP as harland/initramfs.tar so BOOTX64.EFI hands it to the kernel in
+# BootInfo (AGAST #4253). init_prism starts /bin/prism_demo (grey background,
+# white triangle) and stays alive; it never starts rzsh.
+#
+# QEMU runs the translating machine of `make prism` / AGAST #5086 (q35, an
+# Intel IOMMU, the VirtIO NIC behind it, so netd starts) with `-display none
+# -serial none`: no COM1 is exactly what the target asks for, and the screen
+# is read back with QMP screendumps through tools/prism_frame.py. The first
+# boot is the target's configuration; with PRISM_COMPARE_SERIAL=1 (the
+# default) a second boot attaches `-serial file:...` and both print their
+# time-to-first-frame, so the cost of driving COM1 is measured, not guessed.
+#
+# Usage: tools/test_prism_boot.sh
+#        SKIP_BUILD=1   consume the existing out/<compiler>/<profile>/ image read-only
+#        BOOT_TIMEOUT=N  seconds each boot may take (default 300)
+#        KEEP_WORK=DIR   copy each boot's frame (prism-*.ppm) and decoded
+#                        screen (prism-*.txt) into DIR
+#        PRISM_INIT=NAME the ELF installed as /bin/init (default init_prism)
+#        PRISM_COMPARE_SERIAL=0 skip the with-serial measurement boot
+#        OVMF_CODE=F     OVMF firmware to use (default: search the usual paths)
+#
+# Exit: 0 = pass; 1 = no frame, a shell prompt on screen, an unexpected
+#       exit, or a build failed; 3 = a required tool is missing: a SETUP
+#       ERROR, as test_fbcon_boot.sh.
+
+set -u
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+INDIUM_DIR="$(dirname "$SCRIPT_DIR")"
+PROJECTS_DIR="$(dirname "$INDIUM_DIR")"
+ROOT_DIR="$(dirname "$PROJECTS_DIR")"
+TIMEOUT="${BOOT_TIMEOUT:-300}"
+PRISM_INIT="${PRISM_INIT:-init_prism}"
+COMPARE_SERIAL="${PRISM_COMPARE_SERIAL:-1}"
+
+EXIT_SETUP=3
+setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
+
+command -v qemu-system-x86_64 >/dev/null || setup_error "qemu-system-x86_64 not found"
+command -v python3 >/dev/null || setup_error "python3 not found"
+if [ -n "${OVMF_CODE:-}" ]; then
+    [ -f "$OVMF_CODE" ] || setup_error "OVMF firmware not found: $OVMF_CODE"
+else
+    for p in /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_CODE.fd /usr/share/edk2/x64/OVMF_CODE.4m.fd; do
+        if [ -f "$p" ]; then OVMF_CODE="$p"; break; fi
+    done
+    [ -n "${OVMF_CODE:-}" ] || setup_error "OVMF firmware not found"
+fi
+
+# The OS image in out/<compiler>/<profile>/ (AGAST #5062), built once per
+# compiler per gate by indium/tools/build_os.sh and consumed read-only here.
+. "$PROJECTS_DIR/harland/tools/os_out.sh"
+os_out_build
+
+# The NIC line, exactly the Makefile's NET_DEV and test_msix_boot.sh's NIC
+# (AGAST #5086): the device behind the IOMMU.
+NIC_DEV="virtio-net-pci,netdev=net0,romfile=,disable-legacy=on,rx_queue_size=1024,iommu_platform=on"
+
+for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/$PRISM_INIT.elf" \
+         "$INITRAMFS_BIN/prism_demo.elf"; do
+    [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
+done
+
+WORK="$(mktemp -d)"
+cleanup() {
+    if [ -n "${KEEP_WORK:-}" ]; then
+        mkdir -p "$KEEP_WORK"
+        for b in no-serial serial; do
+            cp "$WORK/$b/frame.ppm" "$KEEP_WORK/prism-$b.ppm" 2>/dev/null
+            cp "$WORK/$b/screen.txt" "$KEEP_WORK/prism-$b.txt" 2>/dev/null
+        done
+    fi
+    rm -rf "$WORK"
+}
+trap cleanup EXIT
+
+mkdir -p "$WORK/esp/EFI/BOOT" "$WORK/esp/harland"
+python3 "$PROJECTS_DIR/harland/tools/mkinitramfs.py" \
+    --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
+    --init "$PRISM_INIT" --output "$WORK/initramfs.tar" >/dev/null \
+    || { echo "FAIL: mkinitramfs failed"; exit 1; }
+cp "$WORK/initramfs.tar" "$WORK/esp/harland/initramfs.tar"
+cp "$LOADER_EFI" "$WORK/esp/EFI/BOOT/BOOTX64.EFI"
+cp "$KERNEL_ELF" "$WORK/esp/harland/kernel.elf"
+
+vars=()
+for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVMF/OVMF_VARS.fd; do
+    if [ -f "$p" ]; then
+        cp "$p" "$WORK/vars.fd"
+        vars=(-drive "if=pflash,format=raw,file=$WORK/vars.fd")
+        break
+    fi
+done
+
+# One boot: name, then the -serial argument. Prints prism_frame.py's
+# `FRAME <seconds>` on success.
+boot() {
+    local name="$1" serial="$2"
+    local dir="$WORK/$name"
+    mkdir -p "$dir"
+    python3 "$SCRIPT_DIR/prism_frame.py" watch --qmp "$dir/qmp.sock" \
+        --shots "$dir" --timeout "$TIMEOUT" --absent 'rzsh>' -- \
+        qemu-system-x86_64 -cpu Haswell-v1 -smp 4 -m 2G \
+        -machine q35,kernel-irqchip=split \
+        -device intel-iommu,intremap=on,eim=on \
+        -device "$NIC_DEV" -netdev user,id=net0 \
+        -serial "$serial" -display none -vga std -no-reboot -monitor none \
+        -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \
+        -drive "format=raw,file=fat:rw:$WORK/esp"
+}
+
+frame_time() { printf '%s\n' "$1" | awk '/^FRAME /{print $2}'; }
+
+rc=0
+out_none="$(boot no-serial none)" || rc=1
+printf '%s\n' "$out_none"
+t_none="$(frame_time "$out_none")"
+
+t_file=""
+if [ "$COMPARE_SERIAL" = "1" ]; then
+    out_file="$(boot serial "file:$WORK/serial.log")" || rc=1
+    printf '%s\n' "$out_file"
+    t_file="$(frame_time "$out_file")"
+fi
+
+if [ "$rc" -eq 0 ]; then
+    echo "PASS: make prism boots to Prism's first frame, no shell, no serial console"
+    if [ -n "$t_file" ]; then
+        echo "Prism first frame: no serial ${t_none}s; serial file ${t_file}s"
+    else
+        echo "Prism first frame: no serial ${t_none}s"
+    fi
+fi
+exit "$rc"
