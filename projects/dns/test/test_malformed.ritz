@@ -1,0 +1,230 @@
+# test/test_malformed.ritz - malformed input is an Err, never a crash
+
+import ritzlib.gvec { Vec, vec_new }
+import lib.types
+import lib.wire
+import lib.build
+import test.support.packets
+
+[[test]]
+fn test_empty_message_is_truncated() -> i32
+    var empty: Vec<u8> = vec_new<u8>()
+    match parse_message(@empty)
+        Ok(_) =>
+            assert false, "there is no header"
+        Err(e) =>
+            let ok: bool = match e
+                Truncated => true
+                _ => false
+            assert ok, "Truncated"
+    0
+
+[[test]]
+fn test_header_alone_with_a_question_count_is_truncated() -> i32
+    var out: Vec<u8> = vec_new<u8>()
+    put_header(@&out, 1, 0, 0, 0)
+    match parse_message(@out)
+        Ok(_) =>
+            assert false, "the question is missing"
+        Err(e) =>
+            let ok: bool = match e
+                Truncated => true
+                _ => false
+            assert ok, "Truncated"
+    0
+
+[[test]]
+fn test_rdlength_past_end_is_truncated() -> i32
+    var out: Vec<u8> = vec_new<u8>()
+    put_header(@&out, 1, 1, 0, 0)
+    put_question(@&out)
+    put_name(@&out, "example.com")
+    put_u16(@&out, TYPE_A)
+    put_u16(@&out, CLASS_IN)
+    put_u16(@&out, 0)
+    put_u16(@&out, 60)
+    put_u16(@&out, 10)          # claims ten bytes
+    out.push(1)                 # but only one follows
+    match parse_message(@out)
+        Ok(_) =>
+            assert false, "the rdata runs past the buffer"
+        Err(e) =>
+            let ok: bool = match e
+                Truncated => true
+                _ => false
+            assert ok, "Truncated"
+    0
+
+[[test]]
+fn test_a_with_three_bytes_is_bad_rdata() -> i32
+    let raw: [3]u8 = [93, 184, 216]
+    let out: Vec<u8> = answer_packet(TYPE_A, @raw)
+    match parse_message(@out)
+        Ok(_) =>
+            assert false, "A is four bytes"
+        Err(e) =>
+            let ok: bool = match e
+                BadRData(n) => n == 1
+                _ => false
+            assert ok, "BadRData(A)"
+    0
+
+[[test]]
+fn test_txt_with_no_string_is_bad_rdata() -> i32
+    var raw: Vec<u8> = vec_new<u8>()
+    let out: Vec<u8> = answer_packet(TYPE_TXT, @raw)
+    match parse_message(@out)
+        Ok(_) =>
+            assert false, "TXT needs at least one string"
+        Err(e) =>
+            let ok: bool = match e
+                BadRData(n) => n == 16
+                _ => false
+            assert ok, "BadRData(TXT)"
+    0
+
+[[test]]
+fn test_txt_string_past_rdata_is_bad_rdata() -> i32
+    let raw: [4]u8 = [10, 'a', 'b', 'c']
+    let out: Vec<u8> = answer_packet(TYPE_TXT, @raw)
+    match parse_message(@out)
+        Ok(_) =>
+            assert false, "the string length overruns its rdata"
+        Err(e) =>
+            let ok: bool = match e
+                BadRData(n) => n == 16
+                _ => false
+            assert ok, "BadRData(TXT)"
+    0
+
+[[test]]
+fn test_opt_option_past_rdata_is_bad_rdata() -> i32
+    let raw: [6]u8 = [0, 1, 0, 10, 0, 0]
+    let out: Vec<u8> = answer_packet(TYPE_OPT, @raw)
+    match parse_message(@out)
+        Ok(_) =>
+            assert false, "the option length overruns its rdata"
+        Err(e) =>
+            let ok: bool = match e
+                BadRData(n) => n == 41
+                _ => false
+            assert ok, "BadRData(OPT)"
+    0
+
+[[test]]
+fn test_trailing_bytes_are_rejected() -> i32
+    var query: Vec<u8> = vec_new<u8>()
+    match build_query(3, "example.com", RecordType.A)
+        Ok(built) =>
+            query = built
+        Err(_) =>
+            assert false, "the query builds"
+    query.push(0xFF)
+    match parse_message(@query)
+        Ok(_) =>
+            assert false, "a byte after the last record is trailing"
+        Err(e) =>
+            let ok: bool = match e
+                TrailingBytes(n) => n == 1
+                _ => false
+            assert ok, "TrailingBytes"
+    0
+
+[[test]]
+fn test_header_flags_decode() -> i32
+    var out: Vec<u8> = vec_new<u8>()
+    put_u16(@&out, 0x1234)
+    put_u16(@&out, 0xFFFF)
+    put_u16(@&out, 0)
+    put_u16(@&out, 0)
+    put_u16(@&out, 0)
+    put_u16(@&out, 0)
+    match parse_message(@out)
+        Ok(msg) =>
+            assert msg.header.id == 0x1234, "id"
+            assert msg.header.response, "QR"
+            assert msg.header.opcode.value() == 15, "opcode"
+            assert msg.header.authoritative, "AA"
+            assert msg.header.truncated, "TC"
+            assert msg.header.recursion_desired, "RD"
+            assert msg.header.recursion_available, "RA"
+            assert msg.header.reserved == 7, "Z bits"
+            assert msg.header.rcode.value() == 15, "RCODE"
+        Err(_) =>
+            assert false, "a header with no sections parses"
+    0
+
+[[test]]
+fn test_compression_chain_over_the_hop_cap_is_rejected() -> i32
+    var out: Vec<u8> = vec_new<u8>()
+    put_header(@&out, 0, 130, 0, 0)
+    var prev_rdata: i64 = 0
+    for i in 0..130
+        out.push(0)                      # owner: root
+        put_u16(@&out, TYPE_CNAME)
+        put_u16(@&out, CLASS_IN)
+        put_u16(@&out, 0)
+        put_u16(@&out, 0)                # ttl
+        if i == 0
+            put_u16(@&out, 3)            # rdata: full name "a"
+            prev_rdata = out.len
+            put_name(@&out, "a")
+        else
+            put_u16(@&out, 2)            # rdata: pointer to the previous rdata
+            out.push(0xC0 | ((prev_rdata >> 8) & 0x3F) as u8)
+            out.push((prev_rdata & 0xFF) as u8)
+            prev_rdata = out.len - 2
+    match parse_message(@out)
+        Ok(_) =>
+            assert false, "130 chained pointers exceed the hop cap"
+        Err(e) =>
+            let ok: bool = match e
+                TooManyPointerHops => true
+                _ => false
+            assert ok, "TooManyPointerHops"
+    0
+
+[[test]]
+fn test_compression_bomb_hits_the_arena_cap() -> i32
+    var out: Vec<u8> = vec_new<u8>()
+    let records: i64 = 4200
+    put_header(@&out, 1, records as u16, 0, 0)
+    # A 255-byte question name: three 63-byte labels and one 61-byte label.
+    out.push(63)
+    for _ in 0..63
+        out.push('a')
+    out.push(63)
+    for _ in 0..63
+        out.push('b')
+    out.push(63)
+    for _ in 0..63
+        out.push('c')
+    out.push(61)
+    for _ in 0..61
+        out.push('d')
+    out.push(0)
+    put_u16(@&out, TYPE_A)
+    put_u16(@&out, CLASS_IN)
+    # Every answer owner points at the question name, so each copies 255
+    # bytes into the arena: 4200 of them pass the 1 MiB cap.
+    for _ in 0..records
+        out.push(0xC0)
+        out.push(0x0C)
+        put_u16(@&out, TYPE_A)
+        put_u16(@&out, CLASS_IN)
+        put_u16(@&out, 0)
+        put_u16(@&out, 60)
+        put_u16(@&out, 4)
+        out.push(93)
+        out.push(184)
+        out.push(216)
+        out.push(34)
+    match parse_message(@out)
+        Ok(_) =>
+            assert false, "the arena cap is exhausted"
+        Err(e) =>
+            let ok: bool = match e
+                TooLarge(_) => true
+                _ => false
+            assert ok, "TooLarge"
+    0

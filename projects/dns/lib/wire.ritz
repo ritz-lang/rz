@@ -1,0 +1,367 @@
+# lib/wire.ritz - parsing one DNS message (RFC 1035)
+#
+# The header, question, and answer, authority and additional sections parse
+# into the Message tree.  Every length is checked against what is left of the
+# buffer, and a compression pointer must point strictly backwards, so a
+# pointer loop or a label past the end is an error rather than a hang or an
+# overread.  Names are copied into the message arena in uncompressed wire
+# form; rdata this codec does not decode keeps its bytes there too.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import lib.types
+
+# ============================================================================
+# A bounded reader
+# ============================================================================
+
+# A cursor over `buf` from `pos` up to `end`.  Name parsing reaches anywhere
+# in the buffer (a pointer is an offset into the whole message), while fixed
+# fields stop at `end`, which is the rdata's end inside an RR.
+struct Reader
+    buf: Span<u8>
+    pos: i64
+    end: i64
+
+fn reader_new(buf: Span<u8>) -> Reader
+    Reader { buf: buf, pos: 0, end: buf.len }
+
+fn reader_sub(buf: Span<u8>, start: i64, len: i64) -> Reader
+    Reader { buf: buf, pos: start, end: start + len }
+
+impl Reader
+    fn remaining(self: @Reader) -> i64
+        self.end - self.pos
+
+    fn at_end(self: @Reader) -> bool
+        self.pos == self.end
+
+    fn take(self: @&Reader, n: i64) -> Result<Span<u8>, DnsError>
+        if n < 0 or self.pos < 0 or self.pos > self.end or n > self.end - self.pos
+            return Err(DnsError.Truncated)
+        let part: Span<u8> = self.buf.slice(self.pos, self.pos + n)
+        self.pos += n
+        Ok(part)
+
+    fn skip(self: @&Reader, n: i64) -> Result<(), DnsError>
+        if n < 0 or self.pos < 0 or self.pos > self.end or n > self.end - self.pos
+            return Err(DnsError.Truncated)
+        self.pos += n
+        Ok(())
+
+    fn read_u8(self: @&Reader) -> Result<u8, DnsError>
+        let part: Span<u8> = self.take(1)?
+        Ok(part[0])
+
+    fn read_u16(self: @&Reader) -> Result<u16, DnsError>
+        let part: Span<u8> = self.take(2)?
+        let hi: u16 = part[0] as u16
+        let lo: u16 = part[1] as u16
+        Ok((hi << 8) | lo)
+
+    fn read_u32(self: @&Reader) -> Result<u32, DnsError>
+        let hi: u32 = self.read_u16()? as u32
+        let lo: u32 = self.read_u16()? as u32
+        Ok((hi << 16) | lo)
+
+    # Read a possibly compressed name starting at the cursor and advance by
+    # the bytes it occupied at the cursor (a pointer counts as two).  The
+    # uncompressed form is appended to `arena`.
+    fn name(self: @&Reader, arena: @&Vec<u8>) -> Result<Name, DnsError>
+        let start: i64 = self.pos
+        let at: i64 = arena.len
+        var cursor: i64 = start
+        var consumed: i64 = 0
+        var jumped: bool = false
+        var hops: i64 = 0
+        var labels: i64 = 0
+        loop
+            if cursor < 0 or cursor >= self.buf.len
+                return Err(DnsError.Truncated)
+            let b: u8 = self.buf[cursor]
+            if b == 0
+                if arena.len >= MAX_ARENA_BYTES
+                    return Err(DnsError.TooLarge(arena.len + 1))
+                if not arena_push(arena, 0)
+                    return Err(DnsError.Oom)
+                if not jumped
+                    consumed = cursor - start + 1
+                if consumed < 0 or consumed > self.end - start
+                    return Err(DnsError.Truncated)
+                let total: i64 = arena.len - at
+                if total > MAX_NAME_LEN
+                    return Err(DnsError.NameTooLong)
+                self.pos = start + consumed
+                return Ok(Name { at: at, len: total })
+            let tag: u8 = b & LABEL_MASK
+            if tag == LABEL_POINTER
+                if cursor + 1 >= self.buf.len
+                    return Err(DnsError.Truncated)
+                let high: i64 = ((b as i64) & POINTER_OFFSET_MASK) << 8
+                let ptr: i64 = high | (self.buf[cursor + 1] as i64)
+                if ptr >= cursor
+                    return Err(DnsError.BadPointer(ptr))
+                if not jumped
+                    consumed = cursor - start + 2
+                jumped = true
+                hops += 1
+                if hops > MAX_POINTER_HOPS
+                    return Err(DnsError.TooManyPointerHops)
+                cursor = ptr
+                continue
+            if tag != 0
+                return Err(DnsError.BadLabel(tag))
+            let label_len: i64 = b as i64
+            if label_len > self.buf.len - cursor - 1
+                return Err(DnsError.Truncated)
+            labels += 1
+            if labels > MAX_NAME_LABELS
+                return Err(DnsError.TooManyLabels)
+            if arena.len - at + 1 + label_len > MAX_NAME_LEN
+                return Err(DnsError.NameTooLong)
+            if arena.len + 1 + label_len > MAX_ARENA_BYTES
+                return Err(DnsError.TooLarge(arena.len + 1 + label_len))
+            if not arena_push(arena, b)
+                return Err(DnsError.Oom)
+            for i in 0..label_len
+                if not arena_push(arena, self.buf[cursor + 1 + i])
+                    return Err(DnsError.Oom)
+            cursor += 1 + label_len
+
+# Append one byte to the arena.  false on OOM; the caller has already checked
+# the arena's cap.
+fn arena_push(arena: @&Vec<u8>, b: u8) -> bool
+    arena.push(b)
+
+# Copy `data` into the arena and return its offset.  The caller has already
+# checked that `data` lies inside the packet.
+fn arena_copy(arena: @&Vec<u8>, data: Span<u8>) -> Result<i64, DnsError>
+    if data.len < 0 or arena.len > MAX_ARENA_BYTES - data.len
+        return Err(DnsError.TooLarge(arena.len + data.len))
+    let at: i64 = arena.len
+    if not arena.push_span(data)
+        return Err(DnsError.Oom)
+    Ok(at)
+
+# ============================================================================
+# Header and sections
+# ============================================================================
+
+fn read_header(r: @&Reader) -> Result<Header, DnsError>
+    let id: u16 = r.read_u16()?
+    let flags: u16 = r.read_u16()?
+    let qd: i64 = r.read_u16()? as i64
+    let an: i64 = r.read_u16()? as i64
+    let ns: i64 = r.read_u16()? as i64
+    let ar: i64 = r.read_u16()? as i64
+    Ok(Header {
+        id: id,
+        response: (flags & FLAG_RESPONSE) != 0,
+        opcode: opcode_of(((flags & MASK_OPCODE) >> OPCODE_SHIFT) as u8),
+        authoritative: (flags & FLAG_AUTHORITATIVE) != 0,
+        truncated: (flags & FLAG_TRUNCATED) != 0,
+        recursion_desired: (flags & FLAG_RECURSION_DESIRED) != 0,
+        recursion_available: (flags & FLAG_RECURSION_AVAILABLE) != 0,
+        reserved: ((flags & MASK_RESERVED) >> RESERVED_SHIFT) as u8,
+        rcode: rcode_of((flags & MASK_RCODE) as u8),
+        question_count: qd,
+        answer_count: an,
+        authority_count: ns,
+        additional_count: ar
+    })
+
+fn read_question(r: @&Reader, arena: @&Vec<u8>) -> Result<Question, DnsError>
+    let name: Name = r.name(arena)?
+    let qtype: u16 = r.read_u16()?
+    let qclass: u16 = r.read_u16()?
+    Ok(Question { name: name, qtype: record_type_of(qtype), qclass: qclass })
+
+fn read_record(r: @&Reader, arena: @&Vec<u8>) -> Result<Record, DnsError>
+    let name: Name = r.name(arena)?
+    let rtype_n: u16 = r.read_u16()?
+    let class: u16 = r.read_u16()?
+    let ttl: u32 = r.read_u32()?
+    let rdlen: i64 = r.read_u16()? as i64
+    let spec: RdataSpec = RdataSpec {
+        rtype: record_type_of(rtype_n),
+        class: class,
+        ttl: ttl,
+        start: r.pos,
+        len: rdlen
+    }
+    let rdata: RData = parse_rdata(r.buf, @spec, arena)?
+    r.pos = spec.start + rdlen
+    Ok(Record {
+        name: name,
+        rtype: spec.rtype,
+        class: class,
+        ttl: ttl,
+        rdata: rdata
+    })
+
+# ============================================================================
+# Rdata
+# ============================================================================
+
+# The RR fields an rdata decoder needs, so the per-type helpers stay at three
+# parameters.
+struct RdataSpec
+    rtype: RecordType
+    class: u16          # the UDP payload size for OPT
+    ttl: u32            # extended rcode, version and flags for OPT
+    start: i64
+    len: i64
+
+fn rdata_bad(spec: @RdataSpec) -> DnsError
+    DnsError.BadRData(spec.rtype.value())
+
+fn read_a(r: @&Reader, spec: @RdataSpec) -> Result<RData, DnsError>
+    if spec.len != 4
+        return Err(DnsError.BadRData(TYPE_A))
+    let a: u8 = r.read_u8()?
+    let b: u8 = r.read_u8()?
+    let c: u8 = r.read_u8()?
+    let d: u8 = r.read_u8()?
+    Ok(RData.A(Ipv4 { a: a, b: b, c: c, d: d }))
+
+fn read_aaaa(r: @&Reader, spec: @RdataSpec) -> Result<RData, DnsError>
+    if spec.len != 16
+        return Err(DnsError.BadRData(TYPE_AAAA))
+    var bytes: [16]u8 = [0; 16]
+    for i in 0..16
+        bytes[i] = r.read_u8()?
+    Ok(RData.Aaaa(Ipv6 { bytes: bytes }))
+
+# A single name that must fill the whole rdata.
+fn read_rdata_name(r: @&Reader, spec: @RdataSpec, arena: @&Vec<u8>) -> Result<Name, DnsError>
+    let name: Name = r.name(arena)?
+    if not r.at_end()
+        return Err(rdata_bad(spec))
+    Ok(name)
+
+fn read_mx(r: @&Reader, spec: @RdataSpec, arena: @&Vec<u8>) -> Result<RData, DnsError>
+    let preference: u16 = r.read_u16()?
+    let exchange: Name = read_rdata_name(r, spec, arena)?
+    Ok(RData.Mx { preference: preference, exchange: exchange })
+
+fn read_txt(r: @&Reader, spec: @RdataSpec, arena: @&Vec<u8>) -> Result<RData, DnsError>
+    if spec.len == 0
+        return Err(DnsError.BadRData(TYPE_TXT))
+    while not r.at_end()
+        let string_len: i64 = r.read_u8()? as i64
+        if string_len > r.remaining()
+            return Err(DnsError.BadRData(TYPE_TXT))
+        r.skip(string_len)?
+    let data: Span<u8> = r.buf.slice(spec.start, spec.start + spec.len)
+    let at: i64 = arena_copy(arena, data)?
+    Ok(RData.Txt(RdataBytes { at: at, len: spec.len }))
+
+fn read_soa(r: @&Reader, spec: @RdataSpec, arena: @&Vec<u8>) -> Result<RData, DnsError>
+    let mname: Name = r.name(arena)?
+    let rname: Name = r.name(arena)?
+    let serial: u32 = r.read_u32()?
+    let refresh: u32 = r.read_u32()?
+    let retry: u32 = r.read_u32()?
+    let expire: u32 = r.read_u32()?
+    let minimum: u32 = r.read_u32()?
+    if not r.at_end()
+        return Err(rdata_bad(spec))
+    Ok(RData.Soa {
+        mname: mname, rname: rname, serial: serial, refresh: refresh,
+        retry: retry, expire: expire, minimum: minimum
+    })
+
+fn read_srv(r: @&Reader, spec: @RdataSpec, arena: @&Vec<u8>) -> Result<RData, DnsError>
+    let priority: u16 = r.read_u16()?
+    let weight: u16 = r.read_u16()?
+    let port: u16 = r.read_u16()?
+    let target: Name = read_rdata_name(r, spec, arena)?
+    Ok(RData.Srv { priority: priority, weight: weight, port: port, target: target })
+
+fn read_opt(packet: Span<u8>, spec: @RdataSpec, arena: @&Vec<u8>) -> Result<RData, DnsError>
+    let end: i64 = spec.start + spec.len
+    var q: i64 = spec.start
+    while q < end
+        if end - q < 4
+            return Err(DnsError.BadRData(TYPE_OPT))
+        let olen: i64 = ((packet[q + 2] as i64) << 8) | (packet[q + 3] as i64)
+        if olen > end - q - 4
+            return Err(DnsError.BadRData(TYPE_OPT))
+        q += 4 + olen
+    let at: i64 = arena_copy(arena, packet.slice(spec.start, end))?
+    Ok(RData.Opt {
+        udp_size: spec.class,
+        ext_rcode: (spec.ttl >> 24) as u8,
+        version: ((spec.ttl >> 16) & MASK_LOW8) as u8,
+        flags: (spec.ttl & MASK_LOW16) as u16,
+        options: RdataBytes { at: at, len: spec.len }
+    })
+
+fn read_other(pkt: Span<u8>, spec: @RdataSpec, n: u16, arena: @&Vec<u8>) -> Result<RData, DnsError>
+    let at: i64 = arena_copy(arena, pkt.slice(spec.start, spec.start + spec.len))?
+    Ok(RData.Other { rtype: n, data: RdataBytes { at: at, len: spec.len } })
+
+# The rdata of one RR over `[spec.start, spec.start + spec.len)`.  A name
+# inside rdata may follow a compression pointer outside that range, but the
+# bytes the name occupies at `spec.start` must fit inside it.
+fn parse_rdata(packet: Span<u8>, spec: @RdataSpec, arena: @&Vec<u8>) -> Result<RData, DnsError>
+    if spec.start < 0 or spec.len < 0 or spec.start > packet.len - spec.len
+        return Err(DnsError.Truncated)
+    var r: Reader = reader_sub(packet, spec.start, spec.len)
+    match spec.rtype
+        A =>
+            return read_a(@&r, spec)
+        Aaaa =>
+            return read_aaaa(@&r, spec)
+        Ns =>
+            return Ok(RData.Ns(read_rdata_name(@&r, spec, arena)?))
+        Cname =>
+            return Ok(RData.Cname(read_rdata_name(@&r, spec, arena)?))
+        Ptr =>
+            return Ok(RData.Ptr(read_rdata_name(@&r, spec, arena)?))
+        Mx =>
+            return read_mx(@&r, spec, arena)
+        Txt =>
+            return read_txt(@&r, spec, arena)
+        Soa =>
+            return read_soa(@&r, spec, arena)
+        Srv =>
+            return read_srv(@&r, spec, arena)
+        Opt =>
+            return read_opt(packet, spec, arena)
+        Other(n) =>
+            return read_other(packet, spec, n, arena)
+
+# ============================================================================
+# Parse
+# ============================================================================
+
+# One DNS message from `packet`: header, question, and the three RR sections.
+# Bytes after the last counted RR are an error.
+pub fn parse_message(packet: Span<u8>) -> Result<Message, DnsError>
+    var r: Reader = reader_new(packet)
+    let h: Header = read_header(@&r)?
+    var arena: Vec<u8> = vec_new<u8>()
+    var questions: Vec<Question> = vec_new<Question>()
+    var answers: Vec<Record> = vec_new<Record>()
+    var authorities: Vec<Record> = vec_new<Record>()
+    var additionals: Vec<Record> = vec_new<Record>()
+    for _ in 0..h.question_count
+        questions.push(read_question(@&r, @&arena)?)
+    for _ in 0..h.answer_count
+        answers.push(read_record(@&r, @&arena)?)
+    for _ in 0..h.authority_count
+        authorities.push(read_record(@&r, @&arena)?)
+    for _ in 0..h.additional_count
+        additionals.push(read_record(@&r, @&arena)?)
+    if not r.at_end()
+        return Err(DnsError.TrailingBytes(r.remaining()))
+    Ok(Message {
+        header: h,
+        questions: questions,
+        answers: answers,
+        authorities: authorities,
+        additionals: additionals,
+        arena: arena
+    })

@@ -1,0 +1,253 @@
+# test/test_name.ritz - names: labels, compression, limits and comparison
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.string { String }
+import lib.types
+import lib.wire
+import lib.text
+import test.support.packets
+
+[[test]]
+fn test_name_parses_into_labels() -> i32
+    var out: Vec<u8> = vec_new<u8>()
+    put_header(@&out, 1, 0, 0, 0)
+    put_name(@&out, "www.example.com")
+    put_u16(@&out, TYPE_A)
+    put_u16(@&out, CLASS_IN)
+    match parse_message(@out)
+        Ok(msg) =>
+            let name: Name = msg.questions[0].name
+            assert name_text(@msg, name).eq("www.example.com"), "presentation"
+            assert msg.name_label_count(name) == 3, "three labels"
+            assert msg.name_bytes(name).len == name.len, "wire bytes are the whole name"
+            assert msg.arena_bytes().len > 0, "the arena owns the name"
+            match msg.name_label(name, 1)
+                Some(label) =>
+                    assert label.len == 7 and label[0] == 'e', "second label"
+                None =>
+                    assert false, "the second label exists"
+            assert msg.name_eq_text(name, "WWW.Example.COM"), "case-insensitive text"
+            assert not msg.name_eq_text(name, "example.com"), "not a suffix match"
+        Err(_) =>
+            assert false, "the name parses"
+    0
+
+[[test]]
+fn test_name_compression_resolves_backwards() -> i32
+    var out: Vec<u8> = vec_new<u8>()
+    put_header(@&out, 1, 1, 0, 0)
+    put_name(@&out, "www.example.com")     # question name at offset 12
+    put_u16(@&out, TYPE_CNAME)
+    put_u16(@&out, CLASS_IN)
+    # answer: owner is a pointer to the question name
+    out.push(0xC0)
+    out.push(0x0C)
+    put_u16(@&out, TYPE_CNAME)
+    put_u16(@&out, CLASS_IN)
+    out.push(0)
+    out.push(0)
+    out.push(0x0E)
+    out.push(0x10)                          # ttl 3600
+    out.push(0)
+    out.push(10)                            # rdlength: 1 + 7 + 2
+    out.push(7)
+    out.push_span("example".as_bytes())
+    out.push(0xC0)                          # pointer to "com" inside the question
+    out.push(24)
+    match parse_message(@out)
+        Ok(msg) =>
+            assert msg.answers.len == 1, "one answer"
+            let answer: Record = msg.answers[0]
+            assert msg.name_eq_text(answer.name, "www.example.com"), "owner pointer"
+            match answer.rdata
+                Cname(target) =>
+                    assert msg.name_eq_text(target, "example.com"), "rdata label plus pointer"
+                _ =>
+                    assert false, "a CNAME"
+        Err(_) =>
+            assert false, "backwards pointers parse"
+    0
+
+[[test]]
+fn test_name_self_pointer_is_rejected() -> i32
+    let wire: [2]u8 = [0xC0, 0x0C]
+    let out: Vec<u8> = question_only(@wire, TYPE_A)
+    match parse_message(@out)
+        Ok(_) =>
+            assert false, "a self pointer is not backwards"
+        Err(e) =>
+            let ok: bool = match e
+                BadPointer(_) => true
+                _ => false
+            assert ok, "BadPointer"
+    0
+
+[[test]]
+fn test_name_forward_pointer_is_rejected() -> i32
+    let wire: [2]u8 = [0xC0, 0x0D]
+    let out: Vec<u8> = question_only(@wire, TYPE_A)
+    match parse_message(@out)
+        Ok(_) =>
+            assert false, "a forward pointer is rejected"
+        Err(e) =>
+            let ok: bool = match e
+                BadPointer(_) => true
+                _ => false
+            assert ok, "BadPointer"
+    0
+
+[[test]]
+fn test_name_label_past_end_is_truncated() -> i32
+    let wire: [3]u8 = [5, 'a', 'b']
+    let out: Vec<u8> = question_only(@wire, TYPE_A)
+    match parse_message(@out)
+        Ok(_) =>
+            assert false, "the label overruns the buffer"
+        Err(e) =>
+            let ok: bool = match e
+                Truncated => true
+                _ => false
+            assert ok, "Truncated"
+    0
+
+[[test]]
+fn test_name_reserved_label_bits_are_rejected() -> i32
+    let wire: [1]u8 = [0x40]
+    let out: Vec<u8> = question_only(@wire, TYPE_A)
+    match parse_message(@out)
+        Ok(_) =>
+            assert false, "0x40 is not a label"
+        Err(e) =>
+            let ok: bool = match e
+                BadLabel(_) => true
+                _ => false
+            assert ok, "BadLabel"
+    0
+
+[[test]]
+fn test_name_over_255_bytes_is_rejected() -> i32
+    var wire: Vec<u8> = vec_new<u8>()
+    for _ in 0..4
+        wire.push(63)
+        for _ in 0..63
+            wire.push('a')
+    wire.push(0)
+    let out: Vec<u8> = question_only(@wire, TYPE_A)
+    match parse_message(@out)
+        Ok(_) =>
+            assert false, "four 63-byte labels are 257 wire bytes"
+        Err(e) =>
+            let ok: bool = match e
+                NameTooLong => true
+                _ => false
+            assert ok, "NameTooLong"
+    0
+
+[[test]]
+fn test_name_127_labels_is_the_maximum() -> i32
+    var wire: Vec<u8> = vec_new<u8>()
+    for _ in 0..127
+        wire.push(1)
+        wire.push('a')
+    wire.push(0)
+    let out: Vec<u8> = question_only(@wire, TYPE_A)
+    match parse_message(@out)
+        Ok(msg) =>
+            assert msg.name_label_count(msg.questions[0].name) == 127, "127 labels"
+        Err(_) =>
+            assert false, "127 one-byte labels fit in 255 bytes"
+    0
+
+[[test]]
+fn test_name_128_labels_is_rejected() -> i32
+    var wire: Vec<u8> = vec_new<u8>()
+    for _ in 0..128
+        wire.push(1)
+        wire.push('a')
+    wire.push(0)
+    let out: Vec<u8> = question_only(@wire, TYPE_A)
+    match parse_message(@out)
+        Ok(_) =>
+            assert false, "128 labels exceed the limit"
+        Err(e) =>
+            let ok: bool = match e
+                TooManyLabels => true
+                _ => false
+            assert ok, "TooManyLabels"
+    0
+
+[[test]]
+fn test_name_escapes_presentation_specials() -> i32
+    var out: Vec<u8> = vec_new<u8>()
+    put_header(@&out, 1, 0, 0, 0)
+    out.push(4)
+    out.push('a')
+    out.push('.')
+    out.push(' ')
+    out.push('b')
+    out.push(0)
+    put_u16(@&out, TYPE_A)
+    put_u16(@&out, CLASS_IN)
+    match parse_message(@out)
+        Ok(msg) =>
+            let text: String = name_text(@msg, msg.questions[0].name)
+            assert text.eq("a\\.\\032b"), "dot and space escaped"
+        Err(_) =>
+            assert false, "any label byte parses"
+    0
+
+[[test]]
+fn test_name_text_root_is_dot() -> i32
+    var out: Vec<u8> = vec_new<u8>()
+    put_header(@&out, 1, 0, 0, 0)
+    out.push(0)
+    put_u16(@&out, TYPE_A)
+    put_u16(@&out, CLASS_IN)
+    match parse_message(@out)
+        Ok(msg) =>
+            assert name_text(@msg, msg.questions[0].name).eq("."), "the root"
+            assert msg.name_is_root(msg.questions[0].name), "root predicate"
+        Err(_) =>
+            assert false, "the root parses"
+    0
+
+[[test]]
+fn test_name_eq_is_case_insensitive_across_records() -> i32
+    var out: Vec<u8> = vec_new<u8>()
+    put_header(@&out, 1, 2, 0, 0)
+    put_name(@&out, "Example.COM")
+    put_u16(@&out, TYPE_A)
+    put_u16(@&out, CLASS_IN)
+    put_name(@&out, "example.com")
+    put_u16(@&out, TYPE_A)
+    put_u16(@&out, CLASS_IN)
+    out.push(0)
+    out.push(0)
+    out.push(0)
+    out.push(60)
+    out.push(0)
+    out.push(4)
+    out.push(93)
+    out.push(184)
+    out.push(216)
+    out.push(34)
+    put_name(@&out, "other.example.com")
+    put_u16(@&out, TYPE_A)
+    put_u16(@&out, CLASS_IN)
+    out.push(0)
+    out.push(0)
+    out.push(0)
+    out.push(60)
+    out.push(0)
+    out.push(4)
+    out.push(10)
+    out.push(0)
+    out.push(0)
+    out.push(1)
+    match parse_message(@out)
+        Ok(msg) =>
+            assert msg.name_eq(msg.questions[0].name, msg.answers[0].name), "case-insensitive"
+            assert not msg.name_eq(msg.questions[0].name, msg.answers[1].name), "a different name"
+        Err(_) =>
+            assert false, "two spellings of one name parse"
+    0

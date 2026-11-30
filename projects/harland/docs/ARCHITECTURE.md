@@ -188,7 +188,8 @@ Each connection/channel uses a **shared ring buffer**:
 
 ### Phase 6: User Application
 1. **Simple HTTP client**
-2. **DNS resolution**
+2. **DNS resolution** — its own ring-3 service, `resolvd`, not a per-app
+   library; see [`DNS.md`](DNS.md)
 3. **TLS (using cryptosec)**
 4. **Fetch a web page!**
 

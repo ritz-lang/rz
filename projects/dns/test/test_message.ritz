@@ -1,0 +1,130 @@
+# test/test_message.ritz - a built query has the wire shape RFC 1035 and
+# RFC 6891 (EDNS0) define, and the parser reads it back.
+
+import ritzlib.string { String, string_new }
+import lib.types
+import lib.wire
+import lib.build
+import lib.text
+
+[[test]]
+fn test_build_query_has_header_question_and_edns0() -> i32
+    match build_query(0x1234, "example.com", RecordType.A)
+        Ok(packet) =>
+            assert packet.len == 40, "12 header + 17 question + 11 OPT"
+            assert packet[0] == 0x12 and packet[1] == 0x34, "id"
+            assert packet[2] == 0x01 and packet[3] == 0x00, "RD is the only flag"
+            assert packet[4] == 0 and packet[5] == 1, "one question"
+            assert packet[6] == 0 and packet[7] == 0, "no answers"
+            assert packet[8] == 0 and packet[9] == 0, "no authority"
+            assert packet[10] == 0 and packet[11] == 1, "one additional"
+            assert packet[12] == 7, "first label length"
+            assert packet[13] == 'e' and packet[19] == 'e', "example"
+            assert packet[20] == 3 and packet[21] == 'c', "com"
+            assert packet[24] == 0, "root terminator"
+            assert packet[25] == 0 and packet[26] == 1, "A"
+            assert packet[27] == 0 and packet[28] == 1, "IN"
+            assert packet[29] == 0, "OPT owner is the root"
+            assert packet[30] == 0 and packet[31] == 41, "OPT type"
+            assert packet[32] == 0x04 and packet[33] == 0xD0, "udp size 1232"
+            assert packet[36] == 0 and packet[37] == 0, "rdlength 0"
+        Err(_) =>
+            assert false, "building a query never fails"
+    0
+
+[[test]]
+fn test_parse_reads_back_a_built_query() -> i32
+    match build_query(7, "example.com", RecordType.A)
+        Ok(packet) =>
+            match parse_message(@packet)
+                Ok(msg) =>
+                    assert msg.header.id == 7, "id"
+                    assert msg.header.recursion_desired, "RD"
+                    assert not msg.header.response, "a query"
+                    assert msg.questions.len == 1, "one question"
+                    let q: Question = msg.questions[0]
+                    assert name_text(@msg, q.name).eq("example.com"), "qname"
+                    assert q.qtype.value() == TYPE_A, "qtype"
+                    assert q.qclass == CLASS_IN, "qclass"
+                    assert msg.additionals.len == 1, "one additional"
+                    let opt: Record = msg.additionals[0]
+                    assert msg.name_is_root(opt.name), "OPT owner"
+                    match opt.rdata
+                        Opt(udp_size, ext_rcode, version, flags, _) =>
+                            assert udp_size == 1232, "advertised size"
+                            assert ext_rcode == 0 and version == 0 and flags == 0, "zeroed"
+                        _ =>
+                            assert false, "the additional is an OPT"
+                Err(_) =>
+                    assert false, "a built query parses"
+        Err(_) =>
+            assert false, "building a query never fails"
+    0
+
+[[test]]
+fn test_build_query_accepts_root_and_trailing_dot() -> i32
+    match build_query(2, "example.com.", RecordType.Aaaa)
+        Ok(packet) =>
+            match parse_message(@packet)
+                Ok(msg) =>
+                    assert msg.name_eq_text(msg.questions[0].name, "example.com"), "trailing dot"
+                    assert msg.questions[0].qtype.value() == TYPE_AAAA, "AAAA"
+                Err(_) =>
+                    assert false, "a trailing dot builds and parses"
+        Err(_) =>
+            assert false, "a trailing dot is allowed"
+    match build_query(3, ".", RecordType.Ns)
+        Ok(packet) =>
+            match parse_message(@packet)
+                Ok(msg) =>
+                    assert msg.name_is_root(msg.questions[0].name), "the root"
+                Err(_) =>
+                    assert false, "the root builds and parses"
+        Err(_) =>
+            assert false, "the root is a name"
+    0
+
+[[test]]
+fn test_build_query_rejects_bad_names() -> i32
+    match build_query(1, "", RecordType.A)
+        Ok(_) =>
+            assert false, "the empty text is not a name"
+        Err(e) =>
+            let ok: bool = match e
+                BadName => true
+                _ => false
+            assert ok, "BadName for empty text"
+    match build_query(1, "..", RecordType.A)
+        Ok(_) =>
+            assert false, "an empty label is not a name"
+        Err(e) =>
+            let ok: bool = match e
+                BadName => true
+                _ => false
+            assert ok, "BadName for an empty label"
+    var label: String = string_new()
+    for _ in 0..64
+        label.push('a')
+    match build_query(1, label.as_view(), RecordType.A)
+        Ok(_) =>
+            assert false, "a label is at most 63 bytes"
+        Err(e) =>
+            let ok: bool = match e
+                NameTooLong => true
+                _ => false
+            assert ok, "NameTooLong for a 64-byte label"
+    var long_name: String = string_new()
+    for part in 0..4
+        if part > 0
+            long_name.push('.')
+        for _ in 0..63
+            long_name.push('a')
+    match build_query(1, long_name.as_view(), RecordType.A)
+        Ok(_) =>
+            assert false, "four 63-byte labels exceed 255 wire bytes"
+        Err(e) =>
+            let ok: bool = match e
+                NameTooLong => true
+                _ => false
+            assert ok, "NameTooLong for the whole name"
+    0

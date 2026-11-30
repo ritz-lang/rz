@@ -1,0 +1,245 @@
+# Harland DNS Resolver (`resolvd`)
+
+| | |
+|---|---|
+| Status | Approved design (round 1, 2026-11-30); the codec is being built in [`projects/dns`](../../dns/) |
+| Audience | Harland networking, `resolvd` and `libnet` implementers |
+| Seat | A ring-3 service: a CPL-3 process with service capabilities, its own address space |
+| Related | [`RING2_NET.md`](RING2_NET.md) (netd: L2-L4), [`ARCHITECTURE.md`](ARCHITECTURE.md) (D8 ring model), AGAST #5116 (epic), #5119 (D1 codec), #5127 (this document) |
+
+## Decisions
+
+1. **Home: `resolvd`.** DNS is its own ring-3 service. It is a client of
+   netd's application exchange over `libnet`'s UDP calls. It is not in netd:
+   netd owns the NIC's MMIO, IRQ and DMA, runs pinned to its CPU, and keeps
+   untrusted DNS parsing, timers, cache and configuration out of the packet
+   path. netd covers L2-L4 (Ethernet, ARP, IPv4, ICMP, DHCP, UDP and port
+   demux); DNS is L7.
+2. **Policy keys on both the name and the client.** Name policy is split DNS:
+   the longest matching suffix wins, and the default is the DHCP lease's
+   servers. Client policy is a profile carried by the resolver capability the
+   process was spawned with; the process cannot opt out of it.
+3. **How an application reaches it.** A resolver capability is handed over at
+   spawn by init or the parent. Read-only status is at `/sys/net/dns`, served
+   by `resolvd` through the `/sys` mechanism (#5097).
+4. **Configuration is `/etc/resolve.toml`,** read with the ritzlib TOML parser
+   (#5099). Runtime changes go through `resolvctl`, which needs the admin
+   right on the resolver capability.
+
+## Ring model: tiers are grants, not CPU modes
+
+There are no ring-1 or ring-2 CPU modes in Harland. Every non-kernel process,
+netd and `resolvd` included, runs at CPL 3 in its own address space with the
+kernel half unmapped (`ARCHITECTURE.md`, decision D8). "Ring 1" and "ring 2"
+name permission sets: what the kernel grants a process at spawn. A driver's
+grants let it program a device; a system service's grants let it serve its
+exchange. `resolvd` is a ring-3 service because it holds service grants, not
+because it runs at a different privilege level. It holds no device grant and
+no port I/O.
+
+## Diagram 1: OKI layers to Harland processes
+
+```mermaid
+graph TB
+    subgraph L7["L7 application"]
+        APP["apps: browser, curl, resolvctl"]
+        RESOLVD["<b>resolvd</b><br/>DNS resolver service<br/>CPL 3, service grants"]
+    end
+    subgraph L56["L5-L6 session / presentation"]
+        TLS["TLS 1.3 (cryptosec), in the app"]
+        DNSTXT["DNS message codec<br/>projects/dns, in resolvd and libdns"]
+    end
+    subgraph L4["L4 transport"]
+        UDP["UDP + port demux<br/>netd"]
+        TCP["TCP (later milestone)<br/>netd"]
+    end
+    subgraph L3["L3 network"]
+        IP["IPv4, ICMP, ARP, DHCP<br/>netd"]
+    end
+    subgraph L2["L2 link"]
+        ETH["Ethernet<br/>netd's NIC library"]
+    end
+    subgraph L1["L1 physical"]
+        NIC["virtio-net / ENA<br/>MMIO, IRQ, DMA grants"]
+    end
+    subgraph R0["kernel, CPL 0"]
+        K["memory, interrupts, IPC, grants"]
+    end
+    APP -->|resolver capability| RESOLVD
+    APP --> TLS
+    RESOLVD --> DNSTXT
+    TLS --> TCP
+    RESOLVD -->|libnet UDP| UDP
+    UDP --> IP
+    TCP --> IP
+    IP --> ETH
+    ETH --> NIC
+    NIC --> K
+    RESOLVD -.->|no device grant| K
+    APP -.->|spawn grants| K
+```
+
+netd is a single CPL-3 process holding both its NIC's ring-1 grants and its
+ring-2 service grants (decision D9 in `RING2_NET.md`); the two lower tiers in
+the diagram are permission sets inside that one process.
+
+## Diagram 2: `resolvd` architecture
+
+```mermaid
+graph LR
+    APP["application<br/>libdns client"] -->|resolver capability| CAP["request / reply<br/>exchange"]
+    ADMIN["resolvctl<br/>admin right"] -->|config commands| CAP
+    subgraph RESOLVD["resolvd (CPL 3)"]
+        CAP --> CORE["resolver core<br/>query, cache, policy"]
+        CORE --> CODEC["DNS codec<br/>projects/dns<br/>parse, build, names, rdata"]
+        CORE --> POLICY["policy<br/>name suffix + client profile"]
+        CORE --> CACHE["answer cache<br/>TTL expiry (Clock trait)"]
+        CORE --> CFG["/etc/resolve.toml<br/>ritzlib TOML (#5099)"]
+        CORE --> RNG["query id and source port<br/>(Random trait, GetRandom #5121)"]
+        CORE --> STAT["/sys/net/dns<br/>read-only status (#5097)"]
+    end
+    CORE -->|libnet net_send_to / net_recv_from| NETD["netd<br/>L2-L4, app exchange"]
+    NETD --> SERVER["upstream DNS server<br/>UDP/53"]
+    DHCP["DHCP lease<br/>(netd, NetAddr 225)"] --> CORE
+```
+
+The resolver core is pure: I/O, the clock and randomness are traits, so the
+whole decision path is host-tested without a network.
+
+## Diagram 3: one lookup
+
+```mermaid
+sequenceDiagram
+    participant App as application (libdns)
+    participant R as resolvd
+    participant N as netd
+    participant S as upstream server
+    App->>R: resolve("www.example.com", A)
+    R->>R: policy: longest suffix, client profile
+    R->>R: cache lookup
+    alt fresh answer cached
+        R-->>App: answer
+    else miss
+        R->>R: query id and source port from Random
+        R->>R: build query, RD, EDNS0 UDP 1232
+        R->>N: net_send_to(udp, server, 53)
+        N->>S: UDP datagram
+        S-->>N: UDP datagram
+        N-->>R: net_recv_from
+        R->>R: check id, source address/port, question
+        R->>R: parse_message (bounds, pointers, names)
+        alt TC bit set
+            R-->>App: error TruncatedAnswer (report, no retry: #5153)
+        else
+            R->>R: cache with TTL
+            R-->>App: answer
+        end
+    end
+```
+
+## The codec and the resolver core
+
+[`projects/dns`](../../dns/) is the core-library-tier project beside `http`.
+It is pure Ritz: its modules import only the ritzlib core
+(`gvec`, `option`, `result`, `span`, `string`, `strview`), so the kernel side
+could use it later. It has no sockets, no clock and no files.
+
+- `lib/types.ritz`: the message tree. A name is a bounded view into the
+  message's arena; per-type rdata enums; one `DnsError` per failure.
+- `lib/wire.ritz`: parse and encode. Header, question, answer, authority and
+  additional sections; names with compression; A, AAAA, NS, CNAME, PTR, MX,
+  TXT, SOA, SRV and OPT; any other type is kept as raw bytes. `build_query`
+  emits one question with RD and an EDNS0 OPT advertising 1232 bytes (the DNS
+  Flag Day value; below the app exchange's 2048-byte slot).
+- `lib/text.ritz`: RFC 1035 presentation text for names and known rdata, and
+  RFC 3597 `\# <len> <hex>` for unknown types.
+
+The split between the codec and the resolver (D2 onward) is deliberate: the
+codec decides bytes, the resolver decides policy, retries, cache and time.
+
+## Security
+
+Everything a server sends is untrusted input:
+
+- **Randomness.** The query ID and the source port come from `GetRandom`
+  (#5121 D5), never a sequential ID.
+- **Reply matching.** A reply is accepted only when its ID, source address and
+  source port match the outstanding query, and its question matches the
+  question that was sent (name compared ASCII case-insensitively, and the
+  type and class). A mismatched datagram is dropped without touching the
+  cache.
+- **Compression.** A name compression pointer must point strictly backwards.
+  A self or forward pointer is an error; a name with more than 127 pointer
+  hops is an error, so no chain can loop or run long.
+- **Limits.** A name is at most 255 wire bytes and 127 labels. Every
+  length is compared with what is left of the buffer before it is read. Raw
+  names copied out of a packet are capped by the message arena's size, so a
+  compression bomb fails instead of expanding without bound.
+- **Failure.** A malformed message is a `Result` error from the codec. It
+  never stops the process, hangs it or reads past the buffer. The parser also
+  rejects bytes after the last counted record.
+- **Truncation.** A UDP answer with TC set is reported to the caller, never
+  silently cached and never retried here.
+
+## Configuration: `/etc/resolve.toml`
+
+Read once at start and on `resolvctl reload` with the ritzlib TOML parser.
+
+```toml
+[resolver]
+timeout_ms = 2000
+attempts = 3
+edns_udp_size = 1232
+
+# The default servers. Empty means "the servers the DHCP lease names", read
+# from netd's address snapshot (NetAddr 225).
+[default]
+servers = []
+
+# Split DNS: the longest matching suffix wins.
+[split."corp.example.com"]
+servers = ["10.0.0.53", "10.0.0.54"]
+
+# A client profile names the suffixes its resolver capability may ask for.
+[policy.unrestricted]
+suffixes = ["."]
+
+[policy.corp]
+suffixes = ["corp.example.com"]
+servers = ["10.0.0.53"]
+```
+
+The name key selects the servers (longest suffix; default = DHCP lease
+servers). The client key restricts what the process may ask: a request
+outside the profile's suffixes is refused even if a split rule would resolve
+it. A capability carries exactly one profile, chosen at spawn; there is no
+per-request override and no way for the process to widen it.
+
+`resolvctl` uses the admin right on the resolver capability for changes:
+
+```text
+resolvctl status
+resolvctl reload                 # re-read /etc/resolve.toml
+resolvctl servers add 192.0.2.53
+resolvctl split add corp.example.com 10.0.0.53
+```
+
+`resolvctl` writes `/etc/resolve.toml` through its filesystem capability and
+asks `resolvd` to reload; without the admin right the request is refused.
+
+## Status: `/sys/net/dns`
+
+`resolvd` serves a read-only status file through the `/sys` mechanism
+(#5097): the policy in force, the default and split servers with their source
+(DHCP lease or config), cache size and hit/miss counts, the last error, and
+whether the lease has a server at all. No query or answer content is exposed.
+
+## Non-goals and gaps
+
+- **No TCP retry.** netd has no TCP yet (#5147). A truncated (TC) UDP answer
+  is reported to the caller. Retrying over TCP is D13 (#5153).
+- **No DoT, DoH or DNSSEC.** DNS is plain UDP. DNSSEC validation, DNS over TLS
+  and DNS over HTTPS are out of scope for this design.
+- **No mDNS or LLMNR.**
+- **No serving DNS to the LAN.** `resolvd` is a client resolver only.
+- **No ring-1/2 CPU modes.** As above, tiers are grants.

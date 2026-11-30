@@ -1,0 +1,236 @@
+# lib/build.ritz - encoding a DNS message and building a recursive query
+#
+# The inverse of lib/wire.ritz: names are written uncompressed, and a parsed
+# value's arena bounds become the bytes they name.  `build_query` is the one
+# query this library emits: one question, RD set, and an EDNS0 OPT
+# advertising 1232 bytes.
+
+import ritzlib.gvec { Vec, vec_with_cap }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.strview { StrView }
+import lib.types
+
+# ============================================================================
+# Field writers
+# ============================================================================
+
+fn out_u8(out: @&Vec<u8>, v: u8) -> Result<(), DnsError>
+    if not out.push(v)
+        return Err(DnsError.Oom)
+    Ok(())
+
+fn out_u16(out: @&Vec<u8>, v: u16) -> Result<(), DnsError>
+    out_u8(out, (v >> 8) as u8)?
+    out_u8(out, (v & 0xFF) as u8)
+
+fn out_u32(out: @&Vec<u8>, v: u32) -> Result<(), DnsError>
+    out_u16(out, (v >> 16) as u16)?
+    out_u16(out, (v & 0xFFFF) as u16)
+
+fn out_name(out: @&Vec<u8>, msg: @Message, name: Name) -> Result<(), DnsError>
+    let bytes: Span<u8> = msg.name_bytes(name)
+    if bytes.len != name.len
+        return Err(DnsError.BadName)
+    if not out.push_span(bytes)
+        return Err(DnsError.Oom)
+    Ok(())
+
+fn out_arena(out: @&Vec<u8>, msg: @Message, bytes: RdataBytes, rtype: u16) -> Result<(), DnsError>
+    let arena: Span<u8> = msg.arena_bytes()
+    if bytes.at < 0 or bytes.len < 0 or bytes.at > arena.len - bytes.len
+        return Err(DnsError.BadRData(rtype))
+    if not out.push_span(arena.slice(bytes.at, bytes.at + bytes.len))
+        return Err(DnsError.Oom)
+    Ok(())
+
+fn set_u16(out: @&Vec<u8>, at: i64, v: u16)
+    out.set(at, (v >> 8) as u8)
+    out.set(at + 1, (v & 0xFF) as u8)
+
+# ============================================================================
+# Rdata
+# ============================================================================
+
+fn encode_rdata(out: @&Vec<u8>, msg: @Message, rec: @Record) -> Result<(), DnsError>
+    match rec.rdata
+        A(ip) =>
+            out_u8(out, ip.a)?
+            out_u8(out, ip.b)?
+            out_u8(out, ip.c)?
+            out_u8(out, ip.d)?
+            return Ok(())
+        Aaaa(ip6) =>
+            for i in 0..16
+                out_u8(out, ip6.bytes[i])?
+            return Ok(())
+        Ns(name) =>
+            return out_name(out, msg, name)
+        Cname(name) =>
+            return out_name(out, msg, name)
+        Ptr(name) =>
+            return out_name(out, msg, name)
+        Mx { preference, exchange } =>
+            out_u16(out, preference)?
+            return out_name(out, msg, exchange)
+        Txt(bytes) =>
+            return out_arena(out, msg, bytes, rec.rtype.value())
+        Soa { mname, rname, serial, refresh, retry, expire, minimum } =>
+            out_name(out, msg, mname)?
+            out_name(out, msg, rname)?
+            out_u32(out, serial)?
+            out_u32(out, refresh)?
+            out_u32(out, retry)?
+            out_u32(out, expire)?
+            out_u32(out, minimum)?
+            return Ok(())
+        Srv { priority, weight, port, target } =>
+            out_u16(out, priority)?
+            out_u16(out, weight)?
+            out_u16(out, port)?
+            return out_name(out, msg, target)
+        Opt(_, _, _, _, options) =>
+            return out_arena(out, msg, options, rec.rtype.value())
+        Other(rtype, data) =>
+            return out_arena(out, msg, data, rtype)
+
+# The EDNS0 class and TTL fields the record itself does not carry.
+struct OptFields
+    udp_size: u16
+    ttl: u32
+
+fn opt_fields(rec: @Record) -> Option<OptFields>
+    match rec.rdata
+        Opt(udp_size, ext_rcode, version, flags, _) =>
+            let high: u32 = ((ext_rcode as u32) << 24) | ((version as u32) << 16)
+            let ttl: u32 = high | (flags as u32)
+            return Some(OptFields { udp_size: udp_size, ttl: ttl })
+        _ =>
+            return None
+
+fn encode_record(out: @&Vec<u8>, msg: @Message, rec: @Record) -> Result<(), DnsError>
+    out_name(out, msg, rec.name)?
+    out_u16(out, rec.rtype.value())?
+    match opt_fields(rec)
+        Some(fields) =>
+            out_u16(out, fields.udp_size)?
+            out_u32(out, fields.ttl)?
+        None =>
+            out_u16(out, rec.class)?
+            out_u32(out, rec.ttl)?
+    let len_at: i64 = out.len
+    out_u16(out, 0)?
+    let rdata_at: i64 = out.len
+    encode_rdata(out, msg, rec)?
+    let rdata_len: i64 = out.len - rdata_at
+    if rdata_len > MAX_U16
+        return Err(DnsError.TooLarge(rdata_len))
+    set_u16(out, len_at, rdata_len as u16)
+    Ok(())
+
+# ============================================================================
+# Message
+# ============================================================================
+
+fn fits_u16(n: i64) -> bool
+    n >= 0 and n <= MAX_U16
+
+# The message re-encoded with uncompressed names, or an error when a count,
+# an rdata length or the whole message does not fit the wire's 16 bits.
+pub fn encode_message(msg: @Message) -> Result<Vec<u8>, DnsError>
+    if not fits_u16(msg.questions.len) or not fits_u16(msg.answers.len)
+        return Err(DnsError.TooLarge(msg.questions.len))
+    if not fits_u16(msg.authorities.len) or not fits_u16(msg.additionals.len)
+        return Err(DnsError.TooLarge(msg.authorities.len))
+    var out: Vec<u8> = vec_with_cap<u8>(512)
+    let h: Header = msg.header
+    out_u16(@&out, h.id)?
+    var flags: u16 = 0
+    if h.response
+        flags = flags | FLAG_RESPONSE
+    flags = flags | (((h.opcode.value() as u16) & 0x0F) << OPCODE_SHIFT)
+    if h.authoritative
+        flags = flags | FLAG_AUTHORITATIVE
+    if h.truncated
+        flags = flags | FLAG_TRUNCATED
+    if h.recursion_desired
+        flags = flags | FLAG_RECURSION_DESIRED
+    if h.recursion_available
+        flags = flags | FLAG_RECURSION_AVAILABLE
+    flags = flags | (((h.reserved as u16) & 0x07) << RESERVED_SHIFT)
+    flags = flags | ((h.rcode.value() as u16) & MASK_RCODE)
+    out_u16(@&out, flags)?
+    out_u16(@&out, msg.questions.len as u16)?
+    out_u16(@&out, msg.answers.len as u16)?
+    out_u16(@&out, msg.authorities.len as u16)?
+    out_u16(@&out, msg.additionals.len as u16)?
+    for i in 0..msg.questions.len
+        let q: Question = msg.questions[i]
+        out_name(@&out, msg, q.name)?
+        out_u16(@&out, q.qtype.value())?
+        out_u16(@&out, q.qclass)?
+    for i in 0..msg.answers.len
+        encode_record(@&out, msg, @msg.answers[i])?
+    for i in 0..msg.authorities.len
+        encode_record(@&out, msg, @msg.authorities[i])?
+    for i in 0..msg.additionals.len
+        encode_record(@&out, msg, @msg.additionals[i])?
+    if out.len > MAX_U16
+        return Err(DnsError.TooLarge(out.len))
+    Ok(out)
+
+# ============================================================================
+# Query builder
+# ============================================================================
+
+# Append the wire form of a dotted presentation name.  A trailing dot is
+# allowed; escapes are not interpreted.
+pub fn out_text_name(out: @&Vec<u8>, text: StrView) -> Result<(), DnsError>
+    if text.len == 0
+        return Err(DnsError.BadName)
+    if text.eq(".")
+        return out_u8(out, 0)
+    var rest: StrView = text
+    if rest.get(rest.len - 1) == '.'
+        rest = rest.take(rest.len - 1)
+    if rest.len == 0
+        return Err(DnsError.BadName)
+    var wire_len: i64 = 0
+    loop
+        let dot: i64 = rest.find_byte('.')
+        let label: StrView = rest.take(dot)
+        if label.len == 0
+            return Err(DnsError.BadName)
+        if label.len > MAX_LABEL_LEN
+            return Err(DnsError.NameTooLong)
+        wire_len += 1 + label.len
+        if wire_len + 1 > MAX_NAME_LEN
+            return Err(DnsError.NameTooLong)
+        out_u8(out, label.len as u8)?
+        if not out.push_span(label.as_bytes())
+            return Err(DnsError.Oom)
+        if dot >= rest.len
+            break
+        rest = rest.skip(dot + 1)
+    out_u8(out, 0)
+
+# A recursive query for one question with the RD flag and an EDNS0 OPT
+# advertising 1232 bytes.  `name` is dotted presentation text.
+pub fn build_query(id: u16, name: StrView, qtype: RecordType) -> Result<Vec<u8>, DnsError>
+    var out: Vec<u8> = vec_with_cap<u8>(64)
+    out_u16(@&out, id)?
+    out_u16(@&out, FLAG_RECURSION_DESIRED)?
+    out_u16(@&out, 1)?            # one question
+    out_u16(@&out, 0)?            # no answers
+    out_u16(@&out, 0)?            # no authority
+    out_u16(@&out, 1)?            # one additional: the OPT
+    out_text_name(@&out, name)?
+    out_u16(@&out, qtype.value())?
+    out_u16(@&out, CLASS_IN)?
+    out_u8(@&out, 0)?             # OPT owner: root
+    out_u16(@&out, TYPE_OPT)?
+    out_u16(@&out, EDNS0_UDP_SIZE)?
+    out_u32(@&out, 0)?            # extended rcode, version, flags
+    out_u16(@&out, 0)?            # no options
+    Ok(out)

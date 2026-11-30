@@ -27,6 +27,7 @@ stale, the command to regenerate it is given instead.
 |---|---|
 | **cryptosec** | Crypto library: TLS 1.3, AES-GCM, ChaCha20-Poly1305, SHA-2, X25519, Ed25519, P-256, RSA, X.509 |
 | **squeeze** | Compression: gzip/deflate/zlib, streaming readers and writers, SIMD acceleration |
+| **dns** | DNS wire codec: RFC 1035 messages, compressed names, RR types and EDNS0 (library only) |
 | **http** | HTTP wire protocol for HTTP/1.x, HTTP/2, and HTTP/3+QUIC (library only, `test_only = true`) |
 
 ## Web & Network Stack

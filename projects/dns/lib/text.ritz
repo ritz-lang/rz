@@ -1,0 +1,191 @@
+# lib/text.ritz - DNS presentation text: names, addresses and rdata
+#
+# Names print in RFC 1035 presentation form with `\DDD` escapes for bytes a
+# zone file cannot spell literally.  Rdata prints per type; an RR type this
+# codec does not decode prints in RFC 3597 generic form, `\# <len> <hex>`.
+
+import ritzlib.span { Span }
+import ritzlib.string { String, string_new }
+import lib.types
+
+# ============================================================================
+# Small appenders
+# ============================================================================
+
+fn push_dec3(out: @&String, n: i64)
+    out.push('0' + (n / 100) as u8)
+    out.push('0' + ((n / 10) % 10) as u8)
+    out.push('0' + (n % 10) as u8)
+
+fn push_hex_digit(out: @&String, n: u8)
+    if n < 10
+        out.push('0' + n)
+    else
+        out.push('a' + (n - 10))
+
+fn push_hex_byte(out: @&String, b: u8)
+    push_hex_digit(out, (b >> 4) & 0x0F)
+    push_hex_digit(out, b & 0x0F)
+
+fn push_hex_u16(out: @&String, v: u16)
+    push_hex_byte(out, ((v >> 8) & 0xFF) as u8)
+    push_hex_byte(out, (v & 0xFF) as u8)
+
+# ============================================================================
+# Names
+# ============================================================================
+
+# One label byte, escaped when a zone file cannot spell it literally.
+fn push_label_byte(out: @&String, b: u8)
+    if b == '.' or b == '\\' or b == '"' or b == ';' or b == '(' or b == ')' or b == '@' or b == '$'
+        out.push('\\')
+        out.push(b)
+    else if b > 0x20 and b < 0x7F
+        out.push(b)
+    else
+        out.push('\\')
+        push_dec3(out, b as i64)
+
+fn push_name(out: @&String, message: @Message, name: Name)
+    let bytes: Span<u8> = message.name_bytes(name)
+    if bytes.len != name.len
+        out.push_str("?")
+        return
+    var at: i64 = 0
+    var labels: i64 = 0
+    while at < bytes.len
+        let label_len: i64 = bytes[at] as i64
+        if label_len == 0
+            break
+        if at + 1 + label_len > bytes.len
+            break
+        if labels > 0
+            out.push('.')
+        for i in 0..label_len
+            push_label_byte(out, bytes[at + 1 + i])
+        labels += 1
+        at += 1 + label_len
+    if labels == 0
+        out.push('.')
+
+# The name in RFC 1035 presentation form; the root is ".".
+pub fn name_text(message: @Message, name: Name) -> String
+    var out: String = string_new()
+    push_name(@&out, message, name)
+    out
+
+# ============================================================================
+# Rdata
+# ============================================================================
+
+fn push_ipv4(out: @&String, ip: Ipv4)
+    out.push_i64(ip.a as i64)
+    out.push('.')
+    out.push_i64(ip.b as i64)
+    out.push('.')
+    out.push_i64(ip.c as i64)
+    out.push('.')
+    out.push_i64(ip.d as i64)
+
+fn push_ipv6(out: @&String, ip: Ipv6)
+    for i in 0..8
+        if i > 0
+            out.push(':')
+        let hi: u16 = (ip.bytes[i * 2] as u16) << 8
+        let lo: u16 = ip.bytes[i * 2 + 1] as u16
+        push_hex_u16(out, hi | lo)
+
+fn push_txt(out: @&String, message: @Message, bytes: RdataBytes)
+    let arena: Span<u8> = message.arena_bytes()
+    if bytes.at < 0 or bytes.len < 0 or bytes.at > arena.len - bytes.len
+        out.push_str("?")
+        return
+    var pos: i64 = bytes.at
+    let end: i64 = bytes.at + bytes.len
+    var first: bool = true
+    while pos < end
+        let string_len: i64 = arena[pos] as i64
+        if pos + 1 + string_len > end
+            break
+        if not first
+            out.push(' ')
+        first = false
+        out.push('"')
+        for i in 0..string_len
+            let b: u8 = arena[pos + 1 + i]
+            if b == '"' or b == '\\'
+                out.push('\\')
+                out.push(b)
+            else if b >= 0x20 and b <= 0x7E
+                out.push(b)
+            else
+                out.push('\\')
+                push_dec3(out, b as i64)
+        out.push('"')
+        pos += 1 + string_len
+
+fn push_generic(out: @&String, message: @Message, bytes: RdataBytes)
+    let arena: Span<u8> = message.arena_bytes()
+    out.push_str("\\# ")
+    out.push_i64(bytes.len)
+    if bytes.at < 0 or bytes.len < 0 or bytes.at > arena.len - bytes.len
+        return
+    for i in 0..bytes.len
+        out.push(' ')
+        push_hex_byte(out, arena[bytes.at + i])
+
+# The rdata in presentation form, typed when this codec knows the type and
+# RFC 3597 generic form otherwise.
+pub fn rdata_text(message: @Message, rec: @Record) -> String
+    var out: String = string_new()
+    match rec.rdata
+        A(ip) =>
+            push_ipv4(@&out, ip)
+        Aaaa(ip6) =>
+            push_ipv6(@&out, ip6)
+        Ns(name) =>
+            push_name(@&out, message, name)
+        Cname(name) =>
+            push_name(@&out, message, name)
+        Ptr(name) =>
+            push_name(@&out, message, name)
+        Mx { preference, exchange } =>
+            out.push_i64(preference as i64)
+            out.push(' ')
+            push_name(@&out, message, exchange)
+        Txt(bytes) =>
+            push_txt(@&out, message, bytes)
+        Soa { mname, rname, serial, refresh, retry, expire, minimum } =>
+            push_name(@&out, message, mname)
+            out.push(' ')
+            push_name(@&out, message, rname)
+            out.push(' ')
+            out.push_i64(serial as i64)
+            out.push(' ')
+            out.push_i64(refresh as i64)
+            out.push(' ')
+            out.push_i64(retry as i64)
+            out.push(' ')
+            out.push_i64(expire as i64)
+            out.push(' ')
+            out.push_i64(minimum as i64)
+        Srv { priority, weight, port, target } =>
+            out.push_i64(priority as i64)
+            out.push(' ')
+            out.push_i64(weight as i64)
+            out.push(' ')
+            out.push_i64(port as i64)
+            out.push(' ')
+            push_name(@&out, message, target)
+        Opt(udp_size, ext_rcode, version, flags, _) =>
+            out.push_str("EDNS0 udp=")
+            out.push_i64(udp_size as i64)
+            out.push_str(" ext-rcode=")
+            out.push_i64(ext_rcode as i64)
+            out.push_str(" version=")
+            out.push_i64(version as i64)
+            out.push_str(" flags=")
+            out.push_i64(flags as i64)
+        Other(_, data) =>
+            push_generic(@&out, message, data)
+    out

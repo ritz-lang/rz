@@ -1,0 +1,443 @@
+# lib/types.ritz - the DNS data model: names, resource records, messages
+#
+# A message parses once into this tree.  Names and raw rdata are offsets into
+# the Message's arena, not pointers or per-name allocations, so every parsed
+# value is a copy type and a failed parse leaks nothing.  The wire form of a
+# name is the uncompressed sequence of length-prefixed labels ending in a
+# zero, which makes case-insensitive comparison a byte fold.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+# ============================================================================
+# Limits
+# ============================================================================
+
+pub const HEADER_LEN: i64 = 12
+pub const MAX_LABEL_LEN: i64 = 63
+pub const MAX_NAME_LEN: i64 = 255
+pub const MAX_NAME_LABELS: i64 = 127
+pub const MAX_POINTER_HOPS: i64 = 127
+
+# Uncompressed names can expand many times over the packet (a two-byte pointer
+# to a 255-byte name, repeated), so the arena has its own cap.
+pub const MAX_ARENA_BYTES: i64 = 1_048_576
+
+# The 12-byte header is fixed; the flags word's fields are these masks.
+pub const FLAG_RESPONSE: u16 = 0x8000              # QR
+pub const FLAG_AUTHORITATIVE: u16 = 0x0400         # AA
+pub const FLAG_TRUNCATED: u16 = 0x0200             # TC
+pub const FLAG_RECURSION_DESIRED: u16 = 0x0100     # RD
+pub const FLAG_RECURSION_AVAILABLE: u16 = 0x0080   # RA
+pub const MASK_OPCODE: u16 = 0x7800
+pub const OPCODE_SHIFT: u16 = 11
+pub const MASK_RESERVED: u16 = 0x0070
+pub const RESERVED_SHIFT: u16 = 4
+pub const MASK_RCODE: u16 = 0x000F
+
+# The two top bits of a length octet: 00 is a label, 11 a pointer.
+pub const LABEL_MASK: u8 = 0xC0
+pub const LABEL_POINTER: u8 = 0xC0
+pub const POINTER_OFFSET_MASK: i64 = 0x3F
+
+# A section count, an rdlength and an OPT option length are u16.
+pub const MAX_U16: i64 = 65535
+pub const MASK_LOW8: u32 = 0xFF
+pub const MASK_LOW16: u32 = 0xFFFF
+
+# DNS Flag Day 2020; below the APP_SLOT of 2048.
+pub const EDNS0_UDP_SIZE: u16 = 1232
+
+pub const CLASS_IN: u16 = 1                        # the Internet class
+pub const TYPE_OPT: u16 = 41                       # EDNS0 pseudo-RR
+
+# ============================================================================
+# Errors
+# ============================================================================
+
+# Why a message or name did not parse.
+pub enum DnsError
+    Truncated                 # a field or label ran past the buffer
+    BadPointer(i64)           # a compression pointer that is not strictly backwards
+    BadLabel(u8)              # label type bits 01 or 10, which are reserved
+    NameTooLong               # a name over 255 bytes
+    TooManyLabels             # a name over 127 labels
+    TooManyPointerHops        # a compression chain longer than the hop cap
+    BadRData(u16)             # rdata that does not match its type's shape
+    BadName                   # name text that is not a dotted name
+    TrailingBytes(i64)        # bytes after the counted sections
+    TooLarge(i64)             # arena or output over its cap
+    Oom                       # an allocation failed
+
+impl DnsError
+    # The failure as one line of text, for a caller's diagnostic.
+    pub fn describe(self: @DnsError) -> String
+        var out: String = string_new()
+        match *self
+            Truncated =>
+                format_into(@&out, "truncated message")
+            BadPointer(at) =>
+                format_into(@&out, "compression pointer at {at} does not point backwards")
+            BadLabel(bits) =>
+                format_into(@&out, "reserved label type bits {bits}")
+            NameTooLong =>
+                format_into(@&out, "name longer than 255 bytes")
+            TooManyLabels =>
+                format_into(@&out, "name with more than 127 labels")
+            TooManyPointerHops =>
+                format_into(@&out, "compression chain too long")
+            BadRData(rtype) =>
+                format_into(@&out, "malformed rdata for type {rtype}")
+            BadName =>
+                format_into(@&out, "malformed dotted name")
+            TrailingBytes(n) =>
+                format_into(@&out, "{n} bytes after the last section")
+            TooLarge(n) =>
+                format_into(@&out, "needs {n} bytes, over the cap")
+            Oom =>
+                format_into(@&out, "out of memory")
+        out
+
+# ============================================================================
+# Wire enumerations
+# ============================================================================
+
+pub const TYPE_A: u16 = 1                          # IPv4 address
+pub const TYPE_NS: u16 = 2                         # name server
+pub const TYPE_CNAME: u16 = 5                      # canonical name
+pub const TYPE_SOA: u16 = 6                        # start of authority
+pub const TYPE_PTR: u16 = 12                       # pointer
+pub const TYPE_MX: u16 = 15                        # mail exchange
+pub const TYPE_TXT: u16 = 16                       # text
+pub const TYPE_AAAA: u16 = 28                      # IPv6 address
+pub const TYPE_SRV: u16 = 33                       # service
+
+# An RR type this codec knows, or any other 16-bit value kept raw.
+pub enum RecordType
+    A
+    Ns
+    Cname
+    Soa
+    Ptr
+    Mx
+    Txt
+    Aaaa
+    Srv
+    Opt
+    Other(u16)
+
+impl RecordType
+    # The 16-bit wire value.
+    pub fn value(self: RecordType) -> u16
+        match self
+            A => TYPE_A
+            Ns => TYPE_NS
+            Cname => TYPE_CNAME
+            Soa => TYPE_SOA
+            Ptr => TYPE_PTR
+            Mx => TYPE_MX
+            Txt => TYPE_TXT
+            Aaaa => TYPE_AAAA
+            Srv => TYPE_SRV
+            Opt => TYPE_OPT
+            Other(n) => n
+
+# The type a 16-bit wire value names, `Other` when this codec has no struct.
+pub fn record_type_of(n: u16) -> RecordType
+    match n
+        TYPE_A => RecordType.A
+        TYPE_NS => RecordType.Ns
+        TYPE_CNAME => RecordType.Cname
+        TYPE_SOA => RecordType.Soa
+        TYPE_PTR => RecordType.Ptr
+        TYPE_MX => RecordType.Mx
+        TYPE_TXT => RecordType.Txt
+        TYPE_AAAA => RecordType.Aaaa
+        TYPE_SRV => RecordType.Srv
+        TYPE_OPT => RecordType.Opt
+        _ => RecordType.Other(n)
+
+# The request/response operation the header names.
+pub enum Opcode
+    Query
+    IQuery
+    Status
+    Notify
+    Update
+    Other(u8)
+
+impl Opcode
+    # The 4-bit wire value.
+    pub fn value(self: Opcode) -> u8
+        match self
+            Query => 0
+            IQuery => 1
+            Status => 2
+            Notify => 4
+            Update => 5
+            Other(n) => n
+
+# The operation a 4-bit opcode names.
+pub fn opcode_of(n: u8) -> Opcode
+    match n
+        0 => Opcode.Query
+        1 => Opcode.IQuery
+        2 => Opcode.Status
+        4 => Opcode.Notify
+        5 => Opcode.Update
+        _ => Opcode.Other(n)
+
+# The low four bits of the header's RCODE.
+pub enum RCode
+    NoError
+    FormatError
+    ServerFailure
+    NameError
+    NotImplemented
+    Refused
+    Other(u8)
+
+impl RCode
+    # The low four bits of the wire value.
+    pub fn value(self: RCode) -> u8
+        match self
+            NoError => 0
+            FormatError => 1
+            ServerFailure => 2
+            NameError => 3
+            NotImplemented => 4
+            Refused => 5
+            Other(n) => n
+
+# The response code a 4-bit value names.
+pub fn rcode_of(n: u8) -> RCode
+    match n
+        0 => RCode.NoError
+        1 => RCode.FormatError
+        2 => RCode.ServerFailure
+        3 => RCode.NameError
+        4 => RCode.NotImplemented
+        5 => RCode.Refused
+        _ => RCode.Other(n)
+
+# ============================================================================
+# Names
+# ============================================================================
+
+# A name's bounds in the owning Message arena: its uncompressed wire form,
+# length-prefixed labels and a terminating zero.  A copy type; it is only
+# meaningful against the Message that parsed it.
+pub struct Name
+    at: i64
+    len: i64
+
+# ============================================================================
+# Addresses
+# ============================================================================
+
+# An IPv4 address in transmission order: `a` is the first octet written.
+pub struct Ipv4
+    a: u8
+    b: u8
+    c: u8
+    d: u8
+
+# An IPv6 address as its 16 wire bytes.
+pub struct Ipv6
+    bytes: [16]u8
+
+# ============================================================================
+# Resource records
+# ============================================================================
+
+# Bounds in the owning Message arena of rdata kept as raw bytes: the TXT
+# character-strings, an OPT's option TLVs, or a type this codec does not
+# decode.  A copy type, meaningful only against the Message that parsed it.
+pub struct RdataBytes
+    at: i64
+    len: i64
+
+# The data of one RR, decoded per type.  Unknown types, EDNS0 options and TXT
+# payloads stay as arena bounds for the caller to read through the Message.
+pub enum RData
+    A(Ipv4)
+    Aaaa(Ipv6)
+    Ns(Name)
+    Cname(Name)
+    Ptr(Name)
+    Mx
+        preference: u16
+        exchange: Name
+    Txt(RdataBytes)
+    Soa
+        mname: Name
+        rname: Name
+        serial: u32
+        refresh: u32
+        retry: u32
+        expire: u32
+        minimum: u32
+    Srv
+        priority: u16
+        weight: u16
+        port: u16
+        target: Name
+    Opt
+        udp_size: u16         # the RR's class field
+        ext_rcode: u8         # the TTL's high byte
+        version: u8
+        flags: u16
+        options: RdataBytes
+    Other
+        rtype: u16
+        data: RdataBytes
+
+# One question: a name, its type and its class.
+pub struct Question
+    name: Name
+    qtype: RecordType
+    qclass: u16
+
+# One resource record, with rdata decoded per its type.
+pub struct Record
+    name: Name
+    rtype: RecordType
+    class: u16
+    ttl: u32
+    rdata: RData
+
+# The 12-byte header, with the section counts as the wire carried them.
+pub struct Header
+    id: u16
+    response: bool
+    opcode: Opcode
+    authoritative: bool
+    truncated: bool
+    recursion_desired: bool
+    recursion_available: bool
+    reserved: u8
+    rcode: RCode
+    question_count: i64
+    answer_count: i64
+    authority_count: i64
+    additional_count: i64
+
+# One parsed message and the arena its names and raw rdata view.
+pub struct Message
+    header: Header
+    questions: Vec<Question>
+    answers: Vec<Record>
+    authorities: Vec<Record>
+    additionals: Vec<Record>
+    arena: Vec<u8>
+
+impl Message
+    # The whole arena.  Names and raw rdata are bounded views into it.
+    pub fn arena_bytes(self: @Message) -> Span<u8>
+        span_from_vec<u8>(@self.arena)
+
+    # The uncompressed wire bytes of `name`.  Empty when `name` is not inside
+    # this message's arena.
+    pub fn name_bytes(self: @Message, name: Name) -> Span<u8>
+        if name.at < 0 or name.len < 0 or name.at > self.arena.len - name.len
+            return Span<u8> { ptr: self.arena.as_ptr(), len: 0 }
+        self.arena_bytes().slice(name.at, name.at + name.len)
+
+    # The number of labels in `name`; zero for the root.
+    pub fn name_label_count(self: @Message, name: Name) -> i64
+        var count: i64 = 0
+        var at: i64 = name.at
+        let end: i64 = name.at + name.len
+        if name.at < 0 or name.len < 0 or end > self.arena.len
+            return 0
+        while at < end
+            let label_len: i64 = self.arena[at] as i64
+            if label_len == 0
+                break
+            count += 1
+            at += 1 + label_len
+        count
+
+    # Label `i` of `name`, or None when it has no such label.
+    pub fn name_label(self: @Message, name: Name, i: i64) -> Option<Span<u8>>
+        if i < 0
+            return None
+        var count: i64 = 0
+        var at: i64 = name.at
+        let end: i64 = name.at + name.len
+        if name.at < 0 or name.len < 0 or end > self.arena.len
+            return None
+        while at < end
+            let label_len: i64 = self.arena[at] as i64
+            if label_len == 0
+                return None
+            if count == i
+                return Some(self.arena_bytes().slice(at + 1, at + 1 + label_len))
+            count += 1
+            at += 1 + label_len
+        None
+
+    # True when the two names are the same, ASCII case-insensitively.
+    pub fn name_eq(self: @Message, a: Name, b: Name) -> bool
+        if a.len != b.len
+            return false
+        let left: Span<u8> = self.name_bytes(a)
+        let right: Span<u8> = self.name_bytes(b)
+        if left.len != right.len
+            return false
+        for i in 0..left.len
+            if fold_ascii(left[i]) != fold_ascii(right[i])
+                return false
+        true
+
+    # True for the root name.
+    pub fn name_is_root(self: @Message, name: Name) -> bool
+        name.len == 1 and self.name_bytes(name).len == 1 and self.arena[name.at] == 0
+
+    # True when `name` is the dotted text `text`, ASCII case-insensitively.
+    # A trailing dot is allowed; the root is ".".  Escapes in `text` are not
+    # interpreted.
+    pub fn name_eq_text(self: @Message, name: Name, text: StrView) -> bool
+        if text.len == 0
+            return false
+        if text.eq(".")
+            return self.name_is_root(name)
+        var rest: StrView = text
+        if rest.get(rest.len - 1) == '.'
+            rest = rest.take(rest.len - 1)
+        var i: i64 = 0
+        loop
+            let dot: i64 = rest.find_byte('.')
+            let label: StrView = rest.take(dot)
+            if label.len == 0
+                return false
+            match self.name_label(name, i)
+                Some(wire) =>
+                    if not label_eq_text(wire, label)
+                        return false
+                None =>
+                    return false
+            i += 1
+            if dot >= rest.len
+                break
+            rest = rest.skip(dot + 1)
+        self.name_label_count(name) == i
+
+# True when a wire label is `text`, ASCII case-insensitively.
+fn label_eq_text(wire: Span<u8>, text: StrView) -> bool
+    if wire.len != text.len
+        return false
+    for i in 0..wire.len
+        if fold_ascii(wire[i]) != fold_ascii(text.get(i))
+            return false
+    true
+
+# ASCII case fold of one label byte; length octets are below 'A' and unchanged.
+fn fold_ascii(b: u8) -> u8
+    if b >= 'A' and b <= 'Z'
+        return b + 32
+    b

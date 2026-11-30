@@ -24,7 +24,7 @@ Until that process exists, the in-kernel stack in `kernel/src/net/` sits in the 
 | Device queues, BAR, virtio header | netd's NIC library (D9) | Virtio avail and used rings, inside netd |
 | Ethernet frames, virtio header already stripped on RX | netd, after the seat handoff. The frame rings only while the kernel holds the seat | RX: the NIC library hands netd's stack the frame in its device buffer. TX: the stack builds the frame in a device buffer after the virtio header. Before the handoff the rings carry frames between netd's NIC library and the kernel seat |
 | MAC, link up, MTU, device type | netd's NIC library (D9) | `NetInfo` (224) |
-| IPv4 address, gateway, netmask, DNS | Ring-2 service | The service's address page. Apps read it with `NetAddr` (225) |
+| IPv4 address, gateway, netmask, DNS server addresses | Ring-2 service (netd) | The service's address page. Apps read it with `NetAddr` (225). `resolvd` uses the DNS entries as its default policy servers ([`DNS.md`](DNS.md)) |
 | Address snapshot | Ring 0 | A read-only copy of one generation, refreshed only by `NetPublish` (226). Invalidated if the service faults |
 | ARP cache, DHCP client state | Ring-2 service | Private to the service |
 | TCP connection state | Ring-2 service, later | Not created on the first cutover |
@@ -359,7 +359,7 @@ In SELECTING there is no selected server yet. A valid OFFER may be chosen, and o
 
 Retransmission of discover and request starts at 4 seconds, randomized by one second either way, then doubles, and is capped at 64 seconds. That is the RFC 2131 client schedule. T1 defaults to half the lease when the ACK omits it, and T2 defaults to seven eighths. At T1 the client unicasts a request to the selected server. At T2 it broadcasts. At expiry the service clears the snapshot and returns to discover. Link down, `link_up` of 0 in the link snapshot, clears it and returns to idle. Off-link routing stays unavailable until a later ACK includes a router.
 
-Any other UDP datagram is for a ring-3 port. Receive delivers it on the app exchange when an app has bound that destination port, and drops it otherwise. Today `handle_udp_packet` drops every non-DHCP datagram, so the app delivery is the intended path beside the live one. Send of an app datagram wraps UDP, then IPv4, then Ethernet. DNS stays a ring-3 client of this path. Phase 6 of `ARCHITECTURE.md` puts DNS in the application, and this draft keeps it there.
+Any other UDP datagram is for a ring-3 port. Receive delivers it on the app exchange when an app has bound that destination port, and drops it otherwise. Today `handle_udp_packet` drops every non-DHCP datagram, so the app delivery is the intended path beside the live one. Send of an app datagram wraps UDP, then IPv4, then Ethernet. DNS is `resolvd`, its own ring-3 service that is a client of this path ([`DNS.md`](DNS.md)).
 
 ```mermaid
 flowchart TB
@@ -623,7 +623,7 @@ Stream, the TCP milestone, named now so the path is one stack:
 - `net_write(handle, bytes)` queues those bytes.
 - `net_close(handle)` half-closes.
 
-No HTTP, TLS, or DNS is defined on top of these calls. DNS stays an application that uses `net_send_to` and `net_recv_from`.
+No HTTP or TLS is defined on top of these calls. DNS is the separate ring-3 service `resolvd` ([`DNS.md`](DNS.md)), which uses `net_send_to` and `net_recv_from`.
 
 ### Datagram receive
 
@@ -661,7 +661,7 @@ sequenceDiagram
 
 ## Ring-3 tools
 
-The first cutover runs four ring-3 programs. They are distribution apps in `projects/indium/user/` and link `libnet`. Each program calls `NetAttach` (228), `ShmMap` (227), and `NetAddr` (225), then the library calls above. `NetAttach` or `NetAddr` returning `Errno.NoDev` (-19) ends the program before it publishes a request. The programs do not add a socket syscall. `udp-send` and `udp-recv` stop at one datagram; `ping` probes until `-c N` or Ctrl-C, and `udp-echo` runs until it is killed. HTTP, TLS, and DNS stay above this cutover, and DNS remains an application on `net_send_to` and `net_recv_from`.
+The first cutover runs four ring-3 programs. They are distribution apps in `projects/indium/user/` and link `libnet`. Each program calls `NetAttach` (228), `ShmMap` (227), and `NetAddr` (225), then the library calls above. `NetAttach` or `NetAddr` returning `Errno.NoDev` (-19) ends the program before it publishes a request. The programs do not add a socket syscall. `udp-send` and `udp-recv` stop at one datagram; `ping` probes until `-c N` or Ctrl-C, and `udp-echo` runs until it is killed. HTTP and TLS stay above this cutover. DNS is the separate ring-3 service `resolvd` ([`DNS.md`](DNS.md)), a client of `net_send_to` and `net_recv_from`.
 
 `udp-send` binds local port 0, so the service assigns a port in `49152..=65535`. It publishes one `APP_SEND_TO` for the address, port, and payload it was given, waits until that request is on the ring, then `net_close`.
 
