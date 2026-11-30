@@ -4516,22 +4516,41 @@ fn test_tty_example() -> i32
 
 ### term
 
-**Module**: `ritzlib.term` (Linux)
+**Module**: `ritzlib.term` (Linux and Harland)
 
-Terminal attributes (termios) and window size, each one ioctl(2) on a raw fd,
-as Results (AGAST #4686). A fd that isn't a terminal is `Err(Other(25))`
-(ENOTTY), the usual answer under a test harness or a pipe. `Termios`,
-`Winsize` and `Errno` come with the import. Harland's console has its own
-three-flag form (`sys_tty_getattr` / `sys_tty_setattr` in `ritzlib.sys`).
+Terminal attributes and window size, each one call on a raw fd, as Results
+(AGAST #4686). On Linux each is one ioctl(2); a fd that isn't a terminal is
+`Err(Other(25))` (ENOTTY), the usual answer under a test harness or a pipe.
+On Harland the flags are the kernel's three (TTY_ECHO, TTY_ICANON, TTY_ISIG,
+via `ritzlib.termsession`) and the window size is `tty_getwinsize` /
+`tty_setwinsize` (AGAST #5300). `Termios`, `Winsize` and `Errno` come with
+the import; `Winsize` is on both targets.
+
+A pty is a terminal a program makes for another to run on: the caller holds
+the master and reads what the slave program writes, and a write to the
+master is typed input for the slave. On Harland `pty_open` is one syscall
+(`PtyOpen`, 96) returning both ends, since the namespace has no device
+nodes; on Linux it is `/dev/ptmx` with the slave opened on demand. Prism's
+session (AGAST #5299) is its first user.
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
-| `tcgetattr` | `fn(fd: i32) -> Result<Termios, Errno>` | The terminal attributes of `fd` (TCGETS) |
-| `tcsetattr` | `fn(fd: i32, t: @Termios, when: TcsetWhen) -> Result<(), Errno>` | Set them: `TcsetWhen.Now` (TCSETS), `.Drain` after pending output (TCSETSW), `.Flush` after a drain, discarding unread input (TCSETSF) |
-| `get_winsize` | `fn(fd: i32) -> Result<Winsize, Errno>` | Rows and columns of the terminal on `fd` (TIOCGWINSZ) |
-| `set_winsize` | `fn(fd: i32, ws: @Winsize) -> Result<(), Errno>` | Set them (TIOCSWINSZ); on a pty master the slave's foreground group gets SIGWINCH |
-| `make_controlling_tty` | `fn(fd: i32) -> Result<(), Errno>` | Make the terminal on `fd` this process's controlling terminal (TIOCSCTTY); a session leader with none only (`ritzlib.process`'s `new_session`), else `Err(Perm)` |
-| `pty_open` | `fn() -> Result<Pty, Errno>` | A new pseudo-terminal from /dev/ptmx, its slave unlocked: `Pty { master: Fd, number: u32 }`, the master owned by the caller. `pty.slave_path()` is `/dev/pts/<number>`, `pty.open_slave()` opens it (`Result<Fd, Errno>`, not as the controlling terminal). AGAST #4819 |
+| `tcgetattr` | `fn(fd: i32) -> Result<Termios, Errno>` | Linux: the terminal attributes of `fd` (TCGETS) |
+| `tcsetattr` | `fn(fd: i32, t: @Termios, when: TcsetWhen) -> Result<(), Errno>` | Linux: set them: `TcsetWhen.Now` (TCSETS), `.Drain` after pending output (TCSETSW), `.Flush` after a drain, discarding unread input (TCSETSF) |
+| `get_winsize` | `fn(fd: i32) -> Result<Winsize, Errno>` | Rows and columns of the terminal on `fd` (Linux TIOCGWINSZ; Harland a pty's own, the console 24x80) |
+| `set_winsize` | `fn(fd: i32, ws: @Winsize) -> Result<(), Errno>` | Set them (Linux TIOCSWINSZ; on a pty master the slave's foreground group gets SIGWINCH. Harland: the pty's own; no signal yet) |
+| `make_controlling_tty` | `fn(fd: i32) -> Result<(), Errno>` | Linux: make the terminal on `fd` this process's controlling terminal (TIOCSCTTY); a session leader with none only (`ritzlib.process`'s `new_session`), else `Err(Perm)` |
+| `pty_open` | `fn() -> Result<Pty, Errno>` | A new pseudo-terminal pair, both ends owned by the caller: `Pty { master: Fd, slave: Fd, number: u32 }`. On Linux the slave is opened on demand by `pty.open_slave()` (`slave` is closed until then); on Harland both ends are already open. AGAST #4819, #5300 |
+
+**Methods** (`impl Pty`; call `pty.method(...)`):
+
+| Method | Signature | Description |
+|--------|-----------|-------------|
+| `pty.master_fd()` | `fn() -> @Fd` | The master end (borrowed; the Pty owns it) |
+| `pty.slave_fd()` | `fn() -> @Fd` | The slave end (borrowed; the Pty owns it) |
+| `pty.open_slave()` | `fn() -> Result<Fd, Errno>` | Linux: open `/dev/pts/<number>` (not the controlling terminal), owned by the caller |
+| `pty.slave_path()` | `fn() -> String` | Linux: `/dev/pts/<number>` |
+| `pty.close()` | `fn() -> Result<(), Errno>` | Close both ends this Pty owns (Ok if already closed) |
 
 ```ritz
 import ritzlib.term

@@ -1,0 +1,113 @@
+# Harland Syscall Runtime - pseudo-terminals (AGAST #5300)
+#
+# pty_open(fds) is syscall 96: two i32s, fds[0] the master end and fds[1] the
+# slave end, the lowest free fds; 0, or Errno.NFile (the pty pool or the fd
+# table is full) or Errno.Fault. Like pipes, ptys need no capability: they
+# reach nothing outside the processes holding them.
+#
+# Reads and writes on a pty fd come here from file.ritz's handlers (fds 0-2
+# included, when a spawn handed the slave to a child). fs/syscall.ritz's
+# calls never block; these do, as Linux's blocking terminal I/O does:
+#
+#   read   returns as soon as bytes (the master's output, or a line/byte from
+#          the slave's line discipline) are there, or 0 at end of file; an
+#          empty end with the other side open parks the caller.
+#   write  returns once every byte is in, parking while the queue is full.
+#
+# The check and the park are one step with interrupts off (BLOCK_PTY, as
+# read(0) does with BLOCK_TTY). pty_changed after every change (bytes in or
+# out, an end closed, a process exited) wakes every BLOCK_PTY waiter and
+# every poll watching the tty subsystem; each re-checks, so a wake meant for
+# another pty costs one check. A process told to exit (PROC_REAP) stops
+# waiting: its return to user exits it.
+
+import io { disable_interrupts, enable_interrupts, interrupts_enabled }
+import mm.uptr { uptr_check_write }
+import ritzlib.option
+import ritzlib.result
+import ritzlib.span { Span }
+import syscall.errno { Errno }
+import fs.syscall { fs_pty_open, fs_pty_read, fs_pty_write }
+import proc.table { BLOCK_PTY, proc_block, proc_current, proc_reap_pending, proc_wake }
+import proc.sched { sched_block }
+import proc.waitq { waitq_can_park }
+import proc.waitset { waitset_ptys_changed }
+
+# A pty changed: wake whoever waits on one or polls it. Under cli, and IF
+# goes back to what the caller had.
+pub fn pty_changed()
+    let irqs_on: bool = interrupts_enabled()
+    disable_interrupts()
+    proc_wake(BLOCK_PTY)
+    waitset_ptys_changed()
+    if irqs_on
+        enable_interrupts()
+
+# Whether the caller may park for a pty: a process that can sleep and is not
+# on its way out.
+fn pty_may_wait() -> bool
+    waitq_can_park() and not proc_reap_pending(proc_current())
+
+# read(fd, dst) on a pty fd: Ok(the bytes read, 0 at end of file), or
+# Err(BadF: not a read end; Again: told to exit while waiting).
+pub fn pty_read_wait(fd: i32, dst: Span<u8>) -> Result<i64, Errno>
+    # A count above i64's range came in as a negative one
+    if dst.len() < 0
+        return Err(Errno.Inval)
+    while true
+        disable_interrupts()
+        match fs_pty_read(fd, dst)
+            Ok(n) =>
+                enable_interrupts()
+                if n > 0
+                    pty_changed()
+                return Ok(n)
+            Err(e) =>
+                if e != Errno.Again or not pty_may_wait()
+                    enable_interrupts()
+                    return Err(e)
+        # Until the other end, or its close, wakes it; IF=0 after.
+        proc_block(BLOCK_PTY, 0)
+        sched_block()
+        enable_interrupts()
+
+# write(fd, src) on a pty fd: Ok(src.len()) once all of it is in, else
+# Ok(what went in before the other end left, or the caller was told to
+# exit), or Err when nothing did (BadF: not a write end; Io: no other end).
+pub fn pty_write_wait(fd: i32, src: Span<u8>) -> Result<i64, Errno>
+    if src.len() < 0
+        return Err(Errno.Inval)
+    var done: i64 = 0
+    while true
+        disable_interrupts()
+        match fs_pty_write(fd, src.from(done))
+            Ok(n) =>
+                enable_interrupts()
+                done = done + n
+                if n > 0
+                    pty_changed()
+                if done >= src.len()
+                    return Ok(done)
+                continue
+            Err(e) =>
+                if e != Errno.Again or not pty_may_wait()
+                    enable_interrupts()
+                    if done > 0
+                        return Ok(done)
+                    return Err(e)
+        # Until the other end drains the queue, or leaves; IF=0 after.
+        proc_block(BLOCK_PTY, 0)
+        sched_block()
+        enable_interrupts()
+
+# pty_open(fds)
+pub fn sys_pty_open_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    # SECURITY: the two i32s go to the caller's memory
+    if uptr_check_write(rdi as *u8, 8) != 0
+        return Errno.Fault as i64
+    match fs_pty_open()
+        Ok(fds) =>
+            *(rdi as *i32) = fds.master
+            *((rdi + 4) as *i32) = fds.slave
+            return 0
+        Err(e) => return e as i64

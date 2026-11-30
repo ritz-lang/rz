@@ -102,8 +102,9 @@ KERNEL_MAIN_SLOC_BEFORE = 402
 KERNEL_MAIN_SLOC_AFTER_MAX = 80
 MAIN_SLOC_BEFORE = 595
 # #5265: the HDA driver adds its two lines (the import and the boot call);
-# the cap holds the rest of main.ritz at 379.
-MAIN_SLOC_AFTER_MAX = 381
+# #5300: the console's line-discipline init adds its two lines (the tty
+# import and the boot call); the cap holds the rest of main.ritz at 379.
+MAIN_SLOC_AFTER_MAX = 383
 
 
 def _code(path):
