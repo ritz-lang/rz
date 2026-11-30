@@ -1,0 +1,2232 @@
+# rythoz/compile.ritz - compile a validated AST and its symbol table to wordcode.
+#
+# A `CompiledModule` is the module's `Code` plus the code of every function,
+# lambda, class body and generator expression it defines. A nested block is
+# named by its index in `nested`; a definition pushes that index as an integer
+# constant to the runtime's `__make_function__` / `__build_class__` helpers.
+# The returned views (`names`, `varnames`, ...) point into the AST's text pool,
+# so the `Ast` must outlive the module it compiled.
+#
+# The wordcode has no opcode for a subscript, a container, an import or a
+# `with`, so those lower to calls on the runtime surface named by the `pub`
+# constants below. That surface, not this module, decides how a call executes.
+#
+# `localsplus` is `varnames ++ cellvars ++ freevars`, and `LoadFast`/`StoreFast`
+# index it. Synthesised temporaries are the trailing varnames `.t0`, `.t1`, ...
+# reserved per block before any code is emitted, which keeps the cell and free
+# slots fixed. An exception-table target is entered with the active exception
+# on the value stack; `push_lasti` is left false.
+#
+# DESIGN.md §2.4 (compiler), §3.1 (wordcode, inline caches), §3.3 (frames,
+# exception tables).
+
+import ritzlib.float { parse_f64 }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.hashmap { HashMapI64, hashmap_i64_new }
+import ritzlib.int_ops { checked_add, checked_mul }
+import ritzlib.option { Option }
+import ritzlib.ptr { ptr_read }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import lib.ast { Ast, BinaryOp, BoolOp, CompareOp, ExprCtx, Literal,
+                 MAX_NEST_DEPTH, Node, NodeId, OpSeq, Seq, TextId, TextSeq,
+                 UnaryOp }
+import lib.bytecode { BytecodeError, Code, Constant, ExceptionEntry, Opcode, code_new }
+import lib.symtable { BindingScope, Scope, ScopeId, ScopeKind, SymTable }
+
+# The implicit module block's label in a rendered module.
+pub const MODULE_LABEL: StrView = "<module>"
+const LAMBDA_LABEL: StrView = "<lambda>"
+const GENEXPR_LABEL: StrView = "<genexpr>"
+
+# The runtime surface a lowering calls. Each takes its operands in stack order,
+# left to right, with the callable below them.
+pub const MAKE_FUNCTION: StrView = "__make_function__"
+pub const BUILD_CLASS: StrView = "__build_class__"
+pub const IMPORT: StrView = "__import__"
+pub const IMPORT_STAR: StrView = "__import_star__"
+pub const CALL_KEYWORDS: StrView = "__call_with_keywords__"
+pub const BUILD_LIST: StrView = "__build_list__"
+pub const BUILD_TUPLE: StrView = "__build_tuple__"
+pub const BUILD_SET: StrView = "__build_set__"
+pub const BUILD_DICT: StrView = "__build_dict__"
+pub const BUILD_SLICE: StrView = "__build_slice__"
+pub const COLLECT: StrView = "__collect__"
+pub const COLLECT_PAIR: StrView = "__collect_pair__"
+pub const BUILD_GENERATOR: StrView = "__build_generator__"
+pub const GET_ITEM: StrView = "__getitem__"
+pub const SET_ITEM: StrView = "__setitem__"
+pub const DELETE_NAME: StrView = "__delete_name__"
+pub const DELETE_ATTR: StrView = "__delete_attr__"
+pub const DELETE_ITEM: StrView = "__delete_item__"
+pub const RAISE: StrView = "__raise__"
+pub const RAISE_FROM: StrView = "__raise_from__"
+pub const EXCEPT_MATCH: StrView = "__except_match__"
+pub const RERAISE: StrView = "__reraise__"
+pub const STAR: StrView = "__star__"
+const ENTER: StrView = "__enter__"
+const EXIT: StrView = "__exit__"
+
+# How many values an opcode leaves on the value stack.
+fn stack_effect(op: Opcode, arg: i64) -> i64
+    match op
+        Nop => 0
+        PopTop => -1
+        PushNull => 1
+        LoadConst => 1
+        LoadName => 1
+        StoreName => -1
+        LoadFast => 1
+        StoreFast => -1
+        LoadGlobal => 1
+        StoreGlobal => -1
+        LoadAttr => 0
+        StoreAttr => -2
+        BinaryOp => -1
+        CompareOp => -1
+        Jump => 0
+        JumpIfFalse => -1
+        JumpIfTrue => -1
+        Call => 0 - arg
+        Return => -1
+        ForIter => 1
+        UnpackSequence => arg - 1
+        ExtendedArg => 0
+
+# Why compiling a tree failed. The named errors a caller acts on are
+# `UnresolvedName` (no symbol, cell or free slot for a name) and `Wordcode`
+# (a checked bytecode operation refused the code); the rest report a tree the
+# compiler cannot lower.
+pub enum CompileError
+    DanglingNode(NodeId)
+    Malformed
+    DepthExceeded(i64)
+    NotAModule
+    MissingScope(NodeId)
+    UnresolvedName(TextId)
+    IntegerOutOfRange(TextId)
+    Unsupported(StrView)
+    Wordcode(BytecodeError)
+
+impl CompileError
+    # The diagnostic, with the offending name rendered from `ast`.
+    pub fn describe(self: CompileError, ast: @Ast) -> String
+        var out: String = string_new()
+        match self
+            DanglingNode(id) =>
+                format_into(@&out, "dangling node id {id.index()}")
+            Malformed =>
+                format_into(@&out, "malformed arena range")
+            DepthExceeded(limit) =>
+                format_into(@&out, "nesting exceeds {limit} levels")
+            NotAModule =>
+                format_into(@&out, "the root node is not a module")
+            MissingScope(id) =>
+                format_into(@&out, "no symbol-table block for node {id.index()}")
+            UnresolvedName(name) =>
+                format_into(@&out, "unresolved name or cell '{text_or_empty(ast, name)}'")
+            IntegerOutOfRange(name) =>
+                format_into(@&out, "integer literal '{text_or_empty(ast, name)}' does not fit i64")
+            Unsupported(what) =>
+                format_into(@&out, "unsupported construct: {what}")
+            Wordcode(e) =>
+                describe_wordcode(@&out, e)
+        out
+
+fn text_or_empty(ast: @Ast, id: TextId) -> StrView
+    ast.text(id).unwrap_or("")
+
+fn describe_wordcode(out: @&String, e: BytecodeError)
+    match e
+        ArgTooWide(n) => format_into(out, "argument {n} does not fit the wordcode")
+        NotAnInstruction(at) => format_into(out, "offset {at} is not an instruction")
+        NotAJump(at) => format_into(out, "offset {at} is not a jump")
+        TargetOutOfRange(n) => format_into(out, "jump target {n} is outside the code")
+        TargetInsideInstruction(n) => format_into(out, "jump target {n} is not a boundary")
+        BadExceptionRange(start, end) => format_into(out, "bad exception range {start}..{end}")
+
+# One compiled block: its code and the name the disassembly labels it with.
+pub struct CompiledCode
+    code: Code
+    name: StrView
+
+impl CompiledCode
+    # The block's name: a function's written name or a marker such as
+    # `<lambda>`.
+    pub fn name(self: @CompiledCode) -> StrView
+        self.name
+
+    # The block's wordcode.
+    pub fn code(self: @CompiledCode) -> @Code
+        @self.code
+
+# A module compiled to wordcode: the module block and every nested block, in
+# completion order. A nested block is addressed by its index in `nested`.
+pub struct CompiledModule
+    root: CompiledCode
+    nested: Vec<CompiledCode>
+
+impl Drop for CompiledModule
+    # A `Vec` frees its buffer, not its elements; move each nested block out so
+    # its code's tables are released.
+    fn drop(self: @&CompiledModule)
+        drain_completed(@&self.nested)
+
+impl CompiledModule
+    # The module block.
+    pub fn root(self: @CompiledModule) -> @CompiledCode
+        @self.root
+
+    # How many nested blocks the module defines.
+    pub fn nested_len(self: @CompiledModule) -> i64
+        self.nested.len()
+
+    # The nested block at `at`, or None past the end.
+    pub fn nested_at(self: @CompiledModule, at: i64) -> Option<@CompiledCode>
+        if at < 0 or at >= self.nested.len()
+            return None
+        Some(@*self.nested.get_ptr(at))
+
+    # A deterministic text form: each block's tables, disassembly and exception
+    # ranges, the module first. This is what the golden files record.
+    pub fn render(self: @CompiledModule) -> String
+        var out: String = string_new()
+        render_block(@&out, self.root.name(), @self.root.code())
+        for i in 0..self.nested.len()
+            let block: @CompiledCode = @*self.nested.get_ptr(i)
+            format_into(@&out, "\n# [{i}] {block.name()}\n")
+            render_code(@&out, @block.code())
+        out
+
+# One temporary slot: the opcode and index that load and store it.
+struct Temp
+    load: Opcode
+    store: Opcode
+    index: i64
+
+# A `break`/`continue` target set of one active loop.
+struct LoopFrame
+    continue_at: i64
+    breaks: Vec<i64>
+
+# One block being emitted.
+struct Frame
+    code: Code
+    scope: ScopeId
+    stack: i64
+    loops: Vec<LoopFrame>
+    exceptions: Vec<ExceptionEntry>
+    temp_base: i64
+    temp_n: i64
+    temp_count: i64
+
+# The body a block compiles.
+enum BlockBody
+    Module(Seq)
+    Statements(Seq)
+    Expr(NodeId)
+    GenExpr
+        elt: NodeId
+        key: Option<NodeId>
+        generators: Seq
+
+# A protected range whose exception-table target is not known yet.
+struct GuardRange
+    start: i64
+    end: i64
+    depth: i64
+
+# The compiler's mutable state: the blocks being emitted, the completed blocks
+# and the two maps the binding pre-pass builds.
+struct Compiler
+    frames: Vec<Frame>
+    completed: Vec<CompiledCode>
+    scope_of: HashMapI64
+    temp_counts: HashMapI64
+    depth: i64
+
+impl Drop for Compiler
+    # Free any blocks still held on failure: a `Vec` frees only its buffer.
+    fn drop(self: @&Compiler)
+        drain_frames(@&self.frames)
+        drain_completed(@&self.completed)
+
+impl Compiler
+    fn new() -> Compiler
+        Compiler {
+            frames: vec_new<Frame>(),
+            completed: vec_new<CompiledCode>(),
+            scope_of: hashmap_i64_new(),
+            temp_counts: hashmap_i64_new(),
+            depth: 0
+        }
+
+    fn leave(self: @&Compiler)
+        self.depth -= 1
+
+    # ---------------------------------------------------------------- binding
+
+    # Walk the tree and record, for every nested definition node, its symbol
+    # table block, and for every block, how many temporaries it needs. The walk
+    # follows the symbol table's own visit order so the child cursors line up.
+    fn bind(self: @&Compiler, ast: @&Ast, table: @&SymTable, root: NodeId) -> Result<(), CompileError>
+        var cursors: HashMapI64 = hashmap_i64_new()
+        let scope: ScopeId = table.root()
+        self.walk_bind(ast, table, root, scope, @&cursors, 1)
+
+    fn take_child(self: @&Compiler, table: @&SymTable, cursors: @&HashMapI64,
+                  scope: ScopeId, want: ScopeKind, node: NodeId) -> Result<ScopeId, CompileError>
+        let parent: @Scope = match table.scope(scope)
+            Some(s) => s
+            None => return Err(CompileError.MissingScope(node))
+        let kids: [ScopeId] = parent.children()
+        let at: i64 = cursors.get(scope.index()).unwrap_or(0)
+        if at < 0 or at >= kids.len
+            return Err(CompileError.MissingScope(node))
+        cursors.insert(scope.index(), at + 1)
+        let child_id: ScopeId = kids[at]
+        let child: @Scope = match table.scope(child_id)
+            Some(s) => s
+            None => return Err(CompileError.MissingScope(node))
+        if child.kind() != want
+            return Err(CompileError.MissingScope(node))
+        Ok(child_id)
+
+    fn add_temps(self: @&Compiler, scope: ScopeId, count: i64)
+        let at: i64 = self.temp_counts.get(scope.index()).unwrap_or(0)
+        self.temp_counts.insert(scope.index(), at + count)
+
+    # The temporaries one node's own lowering allocates in the block it sits
+    # in. A nested definition spends its child block's budget, not this one.
+    fn temp_cost(self: @&Compiler, ast: @&Ast, node: @Node) -> i64
+        match node
+            Bool { op, values } => 1
+            Compare { left, ops, comparators } =>
+                match ast.op_items(ops)
+                    Some(items) => if items.len > 1 then 2 else 0
+                    None => 0
+            With { items, body, is_async } =>
+                match ast.seq_items(items)
+                    Some(entries) => entries.len + 1
+                    None => 0
+            Try { body, handlers, orelse, finalbody } =>
+                let handled: bool = match ast.seq_items(handlers)
+                    Some(hs) => hs.len > 0
+                    None => false
+                let guarded: bool = match ast.seq_items(finalbody)
+                    Some(fs) => fs.len > 0
+                    None => false
+                if guarded then 2 else if handled then 1 else 0
+            ListComp { elt, generators } => 1
+            SetComp { elt, generators } => 1
+            DictComp { key, value, generators } => 1
+            GeneratorExp { elt, generators } => 0
+            AugAssign { target, op, value } => self.augassign_cost(ast, target)
+            ImportFrom { module, names, level } =>
+                match ast.seq_items(names)
+                    Some(aliases) => if aliases.len > 0 then 1 else 0
+                    None => 0
+            _ => 0
+
+    fn augassign_cost(self: @&Compiler, ast: @&Ast, target: NodeId) -> i64
+        match ast.get(target)
+            Some(node) =>
+                match node
+                    Attribute { value, attr, ctx } => 2
+                    Subscript { value, slice, ctx } => 3
+                    _ => 0
+            None => 0
+
+    fn walk_bind(self: @&Compiler, ast: @&Ast, table: @&SymTable, id: NodeId,
+                 scope: ScopeId, cursors: @&HashMapI64, depth: i64) -> Result<(), CompileError>
+        if depth > MAX_NEST_DEPTH
+            return Err(CompileError.DepthExceeded(MAX_NEST_DEPTH))
+        let node: @Node = match ast.get(id)
+            Some(n) => n
+            None => return Err(CompileError.DanglingNode(id))
+        let cost: i64 = self.temp_cost(ast, node)
+        if cost > 0
+            self.add_temps(scope, cost)
+        match node
+            Module(body) => self.walk_seq_bind(ast, table, body, scope, cursors, depth)?
+            ExprStmt(value) => self.walk_bind(ast, table, value, scope, cursors, depth)?
+            Assign { targets, value } =>
+                self.walk_seq_bind(ast, table, targets, scope, cursors, depth)?
+                self.walk_bind(ast, table, value, scope, cursors, depth)?
+            AugAssign { target, op, value } =>
+                self.walk_bind(ast, table, target, scope, cursors, depth)?
+                self.walk_bind(ast, table, value, scope, cursors, depth)?
+            If { test, body, orelse } =>
+                self.walk_bind(ast, table, test, scope, cursors, depth)?
+                self.walk_seq_bind(ast, table, body, scope, cursors, depth)?
+                self.walk_seq_bind(ast, table, orelse, scope, cursors, depth)?
+            While { test, body, orelse } =>
+                self.walk_bind(ast, table, test, scope, cursors, depth)?
+                self.walk_seq_bind(ast, table, body, scope, cursors, depth)?
+                self.walk_seq_bind(ast, table, orelse, scope, cursors, depth)?
+            For { target, iter, body, orelse, is_async } =>
+                self.walk_bind(ast, table, target, scope, cursors, depth)?
+                self.walk_bind(ast, table, iter, scope, cursors, depth)?
+                self.walk_seq_bind(ast, table, body, scope, cursors, depth)?
+                self.walk_seq_bind(ast, table, orelse, scope, cursors, depth)?
+            With { items, body, is_async } =>
+                self.walk_seq_bind(ast, table, items, scope, cursors, depth)?
+                self.walk_seq_bind(ast, table, body, scope, cursors, depth)?
+            Try { body, handlers, orelse, finalbody } =>
+                self.walk_seq_bind(ast, table, body, scope, cursors, depth)?
+                self.walk_seq_bind(ast, table, handlers, scope, cursors, depth)?
+                self.walk_seq_bind(ast, table, orelse, scope, cursors, depth)?
+                self.walk_seq_bind(ast, table, finalbody, scope, cursors, depth)?
+            FunctionDef { name, args, body, decorators, is_async } =>
+                self.walk_defaults(ast, table, args, scope, cursors, depth)?
+                self.walk_seq_bind(ast, table, decorators, scope, cursors, depth)?
+                let child: ScopeId = self.take_child(
+                    table, cursors, scope, ScopeKind.Function, id)?
+                self.scope_of.insert(id.index(), child.index())
+                self.walk_seq_bind(ast, table, body, child, cursors, depth)?
+            ClassDef { name, bases, keywords, body, decorators } =>
+                self.walk_seq_bind(ast, table, decorators, scope, cursors, depth)?
+                self.walk_seq_bind(ast, table, bases, scope, cursors, depth)?
+                self.walk_seq_bind(ast, table, keywords, scope, cursors, depth)?
+                let child: ScopeId = self.take_child(
+                    table, cursors, scope, ScopeKind.Class, id)?
+                self.scope_of.insert(id.index(), child.index())
+                self.walk_seq_bind(ast, table, body, child, cursors, depth)?
+            Return { value } =>
+                self.walk_seq_bind(ast, table, value, scope, cursors, depth)?
+            Raise { exc, cause } =>
+                self.walk_seq_bind(ast, table, exc, scope, cursors, depth)?
+                self.walk_seq_bind(ast, table, cause, scope, cursors, depth)?
+            Import { names } =>
+                self.walk_seq_bind(ast, table, names, scope, cursors, depth)?
+            ImportFrom { module, names, level } =>
+                self.walk_seq_bind(ast, table, names, scope, cursors, depth)?
+            Global { names } => pass
+            Nonlocal { names } => pass
+            Pass => pass
+            Break => pass
+            Continue => pass
+            Delete { targets } =>
+                self.walk_seq_bind(ast, table, targets, scope, cursors, depth)?
+            Constant(lit) => pass
+            Name { id, ctx } => pass
+            Unary { op, operand } =>
+                self.walk_bind(ast, table, operand, scope, cursors, depth)?
+            Binary { op, left, right } =>
+                self.walk_bind(ast, table, left, scope, cursors, depth)?
+                self.walk_bind(ast, table, right, scope, cursors, depth)?
+            Bool { op, values } =>
+                self.walk_seq_bind(ast, table, values, scope, cursors, depth)?
+            Compare { left, ops, comparators } =>
+                self.walk_bind(ast, table, left, scope, cursors, depth)?
+                self.walk_seq_bind(ast, table, comparators, scope, cursors, depth)?
+            Call { func, args, keywords } =>
+                self.walk_bind(ast, table, func, scope, cursors, depth)?
+                self.walk_seq_bind(ast, table, args, scope, cursors, depth)?
+                self.walk_seq_bind(ast, table, keywords, scope, cursors, depth)?
+            Attribute { value, attr, ctx } =>
+                self.walk_bind(ast, table, value, scope, cursors, depth)?
+            Subscript { value, slice, ctx } =>
+                self.walk_bind(ast, table, value, scope, cursors, depth)?
+                self.walk_bind(ast, table, slice, scope, cursors, depth)?
+            Slice { lower, upper, step } =>
+                self.walk_seq_bind(ast, table, lower, scope, cursors, depth)?
+                self.walk_seq_bind(ast, table, upper, scope, cursors, depth)?
+                self.walk_seq_bind(ast, table, step, scope, cursors, depth)?
+            Starred { value, ctx } =>
+                self.walk_bind(ast, table, value, scope, cursors, depth)?
+            List { elts, ctx } =>
+                self.walk_seq_bind(ast, table, elts, scope, cursors, depth)?
+            Tuple { elts, ctx } =>
+                self.walk_seq_bind(ast, table, elts, scope, cursors, depth)?
+            Set { elts } =>
+                self.walk_seq_bind(ast, table, elts, scope, cursors, depth)?
+            Dict { items } =>
+                self.walk_seq_bind(ast, table, items, scope, cursors, depth)?
+            DictEntry { key, value } =>
+                self.walk_seq_bind(ast, table, key, scope, cursors, depth)?
+                self.walk_bind(ast, table, value, scope, cursors, depth)?
+            IfExp { test, body, orelse } =>
+                self.walk_bind(ast, table, test, scope, cursors, depth)?
+                self.walk_bind(ast, table, body, scope, cursors, depth)?
+                self.walk_bind(ast, table, orelse, scope, cursors, depth)?
+            ListComp { elt, generators } =>
+                self.walk_comp_bind(ast, table, id, elt, None, generators,
+                                    scope, cursors, depth, false)?
+            SetComp { elt, generators } =>
+                self.walk_comp_bind(ast, table, id, elt, None, generators,
+                                    scope, cursors, depth, false)?
+            DictComp { key, value, generators } =>
+                self.walk_comp_bind(ast, table, id, key, Some(value), generators,
+                                    scope, cursors, depth, false)?
+            GeneratorExp { elt, generators } =>
+                self.walk_comp_bind(ast, table, id, elt, None, generators,
+                                    scope, cursors, depth, true)?
+            Generator { target, iter, ifs, is_async } =>
+                self.walk_bind(ast, table, target, scope, cursors, depth)?
+                self.walk_bind(ast, table, iter, scope, cursors, depth)?
+                self.walk_seq_bind(ast, table, ifs, scope, cursors, depth)?
+            Lambda { args, body } =>
+                self.walk_defaults(ast, table, args, scope, cursors, depth)?
+                let child: ScopeId = self.take_child(
+                    table, cursors, scope, ScopeKind.Lambda, id)?
+                self.scope_of.insert(id.index(), child.index())
+                self.walk_bind(ast, table, body, child, cursors, depth)?
+            NamedExpr { target, value } =>
+                self.walk_bind(ast, table, target, scope, cursors, depth)?
+                self.walk_bind(ast, table, value, scope, cursors, depth)?
+            Arguments { posonlyargs, args, vararg, kwonlyargs, kw_defaults,
+                        kwarg, defaults } =>
+                self.walk_seq_bind(ast, table, defaults, scope, cursors, depth)?
+                self.walk_seq_bind(ast, table, kw_defaults, scope, cursors, depth)?
+            Arg { name } => pass
+            Keyword { arg, value } =>
+                self.walk_bind(ast, table, value, scope, cursors, depth)?
+            Alias { name, asname } => pass
+            WithItem { context_expr, optional_vars } =>
+                self.walk_bind(ast, table, context_expr, scope, cursors, depth)?
+                self.walk_seq_bind(ast, table, optional_vars, scope, cursors, depth)?
+            ExceptHandler { exc_type, name, body } =>
+                self.walk_seq_bind(ast, table, exc_type, scope, cursors, depth)?
+                self.walk_seq_bind(ast, table, body, scope, cursors, depth)?
+        Ok(())
+
+    fn walk_seq_bind(self: @&Compiler, ast: @&Ast, table: @&SymTable, seq: Seq,
+                     scope: ScopeId, cursors: @&HashMapI64, depth: i64) -> Result<(), CompileError>
+        let items: [NodeId] = match ast.seq_items(seq)
+            Some(x) => x
+            None => return Err(CompileError.Malformed)
+        for item in items
+            self.walk_bind(ast, table, item, scope, cursors, depth + 1)?
+        Ok(())
+
+    fn walk_defaults(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                     args_id: NodeId, scope: ScopeId,
+                     cursors: @&HashMapI64, depth: i64) -> Result<(), CompileError>
+        let node: @Node = match ast.get(args_id)
+            Some(n) => n
+            None => return Err(CompileError.DanglingNode(args_id))
+        match node
+            Arguments { posonlyargs, args, vararg, kwonlyargs, kw_defaults,
+                        kwarg, defaults } =>
+                self.walk_seq_bind(ast, table, defaults, scope, cursors, depth)?
+                self.walk_seq_bind(ast, table, kw_defaults, scope, cursors, depth)?
+            _ => return Err(CompileError.Malformed)
+        Ok(())
+
+    fn walk_comp_bind(self: @&Compiler, ast: @&Ast, table: @&SymTable, id: NodeId,
+                      first: NodeId, second: Option<NodeId>, generators: Seq,
+                      scope: ScopeId, cursors: @&HashMapI64, depth: i64,
+                      is_genexpr: bool) -> Result<(), CompileError>
+        let gens: [NodeId] = match ast.seq_items(generators)
+            Some(x) => x
+            None => return Err(CompileError.Malformed)
+        if gens.len == 0
+            return Err(CompileError.Malformed)
+        let outer: @Node = match ast.get(gens[0])
+            Some(n) => n
+            None => return Err(CompileError.DanglingNode(gens[0]))
+        var iter_id: NodeId = gens[0]
+        var target_id: NodeId = gens[0]
+        var body_ifs: Seq = Seq { start: 0, len: 0 }
+        match outer
+            Generator { target, iter, ifs, is_async } =>
+                iter_id = iter
+                target_id = target
+                body_ifs = ifs
+            _ => return Err(CompileError.Malformed)
+        self.walk_bind(ast, table, iter_id, scope, cursors, depth)?
+        var body_scope: ScopeId = scope
+        if is_genexpr
+            let child: ScopeId = self.take_child(
+                table, cursors, scope, ScopeKind.Comprehension, id)?
+            self.scope_of.insert(id.index(), child.index())
+            body_scope = child
+            self.add_temps(body_scope, 1)
+        self.walk_bind(ast, table, target_id, body_scope, cursors, depth)?
+        self.walk_seq_bind(ast, table, body_ifs, body_scope, cursors, depth)?
+        for i in 1..gens.len
+            let extra: @Node = match ast.get(gens[i])
+                Some(n) => n
+                None => return Err(CompileError.DanglingNode(gens[i]))
+            match extra
+                Generator { target, iter, ifs, is_async } =>
+                    self.walk_bind(ast, table, target, body_scope, cursors, depth)?
+                    self.walk_bind(ast, table, iter, body_scope, cursors, depth)?
+                    self.walk_seq_bind(ast, table, ifs, body_scope, cursors, depth)?
+                _ => return Err(CompileError.Malformed)
+        match second
+            Some(value) =>
+                self.walk_bind(ast, table, value, body_scope, cursors, depth)?
+                self.walk_bind(ast, table, first, body_scope, cursors, depth)?
+            None =>
+                self.walk_bind(ast, table, first, body_scope, cursors, depth)?
+        Ok(())
+
+    # -------------------------------------------------------------- emitting
+
+    fn frame(self: @&Compiler) -> @&Frame
+        @&*self.frames.get_ptr(self.frames.len() - 1)
+
+    fn current_scope(self: @&Compiler) -> ScopeId
+        let f: @Frame = @*self.frames.get_ptr(self.frames.len() - 1)
+        f.scope
+
+    fn current_len(self: @&Compiler) -> i64
+        let f: @Frame = @*self.frames.get_ptr(self.frames.len() - 1)
+        f.code.len()
+
+    fn stack(self: @&Compiler) -> i64
+        let f: @Frame = @*self.frames.get_ptr(self.frames.len() - 1)
+        f.stack
+
+    fn set_stack(self: @&Compiler, value: i64)
+        let f: @&Frame = @&*self.frames.get_ptr(self.frames.len() - 1)
+        f.stack = value
+
+    # Append one instruction, keeping the block's stack depth in step, and
+    # return its offset.
+    fn emit(self: @&Compiler, op: Opcode, arg: i64) -> Result<i64, CompileError>
+        let f: @&Frame = @&*self.frames.get_ptr(self.frames.len() - 1)
+        match f.code.push(op, arg)
+            Ok(at) =>
+                f.stack += stack_effect(op, arg)
+                Ok(at)
+            Err(e) => Err(CompileError.Wordcode(e))
+
+    fn patch(self: @&Compiler, at: i64, target: i64) -> Result<(), CompileError>
+        let f: @&Frame = @&*self.frames.get_ptr(self.frames.len() - 1)
+        match f.code.patch_jump(at, target)
+            Ok(_) => Ok(())
+            Err(e) => Err(CompileError.Wordcode(e))
+
+    fn add_const(self: @&Compiler, value: Constant) -> i64
+        let f: @&Frame = @&*self.frames.get_ptr(self.frames.len() - 1)
+        f.code.add_constant(value)
+
+    fn emit_const(self: @&Compiler, value: Constant) -> Result<(), CompileError>
+        let at: i64 = self.add_const(value)
+        let _ = self.emit(Opcode.LoadConst, at)?
+        Ok(())
+
+    # The index of `text` in the block's names table, adding it if new.
+    fn name_index(self: @&Compiler, text: StrView) -> i64
+        let f: @&Frame = @&*self.frames.get_ptr(self.frames.len() - 1)
+        let n: i64 = f.code.names.len()
+        for i in 0..n
+            if f.code.names.get(i).eq(text)
+                return i
+        f.code.add_name(text)
+
+    fn emit_helper(self: @&Compiler, helper: StrView) -> Result<(), CompileError>
+        let at: i64 = self.name_index(helper)
+        let _ = self.emit(Opcode.LoadName, at)?
+        Ok(())
+
+    fn record_exception(self: @&Compiler, entry: ExceptionEntry)
+        let f: @&Frame = @&*self.frames.get_ptr(self.frames.len() - 1)
+        f.exceptions.push(entry)
+
+    fn new_temp(self: @&Compiler, ast: @&Ast, table: @&SymTable) -> Result<Temp, CompileError>
+        let scope: ScopeId = self.current_scope()
+        let kind: ScopeKind = match table.scope(scope)
+            Some(s) => s.kind()
+            None => return Err(CompileError.Malformed)
+        match kind
+            Module | Class =>
+                let f: @&Frame = @&*self.frames.get_ptr(self.frames.len() - 1)
+                let n: i64 = f.temp_count
+                f.temp_count += 1
+                var name: String = string_new()
+                format_into(@&name, ".t{n}")
+                let id: TextId = ast.intern(name.as_view())
+                let text: StrView = text_of(ast, id)?
+                let at: i64 = self.name_index(text)
+                Ok(Temp { load: Opcode.LoadName, store: Opcode.StoreName, index: at })
+            Function | Lambda | Comprehension =>
+                let f: @&Frame = @&*self.frames.get_ptr(self.frames.len() - 1)
+                let n: i64 = f.temp_count
+                if n >= f.temp_n
+                    return Err(CompileError.Malformed)
+                f.temp_count += 1
+                Ok(Temp { load: Opcode.LoadFast, store: Opcode.StoreFast,
+                          index: f.temp_base + n })
+
+    fn push_loop(self: @&Compiler, continue_at: i64)
+        let f: @&Frame = @&*self.frames.get_ptr(self.frames.len() - 1)
+        f.loops.push(LoopFrame { continue_at: continue_at, breaks: vec_new<i64>() })
+
+    fn pop_loop(self: @&Compiler) -> LoopFrame
+        let f: @&Frame = @&*self.frames.get_ptr(self.frames.len() - 1)
+        f.loops.pop()
+
+    fn top_loop(self: @&Compiler) -> Option<@&LoopFrame>
+        let f: @&Frame = @&*self.frames.get_ptr(self.frames.len() - 1)
+        let n: i64 = f.loops.len()
+        if n == 0
+            return None
+        Some(@&*f.loops.get_ptr(n - 1))
+
+    # ------------------------------------------------------------- tables
+
+    fn prepare_tables(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                      scope: ScopeId) -> Result<(), CompileError>
+        let s: @Scope = match table.scope(scope)
+            Some(x) => x
+            None => return Err(CompileError.Malformed)
+        match s.kind()
+            Module | Class => return Ok(())
+            Function | Lambda | Comprehension =>
+                var vars: Vec<StrView> = vec_new<StrView>()
+                var cells: Vec<StrView> = vec_new<StrView>()
+                var frees: Vec<StrView> = vec_new<StrView>()
+                for sym in s.symbols()
+                    let shown: StrView = text_of(ast, sym.name())?
+                    match sym.resolution()
+                        Local => vars.push(shown)
+                        Cell => cells.push(shown)
+                        Free => frees.push(shown)
+                        GlobalImplicit | GlobalExplicit => pass
+                let temp_n: i64 = self.temp_counts.get(scope.index()).unwrap_or(0)
+                var temps: Vec<StrView> = vec_new<StrView>()
+                for j in 0..temp_n
+                    var name: String = string_new()
+                    format_into(@&name, ".t{j}")
+                    let id: TextId = ast.intern(name.as_view())
+                    temps.push(text_of(ast, id)?)
+                let f: @&Frame = @&*self.frames.get_ptr(self.frames.len() - 1)
+                for v in vars
+                    let _ = f.code.add_varname(v)
+                f.temp_base = f.code.varnames.len()
+                f.temp_n = temp_n
+                for v in temps
+                    let _ = f.code.add_varname(v)
+                for c in cells
+                    let _ = f.code.add_cellvar(c)
+                for fr in frees
+                    let _ = f.code.add_freevar(fr)
+
+    # Compile one block into a fresh `Code` and append it to the module.
+    fn compile_block(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                     scope: ScopeId, body: BlockBody,
+                     label: StrView) -> Result<i64, CompileError>
+        self.frames.push(Frame {
+            code: code_new(),
+            scope: scope,
+            stack: 0,
+            loops: vec_new<LoopFrame>(),
+            exceptions: vec_new<ExceptionEntry>(),
+            temp_base: 0,
+            temp_n: 0,
+            temp_count: 0
+        })
+        self.prepare_tables(ast, table, scope)?
+        match body
+            Module(seq) =>
+                self.compile_seq(ast, table, seq)?
+                self.emit_const(Constant.None)?
+                let _ = self.emit(Opcode.Return, 0)?
+            Statements(seq) =>
+                self.compile_seq(ast, table, seq)?
+                self.emit_const(Constant.None)?
+                let _ = self.emit(Opcode.Return, 0)?
+            Expr(expr) =>
+                self.compile_node(ast, table, expr)?
+                let _ = self.emit(Opcode.Return, 0)?
+            GenExpr { elt, key, generators } =>
+                self.compile_genexpr_body(ast, table, elt, key, generators)?
+                let _ = self.emit(Opcode.Return, 0)?
+        self.finish_block(label)
+
+    fn finish_block(self: @&Compiler, label: StrView) -> Result<i64, CompileError>
+        var frame: Frame = self.frames.pop()
+        sort_exceptions(@&frame.exceptions)
+        for i in 0..frame.exceptions.len()
+            let entry: ExceptionEntry = frame.exceptions.get(i)
+            match frame.code.add_exception(entry)
+                Ok(_) => pass
+                Err(e) => return Err(CompileError.Wordcode(e))
+        let block: CompiledCode = CompiledCode { code: frame.code, name: label }
+        self.completed.push(block)
+        Ok(self.completed.len() - 1)
+
+    fn compile_seq(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                   seq: Seq) -> Result<(), CompileError>
+        let items: [NodeId] = match ast.seq_items(seq)
+            Some(x) => x
+            None => return Err(CompileError.Malformed)
+        for item in items
+            self.compile_node(ast, table, item)?
+        Ok(())
+
+    # ------------------------------------------------------------- compiler
+
+    fn compile_node(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                    id: NodeId) -> Result<(), CompileError>
+        if self.depth >= MAX_NEST_DEPTH
+            return Err(CompileError.DepthExceeded(MAX_NEST_DEPTH))
+        self.depth += 1
+        defer self.leave()
+        let node: @Node = match ast.get(id)
+            Some(n) => n
+            None => return Err(CompileError.DanglingNode(id))
+        match node
+            Module(body) => return Err(CompileError.Malformed)
+            ExprStmt(value) =>
+                self.compile_node(ast, table, value)?
+                let _ = self.emit(Opcode.PopTop, 0)?
+            Assign { targets, value } =>
+                self.compile_assign(ast, table, targets, value)?
+            AugAssign { target, op, value } =>
+                self.compile_augassign(ast, table, target, op, value)?
+            If { test, body, orelse } =>
+                self.compile_if(ast, table, test, body, orelse)?
+            While { test, body, orelse } =>
+                self.compile_while(ast, table, test, body, orelse)?
+            For { target, iter, body, orelse, is_async } =>
+                self.compile_for(ast, table, target, iter, body, orelse)?
+            With { items, body, is_async } =>
+                self.compile_with(ast, table, items, body)?
+            Try { body, handlers, orelse, finalbody } =>
+                self.compile_try(ast, table, body, handlers, orelse, finalbody)?
+            FunctionDef { name, args, body, decorators, is_async } =>
+                self.compile_function(ast, table, id, name, args, body, decorators)?
+            ClassDef { name, bases, keywords, body, decorators } =>
+                self.compile_class(ast, table, id, name, bases, keywords, body,
+                                   decorators)?
+            Return { value } =>
+                let items: [NodeId] = match ast.seq_items(value)
+                    Some(x) => x
+                    None => return Err(CompileError.Malformed)
+                if items.len == 1
+                    self.compile_node(ast, table, items[0])?
+                else
+                    self.emit_const(Constant.None)?
+                let _ = self.emit(Opcode.Return, 0)?
+            Raise { exc, cause } =>
+                self.compile_raise(ast, table, exc, cause)?
+            Import { names } =>
+                self.compile_import(ast, table, names)?
+            ImportFrom { module, names, level } =>
+                self.compile_import_from(ast, table, module, names, level)?
+            Global { names } => pass
+            Nonlocal { names } => pass
+            Pass => pass
+            Break =>
+                match self.top_loop()
+                    Some(active) =>
+                        let at: i64 = self.emit(Opcode.Jump, 0)?
+                        active.breaks.push(at)
+                    None => return Err(CompileError.Unsupported("break outside a loop"))
+            Continue =>
+                match self.top_loop()
+                    Some(active) =>
+                        let at: i64 = active.continue_at
+                        let _ = self.emit(Opcode.Jump, at)?
+                    None => return Err(CompileError.Unsupported("continue outside a loop"))
+            Delete { targets } =>
+                self.compile_delete(ast, table, targets)?
+            Constant(lit) =>
+                let value: Constant = self.literal_constant(ast, lit)?
+                self.emit_const(value)?
+            Name { id, ctx } =>
+                match ctx
+                    Load => self.load_name(ast, table, id)?
+                    Store => return Err(CompileError.Unsupported("name in store context"))
+                    Del => self.delete_name(ast, table, id)?
+            Unary { op, operand } =>
+                self.compile_unary(ast, table, op, operand)?
+            Binary { op, left, right } =>
+                self.compile_node(ast, table, left)?
+                self.compile_node(ast, table, right)?
+                let _ = self.emit(Opcode.BinaryOp, binary_op_code(op))?
+            Bool { op, values } =>
+                self.compile_bool(ast, table, op, values)?
+            Compare { left, ops, comparators } =>
+                self.compile_compare(ast, table, left, ops, comparators)?
+            Call { func, args, keywords } =>
+                self.compile_call(ast, table, func, args, keywords)?
+            Attribute { value, attr, ctx } =>
+                match ctx
+                    Load =>
+                        self.compile_node(ast, table, value)?
+                        let text: StrView = text_of(ast, attr)?
+                        let at: i64 = self.name_index(text)
+                        let _ = self.emit(Opcode.LoadAttr, at)?
+                    Store => return Err(CompileError.Unsupported("attribute in store context"))
+                    Del => self.delete_attribute(ast, table, value, attr)?
+            Subscript { value, slice, ctx } =>
+                match ctx
+                    Load =>
+                        self.emit_helper(GET_ITEM)?
+                        self.compile_node(ast, table, value)?
+                        self.compile_node(ast, table, slice)?
+                        let _ = self.emit(Opcode.Call, 2)?
+                    Store => return Err(CompileError.Unsupported("subscript in store context"))
+                    Del =>
+                        self.emit_helper(DELETE_ITEM)?
+                        self.compile_node(ast, table, value)?
+                        self.compile_node(ast, table, slice)?
+                        let _ = self.emit(Opcode.Call, 2)?
+                        let _ = self.emit(Opcode.PopTop, 0)?
+            Slice { lower, upper, step } =>
+                self.emit_helper(BUILD_SLICE)?
+                self.compile_optional(ast, table, lower)?
+                self.compile_optional(ast, table, upper)?
+                self.compile_optional(ast, table, step)?
+                let _ = self.emit(Opcode.Call, 3)?
+            Starred { value, ctx } =>
+                self.emit_helper(STAR)?
+                self.compile_node(ast, table, value)?
+                let _ = self.emit(Opcode.Call, 1)?
+            List { elts, ctx } =>
+                self.compile_build(ast, table, BUILD_LIST, elts)?
+            Tuple { elts, ctx } =>
+                self.compile_build(ast, table, BUILD_TUPLE, elts)?
+            Set { elts } =>
+                self.compile_build(ast, table, BUILD_SET, elts)?
+            Dict { items } =>
+                self.compile_dict(ast, table, items)?
+            DictEntry { key, value } =>
+                return Err(CompileError.Malformed)
+            IfExp { test, body, orelse } =>
+                let saved: i64 = self.stack()
+                self.compile_node(ast, table, test)?
+                let jump_else: i64 = self.emit(Opcode.JumpIfFalse, 0)?
+                self.compile_node(ast, table, body)?
+                let jump_end: i64 = self.emit(Opcode.Jump, 0)?
+                let else_at: i64 = self.current_len()
+                self.set_stack(saved)
+                self.compile_node(ast, table, orelse)?
+                let end: i64 = self.current_len()
+                self.set_stack(saved + 1)
+                self.patch(jump_else, else_at)?
+                self.patch(jump_end, end)?
+            ListComp { elt, generators } =>
+                self.compile_inlined_comp(ast, table, BUILD_LIST, elt, None, generators)?
+            SetComp { elt, generators } =>
+                self.compile_inlined_comp(ast, table, BUILD_SET, elt, None, generators)?
+            DictComp { key, value, generators } =>
+                self.compile_inlined_comp(ast, table, BUILD_DICT, key, Some(value),
+                                          generators)?
+            GeneratorExp { elt, generators } =>
+                self.compile_genexpr(ast, table, id, elt, generators)?
+            Generator { target, iter, ifs, is_async } =>
+                return Err(CompileError.Malformed)
+            Lambda { args, body } =>
+                self.compile_lambda(ast, table, id, args, body)?
+            NamedExpr { target, value } =>
+                self.compile_node(ast, table, value)?
+                self.store_target(ast, table, target)?
+            Arguments { posonlyargs, args, vararg, kwonlyargs, kw_defaults,
+                        kwarg, defaults } =>
+                return Err(CompileError.Malformed)
+            Arg { name } => return Err(CompileError.Malformed)
+            Keyword { arg, value } => return Err(CompileError.Malformed)
+            Alias { name, asname } => return Err(CompileError.Malformed)
+            WithItem { context_expr, optional_vars } =>
+                return Err(CompileError.Malformed)
+            ExceptHandler { exc_type, name, body } =>
+                return Err(CompileError.Malformed)
+        Ok(())
+
+    # --------------------------------------------------------- names and cells
+
+    fn load_name(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                 name: TextId) -> Result<(), CompileError>
+        let scope: ScopeId = self.current_scope()
+        let s: @Scope = match table.scope(scope)
+            Some(x) => x
+            None => return Err(CompileError.Malformed)
+        let sym = match s.find(name)
+            Some(x) => x
+            None => return Err(CompileError.UnresolvedName(name))
+        let text: StrView = text_of(ast, name)?
+        match s.kind()
+            Module | Class =>
+                let at: i64 = self.name_index(text)
+                let _ = self.emit(Opcode.LoadName, at)?
+            Function | Lambda | Comprehension =>
+                match sym.resolution()
+                    Local =>
+                        let at: i64 = self.varname_index(text, name)?
+                        let _ = self.emit(Opcode.LoadFast, at)?
+                    Cell =>
+                        let at: i64 = self.cell_index(text, name)?
+                        let _ = self.emit(Opcode.LoadFast, at)?
+                    Free =>
+                        let at: i64 = self.free_index(text, name)?
+                        let _ = self.emit(Opcode.LoadFast, at)?
+                    GlobalImplicit | GlobalExplicit =>
+                        let at: i64 = self.name_index(text)
+                        let _ = self.emit(Opcode.LoadGlobal, at)?
+
+    fn store_name(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                  name: TextId) -> Result<(), CompileError>
+        let scope: ScopeId = self.current_scope()
+        let s: @Scope = match table.scope(scope)
+            Some(x) => x
+            None => return Err(CompileError.Malformed)
+        let sym = match s.find(name)
+            Some(x) => x
+            None => return Err(CompileError.UnresolvedName(name))
+        let text: StrView = text_of(ast, name)?
+        match s.kind()
+            Module | Class =>
+                let at: i64 = self.name_index(text)
+                let _ = self.emit(Opcode.StoreName, at)?
+            Function | Lambda | Comprehension =>
+                match sym.resolution()
+                    Local =>
+                        let at: i64 = self.varname_index(text, name)?
+                        let _ = self.emit(Opcode.StoreFast, at)?
+                    Cell =>
+                        let at: i64 = self.cell_index(text, name)?
+                        let _ = self.emit(Opcode.StoreFast, at)?
+                    Free =>
+                        let at: i64 = self.free_index(text, name)?
+                        let _ = self.emit(Opcode.StoreFast, at)?
+                    GlobalImplicit | GlobalExplicit =>
+                        let at: i64 = self.name_index(text)
+                        let _ = self.emit(Opcode.StoreGlobal, at)?
+
+    fn delete_name(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                   name: TextId) -> Result<(), CompileError>
+        let text: StrView = text_of(ast, name)?
+        self.emit_helper(DELETE_NAME)?
+        self.emit_const(Constant.Text(text))?
+        let _ = self.emit(Opcode.Call, 1)?
+        let _ = self.emit(Opcode.PopTop, 0)?
+
+    fn varname_index(self: @&Compiler, text: StrView,
+                     name: TextId) -> Result<i64, CompileError>
+        let f: @Frame = @*self.frames.get_ptr(self.frames.len() - 1)
+        for i in 0..f.code.varnames.len()
+            if f.code.varnames.get(i).eq(text)
+                return Ok(i)
+        Err(CompileError.UnresolvedName(name))
+
+    fn cell_index(self: @&Compiler, text: StrView,
+                  name: TextId) -> Result<i64, CompileError>
+        let f: @Frame = @*self.frames.get_ptr(self.frames.len() - 1)
+        let base: i64 = f.code.varnames.len()
+        for i in 0..f.code.cellvars.len()
+            if f.code.cellvars.get(i).eq(text)
+                return Ok(base + i)
+        Err(CompileError.UnresolvedName(name))
+
+    fn free_index(self: @&Compiler, text: StrView,
+                  name: TextId) -> Result<i64, CompileError>
+        let f: @Frame = @*self.frames.get_ptr(self.frames.len() - 1)
+        let base: i64 = f.code.varnames.len() + f.code.cellvars.len()
+        for i in 0..f.code.freevars.len()
+            if f.code.freevars.get(i).eq(text)
+                return Ok(base + i)
+        Err(CompileError.UnresolvedName(name))
+
+    # ----------------------------------------------------------- statements
+
+    fn compile_assign(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                      targets: Seq, value: NodeId) -> Result<(), CompileError>
+        let items: [NodeId] = match ast.seq_items(targets)
+            Some(x) => x
+            None => return Err(CompileError.Malformed)
+        if items.len == 0
+            return Err(CompileError.Unsupported("assignment with no target"))
+        if items.len > 1
+            return Err(CompileError.Unsupported("chained assignment"))
+        self.compile_assign_one(ast, table, items[0], value)
+
+    fn compile_assign_one(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                          target: NodeId, source: NodeId) -> Result<(), CompileError>
+        let node: @Node = match ast.get(target)
+            Some(n) => n
+            None => return Err(CompileError.DanglingNode(target))
+        match node
+            Name { id, ctx } =>
+                self.compile_node(ast, table, source)?
+                self.store_name(ast, table, id)?
+            Attribute { value, attr, ctx } =>
+                self.compile_node(ast, table, source)?
+                self.compile_node(ast, table, value)?
+                let text: StrView = text_of(ast, attr)?
+                let at: i64 = self.name_index(text)
+                let _ = self.emit(Opcode.StoreAttr, at)?
+            Subscript { value, slice, ctx } =>
+                self.emit_helper(SET_ITEM)?
+                self.compile_node(ast, table, value)?
+                self.compile_node(ast, table, slice)?
+                self.compile_node(ast, table, source)?
+                let _ = self.emit(Opcode.Call, 3)?
+                let _ = self.emit(Opcode.PopTop, 0)?
+            Tuple { elts, ctx } =>
+                self.compile_unpack_assign(ast, table, elts, source)?
+            List { elts, ctx } =>
+                self.compile_unpack_assign(ast, table, elts, source)?
+            Starred { value, ctx } =>
+                return Err(CompileError.Unsupported("starred assignment target"))
+            _ => return Err(CompileError.Unsupported("assignment target"))
+
+    fn compile_unpack_assign(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                             elts: Seq, value: NodeId) -> Result<(), CompileError>
+        let items: [NodeId] = match ast.seq_items(elts)
+            Some(x) => x
+            None => return Err(CompileError.Malformed)
+        self.compile_node(ast, table, value)?
+        let _ = self.emit(Opcode.UnpackSequence, items.len)?
+        for item in items
+            self.store_target(ast, table, item)?
+        Ok(())
+
+    # Store the value on top of the stack into `target`.
+    fn store_target(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                    target: NodeId) -> Result<(), CompileError>
+        let node: @Node = match ast.get(target)
+            Some(n) => n
+            None => return Err(CompileError.DanglingNode(target))
+        match node
+            Name { id, ctx } => self.store_name(ast, table, id)?
+            Attribute { value, attr, ctx } =>
+                self.compile_node(ast, table, value)?
+                let text: StrView = text_of(ast, attr)?
+                let at: i64 = self.name_index(text)
+                let _ = self.emit(Opcode.StoreAttr, at)?
+            _ => return Err(CompileError.Unsupported("unpacking target"))
+
+    fn compile_augassign(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                         target: NodeId, op: BinaryOp, rhs: NodeId) -> Result<(), CompileError>
+        let node: @Node = match ast.get(target)
+            Some(n) => n
+            None => return Err(CompileError.DanglingNode(target))
+        let code: i64 = binary_op_code(op)
+        match node
+            Name { id, ctx } =>
+                self.load_name(ast, table, id)?
+                self.compile_node(ast, table, rhs)?
+                let _ = self.emit(Opcode.BinaryOp, code)?
+                self.store_name(ast, table, id)?
+            Attribute { value, attr, ctx } =>
+                let obj_temp: Temp = self.new_temp(ast, table)?
+                let res_temp: Temp = self.new_temp(ast, table)?
+                let text: StrView = text_of(ast, attr)?
+                let at: i64 = self.name_index(text)
+                self.compile_node(ast, table, value)?
+                let _ = self.emit(obj_temp.store, obj_temp.index)?
+                let _ = self.emit(obj_temp.load, obj_temp.index)?
+                let _ = self.emit(Opcode.LoadAttr, at)?
+                self.compile_node(ast, table, rhs)?
+                let _ = self.emit(Opcode.BinaryOp, code)?
+                let _ = self.emit(res_temp.store, res_temp.index)?
+                let _ = self.emit(res_temp.load, res_temp.index)?
+                let _ = self.emit(obj_temp.load, obj_temp.index)?
+                let _ = self.emit(Opcode.StoreAttr, at)?
+            Subscript { value, slice, ctx } =>
+                let obj_temp: Temp = self.new_temp(ast, table)?
+                let key_temp: Temp = self.new_temp(ast, table)?
+                let res_temp: Temp = self.new_temp(ast, table)?
+                self.compile_node(ast, table, value)?
+                let _ = self.emit(obj_temp.store, obj_temp.index)?
+                self.compile_node(ast, table, slice)?
+                let _ = self.emit(key_temp.store, key_temp.index)?
+                self.emit_helper(GET_ITEM)?
+                let _ = self.emit(obj_temp.load, obj_temp.index)?
+                let _ = self.emit(key_temp.load, key_temp.index)?
+                let _ = self.emit(Opcode.Call, 2)?
+                self.compile_node(ast, table, rhs)?
+                let _ = self.emit(Opcode.BinaryOp, code)?
+                let _ = self.emit(res_temp.store, res_temp.index)?
+                self.emit_helper(SET_ITEM)?
+                let _ = self.emit(obj_temp.load, obj_temp.index)?
+                let _ = self.emit(key_temp.load, key_temp.index)?
+                let _ = self.emit(res_temp.load, res_temp.index)?
+                let _ = self.emit(Opcode.Call, 3)?
+                let _ = self.emit(Opcode.PopTop, 0)?
+            _ => return Err(CompileError.Unsupported("augmented assignment target"))
+        Ok(())
+
+    fn compile_if(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                  test: NodeId, body: Seq, orelse: Seq) -> Result<(), CompileError>
+        let saved: i64 = self.stack()
+        self.compile_node(ast, table, test)?
+        let jump_else: i64 = self.emit(Opcode.JumpIfFalse, 0)?
+        self.compile_seq(ast, table, body)?
+        let else_body: [NodeId] = match ast.seq_items(orelse)
+            Some(x) => x
+            None => return Err(CompileError.Malformed)
+        if else_body.len > 0
+            let jump_end: i64 = self.emit(Opcode.Jump, 0)?
+            let else_at: i64 = self.current_len()
+            self.set_stack(saved)
+            self.compile_seq(ast, table, orelse)?
+            let end: i64 = self.current_len()
+            self.set_stack(saved)
+            self.patch(jump_else, else_at)?
+            self.patch(jump_end, end)?
+        else
+            let end: i64 = self.current_len()
+            self.set_stack(saved)
+            self.patch(jump_else, end)?
+        Ok(())
+
+    fn compile_while(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                     test: NodeId, body: Seq, orelse: Seq) -> Result<(), CompileError>
+        let saved: i64 = self.stack()
+        let start: i64 = self.current_len()
+        self.compile_node(ast, table, test)?
+        let jump_end: i64 = self.emit(Opcode.JumpIfFalse, 0)?
+        self.push_loop(start)
+        self.compile_seq(ast, table, body)?
+        let frame: LoopFrame = self.pop_loop()
+        let _ = self.emit(Opcode.Jump, start)?
+        let exited: i64 = self.current_len()
+        self.set_stack(saved)
+        self.patch(jump_end, exited)?
+        self.compile_seq(ast, table, orelse)?
+        let after: i64 = self.current_len()
+        self.set_stack(saved)
+        for at in frame.breaks
+            self.patch(at, after)?
+        Ok(())
+
+    fn compile_for(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                   target: NodeId, iter: NodeId, body: Seq,
+                   orelse: Seq) -> Result<(), CompileError>
+        let saved: i64 = self.stack()
+        self.compile_node(ast, table, iter)?
+        let start: i64 = self.current_len()
+        let jump_end: i64 = self.emit(Opcode.ForIter, 0)?
+        self.push_loop(start)
+        self.store_target(ast, table, target)?
+        self.compile_seq(ast, table, body)?
+        let frame: LoopFrame = self.pop_loop()
+        let _ = self.emit(Opcode.Jump, start)?
+        let exited: i64 = self.current_len()
+        self.set_stack(saved)
+        self.patch(jump_end, exited)?
+        self.compile_seq(ast, table, orelse)?
+        let after: i64 = self.current_len()
+        self.set_stack(saved)
+        for at in frame.breaks
+            self.patch(at, after)?
+        Ok(())
+
+    fn compile_delete(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                      targets: Seq) -> Result<(), CompileError>
+        let items: [NodeId] = match ast.seq_items(targets)
+            Some(x) => x
+            None => return Err(CompileError.Malformed)
+        for item in items
+            self.delete_target(ast, table, item)?
+        Ok(())
+
+    fn delete_target(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                     target: NodeId) -> Result<(), CompileError>
+        let node: @Node = match ast.get(target)
+            Some(n) => n
+            None => return Err(CompileError.DanglingNode(target))
+        match node
+            Name { id, ctx } => self.delete_name(ast, table, id)?
+            Attribute { value, attr, ctx } =>
+                self.delete_attribute(ast, table, value, attr)?
+            Subscript { value, slice, ctx } =>
+                self.emit_helper(DELETE_ITEM)?
+                self.compile_node(ast, table, value)?
+                self.compile_node(ast, table, slice)?
+                let _ = self.emit(Opcode.Call, 2)?
+                let _ = self.emit(Opcode.PopTop, 0)?
+            Tuple { elts, ctx } =>
+                self.compile_delete(ast, table, elts)?
+            List { elts, ctx } =>
+                self.compile_delete(ast, table, elts)?
+            _ => return Err(CompileError.Unsupported("delete target"))
+        Ok(())
+
+    fn delete_attribute(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                        value: NodeId, attr: TextId) -> Result<(), CompileError>
+        let text: StrView = text_of(ast, attr)?
+        self.emit_helper(DELETE_ATTR)?
+        self.compile_node(ast, table, value)?
+        self.emit_const(Constant.Text(text))?
+        let _ = self.emit(Opcode.Call, 2)?
+        let _ = self.emit(Opcode.PopTop, 0)?
+        Ok(())
+
+    fn compile_raise(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                     exc: Seq, cause: Seq) -> Result<(), CompileError>
+        let excs: [NodeId] = match ast.seq_items(exc)
+            Some(x) => x
+            None => return Err(CompileError.Malformed)
+        let causes: [NodeId] = match ast.seq_items(cause)
+            Some(x) => x
+            None => return Err(CompileError.Malformed)
+        if causes.len == 1
+            self.emit_helper(RAISE_FROM)?
+            self.compile_optional(ast, table, exc)?
+            self.compile_node(ast, table, causes[0])?
+            let _ = self.emit(Opcode.Call, 2)?
+        else
+            self.emit_helper(RAISE)?
+            self.compile_optional(ast, table, exc)?
+            let _ = self.emit(Opcode.Call, 1)?
+        let _ = self.emit(Opcode.PopTop, 0)?
+        Ok(())
+
+    # ------------------------------------------------------------- expressions
+
+    fn compile_unary(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                     op: UnaryOp, operand: NodeId) -> Result<(), CompileError>
+        match op
+            Invert =>
+                self.compile_node(ast, table, operand)?
+                self.emit_const(Constant.Int(-1))?
+                let _ = self.emit(Opcode.BinaryOp, binary_op_code(BinaryOp.BitXor))?
+            Not =>
+                let saved: i64 = self.stack()
+                self.compile_node(ast, table, operand)?
+                let jump_false: i64 = self.emit(Opcode.JumpIfFalse, 0)?
+                self.emit_const(Constant.False)?
+                let jump_end: i64 = self.emit(Opcode.Jump, 0)?
+                let true_at: i64 = self.current_len()
+                self.set_stack(saved)
+                self.emit_const(Constant.True)?
+                let end: i64 = self.current_len()
+                self.set_stack(saved + 1)
+                self.patch(jump_false, true_at)?
+                self.patch(jump_end, end)?
+            UAdd =>
+                self.compile_node(ast, table, operand)?
+            USub =>
+                self.emit_const(Constant.Int(0))?
+                self.compile_node(ast, table, operand)?
+                let _ = self.emit(Opcode.BinaryOp, binary_op_code(BinaryOp.Sub))?
+        Ok(())
+
+    fn compile_bool(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                    op: BoolOp, values: Seq) -> Result<(), CompileError>
+        let items: [NodeId] = match ast.seq_items(values)
+            Some(x) => x
+            None => return Err(CompileError.Malformed)
+        if items.len == 0
+            return Err(CompileError.Malformed)
+        if items.len == 1
+            return self.compile_node(ast, table, items[0])
+        let saved: i64 = self.stack()
+        let temp: Temp = self.new_temp(ast, table)?
+        var jumps: Vec<i64> = vec_new<i64>()
+        for i in 0..items.len - 1
+            self.compile_node(ast, table, items[i])?
+            let _ = self.emit(temp.store, temp.index)?
+            let _ = self.emit(temp.load, temp.index)?
+            let jump: i64 = match op
+                And => self.emit(Opcode.JumpIfFalse, 0)?
+                Or => self.emit(Opcode.JumpIfTrue, 0)?
+            jumps.push(jump)
+        self.compile_node(ast, table, items[items.len - 1])?
+        let jump_end: i64 = self.emit(Opcode.Jump, 0)?
+        let short_at: i64 = self.current_len()
+        self.set_stack(saved)
+        let _ = self.emit(temp.load, temp.index)?
+        let after: i64 = self.current_len()
+        self.set_stack(saved + 1)
+        for jump in jumps
+            self.patch(jump, short_at)?
+        self.patch(jump_end, after)?
+        Ok(())
+
+    fn compile_compare(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                       left: NodeId, ops: OpSeq, comparators: Seq) -> Result<(), CompileError>
+        let codes: [CompareOp] = match ast.op_items(ops)
+            Some(x) => x
+            None => return Err(CompileError.Malformed)
+        let cmps: [NodeId] = match ast.seq_items(comparators)
+            Some(x) => x
+            None => return Err(CompileError.Malformed)
+        if codes.len != cmps.len or cmps.len == 0
+            return Err(CompileError.Malformed)
+        if cmps.len == 1
+            self.compile_node(ast, table, left)?
+            self.compile_node(ast, table, cmps[0])?
+            let _ = self.emit(Opcode.CompareOp, compare_op_code(codes[0]))?
+            return Ok(())
+        let saved: i64 = self.stack()
+        let left_temp: Temp = self.new_temp(ast, table)?
+        let right_temp: Temp = self.new_temp(ast, table)?
+        self.compile_node(ast, table, left)?
+        let _ = self.emit(left_temp.store, left_temp.index)?
+        var false_jumps: Vec<i64> = vec_new<i64>()
+        for i in 0..cmps.len
+            self.compile_node(ast, table, cmps[i])?
+            let _ = self.emit(right_temp.store, right_temp.index)?
+            let _ = self.emit(left_temp.load, left_temp.index)?
+            let _ = self.emit(right_temp.load, right_temp.index)?
+            let _ = self.emit(Opcode.CompareOp, compare_op_code(codes[i]))?
+            let jump: i64 = self.emit(Opcode.JumpIfFalse, 0)?
+            false_jumps.push(jump)
+            let _ = self.emit(right_temp.load, right_temp.index)?
+            let _ = self.emit(left_temp.store, left_temp.index)?
+        self.emit_const(Constant.True)?
+        let jump_end: i64 = self.emit(Opcode.Jump, 0)?
+        let false_at: i64 = self.current_len()
+        self.set_stack(saved)
+        self.emit_const(Constant.False)?
+        let end: i64 = self.current_len()
+        self.set_stack(saved + 1)
+        for jump in false_jumps
+            self.patch(jump, false_at)?
+        self.patch(jump_end, end)?
+        Ok(())
+
+    fn compile_call(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                    func: NodeId, args: Seq, keywords: Seq) -> Result<(), CompileError>
+        let pos: [NodeId] = match ast.seq_items(args)
+            Some(x) => x
+            None => return Err(CompileError.Malformed)
+        let kws: [NodeId] = match ast.seq_items(keywords)
+            Some(x) => x
+            None => return Err(CompileError.Malformed)
+        var starred: bool = false
+        for arg in pos
+            match ast.get(arg)
+                Some(Starred { value, ctx }) => starred = true
+                _ => pass
+        if kws.len == 0 and not starred
+            self.compile_node(ast, table, func)?
+            for arg in pos
+                self.compile_node(ast, table, arg)?
+            let _ = self.emit(Opcode.Call, pos.len)?
+        else
+            self.emit_helper(CALL_KEYWORDS)?
+            self.emit_const(Constant.Int(pos.len))?
+            self.compile_node(ast, table, func)?
+            for arg in pos
+                self.compile_node(ast, table, arg)?
+            for key in kws
+                let node: @Node = match ast.get(key)
+                    Some(n) => n
+                    None => return Err(CompileError.DanglingNode(key))
+                match node
+                    Keyword { arg, value } =>
+                        let names: [TextId] = match ast.text_items(arg)
+                            Some(x) => x
+                            None => return Err(CompileError.Malformed)
+                        let shown: StrView = if names.len == 1 then text_of(ast, names[0])? else ""
+                        self.emit_const(Constant.Text(shown))?
+                        self.compile_node(ast, table, value)?
+                    _ => return Err(CompileError.Malformed)
+            let argc: i64 = 2 + pos.len + 2 * kws.len
+            let _ = self.emit(Opcode.Call, argc)?
+        Ok(())
+
+    fn compile_build(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                     helper: StrView, elts: Seq) -> Result<(), CompileError>
+        let items: [NodeId] = match ast.seq_items(elts)
+            Some(x) => x
+            None => return Err(CompileError.Malformed)
+        self.emit_helper(helper)?
+        for item in items
+            self.compile_node(ast, table, item)?
+        let _ = self.emit(Opcode.Call, items.len)?
+        Ok(())
+
+    fn compile_dict(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                    items: Seq) -> Result<(), CompileError>
+        let entries: [NodeId] = match ast.seq_items(items)
+            Some(x) => x
+            None => return Err(CompileError.Malformed)
+        self.emit_helper(BUILD_DICT)?
+        var argc: i64 = 0
+        for entry in entries
+            let node: @Node = match ast.get(entry)
+                Some(n) => n
+                None => return Err(CompileError.DanglingNode(entry))
+            match node
+                DictEntry { key, value } =>
+                    self.compile_optional(ast, table, key)?
+                    self.compile_node(ast, table, value)?
+                    argc += 2
+                _ => return Err(CompileError.Malformed)
+        let _ = self.emit(Opcode.Call, argc)?
+        Ok(())
+
+    fn compile_optional(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                        seq: Seq) -> Result<(), CompileError>
+        let items: [NodeId] = match ast.seq_items(seq)
+            Some(x) => x
+            None => return Err(CompileError.Malformed)
+        if items.len == 1
+            self.compile_node(ast, table, items[0])?
+        else
+            self.emit_const(Constant.None)?
+        Ok(())
+
+    # ---------------------------------------------------------------- imports
+
+    fn compile_import(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                      names: Seq) -> Result<(), CompileError>
+        let aliases: [NodeId] = match ast.seq_items(names)
+            Some(x) => x
+            None => return Err(CompileError.Malformed)
+        for alias in aliases
+            let node: @Node = match ast.get(alias)
+                Some(n) => n
+                None => return Err(CompileError.DanglingNode(alias))
+            match node
+                Alias { name, asname } =>
+                    let module_text: StrView = text_of(ast, name)?
+                    let written: [TextId] = match ast.text_items(asname)
+                        Some(x) => x
+                        None => return Err(CompileError.Malformed)
+                    self.emit_helper(IMPORT)?
+                    self.emit_const(Constant.Text(module_text))?
+                    var bound: TextId = name
+                    var fromlist: StrView = ""
+                    if written.len == 1
+                        bound = written[0]
+                        fromlist = last_component(module_text)
+                    else
+                        bound = ast.intern(first_component(module_text))
+                    self.emit_const(Constant.Text(fromlist))?
+                    self.emit_const(Constant.Int(0))?
+                    let _ = self.emit(Opcode.Call, 3)?
+                    self.store_name(ast, table, bound)?
+                _ => return Err(CompileError.Malformed)
+        Ok(())
+
+    fn compile_import_from(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                           module: TextSeq, names: Seq, level: i64) -> Result<(), CompileError>
+        let aliases: [NodeId] = match ast.seq_items(names)
+            Some(x) => x
+            None => return Err(CompileError.Malformed)
+        let module_text: StrView = self.join_text_ids(ast, module, ".")?
+        let fromlist: StrView = self.join_aliases(ast, names)?
+        self.emit_helper(IMPORT)?
+        self.emit_const(Constant.Text(module_text))?
+        self.emit_const(Constant.Text(fromlist))?
+        self.emit_const(Constant.Int(level))?
+        let _ = self.emit(Opcode.Call, 3)?
+        if aliases.len == 0
+            let _ = self.emit(Opcode.PopTop, 0)?
+            return Ok(())
+        let temp: Temp = self.new_temp(ast, table)?
+        let _ = self.emit(temp.store, temp.index)?
+        for alias in aliases
+            let node: @Node = match ast.get(alias)
+                Some(n) => n
+                None => return Err(CompileError.DanglingNode(alias))
+            match node
+                Alias { name, asname } =>
+                    let shown: StrView = text_of(ast, name)?
+                    let written: [TextId] = match ast.text_items(asname)
+                        Some(x) => x
+                        None => return Err(CompileError.Malformed)
+                    if shown.eq("*")
+                        self.emit_helper(IMPORT_STAR)?
+                        let _ = self.emit(temp.load, temp.index)?
+                        let _ = self.emit(Opcode.Call, 1)?
+                        let _ = self.emit(Opcode.PopTop, 0)?
+                    else
+                        let _ = self.emit(temp.load, temp.index)?
+                        let at: i64 = self.name_index(shown)
+                        let _ = self.emit(Opcode.LoadAttr, at)?
+                        let bound: TextId = if written.len == 1 then written[0] else name
+                        self.store_name(ast, table, bound)?
+                _ => return Err(CompileError.Malformed)
+        Ok(())
+
+    fn join_text_ids(self: @&Compiler, ast: @&Ast, ids: TextSeq,
+                     sep: StrView) -> Result<StrView, CompileError>
+        let items: [TextId] = match ast.text_items(ids)
+            Some(x) => x
+            None => return Err(CompileError.Malformed)
+        var out: String = string_new()
+        for i in 0..items.len
+            if i > 0
+                out.push_str(sep)
+            out.push_str(text_of(ast, items[i])?)
+        let id: TextId = ast.intern(out.as_view())
+        text_of(ast, id)
+
+    fn join_aliases(self: @&Compiler, ast: @&Ast, names: Seq) -> Result<StrView, CompileError>
+        let items: [NodeId] = match ast.seq_items(names)
+            Some(x) => x
+            None => return Err(CompileError.Malformed)
+        var out: String = string_new()
+        for i in 0..items.len
+            if i > 0
+                out.push_str(",")
+            let node: @Node = match ast.get(items[i])
+                Some(n) => n
+                None => return Err(CompileError.DanglingNode(items[i]))
+            match node
+                Alias { name, asname } => out.push_str(text_of(ast, name)?)
+                _ => return Err(CompileError.Malformed)
+        let id: TextId = ast.intern(out.as_view())
+        text_of(ast, id)
+
+    # -------------------------------------------------------- with and try
+
+    fn compile_with(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                    items: Seq, body: Seq) -> Result<(), CompileError>
+        let entries: [NodeId] = match ast.seq_items(items)
+            Some(x) => x
+            None => return Err(CompileError.Malformed)
+        if entries.len == 0
+            return self.compile_seq(ast, table, body)
+        let exc: Temp = self.new_temp(ast, table)?
+        self.compile_with_level(ast, table, entries, 0, body, exc)
+
+    fn compile_with_level(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                          entries: [NodeId], at: i64, body: Seq,
+                          exc: Temp) -> Result<(), CompileError>
+        if at >= entries.len
+            return self.compile_seq(ast, table, body)
+        let node: @Node = match ast.get(entries[at])
+            Some(n) => n
+            None => return Err(CompileError.DanglingNode(entries[at]))
+        match node
+            WithItem { context_expr, optional_vars } =>
+                let manager: Temp = self.new_temp(ast, table)?
+                self.compile_node(ast, table, context_expr)?
+                let _ = self.emit(manager.store, manager.index)?
+                self.emit_enter(ast, manager)?
+                let bound: [NodeId] = match ast.seq_items(optional_vars)
+                    Some(x) => x
+                    None => return Err(CompileError.Malformed)
+                if bound.len == 0
+                    let _ = self.emit(Opcode.PopTop, 0)?
+                else if bound.len == 1
+                    self.store_target(ast, table, bound[0])?
+                else
+                    let _ = self.emit(Opcode.UnpackSequence, bound.len)?
+                    for target in bound
+                        self.store_target(ast, table, target)?
+                let body_start: i64 = self.current_len()
+                let depth: i64 = self.stack()
+                self.compile_with_level(ast, table, entries, at + 1, body, exc)?
+                let body_end: i64 = self.current_len()
+                let exit_at: i64 = self.name_index(EXIT)
+                self.emit_exit(ast, manager, exit_at, None)?
+                let jump: i64 = self.emit(Opcode.Jump, 0)?
+                let handler: i64 = self.current_len()
+                self.set_stack(depth + 1)
+                let _ = self.emit(exc.store, exc.index)?
+                self.emit_exit(ast, manager, exit_at, Some(exc))?
+                self.emit_helper(RERAISE)?
+                let _ = self.emit(exc.load, exc.index)?
+                let _ = self.emit(Opcode.Call, 1)?
+                let _ = self.emit(Opcode.PopTop, 0)?
+                self.emit_const(Constant.None)?
+                let _ = self.emit(Opcode.Return, 0)?
+                let after: i64 = self.current_len()
+                self.set_stack(depth)
+                self.patch(jump, after)?
+                if body_end > body_start
+                    self.record_exception(ExceptionEntry {
+                        start: body_start,
+                        end: body_end,
+                        target: handler,
+                        depth: depth,
+                        push_lasti: false
+                    })
+                Ok(())
+            _ => return Err(CompileError.Malformed)
+
+    fn emit_enter(self: @&Compiler, ast: @&Ast, manager: Temp) -> Result<(), CompileError>
+        self.emit_helper(ENTER)?
+        let _ = self.emit(manager.load, manager.index)?
+        let at: i64 = self.name_index(ENTER)
+        let _ = self.emit(Opcode.LoadAttr, at)?
+        let _ = self.emit(Opcode.Call, 0)?
+        Ok(())
+
+    fn emit_exit(self: @&Compiler, ast: @&Ast, manager: Temp, exit_at: i64,
+                 caught: Option<Temp>) -> Result<(), CompileError>
+        let _ = self.emit(manager.load, manager.index)?
+        let _ = self.emit(Opcode.LoadAttr, exit_at)?
+        self.emit_const(Constant.None)?
+        match caught
+            Some(exc) =>
+                let _ = self.emit(exc.load, exc.index)?
+            None => self.emit_const(Constant.None)?
+        self.emit_const(Constant.None)?
+        let _ = self.emit(Opcode.Call, 3)?
+        let _ = self.emit(Opcode.PopTop, 0)?
+        Ok(())
+
+    fn compile_try(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                   body: Seq, handlers: Seq, orelse: Seq,
+                   finalbody: Seq) -> Result<(), CompileError>
+        let hs: [NodeId] = match ast.seq_items(handlers)
+            Some(x) => x
+            None => return Err(CompileError.Malformed)
+        let fs: [NodeId] = match ast.seq_items(finalbody)
+            Some(x) => x
+            None => return Err(CompileError.Malformed)
+        let has_h: bool = hs.len > 0
+        let has_f: bool = fs.len > 0
+        var exc: Option<Temp> = None
+        var flag: Option<Temp> = None
+        if has_h or has_f
+            exc = Some(self.new_temp(ast, table)?)
+        if has_f
+            flag = Some(self.new_temp(ast, table)?)
+        let depth: i64 = self.stack()
+        let body_start: i64 = self.current_len()
+        self.compile_seq(ast, table, body)?
+        let body_end: i64 = self.current_len()
+        var guards: Vec<GuardRange> = vec_new<GuardRange>()
+        var handler_jumps: Vec<i64> = vec_new<i64>()
+        var handler_start: i64 = 0
+        var jump_else: i64 = 0
+        if has_h
+            jump_else = self.emit(Opcode.Jump, 0)?
+            handler_start = self.current_len()
+            self.set_stack(depth + 1)
+            match exc
+                Some(t) =>
+                    let _ = self.emit(t.store, t.index)?
+                None => pass
+            for hi in 0..hs.len
+                let handler: @Node = match ast.get(hs[hi])
+                    Some(n) => n
+                    None => return Err(CompileError.DanglingNode(hs[hi]))
+                match handler
+                    ExceptHandler { exc_type, name, body: hbody } =>
+                        let types: [NodeId] = match ast.seq_items(exc_type)
+                            Some(x) => x
+                            None => return Err(CompileError.Malformed)
+                        self.emit_helper(EXCEPT_MATCH)?
+                        match exc
+                            Some(t) =>
+                                let _ = self.emit(t.load, t.index)?
+                            None => pass
+                        if types.len == 1
+                            self.compile_node(ast, table, types[0])?
+                        else
+                            self.emit_const(Constant.None)?
+                        let _ = self.emit(Opcode.Call, 2)?
+                        let jump_next: i64 = self.emit(Opcode.JumpIfFalse, 0)?
+                        let written: [TextId] = match ast.text_items(name)
+                            Some(x) => x
+                            None => return Err(CompileError.Malformed)
+                        if written.len == 1
+                            match exc
+                                Some(t) =>
+                                    let _ = self.emit(t.load, t.index)?
+                                None => pass
+                            self.store_name(ast, table, written[0])?
+                        let h_start: i64 = self.current_len()
+                        self.compile_seq(ast, table, hbody)?
+                        let h_end: i64 = self.current_len()
+                        if has_f and h_end > h_start
+                            guards.push(GuardRange {
+                                start: h_start,
+                                end: h_end,
+                                depth: depth
+                            })
+                        let jump: i64 = self.emit(Opcode.Jump, 0)?
+                        handler_jumps.push(jump)
+                        let next: i64 = self.current_len()
+                        self.patch(jump_next, next)?
+                    _ => return Err(CompileError.Malformed)
+            self.emit_helper(RERAISE)?
+            match exc
+                Some(t) =>
+                    let _ = self.emit(t.load, t.index)?
+                None => pass
+            let _ = self.emit(Opcode.Call, 1)?
+            let _ = self.emit(Opcode.PopTop, 0)?
+            self.emit_const(Constant.None)?
+            let _ = self.emit(Opcode.Return, 0)?
+            let else_start: i64 = self.current_len()
+            self.set_stack(depth)
+            self.patch(jump_else, else_start)?
+            if body_end > body_start
+                self.record_exception(ExceptionEntry {
+                    start: body_start,
+                    end: body_end,
+                    target: handler_start,
+                    depth: depth,
+                    push_lasti: false
+                })
+        else if has_f and body_end > body_start
+            guards.push(GuardRange { start: body_start, end: body_end, depth: depth })
+        let else_start: i64 = self.current_len()
+        self.set_stack(depth)
+        self.compile_seq(ast, table, orelse)?
+        let else_end: i64 = self.current_len()
+        if has_f and else_end > else_start
+            guards.push(GuardRange { start: else_start, end: else_end, depth: depth })
+        let after_else: i64 = self.current_len()
+        for jump in handler_jumps
+            self.patch(jump, after_else)?
+        self.set_stack(depth)
+        if has_f
+            match flag
+                Some(t) =>
+                    self.emit_const(Constant.False)?
+                    let _ = self.emit(t.store, t.index)?
+                None => pass
+            let jump_finally: i64 = self.emit(Opcode.Jump, 0)?
+            let error_start: i64 = self.current_len()
+            self.set_stack(depth + 1)
+            match exc
+                Some(t) =>
+                    let _ = self.emit(t.store, t.index)?
+                None => pass
+            match flag
+                Some(t) =>
+                    self.emit_const(Constant.True)?
+                    let _ = self.emit(t.store, t.index)?
+                None => pass
+            let finally_start: i64 = self.current_len()
+            self.set_stack(depth)
+            self.patch(jump_finally, finally_start)?
+            self.compile_seq(ast, table, finalbody)?
+            match flag
+                Some(t) =>
+                    let _ = self.emit(t.load, t.index)?
+                None => pass
+            let skip_raise: i64 = self.emit(Opcode.JumpIfFalse, 0)?
+            self.emit_helper(RERAISE)?
+            match exc
+                Some(t) =>
+                    let _ = self.emit(t.load, t.index)?
+                None => pass
+            let _ = self.emit(Opcode.Call, 1)?
+            let _ = self.emit(Opcode.PopTop, 0)?
+            self.emit_const(Constant.None)?
+            let _ = self.emit(Opcode.Return, 0)?
+            let end: i64 = self.current_len()
+            self.set_stack(depth)
+            self.patch(skip_raise, end)?
+            for guard in guards
+                if guard.end > guard.start
+                    self.record_exception(ExceptionEntry {
+                        start: guard.start,
+                        end: guard.end,
+                        target: error_start,
+                        depth: guard.depth,
+                        push_lasti: false
+                    })
+        Ok(())
+
+    # ------------------------------------------------------ nested blocks
+
+    fn nested_scope(self: @&Compiler, id: NodeId) -> Result<ScopeId, CompileError>
+        match self.scope_of.get(id.index())
+            Some(index) => Ok(ScopeId { index: index })
+            None => Err(CompileError.MissingScope(id))
+
+    fn compile_function(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                        id: NodeId, name: TextId, args: NodeId, body: Seq,
+                        decorators: Seq) -> Result<(), CompileError>
+        let decs: [NodeId] = match ast.seq_items(decorators)
+            Some(x) => x
+            None => return Err(CompileError.Malformed)
+        for dec in decs
+            self.compile_node(ast, table, dec)?
+        let label: StrView = text_of(ast, name)?
+        let scope: ScopeId = self.nested_scope(id)?
+        self.emit_helper(MAKE_FUNCTION)?
+        let code_id: i64 = self.compile_block(
+            ast, table, scope, BlockBody.Statements(body), label)?
+        self.emit_const(Constant.Int(code_id))?
+        self.emit_const(Constant.Text(label))?
+        let defaults: i64 = self.compile_defaults(ast, table, args)?
+        let _ = self.emit(Opcode.Call, 2 + defaults)?
+        for i in 0..decs.len
+            let _ = self.emit(Opcode.Call, 1)?
+        self.store_name(ast, table, name)?
+        Ok(())
+
+    fn compile_class(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                     id: NodeId, name: TextId, bases: Seq, keywords: Seq,
+                     body: Seq, decorators: Seq) -> Result<(), CompileError>
+        let decs: [NodeId] = match ast.seq_items(decorators)
+            Some(x) => x
+            None => return Err(CompileError.Malformed)
+        let base_items: [NodeId] = match ast.seq_items(bases)
+            Some(x) => x
+            None => return Err(CompileError.Malformed)
+        let kw_items: [NodeId] = match ast.seq_items(keywords)
+            Some(x) => x
+            None => return Err(CompileError.Malformed)
+        for dec in decs
+            self.compile_node(ast, table, dec)?
+        let label: StrView = text_of(ast, name)?
+        let scope: ScopeId = self.nested_scope(id)?
+        self.emit_helper(BUILD_CLASS)?
+        let code_id: i64 = self.compile_block(
+            ast, table, scope, BlockBody.Statements(body), label)?
+        self.emit_const(Constant.Int(code_id))?
+        self.emit_const(Constant.Text(label))?
+        for base in base_items
+            self.compile_node(ast, table, base)?
+        for key in kw_items
+            let node: @Node = match ast.get(key)
+                Some(n) => n
+                None => return Err(CompileError.DanglingNode(key))
+            match node
+                Keyword { arg, value } =>
+                    let names: [TextId] = match ast.text_items(arg)
+                        Some(x) => x
+                        None => return Err(CompileError.Malformed)
+                    let shown: StrView = if names.len == 1 then text_of(ast, names[0])? else ""
+                    self.emit_const(Constant.Text(shown))?
+                    self.compile_node(ast, table, value)?
+                _ => return Err(CompileError.Malformed)
+        let argc: i64 = 2 + base_items.len + 2 * kw_items.len
+        let _ = self.emit(Opcode.Call, argc)?
+        for i in 0..decs.len
+            let _ = self.emit(Opcode.Call, 1)?
+        self.store_name(ast, table, name)?
+        Ok(())
+
+    fn compile_lambda(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                      id: NodeId, args: NodeId, body: NodeId) -> Result<(), CompileError>
+        let scope: ScopeId = self.nested_scope(id)?
+        self.emit_helper(MAKE_FUNCTION)?
+        let code_id: i64 = self.compile_block(
+            ast, table, scope, BlockBody.Expr(body), LAMBDA_LABEL)?
+        self.emit_const(Constant.Int(code_id))?
+        self.emit_const(Constant.Text(LAMBDA_LABEL))?
+        let defaults: i64 = self.compile_defaults(ast, table, args)?
+        let _ = self.emit(Opcode.Call, 2 + defaults)?
+        Ok(())
+
+    fn compile_defaults(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                        args_id: NodeId) -> Result<i64, CompileError>
+        let node: @Node = match ast.get(args_id)
+            Some(n) => n
+            None => return Err(CompileError.DanglingNode(args_id))
+        match node
+            Arguments { posonlyargs, args, vararg, kwonlyargs, kw_defaults,
+                        kwarg, defaults } =>
+                let ds: [NodeId] = match ast.seq_items(defaults)
+                    Some(x) => x
+                    None => return Err(CompileError.Malformed)
+                let kds: [NodeId] = match ast.seq_items(kw_defaults)
+                    Some(x) => x
+                    None => return Err(CompileError.Malformed)
+                for item in ds
+                    self.compile_node(ast, table, item)?
+                for item in kds
+                    self.compile_node(ast, table, item)?
+                Ok(ds.len + kds.len)
+            _ => Err(CompileError.Malformed)
+
+    # ------------------------------------------------------ comprehensions
+
+    fn compile_genexpr(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                       id: NodeId, elt: NodeId, generators: Seq) -> Result<(), CompileError>
+        let gens: [NodeId] = match ast.seq_items(generators)
+            Some(x) => x
+            None => return Err(CompileError.Malformed)
+        if gens.len == 0
+            return Err(CompileError.Malformed)
+        let outer: @Node = match ast.get(gens[0])
+            Some(n) => n
+            None => return Err(CompileError.DanglingNode(gens[0]))
+        var first_iter: NodeId = gens[0]
+        match outer
+            Generator { target, iter, ifs, is_async } => first_iter = iter
+            _ => return Err(CompileError.Malformed)
+        let scope: ScopeId = self.nested_scope(id)?
+        self.emit_helper(BUILD_GENERATOR)?
+        let body: BlockBody = BlockBody.GenExpr { elt: elt, key: None, generators: generators }
+        let code_id: i64 = self.compile_block(ast, table, scope, body, GENEXPR_LABEL)?
+        self.emit_const(Constant.Int(code_id))?
+        self.compile_node(ast, table, first_iter)?
+        let _ = self.emit(Opcode.Call, 2)?
+        Ok(())
+
+    fn compile_genexpr_body(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                            elt: NodeId, key: Option<NodeId>,
+                            generators: Seq) -> Result<(), CompileError>
+        let gens: [NodeId] = match ast.seq_items(generators)
+            Some(x) => x
+            None => return Err(CompileError.Malformed)
+        let temp: Temp = self.new_temp(ast, table)?
+        self.emit_helper(BUILD_LIST)?
+        let _ = self.emit(Opcode.Call, 0)?
+        let _ = self.emit(temp.store, temp.index)?
+        self.compile_generator(ast, table, gens, 0, true, temp, elt, key)?
+        let _ = self.emit(temp.load, temp.index)?
+
+    fn compile_inlined_comp(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                            build: StrView, elt: NodeId, key: Option<NodeId>,
+                            generators: Seq) -> Result<(), CompileError>
+        let gens: [NodeId] = match ast.seq_items(generators)
+            Some(x) => x
+            None => return Err(CompileError.Malformed)
+        if gens.len == 0
+            return Err(CompileError.Malformed)
+        let temp: Temp = self.new_temp(ast, table)?
+        self.emit_helper(build)?
+        let _ = self.emit(Opcode.Call, 0)?
+        let _ = self.emit(temp.store, temp.index)?
+        self.compile_generator(ast, table, gens, 0, false, temp, elt, key)?
+        let _ = self.emit(temp.load, temp.index)?
+        Ok(())
+
+    fn compile_generator(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                         gens: [NodeId], index: i64, first_is_param: bool,
+                         temp: Temp, elt: NodeId,
+                         key: Option<NodeId>) -> Result<(), CompileError>
+        let node: @Node = match ast.get(gens[index])
+            Some(n) => n
+            None => return Err(CompileError.DanglingNode(gens[index]))
+        match node
+            Generator { target, iter, ifs, is_async } =>
+                let saved: i64 = self.stack()
+                if index == 0 and first_is_param
+                    let dot0: TextId = ast.intern(".0")
+                    let shown: StrView = text_of(ast, dot0)?
+                    let at: i64 = self.varname_index(shown, dot0)?
+                    let _ = self.emit(Opcode.LoadFast, at)?
+                else
+                    self.compile_node(ast, table, iter)?
+                let start: i64 = self.current_len()
+                let jump_end: i64 = self.emit(Opcode.ForIter, 0)?
+                self.store_target(ast, table, target)?
+                let conds: [NodeId] = match ast.seq_items(ifs)
+                    Some(x) => x
+                    None => return Err(CompileError.Malformed)
+                for cond in conds
+                    self.compile_node(ast, table, cond)?
+                    let jump: i64 = self.emit(Opcode.JumpIfFalse, 0)?
+                    self.patch(jump, start)?
+                if index + 1 < gens.len
+                    self.compile_generator(ast, table, gens, index + 1, false,
+                                           temp, elt, key)?
+                    let _ = self.emit(Opcode.Jump, start)?
+                else
+                    let argc: i64 = match key
+                        Some(value) =>
+                            self.emit_helper(COLLECT_PAIR)?
+                            let _ = self.emit(temp.load, temp.index)?
+                            self.compile_node(ast, table, elt)?
+                            self.compile_node(ast, table, value)?
+                            3
+                        None =>
+                            self.emit_helper(COLLECT)?
+                            let _ = self.emit(temp.load, temp.index)?
+                            self.compile_node(ast, table, elt)?
+                            2
+                    let _ = self.emit(Opcode.Call, argc)?
+                    let _ = self.emit(temp.store, temp.index)?
+                    let _ = self.emit(Opcode.Jump, start)?
+                let end: i64 = self.current_len()
+                self.set_stack(saved)
+                self.patch(jump_end, end)?
+                Ok(())
+            _ => Err(CompileError.Malformed)
+
+    # -------------------------------------------------------------- literals
+
+    fn literal_constant(self: @&Compiler, ast: @&Ast,
+                        lit: Literal) -> Result<Constant, CompileError>
+        match lit
+            NoneLit => Ok(Constant.None)
+            Bool(flag) => if flag then Ok(Constant.True) else Ok(Constant.False)
+            Ellipsis => Err(CompileError.Unsupported("ellipsis literal"))
+            Int(id) =>
+                let shown: StrView = text_of(ast, id)?
+                match parse_integer(shown)
+                    Some(n) => Ok(Constant.Int(n))
+                    None => Err(CompileError.IntegerOutOfRange(id))
+            Float(id) =>
+                let shown: StrView = text_of(ast, id)?
+                match parse_f64(shown)
+                    Ok(value) => Ok(Constant.Float(value))
+                    Err(_) => Err(CompileError.Unsupported("float literal"))
+            Imag(id) => Err(CompileError.Unsupported("imaginary literal"))
+            Str(id) => Ok(Constant.Text(text_of(ast, id)?))
+            Bytes(id) => Err(CompileError.Unsupported("bytes literal"))
+
+# The decimal or prefixed integer `text` spells, or None when it does not fit
+# an i64. Underscores are ignored; a leading sign is accepted.
+fn parse_integer(text: StrView) -> Option<i64>
+    if text.len == 0
+        return None
+    var at: i64 = 0
+    var negative: bool = false
+    let first: u8 = text.get(0)
+    if first == '-' or first == '+'
+        negative = first == '-'
+        at = 1
+    var base: i64 = 10
+    if at + 1 < text.len and text.get(at) == '0'
+        let marker: u8 = text.get(at + 1)
+        if marker == 'x' or marker == 'X'
+            base = 16
+            at += 2
+        else if marker == 'o' or marker == 'O'
+            base = 8
+            at += 2
+        else if marker == 'b' or marker == 'B'
+            base = 2
+            at += 2
+    var value: i64 = 0
+    var digits: i64 = 0
+    while at < text.len
+        let c: u8 = text.get(at)
+        at += 1
+        if c == '_'
+            continue
+        let d: i64 = digit_value(c)
+        if d < 0 or d >= base
+            return None
+        value = checked_mul(value, base)?
+        value = checked_add(value, d)?
+        digits += 1
+    if digits == 0
+        return None
+    if negative
+        return Some(0 - value)
+    Some(value)
+
+fn digit_value(c: u8) -> i64
+    if c >= '0' and c <= '9'
+        return (c - '0') as i64
+    if c >= 'a' and c <= 'f'
+        return 10 + (c - 'a') as i64
+    if c >= 'A' and c <= 'F'
+        return 10 + (c - 'A') as i64
+    -1
+
+# The operator code a `BINARY_OP` operand carries.
+pub fn binary_op_code(op: BinaryOp) -> i64
+    match op
+        Add => 0
+        Sub => 1
+        Mult => 2
+        MatMult => 3
+        Div => 4
+        Mod => 5
+        Pow => 6
+        LShift => 7
+        RShift => 8
+        BitOr => 9
+        BitXor => 10
+        BitAnd => 11
+        FloorDiv => 12
+
+# The operator code a `COMPARE_OP` operand carries.
+pub fn compare_op_code(op: CompareOp) -> i64
+    match op
+        Eq => 0
+        NotEq => 1
+        Lt => 2
+        LtE => 3
+        Gt => 4
+        GtE => 5
+        In => 6
+        NotIn => 7
+        Is => 8
+        IsNot => 9
+
+fn text_of(ast: @&Ast, id: TextId) -> Result<StrView, CompileError>
+    match ast.text(id)
+        Some(text) => Ok(text)
+        None => Err(CompileError.Malformed)
+
+fn first_component(text: StrView) -> StrView
+    let dot: i64 = text.find_byte('.')
+    if dot < text.len
+        return text.take(dot)
+    text
+
+fn last_component(text: StrView) -> StrView
+    var last: i64 = -1
+    for i in 0..text.len
+        if text.get(i) == '.'
+            last = i
+    if last >= 0
+        return text.skip(last + 1)
+    ""
+
+fn sort_exceptions(entries: @&Vec<ExceptionEntry>)
+    for i in 1..entries.len()
+        let item: ExceptionEntry = entries.get(i)
+        var j: i64 = i
+        while j > 0
+            let previous: ExceptionEntry = entries.get(j - 1)
+            if previous.start > item.start
+                entries.set(j, previous)
+                j -= 1
+            else
+                break
+        entries.set(j, item)
+
+fn drain_completed(codes: @&Vec<CompiledCode>)
+    let base: *CompiledCode = codes.as_ptr()
+    let n: i64 = codes.len()
+    for i in 0..n
+        let moved: CompiledCode = ptr_read<CompiledCode>(base + i)
+
+fn drain_frames(frames: @&Vec<Frame>)
+    let base: *Frame = frames.as_ptr()
+    let n: i64 = frames.len()
+    for i in 0..n
+        let moved: Frame = ptr_read<Frame>(base + i)
+
+fn reverse_codes(codes: @&Vec<CompiledCode>)
+    var i: i64 = 0
+    var j: i64 = codes.len() - 1
+    while i < j
+        let _ = codes.swap(i, j)
+        i += 1
+        j -= 1
+
+fn render_block(out: @&String, name: StrView, code: @Code)
+    format_into(out, "# {name}\n")
+    render_code(out, code)
+
+fn render_code(out: @&String, code: @Code)
+    format_into(out, "varnames:")
+    for i in 0..code.varnames.len()
+        format_into(out, " {code.varnames.get(i)}")
+    out.push('\n')
+    format_into(out, "cellvars:")
+    for i in 0..code.cellvars.len()
+        format_into(out, " {code.cellvars.get(i)}")
+    out.push('\n')
+    format_into(out, "freevars:")
+    for i in 0..code.freevars.len()
+        format_into(out, " {code.freevars.get(i)}")
+    out.push('\n')
+    out.push_str(code.disassemble().as_view())
+    for i in 0..code.exception_table.len()
+        let entry: ExceptionEntry = code.exception_table.get(i)
+        format_into(out, "exception {entry.start} {entry.end} -> {entry.target} depth {entry.depth} lasti {entry.push_lasti as i64}\n")
+
+impl Compiler
+    fn compile_module(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                      root: NodeId) -> Result<i64, CompileError>
+        let body: Seq = match ast.get(root)
+            Some(node) =>
+                match node
+                    Module(seq) => seq
+                    _ => return Err(CompileError.NotAModule)
+            None => return Err(CompileError.DanglingNode(root))
+        self.compile_block(ast, table, table.root(), BlockBody.Module(body), MODULE_LABEL)
+
+    fn take_module(self: @&Compiler, root_index: i64) -> CompiledModule
+        var root_block: CompiledCode = self.completed.remove(root_index)
+        var nested: Vec<CompiledCode> = vec_new<CompiledCode>()
+        while self.completed.len() > 0
+            nested.push(self.completed.pop())
+        reverse_codes(@&nested)
+        CompiledModule { root: root_block, nested: nested }
+
+# Compile the module at `root`, which must be the tree `table` analysed.
+# The returned code borrows `ast`'s text pool.
+pub fn compile(ast: @&Ast, table: @&SymTable, root: NodeId) -> Result<CompiledModule, CompileError>
+    var compiler: Compiler = Compiler.new()
+    compiler.bind(ast, table, root)?
+    let root_index: i64 = compiler.compile_module(ast, table, root)?
+    Ok(compiler.take_module(root_index))
