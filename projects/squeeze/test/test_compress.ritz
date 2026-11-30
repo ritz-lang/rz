@@ -1,0 +1,546 @@
+# test/test_compress.ritz - The idiomatic compression API (lib/compress.ritz).
+#
+# Every encoder round-trips through squeeze's own decoder and, where an
+# independent oracle helps, through system zlib via python3. Streaming is fed
+# in chunks with a flush between, then concatenated. A zlib stream we write
+# is also dropped into a real git repository as a loose object and read back
+# with `git cat-file`.
+#
+# Oracle: python3's zlib/gzip (the reference implementation), and git itself.
+
+import ritzlib.fd { Fd, fd_open, O_WRONLY, O_CREAT, O_TRUNC }
+import ritzlib.io
+import ritzlib.fs { mkdir, path_join, remove_dir_all, unlink }
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.span { Span, span_empty, span_from_vec }
+import ritzlib.string { String, string_from, string_from_i64 }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { Captured, buf_contains, buf_eq, exec_capture, sandbox_path }
+
+import lib.compress
+import lib.decompress { SqueezeError, deflate_decode, gzip_decode, zlib_decode }
+
+
+# ============================================================================
+# Inputs
+# ============================================================================
+
+# `n` copies of one byte.
+fn make_repeat(byte: u8, n: i64) -> Vec<u8>
+    var v: Vec<u8> = vec_new<u8>()
+    for i in 0..n
+        v.push(byte)
+    v
+
+
+# `n` deterministic pseudo-random bytes (a linear congruential generator):
+# incompressible for the encoder's purposes, and reproducible.
+fn make_random(n: i64, seed: u32) -> Vec<u8>
+    var v: Vec<u8> = vec_new<u8>()
+    var x: u32 = seed
+    for i in 0..n
+        x = x *% 1664525 +% 1013904223
+        v.push((x >> 24) as u8)
+    v
+
+
+# A real-text corpus: one line repeated, so the LZ77 matches are realistic
+# without the whole input being one byte.
+fn make_corpus() -> Vec<u8>
+    let line: StrView = "The quick brown fox jumps over the lazy dog. Pack my box.\n"
+    var v: Vec<u8> = vec_new<u8>()
+    for i in 0..30
+        v.push_span(line.as_bytes())
+    v
+
+
+# ============================================================================
+# Round-trip helpers
+# ============================================================================
+
+fn roundtrip_deflate(input: [u8], level: Level) -> bool
+    match deflate_encode(input, level)
+        Ok(comp) =>
+            match deflate_decode(span_from_vec<u8>(@comp), input.len + 64)
+                Ok(back) => buf_eq(span_from_vec<u8>(@back), input)
+                Err(_) => false
+        Err(_) => false
+
+
+fn roundtrip_zlib(input: [u8], level: Level) -> bool
+    match zlib_encode(input, level)
+        Ok(comp) =>
+            match zlib_decode(span_from_vec<u8>(@comp), input.len + 64)
+                Ok(back) => buf_eq(span_from_vec<u8>(@back), input)
+                Err(_) => false
+        Err(_) => false
+
+
+fn roundtrip_gzip(input: [u8], level: Level) -> bool
+    match gzip_encode(input, level)
+        Ok(comp) =>
+            match gzip_decode(span_from_vec<u8>(@comp), input.len + 64)
+                Ok(back) => buf_eq(span_from_vec<u8>(@back), input)
+                Err(_) => false
+        Err(_) => false
+
+
+# ============================================================================
+# External processes: binary files, python, git
+# ============================================================================
+
+const FILE_MODE: i32 = 384   # 0600
+const DIR_MODE: i32 = 511    # 0777
+
+fn write_bytes(path: StrView, data: [u8]) -> bool
+    match fd_open(path, O_WRONLY + O_CREAT + O_TRUNC, FILE_MODE)
+        Ok(f) =>
+            var file: Fd = f
+            let wrote: bool = match file.write_all(data)
+                Ok(_) => true
+                Err(_) => false
+            match file.close()
+                Ok(_) => pass
+                Err(_) => pass
+            wrote
+        Err(_) => false
+
+
+fn drop_file(path: StrView)
+    match unlink(path)
+        Ok(_) => pass
+        Err(_) => pass
+
+
+fn make_dir(path: StrView) -> bool
+    match mkdir(path, DIR_MODE)
+        Ok(_) => true
+        Err(_) => false
+
+
+# Decompress `comp` with python's reference zlib/gzip and compare it to `want`.
+# `fmt` is "zlib", "gzip" or "deflate" (raw deflate).
+const PY_DECOMPRESS: StrView = "import sys,zlib,gzip\nfmt=sys.argv[1]\ncomp=open(sys.argv[2],'rb').read()\nwant=open(sys.argv[3],'rb').read()\ngot = zlib.decompress(comp) if fmt=='zlib' else (gzip.decompress(comp) if fmt=='gzip' else zlib.decompress(comp,-15))\nprint('OK' if got==want else 'BAD')\n"
+
+fn python_decodes(comp: [u8], want: [u8], fmt: StrView) -> bool
+    let comp_path: String = sandbox_path("5201", "comp")
+    let want_path: String = sandbox_path("5201", "want")
+    if not write_bytes(comp_path.as_view(), comp)
+        return false
+    if not write_bytes(want_path.as_view(), want)
+        return false
+
+    let args: [5]StrView = ["-c", PY_DECOMPRESS, fmt, comp_path.as_view(), want_path.as_view()]
+    var ok: bool = false
+    match exec_capture("/usr/bin/python3", @args, span_empty<StrView>(), "")
+        Ok(c) => ok = buf_contains(c.output(), "OK")
+        Err(_) => ok = false
+
+    drop_file(comp_path.as_view())
+    drop_file(want_path.as_view())
+    ok
+
+
+# Our zlib size is within 5% of `zlib.compress(data, 6)`'s.
+const PY_RATIO: StrView = "import zlib,sys\nd=open(sys.argv[1],'rb').read()\nz=len(zlib.compress(d,6))\no=int(sys.argv[2])\nprint('OK' if o*100 <= z*105 else 'BAD')\n"
+
+fn python_ratio_within_5(input: [u8], ours: i64) -> bool
+    let path: String = sandbox_path("5201", "ratio")
+    if not write_bytes(path.as_view(), input)
+        return false
+    let size: String = string_from_i64(ours)
+    let args: [4]StrView = ["-c", PY_RATIO, path.as_view(), size.as_view()]
+    var ok: bool = false
+    match exec_capture("/usr/bin/python3", @args, span_empty<StrView>(), "")
+        Ok(c) => ok = buf_contains(c.output(), "OK")
+        Err(_) => ok = false
+    drop_file(path.as_view())
+    ok
+
+
+fn python_zlib_matches(input: [u8], level: Level) -> bool
+    match zlib_encode(input, level)
+        Ok(comp) => python_decodes(span_from_vec<u8>(@comp), input, "zlib")
+        Err(_) => false
+
+
+fn python_gzip_matches(input: [u8], level: Level) -> bool
+    match gzip_encode(input, level)
+        Ok(comp) => python_decodes(span_from_vec<u8>(@comp), input, "gzip")
+        Err(_) => false
+
+
+fn python_deflate_matches(input: [u8], level: Level) -> bool
+    match deflate_encode(input, level)
+        Ok(comp) => python_decodes(span_from_vec<u8>(@comp), input, "deflate")
+        Err(_) => false
+
+
+# ============================================================================
+# Streaming helpers: feed half, flush, feed the rest, finish.
+# ============================================================================
+
+fn collect(dst: @&Vec<u8>, part: Vec<u8>) -> bool
+    dst.push_span(span_from_vec<u8>(@part))
+
+
+fn stream_gzip(input: [u8], level: Level) -> bool
+    let half: i64 = input.len / 2
+    var enc = gzip_encoder_new(level)
+    var collected: Vec<u8> = vec_new<u8>()
+
+    match enc.feed(input.slice(0, half))
+        Ok(part) =>
+            if not collect(@&collected, part)
+                return false
+        Err(_) => return false
+    match enc.flush()
+        Ok(part) =>
+            if not collect(@&collected, part)
+                return false
+        Err(_) => return false
+    match enc.feed(input.slice(half, input.len))
+        Ok(part) =>
+            if not collect(@&collected, part)
+                return false
+        Err(_) => return false
+    match enc.finish()
+        Ok(part) =>
+            if not collect(@&collected, part)
+                return false
+        Err(_) => return false
+
+    match gzip_decode(span_from_vec<u8>(@collected), input.len + 64)
+        Ok(back) => buf_eq(span_from_vec<u8>(@back), input)
+        Err(_) => false
+
+
+fn stream_zlib(input: [u8], level: Level) -> bool
+    let half: i64 = input.len / 2
+    var enc = zlib_encoder_new(level)
+    var collected: Vec<u8> = vec_new<u8>()
+
+    match enc.feed(input.slice(0, half))
+        Ok(part) =>
+            if not collect(@&collected, part)
+                return false
+        Err(_) => return false
+    match enc.flush()
+        Ok(part) =>
+            if not collect(@&collected, part)
+                return false
+        Err(_) => return false
+    match enc.feed(input.slice(half, input.len))
+        Ok(part) =>
+            if not collect(@&collected, part)
+                return false
+        Err(_) => return false
+    match enc.finish()
+        Ok(part) =>
+            if not collect(@&collected, part)
+                return false
+        Err(_) => return false
+
+    match zlib_decode(span_from_vec<u8>(@collected), input.len + 64)
+        Ok(back) => buf_eq(span_from_vec<u8>(@back), input)
+        Err(_) => false
+
+
+fn stream_deflate(input: [u8], level: Level) -> bool
+    let half: i64 = input.len / 2
+    var enc = deflate_encoder_new(level)
+    var collected: Vec<u8> = vec_new<u8>()
+
+    match enc.feed(input.slice(0, half))
+        Ok(part) =>
+            if not collect(@&collected, part)
+                return false
+        Err(_) => return false
+    match enc.flush()
+        Ok(part) =>
+            if not collect(@&collected, part)
+                return false
+        Err(_) => return false
+    match enc.feed(input.slice(half, input.len))
+        Ok(part) =>
+            if not collect(@&collected, part)
+                return false
+        Err(_) => return false
+    match enc.finish()
+        Ok(part) =>
+            if not collect(@&collected, part)
+                return false
+        Err(_) => return false
+
+    match deflate_decode(span_from_vec<u8>(@collected), input.len + 64)
+        Ok(back) => buf_eq(span_from_vec<u8>(@back), input)
+        Err(_) => false
+
+
+# ============================================================================
+# One-shot round-trips: the edge inputs, each format, each level
+# ============================================================================
+
+[[test]]
+fn test_deflate_encode_roundtrips_every_level() -> i32
+    let input: [17]u8 = [
+        'r', 'i', 't', 'z', ' ', 's', 'q', 'u', 'e', 'e',
+        'z', 'e', ' ', 'd', 'a', 't', 'a'
+    ]
+    let levels: [4]Level = [Level.Store, Level.Fast, Level.Default, Level.Best]
+    for level in levels
+        assert roundtrip_deflate(@input, level), "raw deflate round-trips at every level"
+    0
+
+
+[[test]]
+fn test_zlib_encode_roundtrips_every_level() -> i32
+    let input: [17]u8 = [
+        'r', 'i', 't', 'z', ' ', 's', 'q', 'u', 'e', 'e',
+        'z', 'e', ' ', 'd', 'a', 't', 'a'
+    ]
+    let levels: [4]Level = [Level.Store, Level.Fast, Level.Default, Level.Best]
+    for level in levels
+        assert roundtrip_zlib(@input, level), "zlib round-trips at every level"
+    0
+
+
+[[test]]
+fn test_gzip_encode_roundtrips_every_level() -> i32
+    let input: [17]u8 = [
+        'r', 'i', 't', 'z', ' ', 's', 'q', 'u', 'e', 'e',
+        'z', 'e', ' ', 'd', 'a', 't', 'a'
+    ]
+    let levels: [4]Level = [Level.Store, Level.Fast, Level.Default, Level.Best]
+    for level in levels
+        assert roundtrip_gzip(@input, level), "gzip round-trips at every level"
+    0
+
+
+[[test]]
+fn test_encode_roundtrips_empty_input() -> i32
+    let empty: Vec<u8> = vec_new<u8>()
+    let levels: [4]Level = [Level.Store, Level.Fast, Level.Default, Level.Best]
+    for level in levels
+        assert roundtrip_deflate(span_from_vec<u8>(@empty), level), "deflate empty round-trips"
+        assert roundtrip_zlib(span_from_vec<u8>(@empty), level), "zlib empty round-trips"
+        assert roundtrip_gzip(span_from_vec<u8>(@empty), level), "gzip empty round-trips"
+    0
+
+
+[[test]]
+fn test_encode_roundtrips_one_byte() -> i32
+    let one: [1]u8 = ['a']
+    assert roundtrip_deflate(@one, Level.Default), "deflate one byte"
+    assert roundtrip_zlib(@one, Level.Default), "zlib one byte"
+    assert roundtrip_gzip(@one, Level.Default), "gzip one byte"
+    0
+
+
+[[test]]
+fn test_encode_roundtrips_compressible_and_incompressible() -> i32
+    let repeated: Vec<u8> = make_repeat('A', 2000)
+    let random: Vec<u8> = make_random(4096, 12345)
+    let levels: [4]Level = [Level.Store, Level.Fast, Level.Default, Level.Best]
+    for level in levels
+        assert roundtrip_gzip(span_from_vec<u8>(@repeated), level), "gzip highly compressible"
+        assert roundtrip_zlib(span_from_vec<u8>(@random), level), "zlib incompressible"
+        assert roundtrip_deflate(span_from_vec<u8>(@random), level), "deflate incompressible"
+    0
+
+
+[[test]]
+fn test_gzip_encode_roundtrips_over_one_mib() -> i32
+    let big: Vec<u8> = make_random(1200000, 99)
+    match gzip_encode(span_from_vec<u8>(@big), Level.Default)
+        Ok(comp) =>
+            match gzip_decode(span_from_vec<u8>(@comp), big.len() + 64)
+                Ok(back) =>
+                    let same: bool = buf_eq(span_from_vec<u8>(@back), span_from_vec<u8>(@big))
+                    assert same, "1.2 MiB gzip round-trip"
+                Err(_) =>
+                    assert false, "1.2 MiB gzip should decode"
+        Err(_) =>
+            assert false, "1.2 MiB gzip should encode"
+    0
+
+
+# ============================================================================
+# Independent oracle: system zlib/gzip (python3)
+# ============================================================================
+
+[[test]]
+fn test_encoders_match_system_zlib() -> i32
+    let empty: Vec<u8> = vec_new<u8>()
+    let one: [1]u8 = ['z']
+    let repeated: Vec<u8> = make_repeat('q', 1024)
+    let random: Vec<u8> = make_random(2048, 7)
+
+    assert python_zlib_matches(span_from_vec<u8>(@empty), Level.Default), "zlib empty"
+    assert python_zlib_matches(@one, Level.Default), "zlib one byte"
+    assert python_zlib_matches(span_from_vec<u8>(@repeated), Level.Default), "zlib compressible"
+    assert python_zlib_matches(span_from_vec<u8>(@random), Level.Default), "zlib incompressible"
+
+    assert python_gzip_matches(span_from_vec<u8>(@empty), Level.Default), "gzip empty"
+    assert python_gzip_matches(@one, Level.Default), "gzip one byte"
+    assert python_gzip_matches(span_from_vec<u8>(@repeated), Level.Default), "gzip compressible"
+    assert python_gzip_matches(span_from_vec<u8>(@random), Level.Default), "gzip incompressible"
+
+    assert python_deflate_matches(span_from_vec<u8>(@empty), Level.Default), "deflate empty"
+    assert python_deflate_matches(@one, Level.Default), "deflate one byte"
+    assert python_deflate_matches(span_from_vec<u8>(@repeated), Level.Default), "deflate compressible"
+    assert python_deflate_matches(span_from_vec<u8>(@random), Level.Default), "deflate incompressible"
+    0
+
+
+[[test]]
+fn test_store_level_matches_system_zlib() -> i32
+    let random: Vec<u8> = make_random(5000, 3)
+    assert python_zlib_matches(span_from_vec<u8>(@random), Level.Store), "stored zlib"
+    assert python_gzip_matches(span_from_vec<u8>(@random), Level.Store), "stored gzip"
+    0
+
+
+[[test]]
+fn test_default_ratio_within_5_percent_of_zlib() -> i32
+    let corpus: Vec<u8> = make_corpus()
+    match zlib_encode(span_from_vec<u8>(@corpus), Level.Default)
+        Ok(comp) =>
+            let within: bool = python_ratio_within_5(span_from_vec<u8>(@corpus), comp.len())
+            assert within, "zlib -6 ratio within 5%"
+        Err(_) =>
+            assert false, "corpus should encode"
+    0
+
+
+# ============================================================================
+# Streaming
+# ============================================================================
+
+[[test]]
+fn test_streaming_gzip_roundtrips_chunks() -> i32
+    let repeated: Vec<u8> = make_repeat('m', 5000)
+    let random: Vec<u8> = make_random(3000, 42)
+    let empty: Vec<u8> = vec_new<u8>()
+    let levels: [4]Level = [Level.Store, Level.Fast, Level.Default, Level.Best]
+    for level in levels
+        assert stream_gzip(span_from_vec<u8>(@repeated), level), "streaming gzip compressible"
+        assert stream_gzip(span_from_vec<u8>(@random), level), "streaming gzip incompressible"
+        assert stream_gzip(span_from_vec<u8>(@empty), level), "streaming gzip empty"
+    0
+
+
+[[test]]
+fn test_streaming_zlib_and_deflate_roundtrip_chunks() -> i32
+    let repeated: Vec<u8> = make_repeat('n', 4000)
+    let corpus: Vec<u8> = make_corpus()
+    let levels: [4]Level = [Level.Store, Level.Fast, Level.Default, Level.Best]
+    for level in levels
+        assert stream_zlib(span_from_vec<u8>(@repeated), level), "streaming zlib compressible"
+        assert stream_zlib(span_from_vec<u8>(@corpus), level), "streaming zlib text"
+        assert stream_deflate(span_from_vec<u8>(@corpus), level), "streaming deflate text"
+    0
+
+
+[[test]]
+fn test_streaming_bytes_match_system_zlib() -> i32
+    let payload: Vec<u8> = make_corpus()
+
+    var gz = gzip_encoder_new(Level.Default)
+    var gz_bytes: Vec<u8> = vec_new<u8>()
+    match gz.feed(span_from_vec<u8>(@payload))
+        Ok(b) =>
+            assert collect(@&gz_bytes, b), "gzip feed fits"
+        Err(_) => return 1
+    match gz.finish()
+        Ok(b) =>
+            assert collect(@&gz_bytes, b), "gzip finish fits"
+        Err(_) => return 1
+    let gz_ok: bool = python_decodes(span_from_vec<u8>(@gz_bytes), span_from_vec<u8>(@payload), "gzip")
+    assert gz_ok, "python reads streamed gzip"
+
+    var zl = zlib_encoder_new(Level.Default)
+    var zl_bytes: Vec<u8> = vec_new<u8>()
+    match zl.feed(span_from_vec<u8>(@payload))
+        Ok(b) =>
+            assert collect(@&zl_bytes, b), "zlib feed fits"
+        Err(_) => return 1
+    match zl.finish()
+        Ok(b) =>
+            assert collect(@&zl_bytes, b), "zlib finish fits"
+        Err(_) => return 1
+    let zl_ok: bool = python_decodes(span_from_vec<u8>(@zl_bytes), span_from_vec<u8>(@payload), "zlib")
+    assert zl_ok, "python reads streamed zlib"
+    0
+
+
+# ============================================================================
+# A real git reads a loose object we compressed
+# ============================================================================
+
+# Content of the object we write; and the SHA git computes for it.
+const GIT_CONTENT: StrView = "object from ritz squeeze compress\n"
+
+[[test]]
+fn test_git_reads_our_zlib_loose_object() -> i32
+    let dir: String = sandbox_path("5201", "git")
+    if not make_dir(dir.as_view())
+        print("FAIL: git sandbox dir\n")
+        return 1
+
+    let env: [2]StrView = ["GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null"]
+
+    # A fresh repository for git to validate the object against.
+    let init_args: [2]StrView = ["init", dir.as_view()]
+    match exec_capture("/usr/bin/git", @init_args, @env, "")
+        Ok(c) => pass
+        Err(_) =>
+            remove_dir_all(dir.as_view())
+            print("FAIL: git init spawn\n")
+            return 1
+
+    # The loose-object payload is "blob <len>\0" and the content.
+    var payload: Vec<u8> = vec_new<u8>()
+    payload.push_span("blob ".as_bytes())
+    let digits: String = string_from_i64(GIT_CONTENT.len)
+    payload.push_span(digits.as_view().as_bytes())
+    payload.push(0)
+    payload.push_span(GIT_CONTENT.as_bytes())
+
+    # git names the object; ask it rather than hash ourselves.
+    let hash_args: [4]StrView = ["-C", dir.as_view(), "hash-object", "--stdin"]
+    let sha: String = match exec_capture("/usr/bin/git", @hash_args, @env, span_from_vec<u8>(@payload))
+        Ok(c) =>
+            let out: Span<u8> = c.output()
+            let text: StrView = StrView { ptr: out.ptr, len: out.len }
+            string_from(text.trim())
+        Err(_) =>
+            remove_dir_all(dir.as_view())
+            print("FAIL: git hash-object spawn\n")
+            return 1
+
+    # Write the object the way git does: zlib of the payload at
+    # .git/objects/<first two hex>/<rest>.
+    let compressed: Vec<u8> = match zlib_encode(span_from_vec<u8>(@payload), Level.Default)
+        Ok(c) => c
+        Err(_) =>
+            remove_dir_all(dir.as_view())
+            print("FAIL: zlib encoding the object\n")
+            return 1
+
+    let git_dir: String = path_join(dir.as_view(), ".git")
+    let objects: String = path_join(git_dir.as_view(), "objects")
+    let fanout: String = path_join(objects.as_view(), sha.as_view().take(2))
+    let object: String = path_join(fanout.as_view(), sha.as_view().skip(2))
+
+    var ok: bool = false
+    if make_dir(fanout.as_view())
+        if write_bytes(object.as_view(), span_from_vec<u8>(@compressed))
+            let cat_args: [5]StrView = ["-C", dir.as_view(), "cat-file", "-p", sha.as_view()]
+            match exec_capture("/usr/bin/git", @cat_args, @env, "")
+                Ok(c) => ok = buf_eq(c.output(), GIT_CONTENT.as_bytes())
+                Err(_) => ok = false
+
+    remove_dir_all(dir.as_view())
+    assert ok, "git cat-file reads the object we compressed"
+    0

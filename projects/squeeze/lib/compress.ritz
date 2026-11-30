@@ -1,0 +1,495 @@
+# lib/compress.ritz - Idiomatic compression: borrowed bytes in, `Result<Vec<u8>, _>` out.
+#
+# One-shot and streaming encoders for raw deflate (RFC 1951), zlib (RFC 1950)
+# and gzip (RFC 1952). The input is a borrowed slice; the compressed bytes go
+# into a `Vec` the caller owns. A compression only fails when a buffer cannot
+# be allocated, reported as `SqueezeError` from lib/decompress.ritz so both
+# directions share one error type.
+#
+# `gzip_encode`, `zlib_encode` and `deflate_encode` compress a whole buffer.
+# `GzipEncoder`, `ZlibEncoder` and `DeflateEncoder` take the input in chunks:
+# `feed` returns the bytes it produced, `flush` ends the current deflate block
+# so a protocol can send what it has, and `finish` returns the tail with the
+# container trailer. Concatenate what each call returns, in order.
+#
+# One-shot compression of a buffer of at most SMALL_INPUT_LIMIT bytes uses
+# dynamic Huffman; a larger buffer uses fixed Huffman, whose LZ77 pass has no
+# symbol buffer (dynamic's holds 65535 symbols).
+
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+
+import adler32
+import crc32
+import decompress { SqueezeError }
+import deflate
+import deflate_stream
+
+
+# How hard the encoder works. Store writes uncompressed blocks.
+pub enum Level
+    Store
+    Fast
+    Default
+    Best
+
+
+# ============================================================================
+# Constants
+# ============================================================================
+
+# Compression levels, as deflate.ritz numbers them.
+const LEVEL_STORE: i32 = 0
+const LEVEL_FAST: i32 = 1
+const LEVEL_DEFAULT: i32 = 6
+const LEVEL_BEST: i32 = 9
+
+# A stored block holds at most this many bytes (RFC 1951).
+const STORED_BLOCK_MAX: i64 = 65535
+
+# The dynamic encoder's LZ77 buffer holds at most this many symbols, one per
+# literal, so an input this long always fits.
+const SMALL_INPUT_LIMIT: i64 = 65535
+
+# Headroom for a dynamic block's code-length tree and its codes.
+const DYNAMIC_SLACK: i64 = 8192
+
+# Headroom for one call's block header, end-of-block and a carried partial
+# byte; fixed Huffman spends at most 9 bits per input byte.
+const BLOCK_SLACK: i64 = 64
+
+# Gzip header fields.
+const GZIP_MAGIC_1: u8 = 0x1f
+const GZIP_MAGIC_2: u8 = 0x8b
+const GZIP_CM_DEFLATE: u8 = 8
+const GZIP_OS_UNIX: u8 = 3
+const GZIP_XFL_FAST: u8 = 4
+const GZIP_XFL_BEST: u8 = 2
+
+# Zlib header fields.
+const ZLIB_CM_DEFLATE: u8 = 8
+const ZLIB_CINFO_32K: u8 = 7
+const ZLIB_FCHECK_MOD: u32 = 31
+
+# The low 32 bits of a size, for the trailers' modulo-2^32 values.
+const SIZE_MOD_32: i64 = 0xFFFFFFFF
+
+
+# Which container the shared core wraps.
+enum Format
+    Deflate
+    Zlib
+    Gzip
+
+
+# ============================================================================
+# Shared encoder core
+# ============================================================================
+
+# The state one container's encoder owns. It is private: each public encoder
+# below exposes only the operations its container supports.
+struct Core
+    stream: DeflateStream      # deflate state; unused at Level.Store
+    format: Format
+    level: i32                 # LEVEL_*
+    checksum: u32              # running CRC-32 (gzip) or Adler-32 (zlib)
+    total_in: i64              # uncompressed bytes fed
+    started: bool              # the container header has been emitted
+    finished: bool             # the trailer has been emitted
+
+
+# The level as deflate.ritz numbers it.
+fn level_number(level: Level) -> i32
+    match level
+        Level.Store => LEVEL_STORE
+        Level.Fast => LEVEL_FAST
+        Level.Default => LEVEL_DEFAULT
+        Level.Best => LEVEL_BEST
+
+
+fn core_new(format: Format, level: Level) -> Core
+    let n: i32 = level_number(level)
+    var stream: DeflateStream
+    deflate_stream_init(@&stream, n)
+
+    var checksum: u32 = 0
+    match format
+        Format.Gzip => checksum = crc32_init()
+        Format.Zlib => checksum = adler32_init()
+        Format.Deflate => pass
+
+    Core {
+        stream: stream,
+        format: format,
+        level: n,
+        checksum: checksum,
+        total_in: 0,
+        started: false,
+        finished: false
+    }
+
+
+# Feed one chunk, returning the bytes this call produced (header included on
+# the first call). Empty once the stream is finished.
+fn core_feed(c: @&Core, chunk: [u8]) -> Result<Vec<u8>, SqueezeError>
+    var out: Vec<u8> = vec_new<u8>()
+    if c.finished
+        return Ok(out)
+    if not c.started
+        if not append_header(c, @&out)
+            return Err(SqueezeError.OutOfMemory)
+        c.started = true
+
+    update_checksum(c, chunk)
+    c.total_in += chunk.len
+
+    if c.level == LEVEL_STORE
+        if not append_stored(@&out, chunk, false)
+            return Err(SqueezeError.OutOfMemory)
+        return Ok(out)
+
+    let cap: i64 = chunk.len + chunk.len / 8 + BLOCK_SLACK
+    var scratch: Vec<u8> = vec_zeroed<u8>(cap)
+    if scratch.len() != cap
+        return Err(SqueezeError.OutOfMemory)
+    let written: i64 = deflate_stream_write(
+        @&c.stream, chunk.as_ptr(), chunk.len, scratch.as_ptr(), 0, cap)
+    scratch.truncate(written)
+    if not out.push_span(span_from_vec<u8>(@scratch))
+        return Err(SqueezeError.OutOfMemory)
+    Ok(out)
+
+
+# End the current deflate block, returning the bytes this call produced.
+fn core_flush(c: @&Core) -> Result<Vec<u8>, SqueezeError>
+    var out: Vec<u8> = vec_new<u8>()
+    if c.finished
+        return Ok(out)
+    if not c.started
+        if not append_header(c, @&out)
+            return Err(SqueezeError.OutOfMemory)
+        c.started = true
+
+    # Stored blocks are already whole, so there is nothing pending.
+    if c.level == LEVEL_STORE
+        return Ok(out)
+
+    var scratch: Vec<u8> = vec_zeroed<u8>(BLOCK_SLACK)
+    if scratch.len() != BLOCK_SLACK
+        return Err(SqueezeError.OutOfMemory)
+    let written: i64 = deflate_stream_flush(@&c.stream, scratch.as_ptr(), BLOCK_SLACK)
+    scratch.truncate(written)
+    if not out.push_span(span_from_vec<u8>(@scratch))
+        return Err(SqueezeError.OutOfMemory)
+    Ok(out)
+
+
+# Finish the stream, returning the tail: the last block(s) and the container
+# trailer. A second call returns an empty Vec.
+fn core_finish(c: @&Core) -> Result<Vec<u8>, SqueezeError>
+    var out: Vec<u8> = vec_new<u8>()
+    if c.finished
+        return Ok(out)
+    if not c.started
+        if not append_header(c, @&out)
+            return Err(SqueezeError.OutOfMemory)
+        c.started = true
+
+    if c.level == LEVEL_STORE
+        # Close with a final empty stored block; earlier blocks are non-final.
+        if not append_stored_header(@&out, true, 0)
+            return Err(SqueezeError.OutOfMemory)
+    else
+        var scratch: Vec<u8> = vec_zeroed<u8>(BLOCK_SLACK)
+        if scratch.len() != BLOCK_SLACK
+            return Err(SqueezeError.OutOfMemory)
+        let written: i64 = deflate_stream_finish(@&c.stream, scratch.as_ptr(), 0, BLOCK_SLACK)
+        scratch.truncate(written)
+        if not out.push_span(span_from_vec<u8>(@scratch))
+            return Err(SqueezeError.OutOfMemory)
+
+    if not append_trailer(c, @&out)
+        return Err(SqueezeError.OutOfMemory)
+    c.finished = true
+    Ok(out)
+
+
+# ============================================================================
+# Checksums and container header/trailer
+# ============================================================================
+
+fn update_checksum(c: @&Core, chunk: [u8])
+    match c.format
+        Format.Gzip => c.checksum = crc32_update(c.checksum, chunk.as_ptr(), chunk.len)
+        Format.Zlib => c.checksum = adler32_update(c.checksum, chunk.as_ptr(), chunk.len)
+        Format.Deflate => pass
+
+
+fn append_header(c: @&Core, out: @&Vec<u8>) -> bool
+    match c.format
+        Format.Gzip => append_gzip_header(out, c.level)
+        Format.Zlib => append_zlib_header(out, c.level)
+        Format.Deflate => true
+
+
+fn append_trailer(c: @&Core, out: @&Vec<u8>) -> bool
+    match c.format
+        Format.Gzip =>
+            let sum: u32 = crc32_final(c.checksum)
+            let isize: u32 = (c.total_in & SIZE_MOD_32) as u32
+            append_u32_le(out, sum) and append_u32_le(out, isize)
+        Format.Zlib =>
+            append_u32_be(out, adler32_final(c.checksum))
+        Format.Deflate => true
+
+
+# The 10-byte gzip header. XFL is the level hint the format defines.
+fn append_gzip_header(out: @&Vec<u8>, level: i32) -> bool
+    var xfl: u8 = 0
+    if level == LEVEL_FAST
+        xfl = GZIP_XFL_FAST
+    if level == LEVEL_BEST
+        xfl = GZIP_XFL_BEST
+
+    let header: [10]u8 = [
+        GZIP_MAGIC_1, GZIP_MAGIC_2, GZIP_CM_DEFLATE, 0,
+        0, 0, 0, 0, xfl, GZIP_OS_UNIX
+    ]
+    for b in header
+        if not out.push(b)
+            return false
+    true
+
+
+# The 2-byte zlib header: CMF, then FLG whose FCHECK makes CMF:FLG a
+# multiple of 31 (RFC 1950 §2.2).
+fn append_zlib_header(out: @&Vec<u8>, level: i32) -> bool
+    let cmf: u8 = (ZLIB_CINFO_32K << 4) | ZLIB_CM_DEFLATE
+
+    var flevel: u8 = 0
+    if level >= 2
+        flevel = 1
+    if level >= 6
+        flevel = 2
+    if level >= 7
+        flevel = 3
+
+    var flg: u8 = flevel << 6
+    let header_base: u32 = ((cmf as u32) << 8) | (flg as u32)
+    let remainder: u32 = header_base % ZLIB_FCHECK_MOD
+    if remainder != 0
+        flg = flg | ((ZLIB_FCHECK_MOD - remainder) as u8)
+
+    let header: [2]u8 = [cmf, flg]
+    for b in header
+        if not out.push(b)
+            return false
+    true
+
+
+fn append_u32_le(out: @&Vec<u8>, v: u32) -> bool
+    if not out.push((v & 0xFF) as u8)
+        return false
+    if not out.push(((v >> 8) & 0xFF) as u8)
+        return false
+    if not out.push(((v >> 16) & 0xFF) as u8)
+        return false
+    out.push(((v >> 24) & 0xFF) as u8)
+
+
+fn append_u32_be(out: @&Vec<u8>, v: u32) -> bool
+    if not out.push(((v >> 24) & 0xFF) as u8)
+        return false
+    if not out.push(((v >> 16) & 0xFF) as u8)
+        return false
+    if not out.push(((v >> 8) & 0xFF) as u8)
+        return false
+    out.push((v & 0xFF) as u8)
+
+
+# ============================================================================
+# Stored blocks (Level.Store)
+# ============================================================================
+
+# Append `data` as stored (uncompressed) blocks, at most STORED_BLOCK_MAX
+# bytes each. `final` marks the last block when this completes the stream. An
+# empty, final input still needs one empty block.
+fn append_stored(out: @&Vec<u8>, data: [u8], final: bool) -> bool
+    if data.len == 0
+        if final
+            return append_stored_header(out, true, 0)
+        return true
+
+    var pos: i64 = 0
+    while pos < data.len
+        var block_len: i64 = data.len - pos
+        if block_len > STORED_BLOCK_MAX
+            block_len = STORED_BLOCK_MAX
+        let is_last: bool = pos + block_len >= data.len
+        if not append_stored_header(out, final and is_last, block_len)
+            return false
+        if not out.push_span(data.slice(pos, pos + block_len))
+            return false
+        pos += block_len
+    true
+
+
+# A stored block's header: BFINAL bit, BTYPE 00, byte padding, then LEN and
+# its one's complement (RFC 1951 §3.2.4).
+fn append_stored_header(out: @&Vec<u8>, bfinal: bool, block_len: i64) -> bool
+    var head: u8 = 0
+    if bfinal
+        head = 1
+    if not out.push(head)
+        return false
+    if not out.push((block_len & 0xFF) as u8)
+        return false
+    if not out.push(((block_len >> 8) & 0xFF) as u8)
+        return false
+
+    let nlen: i64 = block_len ^ 0xFFFF
+    if not out.push((nlen & 0xFF) as u8)
+        return false
+    out.push(((nlen >> 8) & 0xFF) as u8)
+
+
+# ============================================================================
+# One-shot encoders
+# ============================================================================
+
+# Compress `input` as a raw deflate stream (RFC 1951).
+pub fn deflate_encode(input: [u8], level: Level) -> Result<Vec<u8>, SqueezeError>
+    let n: i32 = level_number(level)
+
+    if n == LEVEL_STORE
+        var out: Vec<u8> = vec_new<u8>()
+        if not append_stored(@&out, input, true)
+            return Err(SqueezeError.OutOfMemory)
+        return Ok(out)
+
+    if input.len <= SMALL_INPUT_LIMIT
+        let cap: i64 = input.len * 2 + DYNAMIC_SLACK
+        var out: Vec<u8> = vec_zeroed<u8>(cap)
+        if out.len() != cap
+            return Err(SqueezeError.OutOfMemory)
+        let written: i64 = deflate_dynamic(input.as_ptr(), input.len, out.as_ptr(), cap, n)
+        if written < 0
+            return Err(SqueezeError.OutOfMemory)
+        out.truncate(written)
+        return Ok(out)
+
+    let cap: i64 = input.len + input.len / 8 + BLOCK_SLACK
+    var out: Vec<u8> = vec_zeroed<u8>(cap)
+    if out.len() != cap
+        return Err(SqueezeError.OutOfMemory)
+    let written: i64 = deflate(input.as_ptr(), input.len, out.as_ptr(), cap, n)
+    if written < 0
+        return Err(SqueezeError.OutOfMemory)
+    out.truncate(written)
+    Ok(out)
+
+
+# Compress `input` as a zlib stream (RFC 1950): header, deflate payload,
+# big-endian Adler-32.
+pub fn zlib_encode(input: [u8], level: Level) -> Result<Vec<u8>, SqueezeError>
+    var out: Vec<u8> = vec_new<u8>()
+    if not append_zlib_header(@&out, level_number(level))
+        return Err(SqueezeError.OutOfMemory)
+
+    let payload: Vec<u8> = deflate_encode(input, level)?
+    if not out.push_span(span_from_vec<u8>(@payload))
+        return Err(SqueezeError.OutOfMemory)
+    if not append_u32_be(@&out, adler32(input.as_ptr(), input.len))
+        return Err(SqueezeError.OutOfMemory)
+    Ok(out)
+
+
+# Compress `input` as a gzip stream (RFC 1952): header, deflate payload,
+# little-endian CRC-32 and input size.
+pub fn gzip_encode(input: [u8], level: Level) -> Result<Vec<u8>, SqueezeError>
+    var out: Vec<u8> = vec_new<u8>()
+    if not append_gzip_header(@&out, level_number(level))
+        return Err(SqueezeError.OutOfMemory)
+
+    let payload: Vec<u8> = deflate_encode(input, level)?
+    if not out.push_span(span_from_vec<u8>(@payload))
+        return Err(SqueezeError.OutOfMemory)
+    if not append_u32_le(@&out, crc32(input.as_ptr(), input.len))
+        return Err(SqueezeError.OutOfMemory)
+    let isize: u32 = (input.len & SIZE_MOD_32) as u32
+    if not append_u32_le(@&out, isize)
+        return Err(SqueezeError.OutOfMemory)
+    Ok(out)
+
+
+# ============================================================================
+# Streaming encoders
+# ============================================================================
+# Each wraps the shared Core and adds nothing but its name; the container's
+# header and trailer live in Core, chosen at construction.
+
+# A gzip stream fed in chunks (`gzip_encoder_new`).
+pub struct GzipEncoder
+    core: Core
+
+# A gzip encoder at `level`.
+pub fn gzip_encoder_new(level: Level) -> GzipEncoder
+    GzipEncoder { core: core_new(Format.Gzip, level) }
+
+impl GzipEncoder
+    # Compress the next chunk, returning the bytes produced. Empty after finish.
+    pub fn feed(self: @&GzipEncoder, chunk: [u8]) -> Result<Vec<u8>, SqueezeError>
+        core_feed(@&self.core, chunk)
+
+    # End the current deflate block, returning the bytes produced.
+    pub fn flush(self: @&GzipEncoder) -> Result<Vec<u8>, SqueezeError>
+        core_flush(@&self.core)
+
+    # Finalize, returning the tail with the gzip trailer.
+    pub fn finish(self: @&GzipEncoder) -> Result<Vec<u8>, SqueezeError>
+        core_finish(@&self.core)
+
+
+# A zlib stream fed in chunks (`zlib_encoder_new`).
+pub struct ZlibEncoder
+    core: Core
+
+# A zlib encoder at `level`.
+pub fn zlib_encoder_new(level: Level) -> ZlibEncoder
+    ZlibEncoder { core: core_new(Format.Zlib, level) }
+
+impl ZlibEncoder
+    # Compress the next chunk, returning the bytes produced. Empty after finish.
+    pub fn feed(self: @&ZlibEncoder, chunk: [u8]) -> Result<Vec<u8>, SqueezeError>
+        core_feed(@&self.core, chunk)
+
+    # End the current deflate block, returning the bytes produced.
+    pub fn flush(self: @&ZlibEncoder) -> Result<Vec<u8>, SqueezeError>
+        core_flush(@&self.core)
+
+    # Finalize, returning the tail with the zlib trailer.
+    pub fn finish(self: @&ZlibEncoder) -> Result<Vec<u8>, SqueezeError>
+        core_finish(@&self.core)
+
+
+# A raw deflate stream fed in chunks (`deflate_encoder_new`).
+pub struct DeflateEncoder
+    core: Core
+
+# A raw-deflate encoder at `level`.
+pub fn deflate_encoder_new(level: Level) -> DeflateEncoder
+    DeflateEncoder { core: core_new(Format.Deflate, level) }
+
+impl DeflateEncoder
+    # Compress the next chunk, returning the bytes produced. Empty after finish.
+    pub fn feed(self: @&DeflateEncoder, chunk: [u8]) -> Result<Vec<u8>, SqueezeError>
+        core_feed(@&self.core, chunk)
+
+    # End the current deflate block, returning the bytes produced.
+    pub fn flush(self: @&DeflateEncoder) -> Result<Vec<u8>, SqueezeError>
+        core_flush(@&self.core)
+
+    # Finalize, returning the tail; raw deflate has no trailer.
+    pub fn finish(self: @&DeflateEncoder) -> Result<Vec<u8>, SqueezeError>
+        core_finish(@&self.core)
