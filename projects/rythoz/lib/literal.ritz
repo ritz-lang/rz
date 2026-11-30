@@ -1,0 +1,325 @@
+# rythoz/literal.ritz - the values of string and number tokens.
+#
+# A string token decodes to its bytes with Python's escapes applied; a number
+# token to the text CPython's `repr` gives its value, which is what the AST
+# keeps and `ast.dump` prints.
+
+import ritzlib.bigint { BigInt, bigint_from_radix }
+import ritzlib.float { Decimal, FloatValue, decompose, parse_f64 }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.chars { ascii_lower }
+
+# A decoded string literal: its value bytes and whether it is a `b"..."`.
+pub struct DecodedText
+    text: String
+    bytes: bool
+
+# Why a string literal's escapes do not decode.
+pub enum LiteralError
+    TruncatedEscape          # `\x`, `\u` or `\U` with too few hex digits
+    NotAScalar(i64)          # a `\U` or octal value that is no Unicode scalar
+    ByteOutOfRange(i64)      # an octal escape past 0o377 in a bytes literal
+    NonAsciiByte             # a bytes literal may hold only ASCII characters
+    NamedEscape              # `\N{...}`: Rythoz has no Unicode name table yet
+    Unquoted                 # a STRING token with no quote, which the tokenizer refuses
+
+impl LiteralError
+    # The failure as a sentence, CPython's wording where it has one.
+    pub fn describe(self: @LiteralError) -> String
+        match self
+            TruncatedEscape => string_from("truncated \\xXX, \\uXXXX or \\UXXXXXXXX escape")
+            NotAScalar(cp) =>
+                var out: String = string_new()
+                format_into(@&out, "illegal Unicode character {cp}")
+                out
+            ByteOutOfRange(value) =>
+                var out: String = string_new()
+                format_into(@&out, "octal escape value {value} is not a byte")
+                out
+            NonAsciiByte => string_from("bytes can only contain ASCII literal characters")
+            NamedEscape => string_from("\\N{...} escapes are not supported: no Unicode name table")
+            Unquoted => string_from("a string literal without quotes")
+
+const MAX_SCALAR: i64 = 0x10FFFF
+const SURROGATE_FIRST: i64 = 0xD800
+const SURROGATE_LAST: i64 = 0xDFFF
+const ASCII_LIMIT: u8 = 0x80
+const MAX_OCTAL_DIGITS: i64 = 3
+const MAX_BYTE: i64 = 0xFF
+
+fn hex_digit(b: u8) -> Option<i64>
+    if b >= '0' and b <= '9'
+        return Some((b - '0') as i64)
+    if b >= 'a' and b <= 'f'
+        return Some((b - 'a') as i64 + 10)
+    if b >= 'A' and b <= 'F'
+        return Some((b - 'A') as i64 + 10)
+    None
+
+# Append Unicode scalar `cp` as UTF-8.
+fn append_codepoint(out: @&String, cp: i64) -> Result<(), LiteralError>
+    if cp < 0 or cp > MAX_SCALAR or (cp >= SURROGATE_FIRST and cp <= SURROGATE_LAST)
+        return Err(LiteralError.NotAScalar(cp))
+    if cp < 0x80
+        out.push(cp as u8)
+    else if cp < 0x800
+        out.push((0xC0 | (cp >> 6)) as u8)
+        out.push((0x80 | (cp & 0x3F)) as u8)
+    else if cp < 0x10000
+        out.push((0xE0 | (cp >> 12)) as u8)
+        out.push((0x80 | ((cp >> 6) & 0x3F)) as u8)
+        out.push((0x80 | (cp & 0x3F)) as u8)
+    else
+        out.push((0xF0 | (cp >> 18)) as u8)
+        out.push((0x80 | ((cp >> 12) & 0x3F)) as u8)
+        out.push((0x80 | ((cp >> 6) & 0x3F)) as u8)
+        out.push((0x80 | (cp & 0x3F)) as u8)
+    Ok(())
+
+# The value of the `n` hexadecimal digits at `at`.
+fn read_hex(body: StrView, at: i64, n: i64) -> Result<i64, LiteralError>
+    if at + n > body.len
+        return Err(LiteralError.TruncatedEscape)
+    var value: i64 = 0
+    for i in at..(at + n)
+        match hex_digit(body.get(i))
+            Some(digit) => value = value * 16 + digit
+            None => return Err(LiteralError.TruncatedEscape)
+    Ok(value)
+
+# The byte a simple one-character escape (`\n`, `\t`, ...) stands for.
+fn simple_escape(e: u8) -> Option<u8>
+    match e
+        '\\' => Some('\\')
+        '\'' => Some('\'')
+        '"' => Some('"')
+        'a' => Some(7)
+        'b' => Some(8)
+        'f' => Some(12)
+        'n' => Some(10)
+        'r' => Some(13)
+        't' => Some(9)
+        'v' => Some(11)
+        _ => None
+
+# Append the value of a literal's `body` (the text between its quotes), with
+# backslash escapes processed unless `raw`. An escape Python does not know
+# stays as written, backslash and all, as CPython keeps it.
+pub fn append_decoded(out: @&String, body: StrView, raw: bool, bytes: bool) -> Result<(), LiteralError>
+    var i: i64 = 0
+    while i < body.len
+        let c: u8 = body.get(i)
+        if bytes and c >= ASCII_LIMIT
+            return Err(LiteralError.NonAsciiByte)
+        if c != '\\' or raw
+            out.push(c)
+            i += 1
+            continue
+        i += 1
+        if i >= body.len
+            out.push('\\')
+            break
+        let e: u8 = body.get(i)
+        i += 1
+        if e == '\n'
+            continue
+        if e == '\r' and i < body.len and body.get(i) == '\n'
+            i += 1
+            continue
+        match simple_escape(e)
+            Some(value) =>
+                out.push(value)
+                continue
+            None => pass
+        if e == 'x'
+            out.push(read_hex(body, i, 2)? as u8)
+            i += 2
+        else if e >= '0' and e <= '7'
+            var value: i64 = (e - '0') as i64
+            var taken: i64 = 1
+            while taken < MAX_OCTAL_DIGITS and i < body.len and body.get(i) >= '0' and body.get(i) <= '7'
+                value = value * 8 + ((body.get(i) - '0') as i64)
+                i += 1
+                taken += 1
+            if bytes
+                if value > MAX_BYTE
+                    return Err(LiteralError.ByteOutOfRange(value))
+                out.push(value as u8)
+            else
+                append_codepoint(out, value)?
+        else if not bytes and (e == 'u' or e == 'U')
+            let width: i64 = if e == 'u' then 4 else 8
+            append_codepoint(out, read_hex(body, i, width)?)?
+            i += width
+        else if not bytes and e == 'N'
+            return Err(LiteralError.NamedEscape)
+        else
+            out.push('\\')
+            out.push(e)
+    Ok(())
+
+# Decode one plain string token (prefix and quotes included).
+pub fn decode_string(raw: StrView) -> Result<DecodedText, LiteralError>
+    var i: i64 = 0
+    var raw_flag: bool = false
+    var is_bytes: bool = false
+    while i < raw.len
+        let c: u8 = raw.get(i)
+        if c == '\'' or c == '"'
+            break
+        let lower: u8 = ascii_lower(c)
+        if lower == 'r'
+            raw_flag = true
+        if lower == 'b'
+            is_bytes = true
+        i += 1
+    if i >= raw.len
+        return Err(LiteralError.Unquoted)
+    let q: u8 = raw.get(i)
+    var quote_width: i64 = 1
+    if i + 2 < raw.len and raw.get(i + 1) == q and raw.get(i + 2) == q
+        quote_width = 3
+    let body: StrView = raw.slice(i + quote_width, raw.len - quote_width)
+    var out: String = string_new()
+    append_decoded(@&out, body, raw_flag, is_bytes)?
+    Ok(DecodedText { text: out, bytes: is_bytes })
+
+# How Python spells a float: `repr(1.0)` is `1.0`, but the imaginary part of
+# `repr(1j)` drops the `.0`.
+enum FloatSpelling
+    Real
+    Imaginary
+
+# Python's repr switches to scientific notation when the decimal point would
+# sit this far right of the first digit, or this far left of it.
+const REPR_FIXED_MAX_POINT: i64 = 16
+const REPR_FIXED_MIN_POINT: i64 = -3
+
+fn append_zeros(out: @&String, n: i64)
+    for _ in 0..n
+        out.push('0')
+
+fn append_digits(out: @&String, d: @Decimal, from: i64, to: i64)
+    for i in from..to
+        out.push('0' + d.digits[i])
+
+# Python's `repr` of a non-negative `v`: the shortest round-trip digits, fixed
+# between 1e-4 and 1e16, else `d.ddde+XX`.
+fn float_repr(v: f64, spelling: FloatSpelling) -> String
+    match decompose(v)
+        Infinite(_) => string_from("inf")
+        NaN => string_from("nan")
+        Finite(d) => finite_repr(@d, spelling)
+
+fn finite_repr(d: @Decimal, spelling: FloatSpelling) -> String
+    var out: String = string_new()
+    if d.count == 0
+        out.push_str(if spelling == FloatSpelling.Real then "0.0" else "0")
+        return out
+    let point: i64 = d.exponent + 1
+    if point > REPR_FIXED_MAX_POINT or point < REPR_FIXED_MIN_POINT
+        append_scientific(@&out, d)
+        return out
+    if point <= 0
+        out.push_str("0.")
+        append_zeros(@&out, 0 - point)
+        append_digits(@&out, d, 0, d.count)
+        return out
+    if point >= d.count
+        append_digits(@&out, d, 0, d.count)
+        append_zeros(@&out, point - d.count)
+        if spelling == FloatSpelling.Real
+            out.push_str(".0")
+        return out
+    append_digits(@&out, d, 0, point)
+    out.push('.')
+    append_digits(@&out, d, point, d.count)
+    out
+
+# `d` as `d.ddde+XX`: the exponent signed and at least two digits.
+fn append_scientific(out: @&String, d: @Decimal)
+    append_digits(out, d, 0, 1)
+    if d.count > 1
+        out.push('.')
+        append_digits(out, d, 1, d.count)
+    out.push('e')
+    out.push(if d.exponent < 0 then '-' else '+')
+    let magnitude: i64 = if d.exponent < 0 then 0 - d.exponent else d.exponent
+    if magnitude < 10
+        out.push('0')
+    out.push_i64(magnitude)
+
+# True for a decimal literal with a fraction or exponent. A radix literal's
+# digits may include `e` (`0x1E`), so a `0x`/`0o`/`0b` prefix is never one.
+fn is_float_text(text: StrView) -> bool
+    if text.len > 1 and text.get(0) == '0'
+        let marker: u8 = ascii_lower(text.get(1))
+        if marker == 'x' or marker == 'o' or marker == 'b'
+            return false
+    for b in text
+        if b == '.' or b == 'e' or b == 'E'
+            return true
+    false
+
+# A number literal's kind and its value's text.
+pub enum NumberText
+    Int(String)
+    Float(String)
+    Imag(String)                 # the imaginary part's repr, then `j`
+
+# A number token's value as CPython's `repr` spells it: decimal digits for an
+# int, the shortest round-trip float, or the imaginary part followed by `j`.
+# None when the token is malformed, which the tokenizer already refuses.
+pub fn number_text(raw: StrView) -> Option<NumberText>
+    var clean: String = string_new()
+    for b in raw
+        if b != '_'
+            clean.push(b)
+    var body: StrView = clean.as_view()
+    var imaginary: bool = false
+    if body.len > 0
+        let last: u8 = body.get(body.len - 1)
+        if last == 'j' or last == 'J'
+            imaginary = true
+            body = body.take(body.len - 1)
+    if body.len == 0
+        return None
+    if imaginary or is_float_text(body)
+        let value: f64 = match parse_f64(body)
+            Ok(v) => v
+            Err(_) => return None
+        if imaginary
+            var imag: String = float_repr(value, FloatSpelling.Imaginary)
+            imag.push('j')
+            return Some(NumberText.Imag(imag))
+        return Some(NumberText.Float(float_repr(value, FloatSpelling.Real)))
+    var radix: i64 = 10
+    var digits: StrView = body
+    if body.len > 2 and body.get(0) == '0'
+        let marker: u8 = ascii_lower(body.get(1))
+        if marker == 'x'
+            radix = 16
+            digits = body.skip(2)
+        else if marker == 'o'
+            radix = 8
+            digits = body.skip(2)
+        else if marker == 'b'
+            radix = 2
+            digits = body.skip(2)
+    let number: BigInt = match bigint_from_radix(digits, radix)
+        Ok(n) => n
+        Err(_) => return None
+    Some(NumberText.Int(number.to_decimal()))
+
+# True when an f-string start token (`f"`, `rf'`, ...) is raw.
+pub fn fstring_is_raw(start_text: StrView) -> bool
+    for b in start_text
+        if b == '\'' or b == '"'
+            break
+        if ascii_lower(b) == 'r'
+            return true
+    false
