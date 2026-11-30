@@ -1,0 +1,222 @@
+#!/usr/bin/env bash
+# Boot the dev-box shell image and prove, from the serial log, that it is a
+# working /bin (AGAST #5384): /bin holds the toolchain and rzsh/rz, `rz`
+# answers, and the guest compiles and runs /src/hello.ritz with its own
+# ritz1 -> rllvm -> rld. It is the `make shell` image (Makefile: SHELL_TAR
+# carries DEVBOX_INITRAMFS), so the checks run against exactly what a person
+# boots.
+#
+# tools/shell_session.py drives RZSH over COM1; this script's session types
+#   ls /bin                       -> ls, ritz1_bootstrap, rllvm, razm, rld, rz, rzsh
+#   rz --version                  -> rz 0.1.0
+#   cd /test/rz-workspace; rz list -> Projects (2): alpha, beta
+#   mkdir /home/devbox; ls /home  -> /home is writable and persists for the session
+#   ritz1_bootstrap /src/hello.ritz ... ; echo $? -> 0
+#   rllvm -c /tmp/hello.ll ... ; echo $?          -> 0
+#   rld ... /bin/ritz_start.o /tmp/hello.o ; echo $? -> 0
+#   /tmp/hello                    -> Hello, world!
+# then `exit`, which returns to init_interactive and powers the machine off.
+# Nothing is compiled on the host: the guest's own toolchain does the work.
+#
+# Usage: tools/devbox_smoke.sh
+#        SKIP_BUILD=1      consume build/uefi-shell.img and its storage disk
+#        BOOT_TIMEOUT=N    seconds to wait for each prompt (default 300;
+#                          TCG: x4)
+#        KEEP_WORK=DIR     copy the serial transcript (devbox.log) into DIR
+#        SHELL_DISK=F      the boot disk to use (default build/uefi-shell.img)
+#        SHELL_STORAGE=F   the persistent disk (default build/shell-storage.qcow2)
+#        OVMF_CODE=F       OVMF firmware (default: search the usual paths)
+#
+# Exit: 0 = every check passed; 1 = a check or the build failed; 3 = a
+# required tool is missing (SETUP ERROR).
+
+set -u
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+INDIUM_DIR="$(dirname "$SCRIPT_DIR")"
+PROJECTS_DIR="$(dirname "$INDIUM_DIR")"
+HARLAND_TOOLS="$PROJECTS_DIR/harland/tools"
+TIMEOUT="${BOOT_TIMEOUT:-300}"
+SHELL_DISK="${SHELL_DISK:-$INDIUM_DIR/build/uefi-shell.img}"
+SHELL_STORAGE="${SHELL_STORAGE:-$INDIUM_DIR/build/shell-storage.qcow2}"
+SHELL_TAR="${SHELL_TAR:-$INDIUM_DIR/build/shell-initramfs.tar}"
+
+EXIT_SETUP=3
+setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
+
+command -v qemu-system-x86_64 >/dev/null || setup_error "qemu-system-x86_64 not found"
+command -v python3 >/dev/null || setup_error "python3 not found"
+if [ -n "${OVMF_CODE:-}" ]; then
+    [ -f "$OVMF_CODE" ] || setup_error "OVMF firmware not found: $OVMF_CODE"
+else
+    for p in /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_CODE.fd /usr/share/edk2/x64/OVMF_CODE.4m.fd; do
+        if [ -f "$p" ]; then OVMF_CODE="$p"; break; fi
+    done
+    [ -n "${OVMF_CODE:-}" ] || setup_error "OVMF firmware not found"
+fi
+
+# The image. The gate builds it once; a human `make shell` boot uses the one
+# it built.
+if [ "${SKIP_BUILD:-0}" != "1" ]; then
+    command -v make >/dev/null || setup_error "make not found"
+    make -C "$INDIUM_DIR" shell-image OVMF_CODE="$OVMF_CODE" \
+        SHELL_DISK="$SHELL_DISK" SHELL_STORAGE="$SHELL_STORAGE" \
+        || { echo "FAIL: building the shell image failed"; exit 1; }
+fi
+[ -f "$SHELL_DISK" ] || { echo "FAIL: not built: $SHELL_DISK (run make shell-image)"; exit 1; }
+[ -f "$SHELL_STORAGE" ] || { echo "FAIL: not built: $SHELL_STORAGE (run make shell-image)"; exit 1; }
+
+# The machine: `make print-shell-qemu` is one command line, so a hand-run
+# `make shell` and this script boot the same guest. It has no display or
+# serial; shell_session.py adds the serial socket, and this adds headless
+# display. KVM when it works (the /bin toolchain is slow under TCG).
+mapfile -t QEMU_ARGV < <(make -s -C "$INDIUM_DIR" print-shell-qemu \
+    OVMF_CODE="$OVMF_CODE" SHELL_DISK="$SHELL_DISK" SHELL_STORAGE="$SHELL_STORAGE") \
+    || { echo "FAIL: make print-shell-qemu failed"; exit 1; }
+MODE=TCG
+if ( exec 3<>/dev/kvm ) 2>/dev/null \
+    && printf 'quit\n' | timeout 60 qemu-system-x86_64 -accel kvm -machine none \
+        -display none -nodefaults -monitor stdio >/dev/null 2>&1; then
+    REWRITTEN=()
+    i=0
+    while [ "$i" -lt "${#QEMU_ARGV[@]}" ]; do
+        if [ "${QEMU_ARGV[$i]}" = "-cpu" ] && [ "${QEMU_ARGV[$((i + 1))]:-}" = "Haswell-v1" ]; then
+            REWRITTEN+=("-accel" "kvm" "-cpu" "host")
+            i=$((i + 2))
+        else
+            REWRITTEN+=("${QEMU_ARGV[$i]}")
+            i=$((i + 1))
+        fi
+    done
+    QEMU_ARGV=("${REWRITTEN[@]}")
+    MODE=KVM
+else
+    if [ "${REQUIRE_KVM:-0}" = "1" ]; then
+        echo "SKIP: KVM unavailable (REQUIRE_KVM=1)"
+        exit 0
+    fi
+    TIMEOUT=$((TIMEOUT * 4))
+fi
+QEMU_ARGV+=("-display" "none")
+echo "boot: $MODE"
+
+WORK="$(mktemp -d)"
+trap '[ -n "${KEEP_WORK:-}" ] && mkdir -p "$KEEP_WORK" && cp "$WORK"/*.log "$KEEP_WORK"/ 2>/dev/null; rm -rf "$WORK"' EXIT
+LOG="$WORK/devbox.log"
+ARGV_FILE="$WORK/qemu.argv"
+printf '%s\n' "${QEMU_ARGV[@]}" > "$ARGV_FILE"
+
+echo "--- boot: dev-box shell (timeout ${TIMEOUT}s per prompt)"
+SHELL_TYPE_DELAY="${SHELL_TYPE_DELAY:-0.01}" python3 - "$LOG" "$TIMEOUT" "$ARGV_FILE" "$HARLAND_TOOLS" <<'PY'
+import sys
+
+log, timeout, argv_file, tools_dir = sys.argv[1], float(sys.argv[2]), sys.argv[3], sys.argv[4]
+sys.path.insert(0, tools_dir)
+import shell_session as ss
+
+qemu = open(argv_file).read().splitlines()
+
+BIN_TOOLS = ("ls", "ritz1_bootstrap", "rllvm", "razm", "rld", "rz", "rzsh")
+# Programs that belong to init's Tier-1 suite or the shell's tty checks: a
+# clean /bin must not list any of them (AGAST #5092).
+FIXTURES = ("args_test", "fault_child", "cat_motd", "spin", "sys_test", "hello_tier1")
+
+
+def nonempty(lines):
+    return [line for line in lines if line]
+
+
+def words(lines):
+    return " ".join(nonempty(lines)).split()
+
+
+def ls_bin(ls):
+    names = set(words(ls))
+    return all(t in names for t in BIN_TOOLS) and not any(f in names for f in FIXTURES)
+
+
+def only(want):
+    return lambda ls: nonempty(ls) == [want]
+
+
+def no_error(prefix):
+    return lambda ls: not any(line.startswith(prefix) for line in nonempty(ls))
+
+
+def contains(want):
+    return lambda ls: any(want in line for line in nonempty(ls))
+
+
+DEVBOX_SESSION = [
+    ("ls /bin", "lists the toolchain, rzsh and rz and no Tier-1 fixture", ls_bin),
+    ("cat /sys/mem/free_bytes", "the guest reports its free RAM",
+     lambda ls: any(line.strip().isdigit() for line in nonempty(ls))),
+    ("rz --version", "the Harland rz prints its version", only("rz 0.1.0")),
+    ("cd /test/rz-workspace", "enters the staged rz fixture workspace", no_error("cd:")),
+    ("rz list", "the Harland rz lists the fixture's two projects",
+     lambda ls: "Projects (2):" in ls
+     and any(line.startswith("alpha") for line in ls)
+     and any(line.startswith("beta") for line in ls)),
+    ("cd /", "returns to the root directory", no_error("cd:")),
+    ("mkdir /home/devbox", "/home is writable", no_error("mkdir:")),
+    ("mkdir /tmp/devbox", "/tmp is writable", no_error("mkdir:")),
+    ("ls /home", "the directory survives to the next command",
+     lambda ls: "devbox" in words(ls)),
+    ("ritz1_bootstrap /src/hello.ritz -o /tmp/hello.ll --target x86_64-unknown-none "
+     "--target-os harland -I /share", "the shipped compiler compiles hello.ritz",
+     lambda ls: not any("error:" in line for line in ls)),
+    ("echo $?", "the compile exits 0", only("0")),
+    ("rllvm -c /tmp/hello.ll -o /tmp/hello.o", "rllvm turns the .ll into an object",
+     lambda ls: not any("error" in line.lower() for line in ls)),
+    ("echo $?", "rllvm exits 0", only("0")),
+    ("rld --pie --no-dynamic-linker -T /bin/linker_pie.ld -o /tmp/hello "
+     "/bin/ritz_start.o /tmp/hello.o", "rld links it against the image's shim",
+     lambda ls: not any("error" in line.lower() for line in ls)),
+    ("echo $?", "rld exits 0", only("0")),
+    ("/tmp/hello", "the linked program runs and prints", contains("Hello, world!")),
+    ("ls /home", "the session's /home directory is still there after the build",
+     lambda ls: "devbox" in words(ls)),
+]
+
+# The dev-box checks replace the shell boot's session; the tty and paste
+# checks belong to AGAST #4252's boot, not this one.
+ss.SESSION = DEVBOX_SESSION
+ss.tty_session = lambda con, t: 0
+ss.paste_session = lambda con, t: 0
+sys.exit(ss.main([log, str(timeout), "--", *qemu]))
+PY
+rc=$?
+
+# The transcript is the evidence: name the numbers even on a failure.
+if [ -f "$SHELL_DISK" ]; then
+    echo "dev-box: boot disk $(stat -c %s "$SHELL_DISK") bytes, storage $(stat -c %s "$SHELL_STORAGE") bytes"
+fi
+if [ -f "$SHELL_TAR" ]; then
+    echo "dev-box: initramfs $(stat -c %s "$SHELL_TAR") bytes"
+fi
+if [ -d "$INDIUM_DIR/build/devbox-src/rz" ]; then
+    echo "dev-box: /src/rz $(find "$INDIUM_DIR/build/devbox-src/rz" -type f | wc -l) files, $(du -sb "$INDIUM_DIR/build/devbox-src/rz" | cut -f1) bytes"
+fi
+# The guest's own headroom report, the #5233 measurement: free RAM after
+# boot, which is also /tmp's capacity (it is the RAM runtime tree).
+if [ -f "$LOG" ]; then
+    FREE="$(tr -d '\r' < "$LOG" | grep -A1 -F 'cat /sys/mem/free_bytes' | sed -n '2p' | tr -cd '0-9')"
+    [ -n "$FREE" ] && echo "dev-box: guest free RAM $FREE bytes"
+fi
+
+if [ "$rc" -eq "$EXIT_SETUP" ]; then
+    echo "SETUP ERROR: QEMU could not be started" >&2
+    exit "$EXIT_SETUP"
+fi
+if [ "$rc" -ne 0 ]; then
+    if grep -aqE "KERNEL PANIC|!!! EXCEPTION !!!" "$LOG" 2>/dev/null; then
+        echo "FAIL: kernel exception or panic on the serial console"
+    fi
+    echo "----- serial tail -----"
+    tail -c 2000 "$LOG" 2>/dev/null | tr -d '\r'
+    echo
+    echo "-----------------------"
+    exit 1
+fi
+echo "PASS: dev-box shell image boots to a working /bin and builds hello on the guest ($MODE)"
+exit 0
