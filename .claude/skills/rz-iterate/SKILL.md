@@ -714,7 +714,15 @@ likely-first pre-pass still runs). A tag or release runs the `release` tier
 | `builder-watch` (when `builder-fleet` said Woodpecker, polls `ci.fucken.ninja` until this commit's pipeline starts; still pending 10 min after creation, the hosted `builder-packages` / `builder-matrix` run, their log saying why) | no (#4846: HTTP polling of `ci.fucken.ninja`, as `builder-fleet`) | yes |
 | `builder-packages` (computes the builder-matrix package list) | no (#4825: needs no toolchain, but is read by `builder-matrix`, which does need network) | yes |
 | `builder-image` (builds and tests the builder image of the commit, `projects/builder/test.sh`, for `builder-matrix`; for a push to main, publishes it as `ghcr.io/ritz-lang/rz-builder:<commit>`, the image of every `.woodpecker/builder.yml` step, #4846) | no (#4847: Docker and apt's network; smoke-plan.sh's `builder` target runs the same test.sh before a merge that touches `projects/builder`) | yes |
-| `builder-matrix` (one run per package in `builder-image`'s image, the checkout mounted as its workspace; buddhafinger is #4826's first opt-in; hosted only when `builder-fleet` finds Woodpecker down or `builder-watch` sees it not start the commit, else `.woodpecker/builder.yml` runs the same list on huburght, #4846) | no (#4825, #4826, #4847: runs Docker, which the room gate's sandbox doesn't give it) | yes |
+| `builder-matrix` (one run per package in `builder-image`'s image, the checkout mounted as its workspace; buddhafinger is #4826's first opt-in; hosted only when `builder-fleet` finds Woodpecker down or `builder-watch` sees it not start the commit, else `.woodpecker/builder.yml` runs the same list on huburght, #4846) | no (#4825, #4826, #4847: runs Docker, which the room gate's sandbox doesn't give it) | yes, on a push to main |
+
+The matrix's **gating** packages are the exception to that last row (#5340):
+the bootstrap job's "Test builder-matrix packages with ritz1_selfhosted"
+step runs `rz build` + `rz test` for each of `builder_matrix.gate_packages()`
+(today buddhafinger) before the merge, so a suite that would turn main red
+cannot ride a green train. The skeleton epics are non-gating (#5194) and are
+not run there. The list is held to `builder_matrix` by
+`projects/ritz/tools/test_selfhosted_gate.py`.
 
 The one other workflow, `.github/workflows/builder.yml` (#4824), is where
 `ghcr.io/ritz-lang/rz-builder` comes from. Out of band from main.yml, it

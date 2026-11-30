@@ -71,6 +71,24 @@ OPT_IN_MARKER = "uses the builder (AGAST #4825)"
 #: 2026-11-27) and the three excluded skeleton packages (AGAST #5194).
 MATRIX_PACKAGES = ("buddhafinger", "deckard", "rythoz", "z8")
 
+#: The matrix packages that do not gate a merge: skeleton epics built and
+#: tested after each merge, a failure printing a ready-to-file AGAST task
+#: instead of turning main red (AGAST #5194). They are excluded from the
+#: train gate too (gate_packages): gating them would block every train on
+#: another epic's work in progress.
+NON_GATING_PACKAGES = ("deckard", "rythoz", "z8")
+
+
+def gate_packages(only=MATRIX_PACKAGES) -> list[str]:
+    """The matrix's gating packages, in run order (AGAST #5340).
+
+    A failure in one of these turns main red, so the train gate runs its own
+    build and `rz test` under the compiler the builder uses before the merge.
+    NON_GATING_PACKAGES are left out; see its comment for why.
+    """
+    return [p for p in only if p not in NON_GATING_PACKAGES]
+
+
 #: The AGAST epic each matrix package's failures are tagged with, for the
 #: ready-to-file report a failed run prints (report_builder_failure.py).
 MATRIX_EPICS = {

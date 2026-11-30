@@ -13,7 +13,7 @@
 #   make build-<name>  - Build a specific package
 #   make test-<name>   - Build and test a specific package
 
-.PHONY: all test unit ritz ritz1_bootstrap ritz1-bootstrap build clean list help valgrind regression regression-quick check-no-s-strings matrix matrix-full matrix-quick ritzgen regen-check smoke repro-check
+.PHONY: all test unit ritz ritz1_bootstrap ritz1-bootstrap build clean list help valgrind regression regression-quick check-no-s-strings matrix matrix-full matrix-quick ritzgen regen-check smoke repro-check builder-matrix-suites
 
 PYTHON ?= python3
 VALGRIND ?= valgrind --error-exitcode=1 --leak-check=full -q
@@ -389,6 +389,31 @@ ritzlib-tests-ritz1: ritz1-bootstrap
 build-all-ritz1: ritz1-bootstrap
 	cd ../.. && ./rz build --all --compiler ritz1_bootstrap $(GATE_J)
 	cd ../.. && ./rz build --all --compiler ritz1_selfhosted $(GATE_J)
+
+# AGAST #5340. The builder-matrix packages a merge must not break, built and
+# tested exactly as main.yml's builder-matrix job does after the merge
+# (`rz build`, then `rz test`, under the compiler the builder uses). The
+# train gate built buddhafinger and booted it on Harland but never ran its
+# ritzunit suite, so a green train landed main red (#5338: test_save.ritz,
+# ritz1's `store %T`).
+#
+# The list is builder_matrix.gate_packages(): MATRIX_PACKAGES less the
+# non-gating skeleton epics (AGAST #5194), which is why it is buddhafinger
+# alone. tools/test_selfhosted_gate.py holds it to that function, so a
+# package cannot drift out of the gate, and checks each one's own Makefile
+# pins ritz1_selfhosted (what keeps it out of the `--all` sweeps).
+#
+# Budget (#5056): buddhafinger's suite is ~100 s cold (~10 s warm), plus
+# ~40 s of build on a cold compiler; the bootstrap job has the room.
+SELFHOSTED_MATRIX_PKGS := buddhafinger
+
+.PHONY: builder-matrix-suites
+builder-matrix-suites: ritz1-bootstrap
+	@set -e; for pkg in $(SELFHOSTED_MATRIX_PKGS); do \
+		echo "=== $$pkg: rz build + rz test (ritz1_selfhosted) ==="; \
+		(cd ../.. && ./rz build $$pkg --compiler ritz1_selfhosted $(GATE_J)); \
+		(cd ../.. && ./rz test $$pkg --compiler ritz1_selfhosted $(GATE_J)); \
+	done
 
 # Build and test all examples (always runs). The walk starts in examples/:
 # build.py --all skips rz.toml's [workspace.exclude] dirs, and examples/ is
