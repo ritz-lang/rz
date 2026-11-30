@@ -29,12 +29,15 @@ def test_string_strview_gvec_io_str_name_no_c_string_exemption():
 
     No exemption reason in str/io/string/strview/gvec says "C string ABI" or
     "NUL-terminated", and the raw-pointer shapes that remain are the counts
-    below (ritzlib raw-ptr-param 140 -> 130, null-return 11 -> 9, sentinel-return
+    below (ritzlib raw-ptr-param 140 -> 130 after the migration; #5122 and
+    #5300 bring the exempt total to 138; null-return 11 -> 9, sentinel-return
     5 -> 4). #5121's sys_getrandom is the raw-ptr pair for getrandom(2),
     #5199's sys_openat/sys_mkdirat the pair for the confined walk, #5208's
     hashmap_with_seed_in and ritz_platform_random_key two more platform-boundary
-    pairs, #5247's rc_new_in the Allocator of a shared block, and #5122's
-    sys_sendto/sys_recvfrom the five raw pointer registers of the UDP pair.
+    pairs, #5247's rc_new_in the Allocator of a shared block, #5122's
+    sys_sendto/sys_recvfrom the five raw pointer registers of the UDP pair, and
+    #5300's sys_pty_open, sys_tty_getwinsize and sys_tty_setwinsize the pty
+    syscall boundary (the first of two i32s, and two Winsize records).
     """
     for name in ("str", "io", "string", "strview", "gvec"):
         for line in (RITZ_ROOT / "ritzlib" / f"{name}.ritz").read_text().splitlines():
@@ -46,6 +49,6 @@ def test_string_strview_gvec_io_str_name_no_c_string_exemption():
     assert summary["null-return"] == {"violations": 0, "exempt": 1}
     assert summary["sentinel-return"] == {"violations": 0, "exempt": 0}
     tree = summarise(scan_tree([RITZ_ROOT / "ritzlib"]))
-    assert tree["raw-ptr-param"] == {"violations": 0, "exempt": 135}
+    assert tree["raw-ptr-param"] == {"violations": 0, "exempt": 138}
     assert tree["null-return"] == {"violations": 0, "exempt": 9}
     assert tree["sentinel-return"] == {"violations": 0, "exempt": 3}

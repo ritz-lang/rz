@@ -1,50 +1,49 @@
-# ritzlib/term.ritz - Terminal attributes and size (Linux termios) -> Result
+# ritzlib/term.ritz - Terminal attributes and size -> Result
 #
-#   tcgetattr(fd) -> Result<Termios, Errno>
-#   tcsetattr(fd, @t, when: TcsetWhen) -> Result<(), Errno>
-#   get_winsize(fd) -> Result<Winsize, Errno>
-#   set_winsize(fd, @ws) -> Result<(), Errno>
-#   make_controlling_tty(fd) -> Result<(), Errno>
-#   pty_open() -> Result<Pty, Errno>    pty.master, pty.slave_path(), pty.open_slave()
+#   tcgetattr(fd) -> Result<Termios, Errno>          Linux only
+#   tcsetattr(fd, @t, when: TcsetWhen) -> Result<(), Errno>  Linux only
+#   get_winsize(fd) -> Result<Winsize, Errno>         Linux and Harland
+#   set_winsize(fd, @ws) -> Result<(), Errno>         Linux and Harland
+#   make_controlling_tty(fd) -> Result<(), Errno>     Linux only
+#   pty_open() -> Result<Pty, Errno>                  Linux and Harland
+#     pty.master_fd(), pty.slave_fd(), pty.close()
+#     Linux: pty.slave_path(), pty.open_slave()
 #
-# Each is one ioctl(2) on `fd` (TCGETS / TCSETS* / TIOCGWINSZ / TIOCSWINSZ /
-# TIOCSCTTY).  A fd that is not a terminal is Err(Other(25)) (ENOTTY), which
-# is the usual answer under a test harness or a pipe.
+# On Linux each is one ioctl(2) on `fd` (TCGETS / TCSETS* / TIOCGWINSZ /
+# TIOCSWINSZ / TIOCSCTTY); a fd that is not a terminal is Err(Other(25))
+# (ENOTTY), the usual answer under a test harness or a pipe.
 #
 # A pty is a terminal a program makes for another to run on (a test driving
-# a full-screen program, AGAST #4819): the child takes the slave end as its
-# controlling terminal, the parent writes keys to the master and reads the
-# screen back from it, and set_winsize on the master resizes it.
+# a full-screen program, a session host): the child takes
+# the slave end as its controlling terminal, the parent writes keys to the
+# master and reads the screen back from it, and set_winsize on the master
+# resizes it.
 #
 #   match pty_open()
 #       Ok(pty) =>
 #           ... fork; in the child:
 #               new_session()                  # ritzlib.process
-#               let tty: Fd = pty.open_slave()?
+#               let tty: Fd = pty.open_slave()?  # Linux; the slave is already open on Harland
 #               make_controlling_tty(tty.raw())
-#           ... in the parent: pty.master.write_str("ihello\e")
-#       Err(e) => ...    # no /dev/ptmx
+#           ... in the parent: pty.master_fd().write_str("ihello\e")
+#       Err(e) => ...    # no /dev/ptmx / no pty free
 #
-#   match tcgetattr(STDIN)
-#       Ok(orig) =>
-#           var raw: Termios = orig
-#           raw.c_lflag = raw.c_lflag & (0xFFFFFFFF ^ (ECHO | ICANON))
-#           tcsetattr(STDIN, @raw, TcsetWhen.Now)
-#       Err(e) => ...    # not a tty
+#   match get_winsize(STDIN)
+#       Ok(ws) => ...                             # rows and columns
+#       Err(e) => ...                             # not a tty
 #
-# Harland's console has its own three-flag form (sys_tty_getattr /
-# sys_tty_setattr, TtyAttrs in ritzlib.sys), and no window size: there
-# get_winsize is always Err(Other(25)), as for a Linux fd that is no terminal.
+# Harland's console and every pty have their own three-flag form
+# (sys_tty_getattr / sys_tty_setattr, TtyAttrs in ritzlib.sys); on Harland
+# get_winsize/set_winsize reach it through tty_getwinsize/tty_setwinsize.
+# pty_open is one syscall (PtyOpen, 96) there, returning both ends, because
+# the namespace has no device nodes to open.
 #
 # AGAST #4686: these replaced sys.ritz's out-param `-> i32` forms.
 
 import ritzlib.sys
 import ritzlib.result
 import ritzlib.string
-import ritzlib.fd { Fd, fd_open }
-
-# ENOTTY: the fd has no terminal size to report.
-const ENOTTY_CODE: i32 = 25
+import ritzlib.fd { Fd, fd_open, fd_adopt }
 # Termios / Winsize are this API's values, so importers of term get them too.
 pub import ritzlib.sys { Termios, Winsize }
 # Errno is part of this API (every Err), so importers of term get it too.
@@ -87,17 +86,32 @@ pub fn get_winsize(fd: i32) -> Result<Winsize, Errno>
         return Err(errno_from_raw(rc))
     Ok(ws)
 
-# Harland's console is a serial line, which reports no size.
-[[target_os = "harland"]]
-pub fn get_winsize(fd: i32) -> Result<Winsize, Errno>
-    Err(errno_from_raw(ENOTTY_CODE))
-
 # Set the window size of the terminal on `fd`. On a pty master the kernel
 # sends SIGWINCH to the slave's foreground process group when it changes.
 [[target_os = "linux"]]
 pub fn set_winsize(fd: i32, ws: @Winsize) -> Result<(), Errno>
     var copy: Winsize = *ws
     let rc: i32 = sys_ioctl(fd, TIOCSWINSZ, @copy as *u8)
+    if rc < 0
+        return Err(errno_from_raw(rc))
+    Ok(())
+
+# The window size (rows, columns) of the terminal on `fd` on Harland: a pty
+# reports its own, the console 24x80.
+[[target_os = "harland"]]
+pub fn get_winsize(fd: i32) -> Result<Winsize, Errno>
+    var ws: Winsize
+    let rc: i32 = sys_tty_getwinsize(fd, @ws)
+    if rc < 0
+        return Err(errno_from_raw(rc))
+    Ok(ws)
+
+# Set the window size of the pty on `fd` on Harland. The console accepts and
+# keeps 24x80.
+[[target_os = "harland"]]
+pub fn set_winsize(fd: i32, ws: @Winsize) -> Result<(), Errno>
+    var copy: Winsize = *ws
+    let rc: i32 = sys_tty_setwinsize(fd, @copy)
     if rc < 0
         return Err(errno_from_raw(rc))
     Ok(())
@@ -113,18 +127,21 @@ pub fn make_controlling_tty(fd: i32) -> Result<(), Errno>
         return Err(errno_from_raw(rc))
     Ok(())
 
-# How a pty's ends are opened: read-write, close-on-exec, and never as the
-# controlling terminal (make_controlling_tty does that). Harland has no ptys
-# (pty_open is Linux-only); its value only lets Pty's methods compile there.
+# How a pty's Linux ends are opened: read-write, close-on-exec, and never as
+# the controlling terminal (make_controlling_tty does that). Harland opens
+# none by path: pty_open is one syscall there.
 [[target_os = "linux"]]
 const PTY_OPEN_FLAGS: i32 = O_RDWR | O_NOCTTY | O_CLOEXEC
 [[target_os = "harland"]]
 const PTY_OPEN_FLAGS: i32 = O_RDWR
 
-# A pseudo-terminal: the master end, owned by whoever opened it (close it
-# once), and the number of its slave end, /dev/pts/<number>.
+# A pseudo-terminal: the master end, owned by whoever opened it, and the
+# slave end. On Linux the slave is opened on demand (open_slave, from
+# /dev/pts/<number>), so `slave` is a closed Fd; on Harland pty_open owns
+# both ends already. close() releases both.
 pub struct Pty
     master: Fd
+    slave: Fd
     number: u32
 
 # A new pseudo-terminal from /dev/ptmx, its slave end unlocked and ready to
@@ -138,11 +155,36 @@ pub fn pty_open() -> Result<Pty, Errno>
         var number: u32 = 0
         rc = sys_ioctl(master.raw(), TIOCGPTN, @number as *u8)
         if rc >= 0
-            return Ok(Pty { master: master, number: number })
+            return Ok(Pty { master: master, slave: fd_adopt(-1), number: number })
     let closed = master.close()
     Err(errno_from_raw(rc))
 
+# A new pseudo-terminal pair on Harland: one syscall returns the master and
+# the slave, both owned by the caller. Neither end is the
+# controlling terminal.
+[[target_os = "harland"]]
+pub fn pty_open() -> Result<Pty, Errno>
+    var ends: [2]i32
+    let rc: i32 = sys_pty_open(@ends[0])
+    if rc < 0
+        return Err(errno_from_raw(rc))
+    Ok(Pty { master: fd_adopt(ends[0]), slave: fd_adopt(ends[1]), number: 0 })
+
 impl Pty
+    # The master end (borrowed: this Pty owns it).
+    pub fn master_fd(self: @Pty) -> @Fd
+        @self.master
+
+    # The slave end (borrowed: this Pty owns it). On Linux this is closed
+    # until open_slave(); on Harland it is the pair's slave from pty_open.
+    pub fn slave_fd(self: @Pty) -> @Fd
+        @self.slave
+
+    # Close both ends this Pty owns (Ok if they were already closed).
+    pub fn close(self: @&Pty) -> Result<(), Errno>
+        self.slave.close()?
+        self.master.close()
+
     # "/dev/pts/<number>": the slave end's path.
     pub fn slave_path(self: @Pty) -> String
         var path: String = string_from("/dev/pts/")
