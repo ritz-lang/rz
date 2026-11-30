@@ -16,10 +16,23 @@ import ritzlib.timer
 
 import lib.counters
 import lib.monitor
+import lib.parse { parse_proc_stat }
 import lib.sample
 
 const WAIT_MS: i64 = 5000
 const KERNEL_NCCS: i64 = 19
+
+# Tall enough that the CPU pane cannot push the process table off the
+# terminal: a row per CPU, then the other panes and a dozen process rows.
+fn screen_rows() -> u16
+    let text = match read_file("/proc/stat")
+        Ok(t) => t
+        Err(_) => return 40
+    let parsed = parse_proc_stat(text.as_view())
+    let want: i64 = parsed.cpus.len() + 24
+    if want > 300
+        return 300
+    want as u16
 
 struct Child
     pid: i32
@@ -224,18 +237,44 @@ fn token_eq(text: StrView, want: StrView) -> bool
         start = end
     false
 
-# One screen row whose command token is exactly `comm` and whose pid token is 1.
-fn pid1_line(plain: StrView, comm: StrView) -> bool
+# One screen row whose command token is exactly `comm` and whose pid token is
+# `pid`. The table is ordered busiest first, so the row a test looks for has
+# to be one that earns a place on a loaded host.
+fn pid_line(plain: StrView, pid: StrView, comm: StrView) -> bool
     var rest = plain
     while rest.len > 0
         let nl = rest.find_byte('\n')
         let line = rest.take(nl)
-        if token_eq(line, comm) and token_eq(line, "1")
+        if token_eq(line, comm) and token_eq(line, pid)
             return true
         if nl >= rest.len
             return false
         rest = rest.skip(nl + 1)
     false
+
+# A child that spins on a syscall, so it is the busiest row on the screen
+# whatever else the host runs. The caller kills it.
+fn spawn_burner() -> Option<i32>
+    match fork()
+        Err(_) => None
+        Ok(side) => match side
+            ForkResult.Child =>
+                # Bounded, so a missed kill cannot outlive the test binary.
+                var spin: i64 = 0
+                let stop = now_millis() + 60000
+                while now_millis() < stop
+                    spin = process_id() as i64
+                sys_exit(0)
+                None
+            ForkResult.Parent(pid) => Some(pid)
+
+fn kill_burner(pid: i32)
+    match kill(pid, 9)
+        Ok(_) => pass
+        Err(_) => pass
+    match wait_pid(pid)
+        Ok(_) => pass
+        Err(_) => pass
 
 fn token_boundary(text: StrView, needle: StrView) -> bool
     var start: i64 = 0
@@ -314,31 +353,40 @@ fn shows_host(plain: StrView) -> bool
 
 [[test]]
 fn test_q_restores_the_terminal_and_shows_the_host() -> i32
-    var child = match spawn_dash(40, 160)
+    var child = match spawn_dash(screen_rows(), 160)
         Some(c) => c
         None =>
             assert false, "pty opened and dash forked"
             return 1
-    let comm = match read_file("/proc/1/comm")
+    let comm = match read_file("/proc/self/comm")
         Ok(text) => text
         Err(_) =>
             child.kill_child()
             child.close_pty()
-            assert false, "pid 1 comm"
+            assert false, "own comm"
             return 1
     let name = comm.as_view().trim()
+    let burner = match spawn_burner()
+        Some(pid) => pid
+        None =>
+            child.kill_child()
+            child.close_pty()
+            assert false, "burner forked"
+            return 1
+    var pid_text = string_new()
+    pid_text.push_i64(burner as i64)
     let arrive = now_millis() + WAIT_MS
-    var saw_pid1 = false
-    while now_millis() < arrive and not saw_pid1
+    var saw_row = false
+    while now_millis() < arrive and not saw_row
         let early = strip_csi(child.seen.as_view())
-        saw_pid1 = pid1_line(early.as_view(), name)
-        if not saw_pid1 and not child.pump(200)
+        saw_row = pid_line(early.as_view(), pid_text.as_view(), name)
+        if not saw_row and not child.pump(200)
             break
     var paints: i64 = 0
     var showed = false
     var exited = false
     var term_ok = false
-    if saw_pid1
+    if saw_row
         let deadline = now_millis() + 2500
         while now_millis() < deadline
             if not child.pump(200)
@@ -352,7 +400,8 @@ fn test_q_restores_the_terminal_and_shows_the_host() -> i32
     if not exited
         child.kill_child()
     child.close_pty()
-    assert saw_pid1, "pid 1's row is on the screen"
+    kill_burner(burner)
+    assert saw_row, "the busiest process's row is on the screen"
     assert showed, "the screen shows this host"
     assert paints >= 2, "a second sample is drawn within 3 seconds"
     assert exited, "q exits 0"
