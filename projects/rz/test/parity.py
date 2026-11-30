@@ -62,6 +62,12 @@ name: `list`, `--help`, `--version`, `build app`, ...
               (build, test, run, list, clean). The two help texts are laid
               out differently by design until R3 makes the native one
               canonical.
+    summary   `test` comparison. Compare exit status and the summary lines CI
+              and the gate tools parse -- the per-file verdicts, the Σ line,
+              `PKG ...`, the known-failures advisories and the final
+              passed/failed line -- after the normalisation above. Build
+              chatter and per-file timings are left out: both implementations
+              must reach the same verdicts, not the same compiler log.
 
 NORMALISATION (only this, and it is the whole list): each fixture copy's
 absolute path becomes `<ROOT>`, the repository root becomes `<REPO>`, an
@@ -95,10 +101,18 @@ HERE = Path(__file__).resolve().parent
 # help texts to advertise every one of these.
 SHARED_COMMANDS = ("build", "test", "run", "list", "clean")
 
-# Durations in output. Kept narrow: a bare number is not a duration, and a
-# version such as 0.1.0 does not match (no unit suffix).
+# A duration such as `1.2s`, `30ms` or `4 seconds` becomes `<TIME>`.
 TIME_RE = re.compile(
     r"\b\d+(?:\.\d+)?\s*(?:ns|us|µs|ms|s|sec|secs|second|seconds)\b")
+
+# The lines a `test` run's verdict is read from: discovery, each file's
+# verdict, the Σ line, the known-failures `PKG` lines and advisories, and the
+# final passed/failed line. Build chatter and timings are deliberately left
+# out of the comparison; the verdicts are what must match.
+SUMMARY_RE = re.compile(
+    r"^(?:  Σ |  🧪 |    [✓✗⏱] |PKG |📦 |⚠ |🎉 |✓ All |✗ Some tests failed|"
+    r"✗ Failed test: )")
+
 
 # `Workspace: name version`, then `Projects (N):` (Python) or `Projects:`
 # (Ritz). Both listings put two spaces before each project name.
@@ -162,10 +176,10 @@ def parse_cases(path: Path) -> list[Case]:
                 f"{path}:{lineno}: want '<name> <fixture> <mode> <argv...>', "
                 f"got {raw!r}")
         name, fixture, mode = parts[0], parts[1], parts[2]
-        if mode not in ("exact", "projects", "help", "build"):
+        if mode not in ("exact", "build", "projects", "help", "summary"):
             raise UsageError(
                 f"{path}:{lineno}: unknown mode {mode!r} "
-                f"(want exact, projects, help or build)")
+                f"(want exact, build, projects, help or summary)")
         cases.append(Case(name, fixture, mode, parts[3:], lineno))
     if not cases:
         raise UsageError(f"{path}: no cases")
@@ -273,7 +287,8 @@ def normalise(text: str, root: Path, repo: Path, impls: list[Path]) -> str:
     return TIME_RE.sub("<TIME>", text)
 
 
-def run_impl(cmd: list[str], root: Path, timeout: float) -> tuple[int, str, str]:
+def run_impl(cmd: list[str], root: Path, timeout: float,
+             summary: bool = False) -> tuple[int, str, str]:
     env = os.environ.copy()
     # RZ_ROOT names the workspace root for the Python rz (the parity harness
     # runs it against a fixture copy). Fixed formatting variables make the
@@ -288,6 +303,14 @@ def run_impl(cmd: list[str], root: Path, timeout: float) -> tuple[int, str, str]
         "TZ": "UTC",
         "PYTHONHASHSEED": "0",
     })
+    # A `test` sweep reads known-failures from the workspace copy; rz0
+    # otherwise resolves it against the repository it runs from. Point both
+    # at the fixture's list so a `test --all` case compares the same excuses.
+    # The `build` cases must not: the native `build --all` carries no
+    # known-failures gate (AGAST #5106), so a build excuse would xpass on one
+    # side only.
+    if summary:
+        env["RITZ_KNOWN_FAILURES"] = str(root / "known-failures")
     try:
         cp = subprocess.run(cmd, cwd=root, env=env, timeout=timeout,
                             capture_output=True, text=True,
@@ -331,6 +354,11 @@ def project_names(out: str) -> list[str]:
 def advertised_commands(out: str) -> set[str]:
     return {c for c in SHARED_COMMANDS
             if re.search(rf"(?<![\w-]){re.escape(c)}(?![\w-])", out)}
+
+
+def summary_lines(out: str) -> list[str]:
+    """The lines of a `test` run a verdict is read from (see SUMMARY_RE)."""
+    return [line for line in out.splitlines() if SUMMARY_RE.match(line)]
 
 
 def unified(label: str, a: str, b: str) -> list[str]:
@@ -425,6 +453,18 @@ def compare(case: Case, a: Run, b: Run) -> list[str]:
             problems.append(
                 f"  B help does not advertise {sorted(want - seen_b)}")
 
+    elif case.mode == "summary":
+        if a.rc != b.rc:
+            problems.append(f"  exit: A={a.rc} B={b.rc}")
+        lines_a, lines_b = summary_lines(a.out), summary_lines(b.out)
+        if lines_a != lines_b:
+            problems.append("  summary lines differ:")
+            problems.extend(
+                "    " + line.rstrip("\n")
+                for line in unified("summary",
+                                    "".join(l + "\n" for l in lines_a),
+                                    "".join(l + "\n" for l in lines_b)))
+
     return problems
 
 
@@ -504,9 +544,11 @@ def main(argv: list[str] | None = None) -> int:
                 root_a = copy_fixture(fixture_dir, base_a)
                 root_b = copy_fixture(fixture_dir, base_b)
                 rc_a, out_a, err_a = run_impl(cmd_a + case.argv, root_a,
-                                              args.timeout)
+                                              args.timeout,
+                                              case.mode == "summary")
                 rc_b, out_b, err_b = run_impl(cmd_b + case.argv, root_b,
-                                              args.timeout)
+                                              args.timeout,
+                                              case.mode == "summary")
                 run_a = Run(rc_a,
                             normalise(out_a, root_a, repo, impls),
                             normalise(err_a, root_a, repo, impls),

@@ -1,0 +1,205 @@
+# test_report.ritz - one test file's outcome and the package's Σ line.
+#
+# The Python reference is build_testrun.classify_test_file /
+# format_duration_ms / format_test_summary; the lines CI and the gate tools
+# parse are reproduced byte for byte. A `--unit-file` child writes the outcome
+# as JSON (read_outcome); a package's line sums the files' outcomes
+# (summary_of).
+
+import ritzlib.fmt
+import ritzlib.fs { read_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.json { Json, json_parse }
+import ritzlib.option { Option }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import src.listing { join }
+
+# How one test file finished, as build_testrun.classify_test_file names it.
+pub enum FileStatus
+    # Every test passed (or some skipped).
+    Pass
+    # The harness ran and a test failed.
+    Fail
+    # It did not build, or the harness did not run.
+    Error
+    # It ran zero tests: neither passed nor skipped.
+    Empty
+    # The per-file timeout expired.
+    Timeout
+
+# What one test file produced: its status, its test counts and its durations.
+pub struct FileOutcome
+    status: FileStatus
+    passed: i64
+    failed: i64
+    skipped: i64
+    wall_ms: i64
+
+impl FileOutcome
+    # True when the file passed, so a package can fail on any other status.
+    pub fn is_pass(self: @FileOutcome) -> bool
+        match self.status
+            FileStatus.Pass => true
+            _ => false
+
+# A FileOutcome the caller builds when a child wrote no result.
+pub fn file_outcome(status: FileStatus, passed: i64, failed: i64,
+                    skipped: i64, wall_ms: i64) -> FileOutcome
+    FileOutcome {
+        status: status,
+        passed: passed,
+        failed: failed,
+        skipped: skipped,
+        wall_ms: wall_ms,
+    }
+
+fn status_of(text: StrView) -> FileStatus
+    if text.eq("pass")
+        return FileStatus.Pass
+    if text.eq("fail")
+        return FileStatus.Fail
+    if text.eq("empty")
+        return FileStatus.Empty
+    if text.eq("timeout")
+        return FileStatus.Timeout
+    FileStatus.Error
+
+fn json_number(json: @Json, key: StrView) -> i64
+    let field: @Json = match json.get_field(key)
+        Some(v) => v
+        None => return 0
+    match field.get_number()
+        Some(n) => n
+        None => 0
+
+fn json_text(json: @Json, key: StrView, fallback: StrView) -> String
+    let field: @Json = match json.get_field(key)
+        Some(v) => v
+        None => return string_from(fallback)
+    match field.get_string()
+        Some(s) => string_from(s)
+        None => string_from(fallback)
+
+# The outcome a `--unit-file` run wrote to `path`; None when the file is
+# missing or not the JSON the build system writes.
+pub fn read_outcome(path: StrView) -> Option<FileOutcome>
+    let text: String = match read_file(path)
+        Ok(t) => t
+        Err(_) => return None
+    let json: Json = match json_parse(text.as_view())
+        Ok(j) => j
+        Err(_) => return None
+    let status_text: String = json_text(@json, "status", "error")
+    Some(file_outcome(
+        status_of(status_text.as_view()),
+        json_number(@json, "passed"),
+        json_number(@json, "failed"),
+        json_number(@json, "skipped"),
+        json_number(@json, "wall_ms"),
+    ))
+
+# `ms` as seconds with three decimals: 586 -> "0.586s". Matches the reference's
+# `f"{ms / 1000:.3f}s"`; an integer number of milliseconds always has exactly
+# three decimal places.
+pub fn format_duration_ms(ms: i64) -> String
+    let whole: i64 = ms / 1000
+    var frac: i64 = ms % 1000
+    if frac < 0
+        frac = 0
+    var out: String = string_new()
+    format_into(@&out, "{whole}.")
+    out.push((48 + (frac / 100)) as u8)
+    out.push((48 + ((frac / 10) % 10)) as u8)
+    out.push((48 + (frac % 10)) as u8)
+    out.push('s')
+    out
+
+# One failure-kind phrase for the failed Σ line, e.g. "1 compile-failed".
+fn failure_part(text: StrView, n: i64) -> String
+    var out: String = string_new()
+    format_into(@&out, "{n} {text}")
+    out
+
+# The Σ line for a package's .ritz test files, byte for byte as the reference
+# prints it. Zero counts are left out.
+pub fn format_test_summary(n_files: i64, tests_passed: i64, tests_failed: i64,
+                           n_fail: i64, n_error: i64, n_empty: i64,
+                           n_timeout: i64, suite_ms: Option<i64>,
+                           tests_skipped: i64) -> String
+    let not_passing: i64 = n_fail + n_error + n_empty + n_timeout
+    var skipped_note: String = string_new()
+    if tests_skipped != 0
+        format_into(@&skipped_note, ", {tests_skipped} skipped")
+    let note: StrView = skipped_note.as_view()
+    var out: String = string_new()
+    if not_passing == 0
+        format_into(@&out,
+            "  Σ ✓ {n_files} of {n_files} files passed ({tests_passed} tests{note})")
+    else
+        # `parts` views the part strings, so the arena owns them until the
+        # line is built.
+        var part_arena: Vec<String> = vec_new<String>()
+        var parts: Vec<StrView> = vec_new<StrView>()
+        if n_fail != 0
+            var p: String = string_new()
+            format_into(@&p,
+                "{n_fail} with failing tests ({tests_failed} failed)")
+            parts.push(p.as_view())
+            part_arena.push(p)
+        if n_error != 0
+            var p: String = failure_part("compile-failed", n_error)
+            parts.push(p.as_view())
+            part_arena.push(p)
+        if n_empty != 0
+            var p: String = failure_part("with no [[test]] functions", n_empty)
+            parts.push(p.as_view())
+            part_arena.push(p)
+        if n_timeout != 0
+            var p: String = failure_part("timed-out", n_timeout)
+            parts.push(p.as_view())
+            part_arena.push(p)
+        let ok: i64 = n_files - not_passing
+        let joined: String = join(@&parts, ", ")
+        format_into(@&out,
+            "  Σ ✗ {not_passing} of {n_files} files FAILED: {joined.as_view()}")
+        format_into(@&out, " | {ok} file(s) passed, {tests_passed} tests passed{note}")
+    match suite_ms
+        Some(ms) =>
+            let shown: String = format_duration_ms(ms)
+            format_into(@&out, " — suite {shown.as_view()}")
+        None => pass
+    out
+
+# The Σ line for the outcomes collected so far; suite time is their sum.
+pub fn summary_of(outcomes: @Vec<FileOutcome>) -> String
+    let n_files: i64 = outcomes.len
+    var tests_passed: i64 = 0
+    var tests_failed: i64 = 0
+    var tests_skipped: i64 = 0
+    var n_fail: i64 = 0
+    var n_error: i64 = 0
+    var n_empty: i64 = 0
+    var n_timeout: i64 = 0
+    var suite_ms: i64 = 0
+    for i in 0..outcomes.len
+        let o: @FileOutcome = @outcomes[i]
+        suite_ms += o.wall_ms
+        match o.status
+            FileStatus.Fail =>
+                n_fail += 1
+                tests_passed += o.passed
+                tests_failed += o.failed
+                tests_skipped += o.skipped
+            FileStatus.Pass =>
+                tests_passed += o.passed
+                tests_failed += o.failed
+                tests_skipped += o.skipped
+            FileStatus.Error =>
+                n_error += 1
+            FileStatus.Empty =>
+                n_empty += 1
+            FileStatus.Timeout =>
+                n_timeout += 1
+    format_test_summary(n_files, tests_passed, tests_failed, n_fail, n_error,
+                        n_empty, n_timeout, Some(suite_ms), tests_skipped)
