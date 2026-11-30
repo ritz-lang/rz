@@ -1,7 +1,15 @@
-# cmd_hash_object: `deckard hash-object [-w] <file>`.
+# cmd_hash_object: `deckard hash-object [-w] [--stdin] [--stdin-paths]
+# [--path=<file>] [<file>...]`.
+#
+# One blob at a time: the contents of a file, the whole of stdin, or the
+# files named one per line on stdin. `--literally` is refused by name; path
+# filters are not implemented, so `--path` is accepted and changes nothing.
 
+import ritzlib.confined { ConfineError, ConfinedRoot, confined_root_open }
 import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, fd_stdin }
 import ritzlib.fs { read_file }
+import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
@@ -11,13 +19,17 @@ import lib.object.object { ObjectKind, hash_object }
 import lib.odb.loose { LooseStore }
 import lib.odb.store { OdbError }
 import lib.repo { RepoError, discover_git_dir_here }
+import src.stream { LineReader, StreamError }
 
 # Why `hash-object` could not answer.
 pub enum HashObjectError
-    Read(Errno)                 # the file could not be read
+    Read(Errno)                 # the file, or stdin, could not be read
     Hash                        # SHA-1 refused the input (a collision)
     Repo(RepoError)             # -w needs a repository
     Write(OdbError)             # -w could not store the object
+    UnsafePath(ConfineError)    # a path from stdin leaves the worktree
+    Stream(StreamError)         # reading stdin's line stream failed
+    Literal                     # --literally is not supported
 
 impl HashObjectError
     # One sentence naming what was wrong, for a command's fatal message.
@@ -37,15 +49,33 @@ impl HashObjectError
                 let inner: String = e.describe()
                 let text: StrView = inner.as_view()
                 format_into(@&out, "{text}")
+            UnsafePath(e) =>
+                let why: StrView = confine_reason(e)
+                format_into(@&out, "unsafe path: {why}")
+            Stream(e) =>
+                let inner: String = e.describe()
+                let text: StrView = inner.as_view()
+                format_into(@&out, "{text}")
+            Literal =>
+                format_into(@&out, "the --literally option is not supported")
         out
 
-# The blob ID of `path`'s contents; with `write`, also store it loose. The
-# returned String is the lower-case hex ID.
-pub fn run_hash_object(write: bool, path: StrView) -> Result<String, HashObjectError>
-    let content: String = match read_file(path)
-        Ok(value) => value
-        Err(e) => return Err(HashObjectError.Read(e))
-    let body: [u8] = content.as_view().as_bytes()
+# Why a path was refused, as a short phrase.
+fn confine_reason(e: ConfineError) -> StrView
+    match e
+        Absolute => "the path is absolute"
+        Escape => "the path contains `..`"
+        Empty => "the path is empty"
+        Nul => "the path contains a NUL byte"
+        Denied => "the path names a denied directory"
+        Symlink => "the path is a symlink"
+        TooLong => "the path is too long"
+        NoMem => "the path could not be allocated"
+        Io(err) => err.message()
+
+# The blob ID of `body`, storing it loose when `write`. The returned String is
+# the lower-case hex ID.
+fn hash_blob(write: bool, body: [u8]) -> Result<String, HashObjectError>
     let id: ObjectId = match hash_object(HashKind.Sha1, ObjectKind.Blob, body)
         Ok(value) => value
         Err(_) => return Err(HashObjectError.Hash)
@@ -61,3 +91,44 @@ pub fn run_hash_object(write: bool, path: StrView) -> Result<String, HashObjectE
             Ok(_) => pass
             Err(e) => return Err(HashObjectError.Write(e))
     Ok(id.to_hex())
+
+# The blob ID of `path`'s contents; with `write`, also store it loose.
+pub fn run_hash_object(write: bool, path: StrView) -> Result<String, HashObjectError>
+    let content: String = match read_file(path)
+        Ok(value) => value
+        Err(e) => return Err(HashObjectError.Read(e))
+    hash_blob(write, content.as_view().as_bytes())
+
+# The blob ID of everything read from stdin as one object; with `write`, also
+# store it loose.
+pub fn run_hash_object_stdin(write: bool) -> Result<String, HashObjectError>
+    let fd: Fd = fd_stdin()
+    var content: String = string_new()
+    match fd.read_to_end(@&content)
+        Ok(_) => pass
+        Err(e) => return Err(HashObjectError.Read(e))
+    hash_blob(write, content.as_view().as_bytes())
+
+# Hash each file named on its own line of stdin, printing each ID as it is
+# computed. Names are resolved under the current directory: an absolute path,
+# a `..` component or an empty name is refused before it is opened.
+pub fn run_hash_object_stdin_paths(write: bool) -> Result<(), HashObjectError>
+    let root: ConfinedRoot = match confined_root_open(".")
+        Ok(value) => value
+        Err(e) => return Err(HashObjectError.Read(e))
+
+    var reader: LineReader = LineReader.new(fd_stdin())
+    loop
+        let line: Option<StrView> = match reader.next()
+            Ok(value) => value
+            Err(e) => return Err(HashObjectError.Stream(e))
+        let name: StrView = match line
+            Some(value) => value
+            None => break
+        let safe: String = match root.join(name)
+            Ok(value) => value
+            Err(e) => return Err(HashObjectError.UnsafePath(e))
+        let hex: String = run_hash_object(write, safe.as_view())?
+        let view: StrView = hex.as_view()
+        print("{view}\n")
+    Ok(())
