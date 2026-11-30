@@ -1,0 +1,345 @@
+# deckard's delta codec tests: git's copy/insert stream, applied and built.
+
+import ritzlib.fs { read_file }
+import ritzlib.gvec { Vec, vec_with_cap, vec_zeroed }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import lib.pack.delta { MAX_OBJECT_BYTES, DeltaError, apply, apply_into, create }
+
+const FIXTURE_BASE: [3]StrView = [
+    "test/fixtures/delta_git_0_base.bin",
+    "test/fixtures/delta_git_1_base.bin",
+    "test/fixtures/delta_git_2_base.bin"
+]
+
+const FIXTURE_DELTA: [3]StrView = [
+    "test/fixtures/delta_git_0_delta.bin",
+    "test/fixtures/delta_git_1_delta.bin",
+    "test/fixtures/delta_git_2_delta.bin"
+]
+
+const FIXTURE_RESULT: [3]StrView = [
+    "test/fixtures/delta_git_0_result.bin",
+    "test/fixtures/delta_git_1_result.bin",
+    "test/fixtures/delta_git_2_result.bin"
+]
+
+# A deterministic byte source: xorshift64, so a failure can be reproduced.
+struct Rng
+    state: u64
+
+fn rng_new(seed: u64) -> Rng
+    Rng { state: seed }
+
+impl Rng
+    fn next(self: @&Rng) -> u64
+        var x: u64 = self.state
+        x = x ^ (x << 13)
+        x = x ^ (x >> 7)
+        x = x ^ (x << 17)
+        self.state = x
+        x
+
+fn random_bytes(r: @&Rng, len: i64) -> Vec<u8>
+    var out: Vec<u8> = vec_with_cap<u8>(len)
+    for i in 0..len
+        out.push((r.next() & 0xff) as u8)
+    out
+
+[[test_helper]]
+fn bytes_eq(got: [u8], want: [u8]) -> bool
+    if got.len != want.len
+        return false
+    for i in 0..got.len
+        if got[i] != want[i]
+            return false
+    true
+
+[[test_helper]]
+fn read_fixture(path: StrView) -> String
+    match read_file(path)
+        Ok(text) => text
+        Err(_) =>
+            assert false, "the fixture is readable"
+            string_new()
+
+[[test_helper]]
+fn round_trip(base: [u8], target: [u8]) -> bool
+    match create(base, target)
+        Ok(delta) =>
+            match apply(base, delta.as_view().as_bytes())
+                Ok(out) => bytes_eq(out.as_view().as_bytes(), target)
+                Err(_) => false
+        Err(_) => false
+
+[[test]]
+fn test_apply_copies_and_inserts() -> i32
+    let delta: [11]u8 = [10, 11, 0x90, 3, 3, 'X', 'Y', 'Z', 0x91, 5, 5]
+    match apply("abcdefghij".as_bytes(), @delta)
+        Ok(out) =>
+            let got: [u8] = out.as_view().as_bytes()
+            assert bytes_eq(got, "abcXYZfghij".as_bytes()), "copy, insert, copy"
+        Err(_) =>
+            assert false, "a well-formed delta applies"
+    0
+
+[[test]]
+fn test_apply_zero_size_copies_65536_bytes() -> i32
+    var base: Vec<u8> = vec_zeroed<u8>(65536)
+    for i in 0..65536
+        base.set(i, (i & 0xff) as u8)
+    let delta: [7]u8 = [0x80, 0x80, 0x04, 0x80, 0x80, 0x04, 0x80]
+    match apply(base.as_view().as_bytes(), @delta)
+        Ok(out) =>
+            let got: [u8] = out.as_view().as_bytes()
+            let want: [u8] = base.as_view().as_bytes()
+            assert out.len() == 65536, "a zero-sized copy is 0x10000 bytes"
+            assert bytes_eq(got, want), "the copy reproduces the base"
+        Err(_) =>
+            assert false, "zero size means 0x10000"
+    0
+
+[[test]]
+fn test_apply_into_clears_a_filled_buffer() -> i32
+    var out: Vec<u8> = vec_zeroed<u8>(8)
+    let delta: [5]u8 = [3, 3, 0x91, 0, 3]
+    match apply_into("abc".as_bytes(), @delta, @&out)
+        Ok(_) =>
+            assert out.len() == 3, "the buffer holds only the result"
+            assert bytes_eq(out.as_view().as_bytes(), "abc".as_bytes()), "the copy fills it"
+        Err(_) =>
+            assert false, "a well-formed delta applies"
+    0
+
+[[test]]
+fn test_apply_rejects_opcode_zero() -> i32
+    let delta: [3]u8 = [0, 0, 0]
+    match apply("".as_bytes(), @delta)
+        Ok(_) =>
+            assert false, "opcode 0 is refused"
+        Err(e) => match e
+            ZeroOpcode => pass
+            _ =>
+                assert false, "the error names the zero opcode"
+    0
+
+[[test]]
+fn test_apply_rejects_truncated_header() -> i32
+    let delta: [1]u8 = [0x80]
+    match apply("".as_bytes(), @delta)
+        Ok(_) =>
+            assert false, "a truncated varint is refused"
+        Err(e) => match e
+            Truncated => pass
+            _ =>
+                assert false, "the error names truncation"
+    0
+
+[[test]]
+fn test_apply_rejects_truncated_copy_operand() -> i32
+    let delta: [4]u8 = [3, 3, 0x91, 2]
+    match apply("abc".as_bytes(), @delta)
+        Ok(_) =>
+            assert false, "a copy missing its size byte is refused"
+        Err(e) => match e
+            Truncated => pass
+            _ =>
+                assert false, "the error names truncation"
+    0
+
+[[test]]
+fn test_apply_rejects_copy_past_base() -> i32
+    let delta: [5]u8 = [3, 3, 0x91, 2, 3]
+    match apply("abc".as_bytes(), @delta)
+        Ok(_) =>
+            assert false, "a copy past the base is refused"
+        Err(e) => match e
+            CopyPastBase(offset, size) =>
+                assert offset == 2, "the copy starts at 2"
+                assert size == 3, "the copy wants 3 bytes"
+            _ =>
+                assert false, "the error names the copy"
+    0
+
+[[test]]
+fn test_apply_rejects_result_size_mismatch() -> i32
+    let delta: [6]u8 = [0, 5, 3, 'a', 'b', 'c']
+    match apply("".as_bytes(), @delta)
+        Ok(_) =>
+            assert false, "fewer bytes than declared is refused"
+        Err(e) => match e
+            ResultSizeMismatch(declared, produced) =>
+                assert declared == 5, "declared 5"
+                assert produced == 3, "produced 3"
+            _ =>
+                assert false, "the error names the size mismatch"
+    let over: [6]u8 = [0, 2, 3, 'a', 'b', 'c']
+    match apply("".as_bytes(), @over)
+        Ok(_) =>
+            assert false, "more bytes than declared is refused"
+        Err(e) => match e
+            ResultSizeMismatch(declared, produced) =>
+                assert declared == 2, "declared 2"
+                assert produced == 3, "produced 3"
+            _ =>
+                assert false, "the error names the size mismatch"
+    0
+
+[[test]]
+fn test_apply_rejects_insert_past_end() -> i32
+    let delta: [5]u8 = [0, 5, 5, 'a', 'b']
+    match apply("".as_bytes(), @delta)
+        Ok(_) =>
+            assert false, "an insert past the delta is refused"
+        Err(e) => match e
+            InsertPastEnd(length) =>
+                assert length == 5, "the insert claims 5 bytes"
+            _ =>
+                assert false, "the error names the insert"
+    0
+
+[[test]]
+fn test_apply_rejects_result_too_big() -> i32
+    let delta: [6]u8 = [0, 0x80, 0x80, 0x80, 0x80, 0x08]
+    match apply("".as_bytes(), @delta)
+        Ok(_) =>
+            assert false, "a result over the cap is refused"
+        Err(e) => match e
+            ResultTooBig(declared) =>
+                assert declared == MAX_OBJECT_BYTES + 1, "the declared size is reported"
+            _ =>
+                assert false, "the error names the result cap"
+    0
+
+[[test]]
+fn test_apply_rejects_base_size_mismatch() -> i32
+    let delta: [2]u8 = [4, 0]
+    match apply("abc".as_bytes(), @delta)
+        Ok(_) =>
+            assert false, "a wrong base size is refused"
+        Err(e) => match e
+            BaseSizeMismatch(declared, actual) =>
+                assert declared == 4, "declared 4"
+                assert actual == 3, "the base is 3"
+            _ =>
+                assert false, "the error names the base size"
+    0
+
+[[test]]
+fn test_apply_rejects_corrupt_varint() -> i32
+    let delta: [10]u8 = [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01]
+    match apply("".as_bytes(), @delta)
+        Ok(_) =>
+            assert false, "a varint that overflows i64 is refused"
+        Err(e) => match e
+            CorruptVarint => pass
+            _ =>
+                assert false, "the error names the varint"
+    0
+
+[[test]]
+fn test_describe_names_each_failure() -> i32
+    let truncated: DeltaError = DeltaError.Truncated
+    assert truncated.describe().as_view().contains("ends"), "truncation"
+    let varint: DeltaError = DeltaError.CorruptVarint
+    assert varint.describe().as_view().contains("varint"), "the varint"
+    let base_size: DeltaError = DeltaError.BaseSizeMismatch(4, 3)
+    assert base_size.describe().as_view().contains("base"), "the base size"
+    let copy: DeltaError = DeltaError.CopyPastBase(2, 3)
+    assert copy.describe().as_view().contains("copy"), "the copy"
+    let insert: DeltaError = DeltaError.InsertPastEnd(5)
+    assert insert.describe().as_view().contains("insert"), "the insert"
+    let zero: DeltaError = DeltaError.ZeroOpcode
+    assert zero.describe().as_view().contains("zero"), "the zero opcode"
+    let too_big: DeltaError = DeltaError.ResultTooBig(99)
+    assert too_big.describe().as_view().contains("too large"), "the cap"
+    let mismatch: DeltaError = DeltaError.ResultSizeMismatch(5, 3)
+    assert mismatch.describe().as_view().contains("produced"), "the sizes"
+    0
+
+[[test]]
+fn test_create_round_trips_random_pairs() -> i32
+    var r = rng_new(0x9e3779b97f4a7c15)
+    for case in 0..12
+        let base_len: i64 = ((r.next() % 4096) as i64) + 1
+        let base: Vec<u8> = random_bytes(@&r, base_len)
+        var target: Vec<u8> = base.clone()
+        if case % 2 == 1
+            let fresh_len: i64 = ((r.next() % 2048) as i64) + 1
+            target = random_bytes(@&r, fresh_len)
+        let edits: i64 = (r.next() % 8) as i64
+        for e in 0..edits
+            if target.len() > 0
+                let at: i64 = (r.next() % (target.len() as u64)) as i64
+                target.set(at, (r.next() & 0xff) as u8)
+        let base_bytes: [u8] = base.as_view().as_bytes()
+        let target_bytes: [u8] = target.as_view().as_bytes()
+        assert round_trip(base_bytes, target_bytes), "create then apply reproduces the target"
+    0
+
+[[test]]
+fn test_create_round_trips_empty_and_tiny() -> i32
+    assert round_trip("".as_bytes(), "".as_bytes()), "empty to empty"
+    assert round_trip("".as_bytes(), "abc".as_bytes()), "empty to three bytes"
+    assert round_trip("abc".as_bytes(), "".as_bytes()), "three bytes to empty"
+    assert round_trip("a".as_bytes(), "ab".as_bytes()), "one byte to two"
+    let text: [u8] = "abcdefghijklmnop".as_bytes()
+    assert round_trip(text, text), "one window to itself"
+    0
+
+[[test]]
+fn test_create_round_trips_large_offset_and_size() -> i32
+    var r = rng_new(0x2545f4914f6cdd1d)
+    let base: Vec<u8> = random_bytes(@&r, 300000)
+    let target: Vec<u8> = base.slice(70000, 290000)
+    assert target.len() == 220000, "the target is a 220000-byte range"
+    let base_bytes: [u8] = base.as_view().as_bytes()
+    let target_bytes: [u8] = target.as_view().as_bytes()
+    assert round_trip(base_bytes, target_bytes), "offsets and sizes above 0xffff round-trip"
+    0
+
+[[test]]
+fn test_create_uses_copies_for_identical_input() -> i32
+    var base: Vec<u8> = vec_with_cap<u8>(4096)
+    for i in 0..4096
+        base.push(((i * 7) & 0xff) as u8)
+    match create(base.as_view().as_bytes(), base.as_view().as_bytes())
+        Ok(delta) =>
+            assert delta.len() < 4096 / 2, "identical input is a copy, not literals"
+            match apply(base.as_view().as_bytes(), delta.as_view().as_bytes())
+                Ok(out) =>
+                    let got: [u8] = out.as_view().as_bytes()
+                    let want: [u8] = base.as_view().as_bytes()
+                    assert bytes_eq(got, want), "the copy reproduces the base"
+                Err(_) =>
+                    assert false, "the created delta applies"
+        Err(_) =>
+            assert false, "identical input is encodable"
+    0
+
+[[test]]
+fn test_apply_matches_real_git_deltas() -> i32
+    for i in 0..3
+        let base = read_fixture(FIXTURE_BASE[i])
+        let delta = read_fixture(FIXTURE_DELTA[i])
+        let want = read_fixture(FIXTURE_RESULT[i])
+        match apply(base.as_view().as_bytes(), delta.as_view().as_bytes())
+            Ok(out) =>
+                let got: [u8] = out.as_view().as_bytes()
+                let expected: [u8] = want.as_view().as_bytes()
+                assert bytes_eq(got, expected), "git's delta reproduces git's object"
+            Err(_) =>
+                assert false, "a delta from a real git pack applies"
+    0
+
+[[test]]
+fn test_create_round_trips_real_file_pairs() -> i32
+    for i in 0..3
+        let base = read_fixture(FIXTURE_BASE[i])
+        let want = read_fixture(FIXTURE_RESULT[i])
+        let base_bytes: [u8] = base.as_view().as_bytes()
+        let want_bytes: [u8] = want.as_view().as_bytes()
+        assert round_trip(base_bytes, want_bytes), "create then apply reproduces a real revision"
+    0
