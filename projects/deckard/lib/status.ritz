@@ -1,0 +1,1221 @@
+# status: what changed between HEAD, the index and the working tree.
+#
+# The scanner reads `.git/index` and the HEAD commit's tree, then walks the
+# working tree with ritzlib's sorted walker. It reports three kinds of entry:
+# a tracked path's index change (HEAD vs index) and worktree change (index vs
+# worktree), an untracked path, and an ignored path. A status entry owns its
+# path; the report owns its entries. Nothing here formats output: the CLI
+# decides whether an entry is `M`, `R` and how a rename is printed.
+#
+# A changed file is hashed only when its index stat cache no longer matches
+# and the entry is not racily clean, so an unchanged tree costs one lstat per
+# tracked path. Ignore rules are loaded as the walk enters each directory, as
+# git does, and a directory whose own rule excludes it is never entered.
+# Directories are collapsed the way `git status` collapses them unless the
+# caller asks for every path.
+#
+# HEAD is resolved through loose refs. Packed refs and conflicted index
+# stages belong to the refs and merge layers; a stage 0 entry is the only
+# thing compared here, though every stage's path still counts as tracked.
+
+import ritzlib.cmp { Ordering }
+import ritzlib.errno { Errno }
+import ritzlib.fs {
+    file_size,
+    is_dir,
+    lstat,
+    mode_is_dir,
+    mode_is_file,
+    mode_is_link,
+    path_join,
+    read_file,
+    read_link,
+}
+import ritzlib.fs.walk { FileType, Walk, WalkEntry, WalkError }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.os.env { env_get_or }
+import ritzlib.ptr { ptr_read }
+import ritzlib.result { Result }
+import ritzlib.sort { sort_by }
+import ritzlib.span { span_from_strview }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.config { ConfigError, ConfigLevel, ConfigSet, config_set_new }
+import lib.ignore { Ignore, IgnoreOrigin, IgnoreSource, ignore_new }
+import lib.index_snapshot { IndexEntryMeta, parse_index }
+import lib.index_io { IndexError }
+import lib.object.commit { parse_commit }
+import lib.object.id { HashKind, ObjectId }
+import lib.object.object { MAX_OBJECT_BYTES, Object, ObjectError, ObjectKind, hash_object }
+import lib.object.tree { FileMode, TreeEntry, parse_tree }
+import lib.odb.loose { LooseStore }
+import lib.odb.store { ObjectBuf, ObjectStore, OdbError }
+
+# A path before it reaches a tree, an index or the filesystem (DESIGN.md §4).
+pub const MAX_PATH_BYTES: i64 = 4096
+
+# The deepest tree the HEAD walk follows; git's own guard against a hostile
+# tree (DESIGN.md §4).
+pub const MAX_TREE_DEPTH: i64 = 4096
+
+# A symbolic ref chain longer than this is refused (DESIGN.md §4).
+const MAX_SYMREF_DEPTH: i64 = 5
+
+# Canonical git mode bits, as the index and a tree record them.
+const MODE_DIRECTORY: u32 = 0x4000
+const MODE_REGULAR: u32 = 0x81A4
+const MODE_EXECUTABLE: u32 = 0x81ED
+const MODE_SYMLINK: u32 = 0xA000
+const MODE_SUBMODULE: u32 = 0xE000
+
+# Linux `S_IXUSR`: a regular file is executable when this bit is set.
+const S_IXUSR: i32 = 256
+
+# Above this many addition/deletion pairs, git disables rename detection; the
+# exact-ID matches here are bounded the same way.
+const RENAME_PAIR_LIMIT: i64 = 1000000
+
+# What one side of an entry reports.
+pub enum Change
+    Unmodified
+    Added
+    Modified
+    Deleted
+    Renamed
+    TypeChanged
+    Untracked
+    Ignored
+
+# One path's status. `index_change` compares HEAD with the index;
+# `worktree_change` compares the index with the working tree. `old_path` is
+# the source of a staged rename and is meaningful only when the index change
+# is Renamed. An untracked or ignored entry carries that state on both sides.
+pub struct StatusEntry
+    path_text: String
+    index_change: Change
+    worktree_change: Change
+    directory: bool
+    has_rename: bool
+    old_path: String
+
+impl StatusEntry
+    # The worktree-relative path, with `/` separators and no trailing slash.
+    # A directory entry is one collapsed directory, not a file.
+    pub fn path(self: @StatusEntry) -> StrView
+        self.path_text.as_view()
+
+    # The change from HEAD to the index.
+    pub fn index_status(self: @StatusEntry) -> Change
+        self.index_change
+
+    # The change from the index to the working tree.
+    pub fn worktree_status(self: @StatusEntry) -> Change
+        self.worktree_change
+
+    # True when this entry names a directory `git status` collapsed.
+    pub fn is_directory(self: @StatusEntry) -> bool
+        self.directory
+
+    # The old path of a staged rename, or None for any other entry.
+    pub fn rename_from(self: @StatusEntry) -> Option<StrView>
+        if self.has_rename
+            Some(self.old_path.as_view())
+        else
+            None
+
+# What a scan reports and asks for.
+pub struct StatusOptions
+    include_untracked: bool
+    include_ignored: bool
+    untracked_all: bool
+
+impl StatusOptions
+    # `git status`: untracked files in collapsed directories, no ignored ones.
+    pub fn new() -> StatusOptions
+        StatusOptions {
+            include_untracked: true,
+            include_ignored: false,
+            untracked_all: false,
+        }
+
+    # Whether untracked paths are listed at all.
+    pub fn with_untracked(self: StatusOptions, on: bool) -> StatusOptions
+        var next: StatusOptions = self
+        next.include_untracked = on
+        next
+
+    # Whether ignored paths are listed (`git status --ignored`).
+    pub fn with_ignored(self: StatusOptions, on: bool) -> StatusOptions
+        var next: StatusOptions = self
+        next.include_ignored = on
+        next
+
+    # Whether every path below an untracked directory is listed instead of
+    # the directory itself (`-uall`).
+    pub fn with_untracked_all(self: StatusOptions, on: bool) -> StatusOptions
+        var next: StatusOptions = self
+        next.untracked_all = on
+        next
+
+# Why a scan could not finish.
+pub enum StatusError
+    Io(Errno)                       # the filesystem failed
+    Index(IndexError)               # `.git/index` is malformed
+    Object(ObjectError)             # HEAD names a malformed object
+    Odb(OdbError)                   # an object HEAD needs is missing
+    Config(ConfigError)             # `.git/config` is malformed
+    Walk(WalkError)                 # the working tree could not be walked
+    BadHead(String)                 # `.git/HEAD` is neither a ref nor an ID
+    UnknownObjectFormat(String)     # `extensions.objectFormat` is not ours
+    TooLarge(String)                # a file or path over its cap
+    TooDeep(String)                 # a tree deeper than MAX_TREE_DEPTH
+
+impl StatusError
+    # One sentence naming the failure, for a caller's fatal message.
+    pub fn describe(self: StatusError) -> String
+        var out: String = string_new()
+        match self
+            Io(e) =>
+                let text: StrView = e.message()
+                format_into(@&out, "{text}")
+            Index(e) =>
+                let text: String = e.describe()
+                out.push_string(@text)
+            Object(e) =>
+                let text: String = e.describe()
+                out.push_string(@text)
+            Odb(e) =>
+                let text: String = e.describe()
+                out.push_string(@text)
+            Config(e) =>
+                let text: String = e.describe()
+                out.push_string(@text)
+            Walk(e) =>
+                let text: String = e.describe()
+                out.push_string(@text)
+            BadHead(text) =>
+                let view: StrView = text.as_view()
+                format_into(@&out, "bad HEAD: {view}")
+            UnknownObjectFormat(text) =>
+                let view: StrView = text.as_view()
+                format_into(@&out, "unsupported object format `{view}`")
+            TooLarge(path) =>
+                let view: StrView = path.as_view()
+                format_into(@&out, "`{view}` is over the object size cap")
+            TooDeep(path) =>
+                let view: StrView = path.as_view()
+                format_into(@&out, "tree deeper than {MAX_TREE_DEPTH} at `{view}`")
+        out
+
+# A scanned report: tracked changes first, then untracked, then ignored, each
+# group in path order.
+pub struct StatusReport
+    entries: Vec<StatusEntry>
+
+impl StatusReport
+    # How many entries the report holds.
+    pub fn len(self: @StatusReport) -> i64
+        self.entries.len()
+
+    # The entry at `i`, or None past either end.
+    pub fn entry(self: @StatusReport, i: i64) -> Option<@StatusEntry>
+        if i < 0 or i >= self.entries.len()
+            return None
+        Some(@self.entries[i])
+
+impl Drop for StatusReport
+    fn drop(self: @&StatusReport)
+        drop_entries(@&self.entries)
+
+# One path flattened from HEAD's tree.
+struct HeadPath
+    path: String
+    mode: u32
+    id: ObjectId
+
+# A path that HEAD or the index tracks, for excluding worktree paths and for
+# spotting a submodule directory.
+struct TrackedPath
+    path: String
+    mode: u32
+
+# A staged change candidate, before rename detection pairs additions with
+# deletions.
+struct StagedCand
+    path: String
+    id: ObjectId
+    mode: u32
+    change: Change
+
+# A tree whose entries have not been walked yet.
+struct PendingTree
+    prefix: String
+    id: ObjectId
+    depth: i64
+
+# One directory the walk has entered and has not closed.
+struct OpenDir
+    path: String
+    depth: i64
+    untracked_start: i64
+    ignored_start: i64
+    has_tracked: bool
+    has_untracked: bool
+    has_ignored: bool
+
+# Ignore-source text and bases. The Ignore views these Strings, so they must
+# outlive it; each source is its own String, whose buffer does not move when
+# the Vec does.
+struct IgnoreSources
+    texts: Vec<String>
+    bases: Vec<String>
+
+# A scan's working state while the walk is in progress.
+struct Scanner
+    worktree: String
+    options: StatusOptions
+    ignore: Ignore
+    sources: IgnoreSources
+    stack: Vec<OpenDir>
+    untracked: Vec<StatusEntry>
+    ignored: Vec<StatusEntry>
+
+# Sort HEAD's paths by sorting their indices; a HeadPath owns a String and so
+# cannot be moved by the generic sort's value-taking accessors.
+struct HeadOrder
+    paths: @Vec<HeadPath>
+
+fn compare_head_index(context: @&HeadOrder, a: i64, b: i64) -> Ordering
+    let paths: @Vec<HeadPath> = context.paths
+    let first: @HeadPath = @paths[a]
+    let second: @HeadPath = @paths[b]
+    first.path.as_view().cmp(second.path.as_view())
+
+# Move every entry out of `src` into `dst`, leaving `src` empty so its Drop
+# frees only the buffer.
+fn move_entries(src: @&Vec<StatusEntry>, dst: @&Vec<StatusEntry>)
+    let base: *StatusEntry = src.as_ptr()
+    let n: i64 = src.len()
+    var i: i64 = 0
+    while i < n
+        let entry: StatusEntry = ptr_read<StatusEntry>(base + i)
+        dst.push(entry)
+        i += 1
+    src.len = 0
+
+# Drop the entries in a Vec, then leave it empty.
+fn drop_entries(v: @&Vec<StatusEntry>)
+    let base: *StatusEntry = v.as_ptr()
+    let n: i64 = v.len()
+    v.len = 0
+    var i: i64 = 0
+    while i < n
+        let entry: StatusEntry = ptr_read<StatusEntry>(base + i)
+        i += 1
+
+# Remove entries past `keep`, freeing them. For collapsing a directory's
+# already-emitted children into one entry.
+fn truncate_entries(v: @&Vec<StatusEntry>, keep: i64)
+    let base: *StatusEntry = v.as_ptr()
+    var n: i64 = v.len()
+    while n > keep
+        n -= 1
+        let entry: StatusEntry = ptr_read<StatusEntry>(base + n)
+    v.len = keep
+
+fn drop_head_paths(v: @&Vec<HeadPath>)
+    let base: *HeadPath = v.as_ptr()
+    let n: i64 = v.len()
+    v.len = 0
+    var i: i64 = 0
+    while i < n
+        let item: HeadPath = ptr_read<HeadPath>(base + i)
+        i += 1
+
+fn drop_index_paths(v: @&Vec<IndexEntryMeta>)
+    let base: *IndexEntryMeta = v.as_ptr()
+    let n: i64 = v.len()
+    v.len = 0
+    var i: i64 = 0
+    while i < n
+        let item: IndexEntryMeta = ptr_read<IndexEntryMeta>(base + i)
+        i += 1
+
+fn drop_tracked(v: @&Vec<TrackedPath>)
+    let base: *TrackedPath = v.as_ptr()
+    let n: i64 = v.len()
+    v.len = 0
+    var i: i64 = 0
+    while i < n
+        let item: TrackedPath = ptr_read<TrackedPath>(base + i)
+        i += 1
+
+fn drop_cands(v: @&Vec<StagedCand>)
+    let base: *StagedCand = v.as_ptr()
+    let n: i64 = v.len()
+    v.len = 0
+    var i: i64 = 0
+    while i < n
+        let item: StagedCand = ptr_read<StagedCand>(base + i)
+        i += 1
+
+fn drop_pending_trees(v: @&Vec<PendingTree>, from: i64)
+    let base: *PendingTree = v.as_ptr()
+    var n: i64 = v.len()
+    while n > from
+        n -= 1
+        let item: PendingTree = ptr_read<PendingTree>(base + n)
+    v.len = from
+
+fn drop_strings(v: @&Vec<String>)
+    let base: *String = v.as_ptr()
+    let n: i64 = v.len()
+    v.len = 0
+    var i: i64 = 0
+    while i < n
+        let item: String = ptr_read<String>(base + i)
+        i += 1
+
+fn drop_frames(v: @&Vec<OpenDir>)
+    while not v.is_empty()
+        let frame: OpenDir = v.pop()
+
+impl Drop for IgnoreSources
+    fn drop(self: @&IgnoreSources)
+        drop_strings(@&self.texts)
+        drop_strings(@&self.bases)
+
+# The canonical mode bits a tree entry records.
+fn mode_bits(mode: FileMode) -> u32
+    mode as u32
+
+# The kind of thing a canonical mode names.
+enum ModeClass
+    Regular
+    Symlink
+    Directory
+    Submodule
+    Other
+
+fn mode_class(mode: u32) -> ModeClass
+    if mode == MODE_DIRECTORY
+        return ModeClass.Directory
+    if mode == MODE_SUBMODULE
+        return ModeClass.Submodule
+    if mode == MODE_SYMLINK
+        return ModeClass.Symlink
+    if mode == MODE_REGULAR or mode == MODE_EXECUTABLE
+        return ModeClass.Regular
+    ModeClass.Other
+
+fn is_executable(mode: u32) -> bool
+    mode == MODE_EXECUTABLE
+
+# The ModeClass of a worktree lstat mode.
+fn stat_class(st_mode: i32) -> ModeClass
+    if mode_is_dir(st_mode)
+        return ModeClass.Directory
+    if mode_is_link(st_mode)
+        return ModeClass.Symlink
+    if mode_is_file(st_mode)
+        return ModeClass.Regular
+    ModeClass.Other
+
+# Join a worktree-relative directory with a name, with no leading separator.
+fn join_rel(prefix: StrView, name: StrView) -> String
+    var out: String = string_from(prefix)
+    if out.len() > 0
+        out.push('/' as u8)
+    out.push_str(name)
+    out
+
+# True when `want` is one of the sorted paths. The caller keeps `paths` sorted.
+fn find_tracked(paths: @Vec<TrackedPath>, want: StrView) -> Option<@TrackedPath>
+    var lo: i64 = 0
+    var hi: i64 = paths.len()
+    while lo < hi
+        let mid: i64 = lo + (hi - lo) / 2
+        let item: @TrackedPath = @paths[mid]
+        match item.path.as_view().cmp(want)
+            Ordering.Less => lo = mid + 1
+            Ordering.Greater => hi = mid
+            Ordering.Equal => return Some(item)
+    None
+
+fn status_entry(
+    path: StrView,
+    index_change: Change,
+    worktree_change: Change,
+    directory: bool,
+    has_rename: bool,
+    old_path: StrView
+) -> StatusEntry
+    StatusEntry {
+        path_text: string_from(path),
+        index_change: index_change,
+        worktree_change: worktree_change,
+        directory: directory,
+        has_rename: has_rename,
+        old_path: string_from(old_path),
+    }
+
+# The repository's config, or an empty set when there is no `.git/config`.
+fn load_repo_config(git_dir: StrView) -> Result<ConfigSet, StatusError>
+    var set: ConfigSet = config_set_new()
+    let path: String = path_join(git_dir, "config")
+    match set.load_optional(ConfigLevel.Repo, path.as_view())
+        Ok(_) => Ok(set)
+        Err(e) => Err(StatusError.Config(e))
+
+# The hash kind `extensions.objectFormat` names; SHA-1 when it is absent.
+fn read_hash_kind(config: @ConfigSet) -> Result<HashKind, StatusError>
+    match config.get_string("extensions.objectFormat")
+        Some(value) =>
+            if value.eq("sha256")
+                Ok(HashKind.Sha256)
+            else if value.eq("sha1")
+                Ok(HashKind.Sha1)
+            else
+                Err(StatusError.UnknownObjectFormat(string_from(value)))
+        None => Ok(HashKind.Sha1)
+
+# The index's entries, every stage, or an empty list when the file is absent.
+fn load_index(
+    git_dir: StrView,
+    kind: HashKind
+) -> Result<Vec<IndexEntryMeta>, StatusError>
+    let path: String = path_join(git_dir, "index")
+    let text: String = match read_file(path.as_view())
+        Ok(t) => t
+        Err(e) =>
+            match e
+                Errno.NoEnt => return Ok(vec_new<IndexEntryMeta>())
+                _ => return Err(StatusError.Io(e))
+    match parse_index(span_from_strview(text.as_view()), kind)
+        Ok(entries) => Ok(entries)
+        Err(e) => Err(StatusError.Index(e))
+
+# Resolve HEAD to a commit ID, or None for an unborn branch. Packed refs are
+# the refs layer's job; a missing loose ref reads as unborn here.
+fn read_head(git_dir: StrView, kind: HashKind) -> Result<Option<ObjectId>, StatusError>
+    let head_path: String = path_join(git_dir, "HEAD")
+    let text: String = match read_file(head_path.as_view())
+        Ok(t) => t
+        Err(e) =>
+            match e
+                Errno.NoEnt => return Ok(None)
+                _ => return Err(StatusError.Io(e))
+    var value: StrView = text.as_view().trim()
+    var depth: i64 = 0
+    while depth < MAX_SYMREF_DEPTH
+        if value.starts_with("ref: ")
+            let ref_name: StrView = value.skip(5).trim()
+            let ref_path: String = path_join(git_dir, ref_name)
+            let target: String = match read_file(ref_path.as_view())
+                Ok(t) => t
+                Err(e) =>
+                    match e
+                        Errno.NoEnt => return Ok(None)
+                        _ => return Err(StatusError.Io(e))
+            value = target.as_view().trim()
+            depth += 1
+        else
+            return match ObjectId.parse(value)
+                Ok(id) =>
+                    if id.kind() == kind
+                        Ok(Some(id))
+                    else
+                        Err(StatusError.BadHead(string_from(value)))
+                Err(_) => Err(StatusError.BadHead(string_from(value)))
+    Err(StatusError.BadHead(string_from(value)))
+
+# Every non-directory path in the tree `root` names, flattened and sorted.
+fn flatten_tree(
+    store: @LooseStore,
+    root: ObjectId,
+    kind: HashKind
+) -> Result<Vec<HeadPath>, StatusError>
+    var out: Vec<HeadPath> = vec_new<HeadPath>()
+    var queue: Vec<PendingTree> = vec_new<PendingTree>()
+    queue.push(PendingTree { prefix: string_new(), id: root, depth: 0 })
+    var buf: ObjectBuf = ObjectBuf.new()
+    var at: i64 = 0
+    while at < queue.len()
+        let base: *PendingTree = queue.as_ptr()
+        let item: PendingTree = ptr_read<PendingTree>(base + at)
+        let id: ObjectId = item.id
+        let depth: i64 = item.depth
+        let prefix: String = item.prefix
+        at += 1
+
+        let object: Object = match store.read(id, @&buf)
+            Ok(o) => o
+            Err(e) =>
+                drop_pending_trees(@&queue, at)
+                drop_head_paths(@&out)
+                return Err(StatusError.Odb(e))
+        if object.kind() != ObjectKind.Tree
+            drop_pending_trees(@&queue, at)
+            drop_head_paths(@&out)
+            return Err(StatusError.Object(ObjectError.MissingHeader("tree")))
+        let tree = match parse_tree(object.body(), kind)
+            Ok(t) => t
+            Err(e) =>
+                drop_pending_trees(@&queue, at)
+                drop_head_paths(@&out)
+                return Err(StatusError.Object(e))
+
+        var i: i64 = 0
+        while i < tree.count()
+            let entry: @TreeEntry = match tree.get(i)
+                Some(e) => e
+                None => break
+            let path: String = join_rel(prefix.as_view(), entry.name())
+            if path.len() > MAX_PATH_BYTES
+                drop_pending_trees(@&queue, at)
+                drop_head_paths(@&out)
+                return Err(StatusError.TooLarge(path))
+            let mode: u32 = mode_bits(entry.mode())
+            if mode_class(mode) == ModeClass.Directory
+                if depth + 1 > MAX_TREE_DEPTH
+                    drop_pending_trees(@&queue, at)
+                    drop_head_paths(@&out)
+                    return Err(StatusError.TooDeep(path))
+                queue.push(PendingTree { prefix: path, id: entry.id(), depth: depth + 1 })
+            else
+                out.push(HeadPath { path: path, mode: mode, id: entry.id() })
+            i += 1
+
+    var indices: Vec<i64> = vec_new<i64>()
+    for i in 0..out.len()
+        indices.push(i)
+    var order: HeadOrder = HeadOrder { paths: @out }
+    sort_by<i64, HeadOrder>(@&indices, @&order, compare_head_index)
+
+    var ordered: Vec<HeadPath> = vec_new<HeadPath>()
+    let base: *HeadPath = out.as_ptr()
+    for i in 0..indices.len()
+        let item: HeadPath = ptr_read<HeadPath>(base + indices[i])
+        ordered.push(item)
+    out.len = 0
+    drop_pending_trees(@&queue, queue.len())
+    Ok(ordered)
+
+# Merge HEAD's paths with every index path into the tracked set, index side
+# winning on a path both have.
+fn merge_tracked(head: @Vec<HeadPath>, index: @Vec<IndexEntryMeta>) -> Vec<TrackedPath>
+    var out: Vec<TrackedPath> = vec_new<TrackedPath>()
+    var i: i64 = 0
+    var j: i64 = 0
+    while i < head.len() and j < index.len()
+        let h: @HeadPath = @head[i]
+        let x: @IndexEntryMeta = @index[j]
+        match h.path.as_view().cmp(x.path.as_view())
+            Ordering.Less =>
+                out.push(TrackedPath { path: string_from(h.path.as_view()), mode: h.mode })
+                i += 1
+            Ordering.Greater =>
+                out.push(TrackedPath { path: string_from(x.path.as_view()), mode: x.mode })
+                j += 1
+            Ordering.Equal =>
+                out.push(TrackedPath { path: string_from(x.path.as_view()), mode: x.mode })
+                i += 1
+                j += 1
+    while i < head.len()
+        let h: @HeadPath = @head[i]
+        out.push(TrackedPath { path: string_from(h.path.as_view()), mode: h.mode })
+        i += 1
+    while j < index.len()
+        let x: @IndexEntryMeta = @index[j]
+        out.push(TrackedPath { path: string_from(x.path.as_view()), mode: x.mode })
+        j += 1
+    out
+
+# HEAD vs index, stage 0 only. The result is in path order.
+fn staged_candidates(head: @Vec<HeadPath>, index: @Vec<IndexEntryMeta>) -> Vec<StagedCand>
+    var out: Vec<StagedCand> = vec_new<StagedCand>()
+    var i: i64 = 0
+    var j: i64 = 0
+    while i < head.len() and j < index.len()
+        let h: @HeadPath = @head[i]
+        let x: @IndexEntryMeta = @index[j]
+        match h.path.as_view().cmp(x.path.as_view())
+            Ordering.Less =>
+                out.push(StagedCand {
+                    path: string_from(h.path.as_view()),
+                    id: h.id,
+                    mode: h.mode,
+                    change: Change.Deleted,
+                })
+                i += 1
+            Ordering.Greater =>
+                if x.stage == 0
+                    out.push(StagedCand {
+                        path: string_from(x.path.as_view()),
+                        id: x.id,
+                        mode: x.mode,
+                        change: Change.Added,
+                    })
+                j += 1
+            Ordering.Equal =>
+                if x.stage != 0
+                    j += 1
+                else
+                    if h.id.same(x.id) and h.mode == x.mode
+                        pass
+                    else if mode_class(h.mode) != mode_class(x.mode)
+                        out.push(StagedCand {
+                            path: string_from(x.path.as_view()),
+                            id: x.id,
+                            mode: x.mode,
+                            change: Change.TypeChanged,
+                        })
+                    else
+                        out.push(StagedCand {
+                            path: string_from(x.path.as_view()),
+                            id: x.id,
+                            mode: x.mode,
+                            change: Change.Modified,
+                        })
+                    i += 1
+                    j += 1
+    while i < head.len()
+        let h: @HeadPath = @head[i]
+        out.push(StagedCand {
+            path: string_from(h.path.as_view()),
+            id: h.id,
+            mode: h.mode,
+            change: Change.Deleted,
+        })
+        i += 1
+    while j < index.len()
+        let x: @IndexEntryMeta = @index[j]
+        if x.stage == 0
+            out.push(StagedCand {
+                path: string_from(x.path.as_view()),
+                id: x.id,
+                mode: x.mode,
+                change: Change.Added,
+            })
+        j += 1
+    out
+
+# Pair each staged deletion with an addition of the same blob, exact renames
+# only. Fills `paired_delete` for the deletions and `rename_old` with the old
+# path at the addition's index.
+fn detect_renames(
+    cands: @Vec<StagedCand>,
+    paired_delete: @&Vec<bool>,
+    rename_old: @&Vec<String>
+)
+    var adds: i64 = 0
+    var deletes: i64 = 0
+    for i in 0..cands.len()
+        let cand: @StagedCand = @cands[i]
+        if cand.change == Change.Added
+            adds += 1
+        else if cand.change == Change.Deleted
+            deletes += 1
+    if adds == 0 or deletes == 0 or adds * deletes > RENAME_PAIR_LIMIT
+        return
+
+    var i: i64 = 0
+    while i < cands.len()
+        let gone: @StagedCand = @cands[i]
+        if gone.change == Change.Deleted
+            var j: i64 = 0
+            while j < cands.len()
+                let made: @StagedCand = @cands[j]
+                if made.change == Change.Added and not paired_delete[j]
+                    if made.id.same(gone.id)
+                        paired_delete.set(j, true)
+                        rename_old.set(j, string_from(gone.path.as_view()))
+                        break
+                j += 1
+        i += 1
+
+# True when the index stat cache can be trusted for the file. A cache that
+# matches but was written no later than the file is racily clean, so its
+# content is hashed too.
+fn stat_trusty(
+    entry: @IndexEntryMeta,
+    mtime: i64,
+    mtime_ns: i64,
+    size: i64,
+    ino: i64,
+    dev: i64,
+    index_mtime_s: i64
+) -> bool
+    if mtime != entry.mtime_s as i64
+        return false
+    if mtime_ns != entry.mtime_ns as i64
+        return false
+    if size != entry.size as i64
+        return false
+    if ino != entry.ino as i64
+        return false
+    if dev != entry.dev as i64
+        return false
+    (entry.mtime_s as i64) < index_mtime_s
+
+# The blob ID of a regular file's content, refusing a file over the cap.
+fn hash_file(kind: HashKind, path: StrView) -> Result<ObjectId, StatusError>
+    match file_size(path)
+        Ok(size) =>
+            if size > MAX_OBJECT_BYTES
+                return Err(StatusError.TooLarge(string_from(path)))
+        Err(e) => return Err(StatusError.Io(e))
+    let content: String = match read_file(path)
+        Ok(t) => t
+        Err(e) => return Err(StatusError.Io(e))
+    match hash_object(kind, ObjectKind.Blob, span_from_strview(content.as_view()))
+        Ok(id) => Ok(id)
+        Err(e) => Err(StatusError.Object(e))
+
+# The worktree change for one stage 0 index entry.
+fn worktree_change(
+    kind: HashKind,
+    worktree: StrView,
+    entry: @IndexEntryMeta,
+    index_mtime_s: i64
+) -> Result<Change, StatusError>
+    let full: String = path_join(worktree, entry.path.as_view())
+    let found = match lstat(full.as_view())
+        Ok(st) => st
+        Err(e) =>
+            match e
+                Errno.NoEnt => return Ok(Change.Deleted)
+                _ => return Err(StatusError.Io(e))
+    let index_class: ModeClass = mode_class(entry.mode)
+    let work_class: ModeClass = stat_class(found.st_mode)
+    if index_class == ModeClass.Submodule and work_class == ModeClass.Directory
+        return Ok(Change.Unmodified)
+    if index_class != work_class
+        return Ok(Change.TypeChanged)
+
+    match index_class
+        ModeClass.Regular =>
+            let index_exec: bool = is_executable(entry.mode)
+            let work_exec: bool = (found.st_mode & S_IXUSR) != 0
+            if index_exec != work_exec
+                return Ok(Change.Modified)
+            let trusty: bool = stat_trusty(entry, found.st_mtime, found.st_mtime_ns,
+                found.st_size, found.st_ino, found.st_dev, index_mtime_s)
+            if trusty
+                return Ok(Change.Unmodified)
+            let id: ObjectId = hash_file(kind, full.as_view())?
+            if id.same(entry.id)
+                Ok(Change.Unmodified)
+            else
+                Ok(Change.Modified)
+        ModeClass.Symlink =>
+            let trusty: bool = stat_trusty(entry, found.st_mtime, found.st_mtime_ns,
+                found.st_size, found.st_ino, found.st_dev, index_mtime_s)
+            if trusty
+                return Ok(Change.Unmodified)
+            let target: String = match read_link(full.as_view())
+                Ok(t) => t
+                Err(e) => return Err(StatusError.Io(e))
+            let id: ObjectId = match hash_object(kind, ObjectKind.Blob,
+                span_from_strview(target.as_view()))
+                Ok(v) => v
+                Err(e) => return Err(StatusError.Object(e))
+            if id.same(entry.id)
+                Ok(Change.Unmodified)
+            else
+                Ok(Change.Modified)
+        ModeClass.Submodule =>
+            Ok(Change.Unmodified)
+        ModeClass.Directory =>
+            Ok(Change.Unmodified)
+        ModeClass.Other =>
+            let trusty: bool = stat_trusty(entry, found.st_mtime, found.st_mtime_ns,
+                found.st_size, found.st_ino, found.st_dev, index_mtime_s)
+            if trusty
+                Ok(Change.Unmodified)
+            else
+                Ok(Change.Modified)
+
+# Index vs worktree, in index order (stage 0 only).
+fn unstaged_entries(
+    kind: HashKind,
+    worktree: StrView,
+    index: @Vec<IndexEntryMeta>,
+    index_mtime_s: i64
+) -> Result<Vec<StatusEntry>, StatusError>
+    var out: Vec<StatusEntry> = vec_new<StatusEntry>()
+    var i: i64 = 0
+    while i < index.len()
+        let entry: @IndexEntryMeta = @index[i]
+        if entry.stage == 0
+            match worktree_change(kind, worktree, entry, index_mtime_s)
+                Ok(change) =>
+                    if change != Change.Unmodified
+                        out.push(status_entry(entry.path.as_view(), Change.Unmodified,
+                            change, false, false, ""))
+                Err(e) =>
+                    drop_entries(@&out)
+                    return Err(e)
+        i += 1
+    Ok(out)
+
+fn ignore_sources_new() -> IgnoreSources
+    IgnoreSources { texts: vec_new<String>(), bases: vec_new<String>() }
+
+fn scanner_new(worktree: StrView, options: StatusOptions) -> Scanner
+    Scanner {
+        worktree: string_from(worktree),
+        options: options,
+        ignore: ignore_new(),
+        sources: ignore_sources_new(),
+        stack: vec_new<OpenDir>(),
+        untracked: vec_new<StatusEntry>(),
+        ignored: vec_new<StatusEntry>(),
+    }
+
+impl Scanner
+    # Add one pattern file. Its text and base are copied into the scanner so the
+    # Ignore's views stay valid for the whole walk.
+    fn scanner_add_ignore(
+        self: @&Scanner,
+        origin: IgnoreOrigin,
+        base: StrView,
+        text: StrView
+    )
+        self.sources.texts.push(string_from(text))
+        self.sources.bases.push(string_from(base))
+        let ti: i64 = self.sources.texts.len() - 1
+        let bi: i64 = self.sources.bases.len() - 1
+        let text_owner: @String = @self.sources.texts[ti]
+        let base_owner: @String = @self.sources.bases[bi]
+        self.ignore.add_source(IgnoreSource {
+            origin: origin,
+            base: base_owner.as_view(),
+            text: text_owner.as_view(),
+        })
+
+    # Read `path` as a pattern file; a missing file is not an error.
+    fn scanner_load_file(
+        self: @&Scanner,
+        path: StrView,
+        origin: IgnoreOrigin,
+        base: StrView
+    ) -> Result<(), StatusError>
+        match read_file(path)
+            Ok(text) => self.scanner_add_ignore(origin, base, text.as_view())
+            Err(e) =>
+                match e
+                    Errno.NoEnt => pass
+                    _ => return Err(StatusError.Io(e))
+        Ok(())
+
+    fn scanner_push_dir(self: @&Scanner, path: StrView, depth: i64)
+        self.stack.push(OpenDir {
+            path: string_from(path),
+            depth: depth,
+            untracked_start: self.untracked.len(),
+            ignored_start: self.ignored.len(),
+            has_tracked: false,
+            has_untracked: false,
+            has_ignored: false,
+        })
+
+    # Read the `.gitignore` of the directory just entered.
+    fn scanner_load_gitignore(self: @&Scanner, rel: StrView) -> Result<(), StatusError>
+        let dir: String = path_join(self.worktree.as_view(), rel)
+        let path: String = path_join(dir.as_view(), ".gitignore")
+        self.scanner_load_file(path.as_view(), IgnoreOrigin.Directory, rel)
+
+    # OR one flag into the directory on top of the stack.
+    fn scanner_mark(self: @&Scanner, tracked: bool, untracked: bool, ignored: bool)
+        if self.stack.is_empty()
+            return
+        var top: OpenDir = self.stack.pop()
+        if tracked
+            top.has_tracked = true
+        if untracked
+            top.has_untracked = true
+        if ignored
+            top.has_ignored = true
+        self.stack.push(top)
+
+    # Close the top directory, collapsing its entries when git would.
+    fn scanner_close_dir(self: @&Scanner)
+        if self.stack.is_empty()
+            return
+        let frame: OpenDir = self.stack.pop()
+        let top_path: StrView = frame.path.as_view()
+        if top_path.len() > 0
+            let collapse_untracked: bool = self.options.include_untracked and
+                not self.options.untracked_all and
+                frame.has_untracked and
+                not frame.has_tracked
+            if collapse_untracked
+                truncate_entries(@&self.untracked, frame.untracked_start)
+                self.untracked.push(status_entry(
+                    top_path, Change.Untracked, Change.Untracked, true, false, ""))
+            let collapse_ignored: bool = self.options.include_ignored and
+                not self.options.untracked_all and
+                frame.has_ignored and
+                not frame.has_untracked and
+                not frame.has_tracked
+            if collapse_ignored
+                truncate_entries(@&self.ignored, frame.ignored_start)
+                self.ignored.push(status_entry(
+                    top_path, Change.Ignored, Change.Ignored, true, false, ""))
+        if not self.stack.is_empty()
+            var parent: OpenDir = self.stack.pop()
+            if frame.has_tracked
+                parent.has_tracked = true
+            if frame.has_untracked
+                parent.has_untracked = true
+            if frame.has_ignored
+                parent.has_ignored = true
+            self.stack.push(parent)
+
+    # Close every directory at or below `depth`; a new entry at `depth` is a
+    # child of the nearest shallower one.
+    fn scanner_close_above(self: @&Scanner, depth: i64)
+        while not self.stack.is_empty()
+            let top: @OpenDir = @self.stack[self.stack.len() - 1]
+            if top.depth < depth
+                break
+            self.scanner_close_dir()
+
+    # Classify one walk entry. `walk` is borrowed for pruning.
+    fn scanner_visit(
+        self: @&Scanner,
+        walk: @&Walk,
+        entry: @WalkEntry,
+        tracked: @Vec<TrackedPath>
+    ) -> Result<(), StatusError>
+        let depth: i64 = entry.depth
+        self.scanner_close_above(depth)
+        let rel: StrView = entry.rel_path.as_view()
+
+        if rel.eq(".git")
+            if entry.kind == FileType.Dir
+                walk.skip_current_dir()
+            return Ok(())
+
+        match find_tracked(tracked, rel)
+            Some(known) =>
+                if entry.kind == FileType.Dir and mode_class(known.mode) == ModeClass.Submodule
+                    # A submodule is one tracked path; its tree is another repo's.
+                    walk.skip_current_dir()
+                self.scanner_mark(true, false, false)
+                return Ok(())
+            None => pass
+
+        if entry.kind == FileType.Dir
+            if self.ignore.is_ignored(rel, true)
+                if self.options.include_ignored and not self.options.untracked_all
+                    self.ignored.push(status_entry(
+                        rel, Change.Ignored, Change.Ignored, true, false, ""))
+                    self.scanner_mark(false, false, true)
+                walk.skip_current_dir()
+                return Ok(())
+            self.scanner_push_dir(rel, depth)
+            self.scanner_load_gitignore(rel)?
+            return Ok(())
+        if self.ignore.is_ignored(rel, false)
+            self.scanner_mark(false, false, true)
+            if self.options.include_ignored
+                self.ignored.push(status_entry(
+                    rel, Change.Ignored, Change.Ignored, false, false, ""))
+            return Ok(())
+        self.scanner_mark(false, true, false)
+        if self.options.include_untracked
+            self.untracked.push(status_entry(
+                rel, Change.Untracked, Change.Untracked, false, false, ""))
+        Ok(())
+
+    # Walk the working tree, filling the scanner's untracked and ignored lists.
+    fn scanner_walk(
+        self: @&Scanner,
+        walk: @&Walk,
+        tracked: @Vec<TrackedPath>
+    ) -> Result<(), StatusError>
+        loop
+            match walk.next()
+                Some(result) =>
+                    match result
+                        Ok(entry) => self.scanner_visit(walk, @entry, tracked)?
+                        Err(e) =>
+                            drop_frames(@&self.stack)
+                            return Err(StatusError.Walk(e))
+                None => break
+        while not self.stack.is_empty()
+            self.scanner_close_dir()
+        Ok(())
+
+    # Load the excludes files in git's precedence order: global, info. The root
+    # `.gitignore` is added after these, so it wins.
+    fn scanner_load_excludes(
+        self: @&Scanner,
+        git_dir: StrView,
+        config: @ConfigSet
+    ) -> Result<(), StatusError>
+        let global_path: String = match config.get_string("core.excludesFile")
+            Some(value) => expand_home(value)
+            None => default_global_ignore()
+        if global_path.len() > 0
+            self.scanner_load_file(global_path.as_view(), IgnoreOrigin.Global, "")?
+        let info: String = path_join(git_dir, "info/exclude")
+        self.scanner_load_file(info.as_view(), IgnoreOrigin.Info, "")?
+        Ok(())
+
+# The default global excludes file, when the repository config names none.
+fn default_global_ignore() -> String
+    let xdg: StrView = env_get_or("XDG_CONFIG_HOME", "")
+    if xdg.len() > 0
+        return path_join(xdg, "git/ignore")
+    let home: StrView = env_get_or("HOME", "")
+    if home.len() > 0
+        return path_join(home, ".config/git/ignore")
+    string_new()
+
+fn expand_home(path: StrView) -> String
+    if path.starts_with("~/")
+        let home: StrView = env_get_or("HOME", "")
+        if home.len() > 0
+            return path_join(home, path.skip(2))
+    string_from(path)
+
+fn take_entry(v: @&Vec<StatusEntry>, at: i64) -> StatusEntry
+    let base: *StatusEntry = v.as_ptr()
+    ptr_read<StatusEntry>(base + at)
+
+fn move_one(src: @&Vec<StatusEntry>, at: i64, dst: @&Vec<StatusEntry>)
+    dst.push(take_entry(src, at))
+
+# The working tree and the index compare as one sorted list of tracked
+# entries, with a path in both groups carrying both changes.
+fn merge_tracked_changes(
+    staged: @&Vec<StatusEntry>,
+    unstaged: @&Vec<StatusEntry>
+) -> Vec<StatusEntry>
+    var out: Vec<StatusEntry> = vec_new<StatusEntry>()
+    var i: i64 = 0
+    var j: i64 = 0
+    while i < staged.len() and j < unstaged.len()
+        let a: @StatusEntry = @staged[i]
+        let b: @StatusEntry = @unstaged[j]
+        match a.path().cmp(b.path())
+            Ordering.Less =>
+                move_one(staged, i, @&out)
+                i += 1
+            Ordering.Greater =>
+                move_one(unstaged, j, @&out)
+                j += 1
+            Ordering.Equal =>
+                let first: StatusEntry = take_entry(staged, i)
+                let second: StatusEntry = take_entry(unstaged, j)
+                out.push(StatusEntry {
+                    path_text: first.path_text,
+                    index_change: first.index_change,
+                    worktree_change: second.worktree_change,
+                    directory: first.directory,
+                    has_rename: first.has_rename,
+                    old_path: first.old_path,
+                })
+                i += 1
+                j += 1
+    while i < staged.len()
+        move_one(staged, i, @&out)
+        i += 1
+    while j < unstaged.len()
+        move_one(unstaged, j, @&out)
+        j += 1
+    staged.len = 0
+    unstaged.len = 0
+    out
+
+# Scan the repository whose `.git` directory is `git_dir` and whose working
+# tree root is `worktree`. The report owns every path it names.
+pub fn scan(
+    git_dir: StrView,
+    worktree: StrView,
+    options: StatusOptions
+) -> Result<StatusReport, StatusError>
+    let config: ConfigSet = load_repo_config(git_dir)?
+    let kind: HashKind = read_hash_kind(@config)?
+    let head_id: Option<ObjectId> = read_head(git_dir, kind)?
+
+    let store: LooseStore = match LooseStore.open(git_dir, kind)
+        Ok(s) => s
+        Err(e) => return Err(StatusError.Odb(e))
+
+    var head_paths: Vec<HeadPath> = vec_new<HeadPath>()
+    defer drop_head_paths(@&head_paths)
+    match head_id
+        Some(id) =>
+            head_paths = flatten_tree(@store, id, kind)?
+        None => pass
+
+    let index_list: Vec<IndexEntryMeta> = load_index(git_dir, kind)?
+    defer drop_index_paths(@&index_list)
+
+    let tracked: Vec<TrackedPath> = merge_tracked(@head_paths, @index_list)
+    defer drop_tracked(@&tracked)
+
+    # Staged changes, exact renames paired.
+    var cands: Vec<StagedCand> = staged_candidates(@head_paths, @index_list)
+    defer drop_cands(@&cands)
+    var paired_delete: Vec<bool> = vec_new<bool>()
+    var rename_old: Vec<String> = vec_new<String>()
+    defer drop_strings(@&rename_old)
+    for i in 0..cands.len()
+        paired_delete.push(false)
+        rename_old.push(string_new())
+    detect_renames(@cands, @&paired_delete, @&rename_old)
+
+    var staged: Vec<StatusEntry> = vec_new<StatusEntry>()
+    defer drop_entries(@&staged)
+    for i in 0..cands.len()
+        let cand: @StagedCand = @cands[i]
+        if cand.change == Change.Deleted and paired_delete[i]
+            continue
+        var change: Change = cand.change
+        var has_rename: bool = false
+        var old: StrView = ""
+        if cand.change == Change.Added
+            let old_owner: @String = @rename_old[i]
+            if old_owner.len() > 0
+                change = Change.Renamed
+                has_rename = true
+                old = old_owner.as_view()
+        staged.push(status_entry(cand.path.as_view(), change, Change.Unmodified,
+            false, has_rename, old))
+
+    let index_path_text: String = path_join(git_dir, "index")
+    let index_mtime_s: i64 = match lstat(index_path_text.as_view())
+        Ok(st) => st.st_mtime
+        Err(_) => 0
+    let unstaged: Vec<StatusEntry> = unstaged_entries(kind, worktree, @index_list, index_mtime_s)?
+    defer drop_entries(@&unstaged)
+
+    let tracked_changes: Vec<StatusEntry> = merge_tracked_changes(@&staged, @&unstaged)
+    defer drop_entries(@&tracked_changes)
+
+    var scanner: Scanner = scanner_new(worktree, options)
+    defer drop_entries(@&scanner.untracked)
+    defer drop_entries(@&scanner.ignored)
+    defer drop_frames(@&scanner.stack)
+    defer drop_strings(@&scanner.sources.texts)
+    defer drop_strings(@&scanner.sources.bases)
+
+    scanner.scanner_push_dir("", 0)
+    scanner.scanner_load_excludes(git_dir, @config)?
+    scanner.scanner_load_gitignore("")?
+
+    var walk: Walk = Walk.new(worktree)
+    scanner.scanner_walk(@&walk, @tracked)?
+
+    var entries: Vec<StatusEntry> = vec_new<StatusEntry>()
+    move_entries(@&tracked_changes, @&entries)
+    move_entries(@&scanner.untracked, @&entries)
+    move_entries(@&scanner.ignored, @&entries)
+    Ok(StatusReport { entries: entries })
