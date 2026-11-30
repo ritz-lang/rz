@@ -1,0 +1,346 @@
+# rythoz/compile_bind.ritz - the compiler's pre-pass over a tree.
+#
+# Before emitting anything the compiler needs two facts the symbol table does
+# not record: which symbol-table block each nested definition node opened,
+# and how many temporaries each block's lowering asks for, so a function's
+# temporaries can be reserved among its varnames before its cells. The walk
+# follows the symbol table's own visit order so the child cursors line up.
+
+import ritzlib.hashmap { HashMapI64, hashmap_i64_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+import lib.ast { Ast, MAX_NEST_DEPTH, Node, NodeId, Seq }
+import lib.compile_error { CompileError, items_of }
+import lib.symtable { Scope, ScopeId, ScopeKind, SymTable }
+
+# What the pre-pass learned about one tree.
+pub struct Bindings
+    scopes: HashMapI64          # definition node -> its symbol-table block
+    temp_counts: HashMapI64     # symbol-table block -> temporaries it needs
+
+# Walk the module at `root`, which `table` analysed.
+pub fn bindings_for(ast: @&Ast, table: @&SymTable, root: NodeId) -> Result<Bindings, CompileError>
+    var bindings: Bindings = Bindings {
+        scopes: hashmap_i64_new(),
+        temp_counts: hashmap_i64_new()
+    }
+    var cursors: HashMapI64 = hashmap_i64_new()
+    bindings.walk_bind(ast, table, root, table.root(), @&cursors, 1)?
+    Ok(bindings)
+
+impl Bindings
+    # The symbol-table block the definition `node` opened, or None.
+    pub fn scope_of(self: @Bindings, node: NodeId) -> Option<ScopeId>
+        match self.scopes.get(node.index())
+            Some(index) => Some(ScopeId { index: index })
+            None => None
+
+    # The temporaries the block `scope`'s lowering asks for.
+    pub fn temps_of(self: @Bindings, scope: ScopeId) -> i64
+        self.temp_counts.get(scope.index()).unwrap_or(0)
+
+    # The next child block of `scope`, which must be a `want` block, recorded
+    # as the block the definition `node` opens.
+    fn open_child(self: @&Bindings, table: @&SymTable, cursors: @&HashMapI64,
+                  scope: ScopeId, want: ScopeKind, node: NodeId) -> Result<ScopeId, CompileError>
+        let parent: @Scope = match table.scope(scope)
+            Some(s) => s
+            None => return Err(CompileError.MissingScope(node))
+        let kids: [ScopeId] = parent.children()
+        let at: i64 = cursors.get(scope.index()).unwrap_or(0)
+        if at < 0 or at >= kids.len
+            return Err(CompileError.MissingScope(node))
+        cursors.insert(scope.index(), at + 1)
+        let child_id: ScopeId = kids[at]
+        let child: @Scope = match table.scope(child_id)
+            Some(s) => s
+            None => return Err(CompileError.MissingScope(node))
+        if child.kind() != want
+            return Err(CompileError.MissingScope(node))
+        self.scopes.insert(node.index(), child_id.index())
+        Ok(child_id)
+
+    fn add_temps(self: @&Bindings, scope: ScopeId, count: i64)
+        let at: i64 = self.temp_counts.get(scope.index()).unwrap_or(0)
+        self.temp_counts.insert(scope.index(), at + count)
+
+    # The temporaries one node's own lowering allocates in the block it sits
+    # in. A nested definition spends its child block's budget, not this one.
+    fn temp_cost(self: @&Bindings, ast: @&Ast, node: @Node) -> i64
+        match node
+            Assign { targets, value } =>
+                match ast.seq_items(targets)
+                    Some(items) => if items.len > 1 then 1 else 0
+                    None => 0
+            Bool { op, values } => 1
+            Compare { left, ops, comparators } =>
+                match ast.op_items(ops)
+                    Some(items) => if items.len > 1 then 2 else 0
+                    None => 0
+            With { items, body, is_async } =>
+                match ast.seq_items(items)
+                    Some(entries) => entries.len + 1
+                    None => 0
+            Try { body, handlers, orelse, finalbody } =>
+                let handled: bool = match ast.seq_items(handlers)
+                    Some(hs) => hs.len > 0
+                    None => false
+                let guarded: bool = match ast.seq_items(finalbody)
+                    Some(fs) => fs.len > 0
+                    None => false
+                if guarded then 2 else if handled then 1 else 0
+            Subscript { value, slice, ctx } =>
+                match ctx
+                    Store => 1
+                    Load | Del => 0
+            ListComp { elt, generators } => 1
+            SetComp { elt, generators } => 1
+            DictComp { key, value, generators } => 1
+            AugAssign { target, op, value } => self.augassign_cost(ast, target)
+            ImportFrom { module, names, level } =>
+                match ast.seq_items(names)
+                    Some(aliases) => if aliases.len > 0 then 1 else 0
+                    None => 0
+            _ => 0
+
+    fn augassign_cost(self: @&Bindings, ast: @&Ast, target: NodeId) -> i64
+        match ast.get(target)
+            Some(node) =>
+                match node
+                    Attribute { value, attr, ctx } => 2
+                    Subscript { value, slice, ctx } => 3
+                    _ => 0
+            None => 0
+
+    fn walk_bind(self: @&Bindings, ast: @&Ast, table: @&SymTable, node_id: NodeId,
+                 scope: ScopeId, cursors: @&HashMapI64, depth: i64) -> Result<(), CompileError>
+        if depth > MAX_NEST_DEPTH
+            return Err(CompileError.DepthExceeded(MAX_NEST_DEPTH))
+        let node: @Node = match ast.get(node_id)
+            Some(n) => n
+            None => return Err(CompileError.DanglingNode(node_id))
+        let cost: i64 = self.temp_cost(ast, node)
+        if cost > 0
+            self.add_temps(scope, cost)
+        match node
+            Module(body) => self.walk_seq_bind(ast, table, body, scope, cursors, depth)?
+            ExprStmt(value) => self.walk_bind(ast, table, value, scope, cursors, depth)?
+            Assign { targets, value } =>
+                self.walk_seq_bind(ast, table, targets, scope, cursors, depth)?
+                self.walk_bind(ast, table, value, scope, cursors, depth)?
+            AugAssign { target, op, value } =>
+                self.walk_target_parts(ast, table, target, scope, cursors, depth)?
+                self.walk_bind(ast, table, value, scope, cursors, depth)?
+            If { test, body, orelse } =>
+                self.walk_bind(ast, table, test, scope, cursors, depth)?
+                self.walk_seq_bind(ast, table, body, scope, cursors, depth)?
+                self.walk_seq_bind(ast, table, orelse, scope, cursors, depth)?
+            While { test, body, orelse } =>
+                self.walk_bind(ast, table, test, scope, cursors, depth)?
+                self.walk_seq_bind(ast, table, body, scope, cursors, depth)?
+                self.walk_seq_bind(ast, table, orelse, scope, cursors, depth)?
+            For { target, iter, body, orelse, is_async } =>
+                self.walk_bind(ast, table, target, scope, cursors, depth)?
+                self.walk_bind(ast, table, iter, scope, cursors, depth)?
+                self.walk_seq_bind(ast, table, body, scope, cursors, depth)?
+                self.walk_seq_bind(ast, table, orelse, scope, cursors, depth)?
+            With { items, body, is_async } =>
+                self.walk_seq_bind(ast, table, items, scope, cursors, depth)?
+                self.walk_seq_bind(ast, table, body, scope, cursors, depth)?
+            Try { body, handlers, orelse, finalbody } =>
+                self.walk_seq_bind(ast, table, body, scope, cursors, depth)?
+                self.walk_seq_bind(ast, table, handlers, scope, cursors, depth)?
+                self.walk_seq_bind(ast, table, orelse, scope, cursors, depth)?
+                self.walk_seq_bind(ast, table, finalbody, scope, cursors, depth)?
+            FunctionDef { name, args, body, decorators, is_async } =>
+                self.walk_defaults(ast, table, args, scope, cursors, depth)?
+                self.walk_seq_bind(ast, table, decorators, scope, cursors, depth)?
+                let child: ScopeId = self.open_child(
+                    table, cursors, scope, ScopeKind.Function, node_id)?
+                self.walk_seq_bind(ast, table, body, child, cursors, depth)?
+            ClassDef { name, bases, keywords, body, decorators } =>
+                self.walk_seq_bind(ast, table, decorators, scope, cursors, depth)?
+                self.walk_seq_bind(ast, table, bases, scope, cursors, depth)?
+                self.walk_seq_bind(ast, table, keywords, scope, cursors, depth)?
+                let child: ScopeId = self.open_child(
+                    table, cursors, scope, ScopeKind.Class, node_id)?
+                self.walk_seq_bind(ast, table, body, child, cursors, depth)?
+            Return { value } =>
+                self.walk_seq_bind(ast, table, value, scope, cursors, depth)?
+            Raise { exc, cause } =>
+                self.walk_seq_bind(ast, table, exc, scope, cursors, depth)?
+                self.walk_seq_bind(ast, table, cause, scope, cursors, depth)?
+            Import { names } =>
+                self.walk_seq_bind(ast, table, names, scope, cursors, depth)?
+            ImportFrom { module, names, level } =>
+                self.walk_seq_bind(ast, table, names, scope, cursors, depth)?
+            Global { names } => pass
+            Nonlocal { names } => pass
+            Pass | Break | Continue => pass
+            Delete { targets } =>
+                self.walk_seq_bind(ast, table, targets, scope, cursors, depth)?
+            Constant(lit) => pass
+            Name { id, ctx } => pass
+            Unary { op, operand } =>
+                self.walk_bind(ast, table, operand, scope, cursors, depth)?
+            Binary { op, left, right } =>
+                self.walk_bind(ast, table, left, scope, cursors, depth)?
+                self.walk_bind(ast, table, right, scope, cursors, depth)?
+            Bool { op, values } =>
+                self.walk_seq_bind(ast, table, values, scope, cursors, depth)?
+            Compare { left, ops, comparators } =>
+                self.walk_bind(ast, table, left, scope, cursors, depth)?
+                self.walk_seq_bind(ast, table, comparators, scope, cursors, depth)?
+            Call { func, args, keywords } =>
+                self.walk_bind(ast, table, func, scope, cursors, depth)?
+                self.walk_seq_bind(ast, table, args, scope, cursors, depth)?
+                self.walk_seq_bind(ast, table, keywords, scope, cursors, depth)?
+            Attribute { value, attr, ctx } =>
+                self.walk_bind(ast, table, value, scope, cursors, depth)?
+            Subscript { value, slice, ctx } =>
+                self.walk_bind(ast, table, value, scope, cursors, depth)?
+                self.walk_bind(ast, table, slice, scope, cursors, depth)?
+            Slice { lower, upper, step } =>
+                self.walk_seq_bind(ast, table, lower, scope, cursors, depth)?
+                self.walk_seq_bind(ast, table, upper, scope, cursors, depth)?
+                self.walk_seq_bind(ast, table, step, scope, cursors, depth)?
+            Starred { value, ctx } =>
+                self.walk_bind(ast, table, value, scope, cursors, depth)?
+            List { elts, ctx } =>
+                self.walk_seq_bind(ast, table, elts, scope, cursors, depth)?
+            Tuple { elts, ctx } =>
+                self.walk_seq_bind(ast, table, elts, scope, cursors, depth)?
+            Set { elts } =>
+                self.walk_seq_bind(ast, table, elts, scope, cursors, depth)?
+            Dict { items } =>
+                self.walk_seq_bind(ast, table, items, scope, cursors, depth)?
+            DictEntry { key, value } =>
+                self.walk_seq_bind(ast, table, key, scope, cursors, depth)?
+                self.walk_bind(ast, table, value, scope, cursors, depth)?
+            IfExp { test, body, orelse } =>
+                self.walk_bind(ast, table, test, scope, cursors, depth)?
+                self.walk_bind(ast, table, body, scope, cursors, depth)?
+                self.walk_bind(ast, table, orelse, scope, cursors, depth)?
+            ListComp { elt, generators } =>
+                self.walk_comp_bind(ast, table, node_id, elt, None, generators,
+                                    scope, cursors, depth, false)?
+            SetComp { elt, generators } =>
+                self.walk_comp_bind(ast, table, node_id, elt, None, generators,
+                                    scope, cursors, depth, false)?
+            DictComp { key, value, generators } =>
+                self.walk_comp_bind(ast, table, node_id, key, Some(value), generators,
+                                    scope, cursors, depth, false)?
+            GeneratorExp { elt, generators } =>
+                self.walk_comp_bind(ast, table, node_id, elt, None, generators,
+                                    scope, cursors, depth, true)?
+            Generator { target, iter, ifs, is_async } =>
+                self.walk_bind(ast, table, target, scope, cursors, depth)?
+                self.walk_bind(ast, table, iter, scope, cursors, depth)?
+                self.walk_seq_bind(ast, table, ifs, scope, cursors, depth)?
+            Lambda { args, body } =>
+                self.walk_defaults(ast, table, args, scope, cursors, depth)?
+                let child: ScopeId = self.open_child(
+                    table, cursors, scope, ScopeKind.Lambda, node_id)?
+                self.walk_bind(ast, table, body, child, cursors, depth)?
+            NamedExpr { target, value } =>
+                self.walk_bind(ast, table, target, scope, cursors, depth)?
+                self.walk_bind(ast, table, value, scope, cursors, depth)?
+            Arguments { posonlyargs, args, vararg, kwonlyargs, kw_defaults,
+                        kwarg, defaults } =>
+                self.walk_defaults(ast, table, node_id, scope, cursors, depth)?
+            Arg { name } => pass
+            Keyword { arg, value } =>
+                self.walk_bind(ast, table, value, scope, cursors, depth)?
+            Alias { name, asname } => pass
+            WithItem { context_expr, optional_vars } =>
+                self.walk_bind(ast, table, context_expr, scope, cursors, depth)?
+                self.walk_seq_bind(ast, table, optional_vars, scope, cursors, depth)?
+            ExceptHandler { exc_type, name, body } =>
+                self.walk_seq_bind(ast, table, exc_type, scope, cursors, depth)?
+                self.walk_seq_bind(ast, table, body, scope, cursors, depth)?
+        Ok(())
+
+    # An augmented assignment's target is lowered by the statement itself, so
+    # only the expressions inside it are walked.
+    fn walk_target_parts(self: @&Bindings, ast: @&Ast, table: @&SymTable, target: NodeId,
+                         scope: ScopeId, cursors: @&HashMapI64,
+                         depth: i64) -> Result<(), CompileError>
+        let node: @Node = match ast.get(target)
+            Some(n) => n
+            None => return Err(CompileError.DanglingNode(target))
+        match node
+            Attribute { value, attr, ctx } =>
+                self.walk_bind(ast, table, value, scope, cursors, depth + 1)?
+            Subscript { value, slice, ctx } =>
+                self.walk_bind(ast, table, value, scope, cursors, depth + 1)?
+                self.walk_bind(ast, table, slice, scope, cursors, depth + 1)?
+            _ => pass
+        Ok(())
+
+    fn walk_seq_bind(self: @&Bindings, ast: @&Ast, table: @&SymTable, seq: Seq,
+                     scope: ScopeId, cursors: @&HashMapI64, depth: i64) -> Result<(), CompileError>
+        let items: [NodeId] = items_of(ast, seq)?
+        for item in items
+            self.walk_bind(ast, table, item, scope, cursors, depth + 1)?
+        Ok(())
+
+    fn walk_defaults(self: @&Bindings, ast: @&Ast, table: @&SymTable,
+                     args_id: NodeId, scope: ScopeId,
+                     cursors: @&HashMapI64, depth: i64) -> Result<(), CompileError>
+        let node: @Node = match ast.get(args_id)
+            Some(n) => n
+            None => return Err(CompileError.DanglingNode(args_id))
+        match node
+            Arguments { posonlyargs, args, vararg, kwonlyargs, kw_defaults,
+                        kwarg, defaults } =>
+                self.walk_seq_bind(ast, table, defaults, scope, cursors, depth)?
+                self.walk_seq_bind(ast, table, kw_defaults, scope, cursors, depth)?
+            _ => return Err(CompileError.Malformed)
+        Ok(())
+
+    fn walk_comp_bind(self: @&Bindings, ast: @&Ast, table: @&SymTable, id: NodeId,
+                      first: NodeId, second: Option<NodeId>, generators: Seq,
+                      scope: ScopeId, cursors: @&HashMapI64, depth: i64,
+                      is_genexpr: bool) -> Result<(), CompileError>
+        let gens: [NodeId] = items_of(ast, generators)?
+        if gens.len == 0
+            return Err(CompileError.Malformed)
+        let outer: @Node = match ast.get(gens[0])
+            Some(n) => n
+            None => return Err(CompileError.DanglingNode(gens[0]))
+        var iter_id: NodeId = gens[0]
+        var target_id: NodeId = gens[0]
+        var body_ifs: Seq = Seq { start: 0, len: 0 }
+        match outer
+            Generator { target, iter, ifs, is_async } =>
+                iter_id = iter
+                target_id = target
+                body_ifs = ifs
+            _ => return Err(CompileError.Malformed)
+        self.walk_bind(ast, table, iter_id, scope, cursors, depth)?
+        var body_scope: ScopeId = scope
+        if is_genexpr
+            let child: ScopeId = self.open_child(
+                table, cursors, scope, ScopeKind.Comprehension, id)?
+            body_scope = child
+            self.add_temps(body_scope, 1)
+        self.walk_bind(ast, table, target_id, body_scope, cursors, depth)?
+        self.walk_seq_bind(ast, table, body_ifs, body_scope, cursors, depth)?
+        for i in 1..gens.len
+            let extra: @Node = match ast.get(gens[i])
+                Some(n) => n
+                None => return Err(CompileError.DanglingNode(gens[i]))
+            match extra
+                Generator { target, iter, ifs, is_async } =>
+                    self.walk_bind(ast, table, target, body_scope, cursors, depth)?
+                    self.walk_bind(ast, table, iter, body_scope, cursors, depth)?
+                    self.walk_seq_bind(ast, table, ifs, body_scope, cursors, depth)?
+                _ => return Err(CompileError.Malformed)
+        match second
+            Some(value) =>
+                self.walk_bind(ast, table, value, body_scope, cursors, depth)?
+                self.walk_bind(ast, table, first, body_scope, cursors, depth)?
+            None =>
+                self.walk_bind(ast, table, first, body_scope, cursors, depth)?
+        Ok(())

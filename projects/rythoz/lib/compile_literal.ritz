@@ -1,0 +1,144 @@
+# rythoz/compile_literal.ritz - literal spellings and operator codes the
+# compiler emits as constants and operands.
+
+import ritzlib.float { parse_f64 }
+import ritzlib.int_ops { checked_add, checked_mul, checked_sub }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+
+import lib.ast { Ast, BinaryOp, CompareOp, Literal, Node, NodeId, UnaryOp }
+import lib.bytecode { Constant }
+import lib.compile_error { CompileError, text_of }
+
+# The integer a Python literal spells, negated when `negative`: decimal or
+# `0x`/`0o`/`0b` prefixed, underscores ignored. None when it does not fit an
+# i64; the negative side reaches i64's minimum.
+pub fn parse_integer(text: StrView, negative: bool) -> Option<i64>
+    var at: i64 = 0
+    var base: i64 = 10
+    if text.len > 1 and text.get(0) == '0'
+        let marker: u8 = text.get(1)
+        if marker == 'x' or marker == 'X'
+            base = 16
+            at = 2
+        else if marker == 'o' or marker == 'O'
+            base = 8
+            at = 2
+        else if marker == 'b' or marker == 'B'
+            base = 2
+            at = 2
+    var value: i64 = 0
+    var digits: i64 = 0
+    while at < text.len
+        let c: u8 = text.get(at)
+        at += 1
+        if c == '_'
+            continue
+        let d: i64 = digit_value(c)?
+        if d >= base
+            return None
+        value = checked_mul(value, base)?
+        if negative
+            value = checked_sub(value, d)?
+        else
+            value = checked_add(value, d)?
+        digits += 1
+    if digits == 0
+        return None
+    Some(value)
+
+# The value of a hexadecimal digit, or None for any other byte.
+fn digit_value(c: u8) -> Option<i64>
+    if c >= '0' and c <= '9'
+        return Some((c - '0') as i64)
+    if c >= 'a' and c <= 'f'
+        return Some(10 + (c - 'a') as i64)
+    if c >= 'A' and c <= 'F'
+        return Some(10 + (c - 'A') as i64)
+    None
+
+# The operator code a `BINARY_OP` operand carries.
+pub fn binary_op_code(op: BinaryOp) -> i64
+    match op
+        Add => 0
+        Sub => 1
+        Mult => 2
+        MatMult => 3
+        Div => 4
+        Mod => 5
+        Pow => 6
+        LShift => 7
+        RShift => 8
+        BitOr => 9
+        BitXor => 10
+        BitAnd => 11
+        FloorDiv => 12
+
+# The operator code a `COMPARE_OP` operand carries.
+pub fn compare_op_code(op: CompareOp) -> i64
+    match op
+        Eq => 0
+        NotEq => 1
+        Lt => 2
+        LtE => 3
+        Gt => 4
+        GtE => 5
+        In => 6
+        NotIn => 7
+        Is => 8
+        IsNot => 9
+
+# The constant a literal node spells, or why it has none.
+pub fn literal_constant(ast: @&Ast, lit: Literal) -> Result<Constant, CompileError>
+    match lit
+        NoneLit => Ok(Constant.None)
+        Bool(flag) => if flag then Ok(Constant.True) else Ok(Constant.False)
+        Ellipsis => Err(CompileError.Unsupported("ellipsis literal"))
+        Int(id) =>
+            let shown: StrView = text_of(ast, id)?
+            match parse_integer(shown, false)
+                Some(n) => Ok(Constant.Int(n))
+                None => Err(CompileError.IntegerOutOfRange(id))
+        Float(id) =>
+            let shown: StrView = text_of(ast, id)?
+            match parse_f64(shown)
+                Ok(value) => Ok(Constant.Float(value))
+                Err(_) => Err(CompileError.Unsupported("float literal"))
+        Imag(id) => Err(CompileError.Unsupported("imaginary literal"))
+        Str(id) => Ok(Constant.Text(text_of(ast, id)?))
+        Bytes(id) => Err(CompileError.Unsupported("bytes literal"))
+
+# The constant `op operand` folds to when the operand is a numeric
+# literal CPython would fold: `-` and `+` of an int or float, `~` of an
+# int. Integer folding is checked; `-` reaches i64's minimum.
+pub fn folded_unary(ast: @&Ast, op: UnaryOp,
+                    operand: NodeId) -> Result<Option<Constant>, CompileError>
+    let negate: bool = match op
+        Not => return Ok(None)
+        USub => true
+        UAdd | Invert => false
+    let node: @Node = match ast.get(operand)
+        Some(n) => n
+        None => return Err(CompileError.DanglingNode(operand))
+    let lit: Literal = match node
+        Constant(value) => value
+        _ => return Ok(None)
+    match lit
+        Int(id) =>
+            let n: i64 = match parse_integer(text_of(ast, id)?, negate)
+                Some(x) => x
+                None => return Err(CompileError.IntegerOutOfRange(id))
+            match op
+                Invert => Ok(Some(Constant.Int(-1 - n)))
+                USub | UAdd => Ok(Some(Constant.Int(n)))
+                Not => Ok(None)
+        Float(id) =>
+            let value: f64 = match parse_f64(text_of(ast, id)?)
+                Ok(x) => x
+                Err(_) => return Err(CompileError.Unsupported("float literal"))
+            match op
+                USub => Ok(Some(Constant.Float(value * -1.0)))
+                UAdd => Ok(Some(Constant.Float(value)))
+                Invert | Not => Ok(None)
+        _ => Ok(None)

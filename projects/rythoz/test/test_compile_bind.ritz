@@ -1,0 +1,106 @@
+# test/test_compile_bind.ritz - the compiler's pre-pass: which block each
+# definition opens and how many temporaries each block needs.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+
+import lib.ast { Ast, BoolOp, ExprCtx, Node, NodeId, Seq, TextId }
+import lib.compile_bind { Bindings, bindings_for }
+import lib.compile_error { CompileError }
+import lib.symtable { ScopeId, SymTable, analyze }
+
+fn empty_seq(ast: @&Ast) -> Seq
+    var none: Vec<NodeId> = vec_new<NodeId>()
+    ast.seq(@none)
+
+fn one(ast: @&Ast, item: NodeId) -> Seq
+    var items: [1]NodeId
+    items[0] = item
+    ast.seq(@items)
+
+fn name_node(ast: @&Ast, text: StrView) -> NodeId
+    let id: TextId = ast.intern(text)
+    ast.add(Node.Name { id: id, ctx: ExprCtx.Load })
+
+# `def f(): return a and b` - one temporary for the `and`.
+fn function_with_and(ast: @&Ast) -> NodeId
+    let a: NodeId = name_node(ast, "a")
+    let b: NodeId = name_node(ast, "b")
+    var operands: [2]NodeId
+    operands[0] = a
+    operands[1] = b
+    let values: Seq = ast.seq(@operands)
+    let both: NodeId = ast.add(Node.Bool { op: BoolOp.And, values: values })
+    let returned: Seq = one(ast, both)
+    let ret: NodeId = ast.add(Node.Return { value: returned })
+    let body: Seq = one(ast, ret)
+    let arguments: NodeId = ast.add(Node.Arguments {
+        posonlyargs: empty_seq(ast),
+        args: empty_seq(ast),
+        vararg: empty_seq(ast),
+        kwonlyargs: empty_seq(ast),
+        kw_defaults: empty_seq(ast),
+        kwarg: empty_seq(ast),
+        defaults: empty_seq(ast)
+    })
+    let name: TextId = ast.intern("f")
+    ast.add(Node.FunctionDef {
+        name: name,
+        args: arguments,
+        body: body,
+        decorators: empty_seq(ast),
+        is_async: false
+    })
+
+fn module_with(ast: @&Ast, stmt: NodeId) -> NodeId
+    let body: Seq = one(ast, stmt)
+    ast.add(Node.Module(body))
+
+# The symbol table of the tree at `root`, or fails the test.
+[[test_helper]]
+fn table_for(ast: @&Ast, root: NodeId) -> SymTable
+    match analyze(ast, root)
+        Ok(table) => table
+        Err(_) =>
+            assert false, "the tree analyses"
+            analyze(ast, root).unwrap()
+
+[[test]]
+fn test_bindings_record_each_definitions_block_and_its_temporaries() -> i32
+    var ast: Ast = Ast.new()
+    let function: NodeId = function_with_and(@&ast)
+    let root: NodeId = module_with(@&ast, function)
+    var table: SymTable = table_for(@&ast, root)
+    match bindings_for(@&ast, @&table, root)
+        Ok(bindings) =>
+            match bindings.scope_of(function)
+                Some(scope) =>
+                    assert bindings.temps_of(scope) == 1, "the and needs one temporary"
+                    assert bindings.temps_of(table.root()) == 0, "the module needs none"
+                None =>
+                    assert false, "the def opened a block"
+            assert bindings.scope_of(root).is_none(), "the module node opens no child block"
+        Err(_) =>
+            assert false, "the pre-pass runs"
+    0
+
+[[test]]
+fn test_bindings_report_a_definition_the_table_has_no_block_for() -> i32
+    var ast: Ast = Ast.new()
+    let pass_stmt: NodeId = ast.add(Node.Pass)
+    let analysed: NodeId = module_with(@&ast, pass_stmt)
+    var table: SymTable = table_for(@&ast, analysed)
+    let function: NodeId = function_with_and(@&ast)
+    let other: NodeId = module_with(@&ast, function)
+    match bindings_for(@&ast, @&table, other)
+        Ok(_) =>
+            assert false, "the table has no function block"
+        Err(e) =>
+            match e
+                MissingScope(id) =>
+                    assert id.index() == function.index(), "the def is named"
+                _ =>
+                    assert false, "a missing scope"
+    0
