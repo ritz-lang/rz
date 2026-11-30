@@ -1,0 +1,341 @@
+# projects/ssh/test/test_known_hosts.ritz - parsing and matching known_hosts
+#
+# The fixtures were produced by OpenSSH: `plain` by hand, `hashed` by
+# `ssh-keygen -H` from it, and `malformed` to exercise the skip report. The
+# agreement test runs `ssh-keygen -F` over the hashed file and requires the
+# same found/not-found answer as `lookup`.
+
+import ritzlib.base64 { Alphabet, base64_decode }
+import ritzlib.command { find_command }
+import ritzlib.errno { Errno }
+import ritzlib.fs { read_file, unlink, write_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_empty, span_from_vec }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { Captured, exec_capture, sandbox_path }
+
+import ssh.known_hosts {
+    DEFAULT_PORT, Entry, Marker, ParseResult, SkipReason, hash_host, lookup, parse
+}
+
+const PLAIN: StrView = "test/fixtures/known_hosts/plain"
+const HASHED: StrView = "test/fixtures/known_hosts/hashed"
+const MALFORMED: StrView = "test/fixtures/known_hosts/malformed"
+
+const KEY1: StrView = "AAAAC3NzaC1lZDI1NTE5AAAAIDXtX2Pl5SnKkcEFnNHvlssq6gO5iI5T5pz9R2/LQN1r"
+const KEY2: StrView = "AAAAC3NzaC1lZDI1NTE5AAAAIBwN08635mcp4lb1m5/P0dAx6pPnt9Y4L6PhD1g044wV"
+
+const SSH_KEYGEN: StrView = "ssh-keygen"
+
+# RFC 2202 case 1: key 0x0b * 20, data "Hi There".
+const RFC2202_CASE1: StrView = "|1|CwsLCwsLCwsLCwsLCwsLCwsLCws=|thcxhlUFcmTii8C2+zeMjvFGvgA="
+
+# The hosts the agreement test asks both implementations about.
+const AGREEMENT_CASES: [12]StrView = [
+    "alpha", "beta", "gamma", "[gamma]:2222", "ALPHA", "x.wild.example",
+    "bad.wild.example", "dup", "revoked.example", "ca.example",
+    "hostport.example", "[hostport.example]:2222"
+]
+
+[[test_helper]]
+fn read_fixture(name: StrView) -> String
+    match read_file(name)
+        Ok(text) => text
+        Err(_) =>
+            assert false, "the fixture is readable"
+            string_new()
+
+# The bytes the base64 key blob encodes.
+[[test_helper]]
+fn key_bytes(encoded: StrView) -> Vec<u8>
+    match base64_decode(encoded, Alphabet.Standard)
+        Ok(bytes) => bytes
+        Err(_) =>
+            assert false, "the key blob is base64"
+            vec_new<u8>()
+
+# Whether `lookup` selects any entry for `host` and `port`.
+[[test_helper]]
+fn is_found(parsed: @ParseResult, host: StrView, port: i64) -> bool
+    match lookup(@parsed.entries, host, port)
+        Some(_) => true
+        None => false
+
+# The skip reason as a small code, so a line's report can be asserted.
+const REASON_MISSING_FIELDS: i32 = 1
+const REASON_UNKNOWN_MARKER: i32 = 2
+const REASON_MALFORMED_HOST: i32 = 3
+const REASON_BAD_KEY: i32 = 4
+
+fn reason_code(reason: SkipReason) -> i32
+    match reason
+        MissingFields => REASON_MISSING_FIELDS
+        UnknownMarker(_) => REASON_UNKNOWN_MARKER
+        MalformedHost(_) => REASON_MALFORMED_HOST
+        BadKey(_) => REASON_BAD_KEY
+
+# Run `ssh-keygen -F host -f file` and report whether it found the host.
+[[test_helper]]
+fn ssh_keygen_finds(host: StrView, file: StrView) -> bool
+    let binary: String = match find_command(SSH_KEYGEN)
+        Some(path) => path
+        None =>
+            assert false, "ssh-keygen is on PATH"
+            string_new()
+    let args: [4]StrView = ["-F", host, "-f", file]
+    let result: Result<Captured, Errno> = exec_capture(binary.as_view(), @args,
+        span_empty<StrView>(), "")
+    match result
+        Ok(captured) => captured.status.exit_code == 0
+        Err(_) =>
+            assert false, "ssh-keygen runs"
+            false
+
+[[test]]
+fn test_parse_reads_marker_hosts_type_key_and_comment() -> i32
+    let text: String = read_fixture(PLAIN)
+    let parsed: ParseResult = parse(text.as_view())
+    assert parsed.entries.len == 10, "every host line parses"
+    assert parsed.skipped.len == 0, "nothing is malformed"
+    let entries: [Entry] = span_from_vec(@parsed.entries)
+    let first: @Entry = @*entries.get_ptr(0)
+    assert first.marker == Marker.Plain, "no marker"
+    assert first.key_type.eq("ssh-ed25519"), "key type"
+    assert first.comment.eq("first hosts"), "comment"
+    match first.host
+        Patterns(hosts) =>
+            assert hosts.eq("alpha,beta"), "the pattern list"
+        Hashed(_) =>
+            assert false, "the first line is not hashed"
+    assert first.matches("alpha"), "the first name selects the entry"
+    assert first.matches("beta"), "the second name selects the entry"
+    assert not first.matches("gamma"), "gamma is not in the list"
+    let key: Vec<u8> = key_bytes(KEY1)
+    assert first.key_matches(@key), "the key blob decodes to the fixture key"
+    0
+
+[[test]]
+fn test_parse_ignores_comments_blank_and_whitespace_lines() -> i32
+    var doc: String = string_new()
+    doc.push_str("\n# a comment\n   \t\n")
+    doc.push_str("host ssh-ed25519 ")
+    doc.push_str(KEY1)
+    doc.push('\n')
+    let parsed: ParseResult = parse(doc.as_view())
+    assert parsed.entries.len == 1, "only the host line parses"
+    assert parsed.skipped.len == 0, "comments and blanks are not reports"
+    0
+
+[[test]]
+fn test_parse_reports_each_skipped_line() -> i32
+    let text: String = read_fixture(MALFORMED)
+    let parsed: ParseResult = parse(text.as_view())
+    assert parsed.entries.len == 2, "the valid lines still parse"
+    assert parsed.skipped.len == 8, "one report per skipped line"
+    let line: i64 = parsed.skipped.get(0).line
+    assert line == 4, "the first skip is line 4"
+    assert reason_code(parsed.skipped.get(0).reason) == 1, "too few fields"
+    assert reason_code(parsed.skipped.get(1).reason) == 4, "bad base64 key"
+    assert reason_code(parsed.skipped.get(2).reason) == 2, "unknown marker"
+    assert reason_code(parsed.skipped.get(3).reason) == 4, "bad base64 key"
+    assert reason_code(parsed.skipped.get(4).reason) == 1, "too few fields"
+    assert reason_code(parsed.skipped.get(5).reason) == 3, "hash without digest"
+    assert reason_code(parsed.skipped.get(6).reason) == 3, "short salt and hash"
+    assert reason_code(parsed.skipped.get(7).reason) == 3, "short digest"
+    assert parsed.skipped.get(7).line == 11, "the last skip is line 11"
+    0
+
+[[test]]
+fn test_parse_reports_the_text_it_could_not_use() -> i32
+    let text: String = read_fixture(MALFORMED)
+    let parsed: ParseResult = parse(text.as_view())
+    match parsed.skipped.get(2).reason
+        UnknownMarker(marker) =>
+            assert marker.eq("@bogus"), "the marker"
+        MissingFields =>
+            assert false, "line 6 has a marker"
+        MalformedHost(_) =>
+            assert false, "line 6 is not a hash"
+        BadKey(_) =>
+            assert false, "line 6 has a key"
+    match parsed.skipped.get(6).reason
+        MalformedHost(field) =>
+            assert field.eq("|1|AAAA|AAAA"), "the host field"
+        MissingFields =>
+            assert false, "line 10 has fields"
+        UnknownMarker(_) =>
+            assert false, "line 10 has no marker"
+        BadKey(_) =>
+            assert false, "line 10 has a key"
+    0
+
+[[test]]
+fn test_parse_keeps_the_line_markers() -> i32
+    let text: String = read_fixture(PLAIN)
+    let parsed: ParseResult = parse(text.as_view())
+    let maybe_revoked: Option<@Entry> = lookup(@parsed.entries, "revoked.example", DEFAULT_PORT)
+    assert maybe_revoked.is_some(), "the revoked entry parses"
+    let revoked: @Entry = maybe_revoked.unwrap()
+    assert revoked.marker == Marker.Revoked, "@revoked"
+    let maybe_authority: Option<@Entry> = lookup(@parsed.entries, "ca.example", DEFAULT_PORT)
+    assert maybe_authority.is_some(), "the authority entry parses"
+    let authority: @Entry = maybe_authority.unwrap()
+    assert authority.marker == Marker.CertAuthority, "@cert-authority"
+    0
+
+[[test]]
+fn test_lookup_matches_each_name_in_a_comma_list() -> i32
+    let text: String = read_fixture(PLAIN)
+    let parsed: ParseResult = parse(text.as_view())
+    assert is_found(@parsed, "alpha", DEFAULT_PORT), "the first name"
+    assert is_found(@parsed, "beta", DEFAULT_PORT), "the second name"
+    assert not is_found(@parsed, "gamma", DEFAULT_PORT), "gamma is elsewhere"
+    0
+
+[[test]]
+fn test_lookup_ignores_ascii_case_in_patterns() -> i32
+    let text: String = read_fixture(PLAIN)
+    let parsed: ParseResult = parse(text.as_view())
+    assert is_found(@parsed, "ALPHA", DEFAULT_PORT), "upper case still matches"
+    assert is_found(@parsed, "AlPhA", DEFAULT_PORT), "mixed case still matches"
+    0
+
+[[test]]
+fn test_lookup_honours_negation_and_globs() -> i32
+    let text: String = read_fixture(PLAIN)
+    let parsed: ParseResult = parse(text.as_view())
+    assert not is_found(@parsed, "bad.wild.example", DEFAULT_PORT), "a negated name"
+    assert is_found(@parsed, "x.wild.example", DEFAULT_PORT), "a matching glob"
+    assert is_found(@parsed, "abc", DEFAULT_PORT), "? matches one byte"
+    assert not is_found(@parsed, "ab", DEFAULT_PORT), "? needs one byte"
+    0
+
+[[test]]
+fn test_lookup_matches_a_bracketed_port() -> i32
+    let text: String = read_fixture(PLAIN)
+    let parsed: ParseResult = parse(text.as_view())
+    assert not is_found(@parsed, "gamma", DEFAULT_PORT), "gamma on its own"
+    assert is_found(@parsed, "gamma", 2222), "gamma on port 2222"
+    assert is_found(@parsed, "[gamma]:2222", DEFAULT_PORT), "already bracketed"
+    let key1: Vec<u8> = key_bytes(KEY1)
+    let key2: Vec<u8> = key_bytes(KEY2)
+    let maybe_default: Option<@Entry> = lookup(@parsed.entries, "hostport.example", DEFAULT_PORT)
+    assert maybe_default.is_some(), "the default-port line"
+    let default_port: @Entry = maybe_default.unwrap()
+    assert default_port.key_matches(@key1), "the default port has the first key"
+    let maybe_other: Option<@Entry> = lookup(@parsed.entries, "hostport.example", 2222)
+    assert maybe_other.is_some(), "the bracketed line"
+    let other_port: @Entry = maybe_other.unwrap()
+    assert other_port.key_matches(@key2), "port 2222 has the second key"
+    0
+
+[[test]]
+fn test_lookup_returns_the_first_matching_entry() -> i32
+    let text: String = read_fixture(PLAIN)
+    let parsed: ParseResult = parse(text.as_view())
+    let key1: Vec<u8> = key_bytes(KEY1)
+    let maybe_first: Option<@Entry> = lookup(@parsed.entries, "dup", DEFAULT_PORT)
+    assert maybe_first.is_some(), "dup is in the fixture"
+    let first: @Entry = maybe_first.unwrap()
+    assert first.key_matches(@key1), "the first dup line wins"
+    0
+
+[[test]]
+fn test_lookup_matches_hashed_entries_from_ssh_keygen_h() -> i32
+    let text: String = read_fixture(HASHED)
+    let parsed: ParseResult = parse(text.as_view())
+    assert parsed.entries.len == 11, "every host line parses"
+    assert parsed.skipped.len == 0, "the hashed file is well formed"
+    assert is_found(@parsed, "alpha", DEFAULT_PORT), "a hashed name"
+    assert is_found(@parsed, "beta", DEFAULT_PORT), "another hashed name"
+    assert not is_found(@parsed, "gamma", DEFAULT_PORT), "only the bracketed form"
+    assert is_found(@parsed, "gamma", 2222), "the hashed port name"
+    assert not is_found(@parsed, "ALPHA", DEFAULT_PORT), "hashes are case-sensitive"
+    assert is_found(@parsed, "x.wild.example", DEFAULT_PORT), "the unhashed glob"
+    assert not is_found(@parsed, "bad.wild.example", DEFAULT_PORT), "the negation"
+    assert is_found(@parsed, "dup", DEFAULT_PORT), "a duplicate hashed name"
+    let entries: [Entry] = span_from_vec(@parsed.entries)
+    let first: @Entry = @*entries.get_ptr(0)
+    match first.host
+        Hashed(_) => pass
+        Patterns(_) =>
+            assert false, "the first line is hashed"
+    0
+
+[[test]]
+fn test_hash_host_matches_the_rfc2202_vector() -> i32
+    let salt: [20]u8 = [0x0b; 20]
+    let field: String = hash_host("Hi There", salt)
+    assert field.as_view().eq(RFC2202_CASE1), "RFC 2202 case 1"
+    0
+
+[[test]]
+fn test_parse_round_trips_a_hashed_host() -> i32
+    var salt: [20]u8
+    for i in 0..20
+        salt[i] = i as u8
+    let field: String = hash_host("ours.example", salt)
+    var doc: String = string_new()
+    doc.push_str(field.as_view())
+    doc.push_str(" ssh-ed25519 ")
+    doc.push_str(KEY1)
+    doc.push('\n')
+    let parsed: ParseResult = parse(doc.as_view())
+    assert parsed.entries.len == 1, "the built line parses"
+    assert parsed.skipped.len == 0, "the built line is not reported"
+    assert is_found(@parsed, "ours.example", DEFAULT_PORT), "the hash names the host"
+    assert not is_found(@parsed, "other.example", DEFAULT_PORT), "and no other"
+    0
+
+[[test]]
+fn test_ssh_keygen_accepts_our_hashed_form() -> i32
+    var salt: [20]u8
+    for i in 0..20
+        salt[i] = (i + 1) as u8
+    let field: String = hash_host("ours.example", salt)
+    var doc: String = string_new()
+    doc.push_str(field.as_view())
+    doc.push_str(" ssh-ed25519 ")
+    doc.push_str(KEY1)
+    doc.push('\n')
+    let path: String = sandbox_path("5327", "known_hosts")
+    defer unlink(path.as_view())
+    match write_file(path.as_view(), doc.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the sandbox file is writable"
+            return 1
+    assert ssh_keygen_finds("ours.example", path.as_view()), "OpenSSH finds our host"
+    0
+
+[[test]]
+fn test_ssh_keygen_f_agrees_with_lookup() -> i32
+    let text: String = read_fixture(HASHED)
+    let parsed: ParseResult = parse(text.as_view())
+    for host in AGREEMENT_CASES
+        let ours: bool = is_found(@parsed, host, DEFAULT_PORT)
+        let theirs: bool = ssh_keygen_finds(host, HASHED)
+        assert ours == theirs, "lookup agrees with ssh-keygen -F"
+    0
+
+[[test]]
+fn test_key_match_is_exact() -> i32
+    let text: String = read_fixture(PLAIN)
+    let parsed: ParseResult = parse(text.as_view())
+    let maybe_entry: Option<@Entry> = lookup(@parsed.entries, "alpha", DEFAULT_PORT)
+    assert maybe_entry.is_some(), "alpha is present"
+    let entry: @Entry = maybe_entry.unwrap()
+    let key: Vec<u8> = key_bytes(KEY1)
+    assert entry.key_matches(@key), "the exact blob"
+    var mutated: Vec<u8> = key.clone()
+    mutated[0] = mutated[0] ^ 1
+    assert not entry.key_matches(@mutated), "one flipped bit"
+    let short: Vec<u8> = key.slice(0, key.len - 1)
+    assert not entry.key_matches(@short), "one byte short"
+    var longer: Vec<u8> = key.clone()
+    longer.push(0)
+    assert not entry.key_matches(@longer), "one byte long"
+    0
