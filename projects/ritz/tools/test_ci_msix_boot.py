@@ -154,8 +154,16 @@ def run(cmd):
         return ["52:54:00:12:34:56"], 0
     if argv == ["cat", "/sys/net/arp"]:
         return ["10.0.2.2 52:55:0a:00:02:02"], 0
+    if argv == ["cat", "/sys/net/tcp"]:
+        return [
+            "active_opens 0", "passive_opens 0", "established 0", "closed 0",
+            "retransmits 0", "rto_expiries 0", "keepalive_probes 0",
+            "zero_window_probes 0", "resets_sent 0", "resets_received 0",
+            "drops_checksum 0", "drops_no_listener 0", "drops_backlog_full 0",
+            "drops_malformed 0", "connections 0", "bytes_in 0", "bytes_out 0",
+        ], 0
     if argv == ["ls", "-1", "/sys/net"]:
-        return ["arp", "eth0", "sockets"], 0
+        return ["arp", "eth0", "sockets", "tcp"], 0
     if argv == ["ls", "-1", "/sys/net/eth0"]:
         return ["addr", "drops", "mac", "rx_bytes", "rx_packets", "tx_bytes", "tx_packets"], 0
     if argv[:2] == ["udp-send", "10.0.2.2"]:
