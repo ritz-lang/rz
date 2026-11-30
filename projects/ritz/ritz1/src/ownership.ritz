@@ -119,23 +119,22 @@ enum SetOp
     And
     Minus
 
-var g_os_words: *i32 = null    # the entries' words, back to back
-var g_os_wlen: i32 = 0
-var g_os_wcap: i32 = 0
-var g_os_off: *i32 = null      # entry k's first word in g_os_words
-var g_os_len: *i32 = null      # and its word count (its top word isn't 0)
-var g_os_count: i32 = 0
-var g_os_cap: i32 = 0
-var g_os_tab: *i32 = null      # open addressing: k + 1 per entry, 0 if free
-var g_os_tcap: i32 = 0
-var g_os_buf: *i32 = null      # scratch words for the set being built
-var g_os_bcap: i32 = 0
+# The interned word arrays, behind a pointer because a module-level value of a
+# Drop type is refused (AGAST #5048: Vecs, not parallel `*i32` arrays with a
+# `_cap`).  Behind a pointer, leaked until the compiler exits.
+struct OsPool
+    words: Vec<i32>   # the entries' words, back to back
+    off: Vec<i32>     # entry k's first word in words
+    len: Vec<i32>     # and its word count (its top word isn't 0)
+    tab: Vec<i32>     # open addressing: k + 1 per entry, 0 if free
+    buf: Vec<i32>     # scratch words for the set being built
 
-# `p` with room for `n` i32s (p may be null).
-fn os_grow(p: *i32, n: i32) -> *i32
-    if p == null
-        return malloc((n as i64) * 4) as *i32
-    realloc(p as *u8, (n as i64) * 4) as *i32
+var g_os: *OsPool = null
+
+fn os_pool() -> *OsPool
+    if g_os == null
+        g_os = heap OsPool { words: vec_new<i32>(), off: vec_new<i32>(), len: vec_new<i32>(), tab: vec_new<i32>(), buf: vec_new<i32>() }
+    g_os
 
 # The number of words of set `a` (0 for the empty set).
 fn os_len(a: i32) -> i32
@@ -143,8 +142,7 @@ fn os_len(a: i32) -> i32
         return 1
     if a == 0
         return 0
-    let lens: *i32 = g_os_len
-    lens[0 - a - 1]
+    os_pool().len.get((0 - a - 1) as i64)
 
 # Word `i` of set `a`, 0 past its end.
 fn os_word(a: i32, i: i32) -> i32
@@ -152,28 +150,26 @@ fn os_word(a: i32, i: i32) -> i32
         if i == 0
             return a
         return 0
+    let o: *OsPool = os_pool()
     let k: i32 = 0 - a - 1
-    let lens: *i32 = g_os_len
-    if i >= lens[k]
+    if i >= o.len.get(k as i64)
         return 0
-    let offs: *i32 = g_os_off
-    let words: *i32 = g_os_words
-    words[offs[k] + i]
+    o.words.get((o.off.get(k as i64) + i) as i64)
 
 # `n` zeroed scratch words.
 fn os_scratch(n: i32) -> *i32
-    if n > g_os_bcap
-        var cap: i32 = 8
-        while cap < n
+    let o: *OsPool = os_pool()
+    if o.buf.len() < n as i64
+        var cap: i64 = 8
+        while cap < n as i64
             cap = cap * 2
-        g_os_buf = os_grow(g_os_buf, cap)
-        g_os_bcap = cap
-    let buf: *i32 = g_os_buf
-    var i: i32 = 0
-    while i < n
-        buf[i] = 0
-        i += 1
-    buf
+        o.buf = vec_zeroed<i32>(cap)
+    else
+        var i: i64 = 0
+        while i < n as i64
+            o.buf.set(i, 0)
+            i += 1
+    o.buf.get_ptr(0)
 
 fn os_hash(w: *i32, n: i32) -> i32
     var h: i64 = n as i64
@@ -185,47 +181,35 @@ fn os_hash(w: *i32, n: i32) -> i32
 
 # True when entry k holds the words w[0..n).
 fn os_same(k: i32, w: *i32, n: i32) -> bool
-    let lens: *i32 = g_os_len
-    if lens[k] != n
+    let o: *OsPool = os_pool()
+    if o.len.get(k as i64) != n
         return false
-    let offs: *i32 = g_os_off
-    let words: *i32 = g_os_words
-    let base: i32 = offs[k]
+    let base: i32 = o.off.get(k as i64)
     var i: i32 = 0
     while i < n
-        if words[base + i] != w[i]
+        if o.words.get((base + i) as i64) != w[i]
             return false
         i += 1
     true
 
 # Put entry k in the hash table.
 fn os_slot_in(k: i32)
-    let offs: *i32 = g_os_off
-    let lens: *i32 = g_os_len
-    let words: *i32 = g_os_words
-    let tab: *i32 = g_os_tab
-    let mask: i32 = g_os_tcap - 1
-    var at: i32 = os_hash(words + offs[k], lens[k]) & mask
-    while tab[at] != 0
+    let o: *OsPool = os_pool()
+    let mask: i32 = (o.tab.len() as i32) - 1
+    var at: i32 = os_hash(o.words.get_ptr(o.off.get(k as i64) as i64), o.len.get(k as i64)) & mask
+    while o.tab.get(at as i64) != 0
         at = (at + 1) & mask
-    tab[at] = k + 1
+    o.tab.set(at as i64, k + 1)
 
 # Double the hash table (64 slots at first) and re-slot every entry.
 fn os_rehash()
-    var cap: i32 = g_os_tcap * 2
+    let o: *OsPool = os_pool()
+    var cap: i32 = (o.tab.len() as i32) * 2
     if cap < 64
         cap = 64
-    if g_os_tab != null
-        free(g_os_tab as *u8)
-    g_os_tab = malloc((cap as i64) * 4) as *i32
-    g_os_tcap = cap
-    let tab: *i32 = g_os_tab
-    var i: i32 = 0
-    while i < cap
-        tab[i] = 0
-        i += 1
+    o.tab = vec_zeroed<i32>(cap as i64)
     var k: i32 = 0
-    while k < g_os_count
+    while k < (o.off.len() as i32)
         os_slot_in(k)
         k += 1
 
@@ -239,44 +223,25 @@ fn os_make(buf: *i32, n: i32) -> i32
         return 0
     if len == 1 and buf[0] > 0
         return buf[0]
-    if (g_os_count + 1) * 2 > g_os_tcap
+    let o: *OsPool = os_pool()
+    if ((o.off.len() as i32) + 1) * 2 > (o.tab.len() as i32)
         os_rehash()
-    let tab: *i32 = g_os_tab
-    let mask: i32 = g_os_tcap - 1
+    let mask: i32 = (o.tab.len() as i32) - 1
     var at: i32 = os_hash(buf, len) & mask
-    while tab[at] != 0
-        let k: i32 = tab[at] - 1
+    while o.tab.get(at as i64) != 0
+        let k: i32 = o.tab.get(at as i64) - 1
         if os_same(k, buf, len)
             return 0 - k - 1
         at = (at + 1) & mask
-    if g_os_count >= g_os_cap
-        var cap: i32 = g_os_cap * 2
-        if cap < 16
-            cap = 16
-        g_os_off = os_grow(g_os_off, cap)
-        g_os_len = os_grow(g_os_len, cap)
-        g_os_cap = cap
-    if g_os_wlen + len > g_os_wcap
-        var wcap: i32 = g_os_wcap * 2
-        if wcap < 64
-            wcap = 64
-        while wcap < g_os_wlen + len
-            wcap = wcap * 2
-        g_os_words = os_grow(g_os_words, wcap)
-        g_os_wcap = wcap
-    let k: i32 = g_os_count
-    let offs: *i32 = g_os_off
-    let lens: *i32 = g_os_len
-    let words: *i32 = g_os_words
-    offs[k] = g_os_wlen
-    lens[k] = len
+    let k: i32 = o.off.len() as i32
+    let wstart: i32 = o.words.len() as i32
+    let _: bool = o.off.push(wstart)
+    let _: bool = o.len.push(len)
     var i: i32 = 0
     while i < len
-        words[g_os_wlen + i] = buf[i]
+        let _: bool = o.words.push(buf[i])
         i += 1
-    g_os_wlen = g_os_wlen + len
-    g_os_count = k + 1
-    tab[at] = k + 1
+    o.tab.set(at as i64, k + 1)
     0 - k - 1
 
 # One word of `a op b`.
@@ -351,55 +316,45 @@ pub fn own_set_top(a: i32) -> i32
 
 pub fn own_init(s: *EmitterState)
     let o: *OwnState = malloc(sizeof(OwnState)) as *OwnState
-    o.live = malloc((OWN_INIT_CAP as i64) * sizeof(OwnBinding)) as *OwnBinding
-    o.live_count = 0
-    o.live_cap = OWN_INIT_CAP
-    o.scope_start = malloc((OWN_INIT_CAP as i64) * 4) as *i32
-    o.scope_dead = malloc((OWN_INIT_CAP as i64) * 4) as *i32
-    o.scope_count = 0
-    o.scope_cap = OWN_INIT_CAP
+    o.live = vec_new<OwnBinding>()
+    o.scope_start = vec_new<i32>()
+    o.scope_dead = vec_new<i32>()
     o.seq_next = 0
     o.loop_base = -1
-    o.loop_tbase = malloc((OWN_INIT_CAP as i64) * 4) as *i32
-    o.loop_tcap = OWN_INIT_CAP
+    o.loop_tbase = vec_new<i32>()
     o.ret_seq = 0
     o.has_drop = 0 - 1
-    o.temp_exprs = malloc((OWN_INIT_CAP as i64) * 8) as **Expr
-    o.temp_expr_count = 0
-    o.temp_expr_cap = OWN_INIT_CAP
+    o.temp_exprs = vec_new<*Expr>()
     o.temp_last_reg = 0
     o.temp_last_slot = 0
-    o.temps = malloc((OWN_INIT_CAP as i64) * sizeof(OwnBinding)) as *OwnBinding
-    o.temp_count = 0
-    o.temp_cap = OWN_INIT_CAP
+    o.temps = vec_new<OwnBinding>()
     o.stmt_mark = 0
     o.loop_depth = 0
     o.match_scrut = 0 - 1
     o.fa_cond = 0
     o.fa_path = 0 - 1
     o.fa_mask = 0
-    o.defer_stmts = malloc((OWN_INIT_CAP as i64) * 8) as **Stmt
-    o.defer_pos = malloc((OWN_INIT_CAP as i64) * 4) as *i32
-    o.defer_tpos = malloc((OWN_INIT_CAP as i64) * 4) as *i32
-    o.defer_ret = malloc((OWN_INIT_CAP as i64) * sizeof(TypeKind)) as *TypeKind
-    o.defer_count = 0
-    o.defer_cap = OWN_INIT_CAP
-    o.scope_dstart = malloc((OWN_INIT_CAP as i64) * 4) as *i32
-    o.loop_dstart = malloc((OWN_INIT_CAP as i64) * 4) as *i32
-    o.loop_dcap = OWN_INIT_CAP
+    o.defers = vec_new<OwnDefer>()
+    o.scope_dstart = vec_new<i32>()
+    o.loop_dstart = vec_new<i32>()
     o.in_ret = 0
     s.own = o
 
 fn own_live_at(o: *OwnState, i: i32) -> *OwnBinding
-    let base: *OwnBinding = o.live
-    return @base[i]
+    o.live.get_ptr(i as i64)
 
+# A blank OwnBinding: the fields own_init_binding does not set stay 0.
+fn own_blank_binding() -> OwnBinding
+    OwnBinding { name: strview_empty(), local_idx: 0 - 1, slot: 0, flag: 0, type_name: strview_empty(), moved: 0, count: 0, paths: vec_new<OwnPath>(), fmask: 0, aux: 0, old_field: null, old_path: 0, seq: 0 }
+
+# A shallow copy of a binding's state into a handle (own_assign_begin /
+# own_field_store_begin).  The handle is freed with free(), never dropped, so
+# its `paths` header aliases the live binding's on purpose: it only reads it.
 fn own_copy_binding(dst: *OwnBinding, src: *OwnBinding)
     memcpy(dst as *u8, src as *u8, sizeof(OwnBinding))
 
 fn own_temp_at(o: *OwnState, i: i32) -> *OwnBinding
-    let base: *OwnBinding = o.temps
-    return @base[i]
+    o.temps.get_ptr(i as i64)
 
 # The struct type a binding holds (its elements' type, for an array).
 fn own_binding_type(b: *OwnBinding) -> StrView
@@ -868,12 +823,6 @@ fn own_store_flag(s: *EmitterState, b: *OwnBinding, owned: bool)
 # Bindings and scopes
 # =============================================================================
 
-fn own_grow_live(o: *OwnState)
-    if o.live_count < o.live_cap
-        return
-    let cap: i32 = o.live_cap * 2
-    o.live = realloc(o.live as *u8, (cap as i64) * sizeof(OwnBinding)) as *OwnBinding
-    o.live_cap = cap
 
 # AGAST #3508: the next binding's / temporary's OwnBinding.seq.
 fn own_next_seq(o: *OwnState) -> i32
@@ -899,38 +848,26 @@ fn own_init_binding(o: *OwnState, b: *OwnBinding, slot: i32, flag: i32, ty: StrV
 
 pub fn own_push_scope(s: *EmitterState)
     let o: *OwnState = s.own
-    if o.scope_count >= o.scope_cap
-        let cap: i32 = o.scope_cap * 2
-        o.scope_start = realloc(o.scope_start as *u8, (cap as i64) * 4) as *i32
-        o.scope_dead = realloc(o.scope_dead as *u8, (cap as i64) * 4) as *i32
-        o.scope_dstart = realloc(o.scope_dstart as *u8, (cap as i64) * 4) as *i32
-        o.scope_cap = cap
-    let starts: *i32 = o.scope_start
-    let deads: *i32 = o.scope_dead
-    let dstarts: *i32 = o.scope_dstart
-    starts[o.scope_count] = o.live_count
-    deads[o.scope_count] = 0
-    dstarts[o.scope_count] = o.defer_count
-    o.scope_count = o.scope_count + 1
+    let _: bool = o.scope_start.push(o.live.len() as i32)
+    let _: bool = o.scope_dead.push(0)
+    let _: bool = o.scope_dstart.push(o.defers.len() as i32)
 
 # True once a `return` (or a loop's `break` / `continue`) ended the innermost
 # block: what follows in it is unreachable.
 fn own_scope_is_dead(o: *OwnState) -> bool
-    if o.scope_count <= 0
+    if o.scope_dead.len() == 0
         return false
-    let deads: *i32 = o.scope_dead
-    deads[o.scope_count - 1] != 0
+    o.scope_dead.get(o.scope_dead.len() - 1) != 0
 
 fn own_mark_dead(o: *OwnState)
-    if o.scope_count <= 0
+    if o.scope_dead.len() == 0
         return
-    let deads: *i32 = o.scope_dead
-    deads[o.scope_count - 1] = 1
+    o.scope_dead.set(o.scope_dead.len() - 1, 1)
 
 # Drop live[from..] in reverse, without unregistering them.
 fn own_drop_from(s: *EmitterState, from: i32)
     let o: *OwnState = s.own
-    var i: i32 = o.live_count - 1
+    var i: i32 = (o.live.len() as i32) - 1
     while i >= from
         own_emit_drop(s, own_live_at(o, i))
         i -= 1
@@ -939,38 +876,33 @@ fn own_drop_from(s: *EmitterState, from: i32)
 # in a `return`, after which nothing is reachable) and forget it.
 pub fn own_pop_scope(s: *EmitterState)
     let o: *OwnState = s.own
-    if o.scope_count <= 0
+    if o.scope_start.len() == 0
         return
-    let starts: *i32 = o.scope_start
-    let start: i32 = starts[o.scope_count - 1]
-    let dstarts: *i32 = o.scope_dstart
-    let dstart: i32 = dstarts[o.scope_count - 1]
+    let top: i64 = o.scope_start.len() - 1
+    let start: i32 = o.scope_start.get(top)
+    let dstart: i32 = o.scope_dstart.get(top)
     if not own_scope_is_dead(o)
         own_unwind(s, start, dstart)   # drops and deferred statements (#1625)
-    o.defer_count = dstart
-    o.live_count = start
-    o.scope_count = o.scope_count - 1
+    o.defers.truncate(dstart as i64)
+    o.live.truncate(start as i64)
+    o.scope_start.truncate(top)
+    o.scope_dead.truncate(top)
+    o.scope_dstart.truncate(top)
 
 # Enter / leave a loop body.  `break` and `continue` drop live[loop_base..].
 pub fn own_loop_enter(s: *EmitterState) -> i32
     let o: *OwnState = s.own
     let old: i32 = o.loop_base
-    o.loop_base = o.live_count
+    o.loop_base = o.live.len() as i32
     o.loop_depth = o.loop_depth + 1
     # AGAST #1625: `break` / `continue` run the defers registered from here.
-    if o.loop_depth >= o.loop_dcap
-        let dcap: i32 = o.loop_dcap * 2
-        o.loop_dstart = realloc(o.loop_dstart as *u8, (dcap as i64) * 4) as *i32
-        o.loop_dcap = dcap
-    let ld: *i32 = o.loop_dstart
-    ld[o.loop_depth] = o.defer_count
+    while o.loop_dstart.len() as i32 <= o.loop_depth
+        let _: bool = o.loop_dstart.push(0)
+    o.loop_dstart.set(o.loop_depth as i64, o.defers.len() as i32)
     # AGAST #4387: the temporaries a `break` / `continue` must drop too.
-    if o.loop_depth >= o.loop_tcap
-        let tcap: i32 = o.loop_tcap * 2
-        o.loop_tbase = realloc(o.loop_tbase as *u8, (tcap as i64) * 4) as *i32
-        o.loop_tcap = tcap
-    let lt: *i32 = o.loop_tbase
-    lt[o.loop_depth] = o.temp_count
+    while o.loop_tbase.len() as i32 <= o.loop_depth
+        let _: bool = o.loop_tbase.push(0)
+    o.loop_tbase.set(o.loop_depth as i64, o.temps.len() as i32)
     old
 
 # After the loop body (its scope already popped).
@@ -987,13 +919,11 @@ pub fn own_loop_jump(s: *EmitterState)
     if o.loop_base < 0 or own_scope_is_dead(o)
         return
     # AGAST #1625: the body's deferred statements run first.
-    let ld: *i32 = o.loop_dstart
-    let dbase: i32 = ld[o.loop_depth]
+    let dbase: i32 = o.loop_dstart.get(o.loop_depth as i64)
     # AGAST #4387: the statement's pending temporaries leave with it too,
     # innermost first.
-    let lt: *i32 = o.loop_tbase
-    let tbase: i32 = lt[o.loop_depth]
-    if o.temp_count <= tbase and o.defer_count <= dbase
+    let tbase: i32 = o.loop_tbase.get(o.loop_depth as i64)
+    if (o.temps.len() as i32) <= tbase and (o.defers.len() as i32) <= dbase
         own_drop_from(s, o.loop_base)
     else
         own_unwind_loop(s, o.loop_base, dbase, tbase)
@@ -1056,24 +986,23 @@ pub fn own_temp_slot_of(s: *EmitterState, reg: i32) -> i32
 # it will spill (own_note_temp); keeps the mark.
 pub fn own_temp_marked(s: *EmitterState, e: *Expr) -> bool
     let o: *OwnState = s.own
-    let te: **Expr = o.temp_exprs
     var i: i32 = 0
-    while i < o.temp_expr_count
-        if te[i] == e
+    while i < (o.temp_exprs.len() as i32)
+        if o.temp_exprs.get(i as i64) == e
             return true
         i += 1
     false
 
 # True when the move check marked `e` a temporary; forgets the mark.
 fn own_take_temp_mark(o: *OwnState, e: *Expr) -> bool
-    let te: **Expr = o.temp_exprs
     var i: i32 = 0
-    while i < o.temp_expr_count and te[i] != e
+    while i < (o.temp_exprs.len() as i32) and o.temp_exprs.get(i as i64) != e
         i += 1
-    if i >= o.temp_expr_count
+    if i >= (o.temp_exprs.len() as i32)
         return false
-    o.temp_expr_count = o.temp_expr_count - 1
-    te[i] = te[o.temp_expr_count]
+    let last: i64 = o.temp_exprs.len() - 1
+    o.temp_exprs.set(i as i64, o.temp_exprs.get(last))
+    o.temp_exprs.truncate(last)
     true
 
 # AGAST #2266: after emit_expr wrote array literal `e` (`[N]T` of struct T)
@@ -1093,58 +1022,52 @@ pub fn own_note_array_temp(s: *EmitterState, e: *Expr, slot: i32)
 fn own_push_temp(s: *EmitterState, slot: i32, t: StructElems)
     let o: *OwnState = s.own
     let flag: i32 = own_entry_alloca(s, "i1", "drop flag")
-    if o.temp_count >= o.temp_cap
-        let cap: i32 = o.temp_cap * 2
-        o.temps = realloc(o.temps as *u8, (cap as i64) * sizeof(OwnBinding)) as *OwnBinding
-        o.temp_cap = cap
-    let b: *OwnBinding = own_temp_at(o, o.temp_count)
-    own_init_binding(o, b, slot, flag, t.name, t.count)
-    o.temp_count = o.temp_count + 1
-    own_store_flag(s, b, true)
+    var b: OwnBinding = own_blank_binding()
+    own_init_binding(o, @b, slot, flag, t.name, t.count)
+    let _: bool = o.temps.push(b)
+    own_store_flag(s, own_temp_at(o, (o.temps.len() as i32) - 1), true)
 
 # Drop temps[from..] (newest first) and forget them.
 fn own_drop_temps_from(s: *EmitterState, from: i32)
     let o: *OwnState = s.own
-    if o.temp_count <= from
+    if (o.temps.len() as i32) <= from
         return
     if not own_scope_is_dead(o)
-        var i: i32 = o.temp_count - 1
+        var i: i32 = (o.temps.len() as i32) - 1
         while i >= from
             own_emit_drop(s, own_temp_at(o, i))
             i -= 1
-    o.temp_count = from
+    o.temps.truncate(from as i64)
 
 # AGAST #2518 / #3050: `f(@mk())` lends `mk()`'s temporary to f, and it drops
 # when f returns, not when the statement ends: `look(@make(1)) * 10 + DROPS`
 # counts it.  The `@` (emit_expr_unary) marks the temporaries its operand made
 # lent; emit_expr drops those its call's arguments lent once the call is
 # emitted.  A stack of their slots, newest last.
-var OWN_LENT: *i32 = null
-var OWN_LENT_COUNT: i32 = 0
-var OWN_LENT_CAP: i32 = 0
+# The lent temporaries' slots, newest last (AGAST #5048: a Vec behind a
+# pointer, since a module-level value of a Drop type is refused).
+var g_own_lent: *Vec<i32> = null
+
+fn own_lent_list() -> *Vec<i32>
+    if g_own_lent == null
+        g_own_lent = heap vec_new<i32>()
+    g_own_lent
 
 # Where `temps` is now, for own_lend_temps.
 pub fn own_temp_mark(s: *EmitterState) -> i32
     let o: *OwnState = s.own
-    o.temp_count
+    (o.temps.len() as i32)
 
 # `@op` was just emitted: if op is (a part of) a call's temporary, the
 # temporaries made since `from` are lent to the call `@op` is an argument of.
 pub fn own_lend_temps(s: *EmitterState, op: *Expr, from: i32)
     let o: *OwnState = s.own
-    if o.temp_count <= from or ref_temp_call(s, op) == null
+    if (o.temps.len() as i32) <= from or ref_temp_call(s, op) == null
         return
     var i: i32 = from
-    while i < o.temp_count
-        if OWN_LENT_COUNT >= OWN_LENT_CAP
-            var cap: i32 = OWN_LENT_CAP * 2
-            if cap < 16
-                cap = 16
-            OWN_LENT = realloc(OWN_LENT as *u8, (cap as i64) * 4) as *i32
-            OWN_LENT_CAP = cap
+    while i < (o.temps.len() as i32)
         let lt: *OwnBinding = own_temp_at(o, i)
-        OWN_LENT[OWN_LENT_COUNT] = lt.slot
-        OWN_LENT_COUNT = OWN_LENT_COUNT + 1
+        let _: bool = own_lent_list().push(lt.slot)
         i += 1
 
 fn own_lent_slot_at(o: *OwnState, i: i32) -> i32
@@ -1153,32 +1076,27 @@ fn own_lent_slot_at(o: *OwnState, i: i32) -> i32
 
 # Before a call's arguments: where the lent stack is.
 pub fn own_lent_mark() -> i32
-    OWN_LENT_COUNT
+    own_lent_list().len() as i32
 
 # After the call: drop what its arguments lent (newest first) and forget it.
 pub fn own_drop_lent(s: *EmitterState, from: i32)
     let o: *OwnState = s.own
-    while OWN_LENT_COUNT > from
-        OWN_LENT_COUNT = OWN_LENT_COUNT - 1
-        let slot: i32 = OWN_LENT[OWN_LENT_COUNT]
-        var i: i32 = o.temp_count - 1
+    while (own_lent_list().len() as i32) > from
+        let slot: i32 = own_lent_list().pop()
+        var i: i32 = (o.temps.len() as i32) - 1
         while i >= o.stmt_mark and own_lent_slot_at(o, i) != slot
             i -= 1
         if i >= o.stmt_mark
             if not own_scope_is_dead(o)
                 own_emit_drop(s, own_temp_at(o, i))
-            var j: i32 = i + 1
-            while j < o.temp_count
-                own_copy_binding(own_temp_at(o, j - 1), own_temp_at(o, j))
-                j += 1
-            o.temp_count = o.temp_count - 1
+            o.temps.remove_at(i as i64)
 
 # Bracket each statement: own_stmt_begin before it, own_stmt_end (with
 # what begin returned) after, which drops the temporaries it made.
 pub fn own_stmt_begin(s: *EmitterState) -> i32
     let o: *OwnState = s.own
     let old: i32 = o.stmt_mark
-    o.stmt_mark = o.temp_count
+    o.stmt_mark = (o.temps.len() as i32)
     old
 
 pub fn own_stmt_end(s: *EmitterState, old: i32)
@@ -1289,8 +1207,8 @@ fn own_annotated(loc: *LocalVar) -> bool
         return false
     let ob: *OwnedBinds = f.own_binds
     var i: i32 = 0
-    while i < ob.count
-        if same_source(*(ob.names + i), loc.name)
+    while i < ob.names.len() as i32
+        if same_source(ob.names.get(i as i64), loc.name)
             return true
         i += 1
     false
@@ -1321,7 +1239,7 @@ fn own_register(s: *EmitterState, idx: i32, owned: bool)
     let o: *OwnState = s.own
     # A redeclaration that reuses its storage is the same binding.
     var i: i32 = 0
-    while i < o.live_count
+    while i < (o.live.len() as i32)
         let lb: *OwnBinding = own_live_at(o, i)
         if lb.slot == loc.reg
             lb.local_idx = idx
@@ -1341,33 +1259,35 @@ fn own_register(s: *EmitterState, idx: i32, owned: bool)
         fmask = entry_alloca_begin(s)
         format_into(s, "i{bits}  ; moved fields\n")
         entry_alloca_end(s)
-    own_grow_live(o)
-    let b: *OwnBinding = own_live_at(o, o.live_count)
-    own_init_binding(o, b, loc.reg, flag, name, count)
+    var b: OwnBinding = own_blank_binding()
+    own_init_binding(o, @b, loc.reg, flag, name, count)
     b.name = loc.name
     b.local_idx = idx
     b.paths = paths
     b.fmask = fmask
-    o.live_count = o.live_count + 1
-    own_store_flag(s, b, owned)
-    own_clear_mask(s, b)
+    let _: bool = o.live.push(b)
+    let nb: *OwnBinding = own_live_at(o, (o.live.len() as i32) - 1)
+    own_store_flag(s, nb, owned)
+    own_clear_mask(s, nb)
 
 # Start of a fn body (after its params are bound): the fn's outermost block,
 # holding its by-value move-only params, which the callee owns.
 pub fn own_begin_fn(s: *EmitterState, params: *Param)
     let o: *OwnState = s.own
-    o.live_count = 0
-    o.scope_count = 0
+    o.live.clear()
+    o.scope_start.clear()
+    o.scope_dead.clear()
+    o.scope_dstart.clear()
     o.seq_next = 0
     o.loop_base = -1
     o.ret_seq = 0
-    o.temp_expr_count = 0
-    o.temp_count = 0
+    o.temp_exprs.clear()
+    o.temps.clear()
     o.stmt_mark = 0
     o.temp_last_reg = 0   # registers restart per function
     o.loop_depth = 0
     o.match_scrut = 0 - 1
-    o.defer_count = 0
+    o.defers.clear()
     o.in_ret = 0
     own_push_scope(s)
     var p: *Param = params
@@ -1379,7 +1299,7 @@ pub fn own_begin_fn(s: *EmitterState, params: *Param)
         p = p.next
 
 # After a `let` / `var`: register the binding it declared.  `before` is
-# s.fcx.local_count before the declaration (see mark_let_local).
+# (s.fcx.locals.len() as i32) before the declaration (see mark_let_local).
 pub fn own_decl(s: *EmitterState, stmt: *Stmt, before: i32)
     let idx: i32 = find_local_idx(s, stmt.var_name).unwrap_or(-1)
     if idx < before or idx < 0
@@ -1441,12 +1361,12 @@ fn own_tuple_name(s: *EmitterState, name: StrView, before: i32)
 # The registered binding `name` currently resolves to, or null.
 fn own_lookup(s: *EmitterState, name: StrView) -> *OwnBinding
     let o: *OwnState = s.own
-    if o.live_count == 0
+    if (o.live.len() as i32) == 0
         return null
     let idx: i32 = find_local_idx(s, name).unwrap_or(-1)
     if idx < 0
         return null
-    var i: i32 = o.live_count - 1
+    var i: i32 = (o.live.len() as i32) - 1
     while i >= 0
         let b: *OwnBinding = own_live_at(o, i)
         let bname: StrView = b.name
@@ -1663,13 +1583,7 @@ fn own_mark_temp(s: *EmitterState, e: *Expr)
     if own_temp_type(s, e).name.is_empty()
         return
     let o: *OwnState = s.own
-    if o.temp_expr_count >= o.temp_expr_cap
-        let cap: i32 = o.temp_expr_cap * 2
-        o.temp_exprs = realloc(o.temp_exprs as *u8, (cap as i64) * 8) as **Expr
-        o.temp_expr_cap = cap
-    let te: **Expr = o.temp_exprs
-    te[o.temp_expr_count] = e
-    o.temp_expr_count = o.temp_expr_count + 1
+    let _: bool = o.temp_exprs.push(e)
 
 # True when an argument bound to `p` is passed by value (a move).  A
 # reference or pointer param reaches its argument through it, and borrows
@@ -1841,7 +1755,7 @@ pub fn own_walk(s: *EmitterState, e: *Expr, mv: bool)
 # True when the move check should look at code at this point.
 fn own_checking(s: *EmitterState) -> bool
     let o: *OwnState = s.own
-    if o.live_count == 0 and not own_any_drop(s)
+    if (o.live.len() as i32) == 0 and not own_any_drop(s)
         return false
     not own_scope_is_dead(o)
 
@@ -2151,7 +2065,7 @@ pub fn own_stmt_moves(s: *EmitterState, stmt: *Stmt)
 # head or exit through own_loop_jump's events instead).
 pub fn own_after_stmt(s: *EmitterState, stmt: *Stmt)
     let o: *OwnState = s.own
-    if o.scope_count <= 0
+    if (o.scope_start.len() as i32) <= 0
         return
     let jumps: bool = stmt.kind == StmtKind.Break or stmt.kind == StmtKind.Continue
     if stmt.kind == StmtKind.Return or (jumps and o.loop_depth > 0)
@@ -2193,7 +2107,7 @@ pub fn own_assign_begin(s: *EmitterState, stmt: *Stmt, out_old: *i32, out_flag: 
         let cond: i32 = o.fa_cond
         o.fa_cond = 0
         return own_field_store_begin(s, stmt, cond, out_old, out_flag)
-    if o.live_count == 0
+    if (o.live.len() as i32) == 0
         return null
     let b: *OwnBinding = own_assign_target(s, stmt)
     if b == null
@@ -2348,7 +2262,7 @@ pub fn own_assign_end(s: *EmitterState, h: *OwnBinding, old: i32, old_flag: i32)
         return
     let o: *OwnState = s.own
     var b: *OwnBinding = h
-    var i: i32 = o.live_count - 1
+    var i: i32 = (o.live.len() as i32) - 1
     while i >= 0
         let lb: *OwnBinding = own_live_at(o, i)
         if lb.slot == h.slot
@@ -2408,12 +2322,11 @@ pub fn own_match_begin(s: *EmitterState, e: *Expr, slot: i32, name: StrView) -> 
         return old
     own_push_scope(s)
     let flag: i32 = own_entry_alloca(s, "i1", "drop flag (match scrutinee)")
-    own_grow_live(o)
-    let b: *OwnBinding = own_live_at(o, o.live_count)
-    own_init_binding(o, b, slot, flag, name, 0)
-    o.match_scrut = o.live_count
-    o.live_count = o.live_count + 1
-    own_store_flag(s, b, true)
+    var b: OwnBinding = own_blank_binding()
+    own_init_binding(o, @b, slot, flag, name, 0)
+    o.match_scrut = o.live.len() as i32
+    let _: bool = o.live.push(b)
+    own_store_flag(s, own_live_at(o, (o.live.len() as i32) - 1), true)
     old
 
 # An arm bound the local `name` to a copy of the payload: when the match
@@ -2427,9 +2340,9 @@ pub fn own_match_payload(s: *EmitterState, name: StrView)
     let idx: i32 = find_local_idx(s, name).unwrap_or(-1)
     if idx < 0
         return
-    let n: i32 = o.live_count
+    let n: i32 = (o.live.len() as i32)
     own_register(s, idx, true)
-    if o.live_count > n
+    if (o.live.len() as i32) > n
         own_store_flag(s, own_live_at(o, o.match_scrut), false)
 
 # After the arms have met (and the result phi is emitted): drop the
@@ -2472,8 +2385,8 @@ fn own_emit_ret_drop(s: *EmitterState, b: *OwnBinding)
 # The live bindings and temporaries, newest first.
 fn own_emit_ret_drops(s: *EmitterState)
     let o: *OwnState = s.own
-    var i: i32 = o.live_count - 1
-    var t: i32 = o.temp_count - 1
+    var i: i32 = (o.live.len() as i32) - 1
+    var t: i32 = (o.temps.len() as i32) - 1
     while i >= 0 or t >= 0
         let take_temp: bool = i < 0 or (t >= 0 and own_temp_at(o, t).seq > own_live_at(o, i).seq)
         if take_temp
@@ -2493,14 +2406,16 @@ fn own_emit_ret_drops(s: *EmitterState)
 # fn's start, so no reset is needed per fn.
 pub fn own_reset(s: *EmitterState)
     let o: *OwnState = s.own
-    o.scope_count = 0
-    o.live_count = 0
+    o.scope_start.clear()
+    o.scope_dead.clear()
+    o.scope_dstart.clear()
+    o.live.clear()
     o.loop_base = -1
-    o.temp_expr_count = 0
-    o.temp_count = 0
+    o.temp_exprs.clear()
+    o.temps.clear()
     o.temp_last_reg = 0   # registers restart per function
     o.loop_depth = 0
-    o.defer_count = 0
+    o.defers.clear()
     o.seq_next = 0
 
 # =============================================================================
@@ -2521,25 +2436,15 @@ pub fn own_reset(s: *EmitterState)
 # reaches it on the paths that do.  A deferred statement may move a binding:
 # its flag clears, so the drop that follows it is skipped at run time.
 
-fn own_grow_defers(o: *OwnState)
-    if o.defer_count < o.defer_cap
-        return
-    let cap: i32 = o.defer_cap * 2
-    o.defer_stmts = realloc(o.defer_stmts as *u8, (cap as i64) * 8) as **Stmt
-    o.defer_pos = realloc(o.defer_pos as *u8, (cap as i64) * 4) as *i32
-    o.defer_tpos = realloc(o.defer_tpos as *u8, (cap as i64) * 4) as *i32
-    o.defer_ret = realloc(o.defer_ret as *u8, (cap as i64) * sizeof(TypeKind)) as *TypeKind
-    o.defer_cap = cap
 
 # Emit deferred statement `j` here.  Its statements are a block of their
 # own, so a `defer` inside it belongs to it.  The value the enclosing block
 # was producing (an `if` arm's) still stands afterwards.
 fn own_run_defer(s: *EmitterState, j: i32)
     let o: *OwnState = s.own
-    let ds: **Stmt = o.defer_stmts
-    let d: *Stmt = ds[j]
-    let rets: *TypeKind = o.defer_ret
-    let ret_type: TypeKind = rets[j]
+    let e: OwnDefer = o.defers.get(j as i64)
+    let d: *Stmt = e.stmt
+    let ret_type: TypeKind = e.ret
     let saved: i32 = last_expr_here(s)
     let saved_ctx: StrView = s.fcx.ctx_enum_name
     own_push_scope(s)
@@ -2558,15 +2463,14 @@ fn own_run_defer(s: *EmitterState, j: i32)
 # A deferred statement reached after binding i (defer_pos > i) runs first.
 fn own_unwind(s: *EmitterState, from: i32, dfrom: i32)
     let o: *OwnState = s.own
-    if o.defer_count <= dfrom
+    if (o.defers.len() as i32) <= dfrom
         own_drop_from(s, from)
         return
-    var i: i32 = o.live_count - 1
-    var j: i32 = o.defer_count - 1
+    var i: i32 = (o.live.len() as i32) - 1
+    var j: i32 = (o.defers.len() as i32) - 1
     while i >= from or j >= dfrom
         # Read each time: a deferred statement's own `defer` may grow it.
-        let pos: *i32 = o.defer_pos
-        if j >= dfrom and (i < from or pos[j] > i)
+        if j >= dfrom and (i < from or o.defers.get(j as i64).pos > i)
             own_run_defer(s, j)
             j -= 1
         else
@@ -2581,24 +2485,24 @@ fn own_unwind(s: *EmitterState, from: i32, dfrom: i32)
 # binding (defer_pos).
 fn own_unwind_loop(s: *EmitterState, from: i32, dfrom: i32, tfrom: i32)
     let o: *OwnState = s.own
-    var i: i32 = o.live_count - 1
-    var t: i32 = o.temp_count - 1
-    var j: i32 = o.defer_count - 1
+    var i: i32 = (o.live.len() as i32) - 1
+    var t: i32 = (o.temps.len() as i32) - 1
+    var j: i32 = (o.defers.len() as i32) - 1
     while i >= from or t >= tfrom or j >= dfrom
         # Deferred statement j runs first when it was registered after both
         # the binding and the temporary still to drop.  Read each time: a
         # deferred statement's own `defer` may grow them.
         var run: bool = false
         if j >= dfrom
-            let pos: *i32 = o.defer_pos
-            let tpos: *i32 = o.defer_tpos
-            run = (i < from or pos[j] > i) and (t < tfrom or tpos[j] > t)
+            let pos: i32 = o.defers.get(j as i64).pos
+            let tpos: i32 = o.defers.get(j as i64).tpos
+            run = (i < from or pos > i) and (t < tfrom or tpos > t)
         if run
             own_run_defer(s, j)
             j -= 1
             # The deferred statements may have consumed (lent) a temporary.
-            if t >= o.temp_count
-                t = o.temp_count - 1
+            if t >= (o.temps.len() as i32)
+                t = (o.temps.len() as i32) - 1
         else if t >= tfrom and (i < from or own_temp_at(o, t).seq > own_live_at(o, i).seq)
             own_emit_drop(s, own_temp_at(o, t))
             t -= 1
@@ -2617,15 +2521,15 @@ pub fn own_before_ret(s: *EmitterState)
     let o: *OwnState = s.own
     if o.in_ret != 0
         return
-    if o.live_count == 0 and o.temp_count == 0 and o.defer_count == 0
+    if (o.live.len() as i32) == 0 and (o.temps.len() as i32) == 0 and (o.defers.len() as i32) == 0
         return
     if own_scope_is_dead(o)
         return
     o.in_ret = 1
-    if o.defer_count == 0
+    if (o.defers.len() as i32) == 0
         own_emit_ret_drops(s)
     else
-        var t: i32 = o.temp_count - 1
+        var t: i32 = (o.temps.len() as i32) - 1
         while t >= 0
             own_emit_drop(s, own_temp_at(o, t))
             t -= 1
@@ -2637,13 +2541,9 @@ pub fn own_defer(s: *EmitterState, d: *Stmt, ret_type: TypeKind)
     let o: *OwnState = s.own
     if own_scope_is_dead(o)
         return
-    own_grow_defers(o)
-    let ds: **Stmt = o.defer_stmts
-    let pos: *i32 = o.defer_pos
-    let tpos: *i32 = o.defer_tpos
-    let rets: *TypeKind = o.defer_ret
-    ds[o.defer_count] = d
-    pos[o.defer_count] = o.live_count
-    tpos[o.defer_count] = o.temp_count
-    rets[o.defer_count] = ret_type
-    o.defer_count = o.defer_count + 1
+    var e: OwnDefer
+    e.stmt = d
+    e.pos = o.live.len() as i32
+    e.tpos = o.temps.len() as i32
+    e.ret = ret_type
+    let _: bool = o.defers.push(e)

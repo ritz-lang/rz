@@ -281,7 +281,7 @@ fn bind_scalar_borrow_param(s: *EmitterState, param: *Param, alloca_reg: i32) ->
     let slot: i32 = emit_borrow_slot_load(s, alloca_reg)
     add_local(s, param.name, slot, pt)
     if pt == TypeKind.Bool
-        local_at(s, s.fcx.local_count - 1).is_bool = 1
+        local_at(s, (s.fcx.locals.len() as i32) - 1).is_bool = 1
     mark_lent_param(s, param)
     return 1
 
@@ -408,8 +408,8 @@ fn emit_bool_param_spill(s: *EmitterState, param: *Param)
     # AGAST #1521: the slot is i64, but print interpolation must still see a
     # bool (`print("{b}")` prints true/false), the same as emit_var_decl's
     # bool locals.
-    if s.fcx.local_count > 0
-        let bool_loc: *LocalVar = local_at(s, s.fcx.local_count - 1)
+    if (s.fcx.locals.len() as i32) > 0
+        let bool_loc: *LocalVar = local_at(s, (s.fcx.locals.len() as i32) - 1)
         bool_loc.is_bool = 1
 
 # AGAST #1685, #4460 — every fixed-size alloca belongs in the entry block.
@@ -438,49 +438,41 @@ fn splice_entry_allocas(s: *EmitterState, body_start: i64)
     if n <= 0
         return
     out_insert(s, body_start, s.ir.entry_allocas.as_view())
-    # Rebuild the frame-limit marks.  They are sorted by offset; the buffer's
-    # lines now start at body_start (in emission order), and every original
-    # mark at or after body_start shifted up by n.
-    let cap: i32 = s.fcx.fm_count + s.ir.ea_count
-    let marks: *FrameMark = malloc((cap as i64) * sizeof(FrameMark)) as *FrameMark
-    var w: i32 = 0
-    var i: i32 = 0
-    while i < s.fcx.fm_count
-        let m: *FrameMark = s.fcx.fm + (i as i64)
+    # Rebuild the frame-limit marks in a fresh Vec (the old one is dropped
+    # when this moves in).  They are sorted by offset; the buffer's lines now
+    # start at body_start (in emission order), and every original mark at or
+    # after body_start shifted up by n.
+    var rebuilt: Vec<FrameMark> = vec_with_cap<FrameMark>(s.fcx.fm.len() + s.ir.ea_marks.len())
+    var i: i64 = 0
+    while i < s.fcx.fm.len()
+        let m: FrameMark = s.fcx.fm.get(i)
         if m.off >= body_start
             break
-        let d: *FrameMark = marks + (w as i64)
-        d.off = m.off
-        d.line = m.line
-        d.col = m.col
-        w += 1
+        let _: bool = rebuilt.push(m)
         i += 1
-    var e: i32 = 0
-    while e < s.ir.ea_count
-        let em: *FrameMark = s.ir.ea_marks + (e as i64)
-        let d2: *FrameMark = marks + (w as i64)
-        d2.off = body_start + em.off
-        d2.line = em.line
-        d2.col = em.col
-        w += 1
+    var e: i64 = 0
+    while e < s.ir.ea_marks.len()
+        let em: FrameMark = s.ir.ea_marks.get(e)
+        var m: FrameMark
+        m.off = body_start + em.off
+        m.line = em.line
+        m.col = em.col
+        let _: bool = rebuilt.push(m)
         e += 1
-    while i < s.fcx.fm_count
-        let m2: *FrameMark = s.fcx.fm + (i as i64)
-        let d3: *FrameMark = marks + (w as i64)
-        d3.off = m2.off + n
-        d3.line = m2.line
-        d3.col = m2.col
-        w += 1
+    while i < s.fcx.fm.len()
+        let m0: FrameMark = s.fcx.fm.get(i)
+        var m: FrameMark
+        m.off = m0.off + n
+        m.line = m0.line
+        m.col = m0.col
+        let _: bool = rebuilt.push(m)
         i += 1
-    free(s.fcx.fm as *u8)
-    s.fcx.fm = marks
-    s.fcx.fm_count = w
-    s.fcx.fm_cap = cap
+    s.fcx.fm = rebuilt
     # AGAST #4461: deferred load lines move with the body too.
     defer_loads_shift(s, n)
     # The next fn starts empty (grows are kept for reuse).
     s.ir.entry_allocas.data.len = 0
-    s.ir.ea_count = 0
+    s.ir.ea_marks.clear()
 
 # AGAST #4461: the generic line scanners the deferred-load splice uses live in
 # emitter_core (scan_find and friends); they were the deleted copy-scan
@@ -650,7 +642,7 @@ fn emit_fn(s: *EmitterState, f: *FnDef)
     s.fcx.label_counter = 0
     # AGAST #1335 — the entry block is unlabelled; see ENTRY_BLOCK_LABEL.
     s.fcx.current_label = ENTRY_BLOCK_LABEL
-    s.fcx.local_count = 0
+    s.fcx.locals.clear()
     narrowing_begin_fn(s, f.params)   # AGAST #1364
     s.fcx.break_label = -1
     s.fcx.continue_label = -1
@@ -992,7 +984,7 @@ fn emit_impl_method(s: *EmitterState, ib: *ImplBlock, method: *FnDef)
     # AGAST #1335 — the entry block is unlabelled; see ENTRY_BLOCK_LABEL.
     # Set BEFORE clear_last_expr below, which stamps last_expr_label with it.
     s.fcx.current_label = ENTRY_BLOCK_LABEL
-    s.fcx.local_count = 0
+    s.fcx.locals.clear()
     narrowing_begin_fn(s, method.params)   # AGAST #1364
     s.fcx.break_label = -1
     s.fcx.continue_label = -1
@@ -2363,20 +2355,16 @@ pub fn emit_module(m: *Module, out: *String, alloc: *Allocator, mono: *MonoCtx, 
         ir: IrBuf {
             out: out,
             entry_allocas: arena_string(alloc, ENTRY_ALLOCA_BYTES),   # AGAST #4460
-            ea_marks: null,
-            ea_count: 0,
-            ea_cap: 0,
+            ea_marks: vec_new<FrameMark>(),
             entry_out_saved: null,
-            dloads: null,   # AGAST #4461 — deferred large-struct loads
-            dload_count: 0,
-            dload_cap: 0,
-            strings: NameList { items: null, count: 0, cap: 0 },
-            externs: NameList { items: null, count: 0, cap: 0 },
-            emitted_structs: NameList { items: null, count: 0, cap: 0 },
-            late_enums: NameList { items: null, count: 0, cap: 0 },
-            late_tuples: NameList { items: null, count: 0, cap: 0 },
-            emitted_fns: NameList { items: null, count: 0, cap: 0 },
-            emitted_globals: NameList { items: null, count: 0, cap: 0 },
+            dloads: vec_new<DeferredLoad>(),   # AGAST #4461 — deferred large-struct loads
+            strings: NameList { items: vec_new<StrView>() },
+            externs: NameList { items: vec_new<StrView>() },
+            emitted_structs: NameList { items: vec_new<StrView>() },
+            late_enums: NameList { items: vec_new<StrView>() },
+            late_tuples: NameList { items: vec_new<StrView>() },
+            emitted_fns: NameList { items: vec_new<StrView>() },
+            emitted_globals: NameList { items: vec_new<StrView>() },
             sret_helpers_used: 0,
             fmod_helpers_used: 0,   # AGAST #3817 — see emit_fmod_helpers
             print_helpers_used: 0,   # AGAST #1521 — see emit_print_helpers
@@ -2389,9 +2377,7 @@ pub fn emit_module(m: *Module, out: *String, alloc: *Allocator, mono: *MonoCtx, 
         fcx: FnCtx {
             reg_counter: 1,
             label_counter: 0,
-            locals: null,
-            locals_cap: 0,
-            local_count: 0,
+            locals: vec_new<LocalVar>(),
             break_label: -1,
             continue_label: -1,
             last_expr_reg: 0,
@@ -2423,9 +2409,7 @@ pub fn emit_module(m: *Module, out: *String, alloc: *Allocator, mono: *MonoCtx, 
             match_scrut_kind: 0,
             match_scrut_int: TypeKind.Void,
             match_scrut_str: 0,
-            wanted: null,   # AGAST #2260
-            wanted_count: 0,
-            wanted_cap: 0,
+            wanted: vec_new<*Expr>(),   # AGAST #2260
             packed_marks: vec_new<bool>(),   # AGAST #4462 — see packed_mark / packed_marked
             narrow_params: null,
             narrow_decls: [NarrowDecl { name: strview_empty(), decl_type: TypeKind.Void, declared: TypeKind.Void, init: null }; 256],
@@ -2437,14 +2421,10 @@ pub fn emit_module(m: *Module, out: *String, alloc: *Allocator, mono: *MonoCtx, 
             assert_cap_ok: 0,
             assert_cap_l: 0,
             assert_cap_r: 0,
-            fm: null,
-            fm_count: 0,
-            fm_cap: 0,
+            fm: vec_new<FrameMark>(),
             fm_line: 0,
             fm_col: 0,
-            fs: null,
-            fs_count: 0,
-            fs_cap: 0
+            fs: vec_new<FrameSlot>()
         },
         sym: SymTab {
             module: m,

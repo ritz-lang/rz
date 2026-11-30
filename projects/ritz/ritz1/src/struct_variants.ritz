@@ -30,6 +30,7 @@ import ritzlib.str
 import ritzlib.string
 import ritzlib.hash
 import ritzlib.span       # span_from_strview: fnv1a_str keys
+import ritzlib.gvec       # Vec<T>: the noted structs and gated fns (AGAST #5048)
 
 import tokens_gen
 
@@ -50,9 +51,15 @@ pub const TYPE_NOTE_STRUCT: i32 = 0
 pub const TYPE_NOTE_ENUM: i32 = 1
 pub const TYPE_NOTE_ALIAS: i32 = 2
 
-var g_sv: *StructVariant = null
-var g_sv_count: i64 = 0
-var g_sv_cap: i64 = 0
+# The noted types, held until the compiler exits (the OS reclaims them).
+# A module-level value of a Drop type is refused: it would never be dropped,
+# so the Vec lives behind a raw pointer, as main.ritz's g_processed does.
+var g_sv: *Vec<StructVariant> = null
+
+fn sv_list() -> *Vec<StructVariant>
+    if g_sv == null
+        g_sv = heap vec_new<StructVariant>()
+    g_sv
 
 # A fn gated out by [[target_os]]/[[target_arch]] (AGAST #4055, #4117): name,
 # line, file, target.
@@ -62,14 +69,17 @@ struct FnVariant
     file: StrView            # the defining file (shared copy, never freed)
     target: u64          # hash of the [[target_os]]/[[target_arch]] gate; never 0
 
-var g_fv: *FnVariant = null
-var g_fv_count: i64 = 0
-var g_fv_cap: i64 = 0
+var g_fv: *Vec<FnVariant> = null
+
+fn fv_list() -> *Vec<FnVariant>
+    if g_fv == null
+        g_fv = heap vec_new<FnVariant>()
+    g_fv
 
 # Forget every noted struct and fn: the driver re-parses from scratch (#1475).
 pub fn struct_variants_reset()
-    g_sv_count = 0
-    g_fv_count = 0
+    sv_list().clear()
+    fv_list().clear()
 
 # The hash a `[[target_os = "<os>"]]` (or `[[target_arch = "<arch>"]]`)
 # value is noted under, prefixed by the attribute name so an os and an arch
@@ -127,17 +137,7 @@ pub fn type_note(tokens: *Token, end: i32, name_sv: StrView, file: StrView, targ
         from = from - 1
     if from < 0
         return
-    if g_sv_count == g_sv_cap
-        var cap: i64 = g_sv_cap * 2
-        if cap == 0
-            cap = 64
-        let grown: *StructVariant = realloc(g_sv as *u8, cap * sizeof(StructVariant)) as *StructVariant
-        if grown == null
-            eprints("error: ritz1: out of memory recording struct definitions\n")
-            sys_exit(70)
-        g_sv = grown
-        g_sv_cap = cap
-    let v: *StructVariant = g_sv + g_sv_count
+    var v: StructVariant
     v.name = name_sv
     v.line = (tokens + from).line
     v.file = file
@@ -148,14 +148,16 @@ pub fn type_note(tokens: *Token, end: i32, name_sv: StrView, file: StrView, targ
     # `pub struct N` / `pub enum N` / `pub type N`: `pub` is two tokens
     # before the name.
     v.is_pub = from >= 2 and (tokens + from - 2).kind == TOK_PUB
-    g_sv_count = g_sv_count + 1
+    if not sv_list().push(v)
+        eprints("error: ritz1: out of memory recording struct definitions\n")
+        sys_exit(70)
 
 # Every type noted since the last reset, in parse order (AGAST #4609).
 pub fn type_note_count() -> i64
-    g_sv_count
+    sv_list().len()
 
 pub fn type_note_at(i: i64) -> *StructVariant
-    g_sv + i
+    sv_list().get_ptr(i)
 
 fn sv_same_name(a: *StructVariant, b: *StructVariant) -> i32
     a.name.eq(b.name) as i32
@@ -206,11 +208,11 @@ fn sv_report(earlier: *StructVariant, later: *StructVariant)
 pub fn struct_variants_check() -> bool
     var bad: i32 = 0
     var i: i64 = 1
-    while i < g_sv_count
-        let b: *StructVariant = g_sv + i
+    while i < sv_list().len()
+        let b: *StructVariant = sv_list().get_ptr(i)
         var j: i64 = 0
         while j < i
-            let a: *StructVariant = g_sv + j
+            let a: *StructVariant = sv_list().get_ptr(j)
             if a.kind == TYPE_NOTE_STRUCT and b.kind == TYPE_NOTE_STRUCT and a.body != b.body and sv_same_name(a, b) == 1 and sv_coexist(a, b) == 1 and sv_twins(a, b) == 0
                 sv_report(a, b)
                 bad = 1
@@ -231,22 +233,14 @@ pub fn struct_variants_check() -> bool
 # parsed.  Bodies are not compared: any second definition conflicts.
 
 pub fn fn_variant_note(name_sv: StrView, line: i32, file: StrView, target: u64)
-    if g_fv_count == g_fv_cap
-        var cap: i64 = g_fv_cap * 2
-        if cap == 0
-            cap = 64
-        let grown: *FnVariant = realloc(g_fv as *u8, cap * sizeof(FnVariant)) as *FnVariant
-        if grown == null
-            eprints("error: ritz1: out of memory recording gated fns\n")
-            sys_exit(70)
-        g_fv = grown
-        g_fv_cap = cap
-    let v: *FnVariant = g_fv + g_fv_count
+    var v: FnVariant
     v.name = name_sv
     v.line = line
     v.file = file
     v.target = target
-    g_fv_count = g_fv_count + 1
+    if not fv_list().push(v)
+        eprints("error: ritz1: out of memory recording gated fns\n")
+        sys_exit(70)
 
 fn fv_same_name(a: *FnVariant, b: *FnVariant) -> i32
     a.name.eq(b.name) as i32
@@ -274,11 +268,11 @@ fn fv_report(earlier: *FnVariant, later: *FnVariant)
 pub fn fn_variants_check() -> bool
     var bad: i32 = 0
     var i: i64 = 1
-    while i < g_fv_count
-        let b: *FnVariant = g_fv + i
+    while i < fv_list().len()
+        let b: *FnVariant = fv_list().get_ptr(i)
         var j: i64 = 0
         while j < i
-            let a: *FnVariant = g_fv + j
+            let a: *FnVariant = fv_list().get_ptr(j)
             if a.target == b.target and fv_same_name(a, b) == 1
                 fv_report(a, b)
                 bad = 1

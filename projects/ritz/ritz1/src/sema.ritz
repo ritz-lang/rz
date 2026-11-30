@@ -63,6 +63,7 @@
 # find_impl_method_by_symbol); moving them off emitter_core belongs to #1816's
 # layering child tickets.
 
+import ritzlib.gvec   # Vec<T>: Sema's scope (AGAST #5048)
 import ritzlib.cstr
 import ritzlib.sys
 import ritzlib.io
@@ -186,9 +187,7 @@ struct Sema
     fn_map: HashMapI64     # fnv1a(name) -> the first FnDef of that name
     struct_map: HashMapI64 # fnv1a(name) -> the first StructDef of that name
     # The locals in scope in the fn being walked, innermost last.
-    scope: *SemaVar
-    scope_top: i32
-    scope_cap: i32
+    scope: Vec<SemaVar>   # AGAST #5048: one Vec, not a `*T` + count + `_cap`
     cur_fn: *FnDef         # the fn being walked; null for a global or const
     # Where bool_check last reported: one report per place (AGAST #2342).
     bool_err_line: i32
@@ -248,9 +247,7 @@ pub fn sema_init(ctx: *ParseCtx, sm: *Sema, m: *Module, file: StrView)
         if not sm.struct_map.contains(sk)
             sm.struct_map.insert(sk, st as i64)
         st = st.next
-    sm.scope_cap = 256
-    sm.scope = malloc(sm.scope_cap as i64 * sizeof(SemaVar)) as *SemaVar
-    sm.scope_top = 0
+    sm.scope = vec_with_cap<SemaVar>(256)
     sm.cur_fn = null
     sm.bool_err_line = 0
     sm.bool_err_col = 0
@@ -352,23 +349,22 @@ fn sema_view_struct(name_sv: StrView) -> *StructDef
 const SEMA_TUPLE_NAME_LEN: i32 = 13
 # The name plus its NUL, rounded up (AGAST #1820: no magic alloc sizes).
 const SEMA_TUPLE_NAME_BUF: i64 = 16
-var g_sema_tuples: **StructDef
-var g_sema_tuple_count: i32 = 0
-var g_sema_tuple_cap: i32 = 0
+# Every tuple struct made this compile, behind a pointer because a module-level
+# value of a Drop type is refused (AGAST #5048).
+var g_sema_tuples: *Vec<*StructDef> = null
+
+fn sema_tuple_list() -> *Vec<*StructDef>
+    if g_sema_tuples == null
+        g_sema_tuples = heap vec_new<*StructDef>()
+    g_sema_tuples
 
 # A new tuple struct with `fields`, named for its index.
 pub fn sema_tuple_new(fields: *StructField) -> *StructDef
-    if g_sema_tuple_count >= g_sema_tuple_cap
-        var cap: i32 = g_sema_tuple_cap * 2
-        if cap < 8
-            cap = 8
-        g_sema_tuples = realloc(g_sema_tuples as *u8, (cap as i64) * 8) as **StructDef
-        g_sema_tuple_cap = cap
     let st: *StructDef = calloc(1, sizeof(StructDef)) as *StructDef
     let name: *u8 = malloc(SEMA_TUPLE_NAME_BUF)
     let tuple_lit: StrView = "(tuple)"
     memcpy(name, tuple_lit.ptr, tuple_lit.len)
-    var n: i32 = g_sema_tuple_count
+    var n: i32 = sema_tuple_list().len() as i32
     var at: i32 = SEMA_TUPLE_NAME_LEN - 1
     while at >= 7
         *(name + at) = ('0' as i32 + n % 10) as u8
@@ -377,9 +373,7 @@ pub fn sema_tuple_new(fields: *StructField) -> *StructDef
     *(name + SEMA_TUPLE_NAME_LEN) = 0
     st.name = StrView { ptr: name, len: SEMA_TUPLE_NAME_LEN as i64 }
     st.fields = fields
-    let ts: **StructDef = g_sema_tuples
-    ts[g_sema_tuple_count] = st
-    g_sema_tuple_count = g_sema_tuple_count + 1
+    let _: bool = sema_tuple_list().push(st)
     st
 
 # The tuple struct `name` names, or null.
@@ -391,10 +385,9 @@ pub fn sema_tuple_struct(name: StrView) -> *StructDef
     while at < SEMA_TUPLE_NAME_LEN
         n = n * 10 + (name.get(at) as i32 - '0' as i32)
         at += 1
-    if n < 0 or n >= g_sema_tuple_count
+    if n < 0 or n >= (sema_tuple_list().len() as i32)
         return null
-    let ts: **StructDef = g_sema_tuples
-    ts[n]
+    sema_tuple_list().get(n as i64)
 
 # The struct named `name`: the first of that name, as the emitter's
 # find_struct resolves it.  Not a tuple struct Sema made: a nameless tuple
@@ -432,10 +425,7 @@ pub fn sema_ty_unknown(t: *SemaTy)
 pub fn sema_bind_ty(sm: *Sema, name: StrView, t: *SemaTy, is_let: i32)
     if name.ptr == null or name.len <= 0
         return
-    if sm.scope_top >= sm.scope_cap
-        sm.scope_cap = sm.scope_cap * 2
-        sm.scope = realloc(sm.scope as *u8, sm.scope_cap as i64 * sizeof(SemaVar)) as *SemaVar
-    let v: *SemaVar = @sm.scope[sm.scope_top]
+    var v: SemaVar
     v.name = name
     v.kind = t.kind
     v.type_name = t.name
@@ -460,7 +450,7 @@ pub fn sema_bind_ty(sm: *Sema, name: StrView, t: *SemaTy, is_let: i32)
     v.let_lent = 0
     v.tuple = 0
     v.bk_tuple = null
-    sm.scope_top = sm.scope_top + 1
+    let _: bool = sm.scope.push(v)
 
 # A binding Sema can't type.
 pub fn sema_bind(sm: *Sema, name_sv: StrView)
@@ -470,9 +460,9 @@ pub fn sema_bind(sm: *Sema, name_sv: StrView)
 
 # The innermost local named `name`, or null.
 pub fn sema_find_local(sm: *Sema, name_sv: StrView) -> *SemaVar
-    var i: i32 = sm.scope_top - 1
+    var i: i32 = (sm.scope.len() as i32) - 1
     while i >= 0
-        let v: *SemaVar = @sm.scope[i]
+        let v: *SemaVar = sm.scope.get_ptr(i as i64)
         if name_eq(v.name, name_sv) == 1
             return v
         i = i - 1

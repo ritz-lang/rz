@@ -55,16 +55,18 @@ RITZ1_SRC = RITZ_ROOT / "ritz1" / "src"
 # The lexer and everything it transitively imports. ritz0 compiles one module
 # at a time, so each is compiled and linked explicitly.
 LOCAL_MODULES = ["tokens_gen", "lexer_scan_gen", "lexer"]
-RITZLIB_MODULES = ["memory", "strview", "sys", "str"]
+RITZLIB_MODULES = ["memory", "gvec", "strview", "sys", "str"]
 
 PROBE_HEAD = """\
 import tokens_gen
 import lexer
+import ritzlib.gvec
 
 # Returns start-minus-2^32 (0 when the position survived), or -1 if the lexer
 # produced a different token kind than the case expects.
 fn probe(buf: *u8, n: i64, want_kind: i32) -> i64
     var lex: Lexer
+    lex.string_buf = vec_new<i8>()   # write the owning field before the borrow
     let big: i64 = 4294967296
     let base: *u8 = ((buf as i64) - big) as *u8
     lexer_init(@lex, StrView {{ ptr: (base), len: (big + n) }})

@@ -94,9 +94,8 @@ const OC_MAX_DEPTH: i32 = 32
 # OcState.match_scrut for a match that owns nothing (AGAST #2178).
 const OC_MATCH_LENT: i32 = 0 - 2
 
-# Loop move-check events: [kind, id, depth, a, b, c, d, e, f], `id` the
-# binding's identity and `depth` the loop nesting depth they belong to.
-const OC_EV_INTS: i32 = 9
+# Loop move-check events: one LoopEvent, whose fields are kind, id and depth,
+# then a..f.  `id` is the binding's identity and `depth` the loop nesting depth.
 # Loop entry: a = shadow before, b = moved, c:d = its move, e = fmoved,
 # f = fshadow before.
 const OC_EV_SAVE: i32 = 1
@@ -154,32 +153,40 @@ struct OcLent
     vi: i32
     name: StrView
 
+struct LoopEvent
+    kind: i32
+    id: i32
+    depth: i32
+    a: i32
+    b: i32
+    c: i32
+    d: i32
+    e: i32
+    f: i32
+
+struct FieldMove
+    id: i32
+    path: i32
+    line: i32
+    col: i32
+
 struct OcState
     module: *Module      # the module any_drop was found for
     has_drop: i32        # 1 when it has an `impl Drop`; -1 not yet known
-    live: *OcBind
-    live_count: i32
-    live_cap: i32
-    scope_start: *i32
-    scope_dead: *i32
-    scope_dstart: *i32
-    scope_count: i32
-    scope_cap: i32
+    live: Vec<OcBind>
+    scope_start: Vec<i32>
+    scope_dead: Vec<i32>
+    scope_dstart: Vec<i32>
     last_pop_dead: i32
     loop_base: i32
     loop_depth: i32
-    loop_dstart: *i32
-    loop_dcap: i32
-    loop_ev: *i32
-    loop_ev_count: i32
-    loop_ev_cap: i32
-    fm_loc: *i32         # field moves: [id, path, line, col]
-    fm_count: i32
-    fm_cap: i32
+    loop_dstart: Vec<i32>
+    # Loop events: one LoopEvent each (AGAST #5048: a Vec, not a flat
+    # flat `*i32` of columns with a count and a `_cap`).
+    loop_ev: Vec<LoopEvent>
+    fm_loc: Vec<FieldMove>
     match_scrut: i32
-    defer_stmts: **Stmt
-    defer_count: i32
-    defer_cap: i32
+    defer_stmts: Vec<*Stmt>
     cur_defer: *Stmt
     in_ret: i32
     next_id: i32
@@ -188,12 +195,8 @@ struct OcState
     lent: Vec<OcLent>
     # The hook stack: block kinds, and the saved state of the `if`s, arms,
     # matches and loops being walked.
-    blocks: *i32
-    block_count: i32
-    block_cap: i32
-    saved: *i64
-    saved_count: i32
-    saved_cap: i32
+    blocks: Vec<i32>
+    saved: Vec<i64>
     body_pending: i32    # the kind the next statement list is (OC_BLOCK_*), or 0
     # How many diagnostics oc_out holds (own_check_flush).
     errors: i32
@@ -205,7 +208,7 @@ struct OcState
     last_col: i32
 
 # The checker's state, made on first use and kept for the compile: a heap
-# object, since its Vec<OcLent> has a Drop a module-level value never runs.
+# object, since its Vec fields have a Drop a module-level value never runs.
 var OC_STATE: *OcState = null
 
 fn oc() -> *OcState
@@ -213,101 +216,70 @@ fn oc() -> *OcState
         return OC_STATE
     let o: *OcState = calloc(1, sizeof(OcState)) as *OcState
     OC_STATE = o
-    o.live = malloc((OC_INIT_CAP as i64) * sizeof(OcBind)) as *OcBind
-    o.live_cap = OC_INIT_CAP
-    o.scope_start = malloc((OC_INIT_CAP as i64) * 4) as *i32
-    o.scope_dead = malloc((OC_INIT_CAP as i64) * 4) as *i32
-    o.scope_dstart = malloc((OC_INIT_CAP as i64) * 4) as *i32
-    o.scope_cap = OC_INIT_CAP
     o.loop_base = 0 - 1
-    o.loop_dstart = malloc((OC_INIT_CAP as i64) * 4) as *i32
-    o.loop_dcap = OC_INIT_CAP
-    o.loop_ev = malloc((OC_INIT_CAP * OC_EV_INTS * 4) as i64) as *i32
-    o.loop_ev_cap = OC_INIT_CAP
-    o.fm_loc = malloc((OC_INIT_CAP * 16) as i64) as *i32
-    o.fm_cap = OC_INIT_CAP
     o.match_scrut = 0 - 1
-    o.defer_stmts = malloc((OC_INIT_CAP as i64) * 8) as **Stmt
-    o.defer_cap = OC_INIT_CAP
-    o.blocks = malloc((OC_INIT_CAP as i64) * 4) as *i32
-    o.block_cap = OC_INIT_CAP
-    o.saved = malloc((OC_INIT_CAP as i64) * 8) as *i64
-    o.saved_cap = OC_INIT_CAP
     o.has_drop = 0 - 1
     o
 
 fn oc_live_at(o: *OcState, i: i32) -> *OcBind
-    let base: *OcBind = o.live
-    return @base[i]
+    o.live.get_ptr(i as i64)
 
-fn oc_ev_at(o: *OcState, i: i32) -> *i32
-    let base: *i32 = o.loop_ev
-    return base + i * OC_EV_INTS
+fn oc_ev_at(o: *OcState, i: i32) -> *LoopEvent
+    o.loop_ev.get_ptr(i as i64)
 
 fn oc_ev_push(o: *OcState, kind: i32, id: i32, a: i32, b: i32, c: i32, d: i32, e: i32, f: i32)
-    if o.loop_ev_count >= o.loop_ev_cap
-        let cap: i32 = o.loop_ev_cap * 2
-        o.loop_ev = realloc(o.loop_ev as *u8, (cap * OC_EV_INTS * 4) as i64) as *i32
-        o.loop_ev_cap = cap
-    let ev: *i32 = oc_ev_at(o, o.loop_ev_count)
-    ev[0] = kind
-    ev[1] = id
-    ev[2] = o.loop_depth
-    ev[3] = a
-    ev[4] = b
-    ev[5] = c
-    ev[6] = d
-    ev[7] = e
-    ev[8] = f
-    o.loop_ev_count = o.loop_ev_count + 1
+    var ev: LoopEvent
+    ev.kind = kind
+    ev.id = id
+    ev.depth = o.loop_depth
+    ev.a = a
+    ev.b = b
+    ev.c = c
+    ev.d = d
+    ev.e = e
+    ev.f = f
+    let _: bool = o.loop_ev.push(ev)
 
 # AGAST #2168: remember where path `path` of the binding `id` moved.
 fn oc_fm_push(o: *OcState, id: i32, path: i32, line: i32, col: i32)
-    if o.fm_count >= o.fm_cap
-        let cap: i32 = o.fm_cap * 2
-        o.fm_loc = realloc(o.fm_loc as *u8, (cap * 16) as i64) as *i32
-        o.fm_cap = cap
-    let base: *i32 = o.fm_loc
-    let r: *i32 = base + o.fm_count * 4
-    r[0] = id
-    r[1] = path
-    r[2] = line
-    r[3] = col
-    o.fm_count = o.fm_count + 1
+    var r: FieldMove
+    r.id = id
+    r.path = path
+    r.line = line
+    r.col = col
+    let _: bool = o.fm_loc.push(r)
 
 # The latest record of that path below index `bound`, or None.
 fn oc_fm_latest_below(o: *OcState, id: i32, path: i32, bound: i32) -> Option<i32>
-    let base: *i32 = o.fm_loc
     var i: i32 = bound - 1
     while i >= 0
-        let r: *i32 = base + i * 4
-        if r[0] == id and r[1] == path
+        let r: FieldMove = o.fm_loc.get(i as i64)
+        if r.id == id and r.path == path
             return Some(i)
         i -= 1
     None
 
 fn oc_fm_index(o: *OcState, id: i32, path: i32) -> Option<i32>
-    oc_fm_latest_below(o, id, path, o.fm_count)
+    oc_fm_latest_below(o, id, path, o.fm_loc.len() as i32)
 
-# That move: [id, path, line, col], or null.
-fn oc_fm_find(o: *OcState, id: i32, path: i32) -> *i32
+# That move, or null.
+fn oc_fm_find(o: *OcState, id: i32, path: i32) -> *FieldMove
     let i: i32 = oc_fm_index(o, id, path).unwrap_or(-1)
     if i < 0
         return null
-    let base: *i32 = o.fm_loc
-    base + i * 4
+    o.fm_loc.get_ptr(i as i64)
 
 # The path in `bits` (bits != 0) that moved first, as ritz0 names the first
 # entry of its moved fields.
 fn oc_first_moved(o: *OcState, id: i32, bits: i32) -> i32
     var best: i32 = 0
-    var best_at: i32 = o.fm_count
+    var best_at: i32 = o.fm_loc.len() as i32
     var i: i32 = own_set_top(bits) - 1
     while i >= 0
         if own_set_has(bits, i) == 1
             var at: i32 = oc_fm_index(o, id, i).unwrap_or(-1)
             if at < 0
-                at = o.fm_count
+                at = o.fm_loc.len() as i32
             if at <= best_at
                 best = i
                 best_at = at
@@ -317,34 +289,18 @@ fn oc_first_moved(o: *OcState, id: i32, bits: i32) -> i32
 # --- The hook stack ---------------------------------------------------------------
 
 fn oc_save(o: *OcState, v: i64)
-    if o.saved_count >= o.saved_cap
-        let cap: i32 = o.saved_cap * 2
-        o.saved = realloc(o.saved as *u8, (cap as i64) * 8) as *i64
-        o.saved_cap = cap
-    let sv: *i64 = o.saved
-    sv[o.saved_count] = v
-    o.saved_count = o.saved_count + 1
+    let _: bool = o.saved.push(v)
 
 fn oc_restore_saved(o: *OcState) -> i64
-    o.saved_count = o.saved_count - 1
-    let sv: *i64 = o.saved
-    sv[o.saved_count]
+    o.saved.pop()
 
 fn oc_block_push(o: *OcState, kind: i32)
-    if o.block_count >= o.block_cap
-        let cap: i32 = o.block_cap * 2
-        o.blocks = realloc(o.blocks as *u8, (cap as i64) * 4) as *i32
-        o.block_cap = cap
-    let bs: *i32 = o.blocks
-    bs[o.block_count] = kind
-    o.block_count = o.block_count + 1
+    let _: bool = o.blocks.push(kind)
 
 fn oc_block_pop(o: *OcState) -> i32
-    if o.block_count <= 0
+    if o.blocks.len() == 0
         return OC_BLOCK_NONE
-    o.block_count = o.block_count - 1
-    let bs: *i32 = o.blocks
-    bs[o.block_count]
+    o.blocks.pop()
 
 # --- Diagnostics (buffered) ----------------------------------------------------------
 
@@ -528,57 +484,46 @@ fn oc_overlap(b: *OcBind, path: i32, exact: i32) -> i32
 
 fn oc_push_scope()
     let o: *OcState = oc()
-    if o.scope_count >= o.scope_cap
-        let cap: i32 = o.scope_cap * 2
-        o.scope_start = realloc(o.scope_start as *u8, (cap as i64) * 4) as *i32
-        o.scope_dead = realloc(o.scope_dead as *u8, (cap as i64) * 4) as *i32
-        o.scope_dstart = realloc(o.scope_dstart as *u8, (cap as i64) * 4) as *i32
-        o.scope_cap = cap
-    let starts: *i32 = o.scope_start
-    let deads: *i32 = o.scope_dead
-    let dstarts: *i32 = o.scope_dstart
-    starts[o.scope_count] = o.live_count
-    deads[o.scope_count] = 0
-    dstarts[o.scope_count] = o.defer_count
-    o.scope_count = o.scope_count + 1
+    let _: bool = o.scope_start.push(o.live.len() as i32)
+    let _: bool = o.scope_dead.push(0)
+    let _: bool = o.scope_dstart.push(o.defer_stmts.len() as i32)
 
 fn oc_scope_is_dead(o: *OcState) -> i32
-    if o.scope_count <= 0
+    if o.scope_dead.len() == 0
         return 0
-    let deads: *i32 = o.scope_dead
-    deads[o.scope_count - 1]
+    o.scope_dead.get(o.scope_dead.len() - 1)
 
 fn oc_mark_dead(o: *OcState)
-    if o.scope_count <= 0
+    if o.scope_dead.len() == 0
         return
-    let deads: *i32 = o.scope_dead
-    deads[o.scope_count - 1] = 1
+    o.scope_dead.set(o.scope_dead.len() - 1, 1)
 
 # Close the innermost block: run its deferred statements (unless the block
 # ended in a `return`) and forget its bindings.  Returns 1 when the block
 # returned (for the `if` merge).
 fn oc_pop_scope(sm: *Sema) -> i32
     let o: *OcState = oc()
-    if o.scope_count <= 0
+    if o.scope_start.len() == 0
         return 0
-    let starts: *i32 = o.scope_start
-    let start: i32 = starts[o.scope_count - 1]
-    let dstarts: *i32 = o.scope_dstart
-    let dstart: i32 = dstarts[o.scope_count - 1]
+    let top: i64 = o.scope_start.len() - 1
+    let start: i32 = o.scope_start.get(top)
+    let dstart: i32 = o.scope_dstart.get(top)
     let dead: i32 = oc_scope_is_dead(o)
     if dead == 0
         oc_unwind(sm, dstart)
         oc_check_unwritten_drop(sm, start, 0, 0)   # AGAST #4096
-    o.defer_count = dstart
-    o.live_count = start
-    o.scope_count = o.scope_count - 1
+    o.defer_stmts.truncate(dstart as i64)
+    o.live.truncate(start as i64)
+    o.scope_start.truncate(top)
+    o.scope_dead.truncate(top)
+    o.scope_dstart.truncate(top)
     o.last_pop_dead = dead
     dead
 
 # 1 when the move check should look at code at this point.
 fn oc_checking(sm: *Sema) -> i32
     let o: *OcState = oc()
-    if o.live_count == 0 and oc_any_drop(sm) == 0
+    if (o.live.len() as i32) == 0 and oc_any_drop(sm) == 0
         return 0
     if oc_scope_is_dead(o) == 1
         return 0
@@ -586,29 +531,33 @@ fn oc_checking(sm: *Sema) -> i32
 
 # --- Bindings --------------------------------------------------------------------------
 
-fn oc_grow_live(o: *OcState)
-    if o.live_count < o.live_cap
-        return
-    let cap: i32 = o.live_cap * 2
-    o.live = realloc(o.live as *u8, (cap as i64) * sizeof(OcBind)) as *OcBind
-    o.live_cap = cap
-
 fn oc_new_bind(o: *OcState) -> *OcBind
-    oc_grow_live(o)
-    let b: *OcBind = oc_live_at(o, o.live_count)
-    memset(b as *u8, 0, sizeof(OcBind))
+    var b: OcBind
+    b.name = strview_empty()
     b.vi = 0 - 1
     b.id = o.next_id
+    b.type_name = strview_empty()
+    b.count = 0
+    b.moved = 0
+    b.move_line = 0
+    b.move_col = 0
+    b.shadow = 0
+    b.paths = vec_new<OwnPath>()
+    b.fmoved = 0
+    b.fshadow = 0
+    b.uninit_line = 0
+    b.uninit_col = 0
+    b.uninit_told = 0
     o.next_id = o.next_id + 1
-    o.live_count = o.live_count + 1
-    b
+    let _: bool = o.live.push(b)
+    o.live.get_ptr(o.live.len() - 1)
 
 # The SemaVar index of the innermost local `name`, or None.
 fn oc_var_index(sm: *Sema, name_sv: StrView) -> Option<i32>
     let v: *SemaVar = sema_find_local(sm, name_sv)
     if v == null
         return None
-    Some(((v as i64 - sm.scope as i64) / sizeof(SemaVar)) as i32)
+    Some(((v as i64 - sm.scope.data as i64) / sizeof(SemaVar)) as i32)
 
 # The LocalVar the emitter makes for the local `name` (ref_check's image of
 # it on Sema), or null.
@@ -648,22 +597,14 @@ fn oc_annotate(sm: *Sema, name: StrView)
     var ob: *OwnedBinds = f.own_binds
     if ob == null
         ob = malloc(sizeof(OwnedBinds)) as *OwnedBinds
-        ob.names = malloc(8 * sizeof(StrView)) as *StrView
-        ob.count = 0
-        ob.cap = 8
+        ob.names = vec_new<StrView>()
         f.own_binds = ob
-    var names: *StrView = ob.names
     var i: i32 = 0
-    while i < ob.count
-        if same_source(*(names + i), name)
+    while i < ob.names.len() as i32
+        if same_source(ob.names.get(i as i64), name)
             return
         i += 1
-    if ob.count >= ob.cap
-        ob.cap = ob.cap * 2
-        names = realloc(names as *u8, (ob.cap as i64) * sizeof(StrView)) as *StrView
-        ob.names = names
-    *(names + ob.count) = name
-    ob.count = ob.count + 1
+    let _: bool = ob.names.push(name)
 
 # Register the local `name` (the innermost of that name) if it holds a
 # move-only value.  `owned` is 1 when it starts out holding one.  Returns 1
@@ -705,12 +646,12 @@ fn oc_register_as(sm: *Sema, name_sv: StrView, tname_sv: StrView, count: i32) ->
 # The registered binding `name` currently resolves to, or null.
 fn oc_lookup(sm: *Sema, name_sv: StrView) -> *OcBind
     let o: *OcState = oc()
-    if o.live_count == 0
+    if (o.live.len() as i32) == 0
         return null
     let vi: i32 = oc_var_index(sm, name_sv).unwrap_or(-1)
     if vi < 0
         return null
-    var i: i32 = o.live_count - 1
+    var i: i32 = (o.live.len() as i32) - 1
     while i >= 0
         let b: *OcBind = oc_live_at(o, i)
         if b.vi == vi and name_eq(b.name, name_sv) == 1
@@ -777,8 +718,8 @@ fn oc_error_field_use_at(sm: *Sema, line: i32, col: i32, b: *OcBind, bits: i32)
         return
     let o: *OcState = oc()
     let path: i32 = oc_first_moved(o, b.id, bits)
-    let r: *i32 = oc_fm_find(o, b.id, path)
-    if r != null and r[2] < 0
+    let r: *FieldMove = oc_fm_find(o, b.id, path)
+    if r != null and r.line < 0
         oc_error_unwritten_at(sm, line, col, b, path)
         return
     oc_error_at(sm, line, col)
@@ -787,7 +728,7 @@ fn oc_error_field_use_at(sm: *Sema, line: i32, col: i32, b: *OcBind, bits: i32)
     oc_puts("`")
     if r != null
         oc_puts(" (moved at ")
-        oc_put_loc(sm, r[2], r[3])
+        oc_put_loc(sm, r.line, r.col)
         oc_puts(")")
     oc_puts("\n")
 
@@ -795,8 +736,8 @@ fn oc_error_borrow_field_at(sm: *Sema, line: i32, col: i32, b: *OcBind, bits: i3
     if oc_error_in_defer(sm, b) == 1
         return
     let path: i32 = oc_first_moved(oc(), b.id, bits)
-    let r: *i32 = oc_fm_find(oc(), b.id, path)
-    if r != null and r[2] < 0
+    let r: *FieldMove = oc_fm_find(oc(), b.id, path)
+    if r != null and r.line < 0
         oc_error_unwritten_at(sm, line, col, b, path)
         return
     oc_error_at(sm, line, col)
@@ -1104,7 +1045,7 @@ fn oc_lent_payload(sm: *Sema, e: *Expr) -> i32
     let vi: i32 = oc_var_index(sm, e.ident).unwrap_or(-1)
     if vi < 0
         return 0
-    let v: *SemaVar = @sm.scope[vi]
+    let v: *SemaVar = sm.scope.get_ptr(vi as i64)
     let o: *OcState = oc()
     var i: i64 = o.lent.len - 1
     while i >= 0
@@ -2022,7 +1963,7 @@ fn oc_stmt_end(sm: *Sema, stmt: *Stmt)
                 b.fmoved = 0
                 b.fshadow = 0
         _ => pass
-    if o.scope_count <= 0
+    if (o.scope_start.len() as i32) <= 0
         return
     if k == StmtKind.Return
         oc_mark_dead(o)
@@ -2106,16 +2047,13 @@ fn oc_check_uninit_array(sm: *Sema, stmt: *Stmt)
 fn oc_loop_enter() -> i32
     let o: *OcState = oc()
     let old: i32 = o.loop_base
-    o.loop_base = o.live_count
+    o.loop_base = (o.live.len() as i32)
     o.loop_depth = o.loop_depth + 1
-    if o.loop_depth >= o.loop_dcap
-        let dcap: i32 = o.loop_dcap * 2
-        o.loop_dstart = realloc(o.loop_dstart as *u8, (dcap as i64) * 4) as *i32
-        o.loop_dcap = dcap
-    let ld: *i32 = o.loop_dstart
-    ld[o.loop_depth] = o.defer_count
+    while o.loop_dstart.len() as i32 <= o.loop_depth
+        let _: bool = o.loop_dstart.push(0)
+    o.loop_dstart.set(o.loop_depth as i64, o.defer_stmts.len() as i32)
     var i: i32 = 0
-    while i < o.live_count
+    while i < (o.live.len() as i32)
         let b: *OcBind = oc_live_at(o, i)
         oc_ev_push(o, OC_EV_SAVE, b.id, b.shadow, b.moved, b.move_line, b.move_col, b.fmoved, b.fshadow)
         b.shadow = 1 - b.moved
@@ -2125,36 +2063,36 @@ fn oc_loop_enter() -> i32
         i += 1
     old
 
-fn oc_ev_find(o: *OcState, kind: i32, id: i32, depth: i32) -> *i32
+fn oc_ev_find(o: *OcState, kind: i32, id: i32, depth: i32) -> *LoopEvent
     var j: i32 = 0
-    while j < o.loop_ev_count
-        let ev: *i32 = oc_ev_at(o, j)
-        if ev[0] == kind and ev[1] == id and ev[2] == depth
+    while j < (o.loop_ev.len() as i32)
+        let ev: *LoopEvent = oc_ev_at(o, j)
+        if ev.kind == kind and ev.id == id and ev.depth == depth
             return ev
         j += 1
     null
 
 # Report the recorded use `ev` of `b`, given its state at the loop head
 # (`head`: [moved, line, col, fmoved]).  Returns 1 if it was an error.
-fn oc_report_loop_use(sm: *Sema, ev: *i32, b: *OcBind, head: *i32) -> i32
-    let borrow: i32 = ev[3] & 1
-    if ev[4] != 0 and (((ev[3] & 2) != 0 and head[0] == 1) or own_set_and(head[3], ev[7]) != 0)
+fn oc_report_loop_use(sm: *Sema, ev: *LoopEvent, b: *OcBind, head: *i32) -> i32
+    let borrow: i32 = ev.a & 1
+    if ev.b != 0 and (((ev.a & 2) != 0 and head[0] == 1) or own_set_and(head[3], ev.e) != 0)
         # In a deferred statement: reported at the `defer` (AGAST #2810).
-        oc_error_defer_at(sm, ev[4], ev[8], b)
+        oc_error_defer_at(sm, ev.b, ev.f, b)
         return 1
-    if (ev[3] & 2) != 0 and head[0] == 1
+    if (ev.a & 2) != 0 and head[0] == 1
         if borrow == 1
-            oc_error_borrow_at(sm, ev[5], ev[6], b)
+            oc_error_borrow_at(sm, ev.c, ev.d, b)
         else
-            oc_error_use_at(sm, ev[5], ev[6], b, head[1], head[2])
+            oc_error_use_at(sm, ev.c, ev.d, b, head[1], head[2])
         return 1
-    let hit: i32 = own_set_and(head[3], ev[7])
+    let hit: i32 = own_set_and(head[3], ev.e)
     if hit == 0
         return 0
     if borrow == 1
-        oc_error_borrow_field_at(sm, ev[5], ev[6], b, hit)
+        oc_error_borrow_field_at(sm, ev.c, ev.d, b, hit)
     else
-        oc_error_field_use_at(sm, ev[5], ev[6], b, hit)
+        oc_error_field_use_at(sm, ev.c, ev.d, b, hit)
     1
 
 # After the loop body (its scope already popped).  A binding (or a field of
@@ -2164,7 +2102,7 @@ fn oc_report_loop_use(sm: *Sema, ev: *i32, b: *OcBind, head: *i32) -> i32
 fn oc_loop_exit(sm: *Sema, old: i32)
     let o: *OcState = oc()
     let depth: i32 = o.loop_depth
-    let n: i32 = o.live_count
+    let n: i32 = (o.live.len() as i32)
     var head: *i32 = null
     if n > 0
         head = malloc((n as i64) * 16) as *i32
@@ -2180,22 +2118,22 @@ fn oc_loop_exit(sm: *Sema, old: i32)
                 h[0] = 1
                 h[1] = b.move_line
                 h[2] = b.move_col
-        let hv: *i32 = oc_ev_find(o, OC_EV_HEAD, b.id, depth)
+        let hv: *LoopEvent = oc_ev_find(o, OC_EV_HEAD, b.id, depth)
         if hv != null
-            if h[0] == 0 and hv[4] == 1
+            if h[0] == 0 and hv.b == 1
                 h[0] = 1
-                h[1] = hv[5]
-                h[2] = hv[6]
-            h[3] = own_set_or(h[3], hv[7])
+                h[1] = hv.c
+                h[2] = hv.d
+            h[3] = own_set_or(h[3], hv.e)
         i += 1
     var j: i32 = 0
-    while j < o.loop_ev_count
-        let ev: *i32 = oc_ev_at(o, j)
-        if ev[0] == OC_EV_USE and ev[2] == depth
+    while j < (o.loop_ev.len() as i32)
+        let ev: *LoopEvent = oc_ev_at(o, j)
+        if ev.kind == OC_EV_USE and ev.depth == depth
             var bi: i32 = n - 1
             while bi >= 0
                 let cb: *OcBind = oc_live_at(o, bi)
-                if cb.id == ev[1]
+                if cb.id == ev.id
                     break
                 bi -= 1
             var reported: i32 = 0
@@ -2203,64 +2141,64 @@ fn oc_loop_exit(sm: *Sema, old: i32)
                 reported = oc_report_loop_use(sm, ev, oc_live_at(o, bi), head + bi * 4)
             if bi >= 0 and reported == 0 and depth > 1
                 # Still shadowed in the enclosing loop.
-                let sv: *i32 = oc_ev_find(o, OC_EV_SAVE, ev[1], depth)
+                let sv: *LoopEvent = oc_ev_find(o, OC_EV_SAVE, ev.id, depth)
                 if sv != null
-                    var a: i32 = ev[3] & 1
-                    if sv[3] == 1
-                        a = a | (ev[3] & 2)
-                    let fm: i32 = own_set_and(ev[7], sv[8])
+                    var a: i32 = ev.a & 1
+                    if sv.a == 1
+                        a = a | (ev.a & 2)
+                    let fm: i32 = own_set_and(ev.e, sv.f)
                     if (a & 2) != 0 or fm != 0
-                        ev[2] = depth - 1
-                        ev[3] = a
-                        ev[7] = fm
+                        ev.depth = depth - 1
+                        ev.a = a
+                        ev.e = fm
         j += 1
     i = 0
     while i < n
         let b: *OcBind = oc_live_at(o, i)
         let h: *i32 = head + i * 4
-        let sv: *i32 = oc_ev_find(o, OC_EV_SAVE, b.id, depth)
-        let bv: *i32 = oc_ev_find(o, OC_EV_BREAK, b.id, depth)
+        let sv: *LoopEvent = oc_ev_find(o, OC_EV_SAVE, b.id, depth)
+        let bv: *LoopEvent = oc_ev_find(o, OC_EV_BREAK, b.id, depth)
         var am: i32 = 0
         var al: i32 = 0
         var ac: i32 = 0
         var fm: i32 = h[3]
-        if sv != null and sv[4] == 1
+        if sv != null and sv.b == 1
             am = 1
-            al = sv[5]
-            ac = sv[6]
+            al = sv.c
+            ac = sv.d
         else if h[0] == 1
             am = 1
             al = h[1]
             ac = h[2]
-        else if bv != null and bv[4] == 1
+        else if bv != null and bv.b == 1
             am = 1
-            al = bv[5]
-            ac = bv[6]
+            al = bv.c
+            ac = bv.d
         if sv != null
-            fm = own_set_or(fm, sv[7])
+            fm = own_set_or(fm, sv.e)
         if bv != null
-            fm = own_set_or(fm, bv[7])
+            fm = own_set_or(fm, bv.e)
         b.moved = am
         if am == 1
             b.move_line = al
             b.move_col = ac
         b.fmoved = fm
         if sv != null
-            b.shadow = sv[3]
-            b.fshadow = sv[8]
+            b.shadow = sv.a
+            b.fshadow = sv.f
         i += 1
     if head != null
         free(head as *u8)
     var w: i32 = 0
     j = 0
-    while j < o.loop_ev_count
-        let ev: *i32 = oc_ev_at(o, j)
-        if ev[2] < depth
+    while j < (o.loop_ev.len() as i32)
+        let ev: *LoopEvent = oc_ev_at(o, j)
+        if ev.depth < depth
             if w != j
-                memcpy(oc_ev_at(o, w) as *u8, ev as *u8, (OC_EV_INTS * 4) as i64)
+                *oc_ev_at(o, w) = *ev
             w += 1
         j += 1
-    o.loop_ev_count = w
+    o.loop_ev.truncate(w as i64)
     o.loop_depth = depth - 1
     o.loop_base = old
 
@@ -2273,28 +2211,27 @@ fn oc_loop_jump(sm: *Sema, is_continue: i32)
         return
     if oc_scope_is_dead(o) == 1
         return
-    let ld: *i32 = o.loop_dstart
-    let dbase: i32 = ld[o.loop_depth]
+    let dbase: i32 = o.loop_dstart.get(o.loop_depth as i64)
     var snap: *i32 = null
-    if o.defer_count > dbase
+    if (o.defer_stmts.len() as i32) > dbase
         snap = oc_snapshot()
         oc_unwind(sm, dbase)
     var kind: i32 = OC_EV_BREAK
     if is_continue == 1
         kind = OC_EV_HEAD
     var i: i32 = 0
-    while i < o.loop_base and i < o.live_count
+    while i < o.loop_base and i < (o.live.len() as i32)
         let b: *OcBind = oc_live_at(o, i)
         if b.moved == 1 or b.fmoved != 0
-            let ev: *i32 = oc_ev_find(o, kind, b.id, o.loop_depth)
+            let ev: *LoopEvent = oc_ev_find(o, kind, b.id, o.loop_depth)
             if ev == null
                 oc_ev_push(o, kind, b.id, 0, b.moved, b.move_line, b.move_col, b.fmoved, 0)
             else
-                if ev[4] == 0 and b.moved == 1
-                    ev[4] = 1
-                    ev[5] = b.move_line
-                    ev[6] = b.move_col
-                ev[7] = own_set_or(ev[7], b.fmoved)
+                if ev.b == 0 and b.moved == 1
+                    ev.b = 1
+                    ev.c = b.move_line
+                    ev.d = b.move_col
+                ev.e = own_set_or(ev.e, b.fmoved)
         i += 1
     if snap != null
         oc_restore(snap)
@@ -2355,14 +2292,13 @@ fn oc_push_unwritten(o: *OcState, b: *OcBind, parent: i32, acc: i32) -> i32
 # declaration's).
 fn oc_unwritten_bits(o: *OcState, b: *OcBind) -> i32
     var bits: i32 = 0
-    let base: *i32 = o.fm_loc
     var i: i32 = 0
     while i < oc_path_count(b)
         if own_set_has(b.fmoved, i) == 1
             let at: i32 = oc_fm_index(o, b.id, i).unwrap_or(-1)
             if at >= 0
-                let r: *i32 = base + at * 4
-                if r[2] < 0
+                let r: *FieldMove = o.fm_loc.get_ptr(at as i64)
+                if r.line < 0
                     bits = own_set_or(bits, own_set_bit(i))
         i += 1
     bits
@@ -2386,7 +2322,7 @@ fn oc_check_unwritten_drop(sm: *Sema, from: i32, line: i32, col: i32)
     var i: i32 = from
     if i < 0
         i = 0
-    while i < o.live_count
+    while i < (o.live.len() as i32)
         let b: *OcBind = oc_live_at(o, i)
         if b.uninit_line != 0 and b.uninit_told == 0 and b.moved == 0
             let bits: i32 = oc_unwritten_bits(o, b)
@@ -2422,9 +2358,8 @@ fn oc_keep_unwritten(snap: *i32)
         return
     let o: *OcState = oc()
     var n: i32 = snap[0]
-    if n > o.live_count
-        n = o.live_count
-    let base: *i32 = o.fm_loc
+    if n > (o.live.len() as i32)
+        n = (o.live.len() as i32)
     var i: i32 = 0
     while i < n
         let b: *OcBind = oc_live_at(o, i)
@@ -2440,8 +2375,8 @@ fn oc_keep_unwritten(snap: *i32)
                 if own_set_has(r[4], p) == 1 and own_set_has(b.fmoved, p) == 0
                     let at: i32 = oc_fm_latest_below(o, b.id, p, snap[1]).unwrap_or(-1)
                     if at >= 0
-                        let fr: *i32 = base + at * 4
-                        if fr[2] < 0
+                        let fr: *FieldMove = o.fm_loc.get_ptr(at as i64)
+                        if fr.line < 0
                             back = own_set_or(back, own_set_bit(p))
                 p += 1
             if back != 0
@@ -2485,13 +2420,13 @@ fn oc_snap_rec(snap: *i32, i: i32) -> *i32
 
 fn oc_snapshot() -> *i32
     let o: *OcState = oc()
-    if o.live_count == 0
+    if (o.live.len() as i32) == 0
         return null
-    let snap: *i32 = malloc(((o.live_count * OC_SNAP_INTS + OC_SNAP_HDR) * 4) as i64) as *i32
-    snap[0] = o.live_count
-    snap[1] = o.fm_count
+    let snap: *i32 = malloc((((o.live.len() as i32) * OC_SNAP_INTS + OC_SNAP_HDR) * 4) as i64) as *i32
+    snap[0] = (o.live.len() as i32)
+    snap[1] = (o.fm_loc.len() as i32)
     var i: i32 = 0
-    while i < o.live_count
+    while i < (o.live.len() as i32)
         let b: *OcBind = oc_live_at(o, i)
         let r: *i32 = oc_snap_rec(snap, i)
         r[0] = b.moved
@@ -2508,22 +2443,21 @@ fn oc_snapshot() -> *i32
 fn oc_fm_repush(o: *OcState, id: i32, bits: i32, bound: i32, force: i32)
     if bits == 0
         return
-    let base: *i32 = o.fm_loc
     var stale: i32 = force
     var i: i32 = 0
     while stale == 0 and i < bound
-        let r: *i32 = base + i * 4
-        if r[0] == id and own_set_has(bits, r[1]) == 1 and oc_fm_latest_below(o, id, r[1], bound).unwrap_or(-1) == i
-            if oc_fm_index(o, id, r[1]).unwrap_or(-1) != i
+        let r: FieldMove = o.fm_loc.get(i as i64)
+        if r.id == id and own_set_has(bits, r.path) == 1 and oc_fm_latest_below(o, id, r.path, bound).unwrap_or(-1) == i
+            if oc_fm_index(o, id, r.path).unwrap_or(-1) != i
                 stale = 1
         i += 1
     if stale == 0
         return
     i = 0
     while i < bound
-        let r: *i32 = o.fm_loc + i * 4
-        if r[0] == id and own_set_has(bits, r[1]) == 1 and oc_fm_latest_below(o, id, r[1], bound).unwrap_or(-1) == i
-            oc_fm_push(o, id, r[1], r[2], r[3])
+        let r: FieldMove = o.fm_loc.get(i as i64)
+        if r.id == id and own_set_has(bits, r.path) == 1 and oc_fm_latest_below(o, id, r.path, bound).unwrap_or(-1) == i
+            oc_fm_push(o, id, r.path, r.line, r.col)
         i += 1
 
 fn oc_restore(snap: *i32)
@@ -2531,8 +2465,8 @@ fn oc_restore(snap: *i32)
         return
     let o: *OcState = oc()
     var n: i32 = snap[0]
-    if n > o.live_count
-        n = o.live_count
+    if n > (o.live.len() as i32)
+        n = (o.live.len() as i32)
     var i: i32 = 0
     while i < n
         let b: *OcBind = oc_live_at(o, i)
@@ -2553,8 +2487,8 @@ fn oc_join_snap(o: *OcState, into: *i32, other: *i32)
     var n: i32 = into[0]
     if other[0] < n
         n = other[0]
-    if o.live_count < n
-        n = o.live_count
+    if (o.live.len() as i32) < n
+        n = (o.live.len() as i32)
     var i: i32 = 0
     while i < n
         let a: *i32 = oc_snap_rec(into, i)
@@ -2571,7 +2505,7 @@ fn oc_join_snap(o: *OcState, into: *i32, other: *i32)
         a[4] = own_set_or(a[4], b[4])
         a[5] = own_set_or(a[5], b[5])
         i += 1
-    into[1] = o.fm_count
+    into[1] = (o.fm_loc.len() as i32)
 
 # Neither arm returned: a binding moved in the then-arm (`after_then`) is
 # moved after the `if` too (the else-arm's state is current).
@@ -2749,7 +2683,7 @@ fn oc_match_begin(sm: *Sema, scrut: *Expr)
     oc_push_scope()
     let b: *OcBind = oc_new_bind(o)
     b.type_name = name_sv
-    o.match_scrut = o.live_count - 1
+    o.match_scrut = (o.live.len() as i32) - 1
 
 # The struct an arm's payload binding holds, as sema_walk bound it
 # (sema_arm_payload_ty: a variant's payload of the scrutinee's enum, `Some(v)`
@@ -2775,7 +2709,7 @@ fn oc_match_payload(sm: *Sema, arm: *MatchArm, name_sv: StrView)
     let vi: i32 = oc_var_index(sm, name_sv).unwrap_or(-1)
     if vi < 0
         return
-    var pname_sv: StrView = oc_payload_struct(@sm.scope[vi])
+    var pname_sv: StrView = oc_payload_struct(sm.scope.get_ptr(vi as i64))
     if pname_sv.ptr == null and o.match_scrut >= 0
         # AGAST #4590: Sema can't type the scrutinee (`x.unwrap()`'s, say),
         # but oc_match_begin owns it by ref_check's typing: its payload is
@@ -2798,7 +2732,7 @@ fn oc_match_payload(sm: *Sema, arm: *MatchArm, name_sv: StrView)
 # (AGAST #2178): oc_lent_payload refuses moving it.
 fn oc_lend(sm: *Sema, vi: i32)
     let o: *OcState = oc()
-    let v: *SemaVar = @sm.scope[vi]
+    let v: *SemaVar = sm.scope.get_ptr(vi as i64)
     o.lent.push(OcLent { vi: vi, name: v.name })
 
 # AGAST #4602: a bare-name arm bound the enum scrutinee itself (#4596; ast_query's
@@ -2853,20 +2787,12 @@ fn oc_match_end(sm: *Sema)
 # What follows a `ret` (or a jump) is unreachable from it, so those moves
 # don't stay.
 
-fn oc_grow_defers(o: *OcState)
-    if o.defer_count < o.defer_cap
-        return
-    let cap: i32 = o.defer_cap * 2
-    o.defer_stmts = realloc(o.defer_stmts as *u8, (cap as i64) * 8) as **Stmt
-    o.defer_cap = cap
-
 # Run deferred statement `j` here: its statements are a block of their own.
 fn oc_run_defer(sm: *Sema, j: i32)
     let o: *OcState = oc()
-    let ds: **Stmt = o.defer_stmts
-    let d: *Stmt = ds[j]
+    let d: *Stmt = o.defer_stmts.get(j as i64)
     let saved_defer: *Stmt = o.cur_defer
-    let mark: i32 = sm.scope_top
+    let mark: i32 = (sm.scope.len() as i32)
     oc_push_scope()
     var st: *Stmt = d.while_body
     while st != null
@@ -2875,14 +2801,14 @@ fn oc_run_defer(sm: *Sema, j: i32)
         st = st.next
     o.cur_defer = d
     oc_pop_scope(sm)
-    sm.scope_top = mark
+    sm.scope.truncate(mark as i64)
     o.cur_defer = saved_defer
 
 # Leave the blocks holding defers[dfrom..]: each deferred statement, newest
 # first.
 fn oc_unwind(sm: *Sema, dfrom: i32)
     let o: *OcState = oc()
-    var j: i32 = o.defer_count - 1
+    var j: i32 = (o.defer_stmts.len() as i32) - 1
     while j >= dfrom
         oc_run_defer(sm, j)
         j -= 1
@@ -2892,7 +2818,7 @@ fn oc_unwind(sm: *Sema, dfrom: i32)
 # unreachable from it, so the moves don't stay.
 fn oc_before_ret(sm: *Sema)
     let o: *OcState = oc()
-    if o.in_ret == 1 or o.defer_count == 0
+    if o.in_ret == 1 or (o.defer_stmts.len() as i32) == 0
         return
     if oc_scope_is_dead(o) == 1
         return
@@ -3081,10 +3007,7 @@ fn oc_defer(sm: *Sema, d: *Stmt)
         return
     if oc_scope_is_dead(o) == 1
         return
-    oc_grow_defers(o)
-    let ds: **Stmt = o.defer_stmts
-    ds[o.defer_count] = d
-    o.defer_count = o.defer_count + 1
+    let _: bool = o.defer_stmts.push(d)
 
 # --- Arms ------------------------------------------------------------------------------------
 #
@@ -3101,8 +3024,7 @@ fn oc_arms_open(sm: *Sema, scrut: *Expr)
 
 fn oc_arm_open(sm: *Sema)
     let o: *OcState = oc()
-    let sv: *i64 = o.saved
-    oc_restore(sv[o.saved_count - 2] as *i32)
+    oc_restore(o.saved.get(o.saved.len() - 2) as *i32)
     oc_push_scope()
 
 # The payload binding the arm just bound.
@@ -3125,10 +3047,9 @@ fn oc_arm_value(sm: *Sema, arm: *MatchArm, discard: i32)
 fn oc_arm_close(sm: *Sema)
     let o: *OcState = oc()
     oc_pop_scope(sm)
-    let sv: *i64 = o.saved
-    var acc: *i32 = sv[o.saved_count - 1] as *i32
+    var acc: *i32 = o.saved.get(o.saved.len() - 1) as *i32
     oc_arm_join(@acc)
-    sv[o.saved_count - 1] = acc as i64
+    o.saved.set(o.saved.len() - 1, acc as i64)
 
 fn oc_arms_close(sm: *Sema, scrut: *Expr)
     let o: *OcState = oc()
@@ -3152,11 +3073,11 @@ fn oc_replay_list(sm: *Sema, first: *Stmt)
         st = st.next
 
 fn oc_replay_block(sm: *Sema, first: *Stmt)
-    let mark: i32 = sm.scope_top
+    let mark: i32 = (sm.scope.len() as i32)
     oc_push_scope()
     oc_replay_list(sm, first)
     oc_pop_scope(sm)
-    sm.scope_top = mark
+    sm.scope.truncate(mark as i64)
 
 fn oc_replay_loop(sm: *Sema, body: *Stmt)
     let old: i32 = oc_loop_enter()
@@ -3167,7 +3088,7 @@ fn oc_replay_arms(sm: *Sema, scrut: *Expr, arms: *MatchArm)
     oc_arms_open(sm, scrut)
     var arm: *MatchArm = arms
     while arm != null
-        let mark: i32 = sm.scope_top
+        let mark: i32 = (sm.scope.len() as i32)
         oc_arm_open(sm)
         if arm.pattern_kind == PAT_VARIANT
             let nb: i32 = arm_bind_count(arm)
@@ -3186,7 +3107,7 @@ fn oc_replay_arms(sm: *Sema, scrut: *Expr, arms: *MatchArm)
         oc_arm_value(sm, arm, 0)
         oc_replay_expr(sm, arm.body)
         oc_arm_close(sm)
-        sm.scope_top = mark
+        sm.scope.truncate(mark as i64)
         arm = arm.next
     oc_arms_close(sm, scrut)
 
@@ -3272,14 +3193,14 @@ fn oc_replay_stmt(sm: *Sema, st: *Stmt)
         StmtKind.For =>
             oc_replay_expr(sm, st.for_start)
             oc_replay_expr(sm, st.for_end)
-            let for_mark: i32 = sm.scope_top
+            let for_mark: i32 = (sm.scope.len() as i32)
             sema_bind(sm, st.for_var)
             oc_replay_loop(sm, st.for_body)
-            sm.scope_top = for_mark
+            sm.scope.truncate(for_mark as i64)
         StmtKind.Unsafe =>
-            let mark: i32 = sm.scope_top
+            let mark: i32 = (sm.scope.len() as i32)
             oc_replay_list(sm, st.while_body)
-            sm.scope_top = mark
+            sm.scope.truncate(mark as i64)
         StmtKind.Match =>
             oc_replay_expr(sm, st.if_cond as *Expr)
             oc_replay_arms(sm, st.if_cond as *Expr, st.if_then as *MatchArm)
@@ -3312,21 +3233,23 @@ fn oc_muted() -> i32
 # by-value move-only params, which the callee owns.
 pub fn own_check_begin_fn(sm: *Sema, f: *FnDef)
     let o: *OcState = oc()
-    o.live_count = 0
-    o.scope_count = 0
+    o.live.clear()
+    o.scope_start.clear()
+    o.scope_dead.clear()
+    o.scope_dstart.clear()
     o.loop_base = 0 - 1
-    o.loop_ev_count = 0
+    o.loop_ev.clear()
     o.loop_depth = 0
     o.last_pop_dead = 0
-    o.fm_count = 0
+    o.fm_loc.clear()
     o.match_scrut = 0 - 1
-    o.defer_count = 0
+    o.defer_stmts.clear()
     o.cur_defer = null
     o.in_ret = 0
     o.mute = 0
     o.lent.clear()
-    o.block_count = 0
-    o.saved_count = 0
+    o.blocks.clear()
+    o.saved.clear()
     o.last_line = 0
     o.last_col = 0
     f.own_binds = null
@@ -3343,9 +3266,11 @@ pub fn own_check_begin_fn(sm: *Sema, f: *FnDef)
 pub fn own_check_end_fn(sm: *Sema, f: *FnDef)
     oc_note_flush()   # AGAST #4844
     let o: *OcState = oc()
-    o.live_count = 0
-    o.scope_count = 0
-    o.defer_count = 0
+    o.live.clear()
+    o.scope_start.clear()
+    o.scope_dead.clear()
+    o.scope_dstart.clear()
+    o.defer_stmts.clear()
 
 # A statement list begins (sema_walk_stmts): a block of its own, except the
 # fn body (own_check_begin_fn's) and an `unsafe` block (own_check_unsafe).
@@ -3423,8 +3348,7 @@ pub fn own_check_if_else(sm: *Sema, st: *Stmt)
     oc_save(o, then_dead as i64)
     oc_save(o, oc_snapshot() as i64)
     if st.if_else != null
-        let sv: *i64 = o.saved
-        oc_restore(sv[o.saved_count - 3] as *i32)
+        oc_restore(o.saved.get(o.saved.len() - 3) as *i32)
 
 pub fn own_check_if_end(sm: *Sema, st: *Stmt)
     let o: *OcState = oc()

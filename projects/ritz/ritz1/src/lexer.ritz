@@ -25,6 +25,7 @@ import tokens_gen
 import lexer_scan_gen
 pub import lexer_scan_gen { Lexeme }   # lexer_match's answer (AGAST #4991)
 import ritzlib.memory
+import ritzlib.gvec      # Vec<i8>: the cooked-string scratch (AGAST #5048)
 import ritzlib.strview   # strview_empty
 import ritzlib.result    # lexer_cook_escape_at's Result
 
@@ -38,10 +39,6 @@ const MAX_INDENT_DEPTH: i32 = 64
 # silently.  ritz0 has no limit.
 const MAX_BRACKET_DEPTH: i32 = 64
 
-# Initial capacity of the cooked-string scratch buffer.  This is a starting
-# size, NOT a cap — `lexer_str_push` grows it geometrically.  See the
-# `string_buf` comment on `struct Lexer`.
-const STRING_SCRATCH_INIT: i32 = 256
 
 # Lexer state
 # NOTE: Using i64 for position/length fields to handle large files; i32 elsewhere for efficiency
@@ -94,14 +91,13 @@ struct Lexer
   # must never silently drop source, and a fixed arena can't express
   # "however many literals this file has", so the arena is gone.
   #
-  # Now: a single heap scratch buffer that grows on demand and is rewound
-  # (`string_pos = 0`) at the start of each literal.  `lexer_str_finish`
+  # Now: a single heap scratch Vec<i8> that grows on demand and is cleared
+  # at the start of each literal.  `lexer_str_finish`
   # copies the finished literal into its own exact-sized heap allocation,
   # so token `string_val` views are stable for the life of the process
   # and are unaffected by later growth or by `lexer_reset` between files.
-  string_buf: *i8          # heap scratch; null until the first literal
-  string_cap: i32          # bytes allocated in string_buf
-  string_pos: i32          # write cursor within the literal being cooked
+  # A Vec<i8> (AGAST #5048) whose len is the cooked literal's length so far.
+  string_buf: Vec<i8>
   # AGAST #1813: the message for the TOK_ERROR just returned, or empty for an
   # unrecognised character.  Set by lexer_fail, which also stops the lexer.
   error_msg: StrView
@@ -133,7 +129,7 @@ pub fn lexer_reset(lex: *Lexer, src: StrView) -> i32
   lexer_layout_reset(lex)
   lexer_asm_reset(lex)
   # Reset string buffer
-  lex.string_pos = 0
+  lex.string_buf.clear()
   lex.error_msg = ""
   0
 
@@ -370,10 +366,8 @@ fn lexer_fail_escape(lex: *Lexer, pos: i64, line: i32, col: i32, esc: StrView, w
 # is code (AGAST #1821).
 pub fn lexer_init(lex: *Lexer, src: StrView) -> i32
   # Lexers are usually `var lex: Lexer` on the stack, so the cooked-string
-  # scratch MUST be zeroed here: a garbage `string_buf` would be handed
-  # straight to realloc.
-  lex.string_buf = null
-  lex.string_cap = 0
+  # scratch must start life as an empty Vec here, not as garbage.
+  lex.string_buf = vec_new<i8>()
   lexer_reset(lex, src)
 
 # ============================================================================
@@ -387,23 +381,14 @@ pub fn lexer_init(lex: *Lexer, src: StrView) -> i32
 
 # Rewind the scratch to the start of a fresh literal.
 fn lexer_str_begin(lex: *Lexer)
-  lex.string_pos = 0
+  lex.string_buf.clear()
 
 # Append one cooked byte, growing the scratch geometrically.  There is
 # deliberately no upper bound: the only limit on a string literal's length
 # is available memory.
 fn lexer_str_push(lex: *Lexer, b: i8)
-  if lex.string_pos >= lex.string_cap
-    var new_cap: i32 = lex.string_cap * 2
-    if new_cap < STRING_SCRATCH_INIT
-      new_cap = STRING_SCRATCH_INIT
-    let grown: *u8 = realloc(lex.string_buf as *u8, new_cap as i64)
-    if grown == null
-      return
-    lex.string_buf = grown as *i8
-    lex.string_cap = new_cap
-  *(lex.string_buf + lex.string_pos) = b
-  lex.string_pos = lex.string_pos + 1
+  if not lex.string_buf.push(b)
+    return
 
 # Append every byte of `text`, as lexer_str_push does one.
 fn lexer_str_push_view(lex: *Lexer, text: StrView)
@@ -412,15 +397,15 @@ fn lexer_str_push_view(lex: *Lexer, text: StrView)
 
 # Copy the cooked literal into its own heap allocation and return it.
 # NUL-terminated so callers that treat it as a cstring keep working; the
-# authoritative length is `lex.string_pos` (embedded NULs are legal).
+# authoritative length is `string_buf.len()` (embedded NULs are legal).
 fn lexer_str_finish(lex: *Lexer) -> StrView
-  let n: i32 = lex.string_pos
+  let n: i32 = lex.string_buf.len() as i32
   let out: *u8 = malloc((n as i64) + 1)
   if out == null
     return strview_empty()
   var i: i32 = 0
   while i < n
-    *(out + i) = (*(lex.string_buf + i)) as u8
+    *(out + i) = lex.string_buf.get(i) as u8
     i = i + 1
   *(out + n) = 0
   StrView { ptr: (out), len: (n) as i64 }
