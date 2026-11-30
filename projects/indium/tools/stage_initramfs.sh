@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Build the packages in indium's initramfs and stage their ELFs in one
-# directory (AGAST #2759, #4834): the one implementation of initramfs.pkgs,
-# shared by indium's Makefile, tools/mkiso.sh and harland's boot scripts.
+# Build the packages in indium's initramfs and stage their ELFs in two
+# directories (AGAST #2759, #4834, #5092): the one implementation of
+# initramfs.pkgs, shared by indium's Makefile, tools/mkiso.sh and harland's
+# boot scripts.
 #
-#   stage_initramfs.sh [--no-build] [--check-compiler NAME] <bin-dir>
+#   stage_initramfs.sh [--no-build] [--check-compiler NAME] <bin-dir> <test-dir>
 #   stage_initramfs.sh --build-only
 #   stage_initramfs.sh --list
 #
@@ -16,12 +17,22 @@
 #                              every other entry is (AGAST #5039; until then
 #                              the builder image's ritz1_selfhosted, which is
 #                              now only the bootstrap's fixed-point check).
-#   bin=SRC[:DEST]             stage only these ELFs, SRC.elf as DEST.elf
-#                              (/bin/DEST); repeatable. Without it, every
-#                              build/debug/*.elf of the package.
+#   bin=SRC[:DEST]             stage SRC.elf as DEST.elf in <bin-dir>
+#                              (/bin/DEST); repeatable. Naming any bin= means
+#                              only the named ELFs are staged: Buddhafinger's
+#                              Linux editor never reaches the image.
+#   test=SRC[:DEST]            stage SRC.elf as DEST.elf in <test-dir>
+#                              (/test/DEST); repeatable (AGAST #5092). The
+#                              fixtures init's Tier-1 suite and the boot
+#                              scripts spawn live here, not beside the tools
+#                              in /bin. Without bin=, the package's other
+#                              ELFs stay in /bin, so a new tool ships without
+#                              a declaration.
 #
-# The bin-dir is emptied first. Each staged ELF keeps its build manifest
-# beside it (DEST.elf.manifest.json; mkinitramfs.py packs *.elf only).
+# An entry with neither bin= nor test= stages every build/debug/*.elf into
+# <bin-dir>. The two directories are emptied first. Each staged ELF keeps its
+# build manifest beside it (DEST.elf.manifest.json; mkinitramfs.py packs
+# *.elf only).
 #
 #   --no-build       stage what is already built (the boot scripts'
 #                    SKIP_BUILD=1); a package with nothing built is skipped
@@ -60,9 +71,9 @@ RZ_CLI="${RZ_CLI:-$ROOT_DIR/rz}"
 PKGS_ROOT="${PKGS_ROOT:-$PROJECTS_DIR}"
 EXIT_SETUP=3
 
-usage() { echo "usage: stage_initramfs.sh [--no-build] [--check-compiler NAME] <bin-dir> | --build-only | --list" >&2; exit 2; }
+usage() { echo "usage: stage_initramfs.sh [--no-build] [--check-compiler NAME] <bin-dir> <test-dir> | --build-only | --list" >&2; exit 2; }
 
-build=1 stage_out=1 check="" list=0 bin_dir=""
+build=1 stage_out=1 check="" list=0 bin_dir="" test_dir=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --no-build) build=0; shift ;;
@@ -70,13 +81,19 @@ while [ $# -gt 0 ]; do
         --build-only) stage_out=0; shift ;;
         --list) list=1; shift ;;
         -*) usage ;;
-        *) [ -z "$bin_dir" ] || usage; bin_dir="$1"; shift ;;
+        *)
+            if [ -z "$bin_dir" ]; then bin_dir="$1"
+            elif [ -z "$test_dir" ]; then test_dir="$1"
+            else usage
+            fi
+            shift ;;
     esac
 done
 if [ "$stage_out" -eq 0 ]; then
-    [ -z "$bin_dir" ] && [ "$build" -eq 1 ] && [ -z "$check" ] || usage
+    [ -z "$bin_dir" ] && [ -z "$test_dir" ] && [ "$build" -eq 1 ] && [ -z "$check" ] || usage
 elif [ "$list" -eq 0 ]; then
-    [ -n "$bin_dir" ] || usage
+    [ -n "$bin_dir" ] && [ -n "$test_dir" ] || usage
+    [ "$bin_dir" != "$test_dir" ] || { echo "FAIL: <bin-dir> and <test-dir> are the same: $bin_dir" >&2; exit 2; }
 fi
 
 # The entries, comments stripped: "pkg field field ..." per line.
@@ -89,25 +106,27 @@ if [ "$list" -eq 1 ]; then
 fi
 
 if [ "$stage_out" -eq 1 ]; then
-    rm -rf "$bin_dir" && mkdir -p "$bin_dir" || { echo "FAIL: can't create $bin_dir"; exit 1; }
+    rm -rf "$bin_dir" "$test_dir" && mkdir -p "$bin_dir" "$test_dir" \
+        || { echo "FAIL: can't create $bin_dir and $test_dir"; exit 1; }
 fi
 
-# Each entry's package, compiler pin and bin= fields, checked before any
-# build: a bad entry fails before ritz1 or anything else is built.
-PKG=() PIN=() BINS=()
+# Each entry's package, compiler pin and bin=/test= fields, checked before
+# any build: a bad entry fails before ritz1 or anything else is built.
+PKG=() PIN=() BINS=() TESTS=()
 for e in "${ENTRIES[@]}"; do
     set -- $e
     pkg="$1"; shift
-    pin="" bins=""
+    pin="" bins="" tests=""
     for f in "$@"; do
         case "$f" in
             compiler=ritz1) pin=ritz1 ;;
             compiler=*) echo "FAIL: $pkg: $f: only compiler=ritz1 can be pinned"; exit 1 ;;
             bin=?*) bins="$bins ${f#bin=}" ;;
+            test=?*) tests="$tests ${f#test=}" ;;
             *) echo "FAIL: $pkg: unknown field '$f' in $PKGS_FILE"; exit 1 ;;
         esac
     done
-    PKG+=("$pkg") PIN+=("$pin") BINS+=("$bins")
+    PKG+=("$pkg") PIN+=("$pin") BINS+=("$bins") TESTS+=("$tests")
 done
 
 if [ "$build" -eq 1 ]; then
@@ -123,10 +142,10 @@ manifest_compiler() {
     python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("compiler", ""))' "$1" 2>/dev/null
 }
 
-# stage SRC_ELF DEST_NAME WANT: copy one ELF (and its manifest) in; WANT is
-# the compiler --check-compiler requires of it.
+# stage SRC_ELF DEST_NAME OUT_DIR WANT: copy one ELF (and its manifest) into
+# OUT_DIR; WANT is the compiler --check-compiler requires of it.
 stage() {
-    local src="$1" dest="$bin_dir/$2.elf" want="$3"
+    local src="$1" dest="$3/$2.elf" want="$4"
     cp "$src" "$dest" || return 1
     [ -f "$src.manifest.json" ] && cp "$src.manifest.json" "$dest.manifest.json"
     if [ -n "$want" ]; then
@@ -137,10 +156,31 @@ stage() {
     fi
 }
 
+# stage_all PKG SRC_GLOB OUT_DIR WANT [SKIP_SRC...]: stage every ELF matching
+# SRC_GLOB into OUT_DIR, except the named sources. Reports a package with
+# nothing built when staging a --no-build image.
+stage_all() {
+    local pkg="$1" glob="$2" out="$3" want="$4"; shift 4
+    local elfs=($glob) f skip
+    if [ ! -f "${elfs[0]}" ]; then
+        [ "$build" -eq 0 ] && return 2   # nothing built: the caller notes it
+        echo "FAIL: $pkg built no ELFs"
+        return 1
+    fi
+    local rc=0
+    for f in "${elfs[@]}"; do
+        skip=0
+        for s in "$@"; do [ "$(basename "$f" .elf)" = "$s" ] && skip=1; done
+        [ "$skip" -eq 0 ] && { stage "$f" "$(basename "$f" .elf)" "$out" "$want" || rc=1; }
+    done
+    return "$rc"
+}
+
 rc=0
 for i in "${!PKG[@]}"; do
     pkg="${PKG[$i]}" pin="${PIN[$i]}"
     read -ra bins <<< "${BINS[$i]}"
+    read -ra tests <<< "${TESTS[$i]}"
     # A pinned entry's manifest must always name its pin: the stale
     # build/debug of another compiler's build must never pass as it.
     want="${pin:-$check}"
@@ -156,24 +196,43 @@ for i in "${!PKG[@]}"; do
     fi
 
     [ "$stage_out" -eq 1 ] || continue
-    if [ "${#bins[@]}" -eq 0 ]; then
-        elfs=("$debug_dir"/*.elf)
-        if [ ! -f "${elfs[0]}" ]; then
-            [ "$build" -eq 0 ] && { echo "note: $pkg: nothing built in $debug_dir; not staged"; continue; }
-            echo "FAIL: $pkg built no ELFs"; exit 1
+
+    # The fixture sources in this entry: a test=-only package keeps every
+    # other ELF in /bin.
+    test_srcs=()
+    for t in "${tests[@]}"; do test_srcs+=("${t%%:*}"); done
+
+    if [ "${#bins[@]}" -eq 0 ] && [ "${#tests[@]}" -eq 0 ]; then
+        stage_all "$pkg" "$debug_dir/*.elf" "$bin_dir" "$want"
+        nrc=$?
+        [ "$nrc" -eq 2 ] && echo "note: $pkg: nothing built in $debug_dir; not staged"
+        [ "$nrc" -eq 1 ] && rc=1
+        continue
+    fi
+
+    for b in "${bins[@]}"; do
+        src="${b%%:*}" dest="${b#*:}"
+        if [ ! -f "$debug_dir/$src.elf" ]; then
+            [ "$build" -eq 0 ] && { echo "note: $pkg: $src.elf not built in $debug_dir; not staged"; continue; }
+            echo "FAIL: $pkg built no $src.elf"; exit 1
         fi
-        for f in "${elfs[@]}"; do
-            stage "$f" "$(basename "$f" .elf)" "$want" || rc=1
-        done
-    else
-        for b in "${bins[@]}"; do
-            src="${b%%:*}" dest="${b#*:}"
-            if [ ! -f "$debug_dir/$src.elf" ]; then
-                [ "$build" -eq 0 ] && { echo "note: $pkg: $src.elf not built in $debug_dir; not staged"; continue; }
-                echo "FAIL: $pkg built no $src.elf"; exit 1
-            fi
-            stage "$debug_dir/$src.elf" "$dest" "$want" || rc=1
-        done
+        stage "$debug_dir/$src.elf" "$dest" "$bin_dir" "$want" || rc=1
+    done
+    for t in "${tests[@]}"; do
+        src="${t%%:*}" dest="${t#*:}"
+        if [ ! -f "$debug_dir/$src.elf" ]; then
+            [ "$build" -eq 0 ] && { echo "note: $pkg: $src.elf not built in $debug_dir; not staged"; continue; }
+            echo "FAIL: $pkg built no $src.elf"; exit 1
+        fi
+        stage "$debug_dir/$src.elf" "$dest" "$test_dir" "$want" || rc=1
+    done
+    # No bin= list: everything not named a fixture stays /bin (AGAST #5092),
+    # so a new tool ships without touching this file.
+    if [ "${#bins[@]}" -eq 0 ]; then
+        stage_all "$pkg" "$debug_dir/*.elf" "$bin_dir" "$want" "${test_srcs[@]}"
+        nrc=$?
+        [ "$nrc" -eq 2 ] && echo "note: $pkg: nothing built in $debug_dir; not staged"
+        [ "$nrc" -eq 1 ] && rc=1
     fi
 done
 exit "$rc"

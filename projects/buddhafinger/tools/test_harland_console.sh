@@ -113,18 +113,20 @@ echo "packaged: /bin/buddhafinger and /bin/bf-save-contract built by ritz1"
 # SSE-register op.
 command -v objdump >/dev/null || setup_error "objdump not found (binutils)"
 vex=0
-for f in "$INITRAMFS_BIN"/*.elf; do
+# /bin's programs and /test's fixtures alike (AGAST #5092): both run in ring
+# 3, where a VEX/EVEX instruction is #UD.
+for f in "$INITRAMFS_BIN"/*.elf "$INITRAMFS_TEST"/*.elf; do
     hits="$(objdump -d --no-show-raw-insn "$f" \
         | grep -E $'\tv[a-z0-9]+ .*%[xyz]mm|%[yz]mm[0-9]|%k[0-7]\\b' | head -3)"
     if [ -n "$hits" ]; then
-        echo "FAIL: /bin/$(basename "$f" .elf) has AVX (VEX/EVEX) instructions, #UD on Harland:"
+        echo "FAIL: ${f#"$OUT_DIR"/} has AVX (VEX/EVEX) instructions, #UD on Harland:"
         echo "$hits"
         vex=1
     fi
 done
 [ "$vex" -eq 0 ] || exit 1
-echo "packaged: no /bin ELF has an AVX instruction"
-python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --init init_interactive \
+echo "packaged: no /bin or /test ELF has an AVX instruction"
+python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" --init init_interactive \
     --output "$WORK/initramfs.qcow2" >/dev/null || { echo "FAIL: mkinitramfs failed"; exit 1; }
 qemu-img create -q -f qcow2 "$WORK/storage.qcow2" 64M || { echo "FAIL: qemu-img create failed"; exit 1; }
 

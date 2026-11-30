@@ -251,7 +251,7 @@ BLK_MODERN = r"[virtio-blk] Device 0 initialized (64 MB, modern, queue 256)\n"
 PERSIST_OK = r"\r  [OK] Persistent storage (0 blobs)\n"
 # init exits after the suite, and the kernel powers off (AGAST #2755).
 INIT_EXIT = r"[exit] init exited with code 0, powering off\n"
-# The kernel calibrated its LAPIC tick, and init's two /bin/busy children
+# The kernel calibrated its LAPIC tick, and init's two /test/busy children
 # (Tier-1 `preempt`) ran side by side: their lines interleave (AGAST #3629).
 TIMER_OK = r"[timer] LAPIC timer 62500000 Hz (bus/16, TSC-calibrated), periodic 100 Hz tick, initial count 625000\n"
 # A healthy pair alternates almost every step: eight steps each, 16 runs, and

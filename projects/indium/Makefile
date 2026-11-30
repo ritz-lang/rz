@@ -55,8 +55,11 @@ OVMF_CODE := $(shell for p in /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OV
 # Packages in the initramfs: initramfs.pkgs, the one list, staged by
 # tools/stage_initramfs.sh for this Makefile, tools/mkiso.sh and harland's
 # boot scripts alike (AGAST #2759, #4834). Their ELFs are staged in
-# INITRAMFS_BIN, not indium's own build/debug, which lacked prism's hello_gfx.
+# INITRAMFS_BIN (/bin) and INITRAMFS_TEST (/test): the tools a person runs
+# and the fixtures init's Tier-1 suite spawns, apart (AGAST #5092). Neither
+# is indium's own build/debug, which lacked prism's hello_gfx.
 INITRAMFS_BIN = $(BUILD_DIR)/initramfs-bin
+INITRAMFS_TEST = $(BUILD_DIR)/initramfs-test
 
 # Headless runs: make run-uefi QEMU_DISPLAY="-display none"
 QEMU_DISPLAY ?=
@@ -148,6 +151,7 @@ ec2-disk: $(EC2_DISK)
 
 $(EC2_INITRAMFS): initramfs-bin
 	python3 $(HARLAND_DIR)/tools/mkinitramfs.py --bin-dir $(INITRAMFS_BIN) \
+		--test-dir $(INITRAMFS_TEST) \
 		--init init_interactive --output $@
 
 $(EC2_RESPONDER_STAMP):
@@ -171,17 +175,19 @@ ec2-boot:
 # Run targets
 # ============================================================================
 
-# Build every package in initramfs.pkgs and stage its ELFs in INITRAMFS_BIN,
-# with COMPILER, or the compiler its entry names (Buddhafinger: ritz1). A
-# package that builds no ELF is an error, not a silently thinner initramfs.
+# Build every package in initramfs.pkgs and stage its ELFs in INITRAMFS_BIN
+# and INITRAMFS_TEST, with COMPILER, or the compiler its entry names
+# (Buddhafinger: ritz1). A package that builds no ELF is an error, not a
+# silently thinner initramfs.
 initramfs-bin: compiler
-	COMPILER=$(COMPILER) bash ./tools/stage_initramfs.sh $(INITRAMFS_BIN)
+	COMPILER=$(COMPILER) bash ./tools/stage_initramfs.sh $(INITRAMFS_BIN) $(INITRAMFS_TEST)
 
 # Create initramfs TAR from the staged packages
 $(BUILD_DIR)/initramfs.tar: initramfs-bin
 	@echo "=== Creating Initramfs TAR ==="
 	python3 $(HARLAND_DIR)/tools/mkinitramfs.py \
 		--bin-dir $(INITRAMFS_BIN) \
+		--test-dir $(INITRAMFS_TEST) \
 		--output $(BUILD_DIR)/initramfs.tar
 
 # Create QCOW2 initramfs disk for QEMU
@@ -189,6 +195,7 @@ $(INITRAMFS): $(BUILD_DIR)/initramfs.tar
 	@echo "=== Creating Initramfs QCOW2 ==="
 	python3 $(HARLAND_DIR)/tools/mkinitramfs.py \
 		--bin-dir $(INITRAMFS_BIN) \
+		--test-dir $(INITRAMFS_TEST) \
 		--output $(INITRAMFS)
 
 $(STORAGE) $(SHELL_STORAGE):
@@ -243,6 +250,7 @@ run-uefi: $(UEFI_DISK) $(INITRAMFS) $(STORAGE)
 # the initramfs from the boot disk and passes it to Harland in BootInfo.
 $(SHELL_TAR): initramfs-bin
 	python3 $(HARLAND_DIR)/tools/mkinitramfs.py --bin-dir $(INITRAMFS_BIN) \
+		--test-dir $(INITRAMFS_TEST) \
 		--init init_interactive --output $@
 
 shell-image: $(SHELL_DISK) $(SHELL_STORAGE)

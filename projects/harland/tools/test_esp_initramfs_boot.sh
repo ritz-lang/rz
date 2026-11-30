@@ -95,7 +95,7 @@ WORK="$(mktemp -d)" || setup_error "mktemp -d failed (is TMPDIR full?)"
 trap '[ -n "${KEEP_WORK:-}" ] && cp "$WORK"/*.log "$KEEP_WORK"/ 2>/dev/null; rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/bin"
 TAR="$WORK/initramfs.tar"
-python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" \
+python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
     --output "$TAR" >/dev/null || { echo "FAIL: mkinitramfs failed"; exit 1; }
 TAR_SIZE=$(stat -c %s "$TAR")
 

@@ -24,7 +24,7 @@ Now:
 The arithmetic (tsc_calc.ritz) and the table's round robin
 (test_harland_process_model.py) are host-tested; the rest is pinned here at
 source level, and run by init's Tier-1 `preempt` test: init spawn_bg's two
-/bin/busy children that print progress and never yield, and
+/test/busy children that print progress and never yield, and
 tools/test_tier1_boot.sh requires their progress lines to interleave.
 """
 
@@ -288,7 +288,7 @@ def test_init_runs_two_busy_children_side_by_side():
     suite = _body(init, "run_tier1_tests")
     assert "run_preempt_test()" in suite
     steps = _body(init, "preempt_steps")
-    assert steps.count('sys_spawn_bg(c"/bin/busy"') == 2
+    assert steps.count('sys_spawn_bg(c"/test/busy"') == 2
     assert steps.index("sys_spawn_bg") < steps.index("sys_wait(a as i32)")
     busy = _code(BUSY)
     loop = busy[busy.index("while i < BUSY_SPIN"):busy.index("report(tag, step)")]

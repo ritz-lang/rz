@@ -200,6 +200,16 @@ the staged ELFs' manifests must name `ritz1`. `bin=` stages only the Harland
 ELFs, the editor as `/bin/buddhafinger` and its save contract (#4835) as
 `/bin/bf-save-contract`, not the Linux editor or bench.
 
+The stager fills two directories (AGAST #5092): `<bin-dir>` is the image's
+`/bin`, the programs a person runs (the coreutils, the net tools, `init`),
+and `<test-dir>` its `/test`, the fixtures init's Tier-1 suite and the boot
+scripts spawn. `test=SRC[:DEST]` names a fixture; a package without `bin=`
+keeps every other ELF in `/bin`, so a new tool ships without a declaration.
+`init` spawns its suite from `/test` (for example `/test/hello`,
+`/test/fd_table_test`), and `make shell`'s `ls /bin` no longer lists them.
+`projects/ritz/tools/test_indium_initramfs_pkgs.py` fails if init spawns a
+`/test/NAME` nothing stages there, or if a fixture is staged in `/bin`.
+
 ## Dependencies
 
 - `harland` - Microkernel (kernel must be built first)

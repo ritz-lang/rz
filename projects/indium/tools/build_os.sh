@@ -6,7 +6,9 @@
 #
 # The OS layer is the harland kernel ELF, BOOTX64.EFI, HWINV.EFI and the
 # staged initramfs packages (indium, rzsh, prism, harland/system, buddhafinger,
-# ritz/ritz1, ritz-lsp). It is built ONCE per compiler per gate; every boot
+# ritz/ritz1, ritz-lsp) in out/initramfs (/bin) and out/initramfs-test
+# (/test, the fixtures init's Tier-1 suite spawns; AGAST #5092). It is built
+# ONCE per compiler per gate; every boot
 # step then consumes out/<compiler>/<profile>/ read-only and refuses it when
 # the MANIFEST does not name this tree (os_build.py check, sourced through
 # harland/tools/os_out.sh).
@@ -64,12 +66,13 @@ brc=$?
 
 # Stage into out/<compiler>/<profile>/: the kernel, the loader, the inventory
 # app and every initramfs ELF. Boots read these read-only.
-mkdir -p "$OUT_DIR/initramfs"
+mkdir -p "$OUT_DIR/initramfs" "$OUT_DIR/initramfs-test"
 cp "$PROJECTS_DIR/harland/build/debug/harland.elf" "$OUT_DIR/harland.elf" || exit 1
 cp "$PROJECTS_DIR/harland/build/debug/BOOTX64.EFI" "$OUT_DIR/BOOTX64.EFI" || exit 1
 cp "$PROJECTS_DIR/harland/build/debug/HWINV.EFI" "$OUT_DIR/HWINV.EFI" || exit 1
 COMPILER="$COMPILER" bash "$SCRIPT_DIR/stage_initramfs.sh" --no-build \
-    --check-compiler "$COMPILER" "$OUT_DIR/initramfs" || { echo "FAIL: staging the initramfs packages failed"; exit 1; }
+    --check-compiler "$COMPILER" "$OUT_DIR/initramfs" "$OUT_DIR/initramfs-test" \
+    || { echo "FAIL: staging the initramfs packages failed"; exit 1; }
 
 # The MANIFEST: compiler identity, object profile, source-tree key, and the
 # sha256 of every file in out/. Written from inside OUT_DIR so the file paths

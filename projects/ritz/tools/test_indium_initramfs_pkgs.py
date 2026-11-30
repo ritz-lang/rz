@@ -10,19 +10,24 @@ which kept its own USER_PKGS list, passed.
 The package list now lives in projects/indium/initramfs.pkgs, and
 projects/indium/tools/stage_initramfs.sh is its one reader (AGAST #4834): an
 entry may pin `compiler=ritz1` (AGAST #5039; it was the builder image's
-ritz1_selfhosted) and name `bin=SRC[:DEST]` ELFs.  These tests pin it:
+ritz1_selfhosted) and name `bin=SRC[:DEST]` or `test=SRC[:DEST]` ELFs.
+AGAST #5092 splits the image: /bin holds the programs a person runs, /test
+the fixtures init's Tier-1 suite and the boot scripts spawn.  These tests
+pin it:
 
-  * every /bin/NAME that init.ritz spawns is a [[bin]] of a listed package;
+  * every /test/NAME init.ritz spawns is staged in /test, every /bin/NAME
+    in /bin, and no fixture is staged in /bin;
   * every consumer (indium's Makefile and tools/mkiso.sh, harland's boot
     scripts, buddhafinger's console test) stages through the stager and
     keeps no list or `rz build` of its own;
   * Buddhafinger's entry selects ritz1 and stages its Harland ELF, and
     only it, as /bin/buddhafinger;
   * the stager brings ritz1 up to date, builds a pinned entry with it on
-    this host (no builder image), stages only its named ELF, and refuses a
-    manifest naming another compiler;
-  * `make -n build/initramfs.tar` stages through it and packs the staged
-    directory;
+    this host (no builder image), stages only its named ELF, puts `test=`
+    ELFs in the test dir and a test=-only entry's other ELFs in /bin, and
+    refuses a manifest naming another compiler;
+  * `make -n build/initramfs.tar` stages through it into both directories
+    and packs them;
   * indium's Makefile picks one compiler (AGAST #5039): ritz1 when it is
     built, else ritz0, `COMPILER=` over both, and passes it to every build
     `make shell-image` runs.
@@ -53,7 +58,8 @@ CONSUMERS = (
     INDIUM / "Makefile",
     INDIUM / "tools" / "mkiso.sh",
     # The OS image's stager consumer (AGAST #5062): build_os.sh stages every
-    # initramfs.pkgs entry into out/<compiler>/<profile>/initramfs/.
+    # initramfs.pkgs entry into out/<compiler>/<profile>/initramfs/ (/bin)
+    # and out/<compiler>/<profile>/initramfs-test/ (/test, AGAST #5092).
     INDIUM / "tools" / "build_os.sh",
     HARLAND_TOOLS / "net_latency.sh",
 )
@@ -98,12 +104,59 @@ def manifest_bins(pkg: str) -> list[dict]:
     return tomllib.loads((PROJECTS / pkg / "ritz.toml").read_text()).get("bin", [])
 
 
-def package_bins(pkg: str) -> set[str]:
-    """The /bin names a package installs: its bin= DESTs, else every [[bin]]."""
-    named = entry_fields(pkg).get("bin")
-    if named:
-        return {b.partition(":")[2] or b for b in named}
-    return {b["name"] for b in manifest_bins(pkg)}
+def _dests(fields: dict[str, list[str]], key: str) -> set[str]:
+    """The DEST names of a package's bin=/test= fields."""
+    return {b.partition(":")[2] or b for b in fields.get(key, [])}
+
+
+def package_bin_names(pkg: str) -> set[str]:
+    """The names a package stages in /bin.
+
+    `bin=` names them outright (an entry may pin only some of its [[bin]]s:
+    Buddhafinger's Linux editor never reaches the image).  Without `bin=`,
+    every [[bin]] goes to /bin except the ones named as fixtures by `test=`
+    (AGAST #5092): a new user tool needs no declaration to land in /bin.
+    """
+    fields = entry_fields(pkg)
+    if fields.get("bin"):
+        return _dests(fields, "bin")
+    fixtures = {t.partition(":")[0] for t in fields.get("test", [])}
+    return {b["name"] for b in manifest_bins(pkg)} - fixtures
+
+
+def package_test_names(pkg: str) -> set[str]:
+    """The names a package stages in /test: its `test=` DESTs."""
+    return _dests(entry_fields(pkg), "test")
+
+
+def all_staged() -> tuple[set[str], set[str]]:
+    """Every name staged in /bin and in /test across initramfs.pkgs."""
+    bins: set[str] = set()
+    tests: set[str] = set()
+    for pkg in read_pkgs():
+        bins |= package_bin_names(pkg)
+        tests |= package_test_names(pkg)
+    return bins, tests
+
+
+def init_spawns(prefix: str) -> set[str]:
+    """The NAME of every `"/prefix/NAME"` path init.ritz spawns."""
+    return set(
+        re.findall(
+            rf'"/{prefix}/([A-Za-z0-9_.-]+)"',
+            (INDIUM / "user" / "init.ritz").read_text(),
+        )
+    )
+
+
+SHELL_SESSION = HARLAND_TOOLS / "shell_session.py"
+
+
+def shell_session_fixtures() -> set[str]:
+    """The /test fixtures the shell boot's session types (spin, paste_check)."""
+    return set(
+        re.findall(r'"/test/([A-Za-z0-9_.]+)"', SHELL_SESSION.read_text())
+    )
 
 
 def test_pkgs_file_lists_real_packages():
@@ -116,21 +169,61 @@ def test_pkgs_file_lists_real_packages():
         )
 
 
-def test_every_binary_init_spawns_is_packed():
-    """The #2759 bug: init spawns /bin/hello_gfx, which only prism builds."""
-    spawned = set(
-        re.findall(
-            r'"/bin/([A-Za-z0-9_.]+)"', (INDIUM / "user" / "init.ritz").read_text()
-        )
+def test_init_test_fixtures_are_staged_in_test():
+    """AGAST #5092: a fixture init spawns is spawned from /test, and every
+    such NAME is staged there by some package (#2759's other half: a fixture
+    nothing builds would fail the suite with "spawn error")."""
+    spawned = init_spawns("test")
+    assert {"hello", "hello_gfx", "hello_tier1"} <= spawned, spawned
+    assert "rzsh" not in spawned and "ping" not in spawned, (
+        "rzsh and ping are tools, spawned from /bin"
     )
-    assert "hello_gfx" in spawned and "rzsh" in spawned, spawned
-    packed: set[str] = set()
-    for pkg in read_pkgs():
-        packed |= package_bins(pkg)
-    missing = sorted(spawned - packed)
+    _, staged = all_staged()
+    missing = sorted(spawned - staged)
     assert not missing, (
-        f"init.ritz spawns {missing}, built by no package in {PKGS_FILE.name}"
+        f"init.ritz spawns /test/{missing}, staged by no package in "
+        f"{PKGS_FILE.name}"
     )
+
+
+def test_init_tools_are_staged_in_bin():
+    """The /bin paths init spawns are user-facing tools: rzsh and the ring-3
+    net tools, never a fixture (AGAST #5092)."""
+    spawned = init_spawns("bin")
+    assert {"rzsh", "ping", "udp-send", "udp-recv"} <= spawned, spawned
+    staged, _ = all_staged()
+    missing = sorted(spawned - staged)
+    assert not missing, (
+        f"init.ritz spawns /bin/{missing}, staged by no package in "
+        f"{PKGS_FILE.name}"
+    )
+
+
+def test_no_fixture_is_staged_in_bin():
+    """A fixture belongs in /test only: `ls /bin` on `make shell` must not
+    list the Tier-1 suite's programs (AGAST #5092)."""
+    fixtures = init_spawns("test") | shell_session_fixtures()
+    staged, _ = all_staged()
+    leaked = sorted(fixtures & staged)
+    assert not leaked, f"fixtures staged in /bin: {leaked}"
+
+
+def test_shell_session_fixtures_are_staged_in_test():
+    """The shell boot drives /test fixtures too: they must be staged."""
+    fixtures = shell_session_fixtures()
+    assert fixtures, "shell_session.py spawns no /test fixture"
+    _, staged = all_staged()
+    missing = sorted(fixtures - staged)
+    assert not missing, f"shell_session.py spawns /test/{missing}, staged nowhere"
+
+
+def test_every_indium_binary_is_staged_somewhere():
+    """indium's package entry never silently drops a [[bin]]: each is either
+    a /bin tool or a /test fixture (the #2759 failure mode)."""
+    declared = package_bin_names("indium") | package_test_names("indium")
+    all_bins = {b["name"] for b in manifest_bins("indium")}
+    assert all_bins <= declared, sorted(all_bins - declared)
+    assert package_test_names("indium"), "indium declares no /test fixtures"
 
 
 def _code(path: Path) -> str:
@@ -203,9 +296,21 @@ def test_only_ritz1_is_pinnable():
     for entry in read_entries():
         for f in entry[1:]:
             k, _, v = f.partition("=")
-            assert k in ("compiler", "bin"), f"{entry[0]}: unknown field {f!r}"
+            assert k in ("compiler", "bin", "test"), f"{entry[0]}: unknown field {f!r}"
             if k == "compiler":
                 assert v == "ritz1", f"{entry[0]}: {f}"
+
+
+def test_bin_and_test_fields_name_real_bins():
+    """A bin=/test= SRC is a [[bin]] of its package: a typo fails here, not as
+    a silently thinner image (AGAST #5092)."""
+    for pkg in read_pkgs():
+        fields = entry_fields(pkg)
+        built = {b["name"] for b in manifest_bins(pkg)}
+        for key in ("bin", "test"):
+            for value in fields.get(key, []):
+                src = value.partition(":")[0]
+                assert src in built, f"{pkg}: {key}={value}: no [[bin]] {src}"
 
 
 # --- the stager, against a fake rz and a fake ritz1 build ---------------------
@@ -238,6 +343,7 @@ def stager(tmp_path):
     _exe(root / "rz", f'echo "rz $*" >> {log}\n'
          'd="$PKGS_ROOT/$2/build/debug"; mkdir -p "$d"; c="${4:-ritz0}"\n'
          'names="$2"; [ "$2" = ed ] && { names="ed ed.harland"; c="${ED_COMPILER:-$c}"; }\n'
+         '[ "$2" = mixed ] && names="keep drop"\n'
          'for n in $names; do echo "$n" > "$d/$n.elf"\n'
          '  echo "{\\"compiler\\": \\"$c\\"}" > "$d/$n.elf.manifest.json"; done\n')
     ritz1_make = tmp_path / "make-ritz1"
@@ -251,7 +357,7 @@ def stager(tmp_path):
     for k in ("COMPILER", "ED_COMPILER", "RITZ1_FAILS"):
         env.pop(k, None)
     return {"script": tools / STAGER.name, "env": env, "log": log,
-            "root": root, "bin": tmp_path / "bin"}
+            "root": root, "bin": tmp_path / "bin", "test": tmp_path / "test"}
 
 
 def _stage(s, *args, **env) -> subprocess.CompletedProcess:
@@ -265,7 +371,7 @@ def _stage(s, *args, **env) -> subprocess.CompletedProcess:
 def test_stager_builds_a_pinned_entry_with_ritz1_on_this_host(stager):
     """AGAST #5039: ritz1 is brought up to date once, then the pinned entry
     is an ordinary `rz build --compiler ritz1`; no builder image, no docker."""
-    r = _stage(stager, str(stager["bin"]))
+    r = _stage(stager, str(stager["bin"]), str(stager["test"]))
     assert r.returncode == 0, r.stdout + r.stderr
     calls = stager["log"].read_text().splitlines()
     assert calls == ["make ritz1", "rz build plain", "rz build ed --compiler ritz1"], calls
@@ -273,11 +379,30 @@ def test_stager_builds_a_pinned_entry_with_ritz1_on_this_host(stager):
     staged = sorted(p.name for p in stager["bin"].iterdir())
     assert staged == ["ed.elf", "ed.elf.manifest.json", "plain.elf", "plain.elf.manifest.json"]
     assert (stager["bin"] / "ed.elf").read_text() == "ed.harland\n"
+    # No fixture in this list: /test is created, empty.
+    assert stager["test"].is_dir() and list(stager["test"].iterdir()) == []
+
+
+@pytest.mark.integration
+def test_stager_stages_fixtures_in_test_and_everything_else_in_bin(stager):
+    """AGAST #5092: `test=` names fixtures for /test; the package's other
+    ELFs stay /bin, so a new tool needs no declaration to ship."""
+    (stager["root"] / "projects/indium/initramfs.pkgs").write_text(
+        "mixed  test=drop:fixture\n"
+    )
+    r = _stage(stager, str(stager["bin"]), str(stager["test"]))
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert sorted(p.name for p in stager["bin"].iterdir()) == [
+        "keep.elf", "keep.elf.manifest.json"]
+    assert sorted(p.name for p in stager["test"].iterdir()) == [
+        "fixture.elf", "fixture.elf.manifest.json"]
+    # SRC is drop.elf; it is renamed to the DEST, /test/fixture.
+    assert (stager["test"] / "fixture.elf").read_text() == "drop\n"
 
 
 @pytest.mark.integration
 def test_stager_refuses_a_pinned_entry_built_by_another_compiler(stager):
-    r = _stage(stager, str(stager["bin"]), ED_COMPILER="ritz1_selfhosted")
+    r = _stage(stager, str(stager["bin"]), str(stager["test"]), ED_COMPILER="ritz1_selfhosted")
     assert r.returncode == 1, r.stdout + r.stderr
     assert "FAIL: ed.harland.elf was built by ritz1_selfhosted, not ritz1" in r.stdout
 
@@ -287,7 +412,7 @@ def test_stager_refuses_a_ritz1_selfhosted_pin(stager):
     (stager["root"] / "projects/indium/initramfs.pkgs").write_text(
         "ed  compiler=ritz1_selfhosted  bin=ed.harland:ed\n"
     )
-    r = _stage(stager, str(stager["bin"]))
+    r = _stage(stager, str(stager["bin"]), str(stager["test"]))
     assert r.returncode == 1, r.stdout + r.stderr
     assert "FAIL: ed: compiler=ritz1_selfhosted: only compiler=ritz1 can be pinned" in r.stdout
     assert not stager["log"].exists()
@@ -295,7 +420,7 @@ def test_stager_refuses_a_ritz1_selfhosted_pin(stager):
 
 @pytest.mark.integration
 def test_stager_fails_when_ritz1_does_not_build(stager):
-    r = _stage(stager, str(stager["bin"]), RITZ1_FAILS="1")
+    r = _stage(stager, str(stager["bin"]), str(stager["test"]), RITZ1_FAILS="1")
     assert r.returncode == 1, r.stdout + r.stderr
     assert "FAIL: ritz1 did not build" in r.stdout
     assert stager["log"].read_text().splitlines() == ["make ritz1"]
@@ -304,10 +429,10 @@ def test_stager_fails_when_ritz1_does_not_build(stager):
 @pytest.mark.integration
 def test_stager_builds_ritz1_for_compiler_ritz1_without_a_pin(stager):
     (stager["root"] / "projects/indium/initramfs.pkgs").write_text("plain\n")
-    r = _stage(stager, str(stager["bin"]), COMPILER="ritz1")
+    r = _stage(stager, str(stager["bin"]), str(stager["test"]), COMPILER="ritz1")
     assert r.returncode == 0, r.stdout + r.stderr
     assert stager["log"].read_text().splitlines() == ["make ritz1", "rz build plain --compiler ritz1"]
-    r = _stage(stager, str(stager["bin"]), COMPILER="ritz0")
+    r = _stage(stager, str(stager["bin"]), str(stager["test"]), COMPILER="ritz0")
     assert r.returncode == 0, r.stdout + r.stderr
     assert stager["log"].read_text().splitlines()[2:] == ["rz build plain --compiler ritz0"]
 
@@ -315,26 +440,27 @@ def test_stager_builds_ritz1_for_compiler_ritz1_without_a_pin(stager):
 @pytest.mark.integration
 def test_stager_check_compiler_holds_unpinned_entries_to_it(stager):
     # COMPILER=ritz1 builds `plain` with ritz1; the pinned entry keeps its own.
-    r = _stage(stager, "--check-compiler", "ritz1", str(stager["bin"]), COMPILER="ritz1")
+    r = _stage(stager, "--check-compiler", "ritz1", str(stager["bin"]), str(stager["test"]), COMPILER="ritz1")
     assert r.returncode == 0, r.stdout + r.stderr
     assert "rz build plain --compiler ritz1" in stager["log"].read_text()
     # A stale ritz0 `plain` fails the check.
-    r = _stage(stager, "--no-build", "--check-compiler", "ritz1", str(stager["bin"]))
+    r = _stage(stager, "--no-build", "--check-compiler", "ritz1", str(stager["bin"]), str(stager["test"]))
     assert r.returncode == 0, r.stdout + r.stderr
     _manifest(stager["root"] / "projects/plain/build/debug/plain.elf", "ritz0")
-    r = _stage(stager, "--no-build", "--check-compiler", "ritz1", str(stager["bin"]))
+    r = _stage(stager, "--no-build", "--check-compiler", "ritz1", str(stager["bin"]), str(stager["test"]))
     assert r.returncode == 1, r.stdout + r.stderr
     assert "FAIL: plain.elf was built by ritz0, not ritz1" in r.stdout
 
 
 @pytest.mark.integration
 def test_stager_no_build_stages_what_is_built_and_runs_nothing(stager):
-    r = _stage(stager, "--no-build", str(stager["bin"]))
+    r = _stage(stager, "--no-build", str(stager["bin"]), str(stager["test"]))
     assert r.returncode == 0, r.stdout + r.stderr
     assert not stager["log"].exists()
     assert "note: plain: nothing built" in r.stdout
     assert "note: ed: ed.harland.elf not built" in r.stdout
     assert list(stager["bin"].iterdir()) == []
+    assert list(stager["test"].iterdir()) == []
 
 
 @pytest.mark.integration
@@ -350,7 +476,7 @@ def test_stager_fails_when_a_pinned_bin_is_missing(stager):
     (stager["root"] / "projects/indium/initramfs.pkgs").write_text(
         "ed  compiler=ritz1  bin=nope:ed\n"
     )
-    r = _stage(stager, str(stager["bin"]))
+    r = _stage(stager, str(stager["bin"]), str(stager["test"]))
     assert r.returncode == 1, r.stdout + r.stderr
     assert "FAIL: ed built no nope.elf" in r.stdout
 
@@ -364,15 +490,18 @@ def test_make_initramfs_stages_and_packs_the_listed_packages():
         text=True,
         check=True,
     ).stdout
-    # The packages are built and staged by the stager, once...
-    stages = re.findall(r"tools/stage_initramfs\.sh (\S+)", out)
-    assert stages == ["build/initramfs-bin"], out
+    # The packages are built and staged by the stager, once, into /bin's and
+    # /test's staging dirs (AGAST #5092)...
+    stages = re.findall(r"tools/stage_initramfs\.sh (\S+) (\S+)", out)
+    assert stages == [("build/initramfs-bin", "build/initramfs-test")], out
     assert not re.search(r"\brz build\b", out), out
-    # ...and the tar is packed from the staging dir, not indium's build/debug.
+    # ...and the tar is packed from both, not indium's build/debug.
     pack = [
-        ln for ln in out.splitlines() if "mkinitramfs.py" in ln or "--bin-dir" in ln
+        ln for ln in out.splitlines()
+        if "mkinitramfs.py" in ln or "--bin-dir" in ln or "--test-dir" in ln
     ]
-    assert any("build/initramfs-bin" in ln for ln in pack), out
+    assert any("--bin-dir build/initramfs-bin" in ln for ln in pack), out
+    assert any("--test-dir build/initramfs-test" in ln for ln in pack), out
     assert not any("build/debug" in ln for ln in pack), out
 
 

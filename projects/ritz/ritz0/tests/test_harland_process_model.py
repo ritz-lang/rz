@@ -832,7 +832,7 @@ def test_mark_exit_is_not_kill_current_and_wait_for_child_stops_for_it():
 def test_init_boot_suite_runs_three_level_nesting():
     src = INIT.read_text()
     assert "run_nested_spawn_test()" in _code(INIT).split("fn run_tier1_tests", 1)[1]
-    # rzsh runs a script line that runs rzsh, which runs /bin/exitcode
+    # rzsh runs a script line that runs rzsh, which runs /test/exitcode
     assert re.search(r"rzsh -c .*exitcode", src), "no init -> rzsh -> script -> command line"
 
 

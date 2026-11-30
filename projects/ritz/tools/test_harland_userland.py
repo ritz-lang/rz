@@ -192,18 +192,30 @@ def fake_world(tmp_path: Path):
     staged = []
     for pkg, *fields in entries:
         # A compiler= entry (Buddhafinger, AGAST #4834) builds with ritz1
-        # (#5039), whatever COMPILER says; its bin= fields name the ELFs and
-        # their /bin names.
+        # (#5039), whatever COMPILER says; its bin=/test= fields name the
+        # ELFs and their /bin and /test names (AGAST #5092).
         pinned = [f.split("=", 1)[1] for f in fields if f.startswith("compiler=")]
         d = pkgs_root / pkg / "build" / "debug"
         d.mkdir(parents=True)
-        bins = [f[4:].split(":") for f in fields if f.startswith("bin=")]
+        def named(key: str) -> list[list[str]]:
+            out = []
+            for f in fields:
+                if f.startswith(key):
+                    src, _, dest = f[len(key):].partition(":")
+                    out.append([src, dest or src])
+            return out
+        bins = named("bin=")
+        tests = named("test=")
         # A nested package (harland/system) builds into its own dir; its
-        # fake ELF takes the last path component.
-        for src, dest in bins or [(Path(pkg).name, Path(pkg).name)]:
+        # fake ELF takes the last path component. A test=-only entry keeps
+        # its unlisted ELFs in /bin, but here only the declared ones exist.
+        srcs = bins + tests or [[Path(pkg).name, Path(pkg).name]]
+        for src, dest in srcs:
             (d / f"{src}.elf").write_bytes(b"\x7fELF fake")
             Path(f"{d / src}.elf.manifest.json").write_text(
                 json.dumps({"compiler": pinned[0] if pinned else "ritz0"}))
+            if [src, dest] not in bins and tests:
+                continue  # a /test fixture, not /bin
             staged.append(f"{dest}.elf")
     bindir = tmp_path / "bin"
     bindir.mkdir()

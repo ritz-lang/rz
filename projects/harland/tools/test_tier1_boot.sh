@@ -196,7 +196,7 @@ WORK="$(mktemp -d)"
 # for a boot name of up to 15 bytes (native, grub).
 SOCK_DIR="$(sock_dir rz_tier1_mon. 123456789012345-mon.sock)" || exit 1
 trap '[ -n "${KEEP_WORK:-}" ] && cp "$WORK"/*.log "$KEEP_WORK"/ 2>/dev/null; rm -rf "$WORK" "$SOCK_DIR"' EXIT
-python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" \
+python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
     --output "$WORK/initramfs.qcow2" >/dev/null || { echo "FAIL: mkinitramfs failed"; exit 1; }
 
 # boot NAME ESP_DIR BLK_OPTS [QEMU_ARG...]: boot one ESP with the initramfs
@@ -463,7 +463,7 @@ powered_off() {
 }
 
 # preempted NAME: pass only if the kernel calibrated its LAPIC tick and init's
-# two /bin/busy children (Tier-1 `preempt`, #3629) both ran side by side with
+# two /test/busy children (Tier-1 `preempt`, #3629) both ran side by side with
 # their progress lines interleaved. Neither child makes a syscall between
 # lines, so without timer preemption the first runs to its end before the
 # second starts: A..A..B..B, exactly two runs.

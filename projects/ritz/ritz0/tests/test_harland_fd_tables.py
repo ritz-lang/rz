@@ -890,12 +890,12 @@ def test_no_kernel_wide_fd_table_is_left():
 
 def test_init_runs_the_fd_table_tests():
     suite = _fn(INDIUM / "user" / "init.ritz", "run_tier1_tests")
-    assert 'run_test("/bin/fd_table_test",  "fd_table_test",  0)' in suite
-    assert 'run_test("/bin/pid_child_test", "pid_child_test", 0)' in suite
+    assert 'run_test("/test/fd_table_test",  "fd_table_test",  0)' in suite
+    assert 'run_test("/test/pid_child_test", "pid_child_test", 0)' in suite
     assert "run_fd_isolation_test()" in suite
     # init is the parent and runs the child twice (a second run must get fd 3)
     steps = _fn(INDIUM / "user" / "init.ritz", "fd_isolation_steps")
-    assert steps.count('spawn_and_wait(c"/bin/fd_isolation_child")') == 2
+    assert steps.count('spawn_and_wait(c"/test/fd_isolation_child")') == 2
     toml = (INDIUM / "ritz.toml").read_text()
     for name in ("fd_table_test", "fd_isolation_child", "pid_child_test"):
         assert f'name = "{name}"\nentry = "{name}::main"' in toml, name

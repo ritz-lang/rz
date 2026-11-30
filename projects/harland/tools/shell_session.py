@@ -311,7 +311,7 @@ def tty_session(con: "Console", timeout: float) -> int:
 
     # Ctrl-C during a long-running program: spin computes in ring 3 and
     # never enters the kernel, so COM1's interrupt must kill it.
-    con.type_line("spin")
+    con.type_line("/test/spin")
     out = con.expect(b"spin: running", timeout)
     fails += _ok(out is not None, "spin (a program that never ends) starts", out)
     time.sleep(1.0)
@@ -544,7 +544,7 @@ def net_session(con: "Console", host: HostUdp, timeout: float) -> int:
 # A paste into a busy reader (AGAST #4831). The console's input queue holds
 # 16 KiB; bytes past it are dropped and counted, and the reader sees the
 # count (TtyAttrs.overruns, termsession's KeyReader.take_overruns).
-# /bin/paste_check reads nothing for 3 s after `ready`, then reports what it
+# /test/paste_check reads nothing for 3 s after `ready`, then reports what it
 # read. The paste is sent in one go: QEMU's COM1 takes bytes from the socket
 # only as its FIFO has room, so none is lost before the kernel's queue.
 PASTE_QUEUE = 16384
@@ -559,7 +559,7 @@ def _paste_bytes(n: int) -> bytes:
 def _paste(con: "Console", n: int, timeout: float):
     """Paste n bytes into paste_check: (bytes read, their sum, overrun), or
     None if it never got ready or never reported."""
-    con.type_line("paste_check")
+    con.type_line("/test/paste_check")
     if con.expect(b"paste_check: ready", timeout) is None:
         return None
     try:

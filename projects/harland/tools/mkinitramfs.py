@@ -4,6 +4,7 @@ Create an initramfs TAR image for Harland.
 
 Creates a TAR archive containing:
 - /bin/* - User programs
+- /test/* - Test fixtures (AGAST #5092)
 - /etc/* - Configuration files
 """
 
@@ -15,23 +16,38 @@ import subprocess
 from pathlib import Path
 
 
+def _find_elf(name: str, dirs: tuple[Path, ...]) -> Path | None:
+    """The first <dir>/NAME.elf that exists."""
+    for d in dirs:
+        candidate = d / f"{name}.elf"
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 def create_initramfs(bin_dir: Path, output: Path, extra_files: dict = None,
-                     init: str | None = None):
+                     init: str | None = None, test_dir: Path | None = None):
     """Create an initramfs TAR archive.
 
     Args:
-        bin_dir: Directory containing user ELF binaries
+        bin_dir: Directory containing the user ELF binaries (/bin)
         output: Output TAR file path (or qcow2 if write_to_disk is True)
         extra_files: Dict of {path: content} for additional files
-        init: Name of the ELF (bin_dir/NAME.elf) to install as /bin/init in
-              place of init.elf, e.g. "init_interactive" for `make shell`
-              (AGAST #4252). None: init.elf, the Tier-1 suite.
+        init: Name of the ELF (bin_dir/NAME.elf, else test_dir/NAME.elf) to
+              install as /bin/init in place of init.elf, e.g.
+              "init_interactive" for `make shell` (AGAST #4252) or
+              ritz_check for its boot; None: init.elf, the Tier-1 suite.
+        test_dir: Directory containing the test fixtures (/test, AGAST
+                  #5092). None or a missing directory: no /test entries.
     """
+    search = (bin_dir,) if test_dir is None else (bin_dir, test_dir)
     init_elf = None
     if init:
-        init_elf = bin_dir / f"{init}.elf"
-        if not init_elf.is_file():
-            raise SystemExit(f"mkinitramfs: --init {init}: {init_elf} not found")
+        init_elf = _find_elf(init, search)
+        if init_elf is None:
+            raise SystemExit(
+                f"mkinitramfs: --init {init}: no {init}.elf in "
+                + " or ".join(str(d) for d in search))
     print(f"Creating initramfs: {output}")
 
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -51,6 +67,7 @@ def create_initramfs(bin_dir: Path, output: Path, extra_files: dict = None,
             print("  Adding directories...")
             add_dir("./etc")
             add_dir("./bin")
+            add_dir("./test")
             add_dir("./tmp")
 
             # Add /etc files
@@ -69,6 +86,7 @@ Goliath filesystem initialized.
             tar.add(str(motd_path), arcname="./etc/motd")
 
             # Add user binaries
+            init_installed = False
             if bin_dir.exists():
                 print(f"  Adding binaries from {bin_dir}...")
                 for elf in sorted(bin_dir.glob("*.elf")):
@@ -79,8 +97,24 @@ Goliath filesystem initialized.
                     src = elf
                     if bin_name == "init" and init_elf is not None:
                         src = init_elf
+                        init_installed = True
                     print(f"    /bin/{bin_name}" + (f" ({src.name})" if src != elf else ""))
                     tar.add(str(src), arcname=f"./bin/{bin_name}")
+            # An --init ELF need not come from bin_dir's init.elf: ritz_check
+            # is a /test fixture installed as /bin/init (AGAST #5092).
+            if init_elf is not None and not init_installed:
+                print(f"    /bin/init ({init_elf.name})")
+                tar.add(str(init_elf), arcname="./bin/init")
+
+            # Add test fixtures (AGAST #5092): /test is init's Tier-1 suite's
+            # and the boot scripts' home, never /bin's.
+            if test_dir is not None and test_dir.exists():
+                print(f"  Adding fixtures from {test_dir}...")
+                for elf in sorted(test_dir.glob("*.elf")):
+                    if elf.name == "harland.elf" or elf.name == "init.elf":
+                        continue
+                    print(f"    /test/{elf.stem}")
+                    tar.add(str(elf), arcname=f"./test/{elf.stem}")
 
             # Add any extra files
             if extra_files:
@@ -130,6 +164,9 @@ def main():
     parser = argparse.ArgumentParser(description="Create initramfs for Harland")
     parser.add_argument("--bin-dir", type=Path, required=True,
                         help="Directory containing user ELF binaries")
+    parser.add_argument("--test-dir", type=Path,
+                        help="Directory containing test fixtures for /test "
+                             "(AGAST #5092)")
     parser.add_argument("--output", type=Path, required=True,
                         help="Output file (.tar or .qcow2)")
     parser.add_argument("--init", metavar="NAME",
@@ -138,7 +175,8 @@ def main():
 
     args = parser.parse_args()
 
-    create_initramfs(args.bin_dir, args.output, init=args.init)
+    create_initramfs(args.bin_dir, args.output, init=args.init,
+                     test_dir=args.test_dir)
     return 0
 
 

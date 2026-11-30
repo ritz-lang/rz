@@ -9,7 +9,9 @@
 #   OUT_DIR        out/<compiler>/<profile>
 #   KERNEL_ELF      $OUT_DIR/harland.elf
 #   LOADER_EFI      $OUT_DIR/BOOTX64.EFI
-#   INITRAMFS_BIN   $OUT_DIR/initramfs  (the staged initramfs ELFs)
+#   INITRAMFS_BIN   $OUT_DIR/initramfs  (the staged /bin ELFs)
+#   INITRAMFS_TEST  $OUT_DIR/initramfs-test  (the staged /test fixtures,
+#                   AGAST #5092)
 # Functions:
 #   os_out_require  refuse (exit 1) unless the MANIFEST names this tree and
 #                   this compiler and every file hashes as it records, and
@@ -35,6 +37,7 @@ OUT_DIR="$ROOT_DIR/out/$OS_COMPILER/$OS_PROFILE"
 KERNEL_ELF="$OUT_DIR/harland.elf"
 LOADER_EFI="$OUT_DIR/BOOTX64.EFI"
 INITRAMFS_BIN="$OUT_DIR/initramfs"
+INITRAMFS_TEST="$OUT_DIR/initramfs-test"
 
 os_out_require() {
     local tree

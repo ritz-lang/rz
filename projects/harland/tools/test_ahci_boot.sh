@@ -101,7 +101,7 @@ if [ "$EMPTY" = "1" ]; then
         exit 1
     }
 else
-    python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" \
+    python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
         --output "$WORK/initramfs.qcow2" >/dev/null || {
         echo "FAIL: mkinitramfs failed"
         exit 1

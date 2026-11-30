@@ -67,13 +67,18 @@ mkdir -p "$BUILD_DIR"
 # them (AGAST #2759, #4834). Staged apart from indium's own build/debug so
 # another package's ELFs never land in it. RZ_CLI and PKGS_ROOT pass through.
 INITRAMFS_BIN="$BUILD_DIR/initramfs-bin"
-RZ_CLI="$RZ_CLI" PKGS_ROOT="$PKGS_ROOT" bash "$SCRIPT_DIR/stage_initramfs.sh" "$INITRAMFS_BIN" \
+INITRAMFS_TEST="$BUILD_DIR/initramfs-test"
+RZ_CLI="$RZ_CLI" PKGS_ROOT="$PKGS_ROOT" bash "$SCRIPT_DIR/stage_initramfs.sh" \
+    "$INITRAMFS_BIN" "$INITRAMFS_TEST" \
     || { echo "Error: staging the initramfs packages failed"; exit 1; }
 
 # List what we're including
 echo ""
-echo "=== Userspace binaries ==="
+echo "=== Userspace binaries (/bin) ==="
 ls -la "$INITRAMFS_BIN/"*.elf
+echo ""
+echo "=== Test fixtures (/test) ==="
+ls -la "$INITRAMFS_TEST/"*.elf
 echo ""
 
 # ============================================================================
@@ -83,6 +88,7 @@ echo ""
 echo "=== Creating initramfs ==="
 python3 "$HARLAND_DIR/tools/mkinitramfs.py" \
     --bin-dir "$INITRAMFS_BIN" \
+    --test-dir "$INITRAMFS_TEST" \
     --output "$INITRAMFS"
 
 # ============================================================================
@@ -100,6 +106,7 @@ cp "$KERNEL_ELF" "$ISO_DIR/boot/harland.elf"
 # with no virtio-blk disk. initramfs.qcow2 stays for `make run-iso`.
 python3 "$HARLAND_DIR/tools/mkinitramfs.py" \
     --bin-dir "$INITRAMFS_BIN" \
+    --test-dir "$INITRAMFS_TEST" \
     --output "$ISO_DIR/boot/initramfs.tar"
 
 # Create GRUB configuration

@@ -141,11 +141,11 @@ while True:
         fg = ("window", cmd)
         s.sendall(b"rzsh: tty window\r\n")
         continue
-    if cmd == "spin":
+    if cmd == "/test/spin":
         fg = "spin"
         s.sendall(b"spin: running\r\n")
         continue
-    if cmd == "paste_check":  # #4831: a 16 KiB queue, the rest an overrun
+    if cmd == "/test/paste_check":  # #4831: a 16 KiB queue, the rest an overrun
         s.sendall(b"paste_check: ready\r\n")
         got = b""
         s.settimeout(0.5)

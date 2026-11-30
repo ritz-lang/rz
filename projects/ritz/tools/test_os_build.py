@@ -135,8 +135,9 @@ printf 'EFI-%s' "${@: -1}" > "$REPO/projects/harland/build/debug/HWINV.EFI"
 STAGE_STUB = """#!/usr/bin/env bash
 echo "$@" >> "$STAGE_LOG"
 if [ "$1" = "--build-only" ]; then exit 0; fi
-bin_dir="${@: -1}"
-mkdir -p "$bin_dir"
+# <bin-dir> <test-dir> (AGAST #5092): init is a /bin program.
+test_dir="${@: -1}"; bin_dir="${@: -2:1}"
+mkdir -p "$bin_dir" "$test_dir"
 printf 'ELF-init' > "$bin_dir/init.elf"
 printf '{"compiler":"%s"}' "$COMPILER" > "$bin_dir/init.elf.manifest.json"
 """

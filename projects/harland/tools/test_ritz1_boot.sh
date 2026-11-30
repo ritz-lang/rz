@@ -85,11 +85,14 @@ done
 
 WORK="$(mktemp -d)"
 trap '[ -n "${KEEP_WORK:-}" ] && cp "$WORK"/*.log "$KEEP_WORK"/ 2>/dev/null; rm -rf "$WORK"' EXIT
-for name in ritz1 ritz-lsp ritz_check; do
+for name in ritz1 ritz-lsp; do
     [ -f "$INITRAMFS_BIN/$name.elf" ] || { echo "FAIL: not in the packaged image: /bin/$name"; exit 1; }
 done
-echo "packaged: /bin/ritz1 ($(stat -c %s "$INITRAMFS_BIN/ritz1.elf") bytes), /bin/ritz-lsp, /bin/ritz_check as /bin/init"
-python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --init ritz_check \
+# ritz_check is a fixture (AGAST #5092): it lives in /test, and --init
+# installs it as /bin/init.
+[ -f "$INITRAMFS_TEST/ritz_check.elf" ] || { echo "FAIL: not in the packaged image: /test/ritz_check"; exit 1; }
+echo "packaged: /bin/ritz1 ($(stat -c %s "$INITRAMFS_BIN/ritz1.elf") bytes), /bin/ritz-lsp, /test/ritz_check as /bin/init"
+python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" --init ritz_check \
     --output "$WORK/initramfs.qcow2" >/dev/null || { echo "FAIL: mkinitramfs failed"; exit 1; }
 
 ESP="$WORK/esp"
