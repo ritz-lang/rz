@@ -1,0 +1,111 @@
+# ritzunit/snapshot_assert.ritz - `assert_snapshot`, the test-facing half
+#
+# A test compares a value it produced against a checked-in file:
+#
+#     import ritzunit.snapshot_assert
+#
+#     [[test]]
+#     fn test_dump_tree() -> i32
+#         assert_snapshot("tree", dump(@ast))
+#         0
+#
+# The run context, the file format and writing live in ritzunit.snapshot,
+# which the runner imports too. This module adds the comparison and the
+# unified-diff report; keeping ritzlib.diff out of ritzunit.snapshot keeps it
+# out of every test binary's runner.
+#
+# A mismatch prints a unified diff and fails, and a missing file fails too,
+# so CI cannot bless its own output. With `./rz test <project>
+# --update-snapshots` a missing or changed file is written and recorded
+# instead.
+
+import ritzlib.diff { EditScript, DEFAULT_CONTEXT, diff_lines, split_lines }
+import ritzlib.errno { Errno }
+import ritzlib.fs
+import ritzlib.gvec
+import ritzlib.io { eprints, eprintln }
+import ritzlib.result
+import ritzlib.span
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import ritzunit.snapshot {
+    SnapshotContext, snapshot_body, snapshot_context, snapshot_normalise,
+    snapshot_note_used, snapshot_path, snapshot_store,
+}
+
+# `script` as a unified diff: the expected file against the text produced.
+fn snapshot_patch(script: @EditScript, old_header: StrView,
+                  old_lines: [StrView], new_lines: [StrView]) -> String
+    script.format_patch(old_header, "+++ actual", old_lines, new_lines, DEFAULT_CONTEXT)
+
+# `expected` against `actual` as a unified diff on stderr, under `path` so
+# the reader can open the file.
+fn snapshot_show_mismatch(path: StrView, expected: StrView, actual: StrView)
+    eprints("snapshot mismatch: ")
+    eprintln(path)
+    let old_lines: Vec<StrView> = split_lines(expected)
+    let new_lines: Vec<StrView> = split_lines(actual)
+    let old_span: Span<StrView> = span_from_vec<StrView>(@old_lines)
+    let new_span: Span<StrView> = span_from_vec<StrView>(@new_lines)
+    let script: EditScript = diff_lines(@old_lines, @new_lines)
+    var old_header: String = string_from("--- ")
+    old_header.push_str(path)
+    let patch: String = snapshot_patch(@script, old_header.as_view(), old_span, new_span)
+    eprints(patch.as_view())
+
+# True when `actual` matches the snapshot, or when --update-snapshots wrote
+# it. False, after printing why, when it does not match and may not be
+# written.
+fn snapshot_check(test: StrView, name: StrView, actual: StrView) -> bool
+    let path: String = snapshot_path(test, name)
+    let normalised: String = snapshot_normalise(actual)
+    match read_file(path.as_view())
+        Ok(content) =>
+            let expected: StrView = snapshot_body(content.as_view())
+            snapshot_compare(path.as_view(), name, expected, normalised.as_view())
+        Err(e) =>
+            snapshot_absent(path.as_view(), name, normalised.as_view(), e)
+
+# `expected` is what the file holds. A difference is written under
+# --update-snapshots, else it is a mismatch report.
+fn snapshot_compare(path: StrView, name: StrView,
+                    expected: StrView, actual: StrView) -> bool
+    if expected.eq(actual)
+        return true
+    if snapshot_context().update
+        return snapshot_store(name, actual)
+    snapshot_show_mismatch(path, expected, actual)
+    false
+
+# No file at `path`. Missing is a failure unless writes are allowed, then it
+# is created; another error is always a failure.
+fn snapshot_absent(path: StrView, name: StrView,
+                   actual: StrView, e: Errno) -> bool
+    match e
+        NoEnt =>
+            if snapshot_context().update
+                return snapshot_store(name, actual)
+            eprints("snapshot missing: ")
+            eprintln(path)
+            eprintln("  run `rz test <project> --update-snapshots` to create it")
+            false
+        _ =>
+            eprints("snapshot: cannot read ")
+            eprints(path)
+            eprints(": ")
+            eprintln(e.message())
+            false
+
+# Fail the calling test unless `actual` equals the snapshot `<name>` under
+# the current test's directory, comparing the LF-normalised text. On a
+# mismatch, print a unified diff. With --update-snapshots a missing or
+# different file is written instead of failing.
+[[test_helper]]
+pub fn assert_snapshot(name: StrView, actual: StrView)
+    let ctx: SnapshotContext = snapshot_context()
+    if ctx.test.len == 0
+        eprintln("snapshot: assert_snapshot called outside a test")
+        assert false, "assert_snapshot"
+    snapshot_note_used(name)
+    if not snapshot_check(ctx.test, name, actual)
+        assert false, "assert_snapshot"

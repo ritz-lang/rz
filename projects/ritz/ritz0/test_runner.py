@@ -897,9 +897,47 @@ def _as_object(path: str, tmpdir: str) -> Tuple[Optional[str], Optional[str]]:
     return (None, error) if error else (obj, None)
 
 
+def _runner_main_object(swap, tmpdir: str, ll_cache: dict,
+                        driver: Path) -> Tuple[Optional[str], Optional[str]]:
+    """The object defining the runner's own `main` for `swap`: `driver`.
+
+    A packaged ritzunit [[lib]] holds `src/bin_main.ritz` and also
+    `src/bench_main.ritz` and `src/fuzz_main.ritz`, each defining `main`.
+    Pulling the archive with `ld -r -u main` takes whichever member `ar`
+    lists first, so a packed archive could make the wrong driver the binary's
+    main (bench_main's `__ritz_bench_table` undefined, say). The archive's
+    stamp names the driver's member, so select that one. A package compiled
+    from source has the object in `ll_cache` already; both return a path, or
+    an error.
+
+    Returns (object, error).
+    """
+    main = Path(driver).resolve()
+    if not swap.prebuilt:
+        out = ll_cache.get(str(main))
+        if out is None:
+            return None, f"{main.name} was not compiled"
+        return _as_object(out, tmpdir)
+    rel = main.relative_to(swap.info.dir.resolve()).as_posix()
+    stamp = swap.archive.modules.get(rel)
+    if stamp is None:
+        return None, f"{swap.info.name}: {rel} is not in {swap.path().name}"
+    archiver = _build_module().find_archiver()
+    if archiver is None:
+        return None, "Neither llvm-ar nor ar found in PATH"
+    result = subprocess.run([archiver, "p", str(swap.path()), stamp.member],
+                            capture_output=True)
+    if result.returncode != 0:
+        detail = result.stderr.decode("utf-8", errors="replace").strip()
+        return None, f"{archiver} p {swap.path().name} {stamp.member}: {detail}"
+    out = os.path.join(tmpdir, f"ritzunit_{stamp.member}")
+    Path(out).write_bytes(result.stdout)
+    return out, None
+
+
 def build_runner_objects(tmpdir: str, ll_cache: dict, test_modules=(),
                          compiler: str = "ritz0", plan=None,
-                         sources=None) -> Tuple[List[str], Optional[str]]:
+                         sources=None, driver=None) -> Tuple[List[str], Optional[str]]:
     """Objects that make ritzunit the test binary's `main`.
 
     Every module the runner needs and the test does not (`test_modules`:
@@ -932,7 +970,11 @@ def build_runner_objects(tmpdir: str, ll_cache: dict, test_modules=(),
     objects here. A package the test reaches too is linked from its
     archive by the final link, globally, like a shared module. One only
     the runner reaches is pulled from its archive into the merged object
-    (`ld -r -u main`, the archives in a group) and localized with it.
+    (`ld -r`, the archives in a group) and localized with it. The runner's
+    `main` is named, not taken by first match: a packaged ritzunit archive
+    also holds the bench and fuzz drivers' `main`s. `driver` is the entry
+    file whose `main` this runner is (`RITZUNIT_MAIN` when omitted); the
+    bench and fuzz runners pass theirs.
 
     Returns (objects, error).
     """
@@ -967,10 +1009,29 @@ def build_runner_objects(tmpdir: str, ll_cache: dict, test_modules=(),
             shared.append(out)
 
     runner = os.path.join(tmpdir, "ritzunit_runner.o")
+    main_path = Path(driver or RITZUNIT_MAIN).resolve()
+    main_swap = next((s for s in plan.swaps
+                      if main_path in {Path(m).resolve() for m in s.modules}), None)
+    main_object = None
+    if main_swap is not None:
+        main_object, error = _runner_main_object(main_swap, tmpdir, ll_cache,
+                                                 main_path)
+        if error:
+            return [], f"ritzunit: {error}"
+        if not any(s is main_swap for s in runner_only):
+            # A module of this package is the test's too, so the final link
+            # takes the archive: link its main there, don't merge it here.
+            shared.append(main_object)
+            main_object = None
     pulled = []
     if runner_only:
-        pulled = ["-u", "main", *_build_module().archive_group([s.path() for s in runner_only])]
-    result = subprocess.run(["ld", "-r", "-o", runner, *own, *pulled],
+        pulled = _build_module().archive_group([s.path() for s in runner_only])
+    merge = [*own, *([main_object] if main_object else []), *pulled]
+    if not merge:
+        # Every module the runner needs is the test's too: the final link
+        # takes the archives, and there is nothing to merge or localize.
+        return shared, None
+    result = subprocess.run(["ld", "-r", "-o", runner, *merge],
                             capture_output=True, text=True)
     if result.returncode != 0:
         return [], f"ritzunit: ld failed: {result.stderr}"

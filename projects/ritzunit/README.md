@@ -177,7 +177,7 @@ file checked in beside the test, so a change shows up as a reviewable diff
 instead of a hand-written expectation that drifts.
 
 ```ritz
-import ritzunit.snapshot
+import ritzunit.snapshot_assert
 
 [[test]]
 fn test_dump_tree() -> i32

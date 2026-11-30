@@ -110,7 +110,7 @@ def build_bench_binary(source_path: str, tmpdir: str) -> Tuple[Optional[str], Op
 
     runner_objects, error = test_runner.build_runner_objects(
         tmpdir, ll_cache, dep_files, "ritz0", plan=runner_plan,
-        sources=runner_sources)
+        sources=runner_sources, driver=BENCH_MAIN)
     if error:
         return None, error
     error = test_runner._write_scratch_archives(test_plan.swaps, tmpdir, ll_cache)

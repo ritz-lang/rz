@@ -29,7 +29,7 @@ RITZUNIT_DIR = RITZ_DIR.parent / "ritzunit"
 
 SOURCE = """\
 import ritzlib.strview
-import ritzunit.snapshot
+import ritzunit.snapshot_assert
 
 [[test]]
 fn snap_match() -> i32

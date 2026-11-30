@@ -113,7 +113,7 @@ def build_fuzz_binary(source_path: str, tmpdir: str,
 
     runner_objects, error = test_runner.build_runner_objects(
         tmpdir, ll_cache, dep_files, compiler, plan=runner_plan,
-        sources=runner_sources)
+        sources=runner_sources, driver=FUZZ_MAIN)
     if error:
         return None, error
     error = test_runner._write_scratch_archives(test_plan.swaps, tmpdir, ll_cache)
