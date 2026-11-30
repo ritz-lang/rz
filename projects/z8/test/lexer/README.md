@@ -53,4 +53,7 @@ spec:
   `Identifier`.
 
 The `.tokens` files are the record of that run; regenerate one only when its
-`.js` case changes, and commit both together.
+`.js` case changes, and commit both together. `bom.js` and
+`unicode_identifiers.js` were written by hand to pin a leading and interior
+BOM and Unicode ID_Start/ID_Continue identifiers; their positions are the
+byte columns the lexer reports.
