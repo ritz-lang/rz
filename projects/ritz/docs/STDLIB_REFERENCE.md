@@ -150,6 +150,7 @@ itself.
     - [utf8](#utf8) - Decoding UTF-8 one code point at a time
     - [suggest](#suggest) - Edit distance and closest-match suggestions
     - [unicode](#unicode) - Character properties: category, identifiers, case, digits
+    - [unicode_normalization](#unicode_normalization) - NFC, NFD, NFKC and NFKD normalization
     - [utf16](#utf16) - UTF-16 code units, lone surrogates, and WTF-8
     - [elf](#elf) - ELF binary parsing
     - [endian](#endian) - Big- and little-endian integers in a byte buffer
@@ -5224,6 +5225,42 @@ fn test_unicode_example() -> i32
     assert sharp.get(0) == 0x53 and sharp.get(1) == 0x53, "to SS"
     assert case_fold(0x41).get(0) == 0x61, "A folds to a"
     assert decimal_digit(0x660).unwrap_or(255) == 0, "Arabic-Indic zero"
+    0
+```
+
+### unicode_normalization
+
+**Module**: `ritzlib.unicode_normalization`
+
+Unicode 16.0.0 normalization, UAX #15. `NormalizationForm` selects `Nfc`,
+`Nfd`, `Nfkc` or `Nfkd`; `normalize(text, form)` borrows the text and
+returns an owned `String`, and `nfc`, `nfd`, `nfkc`, `nfkd` are the four
+forms. `is_normalized(text, form)` reads the text in one pass and allocates
+nothing, using the Quick_Check tables to reject it as soon as a code point
+cannot appear in that form. Hangul is composed and decomposed
+algorithmically. Text that is not well-formed UTF-8 passes through
+unchanged, byte for byte.
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `normalize` | `fn(text: StrView, form: NormalizationForm) -> String` | `text` in `form` |
+| `nfc` / `nfd` / `nfkc` / `nfkd` | `fn(text: StrView) -> String` | The four forms |
+| `is_normalized` | `fn(text: StrView, form: NormalizationForm) -> bool` | Already normalized? No allocation |
+
+```ritz
+import ritzlib.string { String }
+import ritzlib.unicode_normalization
+
+[[test]]
+fn test_unicode_normalization_example() -> i32
+    let decomposed: String = nfd("é")
+    assert decomposed.len() == 3, "e + combining acute is three bytes"
+    let recomposed: String = nfc(decomposed.as_view())
+    assert recomposed.eq("é"), "and recomposes"
+    assert is_normalized("é", NormalizationForm.Nfc), "already NFC"
+    assert not is_normalized(decomposed.as_view(), NormalizationForm.Nfc), "not NFC"
+    let ascii: String = nfkc("①")
+    assert ascii.eq("1"), "a compatibility character folds to ASCII"
     0
 ```
 

@@ -111,6 +111,10 @@ RITZLIB_ALLOWLIST = {
                   "production importer lands with them",
     "unicode.ritz": "Unicode character properties for z8 and Rythoz (AGAST #5200); "
                     "its first production importer lands with them",
+    "unicode_normalization.ritz": "NFC/NFD/NFKC/NFKD for JS and Python string "
+                                  "semantics and Deckard's HFS+ alias checks "
+                                  "(AGAST #5204); its first production importer "
+                                  "lands with them",
     "bigint.ritz": "general-purpose arbitrary-precision integers for Rythoz "
                    "(epic #5182); its first production importer lands with Rythoz",
     "rand.ritz": "seedable PRNGs for Rythoz's random module, z8's Math.random "

@@ -5,7 +5,7 @@
 # module is the source of truth for ritzlib.unicode, and the regen check fails
 # when the committed copy drifts from a fresh run.
 
-import ucd { CATEGORY_NAMES, FullMap, GenError, NO_DECIMAL, Range, UcdEntry }
+import ucd { CATEGORY_NAMES, FullMap, GenError, NO_DECIMAL, Range, UcdEntry, decomp_none }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.string { String, string_from_hex, string_new }
 import ritzlib.strview { StrView }
@@ -29,6 +29,30 @@ pub struct DigitRun
     end: u32
     value: u8
 
+# A code point whose canonical combining class is not 0.
+pub struct CccEntry
+    cp: u32
+    ccc: u8
+
+# One code point's decomposition: `len` code points at DECOMP_POINTS[offset].
+# `compat` is true for a compatibility mapping, which only NFKD/NFKC applies.
+pub struct DecompEntry
+    cp: u32
+    offset: u32
+    len: u8
+    compat: bool
+
+# A canonical composition pair: `first` + `second` compose to `composite`.
+pub struct ComposeEntry
+    first: u32
+    second: u32
+    composite: u32
+
+# The flattened decomposition table: entries index `points`.
+pub struct Decompositions
+    entries: Vec<DecompEntry>
+    points: Vec<u32>
+
 # Everything the exporter writes, gathered after parsing.
 pub struct Tables
     version: StrView
@@ -44,6 +68,17 @@ pub struct Tables
     full_upper: Vec<FullMap>
     case_fold: Vec<FullMap>
     decimals: Vec<DigitRun>
+    ccc: Vec<CccEntry>
+    decompositions: Decompositions
+    compositions: Vec<ComposeEntry>
+    nfc_no: Vec<Range>
+    nfc_maybe: Vec<Range>
+    nfd_no: Vec<Range>
+    nfd_maybe: Vec<Range>
+    nfkc_no: Vec<Range>
+    nfkc_maybe: Vec<Range>
+    nfkd_no: Vec<Range>
+    nfkd_maybe: Vec<Range>
 
 # General_Category runs, merging adjacent records of the same category.
 pub fn build_gc(entries: [UcdEntry]) -> Vec<GcRange>
@@ -80,6 +115,104 @@ pub fn build_decimals(entries: [UcdEntry]) -> Vec<DigitRun>
                     merged = true
             if not merged
                 out.push(DigitRun { start: e.start, end: e.start, value: e.decimal })
+    out
+
+# The code points with a nonzero canonical combining class.
+pub fn build_ccc(entries: [UcdEntry]) -> Vec<CccEntry>
+    var out: Vec<CccEntry> = vec_new<CccEntry>()
+    for e in entries
+        if e.ccc != 0
+            var cp: u32 = e.start
+            while cp <= e.end
+                out.push(CccEntry { cp: cp, ccc: e.ccc })
+                cp += 1
+    out
+
+# Flatten every decomposition mapping, back to back in `points`. A First/Last
+# run never carries one, so each entry is a single code point.
+pub fn build_decompositions(entries: [UcdEntry]) -> Decompositions
+    var out: Decompositions = Decompositions {
+        entries: vec_new<DecompEntry>(), points: vec_new<u32>()
+    }
+    for e in entries
+        if e.decomp.len > 0
+            let offset: u32 = out.points.len as u32
+            for i in 0..e.decomp.len
+                out.points.push(e.decomp.cps[i])
+            out.entries.push(DecompEntry {
+                cp: e.start, offset: offset,
+                len: e.decomp.len as u8, compat: e.decomp.compat
+            })
+    out
+
+# True when `cp` lies inside one of the ascending, disjoint `ranges`.
+fn in_ranges(ranges: [Range], cp: u32) -> bool
+    var lo: i64 = 0
+    var hi: i64 = ranges.len - 1
+    var found: i64 = -1
+    while lo <= hi
+        let mid: i64 = lo + (hi - lo) / 2
+        if ranges[mid].start <= cp
+            found = mid
+            lo = mid + 1
+        else
+            hi = mid - 1
+    if found < 0
+        return false
+    cp <= ranges[found].end
+
+# The combining class of `cp`, from the ascending `ccc` entries.
+fn ccc_of(ccc: [CccEntry], cp: u32) -> u8
+    var lo: i64 = 0
+    var hi: i64 = ccc.len - 1
+    while lo <= hi
+        let mid: i64 = lo + (hi - lo) / 2
+        let entry: CccEntry = ccc[mid]
+        if entry.cp == cp
+            return entry.ccc
+        if entry.cp < cp
+            lo = mid + 1
+        else
+            hi = mid - 1
+    0
+
+fn composition_before(a: ComposeEntry, b: ComposeEntry) -> bool
+    if a.first != b.first
+        return a.first < b.first
+    a.second < b.second
+
+fn sort_compositions(maps: @&Vec<ComposeEntry>)
+    var i: i64 = 1
+    while i < maps.len
+        let item: ComposeEntry = maps[i]
+        var j: i64 = i
+        while j > 0 and composition_before(item, maps[j - 1])
+            maps[j] = maps[j - 1]
+            j -= 1
+        maps[j] = item
+        i += 1
+
+# True when `e` supplies an allowed composition pair: a canonical
+# two-code-point decomposition whose first code point is a starter and whose
+# composite is not composition-excluded.
+fn is_composition_pair(e: UcdEntry, ccc: [CccEntry], exclusions: [Range]) -> bool
+    if e.decomp.len != 2 or e.decomp.compat
+        return false
+    ccc_of(ccc, e.decomp.cps[0]) == 0 and not in_ranges(exclusions, e.start)
+
+# The canonical composition pairs: a two-code-point canonical decomposition
+# whose first code point is a starter, unless Full_Composition_Exclusion
+# names the composite. Hangul is algorithmic and has no entries here.
+pub fn build_compositions(entries: [UcdEntry], ccc: [CccEntry],
+                          exclusions: [Range]) -> Vec<ComposeEntry>
+    var out: Vec<ComposeEntry> = vec_new<ComposeEntry>()
+    for e in entries
+        if is_composition_pair(e, ccc, exclusions)
+            let first: u32 = e.decomp.cps[0]
+            out.push(ComposeEntry {
+                first: first, second: e.decomp.cps[1], composite: e.start
+            })
+    sort_compositions(@&out)
     out
 
 # Sort full mappings by code point. SpecialCasing.txt is not in code point
@@ -186,6 +319,51 @@ fn emit_digits(out: @&String, runs: [DigitRun])
         out.push_str(" },\n")
     out.push_str("]\n\n")
 
+fn emit_ccc(out: @&String, entries: [CccEntry])
+    emit_begin(out, "CCC_ENTRIES", entries.len, "CccEntry")
+    for e in entries
+        out.push_str("    CccEntry { cp: ")
+        push_hex(out, e.cp)
+        out.push_str(", ccc: ")
+        out.push_i64(e.ccc as i64)
+        out.push_str(" },\n")
+    out.push_str("]\n\n")
+
+fn emit_decompositions(out: @&String, d: @Decompositions)
+    emit_begin(out, "DECOMP_ENTRIES", d.entries.len, "DecompEntry")
+    for e in d.entries
+        out.push_str("    DecompEntry { cp: ")
+        push_hex(out, e.cp)
+        out.push_str(", offset: ")
+        out.push_i64(e.offset as i64)
+        out.push_str(", len: ")
+        out.push_i64(e.len as i64)
+        out.push_str(", compat: ")
+        if e.compat
+            out.push_str("true")
+        else
+            out.push_str("false")
+        out.push_str(" },\n")
+    out.push_str("]\n\n")
+    emit_begin(out, "DECOMP_POINTS", d.points.len, "u32")
+    for cp in d.points
+        out.push_str("    ")
+        push_hex(out, cp)
+        out.push_str(",\n")
+    out.push_str("]\n\n")
+
+fn emit_compositions(out: @&String, entries: [ComposeEntry])
+    emit_begin(out, "COMPOSE_ENTRIES", entries.len, "ComposeEntry")
+    for e in entries
+        out.push_str("    ComposeEntry { first: ")
+        push_hex(out, e.first)
+        out.push_str(", second: ")
+        push_hex(out, e.second)
+        out.push_str(", composite: ")
+        push_hex(out, e.composite)
+        out.push_str(" },\n")
+    out.push_str("]\n\n")
+
 impl Tables
     # The whole of unicode_tables.ritz. The header names the pinned version
     # and the licence, and says the file is generated: the U2 normalization
@@ -200,7 +378,8 @@ impl Tables
         out.push_str("# Files: ucd/")
         out.push_str(self.version)
         out.push_str("/UnicodeData.txt, DerivedCoreProperties.txt, PropList.txt,\n")
-        out.push_str("#        SpecialCasing.txt and CaseFolding.txt, under the\n")
+        out.push_str("#        SpecialCasing.txt, CaseFolding.txt and\n")
+        out.push_str("#        DerivedNormalizationProps.txt, under the\n")
         out.push_str("#        Unicode License v3 (ucd/")
         out.push_str(self.version)
         out.push_str("/LICENSE.txt).\n")
@@ -234,6 +413,18 @@ impl Tables
         out.push_str("    start: u32\n")
         out.push_str("    end: u32\n")
         out.push_str("    value: u8\n\n")
+        out.push_str("pub struct CccEntry\n")
+        out.push_str("    cp: u32\n")
+        out.push_str("    ccc: u8\n\n")
+        out.push_str("pub struct DecompEntry\n")
+        out.push_str("    cp: u32\n")
+        out.push_str("    offset: u32\n")
+        out.push_str("    len: u8\n")
+        out.push_str("    compat: bool\n\n")
+        out.push_str("pub struct ComposeEntry\n")
+        out.push_str("    first: u32\n")
+        out.push_str("    second: u32\n")
+        out.push_str("    composite: u32\n\n")
 
         emit_gc(@&out, @self.gc)
         emit_cases(@&out, @self.cases)
@@ -247,12 +438,24 @@ impl Tables
         emit_mappings(@&out, "FULL_UPPER", @self.full_upper)
         emit_mappings(@&out, "CASE_FOLD", @self.case_fold)
         emit_digits(@&out, @self.decimals)
+        emit_ccc(@&out, @self.ccc)
+        emit_decompositions(@&out, @self.decompositions)
+        emit_compositions(@&out, @self.compositions)
+        emit_ranges(@&out, "NFC_NO", @self.nfc_no)
+        emit_ranges(@&out, "NFC_MAYBE", @self.nfc_maybe)
+        emit_ranges(@&out, "NFD_NO", @self.nfd_no)
+        emit_ranges(@&out, "NFD_MAYBE", @self.nfd_maybe)
+        emit_ranges(@&out, "NFKC_NO", @self.nfkc_no)
+        emit_ranges(@&out, "NFKC_MAYBE", @self.nfkc_maybe)
+        emit_ranges(@&out, "NFKD_NO", @self.nfkd_no)
+        emit_ranges(@&out, "NFKD_MAYBE", @self.nfkd_maybe)
         out
 
 fn test_entry(start: u32, end: u32, category: u8, upper: u32, lower: u32) -> UcdEntry
     UcdEntry {
         start: start, end: end, category: category,
-        upper: upper, lower: lower, title: 0, decimal: NO_DECIMAL
+        upper: upper, lower: lower, title: 0, decimal: NO_DECIMAL,
+        ccc: 0, decomp: decomp_none()
     }
 
 [[test]]
@@ -316,6 +519,59 @@ fn test_merge_props_joins_adjacent_ranges() -> i32
     0
 
 [[test]]
+fn test_build_ccc_keeps_nonzero_classes() -> i32
+    var entries: Vec<UcdEntry> = vec_new<UcdEntry>()
+    var mark: UcdEntry = test_entry(0x300, 0x300, 6, 0, 0)
+    mark.ccc = 230
+    entries.push(mark)
+    entries.push(test_entry(0x41, 0x41, 0, 0, 0))
+    let ccc: Vec<CccEntry> = build_ccc(@entries)
+    assert ccc.len == 1, "only the combining mark has a class"
+    assert ccc[0].cp == 0x300 and ccc[0].ccc == 230, "grave above"
+    0
+
+[[test]]
+fn test_build_decompositions_flattens_points() -> i32
+    var entries: Vec<UcdEntry> = vec_new<UcdEntry>()
+    var composed: UcdEntry = test_entry(0xC0, 0xC0, 0, 0, 0)
+    composed.decomp.len = 2
+    composed.decomp.cps[0] = 0x41
+    composed.decomp.cps[1] = 0x300
+    entries.push(composed)
+    let built: Decompositions = build_decompositions(@entries)
+    assert built.entries.len == 1, "one decomposition"
+    assert built.entries[0].cp == 0xC0 and built.entries[0].offset == 0, "at the start"
+    assert built.entries[0].len == 2 and not built.entries[0].compat, "canonical, two points"
+    assert built.points.len == 2, "both code points are stored"
+    assert built.points[0] == 0x41 and built.points[1] == 0x300, "A then grave"
+    0
+
+[[test]]
+fn test_build_compositions_takes_canonical_pairs_not_excluded() -> i32
+    var entries: Vec<UcdEntry> = vec_new<UcdEntry>()
+    var composed: UcdEntry = test_entry(0xC0, 0xC0, 0, 0, 0)
+    composed.decomp.len = 2
+    composed.decomp.cps[0] = 0x41
+    composed.decomp.cps[1] = 0x300
+    entries.push(composed)
+    var compatible: UcdEntry = test_entry(0x212B, 0x212B, 0, 0, 0)
+    compatible.decomp.len = 2
+    compatible.decomp.compat = true
+    compatible.decomp.cps[0] = 0x41
+    compatible.decomp.cps[1] = 0x300
+    entries.push(compatible)
+    let ccc: Vec<CccEntry> = vec_new<CccEntry>()
+    var exclusions: Vec<Range> = vec_new<Range>()
+    let pairs: Vec<ComposeEntry> = build_compositions(@entries, @ccc, @exclusions)
+    assert pairs.len == 1, "the compatibility pair does not compose"
+    assert pairs[0].first == 0x41 and pairs[0].second == 0x300, "A + grave"
+    assert pairs[0].composite == 0xC0, "compose to A grave"
+    exclusions.push(Range { start: 0xC0, end: 0xC0 })
+    let excluded: Vec<ComposeEntry> = build_compositions(@entries, @ccc, @exclusions)
+    assert excluded.len == 0, "Full_Composition_Exclusion removes it"
+    0
+
+[[test]]
 fn test_emit_writes_a_counted_array() -> i32
     var t: Tables = Tables {
         version: "16.0.0",
@@ -325,7 +581,16 @@ fn test_emit_writes_a_counted_array() -> i32
         white_space: vec_new<Range>(),
         full_lower: vec_new<FullMap>(), full_title: vec_new<FullMap>(),
         full_upper: vec_new<FullMap>(), case_fold: vec_new<FullMap>(),
-        decimals: vec_new<DigitRun>()
+        decimals: vec_new<DigitRun>(),
+        ccc: vec_new<CccEntry>(),
+        decompositions: Decompositions {
+            entries: vec_new<DecompEntry>(), points: vec_new<u32>()
+        },
+        compositions: vec_new<ComposeEntry>(),
+        nfc_no: vec_new<Range>(), nfc_maybe: vec_new<Range>(),
+        nfd_no: vec_new<Range>(), nfd_maybe: vec_new<Range>(),
+        nfkc_no: vec_new<Range>(), nfkc_maybe: vec_new<Range>(),
+        nfkd_no: vec_new<Range>(), nfkd_maybe: vec_new<Range>()
     }
     t.gc.push(GcRange { start: 0x41, end: 0x5A, cat: 0 })
     let text: String = t.emit()

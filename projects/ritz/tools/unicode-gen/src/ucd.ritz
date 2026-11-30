@@ -39,9 +39,21 @@ pub struct Range
     start: u32
     end: u32
 
+# The longest decomposition UnicodeData.txt gives: U+FDFA expands to 18
+# code points.
+const MAX_DECOMPOSITION: i64 = 18
+
+# A decomposition mapping: the code points a character expands to. `compat`
+# is true when UnicodeData tags it `<...>`, a compatibility mapping that only
+# NFKD/NFKC apply; a canonical mapping is untagged.
+pub struct Decomp
+    len: i64
+    compat: bool
+    cps: [MAX_DECOMPOSITION]u32
+
 # One UnicodeData.txt record: a single code point, or a whole First/Last run.
 # `upper`, `lower` and `title` are the simple mappings, 0 for none; `decimal`
-# is 0..=9 or NO_DECIMAL.
+# is 0..=9 or NO_DECIMAL; `ccc` is the Canonical_Combining_Class.
 pub struct UcdEntry
     start: u32
     end: u32
@@ -50,6 +62,8 @@ pub struct UcdEntry
     lower: u32
     title: u32
     decimal: u8
+    ccc: u8
+    decomp: Decomp
 
 # A full mapping: one code point to one to three code points.
 pub struct FullMap
@@ -201,6 +215,53 @@ fn digit_field(line: StrView, n: i64, name: StrView, line_no: i64) -> Result<u8,
         return Err(GenError.Malformed(name, line_no))
     Ok(c - '0')
 
+# An empty decomposition.
+pub fn decomp_none() -> Decomp
+    Decomp { len: 0, compat: false, cps: [0; 18] }
+
+# The decomposition field `n`: either empty, a list of code points, or a
+# `<tag>` followed by a list (a compatibility mapping).
+fn decomp_field(line: StrView, n: i64, name: StrView, line_no: i64) -> Result<Decomp, GenError>
+    let raw_text: StrView = field_or(line, n, name, line_no)?
+    var map: Decomp = decomp_none()
+    var rest: StrView = raw_text.trim()
+    if rest.len == 0
+        return Ok(map)
+    if rest.get(0) == '<'
+        map.compat = true
+        let tag_end: i64 = rest.find_byte(' ')
+        if tag_end >= rest.len
+            return Err(GenError.Malformed(name, line_no))
+        rest = rest.skip(tag_end + 1).trim_start()
+    while rest.len > 0
+        let space: i64 = rest.find_byte(' ')
+        let token: StrView = if space >= rest.len then rest else rest.take(space)
+        let value: u32 = match parse_hex(token)
+            Some(v) => v
+            None => return Err(GenError.Malformed(name, line_no))
+        if map.len >= MAX_DECOMPOSITION
+            return Err(GenError.Malformed(name, line_no))
+        map.cps[map.len] = value
+        map.len += 1
+        if space >= rest.len
+            break
+        rest = rest.skip(space + 1).trim_start()
+    if map.len == 0
+        return Err(GenError.Malformed(name, line_no))
+    Ok(map)
+
+# The canonical combining class field `n`, 0..=255.
+fn ccc_field(line: StrView, n: i64, name: StrView, line_no: i64) -> Result<u8, GenError>
+    let raw_text: StrView = field_or(line, n, name, line_no)?
+    let text: StrView = raw_text.trim()
+    match text.parse_i64()
+        Some(value) =>
+            if value >= 0 and value <= 255
+                Ok(value as u8)
+            else
+                Err(GenError.Malformed(name, line_no))
+        None => Err(GenError.Malformed(name, line_no))
+
 fn category_index(text: StrView) -> Option<u8>
     for i in 0..30
         if CATEGORY_NAMES[i].eq(text)
@@ -213,13 +274,16 @@ struct UnicodeData
     out: Vec<UcdEntry>
     pending_start: u32
     pending_category: u8
+    pending_ccc: u8
+    pending_decomp: Decomp
     have_pending: bool
 
 impl UnicodeData
     fn new() -> UnicodeData
         UnicodeData {
             out: vec_new<UcdEntry>(),
-            pending_start: 0, pending_category: 0, have_pending: false
+            pending_start: 0, pending_category: 0,
+            pending_ccc: 0, pending_decomp: decomp_none(), have_pending: false
         }
 
     # Add one non-empty line. A First line opens a run, a Last line closes it,
@@ -233,6 +297,8 @@ impl UnicodeData
         if field_name.ends_with(", First>")
             self.pending_start = hex_field(text, 0, name, line_no)?
             self.pending_category = category
+            self.pending_ccc = ccc_field(text, 3, name, line_no)?
+            self.pending_decomp = decomp_field(text, 5, name, line_no)?
             self.have_pending = true
         else if field_name.ends_with(", Last>")
             if not self.have_pending
@@ -240,7 +306,8 @@ impl UnicodeData
             let end: u32 = hex_field(text, 0, name, line_no)?
             let entry: UcdEntry = UcdEntry {
                 start: self.pending_start, end: end, category: self.pending_category,
-                upper: 0, lower: 0, title: 0, decimal: NO_DECIMAL
+                upper: 0, lower: 0, title: 0, decimal: NO_DECIMAL,
+                ccc: self.pending_ccc, decomp: self.pending_decomp
             }
             push_or_oom(@&self.out, entry)?
             self.have_pending = false
@@ -250,9 +317,12 @@ impl UnicodeData
             let lower: u32 = optional_hex_field(text, 13, name, line_no)?
             let title: u32 = optional_hex_field(text, 14, name, line_no)?
             let decimal: u8 = digit_field(text, 6, name, line_no)?
+            let ccc: u8 = ccc_field(text, 3, name, line_no)?
+            let decomp: Decomp = decomp_field(text, 5, name, line_no)?
             let entry: UcdEntry = UcdEntry {
                 start: code, end: code, category: category,
-                upper: upper, lower: lower, title: title, decimal: decimal
+                upper: upper, lower: lower, title: title, decimal: decimal,
+                ccc: ccc, decomp: decomp
             }
             push_or_oom(@&self.out, entry)?
         Ok(())
@@ -378,6 +448,63 @@ fn casing_line(name: StrView, line: StrView, line_no: i64) -> Result<Option<Casi
     let upper_map: FullMap = mapping_list(cp, upper_text, name, line_no)?
     Ok(Some(CasingLine { lower: lower_map, title: title_map, upper: upper_map }))
 
+# DerivedNormalizationProps.txt's ranges: the full composition exclusion set
+# and the Quick_Check values that are not Yes. A code point absent from a
+# form's two lists has Quick_Check=Yes for that form.
+pub struct NormalizationProps
+    full_composition_exclusion: Vec<Range>
+    nfc_no: Vec<Range>
+    nfc_maybe: Vec<Range>
+    nfd_no: Vec<Range>
+    nfd_maybe: Vec<Range>
+    nfkc_no: Vec<Range>
+    nfkc_maybe: Vec<Range>
+    nfkd_no: Vec<Range>
+    nfkd_maybe: Vec<Range>
+
+impl NormalizationProps
+    fn new() -> NormalizationProps
+        NormalizationProps {
+            full_composition_exclusion: vec_new<Range>(),
+            nfc_no: vec_new<Range>(), nfc_maybe: vec_new<Range>(),
+            nfd_no: vec_new<Range>(), nfd_maybe: vec_new<Range>(),
+            nfkc_no: vec_new<Range>(), nfkc_maybe: vec_new<Range>(),
+            nfkd_no: vec_new<Range>(), nfkd_maybe: vec_new<Range>()
+        }
+
+# Add one Quick_Check line's range to the No or the Maybe list.
+fn push_qc(line: StrView, name: StrView, line_no: i64,
+           no: @&Vec<Range>, maybe: @&Vec<Range>) -> Result<(), GenError>
+    let raw_value: StrView = field_or(line, 2, name, line_no)?
+    let value: StrView = raw_value.trim()
+    let range: Range = named_range(line, name, line_no)?
+    if value.eq("N")
+        push_or_oom(no, range)
+    else if value.eq("M")
+        push_or_oom(maybe, range)
+    else
+        Err(GenError.Malformed(name, line_no))
+
+# Add one DerivedNormalizationProps line to whichever range list it names.
+# Properties that are not composition exclusion or Quick_Check are ignored.
+fn normalization_line(name: StrView, line: StrView, line_no: i64,
+                      props: @&NormalizationProps) -> Result<(), GenError>
+    let raw_property: StrView = field_or(line, 1, name, line_no)?
+    let property: StrView = raw_property.trim()
+    if property.eq("Full_Composition_Exclusion")
+        let range: Range = named_range(line, name, line_no)?
+        push_or_oom(@&props.full_composition_exclusion, range)
+    else if property.eq("NFC_QC")
+        push_qc(line, name, line_no, @&props.nfc_no, @&props.nfc_maybe)
+    else if property.eq("NFD_QC")
+        push_qc(line, name, line_no, @&props.nfd_no, @&props.nfd_maybe)
+    else if property.eq("NFKC_QC")
+        push_qc(line, name, line_no, @&props.nfkc_no, @&props.nfkc_maybe)
+    else if property.eq("NFKD_QC")
+        push_qc(line, name, line_no, @&props.nfkd_no, @&props.nfkd_maybe)
+    else
+        Ok(())
+
 impl Source
     # Parse UnicodeData.txt. First/Last pairs become one UcdEntry spanning the
     # run; the rest are single code points. Fields not needed here are ignored.
@@ -431,6 +558,58 @@ impl Source
                         None => pass
                 None => break
         Ok(special)
+
+    # DerivedNormalizationProps.txt's composition exclusions and Quick_Check
+    # ranges. Properties other than these are ignored.
+    pub fn normalization_props(self: @Source) -> Result<NormalizationProps, GenError>
+        var props: NormalizationProps = NormalizationProps.new()
+        var lines: Lines = Lines.new(self.text)
+        loop
+            match lines.next_content()
+                Some(line) =>
+                    normalization_line(self.name, line, lines.line_no, @&props)?
+                None => break
+        Ok(props)
+
+[[test]]
+fn test_parse_unicode_data_reads_ccc_and_decomposition() -> i32
+    var text: String = string_new()
+    text.push_str("0300;COMBINING GRAVE ACCENT;Mn;230;NSM;;;;;N;;;;;\n")
+    text.push_str("00C0;A WITH GRAVE;Lu;0;L;0041 0300;;;;N;;;;00E0;\n")
+    text.push_str("00A0;NO-BREAK SPACE;Zs;0;CS;<noBreak> 0020;;;;N;;;;;\n")
+    let src: Source = Source { name: "fixture", text: text.as_view() }
+    let entries: Vec<UcdEntry> = match src.unicode_data()
+        Ok(entries) => entries
+        Err(_) => return 1
+    assert entries.len == 3, "three single code points"
+    assert entries[0].ccc == 230, "grave combines above"
+    assert entries[0].decomp.len == 0, "and does not decompose"
+    assert entries[1].decomp.len == 2 and not entries[1].decomp.compat, "canonical pair"
+    assert entries[1].decomp.cps[0] == 0x41 and entries[1].decomp.cps[1] == 0x300, "A + grave"
+    assert entries[2].decomp.len == 1 and entries[2].decomp.compat, "tagged compatibility"
+    assert entries[2].decomp.cps[0] == 0x20, "to a space"
+    0
+
+[[test]]
+fn test_parse_normalization_props_reads_qc_and_exclusions() -> i32
+    var text: String = string_new()
+    text.push_str("0340..0341 ; Full_Composition_Exclusion # excluded\n")
+    text.push_str("0300..0304 ; NFC_QC; M # can compose\n")
+    text.push_str("00C0..00C5 ; NFD_QC; N # decomposes\n")
+    text.push_str("00A0 ; NFKD_QC; N # decomposes compatibly\n")
+    text.push_str("FF00..FFEF ; CASED # some other property\n")
+    let src: Source = Source { name: "fixture", text: text.as_view() }
+    let props: NormalizationProps = match src.normalization_props()
+        Ok(props) => props
+        Err(_) => return 1
+    assert props.full_composition_exclusion.len == 1, "one exclusion run"
+    assert props.full_composition_exclusion[0].start == 0x340, "starts at 0340"
+    assert props.nfc_maybe.len == 1 and props.nfc_no.len == 0, "a Maybe run"
+    assert props.nfc_maybe[0].end == 0x304, "through 0304"
+    assert props.nfd_no.len == 1 and props.nfd_no[0].start == 0xC0, "a No run"
+    assert props.nfkd_no.len == 1 and props.nfkd_no[0].start == 0xA0, "another No run"
+    assert props.nfkc_no.len == 0, "other properties are ignored"
+    0
 
 [[test]]
 fn test_parse_unicode_data_reads_single_and_run() -> i32
