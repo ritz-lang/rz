@@ -1,0 +1,628 @@
+# pack/reader: one .pack file, mapped, with its entries and delta chains.
+#
+# The pack header, each entry header and every length it declares are checked
+# against the mapping before a byte is used. An entry's zlib body ends where
+# the next entry begins (the last one at the trailer), so squeeze is handed the
+# whole stream and its Adler-32 trailer proves the boundary. An OFS_DELTA names
+# its base by distance and a REF_DELTA by id; a chain is resolved under
+# MAX_DELTA_DEPTH, through a bounded cache, and every resolved body is hashed
+# and checked against the id the index names.
+#
+# The offsets and ids a reader needs are the `.idx` table, which another card
+# owns; here they arrive as a Vec<PackEntry> sorted by id, exactly as that
+# table lists them.
+
+import ritzlib.cmp { Ordering }
+import ritzlib.endian { endian_read_u32_be }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, O_RDONLY, fd_open }
+import ritzlib.fs { file_size }
+import ritzlib.gvec { Vec, vec_new, vec_with_cap }
+import ritzlib.mapping { mmap_read, munmap }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.sort { sort }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import cryptosec.sha1 { sha1 }
+import cryptosec.sha256 { Sha256 }
+
+import squeeze.decompress { SqueezeError, zlib_decode }
+
+import lib.object.id { HashKind, ObjectId }
+import lib.object.object { MAX_OBJECT_BYTES, Object, ObjectKind, decode_object, hash_object }
+import lib.odb.store { ObjectBuf }
+import lib.pack.delta { DeltaError, apply }
+
+# Tells the first bytes of a pack from anything else.
+const PACK_MAGIC_0: u8 = 'P'
+const PACK_MAGIC_1: u8 = 'A'
+const PACK_MAGIC_2: u8 = 'C'
+const PACK_MAGIC_3: u8 = 'K'
+const PACK_VERSION: i64 = 2
+
+# The header's fixed part: the magic, the version and the object count.
+const PACK_HEADER_LEN: i64 = 12
+
+# The header's count is a request for memory, so it is capped.
+pub const MAX_PACK_OBJECTS: i64 = 268435456
+
+# A delta chain deeper than git's repack depth is an error, not a loop.
+pub const MAX_DELTA_DEPTH: i64 = 50
+
+# Resolved bases kept while reading one pack; past this they are recomputed.
+pub const DELTA_CACHE_BYTES: i64 = 16777216
+
+# Git's 3-bit object types; 5 is reserved, and a delta names its base below.
+const TYPE_COMMIT: i64 = 1
+const TYPE_TREE: i64 = 2
+const TYPE_BLOB: i64 = 3
+const TYPE_TAG: i64 = 4
+const TYPE_OFS_DELTA: i64 = 6
+const TYPE_REF_DELTA: i64 = 7
+
+const FIRST_SIZE_BITS: i64 = 4
+const SIZE_LOW_MASK: i64 = 0x0f
+const VARINT_CHUNK_MASK: i64 = 0x7f
+const CONTINUATION_BIT: u8 = 0x80
+const VARINT_SHIFT_STEP: i64 = 7
+# The largest shift that still fits i64 before MAX_OBJECT_BYTES rejects it.
+const PACK_SIZE_MAX_SHIFT: i64 = 56
+# (i64's maximum >> 7) - 1: the largest value that survives the OFS_DELTA
+# decoder's `(distance + 1) << 7`.
+const MAX_OFS_STEP: i64 = 72057594037927934
+
+# A pack file, its entries and the cache of bases resolved from it.
+pub struct PackFile
+    map: Span<u8>                # the whole file; Drop unmaps it
+    kind: HashKind
+    count: i64                   # objects the header declares
+    data_end: i64                # the first byte of the trailer
+    entries: Vec<PackEntry>      # sorted by id, as the .idx lists them
+    offsets: Vec<i64>            # every entry offset, ascending
+    cache: BaseCache
+
+# One object in a pack: the id the index names it and where its entry starts.
+pub struct PackEntry
+    id: ObjectId
+    offset: i64
+
+impl PackEntry
+    # An entry for `id` at `offset`.
+    pub fn new(id: ObjectId, offset: i64) -> PackEntry
+        PackEntry { id: id, offset: offset }
+
+    # The id the index names this object with.
+    pub fn id(self: @PackEntry) -> ObjectId
+        self.id
+
+    # Where the entry starts in the pack.
+    pub fn offset(self: @PackEntry) -> i64
+        self.offset
+
+# Why a pack could not be read.
+pub enum PackError
+    Io(Errno)                       # the file could not be opened or mapped
+    BadMagic                        # the first four bytes are not `PACK`
+    UnsupportedVersion(i64)         # the version field
+    TooManyObjects(i64)             # the count field, past MAX_PACK_OBJECTS
+    Truncated                       # a read ended before its length
+    BadChecksum                     # the trailer is not the hash of the contents
+    IndexCount(i64, i64)            # header count, table length
+    IndexOffset(i64)                # an offset outside the entry region
+    IndexOrder                      # entries or offsets not strictly ascending
+    BadObjectHeader(i64)            # the entry at this offset
+    UnknownObjectType(i64)          # the entry's 3-bit type
+    ObjectTooLarge(i64)             # the entry's declared size
+    Inflate(i64, SqueezeError)      # the entry at this offset
+    SizeMismatch(i64, i64)          # declared, inflated
+    Delta(i64, DeltaError)          # applying the entry at this offset
+    DeltaTooDeep(i64)               # the depth cap
+    MissingBase(ObjectId)           # a REF_DELTA base not in the table
+    HashMismatch(ObjectId, ObjectId) # wanted, computed
+    Collision                       # SHA-1 refused a colliding input
+    CorruptObject                   # the body did not decode after encoding
+    NotFound(ObjectId)              # the table does not hold this id
+    WrongHashKind(HashKind)         # the id is not this pack's hash kind
+
+impl PackError
+    # One sentence naming what was wrong, for a command's fatal message.
+    pub fn describe(self: PackError) -> String
+        var out: String = string_new()
+        match self
+            Io(e) =>
+                let text: StrView = e.message()
+                format_into(@&out, "{text}")
+            BadMagic => format_into(@&out, "the pack does not start with PACK")
+            UnsupportedVersion(version) =>
+                format_into(@&out, "pack version {version} is not supported")
+            TooManyObjects(count) =>
+                format_into(@&out, "the pack declares {count} objects")
+            Truncated => format_into(@&out, "the pack ends inside an entry")
+            BadChecksum => format_into(@&out, "the pack checksum does not match its contents")
+            IndexCount(declared, table) =>
+                format_into(@&out, "the header declares {declared} objects, the table has {table}")
+            IndexOffset(offset) =>
+                format_into(@&out, "entry offset {offset} is outside the pack")
+            IndexOrder => format_into(@&out, "the index table is not sorted")
+            BadObjectHeader(offset) =>
+                format_into(@&out, "the entry at {offset} has a bad header")
+            UnknownObjectType(code) =>
+                format_into(@&out, "object type {code} is not one git defines")
+            ObjectTooLarge(size) =>
+                format_into(@&out, "object of {size} bytes is too large")
+            Inflate(offset, why) =>
+                let text: StrView = why.describe()
+                format_into(@&out, "the entry at {offset} does not inflate: {text}")
+            SizeMismatch(declared, actual) =>
+                format_into(@&out, "the entry declares {declared} bytes, inflated {actual}")
+            Delta(offset, why) =>
+                let why_text: String = why.describe()
+                let why_view: StrView = why_text.as_view()
+                format_into(@&out, "the delta at {offset} does not apply: {why_view}")
+            DeltaTooDeep(depth) =>
+                format_into(@&out, "the delta chain is deeper than {depth}")
+            MissingBase(id) =>
+                let hex: String = id.to_hex()
+                let text: StrView = hex.as_view()
+                format_into(@&out, "the delta base {text} is not in the pack")
+            HashMismatch(wanted, computed) =>
+                let want: String = wanted.to_hex()
+                let got: String = computed.to_hex()
+                let want_text: StrView = want.as_view()
+                let got_text: StrView = got.as_view()
+                format_into(@&out, "the object is {got_text}, not {want_text}")
+            Collision => format_into(@&out, "the input is a SHA-1 collision")
+            CorruptObject => format_into(@&out, "the object did not decode")
+            NotFound(id) =>
+                let hex: String = id.to_hex()
+                let text: StrView = hex.as_view()
+                format_into(@&out, "object {text} is not in the pack")
+            WrongHashKind(kind) =>
+                let bits: i64 = kind.raw_len() * 8
+                format_into(@&out, "the pack holds {bits}-bit ids")
+        out
+
+impl PackFile
+    # Open the pack at `path`. `entries` is the index table's id-and-offset
+    # list, sorted by id; the header, the trailer's hash and every entry
+    # offset are checked before the pack is returned.
+    pub fn open(
+        path: StrView,
+        kind: HashKind,
+        entries: Vec<PackEntry>
+    ) -> Result<PackFile, PackError>
+        let size: i64 = match file_size(path)
+            Ok(value) => value
+            Err(e) => return Err(PackError.Io(e))
+        if size <= 0
+            return Err(PackError.Truncated)
+        var file: Fd = match fd_open(path, O_RDONLY, 0)
+            Ok(value) => value
+            Err(e) => return Err(PackError.Io(e))
+        defer file.close()
+        let map: Span<u8> = match mmap_read(@file, size)
+            Ok(value) => value
+            Err(e) => return Err(PackError.Io(e))
+        # `Span` is a copy type: on a parse failure the mapping is still ours
+        # to release here; on success the returned PackFile owns it.
+        match parse_pack(map, kind, entries)
+            Ok(pack) => Ok(pack)
+            Err(e) =>
+                match munmap(map)
+                    Ok(_) => pass
+                    Err(_) => pass
+                Err(e)
+
+    # The number of objects the pack header declares.
+    pub fn count(self: @PackFile) -> i64
+        self.count
+
+    # The hash kind this pack's ids and trailer use.
+    pub fn hash_kind(self: @PackFile) -> HashKind
+        self.kind
+
+    # Every entry, sorted by id, as the index table gave them.
+    pub fn entries(self: @PackFile) -> [PackEntry]
+        span_from_vec<PackEntry>(@self.entries)
+
+    # True when the pack holds `id`.
+    pub fn contains(self: @PackFile, id: ObjectId) -> bool
+        if id.kind() != self.kind
+            return false
+        match self.find_entry(id)
+            Some(_) => true
+            None => false
+
+    # Decode `id` into `buf` while building content, returning an Object that
+    # views `buf`. Err(NotFound) when the table has no such id, HashMismatch
+    # when the resolved body is not the object the table names.
+    pub fn get(self: @&PackFile, id: ObjectId, buf: @&ObjectBuf) -> Result<Object, PackError>
+        if id.kind() != self.kind
+            return Err(PackError.WrongHashKind(id.kind()))
+        let index: i64 = match self.find_entry(id)
+            Some(value) => value
+            None => return Err(PackError.NotFound(id))
+        let entry: PackEntry = self.entries.get(index)
+        let resolved: Resolved = self.resolve(entry.offset, 0)?
+        self.finish(id, resolved, buf)
+
+    # Decode the entry the table names, checking its body against its id.
+    pub fn read_entry(
+        self: @&PackFile,
+        entry: PackEntry,
+        buf: @&ObjectBuf
+    ) -> Result<Object, PackError>
+        let resolved: Resolved = self.resolve(entry.offset, 0)?
+        self.finish(entry.id, resolved, buf)
+
+    # Hash the resolved body against `expected`, then put its content in `buf`.
+    fn finish(
+        self: @&PackFile,
+        expected: ObjectId,
+        resolved: Resolved,
+        buf: @&ObjectBuf
+    ) -> Result<Object, PackError>
+        let body: [u8] = resolved.body.as_view().as_bytes()
+        let computed: ObjectId = match hash_object(self.kind, resolved.kind, body)
+            Ok(value) => value
+            Err(_) => return Err(PackError.Collision)
+        if not computed.same(expected)
+            return Err(PackError.HashMismatch(expected, computed))
+        buf.set(resolved.kind.encode(body))
+        match decode_object(buf.view())
+            Ok(obj) => Ok(obj)
+            Err(_) => Err(PackError.CorruptObject)
+
+    # Resolve the entry at `offset`, following its delta chain.
+    fn resolve(self: @&PackFile, offset: i64, depth: i64) -> Result<Resolved, PackError>
+        match self.cache.lookup(offset)
+            Some(cached) =>
+                var owned: Vec<u8> = vec_new<u8>()
+                owned.push_span(self.cache.body(cached))
+                return Ok(Resolved { kind: cached.kind, body: owned })
+            None => pass
+        let header: EntryHeader = self.read_entry_header(offset)?
+        # A delta entry carries its base reference between the size varint
+        # and the zlib stream; the stream starts after it.
+        var body_start: i64 = header.at
+        var distance: i64 = 0
+        if header.type_code == TYPE_OFS_DELTA
+            let parsed: (i64, i64) = self.read_ofs_distance(offset, header.at)?
+            distance = parsed.0
+            body_start = parsed.1
+        else if header.type_code == TYPE_REF_DELTA
+            let raw_len: i64 = self.kind.raw_len()
+            if header.at > self.data_end - raw_len
+                return Err(PackError.Truncated)
+            body_start = header.at + raw_len
+        let body_end: i64 = self.entry_end(offset)?
+        if body_end <= body_start
+            return Err(PackError.BadObjectHeader(offset))
+        let compressed: Span<u8> = self.map.slice(body_start, body_end)
+        let inflated: Vec<u8> = match zlib_decode(compressed, header.size)
+            Ok(value) => value
+            Err(why) => return Err(PackError.Inflate(offset, why))
+        if inflated.len != header.size
+            return Err(PackError.SizeMismatch(header.size, inflated.len))
+        let resolved: Resolved = match header.type_code
+            TYPE_COMMIT => Resolved { kind: ObjectKind.Commit, body: inflated }
+            TYPE_TREE => Resolved { kind: ObjectKind.Tree, body: inflated }
+            TYPE_BLOB => Resolved { kind: ObjectKind.Blob, body: inflated }
+            TYPE_TAG => Resolved { kind: ObjectKind.Tag, body: inflated }
+            TYPE_OFS_DELTA => self.resolve_ofs_delta(offset, distance, depth, inflated)?
+            TYPE_REF_DELTA => self.resolve_ref_delta(offset, header, depth, inflated)?
+            _ => return Err(PackError.UnknownObjectType(header.type_code))
+        self.cache.store(offset, resolved.kind, resolved.body.as_view().as_bytes())
+        Ok(resolved)
+
+    # Resolve an OFS_DELTA: the distance back to its base, then apply.
+    fn resolve_ofs_delta(
+        self: @&PackFile,
+        offset: i64,
+        distance: i64,
+        depth: i64,
+        delta: Vec<u8>
+    ) -> Result<Resolved, PackError>
+        if depth >= MAX_DELTA_DEPTH
+            return Err(PackError.DeltaTooDeep(MAX_DELTA_DEPTH))
+        if distance <= 0 or distance > offset - PACK_HEADER_LEN
+            return Err(PackError.BadObjectHeader(offset))
+        let base_offset: i64 = offset - distance
+        if not self.is_entry_offset(base_offset)
+            return Err(PackError.BadObjectHeader(offset))
+        let base: Resolved = self.resolve(base_offset, depth + 1)?
+        let base_bytes: [u8] = base.body.as_view().as_bytes()
+        let delta_bytes: [u8] = delta.as_view().as_bytes()
+        let applied: Vec<u8> = match apply(base_bytes, delta_bytes)
+            Ok(value) => value
+            Err(why) => return Err(PackError.Delta(offset, why))
+        Ok(Resolved { kind: base.kind, body: applied })
+
+    # Resolve a REF_DELTA: the base id, then apply.
+    fn resolve_ref_delta(
+        self: @&PackFile,
+        offset: i64,
+        header: EntryHeader,
+        depth: i64,
+        delta: Vec<u8>
+    ) -> Result<Resolved, PackError>
+        if depth >= MAX_DELTA_DEPTH
+            return Err(PackError.DeltaTooDeep(MAX_DELTA_DEPTH))
+        let raw_len: i64 = self.kind.raw_len()
+        if header.at > self.data_end - raw_len
+            return Err(PackError.Truncated)
+        let raw: Span<u8> = self.map.slice(header.at, header.at + raw_len)
+        let base_id: ObjectId = match ObjectId.from_raw(self.kind, raw)
+            Ok(value) => value
+            Err(_) => return Err(PackError.BadObjectHeader(offset))
+        let index: i64 = match self.find_entry(base_id)
+            Some(value) => value
+            None => return Err(PackError.MissingBase(base_id))
+        let base_offset: i64 = self.entries.get(index).offset
+        let base: Resolved = self.resolve(base_offset, depth + 1)?
+        let base_bytes: [u8] = base.body.as_view().as_bytes()
+        let delta_bytes: [u8] = delta.as_view().as_bytes()
+        let applied: Vec<u8> = match apply(base_bytes, delta_bytes)
+            Ok(value) => value
+            Err(why) => return Err(PackError.Delta(offset, why))
+        Ok(Resolved { kind: base.kind, body: applied })
+
+    # The entry at `offset`: its type, its declared size and where its body
+    # starts. Every byte is checked against the data region.
+    fn read_entry_header(self: @PackFile, offset: i64) -> Result<EntryHeader, PackError>
+        if offset < PACK_HEADER_LEN or offset >= self.data_end
+            return Err(PackError.BadObjectHeader(offset))
+        var at: i64 = offset
+        var first: u8 = self.map.get(at)
+        at += 1
+        let type_code: i64 = ((first >> 4) & 7) as i64
+        var size: i64 = (first & 0x0f) as i64
+        var shift: i64 = FIRST_SIZE_BITS
+        while (first & CONTINUATION_BIT) != 0
+            if at >= self.data_end
+                return Err(PackError.Truncated)
+            first = self.map.get(at)
+            at += 1
+            if shift > PACK_SIZE_MAX_SHIFT
+                return Err(PackError.BadObjectHeader(offset))
+            let chunk: i64 = (first & VARINT_CHUNK_MASK) as i64
+            size = size | (chunk << shift)
+            shift += VARINT_SHIFT_STEP
+        if size > MAX_OBJECT_BYTES
+            return Err(PackError.ObjectTooLarge(size))
+        Ok(EntryHeader { type_code: type_code, size: size, at: at })
+
+    # Where the entry's compressed body ends: the next entry's offset, or the
+    # trailer for the last entry.
+    fn entry_end(self: @PackFile, offset: i64) -> Result<i64, PackError>
+        let index: i64 = match self.offset_index(offset)
+            Some(value) => value
+            None => return Err(PackError.BadObjectHeader(offset))
+        if index + 1 < self.offsets.len
+            return Ok(self.offsets.get(index + 1))
+        Ok(self.data_end)
+
+    # The OFS_DELTA distance at `at`: big-endian base-128, with one added for
+    # each continuation byte, as git writes it. Returns the distance and where
+    # the zlib stream after it begins.
+    fn read_ofs_distance(self: @PackFile, offset: i64, at: i64) -> Result<(i64, i64), PackError>
+        if at >= self.data_end
+            return Err(PackError.Truncated)
+        var cursor: i64 = at
+        var byte: u8 = self.map.get(cursor)
+        cursor += 1
+        var distance: i64 = (byte & VARINT_CHUNK_MASK) as i64
+        while (byte & CONTINUATION_BIT) != 0
+            if cursor >= self.data_end
+                return Err(PackError.Truncated)
+            if distance > MAX_OFS_STEP
+                return Err(PackError.BadObjectHeader(offset))
+            byte = self.map.get(cursor)
+            cursor += 1
+            distance = ((distance + 1) << VARINT_SHIFT_STEP) | ((byte & VARINT_CHUNK_MASK) as i64)
+        Ok((distance, cursor))
+
+    # True when `offset` starts an entry.
+    fn is_entry_offset(self: @PackFile, offset: i64) -> bool
+        match self.offset_index(offset)
+            Some(_) => true
+            None => false
+
+    # The position of `offset` in the ascending offset table.
+    fn offset_index(self: @PackFile, offset: i64) -> Option<i64>
+        var lo: i64 = 0
+        var hi: i64 = self.offsets.len
+        while lo < hi
+            let mid: i64 = lo + (hi - lo) / 2
+            let value: i64 = self.offsets.get(mid)
+            if value == offset
+                return Some(mid)
+            if value < offset
+                lo = mid + 1
+            else
+                hi = mid
+        None
+
+    # The table position of `id`, by binary search in the index's id order.
+    fn find_entry(self: @PackFile, id: ObjectId) -> Option<i64>
+        var lo: i64 = 0
+        var hi: i64 = self.entries.len
+        while lo < hi
+            let mid: i64 = lo + (hi - lo) / 2
+            let entry: PackEntry = self.entries.get(mid)
+            let order: Ordering = compare_ids(entry.id, id)
+            if order.is_eq()
+                return Some(mid)
+            if order.is_lt()
+                lo = mid + 1
+            else
+                hi = mid
+        None
+
+# One entry header: its 3-bit type, its declared uncompressed size and the
+# offset its delta fields or zlib body begin at.
+struct EntryHeader
+    type_code: i64
+    size: i64
+    at: i64
+
+# One resolved object: its kind and its body, which the caller owns.
+struct Resolved
+    kind: ObjectKind
+    body: Vec<u8>
+
+# A resolved entry kept for reuse while reading a pack: `start` and `len` view
+# `BaseCache.bytes` rather than pointing into it.
+struct CachedBase
+    offset: i64
+    kind: ObjectKind
+    start: i64
+    len: i64
+
+# Resolved bases, with one buffer so the whole cache is one allocation. Past
+# DELTA_CACHE_BYTES a body is not stored and is simply resolved again.
+struct BaseCache
+    bytes: Vec<u8>
+    bases: Vec<CachedBase>
+
+impl BaseCache
+    fn new() -> BaseCache
+        BaseCache { bytes: vec_new<u8>(), bases: vec_new<CachedBase>() }
+
+    # The cached entry at `offset`, if it fits.
+    fn lookup(self: @BaseCache, offset: i64) -> Option<CachedBase>
+        for i in 0..self.bases.len
+            let base: CachedBase = self.bases.get(i)
+            if base.offset == offset
+                return Some(base)
+        None
+
+    # The body `cached` names, a view into this cache.
+    fn body(self: @BaseCache, cached: CachedBase) -> [u8]
+        span_from_vec<u8>(@self.bytes).slice(cached.start, cached.start + cached.len)
+
+    # Remember the body resolved at `offset`, unless the cache would pass its
+    # byte cap.
+    fn store(self: @&BaseCache, offset: i64, kind: ObjectKind, body: [u8])
+        if self.bytes.len + body.len > DELTA_CACHE_BYTES
+            return
+        let start: i64 = self.bytes.len
+        self.bytes.push_span(body)
+        self.bases.push(CachedBase { offset: offset, kind: kind, start: start, len: body.len })
+
+# Parse the mapped pack: header, trailer hash, index table. On Err the caller
+# still owns the mapping.
+fn parse_pack(map: Span<u8>, kind: HashKind, entries: Vec<PackEntry>) -> Result<PackFile, PackError>
+    let hash_len: i64 = kind.raw_len()
+    if map.len < PACK_HEADER_LEN + hash_len
+        return Err(PackError.Truncated)
+    if not has_pack_magic(map)
+        return Err(PackError.BadMagic)
+    let version: i64 = endian_read_u32_be(map, 4) as i64
+    if version != PACK_VERSION
+        return Err(PackError.UnsupportedVersion(version))
+    let count: i64 = endian_read_u32_be(map, 8) as i64
+    if count > MAX_PACK_OBJECTS
+        return Err(PackError.TooManyObjects(count))
+    let data_end: i64 = map.len - hash_len
+    let content: Span<u8> = map.slice(0, data_end)
+    let trailer: Span<u8> = map.slice(data_end, map.len)
+    if not checksum_matches(kind, content, trailer)
+        return Err(PackError.BadChecksum)
+    if entries.len != count
+        return Err(PackError.IndexCount(count, entries.len))
+
+    var offsets: Vec<i64> = vec_with_cap<i64>(entries.len)
+    var previous: Option<ObjectId> = None
+    for i in 0..entries.len
+        let entry: PackEntry = entries.get(i)
+        match previous
+            Some(before) =>
+                if not compare_ids(before, entry.id).is_lt()
+                    return Err(PackError.IndexOrder)
+            None => pass
+        previous = Some(entry.id)
+        if entry.offset < PACK_HEADER_LEN or entry.offset >= data_end
+            return Err(PackError.IndexOffset(entry.offset))
+        offsets.push(entry.offset)
+    sort(@&offsets)
+    for i in 1..offsets.len
+        if offsets.get(i - 1) >= offsets.get(i)
+            return Err(PackError.IndexOrder)
+    Ok(PackFile {
+        map: map,
+        kind: kind,
+        count: count,
+        data_end: data_end,
+        entries: entries,
+        offsets: offsets,
+        cache: BaseCache.new()
+    })
+
+# True when `map` starts with the pack signature.
+fn has_pack_magic(map: [u8]) -> bool
+    if map.get(0) != PACK_MAGIC_0 or map.get(1) != PACK_MAGIC_1
+        return false
+    if map.get(2) != PACK_MAGIC_2 or map.get(3) != PACK_MAGIC_3
+        return false
+    true
+
+# The trailer is the hash of every byte before it.
+fn checksum_matches(kind: HashKind, content: [u8], trailer: [u8]) -> bool
+    match kind
+        Sha1 =>
+            match sha1(content)
+                Ok(digest) => bytes_equal(@digest, trailer)
+                Err(_) => false
+        Sha256 =>
+            var hasher: Sha256 = Sha256.new()
+            hasher.update(content)
+            let digest: [32]u8 = hasher.finish()
+            bytes_equal(@digest, trailer)
+
+fn bytes_equal(a: [u8], b: [u8]) -> bool
+    if a.len != b.len
+        return false
+    for i in 0..a.len
+        if a.get(i) != b.get(i)
+            return false
+    true
+
+# Ids in the index's order: the raw hash bytes, lexicographically. An id of
+# another hash kind never meets one of this pack's.
+fn compare_ids(a: ObjectId, b: ObjectId) -> Ordering
+    match a
+        Sha1(x) =>
+            match b
+                Sha1(y) => compare_bytes(@x, @y)
+                Sha256(_) => Ordering.Less
+        Sha256(x) =>
+            match b
+                Sha1(_) => Ordering.Greater
+                Sha256(y) => compare_bytes(@x, @y)
+
+fn compare_bytes(a: [u8], b: [u8]) -> Ordering
+    let common: i64 = if a.len < b.len then a.len else b.len
+    for i in 0..common
+        let left: u8 = a.get(i)
+        let right: u8 = b.get(i)
+        if left < right
+            return Ordering.Less
+        if left > right
+            return Ordering.Greater
+    if a.len < b.len
+        return Ordering.Less
+    if a.len > b.len
+        return Ordering.Greater
+    Ordering.Equal
+
+# Release the mapping. A mapping made by mmap_read always unmaps whole and
+# aligned, so a failure here has nothing left to do.
+impl Drop for PackFile
+    fn drop(self: @&PackFile)
+        match munmap(self.map)
+            Ok(_) => pass
+            Err(_) => pass

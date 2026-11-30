@@ -86,8 +86,13 @@ def test_a_new_raw_return_turns_the_pin_red(tmp_path):
 
 
 def test_mapping_raw_alloc_sites_are_exempt():
-    """The raw-alloc count is 0 violations in ritzlib: mapping.munmap and
-    mapping.mmap_shared (sys_mmap of a file, AGAST #4692) are exempt, not open;
+    """The raw-alloc count is 0 violations in ritzlib: mapping.munmap,
+    mapping.mmap_shared (sys_mmap of a file, AGAST #4692) and mapping.mmap_read
+    (private read-only file mapping, AGAST #5361) are exempt, not open;
     mmap_anon goes through sys_mmap_anon, which raw-alloc doesn't count."""
     mapping = [s for s in scan_tree([RITZLIB / "mapping.ritz"]) if s.key == "raw-alloc"]
-    assert [(s.fn, s.exempt is not None) for s in mapping] == [("mmap_shared", True), ("munmap", True)]
+    assert [(s.fn, s.exempt is not None) for s in mapping] == [
+        ("mmap_read", True),
+        ("mmap_shared", True),
+        ("munmap", True),
+    ]
