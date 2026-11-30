@@ -1,0 +1,721 @@
+# test/test_tree_build.ritz - the tree builder and commit encoder against git.
+#
+# A parsed index becomes nested tree objects, written to the loose store; a
+# commit object then records the root tree. Real git is the oracle: the tree
+# IDs must match `git write-tree` and the commit IDs `git commit-tree` with a
+# fixed identity, and `git fsck`, `git log` and `git status` must accept the
+# repository we wrote. A stored fixture pins the encoder's bytes without git.
+
+import ritzlib.datetime { GitDate, UnixTime, UtcOffset }
+import ritzlib.fs {
+    chmod,
+    mkdir,
+    path_dirname,
+    path_join,
+    read_file,
+    remove_dir_all,
+    symlink,
+    write_file,
+}
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.process { ProcessResult }
+import ritzlib.span { span_empty, span_from_strview }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { Captured, buf_contains, buf_eq, exec_capture, sandbox_path }
+
+import lib.index { Index, IndexEntry, index_entry_new, index_new }
+import lib.object.commit { CommitError, CommitFields, SignatureInput, encode_commit }
+import lib.object.id { HashKind, ObjectId }
+import lib.object.object { ObjectKind, hash_object }
+import lib.odb.loose { LooseStore }
+import lib.odb.store { ObjectBuf, ObjectStore }
+import lib.tree_build { CommitIds, TreeError, TreeIds, build_tree, create_commit }
+
+const GIT: StrView = "/usr/bin/git"
+const DIR_MODE: i32 = 493          # 0755
+const EXEC_MODE: i32 = 493         # 0755
+const REGULAR: u32 = 0x81A4        # 100644
+const EMPTY_TREE_HEX: StrView = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+const HELLO_HEX: StrView = "ce013625030ba8dba906f756967f9e9ca394464a"
+const FIXTURE_COMMIT_HEX: StrView = "c96e62ffe17ada19d06f7583a83a6d09dd4f6b92"
+
+# The environment git runs with: no host or system configuration.
+fn git_env() -> [2]StrView
+    ["GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null"]
+
+# `git commit-tree`'s identity is fixed so its bytes, and ours, are stable.
+fn commit_env() -> [8]StrView
+    [
+        "GIT_CONFIG_NOSYSTEM=1",
+        "GIT_CONFIG_GLOBAL=/dev/null",
+        "GIT_AUTHOR_NAME=Fixture Author",
+        "GIT_AUTHOR_EMAIL=author@example.com",
+        "GIT_AUTHOR_DATE=1700000000 +0530",
+        "GIT_COMMITTER_NAME=Fixture Committer",
+        "GIT_COMMITTER_EMAIL=committer@example.com",
+        "GIT_COMMITTER_DATE=1700000100 -0800"
+    ]
+
+fn empty_capture() -> Captured
+    let status: ProcessResult = ProcessResult { exit_code: -1, signaled: 0, signal: 0 }
+    Captured { status: status, out: vec_new<u8>(), err: vec_new<u8>() }
+
+# Run `bin` and require exit 0; fails the calling test otherwise.
+[[test_helper]]
+fn capture_ok(bin: StrView, args: Span<StrView>, env: Span<StrView>) -> Captured
+    match exec_capture(bin, args, env, "")
+        Ok(c) =>
+            if c.status.exit_code != 0
+                assert false, "the child process exits 0"
+            c
+        Err(_) =>
+            assert false, "the child process spawns"
+            empty_capture()
+
+# A command's stdout with surrounding whitespace removed.
+fn trimmed(c: @Captured) -> StrView
+    c.output().as_strview().trim()
+
+# The file at `path`, owned; fails the calling test when it cannot be read.
+[[test_helper]]
+fn read_text(path: StrView) -> String
+    match read_file(path)
+        Ok(text) => text
+        Err(_) =>
+            assert false, "the file is readable"
+            string_new()
+
+# Remove the sandbox root that holds `git`.
+[[test_helper]]
+fn remove_git_root(git: StrView)
+    let root: String = string_from(path_dirname(git))
+    match remove_dir_all(root.as_view())
+        Ok(_) => pass
+        Err(_) => pass
+
+# A valid SHA-1 ID; fails the calling test otherwise.
+[[test_helper]]
+fn sha1(text: StrView) -> ObjectId
+    match ObjectId.parse(text)
+        Ok(id) => id
+        Err(_) =>
+            assert false, "a valid SHA-1 ID"
+            var zeros: [20]u8
+            ObjectId.Sha1(zeros)
+
+# The all-zero SHA-256 ID, for a hash-kind mismatch.
+[[test_helper]]
+fn sha256_zero() -> ObjectId
+    let text: StrView = "0000000000000000000000000000000000000000000000000000000000000000"
+    match ObjectId.parse(text)
+        Ok(id) => id
+        Err(_) =>
+            assert false, "a valid SHA-256 ID"
+            var zeros: [32]u8
+            ObjectId.Sha256(zeros)
+
+# The ID of the "hello\n" blob, a stand-in wherever the bytes do not matter.
+fn blob_id() -> ObjectId
+    sha1(HELLO_HEX)
+
+# A fixed author or committer value.
+[[test_helper]]
+fn signature(name: StrView, email: StrView, seconds: i64, offset_seconds: i64) -> SignatureInput
+    let offset: UtcOffset = match UtcOffset.from_seconds(offset_seconds)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the offset is within +-14:00"
+            UtcOffset.zero()
+    let date: GitDate = GitDate { time: UnixTime { seconds: seconds, nanos: 0 }, offset: offset }
+    SignatureInput.new(name, email, date)
+
+# A sandbox `git` directory with an `objects` subdirectory; returns its path.
+[[test_helper]]
+fn make_git_dir(suffix: StrView) -> String
+    let root: String = sandbox_path("5359", suffix)
+    match remove_dir_all(root.as_view())
+        Ok(_) => pass
+        Err(_) => pass
+    match mkdir(root.as_view(), DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the sandbox root is created"
+    let git: String = path_join(root.as_view(), ".git")
+    match mkdir(git.as_view(), DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the sandbox .git is created"
+    let objects: String = path_join(git.as_view(), "objects")
+    match mkdir(objects.as_view(), DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the sandbox objects directory is created"
+    git
+
+# The loose store under `git`; fails the calling test when it does not open.
+[[test_helper]]
+fn open_store(git: StrView) -> LooseStore
+    match LooseStore.open(git, HashKind.Sha1)
+        Ok(store) => store
+        Err(_) =>
+            assert false, "the loose store opens"
+            LooseStore { objects_dir: string_from("/nonexistent"), kind: HashKind.Sha1 }
+
+# A repository with a subdirectory, an executable and a symlink, all added to
+# its index; returns the worktree root.
+[[test_helper]]
+fn make_repo(suffix: StrView) -> String
+    let root: String = sandbox_path("5359", suffix)
+    match remove_dir_all(root.as_view())
+        Ok(_) => pass
+        Err(_) => pass
+    match mkdir(root.as_view(), DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the repository root is created"
+
+    let env = git_env()
+    let init_args: [3]StrView = ["init", "-q", root.as_view()]
+    capture_ok(GIT, @init_args, @env)
+
+    let src: String = path_join(root.as_view(), "src")
+    let deep: String = path_join(src.as_view(), "deep")
+    match mkdir(src.as_view(), DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the src directory is created"
+    match mkdir(deep.as_view(), DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the src/deep directory is created"
+
+    let a_txt: String = path_join(root.as_view(), "a.txt")
+    let b_txt: String = path_join(src.as_view(), "b.txt")
+    let c_txt: String = path_join(deep.as_view(), "c.txt")
+    let run_sh: String = path_join(root.as_view(), "run.sh")
+    let link: String = path_join(root.as_view(), "link")
+    write_file(a_txt.as_view(), "one\n")
+    write_file(b_txt.as_view(), "two\n")
+    write_file(c_txt.as_view(), "three\n")
+    write_file(run_sh.as_view(), "#!/bin/sh\n")
+    chmod(run_sh.as_view(), EXEC_MODE)
+    symlink("a.txt", link.as_view())
+
+    let add_args: [4]StrView = ["-C", root.as_view(), "add", "-A"]
+    capture_ok(GIT, @add_args, @env)
+    root
+
+# The index git wrote in `root`, parsed.
+[[test_helper]]
+fn repo_index(root: StrView) -> Index
+    let git: String = path_join(root, ".git")
+    let index_path: String = path_join(git.as_view(), "index")
+    let bytes: String = read_text(index_path.as_view())
+    match Index.parse(span_from_strview(bytes.as_view()), HashKind.Sha1)
+        Ok(index) => index
+        Err(_) =>
+            assert false, "git's index parses"
+            index_new(2, HashKind.Sha1)
+
+# ============================================================================
+# Build against git
+# ============================================================================
+
+[[test]]
+fn test_build_tree_matches_git_write_tree() -> i32
+    let root: String = make_repo("tree-git")
+    let index: Index = repo_index(root.as_view())
+    let git: String = path_join(root.as_view(), ".git")
+    let store: LooseStore = open_store(git.as_view())
+
+    let built: TreeIds = match build_tree(@index, @store)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the tree builds"
+            return 1
+
+    let env = git_env()
+    let write_args: [3]StrView = ["-C", root.as_view(), "write-tree"]
+    let write: Captured = capture_ok(GIT, @write_args, @env)
+    let expected: StrView = trimmed(@write)
+    assert built.root().to_hex().as_view().eq(expected), "the root tree is git's"
+
+    # root, src and src/deep: three trees, the root written last.
+    assert built.written().len() == 3, "three trees are written"
+    assert built.written().get(2).same(built.root()), "the root is written last"
+
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_create_commit_matches_git_commit_tree() -> i32
+    let root: String = make_repo("commit-git")
+    let index: Index = repo_index(root.as_view())
+    let git: String = path_join(root.as_view(), ".git")
+    let store: LooseStore = open_store(git.as_view())
+    let author: SignatureInput = signature("Fixture Author", "author@example.com",
+                                          1700000000, 19800)
+    let committer: SignatureInput = signature("Fixture Committer", "committer@example.com",
+                                             1700000100, -28800)
+
+    let fields: CommitFields = CommitFields.new(span_empty<ObjectId>(), author, committer,
+                                                "fixture message\n".as_bytes())
+    let first: CommitIds = match create_commit(@index, @store, @fields)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the first commit is written"
+            return 1
+
+    let cenv = commit_env()
+    let tree_hex: String = first.tree().to_hex()
+    let first_args: [6]StrView = ["-C", root.as_view(), "commit-tree", tree_hex.as_view(),
+                                  "-m", "fixture message"]
+    let first_git: Captured = capture_ok(GIT, @first_args, @cenv)
+    let first_expected: StrView = trimmed(@first_git)
+    assert first.commit().to_hex().as_view().eq(first_expected), "the first commit is git's"
+    let last: i64 = first.written().len() - 1
+    assert first.written().get(last).same(first.commit()), "the commit is written last"
+
+    # A second commit changes a file and names the first as its parent.
+    let genv = git_env()
+    let a_txt: String = path_join(root.as_view(), "a.txt")
+    write_file(a_txt.as_view(), "one changed\n")
+    let add_args: [4]StrView = ["-C", root.as_view(), "add", "-A"]
+    capture_ok(GIT, @add_args, @genv)
+    let index2: Index = repo_index(root.as_view())
+    let parents: [1]ObjectId = [first.commit()]
+    let fields2: CommitFields = CommitFields.new(@parents, author, committer,
+                                                 "second message\n".as_bytes())
+    let second: CommitIds = match create_commit(@index2, @store, @fields2)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the second commit is written"
+            return 1
+
+    let tree2_hex: String = second.tree().to_hex()
+    let first_hex: String = first.commit().to_hex()
+    let second_args: [8]StrView = ["-C", root.as_view(), "commit-tree", tree2_hex.as_view(),
+                                   "-p", first_hex.as_view(), "-m", "second message"]
+    let second_git: Captured = capture_ok(GIT, @second_args, @cenv)
+    let second_expected: StrView = trimmed(@second_git)
+    assert second.commit().to_hex().as_view().eq(second_expected), "the parented commit is git's"
+
+    # git prints the body we stored.
+    let commit_hex: String = first.commit().to_hex()
+    let cat_args: [5]StrView = ["-C", root.as_view(), "cat-file", "-p", commit_hex.as_view()]
+    let cat: Captured = capture_ok(GIT, @cat_args, @genv)
+    var buf: ObjectBuf = ObjectBuf.new()
+    match store.read(first.commit(), @&buf)
+        Ok(obj) =>
+            assert buf_eq(obj.body(), cat.output()), "git prints our commit body"
+        Err(_) =>
+            assert false, "the commit reads back"
+
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_commit_is_clean_under_git_status_and_fsck() -> i32
+    let root: String = make_repo("commit-clean")
+    let index: Index = repo_index(root.as_view())
+    let git: String = path_join(root.as_view(), ".git")
+    let store: LooseStore = open_store(git.as_view())
+    let author: SignatureInput = signature("Fixture Author", "author@example.com", 1700000000, 0)
+    let committer: SignatureInput = signature("Fixture Committer", "committer@example.com",
+                                             1700000100, 0)
+
+    let fields: CommitFields = CommitFields.new(span_empty<ObjectId>(), author, committer,
+                                                "initial commit\n".as_bytes())
+    let made: CommitIds = match create_commit(@index, @store, @fields)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the commit is written"
+            return 1
+
+    let env = git_env()
+    let hex: String = made.commit().to_hex()
+    let ref_args: [5]StrView = ["-C", root.as_view(), "update-ref",
+                                "refs/heads/main", hex.as_view()]
+    capture_ok(GIT, @ref_args, @env)
+    let head_args: [5]StrView = ["-C", root.as_view(), "symbolic-ref", "HEAD", "refs/heads/main"]
+    capture_ok(GIT, @head_args, @env)
+
+    let status_args: [4]StrView = ["-C", root.as_view(), "status", "--porcelain"]
+    let status: Captured = capture_ok(GIT, @status_args, @env)
+    assert status.output().len == 0, "git status is clean"
+
+    let fsck_args: [4]StrView = ["-C", root.as_view(), "fsck", "--strict"]
+    capture_ok(GIT, @fsck_args, @env)
+
+    let log_args: [4]StrView = ["-C", root.as_view(), "log", "--oneline"]
+    let log: Captured = capture_ok(GIT, @log_args, @env)
+    assert buf_contains(log.output(), "initial commit".as_bytes()), "git logs our commit"
+
+    let cat_args: [5]StrView = ["-C", root.as_view(), "cat-file", "-p", "HEAD"]
+    let cat: Captured = capture_ok(GIT, @cat_args, @env)
+    var buf: ObjectBuf = ObjectBuf.new()
+    match store.read(made.commit(), @&buf)
+        Ok(obj) =>
+            assert buf_eq(obj.body(), cat.output()), "HEAD is our commit"
+        Err(_) =>
+            assert false, "HEAD reads back"
+
+    remove_dir_all(root.as_view())
+    0
+
+# ============================================================================
+# Paths, modes and stages the builder must refuse or skip
+# ============================================================================
+
+# One in-memory index holding a single entry. The error a build returns
+# borrows the index's paths, so the caller keeps it alive while it inspects.
+fn one_entry(path: StrView, mode: u32, stage: u8, intent_to_add: bool) -> Index
+    var index: Index = index_new(2, HashKind.Sha1)
+    var entry: IndexEntry = index_entry_new(path, blob_id(), mode)
+    entry.stage = stage
+    entry.intent_to_add = intent_to_add
+    index.add(entry)
+    index
+
+[[test]]
+fn test_build_tree_refuses_a_path_that_escapes() -> i32
+    let git: String = make_git_dir("tree-unsafe")
+    let store: LooseStore = open_store(git.as_view())
+    let paths: [4]StrView = ["../evil", "/absolute", ".git/config", "a/../b"]
+    for path in paths
+        let index: Index = one_entry(path, REGULAR, 0, false)
+        match build_tree(@index, @store)
+            Ok(_) =>
+                assert false, "an escaping path is refused"
+            Err(e) =>
+                match e
+                    UnsafePath(named) =>
+                        assert named.eq(path), "the refused path is named"
+                    _ =>
+                        assert false, "the failure is UnsafePath"
+    remove_git_root(git.as_view())
+    0
+
+[[test]]
+fn test_build_tree_refuses_a_duplicate_path() -> i32
+    let git: String = make_git_dir("tree-dup")
+    let store: LooseStore = open_store(git.as_view())
+    var index: Index = index_new(2, HashKind.Sha1)
+    index.add(index_entry_new("dup.txt", blob_id(), REGULAR))
+    index.add(index_entry_new("dup.txt", blob_id(), REGULAR))
+    match build_tree(@index, @store)
+        Ok(_) =>
+            assert false, "a repeated path is refused"
+        Err(e) =>
+            match e
+                DuplicatePath(named) =>
+                    assert named.eq("dup.txt"), "the repeated path is named"
+                _ =>
+                    assert false, "the failure is DuplicatePath"
+    remove_git_root(git.as_view())
+    0
+
+[[test]]
+fn test_build_tree_refuses_a_file_that_is_also_a_directory() -> i32
+    let git: String = make_git_dir("tree-conflict")
+    let store: LooseStore = open_store(git.as_view())
+    var index: Index = index_new(2, HashKind.Sha1)
+    index.add(index_entry_new("a", blob_id(), REGULAR))
+    index.add(index_entry_new("a/b", blob_id(), REGULAR))
+    match build_tree(@index, @store)
+        Ok(_) =>
+            assert false, "a file/directory conflict is refused"
+        Err(e) =>
+            match e
+                PathConflict(named) =>
+                    assert named.eq("a"), "the conflicting path is named"
+                _ =>
+                    assert false, "the failure is PathConflict"
+    remove_git_root(git.as_view())
+    0
+
+[[test]]
+fn test_build_tree_refuses_an_unmerged_entry() -> i32
+    let git: String = make_git_dir("tree-stage")
+    let store: LooseStore = open_store(git.as_view())
+    let index: Index = one_entry("conflict.txt", REGULAR, 1, false)
+    match build_tree(@index, @store)
+        Ok(_) =>
+            assert false, "a merge stage is refused"
+        Err(e) =>
+            match e
+                UnmergedEntry(named) =>
+                    assert named.eq("conflict.txt"), "the unmerged path is named"
+                _ =>
+                    assert false, "the failure is UnmergedEntry"
+    remove_git_root(git.as_view())
+    0
+
+[[test]]
+fn test_build_tree_refuses_a_gitlink() -> i32
+    let git: String = make_git_dir("tree-gitlink")
+    let store: LooseStore = open_store(git.as_view())
+    let index: Index = one_entry("submodule", 0xE000, 0, false)
+    match build_tree(@index, @store)
+        Ok(_) =>
+            assert false, "a gitlink is refused"
+        Err(e) =>
+            match e
+                GitlinkUnsupported(named) =>
+                    assert named.eq("submodule"), "the gitlink path is named"
+                _ =>
+                    assert false, "the failure is GitlinkUnsupported"
+    remove_git_root(git.as_view())
+    0
+
+[[test]]
+fn test_build_tree_refuses_an_unknown_mode() -> i32
+    let git: String = make_git_dir("tree-mode")
+    let store: LooseStore = open_store(git.as_view())
+    let index: Index = one_entry("odd", 0, 0, false)
+    match build_tree(@index, @store)
+        Ok(_) =>
+            assert false, "an unknown mode is refused"
+        Err(e) =>
+            match e
+                BadMode(mode) =>
+                    assert mode == 0, "the refused mode is named"
+                _ =>
+                    assert false, "the failure is BadMode"
+    remove_git_root(git.as_view())
+    0
+
+[[test]]
+fn test_build_tree_skips_an_intent_to_add_entry() -> i32
+    let git: String = make_git_dir("tree-ita")
+    let store: LooseStore = open_store(git.as_view())
+
+    var with_ita: Index = index_new(2, HashKind.Sha1)
+    with_ita.add(index_entry_new("keep.txt", blob_id(), REGULAR))
+    var added: IndexEntry = index_entry_new("new.txt", blob_id(), REGULAR)
+    added.intent_to_add = true
+    with_ita.add(added)
+
+    var without_ita: Index = index_new(2, HashKind.Sha1)
+    without_ita.add(index_entry_new("keep.txt", blob_id(), REGULAR))
+
+    let a: TreeIds = match build_tree(@with_ita, @store)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the index with an intent-to-add entry builds"
+            return 1
+    let b: TreeIds = match build_tree(@without_ita, @store)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the index without it builds"
+            return 1
+    assert a.root().same(b.root()), "the intent-to-add entry is not in the tree"
+    assert a.written().len() == 1, "only the root tree is written"
+
+    remove_git_root(git.as_view())
+    0
+
+[[test]]
+fn test_build_tree_refuses_a_mixed_hash_kind() -> i32
+    let git: String = make_git_dir("tree-kind")
+    let store: LooseStore = open_store(git.as_view())
+
+    # An index whose own kind differs from the store's.
+    let sha256_index: Index = index_new(2, HashKind.Sha256)
+    match build_tree(@sha256_index, @store)
+        Ok(_) =>
+            assert false, "a SHA-256 index does not build into a SHA-1 store"
+        Err(e) =>
+            match e
+                HashKindMismatch => pass
+                _ =>
+                    assert false, "the failure is HashKindMismatch"
+
+    # A SHA-1 index carrying a SHA-256 entry ID.
+    var mixed: Index = index_new(2, HashKind.Sha1)
+    mixed.add(index_entry_new("odd.txt", sha256_zero(), REGULAR))
+    match build_tree(@mixed, @store)
+        Ok(_) =>
+            assert false, "a wrong-kind entry ID is refused"
+        Err(e) =>
+            match e
+                HashKindMismatch => pass
+                _ =>
+                    assert false, "the failure is HashKindMismatch"
+
+    remove_git_root(git.as_view())
+    0
+
+[[test]]
+fn test_build_tree_of_an_empty_index_is_the_empty_tree() -> i32
+    let git: String = make_git_dir("tree-empty")
+    let store: LooseStore = open_store(git.as_view())
+    let index: Index = index_new(2, HashKind.Sha1)
+    let built: TreeIds = match build_tree(@index, @store)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "an empty index builds"
+            return 1
+    assert built.root().to_hex().as_view().eq(EMPTY_TREE_HEX), "git's empty tree"
+    assert built.written().len() == 1, "the empty root is written"
+    remove_git_root(git.as_view())
+    0
+
+# ============================================================================
+# The commit encoder
+# ============================================================================
+
+[[test]]
+fn test_encode_commit_matches_the_stored_fixture() -> i32
+    let body: String = read_text("test/fixtures/tree_build/commit_body")
+    let hex_text: String = read_text("test/fixtures/tree_build/commit.hex")
+    let hex: StrView = hex_text.as_view().trim()
+    assert hex.eq(FIXTURE_COMMIT_HEX), "the fixture's own ID"
+    let author: SignatureInput = signature("Fixture Author", "author@example.com",
+                                          1700000000, 19800)
+    let committer: SignatureInput = signature("Fixture Committer", "committer@example.com",
+                                             1700000100, -28800)
+    let fields: CommitFields = CommitFields.new(span_empty<ObjectId>(), author, committer,
+                                                "fixture message\n".as_bytes())
+    let encoded: Vec<u8> = match encode_commit(HashKind.Sha1, sha1(EMPTY_TREE_HEX), @fields)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the commit encodes"
+            return 1
+    let same: bool = buf_eq(encoded.as_view().as_bytes(), body.as_view().as_bytes())
+    assert same, "the body is byte-identical"
+    match hash_object(HashKind.Sha1, ObjectKind.Commit, encoded.as_view().as_bytes())
+        Ok(id) =>
+            assert id.to_hex().as_view().eq(hex), "the ID is git's"
+        Err(_) =>
+            assert false, "the body hashes"
+    0
+
+[[test]]
+fn test_encode_commit_preserves_message_bytes() -> i32
+    let author: SignatureInput = signature("A", "a@example.com", 1, 0)
+    let committer: SignatureInput = signature("C", "c@example.com", 2, 0)
+    let fields: CommitFields = CommitFields.new(span_empty<ObjectId>(), author, committer,
+                                                "no trailing newline".as_bytes())
+    let encoded: Vec<u8> = match encode_commit(HashKind.Sha1, sha1(EMPTY_TREE_HEX), @fields)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the commit encodes"
+            return 1
+    let text: StrView = encoded.as_view()
+    assert text.ends_with("no trailing newline"), "the message is unchanged"
+    assert buf_contains(text.as_bytes(), "\n\nno trailing newline".as_bytes()), "headers end once"
+    0
+
+[[test]]
+fn test_encode_commit_keeps_parent_order() -> i32
+    let p1: ObjectId = sha1(HELLO_HEX)
+    let p2: ObjectId = sha1(EMPTY_TREE_HEX)
+    let parents: [2]ObjectId = [p1, p2]
+    let author: SignatureInput = signature("A", "a@example.com", 1, 0)
+    let committer: SignatureInput = signature("C", "c@example.com", 2, 0)
+    let fields: CommitFields = CommitFields.new(@parents, author, committer, "m\n".as_bytes())
+    let encoded: Vec<u8> = match encode_commit(HashKind.Sha1, sha1(EMPTY_TREE_HEX), @fields)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the commit encodes"
+            return 1
+    var expected: String = string_new()
+    let p1_hex: String = p1.to_hex()
+    let p2_hex: String = p2.to_hex()
+    let p1_view: StrView = p1_hex.as_view()
+    let p2_view: StrView = p2_hex.as_view()
+    format_into(@&expected, "parent {p1_view}\nparent {p2_view}\n")
+    let order_kept: bool = buf_contains(encoded.as_view().as_bytes(), expected.as_view().as_bytes())
+    assert order_kept, "the parents keep their order"
+    0
+
+[[test]]
+fn test_encode_commit_refuses_a_signature_that_breaks_its_line() -> i32
+    let committer: SignatureInput = signature("C", "c@example.com", 2, 0)
+    let bad_name: SignatureInput = signature("A <B>", "a@example.com", 1, 0)
+    let bad_name_fields: CommitFields = CommitFields.new(span_empty<ObjectId>(),
+                                                         bad_name, committer, "m\n".as_bytes())
+    match encode_commit(HashKind.Sha1, sha1(EMPTY_TREE_HEX), @bad_name_fields)
+        Ok(_) =>
+            assert false, "an angle bracket in a name is refused"
+        Err(e) =>
+            match e
+                BadName(named) =>
+                    assert named.eq("A <B>"), "the bad name is named"
+                _ =>
+                    assert false, "the failure is BadName"
+    let bad_email: SignatureInput = signature("A", "a\nb@example.com", 1, 0)
+    let bad_email_fields: CommitFields = CommitFields.new(span_empty<ObjectId>(),
+                                                          bad_email, committer, "m\n".as_bytes())
+    match encode_commit(HashKind.Sha1, sha1(EMPTY_TREE_HEX), @bad_email_fields)
+        Ok(_) =>
+            assert false, "a newline in an email is refused"
+        Err(e) =>
+            match e
+                BadEmail(named) =>
+                    assert named.eq("a\nb@example.com"), "the bad email is named"
+                _ =>
+                    assert false, "the failure is BadEmail"
+    0
+
+[[test]]
+fn test_encode_commit_refuses_a_wrong_hash_kind() -> i32
+    let author: SignatureInput = signature("A", "a@example.com", 1, 0)
+    let committer: SignatureInput = signature("C", "c@example.com", 2, 0)
+    let fields: CommitFields = CommitFields.new(span_empty<ObjectId>(), author, committer,
+                                                "m\n".as_bytes())
+    match encode_commit(HashKind.Sha1, sha256_zero(), @fields)
+        Ok(_) =>
+            assert false, "a SHA-256 tree does not encode as SHA-1"
+        Err(e) =>
+            match e
+                WrongIdKind => pass
+                _ =>
+                    assert false, "the failure is WrongIdKind"
+    0
+
+[[test]]
+fn test_encode_commit_refuses_an_impossible_offset() -> i32
+    let bad_date: GitDate = GitDate {
+        time: UnixTime { seconds: 1700000000, nanos: 0 },
+        offset: UtcOffset { seconds: 90000 }
+    }
+    let author: SignatureInput = SignatureInput.new("A", "a@example.com", bad_date)
+    let committer: SignatureInput = signature("C", "c@example.com", 2, 0)
+    let fields: CommitFields = CommitFields.new(span_empty<ObjectId>(), author, committer,
+                                                "m\n".as_bytes())
+    match encode_commit(HashKind.Sha1, sha1(EMPTY_TREE_HEX), @fields)
+        Ok(_) =>
+            assert false, "an offset past +-14:00 is refused"
+        Err(e) =>
+            match e
+                Date(_) => pass
+                _ =>
+                    assert false, "the failure is Date"
+    0
+
+# ============================================================================
+# Failure text
+# ============================================================================
+
+[[test]]
+fn test_tree_error_describe_names_what_was_wrong() -> i32
+    let escaped: TreeError = TreeError.UnsafePath("..")
+    assert escaped.describe().as_view().eq("`..` is not a safe worktree path"), "unsafe path"
+    let mismatch: TreeError = TreeError.HashKindMismatch
+    let mismatch_message: String = mismatch.describe()
+    let mismatch_text: StrView = mismatch_message.as_view()
+    assert mismatch_text.eq("the index and the store use different hash kinds"), "hash kind"
+    0
+
+[[test]]
+fn test_commit_error_describe_names_what_was_wrong() -> i32
+    let bad: CommitError = CommitError.BadName("A <B>")
+    assert bad.describe().as_view().eq("`A <B>` is not a usable author name"), "bad name"
+    let wrong: CommitError = CommitError.WrongIdKind
+    let wrong_message: String = wrong.describe()
+    let wrong_text: StrView = wrong_message.as_view()
+    assert wrong_text.eq("an object ID is not the repository's hash kind"), "wrong kind"
+    0

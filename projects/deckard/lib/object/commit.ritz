@@ -4,10 +4,13 @@
 # unknown headers in file order) followed by a blank line and the message.
 # `encode` rebuilds those exact bytes, so a parse/encode round trip is lossless.
 
+import ritzlib.datetime { GitDate }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
 
+import lib.datefmt { DateFormat, DateFmtError }
 import lib.object.headers { HeaderBlock, Signature, parse_headers, parse_signature }
 import lib.object.id { HashKind, ObjectId }
 import lib.object.object { ObjectError, parse_id_text }
@@ -70,3 +73,134 @@ pub fn parse_commit(body: [u8], kind: HashKind) -> Result<CommitObject, ObjectEr
         author_sig: author_sig,
         committer_sig: committer_sig
     })
+
+# One author or committer value to write: who, their address, and when. The
+# date carries its own offset, so its `<epoch> <+hhmm>` spelling is git's.
+pub struct SignatureInput
+    name: StrView
+    email: StrView
+    date: GitDate
+
+impl SignatureInput
+    # Build a value to write. The name and email are checked when encoded.
+    pub fn new(name: StrView, email: StrView, date: GitDate) -> SignatureInput
+        SignatureInput { name: name, email: email, date: date }
+
+# Everything a commit records except its tree: parents in order, who wrote
+# and committed it, and the message bytes. The views borrow the caller's
+# text and must outlive the encoded body.
+pub struct CommitFields
+    parents: [ObjectId]
+    author: SignatureInput
+    committer: SignatureInput
+    message: [u8]
+
+impl CommitFields
+    # Build the fields. `parents` and `message` are borrowed, not copied.
+    pub fn new(parents: [ObjectId], author: SignatureInput,
+               committer: SignatureInput, message: [u8]) -> CommitFields
+        CommitFields {
+            parents: parents,
+            author: author,
+            committer: committer,
+            message: message
+        }
+
+# Why a commit body could not be encoded.
+pub enum CommitError
+    Date(DateFmtError)          # the offset cannot be written as `+hhmm`
+    BadName(StrView)            # empty, or carrying `<`, `>`, NUL or a line break
+    BadEmail(StrView)           # empty, or carrying `<`, `>`, NUL or a line break
+    WrongIdKind                 # a tree or parent ID is not the given hash kind
+
+impl CommitError
+    # One sentence naming what was wrong, for a command's fatal message.
+    pub fn describe(self: CommitError) -> String
+        var out: String = string_new()
+        match self
+            Date(e) =>
+                let message: String = e.describe()
+                let text: StrView = message.as_view()
+                format_into(@&out, "{text}")
+            BadName(name) =>
+                format_into(@&out, "`{name}` is not a usable author name")
+            BadEmail(email) =>
+                format_into(@&out, "`{email}` is not a usable author email")
+            WrongIdKind =>
+                format_into(@&out, "an object ID is not the repository's hash kind")
+        out
+
+const NEWLINE: u8 = 10
+const CARRIAGE_RETURN: u8 = 13
+const NUL: u8 = 0
+const LESS_THAN: u8 = 60
+const GREATER_THAN: u8 = 62
+
+# True when `name` can stand in a `Name <email>` line without splitting it.
+fn name_ok(name: StrView) -> bool
+    if name.is_empty()
+        return false
+    for i in 0..name.len
+        let c: u8 = name.get(i)
+        if c == NEWLINE or c == CARRIAGE_RETURN or c == NUL
+            return false
+        if c == LESS_THAN or c == GREATER_THAN
+            return false
+    true
+
+# True when `email` can stand between `<` and `>` without splitting the line.
+fn email_ok(email: StrView) -> bool
+    if email.is_empty()
+        return false
+    for c in email
+        if c == NEWLINE or c == CARRIAGE_RETURN or c == NUL
+            return false
+        if c == LESS_THAN or c == GREATER_THAN
+            return false
+    true
+
+# Append `<prefix> Name <email> <epoch> <+hhmm>\n` for one identity.
+fn write_signature(out: @&Vec<u8>, prefix: StrView,
+                   who: SignatureInput) -> Result<(), CommitError>
+    if not name_ok(who.name)
+        return Err(CommitError.BadName(who.name))
+    if not email_ok(who.email)
+        return Err(CommitError.BadEmail(who.email))
+    let date_text: String = match DateFormat.Raw.format(who.date)
+        Ok(text) => text
+        Err(e) => return Err(CommitError.Date(e))
+    out.push_view(prefix)
+    out.push_view(who.name)
+    out.push_view(" <")
+    out.push_view(who.email)
+    out.push_view("> ")
+    out.push_view(date_text.as_view())
+    out.push(NEWLINE)
+    Ok(())
+
+# The body git stores for a commit: `tree`, each `parent` in order, `author`,
+# `committer`, a blank line, then `message` byte for byte. `kind` must be the
+# kind of the tree and every parent; a mismatch is an error, not a guess.
+pub fn encode_commit(kind: HashKind, tree: ObjectId,
+                     fields: @CommitFields) -> Result<Vec<u8>, CommitError>
+    if tree.kind() != kind
+        return Err(CommitError.WrongIdKind)
+    let parents: [ObjectId] = fields.parents
+    for i in 0..parents.len
+        if parents[i].kind() != kind
+            return Err(CommitError.WrongIdKind)
+    var out: Vec<u8> = vec_new<u8>()
+    out.push_view("tree ")
+    let tree_hex: String = tree.to_hex()
+    out.push_view(tree_hex.as_view())
+    out.push(NEWLINE)
+    for i in 0..parents.len
+        out.push_view("parent ")
+        let parent_hex: String = parents[i].to_hex()
+        out.push_view(parent_hex.as_view())
+        out.push(NEWLINE)
+    write_signature(@&out, "author ", fields.author)?
+    write_signature(@&out, "committer ", fields.committer)?
+    out.push(NEWLINE)
+    out.push_span(fields.message)
+    Ok(out)

@@ -1,0 +1,277 @@
+# tree_build: the nested tree objects an index describes, and the commit
+# that records them.
+#
+# `build_tree` groups a parsed index's entries by directory, sorts each level
+# in git's tree order, and writes every tree bottom-up to the loose store.
+# `create_commit` builds that tree and writes a commit over it. Blobs are not
+# read or rewritten: an entry's object ID comes from the index, so the caller
+# that filled the index stored the blobs already (as `add` does).
+#
+# The index is untrusted input. Every path must be a safe worktree-relative
+# path, no path may repeat, and no path may be both a file and a directory;
+# an unmerged stage and a gitlink are refused rather than guessed at.
+#
+# An error's path views the index, so the index must outlive the error.
+
+import ritzlib.cmp { Ordering }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.sort { sort_by }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import lib.index { Index, IndexEntry }
+import lib.index_path { validate_path }
+import lib.object.commit { CommitError, CommitFields, encode_commit }
+import lib.object.id { HashKind, ObjectId }
+import lib.object.object { ObjectKind }
+import lib.object.tree { FileMode, TreeEntry, encode_tree }
+import lib.odb.loose { LooseStore }
+import lib.odb.store { OdbError }
+
+const SLASH: u8 = 47
+
+# Why an index cannot become a tree or a commit.
+pub enum TreeError
+    UnmergedEntry(StrView)      # a path is at merge stage 1-3
+    UnsafePath(StrView)         # escapes the worktree or names `.git`
+    DuplicatePath(StrView)      # the same path twice
+    PathConflict(StrView)       # a path is both a file and a directory
+    BadMode(u32)                # an index mode that is not a tree mode
+    GitlinkUnsupported(StrView) # a submodule entry, which needs a commit ID
+    HashKindMismatch            # an entry ID, the index and the store disagree
+    Odb(OdbError)               # the loose store failed
+    Commit(CommitError)         # the commit body could not be encoded
+
+impl TreeError
+    # One sentence naming what was wrong, for a command's fatal message.
+    pub fn describe(self: TreeError) -> String
+        var out: String = string_new()
+        match self
+            UnmergedEntry(path) =>
+                format_into(@&out, "`{path}` has no single stage to commit")
+            UnsafePath(path) =>
+                format_into(@&out, "`{path}` is not a safe worktree path")
+            DuplicatePath(path) =>
+                format_into(@&out, "`{path}` appears more than once")
+            PathConflict(path) =>
+                format_into(@&out, "`{path}` is both a file and a directory")
+            BadMode(mode) =>
+                format_into(@&out, "index mode {mode} is not a tree mode")
+            GitlinkUnsupported(path) =>
+                format_into(@&out, "`{path}` is a gitlink, which is not supported yet")
+            HashKindMismatch =>
+                format_into(@&out, "the index and the store use different hash kinds")
+            Odb(e) =>
+                let message: String = e.describe()
+                let text: StrView = message.as_view()
+                format_into(@&out, "{text}")
+            Commit(e) =>
+                let message: String = e.describe()
+                let text: StrView = message.as_view()
+                format_into(@&out, "{text}")
+        out
+
+# The result of building only the trees.
+pub struct TreeIds
+    root: ObjectId
+    written: Vec<ObjectId>
+
+impl TreeIds
+    # The root tree's ID, the one a commit records.
+    pub fn root(self: @TreeIds) -> ObjectId
+        self.root
+
+    # Every tree object written: leaf subtrees first, the root last.
+    pub fn written(self: @TreeIds) -> @Vec<ObjectId>
+        @self.written
+
+# The result of building the trees and the commit over them.
+pub struct CommitIds
+    commit: ObjectId
+    tree: ObjectId
+    written: Vec<ObjectId>
+
+impl CommitIds
+    # The commit object's ID.
+    pub fn commit(self: @CommitIds) -> ObjectId
+        self.commit
+
+    # The root tree's ID.
+    pub fn tree(self: @CommitIds) -> ObjectId
+        self.tree
+
+    # Every object written: the trees leaf-first, the root, then the commit.
+    pub fn written(self: @CommitIds) -> @Vec<ObjectId>
+        @self.written
+
+# The entry at position `k`, which must be in `0..index.entry_count()`.
+fn entry_at(index: @Index, k: i64) -> @IndexEntry
+    @index.entries[k]
+
+# The order the entries are processed in; it reads only the index.
+struct PathOrder
+    index: @Index
+
+fn path_compare(context: @&PathOrder, a: @i64, b: @i64) -> Ordering
+    let left: StrView = entry_at(context.index, *a).path.as_view()
+    let right: StrView = entry_at(context.index, *b).path.as_view()
+    left.cmp(right)
+
+# Compare `path` with `dir + "/"`, the prefix every descendant of `dir` has.
+fn compare_to_dir(path: StrView, dir: StrView) -> Ordering
+    for i in 0..dir.len
+        if i >= path.len
+            return Ordering.Less
+        let a: u8 = path.get(i)
+        let b: u8 = dir.get(i)
+        if a < b
+            return Ordering.Less
+        if a > b
+            return Ordering.Greater
+    if path.len == dir.len
+        return Ordering.Less
+    let next: u8 = path.get(dir.len)
+    if next < SLASH
+        return Ordering.Less
+    if next > SLASH
+        return Ordering.Greater
+    Ordering.Equal
+
+# True when an entry's path is some `dir + "/..."`; `order` is sorted by path.
+fn has_entry_prefix(index: @Index, order: @Vec<i64>, dir: StrView) -> bool
+    var low: i64 = 0
+    var high: i64 = order.len()
+    while low < high
+        let middle: i64 = low + (high - low) / 2
+        let path: StrView = entry_at(index, order.get(middle)).path.as_view()
+        match compare_to_dir(path, dir)
+            Ordering.Less => low = middle + 1
+            Ordering.Greater => high = middle
+            Ordering.Equal => high = middle
+    if low >= order.len()
+        return false
+    let found: StrView = entry_at(index, order.get(low)).path.as_view()
+    match compare_to_dir(found, dir)
+        Ordering.Equal => true
+        Ordering.Less => false
+        Ordering.Greater => false
+
+# The tree mode for an index entry, or why it cannot be written.
+fn file_mode(entry: @IndexEntry) -> Result<FileMode, TreeError>
+    let mode: FileMode = match FileMode.from(entry.stat.mode)
+        Some(value) => value
+        None => return Err(TreeError.BadMode(entry.stat.mode))
+    match mode
+        Regular => Ok(mode)
+        Executable => Ok(mode)
+        Symlink => Ok(mode)
+        Submodule => Err(TreeError.GitlinkUnsupported(entry.path.as_view()))
+        Directory => Err(TreeError.BadMode(entry.stat.mode))
+
+# Refuse every entry whose path, stage, ID or place in the tree is unusable.
+fn validate_entries(index: @Index, order: @Vec<i64>) -> Result<(), TreeError>
+    let kind: HashKind = index.hash_kind()
+    var previous: StrView = ""
+    for k in 0..order.len()
+        let entry: @IndexEntry = entry_at(index, order.get(k))
+        let path: StrView = entry.path.as_view()
+        if entry.stage != 0
+            return Err(TreeError.UnmergedEntry(path))
+        if not validate_path(path)
+            return Err(TreeError.UnsafePath(path))
+        if entry.id.kind() != kind
+            return Err(TreeError.HashKindMismatch)
+        if k > 0 and path.eq(previous)
+            return Err(TreeError.DuplicatePath(path))
+        previous = path
+    for k in 0..order.len()
+        let path: StrView = entry_at(index, order.get(k)).path.as_view()
+        if has_entry_prefix(index, order, path)
+            return Err(TreeError.PathConflict(path))
+    Ok(())
+
+# The first position at or after `start` whose entry is not under `dir`,
+# which begins at `base` and is known to hold the entry at `start`.
+fn dir_run_end(index: @Index, order: @Vec<i64>, start: i64, end: i64,
+               base: i64, dir: StrView) -> i64
+    for next in start..end
+        let path: StrView = entry_at(index, order.get(next)).path.as_view()
+        if not entry_in_dir(path, base, dir)
+            return next
+    end
+
+# The tree for the entries in `order[start..end]` that live directly under
+# `base`, a byte offset where that directory's own name begins. A validated
+# path is at most MAX_PATH_BYTES, which bounds the recursion.
+fn build_level(index: @Index, order: @Vec<i64>, start: i64, end: i64, base: i64,
+               store: @LooseStore, written: @&Vec<ObjectId>) -> Result<ObjectId, TreeError>
+    var entries: Vec<TreeEntry> = vec_new<TreeEntry>()
+    var i: i64 = start
+    while i < end
+        let entry: @IndexEntry = entry_at(index, order.get(i))
+        let rest: StrView = entry.path.as_view().skip(base)
+        let slash: i64 = rest.find_byte(SLASH)
+        if slash >= rest.len
+            let mode: FileMode = file_mode(entry)?
+            entries.push(TreeEntry { mode: mode, name: rest, id: entry.id })
+            i += 1
+        else
+            let name: StrView = rest.take(slash)
+            let next: i64 = dir_run_end(index, order, i, end, base, name)
+            let subtree: ObjectId = build_level(index, order, i, next,
+                                                base + slash + 1, store, written)?
+            entries.push(TreeEntry { mode: FileMode.Directory, name: name, id: subtree })
+            i = next
+    let body: Vec<u8> = encode_tree(@entries)
+    let id: ObjectId = match store.write(ObjectKind.Tree, body.as_view().as_bytes())
+        Ok(value) => value
+        Err(e) => return Err(TreeError.Odb(e))
+    written.push(id)
+    Ok(id)
+
+# True when `path` is under `dir` at `base`: it continues with `dir` and a `/`.
+fn entry_in_dir(path: StrView, base: i64, dir: StrView) -> bool
+    if path.len <= base + dir.len
+        return false
+    for k in 0..dir.len
+        if path.get(base + k) != dir.get(k)
+            return false
+    path.get(base + dir.len) == SLASH
+
+# Sort and check the entries, then write every tree below the root.
+fn build_root(index: @Index, store: @LooseStore,
+              written: @&Vec<ObjectId>) -> Result<ObjectId, TreeError>
+    if store.hash_kind() != index.hash_kind()
+        return Err(TreeError.HashKindMismatch)
+    var order: Vec<i64> = vec_new<i64>()
+    for i in 0..index.entry_count()
+        let entry: @IndexEntry = entry_at(index, i)
+        if not entry.intent_to_add
+            order.push(i)
+    var context: PathOrder = PathOrder { index: index }
+    sort_by<i64, PathOrder>(@&order, @&context, path_compare)
+    validate_entries(index, @&order)?
+    build_level(index, @&order, 0, order.len(), 0, store, written)
+
+# Build the index's tree, writing it to `store`.
+pub fn build_tree(index: @Index, store: @LooseStore) -> Result<TreeIds, TreeError>
+    var written: Vec<ObjectId> = vec_new<ObjectId>()
+    let root: ObjectId = build_root(index, store, @&written)?
+    Ok(TreeIds { root: root, written: written })
+
+# Build the index's tree and a commit over it. `fields` carries the parents
+# (in order, empty for a root commit), identity and message; every ID in it
+# must share the index's hash kind.
+pub fn create_commit(index: @Index, store: @LooseStore,
+                     fields: @CommitFields) -> Result<CommitIds, TreeError>
+    var written: Vec<ObjectId> = vec_new<ObjectId>()
+    let tree: ObjectId = build_root(index, store, @&written)?
+    let body: Vec<u8> = match encode_commit(index.hash_kind(), tree, fields)
+        Ok(value) => value
+        Err(e) => return Err(TreeError.Commit(e))
+    let commit: ObjectId = match store.write(ObjectKind.Commit, body.as_view().as_bytes())
+        Ok(value) => value
+        Err(e) => return Err(TreeError.Odb(e))
+    written.push(commit)
+    Ok(CommitIds { commit: commit, tree: tree, written: written })
