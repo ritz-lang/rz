@@ -116,15 +116,27 @@ parallel: M2.1 uses ritz0 and does not wait for the language. M2.2 needs M1.2's
 M1.1 and M1.2. The dependency edges are in AGAST and are the authority.
 
 **Parked.** These are not on the path to the destination. They resume only
-when they become a dependency of a track above:
-- PHASE 7: goliath, prism, angelo (#49)
-- PHASE 8: infrastructure packages (#50)
-- PHASE 9: browser stack (#51)
-- PHASE 10: self-development (#52)
+when they become a dependency of a track above, and each then gets its own
+AGAST card:
 - the virtualization proposal (`projects/harland/docs/LARB_PROPOSAL_VIRTUALIZATION.md`)
+- ritzunit: parallel test runs and JUnit XML output
+- squeeze: lazy matching in the deflate encoder
+- valet: HTTP/2 and WebSocket
+- cryptosec: AES-NI
 
-Their packages stay in the build and test gates so they don't rot. No new
-feature work goes to them by default.
+The April 2026 PHASE 7–10 cards (#49–#52) were retired on 2026-11-30. Their
+scope was out of date, and the work they named now lives under the tracks
+above or as standalone cards. The four ideas above came from PHASE 8 (#50).
+The packages they covered (goliath, prism, angelo, the infrastructure
+packages, the browser stack) stay in the build and test gates so they don't
+rot. No new feature work goes to them by default.
+
+**Beyond the destination: the OS develops itself.** Once a hosted ritz1 runs
+on harland, the long-term goal is to develop Ritz and harland from inside
+harland: an agentic coding tool written in Ritz (a port of Rustopher), served
+by valet and zeus, with LLM inference hosted on harland. This was PHASE 10
+(#52). It becomes a milestone when its first step, a hosted ritz1 on harland,
+is filed.
 
 ### What "done" means for a layer
 
