@@ -1,0 +1,347 @@
+# test262 command line: parse the options, resolve the engine, the suite and
+# the pin, run the suite (lib.test262_run) and write the report and its diff.
+#
+# The format, the verdict and the report are lib.test262's; the files, the
+# child process and the scheduler are lib.test262_run's. The engine contract is
+#
+#     ENGINE <composed.js|.mjs> <test source> <script|module>
+#
+# so a module loader can resolve the test's own relative imports against the
+# original file; `--reference` puts the pinned Node behind
+# `tools/node-reference.mjs`, which is that host contract for Node.
+#
+# `--jobs N` runs N tests at once, each in its own child.
+
+import ritzlib.argspec { ArgSpec, ParsedArgs, argspec_new }
+import ritzlib.command { find_command }
+import ritzlib.fs {
+    is_dir, mkdir, path_exists, path_join, read_file, remove_dir_all, temp_dir, write_file
+}
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.os.env { env_get, env_get_or }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_from, string_from_i64, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.timer { now_nanos }
+
+import lib.test262
+import lib.test262_exclusions
+import lib.test262_report
+import lib.test262_run { Config }
+
+const EXIT_PASS: i32 = 0
+const EXIT_FAIL: i32 = 1
+const EXIT_USAGE: i32 = 2
+
+# The pin's cache entry: `$TEST262_CACHE/<commit>`, or under the user cache.
+const DEFAULT_CACHE_TAIL: StrView = ".cache/z8/test262"
+
+fn usage_error(message: StrView) -> i32
+    eprint("z8 --test262: {message}\n")
+    EXIT_USAGE
+
+pub fn test262_main(args: Span<StrView>) -> i32
+    var spec: ArgSpec = argspec_new(
+        "z8 --test262", "Run the pinned test262 suite through an engine.")
+    spec.option('t', "test262-dir", "DIR", "The suite root (default: the pinned cache entry)", None)
+    spec.option('e', "engine", "PATH", "The engine to run (or --reference)", None)
+    spec.option('x', "exclusions", "FILE", "The feature skip list", None)
+    spec.option('d', "dir", "DIR", "Only tests under this path, relative to test/", None)
+    spec.option('F', "features", "LIST",
+        "Only tests with one of these comma-separated features", None)
+    spec.option('o', "json", "FILE", "Write the machine-readable report here", None)
+    spec.option('b', "baseline", "FILE", "A previous report to diff against", None)
+    spec.option('j', "jobs", "N", "Tests run at once (default 1)", Some("1"))
+    spec.option('T', "timeout-ms", "MS", "Per-test timeout (default 10000)", Some("10000"))
+    spec.option('M', "memory-mb", "MB",
+        "Per-test address-space cap, 0 for none (default 1024)", Some("1024"))
+    spec.switch('r', "reference", "Run the tests under pinned Node 22")
+    spec.switch('f', "fail-fast", "Stop at the first failing test")
+    spec.switch('q', "quiet", "Do not print each failure as it happens")
+
+    var parsed: ParsedArgs = match spec.parse(args)
+        Ok(p) => p
+        Err(e) =>
+            spec.error_print(@e)
+            return EXIT_USAGE
+
+    var cfg: Config = match build_config(@parsed)
+        Ok(c) => c
+        Err(message) =>
+            spec.deinit()
+            parsed.deinit()
+            return usage_error(message.as_view())
+
+    let scratch: String = String.from(cfg.scratch.as_view())
+    defer remove_dir_all(scratch.as_view())
+
+    let exclusions: Vec<Exclusion> = match load_exclusions(@parsed)
+        Ok(x) => x
+        Err(message) =>
+            spec.deinit()
+            parsed.deinit()
+            return usage_error(message.as_view())
+
+    let report: Report = match cfg.run(@exclusions)
+        Ok(r) => r
+        Err(e) =>
+            spec.deinit()
+            parsed.deinit()
+            return usage_error(e.as_view())
+
+    print("{report.summary().as_view()}")
+
+    if parsed.is_set("json")
+        let path: StrView = parsed.value("json").unwrap_or("")
+        let json: String = report.to_json()
+        match write_file(path, json.as_view())
+            Ok(_) => pass
+            Err(e) =>
+                spec.deinit()
+                parsed.deinit()
+                return usage_error(e.message())
+
+    if parsed.is_set("baseline")
+        match apply_baseline(@parsed, @report)
+            Ok(_) => pass
+            Err(message) =>
+                spec.deinit()
+                parsed.deinit()
+                return usage_error(message.as_view())
+
+    let failed: i64 = report.counts().fail
+    spec.deinit()
+    parsed.deinit()
+    if failed > 0
+        return EXIT_FAIL
+    EXIT_PASS
+
+fn print_diff(report: @Report, baseline: @Vec<BaselineEntry>)
+    let diff: Diff = diff_against(report.results(), baseline)
+    let np: @Vec<String> = diff.newly_passing()
+    let nf: @Vec<String> = diff.newly_failing()
+    print("newly passing: {np.len()}\n")
+    var i: i64 = 0
+    while i < np.len() and i < 20
+        print("  + {np[i].as_view()}\n")
+        i += 1
+    print("newly failing: {nf.len()}\n")
+    i = 0
+    while i < nf.len() and i < 20
+        print("  - {nf[i].as_view()}\n")
+        i += 1
+
+# --- configuration ---------------------------------------------------------
+
+# What starts the engine: the program and the arguments before the composed
+# file (Node's flags and reference driver, for --reference).
+struct EngineSetup
+    program: String
+    prefix: Vec<String>
+
+# The suite's three paths.
+struct SuitePaths
+    test_dir: String
+    harness_dir: String
+
+fn build_config(parsed: @ParsedArgs) -> Result<Config, String>
+    let engine: EngineSetup = resolve_engine(parsed)?
+    let suite: SuitePaths = resolve_suite(parsed)?
+    let scratch: String = make_scratch()?
+    let jobs: i64 = int_option(parsed, "jobs", 1)
+    if jobs < 1
+        return Err(string_from("--jobs must be at least 1"))
+    let timeout_ms: i64 = int_option(parsed, "timeout-ms", 10000)
+    if timeout_ms <= 0
+        return Err(string_from("--timeout-ms must be positive"))
+    let memory_mb: i64 = int_option(parsed, "memory-mb", 1024)
+    if memory_mb < 0
+        return Err(string_from("--memory-mb cannot be negative"))
+    Ok(Config {
+        engine: engine.program,
+        prefix: engine.prefix,
+        test_dir: suite.test_dir,
+        harness_dir: suite.harness_dir,
+        scratch: scratch,
+        dir_filter: option_string(parsed, "dir"),
+        features: parse_features(parsed),
+        jobs: jobs,
+        timeout_ms: timeout_ms,
+        memory_bytes: memory_mb * 1048576,
+        fail_fast: parsed.switch("fail-fast"),
+        quiet: parsed.switch("quiet"),
+    })
+
+# An option that must be a number, with a default when it is absent.
+fn int_option(parsed: @ParsedArgs, name: StrView, fallback: i64) -> i64
+    match parsed.int(name)
+        Ok(n) => n
+        Err(_) => fallback
+
+# An option's text, or "" when it is absent.
+fn option_string(parsed: @ParsedArgs, name: StrView) -> String
+    match parsed.value(name)
+        Some(v) => String.from(v)
+        None => string_new()
+
+fn resolve_engine(parsed: @ParsedArgs) -> Result<EngineSetup, String>
+    if not parsed.switch("reference")
+        match parsed.value("engine")
+            Some(p) => return Ok(EngineSetup { program: String.from(p), prefix: vec_new<String>() })
+            None => return Err(string_from("pass --engine PATH or --reference"))
+    let node: String = match node_program()
+        Some(p) => p
+        None => return Err(string_from(
+            "--reference needs node: set RITZ_REF_NODE or put node on PATH"))
+    let driver: String = match locate("tools/node-reference.mjs")
+        Some(p) => p
+        None => return Err(string_from("--reference needs tools/node-reference.mjs"))
+    var prefix: Vec<String> = vec_new<String>()
+    prefix.push(string_from("--no-warnings"))
+    prefix.push(string_from("--experimental-vm-modules"))
+    prefix.push(string_from("--expose-gc"))
+    prefix.push(driver)
+    Ok(EngineSetup { program: node, prefix: prefix })
+
+# The suite root --test262-dir, $TEST262_DIR or the pin's cache entry.
+fn suite_root_from(parsed: @ParsedArgs) -> Option<String>
+    match parsed.value("test262-dir")
+        Some(d) => Some(String.from(d))
+        None =>
+            match env_get("TEST262_DIR")
+                Some(d) => Some(String.from(d))
+                None => default_suite_dir()
+
+fn resolve_suite(parsed: @ParsedArgs) -> Result<SuitePaths, String>
+    let root: String = match suite_root_from(parsed)
+        Some(d) => d
+        None =>
+            let message: String = string_from(
+                "no suite: pass --test262-dir or set TEST262_DIR")
+            return Err(message)
+    if not is_dir(root.as_view())
+        var why: String = string_new()
+        format_into(@&why, "{root.as_view()} is not a directory")
+        return Err(why)
+    let test_dir: String = path_join(root.as_view(), "test")
+    if not is_dir(test_dir.as_view())
+        return Err(string_from("the suite has no test/ directory"))
+    let harness_dir: String = path_join(root.as_view(), "harness")
+    if not is_dir(harness_dir.as_view())
+        return Err(string_from("the suite has no harness/ directory"))
+    Ok(SuitePaths { test_dir: test_dir, harness_dir: harness_dir })
+
+fn make_scratch() -> Result<String, String>
+    let stamp: String = string_from_i64(now_nanos())
+    var scratch: String = path_join(temp_dir().unwrap_or("/tmp"), "z8-test262-")
+    scratch.push_str(stamp.as_view())
+    match mkdir(scratch.as_view(), 493)
+        Ok(_) => Ok(scratch)
+        Err(e) => Err(string_from(e.message()))
+
+fn parse_features(parsed: @ParsedArgs) -> Vec<String>
+    var features: Vec<String> = vec_new<String>()
+    match parsed.value("features")
+        Some(list) =>
+            var rest: StrView = list
+            while rest.len > 0
+                let comma: i64 = rest.find_byte(',')
+                let item: StrView = rest.take(comma).trim()
+                rest = rest.skip(comma + 1)
+                if item.len > 0
+                    features.push(string_from(item))
+        None => pass
+    features
+
+# The exclusions file: --exclusions, else the checked-in test262-exclusions.txt.
+fn load_exclusions(parsed: @ParsedArgs) -> Result<Vec<Exclusion>, String>
+    let path: String = exclusions_path_of(parsed)?
+    let text: String = match read_file(path.as_view())
+        Ok(t) => t
+        Err(e) => return Err(String.from(e.message()))
+    match parse_exclusions(text.as_view())
+        Ok(x) => Ok(x)
+        Err(e) => Err(e.describe())
+
+# Print the diff between `report` and the report --baseline names.
+fn apply_baseline(parsed: @ParsedArgs, report: @Report) -> Result<(), String>
+    let path: StrView = parsed.value("baseline").unwrap_or("")
+    let text: String = match read_file(path)
+        Ok(t) => t
+        Err(e) => return Err(String.from(e.message()))
+    let baseline: Vec<BaselineEntry> = match parse_baseline(text.as_view())
+        Ok(b) => b
+        Err(e) => return Err(e.describe())
+    print_diff(report, @baseline)
+    Ok(())
+
+# The pinned Node: RITZ_REF_NODE names it, or $PATH is searched.
+fn node_program() -> Option<String>
+    match env_get("RITZ_REF_NODE")
+        Some(p) => Some(String.from(p))
+        None => find_command("node")
+
+# A file checked into this package, found from the package dir or the repo
+# root (the two working directories the runner is run from).
+fn locate(rel: StrView) -> Option<String>
+    if path_exists(rel)
+        return Some(String.from(rel))
+    var under: String = path_join("projects/z8", rel)
+    if path_exists(under.as_view())
+        return Some(under)
+    None
+
+fn exclusions_path_of(parsed: @ParsedArgs) -> Result<String, String>
+    match parsed.value("exclusions")
+        Some(p) => Ok(String.from(p))
+        None =>
+            match locate("test262-exclusions.txt")
+                Some(p) => Ok(p)
+                None => Err(string_from("no exclusions file: pass --exclusions FILE"))
+
+# `$TEST262_CACHE/<commit>`, else `$XDG_CACHE_HOME/z8/test262/<commit>`,
+# else `$HOME/.cache/z8/test262/<commit>`, from the commit in test262.lock.
+fn default_suite_dir() -> Option<String>
+    let lock_path: String = match locate("test262.lock")
+        Some(p) => p
+        None => return None
+    let lock_text: String = match read_file(lock_path.as_view())
+        Ok(t) => t
+        Err(_) => return None
+    let commit: StrView = match lock_value(lock_text.as_view(), "TEST262_COMMIT")
+        Some(v) => v
+        None => return None
+    var cache: String = match env_get("TEST262_CACHE")
+        Some(v) => String.from(v)
+        None =>
+            match env_get("XDG_CACHE_HOME")
+                Some(v) =>
+                    var base: String = String.from(v)
+                    base.push_str("/z8/test262")
+                    base
+                None =>
+                    let home: StrView = env_get_or("HOME", "")
+                    var base: String = String.from(home)
+                    base.push_str("/")
+                    base.push_str(DEFAULT_CACHE_TAIL)
+                    base
+    var dir: String = path_join(cache.as_view(), commit)
+    if is_dir(dir.as_view())
+        return Some(dir)
+    None
+
+# The value of `KEY=value` in the pin file, one line each.
+fn lock_value(text: StrView, key: StrView) -> Option<StrView>
+    var rest: StrView = text
+    while rest.len > 0
+        let nl: i64 = rest.find_byte('\n')
+        let line: StrView = rest.take(nl).trim()
+        rest = rest.skip(nl + 1)
+        if line.starts_with(key)
+            let eq: i64 = key.len
+            if eq < line.len and line.get(eq) == '='
+                return Some(line.skip(eq + 1))
+    None
+
