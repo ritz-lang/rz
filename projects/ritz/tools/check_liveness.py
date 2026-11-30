@@ -106,8 +106,6 @@ RITZLIB_ALLOWLIST = {
     "btree.ritz": "the ordered map and set for Deckard's tree entries, "
                   "references in order and index (BT1, AGAST #5228); its first "
                   "production importer lands with Deckard",
-    "bigint.ritz": "general-purpose arbitrary-precision integers for Rythoz "
-                   "(epic #5182); its first production importer lands with Rythoz",
     "rand.ritz": "seedable PRNGs for Rythoz's random module, z8's Math.random "
                  "and the fuzzer (AGAST #5237); their first importers land with "
                  "those tasks",
