@@ -116,7 +116,7 @@ pub fn main() -> i32
 | `iovec.ritz` | `ritzlib.iovec` | Vectored I/O for scatter/gather writes |
 | `json.ritz` | `ritzlib.json` | JSON parser and writer: json_parse(StrView) -> Result<Json, JsonError> |
 | `ls.ritz` | `ritzlib.ls` | a POSIX-style `ls`: listing and formatting (AGAST #5093) |
-| `mapping.ritz` | `ritzlib.mapping` | mmap_anon, mmap_shared and munmap: mappings as Result<Span<u8>, Errno> |
+| `mapping.ritz` | `ritzlib.mapping` | anonymous and file mappings as Result<Span<u8>, Errno> |
 | `math/bits.ritz` | `ritzlib.math.bits` | IEEE-754 double bit primitives and 2^n scaling |
 | `math/exp.ritz` | `ritzlib.math.exp` | exponential and logarithm family for f64 |
 | `math/hyperbolic.ritz` | `ritzlib.math.hyperbolic` | the hyperbolic functions for f64 |

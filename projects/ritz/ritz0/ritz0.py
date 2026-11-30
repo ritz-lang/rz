@@ -68,7 +68,8 @@ def _arch_from_triple(target: str) -> str:
 def _compile_mode(no_runtime, check_names, check_ownership,
                   dependencies, source_roots, project_root, target, target_os,
                   target_arch, test_mode, stack_protector=False,
-                  no_red_zone=False, fuzz_mode=False, bench_mode=False) -> dict:
+                  no_red_zone=False, fuzz_mode=False, bench_mode=False,
+                  edge_counters=False) -> dict:
     """Every compile_file input, besides the sources themselves, that shapes
     the output or whether the compile succeeds (AGAST #2020).
 
@@ -100,6 +101,7 @@ def _compile_mode(no_runtime, check_names, check_ownership,
         # Only when set: every existing mode key stays valid (AGAST #5249,
         # as for no_red_zone below).
         **({'bench_mode': True} if bench_mode else {}),
+        'edge_counters': bool(edge_counters),
         'target': target,
         'target_os': target_os,
         # The arch the triple names is already implied by `target`; record a
@@ -177,6 +179,7 @@ class _Compile:
     no_red_zone: bool = False
     fuzz_mode: bool = False
     bench_mode: bool = False
+    edge_counters: bool = False
     # Set up by compile_file before the passes run.
     source: str = ''
     source_abs_path: str = ''
@@ -522,6 +525,7 @@ def _emit(ctx: _Compile) -> bool:
         target=ctx.target, target_os=ctx.target_os, test_mode=ctx.test_mode,
         fuzz_mode=ctx.fuzz_mode,
         bench_mode=ctx.bench_mode,
+        edge_counters=ctx.edge_counters,
         stack_protector=ctx.stack_protector, no_red_zone=ctx.no_red_zone,
         # Per-fn IR reuse is keyed on the source alone, so it cannot tell a
         # test-mode compile (no `main`) from a normal one: test, fuzz and
@@ -625,6 +629,7 @@ def compile_file(source_path: str, output_path: str, no_runtime: bool = False,
                   target_os: str = 'linux', target_arch: Optional[str] = None,
                   test_mode: bool = False,
                   fuzz_mode: bool = False,
+                  edge_counters: bool = False,
                   stack_protector: bool = False,
                   no_red_zone: bool = False,
                   bench_mode: bool = False) -> bool:
@@ -644,14 +649,15 @@ def compile_file(source_path: str, output_path: str, no_runtime: bool = False,
         ctx = _Compile(source_path, output_path, no_runtime, check_names,
                        check_ownership, dependencies, source_roots,
                        project_root, target, target_os, target_arch, test_mode,
-                       stack_protector, no_red_zone, fuzz_mode, bench_mode)
+                       stack_protector, no_red_zone, fuzz_mode, bench_mode,
+                       edge_counters)
         ctx.source = Path(source_path).read_text()
         ctx.source_abs_path = str(Path(source_path).resolve())
         ctx.mode_key = compile_mode_key(_compile_mode(
             no_runtime, check_names, check_ownership,
             dependencies, source_roots, project_root, target, target_os,
             target_arch, test_mode, stack_protector, no_red_zone, fuzz_mode,
-            bench_mode))
+            bench_mode, edge_counters))
         if _up_to_date(ctx):
             print(f"Skipped {source_path} (unchanged)")
             return True
@@ -734,6 +740,10 @@ def main():
     parser.add_argument('--bench-table', action='store_true',
                         help='Compile as a bench binary root: emit the [[bench]] table for the '
                              'ritzunit bench driver (LANGUAGE_SPEC §17.1, AGAST #5249)')
+    parser.add_argument('--fuzz-counters', action='store_true',
+                        help='Count each basic-block edge into the table the fuzz driver '
+                             'maps shared. --fuzz-table implies it; a fuzz binary compiles '
+                             'its dependencies with it alone')
     # On by default (AGAST #1823). The escape is for bisecting a checker bug
     # only: build.py, the test runner, tools and gates never pass it (a test
     # greps for it).
@@ -847,6 +857,7 @@ def main():
                                test_mode=args.test_table,
                                fuzz_mode=args.fuzz_table,
                                bench_mode=args.bench_table,
+                               edge_counters=args.fuzz_counters or args.fuzz_table,
                                stack_protector=args.stack_protector,
                                no_red_zone=args.no_red_zone)
         sys.exit(0 if success else 1)

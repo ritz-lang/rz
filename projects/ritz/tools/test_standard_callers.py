@@ -78,11 +78,13 @@ PINS = {
     # so its first caller counts here; named per the policy above.
     "rythoz": 1,
     "ritz-lsp": 0,
-    # ritzunit: ritzlib.process.spawn_env_stdin x1 in difftest.ritz. The
-    # function is exempt for the envp block it owns and was newly added by
-    # #5231, so its first caller counts here; named per the policy above —
-    # the one reason to raise a pin.
-    "ritzunit": 1,
+    # ritzunit: ritzlib.process.spawn_env_stdin x1 in difftest.ritz (exempt
+    # for the envp block it owns, newly added by #5231), and
+    # ritzlib.mapping.mmap_anon_shared x1 in src/fuzz_coverage.ritz: the
+    # shared edge table the forked fuzz child increments, and the ritzlib
+    # wrapper the fuzzer needs. Both count because this commit newly exempts
+    # them, named per the policy above — the one reason to raise a pin.
+    "ritzunit": 2,
     # rz: ritzlib.process.spawn_env_inherit x1 in src/build_one.ritz. The
     # function is exempt for the argv/envp blocks it owns and was newly added
     # by #5106, so its first caller counts here; named per the policy above.
@@ -141,8 +143,10 @@ RITZLIB_TEST_PINS = {
     # free(result.ptr) (the same exempt hand-off as strview_join2/3, AGAST
     # #4915): each test frees the view it took.
     "test_string_into_view.ritz": 6,
-    # ritzlib.mapping's mmap_shared / munmap: the mmap owner's own API.
-    "test_mapping.ritz": 7,
+    # ritzlib.mapping's mmap_shared / munmap: the mmap owner's own API, plus
+    # mmap_anon_shared (also exempt as the mmap owner) and its munmap: the
+    # shared mapping that carries the fuzz child's edge table.
+    "test_mapping.ritz": 10,
     # spawn_env / spawn_env_merged (exempt: they own the argv/envp blocks),
     # plus spawn_env_inherit (newly exempt, #5106) tested three times: the
     # environment, inherited stderr and exit, and a missing command.

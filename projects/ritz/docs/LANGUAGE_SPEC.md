@@ -7829,6 +7829,29 @@ untimed, so a bench that no longer builds or traps fails the package. Outside
 bench mode a `[[bench]]` function is an ordinary function: ritz1 has no bench
 mode and compiles it as one.
 
+**Edge counters.** A fuzz build also counts coverage (AGAST #5256): with
+`--fuzz-counters`, each basic block increments one cell of a fixed 65536-cell
+table, indexed by a hash of the previous block and this one. `--fuzz-table`
+implies it; a fuzz binary compiles its dependencies with `--fuzz-counters`
+alone. The fuzz-mode root defines the slots and the accessors the driver
+calls; such a dependency declares them external.
+
+| Symbol | Type | Meaning |
+|---|---|---|
+| `__ritz_edges_cells` | `*u64` | the table, which the driver maps shared |
+| `__ritz_edges_prev` | `*u64` | the previous block id, private to the process |
+| `__ritz_edges_enabled` | `i8` | 0 in the driver, 1 in the forked child |
+| `__ritz_edges_scratch` | `[65536]i64` | where a disabled probe counts |
+| `__ritz_edges_install` | `fn(cells: *i64) -> i64` | stores the shared table, returns 65536 |
+| `__ritz_edges_reset` | `fn()` | zeroes the previous-block slot |
+| `__ritz_edges_child_begin` | `fn()` | enables counting in the forked child |
+
+The driver zeroes the shared table before each execution and the child
+enables counting just before the target runs, so the driver's own
+instrumented code is never measured. An index is a stable hash of the source
+file, function and block, so the same seed rebuilds the same campaign. None
+of these symbols or counters exists outside a fuzz build.
+
 ### 17.2 Target Attribute
 
 ```ritz
