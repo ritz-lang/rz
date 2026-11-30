@@ -938,6 +938,27 @@ class MoveChecker(MoveWalk):
             return self._receiver_type(expr.operand)
         return self.types.resolve(self._field_path_type(expr))
 
+    def _static_receiver_type(self, call: rast.MethodCall) -> Optional[rast.Type]:
+        """The named type a static method call is on, `Wrap.new(..)`, or None
+        when the receiver is a value. A binding or module-level `var` of that
+        name shadows the type, as in the emitter.
+
+        The receiver of a static call is a bare type name, so the typing pass
+        reports `unknown` for it; without this the name-wide method table
+        decides an argument's move from unrelated types' same-named methods."""
+        expr = call.expr
+        if not isinstance(expr, rast.Ident):
+            return None
+        name = expr.name
+        if self.scope.lookup(name) is not None or name in self.globals:
+            return None
+        ty = self.types.resolve(rast.NamedType(expr.span, name, []))
+        if isinstance(ty, rast.NamedType) and (
+                ty.name in self.types.structs or ty.name in self.types.enums
+                or (ty.name, call.method) in self.type_methods):
+            return ty
+        return None
+
     def _method_takes_self(self, call: rast.MethodCall) -> bool:
         """Does `call` take its receiver by value? `self:= T`, `self: T` and
         bare `self` do. The method is looked up on the receiver's own type,
@@ -960,6 +981,13 @@ class MoveChecker(MoveWalk):
 
     def _method_arg_params(self, call: rast.MethodCall, i: int) -> list:
         """Param `i` of each same-named method; None where one has no such param."""
+        static_type = self._static_receiver_type(call)
+        if static_type is not None:
+            cands = self.type_methods.get((static_type.name, call.method))
+            if cands:
+                # A static call has no `self` to strip: every param is an arg.
+                return [list(m.params)[i] if i < len(m.params) else None
+                        for m in cands]
         static = (isinstance(call.expr, rast.Ident)
                   and self.scope.lookup(call.expr.name) is None)
         found = []
@@ -981,7 +1009,9 @@ class MoveChecker(MoveWalk):
         the name, and a `*T` param reads as lending, so a `v.push(x)` argument
         was taken as lent and `x` was dropped after being copied into the Vec
         (AGAST #4537). Auto-deref means the receiver may be a pointer."""
-        ty = self._receiver_type(call.expr)
+        ty = self._static_receiver_type(call)
+        if ty is None:
+            ty = self._receiver_type(call.expr)
         while isinstance(ty, (rast.PtrType, rast.RefType)):
             ty = self.types.resolve(ty.inner)
         if isinstance(ty, rast.NamedType):
