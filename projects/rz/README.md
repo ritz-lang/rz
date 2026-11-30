@@ -31,8 +31,9 @@ shares: list, help, version, and the "not available" line), `src/main.ritz`
 (the Harland entry point, which runs only the native commands), `src/args.ritz`
 (`parse_args`), `src/workspace.ritz` (workspace discovery for `clean`),
 `lib/manifest.ritz` (the typed `ritz.toml` model), `src/deps.ritz` and
-`src/env.ritz` (dependency resolution), the tests under `test/`, `test.sh`,
-and `ritzlib` as its only dependency.
+`src/env.ritz` (dependency resolution), `lib/cache.ritz` and
+`lib/cache_key.ritz` (the shared build cache), the tests under `test/`,
+`test.sh`, and `ritzlib` and `cryptosec` as its dependencies.
 
 ## The manifest model
 
@@ -43,8 +44,8 @@ and `ritzlib` as its only dependency.
 source discovery, target planning and `file:line` validation errors. `rz list`
 prints the metadata table from it; `test/` pins every field, every error, every
 plan bucket and a frozen corpus of every `ritz.toml` the tree held, compared
-against the Python reader. `test.sh` covers the CLI, and `ritzlib` is the only
-dependency.
+against the Python reader. `test.sh` covers the CLI; the dependencies are
+`ritzlib` and `cryptosec` (SHA-256 for the cache key).
 
 ## Dependencies and the child environment
 
@@ -73,6 +74,29 @@ step with the tree. Regenerate it after changing a manifest's dependencies:
 ```bash
 python3 tools/deps_env_corpus.py --write
 ```
+
+## The shared build cache
+
+`lib/cache.ritz` and `lib/cache_key.ritz` (AGAST #5107) are the Ritz port of
+rz0's `cas.py`: one machine-wide content-addressed store, keyed identically,
+so a module built by one CLI is a hit for the other. The store keeps immutable
+files under `$RITZ_CACHE_DIR` (default `~/.cache/ritz/cas`) at
+`objects/<k[:2]>/<k>.<ext>`, a `<key>.lock` dotfile for single-flight misses,
+and `meta/<k[:2]>/<k>.json`; writes go through a private temp file and
+`rename(2)`. A key is the sha256 of the module's canonical material — compiler
+codegen fingerprint, target, object flags, worktree-relative module identity
+and source digest, and the sorted import digests — which `cache_key` emits as
+the same compact, key-sorted JSON `cas.py` hashes. Imports may be digested by
+source (`material_from_source`) or by interface hash
+(`material_from_interface`); the interface hash itself comes from the front
+end that reads the import.
+
+`test/test_cache_key.ritz` runs `tools/cache_key_reference.py`, which computes
+every project's key with rz0's own `cas.py`, and compares both the canonical
+material and the key; it also checks the interface-digest assembly.
+`test/test_cache_store.ritz` checks the layout, atomic writes and the blocking
+lock, and drives `tools/cache_store_peer.py` to prove a hit in both directions
+between `cas.py` and the native store.
 
 ## Parity harness
 
@@ -203,6 +227,7 @@ root dispatcher's routing, caching and no-fallback.
 ## Dependencies
 
 - `ritzlib` (`../ritz/ritzlib`)
+- `cryptosec` (`../cryptosec`), for SHA-256
 - `python3` and `rz0`, at runtime for `build`/`test`/`run`; `clean` needs
   neither (see above)
 

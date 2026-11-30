@@ -1,0 +1,249 @@
+# lib/cache.ritz - the shared content-addressed artifact store.
+#
+# The same on-disk layout and atomic/concurrent semantics as rz0's `cas.py`,
+# so a module written by one CLI is a hit for the other. Immutable files live
+# under `$RITZ_CACHE_DIR` (default `~/.cache/ritz/cas`):
+#
+#     objects/<k[:2]>/<k>.<ext>    an artifact (ll, o, ...)
+#     objects/<k[:2]>/.<k>.lock    the per-key single-flight lock
+#     meta/<k[:2]>/<k>.json        what the key was built from
+#
+# A writer goes through a private temp file and rename(2), so a reader sees a
+# whole file or none. A miss takes the key's exclusive flock, re-checks, and
+# only then builds; several processes that miss together compile once. The
+# guard is a plain local binding, not a match arm's, so its drop releases it.
+#
+# The key itself is `lib.cache_key`; this module owns the bytes, not what
+# names them.
+
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, fd_open, LOCK_EX, O_CREAT, O_RDWR }
+import ritzlib.fs { FileTime, is_dir, is_file, mkdir, path_basename,
+                    path_dirname, rename, set_times, unlink, write_file }
+import ritzlib.os.env { env_get }
+import ritzlib.process { process_id }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_strview }
+import ritzlib.string { String, string_from, string_new, string_with_cap }
+import ritzlib.strview { StrView }
+import cryptosec.sha256 { Sha256 }
+
+# `$RITZ_CACHE_DIR`, as cas.py's `default_root` names it.
+const CACHE_DIR_ENV: StrView = "RITZ_CACHE_DIR"
+# 0644: what cas.py's artifacts and Python's `open(..., "a")` lock get.
+const FILE_MODE: i32 = 420
+# 0755: the store's own directories.
+const DIR_MODE: i32 = 493
+
+# Why a cache operation failed.
+pub enum CacheError
+    Io(Errno)                    # a file or directory operation failed
+    NoStoreRoot                  # neither RITZ_CACHE_DIR nor HOME is set
+    UnsupportedCompiler(StrView) # ritz0's fingerprint needs its front end
+
+impl CacheError
+    # One line a caller can print.
+    pub fn message(self: @CacheError) -> String
+        var out: String = string_new()
+        match *self
+            Io(e) =>
+                out.push_str("i/o error: ")
+                out.push_str(e.message())
+            NoStoreRoot =>
+                out.push_str("no cache directory: set RITZ_CACHE_DIR or HOME")
+            UnsupportedCompiler(name) =>
+                out.push_str("unsupported compiler: ")
+                out.push_str(name)
+        out
+
+# ============================================================================
+# SHA-256 and files
+# ============================================================================
+
+# The lowercase hex SHA-256 of `data`'s bytes.
+pub fn sha256_hex(data: StrView) -> String
+    var ctx: Sha256 = Sha256.new()
+    ctx.update(span_from_strview(data))
+    hex_digest(ctx.finish())
+
+# The lowercase hex of a 32-byte digest.
+pub fn hex_digest(digest: [32]u8) -> String
+    let digits: StrView = "0123456789abcdef"
+    var out: String = string_with_cap(64)
+    for b in digest
+        out.push(digits.get((b >> 4) as i64))
+        out.push(digits.get((b & 15) as i64))
+    out
+
+# The lowercase hex SHA-256 of the file at `path`.
+pub fn file_sha256(path: StrView) -> Result<String, CacheError>
+    match read_file(path)
+        Ok(text) => Ok(sha256_hex(text.as_view()))
+        Err(e) => Err(CacheError.Io(e))
+
+# ============================================================================
+# The store
+# ============================================================================
+
+# Immutable key -> file store, one per machine, shared with rz0.
+pub struct ArtifactStore
+    root: String
+
+impl ArtifactStore
+    # The store at `$RITZ_CACHE_DIR`, else `$HOME/.cache/ritz/cas`.
+    pub fn new() -> Result<ArtifactStore, CacheError>
+        match env_get(CACHE_DIR_ENV)
+            Some(v) => Ok(ArtifactStore { root: expand_home(v) })
+            None =>
+                match env_get("HOME")
+                    Some(h) =>
+                        var out: String = string_from(h)
+                        out.push_str("/.cache/ritz/cas")
+                        Ok(ArtifactStore { root: out })
+                    None => Err(CacheError.NoStoreRoot)
+
+    # The store at `root`.
+    pub fn with_root(root: StrView) -> ArtifactStore
+        ArtifactStore { root: string_from(root) }
+
+    pub fn root(self: @ArtifactStore) -> StrView
+        self.root.as_view()
+
+    # `objects/<key[:2]>/<key>.<ext>`.
+    pub fn path(self: @ArtifactStore, key: StrView, ext: StrView) -> String
+        var out: String = string_from(self.root.as_view())
+        out.push_str("/objects/")
+        out.push_str(key.take(2))
+        out.push(47)
+        out.push_str(key)
+        out.push(46)
+        out.push_str(ext)
+        out
+
+    # `meta/<key[:2]>/<key>.json`.
+    pub fn meta_path(self: @ArtifactStore, key: StrView) -> String
+        var out: String = string_from(self.root.as_view())
+        out.push_str("/meta/")
+        out.push_str(key.take(2))
+        out.push(47)
+        out.push_str(key)
+        out.push_str(".json")
+        out
+
+    # The per-key single-flight lock, a dotfile gc skips.
+    pub fn lock_path(self: @ArtifactStore, key: StrView) -> String
+        var out: String = string_from(self.root.as_view())
+        out.push_str("/objects/")
+        out.push_str(key.take(2))
+        out.push(47)
+        out.push(46)
+        out.push_str(key)
+        out.push_str(".lock")
+        out
+
+    # The stored artifact, or None. A hit refreshes its mtime for gc's
+    # least-recently-used order, as cas.py does.
+    pub fn get(self: @ArtifactStore, key: StrView, ext: StrView) -> Option<String>
+        let p: String = self.path(key, ext)
+        if not is_file(p.as_view())
+            return None
+        match set_times(p.as_view(), FileTime.Now, FileTime.Now)
+            Ok(_) => pass
+            Err(_) => pass
+        Some(p)
+
+    # Store a copy of the file at `src` under (key, ext), atomically.
+    pub fn put(self: @ArtifactStore, key: StrView, ext: StrView,
+               src: StrView) -> Result<(), CacheError>
+        let data: String = match read_file(src)
+            Ok(t) => t
+            Err(e) => return Err(CacheError.Io(e))
+        self.put_bytes(key, ext, data.as_view())
+
+    # Store `data` under (key, ext), atomically.
+    pub fn put_bytes(self: @ArtifactStore, key: StrView, ext: StrView,
+                     data: StrView) -> Result<(), CacheError>
+        let dst: String = self.path(key, ext)
+        atomic_write(dst.as_view(), data)
+
+    # Record what the key was built from, in `<key>.json`.
+    pub fn put_meta(self: @ArtifactStore, key: StrView,
+                    json: StrView) -> Result<(), CacheError>
+        let dst: String = self.meta_path(key)
+        atomic_write(dst.as_view(), json)
+
+    # Take the key's exclusive lock; the guard releases it when dropped.
+    pub fn lock(self: @ArtifactStore, key: StrView) -> Result<KeyLock, CacheError>
+        let p: String = self.lock_path(key)
+        mkdir_parents(path_dirname(p.as_view()))?
+        var fd: Fd = match fd_open(p.as_view(), O_RDWR | O_CREAT, FILE_MODE)
+            Ok(f) => f
+            Err(e) => return Err(CacheError.Io(e))
+        match fd.lock(LOCK_EX)
+            Ok(_) => pass
+            Err(e) =>
+                match fd.close()
+                    Ok(_) => pass
+                    Err(_) => pass
+                return Err(CacheError.Io(e))
+        Ok(KeyLock { fd: fd })
+
+# A held single-flight lock. Its drop closes the descriptor, releasing it.
+pub struct KeyLock
+    fd: Fd
+
+impl Drop for KeyLock
+    fn drop(self: @&KeyLock)
+        self.fd.close()
+
+# `$RITZ_CACHE_DIR`'s `~/` prefix, as Python's `Path.expanduser`.
+fn expand_home(v: StrView) -> String
+    if v.len > 1 and v.get(0) == 126 and v.get(1) == 47
+        match env_get("HOME")
+            Some(h) =>
+                var out: String = string_from(h)
+                out.push_str(v.skip(1))
+                out
+            None => string_from(v)
+    else
+        string_from(v)
+
+# Write `data` to a private temp file beside `dst` and rename it over `dst`.
+fn atomic_write(dst: StrView, data: StrView) -> Result<(), CacheError>
+    let dir: StrView = path_dirname(dst)
+    mkdir_parents(dir)?
+    var tmp: String = string_new()
+    tmp.push_str(dir)
+    tmp.push(47)
+    tmp.push(46)
+    tmp.push_str(path_basename(dst))
+    tmp.push(46)
+    tmp.push_i64(process_id() as i64)
+    tmp.push_str(".tmp")
+    match write_file(tmp.as_view(), data)
+        Ok(_) => pass
+        Err(e) => return Err(CacheError.Io(e))
+    match rename(tmp.as_view(), dst)
+        Ok(_) => Ok(())
+        Err(e) =>
+            match unlink(tmp.as_view())
+                Ok(_) => pass
+                Err(_) => pass
+            Err(CacheError.Io(e))
+
+# mkdir -p: every missing ancestor, then `path` itself. An existing directory
+# is success.
+fn mkdir_parents(path: StrView) -> Result<(), CacheError>
+    if path.len == 0 or is_dir(path)
+        return Ok(())
+    let parent: StrView = path_dirname(path)
+    if not parent.eq(path)
+        mkdir_parents(parent)?
+    match mkdir(path, DIR_MODE)
+        Ok(_) => Ok(())
+        Err(e) =>
+            if is_dir(path)
+                Ok(())
+            else
+                Err(CacheError.Io(e))
+
