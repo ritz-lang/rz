@@ -1,0 +1,456 @@
+# ritzlib/merge3.ritz - three-way line merge, matching `git merge-file`
+#
+#     let merged: MergeResult = merge3(base, ours, theirs,
+#                                      merge_options_default())
+#     let text: StrView = merged.text()
+#
+# The two sides are diffed against the common ancestor with ritzlib.xdiff, and
+# the resulting change runs are walked together exactly as git's xdiff does:
+# a change that ends before the other side's next one is taken verbatim,
+# changes covering the same ancestor lines merge cleanly when the replacement
+# text is identical, and everything else becomes a conflict. Conflicts are
+# refined against each other and near-touching ones are joined the way
+# `git merge-file` does by default, so the markers come out where git puts
+# them. The merge style selects `merge` (`<<<<<<<` / `=======` / `>>>>>>>`),
+# `diff3` (with the `|||||||` ancestor section) or `zdiff3` (a diff3 conflict
+# trimmed of the lines both sides share).
+#
+# The result owns its text, which stays valid as long as the result does.
+# Nothing here can fail: a line is a StrView into the caller's text, so the
+# three inputs must outlive the call but no copy of them is kept.
+
+import ritzlib.diff
+import ritzlib.gvec
+import ritzlib.merge3.text
+import ritzlib.option
+pub import ritzlib.merge3.options
+import ritzlib.span
+import ritzlib.string
+import ritzlib.strview
+import ritzlib.xdiff
+
+# The merged text and the number of conflict blocks it still contains.
+pub struct MergeResult
+    merged: String
+    conflicts: i64
+
+# What a merged hunk does: keep both sides marked, or take one (or both).
+enum HunkMode
+    Conflict
+    Ours
+    Theirs
+    Both
+
+# A maximally merged run of changes, in the coordinates of each side's
+# postimage and of the shared ancestor.
+struct MergeHunk
+    mode: HunkMode
+    base_start: i64
+    base_len: i64
+    ours_start: i64
+    ours_len: i64
+    theirs_start: i64
+    theirs_len: i64
+
+# One run of the ancestor's change list: ancestor lines
+# `base_start .. base_start + base_len` become this side's lines
+# `side_start .. side_start + side_len`.
+struct Change
+    base_start: i64
+    base_len: i64
+    side_start: i64
+    side_len: i64
+
+impl MergeResult
+    # The merged text. It lives as long as the result.
+    pub fn text(self: @MergeResult) -> StrView
+        self.merged.as_view()
+
+    # How many conflict blocks the merged text still contains; zero when a
+    # favor option resolved them all.
+    pub fn conflict_count(self: @MergeResult) -> i64
+        self.conflicts
+
+    # True when the merged text contains a conflict block.
+    pub fn has_conflicts(self: @MergeResult) -> bool
+        self.conflicts > 0
+
+# Merge `ours` and `theirs`, both derived from `base`, line by line. The
+# returned text owns its copy; the three inputs need not be kept.
+pub fn merge3(base: StrView, ours: StrView, theirs: StrView,
+              opts: MergeOptions) -> MergeResult
+    if ours.eq(base)
+        return MergeResult { merged: string_from(theirs), conflicts: 0 }
+    if theirs.eq(base)
+        return MergeResult { merged: string_from(ours), conflicts: 0 }
+    let base_lines: Vec<StrView> = split_lines(base)
+    let ours_lines: Vec<StrView> = split_lines(ours)
+    let theirs_lines: Vec<StrView> = split_lines(theirs)
+    let base_span: Span<StrView> = span_from_vec<StrView>(@base_lines)
+    let ours_span: Span<StrView> = span_from_vec<StrView>(@ours_lines)
+    let theirs_span: Span<StrView> = span_from_vec<StrView>(@theirs_lines)
+    let ours_changes: Vec<Change> = side_changes(base_span, ours_span)
+    let theirs_changes: Vec<Change> = side_changes(base_span, theirs_span)
+    let merged_hunks: Vec<MergeHunk> = merge_hunks(ours_span, theirs_span,
+                                                   base_span.len(),
+                                                   @ours_changes, @theirs_changes)
+    let hunks: Vec<MergeHunk> = apply_style(opts.style, ours_span, theirs_span,
+                                            merged_hunks)
+    let merged: String = render(base_span, ours_span, theirs_span, @hunks, @opts)
+    MergeResult { merged: merged, conflicts: conflict_count(@hunks, @opts) }
+
+# The change runs from `old_lines` to `new_lines`, in this module's shape.
+fn side_changes(old_lines: [StrView], new_lines: [StrView]) -> Vec<Change>
+    let runs: Vec<XChange> = changes<StrView>(old_lines, new_lines)
+    var out: Vec<Change> = vec_with_cap<Change>(runs.len())
+    for k in 0..runs.len()
+        let run: XChange = runs.get(k)
+        out.push(Change {
+            base_start: run.old_start(),
+            base_len: run.old_len(),
+            side_start: run.new_start(),
+            side_len: run.new_len(),
+        })
+    out
+
+# The style's extra passes over the merged hunks: git's default refines each
+# conflict and joins near-touching ones; zdiff3 trims shared lines; diff3
+# leaves them as they are.
+fn apply_style(style: MergeStyle, ours_lines: [StrView], theirs_lines: [StrView],
+               hunks: Vec<MergeHunk>) -> Vec<MergeHunk>
+    match style
+        MergeStyle.Diff3 => return hunks
+        MergeStyle.ZDiff3 => return trim_shared(ours_lines, theirs_lines, hunks)
+        MergeStyle.Merge => pass
+    let refined: Vec<MergeHunk> = refine_conflicts(ours_lines, theirs_lines, hunks)
+    simplify_conflicts(ours_lines, refined)
+
+# Walk the two sides' change runs together and produce the merged hunks.
+fn merge_hunks(ours_lines: [StrView], theirs_lines: [StrView], base_count: i64,
+               ours_changes: @Vec<Change>, theirs_changes: @Vec<Change>) -> Vec<MergeHunk>
+    var hunks: Vec<MergeHunk> = vec_new<MergeHunk>()
+    let ours_delta: i64 = ours_lines.len() - base_count
+    let theirs_delta: i64 = theirs_lines.len() - base_count
+    var i: i64 = 0
+    var j: i64 = 0
+    while i < ours_changes.len() and j < theirs_changes.len()
+        let o: Change = ours_changes.get(i)
+        let t: Change = theirs_changes.get(j)
+        if o.base_start + o.base_len < t.base_start
+            append_hunk(@&hunks, take_ours(o, t))
+            i += 1
+            continue
+        if t.base_start + t.base_len < o.base_start
+            append_hunk(@&hunks, take_theirs(o, t))
+            j += 1
+            continue
+        if not same_change(o, t, ours_lines, theirs_lines)
+            append_hunk(@&hunks, conflict_hunk(o, t))
+        let ours_end: i64 = o.base_start + o.base_len
+        let theirs_end: i64 = t.base_start + t.base_len
+        if ours_end >= theirs_end
+            j += 1
+        if theirs_end >= ours_end
+            i += 1
+    for k in i..ours_changes.len()
+        let o: Change = ours_changes.get(k)
+        append_hunk(@&hunks, MergeHunk {
+            mode: HunkMode.Ours,
+            base_start: o.base_start,
+            base_len: o.base_len,
+            ours_start: o.side_start,
+            ours_len: o.side_len,
+            theirs_start: o.base_start + theirs_delta,
+            theirs_len: o.base_len,
+        })
+    for k in j..theirs_changes.len()
+        let t: Change = theirs_changes.get(k)
+        append_hunk(@&hunks, MergeHunk {
+            mode: HunkMode.Theirs,
+            base_start: t.base_start,
+            base_len: t.base_len,
+            ours_start: t.base_start + ours_delta,
+            ours_len: t.base_len,
+            theirs_start: t.side_start,
+            theirs_len: t.side_len,
+        })
+    hunks
+
+# A change that ends before the other side's next one begins: take ours.
+fn take_ours(o: Change, t: Change) -> MergeHunk
+    MergeHunk {
+        mode: HunkMode.Ours,
+        base_start: o.base_start,
+        base_len: o.base_len,
+        ours_start: o.side_start,
+        ours_len: o.side_len,
+        theirs_start: t.side_start - t.base_start + o.base_start,
+        theirs_len: o.base_len,
+    }
+
+# A change of theirs that ends before ours begins: take theirs.
+fn take_theirs(o: Change, t: Change) -> MergeHunk
+    MergeHunk {
+        mode: HunkMode.Theirs,
+        base_start: t.base_start,
+        base_len: t.base_len,
+        ours_start: o.side_start - o.base_start + t.base_start,
+        ours_len: t.base_len,
+        theirs_start: t.side_start,
+        theirs_len: t.side_len,
+    }
+
+# The same change on both sides: same ancestor lines replaced by the same
+# lines, so one copy merges cleanly.
+fn same_change(o: Change, t: Change, ours_lines: [StrView],
+               theirs_lines: [StrView]) -> bool
+    if o.base_start != t.base_start or o.base_len != t.base_len or
+       o.side_len != t.side_len
+        return false
+    lines_equal(ours_lines, o.side_start, theirs_lines, t.side_start, o.side_len)
+
+# The union of two overlapping changes, which becomes a conflict block.
+fn conflict_hunk(o: Change, t: Change) -> MergeHunk
+    let off: i64 = o.base_start - t.base_start
+    let ffo: i64 = off + o.base_len - t.base_len
+    var base_start: i64 = o.base_start
+    var ours_start: i64 = o.side_start
+    var theirs_start: i64 = t.side_start
+    if off > 0
+        base_start -= off
+        ours_start -= off
+    else
+        theirs_start += off
+    var base_len: i64 = o.base_start + o.base_len - base_start
+    var ours_len: i64 = o.side_start + o.side_len - ours_start
+    var theirs_len: i64 = t.side_start + t.side_len - theirs_start
+    if ffo < 0
+        base_len -= ffo
+        ours_len -= ffo
+    else
+        theirs_len += ffo
+    MergeHunk {
+        mode: HunkMode.Conflict,
+        base_start: base_start,
+        base_len: base_len,
+        ours_start: ours_start,
+        ours_len: ours_len,
+        theirs_start: theirs_start,
+        theirs_len: theirs_len,
+    }
+
+# Add a hunk, extending the previous one when the two touch in either
+# postimage, as xdiff's merge list does.
+fn append_hunk(hunks: @&Vec<MergeHunk>, h: MergeHunk)
+    if hunks.len() > 0
+        let last_index: i64 = hunks.len() - 1
+        let last: MergeHunk = hunks.get(last_index)
+        let touches_ours: bool = h.ours_start <= last.ours_start + last.ours_len
+        let touches_theirs: bool = h.theirs_start <= last.theirs_start + last.theirs_len
+        if touches_ours or touches_theirs
+            var merged_mode: HunkMode = HunkMode.Conflict
+            if h.mode == last.mode
+                merged_mode = last.mode
+            let merged: MergeHunk = MergeHunk {
+                mode: merged_mode,
+                base_start: last.base_start,
+                base_len: h.base_start + h.base_len - last.base_start,
+                ours_start: last.ours_start,
+                ours_len: h.ours_start + h.ours_len - last.ours_start,
+                theirs_start: last.theirs_start,
+                theirs_len: h.theirs_start + h.theirs_len - last.theirs_start,
+            }
+            hunks.set(last_index, merged)
+            return
+    hunks.push(h)
+
+# True when the two line runs are byte-for-byte the same.
+fn lines_equal(a: [StrView], a_start: i64, b: [StrView], b_start: i64, n: i64) -> bool
+    for k in 0..n
+        if not a.get(a_start + k).eq(b.get(b_start + k))
+            return false
+    true
+
+# Split each conflict at the lines both sides share, so only the differing
+# lines are marked, as git's zealous merge does.
+fn refine_conflicts(ours_lines: [StrView], theirs_lines: [StrView],
+                    hunks: Vec<MergeHunk>) -> Vec<MergeHunk>
+    var out: Vec<MergeHunk> = vec_new<MergeHunk>()
+    for k in 0..hunks.len()
+        let m: MergeHunk = hunks.get(k)
+        if m.mode != HunkMode.Conflict or m.ours_len == 0 or m.theirs_len == 0
+            out.push(m)
+            continue
+        let subs: Vec<Change> = side_changes(
+            ours_lines.slice(m.ours_start, m.ours_start + m.ours_len),
+            theirs_lines.slice(m.theirs_start, m.theirs_start + m.theirs_len))
+        if subs.len() == 0
+            out.push(m)
+            continue
+        for s in 0..subs.len()
+            let sub: Change = subs.get(s)
+            out.push(MergeHunk {
+                mode: HunkMode.Conflict,
+                base_start: m.base_start,
+                base_len: sub.base_len,
+                ours_start: m.ours_start + sub.base_start,
+                ours_len: sub.base_len,
+                theirs_start: m.theirs_start + sub.side_start,
+                theirs_len: sub.side_len,
+            })
+    out
+
+# Trim the common leading and trailing lines from each conflict, leaving
+# only the lines that actually differ inside the markers.
+fn trim_shared(ours_lines: [StrView], theirs_lines: [StrView],
+               hunks: Vec<MergeHunk>) -> Vec<MergeHunk>
+    var out: Vec<MergeHunk> = vec_new<MergeHunk>()
+    for k in 0..hunks.len()
+        var m: MergeHunk = hunks.get(k)
+        if m.mode != HunkMode.Conflict
+            out.push(m)
+            continue
+        while m.ours_len > 0 and m.theirs_len > 0
+            if not ours_lines.get(m.ours_start).eq(theirs_lines.get(m.theirs_start))
+                break
+            m.ours_len -= 1
+            m.theirs_len -= 1
+            m.ours_start += 1
+            m.theirs_start += 1
+        while m.ours_len > 0 and m.theirs_len > 0
+            let a: StrView = ours_lines.get(m.ours_start + m.ours_len - 1)
+            let b: StrView = theirs_lines.get(m.theirs_start + m.theirs_len - 1)
+            if not a.eq(b)
+                break
+            m.ours_len -= 1
+            m.theirs_len -= 1
+        out.push(m)
+    out
+
+# Join conflicts separated by at most three unchanged lines, or by more when
+# those lines hold no letter or digit, as git's default zealous merge does.
+fn simplify_conflicts(ours_lines: [StrView], hunks: Vec<MergeHunk>) -> Vec<MergeHunk>
+    var out: Vec<MergeHunk> = vec_new<MergeHunk>()
+    var k: i64 = 0
+    while k < hunks.len()
+        var m: MergeHunk = hunks.get(k)
+        k += 1
+        loop
+            if k >= hunks.len()
+                break
+            let next: MergeHunk = hunks.get(k)
+            if m.mode != HunkMode.Conflict or next.mode != HunkMode.Conflict
+                break
+            let begin: i64 = m.ours_start + m.ours_len
+            let end: i64 = next.ours_start
+            if end - begin > 3 and
+               lines_contain_alnum(ours_lines, begin, end - begin)
+                break
+            m = join_conflicts(m, next)
+            k += 1
+        out.push(m)
+    out
+
+# One conflict spanning two that are close enough to show together.
+fn join_conflicts(m: MergeHunk, next: MergeHunk) -> MergeHunk
+    MergeHunk {
+        mode: HunkMode.Conflict,
+        base_start: m.base_start,
+        base_len: m.base_len,
+        ours_start: m.ours_start,
+        ours_len: next.ours_start + next.ours_len - m.ours_start,
+        theirs_start: m.theirs_start,
+        theirs_len: next.theirs_start + next.theirs_len - m.theirs_start,
+    }
+
+# True when any of `count` lines from `start` holds an ASCII letter or digit.
+fn lines_contain_alnum(lines: [StrView], start: i64, count: i64) -> bool
+    for k in 0..count
+        let line: StrView = lines.get(start + k)
+        for j in 0..line.len
+            if is_alnum(line.get(j))
+                return true
+    false
+
+fn is_alnum(c: u8) -> bool
+    let letter: bool = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z')
+    letter or (c >= '0' and c <= '9')
+
+# The conflict blocks that remain once a favor option has had its say.
+fn conflict_count(hunks: @Vec<MergeHunk>, opts: @MergeOptions) -> i64
+    match opts.favor
+        Some(_) => return 0
+        None => pass
+    var n: i64 = 0
+    for k in 0..hunks.len()
+        if hunks.get(k).mode == HunkMode.Conflict
+            n += 1
+    n
+
+# Write the merged text from the hunks: unchanged runs come from our
+# postimage, each hunk adds its change or its conflict block, and a favor
+# option replaces a conflict with one side or both.
+fn render(base_lines: [StrView], ours_lines: [StrView], theirs_lines: [StrView],
+          hunks: @Vec<MergeHunk>, opts: @MergeOptions) -> String
+    var out: String = string_new()
+    var marker_size: i64 = opts.marker_size
+    if marker_size <= 0
+        marker_size = DEFAULT_MARKER_SIZE
+    let favored: Option<HunkMode> = favor_mode_of(opts.favor)
+    var pos: i64 = 0
+    for k in 0..hunks.len()
+        let m: MergeHunk = hunks.get(k)
+        var mode: HunkMode = m.mode
+        if mode == HunkMode.Conflict
+            match favored
+                Some(f) => mode = f
+                None => pass
+        if mode == HunkMode.Conflict
+            copy_lines(@&out, ours_lines, pos, m.ours_start - pos)
+            render_conflict(@&out, base_lines, ours_lines, theirs_lines, m, opts,
+                            marker_size)
+            pos = m.ours_start + m.ours_len
+            continue
+        copy_lines(@&out, ours_lines, pos, m.ours_start - pos)
+        render_take(@&out, base_lines, ours_lines, theirs_lines, m, mode)
+        pos = m.ours_start + m.ours_len
+    copy_lines(@&out, ours_lines, pos, ours_lines.len() - pos)
+    out
+
+# The mode a favor option gives a conflict; None when conflicts stay.
+fn favor_mode_of(favor: Option<MergeFavor>) -> Option<HunkMode>
+    match favor
+        Some(f) =>
+            match f
+                MergeFavor.Ours => Some(HunkMode.Ours)
+                MergeFavor.Theirs => Some(HunkMode.Theirs)
+                MergeFavor.Union => Some(HunkMode.Both)
+        None => None
+
+# One conflict block: the marker lines and the two (or three) sides.
+fn render_conflict(out: @&String, base_lines: [StrView], ours_lines: [StrView],
+                   theirs_lines: [StrView], m: MergeHunk, opts: @MergeOptions,
+                   marker_size: i64)
+    let needs_cr: bool = text_needs_cr(ours_lines, theirs_lines, base_lines,
+                                      m.ours_start, m.theirs_start)
+    push_marker(out, '<', marker_size, opts.ours_label, needs_cr)
+    copy_side(out, ours_lines, m.ours_start, m.ours_len, needs_cr, true)
+    if opts.style != MergeStyle.Merge
+        push_marker(out, '|', marker_size, opts.base_label, needs_cr)
+        copy_side(out, base_lines, m.base_start, m.base_len, needs_cr, true)
+    push_marker(out, '=', marker_size, None, needs_cr)
+    copy_side(out, theirs_lines, m.theirs_start, m.theirs_len, needs_cr, true)
+    push_marker(out, '>', marker_size, opts.theirs_label, needs_cr)
+
+# A resolved change: our side, their side, or both, with a newline between
+# them for a union.
+fn render_take(out: @&String, base_lines: [StrView], ours_lines: [StrView],
+               theirs_lines: [StrView], m: MergeHunk, mode: HunkMode)
+    let take_ours: bool = mode == HunkMode.Ours or mode == HunkMode.Both
+    let take_theirs: bool = mode == HunkMode.Theirs or mode == HunkMode.Both
+    let needs_cr: bool = text_needs_cr(ours_lines, theirs_lines, base_lines,
+                                      m.ours_start, m.theirs_start)
+    if take_ours
+        copy_side(out, ours_lines, m.ours_start, m.ours_len, needs_cr, take_theirs)
+    if take_theirs
+        copy_side(out, theirs_lines, m.theirs_start, m.theirs_len, false, false)

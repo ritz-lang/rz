@@ -66,6 +66,9 @@ EXTERNAL_DIRS = ("", "tools", "scripts")
 # with the reason it stays.  An entry that gains a production importer is
 # reported, so this list cannot outlive its reasons.
 RITZLIB_ALLOWLIST = {
+    "merge3.ritz": "the three-way line merge (AGAST #5296) for Deckard's DM4 "
+                   "merging (epic #5191); its first production importer lands "
+                   "with Deckard, and the ritzlib tests exercise it now",
     "fmt/line.ritz": "LineBuf, a public format_into sink for building a line "
                      "piecewise; #5054 made plain print write once, so only its "
                      "test and docs name it now",

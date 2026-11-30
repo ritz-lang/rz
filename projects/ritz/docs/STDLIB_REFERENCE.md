@@ -1575,6 +1575,91 @@ fn test_diff_example() -> i32
 
 ---
 
+### xdiff
+
+**Module**: `ritzlib.xdiff`
+
+`changes(old, new)` is the change list `git merge-file` walks: xdiff's own
+preprocessing (lines with no counterpart are marked changed before the
+split), its tie-breaking among equally short scripts, and its group slide.
+`ritzlib.diff` gives the script the unified formatter shows; the two agree on
+the edit distance but not always on which repeated lines pair up, and a
+three-way merge's conflicts depend on that pick. `ritzlib.merge3` uses this
+list.
+
+```ritz
+import ritzlib.gvec
+import ritzlib.span
+import ritzlib.xdiff
+
+[[test]]
+fn test_xdiff_example() -> i32
+    var old: Vec<i64> = vec_new<i64>()
+    old.push(1)
+    old.push(2)
+    var new: Vec<i64> = vec_new<i64>()
+    new.push(1)
+    new.push(3)
+    let runs: Vec<XChange> = changes<i64>(span_from_vec<i64>(@old),
+                                          span_from_vec<i64>(@new))
+    assert runs.len() == 1
+    assert runs.get(0).old_len() == 1
+    0
+```
+
+| Item | Signature | Description |
+|------|-----------|-------------|
+| `changes<T: Eq + Hash>` | `fn(old: [T], new: [T]) -> Vec<XChange>` | xdiff's runs turning `old` into `new` |
+| `XChange.old_start()`, `old_len()` | `fn() -> i64` | The run's span in the old file |
+| `XChange.new_start()`, `new_len()` | `fn() -> i64` | Its span in the new file |
+
+---
+
+### merge3
+
+**Module**: `ritzlib.merge3`
+
+`merge3(base, ours, theirs, opts)` merges two lines of development from a
+common ancestor, line by line. It reproduces `git merge-file`: both sides
+are diffed against the ancestor with xdiff's own split, a change that ends
+before the other side's next one is taken whole, the same change on both
+sides is taken once, and anything overlapping becomes a conflict block.
+Conflicts are refined against each other and near-touching ones are joined
+exactly as git does by default.
+
+`MergeOptions` selects the conflict style (`Merge`, `Diff3` with the
+ancestor section, or `ZDiff3` with the shared lines trimmed), a favor
+(`Ours`, `Theirs`, `Union`) instead of markers, the marker width and the
+three labels. `MergeResult` owns the merged text and reports how many
+conflict blocks remain; nothing in the merge can fail.
+
+```ritz
+import ritzlib.merge3
+
+[[test]]
+fn test_merge3_example() -> i32
+    let result: MergeResult = merge3("a\nb\nc\n", "a\nours\nc\n",
+                                     "a\ntheirs\nc\n",
+                                     merge_options_default())
+    assert result.has_conflicts()
+    assert result.conflict_count() == 1
+    0
+```
+
+| Item | Signature | Description |
+|------|-----------|-------------|
+| `merge3` | `fn(base: StrView, ours: StrView, theirs: StrView, opts: MergeOptions) -> MergeResult` | Three-way line merge, git's semantics |
+| `merge_options_default()` | `fn() -> MergeOptions` | Merge style, seven-byte markers, no labels, conflicts kept |
+| `MergeOptions.set_style` | `fn(@&MergeOptions, style: MergeStyle)` | `Merge`, `Diff3` or `ZDiff3` |
+| `MergeOptions.set_favor` | `fn(@&MergeOptions, favor: MergeFavor)` | Resolve conflicts to `Ours`, `Theirs` or `Union` |
+| `MergeOptions.set_marker_size` | `fn(@&MergeOptions, size: i64)` | Marker width; zero or less uses 7 |
+| `MergeOptions.set_labels` | `fn(@&MergeOptions, ours, base, theirs: StrView)` | The text after each marker |
+| `MergeResult.text()` | `fn() -> StrView` | The merged text, owned by the result |
+| `MergeResult.conflict_count()`, `has_conflicts()` | `fn() -> i64`, `fn() -> bool` | Conflict blocks left in it |
+| `DEFAULT_MARKER_SIZE` | `const i64 = 7` | git's marker width |
+
+---
+
 ### heap
 
 **Module**: `ritzlib.heap`

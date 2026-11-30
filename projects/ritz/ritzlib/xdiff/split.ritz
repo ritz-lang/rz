@@ -1,0 +1,326 @@
+# ritzlib/xdiff/split.ritz - xdiff's split: git's tie-breaking among short scripts
+#
+# The changed-line marks xdiff's `xdl_recs_cmp` produces, including its snake
+# and furthest-reaching heuristics. `xdiff.changes` preprocesses the two files
+# and hands only the records that can match here; this module splits them.
+
+import ritzlib.gvec
+import ritzlib.hash
+
+fn split_items_eq<T: Eq>(a: [T], i: i64, b: [T], j: i64) -> bool
+    let x: T = a.get(i)
+    let y: T = b.get(j)
+    x.equals(@y)
+
+# One changed flag per line of each effective input.
+pub struct SplitFlags
+    old: Vec<i64>
+    new: Vec<i64>
+
+impl SplitFlags
+    # Whether old line `i` is changed.
+    pub fn old_changed(self: @SplitFlags, i: i64) -> bool
+        self.old.get(i) != 0
+
+    # Whether new line `i` is changed.
+    pub fn new_changed(self: @SplitFlags, i: i64) -> bool
+        self.new.get(i) != 0
+
+# Mark the lines of `a` and `b` that no common run covers, using xdiff's
+# split. The two are the effective records after common ends and unmatched
+# lines are removed, so the caller re-maps the marks to its own positions.
+pub fn mark_changes<T: Eq>(a: [T], b: [T]) -> SplitFlags
+    let shift: i64 = b.len() + 2
+    let size: i64 = a.len() + b.len() + 4
+    var forward: Vec<i64> = vec_zeroed<i64>(size)
+    var backward: Vec<i64> = vec_zeroed<i64>(size)
+    var old_changed: Vec<i64> = vec_zeroed<i64>(a.len())
+    var new_changed: Vec<i64> = vec_zeroed<i64>(b.len())
+    var mxcost: i64 = bogosqrt(a.len() + b.len() + 3)
+    if mxcost < XDL_MAX_COST_MIN
+        mxcost = XDL_MAX_COST_MIN
+    xdl_recs_cmp<T>(a, b, 0, a.len(), 0, b.len(), @&forward, @&backward,
+                    false, shift, mxcost, @&old_changed, @&new_changed)
+    SplitFlags { old: old_changed, new: new_changed }
+
+# ============================================================================
+# The split: xdiff's own tie-breaking among equally short scripts
+# ============================================================================
+
+# A run this long counts as a snake, the heuristics start above this edit
+# cost, the cost never drops below this, and a candidate must beat the cost
+# by this factor (xdiffi.c's XDL_SNAKE_CNT and friends).
+const XDL_SNAKE_COUNT: i64 = 20
+const XDL_HEUR_MIN_COST: i64 = 256
+const XDL_MAX_COST_MIN: i64 = 256
+const XDL_K_HEUR: i64 = 4
+
+# The furthest-reaching index, standing in for "no path yet".
+const XDL_LINE_MAX: i64 = 0x7FFFFFFFFFFFFFFF
+
+# One split point: the middle snake from (i1, i2) and which side is minimal.
+struct XdlSplit
+    i1: i64
+    i2: i64
+    min_lo: bool
+    min_hi: bool
+
+# xdiff's integer square root, which sizes the split's edit-cost limit.
+# xdiff's integer square root, which sizes the edit-cost limit. Also used
+# by the preprocessing in `xdiff` to pick its equal-limit.
+pub fn bogosqrt(n: i64) -> i64
+    var root: i64 = 1
+    var rest: i64 = n
+    while rest > 0
+        rest = rest >> 2
+        root = root << 1
+    root
+
+# Mark every line of a[off1..lim1] and b[off2..lim2] that no common run
+# covers, splitting the box with `xdl_split`, as xdiff's `xdl_recs_cmp` does.
+# The boxes share the forward and backward diagonal vectors, indexed from
+# `shift` so a diagonal number can be negative.
+fn xdl_recs_cmp<T: Eq>(a: [T], b: [T], off1: i64, lim1: i64, off2: i64, lim2: i64,
+                       forward: @&Vec<i64>, backward: @&Vec<i64>, need_min: bool,
+                       shift: i64, mxcost: i64,
+                       old_changed: @&Vec<i64>, new_changed: @&Vec<i64>)
+    var lo1: i64 = off1
+    var lo2: i64 = off2
+    var hi1: i64 = lim1
+    var hi2: i64 = lim2
+    while lo1 < hi1 and lo2 < hi2 and split_items_eq<T>(a, lo1, b, lo2)
+        lo1 += 1
+        lo2 += 1
+    while lo1 < hi1 and lo2 < hi2 and split_items_eq<T>(a, hi1 - 1, b, hi2 - 1)
+        hi1 -= 1
+        hi2 -= 1
+    if lo1 == hi1
+        for k in lo2..hi2
+            new_changed.set(k, 1)
+    else if lo2 == hi2
+        for k in lo1..hi1
+            old_changed.set(k, 1)
+    else
+        var split: XdlSplit = XdlSplit { i1: 0, i2: 0, min_lo: false, min_hi: false }
+        xdl_split<T>(a, lo1, hi1, b, lo2, hi2, forward, backward, need_min,
+                     shift, mxcost, @&split)
+        xdl_recs_cmp<T>(a, b, lo1, split.i1, lo2, split.i2, forward, backward,
+                        split.min_lo, shift, mxcost, old_changed, new_changed)
+        xdl_recs_cmp<T>(a, b, split.i1, hi1, split.i2, hi2, forward, backward,
+                        split.min_hi, shift, mxcost, old_changed, new_changed)
+
+# xdiff's `xdl_split`: extend the forward and backward paths one edit at a
+# time until they meet, recording where. When finding a minimal script would
+# cost too much, the snake and furthest-reaching heuristics cut the search
+# short exactly as git does, so the script is the one git builds.
+fn xdl_split<T: Eq>(a: [T], off1: i64, lim1: i64, b: [T], off2: i64, lim2: i64,
+                    forward: @&Vec<i64>, backward: @&Vec<i64>, need_min: bool,
+                    shift: i64, mxcost: i64, split: @&XdlSplit)
+    let dmin: i64 = off1 - lim2
+    let dmax: i64 = lim1 - off2
+    let fmid: i64 = off1 - off2
+    let bmid: i64 = lim1 - lim2
+    var odd: bool = false
+    if ((fmid - bmid) & 1) != 0
+        odd = true
+    var fmin: i64 = fmid
+    var fmax: i64 = fmid
+    var bmin: i64 = bmid
+    var bmax: i64 = bmid
+    forward.set(fmid + shift, off1)
+    backward.set(bmid + shift, lim1)
+    var ec: i64 = 1
+    loop
+        var got_snake: bool = false
+        if fmin > dmin
+            fmin -= 1
+            forward.set(fmin - 1 + shift, -1)
+        else
+            fmin += 1
+        if fmax < dmax
+            fmax += 1
+            forward.set(fmax + 1 + shift, -1)
+        else
+            fmax -= 1
+        var d: i64 = fmax
+        while d >= fmin
+            var i1: i64
+            if forward.get(d - 1 + shift) >= forward.get(d + 1 + shift)
+                i1 = forward.get(d - 1 + shift) + 1
+            else
+                i1 = forward.get(d + 1 + shift)
+            let prev1: i64 = i1
+            var i2: i64 = i1 - d
+            while i1 < lim1 and i2 < lim2 and split_items_eq<T>(a, i1, b, i2)
+                i1 += 1
+                i2 += 1
+            if i1 - prev1 > XDL_SNAKE_COUNT
+                got_snake = true
+            forward.set(d + shift, i1)
+            if odd and bmin <= d and d <= bmax and backward.get(d + shift) <= i1
+                split.i1 = i1
+                split.i2 = i2
+                split.min_lo = true
+                split.min_hi = true
+                return
+            d -= 2
+        if bmin > dmin
+            bmin -= 1
+            backward.set(bmin - 1 + shift, XDL_LINE_MAX)
+        else
+            bmin += 1
+        if bmax < dmax
+            bmax += 1
+            backward.set(bmax + 1 + shift, XDL_LINE_MAX)
+        else
+            bmax -= 1
+        d = bmax
+        while d >= bmin
+            var i1: i64
+            if backward.get(d - 1 + shift) < backward.get(d + 1 + shift)
+                i1 = backward.get(d - 1 + shift)
+            else
+                i1 = backward.get(d + 1 + shift) - 1
+            let prev1: i64 = i1
+            var i2: i64 = i1 - d
+            while i1 > off1 and i2 > off2 and split_items_eq<T>(a, i1 - 1, b, i2 - 1)
+                i1 -= 1
+                i2 -= 1
+            if prev1 - i1 > XDL_SNAKE_COUNT
+                got_snake = true
+            backward.set(d + shift, i1)
+            if not odd and fmin <= d and d <= fmax and i1 <= forward.get(d + shift)
+                split.i1 = i1
+                split.i2 = i2
+                split.min_lo = true
+                split.min_hi = true
+                return
+            d -= 2
+        if need_min
+            ec += 1
+            continue
+        if got_snake and ec > XDL_HEUR_MIN_COST
+            if forward_snake(a, off1, lim1, b, off2, lim2, forward,
+                             shift, ec, fmin, fmax, split)
+                return
+            if backward_snake(a, off1, lim1, b, off2, lim2, backward,
+                              shift, ec, bmin, bmax, split)
+                return
+        if ec >= mxcost
+            furthest_reaching(off1, lim1, off2, lim2, forward, backward,
+                              shift, fmin, fmax, bmin, bmax, split)
+            return
+        ec += 1
+
+# xdiff's forward snake heuristic: from the forward diagonals, the path that
+# has advanced furthest past the box corner is worth splitting at if it has a
+# snake of its own. Sets `split` and returns true when it finds one.
+fn forward_snake<T: Eq>(a: [T], off1: i64, lim1: i64, b: [T], off2: i64, lim2: i64,
+                        forward: @&Vec<i64>, shift: i64,
+                        ec: i64, fmin: i64, fmax: i64, split: @&XdlSplit) -> bool
+    let fmid: i64 = off1 - off2
+    var best: i64 = 0
+    var d: i64 = fmax
+    while d >= fmin
+        var dd: i64 = d - fmid
+        if d <= fmid
+            dd = fmid - d
+        let i1: i64 = forward.get(d + shift)
+        let i2: i64 = i1 - d
+        let v: i64 = (i1 - off1) + (i2 - off2) - dd
+        if v > XDL_K_HEUR * ec and v > best and
+           off1 + XDL_SNAKE_COUNT <= i1 and i1 < lim1 and
+           off2 + XDL_SNAKE_COUNT <= i2 and i2 < lim2
+            var k: i64 = 1
+            while split_items_eq<T>(a, i1 - k, b, i2 - k)
+                if k == XDL_SNAKE_COUNT
+                    best = v
+                    split.i1 = i1
+                    split.i2 = i2
+                    break
+                k += 1
+        d -= 2
+    if best > 0
+        split.min_lo = true
+        split.min_hi = false
+        return true
+    false
+
+# xdiff's backward snake heuristic, the mirror of `forward_snake`.
+fn backward_snake<T: Eq>(a: [T], off1: i64, lim1: i64, b: [T], off2: i64, lim2: i64,
+                         backward: @&Vec<i64>, shift: i64,
+                         ec: i64, bmin: i64, bmax: i64, split: @&XdlSplit) -> bool
+    let bmid: i64 = lim1 - lim2
+    var best: i64 = 0
+    var d: i64 = bmax
+    while d >= bmin
+        var dd: i64 = d - bmid
+        if d <= bmid
+            dd = bmid - d
+        let i1: i64 = backward.get(d + shift)
+        let i2: i64 = i1 - d
+        let v: i64 = (lim1 - i1) + (lim2 - i2) - dd
+        if v > XDL_K_HEUR * ec and v > best and
+           off1 < i1 and i1 <= lim1 - XDL_SNAKE_COUNT and
+           off2 < i2 and i2 <= lim2 - XDL_SNAKE_COUNT
+            var k: i64 = 0
+            while split_items_eq<T>(a, i1 + k, b, i2 + k)
+                if k == XDL_SNAKE_COUNT - 1
+                    best = v
+                    split.i1 = i1
+                    split.i2 = i2
+                    break
+                k += 1
+        d -= 2
+    if best > 0
+        split.min_lo = false
+        split.min_hi = true
+        return true
+    false
+
+# The furthest-reaching split xdiff uses once the cost limit is hit.
+fn furthest_reaching(off1: i64, lim1: i64, off2: i64, lim2: i64,
+                     forward: @&Vec<i64>, backward: @&Vec<i64>, shift: i64,
+                     fmin: i64, fmax: i64, bmin: i64, bmax: i64,
+                     split: @&XdlSplit)
+    var fbest: i64 = -1
+    var fbest1: i64 = -1
+    var d: i64 = fmax
+    while d >= fmin
+        var i1: i64 = forward.get(d + shift)
+        if i1 > lim1
+            i1 = lim1
+        var i2: i64 = i1 - d
+        if lim2 < i2
+            i1 = lim2 + d
+            i2 = lim2
+        if fbest < i1 + i2
+            fbest = i1 + i2
+            fbest1 = i1
+        d -= 2
+    var bbest: i64 = XDL_LINE_MAX
+    var bbest1: i64 = XDL_LINE_MAX
+    d = bmax
+    while d >= bmin
+        var i1: i64 = backward.get(d + shift)
+        if i1 < off1
+            i1 = off1
+        var i2: i64 = i1 - d
+        if i2 < off2
+            i1 = off2 + d
+            i2 = off2
+        if i1 + i2 < bbest
+            bbest = i1 + i2
+            bbest1 = i1
+        d -= 2
+    if (lim1 + lim2) - bbest < fbest - (off1 + off2)
+        split.i1 = fbest1
+        split.i2 = fbest - fbest1
+        split.min_lo = true
+        split.min_hi = false
+    else
+        split.i1 = bbest1
+        split.i2 = bbest - bbest1
+        split.min_lo = false
+        split.min_hi = true
+
