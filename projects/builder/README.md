@@ -420,6 +420,10 @@ The standard library modules include `tomllib`, `shutil`, `tempfile`,
 lacks those, so the runtime installs `python3-minimal` plus
 `libpython3.13-stdlib` (Python 3.13; rz0 needs ≥ 3.11 for `tomllib`).
 
+`test.sh`'s `rz build --all` links `prism_vk` with `-lvulkan`, so the runtime
+also installs the loader (`libvulkan1`) and symlinks its `libvulkan.so`;
+`-lvulkan` resolves that name, and only the 37 MB `-dev` package ships it.
+
 A build never imports pytest, but a package's `test.sh` may: rllvm's and
 razm's run `python3 -m pytest` (AGAST #4847). The bootstrap stage installs
 CI's pinned pytest (`requirements.lock`) and its pure-Python dependencies
@@ -566,6 +570,7 @@ plus this directory:
 |---|---|
 | `debian:trixie-slim` | 88 MB |
 | Python 3.13 (`python3-minimal` + `libpython3.13-stdlib`) | 31 MB |
+| Vulkan loader (`libvulkan1`, symlinked as `libvulkan.so`) | 0.6 MB |
 | Native tools + `ldd` closure | 243 MB, of which libLLVM 140 MB, libclang-cpp 61 MB, libz3 28 MB (libLLVM needs it), clang/lld/llvm-ar 6 MB, binutils ~4 MB |
 | `/rz`: rz, Python modules, Ritz sources, ritz1_selfhosted (2.5 MB) | 9.6 MB |
 

@@ -20,8 +20,8 @@
 #   bootstrap  ritz0 -> ritz1 -> ritz1_selfhosted, the stage 2 == stage 3
 #              check, then the runtime tree (ritzlib and ritzunit packed)
 #              and the native tools staged.
-#   runtime    the base image + Python's standard library + those two.
-#              The default target, and the image.
+#   runtime    the base image + Python's standard library + the Vulkan
+#              loader + those two. The default target, and the image.
 #
 # projects/builder/README.md has the survey behind every choice here.
 
@@ -98,8 +98,12 @@ ARG RITZ1_SHA256
 ARG DEBIAN_FRONTEND=noninteractive
 # python3-minimal alone lacks tomllib, shutil, tempfile and concurrent.futures,
 # which rz imports; libpython3.13-stdlib is the rest of the standard library.
+# libvulkan1: test.sh's `rz build --all` links prism_vk with -lvulkan, and the
+# base image has no loader. The link resolves `libvulkan.so`, which only the
+# 37 MB -dev package ships; the runtime's `.so.1` plus this symlink is 0.6 MB.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends python3-minimal libpython3.13-stdlib \
+ && apt-get install -y --no-install-recommends python3-minimal libpython3.13-stdlib libvulkan1 \
+ && ln -s libvulkan.so.1 /usr/lib/x86_64-linux-gnu/libvulkan.so \
  && rm -rf /var/lib/apt/lists/* /var/cache/apt/* /var/log/apt /var/log/dpkg.log
 COPY --from=bootstrap /toolchain/ /
 COPY --from=bootstrap /stage/ /rz/
