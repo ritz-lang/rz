@@ -1,0 +1,654 @@
+# deckard's pack reader tests: a real git pack, its deltas, and hostile bytes.
+#
+# `ofs.pack` and `ref.pack` were written by git 2.53.0 for the same 73-object
+# history (see test/fixtures/pack/README.md): the first names each delta base
+# by offset, the second by object id, and both carry chains three deep. Each
+# manifest is `git verify-pack -v`'s object list and `objects/<id>.bin` is
+# `git cat-file <type> <id>`, so a body that reads back differently from git's
+# own bytes fails.
+
+import ritzlib.fs { file_size, read_file, unlink, write_file }
+import ritzlib.gvec { Vec, vec_new, vec_with_cap }
+import ritzlib.option { Option }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { SplitPair, StrView }
+import ritzlib.testlib { sandbox_path }
+
+import cryptosec.sha1 { sha1_plain }
+import squeeze.compress { Level, zlib_encode }
+
+import lib.object.id { HashKind, ObjectId }
+import lib.odb.store { ObjectBuf }
+import lib.pack.reader { PackEntry, PackError, PackFile }
+
+const OFS_PACK: StrView = "test/fixtures/pack/ofs.pack"
+const OFS_MANIFEST: StrView = "test/fixtures/pack/ofs.manifest"
+const REF_PACK: StrView = "test/fixtures/pack/ref.pack"
+const REF_MANIFEST: StrView = "test/fixtures/pack/ref.manifest"
+const OBJECTS_DIR: StrView = "test/fixtures/pack/objects/"
+
+const PACK_OBJECT_COUNT: i64 = 73
+const PACK_HEADER_LEN: i64 = 12
+const SHA1_LEN: i64 = 20
+
+# A deterministic byte source: xorshift64, so a failure can be reproduced.
+struct Rng
+    state: u64
+
+fn rng_new(seed: u64) -> Rng
+    Rng { state: seed }
+
+impl Rng
+    fn next(self: @&Rng) -> u64
+        var x: u64 = self.state
+        x = x ^ (x << 13)
+        x = x ^ (x >> 7)
+        x = x ^ (x << 17)
+        self.state = x
+        x
+
+[[test_helper]]
+fn bytes_eq(a: [u8], b: [u8]) -> bool
+    if a.len != b.len
+        return false
+    for i in 0..a.len
+        if a.get(i) != b.get(i)
+            return false
+    true
+
+[[test_helper]]
+fn read_bytes(path: StrView) -> Vec<u8>
+    match read_file(path)
+        Ok(text) =>
+            let raw: [u8] = text.as_view().as_bytes()
+            var out: Vec<u8> = vec_with_cap<u8>(raw.len)
+            out.push_span(raw)
+            out
+        Err(_) =>
+            assert false, "the fixture is readable"
+            pass
+            vec_new<u8>()
+
+# Split `line` on single spaces, keeping each non-empty word in order.
+fn split_words(line: StrView, out: @&Vec<StrView>)
+    var rest: StrView = line.trim()
+    while not rest.is_empty()
+        match rest.split_once(' ')
+            Some(pair) =>
+                if not pair.before.is_empty()
+                    out.push(pair.before)
+                rest = pair.after.trim_start()
+            None =>
+                out.push(rest)
+                rest = ""
+
+[[test_helper]]
+fn load_entries(path: StrView) -> Vec<PackEntry>
+    let text: String = match read_file(path)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the manifest is readable"
+            pass
+            string_new()
+    var entries: Vec<PackEntry> = vec_new<PackEntry>()
+    var rest: StrView = text.as_view()
+    while not rest.trim().is_empty()
+        let pair: Option<SplitPair> = rest.split_once('\n')
+        let line: StrView = match pair
+            Some(p) => p.before
+            None => rest
+        rest = match pair
+            Some(p) => p.after
+            None => ""
+        var words: Vec<StrView> = vec_new<StrView>()
+        split_words(line, @&words)
+        if words.len >= 3
+            let id_text: StrView = words.get(0)
+            let id: ObjectId = match ObjectId.parse(id_text)
+                Ok(value) => value
+                Err(_) =>
+                    assert false, "the manifest names an object id"
+                    pass
+                    ObjectId.Sha1([0; 20])
+            let offset: i64 = words.get(2).parse_i64().unwrap_or(0 - 1)
+            assert offset >= 0, "the manifest names an offset"
+            entries.push(PackEntry.new(id, offset))
+    entries
+
+fn clone_entries(entries: @Vec<PackEntry>) -> Vec<PackEntry>
+    var out: Vec<PackEntry> = vec_with_cap<PackEntry>(entries.len)
+    for i in 0..entries.len
+        out.push(entries.get(i))
+    out
+
+[[test_helper]]
+fn expected_body(id: ObjectId) -> Vec<u8>
+    let hex: String = id.to_hex()
+    var path: String = string_from(OBJECTS_DIR)
+    path.push_str(hex.as_view())
+    path.push_str(".bin")
+    read_bytes(path.as_view())
+
+# Every object in the pack, opened from a manifest, reads back as the bytes
+# git stored and hashes to the id the manifest names.
+[[test_helper]]
+fn pack_reads_every_object(pack_path: StrView, manifest: StrView) -> bool
+    let entries: Vec<PackEntry> = load_entries(manifest)
+    var pack: PackFile = match PackFile.open(pack_path, HashKind.Sha1, entries)
+        Ok(value) => value
+        Err(_) => return false
+    if pack.count() != PACK_OBJECT_COUNT
+        return false
+    var buf: ObjectBuf = ObjectBuf.new()
+    var list: [PackEntry] = pack.entries()
+    if list.len != PACK_OBJECT_COUNT
+        return false
+    for i in 0..list.len
+        let entry: PackEntry = list.get(i)
+        if not pack.contains(entry.id())
+            return false
+        match pack.get(entry.id(), @&buf)
+            Ok(obj) =>
+                if not bytes_eq(obj.body(), expected_body(entry.id()).as_view().as_bytes())
+                    return false
+            Err(_) =>
+                return false
+    true
+
+[[test]]
+fn test_ofs_pack_reads_every_object() -> i32
+    assert pack_reads_every_object(OFS_PACK, OFS_MANIFEST), "every OFS-delta object matches git"
+    0
+
+[[test]]
+fn test_ref_pack_reads_every_object() -> i32
+    assert pack_reads_every_object(REF_PACK, REF_MANIFEST), "every REF-delta object matches git"
+    0
+
+[[test]]
+fn test_pack_count_and_contains() -> i32
+    var pack: PackFile = match PackFile.open(OFS_PACK, HashKind.Sha1, load_entries(OFS_MANIFEST))
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the fixture pack opens"
+            pass
+            return 1
+    assert pack.count() == PACK_OBJECT_COUNT, "the header's object count"
+    let entries: [PackEntry] = pack.entries()
+    assert entries.len == PACK_OBJECT_COUNT, "the index table's length"
+    let first: ObjectId = entries.get(0).id()
+    assert pack.contains(first), "the first object is present"
+    assert not pack.contains(zero_id()), "a made-up id is absent"
+    0
+
+[[test]]
+fn test_pack_get_missing_id_is_not_found() -> i32
+    var pack: PackFile = match PackFile.open(OFS_PACK, HashKind.Sha1, load_entries(OFS_MANIFEST))
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the fixture pack opens"
+            pass
+            return 1
+    var buf: ObjectBuf = ObjectBuf.new()
+    match pack.get(zero_id(), @&buf)
+        Ok(_) =>
+            assert false, "a missing object is an error"
+            pass
+        Err(e) =>
+            match e
+                PackError.NotFound(_) => pass
+                _ =>
+                    assert false, "a missing object is NotFound"
+                    pass
+    0
+
+# A pack whose magic is not `PACK` is refused before anything is read.
+[[test]]
+fn test_pack_open_rejects_bad_magic() -> i32
+    let path: String = sandbox_path("pack", "magic")
+    var bytes: Vec<u8> = read_bytes(OFS_PACK)
+    bytes.set(0, 'X')
+    assert write_file(path.as_view(), bytes.as_view()).is_ok(), "the mutated pack is writable"
+    var pack = PackFile.open(path.as_view(), HashKind.Sha1, load_entries(OFS_MANIFEST))
+    assert unlink(path.as_view()).is_ok(), "the scratch file is removed"
+    match pack
+        Ok(_) =>
+            assert false, "a bad magic is refused"
+            pass
+        Err(e) =>
+            match e
+                PackError.BadMagic => pass
+                _ =>
+                    assert false, "a bad magic is BadMagic"
+                    pass
+    0
+
+# A file shorter than a header and a trailer is Truncated, not a crash.
+[[test]]
+fn test_pack_open_rejects_truncated_file() -> i32
+    let path: String = sandbox_path("pack", "truncated")
+    let bytes: Vec<u8> = read_bytes(OFS_PACK)
+    assert write_file(path.as_view(), bytes.as_view().take(5)).is_ok(), "the short file is writable"
+    var pack = PackFile.open(path.as_view(), HashKind.Sha1, load_entries(OFS_MANIFEST))
+    assert unlink(path.as_view()).is_ok(), "the scratch file is removed"
+    match pack
+        Ok(_) =>
+            assert false, "a short file is refused"
+            pass
+        Err(e) =>
+            match e
+                PackError.Truncated => pass
+                _ =>
+                    assert false, "a short file is Truncated"
+                    pass
+    0
+
+# A flipped byte breaks the trailer's hash of the pack contents.
+[[test]]
+fn test_pack_open_rejects_bad_checksum() -> i32
+    let path: String = sandbox_path("pack", "checksum")
+    var bytes: Vec<u8> = read_bytes(OFS_PACK)
+    bytes.set(PACK_HEADER_LEN + 40, bytes.get(PACK_HEADER_LEN + 40) ^ 0xff)
+    assert write_file(path.as_view(), bytes.as_view()).is_ok(), "the mutated pack is writable"
+    var pack = PackFile.open(path.as_view(), HashKind.Sha1, load_entries(OFS_MANIFEST))
+    assert unlink(path.as_view()).is_ok(), "the scratch file is removed"
+    match pack
+        Ok(_) =>
+            assert false, "a flipped byte is refused"
+            pass
+        Err(e) =>
+            match e
+                PackError.BadChecksum => pass
+                _ =>
+                    assert false, "a flipped byte is BadChecksum"
+                    pass
+    0
+
+[[test]]
+fn test_pack_open_rejects_unknown_version() -> i32
+    let path: String = sandbox_path("pack", "version")
+    var bytes: Vec<u8> = read_bytes(OFS_PACK)
+    bytes.set(7, 3)
+    assert write_file(path.as_view(), bytes.as_view()).is_ok(), "the mutated pack is writable"
+    var pack = PackFile.open(path.as_view(), HashKind.Sha1, load_entries(OFS_MANIFEST))
+    assert unlink(path.as_view()).is_ok(), "the scratch file is removed"
+    match pack
+        Ok(_) =>
+            assert false, "version 3 is refused"
+            pass
+        Err(e) =>
+            match e
+                PackError.UnsupportedVersion(_) => pass
+                _ =>
+                    assert false, "an unknown version is UnsupportedVersion"
+                    pass
+    0
+
+[[test]]
+fn test_pack_open_rejects_index_count_mismatch() -> i32
+    var entries: Vec<PackEntry> = load_entries(OFS_MANIFEST)
+    entries.pop()
+    var pack = PackFile.open(OFS_PACK, HashKind.Sha1, entries)
+    match pack
+        Ok(_) =>
+            assert false, "a short table is refused"
+            pass
+        Err(e) =>
+            match e
+                PackError.IndexCount(_, _) => pass
+                _ =>
+                    assert false, "a short table is IndexCount"
+                    pass
+    0
+
+[[test]]
+fn test_pack_open_rejects_unsorted_index() -> i32
+    var entries: Vec<PackEntry> = load_entries(OFS_MANIFEST)
+    let first: PackEntry = entries.get(0)
+    let second: PackEntry = entries.get(1)
+    entries.set(0, second)
+    entries.set(1, first)
+    var pack = PackFile.open(OFS_PACK, HashKind.Sha1, entries)
+    match pack
+        Ok(_) =>
+            assert false, "an unsorted table is refused"
+            pass
+        Err(e) =>
+            match e
+                PackError.IndexOrder => pass
+                _ =>
+                    assert false, "an unsorted table is IndexOrder"
+                    pass
+    0
+
+[[test]]
+fn test_pack_open_rejects_offset_outside_pack() -> i32
+    var entries: Vec<PackEntry> = load_entries(OFS_MANIFEST)
+    let first: PackEntry = entries.get(0)
+    let size: i64 = match file_size(OFS_PACK)
+        Ok(n) => n
+        Err(_) =>
+            assert false, "the fixture pack has a size"
+            pass
+            return 1
+    entries.set(0, PackEntry.new(first.id(), size))
+    var pack = PackFile.open(OFS_PACK, HashKind.Sha1, entries)
+    match pack
+        Ok(_) =>
+            assert false, "an offset past the data is refused"
+            pass
+        Err(e) =>
+            match e
+                PackError.IndexOffset(_) => pass
+                _ =>
+                    assert false, "an offset past the data is IndexOffset"
+                    pass
+    0
+
+# Every resolved body is hashed; a table that names the wrong id is refused.
+[[test]]
+fn test_pack_verifies_the_object_id() -> i32
+    var entries: Vec<PackEntry> = load_entries(OFS_MANIFEST)
+    let first: PackEntry = entries.get(0)
+    entries.set(0, PackEntry.new(zero_id(), first.offset()))
+    var pack: PackFile = match PackFile.open(OFS_PACK, HashKind.Sha1, entries)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the modified table still opens"
+            pass
+            return 1
+    var buf: ObjectBuf = ObjectBuf.new()
+    match pack.get(zero_id(), @&buf)
+        Ok(_) =>
+            assert false, "a body with the wrong id is refused"
+            pass
+        Err(e) =>
+            match e
+                PackError.HashMismatch(_, _) => pass
+                _ =>
+                    assert false, "a body with the wrong id is HashMismatch"
+                    pass
+    0
+
+# --- Synthetic packs: the failure paths a real git pack does not produce ---
+
+fn zero_id() -> ObjectId
+    var raw: [20]u8 = [0; 20]
+    ObjectId.Sha1(raw)
+
+fn push_be32(out: @&Vec<u8>, value: i64)
+    out.push(((value >> 24) & 0xff) as u8)
+    out.push(((value >> 16) & 0xff) as u8)
+    out.push(((value >> 8) & 0xff) as u8)
+    out.push((value & 0xff) as u8)
+
+fn push_pack_header(out: @&Vec<u8>, count: i64)
+    out.push('P')
+    out.push('A')
+    out.push('C')
+    out.push('K')
+    push_be32(out, 2)
+    push_be32(out, count)
+
+# The entry's type and uncompressed size, as git's varint spells them.
+fn push_entry_header(out: @&Vec<u8>, type_code: i64, size: i64)
+    var remaining: i64 = size
+    var first: i64 = (type_code << 4) | (remaining & 0x0f)
+    remaining = remaining >> 4
+    if remaining > 0
+        first = first | 0x80
+    out.push(first as u8)
+    while remaining > 0
+        var b: i64 = remaining & 0x7f
+        remaining = remaining >> 7
+        if remaining > 0
+            b = b | 0x80
+        out.push(b as u8)
+
+[[test_helper]]
+fn push_zlib(out: @&Vec<u8>, body: [u8])
+    let compressed: Vec<u8> = match zlib_encode(body, Level.Default)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the test payload compresses"
+            pass
+            vec_new<u8>()
+    out.push_span(compressed.as_view().as_bytes())
+
+fn finish_pack(out: @&Vec<u8>)
+    let digest: [20]u8 = sha1_plain(out.as_view().as_bytes())
+    for i in 0..SHA1_LEN
+        out.push(digest[i])
+
+# git's OFS_DELTA distance: big-endian base-128, adding one per continuation.
+fn push_ofs_distance(out: @&Vec<u8>, distance: i64)
+    var digits: [10]u8
+    var n: i64 = 0
+    var value: i64 = distance
+    digits[n] = (value & 0x7f) as u8
+    n += 1
+    value = value >> 7
+    while value > 0
+        value = value - 1
+        digits[n] = (value & 0x7f) as u8
+        n += 1
+        value = value >> 7
+    var i: i64 = n - 1
+    while i >= 0
+        var b: u8 = digits[i]
+        if i > 0
+            b = b | 0x80
+        out.push(b)
+        i -= 1
+
+fn one_entry_pack(type_code: i64, declared: i64, body: [u8]) -> Vec<u8>
+    var out: Vec<u8> = vec_new<u8>()
+    push_pack_header(@&out, 1)
+    push_entry_header(@&out, type_code, declared)
+    push_zlib(@&out, body)
+    finish_pack(@&out)
+    out
+
+# A pack whose entry body is written as-is, so it is not a zlib stream.
+fn one_raw_entry_pack(type_code: i64, declared: i64, body: [u8]) -> Vec<u8>
+    var out: Vec<u8> = vec_new<u8>()
+    push_pack_header(@&out, 1)
+    push_entry_header(@&out, type_code, declared)
+    out.push_span(body)
+    finish_pack(@&out)
+    out
+
+[[test_helper]]
+fn write_scratch(suffix: StrView, bytes: StrView) -> String
+    let path: String = sandbox_path("pack", suffix)
+    match write_file(path.as_view(), bytes)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the scratch pack is writable"
+            pass
+    path
+
+[[test]]
+fn test_pack_reports_an_inflate_failure() -> i32
+    # A blob whose body is not a zlib stream: the pack is well formed, the
+    # entry is not.
+    let bytes: Vec<u8> = one_raw_entry_pack(3, 1, "x")
+    let path: String = write_scratch("inflate", bytes.as_view())
+    var pack: PackFile = match PackFile.open(path.as_view(), HashKind.Sha1, single_entry(zero_id(), PACK_HEADER_LEN))
+        Ok(value) => value
+        Err(_) =>
+            assert unlink(path.as_view()).is_ok(), "the scratch file is removed"
+            assert false, "a well-formed pack with a bad body opens"
+            return 1
+    var buf: ObjectBuf = ObjectBuf.new()
+    let result = pack.get(zero_id(), @&buf)
+    assert unlink(path.as_view()).is_ok(), "the scratch file is removed"
+    match result
+        Ok(_) =>
+            assert false, "a body that is not zlib is refused"
+            pass
+        Err(e) =>
+            match e
+                PackError.Inflate(_, _) => pass
+                _ =>
+                    assert false, "a bad zlib body is Inflate"
+                    pass
+    0
+
+[[test]]
+fn test_pack_reports_a_declared_size_mismatch() -> i32
+    # The header says four bytes; the stream inflates to three.
+    let bytes: Vec<u8> = one_entry_pack(3, 4, "abc")
+    let path: String = write_scratch("size", bytes.as_view())
+    var pack: PackFile = match PackFile.open(path.as_view(), HashKind.Sha1, single_entry(zero_id(), PACK_HEADER_LEN))
+        Ok(value) => value
+        Err(_) =>
+            assert unlink(path.as_view()).is_ok(), "the scratch file is removed"
+            assert false, "a well-formed pack opens"
+            return 1
+    var buf: ObjectBuf = ObjectBuf.new()
+    let result = pack.get(zero_id(), @&buf)
+    assert unlink(path.as_view()).is_ok(), "the scratch file is removed"
+    match result
+        Ok(_) =>
+            assert false, "a short body is refused"
+            pass
+        Err(e) =>
+            match e
+                PackError.SizeMismatch(_, _) => pass
+                _ =>
+                    assert false, "a short body is SizeMismatch"
+                    pass
+    0
+
+fn single_entry(id: ObjectId, offset: i64) -> Vec<PackEntry>
+    var entries: Vec<PackEntry> = vec_new<PackEntry>()
+    entries.push(PackEntry.new(id, offset))
+    entries
+
+# A REF_DELTA whose base is not in the pack.
+[[test]]
+fn test_pack_ref_delta_without_its_base_is_refused() -> i32
+    var out: Vec<u8> = vec_new<u8>()
+    push_pack_header(@&out, 1)
+    push_entry_header(@&out, 7, 2)
+    var base_raw: [20]u8 = [0; 20]
+    base_raw[0] = 0xaa
+    let base: ObjectId = ObjectId.Sha1(base_raw)
+    base.write_raw(@&out)
+    let delta: [2]u8 = [0, 0]
+    push_zlib(@&out, @delta)
+    finish_pack(@&out)
+    let path: String = write_scratch("missing-base", out.as_view())
+    var pack: PackFile = match PackFile.open(path.as_view(), HashKind.Sha1, single_entry(zero_id(), PACK_HEADER_LEN))
+        Ok(value) => value
+        Err(_) =>
+            assert unlink(path.as_view()).is_ok(), "the scratch file is removed"
+            assert false, "a well-formed pack opens"
+            return 1
+    var buf: ObjectBuf = ObjectBuf.new()
+    let result = pack.get(zero_id(), @&buf)
+    assert unlink(path.as_view()).is_ok(), "the scratch file is removed"
+    match result
+        Ok(_) =>
+            assert false, "a delta without its base is refused"
+            pass
+        Err(e) =>
+            match e
+                PackError.MissingBase(_) => pass
+                _ =>
+                    assert false, "a delta without its base is MissingBase"
+                    pass
+    0
+
+# A chain of `deltas` OFS_DELTA entries over an empty blob; each entry's body
+# is the empty delta (base size 0, result size 0).
+fn deep_ofs_chain_pack(deltas: i64, offsets: @&Vec<i64>) -> Vec<u8>
+    var out: Vec<u8> = vec_new<u8>()
+    push_pack_header(@&out, deltas + 1)
+    offsets.push(out.len())
+    push_entry_header(@&out, 3, 0)
+    push_zlib(@&out, "")
+    var prev: i64 = offsets.get(0)
+    for k in 0..deltas
+        let current: i64 = out.len()
+        offsets.push(current)
+        push_entry_header(@&out, 6, 2)
+        push_ofs_distance(@&out, current - prev)
+        let delta: [2]u8 = [0, 0]
+        push_zlib(@&out, @delta)
+        prev = current
+    finish_pack(@&out)
+    out
+
+[[test]]
+fn test_pack_rejects_a_chain_past_the_depth_cap() -> i32
+    var offsets: Vec<i64> = vec_new<i64>()
+    let bytes: Vec<u8> = deep_ofs_chain_pack(60, @&offsets)
+    var entries: Vec<PackEntry> = vec_new<PackEntry>()
+    for i in 0..offsets.len
+        var raw: [20]u8 = [0; 20]
+        raw[0] = (i + 1) as u8
+        entries.push(PackEntry.new(ObjectId.Sha1(raw), offsets.get(i)))
+    let deepest: ObjectId = entries.get(entries.len - 1).id()
+    let path: String = write_scratch("deep", bytes.as_view())
+    var pack: PackFile = match PackFile.open(path.as_view(), HashKind.Sha1, entries)
+        Ok(value) => value
+        Err(_) =>
+            assert unlink(path.as_view()).is_ok(), "the scratch file is removed"
+            assert false, "a well-formed pack opens"
+            return 1
+    var buf: ObjectBuf = ObjectBuf.new()
+    let result = pack.get(deepest, @&buf)
+    assert unlink(path.as_view()).is_ok(), "the scratch file is removed"
+    match result
+        Ok(_) =>
+            assert false, "a chain past the cap is refused"
+            pass
+        Err(e) =>
+            match e
+                PackError.DeltaTooDeep(_) => pass
+                _ =>
+                    assert false, "a chain past the cap is DeltaTooDeep"
+                    pass
+    0
+
+# 1000 mutations of a real pack, each with its trailer recomputed so the
+# header checksum cannot stop the parse: open, lookup and resolve must return
+# errors, never panic.
+[[test]]
+fn test_pack_fuzz_never_panics() -> i32
+    let original: Vec<u8> = read_bytes(OFS_PACK)
+    let entries: Vec<PackEntry> = load_entries(OFS_MANIFEST)
+    let data_end: i64 = original.len - SHA1_LEN
+    let path: String = sandbox_path("pack", "fuzz")
+    var rng: Rng = rng_new(0x9e3779b97f4a7c15)
+    var work: Vec<u8> = original.clone()
+    var buf: ObjectBuf = ObjectBuf.new()
+    for iteration in 0..1000
+        work = original.clone()
+        let flips: i64 = ((rng.next() % 4) as i64) + 1
+        for k in 0..flips
+            let span: i64 = data_end - PACK_HEADER_LEN
+            let at: i64 = PACK_HEADER_LEN + ((rng.next() % (span as u64)) as i64)
+            work.set(at, rng.next() as u8)
+        let digest: [20]u8 = sha1_plain(work.as_view().as_bytes().slice(0, data_end))
+        for i in 0..SHA1_LEN
+            work.set(data_end + i, digest[i])
+        match write_file(path.as_view(), work.as_view())
+            Ok(_) => pass
+            Err(_) =>
+                assert false, "the scratch pack is writable"
+                pass
+        var pack = PackFile.open(path.as_view(), HashKind.Sha1, clone_entries(@entries))
+        match pack
+            Ok(value) =>
+                var opened: PackFile = value
+                let entry: PackEntry = entries.get((rng.next() % (entries.len as u64)) as i64)
+                match opened.get(entry.id(), @&buf)
+                    Ok(_) => pass
+                    Err(_) => pass
+            Err(_) => pass
+    assert unlink(path.as_view()).is_ok(), "the scratch file is removed"
+    0
+
