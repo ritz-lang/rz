@@ -1,0 +1,977 @@
+# ritzlib/bigint.ritz - arbitrary-precision signed integers, Python semantics
+#
+# A sign-magnitude BigInt that owns its base-2^64 limbs (little-endian, no
+# trailing zero limb; zero is the empty limb vector, never negative). Small
+# values that fit an i64 convert without arithmetic; every value, small or
+# large, is one allocation-free Vec until its first limb is pushed.
+#
+# Division, remainder, right shift and bitwise and/or/xor/not follow Python
+# on negatives: quotients from `divmod_floor` round toward negative infinity
+# and the remainder takes the divisor's sign, `shr` is arithmetic, and the
+# bitwise operators treat a negative value as an infinite two's complement.
+# `divmod_trunc` is the C/Rust pair (quotient toward zero, remainder takes the
+# dividend's sign). Division by zero is a `BigIntError`, never a trap.
+#
+# Usage:
+#     let a = bigint_from_decimal("-123456789012345678901234567890")
+#     let b = bigint_from_i64(7)
+#     match a.divmod_floor(@b)
+#         Ok(dm) => ...
+#         Err(BigIntError.DivideByZero) => ...
+
+import ritzlib.cmp { Ordering }
+import ritzlib.gvec { Vec, vec_new, vec_with_cap, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_empty, span_from_vec }
+import ritzlib.string { String, string_from, string_new, string_with_cap }
+import ritzlib.strview { StrView }
+
+# Limbs are base 2^64; division and radix conversion work in base 2^32 so a
+# single quotient digit and a 64/32 division both fit a u64.
+const LIMB_BITS: i64 = 64
+const BASE32: u64 = 4294967296
+const MASK32: u64 = 4294967295
+const TOP_BIT32: u32 = 2147483648
+const TOP_BIT64: u64 = 9223372036854775808
+const I64_MAX_MAG: u64 = 9223372036854775807
+
+# Products this many limbs wide switch from schoolbook to Karatsuba.
+const KARATSUBA_THRESHOLD: i64 = 32
+
+const RADIX_MIN: i64 = 2
+const RADIX_MAX: i64 = 36
+
+# Why a BigInt operation produced no value.
+pub enum BigIntError
+    DivideByZero
+    NegativeExponent         # `pow` takes a non-negative i64
+    NegativeShift            # `shl`/`shr` take a non-negative i64
+    Overflow                 # the value does not fit the requested fixed type
+    EmptyString              # no digits to parse
+    BadDigit(u8)             # the byte that is not a digit in the radix
+    BadRadix(i64)            # radix outside 2..=36
+
+impl BigIntError
+    # The failure as one line, for a caller that prints it.
+    pub fn describe(self: BigIntError) -> String
+        var out: String = string_new()
+        match self
+            DivideByZero => out.push_str("division by zero")
+            NegativeExponent => out.push_str("negative exponent")
+            NegativeShift => out.push_str("negative shift")
+            Overflow => out.push_str("value does not fit the target type")
+            EmptyString => out.push_str("empty text is not a number")
+            BadDigit(c) =>
+                out.push_str("byte ")
+                out.push_i64(c as i64)
+                out.push_str(" is not a digit in this radix")
+            BadRadix(r) =>
+                out.push_str("radix ")
+                out.push_i64(r)
+                out.push_str(" is outside 2..36")
+        out
+
+# A signed arbitrary-precision integer.
+pub struct BigInt
+    negative: bool       # never true for zero
+    limbs: Vec<u64>      # magnitude, little-endian, no trailing zero limb
+
+# The direction of a value, as a named outcome rather than -1/0/1.
+pub enum Sign
+    Negative
+    Zero
+    Positive
+
+# The two results of a division.
+pub struct DivMod
+    quotient: BigInt
+    remainder: BigInt
+
+# The full 128-bit product of two u64s.
+struct U128
+    hi: u64
+    lo: u64
+
+# A division of two magnitudes, before signs are applied.
+struct MagDiv
+    quotient: Vec<u64>
+    remainder: Vec<u64>
+
+# A division in base 2^32, the working radix of `u32_divmod`.
+struct U32Div
+    q: Vec<u32>
+    r: Vec<u32>
+
+# ============================================================================
+# Constructors
+# ============================================================================
+
+# Zero.
+pub fn bigint_zero() -> BigInt
+    BigInt { negative: false, limbs: vec_new<u64>() }
+
+# One.
+pub fn bigint_one() -> BigInt
+    bigint_from_i64(1)
+
+# A value from any i64, including i64::MIN.
+pub fn bigint_from_i64(n: i64) -> BigInt
+    if n == 0
+        return bigint_zero()
+    let negative: bool = n < 0
+    # Two's-complement negation gives |n| even for i64::MIN, whose positive
+    # value does not fit an i64.
+    let mag: u64 = if negative then (0 -% (n as u64)) else (n as u64)
+    var limbs = vec_new<u64>()
+    limbs.push(mag)
+    BigInt { negative: negative, limbs: limbs }
+
+# A value from any u64.
+pub fn bigint_from_u64(n: u64) -> BigInt
+    if n == 0
+        return bigint_zero()
+    var limbs = vec_new<u64>()
+    limbs.push(n)
+    BigInt { negative: false, limbs: limbs }
+
+# The value `text` spells in decimal (leading `-` or `+` allowed).
+pub fn bigint_from_decimal(text: StrView) -> Result<BigInt, BigIntError>
+    bigint_from_radix(text, 10)
+
+# The value `text` spells in `radix` (2..=36, digits 0-9 then a-z/A-Z;
+# a leading `-` or `+` allowed).
+pub fn bigint_from_radix(text: StrView, radix: i64) -> Result<BigInt, BigIntError>
+    if radix < RADIX_MIN or radix > RADIX_MAX
+        return Err(BigIntError.BadRadix(radix))
+    let bytes = text.as_bytes()
+    if bytes.len == 0
+        return Err(BigIntError.EmptyString)
+    var negative: bool = false
+    var start: i64 = 0
+    let first: u8 = bytes.get(0)
+    if first == '-'
+        negative = true
+        start = 1
+    else if first == '+'
+        start = 1
+    if start >= bytes.len
+        return Err(BigIntError.EmptyString)
+    var mag: Vec<u64> = vec_new<u64>()
+    for i in start..bytes.len
+        let digit: u64 = digit_value(bytes.get(i), radix)?
+        let scaled: Vec<u64> = mag_mul_small(mag, radix as u64)
+        let grown: Vec<u64> = mag_add_small(scaled, digit)
+        mag = grown
+    Ok(bigint_make(negative, mag))
+
+# ============================================================================
+# BigInt methods
+# ============================================================================
+
+impl BigInt
+    # True when the value is exactly zero.
+    pub fn is_zero(self: @BigInt) -> bool
+        self.limbs.len() == 0
+
+    # True when the value is less than zero.
+    pub fn is_negative(self: @BigInt) -> bool
+        self.negative
+
+    # Which side of zero the value is on.
+    pub fn sign(self: @BigInt) -> Sign
+        if self.is_zero()
+            return Sign.Zero
+        if self.negative
+            return Sign.Negative
+        Sign.Positive
+
+    # Number of significant bits in the magnitude; 0 for zero.
+    pub fn bit_length(self: @BigInt) -> i64
+        let n: i64 = self.limbs.len()
+        if n == 0
+            return 0
+        let top: u64 = self.limbs.get(n - 1)
+        (n - 1) * LIMB_BITS + (LIMB_BITS - clz64(top))
+
+    # A copy of this value.
+    pub fn clone(self: @BigInt) -> BigInt
+        bigint_make(self.negative, self.limbs.clone())
+
+    # The additive inverse.
+    pub fn neg(self: @BigInt) -> BigInt
+        if self.is_zero()
+            return bigint_zero()
+        bigint_make(not self.negative, self.limbs.clone())
+
+    # The magnitude.
+    pub fn abs(self: @BigInt) -> BigInt
+        bigint_make(false, self.limbs.clone())
+
+    # self + other.
+    pub fn add(self: @BigInt, other: @BigInt) -> BigInt
+        let a: [u64] = span_from_vec(@self.limbs)
+        let b: [u64] = span_from_vec(@other.limbs)
+        combine(self.negative, a, other.negative, b)
+
+    # self - other.
+    pub fn sub(self: @BigInt, other: @BigInt) -> BigInt
+        let other_negative: bool = if other.is_zero() then false else not other.negative
+        let a: [u64] = span_from_vec(@self.limbs)
+        let b: [u64] = span_from_vec(@other.limbs)
+        combine(self.negative, a, other_negative, b)
+
+    # self * other.
+    pub fn mul(self: @BigInt, other: @BigInt) -> BigInt
+        if self.is_zero() or other.is_zero()
+            return bigint_zero()
+        let mag: Vec<u64> = mag_mul(span_from_vec(@self.limbs), span_from_vec(@other.limbs))
+        bigint_make(self.negative != other.negative, mag)
+
+    # self divided by other, quotient rounded toward zero; the remainder
+    # takes self's sign (the C/Rust pair). Err on a zero divisor.
+    pub fn divmod_trunc(self: @BigInt, other: @BigInt) -> Result<DivMod, BigIntError>
+        if other.is_zero()
+            return Err(BigIntError.DivideByZero)
+        if self.is_zero()
+            return Ok(DivMod { quotient: bigint_zero(), remainder: bigint_zero() })
+        let dm: MagDiv = mag_divmod(span_from_vec(@self.limbs), span_from_vec(@other.limbs))
+        Ok(DivMod {
+            quotient: bigint_make(self.negative != other.negative, dm.quotient),
+            remainder: bigint_make(self.negative, dm.remainder)
+        })
+
+    # self divided by other, quotient rounded toward negative infinity; the
+    # remainder takes other's sign (Python's `//` and `%`). Err on a zero
+    # divisor.
+    pub fn divmod_floor(self: @BigInt, other: @BigInt) -> Result<DivMod, BigIntError>
+        let dm: DivMod = self.divmod_trunc(other)?
+        if dm.remainder.is_zero() or dm.remainder.negative == other.negative
+            return Ok(dm)
+        let one: BigInt = bigint_one()
+        let q: BigInt = dm.quotient.sub(@one)
+        let r: BigInt = dm.remainder.add(other)
+        Ok(DivMod { quotient: q, remainder: r })
+
+    # Truncating quotient.
+    pub fn div_trunc(self: @BigInt, other: @BigInt) -> Result<BigInt, BigIntError>
+        let dm: DivMod = self.divmod_trunc(other)?
+        Ok(dm.quotient)
+
+    # Truncating remainder.
+    pub fn rem_trunc(self: @BigInt, other: @BigInt) -> Result<BigInt, BigIntError>
+        let dm: DivMod = self.divmod_trunc(other)?
+        Ok(dm.remainder)
+
+    # Floor quotient.
+    pub fn div_floor(self: @BigInt, other: @BigInt) -> Result<BigInt, BigIntError>
+        let dm: DivMod = self.divmod_floor(other)?
+        Ok(dm.quotient)
+
+    # Floor remainder.
+    pub fn rem_floor(self: @BigInt, other: @BigInt) -> Result<BigInt, BigIntError>
+        let dm: DivMod = self.divmod_floor(other)?
+        Ok(dm.remainder)
+
+    # self raised to a non-negative exponent; 0^0 is 1.
+    pub fn pow(self: @BigInt, exponent: i64) -> Result<BigInt, BigIntError>
+        if exponent < 0
+            return Err(BigIntError.NegativeExponent)
+        var base: BigInt = self.clone()
+        var result: BigInt = bigint_one()
+        var e: i64 = exponent
+        while e > 0
+            if (e & 1) == 1
+                let next: BigInt = result.mul(@base)
+                result = next
+            e = e >> 1
+            if e > 0
+                let square: BigInt = base.mul(@base)
+                base = square
+        Ok(result)
+
+    # self shifted left by `bits` (multiplied by 2^bits). Err on a negative
+    # count.
+    pub fn shl(self: @BigInt, bits: i64) -> Result<BigInt, BigIntError>
+        if bits < 0
+            return Err(BigIntError.NegativeShift)
+        if bits == 0 or self.is_zero()
+            return Ok(self.clone())
+        let limb_shift: i64 = bits / LIMB_BITS
+        if limb_shift > I64_MAX_MAG - self.limbs.len() - 1
+            return Err(BigIntError.Overflow)
+        let mag: Vec<u64> = mag_shl(span_from_vec(@self.limbs), bits)
+        Ok(bigint_make(self.negative, mag))
+
+    # self shifted right by `bits`; arithmetic, so a negative value rounds
+    # toward negative infinity (Python's `>>`). Err on a negative count.
+    pub fn shr(self: @BigInt, bits: i64) -> Result<BigInt, BigIntError>
+        if bits < 0
+            return Err(BigIntError.NegativeShift)
+        if bits == 0 or self.is_zero()
+            return Ok(self.clone())
+        let mag: [u64] = span_from_vec(@self.limbs)
+        var shifted: Vec<u64> = mag_shr(mag, bits)
+        if self.negative and low_bits_nonzero(mag, bits)
+            let rounded: Vec<u64> = mag_add_small(shifted, 1)
+            shifted = rounded
+        Ok(bigint_make(self.negative, shifted))
+
+    # Bitwise AND; a negative operand is an infinite two's complement.
+    pub fn bit_and(self: @BigInt, other: @BigInt) -> BigInt
+        let width: i64 = limb_max(self, other) + 1
+        var a: Vec<u64> = twos_limbs(self, width)
+        let b: Vec<u64> = twos_limbs(other, width)
+        for i in 0..width
+            a.set(i, a.get(i) & b.get(i))
+        from_twos(a)
+
+    # Bitwise OR; a negative operand is an infinite two's complement.
+    pub fn bit_or(self: @BigInt, other: @BigInt) -> BigInt
+        let width: i64 = limb_max(self, other) + 1
+        var a: Vec<u64> = twos_limbs(self, width)
+        let b: Vec<u64> = twos_limbs(other, width)
+        for i in 0..width
+            a.set(i, a.get(i) | b.get(i))
+        from_twos(a)
+
+    # Bitwise XOR; a negative operand is an infinite two's complement.
+    pub fn bit_xor(self: @BigInt, other: @BigInt) -> BigInt
+        let width: i64 = limb_max(self, other) + 1
+        var a: Vec<u64> = twos_limbs(self, width)
+        let b: Vec<u64> = twos_limbs(other, width)
+        for i in 0..width
+            a.set(i, a.get(i) ^ b.get(i))
+        from_twos(a)
+
+    # Bitwise NOT, which is -x - 1.
+    pub fn bit_not(self: @BigInt) -> BigInt
+        let inverted: BigInt = self.neg()
+        let one: BigInt = bigint_one()
+        inverted.sub(@one)
+
+    # Three-way comparison.
+    pub fn cmp(self: @BigInt, other: @BigInt) -> Ordering
+        if self.negative != other.negative
+            if self.negative
+                return Ordering.Less
+            return Ordering.Greater
+        let c: Ordering = mag_cmp(span_from_vec(@self.limbs), span_from_vec(@other.limbs))
+        if self.negative
+            return c.reverse()
+        c
+
+    # The value as an i64, or None when it does not fit.
+    pub fn to_i64(self: @BigInt) -> Option<i64>
+        if self.is_zero()
+            return Some(0)
+        if self.limbs.len() > 1
+            return None
+        let mag: u64 = self.limbs.get(0)
+        if self.negative
+            if mag > TOP_BIT64
+                return None
+            if mag == TOP_BIT64
+                return Some(mag as i64)
+            return Some(0 - (mag as i64))
+        if mag > I64_MAX_MAG
+            return None
+        Some(mag as i64)
+
+    # The value as a u64, or None when it is negative or does not fit.
+    pub fn to_u64(self: @BigInt) -> Option<u64>
+        if self.is_zero()
+            return Some(0)
+        if self.negative or self.limbs.len() > 1
+            return None
+        Some(self.limbs.get(0))
+
+    # The value in `radix` (2..=36), lowercase digits, leading `-` for a
+    # negative; Err on a radix outside that range.
+    pub fn to_radix(self: @BigInt, radix: i64) -> Result<String, BigIntError>
+        if radix < RADIX_MIN or radix > RADIX_MAX
+            return Err(BigIntError.BadRadix(radix))
+        if self.is_zero()
+            return Ok(string_from("0"))
+        var digits: Vec<u32> = limbs_to_u32(span_from_vec(@self.limbs))
+        var chars: Vec<u8> = vec_new<u8>()
+        while digits.len() > 0
+            let rem: u64 = div_rem_u32_small(@&digits, radix as u64)
+            chars.push(digit_char(rem))
+        var out: String = string_with_cap(chars.len() + 1)
+        if self.negative
+            out.push('-')
+        var i: i64 = chars.len() - 1
+        while i >= 0
+            out.push(chars.get(i))
+            i -= 1
+        Ok(out)
+
+    # The value in decimal.
+    pub fn to_decimal(self: @BigInt) -> String
+        match self.to_radix(10)
+            Ok(s) => s
+            Err(_) => string_new()      # 10 is a valid radix; unreachable
+
+# ============================================================================
+# Private arithmetic on magnitudes
+# ============================================================================
+# Limb arithmetic wraps on purpose: the carry or borrow out of a limb is the
+# next limb's input, and the unsigned comparison beside each `+%`/`-%` is
+# what recovers it. `+`/`-` here would stop the program on every carry.
+
+# Normalize the sign and drop trailing zero limbs; zero is never negative.
+fn bigint_make(negative: bool, limbs: Vec<u64>) -> BigInt
+    var v: Vec<u64> = limbs
+    strip_u64(@&v)
+    if v.len() == 0
+        return BigInt { negative: false, limbs: v }
+    BigInt { negative: negative, limbs: v }
+
+# Drop trailing zero limbs from a base-2^64 magnitude.
+fn strip_u64(v: @&Vec<u64>)
+    var n: i64 = v.len()
+    while n > 0 and v.get(n - 1) == 0
+        n -= 1
+    if n != v.len()
+        v.truncate(n)
+
+# Drop trailing zero digits from a base-2^32 magnitude.
+fn strip_u32(v: @&Vec<u32>)
+    var n: i64 = v.len()
+    while n > 0 and v.get(n - 1) == 0
+        n -= 1
+    if n != v.len()
+        v.truncate(n)
+
+# signed_a - signed_b, as a sign and a magnitude.
+fn combine(neg_a: bool, a: [u64], neg_b: bool, b: [u64]) -> BigInt
+    if neg_a == neg_b
+        return bigint_make(neg_a, mag_add(a, b))
+    match mag_cmp(a, b)
+        Equal => bigint_zero()
+        Greater => bigint_make(neg_a, mag_sub(a, b))
+        Less => bigint_make(neg_b, mag_sub(b, a))
+
+# Compare two normalized magnitudes.
+fn mag_cmp(a: [u64], b: [u64]) -> Ordering
+    if a.len < b.len
+        return Ordering.Less
+    if a.len > b.len
+        return Ordering.Greater
+    var i: i64 = a.len - 1
+    while i >= 0
+        let x: u64 = a.get(i)
+        let y: u64 = b.get(i)
+        if x < y
+            return Ordering.Less
+        if x > y
+            return Ordering.Greater
+        i -= 1
+    Ordering.Equal
+
+# a + b on magnitudes.
+fn mag_add(a: [u64], b: [u64]) -> Vec<u64>
+    let n: i64 = if a.len > b.len then a.len else b.len
+    var out: Vec<u64> = vec_with_cap<u64>(n + 1)
+    var carry: u64 = 0
+    for i in 0..n
+        var x: u64 = 0
+        if i < a.len
+            x = a.get(i)
+        var y: u64 = 0
+        if i < b.len
+            y = b.get(i)
+        let t: u64 = x +% y
+        let c1: u64 = if t < x then 1 else 0
+        let t2: u64 = t +% carry
+        let c2: u64 = if t2 < t then 1 else 0
+        out.push(t2)
+        carry = c1 + c2
+    if carry != 0
+        out.push(carry)
+    strip_u64(@&out)
+    out
+
+# a - b on magnitudes; the caller guarantees a >= b.
+fn mag_sub(a: [u64], b: [u64]) -> Vec<u64>
+    var out: Vec<u64> = vec_with_cap<u64>(a.len)
+    var borrow: u64 = 0
+    for i in 0..a.len
+        let x: u64 = a.get(i)
+        var y: u64 = 0
+        if i < b.len
+            y = b.get(i)
+        let d1: u64 = x -% y
+        let b1: u64 = if x < y then 1 else 0
+        let d2: u64 = d1 -% borrow
+        let b2: u64 = if d1 < borrow then 1 else 0
+        out.push(d2)
+        borrow = b1 + b2
+    strip_u64(@&out)
+    out
+
+# a * b on magnitudes, schoolbook below KARATSUBA_THRESHOLD limbs and
+# Karatsuba above.
+fn mag_mul(a: [u64], b: [u64]) -> Vec<u64>
+    if a.len == 0 or b.len == 0
+        return vec_new<u64>()
+    let n: i64 = if a.len > b.len then a.len else b.len
+    if n < KARATSUBA_THRESHOLD
+        return mag_mul_schoolbook(a, b)
+    let half: i64 = n / 2
+    let a0: [u64] = a.slice(0, if half < a.len then half else a.len)
+    var a1: [u64] = span_empty<u64>()
+    if a.len > half
+        a1 = a.slice(half, a.len)
+    let b0: [u64] = b.slice(0, if half < b.len then half else b.len)
+    var b1: [u64] = span_empty<u64>()
+    if b.len > half
+        b1 = b.slice(half, b.len)
+    let z0: Vec<u64> = mag_mul(a0, b0)
+    let z2: Vec<u64> = mag_mul(a1, b1)
+    let sa: Vec<u64> = mag_add(a0, a1)
+    let sb: Vec<u64> = mag_add(b0, b1)
+    let z1_full: Vec<u64> = mag_mul(span_from_vec(@sa), span_from_vec(@sb))
+    let z1_less_z0: Vec<u64> = mag_sub(span_from_vec(@z1_full), span_from_vec(@z0))
+    let z1: Vec<u64> = mag_sub(span_from_vec(@z1_less_z0), span_from_vec(@z2))
+    var out: Vec<u64> = add_shifted(z0, span_from_vec(@z1), half)
+    out = add_shifted(out, span_from_vec(@z2), 2 * half)
+    out
+
+# The schoolbook product of two magnitudes.
+fn mag_mul_schoolbook(a: [u64], b: [u64]) -> Vec<u64>
+    var out: Vec<u64> = vec_zeroed<u64>(a.len + b.len)
+    for i in 0..a.len
+        let ai: u64 = a.get(i)
+        var carry: u64 = 0
+        for j in 0..b.len
+            let p: U128 = mul64(ai, b.get(j))
+            let k: i64 = i + j
+            let o: u64 = out.get(k)
+            let t: u64 = o +% p.lo
+            let c1: u64 = if t < o then 1 else 0
+            let t2: u64 = t +% carry
+            let c2: u64 = if t2 < t then 1 else 0
+            out.set(k, t2)
+            carry = p.hi +% c1 +% c2
+        out.set(i + b.len, carry)
+    strip_u64(@&out)
+    out
+
+# base + (addend << 64*shift_limbs), all magnitudes.
+fn add_shifted(base: Vec<u64>, addend: [u64], shift_limbs: i64) -> Vec<u64>
+    if addend.len == 0
+        return base
+    var out: Vec<u64> = base
+    let need: i64 = shift_limbs + addend.len + 1
+    while out.len() < need
+        out.push(0)
+    var carry: u64 = 0
+    for i in 0..addend.len
+        let k: i64 = shift_limbs + i
+        let o: u64 = out.get(k)
+        let t: u64 = o +% addend.get(i)
+        let c1: u64 = if t < o then 1 else 0
+        let t2: u64 = t +% carry
+        let c2: u64 = if t2 < t then 1 else 0
+        out.set(k, t2)
+        carry = c1 + c2
+    var k: i64 = shift_limbs + addend.len
+    while carry != 0
+        if k >= out.len()
+            out.push(0)
+        let o: u64 = out.get(k)
+        let t: u64 = o +% carry
+        let c: u64 = if t < o then 1 else 0
+        out.set(k, t)
+        carry = c
+        k += 1
+    strip_u64(@&out)
+    out
+
+# The full 128-bit product of two u64s, split into 32-bit halves.
+fn mul64(a: u64, b: u64) -> U128
+    let a_lo: u64 = a & MASK32
+    let a_hi: u64 = a >> 32
+    let b_lo: u64 = b & MASK32
+    let b_hi: u64 = b >> 32
+    let p0: u64 = a_lo * b_lo
+    let p1: u64 = a_lo * b_hi
+    let p2: u64 = a_hi * b_lo
+    let p3: u64 = a_hi * b_hi
+    let mid: u64 = p1 +% p2
+    var mid_carry: u64 = 0
+    if mid < p1
+        mid_carry = 1
+    let mid_lo: u64 = mid << 32
+    let mid_hi: u64 = mid >> 32
+    let lo: u64 = p0 +% mid_lo
+    var lo_carry: u64 = 0
+    if lo < p0
+        lo_carry = 1
+    let hi: u64 = p3 +% mid_hi +% lo_carry +% (mid_carry << 32)
+    U128 { hi: hi, lo: lo }
+
+# magnitude * a u64.
+fn mag_mul_small(mag: Vec<u64>, m: u64) -> Vec<u64>
+    if m == 0 or mag.len() == 0
+        return vec_new<u64>()
+    var out: Vec<u64> = vec_with_cap<u64>(mag.len() + 1)
+    var carry: u64 = 0
+    for i in 0..mag.len()
+        let p: U128 = mul64(mag.get(i), m)
+        let t: u64 = p.lo +% carry
+        let c: u64 = if t < p.lo then 1 else 0
+        out.push(t)
+        carry = p.hi +% c
+    if carry != 0
+        out.push(carry)
+    strip_u64(@&out)
+    out
+
+# magnitude + a small u64.
+fn mag_add_small(mag: Vec<u64>, d: u64) -> Vec<u64>
+    if d == 0
+        return mag
+    if mag.len() == 0
+        var one: Vec<u64> = vec_new<u64>()
+        one.push(d)
+        return one
+    var out: Vec<u64> = vec_with_cap<u64>(mag.len() + 1)
+    var carry: u64 = d
+    for i in 0..mag.len()
+        let x: u64 = mag.get(i)
+        let t: u64 = x +% carry
+        let c: u64 = if t < x then 1 else 0
+        out.push(t)
+        carry = c
+    if carry != 0
+        out.push(carry)
+    strip_u64(@&out)
+    out
+
+# magnitude << bits.
+fn mag_shl(limbs: [u64], bits: i64) -> Vec<u64>
+    let limb_shift: i64 = bits / LIMB_BITS
+    let bit_shift: i64 = bits % LIMB_BITS
+    var out: Vec<u64> = vec_zeroed<u64>(limbs.len + limb_shift + 1)
+    for i in 0..limbs.len
+        let x: u64 = limbs.get(i)
+        out.set(i + limb_shift, out.get(i + limb_shift) | (x << (bit_shift as u32)))
+        if bit_shift != 0
+            let high: u64 = out.get(i + limb_shift + 1) | (x >> ((LIMB_BITS - bit_shift) as u32))
+            out.set(i + limb_shift + 1, high)
+    strip_u64(@&out)
+    out
+
+# magnitude >> bits, logical.
+fn mag_shr(limbs: [u64], bits: i64) -> Vec<u64>
+    let limb_shift: i64 = bits / LIMB_BITS
+    let bit_shift: i64 = bits % LIMB_BITS
+    if limb_shift >= limbs.len
+        return vec_new<u64>()
+    var out: Vec<u64> = vec_zeroed<u64>(limbs.len - limb_shift)
+    for i in 0..out.len()
+        let src: i64 = i + limb_shift
+        var x: u64 = limbs.get(src) >> (bit_shift as u32)
+        if bit_shift != 0 and src + 1 < limbs.len
+            x = x | (limbs.get(src + 1) << ((LIMB_BITS - bit_shift) as u32))
+        out.set(i, x)
+    strip_u64(@&out)
+    out
+
+# Whether any of the low `bits` bits of the magnitude is set.
+fn low_bits_nonzero(limbs: [u64], bits: i64) -> bool
+    if bits == 0
+        return false
+    let limb_shift: i64 = bits / LIMB_BITS
+    let bit_shift: i64 = bits % LIMB_BITS
+    let full: i64 = if limb_shift < limbs.len then limb_shift else limbs.len
+    for i in 0..full
+        if limbs.get(i) != 0
+            return true
+    if bit_shift != 0 and limb_shift < limbs.len
+        let mask: u64 = ((1 as u64) << (bit_shift as u32)) - 1
+        if (limbs.get(limb_shift) & mask) != 0
+            return true
+    false
+
+# The larger magnitude length, for a two's-complement width.
+fn limb_max(a: @BigInt, b: @BigInt) -> i64
+    if a.limbs.len() > b.limbs.len()
+        return a.limbs.len()
+    b.limbs.len()
+
+# x's value as `width` limbs of two's complement (negative x sign-extends).
+fn twos_limbs(x: @BigInt, width: i64) -> Vec<u64>
+    var out: Vec<u64> = vec_zeroed<u64>(width)
+    for i in 0..x.limbs.len()
+        out.set(i, x.limbs.get(i))
+    if x.negative
+        for i in 0..width
+            out.set(i, ~out.get(i))
+        var carry: u64 = 1
+        var i: i64 = 0
+        while carry != 0 and i < width
+            let o: u64 = out.get(i)
+            let t: u64 = o +% carry
+            let c: u64 = if t < o then 1 else 0
+            out.set(i, t)
+            carry = c
+            i += 1
+    out
+
+# The BigInt a `width`-limb two's-complement value stands for.
+fn from_twos(v: Vec<u64>) -> BigInt
+    if v.len() == 0
+        return bigint_zero()
+    let top: u64 = v.get(v.len() - 1)
+    if (top & TOP_BIT64) == 0
+        return bigint_make(false, v)
+    var out: Vec<u64> = v
+    for i in 0..out.len()
+        out.set(i, ~out.get(i))
+    var carry: u64 = 1
+    var i: i64 = 0
+    while carry != 0 and i < out.len()
+        let o: u64 = out.get(i)
+        let t: u64 = o +% carry
+        let c: u64 = if t < o then 1 else 0
+        out.set(i, t)
+        carry = c
+        i += 1
+    bigint_make(true, out)
+
+# ============================================================================
+# Private division
+# ============================================================================
+
+# a / b on magnitudes; the caller guarantees b is nonzero.
+fn mag_divmod(a: [u64], b: [u64]) -> MagDiv
+    let ua: Vec<u32> = limbs_to_u32(a)
+    let ub: Vec<u32> = limbs_to_u32(b)
+    let d: U32Div = u32_divmod(@ua, @ub)
+    MagDiv {
+        quotient: u32_to_limbs(span_from_vec(@d.q)),
+        remainder: u32_to_limbs(span_from_vec(@d.r))
+    }
+
+# u / v in base 2^32, both normalized and v nonzero (Knuth algorithm D).
+fn u32_divmod(u: @Vec<u32>, v: @Vec<u32>) -> U32Div
+    if cmp_u32(span_from_vec(u), span_from_vec(v)) == Ordering.Less
+        return U32Div { q: vec_new<u32>(), r: clone_u32(span_from_vec(u)) }
+    let n: i64 = v.len()
+    if n == 1
+        let d: u64 = v.get(0) as u64
+        var q: Vec<u32> = vec_zeroed<u32>(u.len())
+        var rem: u64 = 0
+        var i: i64 = u.len() - 1
+        while i >= 0
+            let cur: u64 = (rem << 32) | (u.get(i) as u64)
+            q.set(i, (cur / d) as u32)
+            rem = cur % d
+            i -= 1
+        strip_u32(@&q)
+        var r: Vec<u32> = vec_new<u32>()
+        if rem != 0
+            r.push(rem as u32)
+        return U32Div { q: q, r: r }
+    let m: i64 = u.len() - n
+    let shift: i64 = clz32(v.get(n - 1))
+    let d: u64 = (1 as u64) << (shift as u32)
+    var vn: Vec<u32> = mul_shift_u32(span_from_vec(v), d)
+    var un: Vec<u32> = mul_shift_u32(span_from_vec(u), d)
+    while un.len() < m + n + 1
+        un.push(0)
+    var q: Vec<u32> = vec_zeroed<u32>(m + 1)
+    var j: i64 = m
+    while j >= 0
+        let hi: u64 = un.get(j + n) as u64
+        let mid: u64 = un.get(j + n - 1) as u64
+        var qhat: u64 = ((hi << 32) | mid) / (vn.get(n - 1) as u64)
+        var rhat: u64 = ((hi << 32) | mid) % (vn.get(n - 1) as u64)
+        loop
+            var too_big: bool = false
+            if qhat >= BASE32
+                too_big = true
+            else if qhat * (vn.get(n - 2) as u64) > ((rhat << 32) | (un.get(j + n - 2) as u64))
+                too_big = true
+            if not too_big
+                break
+            qhat -= 1
+            rhat += vn.get(n - 1) as u64
+            if rhat >= BASE32
+                break
+        var borrow: u64 = 0
+        var carry: u64 = 0
+        for i in 0..n
+            let p: u64 = qhat * (vn.get(i) as u64) + carry
+            carry = p >> 32
+            let plo: u64 = p & MASK32
+            let ui: u64 = un.get(j + i) as u64
+            let sub: u64 = plo + borrow
+            if ui >= sub
+                un.set(j + i, (ui - sub) as u32)
+                borrow = 0
+            else
+                un.set(j + i, (ui + BASE32 - sub) as u32)
+                borrow = 1
+        let sub2: u64 = carry + borrow
+        let top: u64 = un.get(j + n) as u64
+        if top >= sub2
+            un.set(j + n, (top - sub2) as u32)
+        else
+            un.set(j + n, (top + BASE32 - sub2) as u32)
+            qhat -= 1
+            var c: u64 = 0
+            for i in 0..n
+                let s: u64 = (un.get(j + i) as u64) + (vn.get(i) as u64) + c
+                un.set(j + i, (s & MASK32) as u32)
+                c = s >> 32
+            let t: u64 = (un.get(j + n) as u64) + c
+            un.set(j + n, (t & MASK32) as u32)
+        if qhat >= BASE32
+            qhat = BASE32 - 1
+        q.set(j, qhat as u32)
+        j -= 1
+    var r: Vec<u32> = vec_zeroed<u32>(n)
+    for i in 0..n
+        r.set(i, un.get(i))
+    if shift != 0
+        let raw: Vec<u32> = r
+        r = shr_u32_bits(span_from_vec(@raw), shift)
+    strip_u32(@&r)
+    strip_u32(@&q)
+    U32Div { q: q, r: r }
+
+# u32 magnitude divided in place by a digit <= 2^32-1; the remainder.
+fn div_rem_u32_small(digits: @&Vec<u32>, div: u64) -> u64
+    var rem: u64 = 0
+    var i: i64 = digits.len() - 1
+    while i >= 0
+        let cur: u64 = (rem << 32) | (digits.get(i) as u64)
+        digits.set(i, (cur / div) as u32)
+        rem = cur % div
+        i -= 1
+    strip_u32(digits)
+    rem
+
+# v * d where d is a power of two below 2^32; the product's digits.
+fn mul_shift_u32(v: [u32], d: u64) -> Vec<u32>
+    var out: Vec<u32> = vec_with_cap<u32>(v.len + 1)
+    var carry: u64 = 0
+    for i in 0..v.len
+        let p: u64 = (v.get(i) as u64) * d + carry
+        out.push((p & MASK32) as u32)
+        carry = p >> 32
+    if carry != 0
+        out.push(carry as u32)
+    out
+
+# v >> shift in base 2^32.
+fn shr_u32_bits(v: [u32], shift: i64) -> Vec<u32>
+    if shift == 0
+        return clone_u32(v)
+    var out: Vec<u32> = vec_zeroed<u32>(v.len)
+    var carry: u32 = 0
+    var i: i64 = v.len - 1
+    while i >= 0
+        let cur: u32 = v.get(i)
+        out.set(i, (cur >> (shift as u32)) | carry)
+        carry = cur << ((32 - shift) as u32)
+        i -= 1
+    strip_u32(@&out)
+    out
+
+# Leading zero bits of a u32.
+fn clz32(x: u32) -> i64
+    if x == 0
+        return 32
+    var n: i64 = 0
+    var t: u32 = x
+    while (t & TOP_BIT32) == 0
+        t = t << 1
+        n += 1
+    n
+
+# Leading zero bits of a u64.
+fn clz64(x: u64) -> i64
+    if x == 0
+        return 64
+    var n: i64 = 0
+    var t: u64 = x
+    while (t & TOP_BIT64) == 0
+        t = t << 1
+        n += 1
+    n
+
+# Compare two base-2^32 magnitudes.
+fn cmp_u32(a: [u32], b: [u32]) -> Ordering
+    if a.len < b.len
+        return Ordering.Less
+    if a.len > b.len
+        return Ordering.Greater
+    var i: i64 = a.len - 1
+    while i >= 0
+        let x: u32 = a.get(i)
+        let y: u32 = b.get(i)
+        if x < y
+            return Ordering.Less
+        if x > y
+            return Ordering.Greater
+        i -= 1
+    Ordering.Equal
+
+# ============================================================================
+# Private radix conversion
+# ============================================================================
+
+# A byte's value as a digit in `radix`.
+fn digit_value(c: u8, radix: i64) -> Result<u64, BigIntError>
+    var v: i64 = -1
+    if c >= '0' and c <= '9'
+        v = (c - '0') as i64
+    else if c >= 'a' and c <= 'z'
+        v = (c - 'a') as i64 + 10
+    else if c >= 'A' and c <= 'Z'
+        v = (c - 'A') as i64 + 10
+    if v < 0 or v >= radix
+        return Err(BigIntError.BadDigit(c))
+    Ok(v as u64)
+
+# The lowercase byte for a digit 0..35.
+fn digit_char(v: u64) -> u8
+    if v < 10
+        return ('0' + (v as u8))
+    return ('a' + ((v - 10) as u8))
+
+# A base-2^64 magnitude as base-2^32 digits.
+fn limbs_to_u32(limbs: [u64]) -> Vec<u32>
+    var out: Vec<u32> = vec_with_cap<u32>(limbs.len * 2)
+    for i in 0..limbs.len
+        let x: u64 = limbs.get(i)
+        out.push((x & MASK32) as u32)
+        out.push((x >> 32) as u32)
+    strip_u32(@&out)
+    out
+
+# Base-2^32 digits as a base-2^64 magnitude.
+fn u32_to_limbs(d: [u32]) -> Vec<u64>
+    var out: Vec<u64> = vec_with_cap<u64>((d.len + 1) / 2)
+    var i: i64 = 0
+    while i + 1 < d.len
+        let x: u64 = ((d.get(i + 1) as u64) << 32) | (d.get(i) as u64)
+        out.push(x)
+        i += 2
+    if i < d.len
+        out.push(d.get(i) as u64)
+    strip_u64(@&out)
+    out
+
+# Copy a base-2^32 magnitude.
+fn clone_u32(x: [u32]) -> Vec<u32>
+    var out: Vec<u32> = vec_with_cap<u32>(x.len)
+    for i in 0..x.len
+        out.push(x.get(i))
+    out

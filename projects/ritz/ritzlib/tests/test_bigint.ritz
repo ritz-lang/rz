@@ -1,0 +1,697 @@
+# ritzlib/tests/test_bigint.ritz - BigInt arithmetic, sign rules and radices
+#
+# Expected values are Python's for the same expressions: the spec for this
+# module is Python's integer semantics, so `divmod`, `>>` and the bitwise
+# operators on negatives are checked against that oracle, not against the
+# implementation.
+
+import ritzlib.bigint
+import ritzlib.cmp { Ordering }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+# ============================================================================
+# Helpers
+# ============================================================================
+
+fn bi(text: StrView) -> BigInt
+    match bigint_from_decimal(text)
+        Ok(v) => v
+        Err(_) => bigint_zero()
+
+fn bh(text: StrView) -> BigInt
+    match bigint_from_radix(text, 16)
+        Ok(v) => v
+        Err(_) => bigint_zero()
+
+fn pow2(n: i64) -> BigInt
+    match bigint_one().shl(n)
+        Ok(v) => v
+        Err(_) => bigint_zero()
+
+# v equals the decimal number `text`.
+fn eq(v: @BigInt, text: StrView) -> bool
+    match bigint_from_decimal(text)
+        Ok(e) => v.cmp(@e) == Ordering.Equal
+        Err(_) => false
+
+# v equals the decimal number `text`, consuming v.
+fn eq_big(v: BigInt, text: StrView) -> bool
+    eq(@v, text)
+
+# v equals the hex number `text`.
+fn eqh(v: @BigInt, text: StrView) -> bool
+    match bigint_from_radix(text, 16)
+        Ok(e) => v.cmp(@e) == Ordering.Equal
+        Err(_) => false
+
+# v equals the i64 `n`.
+fn eq_i(v: BigInt, n: i64) -> bool
+    let e = bigint_from_i64(n)
+    v.cmp(@e) == Ordering.Equal
+
+# `s` is exactly `want`.
+fn same_text(s: String, want: StrView) -> bool
+    s.as_view().eq(want)
+
+fn got(r: Result<BigInt, BigIntError>) -> BigInt
+    match r
+        Ok(v) => v
+        Err(_) => bigint_zero()
+
+# The floor-division identities for one pair: q*b + r = a, |r| < |b|, and a
+# nonzero remainder carries b's sign.
+[[test_helper]]
+fn check_floor_invariant(a: BigInt, b: BigInt)
+    let b_abs = b.abs()
+    let zero = bigint_zero()
+    match a.divmod_floor(@b)
+        Ok(dm) =>
+            let back = dm.quotient.mul(@b).add(@dm.remainder)
+            assert back.cmp(@a) == Ordering.Equal, "q*b + r = a"
+            assert dm.remainder.abs().cmp(@b_abs) == Ordering.Less, "|r| < |b|"
+            if not dm.remainder.is_zero()
+                assert dm.remainder.cmp(@zero) == b.cmp(@zero), "floor remainder has b's sign"
+        Err(_) =>
+            assert false, "not a zero divisor"
+
+fn is_div_zero(e: BigIntError) -> bool
+    match e
+        DivideByZero => true
+        NegativeExponent => false
+        NegativeShift => false
+        Overflow => false
+        EmptyString => false
+        BadDigit(_) => false
+        BadRadix(_) => false
+
+# ============================================================================
+# Construction and conversion
+# ============================================================================
+
+[[test]]
+fn test_from_i64_round_trips() -> i32
+    assert eq_i(bigint_from_i64(0), 0), "zero"
+    assert eq_i(bigint_from_i64(1), 1), "one"
+    assert eq_i(bigint_from_i64(-1), -1), "minus one"
+    assert eq_i(bigint_from_i64(42), 42), "42"
+    assert eq_i(bigint_from_i64(-9223372036854775807), -9223372036854775807), "i64 max negative"
+    assert eq_i(bigint_from_i64(9223372036854775807), 9223372036854775807), "i64 max"
+    0
+
+[[test]]
+fn test_i64_min_round_trips() -> i32
+    let min = bigint_from_i64(-9223372036854775808)
+    assert min.is_negative(), "MIN is negative"
+    assert eq(@min, "-9223372036854775808"), "MIN value"
+    assert min.to_i64().unwrap_or(0) == -9223372036854775808, "MIN back"
+    0
+
+[[test]]
+fn test_from_u64_and_to_u64() -> i32
+    assert bigint_from_u64(0).is_zero(), "zero"
+    assert eq_big(bigint_from_u64(18446744073709551615), "18446744073709551615"), "u64 max"
+    let max = bigint_from_u64(18446744073709551615)
+    assert max.to_u64().unwrap_or(0) == 18446744073709551615, "u64 max back"
+    assert bigint_from_i64(-1).to_u64().is_none(), "a negative has no u64"
+    0
+
+[[test]]
+fn test_to_i64_rejects_out_of_range() -> i32
+    assert bi("9223372036854775808").to_i64().is_none(), "2^63 is past i64 max"
+    assert bi("18446744073709551616").to_i64().is_none(), "2^64 is past i64 max"
+    assert bi("-9223372036854775809").to_i64().is_none(), "past i64 min"
+    assert bi("-9223372036854775808").to_i64().unwrap_or(0) == -9223372036854775808, "i64 min fits"
+    0
+
+[[test]]
+fn test_sign_zero_and_negative_zero() -> i32
+    let z = bi("-0")
+    assert z.is_zero(), "-0 is zero"
+    assert not z.is_negative(), "zero is not negative"
+    assert z.sign() == Sign.Zero, "sign of zero"
+    assert bigint_from_i64(-5).sign() == Sign.Negative, "negative sign"
+    assert bigint_from_i64(5).sign() == Sign.Positive, "positive sign"
+    0
+
+[[test]]
+fn test_neg_abs_and_clone() -> i32
+    let a = bi("123456789012345678901234567890")
+    assert eq_big(a.neg(), "-123456789012345678901234567890"), "neg"
+    assert eq_big(a.neg().neg(), "123456789012345678901234567890"), "double neg"
+    assert eq_big(a.neg().abs(), "123456789012345678901234567890"), "abs of negative"
+    assert eq_big(a.clone(), "123456789012345678901234567890"), "clone"
+    assert eq_big(bigint_zero().neg(), "0"), "neg of zero"
+    0
+
+# ============================================================================
+# Addition and subtraction
+# ============================================================================
+
+[[test]]
+fn test_add_sub_small_match_i64() -> i32
+    let lefts: [6]i64 = [0, 1, -1, 7, -7, 1000000000]
+    let rights: [6]i64 = [0, -1, 1, -9, 9, -2000000000]
+    for i in 0..6
+        let a = bigint_from_i64(lefts[i])
+        let b = bigint_from_i64(rights[i])
+        assert eq_i(a.add(@b), lefts[i] + rights[i]), "sum matches i64"
+        assert eq_i(a.sub(@b), lefts[i] - rights[i]), "difference matches i64"
+    0
+
+[[test]]
+fn test_add_known_large() -> i32
+    let p100 = pow2(100)
+    let doubled = pow2(100).add(@p100)
+    assert eq_big(doubled, "2535301200456458802993406410752"), "2^100 + 2^100 = 2^101"
+    let nine_nines = bi("9999999999999999999999999999999999999999")
+    let one = bigint_one()
+    let grown = nine_nines.add(@one)
+    assert eq_big(grown, "10000000000000000000000000000000000000000"), "10^40 - 1 + 1"
+    0
+
+[[test]]
+fn test_add_opposite_signs_cancels() -> i32
+    let a = bi("123456789012345678901234567890")
+    assert eq_big(a.sub(@a), "0"), "a - a is zero"
+    let b = a.neg()
+    let b_copy = b.clone()
+    assert eq_big(a.add(@b), "0"), "a + (-a) is zero"
+    assert eq_big(a.add(@b_copy), "0"), "a + (-a) is zero (copy)"
+    0
+
+# ============================================================================
+# Multiplication
+# ============================================================================
+
+[[test]]
+fn test_mul_small_matches_i64() -> i32
+    let lefts: [5]i64 = [0, 1, -1, 12345, -987654]
+    let rights: [5]i64 = [7, -3, -3, 1000, 1000]
+    for i in 0..5
+        let a = bigint_from_i64(lefts[i])
+        let b = bigint_from_i64(rights[i])
+        assert eq_i(a.mul(@b), lefts[i] * rights[i]), "product matches i64"
+    0
+
+[[test]]
+fn test_mul_known_large() -> i32
+    let max64 = bi("18446744073709551615")
+    let square = max64.mul(@max64)
+    assert eq_big(square, "340282366920938463426481119284349108225"), "(2^64-1)^2"
+    let a = bi("123456789012345678901234567890")
+    let b = bi("98765432109876543210")
+    let product = a.mul(@b)
+    assert eq_big(product, "12193263113702179522496570642237463801111263526900"), "product"
+    0
+
+[[test]]
+fn test_mul_karatsuba_matches_algebra() -> i32
+    # Above KARATSUBA_THRESHOLD: (2^n - 1)^2 = 2^2n - 2^(n+1) + 1.
+    let n: i64 = 2100
+    let one = bigint_one()
+    let a = pow2(n).sub(@one)
+    let square = a.mul(@a)
+    let next = pow2(n + 1)
+    let expected = pow2(2 * n).sub(@next).add(@one)
+    assert square.cmp(@expected) == Ordering.Equal, "(2^2100-1)^2"
+    # Distributivity with a third large factor: a*(a+1) = a^2 + a.
+    let plus_one = a.add(@one)
+    let product = a.mul(@plus_one)
+    let distributed = square.add(@a)
+    assert product.cmp(@distributed) == Ordering.Equal, "a*(a+1) = a^2 + a"
+    0
+
+# ============================================================================
+# Division
+# ============================================================================
+
+[[test]]
+fn test_divmod_trunc_small_signs() -> i32
+    let xs: [5]i64 = [7, -7, 7, -7, 0]
+    let ys: [5]i64 = [3, 3, -3, -3, 5]
+    let qs: [5]i64 = [2, -2, -2, 2, 0]
+    let rs: [5]i64 = [1, -1, 1, -1, 0]
+    for i in 0..5
+        let a = bigint_from_i64(xs[i])
+        let b = bigint_from_i64(ys[i])
+        match a.divmod_trunc(@b)
+            Ok(dm) =>
+                assert eq_i(dm.quotient, qs[i]), "trunc quotient"
+                assert eq_i(dm.remainder, rs[i]), "trunc remainder"
+            Err(_) =>
+                assert false, "no division by zero here"
+    0
+
+[[test]]
+fn test_divmod_floor_python_table() -> i32
+    let xs: [6]i64 = [7, -7, 7, -7, 1, -1]
+    let ys: [6]i64 = [3, 3, -3, -3, -1, 1]
+    let qs: [6]i64 = [2, -3, -3, 2, -1, -1]
+    let rs: [6]i64 = [1, 2, -2, -1, 0, 0]
+    for i in 0..6
+        let a = bigint_from_i64(xs[i])
+        let b = bigint_from_i64(ys[i])
+        match a.divmod_floor(@b)
+            Ok(dm) =>
+                assert eq_i(dm.quotient, qs[i]), "floor quotient"
+                assert eq_i(dm.remainder, rs[i]), "floor remainder"
+            Err(_) =>
+                assert false, "no division by zero here"
+    0
+
+[[test]]
+fn test_div_trunc_rem_trunc_div_floor_rem_floor_agree() -> i32
+    let a = bi("-12345678901234567890")
+    let b = bi("987654321")
+    let tq = match a.div_trunc(@b)
+        Ok(v) => v
+        Err(_) => bigint_zero()
+    let tr = match a.rem_trunc(@b)
+        Ok(v) => v
+        Err(_) => bigint_zero()
+    let fq = match a.div_floor(@b)
+        Ok(v) => v
+        Err(_) => bigint_zero()
+    let fr = match a.rem_floor(@b)
+        Ok(v) => v
+        Err(_) => bigint_zero()
+    assert eq_big(tq.mul(@b).add(@tr), "-12345678901234567890"), "trunc: q*b + r = a"
+    assert eq_big(fq.mul(@b).add(@fr), "-12345678901234567890"), "floor: q*b + r = a"
+    assert eq_big(tq.sub(@fq), "1"), "floor quotient is one lower when signs differ"
+    0
+
+[[test]]
+fn test_divmod_by_zero_is_an_error() -> i32
+    let a = bi("12345678901234567890")
+    let zero = bigint_zero()
+    match a.divmod_trunc(@zero)
+        Ok(_) =>
+            assert false, "trunc division by zero must fail"
+        Err(e) =>
+            assert is_div_zero(e), "trunc error is DivideByZero"
+    match a.divmod_floor(@zero)
+        Ok(_) =>
+            assert false, "floor division by zero must fail"
+        Err(e) =>
+            assert is_div_zero(e), "floor error is DivideByZero"
+    match zero.divmod_trunc(@zero)
+        Ok(_) =>
+            assert false, "0/0 must fail"
+        Err(e) =>
+            assert is_div_zero(e), "0/0 error is DivideByZero"
+    0
+
+[[test]]
+fn test_divmod_large_known_quotient_and_remainder() -> i32
+    let five = bigint_from_i64(5)
+    let seven = bigint_from_i64(7)
+    let five50 = got(five.pow(50))
+    let five100 = got(five.pow(100))
+    let ten50 = pow2(50).mul(@five50)        # 10^50
+    let ten100 = pow2(100).mul(@five100)     # 10^100
+    let d = ten50.add(@seven)                # 10^50 + 7
+    match ten100.divmod_floor(@d)
+        Ok(dm) =>
+            # 10^50 = -7 (mod d), so 10^100 = 49 (mod d), and the quotient
+            # follows from q*b + r = a.
+            assert eq(@dm.remainder, "49"), "10^100 % (10^50+7)"
+            let back = dm.quotient.mul(@d).add(@dm.remainder)
+            assert back.cmp(@ten100) == Ordering.Equal, "q*b + r = 10^100"
+        Err(_) =>
+            assert false, "not a zero divisor"
+    0
+
+[[test]]
+fn test_divmod_knuth_addback_vector() -> i32
+    # Hacker's Delight's divmnu add-back exercise: a 96-bit by 64-bit divide
+    # whose corrected quotient estimate still needs the add-back step.
+    let a = bh("ffffffffffffffffffffffff")
+    let b = bh("8000000000000001")
+    match a.divmod_trunc(@b)
+        Ok(dm) =>
+            assert eqh(@dm.quotient, "1ffffffff"), "quotient"
+            assert eqh(@dm.remainder, "7ffffffe00000000"), "remainder"
+        Err(_) =>
+            assert false, "not a zero divisor"
+    0
+
+[[test]]
+fn test_divmod_floor_invariant_for_large_values() -> i32
+    let one = bigint_one()
+    let five = bigint_from_i64(5)
+    let five50 = got(five.pow(50))
+    let five100 = got(five.pow(100))
+    let seven = bigint_from_i64(7)
+    let b1 = pow2(64).sub(@one)                       # 2^64 - 1
+    let a1 = pow2(256).sub(@one)                      # 2^256 - 1
+    let d = pow2(50).mul(@five50).add(@seven)         # 10^50 + 7
+    let a2 = pow2(100).mul(@five100).neg()            # -10^100
+    let p100 = pow2(100)
+    let a3 = pow2(200).add(@p100).sub(@one)
+    let b3 = bi("-98765432109876543210987654321")
+    let a4 = pow2(127).sub(@one)
+    let b4 = pow2(64)
+    check_floor_invariant(a1, b1)
+    check_floor_invariant(a2, d)
+    check_floor_invariant(a3, b3)
+    check_floor_invariant(a4, b4)
+    0
+
+# ============================================================================
+# Exponentiation and shifts
+# ============================================================================
+
+[[test]]
+fn test_pow_matches_algebra() -> i32
+    let two = bigint_from_i64(2)
+    assert eq_i(got(two.pow(10)), 1024), "2^10"
+    assert eq_i(got(bigint_zero().pow(0)), 1), "0^0 is 1"
+    let p256 = got(two.pow(256))
+    assert p256.cmp(@pow2(256)) == Ordering.Equal, "2^256"
+    assert eq_big(got(bigint_from_i64(-2).pow(11)), "-2048"), "(-2)^11 keeps the sign"
+    assert eq_big(got(bigint_from_i64(-2).pow(10)), "1024"), "(-2)^10 is positive"
+    0
+
+[[test]]
+fn test_pow_negative_exponent_is_an_error() -> i32
+    match bigint_from_i64(2).pow(-1)
+        Ok(_) =>
+            assert false, "a negative exponent has no integer value"
+        Err(e) =>
+            match e
+                NegativeExponent => pass
+                DivideByZero =>
+                    assert false, "wrong error"
+                NegativeShift =>
+                    assert false, "wrong error"
+                Overflow =>
+                    assert false, "wrong error"
+                EmptyString =>
+                    assert false, "wrong error"
+                BadDigit(_) =>
+                    assert false, "wrong error"
+                BadRadix(_) =>
+                    assert false, "wrong error"
+    0
+
+[[test]]
+fn test_shl_and_shr_positive() -> i32
+    let one = bigint_one()
+    assert eq_big(got(one.shl(101)), "2535301200456458802993406410752"), "1 << 101"
+    let a = bi("2535301200456458802993406410752")
+    assert eq_big(got(a.shr(101)), "1"), "2^101 >> 101"
+    assert eq_big(got(a.shr(100)), "2"), "2^101 >> 100"
+    assert eq_big(got(a.shl(0)), "2535301200456458802993406410752"), "shift by 0 is identity"
+    0
+
+[[test]]
+fn test_shr_is_arithmetic_on_negatives() -> i32
+    let cases: [6]i64 = [-1, -3, -4, -5, -7, -8]
+    let wanted: [6]i64 = [-1, -2, -2, -3, -4, -4]
+    for i in 0..6
+        let a = bigint_from_i64(cases[i])
+        assert eq_i(got(a.shr(1)), wanted[i]), "negative >> 1 floors"
+    let big_neg = bigint_from_i64(-5)
+    assert eq_i(got(big_neg.shr(100)), -1), "a negative shifted out is -1"
+    assert eq_i(got(bigint_from_i64(5).shr(100)), 0), "a positive shifted out is 0"
+    0
+
+[[test]]
+fn test_negative_shift_is_an_error() -> i32
+    match bigint_one().shl(-1)
+        Ok(_) =>
+            assert false, "shl direction is positive only"
+        Err(e) =>
+            match e
+                NegativeShift => pass
+                DivideByZero =>
+                    assert false, "wrong error"
+                NegativeExponent =>
+                    assert false, "wrong error"
+                Overflow =>
+                    assert false, "wrong error"
+                EmptyString =>
+                    assert false, "wrong error"
+                BadDigit(_) =>
+                    assert false, "wrong error"
+                BadRadix(_) =>
+                    assert false, "wrong error"
+    match bigint_one().shr(-1)
+        Ok(_) =>
+            assert false, "shr direction is positive only"
+        Err(e) =>
+            match e
+                NegativeShift => pass
+                DivideByZero =>
+                    assert false, "wrong error"
+                NegativeExponent =>
+                    assert false, "wrong error"
+                Overflow =>
+                    assert false, "wrong error"
+                EmptyString =>
+                    assert false, "wrong error"
+                BadDigit(_) =>
+                    assert false, "wrong error"
+                BadRadix(_) =>
+                    assert false, "wrong error"
+    0
+
+# ============================================================================
+# Bitwise
+# ============================================================================
+
+[[test]]
+fn test_bitwise_python_table() -> i32
+    let xs: [5]i64 = [5, -5, -5, 5, -6]
+    let ys: [5]i64 = [3, 3, -3, -3, -3]
+    let ands: [5]i64 = [1, 3, -7, 5, -8]
+    let ors: [5]i64 = [7, -5, -1, -3, -1]
+    let xors: [5]i64 = [6, -8, 6, -8, 7]
+    for i in 0..5
+        let a = bigint_from_i64(xs[i])
+        let b = bigint_from_i64(ys[i])
+        assert eq_i(a.bit_and(@b), ands[i]), "and"
+        assert eq_i(a.bit_or(@b), ors[i]), "or"
+        assert eq_i(a.bit_xor(@b), xors[i]), "xor"
+    0
+
+[[test]]
+fn test_bit_not_is_minus_x_minus_one() -> i32
+    let xs: [6]i64 = [0, 1, -1, 5, -6, 12345]
+    for i in 0..6
+        let a = bigint_from_i64(xs[i])
+        assert eq_i(a.bit_not(), ~xs[i]), "not x = -x - 1"
+    0
+
+[[test]]
+fn test_bitwise_identities_on_large_values() -> i32
+    let small = bigint_from_i64(12345)
+    let a = pow2(200).add(@small)
+    let neg_one = bigint_from_i64(-1)
+    assert eq_big(bigint_zero().bit_or(@neg_one), "-1"), "0 | -1 = -1"
+    assert a.bit_and(@neg_one).cmp(@a) == Ordering.Equal, "a & -1 = a"
+    assert bigint_zero().bit_xor(@a).cmp(@a) == Ordering.Equal, "0 ^ a = a"
+    assert a.bit_xor(@a).is_zero(), "a ^ a = 0"
+    let inverted = a.bit_not()
+    assert a.bit_xor(@inverted).cmp(@neg_one) == Ordering.Equal, "a ^ ~a = -1"
+    assert a.bit_or(@inverted).cmp(@neg_one) == Ordering.Equal, "a | ~a = -1"
+    0
+
+# ============================================================================
+# Comparison, bit length
+# ============================================================================
+
+[[test]]
+fn test_cmp_orders_signs_and_magnitudes() -> i32
+    let a = bi("-100000000000000000000")
+    let b = bi("-100000000000000000001")
+    let c = bi("100000000000000000000")
+    let z = bigint_zero()
+    assert a.cmp(@b) == Ordering.Greater, "-1e20 > -1e20-1"
+    assert b.cmp(@a) == Ordering.Less, "reverse"
+    assert a.cmp(@z) == Ordering.Less, "negative < zero"
+    assert z.cmp(@c) == Ordering.Less, "zero < positive"
+    assert a.cmp(@a) == Ordering.Equal, "self"
+    let zero = bigint_zero()
+    assert z.cmp(@zero) == Ordering.Equal, "zeros"
+    0
+
+[[test]]
+fn test_bit_length() -> i32
+    assert bigint_zero().bit_length() == 0, "zero"
+    assert bigint_from_i64(1).bit_length() == 1, "one"
+    assert bigint_from_i64(255).bit_length() == 8, "255"
+    assert bigint_from_i64(256).bit_length() == 9, "256"
+    assert pow2(64).bit_length() == 65, "2^64"
+    assert pow2(64).neg().bit_length() == 65, "negative has the magnitude's length"
+    assert bi("-1023").bit_length() == 10, "1023"
+    0
+
+# ============================================================================
+# Strings and radices
+# ============================================================================
+
+[[test]]
+fn test_decimal_round_trip() -> i32
+    let values: [5]StrView = [
+        "0",
+        "-1",
+        "123456789012345678901234567890",
+        "-99999999999999999999999999999999999999999999999999",
+        "340282366920938463426481119284349108225"
+    ]
+    for i in 0..5
+        let v = bi(values[i])
+        assert same_text(v.to_decimal(), values[i]), "decimal round trip"
+    0
+
+[[test]]
+fn test_radix_round_trip_every_radix() -> i32
+    let v = bi("-123456789012345678901234567890")
+    for radix in 2..37
+        let text = match v.to_radix(radix)
+            Ok(s) => s
+            Err(_) => string_new()
+        assert not text.is_empty(), "to_radix produces text"
+        let back = match bigint_from_radix(text.as_view(), radix)
+            Ok(b) => b
+            Err(_) => bigint_zero()
+        assert back.cmp(@v) == Ordering.Equal, "radix round trip"
+    0
+
+[[test]]
+fn test_radix_known_digits() -> i32
+    let v = bi("255")
+    let binary = match v.to_radix(2)
+        Ok(s) => s.as_view().eq("11111111")
+        Err(_) => false
+    assert binary, "255 in binary"
+    let hex = match v.to_radix(16)
+        Ok(s) => s.as_view().eq("ff")
+        Err(_) => false
+    assert hex, "255 in hex"
+    let base36 = match v.to_radix(36)
+        Ok(s) => s.as_view().eq("73")
+        Err(_) => false
+    assert base36, "255 base 36"
+    let z36 = match bigint_from_radix("z", 36)
+        Ok(parsed) => parsed
+        Err(_) => bigint_zero()
+    assert eq_big(z36, "35"), "z is 35 in base 36"
+    assert eq_big(bh("FF"), "255"), "uppercase hex parses"
+    assert eq_big(bi("+42"), "42"), "leading plus"
+    0
+
+[[test]]
+fn test_parse_errors() -> i32
+    match bigint_from_decimal("")
+        Ok(_) =>
+            assert false, "empty text is not a number"
+        Err(e) =>
+            match e
+                EmptyString => pass
+                DivideByZero =>
+                    assert false, "wrong error"
+                NegativeExponent =>
+                    assert false, "wrong error"
+                NegativeShift =>
+                    assert false, "wrong error"
+                Overflow =>
+                    assert false, "wrong error"
+                BadDigit(_) =>
+                    assert false, "wrong error"
+                BadRadix(_) =>
+                    assert false, "wrong error"
+    match bigint_from_decimal("-")
+        Ok(_) =>
+            assert false, "a lone sign is not a number"
+        Err(e) =>
+            match e
+                EmptyString => pass
+                DivideByZero =>
+                    assert false, "wrong error"
+                NegativeExponent =>
+                    assert false, "wrong error"
+                NegativeShift =>
+                    assert false, "wrong error"
+                Overflow =>
+                    assert false, "wrong error"
+                BadDigit(_) =>
+                    assert false, "wrong error"
+                BadRadix(_) =>
+                    assert false, "wrong error"
+    match bigint_from_decimal("12x")
+        Ok(_) =>
+            assert false, "a trailing letter is not a decimal digit"
+        Err(e) =>
+            match e
+                BadDigit(c) =>
+                    assert c == 'x', "names the offending byte"
+                DivideByZero =>
+                    assert false, "wrong error"
+                NegativeExponent =>
+                    assert false, "wrong error"
+                NegativeShift =>
+                    assert false, "wrong error"
+                Overflow =>
+                    assert false, "wrong error"
+                EmptyString =>
+                    assert false, "wrong error"
+                BadRadix(_) =>
+                    assert false, "wrong error"
+    0
+
+[[test]]
+fn test_bad_radix_is_rejected_both_ways() -> i32
+    match bigint_from_radix("11", 1)
+        Ok(_) =>
+            assert false, "radix 1 is meaningless"
+        Err(e) =>
+            match e
+                BadRadix(r) =>
+                    assert r == 1, "names the radix"
+                DivideByZero =>
+                    assert false, "wrong error"
+                NegativeExponent =>
+                    assert false, "wrong error"
+                NegativeShift =>
+                    assert false, "wrong error"
+                Overflow =>
+                    assert false, "wrong error"
+                EmptyString =>
+                    assert false, "wrong error"
+                BadDigit(_) =>
+                    assert false, "wrong error"
+    match bigint_from_i64(5).to_radix(37)
+        Ok(_) =>
+            assert false, "radix 37 is out of range"
+        Err(e) =>
+            match e
+                BadRadix(r) =>
+                    assert r == 37, "names the radix"
+                DivideByZero =>
+                    assert false, "wrong error"
+                NegativeExponent =>
+                    assert false, "wrong error"
+                NegativeShift =>
+                    assert false, "wrong error"
+                Overflow =>
+                    assert false, "wrong error"
+                EmptyString =>
+                    assert false, "wrong error"
+                BadDigit(_) =>
+                    assert false, "wrong error"
+    0
+
+[[test]]
+fn test_error_describe() -> i32
+    match bigint_from_decimal("x")
+        Ok(_) =>
+            assert false, "x is not a number"
+        Err(e) =>
+            let text = e.describe()
+            assert same_text(text, "byte 120 is not a digit in this radix"), "bad digit"
+    0

@@ -1351,6 +1351,88 @@ selective `import ritzlib.span { Span }` reaches them too.
 
 ---
 
+### bigint
+
+**Module**: `ritzlib.bigint`
+
+Arbitrary-precision signed integers with Python's integer semantics where
+they differ from C's: `divmod_floor` rounds the quotient toward negative
+infinity and gives the remainder the divisor's sign; `shr` is arithmetic;
+`bit_and`/`bit_or`/`bit_xor`/`bit_not` treat a negative value as an infinite
+two's complement. `divmod_trunc` is the C/Rust pair (quotient toward zero,
+remainder takes the dividend's sign). Division by zero is a
+`BigIntError.DivideByZero`, never a trap.
+
+```ritz
+import ritzlib.gvec { Vec }
+
+struct BigInt
+    negative: bool       # never true for zero
+    limbs: Vec<u64>      # magnitude, little-endian, no trailing zero limb
+```
+
+**Constructors**:
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `bigint_zero` | `fn() -> BigInt` | Zero |
+| `bigint_one` | `fn() -> BigInt` | One |
+| `bigint_from_i64` | `fn(n: i64) -> BigInt` | Any i64, including `i64::MIN` |
+| `bigint_from_u64` | `fn(n: u64) -> BigInt` | Any u64 |
+| `bigint_from_decimal` | `fn(text: StrView) -> Result<BigInt, BigIntError>` | Decimal, optional sign |
+| `bigint_from_radix` | `fn(text: StrView, radix: i64) -> Result<BigInt, BigIntError>` | Radix 2..=36, optional sign |
+
+**Methods** (`impl BigInt`):
+
+| Method | Signature | Description |
+|--------|-----------|-------------|
+| `a.is_zero()` | `fn() -> bool` | Exactly zero |
+| `a.is_negative()` | `fn() -> bool` | Less than zero |
+| `a.sign()` | `fn() -> i64` | -1, 0 or 1 |
+| `a.bit_length()` | `fn() -> i64` | Significant bits of the magnitude |
+| `a.clone()` | `fn() -> BigInt` | Copy |
+| `a.neg()` | `fn() -> BigInt` | Additive inverse |
+| `a.abs()` | `fn() -> BigInt` | Magnitude |
+| `a.add(@b)` | `fn(other: @BigInt) -> BigInt` | Sum |
+| `a.sub(@b)` | `fn(other: @BigInt) -> BigInt` | Difference |
+| `a.mul(@b)` | `fn(other: @BigInt) -> BigInt` | Product (Karatsuba above 32 limbs) |
+| `a.divmod_trunc(@b)` | `fn(other: @BigInt) -> Result<DivMod, BigIntError>` | Truncating quotient and remainder |
+| `a.divmod_floor(@b)` | `fn(other: @BigInt) -> Result<DivMod, BigIntError>` | Floor quotient and remainder (Python) |
+| `a.div_trunc(@b)`, `a.rem_trunc(@b)` | `fn(other: @BigInt) -> Result<BigInt, BigIntError>` | One half of `divmod_trunc` |
+| `a.div_floor(@b)`, `a.rem_floor(@b)` | `fn(other: @BigInt) -> Result<BigInt, BigIntError>` | One half of `divmod_floor` |
+| `a.pow(e)` | `fn(exponent: i64) -> Result<BigInt, BigIntError>` | `a^e`; `NegativeExponent` below zero |
+| `a.shl(n)`, `a.shr(n)` | `fn(bits: i64) -> Result<BigInt, BigIntError>` | Left; arithmetic right; `NegativeShift` below zero |
+| `a.bit_and(@b)`, `a.bit_or(@b)`, `a.bit_xor(@b)` | `fn(other: @BigInt) -> BigInt` | Two's-complement bitwise ops |
+| `a.bit_not()` | `fn() -> BigInt` | `-a - 1` |
+| `a.cmp(@b)` | `fn(other: @BigInt) -> Ordering` | Three-way comparison |
+| `a.to_i64()` | `fn() -> Option<i64>` | None when it does not fit |
+| `a.to_u64()` | `fn() -> Option<u64>` | None when negative or too large |
+| `a.to_radix(r)` | `fn(radix: i64) -> Result<String, BigIntError>` | Radix 2..=36, lowercase |
+| `a.to_decimal()` | `fn() -> String` | Decimal text |
+
+`DivMod` has the fields `quotient` and `remainder`, both `BigInt`. A library
+never ends the program: every failure is a `BigIntError` naming the cause.
+
+```ritz
+import ritzlib.bigint
+import ritzlib.strview { StrView }
+
+pub fn main() -> i32
+    let a = match bigint_from_decimal("123456789012345678901234567890")
+        Ok(v) => v
+        Err(_) => bigint_zero()
+    let b = bigint_from_i64(7)
+    match a.divmod_floor(@b)
+        Ok(dm) =>
+            let text = dm.quotient.to_decimal()
+            if text.as_view().eq("17636684144620811271604938270") and dm.remainder.is_zero()
+                return 0
+            return 1
+        Err(_) => 2
+```
+
+---
+
 ## String Utilities
 
 ### strview

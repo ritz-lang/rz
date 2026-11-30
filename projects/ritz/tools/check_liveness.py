@@ -90,6 +90,8 @@ RITZLIB_ALLOWLIST = {
                   "production importer lands with them",
     "unicode.ritz": "Unicode character properties for z8 and Rythoz (AGAST #5200); "
                     "its first production importer lands with them",
+    "bigint.ritz": "general-purpose arbitrary-precision integers for Rythoz "
+                   "(epic #5182); its first production importer lands with Rythoz",
 }
 
 # A `.ritz` file with one of these as a directory component, or named test_*,
