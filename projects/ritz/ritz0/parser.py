@@ -3004,6 +3004,14 @@ class Parser:
                 impl_type = rast.NamedType(span, type_name, type_args)
 
         self._skip_newlines()
+        # A marker trait impl has no body: `impl Send for Job` on one line.
+        # Any other trait still needs one.
+        if trait_name in ("Send", "Sync") and not self._at(TokenType.INDENT):
+            block = rast.ImplBlock(span, trait_name, type_name, [], type_params, impl_type,
+                                   type_param_bounds=type_param_bounds)
+            block.trait_span = first_tok.span
+            block.type_span = type_tok.span
+            return block
         self._expect(TokenType.INDENT)
 
         # Create self_type for bare 'self' parameter support

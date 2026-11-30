@@ -749,7 +749,9 @@ gone, so a Weak never dangles. A cycle of strong Rcs never frees; break it with
 a Weak back-link.
 
 Not thread-safe: the counts are plain `i64`, so an `Rc<T>` must stay on one
-thread. Ritz has no Send/Sync marker to enforce that yet (AGAST #5280).
+thread. Neither `Rc<T>` nor `Weak<T>` implements the `Send` or `Sync` marker
+traits, so a boundary that requires `<T: Send>` refuses to move one across a
+thread (AGAST #5280).
 
 **Constructors** are free generic functions, like `vec_new<T>`:
 
