@@ -1,18 +1,18 @@
-# ping: an ICMP echo every second through the ring-2 network service
-# (AGAST #4751, #5087)
+# ping: an ICMP echo every interval through the ring-2 network service.
 #
 # harland docs/RING2_NET.md "Ring-3 tools": NetAttach, ShmMap and NetAddr
-# (net_attach) once, then one libnet net_ping per probe. `ping [-c N]
-# <address>` sends one probe a second until N have gone; with no -c it runs
-# until Ctrl-C, which the console delivers to the foreground tool
-# (tty/console.ritz, TTY_FG_CHILDREN from rzsh) as status 130. With no
-# network service NetAttach answers Errno.NoDev and ping exits 19 before
-# publishing.
+# (net_attach) once, then one libnet net_ping per probe. `ping [-6] [-c N]
+# [-i secs] [-W secs] <address>` sends one probe an interval until N have
+# gone; with no -c it runs until Ctrl-C, which the console delivers to the
+# foreground tool (tty/console.ritz, TTY_FG_CHILDREN from rzsh) as status
+# 130. With no network service NetAttach answers Errno.NoDev and ping exits
+# 19 before publishing.
 #
 # A reply prints `N bytes from A: icmp_seq=S time=T ms`, a probe with no
 # reply by its deadline prints `no reply for icmp_seq=S`, and -c N ends with
 # the transmitted/received/loss line and the rtt min/avg/max line. Exit 0 if
-# any reply arrived, 1 if none did; an attach failure exits its errno.
+# any reply arrived, 1 if none did, 2 for a bad command line; an attach
+# failure exits its errno.
 #
 # Each probe is its own APP_PING, and libnet's request id and netd's fresh
 # ICMP identifier per echo match a reply to its own probe (net_abi,
@@ -20,11 +20,12 @@
 # than taken for S's. The sequence ping prints is its own probe ordinal; the
 # wire echo's ICMP sequence is netd's fixed PING_SEQ.
 #
-# Time is CLOCK_MONOTONIC (ritzlib.timer), not a count of poll rounds: a
-# probe's deadline and its round trip both come from that clock, and ping
-# parks in ShmWait (net_attach wait_data) between replies instead of
-# yielding in a busy loop. The command line and the summary arithmetic are
-# ping_cli.ritz, host-tested in test/test_ping_cli.ritz.
+# The command line, the ICMPv6 echo core and the summary arithmetic are
+# ping_cli.ritz, host-tested in test/test_ping_cli.ritz. The exchange's
+# APP_PING carries a 4-byte IPv4 peer (net_abi's AppDesc.addr), so that is
+# the path this tool drives today; naming an IPv6 destination on the
+# exchange waits on netd's IPv6 path, and the ICMPv6 core here is ready for
+# it.
 
 import ritzlib.span { Span, span_from_strview }
 import ritzlib.strview { StrView }
@@ -36,13 +37,11 @@ import libnet.ring { AppBytes, app_req_ring, app_ev_ring }
 import net_addr { Ipv4 }
 import net_attach { wake_service, net_attach, wait_data, usage_error }
 import net_tool { fail, print_ping_reply, print_ping_summary, print_ping_timeout }
-import ping_cli { PingCommand, PingOptions, USAGE, parse_command, stats_new, PingStats }
+import ping_cli {
+    PingCommand, PingOptions, PingTarget, USAGE, EXIT_NONE, parse_command,
+    stats_new, PingStats, exit_code,
+}
 
-# libnet's PING_DEADLINE_MS: no reply this many ms after a probe is
-# published means it got none.
-const PROBE_DEADLINE_MS: i64 = 1000
-# One probe a second, counted from the probe's start.
-const PROBE_INTERVAL_NS: i64 = 1000 * NANOS_PER_MILLI
 # netd keeps one APP_PING per attachment and answers a second one
 # Errno.Inval. Its deadline starts after ours (it starts when netd
 # publishes the echo, not when the app does), and its expiry is noticed on
@@ -64,12 +63,13 @@ struct ProbeAnswer
 var g_exchange: NetExchange
 
 # One probe: publish one APP_PING, then park in ShmWait until its reply or
-# its deadline. Some(answer) for a reply, None for no reply by the
+# its `wait_ms` deadline. Some(answer) for a reply, None for no reply by the
 # deadline. An Errno.Inval from netd (it still holds the previous probe)
 # republishes this probe after BUSY_GRACE_MS; the probe's clock restarts
 # with each publish.
-fn probe(host: Ipv4, payload: StrView, exchange: u64) -> Option<ProbeAnswer>
+fn probe(host: Ipv4, payload: StrView, exchange: u64, wait_ms: u64) -> Option<ProbeAnswer>
     var reply: AppBytes = [0; 2048]      # APP_SLOT, written out as libnet does
+    let deadline_ns: i64 = (wait_ms as i64) * NANOS_PER_MILLI
     let busy_since: i64 = now_nanos()
     loop
         let sent_ns: i64 = now_nanos()
@@ -95,7 +95,6 @@ fn probe(host: Ipv4, payload: StrView, exchange: u64) -> Option<ProbeAnswer>
                     break
                 PingResult.Pending =>
                     let elapsed: i64 = now_nanos() - sent_ns
-                    let deadline_ns: i64 = PROBE_DEADLINE_MS * NANOS_PER_MILLI
                     if elapsed < deadline_ns
                         var remaining_ms: i64 = (deadline_ns - elapsed) / NANOS_PER_MILLI
                         if remaining_ms < 1
@@ -110,6 +109,46 @@ fn probe(host: Ipv4, payload: StrView, exchange: u64) -> Option<ProbeAnswer>
         if now_nanos() - busy_since > BUSY_LIMIT_NS
             return None
         wait_data(exchange, BUSY_GRACE_MS)
+
+# Probe `host` on the IPv4 exchange `count` times (0: until Ctrl-C), one
+# every `interval_ms` from the probe's start, and print each reply and the
+# final summary. Returns the run's exit status.
+fn run_v4(host: Ipv4, opts: PingOptions, exchange: u64) -> i32
+    let payload: StrView = "ritz ping"
+    let interval_ns: i64 = (opts.interval_ms as i64) * NANOS_PER_MILLI
+    var stats: PingStats = stats_new()
+    var seq: u64 = 1
+    loop
+        let started: i64 = now_nanos()
+        match probe(host, payload, exchange, opts.wait_ms)
+            Some(answer) =>
+                stats.record_reply(answer.rtt_us)
+                print_ping_reply(answer.addr, answer.length, seq, answer.rtt_us)
+            None =>
+                stats.record_timeout()
+                print_ping_timeout(seq)
+        if opts.count != 0 and stats.transmitted() >= opts.count
+            break
+        # One probe an interval, counted from this probe's start: a reply
+        # returns before the interval, a lost probe at its deadline.
+        let elapsed: i64 = now_nanos() - started
+        if elapsed < interval_ns
+            sleep_ms((interval_ns - elapsed) / NANOS_PER_MILLI)
+        seq += 1
+    print_ping_summary(
+        stats.transmitted(), stats.received_count(), stats.loss_percent(),
+        stats.min_rtt_us(), stats.avg_rtt_us(), stats.max_rtt_us()
+    )
+    exit_code(stats.received_count())
+
+# An IPv6 target has no exchange path yet: net_abi's AppDesc.addr names an
+# IPv4 peer, and netd's IPv6 echo is part of the IPv6 netd work (AGAST
+# #5371..#5375). The ICMPv6 core (ping_cli's build_echo_request and
+# match_reply) is ready for that path, so ping -6 reports the service is
+# IPv4-only and exits as a run with no replies.
+fn run_v6() -> i32
+    eprint("ping: IPv6 echo is not answered by this network service\n")
+    EXIT_NONE
 
 pub fn main(args: Span<StrView>) -> i32
     let opts: PingOptions = match parse_command(args)
@@ -126,31 +165,6 @@ pub fn main(args: Span<StrView>) -> i32
             exchange = a.handle
         Err(e) => return fail("ping", e.call, e.errno)
 
-    let payload: StrView = "ritz ping"
-    var stats: PingStats = stats_new()
-    var seq: u64 = 1
-    loop
-        let started: i64 = now_nanos()
-        match probe(opts.host, payload, exchange)
-            Some(answer) =>
-                stats.record_reply(answer.rtt_us)
-                print_ping_reply(answer.addr, answer.length, seq, answer.rtt_us)
-            None =>
-                stats.record_timeout()
-                print_ping_timeout(seq)
-        if opts.count != 0 and stats.transmitted() >= opts.count
-            break
-        # One probe a second, counted from this probe's start: a reply
-        # returns before the interval, a lost probe at its deadline.
-        let elapsed: i64 = now_nanos() - started
-        if elapsed < PROBE_INTERVAL_NS
-            sleep_ms((PROBE_INTERVAL_NS - elapsed) / NANOS_PER_MILLI)
-        seq += 1
-
-    print_ping_summary(
-        stats.transmitted(), stats.received_count(), stats.loss_percent(),
-        stats.min_rtt_us(), stats.avg_rtt_us(), stats.max_rtt_us()
-    )
-    if stats.received_count() > 0
-        return 0
-    1
+    match opts.target
+        PingTarget.V4(host) => run_v4(host, opts, exchange)
+        PingTarget.V6(_) => run_v6()
