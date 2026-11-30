@@ -1,0 +1,154 @@
+# lib/search.ritz - the search list and ndots candidate order
+#
+# resolv.conf(5) semantics: a name is tried as written and under each `search`
+# domain.  A trailing dot makes the name absolute and yields one candidate.
+# Otherwise the name's dot count against `options ndots:n` decides whether the
+# name or the search domains are tried first.  This module is pure: it owns no
+# socket, clock or file.
+
+import ritzlib.gvec { Vec, vec_with_cap }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new, string_with_cap }
+import ritzlib.strview { StrView }
+
+import lib.drain { drain_move }
+import lib.name { canonical_name }
+import lib.types { MAX_LABEL_LEN }
+
+# resolv.conf keeps at most six search domains (MAXDNSRCH).
+pub const MAX_SEARCH_DOMAINS: i64 = 6
+# One candidate per search domain, plus the name as written.
+pub const MAX_CANDIDATES: i64 = MAX_SEARCH_DOMAINS + 1
+# RES_MAXNDOTS: a larger threshold is meaningless.
+pub const MAX_NDOTS: i64 = 15
+# resolv.conf's default `ndots`.
+pub const DEFAULT_NDOTS: i64 = 1
+# The longest presentation text of a name, without its trailing dot.
+pub const MAX_DOMAIN_LEN: i64 = 253
+
+# Why a text is not usable as a search domain.
+pub enum SearchError
+    EmptyDomain
+    InvalidDomain(StrView)      # views the text the caller passed
+    TooManyDomains
+
+impl SearchError
+    # The failure as one line, for a caller's diagnostic.
+    pub fn describe(self: SearchError) -> String
+        var out: String = string_new()
+        match self
+            EmptyDomain => format_into(@&out, "the search domain is empty")
+            InvalidDomain(domain) => format_into(@&out, "`{domain}` is not a domain")
+            TooManyDomains => format_into(@&out, "at most {MAX_SEARCH_DOMAINS} search domains")
+        out
+
+# The resolver's `search` domains, in order, and its `ndots` threshold.
+pub struct SearchList
+    domains: Vec<String>        # canonical, no trailing dot
+    ndots: i64
+
+pub fn search_list_new() -> SearchList
+    SearchList { domains: vec_new<String>(), ndots: DEFAULT_NDOTS }
+
+impl Drop for SearchList
+    fn drop(self: @&SearchList)
+        drain_move<String>(@&self.domains)
+
+# True for a byte a DNS label may carry in resolv.conf text.  The name is
+# canonical before it is checked, so letters are lowercase.
+fn label_byte(byte: u8) -> bool
+    (byte >= 'a' and byte <= 'z') or (byte >= '0' and byte <= '9') or
+        byte == '-' or byte == '_'
+
+# True when canonical `domain` is a dotted name of at most MAX_DOMAIN_LEN bytes
+# whose labels are each 1..MAX_LABEL_LEN label bytes.
+fn valid_domain(domain: StrView) -> bool
+    if domain.len > MAX_DOMAIN_LEN
+        return false
+    var label_len: i64 = 0
+    for byte in domain
+        if byte == '.'
+            if label_len == 0
+                return false
+            label_len = 0
+        else
+            if not label_byte(byte)
+                return false
+            label_len += 1
+            if label_len > MAX_LABEL_LEN
+                return false
+    label_len > 0
+
+# The number of dots in canonical `name`.
+fn dot_count(name: StrView) -> i64
+    var count: i64 = 0
+    for byte in name
+        if byte == '.'
+            count += 1
+    count
+
+# Push canonical `name` under canonical `domain` when the result is a legal
+# name; an append past the name limit could never be sent, so it is skipped.
+fn push_appended(out: @&Vec<String>, name: StrView, domain: StrView)
+    let total: i64 = name.len + 1 + domain.len
+    if total > MAX_DOMAIN_LEN
+        return
+    var candidate: String = string_with_cap(total)
+    format_into(@&candidate, "{name}.{domain}")
+    out.push(candidate)
+
+impl SearchList
+    # The number of domains on the list.
+    pub fn len(self: @SearchList) -> i64
+        self.domains.len
+
+    # True when there is no search domain.
+    pub fn is_empty(self: @SearchList) -> bool
+        self.domains.len == 0
+
+    # The `ndots` threshold in force.
+    pub fn ndots(self: @SearchList) -> i64
+        self.ndots
+
+    # Set the `ndots` threshold, clamped to 0..MAX_NDOTS as resolv.conf does.
+    pub fn set_ndots(self: @&SearchList, dots: i64)
+        if dots < 0
+            self.ndots = 0
+        else if dots > MAX_NDOTS
+            self.ndots = MAX_NDOTS
+        else
+            self.ndots = dots
+
+    # Append `domain` when it is a valid name and the list is below its cap.
+    # The stored domain is canonical: lowercased, one trailing dot removed.
+    pub fn add(self: @&SearchList, domain: StrView) -> Result<(), SearchError>
+        if domain.len == 0
+            return Err(SearchError.EmptyDomain)
+        if self.domains.len >= MAX_SEARCH_DOMAINS
+            return Err(SearchError.TooManyDomains)
+        let canonical: String = canonical_name(domain)
+        if canonical.eq(".") or not valid_domain(canonical.as_view())
+            return Err(SearchError.InvalidDomain(domain))
+        self.domains.push(canonical)
+        Ok(())
+
+    # The names to try for `name`, in order.  A trailing dot is absolute and
+    # yields one candidate; otherwise each search domain is appended, before
+    # or after the name as written according to its dot count against ndots.
+    pub fn candidates(self: @SearchList, name: StrView) -> Vec<String>
+        var out: Vec<String> = vec_with_cap<String>(MAX_CANDIDATES)
+        if name.len > 0 and name.get(name.len - 1) == '.'
+            out.push(canonical_name(name))
+            return out
+        let key: String = canonical_name(name)
+        if key.eq(".")
+            out.push(key)
+            return out
+        let absolute_first: bool = dot_count(key.as_view()) >= self.ndots
+        if absolute_first
+            out.push(key.clone())
+        for i in 0..self.domains.len
+            push_appended(@&out, key.as_view(), self.domains[i].as_view())
+        if not absolute_first
+            out.push(key.clone())
+        out

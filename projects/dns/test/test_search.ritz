@@ -1,0 +1,529 @@
+# test/test_search.ritz - search list and ndots candidate generation
+#
+# A resolver tries a name as written and under each search domain in an order
+# set by the name's dot count against ndots (resolv.conf(5)).  The tables check
+# that pure order; the rest drive the same order through the resolver over the
+# fake transport and check which candidate answers.
+#
+# Fixtures are space-separated text rather than arrays: the same list reads in
+# one line at the call site and needs no fixed-size binding.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.net_addr { SocketAddr }
+import ritzlib.string { String, string_new, string_with_cap }
+import ritzlib.strview { StrView }
+
+import lib.drain { drain_move }
+import lib.policy { Policy, client_profile, policy_new }
+import lib.resolver {
+    ResolveConfig, ResolveError, Resolver, resolve_config_default, resolver_new,
+    resolver_with_config,
+}
+import lib.search {
+    DEFAULT_NDOTS, MAX_CANDIDATES, MAX_NDOTS, MAX_SEARCH_DOMAINS, SearchError,
+    SearchList, search_list_new,
+}
+import lib.types { Message, RecordType }
+import lib.wire { parse_message }
+
+import test.support.fake_dns {
+    FakeClock, FakeRandom, FakeTransport, Step, addr, fake_clock, fake_random,
+    fake_transport, ip4,
+}
+
+# A resolver over `transport`, its clock at 10000 ms.
+fn make_resolver(transport: FakeTransport) -> Resolver<FakeTransport, FakeClock, FakeRandom>
+    resolver_new(transport, fake_clock(10_000), fake_random(7))
+
+# The same, with an explicit config.
+fn make_resolver_with(
+    transport: FakeTransport, config: ResolveConfig
+) -> Resolver<FakeTransport, FakeClock, FakeRandom>
+    resolver_with_config(transport, fake_clock(10_000), fake_random(7), config)
+
+# A config with each knob named at the call site.
+fn config(timeout_ms: u64, tries: i64, cname_depth: i64, cache_capacity: i64) -> ResolveConfig
+    ResolveConfig {
+        timeout_ms: timeout_ms,
+        tries: tries,
+        cname_depth: cname_depth,
+        cache_capacity: cache_capacity,
+    }
+
+# One lease server.
+fn one_server(text: StrView) -> Vec<SocketAddr>
+    var out: Vec<SocketAddr> = vec_new<SocketAddr>()
+    out.push(addr(text))
+    out
+
+# A policy with an unrestricted profile over `servers`.
+fn unrestricted_over(servers: Vec<SocketAddr>) -> Policy
+    var policy = policy_new()
+    var profile = client_profile("unrestricted")
+    profile.allow(".")
+    policy.add_profile(profile)
+    policy.set_lease_servers(servers)
+    policy
+
+# `count` copies of `byte`.
+fn repeated(byte: u8, count: i64) -> String
+    var out: String = string_with_cap(count)
+    for i in 0..count
+        out.push(byte)
+    out
+
+# A fixture word and the text after it.
+struct Word
+    text: StrView
+    rest: StrView
+
+# The next space-separated word of `rest`, and the remainder.
+fn next_word(rest: StrView) -> Word
+    let space: i64 = rest.find_byte(' ')
+    if space < rest.len
+        Word { text: rest.take(space), rest: rest.skip(space + 1) }
+    else
+        Word { text: rest, rest: rest.skip(rest.len) }
+
+# Add each space-separated domain to `search`, failing the calling test if one
+# is refused.
+[[test_helper]]
+fn add_all(search: @&SearchList, domains: StrView)
+    var rest: StrView = domains
+    while rest.len > 0
+        let step: Word = next_word(rest)
+        rest = step.rest
+        if step.text.len > 0
+            match search.add(step.text)
+                Ok(_) =>
+                    pass
+                Err(_) =>
+                    assert false, "the fixture domain is a valid search domain"
+
+# Fail the calling test unless `search` generates exactly the space-separated
+# `expected` candidates for `name`, in that order.
+[[test_helper]]
+fn assert_candidates(search: @SearchList, name: StrView, expected: StrView)
+    var got: Vec<String> = search.candidates(name)
+    defer drain_move<String>(@&got)
+    var rest: StrView = expected
+    var index: i64 = 0
+    while rest.len > 0
+        let step: Word = next_word(rest)
+        rest = step.rest
+        if step.text.len > 0
+            assert index < got.len, "no more candidates than expected"
+            assert got[index].eq(step.text), "the candidate order"
+            index += 1
+    assert index == got.len, "the candidate count"
+
+# Fail the calling test unless answer 0 is the A record a.b.c.d.
+[[test_helper]]
+fn assert_answer_a(msg: @Message, a: u8, b: u8, c: u8, d: u8)
+    assert msg.answers.len > 0, "there is an answer"
+    match msg.answers[0].rdata
+        A(ip) =>
+            assert ip.a == a and ip.b == b and ip.c == c and ip.d == d, "the address"
+        _ =>
+            assert false, "the answer is an A record"
+
+[[test]]
+fn test_candidates_try_a_trailing_dot_name_once_and_absolutely() -> i32
+    var search = search_list_new()
+    add_all(@&search, "corp.example example")
+    assert_candidates(@search, "www.example.com.", "www.example.com")
+    0
+
+[[test]]
+fn test_candidates_try_search_domains_before_a_short_name() -> i32
+    var search = search_list_new()
+    add_all(@&search, "corp.example example")
+    assert_candidates(@search, "www", "www.corp.example www.example www")
+    0
+
+[[test]]
+fn test_candidates_try_the_name_first_when_it_has_ndots_dots() -> i32
+    var search = search_list_new()
+    add_all(@&search, "corp.example example")
+    assert_candidates(
+        @search, "www.example.com",
+        "www.example.com www.example.com.corp.example www.example.com.example")
+    0
+
+[[test]]
+fn test_candidates_use_ndots_to_choose_the_order() -> i32
+    var search = search_list_new()
+    add_all(@&search, "corp.example")
+    search.set_ndots(2)
+    assert_candidates(@search, "example.com", "example.com.corp.example example.com")
+    assert_candidates(@search, "a.example.com", "a.example.com a.example.com.corp.example")
+    0
+
+[[test]]
+fn test_candidates_with_ndots_zero_try_the_name_first() -> i32
+    var search = search_list_new()
+    add_all(@&search, "corp.example")
+    search.set_ndots(0)
+    assert_candidates(@search, "www", "www www.corp.example")
+    0
+
+[[test]]
+fn test_candidates_without_a_search_list_try_the_name_once() -> i32
+    var search = search_list_new()
+    assert search.is_empty(), "a new search list is empty"
+    assert_candidates(@search, "www", "www")
+    assert_candidates(@search, "www.example.com", "www.example.com")
+    0
+
+[[test]]
+fn test_candidates_lowercase_the_name_and_its_search_domains() -> i32
+    var search = search_list_new()
+    add_all(@&search, "Corp.Example.")
+    assert_candidates(@search, "WWW", "www.corp.example www")
+    0
+
+[[test]]
+fn test_candidates_treat_the_root_as_itself() -> i32
+    var search = search_list_new()
+    add_all(@&search, "corp.example")
+    assert_candidates(@search, ".", ".")
+    assert_candidates(@search, "", ".")
+    0
+
+[[test]]
+fn test_search_list_starts_at_ndots_one() -> i32
+    let search = search_list_new()
+    assert search.ndots() == DEFAULT_NDOTS, "the default threshold"
+    assert DEFAULT_NDOTS == 1, "resolv.conf's default"
+    0
+
+[[test]]
+fn test_set_ndots_clamps_to_the_documented_range() -> i32
+    var search = search_list_new()
+    add_all(@&search, "corp.example")
+    search.set_ndots(99)
+    assert search.ndots() == MAX_NDOTS, "a high value clamps to fifteen"
+    assert_candidates(@search, "a.b", "a.b.corp.example a.b")
+    search.set_ndots(-1)
+    assert search.ndots() == 0, "a negative value clamps to zero"
+    assert_candidates(@search, "www", "www www.corp.example")
+    0
+
+[[test]]
+fn test_search_rejects_an_empty_domain() -> i32
+    var search = search_list_new()
+    match search.add("")
+        Ok(_) =>
+            assert false, "the empty domain is refused"
+        Err(error) =>
+            match error
+                EmptyDomain => pass
+                _ =>
+                    assert false, "an empty domain is EmptyDomain"
+    assert search.len() == 0, "nothing was added"
+    0
+
+[[test]]
+fn test_search_rejects_an_invalid_domain() -> i32
+    var search = search_list_new()
+    match search.add(".")
+        Ok(_) =>
+            assert false, "the root is not a search domain"
+        Err(error) =>
+            match error
+                InvalidDomain(_) => pass
+                _ =>
+                    assert false, "the root is an invalid domain"
+    match search.add("a..b")
+        Ok(_) =>
+            assert false, "an empty label is invalid"
+        Err(error) =>
+            match error
+                InvalidDomain(_) => pass
+                _ =>
+                    assert false, "an empty label is an invalid domain"
+    match search.add("bad space")
+        Ok(_) =>
+            assert false, "a space is invalid"
+        Err(error) =>
+            match error
+                InvalidDomain(_) => pass
+                _ =>
+                    assert false, "a space is an invalid domain"
+    let long_label: String = repeated('a', 64)
+    match search.add(long_label.as_view())
+        Ok(_) =>
+            assert false, "a label over 63 bytes is invalid"
+        Err(error) =>
+            match error
+                InvalidDomain(_) => pass
+                _ =>
+                    assert false, "an over-long label is an invalid domain"
+    assert search.len() == 0, "nothing invalid was added"
+    0
+
+[[test]]
+fn test_search_rejects_a_domain_over_the_name_limit() -> i32
+    var search = search_list_new()
+    var name: String = string_new()
+    for label in 0..4
+        if label > 0
+            name.push('.')
+        let part: String = repeated('a', 63)
+        name.push_str(part.as_view())
+    assert name.len() == 255, "four 63-byte labels and their dots"
+    match search.add(name.as_view())
+        Ok(_) =>
+            assert false, "a domain over 253 bytes is invalid"
+        Err(error) =>
+            match error
+                InvalidDomain(_) => pass
+                _ =>
+                    assert false, "an over-long domain is an invalid domain"
+    0
+
+[[test]]
+fn test_search_caps_the_list_at_six_domains() -> i32
+    var search = search_list_new()
+    add_all(@&search, "a.example b.example c.example d.example e.example f.example")
+    assert search.len() == MAX_SEARCH_DOMAINS, "all six are kept in order"
+    match search.add("g.example")
+        Ok(_) =>
+            assert false, "a seventh domain is refused"
+        Err(error) =>
+            match error
+                TooManyDomains => pass
+                _ =>
+                    assert false, "past the cap is TooManyDomains"
+    assert search.len() == MAX_SEARCH_DOMAINS, "the list is bounded"
+    0
+
+[[test]]
+fn test_search_list_of_a_thousand_is_bounded() -> i32
+    var search = search_list_new()
+    var refused: i64 = 0
+    for i in 0..1000
+        match search.add("x.example")
+            Ok(_) =>
+                pass
+            Err(_) =>
+                refused += 1
+    assert search.len() == MAX_SEARCH_DOMAINS, "only the cap is kept"
+    assert refused == 1000 - MAX_SEARCH_DOMAINS, "the rest is refused"
+    var got: Vec<String> = search.candidates("www")
+    defer drain_move<String>(@&got)
+    assert got.len <= MAX_CANDIDATES, "the candidate list is bounded"
+    0
+
+[[test]]
+fn test_candidates_skip_an_append_that_would_exceed_the_name_limit() -> i32
+    var search = search_list_new()
+    add_all(@&search, "corp.example")
+    var name: String = string_new()
+    for label in 0..4
+        if label > 0
+            name.push('.')
+        let part: String = repeated('a', 60)
+        name.push_str(part.as_view())
+    assert name.len() == 243, "a 243-byte name"
+    assert_candidates(@search, name.as_view(), name.as_view())
+    0
+
+[[test]]
+fn test_search_error_describes_every_failure() -> i32
+    let empty: SearchError = SearchError.EmptyDomain
+    let invalid: SearchError = SearchError.InvalidDomain("bad domain")
+    let many: SearchError = SearchError.TooManyDomains
+    assert empty.describe().len() > 0, "empty"
+    assert invalid.describe().len() > 0, "invalid"
+    assert many.describe().len() > 0, "too many"
+    0
+
+[[test]]
+fn test_resolve_name_tries_search_domains_first_for_a_short_name() -> i32
+    var transport = fake_transport()
+    transport.push_step(Step.A(ip4(10, 0, 0, 7), 300))
+    var resolver = make_resolver(transport)
+    resolver.set_policy(unrestricted_over(one_server("10.0.0.53:53")))
+    var search = search_list_new()
+    add_all(@&search, "corp.example")
+    resolver.set_search(search)
+    assert resolver.search().len() == 1, "the search list is installed"
+    assert resolver.search().ndots() == DEFAULT_NDOTS, "its threshold is the default"
+    match resolver.resolve_name("www", RecordType.A, "unrestricted")
+        Ok(resolved) =>
+            assert resolved.candidate.eq("www.corp.example"), "the search domain answered"
+            assert_answer_a(@resolved.message, 10, 0, 0, 7)
+        Err(_) =>
+            assert false, "the search domain answers"
+    assert resolver.transport().contact_count() == 1, "one query"
+    let query: @Vec<u8> = resolver.transport().query_at(0)
+    match parse_message(query.as_view().as_bytes())
+        Ok(msg) =>
+            assert msg.name_eq_text(msg.questions[0].name, "www.corp.example"), "the query name"
+        Err(_) =>
+            assert false, "the query parses"
+    0
+
+[[test]]
+fn test_resolve_name_falls_back_to_the_name_after_nxdomain() -> i32
+    var transport = fake_transport()
+    transport.push_step(Step.NxDomain(60))
+    transport.push_step(Step.A(ip4(93, 184, 216, 34), 300))
+    var resolver = make_resolver(transport)
+    resolver.set_policy(unrestricted_over(one_server("10.0.0.53:53")))
+    var search = search_list_new()
+    add_all(@&search, "corp.example")
+    resolver.set_search(search)
+    match resolver.resolve_name("www", RecordType.A, "unrestricted")
+        Ok(resolved) =>
+            assert resolved.candidate.eq("www"), "the name as written answered"
+            assert_answer_a(@resolved.message, 93, 184, 216, 34)
+        Err(_) =>
+            assert false, "the as-written name answers"
+    assert resolver.transport().contact_count() == 2, "the search domain was tried first"
+    0
+
+[[test]]
+fn test_resolve_name_tries_the_name_first_when_it_has_ndots_dots() -> i32
+    var transport = fake_transport()
+    transport.push_step(Step.A(ip4(93, 184, 216, 34), 300))
+    var resolver = make_resolver(transport)
+    resolver.set_policy(unrestricted_over(one_server("10.0.0.53:53")))
+    var search = search_list_new()
+    add_all(@&search, "corp.example")
+    resolver.set_search(search)
+    match resolver.resolve_name("www.example.com", RecordType.A, "unrestricted")
+        Ok(resolved) =>
+            assert resolved.candidate.eq("www.example.com"), "the fully-qualified name answered"
+        Err(_) =>
+            assert false, "the as-written name answers first"
+    assert resolver.transport().contact_count() == 1, "one query"
+    0
+
+[[test]]
+fn test_resolve_name_tries_a_trailing_dot_name_once() -> i32
+    var transport = fake_transport()
+    transport.push_step(Step.A(ip4(93, 184, 216, 34), 300))
+    var resolver = make_resolver(transport)
+    resolver.set_policy(unrestricted_over(one_server("10.0.0.53:53")))
+    var search = search_list_new()
+    add_all(@&search, "corp.example")
+    resolver.set_search(search)
+    match resolver.resolve_name("www.example.com.", RecordType.A, "unrestricted")
+        Ok(resolved) =>
+            assert resolved.candidate.eq("www.example.com"), "the absolute name answered"
+        Err(_) =>
+            assert false, "the absolute name answers"
+    assert resolver.transport().contact_count() == 1, "no search candidate was tried"
+    0
+
+[[test]]
+fn test_resolve_name_reports_nxdomain_when_every_candidate_is_nxdomain() -> i32
+    var transport = fake_transport()
+    transport.push_step(Step.NxDomain(60))
+    transport.push_step(Step.NxDomain(60))
+    var resolver = make_resolver(transport)
+    resolver.set_policy(unrestricted_over(one_server("10.0.0.53:53")))
+    var search = search_list_new()
+    add_all(@&search, "corp.example")
+    resolver.set_search(search)
+    match resolver.resolve_name("www", RecordType.A, "unrestricted")
+        Ok(_) =>
+            assert false, "no candidate exists"
+        Err(error) =>
+            match error
+                NxDomain => pass
+                _ =>
+                    assert false, "NXDOMAIN from every candidate"
+    assert resolver.transport().contact_count() == 2, "both candidates were tried"
+    0
+
+[[test]]
+fn test_resolve_name_preserves_nodata_from_the_shortest_candidate() -> i32
+    var transport = fake_transport()
+    transport.push_step(Step.NxDomain(60))
+    transport.push_step(Step.NoData(30))
+    var resolver = make_resolver(transport)
+    resolver.set_policy(unrestricted_over(one_server("10.0.0.53:53")))
+    var search = search_list_new()
+    add_all(@&search, "corp.example")
+    resolver.set_search(search)
+    match resolver.resolve_name("www", RecordType.A, "unrestricted")
+        Ok(_) =>
+            assert false, "there is no A record"
+        Err(error) =>
+            match error
+                NoData => pass
+                _ =>
+                    assert false, "the existing name has no A record"
+    0
+
+[[test]]
+fn test_resolve_name_preserves_nodata_from_the_absolute_candidate() -> i32
+    var transport = fake_transport()
+    transport.push_step(Step.NoData(30))
+    transport.push_step(Step.NxDomain(60))
+    var resolver = make_resolver(transport)
+    resolver.set_policy(unrestricted_over(one_server("10.0.0.53:53")))
+    var search = search_list_new()
+    add_all(@&search, "corp.example")
+    resolver.set_search(search)
+    match resolver.resolve_name("www.example.com", RecordType.A, "unrestricted")
+        Ok(_) =>
+            assert false, "there is no A record"
+        Err(error) =>
+            match error
+                NoData => pass
+                _ =>
+                    assert false, "the absolute name exists but has no A record"
+    0
+
+[[test]]
+fn test_resolve_name_keeps_trying_after_nodata() -> i32
+    var transport = fake_transport()
+    transport.push_step(Step.NoData(30))
+    transport.push_step(Step.A(ip4(192, 0, 2, 44), 300))
+    var resolver = make_resolver(transport)
+    resolver.set_policy(unrestricted_over(one_server("10.0.0.53:53")))
+    var search = search_list_new()
+    add_all(@&search, "corp.example")
+    resolver.set_search(search)
+    match resolver.resolve_name("www", RecordType.A, "unrestricted")
+        Ok(resolved) =>
+            assert resolved.candidate.eq("www"), "the name as written answered"
+            assert_answer_a(@resolved.message, 192, 0, 2, 44)
+        Err(_) =>
+            assert false, "NODATA on the search domain does not stop the search"
+    assert resolver.transport().contact_count() == 2, "both candidates were tried"
+    0
+
+[[test]]
+fn test_resolve_name_stops_on_a_failure_that_is_not_nxdomain() -> i32
+    var transport = fake_transport()
+    transport.push_step(Step.NxDomain(60))
+    transport.push_step(Step.Timeout)
+    var resolver = make_resolver_with(transport, config(2000, 1, 8, 16))
+    resolver.set_policy(unrestricted_over(one_server("10.0.0.53:53")))
+    var search = search_list_new()
+    add_all(@&search, "corp.example")
+    resolver.set_search(search)
+    match resolver.resolve_name("www", RecordType.A, "unrestricted")
+        Ok(_) =>
+            assert false, "a timeout is not an answer"
+        Err(error) =>
+            match error
+                Timeout => pass
+                _ =>
+                    assert false, "the timeout is reported"
+    assert resolver.transport().contact_count() == 2, "the failure stopped the search"
+    0
+
+[[test]]
+fn test_default_config_matches_the_documented_knobs() -> i32
+    let cfg: ResolveConfig = resolve_config_default()
+    assert cfg.timeout_ms == 2000, "a two second attempt"
+    assert cfg.tries == 3, "three tries per server"
+    assert cfg.cname_depth == 8, "eight CNAME hops"
+    assert cfg.cache_capacity == 256, "256 entries"
+    0
