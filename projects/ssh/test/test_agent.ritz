@@ -1,0 +1,536 @@
+# projects/ssh/test/test_agent.ritz - the ssh-agent protocol client
+#
+# The protocol is driven over an in-process stub: `StubStream` records what
+# the client wrote and replays a scripted reply, so every field the client
+# sends and every answer it parses is checked without a socket.
+
+import ritzlib.endian { endian_write_u32_be }
+import ritzlib.errno { Errno, errno_from_raw }
+import ritzlib.fd { Fd, fd_adopt }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.os.env { env_get }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.sys { SYS_CONNECT, SYS_SOCKET, syscall3 }
+import ritzlib.testlib { buf_eq }
+
+import cryptosec.ed25519 { Ed25519PublicKey, Ed25519SecretKey, Ed25519Signature }
+
+import ssh.agent {
+    AgentError,
+    AgentMessage,
+    AgentSignature,
+    AgentStream,
+    Identities,
+    Identity,
+    MAX_IDENTITIES,
+    MAX_MESSAGE,
+    MAX_SIGN_DATA,
+    ED25519_SIGN_FLAGS,
+    identities,
+    sign,
+}
+
+# The message bytes as a span.  StrView and Span<u8> have the same shape;
+# this crosses from text to the byte-stream API without copying.
+fn bytes_of(text: StrView) -> [u8]
+    Span<u8> { ptr: text.ptr, len: text.len }
+
+fn push_u32(out: @&String, value: u32)
+    var bytes: [4]u8
+    endian_write_u32_be(@bytes, 0, value)
+    out.push_span(@bytes)
+
+fn push_len_bytes(out: @&String, bytes: [u8])
+    push_u32(out, bytes.len as u32)
+    out.push_span(bytes)
+
+fn push_len_text(out: @&String, text: StrView)
+    push_len_bytes(out, bytes_of(text))
+
+# Prefix `body` with its four-byte length: one complete agent message.
+fn frame(body: @String) -> String
+    var out: String = string_new()
+    push_u32(@&out, body.len() as u32)
+    out.push_span(bytes_of(body.as_view()))
+    out
+
+# A transport that records the client's bytes and replays a scripted reply.
+struct StubStream
+    written: String
+    reply: String
+    at: i64
+
+fn stub_new(reply: String) -> StubStream
+    StubStream { written: string_new(), reply: reply, at: 0 }
+
+impl AgentStream for StubStream
+    fn write_all(self: @&StubStream, bytes: [u8]) -> Result<(), Errno>
+        self.written.push_span(bytes)
+        Ok(())
+
+    fn read_exact(self: @&StubStream, bytes: [u8]) -> Result<(), Errno>
+        let reply: StrView = self.reply.as_view()
+        if bytes.len > reply.len - self.at
+            return Err(Errno.Io)
+        for i in 0..bytes.len
+            bytes[i] = reply.get(self.at + i)
+        self.at += bytes.len
+        Ok(())
+
+# A framed identities answer that holds no identities.
+fn empty_identities_reply() -> String
+    var body: String = string_new()
+    body.push(AgentMessage.IdentitiesAnswer as u8)
+    push_u32(@&body, 0)
+    frame(@body)
+
+# A fixed ed25519 key for the signature tests.
+fn test_seed() -> [32]u8
+    var seed: [32]u8
+    for i in 0..32
+        seed[i] = (i + 1) as u8
+    seed
+
+# An ssh-ed25519 public-key blob (RFC 8709): the algorithm name and the key.
+fn ed25519_blob(public_bytes: [32]u8) -> String
+    var blob: String = string_new()
+    push_len_text(@&blob, "ssh-ed25519")
+    push_len_bytes(@&blob, @public_bytes)
+    blob
+
+fn describe_is(e: AgentError, want: StrView) -> bool
+    let text: String = e.describe()
+    text.as_view().eq(want)
+
+[[test]]
+fn test_request_identities_writes_the_framed_message() -> i32
+    var stub = stub_new(empty_identities_reply())
+    match identities(@&stub)
+        Ok(found) =>
+            assert found.is_empty(), "an empty answer has no identities"
+        Err(_) =>
+            assert false, "an empty answer parses"
+    let expected: [5]u8 = [0, 0, 0, 1, 11]
+    assert buf_eq(bytes_of(stub.written.as_view()), @expected), "one framed type byte"
+    0
+
+[[test]]
+fn test_identities_answer_parses_the_ed25519_key_and_comment() -> i32
+    let public: Ed25519PublicKey = Ed25519SecretKey.from_seed(test_seed()).public()
+    let public_bytes: [32]u8 = public.to_bytes()
+    let blob: String = ed25519_blob(public_bytes)
+    var body: String = string_new()
+    body.push(AgentMessage.IdentitiesAnswer as u8)
+    push_u32(@&body, 1)
+    push_len_bytes(@&body, bytes_of(blob.as_view()))
+    push_len_text(@&body, "alice@example")
+    var stub = stub_new(frame(@body))
+    match identities(@&stub)
+        Ok(found) =>
+            assert found.len() == 1, "one identity"
+            match found.identity_at(0)
+                Some(identity) =>
+                    let same_comment: bool = identity.comment().eq("alice@example")
+                    assert same_comment, "the agent's comment"
+                    let got_blob: [u8] = identity.key_blob()
+                    let want_blob: [u8] = bytes_of(blob.as_view())
+                    assert buf_eq(got_blob, want_blob), "key blob round-trips"
+                    match identity.ed25519_public()
+                        Some(key) =>
+                            assert buf_eq(@key, @public_bytes), "the ed25519 public key"
+                        None =>
+                            assert false, "the blob is an ed25519 key"
+                None =>
+                    assert false, "index 0 exists"
+        Err(_) =>
+            assert false, "a one-identity answer parses"
+    0
+
+[[test]]
+fn test_identities_get_outside_the_answer_is_none() -> i32
+    var stub = stub_new(empty_identities_reply())
+    match identities(@&stub)
+        Ok(found) =>
+            assert found.identity_at(0).is_none(), "index 0 of an empty answer"
+            assert found.identity_at(-1).is_none(), "a negative index"
+        Err(_) =>
+            assert false, "an empty answer parses"
+    0
+
+[[test]]
+fn test_ed25519_public_rejects_another_algorithm() -> i32
+    var body: String = string_new()
+    body.push(AgentMessage.IdentitiesAnswer as u8)
+    push_u32(@&body, 1)
+    var blob: String = string_new()
+    push_len_text(@&blob, "ssh-rsa")
+    var zeros: [32]u8
+    push_len_bytes(@&blob, @zeros)
+    push_len_bytes(@&body, bytes_of(blob.as_view()))
+    push_len_text(@&body, "rsa-key")
+    var stub = stub_new(frame(@body))
+    match identities(@&stub)
+        Ok(found) =>
+            match found.identity_at(0)
+                Some(identity) =>
+                    let not_ed25519: bool = identity.ed25519_public().is_none()
+                    assert not_ed25519, "ssh-rsa is not ed25519"
+                None =>
+                    assert false, "index 0 exists"
+        Err(_) =>
+            assert false, "a one-identity answer parses"
+    0
+
+[[test]]
+fn test_agent_failure_is_reported_as_failure() -> i32
+    var body: String = string_new()
+    body.push(AgentMessage.Failure as u8)
+    var stub = stub_new(frame(@body))
+    match identities(@&stub)
+        Ok(_) =>
+            assert false, "SSH_AGENT_FAILURE is not an answer"
+        Err(e) =>
+            assert describe_is(e, "agent refused the request"), "the named failure"
+    0
+
+[[test]]
+fn test_unexpected_message_type_is_reported_with_its_byte() -> i32
+    var body: String = string_new()
+    body.push(AgentMessage.SignResponse as u8)
+    var stub = stub_new(frame(@body))
+    match identities(@&stub)
+        Ok(_) =>
+            assert false, "a sign response is not an identities answer"
+        Err(e) =>
+            assert describe_is(e, "agent sent unexpected message type 14"), "the type byte"
+    0
+
+[[test]]
+fn test_unknown_message_type_is_reported_as_unexpected() -> i32
+    var body: String = string_new()
+    body.push(99)
+    var stub = stub_new(frame(@body))
+    match identities(@&stub)
+        Ok(_) =>
+            assert false, "an unknown type is not an answer"
+        Err(e) =>
+            assert describe_is(e, "agent sent unexpected message type 99"), "unknown type"
+    0
+
+[[test]]
+fn test_declared_length_over_the_cap_is_too_big() -> i32
+    var reply: String = string_new()
+    push_u32(@&reply, (MAX_MESSAGE + 1) as u32)
+    var stub = stub_new(reply)
+    match identities(@&stub)
+        Ok(_) =>
+            assert false, "an oversized message is not read"
+        Err(e) => match e
+            AgentError.TooBig(n) =>
+                assert n == MAX_MESSAGE + 1, "the declared length"
+            _ =>
+                assert false, "TooBig"
+    0
+
+[[test]]
+fn test_reply_shorter_than_its_length_is_incomplete() -> i32
+    var reply: String = string_new()
+    push_u32(@&reply, 5)
+    reply.push('x')
+    reply.push('y')
+    var stub = stub_new(reply)
+    match identities(@&stub)
+        Ok(_) =>
+            assert false, "a short reply is not an answer"
+        Err(e) => match e
+            AgentError.Incomplete(_) => pass
+            _ =>
+                assert false, "Incomplete"
+    0
+
+[[test]]
+fn test_reply_with_no_length_bytes_is_an_i_o_error() -> i32
+    var stub = stub_new(string_new())
+    match identities(@&stub)
+        Ok(_) =>
+            assert false, "an empty stream is not an answer"
+        Err(e) => match e
+            AgentError.Io(_) => pass
+            _ =>
+                assert false, "Io"
+    0
+
+[[test]]
+fn test_body_with_no_type_byte_is_truncated() -> i32
+    let body: String = string_new()
+    var stub = stub_new(frame(@body))
+    match identities(@&stub)
+        Ok(_) =>
+            assert false, "a zero-length message has no type"
+        Err(e) => match e
+            AgentError.Truncated => pass
+            _ =>
+                assert false, "Truncated"
+    0
+
+[[test]]
+fn test_missing_identity_field_is_truncated() -> i32
+    var body: String = string_new()
+    body.push(AgentMessage.IdentitiesAnswer as u8)
+    push_u32(@&body, 1)
+    var stub = stub_new(frame(@body))
+    match identities(@&stub)
+        Ok(_) =>
+            assert false, "a count with no entries is truncated"
+        Err(e) => match e
+            AgentError.Truncated => pass
+            _ =>
+                assert false, "Truncated"
+    0
+
+[[test]]
+fn test_trailing_bytes_after_the_answer_are_rejected() -> i32
+    var body: String = string_new()
+    body.push(AgentMessage.IdentitiesAnswer as u8)
+    push_u32(@&body, 0)
+    body.push(7)
+    var stub = stub_new(frame(@body))
+    match identities(@&stub)
+        Ok(_) =>
+            assert false, "trailing bytes are not ignored"
+        Err(e) => match e
+            AgentError.Trailing => pass
+            _ =>
+                assert false, "Trailing"
+    0
+
+[[test]]
+fn test_identity_count_over_the_cap_is_refused() -> i32
+    var body: String = string_new()
+    body.push(AgentMessage.IdentitiesAnswer as u8)
+    push_u32(@&body, (MAX_IDENTITIES + 1) as u32)
+    var stub = stub_new(frame(@body))
+    match identities(@&stub)
+        Ok(_) =>
+            assert false, "a huge identity count is not parsed"
+        Err(e) => match e
+            AgentError.TooManyIdentities(n) =>
+                assert n == MAX_IDENTITIES + 1, "the count"
+            _ =>
+                assert false, "TooManyIdentities"
+    0
+
+[[test]]
+fn test_sign_request_writes_key_data_and_flags() -> i32
+    var key: [3]u8 = [1, 2, 3]
+    var data: [4]u8 = [9, 8, 7, 6]
+    var signature: [64]u8
+    for i in 0..64
+        signature[i] = i as u8
+    var inner: String = string_new()
+    push_len_text(@&inner, "ssh-ed25519")
+    push_len_bytes(@&inner, @signature)
+    var answer: String = string_new()
+    answer.push(AgentMessage.SignResponse as u8)
+    push_len_bytes(@&answer, bytes_of(inner.as_view()))
+    var stub = stub_new(frame(@answer))
+    match sign(@&stub, @key, @data, ED25519_SIGN_FLAGS)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a sign response parses"
+    var expected_body: String = string_new()
+    expected_body.push(AgentMessage.SignRequest as u8)
+    push_len_bytes(@&expected_body, @key)
+    push_len_bytes(@&expected_body, @data)
+    push_u32(@&expected_body, 0)
+    let expected: String = frame(@expected_body)
+    assert stub.written.eq_string(@expected), "SSH_AGENTC_SIGN_REQUEST carries key, data and flags"
+    0
+
+[[test]]
+fn test_sign_response_is_verified_with_cryptosec() -> i32
+    let secret: Ed25519SecretKey = Ed25519SecretKey.from_seed(test_seed())
+    let public: Ed25519PublicKey = secret.public()
+    let public_bytes: [32]u8 = public.to_bytes()
+    let message: StrView = "sign this message"
+    let signature: Ed25519Signature = secret.sign(bytes_of(message))
+    let signature_bytes: [64]u8 = signature.to_bytes()
+    let blob: String = ed25519_blob(public_bytes)
+    var inner: String = string_new()
+    push_len_text(@&inner, "ssh-ed25519")
+    push_len_bytes(@&inner, @signature_bytes)
+    var answer: String = string_new()
+    answer.push(AgentMessage.SignResponse as u8)
+    push_len_bytes(@&answer, bytes_of(inner.as_view()))
+    var stub = stub_new(frame(@answer))
+    match sign(@&stub, bytes_of(blob.as_view()), bytes_of(message), ED25519_SIGN_FLAGS)
+        Ok(result) =>
+            assert result.algorithm().eq("ssh-ed25519"), "the signature algorithm"
+            assert result.bytes().len == 64, "64 signature bytes"
+            var got: [64]u8
+            for i in 0..64
+                got[i] = result.bytes()[i]
+            let parsed: Ed25519Signature = Ed25519Signature.from_bytes(got)
+            match Ed25519PublicKey.from_bytes(public_bytes)
+                Ok(key) => match key.verify(bytes_of(message), @parsed)
+                    Ok(_) => pass
+                    Err(_) =>
+                        assert false, "the agent's signature verifies"
+                Err(_) =>
+                    assert false, "the public key is valid"
+        Err(_) =>
+            assert false, "a sign response parses"
+    0
+
+[[test]]
+fn test_sign_response_with_a_truncated_signature_is_truncated() -> i32
+    var blob: String = string_new()
+    push_u32(@&blob, 100)
+    blob.push('a')
+    blob.push('b')
+    var answer: String = string_new()
+    answer.push(AgentMessage.SignResponse as u8)
+    push_len_bytes(@&answer, bytes_of(blob.as_view()))
+    var stub = stub_new(frame(@answer))
+    var key: [3]u8 = [1, 2, 3]
+    var data: [2]u8 = [4, 5]
+    match sign(@&stub, @key, @data, ED25519_SIGN_FLAGS)
+        Ok(_) =>
+            assert false, "a truncated signature blob is not a signature"
+        Err(e) => match e
+            AgentError.Truncated => pass
+            _ =>
+                assert false, "Truncated"
+    0
+
+[[test]]
+fn test_sign_data_over_the_cap_is_refused() -> i32
+    var big: Vec<u8> = vec_new<u8>()
+    for i in 0..(MAX_SIGN_DATA + 1)
+        big.push(0)
+    let payload: [u8] = Span<u8> { ptr: big.as_ptr(), len: big.len() }
+    var key: [3]u8 = [1, 2, 3]
+    var stub = stub_new(string_new())
+    match sign(@&stub, @key, payload, ED25519_SIGN_FLAGS)
+        Ok(_) =>
+            assert false, "an oversized sign payload is not sent"
+        Err(e) => match e
+            AgentError.TooBig(n) =>
+                assert n == MAX_SIGN_DATA + 1, "the payload length"
+            _ =>
+                assert false, "TooBig"
+    0
+
+# ============================================================================
+# A real agent, when the host has one
+# ============================================================================
+#
+# The platform layer owns the `$SSH_AUTH_SOCK` connection; it does not exist
+# yet, so this test opens the socket itself.  These are the only raw syscalls
+# in the file: connect(2)'s ABI, wrapped behind `unix_connect`'s safe
+# signature.  The test skips, stating why, when there is no agent, no socket
+# or no ed25519 key.
+
+const AF_UNIX: i32 = 1
+const UNIX_STREAM: i32 = 1
+const UNIX_PATH_MAX: i64 = 107        # sun_path is 108 bytes, NUL included
+const SOCKADDR_UN_LEN: i64 = 110
+
+struct UnixStream
+    fd: Fd
+
+impl AgentStream for UnixStream
+    fn read_exact(self: @&UnixStream, bytes: [u8]) -> Result<(), Errno>
+        self.fd.read_exact(bytes)
+
+    fn write_all(self: @&UnixStream, bytes: [u8]) -> Result<(), Errno>
+        self.fd.write_all(bytes)
+
+# standard-exempt: status-return: the connect(2) syscall ABI; unix_connect
+# returns a typed Result and owns the descriptor.
+fn unix_connect(path: StrView) -> Result<UnixStream, Errno>
+    if path.len > UNIX_PATH_MAX
+        return Err(Errno.NameTooLong)
+    let raw: i32 = syscall3(SYS_SOCKET, AF_UNIX as i64, UNIX_STREAM as i64, 0) as i32
+    if raw < 0
+        return Err(errno_from_raw(raw))
+    var stream: UnixStream = UnixStream { fd: fd_adopt(raw) }
+    var addr: [110]u8
+    for i in 0..SOCKADDR_UN_LEN
+        addr[i] = 0
+    addr[0] = AF_UNIX as u8
+    for i in 0..path.len
+        addr[2 + i] = path.get(i)
+    let addrlen: i64 = 2 + path.len + 1
+    let rc: i32 = syscall3(SYS_CONNECT, raw as i64, @addr[0] as i64, addrlen) as i32
+    if rc < 0
+        stream.fd.close()
+        return Err(errno_from_raw(rc))
+    Ok(stream)
+
+# The index of the first identity whose key this client can verify, or None.
+fn first_ed25519(agent: @Identities) -> Option<i64>
+    for i in 0..agent.len()
+        match agent.identity_at(i)
+            Some(identity) => match identity.ed25519_public()
+                Some(_) => return Some(i)
+                None => pass
+            None => pass
+    None
+
+[[test]]
+fn test_real_agent_signs_with_its_ed25519_key() -> i32
+    let socket: StrView = match env_get("SSH_AUTH_SOCK")
+        Some(path) => path
+        None =>
+            eprint("skip: SSH_AUTH_SOCK is not set\n")
+            return 0
+    var stream: UnixStream = match unix_connect(socket)
+        Ok(s) => s
+        Err(e) =>
+            eprint("skip: no agent at {socket}: {e.message()}\n")
+            return 0
+    let agent: Identities = match identities(@&stream)
+        Ok(found) => found
+        Err(e) =>
+            eprint("skip: agent request failed: {e.describe().as_view()}\n")
+            return 0
+    let index: i64 = match first_ed25519(@agent)
+        Some(i) => i
+        None =>
+            eprint("skip: the agent holds no ssh-ed25519 key\n")
+            return 0
+    let identity: @Identity = match agent.identity_at(index)
+        Some(id) => id
+        None => return 1
+    let public: [32]u8 = match identity.ed25519_public()
+        Some(key) => key
+        None => return 1
+    let message: StrView = "ritz ssh-agent test"
+    let signed: AgentSignature = match sign(
+        @&stream,
+        identity.key_blob(),
+        bytes_of(message),
+        ED25519_SIGN_FLAGS,
+    )
+        Ok(result) => result
+        Err(e) =>
+            eprint("agent sign failed: {e.describe().as_view()}\n")
+            return 1
+    if not signed.algorithm().eq("ssh-ed25519")
+        return 1
+    if signed.bytes().len != 64
+        return 1
+    var signature_bytes: [64]u8
+    for i in 0..64
+        signature_bytes[i] = signed.bytes()[i]
+    let signature: Ed25519Signature = Ed25519Signature.from_bytes(signature_bytes)
+    match Ed25519PublicKey.from_bytes(public)
+        Ok(key) => match key.verify(bytes_of(message), @signature)
+            Ok(_) => 0
+            Err(_) => 1
+        Err(_) => 1
