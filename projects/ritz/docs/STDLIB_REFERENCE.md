@@ -116,6 +116,8 @@ itself.
 9. [Process Management](#process-management)
    - [process](#process) - Subprocess spawning
    - [command](#command) - Start a program with its stdio from your fds (Linux and Harland)
+   - [pager](#pager) - Send stdout through a pager program (Linux)
+   - [tty](#tty) - Terminal detection and the colour policy
    - [term](#term) - Terminal attributes and size
    - [termsession](#termsession) - Raw mode, keys and escape output
    - [timedread](#timedread) - A read that gives up after a timeout
@@ -3635,6 +3637,86 @@ fn echo_hi() -> Option<String>
                 return Some(text)
         Err(_) => pass
     None
+```
+
+---
+
+### pager
+
+**Module**: `ritzlib.pager` (Linux)
+
+Send this process's stdout through a pager program, as git does. While a
+`Pager` lives, our stdout is the pager's stdin, so the program prints as it
+always does; dropping it closes the pipe (EOF), waits for the pager and puts
+the stdout it replaced back. `start` applies git's policy and returns an
+inactive pager when paging would do no good (stdout is not a terminal, or the
+command is empty or `cat`); `spawn` pages regardless, for a forced
+`--paginate`. The command runs through `sh -c`; `LESS=FRX` and `LV=-c` are
+exported first when those variables are unset. SIGPIPE is ignored, so a
+pager the user quits makes the next write `Err(Pipe)` instead of killing the
+process. `Errno` comes with the import.
+
+| Item | Signature | Description |
+|------|-----------|-------------|
+| `Pager.start` | `fn(cmd: StrView) -> Result<Pager, Errno>` | The pager for stdout, or an inactive one when paging would do nothing; `Err` from the pipe or the spawn |
+| `Pager.spawn` | `fn(cmd: StrView) -> Result<Pager, Errno>` | Start `cmd` as the pager whether or not stdout is a terminal; `Err(Inval)` for an empty command |
+| `Pager.active` | `fn(self: @Pager) -> bool` | Whether a pager was started (an inactive one changes nothing) |
+
+```ritz
+import ritzlib.io
+import ritzlib.pager
+import ritzlib.result
+import ritzlib.strview
+
+# Print `text` through a pager that starts only for a terminal.
+fn paged(text: StrView) -> Result<(), Errno>
+    let pager: Pager = Pager.start("less")?
+    prints(text)
+    Ok(())
+```
+
+---
+
+### tty
+
+**Module**: `ritzlib.tty` (Linux and Harland)
+
+Whether a stream is a terminal, and the colour policy for one. `is_terminal`
+is ioctl TCGETS on Linux and `tty_getattr` on Harland; a pipe, file, socket or
+closed fd is false. `ColorChoice` is what a `--color` flag asks for, parsed by
+`ColorChoice.parse` ("auto", "always", "never", else `None`). `enabled` is
+git's decision per no-color.org: `Always` and `Never` win over the
+environment, and `Auto` colours a terminal unless `NO_COLOR` is set and not
+empty or `TERM` is `dumb`, and colours even a pipe when `CLICOLOR_FORCE` is
+set and not zero. `enabled_with` is the same decision with the `ColorEnv`
+switches passed in, so a test can state every row.
+
+| Item | Signature | Description |
+|------|-----------|-------------|
+| `is_terminal` | `fn(fd: i32) -> bool` | Is `fd` a terminal? |
+| `ColorChoice` | enum | `Auto`, `Always`, `Never` |
+| `ColorChoice.parse` | `fn(text: StrView) -> Option<ColorChoice>` | The choice named by "auto", "always" or "never"; `None` otherwise |
+| `ColorChoice.enabled` | `fn(self: @ColorChoice, is_tty: bool) -> bool` | The decision reading `NO_COLOR`, `CLICOLOR_FORCE` and `TERM` |
+| `ColorChoice.enabled_with` | `fn(self: @ColorChoice, env: @ColorEnv, is_tty: bool) -> bool` | The decision with the switches given |
+| `color_env` | `fn() -> ColorEnv` | The process environment's switches, to pass to `enabled_with` |
+| `ColorEnv` | struct | `no_color`, `clicolor_force`, `term_dumb` |
+
+```ritz
+import ritzlib.option
+import ritzlib.sys
+import ritzlib.tty
+
+[[test]]
+fn test_tty_example() -> i32
+    let forced: bool = match ColorChoice.parse("always")
+        Some(choice) => choice.enabled(false)
+        None => false
+    assert forced, "always"
+    let env = ColorEnv { no_color: true, clicolor_force: false, term_dumb: false }
+    let auto: ColorChoice = ColorChoice.Auto
+    assert not auto.enabled_with(@env, true)
+    assert not is_terminal(-1)
+    0
 ```
 
 ---

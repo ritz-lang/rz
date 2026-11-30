@@ -79,6 +79,11 @@ RITZLIB_ALLOWLIST = {
                  "land with those tasks",
     "diff.ritz": "the line diff for Deckard's working tree and diff/merge "
                  "(epic #5181); its first production importer lands with Deckard",
+    "tty.ritz": "terminal detection and the colour policy for Deckard's "
+                "log/diff, rz and ritz-lsp diagnostics (AGAST #5248); its "
+                "first production importers land with them",
+    "pager.ritz": "the pager for Deckard's log/diff (AGAST #5248); its first "
+                  "production importer lands with Deckard",
     "intern.ritz": "the string interner for z8 identifiers and Rythoz names "
                    "(AGAST #5206, epic #5183); its first production importer "
                    "lands with z8",
