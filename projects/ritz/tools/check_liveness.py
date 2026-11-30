@@ -94,6 +94,9 @@ RITZLIB_ALLOWLIST = {
                   "core.editor/core.pager and `!`-alias command lines, and "
                   "Rythoz's shlex (AGAST #5244, epic #5181); its first "
                   "production importer lands with Deckard",
+    "rc.ritz": "Rc/Weak shared ownership for Deckard's shared pack mappings, "
+               "interpreter host objects and Tempest/iris parent back-links "
+               "(AGAST #5247); its first production importer lands with them",
     "intern.ritz": "the string interner for z8 identifiers and Rythoz names "
                    "(AGAST #5206, epic #5183); its first production importer "
                    "lands with z8",

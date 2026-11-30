@@ -78,6 +78,7 @@ itself.
    - [ptr](#ptr) - Taking a value out of raw memory
    - [memory](#memory) - Allocators (Arena, Heap, malloc/free)
    - [box](#box) - Heap-allocated single values
+   - [rc](#rc) - Single-threaded shared ownership (`Rc<T>`, `Weak<T>`)
 3. [Collections](#collections)
    - [gvec](#gvec) - Generic dynamic array (`Vec<T>`)
    - [bitset](#bitset) - Growable 64-bit word bit set with rank and iteration
@@ -730,6 +731,66 @@ fn heap_vs_box() -> i64
 
 ritzlib once also had `ritzlib.heap`, a `Heap<T>` identical to `Box<T>` with a
 `heap_` prefix; it was folded into `box` (AGAST #3916).
+
+---
+
+### rc
+
+**Module**: `ritzlib.rc`
+
+Single-threaded shared ownership. `Rc<T>` shares one heap value among its
+clones: the value drops with the last strong handle. `Weak<T>` observes the
+value without keeping it alive, and `upgrade` succeeds only while a strong
+handle exists. The block lives until the last strong and the last weak are
+gone, so a Weak never dangles. A cycle of strong Rcs never frees; break it with
+a Weak back-link.
+
+Not thread-safe: the counts are plain `i64`, so an `Rc<T>` must stay on one
+thread. Ritz has no Send/Sync marker to enforce that yet (AGAST #5280).
+
+**Constructors** are free generic functions, like `vec_new<T>`:
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `rc_new` | `fn<T>(value: T) -> Result<Rc<T>, RcError>` | A strong handle holding `value` on the global heap; `Err(OutOfMemory)` when it cannot allocate |
+| `rc_new_in` | `fn<T>(a: *Allocator, value: T) -> Result<Rc<T>, RcError>` | `rc_new` with the block from `a`; every clone and the last Weak keep it there |
+
+**`Rc<T>` operations** are methods:
+
+| Method | Signature | Description |
+|--------|-----------|-------------|
+| `r.clone()` | `fn() -> Rc<T>` | Another strong handle; aborts if the count would overflow |
+| `r.get()` | `fn() -> @T` | The value, lent while this Rc lives |
+| `r.get_mut()` | `fn() -> Option<@&T>` | The value writable, or `None` while another strong Rc shares it |
+| `r.strong_count()` | `fn() -> i64` | How many strong handles share the value |
+| `r.weak_count()` | `fn() -> i64` | How many Weaks refer to it |
+| `r.ptr_eq(other)` | `fn(@Rc<T>) -> bool` | Whether both handles point at one shared value |
+| `r.downgrade()` | `fn() -> Weak<T>` | A Weak handle that does not keep the value alive |
+| `r.try_unwrap()` | `fn() -> Result<T, Rc<T>>` | The value when this is the only strong Rc, else the same Rc back; a live Weak keeps the emptied block until it drops |
+
+**`Weak<T>` operations** are methods:
+
+| Method | Signature | Description |
+|--------|-----------|-------------|
+| `w.upgrade()` | `fn() -> Option<Rc<T>>` | A strong handle, or `None` once every strong Rc is gone |
+| `w.strong_count()` | `fn() -> i64` | The strong count; 0 after the last one dropped |
+| `w.weak_count()` | `fn() -> i64` | How many Weaks refer to it, this one included |
+
+```ritz
+import ritzlib.option { Option }
+import ritzlib.rc { Rc, Weak, RcError, rc_new }
+import ritzlib.result { Result }
+
+fn share_and_observe() -> bool
+    match rc_new<i64>(7)
+        Ok(first) =>
+            let second: Rc<i64> = first.clone()
+            let seen: Weak<i64> = second.downgrade()
+            match seen.upgrade()
+                Some(again) => again.strong_count() == 3
+                None => false
+        Err(_) => false
+```
 
 ---
 

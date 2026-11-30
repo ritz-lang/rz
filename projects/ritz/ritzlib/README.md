@@ -133,6 +133,7 @@ pub fn main() -> i32
 | `ptr.ritz` | `ritzlib.ptr` | reads through a raw pointer that take ownership |
 | `rand.ritz` | `ritzlib.rand` | seedable pseudo-random generators, not a CSPRNG |
 | `random.ritz` | `ritzlib.random` | the OS CSPRNG, getrandom(2), as a Result |
+| `rc.ritz` | `ritzlib.rc` | single-threaded shared ownership: Rc<T> and Weak<T> |
 | `regex.ritz` | `ritzlib.regex` | regular expressions that run in linear time. |
 | `result.ritz` | `ritzlib.result` | `Result<T, E>`, a success value or an error |
 | `sha256.ritz` | `ritzlib.sha256` | SHA-256 (FIPS 180-4) over bytes, as a digest or hex text |

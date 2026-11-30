@@ -9,8 +9,9 @@ overrun of a few bytes often lands in slack and no test sees it; this check
 holds the rule at the source.
 
 Rule: in ritzlib and every projects/*/lib, `malloc(ARG) as *T` for a struct
-type T (a capitalised name) must have `sizeof(T)` in ARG, or ARG must name a
-variable whose `let`/`var` definition a few lines above has `sizeof(T)`
+type T (a capitalised name) must have `sizeof(T)` in ARG -- or `sizeof(T<...>)`
+for a generic instance, since `*T<i64>` casts to the base name T -- or ARG must
+name a variable whose `let`/`var` definition a few lines above has that
 (e.g. `let n: i64 = cap * sizeof(Slot)` then `malloc(n) as *Slot`).
 
 A deliberate non-sizeof size goes in EXEMPT, keyed by (path, type), with the
@@ -47,13 +48,22 @@ def lib_roots() -> list[Path]:
     return list(roots.values())
 
 
-def _sized_by_definition(lines: list[str], i: int, name: str, want: str) -> bool:
-    """True if `name`'s nearest let/var definition above line i contains `want`."""
+def _sizes_type(fragment: str, ty: str) -> bool:
+    """True if `fragment` sizes `ty`: `sizeof(T)` or a generic `sizeof(T<...>)`.
+
+    A generic instance's cast names the base type (`*Slot<T>`), so the size
+    expression is what carries the arguments (AGAST #5247).
+    """
+    return f"sizeof({ty})" in fragment or f"sizeof({ty}<" in fragment
+
+
+def _sized_by_definition(lines: list[str], i: int, name: str, ty: str) -> bool:
+    """True if `name`'s nearest let/var definition above line i sizes `ty`."""
     def_re = re.compile(rf"\b(?:let|var)\s+{re.escape(name)}\b[^=]*=(.*)")
     for back in lines[max(0, i - LOOKBACK) : i][::-1]:
         dm = def_re.search(back.split("#", 1)[0])
         if dm:
-            return want in dm.group(1)
+            return _sizes_type(dm.group(1), ty)
     return False
 
 
@@ -67,11 +77,10 @@ def unsized_struct_mallocs(root: Path):
             if not m:
                 continue
             ty, arg = m.group("ty"), m.group("arg").strip()
-            want = f"sizeof({ty})"
-            if want in arg:
+            if _sizes_type(arg, ty):
                 continue
             if any(
-                _sized_by_definition(lines, i, name, want)
+                _sized_by_definition(lines, i, name, ty)
                 for name in IDENT_RE.findall(arg)
             ):
                 continue
@@ -127,6 +136,7 @@ def test_checker_flags_hand_sized_mallocs(tmp_path):
         "    let fr: *Frame = malloc(fs * count as i64) as *Frame\n"
         "    let other: i64 = sizeof(Pat)\n"
         "    let wrong: *Frame = malloc(other * count) as *Frame\n"
+        "    let gen: *Gen = malloc(sizeof(Gen<i64>)) as *Gen\n"
     )
     found = [(ln, ty) for _, ln, ty, _ in unsized_struct_mallocs(tmp_path)]
     assert found == [(2, "Pat"), (4, "Slot"), (9, "Big"), (13, "Frame")]

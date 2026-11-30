@@ -1,0 +1,374 @@
+# Tests for ritzlib/rc.ritz: Rc<T> shared ownership and Weak<T>.
+#
+# ritz0 leaks a drop-bound match payload taken from a temporary call, so a
+# fallible constructor and try_unwrap are bound to a `let` before they match.
+
+import ritzlib.memory { Allocator, Arena, arena_new }
+import ritzlib.option { Option }
+import ritzlib.rc { Rc, Weak, RcError, rc_new, rc_new_in }
+import ritzlib.result { Result }
+
+# A value that counts its drops, to prove each shared value is released once.
+var g_drops: i64 = 0
+
+struct Tracked
+    id: i64
+
+impl Drop for Tracked
+    fn drop(self: @&Tracked)
+        g_drops += 1
+
+# A parent owns its child with Rc; the child points back with Weak, so the
+# strongest cycle stays acyclic.
+struct Node
+    t: Tracked
+    child: Option<Rc<Node>>
+    back: Option<Weak<Node>>
+
+fn none_alloc(ctx: *u8, len: i64) -> *u8
+    return null
+
+fn none_free(ctx: *u8, p: *u8, len: i64) -> i32
+    return 0
+
+# An arena behind an Allocator that counts the blocks a Rc hands back, so a
+# test proves the shared block's alloc and free pair up (no leak), which
+# valgrind cannot see through ritzlib's own mmap allocator.
+struct Counting
+    arena: Arena
+    allocs: i64
+    frees: i64
+
+fn counting_alloc(ctx: *u8, len: i64) -> *u8
+    let c: *Counting = ctx as *Counting
+    let p: *u8 = c.arena.alloc(len)
+    if p != null
+        c.allocs += 1
+    return p
+
+fn counting_free(ctx: *u8, p: *u8, len: i64) -> i32
+    let c: *Counting = ctx as *Counting
+    c.frees += 1
+    return 0
+
+fn counting_new(c: *Counting, size: i64) -> Allocator
+    c.arena = arena_new(size)
+    c.allocs = 0
+    c.frees = 0
+    return Allocator { ctx: c as *u8, alloc: counting_alloc, free: counting_free }
+
+[[test]]
+fn test_rc_new_holds_the_value() -> i32
+    let made: Result<Rc<i64>, RcError> = rc_new<i64>(7)
+    match made
+        Ok(r) =>
+            assert *(r.get()) == 7, "the value"
+            assert r.strong_count() == 1, "one strong"
+            assert r.weak_count() == 0, "no weak"
+        Err(_) =>
+            assert false, "the heap has room"
+    0
+
+[[test]]
+fn test_rc_clone_shares_the_value_and_its_count() -> i32
+    let made: Result<Rc<i64>, RcError> = rc_new<i64>(42)
+    match made
+        Ok(r) =>
+            let b: Rc<i64> = r.clone()
+            assert r.strong_count() == 2, "the clone adds a strong"
+            assert b.strong_count() == 2, "both see the count"
+            assert *(b.get()) == 42, "the clone shares the value"
+            assert r.ptr_eq(@b), "the clone points at the same block"
+        Err(_) =>
+            assert false, "the heap has room"
+    0
+
+[[test]]
+fn test_rc_ptr_eq_is_false_for_a_separate_block() -> i32
+    let a_made: Result<Rc<i64>, RcError> = rc_new<i64>(1)
+    let b_made: Result<Rc<i64>, RcError> = rc_new<i64>(1)
+    match a_made
+        Ok(a) =>
+            match b_made
+                Ok(b) =>
+                    assert not a.ptr_eq(@b), "equal values, separate blocks"
+                Err(_) =>
+                    assert false, "the heap has room"
+        Err(_) =>
+            assert false, "the heap has room"
+    0
+
+# The last strong drops the value; cloning and dropping a clone does not.
+[[test]]
+fn test_rc_last_strong_drops_the_value_once() -> i32
+    g_drops = 0
+    let made: Result<Rc<Tracked>, RcError> = rc_new<Tracked>(Tracked { id: 1 })
+    match made
+        Ok(r) =>
+            if true
+                let second: Rc<Tracked> = r.clone()
+                assert r.strong_count() == 2, "the clone shares it"
+                assert second.id == 1, "it reads the same value"
+            assert g_drops == 0, "one strong still holds the value"
+            assert r.strong_count() == 1, "the clone is gone"
+        Err(_) =>
+            assert false, "the heap has room"
+    assert g_drops == 1, "the last strong drops the value"
+    0
+
+# get_mut lends the value only while no other strong Rc shares it.
+[[test]]
+fn test_rc_get_mut_only_when_unique() -> i32
+    let made: Result<Rc<i64>, RcError> = rc_new<i64>(5)
+    match made
+        Ok(r) =>
+            let shared: Rc<i64> = r.clone()
+            match r.get_mut()
+                Some(_) =>
+                    assert false, "a shared value cannot be lent mutably"
+                None =>
+                    pass
+            if true
+                let gone: Rc<i64> = shared
+            match r.get_mut()
+                Some(v) =>
+                    *v = 111
+                None =>
+                    assert false, "the only strong lends it mutably"
+            assert *(r.get()) == 111, "the write is visible"
+        Err(_) =>
+            assert false, "the heap has room"
+    0
+
+# A unique Rc hands its value out; the value drops in the caller.
+[[test]]
+fn test_rc_try_unwrap_unique_returns_the_value() -> i32
+    g_drops = 0
+    let made: Result<Rc<Tracked>, RcError> = rc_new<Tracked>(Tracked { id: 3 })
+    match made
+        Ok(r) =>
+            let unwrapped: Result<Tracked, Rc<Tracked>> = r.try_unwrap()
+            match unwrapped
+                Ok(v) =>
+                    assert v.id == 3, "the value came out"
+                    assert g_drops == 0, "the caller now owns it"
+                Err(_) =>
+                    assert false, "the only strong unwraps"
+        Err(_) =>
+            assert false, "the heap has room"
+    assert g_drops == 1, "the unwrapped value drops once"
+    0
+
+# A shared Rc comes back unchanged, counts and block included.
+[[test]]
+fn test_rc_try_unwrap_shared_returns_the_same_rc() -> i32
+    g_drops = 0
+    let made: Result<Rc<Tracked>, RcError> = rc_new<Tracked>(Tracked { id: 4 })
+    match made
+        Ok(r) =>
+            let other: Rc<Tracked> = r.clone()
+            let unwrapped: Result<Tracked, Rc<Tracked>> = other.try_unwrap()
+            match unwrapped
+                Ok(_) =>
+                    assert false, "two strongs cannot unwrap"
+                Err(back) =>
+                    assert back.strong_count() == 2, "the Rc came back intact"
+                    assert back.ptr_eq(@r), "and points at the same block"
+        Err(_) =>
+            assert false, "the heap has room"
+    assert g_drops == 1, "one drop when both strongs are gone"
+    0
+
+[[test]]
+fn test_rc_downgrade_counts_each_weak() -> i32
+    let made: Result<Rc<i64>, RcError> = rc_new<i64>(3)
+    match made
+        Ok(r) =>
+            let w1: Weak<i64> = r.downgrade()
+            let w2: Weak<i64> = r.downgrade()
+            assert r.weak_count() == 2, "two downgrades"
+            assert w1.weak_count() == 2, "both weaks see it"
+            assert *(r.get()) == 3, "the value is untouched"
+        Err(_) =>
+            assert false, "the heap has room"
+    0
+
+# A Weak does not keep the value alive, and cannot upgrade once it is gone;
+# the block outlives the strongs only as long as the Weak does.
+[[test]]
+fn test_weak_upgrade_fails_once_the_last_strong_drops() -> i32
+    g_drops = 0
+    let made: Result<Rc<Tracked>, RcError> = rc_new<Tracked>(Tracked { id: 5 })
+    match made
+        Ok(r) =>
+            let w: Weak<Tracked> = r.downgrade()
+            assert r.weak_count() == 1, "the downgrade added a weak"
+            assert w.strong_count() == 1, "the value is alive"
+            let up: Option<Rc<Tracked>> = w.upgrade()
+            match up
+                Some(again) =>
+                    assert again.strong_count() == 2, "upgrade added a strong"
+                None =>
+                    assert false, "the value is alive"
+            if true
+                let last: Rc<Tracked> = r
+                assert w.strong_count() == 1, "the value lives while a strong does"
+            assert g_drops == 1, "the last strong dropped the value"
+            assert w.strong_count() == 0, "no strong remains"
+            let after: Option<Rc<Tracked>> = w.upgrade()
+            match after
+                Some(_) =>
+                    assert false, "a dropped value cannot upgrade"
+                None =>
+                    pass
+        Err(_) =>
+            assert false, "the heap has room"
+    0
+
+# The parent owns the child; the child's Weak back-link keeps the cycle from
+# holding either node alive. Both nodes drop once.
+[[test]]
+fn test_weak_back_link_breaks_a_parent_child_cycle() -> i32
+    g_drops = 0
+    let root: Result<Rc<Node>, RcError> = rc_new<Node>(Node {
+        t: Tracked { id: 10 }, child: None, back: None })
+    match root
+        Ok(r) =>
+            var parent: Rc<Node> = r
+            let to_parent: Weak<Node> = parent.downgrade()
+            let made_child: Result<Rc<Node>, RcError> = rc_new<Node>(Node {
+                t: Tracked { id: 11 }, child: None, back: Some(to_parent) })
+            match made_child
+                Ok(child) =>
+                    match parent.get_mut()
+                        Some(node) =>
+                            node.child = Some(child)
+                        None =>
+                            assert false, "the parent is still unique"
+                Err(_) =>
+                    assert false, "the heap has room"
+        Err(_) =>
+            assert false, "the heap has room"
+    assert g_drops == 2, "both nodes drop once"
+    0
+
+# A Rc.new_in block comes from, and returns to, its Allocator: here an arena,
+# whose own pages hold it.
+[[test]]
+fn test_rc_new_in_takes_its_block_from_the_allocator() -> i32
+    g_drops = 0
+    var ar: Arena = arena_new(65536)
+    assert ar.valid(), "the arena maps its pages"
+    var a: Allocator = ar.allocator()
+    let made: Result<Rc<Tracked>, RcError> = rc_new_in<Tracked>(@a, Tracked { id: 6 })
+    match made
+        Ok(r) =>
+            assert ar.used() > 0, "the block came from the arena"
+            if true
+                let b: Rc<Tracked> = r.clone()
+                assert b.strong_count() == 2, "the clone shares it"
+                assert b.id == 6, "and reads the same value"
+            assert g_drops == 0, "one strong still holds it"
+        Err(_) =>
+            assert false, "the arena has room"
+    assert g_drops == 1, "the last strong drops the value"
+    ar.destroy()
+    0
+
+# An allocator with no room is reported, not worked around.
+[[test]]
+fn test_rc_new_in_reports_out_of_memory() -> i32
+    var a: Allocator = Allocator { ctx: null, alloc: none_alloc, free: none_free }
+    let made: Result<Rc<i64>, RcError> = rc_new_in<i64>(@a, 8)
+    match made
+        Ok(_) =>
+            assert false, "an exhausted allocator holds nothing"
+        Err(e) =>
+            match e
+                RcError.OutOfMemory =>
+                    pass
+    0
+
+# The block comes back with the last strong when no Weak holds it.
+[[test]]
+fn test_rc_block_is_freed_with_the_last_strong() -> i32
+    g_drops = 0
+    var c: Counting
+    var a: Allocator = counting_new(@c, 65536)
+    let made: Result<Rc<Tracked>, RcError> = rc_new_in<Tracked>(@a, Tracked { id: 30 })
+    match made
+        Ok(r) =>
+            assert c.allocs == 1, "one block from the allocator"
+            assert c.frees == 0, "it is still owned by the Rc"
+        Err(_) =>
+            assert false, "the counting arena has room"
+    assert c.frees == 1, "the last strong returned the block"
+    assert g_drops == 1, "and dropped the value"
+    c.arena.destroy()
+    0
+
+# A live Weak keeps the block after the last strong; the last Weak frees it.
+[[test]]
+fn test_rc_block_is_freed_with_the_last_weak() -> i32
+    g_drops = 0
+    var c: Counting
+    var a: Allocator = counting_new(@c, 65536)
+    let made: Result<Rc<Tracked>, RcError> = rc_new_in<Tracked>(@a, Tracked { id: 31 })
+    match made
+        Ok(r) =>
+            let w: Weak<Tracked> = r.downgrade()
+            if true
+                let last: Rc<Tracked> = r
+            assert g_drops == 1, "the value dropped with the last strong"
+            assert c.frees == 0, "the Weak keeps the emptied block"
+            assert w.strong_count() == 0, "no strong remains"
+        Err(_) =>
+            assert false, "the counting arena has room"
+    assert c.frees == 1, "the last Weak returned the block"
+    c.arena.destroy()
+    0
+
+# try_unwrap hands the value out; without a Weak it frees the block at once.
+[[test]]
+fn test_rc_try_unwrap_unique_frees_the_block() -> i32
+    g_drops = 0
+    var c: Counting
+    var a: Allocator = counting_new(@c, 65536)
+    let made: Result<Rc<Tracked>, RcError> = rc_new_in<Tracked>(@a, Tracked { id: 32 })
+    match made
+        Ok(r) =>
+            let unwrapped: Result<Tracked, Rc<Tracked>> = r.try_unwrap()
+            match unwrapped
+                Ok(v) =>
+                    assert v.id == 32, "the value came out"
+                    assert c.frees == 1, "the block is gone"
+                Err(_) =>
+                    assert false, "the only strong unwraps"
+        Err(_) =>
+            assert false, "the counting arena has room"
+    assert g_drops == 1, "the unwrapped value drops once"
+    c.arena.destroy()
+    0
+
+# try_unwrap with a live Weak leaves the emptied block until the Weak drops.
+[[test]]
+fn test_rc_try_unwrap_unique_keeps_the_block_for_a_weak() -> i32
+    g_drops = 0
+    var c: Counting
+    var a: Allocator = counting_new(@c, 65536)
+    let made: Result<Rc<Tracked>, RcError> = rc_new_in<Tracked>(@a, Tracked { id: 33 })
+    match made
+        Ok(r) =>
+            let w: Weak<Tracked> = r.downgrade()
+            let unwrapped: Result<Tracked, Rc<Tracked>> = r.try_unwrap()
+            match unwrapped
+                Ok(v) =>
+                    assert v.id == 33, "the value came out"
+                    assert c.frees == 0, "the Weak keeps the block"
+                Err(_) =>
+                    assert false, "the only strong unwraps"
+        Err(_) =>
+            assert false, "the counting arena has room"
+    assert c.frees == 1, "the last Weak returned the block"
+    c.arena.destroy()
+    0
