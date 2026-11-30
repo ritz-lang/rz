@@ -13,12 +13,19 @@ names, and their tests:
 Mutation checks: break `verify` and the refusal test goes red; make
 `unpack` extract unconditionally and the no-op test (mtime, `created`) goes
 red; make `pack` write uid/mtime and the determinism test goes red.
+
+Cost (AGAST #5071 train gate): the image trees and the packed artifact are
+module-scoped.  Tests that only read them share the one pack; a test that
+corrupts or removes the tarball copies it first (`_copy`).  Packing is the
+only work here that costs CPU, so one pack per module instead of one per
+test keeps `tools/ unit tests`' CPU-s budget clear of this file.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import shutil
 import sys
 import tarfile
 from pathlib import Path
@@ -57,6 +64,29 @@ def _pack(tmp_path: Path, key: str = KEY) -> tt.Artifact:
     return tt.pack(rz, toolchain, tmp_path / "out", key)
 
 
+@pytest.fixture(scope="module")
+def trees(tmp_path_factory) -> tuple[Path, Path]:
+    """The two image trees, built once for the module."""
+    return _trees(tmp_path_factory.mktemp("trees"))
+
+
+@pytest.fixture(scope="module")
+def artifact(trees: tuple[Path, Path]) -> tt.Artifact:
+    """One packed tarball + descriptor, shared by every read-only test."""
+    rz, toolchain = trees
+    return tt.pack(rz, toolchain, rz.parent.parent / "out", KEY)
+
+
+def _copy(artifact: tt.Artifact, dest: Path) -> tt.Artifact:
+    """The shared artifact's two files, copied so a test may alter them."""
+    dest.mkdir(parents=True, exist_ok=True)
+    tarball = dest / artifact.tarball.name
+    descriptor = dest / artifact.descriptor.name
+    shutil.copy2(artifact.tarball, tarball)
+    shutil.copy2(artifact.descriptor, descriptor)
+    return tt.Artifact(artifact.key, artifact.sha256, tarball, descriptor)
+
+
 def test_pack_is_deterministic(tmp_path: Path) -> None:
     """The same two trees pack to the same sha256, twice."""
     first = _pack(tmp_path / "one")
@@ -65,8 +95,8 @@ def test_pack_is_deterministic(tmp_path: Path) -> None:
     assert first.tarball.read_bytes() == second.tarball.read_bytes()
 
 
-def test_pack_round_trips_the_image_layout(tmp_path: Path) -> None:
-    artifact = _pack(tmp_path)
+def test_pack_round_trips_the_image_layout(tmp_path: Path,
+                                           artifact: tt.Artifact) -> None:
     assert artifact.tarball.name == f"toolchain-{KEY}.tar.gz"
     body = json.loads(artifact.descriptor.read_text())
     assert body == {"layout": 1, "key": KEY, "sha256": artifact.sha256,
@@ -83,23 +113,24 @@ def test_pack_round_trips_the_image_layout(tmp_path: Path) -> None:
 
 
 def test_tarball_whose_sha256_does_not_match_its_key_is_refused(
-        tmp_path: Path) -> None:
+        tmp_path: Path, artifact: tt.Artifact) -> None:
     """A corrupted tarball never reaches the cache, and never a build."""
-    artifact = _pack(tmp_path)
-    artifact.tarball.write_bytes(artifact.tarball.read_bytes() + b"corruption")
+    local = _copy(artifact, tmp_path / "artifact")
+    local.tarball.write_bytes(local.tarball.read_bytes() + b"corruption")
     cache = tmp_path / "cache"
 
     with pytest.raises(tt.ToolchainError, match="sha256"):
-        tt.unpack(artifact.tarball, artifact.key, artifact.sha256, cache)
-    assert not (cache / artifact.key).exists()
+        tt.unpack(local.tarball, local.key, local.sha256, cache)
+    assert not (cache / local.key).exists()
     assert not (cache / ".downloads").exists()
 
 
-def test_unpacking_the_same_key_twice_is_a_no_op(tmp_path: Path) -> None:
+def test_unpacking_the_same_key_twice_is_a_no_op(tmp_path: Path,
+                                                 artifact: tt.Artifact) -> None:
     """The second demand returns the first tree untouched."""
-    artifact = _pack(tmp_path)
+    local = _copy(artifact, tmp_path / "artifact")
     cache = tmp_path / "cache"
-    first = tt.unpack(artifact.tarball, KEY, artifact.sha256, cache)
+    first = tt.unpack(local.tarball, KEY, local.sha256, cache)
     marker = first.root / tt.COMPLETE
     stamp = marker.stat().st_mtime_ns
     deep = first.root / "rz" / "projects" / "ritz" / "ritz1" / "build" / "ritz1_selfhosted"
@@ -107,27 +138,27 @@ def test_unpacking_the_same_key_twice_is_a_no_op(tmp_path: Path) -> None:
 
     # Even with the source tarball gone, the cache answers: no re-verify and
     # no re-extract is needed to reuse an extraction already made.
-    artifact.tarball.unlink()
-    second = tt.unpack(artifact.tarball, KEY, artifact.sha256, cache)
+    local.tarball.unlink()
+    second = tt.unpack(local.tarball, KEY, local.sha256, cache)
     assert not second.created
     assert second.root == first.root
-    assert second.sha256 == artifact.sha256
+    assert second.sha256 == local.sha256
     assert marker.stat().st_mtime_ns == stamp
     assert deep.stat().st_mtime_ns == deep_stamp
 
 
-def test_cached_key_at_a_different_sha256_is_refused(tmp_path: Path) -> None:
+def test_cached_key_at_a_different_sha256_is_refused(tmp_path: Path,
+                                                     artifact: tt.Artifact) -> None:
     """A key names one artifact: a different sha256 for it is not reused."""
-    artifact = _pack(tmp_path)
     cache = tmp_path / "cache"
     tt.unpack(artifact.tarball, KEY, artifact.sha256, cache)
     with pytest.raises(tt.ToolchainError, match="sha256"):
         tt.unpack(artifact.tarball, KEY, "0" * 64, cache)
 
 
-def test_descriptor_for_another_key_is_refused(tmp_path: Path) -> None:
+def test_descriptor_for_another_key_is_refused(tmp_path: Path,
+                                               artifact: tt.Artifact) -> None:
     """A descriptor names one key; asking for another with it is a refusal."""
-    artifact = _pack(tmp_path)
     cache = tmp_path / "cache"
     rc = tt.main(["unpack", str(artifact.tarball),
                   "--descriptor", str(artifact.descriptor),
@@ -154,8 +185,9 @@ def test_member_outside_the_layout_is_refused(tmp_path: Path) -> None:
     assert not (tmp_path / "escape").exists()
 
 
-def test_pack_refuses_a_key_that_is_not_hex(tmp_path: Path) -> None:
-    rz, toolchain = _trees(tmp_path)
+def test_pack_refuses_a_key_that_is_not_hex(tmp_path: Path,
+                                            trees: tuple[Path, Path]) -> None:
+    rz, toolchain = trees
     with pytest.raises(tt.ToolchainError, match="lowercase hex"):
         tt.pack(rz, toolchain, tmp_path / "out", "../../etc")
 
@@ -191,9 +223,10 @@ def test_absolute_link_outside_the_tree_is_refused(tmp_path: Path) -> None:
         tt.pack(rz, toolchain, tmp_path / "out", KEY)
 
 
-def test_missing_top_level_tree_is_refused(tmp_path: Path) -> None:
+def test_missing_top_level_tree_is_refused(tmp_path: Path,
+                                           trees: tuple[Path, Path]) -> None:
     only_rz = tmp_path / "only-rz.tar.gz"
-    rz, _ = _trees(tmp_path)
+    rz, _ = trees
     with tarfile.open(only_rz, "w:gz") as tar:
         tar.add(rz, arcname="rz")
     with pytest.raises(tt.ToolchainError, match="no toolchain"):
@@ -201,7 +234,8 @@ def test_missing_top_level_tree_is_refused(tmp_path: Path) -> None:
 
 
 @pytest.mark.integration
-def test_export_from_a_fake_image(tmp_path: Path) -> None:
+def test_export_from_a_fake_image(tmp_path: Path,
+                                  trees: tuple[Path, Path]) -> None:
     """`export` copies /rz and /toolchain out of an image and packs them.
 
     A fake `docker` stands in for the daemon: `create` prints an id, `cp`
@@ -209,7 +243,7 @@ def test_export_from_a_fake_image(tmp_path: Path) -> None:
     asks for exactly the image's /rz and /toolchain and names the artifact
     by the key it was given, on hosts that have no Docker at all.
     """
-    rz, toolchain = _trees(tmp_path)
+    rz, toolchain = trees
     image_root = tmp_path / "image"
     image_root.mkdir()
     (image_root / "rz").symlink_to(rz)
