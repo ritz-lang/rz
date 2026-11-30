@@ -1,0 +1,147 @@
+# test_ic: z8's inline-cache side table (lib/ic.ritz, DESIGN.md §6.3).
+
+import ritzlib.option { Option }
+
+import lib.ic {
+    IC_MAX_POLY, IcKey, IcKind, IcState, IcTable, ic_table_new
+}
+
+[[test_helper]]
+fn key(shape: u32, kind: IcKind) -> IcKey
+    IcKey { shape: shape, kind: kind }
+
+[[test_helper]]
+fn hits(table: @IcTable, pc: u32, shape: u32, kind: IcKind) -> bool
+    table.lookup(pc, key(shape, kind)).is_some()
+
+[[test_helper]]
+fn state_is(table: @IcTable, pc: u32, want: IcState) -> bool
+    match table.state_at(pc)
+        Some(state) => state == want
+        None => false
+
+[[test]]
+fn test_lookup_on_a_never_populated_site_misses() -> i32
+    var table: IcTable = ic_table_new(0)
+    assert not hits(@table, 0, 1, IcKind.Load), "no site is no hit"
+    assert table.state_at(0).is_none(), "no site has no state"
+    assert table.site_count() == 0, "a miss inserts nothing"
+    0
+
+[[test]]
+fn test_monomorphic_fill_is_a_hit() -> i32
+    var table: IcTable = ic_table_new(0)
+    table.fill(10, key(7, IcKind.Load), 42)
+    assert state_is(@table, 10, IcState.Mono), "one key is monomorphic"
+    match table.lookup(10, key(7, IcKind.Load))
+        Some(e) =>
+            assert e.key.shape == 7, "the shape is the key"
+            assert e.key.kind == IcKind.Load, "the kind is the key"
+            assert e.slot == 42, "the slot is the cached payload"
+        None =>
+            assert false, "the filled key hits"
+    assert not hits(@table, 10, 8, IcKind.Load), "another shape misses"
+    assert not hits(@table, 10, 7, IcKind.Store), "another kind misses"
+    assert table.site_count() == 1, "one pc is one site"
+    0
+
+[[test]]
+fn test_shape_and_kind_together_key_an_entry() -> i32
+    var table: IcTable = ic_table_new(0)
+    table.fill(30, key(50, IcKind.Load), 1)
+    table.fill(30, key(50, IcKind.Store), 2)
+    match table.lookup(30, key(50, IcKind.Load))
+        Some(e) =>
+            assert e.slot == 1, "the load entry"
+        None =>
+            assert false, "a load entry at this shape"
+    match table.lookup(30, key(50, IcKind.Store))
+        Some(e) =>
+            assert e.slot == 2, "the store entry"
+        None =>
+            assert false, "a store entry at the same shape"
+    assert state_is(@table, 30, IcState.Poly), "two keys make the site polymorphic"
+    0
+
+[[test]]
+fn test_polymorphic_fill_then_overflow_is_megamorphic() -> i32
+    var table: IcTable = ic_table_new(0)
+    for s in 1..(IC_MAX_POLY + 1)
+        let shape: u32 = s as u32
+        table.fill(20, key(shape, IcKind.Load), shape + 100)
+        assert hits(@table, 20, shape, IcKind.Load), "each cached shape hits"
+    assert state_is(@table, 20, IcState.Poly), "IC_MAX_POLY shapes are polymorphic"
+    table.fill(20, key(5, IcKind.Load), 105)
+    assert state_is(@table, 20, IcState.Mega), "one shape too many is megamorphic"
+    for s in 1..6
+        assert not hits(@table, 20, s as u32, IcKind.Load), "a mega site caches no shape"
+    table.fill(20, key(6, IcKind.Load), 106)
+    assert state_is(@table, 20, IcState.Mega), "a megamorphic site stays megamorphic"
+    assert not hits(@table, 20, 6, IcKind.Load), "no new entry resurrects it"
+    assert not hits(@table, 20, 1, IcKind.Load), "the dropped entries stay dropped"
+    0
+
+[[test]]
+fn test_invalidate_shape_drops_only_that_shape() -> i32
+    var table: IcTable = ic_table_new(0)
+    table.fill(40, key(1, IcKind.Load), 11)
+    table.fill(40, key(2, IcKind.Load), 12)
+    table.fill(40, key(3, IcKind.Load), 13)
+    table.invalidate_shape(2)
+    assert not hits(@table, 40, 2, IcKind.Load), "the retired shape misses"
+    assert hits(@table, 40, 1, IcKind.Load), "the other shapes still hit"
+    assert hits(@table, 40, 3, IcKind.Load), "the other shapes still hit"
+    assert state_is(@table, 40, IcState.Poly), "two shapes remain"
+    table.invalidate_shape(1)
+    table.invalidate_shape(3)
+    assert state_is(@table, 40, IcState.Uninit), "no shapes left is uninitialized"
+    assert not hits(@table, 40, 1, IcKind.Load), "nothing hits after the last drop"
+    0
+
+[[test]]
+fn test_invalidate_epoch_discards_every_site() -> i32
+    var table: IcTable = ic_table_new(0)
+    table.fill(50, key(1, IcKind.Load), 1)
+    table.fill(60, key(2, IcKind.Store), 2)
+    assert hits(@table, 50, 1, IcKind.Load), "filled before the epoch"
+    assert hits(@table, 60, 2, IcKind.Store), "filled before the epoch"
+    table.invalidate_epoch(1)
+    assert table.epoch() == 1, "the table advanced"
+    assert not hits(@table, 50, 1, IcKind.Load), "every site is stale"
+    assert not hits(@table, 60, 2, IcKind.Store), "every site is stale"
+    for s in 1..5
+        table.fill(50, key(s as u32, IcKind.Load), s as u32)
+    assert state_is(@table, 50, IcState.Poly), "the epoch bump freed every entry"
+    assert hits(@table, 50, 1, IcKind.Load), "refilled at the new epoch"
+    table.invalidate_epoch(1)
+    assert hits(@table, 50, 1, IcKind.Load), "the same epoch is a no-op"
+    0
+
+[[test]]
+fn test_sites_are_found_in_pc_order_after_out_of_order_fills() -> i32
+    var table: IcTable = ic_table_new(0)
+    table.fill(300, key(1, IcKind.Load), 1)
+    table.fill(100, key(2, IcKind.Load), 2)
+    table.fill(200, key(3, IcKind.Call), 3)
+    assert table.site_count() == 3, "three sites"
+    assert hits(@table, 100, 2, IcKind.Load), "the lower pc"
+    assert hits(@table, 200, 3, IcKind.Call), "the middle pc"
+    assert hits(@table, 300, 1, IcKind.Load), "the higher pc"
+    assert not hits(@table, 150, 2, IcKind.Load), "an absent pc between sites"
+    assert table.state_at(150).is_none(), "the absent site was never inserted"
+    assert table.site_count() == 3, "a miss inserts no site"
+    0
+
+# lookup reads the table through @IcTable, so it can neither grow the sites
+# nor insert one: repeating it a thousand times leaves the table as it was.
+[[test]]
+fn test_lookup_neither_grows_the_table_nor_inserts_a_miss() -> i32
+    var table: IcTable = ic_table_new(0)
+    table.fill(0, key(1, IcKind.Load), 1)
+    table.fill(4, key(2, IcKind.Load), 2)
+    let sites: i64 = table.site_count()
+    for i in 0..1000
+        assert hits(@table, 0, 1, IcKind.Load), "a repeated hit"
+        assert not hits(@table, (200 + i) as u32, 9, IcKind.Load), "a repeated miss"
+    assert table.site_count() == sites, "lookup allocates nothing and inserts nothing"
+    0
