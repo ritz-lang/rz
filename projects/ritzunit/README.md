@@ -26,6 +26,7 @@ Each test runs in a forked process for complete isolation: a crashing test canno
 - Shuffle mode with reproducible seeds
 - Fail-fast mode for quick feedback
 - Differential tests against a reference program, with named normalisers and honest skips
+- Snapshot (golden-file) assertions with a unified diff and `--update-snapshots`
 - ANSI color output with TTY auto-detection
 
 ## Installation
@@ -100,6 +101,8 @@ Options:
       --seed=N         Random seed for shuffling (0 = auto)
       --json           Output results in JSON format (no short form: -j is --jobs)
       --junit          Output results in JUnit XML format
+      --update-snapshots  Rewrite changed snapshot files instead of failing
+      --snapshot-state=PATH  Record the snapshots used and written to PATH
       --color          Force colored output (even when not a TTY)
       --no-color       Disable colored output
 ```
@@ -164,6 +167,41 @@ fn version_matches_git() -> i32
   `temp_paths()`, `object_ids()`, `addresses()`, or `all(a, b)` to chain two.
 - A test that returns `skip(reason)` (status 77) is reported SKIPPED with its
   reason: neither a pass nor a failure. `./rz test` prints the count.
+
+## Snapshot tests
+
+A snapshot (golden-file) test compares a value the program under test
+produces — a parser tree dump, a diagnostic, a rendered document — against a
+file checked in beside the test, so a change shows up as a reviewable diff
+instead of a hand-written expectation that drifts.
+
+```ritz
+import ritzunit.snapshot
+
+[[test]]
+fn test_dump_tree() -> i32
+    assert_snapshot("tree", dump(@ast))
+    0
+```
+
+The file is `test/snapshots/<test>/<name>.snap`, relative to the package
+root. It holds a header naming the test, then the expected text with LF line
+endings:
+
+```text
+# ritzunit snapshot: test_dump_tree/tree
+(module
+  (expr 1))
+```
+
+- A mismatch fails the test with a unified diff of the expected file against
+  the actual text. CRLF is normalised to LF before comparing, so a file is
+  the same on every platform.
+- A missing file is a failure too: CI never blesses its own output.
+- `./rz test <project> --update-snapshots` writes the snapshots that changed
+  (and the missing ones), then lists each file it wrote.
+- A file under `test/snapshots/<test>/` that the test never uses is reported
+  as a stale snapshot. Nothing is deleted for you.
 
 ## Fuzzing
 

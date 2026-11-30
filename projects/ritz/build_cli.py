@@ -160,6 +160,14 @@ def cmd_test(args):
     use_cache = not getattr(args, 'no_cache', False)
     profile_name = "release" if getattr(args, 'release', False) else None
     compiler = getattr(args, 'compiler', 'ritz0')
+    update_snapshots = getattr(args, 'update_snapshots', False)
+
+    # Rewriting snapshots is a reviewed, per-package act, and the parallel
+    # --all units each own a different scratch state file; refuse rather than
+    # write snapshots in a sweep nobody reads.
+    if update_snapshots and args.all:
+        print("--update-snapshots takes one package, not --all", file=sys.stderr)
+        return 2
 
     if args.all:
         # Test all packages under current directory
@@ -227,7 +235,8 @@ def cmd_test(args):
             # For test-only packages, run tests directly without building a binary
             print(f"📦 {config['package']['name']} (test-only)")
             if not run_tests(pkg_dir, config, compiler,
-                             run_dir=run_dir(pkg_dir, config, invoked), use_cache=use_cache):
+                             run_dir=run_dir(pkg_dir, config, invoked), use_cache=use_cache,
+                             update_snapshots=update_snapshots):
                 all_passed = False
         else:
             # Normal package: build then test
@@ -247,7 +256,8 @@ def cmd_test(args):
                       file=sys.stderr)
                 all_passed = False
             elif not run_tests(pkg_dir, config, compiler,
-                               run_dir=run_dir(pkg_dir, config, invoked), use_cache=use_cache):
+                               run_dir=run_dir(pkg_dir, config, invoked), use_cache=use_cache,
+                               update_snapshots=update_snapshots):
                 all_passed = False
 
     if keep_artifacts:
@@ -448,6 +458,8 @@ def build_parser():
                              help="Keep intermediate files (.ll, .o) in build/ for debugging")
     test_parser.add_argument("--no-cache", action="store_true",
                              help="Disable build cache (always rebuild)")
+    test_parser.add_argument("--update-snapshots", action="store_true",
+                             help="Rewrite changed snapshot files instead of failing")
     test_parser.add_argument("--compiler", choices=list(COMPILER_CHOICES), default="ritz0",
                              help="Which compiler to use (default: ritz0). ritz1_bootstrap is the "
                                   "self-hosted compiler built by ritz0; ritz1_selfhosted is ritz1 "

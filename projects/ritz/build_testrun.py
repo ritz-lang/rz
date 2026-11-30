@@ -223,11 +223,14 @@ class _TestRun:
 
 
 def _ritz0_test_subprocess(tfile: Path, pkg_dir: Path, test_env: dict,
-                           timeout: int, compiler: str) -> Optional[_TestRun]:
+                           timeout: int, compiler: str,
+                           update_snapshots: bool = False) -> Optional[_TestRun]:
     """`ritz0 --test <tfile>` as a child process; None if it timed out."""
     cmd = [sys.executable, str(RITZ0), "--test", str(tfile)]
     if compiler != "ritz0":
         cmd += ["--compiler", compiler]
+    if update_snapshots:
+        cmd.append("--update-snapshots")
     try:
         r = subprocess.run(cmd, cwd=pkg_dir, env=test_env, capture_output=True,
                            text=True, timeout=timeout)
@@ -269,7 +272,8 @@ class _TestFileTimeout(BaseException):
 
 
 def _ritz0_test_in_process(tfile: Path, pkg_dir: Path, test_env: dict,
-                           timeout: int, compiler: str) -> Optional[_TestRun]:
+                           timeout: int, compiler: str,
+                           update_snapshots: bool = False) -> Optional[_TestRun]:
     """What `ritz0 --test <tfile>` would print, without starting it.
 
     AGAST #1915: the subprocess cost a second interpreter, ritz0.py's imports
@@ -299,7 +303,8 @@ def _ritz0_test_in_process(tfile: Path, pkg_dir: Path, test_env: dict,
             os.environ.update(test_env)
             os.chdir(pkg_dir)
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-                rc = tr.run_files([str(tfile)], compiler=compiler)
+                rc = tr.run_files([str(tfile)], compiler=compiler,
+                                  update_snapshots=update_snapshots)
         finally:
             signal.setitimer(signal.ITIMER_REAL, 0)
     except _TestFileTimeout:
@@ -312,8 +317,21 @@ def _ritz0_test_in_process(tfile: Path, pkg_dir: Path, test_env: dict,
     return _TestRun(rc, out.getvalue(), err.getvalue())
 
 
+# A test binary's snapshot notes: files --update-snapshots rewrote, and
+# files on disk nothing used. They arrive on the run's stderr (stdout is the
+# report); relay only these lines, as relay_compiler_warnings does warnings.
+_SNAPSHOT_NOTE_PREFIXES = ("snapshot updated: ", "stale snapshot: ")
+
+
+def relay_snapshot_lines(stderr: str) -> None:
+    for line in (stderr or "").splitlines():
+        if line.startswith(_SNAPSHOT_NOTE_PREFIXES):
+            print(line)
+
+
 def run_test_file(tfile: Path, pkg_dir: Path, test_env: dict,
-                  timeout: int, compiler: str = "ritz0") -> dict:
+                  timeout: int, compiler: str = "ritz0",
+                  update_snapshots: bool = False) -> dict:
     """Run one `ritz0 --test <tfile>` and print its verdict line(s).
 
     In-process on the main thread (AGAST #1915), as a `ritz0.py --test` child
@@ -335,7 +353,8 @@ def run_test_file(tfile: Path, pkg_dir: Path, test_env: dict,
     """
     t0 = time.perf_counter()
     run = _ritz0_test_in_process if _can_run_in_process() else _ritz0_test_subprocess
-    result = run(Path(tfile), Path(pkg_dir), test_env, timeout, compiler)
+    result = run(Path(tfile), Path(pkg_dir), test_env, timeout, compiler,
+                 update_snapshots)
     wall_ms = int(round((time.perf_counter() - t0) * 1000))
     if result is None:
         print(f"    ⏱  {tfile.name} — TIMEOUT after {timeout}s"
@@ -343,6 +362,7 @@ def run_test_file(tfile: Path, pkg_dir: Path, test_env: dict,
         return _file_outcome("timeout", 0, 0, wall_ms, None, [])
 
     relay_compiler_warnings(result.stderr)
+    relay_snapshot_lines(result.stderr)
     status, file_passed, file_failed = classify_test_file(
         result.returncode, result.stdout)
     binary_ms, slow = parse_report_timings(result.stdout)
@@ -522,7 +542,8 @@ def run_test_sh(pkg_dir: Path) -> bool:
 
 
 def run_tests(pkg_dir: Path, config: dict, compiler: str = "ritz0",
-              run_dir: Optional[Path] = None, use_cache: bool = True) -> bool:
+              run_dir: Optional[Path] = None, use_cache: bool = True,
+              update_snapshots: bool = False) -> bool:
     """Run tests for a package with `compiler`, with cwd `run_dir`
     (test_run_dir; default pkg_dir).
 
@@ -553,7 +574,8 @@ def run_tests(pkg_dir: Path, config: dict, compiler: str = "ritz0",
         test_env = test_env_for_files(use_cache)
         timeout = per_file_timeout()
         t0 = time.perf_counter()
-        outcomes = [run_test_file(t, run_dir, test_env, timeout, compiler)
+        outcomes = [run_test_file(t, run_dir, test_env, timeout, compiler,
+                                  update_snapshots)
                     for t in ritz_tests]
         suite_ms = int(round((time.perf_counter() - t0) * 1000))
         if any(o["status"] != "pass" for o in outcomes):

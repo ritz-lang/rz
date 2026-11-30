@@ -41,7 +41,7 @@ def jobs(request, monkeypatch):
     if request.param is not None:
         base = test_runner.runner_args
         monkeypatch.setattr(test_runner, "runner_args",
-                            lambda: base() + ["-j", str(request.param)])
+                            lambda *a, **k: base(*a, **k) + ["-j", str(request.param)])
     yield request.param
     _jobs = None
 
@@ -183,7 +183,8 @@ def _run_filtered(exe: str, monkeypatch, pattern: str, timeout_ms: int):
     """test_runner.run_test_binary on the tests `-f pattern` selects."""
     monkeypatch.setattr(test_runner, "TEST_TIMEOUT_MS", timeout_ms)
     base = test_runner.runner_args
-    monkeypatch.setattr(test_runner, "runner_args", lambda: base() + ["-f", pattern])
+    monkeypatch.setattr(test_runner, "runner_args",
+                        lambda *a, **k: base(*a, **k) + ["-f", pattern])
     try:
         return test_runner.run_test_binary(exe)
     finally:

@@ -800,9 +800,58 @@ def _report_timings(report: dict):
     return binary_ms, slow
 
 
-def runner_args() -> List[str]:
-    """ritzunit's flags: the JSON report is what passes or fails the file."""
-    return ["--json", "--no-color", "-t", str(TEST_TIMEOUT_MS)]
+def runner_args(update_snapshots: bool = False,
+                snapshot_state: Optional[str] = None) -> List[str]:
+    """ritzunit's flags: the JSON report is what passes or fails the file.
+
+    `--snapshot-state` is a scratch file the binary appends the snapshots it
+    used and wrote to; report_snapshots reads it after the run.
+    """
+    args = ["--json", "--no-color", "-t", str(TEST_TIMEOUT_MS)]
+    if update_snapshots:
+        args.append("--update-snapshots")
+    if snapshot_state:
+        args += ["--snapshot-state", str(snapshot_state)]
+    return args
+
+
+def report_snapshots(state_path: str, pkg_dir: str,
+                     test_names) -> List[str]:
+    """The `./rz test` lines a run's snapshot state file calls for.
+
+    `U\\t<test>\\t<name>` records a compared snapshot, `W\\t...` one written.
+    Every written file is listed. A `test/snapshots/<test>/*.snap` whose test
+    is in `test_names` but which no `U` line names is stale: nothing in the
+    run used it, so it is reported rather than deleted.
+
+    The file is the binary's, so a malformed or missing one yields no lines.
+    """
+    try:
+        text = Path(state_path).read_text()
+    except (OSError, UnicodeDecodeError):
+        return []
+    used = set()
+    written: List[str] = []
+    seen_written = set()
+    for line in text.splitlines():
+        parts = line.split("\t")
+        if len(parts) != 3 or not parts[1] or not parts[2]:
+            continue
+        kind, test, name = parts
+        if kind in ("U", "W"):
+            used.add((test, name))
+        if kind == "W" and (test, name) not in seen_written:
+            seen_written.add((test, name))
+            written.append(f"snapshot updated: test/snapshots/{test}/{name}.snap")
+    stale = []
+    for test in test_names:
+        snapdir = Path(pkg_dir) / "test" / "snapshots" / test
+        if not snapdir.is_dir():
+            continue
+        for snap in sorted(snapdir.glob("*.snap")):
+            if (test, snap.stem) not in used:
+                stale.append(f"stale snapshot: test/snapshots/{test}/{snap.stem}.snap")
+    return written + stale
 
 
 def _ritzunit_import_context():
@@ -1059,21 +1108,31 @@ def failures_from_report(report: dict) -> List[str]:
     return failures
 
 
-def run_test_binary(exe_path: str, cwd: Optional[str] = None) -> FileResult:
+def run_test_binary(exe_path: str, cwd: Optional[str] = None,
+                    update_snapshots: bool = False,
+                    snapshot_state: Optional[str] = None,
+                    test_names=()) -> FileResult:
     """Run a test binary once; return (passed, failed, failure_messages).
 
     ritzunit exits 0 when every test passed and 1 otherwise; anything else, or
     a report that does not parse, means the runner itself failed. The result
     also carries the report's binary duration and any test at or over one
     second (`FileResult`).
+
+    With `snapshot_state`, snapshot lines (updated files, stale files) are
+    reported on stderr after the run.
     """
     timeout = int(os.environ.get("RITZ_TEST_TIMEOUT", "180"))
     try:
-        result = subprocess.run([exe_path] + runner_args(), capture_output=True,
-                                timeout=timeout, cwd=cwd)
+        result = subprocess.run(
+            [exe_path] + runner_args(update_snapshots, snapshot_state),
+            capture_output=True, timeout=timeout, cwd=cwd)
     except subprocess.TimeoutExpired:
         return FileResult(0, 1, [f"test binary timed out after {timeout}s"],
                           binary_ms=timeout * 1000)
+    if snapshot_state:
+        for line in report_snapshots(snapshot_state, cwd or os.getcwd(), test_names):
+            print(line, file=sys.stderr)
     stderr = result.stderr.decode("utf-8", errors="replace").strip()
     try:
         report = json.loads(result.stdout.decode("utf-8", errors="replace"))
@@ -1129,12 +1188,15 @@ def first_diagnostic(error: str) -> str:
 
 
 def run_test_file(source_path: str, verbose: bool = False,
-                  compiler: str = "ritz0") -> FileResult:
+                  compiler: str = "ritz0", update_snapshots: bool = False) -> FileResult:
     """Build `source_path`'s test binary with `compiler` and run it.
 
     Returns (passed, failed, failure_messages), with `binary_ms` and `slow`
     when the binary reported them (`FileResult`). Raises BuildFailedError, with
     the build error, if the binary cannot be built.
+
+    `update_snapshots` lets the binary rewrite its snapshots; the scratch
+    state file in the build directory is what report_snapshots reads.
     """
     tests = find_test_functions(source_path)
     if not tests:
@@ -1148,7 +1210,9 @@ def run_test_file(source_path: str, verbose: bool = False,
         exe_path, error = build_test_binary(source_path, tmpdir, compiler)
         if error:
             raise BuildFailedError(error)
-        result = run_test_binary(exe_path)
+        result = run_test_binary(exe_path, update_snapshots=update_snapshots,
+                                 snapshot_state=os.path.join(tmpdir, "snapshot-state"),
+                                 test_names=[name for name, _ in tests])
         if verbose:
             for f in result[2]:
                 print(f"  FAIL {f}")
@@ -1183,7 +1247,8 @@ def _print_timings(result) -> None:
         print(f"slow {name} {int(ms)}")
 
 
-def run_files(files: List[str], verbose: bool = False, compiler: str = "ritz0") -> int:
+def run_files(files: List[str], verbose: bool = False, compiler: str = "ritz0",
+              update_snapshots: bool = False) -> int:
     """Run test files; print the report `ritz0 --test` prints; its exit code.
 
     The report ends with "N passed, M failed[, K errored]", which build.py's
@@ -1203,7 +1268,7 @@ def run_files(files: List[str], verbose: bool = False, compiler: str = "ritz0") 
         if verbose:
             print(f"\n{file_path}:")
         try:
-            result = run_test_file(file_path, verbose, compiler)
+            result = run_test_file(file_path, verbose, compiler, update_snapshots)
             passed, failed, failures = result
             _print_timings(result)
             total_passed += passed
@@ -1239,13 +1304,15 @@ def main():
     parser = argparse.ArgumentParser(description='Ritz Test Runner')
     parser.add_argument('files', nargs='+', help='Test files to run')
     parser.add_argument('-v', '--verbose', action='store_true', help='Verbose output')
+    parser.add_argument('--update-snapshots', action='store_true',
+                        help='Rewrite changed snapshot files instead of failing')
     args = parser.parse_args()
 
     # AGAST #1392: turn SIGTERM/SIGINT into an unwind so the `finally` blocks
     # below actually run. Installed after argument parsing so `--help` and a
     # usage error still behave like an ordinary CLI.
     install_signal_handlers()
-    sys.exit(run_files(args.files, args.verbose))
+    sys.exit(run_files(args.files, args.verbose, update_snapshots=args.update_snapshots))
 
 
 if __name__ == '__main__':
