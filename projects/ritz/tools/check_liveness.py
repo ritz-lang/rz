@@ -69,8 +69,6 @@ RITZLIB_ALLOWLIST = {
     "fmt/line.ritz": "LineBuf, a public format_into sink for building a line "
                      "piecewise; #5054 made plain print write once, so only its "
                      "test and docs name it now",
-    "url.ritz": "the RFC 3986 URL type for grab's HTTP client (epic #5167); "
-                "its first production importer lands with grab",
     "base64.ritz": "RFC 4648 base64 for HTTP Basic auth, data: URLs and "
                    "PEM/JSON tooling (AGAST #5246); its first production "
                    "importers are grab and Deckard, and cryptosec after S1",
