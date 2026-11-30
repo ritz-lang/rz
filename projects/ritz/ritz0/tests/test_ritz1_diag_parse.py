@@ -32,6 +32,8 @@ from pathlib import Path
 
 import pytest
 
+from parser import ATTRS
+
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 RITZ1_BUILD = RITZ_ROOT / "ritz1" / "build"
 
@@ -49,8 +51,9 @@ CASES = {
         ("[[nope]]\n"
         "fn main() -> i32\n"
         "    0\n"),
-        ("unknown attribute 'nope' (known: always_inline, callconv, inline, "
-        "must_use, naked, noinline, packed, target_arch, target_os, test, test_helper)"),
+        # ritz0's own list: an attribute one compiler knows and the other
+        # does not fails here.
+        f"unknown attribute 'nope' (known: {', '.join(sorted(ATTRS))})",
     ),
     "enum": (
         ("enum E: u8\n"
