@@ -113,7 +113,7 @@ def test_buddhafinger_opts_in_via_rz_toml():
 @pytest.mark.integration
 def test_buddhafinger_is_in_the_real_matrix():
     got = builder_matrix.list_packages()
-    assert got == ["buddhafinger"]
+    assert got == list(builder_matrix.MATRIX_PACKAGES)
 
 
 @pytest.mark.integration
@@ -123,24 +123,26 @@ def test_cli_list_runs_and_includes_buddhafinger():
     assert r.returncode == 0, r.stdout + r.stderr
     packages = json.loads(r.stdout)
     assert isinstance(packages, list) and packages == sorted(packages)
-    assert packages == ["buddhafinger"]
+    assert packages == list(builder_matrix.MATRIX_PACKAGES)
 
 
-# --- AGAST #4846: the matrix runs buddhafinger only --------------------------
+# --- AGAST #4846, #5194: the run list --------------------------------------
 
 
 @pytest.mark.unit
-def test_the_matrix_runs_buddhafinger_only():
-    """Aaron, 2026-11-27: on Woodpecker and in the hosted fallback alike, the
-    builder matrix runs buddhafinger and nothing else."""
-    assert builder_matrix.MATRIX_PACKAGES == ("buddhafinger",)
+def test_the_matrix_runs_the_run_list():
+    """AGAST #4846 (Aaron, 2026-11-27): buddhafinger first, on Woodpecker and
+    in the hosted fallback alike. AGAST #5194 adds the three skeleton
+    packages whose epics fill them in (deckard, rythoz, z8)."""
+    assert builder_matrix.MATRIX_PACKAGES == (
+        "buddhafinger", "deckard", "rythoz", "z8")
 
 
 @pytest.mark.unit
 def test_list_packages_is_the_run_list_not_every_eligible_package():
     rz = _fake_rz(["sage", "goliath"],
                   {"projects/buddhafinger": builder_matrix.OPT_IN_MARKER})
-    got = builder_matrix.list_packages(rz=rz, known=_FakeKnown())
+    got = builder_matrix.list_packages(rz=rz, known=_FakeKnown(), only=("buddhafinger",))
     assert got == ["buddhafinger"]
 
 
@@ -159,7 +161,8 @@ def test_a_run_list_package_that_isnt_eligible_fails_loudly():
     silent skip."""
     rz = _fake_rz(["sage"], {"projects/buddhafinger": "no marker"})
     with pytest.raises(ValueError, match="buddhafinger"):
-        builder_matrix.list_packages(rz=rz, known=_FakeKnown())
+        builder_matrix.list_packages(rz=rz, known=_FakeKnown(),
+                                     only=("buddhafinger",))
     rz = _fake_rz(["sage"], {})
     with pytest.raises(ValueError, match="sage"):
         builder_matrix.list_packages(rz=rz, known=_FakeKnown(parity={"sage"}),
@@ -235,11 +238,17 @@ def test_entries_carry_a_normalized_workspace_path_and_build_only(tmp_path):
 
 
 @pytest.mark.integration
-def test_the_real_matrix_is_buddhafinger_with_its_tests():
+def test_the_real_matrix_is_the_run_list_with_tests():
     got = builder_matrix.matrix_entries()
-    assert got == [{"package": "buddhafinger", "path": "projects/buddhafinger",
-                    "build_only": False}]
-    assert (REPO_ROOT / "projects/buddhafinger/ritz.toml").is_file()
+    assert got == [
+        {"package": "buddhafinger", "path": "projects/buddhafinger",
+         "build_only": False},
+        {"package": "deckard", "path": "projects/deckard", "build_only": False},
+        {"package": "rythoz", "path": "projects/rythoz", "build_only": False},
+        {"package": "z8", "path": "projects/z8", "build_only": False},
+    ]
+    for entry in got:
+        assert (REPO_ROOT / entry["path"] / "ritz.toml").is_file(), entry
 
 
 @pytest.mark.integration

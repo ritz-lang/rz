@@ -45,6 +45,11 @@
 # A package with no tests at all is run --build-only instead, which the
 # matrix decides from the package's files, not from the run.
 #
+# A failed run also prints a ready-to-file AGAST task tagged with the
+# package's epic (report_builder_failure.py, AGAST #5194). The matrix is a
+# post-merge, non-gating job, so that printed task is how a failure in the
+# skeleton packages is tracked.
+#
 # Exit: 0 built (and, unless --build-only, tested, at least one test
 # passed); 1 the container's own failure, a missing summary.json, or zero
 # tests passed; 2 bad arguments.
@@ -84,16 +89,35 @@ fi
 mode=()
 [[ $build_only -eq 1 ]] && mode=(--build-only)
 mkdir -p "$out"
+run_log="$out/run.log"
+rc=0
 docker run --rm --network=none --security-opt seccomp=unconfined \
     -e RZ_ROOT=/ws \
     -v "$PWD:/ws:ro" \
     -v "$out:/out" \
     "${cache[@]}" \
-    "$image" "${mode[@]}" "$pkg"
+    "$image" "${mode[@]}" "$pkg" 2>&1 | tee "$run_log" || rc=$?
 
 summary="$out/summary.json"
+
+# AGAST #5194: a failed package run is non-blocking and prints a
+# ready-to-file AGAST task tagged with its epic. Reporting must never change
+# the run's verdict, so its own failure is swallowed. The captured run log
+# names the first failing test for the task's dedup key.
+report_failure() {
+    python3 "$(dirname "$0")/report_builder_failure.py" \
+        "$summary" "$pkg" "${1:-0}" "$run_log" || true
+}
+
 [[ -f "$summary" ]] || {
     echo "run_builder_package: $pkg: $summary is missing after the run" >&2
+    report_failure "$rc"
     exit 1
 }
-python3 "$(dirname "$0")/check_builder_summary.py" "$summary" "$pkg" "$build_only"
+check=0
+python3 "$(dirname "$0")/check_builder_summary.py" "$summary" "$pkg" "$build_only" || check=$?
+if [[ $rc -ne 0 || $check -ne 0 ]]; then
+    report_failure "$rc"
+    exit 1
+fi
+exit 0

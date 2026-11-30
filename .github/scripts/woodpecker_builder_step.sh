@@ -17,6 +17,11 @@
 # The entrypoint refuses a path that leaves the workspace or has no
 # ritz.toml (exit 2) and echoes its build and test logs as it runs.
 #
+# A failed run also prints a ready-to-file AGAST task tagged with the
+# package's epic (report_builder_failure.py, AGAST #5194). The matrix is a
+# post-merge, non-gating run, so that printed task is how a failure in the
+# skeleton packages is tracked.
+#
 # Exit: 0 built (and, unless --build-only, at least one test passed);
 # 1 the entrypoint's own failure, a missing summary.json, or zero tests
 # passed; 2 bad arguments.
@@ -63,18 +68,33 @@ fi
 
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
+run_log="$out/run.log"
 rc=0
-RZ_ROOT=$PWD RZ_OUT=$out/out rz-builder "${mode[@]}" "$pkg" || rc=$?
+RZ_ROOT=$PWD RZ_OUT=$out/out rz-builder "${mode[@]}" "$pkg" 2>&1 | tee "$run_log" || rc=$?
 
 summary=$out/out/summary.json
+
+# AGAST #5194: a failed run is non-blocking and prints a ready-to-file AGAST
+# task tagged with its epic. Reporting never changes the step's verdict; the
+# captured run log names the first failing test for the task's dedup key.
+report_failure() {
+    python3 "$(dirname "$0")/report_builder_failure.py" \
+        "$summary" "$pkg" "${1:-0}" "$run_log" || true
+}
+
 if [[ ! -f $summary ]]; then
     echo "run_builder_package: $pkg: summary.json is missing after the run (exit $rc)" >&2
+    report_failure "$rc"
     exit 1
 fi
 check=0
 python3 "$(dirname "$0")/check_builder_summary.py" "$summary" "$pkg" "$build_only" || check=$?
 if [[ $rc -ne 0 ]]; then
     echo "run_builder_package: $pkg: rz-builder exited $rc" >&2
+    report_failure "$rc"
     exit 1
+fi
+if [[ $check -ne 0 ]]; then
+    report_failure "$rc"
 fi
 exit "$check"
