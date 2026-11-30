@@ -160,6 +160,21 @@ pub fn sockaddr_storage_new() -> SockAddrStorage
     s.len = 128
     s
 
+# One datagram received by Socket.recv_from: its length (the bytes appended
+# to the caller's buffer) and the address it came from.
+pub struct Datagram
+    len: i64
+    from: SocketAddr
+
+impl Datagram
+    # The datagram's length in bytes.
+    pub fn len(self: @Datagram) -> i64
+        self.len
+
+    # The sender's address and port.
+    pub fn from(self: @Datagram) -> SocketAddr
+        self.from
+
 # ============================================================================
 # Socket handle
 # ============================================================================
@@ -264,6 +279,22 @@ pub fn sys_accept4(fd: i32, addr: *u8, addrlen: *i32, flags: i32) -> i32
 pub fn sys_connect(fd: i32, addr: *u8, addrlen: i32) -> i32
     return syscall3(SYS_CONNECT, fd as i64, addr as i64, addrlen as i64) as i32
 
+# standard-exempt: raw-ptr-param, ptr-len-param: sendto(2) syscall ABI; the
+# buffer and the sockaddr are the kernel's registers, and the byte count or
+# -errno is its return.
+pub fn sys_sendto(fd: i32, buf: *u8, n: i64, flags: i32, addr: *u8, addrlen: i32) -> i64
+    return syscall6(
+        SYS_SENDTO, fd as i64, buf as i64, n,
+        flags as i64, addr as i64, addrlen as i64)
+
+# standard-exempt: raw-ptr-param, ptr-len-param: recvfrom(2) syscall ABI; the
+# buffer, the sockaddr and its length are the kernel's registers, and the byte
+# count or -errno is its return.
+pub fn sys_recvfrom(fd: i32, buf: *u8, n: i64, flags: i32, addr: *u8, addrlen: *i32) -> i64
+    return syscall6(
+        SYS_RECVFROM, fd as i64, buf as i64, n,
+        flags as i64, addr as i64, addrlen as i64)
+
 # standard-exempt: raw-ptr-param: setsockopt(2) syscall ABI
 pub fn sys_setsockopt(fd: i32, level: i32, optname: i32, optval: *u8, optlen: i32) -> i32
     return syscall5(SYS_SETSOCKOPT, fd as i64, level as i64, optname as i64, optval as i64, optlen as i64) as i32
@@ -345,6 +376,21 @@ fn sockaddr_in(ip: u32, port: i32) -> SockAddrIn
     memset(@addr.zero[0], 0, 8)
     addr
 
+# The sockaddr_in for an IPv4 `to`, or None for an IPv6 address, which an
+# AF_INET socket cannot reach.  `addr.addr` holds the octets in network order
+# in memory, which is the little-endian u32 0x0100007f for 127.0.0.1.
+fn sockaddr_in_for(to: @SocketAddr) -> Option<SockAddrIn>
+    match to.ip()
+        V4(v) =>
+            let oct: [4]u8 = v.octets()
+            var ip: u32 = oct[0] as u32
+            ip = ip | ((oct[1] as u32) << 8)
+            ip = ip | ((oct[2] as u32) << 16)
+            ip = ip | ((oct[3] as u32) << 24)
+            Some(sockaddr_in(ip, to.port() as i32))
+        V6(_) =>
+            None
+
 # An accept(2)/accept4(2) return as Ok(the connected Socket) or Err(errno).
 fn accepted(fd: i32) -> Result<Socket, Errno>
     if fd < 0
@@ -379,6 +425,12 @@ struct EpollEvent
 fn count_result(rc: i32) -> Result<i32, Errno>
     if rc < 0
         return Err(errno_from_raw(rc))
+    Ok(rc)
+
+# A syscall's byte-count-or-negative-errno return as Ok(n) or Err(Errno).
+fn size_result(rc: i64) -> Result<i64, Errno>
+    if rc < 0
+        return Err(errno_from_raw(rc as i32))
     Ok(rc)
 
 # A new epoll instance's fd, or Err(errno) from epoll_create1(2).
@@ -678,3 +730,29 @@ impl Socket
 
     pub fn recv(self: @&Socket, buf: @&Vec<u8>, max: i64) -> Result<i64, Errno>
         self.recv_into(buf, max)
+
+    # Send one UDP datagram `data` to `to`.  Ok(bytes sent), or Err(errno)
+    # from sendto(2).  An IPv6 `to` is Err(Inval): this Socket is AF_INET.
+    pub fn send_to(self: @&Socket, data: Span<u8>, to: @SocketAddr) -> Result<i64, Errno>
+        match sockaddr_in_for(to)
+            Some(sa) =>
+                var addr: SockAddrIn = sa
+                size_result(sys_sendto(self.fd, data.ptr, data.len, 0, @addr as *u8, 16))
+            None =>
+                Err(Errno.Inval)
+
+    # Receive one UDP datagram, appended to `buf` (at most `max` bytes), and
+    # report how many bytes arrived and from where.  Ok(the Datagram), or
+    # Err(errno) from recvfrom(2); with a receive timeout set by
+    # set_io_timeout that is Err(Again) when the timeout expires.
+    pub fn recv_from(self: @&Socket, buf: @&Vec<u8>, max: i64) -> Result<Datagram, Errno>
+        if not buf.ensure_cap(buf.len + max)
+            return Err(Errno.NoMem)
+        var addr: SockAddrIn
+        var addrlen: i32 = 16
+        let n: i64 = sys_recvfrom(self.fd, buf.data + buf.len, max, 0, @addr as *u8, @addrlen)
+        if n < 0
+            return Err(errno_from_raw(n as i32))
+        buf.len += n
+        let ip: Ipv4Addr = Ipv4Addr.from_u32(htonl(addr.addr as i64) as u32)
+        Ok(Datagram { len: n, from: SocketAddr.new(IpAddr.V4(ip), ntohs(addr.port) as u16) })

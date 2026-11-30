@@ -1,0 +1,161 @@
+# test/support/fixture.ritz - a UDP DNS server on 127.0.0.1 for tests
+#
+# It binds port 0 (the kernel picks a free one), answers one datagram with a
+# response built here, and is then done.  Tests fork a child that calls
+# serve_echo_once while the parent runs a transport, or drive it one call at
+# a time to test the socket layer alone.
+
+import ritzlib.gvec { Vec, vec_new, vec_with_cap }
+import ritzlib.net { Socket, socket_udp }
+import ritzlib.net_addr { IpAddr, Ipv4Addr, SocketAddr }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.strview { StrView }
+import ritzlib.string { String }
+import lib.types
+import lib.wire
+import lib.text
+import lib.build
+import test.support.packets { put_u16, put_u32 }
+
+# A response's flags: QR, RD and RA, NOERROR.
+pub const ANSWER_FLAGS: u16 = 0x8180
+
+# The A record the fixture answers with.
+pub const FIXTURE_A: [4]u8 = [93, 184, 216, 34]
+
+# A bound loopback server and the port it got.
+pub struct Server
+    sock: Socket
+    port: i32
+
+impl Server
+    # The port the kernel chose.
+    pub fn port(self: @Server) -> i32
+        self.port
+
+    # The socket's address, for a client.
+    pub fn address(self: @Server) -> SocketAddr
+        SocketAddr.new(IpAddr.V4(Ipv4Addr.from_octets([127, 0, 0, 1])), self.port as u16)
+
+    # Close the socket.  Safe on an already-closed one.
+    pub fn close(self: @&Server)
+        self.sock.close()
+
+    # Receive one datagram into `buf` and report its sender, or None when
+    # the socket timed out or failed.
+    pub fn receive(self: @&Server, buf: @&Vec<u8>) -> Option<SocketAddr>
+        match self.sock.recv_from(buf, 4096)
+            Ok(d) => Some(d.from())
+            Err(_) => None
+
+    # Send `data` from this server's port to `to`; false unless all of it went.
+    pub fn send_to(self: @&Server, data: Span<u8>, to: @SocketAddr) -> bool
+        match self.sock.send_to(data, to)
+            Ok(n) => n == data.len
+            Err(_) => false
+
+    # Receive one datagram and send `reply` back to its sender.  0 on
+    # success, a small nonzero code when a socket call failed.
+    pub fn serve_once(self: @&Server, reply: Span<u8>) -> i32
+        var buf: Vec<u8> = vec_new<u8>()
+        let from: SocketAddr = match self.sock.recv_from(@&buf, 4096)
+            Ok(d) => d.from()
+            Err(_) => return 1
+        match self.sock.send_to(reply, @from)
+            Ok(n) =>
+                if n == reply.len
+                    return 0
+                return 2
+            Err(_) =>
+                return 3
+
+    # Receive one query, answer it with an echo of its ID and question and
+    # one record of `rtype` carrying `rdata`, and send that back.  0 on
+    # success.
+    pub fn serve_echo_once(self: @&Server, flags: u16, rtype: u16, rdata: Span<u8>) -> i32
+        var buf: Vec<u8> = vec_new<u8>()
+        let from: SocketAddr = match self.sock.recv_from(@&buf, 4096)
+            Ok(d) => d.from()
+            Err(_) => return 1
+        let reply: Vec<u8> = echo_response(span_from_vec<u8>(@buf), flags, rtype, rdata)
+        if reply.len == 0
+            return 2
+        match self.sock.send_to(span_from_vec<u8>(@reply), @from)
+            Ok(n) =>
+                if n == reply.len
+                    return 0
+                return 3
+            Err(_) =>
+                return 4
+
+# A bound UDP server on 127.0.0.1:<any>, or None when a socket call failed.
+pub fn bind_loopback() -> Option<Server>
+    var sock: Socket = match socket_udp()
+        Ok(s) => s
+        Err(_) => return None
+    match sock.bind("127.0.0.1", 0)
+        Ok(_) => pass
+        Err(_) =>
+            sock.close()
+            return None
+    match sock.set_io_timeout(5000)
+        Ok(_) => pass
+        Err(_) =>
+            sock.close()
+            return None
+    let port: i32 = match sock.local_port()
+        Ok(p) => p
+        Err(_) =>
+            sock.close()
+            return None
+    Some(Server { sock: sock, port: port })
+
+# Append one A answer with `rdata` for `name`.
+fn put_answer(
+    out: @&Vec<u8>, name: StrView, qclass: u16,
+    rtype: u16, rdata: Span<u8>) -> Result<(), DnsError>
+    out_text_name(out, name)?
+    put_u16(out, rtype)
+    put_u16(out, qclass)
+    put_u32(out, 300)
+    put_u16(out, rdata.len as u16)
+    if not out.push_span(rdata)
+        return Err(DnsError.Oom)
+    Ok(())
+
+# A response with explicit header and question fields, and one answer,
+# `rtype`/`rdata`, for `name`.  The question's type is `qtype`.
+pub fn simple_response(
+    id: u16, flags: u16, name: StrView,
+    qtype: u16, qclass: u16, rtype: u16,
+    rdata: Span<u8>) -> Vec<u8>
+    var out: Vec<u8> = vec_with_cap<u8>(128)
+    put_u16(@&out, id)
+    put_u16(@&out, flags)
+    put_u16(@&out, 1)
+    put_u16(@&out, 1)
+    put_u16(@&out, 0)
+    put_u16(@&out, 0)
+    match out_text_name(@&out, name)
+        Ok(_) => pass
+        Err(_) => return vec_new<u8>()
+    put_u16(@&out, qtype)
+    put_u16(@&out, qclass)
+    match put_answer(@&out, name, qclass, rtype, rdata)
+        Ok(_) => pass
+        Err(_) => return vec_new<u8>()
+    out
+
+# A response that echoes `query`'s ID and single question and adds one
+# `rtype` answer for the question's name.  Empty when `query` does not parse.
+pub fn echo_response(query: Span<u8>, flags: u16, rtype: u16, rdata: Span<u8>) -> Vec<u8>
+    let msg: Message = match parse_message(query)
+        Ok(m) => m
+        Err(_) => return vec_new<u8>()
+    if msg.questions.len != 1
+        return vec_new<u8>()
+    let q: Question = msg.questions[0]
+    let name: String = name_text(@msg, q.name)
+    simple_response(msg.header.id, flags, name.as_view(), q.qtype.value(), q.qclass, rtype, rdata)

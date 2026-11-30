@@ -1,0 +1,142 @@
+# test/test_parity.ritz - our dig's sections against the system dig
+#
+# Both programs query the same fixture server, one after the other, and the
+# QUESTION and ANSWER sections must agree after whitespace is normalised.
+# Timing and server lines are excluded: they name a clock and a random port.
+# When the system dig is absent the test skips with that reason.
+
+import ritzlib.fs { path_exists }
+import ritzlib.process { Process, spawn_fn }
+import ritzlib.span { span_empty, span_from_ptr }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { exec_capture }
+import lib.types
+import test.support.fixture { ANSWER_FLAGS, FIXTURE_A, Server, bind_loopback }
+
+# ritzunit's skip status; the runner reports a test returning it as SKIPPED.
+const TEST_SKIP_EXIT: i32 = 77
+
+const OUR_DIG: StrView = "./build/debug/dig"
+
+var g_server: Server
+
+# Child body: answer one query with the fixture's A record.
+fn serve_echo_child() -> i32
+    g_server.serve_echo_once(ANSWER_FLAGS, TYPE_A, @FIXTURE_A)
+
+# Whether `p` exited 0.
+fn child_ok(p: @&Process) -> bool
+    match p.wait()
+        Ok(st) => st.exit_code == 0
+        Err(_) => false
+
+# The system dig, when it is installed.
+fn system_dig() -> Option<StrView>
+    if path_exists("/usr/bin/dig")
+        return Some("/usr/bin/dig")
+    if path_exists("/bin/dig")
+        return Some("/bin/dig")
+    None
+
+# Run `bin` against `port` and return its stdout and stderr merged, or None
+# when it did not exit 0.
+fn run_query(bin: StrView, port: i32) -> Option<String>
+    let port_text: String = String.from_i64(port as i64)
+    let a: [7]StrView = [
+        "@127.0.0.1", "-p", port_text.as_view(), "example.com", "A",
+        "+timeout=2", "+tries=1",
+    ]
+    match exec_capture(bin, span_from_ptr<StrView>(@a[0], 7), span_empty<StrView>(), "")
+        Ok(c) =>
+            if c.status.exit_code == 0
+                return Some(String.from_bytes(c.output()))
+            None
+        Err(_) =>
+            None
+
+# The QUESTION and ANSWER section lines of `text`, whitespace collapsed to
+# one space and leading and trailing blanks removed.
+fn sections_of(text: StrView) -> String
+    var out: String = String.new()
+    var rest: StrView = text
+    var in_section: bool = false
+    loop
+        let end: i64 = rest.find_byte('\n')
+        let line: StrView = rest.take(end).trim()
+        if line.starts_with(";; QUESTION SECTION:")
+            in_section = true
+        else if line.starts_with(";; ANSWER SECTION:")
+            in_section = true
+        else if line.len == 0
+            in_section = false
+        else if in_section
+            push_normalized(@&out, line)
+        if end >= rest.len
+            break
+        rest = rest.skip(end + 1)
+    out
+
+# Append `line` with runs of spaces and tabs collapsed and outer blanks gone.
+fn push_normalized(out: @&String, line: StrView)
+    var i: i64 = 0
+    var started: bool = false
+    var pending: bool = false
+    while i < line.len
+        let c: u8 = line.get(i)
+        if c == ' ' or c == '\t'
+            if started
+                pending = true
+        else
+            if pending
+                out.push(' ')
+                pending = false
+            out.push(c)
+            started = true
+        i += 1
+    if started
+        out.push('\n')
+
+[[test]]
+fn test_our_sections_match_the_system_dig() -> i32
+    let system: StrView = match system_dig()
+        Some(path) => path
+        None =>
+            eprint("skip: the system dig is not installed\n")
+            return TEST_SKIP_EXIT
+    let server: Server = match bind_loopback()
+        Some(s) => s
+        None =>
+            assert false, "bind the fixture"
+            return 1
+    g_server = server
+
+    var sys_child: Process = match spawn_fn(serve_echo_child)
+        Ok(p) => p
+        Err(_) =>
+            assert false, "fork the fixture for the system dig"
+            return 2
+    let sys_out: String = match run_query(system, g_server.port())
+        Some(s) => s
+        None =>
+            assert false, "the system dig got an answer"
+            return 3
+    assert child_ok(@&sys_child), "the fixture served the system dig"
+
+    var our_child: Process = match spawn_fn(serve_echo_child)
+        Ok(p) => p
+        Err(_) =>
+            assert false, "fork the fixture for our dig"
+            return 4
+    let our_out: String = match run_query(OUR_DIG, g_server.port())
+        Some(s) => s
+        None =>
+            assert false, "our dig got an answer"
+            return 5
+    assert child_ok(@&our_child), "the fixture served our dig"
+
+    let system_sections: String = sections_of(sys_out.as_view())
+    let our_sections: String = sections_of(our_out.as_view())
+    assert our_sections.eq(system_sections.as_view()), "the sections match"
+    g_server.close()
+    0

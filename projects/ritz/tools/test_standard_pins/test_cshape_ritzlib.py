@@ -32,7 +32,8 @@ RITZ_ROOT = Path(__file__).resolve().parent.parent.parent
 # #5208's ritz_platform_random_key is the random-key platform hook: a raw byte
 # range and getrandom's count-or-errno, which hashmap draws its seed from.
 # #5221's sys_setrlimit is the same raw 0-or--errno from the kernel.
-PINS = {"out-param": (0, 13), "status-return": (0, 91)}
+# #5122 adds sys_sendto and sys_recvfrom, the same count-or--errno pair.
+PINS = {"out-param": (0, 13), "status-return": (0, 93)}
 
 
 def test_ritzlib_c_shapes_only_go_down():

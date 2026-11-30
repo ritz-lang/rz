@@ -1,0 +1,294 @@
+# lib/cli.ritz - dig's command line, parsed with ritzlib.argspec
+#
+# `dig [@server] [-p port] [-x addr] [+short] [+norecurse] [+timeout=N]
+# [+tries=N] name [type] [class]`.  `-p` and `-x` are ordinary options; the
+# dig-style `@server` and `+flag` tokens are positionals this module reads in
+# order, so any of them may precede the name.
+
+import ritzlib.argspec {
+    ARGS_UNLIMITED, ArgError, ArgSpec, ParsedArgs, argspec_new,
+}
+import ritzlib.net_addr { IpAddr }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import lib.types
+import lib.reverse { reverse_name }
+
+# The default DNS port.
+pub const DEFAULT_PORT: i64 = 53
+
+# One attempt's default timeout, in milliseconds.
+pub const DEFAULT_TIMEOUT_MS: i64 = 5000
+
+# The default number of attempts.
+pub const DEFAULT_TRIES: i64 = 3
+
+const MAX_DNS_PORT: i64 = 65535
+const MAX_TIMEOUT_SECS: i64 = 3600
+const MAX_TRIES: i64 = 100
+
+# One invocation: the server, the query, and the retry and output choices.
+pub struct Options
+    server: Option<StrView>     # an @server token, when given
+    port: i64
+    short: bool                 # +short
+    recurse: bool               # RD; +norecurse clears it
+    timeout_ms: i64             # per attempt
+    tries: i64
+    name: String                # presentation name, or the -x reverse name
+    qtype: RecordType
+    qclass: u16
+
+# Why the command line did not parse.
+pub enum CliError
+    Args(ArgError)              # ritzlib.argspec's own failure
+    UnknownFlag(StrView)        # a +flag this dig does not know
+    BadTimeout(StrView)         # +timeout=N with no usable N
+    BadTries(StrView)           # +tries=N with no usable N
+    BadPort(StrView)            # -p PORT out of range or not a number
+    BadAddress(StrView)         # -x ADDR is not an IP address
+    UnknownType(StrView)        # name TYPE, where TYPE is not a type
+    UnknownClass(StrView)       # name TYPE CLASS, where CLASS is not a class
+    MissingName                 # no name and no -x
+    ReverseWithName             # -x and a name both given
+    TooManyServers              # more than one @server
+    TooManyNames                # more than name, type and class
+
+impl CliError
+    # The failure as one line, for a caller's diagnostic.
+    pub fn describe(self: CliError) -> String
+        match self
+            Args(_) =>
+                String.from("invalid arguments")
+            UnknownFlag(flag) =>
+                describe_1("unknown dig flag '", flag, "'")
+            BadTimeout(value) =>
+                describe_1("bad +timeout value '", value, "'")
+            BadTries(value) =>
+                describe_1("bad +tries value '", value, "'")
+            BadPort(value) =>
+                describe_1("bad port '", value, "'")
+            BadAddress(value) =>
+                describe_1("not an IP address: '", value, "'")
+            UnknownType(value) =>
+                describe_1("unknown RR type '", value, "'")
+            UnknownClass(value) =>
+                describe_1("unknown class '", value, "'")
+            MissingName =>
+                String.from("no name to look up")
+            ReverseWithName =>
+                String.from("-x takes no name")
+            TooManyServers =>
+                String.from("more than one @server")
+            TooManyNames =>
+                String.from("expected name [type] [class]")
+
+# `prefix` + `value` + `suffix` as a String.
+fn describe_1(prefix: StrView, value: StrView, suffix: StrView) -> String
+    var out: String = String.from(prefix)
+    out.push_str(value)
+    out.push_str(suffix)
+    out
+
+# The dig-style flags gathered while scanning.
+struct DigFlags
+    short: bool
+    recurse: bool
+    timeout_ms: i64
+    tries: i64
+
+fn default_flags() -> DigFlags
+    DigFlags {
+        short: false,
+        recurse: true,
+        timeout_ms: DEFAULT_TIMEOUT_MS,
+        tries: DEFAULT_TRIES,
+    }
+
+# The name, type and class still to be read from the positionals.
+struct Positionals
+    name: Option<StrView>
+    rtype: Option<StrView>
+    klass: Option<StrView>
+
+fn no_positionals() -> Positionals
+    Positionals { name: None, rtype: None, klass: None }
+
+impl Positionals
+    # Take `token` as the next of name, type and class.
+    fn add(self: @&Positionals, token: StrView) -> Result<(), CliError>
+        match self.name
+            None =>
+                self.name = Some(token)
+                return Ok(())
+            Some(_) =>
+                pass
+        match self.rtype
+            None =>
+                self.rtype = Some(token)
+                return Ok(())
+            Some(_) =>
+                pass
+        match self.klass
+            None =>
+                self.klass = Some(token)
+                Ok(())
+            Some(_) =>
+                Err(CliError.TooManyNames)
+
+impl DigFlags
+    # Apply one `+flag` token.
+    fn apply_plus(self: @&DigFlags, token: StrView) -> Result<(), CliError>
+        if token.eq("+short")
+            self.short = true
+            return Ok(())
+        if token.eq("+recurse")
+            self.recurse = true
+            return Ok(())
+        if token.eq("+norecurse")
+            self.recurse = false
+            return Ok(())
+        if token.starts_with("+timeout=")
+            return self.apply_timeout(token.skip(9))
+        if token.starts_with("+tries=")
+            return self.apply_tries(token.skip(7))
+        Err(CliError.UnknownFlag(token))
+
+    # `+timeout=N`, where `value` is N in seconds.
+    fn apply_timeout(self: @&DigFlags, value: StrView) -> Result<(), CliError>
+        match value.parse_i64()
+            Some(secs) =>
+                if secs < 1 or secs > MAX_TIMEOUT_SECS
+                    return Err(CliError.BadTimeout(value))
+                self.timeout_ms = secs * 1000
+                Ok(())
+            None =>
+                Err(CliError.BadTimeout(value))
+
+    # `+tries=N`, where `value` is N.
+    fn apply_tries(self: @&DigFlags, value: StrView) -> Result<(), CliError>
+        match value.parse_i64()
+            Some(n) =>
+                if n < 1 or n > MAX_TRIES
+                    return Err(CliError.BadTries(value))
+                self.tries = n
+                Ok(())
+            None =>
+                Err(CliError.BadTries(value))
+
+# Everything the positional tokens name.
+struct Scan
+    server: Option<StrView>
+    pos: Positionals
+    flags: DigFlags
+
+# Read the positional tokens: `@server`, `+flag`, then name, type and class.
+fn scan(tokens: Span<StrView>) -> Result<Scan, CliError>
+    var server: Option<StrView> = None
+    var pos: Positionals = no_positionals()
+    var flags: DigFlags = default_flags()
+    for i in 0..tokens.len
+        let token: StrView = tokens.get(i)
+        if token.len > 0 and token.get(0) == '@'
+            match server
+                Some(_) =>
+                    return Err(CliError.TooManyServers)
+                None =>
+                    server = Some(token.skip(1))
+        else if token.len > 0 and token.get(0) == '+'
+            flags.apply_plus(token)?
+        else
+            pos.add(token)?
+    Ok(Scan { server: server, pos: pos, flags: flags })
+
+# The port `text` names, 1..65535.
+fn port_of(text: StrView) -> Result<i64, CliError>
+    let n: i64 = match text.parse_i64()
+        Some(v) => v
+        None => return Err(CliError.BadPort(text))
+    if n < 1 or n > MAX_DNS_PORT
+        return Err(CliError.BadPort(text))
+    Ok(n)
+
+# The `-p` value, or 53 when it was not given.
+fn parse_port(parsed: @ParsedArgs) -> Result<i64, CliError>
+    match parsed.value("port")
+        Some(text) =>
+            port_of(text)
+        None =>
+            Ok(DEFAULT_PORT)
+
+# An Options carrying `name`, `qtype` and `qclass`, and the scan's flags.
+fn options_of(
+    found: @Scan, port: i64, name: String,
+    qtype: RecordType, qclass: u16) -> Options
+    Options {
+        server: found.server,
+        port: port,
+        short: found.flags.short,
+        recurse: found.flags.recurse,
+        timeout_ms: found.flags.timeout_ms,
+        tries: found.flags.tries,
+        name: name,
+        qtype: qtype,
+        qclass: qclass,
+    }
+
+# The type and class, defaulting to A and IN.
+fn forward(found: @Scan, port: i64) -> Result<Options, CliError>
+    let name_view: StrView = match found.pos.name
+        Some(v) => v
+        None => return Err(CliError.MissingName)
+    let qtype: RecordType = match found.pos.rtype
+        Some(text) =>
+            match record_type_from_text(text)
+                Some(t) => t
+                None => return Err(CliError.UnknownType(text))
+        None =>
+            RecordType.A
+    let qclass: u16 = match found.pos.klass
+        Some(text) =>
+            match class_from_text(text)
+                Some(c) => c
+                None => return Err(CliError.UnknownClass(text))
+        None =>
+            CLASS_IN
+    Ok(options_of(found, port, String.from(name_view), qtype, qclass))
+
+# The reverse-lookup query for `addr_text`.
+fn reverse(found: @Scan, port: i64, addr_text: StrView) -> Result<Options, CliError>
+    match found.pos.name
+        Some(_) =>
+            return Err(CliError.ReverseWithName)
+        None =>
+            pass
+    let ip: IpAddr = match IpAddr.parse(addr_text)
+        Ok(a) => a
+        Err(_) => return Err(CliError.BadAddress(addr_text))
+    Ok(options_of(
+        found, port, reverse_name(ip), RecordType.Ptr, CLASS_IN))
+
+# The argument spec.  `-p` and `-x` take values; dig's `@` and `+` tokens
+# arrive as positionals.
+pub fn spec() -> ArgSpec
+    var spec: ArgSpec = argspec_new("dig", "DNS lookup utility")
+    spec.option('p', "port", "PORT", "Port to query (default 53)", None)
+    spec.option('x', "reverse", "ADDR", "Reverse lookup of an address", None)
+    spec.positionals("ARGS", "name [type] [class], @server, +flags", 0, ARGS_UNLIMITED)
+    spec
+
+# Parse one whole command line, without the program name.
+pub fn parse(args: Span<StrView>) -> Result<Options, CliError>
+    let arg_spec: ArgSpec = spec()
+    let parsed: ParsedArgs = match arg_spec.parse(args)
+        Ok(p) => p
+        Err(e) => return Err(CliError.Args(e))
+    let port: i64 = parse_port(@parsed)?
+    let found: Scan = scan(parsed.positionals())?
+    match parsed.value("reverse")
+        Some(addr_text) =>
+            reverse(@found, port, addr_text)
+        None =>
+            forward(@found, port)

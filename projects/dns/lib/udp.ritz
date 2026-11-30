@@ -1,0 +1,154 @@
+# lib/udp.ritz - the Linux UDP transport, and the query ID
+#
+# One exchange opens an IPv4 UDP socket, sends the query to the server, and
+# waits until the deadline for a datagram that matches it.  Datagrams from
+# another source, or with another ID or question, are dropped and the wait
+# continues, so an off-path spoof cannot consume the query.
+#
+# The query ID comes from the kernel CSPRNG (getrandom), never a counter.
+
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.net { Socket, socket_udp }
+import ritzlib.net_addr { SocketAddr }
+import ritzlib.option { Option }
+import ritzlib.random { getrandom }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.timer { now_millis }
+import lib.transport { DnsTransport, Reply, TransportError, reply_matches }
+
+# The largest UDP answer accepted.  The query advertises EDNS0's 1232 bytes;
+# a server may answer with more over a larger path, but anything past 4096 is
+# not a DNS answer worth parsing.
+pub const MAX_REPLY_BYTES: i64 = 4096
+
+const MAX_TIMEOUT_MS: i64 = 2147483647
+
+# The Linux UDP transport.  It holds nothing: every exchange opens its own
+# socket, so two resolvers never share a descriptor or a source port.
+pub struct UdpTransport
+
+impl UdpTransport
+    # A transport with no state.
+    pub fn new() -> UdpTransport
+        UdpTransport {}
+
+# The kernel errno of a failed exchange as a TransportError.
+fn transport_error(e: Errno) -> TransportError
+    match e
+        TimedOut =>
+            TransportError.Timeout
+        Again =>
+            TransportError.Timeout
+        ConnRefused =>
+            TransportError.Refused
+        Inval =>
+            TransportError.BadAddress
+        _ =>
+            TransportError.Io(e)
+
+# The number of whole milliseconds left before a monotonic `deadline`,
+# never below 1 (a zero SO_RCVTIMEO means "wait forever").
+fn millis_left(deadline: u64) -> i64
+    let now: u64 = now_millis() as u64
+    if now >= deadline
+        return 1
+    let ms: u64 = deadline - now
+    if ms > MAX_TIMEOUT_MS as u64
+        return MAX_TIMEOUT_MS
+    ms as i64
+
+# A fresh IPv4 UDP socket, or the errno that stopped socket(2).
+fn open_socket() -> Result<Socket, TransportError>
+    match socket_udp()
+        Ok(s) => Ok(s)
+        Err(e) => Err(TransportError.Io(e))
+
+# Send `query` as exactly one datagram to `server`.
+fn send_query(sock: @&Socket, query: Span<u8>, server: @SocketAddr) -> Result<(), TransportError>
+    match sock.send_to(query, server)
+        Ok(n) =>
+            if n == query.len
+                return Ok(())
+            Err(TransportError.Io(Errno.Io))
+        Err(e) =>
+            Err(transport_error(e))
+
+# The final failure a receive error names, or None when the wait continues.
+fn wait_error(e: Errno) -> Option<TransportError>
+    match e
+        Again =>
+            None
+        TimedOut =>
+            Some(TransportError.Timeout)
+        ConnRefused =>
+            Some(TransportError.Refused)
+        _ =>
+            Some(TransportError.Io(e))
+
+# The reply `buf` would be, when it matches the query and came from `server`.
+fn matching_reply(
+    buf: Vec<u8>, query: Span<u8>,
+    server: @SocketAddr, from: @SocketAddr) -> Option<Reply>
+    if reply_matches(query, span_from_vec<u8>(@buf), from, server)
+        return Some(Reply { source: *from, packet: buf })
+    None
+
+# One wait step: Ok(Some(reply)) on a match, Ok(None) on a dropped datagram or
+# an expired receive timeout, Err on a final failure.
+fn recv_once(
+    sock: @&Socket, query: Span<u8>,
+    server: @SocketAddr, deadline: u64) -> Result<Option<Reply>, TransportError>
+    if now_millis() as u64 >= deadline
+        return Err(TransportError.Timeout)
+    match sock.set_io_timeout(millis_left(deadline) as i32)
+        Ok(_) => pass
+        Err(e) => return Err(TransportError.Io(e))
+    var buf: Vec<u8> = vec_new<u8>()
+    match sock.recv_from(@&buf, MAX_REPLY_BYTES)
+        Ok(d) =>
+            let from: SocketAddr = d.from()
+            Ok(matching_reply(buf, query, server, @from))
+        Err(e) =>
+            match wait_error(e)
+                Some(err) =>
+                    Err(err)
+                None =>
+                    Ok(None)
+
+# Wait for the first datagram from `server` that matches `query`, giving up
+# at the monotonic `deadline`.
+fn recv_reply(
+    sock: @&Socket, query: Span<u8>,
+    server: @SocketAddr, deadline: u64) -> Result<Reply, TransportError>
+    loop
+        let got: Option<Reply> = recv_once(sock, query, server, deadline)?
+        match got
+            Some(reply) =>
+                return Ok(reply)
+            None =>
+                pass
+
+impl DnsTransport for UdpTransport
+    fn exchange(
+        self: @&UdpTransport, query: [u8],
+        server: SocketAddr, deadline: u64) -> Result<Reply, TransportError>
+        var sock: Socket = open_socket()?
+        defer sock.close()
+        send_query(@&sock, query, @server)?
+        recv_reply(@&sock, query, @server, deadline)
+
+# A fresh 16-bit query ID from the kernel CSPRNG, or Err(errno) when
+# getrandom(2) fails.
+pub fn random_query_id() -> Result<u16, Errno>
+    var bytes: [2]u8 = [0, 0]
+    match getrandom(@bytes)
+        Ok(n) =>
+            if n != 2
+                return Err(Errno.Io)
+            let hi: u16 = (bytes[0] as u16) << 8
+            let lo: u16 = bytes[1] as u16
+            Ok(hi | lo)
+        Err(e) =>
+            Err(e)

@@ -33,7 +33,8 @@ def test_string_strview_gvec_io_str_name_no_c_string_exemption():
     5 -> 4). #5121's sys_getrandom is the raw-ptr pair for getrandom(2),
     #5199's sys_openat/sys_mkdirat the pair for the confined walk, #5208's
     hashmap_with_seed_in and ritz_platform_random_key two more platform-boundary
-    pairs, and #5247's rc_new_in the Allocator of a shared block.
+    pairs, #5247's rc_new_in the Allocator of a shared block, and #5122's
+    sys_sendto/sys_recvfrom the five raw pointer registers of the UDP pair.
     """
     for name in ("str", "io", "string", "strview", "gvec"):
         for line in (RITZ_ROOT / "ritzlib" / f"{name}.ritz").read_text().splitlines():
@@ -45,6 +46,6 @@ def test_string_strview_gvec_io_str_name_no_c_string_exemption():
     assert summary["null-return"] == {"violations": 0, "exempt": 1}
     assert summary["sentinel-return"] == {"violations": 0, "exempt": 0}
     tree = summarise(scan_tree([RITZ_ROOT / "ritzlib"]))
-    assert tree["raw-ptr-param"] == {"violations": 0, "exempt": 130}
+    assert tree["raw-ptr-param"] == {"violations": 0, "exempt": 135}
     assert tree["null-return"] == {"violations": 0, "exempt": 9}
     assert tree["sentinel-return"] == {"violations": 0, "exempt": 3}
