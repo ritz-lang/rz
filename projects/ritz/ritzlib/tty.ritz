@@ -1,0 +1,117 @@
+# ritzlib/tty.ritz - Terminal detection and whether output should carry colour
+#
+#   is_terminal(fd) -> bool                  a stream is a terminal
+#   ColorChoice { Auto, Always, Never }      what a --color flag asks for
+#   ColorChoice.parse(text) -> Option<ColorChoice>
+#   choice.enabled(is_tty) -> bool           the decision, reading the environment
+#   choice.enabled_with(env, is_tty) -> bool the decision, with the switches given
+#
+# The policy is git's, per no-color.org: `Always` and `Never` are the user
+# saying so and win over the environment; `Auto` colours a terminal unless
+# `NO_COLOR` is set and not empty or `TERM` is `dumb`, and colours even a pipe
+# when `CLICOLOR_FORCE` is set and not zero.
+#
+#   if choice.enabled(is_terminal(STDOUT))
+#       prints("\e[31m")
+#
+# The environment is read once and cached by ritzlib.os.env, so the switches
+# are those the program started with. `ColorChoice.enabled_with` takes them as
+# a value so a test can name every row of the table without a subprocess.
+
+import ritzlib.sys
+import ritzlib.term { tcgetattr }
+import ritzlib.strview { StrView }
+import ritzlib.option { Option }
+import ritzlib.os.env { env_get }
+
+# What a --color flag (or a config's color.ui) asks for.
+pub enum ColorChoice
+    Auto                # a terminal, with the environment's switches
+    Always              # colour even a pipe
+    Never               # never colour
+
+# The environment switches Auto consults. Read with color_env, or built
+# directly to state a decision.
+pub struct ColorEnv
+    no_color: bool          # NO_COLOR is set and not empty
+    clicolor_force: bool    # CLICOLOR_FORCE is set and not 0
+    term_dumb: bool         # TERM is "dumb"
+
+# Whether `fd` is a terminal: ioctl TCGETS on Linux, tty_getattr on Harland.
+# A closed fd, a pipe, a file or a socket is false.
+[[target_os = "linux"]]
+pub fn is_terminal(fd: i32) -> bool
+    match tcgetattr(fd)
+        Ok(_) => true
+        Err(_) => false
+
+[[target_os = "harland"]]
+pub fn is_terminal(fd: i32) -> bool
+    var attrs: TtyAttrs
+    sys_tty_getattr(fd, @attrs) >= 0
+
+# NO_COLOR is present and not empty (no-color.org; an empty value does not
+# disable colour).
+fn no_color_set() -> bool
+    match env_get("NO_COLOR")
+        Some(v) => v.len > 0
+        None => false
+
+# CLICOLOR_FORCE is set to anything but 0 (a non-number is 0, as atoi).
+fn clicolor_forced() -> bool
+    match env_get("CLICOLOR_FORCE")
+        Some(v) => v.parse_i64().unwrap_or(0) != 0
+        None => false
+
+fn dumb_terminal() -> bool
+    match env_get("TERM")
+        Some(v) => v.eq("dumb")
+        None => false
+
+# The process environment's colour switches, read once for a caller that
+# wants to pass them to ColorChoice.enabled_with itself.
+pub fn color_env() -> ColorEnv
+    ColorEnv {
+        no_color: no_color_set(),
+        clicolor_force: clicolor_forced(),
+        term_dumb: dumb_terminal(),
+    }
+
+# Whether `choice`, read against the process environment's switches, puts
+# ANSI colour on a stream that is or is not a terminal. ColorChoice.enabled
+# is this; ColorChoice.enabled_with is the same decision with the switches
+# passed in.
+impl ColorChoice
+    # The choice named by `text`: "auto", "always" or "never"; None for
+    # anything else, for a caller that wants to report its own flag error.
+    pub fn parse(text: StrView) -> Option<ColorChoice>
+        match text
+            "auto" => Some(ColorChoice.Auto)
+            "always" => Some(ColorChoice.Always)
+            "never" => Some(ColorChoice.Never)
+            _ => None
+
+    # Whether output written to a stream that is (or is not) a terminal
+    # carries colour, with NO_COLOR, CLICOLOR_FORCE and TERM read from the
+    # process environment.
+    pub fn enabled(self: @ColorChoice, is_tty: bool) -> bool
+        let env: ColorEnv = color_env()
+        self.enabled_with(@env, is_tty)
+
+    # Whether output on a stream that is (or is not) a terminal carries
+    # colour: Always and Never ignore `env`; Auto turns colour off for a dumb
+    # terminal or NO_COLOR, on for CLICOLOR_FORCE, and otherwise follows the
+    # stream.
+    pub fn enabled_with(self: @ColorChoice, env: @ColorEnv, is_tty: bool) -> bool
+        match *self
+            Always => true
+            Never => false
+            Auto =>
+                if env.term_dumb
+                    false
+                else if env.no_color
+                    false
+                else if env.clicolor_force
+                    true
+                else
+                    is_tty
