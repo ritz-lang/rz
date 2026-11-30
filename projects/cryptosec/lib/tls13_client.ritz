@@ -254,7 +254,7 @@ pub fn tls_client_init(client: *TlsClient, config: *TlsConfig) -> i32
     transcript_init(@client.transcript)
 
     # Initialize key schedule
-    tls13_key_schedule_init(@client.key_schedule)
+    tls13_key_schedule_init(@&client.key_schedule)
 
     # Initialize ClientHello; RNG failure fails the handshake (AGAST #1863)
     if client_hello_init(@client.client_hello) != 0
@@ -533,8 +533,14 @@ fn process_server_hello(client: *TlsClient, out: *u8, out_cap: i64, out_len: *i6
             return client_fail(client, TLS_ERR_ILLEGAL_PARAMETER)
     else
         # A small-order server share gives the all-zero secret (RFC 7748 §6.1).
-        match x25519(@client.shared_secret[0], @client.client_hello.x25519_private[0], @client.server_hello.x25519_public[0])
-            Ok(_) => pass
+        let x_secret = X25519Secret.from_bytes(client.client_hello.x25519_private)
+        let x_peer = X25519PublicKey.from_bytes(client.server_hello.x25519_public)
+        match x_secret.diffie_hellman(@x_peer)
+            Ok(shared) =>
+                let shared_bytes: [32]u8 = shared.to_bytes()
+                mem_copy(@client.shared_secret[0], @shared_bytes[0], 32)
+                let bytes_view: [u8] = @shared_bytes
+                bytes_view.secure_zero()
             Err(_) => return client_fail(client, TLS_ERR_ILLEGAL_PARAMETER)
 
     # Update transcript with full ServerHello (including handshake header)
@@ -546,10 +552,10 @@ fn process_server_hello(client: *TlsClient, out: *u8, out_cap: i64, out_len: *i6
     transcript_hash(@client.transcript, @th_out[0])
 
     # Fixed lengths, so these cannot refuse today; fail closed if they do.
-    match tls13_key_schedule_derive_handshake(@client.key_schedule, @client.shared_secret[0], 32, @th_out[0])
+    match tls13_key_schedule_derive_handshake(@&client.key_schedule, @client.shared_secret, @th_out)
         Ok(_) => pass
         Err(_) => return client_fail(client, TLS_ERR_INVALID_STATE)
-    match tls13_key_schedule_derive_handshake_keys(@client.key_schedule, 16, 12)  # AES-128-GCM
+    match tls13_key_schedule_derive_handshake_keys(@&client.key_schedule, 16, 12)  # AES-128-GCM
         Ok(_) => pass
         Err(_) => return client_fail(client, TLS_ERR_INVALID_STATE)
 
@@ -822,8 +828,9 @@ fn process_handshake_message(client: *TlsClient, msg_type: u8, data: *u8, len: i
         # caller appends each message after it is processed.
         var th: [32]u8
         transcript_hash(@client.transcript, @th[0])
-        if certificate_verify_verify(@cv, @th[0], @client.server_pubkey) != 0
-            return hs_fail(client, TLS_ERR_VERIFY_FAILED)
+        match certificate_verify_verify(@cv, @th, @client.server_pubkey)
+            Ok(_) => pass
+            Err(_) => return hs_fail(client, TLS_ERR_VERIFY_FAILED)
 
         client.state = TLS_STATE_CERTIFICATE_VERIFY_RECEIVED
         return 0
@@ -836,8 +843,11 @@ fn process_handshake_message(client: *TlsClient, msg_type: u8, data: *u8, len: i
         # Transcript up to (not including) Finished.
         var expected_transcript: [32]u8
         transcript_hash(@client.transcript, @expected_transcript[0])
-        if finished_verify(@client.key_schedule.server_handshake_traffic_secret[0], @expected_transcript[0], data) != 1
-            return hs_fail(client, TLS_ERR_FINISHED_MISMATCH)
+        let received: [u8] = span_from_ptr<u8>(data, 32)
+        let server_hs: [u8] = @client.key_schedule.server_handshake_traffic_secret
+        match finished_verify(server_hs, @expected_transcript, received)
+            Ok(_) => pass
+            Err(_) => return hs_fail(client, TLS_ERR_FINISHED_MISMATCH)
         client.state = TLS_STATE_FINISHED_RECEIVED
         return 0
 
@@ -854,10 +864,13 @@ fn finish_handshake(client: *TlsClient, out: *u8, out_cap: i64, out_len: *i64) -
     transcript_hash(@client.transcript, @th_out[0])
 
     var verify_data: [32]u8
-    if finished_compute(@client.key_schedule.client_handshake_traffic_secret[0], @th_out[0], @verify_data[0]) != 0
-        client.last_error = TLS_ERR_INVALID_STATE
-        client.state = TLS_STATE_ERROR
-        return TLS_RESULT_ERROR
+    let client_hs: [u8] = @client.key_schedule.client_handshake_traffic_secret
+    match finished_compute(client_hs, @th_out, @verify_data)
+        Ok(_) => pass
+        Err(_) =>
+            client.last_error = TLS_ERR_INVALID_STATE
+            client.state = TLS_STATE_ERROR
+            return TLS_RESULT_ERROR
 
     # Serialize Finished message
     var finished_msg: [64]u8
@@ -877,10 +890,10 @@ fn finish_handshake(client: *TlsClient, out: *u8, out_cap: i64, out_len: *i64) -
 
     # Derive application keys. RFC 8446 7.1: these hash the transcript through
     # the server Finished, which is th_out, not the client Finished above.
-    match tls13_key_schedule_derive_application(@client.key_schedule, @th_out[0])
+    match tls13_key_schedule_derive_application(@&client.key_schedule, @th_out)
         Ok(_) => pass
         Err(_) => return client_fail(client, TLS_ERR_INVALID_STATE)
-    match tls13_key_schedule_derive_application_keys(@client.key_schedule, 16, 12)
+    match tls13_key_schedule_derive_application_keys(@&client.key_schedule, 16, 12)
         Ok(_) => pass
         Err(_) => return client_fail(client, TLS_ERR_INVALID_STATE)
 
@@ -1072,10 +1085,12 @@ fn process_key_update(client: *TlsClient, body: *u8, len: i64) -> i32
     let request: u8 = body[0]
     if request > 1
         return hs_fail(client, TLS_ERR_ILLEGAL_PARAMETER)
-    let secret: *u8 = @client.key_schedule.server_application_traffic_secret[0]
+    let secret: [u8] = @client.key_schedule.server_application_traffic_secret
     if client_next_traffic_secret(secret) != 0
         return hs_fail(client, TLS_ERR_INVALID_STATE)
-    match tls13_derive_traffic_keys(secret, @client.read_state.server_key[0], 16, @client.read_state.server_iv[0], 12)
+    let server_key: [u8] = @client.read_state.server_key
+    let server_iv: [u8] = @client.read_state.server_iv
+    match tls13_derive_traffic_keys(secret, server_key.to(16), server_iv.to(12))
         Ok(_) => pass
         Err(_) => return hs_fail(client, TLS_ERR_INVALID_STATE)
     client.read_state.server_seq = 0
@@ -1086,12 +1101,12 @@ fn process_key_update(client: *TlsClient, body: *u8, len: i64) -> i32
 # RFC 8446 7.2: application_traffic_secret_N+1 =
 #     HKDF-Expand-Label(application_traffic_secret_N, "traffic upd", "", 32)
 # Replaces `secret` in place. Returns 0 or -1.
-fn client_next_traffic_secret(secret: *u8) -> i32
+fn client_next_traffic_secret(secret: [u8]) -> i32
     var next: [32]u8
-    match hkdf_expand_label(secret, "traffic upd", null, 0, @next[0], 32)
+    match hkdf_expand_label(secret, "traffic upd", span_from_strview(""), @next)
         Ok(_) => pass
         Err(_) => return -1
-    mem_copy(secret, @next[0], 32)
+    mem_copy(secret.ptr, @next[0], 32)
     let next_view6: [u8] = @next
     next_view6.secure_zero()
     return 0
@@ -1111,10 +1126,12 @@ fn client_send_key_update(client: *TlsClient, out: *u8, out_cap: i64) -> i64
     let n: i32 = tls_record_state_client_encrypt(@client.write_state, @msg[0], 5, 22, out, client_record_cap(out_cap))
     if n < 0
         return -1
-    let secret: *u8 = @client.key_schedule.client_application_traffic_secret[0]
+    let secret: [u8] = @client.key_schedule.client_application_traffic_secret
     if client_next_traffic_secret(secret) != 0
         return client_fail(client, TLS_ERR_INVALID_STATE) as i64
-    match tls13_derive_traffic_keys(secret, @client.write_state.client_key[0], 16, @client.write_state.client_iv[0], 12)
+    let write_key: [u8] = @client.write_state.client_key
+    let write_iv: [u8] = @client.write_state.client_iv
+    match tls13_derive_traffic_keys(secret, write_key.to(16), write_iv.to(12))
         Ok(_) => pass
         Err(_) => return client_fail(client, TLS_ERR_INVALID_STATE) as i64
     client.write_state.client_seq = 0

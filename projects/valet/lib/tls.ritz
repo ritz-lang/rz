@@ -419,7 +419,7 @@ pub fn tls_server_init(server: *TlsServer, config: *TlsServerConfig) -> i32
     transcript_init(@server.transcript)
 
     # Initialize key schedule
-    tls13_key_schedule_init(@server.key_schedule)
+    tls13_key_schedule_init(@&server.key_schedule)
     return 0
 
 # Free server resources (zero sensitive data)
@@ -875,8 +875,9 @@ pub fn serialize_finished(server: *TlsServer, out: *u8, cap: i64) -> i64
 
     # Compute verify_data; never send a Finished we could not compute (#2763)
     var verify_data: [32]u8
-    if finished_compute(@server.key_schedule.server_handshake_traffic_secret[0], @th[0], @verify_data[0]) != 0
-        return -1
+    match finished_compute(@server.key_schedule.server_handshake_traffic_secret, @th, @verify_data)
+        Ok(_) => pass
+        Err(_) => return -1
 
     # Handshake header + verify_data
     out[0] = HS_FINISHED
@@ -907,10 +908,13 @@ fn tls_server_kdf_refused(server: *TlsServer) -> i32
 # for the Err path; production passes TLS_AES128_GCM_KEY/IV_LEN.
 # Returns 0, or TLS_RESULT_ERROR with the server in ERROR.
 pub fn tls_server_derive_handshake_keys(server: *TlsServer, transcript_hash: *u8, key_len: i32, iv_len: i32) -> i32
-    match tls13_key_schedule_derive_handshake(@server.key_schedule, @server.shared_secret[0], 32, transcript_hash)
+    let th: [u8] = span_from_ptr<u8>(transcript_hash, 32)
+    match tls13_key_schedule_derive_handshake(@&server.key_schedule, @server.shared_secret, th)
         Ok(_) => pass
         Err(_) => return tls_server_kdf_refused(server)
-    match tls13_key_schedule_derive_handshake_keys(@server.key_schedule, key_len, iv_len)
+    let kl: i64 = key_len as i64
+    let il: i64 = iv_len as i64
+    match tls13_key_schedule_derive_handshake_keys(@&server.key_schedule, kl, il)
         Ok(_) => pass
         Err(_) => return tls_server_kdf_refused(server)
     return 0
@@ -918,10 +922,13 @@ pub fn tls_server_derive_handshake_keys(server: *TlsServer, transcript_hash: *u8
 # Application secrets from transcript_hash (ClientHello..server Finished),
 # then the application traffic keys. Same contract as above.
 pub fn tls_server_derive_application_keys(server: *TlsServer, transcript_hash: *u8, key_len: i32, iv_len: i32) -> i32
-    match tls13_key_schedule_derive_application(@server.key_schedule, transcript_hash)
+    let th: [u8] = span_from_ptr<u8>(transcript_hash, 32)
+    match tls13_key_schedule_derive_application(@&server.key_schedule, th)
         Ok(_) => pass
         Err(_) => return tls_server_kdf_refused(server)
-    match tls13_key_schedule_derive_application_keys(@server.key_schedule, key_len, iv_len)
+    let kl: i64 = key_len as i64
+    let il: i64 = iv_len as i64
+    match tls13_key_schedule_derive_application_keys(@&server.key_schedule, kl, il)
         Ok(_) => pass
         Err(_) => return tls_server_kdf_refused(server)
     return 0
@@ -1219,10 +1226,14 @@ pub fn process_client_finished(server: *TlsServer, out: *u8, out_cap: i64, out_l
     var expected_transcript: [32]u8
     transcript_hash(@server.transcript, @expected_transcript[0])
 
-    let verify_result: i32 = finished_verify(@server.key_schedule.client_handshake_traffic_secret[0], @expected_transcript[0], @plaintext[4])
+    let received: [u8] = span_from_ptr<u8>(@plaintext[4], 32)
+    let server_hs: [u8] = @server.key_schedule.client_handshake_traffic_secret
+    let verify_ok: bool = match finished_verify(server_hs, @expected_transcript, received)
+        Ok(_) => true
+        Err(_) => false
 
 
-    if verify_result != 1
+    if not verify_ok
         server.last_error = TLS_ERR_FINISHED_MISMATCH
         server.state = TLS_SERVER_STATE_ERROR
         return TLS_RESULT_ERROR
@@ -1427,10 +1438,12 @@ fn server_process_post_handshake(server: *TlsServer, data: *u8, len: i64) -> i32
 fn server_process_key_update(server: *TlsServer, request: u8) -> i32
     if request > 1
         return server_hs_fail(server, TLS_ERR_ILLEGAL_PARAMETER)
-    let secret: *u8 = @server.key_schedule.client_application_traffic_secret[0]
+    let secret: [u8] = @server.key_schedule.client_application_traffic_secret
     if server_next_traffic_secret(secret) != 0
         return server_hs_fail(server, TLS_ERR_INVALID_STATE)
-    match tls13_derive_traffic_keys(secret, @server.read_state.client_key[0], 16, @server.read_state.client_iv[0], 12)
+    let client_key: [u8] = @server.read_state.client_key
+    let client_iv: [u8] = @server.read_state.client_iv
+    match tls13_derive_traffic_keys(secret, client_key.to(16), client_iv.to(12))
         Ok(_) => pass
         Err(_) => return server_hs_fail(server, TLS_ERR_INVALID_STATE)
     server.read_state.client_seq = 0
@@ -1441,12 +1454,12 @@ fn server_process_key_update(server: *TlsServer, request: u8) -> i32
 # RFC 8446 7.2: application_traffic_secret_N+1 =
 #     HKDF-Expand-Label(application_traffic_secret_N, "traffic upd", "", 32)
 # Replaces `secret` in place. Returns 0 or -1.
-fn server_next_traffic_secret(secret: *u8) -> i32
+fn server_next_traffic_secret(secret: [u8]) -> i32
     var next: [32]u8
-    match hkdf_expand_label(secret, "traffic upd", null, 0, @next[0], 32)
+    match hkdf_expand_label(secret, "traffic upd", span_from_strview(""), @next)
         Ok(_) => pass
         Err(_) => return -1
-    mem_copy(secret, @next[0], 32)
+    mem_copy(secret.ptr, @next[0], 32)
     var next_s: Span<u8> = @next
     next_s.secure_zero()
     return 0
@@ -1466,10 +1479,12 @@ fn server_send_key_update(server: *TlsServer, out: *u8, out_cap: i64) -> i64
     let n: i32 = tls_record_state_server_encrypt(@server.write_state, @msg[0], 5, 22, out, server_record_cap(out_cap))
     if n < 0
         return -1
-    let secret: *u8 = @server.key_schedule.server_application_traffic_secret[0]
+    let secret: [u8] = @server.key_schedule.server_application_traffic_secret
     if server_next_traffic_secret(secret) != 0
         return server_fail_read(server, TLS_ERR_INVALID_STATE)
-    match tls13_derive_traffic_keys(secret, @server.write_state.server_key[0], 16, @server.write_state.server_iv[0], 12)
+    let server_key: [u8] = @server.write_state.server_key
+    let server_iv: [u8] = @server.write_state.server_iv
+    match tls13_derive_traffic_keys(secret, server_key.to(16), server_iv.to(12))
         Ok(_) => pass
         Err(_) => return server_fail_read(server, TLS_ERR_INVALID_STATE)
     server.write_state.server_seq = 0
