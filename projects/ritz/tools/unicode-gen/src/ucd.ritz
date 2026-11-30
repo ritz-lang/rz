@@ -25,6 +25,13 @@ pub const CATEGORY_NAMES: [30]StrView = [
     "Cc", "Cf", "Cs", "Co", "Cn"
 ]
 
+# The Grapheme_Cluster_Break values (UAX #29) in the order the generated
+# table indexes them; Other is the default for an unlisted code point.
+pub const GCB_NAMES: [14]StrView = [
+    "Other", "CR", "LF", "Control", "Extend", "ZWJ", "Regional_Indicator",
+    "Prepend", "SpacingMark", "L", "V", "T", "LV", "LVT"
+]
+
 # Marks a code point with no decimal digit value in UnicodeData.txt.
 pub const NO_DECIMAL: u8 = 255
 
@@ -50,6 +57,16 @@ pub struct Decomp
     len: i64
     compat: bool
     cps: [MAX_DECOMPOSITION]u32
+
+# A code point run and the value a two-field property file assigns it.
+pub struct PropertyRange
+    range: Range
+    value: StrView     # views the source text; must outlive the value
+
+# The property and value a three-field UCD line assigns.
+struct PropertyValue
+    property: StrView
+    value: StrView
 
 # One UnicodeData.txt record: a single code point, or a whole First/Last run.
 # `upper`, `lower` and `title` are the simple mappings, 0 for none; `decimal`
@@ -164,6 +181,16 @@ fn field_or(line: StrView, n: i64, name: StrView, line_no: i64) -> Result<StrVie
         Some(text) => Ok(text)
         None => Err(GenError.Malformed(name, line_no))
 
+# The property and value a `range ; Property ; value` line assigns, or None
+# for a two-field line, whose second field is a value rather than a property.
+fn assigned_value(line: StrView, name: StrView,
+                  line_no: i64) -> Result<Option<PropertyValue>, GenError>
+    let raw_property: StrView = field_or(line, 1, name, line_no)?
+    let property: StrView = raw_property.trim()
+    match field(line, 2)
+        Some(raw) => Ok(Some(PropertyValue { property: property, value: raw.trim() }))
+        None => Ok(None)
+
 fn hex_digit(c: u8) -> Option<u32>
     if c >= '0' and c <= '9'
         return Some((c - '0') as u32)
@@ -265,6 +292,13 @@ fn ccc_field(line: StrView, n: i64, name: StrView, line_no: i64) -> Result<u8, G
 fn category_index(text: StrView) -> Option<u8>
     for i in 0..30
         if CATEGORY_NAMES[i].eq(text)
+            return Some(i as u8)
+    None
+
+# The index in GCB_NAMES of a Grapheme_Cluster_Break value, or None.
+pub fn gcb_index(text: StrView) -> Option<u8>
+    for i in 0..14
+        if GCB_NAMES[i].eq(text)
             return Some(i as u8)
     None
 
@@ -520,6 +554,41 @@ impl Source
             return Err(GenError.Malformed(self.name, lines.line_no))
         Ok(data.out)
 
+    # Every `range ; value` line (the two-field property-file form that
+    # GraphemeBreakProperty.txt, emoji-data.txt and EastAsianWidth.txt use),
+    # in file order. The value views the source text.
+    pub fn property_ranges(self: @Source) -> Result<Vec<PropertyRange>, GenError>
+        var out: Vec<PropertyRange> = vec_new<PropertyRange>()
+        var lines: Lines = Lines.new(self.text)
+        loop
+            match lines.next_content()
+                Some(line) =>
+                    let range: Range = named_range(line, self.name, lines.line_no)?
+                    let raw_value: StrView = field_or(line, 1, self.name, lines.line_no)?
+                    let value: StrView = raw_value.trim()
+                    push_or_oom(@&out, PropertyRange { range: range, value: value })?
+                None => break
+        Ok(out)
+
+    # Every run a three-field line (`range ; Property ; value`) assigns
+    # `property` the value `value`, as DerivedCoreProperties.txt writes InCB.
+    # A two-field line names another property and is skipped.
+    pub fn property_value(self: @Source, property: StrView,
+                          value: StrView) -> Result<Vec<Range>, GenError>
+        var out: Vec<Range> = vec_new<Range>()
+        var lines: Lines = Lines.new(self.text)
+        loop
+            match lines.next_content()
+                Some(line) =>
+                    match assigned_value(line, self.name, lines.line_no)?
+                        Some(assigned) =>
+                            if assigned.property.eq(property) and assigned.value.eq(value)
+                                let range: Range = named_range(line, self.name, lines.line_no)?
+                                push_or_oom(@&out, range)?
+                        None => pass
+                None => break
+        Ok(out)
+
     # Every run of code points carrying `property`, in file order (ascending).
     pub fn property(self: @Source, property: StrView) -> Result<Vec<Range>, GenError>
         var out: Vec<Range> = vec_new<Range>()
@@ -665,4 +734,28 @@ fn test_parse_special_casing_skips_conditional_lines() -> i32
     assert casing.upper[0].len == 2, "sharp s uppercases to two"
     assert casing.upper[0].c0 == 0x53 and casing.upper[0].c1 == 0x53, "SS"
     assert casing.title[0].c0 == 0x53 and casing.title[0].c1 == 0x73, "Ss"
+    0
+
+[[test]]
+fn test_property_ranges_keeps_range_and_value() -> i32
+    let text: StrView = "0300..0301 ; Extend\n1F1E6..1F1FF ; Regional_Indicator\n"
+    let src: Source = Source { name: "fixture", text: text }
+    let pairs: Vec<PropertyRange> = match src.property_ranges()
+        Ok(pairs) => pairs
+        Err(_) => return 1
+    assert pairs.len == 2, "one pair per line"
+    assert pairs[0].range.start == 0x300 and pairs[0].range.end == 0x301, "the first run"
+    assert pairs[0].value.eq("Extend"), "the first value"
+    assert pairs[1].value.eq("Regional_Indicator"), "the second value"
+    0
+
+[[test]]
+fn test_property_value_selects_one_three_field_value() -> i32
+    let text: StrView = "094D ; InCB; Linker\n0915..0917 ; InCB; Consonant\n0041 ; ID_Start\n"
+    let src: Source = Source { name: "fixture", text: text }
+    let consonant: Vec<Range> = match src.property_value("InCB", "Consonant")
+        Ok(ranges) => ranges
+        Err(_) => return 1
+    assert consonant.len == 1, "only the Consonant line; the two-field line is skipped"
+    assert consonant[0].start == 0x915 and consonant[0].end == 0x917, "the Consonant run"
     0
