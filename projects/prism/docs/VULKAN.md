@@ -88,6 +88,12 @@ linker. A version script makes the binary's symbols local, so the loader
 binds libc's `access` rather than ritzlib's. The Vulkan calls stay in
 `src/gpu/`. The freestanding images do not use it.
 
+Building `prism_vk` needs the loader's development files (`libvulkan-dev`
+on Debian/Ubuntu), which provide the `libvulkan.so` symlink `-lvulkan`
+resolves; the runtime package (`libvulkan1`) alone does not. CI installs it
+in `.github/actions/setup`, and a gate host running `build-all` without it
+fails the link.
+
 ## GPUs on the team's machines
 
 The ids match `projects/harland/docs/hardware/`.
