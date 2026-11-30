@@ -1,0 +1,127 @@
+# cmd_cat_file: `deckard cat-file -t|-s|-p <object>`.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from_i64, string_new }
+import ritzlib.strview { StrView }
+
+import lib.object.id { HashKind, ObjectId }
+import lib.object.object { Object, ObjectKind }
+import lib.object.tree { Tree, parse_tree }
+import lib.odb.loose { LooseStore }
+import lib.odb.store { ObjectBuf, ObjectStore, OdbError }
+import lib.repo { RepoError, discover_git_dir_here }
+
+const LF: u8 = 10
+const SPACE: u8 = 32
+const TAB: u8 = 9
+
+# Which `cat-file` question was asked.
+pub enum CatMode
+    Type
+    Size
+    Pretty
+
+# Why `cat-file` could not answer.
+pub enum CatFileError
+    InvalidName(StrView)        # the argument is not an object ID
+    NotFound(StrView)           # no object with that name
+    Repo(RepoError)             # no repository, or an unreadable one
+    Odb(OdbError)               # the store failed
+
+impl CatFileError
+    # One sentence naming what was wrong, for a command's fatal message.
+    pub fn describe(self: CatFileError) -> String
+        var out: String = string_new()
+        match self
+            InvalidName(_) =>
+                format_into(@&out, "not a valid object name")
+            NotFound(_) =>
+                format_into(@&out, "not a valid object name")
+            Repo(e) =>
+                let inner: String = e.describe()
+                let text: StrView = inner.as_view()
+                format_into(@&out, "{text}")
+            Odb(e) =>
+                let inner: String = e.describe()
+                let text: StrView = inner.as_view()
+                format_into(@&out, "{text}")
+        out
+
+# Copy `body` into a Vec the caller owns.
+fn copy_bytes(body: [u8]) -> Vec<u8>
+    var out: Vec<u8> = vec_new<u8>()
+    out.push_span(body)
+    out
+
+# `git cat-file -p`'s rendering of a tree: `%06o <kind> <id>\t<name>\n`.
+pub fn format_tree(tree: @Tree) -> Vec<u8>
+    var out: Vec<u8> = vec_new<u8>()
+    let mode_width: i64 = 6
+    for i in 0..tree.count()
+        match tree.get(i)
+            Some(entry) =>
+                let octal: StrView = entry.mode().to_octal()
+                for pad in 0..(mode_width - octal.len)
+                    out.push('0')
+                out.push_view(octal)
+                out.push(SPACE)
+                out.push_view(entry.mode().object_kind().name())
+                out.push(SPACE)
+                let hex: String = entry.id().to_hex()
+                out.push_view(hex.as_view())
+                out.push(TAB)
+                out.push_view(entry.name())
+                out.push(LF)
+            None =>
+                pass
+    out
+
+# `git cat-file -p`'s rendering of a tree body under the repository's hash
+# kind. Err(Corrupt) when the body is not a well-formed tree.
+pub fn format_tree_body(body: [u8], kind: HashKind) -> Result<Vec<u8>, CatFileError>
+    match parse_tree(body, kind)
+        Ok(tree) => Ok(format_tree(@tree))
+        Err(_) => Err(CatFileError.Odb(OdbError.Corrupt("parsing the tree")))
+
+# The bytes `cat-file <mode> <name>` prints. A blob's pretty form is its raw
+# bytes; a commit's and a tag's is their raw body; a tree's is formatted.
+pub fn run_cat_file(mode: CatMode, name: StrView) -> Result<Vec<u8>, CatFileError>
+    let id: ObjectId = match ObjectId.parse(name)
+        Ok(value) => value
+        Err(_) => return Err(CatFileError.InvalidName(name))
+
+    let git_dir: String = match discover_git_dir_here()
+        Ok(value) => value
+        Err(e) => return Err(CatFileError.Repo(e))
+    let store: LooseStore = match LooseStore.open(git_dir.as_view(), HashKind.Sha1)
+        Ok(value) => value
+        Err(e) => return Err(CatFileError.Odb(e))
+
+    var buf: ObjectBuf = ObjectBuf.new()
+    let obj: Object = match store.read(id, @&buf)
+        Ok(value) => value
+        Err(e) =>
+            match e
+                OdbError.NotFound(_) => return Err(CatFileError.NotFound(name))
+                _ => return Err(CatFileError.Odb(e))
+
+    match mode
+        CatMode.Type =>
+            var out: Vec<u8> = vec_new<u8>()
+            out.push_view(obj.kind().name())
+            out.push(LF)
+            Ok(out)
+        CatMode.Size =>
+            let digits: String = string_from_i64(obj.size())
+            var out: Vec<u8> = vec_new<u8>()
+            out.push_view(digits.as_view())
+            out.push(LF)
+            Ok(out)
+        CatMode.Pretty =>
+            match obj.kind()
+                Blob => Ok(copy_bytes(obj.body()))
+                Tree => format_tree_body(obj.body(), id.kind())
+                Commit => Ok(copy_bytes(obj.body()))
+                Tag => Ok(copy_bytes(obj.body()))

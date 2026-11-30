@@ -1,0 +1,203 @@
+# test/test_git_parity.ritz - deckard against real git, the oracle.
+#
+# Three comparisons: the object IDs `hash-object` prints for this
+# repository's own tracked files; `cat-file -t|-s|-p` output for the blob,
+# tree and commit of a scratch repository; and a repository we write
+# ourselves, which `git fsck --strict` must accept and `git cat-file` must
+# read. Each command runs with `-C <dir>`, so no test changes the process cwd.
+
+import ritzlib.fs { mkdir, path_join, remove_dir_all, write_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.process { ProcessResult }
+import ritzlib.result { Result }
+import ritzlib.span
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { Captured, buf_eq, exec_capture, sandbox_path }
+
+import lib.object.id { HashKind, ObjectId }
+import lib.object.object { ObjectKind }
+import lib.object.tree { FileMode, TreeEntry, encode_tree }
+import lib.odb.loose { LooseStore }
+import lib.odb.store { ObjectStore }
+
+const GIT: StrView = "/usr/bin/git"
+const DECKARD: StrView = "./deckard"
+const DIR_MODE: i32 = 493
+
+# The environment git runs with: no host or system configuration.
+fn git_env() -> [2]StrView
+    ["GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null"]
+
+# A value to hand back after a failed assertion, so the arm still has a type.
+fn empty_capture() -> Captured
+    let status: ProcessResult = ProcessResult { exit_code: -1, signaled: 0, signal: 0 }
+    Captured { status: status, out: vec_new<u8>(), err: vec_new<u8>() }
+
+# Run `bin` and require exit 0; fails the calling test otherwise.
+[[test_helper]]
+fn capture_ok(bin: StrView, args: Span<StrView>, env: Span<StrView>) -> Captured
+    match exec_capture(bin, args, env, "")
+        Ok(c) =>
+            if c.status.exit_code != 0
+                assert false, "the child process exits 0"
+            c
+        Err(_) =>
+            assert false, "the child process spawns"
+            empty_capture()
+
+# A command's stdout with surrounding whitespace removed.
+fn trimmed(c: @Captured) -> StrView
+    c.output().as_strview().trim()
+
+[[test]]
+fn test_hash_object_matches_git_on_repo_files() -> i32
+    let env = git_env()
+    let top_args: [2]StrView = ["rev-parse", "--show-toplevel"]
+    let top_cap: Captured = capture_ok(GIT, @top_args, @env)
+    let root_text: StrView = trimmed(@top_cap)
+    assert root_text.len > 0, "the test runs inside a git checkout"
+    let root: String = string_from(root_text)
+
+    let paths: [7]StrView = [
+        "AGENTS.md",
+        "README.md",
+        "projects/deckard/README.md",
+        "projects/deckard/ritz.toml",
+        "projects/deckard/docs/DESIGN.md",
+        "projects/deckard/src/main.ritz",
+        "projects/deckard/lib/odb/loose.ritz"
+    ]
+    for path in paths
+        let git_args: [4]StrView = ["-C", root.as_view(), "hash-object", path]
+        let our_args: [4]StrView = ["-C", root.as_view(), "hash-object", path]
+        let git_cap: Captured = capture_ok(GIT, @git_args, @env)
+        let our_cap: Captured = capture_ok(DECKARD, @our_args, @env)
+        assert buf_eq(git_cap.output(), our_cap.output()), "the blob ID matches git"
+    0
+
+[[test]]
+fn test_cat_file_matches_git_on_a_scratch_repository() -> i32
+    let env = git_env()
+    let dir: String = sandbox_path("5202", "parity-cat")
+    match mkdir(dir.as_view(), DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "sandbox dir"
+
+    let sub: String = path_join(dir.as_view(), "sub")
+    match mkdir(sub.as_view(), DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "sandbox subdirectory"
+
+    let init_args: [3]StrView = ["init", "-q", dir.as_view()]
+    let init_cap: Captured = capture_ok(GIT, @init_args, @env)
+    let name_args: [5]StrView = ["-C", dir.as_view(), "config", "user.name", "A U Thor"]
+    let name_cap: Captured = capture_ok(GIT, @name_args, @env)
+    let email_args: [5]StrView = ["-C", dir.as_view(), "config", "user.email", "a@example.com"]
+    let email_cap: Captured = capture_ok(GIT, @email_args, @env)
+
+    let file_a: String = path_join(dir.as_view(), "a.txt")
+    let file_b: String = path_join(sub.as_view(), "b.txt")
+    match write_file(file_a.as_view(), "one\n")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "write a.txt"
+    match write_file(file_b.as_view(), "two\n")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "write b.txt"
+
+    let add_args: [4]StrView = ["-C", dir.as_view(), "add", "-A"]
+    let add_cap: Captured = capture_ok(GIT, @add_args, @env)
+    let commit_args: [5]StrView = ["-C", dir.as_view(), "commit", "-m", "first"]
+    let commit_cap: Captured = capture_ok(GIT, @commit_args, @env)
+
+    let head_args: [4]StrView = ["-C", dir.as_view(), "rev-parse", "HEAD"]
+    let head_cap: Captured = capture_ok(GIT, @head_args, @env)
+    let head: String = string_from(trimmed(@head_cap))
+
+    let tree_args: [4]StrView = ["-C", dir.as_view(), "rev-parse", "HEAD^{tree}"]
+    let tree_cap: Captured = capture_ok(GIT, @tree_args, @env)
+    let tree: String = string_from(trimmed(@tree_cap))
+
+    let blob_args: [4]StrView = ["-C", dir.as_view(), "rev-parse", "HEAD:a.txt"]
+    let blob_cap: Captured = capture_ok(GIT, @blob_args, @env)
+    let blob: String = string_from(trimmed(@blob_cap))
+
+    let modes: [3]StrView = ["-t", "-s", "-p"]
+    let objects: [3]StrView = [head.as_view(), tree.as_view(), blob.as_view()]
+    for mode in modes
+        for object_name in objects
+            let git_args: [5]StrView = ["-C", dir.as_view(), "cat-file", mode, object_name]
+            let our_args: [5]StrView = ["-C", dir.as_view(), "cat-file", mode, object_name]
+            let git_cap: Captured = capture_ok(GIT, @git_args, @env)
+            let our_cap: Captured = capture_ok(DECKARD, @our_args, @env)
+            assert buf_eq(git_cap.output(), our_cap.output()), "cat-file output matches git"
+
+    remove_dir_all(dir.as_view())
+    0
+
+[[test]]
+fn test_git_accepts_a_repository_we_write() -> i32
+    let env = git_env()
+    let dir: String = sandbox_path("5202", "parity-write")
+    match mkdir(dir.as_view(), DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "sandbox dir"
+    let init_args: [3]StrView = ["init", "-q", dir.as_view()]
+    let init_cap: Captured = capture_ok(GIT, @init_args, @env)
+
+    let git_dir: String = path_join(dir.as_view(), ".git")
+    let store: LooseStore = match LooseStore.open(git_dir.as_view(), HashKind.Sha1)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the scratch store opens"
+            return 1
+
+    # A blob, a tree naming it, and a commit naming the tree, all written by
+    # deckard's loose store.
+    let blob_id: ObjectId = match store.write(ObjectKind.Blob, "hello from deckard\n".as_bytes())
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the blob writes"
+            return 1
+    var entries: Vec<TreeEntry> = vec_new<TreeEntry>()
+    entries.push(TreeEntry { mode: FileMode.Regular, name: "a.txt", id: blob_id })
+    let tree_body: Vec<u8> = encode_tree(@entries)
+    let tree_id: ObjectId = match store.write(ObjectKind.Tree, tree_body.as_view().as_bytes())
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the tree writes"
+            return 1
+
+    let tree_hex: String = tree_id.to_hex()
+    let tree_text: StrView = tree_hex.as_view()
+    var commit_body: String = string_new()
+    format_into(@&commit_body, "tree {tree_text}\nauthor A U Thor <a@example.com> 1 +0000\ncommitter C O Mitter <c@example.com> 2 +0000\n\nwritten by deckard\n")
+    let commit_id: ObjectId = match store.write(ObjectKind.Commit, commit_body.as_view().as_bytes())
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the commit writes"
+            return 1
+
+    # git reads the commit and prints the body we wrote.
+    let commit_hex: String = commit_id.to_hex()
+    let cat_args: [5]StrView = ["-C", dir.as_view(), "cat-file", "-p", commit_hex.as_view()]
+    let cat_cap: Captured = capture_ok(GIT, @cat_args, @env)
+    assert buf_eq(cat_cap.output(), commit_body.as_view().as_bytes()), "git prints our commit"
+
+    # git fsck --strict accepts every object.
+    let fsck_args: [4]StrView = ["-C", dir.as_view(), "fsck", "--strict"]
+    let fsck_cap: Captured = capture_ok(GIT, @fsck_args, @env)
+
+    # The commit can be a reference, and git logs it.
+    let ref_args: [5]StrView = ["-C", dir.as_view(), "update-ref", "refs/heads/main", commit_hex.as_view()]
+    let ref_cap: Captured = capture_ok(GIT, @ref_args, @env)
+    let log_args: [5]StrView = ["-C", dir.as_view(), "log", "--oneline", "main"]
+    let log_cap: Captured = capture_ok(GIT, @log_args, @env)
+
+    remove_dir_all(dir.as_view())
+    0

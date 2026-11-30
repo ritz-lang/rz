@@ -1,0 +1,198 @@
+# object/object: a git object's header, its four kinds, and the hash that
+# names it. The body of a decoded object borrows the content it was read from.
+
+import cryptosec.crypto_error { CryptoError }
+import cryptosec.sha1 { Sha1 }
+import cryptosec.sha256 { Sha256 }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span
+import ritzlib.string { String, string_new, string_from_i64 }
+import ritzlib.strview { StrView }
+
+import lib.object.id { HashKind, ObjectId }
+
+# The most bytes one object may declare; a larger size is an error, not an
+# allocation (DESIGN.md §4).
+pub const MAX_OBJECT_BYTES: i64 = 2147483647
+
+const SPACE: u8 = 32
+const NUL: u8 = 0
+const DIGIT_ZERO: u8 = 48
+const DIGIT_NINE: u8 = 57
+const DECIMAL_RADIX: i64 = 10
+
+# The four kinds of object a repository stores.
+pub enum ObjectKind
+    Blob
+    Tree
+    Commit
+    Tag
+
+impl ObjectKind
+    # The word that starts an object header and a `cat-file -t` line.
+    pub fn name(self: ObjectKind) -> StrView
+        match self
+            Blob => "blob"
+            Tree => "tree"
+            Commit => "commit"
+            Tag => "tag"
+
+    # The kind a header word names, or None for any other text.
+    pub fn from_name(text: StrView) -> Option<ObjectKind>
+        match text
+            "blob" => Some(ObjectKind.Blob)
+            "tree" => Some(ObjectKind.Tree)
+            "commit" => Some(ObjectKind.Commit)
+            "tag" => Some(ObjectKind.Tag)
+            _ => None
+
+    # The object's content as git stores and hashes it:
+    # `<type> SP <size> NUL <body>`.
+    pub fn encode(self: ObjectKind, body: [u8]) -> Vec<u8>
+        let digits: String = string_from_i64(body.len)
+        var out: Vec<u8> = vec_new<u8>()
+        out.push_view(self.name())
+        out.push(SPACE)
+        out.push_view(digits.as_view())
+        out.push(NUL)
+        out.push_span(body)
+        out
+
+# Why bytes are not a well-formed object.
+pub enum ObjectError
+    UnknownKind(StrView)        # the header's type word
+    MissingSpace                # no space after the type
+    MissingNul                  # no NUL after the size
+    BadSize(StrView)            # an empty or non-decimal size field
+    TooLarge(i64)               # a declared size above MAX_OBJECT_BYTES
+    SizeMismatch(i64, i64)      # declared, actual
+    Truncated                   # the body ends before the declared size
+    Collision                   # SHA-1 refused a colliding input
+    BadMode(StrView)            # a tree entry mode is not one git writes
+    BadName(StrView)            # an empty tree entry name, or one with a '/'
+    NoBlankLine                 # a commit/tag header block has no terminator
+    BadHeaderLine(StrView)      # a header line with no name or no space
+    MissingHeader(StrView)      # a required header (tree, author, ...) is absent
+    BadId(StrView)              # a header's object ID is not a valid hash text
+    BadSignature(StrView)       # an author/committer/tagger value is malformed
+
+impl ObjectError
+    # One sentence naming what was wrong, for a command's fatal message.
+    pub fn describe(self: ObjectError) -> String
+        var out: String = string_new()
+        match self
+            UnknownKind(word) => format_into(@&out, "unknown object type `{word}`")
+            MissingSpace => format_into(@&out, "the object header has no type/size space")
+            MissingNul => format_into(@&out, "the object header has no NUL after its size")
+            BadSize(text) => format_into(@&out, "`{text}` is not a decimal object size")
+            TooLarge(n) => format_into(@&out, "the declared size {n} is over the object cap")
+            SizeMismatch(declared, actual) =>
+                format_into(@&out, "the header says {declared} bytes, the body has {actual}")
+            Truncated => format_into(@&out, "the object body ended early")
+            Collision => format_into(@&out, "the input is a SHA-1 collision")
+            BadMode(mode) => format_into(@&out, "`{mode}` is not a tree entry mode")
+            BadName(name) => format_into(@&out, "`{name}` is not a tree entry name")
+            NoBlankLine => format_into(@&out, "the header block has no blank line")
+            BadHeaderLine(line) => format_into(@&out, "`{line}` is not a header line")
+            MissingHeader(name) => format_into(@&out, "the object has no `{name}` header")
+            BadId(text) => format_into(@&out, "`{text}` is not an object ID")
+            BadSignature(text) => format_into(@&out, "`{text}` is not a signature")
+        out
+
+# One decoded object. `body` views the content passed to `decode_object` and must
+# not outlive it.
+pub struct Object
+    kind: ObjectKind
+    body: [u8]
+
+impl Object
+    # The kind the header named.
+    pub fn kind(self: @Object) -> ObjectKind
+        self.kind
+
+    # The object's body: the bytes its type's codec reads.
+    pub fn body(self: @Object) -> [u8]
+        self.body
+
+    # The body's length, which is `cat-file -s`.
+    pub fn size(self: @Object) -> i64
+        self.body.len
+
+# The index of `want` at or after `start`, or data.len when it is absent.
+pub fn find_byte_from(data: [u8], start: i64, want: u8) -> i64
+    for i in start..data.len
+        if data[i] == want
+            return i
+    data.len
+
+# The decimal size `text` names. Leading zeros are allowed; anything above
+# MAX_OBJECT_BYTES is TooLarge before any allocation would follow.
+fn parse_size(text: StrView) -> Result<i64, ObjectError>
+    if text.is_empty()
+        return Err(ObjectError.BadSize(text))
+    var value: i64 = 0
+    for i in 0..text.len
+        let c: u8 = text.get(i)
+        if c < DIGIT_ZERO or c > DIGIT_NINE
+            return Err(ObjectError.BadSize(text))
+        let digit: i64 = (c - DIGIT_ZERO) as i64
+        if value > (MAX_OBJECT_BYTES - digit) / DECIMAL_RADIX
+            return Err(ObjectError.TooLarge(MAX_OBJECT_BYTES + 1))
+        value = value * DECIMAL_RADIX + digit
+    if value > MAX_OBJECT_BYTES
+        return Err(ObjectError.TooLarge(value))
+    Ok(value)
+
+# Decode `<type> SP <size> NUL <body>`. The body views `content`; the caller
+# owns `content` and must keep it alive while the Object is used.
+pub fn decode_object(content: [u8]) -> Result<Object, ObjectError>
+    let space: i64 = find_byte_from(content, 0, SPACE)
+    if space >= content.len
+        return Err(ObjectError.MissingSpace)
+    let type_text: StrView = content.slice(0, space).as_strview()
+    let kind: ObjectKind = match ObjectKind.from_name(type_text)
+        Some(k) => k
+        None => return Err(ObjectError.UnknownKind(type_text))
+
+    let nul: i64 = find_byte_from(content, space + 1, NUL)
+    if nul >= content.len
+        return Err(ObjectError.MissingNul)
+
+    let size_text: StrView = content.slice(space + 1, nul).as_strview()
+    let declared: i64 = parse_size(size_text)?
+
+    let body_start: i64 = nul + 1
+    let actual: i64 = content.len - body_start
+    if declared > actual
+        return Err(ObjectError.Truncated)
+    if declared < actual
+        return Err(ObjectError.SizeMismatch(declared, actual))
+    Ok(Object { kind: kind, body: content.slice(body_start, content.len) })
+
+# The ID git gives an object with this kind and body. A detected SHA-1
+# collision is an error, as git refuses one.
+pub fn hash_object(kind: HashKind, obj: ObjectKind, body: [u8]) -> Result<ObjectId, ObjectError>
+    let header: Vec<u8> = obj.encode(body)
+    match kind
+        HashKind.Sha1 =>
+            var hasher: Sha1 = Sha1.new()
+            hasher.update(header.as_view().as_bytes())
+            match hasher.finish()
+                Ok(sum) => Ok(ObjectId.Sha1(sum))
+                Err(_) => Err(ObjectError.Collision)
+        HashKind.Sha256 =>
+            var hasher: Sha256 = Sha256.new()
+            hasher.update(header.as_view().as_bytes())
+            Ok(ObjectId.Sha256(hasher.finish()))
+
+# The ID `text` spells under `kind`; Err(BadId) for any other text or length.
+pub fn parse_id_text(text: StrView, kind: HashKind) -> Result<ObjectId, ObjectError>
+    match ObjectId.parse(text)
+        Ok(id) =>
+            if id.kind() == kind
+                Ok(id)
+            else
+                Err(ObjectError.BadId(text))
+        Err(_) => Err(ObjectError.BadId(text))

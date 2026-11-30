@@ -1,0 +1,271 @@
+# test/test_odb.ritz - the loose object store, its buffer and the store trait
+# (lib/odb/store, lib/odb/loose), and repository discovery (lib/repo).
+
+import ritzlib.errno { Errno }
+import ritzlib.fs { is_file, mkdir, path_dirname, path_join, remove_dir_all, write_file }
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { sandbox_path }
+
+import lib.object.id { HashKind, ObjectId }
+import lib.object.object { Object, ObjectKind }
+import lib.odb.loose { LooseStore }
+import lib.odb.store { ObjectBuf, ObjectStore, OdbError }
+import lib.repo { RepoError, discover_git_dir }
+
+const HELLO_HEX: StrView = "ce013625030ba8dba906f756967f9e9ca394464a"
+const HELLO_PATH_SUFFIX: StrView = "ce/013625030ba8dba906f756967f9e9ca394464a"
+const DIR_MODE: i32 = 493
+const FILE_MODE: i32 = 420
+
+# A sandbox holding a `.git/objects` directory, and the root to remove later.
+# Returns the git directory path; fails the calling test if the tree cannot be
+# made, and leaves nothing behind on Err.
+[[test_helper]]
+fn make_git_dir(suffix: StrView) -> String
+    let root: String = sandbox_path("5202", suffix)
+    match mkdir(root.as_view(), DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "sandbox root"
+    let git: String = path_join(root.as_view(), ".git")
+    match mkdir(git.as_view(), DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "sandbox .git"
+    let objects: String = path_join(git.as_view(), "objects")
+    match mkdir(objects.as_view(), DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "sandbox objects"
+    git
+
+# A parsed SHA-1 ID, or a zero ID after a failed assertion.
+[[test_helper]]
+fn sha1(text: StrView) -> ObjectId
+    match ObjectId.parse(text)
+        Ok(id) => id
+        Err(_) =>
+            assert false, "a valid SHA-1 ID"
+            var zeros: [20]u8
+            ObjectId.Sha1(zeros)
+
+# A store that holds nothing; the second ObjectStore implementation, which
+# proves the interface is not shaped around LooseStore alone.
+struct EmptyStore
+    unused: i64
+
+impl ObjectStore for EmptyStore
+    fn read(self: @EmptyStore, id: ObjectId, buf: @&ObjectBuf) -> Result<Object, OdbError>
+        Err(OdbError.NotFound(id))
+
+    fn contains(self: @EmptyStore, id: ObjectId) -> Result<bool, OdbError>
+        Ok(false)
+
+# One call through the trait, generic over any store.
+fn any_store_has<S: ObjectStore>(store: @S, id: ObjectId) -> bool
+    match store.contains(id)
+        Ok(present) => present
+        Err(_) => false
+
+[[test]]
+fn test_loose_write_then_read_round_trips() -> i32
+    let git: String = make_git_dir("odb-roundtrip")
+    match LooseStore.open(git.as_view(), HashKind.Sha1)
+        Ok(store) =>
+            let id: ObjectId = match store.write(ObjectKind.Blob, "hello\n".as_bytes())
+                Ok(value) => value
+                Err(_) =>
+                    assert false, "the write succeeds"
+                    sha1(HELLO_HEX)
+            assert id.to_hex().as_view().eq(HELLO_HEX), "git's blob ID"
+
+            let path: String = store.path_for(id)
+            assert path.as_view().ends_with(HELLO_PATH_SUFFIX), "objects/xx/yyyy layout"
+
+            var buf: ObjectBuf = ObjectBuf.new()
+            match store.read(id, @&buf)
+                Ok(obj) =>
+                    assert obj.kind().name().eq("blob"), "kind"
+                    assert obj.size() == 6, "size"
+                    assert obj.body().as_strview().eq("hello\n"), "body"
+                Err(_) =>
+                    assert false, "the object reads back"
+            match store.contains(id)
+                Ok(present) =>
+                    assert present, "the store reports it"
+                Err(_) =>
+                    assert false, "contains succeeds"
+
+            # Writing the same object again is a no-op, not an error.
+            match store.write(ObjectKind.Blob, "hello\n".as_bytes())
+                Ok(again) =>
+                    assert again.same(id), "the same ID"
+                Err(_) =>
+                    assert false, "a second write is harmless"
+
+            # The atomic write leaves no temporary file behind.
+            var tmp: String = string_from(path.as_view())
+            tmp.push_str(".tmp")
+            assert not is_file(tmp.as_view()), "no temp file survives"
+        Err(_) =>
+            assert false, "the store opens"
+    let root: String = string_from(path_dirname(git.as_view()))
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_loose_read_of_a_missing_object_is_not_found() -> i32
+    let git: String = make_git_dir("odb-missing")
+    match LooseStore.open(git.as_view(), HashKind.Sha1)
+        Ok(store) =>
+            let absent: ObjectId = sha1("0000000000000000000000000000000000000000")
+            var buf: ObjectBuf = ObjectBuf.new()
+            match store.read(absent, @&buf)
+                Ok(_) =>
+                    assert false, "an absent object cannot be read"
+                Err(e) =>
+                    match e
+                        NotFound(id) =>
+                            assert id.same(absent), "names the missing ID"
+                        _ =>
+                            assert false, "the reason is NotFound"
+            match store.contains(absent)
+                Ok(present) =>
+                    assert not present, "contains is false"
+                Err(_) =>
+                    assert false, "contains succeeds"
+        Err(_) =>
+            assert false, "the store opens"
+    let root: String = string_from(path_dirname(git.as_view()))
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_loose_read_of_corrupt_bytes_is_corrupt() -> i32
+    let git: String = make_git_dir("odb-corrupt")
+    match LooseStore.open(git.as_view(), HashKind.Sha1)
+        Ok(store) =>
+            let id: ObjectId = sha1(HELLO_HEX)
+            let path: String = store.path_for(id)
+            let fanout: String = string_from(path_dirname(path.as_view()))
+            match mkdir(fanout.as_view(), DIR_MODE)
+                Ok(_) => pass
+                Err(_) =>
+                    assert false, "fanout directory"
+            match write_file(path.as_view(), "this is not a zlib stream")
+                Ok(_) => pass
+                Err(_) =>
+                    assert false, "write the corrupt file"
+            var buf: ObjectBuf = ObjectBuf.new()
+            match store.read(id, @&buf)
+                Ok(_) =>
+                    assert false, "a corrupt object cannot be read"
+                Err(e) =>
+                    match e
+                        Corrupt(_) =>
+                            pass
+                        _ =>
+                            assert false, "the reason is Corrupt"
+        Err(_) =>
+            assert false, "the store opens"
+    let root: String = string_from(path_dirname(git.as_view()))
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_loose_open_needs_an_objects_directory() -> i32
+    let root: String = sandbox_path("5202", "odb-nodir")
+    match mkdir(root.as_view(), DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "sandbox root"
+    match LooseStore.open(root.as_view(), HashKind.Sha1)
+        Ok(_) =>
+            assert false, "a directory with no objects store does not open"
+        Err(e) =>
+            match e
+                Io(code) =>
+                    match code
+                        NoEnt =>
+                            pass
+                        _ =>
+                            assert false, "the objects directory is absent"
+                _ =>
+                    assert false, "the reason is Io"
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_object_store_trait_accepts_a_second_store() -> i32
+    let git: String = make_git_dir("odb-trait")
+    match LooseStore.open(git.as_view(), HashKind.Sha1)
+        Ok(store) =>
+            let id: ObjectId = match store.write(ObjectKind.Blob, "body".as_bytes())
+                Ok(value) => value
+                Err(_) =>
+                    assert false, "the write succeeds"
+                    sha1(HELLO_HEX)
+            assert any_store_has(@store, id), "the loose store has it"
+        Err(_) =>
+            assert false, "the store opens"
+
+    var empty: EmptyStore = EmptyStore { unused: 0 }
+    let known: ObjectId = sha1(HELLO_HEX)
+    assert not any_store_has(@empty, known), "the empty store has nothing"
+    var buf: ObjectBuf = ObjectBuf.new()
+    match empty.read(known, @&buf)
+        Ok(_) =>
+            assert false, "the empty store returns nothing"
+        Err(e) =>
+            match e
+                NotFound(id) =>
+                    assert id.same(known), "names the ID"
+                _ =>
+                    assert false, "the reason is NotFound"
+    let root: String = string_from(path_dirname(git.as_view()))
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_discover_git_dir_walks_up_to_the_root() -> i32
+    let root: String = sandbox_path("5202", "repo-walk")
+    match mkdir(root.as_view(), DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "sandbox root"
+    let git: String = path_join(root.as_view(), ".git")
+    match mkdir(git.as_view(), DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "sandbox .git"
+    let sub: String = path_join(root.as_view(), "nested")
+    match mkdir(sub.as_view(), DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "sandbox nested"
+    match discover_git_dir(sub.as_view())
+        Ok(found) =>
+            assert found.eq_string(@git), "finds the enclosing .git"
+        Err(_) =>
+            assert false, "a nested directory is inside a repository"
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_discover_git_dir_reports_none_outside_a_repository() -> i32
+    match discover_git_dir("/nonexistent-ritz-5202-xyz/nested")
+        Ok(_) =>
+            assert false, "there is no .git above that path"
+        Err(e) =>
+            match e
+                NotFound =>
+                    pass
+                _ =>
+                    assert false, "the reason is NotFound"
+    0
+

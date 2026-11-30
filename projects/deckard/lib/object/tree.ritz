@@ -1,0 +1,193 @@
+# object/tree: git tree entries, parsed from and written to a tree body.
+#
+# A tree body is repeated `<octal mode> SP <name> NUL <raw id>`; the mode is
+# octal text (40000, 100644, ...), and an entry's name borrows the body. A
+# writer sorts by name with a directory compared as `name + "/"`, git's order.
+
+import ritzlib.cmp { Ordering }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span
+import ritzlib.sort { sort_by }
+import ritzlib.strview { StrView }
+
+import lib.object.id { HashKind, ObjectId }
+import lib.object.object { ObjectError, ObjectKind, find_byte_from }
+
+const SPACE: u8 = 32
+const NUL: u8 = 0
+const SLASH: u8 = 47
+const OCTAL_ZERO: u8 = 48
+const OCTAL_SEVEN: u8 = 55
+const OCTAL_RADIX: u32 = 8
+const MODE_MAX_DIGITS: i64 = 6
+
+# The modes git writes, as the integer a tree entry's octal text names.
+pub enum FileMode: u32
+    Directory = 0x4000       # 040000
+    Regular = 0x81A4         # 100644
+    Executable = 0x81ED      # 100755
+    Symlink = 0xA000         # 120000
+    Submodule = 0xE000       # 160000
+
+impl FileMode
+    # The mode an entry's octal text names, or None for an unknown one.
+    pub fn from_octal(text: StrView) -> Option<FileMode>
+        if text.is_empty() or text.len > MODE_MAX_DIGITS
+            return None
+        var value: u32 = 0
+        for i in 0..text.len
+            let c: u8 = text.get(i)
+            if c < OCTAL_ZERO or c > OCTAL_SEVEN
+                return None
+            value = value * OCTAL_RADIX + (c - OCTAL_ZERO) as u32
+        FileMode.from(value)
+
+    # The octal text git stores for this mode.
+    pub fn to_octal(self: FileMode) -> StrView
+        match self
+            Directory => "40000"
+            Regular => "100644"
+            Executable => "100755"
+            Symlink => "120000"
+            Submodule => "160000"
+
+    # True for a directory entry, which names a tree.
+    pub fn is_directory(self: FileMode) -> bool
+        self == FileMode.Directory
+
+    # The kind of object an entry with this mode names: a tree for a
+    # directory, a commit for a submodule, a blob for anything else.
+    pub fn object_kind(self: FileMode) -> ObjectKind
+        match self
+            Directory => ObjectKind.Tree
+            Submodule => ObjectKind.Commit
+            Regular => ObjectKind.Blob
+            Executable => ObjectKind.Blob
+            Symlink => ObjectKind.Blob
+
+# One tree entry. `name` views the tree body and must not outlive it.
+pub struct TreeEntry
+    mode: FileMode
+    name: StrView
+    id: ObjectId
+
+impl TreeEntry
+    # The entry's file mode.
+    pub fn mode(self: @TreeEntry) -> FileMode
+        self.mode
+
+    # The entry's name; a view into the tree body.
+    pub fn name(self: @TreeEntry) -> StrView
+        self.name
+
+    # The object this entry names.
+    pub fn id(self: @TreeEntry) -> ObjectId
+        self.id
+
+# A parsed tree: its entries own no text, but their names view the body
+# passed to `parse`, which must outlive this Tree.
+pub struct Tree
+    entries: Vec<TreeEntry>
+
+impl Tree
+    # The number of entries.
+    pub fn count(self: @Tree) -> i64
+        self.entries.len
+
+    # The entry at `i`, or None when `i` is out of range.
+    pub fn get(self: @Tree, i: i64) -> Option<@TreeEntry>
+        if i < 0 or i >= self.entries.len
+            return None
+        Some(@self.entries[i])
+
+    # The canonical tree body, entries sorted as git writes them.
+    pub fn encode(self: @Tree) -> Vec<u8>
+        encode_tree(@self.entries)
+
+# Where a name sorts after its common prefix with another: the byte at `at`,
+# or '/' when the name ended and is a directory (git's base_name_compare).
+fn sort_byte(name: StrView, mode: FileMode, at: i64) -> i64
+    if at < name.len
+        return name.get(at) as i64
+    if mode.is_directory()
+        return SLASH as i64
+    0
+
+# Git's order for two tree entries: byte-wise names, a directory as name + "/".
+fn tree_name_compare(a_name: StrView, a_mode: FileMode,
+                     b_name: StrView, b_mode: FileMode) -> Ordering
+    let common: i64 = if a_name.len < b_name.len then a_name.len else b_name.len
+    for i in 0..common
+        let a: u8 = a_name.get(i)
+        let b: u8 = b_name.get(i)
+        if a < b
+            return Ordering.Less
+        if a > b
+            return Ordering.Greater
+    let a_next: i64 = sort_byte(a_name, a_mode, common)
+    let b_next: i64 = sort_byte(b_name, b_mode, common)
+    if a_next < b_next
+        return Ordering.Less
+    if a_next > b_next
+        return Ordering.Greater
+    Ordering.Equal
+
+# The context sort_by needs; entry order depends only on the entries.
+struct TreeOrder
+    unused: i64
+
+fn tree_entry_compare(context: @&TreeOrder, a: @TreeEntry, b: @TreeEntry) -> Ordering
+    tree_name_compare(a.name, a.mode, b.name, b.mode)
+
+# Parse a tree body. `kind` is the repository's hash kind, which fixes each
+# entry ID's width. Names view `body`; the caller must keep it alive.
+pub fn parse_tree(body: [u8], kind: HashKind) -> Result<Tree, ObjectError>
+    var entries: Vec<TreeEntry> = vec_new<TreeEntry>()
+    let id_len: i64 = kind.raw_len()
+    var at: i64 = 0
+    while at < body.len
+        let space: i64 = find_byte_from(body, at, SPACE)
+        if space >= body.len
+            return Err(ObjectError.Truncated)
+        let mode_text: StrView = body.slice(at, space).as_strview()
+        let mode: FileMode = match FileMode.from_octal(mode_text)
+            Some(m) => m
+            None => return Err(ObjectError.BadMode(mode_text))
+
+        let nul: i64 = find_byte_from(body, space + 1, NUL)
+        if nul >= body.len
+            return Err(ObjectError.Truncated)
+        let name: StrView = body.slice(space + 1, nul).as_strview()
+        if name.is_empty() or name.find_byte(SLASH) < name.len
+            return Err(ObjectError.BadName(name))
+
+        let id_at: i64 = nul + 1
+        if id_at + id_len > body.len
+            return Err(ObjectError.Truncated)
+        let id: ObjectId = match ObjectId.from_raw(kind, body.slice(id_at, id_at + id_len))
+            Ok(v) => v
+            Err(_) => return Err(ObjectError.BadId(name))
+
+        entries.push(TreeEntry { mode: mode, name: name, id: id })
+        at = id_at + id_len
+    Ok(Tree { entries: entries })
+
+# The canonical body for `entries`: git's order, each entry's mode as octal.
+pub fn encode_tree(entries: @Vec<TreeEntry>) -> Vec<u8>
+    var ordered: Vec<TreeEntry> = vec_new<TreeEntry>()
+    for i in 0..entries.len
+        ordered.push(entries[i])
+    var order: TreeOrder = TreeOrder { unused: 0 }
+    sort_by<TreeEntry, TreeOrder>(@&ordered, @&order, tree_entry_compare)
+
+    var out: Vec<u8> = vec_new<u8>()
+    for i in 0..ordered.len
+        let entry: TreeEntry = ordered.get(i)
+        out.push_view(entry.mode.to_octal())
+        out.push(SPACE)
+        out.push_view(entry.name)
+        out.push(NUL)
+        entry.id.write_raw(@&out)
+    out
