@@ -1,0 +1,478 @@
+# build_free.ritz - building a freestanding [[bin]].
+#
+# A kernel, a bootloader or a UEFI application compiles its modules for the
+# bin's own triple and flags, assembles its `.s` files (razm, or `as`),
+# links the runtime shim first when `link_runtime` is set, and links with
+# rld for an ELF or lld-link for UEFI. build_pipeline's
+# compile_freestanding_binary is the reference.
+
+import lib.manifest_plan { BinaryTarget }
+import ritzlib.fs { is_file, path_basename, path_join, path_stem, read_file, unlink }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_from, string_new, strview_to_lower }
+import ritzlib.strview { StrView }
+import src.build_compile { CompileResult, compile_modules }
+import lib.manifest_types { string_at }
+import ritzlib.io { prints }
+import src.build_ctx {
+    BuildContext, BuildFailure, FreeTarget, is_import_failure, owned_at, remove_scratch
+}
+import src.build_manifest { write_free_manifest }
+import src.build_proc { as_strings, run_merged, run_merged_in_dir, which }
+import src.build_prov { as_version, ensure_tool, free_provenance }
+import src.build_step { StepError, ensure_runtime_shim, module_list }
+
+const TRIPLE_VENDORS: [15]StrView = [
+    "unknown", "pc", "apple", "scei", "sie", "fsl", "ibm", "img",
+    "mti", "nvidia", "csr", "amd", "mesa", "suse", "oe",
+]
+
+const UEFI_TRIPLE: StrView = "x86_64-unknown-windows-gnu"
+# LLVM tool version suffixes Ubuntu ships (`ld.lld-19`, `lld-link-19`).
+const LLVM_VERSIONS: [6]StrView = ["20", "19", "18", "17", "16", "15"]
+const DEFAULT_FREE_TARGET: StrView = "x86_64-none-elf"
+const HARLAND_MARCH: StrView = "x86-64-v2"
+
+fn is_vendor(part: StrView) -> bool
+    for vendor in TRIPLE_VENDORS
+        if part.eq(vendor)
+            return true
+    false
+
+# `triple` as clang spells it: a second component that is not a vendor is
+# `unknown` (normalize_triple).
+pub fn normalize_triple(triple: StrView) -> String
+    var parts: Vec<StrView> = vec_new<StrView>()
+    var rest: StrView = triple
+    loop
+        let dash: i64 = rest.find_byte(45)
+        var part: StrView = rest
+        if dash < rest.len
+            part = rest.take(dash)
+        parts.push(part)
+        if dash >= rest.len
+            break
+        rest = rest.skip(dash + 1)
+    var out: String = string_new()
+    for i in 0..parts.len
+        if i > 0
+            out.push('-')
+        if i == 1 and not is_vendor(parts[i])
+            out.push_str("unknown-")
+        out.push_str(parts[i])
+    out
+
+pub fn raw_target(bin: @BinaryTarget) -> StrView
+    if bin.target().len > 0
+        return bin.target()
+    DEFAULT_FREE_TARGET
+
+pub fn free_is_uefi(bin: @BinaryTarget) -> bool
+    let lowered: String = strview_to_lower(raw_target(bin))
+    lowered.contains("uefi")
+
+pub fn free_target(bin: @BinaryTarget) -> FreeTarget
+    let uefi: bool = free_is_uefi(bin)
+    let target_os: String = string_from(bin.target_os())
+    var clang_flags: Vec<String> = vec_new<String>()
+    var compiler_args: Vec<String> = vec_new<String>()
+    var triple: String = string_new()
+    if uefi
+        triple = string_from(UEFI_TRIPLE)
+        add_flag(@&clang_flags, "--target=x86_64-unknown-windows-gnu")
+        add_flag(@&clang_flags, "-fshort-wchar")
+        add_flag(@&clang_flags, "-mno-red-zone")
+        add_flag(@&clang_flags, "-fno-stack-protector")
+        add_flag(@&clang_flags, "-ffreestanding")
+    else
+        triple = normalize_triple(raw_target(bin))
+        var flag: String = string_from("--target=")
+        flag.push_str(triple.as_view())
+        add_flag(@&clang_flags, flag.as_view())
+        add_flag(@&clang_flags, "-ffreestanding")
+        add_flag(@&clang_flags, "-fno-builtin")
+        var march: String = string_from("-march=")
+        if target_os.eq("harland")
+            march.push_str(HARLAND_MARCH)
+        else
+            march.push_str("native")
+        add_flag(@&clang_flags, march.as_view())
+        add_flag(@&clang_flags, "-msha")
+        if target_os.eq("harland")
+            add_flag(@&clang_flags, "-mno-avx")
+        if bin.pic() or triple.ends_with("-linux")
+            add_flag(@&clang_flags, "-fPIC")
+        if bin.code_model().len > 0 and not (bin.pic() and bin.code_model().eq("large"))
+            var model: String = string_from("-mcmodel=")
+            model.push_str(bin.code_model())
+            add_flag(@&clang_flags, model.as_view())
+        if bin.no_red_zone()
+            add_flag(@&clang_flags, "-mno-red-zone")
+    if target_os.len() > 0
+        compiler_args.push(string_from("--target-os"))
+        compiler_args.push(string_from(target_os.as_view()))
+    compiler_args.push(string_from("--target"))
+    compiler_args.push(string_from(triple.as_view()))
+    if bin.stack_protector()
+        compiler_args.push(string_from("--stack-protector"))
+    if bin.no_red_zone()
+        compiler_args.push(string_from("--no-red-zone"))
+    var script: Option<String> = None
+    match bin.linker_script()
+        Some(s) => script = Some(string_from(s))
+        None => pass
+    FreeTarget {
+        uefi: uefi,
+        target_os: target_os,
+        triple: triple,
+        clang_flags: clang_flags,
+        compiler_args: compiler_args,
+        pic: bin.pic(),
+        link_runtime: bin.link_runtime(),
+        entry_fn: string_from(bin.entry_fn()),
+        linker_script: script,
+    }
+
+
+fn add_flag(flags: @&Vec<String>, flag: StrView)
+    flags.push(string_from(flag))
+
+
+fn free_sources_json(ctx: @BuildContext) -> String
+    var out: String = string_new()
+    out.push('[')
+    for i in 0..ctx.source_roots.len
+        if i > 0
+            out.push_str(", ")
+        let dir: String = path_join(ctx.pkg_dir.as_view(), string_at(@ctx.source_roots, i))
+        json_string(dir.as_view(), @&out)
+    out.push(']')
+    out
+
+# The provenance a freestanding binary records, computed before the rebuild
+# line because providing rllvm/razm/rld prints on stderr.
+
+fn assemble_free(ctx: @BuildContext, bin: @BinaryTarget, artifact_dir: StrView,
+                 env: Span<StrView>) -> Result<Vec<String>, BuildFailure>
+    let count: i64 = bin.asm_file_count()
+    print("  Assembling {count} assembly file(s)...\n")
+    let tool: String = match asm_producer(env)
+        Ok(use_as) =>
+            if use_as
+                string_from("as")
+            else
+                match ensure_tool(ctx, "razm", env)
+                    Ok(p) => p
+                    Err(message) =>
+                        eprint("  ✗ no assembler: {message.as_view()}\n")
+                        return Err(BuildFailure { setup: true, import_failed: false })
+        Err(message) =>
+            eprint("  ✗ no assembler: {message.as_view()}\n")
+            return Err(BuildFailure { setup: true, import_failed: false })
+    let tool_name: StrView = if tool.ends_with("/as") then "as" else "razm"
+    var objects: Vec<String> = vec_new<String>()
+    for i in 0..count
+        let asm_file: StrView = bin.asm_file(i)
+        if not is_file(asm_file)
+            print("  ⚠ Assembly file not found: {asm_file}\n")
+            continue
+        let text: String = match read_file(asm_file)
+            Ok(t) => t
+            Err(_) => continue
+        match missing_incbin(text.as_view(), ctx.pkg_dir.as_view())
+            Some(missing) =>
+                let base: StrView = path_basename(asm_file)
+                print("  ⚠ Skipping {base}: missing {missing}\n")
+                continue
+            None => pass
+        var obj: String = string_from(artifact_dir)
+        obj.push('/')
+        obj.push_str(path_stem(path_basename(asm_file)))
+        obj.push_str(".o")
+        var args: Vec<StrView> = vec_new<StrView>()
+        args.push("--64")
+        args.push("-o")
+        args.push(obj.as_view())
+        args.push(asm_file)
+        let result = match run_merged_in_dir(ctx.pkg_dir.as_view(), tool.as_view(),
+                                             span_from_vec<StrView>(@args), env)
+            Ok(o) => o
+            Err(e) =>
+                let asm_name: StrView = path_basename(asm_file)
+                let why: String = e.message()
+                eprint("  ✗ {tool_name} failed for {asm_name}: {why.as_view()}\n")
+                return Err(BuildFailure { setup: false, import_failed: false })
+        if result.code != 0
+            match unlink(obj.as_view())
+                Ok(_) => pass
+                Err(_) => pass
+            eprint("  ✗ {tool_name} failed for {path_basename(asm_file)}: {result.out.as_view()}\n")
+            return Err(BuildFailure { setup: false, import_failed: false })
+        objects.push(obj)
+    Ok(objects)
+
+# The path of the first `.incbin` in `text` that `pkg_dir` does not hold.
+fn missing_incbin(text: StrView, pkg_dir: StrView) -> Option<StrView>
+    let marker: StrView = ".incbin"
+    var rest: StrView = text
+    loop
+        let at: i64 = rest.find(marker)
+        if at >= rest.len
+            return None
+        rest = rest.skip(at + marker.len)
+        let quote: i64 = rest.find_byte(34)
+        if quote >= rest.len
+            return None
+        let after_quote: StrView = rest.skip(quote + 1)
+        let close: i64 = after_quote.find_byte(34)
+        if close >= after_quote.len
+            return None
+        let rel: StrView = after_quote.take(close)
+        let full: String = path_join(pkg_dir, rel)
+        if not is_file(full.as_view())
+            return Some(rel)
+
+# Build one freestanding [[bin]]. Its modules compile for the bin's own
+# triple and flags, its `.s` files are assembled, its runtime shim (if
+# link_runtime) is linked first, and the link is rld for ELF or lld-link for
+# UEFI. `hammer` is the rebuild line, printed once the build commits.
+pub fn build_free_bin(ctx: @BuildContext, bin: @BinaryTarget,
+                      hammer: StrView) -> Result<String, BuildFailure>
+    let env_owned: @Vec<String> = ctx.compile_env()
+    let env_views: Vec<StrView> = as_strings(env_owned)
+    let env: Span<StrView> = span_from_vec<StrView>(@env_views)
+
+    let target: FreeTarget = free_target(bin)
+    let abs_sources: String = free_sources_json(ctx)
+    let modules: Vec<String> = match module_list(ctx.python.as_view(), ctx.list_deps.as_view(),
+                                                bin.src_path(), "", ctx.deps_json.as_view(),
+                                                abs_sources.as_view(), env)
+        Ok(m) => m
+        Err(e) =>
+            prints(hammer)
+            report_step_error(@e)
+            return Err(BuildFailure {
+                setup: error_is_setup(@e),
+                import_failed: is_import_failure(@e),
+            })
+
+    let provenance: Option<FreeProv> = free_provenance(ctx, bin, @modules, env)
+    prints(hammer)
+
+    let scratch: String = match ctx.scratch_dir(bin.name())
+        Ok(p) => p
+        Err(message) =>
+            eprint("  ✗ {message.as_view()}\n")
+            return Err(BuildFailure { setup: false, import_failed: false })
+
+    print("  Compiling {modules.len} Ritz source file(s)...\n")
+    var obj_flags: Vec<StrView> = vec_new<StrView>()
+    obj_flags.push("-c")
+    for i in 0..target.clang_flags.len
+        obj_flags.push(string_at(@target.clang_flags, i))
+    var compiled: CompileResult = compile_modules(ctx, @modules, scratch.as_view(),
+                                                  @obj_flags, @target.compiler_args, env)
+    if compiled.failed
+        remove_scratch(scratch.as_view())
+        return Err(BuildFailure { setup: compiled.setup, import_failed: false })
+    var objects: Vec<String> = compiled.take_objects()
+
+    if bin.asm_file_count() > 0
+        let asm_objects: Vec<String> = match assemble_free(ctx, bin, scratch.as_view(), env)
+            Ok(o) => o
+            Err(e) =>
+                remove_scratch(scratch.as_view())
+                return Err(e)
+        for i in 0..asm_objects.len
+            objects.push(owned_at(@asm_objects, i))
+
+    var runtime_obj: Option<String> = None
+    if target.link_runtime and not target.uefi
+        let shim: StrView = if target.target_os.eq("harland")
+            "ritz_start.harland.x86_64"
+        else
+            "ritz_start.x86_64"
+        let provided: String = match ensure_runtime_shim(ctx.root.as_view(), shim, env)
+            Ok(p) => p
+            Err(e) =>
+                remove_scratch(scratch.as_view())
+                report_step_error(@e)
+                return Err(BuildFailure { setup: error_is_setup(@e), import_failed: false })
+        print("  📦 Linking with runtime: {path_basename(provided.as_view())}\n")
+        runtime_obj = Some(provided)
+
+    var name: String = string_from(bin.name())
+    if target.uefi
+        name = uppercase(bin.name())
+        name.push_str(".EFI")
+    else
+        name.push_str(".elf")
+    var bin_path: String = string_from(ctx.out_dir.as_view())
+    bin_path.push('/')
+    bin_path.push_str(name.as_view())
+    let linked: String = private_path(ctx.out_dir.as_view(), name.as_view())
+
+    var link_count: i64 = objects.len
+    var has_runtime: bool = false
+    match @runtime_obj
+        Some(_) => has_runtime = true
+        None => pass
+    if has_runtime
+        link_count += 1
+    print("  ⚡ Linking {link_count} object files...\n")
+    match link_free(ctx, bin, @target, linked.as_view(), runtime_obj, @objects, env)
+        Ok(_) => pass
+        Err(e) =>
+            match unlink(linked.as_view())
+                Ok(_) => pass
+                Err(_) => pass
+            remove_scratch(scratch.as_view())
+            return Err(e)
+
+    let binary_sha: String = match sha256_file(linked.as_view())
+        Ok(d) => d
+        Err(message) =>
+            eprint("  ✗ {message.as_view()}\n")
+            return Err(BuildFailure { setup: false, import_failed: false })
+    match rename(linked.as_view(), bin_path.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            eprint("  ✗ cannot write {bin_path.as_view()}\n")
+            return Err(BuildFailure { setup: false, import_failed: false })
+    match provenance
+        Some(record) =>
+            write_free_manifest(ctx, bin, @target, @record, @modules, binary_sha.as_view())
+        None => pass
+    remove_scratch(scratch.as_view())
+    Ok(bin_path)
+
+# Link a freestanding binary: rld (or ld.lld, RITZ_LINK_PRODUCER=ld) for an
+# ELF, lld-link for a UEFI PE/COFF application. The runtime object, when
+# there is one, is the first input.
+fn link_free(ctx: @BuildContext, bin: @BinaryTarget, target: @FreeTarget,
+             out: StrView, runtime_obj: Option<String>, objects: @Vec<String>,
+             env: Span<StrView>) -> Result<(), BuildFailure>
+    if target.uefi
+        return link_uefi_free(bin, target, out, objects, env)
+    let use_ld: bool = match link_producer(env)
+        Ok(is_ld) => is_ld
+        Err(message) =>
+            eprint("  ✗ no linker: {message.as_view()}\n")
+            return Err(BuildFailure { setup: false, import_failed: false })
+    var mode: Vec<String> = vec_new<String>()
+    if target.pic
+        mode.push(string_from("--pie"))
+        mode.push(string_from("--no-dynamic-linker"))
+    match target.linker_script
+        Some(script) =>
+            if is_file(script.as_view())
+                mode.push(string_from("-T"))
+                mode.push(string_from(script.as_view()))
+        None => pass
+    var args: Vec<StrView> = vec_new<StrView>()
+    var program_owned: String = string_new()
+    if use_ld
+        let found: String = match find_lld() 
+            Some(p) => p
+            None =>
+                eprint("  ✗ no linker: ld.lld not found\n")
+                return Err(BuildFailure { setup: true, import_failed: false })
+        program_owned = found
+        for i in 0..mode.len
+            args.push(string_at(@mode, i))
+    else
+        program_owned = match ensure_tool(ctx, "rld", env)
+            Ok(p) => p
+            Err(message) =>
+                eprint("  ✗ no linker: {message.as_view()}\n")
+                return Err(BuildFailure { setup: true, import_failed: false })
+        for i in 0..mode.len
+            args.push(string_at(@mode, i))
+    args.push("-o")
+    args.push(out)
+    var runtime_text: String = string_new()
+    match runtime_obj
+        Some(path) => runtime_text = path
+        None => pass
+    if runtime_text.len() > 0
+        args.push(runtime_text.as_view())
+    for i in 0..objects.len
+        args.push(string_at(objects, i))
+    let result = match run_merged(program_owned.as_view(), span_from_vec<StrView>(@args), env)
+        Ok(o) => o
+        Err(e) =>
+            eprint("  ✗ {e.message().as_view()}\n")
+            return Err(BuildFailure { setup: false, import_failed: false })
+    if result.code != 0
+        let linker: StrView = if use_ld then "ld.lld" else "rld"
+        eprint("  ✗ {linker} linking failed: {result.out.as_view()}\n")
+        return Err(BuildFailure { setup: false, import_failed: false })
+    Ok(())
+
+# lld-link (any version), or None.
+fn find_lld_link() -> Option<String>
+    match which("lld-link")
+        Some(found) => return Some(found)
+        None => pass
+    for version in LLVM_VERSIONS
+        var name: String = string_from("lld-link-")
+        name.push_str(version)
+        match which(name.as_view())
+            Some(found) => return Some(found)
+            None => pass
+    None
+
+# ld.lld (any version), else GNU ld.
+fn find_lld() -> Option<String>
+    match which("ld.lld")
+        Some(found) => return Some(found)
+        None => pass
+    for version in LLVM_VERSIONS
+        var name: String = string_from("ld.lld-")
+        name.push_str(version)
+        match which(name.as_view())
+            Some(found) => return Some(found)
+            None => pass
+    which("ld")
+
+fn link_uefi_free(bin: @BinaryTarget, target: @FreeTarget, out: StrView,
+                  objects: @Vec<String>, env: Span<StrView>) -> Result<(), BuildFailure>
+    let lld: String = match find_lld_link()
+        Some(found) => found
+        None =>
+            eprint("  ✗ Cannot link UEFI target '{bin.name()}': lld-link not found.\n")
+            eprint("    UEFI binaries are PE/COFF and require LLVM's COFF linker;\n")
+            eprint("    GNU ld cannot link COFF objects.\n")
+            eprint("    Install it with:  sudo apt install lld\n")
+            return Err(BuildFailure { setup: true, import_failed: false })
+    print("  📦 Linking PE/COFF with lld-link...\n")
+    var args: Vec<StrView> = vec_new<StrView>()
+    # A content hash, not the wall clock, in the PE header: the same objects
+    # link to the same BOOTX64.EFI every time.
+    args.push("/Brepro")
+    args.push("/subsystem:efi_application")
+    var entry: String = string_from("/entry:")
+    entry.push_str(target.entry_fn.as_view())
+    args.push(entry.as_view())
+    var out_arg: String = string_from("/out:")
+    out_arg.push_str(out)
+    args.push(out_arg.as_view())
+    for i in 0..objects.len
+        args.push(string_at(objects, i))
+    let result = match run_merged(lld.as_view(), span_from_vec<StrView>(@args), env)
+        Ok(o) => o
+        Err(e) =>
+            eprint("  ✗ {e.message().as_view()}\n")
+            return Err(BuildFailure { setup: false, import_failed: false })
+    if result.code != 0
+        eprint("  ✗ lld-link failed: {result.out.as_view()}\n")
+        return Err(BuildFailure { setup: false, import_failed: false })
+    Ok(())
+
+# =============================================================================
+# The freestanding binary manifest
+# =============================================================================
+

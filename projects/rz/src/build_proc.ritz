@@ -1,0 +1,191 @@
+# build_proc.ritz - run one program a package's build is made of.
+#
+# The compiler, the import scanner, clang, rld and the archiver are all
+# started here: `spawn` plus the environment delta, with the child's output
+# captured. Nothing goes through a shell, so a missing program is an Err
+# before anything forks.
+#
+# A build child gets the parent's environment with RITZ_PATH and
+# PYTHONUNBUFFERED replaced (rz0.child_env, build_pipeline.ritz1_env); see
+# src/env.ritz for the values.
+
+import ritzlib.cmp { Ordering }
+import ritzlib.errno { Errno }
+import ritzlib.fs { chdir, cwd, is_dir, mkdir }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.os.env { env_iter }
+import ritzlib.process { Process, ProcessResult, find_command, spawn_env_merged, spawn_env_stdin }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec, span_empty }
+import ritzlib.string { String, string_from, string_from_bytes, string_new }
+import ritzlib.strview { StrView }
+
+# =============================================================================
+# Output and errors
+# =============================================================================
+
+# One child's exit status and what it wrote. `code` is 128+N when a signal
+# killed the child, as ritzlib.process reports it. With `run_merged` the
+# child's stderr is folded into `out`; with `run_split` the two are apart.
+pub struct Output
+    code: i32
+    out: String
+    err: String
+
+# Why a build child could not be started or waited for.
+pub enum ProcError
+    Spawn(StrView, Errno)   # the program that could not be run, and why
+    Wait(StrView, Errno)    # the program whose exit status was lost
+
+impl ProcError
+    # The failure as one line, naming the program.
+    pub fn message(self: @ProcError) -> String
+        var out: String = string_new()
+        match self
+            Spawn(program, error) =>
+                format_into(@&out, "cannot run {program}: {error.message()}")
+            Wait(program, error) =>
+                format_into(@&out, "lost {program}'s exit status: {error.message()}")
+        out
+
+# =============================================================================
+# Environment
+# =============================================================================
+
+# One `KEY=VALUE` to set in a child's environment, replacing the parent's.
+pub struct EnvUpdate
+    key: StrView
+    value: StrView
+
+# The key of a `KEY=VALUE` entry (the whole entry when it has no '=').
+fn entry_key(entry: StrView) -> StrView
+    let eq: i64 = entry.find_byte(61)
+    if eq >= entry.len
+        return entry
+    entry.take(eq)
+
+fn updates_contain(updates: Span<EnvUpdate>, key: StrView) -> bool
+    for i in 0..updates.len
+        if updates[i].key.eq(key)
+            return true
+    false
+
+# The parent's environment with each `updates` entry set, as the `KEY=VALUE`
+# views ritzlib.process.spawn_env takes. Entries keep their parent order; an
+# updated key keeps its position, and a key the parent lacks is appended.
+# The caller owns the returned Vec and must keep it alive for the views it
+# then passes to the spawn (as_strings borrows it).
+pub fn environment(updates: Span<EnvUpdate>) -> Vec<String>
+    var out: Vec<String> = vec_new<String>()
+    let parent: Span<StrView> = env_iter()
+    for i in 0..parent.len
+        let entry: StrView = parent[i]
+        if updates_contain(updates, entry_key(entry))
+            continue
+        out.push(string_from(entry))
+    for i in 0..updates.len
+        var line: String = string_from(updates[i].key)
+        line.push('=')
+        line.push_str(updates[i].value)
+        out.push(line)
+    out
+
+# Views over `entries`, for the `Span<StrView>` a spawn takes. Borrows;
+# `entries` must not be changed while these are in use.
+pub fn as_strings(entries: @Vec<String>) -> Vec<StrView>
+    var views: Vec<StrView> = vec_new<StrView>()
+    for i in 0..entries.len
+        views.push(entries[i].as_view())
+    views
+
+# =============================================================================
+# Running a child
+# =============================================================================
+
+# Run `program` with argv `args`, environment `env`, stdin inherited, and
+# stderr folded into stdout. One pipe cannot deadlock on a compiler that
+# writes more diagnostics than a pipe holds. `args` is argv[1..]; argv[0] is
+# `program` exactly as given.
+pub fn run_merged(program: StrView, args: Span<StrView>,
+                  env: Span<StrView>) -> Result<Output, ProcError>
+    var child: Process = match spawn_env_merged(program, args, env, 0)
+        Ok(p) => p
+        Err(e) => return Err(ProcError.Spawn(program, e))
+    var out: Vec<u8> = child.read_stdout_all()
+    let waited: Result<ProcessResult, Errno> = child.wait()
+    child.cleanup()
+    let text: String = string_from_bytes(span_from_vec<u8>(@out))
+    out.deinit()
+    match waited
+        Ok(r) => Ok(Output { code: r.exit_code, out: text, err: string_new() })
+        Err(e) => Err(ProcError.Wait(program, e))
+
+# Run `program` with argv `args` and `env`, keeping stdout and stderr apart.
+# stdout is drained first: its callers (the import scanner) write a line per
+# module there, and a short diagnostic is all stderr holds, so neither pipe
+# fills before its read.
+pub fn run_split(program: StrView, args: Span<StrView>,
+                 env: Span<StrView>) -> Result<Output, ProcError>
+    var child: Process = match spawn_env_stdin(program, args, env, 0)
+        Ok(p) => p
+        Err(e) => return Err(ProcError.Spawn(program, e))
+    var out: Vec<u8> = child.read_stdout_all()
+    var err: Vec<u8> = child.read_stderr_all()
+    let waited: Result<ProcessResult, Errno> = child.wait()
+    child.cleanup()
+    let out_text: String = string_from_bytes(span_from_vec<u8>(@out))
+    let err_text: String = string_from_bytes(span_from_vec<u8>(@err))
+    out.deinit()
+    err.deinit()
+    match waited
+        Ok(r) => Ok(Output { code: r.exit_code, out: out_text, err: err_text })
+        Err(e) => Err(ProcError.Wait(program, e))
+
+# run_merged from `dir`, restoring the caller's working directory before
+# returning. An assembler resolves `.incbin` paths against its working
+# directory, which is the package directory (build_pipeline.assemble_objects).
+pub fn run_merged_in_dir(dir: StrView, program: StrView, args: Span<StrView>,
+                         env: Span<StrView>) -> Result<Output, ProcError>
+    let here: String = match cwd()
+        Ok(h) => h
+        Err(_) => string_from(".")
+    let enter: Result<(), Errno> = chdir(dir)
+    let result: Result<Output, ProcError> = match enter
+        Ok(_) => run_merged(program, args, env)
+        Err(_) => run_merged(program, args, env)
+    match chdir(here.as_view())
+        Ok(_) => pass
+        Err(_) => pass
+    result
+
+# The absolute path `program` resolves to, or None when it is not on PATH.
+pub fn which(program: StrView) -> Option<String>
+    find_command(program)
+
+# =============================================================================
+# Paths
+# =============================================================================
+
+# Create `path` and every missing parent (mode 0755), like mkdir -p. Ok when
+# it is already a directory.
+pub fn mkdir_all(path: StrView) -> Result<(), Errno>
+    if is_dir(path)
+        return Ok(())
+    let parent: StrView = path_dirname(path)
+    if parent.len > 0 and not parent.eq(path)
+        mkdir_all(parent)?
+    match mkdir(path, 493)   # 0755
+        Ok(_) => Ok(())
+        Err(e) =>
+            if is_dir(path)
+                return Ok(())
+            Err(e)
+
+# `text` up to its first newline, with trailing whitespace removed: a tool's
+# version line.
+pub fn first_line(text: StrView) -> StrView
+    let nl: i64 = text.find_byte(10)
+    if nl >= text.len
+        return text.trim()
+    text.take(nl).trim()

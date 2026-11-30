@@ -324,7 +324,10 @@ class CallEmitter:
                     str_const = self._get_string_constant(s)
                     # GEP to get i8* pointer to string data
                     ptr = self.builder.gep(str_const, [ir.Constant(self.i64, 0), ir.Constant(self.i64, 0)])
-                    length = len(s)
+                    # Byte length, not code points: `len("µs")` is 2 but
+                    # the literal is 3 bytes (AGAST #1694); sizing it by
+                    # characters drops the tail.
+                    length = self._utf8_len(s)
                     # write(out_fd, ptr, length) via syscall; its value is
                     # the Result of that one write (AGAST #4962).
                     got = self._emit_write_syscall(ir.Constant(self.i64, out_fd), ptr, ir.Constant(self.i64, length))

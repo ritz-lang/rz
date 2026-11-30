@@ -1,0 +1,325 @@
+# build_manifest.ritz - the `<binary>.manifest.json` files a build writes.
+#
+# `write_binary_manifest` records a hosted binary's provenance and
+# `write_free_manifest` a freestanding one, in the exact JSON
+# `json.dumps(record, indent=1, sort_keys=True)` produces, because that is
+# the file rz0 writes beside the same binary.
+
+import lib.manifest_plan { BinaryTarget }
+import lib.manifest_types { string_at }
+import ritzlib.fs { is_file, path_join, read_file, write_file }
+import ritzlib.path { path_absolute }
+import ritzlib.gvec { Vec }
+import ritzlib.sha256 { sha256_hex }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_from, string_from_i64 }
+import ritzlib.strview { StrView }
+import src.build_ctx { BuildContext, FreeTarget, json_string, uppercase }
+import src.build_prov { FreeProv, Prov, sha256_file }
+
+# Write `<bin_path>.manifest.json`: the provenance `prov`, every source's
+# sha256, and the binary's own. Silent when a source cannot be read.
+pub fn write_binary_manifest(ctx: @BuildContext, bin_path: StrView, prov: @Prov,
+                         modules: @Vec<String>, binary_sha: StrView)
+    var runtime_ll: String = string_from(ctx.root.as_view())
+    runtime_ll.push_str("/runtime/ritz_start.x86_64.ll")
+    var out: String = string_new()
+    out.push_str("{\n")
+    field_string(@&out, "binary_sha256", binary_sha)
+    field_string(@&out, "compiler", ctx.compiler_name)
+    field_string(@&out, "compiler_hash", prov.compiler_hash.as_view())
+    out.push_str(" \"linker\": {\n")
+    if prov.linker_is_ld
+        out.push_str("  \"ld\": \"system\"\n")
+    else
+        out.push_str("  \"rld\": ")
+        json_string(prov.rld_sha.as_view(), @&out)
+        out.push('\n')
+    out.push_str(" },\n")
+    out.push_str(" \"producer\": {\n")
+    out.push_str("  \"objects\": {\n")
+    out.push_str("   \"clang\": ")
+    json_string(prov.clang_version.as_view(), @&out)
+    out.push('\n')
+    out.push_str("  },\n")
+    out.push_str("  \"runtime\": {\n")
+    out.push_str("   \"clang\": ")
+    json_string(prov.clang_version.as_view(), @&out)
+    if prov.objects_use_rllvm
+        out.push_str(",\n")
+        out.push_str("   \"razm_lib\": ")
+        json_string(prov.razm_lib_sha.as_view(), @&out)
+        out.push_str(",\n")
+        out.push_str("   \"rllvm\": ")
+        json_string(prov.rllvm_sha.as_view(), @&out)
+        out.push('\n')
+    else
+        out.push('\n')
+    out.push_str("  }\n")
+    out.push_str(" },\n")
+    out.push_str(" \"profile\": {\n")
+    out.push_str("  \"debug\": ")
+    out.push_str(if ctx.profile.debug() then "true" else "false")
+    out.push_str(",\n  \"lto\": ")
+    out.push_str(if ctx.profile.lto() then "true" else "false")
+    out.push_str(",\n  \"opt_level\": ")
+    out.push_str(string_from_i64(ctx.profile.opt_level()).as_view())
+    out.push('\n')
+    out.push_str(" },\n")
+    out.push_str(" \"runtime\": ")
+    pair_array(@&out, runtime_ll.as_view())
+    out.push_str(",\n")
+    out.push_str(" \"sources\": ")
+    let sources: String = match source_pairs(modules)
+        Ok(s) => s
+        Err(_) => return
+    out.push_str(sources.as_view())
+    out.push_str(",\n")
+    out.push_str(" \"version\": 1\n")
+    out.push_str("}\n")
+    var path: String = string_from(bin_path)
+    path.push_str(".manifest.json")
+    match write_file(path.as_view(), out.as_view())
+        Ok(_) => pass
+        Err(_) => pass
+
+# ` \"key\": \"value\",\n` at the top level.
+fn field_string(out: @&String, key: StrView, value: StrView)
+    format_into(out, " \"")
+    out.push_str(key)
+    out.push_str("\": ")
+    json_string(value, out)
+    out.push_str(",\n")
+
+# The JSON for one [path, sha256] pair array, or the empty array when the
+# path does not exist.
+fn pair_array(out: @&String, path: StrView) -> bool
+    if not is_file(path)
+        out.push_str("[]")
+        return false
+    let digest: String = match sha256_file(path)
+        Ok(d) => d
+        Err(_) => return false
+    out.push_str("[\n  [\n   ")
+    json_string(path, out)
+    out.push_str(",\n   ")
+    json_string(digest.as_view(), out)
+    out.push_str("\n  ]\n ]")
+    true
+
+# The JSON array of [path, sha256] for every source, or an error when one
+# cannot be read.
+fn source_pairs(modules: @Vec<String>) -> Result<String, String>
+    var out: String = string_new()
+    out.push_str("[")
+    for i in 0..modules.len
+        let path: StrView = modules[i].as_view()
+        let digest: String = sha256_file(path)?
+        if i > 0
+            out.push(',')
+        out.push_str("\n  [\n   ")
+        json_string(path, @&out)
+        out.push_str(",\n   ")
+        json_string(digest.as_view(), @&out)
+        out.push_str("\n  ]")
+    out.push_str("\n ]")
+    Ok(out)
+
+# `s` as a JSON string (the escaping json.dumps does for ASCII text).
+
+# Write a freestanding binary's `<name>.elf.manifest.json` (or `.EFI`): the
+# target's flags, its `.s` files and assembler, the linker script and the
+# same source hashes. Silent when a source cannot be read.
+pub fn write_free_manifest(ctx: @BuildContext, bin: @BinaryTarget, target: @FreeTarget,
+                       prov: @FreeProv, modules: @Vec<String>, binary_sha: StrView)
+    var out: String = string_new()
+    out.push_str("{\n")
+    out.push_str(" \"asm\": ")
+    asm_records(@&out, ctx, bin, prov)
+    out.push_str(",\n")
+    field_string(@&out, "binary_sha256", binary_sha)
+    field_string(@&out, "compiler", ctx.compiler_name)
+    field_string(@&out, "compiler_hash", prov.base.compiler_hash.as_view())
+    if not target.uefi
+        out.push_str(" \"linker\": {\n")
+        if prov.base.linker_is_ld
+            out.push_str("  \"ld\": \"system\"\n")
+        else
+            out.push_str("  \"rld\": ")
+            json_string(prov.base.rld_sha.as_view(), @&out)
+            out.push('\n')
+        out.push_str(" },\n")
+    out.push_str(" \"linker_script\": ")
+    match target.linker_script
+        Some(script) => file_record(@&out, script.as_view())
+        None => out.push_str("null")
+    out.push_str(",\n")
+    out.push_str(" \"producer\": {\n")
+    out.push_str("  \"clang\": ")
+    json_string(prov.base.clang_version.as_view(), @&out)
+    if prov.base.objects_use_rllvm
+        out.push_str(",\n  \"razm_lib\": ")
+        json_string(prov.base.razm_lib_sha.as_view(), @&out)
+        out.push_str(",\n  \"rllvm\": ")
+        json_string(prov.base.rllvm_sha.as_view(), @&out)
+    out.push('\n')
+    out.push_str(" },\n")
+    out.push_str(" \"runtime\": ")
+    if target.link_runtime and not target.uefi
+        var ll: String = string_from(ctx.root.as_view())
+        ll.push_str("/runtime/")
+        if target.target_os.eq("harland")
+            ll.push_str("ritz_start.harland.x86_64.ll")
+        else
+            ll.push_str("ritz_start.x86_64.ll")
+        pair_array(@&out, ll.as_view())
+    else
+        out.push_str("[]")
+    out.push_str(",\n")
+    out.push_str(" \"sources\": ")
+    let sources: String = match source_pairs(modules)
+        Ok(s) => s
+        Err(_) => return
+    out.push_str(sources.as_view())
+    out.push_str(",\n")
+    out.push_str(" \"target\": {\n")
+    if target.uefi
+        out.push_str("  \"entry\": ")
+        json_string(target.entry_fn.as_view(), @&out)
+        out.push_str(",\n")
+    out.push_str("  \"link_runtime\": ")
+    out.push_str(if target.link_runtime then "true" else "false")
+    out.push_str(",\n  \"objects\": {\n   \"clang\": ")
+    flag_array(@&out, @target.clang_flags)
+    out.push_str(",\n   \"freestanding\": true")
+    if bin.no_red_zone()
+        out.push_str(",\n   \"no_red_zone\": true")
+    if bin.stack_protector()
+        out.push_str(",\n   \"stack_protector\": true")
+    out.push_str(",\n   \"target\": ")
+    json_string(target.triple.as_view(), @&out)
+    out.push_str(",\n   \"target_os\": ")
+    json_string(target.target_os.as_view(), @&out)
+    out.push_str("\n  },\n")
+    out.push_str("  \"pic\": ")
+    out.push_str(if target.pic then "true" else "false")
+    out.push_str(",\n  \"uefi\": ")
+    out.push_str(if target.uefi then "true" else "false")
+    out.push_str("\n },\n")
+    out.push_str(" \"version\": 1\n")
+    out.push_str("}\n")
+    var path: String = string_from(ctx.out_dir.as_view())
+    path.push('/')
+    if target.uefi
+        path.push_str(uppercase(bin.name()).as_view())
+        path.push_str(".EFI.manifest.json")
+    else
+        path.push_str(bin.name())
+        path.push_str(".elf.manifest.json")
+    match write_file(path.as_view(), out.as_view())
+        Ok(_) => pass
+        Err(_) => pass
+
+# `["a", "b"]` for the target's clang flags, one per line as json.dumps
+# writes an indented array.
+
+fn flag_array(out: @&String, flags: @Vec<String>)
+    out.push('[')
+    for i in 0..flags.len
+        if i > 0
+            out.push(',')
+        out.push_str("\n    ")
+        json_string(string_at(flags, i), out)
+    out.push_str("\n   ]")
+
+# `[ "path", "sha" ]` for a file, sha null when it does not exist, as
+# build_pipeline._file_record.
+fn file_record(out: @&String, path: StrView)
+    let resolved: String = match path_absolute(path)
+        Ok(p) => p
+        Err(_) => string_from(path)
+    out.push_str("[\n  ")
+    json_string(resolved.as_view(), out)
+    out.push_str(",\n  ")
+    match sha256_file(resolved.as_view())
+        Ok(digest) => json_string(digest.as_view(), out)
+        Err(_) => out.push_str("null")
+    out.push_str("\n ]")
+
+# The `asm` array: each `.s` with its sha, its `.incbin` files and the
+# assembler identity (build_pipeline.freestanding_provenance).
+fn asm_records(out: @&String, ctx: @BuildContext, bin: @BinaryTarget, prov: @FreeProv)
+    if bin.asm_file_count() == 0
+        out.push_str("[]")
+        return
+    out.push('[')
+    for i in 0..bin.asm_file_count()
+        if i > 0
+            out.push(',')
+        out.push_str("\n  [\n   ")
+        let asm_file: StrView = bin.asm_file(i)
+        let resolved: String = match path_absolute(asm_file)
+            Ok(p) => p
+            Err(_) => string_from(asm_file)
+        json_string(resolved.as_view(), out)
+        out.push_str(",\n   ")
+        match sha256_file(resolved.as_view())
+            Ok(digest) => json_string(digest.as_view(), out)
+            Err(_) => out.push_str("null")
+        out.push_str(",\n   ")
+        incbin_records(out, ctx.pkg_dir.as_view(), resolved.as_view())
+        out.push_str(",\n   ")
+        match prov.assembler
+            Some(identity) =>
+                out.push_str("{\n    ")
+                json_string(identity.tool, out)
+                out.push_str(": ")
+                json_string(identity.value.as_view(), out)
+                out.push_str("\n   }")
+            None => out.push_str("{}")
+        out.push_str("\n  ]")
+    out.push_str("\n ]")
+
+fn incbin_records(out: @&String, pkg_dir: StrView, asm_path: StrView)
+    let text: String = match read_file(asm_path)
+        Ok(t) => t
+        Err(_) =>
+            out.push_str("[]")
+            return
+    var found: i64 = 0
+    var scan: StrView = text.as_view()
+    while true
+        let at: i64 = scan.find(".incbin")
+        if at >= scan.len
+            break
+        found += 1
+        scan = scan.skip(at + 7)
+    if found == 0
+        out.push_str("[]")
+        return
+    out.push('[')
+    var first: bool = true
+    var rest: StrView = text.as_view()
+    loop
+        let marker: StrView = ".incbin"
+        let at: i64 = rest.find(marker)
+        if at >= rest.len
+            break
+        rest = rest.skip(at + marker.len)
+        let quote: i64 = rest.find_byte(34)
+        if quote >= rest.len
+            break
+        let after_quote: StrView = rest.skip(quote + 1)
+        let close: i64 = after_quote.find_byte(34)
+        if close >= after_quote.len
+            break
+        let rel: StrView = after_quote.take(close)
+        rest = after_quote.skip(close + 1)
+        if not first
+            out.push(',')
+        first = false
+        out.push_str("\n    ")
+        let full: String = path_join(pkg_dir, rel)
+        file_record(out, full.as_view())
+    out.push_str("\n   ]")
+

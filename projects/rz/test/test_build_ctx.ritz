@@ -1,0 +1,209 @@
+# Tests for src/build_ctx.ritz: the JSON a manifest argument is written as,
+# and the small string helpers.
+
+import lib.manifest_types { Profile }
+import ritzlib.errno { Errno }
+import ritzlib.fs { cwd, is_dir, path_join, remove_dir_all }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import src.build_ctx {
+    BuildContext, BuildSpec, clone_strings, deps_json_from, display_path,
+    eprint_indented, error_is_setup, is_import_failure, json_string, owned_at,
+    private_path, python_program, remove_scratch, report_object_failures,
+    report_step_error, sources_json_from, swap_strings, uppercase
+}
+import src.build_proc { ProcError, mkdir_all }
+import ritzlib.testlib { expect_capture, sandbox_path }
+import src.build_step { StepError }
+import src.deps { Dependencies, Dependency }
+
+[[test]]
+fn test_json_string_escapes_like_json_dumps() -> i32
+    var out: String = string_new()
+    json_string("a\"b\\c\nd", @&out)
+    assert out.eq("\"a\\\"b\\\\c\\nd\""), "quotes, backslash and newline"
+    0
+
+[[test]]
+fn test_uppercase_ascii() -> i32
+    assert uppercase("aBc-9").eq("ABC-9"), "ASCII upper"
+    0
+
+[[test]]
+fn test_clone_strings_is_deep() -> i32
+    var items: Vec<String> = vec_new<String>()
+    items.push(string_from("one"))
+    items.push(string_from("two"))
+    let copy: Vec<String> = clone_strings(@items)
+    assert copy.len == 2, "two"
+    assert owned_at(@copy, 1).eq("two"), "second"
+    assert owned_at(@items, 0).eq("one"), "source unchanged"
+    0
+
+[[test]]
+fn test_json_arguments_from_a_manifest() -> i32
+    var deps: Dependencies = Dependencies {
+        deps: vec_new<Dependency>(),
+        warnings: vec_new<String>(),
+    }
+    var sources: Vec<String> = vec_new<String>()
+    sources.push(string_from("src"))
+    deps.deps.push(Dependency {
+        name: string_from("dep"),
+        path: string_from("/x/dep"),
+        sources: sources,
+    })
+    var encoded: String = string_new()
+    deps_json_from(@deps, @&encoded)
+    assert encoded.eq("{\"dep\": {\"path\": \"/x/dep\", \"sources\": [\"src\"]}}"), "the --deps JSON"
+    var roots: Vec<String> = vec_new<String>()
+    roots.push(string_from("src"))
+    roots.push(string_from("lib"))
+    var sources_json: String = string_new()
+    sources_json_from(@roots, @&sources_json)
+    assert sources_json.eq("[\"src\", \"lib\"]"), "the --sources JSON"
+    0
+
+[[test]]
+fn test_private_path_is_beside_the_output() -> i32
+    let tmp: String = private_path("build/debug", "app")
+    assert tmp.starts_with("build/debug/.app."), "a private name next to it"
+    assert tmp.ends_with(".tmp"), "a temp suffix"
+    0
+
+[[test]]
+fn test_display_path_strips_the_working_directory() -> i32
+    let here: String = match cwd()
+        Ok(c) => c
+        Err(_) => string_from(".")
+    let child: String = path_join(here.as_view(), "src/main.ritz")
+    assert display_path(child.as_view()).eq("src/main.ritz"), "relative to the cwd"
+    assert display_path("/somewhere/else/file").eq("/somewhere/else/file"), "outside the cwd"
+    0
+
+[[test]]
+fn test_error_is_setup_marks_a_missing_program() -> i32
+    let missing: StepError = StepError.Missing(string_from("clang"))
+    assert error_is_setup(@missing), "a missing tool"
+    let import_error: StepError = StepError.Import(string_from("bad import"))
+    assert not error_is_setup(@import_error), "a resolution error is not setup"
+    let no_python: StepError = StepError.Proc(ProcError.Spawn("python3", Errno.NoEnt))
+    assert error_is_setup(@no_python), "a missing program is setup"
+    let other: StepError = StepError.Proc(ProcError.Spawn("clang", Errno.Acces))
+    assert not error_is_setup(@other), "permission denied is the machine, not a missing tool"
+    0
+
+[[test]]
+fn test_make_context_names_the_compiler_and_its_env() -> i32
+    var namespaces: Dependencies = Dependencies {
+        deps: vec_new<Dependency>(),
+        warnings: vec_new<String>(),
+    }
+    var sources: Vec<String> = vec_new<String>()
+    sources.push(string_from("src"))
+    let spec: BuildSpec = BuildSpec {
+        pkg_dir: string_from("."),
+        root: string_from("../ritz"),
+        compiler_name: "ritz0",
+        compiler_binary: None,
+        profile: Profile { name: "debug", opt_level: 0, debug: true, lto: false },
+        namespaces: namespaces,
+        sources: sources,
+        out_dir: string_from("build/debug"),
+    }
+    var built: bool = false
+    var scratch_ok: bool = false
+    match BuildContext.from_spec(spec)
+        Ok(ctx) =>
+            built = true
+            assert ctx.compiler_name.eq("ritz0"), "the compiler name"
+            var has_binary: bool = false
+            match @ctx.compiler_binary
+                Some(_) => has_binary = true
+                None => pass
+            assert not has_binary, "ritz0 runs via python"
+            assert ctx.compile_env().len > 0, "an environment"
+            match ctx.scratch_dir("test")
+                Ok(path) =>
+                    scratch_ok = path.contains("/.ritz-cache/scratch/native-")
+                    match remove_dir_all(path.as_view())
+                        Ok(_) => pass
+                        Err(_) => pass
+                Err(_) => pass
+        Err(_) => pass
+    assert built, "the context builds"
+    assert scratch_ok, "a scratch directory under the compiler"
+    0
+
+
+fn emit_indented() -> i32
+    eprint_indented("one\ntwo", 4)
+    0
+
+[[test]]
+fn test_eprint_indented_indents_every_line() -> i32
+    expect_capture(emit_indented, "", "    one\n    two\n")
+    0
+
+fn emit_missing_tool() -> i32
+    let e: StepError = StepError.Missing(string_from("clang"))
+    report_step_error(@e)
+    0
+
+[[test]]
+fn test_report_step_error_names_a_missing_tool() -> i32
+    expect_capture(emit_missing_tool, "", "  ✗ clang\n")
+    0
+
+fn emit_object_failures() -> i32
+    var messages: Vec<String> = vec_new<String>()
+    messages.push(string_from("clang -c failed"))
+    report_object_failures(@messages)
+    0
+
+[[test]]
+fn test_report_object_failures_names_the_count() -> i32
+    expect_capture(emit_object_failures, "",
+                   "\n  ✗ object compile failed for 1 IR file (no fallback; see AGAST #1731):\n\n  clang -c failed\n")
+    0
+
+[[test]]
+fn test_swap_strings_exchanges_both() -> i32
+    var items: Vec<String> = vec_new<String>()
+    items.push(string_from("a"))
+    items.push(string_from("b"))
+    swap_strings(@&items, 0, 1)
+    assert owned_at(@items, 0).eq("b"), "first becomes second"
+    assert owned_at(@items, 1).eq("a"), "second becomes first"
+    0
+
+[[test]]
+fn test_remove_scratch_removes_the_tree() -> i32
+    let base: String = sandbox_path("build_ctx", "scratch")
+    var path: String = string_from(base.as_view())
+    path.push_str("/a/b")
+    match mkdir_all(path.as_view())
+        Ok(_) => pass
+        Err(_) => pass
+    remove_scratch(base.as_view())
+    assert not is_dir(base.as_view()), "the tree is gone"
+    0
+
+[[test]]
+fn test_python_program_is_on_path() -> i32
+    var found: bool = false
+    match python_program()
+        Ok(path) => found = path.len() > 0
+        Err(_) => pass
+    assert found, "python3 is on PATH"
+    0
+
+
+[[test]]
+fn test_is_import_failure_only_for_the_scanner() -> i32
+    let import_error: StepError = StepError.Import(string_from("no module"))
+    assert is_import_failure(@import_error), "the scanner"
+    let missing: StepError = StepError.Missing(string_from("clang"))
+    assert not is_import_failure(@missing), "a missing tool is not the scanner"
+    0

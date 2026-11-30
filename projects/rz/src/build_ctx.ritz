@@ -1,0 +1,447 @@
+# build_ctx.ritz - the settings and one package build's shared helpers.
+#
+# `BuildContext` is everything every target in one `rz build <pkg>` needs:
+# where the compiler tree is, the profile and output directory, the JSON
+# arguments the compiler takes, and the child environments. `make_context`
+# builds it once; `Tally` records what built.
+
+import lib.manifest_types { Profile, drain_strings, string_at }
+import ritzlib.errno { Errno }
+import ritzlib.fs { cwd, path_dirname, path_join }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.ptr { ptr_read }
+import ritzlib.process { process_id }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_from, string_from_i64, string_new }
+import ritzlib.strview { StrView }
+import src.build_proc { ProcError, mkdir_all, which }
+import src.build_step { StepError }
+import src.deps {
+    Dependencies, Dependency, dependency_order, import_namespaces, package_sources,
+    parse_dependencies
+}
+import src.env { compiler_env }
+
+pub struct Tally
+    built: Vec<String>
+    failed: Vec<String>
+    setup_failed: Vec<String>
+    imports_unknown: bool      # a discovery failure hides the orphan set
+
+impl Tally
+    # Record a built target and print its ✓ line.
+    pub fn done(self: @&Tally, path: StrView)
+        print("\n  ✓ {path}\n")
+        self.built.push(string_from(path))
+
+    # Record a failed target and print its ✗ line.
+    pub fn fail(self: @&Tally, target: StrView)
+        print("\n  ✗ Failed to build {target}\n")
+        self.failed.push(string_from(target))
+
+# The settings one package build is: the package directory, the compiler
+# tree and selected compiler, the profile and output directory, and the
+# package's import namespaces and source roots. Named fields rather than a
+# run of StrView arguments.
+pub struct BuildSpec
+    pkg_dir: String
+    root: String
+    compiler_name: StrView
+    compiler_binary: Option<String>   # None for ritz0, which runs via python
+    profile: Profile
+    namespaces: Dependencies
+    sources: Vec<String>
+    out_dir: String
+
+pub struct BuildContext
+    pkg_dir: String
+    profile: Profile
+    out_dir: String
+    compiler_name: StrView
+    compiler_binary: Option<String>
+    root: String
+    python: String
+    ritz0: String
+    list_deps: String
+    build_py: String
+    deps_json: String
+    sources_json: String
+    dep_args: Vec<String>
+    source_roots: Vec<String>
+    base_env: Vec<String>
+    ritz1_env: Vec<String>
+
+impl BuildContext
+    # The environment a compiler step runs with: the child build environment
+    # for ritz0, build_pipeline.ritz1_env for ritz1.
+    pub fn compile_env(self: @BuildContext) -> @Vec<String>
+        if self.compiler_name.eq("ritz0")
+            @self.base_env
+        else
+            @self.ritz1_env
+
+    # A unique scratch directory for one target's `.ll` and `.o` files, on
+    # disk under the compiler root (a gate host's /tmp is a tmpfs).
+    pub fn scratch_dir(self: @BuildContext, tag: StrView) -> Result<String, String>
+        var path: String = string_from(self.root.as_view())
+        path.push_str("/.ritz-cache/scratch/native-")
+        path.push_str(string_from_i64(process_id() as i64).as_view())
+        path.push('-')
+        path.push_str(tag)
+        match mkdir_all(path.as_view())
+            Ok(_) => Ok(path)
+            Err(_) => Err(string_from("cannot create the build scratch directory"))
+
+impl Drop for BuildContext
+    fn drop(self: @&BuildContext)
+        drain_strings(@&self.dep_args)
+        drain_strings(@&self.source_roots)
+        drain_strings(@&self.base_env)
+        drain_strings(@&self.ritz1_env)
+
+impl Drop for Tally
+    fn drop(self: @&Tally)
+        drain_strings(@&self.built)
+        drain_strings(@&self.failed)
+        drain_strings(@&self.setup_failed)
+
+impl Drop for FreeTarget
+    fn drop(self: @&FreeTarget)
+        drain_strings(@&self.clang_flags)
+        drain_strings(@&self.compiler_args)
+
+# What a freestanding [[bin]]'s modules and link are compiled for.
+pub struct FreeTarget
+    uefi: bool
+    target_os: String
+    triple: String
+    clang_flags: Vec<String>     # after `-c`
+    compiler_args: Vec<String>   # the compiler's own --target-os/--target/...
+    pic: bool
+    link_runtime: bool
+    entry_fn: String
+    linker_script: Option<String>   # the -T script, when the bin names one
+
+impl BuildContext
+    # Build the context one package's targets share.
+    pub fn from_spec(spec: BuildSpec) -> Result<BuildContext, String>
+        let python: String = python_program()?
+        let ritz0: String = path_join(spec.root.as_view(), "ritz0/ritz0.py")
+        let list_deps: String = path_join(spec.root.as_view(), "ritz0/list_deps.py")
+        let build_py: String = path_join(spec.root.as_view(), "build.py")
+
+        let child_path: String = child_environment(spec.pkg_dir.as_view(),
+                                                   spec.root.as_view(), @spec.namespaces)?
+        let base_env: Vec<String> = env_with_path(child_path.as_view())
+
+        let projects_dir: StrView = path_dirname(spec.root.as_view())
+        let ritz1_path: Vec<String> = match compiler_env(projects_dir, @spec.namespaces,
+                                                        Some(child_path.as_view()))
+            Ok(p) => p
+            Err(e) => return Err(e.message())
+        let ritz1_env: Vec<String> = env_with_path(joined(@ritz1_path).as_view())
+
+        var deps_json: String = string_new()
+        deps_json_from(@spec.namespaces, @&deps_json)
+        var sources_json: String = string_new()
+        sources_json_from(@spec.sources, @&sources_json)
+        let dep_args: Vec<String> = dep_arguments(@spec.namespaces)
+
+        Ok(BuildContext {
+            pkg_dir: spec.pkg_dir,
+            profile: spec.profile,
+            out_dir: spec.out_dir,
+            compiler_name: spec.compiler_name,
+            compiler_binary: spec.compiler_binary,
+            root: spec.root,
+            python: python,
+            ritz0: ritz0,
+            list_deps: list_deps,
+            build_py: build_py,
+            deps_json: deps_json,
+            sources_json: sources_json,
+            dep_args: dep_args,
+            source_roots: clone_strings(@spec.sources),
+            base_env: base_env,
+            ritz1_env: ritz1_env,
+        })
+
+# RITZ_PATH as rz0.child_env builds it: the package's dependency order, then
+# the compiler root (the reference appends it unconditionally).
+fn child_environment(pkg_dir: StrView, root: StrView,
+                     namespaces: @Dependencies) -> Result<String, String>
+    let order: Vec<String> = match dependency_order(pkg_dir)
+        Ok(o) => o
+        Err(e) => return Err(e.message())
+    var path: String = string_new()
+    for i in 0..order.len
+        if i > 0
+            path.push(':')
+        path.push_str(order[i].as_view())
+    if order.len > 0
+        path.push(':')
+    path.push_str(root)
+    Ok(path)
+
+# The `KEY=VALUE` entries a build child gets, with `path` as RITZ_PATH.
+fn env_with_path(path: StrView) -> Vec<String>
+    var env: Vec<String> = vec_new<String>()
+    var entry: String = string_from("RITZ_PATH=")
+    entry.push_str(path)
+    env.push(entry)
+    env.push(string_from("PYTHONUNBUFFERED=1"))
+    env
+
+# The entries of `paths` joined with ':'.
+fn joined(paths: @Vec<String>) -> String
+    var out: String = string_new()
+    for i in 0..paths.len
+        if i > 0
+            out.push(':')
+        out.push_str(string_at(paths, i))
+    out
+
+# One `--dep name=dir` argument per declared source root, `!` entries skipped.
+fn dep_arguments(namespaces: @Dependencies) -> Vec<String>
+    var out: Vec<String> = vec_new<String>()
+    for i in 0..namespaces.deps.len
+        let ns: @Dependency = @namespaces.deps[i]
+        for j in 0..ns.sources.len
+            let source: StrView = string_at(@ns.sources, j)
+            if source.starts_with("!")
+                continue
+            var arg: String = string_from(ns.name.as_view())
+            arg.push('=')
+            let dir: String = path_join(ns.path.as_view(), source)
+            arg.push_str(dir.as_view())
+            out.push(arg)
+    out
+
+# =============================================================================
+# JSON arguments and small helpers
+# =============================================================================
+
+# `{"name": {"path": "...", "sources": ["src"]}, ...}` in declaration order:
+# the `--deps` argument ritz0's resolver takes (build_pipeline._deps_json).
+pub fn deps_json_from(namespaces: @Dependencies, out: @&String)
+    out.push('{')
+    for i in 0..namespaces.deps.len
+        let ns: @Dependency = @namespaces.deps[i]
+        if i > 0
+            out.push_str(", ")
+        json_string(ns.name.as_view(), out)
+        out.push_str(": {\"path\": ")
+        json_string(ns.path.as_view(), out)
+        out.push_str(", \"sources\": [")
+        for j in 0..ns.sources.len
+            if j > 0
+                out.push_str(", ")
+            json_string(string_at(@ns.sources, j), out)
+        out.push_str("]}")
+    out.push('}')
+
+# `["src", "lib"]`: the `--sources` argument (package_sources).
+pub fn sources_json_from(sources: @Vec<String>, out: @&String)
+    out.push('[')
+    for i in 0..sources.len
+        if i > 0
+            out.push_str(", ")
+        json_string(string_at(sources, i), out)
+    out.push(']')
+
+# =============================================================================
+# Small helpers
+# =============================================================================
+
+# `child` below `parent` (a path component), or None.
+pub fn relative_to(child: StrView, parent: StrView) -> Option<StrView>
+    if child.len <= parent.len or not child.starts_with(parent)
+        return None
+    if child.get(parent.len) != 47   # '/'
+        return None
+    Some(child.skip(parent.len + 1))
+
+# A produced path as the reference prints it: relative to the working
+# directory, which is the workspace root.
+pub fn display_path(path: StrView) -> StrView
+    match cwd()
+        Ok(here) =>
+            match relative_to(path, here.as_view())
+                Some(rel) => rel
+                None => path
+        Err(_) => path
+
+# Why one target failed. `setup` marks a failure that is this machine's
+# missing toolchain, not the code's.
+pub struct BuildFailure
+    setup: bool            # every cause is this machine's missing tool
+    import_failed: bool    # the entry's imports did not resolve
+
+pub fn private_path(dir: StrView, name: StrView) -> String
+    var path: String = string_from(dir)
+    path.push_str("/.")
+    path.push_str(name)
+    path.push('.')
+    path.push_str(string_from_i64(process_id() as i64).as_view())
+    path.push_str(".tmp")
+    path
+
+pub fn error_is_setup(e: @StepError) -> bool
+    match e
+        StepError.Missing(_) => true
+        StepError.Proc(proc) => proc_is_missing(@proc)
+        _ => false
+
+# True when the step was the import scanner failing to resolve a module.
+pub fn is_import_failure(e: @StepError) -> bool
+    match e
+        StepError.Import(_) => true
+        _ => false
+
+# True when a spawn failed because the program is not on PATH.
+fn proc_is_missing(proc: @ProcError) -> bool
+    match proc
+        ProcError.Spawn(_, err) => is_no_ent(err)
+        _ => false
+
+fn is_no_ent(err: Errno) -> bool
+    match err
+        Errno.NoEnt => true
+        _ => false
+
+# Print a step failure in the shape the reference build prints it.
+pub fn report_step_error(e: @StepError)
+    match e
+        StepError.Proc(proc) =>
+            eprint("  ✗ {proc.message().as_view()}\n")
+        StepError.Missing(message) =>
+            eprint("  ✗ {message.as_view()}\n")
+        StepError.Import(diagnostic) =>
+            eprint("  ✗ import resolution failed: {diagnostic.as_view()}\n")
+        StepError.Compile(_, diagnostic) =>
+            eprint("  ✗ compile failed:\n{diagnostic.as_view()}\n")
+        StepError.Object(diagnostic) =>
+            eprint("  ✗ {diagnostic.as_view()}\n")
+        StepError.Link(linker, diagnostic) =>
+            eprint("  ✗ {linker.as_view()} linking failed: {diagnostic.as_view()}\n")
+        StepError.Archive(archiver, diagnostic) =>
+            eprint("  ✗ {archiver.as_view()} failed: {diagnostic.as_view()}\n")
+
+# Print every failed module compile, as report_compile_failures does.
+pub fn report_compile_failures(compiler: StrView, names: @Vec<String>, diagnostics: @Vec<String>)
+    if names.len == 0
+        return
+    let count: i64 = names.len
+    let plural: StrView = if count == 1 then "file" else "files"
+    eprint("\n  ✗ {compiler} failed for {count} source {plural}:\n")
+    for i in 0..names.len
+        eprint("\n    {names[i].as_view()}:\n")
+        eprint_indented(diagnostics[i].as_view(), 6)
+    eprint("\n")
+
+# Print every failed object compile, as report_obj_failures does.
+pub fn report_object_failures(messages: @Vec<String>)
+    if messages.len == 0
+        return
+    let count: i64 = messages.len
+    let plural: StrView = if count == 1 then "file" else "files"
+    eprint("\n  ✗ object compile failed for {count} IR {plural} (no fallback; see AGAST #1731):\n")
+    for i in 0..messages.len
+        eprint("\n  {messages[i].as_view()}\n")
+
+
+pub fn eprint_indented(text: StrView, spaces: i64)
+    var rest: StrView = text.trim()
+    if rest.len == 0
+        for _ in 0..spaces
+            eprint(" ")
+        eprint("(no diagnostic output)\n")
+        return
+    loop
+        let at: i64 = rest.find_byte(10)
+        var line: StrView = rest
+        if at < rest.len
+            line = rest.take(at)
+        for _ in 0..spaces
+            eprint(" ")
+        eprint("{line}\n")
+        if at >= rest.len
+            break
+        rest = rest.skip(at + 1)
+
+# =============================================================================
+# Compiling a set of modules
+
+pub fn json_string(s: StrView, out: @&String)
+    out.push('"')
+    for i in 0..s.len
+        let c: u8 = s.get(i)
+        if c == 34 or c == 92       # '"' or '\\'
+            out.push(92)
+            out.push(c)
+        else if c == 10
+            out.push_str("\\n")
+        else if c == 13
+            out.push_str("\\r")
+        else if c == 9
+            out.push_str("\\t")
+        else if c == 8
+            out.push_str("\\b")
+        else if c == 12
+            out.push_str("\\f")
+        else if c < 32
+            out.push_str("\\u00")
+            out.push(hex_digit(c >> 4))
+            out.push(hex_digit(c & 15))
+        else
+            out.push(c)
+    out.push('"')
+
+pub fn hex_digit(v: u8) -> u8
+    if v < 10
+        return 48 + v
+    87 + v
+
+pub fn remove_scratch(path: StrView)
+    match remove_dir_all(path)
+        Ok(_) => pass
+        Err(_) => pass
+
+pub fn uppercase(s: StrView) -> String
+    var out: String = string_new()
+    for i in 0..s.len
+        let c: u8 = s.get(i)
+        if c >= 97 and c <= 122
+            out.push(c - 32)
+        else
+            out.push(c)
+    out
+
+
+# Element `i` of a Vec<String> as an owned String.
+pub fn owned_at(items: @Vec<String>, i: i64) -> String
+    string_from(string_at(items, i))
+
+# Swap two Strings in place (Vec.swap needs a copyable T; a String is
+# move-only). Each slot is read once and both are written before either value
+# can be freed, so neither String is released twice.
+pub fn swap_strings(items: @&Vec<String>, i: i64, j: i64)
+    let base: *String = items.as_ptr()
+    let a: String = ptr_read<String>(base + i)
+    let b: String = ptr_read<String>(base + j)
+    *(base + i) = b
+    *(base + j) = a
+
+# A deep copy of a Vec<String>.
+pub fn clone_strings(items: @Vec<String>) -> Vec<String>
+    var out: Vec<String> = vec_new<String>()
+    for i in 0..items.len
+        out.push(string_from(string_at(items, i)))
+    out
+
+# A program the build needs, from PATH, or why it is missing.
+pub fn python_program() -> Result<String, String>
+    match which("python3")
+        Some(found) => Ok(found)
+        None => Err(string_from("python3 not found in PATH"))

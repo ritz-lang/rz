@@ -83,10 +83,12 @@ PINS = {
     # #5231, so its first caller counts here; named per the policy above —
     # the one reason to raise a pin.
     "ritzunit": 1,
-    # rz: ritzlib.process.spawn_env_inherit x1 in src/build_one.ritz. The
-    # function is exempt for the argv/envp blocks it owns and was newly added
-    # by #5106, so its first caller counts here; named per the policy above.
-    "rz": 1,
+    # rz: build_proc's two child spawns (spawn_env_merged, spawn_env_stdin)
+    # take a custom environment so every compiler/list_deps child sees the
+    # RITZ_PATH rz0's child_env would give it. These are the only env-taking
+    # spawns; their signature is safe (StrView/Span in, Result out) and the
+    # exemption is the envp block they own. Named per the policy above.
+    "rz": 2,
     # rzsh: src/rawio.ritz's sys_getpid x1: src/ also builds the
     # freestanding Harland bin, where ritzlib.process doesn't build (its
     # fork/exec/wait/signalfd syscalls are Linux-only), so the pid stays raw

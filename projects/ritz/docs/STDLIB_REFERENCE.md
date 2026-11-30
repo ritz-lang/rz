@@ -74,6 +74,7 @@ itself.
    - [drop](#drop) - Automatic cleanup trait
    - [hash](#hash) - Hashing utilities
    - [crc32](#crc32) - CRC-32 and CRC-32C checksums
+   - [sha256](#sha256) - SHA-256 (FIPS 180-4) over bytes, as a digest or hex text
 2. [Memory Management](#memory-management)
    - [ptr](#ptr) - Taking a value out of raw memory
    - [memory](#memory) - Allocators (Arena, Heap, malloc/free)

@@ -5,12 +5,10 @@ The workspace CLI, written in Ritz — the Ritz-native port of `./rz`.
 
 The root `./rz` is a thin POSIX-sh dispatcher (epic #5095, R3 #5101). It
 reads `tools/rz-routes` and, per command, runs either this binary (`native`)
-or the Python `rz0` at the workspace root. Today `list`, `clean`, `--help`
-and `--version` are native; `build`, `test` and `run` still run `rz0` and
-will flip to native as the parity harness (`test/`, R2 #5100) passes for
-them. `build --all` is already implemented natively (R8 #5106) and parity
-tested, waiting on the routing flip; its per-package build is the R7 seam
-(`src/build_one.ritz`). An unlisted command defaults to `rz0`.
+or the Python `rz0` at the workspace root. Today `list`, `clean`, `--help`,
+`--version` and `build` (one package and `--all`) are native; `test` and
+`run` still run `rz0` and will flip to native as the parity harness
+(`test/`, R2 #5100) passes for them. An unlisted command defaults to `rz0`.
 
 This project was named `projects/rzrz` until the Ritz one took the `rz`
 name. The `rzrz` binary in this package is a one-release alias for the old
@@ -29,15 +27,17 @@ compiler bootstrap layering.
 
 The project is deliberately small: `src/cli.ritz` (the commands every target
 shares: list, help, version, and the "not available" line), `src/main.ritz`
-(the Linux entry point and its delegation to `rz0`), `src/main_harland.ritz`
+(the Linux entry point: the native commands and the `rz0` delegation),
+`src/main_harland.ritz`
 (the Harland entry point, which runs only the native commands), `src/args.ritz`
 (`parse_args`), `src/workspace.ritz` (workspace discovery for `clean`),
 `lib/manifest.ritz` (the typed `ritz.toml` model), `src/deps.ritz` and
 `src/env.ritz` (dependency resolution), the `build --all` scheduler
 (`src/schedule.ritz`, `src/graph.ritz`, `src/jobs.ritz`, `src/build_all.ritz`)
-and its per-package seam (`src/build_one.ritz`), `lib/cache.ritz` and
-`lib/cache_key.ritz` (the shared build cache), the tests under `test/`,
-`test.sh`, and `ritzlib` and `cryptosec` as its dependencies.
+and its per-package pipeline (`src/build_one.ritz` and the `build_*.ritz`
+modules), `lib/cache.ritz` and `lib/cache_key.ritz` (the shared build cache),
+the tests under `test/`, `test.sh`, and `ritzlib` and `cryptosec` as its
+dependencies.
 
 ## The manifest model
 
@@ -50,6 +50,38 @@ prints the metadata table from it; `test/` pins every field, every error, every
 plan bucket and a frozen corpus of every `ritz.toml` the tree held, compared
 against the Python reader. `test.sh` covers the CLI; the dependencies are
 `ritzlib` and `cryptosec` (SHA-256 for the cache key).
+
+## The native build
+
+`src/build_one.ritz` is `rz build <one package>`: the single-package path of
+`build_pipeline.build_package` (AGAST #5105). It plans the declared `[[bin]]`
+and `[[lib]]` targets with the typed manifest model, discovers each entry's
+import closure with `ritz0/list_deps.py` (the same resolver rz0 uses), emits
+LLVM IR with the selected compiler, `clang -c`s each module, links with
+`rld`, archives a `[[lib]]` with `llvm-ar`/`ar`, writes each binary's
+`<name>.manifest.json` provenance, and links `./<name>` to the profile
+binary. Every child is a `ritzlib.process` spawn with a `Result`; nothing
+goes through a shell.
+
+A freestanding `[[bin]]` (a Harland kernel, a UEFI application) compiles its
+modules for the bin's own triple and flags, assembles its `.s` files (razm,
+or `as`), links the runtime shim first when `link_runtime` is set, and links
+with `rld` (ELF; `ld.lld` under `RITZ_LINK_PRODUCER=ld`) or `lld-link`
+(UEFI), with the same provenance record rz0 writes.
+
+`src/build_step.ritz` owns the steps, `src/build_proc.ritz` the spawn and
+environment, `src/build_closure.ritz` the ritz0 import-closure fingerprint
+for the provenance record, and `src/build_hash.ritz` the MD5 the reference
+uses in intermediate file names. Compiler and producer names are chosen in
+one place, `src/build_one.ritz`. The compiler is `--compiler ritz0` (the
+reference default) or a ritz1-family binary; `--release` selects the release
+profile.
+
+It always rebuilds: the cache is `lib/cache.ritz` below, and the pipeline
+does not consult it yet. The parity harness's `build` cases compare it with
+rz0 on the fixture packages and on real projects (a binary, a library, one
+with a workspace dependency, a freestanding ELF+UEFI package and an
+assembly fixture).
 
 ## Dependencies and the child environment
 
@@ -107,7 +139,10 @@ between `cas.py` and the native store.
 `test/parity.py` (AGAST #5100, epic #5095) is the gate on the routing flip:
 it runs a command through the Python `rz0` and the Ritz `rz`, each in a fresh
 copy of a tiny workspace from `testdata/fixtures/`, and compares exit status,
-normalised stdout/stderr and the files produced. `test/parity-cases.txt` lists
+normalised stdout/stderr and the files produced. A `build` case runs both
+implementations at the same workspace path (copied, run, deleted, copied
+again), so the bytes they produce — a binary, its provenance manifest, an
+archive member name — are comparable too. `test/parity-cases.txt` lists
 the cases; a slice appends the command it is about to flip from `rz0` to the
 Ritz `rz`, and `tools/rz-routes` flips it once the harness passes. `list` is
 compared exactly, byte for byte, now that the manifest model prints rz0's
@@ -159,7 +194,7 @@ You do not run this binary by hand: `./rz` runs it for the native routes.
 ./rz list                  # native
 ./rz --help                # native
 ./rz --version             # native
-./rz build <project>       # rz0
+./rz build <project>       # native
 ./rz test <project>        # rz0
 ./rz run <project> -- args # rz0
 ./rz clean <project>       # native
@@ -183,16 +218,16 @@ Options:
     --help, -h                  Show this help message
     --version, -V               Show version information
 
-build/test/run run `python3 ./rz0` (with --compiler ritz1_bootstrap) from
-the workspace root; clean runs natively.
+build runs natively; test/run run `python3 ./rz0` (with
+--compiler ritz1_bootstrap) from the workspace root; clean runs natively.
 ```
 
 ## Remaining limitation: some commands re-enter Python
 
-This binary does **not** compile a package yet. `build <p>`, `test` and
-`run` each run `python3 ./rz0` with the child on its own
-stdin/stdout/stderr, and exit with the child's status. `clean` no longer
-does: it reads only `rz.toml`'s
+`build` compiles a package natively now (`src/build_one.ritz`, above).
+`test` and `run` still run `python3 ./rz0` with the child on its own
+stdin/stdout/stderr, and exit with the child's status. `clean` does not:
+it reads only `rz.toml`'s
 `[workspace].members`/`[workspace].exclude` and removes
 `projects/<id>/build` itself (AGAST #5102, `src/workspace.ritz`).
 
@@ -201,14 +236,14 @@ the dependency graph, and schedules the packages on `-j N` workers (default
 `rz.toml` `[build]`'s `parallel`/`max_jobs`, else the CPU count), starting a
 package only after its workspace dependencies finish. Each package's output
 is captured and released in project order, so `-j1` and `-jN` print the same
-lines. One package's build is the R7 seam, `src/build_one.ritz`
-(`build_one(BuildRequest) -> i32`); until R7 lands it runs build.py per
-package, and the route stays `rz0` until R11.
+lines. Each package's build is `src/build_one.ritz`
+(`build_one(BuildRequest) -> i32`), the native pipeline of #5105. The route
+stays `rz0` until R11.
 
 | native rz                          | runs                                                 |
 |------------------------------------|------------------------------------------------------|
-| `build <p> [--release]`            | `./rz0 build <p> --compiler ritz1_bootstrap [--release]`       |
-| `build --all [-j N]`               | the native scheduler; each package through `build_one` (build.py until R7) |
+| `build <p> [--release]`            | the native pipeline (`src/build_one.ritz`)           |
+| `build --all [-j N]`               | the native scheduler; each package through `build_one` |
 | `test <p>` / `test --all`          | `./rz0 test <p>\|--all --compiler ritz1_bootstrap`             |
 | `run <p> [--release] [-- ARGS]`    | `./rz0 run <p> --compiler ritz1_bootstrap [--release] [-- ARGS]` |
 | `clean <p>` / `clean --all`        | nothing: native (removes `projects/<id>/build`)      |
@@ -220,15 +255,17 @@ stderr hung it. Inherited stdio can't; `test.sh` pins it with 1 MiB.
 `build`, `test` and `run` without a project (`run` takes no `--all`) are an
 error and spawn nothing; `clean` without a project or `--all` is an error too.
 
-So two things that are easy to assume are not true:
+So one thing that is easy to assume is not true:
 
-1. **It is not fully Python-free yet.** `build`, `test` and `run` require
-   `python3` and `rz0` to be present, and must be run from the workspace
-   root so `./rz0` resolves. `clean` needs neither.
-2. **It does not drive `ritz1_selfhosted`.** It hardcodes `--compiler ritz1`.
-   Running `./rz build <project>` measures the ritz1_bootstrap column a second time.
-   For the self-hosted column use
-   `./rz clean <project> && ./rz build <project> --compiler ritz1_selfhosted`.
+1. **`test` and `run` still need Python.** They require `python3` and `rz0`
+   to be present, and must be run from the workspace root so `./rz0`
+   resolves. `build` and `clean` need neither.
+
+`build` takes `--compiler ritz0` (the reference default), `ritz1_bootstrap`
+or `ritz1_selfhosted`; the root `./rz` dispatcher passes `ritz1_bootstrap`
+so it measures the same column the delegated commands did. For the
+self-hosted column use
+`./rz clean <project> && ./rz build <project> --compiler ritz1_selfhosted`.
 
 `test`, `run`, `clean` and `compare` used to print "Testing project: X" (and
 so on) and exit 0 having done nothing; #2460 made them exit 1, #2790
@@ -240,18 +277,17 @@ root dispatcher's routing, caching and no-fallback.
 
 ## Dependencies
 
-- `ritzlib` (`../ritz/ritzlib`)
-- `cryptosec` (`../cryptosec`), for SHA-256
-- `python3` and `rz0`, at runtime for `build`/`test`/`run`; `clean` needs
-  neither (see above)
+- `ritzlib` (`../ritz/ritzlib`), including `ritzlib.sha256` for provenance
+- `cryptosec` (`../cryptosec`), for the cache key's SHA-256
+- `python3` and `rz0`, at runtime for `test`/`run`; `build` and `clean`
+  need neither (see above)
 
 ## Status
 
-**Working as a CLI front-end, not yet as a compiler driver.** It builds with all
-three compiler stages and its tests pass. Making it a genuine third orchestrator
-means compiling directly instead of spawning `python3 ./rz0`, and accepting a
-compiler selection rather than hardcoding ritz1_bootstrap — that is the rest of epic
-#5095 (R5–R11).
+**Working as a compiler driver for `build`.** It builds with all
+three compiler stages and its tests pass. `build` compiles and links in
+Ritz; `test` and `run` still spawn `python3 ./rz0`, and the rest of epic
+#5095 (R9–R11) flips them.
 
 ## License
 

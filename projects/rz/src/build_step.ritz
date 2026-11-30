@@ -1,0 +1,539 @@
+# build_step.ritz - the steps one package's build is made of.
+#
+# These are the per-module stages the Python build_pipeline runs: scan the
+# imports (ritz0/list_deps.py), emit LLVM IR with the selected compiler,
+# `clang -c` each module, archive a [[lib]], and link with rld. Each step is
+# one process (src/build_proc) and returns why it failed; the caller prints
+# the diagnostic in the shape the reference build prints it.
+#
+# No cache: every step runs every build (#5107 adds the cache). The
+# intermediate names are the reference's, because a [[lib]] archive's member
+# names are those object names.
+
+import ritzlib.fs { is_file, path_basename, path_dirname, path_exists, path_join,
+                    path_stem, read_file, unlink }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_from, string_new, string_with_cap }
+import ritzlib.strview { StrView, strview_empty }
+import src.build_hash { md5_hex }
+import src.build_proc { Output, ProcError, run_merged, run_split, which }
+
+# =============================================================================
+# Types
+# =============================================================================
+
+# Why a build step failed. Every variant owns its diagnosis, so the caller can
+# print it after the value it came from is gone.
+pub enum StepError
+    Proc(ProcError)                 # a child that could not run
+    Missing(String)                 # a program the step needs is absent
+    Import(String)                  # the import scanner's stderr
+    Compile(String, String)         # source name, the compiler's stderr
+    Object(String)                  # a rendered object-compile failure
+    Link(String, String)            # linker name, its stderr
+    Archive(String, String)         # archiver name, its stderr
+
+# The host triple every hosted object names (build_pipeline.HOSTED_TRIPLE).
+pub const HOSTED_TRIPLE: StrView = "x86_64-unknown-linux-gnu"
+
+# The object flags for a hosted module (build_pipeline.OBJ_CLANG_FLAGS).
+const HOSTED_OBJ_FLAGS: [6]StrView = [
+    "-c", "--target=x86_64-unknown-linux-gnu", "-O2",
+    "-fPIC", "-ffreestanding", "-fno-builtin",
+]
+
+# The runtime shim's architecture, for runtime/ritz_start.<arch>.o. The
+# workspace targets x86_64 only (ritz.toml's targets).
+const RUNTIME_ARCH: StrView = "x86_64"
+
+# =============================================================================
+# Intermediate file names
+# =============================================================================
+
+# The stem of `src`'s intermediate `.ll` and `.o`: `<file stem>_<first 8 hex
+# of md5(anchor_key(src))>`, build_pipeline.module_stem's collision-free name.
+# Hashing the checkout-relative key, not the absolute path, makes a module
+# name alike in every worktree and in an installed copy: clang records the
+# `.ll` name in the object's STT_FILE and `ar` in an archive member name.
+# `src` is the resolved absolute path list_deps.py prints.
+pub fn artifact_stem(src: StrView) -> String
+    var out: String = string_with_cap(64)
+    let base: StrView = path_basename(src)
+    out.push_str(path_stem(base))
+    out.push('_')
+    let key: String = anchor_key(src)
+    let digest: String = md5_hex(key.as_view())
+    out.push_str(digest.as_view().take(8))
+    out
+
+# True for a byte of a package name in a `ritz-package.toml`: [A-Za-z0-9_-].
+fn is_marker_name_byte(c: u8) -> bool
+    if c >= ('a' as u8) and c <= ('z' as u8)
+        return true
+    if c >= ('A' as u8) and c <= ('Z' as u8)
+        return true
+    if c >= ('0' as u8) and c <= ('9' as u8)
+        return true
+    c == ('_' as u8) or c == ('-' as u8)
+
+fn is_blank(c: u8) -> bool
+    c == (' ' as u8) or c == ('\t' as u8)
+
+# The name in one `ritz-package.toml` line when it is `name = "<pkg>"`
+# (blanks around the tokens, an optional trailing comment), else None
+# (cas.package_marker_name's line rule). The view is into `line`.
+fn marker_name_line(line: StrView) -> Option<StrView>
+    var i: i64 = 0
+    while i < line.len and is_blank(line.get(i))
+        i += 1
+    if not line.skip(i).starts_with("name")
+        return None
+    i += 4
+    while i < line.len and is_blank(line.get(i))
+        i += 1
+    if i >= line.len or line.get(i) != ('=' as u8)
+        return None
+    i += 1
+    while i < line.len and is_blank(line.get(i))
+        i += 1
+    if i >= line.len or line.get(i) != ('"' as u8)
+        return None
+    i += 1
+    let start: i64 = i
+    while i < line.len and is_marker_name_byte(line.get(i))
+        i += 1
+    if i == start or i >= line.len or line.get(i) != ('"' as u8)
+        return None
+    let name: StrView = line.take(i).skip(start)
+    i += 1
+    while i < line.len and is_blank(line.get(i))
+        i += 1
+    if i < line.len and line.get(i) != ('#' as u8)
+        return None
+    Some(name)
+
+# The package a `ritz-package.toml` names: the first `name = "<pkg>"` line of
+# its `[package]` table, or None when it names none (cas.package_marker_name).
+fn package_marker_name(path: StrView) -> Option<String>
+    let text: String = match read_file(path)
+        Ok(t) => t
+        Err(_) => return None
+    var rest: StrView = text.as_view()
+    var in_package: bool = false
+    loop
+        let at: i64 = rest.find_byte(10)
+        var line: StrView = rest
+        if at < rest.len
+            line = rest.take(at)
+        let head: StrView = line.trim()
+        if head.starts_with("[")
+            in_package = head.eq("[package]")
+        else if in_package
+            match marker_name_line(line)
+                Some(name) => return Some(string_from(name))
+                None => pass
+        if at >= rest.len
+            break
+        rest = rest.skip(at + 1)
+    None
+
+# `real` with its `dir/` prefix removed.
+fn path_below(real: StrView, dir: StrView) -> StrView
+    if dir.eq("/")
+        return real.skip(1)
+    if real.len > dir.len and real.get(dir.len) == ('/' as u8)
+        return real.skip(dir.len + 1)
+    real
+
+# The `cas.file_anchor` key for the resolved absolute path `real`: walking up
+# from it, the nearest directory that is a package (holds a `ritz-package.toml`
+# naming one) or a checkout/workspace root (holds `.git` or `rz.toml`) names
+# it `pkg/<name>/<path below it>` or `<path below it>`. Neither: the path
+# itself. In one directory the package marker wins.
+fn anchor_key(real: StrView) -> String
+    var dir: StrView = path_dirname(real)
+    loop
+        let marker: String = path_join(dir, "ritz-package.toml")
+        if is_file(marker.as_view())
+            match package_marker_name(marker.as_view())
+                Some(name) =>
+                    var key: String = string_from("pkg/")
+                    key.push_str(name.as_view())
+                    key.push('/')
+                    key.push_str(path_below(real, dir))
+                    return key
+                None => pass
+        let git: String = path_join(dir, ".git")
+        let workspace: String = path_join(dir, "rz.toml")
+        if path_exists(git.as_view()) or path_exists(workspace.as_view())
+            return string_from(path_below(real, dir))
+        if dir.eq("/")
+            break
+        let parent: StrView = path_dirname(dir)
+        if parent.eq(dir)
+            break
+        dir = parent
+    string_from(real)
+
+# A module's intermediate files.
+pub struct Artifacts
+    ll: String
+    obj: String
+
+# The `.ll` and `.o` paths for `src` in `artifact_dir`.
+pub fn artifact_paths(artifact_dir: StrView, src: StrView) -> Artifacts
+    let stem: String = artifact_stem(src)
+    var ll: String = string_from(artifact_dir)
+    ll.push('/')
+    ll.push_str(stem.as_view())
+    ll.push_str(".ll")
+    var obj: String = string_from(artifact_dir)
+    obj.push('/')
+    obj.push_str(stem.as_view())
+    obj.push_str(".o")
+    Artifacts { ll: ll, obj: obj }
+
+# =============================================================================
+# Import scan
+# =============================================================================
+
+# The modules `src` imports, transitively, imports first and `src` last, as
+# the reference build discovers them: ritz0/list_deps.py, the same resolver
+# ritz0 compiles against. `deps_json` and `sources_json` are the `--deps` and
+# `--sources` arguments the manifest implies.
+pub fn module_list(python: StrView, list_deps: StrView, src: StrView,
+                   pkg_dir: StrView, deps_json: StrView,
+                   sources_json: StrView, env: Span<StrView>) -> Result<Vec<String>, StepError>
+    var args: Vec<StrView> = vec_new<StrView>()
+    args.push(list_deps)
+    args.push(src)
+    args.push("--project-root")
+    args.push(pkg_dir)
+    if deps_json.len > 0
+        args.push("--deps")
+        args.push(deps_json)
+    if sources_json.len > 0
+        args.push("--sources")
+        args.push(sources_json)
+    let result: Output = match run_split(python, span_from_vec<StrView>(@args), env)
+        Ok(o) => o
+        Err(e) => return Err(StepError.Proc(e))
+    if result.code != 0
+        return Err(StepError.Import(string_from(result.err.as_view())))
+    Ok(parse_module_lines(result.out.as_view()))
+
+# One absolute module path per non-empty line.
+fn parse_module_lines(text: StrView) -> Vec<String>
+    var out: Vec<String> = vec_new<String>()
+    var rest: StrView = text
+    loop
+        let at: i64 = rest.find_byte(10)
+        var line: StrView = rest
+        if at < rest.len
+            line = rest.take(at)
+        line = line.trim()
+        if line.len > 0
+            out.push(string_from(line))
+        if at >= rest.len
+            break
+        rest = rest.skip(at + 1)
+    out
+
+# =============================================================================
+# Compile one module
+# =============================================================================
+
+# Emit `src` to LLVM IR at `ll` with the selected compiler, and return what it
+# wrote (the caller relays warning lines from a successful run). `dep_args`
+# are the ritz1 `--dep name=dir` entries; ritz0 gets the `--deps` JSON
+# instead. `ritz_root` is the compiler root (`projects/ritz`) for ritz1's
+# `-I`.
+pub fn emit_module(compiler: StrView, compiler_binary: StrView,
+                   python: StrView, ritz0: StrView, ritz_root: StrView,
+                   src: StrView, ll: StrView, pkg_dir: StrView,
+                   deps_json: StrView, sources_json: StrView,
+                   dep_args: @Vec<String>, compiler_args: @Vec<String>,
+                   env: Span<StrView>) -> Result<Output, StepError>
+    var args: Vec<StrView> = vec_new<StrView>()
+    var program: StrView = compiler_binary
+    if compiler.eq("ritz0")
+        program = python
+        args.push(ritz0)
+        args.push(src)
+        args.push("-o")
+        args.push(ll)
+        args.push("--no-runtime")
+        if deps_json.len > 0
+            args.push("--deps")
+            args.push(deps_json)
+        if sources_json.len > 0
+            args.push("--sources")
+            args.push(sources_json)
+        if pkg_dir.len > 0
+            args.push("--project-root")
+            args.push(pkg_dir)
+    else
+        args.push(src)
+        args.push("-o")
+        args.push(ll)
+        args.push("-I")
+        args.push(ritz_root)
+        for i in 0..dep_args.len
+            args.push("--dep")
+            args.push(dep_args[i].as_view())
+    for i in 0..compiler_args.len
+        args.push(compiler_args[i].as_view())
+    match run_merged(program, span_from_vec<StrView>(@args), env)
+        Ok(o) =>
+            if o.code != 0
+                let src_name: String = string_from(path_basename(src))
+                let diagnostic: String = string_from(o.out.as_view())
+                return Err(StepError.Compile(src_name, diagnostic))
+            Ok(o)
+        Err(e) => Err(StepError.Proc(e))
+
+# The lines of a successful compile the reference relays: warnings and the
+# notes that explain them.
+pub fn relay_warnings(text: StrView)
+    var rest: StrView = text
+    loop
+        let at: i64 = rest.find_byte(10)
+        var line: StrView = rest
+        if at < rest.len
+            line = rest.take(at)
+        if line.contains(": warning: ") or line.contains(": note: ")
+            eprint("{line}\n")
+        if at >= rest.len
+            break
+        rest = rest.skip(at + 1)
+
+# True when `flags` ask clang for an optimized pass pipeline. rllvm's v1
+# lowering is -O0, so an optimized compile stays on clang (producers.py).
+pub fn is_optimized(flags: @Vec<StrView>) -> bool
+    for i in 0..flags.len
+        let flag: StrView = flags[i]
+        if flag.eq("-O1") or flag.eq("-O2") or flag.eq("-O3") or flag.eq("-Os") or flag.eq("-Oz")
+            return true
+    false
+
+# Compile `ll` to `obj` with `flags` (the flags before the input). An
+# unoptimized compile goes to rllvm first (`rllvm`, empty when it must not
+# run); rllvm's exit 2 means the input is outside its subset, so clang
+# compiles it with the same flags after one line saying so. Any other rllvm
+# failure fails the build (build_pipeline.compile_ll_to_obj).
+pub fn object_with(flags: @Vec<StrView>, ll: StrView, obj: StrView, src: StrView,
+                   rllvm: StrView, env: Span<StrView>) -> Result<(), StepError>
+    var args: Vec<StrView> = vec_new<StrView>()
+    for i in 0..flags.len
+        args.push(flags[i])
+    args.push(ll)
+    args.push("-o")
+    args.push(obj)
+    if rllvm.len > 0 and not is_optimized(flags)
+        let first: Output = match run_merged(rllvm, span_from_vec<StrView>(@args), env)
+            Ok(o) => o
+            Err(e) => return Err(StepError.Proc(e))
+        if first.code == 0
+            return Ok(())
+        if first.code != 2
+            match unlink(obj)
+                Ok(_) => pass
+                Err(_) => pass
+            return Err(StepError.Object(render_object_failure(
+                "rllvm", ll, src, flags, first.out.as_view())))
+        match unlink(obj)
+            Ok(_) => pass
+            Err(_) => pass
+        let ll_name: StrView = path_basename(ll)
+        let src_name: StrView = path_basename(src)
+        let construct: StrView = unsupported_construct(first.out.as_view())
+        eprint("  ↪ {ll_name} (from {src_name}): rllvm: unsupported ")
+        eprint("{construct}; compiled by clang\n")
+    let result: Output = match run_merged("clang", span_from_vec<StrView>(@args), env)
+        Ok(o) => o
+        Err(e) => return Err(StepError.Proc(e))
+    if result.code == 0
+        return Ok(())
+    match unlink(obj)
+        Ok(_) => pass
+        Err(_) => pass
+    Err(StepError.Object(render_object_failure("clang", ll, src, flags, result.out.as_view())))
+
+# The construct an exit-2 rllvm named, or its first stderr line.
+fn unsupported_construct(stderr: StrView) -> StrView
+    var rest: StrView = stderr
+    loop
+        let at: i64 = rest.find_byte(10)
+        var line: StrView = rest
+        if at < rest.len
+            line = rest.take(at)
+        let marker: StrView = "unsupported: "
+        let m: i64 = line.find(marker)
+        if m < line.len
+            return line.skip(m + marker.len).trim()
+        if at >= rest.len
+            break
+        rest = rest.skip(at + 1)
+    first_line(stderr)
+
+# The reference's `clang -c failed on ...` block, without its stderr tail
+# trim: the tail is the whole captured stderr when it is short, which every
+# diagnostic a build test has seen is.
+fn render_object_failure(tool: StrView, ll: StrView, src: StrView,
+                         flags: @Vec<StrView>, stderr: StrView) -> String
+    var out: String = string_new()
+    format_into(@&out, "{tool} -c failed on {ll} (from {src}): exit status 1\n")
+    format_into(@&out, "  flags: ")
+    for i in 0..flags.len
+        if i > 0
+            out.push(' ')
+        out.push_str(flags[i])
+    format_into(@&out, "\n  stderr tail:\n")
+    if stderr.len == 0
+        format_into(@&out, "    (no stderr)")
+    else
+        var rest: StrView = stderr
+        loop
+            let at: i64 = rest.find_byte(10)
+            var line: StrView = rest
+            if at < rest.len
+                line = rest.take(at)
+            format_into(@&out, "    {line}\n")
+            if at >= rest.len
+                break
+            rest = rest.skip(at + 1)
+    out
+
+# =============================================================================
+# Archive a [[lib]]
+# =============================================================================
+
+# The archiver: llvm-ar when present, else ar (build_pipeline.find_archiver).
+pub fn archiver() -> Option<String>
+    match which("llvm-ar")
+        Some(found) => return Some(found)
+        None => pass
+    which("ar")
+
+# Write a fresh `archive` holding `objects`, in order. Nothing is appended to
+# an existing archive: a module deleted since the last build must leave it.
+pub fn write_archive(archive: StrView, objects: @Vec<String>,
+                     env: Span<StrView>) -> Result<(), StepError>
+    let tool: String = match archiver()
+        Some(found) => found
+        None => return Err(StepError.Missing(string_from("Neither llvm-ar nor ar found in PATH")))
+    match unlink(archive)
+        Ok(_) => pass
+        Err(_) => pass
+    var args: Vec<StrView> = vec_new<StrView>()
+    args.push("rcs")
+    args.push(archive)
+    for i in 0..objects.len
+        args.push(objects[i].as_view())
+    let result: Output = match run_merged(tool.as_view(), span_from_vec<StrView>(@args), env)
+        Ok(o) => o
+        Err(e) => return Err(StepError.Proc(e))
+    if result.code != 0
+        let archiver_name: String = string_from(tool.as_view())
+        let diagnostic: String = string_from(result.out.as_view())
+        return Err(StepError.Archive(archiver_name, diagnostic))
+    Ok(())
+
+# =============================================================================
+# Link a hosted binary
+# =============================================================================
+
+# `rld --hosted -o out <runtime object> <module objects> <archives>`: the
+# packages' archives follow the objects, and rld resolves them as one group.
+pub fn link_hosted(rld: StrView, out: StrView, runtime_obj: StrView,
+                   objects: @Vec<String>, archives: @Vec<String>,
+                   env: Span<StrView>) -> Result<(), StepError>
+    var args: Vec<StrView> = vec_new<StrView>()
+    args.push("--hosted")
+    args.push("-o")
+    args.push(out)
+    args.push(runtime_obj)
+    for i in 0..objects.len
+        args.push(objects[i].as_view())
+    for i in 0..archives.len
+        args.push(archives[i].as_view())
+    let result: Output = match run_merged(rld, span_from_vec<StrView>(@args), env)
+        Ok(o) => o
+        Err(e) => return Err(StepError.Proc(e))
+    if result.code != 0
+        return Err(StepError.Link(string_from("rld"), string_from(result.out.as_view())))
+    Ok(())
+
+# =============================================================================
+# The runtime shim
+# =============================================================================
+
+# `runtime/ritz_start.<arch>.o`, built from its tracked `.ll` when missing.
+# The object is shared by every build of this tree (build_pipeline's
+# ensure_runtime_object), so a caller never writes it itself.
+pub fn ensure_runtime_object(ritz_root: StrView, env: Span<StrView>) -> Result<String, StepError>
+    ensure_runtime_shim(ritz_root, "ritz_start.x86_64", env)
+
+# `runtime/<shim>.o`, built from its tracked `.ll` when missing: the hosted
+# `_start` or a freestanding target's (harland has its own shim). The
+# object compiles with `-c` and the triple the shim declares.
+pub fn ensure_runtime_shim(ritz_root: StrView, shim: StrView,
+                           env: Span<StrView>) -> Result<String, StepError>
+    var obj: String = string_from(ritz_root)
+    obj.push_str("/runtime/")
+    obj.push_str(shim)
+    obj.push_str(".o")
+    if path_exists(obj.as_view())
+        return Ok(obj)
+    var ll: String = string_from(ritz_root)
+    ll.push_str("/runtime/")
+    ll.push_str(shim)
+    ll.push_str(".ll")
+    let text: String = match read_file(ll.as_view())
+        Ok(t) => t
+        Err(_) =>
+            var message: String = string_new()
+            format_into(@&message, "Runtime source not found: {ll.as_view()}")
+            return Err(StepError.Missing(message))
+    let triple: StrView = declared_triple(text.as_view())
+    var target_flag: String = string_from("--target=")
+    if triple.len > 0
+        target_flag.push_str(triple)
+    else
+        target_flag.push_str(HOSTED_TRIPLE)
+    var flags: Vec<StrView> = vec_new<StrView>()
+    flags.push("-c")
+    flags.push(target_flag.as_view())
+    object_runtime(@flags, ll.as_view(), obj.as_view(), env)?
+    Ok(obj)
+
+# The triple a `.ll` declares (`target triple = "..."`), or "".
+fn declared_triple(text: StrView) -> StrView
+    let marker: StrView = "target triple = \""
+    let at: i64 = text.find(marker)
+    if at >= text.len
+        return strview_empty()
+    let rest: StrView = text.skip(at + marker.len)
+    let close: i64 = rest.find_byte(34)
+    if close >= rest.len
+        return strview_empty()
+    rest.take(close)
+
+# Compile the runtime shim with its own `-c` flags (not a module's).
+fn object_runtime(flags: @Vec<StrView>, ll: StrView, obj: StrView,
+                  env: Span<StrView>) -> Result<(), StepError>
+    var args: Vec<StrView> = vec_new<StrView>()
+    for i in 0..flags.len
+        args.push(flags[i])
+    args.push(ll)
+    args.push("-o")
+    args.push(obj)
+    let result: Output = match run_merged("clang", span_from_vec<StrView>(@args), env)
+        Ok(o) => o
+        Err(e) => return Err(StepError.Proc(e))
+    if result.code != 0
+        return Err(StepError.Object(string_from(result.out.as_view())))
+    Ok(())

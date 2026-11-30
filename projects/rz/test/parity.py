@@ -41,14 +41,17 @@ name: `list`, `--help`, `--version`, `build app`, ...
 
     exact     (default; use it wherever you can) exit status, stdout,
               stderr and the whole file tree must be identical.
-    build     for `build`: exit status, stdout and stderr exactly, and the
-              SET of produced paths, but not their contents. A built archive
-              and its manifest embed the workspace root (a member name hashes
-              the source path), and the two implementations run in two
-              different copies, so their bytes cannot match by construction;
-              what a build must reproduce is the output, the verdict and
-              which files appear. Content parity belongs to a build's own
-              hashes on real projects, not to this harness.
+    build     a `build` command, run in the *same* workspace path for both
+              implementations so absolute paths inside produced files (the
+              binary manifest, an archive member name) are comparable. The
+              fixture is copied into one directory, run, snapshotted, then
+              deleted and copied again to the same path for the second run.
+              Before each run the harness adds `projects/ritz` as a symlink
+              to this checkout's compiler tree (so ritzlib resolves inside a
+              copied workspace) and copies the packages `parity-sources.txt`
+              names. Producer-provisioning lines on stderr are dropped:
+              whether rllvm/rld needed building is shared state outside the
+              package under test.
     projects  transitional `list` comparison. The Ritz `rz` has no TOML
               model yet, so it prints a plain project list while the
               Python one prints its metadata table. Compare exit status,
@@ -159,14 +162,63 @@ def parse_cases(path: Path) -> list[Case]:
                 f"{path}:{lineno}: want '<name> <fixture> <mode> <argv...>', "
                 f"got {raw!r}")
         name, fixture, mode = parts[0], parts[1], parts[2]
-        if mode not in ("exact", "build", "projects", "help"):
+        if mode not in ("exact", "projects", "help", "build"):
             raise UsageError(
                 f"{path}:{lineno}: unknown mode {mode!r} "
-                f"(want exact, build, projects or help)")
+                f"(want exact, projects, help or build)")
         cases.append(Case(name, fixture, mode, parts[3:], lineno))
     if not cases:
         raise UsageError(f"{path}: no cases")
     return cases
+
+
+# A producer-provisioning line (producers.py's "building rllvm ...") and any
+# failure tail that followed it. Shared state: whichever implementation runs
+# first on a cold tree prints it.
+PRODUCER_BUILD_RE = re.compile(r"^\s+🔨 building (?:rllvm|razm|rld) .*\n", re.M)
+
+# The line markers a build fixture uses to name real packages to copy in.
+PARITY_SOURCES = "parity-sources.txt"
+
+
+def prepare_build_root(fixture_dir: Path, root: Path, repo: Path) -> None:
+    """Copy `fixture_dir` to `root` and make it a buildable workspace.
+
+    `projects/ritz` is a directory holding `ritzlib` and `ritz0` links into
+    this checkout: `RITZ_PATH` reaches the compiler's modules and a path
+    dependency (`../ritz/ritzlib`) resolves. It deliberately has no
+    `ritz.toml`, so workspace discovery does not count it as a package and
+    both implementations build exactly the fixture's packages. Each package
+    named by `parity-sources.txt` is copied from the checkout. Every path is
+    the same for both implementations, which is what makes produced bytes
+    comparable.
+    """
+    if root.exists():
+        shutil.rmtree(root)
+    shutil.copytree(fixture_dir, root)
+    (root / ".git").mkdir()
+    ritz = root / "projects" / "ritz"
+    if not ritz.exists():
+        ritz.mkdir(parents=True)
+        for name in ("ritzlib", "ritz0"):
+            target = repo / "projects" / "ritz" / name
+            if target.is_dir():
+                (ritz / name).symlink_to(target)
+    listing = fixture_dir / PARITY_SOURCES
+    if listing.is_file():
+        for line in listing.read_text().splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            src = repo / line
+            if not src.is_dir():
+                raise UsageError(f"{listing}: no package directory {src}")
+            for dirpath, dirnames, filenames in os.walk(src):
+                dirnames[:] = [d for d in dirnames if d != "build"]
+                dest_dir = root / Path(dirpath).relative_to(repo)
+                dest_dir.mkdir(parents=True, exist_ok=True)
+                for name in filenames:
+                    shutil.copy2(Path(dirpath) / name, dest_dir / name)
 
 
 def copy_fixture(fixture_dir: Path, base: Path) -> Path:
@@ -315,23 +367,6 @@ def compare(case: Case, a: Run, b: Run) -> list[str]:
                         f"    content differs: {path} "
                         f"({tree_a[path][:12]} vs {tree_b[path][:12]})")
 
-    elif case.mode == "build":
-        if a.rc != b.rc:
-            problems.append(f"  exit: A={a.rc} B={b.rc}")
-        if a.out != b.out:
-            problems.append("  stdout differs:")
-            problems.extend("    " + l.rstrip("\n")
-                            for l in unified("stdout", a.out, b.out))
-        if a.err != b.err:
-            problems.append("  stderr differs:")
-            problems.extend("    " + l.rstrip("\n")
-                            for l in unified("stderr", a.err, b.err))
-        paths_a, paths_b = set(a.tree), set(b.tree)
-        for path in sorted(paths_a - paths_b):
-            problems.append(f"    only in A: {path}")
-        for path in sorted(paths_b - paths_a):
-            problems.append(f"    only in B: {path}")
-
     elif case.mode == "projects":
         if a.rc != b.rc:
             problems.append(f"  exit: A={a.rc} B={b.rc}")
@@ -345,6 +380,34 @@ def compare(case: Case, a: Run, b: Run) -> list[str]:
                 f"  empty project listing: A={names_a!r} B={names_b!r}")
         elif names_a != names_b:
             problems.append(f"  project set: A={names_a} B={names_b}")
+
+    elif case.mode == "build":
+        if a.rc != b.rc:
+            problems.append(f"  exit: A={a.rc} B={b.rc}")
+        out_a = PRODUCER_BUILD_RE.sub("", a.out)
+        out_b = PRODUCER_BUILD_RE.sub("", b.out)
+        err_a = PRODUCER_BUILD_RE.sub("", a.err)
+        err_b = PRODUCER_BUILD_RE.sub("", b.err)
+        if out_a != out_b:
+            problems.append("  stdout differs:")
+            problems.extend("    " + l.rstrip("\n")
+                            for l in unified("stdout", out_a, out_b))
+        if err_a != err_b:
+            problems.append("  stderr differs:")
+            problems.extend("    " + l.rstrip("\n")
+                            for l in unified("stderr", err_a, err_b))
+        tree_a, tree_b = a.tree, b.tree
+        if tree_a != tree_b:
+            problems.append("  file tree differs:")
+            for path in sorted(set(tree_a) - set(tree_b)):
+                problems.append(f"    only in A: {path}")
+            for path in sorted(set(tree_b) - set(tree_a)):
+                problems.append(f"    only in B: {path}")
+            for path in sorted(set(tree_a) & set(tree_b)):
+                if tree_a[path] != tree_b[path]:
+                    problems.append(
+                        f"    content differs: {path} "
+                        f"({tree_a[path][:12]} vs {tree_b[path][:12]})")
 
     elif case.mode == "help":
         if a.rc != b.rc:
@@ -363,6 +426,16 @@ def compare(case: Case, a: Run, b: Run) -> list[str]:
                 f"  B help does not advertise {sorted(want - seen_b)}")
 
     return problems
+
+
+def run_build_case(cmd: list[str], argv: list[str], fixture_dir: Path,
+                   root: Path, repo: Path, timeout: float) -> Run:
+    """One build run in `root`, which is recreated at the same path each time."""
+    prepare_build_root(fixture_dir, root, repo)
+    rc, out, err = run_impl(cmd + argv, root, timeout)
+    return Run(rc, normalise(out, root, repo, [Path(cmd[0])]),
+               normalise(err, root, repo, [Path(cmd[0])]),
+               snapshot(root))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -413,27 +486,39 @@ def main(argv: list[str] | None = None) -> int:
             print(f"parity: {case.name}: no fixture {fixture_dir}",
                   file=sys.stderr)
             return 2
-        base_a = Path(tempfile.mkdtemp(prefix=f"parity-{case.name}-a-"))
-        base_b = Path(tempfile.mkdtemp(prefix=f"parity-{case.name}-b-"))
-        try:
-            root_a = copy_fixture(fixture_dir, base_a)
-            root_b = copy_fixture(fixture_dir, base_b)
-            rc_a, out_a, err_a = run_impl(cmd_a + case.argv, root_a,
-                                          args.timeout)
-            rc_b, out_b, err_b = run_impl(cmd_b + case.argv, root_b,
-                                          args.timeout)
-            run_a = Run(rc_a,
-                        normalise(out_a, root_a, repo, impls),
-                        normalise(err_a, root_a, repo, impls),
-                        snapshot(root_a))
-            run_b = Run(rc_b,
-                        normalise(out_b, root_b, repo, impls),
-                        normalise(err_b, root_b, repo, impls),
-                        snapshot(root_b))
-            problems = compare(case, run_a, run_b)
-        finally:
-            shutil.rmtree(base_a, ignore_errors=True)
-            shutil.rmtree(base_b, ignore_errors=True)
+        if case.mode == "build":
+            base = Path(tempfile.mkdtemp(prefix=f"parity-{case.name}-"))
+            try:
+                root = base / "ws"
+                run_a = run_build_case(cmd_a, case.argv, fixture_dir, root,
+                                       repo, args.timeout)
+                run_b = run_build_case(cmd_b, case.argv, fixture_dir, root,
+                                       repo, args.timeout)
+                problems = compare(case, run_a, run_b)
+            finally:
+                shutil.rmtree(base, ignore_errors=True)
+        else:
+            base_a = Path(tempfile.mkdtemp(prefix=f"parity-{case.name}-a-"))
+            base_b = Path(tempfile.mkdtemp(prefix=f"parity-{case.name}-b-"))
+            try:
+                root_a = copy_fixture(fixture_dir, base_a)
+                root_b = copy_fixture(fixture_dir, base_b)
+                rc_a, out_a, err_a = run_impl(cmd_a + case.argv, root_a,
+                                              args.timeout)
+                rc_b, out_b, err_b = run_impl(cmd_b + case.argv, root_b,
+                                              args.timeout)
+                run_a = Run(rc_a,
+                            normalise(out_a, root_a, repo, impls),
+                            normalise(err_a, root_a, repo, impls),
+                            snapshot(root_a))
+                run_b = Run(rc_b,
+                            normalise(out_b, root_b, repo, impls),
+                            normalise(err_b, root_b, repo, impls),
+                            snapshot(root_b))
+                problems = compare(case, run_a, run_b)
+            finally:
+                shutil.rmtree(base_a, ignore_errors=True)
+                shutil.rmtree(base_b, ignore_errors=True)
 
         if problems:
             failures += 1
