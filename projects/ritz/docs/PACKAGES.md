@@ -46,7 +46,7 @@ archive.
 | Module interfaces | `ritz0/module_interface.py`, ritz1 `strip_to_interface` (`ritz1/src/main.ritz`) | Keep generic, async and inline bodies, so an importer has what it needs to monomorphize from source. Unchanged. |
 | Generic instances | #4609 | Internal copies in each importer's object. An archive never exports them, so it never needs to know who instantiates what. |
 | Archive linking precedent | `tools/run_regression_matrix.py:485-500` `baseline_archive` | Links ritzlib's objects as one archive so `ld` pulls a member only for a symbol nothing else defines. Same semantics as here. |
-| Location-bound symbols | `ritz0/emitter_llvmlite.py:648` `symbol_file_key`, ritz1 `ritz1/src/diag.ritz:289`; `cas.py:168` `module_identity`; `build_pipeline.py:512` `_path_bound_modules` | A private fn's symbol hashes its file's path relative to the nearest `.git`, else the absolute path. This is the one thing that breaks a prebuilt archive today (see "Identity"). |
+| Location-bound symbols | `ritz0/emitter_llvmlite.py:648` `symbol_file_key`, ritz1 `ritz1/src/diag.ritz:289`; `cas.py:168` `module_identity`; `build_pipeline.py:512` `_path_bound_modules` | A private fn's symbol hashes its file's path relative to the nearest `.git` or workspace `rz.toml`, else the absolute path. This is the one thing that breaks a prebuilt archive today (see "Identity"). |
 
 ## 1. Package layout
 

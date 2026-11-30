@@ -154,10 +154,21 @@ def parse_size(text: str) -> int:
 # Key material
 # ============================================================================
 
+# A directory holding this file is a workspace root, as a checkout's `.git`
+# marks one: the builder image compiles a `git archive` of the repository at
+# `/src`, with no `.git`, and its objects must name a file exactly as a
+# checkout does (AGAST #5211).  A private fn hashes the anchor key, so a
+# seeded toolchain's objects would otherwise carry `/src/...` symbols.
+WORKSPACE_MARKER = "rz.toml"
+
+
 def _find_repo_root(start: Path) -> Optional[Path]:
-    """Nearest ancestor holding `.git` (a dir, or a worktree's `.git` file)."""
+    """Nearest ancestor holding `.git` (a dir, or a worktree's `.git` file)
+    or a workspace's `rz.toml`, so the builder image's `git archive` at
+    `/src` gives the same repository-relative module identities a checkout
+    does (AGAST #5211)."""
     for d in [start, *start.parents]:
-        if (d / ".git").exists():
+        if (d / ".git").exists() or (d / WORKSPACE_MARKER).exists():
             return d
     return None
 
@@ -202,13 +213,15 @@ def file_anchor(real: str) -> tuple:
     independently of where it sits on disk.
 
     Walking up from the file, the nearest directory that is a package (holds
-    a `ritz-package.toml` naming one) or a checkout (holds a `.git`):
-    `("pkg", "pkg/<name>/<path below it>")` or `("git", "<path below it>")`.
-    In one directory the marker wins. Neither: `(None, real)`.
+    a `ritz-package.toml` naming one) or a checkout or workspace root (holds
+    a `.git`, or a workspace's `rz.toml`): `("pkg", "pkg/<name>/<path below
+    it>")` or `("git", "<path below it>")`.  In one directory the marker
+    wins. Neither: `(None, real)`.
 
     A private fn's symbol hashes `key` (ritz0 symbol_file_key, ritz1
-    diag_symbol_file_key: the same rule), so two installs of a package, or
-    two worktrees of a repository, name a file's private fns alike.
+    diag_symbol_file_key: the same rule), so two installs of a package, two
+    worktrees of a repository, or the builder image's `git archive` and a
+    checkout of the same tree, name a file's private fns alike.
     """
     hit = _ANCHORS.get(real)
     if hit is None:
@@ -225,7 +238,8 @@ def file_anchor(real: str) -> tuple:
             if name is not None:
                 hit = ("pkg", f"pkg/{name}/{os.path.relpath(real, d)}")
                 break
-            if os.path.lexists(os.path.join(d, ".git")):
+            if (os.path.lexists(os.path.join(d, ".git"))
+                    or os.path.lexists(os.path.join(d, WORKSPACE_MARKER))):
                 hit = ("git", os.path.relpath(real, d))
                 break
             parent = os.path.dirname(d)

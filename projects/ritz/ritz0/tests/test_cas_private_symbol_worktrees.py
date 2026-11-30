@@ -21,8 +21,10 @@ tag_is_p__72f14a7b" in one room's worktree and passed in fresh ones.
 
 The fix has two halves, one test each:
 * the symbol hashes the path relative to the file's checkout (the nearest
-  directory holding `.git`), so worktrees of one repository agree and keep
-  sharing the store (test_private_symbol_is_relative_to_its_checkout);
+  directory holding `.git`, or a workspace's `rz.toml`), so worktrees of one
+  repository and the builder image's `git archive` agree and keep sharing
+  the store (test_private_symbol_is_relative_to_its_checkout,
+  test_private_symbol_is_relative_to_its_workspace_root);
 * a file outside any checkout (its store identity is `ext/<name>`) keeps
   its absolute path in the symbol, so that path joins the store key
   (test_second_worktree_links_against_its_own_private_symbols: tmp dirs).
@@ -219,6 +221,52 @@ def test_private_symbol_is_relative_to_its_checkout(compiler, tmp_path):
     assert _helper_symbol(compiler, tmp_path / "wt1") == _helper_symbol(compiler, tmp_path / "wt2")
     assert (_helper_symbol(compiler, tmp_path / "plain1")
             != _helper_symbol(compiler, tmp_path / "plain2"))
+
+
+# AGAST #5211: the builder image compiles at `/src`, a `git archive` with no
+# `.git`, so its objects hashed the absolute `/src/...` path while a CI
+# checkout hashed the path below its repository root.  A published
+# toolchain seeded into the checkout and partly recompiled there linked the
+# two conventions: `sema_probe_aggregate_default__1c57d890` against a
+# definition named `__a0664ea5`.  `rz.toml` marks a workspace root, so both
+# trees name a file alike.
+@pytest.mark.parametrize("compiler", COMPILERS)
+def test_private_symbol_is_relative_to_its_workspace_root(compiler, tmp_path):
+    """A `git archive` tree (the image's `/src`: `rz.toml`, no `.git`) names
+    a file's private fns as a checkout of the same tree does."""
+    def mangled(key: str) -> str:
+        return "helper__" + hashlib.sha256(key.encode()).hexdigest()[:8]
+
+    for name in ("img", "checkout", "plain"):
+        _worktree(tmp_path / name, TEST_FILE)
+    for name in ("img", "checkout"):
+        (tmp_path / name / "rz.toml").write_text("[workspace]\n")
+    (tmp_path / "checkout" / ".git").write_text("gitdir: /nowhere\n")
+    assert _helper_symbol(compiler, tmp_path / "img") == mangled("lib/a.ritz")
+    assert _helper_symbol(compiler, tmp_path / "checkout") == mangled("lib/a.ritz")
+    # Without either marker the absolute path still names the symbol.
+    assert (_helper_symbol(compiler, tmp_path / "plain")
+            != mangled("lib/a.ritz"))
+
+
+def test_file_anchor_names_a_workspace_root_without_git(tmp_path):
+    """`cas.file_anchor`'s half, without compiling: the marker rules agree."""
+    sys.path.insert(0, str(RITZ_ROOT))
+    import cas
+
+    for name in ("img", "checkout"):
+        (tmp_path / name / "projects" / "x").mkdir(parents=True)
+        (tmp_path / name / "projects" / "x" / "a.ritz").write_text("fn x()\n")
+        (tmp_path / name / "rz.toml").write_text("[workspace]\n")
+    (tmp_path / "checkout" / ".git").write_text("")
+    img = cas.file_anchor(str((tmp_path / "img" / "projects/x/a.ritz").resolve()))
+    checkout = cas.file_anchor(
+        str((tmp_path / "checkout" / "projects/x/a.ritz").resolve()))
+    assert img == checkout == ("git", "projects/x/a.ritz")
+    # The same marker is the repository root, so module identities inside
+    # the image are repository-relative too.
+    assert cas._find_repo_root(tmp_path / "img" / "projects" / "x") \
+        == tmp_path / "img"
 
 
 # AGAST #4863 (docs/PACKAGES.md "Identity"): a directory holding

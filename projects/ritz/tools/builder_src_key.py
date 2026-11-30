@@ -6,8 +6,9 @@ Two layers, because two different things change at different rates:
 - `toolchain_key()` names the **compiler build** (`toolchain-<key>`): the
   git tree hashes of exactly what `make ritz1-bootstrap` reads -- the seed
   (ritz0 today; B5, #5073, replaces it with the published seed's key),
-  `ritz1/src`, `ritz1/runtime`, its build recipe, `ritzlib`, the runtime
-  shims, rllvm/razm/rld, `requirements.lock`, the top Makefile's
+  `ritz1/src`, `ritz1/runtime`, its build recipe, `ritzlib`, the symbol
+  anchor `cas.py` (what a private fn's name hashes), the runtime shims,
+  rllvm/razm/rld, `requirements.lock`, the top Makefile's
   `ritz1-bootstrap` target, and the builder's compile recipe. A gate or CI
   that has `toolchain-<key>` published fetches it and runs no bootstrap
   (AGAST #5072); a harland or docs edit does not move this key.
@@ -87,6 +88,10 @@ import stage_tree  # noqa: E402
 # the top Makefile owns the `ritz1-bootstrap` target the Dockerfile RUNs.
 TOOLCHAIN_ROOTS = (
     "projects/ritz/ritz0",
+    # The symbol anchor ritz0 compiles into a private fn's name
+    # (symbol_file_key -> cas.file_anchor): a change here renames the
+    # symbols of every object the compiler build emits (AGAST #5211).
+    "projects/ritz/cas.py",
     "projects/ritz/ritz1/src",
     "projects/ritz/ritz1/runtime",
     "projects/ritz/ritz1/Makefile",

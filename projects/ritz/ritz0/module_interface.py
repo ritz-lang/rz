@@ -110,9 +110,12 @@ def symbol_file_key(path: str) -> str:
 
     cas.file_anchor's key: `pkg/<name>/<path>` below the nearest directory
     holding a `ritz-package.toml` (an installed package, AGAST #4863), the
-    path below the nearest one holding a `.git` (a checkout or a worktree),
-    whichever is nearer, else the resolved absolute path.  Two worktrees, or
-    two installs of a package, therefore name a file's private fns alike, so
+    path below the nearest one holding a `.git` (a checkout or a worktree)
+    or `rz.toml` (a workspace root, which the builder image's `git archive`
+    has and a checkout's `.git` stands for), whichever is nearer, else the
+    resolved absolute path.  Two worktrees, two installs of a package, or
+    the builder image and a checkout therefore name a file's private fns
+    alike, so
     the artifact store, which keys such a module by the same name, may serve
     one's object to the other, and a package's prebuilt archive defines the
     symbols an importer's generic instances call.  A file outside both keeps

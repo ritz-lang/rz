@@ -63,6 +63,7 @@ def _commit(repo: Path, changes: dict[str, str], message: str) -> str:
 # buddhafinger, which nothing depends on.
 _BASE = {
     "projects/ritz/ritz0/lexer.py": "# ritz0 v1\n",
+    "projects/ritz/cas.py": "# symbol anchor v1\n",
     "projects/ritz/ritz1/src/main.ritz": "// ritz1 v1\n",
     "projects/ritz/requirements.lock": "llvmlite==1\n",
     "projects/ritz/Makefile": "ritz1-bootstrap:\n\t@echo v1\n",
@@ -260,6 +261,7 @@ def test_toolchain_key_ignores_a_docs_edit(repo):
     ("projects/ritz/ritz1/src/main.ritz", "// ritz1 v2\n"),
     ("projects/ritz/runtime/ritz_start.ll", "; shim v2\n"),
     ("projects/ritz/ritz0/lexer.py", "# ritz0 v2\n"),
+    ("projects/ritz/cas.py", "# symbol anchor v2\n"),
     ("projects/ritz/requirements.lock", "llvmlite==2\n"),
     ("projects/ritz/Makefile", "ritz1-bootstrap:\n\t@echo v2\n"),
     ("projects/builder/Dockerfile", "FROM scratch\n# v2\n"),
