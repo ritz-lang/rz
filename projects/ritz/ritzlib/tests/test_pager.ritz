@@ -1,0 +1,98 @@
+# ritzlib.pager: our stdout sent through a pager program.
+#
+# The harness has no terminal, so the tests use Pager.spawn, the forced form
+# that skips the terminal policy. `cat` echoes what we print back to the
+# capture pipe; `true` exits before reading, so the writer must see EPIPE
+# (with SIGPIPE ignored) instead of dying on the signal. Each body runs under
+# testlib's capture: a forked child with stdout and stderr on pipes.
+
+import ritzlib.fd
+import ritzlib.errno
+import ritzlib.io
+import ritzlib.pager
+import ritzlib.span
+import ritzlib.testlib
+
+const E_INVAL: i32 = 22
+
+# Print through a forced `cat` pager, pty-less: the bytes come back out of
+# the pager's stdout, which is this child's capture pipe.
+fn cat_pager_body() -> i32
+    match Pager.spawn("cat")
+        Ok(p) =>
+            var pager: Pager = p
+            if not pager.active()
+                return 2
+            prints("hello pager\n")
+            # dropped here: EOF to cat, wait, and our stdout is restored
+        Err(_) =>
+            return 1
+    # after the drop: straight to the capture pipe, not into cat
+    prints("after pager\n")
+    0
+
+[[test]]
+fn test_pager_cat_into_a_pipe_reaches_its_output() -> i32
+    match capture(cat_pager_body)
+        Ok(c) =>
+            assert c.status.success()
+            assert buf_eq(c.output(), span_from_strview("hello pager\nafter pager\n"))
+        Err(_) =>
+            assert false, "fork"
+    0
+
+# The pager has gone before we write: the writes fail with EPIPE and the
+# process survives, rather than dying on SIGPIPE. A 4096-byte block into a
+# pipe nobody reads fails at once; the loop tolerates the pipe being drained
+# before `true` exits.
+fn early_exit_body() -> i32
+    match Pager.spawn("true")
+        Ok(p) =>
+            var pager: Pager = p
+            var out: Fd = fd_stdout()
+            var buf: [4096]u8
+            let block: Span<u8> = span_from_ptr<u8>(@buf[0], 4096)
+            for _ in 0..1000
+                match out.write_all(block)
+                    Ok(_) => pass
+                    Err(e) => match e
+                        Pipe => return 0
+                        _ => return 2
+            return 3
+        Err(_) =>
+            return 1
+
+[[test]]
+fn test_pager_writer_sees_a_broken_pipe_when_the_pager_exits() -> i32
+    match capture(early_exit_body)
+        Ok(c) =>
+            assert c.status.success()
+        Err(_) =>
+            assert false, "fork"
+    0
+
+[[test]]
+fn test_start_declines_a_command_that_cannot_page() -> i32
+    match Pager.start("cat")
+        Ok(p) =>
+            var cat_pager: Pager = p
+            assert not cat_pager.active()
+        Err(_) =>
+            assert false, "start cat"
+    match Pager.start("   ")
+        Ok(p) =>
+            var empty_pager: Pager = p
+            assert not empty_pager.active()
+        Err(_) =>
+            assert false, "start empty"
+    0
+
+[[test]]
+fn test_spawn_with_an_empty_command_is_invalid() -> i32
+    match Pager.spawn("")
+        Ok(p) =>
+            var pager: Pager = p
+            assert false, "an empty pager command starts nothing"
+        Err(e) =>
+            assert e.code() == E_INVAL
+    0
