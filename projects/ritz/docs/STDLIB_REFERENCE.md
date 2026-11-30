@@ -5702,7 +5702,10 @@ strict and `Err`s on a lone surrogate, `utf16_to_string_lossy` writes U+FFFD
 instead. `utf16_to_wtf8` and `wtf8_to_utf16` round-trip every `[u16]`
 losslessly, and `wtf8_concat` joins a high surrogate ending one string with a
 low surrogate starting the next into one code point. `utf16_len(text)` counts
-the units UTF-8 text occupies without allocating.
+the units UTF-8 text occupies without allocating; `utf16_col(text, byte)`
+counts the units before a byte offset and `byte_col(text, units)` finds the
+byte offset of a UTF-16 column (a column inside a surrogate pair is the code
+point's start; either past the end is the text's end).
 
 ```ritz
 import ritzlib.gvec
@@ -5713,6 +5716,8 @@ import ritzlib.utf16
 fn test_utf16_example() -> i32
     let units = utf8_to_utf16("𝄞")
     assert units.len() == 2 and utf16_len("𝄞") == 2
+    assert utf16_col("a😀b", 5) == 3
+    assert byte_col("a😀b", 2) == 1
     let wire = utf16_to_wtf8(span_from_vec<u16>(@units))
     assert wire.len() == 4
     match utf16_to_string(span_from_vec<u16>(@units))
