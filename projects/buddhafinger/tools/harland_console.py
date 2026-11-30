@@ -424,13 +424,16 @@ def first(con: Console, timeout: float) -> int:
 VAR_FILES = ["notes.txt", "empty.txt", "kill-before-write.txt", "kill-after-write.txt", "hl.ritz"]
 
 
-# The left pane is a quarter of an 80-column screen, and at least 16.
-TREE_PANE = 20
+def tree_pane(ed: Editor) -> int:
+    """The :Files tree's width, as editor.ritz's tree_cols gives it: a third
+    of the screen, at least 20 columns, and never so wide the buffer pane
+    has none left."""
+    return min(max(20, ed.scr.cols // 3), ed.scr.cols - 8)
 
 
 def tree_label(ed: Editor, row: int) -> str:
     """The file-tree text of one screen row, without the editor pane."""
-    return ed.scr.row(row)[:TREE_PANE].rstrip()
+    return ed.scr.row(row)[:tree_pane(ed)].rstrip()
 
 
 def tree_selected(ed: Editor) -> str:

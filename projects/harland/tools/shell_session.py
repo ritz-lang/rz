@@ -101,11 +101,19 @@ def _lines(out: bytes) -> list[str]:
     return [ln.strip() for ln in text.split("\n")[1:]]
 
 
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+
+
 def _listing(lines: list[str]) -> list[str]:
-    # Non-empty lines only. No kernel line is filtered: a command's output
-    # must be its own (the kernel's mmap/munmap success logs were dropped
-    # for this).
-    return [line for line in lines if line]
+    # Non-empty lines only, with the console's colour escapes removed: ls
+    # colours when its stdout is a terminal, and the serial console is one.
+    # No kernel line is filtered: a command's output must be its own.
+    return [ANSI.sub("", line) for line in lines if line]
+
+
+def _entries(lines: list[str]) -> set[str]:
+    """A listing's names as a set, without ls's dot entries or a trailing /."""
+    return {ln.rstrip("/") for ln in lines if ln not in ("./", "../")}
 
 
 def _trailing_int(lines: list[str]) -> int | None:
@@ -149,7 +157,8 @@ PATH_SESSION = [
     ("./cat ./../etc//hostname", "rzsh runs ./cat, which opens a path with `.`, `..` and `//`",
      _only("harland")),
     ("ls ..", "lists the parent directory",
-     lambda ls: all(name in " ".join(_listing(ls)).split() for name in ("bin", "etc"))),
+     lambda ls: all(name in _entries(" ".join(_listing(ls)).split())
+                    for name in ("bin", "etc"))),
     ("cd ../etc", "cd follows `..` then a name", _no_error("cd:")),
     ("pwd", "the cwd is /etc", _only("/etc")),
     ("cd nowhere", "cd to a missing relative directory fails",
@@ -177,15 +186,17 @@ SESSION = [
      lambda ls: all(name in " ".join(_listing(ls)).split() for name in ("cat", "init", "rzsh"))
      and any(len(line.split()) > 1 for line in _listing(ls))),
     ("ls -1", "lists /bin one name per line in sorted order",
-     lambda ls: all(name in ls for name in ("cat", "init", "rzsh"))
-     and _listing(ls) == sorted(_listing(ls))),
+     lambda ls: all(name in _listing(ls) for name in ("cat", "init", "rzsh"))
+     and [ln for ln in _listing(ls) if ln not in ("./", "../")]
+     == sorted(ln for ln in _listing(ls) if ln not in ("./", "../"))),
     # The standalone /bin/ls (AGAST #5093), a spawned program, not the
     # builtin: its -l long format and -a dot entries on a real image.
     ("/bin/ls -l /bin", "the standalone /bin/ls -l lists /bin in long format",
      lambda ls: any("rzsh" in line and (line.startswith("-") or line.startswith("d"))
                     and len(line.split()) >= 6 for line in _listing(ls))),
     ("/bin/ls -a /tmp", "the standalone /bin/ls -a shows . and ..",
-     lambda ls: {".", ".."}.issubset(set(" ".join(_listing(ls)).split()))),
+     lambda ls: {".", ".."}.issubset(
+         {tok.rstrip("/") for tok in " ".join(_listing(ls)).split()})),
     ("cd /", "returns to the root directory",
      lambda ls: not any(line.startswith("cd:") for line in ls)),
     ("cat /etc/motd", "/bin/cat (a spawned program) prints /etc/motd",
@@ -213,7 +224,7 @@ SESSION = [
     ("mkdir child", "creates a directory relative to the inherited cwd",
      lambda ls: not any(line.startswith("mkdir:") for line in ls)),
     ("ls -1 /shell-fs-test", "lists the new child directory",
-     lambda ls: "child" in ls),
+     lambda ls: any(tok.rstrip("/") == "child" for tok in _listing(ls))),
     ("cd /", "returns to the root directory",
      lambda ls: not any(line.startswith("cd:") for line in ls)),
 ] + PATH_SESSION + [
@@ -578,12 +589,12 @@ def net_session(con: "Console", host: HostUdp, timeout: float) -> int:
     # the kernel forwards one LIST request and parses its children.
     con.type_line("ls -1 /sys/net")
     out = con.expect(PROMPT, timeout)
-    entries = set(_listing(_lines(out[: -len(PROMPT)]))) if out is not None else set()
+    entries = _entries(_listing(_lines(out[: -len(PROMPT)]))) if out is not None else set()
     fails += _ok(entries == {"eth0", "arp", "sockets", "tcp"},
                  "`ls -1 /sys/net` lists eth0, arp, sockets and tcp", out)
     con.type_line("ls -1 /sys/net/eth0")
     out = con.expect(PROMPT, timeout)
-    entries = set(_listing(_lines(out[: -len(PROMPT)]))) if out is not None else set()
+    entries = _entries(_listing(_lines(out[: -len(PROMPT)]))) if out is not None else set()
     fails += _ok(entries == {"addr", "mac", "rx_packets", "tx_packets", "rx_bytes", "tx_bytes", "drops"},
                  "`ls -1 /sys/net/eth0` lists the interface's files", out)
 

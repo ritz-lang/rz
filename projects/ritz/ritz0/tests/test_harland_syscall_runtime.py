@@ -294,7 +294,8 @@ def test_sys_open_handler_calls_sys_open_without_the_old_workaround():
     code = _code(_area("process"))
     body = _body(code, "sys_open_handler")
     assert "cap_process_has(pid, CAP_TYPE_NAMESPACE, CAP_RIGHT_READ)" in body, body
-    assert re.search(r"return sys_open\(rdi as \*u8, rsi, flags, r10 as u32\)", body), body
+    assert "user_path(rdi, rsi, @path_buf)" in body, body
+    assert re.search(r"return sys_open\(path\.ptr, path\.len as u64, flags, r10 as u32\)", body), body
     assert "saved_child_pid" not in body and "saved_has_parent" not in body, body
     assert "WORKAROUND" not in _area("process").read_text()
 

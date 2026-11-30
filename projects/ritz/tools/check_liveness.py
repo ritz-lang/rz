@@ -94,9 +94,6 @@ RITZLIB_ALLOWLIST = {
     "rc.ritz": "Rc/Weak shared ownership for Deckard's shared pack mappings, "
                "interpreter host objects and Tempest/iris parent back-links "
                "(AGAST #5247); its first production importer lands with them",
-    "intern.ritz": "the string interner for z8 identifiers and Rythoz names "
-                   "(AGAST #5206, epic #5183); its first production importer "
-                   "lands with z8",
     "deque.ritz": "VecDeque, the growable double-ended queue (epic #5183); its "
                   "first production importers are z8's job and microtask queues "
                   "and Deckard's breadth-first history walks",
