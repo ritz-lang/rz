@@ -1,0 +1,228 @@
+# proto/pktline: git's pkt-line framing, a sans-IO codec.
+#
+# A pkt-line is a four-hex-digit length that counts its own four bytes,
+# followed by that many minus four bytes of payload. `0000` flushes, `0001`
+# delimits and `0002` ends a response (protocol v2); `0003` is reserved and
+# `0004` is a valid empty data packet. `PktReader` is fed arbitrary chunks and
+# yields one `Packet` at a time, or `NeedMore`; every declared length is
+# checked against MAX_PKT_LEN before it is indexed. A `Data` packet views the
+# reader's buffer, so it stays valid only until the next call on the reader.
+# side-band-64k puts a band byte (1 data, 2 progress, 3 fatal) at the front of
+# each data payload; `demux` routes it.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+const HEADER_LEN: i64 = 4
+const MAX_PKT_LEN: i64 = 65520
+const MAX_PAYLOAD: i64 = MAX_PKT_LEN - HEADER_LEN
+const LF: u8 = 10
+const BAND_DATA: u8 = 1
+const BAND_PROGRESS: u8 = 2
+const BAND_FATAL: u8 = 3
+
+# Why a pkt-line did not decode. A framing error is terminal: the reader is
+# not advanced past it.
+pub enum PktError
+    BadLength               # 0003, the length the protocol reserves
+    TooLong(i64)            # a declared length above MAX_PKT_LEN
+    NonHex                  # a header byte that is not a hex digit
+    Truncated               # the input ended inside a packet
+
+impl PktError
+    # One description per variant, for a command's error output.
+    pub fn describe(self: PktError) -> String
+        var out: String = string_new()
+        match self
+            BadLength => format_into(@&out, "pkt-line length 0003 is reserved")
+            TooLong(n) => format_into(@&out, "pkt-line length {n} exceeds {MAX_PKT_LEN}")
+            NonHex => format_into(@&out, "pkt-line length is not four hex digits")
+            Truncated => format_into(@&out, "input ended inside a pkt-line")
+        out
+
+# One decoded pkt-line.
+pub enum Packet
+    Data([u8])              # a data packet; views the reader's buffer
+    Flush                   # 0000
+    Delim                   # 0001
+    ResponseEnd             # 0002
+    NeedMore                # no complete packet yet; feed more bytes
+
+# An incremental pkt-line decoder over a growable buffer. Bytes already handed
+# out are dropped on the next `feed`, so a long stream keeps only its tail.
+pub struct PktReader
+    buf: Vec<u8>            # from `at` onward, bytes fed but not yet handed out
+    at: i64                 # start of the next packet in `buf`
+    ended: bool             # the caller will feed no more bytes
+
+impl PktReader
+    # A decoder with an empty buffer.
+    pub fn new() -> PktReader
+        PktReader { buf: vec_new<u8>(), at: 0, ended: false }
+
+    # Append a chunk. Call it only once the last `next` reported NeedMore, so
+    # no earlier Data view is still in use.
+    pub fn feed(self: @&PktReader, bytes: [u8])
+        self.compact()
+        self.buf.push_span(bytes)
+
+    # No more bytes will be fed: a packet cut short is now Truncated, not
+    # NeedMore.
+    pub fn finish(self: @&PktReader)
+        self.ended = true
+
+    # The bytes buffered but not yet handed out.
+    pub fn buffered(self: @PktReader) -> i64
+        self.buf.len - self.at
+
+    # The bytes the buffer holds, consumed ones included until the next `feed`
+    # reclaims them; under feed-then-drain streaming it stays bounded.
+    pub fn retained(self: @PktReader) -> i64
+        self.buf.len
+
+    # The next packet, NeedMore when the buffer holds no complete one, or why
+    # the framing is bad. A Data packet's view is valid until the next call.
+    pub fn next(self: @&PktReader) -> Result<Packet, PktError>
+        let available: i64 = self.buffered()
+        if available < HEADER_LEN
+            if self.ended and available > 0
+                return Err(PktError.Truncated)
+            return Ok(Packet.NeedMore)
+        let view: [u8] = self.buf.as_view().as_bytes()
+        let header: [u8] = view.slice(self.at, self.at + HEADER_LEN)
+        let declared: i64 = parse_length(header)?
+        if declared == 0
+            self.at += HEADER_LEN
+            return Ok(Packet.Flush)
+        if declared == 1
+            self.at += HEADER_LEN
+            return Ok(Packet.Delim)
+        if declared == 2
+            self.at += HEADER_LEN
+            return Ok(Packet.ResponseEnd)
+        if declared == 3
+            self.at += HEADER_LEN
+            return Err(PktError.BadLength)
+        if declared > MAX_PKT_LEN
+            return Err(PktError.TooLong(declared))
+        if declared > available
+            if self.ended
+                return Err(PktError.Truncated)
+            return Ok(Packet.NeedMore)
+        let payload: [u8] = view.slice(self.at + HEADER_LEN, self.at + declared)
+        self.at += declared
+        Ok(Packet.Data(payload))
+
+    # Move the unconsumed tail to the front and reset the cursor. Only called
+    # from `feed`, when every earlier Data view has been used.
+    fn compact(self: @&PktReader)
+        if self.at == 0
+            return
+        let remaining: i64 = self.buf.len - self.at
+        if remaining > 0
+            shift_front(self.buf.as_view().as_bytes(), self.at)
+        self.buf.truncate(remaining)
+        self.at = 0
+
+# The length the four header bytes spell.
+fn parse_length(header: [u8]) -> Result<i64, PktError>
+    var length: i64 = 0
+    for i in 0..HEADER_LEN
+        let digit: u8 = match hex_value(header[i])
+            Some(d) => d
+            None => return Err(PktError.NonHex)
+        length = length * 16 + (digit as i64)
+    Ok(length)
+
+# The value of a hex digit, or None for any other byte.
+fn hex_value(c: u8) -> Option<u8>
+    if c >= '0' and c <= '9'
+        return Some(c - '0')
+    if c >= 'a' and c <= 'f'
+        return Some(c - 'a' + 10)
+    if c >= 'A' and c <= 'F'
+        return Some(c - 'A' + 10)
+    None
+
+# Move `bytes[from..]` down to `bytes[0..]`; the two runs overlap.
+fn shift_front(bytes: [u8], from: i64)
+    let moving: [u8] = bytes.slice(from, bytes.len)
+    bytes.slice(0, bytes.len - from).copy_from(moving)
+
+# Append a data packet carrying `payload`, or TooLong when it cannot fit.
+pub fn write_data(out: @&Vec<u8>, payload: [u8]) -> Result<(), PktError>
+    if payload.len > MAX_PAYLOAD
+        return Err(PktError.TooLong(payload.len + HEADER_LEN))
+    write_length(out, payload.len + HEADER_LEN)
+    out.push_span(payload)
+    Ok(())
+
+# Append a flush-pkt (`0000`).
+pub fn write_flush(out: @&Vec<u8>)
+    write_length(out, 0)
+
+# Append a delim-pkt (`0001`).
+pub fn write_delim(out: @&Vec<u8>)
+    write_length(out, 1)
+
+# Append a response-end-pkt (`0002`).
+pub fn write_response_end(out: @&Vec<u8>)
+    write_length(out, 2)
+
+# The four lowercase hex digits of `length`, which is below MAX_PKT_LEN.
+fn write_length(out: @&Vec<u8>, length: i64)
+    out.push(hex_digit((length >> 12) & 15))
+    out.push(hex_digit((length >> 8) & 15))
+    out.push(hex_digit((length >> 4) & 15))
+    out.push(hex_digit(length & 15))
+
+# The lowercase hex byte for a value in 0..16.
+fn hex_digit(n: i64) -> u8
+    if n < 10
+        '0' + (n as u8)
+    else
+        'a' + ((n - 10) as u8)
+
+# One side-band channel's bytes, demultiplexed from a Data payload.
+pub enum Sideband
+    Data([u8])              # band 1: pack or command data
+    Progress([u8])          # band 2: progress text
+    Fatal([u8])             # band 3: the server's fatal message
+
+# Why a side-band payload could not be routed.
+pub enum SidebandError
+    Empty                   # a Data packet with no band byte
+    BadBand(u8)             # a first byte that is not 1, 2 or 3
+
+impl SidebandError
+    # One description per variant, for a command's error output.
+    pub fn describe(self: SidebandError) -> String
+        var out: String = string_new()
+        match self
+            Empty => format_into(@&out, "side-band packet has no band byte")
+            BadBand(band) => format_into(@&out, "side-band byte {band} is not 1, 2 or 3")
+        out
+
+# Route a side-band frame by its first byte, the band, keeping the rest.
+pub fn demux(payload: [u8]) -> Result<Sideband, SidebandError>
+    if payload.len == 0
+        return Err(SidebandError.Empty)
+    let band: u8 = payload[0]
+    let rest: [u8] = payload.slice(1, payload.len)
+    if band == BAND_DATA
+        return Ok(Sideband.Data(rest))
+    if band == BAND_PROGRESS
+        return Ok(Sideband.Progress(rest))
+    if band == BAND_FATAL
+        return Ok(Sideband.Fatal(rest))
+    Err(SidebandError.BadBand(band))
+
+# `payload` without one trailing LF, as git's packet_read_line returns a line.
+pub fn strip_line_end(payload: [u8]) -> [u8]
+    if payload.len > 0 and payload[payload.len - 1] == LF
+        return payload.slice(0, payload.len - 1)
+    payload

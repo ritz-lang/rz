@@ -325,7 +325,7 @@ pub enum PktError
     TooLong(i64)
     BadHex
 
-pub enum Pkt
+pub enum Packet
     Flush
     Delim
     ResponseEnd
@@ -338,7 +338,7 @@ pub struct PktReader
 
 impl PktReader
     pub fn feed(self: @&PktReader, bytes: [u8])
-    pub fn next(self: @&PktReader) -> Result<Pkt, PktError>
+    pub fn next(self: @&PktReader) -> Result<Packet, PktError>
 ```
 
 `NeedMore` is normal and not an error; a length above `MAX_PKT_LEN` or a

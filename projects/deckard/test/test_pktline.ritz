@@ -1,0 +1,362 @@
+# test/test_pktline.ritz - git's pkt-line framing (lib/proto/pktline).
+#
+# The vectors follow gitprotocol-common: a data packet's four hex digits count
+# the four header bytes too; `0000`/`0001`/`0002` are flush/delim/response-end,
+# `0003` is reserved and `0004` is an empty data packet. The decoder is fed one
+# stream split at every byte boundary and must produce the same packets each
+# way.
+
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.result { Result }
+import ritzlib.span
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { buf_eq }
+
+import lib.proto.pktline { Packet, PktError, PktReader, Sideband, SidebandError }
+import lib.proto.pktline { demux, strip_line_end }
+import lib.proto.pktline { write_data, write_delim, write_flush, write_response_end }
+
+const PACKET_MAX: i64 = 65520
+const PAYLOAD_MAX: i64 = 65516
+
+# The last packet `next` yields from `wire`, described: `flush`, `delim`,
+# `response-end`, `data:<payload>`, `need-more`, or `error`.
+fn first(wire: [u8]) -> String
+    var reader = PktReader.new()
+    reader.feed(wire)
+    reader.finish()
+    var out: String = string_new()
+    match reader.next()
+        Ok(pkt) =>
+            match pkt
+                Flush => out.push_str("flush")
+                Delim => out.push_str("delim")
+                ResponseEnd => out.push_str("response-end")
+                NeedMore => out.push_str("need-more")
+                Data(payload) =>
+                    out.push_str("data:")
+                    out.push_span(payload)
+        Err(_) => out.push_str("error")
+    out
+
+# The framing error `wire` yields once the input has ended, by kind, or
+# `none` when it yields a packet instead.
+fn error_tag(wire: [u8]) -> String
+    var reader = PktReader.new()
+    reader.feed(wire)
+    reader.finish()
+    var out: String = string_new()
+    match reader.next()
+        Ok(_) => out.push_str("none")
+        Err(e) =>
+            match e
+                BadLength => out.push_str("bad-length")
+                TooLong(_) => out.push_str("too-long")
+                NonHex => out.push_str("non-hex")
+                Truncated => out.push_str("truncated")
+    out
+
+# Every packet `reader` yields, one line each, for comparing whole streams.
+[[test_helper]]
+fn describe_all(reader: @&PktReader) -> String
+    var out: String = string_new()
+    loop
+        match reader.next()
+            Ok(pkt) =>
+                match pkt
+                    Flush =>
+                        out.push_str("flush")
+                        out.push('\n')
+                    Delim =>
+                        out.push_str("delim")
+                        out.push('\n')
+                    ResponseEnd =>
+                        out.push_str("response-end")
+                        out.push('\n')
+                    Data(payload) =>
+                        out.push_str("data:")
+                        out.push_span(payload)
+                        out.push('\n')
+                    NeedMore =>
+                        break
+            Err(_) =>
+                assert false, "the wire is well formed"
+                break
+    out
+
+[[test]]
+fn test_packet_decodes_the_control_packets() -> i32
+    assert first("0000").as_view().eq("flush"), "0000 is a flush"
+    assert first("0001").as_view().eq("delim"), "0001 is a delim"
+    assert first("0002").as_view().eq("response-end"), "0002 is response-end"
+    0
+
+[[test]]
+fn test_packet_decodes_data_packets() -> i32
+    assert first("0004").as_view().eq("data:"), "0004 is an empty data packet"
+    assert first("0006a\n").as_view().eq("data:a\n"), "the payload keeps its newline"
+    assert first("0009hello").as_view().eq("data:hello"), "five payload bytes"
+    assert first("000Aabcdef").as_view().eq("data:abcdef"), "uppercase hex is a length"
+    0
+
+[[test]]
+fn test_packet_waits_for_the_rest_of_a_packet() -> i32
+    var reader = PktReader.new()
+    reader.feed("00")
+    assert need_more(@&reader), "two header bytes"
+    reader.feed("06")
+    assert need_more(@&reader), "a header that promises two payload bytes"
+    reader.feed("a")
+    assert need_more(@&reader), "one payload byte short"
+    reader.feed("\n")
+    match reader.next()
+        Ok(pkt) =>
+            match pkt
+                Data(payload) =>
+                    assert buf_eq(payload, "a\n"), "the two payload bytes"
+                _ =>
+                    assert false, "a complete packet is data"
+        Err(_) =>
+            assert false, "a complete packet decodes"
+    0
+
+# True when the reader's next packet is NeedMore.
+fn need_more(reader: @&PktReader) -> bool
+    match reader.next()
+        Ok(pkt) =>
+            match pkt
+                NeedMore => true
+                _ => false
+        Err(_) => false
+
+[[test]]
+fn test_packet_empty_finished_stream_ends_cleanly() -> i32
+    var reader = PktReader.new()
+    reader.finish()
+    assert need_more(@&reader), "no bytes and no more to come is NeedMore, not an error"
+    0
+
+[[test]]
+fn test_packet_rejects_bad_framing() -> i32
+    assert error_tag("0003").as_view().eq("bad-length"), "0003 is reserved"
+    assert error_tag("00g0").as_view().eq("non-hex"), "g is not a hex digit"
+    assert error_tag("zzzz").as_view().eq("non-hex"), "z is not a hex digit"
+    assert error_tag("fff1").as_view().eq("too-long"), "65521 is above the maximum"
+    assert error_tag("ffff").as_view().eq("too-long"), "65535 is above the maximum"
+    assert error_tag("0000").as_view().eq("none"), "a flush is not an error"
+    0
+
+[[test]]
+fn test_packet_truncated_at_eof() -> i32
+    assert error_tag("00").as_view().eq("truncated"), "half a header"
+    assert error_tag("0006").as_view().eq("truncated"), "a header with no payload"
+    assert error_tag("0006a").as_view().eq("truncated"), "a payload one byte short"
+    assert error_tag("").as_view().eq("none"), "an empty finished stream is clean"
+    0
+
+[[test]]
+fn test_packet_too_long_carries_the_declared_length() -> i32
+    var reader = PktReader.new()
+    reader.feed("fff1")
+    match reader.next()
+        Ok(_) =>
+            assert false, "65521 is above the maximum"
+        Err(e) =>
+            match e
+                TooLong(n) =>
+                    assert n == 65521, "the declared length"
+                _ =>
+                    assert false, "the reason is TooLong"
+    0
+
+[[test]]
+fn test_packet_decodes_split_at_every_boundary() -> i32
+    let wire: StrView = "0007abc00000004000100020009hello"
+    let expected: StrView = "data:abc\nflush\ndata:\ndelim\nresponse-end\ndata:hello\n"
+    let bytes: [u8] = wire.as_bytes()
+    for k in 0..=bytes.len
+        var reader = PktReader.new()
+        reader.feed(bytes.slice(0, k))
+        reader.feed(bytes.slice(k, bytes.len))
+        reader.finish()
+        assert describe_all(@&reader).as_view().eq(expected), "the same packets at every split"
+    var slow = PktReader.new()
+    for i in 0..bytes.len
+        slow.feed(bytes.slice(i, i + 1))
+    slow.finish()
+    assert describe_all(@&slow).as_view().eq(expected), "byte at a time"
+    0
+
+[[test]]
+fn test_packet_encoder_round_trips() -> i32
+    var wire: Vec<u8> = vec_new<u8>()
+    match write_data(@&wire, "hello")
+        Ok(_) =>
+            pass
+        Err(_) =>
+            assert false, "hello fits"
+    write_flush(@&wire)
+    write_delim(@&wire)
+    write_response_end(@&wire)
+    match write_data(@&wire, "")
+        Ok(_) =>
+            pass
+        Err(_) =>
+            assert false, "the empty payload fits"
+    let expected_wire: StrView = "0009hello0000000100020004"
+    assert buf_eq(wire.as_view().as_bytes(), expected_wire.as_bytes()), "the wire form"
+    var reader = PktReader.new()
+    reader.feed(wire.as_view().as_bytes())
+    reader.finish()
+    let decoded: String = describe_all(@&reader)
+    assert decoded.as_view().eq("data:hello\nflush\ndelim\nresponse-end\ndata:\n"), "round trip"
+    0
+
+[[test]]
+fn test_packet_handles_the_maximum_length() -> i32
+    let payload: Vec<u8> = vec_zeroed<u8>(PAYLOAD_MAX)
+    var wire: Vec<u8> = vec_new<u8>()
+    match write_data(@&wire, payload.as_view().as_bytes())
+        Ok(_) =>
+            pass
+        Err(_) =>
+            assert false, "65516 payload bytes fit"
+    assert wire.len == PACKET_MAX, "the header and payload are 65520 bytes"
+    var reader = PktReader.new()
+    reader.feed(wire.as_view().as_bytes())
+    reader.finish()
+    match reader.next()
+        Ok(pkt) =>
+            match pkt
+                Data(view) =>
+                    assert view.len == PAYLOAD_MAX, "the payload length"
+                _ =>
+                    assert false, "the maximum packet is data"
+        Err(_) =>
+            assert false, "the maximum packet decodes"
+    0
+
+[[test]]
+fn test_packet_encoder_rejects_one_byte_over_the_maximum() -> i32
+    let payload: Vec<u8> = vec_zeroed<u8>(PAYLOAD_MAX + 1)
+    var wire: Vec<u8> = vec_new<u8>()
+    match write_data(@&wire, payload.as_view().as_bytes())
+        Ok(_) =>
+            assert false, "65517 payload bytes do not fit"
+        Err(e) =>
+            match e
+                TooLong(n) =>
+                    assert n == PACKET_MAX + 1, "names the packet length"
+                _ =>
+                    assert false, "the reason is TooLong"
+    assert wire.len == 0, "a refused packet writes nothing"
+    0
+
+[[test]]
+fn test_reader_drops_consumed_bytes_on_feed() -> i32
+    var reader = PktReader.new()
+    reader.feed("0007abc")
+    match reader.next()
+        Ok(pkt) =>
+            match pkt
+                Data(payload) =>
+                    assert buf_eq(payload, "abc"), "the first packet"
+                _ =>
+                    assert false, "the first packet is data"
+        Err(_) =>
+            assert false, "the first packet decodes"
+    assert reader.buffered() == 0, "all of the first chunk was consumed"
+    reader.feed("0005x")
+    assert reader.retained() == 5, "the consumed chunk was reclaimed"
+    assert reader.buffered() == 5, "only the new chunk is pending"
+    match reader.next()
+        Ok(pkt) =>
+            match pkt
+                Data(payload) =>
+                    assert buf_eq(payload, "x"), "the second packet"
+                _ =>
+                    assert false, "the second packet is data"
+        Err(_) =>
+            assert false, "the second packet decodes"
+    0
+
+[[test]]
+fn test_strip_line_end_removes_one_trailing_lf() -> i32
+    assert buf_eq(strip_line_end("abc\n"), "abc"), "one LF goes"
+    assert buf_eq(strip_line_end("abc"), "abc"), "no LF to remove"
+    assert buf_eq(strip_line_end("abc\n\n"), "abc\n"), "only one LF goes"
+    assert buf_eq(strip_line_end(""), ""), "the empty payload"
+    0
+
+[[test]]
+fn test_demux_routes_the_three_bands() -> i32
+    match demux("\x01pack")
+        Ok(channel) =>
+            match channel
+                Data(body) =>
+                    assert buf_eq(body, "pack"), "band 1 is data"
+                _ =>
+                    assert false, "band 1 is data"
+        Err(_) =>
+            assert false, "band 1 routes"
+    match demux("\x02working")
+        Ok(channel) =>
+            match channel
+                Progress(body) =>
+                    assert buf_eq(body, "working"), "band 2 is progress"
+                _ =>
+                    assert false, "band 2 is progress"
+        Err(_) =>
+            assert false, "band 2 routes"
+    match demux("\x03fatal")
+        Ok(channel) =>
+            match channel
+                Fatal(body) =>
+                    assert buf_eq(body, "fatal"), "band 3 is fatal"
+                _ =>
+                    assert false, "band 3 is fatal"
+        Err(_) =>
+            assert false, "band 3 routes"
+    0
+
+[[test]]
+fn test_demux_rejects_a_missing_or_unknown_band() -> i32
+    match demux("")
+        Ok(_) =>
+            assert false, "no band byte is an error"
+        Err(e) =>
+            match e
+                Empty =>
+                    pass
+                _ =>
+                    assert false, "the reason is Empty"
+    match demux("\x00x")
+        Ok(_) =>
+            assert false, "band 0 is not a channel"
+        Err(e) =>
+            match e
+                BadBand(band) =>
+                    assert band == 0, "names the band"
+                _ =>
+                    assert false, "the reason is BadBand"
+    match demux("\x04x")
+        Ok(_) =>
+            assert false, "band 4 is not a channel"
+        Err(e) =>
+            match e
+                BadBand(band) =>
+                    assert band == 4, "names the band"
+                _ =>
+                    assert false, "the reason is BadBand"
+    0
+
+[[test]]
+fn test_errors_describe_their_cause() -> i32
+    assert PktError.BadLength.describe().as_view().contains("0003"), "names the reserved length"
+    assert PktError.NonHex.describe().as_view().contains("hex"), "names the hex problem"
+    assert PktError.TooLong(70000).describe().as_view().contains("70000"), "names the length"
+    assert PktError.Truncated.describe().as_view().contains("ended"), "names the truncation"
+    assert SidebandError.Empty.describe().as_view().contains("band"), "names the missing band"
+    assert SidebandError.BadBand(7).describe().as_view().contains("7"), "names the band"
+    0
