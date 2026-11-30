@@ -1,0 +1,318 @@
+# Harland netstack: SNTP client (RFC 4330, RFC 5905 section 8)
+#
+# The pure half of the wall-clock service: one 48-byte NTP packet, the
+# rejection rules an SNTP client needs, the four-timestamp offset and delay,
+# and the NTP 32-bit-seconds era. The caller owns the clock and the entropy,
+# so the host tests drive it on a fake (`Clock`, `Rng`), and netd's
+# provider is the TSC and its xorshift.
+#
+# A request stamps the transmit timestamp with the local clock's seconds and
+# fresh random low bits (RFC 5905 section 9): the server echoes it as
+# originate, which is the only value that ties a reply to this request, and
+# the random bits make an off-path guess harder. Sixteen random fraction
+# bits perturb the send instant by under 16 us, far below the 128 ms step
+# threshold.
+#
+# A sample's server time is the reply's transmit timestamp, resolved into
+# the era nearest the local wall clock when there is one. With no wall clock
+# the era is unknown, so era 0 is used and the next fix steps the clock to
+# it. The offset and delay are 64-bit NTP fixed point differences (mod
+# 2^64, as the protocol intends), converted to nanoseconds with the seconds
+# and fraction parts kept apart so a clock that is years out cannot overflow
+# the conversion.
+
+import netstack.bytes { be32_get, be32_put }
+
+# The wire packet: a fixed 48 bytes, no options or extensions.
+pub const SNTP_PACKET_LEN: i64 = 48
+pub const SNTP_PORT: u16 = 123
+# The client's source port: just below the range an app's port-0 bind draws
+# from (netstack.app), so no automatic app port can shadow the service's.
+pub const SNTP_CLIENT_PORT: u16 = 49151
+
+# Seconds between the NTP epoch (1900-01-01) and the Unix epoch.
+pub const NTP_EPOCH_OFFSET_SECS: i64 = 2208988800
+# One NTP era, in seconds: the 32-bit seconds field.
+pub const NTP_ERA_SECS: i64 = 4294967296
+
+# First byte: LI 0 (no leap), VN 4 (SNTP v4), mode 3 (client).
+const CLIENT_FIRST_BYTE: u8 = 0x23
+const MODE_SERVER: u8 = 4
+const VERSION_SNTP_V3: u8 = 3
+const VERSION_SNTP_V4: u8 = 4
+const LEAP_UNSYNCHRONIZED: u8 = 3
+
+const OFF_ROOT_DELAY: i64 = 4
+const OFF_ROOT_DISPERSION: i64 = 8
+const OFF_REFERENCE_ID: i64 = 12
+const OFF_ORIGINATE: i64 = 24
+const OFF_RECEIVE: i64 = 32
+const OFF_TRANSMIT: i64 = 40
+
+const NS_PER_SEC: u64 = 1000000000
+
+# The transmit timestamp's low fraction bits are the anti-spoofing nonce.
+const TRANSMIT_KEEP_MASK: u64 = 0xFFFFFFFFFFFF0000
+const TRANSMIT_RANDOM_MASK: u64 = 0x000000000000FFFF
+
+# A clock further out than this is stepped; a smaller error is left alone
+# until a later sample crosses the threshold. Harland does not slew: the
+# kernel wall clock is the RTC base plus the TSC, whose drift over one poll
+# interval is far below the threshold.
+pub const SNTP_STEP_NS: i64 = 128000000
+
+# Why a reply is not usable. Every case names what the packet did.
+pub enum SntpError
+    Buffer                    # the request buffer is under SNTP_PACKET_LEN
+    Short                     # a reply under SNTP_PACKET_LEN bytes
+    Mode                      # not a server message (mode 4)
+    Version                   # not SNTP v3 or v4
+    Unsynchronized            # leap indicator 3: the server has no clock
+    KissOfDeath               # stratum 0
+    ZeroTransmit              # the server's transmit timestamp is zero
+    Originate                 # the reply does not echo this request
+    NoRequest                 # a reply with no outstanding request
+
+# Where the local clock comes from. netstack cannot import ritzlib, so the
+# caller brings it: netd reads the TSC and the kernel's wall clock.
+pub trait Clock
+    # Wall-clock nanoseconds since the Unix epoch, or None before a source
+    # has set it.
+    fn wall_ns(self: @Self) -> Option<u64>
+    # Monotonic nanoseconds from any epoch, used when there is no wall clock.
+    fn mono_ns(self: @Self) -> u64
+
+# Fresh entropy for the transmit timestamp's low bits.
+pub trait Rng
+    fn next_u64(self: @&Self) -> u64
+
+# A checked reply. The four timestamps are NTP 64-bit fixed point; the
+# fields a caller may report are copied out of the packet.
+pub struct SntpReply
+    stratum: u8
+    leap: u8
+    root_delay: u32
+    root_dispersion: u32
+    reference_id: u32
+    originate: u64
+    receive: u64
+    transmit: u64
+
+# One measured sample: the offset (server minus local at the midpoint), the
+# round-trip delay, and the server's transmit instant in Unix nanoseconds.
+pub struct SntpSample
+    offset_ns: i64
+    delay_ns: u64
+    server_unix_ns: u64
+    stratum: u8
+
+# What a sample says to do to CLOCK_REALTIME.
+pub enum SntpAction
+    Keep                      # within SNTP_STEP_NS: leave the clock
+    Step(u64)                 # set it to this Unix instant
+
+impl SntpSample
+    # The server's time at the instant the reply arrived: its transmit time
+    # plus the inbound half of the round trip.
+    pub fn instant_unix_ns(self: @SntpSample) -> u64
+        self.server_unix_ns + self.delay_ns / 2
+
+    # Whether this sample says to step CLOCK_REALTIME: always when no wall
+    # clock has been set, otherwise only when the server instant and the
+    # wall clock differ by more than SNTP_STEP_NS. Comparing instants, not
+    # the measured offset, keeps the decision right for a request stamped
+    # on the monotonic clock before the wall clock was known to the service.
+    pub fn action(self: @SntpSample, wall_ns: Option<u64>) -> SntpAction
+        match wall_ns
+            None => SntpAction.Step(self.instant_unix_ns())
+            Some(w) =>
+                let diff: i64 = (self.instant_unix_ns() as i64) - (w as i64)
+                if diff > SNTP_STEP_NS or diff < -SNTP_STEP_NS
+                    SntpAction.Step(self.instant_unix_ns())
+                else
+                    SntpAction.Keep
+
+# The timestamps one outstanding request remembers: the value the server
+# must echo, and which local clock (wall or monotonic) stamped it.
+struct Pending
+    transmit: u64
+    used_wall: bool
+
+pub struct SntpClient
+    pending: Option<Pending>
+
+impl SntpClient
+    pub fn new() -> SntpClient
+        SntpClient { pending: None }
+
+    # Whether a request is waiting for its reply.
+    pub fn outstanding(self: @SntpClient) -> bool
+        self.pending.is_some()
+
+    # Drop an unanswered request (its timeout).
+    pub fn forget(self: @&SntpClient)
+        self.pending = None
+
+# Stamp, write and remember one request in `out[0..48]`. Generic over the
+# caller's clock and entropy, so a method is not possible (no method type
+# parameters); the free function is the constructor's opposite half.
+pub fn sntp_start<C: Clock, R: Rng>(client: @&SntpClient, clock: @C, rng: @&R, out: [u8]) -> Result<(), SntpError>
+    let wall = clock.wall_ns()
+    let used_wall: bool = wall.is_some()
+    let local: u64 = match wall
+        Some(w) => w
+        None => clock.mono_ns()
+    let base: u64 = local_to_ntp(local, used_wall)
+    let transmit: u64 = (base & TRANSMIT_KEEP_MASK) | (rng.next_u64() & TRANSMIT_RANDOM_MASK)
+    request_write(out, transmit)?
+    client.pending = Some(Pending { transmit: transmit, used_wall: used_wall })
+    Ok(())
+
+# Check one reply against the outstanding request and measure it. A reply
+# that passes every check clears the request; a rejected one leaves it
+# outstanding, so a forged packet cannot cancel the real one.
+pub fn sntp_receive<C: Clock>(client: @&SntpClient, reply: [u8], clock: @C) -> Result<SntpSample, SntpError>
+    let pend: Pending = match client.pending
+        Some(p) => p
+        None => return Err(SntpError.NoRequest)
+    let msg: SntpReply = parse_reply(reply, pend.transmit)?
+    client.pending = None
+    # t4 must be on the same clock as the request's t1. The wall clock may
+    # have appeared since the send (the reply pass reads it once a request
+    # is outstanding), so use it only when the request was stamped with it;
+    # otherwise stay on the monotonic reading with no NTP epoch.
+    var local: u64 = clock.mono_ns()
+    var used_wall: bool = false
+    if pend.used_wall
+        match clock.wall_ns()
+            Some(w) =>
+                local = w
+                used_wall = true
+            None => pass
+    let t1: u64 = msg.originate
+    let t2: u64 = msg.receive
+    let t3: u64 = msg.transmit
+    let t4: u64 = local_to_ntp(local, used_wall)
+    let measured = offset_delay(t1, t2, t3, t4)
+    Ok(SntpSample {
+        offset_ns: measured.offset_ns,
+        delay_ns: measured.delay_ns,
+        server_unix_ns: ntp_unix_ns(t3, clock.wall_ns()),
+        stratum: msg.stratum,
+    })
+
+# Write a client request with `transmit` in the transmit field.
+pub fn request_write(out: [u8], transmit: u64) -> Result<(), SntpError>
+    if out.len < SNTP_PACKET_LEN
+        return Err(SntpError.Buffer)
+    for i in 0..SNTP_PACKET_LEN
+        out[i] = 0
+    out[0] = CLIENT_FIRST_BYTE
+    be32_put(out, OFF_TRANSMIT, (transmit >> 32) as u32)
+    be32_put(out, OFF_TRANSMIT + 4, (transmit & 0xFFFFFFFF) as u32)
+    Ok(())
+
+# One NTP timestamp: seconds in the upper half, fraction in the lower.
+fn reply_word(pkt: [u8], at: i64) -> u64
+    ((be32_get(pkt, at) as u64) << 32) | (be32_get(pkt, at + 4) as u64)
+
+# The reply's fixed fields, after the checks that make it a usable server
+# message. `expect_originate` is the transmit timestamp this client sent.
+pub fn parse_reply(pkt: [u8], expect_originate: u64) -> Result<SntpReply, SntpError>
+    if pkt.len < SNTP_PACKET_LEN
+        return Err(SntpError.Short)
+    let first: u8 = pkt[0]
+    let mode: u8 = first & 0x07
+    let version: u8 = (first >> 3) & 0x07
+    let leap: u8 = (first >> 6) & 0x03
+    if mode != MODE_SERVER
+        return Err(SntpError.Mode)
+    if version != VERSION_SNTP_V3 and version != VERSION_SNTP_V4
+        return Err(SntpError.Version)
+    if leap == LEAP_UNSYNCHRONIZED
+        return Err(SntpError.Unsynchronized)
+    if pkt[1] == 0
+        return Err(SntpError.KissOfDeath)
+    let originate: u64 = reply_word(pkt, OFF_ORIGINATE)
+    if originate != expect_originate
+        return Err(SntpError.Originate)
+    let transmit: u64 = reply_word(pkt, OFF_TRANSMIT)
+    if transmit == 0
+        return Err(SntpError.ZeroTransmit)
+    Ok(SntpReply {
+        stratum: pkt[1],
+        leap: leap,
+        root_delay: be32_get(pkt, OFF_ROOT_DELAY),
+        root_dispersion: be32_get(pkt, OFF_ROOT_DISPERSION),
+        reference_id: be32_get(pkt, OFF_REFERENCE_ID),
+        originate: originate,
+        receive: reply_word(pkt, OFF_RECEIVE),
+        transmit: transmit,
+    })
+
+# The four-timestamp measurement (RFC 5905 section 8): offset and delay in
+# nanoseconds. The differences wrap mod 2^64, the protocol's own arithmetic.
+pub struct SntpMeasurement
+    offset_ns: i64
+    delay_ns: u64
+
+pub fn offset_delay(t1: u64, t2: u64, t3: u64, t4: u64) -> SntpMeasurement
+    let a: u64 = t2 -% t1
+    let b: u64 = t3 -% t4
+    let c: u64 = t4 -% t1
+    let d: u64 = t3 -% t2
+    let sum: i64 = (a +% b) as i64
+    SntpMeasurement { offset_ns: fixed_to_ns(sum / 2), delay_ns: fixed_to_ns_unsigned(c -% d) }
+
+# A signed NTP fixed-point difference in nanoseconds. Seconds and fraction
+# are converted apart: a clock years out has an offset of billions of
+# seconds, which the product would overflow if it were converted whole.
+fn fixed_to_ns(fixed: i64) -> i64
+    let secs: i64 = fixed >> 32
+    let frac: i64 = fixed & 0xFFFFFFFF
+    secs * (NS_PER_SEC as i64) + ((frac * (NS_PER_SEC as i64)) >> 32)
+
+fn fixed_to_ns_unsigned(fixed: u64) -> u64
+    let secs: u64 = fixed >> 32
+    let frac: u64 = fixed & 0xFFFFFFFF
+    secs * NS_PER_SEC + ((frac * NS_PER_SEC) >> 32)
+
+# A local reading in NTP 64-bit fixed point. With `with_epoch` it is the
+# Unix clock rebased to 1900, so its differences from the server are the
+# real offset; without it, a monotonic reading, whose differences are still
+# the four-timestamp arithmetic's.
+fn local_to_ntp(ns: u64, with_epoch: bool) -> u64
+    var secs: u64 = ns / NS_PER_SEC
+    if with_epoch
+        secs = secs + (NTP_EPOCH_OFFSET_SECS as u64)
+    let rem: u64 = ns % NS_PER_SEC
+    let frac: u64 = (rem * 0x100000000) / NS_PER_SEC
+    ((secs & 0xFFFFFFFF) << 32) | frac
+
+# The Unix second an NTP 32-bit seconds field names, in the era nearest
+# `pivot_ns` (the local wall clock). With no pivot the era is unknown, so
+# era 0 is used: right until 2036, and the next fix corrects it.
+fn era_secs(raw: i64, pivot_ns: Option<u64>) -> i64
+    let converted: i64 = raw - NTP_EPOCH_OFFSET_SECS
+    match pivot_ns
+        Some(ns) =>
+            let pivot: i64 = (ns / NS_PER_SEC) as i64
+            let half: i64 = NTP_ERA_SECS / 2
+            var t: i64 = converted
+            while t < pivot - half
+                t += NTP_ERA_SECS
+            while t >= pivot + half
+                t -= NTP_ERA_SECS
+            t
+        None => converted
+
+# An NTP timestamp as Unix nanoseconds, its seconds resolved by era_secs.
+pub fn ntp_unix_ns(ts: u64, pivot_ns: Option<u64>) -> u64
+    let secs_raw: i64 = (ts >> 32) as i64
+    let frac: u64 = ts & 0xFFFFFFFF
+    let frac_ns: u64 = (frac * NS_PER_SEC) >> 32
+    let secs: i64 = era_secs(secs_raw, pivot_ns)
+    if secs < 0
+        return 0
+    (secs as u64) * NS_PER_SEC + frac_ns
+
