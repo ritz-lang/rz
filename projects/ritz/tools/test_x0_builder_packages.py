@@ -68,8 +68,8 @@ def test_each_package_is_a_minimal_bin_with_a_library_and_a_test(name, epic):
 
     readme = (pkg / "README.md").read_text()
     assert f"AGAST #{epic}" in readme, "the README names the package's epic"
-    assert not (pkg / "docs" / "DESIGN.md").exists(), (
-        "the K0/Y0/Z0 design rooms write docs/DESIGN.md, not this one")
+    assert (pkg / "docs" / "DESIGN.md").is_file(), (
+        "the package's K0/Y0/Z0 design doc is docs/DESIGN.md")
 
 
 @pytest.mark.unit
