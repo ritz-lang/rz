@@ -1,0 +1,136 @@
+# bcrypt_pbkdf.ritz - OpenBSD's bcrypt_pbkdf for passphrase-protected keys
+#
+# OpenSSH's openssh-key-v1 format encrypts a private key's payload with
+# AES-256-CTR under a 32-byte key and 16-byte IV that this function derives
+# from the passphrase, a salt and a round count. The construction is OpenBSD's
+# bcrypt_pbkdf: the password is hashed once with SHA-512, each block of output
+# is bcrypt's expensive EksBlowfish hash iterated `rounds` times, and the
+# output bytes are scattered across blocks so that assembling any subkey costs
+# the whole derivation. The reference is lib/libutil/bcrypt_pbkdf.c in OpenBSD.
+
+import ritzlib.span
+import ritzlib.strview
+
+import blowfish
+import crypto_error
+import sha512
+
+const OUTPUT_WORDS: i64 = 8
+const WORD_BYTES: i64 = 4
+const OUTPUT_BYTES: i64 = 32
+const EXPANSION_ROUNDS: i64 = 64
+# OpenBSD's output cap: at most OUTPUT_BYTES squared, 1024 bytes.
+const MAX_OUTPUT: i64 = OUTPUT_BYTES * OUTPUT_BYTES
+
+# The bcrypt hash, reduced to the 256 bits bcrypt_pbkdf uses: expand both
+# digests into a fresh cipher, run 64 more key expansions alternating them,
+# then encrypt one fixed magic string 64 times.
+fn bcrypt_hash(sha2pass: [u8], sha2salt: [u8], out: [u8])
+    var state: Blowfish = Blowfish.new()
+    var ciphertext: [32]u8 = [0; 32]
+    let magic: StrView = "OxychromaticBlowfishSwatDynamite"
+    var n: i64 = 0
+    for b in magic
+        if n < OUTPUT_BYTES
+            ciphertext[n] = b
+        n += 1
+
+    state.expand_state(sha2salt, sha2pass)
+    for _ in 0..EXPANSION_ROUNDS
+        state.expand_key(sha2salt)
+        state.expand_key(sha2pass)
+
+    var words: [8]u32 = [0; 8]
+    var at: i64 = 0
+    for w in 0..OUTPUT_WORDS
+        var word: u32 = 0
+        for _ in 0..WORD_BYTES
+            if at >= OUTPUT_BYTES
+                at = 0
+            word = (word << 8) | (ciphertext[at] as u32)
+            at += 1
+        words[w] = word
+
+    for _ in 0..EXPANSION_ROUNDS
+        var i: i64 = 0
+        while i < OUTPUT_WORDS
+            let block: Block = state.encrypt(Block { left: words[i], right: words[i + 1] })
+            words[i] = block.left
+            words[i + 1] = block.right
+            i += 2
+
+    # OpenBSD writes each word little-endian into the output, its one byte
+    # order choice that is not big-endian.
+    for i in 0..OUTPUT_WORDS
+        let word: u32 = words[i]
+        out[WORD_BYTES * i + 3] = (word >> 24) as u8
+        out[WORD_BYTES * i + 2] = (word >> 16) as u8
+        out[WORD_BYTES * i + 1] = (word >> 8) as u8
+        out[WORD_BYTES * i + 0] = word as u8
+
+    span_of_bytes<Blowfish>(@&state).secure_zero()
+    span_of_bytes<[32]u8>(@&ciphertext).secure_zero()
+    span_of_bytes<[8]u32>(@&words).secure_zero()
+
+# Derive `out.len` bytes from `passphrase` and `salt`. `rounds` is the work
+# factor: 16 is OpenSSH's default, and each extra round doubles the cost.
+#
+# Returns `CryptoError.InvalidLength` when the parameters do not describe a
+# derivation: `rounds` is 0, or `out` is empty or longer than 1024 bytes. On
+# any error nothing is written to `out`. The passphrase and salt are read, not
+# retained.
+pub fn bcrypt_pbkdf(passphrase: [u8], salt: [u8], rounds: u32, out: [u8]) -> Result<(), CryptoError>
+    if rounds == 0 or out.len == 0 or out.len > MAX_OUTPUT
+        return Err(CryptoError.InvalidLength)
+
+    let original_len: i64 = out.len
+    let stride: i64 = (out.len + OUTPUT_BYTES - 1) / OUTPUT_BYTES
+    var amount: i64 = (out.len + stride - 1) / stride
+
+    var sha2pass: [64]u8 = [0; 64]
+    var sha2salt: [64]u8 = [0; 64]
+    var block_out: [32]u8 = [0; 32]
+    var tmpout: [32]u8 = [0; 32]
+
+    sha512(passphrase.ptr, passphrase.len as u64, @sha2pass[0])
+
+    var remaining: i64 = out.len
+    var count: u32 = 1
+    while remaining > 0
+        var counter: [4]u8 = [0; 4]
+        counter[0] = (count >> 24) as u8
+        counter[1] = (count >> 16) as u8
+        counter[2] = (count >> 8) as u8
+        counter[3] = count as u8
+
+        var ctx: Sha512 = sha512_new()
+        sha512_update(@ctx, salt.ptr, salt.len as u64)
+        sha512_update(@ctx, @counter[0], WORD_BYTES as u64)
+        sha512_final(@ctx, @sha2salt[0])
+        bcrypt_hash(@sha2pass, @sha2salt, @tmpout)
+        for i in 0..OUTPUT_BYTES
+            block_out[i] = tmpout[i]
+
+        for _ in 1..rounds
+            sha512(@tmpout[0], OUTPUT_BYTES as u64, @sha2salt[0])
+            bcrypt_hash(@sha2pass, @sha2salt, @tmpout)
+            for i in 0..OUTPUT_BYTES
+                block_out[i] = block_out[i] ^ tmpout[i]
+
+        if amount > remaining
+            amount = remaining
+        var written: i64 = 0
+        while written < amount
+            let dest: i64 = written * stride + (count as i64 - 1)
+            if dest >= original_len
+                break
+            out[dest] = block_out[written]
+            written += 1
+        remaining -= written
+        count += 1
+
+    span_of_bytes<[64]u8>(@&sha2pass).secure_zero()
+    span_of_bytes<[64]u8>(@&sha2salt).secure_zero()
+    span_of_bytes<[32]u8>(@&block_out).secure_zero()
+    span_of_bytes<[32]u8>(@&tmpout).secure_zero()
+    Ok(())

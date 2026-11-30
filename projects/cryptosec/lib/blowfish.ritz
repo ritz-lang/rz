@@ -1,0 +1,179 @@
+# blowfish.ritz - Blowfish block cipher and bcrypt's expensive key schedule
+#
+# Blowfish (Schneier, 1993) is a 16-round Feistel network on a 64-bit block,
+# keyed by an 18-word P array and four 256-word S boxes. EksBlowfish, the
+# variant bcrypt uses, spends the setup time mixing it: key and salt words are
+# folded into the P and S boxes over hundreds of encipherments, so a guessed
+# passphrase costs as much as the real one to test.
+#
+# `Blowfish.new()` starts from the Pi-derived boxes. `expand_key` is the
+# ordinary key schedule; `expand_state` is the EksBlowfish one. The cipher
+# works on a `Block`: the two 32-bit halves of its 64-bit input.
+
+
+import cryptosec.blowfish_tables
+
+const P_WORDS: i64 = 18
+const S_BOXES: i64 = 4
+const S_BOX_WORDS: i64 = 256
+const S_WORDS: i64 = S_BOXES * S_BOX_WORDS
+
+# One 64-bit block as the cipher's two 32-bit halves, high word first.
+pub struct Block
+    left: u32
+    right: u32
+
+impl Block
+    # The block these eight bytes spell, big-endian.
+    pub fn from_bytes(bytes: [8]u8) -> Block
+        var left: u32 = (bytes[0] as u32) << 24
+        left = left | ((bytes[1] as u32) << 16)
+        left = left | ((bytes[2] as u32) << 8)
+        left = left | (bytes[3] as u32)
+        var right: u32 = (bytes[4] as u32) << 24
+        right = right | ((bytes[5] as u32) << 16)
+        right = right | ((bytes[6] as u32) << 8)
+        right = right | (bytes[7] as u32)
+        Block { left: left, right: right }
+
+    # The eight big-endian bytes of the block.
+    pub fn to_bytes(self: @Block) -> [8]u8
+        var bytes: [8]u8 = [0; 8]
+        bytes[0] = (self.left >> 24) as u8
+        bytes[1] = (self.left >> 16) as u8
+        bytes[2] = (self.left >> 8) as u8
+        bytes[3] = self.left as u8
+        bytes[4] = (self.right >> 24) as u8
+        bytes[5] = (self.right >> 16) as u8
+        bytes[6] = (self.right >> 8) as u8
+        bytes[7] = self.right as u8
+        bytes
+
+# Reads consecutive 32-bit big-endian words from a byte run, wrapping back to
+# its start when the bytes run out: Blowfish's key schedule walks key and salt
+# this way, for as long as the P and S boxes need words.
+struct WordStream
+    at: i64
+
+impl WordStream
+    fn next(self: @&WordStream, data: [u8]) -> u32
+        if data.len == 0
+            return 0
+        var word: u32 = 0
+        for _ in 0..4
+            if self.at >= data.len
+                self.at = 0
+            word = (word << 8) | (data[self.at] as u32)
+            self.at += 1
+        word
+
+# A Blowfish cipher: the P and S boxes after a key schedule.
+pub struct Blowfish
+    p: [18]u32
+    s: [1024]u32
+
+impl Blowfish
+    # A cipher in the initial Pi state, before any key: the data tables below.
+    pub fn new() -> Blowfish
+        var cipher: Blowfish
+        for i in 0..P_WORDS
+            cipher.p[i] = BLOWFISH_P_INIT[i]
+        for i in 0..S_WORDS
+            cipher.s[i] = BLOWFISH_S_INIT[i]
+        cipher
+
+    # Encrypt one block.
+    pub fn encrypt(self: @Blowfish, block: Block) -> Block
+        var l: u32 = block.left
+        var r: u32 = block.right
+        l = l ^ self.p[0]
+        var i: i64 = 1
+        while i + 1 < P_WORDS
+            r = r ^ self.f(l) ^ self.p[i]
+            l = l ^ self.f(r) ^ self.p[i + 1]
+            i += 2
+        # The P words are applied in pairs, and the halves come out crossed:
+        # the last P word meets the left half's final value, not its own.
+        Block { left: r ^ self.p[P_WORDS - 1], right: l }
+
+    # Decrypt one block.
+    pub fn decrypt(self: @Blowfish, block: Block) -> Block
+        var l: u32 = block.left
+        var r: u32 = block.right
+        l = l ^ self.p[P_WORDS - 1]
+        var i: i64 = P_WORDS - 2
+        while i > 0
+            r = r ^ self.f(l) ^ self.p[i]
+            l = l ^ self.f(r) ^ self.p[i - 1]
+            i -= 2
+        Block { left: r ^ self.p[0], right: l }
+
+    # The ordinary key schedule: fold `key` into the P and S boxes, then
+    # re-derive every box from the cipher itself.
+    pub fn expand_key(self: @&Blowfish, key: [u8])
+        var key_words: WordStream = WordStream { at: 0 }
+        for i in 0..P_WORDS
+            self.p[i] = self.p[i] ^ key_words.next(key)
+
+        var left: u32 = 0
+        var right: u32 = 0
+        var i: i64 = 0
+        while i < P_WORDS
+            let block: Block = self.encrypt(Block { left: left, right: right })
+            left = block.left
+            right = block.right
+            self.p[i] = left
+            self.p[i + 1] = right
+            i += 2
+
+        for box in 0..S_BOXES
+            var k: i64 = 0
+            while k < S_BOX_WORDS
+                let pair: Block = self.encrypt(Block { left: left, right: right })
+                left = pair.left
+                right = pair.right
+                self.s[box * S_BOX_WORDS + k] = left
+                self.s[box * S_BOX_WORDS + k + 1] = right
+                k += 2
+
+    # EksBlowfish setup: fold `key` in, then fold `salt` in as every P and S
+    # entry is re-derived. The salt is read from the start again for each box.
+    pub fn expand_state(self: @&Blowfish, salt: [u8], key: [u8])
+        var key_words: WordStream = WordStream { at: 0 }
+        for i in 0..P_WORDS
+            self.p[i] = self.p[i] ^ key_words.next(key)
+
+        var salt_words: WordStream = WordStream { at: 0 }
+        var left: u32 = 0
+        var right: u32 = 0
+        var i: i64 = 0
+        while i < P_WORDS
+            left = left ^ salt_words.next(salt)
+            right = right ^ salt_words.next(salt)
+            let block: Block = self.encrypt(Block { left: left, right: right })
+            left = block.left
+            right = block.right
+            self.p[i] = left
+            self.p[i + 1] = right
+            i += 2
+
+        for box in 0..S_BOXES
+            var k: i64 = 0
+            while k < S_BOX_WORDS
+                left = left ^ salt_words.next(salt)
+                right = right ^ salt_words.next(salt)
+                let pair: Block = self.encrypt(Block { left: left, right: right })
+                left = pair.left
+                right = pair.right
+                self.s[box * S_BOX_WORDS + k] = left
+                self.s[box * S_BOX_WORDS + k + 1] = right
+                k += 2
+
+    # The Feistel function: four S-box lookups picked by `x`'s bytes, added
+    # and xored with wrapping, as the cipher defines it.
+    fn f(self: @Blowfish, x: u32) -> u32
+        let a: u32 = self.s[(x >> 24) as i64]
+        let b: u32 = self.s[S_BOX_WORDS + (((x >> 16) & 0xff) as i64)]
+        let c: u32 = self.s[2 * S_BOX_WORDS + (((x >> 8) & 0xff) as i64)]
+        let d: u32 = self.s[3 * S_BOX_WORDS + ((x & 0xff) as i64)]
+        ((a +% b) ^ c) +% d
