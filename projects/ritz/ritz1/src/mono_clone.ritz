@@ -469,6 +469,22 @@ fn collect_from_fn_body(mono: *MonoCtx, m: *Module, body: *Stmt)
         collect_from_stmt(mono, m, s)
         s = s.next
 
+# 1 when mangled name `name_sv` has a `$`- or `_`-delimited piece naming one
+# of `tp` (`Vec$T`, `ptr_T`, `Pair$T$U`), so it is only known once a call
+# supplies that argument.  0 when no piece does.
+pub fn names_type_param(tp: *TypeParam, name_sv: StrView) -> bool
+    if tp == null or name_sv.ptr == null
+        return false
+    var pos: i32 = 0
+    while pos < name_sv.len
+        var end: i32 = pos
+        while end < name_sv.len and name_sv.get(end) != '$' and name_sv.get(end) != '_'
+            end = end + 1
+        if type_param_index(tp, name_sv.skip(pos).take(end - pos)).is_some()
+            return true
+        pos = end + 1
+    false
+
 fn collect_from_stmt(mono: *MonoCtx, m: *Module, s: *Stmt)
     rewrite_struct_index_stmt(mono, m, s)   # AGAST #1635
     note_compound_calls(s)            # AGAST #2529, after the rewrite above
@@ -584,14 +600,20 @@ fn collect_from_stmt(mono: *MonoCtx, m: *Module, s: *Stmt)
                             None => track_impl_method_local(mono, m, s.var_name, rsv, s.var_init)
                 else
                     track_method_init_local(mono, m, s.var_name, s.var_init)
-            else if s.var_init != null and s.var_init.kind == ExprKind.Call and s.var_init.call_type_suffix.len == 0
-                # `var w = ms()`: a plain fn's return type, as an annotation of it.
+            else if s.var_init != null and s.var_init.kind == ExprKind.Call
+                # `var w = ms()`: the callee's return type, as an annotation of
+                # it.  A generic callee counts when its return names none of its
+                # type parameters: `fn open<S: Store>(..) -> Buffer` is a Buffer
+                # whatever S is.  Untracked, `buf.insert` wanted `insert` on
+                # every Vec instance in the module, emitting dead Vec methods.
                 var call_fn: *FnDef = find_fn_in_module(m, s.var_init.func_name)
                 # AGAST #3495: or an impl method by its symbol (`String_from(x)`).
                 if call_fn == null
                     call_fn = find_impl_method_by_symbol(m, s.var_init.func_name)
-                if call_fn != null and call_fn.type_params == null
-                    track_typed_local(mono, s.var_name, call_fn.return_type, call_fn.return_type_name)
+                if call_fn != null
+                    let ret_name: StrView = call_fn.return_type_name
+                    if not names_type_param(call_fn.type_params, ret_name)
+                        track_typed_local(mono, s.var_name, call_fn.return_type, ret_name)
             if s.var_init != null
                 collect_from_expr(mono, m, s.var_init)
         StmtKind.Assign =>
