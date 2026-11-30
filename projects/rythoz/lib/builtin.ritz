@@ -1,0 +1,454 @@
+# builtin.ritz - Python's builtin namespace over the value model.
+#
+# The VM finds a builtin by name (`builtin_from_name`), then calls the Ritz
+# entry point for it: the scalar constructors `int`, `float`, `bool`, `str`,
+# `list`, `dict`, `tuple` and `set` here, `len`/`repr`/`str` through
+# `builtin/object.ritz`, the type operations through `builtin/type.ritz`, and
+# iteration through `builtin/iter.ritz`. `Builtin` is the registered set of
+# names, so a name the VM does not know is one this module does not declare.
+#
+# CPython's argument-count errors and conversion messages are reproduced for
+# the covered subset; the differential fixture compares both the result and
+# the exception line.
+
+import ritzlib.bigint { bigint_from_radix }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.math.bits { is_inf, is_nan }
+import ritzlib.option { Option }
+import ritzlib.float { parse_f64 }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.value { DictEntry, ObjKind, Object, Value, ValueHeap, ValueError }
+import lib.builtin.exceptions { ExceptionKind, PyError, type_error, value_error }
+import lib.builtin.iter { IterArena, IterHandle, collect, iter_of }
+import lib.builtin.object {
+    memory_error, value_len, value_repr, value_str, value_truthy,
+    value_type_name,
+}
+import lib.builtin.sys { TextOutput }
+import lib.builtin.type { NamedValue, TypeId, TypeTable }
+
+# Every name the VM may look up in the builtin namespace.
+pub enum Builtin
+    Object
+    TypeClass
+    Super
+    Getattr
+    Setattr
+    Hasattr
+    Iter
+    Next
+    Len
+    Repr
+    Str
+    IsInstance
+    IsSubclass
+    Print
+    Range
+    Enumerate
+    Zip
+    Map
+    Filter
+    Int
+    Float
+    Bool
+    List
+    Dict
+    Tuple
+    Set
+    BuildClass
+    Sys
+    Exit
+
+impl Builtin
+    # The Python name of the builtin.
+    pub fn name(self: Builtin) -> StrView
+        match self
+            Object => "object"
+            TypeClass => "type"
+            Super => "super"
+            Getattr => "getattr"
+            Setattr => "setattr"
+            Hasattr => "hasattr"
+            Iter => "iter"
+            Next => "next"
+            Len => "len"
+            Repr => "repr"
+            Str => "str"
+            IsInstance => "isinstance"
+            IsSubclass => "issubclass"
+            Print => "print"
+            Range => "range"
+            Enumerate => "enumerate"
+            Zip => "zip"
+            Map => "map"
+            Filter => "filter"
+            Int => "int"
+            Float => "float"
+            Bool => "bool"
+            List => "list"
+            Dict => "dict"
+            Tuple => "tuple"
+            Set => "set"
+            BuildClass => "__build_class__"
+            Sys => "sys"
+            Exit => "exit"
+
+# The builtin with this name, or None when the name is not one.
+pub fn builtin_from_name(name: StrView) -> Option<Builtin>
+    match name
+        "object" => Some(Builtin.Object)
+        "type" => Some(Builtin.TypeClass)
+        "super" => Some(Builtin.Super)
+        "getattr" => Some(Builtin.Getattr)
+        "setattr" => Some(Builtin.Setattr)
+        "hasattr" => Some(Builtin.Hasattr)
+        "iter" => Some(Builtin.Iter)
+        "next" => Some(Builtin.Next)
+        "len" => Some(Builtin.Len)
+        "repr" => Some(Builtin.Repr)
+        "str" => Some(Builtin.Str)
+        "isinstance" => Some(Builtin.IsInstance)
+        "issubclass" => Some(Builtin.IsSubclass)
+        "print" => Some(Builtin.Print)
+        "range" => Some(Builtin.Range)
+        "enumerate" => Some(Builtin.Enumerate)
+        "zip" => Some(Builtin.Zip)
+        "map" => Some(Builtin.Map)
+        "filter" => Some(Builtin.Filter)
+        "int" => Some(Builtin.Int)
+        "float" => Some(Builtin.Float)
+        "bool" => Some(Builtin.Bool)
+        "list" => Some(Builtin.List)
+        "dict" => Some(Builtin.Dict)
+        "tuple" => Some(Builtin.Tuple)
+        "set" => Some(Builtin.Set)
+        "__build_class__" => Some(Builtin.BuildClass)
+        "sys" => Some(Builtin.Sys)
+        "exit" => Some(Builtin.Exit)
+        _ => None
+
+# The number of names in the builtin namespace.
+pub const BUILTIN_COUNT: i64 = 29
+
+# Every builtin name, in the order `Builtin` lists them.
+pub const BUILTIN_NAMES: [BUILTIN_COUNT]StrView = [
+    "object", "type", "super", "getattr", "setattr", "hasattr", "iter", "next",
+    "len", "repr", "str", "isinstance", "issubclass", "print", "range",
+    "enumerate", "zip", "map", "filter", "int", "float", "bool", "list",
+    "dict", "tuple", "set", "__build_class__", "sys", "exit",
+]
+
+# A heap allocation that returned an error can only mean out of memory.
+fn allocate(result: Result<Value, ValueError>) -> Result<Value, PyError>
+    match result
+        Ok(value) => Ok(value)
+        Err(_) => Err(memory_error())
+
+# The int value `n`.
+fn int_result(h: @&ValueHeap, n: i64) -> Result<Value, PyError>
+    allocate(h.int(n))
+
+# The string value copied from `text`.
+fn text_result(h: @&ValueHeap, text: StrView) -> Result<Value, PyError>
+    allocate(h.string(text))
+
+# "X expected at most N arguments, got M", CPython's TypeError text.
+fn too_many(name: StrView, most: i64, got: i64) -> PyError
+    let noun: StrView = if most == 1 then "argument" else "arguments"
+    var message: String = string_new()
+    format_into(@&message, "{name} expected at most {most} {noun}, got {got}")
+    type_error(message.as_view())
+
+# "X takes exactly one argument (N given)", CPython's TypeError text.
+fn takes_one(name: StrView, got: i64) -> PyError
+    var message: String = string_new()
+    format_into(@&message, "{name}() takes exactly one argument ({got} given)")
+    type_error(message.as_view())
+
+# The value's text as an int, with CPython's invalid-literal message.
+fn parse_int(h: @&ValueHeap, value: Value, base: i64) -> Result<Value, PyError>
+    let object: @Object = match h.deref(value)
+        Some(found) => found
+        None => return Err(type_error("invalid int literal"))
+    match *object
+        Str(text) => parse_int_text(h, value, text.as_view(), base)
+        Bytes(data) => parse_int_text(h, value, data.as_view(), base)
+        _ =>
+            var message: String = string_new()
+            format_into(@&message, "int() argument must be a string, a bytes-like object or a real number, not '{value_type_name(value)}'")
+            Err(type_error(message.as_view()))
+
+# Parse `text` in `base` (0 auto-detects a 0x/0o/0b prefix), then allocate.
+fn parse_int_text(h: @&ValueHeap, original: Value, text: StrView, base: i64) -> Result<Value, PyError>
+    if base != 0 and (base < 2 or base > 36)
+        return Err(value_error("int() base must be >= 2 and <= 36, or 0"))
+    let trimmed: StrView = text.trim()
+    if base != 0
+        return parse_radix(h, original, trimmed, base)
+    var unsigned: StrView = trimmed
+    if unsigned.starts_with("+") or unsigned.starts_with("-")
+        unsigned = unsigned.skip(1)
+    if unsigned.starts_with("0x") or unsigned.starts_with("0X")
+        return parse_prefixed(h, original, trimmed, unsigned, 16)
+    if unsigned.starts_with("0o") or unsigned.starts_with("0O")
+        return parse_prefixed(h, original, trimmed, unsigned, 8)
+    if unsigned.starts_with("0b") or unsigned.starts_with("0B")
+        return parse_prefixed(h, original, trimmed, unsigned, 2)
+    parse_radix(h, original, trimmed, 10)
+
+# A prefixed literal: keep a leading sign, drop the two prefix bytes.
+fn parse_prefixed(h: @&ValueHeap, original: Value, whole: StrView, unsigned: StrView, radix: i64) -> Result<Value, PyError>
+    var joined: String = string_from(whole.take(whole.len - unsigned.len))
+    let appended: bool = joined.push_str(unsigned.skip(2))
+    parse_radix(h, original, joined.as_view(), radix)
+
+# Parse digits in `radix`, or CPython's invalid-literal message.
+fn parse_radix(h: @&ValueHeap, original: Value, digits: StrView, radix: i64) -> Result<Value, PyError>
+    if digits.len == 0
+        return Err(invalid_int_literal(h, original, radix))
+    match bigint_from_radix(digits, radix)
+        Ok(number) => allocate(h.big_int(number))
+        Err(_) => Err(invalid_int_literal(h, original, radix))
+
+# "invalid literal for int() with base N: 'text'", CPython's text.
+fn invalid_int_literal(h: @&ValueHeap, original: Value, base: i64) -> PyError
+    let shown: String = match value_repr(h, original)
+        Ok(text) => text
+        Err(_) => string_from("''")
+    var message: String = string_new()
+    format_into(@&message, "invalid literal for int() with base {base}: {shown.as_view()}")
+    value_error(message.as_view())
+
+# int(), int(x) and int(x, base). `base` is None when the call gave one
+# argument.
+pub fn builtin_int(h: @&ValueHeap, args: @Vec<Value>, base: Option<i64>) -> Result<Value, PyError>
+    let count: i64 = args.len
+    if count > 2
+        return Err(too_many("int", 2, count))
+    if count == 0
+        return int_result(h, 0)
+    let first: Value = args.get(0)
+    match base
+        Some(radix) =>
+            if count < 2
+                return Err(type_error("int() missing string argument"))
+            match first.as_small_int()
+                Some(_) => Err(type_error("int() can't convert non-string with explicit base"))
+                None =>
+                    match first.as_obj_id()
+                        Some(id) =>
+                            if id.kind() == ObjKind.Str or id.kind() == ObjKind.Bytes
+                                parse_int(h, first, radix)
+                            else
+                                Err(type_error("int() can't convert non-string with explicit base"))
+                        None => Err(type_error("int() can't convert non-string with explicit base"))
+        None =>
+            match first.as_small_int()
+                Some(n) => int_result(h, n)
+                None =>
+                    let object: @Object = match h.deref(first)
+                        Some(found) => found
+                        None => return int_result(h, 0)
+                    match *object
+                        Int(_) => Ok(first)
+                        Bool(_) => Ok(first)
+                        Float(f) => float_to_int(h, f)
+                        Str(_) => parse_int(h, first, 10)
+                        Bytes(_) => parse_int(h, first, 10)
+                        _ =>
+                            var message: String = string_new()
+                            format_into(@&message, "int() argument must be a string, a bytes-like object or a real number, not '{value_type_name(first)}'")
+                            Err(type_error(message.as_view()))
+
+# A float truncated toward zero, with CPython's two errors.
+fn float_to_int(h: @&ValueHeap, f: f64) -> Result<Value, PyError>
+    if is_nan(f)
+        return Err(value_error("cannot convert float NaN to integer"))
+    if is_inf(f)
+        return Err(PyError.new(ExceptionKind.OverflowError, "cannot convert float infinity to integer"))
+    int_result(h, f as i64)
+
+# float(), float(x).
+pub fn builtin_float(h: @&ValueHeap, args: @Vec<Value>) -> Result<Value, PyError>
+    let count: i64 = args.len
+    if count > 1
+        return Err(too_many("float", 1, count))
+    if count == 0
+        return allocate(h.float(0.0))
+    let first: Value = args.get(0)
+    match first.as_small_int()
+        Some(n) => allocate(h.float(n as f64))
+        None =>
+            let object: @Object = match h.deref(first)
+                Some(found) => found
+                None => return allocate(h.float(0.0))
+            match *object
+                Float(f) => Ok(first)
+                Bool(_) =>
+                    let flag: bool = value_truthy(h, first)
+                    allocate(h.float(if flag then 1.0 else 0.0))
+                Int(_) => int_value_to_float(h, first)
+                Str(_) => parse_float(h, first)
+                Bytes(_) => parse_float(h, first)
+                _ =>
+                    var message: String = string_new()
+                    format_into(@&message, "float() argument must be a string or a real number, not '{value_type_name(first)}'")
+                    Err(type_error(message.as_view()))
+
+# A heap BigInt as a float, or CPython's OverflowError.
+fn int_value_to_float(h: @&ValueHeap, value: Value) -> Result<Value, PyError>
+    let text: String = match value.to_str(h)
+        Ok(shown) => shown
+        Err(_) => return Err(type_error("cannot convert int to float"))
+    match parse_f64(text.as_view())
+        Ok(f) => allocate(h.float(f))
+        Err(_) => Err(PyError.new(ExceptionKind.OverflowError, "int too large to convert to float"))
+
+# A string parsed as a float, or CPython's conversion message.
+fn parse_float(h: @&ValueHeap, value: Value) -> Result<Value, PyError>
+    let shown: String = match value_str(h, value)
+        Ok(text) => text
+        Err(_) => return Err(type_error("could not convert string to float"))
+    match parse_f64(shown.as_view().trim())
+        Ok(f) => allocate(h.float(f))
+        Err(_) =>
+            var message: String = string_new()
+            let quoted: String = match value_repr(h, value)
+                Ok(text) => text
+                Err(_) => string_from("''")
+            format_into(@&message, "could not convert string to float: {quoted.as_view()}")
+            Err(value_error(message.as_view()))
+
+# bool() and bool(x).
+pub fn builtin_bool(h: @&ValueHeap, args: @Vec<Value>) -> Result<Value, PyError>
+    let count: i64 = args.len
+    if count > 1
+        return Err(too_many("bool", 1, count))
+    if count == 0
+        return allocate(h.boolean(false))
+    allocate(h.boolean(value_truthy(h, args.get(0))))
+
+# str() and str(x), as CPython's str of a value.
+pub fn builtin_str(h: @&ValueHeap, args: @Vec<Value>) -> Result<Value, PyError>
+    let count: i64 = args.len
+    if count > 1
+        return Err(too_many("str", 1, count))
+    if count == 0
+        return text_result(h, "")
+    let text: String = value_str(h, args.get(0))?
+    text_result(h, text.as_view())
+
+# repr(x).
+pub fn builtin_repr(h: @&ValueHeap, args: @Vec<Value>) -> Result<Value, PyError>
+    let count: i64 = args.len
+    if count != 1
+        return Err(takes_one("repr", count))
+    let text: String = value_repr(h, args.get(0))?
+    text_result(h, text.as_view())
+
+# len(x).
+pub fn builtin_len(h: @&ValueHeap, args: @Vec<Value>) -> Result<Value, PyError>
+    let count: i64 = args.len
+    if count != 1
+        return Err(takes_one("len", count))
+    let length: i64 = value_len(h, args.get(0))?
+    int_result(h, length)
+
+# The items of `value` as a vector, for list/tuple/set.
+fn items_of(arena: @&IterArena, h: @&ValueHeap, value: Value) -> Result<Vec<Value>, PyError>
+    let handle: IterHandle = iter_of(arena, h, value)?
+    collect(arena, handle, h)
+
+# list(), list(iterable).
+pub fn builtin_list(arena: @&IterArena, h: @&ValueHeap, args: @Vec<Value>) -> Result<Value, PyError>
+    let count: i64 = args.len
+    if count > 1
+        return Err(too_many("list", 1, count))
+    if count == 0
+        return allocate(h.list(vec_new<Value>()))
+    let items: Vec<Value> = items_of(arena, h, args.get(0))?
+    allocate(h.list(items))
+
+# tuple(), tuple(iterable).
+pub fn builtin_tuple(arena: @&IterArena, h: @&ValueHeap, args: @Vec<Value>) -> Result<Value, PyError>
+    let count: i64 = args.len
+    if count > 1
+        return Err(too_many("tuple", 1, count))
+    if count == 0
+        return allocate(h.tuple(vec_new<Value>()))
+    let items: Vec<Value> = items_of(arena, h, args.get(0))?
+    allocate(h.tuple(items))
+
+# set(), set(iterable).
+pub fn builtin_set(arena: @&IterArena, h: @&ValueHeap, args: @Vec<Value>) -> Result<Value, PyError>
+    let count: i64 = args.len
+    if count > 1
+        return Err(too_many("set", 1, count))
+    if count == 0
+        return allocate(h.set(vec_new<Value>()))
+    let items: Vec<Value> = items_of(arena, h, args.get(0))?
+    allocate(h.set(items))
+
+# dict(), dict(mapping) or dict(iterable of pairs).
+pub fn builtin_dict(arena: @&IterArena, h: @&ValueHeap, args: @Vec<Value>) -> Result<Value, PyError>
+    let count: i64 = args.len
+    if count > 1
+        return Err(too_many("dict", 1, count))
+    if count == 0
+        return allocate(h.dict(vec_new<DictEntry>()))
+    let source: Value = args.get(0)
+    let object: @Object = match h.deref(source)
+        Some(found) => found
+        None => return Err(type_error("dict() argument is not a mapping"))
+    var entries: Vec<DictEntry> = vec_new<DictEntry>()
+    match *object
+        Dict(source_entries) =>
+            for i in 0..source_entries.len
+                let copied: DictEntry = source_entries.get(i)
+                let copied_stored: bool = entries.push(copied)
+            allocate(h.dict(entries))
+        _ =>
+            let items: Vec<Value> = items_of(arena, h, source)?
+            for i in 0..items.len
+                let pair: Value = items.get(i)
+                let pair_object: @Object = match h.deref(pair)
+                    Some(found) => found
+                    None => return Err(dict_element_error(i))
+                match *pair_object
+                    Tuple(parts) =>
+                        if parts.len != 2
+                            return Err(dict_element_error(i))
+                        let tuple_entry: DictEntry = DictEntry { key: parts.get(0), value: parts.get(1) }
+                        let tuple_stored: bool = entries.push(tuple_entry)
+                    List(parts) =>
+                        if parts.len != 2
+                            return Err(dict_element_error(i))
+                        let list_entry: DictEntry = DictEntry { key: parts.get(0), value: parts.get(1) }
+                        let list_stored: bool = entries.push(list_entry)
+                    _ =>
+                        return Err(dict_element_error(i))
+            allocate(h.dict(entries))
+
+# CPython's message for a bad dict() element.
+fn dict_element_error(index: i64) -> PyError
+    var message: String = string_new()
+    format_into(@&message, "cannot convert dictionary update sequence element #{index} to a sequence")
+    type_error(message.as_view())
+
+# print(*values, sep, end), through the caller's text sink.
+pub fn print_values<Out: TextOutput>(out: @&Out, h: @&ValueHeap, args: @Vec<Value>, sep: StrView, end: StrView) -> Result<(), PyError>
+    for i in 0..args.len
+        if i > 0
+            out.write(sep)
+        let text: String = value_str(h, args.get(i))?
+        out.write(text.as_view())
+    out.write(end)
+    Ok(())
+
+# `__build_class__`'s work: the class body has finished, so the namespace is
+# complete.
+pub fn builtin_build_class(table: @&TypeTable, name: StrView, bases: @Vec<TypeId>, namespace: @Vec<NamedValue>) -> Result<TypeId, PyError>
+    table.build_class(name, bases, namespace)
