@@ -21,7 +21,9 @@ pytestmark = pytest.mark.unit
 
 RITZ_ROOT = Path(__file__).resolve().parent.parent.parent
 
-PINS = {"out-param": (0, 4), "status-return": (0, 9)}
+# 9 socket shims through connect(2), plus sendto(2) and recvfrom(2), whose
+# byte count or -errno is the kernel's return (AGAST #5122).
+PINS = {"out-param": (0, 4), "status-return": (0, 11)}
 
 
 def test_net_c_shapes_only_go_down():

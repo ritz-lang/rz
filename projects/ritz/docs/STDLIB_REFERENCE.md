@@ -3508,6 +3508,8 @@ fn port_taken(port: i32) -> bool
 **Structures**:
 
 ```ritz
+import ritzlib.net_addr { SocketAddr }
+
 struct SockAddrIn
     family: i16
     port: u16
@@ -3524,6 +3526,11 @@ struct Socket
 struct EpollEvent
     events: u32
     data: u64
+
+# One datagram from Socket.recv_from: its length and sender.
+struct Datagram
+    len: i64
+    from: SocketAddr
 ```
 
 **Byte Order**:
@@ -3585,6 +3592,8 @@ struct EpollEvent
 | `s.recv_into(buf, max)` | `fn(buf: @&Vec<u8>, max: i64) -> Result<i64, Errno>` | Append up to `max` bytes; `Ok(0)` at EOF |
 | `s.send(data)` | `fn(data: Span<u8>) -> Result<i64, Errno>` | Alias for `s.send_all(data)` |
 | `s.recv(buf, max)` | `fn(buf: @&Vec<u8>, max: i64) -> Result<i64, Errno>` | Alias for `s.recv_into(buf, max)` |
+| `s.send_to(data, to)` | `fn(data: Span<u8>, to: @SocketAddr) -> Result<i64, Errno>` | Send one UDP datagram to `to`; `Err(Inval)` for an IPv6 address (an AF_INET socket) |
+| `s.recv_from(buf, max)` | `fn(buf: @&Vec<u8>, max: i64) -> Result<Datagram, Errno>` | Append one datagram and report its sender; with a receive timeout set, `Err(Again)` when it expires |
 
 **Epoll Operations**:
 
