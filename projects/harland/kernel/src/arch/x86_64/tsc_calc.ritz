@@ -2,8 +2,8 @@
 # and deadlines (AGAST #4181).
 #
 # No imports, no hardware access: the host test compiles this module as is
-# (projects/ritz/ritz0/test_harland_tsc.py). arch/x86_64/tsc.ritz reads the
-# hardware and calls these.
+# (projects/ritz/ritz0/tests/test_harland_tsc.py). arch/x86_64/tsc.ritz
+# reads the hardware and calls these.
 
 # The 8254 PIT's input clock, and the channel 2 gate tsc.ritz measures over:
 # 11931 ticks is 9.999 ms.
@@ -12,6 +12,11 @@ pub const PIT_GATE_TICKS: u64 = 11931
 
 pub const US_PER_SEC: u64 = 1000000
 pub const NS_PER_SEC: u64 = 1000000000
+
+# The HPET reports its counter clock as a period in femtoseconds.
+pub const FEMTOS_PER_SEC: u64 = 1000000000000000
+# The TSC is measured against the HPET over this window.
+pub const HPET_WINDOW_US: u64 = 10000
 
 # Assumed when nothing calibrates. Too high a guess only makes waits longer,
 # too low makes them short, so this sits above any TSC we would boot on.
@@ -39,6 +44,60 @@ pub fn tsc_hz_from_cpuid15(eax: u32, ebx: u32, ecx: u32) -> u64
 # nominal frequency, close to but not exactly the TSC's: a last resort.
 pub fn tsc_hz_from_cpuid16(eax: u32) -> u64
     return ((eax & 0xFFFF) as u64) * US_PER_SEC
+
+# ============================================================================
+# HPET (ACPI) calibration source
+# ============================================================================
+#
+# The HPET's capability register names its counter clock as a period in
+# femtoseconds (bits 63:32). A firmware may leave it 0 or nonsense, which is
+# no calibration at all.
+
+# A counter clock period in femtoseconds -> the counter's frequency in Hz
+# (0 when the period names no usable clock).
+pub fn hpet_hz_from_period(period_fs: u64) -> u64
+    if period_fs == 0 or period_fs > FEMTOS_PER_SEC
+        return 0
+    FEMTOS_PER_SEC / period_fs
+
+# TSC cycles over `hpet_ticks` HPET ticks -> TSC Hz (0 when either side of
+# the ratio is empty). The product is split so a window of any length stays
+# inside u64.
+pub fn tsc_hz_from_hpet(tsc_delta: u64, hpet_ticks: u64, hpet_period_fs: u64) -> u64
+    if hpet_ticks == 0
+        return 0
+    let hpet_hz: u64 = hpet_hz_from_period(hpet_period_fs)
+    if hpet_hz == 0
+        return 0
+    let whole: u64 = tsc_delta / hpet_ticks
+    let rem: u64 = tsc_delta % hpet_ticks
+    whole * hpet_hz + rem * hpet_hz / hpet_ticks
+
+# HPET ticks in `us` microseconds at that period (0 when the period is
+# unusable or the window is shorter than one tick).
+pub fn hpet_ticks_for_us(period_fs: u64, us: u64) -> u64
+    let hpet_hz: u64 = hpet_hz_from_period(period_fs)
+    if hpet_hz == 0
+        return 0
+    let whole: u64 = hpet_hz / US_PER_SEC
+    let rem: u64 = hpet_hz % US_PER_SEC
+    whole * us + rem * us / US_PER_SEC
+
+# Ticks between two HPET main-counter reads. The counter is 32 or 64 bits
+# (capability bit 13); a 32-bit one may wrap inside the window, so its
+# subtraction is modulo 2^32. A 64-bit counter that went backwards was reset,
+# which is no measurement.
+pub fn hpet_elapsed(start: u64, end: u64, wide: bool) -> u64
+    if wide
+        if end < start
+            return 0
+        return end - start
+    let mod32: u64 = 4294967296
+    let s: u64 = start % mod32
+    let e: u64 = end % mod32
+    if e >= s
+        return e - s
+    (mod32 - s) + e
 
 pub fn tsc_hz_plausible(hz: u64) -> bool
     return hz >= TSC_MIN_HZ and hz <= TSC_MAX_HZ

@@ -7,8 +7,15 @@
 # Calibration order (tsc_calibrate):
 #   1. CPUID 0x15 when it names the crystal (exact; Intel Skylake+ hardware).
 #   2. PIT channel 2 over a ~10 ms gate, best of three (any PC, QEMU, OVMF).
-#   3. CPUID 0x16 base MHz (nominal; for machines without a PIT).
-#   4. TSC_FALLBACK_HZ, a guess high enough that waits err long.
+#   3. The ACPI HPET's main counter over a ~10 ms window. Its 8254 may not
+#      tick on some boards (the Acer A315-24PT), and it has no CPUID 0x15 or
+#      0x16, so the HPET is the only real clock there. A boot option skips
+#      the PIT so that path is exercised where a PIT does tick.
+#   4. CPUID 0x16 base MHz (nominal; for machines without a PIT or HPET).
+#   5. TSC_FALLBACK_HZ, a guess high enough that waits err long.
+#
+# Calibration needs the HPET's MMIO window, so it runs after virtual memory
+# is up (tsc_boot.ritz), which still precedes every driver and AP.
 # Invariant TSC (CPUID 0x80000007 EDX[8]) is checked and logged; without it
 # the TSC may change rate with P-states, so waits are only approximately
 # right, which is still better than pause counts.
@@ -21,10 +28,13 @@
 
 import klog { klog, klog_dec }
 import io { inb, outb, rdtsc, cpuid, CpuidResult, cpu_pause }
+import ritzlib.option { Option }
+import mm.vmm { vmm_map_mmio }
 import arch.x86_64.tsc_calc {
-    PIT_GATE_TICKS, TSC_FALLBACK_HZ,
+    PIT_GATE_TICKS, TSC_FALLBACK_HZ, HPET_WINDOW_US,
     tsc_hz_from_pit, tsc_hz_from_cpuid15, tsc_hz_from_cpuid16, tsc_hz_plausible,
-    tsc_cycles_to_ns, tsc_deadline, tsc_deadline_passed
+    tsc_cycles_to_ns, tsc_deadline, tsc_deadline_passed,
+    hpet_hz_from_period, tsc_hz_from_hpet, hpet_ticks_for_us, hpet_elapsed
 }
 
 # PIT ports: channel 2 data, mode/command, and the NMI status/control port
@@ -42,15 +52,39 @@ const PIT_CH2_MODE0: u8 = 0xB0
 const PIT_MAX_POLLS: u64 = 10000000
 const PIT_RUNS: u32 = 3
 
+# HPET registers, offsets into its memory-mapped register block (IA-PC HPET
+# specification 1.0a §2.3). The capability register holds the counter clock
+# period in femtoseconds in bits 63:32 and the counter width in bit 13.
+const HPET_REG_CAP_ID: u64 = 0x000
+const HPET_REG_CONFIG: u64 = 0x010
+const HPET_REG_MAIN_COUNTER: u64 = 0x0F0
+const HPET_MMIO_SIZE: u64 = 0x400
+const HPET_CONFIG_ENABLE: u64 = 1 << 0
+const HPET_CAP_COUNT_SIZE_64: u64 = 1 << 13
+const HPET_PERIOD_SHIFT: u32 = 32
+const HPET_PERIOD_MASK: u64 = 0xFFFFFFFF
+const HPET_RUNS: u32 = 3
+# A counter that never advances means no HPET: give up after this many reads
+# (far longer than the 10 ms window when it does tick).
+const HPET_MAX_POLLS: u64 = 10000000
+
 const SOURCE_NONE: u8 = 0
 const SOURCE_CPUID15: u8 = 1
 const SOURCE_PIT: u8 = 2
 const SOURCE_CPUID16: u8 = 3
 const SOURCE_FALLBACK: u8 = 4
+const SOURCE_HPET: u8 = 5
 
 var tsc_hz_value: u64 = 0
 var tsc_source: u8 = 0
 var tsc_invariant_flag: bool = false
+
+# The calibration sources a boot found.
+pub struct TscSources
+    # The HPET main counter's physical address (0: no HPET).
+    hpet_base: u64
+    # Whether the PIT is trusted; a boot option clears it.
+    pit_enabled: bool
 
 # One PIT channel 2 gate: TSC Hz, or 0 when the gate never ends.
 fn pit_measure() -> u64
@@ -84,6 +118,78 @@ fn pit_calibrate() -> u64
         run = run + 1
     return best
 
+# The HPET's register window and counter geometry. Not an owning type: the
+# window is a mapping the kernel keeps, so there is nothing to release.
+# Every register read or write is volatile: the block is device memory
+# (mapped uncached), not RAM the compiler may cache.
+struct Hpet
+    regs: u64           # mapped register block
+    period_fs: u64      # counter clock period, femtoseconds per tick
+    wide: bool          # 64-bit main counter (otherwise 32-bit)
+
+impl Hpet
+    # The main counter's current value. The register is volatile: the count
+    # advances under the CPU, so a cached read would repeat.
+    fn counter(self: @Hpet) -> u64
+        volatile_load((self.regs + HPET_REG_MAIN_COUNTER) as *u64)
+
+    # Ticks between two main-counter reads.
+    fn elapsed(self: @Hpet, start: u64, end: u64) -> u64
+        hpet_elapsed(start, end, self.wide)
+
+    # One ~10 ms window: the TSC frequency measured against the counter, or
+    # 0 when the counter does not advance.
+    fn measure(self: @Hpet) -> u64
+        let target: u64 = hpet_ticks_for_us(self.period_fs, HPET_WINDOW_US)
+        if target == 0
+            return 0
+        let start_counter: u64 = self.counter()
+        let start_tsc: u64 = rdtsc()
+        var polls: u64 = 0
+        while self.elapsed(start_counter, self.counter()) < target
+            polls = polls + 1
+            if polls > HPET_MAX_POLLS
+                return 0
+        let end_counter: u64 = self.counter()
+        let end_tsc: u64 = rdtsc()
+        if end_tsc < start_tsc
+            return 0
+        let ticks: u64 = self.elapsed(start_counter, end_counter)
+        tsc_hz_from_hpet(end_tsc - start_tsc, ticks, self.period_fs)
+
+    # Best of HPET_RUNS windows; an SMI or a descheduled vCPU only lengthens
+    # one, so the lowest plausible result is the truest.
+    fn calibrate(self: @Hpet) -> u64
+        var best: u64 = 0
+        for _ in 0..HPET_RUNS
+            let hz: u64 = self.measure()
+            if tsc_hz_plausible(hz) and (best == 0 or hz < best)
+                best = hz
+        best
+
+# The HPET at `base`, mapped and counting, or None when the address, the
+# mapping or the clock period is unusable.
+fn hpet_open(base: u64) -> Option<Hpet>
+    if base == 0
+        return None
+    let regs: u64 = vmm_map_mmio(base, HPET_MMIO_SIZE)
+    if regs == 0
+        return None
+    let cap: u64 = volatile_load((regs + HPET_REG_CAP_ID) as *u64)
+    let period_fs: u64 = (cap >> HPET_PERIOD_SHIFT) & HPET_PERIOD_MASK
+    if hpet_hz_from_period(period_fs) == 0
+        return None
+    let config: u64 = volatile_load((regs + HPET_REG_CONFIG) as *u64)
+    if (config & HPET_CONFIG_ENABLE) == 0
+        volatile_store((regs + HPET_REG_CONFIG) as *u64, config | HPET_CONFIG_ENABLE)
+    Some(Hpet { regs: regs, period_fs: period_fs, wide: (cap & HPET_CAP_COUNT_SIZE_64) != 0 })
+
+# The TSC from the HPET, or 0 when there is no usable one.
+fn hpet_calibrate(base: u64) -> u64
+    match hpet_open(base)
+        Some(hpet) => hpet.calibrate()
+        None => 0
+
 fn print_hz(hz: u64)
     klog_dec(hz / 1000000)
     klog(".")
@@ -95,8 +201,9 @@ fn print_hz(hz: u64)
     klog_dec(khz)
     klog(" MHz")
 
-# Calibrate the TSC (once; later calls return the stored value) and log it.
-pub fn tsc_calibrate() -> u64
+# Calibrate the TSC from `sources` (once; later calls return the stored
+# value) and log the frequency and its source.
+pub fn tsc_calibrate(sources: TscSources) -> u64
     if tsc_hz_value != 0
         return tsc_hz_value
 
@@ -114,10 +221,14 @@ pub fn tsc_calibrate() -> u64
             tsc_source = SOURCE_CPUID15
         else
             hz = 0
-    if hz == 0
+    if hz == 0 and sources.pit_enabled
         hz = pit_calibrate()
         if hz != 0
             tsc_source = SOURCE_PIT
+    if hz == 0
+        hz = hpet_calibrate(sources.hpet_base)
+        if hz != 0
+            tsc_source = SOURCE_HPET
     if hz == 0 and max_leaf >= 0x16
         hz = tsc_hz_from_cpuid16(cpuid(0x16).eax)
         if tsc_hz_plausible(hz)
@@ -135,6 +246,8 @@ pub fn tsc_calibrate() -> u64
         klog(" (CPUID 0x15)")
     else if tsc_source == SOURCE_PIT
         klog(" (PIT)")
+    else if tsc_source == SOURCE_HPET
+        klog(" (HPET)")
     else if tsc_source == SOURCE_CPUID16
         klog(" (CPUID 0x16 base)")
     else
@@ -145,10 +258,10 @@ pub fn tsc_calibrate() -> u64
         klog(", not invariant\n")
     return hz
 
-# TSC frequency in Hz (calibrating on first use).
+# TSC frequency in Hz (calibrating on first use, without an HPET).
 pub fn tsc_hz() -> u64
     if tsc_hz_value == 0
-        return tsc_calibrate()
+        return tsc_calibrate(TscSources { hpet_base: 0, pit_enabled: true })
     return tsc_hz_value
 
 pub fn tsc_invariant() -> bool

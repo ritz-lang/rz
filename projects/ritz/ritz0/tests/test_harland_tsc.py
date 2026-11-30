@@ -6,12 +6,15 @@ CPU was slow; postinit, the ACPI shutdown retry and the ENA driver spun
 `while delay < N` loops of no particular length.
 
 Now arch/x86_64/tsc.ritz calibrates the TSC once (CPUID 0x15 when it names
-the crystal, else PIT channel 2 over a ~10 ms gate, else CPUID 0x16, else a
-deliberately high guess), logs the frequency, and exposes tsc_hz(), time_ns(),
-delay_us() and TSC deadlines; every wait is a deadline on it. The arithmetic
-lives in arch/x86_64/tsc_calc.ritz (no imports, no hardware), which the
-behaviour test compiles into a host program; its exit code names the failed
-claim. The source-level tests pin that the pause-count loops are gone.
+the crystal, else PIT channel 2 over a ~10 ms gate, else the ACPI HPET's main
+counter over a ~10 ms window, else CPUID 0x16, else a deliberately high
+guess), logs the frequency, and exposes tsc_hz(), time_ns(), delay_us() and
+TSC deadlines; every wait is a deadline on it. The HPET is the source the
+Acer A315-24PT needs: its Zen 2 has neither CPUID leaf and its 8254 does not
+tick. The arithmetic lives in arch/x86_64/tsc_calc.ritz (no imports, no
+hardware), which the behaviour test compiles into a host program; its exit
+code names the failed claim. The source-level tests pin that the pause-count
+loops are gone and the calibration order.
 """
 
 import os
@@ -28,9 +31,13 @@ RITZ_ROOT = RITZ0_DIR.parent
 KERNEL_SRC = RITZ_ROOT.parent / "harland" / "kernel" / "src"
 TSC_CALC = KERNEL_SRC / "arch" / "x86_64" / "tsc_calc.ritz"
 TSC = KERNEL_SRC / "arch" / "x86_64" / "tsc.ritz"
+TSC_BOOT = KERNEL_SRC / "arch" / "x86_64" / "tsc_boot.ritz"
 APIC = KERNEL_SRC / "arch" / "x86_64" / "apic.ritz"
 ENA = KERNEL_SRC / "drivers" / "ena" / "device.ritz"
 MAIN = KERNEL_SRC / "main.ritz"
+BOOT_OPTIONS = KERNEL_SRC / "boot_options.ritz"
+BOOT_MAIN = RITZ_ROOT.parent / "harland" / "boot" / "src" / "main.ritz"
+HANDOFF = RITZ_ROOT.parent / "harland" / "boot_abi" / "src" / "handoff.ritz"
 
 PROGRAM = """\
 import arch.x86_64.tsc_calc
@@ -93,6 +100,28 @@ fn main() -> i32
     # the fallback guess errs long: above any real TSC we'd boot on
     if TSC_FALLBACK_HZ < 5000000000 or not tsc_hz_plausible(TSC_FALLBACK_HZ)
         return 19
+    # HPET: femtoseconds per tick -> Hz
+    if hpet_hz_from_period(100000000) != 10000000
+        return 22
+    if hpet_hz_from_period(0) != 0 or hpet_hz_from_period(1000000000000001) != 0
+        return 23
+    # 30M TSC cycles over 100k HPET ticks (10 MHz) is 3 GHz
+    if tsc_hz_from_hpet(30000000, 100000, 100000000) != 3000000000
+        return 24
+    if tsc_hz_from_hpet(30000000, 0, 100000000) != 0 or tsc_hz_from_hpet(30000000, 100000, 0) != 0
+        return 25
+    # ~10 ms of the Acer's 14.318 MHz HPET, rounded down a tick
+    if hpet_ticks_for_us(69841279, 10000) != 143181
+        return 26
+    if hpet_ticks_for_us(0, 10000) != 0 or hpet_ticks_for_us(69841279, 0) != 0
+        return 27
+    # a 32-bit counter's wrap is a small delta, not an underflow
+    if hpet_elapsed(4294967280, 16, false) != 32
+        return 28
+    if hpet_elapsed(100, 50, true) != 0 or hpet_elapsed(50, 100, true) != 50
+        return 29
+    if hpet_elapsed(4294967280, 16, true) != 0
+        return 30
     0
 """
 
@@ -102,7 +131,11 @@ CLAIMS = {1: "PIT constants", 2: "PIT gate -> ~3 GHz", 3: "zero PIT ticks -> 0",
           10: "us -> cycles doesn't overflow", 11: "cycles -> ns", 12: "cycles -> ns non-round",
           13: "cycles -> ns with hz 0", 14: "deadline = now + cycles", 15: "deadline passed at/after",
           16: "deadline saturates", 17: "near-max deadline not passed early", 18: "zero wait passed",
-          19: "fallback errs long", 20: "PIT any gate length", 21: "us -> cycles keeps sub-MHz"}
+          19: "fallback errs long", 20: "PIT any gate length", 21: "us -> cycles keeps sub-MHz",
+          22: "HPET period -> Hz", 23: "unusable HPET period -> 0", 24: "HPET window -> TSC Hz",
+          25: "HPET zero ticks/period -> 0", 26: "~10 ms HPET ticks at 14.318 MHz",
+          27: "HPET window with no period/us -> 0", 28: "32-bit HPET counter wrap",
+          29: "64-bit HPET counter delta", 30: "64-bit HPET counter backstep -> 0"}
 
 
 @pytest.mark.integration
@@ -159,16 +192,51 @@ def test_tsc_module_is_the_one_timer():
     for fn in ("tsc_calibrate", "tsc_hz", "time_ns", "delay_us", "deadline_after_us", "deadline_passed"):
         assert re.search(rf"^pub fn {fn}\(", tsc, re.M), f"tsc.ritz doesn't export {fn}"
     cal = _body(tsc, "tsc_calibrate")
-    # CPUID 0x15 first, then PIT channel 2 (ports 0x42/0x43/0x61), then 0x16
-    assert cal.index("0x15") < cal.index("pit_calibrate()") < cal.index("0x16"), cal
+    # CPUID 0x15 first, then PIT channel 2 (ports 0x42/0x43/0x61), then the
+    # HPET's main counter, then 0x16.
+    assert cal.index("0x15") < cal.index("pit_calibrate()") < cal.index("hpet_calibrate(") < cal.index("0x16"), cal
+    # The PIT is skipped only when a boot option says it does not tick.
+    assert "sources.pit_enabled" in cal, cal
+    assert re.search(r"^pub struct TscSources$", tsc, re.M), "TscSources"
     pit = _body(tsc, "pit_measure")
     for name, port in (("PIT_CH2_DATA", "0x42"), ("PIT_COMMAND", "0x43"), ("PORT_61", "0x61")):
         assert re.search(rf"^const {name}: u16 = {port}$", tsc, re.M), f"{name} is not port {port}"
         assert name in pit, f"pit_measure doesn't use {name}"
     assert "0x80000007" in tsc, "invariant TSC (CPUID 0x80000007 EDX[8]) not checked"
-    # main calibrates early (and logs it) before APs are started
+    # The HPET counter is mapped through the MMIO window, not read at its
+    # physical address, and its clock period comes from the capability
+    # register (bits 63:32, femtoseconds per tick).
+    hpet = _body(tsc, "hpet_open")
+    assert "vmm_map_mmio(" in hpet, hpet
+    assert re.search(r"^const HPET_REG_MAIN_COUNTER: u64 = 0x0F0$", tsc, re.M), "HPET main counter offset"
+    assert re.search(r"^const HPET_REG_CAP_ID: u64 = 0x000$", tsc, re.M), "HPET capability offset"
+    assert re.search(r"^const HPET_CONFIG_ENABLE: u64 = 1 << 0$", tsc, re.M), "HPET enable bit"
+    assert "HPET_PERIOD_SHIFT" in hpet, hpet
+    # The boot phase discovers the table, then calibrates before APs start.
+    boot = _code(TSC_BOOT)
+    assert boot.index("acpi_hpet_base()") < boot.index("tsc_calibrate(")
+    kernel_main = _body(_code(MAIN), "kernel_main")
+    assert kernel_main.index("tsc_boot_init(") < kernel_main.index("init_smp("), kernel_main
+    assert "ap_boot_all()" in _body(_code(MAIN), "init_smp")
+
+
+@pytest.mark.unit
+def test_forced_hpet_boot_option_skips_the_pit():
+    """A boot option suppresses the PIT, so a boot that has an HPET and
+    working CPUID still exercises the fallback the Acer needs."""
+    body = _body(_code(TSC_BOOT), "tsc_boot_init")
+    assert "acpi_early_init(" in body, body
+    assert "acpi_rsdp_from_mb(" in body, body
+    assert body.index("acpi_early_init(") < body.index("acpi_hpet_base()")
+    assert "tsc_calibrate(TscSources" in body, body
     main = _code(MAIN)
-    assert main.index("tsc_calibrate()") < main.index("ap_boot_all()")
+    assert "HARLAND_BOOT_FLAG_TSC_NO_PIT" in main, main
+    assert "tsc_boot_init(" in main, main
+    # One bit of its own, at the next free position.
+    assert re.search(r"^pub const HARLAND_BOOT_FLAG_TSC_NO_PIT: u32 = 65536$", _code(HANDOFF), re.M)
+    # The multiboot2 cmdline word and the UEFI loader's marker file.
+    assert '"tsc-no-pit"' in _code(BOOT_OPTIONS)
+    assert "\\\\harland\\\\tsc-no-pit" in _code(BOOT_MAIN)
 
 
 @pytest.mark.unit
