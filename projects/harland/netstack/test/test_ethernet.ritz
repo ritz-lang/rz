@@ -1,11 +1,12 @@
 # Harland netstack: Ethernet demux (AGAST #4738, docs/RING2_NET.md
 # "Ethernet demux")
 #
-# Ported from docs/stack_example: a frame for a foreign MAC is dropped
-# (Stack._service_rx); ours and broadcast are kept. Only ARP and IPv4 pass
-# the ethertype switch.
+# Ported from docs/stack_example: a frame for a foreign unicast MAC is
+# dropped (Stack._service_rx); ours, broadcast and multicast are kept. ARP,
+# IPv4 and IPv6 pass the ethertype switch; multicast is the NIC's to filter
+# (it holds the joined-group table), so the demux keeps what it delivered.
 
-import netstack.ethernet { MacAddr, EtherType, EthDrop, EthRx, SendError, ETH_PAYLOAD_OFF, eth_demux, eth_header_write, mac_eq, mac_is_broadcast }
+import netstack.ethernet { MacAddr, EtherType, EthDrop, EthRx, SendError, ETH_PAYLOAD_OFF, eth_demux, eth_header_write, mac_eq, mac_is_broadcast, mac_is_multicast }
 
 var g_frame: [64]u8
 
@@ -57,24 +58,66 @@ fn test_broadcast_is_kept() -> i32
     0
 
 [[test]]
-fn test_foreign_mac_is_dropped() -> i32
+fn test_foreign_unicast_is_dropped() -> i32
     let foreign: MacAddr = [0x52, 0x54, 0x00, 0x12, 0x34, 0x57]
     if not dropped(eth_demux(frame_to(foreign, 0x0800), our_mac()), EthDrop.ForeignMac)
         return 1
-    # A multicast group we never joined is foreign too.
-    let mcast: MacAddr = [0x01, 0x00, 0x5E, 0x00, 0x00, 0x01]
-    if not dropped(eth_demux(frame_to(mcast, 0x0800), our_mac()), EthDrop.ForeignMac)
+    # A locally administered unicast address has the group bit clear too.
+    let local: MacAddr = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01]
+    if not dropped(eth_demux(frame_to(local, 0x0800), our_mac()), EthDrop.ForeignMac)
         return 2
     0
 
 [[test]]
-fn test_only_arp_and_ipv4_ethertypes() -> i32
-    if not dropped(eth_demux(frame_to(our_mac(), 0x86DD), our_mac()), EthDrop.Ethertype)
-        return 1                     # IPv6
+fn test_multicast_destination_is_kept() -> i32
+    # The NIC's filter decides which groups arrive; the demux keeps what it
+    # delivered. 33:33:<low 32 bits> is IPv6 multicast (RFC 2464 section 7).
+    let group: MacAddr = [0x33, 0x33, 0xFF, 0xCD, 0x12, 0x34]
+    match eth_demux(frame_to(group, 0x86DD), our_mac())
+        Ok(rx) =>
+            if rx.ethertype != EtherType.Ipv6
+                return 1
+            if not mac_eq(rx.dst, group)
+                return 2
+        Err(_) => return 3
+    # IPv4 multicast passes the same way.
+    let v4_group: MacAddr = [0x01, 0x00, 0x5E, 0x00, 0x00, 0x01]
+    match eth_demux(frame_to(v4_group, 0x0800), our_mac())
+        Ok(rx) =>
+            if rx.ethertype != EtherType.Ipv4
+                return 4
+        Err(_) => return 5
+    0
+
+[[test]]
+fn test_mac_is_multicast_reads_the_group_bit() -> i32
+    let all_nodes: MacAddr = [0x33, 0x33, 0x00, 0x00, 0x00, 0x01]
+    let broadcast: MacAddr = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]
+    let unicast: MacAddr = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]
+    let local: MacAddr = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01]
+    assert mac_is_multicast(all_nodes), "33:33 is a group address"
+    assert mac_is_multicast(broadcast), "broadcast is a group address"
+    assert not mac_is_multicast(unicast), "a NIC address"
+    assert not mac_is_multicast(local), "a locally administered unicast address"
+    0
+
+[[test]]
+fn test_ipv6_ethertype_is_kept() -> i32
+    match eth_demux(frame_to(our_mac(), 0x86DD), our_mac())
+        Ok(rx) =>
+            if rx.ethertype != EtherType.Ipv6
+                return 1
+            if rx.payload.len != 6 or rx.payload[0] != 1 or rx.payload[5] != 6
+                return 2
+        Err(_) => return 3
+    0
+
+[[test]]
+fn test_unknown_ethertypes_are_dropped() -> i32
     if not dropped(eth_demux(frame_to(our_mac(), 0x8100), our_mac()), EthDrop.Ethertype)
-        return 2                     # 802.1Q
+        return 1                     # 802.1Q
     if not dropped(eth_demux(frame_to(our_mac(), 0x0000), our_mac()), EthDrop.Ethertype)
-        return 3
+        return 2
     0
 
 [[test]]
@@ -112,4 +155,21 @@ fn test_header_write_round_trips() -> i32
             if e != SendError.TooBig
                 return 6
         Ok(_) => return 7
+    0
+
+[[test]]
+fn test_header_write_emits_ipv6() -> i32
+    let out: [u8] = @g_frame
+    match eth_header_write(out, peer_mac(), our_mac(), EtherType.Ipv6)
+        Ok(n) =>
+            if n != ETH_PAYLOAD_OFF
+                return 1
+        Err(_) => return 2
+    if out[12] != 0x86 or out[13] != 0xDD
+        return 3
+    match eth_demux(out, peer_mac())
+        Ok(rx) =>
+            if rx.ethertype != EtherType.Ipv6
+                return 4
+        Err(_) => return 5
     0

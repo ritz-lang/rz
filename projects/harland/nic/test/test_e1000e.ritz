@@ -13,7 +13,7 @@
 
 import driver_abi.boot { DriverBoot }
 import driver_abi.link { NetInfo, NETDEV_TYPE_E1000E, ETH_HEADER_LEN }
-import nic.nic { Nic, IrqOn, RxFrame, TxFrame, DmaRun }
+import nic.nic { Nic, IrqOn, RxFrame, TxFrame, DmaRun, MacAddr }
 import nic.e1000e
 import ritzlib.span
 import ritzlib.strview { StrView }
@@ -472,7 +472,10 @@ fn test_up_programs_rings_filters_interrupts_and_link() -> i32
     assert reg(REG_RDH) == 0 and reg(REG_TDH) == 0 and reg(REG_TDT) == 0
     assert reg(REG_RCTL) == (RCTL_EN | RCTL_BAM | RCTL_SECRC)
     assert reg(REG_TCTL) == (TCTL_EN | TCTL_PSP) and reg(REG_TIPG) == TIPG_VALUE
-    for i in 0..MTA_WORDS
+    # Every MTA word is clear but bit 16 of word 0: the all-nodes group,
+    # 33:33:00:00:00:01, joined at bring-up.
+    assert reg(REG_MTA) == (1 << 16)
+    for i in 1..MTA_WORDS
         assert reg(REG_MTA + 4 * i) == 0
     assert reg(REG_ITR) == 0 and reg(REG_RDTR) == 0 and reg(REG_RADV) == 0
     assert reg(REG_IVAR) == 0x800A0908
@@ -729,4 +732,77 @@ fn test_300_sends_recycle_descriptors() -> i32
     # All reclaimed on the next ask.
     let t: TxFrame = must_tx(n)
     assert t.token != NONE and n.tx_busy == 1
+    0
+
+# ---------------------------------------------------------------------------
+# Multicast filtering
+# ---------------------------------------------------------------------------
+
+# Fail the calling test unless `m` selects the MTA bit at `word`/`bit`.
+[[test_helper]]
+fn slot_is(m: MacAddr, word: u32, bit: u32) -> bool
+    match mta_slot(m)
+        Some(s) =>
+            assert s.word == word, "MTA word"
+            assert s.bit == bit, "MTA bit"
+            true
+        None =>
+            assert false, "a group address has an MTA slot"
+            false
+
+[[test]]
+fn test_mta_hash_is_the_low_12_bits_of_the_last_two_octets() -> i32
+    let all_nodes: MacAddr = [0x33, 0x33, 0x00, 0x00, 0x00, 0x01]
+    let solicited: MacAddr = [0x33, 0x33, 0xFF, 0xCD, 0x12, 0x34]
+    let nic: MacAddr = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]
+    assert mta_hash(all_nodes) == 0x010, "33:33:00:00:00:01"
+    assert mta_hash(solicited) == 0x341, "33:33:ff:cd:12:34"
+    # Linux's documented example: 52:54:00:12:34:56 hashes to 0x563.
+    assert mta_hash(nic) == 0x563, "the hash covers bytes 4 and 5"
+    0
+
+[[test]]
+fn test_mta_slot_accepts_group_addresses_and_rejects_unicast() -> i32
+    # A table of group addresses and the bit each selects.
+    slot_is([0x33, 0x33, 0x00, 0x00, 0x00, 0x01], 0, 16)   # ff02::1 all-nodes
+    slot_is([0x33, 0x33, 0x00, 0x00, 0x00, 0x02], 1, 0)    # ff02::2 all-routers
+    slot_is([0x33, 0x33, 0xFF, 0xCD, 0x12, 0x34], 26, 1)   # a solicited-node group
+    slot_is([0x01, 0x00, 0x5E, 0x00, 0x00, 0x01], 0, 16)   # IPv4 multicast
+    # A unicast address names no multicast table bit.
+    assert mta_slot([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]).is_none(), "a NIC address"
+    assert mta_slot([0x02, 0x00, 0x00, 0x00, 0x00, 0x01]).is_none(), "locally administered unicast"
+    0
+
+[[test]]
+fn test_join_sets_the_group_bit_and_leave_clears_it() -> i32
+    let n = fresh()
+    let group: MacAddr = [0x33, 0x33, 0xFF, 0xCD, 0x12, 0x34]
+    n.join_multicast(group)
+    assert reg(REG_MTA + 4 * 26) == (1 << 1)
+    assert reg(REG_MTA) == (1 << 16)          # all-nodes is still joined
+    n.leave_multicast(group)
+    assert reg(REG_MTA + 4 * 26) == 0
+    assert reg(REG_MTA) == (1 << 16)
+    0
+
+[[test]]
+fn test_join_and_leave_keep_other_groups_in_the_same_word() -> i32
+    let n = fresh()
+    # 33:33:aa:bb:10:00 hashes to word 0, bit 1; all-nodes is word 0, bit 16.
+    let group: MacAddr = [0x33, 0x33, 0xAA, 0xBB, 0x10, 0x00]
+    n.join_multicast(group)
+    assert reg(REG_MTA) == ((1 << 16) | (1 << 1))
+    n.leave_multicast(group)
+    assert reg(REG_MTA) == (1 << 16)
+    n.leave_multicast(group)
+    assert reg(REG_MTA) == (1 << 16)
+    0
+
+[[test]]
+fn test_a_unicast_join_writes_no_mta_bit() -> i32
+    let n = fresh()
+    n.join_multicast([0x52, 0x54, 0x00, 0x12, 0x34, 0x56])
+    assert reg(REG_MTA) == (1 << 16)
+    for i in 1..MTA_WORDS
+        assert reg(REG_MTA + 4 * i) == 0
     0

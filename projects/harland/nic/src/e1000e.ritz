@@ -35,7 +35,7 @@
 
 import driver_abi.boot { DriverBoot, DRIVER_IRQ_MSIX, DRIVER_IRQ_MSI }
 import driver_abi.link { NetInfo, NETDEV_TYPE_E1000E, ETH_HEADER_LEN }
-import nic.nic { Nic, IrqOn, RxFrame, TxFrame, DmaRun }
+import nic.nic { Nic, IrqOn, RxFrame, TxFrame, DmaRun, MacAddr, ipv6_all_nodes_mac }
 import ritzlib.span
 import ritzlib.strview { StrView }
 
@@ -83,8 +83,26 @@ pub const REG_TARC1: u32 = 0x3940
 pub const REG_RFCTL: u32 = 0x5008
 pub const REG_FWSM: u32 = 0x5B54
 
-# The multicast table: 128 words, cleared (E1000E.md "Filters").
+# The multicast table: 128 words (E1000E.md "Filters").
 pub const MTA_WORDS: u32 = 128
+
+# One bit of the multicast table array.
+pub struct MtaSlot
+    word: u32
+    bit: u32
+
+# The 12-bit multicast table hash of `mac` (Linux e1000_hash_mc_addr with
+# the default mc_filter_type 0): the low 12 bits of the last two octets.
+pub fn mta_hash(mac: MacAddr) -> u32
+    ((mac[5] as u32) << 4) | ((mac[4] as u32) >> 4)
+
+# The MTA bit that accepts the group address `mac`, or None for a unicast
+# address: the MTA is consulted for multicast destinations only.
+pub fn mta_slot(mac: MacAddr) -> Option<MtaSlot>
+    if (mac[0] & 1) == 0
+        return None
+    let hash: u32 = mta_hash(mac)
+    Some(MtaSlot { word: hash >> 5, bit: hash & 0x1F })
 
 pub const CTRL_GIO_MASTER_DISABLE: u32 = 1 << 2
 pub const CTRL_SLU: u32 = 1 << 6
@@ -454,6 +472,9 @@ pub struct E1000eNic<R: Regs>
     rx_pool: DmaRun
     tx_pool: DmaRun
     mac: [6]u8
+    # The multicast table's shadow: the MTA itself reads back unreliable, so
+    # a join sets a bit here and writes the word, and leave clears it.
+    mta: [MTA_WORDS]u32
     # RX: the device owns slots rx_next.. up to rx_tail; rx_slot is the
     # buffer posted at each. rx_out marks a buffer netd holds.
     rx_slot: [32]u32                 # E1000E_RING
@@ -501,7 +522,11 @@ impl<R: Regs> E1000eNic<R>
         if self.is_pch()
             self.pch_init_hw()
         for i in 0..MTA_WORDS
+            self.mta[i] = 0
             self.regs.wr(REG_MTA + 4 * i, 0)
+        # Every IPv6 node hears neighbour solicitation on ff02::1 before it
+        # has an address, so the all-nodes group is joined here.
+        self.join_multicast(ipv6_all_nodes_mac())
         self.layout(dma)
         self.regs.wr(REG_ITR, 0)
         match part
@@ -1078,3 +1103,22 @@ impl<R: Regs> Nic for E1000eNic<R>
         if self.link_is_up()
             up = 1
         NetInfo { mac: self.mac, link_up: up, device_type: NETDEV_TYPE_E1000E, mtu: E1000E_MTU }
+
+    # Set the group's bit in the MTA shadow and write its word. A unicast
+    # address names no slot and is ignored.
+    fn join_multicast(self: @&E1000eNic<R>, mac: MacAddr)
+        match mta_slot(mac)
+            Some(s) =>
+                let bit: u32 = 1 << s.bit
+                self.mta[s.word] = self.mta[s.word] | bit
+                self.regs.wr(REG_MTA + 4 * s.word, self.mta[s.word])
+            None => pass
+
+    # Clear the group's bit and write its word, leaving other groups in it.
+    fn leave_multicast(self: @&E1000eNic<R>, mac: MacAddr)
+        match mta_slot(mac)
+            Some(s) =>
+                let bit: u32 = 1 << s.bit
+                self.mta[s.word] = self.mta[s.word] & (0xFFFFFFFF ^ bit)
+                self.regs.wr(REG_MTA + 4 * s.word, self.mta[s.word])
+            None => pass
