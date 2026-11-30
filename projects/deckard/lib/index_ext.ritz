@@ -1,0 +1,174 @@
+# index_ext: the cached-tree (`TREE`) and resolve-undo (`REUC`) index
+# extensions.
+#
+# Each parser returns a view of the payload: every `StrView` and every
+# `CacheTree`/`ResolveUndo` borrows the `Index` that owns the extension bytes
+# and must not outlive it. Parsing allocates only the node/entry vector.
+
+import lib.index_io
+import lib.object.id { HashKind, ObjectId }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Bytes }
+import ritzlib.strview { StrView }
+
+# One node of a cached tree: a directory's cached hash.
+pub struct CacheTreeNode
+    path: StrView         # the component relative to the parent; "" at the root
+    parent: i64           # index of the parent node, or -1 for the root
+    entry_count: i64      # entries under this tree, or -1 when git could not cache it
+    id: Option<ObjectId>  # the cached tree object, absent in an invalidated node
+
+# A cached tree, flattened: preorder nodes with a handle to their parent.
+pub struct CacheTree
+    nodes: Vec<CacheTreeNode>
+
+impl CacheTree
+    # The number of nodes.
+    pub fn count(self: @CacheTree) -> i64
+        self.nodes.len()
+
+    # The node at `i`, or None past either end.
+    pub fn node(self: @CacheTree, i: i64) -> Option<@CacheTreeNode>
+        if i < 0 or i >= self.nodes.len()
+            return None
+        Some(@self.nodes[i])
+
+# The two counters and the index of one parsed cached-tree node.
+struct ParsedNode
+    index: i64
+    subtrees: i64
+
+# A signed decimal field of a cached-tree node, bounded so a hostile length
+# cannot overflow the accumulator. `-1` is the invalid-tree marker.
+fn parse_count(raw: [u8], signature: [4]u8) -> Result<i64, IndexError>
+    if raw.len == 0
+        return Err(IndexError.BadExtension(signature))
+    var start: i64 = 0
+    var negative: bool = false
+    if raw[0] == '-'
+        negative = true
+        start = 1
+    let digits: i64 = raw.len - start
+    if digits == 0 or digits > 18
+        return Err(IndexError.BadExtension(signature))
+    var value: i64 = 0
+    for i in start..raw.len
+        let d: u8 = raw[i]
+        if d < '0' or d > '9'
+            return Err(IndexError.BadExtension(signature))
+        value = value * 10 + ((d - '0') as i64)
+    if negative
+        value = -value
+    Ok(value)
+
+# Read one cached-tree node at the cursor and append it to `nodes`.
+fn parse_cache_node(
+    cur: @&Cursor,
+    kind: HashKind,
+    parent: i64,
+    nodes: @&Vec<CacheTreeNode>,
+    signature: [4]u8
+) -> Result<ParsedNode, IndexError>
+    let path_raw = cur.cstring(MAX_PATH_BYTES)?
+    let count_raw = cur.until(' ', 18, IndexError.BadExtension(signature))?
+    let sub_raw = cur.until('\n', 18, IndexError.BadExtension(signature))?
+    let entry_count: i64 = parse_count(count_raw, signature)?
+    let subtree_count: i64 = parse_count(sub_raw, signature)?
+    if entry_count < -1 or subtree_count < 0
+        return Err(IndexError.BadExtension(signature))
+    var id: Option<ObjectId> = None
+    if entry_count == -1
+        if subtree_count != 0
+            return Err(IndexError.BadExtension(signature))
+    else
+        id = Some(cur.object_id(kind)?)
+    let index: i64 = nodes.len()
+    let path: StrView = path_raw.as_strview()
+    nodes.push(CacheTreeNode { path: path, parent: parent, entry_count: entry_count, id: id })
+    Ok(ParsedNode { index: index, subtrees: subtree_count })
+
+# Parse a `TREE` payload. `data` must be exactly one extension's bytes and
+# `signature` is its four bytes, for an error; the tree borrows `data`.
+pub fn parse_cache_tree(
+    data: [u8],
+    kind: HashKind,
+    signature: [4]u8
+) -> Result<CacheTree, IndexError>
+    var nodes: Vec<CacheTreeNode> = vec_new<CacheTreeNode>()
+    if data.len == 0
+        return Ok(CacheTree { nodes: nodes })
+    var cur: Cursor = Cursor.new(data)
+    var remaining: Vec<i64> = vec_new<i64>()
+    var owners: Vec<i64> = vec_new<i64>()
+    let root: ParsedNode = parse_cache_node(@&cur, kind, -1, @&nodes, signature)?
+    if root.subtrees > 0
+        remaining.push(root.subtrees)
+        owners.push(root.index)
+    while remaining.len() > 0
+        let top: i64 = remaining.len() - 1
+        let left: i64 = remaining.last()
+        if left == 0
+            remaining.pop()
+            owners.pop()
+        else
+            remaining.set(top, left - 1)
+            let parent: i64 = owners.last()
+            let child: ParsedNode = parse_cache_node(@&cur, kind, parent, @&nodes, signature)?
+            if child.subtrees > 0
+                remaining.push(child.subtrees)
+                owners.push(child.index)
+    if cur.remaining() != 0
+        return Err(IndexError.BadExtension(signature))
+    Ok(CacheTree { nodes: nodes })
+
+# One resolve-undo record: the three merge stages a path had before it was
+# resolved. A mode of 0 marks a stage that was not present.
+pub struct ResolveUndoEntry
+    path: StrView             # views the REUC payload
+    modes: [3]u32             # stages 1, 2, 3; 0 when absent
+    ids: [3]Option<ObjectId>  # the stage's object, Some exactly when its mode is non-zero
+
+# The records of a `REUC` payload.
+pub struct ResolveUndo
+    entries: Vec<ResolveUndoEntry>
+
+impl ResolveUndo
+    # The number of paths.
+    pub fn count(self: @ResolveUndo) -> i64
+        self.entries.len()
+
+    # The entry at `i`, or None past either end.
+    pub fn entry(self: @ResolveUndo, i: i64) -> Option<@ResolveUndoEntry>
+        if i < 0 or i >= self.entries.len()
+            return None
+        Some(@self.entries[i])
+
+# Parse a `REUC` payload: repeated { path NUL, three mode strings NUL, three
+# raw object ids }, bounded by the payload. `signature` is its four bytes, for
+# an error; the result borrows `data`.
+pub fn parse_resolve_undo(
+    data: [u8],
+    kind: HashKind,
+    signature: [4]u8
+) -> Result<ResolveUndo, IndexError>
+    var entries: Vec<ResolveUndoEntry> = vec_new<ResolveUndoEntry>()
+    var cur: Cursor = Cursor.new(data)
+    while cur.remaining() > 0
+        let path_raw = cur.cstring(MAX_PATH_BYTES)?
+        var modes: [3]u32 = [0, 0, 0]
+        for i in 0..3
+            let raw = cur.until(0, 12, IndexError.BadExtension(signature))?
+            if raw.len > 0
+                match parse_octal(raw.as_strview())
+                    Some(mode) => modes[i] = mode
+                    None => return Err(IndexError.BadExtension(signature))
+        var ids: [3]Option<ObjectId> = [None, None, None]
+        for i in 0..3
+            let id: ObjectId = cur.object_id(kind)?
+            if modes[i] != 0
+                ids[i] = Some(id)
+        let path: StrView = path_raw.as_strview()
+        entries.push(ResolveUndoEntry { path: path, modes: modes, ids: ids })
+    Ok(ResolveUndo { entries: entries })
