@@ -741,7 +741,7 @@ likely-first pre-pass still runs). A tag or release runs the `release` tier
 | `builder-matrix` (one run per package in `builder-image`'s image, the checkout mounted as its workspace; buddhafinger is #4826's first opt-in; hosted only when `builder-fleet` finds Woodpecker down or `builder-watch` sees it not start the commit, else `.woodpecker/builder.yml` runs the same list on huburght, #4846) | no (#4825, #4826, #4847: runs Docker, which the room gate's sandbox doesn't give it) | yes, on a push to main |
 
 The matrix's **gating** packages are the exception to that last row (#5340):
-the bootstrap job's "Test builder-matrix packages with ritz1_selfhosted"
+the bootstrap job's "Test builder-matrix packages with ritz1"
 step runs `rz build` + `rz test` for each of `builder_matrix.gate_packages()`
 (today buddhafinger) before the merge, so a suite that would turn main red
 cannot ride a green train. The skeleton epics are non-gating (#5194) and are

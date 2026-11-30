@@ -112,7 +112,7 @@ def _every_ritz1_exec_goes_through_its_fixture():
     assert not offenders, (
         "these test modules run a ritz1 binary that no fixture built.  Under "
         "xdist that races the build (AGAST #5005).  Ask for `ritz1_bin` (or "
-        "`ritz1_selfhosted`), or parametrize the row with the compiler's name "
+        "`ritz1`), or parametrize the row with the compiler's name "
         "(conftest item 15):\n  " + "\n  ".join(offenders))
 
 
@@ -127,7 +127,7 @@ def _the_guard_sees_each_spelling():
     assert not routes_through_fixture(ast.parse('def test_x(tmp_path):\n    run(RITZ1_BIN)\n'))
     for routed in ('def test_x(ritz1_bin):\n    pass\n',
                    'def test_x(request):\n    request.getfixturevalue("ritz1_bin")\n',
-                   'pytestmark = pytest.mark.usefixtures("ritz1_selfhosted")\n',
+                   'pytestmark = pytest.mark.usefixtures("ritz1")\n',
                    'COMPILERS = ["ritz0", "ritz1_bootstrap"]\n'):
         assert routes_through_fixture(ast.parse(routed)), routed
 
@@ -178,10 +178,10 @@ ROWS = {
     "a_ritz1_row_gets_its_compilers_fixtures[no_params]": _gets([]),
     "a_ritz1_row_gets_its_compilers_fixtures[ritz0]": _gets([], compiler="ritz0"),
     "a_ritz1_row_gets_its_compilers_fixtures[ritz1]": _gets(["ritz1_bin"], compiler="ritz1_bootstrap"),
-    "a_ritz1_row_gets_its_compilers_fixtures[ritz1_selfhosted]":
-        _gets(["ritz1_bin", "ritz1_selfhosted"], compiler="ritz1_selfhosted"),
+    "a_ritz1_row_gets_its_compilers_fixtures[ritz1]":
+        _gets(["ritz1", "ritz1_bin"], compiler="ritz1"),
     "a_ritz1_row_gets_its_compilers_fixtures[any_param_name]":
-        _gets(["ritz1_bin", "ritz1_selfhosted"], site="let", comp="ritz1_selfhosted"),
+        _gets(["ritz1", "ritz1_bin"], site="let", comp="ritz1"),
     "a_ritz1_row_gets_its_compilers_fixtures[not_a_compiler]": _gets([], name="ritz1x", n=3),
     # Not `integration`: it starts no process (item 9), so "ritz1_bootstrap" is a name.
     # test_build.py's `[ritz1-resolve.py]` cache rows are smoke; they stay so.
@@ -222,5 +222,5 @@ def test_a_ritz1_row_fails_when_no_build_ran(tmp_path, monkeypatch, outer_env):
     out = proc.stdout + proc.stderr
     assert re.search(r"\b1 passed\b", out), out[-4000:]          # the ritz0 row
     red = sum(int(n) for n in re.findall(r"(\d+) (?:failed|errors?)\b", out))
-    assert red == 2, out[-4000:]                                    # ritz1, ritz1_selfhosted
+    assert red == 2, out[-4000:]                                    # ritz1_bootstrap, ritz1
     assert "--no-ritz1-build" in out, out[-4000:]

@@ -5,7 +5,7 @@ The Ritz compiler written in Ritz. ritz0 builds it; it then builds itself.
 ## Status
 
 Builds with ritz0 into a native Linux binary that compiles Ritz to LLVM IR,
-and builds itself (`ritz1_selfhosted`). The module map is
+and builds itself (`ritz1`). The module map is
 [ARCHITECTURE.md](ARCHITECTURE.md); sizes and the import graph are
 `make -C projects/ritz arch-report`.
 
@@ -37,7 +37,7 @@ make ritz1_bootstrap
 ritz1 can compile itself:
 
 ```bash
-make bootstrap   # builds ritz1_selfhosted using ritz1
+make bootstrap   # builds ritz1 using ritz1_bootstrap
 make verify      # tests both binaries produce correct output
 ```
 

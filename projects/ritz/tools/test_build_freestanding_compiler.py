@@ -142,7 +142,7 @@ def _text(capsys):
 # --- the acceptance test from the ticket -----------------------------------
 
 
-@pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1_selfhosted"])
+@pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1"])
 def test_failing_ritz1_fails_the_freestanding_build(
     buildpy, stubs, fs_pkg, monkeypatch, capsys, compiler
 ):
@@ -188,7 +188,7 @@ def test_ritz1_command_matches_hosted_path(buildpy, stubs, fs_pkg, monkeypatch):
     ]
 
 
-@pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1_selfhosted"])
+@pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1"])
 def test_ritz1_is_passed_target_os(
     buildpy, stubs, fs_pkg_target_os, monkeypatch, capsys, compiler
 ):
@@ -211,7 +211,7 @@ def test_ritz1_is_passed_target_os(
     assert "does not support freestanding target_os" not in text
 
 
-@pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1_selfhosted"])
+@pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1"])
 def test_ritz1_failure_with_target_os_still_fails(
     buildpy, stubs, fs_pkg_target_os, monkeypatch, capsys, compiler
 ):

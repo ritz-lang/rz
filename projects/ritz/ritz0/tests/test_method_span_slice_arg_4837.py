@@ -2,7 +2,7 @@
 parameter is a view, as it is for a free fn's (LANGUAGE_SPEC §3.4: "unless a
 `Span` is expected ... a `Span<T>` (or `[T]`) `let`, return value, argument").
 
-Before the fix ritz1 and ritz1_selfhosted passed vec_slice's copy, a
+Before the fix ritz1_bootstrap and ritz1 passed vec_slice's copy, a
 `%Vec$u8`, where `H_rec` takes a `%Span$u8`, and exited 0 on IR clang refused;
 ritz0 refused the program ("parameter `a` is declared `Span$u8` but its
 argument is a `Vec$u8`").  The free call `take(v[0..n])` was right on all three.

@@ -1,7 +1,7 @@
 """The builder image's Python file list is complete (AGAST #4847).
 
 projects/builder/stage_tree.py's PYTHON_FILES is every Python file the image
-ships: `rz`'s build pipeline under ritz1_selfhosted, and ritz0's front end
+ships: `rz`'s build pipeline under ritz1, and ritz0's front end
 for the interface hashes. Nothing in the room gate builds the image, so a
 ritz0 change that adds an import (#4844's ritz0/instance_site.py) left the
 list short, and every package the image ran died in `import build_pipeline`

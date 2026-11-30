@@ -51,7 +51,7 @@ from test_ref_into_value import RITZ1_BUILD, RITZ_ROOT, _compile
 
 pytestmark = pytest.mark.integration
 
-COMPILERS = ["ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz1_bootstrap", "ritz1"]
 
 # TYPE_* (ritz1/src/ast.ritz) and EXPR_* kinds, for reading the table below.
 UNKNOWN, I32, I64, U8, BOOL, PTR, U16 = -1, 1, 2, 3, 4, 5, 9

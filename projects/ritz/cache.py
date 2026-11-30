@@ -30,10 +30,17 @@ import json
 import hashlib
 import os
 import shutil
+import sys
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Optional, Dict, List, Set, Tuple
+
+# Tools load this module from its path (regression_baseline_keys.py does), so
+# its directory may not be on sys.path; the sibling name table must still
+# import.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from compiler_names import normalize as normalize_compiler
 
 
 CACHE_DIR_NAME = ".ritz-cache"
@@ -211,10 +218,11 @@ def compute_compiler_hash(project_root: Path, compiler: str = "ritz0") -> str:
     ``compiler_identity.hash_ritz0_sources``: the files ritz0's entry points
     can import (``emitter/fn_cache.py`` keys sigs by the same digest). Tests,
     conftest.py and ``ritz0/harness/`` are outside it by construction.
-    ``ritz1_bootstrap`` / ``ritz1_selfhosted``: the driver files plus the binary
+    ``ritz1_bootstrap`` / ``ritz1``: the driver files plus the binary
     under ``ritz1/build/``; a missing binary returns the sentinel ``"<compiler>-missing"`` so state
     recorded without it is invalidated once it appears.
     """
+    compiler = normalize_compiler(compiler)
     h = hashlib.sha256()
     h.update(f"compiler={compiler}\n".encode())  # namespace the digest
 
@@ -232,7 +240,7 @@ def compute_compiler_hash(project_root: Path, compiler: str = "ritz0") -> str:
         h.update(b"ritz0-sources\x00" + sources.encode())
         return h.hexdigest()
 
-    if compiler in ("ritz1_bootstrap", "ritz1_selfhosted"):
+    if compiler in ("ritz1_bootstrap", "ritz1"):
         binary = project_root / "ritz1" / "build" / compiler
         if not binary.is_file():
             return f"{compiler}-missing"
@@ -282,7 +290,7 @@ def _compiler_stamp(project_root: Path, compiler: str) -> str:
                                if d not in ("__pycache__", ".pytest_cache")]
                 for fn in sorted(filenames):
                     _stamp(Path(dirpath) / fn)
-    elif compiler in ("ritz1_bootstrap", "ritz1_selfhosted"):
+    elif compiler in ("ritz1_bootstrap", "ritz1"):
         binary = project_root / "ritz1" / "build" / compiler
         if binary.is_file():
             _stamp(binary)
@@ -316,13 +324,14 @@ def compute_codegen_hash(project_root: Path, compiler: str = "ritz0") -> str:
     """The compiler identity that changes compiled output (AGAST #5066).
 
     The CAS key's `compiler` component: the compiler's own codegen -- ritz0's
-    sources minus the build-driver files, or the ritz1/selfhosted binary --
+    sources minus the build-driver files, or the ritz1 binary --
     and nothing else. Codegen flags and the producer are already in the key's
     `flags`, so a driver edit (build.py, cas.py, packages.py, ...) that does
     not touch codegen leaves every module key unchanged. The full fingerprint
     (`compute_compiler_hash`) stays for the import-scan store and package
     stamps, which genuinely depend on the driver.
     """
+    compiler = normalize_compiler(compiler)
     h = hashlib.sha256()
     h.update(f"codegen-compiler={compiler}\n".encode())
 
@@ -335,7 +344,7 @@ def compute_codegen_hash(project_root: Path, compiler: str = "ritz0") -> str:
         h.update(b"ritz0-codegen\x00" + sources.encode())
         return h.hexdigest()
 
-    if compiler in ("ritz1_bootstrap", "ritz1_selfhosted"):
+    if compiler in ("ritz1_bootstrap", "ritz1"):
         binary = project_root / "ritz1" / "build" / compiler
         if not binary.is_file():
             return f"{compiler}-missing"
@@ -350,13 +359,13 @@ class BuildCache:
     """Import closures of Ritz sources, plus the compiler fingerprint.
 
     `project_root` is the ritz project (auto-detected when None); `compiler`
-    ("ritz0", "ritz1_bootstrap", "ritz1_selfhosted") selects the fingerprint and
+    ("ritz0", "ritz1_bootstrap", "ritz1") selects the fingerprint and
     namespaces the cache directory.
     """
 
     def __init__(self, project_root: Optional[Path] = None, compiler: str = "ritz0"):
         self.project_root = project_root
-        self.compiler = compiler
+        self.compiler = normalize_compiler(compiler)
         self._cache_dir: Optional[Path] = None
         self._compiler_hash: Optional[str] = None
         self._codegen_hash: Optional[str] = None

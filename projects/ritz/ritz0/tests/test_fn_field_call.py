@@ -12,7 +12,7 @@ THE RULE (LARB R41)
 A method `f` wins; otherwise a `fn(...)` field `f` is called with exactly the
 written arguments (`h` isn't passed). A type with both a method and a fn field
 named `f` refuses `h.f(...)` at `f`, naming `(h.f)(...)`, which always calls
-the field. Each row runs on ritz0, ritz1 and ritz1_selfhosted (#3381).
+the field. Each row runs on ritz0, ritz1_bootstrap and ritz1 (#3381).
 """
 
 import pytest

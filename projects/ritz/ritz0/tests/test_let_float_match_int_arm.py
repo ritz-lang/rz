@@ -751,7 +751,7 @@ def test_ritz0_refuses_u64_payload_arm_as_u64(run_ritz0, tmp_path):
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1_selfhosted"])
+@pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1"])
 @pytest.mark.parametrize("ty", ["u64", "i64"])
 def test_ritz1_refuses_64bit_payload_arm(ritz1_bin, tmp_path, compiler, ty):
     binary = ritz1_bin if compiler == "ritz1_bootstrap" else SELFHOSTED_BIN
@@ -771,8 +771,8 @@ def test_ritz1_refuses_64bit_payload_arm(ritz1_bin, tmp_path, compiler, ty):
 # negative. ritz1 gives 4e9. Each form, u32 and an i32 control, on all three
 # compilers; a u64 `n` is refused as `u64` in both forms.
 
-SELFHOSTED_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_selfhosted"
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+SELFHOSTED_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 INT_MATCH_BINDING_IN_ARM_LET = """\
 fn g(k: TY) -> f64
@@ -856,7 +856,7 @@ def test_ritz0_refuses_int_match_u64_binding_as_u64(run_ritz0, tmp_path, form):
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1_selfhosted"])
+@pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1"])
 @pytest.mark.parametrize("form", sorted(INT_MATCH_FORMS))
 def test_ritz1_refuses_int_match_u64_binding_as_u64(
         ritz1_bin, tmp_path, compiler, form):
@@ -908,7 +908,7 @@ fn main() -> i32
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1_selfhosted"])
+@pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1"])
 @pytest.mark.parametrize("form", sorted(ARM_BINDING_SCOPE))
 def test_ritz1_arm_binding_type_ends_with_the_arm(
         ritz1_bin, tmp_path, compiler, form):

@@ -27,7 +27,7 @@ import test_ritz1_for_header as for_header
 compile_with = for_header.compile_with
 run_with = for_header.run_with
 
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 EXPECTED = 7
 
 PRELUDE_D = """\
@@ -157,7 +157,7 @@ pub fn main() -> i32
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1_selfhosted"])
+@pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1"])
 def test_unnameable_if_deref_is_a_located_error(compile_with, compiler):
     comp, _, _ = compile_with(compiler, "mixed_if", MIXED_IF)
     assert comp.returncode != 0

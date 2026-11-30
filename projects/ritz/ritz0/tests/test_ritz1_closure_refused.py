@@ -1,4 +1,4 @@
-"""AGAST #3471 (LARB R56): ritz1 and ritz1_selfhosted refuse a closure or
+"""AGAST #3471 (LARB R56): ritz1_bootstrap and ritz1 refuse a closure or
 lambda written as an expression, located at the `|` (or `||`) or `fn` that
 opens it, in ritz0's words (#3470, test_closures_refused.py):
 
@@ -21,7 +21,7 @@ pytestmark = pytest.mark.integration
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 RITZ1_BUILD = RITZ_ROOT / "ritz1" / "build"
-RITZ1S = ["ritz1_bootstrap", "ritz1_selfhosted"]
+RITZ1S = ["ritz1_bootstrap", "ritz1"]
 
 # One more shape than ritz0's rows: several params, one typed.
 ROWS = dict(

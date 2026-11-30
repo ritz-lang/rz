@@ -11,7 +11,7 @@ no case for a call. A read now spills the call's value to a slot and indexes
 it there, as if a local held it, and evaluates the call once. A store or `@`
 into a call's value isn't a place: test_call_temporary_place.py (#2518).
 
-ritz1 and ritz1_selfhosted read an element of a by-value call's field rows, and
+ritz1_bootstrap and ritz1 read an element of a by-value call's field rows, and
 walk a row with `for` (#2410).  AGAST #2517: they also copy a whole row into a
 `let` (`let row: [3]i32 = mk().m[1]`), from any N-D array a row of which they
 can address, and read any field through a call returning `*R`, which is the
@@ -27,14 +27,14 @@ import pytest
 from test_borrow_param_ref_field import _compile, _run
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
-SELFHOSTED_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_selfhosted"
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
-RITZ1S = ["ritz1_bootstrap", "ritz1_selfhosted"]
+SELFHOSTED_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
+RITZ1S = ["ritz1_bootstrap", "ritz1"]
 
 
 @pytest.fixture
 def run_with(ritz1_bin, tmp_path):
-    bins = {"ritz1_bootstrap": ritz1_bin, "ritz1_selfhosted": SELFHOSTED_BIN}
+    bins = {"ritz1_bootstrap": ritz1_bin, "ritz1": SELFHOSTED_BIN}
 
     def go(compiler, name, program):
         if compiler == "ritz0":
@@ -45,7 +45,7 @@ def run_with(ritz1_bin, tmp_path):
 
 @pytest.fixture
 def compile_with(ritz1_bin, tmp_path):
-    bins = {"ritz1_bootstrap": ritz1_bin, "ritz1_selfhosted": SELFHOSTED_BIN}
+    bins = {"ritz1_bootstrap": ritz1_bin, "ritz1": SELFHOSTED_BIN}
 
     def go(compiler, name, program):
         if compiler == "ritz0":

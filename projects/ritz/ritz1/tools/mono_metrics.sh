@@ -2,7 +2,7 @@
 #
 # mono_metrics.sh - ritz1's monomorphisation pressure metric (AGAST #5382).
 #
-# Compiles a fixed corpus with ritz1_selfhosted and records, per case, the
+# Compiles a fixed corpus with ritz1 and records, per case, the
 # emitted function count by monomorphised prefix (the text before the first
 # '$') and the IR byte size.  Compile wall time is reported on stderr and
 # never compared: the figures the baseline holds are clock-free.
@@ -22,7 +22,7 @@ SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 RITZ_DIR=$(cd -- "$SCRIPT_DIR/../.." && pwd)          # projects/ritz
 REPO_ROOT=$(cd -- "$RITZ_DIR/../.." && pwd)           # the workspace root
 
-DEFAULT_COMPILER="$RITZ_DIR/ritz1/build/ritz1_selfhosted"
+DEFAULT_COMPILER="$RITZ_DIR/ritz1/build/ritz1"
 DEFAULT_BASELINE="$SCRIPT_DIR/mono_baseline.tsv"
 DEFAULT_FIXTURE="$SCRIPT_DIR/mono_fixture.ritz"
 

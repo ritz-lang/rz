@@ -30,9 +30,9 @@ from ritz0_inproc import run_ritz0
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
-# The gate builds ritz1_selfhosted before pytest (see test_ritz1_array_elem_slot).
-SELFHOSTED_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_selfhosted"
-RITZ1_BINS = {"ritz1_bootstrap": RITZ1_BIN, "ritz1_selfhosted": SELFHOSTED_BIN}
+# The gate builds ritz1 before pytest (see test_ritz1_array_elem_slot).
+SELFHOSTED_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
+RITZ1_BINS = {"ritz1_bootstrap": RITZ1_BIN, "ritz1": SELFHOSTED_BIN}
 # Build product, not a tracked file — see test_ritz1_ptr_arith_chain.py.
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 

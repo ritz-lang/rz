@@ -6,7 +6,7 @@ typed `u8`: it compares a `u8` scrutinee exactly as `40` does, under the same
 catch-all and repeated-arm rules. On any other scrutinee it is an error at the
 pattern. `40 =>` beside `'(' =>` is the same test, so the second is unreachable.
 
-Every row goes through ritz0, ritz1 and ritz1_selfhosted, which must agree. The
+Every row goes through ritz0, ritz1_bootstrap and ritz1, which must agree. The
 run rows are load-bearing: they execute each arm's result, so a compiler that
 refuses every char pattern fails them.
 """

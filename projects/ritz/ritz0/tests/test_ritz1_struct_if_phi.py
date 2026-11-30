@@ -271,7 +271,7 @@ pub fn main() -> i32
 """
 
 
-# Every case on ritz0 and ritz1, as before; ritz1_selfhosted never ran these.
+# Every case on ritz0 and ritz1, as before; ritz1 never ran these.
 TABLE = [
     *(Row(_chain_id(size, kind, chain, pos), COMPILERS, Run(_program(size, kind, chain, pos), _expected(kind, chain)))
       for size, kind, chain, pos in itertools.product(SIZES, ARMS, CHAINS, POSITIONS)),

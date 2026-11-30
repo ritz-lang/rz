@@ -26,7 +26,7 @@ import pytest
 
 from test_large_struct_copy import _ll
 
-COMPILERS = ("ritz0", "ritz1_bootstrap", "ritz1_selfhosted")
+COMPILERS = ("ritz0", "ritz1_bootstrap", "ritz1")
 
 # The shape of squeeze's DeflateStream: tall enough that a whole-struct load
 # crashes LLVM 21.1.8 at -O0, not merely wasteful.

@@ -9,7 +9,7 @@
 2. a struct was an `icmp eq i64 %P-value`, which clang rejects.
 
 ritz0 refuses both at the comparison (_reject_aggregate_compare); ritz1 and
-ritz1_selfhosted now do too, with the same hint: tags-only for a payload enum,
+ritz1 now do too, with the same hint: tags-only for a payload enum,
 `a.eq(b)` / `a.eq_string(@b)` for a StrView / String.
 
 What still compiles: a fieldless enum's tags (#1660), pointers to structs, and
@@ -31,7 +31,7 @@ from ritz0_inproc import run_ritz0
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 RITZ1_BUILD = RITZ_ROOT / "ritz1" / "build"
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
-RITZ1S = ["ritz1_bootstrap", "ritz1_selfhosted"]
+RITZ1S = ["ritz1_bootstrap", "ritz1"]
 
 _SHAPE = "enum Shape\n    Circle(i32)\n    Dot\n"
 _P = "struct P\n    a: i32\n"

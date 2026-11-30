@@ -19,7 +19,7 @@ summary.  What is left unlocated is what has no position to report: a source
 `struct StrView` of the wrong layout (a StructDef records none) and the
 multi-dimensional leak tally.
 
-Rows run through ritz1 and ritz1_selfhosted (ritz0 has no such summary).
+Rows run through ritz1_bootstrap and ritz1 (ritz0 has no such summary).
 """
 
 import os
@@ -31,7 +31,7 @@ import pytest
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 RITZ1_BUILD = RITZ_ROOT / "ritz1" / "build"
 
-COMPILERS = ["ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz1_bootstrap", "ritz1"]
 
 SUMMARY = "unlowerable expression(s); refusing to write output"
 

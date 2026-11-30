@@ -3,7 +3,7 @@
 Aaron's ruling (2026-11-06, goal 5: ritzlib APIs take slices and structs,
 not pointers): a ritzlib function that only reads a StrView declares it
 `StrView`, and its callers pass `x`, not `@x`. A StrView is `{ptr, len}`:
-ritz0, ritz1 and ritz1_selfhosted all pass it as a first-class LLVM
+ritz0, ritz1_bootstrap and ritz1 all pass it as a first-class LLVM
 aggregate, which x86-64 lowers to two registers, so by value costs no copy
 through memory.
 

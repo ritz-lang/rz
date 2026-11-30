@@ -5,7 +5,7 @@
 call returns, as `p[0].a` is on a local `p: @Vec<P>` (LARB R9, #2440).
 ritz0 indexed the pointer by whole Vecs, took `h.get()[0]` for the Vec
 itself and refused `.a` ("Unknown field 'a' in struct 'Vec$P'"); ritz1 and
-ritz1_selfhosted were "unhandled EXPR_MEMBER".  A field holding one,
+ritz1 were "unhandled EXPR_MEMBER".  A field holding one,
 `w.p[0]`, failed the same way.
 
 The rows split by base shape (method call, function call, field) and by use

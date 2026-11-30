@@ -49,7 +49,7 @@ from test_ritz1_large_struct_ret import (
 )
 from test_ritz1_builtin_struct_shadow import RITZ_ROOT
 
-SELFHOSTED_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_selfhosted"
+SELFHOSTED_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
 
 COMPILERS = ("ritz0", "ritz1_bootstrap")
 
@@ -62,7 +62,7 @@ def _ll(compiler: str, tmp_path, name: str, program: str):
         return _ritz0_ll(tmp_path, name, program)
     if compiler == "ritz1_bootstrap":
         return _ritz1_ll(tmp_path, name, program)
-    # ritz1_selfhosted: the gate builds it before pytest.
+    # ritz1: the gate builds it before pytest.
     src = tmp_path / f"{name}.ritz"
     src.write_text(program)
     ll = tmp_path / f"{name}_{compiler}.ll"
@@ -407,7 +407,7 @@ pub fn main() -> i32
 ORDER_PARAMS = [
     (compiler, name)
     for name in ORDER_CASES
-    for compiler in ("ritz0", "ritz1_bootstrap", "ritz1_selfhosted")
+    for compiler in ("ritz0", "ritz1_bootstrap", "ritz1")
 ]
 
 

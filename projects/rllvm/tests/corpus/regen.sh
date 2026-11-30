@@ -1,17 +1,17 @@
 #!/bin/bash
-# Regenerate the frozen .ll corpus from ../../corpus-src/ with ritz1_selfhosted, its
+# Regenerate the frozen .ll corpus from ../../corpus-src/ with ritz1, its
 # ritz0/ entries with ritz0 (llvmlite's typed-pointer dialect, AGAST #5038),
 # and copy the two runtime shims. A person runs this after changing a source;
 # CI never does. Commit the regenerated text as it comes out.
 #
-#   RITZ1=<path to ritz1_selfhosted> bash regen.sh
+#   RITZ1=<path to ritz1> bash regen.sh
 set -euo pipefail
 cd "$(dirname "$0")"
 ROOT=$(cd ../../../.. && pwd)
-RITZ1=${RITZ1:-$ROOT/projects/ritz/ritz1/build/ritz1_selfhosted}
+RITZ1=${RITZ1:-$ROOT/projects/ritz/ritz1/build/ritz1}
 RITZ=$ROOT/projects/ritz
 SRC=$ROOT/projects/rllvm/corpus-src   # not under tests/: rz test reads only test/
-[ -x "$RITZ1" ] || { echo "regen.sh: no ritz1_selfhosted at $RITZ1" >&2; exit 1; }
+[ -x "$RITZ1" ] || { echo "regen.sh: no ritz1 at $RITZ1" >&2; exit 1; }
 
 # ritz1's sig cache skips a source it thinks unchanged and then writes no .ll;
 # a fresh cache, and deleting each output first, make every file regenerate.

@@ -23,9 +23,9 @@ of gating. Filing needs AGAST_TOKEN, a CI secret on GitHub and Woodpecker
 A package is eligible (`eligible_packages()`) if either:
 
 - it is swept by `rz`'s workspace (`discover_projects()`) and has no open
-  `build` or `parity` known-failures entry under ritz1_selfhosted (those
+  `build` or `parity` known-failures entry under ritz1 (those
   excuses live in known-failures/, once each, not duplicated here: a
-  package ritz1_selfhosted cannot build or whose tests only pass under
+  package ritz1 cannot build or whose tests only pass under
   ritz0 would turn every matrix run red for a reason already tracked); or
 - it is excluded from the workspace (rz.toml [workspace.exclude]) and its
   reason names `OPT_IN_MARKER`: an excluded package still gets a gate, just
@@ -103,7 +103,7 @@ MATRIX_EPICS = {
 #: Swept packages the builder can't run, and why (AGAST #4847).
 NOT_IN_MATRIX = {
     # The entrypoint copies the mounted package over the workspace's
-    # projects/ritz, which then has no ritz1/build/ritz1_selfhosted: the
+    # projects/ritz, which then has no ritz1/build/ritz1: the
     # entrypoint's own compiler check refuses the run (exit 2). The compiler
     # is the image, and main.yml's bootstrap job gates it.
     "ritz": "the compiler's own package, gated by the bootstrap job",
@@ -138,8 +138,8 @@ def eligible_packages(rz=None, known=None) -> list[str]:
     """Every package the builder could run, sorted (module docstring)."""
     rz = rz or load_rz()
     known = known or known_failures
-    excused = (set(known.entries_for("build", "ritz1_selfhosted")) |
-              set(known.entries_for("parity", "ritz1_selfhosted")))
+    excused = (set(known.entries_for("build", "ritz1")) |
+              set(known.entries_for("parity", "ritz1")))
     swept = {p for p in rz.discover_projects()
              if p not in excused and p not in NOT_IN_MATRIX}
     return sorted(swept | _opted_in_excluded(rz))
@@ -156,7 +156,7 @@ def list_packages(rz=None, known=None, only=MATRIX_PACKAGES) -> list[str]:
         raise ValueError(
             f"builder matrix packages not eligible: {missing} (neither swept "
             f"nor opted in, or swept with a build/parity known failure under "
-            f"ritz1_selfhosted)")
+            f"ritz1)")
     return list(only)
 
 

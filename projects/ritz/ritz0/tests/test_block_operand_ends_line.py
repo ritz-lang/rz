@@ -42,7 +42,7 @@ operand shapes, which leave the loop at different depths; and every infix
 token at the start of the next line, which is now its own statement (refused
 there, or a statement of its own), never part of the `let`.  The infix rows
 are checked against the parser's precedence table, so a new operator gets one.
-ritz0 runs the `match` and `if` shapes, and so do ritz1 and ritz1_selfhosted
+ritz0 runs the `match` and `if` shapes, and so do ritz1_bootstrap and ritz1
 since #4553 (`if`) and #4049 (`match`, in every statement form).
 """
 
@@ -292,7 +292,7 @@ fn main() -> i32
     42
 """
 
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 
 @pytest.mark.integration
@@ -311,7 +311,7 @@ def test_match_operand_in_every_statement_form_runs(request, tmp_path, compiler)
 # tail run as on ritz0: a swallowed line would not return 0.
 @pytest.mark.integration
 @pytest.mark.batched
-@pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1_selfhosted"])
+@pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1"])
 def test_ritz1_match_operand_then_store_and_tail_runs(request, tmp_path, compiler):
     request.getfixturevalue("ritz1_bin")
     assert _run(compiler, tmp_path, "match_operand", MATCH_PROGRAM) == 0

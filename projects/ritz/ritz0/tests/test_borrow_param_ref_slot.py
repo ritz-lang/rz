@@ -811,8 +811,8 @@ SELF_HOSTED = {
 
 @pytest.mark.integration
 @pytest.mark.parametrize("name", sorted(SELF_HOSTED))
-def test_ritz1_selfhosted_runs_the_reference_rows(tmp_path, name):
-    assert _run_any("ritz1_selfhosted", tmp_path, name, SELF_HOSTED[name]) == 3
+def test_ritz1_runs_the_reference_rows(tmp_path, name):
+    assert _run_any("ritz1", tmp_path, name, SELF_HOSTED[name]) == 3
 
 
 @pytest.mark.integration
@@ -1079,8 +1079,8 @@ CALL_ARMS = ("call_let_if", "call_tail_match", "call_else_if_field", "call_deref
 
 @pytest.mark.integration
 @pytest.mark.parametrize("name", CALL_ARMS)
-def test_ritz1_selfhosted_joins_a_call_arm(tmp_path, name):
-    assert _run_any("ritz1_selfhosted", tmp_path, name, ARM_MODELS[name]) == 3
+def test_ritz1_joins_a_call_arm(tmp_path, name):
+    assert _run_any("ritz1", tmp_path, name, ARM_MODELS[name]) == 3
 
 
 # A variant payload is a reference slot like any other.

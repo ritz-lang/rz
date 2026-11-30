@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # End-to-end proof that Stage 5 turns a real, allowlist-silenced ritz1 vs
-# ritz1_selfhosted divergence into a non-zero exit.
+# ritz1 divergence into a non-zero exit.
 #
 # WHY THIS EXISTS
 # ---------------
@@ -15,11 +15,11 @@
 # reproducible on every box, so we synthesise one instead, through two env-var
 # hooks in regression.sh (see "Stage 5 proof hooks" there):
 #
-#   1. RITZ_REGRESSION_INJECT_SELFHOSTED_REJECT makes ritz1_selfhosted reject
+#   1. RITZ_REGRESSION_INJECT_SELFHOSTED_REJECT makes ritz1 reject
 #      one example that plainly compiles under both.
 #   2. RITZ_KNOWN_FAILURES points the suite at a temporary copy of
 #      known-failures/ plus a `regression` ritz1 entry for that example
-#      (ritz1 entries cover ritz1_selfhosted).  Stage 4 therefore reports the
+#      (ritz1_bootstrap entries cover ritz1).  Stage 4 therefore reports the
 #      rejection as a benign "known, AGAST #..." SKIP and contributes zero
 #      failures -- precisely the situation in which the old gate exited 0.
 #   3. Assert the suite now exits 1, and that Stage 5 is what made it red.
@@ -89,8 +89,8 @@ RITZ_KNOWN_FAILURES="$TMP_KF" python3 "$ROOT_DIR/tools/known_failures.py" check 
 
 # --- 2. run it ---------------------------------------------------------------
 if [[ $INJECT -eq 1 ]]; then
-    echo "Running the suite with a synthetic ritz1/ritz1_selfhosted divergence on:"
-    echo "  $VICTIM  (rejected by ritz1_selfhosted, and listed so Stage 4 skips it)"
+    echo "Running the suite with a synthetic ritz1_bootstrap/ritz1 divergence on:"
+    echo "  $VICTIM  (rejected by ritz1, and listed so Stage 4 skips it)"
 else
     echo "CONTROL: running the suite with $VICTIM listed but NOT rejected;"
     echo "  Stage 5 should pass and this proof should report NOT PROVEN."
@@ -125,7 +125,7 @@ check "Stage 4 reports the victim as a known failure" \
 check "Stage 4 itself records zero failures"      "grep -q 'Stage 4: .* 0 failed' '$LOG'"
 check "Stage 5 is the stage that failed"          "grep -q 'Stage 5: FAILED' '$LOG'"
 check "Stage 5 names the divergent example"       \
-      "grep -q '$VICTIM: accepted by ritz1_bootstrap, REJECTED by ritz1_selfhosted' '$LOG'"
+      "grep -q '$VICTIM: accepted by ritz1_bootstrap, REJECTED by ritz1' '$LOG'"
 check "Stage 5 says the allowlist cannot help"    "grep -q 'NOT allowlistable' '$LOG'"
 
 echo ""

@@ -16,8 +16,8 @@ Steps, cheapest and most-likely-broken first:
                                           on are enforced (#2745; SETUP ERROR)
   1. check-no-s-strings, regen-check      banned syntax, generator drift
   2. pytest -m smoke  (ritz0/, serial)    broken ritz0 front end / tooling
-  3. build ritz1 (incremental, -j)        ritz1 does not build
-  4. canary matrix, ritz0 + ritz1         ritz1 builds but compiles nothing,
+  3. build ritz1_bootstrap (incremental, -j)  ritz1 does not build
+  4. canary matrix, ritz0 + ritz1_bootstrap  ritz1 builds but compiles nothing,
      over tools/smoke_canaries.txt        or miscompiles the basics
   5. ritz1 compiles tokens_gen.ritz and   self-hosting totally broken
      `clang -c` accepts the .ll
@@ -312,7 +312,7 @@ def build_steps(out: TextIO = sys.stdout) -> list[Step]:
         Step("check-no-s-strings", 2, lambda: _run(_make("check-no-s-strings"), out=out)),
         Step("regen-check", 3, lambda: _run(_make("regen-check"), out=out)),
         Step("pytest -m smoke", 45, lambda: pytest_smoke(out)),
-        Step("build ritz1", 30, lambda: build_ritz1(out)),
+        Step("build ritz1_bootstrap", 30, lambda: build_ritz1(out)),
         Step("canary matrix", 20, lambda: canary_matrix(out)),
         Step("ritz1 self-compile", 10, lambda: self_compile(out=out)),
     ]

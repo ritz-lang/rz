@@ -2,7 +2,7 @@
 (AGAST #5340).
 
 Train rz-train/bf0424a7b27c passed `make ci-local` (EXIT=0) and would have
-turned main red: `./rz test buddhafinger --compiler ritz1_selfhosted` failed
+turned main red: `./rz test buddhafinger --compiler ritz1` failed
 in test_save.ritz (ritzl `store %T`, AGAST #5338). The gate built the editor
 and booted it on Harland, but nothing in the bootstrap job ran its ritzunit
 suite; main.yml's builder-matrix job does, after the merge. This file holds
@@ -11,13 +11,13 @@ package list, to `builder_matrix.gate_packages()`.
 
 The list is the matrix's *gating* packages, not all of MATRIX_PACKAGES. The
 skeleton epics (deckard, rythoz, z8) are deliberately non-gating (AGAST
-#5194): on bf0424a7 the first two do not even build under ritz1_selfhosted,
+#5194): on bf0424a7 the first two do not even build under ritz1,
 and gating them would block every train on another epic's work in progress.
 What makes a gating package eligible is its own Makefile pinning
-ritz1_selfhosted (`COMPILER := ...` / `--compiler ...`), which keeps it out
+ritz1 (`COMPILER := ...` / `--compiler ...`), which keeps it out
 of the `--all` sweeps and is why the builder matrix exists at all; a gating
 package that stops pinning it is a real drift and fails
-`test_every_gating_package_pins_ritz1_selfhosted`.
+`test_every_gating_package_pins_ritz1`.
 """
 
 from __future__ import annotations
@@ -41,7 +41,7 @@ VARIABLE = "SELFHOSTED_MATRIX_PKGS"
 
 #: The step main.yml's bootstrap job adds; ci_local parses it, so the train
 #: gate (run-gate.sh's `make ci-local`) runs it with no train.sh change.
-STEP = "Test builder-matrix packages with ritz1_selfhosted"
+STEP = "Test builder-matrix packages with ritz1"
 
 
 def _makefile_packages() -> list[str]:
@@ -57,7 +57,7 @@ def _target_recipe() -> str:
 
 
 def _pins_selfhosted(package: str) -> bool:
-    """Whether the package's own Makefile or ritz.toml pins ritz1_selfhosted,
+    """Whether the package's own Makefile or ritz.toml pins ritz1,
     reading only live (non-comment) lines."""
     for name in ("Makefile", "ritz.toml"):
         path = REPO_ROOT / "projects" / package / name
@@ -65,8 +65,8 @@ def _pins_selfhosted(package: str) -> bool:
             continue
         for line in path.read_text().splitlines():
             line = line.split("#", 1)[0]
-            if (re.search(r"\bCOMPILER\s*[:?]?=\s*ritz1_selfhosted\b", line)
-                    or re.search(r"--compiler\s+ritz1_selfhosted\b", line)):
+            if (re.search(r"\bCOMPILER\s*[:?]?=\s*ritz1\b", line)
+                    or re.search(r"--compiler\s+ritz1\b", line)):
                 return True
     return False
 
@@ -99,9 +99,9 @@ def test_the_non_gating_epics_are_matrix_packages():
 
 
 @pytest.mark.integration
-def test_every_gating_package_pins_ritz1_selfhosted():
+def test_every_gating_package_pins_ritz1():
     """The eligibility reason from AGAST #5340: a gating package's own files
-    pin ritz1_selfhosted, keeping it out of the `--all` sweeps. One that
+    pin ritz1, keeping it out of the `--all` sweeps. One that
     stops pinning it has moved to a different gate, not vanished."""
     for package in builder_matrix.gate_packages():
         assert _pins_selfhosted(package), package
@@ -109,7 +109,7 @@ def test_every_gating_package_pins_ritz1_selfhosted():
 
 @pytest.mark.integration
 def test_the_non_gating_epics_do_not_pin_the_compiler():
-    """A skeleton that starts pinning ritz1_selfhosted is ready to be gated;
+    """A skeleton that starts pinning ritz1 is ready to be gated;
     leaving it non-gating then is a decision to revisit, not an accident."""
     for package in builder_matrix.NON_GATING_PACKAGES:
         assert not _pins_selfhosted(package), package
@@ -138,10 +138,10 @@ def test_the_gate_step_is_in_the_bootstrap_job():
 
 @pytest.mark.integration
 def test_the_gate_step_runs_after_the_compilers_are_built():
-    """The target needs ritz1_selfhosted; the bootstrap job builds it once,
+    """The target needs ritz1; the bootstrap job builds it once,
     early (AGAST #1802), and this step must come after that."""
     names = [s.get("name") for s in _bootstrap_steps()]
-    build = names.index("Build ritz1_bootstrap + ritz1_selfhosted")
+    build = names.index("Build ritz1_bootstrap + ritz1")
     me = names.index(STEP)
     assert build < me, names
 
@@ -153,8 +153,8 @@ def test_the_gate_step_runs_after_the_compilers_are_built():
 def test_the_target_builds_and_tests_every_gate_package():
     recipe = _target_recipe()
     assert f"for pkg in $({VARIABLE})" in recipe, recipe
-    assert "./rz build $$pkg --compiler ritz1_selfhosted $(GATE_J)" in recipe, recipe
-    assert "./rz test $$pkg --compiler ritz1_selfhosted $(GATE_J)" in recipe, recipe
+    assert "./rz build $$pkg --compiler ritz1 $(GATE_J)" in recipe, recipe
+    assert "./rz test $$pkg --compiler ritz1 $(GATE_J)" in recipe, recipe
     # A failing build or test must stop the loop, not be swallowed.
     assert "set -e" in recipe, recipe
 

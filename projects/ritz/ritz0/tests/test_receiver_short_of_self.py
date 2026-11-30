@@ -101,7 +101,7 @@ REFUSED = {
 }
 
 # ritz1 lowered a `self: **C` as a `*C` until #3071, at the call and in the body.
-GAPS = {"ritz0": {}, "ritz1_bootstrap": {}, "ritz1_selfhosted": {}}
+GAPS = {"ritz0": {}, "ritz1_bootstrap": {}, "ritz1": {}}
 
 
 def _params(table):

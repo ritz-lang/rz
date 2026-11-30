@@ -42,6 +42,7 @@ except ImportError:  # Python < 3.11
     import tomli as tomllib
 
 import cas
+from compiler_names import COMPILERS, normalize as normalize_compiler
 
 MARKER = cas.PACKAGE_MARKER
 HOSTED = "hosted"
@@ -788,7 +789,7 @@ def main(argv: list[str] | None = None) -> int:
                     help="object profile to archive (default: hosted)")
     pk.add_argument("--version", help="default: ritz.toml's, +g<HEAD> in a checkout")
     pk.add_argument("-o", "--output", help="default: ./<name>-<version>.tar.gz")
-    pk.add_argument("--compiler", choices=["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"],
+    pk.add_argument("--compiler", type=normalize_compiler, choices=list(COMPILERS),
                     default="ritz0")
     ins = sub.add_parser("install", help="Install a tarball, or --verify an install")
     ins.add_argument("args", nargs="+", metavar="TARBALL | NAME VERSION")

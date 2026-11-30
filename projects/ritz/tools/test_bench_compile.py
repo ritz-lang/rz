@@ -3,7 +3,7 @@
 It replaces two scratch scripts (`.bench-stack.sh`, `.bench-stack-v2.sh`)
 whose numbers were wrong in ways that looked plausible:
 
-  * v1 ran `make -C ritz1 ritz1_selfhosted`, a target that does not exist,
+  * v1 ran `make -C ritz1 ritz1`, a target that does not exist,
     and timed the failed make as "bootstrap";
   * v1 took `RC=$?` after `build | tee`, the exit status of tee, so a failed
     cold build was reported as a pass;
@@ -69,7 +69,7 @@ echo "{\"module\": \"projects/$proj/src/main.ritz\", \"compiler\": \"$compiler\"
     > "$cas/meta/bb/bb_${proj}_$compiler.json"
 """
 
-# Stub ritz1 Makefile.  No `ritz1_selfhosted` target, as in the real one:
+# Stub ritz1 Makefile.  No `ritz1` target, as in the real one:
 # asking for it fails, as v1 did without noticing.  `bootstrap` logs the
 # build dir it starts from, then writes what the real bootstrap writes.
 STUB_MAKEFILE = """\
@@ -82,13 +82,13 @@ ritz1_bootstrap:
 bootstrap:
 \tmkdir -p build
 \techo "bootstrap $$(ls build | tr '\\n' ' ')" >> ../../../make.log
-\ttouch build/main_sh.ll build/main_sh.o build/ritz1_selfhosted
-\tchmod +x build/ritz1_selfhosted
+\ttouch build/main_sh.ll build/main_sh.o build/ritz1
+\tchmod +x build/ritz1
 clean:
 \trm -f build/*.ll build/*.o
 distclean: clean
 \techo distclean >> ../../../make.log
-\trm -f build/ritz1_bootstrap build/ritz1_selfhosted
+\trm -f build/ritz1_bootstrap build/ritz1
 """
 
 PROJECTS = {"valet": "valet", "tome": "tome-cli", "zeus": "zeus"}
@@ -190,7 +190,7 @@ def test_unknown_compiler_is_rejected(fake):
 def test_defaults_sweep_all_three_compilers_and_six_projects(fake):
     r = run(fake, "--dry-run")
     assert r.returncode == 0, r.stderr
-    assert "compilers: ritz0 ritz1_bootstrap ritz1_selfhosted" in r.stderr
+    assert "compilers: ritz0 ritz1_bootstrap ritz1" in r.stderr
     assert "projects: zeus rz tome valet mausoleum nexus" in r.stderr
     assert not (fake / "rz.log").exists(), "--dry-run must build nothing"
 
@@ -384,7 +384,7 @@ def test_bootstrap_uses_real_target_and_keeps_ritzlib_objects(fake, tmp_path):
     assert len(boots) == 2, make_log
     for listing in boots:
         assert "ritzlib_sys.o" in listing, listing
-        assert not [f for f in listing if "_sh." in f or f == "ritz1_selfhosted"], (
+        assert not [f for f in listing if "_sh." in f or f == "ritz1"], (
             listing
         )
     phases = [x["phase"] for x in results(out) if x["project"] == "-"]

@@ -37,7 +37,7 @@ from ritz0_inproc import run_ritz0
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 RITZ1_BUILD = RITZ_ROOT / "ritz1" / "build"
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
-RITZ1S = ["ritz1_bootstrap", "ritz1_selfhosted"]
+RITZ1S = ["ritz1_bootstrap", "ritz1"]
 
 _MAIN = "fn main() -> i32\n"
 _U = "enum Slot\n    Holds(i32)\n    Vacant\n"

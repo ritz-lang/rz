@@ -7,7 +7,7 @@ body, and a `T` never fits an `@T`, `@&T` or `*T`, whatever the binding. A
 reference is written: `@c` or `@&c`, which give the caller's address. The one
 implicit borrow left is a place into a `:&` parameter.
 
-Each row runs on ritz0, ritz1 and ritz1_selfhosted, and all three must report
+Each row runs on ritz0, ritz1_bootstrap and ritz1, and all three must report
 the same `line:col: message`.
 
 `@x` doesn't fit `@&T` or `:&` (#2339), so an `@&T` slot is only ever given `@&c`.

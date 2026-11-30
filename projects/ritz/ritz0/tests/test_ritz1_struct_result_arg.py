@@ -184,7 +184,7 @@ pub fn main() -> i32
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap", "ritz1"])
 def test_scalar_method_result_into_newtype_is_refused(compile_with, compiler):
     comp, _, _ = compile_with(compiler, "sra_newtype", NEWTYPE)
     out = comp.stdout + comp.stderr

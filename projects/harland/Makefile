@@ -34,7 +34,7 @@ build: kernel
 # Build targets
 # ============================================================================
 
-# Build kernel using rz workspace CLI. COMPILER=ritz0|ritz1_bootstrap|ritz1_selfhosted
+# Build kernel using rz workspace CLI. COMPILER=ritz0|ritz1_bootstrap|ritz1
 # picks the compiler (indium's Makefile passes its own, AGAST #5039); unset,
 # rz's default.
 kernel:

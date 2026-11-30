@@ -47,9 +47,9 @@ def _trees(tmp_path: Path) -> tuple[Path, Path]:
     toolchain = tmp_path / "src" / "toolchain"
     (rz / "projects" / "ritz" / "ritz1" / "build").mkdir(parents=True)
     (rz / "rz").write_text("#!/usr/bin/env python3\n")
-    (rz / "projects" / "ritz" / "ritz1" / "build" / "ritz1_selfhosted").write_text(
+    (rz / "projects" / "ritz" / "ritz1" / "build" / "ritz1").write_text(
         "#!/bin/sh\nexit 0\n")
-    (rz / "projects" / "ritz" / "ritz1" / "build" / "ritz1_selfhosted").chmod(0o755)
+    (rz / "projects" / "ritz" / "ritz1" / "build" / "ritz1").chmod(0o755)
     (rz / "link").symlink_to("rz")
     (toolchain / "usr" / "lib" / "llvm-21" / "bin").mkdir(parents=True)
     (toolchain / "usr" / "lib" / "llvm-21" / "bin" / "clang").write_text("#!/bin/sh\n")
@@ -109,7 +109,7 @@ def test_pack_round_trips_the_image_layout(tmp_path: Path,
     assert (result.root / "toolchain" / "usr" / "lib" / "llvm-21" / "bin" / "clang").is_file()
     # The compiler keeps its executable bit; a build must be able to run it.
     assert (result.root / "rz" / "projects" / "ritz" / "ritz1" / "build"
-            / "ritz1_selfhosted").stat().st_mode & 0o111
+            / "ritz1").stat().st_mode & 0o111
 
 
 def test_tarball_whose_sha256_does_not_match_its_key_is_refused(
@@ -133,7 +133,7 @@ def test_unpacking_the_same_key_twice_is_a_no_op(tmp_path: Path,
     first = tt.unpack(local.tarball, KEY, local.sha256, cache)
     marker = first.root / tt.COMPLETE
     stamp = marker.stat().st_mtime_ns
-    deep = first.root / "rz" / "projects" / "ritz" / "ritz1" / "build" / "ritz1_selfhosted"
+    deep = first.root / "rz" / "projects" / "ritz" / "ritz1" / "build" / "ritz1"
     deep_stamp = deep.stat().st_mtime_ns
 
     # Even with the source tarball gone, the cache answers: no re-verify and
@@ -296,7 +296,7 @@ def test_export_build_takes_the_compiler_build_tree(tmp_path: Path) -> None:
     image = tmp_path / "image"
     build = image / "src" / "projects" / "ritz" / "ritz1" / "build"
     build.mkdir(parents=True)
-    for name in ("ritz1_bootstrap", "ritz1_selfhosted"):
+    for name in ("ritz1_bootstrap", "ritz1"):
         binary = build / name
         binary.write_text("#!/bin/sh\n")
         binary.chmod(0o755)
@@ -327,6 +327,6 @@ def test_export_build_takes_the_compiler_build_tree(tmp_path: Path) -> None:
     assert (shipped / "main.o").is_file()
     assert (shipped / "main.d").is_file()
     assert (shipped / "ritz1_bootstrap").stat().st_mode & 0o111
-    assert (shipped / "ritz1_selfhosted").stat().st_mode & 0o111
+    assert (shipped / "ritz1").stat().st_mode & 0o111
     assert (result.root / "toolchain" / "usr" / "bin" / "clang").is_file()
     assert tt.read_descriptor(artifact.descriptor)["fixed_point"] is True

@@ -6,14 +6,14 @@ split, a port to `format_into`, a new output type) is checked by compiling the
 same modules with a reference build and the candidate build and comparing the
 `.ll` bytes.  AGAST #1818's fourteen slices did this by hand on "402 modules
 (ritz0/test + ritzlib + ritz1/src, cache disabled), under ritz1 and
-ritz1_selfhosted"; this is that check as a tool (AGAST #4696).
+ritz1"; this is that check as a tool (AGAST #4696).
 
     ritz1_ir_identity.py --ref REF/ritz1 --cand build/ritz1_bootstrap
-    ritz1_ir_identity.py --ref REF/ritz1_selfhosted --cand build/ritz1_selfhosted
+    ritz1_ir_identity.py --ref REF/ritz1 --cand build/ritz1
 
 The reference is built from the commit before the change (the train tail the
 change is based on), the candidate from the change.  Run it once per compiler
-(`ritz1` and `ritz1_selfhosted`): the self-hosted one is the emitter compiling
+(`ritz1_bootstrap` and `ritz1`): the self-hosted one is the emitter compiling
 itself, which is where a miscompiled emitter shows.
 
 Both compilers read the same corpus from `--root` (the candidate's tree), so a

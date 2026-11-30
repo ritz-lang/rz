@@ -9,7 +9,7 @@ node structs, and `Module.enums`.
 
 It fails on the pre-#3994 tree by construction — that is the point.  The
 behaviour is covered by the regression matrix (ritz0/test/test_issue_enum_*),
-which runs the enum corpus on ritz0, ritz1 and ritz1_selfhosted.
+which runs the enum corpus on ritz0, ritz1_bootstrap and ritz1.
 """
 
 import re

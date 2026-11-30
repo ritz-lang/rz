@@ -345,7 +345,7 @@ def test_a_failed_link_keeps_the_old_ritz1(tree: Path) -> None:
 
 
 # AGAST #2241: `build.py build --all` leaves a convenience link at
-# <pkg>/<bin> -> build/debug/<bin> (ritz1/ritz1 among ~60 others). The gate
+# <pkg>/<bin> -> build/debug/<bin> (ritz1_bootstrap/ritz1 among ~60 others). The gate
 # deletes ritz1/build/ but not the ignored link, so it dangles; a copytree that
 # follows links then raised shutil.Error and all five tests above ERRORed at
 # setup, which read like a regression in the commit under test.

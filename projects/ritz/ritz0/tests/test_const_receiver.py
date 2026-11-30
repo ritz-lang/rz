@@ -10,7 +10,7 @@ locals and globals (#2044) but not from consts.  A struct const is emitted as
 a `%S` global (#189); its value is spilled to a slot and the method runs on
 that copy, so no method can write the constant.
 
-Each row runs on ritz0, ritz1 and ritz1_selfhosted and returns 42; any other
+Each row runs on ritz0, ritz1_bootstrap and ritz1 and returns 42; any other
 code names the check that failed.
 """
 

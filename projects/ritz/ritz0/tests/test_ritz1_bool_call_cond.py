@@ -295,7 +295,7 @@ pub fn main() -> i32
     0
 """
 
-I1_COMPILERS = ["ritz1_bootstrap", "ritz1_selfhosted"]
+I1_COMPILERS = ["ritz1_bootstrap", "ritz1"]
 
 
 def _fn_body(ll_text: str, name: str) -> str:
@@ -380,7 +380,7 @@ def _i1_failures(tmp_path: Path, compiler: str) -> dict[str, list[str]]:
 @pytest.mark.integration
 def test_ritz1_bool_condition_rows(ritz1_bin, tmp_path):
     """One table: the headline form's parity with ritz0 (#1367), then the
-    #4854 i1-lowering rows under ritz1 and ritz1_selfhosted.  Every failing
+    #4854 i1-lowering rows under ritz1_bootstrap and ritz1.  Every failing
     row is named, not just the first."""
     failed: dict[str, list[str]] = {}
     r0 = _run("ritz0", tmp_path, "parity", IF_CALL)

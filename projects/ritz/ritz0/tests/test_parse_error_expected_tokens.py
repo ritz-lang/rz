@@ -9,7 +9,7 @@ farthest point the parse reached:
 
     t.ritz:3:1: error: cannot parse item starting at ')'; expected one of: ...
 
-Pinned on ritz1 and ritz1_selfhosted (ritz0 is the Python bootstrap and has
+Pinned on ritz1_bootstrap and ritz1 (ritz0 is the Python bootstrap and has
 its own message format).
 """
 
@@ -22,7 +22,7 @@ import pytest
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 RITZ1_BUILD = RITZ_ROOT / "ritz1" / "build"
-COMPILERS = ["ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz1_bootstrap", "ritz1"]
 
 pytestmark = pytest.mark.integration
 

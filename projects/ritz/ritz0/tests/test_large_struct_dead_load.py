@@ -27,7 +27,7 @@ import pytest
 from test_large_struct_copy import _ll
 from test_ritz1_large_struct_ret import _o2_object
 
-COMPILERS = ("ritz0", "ritz1_bootstrap", "ritz1_selfhosted")
+COMPILERS = ("ritz0", "ritz1_bootstrap", "ritz1")
 
 # The shape of spire's Response: a 64 KB inline body.
 DECLS = """\

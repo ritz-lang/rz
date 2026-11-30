@@ -26,16 +26,16 @@ from test_borrow_param_ref_field import _run
 pytestmark = [pytest.mark.integration, pytest.mark.batched]
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
-SELFHOSTED_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_selfhosted"
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+SELFHOSTED_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 MAIN = "pub fn main() -> i32\n"
 
 
 @pytest.fixture
 def run_with(ritz1_bin, tmp_path):
-    """_run, by compiler name.  The gate builds ritz1_selfhosted before pytest."""
-    bins = {"ritz0": None, "ritz1_bootstrap": ritz1_bin, "ritz1_selfhosted": SELFHOSTED_BIN}
+    """_run, by compiler name.  The gate builds ritz1 before pytest."""
+    bins = {"ritz0": None, "ritz1_bootstrap": ritz1_bin, "ritz1": SELFHOSTED_BIN}
 
     def go(compiler, name, program):
         return _run("ritz0" if compiler == "ritz0" else "ritz1_bootstrap", bins[compiler],

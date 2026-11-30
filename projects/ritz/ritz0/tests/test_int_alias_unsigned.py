@@ -21,7 +21,7 @@ import pytest
 
 from test_ritz1_for_iterable import run_with  # noqa: F401  (fixture)
 
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 ALIASES = "type Id32 = u32\ntype Id8 = u8\ntype Id64 = u64\n\n"
 

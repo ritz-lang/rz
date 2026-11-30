@@ -32,7 +32,7 @@ MODULE_A = "pub fn k() -> i32\n    3\n"
 MAIN = "import a\n\nfn main() -> i32\n    k()\n"
 
 
-@pytest.fixture(params=["ritz1_bootstrap", "ritz1_selfhosted"])
+@pytest.fixture(params=["ritz1_bootstrap", "ritz1"])
 def compiler(request) -> Path:
     return request.getfixturevalue(
         "ritz1_bin" if request.param == "ritz1_bootstrap" else request.param)

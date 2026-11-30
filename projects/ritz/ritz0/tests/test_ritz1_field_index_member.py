@@ -14,7 +14,7 @@ None of them carried a source location.  lexis (`@sheet.rules[i].style_rule`)
 and angelo (`@edge_table.edges[k]`, then `edge.y_min`) could not build under
 ritz1.  ritz0 compiles them all.
 
-Each row runs on ritz0, ritz1 and ritz1_selfhosted and exits with what the
+Each row runs on ritz0, ritz1_bootstrap and ritz1 and exits with what the
 element holds: element j has `k = 10 * j + 1` and `m.n = 100 + j`.
 """
 
@@ -195,19 +195,19 @@ pub fn main() -> i32
 UNLOWERABLE = "struct P\n    a: i32\n\npub fn main() -> i32\n"
 
 
-@case(compilers=("ritz1_bootstrap", "ritz1_selfhosted"))
+@case(compilers=("ritz1_bootstrap", "ritz1"))
 def _unlowerable_member_read_is_located():
     return Refused(UNLOWERABLE + "    let x = nobody.a\n    0\n",
                    "ritz1 cannot emit: unhandled EXPR_MEMBER", at=(5, 13))
 
 
-@case(compilers=("ritz1_bootstrap", "ritz1_selfhosted"))
+@case(compilers=("ritz1_bootstrap", "ritz1"))
 def _unlowerable_member_store_is_located():
     return Refused(UNLOWERABLE + "    nobody.a = 3\n    0\n",
                    "ritz1 cannot emit: unhandled EXPR_MEMBER in assignment", at=(5, 5))
 
 
-@case(compilers=("ritz1_bootstrap", "ritz1_selfhosted"))
+@case(compilers=("ritz1_bootstrap", "ritz1"))
 def _unlowerable_indexed_member_store_is_located():
     return Refused(UNLOWERABLE + "    nobody.a[0] = 3\n    0\n",
                    "ritz1 cannot emit: unhandled indexed EXPR_MEMBER in assignment", at=(5, 5))

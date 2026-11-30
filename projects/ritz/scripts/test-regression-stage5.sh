@@ -1,7 +1,7 @@
 #!/bin/bash
 # Self-test for regression.sh Stage 5 — the self-hosting fixed-point check.
 #
-# Stage 5 asserts accepted_by_ritz1 == accepted_by_ritz1_selfhosted, and it is
+# Stage 5 asserts accepted_by_ritz1 == accepted_by_ritz1, and it is
 # the one assertion in the suite that no allowlist entry can silence.  That
 # makes it the assertion most worth protecting: a future edit that quietly
 # reintroduces an escape hatch (consulting the allowlist, treating an empty set
@@ -44,22 +44,22 @@ EXAMPLES_DIR="$BUILD_DIR/examples"
 # corpus is every key either set names, plus $CORPUS_EXTRA; each compiler
 # rejected whatever corpus key it did not accept (as Stages 3/4 record it),
 # except keys in $UNASKED_<compiler>, which it was never asked about.
-# Args: $1=newline-separated ritz1 accepts, $2=same for ritz1_selfhosted,
+# Args: $1=newline-separated ritz1_bootstrap accepts, $2=same for ritz1,
 #       $3(optional)="no-ran" to omit the stage-ran markers.
 CORPUS_EXTRA=""
 UNASKED_ritz1_bootstrap=""
-UNASKED_ritz1_selfhosted=""
+UNASKED_ritz1=""
 setup_sets() {
     rm -f "$BUILD_DIR"/acceptset_*
     rm -rf "$EXAMPLES_DIR"
     printf '%s\n' "$1" | grep -v '^$' > "$BUILD_DIR/acceptset_ritz1_bootstrap.accepted" || true
-    printf '%s\n' "$2" | grep -v '^$' > "$BUILD_DIR/acceptset_ritz1_selfhosted.accepted" || true
-    : >> "$BUILD_DIR/acceptset_ritz1_bootstrap.rejected"; : >> "$BUILD_DIR/acceptset_ritz1_selfhosted.rejected"
+    printf '%s\n' "$2" | grep -v '^$' > "$BUILD_DIR/acceptset_ritz1.accepted" || true
+    : >> "$BUILD_DIR/acceptset_ritz1_bootstrap.rejected"; : >> "$BUILD_DIR/acceptset_ritz1.rejected"
     local k c unasked
     for k in $(printf '%s\n%s\n%s\n' "$1" "$2" "$CORPUS_EXTRA" | grep -v '^$' | sort -u); do
         mkdir -p "$EXAMPLES_DIR/$k/src"
         : > "$EXAMPLES_DIR/$k/src/main.ritz"
-        for c in ritz1_bootstrap ritz1_selfhosted; do
+        for c in ritz1_bootstrap ritz1; do
             unasked="UNASKED_$c"
             grep -qxF "$k" "$BUILD_DIR/acceptset_$c.accepted" && continue
             [[ " ${!unasked} " == *" $k "* ]] && continue
@@ -68,7 +68,7 @@ setup_sets() {
     done
     if [[ "${3:-}" != "no-ran" ]]; then
         echo 1 > "$BUILD_DIR/acceptset_ritz1_bootstrap.ran"
-        echo 1 > "$BUILD_DIR/acceptset_ritz1_selfhosted.ran"
+        echo 1 > "$BUILD_DIR/acceptset_ritz1.ran"
     fi
     TOTAL_PASSED=0
     TOTAL_FAILED=0
@@ -116,11 +116,11 @@ expect "accept sets compare unordered" 0 0
 # rejects.  This is CI 33679700130 / tier5_async_49_ritzgen in miniature, and
 # before Stage 5 existed it exited 0.
 setup_sets $'a\nb\ntier5_async_49_ritzgen' $'a\nb'
-expect "example accepted by ritz1 but not selfhosted fails" 1 1
+expect "example accepted by ritz1_bootstrap but not ritz1 fails" 1 1
 
 # The other direction is equally a fixed-point violation.
 setup_sets $'a\nb' $'a\nb\nz'
-expect "example accepted by selfhosted but not ritz1 fails" 1 1
+expect "example accepted by ritz1 but not ritz1_bootstrap fails" 1 1
 
 # Every divergent example is counted, not just the first.
 setup_sets $'a\nb\nc\nd' $'a\nz'
@@ -137,7 +137,7 @@ mkdir -p "$RITZ_KNOWN_FAILURES"
 printf '[[entry]]\ngate = "regression"\ncompiler = "ritz1_bootstrap"\nunit = "tier5_async_49_ritzgen"\nreason = "synthetic"\nagast = 3200\n' \
     > "$RITZ_KNOWN_FAILURES/3200.toml"
 setup_sets $'tier5_async_49_ritzgen' ''
-if [[ "$(known_verdict ritz1_selfhosted tier5_async_49_ritzgen fail | cut -f1)" == known ]]; then
+if [[ "$(known_verdict ritz1 tier5_async_49_ritzgen fail | cut -f1)" == known ]]; then
     expect "listed example still fails Stage 5 (no escape hatch)" 1 1
 else
     echo "FAIL: the synthetic entry did not excuse tier5_async_49_ritzgen;" \
@@ -195,11 +195,11 @@ rm -f "$BUILD_DIR"/stage1_*
 UNASKED_ritz1_bootstrap="y"
 setup_sets $'a\nb\nc' $'a\nb\nc'
 expect "an example ritz1 was never asked about fails" 1 1
-UNASKED_ritz1_selfhosted="x y"
+UNASKED_ritz1="x y"
 setup_sets $'a\nb\nc' $'a\nb\nc'
 expect "every never-asked example/compiler pair is counted" 1 3
 UNASKED_ritz1_bootstrap=""
-UNASKED_ritz1_selfhosted=""
+UNASKED_ritz1=""
 CORPUS_EXTRA=""
 
 echo "================="

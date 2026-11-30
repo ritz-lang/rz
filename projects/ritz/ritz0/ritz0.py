@@ -726,7 +726,7 @@ def main():
                         help='With --test: rewrite changed snapshot files instead of failing')
     parser.add_argument('--test-all', action='store_true', help='Discover and run all tests in test/ directory')
     parser.add_argument('--compiler', default='ritz0',
-                        choices=('ritz0', 'ritz1_bootstrap', 'ritz1_selfhosted'),
+                        choices=('ritz0', 'ritz1_bootstrap', 'ritz1'),
                         help='With --test: the compiler that builds each test binary, '
                              'ritzunit included (default: ritz0)')
     parser.add_argument('-v', '--verbose', action='store_true', help='Verbose output')

@@ -1,4 +1,4 @@
-"""AGAST #3494 (LARB R65, LANGUAGE_SPEC §12.2) on ritz1 and ritz1_selfhosted.
+"""AGAST #3494 (LARB R65, LANGUAGE_SPEC §12.2) on ritz1_bootstrap and ritz1.
 
 The same rule as ritz0's test_impl_placement.py (#3493): an inherent `impl T`
 is in the file that declares `T`; a trait impl is in the type's file or the

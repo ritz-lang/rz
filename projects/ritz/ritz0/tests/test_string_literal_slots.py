@@ -14,7 +14,7 @@ write `.ptr` or `s.as_ptr()`. A literal that doesn't fit its element or scalar
 type is an error wherever it is, and a non-literal array element narrows only
 under section 7.5. `[1, 300]` into `[2]u8` was a silent 44 on both compilers.
 
-Every table goes through ritz0, ritz1 and ritz1_selfhosted, which must give the
+Every table goes through ritz0, ritz1_bootstrap and ritz1, which must give the
 same located error. The accepted half is run, not only compiled, so rejecting
 everything fails it, and so does a literal handed over as a `{ ptr, len }` pair.
 
@@ -48,7 +48,7 @@ RITZ_ROOT = Path(__file__).resolve().parents[2]
 RITZ1_BUILD = RITZ_ROOT / "ritz1" / "build"
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 # ritz0 needs the import to know a StrView's fields. Each table's line numbers
 # count from after it, so `_compile` adds it and the assertion adds its one line.

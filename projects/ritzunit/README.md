@@ -263,7 +263,7 @@ mutations, replacing the older one-in-eight random admission. The compiler
 emits no counters outside fuzz mode, so normal builds and test binaries are
 unchanged.
 
-`--compiler ritz1_bootstrap` (or `ritz1_selfhosted`) builds the same
+`--compiler ritz1_bootstrap` (or `ritz1`) builds the same
 coverage-guided binary with a ritz1 compiler. On this tree, from the two seed
 inputs:
 

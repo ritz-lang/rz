@@ -23,7 +23,7 @@ stands behind the rule, and nothing stronger:
 
 Every fenced `ritz` block in this file is compiled by
 `tools/check_doc_examples.py` (`make check-doc-examples`) on ritz0 in every
-build, and on ritz1 and ritz1_selfhosted by `make check-doc-examples-ritz1`. A
+build, and on ritz1_bootstrap and ritz1 by `make check-doc-examples-ritz1`. A
 block that stops compiling, or an `expect-error` block the compilers start
 accepting, fails the build. This file has no `no-compile` sketches: a rule
 waits for its compiler work rather than running ahead of it (LARB R8).

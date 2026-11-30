@@ -7,7 +7,7 @@ the fn type (AGAST #3690).
 `call ... (ptr byval(%H) ...)`, which LLVM's verifier refuses ("huge 'byval'
 arguments are unsupported"), so clang crashed with no source location.
 
-ritz0, ritz1 and ritz1_selfhosted now refuse the call at the fn type's `fn`
+ritz0, ritz1_bootstrap and ritz1 now refuse the call at the fn type's `fn`
 (the alias's, for a call through an alias), in #3668's words, naming the
 reference to take instead, and write no IR.  A fn type that is never called
 lowers to a plain `ptr` and passes nothing byval, so it stays legal.  A
@@ -28,7 +28,7 @@ from ritz0_inproc import run_ritz0
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 RITZ1_BUILD = RITZ_ROOT / "ritz1" / "build"
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 # 1073741825 i32s: 4 GiB + 4 bytes, the smallest i32 array past the limit.
 _H = "struct H\n    a: [1073741825]i32\n\n"

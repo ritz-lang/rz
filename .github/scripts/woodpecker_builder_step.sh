@@ -9,7 +9,7 @@
 # builder image of the commit (ghcr.io/ritz-lang/rz-builder:<commit>), so
 # there is no `docker run` here: this is run_builder_package.sh's container
 # half. The image's entrypoint (`rz-builder`, AGAST #4823) builds and tests
-# the package with the image's ritz1_selfhosted, the checkout standing in
+# the package with the image's ritz1, the checkout standing in
 # for the image's sources (RZ_ROOT, AGAST #4847), and writes its logs and
 # summary.json to a directory outside the checkout. check_builder_summary.py
 # then fails a run that reported zero tests, as on GitHub.

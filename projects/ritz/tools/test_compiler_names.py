@@ -1,12 +1,13 @@
 """The `--compiler` value set (AGAST #5068).
 
-The stage-1 compiler built by ritz0 is `ritz1_bootstrap`, not `ritz1` (the
-bare name is being freed for the self-hosted compiler, step 2 of #5068).  A
-compiler name outside the three accepted values must be rejected loudly, so
-step 2's rename of `ritz1_selfhosted` -> `ritz1` cannot silently leave a
-stale `ritz1` meaning the bootstrap stage.
+`ritz1` is the self-hosted compiler, and the stage-1 compiler built by ritz0
+is `ritz1_bootstrap`.  `ritz1_selfhosted` is the old name of `ritz1`: it is
+accepted for one release as a deprecation alias, so a caller that has not
+moved yet gets the new compiler and a notice, never a silently different one.
+Every other name is rejected loudly.
 """
 
+import importlib
 import importlib.util
 import sys
 from pathlib import Path
@@ -39,14 +40,21 @@ def build_cli():
     return mod
 
 
-# Step 1 of #5068: ritz0, the renamed bootstrap stage, and the (as yet
-# unrenamed) self-hosted stage.  Step 2 adds `ritz1` and keeps
-# `ritz1_selfhosted` as a one-release alias.
-VALID = ("ritz0", "ritz1_bootstrap", "ritz1_selfhosted")
-INVALID = ("ritz1", "selfhosted", "bootstrap", "ritz2", "")
+@pytest.fixture(scope="module")
+def names():
+    sys.path.insert(0, str(PROJECTS_RITZ))
+    try:
+        return importlib.import_module("compiler_names")
+    finally:
+        sys.path.remove(str(PROJECTS_RITZ))
 
 
-def _assert_choices(parser_builder, subcommand, label):
+VALID = ("ritz0", "ritz1_bootstrap", "ritz1")
+ALIAS = "ritz1_selfhosted"
+INVALID = ("selfhosted", "bootstrap", "ritz2", "")
+
+
+def _assert_choices(parser_builder, subcommand, label, names, capsys):
     parser = parser_builder()
     for name in VALID:
         args = parser.parse_args([subcommand, "--compiler", name])
@@ -55,12 +63,26 @@ def _assert_choices(parser_builder, subcommand, label):
         with pytest.raises(SystemExit):
             parser.parse_args([subcommand, "--compiler", name])
 
+    names.reset_alias_warnings()
+    args = parser.parse_args([subcommand, "--compiler", ALIAS])
+    assert args.compiler == "ritz1", f"{label}: alias did not resolve to ritz1"
+    err = capsys.readouterr().err
+    assert ALIAS in err and "deprecated" in err and "ritz1" in err, (
+        f"{label}: alias accepted without a deprecation notice: {err!r}"
+    )
 
-def test_rz_compiler_choices(rz):
+
+def test_rz_compiler_choices(rz, names, capsys):
     assert tuple(rz.COMPILER_CHOICES) == VALID
-    _assert_choices(rz.build_parser, "build", "rz0")
+    _assert_choices(rz.build_parser, "build", "rz0", names, capsys)
 
 
-def test_build_cli_compiler_choices(build_cli):
+def test_build_cli_compiler_choices(build_cli, names, capsys):
     assert tuple(build_cli.COMPILER_CHOICES) == VALID
-    _assert_choices(build_cli.build_parser, "build", "build_cli")
+    _assert_choices(build_cli.build_parser, "build", "build_cli", names, capsys)
+
+
+def test_valid_names_are_the_shared_table(rz, build_cli, names):
+    assert tuple(names.COMPILERS) == VALID
+    assert names.normalize("ritz1") == "ritz1"
+    assert names.normalize("ritz0") == "ritz0"

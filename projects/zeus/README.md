@@ -82,7 +82,7 @@ modules and the project carries 178 `[[test]]` markers across 17 test files.
 Run `./rz test zeus` for the current pass count.
 
 zeus is also the **only** application project that is green in all three
-compiler columns: ritz0, ritz1 and ritz1_selfhosted each build it at exit 0
+compiler columns: ritz0, ritz1_bootstrap and ritz1 each build it at exit 0
 (after `./rz clean zeus`, which is required — see
 [docs/STACK_MATRIX.md](../../docs/STACK_MATRIX.md) and AGAST #1360). valet
 reverse-proxies to zeus via `valet -z <socket>`.

@@ -21,7 +21,7 @@ The positive rows put the trait and the impl in one file, which is the
 trait's file, and call the method through the receiver's primitive/built-in
 type — the dispatch half of the ruling, and (#4946) a method chained onto
 that call's result.  Each returns 42.  ritz0, ritz1 and
-ritz1_selfhosted all agree.
+ritz1 all agree.
 """
 
 import os

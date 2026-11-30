@@ -157,7 +157,7 @@ AGAST #1392. Two things live here, and they are independent.
 15. A ritz1 row gets its compiler (AGAST #5005) — an `integration` row
    parametrized with a ritz1 compiler's name (`compiler="ritz1_bootstrap"`, under any
    parameter name) gets that compiler's fixtures (`ritz1_row_fixtures`): `ritz1_bin` for both,
-   plus `ritz1_selfhosted` for that one.  The matrix files run
+   plus `ritz1` for that one.  The matrix files run
    `ritz1/build/<compiler>` from helpers (`test_ref_into_value._emit`) that
    checked only that the file existed.  A serial run then ran a binary no
    make had brought current, and a missing build failed as a bare assert,
@@ -226,7 +226,7 @@ def plain_globals(ir: str) -> str:
     """`ir` with every `@name__<8 hex>` spelled `@name`."""
     return _PRIVATE_SYMBOL.sub(r"\1", ir)
 RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
-RITZ1_SELFHOSTED = RITZ_ROOT / "ritz1" / "build" / "ritz1_selfhosted"
+RITZ1_SELFHOSTED = RITZ_ROOT / "ritz1" / "build" / "ritz1"
 # Build product, not a tracked file — see test_ritz1_ptr_arith_chain.py.
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 
@@ -261,11 +261,11 @@ SMOKE_FILES = (
 )
 _SMOKE_PATHS = frozenset((Path(__file__).resolve().parent / f) for f in SMOKE_FILES)
 # Fixtures that build ritz1; a test that asks for one is not smoke.
-_BUILD_FIXTURES = ("ritz1_bin", "ritz_start", "ritz1_selfhosted")
+_BUILD_FIXTURES = ("ritz1_bin", "ritz_start", "ritz1")
 # Item 15: the fixtures a row parametrized with each ritz1 compiler's name needs.
 RITZ1_ROW_FIXTURES = {
     "ritz1_bootstrap": ("ritz1_bin",),
-    "ritz1_selfhosted": ("ritz1_bin", "ritz1_selfhosted"),
+    "ritz1": ("ritz1_bin", "ritz1"),
 }
 # Item 9's `integration` tests let off starting nothing; only remove entries.
 NOSPAWN_ALLOWLIST = Path(HARNESS_DIR) / "integration_without_spawn.txt"
@@ -524,11 +524,11 @@ def ritz_start(ritz1_bin) -> Path:
 
 
 @pytest.fixture(scope="session")
-def ritz1_selfhosted() -> Path:
+def ritz1() -> Path:
     """The compiler ritz1 built from its own source (AGAST #4541).
 
     `make -C ritz1 bootstrap` builds it; the gate's "Build ritz1_bootstrap +
-    ritz1_selfhosted" step runs that before the ritz0 unit tests.  Fails,
+    ritz1" step runs that before the ritz0 unit tests.  Fails,
     never skips, when it is absent: a skipped parity test is
     indistinguishable from a passing one in aggregate output (#1327).
     """

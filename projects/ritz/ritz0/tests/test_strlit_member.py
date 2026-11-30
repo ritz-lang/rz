@@ -26,7 +26,7 @@ from test_borrow_param_ref_field import _compile
 from test_ritz1_builtin_struct_shadow import _run_pkg
 from test_ritz1_for_iterable import SELFHOSTED_BIN
 
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 pytestmark = pytest.mark.integration
 
@@ -72,7 +72,7 @@ BAD_FIELD = (
 BAD_FIELD_REFUSAL = {
     "ritz0": "Unknown field 'foo' in struct 'StrView'",
     "ritz1_bootstrap": "`StrView` has no field `foo`",
-    "ritz1_selfhosted": "`StrView` has no field `foo`",
+    "ritz1": "`StrView` has no field `foo`",
 }
 
 
@@ -85,7 +85,7 @@ def test_field_of_string_literal_runs(ritz1_bin, tmp_path, compiler, name):
 
 @pytest.mark.parametrize("compiler", COMPILERS)
 def test_unknown_field_of_string_literal_is_refused(ritz1_bin, tmp_path, compiler):
-    bins = {"ritz0": None, "ritz1_bootstrap": ritz1_bin, "ritz1_selfhosted": SELFHOSTED_BIN}
+    bins = {"ritz0": None, "ritz1_bootstrap": ritz1_bin, "ritz1": SELFHOSTED_BIN}
     kind = "ritz0" if compiler == "ritz0" else "ritz1_bootstrap"
     comp, ll, _ = _compile(kind, bins[compiler], tmp_path, "bad_field", BAD_FIELD)
     out = comp.stdout + comp.stderr

@@ -8,7 +8,7 @@ THE DEFECT
         self: i32          # also G { self: 4 }, g.self
     for self in 0..4
 
-ritz0 compiles and runs all three.  ritz1 and ritz1_selfhosted:
+ritz0 compiles and runs all three.  ritz1_bootstrap and ritz1:
 `1:4: unexpected 'self'` (fn), `2:5: unexpected 'self'` (field),
 `9:9: unexpected 'self'` (for).  docs/LANGUAGE_SPEC.md says `self` is not a
 keyword, but ritz1 lexes it as SELF, and only param, let/var and reads
@@ -35,7 +35,7 @@ pytestmark = pytest.mark.batched
 compile_with = for_header.compile_with
 run_with = for_header.run_with
 
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 PROGRAMS = {
     # The ticket's fn, and a `pub fn self`, called.

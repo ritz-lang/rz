@@ -76,7 +76,7 @@ def test_ritz1_self_compiles_emitter_stmt(ritz1_bin, tmp_path):
 # Each program below exhausts the old arena on its own rule, and fits now
 # that every argument and index is parsed once.
 
-RITZ1S = ["ritz1_bootstrap", "ritz1_selfhosted"]
+RITZ1S = ["ritz1_bootstrap", "ritz1"]
 REPRO_HEADER = (
     "fn k(a: StrView, b: StrView, c: i32) -> i32\n    c\n\n"
     "fn p(a: i32, b: i32) -> i32\n    a + b\n\n"

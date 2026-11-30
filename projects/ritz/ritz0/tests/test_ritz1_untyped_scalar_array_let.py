@@ -8,7 +8,7 @@ only for a struct element (#2266, #2976). A scalar one kept the parser's
 default i64 slot, which held the address of a shadow `[N x i64]` alloca, so
 `a[2]` read garbage (0) and nothing reported an error.
 
-Each row runs on ritz0, ritz1 and ritz1_selfhosted and must return ritz0's
+Each row runs on ritz0, ritz1_bootstrap and ritz1 and must return ritz0's
 result on all three. The struct-element rows are #2266's and #2976's own tests
 (test_array_fill_move_only.py's `untyped_let`), unchanged.
 

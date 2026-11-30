@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Print a local builder image ref for a commit's compiler sources (AGAST
-# #4834), for a host step that wants the image's ritz1_selfhosted rather
+# #4834), for a host step that wants the image's ritz1 rather
 # than one of its own: Indium's initramfs staging builds Buddhafinger with
 # it (projects/indium/tools/stage_initramfs.sh).
 #
@@ -43,7 +43,7 @@ fi
 ROOT="$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)"
 rev="${1:-HEAD}"
 
-command -v docker >/dev/null || { echo "SETUP ERROR: docker not found (the builder image builds ritz1_selfhosted packages)" >&2; exit 3; }
+command -v docker >/dev/null || { echo "SETUP ERROR: docker not found (the builder image builds ritz1 packages)" >&2; exit 3; }
 docker info >/dev/null 2>&1 || { echo "SETUP ERROR: the docker daemon does not answer" >&2; exit 3; }
 
 commit="$(git -C "$ROOT" rev-parse --verify "$rev^{commit}")"
@@ -96,10 +96,10 @@ boot_jobs=()
 if [[ -n ${RITZ1_JOBS:-} ]]; then
     boot_jobs+=(--build-arg "RITZ1_JOBS=${RITZ1_JOBS}")
 fi
-echo "resolve_image: pass 1, the bootstrap (ritz0 -> ritz1 -> ritz1_selfhosted)" >&2
+echo "resolve_image: pass 1, the bootstrap (ritz0 -> ritz1_bootstrap -> ritz1)" >&2
 build --target bootstrap "${boot_jobs[@]}" -t "$boot_tag" || { echo "resolve_image: the bootstrap stage failed" >&2; exit 1; }
-sha="$(docker run --rm "$boot_tag" sha256sum projects/ritz/ritz1/build/ritz1_selfhosted | cut -d' ' -f1)"
-echo "resolve_image: pass 2, the runtime image (ritz1_selfhosted $sha)" >&2
+sha="$(docker run --rm "$boot_tag" sha256sum projects/ritz/ritz1/build/ritz1 | cut -d' ' -f1)"
+echo "resolve_image: pass 2, the runtime image (ritz1 $sha)" >&2
 build --build-arg "RZ_COMMIT=$commit" --build-arg "RITZ1_SHA256=$sha" -t "$local_tag" \
     || { echo "resolve_image: the runtime stage failed" >&2; exit 1; }
 resolved

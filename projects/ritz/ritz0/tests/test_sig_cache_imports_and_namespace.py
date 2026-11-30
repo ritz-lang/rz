@@ -12,7 +12,7 @@ Two defects, one cache.
    (``import_hashes``); ritz1 never caught up.
 
 2. Shared sig path (performance/design, #1280).  ritz0, ritz1 and
-   ritz1_selfhosted all wrote ``<src>.ritz.sig`` beside the source, with
+   ritz1 all wrote ``<src>.ritz.sig`` beside the source, with
    different schemas, so every compiler boundary in a gate evicted the
    others' entries.  Sigs now live in ``<cache root>/<compiler>/<realpath>.sig``
    (see ``emitter.fn_cache.sig_path_for``).
@@ -233,9 +233,9 @@ class TestSigLocation:
         assert (xdg / "ritz" / "ritz1_bootstrap" / (os.path.realpath(src).lstrip("/") + ".sig")).exists()
 
     def test_ritz1_binaries_are_namespaced_by_name(self, tmp_path, cache_dir):
-        """ritz1 and ritz1_selfhosted must not evict each other either."""
+        """ritz1_bootstrap and ritz1 must not evict each other either."""
         # The namespace is the basename /proc/self/exe resolves to, so a
-        # differently named copy stands in for ritz1_selfhosted.
+        # differently named copy stands in for ritz1.
         copy = tmp_path / "bin" / "ritz1_other"
         copy.parent.mkdir()
         copy.write_bytes(RITZ1.read_bytes())
