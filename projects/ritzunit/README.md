@@ -242,23 +242,40 @@ fuzz/json/crashes/*.bin     findings, minimised, kept as regressions
 fuzz/json/dict              optional tokens, one per line
 ```
 
-The campaign is deterministic: the same seed and target produce the same
-executions, so a finding is reproduced by rerunning the printed seed. Each
-execution runs in a forked child with `RLIMIT_AS` (`--mem`, default 256 MiB),
-a wall-clock deadline (`--timeout`, default 1000 ms) and a CPU backstop, so a
-hang or an unbounded allocation is a finding rather than a dead campaign.
+The campaign is deterministic: edge indices are a stable hash of the source
+location, so the same seed and target produce the same execution sequence,
+the same edge count and the same admitted inputs, and a finding is
+reproduced by rerunning the printed seed. Each execution runs in a forked
+child with `RLIMIT_AS` (`--mem`, default 256 MiB), a wall-clock deadline
+(`--timeout`, default 1000 ms) and a CPU backstop, so a hang or an unbounded
+allocation is a finding rather than a dead campaign.
 Every finding is delta-minimised and written to `crashes/`; the name is a
 hash of the contents, so replaying a finding does not duplicate it.
 `--runs` is executions per target, `--time` is a campaign deadline in
 seconds.
 
+Since AGAST #5256 the campaign is coverage-guided. A fuzz build counts every
+basic-block edge: the driver maps the table shared, and the forked child
+enables counting just before it runs the target, so only the target's
+execution is measured. An input that reaches an edge no earlier execution
+did is kept in `corpus/` (a content-named file) and becomes a base for later
+mutations, replacing the older one-in-eight random admission. The compiler
+emits no counters outside fuzz mode, so normal builds and test binaries are
+unchanged.
+
+`--compiler ritz1_bootstrap` (or `ritz1_selfhosted`) builds the same
+coverage-guided binary with a ritz1 compiler. On this tree, from the two seed
+inputs:
+
+```bash
+./rz fuzz projects/ritz json --runs 20000 --seed 424242
+fuzz: fuzz_json_parse: 20000 execution(s), 0 finding(s), 610 edge(s), 56 new-coverage input(s)
+```
+
 `./rz test <project>` replays every file in `corpus/` and `crashes/` with no
 mutation and fails the package if one misbehaves. That is the CI half: the
 campaign is a tool you run, the replay is a regression test that runs every
 time.
-
-Coverage-guided feedback is out of scope (AGAST #5230): it needs the compiler
-to add edge counters first.
 
 ## Benchmarking
 
