@@ -6,28 +6,105 @@
 # temporaries can be reserved among its varnames before its cells. The walk
 # follows the symbol table's own visit order so the child cursors line up.
 
+import ritzlib.gvec { Vec, vec_new }
 import ritzlib.hashmap { HashMapI64, hashmap_i64_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 
-import lib.ast { Ast, MAX_NEST_DEPTH, Node, NodeId, Seq }
+import lib.ast { Ast, MAX_NEST_DEPTH, Node, NodeId, Seq, TextId }
 import lib.compile_error { CompileError, items_of }
-import lib.symtable { Scope, ScopeId, ScopeKind, SymTable }
+import lib.symtable { BindingScope, Scope, ScopeId, ScopeKind, Symbol, SymTable }
+
+# The fast slots one block reserves for inlined comprehension variables.
+struct ScopeCompNames
+    scope: i64
+    names: Vec<TextId>
 
 # What the pre-pass learned about one tree.
 pub struct Bindings
     scopes: HashMapI64          # definition node -> its symbol-table block
     temp_counts: HashMapI64     # symbol-table block -> temporaries it needs
+    comp_names: Vec<ScopeCompNames>  # block -> comprehension variables it needs slots for
 
 # Walk the module at `root`, which `table` analysed.
 pub fn bindings_for(ast: @&Ast, table: @&SymTable, root: NodeId) -> Result<Bindings, CompileError>
     var bindings: Bindings = Bindings {
         scopes: hashmap_i64_new(),
-        temp_counts: hashmap_i64_new()
+        temp_counts: hashmap_i64_new(),
+        comp_names: vec_new<ScopeCompNames>()
     }
     var cursors: HashMapI64 = hashmap_i64_new()
     bindings.walk_bind(ast, table, root, table.root(), @&cursors, 1)?
     Ok(bindings)
+
+# The distinct names a list, set or dict comprehension binds, in the order
+# the targets mention them.
+pub fn comprehension_names(ast: @&Ast, generators: Seq) -> Result<Vec<TextId>, CompileError>
+    let gens: [NodeId] = items_of(ast, generators)?
+    var names: Vec<TextId> = vec_new<TextId>()
+    for g in gens
+        collect_generator_names(ast, g, @&names)?
+    Ok(names)
+
+fn collect_generator_names(ast: @&Ast, generator: NodeId,
+                           names: @&Vec<TextId>) -> Result<(), CompileError>
+    let node: @Node = match ast.get(generator)
+        Some(x) => x
+        None => return Err(CompileError.DanglingNode(generator))
+    match node
+        Generator { target, iter, ifs, is_async } =>
+            collect_target_names(ast, target, names)
+        _ => Err(CompileError.Malformed)
+
+# True when `names` already holds `name`.
+fn names_contain(names: @Vec<TextId>, name: TextId) -> bool
+    for i in 0..names.len()
+        if names.get(i).index() == name.index()
+            return true
+    false
+
+# Add each name `target` binds to `names`. A target this module lowers but
+# that binds nothing (`a.attr`, `a[i]`) contributes none.
+fn collect_target_names(ast: @&Ast, target: NodeId,
+                        names: @&Vec<TextId>) -> Result<(), CompileError>
+    let node: @Node = match ast.get(target)
+        Some(x) => x
+        None => return Err(CompileError.DanglingNode(target))
+    match node
+        Name { id, ctx } =>
+            if not names_contain(names, id)
+                names.push(id)
+        Tuple { elts, ctx } =>
+            for item in items_of(ast, elts)?
+                collect_target_names(ast, item, names)?
+        List { elts, ctx } =>
+            for item in items_of(ast, elts)?
+                collect_target_names(ast, item, names)?
+        Starred { value, ctx } => collect_target_names(ast, value, names)?
+        Attribute { value, attr, ctx } => pass
+        Subscript { value, slice, ctx } => pass
+        _ => return Err(CompileError.Unsupported("comprehension target"))
+    Ok(())
+
+# True when the inlined comprehension variable `name` needs a fast slot of its
+# own in `scope`: a module or class body keeps ordinary locals by name, and a
+# `global` in a function never has a fast slot. A function's local, cell or
+# free variable already has one.
+pub fn comp_slot_needed(table: @&SymTable, scope: ScopeId, name: TextId) -> bool
+    let s: @Scope = match table.scope(scope)
+        Some(x) => x
+        None => return false
+    let fast: bool = match s.kind()
+        Module | Class => false
+        Function | Lambda | Comprehension => true
+    let sym: @Symbol = match s.find(name)
+        Some(x) => x
+        None => return false
+    match sym.resolution()
+        Cell | Free => false
+        Local => not fast
+        GlobalImplicit | GlobalExplicit => true
+        Unresolved => false
 
 impl Bindings
     # The symbol-table block the definition `node` opened, or None.
@@ -39,6 +116,26 @@ impl Bindings
     # The temporaries the block `scope`'s lowering asks for.
     pub fn temps_of(self: @Bindings, scope: ScopeId) -> i64
         self.temp_counts.get(scope.index()).unwrap_or(0)
+
+    # The inlined comprehension variables the block `scope` needs fast slots
+    # for, or None when it compiles none.
+    pub fn comp_names_of(self: @&Bindings, scope: ScopeId) -> Option<@&Vec<TextId>>
+        for i in 0..self.comp_names.len()
+            let entry: @&ScopeCompNames = @&*self.comp_names.get_ptr(i)
+            if entry.scope == scope.index
+                return Some(@&entry.names)
+        None
+
+    fn add_comp_name(self: @&Bindings, scope: ScopeId, name: TextId)
+        for i in 0..self.comp_names.len()
+            let entry: @&ScopeCompNames = @&*self.comp_names.get_ptr(i)
+            if entry.scope == scope.index
+                if not names_contain(@&entry.names, name)
+                    entry.names.push(name)
+                return
+        var names: Vec<TextId> = vec_new<TextId>()
+        names.push(name)
+        self.comp_names.push(ScopeCompNames { scope: scope.index, names: names })
 
     # The next child block of `scope`, which must be a `want` block, recorded
     # as the block the definition `node` opens.
@@ -94,9 +191,9 @@ impl Bindings
                 match ctx
                     Store => 1
                     Load | Del => 0
-            ListComp { elt, generators } => 1
-            SetComp { elt, generators } => 1
-            DictComp { key, value, generators } => 1
+            ListComp { elt, generators } => 2
+            SetComp { elt, generators } => 2
+            DictComp { key, value, generators } => 2
             AugAssign { target, op, value } => self.augassign_cost(ast, target)
             ImportFrom { module, names, level } =>
                 match ast.seq_items(names)
@@ -327,6 +424,12 @@ impl Bindings
                 table, cursors, scope, ScopeKind.Comprehension, id)?
             body_scope = child
             self.add_temps(body_scope, 1)
+        if not is_genexpr
+            let names: Vec<TextId> = comprehension_names(ast, generators)?
+            for k in 0..names.len()
+                let name: TextId = names.get(k)
+                if comp_slot_needed(table, scope, name)
+                    self.add_comp_name(scope, name)
         self.walk_bind(ast, table, target_id, body_scope, cursors, depth)?
         self.walk_seq_bind(ast, table, body_ifs, body_scope, cursors, depth)?
         for i in 1..gens.len

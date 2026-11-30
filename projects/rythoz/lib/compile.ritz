@@ -9,10 +9,11 @@
 # and class bodies keep them by name. A `break`, `continue` or `return` that
 # leaves a `with` or `finally` runs the cleanup inline.
 #
-# Two lowerings fall short of CPython until the wordcode or tree grows: a
-# generator expression's block builds a list for `__build_generator__`
-# (there is no yield), and an inlined comprehension's variables are not
-# isolated from the enclosing block (AGAST #5397).
+# A generator expression's block builds a list for `__build_generator__` (the
+# wordcode has no yield). An inlined comprehension (PEP 709) runs in the
+# enclosing block, but its bound names get fast slots of their own and their
+# old values are saved and restored around the loop, so the bindings around it
+# are untouched.
 #
 # DESIGN.md §2.4 (compiler), §3.1 (wordcode, inline caches), §3.3 (frames,
 # exception tables).
@@ -28,9 +29,9 @@ import lib.ast { Ast, BinaryOp, BoolOp, CompareOp, ExprCtx, Literal,
                  MAX_NEST_DEPTH, Node, NodeId, OpSeq, Seq, TextId, TextSeq,
                  UnaryOp }
 import lib.bytecode { Code, Constant, ExceptionEntry, Opcode }
-import lib.compile_bind { Bindings, bindings_for }
+import lib.compile_bind { Bindings, bindings_for, comp_slot_needed, comprehension_names }
 import lib.compiled { CompiledCode, CompiledModule }
-import lib.compile_block { Block, LoopFrame, Place, Range, Unwind, fast_place,
+import lib.compile_block { Block, CompVar, LoopFrame, Place, Range, Unwind, fast_place,
                            global_place, named_place }
 import lib.compile_error { CompileError, items_of, text_of }
 import lib.compile_literal { binary_op_code, compare_op_code, parse_integer }
@@ -140,7 +141,13 @@ impl Compiler
                 GlobalImplicit | GlobalExplicit => pass
                 Unresolved => return Err(CompileError.UnresolvedName(sym.name()))
         let temp_n: i64 = self.bindings.temps_of(scope)
-        self.block().declare(ast, @vars, temp_n, @cells, @frees)
+        var comp_names: Vec<StrView> = vec_new<StrView>()
+        match self.bindings.comp_names_of(scope)
+            Some(names) =>
+                for i in 0..names.len()
+                    comp_names.push(text_of(ast, names.get(i))?)
+            None => pass
+        self.block().declare(ast, @vars, temp_n, @comp_names, @cells, @frees)
 
     # Compile one block into a fresh `Code` and append it to the module.
     fn compile_block(self: @&Compiler, ast: @&Ast, table: @&SymTable,
@@ -363,11 +370,15 @@ impl Compiler
         let slot: Place = self.name_place(ast, table, name)?
         self.block().load(slot)
 
-    # Where the current block keeps `name`: a cell or free variable is always
-    # a fast slot; a local is one in a function and a name in a module or
-    # class body; a global is a name the global opcodes reach.
+    # Where the current block keeps `name`: inside a comprehension, the fast
+    # slot that comprehension bound it to; otherwise a cell or free variable
+    # is always a fast slot; a local is one in a function and a name in a
+    # module or class body; a global is a name the global opcodes reach.
     fn name_place(self: @&Compiler, ast: @&Ast, table: @&SymTable,
                   name: TextId) -> Result<Place, CompileError>
+        match self.block().comp_var(name)
+            Some(slot) => return Ok(slot)
+            None => pass
         let s: @Scope = match table.scope(self.block().scope())
             Some(x) => x
             None => return Err(CompileError.Malformed)
@@ -1323,58 +1334,113 @@ impl Compiler
         self.block().emit_helper(BUILD_LIST)?
         self.block().emit(Opcode.Call, 0)?
         self.block().store(collected)?
-        self.compile_generator(ast, table, gens, 0, true, collected, elt, None)?
+        self.compile_generator(ast, table, gens, 0, true, collected, elt, None, None)?
         self.block().load(collected)
 
     # A list, set or dict comprehension runs inline in the enclosing block
-    # (PEP 709), collecting into a temporary.
+    # (PEP 709), collecting into a temporary. Its bound names get fast slots
+    # of their own — the pre-pass reserves them — and their old values are
+    # saved and restored around the loop, on the exception path too, so the
+    # bindings around the comprehension are untouched.
     fn compile_inlined_comp(self: @&Compiler, ast: @&Ast, table: @&SymTable, owner: NodeId,
                             build: StrView, elt: NodeId, key: Option<NodeId>,
                             generators: Seq) -> Result<(), CompileError>
         let gens: [NodeId] = items_of(ast, generators)?
         if gens.len == 0
             return Err(CompileError.Malformed)
+        let names: Vec<TextId> = comprehension_names(ast, generators)?
         let collected: Place = self.block().temp(ast, owner, 0)?
         self.block().emit_helper(build)?
         self.block().emit(Opcode.Call, 0)?
         self.block().store(collected)?
-        self.compile_generator(ast, table, gens, 0, false, collected, elt, key)?
-        self.block().load(collected)
+        # The outermost iterable belongs to the enclosing scope, so it is read
+        # before the bound names are cleared. Hold its iterator while the
+        # saved values go on the stack below the loop.
+        let first_iter: Place = self.block().temp(ast, owner, 1)?
+        let outer: GeneratorParts = generator_parts(ast, gens[0])?
+        self.call_helper(ast, table, GET_ITER, outer.iter)?
+        self.block().store(first_iter)?
+        var places: Vec<Place> = vec_new<Place>()
+        var bound: Vec<CompVar> = vec_new<CompVar>()
+        for i in 0..names.len()
+            let name: TextId = names.get(i)
+            let place: Place = self.comprehension_place(ast, table, name)?
+            places.push(place)
+            bound.push(CompVar { name: name, place: place })
+        for i in 0..places.len()
+            let place: Place = places.get(i)
+            self.block().emit(Opcode.LoadFastAndClear, place.index)?
+        let depth: i64 = self.block().stack()
+        let body_start: i64 = self.block().len()
+        self.block().push_comp_vars(bound)
+        let compiled: Result<(), CompileError> = self.compile_generator(
+            ast, table, gens, 0, false, collected, elt, key, Some(first_iter))
+        self.block().pop_comp_vars()
+        compiled?
+        let body_end: i64 = self.block().len()
+        # Restore the saved values before yielding the collected container.
+        var i: i64 = places.len() - 1
+        while i >= 0
+            let place: Place = places.get(i)
+            self.block().emit(Opcode.StoreFast, place.index)?
+            i -= 1
+        self.block().load(collected)?
+        let jump_done: i64 = self.block().emit_jump(Opcode.Jump)?
+        let handler: i64 = self.block().len()
+        let level: i64 = self.block().unwind_depth()
+        self.block().record_guarded(level, body_start, body_end, handler, depth)
+        self.block().set_stack(depth + 1)
+        let caught: Place = self.block().temp(ast, owner, 1)?
+        self.block().store(caught)?
+        var j: i64 = places.len() - 1
+        while j >= 0
+            let place: Place = places.get(j)
+            self.block().emit(Opcode.StoreFast, place.index)?
+            j -= 1
+        self.emit_reraise(caught)?
+        let done: i64 = self.block().len()
+        self.block().set_stack(depth - places.len() + 1)
+        self.block().patch(jump_done, done)
+
+    # The fast slot that holds comprehension variable `name` while its
+    # comprehension runs: the slot the block reserved, or the binding's own
+    # when it is already a fast local, cell or free variable.
+    fn comprehension_place(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                           name: TextId) -> Result<Place, CompileError>
+        if comp_slot_needed(table, self.block().scope(), name)
+            return match self.block().comp_slot(text_of(ast, name)?)
+                Some(slot) => Ok(slot)
+                None => Err(CompileError.Malformed)
+        self.name_place(ast, table, name)
 
     # The loop for `gens[index]` and, inside it, the loops after it; the
     # innermost body adds an element to `collected`. The first iterator of a
-    # generator expression is its `.0` parameter.
+    # generator expression is its `.0` parameter; an inlined comprehension
+    # hands its outermost iterator in `first_iter`.
     fn compile_generator(self: @&Compiler, ast: @&Ast, table: @&SymTable,
                          gens: [NodeId], index: i64, first_is_param: bool,
-                         collected: Place, elt: NodeId,
-                         key: Option<NodeId>) -> Result<(), CompileError>
-        var bound: NodeId = gens[index]
-        var iterable: NodeId = gens[index]
-        var filters: Seq = Seq { start: 0, len: 0 }
-        match ast.get(gens[index])
-            Some(node) =>
-                match node
-                    Generator { target, iter, ifs, is_async } =>
-                        bound = target
-                        iterable = iter
-                        filters = ifs
-                    _ => return Err(CompileError.Malformed)
-            None => return Err(CompileError.DanglingNode(gens[index]))
+                         collected: Place, elt: NodeId, key: Option<NodeId>,
+                         first_iter: Option<Place>) -> Result<(), CompileError>
+        let parts: GeneratorParts = generator_parts(ast, gens[index])?
         let saved: i64 = self.block().stack()
         if index == 0 and first_is_param
             let dot0: TextId = ast.intern(".0")
             self.load_name(ast, table, dot0)?
+        else if index == 0
+            match first_iter
+                Some(first) => self.block().load(first)?
+                None => self.call_helper(ast, table, GET_ITER, parts.iter)?
         else
-            self.call_helper(ast, table, GET_ITER, iterable)?
+            self.call_helper(ast, table, GET_ITER, parts.iter)?
         let start: i64 = self.block().len()
         let jump_end: i64 = self.block().emit_jump(Opcode.ForIter)?
-        self.store_target(ast, table, bound)?
-        for cond in items_of(ast, filters)?
+        self.store_target(ast, table, parts.target)?
+        for cond in items_of(ast, parts.filters)?
             self.compile_node(ast, table, cond)?
             let jump: i64 = self.block().emit_jump(Opcode.JumpIfFalse)?
             self.block().patch(jump, start)?
         if index + 1 < gens.len
-            self.compile_generator(ast, table, gens, index + 1, false, collected, elt, key)?
+            self.compile_generator(ast, table, gens, index + 1, false, collected, elt, key, None)?
         else
             self.emit_collect(ast, table, collected, elt, key)?
         self.block().emit(Opcode.Jump, start)?
@@ -1400,6 +1466,22 @@ impl Compiler
         self.block().store(collected)
 
 
+
+# One `for` clause of a comprehension: its loop target, its iterable and its
+# filters.
+struct GeneratorParts
+    target: NodeId
+    iter: NodeId
+    filters: Seq
+
+fn generator_parts(ast: @&Ast, id: NodeId) -> Result<GeneratorParts, CompileError>
+    match ast.get(id)
+        Some(node) =>
+            match node
+                Generator { target, iter, ifs, is_async } =>
+                    Ok(GeneratorParts { target: target, iter: iter, filters: ifs })
+                _ => Err(CompileError.Malformed)
+        None => Err(CompileError.DanglingNode(id))
 
 fn is_starred(ast: @&Ast, id: NodeId) -> bool
     match ast.get(id)

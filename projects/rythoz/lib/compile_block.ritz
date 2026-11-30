@@ -36,6 +36,7 @@ fn stack_effect(op: Opcode, arg: i64) -> i64
         StoreName => -1
         LoadFast => 1
         StoreFast => -1
+        LoadFastAndClear => 1
         LoadGlobal => 1
         StoreGlobal => -1
         LoadAttr => 0
@@ -68,6 +69,12 @@ pub fn named_place(index: i64) -> Place
 # The global name at `index` in the block's names.
 pub fn global_place(index: i64) -> Place
     Place { load: Opcode.LoadGlobal, store: Opcode.StoreGlobal, index: index }
+
+# An inlined comprehension's bound name and the fast slot that holds its value
+# while the comprehension runs, so the enclosing binding is untouched.
+pub struct CompVar
+    name: TextId
+    place: Place
 
 # The jumps of one active loop.
 pub struct LoopFrame
@@ -109,6 +116,9 @@ pub struct Block
     temp_base: i64
     temp_n: i64
     temp_count: i64
+    comp_slots: HashMap<StrView, i64>   # inlined comprehension variable -> slot
+    comp_vars: Vec<CompVar>     # the bound names of the comprehensions open here
+    comp_marks: Vec<i64>        # comp_vars length when each one opened
 
 impl Block
     # An empty block for the symbol-table block `scope`; `fast_locals` for a
@@ -127,7 +137,10 @@ impl Block
             temps: hashmap_i64_new(),
             temp_base: 0,
             temp_n: 0,
-            temp_count: 0
+            temp_count: 0,
+            comp_slots: hashmap_new<StrView, i64>(),
+            comp_vars: vec_new<CompVar>(),
+            comp_marks: vec_new<i64>()
         }
 
     # The symbol-table block this code belongs to.
@@ -210,11 +223,15 @@ impl Block
     # ---------------------------------------------------------- tables
 
     # Lay out a function body's `localsplus` before any code: `vars`, then
-    # `temp_n` temporaries `.t0`, `.t1`, ..., then the cells and the free
-    # variables. A module or class body names its locals and temporaries, so
-    # only its cells and free variables are laid out.
+    # `temp_n` temporaries `.t0`, `.t1`, ..., then a fast slot for each
+    # `comp_names` variable, then the cells and the free variables. A module
+    # or class body names its locals and temporaries, so only its
+    # comprehension slots, cells and free variables are laid out — but a
+    # comprehension variable still needs a fast slot there, as CPython's
+    # inlined comprehensions do.
     pub fn declare(self: @&Block, ast: @&Ast, vars: @Vec<StrView>, temp_n: i64,
-                   cells: @Vec<StrView>, frees: @Vec<StrView>) -> Result<(), CompileError>
+                   comp_names: @Vec<StrView>, cells: @Vec<StrView>,
+                   frees: @Vec<StrView>) -> Result<(), CompileError>
         if self.fast_locals
             for i in 0..vars.len()
                 let _ = self.code.add_varname(vars.get(i))
@@ -225,6 +242,9 @@ impl Block
                 format_into(@&name, ".t{j}")
                 let id: TextId = ast.intern(name.as_view())
                 let _ = self.code.add_varname(text_of(ast, id)?)
+        for i in 0..comp_names.len()
+            let at: i64 = self.code.add_varname(comp_names.get(i))
+            self.comp_slots.insert(comp_names.get(i), at)
         for i in 0..cells.len()
             let _ = self.code.add_cellvar(cells.get(i))
         for i in 0..frees.len()
@@ -252,6 +272,38 @@ impl Block
         for i in 0..self.code.freevars.len()
             if self.code.freevars.get(i).eq(text)
                 return Some(base + i)
+        None
+
+    # The fast slot reserved for the inlined comprehension variable `text`, or
+    # None when this block binds no comprehension of that name.
+    pub fn comp_slot(self: @Block, text: StrView) -> Option<Place>
+        match self.comp_slots.get(text)
+            Some(at) => Some(fast_place(at))
+            None => None
+
+    # Open a comprehension whose bound names are `vars`; a name it binds
+    # shadows the same name in an enclosing comprehension.
+    pub fn push_comp_vars(self: @&Block, vars: Vec<CompVar>)
+        self.comp_marks.push(self.comp_vars.len())
+        var pending: Vec<CompVar> = vars
+        while pending.len() > 0
+            self.comp_vars.push(pending.pop())
+
+    # Close the innermost comprehension's binding.
+    pub fn pop_comp_vars(self: @&Block)
+        let mark: i64 = self.comp_marks.pop()
+        while self.comp_vars.len() > mark
+            let _ = self.comp_vars.pop()
+
+    # The fast slot the comprehension covering this code binds `name` to, or
+    # None outside every comprehension.
+    pub fn comp_var(self: @Block, name: TextId) -> Option<Place>
+        var i: i64 = self.comp_vars.len() - 1
+        while i >= 0
+            let bound: CompVar = self.comp_vars.get(i)
+            if bound.name.index() == name.index()
+                return Some(bound.place)
+            i -= 1
         None
 
     # Temporary `slot` of the lowering of the node `owner`. Compiling the node

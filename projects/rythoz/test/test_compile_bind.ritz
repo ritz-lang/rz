@@ -6,8 +6,8 @@ import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.strview { StrView }
 
-import lib.ast { Ast, BoolOp, ExprCtx, Node, NodeId, Seq, TextId }
-import lib.compile_bind { Bindings, bindings_for }
+import lib.ast { Ast, BoolOp, ExprCtx, Literal, Node, NodeId, Seq, TextId }
+import lib.compile_bind { Bindings, bindings_for, comp_slot_needed, comprehension_names }
 import lib.compile_error { CompileError }
 import lib.symtable { ScopeId, SymTable, analyze }
 
@@ -20,9 +20,40 @@ fn one(ast: @&Ast, item: NodeId) -> Seq
     items[0] = item
     ast.seq(@items)
 
+fn two(ast: @&Ast, first: NodeId, second: NodeId) -> Seq
+    var items: [2]NodeId
+    items[0] = first
+    items[1] = second
+    ast.seq(@items)
+
 fn name_node(ast: @&Ast, text: StrView) -> NodeId
     let id: TextId = ast.intern(text)
     ast.add(Node.Name { id: id, ctx: ExprCtx.Load })
+
+fn store_name_node(ast: @&Ast, text: StrView) -> NodeId
+    let id: TextId = ast.intern(text)
+    ast.add(Node.Name { id: id, ctx: ExprCtx.Store })
+
+# `n = 0; xs = [n for n in data]`
+fn comprehension_module(ast: @&Ast) -> NodeId
+    let spelling: TextId = ast.intern("0")
+    let zero: NodeId = ast.add(Node.Constant(Literal.Int(spelling)))
+    let n_target: NodeId = store_name_node(ast, "n")
+    let n_targets: Seq = one(ast, n_target)
+    let bind_n: NodeId = ast.add(Node.Assign { targets: n_targets, value: zero })
+    let iterable: NodeId = name_node(ast, "data")
+    let no_filters: Seq = empty_seq(ast)
+    let generator: NodeId = ast.add(Node.Generator {
+        target: n_target, iter: iterable, ifs: no_filters, is_async: false
+    })
+    let elt: NodeId = name_node(ast, "n")
+    let generators: Seq = one(ast, generator)
+    let comp: NodeId = ast.add(Node.ListComp { elt: elt, generators: generators })
+    let xs_target: NodeId = store_name_node(ast, "xs")
+    let xs_targets: Seq = one(ast, xs_target)
+    let bind_xs: NodeId = ast.add(Node.Assign { targets: xs_targets, value: comp })
+    let body: Seq = two(ast, bind_n, bind_xs)
+    ast.add(Node.Module(body))
 
 # `def f(): return a and b` - one temporary for the `and`.
 fn function_with_and(ast: @&Ast) -> NodeId
@@ -66,6 +97,57 @@ fn table_for(ast: @&Ast, root: NodeId) -> SymTable
         Err(_) =>
             assert false, "the tree analyses"
             analyze(ast, root).unwrap()
+
+[[test]]
+fn test_comprehension_names_lists_each_bound_target_once() -> i32
+    var ast: Ast = Ast.new()
+    let p: TextId = ast.intern("p")
+    let n: TextId = ast.intern("n")
+    let pair: NodeId = ast.add(Node.Name { id: p, ctx: ExprCtx.Store })
+    let single: NodeId = ast.add(Node.Name { id: n, ctx: ExprCtx.Store })
+    var elts: [2]NodeId
+    elts[0] = pair
+    elts[1] = single
+    let elt_seq: Seq = ast.seq(@elts)
+    let target: NodeId = ast.add(Node.Tuple { elts: elt_seq, ctx: ExprCtx.Store })
+    let iterable: NodeId = name_node(@&ast, "pairs")
+    let no_filters: Seq = empty_seq(@&ast)
+    let generator: NodeId = ast.add(Node.Generator {
+        target: target, iter: iterable, ifs: no_filters, is_async: false
+    })
+    let generators: Seq = one(@&ast, generator)
+    match comprehension_names(@&ast, generators)
+        Ok(names) =>
+            assert names.len() == 2, "p and n"
+            assert names.get(0).index() == p.index(), "p first"
+            assert names.get(1).index() == n.index(), "then n"
+        Err(_) =>
+            assert false, "the generator names its targets"
+    0
+
+[[test]]
+fn test_bindings_reserve_a_module_comprehension_variable() -> i32
+    var ast: Ast = Ast.new()
+    let root: NodeId = comprehension_module(@&ast)
+    var table: SymTable = table_for(@&ast, root)
+    let n: TextId = ast.intern("n")
+    let needs_slot: bool = comp_slot_needed(@&table, table.root(), n)
+    assert needs_slot, "a module comprehension variable needs a slot"
+    let absent: TextId = ast.intern("absent")
+    assert not comp_slot_needed(@&table, table.root(), absent), "an unknown name needs none"
+    let built: Result<Bindings, CompileError> = bindings_for(@&ast, @&table, root)
+    match built
+        Ok(found) =>
+            var bindings: Bindings = found
+            match bindings.comp_names_of(table.root())
+                Some(names) =>
+                    assert names.len() == 1, "only n"
+                    assert names.get(0).index() == n.index(), "the reserved name is n"
+                None =>
+                    assert false, "the module reserves n's slot"
+        Err(_) =>
+            assert false, "the pre-pass runs"
+    0
 
 [[test]]
 fn test_bindings_record_each_definitions_block_and_its_temporaries() -> i32
