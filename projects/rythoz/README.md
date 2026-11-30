@@ -32,6 +32,19 @@ fails if the two disagree.
 cached tarball; `interpreter` finds a matching `python3` (or `build` compiles
 one into the cache). No source tree is vendored into the repository.
 
+The offline half is `tools/vendor_lib.py`. Given a tarball already on disk it
+verifies the SHA-256 from `PIN` (or an explicit `--sha256`), extracts only
+`Lib/`, and writes a sorted manifest of `sha256<TAB>size<TAB>path`. `check`
+re-reads the manifest and exits nonzero on any drift, so a regenerated tree is
+verified rather than trusted. Both tools run under `python3 -I`; the package
+gate runs the tool's tests with the rest of `make -C projects/rythoz test`.
+
+    python3 -I projects/rythoz/tools/vendor_lib.py extract \
+        --tarball Python-3.15.2.tgz --dest "$RYTHOZ_CACHE/Lib" \
+        --manifest "$RYTHOZ_CACHE/MANIFEST"
+    python3 -I projects/rythoz/tools/vendor_lib.py check \
+        --dest "$RYTHOZ_CACHE/Lib" --manifest "$RYTHOZ_CACHE/MANIFEST"
+
 ## The runner
 
 `rythoz` also carries the three test lanes (`src/runner.ritz`).
