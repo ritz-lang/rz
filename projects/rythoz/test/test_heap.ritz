@@ -1,0 +1,256 @@
+# test/test_heap.ritz - the VM heap: headers, reference counts, immortal
+# objects and the size-class allocator.
+
+import lib.heap {
+    Heap, ObjId, ObjKind, ObjHeader, TypeId, HeapError,
+    IMMORTAL_REFCOUNT, MAX_PAYLOAD_BYTES, heap_new, heap_with_cap,
+}
+
+# Release hooks record into this; every test that counts resets it first.
+var g_finalised: i64 = 0
+var g_resurrect: bool = false
+var g_resurrected: bool = false
+
+fn count_finaliser(owner: @&Heap, id: ObjId)
+    g_finalised = g_finalised + 1
+
+# The release hook that also takes a new reference, as CPython's `__del__`
+# might by storing its argument somewhere. It records whether the incref
+# resolved, because a test hook cannot assert.
+fn resurrecting_finaliser(owner: @&Heap, id: ObjId)
+    g_finalised = g_finalised + 1
+    if g_resurrect
+        match owner.incref(id)
+            Ok(_) => g_resurrected = true
+            Err(_) => g_resurrected = false
+
+[[test_helper]]
+fn ok_id(r: Result<ObjId, HeapError>) -> ObjId
+    match r
+        Ok(id) => id
+        Err(_) =>
+            assert false, "the allocation should succeed"
+            ObjId.new(0, 0, ObjKind.Int)
+
+[[test_helper]]
+fn ok_unit(r: Result<(), HeapError>)
+    match r
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the heap operation should succeed"
+            pass
+
+# True when a result is the expected failure.
+fn refused(r: Result<ObjId, HeapError>, expected: HeapError) -> bool
+    match r
+        Ok(_) => false
+        Err(e) => e == expected
+
+# True when a unit result is the expected failure.
+fn op_refused(r: Result<(), HeapError>, expected: HeapError) -> bool
+    match r
+        Ok(_) => false
+        Err(e) => e == expected
+
+# True when a header read is the expected failure.
+fn header_refused(h: @Heap, id: ObjId, expected: HeapError) -> bool
+    match h.header(id)
+        Ok(_) => false
+        Err(e) => e == expected
+
+[[test_helper]]
+fn refcount_of(h: @Heap, id: ObjId) -> i64
+    match h.refcount(id)
+        Ok(n) => n
+        Err(_) =>
+            assert false, "the handle should resolve"
+            0
+
+[[test_helper]]
+fn size_of(h: @Heap, id: ObjId) -> i64
+    match h.object_size(id)
+        Ok(n) => n
+        Err(_) =>
+            assert false, "the handle should resolve"
+            0
+
+fn immortal_of(h: @Heap, id: ObjId) -> bool
+    match h.header(id)
+        Ok(hdr) => hdr.is_immortal()
+        Err(_) => false
+
+[[test]]
+fn test_alloc_starts_a_normal_object_with_one_reference() -> i32
+    var h: Heap = heap_new()
+    let id: ObjId = ok_id(h.alloc(ObjKind.Int, TypeId.new(7), 8))
+    match h.header(id)
+        Ok(hdr) =>
+            assert hdr.kind() == ObjKind.Int, "the handle names its kind"
+            assert hdr.type_id().index() == 7, "the type id is in the header"
+            assert hdr.refcount() == 1, "a new object is owned once"
+            assert not hdr.is_immortal(), "a normal object is not immortal"
+            0
+        Err(_) =>
+            assert false, "a fresh handle resolves"
+            1
+
+[[test]]
+fn test_incref_and_decref_count_owned_references() -> i32
+    var h: Heap = heap_new()
+    let id = ok_id(h.alloc(ObjKind.Str, TypeId.new(2), 8))
+    assert refcount_of(@h, id) == 1, "one owner"
+    ok_unit(h.incref(id))
+    assert refcount_of(@h, id) == 2, "two owners"
+    ok_unit(h.decref(id))
+    assert refcount_of(@h, id) == 1, "one owner again"
+    assert h.is_live(id), "the object survives a non-final release"
+    ok_unit(h.decref(id))
+    assert not h.is_live(id), "the last release frees the slot"
+    assert h.live_count() == 0, "no live objects remain"
+    0
+
+[[test]]
+fn test_decref_to_zero_calls_the_finaliser_once() -> i32
+    g_finalised = 0
+    var h: Heap = heap_new()
+    ok_unit(h.set_finaliser(ObjKind.List, count_finaliser))
+    let id = ok_id(h.alloc(ObjKind.List, TypeId.new(5), 16))
+    ok_unit(h.decref(id))
+    assert g_finalised == 1, "the release that reached zero ran the finaliser"
+    assert not h.is_live(id), "the object is gone"
+    assert op_refused(h.decref(id), HeapError.InvalidHandle), "a freed handle is stale"
+    assert g_finalised == 1, "the finaliser ran exactly once"
+    0
+
+[[test]]
+fn test_immortal_objects_never_take_part_in_counting_or_deallocation() -> i32
+    g_finalised = 0
+    var h: Heap = heap_new()
+    ok_unit(h.set_finaliser(ObjKind.Int, count_finaliser))
+    let id = ok_id(h.alloc_immortal(ObjKind.Int, TypeId.new(0), 8))
+    assert immortal_of(@h, id), "the header flag is set"
+    assert refcount_of(@h, id) == IMMORTAL_REFCOUNT, "the immortal count"
+    ok_unit(h.incref(id))
+    ok_unit(h.incref(id))
+    ok_unit(h.decref(id))
+    ok_unit(h.decref(id))
+    assert refcount_of(@h, id) == IMMORTAL_REFCOUNT, "the count never moves"
+    assert h.is_live(id), "an immortal object is never freed"
+    assert g_finalised == 0, "no finaliser ran"
+    0
+
+[[test]]
+fn test_allocation_over_the_cap_returns_err() -> i32
+    var probe: Heap = heap_new()
+    let one = ok_id(probe.alloc(ObjKind.Bytes, TypeId.new(3), 8))
+    let block: i64 = size_of(@probe, one)
+
+    var h: Heap = heap_with_cap(block)
+    let kept = ok_id(h.alloc(ObjKind.Bytes, TypeId.new(3), 8))
+    let over: bool = refused(h.alloc(ObjKind.Bytes, TypeId.new(3), 8), HeapError.CapExceeded)
+    assert over, "the cap refuses the next block"
+    assert h.bytes_used() == block, "only the accepted block is reserved"
+    assert h.is_live(kept), "the accepted object is intact"
+    assert h.cap().unwrap_or(-1) == block, "the cap is reported"
+    0
+
+[[test]]
+fn test_a_cap_of_zero_refuses_every_object() -> i32
+    var h: Heap = heap_with_cap(0)
+    let over: bool = refused(h.alloc(ObjKind.Int, TypeId.new(0), 8), HeapError.CapExceeded)
+    assert over, "nothing fits a zero cap"
+    assert h.bytes_used() == 0, "nothing was reserved"
+    0
+
+[[test]]
+fn test_a_negative_payload_is_refused() -> i32
+    var h: Heap = heap_new()
+    let bad: bool = refused(h.alloc(ObjKind.Bytes, TypeId.new(1), -1), HeapError.InvalidSize)
+    assert bad, "a negative payload is not an object"
+    0
+
+[[test]]
+fn test_an_oversized_payload_is_out_of_memory_not_an_abort() -> i32
+    var h: Heap = heap_new()
+    let too_big: bool = refused(h.alloc(ObjKind.Bytes, TypeId.new(1), MAX_PAYLOAD_BYTES + 1),
+                                HeapError.OutOfMemory)
+    assert too_big, "a payload beyond the allocator cap is refused"
+    assert h.bytes_used() == 0, "nothing was reserved"
+    0
+
+[[test]]
+fn test_a_freed_handle_is_rejected() -> i32
+    var h: Heap = heap_new()
+    let id = ok_id(h.alloc(ObjKind.Tuple, TypeId.new(4), 8))
+    ok_unit(h.decref(id))
+    assert not h.is_live(id), "the slot is dead"
+    assert header_refused(@h, id, HeapError.InvalidHandle), "a stale handle does not resolve"
+    assert op_refused(h.decref(id), HeapError.InvalidHandle), "a stale handle cannot be released"
+    0
+
+[[test]]
+fn test_a_handle_of_the_wrong_kind_is_rejected() -> i32
+    var h: Heap = heap_new()
+    let real = ok_id(h.alloc(ObjKind.Int, TypeId.new(0), 8))
+    assert real.kind() == ObjKind.Int, "the real handle's kind"
+    let forged = ObjId.new(real.index(), real.generation(), ObjKind.Float)
+    assert header_refused(@h, forged, HeapError.WrongKind), "the kind check rejects another kind"
+    assert not h.is_live(forged), "a wrong-kind handle does not resolve"
+    0
+
+[[test]]
+fn test_a_released_slot_is_reused_with_a_new_generation() -> i32
+    var h: Heap = heap_new()
+    let first = ok_id(h.alloc(ObjKind.Int, TypeId.new(0), 8))
+    ok_unit(h.decref(first))
+    let second = ok_id(h.alloc(ObjKind.Int, TypeId.new(0), 8))
+    assert second.index() == first.index(), "the slot is reused"
+    assert second.generation() != first.generation(), "the generation moved"
+    assert h.is_live(second), "the new handle resolves"
+    assert not h.is_live(first), "the old handle is stale"
+    0
+
+[[test]]
+fn test_size_classes_round_the_block_up() -> i32
+    var h: Heap = heap_new()
+    let tiny = ok_id(h.alloc(ObjKind.Bytes, TypeId.new(0), 1))
+    let big = ok_id(h.alloc(ObjKind.Bytes, TypeId.new(0), 40))
+    assert size_of(@h, tiny) == 32, "header plus one byte is the 32-byte class"
+    assert size_of(@h, big) == 64, "header plus 40 bytes is the 64-byte class"
+    0
+
+[[test]]
+fn test_a_finaliser_that_resurrects_keeps_the_object_alive_once() -> i32
+    g_finalised = 0
+    g_resurrect = true
+    g_resurrected = false
+    var h: Heap = heap_new()
+    ok_unit(h.set_finaliser(ObjKind.List, resurrecting_finaliser))
+    let id = ok_id(h.alloc(ObjKind.List, TypeId.new(0), 8))
+    ok_unit(h.decref(id))
+    assert g_finalised == 1, "the finaliser ran"
+    assert g_resurrected, "the finaliser took a new reference"
+    assert h.is_live(id), "resurrection kept the object"
+    assert refcount_of(@h, id) == 1, "the resurrected reference"
+    ok_unit(h.decref(id))
+    assert not h.is_live(id), "the last reference released it"
+    assert g_finalised == 1, "the finaliser never ran twice"
+    g_resurrect = false
+    0
+
+# The long loop is the one run under valgrind: every block is released and
+# reused, so a leak or an invalid free shows up there, not as a wrong count.
+[[test]]
+fn test_refcount_stress_loop_returns_every_slot() -> i32
+    g_finalised = 0
+    var h: Heap = heap_new()
+    ok_unit(h.set_finaliser(ObjKind.List, count_finaliser))
+    for _ in 0..10000
+        let id = ok_id(h.alloc(ObjKind.List, TypeId.new(1), 16))
+        ok_unit(h.incref(id))
+        ok_unit(h.decref(id))
+        ok_unit(h.decref(id))
+    assert h.live_count() == 0, "every object was released"
+    assert h.bytes_used() == 0, "every block was returned"
+    assert g_finalised == 10000, "each release ran its finaliser once"
+    0
