@@ -1,134 +1,276 @@
 #!/usr/bin/env python3
+"""Prism previews for review.
+
+Two renderers live here:
+
+  * ``--session`` draws the Prism session (the PT4 canvas and terminal tile)
+    pixel for pixel: the geometry and colours are read from the Ritz sources
+    (``src/session/tile.ritz``, ``desk.ritz``) and the glyphs from the baked
+    font in ``src/session/font.ritz``. It needs only the standard library and
+    writes ``output/session_preview.ppm`` and ``.png``.
+
+  * the default mode renders a font sample sheet of the text pipeline, which
+    needs Pillow (``pip install pillow``).
+
+Usage: python tools/render_preview.py [--session] [--width W] [--height H]
 """
-Prism Text Rendering Preview
 
-This script simulates Prism's text rendering pipeline using the same
-font file and similar logic to produce a preview image.
-
-Dependencies: pip install pillow fonttools
-
-Usage: python tools/render_preview.py
-Output: output/text_preview.png
-"""
-
+import argparse
 import os
+import re
+import struct
 import sys
+import zlib
 
-try:
-    from PIL import Image, ImageDraw, ImageFont
-except ImportError:
-    print("Please install Pillow: pip install pillow")
-    sys.exit(1)
+HERE = os.path.dirname(os.path.abspath(__file__))
+PRISM = os.path.dirname(HERE)
+OUTPUT = os.path.join(PRISM, "output")
 
-# Configuration
-WIDTH = 800
-HEIGHT = 400
-BACKGROUND = (30, 30, 40)  # Dark blue-gray
-FONT_PATH = "../angelo/tests/fixtures/aadhunik.ttf"
 
-def main():
-    # Create output directory
-    os.makedirs("output", exist_ok=True)
+def read_source(name):
+    with open(os.path.join(PRISM, "src", "session", name), encoding="utf-8") as f:
+        return f.read()
 
-    # Create image with dark background
-    img = Image.new("RGB", (WIDTH, HEIGHT), BACKGROUND)
+
+def constants(text):
+    """Every ``pub const NAME: TYPE = value`` in a Ritz source, as ints."""
+    found = {}
+    for name, value in re.findall(
+        r"pub const (\w+):\s*(?:u\d+|i\d+)\s*=\s*(0x[0-9A-Fa-f]+|\d+)", text
+    ):
+        found[name] = int(value, 0)
+    return found
+
+
+def font_bitmap(text):
+    """The 1-bit glyph table from font.ritz, as bytes."""
+    block = re.search(r"FONT_BITMAP:\s*\[\d+\]u8\s*=\s*\[(.*?)\]", text, re.S)
+    if not block:
+        raise SystemExit("font.ritz: no FONT_BITMAP")
+    return bytes(int(b, 16) for b in re.findall(r"0x([0-9A-Fa-f]{2})", block.group(1)))
+
+
+class Session:
+    """The geometry and glyphs of the Prism session, read from the sources.
+
+    Mirrors src/session/tile.ritz, desk.ritz and font.ritz; a change to any
+    of them is picked up here without a second copy of the numbers.
+    """
+
+    def __init__(self, width, height):
+        tile = read_source("tile.ritz")
+        desk = read_source("desk.ritz")
+        font = read_source("font.ritz")
+
+        c = constants(tile)
+        c.update(constants(desk))
+        c.update({k: v for k, v in constants(font).items() if k.startswith("FONT_")})
+
+        self.width = width
+        self.height = height
+        self.canvas = c["CANVAS"]
+        self.tile_bg = c["TILE_BG"]
+        self.border = c["TILE_BORDER"]
+        self.ink = c["INK"]
+        self.pad = c["PAD"]
+        self.radius = c["RADIUS"]
+
+        margin = min(c["MARGIN"], min(width, height) // 4)
+        tw = max(width - 2 * margin, 1)
+        th = max(height - 2 * margin, 1)
+        self.tile = (margin, margin, tw, th)
+        self.inner = (margin + self.pad, margin + self.pad,
+                      max(tw - 2 * self.pad, 0), max(th - 2 * self.pad, 0))
+
+        self.scale = 2 if width >= 640 else 1
+        self.font_w = c["FONT_W"] * self.scale
+        self.font_h = c["FONT_H"] * self.scale
+        self.cols = max(self.inner[2] // self.font_w, 1)
+        self.rows = max(self.inner[3] // self.font_h, 1)
+        self.font_size = c["FONT_W"], c["FONT_H"], c["FONT_STRIDE"], c["FONT_FIRST"]
+        self.bitmap = font_bitmap(font)
+
+    def glyph_on(self, ch, gx, gy):
+        gw, gh, stride, first = self.font_size
+        index = ord(ch) - first
+        if index < 0 or index >= len(self.bitmap) // (gh * stride):
+            return False
+        at = index * gh * stride + gy * stride + gx // 8
+        return (self.bitmap[at] >> (7 - gx % 8)) & 1 == 1
+
+    @staticmethod
+    def inside_rounded(dx, dy, w, h, r):
+        if dx < 0 or dy < 0 or dx >= w or dy >= h:
+            return False
+        rad = min(max(r, 0), min(w, h) // 2)
+        if rad == 0:
+            return True
+        near_left, near_right = dx < rad, dx >= w - rad
+        near_top, near_bottom = dy < rad, dy >= h - rad
+        if not (near_left or near_right) or not (near_top or near_bottom):
+            return True
+        cx = rad if near_left else w - rad
+        cy = rad if near_top else h - rad
+        return (dx - cx) ** 2 + (dy - cy) ** 2 <= rad * rad
+
+    def tile_colour(self, x, y):
+        tx, ty, tw, th = self.tile
+        dx, dy = x - tx, y - ty
+        r = min(self.radius, min(tw, th) // 2)
+        if not self.inside_rounded(dx, dy, tw, th, r):
+            return self.canvas
+        if self.inside_rounded(dx - 1, dy - 1, tw - 2, th - 2, r - 1):
+            return self.tile_bg
+        return self.border
+
+    def render(self, lines):
+        pixels = [(self.canvas >> 16 & 0xFF, self.canvas >> 8 & 0xFF, self.canvas & 0xFF)
+                  for _ in range(self.width * self.height)]
+
+        def put(x, y, rgb):
+            if 0 <= x < self.width and 0 <= y < self.height:
+                pixels[y * self.width + x] = rgb
+
+        for y in range(self.height):
+            for x in range(self.width):
+                rgb = self.tile_colour(x, y)
+                if rgb != self.canvas:
+                    put(x, y, (rgb >> 16 & 0xFF, rgb >> 8 & 0xFF, rgb & 0xFF))
+
+        ink = (self.ink >> 16 & 0xFF, self.ink >> 8 & 0xFF, self.ink & 0xFF)
+        bg = (self.tile_bg >> 16 & 0xFF, self.tile_bg >> 8 & 0xFF, self.tile_bg & 0xFF)
+        glyph_w, glyph_h, _, _ = self.font_size
+        ox, oy, _, _ = self.inner
+        for row, line in enumerate(lines[: self.rows]):
+            for col, ch in enumerate(line[: self.cols]):
+                x0 = ox + col * self.font_w
+                y0 = oy + row * self.font_h
+                for gy in range(glyph_h):
+                    for gx in range(glyph_w):
+                        for sy in range(self.scale):
+                            for sx in range(self.scale):
+                                rgb = ink if self.glyph_on(ch, gx, gy) else bg
+                                put(x0 + gx * self.scale + sx, y0 + gy * self.scale + sy, rgb)
+        return pixels
+
+
+def write_ppm(path, width, height, pixels):
+    with open(path, "wb") as f:
+        f.write(f"P6\n{width} {height}\n255\n".encode("ascii"))
+        for r, g, b in pixels:
+            f.write(bytes((r, g, b)))
+
+
+def write_png(path, width, height, pixels):
+    def chunk(kind, data):
+        body = kind + data
+        return (struct.pack(">I", len(data)) + body
+                + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF))
+
+    raw = bytearray()
+    for y in range(height):
+        raw.append(0)
+        for x in range(width):
+            raw.extend(pixels[y * width + x])
+    with open(path, "wb") as f:
+        f.write(b"\x89PNG\r\n\x1a\n")
+        f.write(chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)))
+        f.write(chunk(b"IDAT", zlib.compress(bytes(raw), 9)))
+        f.write(chunk(b"IEND", b""))
+
+
+SESSION_LINES = [
+    "rzsh> uname -a",
+    "Ritz 0.1.0 harland x86_64",
+    "rzsh> ls",
+    "Desktop  Documents  README.md",
+    "rzsh> ",
+]
+
+
+def render_session(width, height):
+    os.makedirs(OUTPUT, exist_ok=True)
+    s = Session(width, height)
+    pixels = s.render(SESSION_LINES)
+    ppm = os.path.join(OUTPUT, "session_preview.ppm")
+    png = os.path.join(OUTPUT, "session_preview.png")
+    write_ppm(ppm, width, height, pixels)
+    write_png(png, width, height, pixels)
+    print(f"Session {width}x{height}, tile {s.tile[2]}x{s.tile[3]}, "
+          f"grid {s.cols}x{s.rows} at scale {s.scale}")
+    print(f"Saved {png}")
+    print(f"Saved {ppm}")
+    return png
+
+
+def render_text_preview():
+    try:
+        from PIL import Image, ImageDraw, ImageFont
+    except ImportError:
+        raise SystemExit("Please install Pillow: pip install pillow")
+
+    width, height = 800, 400
+    background = (30, 30, 40)
+    font_path = os.path.join(HERE, "..", "..", "angelo", "tests", "fixtures", "aadhunik.ttf")
+
+    os.makedirs(OUTPUT, exist_ok=True)
+    img = Image.new("RGB", (width, height), background)
     draw = ImageDraw.Draw(img)
 
-    # Try to load the font
-    font_path = os.path.join(os.path.dirname(__file__), "..", FONT_PATH)
     if not os.path.exists(font_path):
-        # Try alternate path
-        font_path = os.path.join(os.path.dirname(__file__), "..", "..", "angelo", "tests", "fixtures", "aadhunik.ttf")
-
-    if not os.path.exists(font_path):
-        print(f"Font not found at {font_path}")
-        print("Using default font instead")
-        font_large = ImageFont.load_default()
-        font_medium = font_large
-        font_small = font_large
+        print(f"Font not found at {font_path}; using the default font")
+        font_large = font_medium = font_small = ImageFont.load_default()
     else:
-        print(f"Using font: {font_path}")
         font_large = ImageFont.truetype(font_path, 48)
         font_medium = ImageFont.truetype(font_path, 32)
         font_small = ImageFont.truetype(font_path, 20)
 
-    # Render various text samples
     y = 40
-
-    # Title
     draw.text((40, y), "Prism Display Server", fill=(255, 200, 100), font=font_large)
     y += 70
-
-    # Subtitle
     draw.text((40, y), "Text Rendering Preview", fill=(200, 200, 200), font=font_medium)
     y += 50
-
-    # Separator line
-    draw.line([(40, y), (WIDTH - 40, y)], fill=(80, 80, 100), width=2)
+    draw.line([(40, y), (width - 40, y)], fill=(80, 80, 100), width=2)
     y += 30
 
-    # Different colors
-    colors = [
-        ((255, 100, 100), "Red text"),
-        ((100, 255, 100), "Green text"),
-        ((100, 100, 255), "Blue text"),
-        ((255, 255, 100), "Yellow text"),
-        ((255, 100, 255), "Magenta text"),
-        ((100, 255, 255), "Cyan text"),
-    ]
+    for colour, label in [
+        ((255, 100, 100), "Red"), ((100, 255, 100), "Green"),
+        ((100, 100, 255), "Blue"), ((255, 255, 100), "Yellow"),
+    ]:
+        draw.text((40, y), label, fill=colour, font=font_small)
+        y += 30
 
-    x = 40
-    for color, label in colors:
-        draw.text((x, y), label, fill=color, font=font_small)
-        x += 120
-        if x > WIDTH - 150:
-            x = 40
-            y += 30
-
-    y += 50
-
-    # Separator
-    draw.line([(40, y), (WIDTH - 40, y)], fill=(80, 80, 100), width=2)
-    y += 30
-
-    # ASCII art style text (simulating terminal output)
     draw.text((40, y), "Terminal Output:", fill=(150, 150, 150), font=font_small)
     y += 30
-
-    terminal_text = [
-        "$ prism --version",
-        "Prism Display Server v0.1.0",
-        "$ ls -la",
-        "drwxr-xr-x  5 aaron  staff   160 Feb 14 10:30 .",
-        "drwxr-xr-x  8 aaron  staff   256 Feb 14 09:15 ..",
-        "-rw-r--r--  1 aaron  staff  4096 Feb 14 10:30 main.ritz",
-    ]
-
-    for line in terminal_text:
-        if line.startswith("$"):
-            draw.text((40, y), line, fill=(100, 255, 100), font=font_small)
-        else:
-            draw.text((40, y), line, fill=(200, 200, 200), font=font_small)
+    for text, colour in [
+        ("$ prism --version", (100, 255, 100)),
+        ("Prism Display Server v0.1.0", (200, 200, 200)),
+        ("$ ls -la", (100, 255, 100)),
+        ("-rw-r--r--  1 aaron  staff  4096 main.ritz", (200, 200, 200)),
+    ]:
+        draw.text((40, y), text, fill=colour, font=font_small)
         y += 25
 
-    # Add a rectangle to show compositing
-    draw.rectangle([(WIDTH - 200, 50), (WIDTH - 50, 150)], outline=(100, 150, 255), width=2)
-    draw.text((WIDTH - 190, 60), "Widget", fill=(100, 150, 255), font=font_small)
-    draw.text((WIDTH - 190, 90), "Area", fill=(100, 150, 255), font=font_small)
-
-    # Save the image
-    output_path = os.path.join(os.path.dirname(__file__), "..", "output", "text_preview.png")
-    os.makedirs(os.path.dirname(output_path), exist_ok=True)
+    output_path = os.path.join(OUTPUT, "text_preview.png")
     img.save(output_path)
+    img.save(os.path.join(OUTPUT, "text_preview.ppm"), "PPM")
     print(f"Saved preview to: {output_path}")
-
-    # Also save as PPM (the format Prism will use)
-    ppm_path = os.path.join(os.path.dirname(__file__), "..", "output", "text_preview.ppm")
-    img.save(ppm_path, "PPM")
-    print(f"Saved PPM to: {ppm_path}")
-
     return output_path
 
+
+def main(argv):
+    ap = argparse.ArgumentParser(description="Prism previews for review")
+    ap.add_argument("--session", action="store_true",
+                    help="render the PT4 canvas and terminal tile")
+    ap.add_argument("--width", type=int, default=640)
+    ap.add_argument("--height", type=int, default=400)
+    args = ap.parse_args(argv)
+    if args.session:
+        render_session(args.width, args.height)
+    else:
+        render_text_preview()
+    return 0
+
+
 if __name__ == "__main__":
-    output = main()
-    print(f"\nOpen with: open {output}")
+    sys.exit(main(sys.argv[1:]))
