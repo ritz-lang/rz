@@ -1,0 +1,215 @@
+# Tests for ritzlib/intern.ritz: Symbol and Interner.
+
+import ritzlib.gvec
+import ritzlib.hash
+import ritzlib.hashmap
+import ritzlib.intern
+import ritzlib.option
+import ritzlib.result
+import ritzlib.string
+import ritzlib.strview
+
+# The symbol for `text`, interned into `pool`. Fails the calling test if the
+# interner refuses it.
+[[test_helper]]
+fn intern_ok(pool: @&Interner, text: StrView) -> Symbol
+    match pool.intern(text)
+        Ok(symbol) => symbol
+        Err(error) =>
+            assert false, "a default interner accepts this text"
+            Symbol.from_index(-1)
+
+[[test]]
+fn test_intern_dedups_equal_text() -> i32
+    var pool: Interner = interner_new()
+    let alpha: Symbol = intern_ok(@&pool, "alpha")
+    let alpha_again: Symbol = intern_ok(@&pool, "alpha")
+    let beta: Symbol = intern_ok(@&pool, "beta")
+    assert alpha.equals(@alpha_again), "the same text is the same symbol"
+    assert not alpha.equals(@beta), "different text is a different symbol"
+    assert pool.len() == 2, "two distinct strings were interned"
+    0
+
+[[test]]
+fn test_intern_lookup_does_not_insert() -> i32
+    var pool: Interner = interner_new()
+    assert pool.lookup("alpha").is_none(), "nothing is interned yet"
+    assert pool.len() == 0, "lookup inserts nothing"
+    let alpha: Symbol = intern_ok(@&pool, "alpha")
+    match pool.lookup("alpha")
+        Some(found) =>
+            assert found.equals(@alpha), "lookup finds the interned symbol"
+        None => return 1
+    assert pool.lookup("alph").is_none(), "a prefix is not the text"
+    assert pool.lookup("").is_none(), "the empty string is absent"
+    assert pool.len() == 1, "lookup still inserts nothing"
+    0
+
+[[test]]
+fn test_intern_resolve_round_trips() -> i32
+    var pool: Interner = interner_new()
+    let hello: Symbol = intern_ok(@&pool, "hello")
+    let empty: Symbol = intern_ok(@&pool, "")
+    let accented: Symbol = intern_ok(@&pool, "héllo")
+    let japanese: Symbol = intern_ok(@&pool, "日本語")
+    assert pool.resolve(hello).eq("hello"), "ASCII round-trips"
+    assert pool.resolve(empty).len == 0, "the empty string resolves empty"
+    assert pool.resolve(accented).eq("héllo"), "non-ASCII UTF-8 round-trips"
+    assert pool.resolve(japanese).eq("日本語"), "multi-byte UTF-8 round-trips"
+    assert not accented.equals(@hello), "accented text is not the ASCII text"
+    assert pool.len() == 4, "each distinct text is one symbol"
+    0
+
+[[test]]
+fn test_intern_resolve_survives_growth() -> i32
+    var pool: Interner = interner_new()
+    let first: Symbol = intern_ok(@&pool, "first")
+    assert pool.resolve(first).eq("first"), "before growth"
+    var name: String = string_with_cap(24)
+    for i in 0..5000
+        name.clear()
+        name.push_str("name")
+        name.push_i64(i)
+        match pool.intern(name.as_view())
+            Ok(_) => pass
+            Err(_) => return 1
+    assert pool.len() == 5001, "one symbol per distinct name"
+    assert pool.resolve(first).eq("first"), "the offset finds the first text after growth"
+    match pool.lookup("first")
+        Some(found) =>
+            assert found.equals(@first), "the symbol survives growth"
+        None => return 2
+    match pool.lookup("name4999")
+        Some(last) =>
+            assert pool.resolve(last).eq("name4999"), "the last text resolves"
+        None => return 3
+    0
+
+[[test]]
+fn test_intern_resolve_out_of_range_is_empty() -> i32
+    var pool: Interner = interner_new()
+    let foreign: Symbol = Symbol.from_index(4)
+    assert pool.resolve(foreign).len == 0, "a symbol this interner did not issue is empty"
+    0
+
+[[test]]
+fn test_intern_bytes_limit_returns_error() -> i32
+    var pool: Interner = interner_with_limits(4, 100)
+    let ab: Symbol = match pool.intern("ab")
+        Ok(symbol) => symbol
+        Err(_) => return 1
+    match pool.intern("cde")
+        Ok(_) => return 2
+        Err(error) =>
+            match error
+                TooManyBytes => pass
+                TooManySymbols => return 3
+                OutOfMemory => return 4
+    assert pool.resolve(ab).eq("ab"), "a refused intern leaves the interner intact"
+    assert pool.lookup("cde").is_none(), "the refused text was not stored"
+    assert pool.len() == 1, "a refused intern adds no symbol"
+    0
+
+[[test]]
+fn test_intern_symbol_limit_returns_error() -> i32
+    var pool: Interner = interner_with_limits(1000, 2)
+    let a: Symbol = match pool.intern("a")
+        Ok(symbol) => symbol
+        Err(_) => return 1
+    match pool.intern("b")
+        Ok(_) => pass
+        Err(_) => return 2
+    match pool.intern("c")
+        Ok(_) => return 3
+        Err(error) =>
+            match error
+                TooManySymbols => pass
+                TooManyBytes => return 4
+                OutOfMemory => return 5
+    # Re-interning an existing symbol is not a new symbol.
+    match pool.intern("a")
+        Ok(again) =>
+            assert again.equals(@a), "the existing symbol comes back"
+        Err(_) => return 6
+    assert pool.len() == 2, "the cap still holds two symbols"
+    0
+
+[[test]]
+fn test_intern_with_words_assigns_known_indices() -> i32
+    var words: [3]StrView = ["get", "put", "delete"]
+    var pool: Interner = match interner_with_words(@words)
+        Ok(interner) => interner
+        Err(_) => return 1
+    let index_zero: Symbol = Symbol.from_index(0)
+    let index_one: Symbol = Symbol.from_index(1)
+    let index_two: Symbol = Symbol.from_index(2)
+    match pool.lookup("put")
+        Some(put) =>
+            assert put.equals(@index_one), "put is index 1"
+        None => return 2
+    assert pool.resolve(index_zero).eq("get"), "index 0 is get"
+    assert pool.resolve(index_two).eq("delete"), "index 2 is delete"
+    assert pool.len() == 3, "the seed words are the first three symbols"
+    let added: Symbol = intern_ok(@&pool, "post")
+    let index_three: Symbol = Symbol.from_index(3)
+    assert added.equals(@index_three), "the next interned word is index 3"
+    0
+
+[[test]]
+fn test_symbol_is_a_hash_map_key() -> i32
+    var pool: Interner = interner_new()
+    let alpha: Symbol = intern_ok(@&pool, "alpha")
+    let alpha_again: Symbol = intern_ok(@&pool, "alpha")
+    let beta: Symbol = intern_ok(@&pool, "beta")
+    assert alpha.hash() == alpha_again.hash(), "equal symbols hash alike"
+    var map: HashMap<Symbol, StrView> = hashmap_new<Symbol, StrView>()
+    map.insert(alpha, "a")
+    map.insert(beta, "b")
+    let first: StrView = match map.get(alpha)
+        Some(value) => value
+        None => return 1
+    let second: StrView = match map.get(beta)
+        Some(value) => value
+        None => return 2
+    assert first.eq("a"), "the alpha slot"
+    assert second.eq("b"), "the beta slot"
+    map.free()
+    0
+
+[[test]]
+fn test_intern_error_describes_each_failure() -> i32
+    let bytes_error: InternError = InternError.TooManyBytes
+    let symbols_error: InternError = InternError.TooManySymbols
+    let memory_error: InternError = InternError.OutOfMemory
+    let bytes: StrView = bytes_error.describe()
+    let symbols: StrView = symbols_error.describe()
+    let memory: StrView = memory_error.describe()
+    assert bytes.len > 0, "the byte-limit message is not empty"
+    assert symbols.len > 0, "the symbol-limit message is not empty"
+    assert memory.len > 0, "the out-of-memory message is not empty"
+    assert not bytes.eq(symbols), "the two limits say different things"
+    0
+
+[[test]]
+fn test_intern_million_distinct_names() -> i32
+    var pool: Interner = interner_new()
+    var name: String = string_with_cap(24)
+    for i in 0..1000000
+        name.clear()
+        name.push_str("name")
+        name.push_i64(i)
+        match pool.intern(name.as_view())
+            Ok(_) => pass
+            Err(_) => return 1
+    assert pool.len() == 1000000, "one symbol per distinct name"
+    match pool.lookup("name999999")
+        Some(last) =>
+            assert pool.resolve(last).eq("name999999"), "the last name resolves"
+        None => return 2
+    let first: Symbol = intern_ok(@&pool, "name0")
+    match pool.lookup("name0")
+        Some(found) =>
+            assert found.equals(@first), "the first name is stable"
+        None => return 3
+    assert pool.len() == 1000000, "re-interning an existing name adds no symbol"
+    0

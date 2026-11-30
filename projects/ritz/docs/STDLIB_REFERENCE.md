@@ -77,6 +77,7 @@ modules links without sys. A freestanding program defines all three itself.
    - [gvec](#gvec) - Generic dynamic array (`Vec<T>`)
    - [string](#string) - Owned UTF-8 strings
    - [hashmap](#hashmap) - Hash map for i64 keys
+   - [intern](#intern) - Interned strings: `Symbol` and `Interner`
    - [sort](#sort) - Stable in-place sort of a `Vec<T: Ord>`
    - [heap](#heap) - Binary heap priority queue (`BinaryHeap<T: Ord>`)
    - [diff](#diff) - Line diff: edit scripts and unified output
@@ -873,6 +874,70 @@ fn main() -> i32
     if not m.contains(8)
         m[8] = 0
     (m[7] + m[8] - 3) as i32
+```
+
+---
+
+### intern
+
+**Module**: `ritzlib.intern`
+
+Interned strings (AGAST #5206): equal text becomes the same small `Symbol`,
+so two identifiers compare in O(1) and hash alike. Text is copied once into
+one byte buffer and kept by offset, so `resolve` keeps working as the buffer
+grows.
+
+An interner has a named cap on total text bytes and on distinct symbols.
+`intern` returns a `Result`, so untrusted input cannot make it allocate
+unboundedly. A symbol means something only to the interner that issued it;
+compare two with `Eq.equals` and hash one with `Hash.hash` from
+`ritzlib.hash`.
+
+**Constructors**:
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `interner_new` | `fn() -> Interner` | Default limits (64 MiB of text, 2M symbols) |
+| `interner_with_limits` | `fn(max_bytes: i64, max_symbols: i64) -> Interner` | An interner with explicit limits |
+| `interner_with_words` | `fn(words: [StrView]) -> Result<Interner, InternError>` | Seed a keyword table: `words[i]` is `Symbol.from_index(i)` |
+
+**Operations** are methods:
+
+| Method | Signature | Description |
+|--------|-----------|-------------|
+| `pool.intern(text)` | `fn(text: StrView) -> Result<Symbol, InternError>` | The symbol for `text`, copying it in on first use |
+| `pool.lookup(text)` | `fn(text: StrView) -> Option<Symbol>` | The symbol if present; inserts nothing |
+| `pool.resolve(symbol)` | `fn(symbol: Symbol) -> StrView` | The text, a view of the interner's storage |
+| `pool.len()` | `fn() -> i64` | How many distinct texts are interned |
+| `Symbol.from_index(i)` | `fn(i: i64) -> Symbol` | The symbol at a known index (a seeded keyword) |
+| `symbol.equals(@other)` | `fn(other: @Symbol) -> bool` | O(1) symbol compare (`Eq` from `ritzlib.hash`) |
+| `symbol.hash()` | `fn() -> u64` | Symbol hash (`Hash` from `ritzlib.hash`) |
+
+`InternError` is `TooManyBytes`, `TooManySymbols` or `OutOfMemory`, and
+`describe()` renders it. `resolve` returns a view into the interner's buffer:
+do not intern through the same interner while holding it, as growth can move
+the bytes.
+
+```ritz
+import ritzlib.hash
+import ritzlib.intern
+import ritzlib.strview
+
+fn main() -> i32
+    var pool: Interner = interner_new()
+    let name: Symbol = match pool.intern("alpha")
+        Ok(symbol) => symbol
+        Err(_) => return 1
+    let again: Symbol = match pool.intern("alpha")
+        Ok(symbol) => symbol
+        Err(_) => return 2
+    if not name.equals(@again)
+        return 3
+    if not pool.resolve(name).eq("alpha")
+        return 4
+    if pool.len() != 1
+        return 5
+    0
 ```
 
 ---

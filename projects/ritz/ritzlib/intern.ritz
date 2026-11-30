@@ -1,0 +1,208 @@
+# ritzlib/intern.ritz - Interned strings: Symbol and Interner
+#
+# Equal text interns to the same small Symbol, so two names compare in O(1)
+# and hash alike. Text is copied once into one growing byte buffer; each
+# symbol keeps an offset into it, so resolve reads through the current buffer
+# and is unaffected by a reallocation. The dedup index therefore stores symbol
+# indexes, not a HashMap keyed by StrView: such a key would point into the
+# buffer and dangle when it grows.
+#
+# A Symbol means something only to the interner that issued it. Compare two
+# symbols with `Eq.equals` and hash them with `Hash.hash` from ritzlib.hash.
+
+import ritzlib.gvec     # Vec, vec_new, vec_zeroed
+import ritzlib.hash     # Hash, Eq, hash_i64, StrView's hash
+import ritzlib.option   # Option
+import ritzlib.result   # Result
+import ritzlib.strview  # StrView
+
+# The default byte limit of an Interner: the total interned text it accepts.
+pub const DEFAULT_MAX_BYTES: i64 = 64 * 1024 * 1024
+
+# The default symbol limit of an Interner.
+pub const DEFAULT_MAX_SYMBOLS: i64 = 2 * 1024 * 1024
+
+# The probe table's first size; it doubles once the table is GROW_LOAD_PERCENT
+# full.
+const INITIAL_SLOTS: i64 = 16
+
+# The load at which the probe table doubles, in percent.
+const GROW_LOAD_PERCENT: i64 = 75
+
+# The arithmetic base for a percentage.
+const PER_HUNDRED: i64 = 100
+
+# Why an interner refused a text.
+pub enum InternError
+    TooManyBytes     # the text would push the total past max_bytes
+    TooManySymbols   # the interner already holds max_symbols distinct texts
+    OutOfMemory      # an allocation for the text or the tables failed
+
+impl InternError
+    # The failure as one line a caller can print.
+    pub fn describe(self: InternError) -> StrView
+        match self
+            TooManyBytes => "the interner's byte limit is reached"
+            TooManySymbols => "the interner's symbol limit is reached"
+            OutOfMemory => "out of memory"
+
+# A symbol the language's HashMap can key on: a copy type, hashed and compared
+# through Eq from ritzlib.hash.
+pub struct Symbol
+    index: i64
+
+impl Symbol
+    # The symbol at this index, for a keyword table: interner_with_words makes
+    # word i Symbol.from_index(i). It means something only to that interner.
+    pub fn from_index(index: i64) -> Symbol
+        Symbol { index: index }
+
+impl Hash for Symbol
+    pub fn hash(self: @Symbol) -> u64
+        hash_i64(self.index)
+
+impl Eq for Symbol
+    pub fn equals(self: @Symbol, other: @Symbol) -> bool
+        self.index == other.index
+
+# One symbol's place in the byte buffer: start offset and length.
+struct InternSpan
+    start: i64
+    len: i64
+
+# Owns every interned text and the table that dedups it. A move-only type:
+# its Vecs are released when the binding's scope ends.
+pub struct Interner
+    bytes: Vec<u8>            # every interned text, back to back
+    spans: Vec<InternSpan>    # spans[i] is symbol i's slice of bytes
+    hashes: Vec<u64>          # hashes[i] is symbol i's text hash
+    slots: Vec<i64>           # open addressing: symbol index + 1, 0 is empty
+    max_bytes: i64            # total text bytes accepted
+    max_symbols: i64          # distinct symbols accepted
+
+# An empty interner with the default limits.
+pub fn interner_new() -> Interner
+    interner_with_limits(DEFAULT_MAX_BYTES, DEFAULT_MAX_SYMBOLS)
+
+# An empty interner that refuses a text past `max_bytes` of total text or
+# `max_symbols` distinct symbols, so untrusted input cannot intern unbounded
+# names. Both limits must be positive to be useful.
+pub fn interner_with_limits(max_bytes: i64, max_symbols: i64) -> Interner
+    Interner {
+        bytes: vec_new<u8>(),
+        spans: vec_new<InternSpan>(),
+        hashes: vec_new<u64>(),
+        slots: vec_zeroed<i64>(INITIAL_SLOTS),
+        max_bytes: max_bytes,
+        max_symbols: max_symbols,
+    }
+
+# An interner seeded with `words` in order: words[i] is Symbol.from_index(i),
+# so a keyword table can compare against a fixed symbol. A repeated word maps
+# to its first index. Fails like intern when a word exceeds the limits.
+pub fn interner_with_words(words: [StrView]) -> Result<Interner, InternError>
+    var pool: Interner = interner_new()
+    for i in 0..words.len
+        pool.intern(words[i])?
+    Ok(pool)
+
+impl Interner
+    # The symbol for `text`, copying it into the interner the first time.
+    # Errors when the text would exceed either limit or an allocation fails;
+    # a refused text leaves the interner unchanged.
+    pub fn intern(self: @&Interner, text: StrView) -> Result<Symbol, InternError>
+        let h: u64 = text.hash()
+        match self.find(text, h)
+            Some(found) => return Ok(found)
+            None => pass
+        if self.spans.len >= self.max_symbols
+            return Err(InternError.TooManySymbols)
+        if text.len > self.max_bytes - self.bytes.len
+            return Err(InternError.TooManyBytes)
+        if (self.spans.len + 1) * PER_HUNDRED / self.slots.len > GROW_LOAD_PERCENT
+            self.grow_slots()?
+        if not self.reserve(text.len)
+            return Err(InternError.OutOfMemory)
+        let start: i64 = self.bytes.len
+        # reserve sized every buffer, so these appends cannot fail.
+        self.bytes.push_view(text)
+        self.spans.push(InternSpan { start: start, len: text.len })
+        self.hashes.push(h)
+        let added: i64 = self.spans.len - 1
+        self.place(added, h)
+        Ok(Symbol { index: added })
+
+    # The symbol for `text` when it is already interned, or None. Inserts
+    # nothing, so a miss leaves the interner unchanged.
+    pub fn lookup(self: @Interner, text: StrView) -> Option<Symbol>
+        self.find(text, text.hash())
+
+    # The text of `symbol`, a view of the interner's buffer. Resolving again
+    # after growth is correct; the view itself must not be held across an
+    # intern that can reallocate the buffer. A symbol this interner did not
+    # issue resolves to an empty view.
+    pub fn resolve(self: @Interner, symbol: Symbol) -> StrView
+        if symbol.index < 0 or symbol.index >= self.spans.len
+            return StrView { ptr: self.bytes.data, len: 0 }
+        self.text_of(symbol.index)
+
+    # How many distinct texts are interned.
+    pub fn len(self: @Interner) -> i64
+        self.spans.len
+
+    # The symbol whose stored text is `text` and hash is `h`, or None. The
+    # probe stops at the first empty slot and steps through collisions.
+    fn find(self: @Interner, text: StrView, h: u64) -> Option<Symbol>
+        let mask: i64 = self.slots.len - 1
+        var idx: i64 = (h as i64) & mask
+        var probes: i64 = 0
+        while probes < self.slots.len
+            let slot: i64 = self.slots.get(idx)
+            if slot == 0
+                return None
+            let stored: i64 = slot - 1
+            if self.hashes.get(stored) == h and self.text_of(stored).eq(text)
+                return Some(Symbol { index: stored })
+            idx = (idx + 1) & mask
+            probes += 1
+        None
+
+    # Write `index`'s slot: the first empty slot on `h`'s probe chain.
+    fn place(self: @&Interner, index: i64, h: u64)
+        let mask: i64 = self.slots.len - 1
+        var idx: i64 = (h as i64) & mask
+        while self.slots.get(idx) != 0
+            idx = (idx + 1) & mask
+        self.slots.set(idx, index + 1)
+
+    # The text of stored symbol `index`; `index` is in range.
+    fn text_of(self: @Interner, index: i64) -> StrView
+        let span: InternSpan = self.spans.get(index)
+        StrView { ptr: self.bytes.data + span.start, len: span.len }
+
+    # Make room for `more` more bytes and one more symbol. true when every
+    # buffer has the space; the pushes that follow then cannot fail.
+    fn reserve(self: @&Interner, more: i64) -> bool
+        if not self.bytes.ensure_cap(self.bytes.len + more)
+            return false
+        if not self.spans.ensure_cap(self.spans.len + 1)
+            return false
+        if not self.hashes.ensure_cap(self.hashes.len + 1)
+            return false
+        true
+
+    # Double the probe table and reinsert every symbol from its stored hash.
+    fn grow_slots(self: @&Interner) -> Result<(), InternError>
+        var fresh: Vec<i64> = vec_zeroed<i64>(self.slots.len * 2)
+        if fresh.len == 0
+            return Err(InternError.OutOfMemory)
+        let mask: i64 = fresh.len - 1
+        for index in 0..self.spans.len
+            let h: u64 = self.hashes.get(index)
+            var idx: i64 = (h as i64) & mask
+            while fresh.get(idx) != 0
+                idx = (idx + 1) & mask
+            fresh.set(idx, index + 1)
+        self.slots.deinit()
+        self.slots = fresh
+        Ok(())
