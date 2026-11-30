@@ -235,7 +235,7 @@ Under D9 the paragraph that follows has no case left between processes. netd's d
 
 ## Ethernet demux
 
-The RX ring delivers one Ethernet frame. The service checks the destination MAC against the link record: our MAC, or the broadcast MAC. A frame that matches neither is dropped. Today `net_poll` does not look at the destination MAC. The service then switches on ethertype. ARP and IPv4 are the only types it handles. IPv6 and every other type are dropped in this draft.
+The RX ring delivers one Ethernet frame. The service checks the destination MAC: our MAC, the broadcast MAC, or a multicast group the NIC's filter admitted. A frame to a foreign unicast address is dropped. The service then switches on ethertype. ARP, IPv4 and IPv6 are the types the demux keeps; the service handles ARP and IPv4, and drops IPv6 until the IPv6 stack lands.
 
 On send, ARP and IPv4 hand the service a payload, a destination MAC, and an ethertype. The service writes the source MAC from the link snapshot, publishes one TX slot, and `ShmNotify`s `DATA` onto the driver's mapping. A full TX ring does not drop a frame that was already accepted, and it does not stop RX. The service keeps a pending-TX queue of depth 32, one virtio posted pool. While that queue has room, a send that finds the TX ring full is queued and the service returns to RX, timers, and app rings. When the queue is full, the new send fails to its caller and RX continues. The driver, when the RX ring toward the service is full, keeps draining TX. That is the ring-1 rule. Scheduling both sides is not enough on its own: if the driver waited only for RX space while the service waited only for TX space, both would stay blocked. The required test fills both rings at once and still fires a protocol timer on an otherwise idle link.
 
@@ -243,11 +243,12 @@ On send, ARP and IPv4 hand the service a payload, a destination MAC, and an ethe
 flowchart TB
   subgraph rx [Receive]
     rxIn[RX frame ring] --> mac[Destination MAC]
-    mac -->|ours or broadcast| etype[Ethertype]
-    mac -->|other| dropMac[Drop]
+    mac -->|ours, broadcast or joined group| etype[Ethertype]
+    mac -->|foreign unicast| dropMac[Drop]
     etype -->|0x0806 ARP| toArp[ARP]
     etype -->|0x0800 IPv4| toIp[IPv4]
-    etype -->|other including IPv6| dropType[Drop]
+    etype -->|0x86DD IPv6| dropV6[Drop until the IPv6 stack]
+    etype -->|other| dropType[Drop]
   end
   subgraph tx [Send]
     body[Payload from ARP or IPv4] --> hdr[Source MAC from the link record]
