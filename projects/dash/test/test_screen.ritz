@@ -1,0 +1,297 @@
+# test/test_screen.ritz - Linux samples, their View, and its screen.
+import ritzlib.fs { read_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.net_addr { Ipv4Addr }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.counters
+import lib.grid
+import lib.host
+import lib.monitor
+import lib.parse
+import lib.sample
+import lib.screen
+import lib.view
+import lib.widgets
+
+import test.support.frames
+
+const MIB: i64 = 1048576
+
+# The sample `sample_from_text` makes of this text.
+[[test_helper]]
+fn sampled(stat: StrView, mem: StrView, net: StrView) -> Sample
+    match sample_from_text(stat, mem, net)
+        Ok(s) => s
+        Err(_) =>
+            assert false, "the fixture text is a whole sample"
+            sample_from_text("cpu0 0 0 0 0\n", "MemTotal: 1 kB\n", "").unwrap()
+
+# Add the process a stat line describes.
+[[test_helper]]
+fn add_proc(sample: @&Sample, line: StrView)
+    match parse_stat(line)
+        Some(st) =>
+            sample.procs.push(ProcSnap {
+                pid: st.pid,
+                name: st.comm,
+                utime: st.utime,
+                stime: st.stime,
+                rss_pages: st.rss_pages,
+            })
+        None =>
+            assert false, "the fixture stat line parses"
+
+# Two samples 100 jiffies apart: cpu0 idle, cpu1 half busy, cpu2 full; a
+# worker using half the interval and a sleeper; `lo` moving and a new link.
+fn pair() -> View
+    let mem = "MemTotal: 1000 kB\nMemFree: 10 kB\nMemAvailable: 400 kB\n"
+    var prev_stat = string_from("cpu  0 0 0 0 0 0 0 0\ncpu0 0 0 0 10 0 0 0 0\n")
+    prev_stat.push_str("cpu1 0 0 0 0 0 0 0 0\ncpu2 0 0 0 0\n")
+    var next_stat = string_from("cpu  100 0 0 0 0 0 0 0\ncpu0 0 0 0 20 0 0 0 0\n")
+    next_stat.push_str("cpu1 50 0 0 50 0 0 0 0\ncpu2 40 0 0 0\n")
+    let prev_net = "lo: 1000 10 0 0 0 0 0 0 2000 20 0 0 0 0 0 0\n"
+    var next_net = string_from("lo: 1600 15 0 0 0 0 0 0 2100 21 0 0 0 0 0 0\n")
+    next_net.push_str("new0: 1500 50 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n")
+    var prev = sampled(prev_stat.as_view(), mem, prev_net)
+    var next = sampled(next_stat.as_view(), mem, next_net.as_view())
+    let sleepy = "7 (sleepy) S 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0 0 4096 1"
+    add_proc(@&prev, "4242 (worker) S 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0 0 999999999 12")
+    add_proc(@&prev, sleepy)
+    add_proc(@&next, "4242 (worker) S 0 0 0 0 0 0 0 0 0 0 50 0 0 0 0 0 1 0 0 999999999 12")
+    add_proc(@&next, sleepy)
+    next.links[0].addrs.push(Ipv4Addr.from_octets([127, 0, 0, 1]))
+    view_between(@prev, @next)
+
+fn wide() -> Frame
+    let view = pair()
+    render(@view, Size { cols: 100, rows: 30 })
+
+[[test]]
+fn test_sample_from_text_names_its_failures() -> i32
+    match sample_from_text("intr 1\n", "MemTotal: 1 kB\n", "")
+        Ok(_) =>
+            assert false, "no cpu line"
+        Err(err) =>
+            match err
+                SampleError.NoCpu => pass
+                SampleError.NoMemory =>
+                    assert false, "no cpu line, not no memory"
+                SampleError.Unreadable(_) =>
+                    assert false, "no cpu line, not unreadable"
+    match sample_from_text("cpu0 1 0 0 1 0 0 0 0\n", "MemFree: 1 kB\n", "")
+        Ok(_) =>
+            assert false, "no MemTotal"
+        Err(err) =>
+            match err
+                SampleError.NoMemory => pass
+                SampleError.NoCpu =>
+                    assert false, "no MemTotal, not no cpu"
+                SampleError.Unreadable(_) =>
+                    assert false, "no MemTotal, not unreadable"
+    let no_cpu = SampleError.NoCpu
+    let why = no_cpu.describe()
+    assert why.as_view().eq("no cpus in /proc/stat"), "the message names the file"
+    0
+
+[[test]]
+fn test_view_between_deltas_sort_and_resident_bytes() -> i32
+    let view = pair()
+    assert view.mem_used_kb == 600, "used"
+    assert view.mem_total_kb == 1000, "total"
+    assert view.gauges.len() == 3, "three cpus"
+    assert view.gauges[0].label.as_view().eq("cpu0"), "cpu0"
+    assert view.gauges[0].milli == 0, "idle gauge"
+    assert view.gauges[1].milli == 500, "half gauge"
+    assert view.gauges[2].milli == 1000, "full gauge"
+    assert view.procs.len() == 2, "two processes"
+    assert view.procs[0].name.as_view().eq("worker"), "busier process first"
+    assert view.procs[0].pid == 4242, "pid"
+    assert view.procs[0].cpu_milli == 500, "interval cpu"
+    assert view.procs[0].rss_bytes == 12 * PAGE_BYTES, "resident bytes"
+    assert view.procs[1].name.as_view().eq("sleepy"), "the idle process follows"
+    assert view.links.len() == 2, "two links"
+    assert view.links[0].name.as_view().eq("lo"), "lo"
+    assert view.links[0].traffic.rx_bytes == 1600 - 1000, "rx byte delta"
+    assert view.links[0].traffic.rx_packets == 15 - 10, "rx packet delta"
+    assert view.links[0].traffic.tx_bytes == 2100 - 2000, "tx byte delta"
+    assert view.links[0].traffic.tx_packets == 21 - 20, "tx packet delta"
+    assert view.links[0].addrs.len() == 1, "one address"
+    assert view.links[1].name.as_view().eq("new0"), "new link"
+    assert view.links[1].traffic.rx_bytes == 0, "no previous sample is a zero delta"
+    0
+
+# Equal CPU ranks by resident memory, larger first.
+[[test]]
+fn test_view_between_ranks_equal_cpu_by_memory() -> i32
+    var prev = sampled("cpu0 0 0 0 0\n", "MemTotal: 1 kB\n", "")
+    var next = sampled("cpu0 0 0 0 100\n", "MemTotal: 1 kB\n", "")
+    add_proc(@&prev, "1 (small) S 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0 0 1 1")
+    add_proc(@&prev, "2 (large) S 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0 0 1 9")
+    add_proc(@&next, "1 (small) S 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0 0 1 1")
+    add_proc(@&next, "2 (large) S 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0 0 1 9")
+    let view = view_between(@prev, @next)
+    assert view.procs[0].name.as_view().eq("large"), "more memory first"
+    assert view.procs[1].name.as_view().eq("small"), "less memory after"
+    0
+
+[[test]]
+fn test_wide_frame_puts_the_network_on_the_right() -> i32
+    let frame = wide()
+    let half = frame.cols() / 2
+    match frame.find("network")
+        None =>
+            assert false, "network heading"
+        Some(net) =>
+            assert net.row == 0, "the panes share the top row"
+            assert net.col > half, "network is on the right"
+    match frame.find("600/1000")
+        None =>
+            assert false, "memory summary"
+        Some(mem) =>
+            assert mem.col < half, "memory is on the left"
+            assert row_has(@frame, mem.row, "lo"), "the first link shares the memory row"
+    match frame.find("127.0.0.1")
+        None =>
+            assert false, "address"
+        Some(addr) =>
+            assert addr.col > half, "the address is on the right"
+    match frame.find("worker")
+        None =>
+            assert false, "worker"
+        Some(proc) =>
+            assert proc.col < half, "the process name is on the left"
+            assert row_has(@frame, proc.row, "4242"), "pid"
+            assert row_has(@frame, proc.row, "50.0%"), "interval cpu"
+            assert row_has(@frame, proc.row, "48K"), "resident memory"
+    assert not seen(@frame, "953M"), "virtual size is not the memory column"
+    0
+
+[[test]]
+fn test_gauge_fill_matches_busyness() -> i32
+    assert gauge_fill(0, 35) == 0, "empty"
+    assert gauge_fill(1000, 35) == 35, "full"
+    assert gauge_fill(500, 35) == 17, "half of 35"
+    let frame = wide()
+    match frame.find("cpu0")
+        None =>
+            assert false, "cpu0"
+        Some(at) =>
+            assert count_in_bar(@frame, at.row, FULL) == 0, "an idle cpu fills nothing"
+            assert count_in_bar(@frame, at.row, SHADE) > 0, "the empty bar is still drawn"
+    match frame.find("cpu1")
+        None =>
+            assert false, "cpu1"
+        Some(at) =>
+            let full = count_in_bar(@frame, at.row, FULL)
+            let width = full + count_in_bar(@frame, at.row, SHADE)
+            assert width > 0, "the gauge has a bar"
+            assert full == width / 2, "half busyness fills half the bar"
+    match frame.find("cpu2")
+        None =>
+            assert false, "cpu2"
+        Some(at) =>
+            assert count_in_bar(@frame, at.row, SHADE) == 0, "a full cpu has no empty cells"
+            assert count_in_bar(@frame, at.row, FULL) > 0, "the bar is visible"
+    0
+
+[[test]]
+fn test_traffic_on_the_frame_is_the_delta() -> i32
+    let frame = wide()
+    assert seen(@frame, "rx 600B 5pk"), "rx delta"
+    assert seen(@frame, "tx 100B 1pk"), "tx delta"
+    assert not seen(@frame, "1500"), "a lifetime total is not the reading"
+    assert not seen(@frame, "50pk"), "lifetime packets are not the reading"
+    0
+
+[[test]]
+fn test_frame_uses_more_than_one_color() -> i32
+    let frame = wide()
+    let ansi = frame.to_ansi()
+    assert distinct_colors(ansi.as_view()) >= 2, "two palette indexes"
+    match frame.find("600/1000")
+        None =>
+            assert false, "memory"
+        Some(mem) =>
+            let title_fg = frame.cell(0, 0).pen.fg
+            assert title_fg != frame.cell(mem.row, mem.col).pen.fg, "title and memory differ"
+            assert frame.cell(0, 0).pen.bold, "the title is bold"
+    0
+
+# A screen too short for every process still shows pid 1, in the last slot,
+# with its own command and not a longer name that starts the same way.
+[[test]]
+fn test_short_frame_keeps_pid_1_command() -> i32
+    var prev = sampled("cpu0 0 0 0 0\ncpu1 0 0 0 0\n", "MemTotal: 1 kB\n", "")
+    for p in 0..40
+        var line = string_from("1")
+        line.push_i64(p)
+        line.push_str(" (fat) S 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0 0 1 ")
+        line.push_i64(80000 - p)
+        add_proc(@&prev, line.as_view())
+    add_proc(@&prev, "2 (systemd-journal) S 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0 0 1 90000")
+    add_proc(@&prev, "1 (systemd) S 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0 0 1 100")
+    let view = view_between(@prev, @prev)
+    let frame = render(@view, Size { cols: 120, rows: 20 })
+    match command_row(@frame, "systemd")
+        None =>
+            assert false, "pid 1 command is its own cell"
+        Some(row) =>
+            assert frame.cell(row, 5).cp == SPACE, "padding before the pid"
+            assert frame.cell(row, 6).cp == '1' as u32, "the pid cell is 1"
+            assert frame.cell(row, 7).cp == SPACE, "the pid cell ends"
+            assert row == 18, "the last slot above the footer"
+    0
+
+[[test]]
+fn test_table_rows_pins_init_only_when_it_would_not_fit() -> i32
+    var rows: Vec<ProcRow> = vec_new<ProcRow>()
+    for pid in 5..10
+        rows.push(ProcRow { pid: pid, name: string_new(), cpu_milli: 0, rss_bytes: 0 })
+    rows.push(ProcRow { pid: 1, name: string_new(), cpu_milli: 0, rss_bytes: 0 })
+    let short = table_rows(@rows, 3)
+    assert short.len() == 3, "three slots"
+    assert short[0] == 0, "the first row"
+    assert short[1] == 1, "the second row"
+    assert short[2] == 5, "init in the last slot"
+    let tall = table_rows(@rows, 10)
+    assert tall.len() == 6, "every row fits"
+    assert tall[5] == 5, "init where it is"
+    assert table_rows(@rows, 0).len() == 0, "no slots"
+    0
+
+# The live sample against what the kernel says elsewhere: pid 1's name from
+# /proc/1/comm, and a screen that shows each cpu and link the sample has.
+[[test]]
+fn test_live_sample_draws_this_host() -> i32
+    let comm = match read_file("/proc/1/comm")
+        Ok(text) => text
+        Err(_) =>
+            assert false, "pid 1 comm"
+            string_new()
+    match sample_host()
+        Err(_) =>
+            assert false, "sample_host reads /proc"
+        Ok(sample) =>
+            assert sample.cpus.len() > 0, "a cpu"
+            assert sample.mem_total_kb > 0, "MemTotal"
+            assert sample.mem_used_kb <= sample.mem_total_kb, "used fits in total"
+            var init_named = false
+            for i in 0..sample.procs.len()
+                if sample.procs[i].pid == 1
+                    init_named = sample.procs[i].name.as_view().eq(comm.as_view().trim())
+            assert init_named, "pid 1 command name"
+            let view = view_between(@sample, @sample)
+            let frame = render(@view, Size { cols: 160, rows: 60 })
+            for i in 0..sample.cpus.len()
+                let label = cpu_label(sample.cpus[i].id)
+                assert seen(@frame, label.as_view()), "each cpu is on the screen"
+            for i in 0..sample.links.len()
+                assert seen(@frame, sample.links[i].name.as_view()), "each link is on the screen"
+            var total = string_new()
+            total.push_i64(sample.mem_total_kb)
+            assert seen(@frame, total.as_view()), "the memory total is on the screen"
+    0

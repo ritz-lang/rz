@@ -753,6 +753,9 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         self._float_slot_ids: Dict[int, ir.Type] = {}
         # AGAST #2026: name -> SSA value of a small `let` (see _let_place).
         self._let_values: Dict[str, ir.Value] = {}
+        # name -> SSA value of a match binding, immutable as a `let` is
+        # (LANGUAGE_SPEC §8.2): emitter/patterns.py's _bind_arm_name.
+        self._arm_values: Dict[str, ir.Value] = {}
         self.functions: Dict[str, Tuple[ir.Function, rast.FnDef]] = {}
         self.constants: Dict[str, Tuple[int, ir.Type]] = {}  # name -> (value, type)
         # What a local may not be named: binder_names.module_values (AGAST #2407).
@@ -4175,9 +4178,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         """
         if isinstance(target, rast.Ident):
             if self._let_place(target) is not None:
-                raise EmitError(
-                    f"cannot assign to `let` binding `{target.name}`; declare it `var`",
-                    target.span)
+                raise EmitError(ref_rules.assign_to_immutable(
+                    target.name, self._is_arm_binding(target.name)), target.span)
         elif isinstance(target, (rast.Field, rast.Index)):
             place = self._let_place(target, consts=True)
             if place is not None and self._is_const_array_name(place[0]):
@@ -4185,9 +4187,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                     f"cannot assign through const `{place[0]}`; it is read-only data",
                     target.span)
             if place is not None:
-                raise EmitError(
-                    f"cannot assign through `let` binding `{place[0]}`; declare it `var`",
-                    target.span)
+                raise EmitError(ref_rules.assign_through_immutable(
+                    place[0], self._is_arm_binding(place[0])), target.span)
 
     def _check_let_mut_borrow(self, operand: rast.Expr, at: Optional[rast.Span] = None) -> None:
         """AGAST #2026: reject `@&` of a `let` or of a place inside it.
@@ -4204,9 +4205,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 f"cannot borrow const `{place[0]}` as mutable; it is read-only data",
                 at or operand.span)
         if place is not None:
-            raise EmitError(
-                f"cannot borrow `let` binding `{place[0]}` as mutable; declare it `var`",
-                at or operand.span)
+            raise EmitError(ref_rules.immutable_into_mut(
+                place[0], self._is_arm_binding(place[0])), at or operand.span)
 
     @staticmethod
     def _is_mut_borrow_param(param: rast.Param) -> bool:
@@ -4454,16 +4454,17 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         (AGAST #3337); `_is_const_array_name(name)` tells the two apart.
         """
         if isinstance(expr, rast.Ident):
-            # By identity, as _is_let_slot: a fn param, `var` or match
-            # binding that replaced the `let` of this name is not one.
+            # By identity, as _is_let_slot: a fn param or `var` that
+            # replaced the `let` of this name is not one. A match binding
+            # is immutable as a `let` is (_is_arm_binding).
             name = expr.name
             if consts and self._is_const_array_name(name):
                 return name, self.const_arrays[name][1]
             if self._is_let_slot(name):
                 return name, self.locals[name][1]
-            val = self._let_values.get(name)
             bound = self.params.get(name)
-            if val is not None and bound is not None and bound[0] is val:
+            if bound is not None and (self._let_values.get(name) is bound[0]
+                                      or self._is_arm_binding(name)):
                 return name, bound[1]
             return None
         if isinstance(expr, rast.Field):
@@ -4487,6 +4488,15 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 return None
             return base[0], base[1].element
         return None
+
+    def _is_arm_binding(self, name: str) -> bool:
+        """Is `name` currently bound by a match pattern (_bind_arm_name)?
+
+        By identity, as _let_place's `let` test: a later `let`, `var` or
+        param of the name is not one.
+        """
+        bound = self.params.get(name)
+        return bound is not None and self._arm_values.get(name) is bound[0]
 
     def _bind_var(self, name: str, alloca: ir.Value, ty: ir.Type) -> None:
         """Bind a mutable `var` name, replacing any `let` of that name."""
@@ -5245,7 +5255,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
     # identifier can spell it. Its "alloca" is (DeferStmt, names snapshot).
     _DEFER_ENTRY = "<defer>"
     # The name -> binding maps a deferred statement resolves through.
-    _DEFER_NAME_MAPS = ('locals', 'params', '_let_values', '_let_drop_slots')
+    _DEFER_NAME_MAPS = ('locals', 'params', '_let_values', '_arm_values', '_let_drop_slots')
 
     def _register_defer(self, stmt: rast.DeferStmt) -> None:
         """`defer` (LANGUAGE_SPEC §13.7): nothing is evaluated here. Add an
@@ -5798,6 +5808,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         self._mut_borrow_args.clear()
         self._let_slots.clear()
         self._let_values.clear()
+        self._arm_values.clear()
         self._scan_let_addresses(fn_def.body)
         self.has_returned = False
         self.current_fn_def = fn_def

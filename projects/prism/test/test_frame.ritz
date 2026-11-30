@@ -1,0 +1,181 @@
+# A read-back frame's tally, the check that it is the cube its yaw should
+# show, and the report line it becomes. Synthetic frames: no device.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import gpu.cube { FaceColor, Rgb }
+import gpu.frame {
+    BYTES_PER_PIXEL, FRAME_HEIGHT, FRAME_PIXELS, FRAME_WIDTH, Frame, FrameFault,
+    QUARTER_TURN, Tally, expected_face, face_name, frame_new,
+}
+import gpu.device_info { DeviceInfo }
+import gpu.report { report_header, report_line }
+
+# The color's pixel, through a typed binding.
+fn color_rgb(color: FaceColor) -> Rgb
+    color.rgb()
+
+fn paint(frame: @&Frame, x: i64, y: i64, rgb: Rgb)
+    let at: i64 = (y * FRAME_WIDTH + x) * BYTES_PER_PIXEL
+    frame.pixels[at] = rgb.r
+    frame.pixels[at + 1] = rgb.g
+    frame.pixels[at + 2] = rgb.b
+    frame.pixels[at + 3] = 255
+
+# A frame with `n` pixels of `color` in a row starting at (x, y).
+fn paint_run(frame: @&Frame, x: i64, y: i64, n: i64, color: FaceColor)
+    for i in 0..n
+        paint(frame, x + i, y, color.rgb())
+
+# Ten red and four yellow pixels away from the edge, on black.
+fn red_leads() -> Frame
+    var frame = frame_new()
+    paint_run(@&frame, 10, 10, 10, FaceColor.Red)
+    paint_run(@&frame, 10, 11, 4, FaceColor.Yellow)
+    frame
+
+[[test_helper]]
+fn fault_of(t: @Tally, yaw: f64) -> FrameFault
+    match t.check(yaw)
+        Ok(_) =>
+            assert false, "the frame should fail its check"
+            FrameFault.Blank
+        Err(fault) => fault
+
+[[test]]
+fn test_tally_counts_each_face_and_the_background() -> i32
+    let frame = red_leads()
+    let t = frame.tally()
+    assert t.count(FaceColor.Red) == 10, "ten red"
+    assert t.count(FaceColor.Yellow) == 4, "four yellow"
+    assert t.count(FaceColor.Blue) == 0, "no blue"
+    assert t.other == 0, "nothing else"
+    assert t.background == FRAME_PIXELS - 14, "the rest is background"
+    assert t.colored() == 14, "fourteen colored"
+    assert not t.touches_edge, "away from the edge"
+    0
+
+[[test]]
+fn test_tally_counts_an_unknown_color_as_other() -> i32
+    var frame = frame_new()
+    paint(@&frame, 5, 5, Rgb { r: 128, g: 128, b: 128 })
+    let t = frame.tally()
+    assert t.other == 1, "grey is no face"
+    assert t.colored() == 1, "but it is not background"
+    0
+
+[[test]]
+fn test_tally_sees_a_pixel_on_each_edge() -> i32
+    let corners: [4]i64 = [0, FRAME_WIDTH - 1, 0, FRAME_HEIGHT - 1]
+    for i in 0..4
+        var frame = frame_new()
+        if i < 2
+            paint(@&frame, corners[i], 20, color_rgb(FaceColor.Blue))
+        else
+            paint(@&frame, 20, corners[i], color_rgb(FaceColor.Blue))
+        assert frame.tally().touches_edge, "an edge pixel touches the edge"
+    var inside = frame_new()
+    paint(@&inside, 1, FRAME_HEIGHT - 2, color_rgb(FaceColor.Blue))
+    assert not inside.tally().touches_edge, "one pixel in is inside"
+    0
+
+[[test]]
+fn test_dominant_is_the_strict_leader() -> i32
+    let frame = red_leads()
+    match frame.tally().dominant()
+        Some(color) =>
+            assert color == FaceColor.Red, "red leads"
+        None =>
+            assert false, "a face leads"
+    0
+
+[[test]]
+fn test_dominant_is_none_on_a_tie_or_a_blank_frame() -> i32
+    var tied = frame_new()
+    paint_run(@&tied, 10, 10, 5, FaceColor.Green)
+    paint_run(@&tied, 10, 11, 5, FaceColor.Cyan)
+    assert tied.tally().dominant().is_none(), "a tie has no leader"
+    let blank = frame_new()
+    assert blank.tally().dominant().is_none(), "nothing drawn has no leader"
+    0
+
+[[test]]
+fn test_expected_face_is_known_only_at_zero_and_a_quarter_turn() -> i32
+    assert face_name(expected_face(0.0)).eq("red"), "face-on is +Z"
+    assert face_name(expected_face(QUARTER_TURN)).eq("yellow"), "a quarter turn shows -X"
+    assert expected_face(0.5).is_none(), "any other yaw: no expectation"
+    0
+
+[[test]]
+fn test_check_frame_accepts_the_right_leader() -> i32
+    let frame = red_leads()
+    let t = frame.tally()
+    match t.check(0.0)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "red leads face-on"
+    match t.check(0.5)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "no expectation at 0.5"
+    0
+
+[[test]]
+fn test_check_frame_refuses_a_blank_or_full_frame() -> i32
+    let blank = frame_new()
+    let blank_tally = blank.tally()
+    match fault_of(@blank_tally, 0.0)
+        Blank => pass
+        TouchesEdge | WrongFace =>
+            assert false, "nothing drawn is blank"
+    var full = frame_new()
+    for y in 0..FRAME_HEIGHT
+        paint_run(@&full, 0, y, FRAME_WIDTH, FaceColor.Red)
+    let full_tally = full.tally()
+    match fault_of(@full_tally, 0.0)
+        Blank => pass
+        TouchesEdge | WrongFace =>
+            assert false, "no background is blank too"
+    0
+
+[[test]]
+fn test_check_frame_refuses_a_cube_on_the_edge() -> i32
+    var frame = red_leads()
+    paint(@&frame, 0, 40, color_rgb(FaceColor.Red))
+    let t = frame.tally()
+    match fault_of(@t, 0.0)
+        TouchesEdge => pass
+        Blank | WrongFace =>
+            assert false, "the edge pixel is the fault"
+    0
+
+[[test]]
+fn test_check_frame_names_the_wrong_leader() -> i32
+    let frame = red_leads()
+    let t = frame.tally()
+    let fault = fault_of(@t, QUARTER_TURN)
+    let text: String = fault.describe()
+    assert text.eq("front face is red, not yellow"), "the face that led and the one that should"
+    0
+
+[[test]]
+fn test_report_header_and_line() -> i32
+    let device = DeviceInfo { name: string_from("llvmpipe"), vendor_id: 0x10005, device_id: 0 }
+    var out: String = string_new()
+    report_header(@&out, @device)
+    var header: String = string_new()
+    header.push_str("device llvmpipe\nvendor 00010005\ndevice_id 00000000\n")
+    header.push_str("size 128 128\nbackground 0 0 0\n")
+    assert out.eq(header.as_view()), "the header names the device and the frame"
+    var line: String = string_new()
+    let frame = red_leads()
+    let t = frame.tally()
+    report_line(@&line, 0.0, @t)
+    var want: String = string_new()
+    want.push_str("angle 0 dominant red red 10 green 0 yellow 4 blue 0 magenta 0 cyan 0")
+    want.push_str(" other 0 background 16370 inside_margin yes\n")
+    assert line.eq(want.as_view()), "one line per angle"
+    0

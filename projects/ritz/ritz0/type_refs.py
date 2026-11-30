@@ -391,6 +391,12 @@ class RefChecksMixin:
         self._let_types.append(held)
         return held
 
+    def _as_arm(self, ty: rast.Type) -> rast.Type:
+        """`ty`, for a match binding to hold."""
+        held = copy.copy(ty)
+        self._arm_types.append(held)
+        return held
+
     def _own_storage(self, place: rast.Expr) -> Optional[str]:
         """The local whose own storage `place` is, reached with no pointer or
         reference on the path."""
@@ -411,11 +417,17 @@ class RefChecksMixin:
         held = self.locals.get(name)
         return any(held is ty for ty in self._let_types)
 
+    def _is_arm(self, name: str) -> bool:
+        held = self.locals.get(name)
+        return any(held is ty for ty in self._arm_types)
+
     def _let_root(self, place: rast.Expr) -> Optional[str]:
-        """The `let` whose own storage `place` is. The emitter's _let_place, ahead
-        of LLVM types."""
+        """The `let` or match binding whose own storage `place` is. The
+        emitter's _let_place, ahead of LLVM types."""
         name = self._own_storage(place)
-        return name if name is not None and self._is_let(name) else None
+        if name is not None and (self._is_let(name) or self._is_arm(name)):
+            return name
+        return None
 
     def _check_addr_into_mut(self, expr: rast.Expr) -> None:
         """`expr` lands in an `@&T` or a `:&` param, which `@x` never does. Of a
@@ -424,7 +436,7 @@ class RefChecksMixin:
         if isinstance(expr, rast.UnaryOp) and expr.op in ('&', '@'):
             name = self._let_root(expr.operand)
             if name is not None:
-                self._report_once(expr, ref_rules.let_into_mut(name))
+                self._report_once(expr, ref_rules.immutable_into_mut(name, self._is_arm(name)))
             elif self._behind_shared(expr.operand):
                 self._report_once(expr, ref_rules.BORROW_THROUGH_SHARED)
             else:

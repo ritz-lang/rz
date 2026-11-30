@@ -13,6 +13,7 @@ from typing import Set, Dict, List, Optional
 from dataclasses import dataclass
 import ritz_ast as rast
 import ref_rules
+from monomorph_core import NEEDS_DROP, NEEDS_DROP_SHAPE  # noqa: F401 -- re-exported
 
 
 class NameError(Exception):
@@ -105,7 +106,7 @@ class NameResolver:
     # Built-in functions that don't need explicit definition
     BUILTINS = {
         '__builtin_alloca', 'print', 'eprint', 'format_into', 'sizeof', 'typeof',
-        'assert',
+        NEEDS_DROP, 'assert',
         # SIMD vector operations
         'simd_load', 'simd_loadu', 'simd_store', 'simd_storeu',
         'simd_shuffle', 'simd_extract', 'simd_insert',

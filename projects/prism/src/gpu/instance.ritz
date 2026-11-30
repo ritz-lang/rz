@@ -1,0 +1,163 @@
+# instance: the Vulkan instance, the physical devices it lists, and a logical
+# device opened on one of them with its graphics queue.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from }
+
+import gpu.device_info { DeviceInfo, device_info_of }
+import gpu.memory { MemoryKind, pick_memory_type }
+import gpu.vk_call { DrawError, nul_terminated, vk_check }
+import gpu.vk_enums
+import gpu.vk_types
+
+const VK_INCOMPLETE: i32 = 5
+const MAX_PHYSICAL_DEVICES: i64 = 8
+const MAX_QUEUE_FAMILIES: i64 = 16
+const QUEUE_PRIORITY: f32 = 1.0
+
+extern fn vkCreateInstance(info: *VkInstanceCreateInfo, allocator: *u8, instance: **u8) -> i32
+extern fn vkDestroyInstance(instance: *u8, allocator: *u8)
+extern fn vkEnumeratePhysicalDevices(instance: *u8, count: *u32, devices: **u8) -> i32
+extern fn vkGetPhysicalDeviceProperties(phys: *u8, props: *VkPhysicalDeviceProperties)
+extern fn vkGetPhysicalDeviceQueueFamilyProperties(phys: *u8, count: *u32,
+    families: *VkQueueFamilyProperties)
+extern fn vkGetPhysicalDeviceMemoryProperties(phys: *u8, props: *VkPhysicalDeviceMemoryProperties)
+extern fn vkCreateDevice(phys: *u8, info: *VkDeviceCreateInfo, allocator: *u8, device: **u8) -> i32
+extern fn vkDestroyDevice(device: *u8, allocator: *u8)
+extern fn vkGetDeviceQueue(device: *u8, family: u32, index: u32, queue: **u8)
+extern fn vkDeviceWaitIdle(device: *u8) -> i32
+
+# The Vulkan instance. Every device comes from it, so it must outlive them.
+pub struct Instance
+    handle: *u8
+
+impl Drop for Instance
+    fn drop(self: @&Instance)
+        vkDestroyInstance(self.handle, null)
+
+# A Vulkan 1.0 instance with no layers and no extensions, named "prism".
+pub fn instance_new() -> Result<Instance, DrawError>
+    var name: String = string_from("prism")
+    let name_ptr: *u8 = nul_terminated(@&name)?
+    let app = VkApplicationInfo {
+        s_type: VkStructureType.ApplicationInfo,
+        p_application_name: name_ptr,
+        p_engine_name: name_ptr,
+        api_version: API_VERSION_1_0,
+    }
+    let info = VkInstanceCreateInfo {
+        s_type: VkStructureType.InstanceCreateInfo,
+        p_application_info: @app,
+    }
+    var handle: *u8 = null
+    vk_check(vkCreateInstance(@info, null, @&handle), "vkCreateInstance")?
+    Ok(Instance { handle: handle })
+
+# Whether a physical device rasterizes on the CPU (lavapipe, SwiftShader).
+pub enum DeviceClass
+    Hardware
+    Software
+
+# One physical device the instance lists, and what it says about itself.
+pub struct PhysicalDevice
+    handle: *u8
+    props: VkPhysicalDeviceProperties
+
+impl PhysicalDevice
+    # Software for a device that reports the CPU type; Hardware otherwise,
+    # an unknown type included.
+    pub fn class(self: @PhysicalDevice) -> DeviceClass
+        match VkPhysicalDeviceType.from(self.props.device_type)
+            Some(kind) =>
+                match kind
+                    Cpu => DeviceClass.Software
+                    Other | IntegratedGpu | DiscreteGpu | VirtualGpu => DeviceClass.Hardware
+            None => DeviceClass.Hardware
+
+    # A device on this one with a queue from the first graphics family, no
+    # layers, no extensions and no features.
+    pub fn open(self: @PhysicalDevice) -> Result<Device, DrawError>
+        let family: u32 = graphics_family(self.handle)?
+        var priority: f32 = QUEUE_PRIORITY
+        let queue_info = VkDeviceQueueCreateInfo {
+            s_type: VkStructureType.DeviceQueueCreateInfo,
+            queue_family_index: family,
+            queue_count: 1,
+            p_queue_priorities: @&priority,
+        }
+        let info = VkDeviceCreateInfo {
+            s_type: VkStructureType.DeviceCreateInfo,
+            queue_create_info_count: 1,
+            p_queue_create_infos: @queue_info,
+        }
+        var handle: *u8 = null
+        vk_check(vkCreateDevice(self.handle, @info, null, @&handle), "vkCreateDevice")?
+        var queue: *u8 = null
+        vkGetDeviceQueue(handle, family, 0, @&queue)
+        var memory = VkPhysicalDeviceMemoryProperties { memory_type_count: 0 }
+        vkGetPhysicalDeviceMemoryProperties(self.handle, @&memory)
+        let device = Device {
+            handle: handle,
+            queue: queue,
+            family: family,
+            memory: memory,
+            info: device_info_of(@self.props),
+        }
+        if queue == null
+            return Err(DrawError.NoQueue)
+        Ok(device)
+
+impl Instance
+    # The first MAX_PHYSICAL_DEVICES physical devices, in the loader's order.
+    pub fn physical_devices(self: @Instance) -> Result<Vec<PhysicalDevice>, DrawError>
+        var handles: [8]*u8 = [null; 8]
+        var count: u32 = MAX_PHYSICAL_DEVICES as u32
+        let code: i32 = vkEnumeratePhysicalDevices(self.handle, @&count, @&handles[0])
+        if code != VK_INCOMPLETE
+            vk_check(code, "vkEnumeratePhysicalDevices")?
+        var found = vec_new<PhysicalDevice>()
+        for i in 0..(count as i64)
+            var props = VkPhysicalDeviceProperties { device_type: 0 }
+            vkGetPhysicalDeviceProperties(handles[i], @&props)
+            found.push(PhysicalDevice { handle: handles[i], props: props })
+        Ok(found)
+
+# A logical device on one physical device, with one graphics queue. Every
+# device object is made from it, so it must outlive them.
+pub struct Device
+    handle: *u8
+    queue: *u8
+    family: u32
+    memory: VkPhysicalDeviceMemoryProperties
+    info: DeviceInfo
+
+impl Drop for Device
+    fn drop(self: @&Device)
+        vkDeviceWaitIdle(self.handle)
+        vkDestroyDevice(self.handle, null)
+
+fn graphics_family(phys: *u8) -> Result<u32, DrawError>
+    var families: [16]VkQueueFamilyProperties
+    var count: u32 = MAX_QUEUE_FAMILIES as u32
+    vkGetPhysicalDeviceQueueFamilyProperties(phys, @&count, @&families[0])
+    for i in 0..(count as i64)
+        let family: VkQueueFamilyProperties = families[i]
+        if (family.queue_flags & QUEUE_GRAPHICS) != 0 and family.queue_count != 0
+            return Ok(i as u32)
+    Err(DrawError.NoQueue)
+
+
+impl Device
+    # The first memory type `bits` allows that suits `kind`. Err(NoMemoryType)
+    # when none does.
+    pub fn memory_type(self: @Device, bits: u32, kind: MemoryKind) -> Result<u32, DrawError>
+        match pick_memory_type(@self.memory, bits, kind)
+            Some(index) => Ok(index)
+            None => Err(DrawError.NoMemoryType)
+
+    # Wait until the device has finished all submitted work. A lost device
+    # has no work left to wait for, so a failed wait needs nothing more.
+    pub fn finish_work(self: @Device)
+        vkDeviceWaitIdle(self.handle)

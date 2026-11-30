@@ -3535,8 +3535,9 @@ let v = arr[0]          # Index access
 and `T` is a Vec, Span or String, and `(*p)[i]` is the same place. An element is a
 place in every position: read, store, `+=`, `@`, `@&` and `.f`. Read by value, it's a
 read through a reference: a copy, or for a move-only element "cannot move out of a
-reference" (§13.2), as `p[i].f` and a by-value `self` on `p[i]` are. A Vec has no
-`Drop`, so a `Vec<Vec<i32>>`'s element is a copy.
+reference" (§13.2), as `p[i].f` and a by-value `self` on `p[i]` are. A Vec owns
+its elements and has `Drop` (§13.1), so a `Vec<Vec<i32>>`'s element is move-only:
+borrow it (`@v[i]`), or take it out with `replace`, `remove` or `pop`.
 
 ```ritz
 import ritzlib.gvec
@@ -3896,6 +3897,43 @@ on the left as an `i64`, giving 8 for `sizeof(1 + m)`: a ritz1 bug, not the rule
 A name that is neither a value nor a type, such as `sizeof(Nope)`, is a compile
 error. So is an expression whose type the compiler can't determine. Neither
 falls back to a guessed size.
+
+### 7.10 Needs Drop
+
+`needs_drop<T>()` is a compile-time constant of type `bool`: `true` when `T` is
+move-only (§13.1), so that dropping a `T` runs code, and `false` for a copy
+type. In a generic function it answers for each instantiation's `T`. It is for
+code that keeps values in raw memory and releases them itself, as `Vec<T>`
+does: a loop that moves each element out to drop it is skipped whole for a
+copy `T`, instead of running once per element to do nothing.
+
+```ritz
+import ritzlib.gvec
+import ritzlib.string
+
+# How many of `count` elements a release loop has to visit.
+fn to_visit<T>(count: i64) -> i64
+    if needs_drop<T>()
+        return count
+    0
+
+fn main() -> i32
+    let copies = to_visit<i64>(8)                # 0: an i64 drops nothing
+    let strings = to_visit<String>(8)            # 8: each String frees its bytes
+    let vecs = to_visit<Vec<i32>>(8)             # 8: a Vec frees its buffer
+    (copies + strings + vecs - 16) as i32
+```
+
+It takes exactly one type argument and no arguments; any other shape is a
+compile error. The name is reserved, as `sizeof` is.
+
+```ritz expect-error="needs_drop takes one type argument and no arguments"
+fn main() -> i32
+    let x: i64 = 3
+    if needs_drop<i64>(x)
+        return 1
+    0
+```
 
 ---
 
@@ -4409,6 +4447,58 @@ fn f(c: Color) -> i32
 fn main() -> i32
     f(Color.Red)
 ```
+
+#### Bindings Are Immutable
+
+A name a pattern binds is immutable, as a `let` is (§4.1). That is each name
+in a payload pattern (`Some(c)`, `Two(a, b)`, `SetViewport { height, width }`)
+and a catch-all's name for the scrutinee (`other =>`). It holds a copy, so a
+write through it would change only the copy and be lost. Assigning it
+(`c = v`, `c += 1`), writing into its own storage (`c.n = 5`, `c.a[0] = 1`),
+and borrowing it mutably (`@&c`, `@&c.n`, a method whose receiver is
+`self: @&T`, an argument to an `@&T` or `:&` parameter) are compile errors at
+that expression. To change the value, move it into a `var` in the arm, or bind
+the match's value to a `var`:
+
+```ritz expect-error="cannot borrow match binding `c` as mutable; move it into a `var` first"
+import ritzlib.option
+
+struct Counter
+    n: i64
+
+impl Counter
+    fn bump(self: @&Counter)
+        self.n += 1
+
+fn main() -> i32
+    match Some(Counter { n: 0 })
+        Some(c) =>
+            c.bump()
+            c.n as i32
+        None => 0
+```
+
+```ritz
+import ritzlib.option
+
+struct Counter
+    n: i64
+
+impl Counter
+    fn bump(self: @&Counter)
+        self.n += 1
+
+fn main() -> i32
+    var c = match Some(Counter { n: 0 })
+        Some(found) => found
+        None => Counter { n: 0 }
+    c.bump()
+    c.n as i32
+```
+
+Reading the binding, `@c`, and moving it (`var m = c`, passing it by value)
+are fine. A payload that is a pointer or an `@&T` is no copy of the pointee:
+a write through it (`p.n += 1`) reaches what it points at.
 
 ---
 
@@ -5419,7 +5509,11 @@ to heap memory. Only `Drop` makes it move-only.
 
 `String` and `Vec<T>` own heap buffers and implement `Drop` (§13.6, AGAST
 #2159), so they are move-only: the compiler frees the buffer when the owning
-binding's scope ends (§13.6). Don't call `s.deinit()` or `v.deinit()` on an
+binding's scope ends (§13.6). A `Vec<T>` owns its elements as well: its drop
+drops each element, in index order, before it frees the buffer, and `clear`,
+`truncate` and `set` drop the elements they discard. An element leaves the Vec
+only by moving out (`pop`, `remove`, `replace`), so each is dropped once. A
+`Vec<String>` needs no cleanup of its own. Don't call `s.deinit()` or `v.deinit()` on an
 owning binding; `String.deinit` and `Vec.deinit` remain for a `String` or
 `Vec<T>` held in raw memory and reached through a pointer:
 
@@ -8499,6 +8593,7 @@ See `docs/STDLIB_REFERENCE.md` for the function-level reference.
 | `eprint(literal)` | As `print`, to stderr |
 | `format_into(sink, literal)` | Append the literal, with `print`'s interpolation, to a buffer ([§2.6](#formatting-into-a-buffer-format_into)) |
 | `sizeof(T)` / `sizeof(expr)` | Size in bytes |
+| `needs_drop<T>()` | Whether `T` is move-only, a constant ([§7.10](#710-needs-drop)) |
 | `assert cond` | Runtime check; exits 1 on failure. **`[[test]]` and `[[test_helper]]` functions only** |
 | `assert cond, "message"` | As above, naming what the check was for |
 | `volatile_load(p)` / `volatile_store(p, v)` | Volatile access ([§18.4](#184-volatile-access)) |

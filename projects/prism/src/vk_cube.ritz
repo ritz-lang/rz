@@ -1,0 +1,130 @@
+# vk_cube: prism_vk, the host Vulkan cube. Draws the cube at each angle on
+# the command line (radians, not the clock), writes frameN.rgba and
+# report.txt into the output directory, prints the report, and fails when a
+# frame is not the cube its angle should show. See docs/VULKAN.md.
+
+import ritzlib.errno { Errno }
+import ritzlib.float { parse_f64 }
+import ritzlib.fs { path_join, write_file, write_file_bytes }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import gpu.frame { FrameFault, frame_new }
+import gpu.instance { instance_new }
+import gpu.renderer { gpu_open }
+import gpu.report { report_header, report_line }
+import gpu.vk_call { DrawError }
+
+const USAGE: StrView = "Usage: prism_vk --out DIR angle [angle...]\n"
+
+# What the command line asks for.
+enum Command
+    Help
+    Render(StrView, Vec<f64>)       # the output directory, and the angles
+
+# Why the command line is not a Command.
+enum ArgError
+    Usage
+    NotAnAngle(StrView)
+
+# Why a run failed.
+enum RunError
+    Draw(DrawError)
+    Output(Errno)                   # a frame or the report could not be written
+    Frame(FrameFault)               # the first frame that is not the expected cube
+
+impl RunError
+    fn describe(self: RunError) -> String
+        match self
+            Draw(e) => e.describe()
+            Output(e) =>
+                var out: String = string_new()
+                format_into(@&out, "output {e.message()}")
+                out
+            Frame(fault) => fault.describe()
+
+fn parse_args(args: Span<StrView>) -> Result<Command, ArgError>
+    if args.len == 2 and (args[1].eq("-h") or args[1].eq("--help"))
+        return Ok(Command.Help)
+    if args.len < 4 or not args[1].eq("--out")
+        return Err(ArgError.Usage)
+    var angles = vec_new<f64>()
+    for i in 3..args.len
+        match parse_f64(args[i])
+            Ok(angle) => angles.push(angle)
+            Err(_) => return Err(ArgError.NotAnAngle(args[i]))
+    Ok(Command.Render(args[2], angles))
+
+fn save(path: StrView, bytes: [u8]) -> Result<(), RunError>
+    match write_file_bytes(path, bytes)
+        Ok(_) => Ok(())
+        Err(e) => Err(RunError.Output(e))
+
+fn drawn(step: Result<(), DrawError>) -> Result<(), RunError>
+    match step
+        Ok(_) => Ok(())
+        Err(e) => Err(RunError.Draw(e))
+
+# Draw every angle into `out_dir` and write the report there, printing it
+# too. A frame that fails its check is reported after every frame is written.
+fn render(out_dir: StrView, angles: @Vec<f64>) -> Result<(), RunError>
+    let instance = match instance_new()
+        Ok(opened) => opened
+        Err(e) => return Err(RunError.Draw(e))
+    let gpu = match gpu_open(@instance)
+        Ok(opened) => opened
+        Err(e) => return Err(RunError.Draw(e))
+    var report: String = string_new()
+    report_header(@&report, @gpu.device.info)
+    var first_fault: Option<FrameFault> = None
+    var frame = frame_new()
+    for i in 0..angles.len
+        let yaw: f64 = angles[i]
+        drawn(gpu.draw(yaw, @&frame))?
+        let tally = frame.tally()
+        var name: String = string_new()
+        format_into(@&name, "frame{i}.rgba")
+        let path: String = path_join(out_dir, name.as_view())
+        save(path.as_view(), @frame.pixels)?
+        report_line(@&report, yaw, @tally)
+        match tally.check(yaw)
+            Ok(_) => pass
+            Err(fault) =>
+                match first_fault
+                    Some(_) => pass
+                    None =>
+                        first_fault = Some(fault)
+    let report_path: String = path_join(out_dir, "report.txt")
+    match write_file(report_path.as_view(), report.as_view())
+        Ok(_) => pass
+        Err(e) => return Err(RunError.Output(e))
+    print("{report.as_view()}\n")
+    match first_fault
+        Some(fault) => Err(RunError.Frame(fault))
+        None => Ok(())
+
+fn show_arg_error(e: ArgError)
+    match e
+        Usage => eprint("{USAGE}")
+        NotAnAngle(text) => eprint("not an angle: {text}\n")
+
+pub fn main(args: Span<StrView>) -> i32
+    let command: Command = match parse_args(args)
+        Ok(parsed) => parsed
+        Err(e) =>
+            show_arg_error(e)
+            return 1
+    match command
+        Help =>
+            print("{USAGE}")
+            0
+        Render(out_dir, angles) =>
+            match render(out_dir, @angles)
+                Ok(_) => 0
+                Err(e) =>
+                    eprint("{e.describe().as_view()}\n")
+                    1

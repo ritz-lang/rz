@@ -1,0 +1,285 @@
+# renderer: a device ready to draw the cube offscreen, and one draw: record
+# the pass and a copy, submit, wait, and read the color image into a Frame.
+# No swapchain and no window.
+
+import ritzlib.gvec { Vec }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_ptr, span_of_bytes }
+
+import gpu.cube { GpuVertex, VERTEX_COUNT, cube_gpu_vertices, cube_mvp }
+import gpu.frame { FRAME_BYTES, FRAME_HEIGHT, FRAME_WIDTH, Frame }
+import gpu.instance { Device, DeviceClass, Instance, PhysicalDevice }
+import gpu.objects {
+    Attachment, AttachmentFormat, DeviceObject, HostBuffer, create_attachment,
+    create_command_pool, create_fence, create_framebuffer, create_host_buffer,
+}
+import gpu.pipeline { COLOR_FORMAT, DEPTH_FORMAT, MVP_BYTES, Pipeline, pipeline_new }
+import gpu.vk_call { DrawError, vk_check }
+import gpu.vk_enums
+import gpu.vk_types
+
+# How long a frame may take before the wait reports VK_TIMEOUT: 10 s, in ns.
+const FRAME_TIMEOUT_NS: u64 = 10000000000
+# The color target: rendered to, then copied out.
+fn color_target() -> AttachmentFormat
+    AttachmentFormat {
+        format: COLOR_FORMAT,
+        usage: IMAGE_USAGE_COLOR_ATTACHMENT | IMAGE_USAGE_TRANSFER_SRC,
+        aspect: ASPECT_COLOR,
+    }
+
+fn depth_target() -> AttachmentFormat
+    AttachmentFormat {
+        format: DEPTH_FORMAT,
+        usage: IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT,
+        aspect: ASPECT_DEPTH,
+    }
+
+extern fn vkAllocateCommandBuffers(device: *u8, info: *VkCommandBufferAllocateInfo,
+    buffers: **u8) -> i32
+extern fn vkMapMemory(device: *u8, memory: *u8, offset: u64, size: u64, flags: u32,
+    data: **u8) -> i32
+extern fn vkUnmapMemory(device: *u8, memory: *u8)
+extern fn vkResetCommandBuffer(cmd: *u8, flags: u32) -> i32
+extern fn vkBeginCommandBuffer(cmd: *u8, info: *VkCommandBufferBeginInfo) -> i32
+extern fn vkEndCommandBuffer(cmd: *u8) -> i32
+extern fn vkCmdBeginRenderPass(cmd: *u8, info: *VkRenderPassBeginInfo, contents: VkSubpassContents)
+extern fn vkCmdEndRenderPass(cmd: *u8)
+extern fn vkCmdBindPipeline(cmd: *u8, bind_point: VkPipelineBindPoint, pipeline: *u8)
+extern fn vkCmdBindVertexBuffers(cmd: *u8, first: u32, count: u32, buffers: **u8, offsets: *u64)
+extern fn vkCmdPushConstants(cmd: *u8, layout: *u8, stages: u32, offset: u32, size: u32,
+    values: *f32)
+extern fn vkCmdDraw(cmd: *u8, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32)
+extern fn vkCmdCopyImageToBuffer(
+    cmd: *u8, image: *u8, layout: VkImageLayout, buffer: *u8,
+    region_count: u32, regions: *VkBufferImageCopy)
+extern fn vkCmdPipelineBarrier(
+    cmd: *u8, src_stages: u32, dst_stages: u32, flags: u32,
+    memory_count: u32, memory: *u8, buffer_count: u32, buffers: *VkBufferMemoryBarrier,
+    image_count: u32, images: *u8)
+extern fn vkQueueSubmit(queue: *u8, count: u32, infos: *VkSubmitInfo, fence: *u8) -> i32
+extern fn vkWaitForFences(device: *u8, count: u32, fences: **u8, wait_all: u32, timeout: u64) -> i32
+extern fn vkResetFences(device: *u8, count: u32, fences: **u8) -> i32
+
+# One command buffer, re-recorded for each frame, and the fence its
+# submission signals. The buffer is freed with its pool.
+pub struct Commands
+    pool: DeviceObject
+    fence: DeviceObject
+    buffer: *u8
+
+fn commands_new(device: @Device) -> Result<Commands, DrawError>
+    let pool = create_command_pool(device)?
+    let fence = create_fence(device)?
+    let info = VkCommandBufferAllocateInfo {
+        s_type: VkStructureType.CommandBufferAllocateInfo,
+        command_pool: pool.handle,
+        level: VkCommandBufferLevel.Primary,
+        command_buffer_count: 1,
+    }
+    var buffer: *u8 = null
+    vk_check(vkAllocateCommandBuffers(device.handle, @info, @&buffer), "vkAllocateCommandBuffers")?
+    Ok(Commands { pool: pool, fence: fence, buffer: buffer })
+
+# A device with the cube's pipeline, render targets and buffers, ready to
+# draw. Fields drop in order, so the device, which made the rest, goes last.
+pub struct Gpu
+    commands: Commands
+    readback: HostBuffer        # the color image, copied out for the host
+    vertices: HostBuffer
+    framebuffer: DeviceObject
+    color: Attachment
+    depth: Attachment
+    pipeline: Pipeline
+    device: Device
+
+impl Drop for Gpu
+    # What drops next may still be in use by the GPU.
+    fn drop(self: @&Gpu)
+        self.device.finish_work()
+
+# The mapped bytes of `buffer`. Unmap them before `buffer` drops.
+fn map_host(device: @Device, buffer: @HostBuffer) -> Result<Span<u8>, DrawError>
+    var mapped: *u8 = null
+    let code: i32 = vkMapMemory(device.handle, buffer.memory.handle, 0, buffer.size, 0, @&mapped)
+    vk_check(code, "vkMapMemory")?
+    Ok(span_from_ptr<u8>(mapped, buffer.size as i64))
+
+fn upload(device: @Device, buffer: @HostBuffer, bytes: [u8]) -> Result<(), DrawError>
+    let mapped: Span<u8> = map_host(device, buffer)?
+    defer vkUnmapMemory(device.handle, buffer.memory.handle)
+    mapped.copy_from(bytes)
+    Ok(())
+
+fn make_framebuffer(device: @Device, pipeline: @Pipeline, color: @Attachment,
+        depth: @Attachment) -> Result<DeviceObject, DrawError>
+    let views: [2]*u8 = [color.view.handle, depth.view.handle]
+    let info = VkFramebufferCreateInfo {
+        s_type: VkStructureType.FramebufferCreateInfo,
+        render_pass: pipeline.render_pass.handle,
+        attachment_count: 2,
+        p_attachments: @views[0],
+        width: FRAME_WIDTH as u32,
+        height: FRAME_HEIGHT as u32,
+        layers: 1,
+    }
+    create_framebuffer(device, @info)
+
+# Everything a draw needs, on the device `phys` opens.
+fn gpu_build(phys: @PhysicalDevice) -> Result<Gpu, DrawError>
+    let device = phys.open()?
+    let pipeline = pipeline_new(@device)?
+    let color = create_attachment(@device, color_target(), FRAME_WIDTH as u32, FRAME_HEIGHT as u32)?
+    let depth = create_attachment(@device, depth_target(), FRAME_WIDTH as u32, FRAME_HEIGHT as u32)?
+    let framebuffer = make_framebuffer(@device, @pipeline, @color, @depth)?
+    let vertex_bytes: u64 = (VERTEX_COUNT * sizeof(GpuVertex)) as u64
+    let vertices = create_host_buffer(@device, vertex_bytes, BUFFER_USAGE_VERTEX)?
+    var mesh = cube_gpu_vertices()
+    upload(@device, @vertices, span_of_bytes<[VERTEX_COUNT]GpuVertex>(@&mesh))?
+    let readback = create_host_buffer(@device, FRAME_BYTES as u64, BUFFER_USAGE_TRANSFER_DST)?
+    let commands = commands_new(@device)?
+    Ok(Gpu {
+        commands: commands,
+        readback: readback,
+        vertices: vertices,
+        framebuffer: framebuffer,
+        color: color,
+        depth: depth,
+        pipeline: pipeline,
+        device: device,
+    })
+
+fn is_class(phys: @PhysicalDevice, class: DeviceClass) -> bool
+    match phys.class()
+        Hardware =>
+            match class
+                Hardware => true
+                Software => false
+        Software =>
+            match class
+                Hardware => false
+                Software => true
+
+# The first device of `class` that builds, or the last device's error;
+# NoDevice when there is none of that class.
+fn gpu_of_class(devices: @Vec<PhysicalDevice>, class: DeviceClass) -> Result<Gpu, DrawError>
+    var last: DrawError = DrawError.NoDevice
+    for i in 0..devices.len
+        let phys: PhysicalDevice = devices[i]
+        if is_class(@phys, class)
+            match gpu_build(@phys)
+                Ok(gpu) => return Ok(gpu)
+                Err(e) => last = e
+    Err(last)
+
+# A Gpu on the first device that builds: hardware first, then a software
+# rasterizer, so a real GPU wins when one works. On failure, the software
+# pass's error, or the hardware pass's when there was no software device.
+pub fn gpu_open(instance: @Instance) -> Result<Gpu, DrawError>
+    let devices = instance.physical_devices()?
+    let hard: DrawError = match gpu_of_class(@devices, DeviceClass.Hardware)
+        Ok(gpu) => return Ok(gpu)
+        Err(e) => e
+    match gpu_of_class(@devices, DeviceClass.Software)
+        Ok(gpu) => Ok(gpu)
+        Err(soft) => Err(tried_error(hard, soft))
+
+# The error of the pass that tried a device: the software pass's, unless it
+# had no device to try.
+fn tried_error(hard: DrawError, soft: DrawError) -> DrawError
+    match soft
+        NoDevice => hard
+        Vulkan | NoQueue | NoMemoryType | OutOfMemory => soft
+
+impl Gpu
+    # Draw the cube at `yaw` radians about Y and copy the color image into
+    # `frame`. The same yaw draws the same bytes.
+    pub fn draw(self: @Gpu, yaw: f64, frame: @&Frame) -> Result<(), DrawError>
+        self.record(yaw)?
+        self.submit_and_wait()?
+        let mapped: Span<u8> = map_host(@self.device, @self.readback)?
+        defer vkUnmapMemory(self.device.handle, self.readback.memory.handle)
+        let pixels: Span<u8> = span_of_bytes<[FRAME_BYTES]u8>(@&frame.pixels)
+        pixels.copy_from(mapped)
+        Ok(())
+
+    fn record(self: @Gpu, yaw: f64) -> Result<(), DrawError>
+        let cmd: *u8 = self.commands.buffer
+        vk_check(vkResetCommandBuffer(cmd, 0), "vkResetCommandBuffer")?
+        let begin = VkCommandBufferBeginInfo {
+            s_type: VkStructureType.CommandBufferBeginInfo,
+            flags: COMMAND_BUFFER_ONE_TIME_SUBMIT,
+        }
+        vk_check(vkBeginCommandBuffer(cmd, @begin), "vkBeginCommandBuffer")?
+        let black: [4]f32 = [0.0, 0.0, 0.0, 1.0]
+        let far_depth: [4]f32 = [1.0, 0.0, 0.0, 0.0]
+        let clears: [2]VkClearValue = [
+            VkClearValue { value: black },
+            VkClearValue { value: far_depth },
+        ]
+        let whole_frame = VkRect2D {
+            extent: VkExtent2D { width: FRAME_WIDTH as u32, height: FRAME_HEIGHT as u32 },
+        }
+        let pass = VkRenderPassBeginInfo {
+            s_type: VkStructureType.RenderPassBeginInfo,
+            render_pass: self.pipeline.render_pass.handle,
+            framebuffer: self.framebuffer.handle,
+            render_area: whole_frame,
+            clear_value_count: 2,
+            p_clear_values: @clears[0],
+        }
+        vkCmdBeginRenderPass(cmd, @pass, VkSubpassContents.Inline)
+        vkCmdBindPipeline(cmd, VkPipelineBindPoint.Graphics, self.pipeline.pipeline.handle)
+        var vertex_buffer: *u8 = self.vertices.buffer.handle
+        var offset: u64 = 0
+        vkCmdBindVertexBuffers(cmd, 0, 1, @&vertex_buffer, @&offset)
+        var mvp = cube_mvp(yaw)
+        vkCmdPushConstants(cmd, self.pipeline.layout.handle, SHADER_STAGE_VERTEX, 0, MVP_BYTES,
+            @&mvp[0])
+        vkCmdDraw(cmd, VERTEX_COUNT as u32, 1, 0, 0)
+        vkCmdEndRenderPass(cmd)
+        self.record_readback()
+        vk_check(vkEndCommandBuffer(cmd), "vkEndCommandBuffer")
+
+    # Copy the color image into the readback buffer, and make the copy
+    # visible to the host's read.
+    fn record_readback(self: @Gpu)
+        let cmd: *u8 = self.commands.buffer
+        let region = VkBufferImageCopy {
+            image_subresource: VkImageSubresourceLayers {
+                aspect_mask: ASPECT_COLOR,
+                layer_count: 1,
+            },
+            image_extent: VkExtent3D {
+                width: FRAME_WIDTH as u32,
+                height: FRAME_HEIGHT as u32,
+                depth: 1,
+            },
+        }
+        let layout: VkImageLayout = VkImageLayout.TransferSrcOptimal
+        vkCmdCopyImageToBuffer(cmd, self.color.image.handle, layout, self.readback.buffer.handle, 1,
+            @region)
+        let barrier = VkBufferMemoryBarrier {
+            s_type: VkStructureType.BufferMemoryBarrier,
+            src_access_mask: ACCESS_TRANSFER_WRITE,
+            dst_access_mask: ACCESS_HOST_READ,
+            src_queue_family_index: QUEUE_FAMILY_IGNORED,
+            dst_queue_family_index: QUEUE_FAMILY_IGNORED,
+            buffer: self.readback.buffer.handle,
+            size: self.readback.size,
+        }
+        vkCmdPipelineBarrier(cmd, PIPELINE_STAGE_TRANSFER, PIPELINE_STAGE_HOST, 0, 0, null, 1,
+            @barrier, 0, null)
+
+    fn submit_and_wait(self: @Gpu) -> Result<(), DrawError>
+        var fence: *u8 = self.commands.fence.handle
+        var cmd: *u8 = self.commands.buffer
+        vk_check(vkResetFences(self.device.handle, 1, @&fence), "vkResetFences")?
+        let submit = VkSubmitInfo {
+            s_type: VkStructureType.SubmitInfo,
+            command_buffer_count: 1,
+            p_command_buffers: @&cmd,
+        }
+        vk_check(vkQueueSubmit(self.device.queue, 1, @submit, fence), "vkQueueSubmit")?
+        let code: i32 = vkWaitForFences(self.device.handle, 1, @&fence, 1, FRAME_TIMEOUT_NS)
+        vk_check(code, "vkWaitForFences")

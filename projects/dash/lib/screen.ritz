@@ -1,0 +1,144 @@
+# screen: one Linux screen of a View: CPU gauges, memory, the process
+# table and the network pane.
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.counters
+import lib.grid
+import lib.view
+import lib.widgets
+
+# At this width the network pane is the right half; narrower, it goes under
+# the process table.
+const WIDE_COLS: i64 = 100
+
+# A gauge's label is padded to this many columns.
+const LABEL_MIN: i64 = 5
+
+# The gauge's cells besides the label and the bar: a space, `[`, `]`, a
+# space and the percentage.
+const GAUGE_CHROME: i64 = 4 + PERCENT_WIDTH
+
+# Sizes step to the next unit at this many of the last.
+const SIZE_STEP: i64 = 1024
+
+# One screen of `view` at `size`.
+pub fn render(view: @View, size: Size) -> Frame
+    var frame = Frame.new(size)
+    let cols = frame.cols()
+    let wide = cols >= WIDE_COLS
+    let split = if wide then cols / 2 else cols
+    let body = draw_chrome(@&frame, split)
+    if body > 1
+        draw_memory(@&frame, 1, split, view.mem_used_kb, view.mem_total_kb, " kB ")
+    for i in 0..view.gauges.len()
+        let row = 2 + i
+        if row >= body
+            break
+        draw_gauge(@&frame, row, split, @view.gauges[i])
+    let header = 2 + view.gauges.len()
+    draw_procs(@&frame, view, split, header, body)
+    if wide
+        for r in 0..frame.rows()
+            frame.put(r, split, DIVIDER, pen(C_DIM))
+        frame.put_text(0, split + 1, "network", cols, bold_pen(C_TITLE))
+        draw_links(@&frame, view, split + 1, 1, body)
+    else
+        let below = header + 1 + view.procs.len()
+        if below < body
+            frame.put_text(below, 0, "network", cols, bold_pen(C_TITLE))
+            draw_links(@&frame, view, 0, below + 1, body)
+    frame
+
+# The label padded to LABEL_MIN, a space, the bar in brackets, a space and
+# the percentage; the bar takes what is left of the row.
+fn draw_gauge(frame: @&Frame, row: i64, stop: i64, gauge: @Gauge)
+    let fg = level_color(gauge.milli)
+    let label = gauge.label.as_view()
+    let label_w = if label.len < LABEL_MIN then LABEL_MIN else label.len
+    let bar = if stop > label_w + GAUGE_CHROME then stop - label_w - GAUGE_CHROME else 0
+    frame.put_text(row, 0, label, stop, pen(fg))
+    draw_bar(frame, row, label_w + 1, bar, gauge.milli, fg)
+    put_percent(frame, row, label_w + bar + 4, gauge.milli, fg)
+
+fn draw_procs(frame: @&Frame, view: @View, stop: i64, header: i64, stop_row: i64)
+    if header >= stop_row
+        return
+    frame.put_text(header, PID_COL, "PID", stop, bold_pen(C_HEAD))
+    frame.put_text(header, CPU_COL, "CPU", stop, bold_pen(C_HEAD))
+    frame.put_text(header, RES_COL, "RES", stop, bold_pen(C_HEAD))
+    frame.put_text(header, COMMAND_COL, "COMMAND", stop, bold_pen(C_HEAD))
+    let shown = table_rows(@view.procs, stop_row - header - 1)
+    for k in 0..shown.len()
+        let row = header + 1 + k
+        let proc = @view.procs[shown[k]]
+        put_pid(frame, row, proc.pid, stop)
+        put_percent(frame, row, CPU_COL, proc.cpu_milli, level_color(proc.cpu_milli))
+        let res = size_text(proc.rss_bytes)
+        frame.put_text(row, RES_COL, res.as_view(), stop, pen(C_MEM))
+        frame.put_text(row, COMMAND_COL, proc.name.as_view(), stop, pen(C_NAME))
+
+# Each link from `row0`: its name, its addresses when it has any, then its
+# receive and transmit lines, while rows remain before `stop_row`.
+fn draw_links(frame: @&Frame, view: @View, col: i64, row0: i64, stop_row: i64)
+    let stop = frame.cols()
+    var row = row0
+    for i in 0..view.links.len()
+        if row >= stop_row
+            return
+        let link = @view.links[i]
+        frame.put_text(row, col, link.name.as_view(), stop, bold_pen(C_MEM))
+        row += 1
+        if link.addrs.len() > 0 and row < stop_row
+            let addrs = addr_line(link)
+            frame.put_text(row, col, addrs.as_view(), stop, pen(C_ADDR))
+            row += 1
+        if row < stop_row
+            let rx = traffic_line("rx", link.traffic.rx_bytes, link.traffic.rx_packets)
+            frame.put_text(row, col, rx.as_view(), stop, pen(C_LOW))
+            row += 1
+        if row < stop_row
+            let tx = traffic_line("tx", link.traffic.tx_bytes, link.traffic.tx_packets)
+            frame.put_text(row, col, tx.as_view(), stop, pen(C_TX))
+            row += 1
+
+# "  " and the link's addresses, space-separated.
+fn addr_line(link: @LinkRow) -> String
+    var text = string_from(" ")
+    for i in 0..link.addrs.len()
+        text.push(' ')
+        link.addrs[i].write_into(@&text)
+    text
+
+# "  rx 12K 40pk": the direction, the bytes sized, and the packets.
+fn traffic_line(label: StrView, bytes: i64, packets: i64) -> String
+    var text = string_from("  ")
+    text.push_str(label)
+    text.push(' ')
+    push_size(@&text, bytes)
+    text.push(' ')
+    text.push_i64(packets)
+    text.push_str("pk")
+    text
+
+fn size_text(bytes: i64) -> String
+    var text = string_new()
+    push_size(@&text, bytes)
+    text
+
+# `bytes` in whole B, K, M or G, rounded down. A negative count is 0B.
+fn push_size(text: @&String, bytes: i64)
+    if bytes < SIZE_STEP
+        text.push_i64(if bytes < 0 then 0 else bytes)
+        text.push('B')
+        return
+    var unit: u8 = 'K'
+    var amount = bytes / SIZE_STEP
+    if amount >= SIZE_STEP
+        amount = amount / SIZE_STEP
+        unit = 'M'
+    if amount >= SIZE_STEP
+        amount = amount / SIZE_STEP
+        unit = 'G'
+    text.push_i64(amount)
+    text.push(unit)

@@ -134,14 +134,16 @@ pub fn first_byte(path: StrView) -> Result<u8, Errno>
   the memory. Everyone else uses `String`, `Vec<T>`, `Box<T>` or an `Arena`.
 - A global can't hold a `Drop` type. Hold a pointer, allocated once.
 
-**A `Vec` frees its buffer, not its elements.** A `Vec<String>` (or a `Vec` of
-any type that owns something) leaks each element unless the type that owns
-the `Vec` releases them:
+**A `Vec` owns its elements.** Dropping a `Vec<String>` (or a `Vec` of any
+type that owns something) drops each element, then frees the buffer; `clear`,
+`truncate` and `set` drop what they discard. A type holding one needs no `Drop`
+of its own for it. An element leaves the Vec only by moving out (`pop`,
+`remove`, `replace`); `v.get(i)` of a move-only element is refused, since the
+copy would be a second owner: borrow `@v[i]` instead.
 
 ```ritz
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
-import ritzlib.ptr { ptr_read }
 import ritzlib.string { String, string_from }
 import ritzlib.strview { StrView }
 
@@ -151,14 +153,6 @@ pub struct Lines
 
 pub fn lines_new() -> Lines
     Lines { items: vec_new<String>() }
-
-impl Drop for Lines
-    fn drop(self: @&Lines)
-        let base: *String = self.items.as_ptr()
-        let n: i64 = self.items.len
-        self.items.len = 0
-        for i in 0..n
-            let line: String = ptr_read<String>(base + i)    # moved out; dropped here
 
 impl Lines
     pub fn push(self: @&Lines, text: StrView)
@@ -176,9 +170,6 @@ fn main() -> i32
         Some(text) => (text.len - 5) as i32
         None => 1
 ```
-
-`projects/razm/src/parse.ritz` (`TextPool`) and `projects/rld/src/input.ritz`
-do this for real.
 
 ## Handles instead of pointers
 

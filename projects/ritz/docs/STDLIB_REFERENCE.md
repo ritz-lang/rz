@@ -118,6 +118,7 @@ itself.
 7. [Networking](#networking)
    - [net_addr](#net_addr) - IPv4, IPv6, IP and socket address value types
    - [net](#net) - TCP/IP socket operations
+   - [netif](#netif) - The IPv4 addresses on this host's network interfaces
    - [async_net](#async_net) - Async TCP networking
    - [url](#url) - RFC 3986 references: parse, resolve, normalise
 8. [Async Runtime](#async-runtime)
@@ -297,8 +298,8 @@ trait Drop
 
 Note: `ritzlib/drop.ritz` holds this declaration as a comment, not live code.
 The `impl Drop for T` blocks in `box.ritz`, `hashmap.ritz` and `buf.ritz` are
-live. `String` and `Vec<T>` don't implement `Drop` yet
-(AGAST #2159).
+live, as are `String`'s and `Vec<T>`'s. A `Vec<T>` drops its elements too
+(see [gvec](#gvec)).
 
 The rules are in LANGUAGE_SPEC §13. In short, a type that implements `Drop`,
 or contains a field that does, is move-only, and every other type copies. The
@@ -811,7 +812,12 @@ fn share_and_observe() -> bool
 
 **Module**: `ritzlib.gvec`
 
-Generic dynamic array (growable vector).
+Generic dynamic array (growable vector). A Vec owns its elements: when it is
+dropped, each element is dropped in index order and then the buffer is freed,
+and `clear`, `truncate` and `set` drop the elements they discard. An element
+leaves only by moving out (`pop`, `remove`, `replace`), so a `Vec<String>`
+needs no cleanup of its own. For a copy `T` the element loop is skipped
+(`needs_drop<T>()`, LANGUAGE_SPEC §7.10).
 
 ```ritz
 struct Vec<T>
@@ -835,9 +841,10 @@ struct Vec<T>
 |--------|-----------|-------------|
 | `v.push(item)` | `fn(item: T) -> bool` | Push element (false only if the growth allocation fails) |
 | `v.pop()` | `fn() -> T` | Pop last element (caller ensures non-empty) |
-| `v.get(idx)` | `fn(idx: i64) -> T` | Get element by index (caller ensures in range) |
+| `v.get(idx)` | `fn(idx: i64) -> T` | A copy of the element (caller ensures in range); refused for a move-only `T`: borrow `@v[i]` |
 | `v.get_ptr(idx)` | `fn(idx: i64) -> *T` | Get pointer to element |
-| `v.set(idx, item)` | `fn(idx: i64, item: T)` | Set element; an index outside `0..len` ends the program with status 101 |
+| `v.set(idx, item)` | `fn(idx: i64, item: T)` | Set element, dropping the one it replaces; an index outside `0..len` ends the program with status 101 |
+| `v.replace(idx, item)` | `fn(idx: i64, item: T) -> T` | Set element and return the one it replaces; an index outside `0..len` ends the program with status 101 |
 | `v.insert(idx, item)` | `fn(idx: i64, item: T) -> bool` | Insert at `idx` (0..=len), shifting later elements up; an index outside that range ends the program with status 101, and false means the growth allocation failed |
 | `v.remove(idx)` | `fn(idx: i64) -> T` | Remove and return the element at `idx`, shifting later elements down; caller ensures in range |
 | `v.len()` | `fn() -> i64` | Get length |
@@ -846,8 +853,10 @@ struct Vec<T>
 | `v.valid()` | `fn() -> bool` | Always true: an empty Vec with null data is valid |
 | `v.grow(new_cap)` | `fn(new_cap: i64) -> bool` | Grow to `new_cap`; true when the Vec has the capacity |
 | `v.ensure_cap(needed)` | `fn(needed: i64) -> bool` | Ensure at least `needed` capacity; true on success |
-| `v.clear()` | `fn()` | Clear (keeps capacity) |
-| `v.deinit()` | `fn()` | Free the Vec now, for one in raw memory; an owned Vec is freed by its `Drop` impl at scope end (AGAST #2159) |
+| `v.clear()` | `fn()` | Drop every element (keeps capacity) |
+| `v.truncate(n)` | `fn(n: i64)` | Keep the first `n` elements and drop the rest (keeps capacity) |
+| `v.remove_at(idx)` | `fn(idx: i64)` | Remove and drop the element at `idx`, shifting later elements down; an index outside `0..len` does nothing |
+| `v.deinit()` | `fn()` | Drop the elements and free the buffer now, for a Vec in raw memory; an owned Vec does this in its `Drop` at scope end |
 
 A zero-size element (a field-less struct) allocates nothing: `len` and `cap`
 count elements as usual, and `data` is a non-null dangling pointer that
@@ -857,13 +866,13 @@ count elements as usual, and `data` is a non-null dangling pointer that
 
 | Method | Signature | Description |
 |--------|-----------|-------------|
-| `v.first()` | `fn() -> T` | Get first element |
-| `v.last()` | `fn() -> T` | Get last element |
+| `v.first()` | `fn() -> T` | A copy of the first element; copy `T` only, as `get` |
+| `v.last()` | `fn() -> T` | A copy of the last element; copy `T` only, as `get` |
 | `v.as_ptr()` | `fn() -> *T` | Get raw pointer |
 | `v.as_view()` | `fn() -> StrView` | Borrow the elements' bytes (`len * sizeof(T)`); a `Vec<u8>` views as its text |
-| `v.slice(start, end)` | `fn(start: i64, end: i64) -> Vec<T>` | Copy of `[start, end)`, bounds clamped |
-| `v.clone()` | `fn() -> Vec<T>` | Copy every element; shallow, so a heap-owning `T` ends up owned twice |
-| `v.swap(i, j)` | `fn(i: i64, j: i64) -> bool` | Swap elements; false if either index is out of range |
+| `v.slice(start, end)` | `fn(start: i64, end: i64) -> Vec<T>` | Copy of `[start, end)`, bounds clamped; copy `T` only, as `get` |
+| `v.clone()` | `fn() -> Vec<T>` | Copy every element; copy `T` only, as `get` |
+| `v.swap(i, j)` | `fn(i: i64, j: i64) -> bool` | Swap elements (they move, so any `T`); false if either index is out of range |
 | `v.push_bytes(data, len)` | `fn(data: *T, len: i64) -> bool` | Push `len` elements (the print-sink protocol, LANGUAGE_SPEC §2.6) |
 | `v.push_span(data)` | `fn(data: Span<T>) -> bool` | Push every element of a span |
 
@@ -1111,6 +1120,7 @@ Modification:
 | Method | Signature | Description |
 |--------|-----------|-------------|
 | `s.push(b)` | `fn(b: u8) -> bool` | Push byte |
+| `s.push_char(cp)` | `fn(cp: u32) -> bool` | Push a code point as UTF-8; a surrogate or a value past U+10FFFF pushes U+FFFD |
 | `s.push_str(sv)` | `fn(sv: StrView) -> bool` | Push StrView (a `"..."` literal) |
 | `s.push_string(other)` | `fn(other: @String) -> bool` | Push String |
 | `s.push_span(bytes)` | `fn(bytes: Span<u8>) -> bool` | Push a byte span |
@@ -1205,23 +1215,22 @@ Operations are methods (AGAST #4445):
 | `m.get(key)` | `fn(key: K) -> Option<V>` | The value, or `None` |
 | `m.get_mut(key)` | `fn(key: K) -> Option<@&V>` | The value, borrowed in place (for a move-only `V`), or `None` |
 | `m.contains(key)` | `fn(key: K) -> bool` | Whether the key is present |
-| `m.remove(key)` | `fn(key: K) -> bool` | Remove key (true if it was there) |
+| `m.remove(key)` | `fn(key: K) -> bool` | Remove and drop key and value (true if it was there) |
 | `m.len()` | `fn() -> i64` | The number of keys |
 | `m.cap()` | `fn() -> i64` | The number of slots (a power of 2) |
 | `m.slot_state(i)` | `fn(i: i64) -> Slot` | Slot `i`'s state: `Empty`, `Full` or `Tomb` |
 | `m.slot_value(i)` | `fn(i: i64) -> V` | Slot `i`'s value (read it when `Full`) |
-| `m.clear()` | `fn()` | Remove every key, keeping the table allocated |
-| `m.free()` | `fn()` | Free the table |
+| `m.clear()` | `fn()` | Remove and drop every key and value, keeping the table allocated |
+| `m.free()` | `fn()` | Drop every key and value and free the table |
 
 **Iteration** walks the slots: `for i in 0..m.cap()` and
 `m.slot_state(i) == Slot.Full`. `Tomb` is a removed key's slot; a
-probe chain still steps over it. The map never frees a value, so drop what
-the values own before `m.clear()` or `m.free()`, and do not insert
-or remove during a walk.
+probe chain still steps over it. Do not insert or remove during a walk.
 
-The map's slot table is a `Vec`, so an owned map is move-only and the
-compiler drops the table at scope end (AGAST #2159). `m.free()` remains for
-a map in raw memory. The map never drops its keys or values.
+The map owns its keys and values: its drop, `m.clear()`, `m.free()` and
+`m.remove(key)` drop the ones they discard, and `m.insert` drops the value it
+overwrites. An owned map is move-only and the compiler drops it at scope end;
+`m.free()` remains for a map in raw memory.
 
 ```ritz
 import ritzlib.hash
@@ -2585,7 +2594,7 @@ struct GrowBuf
 A standalone struct, not an alias of `Vec<u8>`: the fields match `Vec<u8>`'s
 in name and layout, but the types are distinct: every compiler rejects a
 `GrowBuf` passed to a `Vec<u8>` function (#1948). It has
-an `impl Drop` (`Vec<T>` does not); whether that drop is inserted
+an `impl Drop`, as `Vec<T>` does; whether that drop is inserted
 automatically depends on the compiler (#1854), so `b.free()` remains for
 explicit release. To read a whole file descriptor, use `vec_read_all_fd`
 (io) and point a `Buffer` at the bytes.
@@ -3184,6 +3193,7 @@ extension.
 |----------|-----------|-------------|
 | `read_file` | `fn(path: StrView) -> Result<String, Errno>` | Whole contents of a file |
 | `write_file` | `fn(path: StrView, content: StrView) -> Result<i64, Errno>` | Create/truncate (0644) and write; `Ok` = bytes written |
+| `write_file_bytes` | `fn(path: StrView, content: [u8]) -> Result<i64, Errno>` | `write_file` for binary content, NULs included; `Ok` = bytes written |
 | `copy_file` | `fn(src: StrView, dest: StrView, mode: i32) -> Result<i64, Errno>` | Copy; `Ok` = bytes copied |
 | `mkdir` | `fn(path: StrView, mode: i32) -> Result<i32, Errno>` | Create directory (`Ok(0)`; `Err(Exist)` if it exists) |
 | `unlink` | `fn(path: StrView) -> Result<i32, Errno>` | Remove a non-directory (`Ok(0)`) |
@@ -3746,6 +3756,45 @@ struct EpollEvent
 | `epoll_wait_events` | `fn(epfd: i32, events: @&EpollEvent, maxevents: i32, timeout_ms: i32) -> Result<i32, Errno>` | Wait: `Ok(ready fds)`, `Ok(0)` on timeout, `Err(errno)` e.g. `Intr` |
 
 ---
+
+### netif
+
+**Module**: `ritzlib.netif`
+
+The IPv4 addresses on this host's interfaces, as the kernel lists them for
+`SIOCGIFCONF` (Linux). `interface_addrs` asks through a throwaway UDP socket,
+retrying with a larger buffer while the kernel fills the one it was given,
+and returns one `IfAddr` (an owned name and an `Ipv4Addr`) per address.
+`parse_ifconf` is the pure half: it reads the kernel's 40-byte `ifreq`
+records from bytes, skipping other families, nameless records and a short
+tail.
+
+```ritz
+import ritzlib.gvec
+import ritzlib.netif
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+# Every address on `name`, space-separated: "" when it has none.
+fn addrs_of(name: StrView) -> Result<String, IfaceError>
+    let found = interface_addrs()?
+    var out = string_new()
+    for i in 0..found.len()
+        if found[i].name.as_view().eq(name)
+            if out.len() > 0
+                out.push(' ')
+            found[i].addr.write_into(@&out)
+    Ok(out)
+```
+
+| Item | Signature | Description |
+|------|-----------|-------------|
+| `interface_addrs()` | `fn() -> Result<Vec<IfAddr>, IfaceError>` | The host's IPv4 interfaces, in kernel order |
+| `parse_ifconf(buf)` | `fn(buf: Span<u8>) -> Result<Vec<IfAddr>, IfaceError>` | The IPv4 records in an `ifconf` buffer |
+| `IfAddr` | `struct { name: String, addr: Ipv4Addr }` | One address and its interface |
+| `IfaceError` | `Socket(Errno)`, `Ioctl(Errno)`, `TooMany`, `OutOfMemory` | Why the list could not be read |
+| `IFREQ_BYTES`, `IFNAME_MAX` | `i64` | 40 and 16: the record and name sizes |
 
 ### async_net
 

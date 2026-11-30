@@ -1,0 +1,118 @@
+# app: the terminal loop. Draws a Monitor's screens until a quit key, and
+# leaves the terminal as it was found.
+import ritzlib.errno { Errno }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_ptr }
+import ritzlib.string { String, string_from }
+import ritzlib.term { get_winsize }
+import ritzlib.termsession { TermOut, term_enter_raw, term_out }
+import ritzlib.timedread { TimedRead, read_timeout }
+import ritzlib.tty { is_terminal }
+
+import lib.grid
+import lib.monitor
+
+# How long the loop waits for a key before it draws the next interval.
+const REFRESH_MS: i32 = 800
+
+# The size used when the terminal reports none: a serial line's.
+const FALLBACK_COLS: i64 = 80
+const FALLBACK_ROWS: i64 = 24
+
+# Ctrl-C, read as a byte in raw mode.
+const CTRL_C: u8 = 3
+
+# Keys read in one wait.
+const KEY_BUF: i64 = 64
+
+# Why the loop stopped without a quit key.
+pub enum DashError
+    TerminalSetup(Errno)        # the input could not be put in raw mode
+    Sample(SampleError)         # the monitor had nothing to draw
+
+impl DashError
+    # What went wrong, for the user, without a trailing newline.
+    pub fn describe(self: @DashError) -> String
+        match *self
+            DashError.TerminalSetup(err) =>
+                var text = string_from("terminal setup failed: ")
+                text.push_str(err.name())
+                text
+            DashError.Sample(err) => err.describe()
+
+# Draw `monitor` on `out_fd` until `q`, `Q` or Ctrl-C arrives on `in_fd`, or
+# the input ends. Ok at once, drawing nothing, when `out_fd` is not a
+# terminal. The input's terminal settings are put back on every exit.
+pub fn run_dash<M: Monitor>(monitor: @&M, in_fd: i32, out_fd: i32) -> Result<(), DashError>
+    if not is_terminal(out_fd)
+        return Ok(())
+    var session = match term_enter_raw(in_fd)
+        Ok(s) => s
+        Err(err) => return Err(DashError.TerminalSetup(err))
+    var screen = term_out()
+    screen.enter_alt_screen()
+    screen.hide_cursor()
+    show(@&screen, monitor.opening(window(out_fd)), out_fd)
+    let outcome = draw_until_quit(monitor, in_fd, out_fd)
+    var bye = term_out()
+    bye.leave_alt_screen()
+    bye.show_cursor()
+    bye.reset_style()
+    flush(@&bye, out_fd)
+    # Nothing is left to try if the settings cannot be put back.
+    match session.restore()
+        Ok(_) => pass
+        Err(_) => pass
+    outcome
+
+fn draw_until_quit<M: Monitor>(monitor: @&M, in_fd: i32, out_fd: i32) -> Result<(), DashError>
+    loop
+        if wait_for_quit(in_fd)
+            return Ok(())
+        let frame = match monitor.next_frame(window(out_fd))
+            Ok(f) => f
+            Err(err) => return Err(DashError.Sample(err))
+        var out = term_out()
+        show(@&out, frame, out_fd)
+
+# Wait up to REFRESH_MS for keys on `in_fd`. True when one asks to quit, or
+# the input has ended or failed.
+fn wait_for_quit(in_fd: i32) -> bool
+    var keys: [64]u8 = [0; 64]
+    match read_timeout(in_fd, span_from_ptr<u8>(@keys[0], KEY_BUF), REFRESH_MS)
+        Err(_) => true
+        Ok(got) =>
+            match got
+                TimedRead.TimedOut => false
+                TimedRead.Read(n) => n <= 0 or has_quit_key(@keys, n)
+
+fn has_quit_key(keys: @[64]u8, n: i64) -> bool
+    for i in 0..n
+        let b = keys[i]
+        if b == 'q' or b == 'Q' or b == CTRL_C
+            return true
+    false
+
+# `frame` from the top-left corner of a cleared screen.
+fn show(out: @&TermOut, frame: Frame, fd: i32)
+    out.cursor_to(1, 1)
+    out.clear_screen()
+    let ansi = frame.to_ansi()
+    out.text(ansi.as_view())
+    out.reset_style()
+    flush(out, fd)
+
+# A terminal that cannot be written to has gone; the next read ends the loop.
+fn flush(out: @&TermOut, fd: i32)
+    match out.flush(fd)
+        Ok(_) => pass
+        Err(_) => pass
+
+# The terminal's size, or FALLBACK_COLS by FALLBACK_ROWS when it reports none.
+fn window(fd: i32) -> Size
+    match get_winsize(fd)
+        Ok(ws) =>
+            if ws.ws_col == 0 or ws.ws_row == 0
+                return Size { cols: FALLBACK_COLS, rows: FALLBACK_ROWS }
+            Size { cols: ws.ws_col as i64, rows: ws.ws_row as i64 }
+        Err(_) => Size { cols: FALLBACK_COLS, rows: FALLBACK_ROWS }

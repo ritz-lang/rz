@@ -134,6 +134,7 @@ Linking.
 | Key | Type | Default | Read by | Description |
 |---|---|---|---|---|
 | `script` | string |  | `projects/ritz/manifest.py plan_binaries` | Linker script, relative to the package. |
+| `libs` | string list |  | `projects/ritz/manifest.py plan_binaries` | Shared libraries to link by `-l` name (for example `vulkan`). `rld --hosted` records no DT_NEEDED, so a non-empty list links this binary with the system compiler instead. |
 
 ### `[bin.NAME.asm]`
 

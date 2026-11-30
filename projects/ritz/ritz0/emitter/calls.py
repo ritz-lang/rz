@@ -31,7 +31,7 @@ import ritz_ast as rast
 from monomorph import resolve_alias_in
 from monomorph_core import instance_display_name
 from builtin_types import PRIMITIVES, target_spelling
-from name_resolver import BUILTIN_GENERICS
+from name_resolver import BUILTIN_GENERICS, NEEDS_DROP
 import ref_rules
 import future_rules
 import main_abi
@@ -207,6 +207,10 @@ class CallEmitter:
         # sizeof(T) / sizeof(expr) -> compile-time size in bytes (spec §7.9).
         if fname == 'sizeof':
             return ir.Constant(self.i64, self._sizeof_operand_size(call))
+
+        # needs_drop<T>() -> whether T is move-only, a constant (spec §7.10).
+        if fname == NEEDS_DROP:
+            return ir.Constant(ir.IntType(1), int(self.move_types.is_move_only(call.type_args[0])))
 
         # The overflow pair of `a op b` at the operands' type.
         probe = _OVERFLOW_PROBES.get(fname)

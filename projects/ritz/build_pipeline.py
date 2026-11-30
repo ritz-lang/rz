@@ -1093,16 +1093,23 @@ def binary_provenance(sources: list[Path], compiler: str, compiler_hash: str, pr
 
 
 def hosted_provenance(sources: list[Path], compiler: str, compiler_hash: str, profile: dict,
-                      runtime: list[Path] = ()) -> dict:
+                      runtime: list[Path] = (), shared_libs: list[str] | None = None) -> dict:
     """binary_provenance for a hosted binary, plus the program that writes
     its objects and its shim's (AGAST #4808) and the linker (AGAST #4812),
     so switching either or rebuilding rllvm or rld relinks rather than
-    serving the old binary. Raises OSError, or producers.ProducerError when
-    rllvm or rld can't be provided."""
+    serving the old binary. A non-empty `shared_libs` records clang and
+    those `-l` names: that binary is not linked by rld. Raises OSError, or
+    producers.ProducerError when rllvm, rld, or clang can't be provided."""
     record = binary_provenance(sources, compiler, compiler_hash, profile, runtime=runtime)
     record["producer"] = {"objects": producers.obj_identity(OBJ_CLANG_FLAGS),
                           "runtime": producers.obj_identity(RUNTIME_OBJ_FLAGS)}
-    record["linker"] = producers.link_identity()
+    if shared_libs:
+        record["shared_libs"] = list(shared_libs)
+        record["linker"] = {"clang": producers.clang_version(), "libs": list(shared_libs),
+                            "symbol_scope": "local",
+                            "hide": _sha256_file(ROOT / "runtime" / "hosted_hide.ver")}
+    else:
+        record["linker"] = producers.link_identity()
     return record
 
 
@@ -1647,22 +1654,30 @@ def link_producer() -> Optional[str]:
         return None
 
 
+_LIB_NAME = re.compile(r"[A-Za-z0-9_.+-]+\Z")
+
+
 def link_hosted(bin_path: Path, runtime_obj: Path, link_files: list[Path],
-                profile: dict, archives: list[Path] = ()) -> bool:
+                profile: dict, archives: list[Path] = (),
+                shared_libs: list[str] | None = None) -> bool:
     """Link a hosted binary: the runtime `_start` object, then the module
     objects, then the packages' `archives` in one group (package_link: no
     order between them, and a member is pulled only for a symbol nothing
     before it defines), with `rld --hosted` (AGAST #4812). Under
     RITZ_LINK_PRODUCER=ld, with clang (gcc if absent) and the profile's
-    options. False once a failure has been reported."""
+    options. A non-empty `shared_libs` cannot go through rld (it records no
+    DT_NEEDED): clang or gcc links `-no-pie -nostdlib` plus `-l` for each
+    name and the system dynamic linker. The runtime object is not PIC, so
+    the binary is not PIE. False once a failure has been reported."""
     print(f"  ⚡ Linking {len(link_files)} object files...")
     if os.environ.get("RITZ_DEBUG"):
         for lf in link_files:
             print(f"    - {lf}")
+    libs = list(shared_libs or [])
     producer = link_producer()
     if producer is None:
         return False
-    if producer == "rld":
+    if producer == "rld" and not libs:
         # -march, -O, -g and -flto do not change the file a link of plain
         # ELF objects writes (razm/DESIGN.md "Outputs"): rld takes none.
         return rld_link(["--hosted"], bin_path, [runtime_obj, *link_files, *archives])
@@ -1678,14 +1693,34 @@ def link_hosted(bin_path: Path, runtime_obj: Path, link_files: list[Path],
     # Link: runtime.o + all objects -> binary, with profile-specific options.
     # -march=native enables CPU-specific features (SHA-NI, AES-NI, etc.) for code generation
     # -msha matches the per-object compile flag
-    link_cmd = [linker_name, str(runtime_obj), *[str(f) for f in link_files],
-                *archive_group(archives, "-Wl,"),
-                "-o", str(bin_path), "-nostdlib", "-march=native", "-msha",
-                f"-O{profile.get('opt_level', 0)}"]
-    if profile.get("debug", True):
-        link_cmd.append("-g")
-    if profile.get("lto", False):
-        link_cmd.append("-flto")
+    # Shared libs: the runtime object is built with -c and is not PIC, so
+    # -pie is unsafe. --no-as-needed keeps libvulkan even if a ctor is the
+    # only reason it must load. The dynamic linker runs libc constructors
+    # before the Ritz _start. The version script makes this binary's symbols
+    # local, so the library binds libc rather than a same-named ritzlib fn.
+    if libs:
+        for name in libs:
+            if _LIB_NAME.fullmatch(name) is None:
+                print(f"  ✗ shared library name {name!r} is not a -l name",
+                      file=sys.stderr)
+                return False
+        hide = ROOT / "runtime" / "hosted_hide.ver"
+        link_cmd = [linker_name, "-no-pie", str(runtime_obj),
+                    *[str(f) for f in link_files],
+                    *archive_group(archives, "-Wl,"),
+                    "-o", str(bin_path), "-nostdlib", "-Wl,--no-as-needed",
+                    *[f"-l{name}" for name in libs],
+                    "-Wl,-dynamic-linker,/lib64/ld-linux-x86-64.so.2",
+                    f"-Wl,--version-script,{hide}"]
+    else:
+        link_cmd = [linker_name, str(runtime_obj), *[str(f) for f in link_files],
+                    *archive_group(archives, "-Wl,"),
+                    "-o", str(bin_path), "-nostdlib", "-march=native", "-msha",
+                    f"-O{profile.get('opt_level', 0)}"]
+        if profile.get("debug", True):
+            link_cmd.append("-g")
+        if profile.get("lto", False):
+            link_cmd.append("-flto")
 
     if os.environ.get("RITZ_DEBUG"):
         print(f"  [DEBUG] Link cmd: {' '.join(link_cmd[:5])}... ({len(link_files)} files)")
@@ -1773,7 +1808,7 @@ def compile_package_objects(plan: package_link.Plan, all_sources: list[Path],
     return link_inputs(plan, all_sources, objects, artifact_dir)
 
 
-def compile_binary(name: str, src_path: Path, out_dir: Path, additional_sources: list[Path] = None, keep_artifacts: bool = False, use_cache: bool = True, profile: dict = None, dependencies: dict[str, DependencySpec] = None, pkg_dir: Path = None, source_roots: list[str] = None, compiler: str = "ritz0", entry: str = "", entry_fn: str = "main", on_rebuild=None) -> Path:
+def compile_binary(name: str, src_path: Path, out_dir: Path, additional_sources: list[Path] = None, keep_artifacts: bool = False, use_cache: bool = True, profile: dict = None, dependencies: dict[str, DependencySpec] = None, pkg_dir: Path = None, source_roots: list[str] = None, compiler: str = "ritz0", entry: str = "", entry_fn: str = "main", on_rebuild=None, shared_libs: list[str] | None = None) -> Path:
     """Compile Ritz source file(s) to a binary.
 
     Args:
@@ -1864,7 +1899,8 @@ def compile_binary(name: str, src_path: Path, out_dir: Path, additional_sources:
     try:
         provenance = hosted_provenance(
             all_sources, compiler, cache._get_current_compiler_hash(), profile,
-            runtime=[ll for ll in (RITZ_START.with_suffix(".ll"),) if ll.exists()])
+            runtime=[ll for ll in (RITZ_START.with_suffix(".ll"),) if ll.exists()],
+            shared_libs=shared_libs)
         if packages_plan.swaps:
             provenance["archives"] = packages_plan.records()
     except (OSError, producers.ProducerError):
@@ -1914,7 +1950,8 @@ def compile_binary(name: str, src_path: Path, out_dir: Path, additional_sources:
         linked = private_output_path(bin_path)
         try:
             if not link_hosted(linked, runtime_obj, link_files, profile,
-                               archives=packages_plan.archives()):
+                               archives=packages_plan.archives(),
+                               shared_libs=shared_libs):
                 return None
             publish_binary(linked, bin_path, provenance)
         finally:
@@ -2674,7 +2711,8 @@ def _build_bin_target(bin_config: BinaryConfig, pkg_dir: Path, out_dir: Path,
             bin_config.name, bin_config.src_path, out_dir,
             additional_sources=bin_config.additional_sources, profile=profile,
             pkg_dir=pkg_dir, entry=bin_config.entry, entry_fn=bin_config.entry_fn,
-            on_rebuild=announce_rebuild, **common)
+            on_rebuild=announce_rebuild, shared_libs=bin_config.shared_libs,
+            **common)
     if not bin_path and not announced:
         # Failed before committing to a rebuild (e.g. import resolution):
         # still name the target the error belongs to.

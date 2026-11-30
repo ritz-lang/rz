@@ -374,7 +374,8 @@ impl IndexSet for HashMapI64
 # ============================================================================
 # The same open addressing as HashMapI64: linear probing over a power-of-2
 # table of slots, each Empty, Full or Tomb.  The table is a Vec whose len is
-# its capacity, every slot initialised.
+# its capacity; only a Full slot holds a key and a value, so the map drops
+# those itself and never lets the Vec drop its slots.
 
 struct HashMapEntry<K, V>
     key: K
@@ -452,14 +453,32 @@ pub fn hashmap_with_seed_in<K: Hash + Eq, V>(a: *Allocator, seed: u64, cap: i64)
     m.tombstones = 0
     m
 
+# Drops each key and value the map holds; the slot Vec then frees the table.
+impl<K: Hash + Eq, V> Drop for HashMap<K, V>
+    fn drop(self: @&HashMap<K, V>)
+        self.drop_entries()
+        self.slots.len = 0
+
 impl<K: Hash + Eq, V> HashMap<K, V>
+    # Drop the key and value of every Full slot and mark it Empty.
+    fn drop_entries(self: @&HashMap<K, V>)
+        for i in 0..self.slots.len
+            let e: *HashMapEntry<K, V> = self.slots.data + i
+            if e.state == Slot.Full
+                let gone_key: K = ptr_read<K>(@e.key)
+                let gone_value: V = ptr_read<V>(@e.value)
+            e.state = Slot.Empty
+
     # The number of keys.
     pub fn len(self: @HashMap<K, V>) -> i64
         self.len
 
-    # Free the table.  The map is empty afterwards, with no slots; it can't be
-    # used again until reassigned from hashmap_new.
+    # Drop every key and value and free the table.  The map is empty
+    # afterwards, with no slots; it can't be used again until reassigned from
+    # hashmap_new.
     pub fn free(self: @&HashMap<K, V>)
+        self.drop_entries()
+        self.slots.len = 0
         self.slots.deinit()
         self.len = 0
         self.tombstones = 0
@@ -472,6 +491,8 @@ impl<K: Hash + Eq, V> HashMap<K, V>
         let idx: i64 = hashmap_find_slot<K, V>(self, @key)
         let e: *HashMapEntry<K, V> = hashmap_slot<K, V>(self, idx)
         if e.state == Slot.Full
+            # A store through the pointer drops nothing: move the old out.
+            let old: V = ptr_read<V>(@e.value)
             e.value = value
             return
         if e.state == Slot.Tomb
@@ -502,13 +523,15 @@ impl<K: Hash + Eq, V> HashMap<K, V>
     pub fn contains(self: @HashMap<K, V>, key: K) -> bool
         hashmap_find<K, V>(self, @key) >= 0
 
-    # Remove key, leaving a Tomb so the chains through its slot stay intact.
-    # true if it was there.
+    # Remove key and drop its stored key and value, leaving a Tomb so the
+    # chains through its slot stay intact.  true if it was there.
     pub fn remove(self: @&HashMap<K, V>, key: K) -> bool
         let idx: i64 = hashmap_find<K, V>(self, @key)
         if idx < 0
             return false
         let e: *HashMapEntry<K, V> = hashmap_slot<K, V>(self, idx)
+        let gone_key: K = ptr_read<K>(@e.key)
+        let gone_value: V = ptr_read<V>(@e.value)
         e.state = Slot.Tomb
         self.len -= 1
         self.tombstones += 1
@@ -534,13 +557,10 @@ impl<K: Hash + Eq, V> HashMap<K, V>
         let e: *HashMapEntry<K, V> = self.slots.data + i
         e.value
 
-    # Remove every key, leaving the table allocated at its current capacity.
-    # The map never frees a value, so the caller drops what its values own
-    # first (as HashMapI64's clear does for its i64 values: nothing).
+    # Remove and drop every key and value, leaving the table allocated at its
+    # current capacity.
     pub fn clear(self: @&HashMap<K, V>)
-        for i in 0..self.slots.len
-            let e: *HashMapEntry<K, V> = self.slots.data + i
-            e.state = Slot.Empty
+        self.drop_entries()
         self.len = 0
         self.tombstones = 0
 
@@ -589,10 +609,9 @@ fn hashmap_grow<K: Hash + Eq, V>(m: @&HashMap<K, V>)
     for i in 0..m.slots.len
         let e: *HashMapEntry<K, V> = m.slots.data + i
         if e.state == Slot.Full
-            # Move the entry out of the old table (which is freed below
-            # without dropping its elements): ptr_read, for a move-only V
-            # (AGAST #2159); a bitwise copy of a copy type is the same bytes.
+            # Move the entry out of the old table: ptr_read, for a move-only
+            # K or V; a bitwise copy of a copy type is the same bytes.
             bigger.insert(ptr_read<K>(@e.key), ptr_read<V>(@e.value))
-    m.free()
-    m.slots = bigger.slots
-    m.len = bigger.len
+            e.state = Slot.Empty
+    # Every old slot is Empty now, so the old map's drop frees only its table.
+    *m = bigger

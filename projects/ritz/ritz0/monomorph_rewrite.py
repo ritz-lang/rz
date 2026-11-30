@@ -5,7 +5,7 @@ import copy
 from typing import List
 
 import ritz_ast as rast
-from monomorph_core import TypeSubstitution, map_child_nodes
+from monomorph_core import NEEDS_DROP, TypeSubstitution, map_child_nodes
 
 class MonoRewriteMixin:
     """Monomorphizer methods that rewrite generic uses to their mangled
@@ -257,6 +257,11 @@ class MonoRewriteMixin:
                     mangled_name = self.function_instantiations.get(key, fn_name)
                     new_func = rast.Ident(expr.func.span, mangled_name)
                     return rast.Call(expr.span, new_func, new_args, type_args=[])
+
+            # needs_drop<Vec<i32>>() asks about the instance, `Vec$i32`.
+            if isinstance(expr.func, rast.Ident) and expr.func.name == NEEDS_DROP:
+                return rast.Call(expr.span, new_func, new_args,
+                                 type_args=[self._rewrite_type(t) for t in expr.type_args])
 
             return rast.Call(expr.span, new_func, new_args, type_args=expr.type_args)
 

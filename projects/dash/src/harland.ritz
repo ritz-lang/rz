@@ -1,0 +1,110 @@
+# harland: dash on the serial console, from /sys and the network records.
+import ritzlib.fs { DirIter, dir_open, path_join, read_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.io
+import ritzlib.result { Result }
+import ritzlib.sort { sort }
+import ritzlib.string { String, string_from_i64, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.sys { DT_DIR }
+
+import libnet.records { net_addr, net_info }
+
+import lib.app
+import lib.console
+import lib.console_screen
+import lib.grid
+import lib.monitor
+
+const STDIN: i32 = 0
+const STDOUT: i32 = 1
+
+# NetInfo's `link_up` while the link is up.
+const LINK_UP: u8 = 1
+
+# The console's screens: a fresh /sys snapshot each refresh. It cannot fail:
+# a file that cannot be read draws as empty.
+struct ConsoleMonitor
+    unused: u8
+
+impl Monitor for ConsoleMonitor
+    fn opening(self: @ConsoleMonitor, size: Size) -> Frame
+        let view = take_snapshot()
+        render_console(@view, size)
+
+    fn next_frame(self: @&ConsoleMonitor, size: Size) -> Result<Frame, SampleError>
+        let view = take_snapshot()
+        Ok(render_console(@view, size))
+
+# The file's text, or empty when it cannot be read.
+fn read_text(path: StrView) -> String
+    match read_file(path)
+        Ok(text) => text
+        Err(_) => string_new()
+
+# `/sys/<dir>/<id>/<leaf>`'s text.
+fn node_text(dir: StrView, id: i64, leaf: StrView) -> String
+    let num = string_from_i64(id)
+    let child = path_join(dir, num.as_view())
+    let path = path_join(child.as_view(), leaf)
+    read_text(path.as_view())
+
+# The numeric directory names under `path`, ascending.
+fn dir_ids(path: StrView) -> Vec<i64>
+    var ids: Vec<i64> = vec_new<i64>()
+    var it: DirIter = match dir_open(path)
+        Ok(opened) => opened
+        Err(_) => return ids
+    loop
+        let entry = match it.next_entry()
+            Some(found) => found
+            None => break
+        if entry.kind == DT_DIR
+            match entry.name.parse_i64()
+                Some(n) =>
+                    if n >= 0
+                        ids.push(n)
+                None => pass
+    it.close()
+    sort(@&ids)
+    ids
+
+# The link from NetInfo and the lease from NetAddr. No driver is a link that
+# is down; no service is no lease.
+fn link_state() -> LinkState
+    var link = LinkState { up: false, mtu: 0, lease: None }
+    match net_info()
+        Ok(info) =>
+            link.up = info.link_up == LINK_UP
+            link.mtu = info.mtu as i64
+        Err(_) => pass
+    match net_addr()
+        Ok(record) => link.lease = lease_of(@record)
+        Err(_) => pass
+    link
+
+fn take_snapshot() -> ConsoleView
+    var view = ConsoleView.new()
+    let free = read_text("/sys/mem/free_bytes")
+    let pages = read_text("/sys/mem/total_pages")
+    view.set_memory(free.as_view(), pages.as_view())
+    let cpus = dir_ids("/sys/cpu")
+    for i in 0..cpus.len()
+        let started = node_text("/sys/cpu", cpus[i], "started")
+        view.add_cpu(cpus[i], started.as_view())
+    let procs = dir_ids("/sys/proc")
+    for i in 0..procs.len()
+        let pid_text = node_text("/sys/proc", procs[i], "pid")
+        let name_text = node_text("/sys/proc", procs[i], "name")
+        view.add_proc(pid_text.as_view(), name_text.as_view())
+    view.link = link_state()
+    view
+
+pub fn main() -> i32
+    var monitor = ConsoleMonitor { unused: 0 }
+    match run_dash(@&monitor, STDIN, STDOUT)
+        Ok(_) => 0
+        Err(err) =>
+            let why = err.describe()
+            eprint("dash: {why.as_view()}\n")
+            1

@@ -627,3 +627,20 @@ class TypeQueriesMixin:
             elem_strs = ', '.join(self._type_str(e) for e in ty.elements)
             return f"({elem_strs})"
         return str(ty)
+
+    def _try_instance_payload(self, enum_name: str) -> Optional[rast.Type]:
+        """The Ok payload of a `Result$...` instance, or the Some payload of
+        an `Option$...` one; None for any other name."""
+        if enum_name.startswith('Result$'):
+            want = 'Ok'
+        elif enum_name.startswith('Option$'):
+            want = 'Some'
+        else:
+            return None
+        info = self.enums.get(enum_name)
+        if info is None:
+            return None
+        for variant in info.variants:
+            if variant.name == want and len(variant.fields) == 1:
+                return variant.fields[0]
+        return None

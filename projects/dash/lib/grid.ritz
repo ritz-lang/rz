@@ -1,0 +1,156 @@
+# grid: a screen of styled cells. ANSI is produced only by `to_ansi`.
+import ritzlib.gvec { Vec, vec_with_cap }
+import ritzlib.option { Option }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.termsession { Color, TermOut, style_plain, term_out }
+
+# The space character: an empty cell.
+pub const SPACE: u32 = 32
+
+# The largest screen a Frame holds, whatever the terminal reports.
+const MAX_COLS: i64 = 500
+const MAX_ROWS: i64 = 200
+
+# A screen's size in cells.
+pub struct Size
+    cols: i64
+    rows: i64
+
+# How a cell is drawn: a 256-colour foreground, 0 for the terminal's
+# default, and the weight.
+pub struct Pen
+    fg: u8
+    bold: bool
+
+# One terminal cell: a code point and its pen.
+pub struct Cell
+    cp: u32
+    pen: Pen
+
+# A pen of colour `fg` at normal weight.
+pub fn pen(fg: u8) -> Pen
+    Pen { fg: fg, bold: false }
+
+# A pen of colour `fg` in bold.
+pub fn bold_pen(fg: u8) -> Pen
+    Pen { fg: fg, bold: true }
+
+# Where `find` saw a run of text.
+pub struct At
+    row: i64
+    col: i64
+
+# A screen of cells, row-major. `size` is the grid's.
+pub struct Frame
+    size: Size
+    cells: Vec<Cell>
+
+fn blank() -> Cell
+    Cell { cp: SPACE, pen: pen(0) }
+
+fn clamp(n: i64, max: i64) -> i64
+    if n < 1
+        return 1
+    if n > max
+        return max
+    n
+
+impl Frame
+    # A blank frame of `size`, held to at least 1 by 1 and at most
+    # MAX_COLS by MAX_ROWS.
+    pub fn new(size: Size) -> Frame
+        let fit = Size { cols: clamp(size.cols, MAX_COLS), rows: clamp(size.rows, MAX_ROWS) }
+        let n = fit.cols * fit.rows
+        var cells: Vec<Cell> = vec_with_cap<Cell>(n)
+        for _ in 0..n
+            cells.push(blank())
+        Frame { size: fit, cells: cells }
+
+    # Columns in the grid.
+    pub fn cols(self: @Frame) -> i64
+        self.size.cols
+
+    # Rows in the grid.
+    pub fn rows(self: @Frame) -> i64
+        self.size.rows
+
+    # The cell at `row`, `col`, or a blank when that is outside the grid.
+    pub fn cell(self: @Frame, row: i64, col: i64) -> Cell
+        if not self.holds(row, col)
+            return blank()
+        self.cells[row * self.size.cols + col]
+
+    # Set one cell. A cell outside the grid is ignored.
+    pub fn put(self: @&Frame, row: i64, col: i64, cp: u32, ink: Pen)
+        if self.holds(row, col)
+            self.cells.set(row * self.size.cols + col, Cell { cp: cp, pen: ink })
+
+    # Write ASCII `text` from `col`, one byte per cell, stopping before
+    # column `stop`. The column after the last cell written.
+    pub fn put_text(self: @&Frame, row: i64, col: i64, text: StrView, stop: i64, ink: Pen) -> i64
+        var i: i64 = 0
+        while i < text.len and col + i < stop and col + i < self.size.cols
+            self.put(row, col + i, text.get(i) as u32, ink)
+            i += 1
+        col + i
+
+    # The first cell of ASCII `needle`, scanned row by row; None when absent.
+    pub fn find(self: @Frame, needle: StrView) -> Option<At>
+        if needle.len == 0
+            return None
+        for row in 0..self.size.rows
+            for col in 0..self.size.cols - needle.len + 1
+                if self.matches_at(row, col, needle)
+                    return Some(At { row: row, col: col })
+        None
+
+    # The grid as ANSI: SGR only where the style changes, a newline after
+    # each row, and a reset at the end. A row's trailing blanks are left out.
+    pub fn to_ansi(self: @Frame) -> String
+        var out = term_out()
+        for row in 0..self.size.rows
+            self.write_row(@&out, row)
+            out.text("\n")
+        out.reset_style()
+        string_from(out.as_view())
+
+    fn holds(self: @Frame, row: i64, col: i64) -> bool
+        row >= 0 and col >= 0 and row < self.size.rows and col < self.size.cols
+
+    fn matches_at(self: @Frame, row: i64, col: i64, needle: StrView) -> bool
+        for k in 0..needle.len
+            if self.cell(row, col + k).cp != needle.get(k) as u32
+                return false
+        true
+
+    fn write_row(self: @Frame, out: @&TermOut, row: i64)
+        let end = self.ink_end(row)
+        var run = string_new()
+        var ink = pen(0)
+        for col in 0..end
+            let cell = self.cell(row, col)
+            if col == 0 or cell.pen.fg != ink.fg or cell.pen.bold != ink.bold
+                flush_run(out, @&run, ink)
+                ink = cell.pen
+            run.push_char(cell.cp)
+        flush_run(out, @&run, ink)
+
+    # One past the last non-blank cell of `row`; 0 for an empty row.
+    fn ink_end(self: @Frame, row: i64) -> i64
+        var end = self.size.cols
+        while end > 0 and self.cell(row, end - 1).cp == SPACE
+            end -= 1
+        end
+
+# Write `run` in `ink`'s colour and weight, and empty it.
+fn flush_run(out: @&TermOut, run: @&String, ink: Pen)
+    if run.len() == 0
+        return
+    var sgr = style_plain()
+    if ink.fg != 0
+        sgr.fg = Color.Index(ink.fg)
+    sgr.bold = ink.bold
+    out.style(sgr)
+    out.text(run.as_view())
+    run.clear()

@@ -14,10 +14,11 @@
 # AGAST #3504 (#1816): the checks run on Sema, from sema_walk.ritz, before
 # emit_module: a refused program never reaches the emitter.  They read
 # Sema's lexical scope, where SemaVar.is_let marks a `let` (and a
-# `for x in <iterable>` element, AGAST #2389), and SemaVar.let_* records the
+# `for x in <iterable>` element, AGAST #2389), SemaVar.is_arm a match
+# binding (immutable as a `let` is, §8.2), and SemaVar.let_* records the
 # local as the emitter's LocalVar does (let_note_decl / _param / _for).  The
-# lookup is by the CURRENT binding of the name, so a `var`, param, range
-# variable or match binding that shadows a `let` is mutable, as in ritz0.
+# lookup is by the CURRENT binding of the name, so a `var`, param or range
+# variable that shadows a `let` is mutable, as in ritz0.
 # Where Sema can't type a local (let_kind TypeKind.Unknown) a check that needs
 # its type stays quiet: a missed refusal is a parity gap, a false one would
 # refuse a valid program.
@@ -67,11 +68,12 @@ pub struct LetPlace
     # dimensions the path has indexed; null / 0 for a 1-D array or a non-array.
     shape: *ArrayShape
     depth: i32
+    arm: bool            # the root is a match binding: its own wording
 
 # The root place of binding `name`: a `kind` / `type_name` value with
 # nothing reached through it yet.
 pub fn let_place_new(name: StrView, kind: TypeKind, type_name: StrView) -> LetPlace
-    LetPlace { name: name, kind: kind, type_name: type_name, elem: TypeKind.Void, elem_name: strview_empty(), is_const: 0, pointee: TypeKind.Void, inner: (TypeKind.Void as i32), tuple: 0, shape: null, depth: 0 }
+    LetPlace { name: name, kind: kind, type_name: type_name, elem: TypeKind.Void, elem_name: strview_empty(), is_const: 0, pointee: TypeKind.Void, inner: (TypeKind.Void as i32), tuple: 0, shape: null, depth: 0, arm: false }
 
 fn let_find_struct(env: *LetEnv, name_sv: StrView) -> *StructDef
     if env.s != null
@@ -122,9 +124,10 @@ fn let_place_root(env: *LetEnv, name_sv: StrView) -> Option<LetPlace>
         let v: *SemaVar = sema_find_local(env.sm, name_sv)
         if v == null
             return let_place_const(env, name_sv)
-        if v.is_let != 1
+        if v.is_let != 1 and v.is_arm != 1
             return None
         var pl: LetPlace = let_place_new(v.name, v.let_kind, v.let_name)
+        pl.arm = v.is_arm == 1
         pl.elem = v.let_elem
         pl.pointee = v.let_pointee
         pl.inner = v.inner
@@ -245,9 +248,14 @@ fn let_error(env: *LetEnv, line: i32, col: i32, head: StrView, name: StrView, ta
     let_eprint_name(name)
     eprints(tail)
 
+# A match binding's fix is a `var` to move the value into, a `let`'s is to
+# be one (ritz0's ref_rules._immutable).
 fn let_error_assign_through(env: *LetEnv, line: i32, col: i32, pl: LetPlace)
     if pl.is_const == 1
         let_error(env, line, col, "cannot assign through const `", pl.name, "`; it is read-only data\n")
+        return
+    if pl.arm
+        let_error(env, line, col, "cannot assign through match binding `", pl.name, "`; move it into a `var` first\n")
         return
     let_error(env, line, col, "cannot assign through `let` binding `", pl.name, "`; declare it `var`\n")
 
@@ -255,11 +263,17 @@ fn let_error_assign_whole(env: *LetEnv, line: i32, col: i32, pl: LetPlace)
     if pl.is_const == 1
         let_error(env, line, col, "cannot assign to const `", pl.name, "`; it is read-only data\n")
         return
+    if pl.arm
+        let_error(env, line, col, "cannot assign to match binding `", pl.name, "`; move it into a `var` first\n")
+        return
     let_error(env, line, col, "cannot assign to `let` binding `", pl.name, "`; declare it `var`\n")
 
 fn let_error_borrow(env: *LetEnv, line: i32, col: i32, pl: LetPlace)
     if pl.is_const == 1
         let_error(env, line, col, "cannot borrow const `", pl.name, "` as mutable; it is read-only data\n")
+        return
+    if pl.arm
+        let_error(env, line, col, "cannot borrow match binding `", pl.name, "` as mutable; move it into a `var` first\n")
         return
     let_error(env, line, col, "cannot borrow `let` binding `", pl.name, "` as mutable; declare it `var`\n")
 
@@ -527,6 +541,14 @@ pub fn let_through_elem(sm: *Sema, kind: TypeKind, pointee: TypeKind, name: StrV
     if t.name.ptr == null
         t.name = strview_empty()
     Some(t)
+
+# A match binding `name` just bound (sema_walk_arms): immutable, as a `let`
+# is (§8.2).  It holds a copy of the payload or scrutinee, so a write
+# through it would be lost.
+pub fn let_note_arm(sm: *Sema, name: StrView)
+    let v: *SemaVar = let_last(sm)
+    if v != null and v.name.eq(name)
+        v.is_arm = 1
 
 # A `for` variable just bound: an element of `for x in <iterable>` is a
 # `let` (AGAST #2389); a range variable is a `var`.

@@ -1,0 +1,360 @@
+# test/test_tty.ritz - the dash binary on a pty, and a non-terminal exit.
+import ritzlib.fd
+import ritzlib.fs
+import ritzlib.process
+import ritzlib.option
+import ritzlib.result
+import ritzlib.span
+import ritzlib.string
+import ritzlib.strview
+import ritzlib.sys
+import ritzlib.term
+import ritzlib.testlib
+import ritzlib.timedread
+import ritzlib.time
+import ritzlib.timer
+
+import lib.counters
+import lib.monitor
+import lib.sample
+
+const WAIT_MS: i64 = 5000
+const KERNEL_NCCS: i64 = 19
+
+struct Child
+    pid: i32
+    pty: Pty
+    before: Termios
+    seen: String
+
+fn dash_child(pty: @&Pty) -> i32
+    match pty.master.close()
+        Ok(_) => pass
+        Err(_) => return 120
+    match new_session()
+        Ok(_) => pass
+        Err(_) => return 121
+    var tty = match pty.open_slave()
+        Ok(fd) => fd
+        Err(_) => return 122
+    match make_controlling_tty(tty.raw())
+        Ok(_) => pass
+        Err(_) => return 123
+    match tty.dup_to(0)
+        Ok(_) => pass
+        Err(_) => return 124
+    match tty.dup_to(1)
+        Ok(_) => pass
+        Err(_) => return 125
+    match tty.dup_to(2)
+        Ok(_) => pass
+        Err(_) => return 126
+    # exec returns only when it failed.
+    let _failed = exec("./dash", span_empty<StrView>())
+    127
+
+fn close_master(pty: @&Pty)
+    match pty.master.close()
+        Ok(_) => pass
+        Err(_) => pass
+
+fn spawn_dash(rows: u16, cols: u16) -> Option<Child>
+    var pty = match pty_open()
+        Ok(opened) => opened
+        Err(_) => return None
+    let ws = Winsize { ws_row: rows, ws_col: cols, ws_xpixel: 0, ws_ypixel: 0 }
+    match set_winsize(pty.master.raw(), @ws)
+        Ok(_) => pass
+        Err(_) =>
+            close_master(@&pty)
+            return None
+    let before = match tcgetattr(pty.master.raw())
+        Ok(termios) => termios
+        Err(_) =>
+            close_master(@&pty)
+            return None
+    match fork()
+        Err(_) =>
+            close_master(@&pty)
+            None
+        Ok(side) => match side
+            ForkResult.Child =>
+                sys_exit(dash_child(@&pty))
+                None
+            ForkResult.Parent(pid) =>
+                Some(Child { pid: pid, pty: pty, before: before, seen: string_new() })
+
+impl Child
+    fn pump(self: @&Child, ms: i64) -> bool
+        var buf: [4096]u8
+        var wait = ms
+        if wait > 1000000
+            wait = 1000000
+        if wait < 0
+            wait = 0
+        match read_timeout(self.pty.master.raw(), span_from_ptr<u8>(@buf[0], 4096), wait as i32)
+            Err(_) => false
+            Ok(got) => match got
+                TimedRead.TimedOut => true
+                TimedRead.Read(n) =>
+                    if n <= 0
+                        return false
+                    if not self.seen.push_span(span_from_ptr<u8>(@buf[0], n))
+                        pass
+                    true
+
+    fn expect(self: @&Child, needle: StrView) -> bool
+        let deadline = now_millis() + WAIT_MS
+        while now_millis() < deadline
+            let seen = self.seen.as_view()
+            if seen.find(needle) < seen.len
+                return true
+            let left = deadline - now_millis()
+            if left <= 0
+                return false
+            if not self.pump(left)
+                return false
+        false
+
+    fn send(self: @&Child, keys: StrView) -> bool
+        match self.pty.master.write_str(keys)
+            Ok(_) => true
+            Err(_) => false
+
+    fn exits_with(self: @&Child, code: i32) -> bool
+        let deadline = now_millis() + WAIT_MS
+        while now_millis() < deadline
+            match try_wait_pid(self.pid)
+                Err(_) => return false
+                Ok(got) => match got
+                    Some(res) =>
+                        if res.signaled != 0
+                            return false
+                        return res.exit_code == code
+                    None => pass
+            if not self.pump(50)
+                sleep_ms(20)
+        self.kill_child()
+        false
+
+    fn kill_child(self: @&Child)
+        match kill(self.pid, 9)
+            Ok(_) => pass
+            Err(_) => pass
+        match wait_pid(self.pid)
+            Ok(_) => pass
+            Err(_) => pass
+
+    fn restored(self: @Child) -> bool
+        match tcgetattr(self.pty.master.raw())
+            Err(_) => false
+            Ok(now) => same_termios(@self.before, @now)
+
+    fn close_pty(self: @&Child)
+        close_master(@&self.pty)
+
+fn same_termios(a: @Termios, b: @Termios) -> bool
+    if a.c_iflag != b.c_iflag or a.c_oflag != b.c_oflag or
+        a.c_cflag != b.c_cflag or a.c_lflag != b.c_lflag
+        return false
+    var i: i64 = 0
+    while i < KERNEL_NCCS
+        if a.c_cc[i] != b.c_cc[i]
+            return false
+        i += 1
+    true
+
+fn count_text(hay: StrView, needle: StrView) -> i64
+    var rest = hay
+    var n: i64 = 0
+    while rest.len > 0
+        let at = rest.find(needle)
+        if at >= rest.len
+            break
+        n += 1
+        rest = rest.skip(at + needle.len)
+        if needle.len == 0
+            break
+    n
+
+fn strip_csi(src: StrView) -> String
+    var out = string_new()
+    var i: i64 = 0
+    while i < src.len
+        let b = src.get(i)
+        if b == 27
+            i += 1
+            if i < src.len and src.get(i) == '['
+                i += 1
+                while i < src.len
+                    let c = src.get(i)
+                    i += 1
+                    if c >= 64 and c <= 126
+                        break
+            else if i < src.len
+                i += 1
+        else
+            if not out.push(b)
+                pass
+            i += 1
+    out
+
+fn plain_has(text: StrView, needle: StrView) -> bool
+    text.find(needle) < text.len
+
+# A whitespace-separated token equal to `want`. A longer word that only
+# starts with `want` is not that token.
+fn is_space(c: u8) -> bool
+    c == ' ' or c == '\n' or c == '\t' or c == '\r'
+
+fn token_eq(text: StrView, want: StrView) -> bool
+    if want.len == 0
+        return false
+    var start: i64 = 0
+    while start < text.len
+        while start < text.len and is_space(text.get(start))
+            start += 1
+        if start >= text.len
+            return false
+        var end = start
+        while end < text.len and not is_space(text.get(end))
+            end += 1
+        if text.slice(start, end).eq(want)
+            return true
+        start = end
+    false
+
+# One screen row whose command token is exactly `comm` and whose pid token is 1.
+fn pid1_line(plain: StrView, comm: StrView) -> bool
+    var rest = plain
+    while rest.len > 0
+        let nl = rest.find_byte('\n')
+        let line = rest.take(nl)
+        if token_eq(line, comm) and token_eq(line, "1")
+            return true
+        if nl >= rest.len
+            return false
+        rest = rest.skip(nl + 1)
+    false
+
+fn token_boundary(text: StrView, needle: StrView) -> bool
+    var start: i64 = 0
+    while start < text.len
+        let window = text.skip(start)
+        let at = window.find(needle)
+        if at >= window.len
+            return false
+        let after = at + needle.len
+        if after >= window.len
+            return true
+        let c = text.get(start + after)
+        if c == ' ' or c == '\n' or c == '[' or c == '\r'
+            return true
+        start += at + 1
+    false
+
+fn distinct_colors(text: StrView) -> i64
+    var seen: [16]i64
+    var nseen: i64 = 0
+    var i: i64 = 0
+    while i < 16
+        seen[i] = -1
+        i += 1
+    var rest = text
+    while rest.len > 5
+        let at = rest.find("38;5;")
+        if at >= rest.len
+            break
+        let parts = rest.skip(at + 5).split_digits()
+        match parts.before.parse_i64()
+            None => pass
+            Some(color) =>
+                var known = false
+                var k: i64 = 0
+                while k < nseen
+                    if seen[k] == color
+                        known = true
+                    k += 1
+                if not known and nseen < 16
+                    seen[nseen] = color
+                    nseen += 1
+        if parts.after.len >= rest.len
+            break
+        rest = parts.after
+    nseen
+
+[[test]]
+fn test_non_tty_exits_without_a_key() -> i32
+    match exec_capture("./dash", span_empty<StrView>(), span_empty<StrView>(), span_empty<u8>())
+        Err(_) =>
+            assert false, "dash runs"
+        Ok(captured) =>
+            assert captured.status.signaled == 0, "not killed"
+            assert captured.status.exit_code == 0, "a pipe exits 0"
+    0
+
+# Every cpu and link of a fresh sample, and its memory total, are in the
+# screen text dash drew.
+fn shows_host(plain: StrView) -> bool
+    match sample_host()
+        Err(_) => false
+        Ok(sample) =>
+            var total = string_new()
+            total.push_i64(sample.mem_total_kb)
+            if not plain_has(plain, total.as_view())
+                return false
+            for i in 0..sample.cpus.len()
+                let label = cpu_label(sample.cpus[i].id)
+                if not token_boundary(plain, label.as_view())
+                    return false
+            for i in 0..sample.links.len()
+                if not plain_has(plain, sample.links[i].name.as_view())
+                    return false
+            true
+
+[[test]]
+fn test_q_restores_the_terminal_and_shows_the_host() -> i32
+    var child = match spawn_dash(40, 160)
+        Some(c) => c
+        None =>
+            assert false, "pty opened and dash forked"
+            return 1
+    let comm = match read_file("/proc/1/comm")
+        Ok(text) => text
+        Err(_) =>
+            child.kill_child()
+            child.close_pty()
+            assert false, "pid 1 comm"
+            return 1
+    let name = comm.as_view().trim()
+    let arrive = now_millis() + WAIT_MS
+    var saw_pid1 = false
+    while now_millis() < arrive and not saw_pid1
+        let early = strip_csi(child.seen.as_view())
+        saw_pid1 = pid1_line(early.as_view(), name)
+        if not saw_pid1 and not child.pump(200)
+            break
+    var paints: i64 = 0
+    var showed = false
+    var exited = false
+    var term_ok = false
+    if saw_pid1
+        let deadline = now_millis() + 2500
+        while now_millis() < deadline
+            if not child.pump(200)
+                break
+        paints = count_text(child.seen.as_view(), "\e[2J")
+        let plain = strip_csi(child.seen.as_view())
+        showed = shows_host(plain.as_view()) and distinct_colors(child.seen.as_view()) >= 2
+        if child.send("q")
+            exited = child.exits_with(0)
+            term_ok = child.restored()
+    if not exited
+        child.kill_child()
+    child.close_pty()
+    assert saw_pid1, "pid 1's row is on the screen"
+    assert showed, "the screen shows this host"
+    assert paints >= 2, "a second sample is drawn within 3 seconds"
+    assert exited, "q exits 0"
+    assert term_ok, "termios is restored"
+    0

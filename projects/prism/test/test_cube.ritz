@@ -1,0 +1,332 @@
+# The cube mesh, its yaw, its shaders, and the Vulkan ABI the device code
+# passes through. No device: these call the shipped mesh and struct layouts.
+
+import gpu.cube {
+    FACE_COLORS, FACE_COUNT, Face, FaceColor, GpuVertex, Rgb, VERTEX_COUNT, Vec3,
+    cube_faces, cube_gpu_vertices, cube_mvp,
+}
+import gpu.shaders { FRAGMENT_SPIRV, VERTEX_SPIRV }
+import gpu.vk_types {
+    VkApplicationInfo, VkAttachmentDescription, VkAttachmentReference,
+    VkBufferCreateInfo, VkBufferImageCopy, VkBufferMemoryBarrier,
+    VkClearValue, VkCommandBufferAllocateInfo, VkCommandBufferBeginInfo,
+    VkCommandPoolCreateInfo, VkComponentMapping, VkDeviceCreateInfo,
+    VkDeviceQueueCreateInfo, VkExtent2D, VkExtent3D, VkFenceCreateInfo,
+    VkFramebufferCreateInfo, VkGraphicsPipelineCreateInfo, VkImageCreateInfo,
+    VkImageSubresourceLayers, VkImageSubresourceRange, VkImageViewCreateInfo,
+    VkInstanceCreateInfo, VkMemoryAllocateInfo, VkMemoryHeap, VkMemoryRequirements,
+    VkMemoryType, VkOffset2D, VkOffset3D, VkPhysicalDeviceMemoryProperties,
+    VkPhysicalDeviceProperties, VkPipelineColorBlendAttachmentState,
+    VkPipelineColorBlendStateCreateInfo, VkPipelineDepthStencilStateCreateInfo,
+    VkPipelineInputAssemblyStateCreateInfo, VkPipelineLayoutCreateInfo,
+    VkPipelineMultisampleStateCreateInfo, VkPipelineRasterizationStateCreateInfo,
+    VkPipelineShaderStageCreateInfo, VkPipelineVertexInputStateCreateInfo,
+    VkPipelineViewportStateCreateInfo, VkPushConstantRange, VkQueueFamilyProperties,
+    VkRect2D, VkRenderPassBeginInfo, VkRenderPassCreateInfo,
+    VkShaderModuleCreateInfo, VkStencilOpState, VkSubmitInfo, VkSubpassDependency,
+    VkSubpassDescription, VkVertexInputAttributeDescription,
+    VkVertexInputBindingDescription, VkViewport,
+}
+
+const EDGE: f32 = 0.5
+const NEG_EDGE: f32 = -0.5
+const QUARTER: f64 = 1.5707963267948966
+const SPIRV_MAGIC: u32 = 0x07230203
+const SPIRV_1_0: u32 = 0x00010000
+
+fn same(a: Vec3, b: Vec3) -> bool
+    a.x == b.x and a.y == b.y and a.z == b.z
+
+fn axis(v: f32) -> bool
+    v == EDGE or v == NEG_EDGE
+
+fn on_cube_corner(v: Vec3) -> bool
+    axis(v.x) and axis(v.y) and axis(v.z)
+
+fn sub(a: Vec3, b: Vec3) -> Vec3
+    Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+
+fn cross(a: Vec3, b: Vec3) -> Vec3
+    Vec3 {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x,
+    }
+
+fn dot(a: Vec3, b: Vec3) -> f32
+    a.x * b.x + a.y * b.y + a.z * b.z
+
+fn before(a: Vec3, b: Vec3) -> bool
+    if a.x != b.x
+        return a.x < b.x
+    if a.y != b.y
+        return a.y < b.y
+    a.z < b.z
+
+struct Edge
+    a: Vec3
+    b: Vec3
+    n: i64
+
+fn edge_of(p: Vec3, q: Vec3) -> Edge
+    if before(p, q)
+        return Edge { a: p, b: q, n: 1 }
+    Edge { a: q, b: p, n: 1 }
+
+fn edge_same(e: Edge, p: Vec3, q: Vec3) -> bool
+    let ordered = edge_of(p, q)
+    same(e.a, ordered.a) and same(e.b, ordered.b)
+
+fn clip_z(m: [16]f32, x: f32, y: f32, z: f32) -> f32
+    m[2] * x + m[6] * y + m[10] * z + m[14]
+
+fn same_rgb(a: Rgb, b: Rgb) -> bool
+    a.r == b.r and a.g == b.g and a.b == b.b
+
+fn rgb(r: u8, g: u8, b: u8) -> Rgb
+    Rgb { r: r, g: g, b: b }
+
+# Every corner of `face` lies on the plane x = `at` (or y, or z).
+fn all_x(face: Face, at: f32) -> bool
+    for p in face.corner
+        if p.x != at
+            return false
+    true
+
+fn all_y(face: Face, at: f32) -> bool
+    for p in face.corner
+        if p.y != at
+            return false
+    true
+
+fn all_z(face: Face, at: f32) -> bool
+    for p in face.corner
+        if p.z != at
+            return false
+    true
+
+# The color's pixel, through a typed binding.
+fn color_rgb(color: FaceColor) -> Rgb
+    color.rgb()
+
+[[test]]
+fn test_cube_is_six_faces_of_four_distinct_corners() -> i32
+    let faces: [6]Face = cube_faces()
+    for face in faces
+        for a in 0..4
+            assert on_cube_corner(face.corner[a]), "corner is a cube corner"
+            for b in (a + 1)..4
+                assert not same(face.corner[a], face.corner[b]), "corners of a face differ"
+    0
+
+[[test]]
+fn test_cube_uses_only_the_eight_corners() -> i32
+    let faces: [6]Face = cube_faces()
+    var seen: [8]Vec3
+    var n: i64 = 0
+    for face in faces
+        for p in face.corner
+            var found: bool = false
+            for s in 0..n
+                if same(seen[s], p)
+                    found = true
+            if not found
+                assert n < 8, "only eight corners"
+                seen[n] = p
+                n += 1
+    assert n == 8, "all eight corners"
+    0
+
+[[test]]
+fn test_every_edge_is_shared_by_two_faces() -> i32
+    let faces: [6]Face = cube_faces()
+    var edges: [24]Edge
+    var n: i64 = 0
+    for face in faces
+        for c in 0..4
+            let p = face.corner[c]
+            let q = face.corner[(c + 1) % 4]
+            var found: i64 = -1
+            for e in 0..n
+                if edge_same(edges[e], p, q)
+                    found = e
+            if found < 0
+                edges[n] = edge_of(p, q)
+                n += 1
+            else
+                edges[found].n += 1
+    assert n == 12, "twelve edges"
+    for i in 0..n
+        assert edges[i].n == 2, "each edge meets two faces"
+    0
+
+[[test]]
+fn test_faces_are_painted_in_draw_order() -> i32
+    let faces: [6]Face = cube_faces()
+    for f in 0..FACE_COUNT
+        assert faces[f].color == FACE_COLORS[f], "face f has the f-th color"
+    assert all_z(faces[0], EDGE), "+Z is first"
+    assert all_z(faces[1], NEG_EDGE), "-Z is second"
+    assert all_x(faces[2], NEG_EDGE), "-X is third"
+    assert all_x(faces[3], EDGE), "+X is fourth"
+    assert all_y(faces[4], EDGE), "+Y is fifth"
+    assert all_y(faces[5], NEG_EDGE), "-Y is sixth"
+    0
+
+[[test]]
+fn test_face_colors_are_six_distinct_primaries() -> i32
+    assert same_rgb(color_rgb(FaceColor.Red), rgb(255, 0, 0)), "red"
+    assert same_rgb(color_rgb(FaceColor.Green), rgb(0, 255, 0)), "green"
+    assert same_rgb(color_rgb(FaceColor.Yellow), rgb(255, 255, 0)), "yellow"
+    assert same_rgb(color_rgb(FaceColor.Blue), rgb(0, 0, 255)), "blue"
+    assert same_rgb(color_rgb(FaceColor.Magenta), rgb(255, 0, 255)), "magenta"
+    assert same_rgb(color_rgb(FaceColor.Cyan), rgb(0, 255, 255)), "cyan"
+    for a in 0..FACE_COUNT
+        let black = rgb(0, 0, 0)
+        assert not same_rgb(FACE_COLORS[a].rgb(), black), "no face is the background"
+        for b in (a + 1)..FACE_COUNT
+            assert not same_rgb(FACE_COLORS[a].rgb(), FACE_COLORS[b].rgb()), "colors differ"
+    0
+
+[[test]]
+fn test_face_winding_points_outward() -> i32
+    let faces: [6]Face = cube_faces()
+    for face in faces
+        let n = cross(sub(face.corner[1], face.corner[0]), sub(face.corner[2], face.corner[0]))
+        assert dot(n, face.corner[0]) > 0.0, "normal points away from the origin"
+    0
+
+[[test]]
+fn test_yaw_zero_is_identity() -> i32
+    let faces: [6]Face = cube_faces()
+    for face in faces
+        for p in face.corner
+            let q: Vec3 = p.rotated_y(0.0)
+            assert same(p, q), "angle 0 does not move a corner"
+    0
+
+[[test]]
+fn test_quarter_yaw_moves_a_corner() -> i32
+    let faces: [6]Face = cube_faces()
+    var moved: bool = false
+    for face in faces
+        for p in face.corner
+            let q: Vec3 = p.rotated_y(QUARTER)
+            if q.x != p.x or q.z != p.z
+                moved = true
+    assert moved, "a non-zero yaw moves some corner"
+    0
+
+[[test]]
+fn test_mvp_zero_is_the_ortho_projection() -> i32
+    let want: [16]f32 = [
+        0.5, 0.0, 0.0, 0.0,
+        0.0, 0.5, 0.0, 0.0,
+        0.0, 0.0, -0.5, 0.0,
+        0.0, 0.0, 0.5, 1.0,
+    ]
+    let m: [16]f32 = cube_mvp(0.0)
+    for i in 0..16
+        assert m[i] == want[i], "column-major ortho at angle 0"
+    0
+
+[[test]]
+fn test_mvp_puts_positive_z_in_front_and_quarter_yaw_brings_negative_x() -> i32
+    let identity: [16]f32 = cube_mvp(0.0)
+    let front = clip_z(identity, 0.0, 0.0, EDGE)
+    let back = clip_z(identity, 0.0, 0.0, NEG_EDGE)
+    assert front < back, "+Z is nearer at yaw 0"
+    let turned: [16]f32 = cube_mvp(QUARTER)
+    let neg_x = clip_z(turned, NEG_EDGE, 0.0, 0.0)
+    let pos_x = clip_z(turned, EDGE, 0.0, 0.0)
+    assert neg_x < pos_x, "-X is nearer after a quarter yaw"
+    0
+
+fn unit(b: u8) -> f32
+    if b == 0 then 0.0 else 1.0
+
+[[test]]
+fn test_gpu_vertices_are_the_face_triangles() -> i32
+    let faces: [6]Face = cube_faces()
+    let verts: [36]GpuVertex = cube_gpu_vertices()
+    let tri: [6]i64 = [0, 1, 2, 0, 2, 3]
+    var n: i64 = 0
+    for face in faces
+        let color: Rgb = face.color.rgb()
+        for slot in tri
+            let corner = face.corner[slot]
+            let v = verts[n]
+            assert same(Vec3 { x: v.x, y: v.y, z: v.z }, corner), "position follows the face"
+            assert v.r == unit(color.r), "red channel is 0 or 1"
+            assert v.g == unit(color.g), "green channel is 0 or 1"
+            assert v.b == unit(color.b), "blue channel is 0 or 1"
+            n += 1
+    assert n == VERTEX_COUNT, "six faces, two triangles each"
+    0
+
+[[test]]
+fn test_shaders_are_spirv_1_0_modules() -> i32
+    assert VERTEX_SPIRV[0] == SPIRV_MAGIC, "vertex magic"
+    assert FRAGMENT_SPIRV[0] == SPIRV_MAGIC, "fragment magic"
+    assert VERTEX_SPIRV[1] == SPIRV_1_0, "vertex is SPIR-V 1.0"
+    assert FRAGMENT_SPIRV[1] == SPIRV_1_0, "fragment is SPIR-V 1.0"
+    0
+
+[[test]]
+fn test_vulkan_struct_sizes_match_the_c_abi() -> i32
+    assert sizeof(VkApplicationInfo) == 48, "VkApplicationInfo"
+    assert sizeof(VkInstanceCreateInfo) == 64, "VkInstanceCreateInfo"
+    assert sizeof(VkDeviceQueueCreateInfo) == 40, "VkDeviceQueueCreateInfo"
+    assert sizeof(VkDeviceCreateInfo) == 72, "VkDeviceCreateInfo"
+    assert sizeof(VkPhysicalDeviceProperties) == 824, "VkPhysicalDeviceProperties"
+    assert sizeof(VkMemoryType) == 8, "VkMemoryType"
+    assert sizeof(VkMemoryHeap) == 16, "VkMemoryHeap"
+    assert sizeof(VkPhysicalDeviceMemoryProperties) == 520, "VkPhysicalDeviceMemoryProperties"
+    assert sizeof(VkQueueFamilyProperties) == 24, "VkQueueFamilyProperties"
+    assert sizeof(VkMemoryRequirements) == 24, "VkMemoryRequirements"
+    assert sizeof(VkExtent3D) == 12, "VkExtent3D"
+    assert sizeof(VkImageCreateInfo) == 88, "VkImageCreateInfo"
+    assert sizeof(VkBufferCreateInfo) == 56, "VkBufferCreateInfo"
+    assert sizeof(VkMemoryAllocateInfo) == 32, "VkMemoryAllocateInfo"
+    assert sizeof(VkComponentMapping) == 16, "VkComponentMapping"
+    assert sizeof(VkImageSubresourceRange) == 20, "VkImageSubresourceRange"
+    assert sizeof(VkImageViewCreateInfo) == 80, "VkImageViewCreateInfo"
+    assert sizeof(VkShaderModuleCreateInfo) == 40, "VkShaderModuleCreateInfo"
+    assert sizeof(VkPipelineShaderStageCreateInfo) == 48, "VkPipelineShaderStageCreateInfo"
+    assert sizeof(VkVertexInputBindingDescription) == 12, "VkVertexInputBindingDescription"
+    assert sizeof(VkVertexInputAttributeDescription) == 16, "VkVertexInputAttributeDescription"
+    assert sizeof(VkPipelineVertexInputStateCreateInfo) == 48, "VertexInputState"
+    assert sizeof(VkPipelineInputAssemblyStateCreateInfo) == 32, "InputAssemblyState"
+    assert sizeof(VkViewport) == 24, "VkViewport"
+    assert sizeof(VkOffset2D) == 8, "VkOffset2D"
+    assert sizeof(VkExtent2D) == 8, "VkExtent2D"
+    assert sizeof(VkRect2D) == 16, "VkRect2D"
+    assert sizeof(VkPipelineViewportStateCreateInfo) == 48, "ViewportState"
+    assert sizeof(VkPipelineRasterizationStateCreateInfo) == 64, "RasterizationState"
+    assert sizeof(VkPipelineMultisampleStateCreateInfo) == 48, "MultisampleState"
+    assert sizeof(VkStencilOpState) == 28, "VkStencilOpState"
+    assert sizeof(VkPipelineDepthStencilStateCreateInfo) == 104, "DepthStencilState"
+    assert sizeof(VkPipelineColorBlendAttachmentState) == 32, "ColorBlendAttachmentState"
+    assert sizeof(VkPipelineColorBlendStateCreateInfo) == 56, "ColorBlendState"
+    assert sizeof(VkPushConstantRange) == 12, "VkPushConstantRange"
+    assert sizeof(VkPipelineLayoutCreateInfo) == 48, "VkPipelineLayoutCreateInfo"
+    assert sizeof(VkAttachmentDescription) == 36, "VkAttachmentDescription"
+    assert sizeof(VkAttachmentReference) == 8, "VkAttachmentReference"
+    assert sizeof(VkSubpassDescription) == 72, "VkSubpassDescription"
+    assert sizeof(VkSubpassDependency) == 28, "VkSubpassDependency"
+    assert sizeof(VkRenderPassCreateInfo) == 64, "VkRenderPassCreateInfo"
+    assert sizeof(VkFramebufferCreateInfo) == 64, "VkFramebufferCreateInfo"
+    assert sizeof(VkGraphicsPipelineCreateInfo) == 144, "VkGraphicsPipelineCreateInfo"
+    assert sizeof(VkCommandPoolCreateInfo) == 24, "VkCommandPoolCreateInfo"
+    assert sizeof(VkCommandBufferAllocateInfo) == 32, "VkCommandBufferAllocateInfo"
+    assert sizeof(VkCommandBufferBeginInfo) == 32, "VkCommandBufferBeginInfo"
+    assert sizeof(VkClearValue) == 16, "VkClearValue"
+    assert sizeof(VkRenderPassBeginInfo) == 64, "VkRenderPassBeginInfo"
+    assert sizeof(VkImageSubresourceLayers) == 16, "VkImageSubresourceLayers"
+    assert sizeof(VkOffset3D) == 12, "VkOffset3D"
+    assert sizeof(VkBufferImageCopy) == 56, "VkBufferImageCopy"
+    assert sizeof(VkBufferMemoryBarrier) == 56, "VkBufferMemoryBarrier"
+    assert sizeof(VkSubmitInfo) == 72, "VkSubmitInfo"
+    assert sizeof(VkFenceCreateInfo) == 24, "VkFenceCreateInfo"
+    assert sizeof(GpuVertex) == 24, "GpuVertex: two vec3s"
+    0

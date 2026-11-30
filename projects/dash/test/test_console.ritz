@@ -1,0 +1,164 @@
+# test/test_console.ritz - the Harland snapshot and its screen.
+import ritzlib.net_addr { Ipv4Addr }
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+
+import driver_abi.link { NetAddr }
+
+import lib.console
+import lib.console_screen
+import lib.grid
+import lib.widgets
+
+import test.support.frames
+
+# The serial console's screen.
+const SERIAL: Size = Size { cols: 80, rows: 24 }
+
+fn leased(up: bool) -> LinkState
+    LinkState { up: up, mtu: 1500, lease: Some(Ipv4Addr.from_octets([10, 0, 0, 5])) }
+
+# Two CPUs, init and netd, and the link.
+fn console_with(link: LinkState) -> ConsoleView
+    var view = ConsoleView.new()
+    view.set_memory("4096\n", "4\n")
+    view.add_cpu(0, "1\n")
+    view.add_cpu(1, "0\n")
+    view.add_proc("1\n", "init\n")
+    view.add_proc("2\n", "netd\n")
+    view.link = link
+    view
+
+# More processes than an 80 by 24 screen lists, with init last.
+fn crowded() -> ConsoleView
+    var view = ConsoleView.new()
+    view.set_memory("4096\n", "4\n")
+    view.add_cpu(0, "1\n")
+    view.add_cpu(1, "0\n")
+    view.add_proc("9\n", "initd\n")
+    for _ in 0..28
+        view.add_proc("4\n", "fat\n")
+    view.add_proc("1\n", "init\n")
+    view.link = leased(true)
+    view
+
+# A NetAddr record with nothing set but `address` and `configured`.
+fn record(configured: u8) -> NetAddr
+    var rec: NetAddr
+    rec.address = [10, 0, 0, 5]
+    rec.configured = configured
+    rec
+
+# Used bytes are total pages times 4096, minus the free-byte counter. A free
+# counter past the total leaves used at zero. A blank file is zero.
+[[test]]
+fn test_set_memory_is_total_pages_minus_free_bytes() -> i32
+    var view = ConsoleView.new()
+    view.set_memory("4096\n", "4\n")
+    assert view.mem_used_bytes == 12288, "used bytes"
+    assert view.mem_total_bytes == 16384, "total bytes"
+    let frame = render_console(@view, SERIAL)
+    assert seen(@frame, "12288/16384"), "the byte counters are on the screen"
+    view.set_memory("99999\n", "1\n")
+    assert view.mem_used_bytes == 0, "used stays at zero"
+    assert view.mem_total_bytes == 4096, "one page of total"
+    view.set_memory("\n", "\n")
+    assert view.mem_total_bytes == 0, "blank total"
+    view.set_memory("0\n", "3000000000000000\n")
+    assert view.mem_total_bytes == 0, "a page count that overflows is not a total"
+    0
+
+# One row per CPU, named started or stopped, with no busyness.
+[[test]]
+fn test_cpu_rows_name_each_started_state() -> i32
+    let view = console_with(LinkState { up: false, mtu: 0, lease: None })
+    assert view.cpus.len() == 2, "one row per cpu"
+    assert view.cpus[0].started, "cpu 0 started"
+    assert not view.cpus[1].started, "cpu 1 stopped"
+    let frame = render_console(@view, SERIAL)
+    assert seen(@frame, "cpu0 started"), "cpu0 started"
+    assert seen(@frame, "cpu1 stopped"), "cpu1 stopped"
+    assert not seen(@frame, "%"), "no busyness percent"
+    0
+
+# Each process is a pid and a name; a pid that is not a number is skipped.
+[[test]]
+fn test_procs_show_each_pid_and_name() -> i32
+    var view = console_with(LinkState { up: false, mtu: 0, lease: None })
+    view.add_proc("x\n", "ghost\n")
+    view.add_proc("-4\n", "negative\n")
+    assert view.procs.len() == 2, "only whole pids"
+    assert view.procs[0].name.as_view().eq("init"), "the name is trimmed"
+    let frame = render_console(@view, SERIAL)
+    match command_row(@frame, "init")
+        None =>
+            assert false, "init is its own command cell"
+        Some(row) =>
+            assert frame.cell(row, 6).cp == '1' as u32, "pid 1"
+            assert frame.cell(row, 7).cp == SPACE, "the pid cell ends"
+    assert seen(@frame, "netd"), "netd is on the screen"
+    assert not seen(@frame, "0B"), "no resident size"
+    0
+
+# A short console keeps pid 1's command, not a longer name that starts the same.
+[[test]]
+fn test_short_console_keeps_pid_1_command() -> i32
+    let view = crowded()
+    let frame = render_console(@view, SERIAL)
+    match command_row(@frame, "init")
+        None =>
+            assert false, "pid 1 command is its own cell"
+        Some(row) =>
+            assert frame.cell(row, 6).cp == '1' as u32, "the pid cell is 1"
+            match frame.find("10.0.0.5")
+                None =>
+                    assert false, "the address is on the serial screen"
+                Some(addr) =>
+                    assert addr.row > row, "network is under the process table"
+    0
+
+# A held lease shows up or down, the MTU and the address; never traffic.
+[[test]]
+fn test_held_lease_shows_ipv4_mtu_and_state() -> i32
+    let up = console_with(leased(true))
+    let frame = render_console(@up, SERIAL)
+    assert seen(@frame, "10.0.0.5"), "the ipv4 address"
+    assert seen(@frame, "mtu 1500"), "the mtu"
+    assert seen(@frame, "link up"), "the link is up"
+    assert not seen(@frame, "pk"), "no packet total"
+    let down = console_with(leased(false))
+    let down_frame = render_console(@down, SERIAL)
+    assert seen(@down_frame, "link down"), "the link is down"
+    assert seen(@down_frame, "10.0.0.5"), "the address while held"
+    0
+
+# No lease says so and invents no address.
+[[test]]
+fn test_no_lease_says_not_up() -> i32
+    let view = console_with(LinkState { up: true, mtu: 1500, lease: None })
+    let frame = render_console(@view, SERIAL)
+    assert seen(@frame, "not up"), "the section says not up"
+    assert not seen(@frame, "link up"), "no up line"
+    assert not seen(@frame, "mtu"), "no mtu line"
+    0
+
+[[test]]
+fn test_lease_of_reads_only_a_held_record() -> i32
+    let held = record(1)
+    match lease_of(@held)
+        Some(addr) =>
+            let text = addr.to_string()
+            assert text.as_view().eq("10.0.0.5"), "the record's address"
+        None =>
+            assert false, "configured 1 is held"
+    let dropped = record(0)
+    assert lease_of(@dropped).is_none(), "configured 0 is no lease"
+    0
+
+[[test]]
+fn test_console_uses_more_than_one_color() -> i32
+    let view = console_with(leased(true))
+    let frame = render_console(@view, SERIAL)
+    let ansi = frame.to_ansi()
+    assert distinct_colors(ansi.as_view()) >= 2, "more than one color"
+    0

@@ -1,0 +1,123 @@
+# ritzlib/netif.ritz - The IPv4 addresses on this host's network interfaces.
+#
+# `interface_addrs` asks the kernel with SIOCGIFCONF on a throwaway UDP
+# socket and returns one `IfAddr` per configured IPv4 address, in the order
+# the kernel lists them. `parse_ifconf` is its pure half: it reads the
+# kernel's `ifreq` records from a byte buffer, so the layout is tested
+# without a socket.
+#
+# The layout is Linux x86_64's. An `ifreq` is 40 bytes: the interface name
+# in its first 16 (IFNAMSIZ, NUL-padded, or all 16 used), then a
+# `sockaddr_in` whose family is a host-order u16 at byte 16 and whose
+# address is four network-order bytes at byte 20.
+
+import ritzlib.errno { Errno, errno_from_raw }
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.net { socket_udp }
+import ritzlib.net_addr { Ipv4Addr }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_new }
+import ritzlib.sys { sys_ioctl }
+
+# Bytes in one `ifreq` record.
+pub const IFREQ_BYTES: i64 = 40
+
+# The longest interface name: IFNAMSIZ, 16 bytes, with the NUL optional.
+pub const IFNAME_MAX: i64 = 16
+
+const SIOCGIFCONF: u64 = 0x8912
+const FAMILY_IPV4: i64 = 2
+const FAMILY_AT: i64 = 16
+const ADDR_AT: i64 = 20
+
+# The first buffer holds about a hundred interfaces; each retry doubles it.
+const FIRST_BUFFER_BYTES: i64 = 4096
+const MAX_BUFFER_BYTES: i64 = 1048576
+
+# One IPv4 address and the interface it is on. Owns its name.
+pub struct IfAddr
+    name: String
+    addr: Ipv4Addr
+
+# Why the interfaces could not be listed.
+pub enum IfaceError
+    Socket(Errno)       # no UDP socket to ask through
+    Ioctl(Errno)        # SIOCGIFCONF refused
+    TooMany             # the list did not fit MAX_BUFFER_BYTES
+    OutOfMemory
+
+# `struct ifconf` as the kernel reads it: a 4-byte length, padding so the
+# pointer is 8-aligned, then the buffer the kernel fills.
+struct IfConf
+    len: i32
+    pad: i32
+    buf: *u8
+
+# The IPv4 interfaces on this host, as the kernel lists them. A host with no
+# configured address gives an empty Vec. The socket it asks through is closed
+# before this returns.
+pub fn interface_addrs() -> Result<Vec<IfAddr>, IfaceError>
+    var sock = match socket_udp()
+        Ok(s) => s
+        Err(e) => return Err(IfaceError.Socket(e))
+    let listed = list_ifconf(sock.raw())
+    match sock.close()
+        Ok(_) => pass
+        Err(_) => pass
+    let bytes = listed?
+    parse_ifconf(span_from_vec<u8>(@bytes))
+
+# The kernel's ifreq records for `fd`, retried with a larger buffer while
+# the kernel fills the one it was given (a full buffer may be truncated).
+fn list_ifconf(fd: i32) -> Result<Vec<u8>, IfaceError>
+    var size = FIRST_BUFFER_BYTES
+    while size <= MAX_BUFFER_BYTES
+        var buf: Vec<u8> = vec_zeroed<u8>(size)
+        if buf.len() != size
+            return Err(IfaceError.OutOfMemory)
+        var conf = IfConf { len: size as i32, pad: 0, buf: buf.as_ptr() }
+        # Sound: `conf` is the ifconf the request reads, and its `buf` points
+        # at `size` writable bytes that outlive the call.
+        let rc = sys_ioctl(fd, SIOCGIFCONF, @&conf as *u8)
+        if rc < 0
+            return Err(IfaceError.Ioctl(errno_from_raw(rc)))
+        let used = conf.len as i64
+        if used >= 0 and used < size
+            buf.truncate(used)
+            return Ok(buf)
+        size = size * 2
+    Err(IfaceError.TooMany)
+
+# The IPv4 records in `buf`, a run of 40-byte ifreqs. A record of another
+# family, or with an empty name, is skipped; so is a tail shorter than one
+# record. Err(OutOfMemory) when the list cannot grow.
+pub fn parse_ifconf(buf: Span<u8>) -> Result<Vec<IfAddr>, IfaceError>
+    var found: Vec<IfAddr> = vec_new<IfAddr>()
+    var off: i64 = 0
+    while off + IFREQ_BYTES <= buf.len()
+        let family = (buf.get(off + FAMILY_AT) as i64) + (buf.get(off + FAMILY_AT + 1) as i64) * 256
+        let name = ifreq_name(buf, off)
+        if family == FAMILY_IPV4 and name.len() > 0
+            let addr = Ipv4Addr.from_octets([
+                buf.get(off + ADDR_AT),
+                buf.get(off + ADDR_AT + 1),
+                buf.get(off + ADDR_AT + 2),
+                buf.get(off + ADDR_AT + 3),
+            ])
+            if not found.push(IfAddr { name: name, addr: addr })
+                return Err(IfaceError.OutOfMemory)
+        off += IFREQ_BYTES
+    Ok(found)
+
+# The record's name: its bytes up to the first NUL, or all IFNAME_MAX.
+# The caller has checked the record is whole.
+fn ifreq_name(buf: Span<u8>, off: i64) -> String
+    var name = string_new()
+    for i in 0..IFNAME_MAX
+        let b = buf.get(off + i)
+        if b == 0
+            return name
+        if not name.push(b)
+            return name
+    name

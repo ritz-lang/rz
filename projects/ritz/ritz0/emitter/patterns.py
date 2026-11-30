@@ -34,9 +34,14 @@ class PatternEmitter:
         earlier arm's, a finished block's: LANGUAGE_SPEC §4.3), so a `locals`
         entry of this name is stale: drop it, as a `let` does, or the arm
         reads that dead slot (AGAST #4928).
+
+        The binding is immutable, as a `let` is (LANGUAGE_SPEC §8.2): it
+        holds a copy, so a write through it would be lost. _arm_values marks
+        it for _let_place.
         """
         self.locals.pop(name, None)
         self.params[name] = (val, ty)
+        self._arm_values[name] = val
 
     def _emit_match(self, expr: rast.Match) -> ir.Value:
         """Emit a match expression.

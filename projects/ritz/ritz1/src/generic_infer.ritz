@@ -257,9 +257,8 @@ fn gi_find_method(m: *Module, recv: StrView, name_sv: StrView) -> Option<GiMetho
 # name (`Option$T` on `Vec$u8` is `Option$u8`); a template receiver inside
 # a generic fn (`Vec$T`) keeps its `$T`, which specialisation substitutes.
 fn gi_method_type(mono: *MonoCtx, m: *Module, e: *Expr) -> Option<GiType>
-    let base: GiType = gi_type_of(mono, m, e.left)?
-    let recv: StrView = gi_struct_of(base)
-    if recv.ptr == null
+    let recv: StrView = gi_receiver_of(mono, m, e.left)
+    if recv.ptr == null or recv.len <= 0
         return None
     let md: GiMethod = gi_find_method(m, recv, e.ident)?
     let f: *FnDef = md.f
@@ -285,6 +284,18 @@ fn gi_method_type(mono: *MonoCtx, m: *Module, e: *Expr) -> Option<GiType>
         return gi_ptr_type(f.return_type, rname, primitive_type_from_name(rname))
     None
 
+# The struct whose method `left.f(..)` calls: the one `left` is or points at,
+# or for a static method `T.f(..)` of a plain struct, `T`.  Empty for none.
+fn gi_receiver_of(mono: *MonoCtx, m: *Module, left: *Expr) -> StrView
+    match gi_type_of(mono, m, left)
+        Some(t) => return gi_struct_of(t)
+        None => pass
+    if left == null or left.kind != ExprKind.Ident or gi_find_local(left.ident).is_some()
+        return strview_empty()
+    if find_concrete_struct(m, left.ident) == null
+        return strview_empty()
+    left.ident
+
 # The struct a value of type t is, or points at (one level): its name, or null.
 fn gi_struct_of(t: GiType) -> StrView
     if t.kind == TypeKind.Struct or (gi_is_ptr_kind(t.kind) and t.pointee == TypeKind.Struct)
@@ -302,16 +313,20 @@ fn gi_member_type(mono: *MonoCtx, m: *Module, e: *Expr) -> Option<GiType>
     var f: *StructField = st.fields
     while f != null
         if f.name.eq(e.ident)
-            if f.field_type == TypeKind.Struct and f.field_type_name.ptr != null
-                return Some(gi_new(TypeKind.Struct, f.field_type_name, TypeKind.Void))
-            if gi_is_prim(f.field_type) == 1
-                return Some(gi_new(f.field_type, strview_empty(), TypeKind.Void))
-            # AGAST #4677: a `p: *T` field (or `@T`, lowered to one): T is
-            # ptr_pointee, a struct T's name field_type_name.
-            if gi_is_ptr_kind(f.field_type) and f.ptr_array == null and f.fn_sig == null
-                return gi_ptr_type(f.field_type, f.field_type_name, f.ptr_pointee)
-            return None
+            return gi_field_type(f)
         f = f.next
+    None
+
+# The type of a concrete struct's field, or of a concrete enum variant's.
+fn gi_field_type(f: *StructField) -> Option<GiType>
+    if f.field_type == TypeKind.Struct and f.field_type_name.ptr != null
+        return Some(gi_new(TypeKind.Struct, f.field_type_name, TypeKind.Void))
+    if gi_is_prim(f.field_type) == 1
+        return Some(gi_new(f.field_type, strview_empty(), TypeKind.Void))
+    # AGAST #4677: a `p: *T` field (or `@T`, lowered to one): T is
+    # ptr_pointee, a struct T's name field_type_name.
+    if gi_is_ptr_kind(f.field_type) and f.ptr_array == null and f.fn_sig == null
+        return gi_ptr_type(f.field_type, f.field_type_name, f.ptr_pointee)
     None
 
 # AGAST #4677: a pointer-kind `k` to `pointee` (a primitive), or to the struct
@@ -341,12 +356,17 @@ fn gi_instance_member_type(mono: *MonoCtx, m: *Module, sn: StrView, e: *Expr) ->
     let f: *StructField = gi_field_named(st, e.ident)
     if f == null
         return None
+    gi_instance_field_type(mono, m, st.type_params, sn.skip(i), f)
+
+# The type of field `f` of a generic template whose params are `tps`, in the
+# instance whose type arguments `suffix` spells (`$Nope`, `$Host$i32`).
+fn gi_instance_field_type(mono: *MonoCtx, m: *Module, tps: *TypeParam, suffix: StrView, f: *StructField) -> Option<GiType>
     if f.field_type != TypeKind.Struct or f.field_type_name.ptr == null
         if gi_is_prim(f.field_type) == 1
             return Some(gi_new(f.field_type, strview_empty(), TypeKind.Void))
         return None
-    let args: Vec<StrView> = mangled_args_of(mono.pctx, m, sn.skip(i), count_type_params(st.type_params))?
-    let tn_sv: StrView = substitute_params_in_mangled(mono, st.type_params, @args, f.field_type_name)
+    let args: Vec<StrView> = mangled_args_of(mono.pctx, m, suffix, count_type_params(tps))?
+    let tn_sv: StrView = substitute_params_in_mangled(mono, tps, @args, f.field_type_name)
     # As a one-argument suffix: "$" + the substituted type's name (AGAST #4915).
     gi_type_from_suffix(strview_join2("$", tn_sv))
 
@@ -458,8 +478,119 @@ fn gi_type_of(mono: *MonoCtx, m: *Module, e: *Expr) -> Option<GiType>
             return gi_index_type(mono, m, e)
         ExprKind.StructLit =>
             return gi_struct_lit_type(m, e)
+        ExprKind.Match =>
+            return gi_match_type(mono, m, e)
         _ => pass
     None
+
+# A match's value, as ritz0's _check_match types it: the first arm that
+# yields a value decides.  An arm that leaves (gi_stmts_leave) says nothing;
+# any other arm without a value is void, and types no value.  An integer
+# literal arm gives way to a later arm's type, as it fits that slot, and is
+# i64 only when every arm is one.  Each arm's body is typed with the names
+# its pattern binds in scope.
+fn gi_match_type(mono: *MonoCtx, m: *Module, e: *Expr) -> Option<GiType>
+    let scrut: Option<GiType> = gi_type_of(mono, m, e.left)
+    var literal_arm: bool = false
+    var arm: *MatchArm = e.args as *MatchArm
+    while arm != null
+        if arm.is_pass != 0 and not gi_stmts_leave(arm.body_stmts)
+            return None
+        if arm.is_pass == 0 and arm.body != null
+            if gi_is_int_literal(arm.body)
+                literal_arm = true
+            else
+                let mark: i64 = gi_list().len()
+                gi_bind_arm(mono, m, scrut, arm)
+                gi_note_block(mono, m, arm.body_stmts)
+                let t: Option<GiType> = gi_type_of(mono, m, arm.body)
+                gi_list().truncate(mark)
+                return match t
+                    Some(v) => if v.kind == TypeKind.Void then None else Some(v)
+                    None => None
+        arm = arm.next
+    if literal_arm
+        return Some(gi_new(TypeKind.I64, strview_empty(), TypeKind.Void))
+    None
+
+# A block leaves without a value when one of its statements is a `return`,
+# `break` or `continue`, or an if / match every branch of which leaves, as
+# ritz0's arm_diverges judges a match arm.
+fn gi_stmts_leave(stmts: *Stmt) -> bool
+    var cur: *Stmt = stmts
+    while cur != null
+        if gi_stmt_leaves(cur)
+            return true
+        cur = cur.next
+    false
+
+fn gi_stmt_leaves(s: *Stmt) -> bool
+    let k: StmtKind = s.kind
+    match k
+        StmtKind.Return | StmtKind.Break | StmtKind.Continue =>
+            return true
+        StmtKind.If =>
+            return s.if_else != null and gi_stmts_leave(s.if_then) and gi_stmts_leave(s.if_else)
+        StmtKind.Match =>
+            return gi_arms_leave(s.if_then as *MatchArm)
+        _ => pass
+    false
+
+fn gi_arms_leave(arms: *MatchArm) -> bool
+    if arms == null
+        return false
+    var arm: *MatchArm = arms
+    while arm != null
+        if arm.is_pass == 0 or not gi_stmts_leave(arm.body_stmts)
+            return false
+        arm = arm.next
+    true
+
+# The names `arm`'s pattern binds, as locals of the arm: a one-payload
+# variant's binding is that payload's type in the scrutinee's enum instance.
+# Any other binding is untyped, so it still hides an earlier local of its
+# name.
+fn gi_bind_arm(mono: *MonoCtx, m: *Module, scrut: Option<GiType>, arm: *MatchArm)
+    let untyped: GiType = gi_new(TypeKind.Void, strview_empty(), TypeKind.Void)
+    if arm.pattern_kind == PAT_IDENT
+        gi_add_local(arm.pattern_name, untyped)
+        return
+    if arm.pattern_kind != PAT_VARIANT
+        return
+    if arm.pattern_bind_count >= 2
+        var b: *TupleName = arm.pattern_binds
+        while b != null
+            gi_add_local(b.name, untyped)
+            b = b.next
+        return
+    if arm.pattern_inner_kind != PAT_IDENT
+        return
+    let t: GiType = match scrut
+        Some(st) => gi_payload_type(mono, m, st, arm.pattern_name).unwrap_or(untyped)
+        None => untyped
+    gi_add_local(arm.pattern_inner_name, t)
+
+# The payload of the one-field variant `variant` of the enum `scrut` is (an
+# instance such as `Result$Host$i32`, or a concrete enum), or None.
+fn gi_payload_type(mono: *MonoCtx, m: *Module, scrut: GiType, variant: StrView) -> Option<GiType>
+    let sn: StrView = gi_struct_of(scrut)
+    if sn.ptr == null or sn.len <= 0
+        return None
+    let dollar: i64 = gi_dollar_index(sn).unwrap_or(sn.len as i32) as i64
+    let base: StrView = sn.take(dollar)
+    let ei: i32 = enum_find(mono.pctx, base)?
+    let vi: i32 = enum_variant_index(mono.pctx, base, variant)?
+    let f: *StructField = enum_variant_fields(mono.pctx, ei, vi)
+    if f == null or f.next != null
+        return None
+    let tps: *TypeParam = generic_enum_params(mono.pctx, ei)
+    if tps == null
+        if dollar != sn.len
+            return None
+        return gi_field_type(f)
+    if dollar == sn.len
+        return None
+    gi_instance_field_type(mono, m, tps, sn.skip(dollar), f)
 
 # AGAST #3064: `D { .. }` is a D, and `Box<i32> { .. }` (parsed as `Box$i32`)
 # a Box$i32, so an un-annotated `let t = D { .. }` binds T in `take(@t)`.  A
@@ -724,12 +855,26 @@ fn gi_walk_stmts(mono: *MonoCtx, m: *Module, s: *Stmt)
         gi_walk_stmt(mono, m, cur)
         cur = cur.next
 
-fn gi_walk_arms(mono: *MonoCtx, m: *Module, arms: *MatchArm)
+# Each arm with the names its pattern binds over `scrut` (null for an if's
+# arms) in scope, and only there.
+fn gi_walk_arms(mono: *MonoCtx, m: *Module, scrut: *Expr, arms: *MatchArm)
+    let st: Option<GiType> = gi_type_of(mono, m, scrut)
     var arm: *MatchArm = arms
     while arm != null
+        let mark: i64 = gi_list().len()
+        gi_bind_arm(mono, m, st, arm)
         gi_walk_stmts(mono, m, arm.body_stmts)
         gi_walk_expr(mono, m, arm.body)
+        gi_list().truncate(mark)
         arm = arm.next
+
+# The lets and vars a block declares at its top level, for its tail value.
+fn gi_note_block(mono: *MonoCtx, m: *Module, stmts: *Stmt)
+    var cur: *Stmt = stmts
+    while cur != null
+        if cur.kind == StmtKind.VarDecl
+            gi_note_decl(mono, m, cur)
+        cur = cur.next
 
 fn gi_note_decl(mono: *MonoCtx, m: *Module, s: *Stmt)
     if s.var_declared_type != TypeKind.Void
@@ -914,7 +1059,7 @@ fn gi_walk_stmt(mono: *MonoCtx, m: *Module, s: *Stmt)
             gi_walk_expr(mono, m, s.var_init)
         StmtKind.Match =>
             gi_walk_expr(mono, m, s.if_cond)
-            gi_walk_arms(mono, m, s.if_then as *MatchArm)
+            gi_walk_arms(mono, m, s.if_cond, s.if_then as *MatchArm)
         _ => pass
 
 # ----------------------------------------------------------------------------
@@ -1220,9 +1365,12 @@ fn gi_walk_expr(mono: *MonoCtx, m: *Module, e: *Expr)
             gi_walk_list(mono, m, e.args)
         ExprKind.ArrayLit =>
             gi_walk_list(mono, m, e.args)
-        ExprKind.Match | ExprKind.If =>
+        ExprKind.Match =>
             gi_walk_expr(mono, m, e.left)
-            gi_walk_arms(mono, m, e.args as *MatchArm)
+            gi_walk_arms(mono, m, e.left, e.args as *MatchArm)
+        ExprKind.If =>
+            gi_walk_expr(mono, m, e.left)
+            gi_walk_arms(mono, m, null, e.args as *MatchArm)
         _ => pass
 
 fn gi_walk_fn(mono: *MonoCtx, m: *Module, f: *FnDef, impl_name_sv: StrView)

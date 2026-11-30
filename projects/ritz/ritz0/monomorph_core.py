@@ -12,6 +12,11 @@ from typing import Dict, List, Set, Tuple
 
 import ritz_ast as rast
 
+# `needs_drop<T>()`: a compile-time `bool`, true when T is move-only
+# (LANGUAGE_SPEC §7.10). Reserved, like sizeof; ritz1 says the same.
+NEEDS_DROP = 'needs_drop'
+NEEDS_DROP_SHAPE = "needs_drop takes one type argument and no arguments: needs_drop<T>()"
+
 
 class GenericInferError(Exception):
     """A generic call whose type args its arguments don't determine (AGAST

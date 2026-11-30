@@ -751,6 +751,40 @@ pub fn main() -> i32
     return DROPS
 """, 1, {}),
 
+    # The same with ritzlib's Result and Option imported, as real code has
+    # them: `?` on an instance (`Result$Tracked_i32`) still types its payload.
+    "try_binding_let_ritzlib_result": ("""\
+import ritzlib.result
+
+fn try_make(id: i32) -> Result<Tracked, i32>
+    if id == 0
+        return Err(9)
+    Ok(make(id))
+
+fn g() -> Result<i32, i32>
+    let t = try_make(1)?
+    Ok(0)
+
+pub fn main() -> i32
+    g()
+    return DROPS
+""", 1, {}),
+
+    "try_binding_let_ritzlib_option": ("""\
+import ritzlib.option
+
+fn try_some(id: i32) -> Option<Tracked>
+    Some(make(id))
+
+fn g() -> Option<i32>
+    let t = try_some(1)?
+    Some(0)
+
+pub fn main() -> i32
+    g()
+    return DROPS
+""", 1, {}),
+
     "try_binding_moves_to_binding": (TRY_MAKE + """\
 fn g() -> Result<i32, i32>
     var t = try_make(1)?
@@ -4049,6 +4083,48 @@ fn build(a: *Allocator) -> i64
         Ok(v) => return v as i64
         Err(e) => return e.len()
 """, 0, 1, 1),
+
+    # A Vec owns its elements: dropping a Vec<String> frees each String's
+    # bytes once. The Vec's own buffer is on the global heap, so only the
+    # three Strings are counted.
+    "vec_of_strings_scope_end": _vec_case("""\
+fn build(a: *Allocator) -> i64
+    var v: Vec<String> = vec_new<String>()
+    for i in 0..3
+        var s: String = string_with_cap_in(a, 8)
+        s.push_str("x")
+        v.push(s)
+    return v.len()
+""", 3, 3, 3),
+
+    # clear and truncate free what they drop; what is left is freed at the
+    # scope end, each exactly once.
+    "vec_of_strings_clear_truncate": _vec_case("""\
+fn build(a: *Allocator) -> i64
+    var v: Vec<String> = vec_new<String>()
+    for i in 0..4
+        v.push(string_with_cap_in(a, 8))
+    v.truncate(3)
+    v.clear()
+    v.push(string_with_cap_in(a, 8))
+    return v.len()
+""", 1, 5, 5),
+
+    # pop and remove_at hand one element out or drop it; set drops the one it
+    # replaces; moving the Vec into a callee drops the rest there.
+    "vec_of_strings_pop_set_move": _vec_case("""\
+fn consume(v: Vec<String>) -> i64
+    return v.len()
+
+fn build(a: *Allocator) -> i64
+    var v: Vec<String> = vec_new<String>()
+    for i in 0..4
+        v.push(string_with_cap_in(a, 8))
+    let top: String = v.pop()
+    v.remove_at(0)
+    v.set(0, string_with_cap_in(a, 8))
+    return consume(v) + top.len()
+""", 2, 5, 5),
 }
 
 # Rows this compiler is known to miss, as {row: AGAST ticket}. A strict

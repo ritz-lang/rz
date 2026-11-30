@@ -1,0 +1,266 @@
+# parse: `/proc` text into values. Reads only the text it is given.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+
+import lib.counters
+
+# What one `/proc/<pid>/stat` line says. `vsize` is bytes; `rss_pages` is
+# pages. The command is the text between the first `(` and the last `)`.
+pub struct StatFile
+    pid: i64
+    comm: String
+    utime: i64
+    stime: i64
+    vsize: i64
+    rss_pages: i64
+
+# Kilobytes from `/proc/meminfo`. `used_kb` prefers MemAvailable.
+pub struct MemInfo
+    total_kb: i64
+    used_kb: i64
+
+# The `cpuN` lines, in file order, and the aggregate `cpu` line when it is
+# present. Without that line, `total` is the sum of the per-CPU lines.
+pub struct ProcStat
+    cpus: Vec<CpuLine>
+    total: CpuTimes
+
+# One row of `/proc/net/dev`: the link and its lifetime traffic.
+pub struct RawLink
+    name: String
+    traffic: Traffic
+
+# The tokens after a stat line's `)`, counting the state as 0.
+const UTIME_TOKEN: i64 = 11
+const STIME_TOKEN: i64 = 12
+const VSIZE_TOKEN: i64 = 20
+const RSS_TOKEN: i64 = 21
+
+# `/proc/stat`'s CPU lines: `cpu` alone is the aggregate, `cpuN` one CPU.
+const CPU_PREFIX: StrView = "cpu"
+# A cpu line has at least user, nice, system and idle.
+const MIN_CPU_COUNTERS: i64 = 4
+
+# `/proc/net/dev`: sixteen counters after `name:`; these four are read.
+const RX_BYTES_COL: i64 = 0
+const RX_PACKETS_COL: i64 = 1
+const TX_BYTES_COL: i64 = 8
+const TX_PACKETS_COL: i64 = 9
+const NET_DEV_MIN_COLS: i64 = 10
+
+# The most counters one line yields to `read_counts`.
+const MAX_COUNTS: i64 = 16
+
+# The leading integers of a line.
+struct Counts
+    vals: [16]i64
+    n: i64
+
+fn is_ws(c: u8) -> bool
+    c == ' ' or c == '\t' or c == '\n' or c == '\r'
+
+fn skip_ws(text: StrView) -> StrView
+    var n: i64 = 0
+    while n < text.len and is_ws(text.get(n))
+        n += 1
+    text.skip(n)
+
+fn token_len(text: StrView) -> i64
+    var n: i64 = 0
+    while n < text.len and not is_ws(text.get(n))
+        n += 1
+    n
+
+# The whitespace-separated token at `index`, or empty when the line is shorter.
+fn nth_token(text: StrView, index: i64) -> StrView
+    var rest = skip_ws(text)
+    for _ in 0..index
+        let n = token_len(rest)
+        if n == 0
+            return rest.take(0)
+        rest = skip_ws(rest.skip(n))
+    rest.take(token_len(rest))
+
+# The next line of `rest`, without its newline, and `rest` moved past it.
+# None once `rest` is empty.
+fn next_line(rest: @&StrView) -> Option<StrView>
+    if rest.len == 0
+        return None
+    let nl = rest.find_byte('\n')
+    let line = rest.take(nl)
+    *rest = if nl >= rest.len then rest.skip(rest.len) else rest.skip(nl + 1)
+    Some(line)
+
+# The integers that lead `text`, up to MAX_COUNTS, stopping at the first
+# token that is not a decimal number.
+fn read_counts(text: StrView) -> Counts
+    var counts = Counts { vals: [0; 16], n: 0 }
+    var cur = skip_ws(text)
+    while counts.n < MAX_COUNTS
+        let parts = cur.split_digits()
+        if parts.before.len == 0
+            return counts
+        match parts.before.parse_i64()
+            None => return counts
+            Some(v) =>
+                counts.vals[counts.n] = v
+                counts.n += 1
+        cur = skip_ws(parts.after)
+    counts
+
+fn stat_field(tail: StrView, token: i64) -> Option<i64>
+    nth_token(tail, token).parse_i64()
+
+# `/proc/<pid>/stat`. None when the parentheses or a field it reads is missing.
+pub fn parse_stat(text: StrView) -> Option<StatFile>
+    let open = text.find_byte('(')
+    let close = text.rfind(")")
+    if open >= text.len or close >= text.len or close <= open
+        return None
+    let pid = text.take(open).trim().parse_i64()?
+    let tail = text.skip(close + 1)
+    let utime = stat_field(tail, UTIME_TOKEN)?
+    let stime = stat_field(tail, STIME_TOKEN)?
+    let vsize = stat_field(tail, VSIZE_TOKEN)?
+    let rss = stat_field(tail, RSS_TOKEN)?
+    Some(StatFile {
+        pid: pid,
+        comm: string_from(text.slice(open + 1, close)),
+        utime: utime,
+        stime: stime,
+        vsize: vsize,
+        rss_pages: rss,
+    })
+
+# The number after `key:` on `line`, or None when the line has another key.
+fn key_amount(line: StrView, key: StrView) -> Option<i64>
+    if line.len <= key.len or not line.starts_with(key) or line.get(key.len) != ':'
+        return None
+    let amount = skip_ws(line.skip(key.len + 1)).split_digits().before
+    if amount.len == 0
+        return None
+    amount.parse_i64()
+
+fn floor_sub(total: i64, spare: i64) -> i64
+    if spare > total
+        return 0
+    total - spare
+
+# `/proc/meminfo`. None without MemTotal. Used is total minus MemAvailable when
+# that line exists, otherwise total minus free, buffers and cached.
+pub fn parse_meminfo(text: StrView) -> Option<MemInfo>
+    var total: Option<i64> = None
+    var avail: Option<i64> = None
+    var free: i64 = 0
+    var buffers: i64 = 0
+    var cached: i64 = 0
+    var rest = text
+    loop
+        let line = match next_line(@&rest)
+            Some(l) => l.trim()
+            None => break
+        match key_amount(line, "MemTotal")
+            Some(n) => total = Some(n)
+            None => pass
+        match key_amount(line, "MemAvailable")
+            Some(n) => avail = Some(n)
+            None => pass
+        free = key_amount(line, "MemFree").unwrap_or(free)
+        buffers = key_amount(line, "Buffers").unwrap_or(buffers)
+        cached = key_amount(line, "Cached").unwrap_or(cached)
+    let total_kb = total?
+    let used = match avail
+        Some(a) => floor_sub(total_kb, a)
+        None => floor_sub(total_kb, free + buffers + cached)
+    Some(MemInfo { total_kb: total_kb, used_kb: used })
+
+fn parse_times(text: StrView) -> Option<CpuTimes>
+    let c = read_counts(text)
+    if c.n < MIN_CPU_COUNTERS
+        return None
+    Some(CpuTimes {
+        user: c.vals[0],
+        nice: c.vals[1],
+        system: c.vals[2],
+        idle: c.vals[3],
+        iowait: c.vals[4],
+        irq: c.vals[5],
+        softirq: c.vals[6],
+        steal: c.vals[7],
+    })
+
+enum CpuKind
+    Aggregate
+    Core
+    Other
+
+fn classify_cpu(line: StrView) -> CpuKind
+    if not line.starts_with(CPU_PREFIX) or line.len == CPU_PREFIX.len
+        return CpuKind.Other
+    let c0 = line.get(CPU_PREFIX.len)
+    if c0 == ' ' or c0 == '\t'
+        return CpuKind.Aggregate
+    if c0 >= '0' and c0 <= '9'
+        return CpuKind.Core
+    CpuKind.Other
+
+# One `cpuN` line, or None when its id or counters do not parse.
+fn core_line(line: StrView) -> Option<CpuLine>
+    let parts = line.skip(CPU_PREFIX.len).split_digits()
+    let id = parts.before.parse_i64()?
+    let times = parse_times(parts.after)?
+    Some(CpuLine { id: id, times: times })
+
+# `/proc/stat`. Lines that are not `cpu` or `cpuN` are ignored. A `cpuN` line
+# keeps the id in its name, so `cpu10` is one CPU and not also `cpu1`.
+pub fn parse_proc_stat(text: StrView) -> ProcStat
+    var cpus: Vec<CpuLine> = vec_new<CpuLine>()
+    var aggregate: Option<CpuTimes> = None
+    var summed = CpuTimes.zero()
+    var rest = text
+    loop
+        let line = match next_line(@&rest)
+            Some(l) => l.trim()
+            None => break
+        match classify_cpu(line)
+            CpuKind.Aggregate =>
+                match parse_times(line.skip(CPU_PREFIX.len))
+                    Some(times) => aggregate = Some(times)
+                    None => pass
+            CpuKind.Core =>
+                match core_line(line)
+                    Some(cpu) =>
+                        summed = summed.plus(@cpu.times)
+                        cpus.push(cpu)
+                    None => pass
+            CpuKind.Other => pass
+    ProcStat { cpus: cpus, total: aggregate.unwrap_or(summed) }
+
+# `/proc/net/dev`. A line without `:` is a header, and one with fewer than
+# NET_DEV_MIN_COLS counters after the name is skipped.
+pub fn parse_net_dev(text: StrView) -> Vec<RawLink>
+    var links: Vec<RawLink> = vec_new<RawLink>()
+    var rest = text
+    loop
+        let line = match next_line(@&rest)
+            Some(l) => l
+            None => break
+        let colon = line.find_byte(':')
+        if colon >= line.len
+            continue
+        let name = line.take(colon).trim()
+        let c = read_counts(line.skip(colon + 1))
+        if name.len == 0 or c.n < NET_DEV_MIN_COLS
+            continue
+        links.push(RawLink {
+            name: string_from(name),
+            traffic: Traffic {
+                rx_bytes: c.vals[RX_BYTES_COL],
+                rx_packets: c.vals[RX_PACKETS_COL],
+                tx_bytes: c.vals[TX_BYTES_COL],
+                tx_packets: c.vals[TX_PACKETS_COL],
+            },
+        })
+    links

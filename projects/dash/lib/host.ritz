@@ -1,0 +1,132 @@
+# host: the Linux monitor. Two samples of /proc make a View; a View makes a
+# screen.
+import ritzlib.cmp { Ord, Ordering, cmp_i64 }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.hashmap { HashMapI64, hashmap_i64_with_cap }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.sort { sort }
+import ritzlib.string { string_from }
+import ritzlib.strview { StrView }
+
+import lib.counters
+import lib.grid
+import lib.monitor
+import lib.sample
+import lib.screen
+import lib.view
+
+# The host's screens. Holds the last sample, which the next is compared with.
+pub struct HostMonitor
+    last: Sample
+
+impl HostMonitor
+    # A monitor whose first interval starts now. Err when /proc cannot be read.
+    pub fn new() -> Result<HostMonitor, SampleError>
+        let first = sample_host()?
+        Ok(HostMonitor { last: first })
+
+impl Monitor for HostMonitor
+    fn opening(self: @HostMonitor, size: Size) -> Frame
+        let view = view_between(@self.last, @self.last)
+        render(@view, size)
+
+    fn next_frame(self: @&HostMonitor, size: Size) -> Result<Frame, SampleError>
+        let next = sample_host()?
+        let view = view_between(@self.last, @next)
+        self.last = next
+        Ok(render(@view, size))
+
+# Where one process sorts: by interval CPU, then resident memory, both
+# descending. `index` is its place in the sample.
+struct Rank
+    index: i64
+    cpu_milli: i64
+    rss_bytes: i64
+
+impl Ord for Rank
+    fn compare(self: @Rank, other: @Rank) -> Ordering
+        match cmp_i64(other.cpu_milli, self.cpu_milli)
+            Ordering.Equal => cmp_i64(other.rss_bytes, self.rss_bytes)
+            Ordering.Less => Ordering.Less
+            Ordering.Greater => Ordering.Greater
+
+# Gauges, memory, processes and links for the interval from `prev` to `next`.
+# A CPU, process or link `prev` lacks, or a counter that went backwards, has
+# a zero delta. Processes are ordered by interval CPU, then resident memory.
+pub fn view_between(prev: @Sample, next: @Sample) -> View
+    View {
+        gauges: gauges_between(prev, next),
+        mem_used_kb: next.mem_used_kb,
+        mem_total_kb: next.mem_total_kb,
+        procs: procs_between(prev, next),
+        links: links_between(prev, next),
+    }
+
+fn gauges_between(prev: @Sample, next: @Sample) -> Vec<Gauge>
+    var gauges: Vec<Gauge> = vec_new<Gauge>()
+    for i in 0..next.cpus.len()
+        let line = next.cpus[i]
+        let before = match find_cpu(prev, line.id)
+            Some(at) => prev.cpus[at].times
+            None => CpuTimes.zero()
+        let milli = line.times.busy_milli_since(@before)
+        gauges.push(Gauge { label: cpu_label(line.id), milli: milli })
+    gauges
+
+fn procs_between(prev: @Sample, next: @Sample) -> Vec<ProcRow>
+    var before = hashmap_i64_with_cap(prev.procs.len() * 2)
+    for i in 0..prev.procs.len()
+        before.insert(prev.procs[i].pid, i)
+    let span = next.total.total_since(@prev.total)
+    var ranks: Vec<Rank> = vec_new<Rank>()
+    for i in 0..next.procs.len()
+        let ticks = proc_ticks(prev, @before, @next.procs[i])
+        ranks.push(Rank {
+            index: i,
+            cpu_milli: thousandths(ticks, span),
+            rss_bytes: pages_to_bytes(next.procs[i].rss_pages),
+        })
+    sort(@&ranks)
+    var rows: Vec<ProcRow> = vec_new<ProcRow>()
+    for k in 0..ranks.len()
+        let r = ranks[k]
+        rows.push(ProcRow {
+            pid: next.procs[r.index].pid,
+            name: string_from(next.procs[r.index].name.as_view()),
+            cpu_milli: r.cpu_milli,
+            rss_bytes: r.rss_bytes,
+        })
+    rows
+
+# Jiffies `proc` ran since `prev`; 0 when it is new there or went back.
+fn proc_ticks(prev: @Sample, before: @HashMapI64, proc: @ProcSnap) -> i64
+    match before.get(proc.pid)
+        Some(at) => counter_delta(prev.procs[at].cpu_ticks(), proc.cpu_ticks())
+        None => 0
+
+fn links_between(prev: @Sample, next: @Sample) -> Vec<LinkRow>
+    var links: Vec<LinkRow> = vec_new<LinkRow>()
+    for i in 0..next.links.len()
+        let link = @next.links[i]
+        let moved = match find_link(prev, link.name.as_view())
+            Some(at) => link.traffic.since(@prev.links[at].traffic)
+            None => Traffic.zero()
+        links.push(LinkRow {
+            name: string_from(link.name.as_view()),
+            addrs: link.addrs.clone(),
+            traffic: moved,
+        })
+    links
+
+fn find_cpu(sample: @Sample, id: i64) -> Option<i64>
+    for i in 0..sample.cpus.len()
+        if sample.cpus[i].id == id
+            return Some(i)
+    None
+
+fn find_link(sample: @Sample, name: StrView) -> Option<i64>
+    for i in 0..sample.links.len()
+        if sample.links[i].name.as_view().eq(name)
+            return Some(i)
+    None

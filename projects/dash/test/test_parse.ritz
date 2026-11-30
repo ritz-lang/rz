@@ -1,0 +1,123 @@
+# test/test_parse.ritz - counters and /proc text.
+import ritzlib.option { Option }
+import ritzlib.string { string_from }
+import ritzlib.strview { StrView }
+
+import lib.counters
+import lib.parse
+
+fn ticks(user: i64, idle: i64) -> CpuTimes
+    CpuTimes { user: user, nice: 0, system: 0, idle: idle, iowait: 0, irq: 0, softirq: 0, steal: 0 }
+
+[[test]]
+fn test_busy_milli_since_is_idle_full_and_half() -> i32
+    let start = ticks(0, 0)
+    assert ticks(0, 100).busy_milli_since(@start) == 0, "all idle is an empty gauge"
+    assert ticks(100, 0).busy_milli_since(@start) == 1000, "all user time is a full gauge"
+    assert ticks(50, 50).busy_milli_since(@start) == 500, "half user and half idle is half"
+    let later = ticks(40, 10)
+    assert ticks(1, 10).busy_milli_since(@later) == 0, "a counter that went backwards is idle"
+    assert ticks(100, 0).total_since(@start) == 100, "user jiffies"
+    assert ticks(1, 10).total_since(@later) == 0, "a reset has no interval"
+    0
+
+[[test]]
+fn test_thousandths_and_deltas() -> i32
+    assert thousandths(1, 2) == 500, "one half"
+    assert thousandths(5, 0) == 0, "no time passed"
+    assert thousandths(3, 2) == 1000, "a part past the whole is all of it"
+    assert counter_delta(1000, 1600) == 600, "bytes since the last sample"
+    assert counter_delta(50, 10) == 0, "a reset shows no traffic"
+    let before = Traffic { rx_bytes: 1000, rx_packets: 10, tx_bytes: 2000, tx_packets: 20 }
+    let after = Traffic { rx_bytes: 1600, rx_packets: 15, tx_bytes: 1, tx_packets: 21 }
+    let moved = after.since(@before)
+    assert moved.rx_bytes == 600, "rx bytes"
+    assert moved.rx_packets == 5, "rx packets"
+    assert moved.tx_bytes == 0, "a counter that went back is 0"
+    assert moved.tx_packets == 1, "tx packets"
+    0
+
+[[test]]
+fn test_pages_to_bytes_bounds() -> i32
+    assert pages_to_bytes(12) == 12 * 4096, "pages times 4096"
+    assert pages_to_bytes(0) == 0, "no pages"
+    assert pages_to_bytes(-3) == 0, "a negative count"
+    assert pages_to_bytes(MAX_PAGES) == MAX_PAGES * 4096, "the largest that fits"
+    assert pages_to_bytes(MAX_PAGES + 1) == 0, "one past it would overflow"
+    let label = cpu_label(10)
+    assert label.as_view().eq("cpu10"), "cpu label"
+    0
+
+[[test]]
+fn test_parse_stat_reads_comm_utime_and_rss_not_the_gaps() -> i32
+    let line = "1 (my (odd) worker) S 0 0 0 0 0 0 0 0 0 0 10 5 0 0 0 0 1 0 0 999999999 12"
+    match parse_stat(line)
+        None =>
+            assert false, "a stat line parses"
+        Some(st) =>
+            assert st.pid == 1, "pid"
+            assert st.comm.as_view().eq("my (odd) worker"), "comm runs to the last )"
+            assert st.utime == 10, "utime is field 14"
+            assert st.stime == 5, "stime is field 15"
+            assert st.vsize == 999999999, "vsize is kept apart from rss"
+            assert st.rss_pages == 12, "rss is the page count"
+    assert parse_stat("no parens").is_none(), "comm is in parentheses"
+    assert parse_stat("x (a) S 0").is_none(), "the pid is a number"
+    assert parse_stat("1 (a) S 0 0 0").is_none(), "a short line has no utime"
+    0
+
+[[test]]
+fn test_parse_meminfo_prefers_available() -> i32
+    match parse_meminfo("MemTotal: 1000 kB\nMemFree: 10 kB\nMemAvailable: 400 kB\n")
+        None =>
+            assert false, "meminfo parses"
+        Some(info) =>
+            assert info.total_kb == 1000, "total"
+            assert info.used_kb == 1000 - 400, "total minus available"
+    match parse_meminfo("MemTotal: 1000 kB\nMemFree: 200 kB\nBuffers: 50 kB\nCached: 50 kB\n")
+        None =>
+            assert false, "meminfo without available parses"
+        Some(info) =>
+            assert info.used_kb == 1000 - 200 - 50 - 50, "total minus free, buffers and cached"
+    match parse_meminfo("MemTotal: 100 kB\nMemAvailable: 500 kB")
+        Some(info) =>
+            assert info.used_kb == 0, "available above total clamps at zero"
+        None =>
+            assert false, "a last line with no newline parses"
+    assert parse_meminfo("MemFree: 1 kB\n").is_none(), "MemTotal is required"
+    assert parse_meminfo("").is_none(), "empty text"
+    0
+
+[[test]]
+fn test_parse_proc_stat_keeps_cpu10_distinct() -> i32
+    let text = "intr 1\ncpu  1 0 0 1 0 0 0 0\ncpu0 1 0 0 1 0 0 0 0\ncpu10 2 0 0 2 0 0 0 0\n"
+    let stat = parse_proc_stat(text)
+    assert stat.cpus.len() == 2, "two cpu ids"
+    assert stat.cpus[0].id == 0, "cpu0"
+    assert stat.cpus[1].id == 10, "cpu10 is not cpu1"
+    assert stat.total.user == 1, "the aggregate line"
+    let summed = parse_proc_stat("cpu0 2 0 0 3 0 0 0 0\ncpu1 4 0 0 5 0 0 0 0\ncpuX 9\ncpu2 1 1\n")
+    assert summed.cpus.len() == 2, "cpuX and a short line are skipped"
+    assert summed.total.user == 6, "without an aggregate line the total is the sum"
+    assert summed.total.idle == 8, "idle sums too"
+    0
+
+[[test]]
+fn test_parse_net_dev_reads_rx_and_tx_columns() -> i32
+    let header = "Inter-| Receive\n face |bytes packets\n"
+    let lo = " lo: 1000 10 0 0 0 0 0 0 2000 20 0 0 0 0 0 0\n"
+    let eth = "eth0: 5 1 0 0 0 0 0 0 6 2 0 0 0 0 0 0\n"
+    let bad = "short: 1 2 3\nno colon\n: 1 2 3 4 5 6 7 8 9 10\n"
+    var text = string_from(header)
+    text.push_str(lo)
+    text.push_str(eth)
+    text.push_str(bad)
+    let links = parse_net_dev(text.as_view())
+    assert links.len() == 2, "short, nameless and headerless lines are skipped"
+    assert links[0].name.as_view().eq("lo"), "lo"
+    assert links[0].traffic.rx_bytes == 1000, "rx bytes"
+    assert links[0].traffic.rx_packets == 10, "rx packets"
+    assert links[0].traffic.tx_bytes == 2000, "tx bytes"
+    assert links[0].traffic.tx_packets == 20, "tx packets"
+    assert links[1].name.as_view().eq("eth0"), "eth0"
+    0

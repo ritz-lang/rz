@@ -35,6 +35,7 @@ import dataclasses
 import ritz_ast as rast
 from typed import Typed, typed_of, type_bodies
 from monomorph_core import (  # noqa: F401 -- re-exported: monomorph's public names
+    NEEDS_DROP,
     GenericInferError, InstantiationRecursionError, MAX_INSTANCE_DEPTH,
     TypeSubstitution, bind_type_params, map_child_nodes, mangle_generic_name,
     mangle_type_name, note_instance_display, resolve_alias_in, type_aliases)
@@ -444,6 +445,11 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
             self._visit_expr(expr.func)
             for arg in expr.args:
                 self._visit_expr(arg)
+            # needs_drop<Vec<i32>>() may be Vec<i32>'s only use: its Drop
+            # impl is instantiated with it, or nothing says Vec<i32> drops.
+            if isinstance(expr.func, rast.Ident) and expr.func.name == NEEDS_DROP:
+                for ty in expr.type_args:
+                    self._visit_type(ty)
             # Check for generic function call
             if expr.type_args and isinstance(expr.func, rast.Ident):
                 fn_name = expr.func.name
@@ -1315,6 +1321,11 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
                         concrete_type = subst.apply(
                             rast.NamedType(expr.args[0].span, type_param_name, []))
                         new_args = [rast.TypeExpr(expr.args[0].span, concrete_type)]
+
+            # needs_drop<T>() answers for the instance's T (§7.10).
+            if isinstance(expr.func, rast.Ident) and expr.func.name == NEEDS_DROP:
+                return rast.Call(expr.span, new_func, new_args,
+                                 type_args=[subst.apply(t) for t in expr.type_args])
 
             # If this is a generic call, rewrite to use mangled name
             if expr.type_args and isinstance(expr.func, rast.Ident):

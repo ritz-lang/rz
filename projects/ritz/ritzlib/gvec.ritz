@@ -2,7 +2,9 @@
 #
 # Vec<T> provides a growable array for any type T.
 # - Dynamic sizing with automatic growth
-# - Ownership semantics: one owner, automatic cleanup via Drop trait
+# - Ownership semantics: one owner, automatic cleanup via Drop trait. A Vec
+#   owns its elements: dropping it, `clear`, `truncate` and `set` drop the
+#   elements they discard
 # - Heap allocation via malloc/realloc/free
 # - Generic via monomorphization
 #
@@ -40,19 +42,14 @@ struct Vec<T>
 # Drop trait implementation for automatic cleanup
 # ============================================================================
 
-# The buffer is freed when the owning binding goes out of scope, is
-# reassigned, or is moved into a callee that drops it (AGAST #2159, #1854).
-# Don't call Vec.deinit on an owned Vec: it would free the buffer a second
-# time (and don't name that manual helper `drop` either: ritz0 treats `drop`
-# as the RAII hook, AGAST #4445).
+# The elements are dropped, in index order, and then the buffer is freed,
+# when the owning binding goes out of scope, is reassigned, or is moved into a
+# callee that drops it (LANGUAGE_SPEC §13.6). Don't call Vec.deinit on an
+# owned Vec: it would release everything a second time (and don't name that
+# manual helper `drop` either: ritz0 treats `drop` as the RAII hook).
 impl<T> Drop for Vec<T>
     fn drop(self: @&Vec<T>)
-        # A zero-size element's data is VEC_ZST_DANGLING, not an allocation.
-        if self.data != null and sizeof(T) != 0
-            free(self.data as *u8)
-        self.data = null
-        self.len = 0
-        self.cap = 0
+        self.release()
 
 # ============================================================================
 # Constructors (these stay free: they build a value, they don't take one)
@@ -147,14 +144,29 @@ const VEC_ZST_DANGLING: i64 = 1
 # impl above owns that name (#3614), so the manual release is `deinit`.
 
 impl<T> Vec<T>
-    # Drop (free) the Vec - prefer automatic Drop via scope exit.
+    # Drop the elements and free the buffer, leaving an empty Vec: for a Vec
+    # held in raw memory, which nothing drops. An owned Vec drops itself.
     pub fn deinit(self: @&Vec<T>)
+        self.release()
+
+    # Drop every element, free the buffer and leave the Vec empty.
+    fn release(self: @&Vec<T>)
+        self.drop_from(0)
         # A zero-size element's data is VEC_ZST_DANGLING, not an allocation.
         if self.data != null and sizeof(T) != 0
             free(self.data as *u8)
         self.data = null
-        self.len = 0
         self.cap = 0
+
+    # Drop the elements at n..len, in index order, and leave len at n. Each
+    # is moved out of its slot, so its own drop runs at the end of the loop
+    # body. A copy T has nothing to drop, and the loop is skipped.
+    fn drop_from(self: @&Vec<T>, n: i64)
+        let stop: i64 = self.len
+        self.len = n
+        if needs_drop<T>()
+            for i in n..stop
+                let gone: T = ptr_read<T>(self.data + i)
 
     # Check if Vec is valid (non-null or empty).
     pub fn valid(self: @Vec<T>) -> bool
@@ -229,8 +241,10 @@ impl<T> Vec<T>
         self.len = self.len - 1
         return ptr_read<T>(self.data + self.len)
 
-    # Get an element by index.
-    # Returns the element. Caller must ensure index is valid!
+    # A copy of the element at idx, which must be in 0..len (unchecked). Only
+    # for a copy T: for a move-only one the copy would be a second owner, so
+    # it is refused ("cannot move out of a reference"); borrow `@v[i]`, or
+    # take the element out with `replace`, `remove` or `pop`.
     pub fn get(self: @Vec<T>, idx: i64) -> T
         return *(self.data + idx)
 
@@ -240,13 +254,15 @@ impl<T> Vec<T>
     pub fn get_ptr(self: @&Vec<T>, idx: i64) -> *T
         return self.data + idx
 
-    # Set the element at idx, which must be in 0..len.  An index outside it is
-    # a bug in the caller, not a status to return: like `m[k]` on a missing
-    # key (LANGUAGE_SPEC §7.8), it ends the program with status 101.
+    # Set the element at idx, which must be in 0..len, dropping the element
+    # it replaces.  An index outside it is a bug in the caller, not a status
+    # to return: like `m[k]` on a missing key (LANGUAGE_SPEC §7.8), it ends
+    # the program with status 101.
     pub fn set(self: @&Vec<T>, idx: i64, item: T)
         if idx < 0 or idx >= self.len
             let msg: StrView = "Vec.set: index out of range"
             ritz_platform_fatal(msg.ptr, msg.len, 101)
+        let gone: T = ptr_read<T>(self.data + idx)
         *(self.data + idx) = item
 
     # Store item at idx, which must be in 0..len, and return the element it
@@ -261,9 +277,9 @@ impl<T> Vec<T>
         *(self.data + idx) = item
         return old
 
-    # Clear all elements (keeps capacity).
+    # Drop every element, keeping the capacity.
     pub fn clear(self: @&Vec<T>)
-        self.len = 0
+        self.drop_from(0)
 
     # Insert `item` at `idx`, shifting the elements at and after it up one
     # place. `idx` may be `len` (an append) and must be in 0..=len; outside it
@@ -314,19 +330,21 @@ impl<T> Vec<T>
             i = i + 1
         self.len = self.len - 1
 
-    # Keep the first `n` elements, dropping the rest from the logical length
-    # (capacity stays).  `n` past the end or negative leaves len at [0, len].
+    # Keep the first `n` elements and drop the rest (capacity stays).  A
+    # negative `n` drops every element; `n` at or past len drops none.
     pub fn truncate(self: @&Vec<T>, n: i64)
         if n < 0
-            self.len = 0
+            self.drop_from(0)
         else if n < self.len
-            self.len = n
+            self.drop_from(n)
 
-    # Get the first element. Caller must ensure vec is not empty!
+    # A copy of the first element; the Vec must not be empty (unchecked). For
+    # a copy T only, as `get` is.
     pub fn first(self: @Vec<T>) -> T
         return *(self.data)
 
-    # Get the last element. Caller must ensure vec is not empty!
+    # A copy of the last element; the Vec must not be empty (unchecked). For
+    # a copy T only, as `get` is.
     pub fn last(self: @Vec<T>) -> T
         return *(self.data + self.len - 1)
 
@@ -346,9 +364,9 @@ impl<T> Vec<T>
     pub fn as_view(self: @Vec<T>) -> StrView
         return StrView { ptr: self.data as *u8, len: self.len * sizeof(T) }
 
-    # Create a new Vec from a slice of this Vec [start:end).
-    # Returns a new Vec containing copies of elements from start to end
-    # (exclusive).
+    # A new Vec holding copies of the elements in [start, end), clamped to
+    # 0..len. For a copy T only, as `get` is: a move-only element would have
+    # two owners.
     pub fn slice(self: @Vec<T>, start: i64, end: i64) -> Vec<T>
         # Clamp bounds
         var s: i64 = start
@@ -370,14 +388,10 @@ impl<T> Vec<T>
 
         return result
 
-    # Create a new Vec holding a copy of every element; `v.clone()` via UFCS.
+    # A new Vec holding a copy of every element; `v.clone()` via UFCS.
     # The copy owns its own buffer (cap == len), so pushing to or writing
-    # either Vec leaves the other alone.
-    #
-    # SHALLOW: elements are copied bit for bit, as Vec.slice does. For a T
-    # that owns heap memory (String, Vec<U>, a struct holding one) both Vecs
-    # then point at the same allocations, and dropping both frees them twice.
-    # Clone such elements one by one instead.
+    # either Vec leaves the other alone. For a copy T only, as `slice` is: a
+    # Vec of a move-only T is cloned element by element.
     pub fn clone(self: @Vec<T>) -> Vec<T>
         return self.slice(0, self.len)
 
@@ -404,15 +418,15 @@ impl<T> Vec<T>
     pub fn push_view(self: @&Vec<T>, sv: StrView) -> bool
         return self.push_bytes(sv.ptr as *T, sv.len)
 
-    # Swap two elements at indices i and j.
-    # Returns true on success, false if either index is out of bounds.
+    # Swap the elements at indices i and j; false if either is out of bounds.
+    # The elements move, so a move-only T swaps too.
     pub fn swap(self: @&Vec<T>, i: i64, j: i64) -> bool
         if i < 0 or i >= self.len or j < 0 or j >= self.len
             return false
         if i == j
             return true
-        let tmp: T = *(self.data + i)
-        *(self.data + i) = *(self.data + j)
+        let tmp: T = ptr_read<T>(self.data + i)
+        *(self.data + i) = ptr_read<T>(self.data + j)
         *(self.data + j) = tmp
         return true
 

@@ -50,6 +50,10 @@ terminal that runs each line as `/bin/rzsh -c` (`src/session/`, `src/boot.ritz`)
 `projects/indium/tools/test_prism_boot.sh` drives it in QEMU. These images
 need a booted Harland; they do not run on the host.
 
+The host binary `prism_vk` is the Vulkan cube reference (one vertex
+shader, one fragment shader, offscreen readback). It is not the session.
+See [docs/VULKAN.md](docs/VULKAN.md).
+
 ## Usage
 
 ```ritz

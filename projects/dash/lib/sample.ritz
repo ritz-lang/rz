@@ -1,0 +1,145 @@
+# sample: one read of a Linux host's counters, from /proc and SIOCGIFCONF.
+#
+# A process or an address that cannot be read is left out, and so is a row
+# that cannot be stored for lack of memory: the monitor draws what it has.
+# Only the files every frame needs are errors.
+import ritzlib.errno { Errno }
+import ritzlib.fs { DirIter, dir_open, read_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.net_addr { Ipv4Addr }
+import ritzlib.netif { IfAddr, interface_addrs }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.counters
+import lib.monitor
+import lib.parse
+
+const PROC_DIR: StrView = "/proc"
+
+# One process at one instant. `rss_pages` is the resident set, not vsize.
+pub struct ProcSnap
+    pid: i64
+    name: String
+    utime: i64
+    stime: i64
+    rss_pages: i64
+
+impl ProcSnap
+    # Jiffies of user and system time.
+    pub fn cpu_ticks(self: @ProcSnap) -> i64
+        self.utime + self.stime
+
+# One link at one instant: its IPv4 addresses and lifetime traffic.
+pub struct LinkSnap
+    name: String
+    addrs: Vec<Ipv4Addr>
+    traffic: Traffic
+
+# Counters from one moment. Two of these make a View; one alone is no rate.
+pub struct Sample
+    cpus: Vec<CpuLine>
+    total: CpuTimes
+    mem_total_kb: i64
+    mem_used_kb: i64
+    procs: Vec<ProcSnap>
+    links: Vec<LinkSnap>
+
+# A sample from counter text already in hand: `/proc/stat`, `/proc/meminfo`
+# and `/proc/net/dev`. No processes and no addresses: those come from the
+# directory walk and the ioctl. Err(NoCpu) or Err(NoMemory) when the text
+# lacks what every frame draws.
+pub fn sample_from_text(stat: StrView, mem: StrView, net: StrView) -> Result<Sample, SampleError>
+    let parsed = parse_proc_stat(stat)
+    if parsed.cpus.len() == 0
+        return Err(SampleError.NoCpu)
+    let info = match parse_meminfo(mem)
+        Some(i) => i
+        None => return Err(SampleError.NoMemory)
+    var links: Vec<LinkSnap> = vec_new<LinkSnap>()
+    let raw = parse_net_dev(net)
+    for i in 0..raw.len()
+        links.push(LinkSnap {
+            name: string_from(raw[i].name.as_view()),
+            addrs: vec_new<Ipv4Addr>(),
+            traffic: raw[i].traffic,
+        })
+    Ok(Sample {
+        cpus: parsed.cpus,
+        total: parsed.total,
+        mem_total_kb: info.total_kb,
+        mem_used_kb: info.used_kb,
+        procs: vec_new<ProcSnap>(),
+        links: links,
+    })
+
+# The host at this moment: CPUs, memory, processes, links and IPv4 addresses.
+# Err(Unreadable) when `/proc/stat`, `/proc/meminfo` or `/proc/net/dev`
+# cannot be read.
+pub fn sample_host() -> Result<Sample, SampleError>
+    let stat_text = read_proc("/proc/stat")?
+    let mem_text = read_proc("/proc/meminfo")?
+    let net_text = read_proc("/proc/net/dev")?
+    var sample = sample_from_text(stat_text.as_view(), mem_text.as_view(), net_text.as_view())?
+    sample.procs = read_procs()
+    # Without addresses the links still draw, so a failed ioctl is no error.
+    match interface_addrs()
+        Ok(found) => attach_addrs(@&sample.links, @found)
+        Err(_) => pass
+    Ok(sample)
+
+fn read_proc(path: StrView) -> Result<String, SampleError>
+    match read_file(path)
+        Ok(text) => Ok(text)
+        Err(err) => Err(SampleError.Unreadable(err))
+
+# Every process `/proc` lists whose stat file still parses.
+fn read_procs() -> Vec<ProcSnap>
+    var procs: Vec<ProcSnap> = vec_new<ProcSnap>()
+    var dir: DirIter = match dir_open(PROC_DIR)
+        Ok(d) => d
+        Err(_) => return procs
+    var path = string_new()
+    loop
+        let entry = match dir.next_entry()
+            Some(e) => e
+            None => break
+        let pid = match pid_name(entry.name)
+            Some(p) => p
+            None => continue
+        path.clear()
+        path.push_str(PROC_DIR)
+        path.push('/')
+        path.push_i64(pid)
+        path.push_str("/stat")
+        let text = match read_file(path.as_view())
+            Ok(t) => t
+            Err(_) => continue
+        match parse_stat(text.as_view())
+            Some(st) =>
+                procs.push(ProcSnap {
+                    pid: st.pid,
+                    name: st.comm,
+                    utime: st.utime,
+                    stime: st.stime,
+                    rss_pages: st.rss_pages,
+                })
+            None => pass
+    dir.close()
+    procs
+
+# A directory name that is all digits, as a pid.
+fn pid_name(name: StrView) -> Option<i64>
+    let parts = name.split_digits()
+    if parts.before.len == 0 or parts.after.len > 0
+        return None
+    parts.before.parse_i64()
+
+# Each link's addresses from `found`, in the kernel's order.
+fn attach_addrs(links: @&Vec<LinkSnap>, found: @Vec<IfAddr>)
+    for i in 0..links.len()
+        for k in 0..found.len()
+            if found[k].name.as_view().eq(links[i].name.as_view())
+                links[i].addrs.push(found[k].addr)

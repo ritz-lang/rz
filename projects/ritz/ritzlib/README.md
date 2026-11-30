@@ -129,6 +129,7 @@ pub fn main() -> i32
 | `merge3/text.ritz` | `ritzlib.merge3.text` | write merged lines and conflict markers |
 | `net.ritz` | `ritzlib.net` | Networking primitives for TCP/IP communication |
 | `net_addr.ritz` | `ritzlib.net_addr` | IPv4, IPv6, IP and socket address value types and their text forms |
+| `netif.ritz` | `ritzlib.netif` | The IPv4 addresses on this host's network interfaces. |
 | `option.ritz` | `ritzlib.option` | `Option<T>`, a value that may be absent |
 | `os/env.ritz` | `ritzlib.os.env` | Environment variable access (Ritz-native) |
 | `os/user.ritz` | `ritzlib.os.user` | who this process runs as (AGAST #4959) |

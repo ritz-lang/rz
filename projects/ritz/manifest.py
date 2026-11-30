@@ -263,6 +263,13 @@ PACKAGE_SCHEMA = Table(
                             "script": Value(STRING, "Linker script, relative "
                                             "to the package.",
                                             (f"{MANIFEST_PY}::plan_binaries",)),
+                            "libs": Value(STRING_LIST, "Shared libraries to "
+                                          "link by `-l` name (for example "
+                                          "`vulkan`). `rld --hosted` records "
+                                          "no DT_NEEDED, so a non-empty list "
+                                          "links this binary with the system "
+                                          "compiler instead.",
+                                          (f"{MANIFEST_PY}::plan_binaries",)),
                         }, read_by=(f"{MANIFEST_PY}::plan_binaries",)),
                         "asm": Table("Assembly.", {
                             "files": Value(STRING_LIST, "Assembly files to "
@@ -844,6 +851,7 @@ class BinaryConfig:
     bin_sources: list[str] | None = None  # Per-binary source directories
     pic: bool = False            # Generate position-independent code (for PIE executables)
     link_runtime: bool = False   # Link with Ritz runtime (_start that calls main and sys_exit)
+    shared_libs: list[str] = field(default_factory=list)  # -l names; see [bin.NAME.linker] libs
 
     def __post_init__(self):
         if self.asm_files is None:
@@ -1121,6 +1129,7 @@ def plan_binaries(pkg_dir: Path, config: dict) -> BinaryPlan:
             linker_script = None
             if linker_config.get("script"):
                 linker_script = pkg_dir / linker_config["script"]
+            shared_libs = list(linker_config.get("libs", []))
 
             # Parse [bin.NAME.asm] section
             asm_config = nested_config.get("asm", {})
@@ -1161,6 +1170,7 @@ def plan_binaries(pkg_dir: Path, config: dict) -> BinaryPlan:
                 bin_sources=bin_sources,
                 pic=pic,
                 link_runtime=link_runtime,
+                shared_libs=shared_libs,
             ))
     elif "lib" not in config:
         # Default: single binary with package name

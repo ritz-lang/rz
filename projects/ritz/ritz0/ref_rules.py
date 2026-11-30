@@ -85,7 +85,32 @@ def returns_local(name: str) -> str:
 # `@x` of a `let`'s own storage where an `@&T` or `:&` goes: the emitter's wording
 # for `@&x` of one, since both ask for the same thing.
 def let_into_mut(name: str) -> str:
-    return f"cannot borrow `let` binding `{name}` as mutable; declare it `var`"
+    return immutable_into_mut(name, False)
+
+
+# A `let` and a match binding (LANGUAGE_SPEC §8.2) are immutable: a write into
+# one's own storage, or a mutable borrow of it, is refused.  `arm` picks the
+# match binding's wording, whose fix is a `var` to move the value into.
+# ritz1 prints the same words (let_check.ritz, let_error_*).
+def _immutable(name: str, arm: bool) -> tuple:
+    if arm:
+        return f"match binding `{name}`", "move it into a `var` first"
+    return f"`let` binding `{name}`", "declare it `var`"
+
+
+def assign_to_immutable(name: str, arm: bool) -> str:
+    what, fix = _immutable(name, arm)
+    return f"cannot assign to {what}; {fix}"
+
+
+def assign_through_immutable(name: str, arm: bool) -> str:
+    what, fix = _immutable(name, arm)
+    return f"cannot assign through {what}; {fix}"
+
+
+def immutable_into_mut(name: str, arm: bool) -> str:
+    what, fix = _immutable(name, arm)
+    return f"cannot borrow {what} as mutable; {fix}"
 
 
 # A call's by-value result is no place (LARB R9, Aaron's ruling on AGAST #2518):

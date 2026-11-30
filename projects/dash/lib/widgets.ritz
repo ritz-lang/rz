@@ -1,0 +1,154 @@
+# widgets: the palette and the pieces both screens draw with: the title and
+# footer, a bar, a percentage, the memory line and the process table's rows.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import lib.counters
+import lib.grid
+
+# 256-colour palette indexes. Low, mid and high busyness are distinct, and so
+# are memory, addresses and transmit.
+pub const C_TITLE: u8 = 51
+pub const C_LOW: u8 = 46
+pub const C_MID: u8 = 226
+pub const C_HIGH: u8 = 196
+pub const C_MEM: u8 = 201
+pub const C_HEAD: u8 = 39
+pub const C_NAME: u8 = 255
+pub const C_DIM: u8 = 245
+pub const C_ADDR: u8 = 81
+pub const C_TX: u8 = 220
+pub const C_PID: u8 = 117
+
+# Block elements: a filled and an empty bar cell, and the pane divider.
+pub const FULL: u32 = 0x2588
+pub const SHADE: u32 = 0x2591
+pub const DIVIDER: u32 = 0x2502
+
+# Busyness below these thousandths is low, then mid; the rest is high.
+const LOW_BELOW: i64 = 333
+const MID_BELOW: i64 = 700
+
+# A screen at least this tall keeps its last row for the key help.
+const FOOTER_MIN_ROWS: i64 = 8
+
+# The process table's columns.
+pub const PID_COL: i64 = 0
+pub const PID_WIDTH: i64 = 7
+pub const CPU_COL: i64 = 8
+pub const RES_COL: i64 = 15
+pub const COMMAND_COL: i64 = 22
+
+# The pid the table always shows: init.
+const INIT_PID: i64 = 1
+
+# Width of `put_percent`'s text, "100.0%".
+pub const PERCENT_WIDTH: i64 = 6
+
+# The colour of a busyness.
+pub fn level_color(milli: i64) -> u8
+    if milli < LOW_BELOW
+        return C_LOW
+    if milli < MID_BELOW
+        return C_MID
+    C_HIGH
+
+# Cells of a bar `width` wide that are full at `milli`: 0 fills none, MILLI
+# fills all, and the steps between are `milli * width / MILLI`.
+pub fn gauge_fill(milli: i64, width: i64) -> i64
+    if width <= 0 or milli <= 0
+        return 0
+    if milli >= MILLI
+        return width
+    (milli * width) / MILLI
+
+# The title in row 0 and, on a screen of FOOTER_MIN_ROWS or more, the key
+# help in the last row. The rows left between, from row 0: the body.
+pub fn draw_chrome(frame: @&Frame, title_stop: i64) -> i64
+    frame.put_text(0, 0, "dash", title_stop, bold_pen(C_TITLE))
+    if frame.rows() < FOOTER_MIN_ROWS
+        return frame.rows()
+    frame.put_text(frame.rows() - 1, 0, "q quit", title_stop, pen(C_DIM))
+    frame.rows() - 1
+
+# `[`, a bar `width` cells wide filled to `milli` in `fg`, and `]`, from `col`.
+pub fn draw_bar(frame: @&Frame, row: i64, col: i64, width: i64, milli: i64, fg: u8)
+    frame.put(row, col, '[' as u32, pen(C_DIM))
+    let fill = gauge_fill(milli, width)
+    for b in 0..width
+        if b < fill
+            frame.put(row, col + 1 + b, FULL, pen(fg))
+        else
+            frame.put(row, col + 1 + b, SHADE, pen(C_DIM))
+    frame.put(row, col + 1 + width, ']' as u32, pen(C_DIM))
+
+# `milli` as a percentage with one decimal, right-aligned in PERCENT_WIDTH
+# cells: "  7.5%", " 42.0%", "100.0%". Below 0 is 0.0%.
+pub fn put_percent(frame: @&Frame, row: i64, col: i64, milli: i64, fg: u8)
+    var text = string_new()
+    let shown = if milli < 0 then 0 else if milli > MILLI then MILLI else milli
+    let whole = shown / 10
+    if whole < 100
+        text.push(' ')
+    if whole < 10
+        text.push(' ')
+    text.push_i64(whole)
+    text.push('.')
+    text.push_i64(shown % 10)
+    text.push('%')
+    frame.put_text(row, col, text.as_view(), frame.cols(), pen(fg))
+
+# "mem used/total<unit>" in row `row`, then a bar of how full it is when
+# there is room for one.
+pub fn draw_memory(frame: @&Frame, row: i64, stop: i64, used: i64, total: i64, unit: StrView)
+    var text = string_new()
+    text.push_str("mem ")
+    text.push_i64(used)
+    text.push('/')
+    text.push_i64(total)
+    text.push_str(unit)
+    let col = frame.put_text(row, 0, text.as_view(), stop, bold_pen(C_MEM))
+    let room = stop - col - 2
+    if room > 8
+        let milli = thousandths(used, total)
+        draw_bar(frame, row, col, room, milli, level_color(milli))
+
+# `pid` right-aligned in the table's pid column.
+pub fn put_pid(frame: @&Frame, row: i64, pid: i64, stop: i64)
+    var text = string_new()
+    text.push_i64(pid)
+    let pad = PID_WIDTH - text.len()
+    let col = if pad > 0 then PID_COL + pad else PID_COL
+    frame.put_text(row, col, text.as_view(), stop, pen(C_PID))
+
+# A process table's row: what `table_rows` needs to find init.
+pub trait HasPid
+    fn pid(self: @Self) -> i64
+
+# Which of `rows` to draw in `slots` lines, as indexes: the first ones, and
+# init's row in the last slot when it would not otherwise fit, so the
+# command beside pid 1 is always init's.
+pub fn table_rows<T: HasPid>(rows: @Vec<T>, slots: i64) -> Vec<i64>
+    var shown: Vec<i64> = vec_new<i64>()
+    if slots <= 0
+        return shown
+    let fits = if rows.len() < slots then rows.len() else slots
+    match find_init(rows)
+        Some(at) =>
+            if at >= fits
+                for i in 0..fits - 1
+                    shown.push(i)
+                shown.push(at)
+                return shown
+        None => pass
+    for i in 0..fits
+        shown.push(i)
+    shown
+
+fn find_init<T: HasPid>(rows: @Vec<T>) -> Option<i64>
+    for i in 0..rows.len()
+        if rows[i].pid() == INIT_PID
+            return Some(i)
+    None

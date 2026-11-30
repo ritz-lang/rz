@@ -30,7 +30,8 @@ from instance_site import add_notes
 from monomorph import bind_type_params, mangle_generic_name, TypeSubstitution
 from monomorph_core import display_generic_name, instance_display_name
 from name_resolver import (BUILTIN_GENERICS, BUILTIN_VARIANTS, INTRINSICS,
-                           INT_OVERFLOW_PROBES, INT_WRAPPED_INTS, NameResolver)
+                           INT_OVERFLOW_PROBES, INT_WRAPPED_INTS, NEEDS_DROP,
+                           NEEDS_DROP_SHAPE, NameResolver)
 from tail_value import arm_diverges
 from typed import Typed
 from type_queries import FloatLitType, TypeQueriesMixin
@@ -147,6 +148,8 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
         # that a name is a `let` when its current type is one of them. A `var` or
         # pattern binding copies what it infers, or `var d = c` would be `c`'s.
         self._let_types: List[rast.Type] = []
+        # The same for a match binding, immutable as a `let` is (§8.2).
+        self._arm_types: List[rast.Type] = []
         # Bindings of the current fn that definitely hold a reference to a local
         # root (§13.5), by id of the type they hold: (that type, the root's name,
         # how many loops the binding was declared in).
@@ -378,6 +381,7 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
         # Add parameters to scope
         self.lent_locals = {}
         self._let_types = []
+        self._arm_types = []
         self._local_refs = {}
         self._loop_depth = 0
         self._callees = {}
@@ -907,6 +911,12 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
                 elif isinstance(expr.args[0], SIZEOF_VALUE_OPERANDS):
                     self._quiet_type(expr.args[0])
                 return rast.NamedType(expr.span, 'i64', [])
+
+            # needs_drop<T>() -> bool: T is move-only (§7.10).
+            if fn_name == NEEDS_DROP:
+                if expr.args or len(expr.type_args) != 1:
+                    self._error(NEEDS_DROP_SHAPE, expr.span)
+                return rast.NamedType(expr.span, 'bool', [])
 
             # future_poll(f: @&Future) -> bool (LARB R79): `f` is typed and
             # held to an `@&Future` slot like any argument.
@@ -1876,6 +1886,12 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
             if inner_type.name.startswith('Result') or inner_type.name == 'Option':
                 if inner_type.args:
                     return inner_type.args[0]
+            # ritzlib's Result and Option, once monomorphised, are the
+            # instances `Result$T_E` and `Option$T`, with no type args: the
+            # payload is the Ok / Some variant's own field.
+            payload = self._try_instance_payload(inner_type.name)
+            if payload is not None:
+                return payload
 
         return rast.NamedType(expr.span, 'unknown', [])
 
@@ -1887,7 +1903,7 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
             # as the emitter takes it; bound, it shadowed the variant in the
             # arm's body with the scrutinee's type (AGAST #3605).
             if not self._declares_variant(expected_type, pattern.name):
-                self.locals[pattern.name] = copy.copy(expected_type)
+                self.locals[pattern.name] = self._as_arm(expected_type)
         elif isinstance(pattern, rast.VariantPattern):
             # Look up variant - use qualifier if provided, otherwise fall back to lookup
             enum_name = None

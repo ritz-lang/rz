@@ -70,6 +70,8 @@ VEC_METHODS = {
     "remove_at", "first", "last", "as_ptr", "slice", "clone", "push_bytes",
     "push_span", "push_view", "swap", "replace", "find_lines", "as_view",
 }
+# The impl's own helpers behind Drop, deinit, clear and truncate: not API.
+VEC_PRIVATE = {"release", "drop_from"}
 # The operations that were free fns at 60b73372, whose names the twin check
 # below looks for.  Two methods spell a differently named twin: the manual
 # release that was `vec_drop` (the Drop impl owns `drop`, #3614) and the Span
@@ -119,10 +121,14 @@ def test_impl_vec_holds_each_method():
     (one free fn per operation at 60b73372) are gone from the file."""
     path = RITZLIB / "gvec.ritz"
     methods = _impl_methods(path, "Vec")
-    assert set(methods) == VEC_METHODS, (
-        f"impl<T> Vec<T>: missing {sorted(VEC_METHODS - set(methods))}, "
-        f"unexpected {sorted(set(methods) - VEC_METHODS)}")
+    want = VEC_METHODS | VEC_PRIVATE
+    assert set(methods) == want, (
+        f"impl<T> Vec<T>: missing {sorted(want - set(methods))}, "
+        f"unexpected {sorted(set(methods) - want)}")
     for name, fn in sorted(methods.items()):
+        if name in VEC_PRIVATE:
+            assert not fn.is_pub, f"Vec.{name} is a helper, not API"
+            continue
         assert fn.is_pub, f"Vec.{name} must be `pub` (#3418)"
         params = [p.name for p in fn.params]
         assert params and params[0] == "self", f"Vec.{name} takes self"

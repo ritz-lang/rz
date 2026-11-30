@@ -117,7 +117,8 @@ pub fn main(args: Span<StrView>) -> i32
 - **`match`** (§8). A pattern is an integer, `'c'` (on a `u8`) or `"text"` (on
   a `StrView`) literal; an integer `const`; a variant, bare or qualified, with
   its payload bound to names or `_`; `A | B | C` with no bindings; `_`; or a
-  name, which binds everything. An integer or `StrView` scrutinee needs a
+  name, which binds everything. A name a pattern binds is immutable, like a
+  `let`. An integer or `StrView` scrutinee needs a
   catch-all; an enum and a `bool` do not, and a `_` after every variant is an
   "unreachable arm" error. No guards, no ranges, no nested patterns. An
   inline arm (`P => expr`) takes an expression or a plain `=`; a compound
@@ -165,6 +166,7 @@ pub fn main(args: Span<StrView>) -> i32
 | `a reference or pointer doesn't fit a by-value slot` | `f(r)` with `r: @T` | `f(*r)` to copy the referent |
 | ``cannot write through an `@T`: make it `@&T` `` | writing via a read-only borrow | change the parameter to `@&T` |
 | ``cannot assign to `let` binding `x`; declare it `var` `` | | `var` |
+| ``cannot borrow match binding `c` as mutable; move it into a `var` first`` (or ``assign through``) | `Some(c) => c.n += 1` / `c.bump()`: the binding is a copy, the write would be lost | `var m = c` in the arm, or `var c = match ...` |
 | ``use of moved value: `r` `` | a move-only value passed by value, then used | lend it (`@r`), or `r.clone()` if two owners are meant |
 | `cannot move out of a reference` | `*r` of a `Drop` type | borrow, or restructure so the owner hands it over |
 | ``cannot borrow `x` as mutable - `x` is already borrowed as immutable`` | an `@x` still live | read what you need into a local first, or narrow the borrow's block |
