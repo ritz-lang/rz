@@ -1,0 +1,352 @@
+# test/test_tokenize.ritz - the tokenizer's unit tests.
+#
+# The token streams CPython produces for whole files live in
+# test/test_tokenize_corpus.ritz; these tests pin the API and the failure
+# paths directly.
+
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import lib.token { TokenKind, TokenizeError, TokenizeErrorKind }
+import lib.tokenize { MAX_NEST_DEPTH, MAX_INDENT, MAX_PAREN_DEPTH, Tokenizer, tokenizer_new }
+
+const MSG_UNINDENT: StrView = "unindent does not match any outer indentation level"
+const MSG_TABS: StrView = "inconsistent use of tabs and spaces in indentation"
+const MSG_UNTERMINATED: StrView = "unterminated string literal (detected at line 1)"
+const MSG_EOF: StrView = "unexpected EOF in multi-line statement"
+const MSG_OCTAL: StrView = "invalid digit '8' in octal literal"
+const MSG_MAX_INDENT: StrView = "too many levels of indentation"
+const MSG_PARENS: StrView = "too many nested parentheses"
+
+[[test_helper]]
+fn expect(tz: @&Tokenizer, kind: TokenKind, text: StrView)
+    match tz.next()
+        Ok(t) =>
+            assert t.kind == kind, "token kind"
+            assert t.text.eq(text), "token text"
+        Err(_) =>
+            assert false, "unexpected tokenize error"
+
+[[test_helper]]
+fn expect_error(tz: @&Tokenizer, kind: TokenizeErrorKind, line: i64, column: i64, message: StrView)
+    var hit: bool = false
+    loop
+        match tz.next()
+            Ok(t) =>
+                if t.kind == TokenKind.EndMarker
+                    break
+            Err(e) =>
+                assert e.kind == kind, "error class"
+                assert e.line == line, "error line"
+                assert e.column == column, "error column"
+                assert e.message.as_view().eq(message), "error message"
+                hit = true
+                break
+    assert hit, "the stream reports an error"
+
+[[test]]
+fn test_constants_match_the_design_caps() -> i32
+    assert MAX_PAREN_DEPTH == 200, "MAX_PAREN_DEPTH"
+    assert MAX_INDENT == 100, "MAX_INDENT"
+    assert MAX_NEST_DEPTH == 200, "MAX_NEST_DEPTH"
+    0
+
+[[test]]
+fn test_token_kinds_use_cpython_names() -> i32
+    assert TokenKind.Name.name().eq("NAME"), "NAME"
+    assert TokenKind.StringLit.name().eq("STRING"), "STRING"
+    assert TokenKind.Op.name().eq("OP"), "OP"
+    assert TokenKind.FStringMiddle.name().eq("FSTRING_MIDDLE"), "FSTRING_MIDDLE"
+    assert TokenKind.EndMarker.name().eq("ENDMARKER"), "ENDMARKER"
+    assert TokenizeErrorKind.Indentation.name().eq("IndentationError"), "IndentationError"
+    assert TokenizeErrorKind.Tab.name().eq("TabError"), "TabError"
+    0
+
+[[test]]
+fn test_encoding_is_reported_before_the_first_line() -> i32
+    match tokenizer_new("x = 42\n")
+        Ok(opened) =>
+            var tz = opened
+            match tz.next()
+                Ok(t) =>
+                    assert t.kind == TokenKind.Encoding, "ENCODING"
+                    assert t.text.eq("utf-8"), "utf-8"
+                    assert t.start.line == 0 and t.start.col == 0, "position"
+                    expect(@&tz, TokenKind.Name, "x")
+                    expect(@&tz, TokenKind.Op, "=")
+                    expect(@&tz, TokenKind.Number, "42")
+                    expect(@&tz, TokenKind.Newline, "\n")
+                    expect(@&tz, TokenKind.EndMarker, "")
+                    0
+                Err(_) =>
+                    assert false, "encoding is not an error"
+                    1
+        Err(_) =>
+            assert false, "valid source tokenizes"
+            1
+
+[[test]]
+fn test_indentation_emits_indent_and_dedent() -> i32
+    match tokenizer_new("if x:\n    y = 1\nz = 2\n")
+        Ok(opened) =>
+            var tz = opened
+            expect(@&tz, TokenKind.Encoding, "utf-8")
+            expect(@&tz, TokenKind.Name, "if")
+            expect(@&tz, TokenKind.Name, "x")
+            expect(@&tz, TokenKind.Op, ":")
+            expect(@&tz, TokenKind.Newline, "\n")
+            expect(@&tz, TokenKind.Indent, "    ")
+            expect(@&tz, TokenKind.Name, "y")
+            expect(@&tz, TokenKind.Op, "=")
+            expect(@&tz, TokenKind.Number, "1")
+            expect(@&tz, TokenKind.Newline, "\n")
+            expect(@&tz, TokenKind.Dedent, "")
+            expect(@&tz, TokenKind.Name, "z")
+            0
+        Err(_) =>
+            assert false, "valid source tokenizes"
+            1
+
+[[test]]
+fn test_unindent_is_reported_at_the_end_of_the_line() -> i32
+    match tokenizer_new("if 1:\n    x=1\n  y=2\n")
+        Ok(opened) =>
+            var tz = opened
+            expect_error(@&tz, TokenizeErrorKind.Indentation, 3, 5, MSG_UNINDENT)
+            0
+        Err(_) =>
+            assert false, "valid source tokenizes"
+            1
+
+[[test]]
+fn test_mixed_tabs_and_spaces_are_a_tab_error() -> i32
+    match tokenizer_new("if 1:\n\tx=1\n        y=2\n")
+        Ok(opened) =>
+            var tz = opened
+            expect_error(@&tz, TokenizeErrorKind.Tab, 3, 11, MSG_TABS)
+            0
+        Err(_) =>
+            assert false, "valid source tokenizes"
+            1
+
+[[test]]
+fn test_unterminated_string_is_at_the_token_start() -> i32
+    match tokenizer_new("x = \"abc\n")
+        Ok(opened) =>
+            var tz = opened
+            expect_error(@&tz, TokenizeErrorKind.TokenError, 1, 5, MSG_UNTERMINATED)
+            0
+        Err(_) =>
+            assert false, "valid source tokenizes"
+            1
+
+[[test]]
+fn test_eof_in_a_bracket_names_the_open_line() -> i32
+    match tokenizer_new("x=1\ny=(\n")
+        Ok(opened) =>
+            var tz = opened
+            expect_error(@&tz, TokenizeErrorKind.TokenError, 2, 0, MSG_EOF)
+            0
+        Err(_) =>
+            assert false, "valid source tokenizes"
+            1
+
+[[test]]
+fn test_invalid_octal_digit_names_the_digit() -> i32
+    match tokenizer_new("x = 0o8\n")
+        Ok(opened) =>
+            var tz = opened
+            expect_error(@&tz, TokenizeErrorKind.TokenError, 1, 7, MSG_OCTAL)
+            0
+        Err(_) =>
+            assert false, "valid source tokenizes"
+            1
+
+[[test]]
+fn test_fstring_fields_conversions_and_specs() -> i32
+    match tokenizer_new("f\"{x!r:>{w}}\"\n")
+        Ok(opened) =>
+            var tz = opened
+            expect(@&tz, TokenKind.Encoding, "utf-8")
+            expect(@&tz, TokenKind.FStringStart, "f\"")
+            expect(@&tz, TokenKind.Op, "{")
+            expect(@&tz, TokenKind.Name, "x")
+            expect(@&tz, TokenKind.Op, "!")
+            expect(@&tz, TokenKind.Name, "r")
+            expect(@&tz, TokenKind.Op, ":")
+            expect(@&tz, TokenKind.FStringMiddle, ">")
+            expect(@&tz, TokenKind.Op, "{")
+            expect(@&tz, TokenKind.Name, "w")
+            expect(@&tz, TokenKind.Op, "}")
+            expect(@&tz, TokenKind.FStringMiddle, "")
+            expect(@&tz, TokenKind.Op, "}")
+            expect(@&tz, TokenKind.FStringEnd, "\"")
+            0
+        Err(_) =>
+            assert false, "valid source tokenizes"
+            1
+
+[[test]]
+fn test_tstrings_use_tstring_kinds() -> i32
+    match tokenizer_new("t'{x}'\n")
+        Ok(opened) =>
+            var tz = opened
+            expect(@&tz, TokenKind.Encoding, "utf-8")
+            expect(@&tz, TokenKind.TStringStart, "t'")
+            expect(@&tz, TokenKind.Op, "{")
+            expect(@&tz, TokenKind.Name, "x")
+            expect(@&tz, TokenKind.Op, "}")
+            expect(@&tz, TokenKind.TStringEnd, "'")
+            0
+        Err(_) =>
+            assert false, "valid source tokenizes"
+            1
+
+[[test]]
+fn test_unicode_identifiers_count_code_points() -> i32
+    match tokenizer_new("αβ = 1\n")
+        Ok(opened) =>
+            var tz = opened
+            expect(@&tz, TokenKind.Encoding, "utf-8")
+            match tz.next()
+                Ok(t) =>
+                    assert t.kind == TokenKind.Name, "NAME"
+                    assert t.text.eq("αβ"), "text"
+                    assert t.start.col == 0 and t.end.col == 2, "two code points"
+                    expect(@&tz, TokenKind.Op, "=")
+                    0
+                Err(_) =>
+                    assert false, "the identifier tokenizes"
+                    1
+        Err(_) =>
+            assert false, "valid source tokenizes"
+            1
+
+[[test]]
+fn test_bom_is_stripped_and_utf8_reported() -> i32
+    var raw: String = string_new()
+    raw.push(0xef)
+    raw.push(0xbb)
+    raw.push(0xbf)
+    raw.push_str("x=1\n")
+    match tokenizer_new(raw.as_view())
+        Ok(opened) =>
+            var tz = opened
+            expect(@&tz, TokenKind.Encoding, "utf-8")
+            expect(@&tz, TokenKind.Name, "x")
+            0
+        Err(_) =>
+            assert false, "a BOM is not an error"
+            1
+
+[[test]]
+fn test_latin1_cookie_decodes_to_utf8() -> i32
+    var raw: String = string_new()
+    raw.push_str("# coding: latin-1\ns = \"")
+    raw.push(0xe9)
+    raw.push_str("\"\n")
+    var expected: String = string_new()
+    expected.push('"')
+    expected.push(0xc3)
+    expected.push(0xa9)
+    expected.push('"')
+    match tokenizer_new(raw.as_view())
+        Ok(opened) =>
+            var tz = opened
+            expect(@&tz, TokenKind.Encoding, "iso-8859-1")
+            expect(@&tz, TokenKind.Comment, "# coding: latin-1")
+            expect(@&tz, TokenKind.NL, "\n")
+            expect(@&tz, TokenKind.Name, "s")
+            expect(@&tz, TokenKind.Op, "=")
+            expect(@&tz, TokenKind.StringLit, expected.as_view())
+            0
+        Err(_) =>
+            assert false, "a latin-1 cookie is supported"
+            1
+
+[[test]]
+fn test_null_byte_is_a_syntax_error() -> i32
+    match tokenizer_new("x\x00=1\n")
+        Ok(_) =>
+            assert false, "a null byte is refused"
+            1
+        Err(e) =>
+            assert e.kind == TokenizeErrorKind.Syntax, "SyntaxError"
+            assert e.message.as_view().eq("source code cannot contain null bytes"), "message"
+            0
+
+[[test]]
+fn test_soft_keywords_are_names() -> i32
+    match tokenizer_new("match case type _ lazy\n")
+        Ok(opened) =>
+            var tz = opened
+            expect(@&tz, TokenKind.Encoding, "utf-8")
+            expect(@&tz, TokenKind.Name, "match")
+            expect(@&tz, TokenKind.Name, "case")
+            expect(@&tz, TokenKind.Name, "type")
+            expect(@&tz, TokenKind.Name, "_")
+            expect(@&tz, TokenKind.Name, "lazy")
+            0
+        Err(_) =>
+            assert false, "soft keywords tokenize"
+            1
+
+[[test]]
+fn test_deep_parentheses_stop_at_the_cap() -> i32
+    var src: String = string_new()
+    for k in 0..201
+        src.push('(')
+    match tokenizer_new(src.as_view())
+        Ok(opened) =>
+            var tz = opened
+            expect_error(@&tz, TokenizeErrorKind.TokenError, 1, 201, MSG_PARENS)
+            0
+        Err(_) =>
+            assert false, "the source tokenizes until the cap"
+            1
+
+[[test]]
+fn test_indentation_depth_stops_at_the_cap() -> i32
+    var src: String = string_new()
+    var level: i64 = 1
+    while level <= 100
+        var spaces: i64 = 0
+        while spaces < level * 4
+            src.push(' ')
+            spaces += 1
+        src.push_str("if 1:\n")
+        level += 1
+    match tokenizer_new(src.as_view())
+        Ok(opened) =>
+            var tz = opened
+            expect_error(@&tz, TokenizeErrorKind.Indentation, 100, 405, MSG_MAX_INDENT)
+            0
+        Err(_) =>
+            assert false, "the source tokenizes until the cap"
+            1
+
+[[test]]
+fn test_empty_source_is_encoding_then_endmarker() -> i32
+    match tokenizer_new("")
+        Ok(opened) =>
+            var tz = opened
+            expect(@&tz, TokenKind.Encoding, "utf-8")
+            expect(@&tz, TokenKind.EndMarker, "")
+            0
+        Err(_) =>
+            assert false, "empty source tokenizes"
+            1
+
+[[test]]
+fn test_comment_only_line_is_nl() -> i32
+    match tokenizer_new("# just a comment\n")
+        Ok(opened) =>
+            var tz = opened
+            expect(@&tz, TokenKind.Encoding, "utf-8")
+            expect(@&tz, TokenKind.Comment, "# just a comment")
+            expect(@&tz, TokenKind.NL, "\n")
+            expect(@&tz, TokenKind.EndMarker, "")
+            0
+        Err(_) =>
+            assert false, "a comment line tokenizes"
+            1

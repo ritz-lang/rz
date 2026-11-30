@@ -1,0 +1,1108 @@
+# rythoz/tokenize.ritz - the Python tokenizer.
+#
+# Scans Python source into CPython `tokenize`'s token stream: layout
+# (ENCODING, NEWLINE/NL, INDENT/DEDENT), names, numbers, every string literal
+# form, PEP 701 f-strings and PEP 750 t-strings (FSTRING_*/TSTRING_* with a
+# mode stack), operators and comments. CPython 3.15 is the reference; its
+# messages, lines and columns are reproduced, including the three nesting
+# caps in docs/DESIGN.md §2.3.
+#
+# Input is raw source bytes: a UTF-8 BOM is stripped, a PEP 263 coding cookie
+# selects UTF-8, ASCII or ISO-8859-1, and anything else is a typed error. The
+# decoded text is owned by the Tokenizer; every token's text views it or the
+# f-string arena and must not outlive it.
+#
+# Identifiers use XID_Start/XID_Continue. NFKC normalization (AGAST #5204, U2)
+# is not applied yet, so a compatibility character that normalizes into an
+# identifier does not extend one.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.ptr { ptr_read }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_strview }
+import ritzlib.string { String, string_from, string_new, string_with_cap }
+import ritzlib.strview { StrView }
+import ritzlib.unicode { is_xid_continue, is_xid_start }
+import ritzlib.utf8 { Utf8Unit, utf8_unit_at }
+
+import lib.chars { ascii_lower, base_digit_ok, is_dec_digit, is_hspace, is_letter }
+import lib.source { Decoded, source_decode }
+import lib.token { Pos, Token, TokenKind, TokenizeError, TokenizeErrorKind }
+
+# The bracket nesting cap: CPython's tokenizer MAXLEVEL.
+pub const MAX_PAREN_DEPTH: i64 = 200
+
+# The indentation-depth cap: CPython's tokenizer MAXINDENT.
+pub const MAX_INDENT: i64 = 100
+
+# The f-string nesting and parser recursion cap (docs/DESIGN.md §2.3).
+pub const MAX_NEST_DEPTH: i64 = 200
+
+# CPython's messages for the failures this module reports, so each is
+# written once.
+const MSG_TOO_MANY_PARENS: StrView = "too many nested parentheses"
+const MSG_TOO_DEEP_INDENT: StrView = "too many levels of indentation"
+const MSG_UNINDENT: StrView = "unindent does not match any outer indentation level"
+const MSG_TABS_SPACES: StrView = "inconsistent use of tabs and spaces in indentation"
+const MSG_EOF_MULTILINE: StrView = "unexpected EOF in multi-line statement"
+const MSG_EXPECT_BRACE: StrView = "f-string: expecting '}'"
+const MSG_SINGLE_BRACE: StrView = "f-string: single '}' is not allowed"
+const MSG_TOO_DEEP_FSTRING: StrView = "f-string nesting too deep"
+
+# ============================================================================
+# Text helpers
+# ============================================================================
+
+# The code point at sv[i]. `i` must be below sv.len().
+fn unit_at(sv: StrView, i: i64) -> Utf8Unit
+    utf8_unit_at(span_from_strview(sv), i)
+
+# The position `text` ends at when it starts at `start`.
+fn pos_after(start: Pos, text: StrView) -> Pos
+    var line: i64 = start.line
+    var col: i64 = start.col
+    var i: i64 = 0
+    while i < text.len()
+        let u: Utf8Unit = unit_at(text, i)
+        if u.cp == 10
+            line += 1
+            col = 0
+        else
+            col += 1
+        i += u.len
+    Pos { line: line, col: col }
+
+# ============================================================================
+# Errors
+# ============================================================================
+
+fn syntax_error(message: String, line: i64, column: i64) -> TokenizeError
+    TokenizeError { kind: TokenizeErrorKind.Syntax, message: message, line: line, column: column }
+
+fn token_error(message: String, line: i64, column: i64) -> TokenizeError
+    TokenizeError {
+        kind: TokenizeErrorKind.TokenError,
+        message: message,
+        line: line,
+        column: column
+    }
+
+# A TokenError whose message is one of the fixed MSG_* texts.
+fn literal_error(message: StrView, line: i64, column: i64) -> TokenizeError
+    token_error(string_from(message), line, column)
+
+# The three-byte operators: the longest-match table's first tier.
+fn is_three_char_op(s: StrView) -> bool
+    s.eq("**=") or s.eq("//=") or s.eq(">>=") or s.eq("<<=") or s.eq("...")
+
+# The two-byte operators: the longest-match table's second tier.
+fn is_two_char_op(s: StrView) -> bool
+    s.eq("**") or s.eq("//") or s.eq(">>") or s.eq("<<") or s.eq("->") or
+        s.eq(":=") or s.eq("==") or s.eq("!=") or s.eq("<=") or s.eq(">=") or
+        s.eq("+=") or s.eq("-=") or s.eq("*=") or s.eq("/=") or s.eq("%=") or
+        s.eq("&=") or s.eq("|=") or s.eq("^=") or s.eq("@=")
+
+# ============================================================================
+# F-string mode stack
+# ============================================================================
+
+enum FMode
+    Literal
+    FieldExpr
+    FormatSpec
+
+# Whether an f-string is an f-string or a PEP 750 t-string.
+enum StringFlavor
+    FString
+    TString
+
+# One f-string context: its string body, a replacement field's expression, or
+# a format spec. A field remembers the mode of the context it returns to.
+struct FCtx
+    mode: FMode            # Literal is a string body; the others are a field
+    brace_depth: i64       # braces opened inside a field expression
+    open_base: i64         # bracket depth when the field opened
+    quote: u8
+    triple: bool
+    flavor: StringFlavor
+    start_line: i64
+    start_col: i64
+    flush_done: bool       # a literal run has already been emitted
+    saw_newline: bool
+    ret_mode: FMode
+
+struct Open
+    ch: u8
+    line: i64
+
+# ============================================================================
+# The tokenizer
+# ============================================================================
+
+pub struct Tokenizer
+    src: String             # the decoded source
+    encoding: StrView       # the ENCODING token's text (a literal)
+    pos: i64                # byte offset into src
+    line: i64               # 1-based
+    col: i64                # code points from the line start, 0-based
+    line_start_pos: i64     # byte offset of the current line's first byte
+    indents: Vec<i64>       # indentation columns, tabstop 8; starts with 0
+    alt_indents: Vec<i64>   # the same with tabstop 1, for tab/space errors
+    opens: Vec<Open>        # unmatched ( [ {
+    pending_dedents: i64
+    dedent_col: i64         # the new line's indentation column, for DEDENT
+    logical_start: bool
+    line_had_token: bool
+    started: bool
+    finished: bool
+    fstack: Vec<FCtx>
+    arena: Vec<String>      # collapsed f-string middle text
+
+impl Drop for Tokenizer
+    fn drop(self: @&Tokenizer)
+        # Vec<T> does not drop its elements; read each String out so its own
+        # Drop frees the buffer the arena kept the f-string text in.
+        let base: *String = self.arena.as_ptr()
+        let n: i64 = self.arena.len()
+        self.arena.len = 0
+        var i: i64 = 0
+        while i < n
+            let text: String = ptr_read<String>(base + i)
+            i += 1
+
+# Source bytes -> a tokenizer. Fails, before any token exists, for a coding
+# cookie naming an encoding other than UTF-8, ASCII or ISO-8859-1, for
+# invalid UTF-8, and for a null byte.
+pub fn tokenizer_new(raw: StrView) -> Result<Tokenizer, TokenizeError>
+    let decoded: Decoded = source_decode(raw)?
+    var indents: Vec<i64> = vec_new<i64>()
+    indents.push(0)
+    var alt_indents: Vec<i64> = vec_new<i64>()
+    alt_indents.push(0)
+    Ok(Tokenizer {
+        src: decoded.text,
+        encoding: decoded.encoding,
+        pos: 0,
+        line: 1,
+        col: 0,
+        line_start_pos: 0,
+        indents: indents,
+        alt_indents: alt_indents,
+        opens: vec_new<Open>(),
+        pending_dedents: 0,
+        dedent_col: 0,
+        logical_start: true,
+        line_had_token: false,
+        started: false,
+        finished: false,
+        fstack: vec_new<FCtx>(),
+        arena: vec_new<String>()
+    })
+
+impl Tokenizer
+    # The next token, or the error that stops the stream. After ENDMARKER it
+    # keeps returning ENDMARKER.
+    pub fn next(self: @&Tokenizer) -> Result<Token, TokenizeError>
+        if not self.started
+            self.started = true
+            return Ok(Token {
+                kind: TokenKind.Encoding,
+                text: self.encoding,
+                start: Pos { line: 0, col: 0 },
+                end: Pos { line: 0, col: 0 }
+            })
+        loop
+            if self.finished
+                return Ok(Token {
+                    kind: TokenKind.EndMarker,
+                    text: "",
+                    start: Pos { line: self.line, col: 0 },
+                    end: Pos { line: self.line, col: 0 }
+                })
+            if not self.fstack.is_empty()
+                let top_i: i64 = self.fstack.len() - 1
+                let top_mode: FMode = self.fstack[top_i].mode
+                if top_mode == FMode.FormatSpec
+                    return self.scan_format_spec()
+                if top_mode == FMode.Literal
+                    return self.scan_literal_middle()
+            if self.pending_dedents > 0
+                self.pending_dedents -= 1
+                return Ok(Token {
+                    kind: TokenKind.Dedent,
+                    text: "",
+                    start: Pos { line: self.line, col: self.dedent_col },
+                    end: Pos { line: self.line, col: self.dedent_col }
+                })
+            if self.logical_start and self.opens.is_empty() and self.fstack.is_empty()
+                self.logical_start = false
+                let laid: Option<Token> = self.apply_indentation()?
+                match laid
+                    Some(tok) => return Ok(tok)
+                    None => pass
+            while self.pos < self.len() and is_hspace(self.peek())
+                self.bump()
+            if self.pos >= self.len()
+                return self.finish()
+            match self.scan_one()
+                Some(result) => return result
+                None => continue
+
+    # One token at the cursor. None when the bytes consumed are a backslash
+    # line continuation, which emits no token.
+    fn scan_one(self: @&Tokenizer) -> Option<Result<Token, TokenizeError>>
+        let c: u8 = self.peek()
+        let in_field: bool = self.in_field_expr()
+        if c == '\n' or (c == '\r' and self.peek_at(1) == '\n')
+            return Some(self.scan_newline(in_field))
+        if c == '#'
+            return Some(self.scan_comment())
+        if c == '\\'
+            if self.peek_at(1) == '\n' or (self.peek_at(1) == '\r' and self.peek_at(2) == '\n')
+                self.bump()
+                self.consume_newline()
+                self.logical_start = false
+                return None
+            return Some(self.scan_operator())
+        if in_field
+            let fi: i64 = self.fstack.len() - 1
+            if c == '{'
+                return Some(self.scan_field_open())
+            if c == '}'
+                return Some(self.scan_field_close())
+            let at_field_base: bool = self.opens.len() == self.fstack[fi].open_base
+            if c == ':' and self.fstack[fi].brace_depth == 0 and at_field_base
+                return Some(self.scan_field_spec_start())
+            if c == '!' and self.peek_at(1) != '='
+                return Some(self.scan_field_bang())
+        if c == '\'' or c == '"'
+            return Some(self.scan_string())
+        if self.string_prefix_len() > 0
+            return Some(self.scan_string())
+        if is_dec_digit(c) or (c == '.' and is_dec_digit(self.peek_at(1)))
+            return Some(self.scan_number())
+        if self.ident_start_at()
+            return Some(self.scan_name())
+        Some(self.scan_operator())
+
+    # --- cursor -----------------------------------------------------------
+
+    fn len(self: @Tokenizer) -> i64
+        self.src.len()
+
+    fn at(self: @Tokenizer, i: i64) -> u8
+        if i < 0 or i >= self.len()
+            return 0
+        self.src.get(i)
+
+    fn peek(self: @Tokenizer) -> u8
+        self.at(self.pos)
+
+    fn peek_at(self: @Tokenizer, offset: i64) -> u8
+        self.at(self.pos + offset)
+
+    fn here(self: @Tokenizer) -> Pos
+        Pos { line: self.line, col: self.col }
+
+    # True while a replacement field's expression is being scanned.
+    fn in_field_expr(self: @Tokenizer) -> bool
+        if self.fstack.is_empty()
+            return false
+        self.fstack[self.fstack.len() - 1].mode == FMode.FieldExpr
+
+    # Advance one code point.
+    fn bump(self: @&Tokenizer)
+        if self.pos >= self.len()
+            return
+        let u: Utf8Unit = unit_at(self.src.as_view(), self.pos)
+        self.pos += u.len
+        self.col += 1
+
+    # Advance `n` bytes, all ASCII and never a newline.
+    fn advance_ascii(self: @&Tokenizer, n: i64)
+        var k: i64 = 0
+        while k < n and self.pos < self.len()
+            self.pos += 1
+            self.col += 1
+            k += 1
+
+    # Consume the newline at `pos` (LF or CRLF) and start the next line.
+    fn consume_newline(self: @&Tokenizer)
+        if self.peek() == '\r' and self.peek_at(1) == '\n'
+            self.pos += 2
+        else
+            self.pos += 1
+        self.line += 1
+        self.col = 0
+        self.line_start_pos = self.pos
+
+    # A token spanning start_byte..pos, ending here.
+    fn mk(self: @Tokenizer, kind: TokenKind, start: Pos, start_byte: i64) -> Token
+        Token {
+            kind: kind,
+            text: self.src.as_view().slice(start_byte, self.pos),
+            start: start,
+            end: self.here()
+        }
+
+    # The line's length in code points, excluding its newline.
+    fn line_end_column(self: @Tokenizer) -> i64
+        let sv: StrView = self.src.as_view()
+        var count: i64 = 0
+        var i: i64 = self.line_start_pos
+        while i < sv.len()
+            let b: u8 = sv.get(i)
+            if b == '\n'
+                break
+            if b == '\r' and i + 1 < sv.len() and sv.get(i + 1) == '\n'
+                break
+            let u: Utf8Unit = unit_at(sv, i)
+            count += 1
+            i += u.len
+        count
+
+    # --- layout -----------------------------------------------------------
+
+    fn tab_error(self: @Tokenizer, line: i64, column: i64) -> TokenizeError
+        TokenizeError {
+            kind: TokenizeErrorKind.Tab,
+            message: string_from(MSG_TABS_SPACES),
+            line: line,
+            column: column
+        }
+
+    # Consume a line's indentation and emit INDENT or a DEDENT when the level
+    # changes. A blank line yields NL; a comment-only line yields nothing.
+    fn apply_indentation(self: @&Tokenizer) -> Result<Option<Token>, TokenizeError>
+        let sl: i64 = self.line
+        let line_start: i64 = self.line_start_pos
+        var visual: i64 = 0
+        var alt: i64 = 0
+        loop
+            if self.pos >= self.len()
+                break
+            let c: u8 = self.peek()
+            if c == ' '
+                visual += 1
+                alt += 1
+                self.advance_ascii(1)
+                continue
+            if c == '\t'
+                visual = (visual / 8 + 1) * 8
+                alt += 1
+                self.advance_ascii(1)
+                continue
+            if c == 0x0c
+                visual = 0
+                alt = 0
+                self.advance_ascii(1)
+                continue
+            break
+        if self.pos >= self.len()
+            return Ok(None)
+        let c: u8 = self.peek()
+        if c == '\n' or (c == '\r' and self.peek_at(1) == '\n')
+            let nl_col: i64 = self.col
+            let nl_byte: i64 = self.pos
+            var width: i64 = 1
+            if c == '\r'
+                width = 2
+            self.consume_newline()
+            self.logical_start = true
+            return Ok(Some(Token {
+                kind: TokenKind.NL,
+                text: self.src.as_view().slice(nl_byte, self.pos),
+                start: Pos { line: sl, col: nl_col },
+                end: Pos { line: sl, col: nl_col + width }
+            }))
+        if c == '#'
+            return Ok(None)
+        let top_col: i64 = self.indents[self.indents.len() - 1]
+        if visual > top_col
+            if self.indents.len() >= MAX_INDENT
+                let eol: i64 = self.line_end_column()
+                return Err(TokenizeError {
+                    kind: TokenizeErrorKind.Indentation,
+                    message: string_from(MSG_TOO_DEEP_INDENT),
+                    line: sl,
+                    column: eol
+                })
+            let push_alt: i64 = self.alt_indents[self.alt_indents.len() - 1]
+            if alt == push_alt
+                let eol: i64 = self.line_end_column()
+                return Err(self.tab_error(sl, eol))
+            self.indents.push(visual)
+            self.alt_indents.push(alt)
+            return Ok(Some(Token {
+                kind: TokenKind.Indent,
+                text: self.src.as_view().slice(line_start, self.pos),
+                start: Pos { line: sl, col: 0 },
+                end: Pos { line: sl, col: self.col }
+            }))
+        if visual == top_col
+            let same_alt: i64 = self.alt_indents[self.alt_indents.len() - 1]
+            if alt != same_alt
+                let eol: i64 = self.line_end_column()
+                return Err(self.tab_error(sl, eol))
+            return Ok(None)
+        var popped: i64 = 0
+        while self.indents.len() > 1 and visual < self.indents[self.indents.len() - 1]
+            self.indents.truncate(self.indents.len() - 1)
+            self.alt_indents.truncate(self.alt_indents.len() - 1)
+            popped += 1
+        if self.indents[self.indents.len() - 1] != visual
+            let eol: i64 = self.line_end_column()
+            return Err(TokenizeError {
+                kind: TokenizeErrorKind.Indentation,
+                message: string_from(MSG_UNINDENT),
+                line: sl,
+                column: eol
+            })
+        if alt != self.alt_indents[self.alt_indents.len() - 1]
+            let eol: i64 = self.line_end_column()
+            return Err(self.tab_error(sl, eol))
+        if popped > 0
+            self.pending_dedents = popped - 1
+            self.dedent_col = self.col
+            return Ok(Some(Token {
+                kind: TokenKind.Dedent,
+                text: "",
+                start: Pos { line: sl, col: self.col },
+                end: Pos { line: sl, col: self.col }
+            }))
+        Ok(None)
+
+    # --- plain tokens -----------------------------------------------------
+
+    fn scan_newline(self: @&Tokenizer, in_field: bool) -> Result<Token, TokenizeError>
+        let sl: i64 = self.line
+        let sc: i64 = self.col
+        let start_byte: i64 = self.pos
+        var width: i64 = 1
+        if self.peek() == '\r'
+            width = 2
+        self.consume_newline()
+        let text: StrView = self.src.as_view().slice(start_byte, self.pos)
+        let start: Pos = Pos { line: sl, col: sc }
+        let end: Pos = Pos { line: sl, col: sc + width }
+        if in_field
+            if not self.fstack.is_empty()
+                self.fstack[self.fstack.len() - 1].saw_newline = true
+            return Ok(Token { kind: TokenKind.NL, text: text, start: start, end: end })
+        if self.opens.is_empty()
+            self.logical_start = true
+            if self.line_had_token
+                self.line_had_token = false
+                return Ok(Token { kind: TokenKind.Newline, text: text, start: start, end: end })
+        Ok(Token { kind: TokenKind.NL, text: text, start: start, end: end })
+
+    fn scan_comment(self: @&Tokenizer) -> Result<Token, TokenizeError>
+        let start: Pos = self.here()
+        let start_byte: i64 = self.pos
+        while self.pos < self.len()
+            let b: u8 = self.peek()
+            if b == '\n'
+                break
+            if b == '\r' and self.peek_at(1) == '\n'
+                break
+            self.bump()
+        Ok(self.mk(TokenKind.Comment, start, start_byte))
+
+    fn scan_operator(self: @&Tokenizer) -> Result<Token, TokenizeError>
+        let start: Pos = self.here()
+        let start_byte: i64 = self.pos
+        let sv: StrView = self.src.as_view()
+        var width: i64 = 0
+        if self.pos + 3 <= sv.len()
+            let s3: StrView = sv.slice(self.pos, self.pos + 3)
+            if is_three_char_op(s3)
+                width = 3
+        if width == 0 and self.pos + 2 <= sv.len()
+            let s2: StrView = sv.slice(self.pos, self.pos + 2)
+            if is_two_char_op(s2)
+                width = 2
+        let c: u8 = self.peek()
+        if c == '(' or c == '[' or c == '{'
+            if self.opens.len() >= MAX_PAREN_DEPTH
+                return Err(literal_error(MSG_TOO_MANY_PARENS, self.line, self.col + 1))
+            self.opens.push(Open { ch: c, line: self.line })
+        else if c == ')' or c == ']' or c == '}'
+            if not self.opens.is_empty()
+                self.opens.truncate(self.opens.len() - 1)
+        if width == 0
+            self.bump()
+        else
+            self.advance_ascii(width)
+        self.line_had_token = true
+        Ok(self.mk(TokenKind.Op, start, start_byte))
+
+    fn ident_start_at(self: @Tokenizer) -> bool
+        let b: u8 = self.peek()
+        if b < 0x80
+            return b == '_' or is_letter(b)
+        let u: Utf8Unit = unit_at(self.src.as_view(), self.pos)
+        is_xid_start(u.cp)
+
+    fn ident_continue_at(self: @Tokenizer, first: bool) -> bool
+        let b: u8 = self.peek()
+        if b < 0x80
+            if first
+                return b == '_' or is_letter(b)
+            return b == '_' or is_letter(b) or is_dec_digit(b)
+        let u: Utf8Unit = unit_at(self.src.as_view(), self.pos)
+        if first
+            return is_xid_start(u.cp)
+        is_xid_continue(u.cp)
+
+    fn scan_name(self: @&Tokenizer) -> Result<Token, TokenizeError>
+        let start: Pos = self.here()
+        let start_byte: i64 = self.pos
+        var first: bool = true
+        loop
+            if self.pos >= self.len()
+                break
+            if not self.ident_continue_at(first)
+                break
+            first = false
+            self.bump()
+        self.line_had_token = true
+        Ok(self.mk(TokenKind.Name, start, start_byte))
+
+    # The length of a string prefix that is followed by a quote, or 0.
+    fn string_prefix_len(self: @Tokenizer) -> i64
+        let b0: u8 = self.peek()
+        if b0 == '\'' or b0 == '"'
+            return 0
+        if not is_letter(b0)
+            return 0
+        let b1: u8 = self.peek_at(1)
+        if b1 == '\'' or b1 == '"'
+            let l0: u8 = ascii_lower(b0)
+            if l0 == 'r' or l0 == 'b' or l0 == 'u' or l0 == 'f' or l0 == 't'
+                return 1
+            return 0
+        let b2: u8 = self.peek_at(2)
+        if b2 == '\'' or b2 == '"'
+            let l0: u8 = ascii_lower(b0)
+            let l1: u8 = ascii_lower(b1)
+            if (l0 == 'r' and (l1 == 'b' or l1 == 'f' or l1 == 't')) or
+                    (l0 == 'b' and l1 == 'r') or (l0 == 'f' and l1 == 'r') or
+                    (l0 == 't' and l1 == 'r')
+                return 2
+        return 0
+
+    fn unterminated_string(self: @Tokenizer, sl: i64, sc: i64, triple: bool,
+                           escaped_quote: bool) -> TokenizeError
+        if triple
+            return token_error(string_from("EOF in multi-line string"), sl, sc + 1)
+        var message: String = string_new()
+        format_into(@&message, "unterminated string literal (detected at line {sl})")
+        if escaped_quote
+            message.push_str("; perhaps you escaped the end quote?")
+        token_error(message, sl, sc + 1)
+
+    fn scan_string(self: @&Tokenizer) -> Result<Token, TokenizeError>
+        let sl: i64 = self.line
+        let sc: i64 = self.col
+        let start: Pos = Pos { line: sl, col: sc }
+        let start_byte: i64 = self.pos
+        let plen: i64 = self.string_prefix_len()
+        let q: u8 = self.peek_at(plen)
+        var triple: bool = false
+        if self.peek_at(plen + 1) == q and self.peek_at(plen + 2) == q
+            triple = true
+        var is_f: bool = false
+        var is_t: bool = false
+        var k: i64 = 0
+        while k < plen
+            let lc: u8 = ascii_lower(self.peek_at(k))
+            if lc == 'f'
+                is_f = true
+            if lc == 't'
+                is_t = true
+            k += 1
+        var quote_width: i64 = 1
+        if triple
+            quote_width = 3
+        self.advance_ascii(plen + quote_width)
+        if is_f or is_t
+            var start_kind: TokenKind = TokenKind.FStringStart
+            if is_t
+                start_kind = TokenKind.TStringStart
+            self.fpush_string(start_kind, q, triple, sl, sc)?
+            return Ok(self.mk(start_kind, start, start_byte))
+        self.scan_plain_string_body(sl, sc, start_byte, q, triple)
+
+    # True when the cursor is on the closing quote: one quote, or three for a
+    # triple-quoted string.
+    fn at_string_close(self: @Tokenizer, q: u8, triple: bool) -> bool
+        if self.peek() != q
+            return false
+        if not triple
+            return true
+        self.peek_at(1) == q and self.peek_at(2) == q
+
+    # Consume a backslash and what it escapes in a string body. True when it
+    # escaped the closing quote, which explains an unterminated-string error.
+    fn skip_string_backslash(self: @&Tokenizer, q: u8) -> bool
+        self.advance_ascii(1)
+        if self.pos >= self.len()
+            return true
+        let n: u8 = self.peek()
+        if n == '\n' or (n == '\r' and self.peek_at(1) == '\n')
+            self.consume_newline()
+            return false
+        let escaped: bool = n == q
+        self.bump()
+        escaped
+
+    fn scan_plain_string_body(self: @&Tokenizer, sl: i64, sc: i64, start_byte: i64,
+                              q: u8, triple: bool) -> Result<Token, TokenizeError>
+        var escaped_quote: bool = false
+        loop
+            if self.pos >= self.len()
+                return Err(self.unterminated_string(sl, sc, triple, escaped_quote))
+            if self.at_string_close(q, triple)
+                var quote_width: i64 = 1
+                if triple
+                    quote_width = 3
+                self.advance_ascii(quote_width)
+                self.line_had_token = true
+                return Ok(self.mk(TokenKind.StringLit, Pos { line: sl, col: sc }, start_byte))
+            let c: u8 = self.peek()
+            if c == '\\'
+                escaped_quote = self.skip_string_backslash(q)
+                continue
+            if c == '\n' or (c == '\r' and self.peek_at(1) == '\n')
+                if not triple
+                    return Err(self.unterminated_string(sl, sc, triple, escaped_quote))
+                self.consume_newline()
+                escaped_quote = false
+                continue
+            escaped_quote = false
+            self.bump()
+
+    # --- numbers ----------------------------------------------------------
+
+    fn number_literal_error(self: @Tokenizer, name: StrView) -> TokenizeError
+        var message: String = string_new()
+        format_into(@&message, "invalid {name} literal")
+        token_error(message, self.line, self.col)
+
+    fn invalid_digit_error(self: @Tokenizer, name: StrView) -> TokenizeError
+        let digit: StrView = self.src.as_view().slice(self.pos, self.pos + 1)
+        var message: String = string_new()
+        format_into(@&message, "invalid digit '{digit}' in {name} literal")
+        token_error(message, self.line, self.col + 1)
+
+    fn scan_dec_digits(self: @&Tokenizer) -> Result<(), TokenizeError>
+        loop
+            if is_dec_digit(self.peek())
+                self.advance_ascii(1)
+                continue
+            if self.peek() == '_'
+                self.advance_ascii(1)
+                if is_dec_digit(self.peek())
+                    self.advance_ascii(1)
+                    continue
+                return Err(self.number_literal_error("decimal"))
+            break
+        Ok(())
+
+    fn scan_exponent(self: @&Tokenizer) -> Result<(), TokenizeError>
+        let e: u8 = self.peek()
+        if e != 'e' and e != 'E'
+            return Ok(())
+        let n1: u8 = self.peek_at(1)
+        if is_dec_digit(n1)
+            self.advance_ascii(1)
+            self.scan_dec_digits()?
+            return Ok(())
+        if n1 == '+' or n1 == '-'
+            self.advance_ascii(2)
+            if not is_dec_digit(self.peek())
+                return Err(self.number_literal_error("decimal"))
+            self.scan_dec_digits()?
+        Ok(())
+
+    fn scan_base_digits(self: @&Tokenizer, base: i64, name: StrView) -> Result<(), TokenizeError>
+        var need_first: bool = true
+        loop
+            let b: u8 = self.peek()
+            if b == '_'
+                self.advance_ascii(1)
+                if not base_digit_ok(base, self.peek())
+                    if base < 10 and is_dec_digit(self.peek())
+                        return Err(self.invalid_digit_error(name))
+                    return Err(self.number_literal_error(name))
+                self.advance_ascii(1)
+                need_first = false
+                continue
+            if base_digit_ok(base, b)
+                self.advance_ascii(1)
+                need_first = false
+                continue
+            if base < 10 and is_dec_digit(b)
+                return Err(self.invalid_digit_error(name))
+            break
+        if need_first
+            return Err(self.number_literal_error(name))
+        Ok(())
+
+    fn scan_number(self: @&Tokenizer) -> Result<Token, TokenizeError>
+        let start: Pos = self.here()
+        let start_byte: i64 = self.pos
+        let c: u8 = self.peek()
+        if c == '.'
+            self.advance_ascii(1)
+            self.scan_dec_digits()?
+            self.scan_exponent()?
+            if self.peek() == 'j' or self.peek() == 'J'
+                self.advance_ascii(1)
+            self.line_had_token = true
+            return Ok(self.mk(TokenKind.Number, start, start_byte))
+        let marker: u8 = self.peek_at(1)
+        if c == '0' and (marker == 'x' or marker == 'X' or marker == 'o' or
+                marker == 'O' or marker == 'b' or marker == 'B')
+            self.advance_ascii(2)
+            if marker == 'x' or marker == 'X'
+                self.scan_base_digits(16, "hexadecimal")?
+            else if marker == 'o' or marker == 'O'
+                self.scan_base_digits(8, "octal")?
+            else
+                self.scan_base_digits(2, "binary")?
+            self.line_had_token = true
+            return Ok(self.mk(TokenKind.Number, start, start_byte))
+        self.scan_dec_digits()?
+        if self.peek() == '.'
+            self.advance_ascii(1)
+            if is_dec_digit(self.peek())
+                self.scan_dec_digits()?
+        self.scan_exponent()?
+        if self.peek() == 'j' or self.peek() == 'J'
+            self.advance_ascii(1)
+        self.line_had_token = true
+        Ok(self.mk(TokenKind.Number, start, start_byte))
+
+    # --- f-strings --------------------------------------------------------
+
+    fn fpush_string(self: @&Tokenizer, start_kind: TokenKind, quote: u8, triple: bool,
+                    start_line: i64, start_col: i64) -> Result<(), TokenizeError>
+        if self.fstack.len() >= MAX_NEST_DEPTH
+            return Err(syntax_error(string_from(MSG_TOO_DEEP_FSTRING), self.line, self.col))
+        var flavor: StringFlavor = StringFlavor.FString
+        if start_kind == TokenKind.TStringStart
+            flavor = StringFlavor.TString
+        self.fstack.push(FCtx {
+            mode: FMode.Literal,
+            brace_depth: 0,
+            open_base: 0,
+            quote: quote,
+            triple: triple,
+            flavor: flavor,
+            start_line: start_line,
+            start_col: start_col,
+            flush_done: false,
+            saw_newline: false,
+            ret_mode: FMode.Literal
+        })
+        Ok(())
+
+    fn fpush_field(self: @&Tokenizer, below: i64) -> Result<(), TokenizeError>
+        if self.fstack.len() >= MAX_NEST_DEPTH
+            return Err(syntax_error(string_from(MSG_TOO_DEEP_FSTRING), self.line, self.col))
+        let ret: FMode = self.fstack[below].mode
+        let q: u8 = self.fstack[below].quote
+        let tri: bool = self.fstack[below].triple
+        let flavor: StringFlavor = self.fstack[below].flavor
+        let base: i64 = self.opens.len()
+        self.fstack[below].flush_done = false
+        self.fstack.push(FCtx {
+            mode: FMode.FieldExpr,
+            brace_depth: 0,
+            open_base: base,
+            quote: q,
+            triple: tri,
+            flavor: flavor,
+            start_line: self.line,
+            start_col: self.col,
+            flush_done: false,
+            saw_newline: false,
+            ret_mode: ret
+        })
+        Ok(())
+
+    fn fpop_field(self: @&Tokenizer)
+        let closed: FCtx = self.fstack.pop()
+        if not self.fstack.is_empty()
+            let below: i64 = self.fstack.len() - 1
+            self.fstack[below].mode = closed.ret_mode
+            self.fstack[below].flush_done = false
+
+    fn scan_field_open(self: @&Tokenizer) -> Result<Token, TokenizeError>
+        let start: Pos = self.here()
+        let start_byte: i64 = self.pos
+        self.advance_ascii(1)
+        let fi: i64 = self.fstack.len() - 1
+        self.fstack[fi].brace_depth += 1
+        self.line_had_token = true
+        Ok(self.mk(TokenKind.Op, start, start_byte))
+
+    fn scan_field_close(self: @&Tokenizer) -> Result<Token, TokenizeError>
+        let start: Pos = self.here()
+        let start_byte: i64 = self.pos
+        let fi: i64 = self.fstack.len() - 1
+        let depth: i64 = self.fstack[fi].brace_depth
+        self.advance_ascii(1)
+        if depth > 0
+            self.fstack[fi].brace_depth = depth - 1
+        else
+            self.fpop_field()
+        Ok(self.mk(TokenKind.Op, start, start_byte))
+
+    fn scan_field_spec_start(self: @&Tokenizer) -> Result<Token, TokenizeError>
+        let start: Pos = self.here()
+        let start_byte: i64 = self.pos
+        let fi: i64 = self.fstack.len() - 1
+        self.advance_ascii(1)
+        self.fstack[fi].mode = FMode.FormatSpec
+        self.fstack[fi].flush_done = false
+        Ok(self.mk(TokenKind.Op, start, start_byte))
+
+    fn scan_field_bang(self: @&Tokenizer) -> Result<Token, TokenizeError>
+        let start: Pos = self.here()
+        let start_byte: i64 = self.pos
+        self.advance_ascii(1)
+        Ok(self.mk(TokenKind.Op, start, start_byte))
+
+    fn unterminated_fstring(self: @Tokenizer, cx: FCtx) -> TokenizeError
+        var msg: String = string_new()
+        let k: StrView = if cx.flavor == StringFlavor.TString then "t-string" else "f-string"
+        if cx.triple
+            let s: StrView = "triple-quoted"
+            format_into(@&msg, "unterminated {s} {k} literal (detected at line {cx.start_line})")
+        else
+            format_into(@&msg, "unterminated {k} literal (detected at line {cx.start_line})")
+        token_error(msg, cx.start_line, cx.start_col + 1)
+
+    # Keep the run start..pos with its final doubled brace collapsed to one.
+    fn keep_collapsed(self: @&Tokenizer, start: i64, brace: u8) -> StrView
+        var out: String = string_with_cap(self.pos - start)
+        out.push_str(self.src.as_view().slice(start, self.pos - 2))
+        out.push(brace)
+        self.arena.push(out)
+        let kept: *String = self.arena.get_ptr(self.arena.len() - 1)
+        kept.as_view()
+
+    fn middle_kind(self: @Tokenizer, cx: FCtx) -> TokenKind
+        if cx.flavor == StringFlavor.TString
+            return TokenKind.TStringMiddle
+        TokenKind.FStringMiddle
+
+    fn empty_at(self: @Tokenizer, kind: TokenKind) -> Token
+        let p: Pos = self.here()
+        Token { kind: kind, text: "", start: p, end: p }
+
+    fn scan_literal_middle(self: @&Tokenizer) -> Result<Token, TokenizeError>
+        let fi: i64 = self.fstack.len() - 1
+        let cx: FCtx = self.fstack[fi]
+        let sl: i64 = self.line
+        let sc: i64 = self.col
+        let start_byte: i64 = self.pos
+        var collapsed: bool = false
+        var coll_brace: u8 = 0
+        loop
+            if self.pos >= self.len()
+                return Err(self.unterminated_fstring(cx))
+            let c: u8 = self.peek()
+            if c == cx.quote
+                if not cx.triple
+                    break
+                if self.peek_at(1) == c and self.peek_at(2) == c
+                    break
+                self.advance_ascii(1)
+                continue
+            if c == '{'
+                if self.peek_at(1) == '{'
+                    self.advance_ascii(2)
+                    collapsed = true
+                    coll_brace = '{'
+                    break
+                break
+            if c == '}'
+                if self.peek_at(1) == '}'
+                    self.advance_ascii(2)
+                    collapsed = true
+                    coll_brace = '}'
+                    break
+                break
+            if c == '\\'
+                self.advance_ascii(1)
+                if self.pos >= self.len()
+                    continue
+                let n: u8 = self.peek()
+                if n == '\n' or (n == '\r' and self.peek_at(1) == '\n')
+                    self.consume_newline()
+                else
+                    self.bump()
+                continue
+            if c == '\n' or (c == '\r' and self.peek_at(1) == '\n')
+                if not cx.triple
+                    return Err(self.unterminated_fstring(cx))
+                self.consume_newline()
+                continue
+            self.bump()
+        if self.pos > start_byte
+            var text: StrView = self.src.as_view().slice(start_byte, self.pos)
+            if collapsed
+                text = self.keep_collapsed(start_byte, coll_brace)
+            self.fstack[fi].flush_done = true
+            let kind: TokenKind = self.middle_kind(cx)
+            let start: Pos = Pos { line: sl, col: sc }
+            let end: Pos = pos_after(start, text)
+            return Ok(Token { kind: kind, text: text, start: start, end: end })
+        let term: u8 = self.peek()
+        if term == cx.quote
+            var quote_width: i64 = 1
+            if cx.triple
+                quote_width = 3
+            let quote_byte: i64 = self.pos
+            self.advance_ascii(quote_width)
+            let dead: FCtx = self.fstack.pop()
+            var end_kind: TokenKind = TokenKind.FStringEnd
+            if dead.flavor == StringFlavor.TString
+                end_kind = TokenKind.TStringEnd
+            return Ok(Token {
+                kind: end_kind,
+                text: self.src.as_view().slice(quote_byte, self.pos),
+                start: Pos { line: sl, col: sc },
+                end: self.here()
+            })
+        if term == '{'
+            let brace_start: Pos = self.here()
+            let brace_byte: i64 = self.pos
+            self.advance_ascii(1)
+            self.fpush_field(fi)?
+            self.line_had_token = true
+            return Ok(self.mk(TokenKind.Op, brace_start, brace_byte))
+        if term == '}'
+            if self.fstack[fi].flush_done
+                self.advance_ascii(1)
+                self.fstack[fi].flush_done = false
+                return Err(literal_error(MSG_SINGLE_BRACE, self.line, self.col))
+            self.fstack[fi].flush_done = true
+            let middle: TokenKind = self.middle_kind(cx)
+            return Ok(self.empty_at(middle))
+        Err(self.unterminated_fstring(cx))
+
+    fn scan_format_spec(self: @&Tokenizer) -> Result<Token, TokenizeError>
+        let fi: i64 = self.fstack.len() - 1
+        let cx: FCtx = self.fstack[fi]
+        let sl: i64 = self.line
+        let sc: i64 = self.col
+        let start_byte: i64 = self.pos
+        loop
+            if self.pos >= self.len()
+                return Err(literal_error(MSG_EXPECT_BRACE, self.line, self.col))
+            let c: u8 = self.peek()
+            if c == '{' or c == '}'
+                break
+            if c == cx.quote
+                return Err(literal_error(MSG_EXPECT_BRACE, self.line, self.col))
+            if c == '\n' or (c == '\r' and self.peek_at(1) == '\n')
+                if not cx.triple
+                    return Err(literal_error(MSG_EXPECT_BRACE, self.line, self.col))
+                self.consume_newline()
+                continue
+            self.bump()
+        if self.pos > start_byte
+            let text: StrView = self.src.as_view().slice(start_byte, self.pos)
+            self.fstack[fi].flush_done = true
+            let kind: TokenKind = self.middle_kind(cx)
+            let start: Pos = Pos { line: sl, col: sc }
+            return Ok(Token { kind: kind, text: text, start: start, end: pos_after(start, text) })
+        let term: u8 = self.peek()
+        if term == '{'
+            if self.fstack[fi].flush_done
+                let brace_start: Pos = self.here()
+                let brace_byte: i64 = self.pos
+                self.advance_ascii(1)
+                self.fpush_field(fi)?
+                return Ok(self.mk(TokenKind.Op, brace_start, brace_byte))
+            if self.peek_at(1) == '{'
+                self.fstack[fi].flush_done = true
+                let kind: TokenKind = self.middle_kind(cx)
+                return Ok(self.empty_at(kind))
+            let brace_start: Pos = self.here()
+            let brace_byte: i64 = self.pos
+            self.advance_ascii(1)
+            self.fpush_field(fi)?
+            return Ok(self.mk(TokenKind.Op, brace_start, brace_byte))
+        if term == '}'
+            if self.fstack[fi].flush_done
+                let brace_start: Pos = self.here()
+                let brace_byte: i64 = self.pos
+                self.advance_ascii(1)
+                self.fpop_field()
+                return Ok(self.mk(TokenKind.Op, brace_start, brace_byte))
+            self.fstack[fi].flush_done = true
+            let kind: TokenKind = self.middle_kind(cx)
+            return Ok(self.empty_at(kind))
+        Err(literal_error(MSG_EXPECT_BRACE, self.line, self.col))
+
+    # --- end of input -----------------------------------------------------
+
+    fn finish(self: @&Tokenizer) -> Result<Token, TokenizeError>
+        if not self.opens.is_empty()
+            let first: Open = self.opens[0]
+            return Err(literal_error(MSG_EOF_MULTILINE, first.line, 0))
+        if not self.fstack.is_empty()
+            let fi: i64 = self.fstack.len() - 1
+            let cx: FCtx = self.fstack[fi]
+            if cx.mode == FMode.FieldExpr or cx.mode == FMode.FormatSpec
+                if cx.saw_newline
+                    return Err(literal_error(MSG_EOF_MULTILINE, self.line, self.col))
+                return Err(literal_error(MSG_EXPECT_BRACE, self.line, self.col))
+            return Err(self.unterminated_fstring(cx))
+        if self.line_had_token
+            let synthetic: Token = Token {
+                kind: TokenKind.Newline,
+                text: "",
+                start: Pos { line: self.line, col: self.col },
+                end: Pos { line: self.line, col: self.col + 1 }
+            }
+            self.line_had_token = false
+            self.logical_start = true
+            self.line += 1
+            self.col = 0
+            self.line_start_pos = self.pos
+            return Ok(synthetic)
+        if self.pos > self.line_start_pos
+            let trailing: Token = Token {
+                kind: TokenKind.NL,
+                text: "",
+                start: Pos { line: self.line, col: self.col },
+                end: Pos { line: self.line, col: self.col + 1 }
+            }
+            self.line += 1
+            self.col = 0
+            self.line_start_pos = self.pos
+            return Ok(trailing)
+        if self.indents.len() > 1
+            self.indents.truncate(self.indents.len() - 1)
+            self.alt_indents.truncate(self.alt_indents.len() - 1)
+            return Ok(Token {
+                kind: TokenKind.Dedent,
+                text: "",
+                start: Pos { line: self.line, col: 0 },
+                end: Pos { line: self.line, col: 0 }
+            })
+        self.finished = true
+        Ok(Token {
+            kind: TokenKind.EndMarker,
+            text: "",
+            start: Pos { line: self.line, col: 0 },
+            end: Pos { line: self.line, col: 0 }
+        })
+
