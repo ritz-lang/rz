@@ -30,9 +30,9 @@ import fs.vfs { S_IFREG, S_IFDIR }
 import fs.dirent { DirentFill, dirent_put, DT_REG, DT_DIR }
 import mm.heap { kalloc, kfree, heap_get_used }
 import mm.pmm { pmm_get_free_pages, pmm_get_total_pages }
-import arch.x86_64.cpu_map { num_cpus, cpu_apic_ids, cpu_map_started }
+import arch.x86_64.cpu_map { MAX_CPUS, num_cpus, cpu_apic_ids, cpu_map_started }
 import drivers.pci { PciDevice, pci_get_device_count, pci_get_device, pci_dev_sid, pci_virtio_modern_id, PCI_VENDOR_REDHAT, PCI_VENDOR_AMAZON, PCI_VENDOR_INTEL, VIRTIO_DEVICE_NET, VIRTIO_DEVICE_BLOCK, VIRTIO_DEVICE_CONSOLE, VIRTIO_DEVICE_RNG, VIRTIO_DEVICE_GPU, VIRTIO_DEVICE_INPUT, E1000E_DEVICE_82574L, E1000E_DEVICE_I218V }
-import proc.table { MAX_PROCS, proc_at, proc_state, proc_name, PROC_FREE }
+import proc.table { MAX_PROCS, proc_at, proc_state, proc_name, proc_cwd_of, proc_last_cpu, PROC_FREE }
 import cap.types { CAP_TYPE_NAMESPACE, CAP_RIGHT_READ }
 import ritzlib.span { Span, span_from_strview }
 import ritzlib.strview { StrView }
@@ -51,6 +51,9 @@ extern fn ioapic_pin_count() -> u32
 # cap/table.ritz; declared for the same reason (its import graph reaches
 # the process layer).
 extern fn cap_process_has(pid: u32, cap_type: u8, right: u32) -> bool
+# arch/x86_64/exceptions.ritz's per-vector delivery count (/sys/irq/<n>/
+# count); declared so this module stays below the interrupt layer.
+extern fn irq_vector_count(vector: u64) -> u64
 
 # A file's text, owned by the caller (kfree(ptr)) once read.
 pub struct SysSnapshot
@@ -201,6 +204,7 @@ pub fn sys_snapshot(reader: u64, path: StrView) -> Result<SysSnapshot, Errno>
         SysPath.MemField(field) => snapshot_mem(field)
         SysPath.PciAddrField(name, field) => snapshot_pci(name, field)
         SysPath.IrqField(field) => snapshot_irq(field)
+        SysPath.IrqVectorCount(n) => snapshot_u64(irq_vector_count(n as u64))
         SysPath.Unknown => Err(Errno.NoEnt)
         SysPath.Root => Err(Errno.IsDir)
         SysPath.ProcRoot => Err(Errno.IsDir)
@@ -211,6 +215,7 @@ pub fn sys_snapshot(reader: u64, path: StrView) -> Result<SysSnapshot, Errno>
         SysPath.PciRoot => Err(Errno.IsDir)
         SysPath.PciAddr(_) => Err(Errno.IsDir)
         SysPath.IrqRoot => Err(Errno.IsDir)
+        SysPath.IrqVector(_) => Err(Errno.IsDir)
 
 fn snapshot_klog() -> Result<SysSnapshot, Errno>
     let ptr: *u8 = kalloc(RING_BUFFER_SIZE)
@@ -231,6 +236,16 @@ fn snapshot_proc(pid: u64, field: ProcField) -> Result<SysSnapshot, Errno>
         ProcField.Pid => snapshot_u64(pid)
         ProcField.Ppid => snapshot_u64(proc_parent_pid(slot))
         ProcField.State => snapshot_text(state_name(proc_state(slot)))
+        ProcField.Cwd => snapshot_text(proc_cwd_of(slot))
+        ProcField.Cpu => snapshot_u64(proc_last_apic(slot))
+
+# The local APIC ID of the CPU slot `slot` last ran on, or 0 for a CPU
+# index the MADT did not record.
+fn proc_last_apic(slot: i32) -> u64
+    let cpu: i32 = proc_last_cpu(slot)
+    if cpu < 0 or cpu as u32 >= num_cpus or cpu >= MAX_CPUS
+        return 0
+    cpu_apic_ids[cpu] as u64
 
 fn proc_parent_pid(slot: i32) -> u64
     let parent: i32 = proc_at(slot).parent
@@ -264,6 +279,7 @@ fn snapshot_pci(name: StrView, field: PciField) -> Result<SysSnapshot, Errno>
         PciField.Device => snapshot_hex((*dev).device_id as u64)
         PciField.Class => snapshot_hex(pci_class(dev))
         PciField.Driver => snapshot_text(driver_name(dev))
+        PciField.Irq => snapshot_u64((*dev).interrupt_line as u64)
 
 fn snapshot_irq(field: IrqField) -> Result<SysSnapshot, Errno>
     match field
@@ -298,6 +314,7 @@ pub fn sys_stat_of(reader: u64, path: StrView) -> Result<Stat, Errno>
                 return Err(Errno.NoEnt)
             return Ok(stat_record(S_IFDIR, 493, 0, 0))
         SysPath.IrqRoot => return Ok(stat_record(S_IFDIR, 493, 0, 0))
+        SysPath.IrqVector(_) => return Ok(stat_record(S_IFDIR, 493, 0, 0))
         SysPath.Klog => pass
         SysPath.CpuCount => pass
         SysPath.ProcField(_, _) => pass
@@ -305,6 +322,7 @@ pub fn sys_stat_of(reader: u64, path: StrView) -> Result<Stat, Errno>
         SysPath.MemField(_) => pass
         SysPath.PciAddrField(_, _) => pass
         SysPath.IrqField(_) => pass
+        SysPath.IrqVectorCount(_) => pass
     match sys_snapshot(reader, path)
         Ok(snap) =>
             let size: u64 = snap.len
@@ -333,6 +351,7 @@ pub fn sys_is_dir(reader: u64, path: StrView) -> bool
         SysPath.PciRoot => true
         SysPath.PciAddr(name) => pci_index_of(name) >= 0
         SysPath.IrqRoot => true
+        SysPath.IrqVector(_) => true
         SysPath.Unknown => false
         SysPath.Klog => false
         SysPath.ProcField(_, _) => false
@@ -341,6 +360,7 @@ pub fn sys_is_dir(reader: u64, path: StrView) -> bool
         SysPath.MemField(_) => false
         SysPath.PciAddrField(_, _) => false
         SysPath.IrqField(_) => false
+        SysPath.IrqVectorCount(_) => false
 
 # Whether the `index`th child of the directory `path` is a directory.
 fn child_is_dir(path: StrView, index: i32) -> bool
@@ -360,8 +380,10 @@ fn child_is_dir(path: StrView, index: i32) -> bool
         SysPath.MemField(_) => false
         SysPath.PciAddr(_) => false
         SysPath.PciAddrField(_, _) => false
-        SysPath.IrqRoot => false
+        SysPath.IrqRoot => index >= 3               # the first three are files
         SysPath.IrqField(_) => false
+        SysPath.IrqVector(_) => false
+        SysPath.IrqVectorCount(_) => false
 
 # The child `index` of the directory `path`: its name written into `out`
 # (the caller keeps the buffer while the Child is used). None past the last
@@ -381,6 +403,7 @@ fn sys_child(reader: u64, path: StrView, index: i32, out: Span<u8>) -> Option<Ch
             else
                 pci_dir_child(index, out)
         SysPath.IrqRoot => irq_root_child(index, out)
+        SysPath.IrqVector(_) => irq_vector_child(index, out)
         _ => 0
     if n <= 0
         return None
@@ -422,6 +445,10 @@ fn proc_dir_child(pid: u64, index: i32, out: Span<u8>) -> i64
         return copy_name(out, "ppid")
     if index == 3
         return copy_name(out, "state")
+    if index == 4
+        return copy_name(out, "cwd")
+    if index == 5
+        return copy_name(out, "cpu")
     0
 
 fn cpu_root_child(index: i32, out: Span<u8>) -> i64
@@ -474,6 +501,8 @@ fn pci_dir_child(index: i32, out: Span<u8>) -> i64
         return copy_name(out, "class")
     if index == 3
         return copy_name(out, "driver")
+    if index == 4
+        return copy_name(out, "irq")
     0
 
 fn irq_root_child(index: i32, out: Span<u8>) -> i64
@@ -483,6 +512,18 @@ fn irq_root_child(index: i32, out: Span<u8>) -> i64
         return copy_name(out, "nic_vector")
     if index == 2
         return copy_name(out, "nic_driver")
+    let vector: i32 = index - 3
+    if vector < 0 or vector > 255
+        return 0
+    var buf: [32]u8
+    let n: i64 = fmt_u64_line(vector as u64, @buf)
+    if n <= 0
+        return 0
+    copy_bytes(out, @buf[0], n - 1)
+
+fn irq_vector_child(index: i32, out: Span<u8>) -> i64
+    if index == 0
+        return copy_name(out, "count")
     0
 
 fn copy_name(out: Span<u8>, s: StrView) -> i64
