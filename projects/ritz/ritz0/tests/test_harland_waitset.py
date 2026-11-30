@@ -375,7 +375,7 @@ fn main() -> i32
         return 7
     if not is_bad_bits(shm_notify(APP1, APP, EVENT_DATA | EVENT_DRIVER_GONE))
         return 8
-    if not is_bad_bits(shm_notify(APP1, APP, 0)) or not is_bad_bits(shm_notify(APP1, APP, EVENT_RESERVED_32))
+    if not is_bad_bits(shm_notify(APP1, APP, 0)) or not is_bad_bits(shm_notify(APP1, APP, EVENT_SYS))
         return 9
     if shm_latch_bits(APP1, SERVICE) != 0 or not shm_latch_held(APP1, SERVICE)
         return 10

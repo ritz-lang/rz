@@ -718,6 +718,14 @@ restart_checks() {
     else
         echo "PASS: the restart budget was spent and NetAddr stayed NoDev"
     fi
+    # /sys/net is netd's prefix (AGAST #5097): once no service is left the
+    # kernel forwards nothing and answers an Errno instead of waiting.
+    if grep -aqF "[net-restart] /sys/net is an Errno after netd died" "$SERIAL"; then
+        echo "PASS: a /sys/net read after netd died answered an Errno, not a hang"
+    else
+        echo "FAIL: /sys/net still answered (or hung) after netd died"
+        rc=1
+    fi
 }
 
 # e1000e_checks SERIAL: the e1000e boot's own lines (AGAST #4893,

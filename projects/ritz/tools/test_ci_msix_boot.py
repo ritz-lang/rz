@@ -109,6 +109,7 @@ con.connect(path)
 PROMPT = b"rzsh> "
 EXIST = "udp-recv: net_bind: Errno.Exist (port in use) (-17)"
 job = None  # the background udp-recv's socket
+rx = [0]    # /sys/net's rx_packets: a ping's reply frames
 
 
 def bind():
@@ -131,6 +132,7 @@ def run(cmd):
         fake = os.environ.get("FAKE_PING")
         if fake:
             return [fake], 0
+        rx[0] += 3
         return [
             "9 bytes from 10.0.2.2: icmp_seq=1 time=0.512 ms",
             "9 bytes from 10.0.2.2: icmp_seq=2 time=0.613 ms",
@@ -138,6 +140,24 @@ def run(cmd):
             "3 packets transmitted, 3 received, 0% packet loss",
             "rtt min/avg/max = 0.512/0.613/0.714 ms",
         ], 0
+    if argv == ["ping", "-c", "1", "10.0.2.2"]:
+        rx[0] += 1
+        return [
+            "9 bytes from 10.0.2.2: icmp_seq=1 time=0.512 ms",
+            "1 packets transmitted, 1 received, 0% packet loss",
+            "rtt min/avg/max = 0.512/0.512/0.512 ms",
+        ], 0
+    # /sys/net, served by netd through the kernel's service mount (#5097).
+    if argv == ["cat", "/sys/net/eth0/rx_packets"]:
+        return [str(rx[0])], 0
+    if argv == ["cat", "/sys/net/eth0/mac"]:
+        return ["52:54:00:12:34:56"], 0
+    if argv == ["cat", "/sys/net/arp"]:
+        return ["10.0.2.2 52:55:0a:00:02:02"], 0
+    if argv == ["ls", "-1", "/sys/net"]:
+        return ["arp", "eth0", "sockets"], 0
+    if argv == ["ls", "-1", "/sys/net/eth0"]:
+        return ["addr", "drops", "mac", "rx_bytes", "rx_packets", "tx_bytes", "tx_packets"], 0
     if argv[:2] == ["udp-send", "10.0.2.2"]:
         u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         u.sendto(argv[3].encode(), ("127.0.0.1", int(argv[2])))
@@ -324,7 +344,8 @@ SEAT_OK = SEAT_RELEASE + SEAT_NETD + NETD_CONFIGURED
 # each replacement brings the NIC back to a lease; the fourth death spends
 # the budget.
 RESTART_SPENT = r"[net] netd restart budget spent: NetAddr stays NoDev until reboot\n"
-RESTART_SETTLED = r"[net-restart] NetAddr still NoDev 2000 ms after the budget was spent\n"
+RESTART_SETTLED = (r"[net-restart] NetAddr still NoDev 2000 ms after the budget was spent\n"
+                   r"[net-restart] /sys/net is an Errno after netd died\n")
 
 
 def nic_reset(pid: int, status: int = 0) -> str:
@@ -368,10 +389,14 @@ SHELL_OK = (RING1_PARKED + SEAT_OK).replace(r"\n", "\r\n")
 # kinds.
 SYS_NETD_VIRTIO = r"[sys_test] pci 0000:00:04.0 driver netd vendor 0x1af4\n"
 SYS_NETD_E1000E = r"[sys_test] pci 0000:00:04.0 driver netd vendor 0x8086\n"
+# /sys/net is served by netd through the kernel's service mount (AGAST
+# #5097): sys_net_test read its counters, pinged the gateway and saw
+# rx_packets grow.
+SYS_NET_TEST = r"[sys_net_test] PASS: /sys/net rx_packets 3 -> 4\n"
 VTD_OK = (NVME_TABLE.replace(PCI_PORT_IO, "") + IR_ON + TE_ON + NET_MODERN + NIC_DMA_OK + NIC_ON
           + RING1_PARKED + NET_PLATFORM + RX_CAPPED + DRIVER_UP + DHCP_OK + TX_BURST_OK + interrupts(8)
           + driver_parks(41) + NVME_OK + BLK_MODERN + BLK_ON + INPUT_ON + blk_waits() + SEAT_OK + NETD_AP_OK + RESTART_OK
-          + SYS_NETD_VIRTIO + SUITE_PASSED)
+          + SYS_NETD_VIRTIO + SYS_NET_TEST + SUITE_PASSED)
 
 
 # The e1000e boot (AGAST #4893): the same machine as vtd with QEMU's 82574L
@@ -398,7 +423,7 @@ def e1000e_parks(p: int) -> str:
 E1000E_OK = (NVME_TABLE.replace(PCI_PORT_IO, "") + IR_ON + TE_ON + E1000E_PROBE + E1000E_DMA_OK + E1000E_ON
              + E1000E_BAR0 + RING1_PARKED + E1000E_UP + DHCP_OK + TX_BURST_OK + e1000e_interrupts(9)
              + e1000e_parks(24) + NVME_OK + BLK_MODERN + BLK_ON + INPUT_ON + blk_waits() + SEAT_OK + NETD_AP_OK + RESTART_OK
-             + SYS_NETD_E1000E + SUITE_PASSED)
+             + SYS_NETD_E1000E + SYS_NET_TEST + SUITE_PASSED)
 SHELL_E1000E_OK = (RING1_PARKED + E1000E_UP + SEAT_OK).replace(r"\n", "\r\n")
 
 # The e1000e-msi boots (AGAST #4895): the e1000e boots with nic-msi, on the

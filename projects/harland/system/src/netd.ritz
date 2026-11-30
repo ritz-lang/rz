@@ -72,7 +72,7 @@ import ritzlib.random { getrandom }
 import driver_abi.boot { NETD_POLL_SPIN, DriverBoot, DriverWindow, ServiceBoot, DRV_RING_BASE, SERVICE_BOOT_MAGIC, SERVICE_BOOT_TSC_MIN_HZ, driver_boot_at, service_boot_at }
 import driver_abi.dma { DmaAlloc }
 import driver_abi.link { NetInfo, link_publish }
-import driver_abi.wait { WaitRequest, WaitSource, WaitEvent, EVENT_DATA, EVENT_SPACE, EVENT_PEER_CLOSE, EVENT_DRIVER_GONE, EVENT_ATTACH, WAIT_OUT_CAP, WAIT_NOTIFY_CAP, DEVICE_WAIT_MS }
+import driver_abi.wait { WaitRequest, WaitSource, WaitEvent, EVENT_DATA, EVENT_SPACE, EVENT_PEER_CLOSE, EVENT_DRIVER_GONE, EVENT_ATTACH, EVENT_SYS, WAIT_OUT_CAP, WAIT_NOTIFY_CAP, DEVICE_WAIT_MS }
 import nic.nic { Nic, DmaRun }
 import nic.virtio { VirtioNic, VirtioRegs, VirtioDma, VirtioMsix, VirtioUp, BootWindows, VirtioUpError, RX_BUFFERS, TX_BUFFERS, COMMON_LEN, NOTIFY_LEN, NET_CFG_LEN, ring_run_bytes, virtio_pool_bytes }
 import nic.e1000e { E1000eNic, MmioRegs, Regs, E1000eDma, UpError, E1000E_RING_USABLE, ring_bytes, pool_bytes, E1000ePart, e1000e_part, up_error_name }
@@ -93,6 +93,7 @@ const NR_NET_PUBLISH: i64 = 226
 const NR_SHM_MAP: i64 = 227
 const NR_SHM_NOTIFY: i64 = 230
 const NR_DRV_NOTIFY_WAIT: i64 = 231
+const NR_SYSFS_REGISTER: i64 = 233
 
 # A syscall's return: its non-negative value, or the errno.
 fn sys_result(r: i64) -> Result<u64, Errno>
@@ -585,6 +586,12 @@ fn take_over<N: Nic>(svc: @&NetSvc<N>) -> bool
 # The service
 # ============================================================================
 
+fn sysfs_register() -> Result<(), Errno>
+    let prefix: StrView = "/sys/net"
+    match sys_result(syscall2(NR_SYSFS_REGISTER, prefix.ptr as i64, prefix.len as i64))
+        Ok(_) => Ok(())
+        Err(e) => Err(e)
+
 # An ATTACH record's exchange: map it and serve it, or drop it.
 fn attach<N: Nic>(svc: @&NetSvc<N>, h: u64)
     match shm_map(h)
@@ -592,6 +599,14 @@ fn attach<N: Nic>(svc: @&NetSvc<N>, h: u64)
             if not svc.attach(h, va)
                 cap_revoke(h)
         Err(_) => cap_revoke(h)
+
+# One forwarded /sys/net request (EVENT_SYS): map the request
+# page the kernel queued, answer it, and leave the handle for the kernel to
+# revoke once it has copied the reply out of its own mapping.
+fn serve_sys<N: Nic>(svc: @&NetSvc<N>, h: u64)
+    match shm_map(h)
+        Ok(va) => svc.sys_serve(va, now_ms())
+        Err(_) => pass
 
 # "[netd] configured a.b.c.d" when the bound address changes, once each.
 # 0 for none: 0.0.0.0 is never a lease's address.
@@ -662,6 +677,8 @@ fn wait_and_take<N: Nic + FirstDma>(svc: @&NetSvc<N>, deadline: u64) -> Result<(
             for i in 0..events.len
                 if (events[i].bits & EVENT_ATTACH) != 0
                     attach(svc, events[i].handle)
+                else if (events[i].bits & EVENT_SYS) != 0
+                    serve_sys(svc, events[i].handle)
             # A flood stopped the pass at its last flush point: the wait
             # only checked (deadline 0); let others run first.
             if svc.yield_due()
@@ -727,6 +744,10 @@ fn run_once<N: Nic + FirstDma>(svc: @&NetSvc<N>, poller: @&Poller) -> Result<(),
     park(svc)
 
 fn serve<N: Nic + FirstDma>(svc: @&NetSvc<N>) -> i32
+    # netd owns /sys/net: the kernel forwards reads under it here.
+    match sysfs_register()
+        Ok(_) => print("[netd] /sys/net registered\n")
+        Err(_) => print("[netd] /sys/net not registered\n")
     let hz: u64 = g_service.tsc_hz
     var poller: Poller = Poller.new(poll_ticks(g_boot.poll_us, hz), poll_ticks(POLL_CHECK_US, hz))
     log_placement()
