@@ -35,7 +35,7 @@ import test_table_rows as table_rows
 from test_ritz1_move_param import _compile
 from test_table_rows import Row, Run
 
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 SPAN = "import ritzlib.span\n\n"
 

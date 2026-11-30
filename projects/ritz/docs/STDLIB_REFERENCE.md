@@ -4716,7 +4716,7 @@ pub fn main(args: Span<StrView>) -> i32
 ```
 
 ritz1 compiles this module: `77_args` and the tier2 examples ported to it in
-#1490 build and pass under ritz1 and ritz1_selfhosted.
+#1490 build and pass under ritz1_bootstrap and ritz1.
 
 ---
 

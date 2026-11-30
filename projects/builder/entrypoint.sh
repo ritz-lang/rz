@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build and test one package with the image's ritz1_selfhosted (AGAST #4823).
+# Build and test one package with the image's ritz1 (AGAST #4823).
 #
 #   docker run --rm --network=none --security-opt seccomp=unconfined \
 #     -v "$PWD/projects/sage:/src/projects/sage:ro" \
@@ -18,14 +18,14 @@
 # succeeded and every test passed. --build-only skips tests (harland's
 # kernel: the image has no QEMU).
 #
-# The compiler is the image's ritz1_selfhosted, named by $RITZ1 and by
-# `./rz0 build|test --compiler ritz1_selfhosted`. The default compiler is
+# The compiler is the image's ritz1, named by $RITZ1 and by
+# `./rz0 build|test --compiler ritz1`. The default compiler is
 # never used. The two must be the same file.
 #
 # The workspace is the image's /rz, or $RZ_ROOT: a whole checkout mounted
 # read-only (main.yml's builder-matrix, AGAST #4847), whose sources then
 # replace the image's. The compiler stays the image's: a checkout's own
-# ritz1/build is never used, and the image's ritz1_selfhosted is linked where
+# ritz1/build is never used, and the image's ritz1 is linked where
 # the pipeline looks for it.
 #
 # The CAS (compiled modules: the package's, ritzlib's, ritzunit's) is private
@@ -43,8 +43,8 @@
 #
 #   rz-builder --cache-key
 #
-# prints the key and exits: ritz1-<first 16 of ritz1_selfhosted's sha256,
-# the image's dev.ritz.ritz1-selfhosted.sha256 label>-clang-<version>.
+# prints the key and exits: ritz1-<first 16 of ritz1's sha256,
+# the image's dev.ritz.ritz1.sha256 label>-clang-<version>.
 set -euo pipefail
 
 RZ_ROOT=${RZ_ROOT:-/rz}
@@ -82,7 +82,7 @@ else
     exit 2
 fi
 
-SELFHOSTED=projects/ritz/ritz1/build/ritz1_selfhosted
+SELFHOSTED=projects/ritz/ritz1/build/ritz1
 IMAGE_RITZ1=/rz/$SELFHOSTED
 if [[ -z ${RITZ1:-} ]]; then
     if [[ $RZ_ROOT != /rz && -x $IMAGE_RITZ1 ]]; then
@@ -91,7 +91,7 @@ if [[ -z ${RITZ1:-} ]]; then
         RITZ1=$RZ_ROOT/$SELFHOSTED
     fi
 fi
-[[ -x $RITZ1 ]] || { echo "rz-builder: ritz1_selfhosted is not executable at $RITZ1" >&2; exit 2; }
+[[ -x $RITZ1 ]] || { echo "rz-builder: ritz1 is not executable at $RITZ1" >&2; exit 2; }
 
 cache_key() {
     local sha clang_version
@@ -192,7 +192,7 @@ fi
 # One entry of a source directory, placed in the workspace: a Python file is
 # copied, anything else linked. Python resolves a script's symlink, so a
 # linked build.py would import build_pipeline from the source tree, look for
-# ritz1_selfhosted there and put the runtime objects next to it, in a
+# ritz1 there and put the runtime objects next to it, in a
 # read-only mount (AGAST #4847). Ritz sources stay links: the import
 # resolver names a module by its real path, and a copy beside a link would
 # be two definitions of one module.
@@ -282,7 +282,7 @@ if [[ $(readlink -f "$WS/$SELFHOSTED") != $(readlink -f "$RITZ1") ]]; then
     ln -sfn "$RITZ1" "$WS/$SELFHOSTED"
 fi
 
-# The binary --compiler ritz1_selfhosted will execute, by the pipeline's
+# The binary --compiler ritz1 will execute, by the pipeline's
 # own path, must be the file $RITZ1 names.
 chosen=$(cd "$WS" && python3 -c '
 import sys
@@ -292,7 +292,7 @@ import build_pipeline
 print(Path(build_pipeline.RITZ1_SELFHOSTED_BIN).resolve())
 ')
 if [[ $(readlink -f "$RITZ1") != $(readlink -f "$chosen") ]]; then
-    echo "rz-builder: RITZ1=$RITZ1 is not the ritz1_selfhosted this workspace runs ($chosen)" >&2
+    echo "rz-builder: RITZ1=$RITZ1 is not the ritz1 this workspace runs ($chosen)" >&2
     exit 2
 fi
 export RITZ1
@@ -371,11 +371,11 @@ unset RZ_ROOT
 
 cd "$WS"
 set +e
-./rz0 build "$REL" --compiler ritz1_selfhosted 2>&1 | tee "$OUT/build.log"
+./rz0 build "$REL" --compiler ritz1 2>&1 | tee "$OUT/build.log"
 build_rc=${PIPESTATUS[0]}
 test_rc=0
 if [[ $BUILD_ONLY -eq 0 && $build_rc -eq 0 ]]; then
-    ./rz0 test "$REL" --compiler ritz1_selfhosted 2>&1 | tee "$OUT/test.log"
+    ./rz0 test "$REL" --compiler ritz1 2>&1 | tee "$OUT/test.log"
     test_rc=${PIPESTATUS[0]}
 else
     : > "$OUT/test.log"

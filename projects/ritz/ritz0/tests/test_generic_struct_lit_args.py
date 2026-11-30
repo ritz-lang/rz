@@ -23,7 +23,7 @@ LARB R51 (AGAST #3314) rules that the literal infers them, and ritz0 does
 
 The inferred args are the literal's `type_args`, as if written, so the move
 checker sees `Box2 { v: <a Drop T> }` move (test_ownership_drops_ritz0).
-ritz1 and ritz1_selfhosted infer them the same way (#3408): generic_infer's
+ritz1_bootstrap and ritz1 infer them the same way (#3408): generic_infer's
 gi_struct_lit_args renames the literal to the instance, `Box2$u8`, before
 monomorph, as if spelled out.  #3311's refused rows (an untyped let, a typed
 let, a tail, an argument, two params, a generic fn, an `impl<X>` method, the
@@ -48,7 +48,7 @@ pytestmark = [pytest.mark.integration, pytest.mark.batched]
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 RITZ1_BUILD = RITZ_ROOT / "ritz1" / "build"
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 # Lines 1-7: a plain struct, a one- and a two-parameter generic struct.
 HEAD = ("struct T\n    id: i32\n"
@@ -184,7 +184,7 @@ RUNS = {
 
 ALL = tuple(COMPILERS)
 
-# LARB R51a: ritz0 (#3430), ritz1 and ritz1_selfhosted (#3431, generic_infer).
+# LARB R51a: ritz0 (#3430), ritz1_bootstrap and ritz1 (#3431, generic_infer).
 # name -> (compilers, source, exit code)
 R51A_INFERS = {
     # LARB R51a (#3430): a field whose type names none of the outer's
@@ -278,7 +278,7 @@ R51A_ERRORS = {
                                   "`W5<A> { .. }`"),
     # ...and a whole component: `My` is no prefix of `My_B`, so A doesn't bind
     # the `B`.  ritz0, whose mangling differs, refuses the field instead.
-    "piece_is_a_whole_component": (("ritz1_bootstrap", "ritz1_selfhosted"),
+    "piece_is_a_whole_component": (("ritz1_bootstrap", "ritz1"),
                                    "struct My\n    n: i32\nstruct My_B\n    n: i32\n"
                                    "struct W6<A>\n    t: Two<My, A>\n"
                                    "fn main() -> i32\n    let x: u8 = 1\n"
@@ -286,7 +286,7 @@ R51A_ERRORS = {
                                    "16:13", "can't infer `A` for `W6`: write its type arguments, "
                                    "`W6<A> { .. }`"),
     # ...nor `Mz`, the same length, for `My`.
-    "piece_is_its_name": (("ritz1_bootstrap", "ritz1_selfhosted"),
+    "piece_is_its_name": (("ritz1_bootstrap", "ritz1"),
                           "struct My\n    n: i32\nstruct Mz\n    n: i32\n"
                           "struct W8<A>\n    t: Two<My, A>\n"
                           "fn main() -> i32\n    let x: u8 = 1\n"
@@ -294,7 +294,7 @@ R51A_ERRORS = {
                           "16:13", "can't infer `A` for `W8`: write its type arguments, "
                           "`W8<A> { .. }`"),
     # ...nor of `MyX`: a piece matches the whole name.
-    "piece_is_a_whole_name": (("ritz1_bootstrap", "ritz1_selfhosted"),
+    "piece_is_a_whole_name": (("ritz1_bootstrap", "ritz1"),
                               "struct My\n    n: i32\nstruct MyX\n    n: i32\n"
                               "struct W7<A>\n    t: Two<My, A>\n"
                               "fn main() -> i32\n    let x: u8 = 1\n"

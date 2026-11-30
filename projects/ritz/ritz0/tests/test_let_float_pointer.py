@@ -151,7 +151,7 @@ FORMS = {
                                   "    return f(N)\n", 7, 17),
 }
 
-# ritz1 and ritz1_selfhosted: forms with no located refusal yet (none since
+# ritz1_bootstrap and ritz1: forms with no located refusal yet (none since
 # AGAST #3626).
 RITZ1_GAPS = {}
 
@@ -201,7 +201,7 @@ def test_ritz0_refuses_pointer_into_float(tmp_path, name):
 
 
 def _ritz1_params():
-    for compiler in ("ritz1_bootstrap", "ritz1_selfhosted"):
+    for compiler in ("ritz1_bootstrap", "ritz1"):
         for name in FORMS:
             marks = ()
             if name in RITZ1_GAPS:

@@ -32,8 +32,8 @@ from tokens import TokenType
 U64_MAX = "18446744073709551615"
 
 # Every compiler, as test_ref_into_value runs a row: the rule is the language's,
-# not ritz0's, and ritz1_selfhosted must accept what ritz1 does.
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+# not ritz0's, and ritz1 must accept what ritz1 does.
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 
 # --- lexing and parsing -------------------------------------------------------

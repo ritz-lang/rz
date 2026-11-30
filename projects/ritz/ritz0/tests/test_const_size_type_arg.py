@@ -102,7 +102,7 @@ def test_unknown_const_in_type_arg_is_a_diagnostic():
     assert "M" in str(errors[0])
 
 
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 # The ticket's repro, plus a struct literal and a folded expression.  Each
 # returns 0, or the number of the check that failed.

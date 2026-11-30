@@ -17,7 +17,7 @@ its size, the fn and the frame's total.  A frame of exactly the limit is
 accepted.  There is no opt-out attribute: a deliberately big frame goes on
 the heap or in a static.  ritz1 refuses with the same rule and words (#3739).
 
-Each row compiles once per compiler (ritz0, ritz1, ritz1_selfhosted; no
+Each row compiles once per compiler (ritz0, ritz1_bootstrap, ritz1; no
 link), so the matrix is one row per rule: a single local, a sum of locals
 (largest is not the first), a temporary, and the boundary.
 """

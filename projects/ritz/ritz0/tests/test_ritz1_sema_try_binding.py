@@ -20,7 +20,7 @@ THE TESTS
 
 Each carrier shape, with `if x.b`, `if x.m()` and `if not x.m()` on the
 binding, compiles on all three compilers.  Every row failed on ritz1 and
-ritz1_selfhosted before the change.
+ritz1 before the change.
 """
 
 import pytest
@@ -29,7 +29,7 @@ from test_ref_into_value import _compile
 
 pytestmark = pytest.mark.integration
 
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 PRELUDE = """\
 struct T

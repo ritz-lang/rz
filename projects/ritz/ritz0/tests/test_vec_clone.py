@@ -76,7 +76,7 @@ pub fn main() -> i32
 """
 
 
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap", "ritz1"])
 def test_vec_clone_copies_without_aliasing(ritz1_bin, tmp_path, compiler):
     code = _run_pkg(compiler, tmp_path, "vec_clone", PROGRAM)
     assert code == 0, f"{compiler}: vec_clone check {code} failed (see PROGRAM)"

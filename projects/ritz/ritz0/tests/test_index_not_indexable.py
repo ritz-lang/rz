@@ -8,7 +8,7 @@
 
 On origin/main cd81af88 ritz0 refused `sv[0][1]` with §7.8's located error, but
 said "Cannot index type: i32" unlocated for `v[0][1]` on a `Vec<i32>`, and raised a
-Python AttributeError or ValueError for `(*v)[1]`.  ritz1 and ritz1_selfhosted
+Python AttributeError or ValueError for `(*v)[1]`.  ritz1_bootstrap and ritz1
 failed at clang, said "unhandled EXPR_MEMBER", or compiled them.
 
 Now each is one located error on all three, in the shape of #2440's NOT_A_BUFFER:
@@ -39,7 +39,7 @@ pytestmark = pytest.mark.batched
 compile_with = for_header.compile_with
 run_with = for_header.run_with
 
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 # The element is a struct without `Index`, or a scalar: §7.8's words (index_rules.py).
 NEEDS_INDEX = index_rules.needs_index
@@ -69,7 +69,7 @@ NOT_INDEXABLES = {
     "array_scalar_element": ("i32", "    var a: [3]i32 = [10, 20, 30]\n", "    return a[0]@[1]\n"),
     "struct_local": ("S", "    var s: S = S { x: 1, y: 2 }\n", "    return s@[1].x\n"),
     # AGAST #2886: a scalar local.  ritz0 said "Cannot index type: i32" unlocated;
-    # ritz1 and ritz1_selfhosted compiled it.
+    # ritz1_bootstrap and ritz1 compiled it.
     "scalar_local": ("i32", "    var n: i32 = 5\n", "    return n@[1]\n"),
     "scalar_local_store": ("i32", "    var n: i32 = 5\n", "    n@[1] = 7\n    return n\n"),
     "scalar_local_add": ("i32", "    var n: i32 = 5\n", "    n@[1] += 7\n    return n\n"),
@@ -119,7 +119,7 @@ def test_a_value_is_not_a_pointer(compile_with, name, compiler):
 
 # AGAST #2885: the same `*x` outside a `[]`.  ritz0 raised an unlocated Python
 # ValueError ("Cannot dereference non-pointer") from each of its three deref sites
-# (a read, a `*x = ...` store, an `@*x`); ritz1 and ritz1_selfhosted compiled them.
+# (a read, a `*x = ...` store, an `@*x`); ritz1_bootstrap and ritz1 compiled them.
 # `^` marks the `*`.
 INT = "    var n: i32 = 5\n"
 VEC = _new("i32", (10, 20, 30))

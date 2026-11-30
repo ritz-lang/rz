@@ -27,7 +27,7 @@ import test_table_rows as table_rows
 from array_rules import ELEMENT_MISMATCH
 from test_table_rows import Row, Run, assert_refusals, ritzlib_build
 
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 SPAN = "import ritzlib.span\n\n"
 

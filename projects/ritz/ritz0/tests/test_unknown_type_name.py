@@ -1,7 +1,7 @@
 """A type name that names nothing is refused, at the name (AGAST #3932).
 
 `struct P` / `name: Nope` and `let q: Nope = 0` compiled under ritz0, which
-laid `Nope` out as an opaque `{ i8 }`; ritz1 and ritz1_selfhosted emitted
+laid `Nope` out as an opaque `{ i8 }`; ritz1_bootstrap and ritz1 emitted
 `%Nope` IR clang refused with no source location ("use of undefined type
 named 'Nope'", or "'%.3' defined with type 'i64' but expected '%Nope'").
 The rule: every compiler says "unknown type `Nope`" where the name is

@@ -31,7 +31,7 @@ from test_ref_into_value import _compile
 
 pytestmark = pytest.mark.integration
 
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 PRELUDE = """\
 import ritzlib.gvec { Vec, vec_new }

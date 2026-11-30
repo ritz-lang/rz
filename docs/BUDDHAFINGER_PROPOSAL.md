@@ -352,7 +352,7 @@ matches the current revision. Do not send probe requests to pull diagnostics;
 they would force extra compiles. Use a timeout and report server failures in
 the status area. Selectively suspend sync above a measured document size
 while keeping navigation and lexical colors available. Start the real server
-on Linux with `RITZ1` pointing to `ritz1_selfhosted`.
+on Linux with `RITZ1` pointing to `ritz1`.
 
 Local editing and lexical colors work on either platform. ritz-lsp on Harland
 is its own milestone (see below).
@@ -390,14 +390,14 @@ save described above, with separate RAM-only and persistent success criteria.
 
 Use a dedicated Buddhafinger test entry point and CI job. Build the editor,
 Ritz test binaries, and the real server used by editor tests with
-`ritz1_selfhosted` only. Assume a Docker image supplies the packaged compiler
+`ritz1` only. Assume a Docker image supplies the packaged compiler
 and its build dependencies. Use the same image and compiler artifact for
 Linux and Harland targets, pass the compiler explicitly at each build entry
 point, and set `RITZ1` to the packaged compiler for real-server tests.
 
 Indium's initramfs build currently invokes `rz build` with the default
 compiler for each manifest entry. Before registering Buddhafinger there,
-give its staging path an explicit `ritz1_selfhosted` build using the image.
+give its staging path an explicit `ritz1` build using the image.
 Have the packaging test verify the compiler selection and that the resulting
 Harland ELF is staged. Compiler bootstrap belongs to the upstream image build. Keep Buddhafinger out of the compiler regression
 suites and generic workspace multi-compiler build and test sweeps through a

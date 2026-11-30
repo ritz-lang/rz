@@ -8,7 +8,7 @@
 
 `deep` at Cell<i32> calls `deep` at Cell<Cell<i32>>, which calls it at
 Cell<Cell<Cell<i32>>>, and so on.  ritz0 gave up after 100 rounds and died in
-the emitter with a Python traceback; ritz1 and ritz1_selfhosted never finished.
+the emitter with a Python traceback; ritz1_bootstrap and ritz1 never finished.
 All three compilers now cap how deep instantiation goes: an instance
 discovered while specialising another is one generation deeper, and past 64
 generations instantiation stops with an error at the generic impl, naming the
@@ -30,7 +30,7 @@ import pytest
 
 from test_right_shift import RITZ1_BUILD, RITZ_ROOT, _run
 
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 # The ticket's program.  The impl is on line 3, column 1.
 RECURSIVE = """\

@@ -19,14 +19,14 @@ receiver (#4774) but not a const. Nor did its bool check: `if
 HEX.eq("..")` took `HEX`, neither local nor global, for a static call's
 type name, so `eq`'s bool was unknown and an `if` or `assert` on it refused.
 
-Every row runs on ritz0, ritz1 and ritz1_selfhosted.
+Every row runs on ritz0, ritz1_bootstrap and ritz1.
 """
 
 import pytest
 
 from test_ref_into_value import _compile
 
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 
 PRELUDE = (

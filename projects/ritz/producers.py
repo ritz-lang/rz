@@ -37,7 +37,7 @@ projects/rllvm, projects/razm and projects/rld, with every switch thrown so
 a tool is never built (or linked) by one of the tools, and copied with its
 manifest into `TOOLS_DIR`. The compiler is
 ritz0, or where ritz0 can't run (the builder image ships no llvmlite) the
-ritz1_selfhosted or ritz1 beside it (`tool_compiler`). The copy is current
+ritz1_bootstrap or ritz1 beside it (`tool_compiler`). The copy is current
 while every source its manifest lists still has the recorded sha256, under
 the same compiler, so an edit to razm, rllvm or a ritzlib module they import
 rebuilds them on the next build.
@@ -324,14 +324,14 @@ def is_current(binary: Path) -> bool:
 def tool_compiler() -> str:
     """The compiler that builds rllvm and razm: ritz0 where its back end
     (llvmlite) imports, else the ritz1-family binary that is built,
-    ritz1_selfhosted first. ProducerError when there is none."""
+    ritz1 first. ProducerError when there is none."""
     with _LOCK:
         if "compiler" not in _MEMO:
             import importlib.util
             if importlib.util.find_spec("llvmlite") is not None:
                 _MEMO["compiler"] = "ritz0"
             else:
-                built = [c for c in ("ritz1_selfhosted", "ritz1_bootstrap")
+                built = [c for c in ("ritz1", "ritz1_bootstrap")
                          if (ROOT / "ritz1" / "build" / c).is_file()]
                 if not built:
                     raise ProducerError(

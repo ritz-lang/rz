@@ -8,7 +8,7 @@ global of a type with `Drop` is an error.  A struct const is read-only data
 like a const array (R48): `@C` is `@S`, `@&C` and a write through it are
 errors, and it isn't a pattern.
 
-ritz0 wrote the rule first; ritz1 and ritz1_selfhosted run the same rows
+ritz0 wrote the rule first; ritz1_bootstrap and ritz1 run the same rows
 (AGAST #3480), so one rule reads the same under all three compilers.  Each
 run row is a program that exits 3 when every value it reads is right, and a
 distinct code otherwise; the rows are cut by code path, not by the cross
@@ -33,7 +33,7 @@ RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 
 # The same rows under each compiler.
-COMPILERS = ("ritz0", "ritz1_bootstrap", "ritz1_selfhosted")
+COMPILERS = ("ritz0", "ritz1_bootstrap", "ritz1")
 
 # Shared declarations: a struct with every field kind the rule lowers, a
 # unit-only enum and an enum with a payload (its unit variant has a data

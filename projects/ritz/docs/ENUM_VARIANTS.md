@@ -318,7 +318,7 @@ that no code in the repo had ever used a variant with more than one field:
    variant payload types. *(User enums: AGAST #1797, which records them.)*
 
 The regression matrix runs every case against ritz0, ritz1 and
-ritz1_selfhosted. Since AGAST #1295, `test_issue_struct_enum_variants` and
+ritz1. Since AGAST #1295, `test_issue_struct_enum_variants` and
 `test_issue_enum_multi_field_tuple` pass on all three, the latter pinning each
 field's byte offset to ritz0's.
 

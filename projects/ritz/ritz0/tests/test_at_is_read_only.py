@@ -6,7 +6,7 @@ or through a chain of fields. A write that reaches a raw `*T` first isn't judged
 it writes the pointee.
 Rule 2: `@x` of a `let`'s own storage doesn't fit `@&T` or `:&`, at any slot.
 
-Each row runs on ritz0, ritz1 and ritz1_selfhosted, and all three must report
+Each row runs on ritz0, ritz1_bootstrap and ritz1, and all three must report
 the same `line:col: message`.
 
 `@x` of a `var` into `@&T` or `:&` is #2339's error, and whether an `@x` held in a

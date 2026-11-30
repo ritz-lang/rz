@@ -7,7 +7,7 @@ THE DEFECT
     pub fn main() -> i32
         return pass(2)
 
-ritz0: exit 3.  ritz1 and ritz1_selfhosted: `1:4: unexpected 'pass'`.
+ritz0: exit 3.  ritz1_bootstrap and ritz1: `1:4: unexpected 'pass'`.
 docs/LANGUAGE_SPEC.md says `self` and `pass` are not keywords, just ordinary
 identifiers, but ritz1's lexer made `pass` a PASS token, so no name position
 (fn, param, local, field, member, call) accepted it.
@@ -31,7 +31,7 @@ import test_ritz1_for_header as for_header
 compile_with = for_header.compile_with
 run_with = for_header.run_with
 
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 PROGRAMS = {
     # The ticket's program: a fn named `pass`, called.

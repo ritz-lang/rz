@@ -16,7 +16,7 @@ so the arm was valueless and fed the outer phi a zero.  An if-expression's arms
 value, but not a trailing `match`.
 
 Each program exits 7 when its value survives.  Every shape runs on ritz0,
-ritz1 and ritz1_selfhosted, which must agree.
+ritz1_bootstrap and ritz1, which must agree.
 """
 
 import os
@@ -32,7 +32,7 @@ from ritz0_inproc import run_ritz0
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 RITZ1_BUILD = RITZ_ROOT / "ritz1" / "build"
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 _MAIN = "fn main() -> i32\n"
 _O = "    let o: Option<i64> = Some(5)\n"
@@ -153,7 +153,7 @@ VALUELESS = ("fn say(n: i64)\n    pass\n" + _MAIN + _O + _outer(
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1_selfhosted"])
+@pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1"])
 def test_a_valueless_tail_match_is_refused_where_a_value_is_wanted(request, tmp_path, compiler):
     request.getfixturevalue("ritz1_bin")
     src = tmp_path / "unit.ritz"

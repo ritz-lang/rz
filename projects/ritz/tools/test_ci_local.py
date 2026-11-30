@@ -326,7 +326,7 @@ def test_ritz1_is_built_before_pytest_in_the_bootstrap_job():
     race a cold serial build (design §2)."""
     names = [s.name for s in ci_local.load_steps() if s.job == "bootstrap"]
     build = [i for i, n in enumerate(names)
-             if "build ritz1" in n.lower() and "selfhosted" in n.lower()]
+             if n.lower().startswith("build ritz1")]
     pytest_ix = [i for i, n in enumerate(names)
                  if "ritz0 unit tests" in n.lower()]
     assert build and pytest_ix, names
@@ -1042,7 +1042,7 @@ jobs:
         run: echo early >> {log}
   bootstrap:
     steps:
-      - name: Build ritz1_bootstrap + ritz1_selfhosted
+      - name: Build ritz1_bootstrap + ritz1
         run: echo build >> {log}
       - name: ritz0 unit tests
         if: github.ref_type == 'tag'
@@ -1520,7 +1520,7 @@ jobs:
     steps:
       - name: Regression harness self-tests
         run: echo harness >> {log}
-      - name: Build ritz1_bootstrap + ritz1_selfhosted
+      - name: Build ritz1_bootstrap + ritz1
         run: echo build >> {log}
       - name: Differential corpus regression (ritz0 vs ritz1_bootstrap vs self-hosted)
         run: echo regression >> {log}
@@ -1603,7 +1603,7 @@ def test_the_gate_builds_every_package_under_ritz1():
     makefile = (ci_local.REPO_ROOT / "projects/ritz/Makefile").read_text()
     m = re.search(r"^build-all-ritz1:.*\n((?:\t.*\n)+)", makefile, re.M)
     assert m, "projects/ritz/Makefile has no build-all-ritz1 target"
-    for compiler in ("ritz1_bootstrap", "ritz1_selfhosted"):  # + AGAST #4317
+    for compiler in ("ritz1_bootstrap", "ritz1"):  # + AGAST #4317
         # --all and nothing after it but the gate's -j (AGAST #4971).
         assert re.search(rf"\./rz build --all --compiler {compiler}( \$\(GATE_J\))?$",
                          m.group(1), re.M), (compiler, m.group(1))
@@ -1660,7 +1660,7 @@ jobs:
     steps:
       - name: Boot harland under OVMF (native + GRUB-EFI, init Tier-1 suite)
         run: echo boot1 >> {log}
-      - name: Build every package with ritz1_bootstrap + ritz1_selfhosted
+      - name: Build every package with ritz1_bootstrap + ritz1
         run: echo build >> {log}
   bootstrap:
     steps:

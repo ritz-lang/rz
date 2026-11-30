@@ -333,17 +333,17 @@ get_examples() {
 #     the pinned clang/LLVM (docs/TOOLCHAIN.md).  Re-seeding against an
 #     unpinned clang produces a list that is wrong on every other machine.
 #
-# ritz1_selfhosted deliberately shares ritz1_bootstrap's entries (the parser
-# maps it to ritz1_bootstrap and refuses a ritz1_selfhosted-only regression
+# ritz1 deliberately shares ritz1_bootstrap's entries (the parser
+# maps it to ritz1_bootstrap and refuses a ritz1-only regression
 # entry), and that
 # sharing is SAFE only because of Stage 5.  The reasoning matters, so read it
 # before changing either.
 #
 # The design rule is: compile failures may be listed, behavioural mismatches
 # never.  That rule was written for ritz0-vs-ritzN *behaviour*.  It said
-# nothing about ritz1-vs-ritz1_selfhosted *compile* divergence — and because
+# nothing about ritz1_bootstrap-vs-ritz1 *compile* divergence — and because
 # both stages resolved to the same list, each stage independently skipped a
-# listed entry.  "ritz1 accepts it, ritz1_selfhosted rejects it" was therefore
+# listed entry.  "ritz1_bootstrap accepts it, ritz1 rejects it" was therefore
 # indistinguishable from "both are known-broken": the divergence never reached
 # a comparison and the suite exited 0.  Real instance (CI 33679700130, commit
 # eef15af): stage 3 reported 50 passed / 35 skipped, stage 4 reported 49
@@ -461,7 +461,7 @@ example_key() {
 
 # Compile an example with a given compiler.
 #
-# Args: $1=compiler ("ritz0" | "ritz1_bootstrap" | "ritz1_selfhosted"), $2=source,
+# Args: $1=compiler ("ritz0" | "ritz1_bootstrap" | "ritz1"), $2=source,
 #       $3=output_binary
 #
 # All three compilers go through build.py.  The old ritz1 path hand-rolled
@@ -1298,7 +1298,7 @@ stage1_judge() {
     # "TESTED_VIA_SCRIPT" as the stage-1 baseline, which removed those
     # examples from the cross-stage differential entirely.  Running both
     # means an example with a test.sh is checked for the right answer here
-    # AND for ritz0/ritz1/ritz1_selfhosted agreement in stages 3 and 4.
+    # AND for ritz0/ritz1_bootstrap/ritz1 agreement in stages 3 and 4.
     # (Reported as check_test_script does; see there.)
     if [[ -f "$obs/testrc" ]]; then
         local rc
@@ -1507,19 +1507,19 @@ run_stage2() {
 # STAGES 3 and 4: the differential, one worker per example
 # ============================================================================
 #
-# Same per-example steps for ritz1 (Stage 3) and ritz1_selfhosted (Stage 4):
+# Same per-example steps for ritz1_bootstrap (Stage 3) and ritz1 (Stage 4):
 # compile, record the raw accept/reject for Stage 5 (before any allowlist),
 # run the example's test.sh, run it and compare with the Stage 1 baseline.
 
 # Stage 5 proof hooks (AGAST #3200).  scripts/prove-stage5-divergence.sh
-# synthesises a ritz1 vs ritz1_selfhosted divergence that the allowlist
+# synthesises a ritz1_bootstrap vs ritz1 divergence that the allowlist
 # silences in Stage 4, and asserts Stage 5 still fails the suite.  It used to
 # text-patch a copy of this file at Stage 4's compile line, and rotted when
 # that line moved here.  Two env vars replace the patch:
 #
 #   RITZ_KNOWN_FAILURES                       a known-failures directory
 #                                             (see known_verdict)
-#   RITZ_REGRESSION_INJECT_SELFHOSTED_REJECT  an example key; ritz1_selfhosted
+#   RITZ_REGRESSION_INJECT_SELFHOSTED_REJECT  an example key; ritz1
 #                                             rejects it without compiling
 #
 # Both are unset in the gate, where neither changes anything.
@@ -1527,7 +1527,7 @@ run_stage2() {
 #
 # Args: $1=compiler, $2=example key.  True when the hook rejects this one.
 injected_selfhosted_reject() {
-    [[ "$1" == "ritz1_selfhosted" &&
+    [[ "$1" == "ritz1" &&
        -n "${RITZ_REGRESSION_INJECT_SELFHOSTED_REJECT:-}" &&
        "$2" == "$RITZ_REGRESSION_INJECT_SELFHOSTED_REJECT" ]]
 }
@@ -1550,7 +1550,7 @@ differential_worker() {
     # the output against, and inventing a baseline would be worse than not
     # comparing.  But the compiler is still ASKED to compile it, and its
     # accept/reject goes into Stage 5's record.  This used to skip before
-    # compile_with (AGAST #1341), so neither ritz1 nor ritz1_selfhosted ever
+    # compile_with (AGAST #1341), so neither ritz1_bootstrap nor ritz1 ever
     # saw these examples, they were absent from both accept sets, and a
     # divergence on them could not turn Stage 5 red.  No allowlist is
     # consulted: a rejection here is expected (ritz0 rejects it too) and is a
@@ -1641,8 +1641,8 @@ run_stage3() {
     local ritz1_bin="$ROOT_DIR/ritz1/build/ritz1_bootstrap"
 
     if [[ ! -x "$ritz1_bin" ]]; then
-        warn "ritz1 not available, skipping Stage 3"
-        STAGE_RESULTS+=("Stage 3: SKIPPED - ritz1 not available")
+        warn "ritz1_bootstrap not available, skipping Stage 3"
+        STAGE_RESULTS+=("Stage 3: SKIPPED - ritz1_bootstrap not available")
         return 0
     fi
 
@@ -1682,22 +1682,22 @@ run_stage4() {
     echo "----------------------------------------"
 
     local ritz1_dir="$ROOT_DIR/ritz1"
-    local ritz1_selfhosted="$ROOT_DIR/ritz1/build/ritz1_selfhosted"
+    local ritz1="$ROOT_DIR/ritz1/build/ritz1"
 
-    # Make ritz1_selfhosted current, reusing the one matrix-full (or
+    # Make ritz1 current, reusing the one matrix-full (or
     # `make ritz1-bootstrap`) already built -- AGAST #1802.
     #
     # This used to be `make -s bootstrap BUILD_DIR="$BUILD_DIR" 2>/dev/null`.
     # A command-line BUILD_DIR overrides ritz1/Makefile's for every object and
-    # .d file (only build/ritz1_bootstrap and build/ritz1_selfhosted are hard-coded), so
+    # .d file (only build/ritz1_bootstrap and build/ritz1 are hard-coded), so
     # Stage 4 recompiled all of ritz1 into an empty .regression/, relinked
-    # build/ritz1_bootstrap mid-run and rebuilt ritz1_selfhosted from scratch: 55 s on
+    # build/ritz1_bootstrap mid-run and rebuilt ritz1 from scratch: 55 s on
     # CI, 3-4 min locally, with the build's stderr thrown away.  Now make
     # decides: the -q probe answers "current" and nothing is built; otherwise
     # it is an ordinary incremental build in ritz1/build, -j capped by
     # RITZ1_JOBS, with its output in the log.
-    if make -C "$ritz1_dir" -q build/ritz1_selfhosted 2>/dev/null; then
-        success "ritz1_selfhosted is current; reusing it"
+    if make -C "$ritz1_dir" -q build/ritz1 2>/dev/null; then
+        success "ritz1 is current; reusing it"
     elif make -C "$ritz1_dir" -s -j"$(sh "$SCRIPT_DIR/ritz1-jobs.sh")" bootstrap; then
         success "ritz1 self-hosted bootstrap complete"
     else
@@ -1707,24 +1707,24 @@ run_stage4() {
         return 2
     fi
 
-    if [[ ! -x "$ritz1_selfhosted" ]]; then
+    if [[ ! -x "$ritz1" ]]; then
         warn "Self-hosted ritz1 not available"
         STAGE_RESULTS+=("Stage 4: SKIPPED - self-hosted binary not available")
         return 0
     fi
 
-    run_compare_stage 4 ritz1_selfhosted "self-hosted ritz1"
+    run_compare_stage 4 ritz1 "self-hosted ritz1"
 }
 
 # ============================================================================
-# STAGE 5: self-hosting fixed-point check (ritz1 vs ritz1_selfhosted)
+# STAGE 5: self-hosting fixed-point check (ritz1_bootstrap vs ritz1)
 # ============================================================================
 #
 # Asserts one thing, and asserts it unconditionally:
 #
-#     accepted_by_ritz1  ==  accepted_by_ritz1_selfhosted
+#     accepted_by_ritz1_bootstrap  ==  accepted_by_ritz1
 #
-# ritz1_selfhosted is the compiler that ritz1 built from ritz1's own source.
+# ritz1 is the compiler that ritz1_bootstrap built from ritz1's own source.
 # If the two disagree about whether a given program compiles, then compiling
 # the compiler changed the compiler's behaviour — the self-hosting fixed point
 # has not been reached.  That is a more serious defect than any single example
@@ -1732,8 +1732,8 @@ run_stage4() {
 # not stable under its own construction.
 #
 # This stage reads NO allowlist, by design.  Stages 3 and 4 each consult the
-# (shared) ritz1 allowlist and downgrade a listed compile failure to a skip;
-# that is legitimate for "we know ritz1 can't build this yet", but it made the
+# (shared) ritz1_bootstrap allowlist and downgrade a listed compile failure to a skip;
+# that is legitimate for "we know ritz1_bootstrap can't build this yet", but it made the
 # divergence invisible, because each stage skipped its side independently and
 # the two sides were never brought together.  Here the two accept sets are
 # compared directly, so no allowlist entry — present, absent, or added later in
@@ -1751,7 +1751,7 @@ run_stage4() {
 # Stage 5 goes green — agreement-by-shared-breakage, not a fixed point.
 # That is exactly how AGAST #1325 (a monomorphization divergence) hid behind
 # #1309's phi bug: the phi bug made both compilers reject 49_ritzgen, so the
-# sets agreed.  Fixing the phi bug made ritz1 accept it, ritz1_selfhosted
+# sets agreed.  Fixing the phi bug made ritz1_bootstrap accept it, ritz1
 # still rejected it, and only then did Stage 5 correctly go red.
 #
 # It is the same failure shape as the S3/S4 allowlist hole one level up: a
@@ -1772,16 +1772,16 @@ run_stage4() {
 # scripts/test-regression-nobaseline.sh builds a divergence on a no-baseline
 # example and asserts this stage goes red.
 run_stage5() {
-    log "STAGE 5: self-hosting fixed-point check (ritz1 vs ritz1_selfhosted)"
+    log "STAGE 5: self-hosting fixed-point check (ritz1_bootstrap vs ritz1)"
     echo "----------------------------------------"
 
     local a="$BUILD_DIR/acceptset_ritz1_bootstrap.accepted"
-    local b="$BUILD_DIR/acceptset_ritz1_selfhosted.accepted"
+    local b="$BUILD_DIR/acceptset_ritz1.accepted"
 
     # Both stages must actually have run over the corpus.  Comparing a set
     # against a set that was never populated is not a check, it is a green.
     if [[ ! -f "$BUILD_DIR/acceptset_ritz1_bootstrap.ran" || \
-          ! -f "$BUILD_DIR/acceptset_ritz1_selfhosted.ran" ]]; then
+          ! -f "$BUILD_DIR/acceptset_ritz1.ran" ]]; then
         warn "Stage 3 and/or Stage 4 did not run — fixed-point check not performed"
         STAGE_RESULTS+=("Stage 5: SKIPPED - needs both Stage 3 and Stage 4")
         return 0
@@ -1800,7 +1800,7 @@ run_stage5() {
     local total unasked=0
     total=$(grep -c . "$corpus" || true)
     local c
-    for c in ritz1_bootstrap ritz1_selfhosted; do
+    for c in ritz1_bootstrap ritz1; do
         while IFS= read -r k; do
             [[ -n "$k" ]] || continue
             fail "$k: never compiled by $c (no accept/reject recorded); Stage 5 cannot vouch for it"
@@ -1827,7 +1827,7 @@ run_stage5() {
         while IFS= read -r k; do
             [[ -f "$BUILD_DIR/stage1_${k}.exit" ]] || nobase=$((nobase + 1))
         done < "$corpus"
-        success "ritz1_bootstrap and ritz1_selfhosted agree on all $total examples: $n accepted by both, $((total - n)) rejected by both"
+        success "ritz1_bootstrap and ritz1 agree on all $total examples: $n accepted by both, $((total - n)) rejected by both"
         STAGE_RESULTS+=("Stage 5: fixed point holds over all $total examples ($n accepted by both, $((total - n)) rejected by both; $nobase without a ritz0 baseline, compile-checked only)")
         TOTAL_PASSED=$((TOTAL_PASSED + 1))
         return 0
@@ -1836,23 +1836,23 @@ run_stage5() {
     local divergent=0
     while IFS= read -r k; do
         [[ -n "$k" ]] || continue
-        fail "$k: accepted by ritz1_bootstrap, REJECTED by ritz1_selfhosted"
+        fail "$k: accepted by ritz1_bootstrap, REJECTED by ritz1"
         divergent=$((divergent + 1))
     done <<< "$only_a"
     while IFS= read -r k; do
         [[ -n "$k" ]] || continue
-        fail "$k: REJECTED by ritz1_bootstrap, accepted by ritz1_selfhosted"
+        fail "$k: REJECTED by ritz1_bootstrap, accepted by ritz1"
         divergent=$((divergent + 1))
     done <<< "$only_b"
 
     echo ""
     fail "Self-hosting fixed point NOT reached: $divergent example(s) diverge."
-    echo "  ritz1_selfhosted is ritz1 compiled by ritz1.  The two disagreeing"
+    echo "  ritz1 is ritz1_bootstrap compiled by ritz1.  The two disagreeing"
     echo "  about what compiles means compiling the compiler changed it."
     echo "  This is NOT allowlistable — no entry in any known-failures file can"
     echo "  silence it, and adding one will not turn this stage green."
 
-    STAGE_RESULTS+=("Stage 5: FAILED - $divergent example(s) diverge between ritz1_bootstrap and ritz1_selfhosted")
+    STAGE_RESULTS+=("Stage 5: FAILED - $divergent example(s) diverge between ritz1_bootstrap and ritz1")
     TOTAL_FAILED=$((TOTAL_FAILED + divergent))
     return 1
 }

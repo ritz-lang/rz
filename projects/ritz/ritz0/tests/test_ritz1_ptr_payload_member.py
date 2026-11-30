@@ -179,7 +179,7 @@ ROWS = {
     ),
 }
 
-# ritz1 and ritz1_selfhosted only; ritz0 runs every row.
+# ritz1_bootstrap and ritz1 only; ritz0 runs every row.
 GAPS = {}
 
 

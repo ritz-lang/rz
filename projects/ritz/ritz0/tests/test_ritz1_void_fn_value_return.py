@@ -4,7 +4,7 @@
 `return g(x)` in a fn with no return type, `g` one too, is the call and then a
 bare `ret void` (ritz0/test/test_issue_void_call_return.ritz runs it under all
 three compilers).  Any other value there wrote `ret void %.N`, which clang
-rejects with no source location.  ritz1 and ritz1_selfhosted now refuse it at
+rejects with no source location.  ritz1_bootstrap and ritz1 now refuse it at
 the `return`, exit 1 and write no IR.  (ritz0 infers the fn's type from the
 value instead; ritz1 has no return-type inference.)
 """
@@ -28,7 +28,7 @@ REFUSED = {
 _MAIN = "\npub fn main() -> i32\n    f()\n    0\n"
 
 
-@pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1_selfhosted"])
+@pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1"])
 @pytest.mark.parametrize("row", sorted(REFUSED))
 def test_value_return_in_void_fn_refused(request, tmp_path, compiler, row):
     request.getfixturevalue("ritz1_bin")

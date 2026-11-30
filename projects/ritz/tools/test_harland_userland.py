@@ -219,7 +219,7 @@ def fake_world(tmp_path: Path):
             staged.append(f"{dest}.elf")
     bindir = tmp_path / "bin"
     bindir.mkdir()
-    # The stager brings ritz1 up to date for the ritz1 entry: logged, not run.
+    # The stager brings ritz1_bootstrap up to date for the ritz1 entry: logged, not run.
     _exe(bindir / "make-ritz1", 'echo "make ritz1_bootstrap" >> "$RZ_LOG"\n')
     log = tmp_path / "rz.log"
     rz = bindir / "rz"

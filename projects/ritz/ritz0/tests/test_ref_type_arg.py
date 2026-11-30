@@ -5,7 +5,7 @@ ritz0 mangles `@T` as `ref_T` and `@&T` as `refmut_T` (monomorph.py
 mangle_type_name).  ritz1 spelled both as nothing, so `Option<@&A>` and
 `Option<@&B>` were one `%Option$` with the 144-byte fallback payload, and
 `Some(r)` stored a `ptr` as an i64: invalid IR.  Each row runs on ritz0, ritz1
-and ritz1_selfhosted.  Whether `Some(r)` of an `@T` is refused there is
+and ritz1.  Whether `Some(r)` of an `@T` is refused there is
 test_at_into_mut.py's.
 """
 

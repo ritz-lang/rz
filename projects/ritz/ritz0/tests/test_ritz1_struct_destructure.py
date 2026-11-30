@@ -15,7 +15,7 @@ destructures tuples only.  Binding a named struct's fields by position
 silently rebinds every name after a field is added to the struct.  ritz0
 refuses it at the `(` (#3499, test_tuple_pattern_tuples_only.py, and
 ritz0/let_rules.py's tuple_pattern_on_struct); #3500 makes ritz1 and
-ritz1_selfhosted say the same:
+ritz1 say the same:
 
     `P` is a struct, not a tuple: read its fields
 

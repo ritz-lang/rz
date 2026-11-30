@@ -1,7 +1,7 @@
 """AGAST #1879: the low-level features a kernel needs, in every compiler.
 
 LANGUAGE_SPEC §18.4-§18.6, §5.3 and §17.7 specify them; this pins each one on
-ritz0, ritz1 and ritz1_selfhosted, both as IR (the instruction LLVM must see)
+ritz0, ritz1_bootstrap and ritz1, both as IR (the instruction LLVM must see)
 and as behaviour (a linked program's exit code):
 
 * volatile_load / volatile_store  -> `load volatile` / `store volatile`
@@ -35,7 +35,7 @@ RITZ_ROOT = Path(__file__).resolve().parents[2]
 RITZ1_BUILD = RITZ_ROOT / "ritz1" / "build"
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 pytestmark = pytest.mark.integration
 

@@ -6,7 +6,7 @@
 ritz0's `_convert_type` widened every non-bool integer with `sext`, so a u8,
 u16 or u32 with its top bit set turned negative when it landed in a wider
 slot: a let/var initialiser, an assignment, an argument, a return, a field,
-an array element, a store through a pointer.  ritz1 and ritz1_selfhosted
+an array element, a store through a pointer.  ritz1_bootstrap and ritz1
 already zero-extend.  Explicit casts, compares and arithmetic were already
 right (#1963, #2361); this is only the implicit widening.
 

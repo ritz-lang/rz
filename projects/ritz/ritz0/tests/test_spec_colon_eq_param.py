@@ -5,7 +5,7 @@ THE DEFECT
     fn take(c:= C) -> i32
         ...
 
-compiles on ritz0, ritz1 and ritz1_selfhosted (the grammar carries
+compiles on ritz0, ritz1_bootstrap and ritz1 (the grammar carries
 `SELF COLON_EQ type_spec` for AGAST #3249 and `IDENT COLON_EQ type_spec` for
 AGAST #1527), but `docs/LANGUAGE_SPEC.md` did not mention `:=` anywhere: §3.2
 listed only `name:& T`, and the grammar sketch at the end never defined the

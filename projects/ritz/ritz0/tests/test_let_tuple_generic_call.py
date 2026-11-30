@@ -18,7 +18,7 @@ i64 and f32, and returns 0 or the failing check.  Under LARB R67 every one of
 them is refused: the initialiser is a `Pair<T>` / `Tagged<T>`, a named
 struct, and a `(…)` pattern destructures tuples only.  ritz0 refused them
 since #3499 (test_tuple_pattern_tuples_only.py); #3500 makes ritz1 and
-ritz1_selfhosted refuse them too, at the `(`, so these rows pin that refusal.
+ritz1 refuse them too, at the `(`, so these rows pin that refusal.
 The generic call's own path is still exercised as a tuple by
 test_tuple_pattern_tuples_only.py's `three_in_generic` row.
 """
@@ -31,15 +31,15 @@ from test_borrow_param_ref_field import _compile
 from test_ritz1_struct_destructure import _refused
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
-SELFHOSTED_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_selfhosted"
+SELFHOSTED_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
 # LARB R67: every program here destructures a named struct, refused on ritz1
-# and ritz1_selfhosted since #3500 (ritz0 since #3499).
-COMPILERS = ["ritz1_bootstrap", "ritz1_selfhosted"]
+# and ritz1 since #3500 (ritz0 since #3499).
+COMPILERS = ["ritz1_bootstrap", "ritz1"]
 
 
 @pytest.fixture
 def compile_with(ritz1_bin, tmp_path):
-    bins = {"ritz1_bootstrap": ritz1_bin, "ritz1_selfhosted": SELFHOSTED_BIN}
+    bins = {"ritz1_bootstrap": ritz1_bin, "ritz1": SELFHOSTED_BIN}
 
     def go(compiler, name, program):
         return _compile("ritz1_bootstrap", bins[compiler], tmp_path, name, program)

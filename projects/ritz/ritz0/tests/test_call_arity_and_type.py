@@ -4,7 +4,7 @@
     prints(p)              # p: *u8, prints takes a StrView
     g(s)                   # s a struct, g takes an i64
 
-ritz0 refused each with a located error.  ritz1 and ritz1_selfhosted accepted
+ritz0 refused each with a located error.  ritz1_bootstrap and ritz1 accepted
 the extra or missing arguments silently, and turned a wrong-kinded argument into
 IR that clang refused, pointing at the generated .ll rather than the source.
 
@@ -25,7 +25,7 @@ struct place auto-borrowed by a `:&` param, an array into a Span.
 
 ritz0 raises a Python IndexError for a method, static method or UFCS call of
 the wrong arity until #3319 lands, so those rows run on ritz1 and
-ritz1_selfhosted only.
+ritz1 only.
 
 A call through a fn pointer is counted against its `fn(..)` type: a local, a
 param, or a nameless callee (`pick()(1, 2)`, `(hh.f)(1, 2)`), which ritz0
@@ -47,8 +47,8 @@ pytestmark = pytest.mark.batched
 compile_with = for_header.compile_with
 run_with = for_header.run_with
 
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
-RITZ1S = ["ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
+RITZ1S = ["ritz1_bootstrap", "ritz1"]
 
 HEADER = """\
 import ritzlib.io

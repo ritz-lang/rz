@@ -5,7 +5,7 @@ Pins what the key must do:
 - a commit that touches only `projects/buddhafinger` (or another matrix
   package: `test_matrix_packages_are_not_inputs`) keeps the key, so
   `builder-image` can retag `:src-<key>` instead of re-bootstrapping
-  `ritz1_selfhosted`;
+  `ritz1`;
 - a commit that touches ritz0, ritz1, ritzlib, a runtime shim, a library
   package some shipped package path-depends on, or the builder's own
   recipe (Dockerfile, stage_tree.py, ...) changes the key;
@@ -207,6 +207,15 @@ def test_staged_roots_tracks_stage_tree_py(repo, monkeypatch):
                          [*builder_src_key.stage_tree.PYTHON_FILES,
                           "projects/ritz/a_new_module.py"])
     assert "projects/ritz/a_new_module.py" in builder_src_key.staged_roots(root)
+
+
+def test_runtime_version_script_is_a_staged_input():
+    """stage_tree.py ships runtime/*.ver beside the *.ll shims: a hosted link
+    passes hosted_hide.ver to the linker, so a change to it must move the
+    image's src key. staged_roots() reads stage_tree's suffix set."""
+    roots = set(builder_src_key.staged_roots(REPO_ROOT, "HEAD"))
+    assert "projects/ritz/runtime/hosted_hide.ver" in roots
+    assert "projects/ritz/runtime/ritz_start.x86_64.ll" in roots
 
 
 def test_matrix_packages_are_not_inputs():

@@ -70,7 +70,7 @@ Run from the **monorepo root**. `rz` sets `RITZ_PATH` itself.
 `rz test` has no `--filter`, `--verbose`, `--list` or `--timeout` options:
 
 ```
-usage: rz test [-h] [--all] [--compiler {ritz0,ritz1,ritz1_selfhosted}] [project]
+usage: rz test [-h] [--all] [--compiler {ritz0,ritz1_bootstrap,ritz1}] [project]
 ```
 
 Those flags belong to the **ritzunit** binary, which is what consumes a compiled

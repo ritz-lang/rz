@@ -42,7 +42,7 @@ from test_ritz1_builtin_struct_shadow import RITZ1_BIN, RITZ_ROOT, RITZ_START
 # so the module is integration.
 pytestmark = [
     pytest.mark.integration,
-    pytest.mark.usefixtures("ritz1_bin", "ritz1_selfhosted"),
+    pytest.mark.usefixtures("ritz1_bin", "ritz1"),
 ]
 
 RITZ0_DIR = Path(__file__).resolve().parents[1]
@@ -50,8 +50,8 @@ PROJECTS = RITZ0_DIR.parents[1]
 KERNEL_SRC = PROJECTS / "harland" / "kernel" / "src"
 USER = PROJECTS / "indium" / "user"
 
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
-RITZ1_SELFHOSTED = RITZ_ROOT / "ritz1" / "build" / "ritz1_selfhosted"
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
+RITZ1_SELFHOSTED = RITZ_ROOT / "ritz1" / "build" / "ritz1"
 
 # No arithmetic and no ritzlib import: a self-contained program whose only
 # write is the interpolated print's (no overflow trap, no platform hook write

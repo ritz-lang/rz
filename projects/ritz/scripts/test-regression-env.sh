@@ -2,7 +2,7 @@
 # Self-test for run_binary's environment normalisation — AGAST #1376.
 #
 # The differential stages byte-compare an example's stdout across ritz0, ritz1
-# and ritz1_selfhosted. Two corpus examples — 31_env and 33_printenv — print
+# and ritz1. Two corpus examples — 31_env and 33_printenv — print
 # `environ` verbatim, so their output is a function of the ambient environment
 # rather than of the compiled program.
 #

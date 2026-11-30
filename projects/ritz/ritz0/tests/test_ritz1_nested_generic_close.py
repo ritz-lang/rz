@@ -558,7 +558,7 @@ pub fn main() -> i32
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap", "ritz1"])
 def test_impl_header_closing_with_shr_is_one_instantiation(request, tmp_path, compiler):
     if compiler != "ritz0":
         request.getfixturevalue("ritz1_bin")

@@ -3,7 +3,7 @@
 #
 # An example's test.sh is the only thing in the whole regression suite that
 # asserts a program produces the *right* answer.  Every other stage compares
-# ritz0 against ritz1 against ritz1_selfhosted, and three compilers agreeing on
+# ritz0 against ritz1_bootstrap against ritz1, and three compilers agreeing on
 # the same wrong output passes that comparison.
 #
 # The gate used to be keyed on a hardcoded list of example names:

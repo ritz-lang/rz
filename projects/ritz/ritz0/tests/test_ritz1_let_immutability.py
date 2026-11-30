@@ -7,7 +7,7 @@ two compilers disagreed about which programs are valid.
 The case tables come from ritz0's own test_let_immutability.py, the single
 source of truth for the rule, rather than being copied: a future change to
 the rule cannot silently skip ritz1. Each case runs through ritz1 and
-ritz1_selfhosted, since the acceptance asks for both.
+ritz1, since the acceptance asks for both.
 """
 
 import importlib.util
@@ -20,14 +20,14 @@ import pytest
 HERE = Path(__file__).resolve().parents[1]
 RITZ_ROOT = HERE.parent
 RITZ1_DIR = RITZ_ROOT / "ritz1"
-SELFHOSTED_BIN = RITZ1_DIR / "build" / "ritz1_selfhosted"
+SELFHOSTED_BIN = RITZ1_DIR / "build" / "ritz1"
 
 _spec = importlib.util.spec_from_file_location(
     "_ritz0_let_rule", HERE / "tests" / "test_let_immutability.py")
 RULE = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(RULE)
 
-COMPILERS = ["ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz1_bootstrap", "ritz1"]
 
 # ritz1-only cases on top of ritz0's tables: the statement shapes ritz1's
 # grammar gives their own AST kinds (`a[i] =`, `p.f[i] =`, compound forms).
@@ -52,13 +52,13 @@ EXTRA_ACCEPTED = [
 
 @pytest.fixture(scope="session")
 def compilers(ritz1_bin):
-    """{name: path} for ritz1 and ritz1_selfhosted.
+    """{name: path} for ritz1_bootstrap and ritz1.
 
     Only conftest.py builds (test_ritz1_session_build.py); the gate builds
-    ritz1_selfhosted before pytest. Never skip (#1327).
+    ritz1 before pytest. Never skip (#1327).
     """
     assert SELFHOSTED_BIN.exists(), f"{SELFHOSTED_BIN} missing; run `make -C ritz1 bootstrap`"
-    return {"ritz1_bootstrap": ritz1_bin, "ritz1_selfhosted": SELFHOSTED_BIN}
+    return {"ritz1_bootstrap": ritz1_bin, "ritz1": SELFHOSTED_BIN}
 
 
 def _compile(binary, tmp_path, body):

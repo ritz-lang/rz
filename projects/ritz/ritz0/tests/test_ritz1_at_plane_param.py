@@ -35,7 +35,7 @@ RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
 # Build product, not a tracked file — see test_ritz1_ptr_arith_chain.py.
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 # A two-row, three-column plane filled with 0..5, and one of D whose n is
 # 10 + i*10 + j.  Every row goes through a param, so the shape has to come from
@@ -162,7 +162,7 @@ def _run(compiler: str, tmp_path: Path, name: str, program: str) -> int:
 @pytest.mark.integration
 @pytest.mark.parametrize("name", sorted(PROGRAMS))
 def test_every_compiler_indexes_the_plane_param_identically(request, name, tmp_path):
-    """ritz0 is the oracle: ritz1 and ritz1_selfhosted return its value."""
+    """ritz0 is the oracle: ritz1_bootstrap and ritz1 return its value."""
     request.getfixturevalue("ritz1_bin")
     program, want = PROGRAMS[name]
     got = {compiler: _run(compiler, tmp_path, name, program) for compiler in COMPILERS}

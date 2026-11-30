@@ -4,7 +4,7 @@
 A struct or `[N]T` param at the sret threshold is passed `ptr byval(%T)`
 (#1739, #2306).  LLVM's verifier refuses a byval type whose alloc size is
 2^32 bytes or more ("huge 'byval' arguments are unsupported"), but ritz1 and
-ritz1_selfhosted wrote that IR and exited 0, so clang crashed later with no
+ritz1 wrote that IR and exited 0, so clang crashed later with no
 source location.
 
 Both now refuse the param at its name, in every function, method and extern,
@@ -26,7 +26,7 @@ import test_ir
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 RITZ1_BUILD = RITZ_ROOT / "ritz1" / "build"
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
-RITZ1S = ["ritz1_bootstrap", "ritz1_selfhosted"]
+RITZ1S = ["ritz1_bootstrap", "ritz1"]
 
 # 1073741825 i32s: 4 GiB + 4 bytes, the smallest i32 array past the limit.
 _H = "struct H\n    a: [1073741825]i32\n"

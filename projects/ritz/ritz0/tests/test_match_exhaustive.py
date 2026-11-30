@@ -6,7 +6,7 @@ switch default into the last arm) and 0 on ritz1 (a zero fallthrough), silently.
 
 Covered means an unguarded `_` or binding; every variant of an enum; `true` and
 `false`. An integer needs a catch-all. Every table
-here goes through ritz0, ritz1 and ritz1_selfhosted, which must give the same
+here goes through ritz0, ritz1_bootstrap and ritz1, which must give the same
 located error, naming what is missing.
 
 The accepted half is load-bearing: it is run, not only compiled, so rejecting
@@ -33,8 +33,8 @@ RITZ_ROOT = Path(__file__).resolve().parents[2]
 RITZ1_BUILD = RITZ_ROOT / "ritz1" / "build"
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
-RITZ1S = ["ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
+RITZ1S = ["ritz1_bootstrap", "ritz1"]
 
 _C = "enum C\n    R\n    G\n    B\n"
 _MAIN = "fn main() -> i32\n    0\n"

@@ -13,7 +13,7 @@ ritz0 has no method-call syntax on a `*u8`/`**u8`/`@u8` receiver and rejects
 naming `u8`/`*u8` for its own impls changed only ritz0's wording (below):
 `peek` is no type's method, `**u8` has no impl target.  The
 controls (named pointees, which must keep their name) return 42 on ritz0,
-ritz1 and ritz1_selfhosted.
+ritz1_bootstrap and ritz1.
 """
 
 import os
@@ -30,7 +30,7 @@ RITZ_ROOT = Path(__file__).resolve().parents[2]
 RITZ1_BUILD = RITZ_ROOT / "ritz1" / "build"
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 pytestmark = pytest.mark.integration
 
@@ -172,7 +172,7 @@ REJECTED_BY = {
     "ritz0": "Cannot call method 'peek' on unknown type",
     # AGAST #4665: ritz1 says it in ritz0's words, not as an emitter failure.
     "ritz1_bootstrap": "Cannot call method 'peek' on unknown type",
-    "ritz1_selfhosted": "Cannot call method 'peek' on unknown type",
+    "ritz1": "Cannot call method 'peek' on unknown type",
 }
 
 # #4294 lets a trait impl target `u8` and `*u8`, so ritz0 now names those

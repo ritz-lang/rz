@@ -93,7 +93,7 @@ def test_pointer_arithmetic_refused(name):
 
 # ---- every compiler (AGAST #4657) -------------------------------------------
 #
-# The same rule on ritz0, ritz1 and ritz1_selfhosted, located at the operand
+# The same rule on ritz0, ritz1_bootstrap and ritz1, located at the operand
 # that has no arithmetic.  ritz1 lowered each REFUSED row (`a * 2` as a
 # `mul` of a `ptrtoint`); ritz0's emitter refused `a * 2` and `1 - a` only by
 # an llvmlite traceback, and now says the checker's words first.

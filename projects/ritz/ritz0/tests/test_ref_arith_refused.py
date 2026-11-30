@@ -2,7 +2,7 @@
 
     fn f(p: @&i32) -> i32
         let q: *i32 = p + 1
-        return *q          # 9 on ritz0, ritz1 and ritz1_selfhosted, silently
+        return *q          # 9 on ritz0, ritz1_bootstrap and ritz1, silently
 
 R9 rule 4 says a reference names one value.  `p + 1` names the next one, which
 was never lent, and it escapes the loan check of §13.5 (R11a): a loan of `a[0]`

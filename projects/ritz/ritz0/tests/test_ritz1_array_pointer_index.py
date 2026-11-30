@@ -42,8 +42,8 @@ from test_table_rows import Refused, Row, Run
 pytestmark = pytest.mark.integration
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
-SELFHOSTED_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_selfhosted"
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+SELFHOSTED_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 # The pointer's spelling, and the `@` that makes one.
 KINDS = {"pointer": ("*", "@"), "reference": ("@", "@"), "mut_reference": ("@&", "@&")}
@@ -70,8 +70,8 @@ SIZES = (2, 3, 8, 17)
 
 @pytest.fixture
 def compile_with(ritz1_bin, tmp_path):
-    """_compile, by name.  The gate builds ritz1_selfhosted before pytest."""
-    bins = {"ritz1_bootstrap": ritz1_bin, "ritz1_selfhosted": SELFHOSTED_BIN}
+    """_compile, by name.  The gate builds ritz1 before pytest."""
+    bins = {"ritz1_bootstrap": ritz1_bin, "ritz1": SELFHOSTED_BIN}
 
     def go(compiler, name, program):
         if compiler == "ritz0":
@@ -83,7 +83,7 @@ def compile_with(ritz1_bin, tmp_path):
 @pytest.fixture
 def run_with(ritz1_bin, tmp_path):
     """_run, by name."""
-    bins = {"ritz1_bootstrap": ritz1_bin, "ritz1_selfhosted": SELFHOSTED_BIN}
+    bins = {"ritz1_bootstrap": ritz1_bin, "ritz1": SELFHOSTED_BIN}
 
     def go(compiler, name, program):
         if compiler == "ritz0":
@@ -833,7 +833,7 @@ pub fn main() -> i32
 
 ALL = table_rows.ALL
 RITZ0 = ("ritz0",)
-RITZ1S = ("ritz1_bootstrap", "ritz1_selfhosted")
+RITZ1S = ("ritz1_bootstrap", "ritz1")
 _MUT_BORROW = "cannot borrow through an `@T` as mutable"
 
 
@@ -1065,7 +1065,7 @@ TABLE = [
     Row("a_deref_index_reads_into_a_whole_array_store", ALL, Run(SELF_COPY, 3)),
     *(Row(f"a_method_on_an_element[{kind}]", ALL, _method(kind)) for kind in sorted(KINDS)),
     *(Row(f"a_deref_index_is_the_same_place[{kind}]", ALL, _deref_index(kind)) for kind in WRITABLE),
-    # AGAST #4313: ritz1 and ritz1_selfhosted lower a row of an `@[N][M]T`
+    # AGAST #4313: ritz1_bootstrap and ritz1 lower a row of an `@[N][M]T`
     # plane now, so these run on every compiler instead of being refused.
     *(Row(f"an_at_plane_is_indexed[{name}]", ALL,
           Run(ROWS[name] + "pub fn main() -> i32\n    var a: [2][3]i32\n    a[1][2] = 6\n    return f(@a)\n", 6))

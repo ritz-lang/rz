@@ -258,18 +258,18 @@ CASES = {
 
 @pytest.mark.integration
 @pytest.mark.parametrize("case", sorted(CASES))
-def test_imported_impl_method_matches_ritz0(ritz1_bin, ritz1_selfhosted, tmp_path, case):
+def test_imported_impl_method_matches_ritz0(ritz1_bin, ritz1, tmp_path, case):
     files, expected = CASES[case]
     want = _build_and_run("ritz0", tmp_path, case, files)
     if expected is not None:
         assert want == expected, f"ritz0 oracle drifted for {case}: {want}"
     got = _build_and_run("ritz1_bootstrap", tmp_path, case, files)
     assert got == want, f"{case}: ritz1 exit {got}, ritz0 exit {want}"
-    # AGAST #4914: ritz1 and ritz1_selfhosted must accept an identical set of
+    # AGAST #4914: ritz1_bootstrap and ritz1 must accept an identical set of
     # programs (projects/ritz/CLAUDE.md); this case was the first the two
-    # disagreed on (ritz1_selfhosted inherited the bug from its own source).
-    got_sh = _build_and_run("ritz1_selfhosted", tmp_path, case, files)
-    assert got_sh == want, f"{case}: ritz1_selfhosted exit {got_sh}, ritz0 exit {want}"
+    # disagreed on (ritz1 inherited the bug from its own source).
+    got_sh = _build_and_run("ritz1", tmp_path, case, files)
+    assert got_sh == want, f"{case}: ritz1 exit {got_sh}, ritz0 exit {want}"
 
 
 @pytest.mark.integration

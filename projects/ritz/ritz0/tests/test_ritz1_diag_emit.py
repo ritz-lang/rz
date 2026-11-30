@@ -27,7 +27,7 @@ import pytest
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 RITZ1_BUILD = RITZ_ROOT / "ritz1" / "build"
 
-COMPILERS = ["ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz1_bootstrap", "ritz1"]
 
 _SLOT = "enum Slot<T>\n    Full(T)\n    Empty\n\n"
 _PAYLOAD_E = "enum E\n    A(i32)\n    B\n\n"

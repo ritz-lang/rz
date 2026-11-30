@@ -1,5 +1,5 @@
 """AGAST #1866: a static lookup table is a `const` array literal (LANGUAGE_SPEC
-§3.3 "Constant tables"), not an if-ladder.  ritz0, ritz1 and ritz1_selfhosted
+§3.3 "Constant tables"), not an if-ladder.  ritz0, ritz1_bootstrap and ritz1
 must lower the same table forms and refuse the same elements, with the same
 located message.
 
@@ -27,7 +27,7 @@ from test_ref_into_value import _assert_refused, _compile, _ids, _run
 
 pytestmark = [pytest.mark.integration, pytest.mark.batched]
 
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 FORMS = {
     # The status_reason shape: a code and its phrase, searched by a loop.

@@ -57,8 +57,8 @@ nothing checked out there is itself the proof that the tree has no such
 path, which is a valid key input, not a tooling error.
 
 Everything is read from `<commit>`'s tree, never the work tree (AGAST
-#5035): the globbed lists (known-failures, runtime shims) and every
-`ritz.toml` `library_packages()` follows. `rz test` leaves transient
+#5035): the globbed lists (known-failures, runtime shims and link script)
+and every `ritz.toml` `library_packages()` follows. `rz test` leaves transient
 `build/*/ritz.toml` fixtures in a checkout, and a scan that met one raced
 its deletion (FileNotFoundError) or let an untracked file move the key.
 """
@@ -165,7 +165,7 @@ def staged_roots(root: Path, commit: str = "HEAD") -> list[str]:
                     and f.endswith(".toml"))
     roots += sorted(f for f in files
                     if f.startswith("projects/ritz/runtime/") and f.count("/") == 3
-                    and f.endswith(".ll"))
+                    and Path(f).suffix in stage_tree.RUNTIME_SUFFIXES)
     manifests = [f for f in files
                  if f.startswith("projects/") and f.rsplit("/", 1)[-1] == "ritz.toml"]
     read = _blob_reader(root, commit, manifests)

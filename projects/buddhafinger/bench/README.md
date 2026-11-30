@@ -9,7 +9,7 @@ make -C projects/buddhafinger bench         # run every workload, print the resu
 make -C projects/buddhafinger bench-check   # the same, held to limits.txt: exit 1 on a regression
 ```
 
-Both build `buddhafinger-bench` (`src/bench/`) with ritz1_selfhosted in the
+Both build `buddhafinger-bench` (`src/bench/`) with ritz1 in the
 release profile, then run each workload in its own process, so each peak
 memory figure is that workload's own. Scratch files go in `BENCH_DIR`
 (default `/tmp/buddhafinger-bench`). One workload by hand:

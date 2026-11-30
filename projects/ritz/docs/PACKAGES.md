@@ -110,7 +110,7 @@ source_sha256 = "…"
 profile = "hosted"
 path = "lib/hosted/libritzlib.a"
 archive_sha256 = "…"
-compiler = "ritz1_selfhosted"
+compiler = "ritz1"
 compiler_fp = "…"        # cache.compute_compiler_hash, as the CAS uses it
 target = "linux/x86_64/clang version 20.1.8 …"  # cas.target_id()
 triple = "x86_64-unknown-linux-gnu"
@@ -124,7 +124,7 @@ object_flags = {}        # Target.key_flags; empty for hosted
 
 `compiler_fp`, `target`, `triple` and `object_flags` are redundant with the
 keys. They are there so a mismatch can say *why* in one line ("built by
-ritz1_selfhosted 3f2a…, this is 9c1d…") without re-deriving keys, and so the
+ritz1 3f2a…, this is 9c1d…") without re-deriving keys, and so the
 check can reject cheaply before computing any key.
 
 ## 2. Naming an installed package
@@ -380,7 +380,7 @@ covers.
 - **Builder image** (`projects/builder`, done in #4867). The bootstrap
   stage runs `pack_tree.py` on the staged tree: `rz pack` of ritzlib
   (`hosted`, `harland-user`) and then ritzunit (`hosted`, packed against
-  that ritzlib) with the image's own `ritz1_selfhosted` and driver, each
+  that ritzlib) with the image's own `ritz1` and driver, each
   installed under `/rz/packages` (the image's `RITZ_PACKAGES`, which
   ritzunit's packed `ritz.toml` needs: it names ritzlib by version) and
   moved to its usual path, the install directory left as a link to it.
@@ -392,7 +392,7 @@ covers.
   One more input decides a `harland-user` object's key: the rllvm that
   writes it (`producers.obj_identity`). Every container used to build rllvm
   and razm itself, so `pack_tree.py` builds both once with
-  `ritz1_selfhosted`, ships them as `/rz/producers/{rllvm,razm}` and names
+  `ritz1`, ships them as `/rz/producers/{rllvm,razm}` and names
   them in `RITZ_RLLVM` / `RITZ_RAZM`. Pack runs with the same pair, and a
   container no longer builds either. A mounted checkout drops both
   variables and builds its own (`entrypoint.sh`).
@@ -408,7 +408,7 @@ covers.
 
 ## 6. Measured payoff
 
-buddhafinger, cold, `ritz1_selfhosted`, measured 2026-11-27 on huburght at
+buddhafinger, cold, `ritz1`, measured 2026-11-27 on huburght at
 `f40a1474e` (WSL2, 12 CPUs, load 21-27 from other rooms, so read the wall
 times as ±50%). Cold means fresh `RITZ_CACHE_DIR` and `RITZ_BUILD_CACHE_DIR`.
 A single-package build compiles one module at a time. Per-module times come
@@ -440,7 +440,7 @@ to its `.ritz` source, which accounts for about 95% of the wall time.
 ### Measured in the image (#4867)
 
 buddhafinger in the builder image, cold (private CAS), mounted read-only,
-`rz build` and `rz test` under `ritz1_selfhosted`, on skronk-2 (48 CPUs),
+`rz build` and `rz test` under `ritz1`, on skronk-2 (48 CPUs),
 2026-11-29:
 
 | Image | Wall | Compiled |

@@ -44,7 +44,7 @@ def _toolchain(tmp_path: Path, *, stage1: bool = False) -> Path:
     build = rz / "projects" / "ritz" / "ritz1" / "build"
     build.mkdir(parents=True)
     (rz / "rz").write_text("#!/usr/bin/env python3\n")
-    compiler = build / "ritz1_selfhosted"
+    compiler = build / "ritz1"
     compiler.write_text("#!/bin/sh\necho selfhosted\n")
     compiler.chmod(0o755)
     if stage1:
@@ -122,7 +122,7 @@ def test_resolve_from_a_descriptor_beside_the_tarball(tmp_path: Path,
                           descriptor=str(artifact / tt.descriptor_name(KEY)))
     assert result.created
     assert (result.root / "rz" / "projects" / "ritz" / "ritz1" / "build"
-            / "ritz1_selfhosted").is_file()
+            / "ritz1").is_file()
 
 
 def test_resolve_from_a_file_url_descriptor(tmp_path: Path,
@@ -192,7 +192,7 @@ def _fake_checkout(tmp_path: Path) -> Path:
     script.write_text(
         "#!/bin/bash\nset -eu\n"
         'compiler=$1\n'
-        'test -x projects/ritz/ritz1/build/ritz1_selfhosted\n'
+        'test -x projects/ritz/ritz1/build/ritz1\n'
         'command -v clang >/dev/null\n'
         'test -n "$RZ_TOOLCHAIN"\n'
         'test -n "$RITZ1_MAKE"\n'
@@ -214,8 +214,8 @@ def test_build_os_seeds_the_compiler_and_runs_the_os_build(
     seeded = checkout / gate.SELFHOSTED_REL
     assert seeded.is_file()
     assert seeded.stat().st_mode & 0o111
-    manifest = (checkout / "out" / "ritz1_selfhosted" / "debug" / "MANIFEST").read_text()
-    assert manifest.splitlines() == ["ritz1_selfhosted", str(root)]
+    manifest = (checkout / "out" / "ritz1" / "debug" / "MANIFEST").read_text()
+    assert manifest.splitlines() == ["ritz1", str(root)]
     # A second gate on the same host is still safe to seed from.
     assert gate.build_os(root, checkout) == 0
 
@@ -249,7 +249,7 @@ def test_build_os_dry_run_changes_nothing(tmp_path: Path, root: Path,
 def test_build_os_refuses_a_compiler_the_tarball_lacks(tmp_path: Path,
                                                        root: Path) -> None:
     checkout = _fake_checkout(tmp_path)
-    with pytest.raises(gate.GateError, match="ritz1_selfhosted"):
+    with pytest.raises(gate.GateError, match="ritz1"):
         gate.build_os(root, checkout, compiler="ritz1_bootstrap")
 
 
@@ -279,7 +279,7 @@ def test_plan_uses_a_published_toolchain_and_skips_bootstrap(
     assert plan.toolchain is not None
     assert plan.toolchain.key == KEY
     assert (plan.toolchain.root / "rz" / "projects" / "ritz" / "ritz1"
-            / "build" / "ritz1_selfhosted").is_file()
+            / "build" / "ritz1").is_file()
 
 
 def test_plan_reuses_an_extraction_already_in_the_cache(
@@ -343,7 +343,7 @@ def _build_tree_artifact(tmp_path: Path) -> Path:
     toolchain = tmp_path / "src" / "toolchain"
     build = rz / "projects" / "ritz" / "ritz1" / "build"
     build.mkdir(parents=True)
-    for name in ("ritz1_bootstrap", "ritz1_selfhosted"):
+    for name in ("ritz1_bootstrap", "ritz1"):
         binary = build / name
         binary.write_text("#!/bin/sh\necho built\n")
         binary.chmod(0o755)
@@ -366,10 +366,10 @@ def test_seed_installs_the_whole_build_tree(tmp_path: Path) -> None:
               tarball=str(artifact / tt.tarball_name(KEY)),
               sha256=_sha(artifact), checkout=checkout)
     build = checkout / "projects" / "ritz" / "ritz1" / "build"
-    for name in ("ritz1_bootstrap", "ritz1_selfhosted", "main.o", "main.ll",
+    for name in ("ritz1_bootstrap", "ritz1", "main.o", "main.ll",
                  "main_sh.o", "main.d"):
         assert (build / name).is_file(), name
-    assert (build / "ritz1_selfhosted").stat().st_mode & 0o111
+    assert (build / "ritz1").stat().st_mode & 0o111
     # Newer than the checkout's sources, or make would rebuild the same bytes.
     assert (build / "main.o").stat().st_mtime >= \
         (checkout / "projects").stat().st_mtime
@@ -377,7 +377,7 @@ def test_seed_installs_the_whole_build_tree(tmp_path: Path) -> None:
 
 def test_seed_falls_back_to_the_binaries_of_a_runtime_artifact(
         tmp_path: Path, artifact: Path) -> None:
-    """A B3 runtime tarball ships only ritz1_selfhosted; seeding still puts
+    """A B3 runtime tarball ships only ritz1; seeding still puts
     the compilers where build_pipeline looks."""
     checkout = tmp_path / "checkout"
     checkout.mkdir()

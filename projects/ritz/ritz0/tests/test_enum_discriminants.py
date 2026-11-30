@@ -1,7 +1,7 @@
 """AGAST #1880: explicit enum discriminants, integer conversion, const patterns.
 
 LANGUAGE_SPEC §10.4 and §8.2 specify them; this pins each one on ritz0, ritz1
-and ritz1_selfhosted, as behaviour (a linked program's exit code) and as
+and ritz1, as behaviour (a linked program's exit code) and as
 located rejections:
 
 * `enum E: T` gives a fieldless enum a representation type T (an integer
@@ -36,7 +36,7 @@ RITZ1_BUILD = RITZ_ROOT / "ritz1" / "build"
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 SPEC = RITZ_ROOT / "docs" / "LANGUAGE_SPEC.md"
 
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 
 def _compile(compiler, tmp_path, src, name="t", extra=()):

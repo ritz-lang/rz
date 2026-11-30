@@ -21,7 +21,7 @@ compilers.  `_` binds nothing, so it's exempt.  A name whose binding has gone ou
 of scope (a sibling block, an earlier arm, a finished loop) is free again.
 
 The expected exit codes come from what each program says, not from a compiler.
-Every row runs on ritz0, ritz1 and ritz1_selfhosted.
+Every row runs on ritz0, ritz1_bootstrap and ritz1.
 """
 
 import os
@@ -38,7 +38,7 @@ from ritz0_inproc import run_ritz0
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 RITZ1_BUILD = RITZ_ROOT / "ritz1" / "build"
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 
 def _message(name, line, col):

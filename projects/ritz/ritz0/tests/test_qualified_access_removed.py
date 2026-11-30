@@ -32,7 +32,7 @@ from test_ritz1_for_iterable import SELFHOSTED_BIN
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 RITZ0 = Path(__file__).resolve().parents[1] / "ritz0.py"
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 pytestmark = pytest.mark.integration
 

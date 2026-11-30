@@ -161,7 +161,7 @@ case "$1" in
     info) exit 0 ;;
     image) [[ "$2" == inspect ]] && exit 1; exit 0 ;;
     pull) exit 1 ;;
-    run) echo "0000  projects/ritz/ritz1/build/ritz1_selfhosted" ;;
+    run) echo "0000  projects/ritz/ritz1/build/ritz1" ;;
     build) cat >/dev/null ;;
 esac
 exit 0

@@ -4,7 +4,7 @@
 ritz1 stored `Some(t.cells[i])`'s `%Cell` as `i64` (#5336), and ritz0 picked
 the wrong `Option<Struct>` monomorph (#5341), so a field read came from the
 wrong offset.  This test compiles `enum_layout/corpus/*.ritz` with ritz0 and
-ritz1_selfhosted, links and runs both, and compares what the program printed,
+ritz1, links and runs both, and compares what the program printed,
 the tag widths, and the IR's declared payload store types.  ritz0 is the
 reference; `enum_layout/expected.json` is its recorded result.
 
@@ -14,7 +14,7 @@ removed, like known-failures/*.toml).  `driver.payload_store_violations` is
 the "a scalar replaced the aggregate" check, pinned by a pure unit test so it
 holds even where the toolchain is absent.
 
-Skipped (non-gating) when clang, a built ritz1_selfhosted, or the runtime
+Skipped (non-gating) when clang, a built ritz1, or the runtime
 start object is absent: it links and runs real binaries, and tools/ runs
 before the gate's ritz1 build.  `make enum-layout-diff` builds them first and
 runs this file alone.
@@ -41,12 +41,12 @@ _REFERENCE_KEYS = ("status", "rc", "stdout", "detail", "payload_stores", "tags")
 
 _TOOLCHAIN_MISSING = (
     shutil.which("clang") is None
-    or driver.executable("ritz1_selfhosted") is None
+    or driver.executable("ritz1") is None
     or driver.start_object() is None
 )
 needs_toolchain = pytest.mark.skipif(
     _TOOLCHAIN_MISSING,
-    reason="needs clang, a built ritz1_selfhosted and the runtime start object "
+    reason="needs clang, a built ritz1 and the runtime start object "
            "(make enum-layout-diff builds them)",
 )
 
@@ -124,7 +124,7 @@ def test_enum_layout_matches_ritz0(tmp_path, name):
     assert not ritz0.violations, (
         f"{name}: ritz0 emitted an invalid payload store: {ritz0.violations}")
 
-    ritz1 = driver.observe("ritz1_selfhosted", source, tmp_path / "ritz1")
+    ritz1 = driver.observe("ritz1", source, tmp_path / "ritz1")
     problems = _divergences(reference, ritz1)
     known = reference.get("known_fail")
     if known:

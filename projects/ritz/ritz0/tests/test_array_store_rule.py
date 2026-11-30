@@ -10,7 +10,7 @@ An array LITERAL has no element type until its slot gives it one, so the second
 half of this file runs literals through the same stores and checks their values:
 ritz0's conversion is gone, and it was what typed most of them.
 
-Each table runs on ritz0, ritz1 and ritz1_selfhosted, and all three must report
+Each table runs on ritz0, ritz1_bootstrap and ritz1, and all three must report
 the same `line:col: message`.  Every case is a row of one table
 (test_table_rows.py, AGAST #3517), checked a chunk of rows at a time per
 compiler; a row keeps the id its parametrised test had, less the compiler, and a

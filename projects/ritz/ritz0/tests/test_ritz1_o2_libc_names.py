@@ -23,7 +23,7 @@ pytestmark = pytest.mark.integration
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 RITZ1_BUILD = RITZ_ROOT / "ritz1" / "build"
-COMPILERS = ["ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz1_bootstrap", "ritz1"]
 
 # One imported fn per emit_extern_declarations branch: sret (>= 256 bytes),
 # struct return, i64, i32, void, and the concrete-signature declare for a
