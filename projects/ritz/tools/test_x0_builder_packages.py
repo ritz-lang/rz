@@ -54,8 +54,12 @@ def test_each_package_is_a_minimal_bin_with_a_library_and_a_test(name, epic):
     assert list((pkg / "lib").glob("*.ritz")), "no library module under lib/"
     main = (pkg / "src" / "main.ritz").read_text()
     assert "pub fn main(args: Span<StrView>) -> i32" in main
-    assert 'switch(\'h\', "help"' in main
-    assert 'switch(\'V\', "version"' in main
+    # A package whose epic has started grows real commands (deckard's
+    # src/cmd_*.ritz, #5202); only an untouched skeleton still routes argv
+    # through the minimal help/version switches (#5194).
+    if not list((pkg / "src").glob("cmd_*.ritz")):
+        assert 'switch(\'h\', "help"' in main
+        assert 'switch(\'V\', "version"' in main
 
     tests = list((pkg / "test").glob("*.ritz"))
     assert tests, "no test file under test/"

@@ -13,6 +13,9 @@ has() { grep -qE "$2" <<<"$1" && ok "$3" || { bad "$3"; echo "$1" | sed 's/^/   
 
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
 R="$T/repo"; git init -q -b main "$R"; cd "$R" || exit 1
+# The dispatcher package, which every real tree has; the planner drops a
+# pkg: whose directory the tip lacks (#5101), pkg:rz included.
+mkdir -p projects/rz; echo x > projects/rz/.keep
 echo x > README.md; git add .; git commit -qm init
 # change <path>...: one commit touching each path; prints its SHA.
 change() {
@@ -32,7 +35,7 @@ change projects/ritz/ritz1/src/m.ritz >/dev/null
 eq "$(targets)" "smoke tools-ratchets suite-count ritz1-bootstrap unit ritz1-unit matrix build-all-ritz1" "ritz1/src runs the compiler set, its unit suites and every package under ritz1"
 change projects/ritz/grammars/g.grammar >/dev/null
 eq "$(targets)" "smoke tools-ratchets suite-count ritz1-bootstrap unit matrix build-all-ritz1" "the grammar runs the compiler set (regen-check is in the matrix)"
-change projects/ritz/ritzlib/v.ritz >/dev/null; eq "$(targets)" "smoke tools-ratchets ritzlib matrix build-all-ritz1" "ritzlib runs its tests, the matrix and every package under ritz1"
+change projects/ritz/ritzlib/v.ritz >/dev/null; eq "$(targets)" "smoke tools-ratchets ritzlib ritzlib-ritz1 matrix build-all-ritz1" "ritzlib runs its tests under ritz0 and ritz1, the matrix and every package under ritz1"
 change projects/ritz/test/t.ritz >/dev/null;    eq "$(targets)" "smoke tools-ratchets ritz-tests matrix" "ritz/test runs the language tests and the matrix"
 change projects/ritz/examples/e.ritz >/dev/null; eq "$(targets)" "smoke tools-ratchets examples" "examples run the examples"
 change projects/ritz/tools/t.py >/dev/null;     eq "$(targets)" "smoke tools-ratchets tools-unit" "tools run tools-unit (and the ratchets: no unit for ritz0's half)"
@@ -229,7 +232,34 @@ out="$(bash "$SP" check "$c4978" "smoke ${c4978:0:12} [smoke ritz1-bootstrap too
 [[ $rc -ne 0 ]] && has "$out" "misses suite-count\b" "check refuses #4978's quote, which ran no suite-count" \
     || bad "check refuses #4978's quote, which ran no suite-count (rc=$rc)"
 change projects/ritz/ritzlib/w.ritz >/dev/null
-eq "$(targets)" "smoke tools-ratchets ritzlib matrix build-all-ritz1" "a diff that plans no unit plans no suite-count"
+eq "$(targets)" "smoke tools-ratchets ritzlib ritzlib-ritz1 matrix build-all-ritz1" "a diff that plans no unit plans no suite-count"
+git reset -q --hard "$mark"
+
+# AGAST #5284: two cars passed smoke and turned a train gate red on a target
+# their plan never listed.
+# 1. #5264 added projects/harland/hda_abi, a new workspace member.  pkg:rz
+#    runs `./rz test rz`, whose deps-env corpus pins every workspace project
+#    (its ritz.toml), so a ritz.toml added or removed anywhere under
+#    projects/ plans pkg:rz.  Modifying an existing one does not: the member
+#    set, not its contents, is what the corpus follows.
+# 2. #5242 added a ritzlib test that ritz0 accepted and ritz1 refused:
+#    ritzlib's tests also run under ritz1 and ritz1_selfhosted
+#    (ritzlib-tests-ritz1), so any ritzlib path plans ritzlib-ritz1 too.
+mark="$(git rev-parse HEAD)"
+hda="$(change projects/harland/hda_abi/ritz.toml)"
+eq "$(targets "$hda^!")" "smoke tools-ratchets suite-count ritz1-bootstrap unit pkg:harland pkg:harland/hda_abi pkg:rz" \
+    "a new package's ritz.toml plans pkg:rz, and the package's own targets (#5264)"
+change projects/nexus/ritz.toml >/dev/null
+eq "$(targets)" "smoke tools-ratchets ritz1-bootstrap pkg:nexus pkg:rz" "a top-level package's new ritz.toml plans pkg:rz"
+change projects/nexus/ritz.toml >/dev/null
+eq "$(targets)" "smoke tools-ratchets ritz1-bootstrap pkg:nexus" "modifying an existing ritz.toml does not (the member set is unchanged)"
+git rm -q projects/nexus/ritz.toml; git commit -qm "drop nexus"
+eq "$(targets)" "smoke tools-ratchets ritz1-bootstrap pkg:nexus pkg:rz" "removing a ritz.toml plans pkg:rz"
+change projects/ritz/ritzlib/tests/test_temp.ritz >/dev/null
+eq "$(targets)" "smoke tools-ratchets ritzlib ritzlib-ritz1 matrix build-all-ritz1" \
+    "a ritzlib test plans ritzlib-ritz1 as well as ritzlib (#5242)"
+change projects/ritz/ritzlib/fs/temp.ritz >/dev/null
+eq "$(targets)" "smoke tools-ratchets ritzlib ritzlib-ritz1 matrix build-all-ritz1" "and so does a ritzlib source"
 git reset -q --hard "$mark"
 
 # 2. A mixed diff: each target once, in the fixed order, packages last.
@@ -237,7 +267,7 @@ s="$(change projects/ritz/ritz0/y.py projects/ritz/tools/u.py projects/ritz/ritz
     projects/spire/lib/a.ritz projects/angelo/src/b.ritz docs/c.md)"
 eq "$(targets)" "smoke suite-count ritz1-bootstrap tools-unit unit matrix build-all-ritz1 pkg:angelo pkg:spire" "a mixed diff: each target once, in order"
 eq "$(targets "$s^!")" "smoke suite-count ritz1-bootstrap tools-unit unit matrix build-all-ritz1 pkg:angelo pkg:spire" "<sha>^! plans one commit"
-eq "$(targets "$toml^..HEAD")" "smoke doc-examples suite-count ritz1-bootstrap tools-unit unit ritz1-unit matrix build-all build-all-ritz1 entry:editor pkg:angelo pkg:harland pkg:harland/netstack pkg:spire" \
+eq "$(targets "$toml^..HEAD")" "smoke doc-examples suite-count ritz1-bootstrap tools-unit unit ritz1-unit matrix build-all build-all-ritz1 entry:editor pkg:angelo pkg:harland pkg:harland/netstack pkg:rz pkg:spire" \
     "a range plans every commit in it"
 has "$(bash "$SP" plan)" "^unit	make -C projects/ritz unit$" "plan prints each target's command, tab-separated"
 
@@ -251,7 +281,7 @@ has "$(bash "$SP" plan)" "^unit	make -C projects/ritz unit$" "plan prints each t
 all="$(change projects/ritz/ritz0/w.py projects/ritz/ritzlib/w.ritz projects/ritz/test/w.ritz \
     projects/ritz/examples/w.ritz projects/ritz/scripts/w.sh projects/ritz/README.md \
     projects/builder/w.sh rz.toml)"
-eq "$(targets "$all^!")" "smoke doc-examples tools-ratchets suite-count harness-selftest ritzlib ritz-tests examples ritz1-bootstrap unit matrix build-all build-all-ritz1 builder" \
+eq "$(targets "$all^!")" "smoke doc-examples tools-ratchets suite-count harness-selftest ritzlib ritz-tests examples ritz1-bootstrap ritzlib-ritz1 unit matrix build-all build-all-ritz1 builder" \
     "every ritz0-only target first, then ritz1-bootstrap, then everything that runs ritz1"
 eq "$(bash "$SP" plan "$all^!" | cut -f1 | grep -xE 'ritz1-bootstrap|unit' | paste -sd' ')" "ritz1-bootstrap unit" \
     "a diff that plans unit and ritz1-bootstrap lists ritz1-bootstrap first"

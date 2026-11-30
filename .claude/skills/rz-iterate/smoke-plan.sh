@@ -45,7 +45,12 @@
 #   projects/ritz/ritz1/test/**          the compiler set, ritz1-unit
 #   projects/ritz/ritz1/** (the rest)    the compiler set, ritz1-unit,
 #                                        build-all-ritz1
-#   projects/ritz/ritzlib/**             ritzlib matrix build-all-ritz1
+#   projects/ritz/ritzlib/**             ritzlib ritzlib-ritz1 matrix
+#                                        build-all-ritz1 (ritzlib's tests
+#                                        also run under ritz1 and
+#                                        ritz1_selfhosted: #5242's
+#                                        test_temp.ritz broke only there,
+#                                        #5284)
 #   projects/ritz/test/**                ritz-tests matrix
 #   projects/ritz/examples/**            examples
 #   projects/ritz/tools/**               tools-unit
@@ -73,6 +78,12 @@
 #     [workspace.exclude] names          -C projects/<pkg> test`, its
 #                                        dedicated entry: buddhafinger is
 #                                        ritz1_selfhosted only, #4813)
+#   a projects/**/ritz.toml added        pkg:rz, as well as the package
+#     or removed (a workspace             rule above: `./rz test rz` holds
+#     member change)                      the deps-env corpus for every
+#                                         member, which #5264's new
+#                                         harland/hda_abi staled and the
+#                                         train gate caught (#5284)
 #   .claude/**                           tools-unit (tools/ tests read
 #                                        SKILL.md, hooks and settings), plus:
 #   .claude/skills/<skill>/**            skill:<skill> (shellcheck -S error,
@@ -222,6 +233,9 @@ pkg_of() {
     done
 }
 
+# is_added_or_deleted <path>: true when the planned diff adds or removes it.
+is_added_or_deleted() { grep -qxF -- "$1" <<<"$ADDED_DELETED"; }
+
 # pins_of <path>: `ci:<file>` for each projects/ritz/tools/test_ci_*.py in
 # the planned tree that names <path> (a tools/ path is tools-unit's, which
 # runs every pin).
@@ -236,6 +250,14 @@ pins_of() {
 targets_of() {
     local p="$1" rest
     pins_of "$p"
+    # A workspace member change: adding or removing a ritz.toml under
+    # projects/ moves the deps-env corpus every project is pinned against,
+    # which pkg:rz runs (`./rz test rz`).  Modifying one leaves the member
+    # set alone (AGAST #5284: #5264's new harland/hda_abi skipped pkg:rz and
+    # the train gate was the first to see the stale corpus).
+    case "$p" in
+        projects/*/ritz.toml) is_added_or_deleted "$p" && echo pkg:rz ;;
+    esac
     # Anything under .claude/ (markdown too) runs tools-unit: tools/ tests
     # read SKILL.md, the hooks and settings (AGAST #4580's first train
     # failed on two that assert the briefing's text).  Checked before the
@@ -256,7 +278,7 @@ targets_of() {
         projects/ritz/ritz1/*)    echo unit; echo ritz1-bootstrap; echo ritz1-unit; echo matrix; echo build-all-ritz1 ;;
         projects/ritz/ritz0/*|projects/ritz/grammars/*|projects/ritz/runtime/*)
                                   echo unit; echo ritz1-bootstrap; echo matrix; echo build-all-ritz1 ;;
-        projects/ritz/ritzlib/*)  echo ritzlib; echo matrix; echo build-all-ritz1 ;;
+        projects/ritz/ritzlib/*)  echo ritzlib; echo ritzlib-ritz1; echo matrix; echo build-all-ritz1 ;;
         projects/ritz/test/*)     echo ritz-tests; echo matrix ;;
         projects/ritz/examples/*) echo examples ;;
         projects/ritz/tools/*)    echo tools-unit ;;
@@ -287,11 +309,11 @@ targets_of() {
 # the ritz1 it uses itself, check-doc-examples, ritzlib, ritz-tests and
 # examples default to ritz0, harness-selftest stubs its binaries in a scratch
 # root, tools-ratchets runs --no-ritz1-build and suite-count only collects.
-# After it: tools-unit (its
+# After it: ritzlib-ritz1 (the ritzlib tests under ritz1), tools-unit (its
 # tests run the built ritz1), unit, ritz1-unit, matrix and the package
 # sweeps.  A target that runs ritz1 goes after ritz1-bootstrap.  `check`
 # compares sets, so a quote in the old order still passes.
-ORDER=(smoke doc-examples tools-ratchets suite-count harness-selftest ritzlib ritz-tests examples ritz1-bootstrap tools-unit unit ritz1-unit matrix build-all build-all-ritz1 builder)
+ORDER=(smoke doc-examples tools-ratchets suite-count harness-selftest ritzlib ritz-tests examples ritz1-bootstrap ritzlib-ritz1 tools-unit unit ritz1-unit matrix build-all build-all-ritz1 builder)
 
 # plan_targets <range...>: every target for the diff, smoke first, in ORDER,
 # then ci:/entry:/pkg:/skill: targets sorted.
@@ -309,10 +331,14 @@ plan_targets() {
     esac
     # Read by pkg_of and pins_of (bash's dynamic scope reaches targets_of's
     # subshells).
-    local MANIFESTS EXCLUDED TIP="$tip"
+    local MANIFESTS EXCLUDED ADDED_DELETED TIP="$tip"
     MANIFESTS="$(git -C "$ROOT" ls-tree -r --name-only "$tip" -- projects 2>/dev/null | sed -n 's#/ritz\.toml$##p')"
     EXCLUDED="$(git -C "$ROOT" show "$tip:rz.toml" 2>/dev/null \
         | sed -n '/^\[workspace\.exclude\]/,/^\[[a-z]/s/^"\([^"]*\)" *=.*/\1/p')"
+    # The paths the diff adds or removes (a rename is both ends): a
+    # projects/**/ritz.toml among them is a workspace member change, which
+    # needs pkg:rz (is_added_or_deleted, targets_of).
+    ADDED_DELETED="$(git -C "$ROOT" diff --name-status --no-renames --diff-filter=AD "$@" | cut -f2-)"
     want[smoke]=1
     want[tools-ratchets]=1
     while IFS= read -r f; do
