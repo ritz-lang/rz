@@ -240,9 +240,10 @@ class ExprEmitter:
             gvar, ty = self.globals[name]
             return self.builder.load(gvar)
 
-        # A struct or enum const (LARB R60): a copy of its read-only data.
-        if self._is_const_array_name(name) and not isinstance(
-                self.const_arrays[name][1], ir.ArrayType):
+        # A const kept as read-only data (an array, LARB R48; a struct or
+        # enum, R60): a copy of it.  An array const is a `[N]T` value here as
+        # any other; indexing it reads its global directly (_emit_index).
+        if self._is_const_array_name(name):
             return self.builder.load(self.const_arrays[name][0])
 
         # Handle nil keyword (null pointer literal)
