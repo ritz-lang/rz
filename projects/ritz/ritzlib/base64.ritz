@@ -1,0 +1,401 @@
+# ritzlib/base64.ritz - RFC 4648 base64: standard and URL-safe alphabets
+#
+# Encoding and decoding of base64 (RFC 4648) for HTTP Basic auth, data: URLs,
+# PEM and JSON tooling, without pulling in cryptosec.
+#
+# Both alphabets are supported, padded or unpadded. Decoding is strict by
+# default: an invalid character, wrong padding, or non-zero trailing bits is
+# a typed `Base64Error` carrying the byte offset. `*_lenient` skips ASCII
+# whitespace, so a PEM body's line breaks decode with no pre-processing.
+#
+# Constant time: the value of an input byte and the character for a 6-bit
+# value are computed arithmetically (`b64_value`, `b64_char`), never looked up
+# in a table indexed by a data byte. A cache-timing side channel on decoded
+# key material therefore has no table to follow; for well-formed input the
+# decode path's control flow depends only on the text's length and padding,
+# both public. `tools/test_base64_constant_time.py` holds that shape.
+
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.int_ops { checked_add, checked_mul }
+import ritzlib.result { Result }
+import ritzlib.span { span_empty, span_from_vec }
+import ritzlib.string { String, string_new, string_with_cap }
+import ritzlib.strview { StrView }
+
+# The RFC 4648 alphabets. They differ only in the values 62 and 63:
+# '+' and '/' (standard) versus '-' and '_' (URL-safe).
+pub enum Alphabet
+    Standard
+    UrlSafe
+
+# Whether encoding emits '=' to a multiple of four (RFC 4648 §3.2).
+pub enum Padding
+    Padded
+    Unpadded
+
+# Why base64 text did not decode. Every position is a byte offset into the
+# input the caller gave.
+pub enum Base64Error
+    InvalidCharacter(u8, i64)   # the byte, and where it is
+    BadPadding(i64)             # '=' where none may be
+    InvalidLength(i64)          # a lone leftover symbol (or a negative count)
+    TrailingBits(i64)           # non-zero bits after the last full byte
+    BufferTooSmall(i64)         # the output length needed
+    Overflow                    # a length that does not fit i64
+
+impl Base64Error
+    # A human-readable message naming the failure and its offset.
+    pub fn describe(self: @Base64Error) -> String
+        var out: String = string_new()
+        match self
+            InvalidCharacter(b, off) =>
+                format_into(@&out, "invalid base64 byte {b} at offset {off}")
+            BadPadding(off) => format_into(@&out, "bad base64 padding at offset {off}")
+            InvalidLength(off) => format_into(@&out, "invalid base64 length at offset {off}")
+            TrailingBits(off) => format_into(@&out, "non-zero trailing bits at offset {off}")
+            BufferTooSmall(n) => format_into(@&out, "base64 output needs {n} bytes")
+            Overflow => format_into(@&out, "base64 length overflows i64")
+        out
+
+# ============================================================================
+# Constant-time alphabets
+# ============================================================================
+#
+# These five functions are the only mapping between a byte and its 6-bit
+# value. They use comparison masks and arithmetic, with no array indexed by
+# the input, so their running time is the same for every byte.
+
+# A mask that is all ones when `on`, else zero. Selecting with `mask & value`
+# keeps the value without a branch.
+fn flag_mask(on: bool) -> u64
+    0 -% (on as u64)
+
+# All ones when lo <= c <= hi, else zero. Wrapping subtraction puts the sign
+# bit in place without a branch.
+fn mask_range(c: u8, lo: u8, hi: u8) -> u64
+    let cu: u64 = c as u64
+    let low_side: u64 = cu -% (lo as u64)
+    let high_side: u64 = (hi as u64) -% cu
+    let inside: u64 = ((low_side | high_side) >> 63) ^ 1
+    0 -% inside
+
+fn mask_char(c: u8, want: u8) -> u64
+    mask_range(c, want, want)
+
+# The 6-bit value of the base64 symbol `c`, for a `c` already known valid.
+fn b64_value(c: u8, alphabet: Alphabet) -> u8
+    let cu: u64 = c as u64
+    let upper: u64 = mask_range(c, 'A', 'Z')
+    let lower: u64 = mask_range(c, 'a', 'z')
+    let digit: u64 = mask_range(c, '0', '9')
+    let standard: u64 = flag_mask(alphabet == Alphabet.Standard)
+    let urlsafe: u64 = flag_mask(alphabet == Alphabet.UrlSafe)
+    var v: u64 = 0
+    v = v | (upper & (cu -% 65))
+    v = v | (lower & ((cu -% 97) +% 26))
+    v = v | (digit & ((cu -% 48) +% 52))
+    v = v | (mask_char(c, '+') & standard & 62)
+    v = v | (mask_char(c, '/') & standard & 63)
+    v = v | (mask_char(c, '-') & urlsafe & 62)
+    v = v | (mask_char(c, '_') & urlsafe & 63)
+    (v & 63) as u8
+
+# True when `c` is in `alphabet`.
+fn b64_valid(c: u8, alphabet: Alphabet) -> bool
+    let standard: u64 = flag_mask(alphabet == Alphabet.Standard)
+    let urlsafe: u64 = flag_mask(alphabet == Alphabet.UrlSafe)
+    var m: u64 = mask_range(c, 'A', 'Z')
+    m = m | mask_range(c, 'a', 'z')
+    m = m | mask_range(c, '0', '9')
+    m = m | (mask_char(c, '+') & standard)
+    m = m | (mask_char(c, '/') & standard)
+    m = m | (mask_char(c, '-') & urlsafe)
+    m = m | (mask_char(c, '_') & urlsafe)
+    m != 0
+
+# The base64 symbol for the 6-bit value `v`, for a `v` below 64.
+fn b64_char(v: u8, alphabet: Alphabet) -> u8
+    let vu: u64 = v as u64
+    let upper: u64 = mask_range(v, 0, 25)
+    let lower: u64 = mask_range(v, 26, 51)
+    let digit: u64 = mask_range(v, 52, 61)
+    let standard: u64 = flag_mask(alphabet == Alphabet.Standard)
+    let urlsafe: u64 = flag_mask(alphabet == Alphabet.UrlSafe)
+    var ch: u64 = 0
+    ch = ch | (upper & (65 + vu))
+    ch = ch | (lower & ((97 + vu) -% 26))
+    ch = ch | (digit & ((48 + vu) -% 52))
+    ch = ch | (mask_range(v, 62, 62) & ((43 & standard) | (45 & urlsafe)))
+    ch = ch | (mask_range(v, 63, 63) & ((47 & standard) | (95 & urlsafe)))
+    (ch & 0x7f) as u8
+
+# ============================================================================
+# Lengths
+# ============================================================================
+
+# The number of base64 characters `data_len` bytes encode to. A negative
+# count is `InvalidLength`; a count whose length does not fit i64 is
+# `Overflow`.
+pub fn base64_encoded_len(data_len: i64, padding: Padding) -> Result<i64, Base64Error>
+    if data_len < 0
+        return Err(Base64Error.InvalidLength(data_len))
+    let full: i64 = data_len / 3
+    let rem: i64 = data_len % 3
+    let four: i64 = match checked_mul(full, 4)
+        Some(n) => n
+        None => return Err(Base64Error.Overflow)
+    if rem == 0
+        return Ok(four)
+    let tail: i64 = match padding
+        Padding.Padded => 4
+        Padding.Unpadded => rem + 1
+    match checked_add(four, tail)
+        Some(n) => Ok(n)
+        None => Err(Base64Error.Overflow)
+
+# ============================================================================
+# Encoding
+# ============================================================================
+
+# `data` as padded standard or URL-safe base64. The caller owns the String.
+pub fn base64_encode(data: [u8], alphabet: Alphabet) -> String
+    encode_owned(data, alphabet, Padding.Padded)
+
+# `data` as base64 with no '=' padding. The caller owns the String.
+pub fn base64_encode_unpadded(data: [u8], alphabet: Alphabet) -> String
+    encode_owned(data, alphabet, Padding.Unpadded)
+
+# Padded base64 into `out`; returns the characters written, or
+# `BufferTooSmall` with the length needed.
+pub fn base64_encode_into(out: [u8], data: [u8], alphabet: Alphabet) -> Result<i64, Base64Error>
+    encode_into(out, data, alphabet, Padding.Padded)
+
+# Unpadded base64 into `out`; same contract as `base64_encode_into`.
+pub fn base64_encode_into_unpadded(out: [u8], data: [u8], alphabet: Alphabet) -> Result<i64, Base64Error>
+    encode_into(out, data, alphabet, Padding.Unpadded)
+
+# A capacity hint for the owned encoder. The arithmetic is checked by
+# `base64_encoded_len`; a count that overflows cannot be a live span's
+# length, so the fallback is unreachable, and `push` grows past any hint
+# anyway.
+fn encode_capacity(data_len: i64, padding: Padding) -> i64
+    match base64_encoded_len(data_len, padding)
+        Ok(n) => n
+        Err(_) => data_len
+
+fn encode_owned(data: [u8], alphabet: Alphabet, padding: Padding) -> String
+    var out: String = string_with_cap(encode_capacity(data.len, padding))
+    var i: i64 = 0
+    while i + 3 <= data.len
+        let b0: u8 = data.get(i)
+        let b1: u8 = data.get(i + 1)
+        let b2: u8 = data.get(i + 2)
+        out.push(b64_char(b0 >> 2, alphabet))
+        out.push(b64_char(((b0 & 3) << 4) | (b1 >> 4), alphabet))
+        out.push(b64_char(((b1 & 15) << 2) | (b2 >> 6), alphabet))
+        out.push(b64_char(b2 & 63, alphabet))
+        i += 3
+    let rem: i64 = data.len - i
+    if rem == 1
+        let b0: u8 = data.get(i)
+        out.push(b64_char(b0 >> 2, alphabet))
+        out.push(b64_char((b0 & 3) << 4, alphabet))
+        if padding == Padding.Padded
+            out.push('=')
+            out.push('=')
+    else if rem == 2
+        let b0: u8 = data.get(i)
+        let b1: u8 = data.get(i + 1)
+        out.push(b64_char(b0 >> 2, alphabet))
+        out.push(b64_char(((b0 & 3) << 4) | (b1 >> 4), alphabet))
+        out.push(b64_char((b1 & 15) << 2, alphabet))
+        if padding == Padding.Padded
+            out.push('=')
+    out
+
+fn encode_into(out: [u8], data: [u8], alphabet: Alphabet, padding: Padding) -> Result<i64, Base64Error>
+    let need: i64 = base64_encoded_len(data.len, padding)?
+    if need > out.len
+        return Err(Base64Error.BufferTooSmall(need))
+    var i: i64 = 0
+    var o: i64 = 0
+    while i + 3 <= data.len
+        let b0: u8 = data.get(i)
+        let b1: u8 = data.get(i + 1)
+        let b2: u8 = data.get(i + 2)
+        out[o] = b64_char(b0 >> 2, alphabet)
+        out[o + 1] = b64_char(((b0 & 3) << 4) | (b1 >> 4), alphabet)
+        out[o + 2] = b64_char(((b1 & 15) << 2) | (b2 >> 6), alphabet)
+        out[o + 3] = b64_char(b2 & 63, alphabet)
+        o += 4
+        i += 3
+    let rem: i64 = data.len - i
+    if rem == 1
+        let b0: u8 = data.get(i)
+        out[o] = b64_char(b0 >> 2, alphabet)
+        out[o + 1] = b64_char((b0 & 3) << 4, alphabet)
+        o += 2
+        if padding == Padding.Padded
+            out[o] = '='
+            out[o + 1] = '='
+            o += 2
+    else if rem == 2
+        let b0: u8 = data.get(i)
+        let b1: u8 = data.get(i + 1)
+        out[o] = b64_char(b0 >> 2, alphabet)
+        out[o + 1] = b64_char(((b0 & 3) << 4) | (b1 >> 4), alphabet)
+        out[o + 2] = b64_char((b1 & 15) << 2, alphabet)
+        o += 3
+        if padding == Padding.Padded
+            out[o] = '='
+            o += 1
+    Ok(o)
+
+# ============================================================================
+# Decoding
+# ============================================================================
+
+# The decoded byte count and how many of them fitted in the output span.
+struct Decoded
+    written: i64
+    needed: i64
+
+# The bytes `text` decodes to. Padded and unpadded text are both accepted;
+# strict about everything else. The caller owns the Vec.
+pub fn base64_decode(text: StrView, alphabet: Alphabet) -> Result<Vec<u8>, Base64Error>
+    decode_owned(text, alphabet, false)
+
+# Like `base64_decode`, skipping ASCII whitespace (MIME and PEM line breaks).
+pub fn base64_decode_lenient(text: StrView, alphabet: Alphabet) -> Result<Vec<u8>, Base64Error>
+    decode_owned(text, alphabet, true)
+
+# The decoded byte count, or the first reason `text` does not decode.
+pub fn base64_decoded_len(text: StrView, alphabet: Alphabet) -> Result<i64, Base64Error>
+    decoded_len_of(text, alphabet, false)
+
+# The decoded byte count with whitespace skipped, or the first reason it does
+# not decode.
+pub fn base64_decoded_len_lenient(text: StrView, alphabet: Alphabet) -> Result<i64, Base64Error>
+    decoded_len_of(text, alphabet, true)
+
+# Decoded bytes into `out`; returns how many were written, or
+# `BufferTooSmall` with the length needed. On an error the buffer's contents
+# are unspecified.
+pub fn base64_decode_into(out: [u8], text: StrView, alphabet: Alphabet) -> Result<i64, Base64Error>
+    let decoded: Decoded = decode_impl(out, text, alphabet, false)?
+    if decoded.needed > out.len
+        return Err(Base64Error.BufferTooSmall(decoded.needed))
+    Ok(decoded.written)
+
+# Like `base64_decode_into`, skipping ASCII whitespace.
+pub fn base64_decode_into_lenient(out: [u8], text: StrView, alphabet: Alphabet) -> Result<i64, Base64Error>
+    let decoded: Decoded = decode_impl(out, text, alphabet, true)?
+    if decoded.needed > out.len
+        return Err(Base64Error.BufferTooSmall(decoded.needed))
+    Ok(decoded.written)
+
+fn decode_owned(text: StrView, alphabet: Alphabet, lenient: bool) -> Result<Vec<u8>, Base64Error>
+    let needed: i64 = decoded_len_of(text, alphabet, lenient)?
+    var out: Vec<u8> = vec_zeroed<u8>(needed)
+    let span: [u8] = span_from_vec(@out)
+    let decoded: Decoded = decode_impl(span, text, alphabet, lenient)?
+    Ok(out)
+
+fn decoded_len_of(text: StrView, alphabet: Alphabet, lenient: bool) -> Result<i64, Base64Error>
+    let decoded: Decoded = decode_impl(span_empty<u8>(), text, alphabet, lenient)?
+    Ok(decoded.needed)
+
+# ASCII whitespace: space, tab, LF, VT, FF, CR. MIME's line breaks are the
+# last four.
+fn is_space(b: u8) -> bool
+    b == ' ' or b == '\t' or b == '\n' or b == '\r' or b == 0x0b or b == 0x0c
+
+# Write one decoded byte at `pos` if it fits; return the position past it.
+# `pos` counts produced bytes either way, so the final value is the length
+# needed even when the span was too small.
+fn put_byte(out: [u8], pos: i64, b: u8) -> i64
+    if pos < out.len
+        out[pos] = b
+    pos + 1
+
+# The three bytes of a full quantum.
+fn emit_full(out: [u8], pos: i64, vals: [4]u8) -> i64
+    let b0: u8 = (vals[0] << 2) | (vals[1] >> 4)
+    let b1: u8 = ((vals[1] & 15) << 4) | (vals[2] >> 2)
+    let b2: u8 = ((vals[2] & 3) << 6) | vals[3]
+    var p: i64 = put_byte(out, pos, b0)
+    p = put_byte(out, p, b1)
+    put_byte(out, p, b2)
+
+# The one or two bytes of a final quantum of `have` (2 or 3) symbols, after
+# checking that the bits past the last whole byte are zero.
+fn emit_final(out: [u8], pos: i64, vals: [4]u8, offs: [4]i64, have: i64) -> Result<i64, Base64Error>
+    if have == 2
+        if (vals[1] & 15) != 0
+            return Err(Base64Error.TrailingBits(offs[1]))
+        let b0: u8 = (vals[0] << 2) | (vals[1] >> 4)
+        return Ok(put_byte(out, pos, b0))
+    if (vals[2] & 3) != 0
+        return Err(Base64Error.TrailingBits(offs[2]))
+    let b0: u8 = (vals[0] << 2) | (vals[1] >> 4)
+    let b1: u8 = ((vals[1] & 15) << 4) | (vals[2] >> 2)
+    var p: i64 = put_byte(out, pos, b0)
+    p = put_byte(out, p, b1)
+    Ok(p)
+
+fn decoded_of(pos: i64, out_len: i64) -> Decoded
+    var written: i64 = pos
+    if written > out_len
+        written = out_len
+    Decoded { written: written, needed: pos }
+
+fn decode_impl(out: [u8], text: StrView, alphabet: Alphabet, lenient: bool) -> Result<Decoded, Base64Error>
+    var i: i64 = 0
+    var pos: i64 = 0
+    var have: i64 = 0
+    var pad: i64 = 0
+    var pad_start: i64 = 0
+    var done: bool = false
+    # The current quantum: each symbol's six-bit value and its input offset,
+    # indexed by have (0..3).
+    var vals: [4]u8 = [0; 4]
+    var offs: [4]i64 = [0; 4]
+    while i < text.len
+        let b: u8 = text.get(i)
+        if lenient and is_space(b)
+            i += 1
+            continue
+        if b == '='
+            if done or have < 2
+                return Err(Base64Error.BadPadding(i))
+            if pad == 0
+                pad_start = i
+            pad += 1
+            if pad > 2
+                return Err(Base64Error.BadPadding(i))
+            if have + pad == 4
+                pos = emit_final(out, pos, vals, offs, have)?
+                done = true
+                have = 0
+                pad = 0
+            i += 1
+            continue
+        if done or pad > 0
+            return Err(Base64Error.BadPadding(i))
+        if not b64_valid(b, alphabet)
+            return Err(Base64Error.InvalidCharacter(b, i))
+        offs[have] = i
+        vals[have] = b64_value(b, alphabet)
+        have += 1
+        if have == 4
+            pos = emit_full(out, pos, vals)
+            have = 0
+        i += 1
+    if done or have == 0
+        return Ok(decoded_of(pos, out.len))
+    if pad > 0
+        return Err(Base64Error.BadPadding(pad_start))
+    if have == 1
+        return Err(Base64Error.InvalidLength(offs[0]))
+    let p: i64 = emit_final(out, pos, vals, offs, have)?
+    Ok(decoded_of(p, out.len))
