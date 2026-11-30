@@ -204,8 +204,11 @@
 # remote gate's base (ci-local --diff-base) is main, train 1's
 # base, not train 1's tail: its pass lands train 1 too (AGAST #4151).  (Was
 # at most 2 trains in flight; since #4031, RZ_TRAIN_DEPTH: see below.)
-# `build --next` keeps every train that has a SPEC and stacks new cars on
-# the last one's tail.  Any build that replaces a train with a SPEC discards it (DISCARDED
+# `build --next` keeps every train up to the last one with a SPEC (a train
+# below it rides under that gate) and stacks new cars on its tail (AGAST
+# #5257).  A re-gate of that train replaces its earlier SPEC: the old gate is
+# stopped and its ref deleted, so the train records one gate (AGAST #5285).
+# Any build that replaces a train with a SPEC discards it (DISCARDED
 # line): stops the remote gate, deletes the ref.  `land` deletes the landed
 # train's ref.  A verdict can never outlive its tree: it names the tip, and
 # a rebuilt train on another base has another tip.
@@ -527,19 +530,26 @@ $REMOTE_SH"
 # discard_spec [<verb>]: drop the current train's speculative gate, if it has
 # one; says <verb> (default DISCARDED).
 discard_spec() {
-    local st host ref rlog llog verb="${1:-DISCARDED}"; st="$(state)"
+    local st host ref rlog llog verb="${1:-DISCARDED}" first_host="" first_llog=""
+    st="$(state)"
     [[ -f "$st" ]] || return 0
-    read -r host ref rlog llog <<<"$(field SPEC "$st")"
-    [[ -n "$host" ]] || return 0
-    if is_local "$host"; then
-        stop_local "$(gname)"
-    else
-        remote "$host" stop "$(gname)" >/dev/null 2>&1 || echo "warning: could not stop the gate on $host" >&2
-        git -C "$MAIN_WT" push -q origin --delete "refs/heads/$ref" 2>/dev/null \
-            || echo "warning: could not delete $ref on origin" >&2
-    fi
+    # Every SPEC line, not just the first: a state written before re-gates
+    # replaced their SPEC can carry more than one, each with its own gate and
+    # ref (AGAST #5285).
+    while read -r host ref rlog llog; do
+        [[ -n "$host" ]] || continue
+        if is_local "$host"; then
+            stop_local "$(gname)"
+        else
+            remote "$host" stop "$(gname)" >/dev/null 2>&1 || echo "warning: could not stop the gate on $host" >&2
+            git -C "$MAIN_WT" push -q origin --delete "refs/heads/$ref" 2>/dev/null \
+                || echo "warning: could not delete $ref on origin" >&2
+        fi
+        [[ -n "$first_host" ]] || { first_host="$host"; first_llog="$llog"; }
+    done < <(field SPEC "$st")
+    [[ -n "$first_host" ]] || return 0
     sed -i '/^SPEC=/d' "$st"
-    echo "$verb speculative gate on $host for $(field TIP "$st" | cut -c1-12) ($llog)"
+    echo "$verb speculative gate on $first_host for $(field TIP "$st" | cut -c1-12) ($first_llog)"
 }
 
 # discard_gated: cancel the current train's local GATED= gate (train 1's
@@ -1330,7 +1340,10 @@ gate_next() {
     # pass here lands every train below too, so the ritz0 diff scope must
     # cover their cars as well.
     use_slot "${q[0]}"; base="$(field BASE "$(state)")"
+    # The target's own earlier gate is replaced below, so it is not a train
+    # still in flight (AGAST #5285): a re-gate takes its slot, not another.
     for i in "${!q[@]}"; do
+        [[ $((i + 1)) -ne $k ]] || continue
         use_slot "${q[$i]}"; st="$(state)"
         [[ -z "$(field SPEC "$st")$(field GATED "$st")" ]] || flight=$((flight + 1))
     done
@@ -1358,6 +1371,10 @@ gate_next() {
     fi
     # The tail is published for the remote gate and for a new room's base
     # (AGAST #4409): a local gate needs the ref for the room, too.
+    # A re-gate replaces the train's earlier SPEC (AGAST #5285): stop that
+    # gate and delete its ref, so the train records one gate and `wait` has
+    # one log to find.  The ref is published again just below.
+    [[ -z "$(field SPEC "$st")" ]] || discard_spec >/dev/null
     ref="rz-train/${tip:0:12}"
     publish_tail
     if is_local "$host"; then
@@ -1433,16 +1450,20 @@ cmd_wait() {
     # -m resolves a path that does not exist yet (the verdict is fetched
     # later).  The basename fallback is safe too: the copy always ends
     # `@<host>.log`, so it is unique within a state file.
-    local want; want="$(realpath -m -- "$log")"
+    local want ln; want="$(realpath -m -- "$log")"
     for s in $(queue); do
         use_slot "$s"
-        spec="$(field SPEC "$(state)")"
-        if [[ -n "$spec" ]] \
-            && { [[ "$(realpath -m -- "${spec##* }")" == "$want" ]] \
-                || [[ "$(basename "${spec##* }")" == "$(basename "$log")" ]]; }; then
-            st="$(state)"; break
-        fi
-        spec=""
+        # Each SPEC line names its own local log; the line for <log> is this
+        # wait's gate.  (A re-gate leaves one SPEC, #5285; a state written
+        # before that fix may carry several, and the first is not the gate
+        # the caller named.)
+        while IFS= read -r ln; do
+            [[ -n "$ln" ]] || continue
+            if [[ "$(realpath -m -- "${ln##* }")" == "$want" ]] \
+                || [[ "$(basename "${ln##* }")" == "$(basename "$log")" ]]; then
+                spec="$ln"; st="$(state)"; break 2
+            fi
+        done < <(field SPEC "$(state)")
     done
     if [[ -z "$spec" ]]; then
         [[ "$log" != *@*.log ]] || die "no train has a remote gate with log $log: discarded by a rebuild?"

@@ -975,6 +975,59 @@ out="$(bash "$TR" wait "$llog" 2>&1)"; rc=$?
     || { bad "wait reads a truncated remote log's trailer SHA= (rc=$rc)"; echo "$out" | sed 's/^/     | /'; }
 out="$(bash "$TR" land "$llog" 2>&1)"
 has "$out" "^MERGED +ja2 " "land reads a truncated log's trailer SHA="
+
+# 11m. Re-gating a red train replaces its SPEC (AGAST #5285): `gate --next
+# <host> <k>` on a train that already has one must leave a single SPEC, and
+# `wait` must use the SPEC whose local log it was given, not the stale first
+# one that preceded the re-gate.  The fake gate names its log for the tip, so
+# a re-gate of the same tip would rewrite the first log; this wrapper gives
+# each run its own file, as run-gate.sh's -1/-2 suffix does.
+mkdir -p "$T/gate-runs-5285"
+cat > "$T/gate-seq.sh" <<'EOF'
+#!/usr/bin/env bash
+if [[ "$1" == --wait ]]; then exec bash "$RZ_TEST_DIR/gate.sh" "$@"; fi
+n=$(( $(cat "$RZ_TEST_DIR/gate-seq-5285" 2>/dev/null || echo 0) + 1 ))
+echo "$n" > "$RZ_TEST_DIR/gate-seq-5285"
+base="$(RZ_TEST_DIR="$RZ_TEST_DIR/gate-runs-5285" bash "$RZ_TEST_DIR/gate.sh" "$@")"
+mv "$base" "${base%.log}-$n.log"
+echo "${base%.log}-$n.log"
+EOF
+chmod +x "$T/gate-seq.sh"
+fetch; git -C "$M" checkout -q main
+two qz s/qz; bash "$TR" build "qz1:$c1" "qz2:$c2" >/dev/null 2>&1
+qlog1="$(bash "$TR" gate)"
+two qw s/qw; bash "$TR" build --next "qw1:$c1" "qw2:$c2" >/dev/null 2>&1
+qt2="$(git -C "$T/train-2" rev-parse HEAD)"
+qllog1="$(RZ_FAKE_EXIT=1 bash "$TR" gate --next 2>/dev/null)"
+qspec1="$(specof)"
+out="$(bash "$TR" wait "$qllog1" 2>&1)"; rc=$?
+[[ $rc -eq 1 ]] && ok "the first remote gate of train 2 is red" \
+    || bad "the first remote gate of train 2 is red (rc=$rc)"
+qllog2="$(RZ_REMOTE_GATE="$T/gate-seq.sh" bash "$TR" gate --next hostx 2 2>/dev/null)"
+[[ "$qllog2" != "$qllog1" ]] && ok "the re-gate starts a second gate log" \
+    || bad "the re-gate starts a second gate log ('$qllog2')"
+eq "$(bash "$TR" show 2>/dev/null | grep -c '^SPEC=')" 1 "a re-gate leaves one SPEC for the train"
+eq "$(specof | cut -d' ' -f4)" "$qllog2" "the SPEC on record is the re-gate's log"
+# The bug's shape: a state written before re-gates replaced their SPEC has
+# the stale first line and the re-gate's second.  wait must use the line
+# whose local log it was given, never the first one.
+st2="$(git -C "$T/train-2" rev-parse --absolute-git-dir)/RZ_TRAIN"
+sed -i "1i SPEC=$qspec1" "$st2"
+out="$(bash "$TR" wait "$qllog2" 2>&1)"; rc=$?
+[[ $rc -eq 0 ]] && has "$out" "gate $(basename "$qllog2") SHA=${qt2:0:12} EXIT=0$" \
+    "wait picks the SPEC line for the log it was given from a stale pair" \
+    || { bad "wait picks the SPEC line for the log it was given (rc=$rc)"; echo "$out" | sed 's/^/     | /'; }
+sed -i '1{/^SPEC=/d;}' "$st2"
+out="$(bash "$TR" wait "$qllog2" 2>&1)"; rc=$?
+[[ $rc -eq 0 ]] && has "$out" "gate $(basename "$qllog2") SHA=${qt2:0:12} EXIT=0$" \
+    "wait uses the SPEC whose log it was given (the second verdict)" \
+    || { bad "wait uses the SPEC whose log it was given (rc=$rc)"; echo "$out" | sed 's/^/     | /'; }
+out="$(bash "$TR" wait "$RZ_GATE_DIR/away@hostx.log" 2>&1)"; rc=$?
+[[ $rc -eq 1 ]] && has "$out" "no train has a remote gate with log" "wait refuses a log no SPEC names" \
+    || bad "wait refuses a log no SPEC names (rc=$rc)"
+out="$(bash "$TR" land "$qlog1" 2>&1)"; has "$out" "^MERGED +qz2 " "train 1 lands after the re-gate"
+out="$(bash "$TR" land "$qllog2" 2>&1)"; has "$out" "^MERGED +qw2 " "the re-gated train lands on its second verdict"
+
 # 12. A passed train k lands trains 1..k at once (AGAST #4151, #4130): train
 # k is built on train k-1's tail, so its green gate tested every car of
 # trains 1..k.  The covered trains' gates are cancelled: the local unit
@@ -1276,6 +1329,28 @@ cars() { local i; items=(); for ((i = 1; i <= $2; i++)); do items+=("$1$i:$(room
 specn() { bash "$TR" show 2>/dev/null | awk -v k="$1" '/^== train /{t=$3} t==k && /^SPEC=/{sub(/^SPEC=/,""); print}'; }
 gatedn() { bash "$TR" show 2>/dev/null | awk -v k="$1" '/^== train /{t=$3} t==k && /^GATED=/{sub(/^GATED=/,""); print}'; }
 shaof() { sed -n 's/^SHA=//p' "$1" 2>/dev/null | head -1; }
+
+# 14.0. `build --next` keeps every train up to the last one with a SPEC
+# (AGAST #5257): trains 1-3 are held under train 4's gate with no SPEC of
+# their own, and a REAP that arrives then boards as train 5 instead of
+# dropping trains 2-4 (which would kill train 4's running gate).
+fetch; git -C "$M" checkout -q main
+cars kz 8; bash "$TR" build "${items[@]}" >/dev/null 2>&1
+eq "$(ntrains)" 4 "eight cars build four trains"
+t4="$(tipn 4)"
+eq "$(gating)" 0 "no train gates before gate --next"
+l4="$(bash "$TR" gate --next 2>/dev/null)"
+eq "$(gating)" 1 "train 4 gates with one SPEC"
+eq "$(specof | cut -d' ' -f1)" hostx "train 4's SPEC is on hostx"
+sk9="$(room kz9 s/kz9 X)"; fetch; git -C "$M" checkout -q main
+out="$(bash "$TR" build --next "kz9:$sk9" 2>&1)"
+has "$out" "^TRAIN 5 base=${t4:0:12} " "build --next keeps 1-4 and stacks the REAP as train 5"
+eq "$(ntrains)" 5 "all five trains are kept"
+[[ "$(specof | cut -d' ' -f1)" == hostx && "$(tipn 4)" == "$t4" ]] \
+    && ok "train 4's SPEC and tip are intact" || bad "train 4's SPEC and tip are intact"
+bash "$TR" wait "$l4" >/dev/null 2>&1
+out="$(bash "$TR" land "$l4" 2>&1)"; has "$out" "^MERGED +kz8 " "train 4's pass lands the four trains below it"
+gland >/dev/null 2>&1
 
 # 14a. Three trains built, none gating: pending names train 3 only, and plain
 # `gate` gates train 3's tip here (a local SPEC, so wait/land/fail know it),
