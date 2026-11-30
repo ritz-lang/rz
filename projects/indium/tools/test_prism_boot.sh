@@ -73,10 +73,15 @@ cleanup() {
         mkdir -p "$KEEP_WORK"
         for b in no-serial serial; do
             mkdir -p "$KEEP_WORK/$b"
-            cp "$WORK/$b/"*.ppm "$KEEP_WORK/$b/" 2>/dev/null || true
-            cp "$WORK/$b/"*.txt "$KEEP_WORK/$b/" 2>/dev/null || true
+            for f in "$WORK/$b/"*.ppm "$WORK/$b/"*.txt; do
+                if [ -f "$f" ]; then
+                    cp "$f" "$KEEP_WORK/$b/"
+                fi
+            done
         done
-        cp "$WORK/serial.log" "$KEEP_WORK/prism-serial.log" 2>/dev/null || true
+        if [ -f "$WORK/serial.log" ]; then
+            cp "$WORK/serial.log" "$KEEP_WORK/prism-serial.log"
+        fi
     fi
     rm -rf "$WORK"
 }

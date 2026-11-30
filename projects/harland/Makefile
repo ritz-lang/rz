@@ -21,7 +21,7 @@ ISO = $(BUILD_DIR)/harland.iso
 # Phony targets
 # ============================================================================
 
-.PHONY: all build clean test test-smp test-tier1 test-usb test-usb-kbd test-usb-msi test-usb-poll test-usb-hub kernel iso help inventory-img test-inventory
+.PHONY: all build clean test test-smp test-tier1 test-usb test-usb-kbd test-usb-msi test-usb-poll test-usb-hub test-hda kernel iso help inventory-img test-inventory
 
 all: kernel
 
@@ -86,6 +86,11 @@ test-tier1:
 # init's Tier-1 suite must pass.
 test-usb:
 	./tools/test_usb_boot.sh
+
+# HD Audio on QEMU: ICH9 plus hda-output, Jamz as /init, a captured wav
+# whose peak is the 1 kHz tone (docs/HDA.md).
+test-hda:
+	./tools/test_hda_boot.sh msi
 
 # The USB keyboard types into rzsh: no COM1, the screen read over QMP (#4888);
 # it is on the second of two controllers, and is unplugged and replugged

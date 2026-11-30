@@ -60,8 +60,9 @@ PINS = {
     # API exists. A process start does not: ritzlib.command's StrView API
     # (command + Child.wait, AGAST #4955) is the Harland spawn, so
     # user/init_prism.ritz starts Prism through it and adds no sys_spawn /
-    # sys_wait (AGAST #5115).
-    "indium": 120,
+    # sys_wait (AGAST #5115). #5265 adds one call: user/jamz.ritz's
+    # sys_pcm_play, bytes played or -errno, with no hosted wrapper.
+    "indium": 121,
     "larb": 0,
     "lexis": 0,
     # exec (2): test_integration / test_multi_collection fork+exec the built

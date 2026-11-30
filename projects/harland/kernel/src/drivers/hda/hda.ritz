@@ -1,0 +1,767 @@
+# Intel HD Audio: one output stream (docs/HDA.md).
+#
+# The controller is kernel-owned. There is no translated DMA domain on the
+# proof boot, so a ring-1 driver would not be spawned. Verbs, the widget
+# graph and the buffer descriptor list live in hda_abi; this file is the
+# registers, the CORB/RIRB, and the one stream.
+#
+# BSP-owned, like xHCI. Bring-up runs from kernel_main with interrupts off.
+# PcmPlay is forwarded to the BSP. The stream's MSI vector is aimed at the
+# BSP, and hda_tick ignores every other CPU. Nothing here takes a lock.
+# The completion flag is volatile; the playback syscall waits on it and
+# does not read the stream registers, so a poll boot is the tick's work.
+
+import ritzlib.option
+import ritzlib.result
+import klog { klog, klog_dec, klog_hex, klog_hex_width }
+import io { cpu_pause, memory_barrier, enable_interrupts, disable_interrupts }
+import drivers.pci { PciDevice, PCI_CLASS_MULTIMEDIA, pci_get_device_count, pci_get_device, pci_enable_bus_master, pci_enable_memory, pci_disable_intx }
+import drivers.msix { msi_probe, msi_enable, msix_vector_alloc }
+import mm.vmm { vmm_map_mmio, phys_to_virt }
+import mm.dma { dma_alloc_zeroed, dma_free_pages }
+import mm.pmm { PAGE_SIZE }
+import mm.uptr { uptr_check_read }
+import arch.x86_64.tsc { deadline_after_us, deadline_passed }
+import arch.x86_64.apic { lapic_is_bsp }
+import syscall.errno { Errno }
+import hda_abi.graph { WIDGETS_MAX, CONNS_MAX, WCAP_OUT_AMP, CodecGraph, Widget, Setup, select_output, output_setup }
+import hda_abi.bdl { Bdl, BdlEntry, BDL_ALIGN, BDL_IOC, build_bdl }
+import hda_abi.output {
+    PARAM_AMP_OUT, PARAM_CONN_LEN, PARAM_FUNC_AUDIO, PARAM_FUNC_TYPE,
+    PARAM_NODE_COUNT, PARAM_PIN_CAP, PARAM_WIDGET_CAP, PCM_FMT_S16_48K_STEREO,
+    VERB_GET_CONFIG, VERB_GET_CONN_LIST, VERB_GET_PARAM, corb_verb12
+}
+
+const PCI_SUBCLASS_HDA: u8 = 0x03
+
+# Register block (docs/HDA.md "Device model"). Offsets are byte offsets
+# from BAR0. Stream registers are a separate window per stream.
+const REG_GCAP: u64 = 0x00
+const REG_GCTL: u64 = 0x08
+const REG_STATESTS: u64 = 0x0E
+const REG_INTCTL: u64 = 0x20
+const REG_CORBLBASE: u64 = 0x40
+const REG_CORBUBASE: u64 = 0x44
+const REG_CORBWP: u64 = 0x48
+const REG_CORBRP: u64 = 0x4A
+const REG_CORBCTL: u64 = 0x4C
+const REG_CORBSIZE: u64 = 0x4E
+const REG_RIRBLBASE: u64 = 0x50
+const REG_RIRBUBASE: u64 = 0x54
+const REG_RIRBWP: u64 = 0x58
+const REG_RINTCNT: u64 = 0x5A
+const REG_RIRBCTL: u64 = 0x5C
+const REG_RIRBSTS: u64 = 0x5D
+const REG_RIRBSIZE: u64 = 0x5E
+
+const GCAP_64OK: u16 = 1
+const GCTL_CRST: u32 = 1
+const CORBSIZE_CAP_16: u8 = 0x20
+const CORBSIZE_CAP_256: u8 = 0x40
+const CORBCTL_RUN: u8 = 0x02
+const CORBRP_RST: u16 = 0x8000
+const RIRBCTL_IRQEN: u8 = 0x01
+const RIRBCTL_DMAEN: u8 = 0x02
+const RIRBSTS_IRQ: u8 = 0x01
+const RIRBSTS_OVERRUN: u8 = 0x04
+const RIRBWP_RST: u16 = 0x8000
+# Responses before the controller pauses the command ring. 0 would pause
+# immediately; 1 pauses after the first reply. The pause lifts when the
+# response-status bit is cleared, which ack_rirb does before each command.
+const RINTCNT: u16 = 0xFF
+const RIRB_UNSOL: u32 = 0x10
+const INTCTL_GIE: u32 = 0x80000000
+
+# One page holds the command ring, the response ring and the descriptor
+# list. Each base is 128-byte aligned. The PCM window is its own pages.
+const CORB_OFF: u64 = 0
+const RIRB_OFF: u64 = 1024
+const BDL_OFF: u64 = 3072
+const PCM_PAGES: u32 = 64
+const RING_PAGES: u32 = 1
+
+# The first output stream is index ISS+BSS. Its registers start here.
+const STREAM_BASE: u64 = 0x80
+const STREAM_STRIDE: u64 = 0x20
+const STREAM_INDEX_MAX: i64 = 30
+
+const SD_CTL: u64 = 0x00
+const SD_STS: u64 = 0x03
+const SD_LPIB: u64 = 0x04
+const SD_CBL: u64 = 0x08
+const SD_LVI: u64 = 0x0C
+const SD_FMT: u64 = 0x12
+const SD_BDPL: u64 = 0x18
+const SD_BDPU: u64 = 0x1C
+
+# SDCTL is 24 bits of control and a status byte at +3. A write of 0 in
+# the status byte leaves those bits; a write of 1 clears them.
+const SDCTL_MASK: u32 = 0x00FFFFFF
+const SDCTL_SRST: u32 = 1
+const SDCTL_RUN: u32 = 2
+const SDCTL_IOCE: u32 = 4
+const SDCTL_TAG1: u32 = 1 << 20
+const SDCTL_TAG_MASK: u32 = 0x00F00000
+const SDSTS_BCIS: u8 = 4
+
+const WIDGET_TYPE_PIN: u32 = 4
+const WCAP_CONN_LIST: u32 = 1 << 8
+const CONN_LEN_MASK: u32 = 0x7F
+const CONN_LONG: u32 = 0x80
+const AMP_STEPS_MASK: u32 = 0x7F
+
+# 48 kHz stereo 16-bit is 192 bytes per millisecond. A fragment is at
+# most 64 KiB, so a 200 ms tone is one descriptor and the whole window
+# is four.
+const PCM_BYTES_PER_MS: u64 = 192
+const FRAG_MAX: i64 = 65536
+const PLAY_SLACK_MS: u64 = 500
+
+const HDA_RESET_US: u64 = 100000
+const CODEC_US: u64 = 50000
+const CMD_US: u64 = 10000
+const FOUR_GIB: u64 = 0x100000000
+
+# Why bring-up stopped. Playback stays unavailable; the boot continues.
+enum HdaError
+    BadBar
+    NoMemory
+    Above4G
+    ResetTimeout
+    NoCodec
+    NoStream
+    Ring
+    NoPath
+    Verb
+
+fn hda_error_name(e: HdaError) -> StrView
+    match e
+        BadBar => "BAR0 unusable"
+        NoMemory => "out of DMA memory"
+        Above4G => "DMA page above 4 GiB"
+        ResetTimeout => "reset timed out"
+        NoCodec => "no codec"
+        NoStream => "no output stream"
+        Ring => "command ring"
+        NoPath => "no output path"
+        Verb => "codec command"
+
+# The one controller. Scalars and addresses only: the widget graph is
+# `nodes`, below, so this bring-up does not put it on a stack.
+struct Hda
+    pci: *PciDevice
+    mmio: u64
+    codec: u8
+    ring: u64
+    ring_virt: u64
+    pcm: u64
+    pcm_virt: u64
+    corb_wp: i64
+    rirb_wp: i64
+    ring_mask: u16
+    ring_entries: i64
+    sd: u64
+    sd_index: i64
+    cbl: u32
+    vector: u8
+    polled: bool
+    ready: bool
+    noted: bool
+
+var dev: Hda
+var nodes: CodecGraph
+
+# Separate from `dev` so the interrupt and the syscall share one address.
+var hda_playing: u8 = 0
+var hda_done: u8 = 0
+
+fn rd8(addr: u64) -> u8
+    volatile_load(addr as *u8)
+
+fn rd16(addr: u64) -> u16
+    volatile_load(addr as *u16)
+
+fn rd32(addr: u64) -> u32
+    volatile_load(addr as *u32)
+
+fn wr8(addr: u64, v: u8)
+    volatile_store(addr as *u8, v)
+
+fn wr16(addr: u64, v: u16)
+    volatile_store(addr as *u16, v)
+
+fn wr32(addr: u64, v: u32)
+    volatile_store(addr as *u32, v)
+
+fn wait32(addr: u64, mask: u32, want: u32, us: u64) -> bool
+    let deadline: u64 = deadline_after_us(us)
+    while (rd32(addr) & mask) != want
+        if deadline_passed(deadline)
+            return false
+        cpu_pause()
+    true
+
+fn wait16(addr: u64, mask: u16, want: u16, us: u64) -> bool
+    let deadline: u64 = deadline_after_us(us)
+    while (rd16(addr) & mask) != want
+        if deadline_passed(deadline)
+            return false
+        cpu_pause()
+    true
+
+fn wait8(addr: u64, mask: u8, want: u8, us: u64) -> bool
+    let deadline: u64 = deadline_after_us(us)
+    while (rd8(addr) & mask) != want
+        if deadline_passed(deadline)
+            return false
+        cpu_pause()
+    true
+
+fn log_bdf(d: *PciDevice)
+    klog("[hda] ")
+    klog_hex_width(d.bus as u64, 2)
+    klog(":")
+    klog_hex_width(d.device as u64, 2)
+    klog(".")
+    klog_dec(d.function as i64)
+    klog(" ")
+    klog_hex_width(d.vendor_id as u64, 4)
+    klog(":")
+    klog_hex_width(d.device_id as u64, 4)
+    klog("\n")
+
+fn is_hda(d: *PciDevice) -> bool
+    d.class_code == PCI_CLASS_MULTIMEDIA and d.subclass == PCI_SUBCLASS_HDA
+
+# Leave reset, then wait until a codec sets a STATESTS bit.
+fn reset_link() -> bool
+    wr32(dev.mmio + REG_GCTL, rd32(dev.mmio + REG_GCTL) & ~GCTL_CRST)
+    if not wait32(dev.mmio + REG_GCTL, GCTL_CRST, 0, HDA_RESET_US)
+        return false
+    wr32(dev.mmio + REG_GCTL, rd32(dev.mmio + REG_GCTL) | GCTL_CRST)
+    if not wait32(dev.mmio + REG_GCTL, GCTL_CRST, GCTL_CRST, HDA_RESET_US)
+        return false
+    let deadline: u64 = deadline_after_us(CODEC_US)
+    while rd16(dev.mmio + REG_STATESTS) == 0
+        if deadline_passed(deadline)
+            return false
+        cpu_pause()
+    true
+
+# The lowest set STATESTS bit is the codec's address.
+fn codec_address() -> Option<u8>
+    let sts: u32 = rd16(dev.mmio + REG_STATESTS) as u32
+    var bit: u32 = 1
+    var addr: i64 = 0
+    while addr < 15
+        if (sts & bit) != 0
+            return Some(addr as u8)
+        bit = bit << 1
+        addr += 1
+    None
+
+fn dma_reachable() -> bool
+    let gcap: u16 = rd16(dev.mmio + REG_GCAP)
+    if (gcap & GCAP_64OK) != 0
+        return true
+    let pcm_end: u64 = dev.pcm + (PCM_PAGES as u64) * PAGE_SIZE
+    let ring_end: u64 = dev.ring + PAGE_SIZE
+    pcm_end <= FOUR_GIB and ring_end <= FOUR_GIB
+
+fn alloc_dma() -> Result<bool, HdaError>
+    let ring: u64 = match dma_alloc_zeroed(RING_PAGES)
+        Some(p) => p
+        None => return Err(HdaError.NoMemory)
+    let pcm: u64 = match dma_alloc_zeroed(PCM_PAGES)
+        Some(p) => p
+        None =>
+            dma_free_pages(ring, RING_PAGES)
+            return Err(HdaError.NoMemory)
+    dev.ring = ring
+    dev.ring_virt = phys_to_virt(ring)
+    dev.pcm = pcm
+    dev.pcm_virt = phys_to_virt(pcm)
+    Ok(true)
+
+# CORB size capability picks 256, else 16, else 2. The same count is
+# programmed into the RIRB. DMA is stopped before the size field changes.
+fn program_rings() -> bool
+    wr8(dev.mmio + REG_CORBCTL, 0)
+    wr8(dev.mmio + REG_RIRBCTL, 0)
+    if not wait8(dev.mmio + REG_CORBCTL, CORBCTL_RUN, 0, CMD_US)
+        return false
+    if not wait8(dev.mmio + REG_RIRBCTL, RIRBCTL_DMAEN, 0, CMD_US)
+        return false
+    let cap: u8 = rd8(dev.mmio + REG_CORBSIZE)
+    var entries: i64 = 2
+    var field: u8 = 0
+    if (cap & CORBSIZE_CAP_256) != 0
+        entries = 256
+        field = 2
+    else if (cap & CORBSIZE_CAP_16) != 0
+        entries = 16
+        field = 1
+    dev.ring_entries = entries
+    dev.ring_mask = (entries - 1) as u16
+    wr8(dev.mmio + REG_CORBSIZE, (cap & 0xFC) | field)
+    let rcap: u8 = rd8(dev.mmio + REG_RIRBSIZE)
+    wr8(dev.mmio + REG_RIRBSIZE, (rcap & 0xFC) | field)
+    let corb_phys: u64 = dev.ring + CORB_OFF
+    let rirb_phys: u64 = dev.ring + RIRB_OFF
+    wr32(dev.mmio + REG_CORBLBASE, (corb_phys & 0xFFFFFFFF) as u32)
+    wr32(dev.mmio + REG_CORBUBASE, (corb_phys >> 32) as u32)
+    wr32(dev.mmio + REG_RIRBLBASE, (rirb_phys & 0xFFFFFFFF) as u32)
+    wr32(dev.mmio + REG_RIRBUBASE, (rirb_phys >> 32) as u32)
+    wr16(dev.mmio + REG_CORBRP, CORBRP_RST)
+    if not wait16(dev.mmio + REG_CORBRP, CORBRP_RST, CORBRP_RST, CMD_US)
+        return false
+    wr16(dev.mmio + REG_CORBRP, 0)
+    if not wait16(dev.mmio + REG_CORBRP, CORBRP_RST, 0, CMD_US)
+        return false
+    wr16(dev.mmio + REG_RIRBWP, RIRBWP_RST)
+    dev.corb_wp = 0
+    dev.rirb_wp = 0
+    wr16(dev.mmio + REG_RINTCNT, RINTCNT)
+    wr8(dev.mmio + REG_CORBCTL, CORBCTL_RUN)
+    wr8(dev.mmio + REG_RIRBCTL, RIRBCTL_DMAEN | RIRBCTL_IRQEN)
+    true
+
+# The controller stops fetching commands once RINTCNT responses have been
+# written, until software clears the response-status bit. Clearing it when
+# the bit is already 0 changes nothing.
+fn ack_rirb()
+    wr8(dev.mmio + REG_RIRBSTS, RIRBSTS_IRQ | RIRBSTS_OVERRUN)
+
+# The first command and its response, so a dead codec shows on the serial line.
+fn note_cmd(cmd: u32, resp: u32, ok: bool)
+    if dev.noted
+        return
+    dev.noted = true
+    klog("[hda] cmd ")
+    klog_hex(cmd as u64)
+    klog(" -> ")
+    if ok
+        klog_hex(resp as u64)
+    else
+        klog("timeout")
+    klog("\n")
+
+# Hardware writes a response at the write pointer after incrementing it,
+# so a reset pointer of 0 puts the first response at index 1. A jump of
+# more than one is drained. An unsolicited response (ex bit 4) is skipped.
+fn take_responses() -> Option<u32>
+    let hw: i64 = (rd16(dev.mmio + REG_RIRBWP) & dev.ring_mask) as i64
+    if hw == dev.rirb_wp
+        return None
+    var idx: i64 = dev.rirb_wp
+    var found: u32 = 0
+    var saw: bool = false
+    var steps: i64 = 0
+    while idx != hw and steps < dev.ring_entries
+        idx = (idx + 1) & (dev.ring_mask as i64)
+        let at: u64 = dev.ring_virt + RIRB_OFF + (idx as u64) * 8
+        let resp: u32 = volatile_load(at as *u32)
+        let ex: u32 = volatile_load((at + 4) as *u32)
+        if (ex & RIRB_UNSOL) == 0
+            found = resp
+            saw = true
+        steps += 1
+    dev.rirb_wp = hw
+    if saw
+        Some(found)
+    else
+        None
+
+fn corb_send(cmd: u32) -> Option<u32>
+    ack_rirb()
+    let wp: i64 = (dev.corb_wp + 1) & (dev.ring_mask as i64)
+    let at: u64 = dev.ring_virt + CORB_OFF + (wp as u64) * 4
+    volatile_store(at as *u32, cmd)
+    memory_barrier()
+    wr16(dev.mmio + REG_CORBWP, wp as u16)
+    dev.corb_wp = wp
+    let deadline: u64 = deadline_after_us(CMD_US)
+    while not deadline_passed(deadline)
+        match take_responses()
+            Some(resp) =>
+                note_cmd(cmd, resp, true)
+                return Some(resp)
+            None => pass
+        cpu_pause()
+    note_cmd(cmd, 0, false)
+    None
+
+fn with_codec(cmd: u32) -> u32
+    (cmd & 0x0FFFFFFF) | ((dev.codec as u32) << 28)
+
+fn verb(nid: u8, v: u16, payload: u8) -> Option<u32>
+    corb_send(with_codec(corb_verb12(nid, v, payload)))
+
+fn param(nid: u8, id: u8) -> Option<u32>
+    verb(nid, VERB_GET_PARAM, id)
+
+fn store_conn(w: @&Widget, nid: u8)
+    let n: i64 = w.conn_len as i64
+    if n >= CONNS_MAX
+        return
+    w.conns[n] = nid
+    w.conn_len = (n + 1) as u8
+
+fn read_conns(w: @&Widget, nid: u8) -> bool
+    let len_resp: u32 = match param(nid, PARAM_CONN_LEN)
+        Some(v) => v
+        None => return false
+    let total: i64 = (len_resp & CONN_LEN_MASK) as i64
+    let long: bool = (len_resp & CONN_LONG) != 0
+    var limit: i64 = total
+    if limit > CONNS_MAX
+        limit = CONNS_MAX
+    var got: i64 = 0
+    while got < limit
+        let list: u32 = match verb(nid, VERB_GET_CONN_LIST, got as u8)
+            Some(v) => v
+            None => return false
+        if long
+            let lo: u32 = list & 0xFFFF
+            if lo < 256
+                store_conn(w, lo as u8)
+            got += 1
+            if got < limit
+                let hi: u32 = (list >> 16) & 0xFFFF
+                if hi < 256
+                    store_conn(w, hi as u8)
+                got += 1
+        else
+            var shift: u32 = 0
+            while shift < 32 and got < limit
+                store_conn(w, ((list >> shift) & 0xFF) as u8)
+                got += 1
+                shift += 8
+    true
+
+fn fill_widget(nid: u8) -> bool
+    let wcaps: u32 = match param(nid, PARAM_WIDGET_CAP)
+        Some(v) => v
+        None => return false
+    var w = Widget { present: true, nid: nid, wcaps: wcaps }
+    let widget_type: u32 = (wcaps >> 20) & 0xF
+    if widget_type == WIDGET_TYPE_PIN
+        match param(nid, PARAM_PIN_CAP)
+            Some(c) => w.pin_caps = c
+            None => return false
+        match verb(nid, VERB_GET_CONFIG, 0)
+            Some(c) => w.pin_default = c
+            None => return false
+    if (wcaps & WCAP_OUT_AMP) != 0
+        match param(nid, PARAM_AMP_OUT)
+            Some(c) =>
+                w.amp_out = true
+                w.amp_out_steps = ((c >> 8) & AMP_STEPS_MASK) as u8
+            None => return false
+    if (wcaps & WCAP_CONN_LIST) != 0
+        if not read_conns(@&w, nid)
+            return false
+    nodes.widgets[nid as i64] = w
+    nodes.count += 1
+    true
+
+# Root node 0 names the function groups. The first audio function group's
+# widgets are the graph select_output reads.
+fn walk_codec() -> bool
+    nodes.afg = 0
+    nodes.count = 0
+    let root: u32 = match param(0, PARAM_NODE_COUNT)
+        Some(v) => v
+        None => return false
+    let group_start: i64 = (root & 0xFFFF) as i64
+    let group_total: i64 = ((root >> 16) & 0xFF) as i64
+    var afg: u8 = 0
+    var i: i64 = 0
+    while i < group_total and afg == 0
+        let nid: i64 = group_start + i
+        if nid > 0 and nid < WIDGETS_MAX
+            match param(nid as u8, PARAM_FUNC_TYPE)
+                Some(t) =>
+                    if (t & 0xFF) == PARAM_FUNC_AUDIO
+                        afg = nid as u8
+                None => pass
+        i += 1
+    if afg == 0
+        return false
+    nodes.afg = afg
+    let sub: u32 = match param(afg, PARAM_NODE_COUNT)
+        Some(v) => v
+        None => return false
+    let widget_start: i64 = (sub & 0xFFFF) as i64
+    let widget_total: i64 = ((sub >> 16) & 0xFF) as i64
+    var j: i64 = 0
+    while j < widget_total
+        let nid: i64 = widget_start + j
+        if nid > 0 and nid < WIDGETS_MAX
+            if not fill_widget(nid as u8)
+                return false
+        j += 1
+    true
+
+fn send_setup(setup: @Setup) -> bool
+    var i: i64 = 0
+    while i < setup.count
+        match corb_send(with_codec(setup.commands[i]))
+            Some(_) => pass
+            None => return false
+        i += 1
+    true
+
+fn open_path() -> Result<bool, HdaError>
+    match select_output(@nodes)
+        None => Err(HdaError.NoPath)
+        Some(path) =>
+            klog("[hda] pin ")
+            klog_hex(path.pin as u64)
+            klog(" dac ")
+            klog_hex(path.dac as u64)
+            klog("\n")
+            match output_setup(@nodes, @path)
+                Err(_) => Err(HdaError.NoPath)
+                Ok(setup) =>
+                    if send_setup(@setup)
+                        Ok(true)
+                    else
+                        Err(HdaError.Verb)
+
+# GCAP's input and bidirectional counts place the first output stream.
+fn output_stream() -> Result<bool, HdaError>
+    let gcap: u16 = rd16(dev.mmio + REG_GCAP)
+    let oss: i64 = ((gcap >> 12) & 0xF) as i64
+    let iss: i64 = ((gcap >> 8) & 0xF) as i64
+    let bss: i64 = ((gcap >> 3) & 0x1F) as i64
+    if oss == 0
+        return Err(HdaError.NoStream)
+    let index: i64 = iss + bss
+    if index >= STREAM_INDEX_MAX
+        return Err(HdaError.NoStream)
+    dev.sd_index = index
+    dev.sd = dev.mmio + STREAM_BASE + (index as u64) * STREAM_STRIDE
+    klog("[hda] out ")
+    klog_dec(index)
+    klog("\n")
+    Ok(true)
+
+fn use_poll(why: StrView)
+    pci_disable_intx(dev.pci)
+    dev.vector = 0
+    dev.polled = true
+    klog("[hda] no vector (")
+    klog(why)
+    klog("): the BSP tick polls it\n")
+
+fn arm_irq(poll: bool)
+    if poll
+        use_poll("hda-poll")
+        return
+    match msi_probe(dev.pci)
+        None =>
+            use_poll("no MSI")
+        Some(msg) =>
+            let v: u8 = msix_vector_alloc()
+            if v == 0
+                use_poll("out of MSI vectors")
+                return
+            let aimed: bool = match msi_enable(msg, v)
+                Ok(_) => true
+                Err(_) => false
+            if aimed
+                dev.vector = v
+                dev.polled = false
+            else
+                use_poll("MSI not aimed")
+    return
+
+fn bring_up(d: *PciDevice, poll: bool) -> Result<bool, HdaError>
+    if d.bar[0] == 0 or d.bar_is_io[0] != 0 or d.bar_size[0] == 0
+        return Err(HdaError.BadBar)
+    let mmio: u64 = vmm_map_mmio(d.bar[0], d.bar_size[0])
+    if mmio == 0
+        return Err(HdaError.BadBar)
+    dev.pci = d
+    dev.mmio = mmio
+    dev.ready = false
+    dev.noted = false
+    pci_enable_memory(d)
+    pci_enable_bus_master(d)
+    log_bdf(d)
+    match alloc_dma()
+        Ok(_) => pass
+        Err(e) => return Err(e)
+    if not reset_link()
+        return Err(HdaError.ResetTimeout)
+    if not dma_reachable()
+        dma_free_pages(dev.ring, RING_PAGES)
+        dma_free_pages(dev.pcm, PCM_PAGES)
+        dev.ring = 0
+        dev.pcm = 0
+        return Err(HdaError.Above4G)
+    match codec_address()
+        Some(addr) => dev.codec = addr
+        None => return Err(HdaError.NoCodec)
+    if not program_rings()
+        return Err(HdaError.Ring)
+    match output_stream()
+        Ok(_) => pass
+        Err(e) => return Err(e)
+    if not walk_codec()
+        return Err(HdaError.NoPath)
+    match open_path()
+        Ok(_) => pass
+        Err(e) => return Err(e)
+    arm_irq(poll)
+    dev.ready = true
+    Ok(true)
+
+# kernel_main's HDA step, after USB. No controller is a normal boot: the
+# line says so and the kernel continues. The first multimedia/HDA function
+# is the one this slice claims.
+pub fn hda_boot(poll: bool)
+    klog("  [..] HDA")
+    let n: i32 = pci_get_device_count()
+    var i: i32 = 0
+    while i < n
+        let d: *PciDevice = pci_get_device(i)
+        if is_hda(d)
+            match bring_up(d, poll)
+                Ok(_) => klog("\r  [OK] HDA\n")
+                Err(e) =>
+                    klog("\r  [!!] HDA (")
+                    klog(hda_error_name(e))
+                    klog(")\n")
+            return
+        i += 1
+    klog("\r  [..] HDA (no controller)\n")
+
+# Stop the stream when the buffer-completion bit is set, or the link
+# position has reached the cyclic buffer length. QEMU wraps the position
+# back to 0 as it sets the bit, so the bit is the one that stays. Both
+# the MSI handler and the tick call this. It does not log: the serial
+# lock from an interrupt can deadlock the syscall that is waiting.
+fn on_complete()
+    if volatile_load(@hda_playing) == 0
+        return
+    if dev.sd == 0
+        return
+    let sts: u8 = rd8(dev.sd + SD_STS)
+    let lpib: u32 = rd32(dev.sd + SD_LPIB)
+    if (sts & SDSTS_BCIS) == 0 and lpib < dev.cbl
+        return
+    let ctl: u32 = rd32(dev.sd) & SDCTL_MASK
+    wr32(dev.sd, ctl & ~SDCTL_RUN)
+    wr8(dev.sd + SD_STS, SDSTS_BCIS)
+    volatile_store(@hda_playing, 0)
+    volatile_store(@hda_done, 1)
+
+pub fn hda_irq(vector: u64)
+    if dev.vector == 0 or vector != (dev.vector as u64)
+        return
+    on_complete()
+
+pub fn hda_tick()
+    if not lapic_is_bsp()
+        return
+    on_complete()
+
+fn stream_reset() -> bool
+    let stopped: u32 = rd32(dev.sd) & SDCTL_MASK
+    wr32(dev.sd, stopped & ~SDCTL_RUN)
+    if not wait32(dev.sd, SDCTL_RUN, 0, CMD_US)
+        return false
+    wr32(dev.sd, (rd32(dev.sd) & SDCTL_MASK) | SDCTL_SRST)
+    if not wait32(dev.sd, SDCTL_SRST, SDCTL_SRST, CMD_US)
+        return false
+    wr32(dev.sd, (rd32(dev.sd) & SDCTL_MASK) & ~SDCTL_SRST)
+    wait32(dev.sd, SDCTL_SRST, 0, CMD_US)
+
+fn copy_pcm(src: *u8, n: i64)
+    var i: i64 = 0
+    while i < n
+        let b: u8 = volatile_load(((src as u64) + (i as u64)) as *u8)
+        volatile_store((dev.pcm_virt + (i as u64)) as *u8, b)
+        i += 1
+
+# Reset the stopped stream, then point it at `list`. RUN stays clear:
+# the caller sets the completion flag before it starts the DMA.
+fn program_stream(list: @Bdl, nbytes: u32) -> bool
+    if not stream_reset()
+        return false
+    var i: i64 = 0
+    while i < list.count
+        let e: BdlEntry = list.entries[i]
+        let at: u64 = dev.ring_virt + BDL_OFF + (i as u64) * 16
+        volatile_store(at as *u64, e.addr)
+        volatile_store((at + 8) as *u32, e.length)
+        var flags: u32 = 0
+        if e.ioc
+            flags = BDL_IOC
+        volatile_store((at + 12) as *u32, flags)
+        i += 1
+    let bdl_phys: u64 = dev.ring + BDL_OFF
+    wr32(dev.sd + SD_BDPL, (bdl_phys & 0xFFFFFFFF) as u32)
+    wr32(dev.sd + SD_BDPU, (bdl_phys >> 32) as u32)
+    wr32(dev.sd + SD_CBL, nbytes)
+    wr16(dev.sd + SD_LVI, (list.count - 1) as u16)
+    wr16(dev.sd + SD_FMT, PCM_FMT_S16_48K_STEREO)
+    wr32(dev.sd + SD_LPIB, 0)
+    dev.cbl = nbytes
+    wr8(dev.sd + SD_STS, SDSTS_BCIS)
+    let tag: u32 = (rd32(dev.sd) & SDCTL_MASK & ~SDCTL_TAG_MASK) | SDCTL_TAG1 | SDCTL_IOCE
+    wr32(dev.sd, tag)
+    let bit: u32 = 1 << (dev.sd_index as u32)
+    wr32(dev.mmio + REG_INTCTL, INTCTL_GIE | bit)
+    true
+
+fn start_stream()
+    volatile_store(@hda_done, 0)
+    volatile_store(@hda_playing, 1)
+    memory_barrier()
+    let ctl: u32 = rd32(dev.sd) & SDCTL_MASK
+    wr32(dev.sd, ctl | SDCTL_RUN)
+
+fn stop_stream()
+    let ctl: u32 = rd32(dev.sd) & SDCTL_MASK
+    wr32(dev.sd, ctl & ~SDCTL_RUN)
+    volatile_store(@hda_playing, 0)
+
+# pcm_play(buf, len) -> bytes played, or -errno. The bytes are copied
+# into the DMA window and one output stream plays them. The wait watches
+# the completion flag with interrupts on; it does not read the stream.
+pub fn hda_pcm_play(buf: u64, len: u64) -> i64
+    if not lapic_is_bsp()
+        return Errno.Io as i64
+    if not dev.ready
+        return Errno.NoDev as i64
+    if dev.pcm == 0
+        return Errno.NoMem as i64
+    let window: u64 = (PCM_PAGES as u64) * PAGE_SIZE
+    if len == 0 or len > window or (len % (BDL_ALIGN as u64)) != 0
+        return Errno.Inval as i64
+    if uptr_check_read(buf as *u8, len) != 0
+        return Errno.Fault as i64
+    let n: i64 = len as i64
+    copy_pcm(buf as *u8, n)
+    match build_bdl(dev.pcm, n, FRAG_MAX)
+        Err(_) => return Errno.Io as i64
+        Ok(list) =>
+            if not program_stream(@list, len as u32)
+                return Errno.Io as i64
+    start_stream()
+    enable_interrupts()
+    let deadline: u64 = deadline_after_us((len / PCM_BYTES_PER_MS + PLAY_SLACK_MS) * 1000)
+    while volatile_load(@hda_done) == 0 and not deadline_passed(deadline)
+        cpu_pause()
+    disable_interrupts()
+    if volatile_load(@hda_done) == 0
+        stop_stream()
+        return Errno.Io as i64
+    if dev.polled
+        klog("[hda] stream ran, polled\n")
+    else
+        klog("[hda] stream ran, MSI\n")
+    len as i64

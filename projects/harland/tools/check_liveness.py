@@ -34,13 +34,8 @@ RITZ = PROJECTS / "ritz"
 LIST_DEPS = RITZ / "ritz0" / "list_deps.py"
 
 # Repo-relative paths, each with the reason it is not imported.
-ALLOWED = {
-    # DMA is WIP: no production importer, but its page helpers are exercised
-    # by test/test_dma.ritz (AGAST #4427). Import it in kernel/src/main.ritz
-    # and delete this entry when DMA lands.
-    Path("projects/harland/kernel/src/mm/dma.ritz"):
-        "WIP; covered by test/test_dma.ritz (AGAST #4427)",
-}
+# The HDA driver imports mm/dma.ritz, so that page allocator is live.
+ALLOWED = {}
 
 
 def _resolve_module():

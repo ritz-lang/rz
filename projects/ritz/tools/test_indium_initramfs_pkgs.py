@@ -70,7 +70,7 @@ BOOT_CONSUMERS = tuple(
     HARLAND_TOOLS / name
     for name in (
         "test_tier1_boot.sh", "test_shell_boot.sh", "test_fbcon_boot.sh",
-        "test_ps2_boot.sh", "test_usb_boot.sh", "test_msix_boot.sh",
+        "test_ps2_boot.sh", "test_usb_boot.sh", "test_hda_boot.sh", "test_msix_boot.sh",
         "test_esp_initramfs_boot.sh", "test_ahci_boot.sh", "test_nvme_boot.sh",
         "test_nvme_ap_boot.sh", "test_irq_dest_boot.sh", "test_ritz1_boot.sh",
         "test_toolchain_boot.sh",
