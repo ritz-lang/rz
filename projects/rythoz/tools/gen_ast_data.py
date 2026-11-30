@@ -539,12 +539,17 @@ class Emitter:
         value = self.emit(node.value)
         return self.node(f"Node.NamedExpr {{ target: {target}, value: {value} }}")
 
+    def default_slot(self, expression: str | None) -> str:
+        """A keyword-only parameter's default: one expression, or none."""
+        return self.node(f"Node.Default {{ value: {self.maybe_seq(expression)} }}")
+
     def emit_arguments(self, node: ast.arguments) -> str:
         posonly = self.seq([self.emit(a) for a in node.posonlyargs])
         plain = self.seq([self.emit(a) for a in node.args])
         kwonly = self.seq([self.emit(a) for a in node.kwonlyargs])
         defaults = self.seq([self.emit(d) for d in node.defaults])
-        kw_defaults = self.seq([self.emit(d) for d in node.kw_defaults if d is not None])
+        kw_defaults = self.seq(
+            [self.default_slot(None if d is None else self.emit(d)) for d in node.kw_defaults])
         vararg = self.maybe_seq(None if node.vararg is None else self.emit(node.vararg))
         kwarg = self.maybe_seq(None if node.kwarg is None else self.emit(node.kwarg))
         return self.node(
