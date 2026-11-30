@@ -294,6 +294,20 @@ control in this milestone is RFC 5681 (slow start, congestion avoidance,
 fast recovery) with NewReno's fast-retransmit heuristic; SACK is used for
 retransmission hints, not for a SACK loss-recovery algorithm.
 
+## 8. Counters
+
+`netstack/src/tcp/stats.ritz` is the one counter block, `TcpStats`: fixed
+size, no allocation, owned by netd's service and updated by its
+single-threaded loop as the table and the state machine move. Every counter
+but `connections` (the live count) only grows: active and passive opens,
+established and closed, retransmits, RTO expiries, keepalive and zero-window
+probes, RSTs sent and received, drops by reason (checksum, no listener,
+backlog full, malformed), and payload bytes in and out.
+
+`/sys/net/tcp` is that block, generated when it is read: one `key value`
+line per counter, in the order the fields are declared. It is read-only and
+takes no lock, because the service's loop is the only writer and the reader.
+
 ## References
 
 - [`RING2_NET.md`](RING2_NET.md) "TCP", "Ring-3 app exchange", "Userspace
