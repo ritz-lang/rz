@@ -296,6 +296,20 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
             # Visit field types
             for _, field_type in item.fields:
                 self._visit_type(field_type)
+        elif isinstance(item, rast.EnumDef):
+            # A non-generic enum's variant payloads are concrete source: the
+            # `Option<StrView>` in `Func(Option<StrView>)` is an instance its
+            # declaration names.  Unvisited, whichever use registered Option
+            # first decided the payload's type — `Option<SplitPair>` from
+            # `StrView.split_once` for z8's `Function(.., Option<StrView>, ..)`
+            # — and the field lowered at that size (AGAST #5341).  A generic
+            # enum is skipped as a generic struct is: its payload names a type
+            # parameter, and the specialization round substitutes it.
+            if item.is_generic():
+                return
+            for variant in item.variants:
+                for field_type in variant.fields:
+                    self._visit_type(field_type)
         elif isinstance(item, rast.VarDef):
             # A module-level `var gb: Box<H>` instantiates Box<H> even when no
             # fn names it; unvisited, the global fell back to `i8` (AGAST #3016).
@@ -733,7 +747,12 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
                 self._check_bounds('enum', base_name, generic_def.type_params,
                                    type_args_key, type_args, generic_def.type_param_bounds)
 
-                subst = TypeSubstitution(dict(zip(generic_def.type_params, type_args)), struct_manglings)
+                mapping = dict(zip(generic_def.type_params, type_args))
+                # The payload is a field of the specialised enum, so register
+                # what it names before the substitution mangles the fields —
+                # `_register_field_instances` for a struct (AGAST #5341).
+                self._register_enum_payload_instances(generic_def, mapping, struct_manglings)
+                subst = TypeSubstitution(mapping, struct_manglings)
                 specialized = self._specialize_enum(generic_def, mangled_name, subst)
                 self.specialized_enums.append(specialized)
                 processed_enums.add(key)
@@ -963,6 +982,24 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
             self._visit_type(bare.apply(field_type))
         for (base_name, type_args_key), mangled in self.struct_instantiations.items():
             struct_manglings.setdefault(base_name, {}).setdefault(type_args_key, mangled)
+
+    def _register_enum_payload_instances(self, generic_def: rast.EnumDef,
+                                         mapping: Dict[str, rast.Type],
+                                         struct_manglings: Dict[str, Dict[Tuple[str, ...], str]]) -> None:
+        """Register each generic instance a variant payload names under `mapping`.
+
+        An enum's payload is a field of the specialised enum, so it needs what
+        `_register_field_instances` gives a struct's fields.  A payload can name
+        an enum instance as readily as a struct one, so both tables are copied
+        into `struct_manglings`, as `_register_body_instances` does.
+        """
+        bare = TypeSubstitution(mapping)
+        for variant in generic_def.variants:
+            for field_type in variant.fields:
+                self._visit_type(bare.apply(field_type))
+        for instances in (self.struct_instantiations, self.enum_instantiations):
+            for (base_name, type_args_key), mangled in instances.items():
+                struct_manglings.setdefault(base_name, {}).setdefault(type_args_key, mangled)
 
     def _register_body_instances(self, fn: rast.FnDef, subst: TypeSubstitution) -> None:
         """Register each generic instance a type in `fn` names under `subst`.
