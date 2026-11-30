@@ -474,6 +474,67 @@ LIFECYCLE_CLAIMS = {1: "no spawn before init", 2: "init enters",
                     11: "each child is reaped", 12: "nothing leaks",
                     13: "init's exit has no parent and changes nothing"}
 
+# The /sys view of a process (AGAST #5333): its cwd and the CPU it last ran
+# on, read by slot rather than only for the running process.
+PROC_VIEW = """\
+import syscall.errno { Errno }
+import ritzlib.strview { StrView }
+import proc.table
+
+fn cwd_eq(slot: i32, want: StrView) -> bool
+    let c: StrView = proc_cwd_of(slot)
+    if c.len != want.len
+        return false
+    var i: i64 = 0
+    while i < want.len
+        if *(c.ptr + i) != *(want.ptr + i)
+            return false
+        i = i + 1
+    true
+
+fn main() -> i32
+    proc_table_reset()
+    if proc_cwd_of(-1).len != 0 or proc_cwd_of(MAX_PROCS).len != 0
+        return 1
+    if proc_enter_init(0) != 0
+        return 2
+    let init: i32 = proc_current_slot()
+    if not cwd_eq(init, "/")
+        return 3
+    if proc_last_cpu(init) != 0
+        return 4
+    let c: i32 = proc_new_child()
+    if c < 0
+        return 5
+    # The child inherited "/" before the parent changed its own.
+    if proc_set_cwd("/etc") != 0 or not cwd_eq(init, "/etc")
+        return 6
+    if not cwd_eq(c, "/")
+        return 7
+    # The scheduler records the CPU each switch puts a process on.
+    g_cpu = 3
+    proc_set_current(c)
+    if proc_last_cpu(c) != 3 or proc_last_cpu(init) != 0
+        return 8
+    if proc_set_cwd("/bin") != 0 or not cwd_eq(c, "/bin") or not cwd_eq(init, "/etc")
+        return 9
+    # A slot outside the table reads as the BSP, not another process's.
+    if proc_last_cpu(MAX_PROCS) != PROC_BSP_CPU
+        return 10
+    0
+"""
+
+PROC_VIEW_CLAIMS = {1: "a slot outside the table has no cwd",
+                    2: "init enters",
+                    3: "init's cwd is /",
+                    4: "init last ran on the BSP",
+                    5: "a child is spawned",
+                    6: "the parent can chdir",
+                    7: "the child keeps the cwd it inherited",
+                    8: "a switch records the CPU the process runs on",
+                    9: "each slot's cwd is its own",
+                    10: "an unknown slot reads as the BSP"}
+
 SCHED_CLAIMS = {1: "nothing runnable before init", 2: "non-blocking spawn leaves init running",
                 3: "round robin: init -> a", 4: "a -> b", 5: "b -> init",
                 6: "a running child is LIVE to proc_child_status",
@@ -514,6 +575,12 @@ def test_round_robin_blocking_and_detached_children(tmp_path):
 def test_mark_exit_refuses_init_and_wakes_a_parked_pid(tmp_path):
     rc = _run(tmp_path, REAP)
     assert rc == 0, REAP_CLAIMS.get(rc, f"exit {rc}")
+
+
+@pytest.mark.integration
+def test_proc_view_reads_cwd_and_last_cpu_by_slot(tmp_path):
+    rc = _run(tmp_path, PROC_VIEW)
+    assert rc == 0, PROC_VIEW_CLAIMS.get(rc, f"exit {rc}")
 
 # The state word and per-CPU current (AGAST #4879, SMP_USER.md §2 and §4).
 # g_cpu, g_kicks and g_kicked are CPU_HOOKS's: the CPU index the table sees,

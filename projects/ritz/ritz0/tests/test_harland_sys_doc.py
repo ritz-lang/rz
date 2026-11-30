@@ -72,10 +72,14 @@ def test_the_ticket_s_objects_are_present():
     for required in (
         "/sys/klog",
         "/sys/proc/<pid>/name",
+        "/sys/proc/<pid>/cwd",
+        "/sys/proc/<pid>/cpu",
         "/sys/cpu/count",
         "/sys/mem/free_pages",
         "/sys/pci/<addr>/driver",
+        "/sys/pci/<addr>/irq",
         "/sys/irq/nic_vector",
+        "/sys/irq/<n>/count",
     ):
         assert required in paths, required
 

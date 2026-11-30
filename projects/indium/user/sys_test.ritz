@@ -10,9 +10,10 @@
 #   4. dir_open("/sys/proc") lists pid 1 and this process
 #   5. stat: /sys/klog a 0444 regular file with bytes; /sys/proc a directory
 #   6. /sys/cpu/count and /sys/mem/free_pages are positive numbers
-#   7. dir_open("/sys/pci") lists devices and each driver file is non-empty;
-#      when netd owns the ring NIC, its driver reads "netd"
+#   7. dir_open("/sys/pci") lists devices, each driver file is non-empty and
+#      each irq is a number; when netd owns the ring NIC, its driver reads "netd"
 #   8. /sys is read-only: write_file, mkdir, unlink and rename are refused
+#   9. /sys/irq/32/count (the timer vector) moves across a sleep
 #
 # The exit code names the failing step (10 + step). The final PASS line is
 # what tools/test_tier1_boot.sh requires (sys_ok), so the fs paths are
@@ -23,6 +24,7 @@ import ritzlib.sys { DT_DIR }
 import ritzlib.errno { Errno }
 import ritzlib.strview { StrView }
 import ritzlib.string { String, string_from }
+import ritzlib.time { sleep_ms }
 import ritzlib.option
 import ritzlib.result
 
@@ -78,6 +80,8 @@ fn step_self() -> i32
         let pid_path: String = child(row.as_view(), "pid")
         let ppid_path: String = child(row.as_view(), "ppid")
         let state_path: String = child(row.as_view(), "state")
+        let cwd_path: String = child(row.as_view(), "cwd")
+        let cpu_path: String = child(row.as_view(), "cpu")
         let pid: String = value(pid_path.as_view())
         if not pid.as_view().eq(e.name)
             return fail(2, "own /sys/proc/<pid>/pid disagrees with its directory name")
@@ -85,6 +89,14 @@ fn step_self() -> i32
             return fail(2, "own /sys/proc/<pid>/state is not RUNNING")
         if value(ppid_path.as_view()).len() == 0
             return fail(2, "own /sys/proc/<pid>/ppid is empty")
+        let cwd: String = value(cwd_path.as_view())
+        if cwd.len() == 0 or cwd.as_view().get(0) != '/'
+            return fail(2, "own /sys/proc/<pid>/cwd is not an absolute path")
+        match value(cpu_path.as_view()).as_view().parse_i64()
+            Some(cpu) =>
+                if cpu < 0
+                    return fail(2, "own /sys/proc/<pid>/cpu is negative")
+            None => return fail(2, "own /sys/proc/<pid>/cpu is not a number")
     it.close()
     if not found
         return fail(2, "/sys/proc does not list this process")
@@ -169,10 +181,13 @@ fn step_pci() -> i32
         let row: String = child("/sys/pci", e.name)
         let driver_path: String = child(row.as_view(), "driver")
         let vendor_path: String = child(row.as_view(), "vendor")
+        let irq_path: String = child(row.as_view(), "irq")
         let driver: String = value(driver_path.as_view())
         let vendor: String = value(vendor_path.as_view())
         if driver.len() == 0 or vendor.len() == 0
             return fail(7, "a /sys/pci device has an empty vendor or driver")
+        if value(irq_path.as_view()).as_view().parse_i64().is_none()
+            return fail(7, "a /sys/pci device's irq is not a number")
         if driver.as_view().eq("netd")
             saw_netd = true
             # A stable line for the boot tests: the device's address, its
@@ -215,6 +230,20 @@ fn step_read_only() -> i32
                 return fail(8, "rename under /sys is not Perm")
     0
 
+# The timer vector (32) fires every 10 ms, even while this process sleeps:
+# two reads of its count across a sleep must show it move.
+fn step_vector_count() -> i32
+    let first: i64 = match value("/sys/irq/32/count").as_view().parse_i64()
+        Some(n) => n
+        None => return fail(9, "/sys/irq/32/count is not a number")
+    sleep_ms(50)
+    let second: i64 = match value("/sys/irq/32/count").as_view().parse_i64()
+        Some(n) => n
+        None => return fail(9, "/sys/irq/32/count is not a number")
+    if second <= first
+        return fail(9, "/sys/irq/32/count did not move across a sleep")
+    0
+
 pub fn main() -> i32
     # Run the steps in order; each returns 0 or its exit code.
     let r1: i32 = step_proc_init()
@@ -241,5 +270,8 @@ pub fn main() -> i32
     let r8: i32 = step_read_only()
     if r8 != 0
         return r8
-    print("[sys_test] PASS: /sys proc, klog, stat, cpu, mem, pci, read-only\n")
+    let r9: i32 = step_vector_count()
+    if r9 != 0
+        return r9
+    print("[sys_test] PASS: /sys proc, klog, stat, cpu, mem, pci, irq, read-only\n")
     0

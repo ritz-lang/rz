@@ -22,11 +22,13 @@ and this page name the same files, kinds, formats and one-line descriptions.
 | `/sys` | Dir | Dir | the kernel view's root |
 | `/sys/klog` | File | Klog | the whole kernel log ring, oldest first (dmesg) |
 | `/sys/proc` | Dir | Dir | one directory per live process, named by pid |
-| `/sys/proc/<pid>` | Dir | Dir | a process's files: name, pid, ppid, state |
+| `/sys/proc/<pid>` | Dir | Dir | a process's files: name, pid, ppid, state, cwd, cpu |
 | `/sys/proc/<pid>/name` | File | ProcName | the process's name |
 | `/sys/proc/<pid>/pid` | File | ProcPid | the process's pid |
 | `/sys/proc/<pid>/ppid` | File | ProcPpid | the pid of its parent, 0 for init |
 | `/sys/proc/<pid>/state` | File | ProcState | NEW, RUNNING, BLOCKED or ZOMBIE |
+| `/sys/proc/<pid>/cwd` | File | ProcCwd | the process's working directory |
+| `/sys/proc/<pid>/cpu` | File | ProcCpu | the APIC ID of the CPU it last ran on |
 | `/sys/cpu` | Dir | Dir | one directory per CPU, plus count |
 | `/sys/cpu/count` | File | CpuCount | the CPUs the MADT recorded |
 | `/sys/cpu/<n>` | Dir | Dir | a CPU's files: apic_id, started |
@@ -38,18 +40,30 @@ and this page name the same files, kinds, formats and one-line descriptions.
 | `/sys/mem/free_bytes` | File | MemFreeBytes | free_pages times 4096 |
 | `/sys/mem/heap_used` | File | MemHeapUsed | kernel heap bytes mapped |
 | `/sys/pci` | Dir | Dir | one directory per device, named by PCI address |
-| `/sys/pci/<addr>` | Dir | Dir | a device's files: vendor, device, class, driver |
+| `/sys/pci/<addr>` | Dir | Dir | a device's files: vendor, device, class, driver, irq |
 | `/sys/pci/<addr>/vendor` | File | PciVendor | the vendor ID, hexadecimal |
 | `/sys/pci/<addr>/device` | File | PciDevice | the device ID, hexadecimal |
 | `/sys/pci/<addr>/class` | File | PciClass | class, subclass and prog_if, hexadecimal |
 | `/sys/pci/<addr>/driver` | File | PciDriver | the driver bound to it, or none |
+| `/sys/pci/<addr>/irq` | File | PciIrq | the device's interrupt line |
 | `/sys/irq` | Dir | Dir | the interrupt view |
 | `/sys/irq/ioapic_pins` | File | IrqIoapicPins | the I/O APIC's redirection-entry count |
 | `/sys/irq/nic_vector` | File | IrqNicVector | the ring NIC's vector, 0 with no NIC |
 | `/sys/irq/nic_driver` | File | IrqNicDriver | the ring NIC's driver kind, or none |
+| `/sys/irq/<n>` | Dir | Dir | one directory per interrupt vector, with its count |
+| `/sys/irq/<n>/count` | File | IrqVectorCount | interrupts delivered on that vector |
 
-`<pid>` is a decimal pid, `<n>` a decimal CPU index, and `<addr>` a PCI
-address as sysfs spells it (`0000:00:03.0`).
+`<pid>` is a decimal pid, `<n>` a decimal CPU index (or an IDT vector,
+0..255, under `/sys/irq`), and `<addr>` a PCI address as sysfs spells it
+(`0000:00:03.0`).
+
+`/sys/proc/<pid>/cwd` is the working directory `getcwd` returns for that
+process. `/sys/proc/<pid>/cpu` is the Local APIC ID of the CPU its last
+switch ran it on. `/sys/pci/<addr>/irq` is the function's interrupt line
+from config space (`0xff` when firmware assigned none); a device using MSI-X
+raises its own vectors instead. `/sys/irq/<n>/count` counts each delivery of
+IDT vector `n` at dispatch, so it moves on the timer vector (32) even with
+no driver involved.
 
 ## The driver a PCI device is bound to
 
