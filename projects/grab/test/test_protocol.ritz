@@ -1,0 +1,221 @@
+# test/test_protocol.ritz - the pure pieces: request target, Host field,
+# redirect rules, -O file names, response head rendering and body decoding.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.span { span_from_ptr }
+import ritzlib.strview { StrView }
+import ritzlib.url { Url }
+
+import http.content_encoding { ContentEncodingError }
+import http.message { Headers, Method, Version }
+
+import lib.protocol {
+    decode_content, derive_output_name, describe_encoding_error, host_header,
+    redirect_method, redirect_status, render_head, request_target,
+}
+
+# "hello", `gzip.compress(b"hello", 9, mtime=0)` in Python.
+const GZIP_HELLO: [25]u8 = [
+    0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff,
+    0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00,
+    0x86, 0xa6, 0x10, 0x36, 0x05, 0x00, 0x00, 0x00
+]
+
+# "hello", `zlib.compress(b"hello")` in Python.
+const ZLIB_HELLO: [13]u8 = [
+    0x78, 0x9c, 0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00,
+    0x06, 0x2c, 0x02, 0x15
+]
+
+[[test_helper]]
+fn url_of(text: StrView) -> Url
+    match Url.parse(text)
+        Ok(parsed) => parsed.normalise()
+        Err(_) =>
+            assert false, "the URL should parse"
+            Url.parse("/").unwrap()
+
+[[test_helper]]
+fn bytes_of(data: [u8]) -> Vec<u8>
+    var out: Vec<u8> = vec_new<u8>()
+    out.push_span(data)
+    out
+
+# ============================================================================
+# Request target and Host field
+# ============================================================================
+
+[[test]]
+fn test_request_target_keeps_path_and_query() -> i32
+    let url = url_of("http://127.0.0.1/a/b?q=1")
+    let target = request_target(@url)
+    assert target.eq("/a/b?q=1"), "path then query"
+    0
+
+[[test]]
+fn test_request_target_is_slash_for_no_path() -> i32
+    let url = url_of("http://127.0.0.1")
+    let target = request_target(@url)
+    assert target.eq("/"), "an empty path is /"
+    0
+
+[[test]]
+fn test_host_header_omits_the_default_port() -> i32
+    let url = url_of("http://127.0.0.1:80/")
+    assert host_header(@url).eq("127.0.0.1"), "port 80 is implied"
+    0
+
+[[test]]
+fn test_host_header_keeps_a_non_default_port() -> i32
+    let url = url_of("http://127.0.0.1:8080/")
+    assert host_header(@url).eq("127.0.0.1:8080"), "port 8080 is sent"
+    0
+
+[[test]]
+fn test_host_header_brackets_ipv6() -> i32
+    let url = url_of("http://[::1]:8080/")
+    assert host_header(@url).eq("[::1]:8080"), "IPv6 is bracketed"
+    0
+
+# ============================================================================
+# Redirect rules
+# ============================================================================
+
+[[test]]
+fn test_redirect_status_names_the_followed_codes() -> i32
+    assert redirect_status(301), "301"
+    assert redirect_status(302), "302"
+    assert redirect_status(303), "303"
+    assert redirect_status(307), "307"
+    assert redirect_status(308), "308"
+    assert not redirect_status(300), "300 is not followed"
+    assert not redirect_status(304), "304 is not followed"
+    assert not redirect_status(200), "200 is not a redirect"
+    0
+
+[[test]]
+fn test_redirect_method_303_turns_a_post_into_a_get() -> i32
+    let post: Method = Method.Post
+    let head: Method = Method.Head
+    let get: Method = Method.Get
+    let see_other: Method = redirect_method(303, post)
+    assert see_other.code() == get.code(), "303 -> GET"
+    let see_other_head: Method = redirect_method(303, head)
+    assert see_other_head.code() == head.code(), "303 keeps HEAD"
+    let temporary: Method = redirect_method(307, post)
+    assert temporary.code() == post.code(), "307 keeps the method"
+    let found: Method = redirect_method(302, get)
+    assert found.code() == get.code(), "302 keeps GET"
+    0
+
+# ============================================================================
+# -O file names
+# ============================================================================
+
+[[test]]
+fn test_derive_output_name_takes_the_last_segment() -> i32
+    let url = url_of("http://127.0.0.1/a/b.txt")
+    match derive_output_name(@url)
+        Some(name) =>
+            assert name.eq("b.txt"), "the last path segment"
+            pass
+        None =>
+            assert false, "a path segment is a name"
+            pass
+    0
+
+[[test]]
+fn test_derive_output_name_refuses_a_bare_directory() -> i32
+    let root = url_of("http://127.0.0.1/")
+    assert derive_output_name(@root).is_none(), "/ has no name"
+    let dir = url_of("http://127.0.0.1/dir/")
+    assert derive_output_name(@dir).is_none(), "a trailing / has no name"
+    0
+
+# ============================================================================
+# Response head rendering
+# ============================================================================
+
+[[test]]
+fn test_render_head_rebuilds_the_status_line_and_fields() -> i32
+    var headers: Headers = Headers.new()
+    headers.add("X-Test", "one")
+    headers.add("Server", "fixture")
+    let head = render_head(Version.Http11, 200, "OK", @headers)
+    assert head.eq("HTTP/1.1 200 OK\r\nX-Test: one\r\nServer: fixture\r\n\r\n"), "head text"
+    0
+
+# ============================================================================
+# Content-Encoding decoding
+# ============================================================================
+
+[[test]]
+fn test_decode_content_without_a_coding_copies_nothing() -> i32
+    let body = bytes_of("plain")
+    match decode_content(None, body)
+        Ok(decoded) =>
+            assert decoded.as_view().eq("plain"), "identity"
+            pass
+        Err(_) =>
+            assert false, "no coding always decodes"
+            pass
+    0
+
+[[test]]
+fn test_decode_content_gzip() -> i32
+    let body = bytes_of(span_from_ptr<u8>(@GZIP_HELLO[0], 25))
+    match decode_content(Some("gzip"), body)
+        Ok(decoded) =>
+            assert decoded.as_view().eq("hello"), "gzip decodes"
+            pass
+        Err(_) =>
+            assert false, "the gzip vector decodes"
+            pass
+    0
+
+[[test]]
+fn test_decode_content_deflate() -> i32
+    let body = bytes_of(span_from_ptr<u8>(@ZLIB_HELLO[0], 13))
+    match decode_content(Some("deflate"), body)
+        Ok(decoded) =>
+            assert decoded.as_view().eq("hello"), "deflate decodes"
+            pass
+        Err(_) =>
+            assert false, "the zlib vector decodes"
+            pass
+    0
+
+[[test]]
+fn test_decode_content_refuses_an_unknown_coding() -> i32
+    let body = bytes_of("bytes")
+    match decode_content(Some("br"), body)
+        Ok(_) =>
+            assert false, "br is not decoded"
+            pass
+        Err(why) =>
+            match why
+                ContentEncodingError.Unsupported(coding) =>
+                    assert coding.eq("br"), "the coding is named"
+                ContentEncodingError.Decode(_) =>
+                    assert false, "it is not a decode failure"
+                    pass
+    0
+
+[[test]]
+fn test_decode_content_leaves_an_empty_body_alone() -> i32
+    let body = bytes_of("")
+    match decode_content(Some("gzip"), body)
+        Ok(decoded) =>
+            assert decoded.is_empty(), "an empty body stays empty"
+            pass
+        Err(_) =>
+            assert false, "an empty body is not a decoding error"
+            pass
+    0
+
+[[test]]
+fn test_describe_encoding_error_names_the_coding() -> i32
+    let text = describe_encoding_error(ContentEncodingError.Unsupported("br"))
+    assert text.eq("unsupported Content-Encoding 'br'"), "the coding is named"
+    0

@@ -1,0 +1,274 @@
+# lib/options.ritz - grab's command line, parsed to one Options value.
+#
+# Parsing never prints and never ends the process: a bad argument is
+# Err(UsageError), and `main` turns it into a diagnostic and ExitCode.Usage.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.strview { StrView }
+import ritzlib.string { String, string_new }
+
+# How many redirects grab follows before giving up, matching curl's default.
+pub const DEFAULT_MAX_REDIRECTS: i64 = 10
+
+# The largest --max-redirs accepted.
+pub const MAX_REDIRECTS_LIMIT: i64 = 1000
+
+# Milliseconds in a second, for --max-time.
+const MS_PER_SECOND: i64 = 1000
+
+# The largest --max-time accepted, in seconds: a day. It keeps the
+# milliseconds value from overflowing when a deadline reaches the socket.
+pub const MAX_TIME_SECONDS: i64 = 86400
+
+# One `-H` field. Both names and values view the argv text, which outlives
+# the Options.
+pub struct Header
+    name: StrView
+    value: StrView
+
+# Where the body goes, chosen at the command line: stdout unless -o or -O.
+# One value, so "-o with -O" cannot be represented.
+pub enum Output
+    Stdout
+    Path(StrView)                     # -o FILE
+    FromUrl                           # -O
+
+# The parsed command line. Every StrView views the argv it was parsed from.
+pub struct Options
+    url: StrView                       # the one positional argument
+    output: Output
+    headers: Vec<Header>               # -H, in the order given
+    head: bool                         # -I / --head: HEAD, print the head
+    silent: bool                       # -s / --silent: no diagnostics
+    verbose: bool                      # -v / --verbose: heads to stderr
+    compressed: bool                   # --compressed: ask for gzip or deflate
+    fail_on_status: bool               # --fail: a 4xx or 5xx is an error
+    max_time_ms: Option<i64>           # --max-time SECONDS, in milliseconds
+    max_redirects: i64                 # --max-redirs N
+
+# Why the command line was refused. A payload views the offending argument.
+pub enum UsageError
+    UnknownOption(StrView)
+    MissingValue(StrView)
+    BadNumber(StrView)                # not a whole number in the option's range
+    BadHeader(StrView)                # not "Name: value"
+    NoUrl
+    ExtraUrl(StrView)
+    OutputConflict                    # -o and -O both given
+    NoOutputName                      # -O and the URL path has no final segment
+
+impl UsageError
+    # One line naming what to fix.
+    pub fn describe(self: UsageError) -> String
+        var out: String = string_new()
+        match self
+            UnknownOption(arg) => format_into(@&out, "unknown option '{arg}'")
+            MissingValue(opt) => format_into(@&out, "option '{opt}' needs a value")
+            BadNumber(opt) => format_into(@&out, "option '{opt}' needs a whole number in range")
+            BadHeader(text) => format_into(@&out, "malformed header '{text}' (want 'Name: value')")
+            NoUrl => format_into(@&out, "no URL given")
+            ExtraUrl(text) => format_into(@&out, "unexpected second URL '{text}'")
+            OutputConflict => format_into(@&out, "-o and -O are mutually exclusive")
+            NoOutputName => format_into(@&out, "-O: the URL path has no file name to use")
+        out
+
+# What an option and the value after it (or `=value`) mean.
+enum Setting
+    OutputPath(StrView)
+    Header(Header)
+    MaxTime(i64)
+    MaxRedirects(i64)
+
+# The parser's accumulating state. Every StrView views the argv.
+struct Parser
+    url: Option<StrView>
+    output: Output
+    headers: Vec<Header>
+    head: bool
+    silent: bool
+    verbose: bool
+    compressed: bool
+    fail_on_status: bool
+    max_time_ms: Option<i64>
+    max_redirects: i64
+
+impl Parser
+    fn new() -> Parser
+        Parser {
+            url: None,
+            output: Output.Stdout,
+            headers: vec_new<Header>(),
+            head: false,
+            silent: false,
+            verbose: false,
+            compressed: false,
+            fail_on_status: false,
+            max_time_ms: None,
+            max_redirects: DEFAULT_MAX_REDIRECTS,
+        }
+
+    fn take_setting(self: @&Parser, setting: Setting) -> Result<(), UsageError>
+        match setting
+            OutputPath(path) => self.set_output_path(path)
+            Header(field) =>
+                self.headers.push(field)
+                Ok(())
+            MaxTime(ms) =>
+                self.max_time_ms = Some(ms)
+                Ok(())
+            MaxRedirects(count) =>
+                self.max_redirects = count
+                Ok(())
+
+    fn set_output_path(self: @&Parser, path: StrView) -> Result<(), UsageError>
+        match self.output
+            Output.FromUrl => Err(UsageError.OutputConflict)
+            _ =>
+                self.output = Output.Path(path)
+                Ok(())
+
+    fn set_output_from_url(self: @&Parser) -> Result<(), UsageError>
+        match self.output
+            Output.Path(_) => Err(UsageError.OutputConflict)
+            _ =>
+                self.output = Output.FromUrl
+                Ok(())
+
+    # Record `arg` if it is a switch. False when it is not one.
+    fn take_flag(self: @&Parser, arg: StrView) -> bool
+        if arg.eq("-I") or arg.eq("--head")
+            self.head = true
+        else if arg.eq("-s") or arg.eq("--silent")
+            self.silent = true
+        else if arg.eq("-v") or arg.eq("--verbose")
+            self.verbose = true
+        else if arg.eq("--compressed")
+            self.compressed = true
+        else if arg.eq("--fail")
+            self.fail_on_status = true
+        else
+            return false
+        true
+
+    fn take_positional(self: @&Parser, arg: StrView) -> Result<(), UsageError>
+        match self.url
+            Some(_) => Err(UsageError.ExtraUrl(arg))
+            None =>
+                self.url = Some(arg)
+                Ok(())
+
+    fn finish(self: Parser) -> Result<Options, UsageError>
+        let url: StrView = match self.url
+            Some(url) => url
+            None => return Err(UsageError.NoUrl)
+        Ok(Options {
+            url: url,
+            output: self.output,
+            headers: self.headers,
+            head: self.head,
+            silent: self.silent,
+            verbose: self.verbose,
+            compressed: self.compressed,
+            fail_on_status: self.fail_on_status,
+            max_time_ms: self.max_time_ms,
+            max_redirects: self.max_redirects,
+        })
+
+# `argv` is the arguments after the program name. A `--` ends option parsing;
+# everything from there is a positional. The caller handles -h and --help.
+#
+# grab parses its own arguments rather than using ritzlib.argspec because -H
+# may repeat and argspec keeps one value per option.
+pub fn parse(argv: Span<StrView>) -> Result<Options, UsageError>
+    var parser: Parser = Parser.new()
+    var end_of_options: bool = false
+    var i: i64 = 0
+    while i < argv.len
+        let arg: StrView = argv.get(i)
+        i += 1
+        if not end_of_options and arg.eq("--")
+            end_of_options = true
+            continue
+        if not end_of_options and arg.starts_with("--")
+            match arg.split_once('=')
+                Some(pair) =>
+                    parser.take_setting(parse_long_setting(pair.before, pair.after)?)?
+                    continue
+                None => pass
+        if end_of_options or not arg.starts_with("-") or arg.eq("-")
+            parser.take_positional(arg)?
+            continue
+        if arg.eq("-O")
+            parser.set_output_from_url()?
+            continue
+        if is_value_option(arg)
+            if i >= argv.len
+                return Err(UsageError.MissingValue(arg))
+            let value: StrView = argv.get(i)
+            i += 1
+            parser.take_setting(parse_setting(arg, value)?)?
+            continue
+        if not parser.take_flag(arg)
+            return Err(UsageError.UnknownOption(arg))
+    parser.finish()
+
+# Whether `arg` is an option that takes the following argument as its value.
+fn is_value_option(arg: StrView) -> bool
+    arg.eq("-o") or arg.eq("-H") or arg.eq("--max-time") or arg.eq("--max-redirs")
+
+# The setting a `--name=value` names. Only the two numeric long options may
+# use that form.
+fn parse_long_setting(name: StrView, value: StrView) -> Result<Setting, UsageError>
+    if name.eq("--max-time")
+        return Ok(Setting.MaxTime(parse_max_time(value)?))
+    if name.eq("--max-redirs")
+        return Ok(Setting.MaxRedirects(parse_max_redirects(value)?))
+    Err(UsageError.UnknownOption(name))
+
+# The setting a value option and the argument after it name.
+fn parse_setting(option: StrView, value: StrView) -> Result<Setting, UsageError>
+    if option.eq("-o")
+        return Ok(Setting.OutputPath(value))
+    if option.eq("-H")
+        return Ok(Setting.Header(parse_header(value)?))
+    if option.eq("--max-time")
+        return Ok(Setting.MaxTime(parse_max_time(value)?))
+    if option.eq("--max-redirs")
+        return Ok(Setting.MaxRedirects(parse_max_redirects(value)?))
+    Err(UsageError.UnknownOption(option))
+
+# A positive whole number of seconds, as milliseconds.
+fn parse_max_time(text: StrView) -> Result<i64, UsageError>
+    match text.parse_i64()
+        Some(seconds) =>
+            if seconds < 1 or seconds > MAX_TIME_SECONDS
+                return Err(UsageError.BadNumber("--max-time"))
+            Ok(seconds * MS_PER_SECOND)
+        None => Err(UsageError.BadNumber("--max-time"))
+
+# A whole number of redirects, zero included.
+fn parse_max_redirects(text: StrView) -> Result<i64, UsageError>
+    match text.parse_i64()
+        Some(n) =>
+            if n < 0 or n > MAX_REDIRECTS_LIMIT
+                return Err(UsageError.BadNumber("--max-redirs"))
+            Ok(n)
+        None => Err(UsageError.BadNumber("--max-redirs"))
+
+# "Name: value", each side trimmed. The name must be non-empty and free of
+# spaces and controls; the full HTTP check is http's validate() at send time.
+fn parse_header(text: StrView) -> Result<Header, UsageError>
+    let colon: i64 = text.find_byte(':')
+    if colon >= text.len
+        return Err(UsageError.BadHeader(text))
+    let name: StrView = text.take(colon).trim()
+    let value: StrView = text.skip(colon + 1).trim()
+    if name.is_empty()
+        return Err(UsageError.BadHeader(text))
+    for b in name
+        if b <= ' ' or b == ':'
+            return Err(UsageError.BadHeader(text))
+    Ok(Header { name: name, value: value })
