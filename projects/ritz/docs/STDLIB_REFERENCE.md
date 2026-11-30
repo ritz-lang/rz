@@ -124,6 +124,8 @@ modules links without sys. A freestanding program defines all three itself.
     - [math.bits](#mathbits) - Double bits, classification, `scalbn`, `sqrt`
     - [math.exp](#mathexp) - exp, log and expm1 family for `f64`
     - [math.pow](#mathpow) - `pow(x, y)` = x^y
+    - [math.trig](#mathtrig) - sin, cos, tan, their inverses, atan2
+    - [math.hyperbolic](#mathhyperbolic) - sinh, cosh, tanh, asinh, acosh, atanh
 11. [Utilities](#utilities)
     - [timer](#timer) - High-precision timing
     - [math.round](#mathround) - f64 rounding, decomposition and exact operations
@@ -3938,6 +3940,66 @@ import ritzlib.math.pow { pow }
 
 fn main() -> i32
     if pow(2.0, 10.0) == 1024.0 and pow(-2.0, 3.0) == -8.0
+        0
+    else
+        1
+```
+
+### math.trig
+
+**Module**: `ritzlib.math.trig`
+
+Sine, cosine, tangent and their inverses for `f64`, ported from musl/FreeBSD
+msun and accurate to within one unit in the last place over the whole range.
+Arguments far beyond `2^20` are reduced with the Payne-Hanek method, so
+`sin(1e300)` is as accurate as `sin(1.0)`; the reduction and the kernels are
+private. Special values follow IEEE-754 and C Annex F: `sin(+-inf)` is NaN,
+`atan(+-inf)` is `+-pi/2`, and `atan2` applies its signed-zero quadrant table.
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `sin` | `fn(x: f64) -> f64` | Sine, in radians |
+| `cos` | `fn(x: f64) -> f64` | Cosine, in radians |
+| `tan` | `fn(x: f64) -> f64` | Tangent, in radians |
+| `asin` | `fn(x: f64) -> f64` | Arc sine in `[-pi/2, pi/2]`; NaN outside `[-1, 1]` |
+| `acos` | `fn(x: f64) -> f64` | Arc cosine in `[0, pi]`; NaN outside `[-1, 1]` |
+| `atan` | `fn(x: f64) -> f64` | Arc tangent in `[-pi/2, pi/2]` |
+| `atan2` | `fn(y: f64, x: f64) -> f64` | Angle of `(x, y)` in `[-pi, pi]`, with the signed-zero quadrants |
+
+```ritz
+import ritzlib.math.trig { atan2, sin }
+
+fn main() -> i32
+    if sin(0.0) == 0.0 and atan2(0.0, 1.0) == 0.0
+        0
+    else
+        1
+```
+
+### math.hyperbolic
+
+**Module**: `ritzlib.math.hyperbolic`
+
+The hyperbolic functions for `f64`, ported from musl/FreeBSD msun and within
+one unit in the last place: `sinh`, `cosh`, `tanh`, `asinh`, `acosh` and
+`atanh`. They build on `ritzlib.math.exp` and `ritzlib.math.bits`. Special
+values: `tanh(+-inf)` is `+-1`, `atanh(+-1)` is `+-inf`, and `acosh(x)` is
+NaN for `x < 1`.
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `sinh` | `fn(x: f64) -> f64` | Hyperbolic sine |
+| `cosh` | `fn(x: f64) -> f64` | Hyperbolic cosine |
+| `tanh` | `fn(x: f64) -> f64` | Hyperbolic tangent |
+| `asinh` | `fn(x: f64) -> f64` | Inverse hyperbolic sine |
+| `acosh` | `fn(x: f64) -> f64` | Inverse hyperbolic cosine; NaN for `x < 1` |
+| `atanh` | `fn(x: f64) -> f64` | Inverse hyperbolic tangent; `+-inf` at `+-1`, NaN beyond |
+
+```ritz
+import ritzlib.math.hyperbolic { cosh, tanh }
+
+fn main() -> i32
+    if cosh(0.0) == 1.0 and tanh(0.0) == 0.0
         0
     else
         1
