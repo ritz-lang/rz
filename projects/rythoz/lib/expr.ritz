@@ -17,9 +17,9 @@ import ritzlib.strview { StrView }
 
 import lib.ast { Ast, AstError, BinaryOp, BoolOp, CompareOp, ExprCtx, Literal, MAX_NEST_DEPTH, Node,
                  NodeId, Seq, TextId, TextSeq, UnaryOp }
-import lib.literal { DecodedText, NumberText, append_decoded, decode_string, fstring_is_raw,
-                     number_text }
-import lib.parse_error { ParseError, SyntaxFault, syntax_fault_at }
+import lib.literal { Escapes, LiteralKind, NumberText, append_decoded, decode_string_into,
+                     number_text, string_prefix }
+import lib.parse_error { ParseError, syntax_fault_at }
 import lib.token { Pos, Token, TokenKind }
 import lib.tokenize { Tokenizer }
 
@@ -253,11 +253,7 @@ impl ExprParser
         let tok: Token = self.peek()
         var message: String = string_new()
         format_into(@&message, "expected {expected}, found {tok.kind.name()} `{tok.text}`")
-        ParseError.Syntax(SyntaxFault {
-            message: message,
-            line: tok.start.line,
-            column: tok.start.col
-        })
+        syntax_fault_at(tok.start, message)
 
     # A failure with `message` at the cursor.
     pub fn fault(self: @&ExprParser, message: StrView) -> ParseError
@@ -801,25 +797,22 @@ impl ExprParser
     fn parse_strings(self: @&ExprParser) -> Result<NodeId, ParseError>
         var parts: Vec<NodeId> = vec_new<NodeId>()
         var literal: String = string_new()
-        var first: bool = true
-        var is_bytes: bool = false
+        var run_kind: Option<LiteralKind> = None
         var has_fstring: bool = false
         loop
             let tok: Token = self.peek()
-            var piece_is_bytes: bool = false
+            var piece_kind: LiteralKind = LiteralKind.Text
             if tok.kind == TokenKind.StringLit
-                let decoded: DecodedText = match decode_string(tok.text)
-                    Ok(d) => d
+                piece_kind = match decode_string_into(@&literal, tok.text)
+                    Ok(kind) => kind
                     Err(e) => return Err(self.fault(e.describe().as_view()))
-                piece_is_bytes = decoded.bytes
-                literal.push_str(decoded.text.as_view())
             else if tok.kind != TokenKind.FStringStart
                 break
-            if first
-                is_bytes = piece_is_bytes
-                first = false
-            else if piece_is_bytes != is_bytes
-                return Err(self.fault("cannot mix bytes and nonbytes literals"))
+            match run_kind
+                Some(kind) =>
+                    if kind != piece_kind
+                        return Err(self.fault("cannot mix bytes and nonbytes literals"))
+                None => run_kind = Some(piece_kind)
             if tok.kind == TokenKind.FStringStart
                 has_fstring = true
                 self.parse_fstring_into(tok.text, @&parts, @&literal)?
@@ -829,7 +822,7 @@ impl ExprParser
             self.flush_fstring(@&parts, @&literal)?
             return Ok(self.add(Node.JoinedStr { values: self.ast.seq(@parts) }))
         let id: TextId = self.intern(literal.as_view())
-        if is_bytes
+        if run_kind.unwrap_or(LiteralKind.Text) == LiteralKind.Bytes
             return Ok(self.add(Node.Constant(Literal.Bytes(id))))
         Ok(self.add(Node.Constant(Literal.Str(id))))
 
@@ -1180,18 +1173,18 @@ impl ExprParser
     # run's `parts` and pending `literal`.
     fn parse_fstring_into(self: @&ExprParser, start_text: StrView, parts: @&Vec<NodeId>,
                           literal: @&String) -> Result<(), ParseError>
-        let raw_flag: bool = fstring_is_raw(start_text)
+        let escapes: Escapes = string_prefix(start_text).escapes
         self.advance()
         loop
             let kind: TokenKind = self.kind()
             if kind == TokenKind.FStringMiddle
-                match append_decoded(literal, self.text(), raw_flag, false)
+                match append_decoded(literal, self.text(), escapes, LiteralKind.Text)
                     Ok(_) => self.advance()
                     Err(e) => return Err(self.fault(e.describe().as_view()))
                 continue
             if self.is_op("{")
                 self.advance()
-                self.parse_fstring_field(raw_flag, parts, literal)?
+                self.parse_fstring_field(escapes, parts, literal)?
                 continue
             if kind == TokenKind.FStringEnd
                 self.advance()
@@ -1210,7 +1203,7 @@ impl ExprParser
     # One `{...}` replacement field, the cursor just past its `{`. `literal`
     # holds the text before it: a `{x=}` field adds its own source text there
     # before the literal is flushed into `parts`, then the field follows.
-    fn parse_fstring_field(self: @&ExprParser, raw_flag: bool, parts: @&Vec<NodeId>,
+    fn parse_fstring_field(self: @&ExprParser, escapes: Escapes, parts: @&Vec<NodeId>,
                            literal: @&String) -> Result<(), ParseError>
         if self.is_op("}")
             return Err(self.fault("an empty f-string field"))
@@ -1234,7 +1227,7 @@ impl ExprParser
             self.advance()
         var format_spec: Seq = self.seq_empty()
         if self.eat_op(":")
-            format_spec = self.seq_one(self.parse_format_spec(raw_flag)?)
+            format_spec = self.seq_one(self.parse_format_spec(escapes)?)
         else if debug and conversion == FSTRING_NO_CONVERSION
             conversion = FSTRING_REPR
         self.expect_op("}")?
@@ -1249,19 +1242,19 @@ impl ExprParser
         let src: StrView = self.owner.src.as_view()
         src.slice(byte_offset(src, start), byte_offset(src, end))
 
-    fn parse_format_spec(self: @&ExprParser, raw_flag: bool) -> Result<NodeId, ParseError>
+    fn parse_format_spec(self: @&ExprParser, escapes: Escapes) -> Result<NodeId, ParseError>
         var parts: Vec<NodeId> = vec_new<NodeId>()
         var literal: String = string_new()
         loop
             let kind: TokenKind = self.kind()
             if kind == TokenKind.FStringMiddle
-                match append_decoded(@&literal, self.text(), raw_flag, false)
+                match append_decoded(@&literal, self.text(), escapes, LiteralKind.Text)
                     Ok(_) => self.advance()
                     Err(e) => return Err(self.fault(e.describe().as_view()))
                 continue
             if self.is_op("{")
                 self.advance()
-                self.parse_fstring_field(raw_flag, @&parts, @&literal)?
+                self.parse_fstring_field(escapes, @&parts, @&literal)?
                 continue
             if self.is_op("}")
                 break

@@ -13,10 +13,22 @@ import ritzlib.strview { StrView }
 
 import lib.chars { ascii_lower, is_oct_digit }
 
-# A decoded string literal: its value bytes and whether it is a `b"..."`.
-pub struct DecodedText
-    text: String
-    bytes: bool
+# Whether backslash escapes mean anything: `r"..."` keeps them as written.
+pub enum Escapes
+    Cooked
+    Raw
+
+# What a string literal's value is: `b"..."` is bytes, the rest text.
+pub enum LiteralKind
+    Text
+    Bytes
+
+# What a string token's prefix (`rb`, `f`, `Rf`, ...) says about its body.
+pub struct Prefix
+    escapes: Escapes
+    kind: LiteralKind
+    len: i64                     # bytes before the opening quote
+
 
 # Why a string literal's escapes do not decode.
 pub enum LiteralError
@@ -109,8 +121,10 @@ fn simple_escape(e: u8) -> Option<u8>
 # Append the value of a literal's `body` (the text between its quotes), with
 # backslash escapes processed unless `raw`. An escape Python does not know
 # stays as written, backslash and all, as CPython keeps it.
-pub fn append_decoded(out: @&String, body: StrView, raw: bool,
-                      bytes: bool) -> Result<(), LiteralError>
+pub fn append_decoded(out: @&String, body: StrView, escapes: Escapes,
+                      kind: LiteralKind) -> Result<(), LiteralError>
+    let raw: bool = escapes == Escapes.Raw
+    let bytes: bool = kind == LiteralKind.Bytes
     var i: i64 = 0
     while i < body.len
         let c: u8 = body.get(i)
@@ -167,31 +181,35 @@ pub fn append_decoded(out: @&String, body: StrView, raw: bool,
             out.push(e)
     Ok(())
 
-# Decode one plain string token (prefix and quotes included).
-pub fn decode_string(raw: StrView) -> Result<DecodedText, LiteralError>
+# The prefix of a string or f-string start token: the letters before its
+# first quote.
+pub fn string_prefix(token: StrView) -> Prefix
+    var escapes: Escapes = Escapes.Cooked
+    var kind: LiteralKind = LiteralKind.Text
     var i: i64 = 0
-    var raw_flag: bool = false
-    var is_bytes: bool = false
-    while i < raw.len
-        let c: u8 = raw.get(i)
-        if c == '\'' or c == '"'
-            break
-        let lower: u8 = ascii_lower(c)
+    while i < token.len and token.get(i) != '\'' and token.get(i) != '"'
+        let lower: u8 = ascii_lower(token.get(i))
         if lower == 'r'
-            raw_flag = true
+            escapes = Escapes.Raw
         if lower == 'b'
-            is_bytes = true
+            kind = LiteralKind.Bytes
         i += 1
-    if i >= raw.len
+    Prefix { escapes: escapes, kind: kind, len: i }
+
+# Append the value of one plain string token (prefix and quotes included)
+# to `out`, and say whether it was text or bytes.
+pub fn decode_string_into(out: @&String, token: StrView) -> Result<LiteralKind, LiteralError>
+    let prefix: Prefix = string_prefix(token)
+    if prefix.len >= token.len
         return Err(LiteralError.Unquoted)
-    let q: u8 = raw.get(i)
+    let quoted: StrView = token.skip(prefix.len)
+    let q: u8 = quoted.get(0)
     var quote_width: i64 = 1
-    if i + 2 < raw.len and raw.get(i + 1) == q and raw.get(i + 2) == q
+    if quoted.len > 2 and quoted.get(1) == q and quoted.get(2) == q
         quote_width = 3
-    let body: StrView = raw.slice(i + quote_width, raw.len - quote_width)
-    var out: String = string_new()
-    append_decoded(@&out, body, raw_flag, is_bytes)?
-    Ok(DecodedText { text: out, bytes: is_bytes })
+    let body: StrView = quoted.slice(quote_width, quoted.len - quote_width)
+    append_decoded(out, body, prefix.escapes, prefix.kind)?
+    Ok(prefix.kind)
 
 # How Python spells a float: `repr(1.0)` is `1.0`, but the imaginary part of
 # `repr(1j)` drops the `.0`.
@@ -319,12 +337,3 @@ pub fn number_text(raw: StrView) -> Option<NumberText>
         Ok(n) => n
         Err(_) => return None
     Some(NumberText.Int(number.to_decimal()))
-
-# True when an f-string start token (`f"`, `rf'`, ...) is raw.
-pub fn fstring_is_raw(start_text: StrView) -> bool
-    for b in start_text
-        if b == '\'' or b == '"'
-            break
-        if ascii_lower(b) == 'r'
-            return true
-    false
