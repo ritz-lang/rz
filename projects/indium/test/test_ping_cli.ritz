@@ -1,27 +1,42 @@
-# Host tests for indium ping's command line and summary arithmetic
-# (AGAST #5087)
+# Host tests for indium ping's command line, ICMPv6 echo core and summary.
 #
-# ping.ritz is a Harland binary; its argument parsing and its
-# transmitted/received/loss and rtt arithmetic live in user/ping_cli.ritz
-# so they compile and run here, on the host, with no network service.
+# ping.ritz is a Harland binary; its command line, its ICMPv6 wire core and
+# its transmitted/received/loss and rtt arithmetic live in user/ping_cli.ritz
+# so they compile and run here, on the host, with no network service. The
+# echo core is driven by a fake net channel: this file builds the bytes a
+# peer or a router would send and hands them to match_reply, exactly as
+# ping.ritz would after reading them off the exchange.
 
 import ritzlib.span { Span, span_from_ptr }
 import ritzlib.strview { StrView }
 import ritzlib.option
-import ping_cli { PingCommand, PingOptions, PingStats, parse_command, stats_new }
+import ritzlib.net_addr { Ipv6Addr }
+import netstack.bytes { be16_get, be16_put }
+import netstack.icmpv6 {
+    UnreachableCode, TimeExceededCode,
+    icmpv6_echo_reply_write,
+    icmpv6_destination_unreachable_write, icmpv6_packet_too_big_write,
+    icmpv6_time_exceeded_write, icmpv6_checksum_valid,
+}
+import ping_cli {
+    PingCommand, PingOptions, PingTarget, PingStats, ProbeFault, ReplyMatch,
+    ECHO_IDENTIFIER, ECHO_TIMESTAMP_LEN,
+    parse_command, stats_new, build_echo_request, match_reply, exit_code,
+    EXIT_REPLIES, EXIT_NONE,
+}
 
 # The command line in `a[0..n]` as the Span main() receives.
-fn args_of(a: @&[4]StrView, n: i64) -> Span<StrView>
+fn args_of(a: @&[10]StrView, n: i64) -> Span<StrView>
     span_from_ptr<StrView>(@a[0], n)
 
 # The parsed options, or None for Help/Usage.
-fn options_of(a: @&[4]StrView, n: i64) -> Option<PingOptions>
+fn options_of(a: @&[10]StrView, n: i64) -> Option<PingOptions>
     match parse_command(args_of(a, n))
         PingCommand.Run(o) => Some(o)
         PingCommand.Help => None
         PingCommand.Usage => None
 
-fn is_usage(a: @&[4]StrView, n: i64) -> bool
+fn is_usage(a: @&[10]StrView, n: i64) -> bool
     match parse_command(args_of(a, n))
         PingCommand.Usage => true
         _ => false
@@ -30,87 +45,394 @@ fn is_usage(a: @&[4]StrView, n: i64) -> bool
 # Argument parsing
 # ============================================================================
 
-# No -c: run until Ctrl-C, count 0.
+# No -c: run until Ctrl-C, count 0; a dotted quad is IPv4.
 [[test]]
 fn test_no_count_runs_until_interrupt() -> i32
-    var a: [4]StrView = ["ping", "10.0.2.2", "", ""]
+    var a: [10]StrView = ["ping", "10.0.2.2", "", "", "", "", "", "", "", ""]
     match options_of(@&a, 2)
         Some(o) =>
             assert o.count == 0
-            assert o.host.octets[0] == 10
-            assert o.host.octets[1] == 0
-            assert o.host.octets[2] == 2
-            assert o.host.octets[3] == 2
-            return 0
-        None => return 1
+            assert o.interval_ms == 1000 and o.wait_ms == 1000, "the defaults"
+            match o.target
+                PingTarget.V4(h) =>
+                    assert h.octets[0] == 10 and h.octets[1] == 0
+                    assert h.octets[2] == 2 and h.octets[3] == 2
+                    0
+                PingTarget.V6(_) => 1
+        None => 1
 
 # -c N: exactly N probes.
 [[test]]
 fn test_count_is_parsed() -> i32
-    var a: [4]StrView = ["ping", "-c", "3", "10.0.2.2"]
+    var a: [10]StrView = ["ping", "-c", "3", "10.0.2.2", "", "", "", "", "", ""]
     match options_of(@&a, 4)
         Some(o) =>
             assert o.count == 3
-            assert o.host.octets[3] == 2
-            return 0
-        None => return 1
+            match o.target
+                PingTarget.V4(h) => if h.octets[3] == 2 then 0 else 1
+                PingTarget.V6(_) => 1
+        None => 1
+
+# An IPv6 literal is IPv6.
+[[test]]
+fn test_ipv6_literal_is_inferred() -> i32
+    var a: [10]StrView = ["ping", "fec0::2", "", "", "", "", "", "", "", ""]
+    match options_of(@&a, 2)
+        Some(o) =>
+            match o.target
+                PingTarget.V6(h) =>
+                    assert h.equals(@Ipv6Addr.from_segments([0xFEC0, 0, 0, 0, 0, 0, 0, 2]))
+                    0
+                PingTarget.V4(_) => 1
+        None => 1
+
+# -6 forces IPv6 and accepts an IPv6 literal.
+[[test]]
+fn test_force_v6_accepts_ipv6() -> i32
+    var a: [10]StrView = ["ping", "-6", "fec0::2", "", "", "", "", "", "", ""]
+    match options_of(@&a, 3)
+        Some(o) =>
+            match o.target
+                PingTarget.V6(_) => 0
+                PingTarget.V4(_) => 1
+        None => 1
+
+# -6 rejects a dotted quad.
+[[test]]
+fn test_force_v6_rejects_ipv4() -> i32
+    var a: [10]StrView = ["ping", "-6", "10.0.2.2", "", "", "", "", "", "", ""]
+    assert is_usage(@&a, 3)
+    0
+
+# -i and -W are whole seconds, in milliseconds; options may come in any order.
+[[test]]
+fn test_interval_and_wait_are_parsed() -> i32
+    var a: [10]StrView = ["ping", "-W", "5", "-6", "-i", "2", "-c", "4", "fec0::2", ""]
+    match options_of(@&a, 9)
+        Some(o) =>
+            assert o.count == 4
+            assert o.interval_ms == 2000, "2 seconds"
+            assert o.wait_ms == 5000, "5 seconds"
+            0
+        None => 1
 
 [[test]]
 fn test_help_is_a_command_not_a_run() -> i32
-    var a: [4]StrView = ["ping", "--help", "", ""]
+    var a: [10]StrView = ["ping", "--help", "", "", "", "", "", "", "", ""]
     match parse_command(args_of(@&a, 2))
         PingCommand.Help => 0
         _ => 1
 
 [[test]]
 fn test_short_help_is_a_command_not_a_run() -> i32
-    var a: [4]StrView = ["ping", "-h", "", ""]
+    var a: [10]StrView = ["ping", "-h", "", "", "", "", "", "", "", ""]
     match parse_command(args_of(@&a, 2))
         PingCommand.Help => 0
         _ => 1
 
 [[test]]
 fn test_no_address_is_usage() -> i32
-    var a: [4]StrView = ["ping", "", "", ""]
+    var a: [10]StrView = ["ping", "", "", "", "", "", "", "", "", ""]
     assert is_usage(@&a, 1)
     0
 
 [[test]]
 fn test_count_without_value_is_usage() -> i32
-    var a: [4]StrView = ["ping", "-c", "", ""]
+    var a: [10]StrView = ["ping", "-c", "", "", "", "", "", "", "", ""]
     assert is_usage(@&a, 2)
     0
 
 [[test]]
 fn test_count_without_address_is_usage() -> i32
-    var a: [4]StrView = ["ping", "-c", "3", ""]
+    var a: [10]StrView = ["ping", "-c", "3", "", "", "", "", "", "", ""]
     assert is_usage(@&a, 3)
     0
 
 [[test]]
 fn test_count_zero_is_usage() -> i32
-    var a: [4]StrView = ["ping", "-c", "0", "10.0.2.2"]
+    var a: [10]StrView = ["ping", "-c", "0", "10.0.2.2", "", "", "", "", "", ""]
     assert is_usage(@&a, 4)
     0
 
 [[test]]
 fn test_count_not_a_number_is_usage() -> i32
-    var a: [4]StrView = ["ping", "-c", "10.0.2.2", ""]
+    var a: [10]StrView = ["ping", "-c", "10.0.2.2", "", "", "", "", "", "", ""]
     assert is_usage(@&a, 3)
     0
 
 [[test]]
-fn test_bad_address_is_usage() -> i32
-    var a: [4]StrView = ["ping", "-c", "1", "10.0.2.256"]
+fn test_zero_interval_is_usage() -> i32
+    var a: [10]StrView = ["ping", "-i", "0", "10.0.2.2", "", "", "", "", "", ""]
     assert is_usage(@&a, 4)
     0
 
 [[test]]
+fn test_zero_wait_is_usage() -> i32
+    var a: [10]StrView = ["ping", "-W", "0", "10.0.2.2", "", "", "", "", "", ""]
+    assert is_usage(@&a, 4)
+    0
+
+[[test]]
+fn test_bad_address_is_usage() -> i32
+    var a: [10]StrView = ["ping", "-c", "1", "10.0.2.256", "", "", "", "", "", ""]
+    assert is_usage(@&a, 4)
+    0
+
+# A name is not a literal: indium has no resolver, so it is usage.
+[[test]]
+fn test_a_hostname_is_usage() -> i32
+    var a: [10]StrView = ["ping", "example.test", "", "", "", "", "", "", "", ""]
+    assert is_usage(@&a, 2)
+    0
+
+[[test]]
 fn test_extra_argument_is_usage() -> i32
-    var a: [4]StrView = ["ping", "-c", "1", "10.0.2.2"]
+    var a: [10]StrView = ["ping", "-c", "1", "10.0.2.2", "", "", "", "", "", ""]
     assert is_usage(@&a, 4) == false
-    var b: [4]StrView = ["ping", "10.0.2.2", "extra", ""]
+    var b: [10]StrView = ["ping", "10.0.2.2", "extra", "", "", "", "", "", "", ""]
     assert is_usage(@&b, 3)
+    0
+
+# ============================================================================
+# The ICMPv6 echo core
+# ============================================================================
+
+# The host sending the probe.
+fn us() -> Ipv6Addr
+    Ipv6Addr.from_segments([0xFE80, 0, 0, 0, 0, 0, 0, 1])
+
+# The host pinged: a reply must come from here.
+fn peer() -> Ipv6Addr
+    Ipv6Addr.from_segments([0xFE80, 0, 0, 0, 0, 0, 0, 2])
+
+# A router that may send an ICMPv6 error.
+fn router() -> Ipv6Addr
+    Ipv6Addr.from_segments([0xFE80, 0, 0, 0, 0, 0, 0, 3])
+
+var g_request: [2048]u8
+var g_incoming: [2048]u8
+var g_invoking: [64]u8
+
+# The request bytes for `seq` sent at `nanos`, as a slice.
+[[test_helper]]
+fn request_bytes(seq: u16, nanos: u64) -> [u8]
+    let out: [u8] = @g_request
+    let s = us()
+    let d = peer()
+    let n: i64 = match build_echo_request(out, @s, @d, seq, nanos)
+        Ok(n) => n
+        Err(_) =>
+            assert false, "the request builds"
+            0
+    out[0..n]
+
+# Write an echo reply from peer() to us() with `id` and `seq`, returning its
+# length.
+[[test_helper]]
+fn reply_from_peer(id: u16, seq: u16) -> i64
+    let out: [u8] = @g_incoming
+    let s = peer()
+    let d = us()
+    var stamp: [8]u8 = [0; 8]
+    let payload: [u8] = @stamp
+    match icmpv6_echo_reply_write(out, @s, @d, id, seq, payload)
+        Ok(n) => n
+        Err(_) =>
+            assert false, "the reply writes"
+            0
+
+# An echoing header at the start of the quoted packet: the 40-byte IPv6
+# header, then an Echo Request with our identifier and `seq`.
+fn invoking_for(seq: u16)
+    let buf: [u8] = @g_invoking
+    for i in 0..buf.len
+        buf[i] = 0
+    buf[40] = 128
+    be16_put(buf, 44, ECHO_IDENTIFIER)
+    be16_put(buf, 46, seq)
+
+# Run match_reply over `g_incoming[0..n]` as an echo reply from `source`.
+fn match_incoming(source: Ipv6Addr, n: i64, seq: u16) -> ReplyMatch
+    let out: [u8] = @g_incoming
+    let p = peer()
+    let u = us()
+    match_reply(@p, @source, @u, seq, out[0..n])
+
+# The request bytes: an Echo Request, the run's identifier, the probe's
+# sequence, and the timestamp payload, verified by the peer.
+[[test]]
+fn test_request_bytes() -> i32
+    let seq: u16 = 11
+    let nanos: u64 = 0x0102030405060708
+    let msg = request_bytes(seq, nanos)
+    assert msg.len == 8 + ECHO_TIMESTAMP_LEN, "header and timestamp"
+    assert msg[0] == 128 and msg[1] == 0, "echo request, code 0"
+    assert be16_get(msg, 4) == ECHO_IDENTIFIER, "identifier"
+    assert be16_get(msg, 6) == seq, "sequence"
+    assert msg[8] == 1 and msg[15] == 8, "the big-endian timestamp"
+    let s = us()
+    let d = peer()
+    assert icmpv6_checksum_valid(@s, @d, msg), "the peer verifies it"
+    0
+
+# A reply from the peer with our identifier and sequence completes the probe.
+[[test]]
+fn test_reply_matches() -> i32
+    let n = reply_from_peer(ECHO_IDENTIFIER, 4)
+    let source = peer()
+    match match_incoming(source, n, 4)
+        ReplyMatch.Reply => 0
+        _ => 1
+
+# A reply with another identifier is ignored.
+[[test]]
+fn test_wrong_identifier_is_stale() -> i32
+    let n = reply_from_peer(ECHO_IDENTIFIER + 1, 4)
+    let source = peer()
+    match match_incoming(source, n, 4)
+        ReplyMatch.Stale => 0
+        _ => 1
+
+# A late reply to another probe is ignored by its sequence.
+[[test]]
+fn test_wrong_sequence_is_stale() -> i32
+    let n = reply_from_peer(ECHO_IDENTIFIER, 3)
+    let source = peer()
+    match match_incoming(source, n, 4)
+        ReplyMatch.Stale => 0
+        _ => 1
+
+# A reply from a third host is ignored, whatever it says.
+[[test]]
+fn test_other_source_is_stale() -> i32
+    let n = reply_from_peer(ECHO_IDENTIFIER, 4)
+    let source = router()
+    match match_incoming(source, n, 4)
+        ReplyMatch.Stale => 0
+        _ => 1
+
+# A reply whose checksum does not verify is ignored.
+[[test]]
+fn test_bad_checksum_is_stale() -> i32
+    let n = reply_from_peer(ECHO_IDENTIFIER, 4)
+    let out: [u8] = @g_incoming
+    out[8] = out[8] ^ 0xFF
+    let source = peer()
+    match match_incoming(source, n, 4)
+        ReplyMatch.Stale => 0
+        _ => 1
+
+# A Packet Too Big that quotes our probe is surfaced with its MTU.
+[[test]]
+fn test_packet_too_big_is_surfaced() -> i32
+    invoking_for(4)
+    let out: [u8] = @g_incoming
+    let s = router()
+    let d = us()
+    let invoking: [u8] = @g_invoking
+    let n: i64 = match icmpv6_packet_too_big_write(out, @s, @d, 1280, invoking[0..48])
+        Ok(n) => n
+        Err(_) => return 1
+    let source = router()
+    match match_incoming(source, n, 4)
+        ReplyMatch.Fault(fault) =>
+            match fault
+                ProbeFault.PacketTooBig(mtu) => if mtu == 1280 then 0 else 1
+                _ => 1
+        _ => 1
+
+# A Destination Unreachable that quotes our probe is surfaced with its code.
+[[test]]
+fn test_destination_unreachable_is_surfaced() -> i32
+    invoking_for(4)
+    let out: [u8] = @g_incoming
+    let s = router()
+    let d = us()
+    let invoking: [u8] = @g_invoking
+    let n: i64 = match icmpv6_destination_unreachable_write(
+        out, @s, @d, UnreachableCode.NoRoute, invoking[0..48]
+    )
+        Ok(n) => n
+        Err(_) => return 1
+    let source = router()
+    match match_incoming(source, n, 4)
+        ReplyMatch.Fault(fault) =>
+            match fault
+                ProbeFault.DestinationUnreachable(code) =>
+                    if code == UnreachableCode.NoRoute then 0 else 1
+                _ => 1
+        _ => 1
+
+# A Time Exceeded that quotes our probe is surfaced with its code.
+[[test]]
+fn test_time_exceeded_is_surfaced() -> i32
+    invoking_for(4)
+    let out: [u8] = @g_incoming
+    let s = router()
+    let d = us()
+    let invoking: [u8] = @g_invoking
+    let n: i64 = match icmpv6_time_exceeded_write(
+        out, @s, @d, TimeExceededCode.HopLimit, invoking[0..48]
+    )
+        Ok(n) => n
+        Err(_) => return 1
+    let source = router()
+    match match_incoming(source, n, 4)
+        ReplyMatch.Fault(fault) =>
+            match fault
+                ProbeFault.TimeExceeded(code) =>
+                    if code == TimeExceededCode.HopLimit then 0 else 1
+                _ => 1
+        _ => 1
+
+# An error that quotes a different probe is not ours.
+[[test]]
+fn test_error_for_another_probe_is_stale() -> i32
+    invoking_for(9)
+    let out: [u8] = @g_incoming
+    let s = router()
+    let d = us()
+    let invoking: [u8] = @g_invoking
+    let n: i64 = match icmpv6_packet_too_big_write(out, @s, @d, 1280, invoking[0..48])
+        Ok(n) => n
+        Err(_) => return 1
+    let source = router()
+    match match_incoming(source, n, 4)
+        ReplyMatch.Stale => 0
+        _ => 1
+
+# ============================================================================
+# A fake run: replies, a loss, and the exit statuses
+# ============================================================================
+
+# Two replies and one lost probe give 33% loss and exit 0; no replies give
+# 100% loss and exit 1. The channel here is the same match_reply the tool
+# drives from the exchange.
+[[test]]
+fn test_run_summary_and_exit_codes() -> i32
+    var stats: PingStats = stats_new()
+    var seq: u16 = 1
+    while seq <= 3
+        if seq == 3
+            stats.record_timeout()           # lost: no reply for this probe
+        else
+            let n = reply_from_peer(ECHO_IDENTIFIER, seq)
+            let source = peer()
+            match match_incoming(source, n, seq)
+                ReplyMatch.Reply => stats.record_reply(1000)
+                _ => stats.record_timeout()
+        seq += 1
+    assert stats.transmitted() == 3
+    assert stats.received_count() == 2
+    assert stats.loss_percent() == 33
+    assert exit_code(stats.received_count()) == EXIT_REPLIES
+    0
+
+[[test]]
+fn test_no_replies_exit_status() -> i32
+    var stats: PingStats = stats_new()
+    stats.record_timeout()
+    assert exit_code(stats.received_count()) == EXIT_NONE
     0
 
 # ============================================================================

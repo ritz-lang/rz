@@ -1,0 +1,220 @@
+# Harland netstack: the ICMPv6 echo responder (RFC 4443 section 4.2)
+#
+# An echo request is answered with an echo reply carrying the requester's
+# identifier, sequence and data, sent from the address the request arrived at
+# back to its source. These tests round-trip a request through the responder,
+# check the reply's bytes and its swapped pseudo-header, and check that
+# anything that is not an echo request is left alone.
+
+import netstack.bytes { be16_get }
+import netstack.icmpv6 {
+    ICMPV6_MIN_MSG, Icmpv6Message, Icmpv6Drop, Icmpv6WriteError, EchoRespond,
+    icmpv6_parse, icmpv6_echo_request_write, icmpv6_echo_reply_write,
+    icmpv6_packet_too_big_write, icmpv6_echo_respond, icmpv6_checksum_valid,
+}
+import ritzlib.net_addr { Ipv6Addr }
+
+const ECHO_ID: u16 = 0x1234
+const ECHO_SEQ: u16 = 7
+
+var g_request: [2048]u8
+var g_reply: [2048]u8
+var g_tiny: [8]u8
+
+# The host that sends the request; the reply's destination.
+fn requester() -> Ipv6Addr
+    Ipv6Addr.from_segments([0xFE80, 0, 0, 0, 0, 0, 0, 2])
+
+# The host the request arrives at; the reply's source.
+fn responder() -> Ipv6Addr
+    Ipv6Addr.from_segments([0xFE80, 0, 0, 0, 0, 0, 0, 1])
+
+# The length a write returned, failing the calling test if it did not.
+[[test_helper]]
+fn wrote(r: Result<i64, Icmpv6WriteError>) -> i64
+    match r
+        Ok(n) => n
+        Err(_) =>
+            assert false, "the write succeeds"
+            0
+
+# The message a parse returned, failing the calling test if it did not.
+[[test_helper]]
+fn parsed(r: Result<Icmpv6Message, Icmpv6Drop>) -> Icmpv6Message
+    match r
+        Ok(m) => m
+        Err(_) =>
+            assert false, "the message parses"
+            Icmpv6Message.EchoRequest { id: 0, seq: 0, data: "" }
+
+# Write a request of `payload` from requester() to responder() into
+# `g_request`, returning its length.
+fn request_in(payload: [u8]) -> i64
+    let out: [u8] = @g_request
+    let s = requester()
+    let d = responder()
+    wrote(icmpv6_echo_request_write(out, @s, @d, ECHO_ID, ECHO_SEQ, payload))
+
+# The first `n` bytes of the request buffer.
+fn request_slice(n: i64) -> [u8]
+    let buf: [u8] = @g_request
+    buf[0..n]
+
+# The first `n` bytes of the reply buffer.
+fn reply_slice(n: i64) -> [u8]
+    let buf: [u8] = @g_reply
+    buf[0..n]
+
+# Parse a request of `n` bytes.
+fn request_message(n: i64) -> Icmpv6Message
+    let s = requester()
+    let d = responder()
+    parsed(icmpv6_parse(@s, @d, request_slice(n)))
+
+# Run the responder over `request`, writing the reply into `g_reply`.
+fn respond(request: Icmpv6Message) -> EchoRespond
+    let out: [u8] = @g_reply
+    let s = requester()
+    let d = responder()
+    icmpv6_echo_respond(out, @s, @d, request)
+
+# ============================================================================
+# Request to reply
+# ============================================================================
+
+# A reply is not ours to answer.
+[[test]]
+fn test_a_reply_is_not_answered() -> i32
+    let out: [u8] = @g_request
+    let s = responder()
+    let d = requester()
+    let n = wrote(icmpv6_echo_reply_write(out, @s, @d, ECHO_ID, ECHO_SEQ, "x"))
+    let msg = parsed(icmpv6_parse(@s, @d, request_slice(n)))
+    match respond(msg)
+        EchoRespond.Ignore => 0
+        _ => 1
+
+# An error message is not ours to answer.
+[[test]]
+fn test_an_error_is_not_answered() -> i32
+    let out: [u8] = @g_request
+    let s = responder()
+    let d = requester()
+    let n = wrote(icmpv6_packet_too_big_write(out, @s, @d, 1280, "invoking"))
+    let msg = parsed(icmpv6_parse(@s, @d, request_slice(n)))
+    match respond(msg)
+        EchoRespond.Ignore => 0
+        _ => 1
+
+# ============================================================================
+# The responder writes a reply the requester can verify
+# ============================================================================
+
+# The responder's reply parses back at the requester as an echo reply with the
+# same identifier, sequence and payload.
+[[test]]
+fn test_responder_replies_to_the_requester() -> i32
+    let n = request_in("abcdefgh")
+    let len = match respond(request_message(n))
+        EchoRespond.Reply(len) => len
+        _ =>
+            assert false, "an echo request is answered"
+            0
+    let s = responder()
+    let d = requester()
+    match icmpv6_parse(@s, @d, reply_slice(len))
+        Ok(m) =>
+            match m
+                Icmpv6Message.EchoReply { id, seq, data } =>
+                    assert id == ECHO_ID and seq == ECHO_SEQ, "id and sequence echoed"
+                    assert data.len == 8 and data[7] == 'h', "payload echoed"
+                    0
+                _ =>
+                    assert false, "the reply is an echo reply"
+                    1
+        Err(_) =>
+            assert false, "the reply parses"
+            1
+
+# The reply's checksum covers the IPv6 pseudo-header: it verifies from the
+# responder to the requester, and names those addresses rather than any other
+# host's.
+[[test]]
+fn test_reply_checksum_covers_the_v6_pseudo_header() -> i32
+    let n = request_in("abcdefgh")
+    let len = match respond(request_message(n))
+        EchoRespond.Reply(len) => len
+        _ => return 1
+    let s = responder()
+    let d = requester()
+    let stranger = Ipv6Addr.from_segments([0xFE80, 0, 0, 0, 0, 0, 0, 3])
+    assert icmpv6_checksum_valid(@s, @d, reply_slice(len)), "verifies between the two hosts"
+    assert not icmpv6_checksum_valid(@stranger, @d, reply_slice(len)), "not from another host"
+    0
+
+# A request with no payload is still answered: the reply is the bare header.
+[[test]]
+fn test_zero_length_payload_is_answered() -> i32
+    let n = request_in("")
+    assert n == ICMPV6_MIN_MSG, "a bare echo header"
+    match respond(request_message(n))
+        EchoRespond.Reply(len) =>
+            assert len == ICMPV6_MIN_MSG, "the reply is the bare header too"
+            let s = responder()
+            let d = requester()
+            assert icmpv6_checksum_valid(@s, @d, reply_slice(len)), "the bare reply verifies"
+            0
+        _ => 1
+
+# The reply's type byte is 129 and its code is 0.
+[[test]]
+fn test_reply_wire_header() -> i32
+    let n = request_in("12345678")
+    let len = match respond(request_message(n))
+        EchoRespond.Reply(len) => len
+        _ => return 1
+    let res: [u8] = @g_reply
+    assert res[0] == 129, "echo reply type"
+    assert res[1] == 0, "code 0"
+    assert be16_get(res, 4) == ECHO_ID, "identifier on the wire"
+    assert be16_get(res, 6) == ECHO_SEQ, "sequence on the wire"
+    0
+
+# ============================================================================
+# What the responder ignores or refuses
+# ============================================================================
+
+# A reply fed back to the responder is ignored.
+[[test]]
+fn test_responder_ignores_a_reply() -> i32
+    let out: [u8] = @g_request
+    let s = responder()
+    let d = requester()
+    let n = wrote(icmpv6_echo_reply_write(out, @s, @d, ECHO_ID, ECHO_SEQ, "x"))
+    let msg = parsed(icmpv6_parse(@s, @d, request_slice(n)))
+    match respond(msg)
+        EchoRespond.Ignore => 0
+        _ => 1
+
+# A reply whose buffer cannot hold the echoed payload is refused, not written
+# short.
+[[test]]
+fn test_responder_refuses_a_buffer_too_small() -> i32
+    let n = request_in("12345678")
+    let out: [u8] = @g_tiny
+    let s = requester()
+    let d = responder()
+    match icmpv6_echo_respond(out, @s, @d, request_message(n))
+        EchoRespond.TooBig => 0
+        _ => 1
+
+# A request with no payload does fit the smallest buffer.
+[[test]]
+fn test_bare_header_fits_the_minimum_buffer() -> i32
+    let n = request_in("")
+    let out: [u8] = @g_tiny
+    let s = requester()
+    let d = responder()
+    match icmpv6_echo_respond(out, @s, @d, request_message(n))
+        EchoRespond.Reply(len) => if len == ICMPV6_MIN_MSG then 0 else 1
+        _ => 1
