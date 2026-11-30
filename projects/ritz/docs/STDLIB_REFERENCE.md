@@ -144,6 +144,7 @@ itself.
     - [instant](#instant) - Monotonic clock, time that cannot be set back
     - [math.round](#mathround) - f64 rounding, decomposition and exact operations
     - [time](#time) - Duration, sleep, wall clock
+    - [tz](#tz) - IANA time zones: TZif files, POSIX rules, local time
     - [json](#json) - JSON parsing
     - [regex](#regex) - Regular expressions, linear time
     - [glob](#glob) - Shell-style path patterns (`**/*.ritz`) and git wildmatch
@@ -4929,6 +4930,66 @@ fn main() -> i32
 `DateTimeError` names each failure: `MonthOutOfRange`/`DayOutOfRange`/… carry
 the value, `BadField(field, text)` names the field a parse failed on, and
 `TooShort`/`TrailingText` cover a text of the wrong length.
+
+---
+
+### tz
+
+**Module**: `ritzlib.tz`
+
+IANA time zones: which offset from UTC was in effect at an instant, what the
+zone called it, and which instant a wall-clock reading names.
+`TimeZone.load` reads `/usr/share/zoneinfo/<name>` with the name confined to
+that directory (an absolute name, a `..` component or a symlink that leads
+out is refused), `TimeZone.local` reads `$TZ` and then `/etc/localtime`, and
+`TimeZone.utc` is fixed at zero. TZif v1, v2 and v3 files are parsed with
+every count and index bounded by the file, so a hostile file is an `Err`;
+past the last transition the v2/v3 footer's POSIX rules decide.
+`TimeZone.from_posix` takes a `$TZ` string such as
+`EST5EDT,M3.2.0,M11.1.0` on its own.
+
+`offset_at` gives an `Offset` (seconds, abbreviation, DST flag).
+`resolve_local` turns a wall reading back into an instant: `Unique`,
+`Ambiguous` with both instants (Python's `fold`), or `Nonexistent` for a time
+the clocks skipped. Harland has no zoneinfo yet, so `load` and `local` return
+an error there, while `utc` and `from_posix` work.
+
+```ritz
+import ritzlib.datetime
+import ritzlib.tz
+
+fn main() -> i32
+    let zone: TimeZone = match TimeZone.from_posix("EST5EDT,M3.2.0,M11.1.0")
+        Ok(z) => z
+        Err(_) => return 1
+    let offset: Offset = zone.offset_at(UnixTime { seconds: 1700000000, nanos: 0 })
+    if offset.as_seconds() != -18000
+        return 1
+    if not offset.abbreviation().eq("EST")
+        return 1
+    0
+```
+
+| Function / method | Signature | Description |
+|-------------------|-----------|-------------|
+| `TimeZone.utc()` | `fn() -> TimeZone` | Fixed at offset 0, abbreviation `UTC` |
+| `TimeZone.from_posix(text)` | `fn(text: StrView) -> Result<TimeZone, TzError>` | A POSIX TZ string, e.g. `EST5EDT,M3.2.0,M11.1.0` |
+| `TimeZone.load(name)` | `fn(name: StrView) -> Result<TimeZone, TzError>` | `/usr/share/zoneinfo/<name>`, confined |
+| `TimeZone.load_in(dir, name)` | `fn(dir: StrView, name: StrView) -> Result<TimeZone, TzError>` | The same under `dir` |
+| `TimeZone.load_file(path)` | `fn(path: StrView) -> Result<TimeZone, TzError>` | A trusted path such as `/etc/localtime` |
+| `TimeZone.from_tz(text)` | `fn(text: StrView) -> Result<TimeZone, TzError>` | A `$TZ` value: `:name`, path, POSIX string or zone name |
+| `TimeZone.local()` | `fn() -> Result<TimeZone, TzError>` | `$TZ`, else `/etc/localtime` |
+| `TimeZone.parse(data)` | `fn(data: StrView) -> Result<TimeZone, TzError>` | An in-memory TZif file |
+| `z.offset_at(t)` | `fn(t: UnixTime) -> Offset` | Offset, abbreviation and DST flag at `t` |
+| `z.resolve_local(local)` | `fn(local: UnixTime) -> LocalResolution` | The instant(s) a wall reading names |
+| `o.as_seconds()` | `fn() -> i64` | Seconds east of UTC |
+| `o.is_dst()` | `fn() -> bool` | True under daylight saving time |
+| `o.abbreviation()` | `fn() -> StrView` | The zone's name; views the `TimeZone` |
+| `e.describe()` | `fn() -> String` | One line for a `TzError` |
+
+`TzError` names each failure: an invalid or escaping name, an unreadable
+file, a bad magic, version, count, type or abbreviation, an unsorted
+transition, a malformed footer, and `BadPosix(PosixError)` for a TZ string.
 
 ---
 
