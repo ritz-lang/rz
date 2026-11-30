@@ -1,0 +1,230 @@
+# closure: what a z8 function value is made of (docs/DESIGN.md §4.4).
+#
+# A FunctionDef is what an embedder or the compiler supplies. A FunctionTable
+# owns the compiled code and keeps each function's Closure keyed by the heap
+# slot of its function object; it answers questions about a function value
+# with a ClosureInfo.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+import lib.bytecode { Function }
+import lib.gc { enqueue, Trace }
+import lib.heap { Handle, Heap }
+import lib.value { Value }
+
+# What a function object is: which operations may call it and which may
+# construct it. Constructability is a method on the kind, so a flag cannot
+# disagree with it (DESIGN.md §4.4).
+pub enum FunctionKind
+    Normal                      # callable and constructable
+    Method                      # has a home object; callable, not constructable
+    Arrow                       # lexical `this`; not constructable
+    Generator
+    Async
+    AsyncGenerator
+    Native                      # a host function, callable only
+    NativeConstructor           # a host function, callable and constructable
+
+impl FunctionKind
+    # True when `new` may use a function of this kind.
+    pub fn can_construct(self: FunctionKind) -> bool
+        match self
+            Normal => true
+            NativeConstructor => true
+            Method => false
+            Arrow => false
+            Generator => false
+            Async => false
+            AsyncGenerator => false
+            Native => false
+
+# The parts a caller supplies to make a function object. The common case is
+# the code and its kind; a capture, a home object, strictness and a lexical
+# `this` are set with the `with_` methods.
+pub struct FunctionDef
+    code: Function
+    env: Option<i64>
+    home_object: Option<Handle>
+    kind: FunctionKind
+    strict: bool
+    this: Value
+
+impl FunctionDef
+    # A function running `code` whose kind is `kind`, capturing nothing.
+    pub fn new(code: Function, kind: FunctionKind) -> FunctionDef
+        FunctionDef {
+            code: code,
+            env: None,
+            home_object: None,
+            kind: kind,
+            strict: false,
+            this: Value.from_undefined()
+        }
+
+    # This definition with `env` as the environment record it captured.
+    pub fn with_env(self: FunctionDef, env: Option<i64>) -> FunctionDef
+        FunctionDef {
+            code: self.code,
+            env: env,
+            home_object: self.home_object,
+            kind: self.kind,
+            strict: self.strict,
+            this: self.this
+        }
+
+    # This definition with `home` as the object `super` resolves through.
+    pub fn with_home_object(self: FunctionDef, home: Option<Handle>) -> FunctionDef
+        FunctionDef {
+            code: self.code,
+            env: self.env,
+            home_object: home,
+            kind: self.kind,
+            strict: self.strict,
+            this: self.this
+        }
+
+    # This definition running in strict mode when `strict` is true.
+    pub fn with_strict(self: FunctionDef, strict: bool) -> FunctionDef
+        FunctionDef {
+            code: self.code,
+            env: self.env,
+            home_object: self.home_object,
+            kind: self.kind,
+            strict: strict,
+            this: self.this
+        }
+
+    # This definition whose lexical `this` is `captured`, as an arrow's is.
+    pub fn with_this(self: FunctionDef, captured: Value) -> FunctionDef
+        FunctionDef {
+            code: self.code,
+            env: self.env,
+            home_object: self.home_object,
+            kind: self.kind,
+            strict: self.strict,
+            this: captured
+        }
+
+# The data behind a function value: its compiled code (an index into the
+# table's code), the environment it captured, its home object and its
+# kind. It is a copy.
+struct Closure
+    code: i64
+    env: Option<i64>
+    home_object: Option<Handle>
+    kind: FunctionKind
+    strict: bool
+    this: Value
+
+# What a caller can learn about a function value: the shape of the function
+# object, never its registers. `code` is the VM's internal compiled-code
+# index; the rest describe the JS function itself.
+pub struct ClosureInfo
+    kind: FunctionKind
+    env: Option<i64>
+    home_object: Option<Handle>
+    strict: bool
+    arity: i64
+    this: Value
+    code: i64
+
+# One object-table slot's function payload. The generation ties it to the
+# handle the heap issued, so a reused slot cannot resolve an old value.
+struct ClosureEntry
+    generation: i64
+    closure: Option<Closure>
+
+# The heap bytes a function object is charged: its payload lives in a
+# FunctionTable, but the heap cap counts it.
+pub fn function_object_bytes() -> i64
+    sizeof(Closure)
+
+# Why a FunctionTable could not record a function.
+pub enum TableError
+    OutOfMemory                 # the code or the side table could not grow
+
+# The compiled code a VM runs, and the function payload of every heap slot
+# that holds a function object.
+pub struct FunctionTable
+    codes: Vec<Function>        # indexed by Closure.code and the VM's frames
+    entries: Vec<ClosureEntry>  # indexed by heap slot
+
+impl FunctionTable
+    # A table with no code and no functions.
+    pub fn new() -> FunctionTable
+        FunctionTable { codes: vec_new<Function>(), entries: vec_new<ClosureEntry>() }
+
+    # Record `def` as the function object `h` names, taking its code. Fails
+    # with OutOfMemory when a table cannot grow; nothing is recorded then.
+    pub fn record(self: @&FunctionTable, h: Handle, def: FunctionDef) -> Result<(), TableError>
+        let env: Option<i64> = def.env
+        let home: Option<Handle> = def.home_object
+        let kind: FunctionKind = def.kind
+        let strict: bool = def.strict
+        let captured: Value = def.this
+        let at: i64 = h.index()
+        while self.entries.len <= at
+            if not self.entries.push(ClosureEntry { generation: 0, closure: None })
+                return Err(TableError.OutOfMemory)
+        let code: i64 = self.codes.len
+        if not self.codes.push(def.code)
+            return Err(TableError.OutOfMemory)
+        self.entries.set(at, ClosureEntry {
+            generation: h.generation(),
+            closure: Some(Closure {
+                code: code,
+                env: env,
+                home_object: home,
+                kind: kind,
+                strict: strict,
+                this: captured
+            })
+        })
+        Ok(())
+
+    # What `value` is, when it is a function; None for every other value and
+    # for a handle whose slot has been reused.
+    pub fn resolve(self: @FunctionTable, value: Value) -> Option<ClosureInfo>
+        let h: Handle = match value.handle()
+            Some(handle) => handle
+            None => return None
+        let closure: Closure = match closure_at(self, h)
+            Some(c) => c
+            None => return None
+        if closure.code < 0 or closure.code >= self.codes.len
+            return None
+        Some(ClosureInfo {
+            kind: closure.kind,
+            env: closure.env,
+            home_object: closure.home_object,
+            strict: closure.strict,
+            arity: self.codes[closure.code].frame.arity,
+            this: closure.this,
+            code: closure.code
+        })
+
+# A function value references its home object and its captured `this`; no
+# other heap reference exists until the object model lands.
+impl Trace for FunctionTable
+    fn trace(self: @&FunctionTable, h: Handle, store: @&Heap, gray: @&Vec<Handle>)
+        let closure: Closure = match closure_at(self, h)
+            Some(c) => c
+            None => return
+        match closure.home_object
+            Some(home) => enqueue(store, gray, home)
+            None => pass
+        match closure.this.handle()
+            Some(captured) => enqueue(store, gray, captured)
+            None => pass
+
+# The function payload `h` names, when its slot still holds that function.
+fn closure_at(table: @FunctionTable, h: Handle) -> Option<Closure>
+    let at: i64 = h.index()
+    if at < 0 or at >= table.entries.len
+        return None
+    let entry: ClosureEntry = table.entries[at]
+    if entry.generation != h.generation()
+        return None
+    entry.closure
