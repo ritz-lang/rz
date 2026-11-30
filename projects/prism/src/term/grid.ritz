@@ -4,10 +4,17 @@
 # edits the rows it is told to. term/screen.ritz applies a terminal's
 # semantics and asks the grid to move or erase cells.
 
-import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
 import ritzlib.strview { StrView }
 
 import term.cell { Cell }
+
+# Lines of scrollback the primary screen keeps. Pushing a line into a full
+# ring evicts the oldest. A line is `cols` cells; at 80 columns the full ring
+# is about 3 MiB (a Cell is a character, two colour specs and an attribute
+# byte), and the Vec grows as lines arrive, so a short session pays only for
+# what it uses. The alternate screen has no history.
+pub const HISTORY_CAP: i64 = 1000
 
 # cols by rows cells, row-major, every one blank.
 pub struct Grid
@@ -150,17 +157,115 @@ impl Grid
         for r in top..top + count
             self.erase(r, 0, self.cols)
 
+    # A cols-by-rows copy of this grid, taking row 0 from `src_top`; rows
+    # with no source are blank. A shrink therefore keeps the rows the caller
+    # names, and a grow leaves the new bottom rows blank.
+    pub fn resized(self: @Grid, cols: i64, rows: i64, src_top: i64) -> Grid
+        let c: i64 = if cols < 1 then 1 else cols
+        let r: i64 = if rows < 1 then 1 else rows
+        var next: Grid = Grid.new(c, r)
+        for row in 0..r
+            let src: i64 = src_top + row
+            if src >= 0 and src < self.rows
+                let n: i64 = if c < self.cols then c else self.cols
+                for col in 0..n
+                    next.set(row, col, self.get(src, col))
+        next
+
+# The primary screen's scrollback: the lines pushed off its top, oldest
+# first, in a ring of `cap` lines. A line's absolute index only grows, so a
+# viewport anchored to one does not move as new output arrives.
+pub struct History
+    cols: i64
+    cap: i64
+    cells: Vec<Cell>       # cap rows of cols cells, row index = line % cap
+    len: i64               # lines stored, up to cap
+    total: i64             # lines ever pushed; the oldest stored is total - len
+
+impl History
+    # An empty ring of `cap` lines, each `cols` cells wide.
+    pub fn new(cols: i64, cap: i64) -> History
+        let c: i64 = if cols < 1 then 1 else cols
+        let k: i64 = if cap < 0 then 0 else cap
+        History { cols: c, cap: k, cells: vec_new<Cell>(), len: 0, total: 0 }
+
+    # The fixed line cap.
+    pub fn cap(self: @History) -> i64
+        self.cap
+
+    # The lines stored now.
+    pub fn len(self: @History) -> i64
+        self.len
+
+    # Every line ever pushed; the oldest stored line has this less len.
+    pub fn total(self: @History) -> i64
+        self.total
+
+    # Push row `row` of `grid` as the newest line, evicting the oldest when
+    # the ring is full.
+    fn push_row(self: @&History, grid: @Grid, row: i64)
+        if self.cap <= 0
+            return
+        let base: i64 = (self.total % self.cap) * self.cols
+        reserve_cells(@&self.cells, base + self.cols)
+        for col in 0..self.cols
+            self.cells.set(base + col, grid.get(row, col))
+        self.total += 1
+        if self.len < self.cap
+            self.len += 1
+
+    # The cell at (line, col), line 0 the oldest stored, or a blank outside.
+    pub fn cell_at(self: @History, line: i64, col: i64) -> Cell
+        if line < 0 or line >= self.len or col < 0 or col >= self.cols
+            return Cell.blank()
+        let absolute: i64 = self.total - self.len + line
+        self.cells.get((absolute % self.cap) * self.cols + col)
+
+    # Forget every line.
+    pub fn clear(self: @&History)
+        self.cells.clear()
+        self.len = 0
+        self.total = 0
+
+    # Widen or narrow every stored line to `cols`, keeping its leading cells.
+    pub fn resize(self: @&History, cols: i64)
+        let c: i64 = if cols < 1 then 1 else cols
+        if c == self.cols
+            return
+        var next: Vec<Cell> = vec_new<Cell>()
+        reserve_cells(@&next, self.len * c)
+        let keep: i64 = if c < self.cols then c else self.cols
+        for line in 0..self.len
+            let absolute: i64 = self.total - self.len + line
+            let from: i64 = (absolute % self.cap) * self.cols
+            let to: i64 = (absolute % self.cap) * c
+            for col in 0..keep
+                next.set(to + col, self.cells.get(from + col))
+        self.cols = c
+        self.cells = next
+
+# Push blank cells until `cells` holds `n`.
+fn reserve_cells(cells: @&Vec<Cell>, n: i64)
+    while cells.len() < n
+        let _pushed: bool = cells.push(Cell.blank())
+
 # The two screens a terminal switches between: the shell's and the one a
 # full-screen program paints on.
 pub struct Screens
     primary: Grid
     alt: Grid
     showing_alt: bool
+    history: History
 
 impl Screens
     # A pair of cols-by-rows screens, the main one on show.
     pub fn new(cols: i64, rows: i64) -> Screens
-        Screens { primary: Grid.new(cols, rows), alt: Grid.new(cols, rows), showing_alt: false }
+        Screens {
+            primary: Grid.new(cols, rows),
+            alt: Grid.new(cols, rows),
+            showing_alt: false,
+            history: History.new(cols, HISTORY_CAP)
+        }
 
     # True while the alternate screen is on show.
     pub fn on_alt(self: @Screens) -> bool
@@ -203,3 +308,37 @@ impl Screens
     pub fn clear_both(self: @&Screens)
         self.primary.blank()
         self.alt.blank()
+
+    # The primary screen's scrollback.
+    pub fn history(self: @Screens) -> @History
+        @self.history
+
+    # The number of scrollback lines.
+    pub fn history_len(self: @Screens) -> i64
+        self.history.len()
+
+    # The fixed scrollback cap.
+    pub fn history_cap(self: @Screens) -> i64
+        self.history.cap()
+
+    # Every line ever pushed to the scrollback.
+    pub fn total(self: @Screens) -> i64
+        self.history.total()
+
+    # Push row `row` of the primary screen onto the scrollback.
+    pub fn push_history_row(self: @&Screens, row: i64)
+        self.history.push_row(@self.primary, row)
+
+    # Forget the scrollback.
+    pub fn clear_history(self: @&Screens)
+        self.history.clear()
+
+    # Resize both grids and the history. The primary takes its new rows from
+    # `primary_from` down, the alternate from its own top; each history line
+    # keeps its leading cells.
+    pub fn resize(self: @&Screens, cols: i64, rows: i64, primary_from: i64)
+        let new_primary: Grid = self.primary.resized(cols, rows, primary_from)
+        self.primary = new_primary
+        let new_alt: Grid = self.alt.resized(cols, rows, 0)
+        self.alt = new_alt
+        self.history.resize(cols)
