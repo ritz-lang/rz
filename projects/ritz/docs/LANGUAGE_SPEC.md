@@ -7588,6 +7588,7 @@ The attributes are a closed set:
 |---|---|---|
 | `[[test]]` | `fn` | a test ([§17.1](#171-test-attribute)) |
 | `[[test_helper]]` | `fn` | may `assert`; a failure reports the calling test's line ([§17.1](#171-test-attribute)) |
+| `[[fuzz]]` | `fn` | a fuzz target: one `[u8]` input, an integer or nothing ([§17.1](#171-test-attribute)) |
 | `[[target_os = "<os>"]]` | `fn`, `struct`, `const` | the item exists only when compiling for `<os>` ([§17.2](#172-target-attribute)) |
 | `[[target_arch = "<arch>"]]` | `fn`, `struct`, `const` | the item exists only when compiling for `<arch>` ([§17.2](#172-target-attribute)) |
 | `[[packed]]` | `struct` | no padding; alignment 1 ([§17.4](#174-packed-structs)) |
@@ -7707,6 +7708,34 @@ with its result, and `--json` includes it, so a test's output cannot corrupt
 the report. The binary exits 0 if every selected test passed and 1 otherwise.
 The runner's own symbols are linked privately, so a program may define names
 the runner also uses.
+
+**Fuzz targets and the fuzz table.** A function carrying `[[fuzz]]` is a fuzz
+target (AGAST #5230). It takes exactly one parameter, a `[u8]` input, and
+returns an integer type or nothing; any other signature is a compile error in
+fuzz mode, and a `[[fuzz]]` function is an ordinary function otherwise.
+
+```ritz
+[[fuzz]]
+fn fuzz_json_parse(input: [u8]) -> i32
+    if input.len == 0
+        return 0
+    0
+```
+
+In fuzz mode (ritz0 `--fuzz-table`) the compiler omits the file's `main`, and
+emits the file's fuzz table in source order:
+
+| Symbol | Type | Meaning |
+|---|---|---|
+| `__ritz_fuzzes` | `[N]{ name: StrView, run: fn([u8]) -> i32 }` | one entry per `[[fuzz]]` function |
+| `__ritz_fuzzes_count` | `i64` | N |
+| `__ritz_fuzz_table` | `fn(count: *i64) -> *{ StrView, fn([u8]) -> i32 }` | stores N, returns the first entry |
+
+As in the test table, `name` is the function's name, NUL-terminated, and the
+accessor exists because Ritz has no `extern` data declarations. A fuzz binary
+links the file in fuzz mode with ritzunit's fuzz driver as its `main`; the
+driver runs each entry in a forked child and treats a non-zero result, a
+signal, a deadline overrun or the memory cap as a finding.
 
 ### 17.2 Target Attribute
 

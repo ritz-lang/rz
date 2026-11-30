@@ -14,7 +14,8 @@ import bounded_run
 import manifest
 from build_pipeline import (EXIT_SETUP, RITZ0, ROOT, build_package, compile_binary,
                             get_build_cache, get_output_dir, invoked_package_path)
-from build_testrun import run_test_sh, run_tests, test_run_dir, unit_file, unit_plan
+from build_testrun import (run_test_sh, run_tests, test_run_dir, unit_file,
+                           unit_fuzz, unit_plan)
 from manifest import (StrayTestsDirError, find_all_packages, find_package_at, find_package_by_name_or_path,
                       find_packages, get_build_profile, plan_binaries)
 
@@ -136,11 +137,12 @@ def cmd_build(args):
 def _test_unit_mode(args) -> Optional[str]:
     modes = [m for m, v in (("plan", getattr(args, "unit_plan", None)),
                             ("file", getattr(args, "unit_file", None)),
-                            ("test-sh", getattr(args, "unit_test_sh", False)))
+                            ("test-sh", getattr(args, "unit_test_sh", False)),
+                            ("fuzz", getattr(args, "unit_fuzz", False)))
              if v]
     if len(modes) > 1:
-        sys.exit("build.py test: --unit-plan, --unit-file and --unit-test-sh "
-                 "are mutually exclusive")
+        sys.exit("build.py test: --unit-plan, --unit-file, --unit-test-sh and "
+                 "--unit-fuzz are mutually exclusive")
     if modes == ["file"] and not getattr(args, "unit_result", None):
         sys.exit("build.py test: --unit-file needs --unit-result PATH")
     return modes[0] if modes else None
@@ -205,6 +207,8 @@ def cmd_test(args):
         if unit == "file":
             return unit_file(run_dir(pkg_dir, config, invoked_as), Path(args.unit_file),
                              Path(args.unit_result), compiler, use_cache=use_cache)
+        if unit == "fuzz":
+            return unit_fuzz(pkg_dir, compiler)
         return 0 if run_test_sh(run_dir(pkg_dir, config, invoked_as)) else 1
 
     all_passed = True
@@ -449,6 +453,8 @@ def main():
     test_parser.add_argument("--unit-result", metavar="PATH",
                              help=argparse.SUPPRESS)
     test_parser.add_argument("--unit-test-sh", action="store_true",
+                             help=argparse.SUPPRESS)
+    test_parser.add_argument("--unit-fuzz", action="store_true",
                              help=argparse.SUPPRESS)
 
     # run

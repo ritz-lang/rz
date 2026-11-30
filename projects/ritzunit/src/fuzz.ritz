@@ -1,0 +1,415 @@
+# ritzunit/src/fuzz.ritz - the driver behind `rz fuzz`.
+#
+# A fuzz binary is a `[[fuzz]]` target file compiled in fuzz mode (ritz0
+# --fuzz-table), linked with this driver as its `main`. The compiler emits
+# the target table; this module runs each target over a deterministic,
+# seeded mutation campaign, in a forked child per execution.
+#
+# A child that exits non-zero, dies by a signal, or outlives its deadline is
+# a finding: it is written to the crashes directory and delta-minimised with
+# the same child isolation. `--replay` runs every corpus and crash file
+# instead, with no mutation, which is what `./rz test` does.
+#
+# The corpus and crash directories, the seed and every limit are explicit
+# arguments; nothing here reads the clock or the environment to decide what
+# to run, so a campaign replays exactly from its printed seed.
+
+import ritzlib.io
+import ritzlib.option { Option }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.string { String, string_from_hex }
+import ritzlib.strview { StrView }
+import ritzlib.errno { Errno }
+import ritzlib.fs { read_file, write_file, mkdir, list_dir, path_join, file_size }
+import ritzlib.time { now_unix_ms }
+import ritzunit.fuzz_isolation { Outcome, Isolator, isolator_new }
+import ritzunit.fuzz_mutate { Rng, rng_new, dict_line_decode, minimise,
+                              Probe, MAX_INPUT }
+import ritzunit.fuzz_options { FuzzOptions, ParseResult, parse_args, EXIT_USAGE }
+
+# ============================================================================
+# The compiler-emitted target table
+# ============================================================================
+
+# One `[[fuzz]]` function: its name, and the run to call with the input.
+pub struct FuzzEntry
+    name: StrView
+    run: fn([u8]) -> i32
+
+# The table itself, `__ritz_fuzz_table`, is defined by the target file's
+# fuzz-mode compile. fuzz_main.ritz declares it: a declaration here would
+# collide with that definition in any file importing the driver.
+
+# ============================================================================
+# Limits and defaults
+# ============================================================================
+
+# The campaign keeps a pool of generated inputs to mutate from, so later
+# generations compound earlier ones. Both caps keep one campaign's memory
+# bounded whatever the inputs look like.
+const MAX_POOL: i64 = 4096
+const MAX_POOL_BYTES: i64 = 16 * 1024 * 1024
+
+# One mutation in this many is kept in the pool. Coverage-guided fuzzing is
+# out of scope: it needs edge counters in the compiler.
+const KEEP_ONE_IN: i64 = 8
+
+const EXIT_OK: i32 = 0
+const EXIT_FINDING: i32 = 1
+
+# ============================================================================
+# Dictionary and corpus files
+# ============================================================================
+
+# One file's bytes as an input, or None after reporting why it was refused.
+# A file over MAX_INPUT is not one mutation could have produced.
+fn load_input_file(path: StrView) -> Option<Vec<u8>>
+    match file_size(path)
+        Ok(size) =>
+            if size > MAX_INPUT
+                eprints("fuzz: ")
+                eprints(path)
+                eprints(": larger than MAX_INPUT, refused\n")
+                return None
+        Err(_) => pass
+    match read_file(path)
+        Ok(text) =>
+            var bytes: Vec<u8> = vec_new<u8>()
+            bytes.push_view(text.as_view())
+            Some(bytes)
+        Err(_) =>
+            eprints("fuzz: cannot read ")
+            eprints(path)
+            eprints("\n")
+            None
+
+# Append one file's bytes to `pool`; false if it was refused or memory ran
+# out.
+fn append_input_file(path: StrView, pool: @&Vec<Vec<u8>>) -> bool
+    match load_input_file(path)
+        Some(bytes) => pool.push(bytes)
+        None => false
+
+# Every regular file in `dir` as an input. A missing directory is an empty
+# corpus; None means a file or the directory itself could not be read.
+fn load_corpus(dir: StrView) -> Option<Vec<Vec<u8>>>
+    var pool: Vec<Vec<u8>> = vec_new<Vec<u8>>()
+    match list_dir(dir)
+        Ok(names) =>
+            for i in 0..names.len()
+                let name: @String = @names[i]
+                let path: String = path_join(dir, name.as_view())
+                if not append_input_file(path.as_view(), @&pool)
+                    return None
+            Some(pool)
+        Err(e) =>
+            match e
+                NoEnt => Some(pool)
+                _ => list_failed(dir, e)
+
+# Report a corpus directory that exists but cannot be listed, and fail the
+# campaign: an empty corpus would silently fuzz nothing.
+fn list_failed(dir: StrView, e: Errno) -> Option<Vec<Vec<u8>>>
+    eprints("fuzz: cannot list ")
+    eprints(dir)
+    eprints(": ")
+    eprints(e.message())
+    eprints("\n")
+    None
+
+# Decode each line of the dictionary file into `dict`. Blank lines and lines
+# starting with '#' are comments; a malformed line is skipped.
+fn load_dictionary(path: StrView, dict: @&Vec<Vec<u8>>)
+    let text: String = match read_file(path)
+        Ok(t) => t
+        Err(_) => return
+    var start: i64 = 0
+    var i: i64 = 0
+    let view: StrView = text.as_view()
+    while i <= view.len
+        let at_end: bool = i == view.len
+        if at_end or view.get(i) == 10
+            let line: StrView = view.slice(start, i)
+            if line.len > 0 and line.get(0) != 35
+                let token: Vec<u8> = dict_line_decode(line)
+                if token.len() > 0
+                    dict.push(token)
+            start = i + 1
+        i = i + 1
+
+# ============================================================================
+# Findings on disk
+# ============================================================================
+
+# FNV-1a: a stable name for an input's contents. Two equal inputs share a
+# name, so a replay finding overwrites its crash file instead of piling up
+# duplicates.
+fn fnv1a(bytes: Span<u8>) -> u64
+    var h: u64 = 0xcbf29ce484222325
+    for i in 0..bytes.len
+        h = h ^ (bytes.get(i) as u64)
+        h = h *% 0x100000001b3
+    h
+
+fn finding_name(bytes: Span<u8>) -> String
+    var name: String = string_from_hex(fnv1a(bytes))
+    name.push_str(".bin")
+    name
+
+fn ensure_dir(path: StrView)
+    match mkdir(path, 493)
+        Ok(_) => pass
+        Err(e) =>
+            match e
+                Exist => pass
+                _ =>
+                    eprints("fuzz: cannot create ")
+                    eprints(path)
+                    eprints("\n")
+
+fn save_finding(dir: StrView, bytes: @Vec<u8>) -> Option<String>
+    let name: String = finding_name(span_from_vec(bytes))
+    let path: String = path_join(dir, name.as_view())
+    match write_file(path.as_view(), bytes.as_view())
+        Ok(_) => Some(path)
+        Err(_) =>
+            eprints("fuzz: cannot write a finding to ")
+            eprints(dir)
+            eprints("\n")
+            None
+
+# ============================================================================
+# Minimisation: a Probe that runs the target in isolation again
+# ============================================================================
+
+struct TargetProbe
+    iso: Isolator
+    run: fn([u8]) -> i32
+
+impl Probe for TargetProbe
+    fn reproduces(self: @TargetProbe, input: [u8]) -> bool
+        var bytes: Vec<u8> = vec_new<u8>()
+        bytes.push_span(input)
+        let outcome: Outcome = self.iso.run(self.run, @bytes)
+        outcome.is_finding()
+
+# ============================================================================
+# The campaign
+# ============================================================================
+
+# Print one finding, its minimised size, and where it was saved.
+fn report_finding(name: StrView, outcome: @Outcome, bytes: @Vec<u8>,
+                  saved: Option<String>)
+    eprints("fuzz: ")
+    eprints(name)
+    eprints(": ")
+    eprints(outcome.name())
+    eprints(" on ")
+    eprint_int(bytes.len())
+    eprints(" bytes")
+    match saved
+        Some(path) =>
+            eprints(", saved ")
+            eprints(path.as_view())
+        None => pass
+    eprints("\n")
+
+# Minimise a finding with the same isolation, save it, and report it. An
+# input the minimiser cannot shrink further is saved as it was found.
+fn save_and_report(entry: @FuzzEntry, opts: @FuzzOptions, iso: @Isolator,
+                   current: @Vec<u8>, outcome: @Outcome)
+    let probe: TargetProbe = TargetProbe { iso: *iso, run: entry.run }
+    let small: Vec<u8> = minimise(current, @probe)
+    if small.len() == 0
+        report_and_save(entry.name, opts, current, outcome)
+    else
+        report_and_save(entry.name, opts, @small, outcome)
+
+fn report_and_save(name: StrView, opts: @FuzzOptions, bytes: @Vec<u8>,
+                   outcome: @Outcome)
+    match opts.crashes
+        Some(dir) => report_finding(name, outcome, bytes, save_finding(dir, bytes))
+        None => report_finding(name, outcome, bytes, None)
+
+# Run `runs` mutations of one target; EXIT_OK, or EXIT_FINDING when the
+# corpus itself could not be loaded.
+fn campaign(entry: @FuzzEntry, opts: @FuzzOptions, iso: @Isolator,
+            seed: i64, runs: i64) -> i32
+    var dict: Vec<Vec<u8>> = vec_new<Vec<u8>>()
+    match opts.dict
+        Some(path) => load_dictionary(path, @&dict)
+        None => pass
+    var pool: Vec<Vec<u8>> = vec_new<Vec<u8>>()
+    var ok: i32 = 1
+    match opts.corpus
+        Some(dir) =>
+            match load_corpus(dir)
+                Some(loaded) => pool = loaded
+                None => ok = 0
+        None => pass
+    if pool.len() == 0
+        # A campaign with no seed starts from the empty input; insertion
+        # builds the first structure.
+        pool.push(vec_new<u8>())
+    match opts.crashes
+        Some(dir) => ensure_dir(dir)
+        None => pass
+    if not opts.quiet
+        print("fuzz: {entry.name}: seed {seed}, {runs} execution(s)\n")
+
+    var rng: Rng = rng_new(seed as u64)
+    var current: Vec<u8> = vec_new<u8>()
+    # Bytes of generated inputs added to the pool; the corpus is the user's
+    # own budget (each file is capped at MAX_INPUT when it is loaded).
+    var pool_bytes: i64 = 0
+    var findings: i64 = 0
+    var hashes: Vec<u64> = vec_new<u64>()
+    let start_ms: i64 = now_unix_ms()
+    var done: i64 = 0
+    while done < runs
+        if opts.budget_ms > 0 and now_unix_ms() - start_ms >= opts.budget_ms
+            break
+        let base: Vec<u8> = copy_at(@pool, rng.below(pool.len()))
+        rng.mutate(@dict, @base, @&current)
+        let outcome: Outcome = iso.run(entry.run, @current)
+        if outcome.is_finding()
+            let h: u64 = fnv1a(span_from_vec(@current))
+            if not hash_seen(@hashes, h)
+                hashes.push(h)
+                findings = findings + 1
+                save_and_report(entry, opts, iso, @current, @outcome)
+        else if rng.below(KEEP_ONE_IN) == 0
+            if pool.len() < MAX_POOL and pool_bytes + current.len() <= MAX_POOL_BYTES
+                let keep: Vec<u8> = current.slice(0, current.len())
+                if pool.push(keep)
+                    pool_bytes = pool_bytes + current.len()
+        done = done + 1
+
+    let elapsed: i64 = now_unix_ms() - start_ms
+    if not opts.quiet or findings > 0
+        print("fuzz: {entry.name}: {done} execution(s), {findings} finding(s), {elapsed} ms\n")
+    if ok == 0
+        return EXIT_FINDING
+    EXIT_OK
+
+# A copy of pool[index]: the borrow ends here, so the caller may still push
+# to the pool while it mutates the copy.
+fn copy_at(pool: @Vec<Vec<u8>>, index: i64) -> Vec<u8>
+    let item: @Vec<u8> = @pool[index]
+    item.slice(0, item.len())
+
+fn hash_seen(hashes: @Vec<u64>, h: u64) -> bool
+    for i in 0..hashes.len()
+        if hashes.get(i) == h
+            return true
+    false
+
+# ============================================================================
+# Replay: every corpus and crash file, no mutation
+# ============================================================================
+
+struct ReplayCounts
+    ran: i64
+    findings: i64
+
+enum ReplayOutcome
+    Replayed
+    Skipped
+    Broken
+
+# One stored input through one target. A file the driver cannot read is a
+# failure: the corpus is part of the test.
+fn replay_file(entry: @FuzzEntry, path: StrView, iso: @Isolator) -> ReplayOutcome
+    match read_file(path)
+        Ok(text) =>
+            if text.len() > MAX_INPUT
+                eprints("fuzz: ")
+                eprints(entry.name)
+                eprints(": corpus file over MAX_INPUT, refused\n")
+                return Broken
+            var bytes: Vec<u8> = vec_new<u8>()
+            bytes.push_view(text.as_view())
+            let outcome: Outcome = iso.run(entry.run, @bytes)
+            if outcome.is_finding()
+                report_finding(entry.name, @outcome, @bytes, None)
+                return Broken
+            Replayed
+        Err(_) =>
+            eprints("fuzz: cannot read ")
+            eprints(path)
+            eprints("\n")
+            Broken
+
+fn replay_entry(entry: @FuzzEntry, dir: StrView, name: @String,
+                iso: @Isolator, counts: @&ReplayCounts)
+    let path: String = path_join(dir, name.as_view())
+    match replay_file(entry, path.as_view(), iso)
+        Replayed => counts.ran = counts.ran + 1
+        Skipped => pass
+        Broken =>
+            counts.ran = counts.ran + 1
+            counts.findings = counts.findings + 1
+
+fn replay_dir(entry: @FuzzEntry, dir: StrView, iso: @Isolator,
+              counts: @&ReplayCounts)
+    match list_dir(dir)
+        Ok(names) =>
+            for i in 0..names.len()
+                replay_entry(entry, dir, @names[i], iso, counts)
+        Err(e) =>
+            match e
+                NoEnt => pass
+                _ =>
+                    eprints("fuzz: cannot read the directory ")
+                    eprints(dir)
+                    eprints("\n")
+                    counts.findings = counts.findings + 1
+
+# Every corpus and crash file of one target.
+fn replay_target(entry: @FuzzEntry, opts: @FuzzOptions, iso: @Isolator,
+                 counts: @&ReplayCounts)
+    match opts.corpus
+        Some(dir) => replay_dir(entry, dir, iso, counts)
+        None => pass
+    match opts.crashes
+        Some(dir) => replay_dir(entry, dir, iso, counts)
+        None => pass
+
+# ============================================================================
+# Entry point
+# ============================================================================
+
+# The driver's entry point. `entries` points into the compiler-emitted table,
+# which is mapped for the whole program; the count is its length. Not `main`
+# itself, so a target file importing this module does not define `main`.
+# standard-exempt: raw-ptr-param, ptr-len-param: the table ABI (a [N]T has no
+# length of its own, so its count is passed beside its base)
+pub fn fuzz_main(all: Span<StrView>, entries: *FuzzEntry, count: i64) -> i32
+    let opts: FuzzOptions = match parse_args(all)
+        ParseResult.Help => return EXIT_OK
+        ParseResult.Usage => return EXIT_USAGE
+        ParseResult.Run(o) => o
+
+    var seed: i64 = opts.seed
+    if seed == 0
+        seed = now_unix_ms()
+    var iso: Isolator = isolator_new(opts.timeout_ms, opts.mem_bytes)
+    var status: i32 = EXIT_OK
+    if opts.replay
+        var counts: ReplayCounts = ReplayCounts { ran: 0, findings: 0 }
+        for t in 0..count
+            replay_target(@entries[t], @opts, @iso, @&counts)
+        print("fuzz: replayed {counts.ran} input(s), {counts.findings} finding(s)\n")
+        if counts.findings > 0
+            status = EXIT_FINDING
+    else
+        for t in 0..count
+            let entry: @FuzzEntry = @entries[t]
+            # Each target gets its own deterministic seed, `--runs` each.
+            let target_seed: i64 = seed + t
+            let r: i32 = campaign(entry, @opts, @iso, target_seed, opts.runs)
+            if r != EXIT_OK
+                status = r
+    iso.close()
+    status

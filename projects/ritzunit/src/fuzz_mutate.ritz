@@ -1,0 +1,249 @@
+# ritzunit/src/fuzz_mutate.ritz - deterministic seeded mutations.
+#
+# A campaign replays exactly from its seed: the same sequence of mutations
+# rebuilds the input that found a finding. Every generated input is capped at
+# MAX_INPUT, so one corrupt length cannot ask for unbounded memory.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.span { Span, span_empty, span_from_vec }
+import ritzlib.strview { StrView }
+
+# The largest input a mutation may produce. It matches the parsers' own caps:
+# a length read from the input must never size an allocation beyond this.
+pub const MAX_INPUT: i64 = 65536
+
+# Bytes a parser treats as a boundary or a length. Writing them at a random
+# place is what turns a well-formed seed into a truncated or oversized one.
+const INTERESTING_BYTES: [16]u8 = [
+    0x00, 0x01, 0x7F, 0x80, 0xFF, 0x20, 0x09, 0x0A,
+    0x0D, 0x22, 0x27, 0x2C, 0x3A, 0x5B, 0x7B, 0x30,
+]
+
+# Values written as a little-endian 2, 4 or 8 byte integer: a count, an
+# offset or a length, the fields whose bounds checks must hold.
+const INTERESTING_WORDS: [10]u64 = [
+    0, 1, 2, 3, 0x7F, 0x80, 0xFF, 0x100, 0xFFFF, 0xFFFFFFFF,
+]
+
+# ============================================================================
+# Seeded PRNG
+# ============================================================================
+
+# xorshift64: three shifts and xor, no multiplication, so it cannot trap on
+# overflow. The state is never 0 after rng_new, and xorshift never reaches 0
+# from a non-zero state.
+pub struct Rng
+    state: u64
+
+pub fn rng_new(seed: u64) -> Rng
+    if seed == 0
+        return Rng { state: 0x9E3779B97F4A7C15 }
+    Rng { state: seed }
+
+impl Rng
+    # The next pseudo-random value.
+    pub fn next(self: @&Rng) -> u64
+        var x: u64 = self.state
+        x = x ^ (x << 13)
+        x = x ^ (x >> 7)
+        x = x ^ (x << 17)
+        self.state = x
+        x
+
+    # A value in 0..n; 0 when n is not positive.
+    pub fn below(self: @&Rng, n: i64) -> i64
+        if n <= 0
+            return 0
+        (self.next() % (n as u64)) as i64
+
+    # A fresh mutation of `base`: one to four operations, written to `out`.
+    # `out` is cleared first, so the caller may reuse one buffer.
+    pub fn mutate(self: @&Rng, dict: @Vec<Vec<u8>>, base: @Vec<u8>, out: @&Vec<u8>)
+        out.clear()
+        out.push_bytes(base.as_ptr(), base.len())
+        let rounds: i64 = 1 + self.below(3)
+        for _ in 0..rounds
+            one_mutation(self, dict, out, self.below(7))
+
+# ============================================================================
+# Dictionary tokens
+# ============================================================================
+
+# A hex digit's value, or -1. Dictionary lines, not fuzzed input, use this.
+fn hex_value(c: u8) -> i64
+    if c >= 48 and c <= 57
+        return (c - 48) as i64
+    if c >= 97 and c <= 102
+        return (c - 97 + 10) as i64
+    if c >= 65 and c <= 70
+        return (c - 65 + 10) as i64
+    -1
+
+# Decode one dictionary line into its bytes. `\n`, `\t`, `\r`, `\0`, `\e`,
+# `\\` and `\xNN` are escapes; anything else is itself. A malformed escape
+# makes the whole line an empty token, which the loader skips.
+pub fn dict_line_decode(line: StrView) -> Vec<u8>
+    var out: Vec<u8> = vec_new<u8>()
+    var i: i64 = 0
+    while i < line.len
+        let c: u8 = line.get(i)
+        if c != 92
+            out.push(c)
+            i = i + 1
+            continue
+        if i + 1 >= line.len
+            return vec_new<u8>()
+        let e: u8 = line.get(i + 1)
+        var step: i64 = 2
+        if e == 110
+            out.push(10)
+        else if e == 116
+            out.push(9)
+        else if e == 114
+            out.push(13)
+        else if e == 48
+            out.push(0)
+        else if e == 101
+            out.push(27)
+        else if e == 92
+            out.push(92)
+        else if e == 120
+            if i + 3 >= line.len
+                return vec_new<u8>()
+            let hi: i64 = hex_value(line.get(i + 2))
+            let lo: i64 = hex_value(line.get(i + 3))
+            if hi < 0 or lo < 0
+                return vec_new<u8>()
+            out.push((hi * 16 + lo) as u8)
+            step = 4
+        else
+            return vec_new<u8>()
+        i = i + step
+    out
+
+# ============================================================================
+# Mutation
+# ============================================================================
+
+# Replace dst[start, end) with `data`. The new value must fit MAX_INPUT; the
+# caller checks before it calls. False only if memory ran out.
+fn replace_range(dst: @&Vec<u8>, start: i64, end: i64, data: Span<u8>) -> bool
+    let head: Vec<u8> = dst.slice(0, start)
+    let tail: Vec<u8> = dst.slice(end, dst.len())
+    dst.clear()
+    if not dst.push_bytes(head.as_ptr(), head.len())
+        return false
+    if not dst.push_span(data)
+        return false
+    dst.push_bytes(tail.as_ptr(), tail.len())
+
+# Insert `data` at `at`, unless the result would exceed MAX_INPUT.
+fn insert_at(dst: @&Vec<u8>, at: i64, data: Span<u8>) -> bool
+    if dst.len() + data.len > MAX_INPUT
+        return false
+    replace_range(dst, at, at, data)
+
+# Delete dst[start, start + n).
+fn delete_range(dst: @&Vec<u8>, start: i64, n: i64)
+    replace_range(dst, start, start + n, span_empty<u8>())
+
+# One mutation at a random `op` of a `Rng`.
+fn one_mutation(rng: @&Rng, dict: @Vec<Vec<u8>>, dst: @&Vec<u8>, op: i64)
+    if op == 0
+        # Flip one bit of one byte.
+        if dst.len() > 0
+            let at: i64 = rng.below(dst.len())
+            let bit: u8 = ((1 << rng.below(8)) as u8)
+            dst.set(at, dst.get(at) ^ bit)
+    else if op == 1
+        # A boundary byte.
+        if dst.len() > 0
+            let at: i64 = rng.below(dst.len())
+            dst.set(at, INTERESTING_BYTES[rng.below(16)])
+    else if op == 2
+        # Insert a dictionary token, or random bytes when the dictionary is
+        # empty (or the coin says so).
+        let at: i64 = rng.below(dst.len() + 1)
+        if dict.len() > 0 and rng.below(2) == 0
+            let tok: @Vec<u8> = @dict[rng.below(dict.len())]
+            insert_at(dst, at, span_from_vec(tok))
+        else
+            var bytes: Vec<u8> = vec_new<u8>()
+            let n: i64 = 1 + rng.below(8)
+            for _ in 0..n
+                bytes.push(rng.below(256) as u8)
+            insert_at(dst, at, span_from_vec(@bytes))
+    else if op == 3
+        # Delete a range.
+        if dst.len() > 1
+            let at: i64 = rng.below(dst.len())
+            let n: i64 = 1 + rng.below(dst.len() - at)
+            delete_range(dst, at, n)
+    else if op == 4
+        # Duplicate a range somewhere else: a repeated field or a doubled
+        # nesting level.
+        if dst.len() > 0
+            let at: i64 = rng.below(dst.len())
+            let n: i64 = 1 + rng.below(dst.len() - at)
+            let chunk: Vec<u8> = dst.slice(at, at + n)
+            insert_at(dst, rng.below(dst.len() + 1), span_from_vec(@chunk))
+    else if op == 5
+        # Overwrite an interesting integer, little-endian.
+        var width: i64 = 2
+        let pick: i64 = rng.below(3)
+        if pick == 1
+            width = 4
+        else if pick == 2
+            width = 8
+        if dst.len() >= width
+            let at: i64 = rng.below(dst.len() - width + 1)
+            let word: u64 = INTERESTING_WORDS[rng.below(10)]
+            for k in 0..width
+                dst.set(at + k, ((word >> ((k * 8) as u64)) & 0xFF) as u8)
+    else
+        # Swap two bytes.
+        if dst.len() > 1
+            let i: i64 = rng.below(dst.len())
+            let j: i64 = rng.below(dst.len())
+            let a: u8 = dst.get(i)
+            let b: u8 = dst.get(j)
+            dst.set(i, b)
+            dst.set(j, a)
+
+# ============================================================================
+# Minimisation
+# ============================================================================
+
+# What a minimiser asks of a candidate input: does it still reproduce the
+# finding? The driver implements it by running the target in a child and
+# classifying that child's exit; a test can answer from the bytes alone.
+pub trait Probe
+    fn reproduces(self: @Self, input: [u8]) -> bool
+
+# The input without dst[start, start + n).
+fn without(src: @Vec<u8>, start: i64, n: i64) -> Vec<u8>
+    var out: Vec<u8> = vec_new<u8>()
+    let head: Vec<u8> = src.slice(0, start)
+    let tail: Vec<u8> = src.slice(start + n, src.len())
+    out.push_bytes(head.as_ptr(), head.len())
+    out.push_bytes(tail.as_ptr(), tail.len())
+    out
+
+# The shortest input this delta-debug can find that still reproduces: remove
+# half, then a quarter, then single bytes, keeping each removal that does not
+# stop the finding. An input that does not reproduce returns empty.
+pub fn minimise<P: Probe>(input: @Vec<u8>, probe: @P) -> Vec<u8>
+    var best: Vec<u8> = input.slice(0, input.len())
+    if not probe.reproduces(span_from_vec(@best))
+        return vec_new<u8>()
+    var chunk: i64 = best.len() / 2
+    while chunk >= 1
+        var start: i64 = 0
+        while start + chunk <= best.len()
+            let candidate: Vec<u8> = without(@best, start, chunk)
+            if probe.reproduces(span_from_vec(@candidate))
+                best = candidate
+            else
+                start = start + chunk
+        chunk = chunk / 2
+    best

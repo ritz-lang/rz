@@ -1,0 +1,176 @@
+# test/test_fuzz.ritz - the deterministic mutator and minimiser:
+# same seed, same mutations; the minimiser keeps only what reproduces.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.strview { StrView }
+import ritzunit.fuzz_mutate { Rng, rng_new, dict_line_decode, minimise, Probe }
+import ritzunit.fuzz_isolation { Outcome, Isolator, isolator_new }
+
+fn bytes_of(text: StrView) -> Vec<u8>
+    var v: Vec<u8> = vec_new<u8>()
+    v.push_view(text)
+    v
+
+fn same_bytes(a: @Vec<u8>, b: @Vec<u8>) -> bool
+    if a.len() != b.len()
+        return false
+    for i in 0..a.len()
+        if a.get(i) != b.get(i)
+            return false
+    true
+
+# True when the input holds at least one 'A' (65): the behaviour minimise
+# must preserve.
+fn has_capital_a(input: [u8]) -> bool
+    for i in 0..input.len
+        if input.get(i) == 65
+            return true
+    false
+
+struct HasA
+    unused: i32
+
+impl Probe for HasA
+    fn reproduces(self: @HasA, input: [u8]) -> bool
+        has_capital_a(input)
+
+[[test]]
+fn test_rng_same_seed_same_sequence() -> i32
+    var a: Rng = rng_new(42)
+    var b: Rng = rng_new(42)
+    for _ in 0..64
+        assert a.next() == b.next()
+    0
+
+[[test]]
+fn test_rng_zero_seed_still_advances() -> i32
+    var r: Rng = rng_new(0)
+    let first: u64 = r.next()
+    assert r.next() != first, "a zero seed is a state, not a stuck RNG"
+    0
+
+[[test]]
+fn test_rng_below_stays_in_range() -> i32
+    var r: Rng = rng_new(9)
+    for n in 1..40
+        for _ in 0..8
+            let v: i64 = r.below(n)
+            assert v >= 0 and v < n
+    0
+
+[[test]]
+fn test_dict_line_decodes_escapes() -> i32
+    assert dict_line_decode("\\n").as_view().eq("\n")
+    assert dict_line_decode("\\t").as_view().eq("\t")
+    assert dict_line_decode("\\x41").as_view().eq("A")
+    assert dict_line_decode("\\\\").as_view().eq("\\")
+    assert dict_line_decode("plain").as_view().eq("plain")
+    0
+
+[[test]]
+fn test_dict_line_refuses_a_bad_escape() -> i32
+    assert dict_line_decode("\\xZZ").as_view().eq("")
+    0
+
+[[test]]
+fn test_mutation_is_reproducible_for_a_seed() -> i32
+    let base: Vec<u8> = bytes_of("{\"key\": [1, 2, 3], \"ok\": true}")
+    var dict: Vec<Vec<u8>> = vec_new<Vec<u8>>()
+    dict.push(bytes_of("null"))
+    dict.push(bytes_of("\\u0000"))
+    var r1: Rng = rng_new(7)
+    var r2: Rng = rng_new(7)
+    var out1: Vec<u8> = vec_new<u8>()
+    var out2: Vec<u8> = vec_new<u8>()
+    for _ in 0..64
+        r1.mutate(@dict, @base, @&out1)
+        r2.mutate(@dict, @base, @&out2)
+        assert same_bytes(@out1, @out2)
+    0
+
+[[test]]
+fn test_mutation_of_an_empty_input_sometimes_grows() -> i32
+    let base: Vec<u8> = vec_new<u8>()
+    var dict: Vec<Vec<u8>> = vec_new<Vec<u8>>()
+    dict.push(bytes_of("true"))
+    var r: Rng = rng_new(11)
+    var out: Vec<u8> = vec_new<u8>()
+    var total: i64 = 0
+    for _ in 0..64
+        r.mutate(@dict, @base, @&out)
+        total = total + out.len()
+    assert total > 0, "inserting into an empty seed is how a campaign begins"
+    0
+
+[[test]]
+fn test_mutation_is_bounded() -> i32
+    let base: Vec<u8> = bytes_of("x")
+    var dict: Vec<Vec<u8>> = vec_new<Vec<u8>>()
+    var r: Rng = rng_new(3)
+    var out: Vec<u8> = vec_new<u8>()
+    for _ in 0..500
+        r.mutate(@dict, @base, @&out)
+        assert out.len() <= 65536, "MAX_INPUT caps one generated input"
+    0
+
+[[test]]
+fn test_minimise_keeps_one_byte_that_reproduces() -> i32
+    let input: Vec<u8> = bytes_of("xxxxAxxxx")
+    let probe: HasA = HasA { unused: 0 }
+    let small: Vec<u8> = minimise(@input, @probe)
+    assert small.len() == 1
+    assert small.get(0) == 65
+    0
+
+[[test]]
+fn test_minimise_returns_empty_when_it_does_not_reproduce() -> i32
+    let input: Vec<u8> = bytes_of("no capitals here")
+    let probe: HasA = HasA { unused: 0 }
+    let small: Vec<u8> = minimise(@input, @probe)
+    assert small.len() == 0
+    0
+
+[[test]]
+fn test_only_a_pass_is_not_a_finding() -> i32
+    let passed: Outcome = Outcome.Passed
+    let failed: Outcome = Outcome.Failed(1)
+    let crashed: Outcome = Outcome.Crashed(11)
+    let deadline: Outcome = Outcome.DeadlinePassed
+    let isolated: Outcome = Outcome.IsolateFailed
+    assert not passed.is_finding()
+    assert failed.is_finding()
+    assert crashed.is_finding()
+    assert deadline.is_finding()
+    assert isolated.is_finding()
+    0
+
+[[test]]
+fn test_each_outcome_has_its_own_name() -> i32
+    let passed: Outcome = Outcome.Passed
+    let failed: Outcome = Outcome.Failed(1)
+    let crashed: Outcome = Outcome.Crashed(11)
+    let deadline: Outcome = Outcome.DeadlinePassed
+    let isolated: Outcome = Outcome.IsolateFailed
+    assert passed.name().eq("pass")
+    assert failed.name().eq("returned non-zero")
+    assert crashed.name().eq("crashed")
+    assert deadline.name().eq("timed out")
+    assert isolated.name().eq("isolation failed")
+    0
+
+# Targets for the isolation test: one clean pass, one non-zero result.
+fn always_ok(input: [u8]) -> i32
+    0
+
+fn always_fails(input: [u8]) -> i32
+    1
+
+[[test]]
+fn test_isolator_runs_a_target_in_a_child() -> i32
+    let input: Vec<u8> = vec_new<u8>()
+    var iso: Isolator = isolator_new(5000, 64 * 1024 * 1024)
+    let passed: Outcome = iso.run(always_ok, @input)
+    assert not passed.is_finding()
+    let failed: Outcome = iso.run(always_fails, @input)
+    assert failed.is_finding()
+    iso.close()
+    0

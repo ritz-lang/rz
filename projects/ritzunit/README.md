@@ -16,6 +16,7 @@ Each test runs in a forked process for complete isolation: a crashing test canno
 - Each test's stdout/stderr captured; shown (and put in `--json`) only for tests that did not pass
 - Exit status 0 iff every selected test passed, else 1
 - Fork-based process isolation - crashes don't abort the test run
+- Fuzz targets (`[[fuzz]]`) with a seeded mutator, minimised findings and corpus replay in `./rz test`
 - `-j N`: up to N tests at once, each in its own child with its own capture; reported in run order, so the report does not depend on scheduling
 - Glob pattern and boolean expression filtering
 - Attribute-based test tagging via naming conventions (`@slow`, `@ignore`, `@fast`)
@@ -163,6 +164,62 @@ fn version_matches_git() -> i32
   `temp_paths()`, `object_ids()`, `addresses()`, or `all(a, b)` to chain two.
 - A test that returns `skip(reason)` (status 77) is reported SKIPPED with its
   reason: neither a pass nor a failure. `./rz test` prints the count.
+
+## Fuzzing
+
+Ritzunit also drives fuzzing (AGAST #5230). A fuzz target is a function
+declared the way a test is, carrying `[[fuzz]]`, in a file under the
+package's `fuzz/` directory:
+
+```ritz
+import ritzlib.json { json_parse }
+import ritzlib.span { Span }
+import ritzlib.strview { StrView }
+
+[[fuzz]]
+fn fuzz_json_parse(input: [u8]) -> i32
+    let text: StrView = input.as_strview()
+    match json_parse(text)
+        Ok(_) => pass
+        Err(_) => pass
+    0
+```
+
+A target takes exactly one `[u8]` input and returns an integer or nothing.
+It must return 0 for every input: the return value says "this input is
+wrong", and the fuzz driver counts a non-zero result, a signal (a crash, an
+overflow stop), a deadline overrun or the memory cap as a **finding**.
+
+```bash
+./rz fuzz <project> [target] [--runs N] [--seed S] [--time T]
+```
+
+`fuzz/<target>.ritz` declares the targets; `fuzz/<target>/` holds the data:
+
+```
+fuzz/json.ritz              the target(s), compiled in fuzz mode
+fuzz/json/corpus/*          seed inputs, and the regression corpus
+fuzz/json/crashes/*.bin     findings, minimised, kept as regressions
+fuzz/json/dict              optional tokens, one per line
+```
+
+The campaign is deterministic: the same seed and target produce the same
+executions, so a finding is reproduced by rerunning the printed seed. Each
+execution runs in a forked child with `RLIMIT_AS` (`--mem`, default 256 MiB),
+a wall-clock deadline (`--timeout`, default 1000 ms) and a CPU backstop, so a
+hang or an unbounded allocation is a finding rather than a dead campaign.
+Every finding is delta-minimised and written to `crashes/`; the name is a
+hash of the contents, so replaying a finding does not duplicate it.
+`--runs` is executions per target, `--time` is a campaign deadline in
+seconds.
+
+`./rz test <project>` replays every file in `corpus/` and `crashes/` with no
+mutation and fails the package if one misbehaves. That is the CI half: the
+campaign is a tool you run, the replay is a regression test that runs every
+time.
+
+Coverage-guided feedback is out of scope (AGAST #5230): it needs the compiler
+to add edge counters first.
 
 ## Dependencies
 

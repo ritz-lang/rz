@@ -64,6 +64,13 @@ pub fn open_upload(root: StrView, rel: StrView) -> Result<Fd, ConfineError>
         Ok(tree) => tree.create(rel, 420)
         Err(e) => Err(ConfineError.Io(e))
 ```
+8. **Fuzz every parser of untrusted input.** A hand-written parser is where a
+   length or an index goes wrong in a way no example input reaches. Declare a
+   target beside the package's tests and run it with `rz fuzz <project>
+   <target>`: the driver mutates seeded inputs, runs each in an isolated child,
+   and writes minimised findings under `fuzz/<target>/crashes/`. `./rz test`
+   replays the corpus, so a fixed finding stays fixed. See ritzunit's README,
+   "Fuzzing", for the target form and the corpus layout.
 
 ```ritz
 import ritzlib.ct { ct_eq }

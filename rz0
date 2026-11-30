@@ -5,6 +5,7 @@ rz - Unified workspace CLI for the Ritz ecosystem
 Usage:
     rz build [PROJECT]     Build a project (or all with --all)
     rz test [PROJECT]      Run tests for a project (or all with --all)
+    rz fuzz PROJECT [TARGET]  Fuzz a project's fuzz targets (seeded mutations)
     rz run PROJECT         Build and run a project
     rz list                List all projects in workspace
     rz clean [PROJECT]     Clean build artifacts
@@ -639,7 +640,40 @@ class _ProjectRun:
     plan: dict = None
     files: list = field(default_factory=list)   # file Units, serial order
     test_sh: Unit = None
+    fuzz: Unit = None
     pending: int = 0
+
+
+def _plan_follow_units(r, plan, i, tmpdir, base, pkg_dir, env, compiler):
+    """The units a finished --unit-plan schedules for `_ProjectRun` `r`.
+
+    One per test file, then test.sh, then the fuzz replay (AGAST #5230). A
+    failed build schedules nothing.
+    """
+    follow = []
+    if not plan.get("built"):
+        return follow
+    for j, f in enumerate(plan.get("files", [])):
+        res = tmpdir / f"{i}.{j}.result.json"
+        follow.append(Unit(
+            project=r.project, order=(i, 1, j), sched=(1, i, j),
+            kind="file", path=res, file=f, env=env,
+            cmd=[*base, pkg_dir, "--compiler", compiler,
+                 "--unit-file", f, "--unit-result", str(res)]))
+    r.files = list(follow)
+    if plan.get("test_sh"):
+        r.test_sh = Unit(
+            project=r.project, order=(i, 2), sched=(1, i, -1),
+            kind="test-sh", env=env,
+            cmd=[*base, pkg_dir, "--compiler", compiler, "--unit-test-sh"])
+        follow.append(r.test_sh)
+    if plan.get("fuzz"):
+        r.fuzz = Unit(
+            project=r.project, order=(i, 3), sched=(1, i, -2),
+            kind="fuzz", env=env,
+            cmd=[*base, pkg_dir, "--compiler", compiler, "--unit-fuzz"])
+        follow.append(r.fuzz)
+    return follow
 
 
 def test_projects_parallel(projects, jobs, compiler):
@@ -695,9 +729,13 @@ def test_projects_parallel(projects, jobs, compiler):
             _emit(_buildpy().summarize_file_outcomes(outcomes))
         if r.test_sh:
             _emit(r.test_sh.output)
-        if plan.get("built") and not r.files and not r.test_sh:
+        if r.fuzz:
+            _emit(r.fuzz.output)
+        if plan.get("built") and not r.files and not r.test_sh and not r.fuzz:
             _emit("  ⚠ No tests found, skipping")
-        units = [r.plan_unit, *r.files, *([r.test_sh] if r.test_sh else [])]
+        units = [r.plan_unit, *r.files,
+                 *([r.test_sh] if r.test_sh else []),
+                 *([r.fuzz] if r.fuzz else [])]
         rc = next((u.rc for u in units if u.rc != 0), 0)
         _emit("\n✓ All tests passed!" if rc == 0 else "\n✗ Some tests failed")
         if rc != 0:
@@ -714,22 +752,8 @@ def test_projects_parallel(projects, jobs, compiler):
         if u.kind == "plan":
             r.plan = _read_json(u.path)
             plan = r.plan if isinstance(r.plan, dict) else {}
-            if plan.get("built"):
-                for j, f in enumerate(plan.get("files", [])):
-                    res = tmpdir / f"{i}.{j}.result.json"
-                    follow.append(Unit(
-                        project=r.project, order=(i, 1, j), sched=(1, i, j),
-                        kind="file", path=res, file=f, env=env_for(r.project),
-                        cmd=[*base, pdir(r.project), "--compiler", compiler,
-                             "--unit-file", f, "--unit-result", str(res)]))
-                r.files = list(follow)
-                if plan.get("test_sh"):
-                    r.test_sh = Unit(
-                        project=r.project, order=(i, 2), sched=(1, i, -1),
-                        kind="test-sh", env=env_for(r.project),
-                        cmd=[*base, pdir(r.project), "--compiler", compiler,
-                             "--unit-test-sh"])
-                    follow.append(r.test_sh)
+            follow = _plan_follow_units(r, plan, i, tmpdir, base, pdir(r.project),
+                                        env_for(r.project), compiler)
             r.pending += len(follow)
         if r.pending == 0:
             printer.finish(i)
@@ -740,7 +764,8 @@ def test_projects_parallel(projects, jobs, compiler):
         run_pool(jobs, initial, on_done)
     finally:
         tmp.cleanup()
-    n_units = sum(1 + len(r.files) + bool(r.test_sh) for r in runs)
+    n_units = sum(1 + len(r.files) + bool(r.test_sh) + bool(r.fuzz)
+                  for r in runs)
     _emit(f"rz: tested {len(projects)} project(s), {n_units} unit(s) on "
           f"{jobs} worker(s) in {time.monotonic() - t0:.1f}s")
     return failed
@@ -901,6 +926,24 @@ def serial_test_sweep(projects, extra_args, compiler):
             print(f"✗ {project}: tests failed (exit {rc})", flush=True)
 
     return failed
+
+
+def cmd_fuzz(args):
+    """Handle 'rz fuzz': a seeded mutation campaign over a project's targets.
+
+    The build-and-run half lives in ritz0/fuzz_runner.py, beside the test
+    runner whose build path it reuses (AGAST #5230).
+    """
+    project = _resolve_or_report(args.project)
+    if project is None:
+        return 1
+    if str(_RITZ_DIR / "ritz0") not in sys.path:
+        sys.path.insert(0, str(_RITZ_DIR / "ritz0"))
+    import fuzz_runner
+    return fuzz_runner.fuzz_project(
+        PROJECTS_DIR / project, args.target, compiler=args.compiler,
+        runs=args.runs, seed=args.seed, seconds=args.time,
+        timeout_ms=args.timeout, memory_mb=args.mem)
 
 
 def cmd_run(args):
@@ -1124,6 +1167,26 @@ def build_parser():
                              choices=["hosted", "shim", "small-pic", "kernel", "large"],
                              help="--survey: rllvm's flags (default: hosted)")
 
+    # fuzz
+    fuzz_parser = subparsers.add_parser(
+        "fuzz", help="Run a project's fuzz targets (seeded mutation fuzzing)")
+    fuzz_parser.add_argument("project", help="Project to fuzz")
+    fuzz_parser.add_argument("target", nargs="?",
+                             help="One fuzz/<target>.ritz (default: all)")
+    fuzz_parser.add_argument("--runs", type=_positive_int, metavar="N",
+                             help="Executions per target (default 1000)")
+    fuzz_parser.add_argument("--seed", type=int, metavar="S",
+                             help="Campaign seed (default: from the clock)")
+    fuzz_parser.add_argument("--time", type=_positive_int, metavar="T",
+                             help="Campaign deadline in seconds")
+    fuzz_parser.add_argument("--timeout", type=_positive_int, metavar="MS",
+                             help="Deadline for one execution (default 1000)")
+    fuzz_parser.add_argument("--mem", type=_positive_int, metavar="MB",
+                             help="Memory cap for one execution (default 256)")
+    fuzz_parser.add_argument("--compiler", choices=["ritz0", "ritz1", "ritz1_selfhosted"],
+                             default="ritz0",
+                             help="Compiler that builds the fuzz binary (default: ritz0)")
+
     # run
     run_parser = subparsers.add_parser("run", help="Build and run a project")
     run_parser.add_argument("project", help="Project to run")
@@ -1177,6 +1240,7 @@ def build_parser():
     commands = {
         "build": cmd_build,
         "test": cmd_test,
+        "fuzz": cmd_fuzz,
         "run": cmd_run,
         "list": cmd_list,
         "clean": cmd_clean,

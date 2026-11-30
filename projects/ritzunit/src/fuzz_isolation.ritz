@@ -1,0 +1,167 @@
+# ritzunit/src/fuzz_isolation.ritz - one forked child per fuzz execution.
+#
+# A fuzz target is code under construction, so the driver cannot trust it
+# with the campaign: every execution runs in its own child with a memory cap,
+# a CPU backstop and a wall-clock deadline. A crash, an overflow stop, a hang
+# or an allocation past the cap is an outcome the driver reports, never a
+# dead run.
+
+import ritzlib.sys
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.gvec { Vec }
+import ritzlib.process { fork, kill, try_wait_pid, wait_pid, ProcessResult,
+                         SigSet, sigset_empty, sigset_of }
+import ritzlib.time { now_unix_ms }
+import ritzunit.wait_status { TestRunResult, result_from_process,
+                             TEST_RESULT_SIGNAL }
+
+const PR_SET_DUMPABLE: i64 = 4
+const RLIMIT_CORE: i64 = 4
+const RLIMIT_AS: i64 = 9
+const RLIMIT_CPU: i64 = 0
+const CPU_SLACK_MS: i64 = 1000
+
+# ============================================================================
+# One execution's outcome
+# ============================================================================
+
+pub enum Outcome
+    Passed
+    Failed(i32)            # the target returned non-zero
+    Crashed(i32)           # a signal: SIGSEGV, SIGABRT (overflow), SIGXCPU...
+    DeadlinePassed
+    IsolateFailed          # fork or wait failed: never read as a pass
+
+impl Outcome
+    # What the outcome is called in a finding line.
+    pub fn name(self: @Outcome) -> StrView
+        match self
+            Passed => "pass"
+            Failed(_) => "returned non-zero"
+            Crashed(_) => "crashed"
+            DeadlinePassed => "timed out"
+            IsolateFailed => "isolation failed"
+
+    # Every outcome but a clean pass is a finding.
+    pub fn is_finding(self: @Outcome) -> bool
+        match self
+            Passed => false
+            _ => true
+
+# ============================================================================
+# Isolation: one forked child per execution
+# ============================================================================
+
+# A campaign's isolation state: SIGCHLD is blocked for the whole campaign,
+# so waiting for a child is one rt_sigtimedwait and never a busy poll.
+pub struct Isolator
+    old_mask: SigSet
+    timeout_ms: i64
+    mem_bytes: i64
+
+pub fn isolator_new(timeout_ms: i64, mem_bytes: i64) -> Isolator
+    let chld: SigSet = sigset_of(SIGCHLD)
+    # On Err nothing was blocked; restoring the empty set is the raw call's
+    # zeroed old mask.
+    let old: SigSet = match chld.block()
+        Ok(prev) => prev
+        Err(_) => sigset_empty()
+    Isolator { old_mask: old, timeout_ms: timeout_ms, mem_bytes: mem_bytes }
+
+impl Isolator
+    # Restore the signal mask the campaign started with.
+    pub fn close(self: @&Isolator)
+        match self.old_mask.set_mask()
+            Ok(_) => pass
+            Err(_) => pass
+
+# The core limits of a fuzz child. No core file (a crash is reported at once
+# instead of being interrupted by a dump), the campaign's memory cap, and a
+# CPU backstop in case the parent misses the wall-clock deadline.
+fn child_limits(mem_bytes: i64, timeout_ms: i64)
+    syscall2(SYS_PRCTL, PR_SET_DUMPABLE, 0)
+    var core: [2]i64
+    core[0] = 0
+    core[1] = 0
+    syscall2(SYS_SETRLIMIT, RLIMIT_CORE, @core[0] as i64)
+    var address_space: [2]i64
+    address_space[0] = mem_bytes
+    address_space[1] = mem_bytes
+    syscall2(SYS_SETRLIMIT, RLIMIT_AS, @address_space[0] as i64)
+    var cpu: [2]i64
+    let seconds: i64 = (timeout_ms + CPU_SLACK_MS + 999) / 1000
+    cpu[0] = seconds
+    cpu[1] = seconds
+    syscall2(SYS_SETRLIMIT, RLIMIT_CPU, @cpu[0] as i64)
+
+# What the reaped child's status means. `killed` is 1 when the deadline
+# passed and we SIGKILLed it.
+fn classify(pr: ProcessResult, killed: i32) -> Outcome
+    let result: TestRunResult = result_from_process(pr)
+    if killed != 0 and result.status == TEST_RESULT_SIGNAL and result.signal == SIGKILL
+        return DeadlinePassed
+    if result.status == TEST_RESULT_SIGNAL
+        return Crashed(result.signal)
+    if result.exit_code == 0
+        return Passed
+    Failed(result.exit_code)
+
+# Wait for `pid` until it exits or passes the deadline; SIGKILL it at the
+# deadline. SIGCHLD is blocked, so a child that has exited is a pending
+# signal and rt_sigtimedwait returns at once.
+fn wait_child(iso: @Isolator, pid: i32) -> Outcome
+    let deadline: i64 = now_unix_ms() + iso.timeout_ms
+    let mask: SigSet = sigset_of(SIGCHLD)
+    loop
+        match try_wait_pid(pid)
+            Ok(reaped) =>
+                match reaped
+                    Some(pr) => return classify(pr, 0)
+                    None => pass
+            Err(_) => return IsolateFailed
+        let now: i64 = now_unix_ms()
+        if now >= deadline
+            kill(pid, SIGKILL)
+            match wait_pid(pid)
+                Ok(pr) => return classify(pr, 1)
+                Err(_) => return IsolateFailed
+        var wait_ms: i64 = deadline - now
+        if wait_ms > 1000
+            wait_ms = 1000
+        var ts: [2]i64
+        ts[0] = wait_ms / 1000
+        ts[1] = (wait_ms % 1000) * 1000000
+        syscall4(SYS_RT_SIGTIMEDWAIT, @mask.bits as i64, 0, @ts[0] as i64, 8)
+
+# The exit status a target's result becomes in its child. Only the low 8
+# bits of an exit status survive, so a non-zero result whose low byte is zero
+# (256) would read as a pass: report it as 1 instead.
+fn target_exit_status(ret: i32) -> i32
+    if ret != 0 and (ret & 255) == 0
+        return 1
+    ret
+
+# The forked child: restore the signal mask the driver started with, apply
+# the limits, run the target and exit with its status. It never returns.
+# standard-exempt: lib-exit: the forked fuzz child has no caller to return
+# to; its exit status is the target's result (S-ERR-3)
+fn run_target_child(iso: @Isolator, run: fn([u8]) -> i32, bytes: Span<u8>)
+    match iso.old_mask.set_mask()
+        Ok(_) => pass
+        Err(_) => pass
+    child_limits(iso.mem_bytes, iso.timeout_ms)
+    sys_exit(target_exit_status(run(bytes)) & 0xFF)
+
+impl Isolator
+    # Run one input through one target in its own child.
+    pub fn run(self: @Isolator, run: fn([u8]) -> i32, input: @Vec<u8>) -> Outcome
+        let bytes: Span<u8> = span_from_vec(input)
+        match fork()
+            Ok(side) =>
+                match side
+                    Child =>
+                        run_target_child(self, run, bytes)
+                        Passed
+                    Parent(pid) => wait_child(self, pid)
+            Err(_) => IsolateFailed
+

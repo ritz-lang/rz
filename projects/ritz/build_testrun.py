@@ -560,6 +560,16 @@ def run_tests(pkg_dir: Path, config: dict, compiler: str = "ritz0",
             all_passed = False
         print(summarize_file_outcomes(outcomes, suite_ms=suite_ms))
 
+    # Replay every fuzz target's corpus and crash files, with no mutation
+    # (AGAST #5230). A misbehaving stored input fails the package just as a
+    # failing test does; the campaign itself runs through `rz fuzz`.
+    if has_fuzz_targets(pkg_dir):
+        tests_found = True
+        count = len(list((pkg_dir / "fuzz").glob("*.ritz")))
+        print(f"  🧪 Replaying {count} fuzz target(s)...")
+        if not replay_fuzz(pkg_dir, compiler):
+            all_passed = False
+
     # Run test.sh if it exists
     if (pkg_dir / "test.sh").exists():
         tests_found = True
@@ -570,6 +580,47 @@ def run_tests(pkg_dir: Path, config: dict, compiler: str = "ritz0",
         print(f"  ⚠ No tests found, skipping")
 
     return all_passed
+
+
+_FUZZ_RUNNER = None
+
+
+def has_fuzz_targets(pkg_dir: Path) -> bool:
+    """True when `pkg_dir/fuzz` holds at least one target file.
+
+    A plain glob, not an import of fuzz_runner (which loads the test runner):
+    every package's unit-plan asks this, and almost none has a fuzz target.
+    """
+    fuzz_dir = pkg_dir / "fuzz"
+    return fuzz_dir.is_dir() and any(fuzz_dir.glob("*.ritz"))
+
+
+def _fuzz_runner():
+    """ritz0/fuzz_runner.py, imported once. Its build path is test_runner's."""
+    global _FUZZ_RUNNER
+    if _FUZZ_RUNNER is None:
+        ritz0_dir = Path(__file__).resolve().parent / "ritz0"
+        if str(ritz0_dir) not in sys.path:
+            sys.path.insert(0, str(ritz0_dir))
+        import fuzz_runner
+        _FUZZ_RUNNER = fuzz_runner
+    return _FUZZ_RUNNER
+
+
+def replay_fuzz(pkg_dir: Path, compiler: str = "ritz0") -> bool:
+    """Run every fuzz target's corpus and crash files; print the verdict.
+
+    True when every stored input still behaves; False when one crashes,
+    times out, returns non-zero or the target no longer builds.
+    """
+    result = _fuzz_runner().replay_package(pkg_dir, compiler)
+    for failure in result.failures:
+        print(f"    ✗ {failure}")
+    ok = not result.failures
+    mark = "✓" if ok else "✗"
+    print(f"    {mark} fuzz: replayed {result.ran} input(s) "
+          f"across {result.targets} target(s)")
+    return ok
 
 
 # --- `rz test --all -j N` units (AGAST #1809) ------------------------------
@@ -626,6 +677,7 @@ def unit_plan(pkg_dir: Path, config: dict, plan_path: Path, *,
         "built": built,
         "files": [str(f) for f in files],
         "test_sh": built and (pkg_dir / "test.sh").exists(),
+        "fuzz": built and has_fuzz_targets(pkg_dir),
     }
     plan_path.write_text(json.dumps(plan))
     return 0 if built else 1
@@ -640,3 +692,11 @@ def unit_file(run_dir: Path, tfile: Path, result_path: Path,
                             per_file_timeout(), compiler)
     result_path.write_text(json.dumps(outcome))
     return 0 if outcome["status"] == "pass" else 1
+
+
+def unit_fuzz(pkg_dir: Path, compiler: str = "ritz0") -> int:
+    """Replay one package's fuzz corpus and crashes (the --unit-fuzz unit).
+
+    Prints the same lines the serial `run_tests` prints, so the parallel
+    sweep's log reads like the serial one (AGAST #1809, #5230)."""
+    return 0 if replay_fuzz(pkg_dir, compiler) else 1

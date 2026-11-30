@@ -80,6 +80,9 @@ class ParseError(Exception):
 # keeps the same table in ritz1/src/ast_helpers.ritz.
 ATTRS = {
     "test": (False, ("fn",)),
+    # LANGUAGE_SPEC §17.1 (AGAST #5230): a fuzz target. In fuzz mode
+    # (--fuzz-table) the compiler emits its table for ritzunit's driver.
+    "fuzz": (False, ("fn",)),
     # LANGUAGE_SPEC §17.1 (AGAST #1869): a fn that may `assert`, reporting
     # the calling [[test]] fn's location.
     "test_helper": (False, ("fn",)),

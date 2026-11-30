@@ -1,0 +1,139 @@
+# ritzunit/src/fuzz_options.ritz - the `rz fuzz` command line.
+#
+# The driver takes its campaign settings from here and nothing else: a
+# campaign replays from its arguments, never from the environment or the
+# clock, except that seed 0 means "use the clock once".
+
+import ritzlib.io { eprints }
+import ritzlib.option { Option }
+import ritzlib.span { Span }
+import ritzlib.strview { StrView }
+import ritzlib.argspec { ArgSpec, ParsedArgs, ArgError, argspec_new }
+
+const DEFAULT_RUNS: i64 = 1000
+const DEFAULT_TIMEOUT_MS: i64 = 1000
+const DEFAULT_MEMORY_MB: i64 = 256
+
+const EXIT_USAGE: i32 = 2
+
+# What one campaign should do.
+struct FuzzOptions
+    runs: i64             # --runs: executions per target
+    seed: i64             # --seed: campaign seed (0 = from the clock)
+    budget_ms: i64        # --time: campaign deadline in milliseconds
+    timeout_ms: i64       # --timeout: one execution's deadline
+    mem_bytes: i64        # --mem: RLIMIT_AS in a child
+    corpus: Option<StrView>   # --corpus: seed inputs
+    crashes: Option<StrView>  # --crashes: where findings are written
+    dict: Option<StrView>     # --dict: token dictionary, one per line
+    replay: bool          # --replay: run the corpus and crashes, no mutation
+    quiet: bool           # --quiet: only findings and the summary
+
+fn options_default() -> FuzzOptions
+    FuzzOptions {
+        runs: DEFAULT_RUNS,
+        seed: 0,
+        budget_ms: 0,
+        timeout_ms: DEFAULT_TIMEOUT_MS,
+        mem_bytes: DEFAULT_MEMORY_MB * 1024 * 1024,
+        corpus: None,
+        crashes: None,
+        dict: None,
+        replay: false,
+        quiet: false,
+    }
+
+# What the command line asked for.
+pub enum ParseResult
+    Run(FuzzOptions)
+    Help
+    Usage
+
+fn fuzz_spec() -> ArgSpec
+    var spec = argspec_new("rz fuzz", "Run seeded mutation fuzzing over a package's fuzz targets")
+    spec.option(0, "runs", "N", "Executions per target (default 1000)", Some("1000"))
+    spec.option(0, "seed", "S", "Campaign seed (0 = from the clock)", Some("0"))
+    spec.option(0, "time", "T", "Campaign deadline in seconds (0 = none)", Some("0"))
+    spec.option(0, "timeout", "MS", "Deadline for one execution (default 1000)", Some("1000"))
+    spec.option(0, "mem", "MB", "Memory cap for one execution (default 256)", Some("256"))
+    spec.option(0, "corpus", "DIR", "Seed inputs, and the corpus to replay", None)
+    spec.option(0, "crashes", "DIR", "Findings directory", None)
+    spec.option(0, "dict", "FILE", "Dictionary tokens, one per line", None)
+    spec.switch(0, "replay", "Replay corpus and crash files, with no mutation")
+    spec.switch(0, "quiet", "Print only findings and the summary")
+    spec.switch('h', "help", "Show this help message")
+    spec
+
+fn usage_error(spec: @ArgSpec, e: ArgError)
+    spec.error_print(@e)
+
+# An integer option, reported on stderr and None on a non-number.
+fn int_option(spec: @ArgSpec, p: @ParsedArgs, name: StrView) -> Option<i64>
+    match p.int(name)
+        Ok(n) => Some(n)
+        Err(e) =>
+            spec.error_print(@e)
+            None
+
+# The full command line, without the program name in `args[0]`.
+pub fn parse_args(args: Span<StrView>) -> ParseResult
+    var spec = fuzz_spec()
+    let rest: Span<StrView> = args.from(1)
+    let result: ParseResult = match spec.parse(rest)
+        Ok(p) => options_from(@spec, p)
+        Err(e) =>
+            usage_error(@spec, e)
+            ParseResult.Usage
+    spec.deinit()
+    result
+
+fn options_from(spec: @ArgSpec, p: ParsedArgs) -> ParseResult
+    var parsed = p
+    let result = fill_options(spec, @parsed)
+    parsed.deinit()
+    result
+
+fn fill_options(spec: @ArgSpec, p: @ParsedArgs) -> ParseResult
+    if p.switch("help")
+        spec.print_help()
+        return ParseResult.Help
+    var opts: FuzzOptions = options_default()
+    opts.runs = match int_option(spec, p, "runs")
+        Some(n) => n
+        None => return ParseResult.Usage
+    opts.seed = match int_option(spec, p, "seed")
+        Some(n) => n
+        None => return ParseResult.Usage
+    let seconds: i64 = match int_option(spec, p, "time")
+        Some(n) => n
+        None => return ParseResult.Usage
+    opts.budget_ms = seconds * 1000
+    opts.timeout_ms = match int_option(spec, p, "timeout")
+        Some(n) => n
+        None => return ParseResult.Usage
+    let memory_mb: i64 = match int_option(spec, p, "mem")
+        Some(n) => n
+        None => return ParseResult.Usage
+    if memory_mb > 0
+        opts.mem_bytes = memory_mb * 1024 * 1024
+    opts.corpus = p.value("corpus")
+    opts.crashes = p.value("crashes")
+    opts.dict = p.value("dict")
+    opts.replay = p.switch("replay")
+    opts.quiet = p.switch("quiet")
+    if opts.runs < 1 and not opts.replay
+        eprints("fuzz: --runs must be at least 1\n")
+        return ParseResult.Usage
+    if opts.timeout_ms < 1
+        eprints("fuzz: --timeout must be at least 1\n")
+        return ParseResult.Usage
+    let has_corpus: bool = match opts.corpus
+        Some(_) => true
+        None => false
+    let has_crashes: bool = match opts.crashes
+        Some(_) => true
+        None => false
+    if opts.replay and not has_corpus and not has_crashes
+        eprints("fuzz: --replay needs --corpus or --crashes\n")
+        return ParseResult.Usage
+    ParseResult.Run(opts)

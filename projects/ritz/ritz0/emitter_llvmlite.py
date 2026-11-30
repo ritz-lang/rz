@@ -2862,10 +2862,16 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         if getattr(self, 'test_mode', False):
             self._emit_test_table(module)
 
+        # Fuzz mode (AGAST #5230): the `[[fuzz]]` table that the ritzunit
+        # fuzz driver, linked in as `main`, iterates.
+        if getattr(self, 'fuzz_mode', False):
+            self._emit_fuzz_table(module)
+
         # Emit _start entry point if we have main and runtime is enabled.
-        # In test mode `main` is the runner's `main(argc, argv)`, defined in
-        # another object, so _start is emitted without a local definition.
-        if (self.main_fn_def or getattr(self, 'test_mode', False)) \
+        # In test or fuzz mode `main` belongs to the harness object, so
+        # _start is emitted without a local definition.
+        if (self.main_fn_def or getattr(self, 'test_mode', False)
+                or getattr(self, 'fuzz_mode', False)) \
                 and not getattr(self, 'no_runtime', False):
             self._emit_start_function()
 
@@ -6236,6 +6242,93 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             self.module,
             ir.FunctionType(entry_ty.as_pointer(), [self.i64.as_pointer()]),
             name="__ritz_test_table")
+        b = ir.IRBuilder(accessor.append_basic_block('entry'))
+        b.store(ir.Constant(self.i64, len(entries)), accessor.args[0])
+        b.ret(table.bitcast(entry_ty.as_pointer()))
+
+    def _emit_fuzz_table(self, module: rast.Module) -> None:
+        """Emit the `[[fuzz]]` table of a fuzz binary root (AGAST #5230).
+
+            @__ritz_fuzzes       = constant [N x { StrView, i32 ([u8])* }]
+            @__ritz_fuzzes_count = constant i64 N
+            define { StrView, i32 ([u8])* }* @__ritz_fuzz_table(i64* %count)
+
+        One entry per `[[fuzz]]` function defined in this file, in source
+        order. A fuzz function takes exactly one `[u8]` (a `Span<u8>`) and
+        returns an integer or nothing; the driver hands it the input bytes.
+        As with the test table, the name is NUL-terminated and the accessor
+        exists because Ritz has no `extern` data declarations.
+        """
+        u8 = rast.NamedType(None, 'u8', [])
+        span_name = self._ensure_builtin_generic_struct_specialization(
+            rast.NamedType(None, 'Span', [u8]))
+        span_ty = self.struct_types[span_name]
+        run_ty = ir.FunctionType(self.i32, [span_ty])
+
+        targets = []
+        for item in module.items:
+            if not (isinstance(item, rast.FnDef) and item.has_attr('fuzz')):
+                continue
+            if getattr(item, 'source_file', None) not in (None, self._current_source_file):
+                continue  # declared from an import: not this file's target
+            if len(item.params) != 1:
+                raise EmitError(
+                    f"[[fuzz]] function '{item.name}' must take exactly one parameter, "
+                    f"its `[u8]` input", item.span)
+            if not self._is_u8_span(item.params[0].type):
+                raise EmitError(
+                    f"[[fuzz]] function '{item.name}' must take its input as `[u8]`, "
+                    f"not {type_to_string(item.params[0].type)}", item.params[0].span)
+            targets.append(item)
+
+        strview_ty = self._ensure_strview_type()
+        entry_ty = ir.LiteralStructType([strview_ty, run_ty.as_pointer()])
+        entries = []
+        for i, fn_def in enumerate(targets):
+            fn = self.functions[fn_def.name][0]
+            ret = fn.function_type.return_type
+            if fn.function_type == run_ty:
+                run = fn
+            elif isinstance(ret, (ir.IntType, ir.VoidType)):
+                run = ir.Function(self.module, run_ty, name=f"__ritz_fuzz_run.{i}")
+                run.linkage = 'internal'
+                b = ir.IRBuilder(run.append_basic_block('entry'))
+                result = b.call(fn, [run.args[0]])
+                if isinstance(ret, ir.VoidType):
+                    b.ret(ir.Constant(self.i32, 0))
+                else:
+                    failed = b.icmp_unsigned('!=', result, ir.Constant(ret, 0))
+                    b.ret(b.zext(failed, self.i32))
+            else:
+                raise EmitError(
+                    f"[[fuzz]] function '{fn_def.name}' must return an integer or "
+                    f"nothing, not {ret}", fn_def.span)
+
+            data = bytearray(fn_def.name.encode('utf-8') + b'\x00')
+            name_ty = ir.ArrayType(self.i8, len(data))
+            name_g = ir.GlobalVariable(self.module, name_ty, name=f"__ritz_fuzz_name.{i}")
+            name_g.linkage = 'private'
+            name_g.global_constant = True
+            name_g.initializer = ir.Constant(name_ty, data)
+            name_ptr = name_g.bitcast(self.i8_ptr)
+            entries.append(ir.Constant(entry_ty, [
+                ir.Constant(strview_ty, [name_ptr, ir.Constant(self.i64, len(data) - 1)]),
+                run,
+            ]))
+
+        table_ty = ir.ArrayType(entry_ty, len(entries))
+        table = ir.GlobalVariable(self.module, table_ty, name="__ritz_fuzzes")
+        table.global_constant = True
+        table.initializer = ir.Constant(table_ty, entries)
+
+        count = ir.GlobalVariable(self.module, self.i64, name="__ritz_fuzzes_count")
+        count.global_constant = True
+        count.initializer = ir.Constant(self.i64, len(entries))
+
+        accessor = ir.Function(
+            self.module,
+            ir.FunctionType(entry_ty.as_pointer(), [self.i64.as_pointer()]),
+            name="__ritz_fuzz_table")
         b = ir.IRBuilder(accessor.append_basic_block('entry'))
         b.store(ir.Constant(self.i64, len(entries)), accessor.args[0])
         b.ret(table.bitcast(entry_ty.as_pointer()))
@@ -15049,6 +15142,7 @@ def emit(module: rast.Module, no_runtime: bool = False,
          source_file: str = "unknown.ritz", source_dir: str = ".",
          main_source_path: Optional[str] = None,
          test_mode: bool = False,
+         fuzz_mode: bool = False,
          target: str = 'x86_64-unknown-linux-gnu',
          target_os: str = 'linux',
          fn_cache_data: Optional[Dict] = None,
@@ -15069,6 +15163,8 @@ def emit(module: rast.Module, no_runtime: bool = False,
         main_source_path: Full path to main source file (for separate compilation).
                           Only functions from this file will have bodies emitted.
         test_mode: If True, generate test main instead of regular main
+        fuzz_mode: If True, emit the `[[fuzz]]` table and no source `main`
+                   (AGAST #5230)
         target: Target triple (default: x86_64-unknown-linux-gnu)
                 Use x86_64-none-elf for freestanding/kernel builds.
         target_os: Target OS for conditional compilation (default: linux)
@@ -15099,6 +15195,7 @@ def emit(module: rast.Module, no_runtime: bool = False,
     emitter.generic_types = generics.types
     emitter.no_runtime = no_runtime
     emitter.test_mode = test_mode
+    emitter.fuzz_mode = fuzz_mode
     emitter.stack_protector = stack_protector
     emitter.no_red_zone = no_red_zone
     emitter.generic_fn_names = generics.fn_names
