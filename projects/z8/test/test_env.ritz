@@ -1,0 +1,250 @@
+# test_env: environment records, lexical scope chains and the temporal dead
+# zone.
+#
+# A binding's value is the engine's opaque tagged word, so the tests use
+# small integers as values and never depend on lib/value.ritz.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+
+import lib.env {
+    Env, EnvironmentKind, BindingKind, BindingState,
+    BindError, InitError, AssignError, UNDEFINED,
+}
+
+# A root declarative record: the outermost scope of a fresh arena.
+[[test_helper]]
+fn root(env: @&Env) -> i64
+    env.enter(None, EnvironmentKind.Declarative)
+
+[[test_helper]]
+fn must_bind(env: @&Env, at: i64, name: StrView, kind: BindingKind)
+    match env.bind(at, name, kind)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "bind should succeed"
+
+[[test_helper]]
+fn must_initialize(env: @&Env, at: i64, name: StrView, word: u64)
+    match env.initialize(at, name, word)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "initialize should succeed"
+
+[[test_helper]]
+fn must_assign(env: @&Env, at: i64, name: StrView, word: u64)
+    match env.assign(at, name, word)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "assign should succeed"
+
+# Assert that `name` resolves from `at` to `want`.
+[[test_helper]]
+fn expect_word(env: @Env, at: i64, name: StrView, want: u64)
+    match env.lookup(at, name)
+        Some(word) =>
+            assert word == want, "lookup resolves the binding"
+        None =>
+            assert false, "the name should resolve"
+
+# Assert the kind of the record `at`.
+[[test_helper]]
+fn expect_kind(env: @Env, at: i64, want: EnvironmentKind)
+    match env.kind(at)
+        Some(kind) =>
+            assert kind == want, "the record has the kind it was entered with"
+        None =>
+            assert false, "the handle names a record"
+
+# Assert that assigning `name` from `at` fails with `want`.
+[[test_helper]]
+fn expect_assign_error(env: @&Env, at: i64, name: StrView, word: u64, want: AssignError)
+    match env.assign(at, name, word)
+        Ok(_) =>
+            assert false, "assign should be refused"
+        Err(e) =>
+            assert e == want, "assign reports the expected error"
+
+[[test]]
+fn test_env_nested_chain_resolves_the_nearest_binding() -> i32
+    var env: Env = Env.new()
+    let outer: i64 = root(@&env)
+    let inner: i64 = env.enter(Some(outer), EnvironmentKind.Declarative)
+    must_bind(@&env, outer, "x", BindingKind.Var)
+    must_bind(@&env, inner, "x", BindingKind.Var)
+    must_assign(@&env, outer, "x", 1)
+    must_assign(@&env, inner, "x", 2)
+    expect_word(@env, inner, "x", 2)
+    expect_word(@env, outer, "x", 1)
+    0
+
+[[test]]
+fn test_env_resolves_an_outer_binding_from_a_child() -> i32
+    var env: Env = Env.new()
+    let outer: i64 = root(@&env)
+    let inner: i64 = env.enter(Some(outer), EnvironmentKind.Declarative)
+    must_bind(@&env, outer, "shared", BindingKind.Var)
+    must_assign(@&env, outer, "shared", 11)
+    expect_word(@env, inner, "shared", 11)
+    0
+
+[[test]]
+fn test_env_missing_name_is_none() -> i32
+    var env: Env = Env.new()
+    let at: i64 = root(@&env)
+    assert env.lookup(at, "absent").is_none(), "an absent name has no value"
+    assert env.resolve(at, "absent").is_none(), "an absent name has no state"
+    0
+
+[[test]]
+fn test_env_assignment_writes_through_the_chain() -> i32
+    var env: Env = Env.new()
+    let outer: i64 = root(@&env)
+    let inner: i64 = env.enter(Some(outer), EnvironmentKind.Declarative)
+    must_bind(@&env, outer, "count", BindingKind.Let)
+    must_initialize(@&env, outer, "count", 1)
+    must_assign(@&env, inner, "count", 7)
+    expect_word(@env, outer, "count", 7)
+    expect_word(@env, inner, "count", 7)
+    0
+
+[[test]]
+fn test_env_var_starts_at_undefined_and_is_mutable() -> i32
+    var env: Env = Env.new()
+    let at: i64 = root(@&env)
+    must_bind(@&env, at, "v", BindingKind.Var)
+    expect_word(@env, at, "v", UNDEFINED)
+    must_assign(@&env, at, "v", 5)
+    expect_word(@env, at, "v", 5)
+    0
+
+[[test]]
+fn test_env_const_refuses_assignment() -> i32
+    var env: Env = Env.new()
+    let at: i64 = root(@&env)
+    must_bind(@&env, at, "fixed", BindingKind.Const)
+    must_initialize(@&env, at, "fixed", 3)
+    expect_assign_error(@&env, at, "fixed", 4, AssignError.Immutable)
+    expect_word(@env, at, "fixed", 3)
+    0
+
+[[test]]
+fn test_env_let_is_uninitialized_until_initialized() -> i32
+    var env: Env = Env.new()
+    let at: i64 = root(@&env)
+    must_bind(@&env, at, "t", BindingKind.Let)
+    match env.resolve(at, "t")
+        Some(state) =>
+            match state
+                BindingState.Uninitialized => pass
+                BindingState.Initialized(_) =>
+                    assert false, "a let starts in the temporal dead zone"
+        None =>
+            assert false, "the binding exists but is uninitialised"
+    assert env.lookup(at, "t").is_none(), "the temporal dead zone is unreadable"
+    0
+
+[[test]]
+fn test_env_assign_in_the_temporal_dead_zone_is_refused() -> i32
+    var env: Env = Env.new()
+    let at: i64 = root(@&env)
+    must_bind(@&env, at, "t", BindingKind.Let)
+    expect_assign_error(@&env, at, "t", 1, AssignError.Uninitialized)
+    0
+
+[[test]]
+fn test_env_initialize_leaves_the_temporal_dead_zone() -> i32
+    var env: Env = Env.new()
+    let at: i64 = root(@&env)
+    must_bind(@&env, at, "t", BindingKind.Let)
+    must_initialize(@&env, at, "t", 9)
+    expect_word(@env, at, "t", 9)
+    must_assign(@&env, at, "t", 10)
+    expect_word(@env, at, "t", 10)
+    0
+
+[[test]]
+fn test_env_initialize_refuses_a_second_value() -> i32
+    var env: Env = Env.new()
+    let at: i64 = root(@&env)
+    must_bind(@&env, at, "t", BindingKind.Let)
+    must_initialize(@&env, at, "t", 1)
+    match env.initialize(at, "t", 2)
+        Ok(_) =>
+            assert false, "only an uninitialised binding accepts initialize"
+        Err(e) =>
+            assert e == InitError.AlreadyInitialized, "the failure is AlreadyInitialized"
+    0
+
+[[test]]
+fn test_env_bind_duplicate_in_one_record_is_refused() -> i32
+    var env: Env = Env.new()
+    let at: i64 = root(@&env)
+    must_bind(@&env, at, "x", BindingKind.Var)
+    match env.bind(at, "x", BindingKind.Var)
+        Ok(_) =>
+            assert false, "one record cannot bind a name twice"
+        Err(e) =>
+            assert e == BindError.Duplicate, "the failure is Duplicate"
+    0
+
+[[test]]
+fn test_env_a_child_may_shadow_an_outer_name() -> i32
+    var env: Env = Env.new()
+    let outer: i64 = root(@&env)
+    let inner: i64 = env.enter(Some(outer), EnvironmentKind.Declarative)
+    must_bind(@&env, outer, "x", BindingKind.Var)
+    must_bind(@&env, inner, "x", BindingKind.Var)
+    expect_word(@env, outer, "x", UNDEFINED)
+    must_assign(@&env, inner, "x", 3)
+    expect_word(@env, inner, "x", 3)
+    expect_word(@env, outer, "x", UNDEFINED)
+    0
+
+[[test]]
+fn test_env_unknown_name_cannot_be_assigned_or_initialized() -> i32
+    var env: Env = Env.new()
+    let at: i64 = root(@&env)
+    expect_assign_error(@&env, at, "absent", 1, AssignError.NotFound)
+    match env.initialize(at, "absent", 1)
+        Ok(_) =>
+            assert false, "an absent name cannot be initialized"
+        Err(e) =>
+            assert e == InitError.NotFound, "initialize reports NotFound"
+    0
+
+[[test]]
+fn test_env_enter_records_the_kind_and_parent() -> i32
+    var env: Env = Env.new()
+    let decl: i64 = env.enter(None, EnvironmentKind.Declarative)
+    let obj: i64 = env.enter(Some(decl), EnvironmentKind.ObjectEnv)
+    let fun: i64 = env.enter(Some(obj), EnvironmentKind.FunctionEnv)
+    let glob: i64 = env.enter(Some(fun), EnvironmentKind.GlobalEnv)
+    expect_kind(@env, decl, EnvironmentKind.Declarative)
+    expect_kind(@env, obj, EnvironmentKind.ObjectEnv)
+    expect_kind(@env, fun, EnvironmentKind.FunctionEnv)
+    expect_kind(@env, glob, EnvironmentKind.GlobalEnv)
+    0
+
+[[test]]
+fn test_env_an_invalid_handle_is_refused() -> i32
+    var env: Env = Env.new()
+    let at: i64 = root(@&env)
+    assert env.kind(-1).is_none(), "a negative handle names no record"
+    assert env.kind(9).is_none(), "a handle past the arena names no record"
+    assert env.lookup(9, "x").is_none(), "an invalid handle finds nothing"
+    assert env.resolve(-1, "x").is_none(), "an invalid handle has no state"
+    match env.bind(9, "x", BindingKind.Var)
+        Ok(_) =>
+            assert false, "bind refuses an unknown record"
+        Err(e) =>
+            assert e == BindError.NoSuchEnvironment, "bind reports NoSuchEnvironment"
+    match env.initialize(9, "x", 1)
+        Ok(_) =>
+            assert false, "initialize refuses an unknown record"
+        Err(e) =>
+            assert e == InitError.NoSuchEnvironment, "initialize reports NoSuchEnvironment"
+    expect_assign_error(@&env, 9, "x", 1, AssignError.NoSuchEnvironment)
+    must_bind(@&env, at, "x", BindingKind.Var)
+    0
