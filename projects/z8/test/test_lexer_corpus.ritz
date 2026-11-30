@@ -1,0 +1,237 @@
+# test_lexer_corpus: load the expected-token corpus under test/lexer/.
+#
+# Each case is `<name>.js` (the source) and `<name>.tokens` (the token
+# stream the generated lexer must produce). No lexer runs here: the test
+# proves every corpus file is well formed, that each token's text really is
+# at its recorded line and column in the source, that positions advance, and
+# that the corpus covers the kinds the lexer needs. The generated lexer is
+# what will be checked against these files.
+#
+# A `.tokens` line is `<Kind>\t<line>:<col>\t<text>\t<nl>`, where text
+# escapes `\`, tab, CR and LF as `\\`, `\t`, `\r`, `\n`, `line` is 1-based,
+# `col` is 0-based bytes (the sources are ASCII), and `nl` is 1 when a line
+# terminator separates the token from the one before it. `#` starts a
+# comment line.
+
+import ritzlib.diff { split_lines }
+import ritzlib.fs { read_file, list_dir, path_join }
+import ritzlib.gvec
+import ritzlib.option { Option }
+import ritzlib.string { String, string_new, string_from }
+import ritzlib.strview { StrView, SplitPair }
+
+import lib.token { TokenKind, Token, token_kind_from_name }
+
+const CORPUS_DIR: StrView = "test/lexer"
+const TOKENS_SUFFIX: StrView = ".tokens"
+const MIN_CASES: i64 = 8
+const MIN_TOKENS: i64 = 100
+
+# The four tab-separated fields of a token line.
+struct Fields
+    kind: StrView
+    line: StrView
+    column: StrView
+    text: StrView
+    newline_before: StrView
+
+[[test_helper]]
+fn split_fields(line: StrView) -> Option<Fields>
+    let first: SplitPair = line.split_once('\t')?
+    let second: SplitPair = first.after.split_once('\t')?
+    let third: SplitPair = second.after.split_once('\t')?
+    let position: SplitPair = second.before.split_once(':')?
+    Some(Fields {
+        kind: first.before,
+        line: position.before,
+        column: position.after,
+        text: third.before,
+        newline_before: third.after
+    })
+
+# The byte offset at which 1-based `line` begins.
+[[test_helper]]
+fn line_start(source: StrView, line: i64) -> i64
+    var current: i64 = 1
+    var i: i64 = 0
+    while i < source.len and current < line
+        let c: u8 = source.get(i)
+        if c == '\r'
+            if i + 1 < source.len and source.get(i + 1) == '\n'
+                i += 1
+            current += 1
+        else if c == '\n'
+            current += 1
+        i += 1
+    i
+
+# The byte length `escaped` decodes to when it matches the source at
+# `offset`, or None when it does not. No copy is made.
+[[test_helper]]
+fn matched_length(escaped: StrView, source: StrView, offset: i64) -> Option<i64>
+    var si: i64 = offset
+    var ei: i64 = 0
+    while ei < escaped.len
+        var want: u8 = escaped.get(ei)
+        ei += 1
+        if want == '\\'
+            if ei >= escaped.len
+                return None
+            let code: u8 = escaped.get(ei)
+            ei += 1
+            if code == 'n'
+                want = '\n'
+            else if code == 'r'
+                want = '\r'
+            else if code == 't'
+                want = '\t'
+            else if code == '\\'
+                want = '\\'
+            else
+                return None
+        if si >= source.len or source.get(si) != want
+            return None
+        si += 1
+    Some(si - offset)
+
+[[test_helper]]
+fn kind_named(name: StrView) -> TokenKind
+    match token_kind_from_name(name)
+        Some(k) => k
+        None =>
+            print("the corpus uses the unknown kind `{name}`\n")
+            assert false, "every corpus kind is a TokenKind"
+            TokenKind.Eof
+
+[[test_helper]]
+fn number_field(text: StrView, what: StrView) -> i64
+    match text.parse_i64()
+        Some(n) => n
+        None =>
+            print("corpus {what} is not a number: `{text}`\n")
+            assert false, "a corpus position is a number"
+            0
+
+[[test_helper]]
+fn read_text(path: StrView) -> String
+    match read_file(path)
+        Ok(text) => text
+        Err(_) =>
+            print("cannot read {path}\n")
+            assert false, "a corpus file is readable"
+            string_new()
+
+[[test]]
+fn test_corpus_is_well_formed_and_covers_the_kinds() -> i32
+    var files: Vec<String> = match list_dir(CORPUS_DIR)
+        Ok(names) => names
+        Err(_) =>
+            print("cannot list {CORPUS_DIR}\n")
+            assert false, "the lexer corpus directory is readable"
+            vec_new<String>()
+
+    var cases: i64 = 0
+    var total: i64 = 0
+    var saw_regex: bool = false
+    var saw_slash: bool = false
+    var saw_no_sub: bool = false
+    var saw_head: bool = false
+    var saw_middle: bool = false
+    var saw_tail: bool = false
+    var saw_bigint: bool = false
+    var saw_private: bool = false
+    var saw_identifier: bool = false
+    var saw_number: bool = false
+    var saw_string: bool = false
+
+    for fi in 0..files.len
+        let name: StrView = files[fi].as_view()
+        if not name.ends_with(TOKENS_SUFFIX)
+            continue
+
+        cases += 1
+        let base: StrView = name.slice(0, name.len - TOKENS_SUFFIX.len)
+        var js_name: String = string_from(base)
+        js_name.push_str(".js")
+
+        let expected_path: String = path_join(CORPUS_DIR, name)
+        let source_path: String = path_join(CORPUS_DIR, js_name.as_view())
+        let expected: String = read_text(expected_path.as_view())
+        let source: String = read_text(source_path.as_view())
+        let src: StrView = source.as_view()
+
+        var prev_end: i64 = 0
+        var saw_eof: bool = false
+        let lines: Vec<StrView> = split_lines(expected.as_view())
+        for raw_line in lines
+            let line: StrView = raw_line.trim_end()
+            if line.len == 0 or line.get(0) == '#'
+                continue
+
+            assert not saw_eof, "Eof is the last token"
+            let f: Fields = match split_fields(line)
+                Some(fields) => fields
+                None =>
+                    print("bad token line in {name}: `{line}`\n")
+                    return 1
+
+            let at_line: i64 = number_field(f.line, "line")
+            let column: i64 = number_field(f.column, "column")
+            assert f.newline_before.find_byte('\t') == f.newline_before.len, "the last field is nl"
+            let newline_before: bool = f.newline_before.eq("1")
+            assert newline_before or f.newline_before.eq("0"), "nl is 0 or 1"
+
+            let kind: TokenKind = kind_named(f.kind)
+            let start: i64 = line_start(src, at_line) + column
+            assert start >= prev_end, "tokens are recorded in source order"
+            assert start <= src.len, "a token starts inside the source"
+            let length: i64 = match matched_length(f.text, src, start)
+                Some(n) => n
+                None =>
+                    print("in {name}: `{f.text}` is not at {at_line}:{column}\n")
+                    return 1
+
+            let lexeme: StrView = src.slice(start, start + length)
+            let tok: Token = Token.new(kind, lexeme, start, at_line,
+                                       column, newline_before)
+            assert tok.end == start + length, "end is start + length"
+            prev_end = tok.end
+            total += 1
+
+            if kind == TokenKind.Eof
+                saw_eof = true
+                assert length == 0, "Eof has no text"
+                assert start == src.len, "Eof is at the end of the source"
+            else if kind == TokenKind.Regex
+                saw_regex = true
+            else if kind == TokenKind.Slash
+                saw_slash = true
+            else if kind == TokenKind.NoSubstitutionTemplate
+                saw_no_sub = true
+            else if kind == TokenKind.TemplateHead
+                saw_head = true
+            else if kind == TokenKind.TemplateMiddle
+                saw_middle = true
+            else if kind == TokenKind.TemplateTail
+                saw_tail = true
+            else if kind == TokenKind.BigInt
+                saw_bigint = true
+            else if kind == TokenKind.PrivateIdentifier
+                saw_private = true
+            else if kind == TokenKind.Identifier
+                saw_identifier = true
+            else if kind == TokenKind.Number
+                saw_number = true
+            else if kind == TokenKind.String
+                saw_string = true
+
+        assert saw_eof, "every corpus case ends with Eof"
+
+    assert cases >= MIN_CASES, "the corpus has cases"
+    assert total >= MIN_TOKENS, "the corpus has tokens"
+    assert saw_regex and saw_slash, "the corpus separates a regex from a slash"
+    assert saw_no_sub and saw_head and saw_middle and saw_tail, "the corpus has every template part"
+    assert saw_bigint, "the corpus has a BigInt"
+    assert saw_private, "the corpus has a private identifier"
+    assert saw_identifier and saw_number and saw_string, "the corpus has identifiers and literals"
+    0
