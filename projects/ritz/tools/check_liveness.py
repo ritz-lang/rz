@@ -102,6 +102,9 @@ RITZLIB_ALLOWLIST = {
                      "lands with the interpreters",
     "int_ops.ritz": "checked and overflowing integer arithmetic (AGAST #5224); "
                     "its first production importer is Rythoz's BigInt (#5186)",
+    "bitset.ritz": "BitSet, the word-packed set (AGAST #5227); its first "
+                   "production importers are Rythoz's cycle collector and z8's "
+                   "heap (epics #5182, #5183)",
     "math/trig.ritz": "the f64 trig API; its first production importer "
                       "lands with the interpreters",
     "math/hyperbolic.ritz": "the f64 hyperbolic API; its first production "
