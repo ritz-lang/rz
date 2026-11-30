@@ -1,0 +1,456 @@
+# value: what a JavaScript value is, and the conversions on primitives.
+#
+# A Value is a tag, an f64 and a handle word (docs/DESIGN.md §4.2). The tag
+# says which kind it is; a Number keeps its f64, a Boolean keeps 0 or 1 there,
+# and a heap-backed kind (String, Symbol, BigInt, Object) keeps a Handle.
+# A Handle is an index into the engine's object table, never an address:
+# value.ritz never dereferences one, so the heap can move or collect without
+# changing a Value's bits.
+#
+# This module owns ToBoolean, ToNumber and ToString for the primitives, and
+# SameValue, SameValueZero and IsStrictlyEqual. ToPrimitive and the object
+# conversions wait for the object model; until then a String's text and a
+# BigInt's zero test come from the ValueStore the engine supplies.
+#
+# The conversions are free functions, not Value methods, because a method
+# cannot carry the ValueStore type parameter they need (S-IMPL-1).
+
+import ritzlib.float { float_bits, float_from_bits, format_f64, parse_f64 }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+
+const FLOAT_SIGN_BIT: u64 = 0x8000000000000000
+const FLOAT_INF_BITS: u64 = 0x7FF0000000000000
+const FLOAT_ABS_MASK: u64 = 0x7FFFFFFFFFFFFFFF
+const FLOAT_QUIET_NAN: u64 = 0x7FF8000000000000
+const FLOAT_MANTISSA_BITS: i64 = 52
+const FLOAT_SIGNIFICAND_BITS: i64 = 53
+const FLOAT_EXPONENT_BIAS: i64 = 1023
+const FLOAT_INFINITE_EXPONENT: i64 = 2047
+const FLOAT_MANTISSA_MASK: u64 = 0x000FFFFFFFFFFFFF
+
+# A power-of-two radix contributes this many bits per digit.
+const BITS_PER_HEX_DIGIT: i64 = 4
+const BITS_PER_OCTAL_DIGIT: i64 = 3
+const BITS_PER_BINARY_DIGIT: i64 = 1
+const RADIX_HEX: i64 = 16
+const RADIX_OCTAL: i64 = 8
+const RADIX_BINARY: i64 = 2
+const RADIX_PREFIX_LEN: i64 = 2
+
+# JavaScript's StrWhiteSpace in ASCII: tab, line feed, vertical tab, form
+# feed, carriage return, space. The Unicode spaces need the UTF-16 string
+# representation the object model brings.
+const WHITESPACE_TAB: u8 = 0x09
+const WHITESPACE_LF: u8 = 0x0A
+const WHITESPACE_VT: u8 = 0x0B
+const WHITESPACE_FF: u8 = 0x0C
+const WHITESPACE_CR: u8 = 0x0D
+const WHITESPACE_SPACE: u8 = 0x20
+
+# A heap object, as an index into the engine's object table.
+pub struct Handle
+    index: u32
+
+impl Handle
+    # The handle for the object-table slot `index`. The heap decides whether
+    # a slot is live; constructing a handle does not check it.
+    pub fn new(index: u32) -> Handle
+        Handle { index: index }
+
+    # The slot this handle names.
+    pub fn index(self: Handle) -> u32
+        self.index
+
+# The kind of a JavaScript value, as the design's stable codes.
+pub enum ValueTag: u8
+    Undefined = 0
+    Null = 1
+    Boolean = 2
+    Number = 3
+    String = 4
+    Symbol = 5
+    BigInt = 6
+    Object = 7
+
+# A JavaScript value. `number` holds a Number's f64 or a Boolean's 0 or 1;
+# `payload` holds the handle of a heap-backed kind. Other tags leave both at
+# zero.
+pub struct Value
+    tag: ValueTag
+    number: f64
+    payload: Handle
+
+impl Value
+    # The value `undefined`.
+    pub fn from_undefined() -> Value
+        Value { tag: ValueTag.Undefined, number: 0.0, payload: Handle.new(0) }
+
+    # The value `null`.
+    pub fn from_null() -> Value
+        Value { tag: ValueTag.Null, number: 0.0, payload: Handle.new(0) }
+
+    # The value `b`.
+    pub fn from_bool(b: bool) -> Value
+        Value {
+            tag: ValueTag.Boolean,
+            number: if b then 1.0 else 0.0,
+            payload: Handle.new(0)
+        }
+
+    # The Number `n`, keeping -0, NaN and the infinities as they are.
+    pub fn from_number(n: f64) -> Value
+        Value { tag: ValueTag.Number, number: n, payload: Handle.new(0) }
+
+    # The String whose text the heap holds at `handle`.
+    pub fn from_string(handle: Handle) -> Value
+        Value { tag: ValueTag.String, number: 0.0, payload: handle }
+
+    # The Symbol at `handle`.
+    pub fn from_symbol(handle: Handle) -> Value
+        Value { tag: ValueTag.Symbol, number: 0.0, payload: handle }
+
+    # The BigInt at `handle`.
+    pub fn from_bigint(handle: Handle) -> Value
+        Value { tag: ValueTag.BigInt, number: 0.0, payload: handle }
+
+    # The Object at `handle`.
+    pub fn from_object(handle: Handle) -> Value
+        Value { tag: ValueTag.Object, number: 0.0, payload: handle }
+
+    # What kind of value this is.
+    pub fn tag(self: @Value) -> ValueTag
+        self.tag
+
+    # The number a Number value holds; None for every other kind.
+    pub fn as_number(self: @Value) -> Option<f64>
+        if self.tag == ValueTag.Number
+            return Some(self.number)
+        None
+
+    # The boolean a Boolean value holds; None for every other kind.
+    pub fn as_bool(self: @Value) -> Option<bool>
+        if self.tag == ValueTag.Boolean
+            return Some(self.number != 0.0)
+        None
+
+    # The handle a String value holds; None for every other kind.
+    pub fn as_string(self: @Value) -> Option<Handle>
+        if self.tag == ValueTag.String
+            return Some(self.payload)
+        None
+
+# What value.ritz needs from the engine's object table. The heap implements
+# this; a Value's handle is only ever resolved through it.
+pub trait ValueStore
+    # The text of the String at `handle`; the view is into this store. The
+    # handle must be live.
+    fn string_text(self: @Self, handle: Handle) -> StrView
+
+    # True when the BigInt at `handle` is 0n.
+    fn bigint_is_zero(self: @Self, handle: Handle) -> bool
+
+# Why ToNumber cannot convert a value. Symbol and BigInt throw a TypeError in
+# JavaScript; Object needs ToPrimitive, which the object model owns.
+pub enum ToNumberError
+    Symbol
+    BigInt
+    Object
+
+# Why ToString cannot convert a value. Symbol throws a TypeError in
+# JavaScript; BigInt and Object need the object model to supply their text.
+pub enum ToStringError
+    Symbol
+    BigInt
+    Object
+
+fn quiet_nan() -> f64
+    float_from_bits(FLOAT_QUIET_NAN)
+
+# NaN is the one f64 unequal to itself.
+fn number_is_nan(n: f64) -> bool
+    n != n
+
+fn is_js_space(c: u8) -> bool
+    if c == WHITESPACE_TAB or c == WHITESPACE_LF
+        return true
+    if c == WHITESPACE_VT or c == WHITESPACE_FF
+        return true
+    c == WHITESPACE_CR or c == WHITESPACE_SPACE
+
+# `text` without JavaScript's ASCII StrWhiteSpace at either end.
+fn trim_js_space(text: StrView) -> StrView
+    var start: i64 = 0
+    var end: i64 = text.len
+    while start < end and is_js_space(text.get(start))
+        start += 1
+    while end > start and is_js_space(text.get(end - 1))
+        end -= 1
+    text.slice(start, end)
+
+# The value of a base-N digit, or None when `c` is no digit.
+fn digit_value(c: u8) -> Option<i64>
+    if c >= '0' and c <= '9'
+        return Some((c - '0') as i64)
+    if c >= 'a' and c <= 'z'
+        return Some((c - 'a') as i64 + 10)
+    if c >= 'A' and c <= 'Z'
+        return Some((c - 'A') as i64 + 10)
+    None
+
+# How many bits `d` needs; `d` is a nonzero digit below 16.
+fn bit_length_small(d: u64) -> i64
+    if d >= 8
+        return 4
+    if d >= 4
+        return 3
+    if d >= 2
+        return 2
+    1
+
+# The integer `digits` spells in `radix` (2, 8 or 16), rounded to the nearest
+# f64. None when a byte is not a digit of that radix or there are no digits.
+#
+# The radix is a power of two, so the leading 54 bits and a sticky bit decide
+# the rounding of any length: large literals cost one pass and no allocation.
+fn radix_value(digits: StrView, radix: i64) -> Option<f64>
+    if digits.is_empty()
+        return None
+    var per_digit: i64 = BITS_PER_BINARY_DIGIT
+    if radix == RADIX_HEX
+        per_digit = BITS_PER_HEX_DIGIT
+    else if radix == RADIX_OCTAL
+        per_digit = BITS_PER_OCTAL_DIGIT
+    let base: u64 = radix as u64
+    var first: i64 = digits.len
+    var i: i64 = 0
+    while i < digits.len
+        let digit: u64 = match digit_value(digits.get(i))
+            Some(d) => d as u64
+            None => return None
+        if digit >= base
+            return None
+        if first == digits.len and digit != 0
+            first = i
+        i += 1
+    if first == digits.len
+        return Some(0.0)
+    let significant: i64 = digits.len - first
+    let leading: u64 = (digit_value(digits.get(first)).unwrap_or(0)) as u64
+    let total_bits: i64 = (significant - 1) * per_digit + bit_length_small(leading)
+    if total_bits <= FLOAT_SIGNIFICAND_BITS
+        var exact: u64 = 0
+        for j in first..digits.len
+            exact = exact * base + (digit_value(digits.get(j)).unwrap_or(0)) as u64
+        return Some(exact as f64)
+    # Keep the leading 54..57 bits, then round to nearest, ties to even.
+    var captured: u64 = leading
+    var have: i64 = bit_length_small(leading)
+    var at: i64 = first + 1
+    var sticky: bool = false
+    while at < digits.len and have < FLOAT_SIGNIFICAND_BITS + 1
+        let digit: u64 = (digit_value(digits.get(at)).unwrap_or(0)) as u64
+        captured = (captured << per_digit) | digit
+        have += per_digit
+        at += 1
+    while at < digits.len
+        if (digit_value(digits.get(at)).unwrap_or(0)) != 0
+            sticky = true
+        at += 1
+    let dropped: i64 = have - FLOAT_SIGNIFICAND_BITS
+    var quotient: u64 = captured >> dropped
+    let guard: u64 = (captured >> (dropped - 1)) & 1
+    let below_guard: bool = (captured & ((1 << (dropped - 1)) - 1)) != 0
+    let round_up: bool = guard == 1 and (sticky or below_guard or (quotient & 1) == 1)
+    var exponent: i64 = total_bits - FLOAT_SIGNIFICAND_BITS
+    if round_up
+        quotient += 1
+        if quotient == (1 << FLOAT_SIGNIFICAND_BITS)
+            quotient = quotient >> 1
+            exponent += 1
+    let biased: i64 = exponent + FLOAT_EXPONENT_BIAS + FLOAT_MANTISSA_BITS
+    if biased >= FLOAT_INFINITE_EXPONENT
+        return Some(float_from_bits(FLOAT_INF_BITS))
+    let bits: u64 = ((biased as u64) << FLOAT_MANTISSA_BITS) | (quotient & FLOAT_MANTISSA_MASK)
+    Some(float_from_bits(bits))
+
+# The f64 a StrUnsignedDecimalLiteral (or a signed one) spells, or None when
+# `text` is outside that grammar.
+fn decimal_value(text: StrView) -> Option<f64>
+    var i: i64 = 0
+    if i < text.len and (text.get(i) == '+' or text.get(i) == '-')
+        i += 1
+    var digits: i64 = 0
+    while i < text.len and text.get(i) >= '0' and text.get(i) <= '9'
+        i += 1
+        digits += 1
+    if i < text.len and text.get(i) == '.'
+        i += 1
+        while i < text.len and text.get(i) >= '0' and text.get(i) <= '9'
+            i += 1
+            digits += 1
+    if digits == 0
+        return None
+    if i < text.len and (text.get(i) == 'e' or text.get(i) == 'E')
+        i += 1
+        if i < text.len and (text.get(i) == '+' or text.get(i) == '-')
+            i += 1
+        var exponent_digits: i64 = 0
+        while i < text.len and text.get(i) >= '0' and text.get(i) <= '9'
+            i += 1
+            exponent_digits += 1
+        if exponent_digits == 0
+            return None
+    if i != text.len
+        return None
+    match parse_f64(text)
+        Ok(n) => Some(n)
+        Err(_) => None      # the grammar above is a subset of parse_f64's
+
+# The number `text` means under JavaScript's ToNumber, including the empty
+# string as +0 and the 0x/0o/0b integer forms (which take no sign). Text that
+# is not a number literal is NaN.
+pub fn string_to_number(text: StrView) -> f64
+    let trimmed: StrView = trim_js_space(text)
+    if trimmed.is_empty()
+        return 0.0
+    if trimmed.eq("Infinity") or trimmed.eq("+Infinity")
+        return float_from_bits(FLOAT_INF_BITS)
+    if trimmed.eq("-Infinity")
+        return float_from_bits(FLOAT_SIGN_BIT | FLOAT_INF_BITS)
+    if trimmed.len >= RADIX_PREFIX_LEN and trimmed.get(0) == '0'
+        let marker: u8 = trimmed.get(RADIX_PREFIX_LEN - 1)
+        if marker == 'x' or marker == 'X'
+            return radix_value(trimmed.skip(RADIX_PREFIX_LEN), RADIX_HEX).unwrap_or(quiet_nan())
+        if marker == 'o' or marker == 'O'
+            return radix_value(trimmed.skip(RADIX_PREFIX_LEN), RADIX_OCTAL).unwrap_or(quiet_nan())
+        if marker == 'b' or marker == 'B'
+            return radix_value(trimmed.skip(RADIX_PREFIX_LEN), RADIX_BINARY).unwrap_or(quiet_nan())
+    match decimal_value(trimmed)
+        Some(n) => n
+        None => quiet_nan()
+
+# The text Number::toString gives `n`: the shortest round-trip decimal in
+# ECMAScript's layout, with the special values and -0 spelled as the spec
+# does ("0", not "-0"; format_f64 keeps the sign to round-trip the bits). The
+# caller owns the String.
+pub fn number_to_string(n: f64) -> String
+    let bits: u64 = float_bits(n)
+    let magnitude: u64 = bits & FLOAT_ABS_MASK
+    if magnitude > FLOAT_INF_BITS
+        return string_from("NaN")
+    if magnitude == FLOAT_INF_BITS
+        if (bits & FLOAT_SIGN_BIT) != 0
+            return string_from("-Infinity")
+        return string_from("Infinity")
+    if n == 0.0
+        return string_from("0")
+    format_f64(n)
+
+# ToBoolean: false for undefined, null, ±0, NaN, the empty string and 0n;
+# true for every other value.
+pub fn to_boolean<S: ValueStore>(value: Value, store: @S) -> bool
+    match value.tag
+        ValueTag.Undefined => false
+        ValueTag.Null => false
+        ValueTag.Boolean => value.number != 0.0
+        ValueTag.Number => not number_is_nan(value.number) and value.number != 0.0
+        ValueTag.String => not store.string_text(value.payload).is_empty()
+        ValueTag.Symbol => true
+        ValueTag.BigInt => not store.bigint_is_zero(value.payload)
+        ValueTag.Object => true
+
+# ToNumber for the primitive kinds. A String's text comes from `store`. A
+# Symbol or BigInt is the TypeError the spec names; an Object waits for
+# ToPrimitive.
+pub fn to_number<S: ValueStore>(value: Value, store: @S) -> Result<f64, ToNumberError>
+    match value.tag
+        ValueTag.Undefined => Ok(quiet_nan())
+        ValueTag.Null => Ok(0.0)
+        ValueTag.Boolean => Ok(value.number)
+        ValueTag.Number => Ok(value.number)
+        ValueTag.String => Ok(string_to_number(store.string_text(value.payload)))
+        ValueTag.Symbol => Err(ToNumberError.Symbol)
+        ValueTag.BigInt => Err(ToNumberError.BigInt)
+        ValueTag.Object => Err(ToNumberError.Object)
+
+# ToString for numbers, strings and the non-heap primitives. A Symbol is the
+# TypeError the spec names; a BigInt or Object waits for the object model.
+# The caller owns the returned text.
+pub fn to_string<S: ValueStore>(value: Value, store: @S) -> Result<String, ToStringError>
+    match value.tag
+        ValueTag.Undefined => Ok(string_from("undefined"))
+        ValueTag.Null => Ok(string_from("null"))
+        ValueTag.Boolean =>
+            if value.number != 0.0
+                return Ok(string_from("true"))
+            return Ok(string_from("false"))
+        ValueTag.Number => Ok(number_to_string(value.number))
+        ValueTag.String => Ok(string_from(store.string_text(value.payload)))
+        ValueTag.Symbol => Err(ToStringError.Symbol)
+        ValueTag.BigInt => Err(ToStringError.BigInt)
+        ValueTag.Object => Err(ToStringError.Object)
+
+# True when two String values hold the same text. Equal handles name one
+# object, so their text is equal without asking the store.
+fn strings_equal<S: ValueStore>(a: Value, b: Value, store: @S) -> bool
+    if a.payload.index == b.payload.index
+        return true
+    store.string_text(a.payload).eq(store.string_text(b.payload))
+
+# SameValue (§7.2.11): NaN equals NaN, and +0 differs from -0. Two Symbols
+# compare by identity; two BigInts do too until the heap canonicalises them.
+pub fn same_value<S: ValueStore>(a: Value, b: Value, store: @S) -> bool
+    if a.tag != b.tag
+        return false
+    match a.tag
+        ValueTag.Undefined => true
+        ValueTag.Null => true
+        ValueTag.Boolean => a.number == b.number
+        ValueTag.Number =>
+            if number_is_nan(a.number) and number_is_nan(b.number)
+                return true
+            if a.number == 0.0 and b.number == 0.0
+                return float_bits(a.number) == float_bits(b.number)
+            a.number == b.number
+        ValueTag.String => strings_equal(a, b, store)
+        ValueTag.Symbol => a.payload.index == b.payload.index
+        ValueTag.BigInt => a.payload.index == b.payload.index
+        ValueTag.Object => a.payload.index == b.payload.index
+
+# SameValueZero: like SameValue, but +0 and -0 are equal.
+pub fn same_value_zero<S: ValueStore>(a: Value, b: Value, store: @S) -> bool
+    if a.tag != b.tag
+        return false
+    match a.tag
+        ValueTag.Undefined => true
+        ValueTag.Null => true
+        ValueTag.Boolean => a.number == b.number
+        ValueTag.Number =>
+            if number_is_nan(a.number) and number_is_nan(b.number)
+                return true
+            a.number == b.number
+        ValueTag.String => strings_equal(a, b, store)
+        ValueTag.Symbol => a.payload.index == b.payload.index
+        ValueTag.BigInt => a.payload.index == b.payload.index
+        ValueTag.Object => a.payload.index == b.payload.index
+
+# IsStrictlyEqual (§7.2.14): NaN differs from itself, ±0 are equal, and
+# strings compare by text. Symbols, BigInts and objects compare by handle.
+pub fn is_strictly_equal<S: ValueStore>(a: Value, b: Value, store: @S) -> bool
+    if a.tag != b.tag
+        return false
+    match a.tag
+        ValueTag.Undefined => true
+        ValueTag.Null => true
+        ValueTag.Boolean => a.number == b.number
+        ValueTag.Number =>
+            if number_is_nan(a.number) or number_is_nan(b.number)
+                return false
+            a.number == b.number
+        ValueTag.String => strings_equal(a, b, store)
+        ValueTag.Symbol => a.payload.index == b.payload.index
+        ValueTag.BigInt => a.payload.index == b.payload.index
+        ValueTag.Object => a.payload.index == b.payload.index
