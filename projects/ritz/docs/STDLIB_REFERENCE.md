@@ -33,7 +33,7 @@ Ritzlib is built on three core principles:
 ### Core and hosted
 
 ritzlib has two layers (AGAST #4119). The **core** (`str`, `strview`, `span`,
-`option`, `result`, `cmp`, `gvec`, `arena`, `string`, `hashmap`, `indexmap`,
+`option`, `result`, `cmp`, `gvec`, `deque`, `arena`, `string`, `hashmap`, `indexmap`,
 `siphash`, `memory`, and `fmt.digits`, `drop` and `hash`, which they use)
 builds for a freestanding target, such as a kernel
 with no syscalls: no core module imports a module outside the core, so
@@ -80,6 +80,7 @@ itself.
 3. [Collections](#collections)
    - [gvec](#gvec) - Generic dynamic array (`Vec<T>`)
    - [bitset](#bitset) - Growable 64-bit word bit set with rank and iteration
+   - [deque](#deque) - Growable ring buffer (`VecDeque<T>`)
    - [arena](#arena) - Typed slab addressed by generational handles
    - [string](#string) - Owned UTF-8 strings
    - [hashmap](#hashmap) - Hash map for i64 keys
@@ -810,6 +811,75 @@ fn main() -> i32
             Some(i) => sum = sum + i
             None => break
     (sum - 137) as i32          # 3 + 64 + 70
+```
+
+---
+
+### deque
+
+**Module**: `ritzlib.deque`
+
+`VecDeque<T>` is a growable ring buffer: push and pop at either end cost O(1)
+amortised, not a shift of the whole run. It is the collection where the front
+moves too: job and microtask queues, breadth-first walks, retransmit queues.
+Growth reallocates and moves the live elements into order from slot 0;
+capacity arithmetic is checked, and a push that cannot grow returns `false`
+and leaves the deque unchanged.
+
+```ritz
+struct VecDeque<T>
+    data: *T       # The ring buffer: `cap` slots, each one element
+    head: i64      # Slot holding the front element when `len` > 0
+    len: i64       # Live elements, in logical order from `head`
+    cap: i64       # Allocated slots (number of T elements)
+```
+
+**Constructors** are associated functions; the element type follows the
+binding:
+
+| Method | Signature | Description |
+|--------|-----------|-------------|
+| `VecDeque.new()` | `fn() -> VecDeque<T>` | Empty; allocates on the first push |
+| `VecDeque.with_capacity(cap)` | `fn(cap: i64) -> VecDeque<T>` | Empty with room for `cap`; a non-positive or unallocatable `cap` gives an empty deque |
+
+**Methods**:
+
+| Method | Signature | Description |
+|--------|-----------|-------------|
+| `d.push_back(item)` | `fn(item: T) -> bool` | Add at the back; false only when the growth allocation fails |
+| `d.push_front(item)` | `fn(item: T) -> bool` | Add at the front; false only when the growth allocation fails |
+| `d.pop_back()` | `fn() -> Option<T>` | Remove and return the back, or None when empty |
+| `d.pop_front()` | `fn() -> Option<T>` | Remove and return the front, or None when empty |
+| `d.front()` | `fn() -> Option<@T>` | The front element, or None |
+| `d.back()` | `fn() -> Option<@T>` | The back element, or None |
+| `d.get(i)` | `fn(i: i64) -> Option<@T>` | Element at logical position `i`, or None when out of range |
+| `d.len()` | `fn() -> i64` | Live elements |
+| `d.is_empty()` | `fn() -> bool` | True when empty |
+| `d.cap()` | `fn() -> i64` | Allocated slots |
+| `d.clear()` | `fn()` | Drop every element, keeping the buffer |
+| `d.as_slices()` | `fn() -> DequeSlices<T>` | The two contiguous runs, in order |
+| `d.iter()` | `fn() -> DequeIter<T>` | A walk front to back; `it.next()` gives `Option<@T>` |
+
+`DequeSlices<T>` has `first: Span<T>` and `second: Span<T>`; `first` then
+`second` is the deque in order, and both view the deque's buffer. `DequeIter<T>`
+borrows the deque and is valid until it is changed.
+
+```ritz
+import ritzlib.deque
+
+pub fn main() -> i32
+    var q: VecDeque<i32> = VecDeque.new()
+    q.push_back(2)
+    q.push_front(1)
+    var total: i32 = 0
+    var it: DequeIter<i32> = q.iter()
+    loop
+        match it.next()
+            Some(x) =>
+                total = total + *x
+            None =>
+                break
+    total - 3
 ```
 
 ---
