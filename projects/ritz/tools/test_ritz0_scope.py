@@ -578,6 +578,10 @@ def test_the_scope_tool_is_a_harness_input(real_scopes):
     ("projects/ritz/tools/known_failures.py", True, True),
     ("projects/ritz/tools/ritz0_scope.py", True, False),
     ("projects/ritz/cache.py", True, True),
+    # AGAST #5088: #5076 made the Makefile evaluate
+    # `$(shell $(PYTHON) tools/job_sizing.py ...)`, so `make harness-selftest`
+    # execs it; regression.sh calls it too.
+    ("projects/ritz/tools/job_sizing.py", True, True),
     ("projects/ritz/Makefile", True, True),
     ("projects/ritz/examples/tier1_basics/01_hello/src/main.ritz", True, True),
     ("projects/ritz/examples/tier1_basics/01_hello/test.sh", True, True),
@@ -930,6 +934,19 @@ def test_the_harness_audit_covers_compiler_identity_and_the_listing():
     assert ritz0_scope.audit(REAL, ritz0_scope.HARNESS, log) == []
 
 
+def test_the_harness_audit_covers_the_makefiles_job_sizing_read():
+    """AGAST #5088: #5076 made the Makefile evaluate
+    `$(shell $(PYTHON) tools/job_sizing.py ...)` for RATCHETS_J/PYTEST_J.
+    `make harness-selftest` parses that Makefile, so the harness execs and
+    reads the tool: it is a harness input, not only the regression step's
+    (where scripts/regression.sh line 115 calls it)."""
+    log = _trace(
+        REAL,
+        '1 openat(AT_FDCWD</x>, "@/projects/ritz/tools/job_sizing.py", O_RDONLY|O_CLOEXEC) = 3</x/projects/ritz/tools/job_sizing.py>',
+    )
+    assert ritz0_scope.audit(REAL, ritz0_scope.HARNESS, log) == []
+
+
 def test_the_harness_audit_covers_the_reject_parity_pytest_run():
     """The exact trace shape CI rejected after #4541 (AGAST #4552): the
     reject-parity self-test runs pytest, which loads ritz0/conftest.py and its
@@ -1012,7 +1029,7 @@ def test_every_declared_ritz0_listing_still_exists():
     leave a stale entry that covers nothing (the #4373 `test/` -> `tests/`
     drift), which the trace audit only catches on the next push to main."""
     for d in ritz0_scope.REGRESSION.lists:
-        if d.startswith("projects/ritz/ritz0/"):
+        if d == "projects/ritz/ritz0" or d.startswith("projects/ritz/ritz0/"):
             assert (REAL / d).is_dir(), f"{d}: declared listing, not a directory"
 
 
@@ -1027,6 +1044,22 @@ def test_the_regression_audit_covers_every_ritz0_directory_the_walk_lists():
         f'1 openat(AT_FDCWD</x>, "{p}", O_RDONLY|O_NONBLOCK|O_CLOEXEC|O_DIRECTORY) = 3<{p}>\n'
         for p in sorted(x for x in pkg.rglob("*") if x.is_dir()))
     assert log, "no ritz0 directories found"
+    assert ritz0_scope.audit(REAL, ritz0_scope.REGRESSION, log) == []
+
+
+def test_the_regression_audit_covers_every_ritz0_file_the_stamp_stats():
+    """AGAST #5088: `cache._compiler_stamp` walks ritz0/ and stats every file
+    to fingerprint the compiler cheaply.  Deleting such a file changes the
+    directory listing the walk reads, so the parent must be a declared
+    listing: ritz0/ for the excluded test_*.py and *.md, ritz0/emitter/ for
+    the emitter's test_*.py.  CI rejected exactly those 14 stats."""
+    pkg = REAL / "projects/ritz/ritz0"
+    files = sorted(p for p in pkg.rglob("*") if p.is_file()
+                   and "__pycache__" not in p.parts)
+    assert files, "no ritz0 files found"
+    log = "".join(
+        f'1 newfstatat(AT_FDCWD</x>, "{p}", {{st_mode=S_IFREG|0644, ...}}, 0) = 0\n'
+        for p in files)
     assert ritz0_scope.audit(REAL, ritz0_scope.REGRESSION, log) == []
 
 

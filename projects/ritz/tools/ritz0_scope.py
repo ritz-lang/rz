@@ -212,6 +212,10 @@ HARNESS = Step(
            "projects/ritz/cas.py",
            "projects/ritz/tools/known_failures.py",
            "projects/ritz/tools/ritz0_scope.py",
+           # The Makefile evaluates `$(shell $(PYTHON) tools/job_sizing.py
+           # ...)` (#5076), so parsing it in `make harness-selftest` execs the
+           # tool; regression.sh calls it too (AGAST #5088).
+           "projects/ritz/tools/job_sizing.py",
            "projects/ritz/ritz0/compiler_identity.py",
            "projects/ritz/ritz0/conftest.py",
            "projects/ritz/ritz0/cost_meter.py",
@@ -291,7 +295,15 @@ REGRESSION = Step(
     # Adding or removing an entry there changes that walk.  The listings are
     # declared, not the subtrees read: the test files are still never
     # opened, so `excludes` keeps a modification a skip.
+    #
+    # ritz0/ and ritz0/emitter/ are listed by that walk too, and
+    # cache._compiler_stamp stats every file under ritz0/ (a cheap superset
+    # of the compiler hash).  A stat of a file the read set excludes is
+    # covered only when its parent is a declared listing: that stat is the
+    # direct child's existence, and deleting it changes the listing
+    # (AGAST #5088; CI rejected the 14 test/*.md stats).
     lists=("projects/ritz", "projects/ritz/tools",
+           "projects/ritz/ritz0", "projects/ritz/ritz0/emitter",
            "projects/ritz/ritz0/test", "projects/ritz/ritz0/tests"),
     label="regression-step")
 
