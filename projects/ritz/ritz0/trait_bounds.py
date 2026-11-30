@@ -12,6 +12,12 @@ found after substitution, §11.4).  Two rules, each located:
     at the type argument (at the call when inferred): bound_error.  Run by
     monomorph, which is where every instance, inferred or transitive, is
     known.  ritz1's half is ritz1/src/trait_bound.ritz, on Sema (#3469).
+
+`Send` and `Sync` are marker traits: a type opts in with `impl Send for T`
+and a boundary that requires `T: Send` then refuses every type that did not.
+Ritz has no `unsafe`, so thread safety is a promise the type's module makes,
+never one the compiler infers from its fields.  The scalars carry no sharing
+state and are both without an impl.
 """
 
 from typing import Dict, Iterator, List, Optional, Tuple
@@ -20,7 +26,18 @@ import ritz_ast as rast
 from monomorph_core import GenericInferError, resolve_alias
 
 # Traits the compiler knows without a `trait` declaration (§7.8, §13.6).
-COMPILER_TRAITS = frozenset(("Drop", "Deref", "DerefMut", "Index", "IndexMut", "IndexSet"))
+COMPILER_TRAITS = frozenset((
+    "Drop", "Deref", "DerefMut", "Index", "IndexMut", "IndexSet", "Send", "Sync"))
+
+# The marker traits.  They have no methods: an impl says only that a value
+# may cross a thread boundary (`Send`) or be shared across one (`Sync`).
+MARKER_TRAITS = frozenset(("Send", "Sync"))
+
+# Scalars are the values a thread boundary can always take: no heap, no
+# sharing.  `StrView` is not one: it borrows bytes a boundary cannot see.
+SCALAR_TYPES = frozenset((
+    "i8", "i16", "i32", "i64", "i128", "u8", "u16", "u32", "u64", "u128",
+    "isize", "usize", "f32", "f64", "bool"))
 
 
 class TraitBoundError(GenericInferError):
@@ -80,6 +97,9 @@ class TraitImpls:
 
     def implements(self, ty: rast.Type, trait: str) -> bool:
         ty = resolve_alias(ty)
+        if (trait in MARKER_TRAITS and isinstance(ty, rast.NamedType)
+                and not ty.args and ty.name in SCALAR_TYPES):
+            return True
         if not isinstance(ty, rast.NamedType):
             return False  # a pointer, array or tuple has no impls (§12.2)
         if not ty.args:
