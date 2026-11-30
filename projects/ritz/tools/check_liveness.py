@@ -125,9 +125,6 @@ RITZLIB_ALLOWLIST = {
                      "lands with the interpreters",
     "math/pow.ritz": "the f64 x^y API; its first production importer "
                      "lands with the interpreters",
-    "bitset.ritz": "BitSet, the word-packed set (AGAST #5227); its first "
-                   "production importers are Rythoz's cycle collector and z8's "
-                   "heap (epics #5182, #5183)",
     "math/trig.ritz": "the f64 trig API; its first production importer "
                       "lands with the interpreters",
     "math/hyperbolic.ritz": "the f64 hyperbolic API; its first production "

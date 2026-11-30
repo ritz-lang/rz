@@ -241,6 +241,12 @@ BYVAL_MAX_BYTES = 1 << 32
 #     that copy), so no first-class `store %T %b.arg` is emitted.
 BYVAL_ALIGN = 8
 
+# Coverage-guided fuzzing: the edge-counter table a fuzz binary shares with
+# its driver. It is a power of two so an edge index is a mask, and fixed on
+# every instrumented unit so they all agree on the ABI.
+EDGE_TABLE_SIZE = 1 << 16
+EDGE_TABLE_MASK = EDGE_TABLE_SIZE - 1
+
 # AGAST #2306: a large by-value `[N]T` param is `ptr byval([N x T]) align A`
 # too, with A the ELEMENT's natural alignment rather than 8.  A byval `align`
 # also promises that the pointer the caller passes is that aligned, and a
@@ -2847,6 +2853,11 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 self._fn_defs_by_name.setdefault(item.name, item)
                 if item.name == 'main':
                     self.main_fn_def = item
+
+        # Coverage-guided fuzzing: the counter slots must exist
+        # before a body increments them.
+        if getattr(self, 'edge_counters', False):
+            self._declare_edge_counters()
 
         # Sixth pass: emit all function bodies
         # If source_file is specified, only emit bodies for functions from that file
@@ -5756,6 +5767,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         err = frame_too_large(display_name(fn_def.name), fn)
         if err is not None:
             raise err
+        if getattr(self, 'edge_counters', False):
+            self._instrument_edge_counters(fn, fn_def)
         return fn
 
     def _emit_function_body_inner(self, fn_def: rast.FnDef) -> ir.Function:
@@ -6445,6 +6458,134 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         b = ir.IRBuilder(accessor.append_basic_block('entry'))
         b.store(ir.Constant(self.i64, len(entries)), accessor.args[0])
         b.ret(table.bitcast(entry_ty.as_pointer()))
+    # =========================================================================
+    # Coverage-guided fuzzing
+    # =========================================================================
+    #
+    # A fuzz build counts edges: at each basic block's entry it hashes the
+    # transition from the previously executed block into a cell of a fixed
+    # table and increments that cell. The driver maps the table shared before
+    # forking, so a child's increments are visible to the parent after it
+    # waits, and resets it before the next execution. The previous-block slot
+    # is per-process, not shared: the driver's own instrumented code runs
+    # beside the child and must not steer the child's edge hashes.
+    #
+    # Every instrumented unit refers to the same two slots:
+    #
+    #     @__ritz_edges_cells = global ptr @scratch      ; *u64, shared table
+    #     @__ritz_edges_prev  = global ptr @prev_scratch ; *u64, private
+    #
+    # The fuzz-mode root (--fuzz-table) defines them and the accessors the
+    # driver calls; a dependency compiled with --fuzz-counters declares them
+    # external. Table indices are a hash of (unit, function, block), so the
+    # map is stable across builds of the same source.
+
+    def _declare_edge_counters(self) -> None:
+        """Declare the slots, and define them in the fuzz root.
+
+        Only `cells` is shared with the driver. `enabled` is a process-local
+        switch: the driver is never enabled, and its forked child turns it on
+        just before running the target, so the driver's own instrumented code
+        (waiting for a child, parsing the command line) writes to the private
+        `scratch` table instead and cannot pollute the measured edges.
+        `prev` is likewise private, so the driver cannot steer the child's
+        edge hashes.
+        """
+        slot_type = self.i64.as_pointer()
+        cells = ir.GlobalVariable(self.module, slot_type, name="__ritz_edges_cells")
+        prev = ir.GlobalVariable(self.module, slot_type, name="__ritz_edges_prev")
+        enabled = ir.GlobalVariable(self.module, self.i8,
+                                    name="__ritz_edges_enabled")
+        scratch_ty = ir.ArrayType(self.i64, EDGE_TABLE_SIZE)
+        scratch = ir.GlobalVariable(self.module, scratch_ty,
+                                    name="__ritz_edges_scratch")
+        self.edge_cells_global = cells
+        self.edge_prev_global = prev
+        self.edge_enabled_global = enabled
+        self.edge_scratch_global = scratch
+        if not getattr(self, 'fuzz_mode', False):
+            return
+        enabled.initializer = ir.Constant(self.i8, 0)
+        scratch.initializer = ir.Constant(scratch_ty, None)
+        cells.initializer = scratch.bitcast(slot_type)
+        prev_scratch = ir.GlobalVariable(self.module, self.i64,
+                                         name="__ritz_edges_prev_scratch")
+        prev_scratch.linkage = 'internal'
+        prev_scratch.initializer = ir.Constant(self.i64, 0)
+        prev.initializer = prev_scratch.bitcast(slot_type)
+        install = ir.Function(
+            self.module,
+            ir.FunctionType(self.i64, [slot_type]),
+            name="__ritz_edges_install")
+        b = ir.IRBuilder(install.append_basic_block('entry'))
+        b.store(install.args[0], cells)
+        b.ret(ir.Constant(self.i64, EDGE_TABLE_SIZE))
+        reset = ir.Function(
+            self.module,
+            ir.FunctionType(self.void, []),
+            name="__ritz_edges_reset")
+        b = ir.IRBuilder(reset.append_basic_block('entry'))
+        b.store(ir.Constant(self.i64, 0), prev_scratch)
+        b.ret_void()
+        child = ir.Function(
+            self.module,
+            ir.FunctionType(self.void, []),
+            name="__ritz_edges_child_begin")
+        b = ir.IRBuilder(child.append_basic_block('entry'))
+        b.store(ir.Constant(self.i8, 1), enabled)
+        b.store(ir.Constant(self.i64, 0), prev_scratch)
+        b.ret_void()
+
+    def _edge_id(self, fn_def: rast.FnDef, block_index: int) -> int:
+        """A stable 64-bit name for one block: the unit, fn and its ordinal.
+
+        The full path is deliberately absent: a fuzz target is copied into a
+        temporary directory before it is compiled, and the same source must
+        hash to the same edges in every campaign (a seed replays).
+        """
+        unit = os.path.basename(self._current_source_file or "unknown.ritz")
+        text = f"{unit}:{fn_def.name}:{block_index}".encode("utf-8")
+        h = 0xcbf29ce484222325
+        for byte in text:
+            h ^= byte
+            h = (h * 0x100000001b3) & 0xFFFFFFFFFFFFFFFF
+        return h or 1
+
+    def _instrument_edge_counters(self, fn: ir.Function,
+                                  fn_def: rast.FnDef) -> None:
+        """Increment one edge cell at the top of each block in `fn`."""
+        cells = self.edge_cells_global
+        prev = self.edge_prev_global
+        one = ir.Constant(self.i64, 1)
+        mask = ir.Constant(self.i64, EDGE_TABLE_MASK)
+        scratch = self.edge_scratch_global.bitcast(self.i64.as_pointer())
+        for index, block in enumerate(fn.blocks):
+            block_id = self._edge_id(fn_def, index)
+            b = ir.IRBuilder(block)
+            first = next((inst for inst in block.instructions
+                          if not isinstance(inst, ir.PhiInstr)), None)
+            if first is not None:
+                b.position_before(first)
+            # else: an empty block cannot be terminated; nothing to do.
+            if first is None:
+                continue
+            enabled = b.load(self.edge_enabled_global,
+                             name="__ritz_edge_enabled")
+            on = b.icmp_unsigned('!=', enabled, ir.Constant(self.i8, 0),
+                                 name="__ritz_edge_on")
+            # A disabled probe (the driver's own process) counts into private
+            # scratch memory the campaign never reads.
+            cell_base = b.select(on, b.load(cells, name="__ritz_edge_cells"),
+                                 scratch, name="__ritz_edge_base")
+            prev_slot = b.load(prev, name="__ritz_edge_prev")
+            previous = b.load(prev_slot, name="__ritz_edge_previous")
+            edge = b.xor(previous, ir.Constant(self.i64, block_id),
+                         name="__ritz_edge_id")
+            slot_index = b.and_(edge, mask, name="__ritz_edge_index")
+            slot = b.gep(cell_base, [slot_index], name="__ritz_edge_slot")
+            hits = b.load(slot, name="__ritz_edge_hits")
+            b.store(b.add(hits, one, name="__ritz_edge_next"), slot)
+            b.store(ir.Constant(self.i64, block_id >> 1), prev_slot)
 
     def _emit_start_function(self) -> None:
         """Emit the _start entry point for x86_64.
@@ -15262,6 +15403,7 @@ def emit(module: rast.Module, no_runtime: bool = False,
          test_mode: bool = False,
          fuzz_mode: bool = False,
          bench_mode: bool = False,
+         edge_counters: bool = False,
          target: str = 'x86_64-unknown-linux-gnu',
          target_os: str = 'linux',
          fn_cache_data: Optional[Dict] = None,
@@ -15286,6 +15428,10 @@ def emit(module: rast.Module, no_runtime: bool = False,
                    (AGAST #5230)
         bench_mode: If True, emit the `[[bench]]` table and no source `main`
                    (AGAST #5249)
+        edge_counters: If True, count each basic-block edge into the table
+                   the ritzunit fuzz driver maps shared. Fuzz mode implies
+                   it, and a dependency of a fuzz binary is compiled with it
+                   alone.
         target: Target triple (default: x86_64-unknown-linux-gnu)
                 Use x86_64-none-elf for freestanding/kernel builds.
         target_os: Target OS for conditional compilation (default: linux)
@@ -15318,6 +15464,7 @@ def emit(module: rast.Module, no_runtime: bool = False,
     emitter.test_mode = test_mode
     emitter.fuzz_mode = fuzz_mode
     emitter.bench_mode = bench_mode
+    emitter.edge_counters = edge_counters or fuzz_mode
     emitter.stack_protector = stack_protector
     emitter.no_red_zone = no_red_zone
     emitter.generic_fn_names = generics.fn_names

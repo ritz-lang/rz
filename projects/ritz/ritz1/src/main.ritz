@@ -270,6 +270,10 @@ fn add_enum_from_fns(ctx: *ParseCtx, m: *Module, path: StrView) -> bool
 # dropped, so lower_main leaves it alone (ritz0's _lower_main skips test mode).
 var g_test_table: i32 = 0
 
+# 1 under --fuzz-table: the fuzz driver supplies `main`, as a test runner
+# does.
+var g_fuzz_table: i32 = 0
+
 # Check this file's `main`; if it needs the entry adapter, rename it
 # `__ritz_main` and parse the adapter (plus the span runtime for a Span main)
 # into `m`, as if written in the source.  Runs on the input file's module
@@ -279,7 +283,7 @@ var g_test_table: i32 = 0
 # left to async_lower, which gives it its own synchronous wrapper.  False on
 # an error (already reported); the module is unchanged then.
 fn lower_main(ctx: *ParseCtx, m: *Module, path: StrView) -> bool
-    if g_test_table == 1
+    if g_test_table == 1 or g_fuzz_table == 1
         return true
     let f: *FnDef = main_abi_find(m)
     if f == null or f.is_async == 1
@@ -1322,6 +1326,11 @@ struct CliArgs
     # `--test-table` (AGAST #1908): compile as the root of a test binary
     # (LANGUAGE_SPEC §17.1), as ritz0's --test-table does.
     test_table: i32
+    # `--fuzz-table`: compile as the root of a fuzz binary:
+    # emit the [[fuzz]] table and the edge-counter slots (LANGUAGE_SPEC
+    # §17.1).  `--fuzz-counters` on a dependency counts edges without a table.
+    fuzz_table: i32
+    fuzz_counters: i32
     # `--iface-text` (AGAST #2113): write the input's interface text to the
     # output path instead of compiling it (ritz0/test_interface_text.py
     # compares it with ritz0's over the corpus).
@@ -1405,6 +1414,8 @@ fn parse_cli(argv: Span<StrView>) -> CliArgs
     args.target_arch = "x86_64"
     args.target = strview_empty()
     args.test_table = 0
+    args.fuzz_table = 0
+    args.fuzz_counters = 0
     args.iface_text = 0
     args.parse_only = 0
     args.stack_protector = 0
@@ -1462,6 +1473,12 @@ fn parse_cli(argv: Span<StrView>) -> CliArgs
         let is_dep: bool = opt.eq("--dep")
         if opt.eq("--test-table")
             args.test_table = 1
+            i = i + 1
+        else if opt.eq("--fuzz-table")
+            args.fuzz_table = 1
+            i = i + 1
+        else if opt.eq("--fuzz-counters")
+            args.fuzz_counters = 1
             i = i + 1
         else if opt.eq("--iface-text")
             args.iface_text = 1
@@ -1551,7 +1568,10 @@ fn drop_local_main(m: *Module)
         f = next
 
 fn print_usage()
-    eprintln("Usage: ritz1 <input.ritz> -o <output.ll> [-I <ritz_path>] [--target-os <os>] [--target-arch <arch>] [--target <triple>] [--test-table] [--iface-text] [--parse-only] [--stack-protector] [--no-red-zone] [--dep <name>=<dir>]...")
+    eprintln("Usage: ritz1 <input.ritz> -o <output.ll> [-I <ritz_path>] [--target-os <os>]")
+    eprintln("              [--target-arch <arch>] [--target <triple>] [--test-table] [--fuzz-table]")
+    eprintln("              [--fuzz-counters] [--iface-text] [--parse-only] [--stack-protector]")
+    eprintln("              [--no-red-zone] [--dep <name>=<dir>]...")
     eprintln("       ritz1 -- <input.ritz>")
 
 # Parse the main file's tokens, mark its fns local, and resolve (parse and
@@ -1651,6 +1671,11 @@ pub fn main(argv: Span<StrView>) -> i32
     # the import roots (see cache_fingerprint in fn_cache.ritz).
     g_deps = args.deps
     g_test_table = args.test_table   # lower_main (AGAST #200)
+    g_fuzz_table = args.fuzz_table   # lower_main
+    var edge_counters: i32 = args.fuzz_counters
+    if args.fuzz_table == 1
+        edge_counters = 1
+    emitter_set_fuzz_counters(edge_counters)
     emitter_set_stack_protector(args.stack_protector)   # AGAST #2590
     emitter_set_no_red_zone(args.no_red_zone)           # AGAST #4308
     let cache_fp: u64 = cache_fingerprint(args.target_os, args.target_arch, args.ritz_path, args.input_path, args.deps, args.stack_protector, args.no_red_zone, args.target)
@@ -1689,7 +1714,7 @@ pub fn main(argv: Span<StrView>) -> i32
     # no-op rebuilds (full-stack 12m30s → ~30s).
     # Test mode's IR is not the module's: it neither reads nor writes the sig
     # (ritz0 skips its fn cache in test mode too).
-    if parse_only == 0 and args.test_table == 0 and check_source_unchanged(args.input_path, src_text, args.output_path, cache_fp)
+    if parse_only == 0 and args.test_table == 0 and args.fuzz_table == 0 and check_source_unchanged(args.input_path, src_text, args.output_path, cache_fp)
         var skip_msg: String = string_from("Skipped (unchanged): ")
         skip_msg.push_str(args.input_path)
         println_string(@skip_msg)
@@ -1785,10 +1810,14 @@ pub fn main(argv: Span<StrView>) -> i32
         return 1
 
     # Test mode (LANGUAGE_SPEC §17.1): ritzunit supplies `main`, so the
-    # file's own goes, before anything can emit or call it.
-    if args.test_table == 1
+    # file's own goes, before anything can emit or call it.  A fuzz binary's
+    # driver supplies it the same way.
+    if args.test_table == 1 or args.fuzz_table == 1
         drop_local_main(m)
+    if args.test_table == 1
         emitter_set_test_mode(1)
+    if args.fuzz_table == 1
+        emitter_set_fuzz_mode(1)
 
     # An `impl` on a built-in type no module declares (AGAST #3162): before
     # the template below makes `Span` look declared.
@@ -1912,7 +1941,7 @@ pub fn main(argv: Span<StrView>) -> i32
     # can then short-circuit emission entirely — even if the orchestrator
     # wiped its artifact tempdir, the cached IR lives in the sig cache and
     # gets spliced back into the requested output.
-    if args.test_table == 1
+    if args.test_table == 1 or args.fuzz_table == 1
         return 0
     var sig_out: *SigData = sig_data_new()
     if sig_out != null

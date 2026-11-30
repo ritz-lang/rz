@@ -685,6 +685,7 @@ over `sys_mmap` / `sys_munmap` (which return `-errno` in a pointer and an
 | Function | Signature | Description |
 |----------|-----------|-------------|
 | `mmap_anon` | `fn(len: i64) -> Result<Span<u8>, Errno>` | `len` zeroed, private, read-write bytes; `Err(Inval)` for `len <= 0`, the kernel's errno otherwise |
+| `mmap_anon_shared` | `fn(len: i64) -> Result<Span<u8>, Errno>` | `len` zeroed, read-write bytes shared with processes forked after the call (a child's store is the parent's); `Err(Inval)` for `len <= 0` |
 | `munmap` | `fn(m: Span<u8>) -> Result<(), Errno>` | Unmap what `mmap_anon` returned; `Err(Inval)` for an unaligned start |
 
 ---
