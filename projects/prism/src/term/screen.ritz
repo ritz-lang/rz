@@ -1,0 +1,599 @@
+# The session's screen: a grid of styled cells, a cursor, and the rows
+# changed since they were last painted.
+#
+# Bytes in, screen state out: no I/O. A VT parser (term/parser.ritz) turns
+# the stream into actions and this applies them, so `write` is the terminal,
+# not a byte dump. Unknown sequences change nothing. A query (DSR, DA) puts
+# its reply in take_reply for the caller to write back.
+
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import term.cell { Cell }
+import term.grid { Grid, Screens }
+import term.parser { Action, Csi, Parser, parser_new }
+import term.pen { Pen }
+
+const BLANK: u8 = ' '
+const TAB_STOP: i64 = 8
+
+# Rows lo..hi changed since the last take_dirty; lo == hi for none.
+pub struct RowRange
+    lo: i64
+    hi: i64
+
+# A cols-by-rows screen with a cursor, a scroll region and the alternate
+# screen a full-screen program paints on.
+pub struct Cells
+    cols: i64
+    rows: i64
+    screens: Screens
+    row: i64                # the cursor
+    col: i64
+    saved_row: i64          # DECSC / CSI s
+    saved_col: i64
+    alt_saved_row: i64      # 1049's save across the screen switch
+    alt_saved_col: i64
+    scroll_top: i64
+    scroll_bottom: i64
+    tabs: Vec<bool>         # true at a horizontal tab stop
+    pen: Pen                # the SGR style new cells take
+    autowrap: bool
+    cursor_visible: bool
+    wrap_pending: bool      # a character at the last column waits to wrap
+    parser: Parser
+    reply: String           # query replies not yet taken
+    dirty: RowRange
+
+impl Cells
+    # A blank grid, cursor at the top left. Each edge is at least 1.
+    pub fn new(cols: i64, rows: i64) -> Cells
+        let c: i64 = if cols < 1 then 1 else cols
+        let r: i64 = if rows < 1 then 1 else rows
+        var tabs: Vec<bool> = vec_zeroed<bool>(c)
+        for i in 0..c
+            tabs.set(i, (i % TAB_STOP) == 0)
+        Cells {
+            cols: c,
+            rows: r,
+            screens: Screens.new(c, r),
+            row: 0,
+            col: 0,
+            saved_row: 0,
+            saved_col: 0,
+            alt_saved_row: 0,
+            alt_saved_col: 0,
+            scroll_top: 0,
+            scroll_bottom: r - 1,
+            tabs: tabs,
+            pen: Pen.default(),
+            autowrap: true,
+            cursor_visible: true,
+            wrap_pending: false,
+            parser: parser_new(),
+            reply: string_new(),
+            dirty: RowRange { lo: 0, hi: r }
+        }
+
+    # The screen's width in columns.
+    pub fn cols(self: @Cells) -> i64
+        self.cols
+
+    # The screen's height in rows.
+    pub fn rows(self: @Cells) -> i64
+        self.rows
+
+    # The cursor's row, 0-based.
+    pub fn cursor_row(self: @Cells) -> i64
+        self.row
+
+    # The cursor's column, 0-based.
+    pub fn cursor_col(self: @Cells) -> i64
+        self.col
+
+    # True while a full-screen program has the alternate screen.
+    pub fn is_alt(self: @Cells) -> bool
+        self.screens.on_alt()
+
+    # Whether the terminal shows its cursor (DEC private mode 25).
+    pub fn cursor_visible(self: @Cells) -> bool
+        self.cursor_visible
+
+    # The character shown at (row, col), or a blank outside the grid.
+    pub fn at(self: @Cells, row: i64, col: i64) -> u8
+        self.cell_at(row, col).ch
+
+    # The whole cell at (row, col), or a blank one outside the grid.
+    pub fn cell_at(self: @Cells, row: i64, col: i64) -> Cell
+        if row < 0 or col < 0 or row >= self.rows or col >= self.cols
+            return Cell.blank()
+        self.get_raw(row, col)
+
+    # True when `row`, trailing blanks removed, is exactly `want`.
+    pub fn row_eq(self: @Cells, row: i64, want: StrView) -> bool
+        self.screens.current().row_eq(row, want)
+
+    # True when some row, trailing blanks removed, is exactly `want`.
+    pub fn shows_line(self: @Cells, want: StrView) -> bool
+        for row in 0..self.rows
+            if self.row_eq(row, want)
+                return true
+        false
+
+    # Blank the active screen and put the cursor at the top left.
+    pub fn clear(self: @&Cells)
+        self.screens.blank_current()
+        self.row = 0
+        self.col = 0
+        self.wrap_pending = false
+        self.mark(0, self.rows)
+
+    # Put the cursor at the start of `row`, clamped to the grid.
+    pub fn go_to_row(self: @&Cells, row: i64)
+        self.row = clamp_i64(row, 0, self.rows - 1)
+        self.col = 0
+        self.wrap_pending = false
+
+    # Write `text` at the cursor, interpreting control, escape, CSI and SGR
+    # sequences as a terminal does.
+    pub fn write(self: @&Cells, text: StrView)
+        for b in text
+            self.feed(b)
+
+    # Write one byte, as write does.
+    pub fn write_byte(self: @&Cells, b: u8)
+        self.feed(b)
+
+    # Interpret one input byte: text, a control, or a whole sequence.
+    pub fn feed(self: @&Cells, b: u8)
+        match self.parser.feed(b)
+            Some(action) => self.apply(action)
+            None => pass
+
+    # The query replies (DSR, DA) buffered since the last call, then empty.
+    pub fn take_reply(self: @&Cells) -> String
+        let text: String = string_from(self.reply.as_view())
+        self.reply.clear()
+        text
+
+    # The rows changed since the last call; none are marked afterwards.
+    pub fn take_dirty(self: @&Cells) -> RowRange
+        let d: RowRange = self.dirty
+        self.dirty = RowRange { lo: 0, hi: 0 }
+        d
+
+    fn apply(self: @&Cells, action: Action)
+        match action
+            Action.Print(ch) => self.print_char(ch)
+            Action.Control(b) => self.control(b)
+            Action.Esc(b) => self.escape(b)
+            Action.Csi(c) => self.do_csi(@c)
+
+    # --- drawing ---------------------------------------------------------
+
+    fn print_char(self: @&Cells, ch: u8)
+        if self.wrap_pending
+            self.wrap_pending = false
+            if self.autowrap
+                self.col = 0
+                self.index()
+        let c: i64 = self.col
+        self.put_cell(self.row, self.col, ch)
+        if c >= self.cols - 1
+            self.wrap_pending = self.autowrap
+        else
+            self.col = c + 1
+
+    fn put_cell(self: @&Cells, row: i64, col: i64, ch: u8)
+        self.put_raw(row, col, Cell {
+            ch: ch,
+            fg: self.pen.fg,
+            bg: self.pen.bg,
+            attrs: self.pen.attrs
+        })
+        self.mark(row, row + 1)
+
+    fn control(self: @&Cells, b: u8)
+        if b == 8
+            self.wrap_pending = false
+            if self.col > 0
+                self.col -= 1
+        else if b == 9
+            self.tab_forward(1)
+        else if b == 10
+            self.col = 0
+            self.index()
+        else if b == 13
+            self.col = 0
+            self.wrap_pending = false
+        else
+            pass
+
+    # Down one row, scrolling the region at its bottom edge.
+    fn index(self: @&Cells)
+        self.wrap_pending = false
+        if self.row == self.scroll_bottom
+            self.region_scroll_up(1)
+        else if self.row + 1 < self.rows
+            self.row += 1
+
+    # Up one row, scrolling the region at its top edge.
+    fn reverse_index(self: @&Cells)
+        self.wrap_pending = false
+        if self.row == self.scroll_top
+            self.region_scroll_down(1)
+        else if self.row > 0
+            self.row -= 1
+
+    fn tab_forward(self: @&Cells, n: i64)
+        var count: i64 = n
+        while count > 0
+            var c: i64 = self.col + 1
+            while c < self.cols and not self.tabs.get(c)
+                c += 1
+            self.col = if c >= self.cols then self.cols - 1 else c
+            count -= 1
+        self.wrap_pending = false
+
+    fn tab_back(self: @&Cells, n: i64)
+        var count: i64 = n
+        while count > 0
+            var c: i64 = self.col - 1
+            while c > 0 and not self.tabs.get(c)
+                c -= 1
+            self.col = if c < 0 then 0 else c
+            count -= 1
+        self.wrap_pending = false
+
+    # --- escapes ---------------------------------------------------------
+
+    fn escape(self: @&Cells, b: u8)
+        if b == '7'
+            self.save_cursor()
+        else if b == '8'
+            self.restore_cursor()
+        else if b == 'D'
+            self.index()
+        else if b == 'E'
+            self.col = 0
+            self.index()
+        else if b == 'M'
+            self.reverse_index()
+        else if b == 'H'
+            if self.col >= 0 and self.col < self.cols
+                self.tabs.set(self.col, true)
+        else if b == 'c'
+            self.reset()
+        else
+            pass
+
+    fn save_cursor(self: @&Cells)
+        self.saved_row = self.row
+        self.saved_col = self.col
+
+    fn restore_cursor(self: @&Cells)
+        self.row = clamp_i64(self.saved_row, 0, self.rows - 1)
+        self.col = clamp_i64(self.saved_col, 0, self.cols - 1)
+        self.wrap_pending = false
+
+    # RIS: back to the state a fresh terminal is in.
+    fn reset(self: @&Cells)
+        self.screens.clear_both()
+        self.row = 0
+        self.col = 0
+        self.saved_row = 0
+        self.saved_col = 0
+        self.scroll_top = 0
+        self.scroll_bottom = self.rows - 1
+        for i in 0..self.cols
+            self.tabs.set(i, (i % TAB_STOP) == 0)
+        self.pen.reset()
+        self.autowrap = true
+        self.cursor_visible = true
+        self.wrap_pending = false
+        self.mark(0, self.rows)
+
+    # --- CSI -------------------------------------------------------------
+
+    fn do_csi(self: @&Cells, c: @Csi)
+        if c.private_marker == '?'
+            if c.final_byte == 'h'
+                self.set_modes(c, true)
+            else if c.final_byte == 'l'
+                self.set_modes(c, false)
+            return
+        match c.final_byte
+            'A' => self.cursor_up(amount(c, 0, 1))
+            'B' => self.cursor_down(amount(c, 0, 1))
+            'C' => self.cursor_right(amount(c, 0, 1))
+            'D' => self.cursor_left(amount(c, 0, 1))
+            'E' => self.cursor_next_line(amount(c, 0, 1))
+            'F' => self.cursor_prev_line(amount(c, 0, 1))
+            'G' => self.cursor_col_abs(nonzero(param(c, 0)))
+            '`' => self.cursor_col_abs(nonzero(param(c, 0)))
+            'd' => self.cursor_row_abs(nonzero(param(c, 0)))
+            'H' => self.cursor_position(nonzero(param(c, 0)), nonzero(param(c, 1)))
+            'f' => self.cursor_position(nonzero(param(c, 0)), nonzero(param(c, 1)))
+            'J' => self.erase_display(param(c, 0))
+            'K' => self.erase_line(param(c, 0))
+            'L' => self.insert_lines(amount(c, 0, 1))
+            'M' => self.delete_lines(amount(c, 0, 1))
+            '@' => self.insert_chars(amount(c, 0, 1))
+            'P' => self.delete_chars(amount(c, 0, 1))
+            'X' => self.erase_chars(amount(c, 0, 1))
+            'S' => self.region_scroll_up(amount(c, 0, 1))
+            'T' => self.region_scroll_down(amount(c, 0, 1))
+            'Z' => self.tab_back(amount(c, 0, 1))
+            'g' => self.clear_tab(param(c, 0))
+            'r' => self.set_scroll_region(c)
+            's' => self.save_cursor()
+            'u' => self.restore_cursor()
+            'm' => self.pen.apply(c)
+            'n' => self.device_status(c)
+            'c' => self.device_attributes(c)
+            _ => pass
+
+    fn cursor_up(self: @&Cells, n: i64)
+        self.row = clamp_i64(self.row - n, 0, self.rows - 1)
+        self.wrap_pending = false
+
+    fn cursor_down(self: @&Cells, n: i64)
+        self.row = clamp_i64(self.row + n, 0, self.rows - 1)
+        self.wrap_pending = false
+
+    fn cursor_right(self: @&Cells, n: i64)
+        self.col = clamp_i64(self.col + n, 0, self.cols - 1)
+        self.wrap_pending = false
+
+    fn cursor_left(self: @&Cells, n: i64)
+        self.col = clamp_i64(self.col - n, 0, self.cols - 1)
+        self.wrap_pending = false
+
+    fn cursor_next_line(self: @&Cells, n: i64)
+        self.row = clamp_i64(self.row + n, 0, self.rows - 1)
+        self.col = 0
+        self.wrap_pending = false
+
+    fn cursor_prev_line(self: @&Cells, n: i64)
+        self.row = clamp_i64(self.row - n, 0, self.rows - 1)
+        self.col = 0
+        self.wrap_pending = false
+
+    # 1-based column; a value below 1 is the first column.
+    fn cursor_col_abs(self: @&Cells, col: i64)
+        self.col = clamp_i64(col - 1, 0, self.cols - 1)
+        self.wrap_pending = false
+
+    fn cursor_row_abs(self: @&Cells, row: i64)
+        self.row = clamp_i64(row - 1, 0, self.rows - 1)
+        self.wrap_pending = false
+
+    # 1-based row and column; a value below 1 is the first.
+    fn cursor_position(self: @&Cells, row: i64, col: i64)
+        self.row = clamp_i64(row - 1, 0, self.rows - 1)
+        self.col = clamp_i64(col - 1, 0, self.cols - 1)
+        self.wrap_pending = false
+
+    fn erase_display(self: @&Cells, mode: i64)
+        if mode == 1
+            for r in 0..self.row
+                self.erase_row(r, 0, self.cols)
+            self.erase_row(self.row, 0, clamp_i64(self.col + 1, 0, self.cols))
+        else if mode == 0
+            self.erase_row(self.row, self.col, self.cols)
+            for r in self.row + 1..self.rows
+                self.erase_row(r, 0, self.cols)
+        else
+            for r in 0..self.rows
+                self.erase_row(r, 0, self.cols)
+
+    fn erase_line(self: @&Cells, mode: i64)
+        if mode == 1
+            self.erase_row(self.row, 0, clamp_i64(self.col + 1, 0, self.cols))
+        else if mode == 2
+            self.erase_row(self.row, 0, self.cols)
+        else
+            self.erase_row(self.row, self.col, self.cols)
+
+    fn erase_row(self: @&Cells, row: i64, c0: i64, c1: i64)
+        let lo: i64 = clamp_i64(c0, 0, self.cols)
+        let hi: i64 = clamp_i64(c1, 0, self.cols)
+        self.screens.current_mut().erase(row, lo, hi)
+        if hi > lo
+            self.mark(row, row + 1)
+
+    fn insert_lines(self: @&Cells, n: i64)
+        if self.row < self.scroll_top or self.row > self.scroll_bottom
+            return
+        let count: i64 = clamp_i64(n, 0, self.scroll_bottom - self.row + 1)
+        self.screens.current_mut().insert_lines(self.row, self.scroll_bottom, count)
+        self.mark(self.row, self.row + count)
+
+    fn delete_lines(self: @&Cells, n: i64)
+        if self.row < self.scroll_top or self.row > self.scroll_bottom
+            return
+        let count: i64 = clamp_i64(n, 0, self.scroll_bottom - self.row + 1)
+        self.screens.current_mut().delete_lines(self.row, self.scroll_bottom, count)
+        self.mark(self.row, self.scroll_bottom + 1)
+
+    fn insert_chars(self: @&Cells, n: i64)
+        let count: i64 = clamp_i64(n, 0, self.cols - self.col)
+        self.screens.current_mut().insert_chars(self.row, self.col, count)
+        self.mark(self.row, self.row + 1)
+
+    fn delete_chars(self: @&Cells, n: i64)
+        let count: i64 = clamp_i64(n, 0, self.cols - self.col)
+        self.screens.current_mut().delete_chars(self.row, self.col, count)
+        self.mark(self.row, self.row + 1)
+
+    fn erase_chars(self: @&Cells, n: i64)
+        let count: i64 = clamp_i64(n, 0, self.cols - self.col)
+        self.screens.current_mut().erase_chars(self.row, self.col, count)
+        self.mark(self.row, self.row + 1)
+
+    fn region_scroll_up(self: @&Cells, n: i64)
+        let span: i64 = self.scroll_bottom - self.scroll_top + 1
+        let count: i64 = clamp_i64(n, 0, span)
+        self.screens.current_mut().scroll_up(self.scroll_top, self.scroll_bottom, count)
+        self.mark(self.scroll_top, self.scroll_bottom + 1)
+
+    fn region_scroll_down(self: @&Cells, n: i64)
+        let span: i64 = self.scroll_bottom - self.scroll_top + 1
+        let count: i64 = clamp_i64(n, 0, span)
+        self.screens.current_mut().scroll_down(self.scroll_top, self.scroll_bottom, count)
+        self.mark(self.scroll_top, self.scroll_bottom + 1)
+
+    # DECSTBM: 1-based top and bottom; the default bottom is the last row.
+    fn set_scroll_region(self: @&Cells, c: @Csi)
+        let top: i64 = clamp_i64(nonzero(param(c, 0)), 1, self.rows)
+        let given_bottom: i64 = param(c, 1)
+        let bottom: i64 = if given_bottom < 1
+            self.rows
+        else
+            clamp_i64(given_bottom, 1, self.rows)
+        if top < bottom
+            self.scroll_top = top - 1
+            self.scroll_bottom = bottom - 1
+            self.row = 0
+            self.col = 0
+            self.wrap_pending = false
+
+    fn clear_tab(self: @&Cells, mode: i64)
+        if mode == 0
+            self.tabs.set(self.col, false)
+        else if mode == 3
+            for i in 0..self.cols
+                self.tabs.set(i, false)
+
+    # --- private modes ---------------------------------------------------
+
+    fn set_modes(self: @&Cells, c: @Csi, on: bool)
+        for i in 0..c.count
+            let mode: i64 = c.params[i]
+            if mode == 25
+                self.cursor_visible = on
+            else if mode == 7
+                self.autowrap = on
+                if not on
+                    self.wrap_pending = false
+            else if mode == 47
+                if on
+                    self.alt_enter_keep()
+                else
+                    self.alt_leave()
+            else if mode == 1047
+                if on
+                    self.alt_enter_clear()
+                else
+                    self.alt_leave_clear()
+            else if mode == 1049
+                if on
+                    self.alt_enter_saved()
+                else
+                    self.alt_leave_saved()
+            else
+                pass
+
+    fn alt_enter_keep(self: @&Cells)
+        if self.screens.on_alt()
+            return
+        self.screens.show_alt()
+        self.mark(0, self.rows)
+
+    fn alt_enter_clear(self: @&Cells)
+        if self.screens.on_alt()
+            return
+        self.screens.blank_alt()
+        self.screens.show_alt()
+        self.mark(0, self.rows)
+
+    fn alt_leave(self: @&Cells)
+        if not self.screens.on_alt()
+            return
+        self.screens.show_main()
+        self.mark(0, self.rows)
+
+    fn alt_leave_clear(self: @&Cells)
+        if not self.screens.on_alt()
+            return
+        self.screens.show_main()
+        self.screens.blank_alt()
+        self.mark(0, self.rows)
+
+    fn alt_enter_saved(self: @&Cells)
+        if self.screens.on_alt()
+            return
+        self.alt_saved_row = self.row
+        self.alt_saved_col = self.col
+        self.screens.blank_alt()
+        self.screens.show_alt()
+        self.row = 0
+        self.col = 0
+        self.wrap_pending = false
+        self.mark(0, self.rows)
+
+    fn alt_leave_saved(self: @&Cells)
+        if not self.screens.on_alt()
+            return
+        self.screens.show_main()
+        self.row = clamp_i64(self.alt_saved_row, 0, self.rows - 1)
+        self.col = clamp_i64(self.alt_saved_col, 0, self.cols - 1)
+        self.wrap_pending = false
+        self.mark(0, self.rows)
+
+    # --- queries ---------------------------------------------------------
+
+    fn device_status(self: @&Cells, c: @Csi)
+        let what: i64 = param(c, 0)
+        if what == 6
+            self.reply.push_str("\e[")
+            self.reply.push_i64(self.row + 1)
+            self.reply.push(';')
+            self.reply.push_i64(self.col + 1)
+            self.reply.push('R')
+        else if what == 5
+            self.reply.push_str("\e[0n")
+
+    fn device_attributes(self: @&Cells, c: @Csi)
+        if c.private_marker == '>'
+            self.reply.push_str("\e[>0;10;1c")
+        else
+            self.reply.push_str("\e[?1;2c")
+
+    # --- grid ------------------------------------------------------------
+
+    fn get_raw(self: @Cells, row: i64, col: i64) -> Cell
+        self.screens.current().get(row, col)
+
+    fn put_raw(self: @&Cells, row: i64, col: i64, cell: Cell)
+        self.screens.current_mut().set(row, col, cell)
+
+    fn mark(self: @&Cells, lo: i64, hi: i64)
+        if self.dirty.lo == self.dirty.hi
+            self.dirty = RowRange { lo: lo, hi: hi }
+            return
+        if lo < self.dirty.lo
+            self.dirty.lo = lo
+        if hi > self.dirty.hi
+            self.dirty.hi = hi
+
+fn clamp_i64(n: i64, lo: i64, hi: i64) -> i64
+    if n < lo
+        return lo
+    if n > hi
+        return hi
+    n
+
+# A 1-based coordinate to its 0-based index; zero or negative means the first.
+fn nonzero(n: i64) -> i64
+    if n < 1 then 1 else n
+
+fn param(c: @Csi, i: i64) -> i64
+    if i >= 0 and i < c.count then c.params[i] else 0
+
+fn amount(c: @Csi, i: i64, default: i64) -> i64
+    if i < 0 or i >= c.count
+        return default
+    let n: i64 = c.params[i]
+    if n < 1 then default else n

@@ -1,0 +1,409 @@
+# The VT parser and screen model: bytes in, screen state out.
+#
+# One test per sequence family, then golden transcripts for what `clear`, a
+# `ps` line with tabs, a coloured `ls` and a buddhafinger startup send.
+
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import term.cell {
+    ATTR_BOLD, ATTR_REVERSE, ATTR_UNDERLINE, Cell, ColorSpec, color_palette, color_rgb,
+}
+import term.screen { Cells }
+
+fn feed(c: @&Cells, text: StrView)
+    for b in text
+        c.feed(b)
+
+fn feed_bytes(c: @&Cells, bytes: [u8])
+    for b in bytes
+        c.feed(b)
+
+# ============================================================================
+# Colours
+# ============================================================================
+
+[[test]]
+fn test_colour_specs_resolve_to_pixels() -> i32
+    let default_spec: ColorSpec = ColorSpec.Default
+    assert default_spec.is_default(), "the default spec"
+    assert not color_palette(1).is_default(), "a palette entry is not default"
+    assert color_palette(1).eq(ColorSpec.Palette(1)), "palette equality"
+    assert not color_palette(1).eq(ColorSpec.Default), "different specs differ"
+    assert color_rgb(1, 2, 3).eq(ColorSpec.Rgb(1, 2, 3)), "RGB equality"
+    assert color_palette(1).value(false) == 0x800000, "palette red"
+    assert color_palette(1).value(true) == 0xFF0000, "bold brightens red"
+    assert color_palette(8).value(true) == 0x808080, "bright only lifts 0..7"
+    assert color_rgb(10, 20, 30).value(false) == 0x0A141E, "true colour"
+    0
+
+# ============================================================================
+# C0 controls
+# ============================================================================
+
+[[test]]
+fn test_c0_backspace_tab_line_ends_and_bell() -> i32
+    var c: Cells = Cells.new(20, 3)
+    c.write("abc")
+    c.feed(8)
+    assert c.cursor_col() == 2, "backspace moves left"
+    c.feed(9)
+    assert c.cursor_col() == 8, "tab stops every 8"
+    c.feed(9)
+    assert c.cursor_col() == 16, "the next stop"
+    c.feed(13)
+    assert c.cursor_col() == 0, "CR is column zero"
+    c.feed(10)
+    assert c.cursor_row() == 1, "LF is the next row"
+    c.feed(7)
+    assert c.cursor_row() == 1 and c.cursor_col() == 0, "BEL is ignored"
+    0
+
+[[test]]
+fn test_print_wraps_at_the_right_edge() -> i32
+    var c: Cells = Cells.new(4, 2)
+    c.write("abcd")
+    assert c.shows_line("abcd"), "a full row"
+    assert c.cursor_col() == 3, "the cursor rests on the last column"
+    c.write("e")
+    assert c.shows_line("abcd") and c.shows_line("e"), "the fifth wraps"
+    0
+
+[[test]]
+fn test_autowrap_off_overwrites_the_last_column() -> i32
+    var c: Cells = Cells.new(4, 2)
+    feed(@&c, "\e[?7l")
+    c.write("abcde")
+    assert c.shows_line("abce"), "no wrap: the last column is overwritten"
+    assert c.cursor_row() == 0, "stays on the row"
+    feed(@&c, "\e[?7h")
+    c.write("f")
+    assert c.shows_line("abcf"), "autowrap on writes the last column"
+    0
+
+# ============================================================================
+# CSI cursor movement
+# ============================================================================
+
+[[test]]
+fn test_csi_cursor_movement_and_positioning() -> i32
+    var c: Cells = Cells.new(10, 6)
+    feed(@&c, "\e[3;4H")
+    assert c.cursor_row() == 2 and c.cursor_col() == 3, "CUP is 1-based"
+    feed(@&c, "\e[2A")
+    assert c.cursor_row() == 0, "CUU"
+    feed(@&c, "\e[3B")
+    assert c.cursor_row() == 3, "CUD"
+    feed(@&c, "\e[2C")
+    assert c.cursor_col() == 5, "CUF"
+    feed(@&c, "\e[3D")
+    assert c.cursor_col() == 2, "CUB"
+    feed(@&c, "\e[5G")
+    assert c.cursor_col() == 4, "CHA"
+    feed(@&c, "\e[2d")
+    assert c.cursor_row() == 1, "VPA"
+    feed(@&c, "\e[2;3f")
+    assert c.cursor_row() == 1 and c.cursor_col() == 2, "HVP"
+    feed(@&c, "\e[99A")
+    assert c.cursor_row() == 0, "movement clamps at the top"
+    0
+
+# ============================================================================
+# Erasing
+# ============================================================================
+
+[[test]]
+fn test_erase_line_modes() -> i32
+    var c: Cells = Cells.new(6, 2)
+    c.write("abcdef")
+    feed(@&c, "\e[1;3H")
+    feed(@&c, "\e[0K")
+    assert c.row_eq(0, "ab"), "EL 0 keeps left of the cursor"
+    feed(@&c, "\e[1K")
+    assert c.row_eq(0, ""), "EL 1 also erases left of the cursor"
+    feed(@&c, "\e[1;1H")
+    c.write("uvwxyz")
+    feed(@&c, "\e[1;3H")
+    feed(@&c, "\e[2K")
+    assert c.row_eq(0, ""), "EL 2 erases the whole line"
+    0
+
+[[test]]
+fn test_erase_display_modes() -> i32
+    var c: Cells = Cells.new(4, 3)
+    c.write("aaaa\nbbbb\ncccc")
+    feed(@&c, "\e[2;3H")
+    feed(@&c, "\e[0J")
+    assert c.row_eq(0, "aaaa"), "ED 0 keeps earlier rows"
+    assert c.row_eq(1, "bb"), "ED 0 keeps left of the cursor"
+    assert c.row_eq(2, ""), "ED 0 erases later rows"
+    feed(@&c, "\e[1J")
+    assert c.row_eq(0, ""), "ED 1 erases earlier rows"
+    assert c.row_eq(1, ""), "and through the cursor"
+    var d: Cells = Cells.new(4, 3)
+    d.write("aaaa\nbbbb\ncccc")
+    feed(@&d, "\e[2J")
+    assert d.row_eq(0, "") and d.row_eq(1, "") and d.row_eq(2, ""), "ED 2 clears all"
+    0
+
+# ============================================================================
+# Line and character editing
+# ============================================================================
+
+[[test]]
+fn test_insert_and_delete_lines() -> i32
+    var c: Cells = Cells.new(8, 4)
+    c.write("one\ntwo\nthree\nfour")
+    feed(@&c, "\e[2;1H")
+    feed(@&c, "\e[2L")
+    assert c.row_eq(0, "one"), "line 0 stays"
+    assert c.row_eq(1, ""), "two blank lines are inserted"
+    assert c.row_eq(2, ""), "at the cursor"
+    assert c.row_eq(3, "two"), "pushing the rest down"
+    feed(@&c, "\e[2;1H")
+    feed(@&c, "\e[2M")
+    assert c.row_eq(1, "two"), "DL pulls a line up"
+    assert c.row_eq(2, ""), "and blanks the bottom"
+    0
+
+[[test]]
+fn test_insert_delete_and_erase_characters() -> i32
+    var c: Cells = Cells.new(8, 1)
+    c.write("abcdef")
+    feed(@&c, "\e[1;3H")
+    feed(@&c, "\e[2@")
+    assert c.row_eq(0, "ab  cdef"), "ICH inserts blanks"
+    feed(@&c, "\e[2P")
+    assert c.row_eq(0, "abcdef"), "DCH pulls the rest left"
+    feed(@&c, "\e[1;3H")
+    feed(@&c, "\e[2X")
+    assert c.row_eq(0, "ab  ef"), "ECH blanks in place"
+    0
+
+# ============================================================================
+# Scroll regions
+# ============================================================================
+
+[[test]]
+fn test_scroll_region_limits_line_feed() -> i32
+    var c: Cells = Cells.new(4, 4)
+    c.write("r0\nr1\nr2\nr3")
+    feed(@&c, "\e[2;3r")
+    assert c.cursor_row() == 0, "DECSTBM homes the cursor"
+    feed(@&c, "\e[3;1H")
+    c.feed(10)
+    assert c.row_eq(0, "r0"), "above the region is untouched"
+    assert c.row_eq(1, "r2"), "the region scrolled up"
+    assert c.row_eq(2, ""), "and blanked at the bottom"
+    assert c.row_eq(3, "r3"), "below the region is untouched"
+    feed(@&c, "\e[2S")
+    assert c.row_eq(1, "") and c.row_eq(2, ""), "SU scrolls the region"
+    feed(@&c, "\e[1T")
+    assert c.row_eq(2, ""), "SD leaves the region blank"
+    feed(@&c, "\e[r")
+    assert c.cursor_row() == 0, "a full region homes the cursor"
+    0
+
+# ============================================================================
+# Saving the cursor
+# ============================================================================
+
+[[test]]
+fn test_save_and_restore_cursor() -> i32
+    var c: Cells = Cells.new(10, 4)
+    feed(@&c, "\e[3;4H")
+    feed(@&c, "\e7")
+    feed(@&c, "\e[1;1H")
+    feed(@&c, "\e8")
+    assert c.cursor_row() == 2 and c.cursor_col() == 3, "DECRC restores DECSC"
+    feed(@&c, "\e[4;2H")
+    feed(@&c, "\e[s")
+    feed(@&c, "\e[1;1H")
+    feed(@&c, "\e[u")
+    assert c.cursor_row() == 3 and c.cursor_col() == 1, "CSI u restores CSI s"
+    0
+
+# ============================================================================
+# SGR
+# ============================================================================
+
+[[test]]
+fn test_sgr_colours_and_attributes() -> i32
+    var c: Cells = Cells.new(20, 2)
+    feed(@&c, "\e[31mR\e[0m")
+    let r: Cell = c.cell_at(0, 0)
+    assert r.ch == 'R', "the text"
+    assert r.fg.eq(color_palette(1)), "red is palette 1"
+    assert r.attrs == 0, "no attributes"
+    feed(@&c, "\e[1;4;7;42mX\e[0m")
+    let x = c.cell_at(0, 1)
+    assert (x.attrs & ATTR_BOLD) != 0, "bold"
+    assert (x.attrs & ATTR_UNDERLINE) != 0, "underline"
+    assert (x.attrs & ATTR_REVERSE) != 0, "reverse"
+    assert x.bg.eq(color_palette(2)), "green background"
+    feed(@&c, "\e[91mY")
+    assert c.cell_at(0, 2).fg.eq(color_palette(9)), "bright red is palette 9"
+    feed(@&c, "\e[38;5;196mZ")
+    assert c.cell_at(0, 3).fg.eq(color_palette(196)), "256 colours"
+    feed(@&c, "\e[38;2;10;20;30mW")
+    assert c.cell_at(0, 4).fg.eq(color_rgb(10, 20, 30)), "24-bit foreground"
+    feed(@&c, "\e[48;2;1;2;3mV")
+    assert c.cell_at(0, 5).bg.eq(color_rgb(1, 2, 3)), "24-bit background"
+    feed(@&c, "\e[39;49mU")
+    assert c.cell_at(0, 6).fg.is_default(), "39 is the default foreground"
+    assert c.cell_at(0, 6).bg.is_default(), "49 is the default background"
+    0
+
+[[test]]
+fn test_sgr_reset_clears_previous_attributes() -> i32
+    var c: Cells = Cells.new(8, 1)
+    feed(@&c, "\e[1;4;31mA")
+    feed(@&c, "\e[0mB")
+    let b = c.cell_at(0, 1)
+    assert b.attrs == 0, "reset clears bold and underline"
+    assert b.fg.is_default(), "and the colour"
+    0
+
+# ============================================================================
+# Private modes
+# ============================================================================
+
+[[test]]
+fn test_private_mode_cursor_visibility() -> i32
+    var c: Cells = Cells.new(8, 2)
+    assert c.cursor_visible(), "visible by default"
+    feed(@&c, "\e[?25l")
+    assert not c.cursor_visible(), "hidden"
+    feed(@&c, "\e[?25h")
+    assert c.cursor_visible(), "shown again"
+    0
+
+[[test]]
+fn test_alternate_screen_1049_restores_the_shell() -> i32
+    var c: Cells = Cells.new(10, 3)
+    c.write("shell")
+    feed(@&c, "\e[?1049h")
+    assert c.is_alt(), "on the alternate screen"
+    assert not c.shows_line("shell"), "which starts blank"
+    c.write("editor")
+    feed(@&c, "\e[?1049l")
+    assert not c.is_alt(), "back on the main screen"
+    assert c.shows_line("shell"), "the shell's screen is back"
+    assert not c.shows_line("editor"), "the editor's screen is gone"
+    0
+
+[[test]]
+fn test_alternate_screen_47_keeps_the_other_screen() -> i32
+    var c: Cells = Cells.new(10, 3)
+    c.write("main")
+    feed(@&c, "\e[?47h")
+    assert c.is_alt(), "on the alternate screen"
+    assert not c.shows_line("main"), "which starts blank"
+    feed(@&c, "\e[1;1H")
+    c.write("alt")
+    assert c.shows_line("alt"), "the alternate screen has its own text"
+    feed(@&c, "\e[?47l")
+    assert c.shows_line("main"), "the main screen is unchanged"
+    assert not c.shows_line("alt"), "the alternate screen is separate"
+    0
+
+# ============================================================================
+# Replies
+# ============================================================================
+
+[[test]]
+fn test_queries_reply_with_cursor_and_attributes() -> i32
+    var c: Cells = Cells.new(10, 3)
+    feed(@&c, "\e[2;5H")
+    feed(@&c, "\e[6n")
+    let cursor: String = c.take_reply()
+    assert cursor.eq("\e[2;5R"), "DSR reports the 1-based cursor"
+    assert c.take_reply().len() == 0, "the reply is taken once"
+    feed(@&c, "\e[c")
+    assert c.take_reply().eq("\e[?1;2c"), "DA"
+    0
+
+# ============================================================================
+# Swallowing
+# ============================================================================
+
+[[test]]
+fn test_unknown_and_malformed_sequences_are_swallowed() -> i32
+    var c: Cells = Cells.new(10, 2)
+    feed(@&c, "\e[99z")
+    assert c.shows_line(""), "an unknown CSI prints nothing"
+    feed(@&c, "\e]0;a title\x07")
+    assert c.shows_line(""), "an OSC title is swallowed"
+    feed(@&c, "\e[31")
+    assert c.shows_line(""), "an unfinished CSI prints nothing"
+    feed(@&c, "\eZok")
+    assert c.shows_line("ok"), "the sequence's own bytes are not text"
+    0
+
+# ============================================================================
+# UTF-8
+# ============================================================================
+
+[[test]]
+fn test_utf8_decodes_to_one_cell_or_a_replacement() -> i32
+    var c: Cells = Cells.new(6, 1)
+    c.write("A")
+    let e_acute: [2]u8 = [0xC3, 0xA9]
+    feed_bytes(@&c, @e_acute)
+    let check: [3]u8 = [0xE2, 0x9C, 0x93]
+    feed_bytes(@&c, @check)
+    assert c.at(0, 1) == '?', "a non-ASCII codepoint is one replacement"
+    assert c.at(0, 2) == '?', "not three raw bytes"
+    assert c.at(0, 3) == ' ', "the decoder consumed the whole sequence"
+    c.feed(0x80)
+    assert c.at(0, 3) == '?', "a lone continuation byte is a replacement"
+    0
+
+# ============================================================================
+# Golden transcripts
+# ============================================================================
+
+[[test]]
+fn test_golden_clear_transcript() -> i32
+    var c: Cells = Cells.new(20, 4)
+    c.write("old text")
+    feed(@&c, "\e[2J\e[H")
+    assert not c.shows_line("old text"), "clear erases the screen"
+    assert c.cursor_row() == 0 and c.cursor_col() == 0, "and homes the cursor"
+    0
+
+[[test]]
+fn test_golden_ps_line_with_tabs() -> i32
+    var c: Cells = Cells.new(40, 4)
+    feed(@&c, "\e[?7h")
+    c.write("PID\tTTY\tTIME\tCMD\n")
+    c.write("1\ttty0\t00:00\tsh\n")
+    assert c.row_eq(0, "PID     TTY     TIME    CMD"), "the header's columns"
+    assert c.row_eq(1, "1       tty0    00:00   sh"), "a ps row"
+    0
+
+[[test]]
+fn test_golden_coloured_ls_line() -> i32
+    var c: Cells = Cells.new(30, 2)
+    feed(@&c, "\e[01;34mdir\e[0m  file\n")
+    assert c.row_eq(0, "dir  file"), "the text without the escapes"
+    let dir = c.cell_at(0, 0)
+    assert dir.fg.eq(color_palette(4)), "a directory is blue"
+    assert (dir.attrs & ATTR_BOLD) != 0, "and bold"
+    assert c.cell_at(0, 5).fg.is_default(), "a plain file is the default ink"
+    0
+
+[[test]]
+fn test_golden_buddhafinger_startup() -> i32
+    var c: Cells = Cells.new(20, 5)
+    c.write("shell")
+    feed(@&c, "\e[?1049h\e[?25l\e[2J\e[H\e[0m")
+    assert c.is_alt(), "the editor runs on the alternate screen"
+    assert not c.cursor_visible(), "it hides the cursor while it paints"
+    assert not c.shows_line("shell"), "the shell's screen is saved"
+    feed(@&c, "\e[1;1H-- READY --")
+    assert c.row_eq(0, "-- READY --"), "its first frame"
+    feed(@&c, "\e[?1049l\e[?25h")
+    assert not c.is_alt() and c.cursor_visible(), "leaving restores the terminal"
+    assert c.shows_line("shell"), "and the shell's screen"
+    0
