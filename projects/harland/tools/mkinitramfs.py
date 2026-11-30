@@ -6,6 +6,7 @@ Creates a TAR archive containing:
 - /bin/* - User programs
 - /test/* - Test fixtures (AGAST #5092)
 - /etc/* - Configuration files
+- /usr/share/zoneinfo/* - the pinned IANA zone files, and /etc/localtime
 """
 
 import argparse
@@ -14,6 +15,12 @@ import tarfile
 import tempfile
 import subprocess
 from pathlib import Path
+
+# The IANA zone files this image ships at /usr/share/zoneinfo, from the
+# harland project's pinned subset (docs/ZONEINFO.md). Harland has no
+# /usr/share/zoneinfo of its own, so ritzlib.tz cannot load a zone without
+# them.
+ZONEINFO_DIR = Path(__file__).resolve().parent.parent / "zoneinfo"
 
 
 def _find_elf(name: str, dirs: tuple[Path, ...]) -> Path | None:
@@ -70,7 +77,9 @@ def _add_extra(tar: tarfile.TarFile, specs: list[str], added: set[str],
 
 def create_initramfs(bin_dir: Path, output: Path, extra_files: dict = None,
                      init: str | None = None, test_dir: Path | None = None,
-                     files: list[str] = (), dirs: list[str] = ()):
+                     files: list[str] = (), dirs: list[str] = (),
+                     zoneinfo: Path | None = None,
+                     localtime: str = "UTC"):
     """Create an initramfs TAR archive.
 
     Args:
@@ -85,6 +94,10 @@ def create_initramfs(bin_dir: Path, output: Path, extra_files: dict = None,
                   #5092). None or a missing directory: no /test entries.
         files: `SRC:DEST` host files to add at image path DEST.
         dirs: `SRC:DEST` host directory trees to add at image path DEST.
+        zoneinfo: Directory tree installed at /usr/share/zoneinfo; None
+                  means the harland project's pinned subset. A missing
+                  directory adds nothing.
+        localtime: The file under `zoneinfo` installed as /etc/localtime.
     """
     search = (bin_dir,) if test_dir is None else (bin_dir, test_dir)
     init_elf = None
@@ -131,6 +144,24 @@ def create_initramfs(bin_dir: Path, output: Path, extra_files: dict = None,
 Goliath filesystem initialized.
 """)
             tar.add(str(motd_path), arcname="./etc/motd")
+
+            # /usr/share/zoneinfo and /etc/localtime: the pinned IANA data
+            # ritzlib.tz loads on Harland, which has no host zoneinfo.
+            zones = ZONEINFO_DIR if zoneinfo is None else zoneinfo
+            if zones.is_dir():
+                print("  Adding /usr/share/zoneinfo...")
+                _add_extra(tar, [f"{zones}:/usr/share/zoneinfo"], added,
+                           directory=True)
+                local_file = zones / localtime
+                if not local_file.is_file():
+                    raise SystemExit(
+                        f"mkinitramfs: --localtime {localtime}: "
+                        f"no {local_file}")
+                _add_extra(tar, [f"{local_file}:/etc/localtime"], added,
+                           directory=False)
+            elif zoneinfo is not None:
+                raise SystemExit(
+                    f"mkinitramfs: --zoneinfo-dir {zoneinfo}: not a directory")
 
             # Add user binaries
             init_installed = False
@@ -232,12 +263,19 @@ def main():
     parser.add_argument("--dir", action="append", default=[], metavar="SRC:DEST",
                         help="add a host directory tree at image path DEST "
                              "(repeatable)")
+    parser.add_argument("--zoneinfo-dir", type=Path, metavar="SRC",
+                        help="host tree installed at /usr/share/zoneinfo "
+                             "(default: harland/zoneinfo)")
+    parser.add_argument("--localtime", metavar="NAME", default="UTC",
+                        help="file under the zoneinfo tree installed as "
+                             "/etc/localtime (default: UTC)")
 
     args = parser.parse_args()
 
     create_initramfs(args.bin_dir, args.output, init=args.init,
                      test_dir=args.test_dir,
-                     files=args.file, dirs=args.dir)
+                     files=args.file, dirs=args.dir,
+                     zoneinfo=args.zoneinfo_dir, localtime=args.localtime)
     return 0
 
 
