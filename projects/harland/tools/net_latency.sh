@@ -74,8 +74,10 @@
 #   SMP=1 bash projects/harland/tools/net_latency.sh
 #
 # Env: NIC (virtio or e1000e, above), SMP (4), SPIN (unset), BURST (unset: one echo at a time),
-# COUNT (200), WARMUP (20), INTERVAL_MS (10), ACCEL (kvm if /dev/kvm is usable, else tcg), BOOT_TIMEOUT (300 s per
-# boot), KEEP_WORK=DIR (keep the serial logs there).
+# COUNT (200), WARMUP (20), INTERVAL_MS (10), ACCEL (kvm if /dev/kvm is usable, else tcg),
+# CPU (Haswell-v1; pass, say, 'Haswell-v1,-pcid,-invpcid' to measure the plain-CR3
+# path, since the kernel enables PCID only when the CPU exposes it), BOOT_TIMEOUT
+# (300 s per boot), KEEP_WORK=DIR (keep the serial logs there).
 # Exit: 0 = every owner measured; 1 = a boot or a window failed; 3 = a
 # required tool is missing.
 
@@ -103,6 +105,7 @@ WIRE="$SCRIPT_DIR/net_latency_wire.py"
 NIC="${NIC:-virtio}"
 SMP="${SMP:-4}"
 SPIN="${SPIN:-}"
+CPU_MODEL="${CPU:-Haswell-v1}"
 case "$SMP" in ''|*[!0-9]*|0) echo "FAIL: SMP=$SMP: want a positive CPU count"; exit 1 ;; esac
 
 setup_error() { echo "SETUP ERROR: $*" >&2; exit 3; }
@@ -186,7 +189,7 @@ measure() {
     fi
     : > "$serial"
     timeout "$TIMEOUT" qemu-system-x86_64 -machine q35,kernel-irqchip=split -accel "$ACCEL" \
-        -cpu Haswell-v1 -smp "$SMP" -m 2G "${iommu[@]}" \
+        -cpu "$CPU_MODEL" -smp "$SMP" -m 2G "${iommu[@]}" \
         -display none -no-reboot -monitor none \
         -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \
         -drive "format=raw,file=fat:rw:$WORK/esp" \
@@ -223,6 +226,8 @@ measure() {
     kill "$qemu" 2>/dev/null
     wait "$qemu" 2>/dev/null
     grep -a "\[net-latency\]" "$serial"
+    # Which CR3 path the kernel took (AGAST #4878): PCID on, or plain CR3.
+    grep -a "\[vmm\] PCID" "$serial"
     # A window must be quiet: klog writes COM1 a VM exit per byte, so a log
     # line per echo would be measured as the stack's latency.
     local noisy
@@ -234,7 +239,7 @@ measure() {
     if [ -s "$WORK/qemu-$name.err" ]; then cat "$WORK/qemu-$name.err"; fi
 }
 
-echo "=== net latency: nic=$NIC smp=$SMP spin=${SPIN:-0} accel=$ACCEL count=$COUNT warmup=$WARMUP interval=${INTERVAL_MS}ms burst=${BURST:-1} ($(date -u +%Y-%m-%dT%H:%MZ), $(uname -n))"
+echo "=== net latency: nic=$NIC smp=$SMP spin=${SPIN:-0} accel=$ACCEL cpu=$CPU_MODEL count=$COUNT warmup=$WARMUP interval=${INTERVAL_MS}ms burst=${BURST:-1} ($(date -u +%Y-%m-%dT%H:%MZ), $(uname -n))"
 [ "$ACCEL" = kvm ] || echo "NOTE: TCG, not KVM: the numbers are the emulator's as much as the guest's"
 if [ -n "$BURST" ]; then
     # netd's window alone: the drain loop is netd's.
