@@ -90,12 +90,14 @@ def test_tools_budget_uses_the_same_reference_workload_as_ritz0():
     assert tools == ritz0
 
 
-# Measured on skronk (AGAST #5059): 651.3 CPU-s raw / factor 0.487 = 1,336.6
-# normalised, 3,437 tests run (3,438 collected), 231 files.  The cap clears
-# that with ~8-15% depending on the live factor reading: a gate host's own
-# variance cannot red it, but real growth still can (the pre-fix suite was
-# ~792 raw / 0.487 = ~1,627 normalised, and this cap would have caught it).
-MEASURED_SUITE_CPU_S = 1336.6
+# Measured on skronk: 651.3 CPU-s raw / factor 0.487 = 1,336.6 normalised,
+# 3,437 tests, 231 files (AGAST #5059).  The 2026-11-30 train's enum-layout
+# harness (#5383) and ci_local/budget tests (#5390, #5391) took it to 768.8
+# raw / factor 0.500 = 1,537.6 normalised with 3,761 tests; the cap is that
+# reading plus ~10% (AGAST #5422).  A gate host's own variance cannot red it,
+# but real growth still can (the pre-fix suite was ~792 raw / 0.487 = ~1,627
+# normalised, and this cap would have caught it).
+MEASURED_SUITE_CPU_S = 1537.6
 # Collected with this ticket's tests: `pytest --collect-only -q tools/`.
 # 2026-11-30: 3,629 on train tip 87600287dfae, when Aaron raised the cap to
 # 3,800 (tools_budget.toml).
