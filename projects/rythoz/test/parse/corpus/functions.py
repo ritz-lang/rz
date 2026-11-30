@@ -10,7 +10,7 @@ def h(*, a):
     yield from x
     x = yield 1
 async def i():
-    await j
+    pass
     nonlocal_ = 1
 def k():
     def m():
