@@ -258,3 +258,130 @@ def test_missing_checkout_workspace_is_refused(tmp_path: Path,
     empty.mkdir()
     with pytest.raises(gate.GateError, match="not a workspace"):
         gate.plan_build_os(root, empty)
+
+
+# --- the gate plan: a published key means no bootstrap (AGAST #5072) ------
+#
+# The room gate asks the plan before it starts: a toolchain artifact already
+# published for the commit's toolchain key means the compiler build is
+# redundant, so the bootstrap job is skipped; with nothing published the gate
+# builds it (and a trusted run publishes it for the next one).
+
+
+def test_plan_uses_a_published_toolchain_and_skips_bootstrap(
+        tmp_path: Path, artifact: Path) -> None:
+    plan = gate.plan("unused", key=KEY, cache=tmp_path / "cache",
+                     tarball=str(artifact / tt.tarball_name(KEY)),
+                     sha256=_sha(artifact))
+    assert plan.bootstrap is False
+    assert plan.key == KEY
+    assert plan.toolchain is not None
+    assert plan.toolchain.key == KEY
+    assert (plan.toolchain.root / "rz" / "projects" / "ritz" / "ritz1"
+            / "build" / "ritz1_selfhosted").is_file()
+
+
+def test_plan_reuses_an_extraction_already_in_the_cache(
+        tmp_path: Path, artifact: Path) -> None:
+    """A cache hit needs no source: the plan answers from the extraction."""
+    cache = tmp_path / "cache"
+    first = _resolve(cache, artifact)
+    plan = gate.plan("unused", key=KEY, cache=cache)  # no source configured
+    assert plan.bootstrap is False
+    assert plan.toolchain is not None
+    assert plan.toolchain.root == first.root
+    assert plan.toolchain.created is False
+
+
+def test_plan_bootstraps_when_nothing_is_published(tmp_path: Path,
+                                                   monkeypatch) -> None:
+    for name in ("RZ_TOOLCHAIN_TARBALL", "RZ_TOOLCHAIN_SHA256",
+                 "RZ_TOOLCHAIN_DESCRIPTOR", "RZ_TOOLCHAIN_URL",
+                 "RZ_TOOLCHAIN_PUBLISH_DIR"):
+        monkeypatch.delenv(name, raising=False)
+    plan = gate.plan("unused", key=KEY, cache=tmp_path / "cache")
+    assert plan.bootstrap is True
+    assert plan.toolchain is None
+    assert plan.key == KEY
+
+
+def test_plan_cli_prints_the_decision(tmp_path: Path, artifact: Path,
+                                      capsys) -> None:
+    rc = gate.main(["plan", "--key", KEY, "--cache",
+                    str(tmp_path / "cache"), "--tarball",
+                    str(artifact / tt.tarball_name(KEY)), "--sha256",
+                    _sha(artifact)])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "bootstrap=0" in out and f"key={KEY}" in out
+
+
+def test_plan_cli_says_bootstrap_when_unpublished(tmp_path: Path,
+                                                  monkeypatch, capsys) -> None:
+    for name in ("RZ_TOOLCHAIN_TARBALL", "RZ_TOOLCHAIN_SHA256",
+                 "RZ_TOOLCHAIN_DESCRIPTOR", "RZ_TOOLCHAIN_URL",
+                 "RZ_TOOLCHAIN_PUBLISH_DIR"):
+        monkeypatch.delenv(name, raising=False)
+    rc = gate.main(["plan", "--key", KEY, "--cache", str(tmp_path / "cache")])
+    assert rc == 0
+    assert "bootstrap=1" in capsys.readouterr().out
+
+
+# --- seeding the compiler build tree, not just the binary (AGAST #5072) ----
+#
+# A downstream `make ritz1-bootstrap` (a prerequisite of ritzlib-tests-ritz1
+# and build-all-ritz1) rebuilds the stage-1 compiler and every intermediate
+# unless they are present, so a toolchain that ships only the final binary
+# would not actually skip the build.  The artifact carries the whole
+# projects/ritz/ritz1/build tree, and seeding it is a make no-op.
+
+
+def _build_tree_artifact(tmp_path: Path) -> Path:
+    """A stand-in toolchain whose rz/ carries the whole ritz1 build tree."""
+    rz = tmp_path / "src" / "rz"
+    toolchain = tmp_path / "src" / "toolchain"
+    build = rz / "projects" / "ritz" / "ritz1" / "build"
+    build.mkdir(parents=True)
+    for name in ("ritz1", "ritz1_selfhosted"):
+        binary = build / name
+        binary.write_text("#!/bin/sh\necho built\n")
+        binary.chmod(0o755)
+    (build / "main.o").write_bytes(b"OBJ")
+    (build / "main.ll").write_text("; ir\n")
+    (build / "main_sh.o").write_bytes(b"SH")
+    (build / "main.d").write_text("build/main.ll: src/main.ritz\n")
+    bindir = toolchain / "usr" / "bin"
+    bindir.mkdir(parents=True)
+    (bindir / "clang").write_text("#!/bin/sh\n")
+    tt.pack(rz, toolchain, tmp_path / "artifact", KEY)
+    return tmp_path / "artifact"
+
+
+def test_seed_installs_the_whole_build_tree(tmp_path: Path) -> None:
+    artifact = _build_tree_artifact(tmp_path)
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    gate.seed("unused", key=KEY, cache=tmp_path / "cache",
+              tarball=str(artifact / tt.tarball_name(KEY)),
+              sha256=_sha(artifact), checkout=checkout)
+    build = checkout / "projects" / "ritz" / "ritz1" / "build"
+    for name in ("ritz1", "ritz1_selfhosted", "main.o", "main.ll",
+                 "main_sh.o", "main.d"):
+        assert (build / name).is_file(), name
+    assert (build / "ritz1_selfhosted").stat().st_mode & 0o111
+    # Newer than the checkout's sources, or make would rebuild the same bytes.
+    assert (build / "main.o").stat().st_mtime >= \
+        (checkout / "projects").stat().st_mtime
+
+
+def test_seed_falls_back_to_the_binaries_of_a_runtime_artifact(
+        tmp_path: Path, artifact: Path) -> None:
+    """A B3 runtime tarball ships only ritz1_selfhosted; seeding still puts
+    the compilers where build_pipeline looks."""
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    gate.seed("unused", key=KEY, cache=tmp_path / "cache",
+              tarball=str(artifact / tt.tarball_name(KEY)),
+              sha256=_sha(artifact), checkout=checkout)
+    seeded = checkout / gate.SELFHOSTED_REL
+    assert seeded.is_file() and seeded.stat().st_mode & 0o111

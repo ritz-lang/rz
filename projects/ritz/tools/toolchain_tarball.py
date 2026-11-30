@@ -16,13 +16,20 @@ The artifact is two files:
     toolchain-<key>.tar.gz    the bytes: ./rz/... and ./toolchain/...
     toolchain-<key>.json      {"key": ..., "sha256": ..., "tarball": ...}
 
-The key is the toolchain's *source* identity (AGAST #4903); the sha256 is
-the tarball's *byte* identity.  A gate is given a key (computed from the
-commit under test) and the descriptor that claims a sha256 for it; the
-tarball is accepted only when its bytes hash to that sha256.  A tarball
-whose sha256 does not match the descriptor for its key is refused before
-anything is written, so a corrupted or swapped artifact never reaches a
-build.
+The key is the **toolchain** key (`builder_src_key.py`): what builds the
+compiler, not the whole staged tree (AGAST #5072).  Two commits that leave
+the compiler alone therefore name the same artifact, and a gate fetches it
+instead of running a bootstrap that would reproduce the same bytes.  The
+`rz/` tree it carries is the publishing commit's workspace; a consumer that
+builds package code uses its own checkout's sources and takes only the
+compiled bytes and native tools from the artifact (`toolchain_gate.seed`),
+so a later commit with the same key is never handed stale sources as its
+own.  The sha256 is the tarball's *byte* identity; a gate is given a key
+(computed from the commit under test) and the descriptor that claims a
+sha256 for it, and the tarball is accepted only when its bytes hash to that
+sha256.  A tarball whose sha256 does not match the descriptor for its key is
+refused before anything is written, so a corrupted or swapped artifact never
+reaches a build.
 
 Unpacking is idempotent by construction: `<cache>/<key>/.complete` names
 the sha256 that was extracted there, and a second request for the same key
@@ -36,6 +43,7 @@ is what lets the sha256 stand for the artifact in a descriptor.
 Usage:
 
     toolchain_tarball.py export --image rz-builder:<tag> --out DIR [--key K]
+    toolchain_tarball.py export-build --image rz-builder-bootstrap:<tag> --out DIR [--key K]
     toolchain_tarball.py pack --rz DIR --toolchain DIR --key K --out DIR
     toolchain_tarball.py unpack --key K --sha256 SHA --cache DIR TARBALL
     toolchain_tarball.py unpack --descriptor FILE --cache DIR TARBALL
@@ -194,7 +202,8 @@ def _add_trees(tar: tarfile.TarFile, rz: Path, toolchain: Path) -> None:
                 tar.addfile(info)
 
 
-def pack(rz: Path, toolchain: Path, out_dir: Path, key: str) -> Artifact:
+def pack(rz: Path, toolchain: Path, out_dir: Path, key: str,
+         fixed_point: bool | None = None) -> Artifact:
     """Write toolchain-<key>.tar.gz and .json into out_dir; return both paths."""
     _check_key(key)
     for name, path in (("rz", rz), ("toolchain", toolchain)):
@@ -220,16 +229,21 @@ def pack(rz: Path, toolchain: Path, out_dir: Path, key: str) -> Artifact:
     finally:
         tmp.unlink(missing_ok=True)
     sha = file_sha256(tarball)
-    write_descriptor(descriptor, key, sha, tarball.name)
+    write_descriptor(descriptor, key, sha, tarball.name, fixed_point=fixed_point)
     return Artifact(key=key, sha256=sha, tarball=tarball, descriptor=descriptor)
 
 
 def write_descriptor(path: Path, key: str, sha256: str,
-                     tarball: str | None = None) -> None:
+                     tarball: str | None = None,
+                     fixed_point: bool | None = None) -> None:
     _check_key(key)
     _check_sha256(sha256)
     body = {"layout": LAYOUT, "key": key, "sha256": sha256,
             "tarball": tarball or tarball_name(key)}
+    # The stage-2 == stage-3 result, recorded with the key (AGAST #5072):
+    # a gate that fetches a published toolchain does not re-run the check.
+    if fixed_point is not None:
+        body["fixed_point"] = bool(fixed_point)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(json.dumps(body, indent=2, sort_keys=True) + "\n")
@@ -254,6 +268,9 @@ def read_descriptor(path: Path) -> dict:
             f"{path}: descriptor layout {body.get('layout')!r}, want {LAYOUT}")
     if "tarball" in body and not isinstance(body["tarball"], str):
         raise ToolchainError(f"{path}: descriptor tarball {body['tarball']!r} is not a name")
+    if "fixed_point" in body and not isinstance(body["fixed_point"], bool):
+        raise ToolchainError(
+            f"{path}: descriptor fixed_point {body['fixed_point']!r} is not a bool")
     return body
 
 
@@ -453,8 +470,8 @@ def export_image(image: str, out_dir: Path, key: str | None = None,
         if not commit:
             raise ToolchainError(
                 f"{image}: no dev.ritz.rz.commit label; pass --key or --commit")
-        from builder_src_key import src_key  # same directory, tools/
-        key = src_key(Path(repo_root or Path.cwd()), commit)
+        from builder_src_key import toolchain_key  # same directory, tools/
+        key = toolchain_key(Path(repo_root or Path.cwd()), commit)
     _check_key(key)
 
     work = Path(tempfile.mkdtemp(prefix="rz-toolchain-export-"))
@@ -467,7 +484,62 @@ def export_image(image: str, out_dir: Path, key: str | None = None,
         finally:
             _docker("rm", "-f", cid, docker=docker)
             cid = None
-        return pack(work / "rz", work / "toolchain", out_dir, key)
+        # The image's bootstrap stage ran check_fixed_point.sh, so a runtime
+        # image that exists names a fixed-point-checked compiler: record that
+        # with the key so a fetching gate need not re-run it (AGAST #5072).
+        return pack(work / "rz", work / "toolchain", out_dir, key,
+                    fixed_point=True)
+    finally:
+        if cid:
+            try:
+                _docker("rm", "-f", cid, docker=docker)
+            except ToolchainError:
+                pass
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def export_build(image: str, out_dir: Path, key: str | None = None,
+                 docker: str = "docker", commit: str | None = None,
+                 repo_root: Path | None = None) -> Artifact:
+    """Export the **bootstrap** image's compiled tree and /toolchain.
+
+    The runtime image ships only `ritz1_selfhosted`.  A fetched toolchain a
+    CI run seeds must also satisfy `make ritz1-bootstrap`, whose prerequisites
+    are the stage-1 `ritz1`, the .ll/.o/.d intermediates and the runtime
+    objects -- otherwise a later `make ritz1-bootstrap` (a prerequisite of
+    ritzlib-tests-ritz1 and build-all-ritz1) rebuilds them, negating the
+    skip.  The bootstrap stage image has all of them at
+    `/src/projects/ritz/ritz1/build`, so this exports that directory (as
+    `rz/projects/ritz/ritz1/build`) and `/toolchain`, named by the key.
+    Seeding the result makes the bootstrap a no-op (AGAST #5072)."""
+    if key is None:
+        if commit is None:
+            commit = _docker("inspect", "--format",
+                             '{{ index .Config.Labels "dev.ritz.rz.commit" }}',
+                             image, docker=docker)
+        if not commit:
+            raise ToolchainError(
+                f"{image}: no dev.ritz.rz.commit label; pass --key or --commit")
+        from builder_src_key import toolchain_key
+        key = toolchain_key(Path(repo_root or Path.cwd()), commit)
+    _check_key(key)
+
+    work = Path(tempfile.mkdtemp(prefix="rz-toolchain-build-"))
+    cid = None
+    try:
+        cid = _docker("create", image, docker=docker)
+        try:
+            build = work / "rz" / "projects" / "ritz" / "ritz1" / "build"
+            build.parent.mkdir(parents=True, exist_ok=True)
+            _docker("cp", f"{cid}:/src/projects/ritz/ritz1/build", str(build),
+                    docker=docker)
+            _docker("cp", f"{cid}:/toolchain", str(work / "toolchain"),
+                    docker=docker)
+        finally:
+            _docker("rm", "-f", cid, docker=docker)
+            cid = None
+        return pack(work / "rz", work / "toolchain", out_dir, key,
+                    fixed_point=True)
     finally:
         if cid:
             try:
@@ -529,9 +601,19 @@ def _cmd_export(args) -> int:
     return 0
 
 
+def _cmd_export_build(args) -> int:
+    artifact = export_build(args.image, args.out, key=args.key,
+                            docker=args.docker, commit=args.commit,
+                            repo_root=args.root)
+    print(artifact.tarball)
+    print(artifact.descriptor)
+    print(artifact.sha256)
+    return 0
+
+
 def _cmd_resolve_key(args) -> int:
-    from builder_src_key import src_key
-    print(src_key(Path(args.root), args.commit))
+    from builder_src_key import toolchain_key
+    print(toolchain_key(Path(args.root), args.commit))
     return 0
 
 
@@ -547,6 +629,16 @@ def build_parser() -> argparse.ArgumentParser:
     e.add_argument("--root", type=Path, help="checkout to compute the key from")
     e.add_argument("--docker", default="docker")
     e.set_defaults(func=_cmd_export)
+
+    eb = sub.add_parser(
+        "export-build", help="export the bootstrap image's compiler build tree")
+    eb.add_argument("--image", required=True)
+    eb.add_argument("--out", required=True, type=Path)
+    eb.add_argument("--key")
+    eb.add_argument("--commit")
+    eb.add_argument("--root", type=Path, help="checkout to compute the key from")
+    eb.add_argument("--docker", default="docker")
+    eb.set_defaults(func=_cmd_export_build)
 
     pk = sub.add_parser("pack", help="pack two trees into a content-addressed tarball")
     pk.add_argument("--rz", required=True, type=Path)
@@ -569,7 +661,7 @@ def build_parser() -> argparse.ArgumentParser:
     v.add_argument("--sha256", required=True)
     v.set_defaults(func=_cmd_verify)
 
-    k = sub.add_parser("resolve-key", help="print a commit's builder content key")
+    k = sub.add_parser("resolve-key", help="print a commit's toolchain content key")
     k.add_argument("commit", nargs="?", default="HEAD")
     k.add_argument("--root", default=".", type=Path)
     k.set_defaults(func=_cmd_resolve_key)

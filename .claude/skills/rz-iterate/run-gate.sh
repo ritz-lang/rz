@@ -249,6 +249,12 @@ scratch_clean
 # shellcheck source=../../host-env.sh
 source "$(dirname "${BASH_SOURCE[0]}")/../../host-env.sh"
 rz_host_env_load || exit 2
+# Where a published toolchain build may be fetched from (AGAST #5072):
+# a mirror of toolchain-<key>.{tar.gz,json}.  The caller's environment wins
+# over host.env, as the budget and CPU-factor overrides do.  The plan below
+# fetches and unpacks it once; the gate seeds from the shared cache.
+TOOLCHAIN_PUBLISH_DIR="${RZ_TOOLCHAIN_PUBLISH_DIR:-${HOST_ENV[RZ_TOOLCHAIN_PUBLISH_DIR]:-}}"
+TOOLCHAIN_URL="${RZ_TOOLCHAIN_URL:-${HOST_ENV[RZ_TOOLCHAIN_URL]:-}}"
 # Slots, and how many of them only train gates take (AGAST #4031).
 SLOT_CFG="$(rz_gate_slots)" || exit 2
 read -r SLOTS TSLOTS <<<"$SLOT_CFG"
@@ -339,7 +345,49 @@ fi
 BASE="${RZ_GATE_BASE:-}"
 [[ -n "$BASE" ]] || BASE="$(git -C "$WT" merge-base origin/main HEAD 2>/dev/null)" || BASE=""
 BASE="$(git -C "$WT" rev-parse --verify --quiet "${BASE:-none}^{commit}" 2>/dev/null)" || BASE=""
-CMD="${RZ_GATE_CMD:-rm -rf projects/ritz/.regression projects/ritz/ritz1/build && make -C projects/ritz smoke && make -C projects/ritz ci-local ARGS=\"--fail-fast --parallel --skip Smoke ${BASE:+--diff-base $BASE }--job build-all --job test-all --job bootstrap\"}"
+SHA="$(git -C "$WT" rev-parse HEAD)"
+# Fetch-vs-build (AGAST #5072): the compiler is named by its own source key
+# (`toolchain-<key>`), not the whole staged tree.  When a build for this
+# commit's toolchain key is already published (a cache hit, or
+# RZ_TOOLCHAIN_PUBLISH_DIR/URL/DESCRIPTOR), seed its compiled bytes into the
+# gate's checkout and skip the bootstrap job -- the fixed-point result was
+# recorded when the build was published.  With nothing published the gate
+# builds it as before; a trusted run (the train) publishes it for the
+# commits after it (toolchain_gate.plan's bootstrap=False).  A stub tree, a
+# missing tool, or any error leaves the default, full command untouched.
+TOOLCHAIN_FETCH=0
+TOOLCHAIN_JOBS="--job build-all --job test-all --job bootstrap"
+TOOLCHAIN_KEY=""
+TOOLCHAIN_CACHE=""
+if [[ -z "${RZ_GATE_CMD:-}" && -f "$WT/projects/ritz/tools/toolchain_gate.py" ]]; then
+    plan=(plan "$SHA" --root "$WT")
+    if [[ -n "$TOOLCHAIN_PUBLISH_DIR" ]]; then
+        plan+=(--publish-dir "$TOOLCHAIN_PUBLISH_DIR")
+    fi
+    if [[ -n "$TOOLCHAIN_URL" ]]; then
+        plan+=(--url "$TOOLCHAIN_URL")
+    fi
+    PLAN="$(cd "$WT" && python3 projects/ritz/tools/toolchain_gate.py "${plan[@]}" 2>/dev/null)" || PLAN=""
+    if [[ "$PLAN" == bootstrap=* ]]; then
+        TOOLCHAIN_KEY="${PLAN#* key=}"; TOOLCHAIN_KEY="${TOOLCHAIN_KEY%% *}"
+    fi
+    if [[ "$PLAN" == bootstrap=0* ]]; then
+        TOOLCHAIN_FETCH=1
+        TOOLCHAIN_JOBS="--job build-all --job test-all"
+        # The unit's systemd environment does not inherit a custom
+        # RZ_TOOLCHAIN_CACHE; name the one the plan just unpacked into.
+        if [[ "$PLAN" == *" root="* ]]; then
+            TOOLCHAIN_CACHE="$(dirname "${PLAN#* root=}")"
+        fi
+    fi
+fi
+# The seed runs after the wipes below and before make: the checkout's
+# sources are its own, only the compiled bytes come from the artifact.
+SEED=""
+if [[ "$TOOLCHAIN_FETCH" = 1 ]]; then
+    SEED="python3 projects/ritz/tools/toolchain_gate.py seed $SHA --key $TOOLCHAIN_KEY${TOOLCHAIN_CACHE:+ --cache $TOOLCHAIN_CACHE} --checkout . && "
+fi
+CMD="${RZ_GATE_CMD:-rm -rf projects/ritz/.regression projects/ritz/ritz1/build && ${SEED}make -C projects/ritz smoke && make -C projects/ritz ci-local ARGS=\"--fail-fast --parallel --skip Smoke ${BASE:+--diff-base $BASE }${TOOLCHAIN_JOBS}\"}"
 UNIT="ritz-gate-$NAME"
 TREE="$GATES/.trees/$UNIT"
 # The gate's own exec-able TMPDIR, beside its checkout (AGAST #3704).
@@ -356,7 +404,6 @@ if systemctl --user is-active -q "$UNIT"; then
     exit 1
 fi
 
-SHA="$(git -C "$WT" rev-parse HEAD)"
 mkdir -p "$GATES"
 # One log per run, never reused (AGAST #3182): a re-gate of the same SHA once
 # truncated the earlier run's log, and #3178 lost the EXIT=2 evidence it
@@ -374,6 +421,13 @@ while :; do
 done
 printf 'UNIT=%s\nSHA=%s\nBASE=%s\nCMD=%s\nTMPDIR=%s\nWT=%s\nBUDGET_SCALE=%s\nCPU_FACTOR=%s\nGATE_JOBS=%s\nSLOTS=%s TRAIN_SLOTS=%s\n' \
     "$UNIT" "$SHA" "$BASE" "$CMD" "$GATE_TMP" "$WT" "$BUDGET_SCALE" "$CPU_FACTOR_HDR" "$GATE_JOBS_HDR" "$SLOTS" "$TSLOTS" >> "$LOG"
+# The compiler build decision (AGAST #5072): fetch a published
+# toolchain-<key> (and skip the bootstrap job) or build it.
+if [[ "$TOOLCHAIN_FETCH" = 1 ]]; then
+    printf 'TOOLCHAIN=fetch key=%s\n' "$TOOLCHAIN_KEY" >> "$LOG"
+else
+    printf 'TOOLCHAIN=bootstrap key=%s\n' "$TOOLCHAIN_KEY" >> "$LOG"
+fi
 
 # Source files the room's worktree has and the commit doesn't (AGAST #3559).
 # The gate can't see them (it runs on a checkout of the SHA), so a gate that

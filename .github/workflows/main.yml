@@ -670,14 +670,40 @@ jobs:
         run: make harness-selftest
         working-directory: projects/ritz
 
+      # AGAST #5072: if a toolchain-<key> is published for this commit's
+      # compiler inputs, restore it and seed its compiled bytes; the build
+      # step below then skips the bootstrap.  The cache is written only by a
+      # trusted push to main (builder-image above), and a miss leaves the
+      # build exactly as it was.  Locally ci_local skips the `uses:` restore
+      # and the build script finds nothing, so it builds.
+      - name: The toolchain key
+        id: tkey
+        run: |
+          key="$(python3 projects/ritz/tools/builder_src_key.py --toolchain)"
+          echo "toolchain key $key"
+          # GITHUB_OUTPUT is unset under ci_local, where no step consumes it.
+          if [ -n "${GITHUB_OUTPUT:-}" ]; then echo "key=$key" >> "$GITHUB_OUTPUT"; fi
+
+      - name: Restore a published toolchain (toolchain-<key>)
+        id: toolchain-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/rz-toolchain
+          key: rz-toolchain-${{ steps.tkey.outputs.key }}
+          fail-on-cache-miss: false
+
       # AGAST #1802. Build both compilers ONCE, in parallel, before anything
       # that needs them. Without this, the first of ~80 pytest module fixtures
       # did a cold serial `make -C ritz1 ritz1`, and matrix-full's --rebuild
       # then built ritz1_selfhosted serially too. Now those are make no-ops,
       # and regression.sh Stage 4 reuses the same binaries. RITZ1_JOBS caps -j.
+      # toolchain-build.sh builds, or seeds a published toolchain-<key> and
+      # skips the build (AGAST #5072).
       - name: Build ritz1 + ritz1_selfhosted
-        run: make ritz1-bootstrap
+        run: bash scripts/toolchain-build.sh
         working-directory: projects/ritz
+        env:
+          RZ_TOOLCHAIN_PUBLISH_DIR: ${{ runner.temp }}/rz-toolchain
 
       # AGAST #1556. ritz1's own unit suites (ritz1/test/*.ritz: nfa, regex,
       # lexer), built by ritz0 and run as [[test]] files. Red on a file
@@ -1060,10 +1086,15 @@ jobs:
       # (projects/ritz/tools/builder_src_key.py). A commit touching only
       # projects/buddhafinger (or another builder_matrix.py package) keeps
       # it, since nothing ships buddhafinger's sources; a ritz1/ritzlib/
-      # runtime/builder change moves it.
+      # runtime/builder change moves it.  The narrower `toolchain_key`
+      # (#5072) names the compiler build alone; the tarball below is
+      # published under it, so a later commit that leaves the compiler
+      # alone fetches it instead of bootstrapping.
       - name: The image's content key
         id: key
-        run: echo "key=$(python3 projects/ritz/tools/builder_src_key.py "${{ github.sha }}")" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "key=$(python3 projects/ritz/tools/builder_src_key.py "${{ github.sha }}")" >> "$GITHUB_OUTPUT"
+          echo "toolchain_key=$(python3 projects/ritz/tools/builder_src_key.py --toolchain "${{ github.sha }}")" >> "$GITHUB_OUTPUT"
 
       - name: Log in to ghcr.io
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -1119,6 +1150,34 @@ jobs:
         env:
           DOCKER_CONFIG: ${{ runner.temp }}/docker-config
         run: bash .github/scripts/publish_builder.sh --commit-only --src-key "${{ steps.key.outputs.key }}" "${{ github.sha }}" ghcr.io/ritz-lang/rz-builder refs/heads/main
+
+      # AGAST #5072: the compiler build's own key names this tarball.  It is
+      # exported from the bootstrap stage image (`test.sh --keep` leaves it
+      # tagged rz-builder-bootstrap:<sha12>), whose /src carries the whole
+      # projects/ritz/ritz1/build tree -- both compilers and the .ll/.o/.d
+      # intermediates -- so seeding it makes `make ritz1-bootstrap` a no-op.
+      # Its stage ran check_fixed_point.sh, so `export-build` records that
+      # result with the key.  A gate or CI run that fetches the tarball seeds
+      # its bytes and runs no bootstrap.  Only a trusted run (a push to main)
+      # publishes it, in the Actions cache -- the same content-addressed
+      # store, keyed by toolchain-<key>, the bootstrap job below restores.
+      # An image reused by :src-<key> was already exported when it was built.
+      - name: Export the toolchain tarball (toolchain-<toolchain_key>)
+        if: steps.reuse.outputs.reuse != 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          DOCKER_CONFIG: ${{ runner.temp }}/docker-config
+        run: |
+          python3 projects/ritz/tools/toolchain_tarball.py export-build \
+            --image "rz-builder-bootstrap:${GITHUB_SHA:0:12}" \
+            --key "${{ steps.key.outputs.toolchain_key }}" \
+            --out "$RUNNER_TEMP/rz-toolchain"
+
+      - name: Publish the toolchain tarball
+        if: steps.reuse.outputs.reuse != 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/rz-toolchain
+          key: rz-toolchain-${{ steps.key.outputs.toolchain_key }}
 
       - name: Save the builder image for the hosted matrix
         if: needs.builder-watch.outputs.hosted == 'true'

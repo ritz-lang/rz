@@ -148,34 +148,66 @@ trusting one, check it still fails at all.
 ## The published toolchain tarball (room gates without Docker)
 
 A room gate has no Docker daemon, so it cannot build `rz-builder` and
-bootstrap the compiler itself. The image's compiler bytes are published
-instead as a content-addressed tarball (AGAST #5071), exported from the
-`runtime` stage's two trees:
+bootstrap the compiler itself. The compiler bytes are published instead as
+a content-addressed tarball (AGAST #5071). `export-build` takes them from
+the **bootstrap** stage:
 
-    rz/          the image's /rz: ./rz, the Python driver, the sources,
-                 and projects/ritz/ritz1/build/ritz1_selfhosted
-    toolchain/   the image's /toolchain: clang/lld/llvm-ar and binutils at
-                 their own paths, with their ldd closure
+    rz/projects/ritz/ritz1/build/  both compilers and the .ll/.o/.d
+                                   intermediates `make ritz1-bootstrap`
+                                   produces
+    toolchain/                     the image's /toolchain: clang/lld/llvm-ar
+                                   and binutils at their own paths, with
+                                   their ldd closure
+
+(`export` takes the smaller runtime tree instead: `/rz`, with
+`ritz1_selfhosted` and the staged sources, plus the same `/toolchain`.)
 
 `projects/ritz/tools/toolchain_tarball.py` packs those two trees
 deterministically (sorted, uid/gid 0, mtime 0, gzip mtime 0) into
 `toolchain-<key>.tar.gz` and records the sha256 in `toolchain-<key>.json`.
-`<key>` is `projects/ritz/tools/builder_src_key.py`'s content key, the same
-one the image is tagged `:src-<key>` with, so a tarball is reused across
-every commit that leaves the compiler alone.
+`<key>` is the **toolchain** key from
+`projects/ritz/tools/builder_src_key.py --toolchain` (AGAST #5072): the git
+tree hashes of only what builds the compiler -- the seed (ritz0 today; B5,
+#5073, replaces it with the published seed's key), `ritz1/src`,
+`ritz1/runtime`, its build recipe, `ritzlib`, the runtime shims,
+rllvm/razm/rld, `requirements.lock`, the top Makefile, and the builder's
+compile recipe. A harland or docs edit does not move it, so the compiler is
+fetched rather than rebuilt. The image and its `:src-<key>` tag keep the
+wider key (layer 2: the toolchain key plus the rest of the staged tree).
 
-Where the image exists (CI's `builder-image` job), export it:
+Where the image exists (CI's `builder-image` job), export it.  Use
+`export-build` from the **bootstrap** stage image (`projects/builder/test.sh
+--keep` leaves it tagged `rz-builder-bootstrap:<sha12>`): its `/src` holds
+the whole `projects/ritz/ritz1/build` tree -- both compilers and the
+`.ll/.o/.d` intermediates -- so seeding it makes a later
+`make ritz1-bootstrap` a no-op rather than a rebuild:
 
 ```sh
-python3 projects/ritz/tools/toolchain_tarball.py export \
-    --image rz-builder:src-<key> --key <key> --out dist/toolchain
+KEY=$(python3 projects/ritz/tools/builder_src_key.py --toolchain HEAD)
+python3 projects/ritz/tools/toolchain_tarball.py export-build \
+    --image rz-builder-bootstrap:<sha12> --key "$KEY" --out dist/toolchain
 ```
 
-That writes the tarball and its descriptor. Publish both together; the
-gate's resolver takes the descriptor URL from `RZ_TOOLCHAIN_URL` (a
-template containing `{key}`) and fetches the descriptor's `tarball` beside
-it. There is no other policy here: B4 (#5072) owns which keys are published
-and which the gate and CI fetch.
+(`export`, from the `runtime` image's `/rz` and `/toolchain`, ships only
+`ritz1_selfhosted`; a gate that needs just the compiler binary may still
+use it.)  Both write the tarball and its descriptor, and both record
+`"fixed_point": true` in the descriptor: the bootstrap stage ran
+`check_fixed_point.sh`, so a build that fetched this artifact need not run
+the stage-2 == stage-3 check again.
+
+**Who publishes, who fetches (AGAST #5072).** Only a trusted run publishes:
+CI on a push to `main` exports the tarball and saves it in the Actions
+cache under `rz-toolchain-<key>`. A pull request, the merge train and a
+room gate only fetch -- the `bootstrap` job restores the cache, seeds the
+bytes, and runs no bootstrap. `projects/ritz/scripts/toolchain-build.sh` is
+that build-or-seed step, and `run-gate.sh` asks the same question via
+`toolchain_gate.py plan`: with a published artifact it seeds and drops the
+bootstrap job, otherwise it runs the full gate. A gate or train host given
+`RZ_TOOLCHAIN_PUBLISH_DIR` (or `RZ_TOOLCHAIN_URL`) pointing at a mirror of
+`toolchain-<key>.{tar.gz,json}` fetches it the same way. The gate host's own
+clang stays on `PATH`; only the compiler bytes come from the artifact, so a
+commit whose staged tree differs from the
+publishing one still builds and tests its own sources.
 
 A room gate resolves and unpacks it **once per key** (AGAST #5071's
 `toolchain_gate.py`):

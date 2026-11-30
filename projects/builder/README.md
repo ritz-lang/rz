@@ -180,6 +180,18 @@ input, the `ritz.toml` files `library_packages()` follows included, from the
 commit's tree and never from the work tree (AGAST #5035), so a transient
 `build/*/ritz.toml` cannot move it or crash it.
 
+Two keys, because two things change at different rates (AGAST #5072).
+`--toolchain` prints the narrower **toolchain key**, over only what builds
+the compiler (seed, `ritz1/src`, `ritz1/runtime`, its recipe, `ritzlib`, the
+runtime shims, rllvm/razm/rld, `requirements.lock`, the Makefiles, the
+builder's compile recipe). That key names `toolchain-<key>`: the tarball a
+gate or CI fetches instead of running a bootstrap, and the Actions-cache
+name `main` publishes it under. The default (no flag) prints `:src-<key>`,
+layer 2 -- the toolchain key plus the rest of the staged tree, which is what
+the image content and its `:src-<key>` tag are. A harland or docs edit moves
+`:src-<key>` and not `toolchain-<key>`, so the compiler is fetched and the
+image (if it must rebuild at all) reuses the same compiled bytes.
+
 main.yml's `builder-image` job computes this commit's key before building.
 On a push to main, if `ghcr.io/ritz-lang/rz-builder:src-<key>` is already in
 ghcr (an earlier commit with the same key published it), the job skips

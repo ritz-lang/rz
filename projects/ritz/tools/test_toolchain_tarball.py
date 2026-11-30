@@ -269,8 +269,64 @@ def test_export_from_a_fake_image(tmp_path: Path,
     assert artifact.key == KEY
     assert artifact.tarball.is_file()
     assert json.loads(artifact.descriptor.read_text())["sha256"] == artifact.sha256
+    # An image that exists passed its bootstrap stage's fixed-point check;
+    # the result rides with the key so a fetching gate need not re-run it.
+    assert tt.read_descriptor(artifact.descriptor)["fixed_point"] is True
     result = tt.unpack(artifact.tarball, KEY, artifact.sha256,
                        tmp_path / "cache")
     assert (result.root / "rz" / "rz").is_file()
     assert (result.root / "toolchain" / "usr" / "lib" / "llvm-21" / "bin"
             / "clang").is_file()
+
+
+def test_pack_records_the_fixed_point_only_when_asked(
+        tmp_path: Path, trees: tuple[Path, Path]) -> None:
+    rz, toolchain = trees
+    plain = tt.pack(rz, toolchain, tmp_path / "plain", KEY)
+    assert "fixed_point" not in tt.read_descriptor(plain.descriptor)
+    checked = tt.pack(rz, toolchain, tmp_path / "checked", KEY, fixed_point=True)
+    assert tt.read_descriptor(checked.descriptor)["fixed_point"] is True
+
+
+@pytest.mark.integration
+def test_export_build_takes_the_compiler_build_tree(tmp_path: Path) -> None:
+    """`export-build` ships the bootstrap image's whole ritz1/build tree (both
+    compilers and intermediates), so seeding it makes `make ritz1-bootstrap`
+    a no-op; the runtime image's single binary would not (AGAST #5072)."""
+    image = tmp_path / "image"
+    build = image / "src" / "projects" / "ritz" / "ritz1" / "build"
+    build.mkdir(parents=True)
+    for name in ("ritz1", "ritz1_selfhosted"):
+        binary = build / name
+        binary.write_text("#!/bin/sh\n")
+        binary.chmod(0o755)
+    (build / "main.o").write_bytes(b"OBJ")
+    (build / "main.d").write_text("build/main.ll: src/main.ritz\n")
+    (image / "toolchain" / "usr" / "bin").mkdir(parents=True)
+    (image / "toolchain" / "usr" / "bin" / "clang").write_text("#!/bin/sh\n")
+
+    fake = tmp_path / "bin" / "docker"
+    fake.parent.mkdir()
+    fake.write_text(
+        "#!/bin/bash\nset -eu\n"
+        f'root="{image}"\n'
+        'case "$1" in\n'
+        "  create) echo fake-container ;;\n"
+        "  cp)\n"
+        '    src=${2#fake-container:}; dest=$3\n'
+        '    cp -aL "$root$src" "$dest" ;;\n'
+        "  rm) exit 0 ;;\n"
+        '  *) echo "fake docker: unknown $*" >&2; exit 2 ;;\n'
+        "esac\n")
+    fake.chmod(0o755)
+
+    artifact = tt.export_build("rz-builder-bootstrap:test",
+                               tmp_path / "out", key=KEY, docker=str(fake))
+    result = tt.unpack(artifact.tarball, KEY, artifact.sha256, tmp_path / "cache")
+    shipped = result.root / "rz" / "projects" / "ritz" / "ritz1" / "build"
+    assert (shipped / "main.o").is_file()
+    assert (shipped / "main.d").is_file()
+    assert (shipped / "ritz1").stat().st_mode & 0o111
+    assert (shipped / "ritz1_selfhosted").stat().st_mode & 0o111
+    assert (result.root / "toolchain" / "usr" / "bin" / "clang").is_file()
+    assert tt.read_descriptor(artifact.descriptor)["fixed_point"] is True

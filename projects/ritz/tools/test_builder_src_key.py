@@ -85,6 +85,10 @@ _BASE = {
     "projects/sage/src/main.ritz": "// sage v1\n",
     "projects/buddhafinger/ritz.toml": "[package]\nname = \"buddhafinger\"\n",
     "projects/buddhafinger/src/main.ritz": "// buddhafinger v1\n",
+    # Staged but not a compiler input: harland's kernel and a doc.  Edits
+    # here move :src-<key> (layer 2) and must leave toolchain-<key> alone.
+    "projects/harland/src/kernel.ritz": "// harland v1\n",
+    "projects/ritz/docs/NOTES.md": "# notes v1\n",
 }
 
 
@@ -221,3 +225,77 @@ def test_key_is_a_stable_short_hex_string(repo):
     assert len(key) == 16
     assert all(c in "0123456789abcdef" for c in key)
     assert key == builder_src_key.src_key(root, sha)
+
+
+# --- the toolchain key is layer 1 of the split (AGAST #5072) --------------
+#
+# :src-<key> still covers the whole staged tree (layer 2), but the compiler
+# build itself is named by a narrower key: only what `make ritz1-bootstrap`
+# reads.  A gate fetches toolchain-<key> when it is published and skips the
+# bootstrap; a harland or docs edit must not move it, or every train pays
+# for a compiler build it does not need.
+
+
+def test_toolchain_key_ignores_a_harland_edit(repo):
+    """harland is staged but is not an input to the compiler build."""
+    root, sha_a = repo
+    sha_b = _commit(root, {"projects/harland/src/kernel.ritz": "// harland v2\n"},
+                     "harland only")
+    assert (builder_src_key.toolchain_key(root, sha_a)
+            == builder_src_key.toolchain_key(root, sha_b))
+    # But harland is part of the staged tree, so layer 2 still moves.
+    assert builder_src_key.src_key(root, sha_a) != builder_src_key.src_key(root, sha_b)
+
+
+def test_toolchain_key_ignores_a_docs_edit(repo):
+    root, sha_a = repo
+    sha_b = _commit(root, {"projects/ritz/docs/NOTES.md": "# notes v2\n"},
+                     "docs only")
+    assert (builder_src_key.toolchain_key(root, sha_a)
+            == builder_src_key.toolchain_key(root, sha_b))
+
+
+@pytest.mark.parametrize("rel,content", [
+    ("projects/ritz/ritzlib/io.ritz", "// ritzlib v2\n"),
+    ("projects/ritz/ritz1/src/main.ritz", "// ritz1 v2\n"),
+    ("projects/ritz/runtime/ritz_start.ll", "; shim v2\n"),
+    ("projects/ritz/ritz0/lexer.py", "# ritz0 v2\n"),
+    ("projects/ritz/requirements.lock", "llvmlite==2\n"),
+    ("projects/ritz/Makefile", "ritz1-bootstrap:\n\t@echo v2\n"),
+    ("projects/builder/Dockerfile", "FROM scratch\n# v2\n"),
+])
+def test_toolchain_key_moves_on_a_compiler_input(repo, rel, content):
+    root, sha_a = repo
+    sha_b = _commit(root, {rel: content}, f"touch {rel}")
+    assert (builder_src_key.toolchain_key(root, sha_a)
+            != builder_src_key.toolchain_key(root, sha_b))
+
+
+def test_toolchain_key_is_restored_by_a_revert(repo):
+    """Tree hashes, not commit ids: restoring the tree restores the key."""
+    root, sha_a = repo
+    before = builder_src_key.toolchain_key(root, sha_a)
+    _commit(root, {"projects/ritz/ritz1/src/main.ritz": "// ritz1 v2\n"},
+            "change ritz1")
+    sha_c = _commit(root, {"projects/ritz/ritz1/src/main.ritz": "// ritz1 v1\n"},
+                    "revert ritz1")
+    assert builder_src_key.toolchain_key(root, sha_c) == before
+
+
+def test_src_key_includes_the_toolchain_key(repo):
+    """Layer 2 is built from layer 1: a builder-recipe change (a toolchain
+    input that is not a staged root) moves the src key too."""
+    root, sha_a = repo
+    sha_b = _commit(root, {"projects/builder/Dockerfile": "FROM scratch\n# v2\n"},
+                     "recipe")
+    assert (builder_src_key.toolchain_key(root, sha_a)
+            != builder_src_key.toolchain_key(root, sha_b))
+    assert builder_src_key.src_key(root, sha_a) != builder_src_key.src_key(root, sha_b)
+
+
+def test_toolchain_key_is_a_stable_short_hex_string(repo):
+    root, sha = repo
+    key = builder_src_key.toolchain_key(root, sha)
+    assert len(key) == 16
+    assert all(c in "0123456789abcdef" for c in key)
+    assert key == builder_src_key.toolchain_key(root, sha)

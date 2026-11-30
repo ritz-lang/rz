@@ -173,7 +173,13 @@ def test_gate_coverage_is_documented_where_main_yml_points():
         assert gated.startswith("no" if job in not_gated else "yes"), row
     gate = (REPO_ROOT / ".claude/skills/rz-iterate/run-gate.sh").read_text()
     cmd = next(line for line in gate.splitlines() if line.startswith("CMD="))
-    assert sorted(re.findall(r"--job ([\w-]+)", cmd)) == sorted(set(jobs) - not_gated), cmd
+    assert "${TOOLCHAIN_JOBS}" in cmd, cmd
+    # The default list (nothing published, so the bootstrap runs): every
+    # gated job.  AGAST #5072 lets a published toolchain skip the bootstrap.
+    jobs_line = next(line for line in gate.splitlines()
+                     if line.startswith("TOOLCHAIN_JOBS="))
+    assert (sorted(re.findall(r"--job ([\w-]+)", jobs_line))
+            == sorted(set(jobs) - not_gated)), jobs_line
 
 
 # Spawns shellcheck (AGAST #4264); the pinned one, which fails rather than

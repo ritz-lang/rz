@@ -32,10 +32,14 @@ def test_bootstrap_job_runs_the_target_after_both_compilers_are_built():
     # builds ritz1 + ritz1_selfhosted, or it pays a cold serial build.
     steps = [s for s in ci_local.load_steps() if s.job == "bootstrap"]
     runs = [s.run.strip() for s in steps]
+    names = [s.name for s in steps]
     assert f"make {TARGET}" in runs
     step = steps[runs.index(f"make {TARGET}")]
     assert step.workdir == "projects/ritz"
-    assert runs.index("make ritz1-bootstrap") < runs.index(f"make {TARGET}")
+    # The build step (toolchain-build.sh since AGAST #5072) still builds
+    # ritz1 + ritz1_selfhosted first; find it by name, not by its command.
+    assert (names.index("Build ritz1 + ritz1_selfhosted")
+            < runs.index(f"make {TARGET}"))
 
 
 @pytest.mark.integration

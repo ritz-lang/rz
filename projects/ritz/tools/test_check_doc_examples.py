@@ -726,9 +726,13 @@ def test_bootstrap_job_checks_doc_examples_under_ritz1_after_the_build():
 
     steps = [s for s in ci_local.load_steps() if s.job == "bootstrap"]
     runs = [s.run.strip() for s in steps]
+    names = [s.name for s in steps]
     assert f"make {DOC_TARGET}" in runs, runs
     assert steps[runs.index(f"make {DOC_TARGET}")].workdir == "projects/ritz"
-    assert runs.index("make ritz1-bootstrap") < runs.index(f"make {DOC_TARGET}")
+    # The build step (toolchain-build.sh since AGAST #5072) still builds
+    # ritz1 + ritz1_selfhosted first; find it by name, not by its command.
+    assert (names.index("Build ritz1 + ritz1_selfhosted")
+            < runs.index(f"make {DOC_TARGET}"))
     assert "make check-doc-examples" in runs  # ritz0's run stays
 
 

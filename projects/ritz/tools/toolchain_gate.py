@@ -8,6 +8,8 @@ half: it resolves the artifact for the commit under test, unpacks it **once
 per key**, and runs the gate against those bytes.
 
     toolchain_gate.py resolve [COMMIT]           # print the unpacked root
+    toolchain_gate.py plan [COMMIT]              # published? fetch, else bootstrap
+    toolchain_gate.py seed [COMMIT] --checkout DIR   # install its compilers
     toolchain_gate.py env ROOT                  # print the shell exports
     toolchain_gate.py build-os ROOT [--checkout DIR] [--dry-run]
     toolchain_gate.py run [COMMIT] [--checkout DIR]
@@ -22,10 +24,12 @@ per key**, and runs the gate against those bytes.
    `RZ_TOOLCHAIN_SHA256`;
 5. `RZ_TOOLCHAIN_PUBLISH_DIR/toolchain-<key>.json`.
 
-The key is `builder_src_key.py`'s content key for the commit: the same key
-the image was built with, so the tarball is the same compiler bytes.  A
-tarball whose sha256 does not match the descriptor for that key is refused
-before anything is written (`toolchain_tarball.verify`).  With no source
+The key is `builder_src_key.py`'s **toolchain** key for the commit (AGAST
+#5072): the compiler build's own identity -- what `make ritz1-bootstrap`
+reads, not the whole staged tree -- so a commit that leaves the compiler
+alone fetches the same artifact and runs no bootstrap.  A tarball whose
+sha256 does not match the descriptor for that key is refused before
+anything is written (`toolchain_tarball.verify`).  With no source
 configured the exit is 3 (SETUP: the host is not told where the artifact
 is), matching the toolchain-binary-missing convention.
 
@@ -60,7 +64,8 @@ SELFHOSTED = "ritz1_selfhosted"
 # The tarball's /rz ships the image's compilers at these paths; seeding the
 # checkout with them is what makes build_pipeline run the published bytes.
 COMPILERS = ("ritz1_selfhosted", "ritz1")
-SELFHOSTED_REL = Path("projects/ritz/ritz1/build") / SELFHOSTED
+BUILD_REL = Path("projects/ritz/ritz1/build")
+SELFHOSTED_REL = BUILD_REL / SELFHOSTED
 OS_BUILD = Path("projects/indium/tools/build_os.sh")
 
 EXIT_SETUP = 3
@@ -120,12 +125,13 @@ def _beside_descriptor(source: str, descriptor: str) -> str:
 def resolve(commit: str = "HEAD", *, key: str | None = None,
             cache: Path | None = None, tarball: str | None = None,
             sha256: str | None = None, descriptor: str | None = None,
-            url: str | None = None, root: Path | None = None) -> tt.Unpacked:
+            url: str | None = None, root: Path | None = None,
+            publish_dir: str | None = None) -> tt.Unpacked:
     """The unpacked toolchain for `commit`, from the cache or its source."""
     cache_root = tt._cache_root(cache)
     if key is None:
-        from builder_src_key import src_key
-        key = src_key(root or repo_root(), commit)
+        from builder_src_key import toolchain_key
+        key = toolchain_key(root or repo_root(), commit)
     tt._check_key(key)
 
     hit = tt.cached(cache_root, key)
@@ -136,7 +142,7 @@ def resolve(commit: str = "HEAD", *, key: str | None = None,
     sha256 = sha256 or os.environ.get("RZ_TOOLCHAIN_SHA256")
     descriptor = descriptor or os.environ.get("RZ_TOOLCHAIN_DESCRIPTOR")
     url = url or os.environ.get("RZ_TOOLCHAIN_URL")
-    publish_dir = os.environ.get("RZ_TOOLCHAIN_PUBLISH_DIR")
+    publish_dir = publish_dir or os.environ.get("RZ_TOOLCHAIN_PUBLISH_DIR")
     if descriptor is None and publish_dir:
         published = Path(publish_dir) / tt.descriptor_name(key)
         if published.is_file():
@@ -191,6 +197,67 @@ def _descriptor_for_key(body: dict, key: str, where: str) -> str:
             f"{where}: descriptor names toolchain key {body['key']}, "
             f"not this commit's {key}")
     return body["sha256"]
+
+
+@dataclass(frozen=True)
+class GatePlan:
+    """Whether this commit's compiler build is already published (AGAST #5072).
+
+    `bootstrap` is True when nothing is published for the commit's toolchain
+    key: the caller builds the compiler, and a trusted run (the merge train,
+    CI on main) publishes `toolchain-<key>` for the commits that follow.
+    False means `toolchain` is the unpacked artifact, ready to seed; running
+    the bootstrap again would only rebuild the same bytes."""
+    key: str
+    bootstrap: bool
+    toolchain: tt.Unpacked | None
+
+
+def plan(commit: str = "HEAD", *, key: str | None = None,
+         cache: Path | None = None, tarball: str | None = None,
+         sha256: str | None = None, descriptor: str | None = None,
+         url: str | None = None, root: Path | None = None,
+         publish_dir: str | None = None) -> GatePlan:
+    """Decide between fetching `toolchain-<key>` and building the compiler.
+
+    A hit in the cache, or any configured source that resolves, means the
+    build is redundant.  Only `NoArtifact` (nothing configured, nothing
+    cached) means "bootstrap"; a configured artifact that is corrupt or
+    names the wrong key raises, because that is a broken publish, not a
+    missing one."""
+    if key is None:
+        from builder_src_key import toolchain_key
+        key = toolchain_key(root or repo_root(), commit)
+    tt._check_key(key)
+    try:
+        unpacked = resolve(commit, key=key, cache=cache, tarball=tarball,
+                           sha256=sha256, descriptor=descriptor, url=url,
+                           root=root, publish_dir=publish_dir)
+    except NoArtifact:
+        return GatePlan(key=key, bootstrap=True, toolchain=None)
+    return GatePlan(key=key, bootstrap=False, toolchain=unpacked)
+
+
+def seed(commit: str = "HEAD", *, checkout: Path, key: str | None = None,
+         cache: Path | None = None, tarball: str | None = None,
+         sha256: str | None = None, descriptor: str | None = None,
+         url: str | None = None, root: Path | None = None,
+         publish_dir: str | None = None) -> tt.Unpacked:
+    """Resolve the published toolchain and install its build in `checkout`.
+
+    The build's sources are the checkout's own: only compiled bytes come from
+    the artifact -- the whole `ritz1/build` tree when it carries one (so a
+    later make no-ops), else just the compiler binaries.  A commit whose
+    staged tree differs from the publishing one therefore still builds and
+    tests its own tree.  Returns the unpacked root."""
+    unpacked = resolve(commit, key=key, cache=cache, tarball=tarball,
+                       sha256=sha256, descriptor=descriptor, url=url,
+                       root=root, publish_dir=publish_dir)
+    if (unpacked.root / "rz" / BUILD_REL).is_dir():
+        seed_build_tree(unpacked.root, checkout)
+    else:
+        seed_compilers(unpacked.root, checkout)
+    return unpacked
 
 
 def toolchain_bindirs(root: Path) -> list[Path]:
@@ -264,6 +331,11 @@ def seed_compiler(root: Path, checkout: Path, name: str = SELFHOSTED) -> Path:
     tmp = dest.with_name(dest.name + ".toolchain-tmp")
     shutil.copy2(source, tmp)
     tmp.chmod(0o755)
+    # The tarball is content-addressed with mtime 0; a seeded compiler must
+    # look newer than the checkout's sources, or `make ritz1-bootstrap` (a
+    # step the fetched-toolchain gate no longer runs, but `make smoke` may)
+    # would consider it stale and rebuild the same bytes.
+    os.utime(tmp, None)
     os.replace(tmp, dest)
     return dest
 
@@ -280,6 +352,38 @@ def seed_compilers(root: Path, checkout: Path) -> list[Path]:
         if toolchain_compiler(root, name).is_file():
             seeded.append(seed_compiler(root, checkout, name))
     return seeded
+
+
+def seed_build_tree(root: Path, checkout: Path) -> Path:
+    """Install the artifact's whole `ritz1/build` tree into `checkout`.
+
+    A toolchain exported from the bootstrap image carries both compilers and
+    the .ll/.o/.d intermediates.  Seeding them, with fresh mtimes, makes a
+    downstream `make ritz1-bootstrap` (a prerequisite of ritzlib-tests-ritz1
+    and build-all-ritz1) a no-op instead of rebuilding the compiler the
+    artifact already holds (AGAST #5072)."""
+    src = root / "rz" / BUILD_REL
+    if not src.is_dir():
+        raise GateError(f"{root}: no rz/{BUILD_REL} (not a build-tree artifact)")
+    dest = checkout / BUILD_REL
+    dest.mkdir(parents=True, exist_ok=True)
+    for path in sorted(src.rglob("*")):
+        target = dest / path.relative_to(src)
+        if path.is_dir():
+            target.mkdir(parents=True, exist_ok=True)
+        elif path.is_symlink():
+            if target.is_symlink() or target.exists():
+                target.unlink()
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.symlink_to(os.readlink(path))
+        else:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(path, target)
+            # The tarball is content-addressed with mtime 0; the checkout's
+            # sources were written after it.  Make must see the artifacts as
+            # newer, or it rebuilds the same bytes.
+            os.utime(target, None)
+    return dest
 
 
 @dataclass(frozen=True)
@@ -336,10 +440,32 @@ def _print_resolve(args) -> int:
     result = resolve(args.commit, key=args.key, cache=args.cache,
                      tarball=args.tarball, sha256=args.sha256,
                      descriptor=args.descriptor, url=args.url,
-                     root=args.repo_root)
+                     root=args.repo_root, publish_dir=args.publish_dir)
     state = "unpacked" if result.created else "already unpacked"
     print(f"{state} {result.key} at {result.root}", file=sys.stderr)
     print(result.root)
+    return 0
+
+
+def _print_plan(args) -> int:
+    result = plan(args.commit, key=args.key, cache=args.cache,
+                  tarball=args.tarball, sha256=args.sha256,
+                  descriptor=args.descriptor, url=args.url,
+                  root=args.repo_root, publish_dir=args.publish_dir)
+    line = f"bootstrap={0 if not result.bootstrap else 1} key={result.key}"
+    if result.toolchain is not None:
+        line += f" root={result.toolchain.root}"
+    print(line)
+    return 0
+
+
+def _print_seed(args) -> int:
+    checkout = (args.checkout or repo_root(args.repo_root)).resolve()
+    unpacked = seed(args.commit, checkout=checkout, key=args.key,
+                    cache=args.cache, tarball=args.tarball, sha256=args.sha256,
+                    descriptor=args.descriptor, url=args.url,
+                    root=args.repo_root, publish_dir=args.publish_dir)
+    print(unpacked.root)
     return 0
 
 
@@ -347,7 +473,7 @@ def _print_run(args) -> int:
     root = resolve(args.commit, key=args.key, cache=args.cache,
                    tarball=args.tarball, sha256=args.sha256,
                    descriptor=args.descriptor, url=args.url,
-                   root=args.repo_root).root
+                   root=args.repo_root, publish_dir=args.publish_dir).root
     if args.print_root:
         print(root)
     checkout = args.checkout.resolve() if args.checkout else repo_root(args.repo_root)
@@ -363,8 +489,14 @@ def build_parser() -> argparse.ArgumentParser:
     sources.add_argument("--sha256")
     sources.add_argument("--descriptor")
     sources.add_argument("--url")
+    sources.add_argument("--publish-dir", dest="publish_dir")
     sources.add_argument("--root", dest="repo_root", type=Path)
     sub = p.add_subparsers(dest="command", required=True)
+
+    pl = sub.add_parser("plan", parents=[sources],
+                        help="fetch or bootstrap? print the decision")
+    pl.add_argument("commit", nargs="?", default="HEAD")
+    pl.set_defaults(func=_print_plan)
 
     r = sub.add_parser("resolve", parents=[sources],
                        help="unpack (once) and print the toolchain root")
@@ -383,6 +515,12 @@ def build_parser() -> argparse.ArgumentParser:
     b.set_defaults(func=lambda a: build_os(a.root.resolve(),
                                           (a.checkout or repo_root()).resolve(),
                                           a.compiler, dry_run=a.dry_run))
+
+    s = sub.add_parser("seed", parents=[sources],
+                       help="resolve the published toolchain and seed it")
+    s.add_argument("commit", nargs="?", default="HEAD")
+    s.add_argument("--checkout", type=Path)
+    s.set_defaults(func=_print_seed)
 
     n = sub.add_parser("run", parents=[sources],
                        help="resolve, then seed and build out/")

@@ -130,11 +130,29 @@ rz_host_env_load() {
                     return 1
                 }
                 ;;
+            RZ_TOOLCHAIN_PUBLISH_DIR)
+                # A directory holding toolchain-<key>.{tar.gz,json}
+                # (AGAST #5072).  The gate fetches a published compiler
+                # build from it instead of running the bootstrap.
+                [ -n "$val" ] || {
+                    echo "error: $RZ_HOST_ENV_FILE:$n: $key must be a directory path" >&2
+                    return 1
+                }
+                ;;
+            RZ_TOOLCHAIN_URL)
+                # A descriptor template with {key}, e.g.
+                # https://host/rz-toolchain/toolchain-{key}.json.
+                [[ "$val" == *"{key}"* ]] || {
+                    echo "error: $RZ_HOST_ENV_FILE:$n: $key must contain {key}: '$val'" >&2
+                    return 1
+                }
+                ;;
             *)
                 echo "error: $RZ_HOST_ENV_FILE:$n: unknown key $key" \
                     "(known: RZ_ROOMS_MEMORY_HIGH RZ_ROOMS_MEMORY_MAX RZ_GATE_SLOTS" \
                     "RZ_TRAIN_SLOTS RZ_TEST_BUDGET_SCALE RZ_CPU_FACTOR RZ_GATE_JOBS" \
-                    "RZ_TRAIN_DEPTH RZ_TRAIN_HOSTS RZ_ROOM_ACCOUNTS)" >&2
+                    "RZ_TRAIN_DEPTH RZ_TRAIN_HOSTS RZ_ROOM_ACCOUNTS" \
+                    "RZ_TOOLCHAIN_PUBLISH_DIR RZ_TOOLCHAIN_URL)" >&2
                 return 1
                 ;;
         esac

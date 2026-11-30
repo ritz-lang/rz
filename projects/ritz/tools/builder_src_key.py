@@ -1,35 +1,42 @@
 #!/usr/bin/env python3
-"""The builder image's content key (AGAST #4903, epic #4783).
+"""The two content keys a build is named by (AGAST #4903, #5072).
 
-main.yml's `builder-image` job (and `projects/builder/test.sh`) used to tag
-every commit's image `:<commit>` alone, so huburght's Woodpecker waited
-~5 min for a fresh bootstrap even when a push touched only
-`projects/buddhafinger` and the image that would come out was byte-for-byte
-the one already published. This module's key says whether that bootstrap
-is needed: a sha256 over the git tree hash of every input that actually
-feeds the image (`projects/builder/README.md`, "Survey: what a build
-executes"), so a commit that moves none of them gets the same key as its
-parent and `builder-image` can retag instead of rebuild.
+Two layers, because two different things change at different rates:
 
-    python3 projects/ritz/tools/builder_src_key.py [-v] [<commit>]
+- `toolchain_key()` names the **compiler build** (`toolchain-<key>`): the
+  git tree hashes of exactly what `make ritz1-bootstrap` reads -- the seed
+  (ritz0 today; B5, #5073, replaces it with the published seed's key),
+  `ritz1/src`, `ritz1/runtime`, its build recipe, `ritzlib`, the runtime
+  shims, rllvm/razm/rld, `requirements.lock`, the top Makefile's
+  `ritz1-bootstrap` target, and the builder's compile recipe. A gate or CI
+  that has `toolchain-<key>` published fetches it and runs no bootstrap
+  (AGAST #5072); a harland or docs edit does not move this key.
+- `src_key()` names the **staged tree** (`:src-<key>`, the builder image
+  and the B3 tarball): layer 2, the toolchain key *plus* everything
+  `stage_tree.py` copies into `/stage`. It is defined in terms of layer 1,
+  so it moves whenever the compiler does.
 
-Prints the key (sha256, truncated to 16 hex chars: short enough for a
-Docker tag, `:src-<key>`, long enough that this registry's handful of
-images will never collide). `-v` also prints, to stderr, the sorted
+    python3 projects/ritz/tools/builder_src_key.py [-v] [--toolchain] [<commit>]
+
+Prints the src key by default, or the toolchain key with `--toolchain`
+(sha256, truncated to 16 hex chars: short enough for a Docker tag,
+`:src-<key>` / `toolchain-<key>`, long enough that this registry's handful
+of images will never collide). `-v` also prints, to stderr, the sorted
 "<path> <git-tree-hash>" lines the key was computed from.
 
-The input list is two parts:
+`src_key()`'s input list is three parts:
 
-- `BOOTSTRAP_ROOTS` / `BUILDER_ROOTS` below: what the Dockerfile's
-  `bootstrap` stage builds from (ritz0 compiles ritz1, stage 1; ritz1
-  compiles itself, stage 2; `check_fixed_point.sh` re-derives stage 3 from
-  the same two) and the builder's own recipe for it (the Dockerfile itself,
+- `TOOLCHAIN_ROOTS` / `TOOLCHAIN_BUILDER_ROOTS` below: what builds the
+  compiler (the Dockerfile's `bootstrap` stage: ritz0 compiles ritz1, stage
+  1; ritz1 compiles itself, stage 2; `check_fixed_point.sh` re-derives stage
+  3 from the same two) and the builder's own recipe for it (the Dockerfile,
   which pins `BASE` and `LLVM_MAJOR`, and the scripts it runs there).
 - `staged_roots()`: what `stage_tree.py` copies into `/stage`, read from
   `stage_tree`'s own lists and `library_packages()` rather than copied here
   a second time, so the two cannot drift apart (test_builder_src_key.py's
   `test_staged_roots_tracks_stage_tree_py` is the regression test for that:
   it fails if `stage_tree.py` grows a list this module doesn't consult).
+- the rest: any staged root the toolchain inputs do not already name.
 
 Deliberately absent: `projects/buddhafinger` and every other matrix
 package (`projects/ritz/tools/builder_matrix.py`'s `MATRIX_PACKAGES`). None
@@ -71,34 +78,45 @@ if str(BUILDER_DIR) not in sys.path:
     sys.path.insert(0, str(BUILDER_DIR))
 import stage_tree  # noqa: E402
 
-# What the Dockerfile's `bootstrap` stage builds from, not what stage_tree
-# copies out of it: ritz0 (stage 1, ritz0 -> ritz1), ritz1 (stage 2, ritz1
-# -> ritz1_selfhosted; its own `test/` and docs are tracked by git but not
-# read by `make ritz1-bootstrap`, and ritz1/build is untracked, so neither
-# moves this key — see the module docstring on a path git has no tree for),
-# `requirements.lock` (llvmlite's pin, and pytest's), and the top Makefile,
-# whose `ritz1-bootstrap` target is what the Dockerfile RUNs.
-BOOTSTRAP_ROOTS = (
+# Layer 1: what builds the compiler.  The seed is ritz0's tree today (B5,
+# #5073, replaces it with the published seed's key); ritz1/src and
+# ritz1/runtime are the compiler, its Makefile/mkdeps/ritz.toml the recipe
+# that builds it; ritzlib is what ritz1 imports; the runtime shims are what
+# every hosted binary links; rllvm/razm/rld are the producers its objects
+# are packed and linked with; requirements.lock pins llvmlite (ritz0);
+# the top Makefile owns the `ritz1-bootstrap` target the Dockerfile RUNs.
+TOOLCHAIN_ROOTS = (
     "projects/ritz/ritz0",
-    "projects/ritz/ritz1",
+    "projects/ritz/ritz1/src",
+    "projects/ritz/ritz1/runtime",
+    "projects/ritz/ritz1/Makefile",
+    "projects/ritz/ritz1/mkdeps.py",
+    "projects/ritz/ritz1/ritz.toml",
+    "projects/ritz/runtime",
+    "projects/ritz/ritzlib",
+    "projects/rllvm",
+    "projects/razm",
+    "projects/rld",
     "projects/ritz/requirements.lock",
     "projects/ritz/Makefile",
 )
 
-# The builder's own build recipe, and the two files its runtime stage COPYs
-# in beside /rz: entrypoint.sh (`rz-builder`) and summary.py. Without those
-# an entrypoint fix never reached an image whose key it left alone (AGAST
-# #4865: the cache-eviction fix ran the old entrypoint in three gates). Not
-# test.sh, accept.sh, README.md or Dockerfile.dockerignore: a `git archive`
-# build (what test.sh and main.yml's builder-image job both use) never looks
-# at any of those, and a .dockerignore only matters to a context built from
-# a working tree.
-BUILDER_ROOTS = (
+# The builder's compiler-build recipe: the Dockerfile that pins BASE and
+# LLVM_MAJOR, and the scripts its bootstrap stage runs.  Not entrypoint.sh
+# or summary.py: those are the runtime image's, never part of the compiler
+# build (and so never of `toolchain-<key>`).
+TOOLCHAIN_BUILDER_ROOTS = (
     "projects/builder/Dockerfile",
     "projects/builder/stage_tree.py",
     "projects/builder/pack_tree.py",
     "projects/builder/check_fixed_point.sh",
     "projects/builder/collect_toolchain.sh",
+)
+
+# Layer 2 only: the runtime image's own files, which the image must rebuild
+# for but which never change the compiler.  An entrypoint fix that left the
+# image key alone ran the old entrypoint in three gates (AGAST #4865).
+IMAGE_RUNTIME_ROOTS = (
     "projects/builder/entrypoint.sh",
     "projects/builder/summary.py",
 )
@@ -154,9 +172,18 @@ def staged_roots(root: Path, commit: str = "HEAD") -> list[str]:
     return roots
 
 
+def toolchain_input_roots(root: Path, commit: str = "HEAD") -> list[str]:
+    """Every path the toolchain key hashes, sorted and de-duplicated.
+
+    `root`/`commit` are unused today and kept for B5 (#5073), whose seed key
+    makes the input set depend on the commit's tree."""
+    return sorted(set(TOOLCHAIN_ROOTS) | set(TOOLCHAIN_BUILDER_ROOTS))
+
+
 def input_roots(root: Path, commit: str = "HEAD") -> list[str]:
-    """Every path this key hashes, sorted and de-duplicated."""
-    return sorted(set(BOOTSTRAP_ROOTS) | set(BUILDER_ROOTS) | set(staged_roots(root, commit)))
+    """Every path the src (layer-2) key hashes, sorted and de-duplicated."""
+    return sorted(set(toolchain_input_roots(root, commit))
+                  | set(IMAGE_RUNTIME_ROOTS) | set(staged_roots(root, commit)))
 
 
 def _git_tree_hash(root: Path, commit: str, relpath: str) -> str:
@@ -170,26 +197,54 @@ def _git_tree_hash(root: Path, commit: str, relpath: str) -> str:
     return result.stdout.strip()
 
 
+def toolchain_key_lines(root: Path, commit: str = "HEAD") -> list[str]:
+    """Sorted "<path> <git-tree-hash>" lines: the toolchain key's input."""
+    return [f"{p} {_git_tree_hash(root, commit, p)}"
+            for p in toolchain_input_roots(root, commit)]
+
+
+def toolchain_key(root: Path, commit: str = "HEAD") -> str:
+    """The compiler build's key (`toolchain-<key>`): sha256 of its inputs."""
+    text = "\n".join(toolchain_key_lines(root, commit))
+    return hashlib.sha256(text.encode()).hexdigest()[:16]
+
+
 def key_lines(root: Path, commit: str = "HEAD") -> list[str]:
-    """Sorted "<path> <git-tree-hash>" lines: the key's exact input."""
+    """Sorted "<path> <git-tree-hash>" lines: every path src_key consults.
+
+    The key itself folds the toolchain key in as one line; this path-level
+    view is what `-v` prints, and every path it names is one the key covers
+    (through the toolchain key or directly)."""
     return [f"{p} {_git_tree_hash(root, commit, p)}" for p in input_roots(root, commit)]
 
 
 def src_key(root: Path, commit: str = "HEAD") -> str:
-    """The content key: sha256 of key_lines(), truncated to 16 hex chars."""
-    text = "\n".join(key_lines(root, commit))
-    return hashlib.sha256(text.encode()).hexdigest()[:16]
+    """The staged tree's key (`:src-<key>`, layer 2).
+
+    Defined in terms of layer 1: the toolchain key, plus the git tree hash
+    of every staged root it does not already name.  A toolchain input that
+    is not staged (the builder recipe) still moves this key, so the two can
+    never drift apart."""
+    toolchain_roots = set(toolchain_input_roots(root, commit))
+    layer2 = set(IMAGE_RUNTIME_ROOTS) | set(staged_roots(root, commit))
+    rest = sorted(p for p in layer2 if p not in toolchain_roots)
+    lines = [f"toolchain {toolchain_key(root, commit)}"]
+    lines += [f"{p} {_git_tree_hash(root, commit, p)}" for p in rest]
+    return hashlib.sha256("\n".join(lines).encode()).hexdigest()[:16]
 
 
 def main(argv: list[str]) -> int:
     args = argv[1:]
     verbose = "-v" in args
     args = [a for a in args if a != "-v"]
+    toolchain = "--toolchain" in args
+    args = [a for a in args if a != "--toolchain"]
     commit = args[0] if args else "HEAD"
+    lines = (toolchain_key_lines if toolchain else key_lines)(WORKSPACE, commit)
     if verbose:
-        for line in key_lines(WORKSPACE, commit):
+        for line in lines:
             print(line, file=sys.stderr)
-    print(src_key(WORKSPACE, commit))
+    print((toolchain_key if toolchain else src_key)(WORKSPACE, commit))
     return 0
 
 

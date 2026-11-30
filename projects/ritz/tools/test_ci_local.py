@@ -335,7 +335,18 @@ def test_ritz1_is_built_before_pytest_in_the_bootstrap_job():
 def test_ritz1_build_step_is_parallel():
     step = next(s for s in ci_local.load_steps()
                 if s.job == "bootstrap" and "build ritz1" in s.name.lower())
-    assert "ritz1-bootstrap" in step.run or "-j" in step.run, step.run
+    assert ("ritz1-bootstrap" in step.run or "-j" in step.run
+            or "toolchain-build" in step.run), step.run
+
+
+def test_toolchain_build_script_still_builds_in_parallel():
+    """The step delegates to scripts/toolchain-build.sh (AGAST #5072); when
+    nothing is published its fallback is the same parallel bootstrap."""
+    script = HERE.parent / "scripts" / "toolchain-build.sh"
+    text = script.read_text()
+    assert "make -C projects/ritz ritz1-bootstrap" in text
+    assert "toolchain_gate.py plan" in text
+    assert "toolchain_gate.py seed" in text
 
 
 def test_cas_stats_log_path_names_a_gate_artifact(tmp_path, monkeypatch):
@@ -365,18 +376,27 @@ def test_gate_runner_runs_build_all_test_all_and_bootstrap():
     """AGAST #2141: #2124 broke angelo, passed a bootstrap-only gate, and
     turned main's build-all red. The gate runs both jobs. AGAST #3969
     (Aaron 2026-11-18): it runs main.yml's test-all job too, so a package
-    test break fails the gate instead of CI after the push to main."""
+    test break fails the gate instead of CI after the push to main.
+
+    AGAST #5072: with a published toolchain-<key> the bootstrap is redundant,
+    so the fetch path runs build-all and test-all only; the default (nothing
+    published) still runs all three."""
     gate = ci_local.REPO_ROOT / ".claude/skills/rz-iterate/run-gate.sh"
     if not gate.is_file():
         pytest.skip("run-gate.sh is not part of this checkout")
     text = gate.read_text()
     cmd_line = next(line for line in text.splitlines() if line.startswith("CMD="))
-    args = re.search(r'ci-local ARGS=\\"([^"\\]*)\\"', cmd_line)
-    assert args, cmd_line
-    jobs = re.findall(r"--job (\S+)", args.group(1))
-    assert set(jobs) == {"build-all", "test-all", "bootstrap"}, cmd_line
-    # AGAST #5057: the three jobs run concurrently, not one after another.
-    assert "--parallel" in args.group(1).split(), cmd_line
+    assert "${TOOLCHAIN_JOBS}" in cmd_line, cmd_line
+    # The default job list: all three, concurrently (AGAST #5057).
+    jobs_line = next(line for line in text.splitlines()
+                     if line.startswith('TOOLCHAIN_JOBS="--job build-all'))
+    jobs = re.findall(r"--job ([A-Za-z0-9-]+)", jobs_line)
+    assert set(jobs) == {"build-all", "test-all", "bootstrap"}, jobs_line
+    fetch_line = next(line for line in text.splitlines()
+                      if line.startswith('        TOOLCHAIN_JOBS="--job build-all'))
+    fetch_jobs = re.findall(r"--job ([A-Za-z0-9-]+)", fetch_line)
+    assert set(fetch_jobs) == {"build-all", "test-all"}, fetch_line
+    assert "--parallel" in cmd_line, cmd_line
     # The gate runs the job CI runs, not a copy of its command.
     assert "test-all" in ci_local.jobs_in(ci_local.load_steps())
     # --wait's summary must surface the verdicts: which project broke, and a

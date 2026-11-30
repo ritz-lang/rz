@@ -773,6 +773,18 @@ rm -rf "$T/site23/rzfake-b-2.0.dist-info"
 l23="$(PATH="$T/venv23/bin:$PATH" RZ_GATE_CMD='exit 0' gate "$W" t23n)"
 check 'grep -qx EXIT=0 "$l23" && ! grep -q "^SETUP ERROR" "$l23"' "a commit without requirements.lock checks nothing"
 
+# AGAST #5072: host.env may name where a published toolchain-<key> lives, so
+# a gate or train host fetches the compiler build instead of running it.
+printf 'RZ_GATE_SLOTS=1\nRZ_TOOLCHAIN_PUBLISH_DIR=/srv/rz-toolchain\n' > "$T/tc.env"
+l24="$(RZ_HOST_ENV="$T/tc.env" RZ_GATE_CMD='exit 0' gate "$W" t24)"
+check 'grep -qx EXIT=0 "$l24"' "host.env accepts RZ_TOOLCHAIN_PUBLISH_DIR"
+printf 'RZ_GATE_SLOTS=1\nRZ_TOOLCHAIN_URL=https://host/rz-toolchain/toolchain-{key}.json\n' > "$T/tcurl.env"
+l24="$(RZ_HOST_ENV="$T/tcurl.env" RZ_GATE_CMD='exit 0' gate "$W" t24)"
+check 'grep -qx EXIT=0 "$l24"' "host.env accepts RZ_TOOLCHAIN_URL with {key}"
+printf 'RZ_GATE_SLOTS=1\nRZ_TOOLCHAIN_URL=https://host/no-template.json\n' > "$T/tcurlbad.env"
+out="$(RZ_HOST_ENV="$T/tcurlbad.env" RZ_GATE_CMD='exit 0' gate "$W" t24 2>&1)"; rc=$?
+check '[[ $rc -eq 2 ]] && [[ "$out" == *RZ_TOOLCHAIN_URL* ]]' "a URL without {key} is refused"
+
 echo
 [[ $fails -eq 0 ]] && { echo "all passed"; exit 0; }
 echo "$fails failed"; exit 1
