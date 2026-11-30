@@ -1,0 +1,479 @@
+# test_deps.ritz - [dependencies], import namespaces and their order.
+#
+# Unit tests for src/deps.ritz against synthetic package trees in $TMPDIR.
+# The workspace-wide parity with the Python resolver is
+# test_deps_env_corpus.ritz.
+
+import ritzlib.toml { TomlDocument, toml_parse }
+import ritzlib.fs { chmod, mkdir, path_join, read_file, remove_dir_all, write_file }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.testlib { sandbox_path }
+import src.deps
+
+fn fail(name: StrView) -> i32
+    print("FAIL: {name}\n")
+    1
+
+fn make(path: StrView) -> bool
+    match mkdir(path, 511)
+        Ok(_) => true
+        Err(_) => false
+
+fn put(path: StrView, text: StrView) -> bool
+    match write_file(path, text)
+        Ok(_) => true
+        Err(_) => false
+
+fn drop_tree(path: StrView)
+    match remove_dir_all(path)
+        Ok(_) => pass
+        Err(_) => pass
+
+# A scratch directory with `names` packages under it, each holding `body`.
+# Returns None if the tree could not be made.
+fn tree(prefix: StrView, names: Span<StrView>, bodies: Span<StrView>) -> Option<String>
+    let root: String = sandbox_path(prefix, "ws")
+    if not make(root.as_view())
+        return None
+    for i in 0..names.len
+        let dir: String = path_join(root.as_view(), names[i])
+        if not make(dir.as_view())
+            return None
+        let toml: String = path_join(dir.as_view(), "ritz.toml")
+        if not put(toml.as_view(), bodies[i])
+            return None
+    Some(root)
+
+fn expect_paths(got: @Vec<String>, want: Span<StrView>) -> bool
+    if got.len != want.len
+        return false
+    for i in 0..got.len
+        if not got[i].eq(want[i])
+            return false
+    true
+
+# =============================================================================
+# [package] fields
+# =============================================================================
+
+[[test]]
+fn test_package_name_reads_the_package_table() -> i32
+    let doc: TomlDocument = match toml_parse("[package]\nname = \"rz\"\nversion = \"1.0.0\"\n")
+        Ok(d) => d
+        Err(_) => return fail("fixture parses")
+    match package_name(@doc)
+        Some(n) =>
+            if not n.eq("rz")
+                return fail("package name")
+        None => return fail("package name missing")
+    0
+
+[[test]]
+fn test_package_sources_defaults_to_src() -> i32
+    let doc: TomlDocument = match toml_parse("[package]\nname = \"x\"\n")
+        Ok(d) => d
+        Err(_) => return fail("fixture parses")
+    let sources: Vec<String> = package_sources(@doc)
+    let want: [1]StrView = ["src"]
+    if not expect_paths(@sources, @want)
+        return fail("missing sources -> [src]")
+    0
+
+[[test]]
+fn test_package_sources_reads_a_string_and_a_list() -> i32
+    let one: TomlDocument = match toml_parse("[package]\nsources = \"lib\"\n")
+        Ok(d) => d
+        Err(_) => return fail("string fixture parses")
+    let want: [1]StrView = ["lib"]
+    if not expect_paths(@package_sources(@one), @want)
+        return fail("string sources")
+
+    let many: TomlDocument = match toml_parse("[package]\nsources = [\".\", \"!tests\"]\n")
+        Ok(d) => d
+        Err(_) => return fail("list fixture parses")
+    let want2: [2]StrView = [".", "!tests"]
+    if not expect_paths(@package_sources(@many), @want2)
+        return fail("list sources")
+    0
+
+# =============================================================================
+# parse_dependencies
+# =============================================================================
+
+[[test]]
+fn test_parse_reads_a_table_path_and_the_string_shorthand() -> i32
+    let names: [2]StrView = ["app", "dep"]
+    let bodies: [2]StrView = [
+        "[package]\nname = \"app\"\n[dependencies]\ndep = { path = \"../dep\" }\n",
+        "[package]\nname = \"dep\"\n",
+    ]
+    let root: String = match tree("deps_parse", @names, @bodies)
+        Some(r) => r
+        None => return fail("tree")
+    let app_dir: String = path_join(root.as_view(), "app")
+    let text: String = match read_file(path_join(app_dir.as_view(), "ritz.toml").as_view())
+        Ok(t) => t
+        Err(_) =>
+            drop_tree(root.as_view())
+            return fail("read app manifest")
+    let doc: TomlDocument = match toml_parse(text.as_view())
+        Ok(d) => d
+        Err(_) =>
+            drop_tree(root.as_view())
+            return fail("app manifest parses")
+    let deps: Dependencies = match parse_dependencies(@doc, app_dir.as_view())
+        Ok(d) => d
+        Err(_) =>
+            drop_tree(root.as_view())
+            return fail("parse_dependencies")
+    drop_tree(root.as_view())
+    if deps.deps.len != 1
+        return fail("one dependency")
+    let dep: @Dependency = match deps.find("dep")
+        Some(d) => d
+        None => return fail("dependency missing")
+    let where: String = path_join(root.as_view(), "dep")
+    if not dep.path.eq(where.as_view())
+        return fail("dependency path")
+    let want: [1]StrView = ["src"]
+    if not expect_paths(@dep.sources, @want)
+        return fail("dependency sources default to [src]")
+    0
+
+[[test]]
+fn test_the_string_shorthand_always_uses_src() -> i32
+    # resolve.parse_dependencies hardcodes ["src"] for `dep = "../dep"` and
+    # never reads the dependency's own [package].sources (only the table form
+    # does). Pin the quirk: a dependency whose manifest says "lib" is still
+    # reached through "src" when the shorthand declared it.
+    let names: [2]StrView = ["app", "dep"]
+    let bodies: [2]StrView = [
+        "[package]\nname = \"app\"\n[dependencies]\ndep = \"../dep\"\n",
+        "[package]\nname = \"dep\"\nsources = [\"lib\"]\n",
+    ]
+    let root: String = match tree("deps_shorthand", @names, @bodies)
+        Some(r) => r
+        None => return fail("tree")
+    let app_dir: String = path_join(root.as_view(), "app")
+    let doc: TomlDocument = match toml_parse(
+        "[package]\nname = \"app\"\n[dependencies]\ndep = \"../dep\"\n")
+        Ok(d) => d
+        Err(_) =>
+            drop_tree(root.as_view())
+            return fail("fixture parses")
+    let deps: Dependencies = match parse_dependencies(@doc, app_dir.as_view())
+        Ok(d) => d
+        Err(_) =>
+            drop_tree(root.as_view())
+            return fail("parse_dependencies")
+    drop_tree(root.as_view())
+    let dep: @Dependency = match deps.find("dep")
+        Some(d) => d
+        None => return fail("dependency missing")
+    let want: [1]StrView = ["src"]
+    if not expect_paths(@dep.sources, @want)
+        return fail("the shorthand's sources are [src], not the manifest's")
+    0
+
+[[test]]
+fn test_parse_skips_and_warns_a_missing_path() -> i32
+    let names: [1]StrView = ["app"]
+    let bodies: [1]StrView = [
+        "[package]\nname = \"app\"\n[dependencies]\ngone = { path = \"../gone\" }\n",
+    ]
+    let root: String = match tree("deps_missing", @names, @bodies)
+        Some(r) => r
+        None => return fail("tree")
+    let app_dir: String = path_join(root.as_view(), "app")
+    let text: String = match read_file(path_join(app_dir.as_view(), "ritz.toml").as_view())
+        Ok(t) => t
+        Err(_) =>
+            drop_tree(root.as_view())
+            return fail("read")
+    let doc: TomlDocument = match toml_parse(text.as_view())
+        Ok(d) => d
+        Err(_) =>
+            drop_tree(root.as_view())
+            return fail("parse")
+    let deps: Dependencies = match parse_dependencies(@doc, app_dir.as_view())
+        Ok(d) => d
+        Err(_) =>
+            drop_tree(root.as_view())
+            return fail("parse_dependencies")
+    drop_tree(root.as_view())
+    if not deps.is_empty()
+        return fail("a missing dependency is not declared")
+    if deps.warnings.len != 1
+        return fail("a missing dependency is warned")
+    0
+
+# =============================================================================
+# Order and cycles
+# =============================================================================
+
+[[test]]
+fn test_dependency_order_is_depth_first_in_declaration_order() -> i32
+    let names: [3]StrView = ["a", "b", "c"]
+    let bodies: [3]StrView = [
+        "[package]\nname=\"a\"\n[dependencies]\nb={path=\"../b\"}\nc={path=\"../c\"}\n",
+        "[package]\nname = \"b\"\n[dependencies]\nc = \"../c\"\n",
+        "[package]\nname = \"c\"\n",
+    ]
+    let root: String = match tree("deps_order", @names, @bodies)
+        Some(r) => r
+        None => return fail("tree")
+    let a_dir: String = path_join(root.as_view(), "a")
+    let b_dir: String = path_join(root.as_view(), "b")
+    let c_dir: String = path_join(root.as_view(), "c")
+    let order: Vec<String> = match dependency_order(a_dir.as_view())
+        Ok(o) => o
+        Err(_) =>
+            drop_tree(root.as_view())
+            return fail("dependency_order")
+    drop_tree(root.as_view())
+    let want: [3]StrView = [a_dir.as_view(), b_dir.as_view(), c_dir.as_view()]
+    if not expect_paths(@order, @want)
+        return fail("a, then b and its c, then a's c once")
+    0
+
+[[test]]
+fn test_dependency_order_lists_a_shared_dependency_once() -> i32
+    let names: [3]StrView = ["a", "b", "c"]
+    let bodies: [3]StrView = [
+        "[package]\nname=\"a\"\n[dependencies]\nb={path=\"../b\"}\nc={path=\"../c\"}\n",
+        "[package]\nname = \"b\"\n[dependencies]\nc = { path = \"../c\" }\n",
+        "[package]\nname = \"c\"\n",
+    ]
+    let root: String = match tree("deps_shared", @names, @bodies)
+        Some(r) => r
+        None => return fail("tree")
+    let a_dir: String = path_join(root.as_view(), "a")
+    let b_dir: String = path_join(root.as_view(), "b")
+    let c_dir: String = path_join(root.as_view(), "c")
+    let order: Vec<String> = match dependency_order(a_dir.as_view())
+        Ok(o) => o
+        Err(_) =>
+            drop_tree(root.as_view())
+            return fail("dependency_order")
+    drop_tree(root.as_view())
+    let want: [3]StrView = [a_dir.as_view(), b_dir.as_view(), c_dir.as_view()]
+    if not expect_paths(@order, @want)
+        return fail("c appears once, after b")
+    0
+
+[[test]]
+fn test_transitive_dependencies_reports_a_cycle() -> i32
+    let names: [2]StrView = ["x", "y"]
+    let bodies: [2]StrView = [
+        "[package]\nname = \"x\"\n[dependencies]\ny = { path = \"../y\" }\n",
+        "[package]\nname = \"y\"\n[dependencies]\nx = { path = \"../x\" }\n",
+    ]
+    let root: String = match tree("deps_cycle", @names, @bodies)
+        Some(r) => r
+        None => return fail("tree")
+    let x_dir: String = path_join(root.as_view(), "x")
+    let found: bool = match transitive_dependencies(x_dir.as_view())
+        Ok(_) => false
+        Err(e) =>
+            match e
+                Cycle(_) => true
+                _ => false
+    drop_tree(root.as_view())
+    if not found
+        return fail("x -> y -> x is a cycle")
+    0
+
+[[test]]
+fn test_a_self_dependency_is_a_namespace_not_a_cycle() -> i32
+    let names: [1]StrView = ["selfy"]
+    let bodies: [1]StrView = [
+        "[package]\nname = \"selfy\"\n[dependencies]\nselfy = { path = \".\" }\n",
+    ]
+    let root: String = match tree("deps_self", @names, @bodies)
+        Some(r) => r
+        None => return fail("tree")
+    let dir: String = path_join(root.as_view(), "selfy")
+    let answer: bool = match transitive_dependencies(dir.as_view())
+        Ok(deps) => deps.is_empty()
+        Err(_) => false
+    drop_tree(root.as_view())
+    if not answer
+        return fail("a package naming itself is not a cycle")
+    0
+
+# =============================================================================
+# Import namespaces
+# =============================================================================
+
+[[test]]
+fn test_import_namespaces_adds_the_package_own_name_last() -> i32
+    let names: [2]StrView = ["app", "dep"]
+    let bodies: [2]StrView = [
+        "[package]\nname=\"app\"\nsources=[\"lib\"]\n[dependencies]\ndep={path=\"../dep\"}\n",
+        "[package]\nname = \"dep\"\n",
+    ]
+    let root: String = match tree("deps_ns", @names, @bodies)
+        Some(r) => r
+        None => return fail("tree")
+    let app_dir: String = path_join(root.as_view(), "app")
+    let text: String = match read_file(path_join(app_dir.as_view(), "ritz.toml").as_view())
+        Ok(t) => t
+        Err(_) =>
+            drop_tree(root.as_view())
+            return fail("read")
+    let doc: TomlDocument = match toml_parse(text.as_view())
+        Ok(d) => d
+        Err(_) =>
+            drop_tree(root.as_view())
+            return fail("parse")
+    let spaces: Dependencies = match import_namespaces(@doc, app_dir.as_view())
+        Ok(s) => s
+        Err(_) =>
+            drop_tree(root.as_view())
+            return fail("import_namespaces")
+    drop_tree(root.as_view())
+    if spaces.deps.len != 2
+        return fail("declared dep, then self")
+    if not spaces.deps[0].name.eq("dep")
+        return fail("declared dependency first")
+    if not spaces.deps[1].name.eq("app")
+        return fail("self namespace last")
+    let want: [1]StrView = ["lib"]
+    if not expect_paths(@spaces.deps[1].sources, @want)
+        return fail("self namespace uses the package sources")
+    0
+
+[[test]]
+fn test_an_explicit_dependency_wins_over_the_self_namespace() -> i32
+    let names: [2]StrView = ["app", "other"]
+    let bodies: [2]StrView = [
+        "[package]\nname = \"app\"\n[dependencies]\napp = { path = \"../other\" }\n",
+        "[package]\nname = \"other\"\n",
+    ]
+    let root: String = match tree("deps_win", @names, @bodies)
+        Some(r) => r
+        None => return fail("tree")
+    let app_dir: String = path_join(root.as_view(), "app")
+    let text: String = match read_file(path_join(app_dir.as_view(), "ritz.toml").as_view())
+        Ok(t) => t
+        Err(_) =>
+            drop_tree(root.as_view())
+            return fail("read")
+    let doc: TomlDocument = match toml_parse(text.as_view())
+        Ok(d) => d
+        Err(_) =>
+            drop_tree(root.as_view())
+            return fail("parse")
+    let spaces: Dependencies = match import_namespaces(@doc, app_dir.as_view())
+        Ok(s) => s
+        Err(_) =>
+            drop_tree(root.as_view())
+            return fail("import_namespaces")
+    let other_dir: String = path_join(root.as_view(), "other")
+    let dep: @Dependency = match spaces.find("app")
+        Some(d) => d
+        None => return fail("the declared app is missing")
+    let answer: bool = dep.path.eq(other_dir.as_view()) and spaces.deps.len == 1
+    drop_tree(root.as_view())
+    if not answer
+        return fail("the declared app points at ../other, not the package")
+    0
+
+# =============================================================================
+# Errors
+# =============================================================================
+
+[[test]]
+fn test_a_cycle_error_names_what_looped() -> i32
+    let names: [2]StrView = ["x", "y"]
+    let bodies: [2]StrView = [
+        "[package]\nname = \"x\"\n[dependencies]\ny = { path = \"../y\" }\n",
+        "[package]\nname = \"y\"\n[dependencies]\nx = { path = \"../x\" }\n",
+    ]
+    let root: String = match tree("deps_cycle_msg", @names, @bodies)
+        Some(r) => r
+        None => return fail("tree")
+    let x_dir: String = path_join(root.as_view(), "x")
+    let answer: bool = match transitive_dependencies(x_dir.as_view())
+        Ok(_) => false
+        Err(e) =>
+            let text: String = e.message()
+            text.contains("circular") and text.contains("x")
+    drop_tree(root.as_view())
+    if not answer
+        return fail("the cycle message names the loop")
+    0
+
+[[test]]
+fn test_a_bad_child_manifest_reports_its_file_and_line() -> i32
+    let names: [2]StrView = ["app", "bad"]
+    let bodies: [2]StrView = [
+        "[package]\nname = \"app\"\n[dependencies]\nbad = { path = \"../bad\" }\n",
+        "[package\nname = \"bad\"\n",
+    ]
+    let root: String = match tree("deps_bad", @names, @bodies)
+        Some(r) => r
+        None => return fail("tree")
+    let app_dir: String = path_join(root.as_view(), "app")
+    let answer: bool = match dependency_order(app_dir.as_view())
+        Ok(_) => false
+        Err(e) =>
+            let text: String = e.message()
+            match e
+                BadManifest(path, _) =>
+                    text.contains("ritz.toml") and text.contains(path.as_view())
+                _ => false
+    drop_tree(root.as_view())
+    if not answer
+        return fail("a malformed dependency manifest is reported with its path")
+    0
+
+[[test]]
+fn test_an_unreadable_child_manifest_is_an_error() -> i32
+    let names: [2]StrView = ["app", "locked"]
+    let bodies: [2]StrView = [
+        "[package]\nname = \"app\"\n[dependencies]\nlocked = { path = \"../locked\" }\n",
+        "[package]\nname = \"locked\"\n",
+    ]
+    let root: String = match tree("deps_locked", @names, @bodies)
+        Some(r) => r
+        None => return fail("tree")
+    let locked_toml: String = path_join(
+        path_join(root.as_view(), "locked").as_view(), "ritz.toml")
+    match chmod(locked_toml.as_view(), 0)
+        Ok(_) => pass
+        Err(_) =>
+            drop_tree(root.as_view())
+            return fail("chmod")
+    let app_dir: String = path_join(root.as_view(), "app")
+    let answer: bool = match dependency_order(app_dir.as_view())
+        Ok(_) => false
+        Err(e) =>
+            match e
+                Read(path, _) => path.eq(locked_toml.as_view())
+                _ => false
+    match chmod(locked_toml.as_view(), 420)
+        Ok(_) => pass
+        Err(_) => pass
+    drop_tree(root.as_view())
+    if not answer
+        return fail("an unreadable dependency manifest is an error")
+    0
+
+[[test]]
+fn test_an_empty_path_is_a_path_error() -> i32
+    let answer: bool = match dependency_order("")
+        Ok(_) => false
+        Err(e) =>
+            let text: String = e.message()
+            match e
+                Path(_) => text.len() > 0
+                _ => false
+    if not answer
+        return fail("an empty package path is a path error")
+    0

@@ -1,0 +1,139 @@
+# test_env.ritz - the child-build environment: RITZ_PATH and PYTHONUNBUFFERED.
+#
+# src/env.ritz mirrors rz0.child_env and build_pipeline.ritz1_env. These
+# tests pin the order and deduplication on a synthetic tree;
+# test_deps_env_corpus.ritz compares the same computation with the Python
+# across the workspace.
+
+import ritzlib.fs { mkdir, path_join, remove_dir_all, write_file }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.testlib { sandbox_path }
+import src.deps
+import src.env
+
+fn fail(name: StrView) -> i32
+    print("FAIL: {name}\n")
+    1
+
+fn make(path: StrView) -> bool
+    match mkdir(path, 511)
+        Ok(_) => true
+        Err(_) => false
+
+fn put(path: StrView, text: StrView) -> bool
+    match write_file(path, text)
+        Ok(_) => true
+        Err(_) => false
+
+fn drop_tree(path: StrView)
+    match remove_dir_all(path)
+        Ok(_) => pass
+        Err(_) => pass
+
+fn expect_paths(got: @Vec<String>, want: Span<StrView>) -> bool
+    if got.len != want.len
+        return false
+    for i in 0..got.len
+        if not got[i].eq(want[i])
+            return false
+    true
+
+# A scratch root with a, a2 and b; both a and a2 depend on b.
+fn two_projects() -> Option<String>
+    let root: String = sandbox_path("env", "ws")
+    if not make(root.as_view())
+        return None
+    let names: [3]StrView = ["a", "a2", "b"]
+    let bodies: [3]StrView = [
+        "[package]\nname = \"a\"\n[dependencies]\nb = { path = \"../b\" }\n",
+        "[package]\nname = \"a2\"\n[dependencies]\nb = { path = \"../b\" }\n",
+        "[package]\nname = \"b\"\n",
+    ]
+    for i in 0..3
+        let dir: String = path_join(root.as_view(), names[i])
+        if not make(dir.as_view())
+            return None
+        let toml: String = path_join(dir.as_view(), "ritz.toml")
+        if not put(toml.as_view(), bodies[i])
+            return None
+    Some(root)
+
+[[test]]
+fn test_child_env_unions_projects_and_appends_the_compiler_root() -> i32
+    let root: String = match two_projects()
+        Some(r) => r
+        None => return fail("tree")
+    let names: [2]StrView = ["a", "a2"]
+    let env: ChildEnv = match child_env(root.as_view(), @names)
+        Ok(e) => e
+        Err(_) =>
+            drop_tree(root.as_view())
+            return fail("child_env")
+    let a_dir: String = path_join(root.as_view(), "a")
+    let a2_dir: String = path_join(root.as_view(), "a2")
+    let b_dir: String = path_join(root.as_view(), "b")
+    let ritz_dir: String = path_join(root.as_view(), "ritz")
+    drop_tree(root.as_view())
+    if not env.python_unbuffered
+        return fail("PYTHONUNBUFFERED is set")
+    let want: [4]StrView = [a_dir.as_view(), b_dir.as_view(), a2_dir.as_view(),
+                            ritz_dir.as_view()]
+    if not expect_paths(@env.ritz_path, @want)
+        return fail("each project, its deps once, then the compiler root")
+    0
+
+[[test]]
+fn test_ritz_path_value_is_colon_separated() -> i32
+    var paths: Vec<String> = vec_new<String>()
+    paths.push(string_from("/a"))
+    paths.push(string_from("/b"))
+    let env: ChildEnv = ChildEnv { ritz_path: paths, python_unbuffered: true }
+    let value: String = env.ritz_path_value()
+    if not value.eq("/a:/b")
+        return fail("colon-separated entries")
+    0
+
+[[test]]
+fn test_child_env_of_no_project_is_just_the_compiler_root() -> i32
+    let names: [0]StrView = []
+    let env: ChildEnv = match child_env("/ws", @names)
+        Ok(e) => e
+        Err(_) => return fail("child_env")
+    let want: [1]StrView = ["/ws/ritz"]
+    if not expect_paths(@env.ritz_path, @want)
+        return fail("no project -> projects/ritz alone")
+    0
+
+fn namespace(name: StrView, path: StrView) -> Dependency
+    Dependency { name: string_from(name), path: string_from(path),
+                 sources: vec_new<String>() }
+
+[[test]]
+fn test_compiler_env_puts_a_namespace_parent_before_projects() -> i32
+    var namespaces: Dependencies = Dependencies {
+        deps: vec_new<Dependency>(), warnings: vec_new<String>() }
+    namespaces.deps.push(namespace("squeeze", "/x/squeeze"))
+    namespaces.deps.push(namespace("other", "/y/not-other"))
+    let entries: Vec<String> = match compiler_env("/ws", @namespaces, Some("a:b"))
+        Ok(e) => e
+        Err(_) => return fail("compiler_env")
+    let want: [5]StrView = ["/ws/ritz", "/x", "/ws", "a", "b"]
+    if not expect_paths(@entries, @want)
+        return fail("root, namespace parent, projects, inherited")
+    0
+
+[[test]]
+fn test_compiler_env_without_inherited_ends_at_projects() -> i32
+    var namespaces: Dependencies = Dependencies {
+        deps: vec_new<Dependency>(), warnings: vec_new<String>() }
+    let entries: Vec<String> = match compiler_env("/ws", @namespaces, None)
+        Ok(e) => e
+        Err(_) => return fail("compiler_env")
+    let want: [2]StrView = ["/ws/ritz", "/ws"]
+    if not expect_paths(@entries, @want)
+        return fail("no inherited entries")
+    0

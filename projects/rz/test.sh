@@ -356,4 +356,18 @@ else
     echo "ok: parity-broken-diff"
 fi
 
+# --- dependency / namespace / child-env reference (AGAST #5104) ------------
+# test/test_deps_env_corpus.ritz holds the Ritz resolver to the checked-in
+# Python reference; this keeps the reference in step with the tree, so a
+# manifest change that moves a dependency, namespace or RITZ_PATH entry fails
+# here until it is regenerated.
+if ! command -v python3 >/dev/null 2>&1; then
+    echo "FAIL: deps-env-reference: python3 not found"; fails=$((fails+1))
+elif python3 "$ROOT/projects/rz/tools/deps_env_corpus.py" --check; then
+    echo "ok: deps-env-reference"
+else
+    echo "FAIL: deps-env-reference: regenerate projects/rz/testdata/deps_env_corpus.json"
+    fails=$((fails+1))
+fi
+
 [ $fails -eq 0 ] || { echo "$fails rz CLI check(s) failed"; exit 1; }

@@ -1,0 +1,213 @@
+# test_deps_env_corpus.ritz - the Ritz resolver against the Python's answer.
+#
+# projects/rz/tools/deps_env_corpus.py renders, for every workspace project,
+# the dependency order, the import namespaces and the child RITZ_PATH that
+# projects/ritz/resolve.py and rz0.child_env produce; the checked-in
+# testdata/deps_env_corpus.json is that answer. This test
+# computes the same entry with src/deps and src/env and compares the two as
+# JSON, so agreement for every project is the port's parity claim.
+#
+# test.sh runs the Python tool's --check, so a manifest change that moves any
+# of these values fails until the reference is regenerated; this test then
+# holds the Ritz side to it.
+
+import ritzlib.json { Json, JsonMember, json_parse }
+import ritzlib.toml { TomlDocument, toml_parse }
+import ritzlib.fs { chdir, cwd, path_dirname, path_exists, path_join, read_file }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.os.env { env_get }
+import src.deps
+import src.env
+import src.workspace { discover_projects, project_id_of }
+
+const REFERENCE: StrView = "projects/rz/testdata/deps_env_corpus.json"
+
+fn fail(name: StrView) -> i32
+    print("FAIL: {name}\n")
+    1
+
+# The repository root: the nearest ancestor of the cwd holding
+# projects/ritz/ritzlib/ritz.toml (tests run in the package directory).
+fn repo_root() -> Option<String>
+    match cwd()
+        Ok(c) =>
+            var dir: StrView = c.as_view()
+            loop
+                let marker: String = path_join(dir, "projects/ritz/ritzlib/ritz.toml")
+                if path_exists(marker.as_view())
+                    return Some(string_from(dir))
+                let parent: StrView = path_dirname(dir)
+                if parent.eq(dir) or parent.len == 0
+                    break
+                dir = parent
+        Err(_) =>
+            pass
+    match env_get("RITZ_PATH")
+        Some(paths) =>
+            var rest: StrView = paths
+            loop
+                let at: i64 = rest.find_byte(':')
+                if at >= rest.len
+                    return root_from_entry(rest)
+                match root_from_entry(rest.take(at))
+                    Some(root) => return Some(root)
+                    None => pass
+                rest = rest.skip(at + 1)
+        None =>
+            pass
+    None
+
+fn root_from_entry(entry: StrView) -> Option<String>
+    if not entry.ends_with("/projects/ritz")
+        return None
+    let root: StrView = entry.slice(0, entry.len - 14)
+    let marker: String = path_join(root, "projects/ritz/ritzlib/ritz.toml")
+    if path_exists(marker.as_view())
+        return Some(string_from(root))
+    None
+
+# `path` relative to `root`, or None when it is not below it.
+fn relative(root: StrView, path: StrView) -> Option<String>
+    if path.eq(root)
+        return Some(string_from("."))
+    if path.len > root.len and path.starts_with(root)
+        if path.get(root.len) == ('/' as u8)
+            return Some(string_from(path.skip(root.len + 1)))
+    None
+
+fn rel_json(root: StrView, path: StrView) -> Json
+    match relative(root, path)
+        Some(r) => Json.Str(r)
+        None => Json.Str(string_from(path))
+
+# A JSON array of repository-relative paths.
+fn paths_json(paths: @Vec<String>, root: StrView) -> Json
+    var out: Vec<Json> = vec_new<Json>()
+    for i in 0..paths.len
+        out.push(rel_json(root, paths[i].as_view()))
+    Json.Array(out)
+
+# A JSON array of strings, verbatim (source roots, not paths).
+fn strings_json(values: @Vec<String>) -> Json
+    var out: Vec<Json> = vec_new<Json>()
+    for i in 0..values.len
+        out.push(Json.Str(string_from(values[i].as_view())))
+    Json.Array(out)
+
+fn namespaces_json(spaces: @Dependencies, root: StrView) -> Json
+    var out: Vec<Json> = vec_new<Json>()
+    for i in 0..spaces.deps.len
+        let dep: @Dependency = @spaces.deps[i]
+        var members: Vec<JsonMember> = vec_new<JsonMember>()
+        members.push(JsonMember { key: string_from("name"),
+                                  value: Json.Str(string_from(dep.name.as_view())) })
+        members.push(JsonMember { key: string_from("path"),
+                                  value: rel_json(root, dep.path.as_view()) })
+        members.push(JsonMember { key: string_from("sources"),
+                                  value: strings_json(@dep.sources) })
+        out.push(Json.Object(members))
+    Json.Array(out)
+
+fn field_string(v: @Json, key: StrView) -> Option<StrView>
+    let field: @Json = match v.get_field(key)
+        Some(f) => f
+        None => return None
+    field.get_string()
+
+# One project's entry, laid out as the reference's (same keys, same order).
+fn entry_json(id: StrView, order: @Vec<String>, spaces: @Dependencies,
+              env: @ChildEnv, root: StrView) -> Json
+    var members: Vec<JsonMember> = vec_new<JsonMember>()
+    members.push(JsonMember { key: string_from("id"),
+                              value: Json.Str(string_from(id)) })
+    members.push(JsonMember { key: string_from("deps"),
+                              value: paths_json(order, root) })
+    members.push(JsonMember { key: string_from("namespaces"),
+                              value: namespaces_json(spaces, root) })
+    members.push(JsonMember { key: string_from("ritz_path"),
+                              value: paths_json(@env.ritz_path, root) })
+    members.push(JsonMember { key: string_from("python_unbuffered"),
+                              value: Json.Bool(env.python_unbuffered) })
+    Json.Object(members)
+
+fn matches_entry(entry: @Json, root: StrView) -> bool
+    let id: StrView = match field_string(entry, "id")
+        Some(s) => s
+        None => return false
+    let toml_path: String = path_join(id, "ritz.toml")
+    let toml_text: String = match read_file(toml_path.as_view())
+        Ok(t) => t
+        Err(_) => return false
+    let doc: TomlDocument = match toml_parse(toml_text.as_view())
+        Ok(d) => d
+        Err(_) => return false
+    let spaces: Dependencies = match import_namespaces(@doc, id)
+        Ok(s) => s
+        Err(_) => return false
+    let order: Vec<String> = match dependency_order(id)
+        Ok(o) => o
+        Err(_) => return false
+    let project: String = project_id_of(id)
+    let names: [1]StrView = [project.as_view()]
+    let env: ChildEnv = match child_env("projects", @names)
+        Ok(e) => e
+        Err(_) => return false
+    var ours: Json = entry_json(id, @order, @spaces, @env, root)
+    var got: String = ours.to_string()
+    let want: String = entry.to_string()
+    got.eq(want.as_view())
+
+[[test]]
+fn test_reference_parses() -> i32
+    let root: String = match repo_root()
+        Some(r) => r
+        None => return fail("repo root")
+    match chdir(root.as_view())
+        Ok(_) => pass
+        Err(_) => return fail("chdir repo root")
+    let text: String = match read_file(REFERENCE)
+        Ok(t) => t
+        Err(_) => return fail("reference readable")
+    match json_parse(text.as_view())
+        Ok(_) => 0
+        Err(_) => fail("reference parses")
+
+[[test]]
+fn test_every_project_matches_the_python_resolver() -> i32
+    let root: String = match repo_root()
+        Some(r) => r
+        None => return fail("repo root")
+    match chdir(root.as_view())
+        Ok(_) => pass
+        Err(_) => return fail("chdir repo root")
+    let text: String = match read_file(REFERENCE)
+        Ok(t) => t
+        Err(_) => return fail("reference readable")
+    let doc: Json = match json_parse(text.as_view())
+        Ok(j) => j
+        Err(_) => return fail("reference parses")
+    let projects: @Json = match doc.get_field("projects")
+        Some(v) => v
+        None => return fail("reference has projects")
+    let items: Span<Json> = projects.items()
+    # The reference is generated from discover_projects, so the two sets
+    # agree; a mismatch means one side saw a different workspace.
+    let discovered: Vec<String> = match discover_projects()
+        Ok(d) => d
+        Err(_) => return fail("workspace discovery")
+    if discovered.len != items.len
+        return fail("reference covers every workspace project")
+    let base: *Json = items.ptr
+    var failures: i64 = 0
+    for i in 0..items.len
+        let entry: @Json = @*(base + i)
+        if not matches_entry(entry, root.as_view())
+            failures += 1
+    if failures != 0
+        return fail("a project's dependencies, namespaces or RITZ_PATH differ")
+    0

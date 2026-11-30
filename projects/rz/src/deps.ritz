@@ -1,0 +1,466 @@
+# deps.ritz - a package's [dependencies]: the import namespaces they declare
+# and the dependency order a child's RITZ_PATH names.
+#
+# The Python reference is projects/ritz/resolve.py, the one resolver build.py
+# and rz0 share: parse_dependencies, package_import_namespaces and
+# dependency_package_dirs. This module mirrors those three over a
+# ritzlib.toml document, so a native `rz` resolves the same namespaces in the
+# same order without importing the compiler's Python.
+#
+# Paths are absolute and lexically normal. A dependency whose path does not
+# exist, or whose installed `version` is absent, is skipped and recorded in
+# `warnings`; the caller decides whether to print them, exactly as
+# resolve.py's `warn` argument does. The `source_sha256` pin a
+# ritz-package.toml may record belongs to the packages system and is not read
+# here.
+
+import ritzlib.toml { TomlDocument, TomlValue, TomlEntry, TomlError, toml_parse }
+import ritzlib.fs { read_file, is_file, path_exists, path_join }
+import ritzlib.path { path_absolute }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.errno { Errno }
+import ritzlib.os.env { env_get }
+
+const MANIFEST: StrView = "ritz.toml"
+const DEFAULT_SOURCES: StrView = "src"
+const PACKAGE_MARKER: StrView = "ritz-package.toml"
+
+# =============================================================================
+# Types
+# =============================================================================
+
+# One dependency: the name its modules are imported under, the directory it
+# lives in, and the source roots inside it. A "!" entry excludes files; it is
+# kept because the Python carries it, and is not a search root.
+pub struct Dependency
+    name: String
+    path: String
+    sources: Vec<String>
+
+# A package's dependencies in declaration order, plus one warning per entry
+# that had to be skipped. The warnings are data, not printed here: a library
+# does not write to stderr.
+pub struct Dependencies
+    deps: Vec<Dependency>
+    warnings: Vec<String>
+
+# Why a dependency walk failed. A skipped entry is not an error; it is a
+# warning on the result.
+pub enum DepsError
+    Cycle(String)                       # directory where the walk returned
+    BadManifest(String, TomlError)      # a child ritz.toml that does not parse
+    Read(String, Errno)                 # a child ritz.toml that does not read
+    Path(Errno)                         # a path that could not be made absolute
+
+impl DepsError
+    # The failure as one line, for a caller that prints it.
+    pub fn message(self: @DepsError) -> String
+        var out: String = string_new()
+        match self
+            Cycle(dir) =>
+                format_into(@&out, "circular dependency involving {dir.as_view()}")
+            BadManifest(path, error) =>
+                format_into(@&out, "{path.as_view()}:{error.line}: {error.message()}")
+            Read(path, error) =>
+                format_into(@&out, "{path.as_view()}: {error.message()}")
+            Path(error) =>
+                format_into(@&out, "cannot resolve a path: {error.message()}")
+        out
+
+impl Dependencies
+    # True when the package declares no dependency that resolved.
+    pub fn is_empty(self: @Dependencies) -> bool
+        self.deps.len == 0
+
+    # The dependency imported as `name`, borrowed.
+    pub fn find(self: @Dependencies, name: StrView) -> Option<@Dependency>
+        for i in 0..self.deps.len
+            if self.deps[i].name.eq(name)
+                return Some(@self.deps[i])
+        None
+
+# =============================================================================
+# Small helpers
+# =============================================================================
+
+fn absolute(path: StrView) -> Result<String, DepsError>
+    match path_absolute(path)
+        Ok(p) => Ok(p)
+        Err(e) => Err(DepsError.Path(e))
+
+# `rel` against `base`, as an absolute normal path. An absolute `rel` wins,
+# as Python's `Path(base) / rel` drops `base` for it.
+fn resolve_against(base: StrView, rel: StrView) -> Result<String, DepsError>
+    if rel.starts_with("/")
+        return absolute(rel)
+    let joined: String = path_join(base, rel)
+    absolute(joined.as_view())
+
+fn contains(paths: @Vec<String>, want: StrView) -> bool
+    for i in 0..paths.len
+        if paths[i].eq(want)
+            return true
+    false
+
+fn push_owned(paths: @&Vec<String>, want: StrView)
+    paths.push(string_from(want))
+
+# A deep copy: Vec.clone is a shallow bit copy, which two Vec<String>s must
+# not share (gvec.ritz says to copy the elements one by one).
+fn clone_paths(paths: @Vec<String>) -> Vec<String>
+    var out: Vec<String> = vec_new<String>()
+    for i in 0..paths.len
+        out.push(string_from(paths[i].as_view()))
+    out
+
+# =============================================================================
+# Manifest fields
+# =============================================================================
+
+# A string field of table `v`, or None when absent or not a string.
+fn string_field(v: @TomlValue, key: StrView) -> Option<StrView>
+    let field: @TomlValue = match v.get_field(key)
+        Some(f) => f
+        None => return None
+    field.get_string()
+
+# The [package] table of `doc`, if it has one.
+fn package_table(doc: @TomlDocument) -> Option<@TomlValue>
+    doc.get("package")
+
+# A package's [package].name, if the manifest sets one.
+pub fn package_name(doc: @TomlDocument) -> Option<StrView>
+    match package_table(doc)
+        Some(package) => string_field(package, "name")
+        None => None
+
+# Append one source root to `out`.
+fn push_source(out: @&Vec<String>, source: StrView)
+    out.push(string_from(source))
+
+# Append `item`'s text as a source root; a non-string element is ignored.
+fn push_item(out: @&Vec<String>, item: @TomlValue)
+    match item.get_string()
+        Some(s) =>
+            push_source(out, s)
+        None =>
+            pass
+
+# Append each string element of an array.
+fn collect_array(value: @TomlValue, out: @&Vec<String>)
+    for i in 0..value.array_len()
+        match value.get_index(i)
+            Some(item) =>
+                push_item(out, item)
+            None =>
+                pass
+
+# Append the source roots `value` names: a string is one root, an array is
+# each string in it, and any other value leaves the caller's default.
+fn collect_sources(value: @TomlValue, out: @&Vec<String>)
+    match *value
+        Text(s) =>
+            push_source(out, s.as_view())
+        Array(_) =>
+            collect_array(value, out)
+        _ =>
+            push_source(out, DEFAULT_SOURCES)
+
+# True when `value` is a source-root form: a string or a list.
+fn is_source_list(value: @TomlValue) -> bool
+    match *value
+        Text(_) => true
+        Array(_) => true
+        _ => false
+
+# Append the roots of a declared `sources` value; false when it is neither a
+# string nor a list (the caller then falls back to the manifest).
+fn collect_declared(value: @TomlValue, out: @&Vec<String>) -> bool
+    if not is_source_list(value)
+        return false
+    collect_sources(value, out)
+    true
+
+# The [package].sources value of `doc`, if it sets one.
+fn sources_value(doc: @TomlDocument) -> Option<@TomlValue>
+    let package: @TomlValue = match package_table(doc)
+        Some(p) => p
+        None => return None
+    package.get_field("sources")
+
+# A package's [package].sources: a string or a list, defaulting to ["src"].
+# This is the one reader of the key (resolve.package_sources).
+pub fn package_sources(doc: @TomlDocument) -> Vec<String>
+    var out: Vec<String> = vec_new<String>()
+    match sources_value(doc)
+        Some(value) => collect_sources(value, @&out)
+        None => push_source(@&out, DEFAULT_SOURCES)
+    out
+
+# Read and parse a package's ritz.toml. None when it has none.
+fn manifest_document(dir: StrView) -> Result<Option<TomlDocument>, DepsError>
+    let path: String = path_join(dir, MANIFEST)
+    if not is_file(path.as_view())
+        return Ok(None)
+    let text: String = match read_file(path.as_view())
+        Ok(t) => t
+        Err(e) => return Err(DepsError.Read(path, e))
+    match toml_parse(text.as_view())
+        Ok(doc) => Ok(Some(doc))
+        Err(e) => Err(DepsError.BadManifest(path, e))
+
+# =============================================================================
+# Declared dependencies
+# =============================================================================
+
+# The non-empty value of environment variable `name`, owned.
+fn env_text(name: StrView) -> Option<String>
+    let value: StrView = match env_get(name)
+        Some(v) => v
+        None => return None
+    if value.is_empty()
+        return None
+    Some(string_from(value))
+
+# `$RITZ_PACKAGES`, else `${XDG_DATA_HOME:-$HOME/.local/share}/ritz/packages`
+# (packages.packages_root).
+fn packages_root() -> Option<String>
+    match env_text("RITZ_PACKAGES")
+        Some(root) =>
+            return Some(root)
+        None =>
+            pass
+    var base: String = string_new()
+    match env_text("XDG_DATA_HOME")
+        Some(d) =>
+            base = d
+        None =>
+            pass
+    var out: String = string_new()
+    if not base.is_empty()
+        out = base
+    else
+        match env_text("HOME")
+            Some(h) =>
+                let home: String = path_join(h.as_view(), ".local")
+                let share: String = path_join(home.as_view(), "share")
+                out = string_from(share.as_view())
+            None =>
+                return None
+    let ritz: String = path_join(out.as_view(), "ritz")
+    let root: String = path_join(ritz.as_view(), "packages")
+    Some(root)
+
+# Where `version` of `name` is installed, if the marker file is there. The
+# name/version sanity check matches packages.install_dir's: neither may
+# escape the root, so a name with '/' or a version with '..' is not a path.
+fn installed_dir(name: StrView, version: StrView) -> Option<String>
+    if name.is_empty() or version.is_empty() or version.contains("..")
+        return None
+    if name.contains("/") or name.contains("\\")
+        return None
+    let root: String = match packages_root()
+        Some(r) => r
+        None => return None
+    let named: String = path_join(root.as_view(), name)
+    let dir: String = path_join(named.as_view(), version)
+    let marker: String = path_join(dir.as_view(), PACKAGE_MARKER)
+    if not is_file(marker.as_view())
+        return None
+    Some(dir)
+
+# The sources a dependency spec names, or its own manifest's, or ["src"].
+fn dependency_sources(spec: @TomlValue, dep_dir: StrView) -> Result<Vec<String>, DepsError>
+    match spec.get_field("sources")
+        Some(field) =>
+            var listed: Vec<String> = vec_new<String>()
+            if collect_declared(field, @&listed)
+                return Ok(listed)
+        None => pass
+    # Not set: the dependency's own [package].sources, defaulting to ["src"].
+    match manifest_document(dep_dir)?
+        Some(doc) => Ok(package_sources(@doc))
+        None =>
+            var fallback: Vec<String> = vec_new<String>()
+            push_source(@&fallback, DEFAULT_SOURCES)
+            Ok(fallback)
+
+fn warn(out: @&Dependencies, message: String)
+    out.warnings.push(message)
+
+fn add_dependency(out: @&Dependencies, dep: Dependency)
+    out.deps.push(dep)
+
+# Parse [dependencies] from a package's document. `pkg_dir` is the directory
+# the paths are relative to. Entries that cannot resolve are skipped with a
+# warning, as resolve.parse_dependencies does; the rest keep file order.
+pub fn parse_dependencies(doc: @TomlDocument, pkg_dir: StrView) -> Result<Dependencies, DepsError>
+    var out: Dependencies = Dependencies {
+        deps: vec_new<Dependency>(),
+        warnings: vec_new<String>(),
+    }
+    let table: @TomlValue = match doc.get("dependencies")
+        Some(t) => t
+        None => return Ok(out)
+    let fields: Span<TomlEntry> = table.fields()
+    let base: *TomlEntry = fields.ptr
+    for i in 0..fields.len
+        let entry: *TomlEntry = base + i
+        parse_entry(entry.key.as_view(), @entry.value, pkg_dir, @&out)?
+    Ok(out)
+
+# One `[dependencies]` entry: the string shorthand or the table form.
+fn parse_entry(name: StrView, spec: @TomlValue, pkg_dir: StrView,
+               out: @&Dependencies) -> Result<(), DepsError>
+    match *spec
+        Text(s) =>
+            text_dependency(name, s.as_view(), pkg_dir, out)
+        Table(_) =>
+            match dependency_entry(name, spec, pkg_dir, out)?
+                Some(dep) =>
+                    add_dependency(out, dep)
+                None =>
+                    pass
+            Ok(())
+        _ => Ok(())
+
+# `dep = "../dep"`: a directory, reached through "src" whatever its own
+# manifest says (resolve.parse_dependencies hardcodes the root here).
+fn text_dependency(name: StrView, rel: StrView, pkg_dir: StrView,
+                   out: @&Dependencies) -> Result<(), DepsError>
+    let dir: String = resolve_against(pkg_dir, rel)?
+    if not path_exists(dir.as_view())
+        var m: String = string_new()
+        format_into(@&m, "dependency '{name}' path not found: {dir.as_view()}")
+        warn(out, m)
+        return Ok(())
+    var sources: Vec<String> = vec_new<String>()
+    push_source(@&sources, DEFAULT_SOURCES)
+    add_dependency(out, Dependency {
+        name: string_from(name), path: dir, sources: sources })
+    Ok(())
+
+# The table form of one dependency, or None when it is skipped (a warning
+# has been recorded). A `version` dep is looked up under $RITZ_PACKAGES.
+fn dependency_entry(name: StrView, spec: @TomlValue, pkg_dir: StrView,
+                    out: @&Dependencies) -> Result<Option<Dependency>, DepsError>
+    match string_field(spec, "version")
+        Some(version) =>
+            match installed_dir(name, version)
+                Some(dir) =>
+                    return dependency_with_sources(name, spec, dir.as_view())
+                None =>
+                    var m: String = string_new()
+                    format_into(@&m, "dependency '{name}' {version} is not installed")
+                    warn(out, m)
+                    return Ok(None)
+        None => pass
+    let rel: StrView = match string_field(spec, "path")
+        Some(p) => p
+        None =>
+            var m: String = string_new()
+            format_into(@&m, "dependency '{name}' missing 'path' or 'version'")
+            warn(out, m)
+            return Ok(None)
+    let dir: String = resolve_against(pkg_dir, rel)?
+    if not path_exists(dir.as_view())
+        var m: String = string_new()
+        format_into(@&m, "dependency '{name}' path not found: {dir.as_view()}")
+        warn(out, m)
+        return Ok(None)
+    dependency_with_sources(name, spec, dir.as_view())
+
+fn dependency_with_sources(name: StrView, spec: @TomlValue,
+                           dir: StrView) -> Result<Option<Dependency>, DepsError>
+    let sources: Vec<String> = dependency_sources(spec, dir)?
+    let dep: Dependency = Dependency {
+        name: string_from(name), path: string_from(dir), sources: sources }
+    Ok(Some(dep))
+
+# The package's declared dependencies, then its own name mapped onto its own
+# source roots, so `import tome.resp` inside tome resolves like it does for a
+# consumer that declares `tome = { path = "../tome" }`. An
+# explicit dependency of the same name wins; the self entry goes last.
+pub fn import_namespaces(doc: @TomlDocument, pkg_dir: StrView) -> Result<Dependencies, DepsError>
+    var out: Dependencies = parse_dependencies(doc, pkg_dir)?
+    let name: StrView = match package_name(doc)
+        Some(n) => n
+        None => return Ok(out)
+    if out.find(name).is_some()
+        return Ok(out)
+    let dir: String = absolute(pkg_dir)?
+    out.deps.push(Dependency {
+        name: string_from(name), path: dir, sources: package_sources(doc) })
+    Ok(out)
+
+# =============================================================================
+# The dependency order child builds are given
+# =============================================================================
+
+fn walk_order(pkg: StrView, seen: @&Vec<String>, out: @&Vec<String>) -> Result<(), DepsError>
+    let key: String = absolute(pkg)?
+    let dir: StrView = key.as_view()
+    if contains(seen, dir)
+        return Ok(())
+    push_owned(seen, dir)
+    push_owned(out, dir)
+    let doc: TomlDocument = match manifest_document(dir)?
+        Some(d) => d
+        None => return Ok(())
+    let deps: Dependencies = parse_dependencies(@doc, dir)?
+    for i in 0..deps.deps.len
+        let dep: StrView = deps.deps[i].path.as_view()
+        walk_order(dep, seen, out)?
+    Ok(())
+
+# `pkg_dir`, then every package it depends on, directly or not: depth-first
+# in declaration order, each package once. This is the order RITZ_PATH is
+# searched in, first match wins, and it matches resolve.dependency_package_dirs.
+# A cycle ends the walk here; `transitive_dependencies` reports one.
+pub fn dependency_order(pkg_dir: StrView) -> Result<Vec<String>, DepsError>
+    var seen: Vec<String> = vec_new<String>()
+    var out: Vec<String> = vec_new<String>()
+    walk_order(pkg_dir, @&seen, @&out)?
+    Ok(out)
+
+# Every dependency, direct and transitive, in discovery order, with a cycle
+# reported. Naming the package itself is a namespace declaration, not a
+# cycle, so it is skipped. Matches resolve.get_transitive_dependencies'
+# order; a name reached twice keeps its first entry.
+fn walk_transitive(pkg: StrView, ancestors: @Vec<String>,
+                   out: @&Dependencies) -> Result<(), DepsError>
+    let key: String = absolute(pkg)?
+    let dir: StrView = key.as_view()
+    if contains(ancestors, dir)
+        return Err(DepsError.Cycle(string_from(dir)))
+    var path: Vec<String> = clone_paths(ancestors)
+    path.push(string_from(dir))
+    let doc: TomlDocument = match manifest_document(dir)?
+        Some(d) => d
+        None => return Ok(())
+    let deps: Dependencies = parse_dependencies(@doc, dir)?
+    for i in 0..deps.deps.len
+        let dep: @Dependency = @deps.deps[i]
+        if dep.path.eq(dir)
+            continue
+        if out.find(dep.name.as_view()).is_none()
+            out.deps.push(Dependency {
+                name: string_from(dep.name.as_view()),
+                path: string_from(dep.path.as_view()),
+                sources: clone_paths(@dep.sources) })
+        walk_transitive(dep.path.as_view(), @&path, out)?
+    Ok(())
+
+pub fn transitive_dependencies(pkg_dir: StrView) -> Result<Dependencies, DepsError>
+    var out: Dependencies = Dependencies {
+        deps: vec_new<Dependency>(),
+        warnings: vec_new<String>(),
+    }
+    var ancestors: Vec<String> = vec_new<String>()
+    walk_transitive(pkg_dir, @&ancestors, @&out)?
+    Ok(out)
