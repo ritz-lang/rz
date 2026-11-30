@@ -27,7 +27,9 @@ RITZ_ROOT = Path(__file__).resolve().parent.parent.parent
 # protocol boundaries (Writer.push_bytes, the Display bodies, sys_*).
 # #5121's sys_getrandom is one more sys_* raw pair: the count-or-errno the
 # kernel returns, with ritzlib.random.getrandom the Result wrapper.
-PINS = {"out-param": (0, 13), "status-return": (0, 87)}
+# #5199's sys_openat and sys_mkdirat are the same shape for the walk that
+# ritzlib.confined turns into a Result.
+PINS = {"out-param": (0, 13), "status-return": (0, 89)}
 
 
 def test_ritzlib_c_shapes_only_go_down():

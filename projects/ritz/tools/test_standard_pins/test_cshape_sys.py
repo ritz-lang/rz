@@ -25,7 +25,9 @@ RITZ_ROOT = Path(__file__).resolve().parent.parent.parent
 
 # sys_getrandom (#5121) is one more sys_* raw pair: bytes-or--errno from the
 # kernel ABI, wrapped as Result by ritzlib.random.getrandom.
-PINS = {"out-param": (0, 9), "status-return": (0, 72)}
+# sys_openat and sys_mkdirat (#5199) are the same: the parent-relative raw ABI
+# that ritzlib.confined wraps as Result<_, ConfineError>.
+PINS = {"out-param": (0, 9), "status-return": (0, 74)}
 
 
 def test_sys_c_shapes_only_go_down():

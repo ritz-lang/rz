@@ -29,8 +29,9 @@ def test_string_strview_gvec_io_str_name_no_c_string_exemption():
 
     No exemption reason in str/io/string/strview/gvec says "C string ABI" or
     "NUL-terminated", and the raw-pointer shapes that remain are the counts
-    below (ritzlib raw-ptr-param 140 -> 125, null-return 11 -> 9, sentinel-return
-    5 -> 4). #5121's sys_getrandom is the raw-ptr pair for getrandom(2).
+    below (ritzlib raw-ptr-param 140 -> 127, null-return 11 -> 9, sentinel-return
+    5 -> 4). #5121's sys_getrandom is the raw-ptr pair for getrandom(2), and
+    #5199's sys_openat/sys_mkdirat the pair for the confined walk.
     """
     for name in ("str", "io", "string", "strview", "gvec"):
         for line in (RITZ_ROOT / "ritzlib" / f"{name}.ritz").read_text().splitlines():
@@ -42,6 +43,6 @@ def test_string_strview_gvec_io_str_name_no_c_string_exemption():
     assert summary["null-return"] == {"violations": 0, "exempt": 1}
     assert summary["sentinel-return"] == {"violations": 0, "exempt": 0}
     tree = summarise(scan_tree([RITZ_ROOT / "ritzlib"]))
-    assert tree["raw-ptr-param"] == {"violations": 0, "exempt": 125}
+    assert tree["raw-ptr-param"] == {"violations": 0, "exempt": 127}
     assert tree["null-return"] == {"violations": 0, "exempt": 9}
     assert tree["sentinel-return"] == {"violations": 0, "exempt": 3}

@@ -72,6 +72,9 @@ RITZLIB_ALLOWLIST = {
                      "test and docs name it now",
     "url.ritz": "the RFC 3986 URL type for grab's HTTP client (epic #5167); "
                 "its first production importer lands with grab",
+    "confined.ritz": "the ConfinedRoot untrusted-path walk (AGAST #5199); its "
+                     "first production importers are the archive and checkout "
+                     "writers (squeeze, Deckard), landed after this module",
 }
 
 # A `.ritz` file with one of these as a directory component, or named test_*,

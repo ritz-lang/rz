@@ -45,7 +45,25 @@ or a device is hostile until it has been checked.
    blocker.
 7. **Paths** from outside are joined and resolved lexically
    (`ritzlib.path`, `path_join`) and checked against the directory they must
-   stay in, before any file call.
+   stay in, before any file call. To open or create one under that directory,
+   `ritzlib.confined`'s `ConfinedRoot` does both: it rejects absolute names,
+   `..`, NUL and denied components, then walks the rest with `openat` and
+   `O_NOFOLLOW`, so a symlink cannot redirect the write either.
+
+```ritz
+import ritzlib.confined
+import ritzlib.fd
+import ritzlib.result
+import ritzlib.strview
+import ritzlib.sys
+
+# The file `rel` under `root`, opened for writing. A name that leaves the
+# root, or a symlink on the way, is refused before it can be used.
+pub fn open_upload(root: StrView, rel: StrView) -> Result<Fd, ConfineError>
+    match confined_root_open(root)
+        Ok(tree) => tree.create(rel, 420)
+        Err(e) => Err(ConfineError.Io(e))
+```
 
 ```ritz
 import ritzlib.ct { ct_eq }

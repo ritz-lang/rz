@@ -1,0 +1,415 @@
+# Tests for ritzlib/confined.ritz: untrusted relative paths confined to a
+# directory, opened component by component without following symlinks.
+#
+# Each test owns its fixtures under sandbox_path, named by pid.
+
+import ritzlib.confined
+import ritzlib.errno
+import ritzlib.fs
+import ritzlib.fd
+import ritzlib.result
+import ritzlib.span
+import ritzlib.string
+import ritzlib.strview
+import ritzlib.sys
+import ritzlib.testlib
+
+const E_NOENT: i32 = 2
+const E_EXIST: i32 = 17
+
+# One code per ConfineError variant, so a test can say which it expects
+# without building the payload (Errno has no ==).
+const K_OK: i32 = 0
+const K_ABSOLUTE: i32 = 1
+const K_ESCAPE: i32 = 2
+const K_EMPTY: i32 = 3
+const K_NUL: i32 = 4
+const K_DENIED: i32 = 5
+const K_SYMLINK: i32 = 6
+const K_TOOLONG: i32 = 7
+const K_NOMEM: i32 = 8
+const K_IO: i32 = 9
+
+fn confine_kind(e: ConfineError) -> i32
+    match e
+        Absolute => K_ABSOLUTE
+        Escape => K_ESCAPE
+        Empty => K_EMPTY
+        Nul => K_NUL
+        Denied => K_DENIED
+        Symlink => K_SYMLINK
+        TooLong => K_TOOLONG
+        NoMem => K_NOMEM
+        Io(_) => K_IO
+
+fn join_kind(r: Result<String, ConfineError>) -> i32
+    match r
+        Ok(_) => K_OK
+        Err(e) => confine_kind(e)
+
+fn open_kind(r: Result<Fd, ConfineError>) -> i32
+    match r
+        Ok(_) => K_OK
+        Err(e) => confine_kind(e)
+
+fn mkdir_kind(r: Result<(), ConfineError>) -> i32
+    match r
+        Ok(_) => K_OK
+        Err(e) => confine_kind(e)
+
+# The errno code behind a ConfineError.Io, 0 on Ok, -1 for any other variant.
+fn open_io_code(r: Result<Fd, ConfineError>) -> i32
+    match r
+        Ok(_) => 0
+        Err(e) => match e
+            Io(err) => err.code()
+            _ => -1
+
+fn mkdir_io_code(r: Result<(), ConfineError>) -> i32
+    match r
+        Ok(_) => 0
+        Err(e) => match e
+            Io(err) => err.code()
+            _ => -1
+
+fn string_is(r: Result<String, ConfineError>, want: StrView) -> bool
+    match r
+        Ok(s) => s.eq(want)
+        Err(_) => false
+
+[[test_helper]]
+fn wrote(f: @&Fd, text: StrView)
+    match f.write_str(text)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "write succeeds"
+
+# An empty scratch directory for this test.
+fn root_dir(tag: StrView) -> String
+    let dir: String = sandbox_path("confine", tag)
+    match unlink(dir.as_view())
+        Ok(_) => pass
+        Err(_) => pass
+    match mkdir(dir.as_view(), 493)        # 0755
+        Ok(_) => pass
+        Err(_) => pass
+    dir
+
+fn clean_dir(dir: StrView)
+    match rmdir(dir)
+        Ok(_) => pass
+        Err(_) => pass
+
+# ============================================================================
+# join: the lexical gate
+# ============================================================================
+
+[[test]]
+fn test_join_keeps_ordinary_paths() -> i32
+    let dir: String = root_dir("ordinary")
+    var root: ConfinedRoot = confined_root_open(dir.as_view()).unwrap()
+    assert string_is(root.join("file.txt"), "file.txt")
+    assert string_is(root.join("a/b/c"), "a/b/c")
+    assert string_is(root.join("./a/./b"), "a/b")
+    root.close()
+    clean_dir(dir.as_view())
+    0
+
+[[test]]
+fn test_join_rejects_absolute_paths() -> i32
+    let dir: String = root_dir("absolute")
+    var root: ConfinedRoot = confined_root_open(dir.as_view()).unwrap()
+    assert join_kind(root.join("/etc/passwd")) == K_ABSOLUTE
+    assert join_kind(root.join("/")) == K_ABSOLUTE
+    root.close()
+    clean_dir(dir.as_view())
+    0
+
+[[test]]
+fn test_join_rejects_parent_components() -> i32
+    let dir: String = root_dir("parent")
+    var root: ConfinedRoot = confined_root_open(dir.as_view()).unwrap()
+    assert join_kind(root.join("../x")) == K_ESCAPE
+    assert join_kind(root.join("a/../../x")) == K_ESCAPE
+    assert join_kind(root.join("a/../b")) == K_ESCAPE
+    root.close()
+    clean_dir(dir.as_view())
+    0
+
+[[test]]
+fn test_join_rejects_empty_components() -> i32
+    let dir: String = root_dir("empty")
+    var root: ConfinedRoot = confined_root_open(dir.as_view()).unwrap()
+    assert join_kind(root.join("")) == K_EMPTY
+    assert join_kind(root.join("a//b")) == K_EMPTY
+    assert join_kind(root.join("a/")) == K_EMPTY
+    assert join_kind(root.join(".")) == K_EMPTY
+    root.close()
+    clean_dir(dir.as_view())
+    0
+
+[[test]]
+fn test_join_rejects_nul_bytes() -> i32
+    let dir: String = root_dir("nul")
+    var root: ConfinedRoot = confined_root_open(dir.as_view()).unwrap()
+    var bad: String = string_new()
+    assert bad.push('a'), "build a NUL-containing name"
+    assert bad.push(0), "build a NUL-containing name"
+    assert bad.push('b'), "build a NUL-containing name"
+    assert join_kind(root.join(bad.as_view())) == K_NUL
+    root.close()
+    clean_dir(dir.as_view())
+    0
+
+[[test]]
+fn test_join_rejects_too_long_path() -> i32
+    let dir: String = root_dir("toolong")
+    var root: ConfinedRoot = confined_root_open(dir.as_view()).unwrap()
+    var long: String = string_new()
+    for i in 0..4096
+        if not long.push('a')
+            assert false, "build a long path"
+    assert join_kind(root.join(long.as_view())) == K_TOOLONG
+    root.close()
+    clean_dir(dir.as_view())
+    0
+
+[[test]]
+fn test_deny_list_rejects_named_components() -> i32
+    let dir: String = root_dir("deny")
+    var deny: [2]StrView
+    deny[0] = ".git"
+    deny[1] = ".hg"
+    let deny_span: Span<StrView> = span_from_ptr<StrView>(@deny[0], 2)
+    var root: ConfinedRoot = confined_root_with_deny(dir.as_view(), deny_span).unwrap()
+    assert join_kind(root.join(".git/config")) == K_DENIED
+    assert join_kind(root.join("sub/.hg")) == K_DENIED
+    assert string_is(root.join("sub/.github"), "sub/.github")
+    root.close()
+    clean_dir(dir.as_view())
+    0
+
+# ============================================================================
+# open: reads and writes stay under the root
+# ============================================================================
+
+[[test]]
+fn test_open_file_reads_inside_root() -> i32
+    let dir: String = root_dir("read")
+    let full: String = path_join(dir.as_view(), "hello.txt")
+    match write_file(full.as_view(), "hi")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "fixture written"
+    var root: ConfinedRoot = confined_root_open(dir.as_view()).unwrap()
+    var f: Fd = root.open_file("hello.txt", O_RDONLY).unwrap()
+    var text: String = string_new()
+    match f.read_to_end(@&text)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "read succeeds"
+    assert text.eq("hi")
+    f.close()
+    root.close()
+    unlink(full.as_view())
+    clean_dir(dir.as_view())
+    0
+
+[[test]]
+fn test_create_writes_inside_root() -> i32
+    let dir: String = root_dir("create")
+    var root: ConfinedRoot = confined_root_open(dir.as_view()).unwrap()
+    var f: Fd = root.create("sub.txt", 420).unwrap()
+    wrote(@&f, "hello")
+    f.close()
+    let full: String = path_join(dir.as_view(), "sub.txt")
+    match read_file(full.as_view())
+        Ok(s) =>
+            assert s.eq("hello")
+        Err(_) =>
+            assert false, "file exists"
+    root.close()
+    unlink(full.as_view())
+    clean_dir(dir.as_view())
+    0
+
+[[test]]
+fn test_create_refuses_escape_and_absolute() -> i32
+    let dir: String = root_dir("escape")
+    let parent: String = sandbox_path("confine", "escape_out")
+    let absolute: String = sandbox_path("confine", "abs_evil")
+    unlink(parent.as_view())
+    unlink(absolute.as_view())
+    var root: ConfinedRoot = confined_root_open(dir.as_view()).unwrap()
+    assert open_kind(root.create("../escape_out", 420)) == K_ESCAPE
+    assert open_kind(root.create(absolute.as_view(), 420)) == K_ABSOLUTE
+    assert not is_file(parent.as_view()), "nothing written outside the root"
+    assert not is_file(absolute.as_view()), "nothing written at an absolute path"
+    root.close()
+    clean_dir(dir.as_view())
+    0
+
+[[test]]
+fn test_open_missing_file_is_io_noent() -> i32
+    let dir: String = root_dir("missing")
+    var root: ConfinedRoot = confined_root_open(dir.as_view()).unwrap()
+    assert open_io_code(root.open_file("nope", O_RDONLY)) == E_NOENT
+    root.close()
+    clean_dir(dir.as_view())
+    0
+
+# ============================================================================
+# mkdir / mkdir_all
+# ============================================================================
+
+[[test]]
+fn test_mkdir_creates_one_directory() -> i32
+    let dir: String = root_dir("mkdir")
+    var root: ConfinedRoot = confined_root_open(dir.as_view()).unwrap()
+    assert mkdir_kind(root.mkdir("d", 493)) == K_OK
+    let full: String = path_join(dir.as_view(), "d")
+    assert is_dir(full.as_view()), "directory created"
+    root.close()
+    rmdir(full.as_view())
+    clean_dir(dir.as_view())
+    0
+
+[[test]]
+fn test_mkdir_without_parent_is_noent() -> i32
+    let dir: String = root_dir("mkdironly")
+    var root: ConfinedRoot = confined_root_open(dir.as_view()).unwrap()
+    assert mkdir_io_code(root.mkdir("a/b", 493)) == E_NOENT
+    root.close()
+    clean_dir(dir.as_view())
+    0
+
+[[test]]
+fn test_mkdir_all_creates_nested_and_is_idempotent() -> i32
+    let dir: String = root_dir("mkdirall")
+    var root: ConfinedRoot = confined_root_open(dir.as_view()).unwrap()
+    assert mkdir_kind(root.mkdir_all("a/b/c", 493)) == K_OK
+    let leaf: String = path_join(dir.as_view(), "a/b/c")
+    assert is_dir(leaf.as_view()), "nested directories created"
+    assert mkdir_kind(root.mkdir_all("a/b", 493)) == K_OK
+    root.close()
+    rmdir(leaf.as_view())
+    let ab: String = path_join(dir.as_view(), "a/b")
+    rmdir(ab.as_view())
+    let a: String = path_join(dir.as_view(), "a")
+    rmdir(a.as_view())
+    clean_dir(dir.as_view())
+    0
+
+# ============================================================================
+# symlinks cannot redirect a walk outside the root
+# ============================================================================
+
+[[test]]
+fn test_symlink_midpath_cannot_redirect() -> i32
+    let dir: String = root_dir("symmid")
+    let outside: String = root_dir("symmid_out")
+    let link: String = path_join(dir.as_view(), "link")
+    match symlink(outside.as_view(), link.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "symlink created"
+    var root: ConfinedRoot = confined_root_open(dir.as_view()).unwrap()
+    # O_DIRECTORY + O_NOFOLLOW answers ENOTDIR for a symlink in a middle
+    # component, so the walk refuses it as Err(Io(NotDir)) rather than
+    # Err(Symlink); either way it does not descend.
+    assert open_kind(root.create("link/evil", 420)) != K_OK, "a symlinked component is refused"
+    let target: String = path_join(outside.as_view(), "evil")
+    assert not is_file(target.as_view()), "nothing written through the link"
+    root.close()
+    unlink(link.as_view())
+    clean_dir(outside.as_view())
+    clean_dir(dir.as_view())
+    0
+
+[[test]]
+fn test_symlink_to_root_midpath_is_refused() -> i32
+    let dir: String = root_dir("symroot")
+    let link: String = path_join(dir.as_view(), "up")
+    match symlink("/", link.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "symlink created"
+    var root: ConfinedRoot = confined_root_open(dir.as_view()).unwrap()
+    assert open_kind(root.open_file("up/etc/passwd", O_RDONLY)) != K_OK, "refused"
+    root.close()
+    unlink(link.as_view())
+    clean_dir(dir.as_view())
+    0
+
+[[test]]
+fn test_symlink_final_cannot_be_written_through() -> i32
+    let dir: String = root_dir("symfinal")
+    let outside: String = root_dir("symfinal_out")
+    let victim: String = path_join(outside.as_view(), "victim")
+    match write_file(victim.as_view(), "original")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "fixture written"
+    let link: String = path_join(dir.as_view(), "out")
+    match symlink(victim.as_view(), link.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "symlink created"
+    var root: ConfinedRoot = confined_root_open(dir.as_view()).unwrap()
+    assert open_kind(root.create("out", 420)) == K_SYMLINK
+    match read_file(victim.as_view())
+        Ok(s) =>
+            assert s.eq("original"), "the target is untouched"
+        Err(_) =>
+            assert false, "victim still readable"
+    root.close()
+    unlink(link.as_view())
+    unlink(victim.as_view())
+    clean_dir(outside.as_view())
+    clean_dir(dir.as_view())
+    0
+
+# ============================================================================
+# create_new: the archive-extraction case refuses an existing name
+# ============================================================================
+
+[[test]]
+fn test_create_new_refuses_an_existing_name() -> i32
+    let dir: String = root_dir("createnew")
+    var root: ConfinedRoot = confined_root_open(dir.as_view()).unwrap()
+    var f: Fd = root.create_new("new.txt", 420).unwrap()
+    wrote(@&f, "x")
+    f.close()
+    assert open_io_code(root.create_new("new.txt", 420)) == E_EXIST
+    let full: String = path_join(dir.as_view(), "new.txt")
+    match read_file(full.as_view())
+        Ok(s) =>
+            assert s.eq("x"), "the first file is untouched"
+        Err(_) =>
+            assert false, "file exists"
+    root.close()
+    unlink(full.as_view())
+    clean_dir(dir.as_view())
+    0
+
+# ============================================================================
+# the root itself
+# ============================================================================
+
+[[test]]
+fn test_root_open_missing_directory_is_noent() -> i32
+    match confined_root_open("/no/such/confine/root")
+        Ok(_) =>
+            assert false, "a missing root is an error"
+        Err(e) =>
+            assert e.code() == E_NOENT, "NoEnt"
+    0
+
+[[test]]
+fn test_root_close_is_idempotent() -> i32
+    let dir: String = root_dir("close")
+    var root: ConfinedRoot = confined_root_open(dir.as_view()).unwrap()
+    root.close()
+    root.close()
+    clean_dir(dir.as_view())
+    0

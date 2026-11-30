@@ -1,0 +1,288 @@
+# ritzlib/confined.ritz - resolve and open untrusted relative paths under a directory root
+#
+# A program that writes a file named by input from outside (an archive entry,
+# a checkout, a URL path) must keep that name inside the directory it meant
+# (safety.md §7). ConfinedRoot holds a directory, and every operation walks
+# the name one component at a time from that directory with openat(2) and
+# O_NOFOLLOW, so neither `..` nor a symlink planted in the tree can redirect
+# it. The walk gives the kernel each component relative to an already-open
+# directory fd, so swapping a directory for a symlink between two components
+# cannot redirect a later one either.
+#
+#     match confined_root_open("/srv/www")      # Err is the open(2) Errno
+#         Ok(root) =>
+#             match root.open_file("style.css", O_RDONLY)
+#                 Ok(f) => ...                  # a read-only Fd
+#                 Err(e) => ...                 # Absolute, Escape, Symlink, Io(...)
+#         Err(e) => ...
+#
+# A root closes when it drops; close() releases it early.
+#
+# `join` is the lexical gate on its own: it normalises a relative name and
+# returns Err for an absolute path, a `..` component, an empty component, a
+# NUL byte, or one that is longer than PATH_MAX.
+#
+# Linux only: it rests on openat(2) and mkdirat(2), which Harland's syscall
+# layer does not have (AGAST #5234 lifts this once Harland gains them).
+#
+# Ownership: a ConfinedRoot owns its directory descriptor and closes it when
+# dropped; close() releases it early and a second close is a no-op. A `deny`
+# list passed at open is borrowed, and must outlive the root.
+
+import ritzlib.errno { Errno, errno_from_raw }
+import ritzlib.fd { Fd, fd_adopt }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_empty }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.sys
+
+# The longest path a syscall takes, counting its NUL (PATH_MAX).
+const CONFINE_PATH_MAX: i64 = 4096
+const CONFINE_ELOOP: i32 = 40       # ELOOP: O_NOFOLLOW met a symlink
+const CONFINE_EEXIST: i32 = 17      # EEXIST: mkdirat's target is already there
+# An intermediate component: a real directory that the walk does not follow.
+const CONFINE_DIR_OPEN: i32 = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+
+# Why `join`, or an operation through a ConfinedRoot, refused a name.
+pub enum ConfineError
+    Absolute            # the path starts with '/'
+    Escape              # a `..` component, which is always refused
+    Empty               # an empty component: "", "//", a trailing '/', or "."
+    Nul                 # a byte 0 inside the path
+    Denied              # a component on the root's deny list
+    Symlink             # the final component is a symlink and O_NOFOLLOW refused it
+    TooLong             # the joined path reached PATH_MAX
+    NoMem               # the joined path could not be allocated
+    Io(Errno)           # the kernel refused the walk (NoEnt, NotDir, ...)
+
+# A directory that untrusted relative names are resolved and opened under.
+pub struct ConfinedRoot
+    dir: i32            # O_DIRECTORY fd of the root; -1 once closed
+    deny: Span<StrView> # components no operation may name; borrowed
+
+# Open `root` as a confined directory. Err is the open(2) Errno.
+pub fn confined_root_open(root: StrView) -> Result<ConfinedRoot, Errno>
+    confined_root_with_deny(root, span_empty<StrView>())
+
+# Open `root` as a confined directory, refusing any component equal to one of
+# `deny` (Deckard passes `.git` and its aliases). `deny` is borrowed and must
+# outlive the root. Err is the open(2) Errno.
+pub fn confined_root_with_deny(root: StrView, deny: Span<StrView>) -> Result<ConfinedRoot, Errno>
+    if root.len >= CONFINE_PATH_MAX
+        return Err(Errno.NameTooLong)
+    var cpath: [4096]u8
+    for i in 0..root.len
+        cpath[i] = root.get(i)
+    cpath[root.len] = 0
+    # The root is the path the program chose, so it may be a symlink.
+    let rc: i32 = sys_open3(@cpath[0], O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0)
+    if rc < 0
+        return Err(errno_from_raw(rc))
+    Ok(ConfinedRoot { dir: rc, deny: deny })
+
+# True when `name` is one of the deny list's components.
+fn confine_is_denied(deny: Span<StrView>, name: StrView) -> bool
+    for i in 0..deny.len()
+        if name.eq(deny.get(i))
+            return true
+    false
+
+# The normal form of `rel` as a path under the root: `/` between names, no
+# leading or trailing `/`, no `.` or `..`. `deny` has each refused component.
+fn confine_join(deny: Span<StrView>, rel: StrView) -> Result<String, ConfineError>
+    if rel.starts_with("/")
+        return Err(ConfineError.Absolute)
+    if rel.is_empty() or rel.ends_with("/")
+        return Err(ConfineError.Empty)
+    for i in 0..rel.len
+        if rel.get(i) == 0
+            return Err(ConfineError.Nul)
+    var out: String = string_new()
+    var rest: StrView = rel
+    while not rest.is_empty()
+        let end: i64 = rest.find_byte('/')
+        let name: StrView = rest.take(end)
+        if name.is_empty()
+            return Err(ConfineError.Empty)
+        if name.eq("..")
+            return Err(ConfineError.Escape)
+        if not name.eq(".")
+            if confine_is_denied(deny, name)
+                return Err(ConfineError.Denied)
+            if not out.is_empty() and not out.push('/')
+                return Err(ConfineError.NoMem)
+            if not out.push_str(name)
+                return Err(ConfineError.NoMem)
+        if end >= rest.len
+            break
+        rest = rest.skip(end + 1)
+    if out.is_empty()
+        return Err(ConfineError.Empty)
+    if out.len() >= CONFINE_PATH_MAX
+        return Err(ConfineError.TooLong)
+    Ok(out)
+
+# The Errno of a refused walk as a ConfineError: ELOOP means O_NOFOLLOW met a
+# symlink, which is the answer the caller wants to name.
+fn confine_io(rc: i32) -> ConfineError
+    let e: Errno = errno_from_raw(rc)
+    if e.code() == CONFINE_ELOOP
+        return ConfineError.Symlink
+    ConfineError.Io(e)
+
+# Copy one validated component into `buf` and NUL-terminate it: the syscall's
+# name, which fs_path_cstr builds the same way.
+fn confine_name(name: StrView, buf: *u8)
+    for i in 0..name.len
+        *(buf + i) = name.get(i)
+    *(buf + name.len) = 0
+
+# openat `path` under the root fd `root_fd`, descending each intermediate
+# component with CONFINE_DIR_OPEN and opening the last with `flags` (which
+# already carry O_NOFOLLOW and O_CLOEXEC).
+fn confined_fd_open(root_fd: i32, path: StrView, flags: i32, mode: i32) -> Result<Fd, ConfineError>
+    var cur: i32 = root_fd          # directory the next component is relative to
+    var owned: i32 = -1             # cur, when we opened it and must close it
+    var rest: StrView = path
+    loop
+        let end: i64 = rest.find_byte('/')
+        let name: StrView = rest.take(end)
+        var cname: [4096]u8
+        confine_name(name, @cname[0])
+        if end >= rest.len
+            let rc: i32 = sys_openat(cur, @cname[0], flags, mode)
+            if owned >= 0
+                sys_close(owned)
+            if rc < 0
+                return Err(confine_io(rc))
+            return Ok(fd_adopt(rc))
+        let next: i32 = sys_openat(cur, @cname[0], CONFINE_DIR_OPEN, 0)
+        if owned >= 0
+            sys_close(owned)
+        if next < 0
+            return Err(confine_io(next))
+        owned = next
+        cur = next
+        rest = rest.skip(end + 1)
+
+# mkdirat the last component of `path` under the root fd, with every parent
+# already open and checked to be a real directory.
+fn confined_fd_mkdir(root_fd: i32, path: StrView, mode: i32) -> Result<(), ConfineError>
+    var cur: i32 = root_fd
+    var owned: i32 = -1
+    var rest: StrView = path
+    loop
+        let end: i64 = rest.find_byte('/')
+        let name: StrView = rest.take(end)
+        var cname: [4096]u8
+        confine_name(name, @cname[0])
+        if end >= rest.len
+            let rc: i32 = sys_mkdirat(cur, @cname[0], mode)
+            if owned >= 0
+                sys_close(owned)
+            if rc < 0
+                return Err(confine_io(rc))
+            return Ok(())
+        let next: i32 = sys_openat(cur, @cname[0], CONFINE_DIR_OPEN, 0)
+        if owned >= 0
+            sys_close(owned)
+        if next < 0
+            return Err(confine_io(next))
+        owned = next
+        cur = next
+        rest = rest.skip(end + 1)
+
+# mkdirat every component of `path` that is not already a directory, then
+# open each with O_NOFOLLOW so a symlink or a file cannot stand in for a
+# directory in the middle of the walk.
+fn confined_fd_mkdir_all(root_fd: i32, path: StrView, mode: i32) -> Result<(), ConfineError>
+    var cur: i32 = root_fd
+    var owned: i32 = -1
+    var rest: StrView = path
+    while not rest.is_empty()
+        let end: i64 = rest.find_byte('/')
+        let name: StrView = rest.take(end)
+        var cname: [4096]u8
+        confine_name(name, @cname[0])
+        let rc: i32 = sys_mkdirat(cur, @cname[0], mode)
+        if rc < 0
+            let e: Errno = errno_from_raw(rc)
+            if e.code() != CONFINE_EEXIST
+                if owned >= 0
+                    sys_close(owned)
+                return Err(confine_io(rc))
+        let next: i32 = sys_openat(cur, @cname[0], CONFINE_DIR_OPEN, 0)
+        if owned >= 0
+            sys_close(owned)
+        if next < 0
+            return Err(confine_io(next))
+        owned = next
+        cur = next
+        if end >= rest.len
+            break
+        rest = rest.skip(end + 1)
+    if owned >= 0
+        sys_close(owned)
+    Ok(())
+
+# Methods (S-IMPL-1): a ConfinedRoot is the subject of every operation on it.
+impl ConfinedRoot
+    # The normal relative form of `rel`, or why it is refused (see
+    # ConfineError). Allocates the returned String; nothing touches the
+    # filesystem.
+    pub fn join(self: @ConfinedRoot, rel: StrView) -> Result<String, ConfineError>
+        confine_join(self.deny, rel)
+
+    # Open the file at `rel` with open(2) `flags`, walking it under the root
+    # with O_NOFOLLOW added to every component. For a file that already
+    # exists: use create or create_new to make one. Err(Io(NoEnt)) for a
+    # missing file, Err(Symlink) for a symlink at the end, or join's lexical
+    # errors.
+    pub fn open_file(self: @ConfinedRoot, rel: StrView, flags: i32) -> Result<Fd, ConfineError>
+        let path: String = self.join(rel)?
+        confined_fd_open(self.dir, path.as_view(), flags | O_NOFOLLOW | O_CLOEXEC, 0)
+
+    # Create or truncate `rel` under the root and open it for writing, owned
+    # by the returned Fd. Err(Symlink) if it (or a parent) is a symlink.
+    pub fn create(self: @ConfinedRoot, rel: StrView, mode: i32) -> Result<Fd, ConfineError>
+        let path: String = self.join(rel)?
+        let flags: i32 = O_WRONLY | O_CREAT | O_TRUNC
+        confined_fd_open(self.dir, path.as_view(), flags | O_NOFOLLOW | O_CLOEXEC, mode)
+
+    # Create `rel` for writing and fail with Err(Io(Exist)) if anything
+    # already has that name; the archive-extraction case.
+    pub fn create_new(self: @ConfinedRoot, rel: StrView, mode: i32) -> Result<Fd, ConfineError>
+        let path: String = self.join(rel)?
+        let flags: i32 = O_WRONLY | O_CREAT | O_EXCL
+        confined_fd_open(self.dir, path.as_view(), flags | O_NOFOLLOW | O_CLOEXEC, mode)
+
+    # Create the one directory `rel` under the root; its parent must already
+    # exist. Err(Io(NoEnt)) otherwise.
+    pub fn mkdir(self: @ConfinedRoot, rel: StrView, mode: i32) -> Result<(), ConfineError>
+        let path: String = self.join(rel)?
+        confined_fd_mkdir(self.dir, path.as_view(), mode)
+
+    # Create `rel` and every missing parent under the root. An existing
+    # directory is left alone; a symlink or file in its place is Err(Symlink)
+    # or Err(Io(NotDir)).
+    pub fn mkdir_all(self: @ConfinedRoot, rel: StrView, mode: i32) -> Result<(), ConfineError>
+        let path: String = self.join(rel)?
+        confined_fd_mkdir_all(self.dir, path.as_view(), mode)
+
+    # Close the root directory. A second close, or a close after drop, is a
+    # no-op; Err is close(2)'s.
+    pub fn close(self: @&ConfinedRoot) -> Result<(), Errno>
+        if self.dir < 0
+            return Ok(())
+        let rc: i32 = sys_close(self.dir)
+        self.dir = -1
+        if rc < 0
+            return Err(errno_from_raw(rc))
+        Ok(())
+
+impl Drop for ConfinedRoot
+    fn drop(self: @&ConfinedRoot)
+        if self.dir >= 0
+            sys_close(self.dir)
+            self.dir = -1
