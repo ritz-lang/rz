@@ -91,6 +91,93 @@ the AGAST ticket that fills the gap. Mapped on main as of 2026-11-27.
   that scrolls by reading it back is slow unless it is mapped
   write-combining and drawn from a shadow buffer.
 
+## First boot run sheet (AGAST #4870)
+
+The stick and a dry run of the same image are the agent half (#5294); this
+is Aaron's hands-on step. Build and rehearse it before touching chungus:
+
+```bash
+make -C projects/harland laptop-img     # build/laptop.img (~64 MiB)
+make -C projects/harland test-laptop    # boots that exact image as below
+```
+
+`test-laptop` boots the file `laptop-img` writes, not a QEMU directory:
+q35 + OVMF, 8 vCPUs, `amd-iommu` (interrupt remapping, x2APIC GA mode), an
+EPYC-Rome CPU (Zen 2: the Mendocino core), a `qemu-xhci` + `usb-kbd` with the
+i8042 off, the stick on a second `qemu-xhci` as USB mass storage, and
+`-serial none`. It types `ls /` and `echo hi` into rzsh and checks the
+framebuffer. It must pass before the real boot.
+
+### 0. Drain chungus first
+
+chungus is an rz room host (2 slots) and someone's desktop. Before rebooting
+it, have `rz` PAUSE or finish its rooms and stop its room units, and note it
+in `rz`; do not lose work to a test boot.
+
+### 1. Write the stick
+
+```bash
+make -C projects/harland laptop-img
+ls -l projects/harland/build/laptop.img
+lsblk                                   # the stick's WHOLE device, e.g. /dev/sdX
+sudo dd if=projects/harland/build/laptop.img of=/dev/sdX bs=4M conv=fsync status=progress
+```
+
+Check `/dev/sdX` twice: `dd` overwrites the whole device. Etcher writes the
+same file. The image is a protective MBR + GPT + one FAT32 ESP with
+`\EFI\BOOT\BOOTX64.EFI`, `\harland\kernel.elf` and `\harland\initramfs.tar`,
+so firmware boots it from the removable-media default path with no NVRAM
+entry. The initramfs is read by the loader into boot memory, so the kernel
+needs no storage driver.
+
+### 2. Firmware and boot menu
+
+1. **Secure Boot off** (the loader is unsigned): Insyde setup (F2 at power
+   on), Security → Secure Boot → Disabled.
+2. Firmware boot menu (**F12**; if nothing happens, enable "F12 Boot Menu"
+   in setup) → the USB stick.
+3. Plug a **USB keyboard** into any port. The three xHCI functions are
+   03:00.3, 03:00.4 and 04:00.0; note which port worked.
+
+### 3. Pass criteria
+
+- The kernel log scrolls on the framebuffer (the machine has no serial port).
+- `No COM1 (serial probe)` and `Console: framebuffer text console on`.
+- An `rzsh>` prompt appears.
+- `ls /` lists `bin`, `etc`, `test`, `tmp`.
+- `echo hi` prints `hi`.
+- No `KERNEL PANIC` and no `!!! EXCEPTION !!!`.
+
+### 4. Photograph and record
+
+Photograph the screen at the prompt with `ls /` and `echo hi` visible, and
+any panic screen. Record these lines from the log:
+
+| Line | Want | If not |
+|---|---|---|
+| `[tsc] … MHz (PIT)` | a real calibration | `(uncalibrated guess)` means the FCH's 8254 did not tick: waits still run, but time out long; HPET calibration is the fix, tracked in #5306 |
+| `[OK] Boot APs (7 APs started)` | all 8 threads | fewer means SMP bring-up failed; note the APIC IDs |
+| `Interrupt remapping: AMD-Vi on …` / `[amdvi]` | the IVRS was read | a wrong IVRS special entry silences legacy IRQs (timer, keyboard); suspect it first if no IRQ arrives |
+| `[usb] hc… slot …: keyboard ready` | the keyboard enumerated | note the controller and port, and any `controller error` |
+| `[fb] Framebuffer initialized: 1920x1080 …` | the GOP mode mapped | a `[fb] Failed to map framebuffer` is the high framebuffer |
+
+**What each failure looks like on screen**
+
+- Blank/black after the boot menu: the loader did not run, or the framebuffer
+  was not handed over; try the other USB port and re-check Secure Boot.
+- `[fb] Failed to map framebuffer at 0x7EE0000000`: the high GOP framebuffer.
+- An `rzsh>` prompt but no typing: the keyboard did not enumerate (`[usb]`),
+  most likely AMD-Vi special entries or the port.
+- `(uncalibrated guess)` in `[tsc]`: expected on some firmware; the boot
+  still passes, card #5306.
+- A panic screen: photograph it whole (vector, RIP, recent log) and file it
+  named after what the screen says.
+
+### 5. Restore
+
+Power off (hold the button if needed), remove the stick, boot Windows, and
+un-PAUSE chungus's rooms. Report pass or fail with the photo.
+
 ## Scrubbing
 
 `hwinv/` was scrubbed by `projects/harland/inventory/scrub_dump.py`. Its

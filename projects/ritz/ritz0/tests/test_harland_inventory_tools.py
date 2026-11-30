@@ -243,6 +243,44 @@ def test_cli_build_and_extract(tmp_path):
     assert (out / "README.TXT").exists()
 
 
+def _cli_build(tmp_path, *args):
+    return subprocess.run([sys.executable, str(INVENTORY / "esp_image.py"), "build",
+                           str(tmp_path / "img"), *args],
+                          capture_output=True, text=True)
+
+
+@pytest.mark.integration
+def test_cli_build_places_files_beside_the_loader(tmp_path):
+    """The laptop boot stick (AGAST #5294): the UEFI loader at the
+    removable-media path, and the kernel and shell initramfs at the
+    `\\harland\\` paths BOOTX64.EFI reads, with no inventory README."""
+    loader = tmp_path / "BOOTX64.EFI"
+    loader.write_bytes(b"MZ-loader")
+    kernel = tmp_path / "harland.elf"
+    kernel.write_bytes(b"\x7fELF-kernel")
+    initramfs = tmp_path / "initramfs.tar"
+    initramfs.write_bytes(b"tar-initramfs")
+    r = _cli_build(tmp_path, "--size-mib", "48", "--label", "RITZBOOT", "--no-readme",
+                   "--efi", str(loader),
+                   "--file", f"harland/kernel.elf={kernel}",
+                   "--file", f"harland/initramfs.tar={initramfs}")
+    assert r.returncode == 0, r.stderr
+    img = tmp_path / "img"
+    assert esp_image.read_files(img) == {
+        "EFI/BOOT/BOOTX64.EFI": b"MZ-loader",
+        "harland/kernel.elf": b"\x7fELF-kernel",
+        "harland/initramfs.tar": b"tar-initramfs",
+    }
+    assert esp_image.partition_bytes(img)[71:82] == b"RITZBOOT   "
+
+
+@pytest.mark.integration
+def test_cli_build_rejects_a_malformed_file_spec(tmp_path):
+    r = _cli_build(tmp_path, "--file", "no-equals-sign")
+    assert r.returncode != 0
+    assert "DEST=SRC" in r.stderr
+
+
 # --- check_dump: a synthetic dump that matches QEMU's shape ------------------
 
 def _checksum_fix(buf, at):

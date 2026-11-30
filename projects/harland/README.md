@@ -49,6 +49,8 @@ test-smp        Boot with -smp 2 and check two CPUs in SYSCALL at once (#4192)
 test-tier1      Boot with indium under OVMF, check init Tier-1 suite
 inventory-img   Build the hardware-inventory USB stick image (build/hwinv.img; inventory/README.md)
 test-inventory  Boot the inventory stick in QEMU and check its dump
+laptop-img      Build the Acer laptop boot stick image (build/laptop.img; docs/hardware/acer-aspire-a315-24pt/README.md)
+test-laptop     Boot that exact image in QEMU as the Acer will, and type into rzsh
 image-selfhost  Build the image with the compiler sources at /src/rz (AGAST #5233)
 test-selfhost   Boot it and verify /src/rz against its MANIFEST.sha256
 clean           Remove build artifacts
