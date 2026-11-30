@@ -499,18 +499,26 @@ options, `-I`, and a REPL later. `sys.argv`, `sys.executable`,
 1. **Unit and integration** in `projects/rythoz/test/`, run by
    `./rz test rythoz`: lexer/parser/AST/compiler golden tests, VM semantics,
    object-model tests, refcount and GC tests, and the stdlib accelerators.
-2. **Differential** in `test/differential/`: each program runs under the
-   pinned CPython and under Rythoz; stdout, stderr (normalised for
-   addresses, `id()`, timings and paths) and exit status must agree. A
-   generator produces random valid programs from the grammar for the same
-   comparison, which catches parser and compiler disagreements the curated
-   corpus misses.
-3. **Regrtest** (`Lib/test`) with the vendored sources: `rythoz -m test`.
-   A versioned skip list (`test/regrtest/skip.txt`) names only
-   platform/C-API features this design excludes or has not reached, each
-   with a reason and the milestone that removes it. A pass-count ratchet
-   (`test/regrtest/expected.txt`) never goes down; raising it is part of a
-   milestone's done-when.
+2. **Differential** in `test/diff/`: each program runs under the pinned
+   CPython and under Rythoz; stdout, the final stderr line (the exception
+   type and message) and the exit status must agree, under a deadline and a
+   memory cap. `test/diff/known-failures.toml` lists the programs expected to
+   differ today, one entry per program citing the owning AGAST ticket; the
+   list only shrinks, and a listed program that starts matching fails the
+   run. A generator produces random valid programs from the grammar for the
+   same comparison, which catches parser and compiler disagreements the
+   curated corpus misses.
+3. **Regrtest** (`Lib/test`) with the vendored sources: `rythoz-runner
+   --libtest` runs `python -m test` per module, classifies pass/fail/skip,
+   writes a JSON report and diffs it with a previous run. A versioned skip
+   list names only platform/C-API features this design excludes or has not
+   reached, each with a reason and the milestone that removes it. A
+   pass-count ratchet never goes down; raising it is part of a milestone's
+   done-when.
+
+`rythoz --reference` runs the same lanes against CPython itself and
+cross-checks every verdict with regrtest's JUnit report, so a harness bug
+shows up as a disagreement rather than as a false pass.
 
 Memory tests run under valgrind (and the builder image's sanitizers where
 available): a leaked cycle, a double release or an object freed while a

@@ -1,0 +1,404 @@
+# rythoz-runner: the differential and Lib/test lanes.
+#
+#   rythoz-runner diff  --python PATH [--ours PATH] [PROGRAM..]
+#   rythoz-runner libtest --python PATH [--lib DIR] [--json FILE]
+#                         [--baseline PREVIOUS.json] [MODULE..]
+#   rythoz-runner reference --python PATH [--lib DIR] [MODULE..]
+#
+# The pin and the expected-failure list are data: `lib/compat.ritz` and
+# `test/diff/known-failures.toml`. Diff compares stdout, the final stderr
+# line and the exit status; libtest classifies `python -m test` modules;
+# reference runs CPython against its own suite and cross-checks every
+# verdict against regrtest's JUnit report.
+
+import ritzlib.argspec { ArgSpec, ParsedArgs, argspec_new, ARGS_UNLIMITED }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.strview { StrView }
+import ritzlib.string { String, string_from, string_from_i64 }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.errno { Errno }
+import ritzlib.fs { read_file, write_file, path_basename, temp_dir, unlink }
+import ritzlib.process { process_id }
+
+import lib.compat { COMPAT_VERSION }
+import lib.exec { Limits, ExecResult, ExecStatus, ExecError, exec_bounded }
+import lib.diff { Comparison, compare, final_exception_line }
+import lib.corpus {
+    KnownFailure, CorpusProgram, CorpusVerdict, parse_known_failures,
+    list_programs, find_known, corpus_verdict,
+}
+import lib.libtest { ModuleResult, ModuleOutcome, run_module, junit_says_failed }
+import lib.report {
+    results_json, BaselineEntry, parse_baseline, diff_outcomes, OutcomeChange,
+    ChangeKind,
+}
+
+# The sample reference mode runs when no modules are named.
+const SAMPLE: [20]StrView = [
+    "test_math", "test_bisect", "test_heapq", "test_itertools",
+    "test_functools", "test_operator", "test_collections", "test_textwrap",
+    "test_string", "test_unicode", "test_re", "test_struct",
+    "test_types", "test_statistics", "test_random", "test_decimal",
+    "test_fractions", "test_json", "test_datetime", "test_pprint",
+]
+
+const DEFAULT_TIMEOUT_MS: i64 = 10000
+const DEFAULT_MEMORY_MB: i64 = 1024
+# 1 TiB in MiB: past this the bytes multiplication itself would stop the run.
+const MAX_MEMORY_MB: i64 = 1048576
+
+fn runner_arg_spec() -> ArgSpec
+    var spec = argspec_new("rythoz-runner", "Rythoz's differential and Lib/test runner.")
+    spec.switch('h', "help", "Show this help")
+    spec.switch(0, "diff", "Compare the corpus with CPython")
+    spec.switch(0, "libtest", "Run Lib/test modules and report")
+    spec.switch(0, "reference", "Validate the runner against CPython itself")
+    spec.option(0, "python", "PATH", "The CPython to run (required)", None)
+    spec.option(
+        0, "ours", "PATH", "The rythoz binary to compare",
+        Some("projects/rythoz/build/debug/rythoz"),
+    )
+    spec.option(0, "lib", "DIR", "A vendored Lib/ (its test package first on PYTHONPATH)", None)
+    spec.option(
+        0, "corpus", "DIR", "The differential corpus directory",
+        Some("projects/rythoz/test/diff"),
+    )
+    spec.option(
+        0, "known-failures", "FILE", "The corpus's known-failures TOML",
+        Some("projects/rythoz/test/diff/known-failures.toml"),
+    )
+    spec.option(0, "json", "FILE", "Write the Lib/test run here as JSON", None)
+    spec.option(0, "baseline", "FILE", "Compare this previous run's JSON with the new run", None)
+    spec.option(0, "timeout-ms", "MS", "Deadline for one program", Some("10000"))
+    spec.option(0, "memory-mb", "MB", "Address-space cap for one program", Some("1024"))
+    spec.positionals("ARG", "Programs (diff) or modules (libtest, reference)", 0, ARGS_UNLIMITED)
+    spec
+
+fn int_option(parsed: @ParsedArgs, name: StrView, fallback: i64) -> i64
+    match parsed.int(name)
+        Ok(n) => n
+        Err(_) => fallback
+
+fn limits_from(parsed: @ParsedArgs) -> Limits
+    let mb: i64 = int_option(parsed, "memory-mb", DEFAULT_MEMORY_MB)
+    var memory: i64 = 0
+    if mb > 0 and mb <= MAX_MEMORY_MB
+        memory = mb * 1024 * 1024
+    Limits { memory_bytes: memory, cpu_seconds: 0 }
+
+fn timeout_from(parsed: @ParsedArgs) -> i64
+    let ms: i64 = int_option(parsed, "timeout-ms", DEFAULT_TIMEOUT_MS)
+    if ms > 0 then ms else DEFAULT_TIMEOUT_MS
+
+# The required --python, or None after printing why.
+fn reference_python(parsed: @ParsedArgs) -> Option<StrView>
+    match parsed.value("python")
+        Some(path) =>
+            if path.is_empty()
+                eprint("rythoz-runner: --python is empty\n")
+                return None
+            Some(path)
+        None =>
+            eprint("rythoz-runner: --python PATH is required\n")
+            None
+
+fn print_statuses(reference: @ExecResult, ours: @ExecResult)
+    let ref_status: String = reference.status.name()
+    let our_status: String = ours.status.name()
+    print("  exit: cpython {ref_status.as_view()}, rythoz {our_status.as_view()}\n")
+
+fn print_mismatch(reference: @ExecResult, ours: @ExecResult)
+    print_statuses(reference, ours)
+    if not reference.stdout.as_view().eq(ours.stdout.as_view())
+        print("  cpython stdout: {reference.stdout.as_view()}\n")
+        print("  rythoz stdout: {ours.stdout.as_view()}\n")
+    let ref_err: StrView = final_exception_line(reference.stderr.as_view())
+    let our_err: StrView = final_exception_line(ours.stderr.as_view())
+    if not ref_err.eq(our_err)
+        print("  cpython stderr: {ref_err}\n")
+        print("  rythoz stderr: {our_err}\n")
+
+# --- diff ------------------------------------------------------------------
+
+fn run_diff(parsed: @ParsedArgs) -> i32
+    let python: StrView = match reference_python(parsed)
+        Some(p) => p
+        None => return 2
+    let ours: StrView = match parsed.value("ours")
+        Some(p) => p
+        None => return 2
+    let corpus_dir: StrView = match parsed.value("corpus")
+        Some(d) => d
+        None => return 2
+    let known_path: StrView = match parsed.value("known-failures")
+        Some(p) => p
+        None => return 2
+    let timeout_ms: i64 = timeout_from(parsed)
+    let limits: Limits = limits_from(parsed)
+
+    let known_text: String = match read_file(known_path)
+        Ok(text) => text
+        Err(e) =>
+            eprint("rythoz-runner: cannot read {known_path}: errno {e.code()}\n")
+            return 2
+    let known: Vec<KnownFailure> = match parse_known_failures(known_text.as_view())
+        Ok(list) => list
+        Err(_) =>
+            eprint("rythoz-runner: {known_path} is malformed\n")
+            return 2
+
+    var programs: Vec<CorpusProgram> = vec_new<CorpusProgram>()
+    let named: Span<StrView> = parsed.positionals()
+    if named.len > 0
+        for i in 0..named.len
+            let path: StrView = named.get(i)
+            let name: String = String.from(path_basename(path))
+            programs.push(CorpusProgram { name: name, path: String.from(path) })
+    else
+        match list_programs(corpus_dir)
+            Ok(list) => programs = list
+            Err(e) =>
+                eprint("rythoz-runner: cannot list {corpus_dir}: errno {e.code()}\n")
+                return 2
+    if programs.len() == 0
+        eprint("rythoz-runner: no corpus programs\n")
+        return 2
+
+    var passed: i64 = 0
+    var xfailed: i64 = 0
+    var failed: i64 = 0
+    var errors: i64 = 0
+    for i in 0..programs.len()
+        let prog: @CorpusProgram = @*programs.get_ptr(i)
+        var argv: [1]StrView
+        argv[0] = prog.path.as_view()
+        let reference: ExecResult = match exec_bounded(python, @argv, "", timeout_ms, limits)
+            Ok(r) => r
+            Err(e) =>
+                print("ERROR {prog.name.as_view()} (cpython {e.name()})\n")
+                errors += 1
+                continue
+        let ours_run: ExecResult = match exec_bounded(ours, @argv, "", timeout_ms, limits)
+            Ok(r) => r
+            Err(e) =>
+                print("ERROR {prog.name.as_view()} (rythoz {e.name()})\n")
+                errors += 1
+                continue
+        let comparison: Comparison = compare(@reference, @ours_run)
+        let known_entry: Option<@KnownFailure> = find_known(@known, prog.name.as_view())
+        let verdict: CorpusVerdict = corpus_verdict(known_entry, @comparison)
+        print("{verdict.name()} {prog.name.as_view()}\n")
+        match verdict
+            Pass =>
+                passed += 1
+            ExpectedFail =>
+                xfailed += 1
+            Fail =>
+                failed += 1
+                print("  {comparison.reason()}\n")
+                print_mismatch(@reference, @ours_run)
+            UnexpectedPass =>
+                failed += 1
+                print("  known failure now matches; remove it from {known_path}\n")
+    print("diff: {programs.len()} programs, {passed} pass, {xfailed} xfail, {failed} fail, {errors} error\n")
+    if failed == 0 and errors == 0 then 0 else 1
+
+# --- libtest ---------------------------------------------------------------
+
+fn print_module_line(result: @ModuleResult)
+    print("{result.outcome.name()} {result.module.as_view()} ({result.run} run, {result.failures} failed, {result.errors} errored, {result.skipped} skipped)\n")
+
+fn print_changes(changes: @Vec<OutcomeChange>) -> i64
+    let items: Span<OutcomeChange> = span_from_vec<OutcomeChange>(changes)
+    var regressions: i64 = 0
+    for i in 0..items.len
+        let change: @OutcomeChange = @*items.get_ptr(i)
+        print("  {change.kind.name()} {change.module.as_view()}: {change.was.as_view()} -> {change.now.as_view()}\n")
+        match change.kind
+            Regression =>
+                regressions += 1
+            _ =>
+                pass
+    regressions
+
+fn run_libtest(parsed: @ParsedArgs) -> i32
+    let python: StrView = match reference_python(parsed)
+        Some(p) => p
+        None => return 2
+    let lib: Option<StrView> = parsed.value("lib")
+    let timeout_ms: i64 = timeout_from(parsed)
+    let limits: Limits = limits_from(parsed)
+    let named: Span<StrView> = parsed.positionals()
+    if named.len == 0
+        eprint("rythoz-runner: libtest needs at least one module name\n")
+        return 2
+
+    var results: Vec<ModuleResult> = vec_new<ModuleResult>()
+    var errors: i64 = 0
+    for i in 0..named.len
+        let module: StrView = named.get(i)
+        match run_module(python, lib, module, timeout_ms, limits)
+            Ok(result) =>
+                print_module_line(@result)
+                results.push(result)
+            Err(e) =>
+                print("ERROR {module} ({e.name()})\n")
+                errors += 1
+    var module_failures: i64 = 0
+    let result_items: Span<ModuleResult> = span_from_vec<ModuleResult>(@results)
+    for i in 0..result_items.len
+        let result: @ModuleResult = @*result_items.get_ptr(i)
+        if result.outcome.is_failure()
+            module_failures += 1
+
+    match parsed.value("json")
+        Some(path) =>
+            let text: String = results_json(@results, COMPAT_VERSION, python)
+            match write_file(path, text.as_view())
+                Ok(_) => pass
+                Err(e) =>
+                    eprint("rythoz-runner: cannot write {path}: errno {e.code()}\n")
+                    errors += 1
+        None => pass
+
+    var regressions: i64 = 0
+    match parsed.value("baseline")
+        Some(path) =>
+            let text: String = match read_file(path)
+                Ok(t) => t
+                Err(e) =>
+                    eprint("rythoz-runner: cannot read {path}: errno {e.code()}\n")
+                    errors += 1
+                    String.from("")
+            var previous: Vec<BaselineEntry> = vec_new<BaselineEntry>()
+            if parse_baseline(text.as_view(), @&previous)
+                let changes: Vec<OutcomeChange> = diff_outcomes(@previous, @results)
+                if changes.len() > 0
+                    print("changes from {path}:\n")
+                    regressions = print_changes(@changes)
+            else
+                eprint("rythoz-runner: {path} is not a results report\n")
+                errors += 1
+        None => pass
+
+    print("libtest: {results.len()} modules, {module_failures} failed, {regressions} regression, {errors} error\n")
+    if module_failures == 0 and regressions == 0 and errors == 0 then 0 else 1
+
+# --- reference -------------------------------------------------------------
+
+# A path for one module's JUnit report under the temp dir.
+fn junit_path(index: i64) -> String
+    let dir: StrView = match temp_dir()
+        Ok(d) => d
+        Err(_) => "/tmp"
+    var path: String = String.from(dir)
+    path.push_str("/rythoz-junit-")
+    let pid: String = string_from_i64(process_id() as i64)
+    path.push_string(@pid)
+    path.push('-')
+    let idx: String = string_from_i64(index)
+    path.push_string(@idx)
+    path.push_str(".xml")
+    path
+
+# What one reference-mode module came to: whether the text parser and the
+# JUnit report agreed, whether the module passed, and whether the check as a
+# whole could be made.
+struct ReferenceCheck
+    agreed: bool
+    passed: bool
+    error: bool
+
+fn check_reference(python: StrView, lib: Option<StrView>, module: StrView, index: i64, timeout_ms: i64, limits: Limits) -> ReferenceCheck
+    let harness: ModuleResult = match run_module(python, lib, module, timeout_ms, limits)
+        Ok(r) => r
+        Err(e) =>
+            print("ERROR {module} ({e.name()})\n")
+            return ReferenceCheck { agreed: false, passed: false, error: true }
+    let passed: bool = not harness.outcome.is_failure()
+    let xml: String = junit_path(index)
+    var check: ReferenceCheck = ReferenceCheck { agreed: false, passed: passed, error: true }
+    match junit_says_failed(python, lib, module, xml.as_view(), timeout_ms, limits)
+        Ok(reported) =>
+            match reported
+                Some(failed) =>
+                    if failed == harness.outcome.is_failure()
+                        print("agree {module}: harness {harness.outcome.name()}, junit failed={failed}\n")
+                        check = ReferenceCheck { agreed: true, passed: passed, error: false }
+                    else
+                        print("DISAGREE {module}: harness {harness.outcome.name()}, junit failed={failed}\n")
+                        check = ReferenceCheck { agreed: false, passed: passed, error: false }
+                None =>
+                    print("ERROR {module} (junit run timed out)\n")
+        Err(e) =>
+            print("ERROR {module} (junit {e.name()})\n")
+    match unlink(xml.as_view())
+        Ok(_) => pass
+        Err(_) => pass
+    check
+
+fn reference_modules(parsed: @ParsedArgs) -> Vec<StrView>
+    var modules: Vec<StrView> = vec_new<StrView>()
+    let named: Span<StrView> = parsed.positionals()
+    if named.len > 0
+        for i in 0..named.len
+            modules.push(named.get(i))
+    else
+        for sample in SAMPLE
+            modules.push(sample)
+    modules
+
+fn run_reference(parsed: @ParsedArgs) -> i32
+    let python: StrView = match reference_python(parsed)
+        Some(p) => p
+        None => return 2
+    let lib: Option<StrView> = parsed.value("lib")
+    let timeout_ms: i64 = timeout_from(parsed)
+    let limits: Limits = limits_from(parsed)
+    let modules: Vec<StrView> = reference_modules(parsed)
+
+    var agreed: i64 = 0
+    var disagreed: i64 = 0
+    var errors: i64 = 0
+    var passed: i64 = 0
+    for i in 0..modules.len()
+        let check: ReferenceCheck = check_reference(python, lib, modules.get(i), i, timeout_ms, limits)
+        if check.agreed
+            agreed += 1
+        if not check.agreed and not check.error
+            disagreed += 1
+        if check.passed
+            passed += 1
+        if check.error
+            errors += 1
+    print("reference: {modules.len()} modules, {passed} pass, {agreed} agree, {disagreed} disagree, {errors} error\n")
+    if disagreed == 0 and errors == 0 then 0 else 1
+
+# --- main ------------------------------------------------------------------
+
+fn runner_run(spec: @ArgSpec, parsed: @ParsedArgs) -> i32
+    if parsed.switch("diff")
+        return run_diff(parsed)
+    if parsed.switch("libtest")
+        return run_libtest(parsed)
+    if parsed.switch("reference")
+        return run_reference(parsed)
+    if parsed.switch("help")
+        spec.print_help()
+        return 0
+    spec.print_help()
+    2
+
+# Entry point when the binary was called with a runner lane (`--diff`,
+# `--libtest` or `--reference`); the interpreter's own CLI never uses those.
+pub fn runner_main(args: Span<StrView>) -> i32
+    var spec = runner_arg_spec()
+    var status: i32 = 2
+    match spec.parse(args.from(1))
+        Ok(p) => status = runner_run(@spec, @p)
+        Err(e) =>
+            spec.error_print(@e)
+    spec.deinit()
+    status

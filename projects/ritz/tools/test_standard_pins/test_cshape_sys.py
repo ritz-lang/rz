@@ -29,7 +29,9 @@ RITZ_ROOT = Path(__file__).resolve().parent.parent.parent
 # that ritzlib.confined wraps as Result<_, ConfineError>.
 # ritz_platform_random_key (#5208) is the same pair as the hosted hook
 # hashmap's seeded constructors call; it fills a raw range or returns -errno.
-PINS = {"out-param": (0, 9), "status-return": (0, 75)}
+# sys_setrlimit (#5221) is the kernel's raw 0-or--errno result; a harness
+# applies it to a forked child before exec, through ritzlib.process.
+PINS = {"out-param": (0, 9), "status-return": (0, 76)}
 
 
 def test_sys_c_shapes_only_go_down():

@@ -1,0 +1,256 @@
+# rythoz: run CPython's `Lib/test` modules one at a time and classify them.
+#
+# The command is CPython's own `python -m test <module>`; the classification
+# comes from its output: the module's outcome line, the `Total tests:` counts
+# and the exit status. A module whose tests all skipped is SKIP; one that
+# raised, failed or crashed is FAIL. Stdout and stderr are scanned together
+# because regrtest writes its progress to both.
+#
+# Reference mode cross-checks the text parser against regrtest's own
+# `--junit-xml` report, so a classification is not just the parser agreeing
+# with itself.
+
+import ritzlib.strview { StrView }
+import ritzlib.string { String, string_from }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.errno { Errno }
+import ritzlib.fs { read_file }
+import ritzlib.os.env { env_iter }
+import lib.exec { ExecResult, Limits, ExecError, exec_bounded, exec_bounded_env }
+
+# What one test module came to.
+pub enum ModuleOutcome
+    Pass
+    Fail
+    Skip
+    Crash
+    Timeout
+
+impl ModuleOutcome
+    # The outcome's word in the JSON and text report.
+    pub fn name(self: @ModuleOutcome) -> StrView
+        match self
+            Pass => "pass"
+            Fail => "fail"
+            Skip => "skip"
+            Crash => "crash"
+            Timeout => "timeout"
+
+    # True when the outcome is a failure of the interpreter under test.
+    pub fn is_failure(self: @ModuleOutcome) -> bool
+        match self
+            Fail => true
+            Crash => true
+            Timeout => true
+            _ => false
+
+# One module's result: its outcome and the counts regrtest reported.
+pub struct ModuleResult
+    module: String
+    outcome: ModuleOutcome
+    run: i64
+    failures: i64
+    errors: i64
+    skipped: i64
+
+# Index of `needle` in `hay`, or hay.len when absent.
+fn find(hay: StrView, needle: StrView) -> i64
+    hay.find(needle)
+
+# The rest of the line holding `prefix`, without the newline; empty if the
+# prefix does not occur.
+fn line_after(text: StrView, prefix: StrView) -> StrView
+    let pos: i64 = find(text, prefix)
+    if pos >= text.len
+        return StrView { ptr: text.ptr, len: 0 }
+    let rest: StrView = text.skip(pos + prefix.len)
+    let end: i64 = rest.find_byte('\n')
+    rest.take(end)
+
+# The integer after `key` ("run=") in `text`, or 0 when the key or its
+# digits are absent.
+fn value_after(text: StrView, key: StrView) -> i64
+    let pos: i64 = find(text, key)
+    if pos >= text.len
+        return 0
+    var i: i64 = pos + key.len
+    var n: i64 = 0
+    var any: bool = false
+    while i < text.len
+        let c: u8 = text.get(i)
+        if c < '0' or c > '9'
+            break
+        n = n * 10 + (c - '0') as i64
+        any = true
+        i += 1
+    if any then n else 0
+
+# True when `text` holds `<module> <word>`, the shape of regrtest's
+# per-module outcome line.
+fn module_says(text: StrView, module: StrView, word: StrView) -> bool
+    var phrase: String = String.from(module)
+    phrase.push(' ')
+    phrase.push_str(word)
+    find(text, phrase.as_view()) < text.len
+
+# Classify a completed regrtest run of `module`.
+pub fn classify(module: StrView, output: StrView, exit_code: i32) -> ModuleResult
+    let summary: StrView = line_after(output, "Total tests:")
+    let run: i64 = value_after(summary, "run=")
+    let failures: i64 = value_after(summary, "failures=")
+    let errors: i64 = value_after(summary, "errors=")
+    let skipped: i64 = value_after(summary, "skipped=")
+
+    let said_failed: bool = module_says(output, module, "failed")
+    let said_crashed: bool = module_says(output, module, "crashed")
+    let said_skipped: bool = module_says(output, module, "skipped")
+
+    let ok: bool = exit_code == 0 and failures == 0 and errors == 0 and not said_failed
+    var outcome: ModuleOutcome = ModuleOutcome.Pass
+    if not ok
+        outcome = ModuleOutcome.Fail
+    if said_crashed or find(output, "uncaught exception") < output.len
+        outcome = ModuleOutcome.Crash
+    if ok and (said_skipped or (skipped > 0 and run == skipped))
+        outcome = ModuleOutcome.Skip
+    ModuleResult {
+        module: string_from(module),
+        outcome: outcome,
+        run: run,
+        failures: failures,
+        errors: errors,
+        skipped: skipped,
+    }
+
+# `stdout` and `stderr` joined, so one scan reaches regrtest's lines on both.
+fn both_streams(result: @ExecResult) -> String
+    var text: String = String.from(result.stdout.as_view())
+    if not text.as_view().ends_with("\n")
+        text.push('\n')
+    text.push_str(result.stderr.as_view())
+    text
+
+# The child's environment with the vendored `Lib/` first on PYTHONPATH, or
+# the inherited environment when there is none. The override is prepended so
+# it wins over an inherited PYTHONPATH. `owned` holds the one string the
+# views may borrow; both must outlive the run.
+fn build_env(lib_dir: Option<StrView>, views: @&Vec<StrView>, owned: @&Vec<String>) -> bool
+    match lib_dir
+        Some(dir) =>
+            var pythonpath: String = String.from("PYTHONPATH=")
+            pythonpath.push_str(dir)
+            if not owned.push(pythonpath)
+                return false
+            let first: @String = @*owned.get_ptr(owned.len() - 1)
+            if not views.push(first.as_view())
+                return false
+            for v in env_iter()
+                if not views.push(v)
+                    return false
+            true
+        None =>
+            for v in env_iter()
+                if not views.push(v)
+                    return false
+            true
+
+# Run `python -m test <extra..>` with `lib_dir` first on PYTHONPATH when
+# given. `extra` is what follows `-m test`: a module name, or regrtest
+# options and a module name.
+pub fn run_test_command(
+    python: StrView,
+    lib_dir: Option<StrView>,
+    extra: [StrView],
+    timeout_ms: i64,
+    limits: Limits,
+) -> Result<ExecResult, ExecError>
+    var args: Vec<StrView> = vec_new<StrView>()
+    if not args.push("-m") or not args.push("test")
+        return Err(ExecError.Spawn(Errno.NoMem))
+    for i in 0..extra.len
+        if not args.push(extra.get(i))
+            return Err(ExecError.Spawn(Errno.NoMem))
+    var env_strings: Vec<String> = vec_new<String>()
+    var env_views: Vec<StrView> = vec_new<StrView>()
+    if not build_env(lib_dir, @&env_views, @&env_strings)
+        return Err(ExecError.Spawn(Errno.NoMem))
+    let arg_span: Span<StrView> = span_from_vec<StrView>(@args)
+    let env_span: Span<StrView> = span_from_vec<StrView>(@env_views)
+    exec_bounded_env(python, arg_span, env_span, "", timeout_ms, limits)
+
+# Run `module` through `python -m test` and classify it.
+pub fn run_module(
+    python: StrView,
+    lib_dir: Option<StrView>,
+    module: StrView,
+    timeout_ms: i64,
+    limits: Limits,
+) -> Result<ModuleResult, ExecError>
+    var extra: [1]StrView
+    extra[0] = module
+    let result: ExecResult = run_test_command(python, lib_dir, @extra, timeout_ms, limits)?
+    match result.status
+        TimedOut =>
+            Ok(ModuleResult {
+                module: string_from(module),
+                outcome: ModuleOutcome.Timeout,
+                run: 0,
+                failures: 0,
+                errors: 0,
+                skipped: 0,
+            })
+        Exited(code) =>
+            let output: String = both_streams(@result)
+            Ok(classify(module, output.as_view(), code))
+        Signaled(sig) =>
+            let output: String = both_streams(@result)
+            Ok(classify(module, output.as_view(), 128 + sig))
+
+# Count non-overlapping occurrences of `needle` in `hay`.
+fn count_of(hay: StrView, needle: StrView) -> i64
+    var count: i64 = 0
+    var pos: i64 = 0
+    while pos < hay.len
+        let rest: StrView = hay.skip(pos)
+        let at: i64 = rest.find(needle)
+        if at >= rest.len
+            return count
+        count += 1
+        pos = pos + at + needle.len
+    count
+
+# True when a JUnit XML report has at least one failure or error element.
+fn junit_reports_failure(xml: StrView) -> bool
+    count_of(xml, "<failure") > 0 or count_of(xml, "<error") > 0
+
+# The JUnit report's verdict, or `fallback` when regrtest wrote no file (it
+# crashed before the run, so the run's exit status is the verdict).
+fn junit_report_or(fallback: bool, xml_path: StrView) -> bool
+    match read_file(xml_path)
+        Ok(xml) => junit_reports_failure(xml.as_view())
+        Err(_) => fallback
+
+# Validate the text parser against regrtest's structured report: run
+# `module` once with `--junit-xml` and report whether the XML agrees that
+# the module failed. Ok(None) when the run timed out; Err when the run
+# could not be made.
+pub fn junit_says_failed(
+    python: StrView,
+    lib_dir: Option<StrView>,
+    module: StrView,
+    xml_path: StrView,
+    timeout_ms: i64,
+    limits: Limits,
+) -> Result<Option<bool>, ExecError>
+    var extra: [3]StrView
+    extra[0] = "--junit-xml"
+    extra[1] = xml_path
+    extra[2] = module
+    let result: ExecResult = run_test_command(python, lib_dir, @extra, timeout_ms, limits)?
+    match result.status
+        TimedOut => Ok(None)
+        Exited(code) => Ok(Some(junit_report_or(code != 0, xml_path)))
+        Signaled(_) => Ok(Some(junit_report_or(true, xml_path)))

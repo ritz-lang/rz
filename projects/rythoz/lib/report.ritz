@@ -1,0 +1,198 @@
+# rythoz: the Lib/test report - JSON for the ratchet, text for a person.
+#
+# A run is written as JSON so the next run can be compared with it and a pass
+# rate is data, not a screenshot. The comparison names each change's class:
+# Regression, Fix, Shifted, Gone or New.
+
+import ritzlib.string { String, string_from, string_from_bytes, string_from_i64 }
+import ritzlib.strview { StrView }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.json { json_parse, json_emit_string, Json }
+import lib.libtest { ModuleResult, ModuleOutcome }
+
+# Append `text` to a byte buffer as it is.
+fn put(buf: @&Vec<u8>, text: StrView)
+    buf.push_span(Span<u8> { ptr: text.ptr, len: text.len })
+
+# Append `n` to a byte buffer as a JSON number.
+fn put_number(buf: @&Vec<u8>, n: i64)
+    let digits: String = string_from_i64(n)
+    put(buf, digits.as_view())
+
+# One module's JSON object.
+fn put_module(buf: @&Vec<u8>, result: @ModuleResult)
+    put(buf, "{\"module\": ")
+    json_emit_string(result.module.as_view(), buf)
+    put(buf, ", \"outcome\": ")
+    json_emit_string(result.outcome.name(), buf)
+    put(buf, ", \"run\": ")
+    put_number(buf, result.run)
+    put(buf, ", \"failures\": ")
+    put_number(buf, result.failures)
+    put(buf, ", \"errors\": ")
+    put_number(buf, result.errors)
+    put(buf, ", \"skipped\": ")
+    put_number(buf, result.skipped)
+    put(buf, "}")
+
+# The whole run as a JSON document: the pin, the interpreter, one object per
+# module in run order, and the totals.
+pub fn results_json(results: @Vec<ModuleResult>, pin: StrView, python: StrView) -> String
+    var buf: Vec<u8> = vec_new<u8>()
+    put(@&buf, "{\n  \"pin\": ")
+    json_emit_string(pin, @&buf)
+    put(@&buf, ",\n  \"python\": ")
+    json_emit_string(python, @&buf)
+    put(@&buf, ",\n  \"modules\": [")
+    var pass_count: i64 = 0
+    var fail_count: i64 = 0
+    var skip_count: i64 = 0
+    let items: Span<ModuleResult> = span_from_vec<ModuleResult>(results)
+    for i in 0..items.len
+        let result: @ModuleResult = @*items.get_ptr(i)
+        if i > 0
+            put(@&buf, ",")
+        put(@&buf, "\n    ")
+        put_module(@&buf, result)
+        match result.outcome
+            Pass =>
+                pass_count += 1
+            Skip =>
+                skip_count += 1
+            _ =>
+                fail_count += 1
+    put(@&buf, "\n  ],\n  \"totals\": {\"pass\": ")
+    put_number(@&buf, pass_count)
+    put(@&buf, ", \"fail\": ")
+    put_number(@&buf, fail_count)
+    put(@&buf, ", \"skip\": ")
+    put_number(@&buf, skip_count)
+    put(@&buf, ", \"total\": ")
+    put_number(@&buf, results.len())
+    put(@&buf, "}\n}\n")
+    string_from_bytes(span_from_vec<u8>(@buf))
+
+# One module from a previous run.
+pub struct BaselineEntry
+    module: String
+    outcome: String
+
+# Read a previous run's JSON into `into`. False when the document is not a
+# results report; the entries read before the failure stay in `into`.
+pub fn parse_baseline(text: StrView, into: @&Vec<BaselineEntry>) -> bool
+    let root: Json = match json_parse(text)
+        Ok(j) => j
+        Err(_) => return false
+    let modules: @Json = match root.get_field("modules")
+        Some(m) => m
+        None => return false
+    let items = modules.items()
+    for i in 0..items.len
+        let item: @Json = @*items.get_ptr(i)
+        let name: StrView = match item.get_field("module")
+            Some(v) => match v.get_string()
+                Some(s) => s
+                None => return false
+            None => return false
+        let outcome: StrView = match item.get_field("outcome")
+            Some(v) => match v.get_string()
+                Some(s) => s
+                None => return false
+            None => return false
+        into.push(BaselineEntry { module: string_from(name), outcome: string_from(outcome) })
+    true
+
+# What changed for one module between two runs.
+pub enum ChangeKind
+    Regression
+    Fix
+    Shifted
+    Gone
+    New
+
+impl ChangeKind
+    # The change's word in the report.
+    pub fn name(self: @ChangeKind) -> StrView
+        match self
+            Regression => "regression"
+            Fix => "fix"
+            Shifted => "shifted"
+            Gone => "gone"
+            New => "new"
+
+# One module's change.
+pub struct OutcomeChange
+    module: String
+    was: String
+    now: String
+    kind: ChangeKind
+
+# True for an outcome that fails the interpreter under test.
+fn bad_outcome(name: StrView) -> bool
+    name.eq("fail") or name.eq("crash") or name.eq("timeout")
+
+fn change_between(was: StrView, now: StrView) -> ChangeKind
+    let was_bad: bool = bad_outcome(was)
+    let now_bad: bool = bad_outcome(now)
+    if not was_bad and now_bad
+        return ChangeKind.Regression
+    if was_bad and not now_bad
+        return ChangeKind.Fix
+    ChangeKind.Shifted
+
+fn find_baseline(previous: [BaselineEntry], module: StrView) -> Option<@BaselineEntry>
+    for i in 0..previous.len
+        let entry: @BaselineEntry = @*previous.get_ptr(i)
+        if entry.module.as_view().eq(module)
+            return Some(entry)
+    None
+
+# The changes from `previous` to `current`, in current-run order then the
+# modules the previous run had that this one did not.
+pub fn diff_outcomes(
+    previous: @Vec<BaselineEntry>,
+    current: @Vec<ModuleResult>,
+) -> Vec<OutcomeChange>
+    let previous_items: Span<BaselineEntry> = span_from_vec<BaselineEntry>(previous)
+    let current_items: Span<ModuleResult> = span_from_vec<ModuleResult>(current)
+    var changes: Vec<OutcomeChange> = vec_new<OutcomeChange>()
+    for i in 0..current_items.len
+        let result: @ModuleResult = @*current_items.get_ptr(i)
+        let now: StrView = result.outcome.name()
+        var previous_index: i64 = -1
+        for k in 0..previous_items.len
+            let candidate: @BaselineEntry = @*previous_items.get_ptr(k)
+            if candidate.module.as_view().eq(result.module.as_view())
+                previous_index = k
+        if previous_index < 0
+            changes.push(OutcomeChange {
+                module: String.from(result.module.as_view()),
+                was: String.from(""),
+                now: String.from(now),
+                kind: ChangeKind.New,
+            })
+        else
+            let entry: @BaselineEntry = @*previous_items.get_ptr(previous_index)
+            if not entry.outcome.as_view().eq(now)
+                changes.push(OutcomeChange {
+                    module: String.from(result.module.as_view()),
+                    was: String.from(entry.outcome.as_view()),
+                    now: String.from(now),
+                    kind: change_between(entry.outcome.as_view(), now),
+                })
+    for i in 0..previous_items.len
+        let entry: @BaselineEntry = @*previous_items.get_ptr(i)
+        var found: bool = false
+        for j in 0..current_items.len
+            let result: @ModuleResult = @*current_items.get_ptr(j)
+            if result.module.as_view().eq(entry.module.as_view())
+                found = true
+        if not found
+            changes.push(OutcomeChange {
+                module: String.from(entry.module.as_view()),
+                was: String.from(entry.outcome.as_view()),
+                now: String.from(""),
+                kind: ChangeKind.Gone,
+            })
+    changes
