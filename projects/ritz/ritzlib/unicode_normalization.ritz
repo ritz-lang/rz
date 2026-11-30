@@ -1,0 +1,323 @@
+# ritzlib/unicode_normalization.ritz - Unicode normalization: NFC, NFD, NFKC, NFKD.
+#
+# Unicode Standard Annex #15, over the same pinned UCD version as
+# ritzlib.unicode (16.0.0). `normalize` takes borrowed text and returns an
+# owned `String`; `is_normalized` reads the text in one pass and allocates
+# nothing, using the Quick_Check tables to reject a string as soon as a code
+# point cannot be part of normalized text.
+#
+# Text that is not well-formed UTF-8 passes through unchanged: ritzlib.utf8
+# reports each malformed byte as the surrogateescape code point 0xDC00 + the
+# byte, and the writer here turns that back into the byte it came from.
+#
+# Hangul is decomposed and composed algorithmically, as UAX #15 requires; the
+# generated tables do not list its syllables.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.string { String, string_with_cap }
+import ritzlib.strview { StrView }
+import ritzlib.unicode_tables
+import ritzlib.utf8 { Utf8Unit, utf8_unit_at }
+
+# The four normalization forms of UAX #15. `Nfc` and `Nfd` are canonical;
+# `Nfkc` and `Nfkd` apply the compatibility decompositions too.
+pub enum NormalizationForm
+    Nfc
+    Nfd
+    Nfkc
+    Nfkd
+
+# A code point's Quick_Check value in one form (UAX #15 §9). Only `No` and
+# `Maybe` are stored in the tables; Yes is their absence.
+enum QuickCheck
+    Yes
+    No
+    Maybe
+
+# Hangul syllable composition, UAX #15 §3.12.
+const S_BASE: u32 = 0xAC00
+const L_BASE: u32 = 0x1100
+const V_BASE: u32 = 0x1161
+const T_BASE: u32 = 0x11A7
+const L_COUNT: u32 = 19
+const V_COUNT: u32 = 21
+const T_COUNT: u32 = 28
+const N_COUNT: u32 = 588
+const S_COUNT: u32 = 11172
+
+# The blocking class that stops the first character composing with a later
+# one when the string starts with a combining mark (UAX #15 §5.7).
+const BLOCKED_START: u32 = 256
+
+# True when `form` applies the compatibility decompositions.
+fn is_compatibility_form(form: NormalizationForm) -> bool
+    match form
+        Nfc | Nfd => false
+        Nfkc | Nfkd => true
+
+# True when `form` recomposes after decomposing and ordering.
+fn is_composing_form(form: NormalizationForm) -> bool
+    match form
+        Nfc | Nfkc => true
+        Nfd | Nfkd => false
+
+# True when `cp` lies in one of the ascending, disjoint `ranges`.
+fn in_ranges(ranges: [Range], cp: u32) -> bool
+    var lo: i64 = 0
+    var hi: i64 = ranges.len - 1
+    var found: i64 = -1
+    while lo <= hi
+        let mid: i64 = lo + (hi - lo) / 2
+        if ranges[mid].start <= cp
+            found = mid
+            lo = mid + 1
+        else
+            hi = mid - 1
+    if found < 0
+        return false
+    cp <= ranges[found].end
+
+# The canonical combining class of `cp`; 0 when it has none.
+fn find_ccc(cp: u32) -> u8
+    let entries: [CccEntry] = @CCC_ENTRIES
+    var lo: i64 = 0
+    var hi: i64 = entries.len - 1
+    while lo <= hi
+        let mid: i64 = lo + (hi - lo) / 2
+        let entry: CccEntry = entries[mid]
+        if entry.cp == cp
+            return entry.ccc
+        if entry.cp < cp
+            lo = mid + 1
+        else
+            hi = mid - 1
+    0
+
+# The decomposition entry for `cp`, whose entries are sorted by code point.
+fn find_decomposition(cp: u32) -> Option<DecompEntry>
+    let entries: [DecompEntry] = @DECOMP_ENTRIES
+    var lo: i64 = 0
+    var hi: i64 = entries.len - 1
+    while lo <= hi
+        let mid: i64 = lo + (hi - lo) / 2
+        let entry: DecompEntry = entries[mid]
+        if entry.cp == cp
+            return Some(entry)
+        if entry.cp < cp
+            lo = mid + 1
+        else
+            hi = mid - 1
+    None
+
+# The composition of `first` and `second`, whose canonical pairs are sorted
+# by (first, second); None when the pair has none.
+fn find_composition(first: u32, second: u32) -> Option<u32>
+    let entries: [ComposeEntry] = @COMPOSE_ENTRIES
+    var lo: i64 = 0
+    var hi: i64 = entries.len - 1
+    while lo <= hi
+        let mid: i64 = lo + (hi - lo) / 2
+        let entry: ComposeEntry = entries[mid]
+        if entry.first == first and entry.second == second
+            return Some(entry.composite)
+        if entry.first < first or (entry.first == first and entry.second < second)
+            lo = mid + 1
+        else
+            hi = mid - 1
+    None
+
+# The canonical composition of `first` and `second`, including the Hangul
+# syllable algorithms, or None.
+fn compose(first: u32, second: u32) -> Option<u32>
+    if first >= L_BASE and first < L_BASE + L_COUNT
+        if second >= V_BASE and second < V_BASE + V_COUNT
+            return Some(S_BASE + (first - L_BASE) * N_COUNT + (second - V_BASE) * T_COUNT)
+    if first >= S_BASE and first < S_BASE + S_COUNT
+        if (first - S_BASE) % T_COUNT == 0 and second > T_BASE and second < T_BASE + T_COUNT
+            return Some(first + (second - T_BASE))
+    find_composition(first, second)
+
+# The Quick_Check value of `cp` in `form` (UAX #15 §9). A code point that is
+# in neither generated list is Yes.
+fn quick_check_code_point(cp: u32, form: NormalizationForm) -> QuickCheck
+    match form
+        Nfc =>
+            if in_ranges(@NFC_NO, cp)
+                QuickCheck.No
+            else if in_ranges(@NFC_MAYBE, cp)
+                QuickCheck.Maybe
+            else
+                QuickCheck.Yes
+        Nfd =>
+            if in_ranges(@NFD_NO, cp) then QuickCheck.No else QuickCheck.Yes
+        Nfkc =>
+            if in_ranges(@NFKC_NO, cp)
+                QuickCheck.No
+            else if in_ranges(@NFKC_MAYBE, cp)
+                QuickCheck.Maybe
+            else
+                QuickCheck.Yes
+        Nfkd =>
+            if in_ranges(@NFKD_NO, cp) then QuickCheck.No else QuickCheck.Yes
+
+# Append the full decomposition of `cp` to `out`. `compat` also applies the
+# compatibility mappings, for NFKC and NFKD.
+fn decompose_into(out: @&Vec<u32>, cp: u32, compat: bool)
+    if cp >= S_BASE and cp < S_BASE + S_COUNT
+        let index: u32 = cp - S_BASE
+        out.push(L_BASE + index / N_COUNT)
+        out.push(V_BASE + (index % N_COUNT) / T_COUNT)
+        let trail: u32 = T_BASE + index % T_COUNT
+        if trail != T_BASE
+            out.push(trail)
+        return
+    match find_decomposition(cp)
+        Some(entry) =>
+            if compat or not entry.compat
+                let points: [u32] = @DECOMP_POINTS
+                for i in 0..(entry.len as i64)
+                    decompose_into(out, points[entry.offset as i64 + i], compat)
+                return
+        None => pass
+    out.push(cp)
+
+# Put each run of non-starters into canonical order: a stable insertion sort
+# by combining class, where a starter (class 0) never moves.
+fn canonical_order(items: @&Vec<u32>)
+    var i: i64 = 1
+    while i < items.len
+        let cp: u32 = items[i]
+        let cc: u8 = find_ccc(cp)
+        if cc != 0
+            var j: i64 = i
+            while j > 0
+                if find_ccc(items[j - 1]) <= cc
+                    break
+                items[j] = items[j - 1]
+                j -= 1
+            items[j] = cp
+        i += 1
+
+# Recompose in place, following UAX #15's canonical composition algorithm.
+fn compose_in_place(items: @&Vec<u32>)
+    if items.len == 0
+        return
+    var starter_pos: i64 = 0
+    var starter: u32 = items[0]
+    var comp_pos: i64 = 1
+    var last_class: u32 = find_ccc(starter) as u32
+    if last_class != 0
+        last_class = BLOCKED_START
+    var i: i64 = 1
+    while i < items.len
+        let ch: u32 = items[i]
+        let ch_class: u32 = find_ccc(ch) as u32
+        var composed: bool = false
+        if last_class < ch_class or last_class == 0
+            match compose(starter, ch)
+                Some(composite) =>
+                    items[starter_pos] = composite
+                    starter = composite
+                    composed = true
+                None => pass
+        if not composed
+            if ch_class == 0
+                starter_pos = comp_pos
+                starter = ch
+            last_class = ch_class
+            items[comp_pos] = ch
+            comp_pos += 1
+        i += 1
+    items.truncate(comp_pos)
+
+# Append `cp` as UTF-8. A surrogateescape code point (0xDC80..0xDCFF, which
+# ritzlib.utf8 reports for a lone malformed byte) is written back as that
+# byte, so malformed input survives a round trip unchanged.
+fn push_code_point(out: @&String, cp: u32)
+    if cp < 0x80
+        out.push(cp as u8)
+    else if cp >= 0xDC80 and cp <= 0xDCFF
+        out.push((cp - 0xDC00) as u8)
+    else if cp < 0x800
+        out.push(0xC0 | ((cp >> 6) as u8))
+        out.push(0x80 | ((cp & 0x3F) as u8))
+    else if cp < 0x10000
+        out.push(0xE0 | ((cp >> 12) as u8))
+        out.push(0x80 | (((cp >> 6) & 0x3F) as u8))
+        out.push(0x80 | ((cp & 0x3F) as u8))
+    else
+        out.push(0xF0 | ((cp >> 18) as u8))
+        out.push(0x80 | (((cp >> 12) & 0x3F) as u8))
+        out.push(0x80 | (((cp >> 6) & 0x3F) as u8))
+        out.push(0x80 | ((cp & 0x3F) as u8))
+
+# `text` in normalization `form`. Borrows `text`; the result is owned.
+pub fn normalize(text: StrView, form: NormalizationForm) -> String
+    let compat: bool = is_compatibility_form(form)
+    var items: Vec<u32> = vec_new<u32>()
+    let bytes: [u8] = text.as_bytes()
+    var i: i64 = 0
+    while i < bytes.len
+        let unit: Utf8Unit = utf8_unit_at(bytes, i)
+        decompose_into(@&items, unit.cp, compat)
+        i += unit.len
+    canonical_order(@&items)
+    if is_composing_form(form)
+        compose_in_place(@&items)
+    var out: String = string_with_cap(text.len)
+    for cp in items
+        push_code_point(@&out, cp)
+    out
+
+# `text` in NFC, the form most text wants. Borrows `text`; the result is owned.
+pub fn nfc(text: StrView) -> String
+    normalize(text, NormalizationForm.Nfc)
+
+# `text` in NFD, its canonical decomposition.
+pub fn nfd(text: StrView) -> String
+    normalize(text, NormalizationForm.Nfd)
+
+# `text` in NFKC, compatibility-composed.
+pub fn nfkc(text: StrView) -> String
+    normalize(text, NormalizationForm.Nfkc)
+
+# `text` in NFKD, its compatibility decomposition.
+pub fn nfkd(text: StrView) -> String
+    normalize(text, NormalizationForm.Nfkd)
+
+# True when `text` is already in normalization `form`. Reads `text` in one
+# pass and allocates nothing.
+pub fn is_normalized(text: StrView, form: NormalizationForm) -> bool
+    let bytes: [u8] = text.as_bytes()
+    if bytes.len == 0
+        return true
+    let composing: bool = is_composing_form(form)
+    let opening: Utf8Unit = utf8_unit_at(bytes, 0)
+    if quick_check_code_point(opening.cp, form) == QuickCheck.No
+        return false
+    var starter: u32 = opening.cp
+    let opening_ccc: u32 = find_ccc(opening.cp) as u32
+    var prev_ccc: u32 = opening_ccc
+    var last_class: u32 = if opening_ccc != 0 then BLOCKED_START else 0
+    var i: i64 = opening.len
+    while i < bytes.len
+        let unit: Utf8Unit = utf8_unit_at(bytes, i)
+        let cp: u32 = unit.cp
+        let check: QuickCheck = quick_check_code_point(cp, form)
+        if check == QuickCheck.No
+            return false
+        let cc: u32 = find_ccc(cp) as u32
+        if cc != 0 and prev_ccc > cc
+            return false
+        if composing and check == QuickCheck.Maybe
+            if last_class < cc or last_class == 0
+                match compose(starter, cp)
+                    Some(_) => return false
+                    None => pass
+        if cc == 0
+            starter = cp
+        last_class = cc
+        prev_ccc = cc
+        i += unit.len
+    true

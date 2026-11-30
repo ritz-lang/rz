@@ -1,0 +1,245 @@
+# test_unicode_normalization.ritz - NFC, NFD, NFKC and NFKD.
+#
+# Spot cases pin the algorithms UAX #15 defines (decomposition, canonical
+# ordering, composition, compatibility mappings and Hangul). The exhaustive
+# test reads ucd/16.0.0/NormalizationTest.txt and checks every line's five
+# columns against the conformance relations.
+
+import ritzlib.fs { read_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.unicode_normalization {
+    NormalizationForm, is_normalized, normalize, nfc, nfd, nfkc, nfkd
+}
+import ritzlib.utf8 { Utf8Unit, utf8_unit_at }
+
+# Append `cp` as UTF-8. Test-local so the expected text does not depend on the
+# module under test's writer.
+fn push_utf8(out: @&String, cp: u32)
+    if cp < 0x80
+        out.push(cp as u8)
+    else if cp < 0x800
+        out.push(0xC0 | ((cp >> 6) as u8))
+        out.push(0x80 | ((cp & 0x3F) as u8))
+    else if cp < 0x10000
+        out.push(0xE0 | ((cp >> 12) as u8))
+        out.push(0x80 | (((cp >> 6) & 0x3F) as u8))
+        out.push(0x80 | ((cp & 0x3F) as u8))
+    else
+        out.push(0xF0 | ((cp >> 18) as u8))
+        out.push(0x80 | (((cp >> 12) & 0x3F) as u8))
+        out.push(0x80 | (((cp >> 6) & 0x3F) as u8))
+        out.push(0x80 | ((cp & 0x3F) as u8))
+
+# The text of one, two or three code points.
+fn text1(a: u32) -> String
+    var out: String = string_new()
+    push_utf8(@&out, a)
+    out
+
+fn text2(a: u32, b: u32) -> String
+    var out: String = string_new()
+    push_utf8(@&out, a)
+    push_utf8(@&out, b)
+    out
+
+fn text3(a: u32, b: u32, c: u32) -> String
+    var out: String = string_new()
+    push_utf8(@&out, a)
+    push_utf8(@&out, b)
+    push_utf8(@&out, c)
+    out
+
+# True when `actual` is `expected`. Takes the owned result by value so a
+# normalization call can be compared without naming it.
+fn same(expected: StrView, actual: String) -> bool
+    actual.eq(expected)
+
+fn hex_value(text: StrView) -> Option<u32>
+    let body: StrView = text.trim()
+    if body.len == 0
+        return None
+    var value: u32 = 0
+    for c in body
+        var digit: u32 = 0
+        if c >= '0' and c <= '9'
+            digit = (c - '0') as u32
+        else if c >= 'a' and c <= 'f'
+            digit = (c - 'a' + 10) as u32
+        else if c >= 'A' and c <= 'F'
+            digit = (c - 'A' + 10) as u32
+        else
+            return None
+        value = value * 16 + digit
+    Some(value)
+
+# Field `n` of a `;`-separated line, or None when the line has fewer.
+fn field(line: StrView, n: i64) -> Option<StrView>
+    var start: i64 = 0
+    var idx: i64 = 0
+    var i: i64 = 0
+    while i < line.len
+        if line.get(i) == ';'
+            if idx == n
+                return Some(line.slice(start, i))
+            idx += 1
+            start = i + 1
+        i += 1
+    if idx == n
+        Some(line.slice(start, line.len))
+    else
+        None
+
+# The string one NormalizationTest.txt hex field names. Fails the calling test
+# on text that is not a space-separated list of hex code points.
+[[test_helper]]
+fn field_text(line: StrView, n: i64) -> String
+    var out: String = string_new()
+    let raw: StrView = match field(line, n)
+        Some(text) => text
+        None => return out
+    var rest: StrView = raw.trim()
+    while rest.len > 0
+        let space: i64 = rest.find_byte(' ')
+        let token: StrView = if space >= rest.len then rest else rest.take(space)
+        let value: u32 = match hex_value(token)
+            Some(cp) => cp
+            None =>
+                assert false, "a NormalizationTest field is hex code points"
+                0
+        push_utf8(@&out, value)
+        if space >= rest.len
+            break
+        rest = rest.skip(space + 1).trim_start()
+    out
+
+# A NormalizationTest test line without its `#` comment, or None for a blank
+# line or an `@Part` header.
+fn content_line(raw: StrView) -> Option<StrView>
+    let hash: i64 = raw.find_byte('#')
+    let body: StrView = if hash >= raw.len then raw else raw.take(hash)
+    let line: StrView = body.trim()
+    if line.len == 0 or line.get(0) == '@'
+        return None
+    Some(line)
+
+[[test]]
+fn test_nfd_decomposes_and_nfc_recomposes() -> i32
+    let precomposed: String = text1(0xE9)
+    let decomposed: String = text2(0x65, 0x301)
+    assert same(decomposed.as_view(), nfd(precomposed.as_view())), "e acute decomposes"
+    assert same(precomposed.as_view(), nfc(decomposed.as_view())), "and recomposes"
+    0
+
+[[test]]
+fn test_nfd_orders_combining_marks() -> i32
+    let unordered: String = text3(0x41, 0x301, 0x323)
+    let ordered: String = text3(0x41, 0x323, 0x301)
+    assert same(ordered.as_view(), nfd(unordered.as_view())), "class 220 before 230"
+    0
+
+[[test]]
+fn test_nfc_composes_a_starter_and_a_mark() -> i32
+    let pair: String = text2(0x41, 0x301)
+    let composed: String = text1(0xC1)
+    assert same(composed.as_view(), nfc(pair.as_view())), "A + acute composes"
+    0
+
+[[test]]
+fn test_compatibility_forms_decompose_where_canonical_does_not() -> i32
+    let circled: String = text1(0x2460)
+    let one: String = text1(0x31)
+    assert same(one.as_view(), nfkd(circled.as_view())), "circled one is one"
+    assert same(one.as_view(), nfkc(circled.as_view())), "and NFKC composes to one"
+    assert same(circled.as_view(), nfc(circled.as_view())), "NFC leaves it alone"
+    assert same(circled.as_view(), nfd(circled.as_view())), "and NFD"
+    0
+
+[[test]]
+fn test_hangul_decomposes_and_recomposes() -> i32
+    let ga: String = text1(0xAC00)
+    let jamo: String = text2(0x1100, 0x1161)
+    let gag: String = text1(0xAC01)
+    let gag_jamo: String = text3(0x1100, 0x1161, 0x11A8)
+    assert same(jamo.as_view(), nfd(ga.as_view())), "GA is L + V"
+    assert same(gag_jamo.as_view(), nfd(gag.as_view())), "GAG adds a trailing jamo"
+    assert same(ga.as_view(), nfc(jamo.as_view())), "and recomposes"
+    assert same(gag.as_view(), nfc(gag_jamo.as_view())), "including the trailing jamo"
+    0
+
+[[test]]
+fn test_is_normalized_reports_each_form() -> i32
+    let precomposed: String = text1(0xE9)
+    let decomposed: String = text2(0x65, 0x301)
+    assert is_normalized(precomposed.as_view(), NormalizationForm.Nfc), "already NFC"
+    assert not is_normalized(decomposed.as_view(), NormalizationForm.Nfc), "not NFC"
+    assert is_normalized(decomposed.as_view(), NormalizationForm.Nfd), "already NFD"
+    assert not is_normalized(precomposed.as_view(), NormalizationForm.Nfd), "not NFD"
+    assert is_normalized("plain ascii", NormalizationForm.Nfc), "ASCII is stable"
+    assert is_normalized("", NormalizationForm.Nfkd), "the empty string is stable"
+    0
+
+[[test]]
+fn test_is_normalized_sees_canonical_disorder() -> i32
+    let unordered: String = text3(0x41, 0x301, 0x323)
+    assert not is_normalized(unordered.as_view(), NormalizationForm.Nfd), "wrong order"
+    assert not is_normalized(unordered.as_view(), NormalizationForm.Nfc), "and not NFC"
+    0
+
+[[test]]
+fn test_malformed_bytes_survive_unchanged() -> i32
+    var bytes: String = string_new()
+    bytes.push(0x41)
+    bytes.push(0xFF)
+    bytes.push(0x42)
+    assert same(bytes.as_view(), nfc(bytes.as_view())), "NFC passes a bad byte through"
+    assert same(bytes.as_view(), nfd(bytes.as_view())), "so does NFD"
+    assert same(bytes.as_view(), nfkc(bytes.as_view())), "and NFKC"
+    assert is_normalized(bytes.as_view(), NormalizationForm.Nfc), "it is already NFC"
+    0
+
+[[test]]
+fn test_normalization_test_txt_conformance() -> i32
+    let text: String = match read_file("../../ucd/16.0.0/NormalizationTest.txt")
+        Ok(t) => t
+        Err(_) => return 1
+    var at: i64 = 0
+    var checked: i64 = 0
+    while at < text.len()
+        let rest: StrView = text.as_view().skip(at)
+        let nl: i64 = rest.find_byte('\n')
+        let raw: StrView = if nl >= rest.len then rest else rest.take(nl)
+        at = if nl >= rest.len then text.len() else at + nl + 1
+        let line: StrView = match content_line(raw)
+            Some(l) => l
+            None => continue
+        let c1: String = field_text(line, 0)
+        let c2: String = field_text(line, 1)
+        let c3: String = field_text(line, 2)
+        let c4: String = field_text(line, 3)
+        let c5: String = field_text(line, 4)
+        assert same(c2.as_view(), nfc(c1.as_view())), "NFC(c1)=c2"
+        assert same(c2.as_view(), nfc(c2.as_view())), "NFC(c2)=c2"
+        assert same(c2.as_view(), nfc(c3.as_view())), "NFC(c3)=c2"
+        assert same(c4.as_view(), nfc(c4.as_view())), "NFC(c4)=c4"
+        assert same(c4.as_view(), nfc(c5.as_view())), "NFC(c5)=c4"
+        assert same(c3.as_view(), nfd(c1.as_view())), "NFD(c1)=c3"
+        assert same(c3.as_view(), nfd(c2.as_view())), "NFD(c2)=c3"
+        assert same(c3.as_view(), nfd(c3.as_view())), "NFD(c3)=c3"
+        assert same(c5.as_view(), nfd(c4.as_view())), "NFD(c4)=c5"
+        assert same(c5.as_view(), nfd(c5.as_view())), "NFD(c5)=c5"
+        assert same(c4.as_view(), nfkc(c1.as_view())), "NFKC(c1)=c4"
+        assert same(c4.as_view(), nfkc(c2.as_view())), "NFKC(c2)=c4"
+        assert same(c4.as_view(), nfkc(c3.as_view())), "NFKC(c3)=c4"
+        assert same(c4.as_view(), nfkc(c4.as_view())), "NFKC(c4)=c4"
+        assert same(c4.as_view(), nfkc(c5.as_view())), "NFKC(c5)=c4"
+        assert same(c5.as_view(), nfkd(c1.as_view())), "NFKD(c1)=c5"
+        assert same(c5.as_view(), nfkd(c2.as_view())), "NFKD(c2)=c5"
+        assert same(c5.as_view(), nfkd(c3.as_view())), "NFKD(c3)=c5"
+        assert same(c5.as_view(), nfkd(c4.as_view())), "NFKD(c4)=c5"
+        assert same(c5.as_view(), nfkd(c5.as_view())), "NFKD(c5)=c5"
+        checked += 1
+    assert checked > 19000, "every data line of the conformance file ran"
+    0
