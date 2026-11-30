@@ -1,20 +1,25 @@
 # lib/fetch.ritz - the part of grab that moves bytes.
 #
 # `exchange` is one request and response over any `http.stream.Stream`, so a
-# test drives it with canned bytes and the same code runs over a socket.
-# `fetch` is the redirect loop: it resolves the URL, opens a TCP connection,
-# exchanges one message, and either follows a Location on a fresh connection
-# or returns the decoded body. Resolution is getaddrinfo-free: an IP-literal
-# host is used as it is; a reg-name has no resolver on Linux yet, so it is a
-# clean Resolve error, never a crash.
+# test drives it with canned bytes and the same code runs over a socket. A
+# Wire names the method, body and range that request carries; a 206 is held
+# to its Content-Range and a 416 is its own failure. `fetch` is the redirect
+# loop: it reads a -T upload, plans a -C continuation from the local file,
+# resolves the URL, opens a TCP connection, exchanges one message, and
+# either follows a Location on a fresh connection or returns the decoded
+# body. Resolution is getaddrinfo-free: an IP-literal host is used as it is;
+# a reg-name has no resolver on Linux yet, so it is a clean Resolve error,
+# never a crash.
 
 import ritzlib.errno { Errno }
 import ritzlib.fd { fd_stderr }
+import ritzlib.fs { read_file }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.instant { Instant }
 import ritzlib.io { eprints }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
+import ritzlib.span { Span }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.tty { is_terminal }
@@ -27,12 +32,15 @@ import http.message { HttpError, Method, Request, Response }
 import http.stream { Stream, StreamError, TcpStream }
 
 import lib.exit { ExitCode }
-import lib.options { Header, Options }
+import lib.options { BodyKind, Header, Options }
 import lib.output { meter_enabled, render_progress }
 import lib.protocol {
-    decode_content, describe_encoding_error, host_header, redirect_method,
-    redirect_status, render_head, request_target,
+    ContentRange, RangeError, RangeSpec, decode_content,
+    describe_encoding_error, host_header, if_range_value,
+    parse_content_range, redirect_method, redirect_status, render_head,
+    request_target,
 }
+import lib.resume { Plan, plan }
 
 # How often the meter redraws while a body downloads, in milliseconds.
 const PROGRESS_INTERVAL_MS: i64 = 200
@@ -53,6 +61,9 @@ pub enum FetchError
     TooLarge(i64)                  # the body is over the named byte cap
     HttpStatus(u16)                # --fail saw a 4xx or 5xx
     Decode(String)                 # the body did not undo its Content-Encoding
+    BadContentRange(String)        # a 206 whose Content-Range is not what we asked
+    RangeNotSatisfiable            # 416: the server cannot give that range
+    LocalFile(String)              # -T or -C could not read the local file
 
 impl FetchError
     # One line for stderr.
@@ -116,6 +127,16 @@ impl FetchError
                 var out: String = string_from("content decoding failed: ")
                 out.push_str(why.as_view())
                 out
+            BadContentRange(why) =>
+                var out: String = string_from("bad Content-Range: ")
+                out.push_str(why.as_view())
+                out
+            RangeNotSatisfiable =>
+                string_from("the server cannot satisfy the requested range (416)")
+            LocalFile(why) =>
+                var out: String = string_from("local file: ")
+                out.push_str(why.as_view())
+                out
 
     # The exit code this failure maps to. A read or connect cut short by
     # --max-time is TimedOut: a blocking socket read stopped by SO_RCVTIMEO
@@ -137,11 +158,23 @@ impl FetchError
             TooLarge(_) => ExitCode.Protocol
             HttpStatus(_) => ExitCode.HttpStatus
             Decode(_) => ExitCode.Protocol
+            BadContentRange(_) => ExitCode.Protocol
+            RangeNotSatisfiable => ExitCode.Protocol
+            LocalFile(_) => ExitCode.Usage
 
 # Where to connect: an IPv4 literal and a port.
 struct ResolvedAddr
     host: String
     port: i32
+
+# One request's method, body and range. The body borrows the caller's bytes,
+# so the same Wire can be rebuilt for each redirect hop at no copy.
+pub struct Wire
+    method: Method
+    body: [u8]                  # read only when has_body is true
+    has_body: bool
+    range: Option<RangeSpec>    # the Range asked for, for 206/416 checking
+    if_range: Option<StrView>   # views the caller's formatted date
 
 # One request/response over `client`. A redirect returns before reading its
 # body, because the caller reconnects and the connection closes with the
@@ -157,9 +190,10 @@ pub enum Exchange
         content_disposition: Option<String>  # the header's value, if any
         retry_after: Option<String>          # the header's value, if any
 
-# The result of a whole fetch: the last response and the URL it came from.
-# The headers grab acts on after a reply are lifted out here so the retry
-# and output code need not re-parse the head text.
+# The result of a whole fetch: the last response, the URL it came from, and
+# the continuation a -C download planned before the first request. The
+# headers grab acts on after a reply are lifted out here so the retry and
+# output code need not re-parse the head text.
 pub struct Fetched
     status: u16
     head: String
@@ -167,6 +201,8 @@ pub struct Fetched
     final_url: Url
     content_disposition: Option<String>
     retry_after: Option<String>
+    resume: Option<Plan>           # None unless -C/--continue-at
+    range_ignored: bool            # a range was asked for but the reply was 200
 
 impl Fetched
     # The final reply's Content-Disposition value, or None. The view borrows
@@ -184,14 +220,16 @@ impl Fetched
 
 # One request/response over `client`, which it consumes (the connection is
 # one exchange long). `opts.verbose` prints the request and response heads
-# to stderr as they go.
+# to stderr as they go. A range reply is checked against what the Wire asked
+# for: 416 is its own error, and a 206 must carry a Content-Range that names
+# the first byte requested and exactly the bytes that followed.
 pub fn exchange<S: Stream>(
-    client: Client<S>,
+    client: @&Client<S>,
     url: @Url,
-    method: Method,
+    wire: Wire,
     opts: @Options
 ) -> Result<Exchange, FetchError>
-    let request: Request = build_request(url, method, opts)
+    let request: Request = build_request(url, wire, opts)
     let request_head: String = request.serialize()
     if opts.verbose
         eprints(request_head.as_view())
@@ -207,6 +245,8 @@ pub fn exchange<S: Stream>(
     )
     if opts.verbose
         eprints(head.as_view())
+    if wire.range.is_some() and status == 416
+        return Err(FetchError.RangeNotSatisfiable)
     let location: Option<String> = match response.header("location")
         Some(text) =>
             if text.is_empty()
@@ -252,6 +292,11 @@ pub fn exchange<S: Stream>(
     let decoded: Vec<u8> = match decode_content(coding_view, body)
         Ok(value) => value
         Err(why) => return Err(FetchError.Decode(describe_encoding_error(why)))
+    match wire.range
+        Some(spec) =>
+            if status == 206
+                check_content_range(spec, @response, decoded.len())?
+        None => pass
     Ok(Exchange.Reply {
         status: status,
         head: head,
@@ -260,14 +305,96 @@ pub fn exchange<S: Stream>(
         retry_after: retry_after,
     })
 
+# Refuse a 206 whose Content-Range does not name the range the request made:
+# the first byte must match (except for a suffix, whose start the server
+# chooses), and the field must name exactly the bytes that arrived.
+fn check_content_range(
+    spec: RangeSpec,
+    response: @Response,
+    body_len: i64
+) -> Result<(), FetchError>
+    let text: StrView = match response.header("content-range")
+        Some(field) => field
+        None => return Err(FetchError.BadContentRange(
+            string_from("a 206 has no Content-Range field")
+        ))
+    let got: ContentRange = match parse_content_range(text)
+        Ok(value) => value
+        Err(why) => return Err(FetchError.BadContentRange(why.describe()))
+    match spec.first_byte()
+        Some(start) =>
+            if got.start != start
+                return Err(FetchError.BadContentRange(content_range_mismatch(@got, start)))
+        None => pass
+    # Compare the span without adding one: a hostile end of i64 max would
+    # overflow the length and stop the program. end >= start >= 0 here.
+    if got.end - got.start != body_len - 1
+        return Err(FetchError.BadContentRange(
+            string_from("the Content-Range length does not match the body")
+        ))
+    Ok(())
+
+# Why a Content-Range does not cover the bytes that arrived.
+fn content_range_mismatch(got: @ContentRange, wanted_start: i64) -> String
+    let start: i64 = got.start
+    let end: i64 = got.end
+    var out: String = string_new()
+    format_into(@&out, "bytes {start}-{end} do not start at {wanted_start}")
+    out
+
+# The If-Range date a local file's mtime gives, or None when there is no file
+# or the instant cannot be written as an HTTP date.
+fn if_range_for(mtime: Option<i64>) -> Option<String>
+    match mtime
+        Some(seconds) => if_range_value(seconds)
+        None => None
+
+# The bytes of a -T file. The caller owns the String and views it as the
+# request body.
+fn read_upload(path: StrView) -> Result<String, FetchError>
+    match read_file(path)
+        Ok(content) => Ok(content)
+        Err(why) =>
+            var out: String = string_new()
+            format_into(@&out, "cannot read '{path}': {why.message()}")
+            Err(FetchError.LocalFile(out))
+
 # Fetch `url_text`, following redirects up to `opts.max_redirects`. The
+# request carries the method, body and range `opts` names; a -C download
+# plans its offset from the local file before the first connection. The
 # final response's body is decoded; the URL it came from is in the result.
 pub fn fetch(url_text: StrView, opts: @Options) -> Result<Fetched, FetchError>
     let start: Url = match Url.parse(url_text)
         Ok(parsed) => parsed.normalise()
         Err(why) => return Err(FetchError.BadUrl(why.describe()))
+    var upload_text: String = string_new()
+    var payload: [u8] = opts.body.as_view().as_bytes()
+    var has_body: bool = opts.has_body()
+    match opts.upload
+        Some(path) =>
+            upload_text = read_upload(path)?
+            payload = upload_text.as_view().as_bytes()
+            has_body = true
+        None => pass
+    let resume: Option<Plan> = match plan(opts, @start)
+        Ok(planned) => planned
+        Err(why) => return Err(FetchError.LocalFile(why.describe()))
+    var range: Option<RangeSpec> = opts.range
+    var if_range_text: String = string_new()
+    var if_range: Option<StrView> = None
+    match @resume
+        Some(entry) =>
+            if entry.offset > 0 and range.is_none()
+                range = Some(RangeSpec.From(entry.offset))
+            match if_range_for(entry.mtime)
+                Some(value) =>
+                    if_range_text = value
+                    if_range = Some(if_range_text.as_view())
+                None => pass
+        None => pass
     var url: Url = start
-    var method: Method = if opts.head then Method.Head else Method.Get
+    var method: Method = opts.request_method()
+    var send_body: bool = has_body
     var redirects: i64 = 0
     loop
         let target: ResolvedAddr = resolve_host(@url)?
@@ -278,8 +405,15 @@ pub fn fetch(url_text: StrView, opts: @Options) -> Result<Fetched, FetchError>
                     Ok(_) => pass
                     Err(why) => return Err(FetchError.Connect(why))
             None => pass
-        let client: Client<TcpStream> = client_new(stream)
-        let result: Exchange = exchange(client, @url, method, opts)?
+        var client: Client<TcpStream> = client_new(stream)
+        let wire: Wire = Wire {
+            method: method,
+            body: payload,
+            has_body: send_body,
+            range: range,
+            if_range: if_range,
+        }
+        let result: Exchange = exchange(@&client, @url, wire, opts)?
         match result
             Exchange.Redirect { status, location } =>
                 redirects += 1
@@ -289,10 +423,14 @@ pub fn fetch(url_text: StrView, opts: @Options) -> Result<Fetched, FetchError>
                     Ok(joined) => joined.normalise()
                     Err(_) => return Err(FetchError.BadRedirect(location))
                 url = next
-                method = redirect_method(status, method)
+                let after: Method = redirect_method(status, method)
+                if after.code() != method.code()
+                    send_body = false
+                method = after
             Exchange.Reply { status, head, body, content_disposition, retry_after } =>
                 if opts.fail_on_status and status >= 400
                     return Err(FetchError.HttpStatus(status))
+                let ignored: bool = range.is_some() and status == 200
                 return Ok(Fetched {
                     status: status,
                     head: head,
@@ -300,6 +438,8 @@ pub fn fetch(url_text: StrView, opts: @Options) -> Result<Fetched, FetchError>
                     final_url: url,
                     content_disposition: content_disposition,
                     retry_after: retry_after,
+                    resume: resume,
+                    range_ignored: ignored,
                 })
 
 # The connect address for `url`: an IPv4 literal, or the error that says why
@@ -343,10 +483,11 @@ fn connect_stream(target: @ResolvedAddr, opts: @Options) -> Result<TcpStream, Fe
                 Err(why) => Err(FetchError.Connect(why))
 
 # The request for one exchange, with grab's defaults unless `-H` replaced
-# one of them.
-fn build_request(url: @Url, method: Method, opts: @Options) -> Request
+# one of them. The body decides Content-Length, which http's serializer adds;
+# the writer has no chunked upload, so a body is always length-framed.
+fn build_request(url: @Url, wire: Wire, opts: @Options) -> Request
     let target: String = request_target(url)
-    var request: Request = Request.new(method, target.as_view())
+    var request: Request = Request.new(wire.method, target.as_view())
     if not has_custom(opts, "Host")
         let host: String = host_header(url)
         request.add_header("Host", host.as_view())
@@ -356,10 +497,41 @@ fn build_request(url: @Url, method: Method, opts: @Options) -> Request
         request.add_header("Connection", "close")
     if opts.compressed and not has_custom(opts, "Accept-Encoding")
         request.add_header("Accept-Encoding", "gzip, deflate")
+    if wire.has_body
+        request.set_body(wire.body)
+        if wire.body.len == 0
+            request.add_header("Content-Length", "0")
+        add_default_body_headers(@&request, opts)
+    match wire.range
+        Some(spec) =>
+            if not has_custom(opts, "Range")
+                let field: String = spec.format()
+                request.add_header("Range", field.as_view())
+        None => pass
+    match wire.if_range
+        Some(value) =>
+            if not has_custom(opts, "If-Range")
+                request.add_header("If-Range", value)
+        None => pass
     for i in 0..opts.headers.len
         let field: Header = opts.headers.get(i)
         request.add_header(field.name, field.value)
     request
+
+# The Content-Type and Accept a body option implies, unless -H sets them.
+fn add_default_body_headers(request: @&Request, opts: @Options)
+    match opts.body_kind
+        BodyKind.Json =>
+            if not has_custom(opts, "Content-Type")
+                request.add_header("Content-Type", "application/json")
+            if not has_custom(opts, "Accept")
+                request.add_header("Accept", "application/json")
+        BodyKind.Upload =>
+            if not has_custom(opts, "Content-Type")
+                request.add_header("Content-Type", "application/octet-stream")
+        _ =>
+            if not has_custom(opts, "Content-Type")
+                request.add_header("Content-Type", "application/x-www-form-urlencoded")
 
 # Whether `-H` already names `name`, so grab does not send its own.
 fn has_custom(opts: @Options, name: StrView) -> bool
