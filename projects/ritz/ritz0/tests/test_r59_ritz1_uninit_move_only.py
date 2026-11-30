@@ -63,6 +63,18 @@ def _check(src: Path, out: Path, **kw) -> None:
     assert compile_file(str(src), str(out), check_ownership=True, **kw)
 
 
+def _is_raw_read_local(hit) -> bool:
+    """The raw read's cast-written locals: `ptr_read<T>`'s `var out: T` and
+    `Vec.drop_elements`'s `var gone: T`, each followed by a `memcpy(@x as
+    *u8, ..)` that makes the cast a whole write (LANGUAGE_SPEC §13.6). Both
+    are instantiated for every move-only T a Vec's drop releases, and are not
+    the ritz1-source sites this recount guards."""
+    file, _line, name = hit
+    base = Path(file).name
+    return ((base == "ptr.ritz" and name == "out")
+            or (base == "gvec.ritz" and name == "gone"))
+
+
 @pytest.mark.unit
 def test_hook_sees_an_uninitialised_move_only_var(tmp_path, uninit_move_only):
     """The control: the hook reports the R59 shape, and not a copy type."""
@@ -92,6 +104,7 @@ def test_hook_sees_an_uninitialised_move_only_var(tmp_path, uninit_move_only):
 
 
 def test_emit_module_builds_emitter_state_whole(tmp_path, uninit_move_only):
-    """emitter.ritz (with its imports) has no uninitialised move-only `var`."""
+    """emitter.ritz (with its imports) has no uninitialised move-only `var`,
+    beyond the raw read's cast-written local."""
     _check(EMITTER, tmp_path / "emitter.ll", no_runtime=True)
-    assert sorted(set(uninit_move_only)) == []
+    assert sorted(h for h in set(uninit_move_only) if not _is_raw_read_local(h)) == []

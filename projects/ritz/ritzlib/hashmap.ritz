@@ -381,8 +381,26 @@ struct HashMapEntry<K, V>
     value: V
     state: Slot
 
+# The map's open-addressed table: a Vec whose len is the table's capacity.
+# Every slot is initialised, but only a Full slot holds a value: an Empty or
+# Tomb slot owns nothing. The table owns the Vec and releases only those
+# entries, so the slot Vec must not drop the rest.
+struct SlotTable<K, V>
+    entries: Vec<HashMapEntry<K, V>>
+
+impl<K, V> Drop for SlotTable<K, V>
+    fn drop(self: @&SlotTable<K, V>)
+        let base: *HashMapEntry<K, V> = self.entries.as_ptr()
+        let n: i64 = self.entries.len
+        self.entries.len = 0
+        for i in 0..n
+            let e: *HashMapEntry<K, V> = base + i
+            if e.state == Slot.Full
+                let gone_key: K = ptr_read<K>(@e.key)
+                let gone_value: V = ptr_read<V>(@e.value)
+
 struct HashMap<K: Hash + Eq, V>
-    slots: Vec<HashMapEntry<K, V>>
+    slots: SlotTable<K, V>
     len: i64          # Full slots
     tombstones: i64   # Tomb slots
     seed: u64         # keyed SipHash-1-3's seed, fixed for the map's life
@@ -403,6 +421,13 @@ pub fn hashmap_random_seed() -> u64
             return seed
         tries += 1
     HASHMAP_FIXED_SEED
+
+# An empty map with no table at all: a blank value that owns nothing, for a
+# container that stores a placeholder in each free slot. Do not insert into
+# it; replace it with hashmap_new / hashmap_with_cap first.
+pub fn hashmap_blank<K: Hash + Eq, V>() -> HashMap<K, V>
+    HashMap<K, V> { slots: SlotTable { entries: vec_new<HashMapEntry<K, V>>() },
+                    len: 0, tombstones: 0, seed: 0 }
 
 # An empty map with 16 slots, keyed by a seed from the OS CSPRNG.
 pub fn hashmap_new<K: Hash + Eq, V>() -> HashMap<K, V>
@@ -443,10 +468,15 @@ pub fn hashmap_with_seed_in<K: Hash + Eq, V>(a: *Allocator, seed: u64, cap: i64)
         n *= 2
     # A move-only HashMap has to start from a whole value (§13.6).
     let slots: Vec<HashMapEntry<K, V>> = vec_with_cap_in<HashMapEntry<K, V>>(a, n)
-    var m: HashMap<K, V> = HashMap<K, V> { slots: slots, len: 0, tombstones: 0, seed: seed }
-    m.slots.len = n
+    var m: HashMap<K, V> = HashMap<K, V> {
+        slots: SlotTable { entries: slots },
+        len: 0,
+        tombstones: 0,
+        seed: seed
+    }
+    m.slots.entries.len = n
     for i in 0..n
-        let e: *HashMapEntry<K, V> = m.slots.get_ptr(i)
+        let e: *HashMapEntry<K, V> = m.slots.entries.get_ptr(i)
         e.state = Slot.Empty
     m.len = 0
     m.tombstones = 0
@@ -460,14 +490,14 @@ impl<K: Hash + Eq, V> HashMap<K, V>
     # Free the table.  The map is empty afterwards, with no slots; it can't be
     # used again until reassigned from hashmap_new.
     pub fn free(self: @&HashMap<K, V>)
-        self.slots.deinit()
+        self.slots.entries.deinit()
         self.len = 0
         self.tombstones = 0
 
     # Insert key, or overwrite its value if present.
     pub fn insert(self: @&HashMap<K, V>, key: K, value: V)
         # Keep Full + Tomb at most 75% of the table.
-        if (self.len + self.tombstones + 1) * 100 / self.slots.len > 75
+        if (self.len + self.tombstones + 1) * 100 / self.slots.entries.len > 75
             hashmap_grow<K, V>(self)
         let idx: i64 = hashmap_find_slot<K, V>(self, @key)
         let e: *HashMapEntry<K, V> = hashmap_slot<K, V>(self, idx)
@@ -521,38 +551,39 @@ impl<K: Hash + Eq, V> HashMap<K, V>
     #           let v: V = m.slot_value(i)
     # A caller must not insert or remove until the walk ends.
     pub fn cap(self: @HashMap<K, V>) -> i64
-        self.slots.len
+        self.slots.entries.len
 
     # The state of slot i: Empty, Full or Tomb.  Tomb is a slot that held a
     # removed key; a walk that wants every key treats it as empty.
     pub fn slot_state(self: @HashMap<K, V>, i: i64) -> Slot
-        let e: *HashMapEntry<K, V> = self.slots.data + i
+        let e: *HashMapEntry<K, V> = self.slots.entries.data + i
         e.state
 
     # The value in slot i.  Meaningful when slot_state says Full.
     pub fn slot_value(self: @HashMap<K, V>, i: i64) -> V
-        let e: *HashMapEntry<K, V> = self.slots.data + i
+        let e: *HashMapEntry<K, V> = self.slots.entries.data + i
         e.value
 
     # Remove every key, leaving the table allocated at its current capacity.
-    # The map never frees a value, so the caller drops what its values own
-    # first (as HashMapI64's clear does for its i64 values: nothing).
+    # This marks the slots Empty without dropping the keys and values they
+    # held, and a later drop of the map then sees nothing to release: the
+    # caller drops what its values own first (nothing for HashMapI64's i64s).
     pub fn clear(self: @&HashMap<K, V>)
-        for i in 0..self.slots.len
-            let e: *HashMapEntry<K, V> = self.slots.data + i
+        for i in 0..self.slots.entries.len
+            let e: *HashMapEntry<K, V> = self.slots.entries.data + i
             e.state = Slot.Empty
         self.len = 0
         self.tombstones = 0
 
 fn hashmap_slot<K: Hash + Eq, V>(m: @HashMap<K, V>, i: i64) -> *HashMapEntry<K, V>
-    m.slots.data + i
+    m.slots.entries.data + i
 
 # The index of the Full slot holding key, or -1: it stops at the first Empty
 # slot and steps over Tomb ones.
 fn hashmap_find<K: Hash + Eq, V>(m: @HashMap<K, V>, key: @K) -> i64
-    let mask: i64 = m.slots.len - 1
+    let mask: i64 = m.slots.entries.len - 1
     var idx: i64 = (key.hash(m.seed) as i64) & mask
-    for i in 0..m.slots.len
+    for i in 0..m.slots.entries.len
         let e: *HashMapEntry<K, V> = hashmap_slot<K, V>(m, idx)
         if e.state == Slot.Empty
             return -1
@@ -564,10 +595,10 @@ fn hashmap_find<K: Hash + Eq, V>(m: @HashMap<K, V>, key: @K) -> i64
 # The slot insert writes key to: key's own, else the first Tomb on its chain,
 # else the Empty slot ending it; -1 if the table has neither.
 fn hashmap_find_slot<K: Hash + Eq, V>(m: @HashMap<K, V>, key: @K) -> i64
-    let mask: i64 = m.slots.len - 1
+    let mask: i64 = m.slots.entries.len - 1
     var idx: i64 = (key.hash(m.seed) as i64) & mask
     var first_tomb: i64 = -1
-    for i in 0..m.slots.len
+    for i in 0..m.slots.entries.len
         let e: *HashMapEntry<K, V> = hashmap_slot<K, V>(m, idx)
         if e.state == Slot.Empty
             if first_tomb >= 0
@@ -584,15 +615,16 @@ fn hashmap_find_slot<K: Hash + Eq, V>(m: @HashMap<K, V>, key: @K) -> i64
 # Double the table and reinsert every Full slot, dropping the Tombs.
 fn hashmap_grow<K: Hash + Eq, V>(m: @&HashMap<K, V>)
     # In the old table's Allocator (null, the global heap, for hashmap_new).
-    let a: *Allocator = allocator_of(m.slots.data as *u8)
-    var bigger: HashMap<K, V> = hashmap_with_seed_in<K, V>(a, m.seed, m.slots.len * 2)
-    for i in 0..m.slots.len
-        let e: *HashMapEntry<K, V> = m.slots.data + i
+    let a: *Allocator = allocator_of(m.slots.entries.data as *u8)
+    var bigger: HashMap<K, V> = hashmap_with_seed_in<K, V>(a, m.seed, m.slots.entries.len * 2)
+    for i in 0..m.slots.entries.len
+        let e: *HashMapEntry<K, V> = m.slots.entries.data + i
         if e.state == Slot.Full
             # Move the entry out of the old table (which is freed below
             # without dropping its elements): ptr_read, for a move-only V
             # (AGAST #2159); a bitwise copy of a copy type is the same bytes.
             bigger.insert(ptr_read<K>(@e.key), ptr_read<V>(@e.value))
     m.free()
+    # The table moves whole; `bigger` keeps only its copy fields, which drop.
     m.slots = bigger.slots
     m.len = bigger.len

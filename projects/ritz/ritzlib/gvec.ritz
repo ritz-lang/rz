@@ -40,18 +40,18 @@ struct Vec<T>
 # Drop trait implementation for automatic cleanup
 # ============================================================================
 
-# The buffer is freed when the owning binding goes out of scope, is
-# reassigned, or is moved into a callee that drops it (AGAST #2159, #1854).
-# Don't call Vec.deinit on an owned Vec: it would free the buffer a second
-# time (and don't name that manual helper `drop` either: ritz0 treats `drop`
-# as the RAII hook, AGAST #4445).
+# The live elements are dropped, then the buffer, when the owning binding goes
+# out of scope, is reassigned, or is moved into a callee that drops it. Don't
+# call Vec.deinit on an owned Vec: it leaves the elements it holds undropped.
+# A manual helper is not called `drop` either: ritz0 treats that as the RAII
+# hook.
 impl<T> Drop for Vec<T>
     fn drop(self: @&Vec<T>)
+        self.drop_elements()
         # A zero-size element's data is VEC_ZST_DANGLING, not an allocation.
         if self.data != null and sizeof(T) != 0
             free(self.data as *u8)
         self.data = null
-        self.len = 0
         self.cap = 0
 
 # ============================================================================
@@ -147,7 +147,10 @@ const VEC_ZST_DANGLING: i64 = 1
 # impl above owns that name (#3614), so the manual release is `deinit`.
 
 impl<T> Vec<T>
-    # Drop (free) the Vec - prefer automatic Drop via scope exit.
+    # Free the buffer and leave the elements undropped, for a Vec whose
+    # elements were already moved out (a compacted table, a buffer handed to
+    # another owner). An ordinary release is the Vec's Drop at scope exit; to
+    # release elements and keep the buffer, use clear or truncate.
     pub fn deinit(self: @&Vec<T>)
         # A zero-size element's data is VEC_ZST_DANGLING, not an allocation.
         if self.data != null and sizeof(T) != 0
@@ -155,6 +158,24 @@ impl<T> Vec<T>
         self.data = null
         self.len = 0
         self.cap = 0
+
+    # Drop the live elements, leaving len 0 and the buffer in place. Each is
+    # read into a local whose own Drop runs at the end of its iteration, so
+    # every element is released exactly once; a T without Drop costs nothing.
+    # The read is one local, not ptr_read's temporary too: a large element
+    # would otherwise need twice its size of stack.
+    fn drop_elements(self: @&Vec<T>)
+        let base: *T = self.data
+        let n: i64 = self.len
+        self.len = 0
+        # A detached buffer (data null) was handed to another owner or leaked;
+        # a caller may leave len set, and there is nothing here to read.
+        if base == null
+            return
+        for i in 0..n
+            # The cast writes the whole value, so it may be dropped unwritten.
+            var gone: T
+            memcpy(@gone as *u8, (base + i) as *u8, sizeof(T))
 
     # Check if Vec is valid (non-null or empty).
     pub fn valid(self: @Vec<T>) -> bool
@@ -261,9 +282,9 @@ impl<T> Vec<T>
         *(self.data + idx) = item
         return old
 
-    # Clear all elements (keeps capacity).
+    # Drop all elements (keeps capacity).
     pub fn clear(self: @&Vec<T>)
-        self.len = 0
+        self.drop_elements()
 
     # Insert `item` at `idx`, shifting the elements at and after it up one
     # place. `idx` may be `len` (an append) and must be in 0..=len; outside it
@@ -314,13 +335,22 @@ impl<T> Vec<T>
             i = i + 1
         self.len = self.len - 1
 
-    # Keep the first `n` elements, dropping the rest from the logical length
-    # (capacity stays).  `n` past the end or negative leaves len at [0, len].
+    # Keep the first `n` elements and drop the rest (capacity stays). `n` past
+    # the end changes nothing; negative keeps none.
     pub fn truncate(self: @&Vec<T>, n: i64)
         if n < 0
-            self.len = 0
-        else if n < self.len
-            self.len = n
+            self.drop_elements()
+            return
+        if n >= self.len
+            return
+        let base: *T = self.data
+        let old: i64 = self.len
+        self.len = n
+        if base == null
+            return
+        for i in n..old
+            var gone: T
+            memcpy(@gone as *u8, (base + i) as *u8, sizeof(T))
 
     # Get the first element. Caller must ensure vec is not empty!
     pub fn first(self: @Vec<T>) -> T

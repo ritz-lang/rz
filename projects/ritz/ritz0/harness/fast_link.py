@@ -255,52 +255,73 @@ def _fast(plan: dict, cwd) -> bool:
 
 
 # A freestanding test link has no ritzlib.memory to define the allocator
-# primitives a Drop impl's glue calls: a single-file test program imports
-# ritzlib as declarations only, so once Vec and String got Drop impls their
-# scope-end drops referenced `free` and the link failed (AGAST #2159). A weak
-# no-op stands in. Weak, so a link that does carry ritzlib's real `free` uses
-# that one; a no-op is enough for a codegen test, whose fake Vecs usually
-# point at stack memory anyway (a real free would reject those). Only
+# primitives a Drop impl's glue calls, and no ritzlib.str for the read a
+# move-only element's release makes: a single-file test program imports
+# ritzlib as declarations only. Once Vec and String got Drop impls their
+# scope-end drops referenced `free` (AGAST #2159), and once Vec's drop
+# released the elements it holds they reference `memcpy` through ptr_read.
+# Weak stubs stand in, so a link that does carry ritzlib's real ones uses
+# those. The no-op `free` is enough for a codegen test, whose fake Vecs
+# usually point at stack memory anyway (a real free would reject those); the
+# `memcpy` is a real byte copy, since a test may read a moved value. Only
 # expected-success links come through this module (module doc), so no
 # refusal is masked.
-_FREE_STUB_SRC = """\
+_RUNTIME_STUB_SRC = """\
 target triple = "x86_64-unknown-linux-gnu"
 
 define weak i32 @free(i8* %p) {
 entry:
   ret i32 0
 }
+
+define weak i8* @memcpy(i8* %dst, i8* %src, i64 %n) {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %body ]
+  %more = icmp ult i64 %i, %n
+  br i1 %more, label %body, label %done
+body:
+  %sp = getelementptr i8, i8* %src, i64 %i
+  %dp = getelementptr i8, i8* %dst, i64 %i
+  %byte = load i8, i8* %sp
+  store i8 %byte, i8* %dp
+  %next = add i64 %i, 1
+  br label %loop
+done:
+  ret i8* %dst
+}
 """
-_free_stub_path: Path | None = None
+_runtime_stub_path: Path | None = None
 
 
-def _free_stub() -> Path:
-    """The compiled no-op `free`, built once per session."""
-    global _free_stub_path
-    if _free_stub_path is None:
-        directory = tempfile.mkdtemp(prefix="ritz-free-stub-")
+def _runtime_stub() -> Path:
+    """The compiled no-op `free` and real `memcpy`, built once per session."""
+    global _runtime_stub_path
+    if _runtime_stub_path is None:
+        directory = tempfile.mkdtemp(prefix="ritz-runtime-stub-")
         atexit.register(shutil.rmtree, directory, ignore_errors=True)
-        ll = Path(directory) / "free.ll"
-        ll.write_text(_FREE_STUB_SRC)
-        obj = Path(directory) / "free.o"
+        ll = Path(directory) / "stubs.ll"
+        ll.write_text(_RUNTIME_STUB_SRC)
+        obj = Path(directory) / "stubs.o"
         # The triple it declares (AGAST #4978): without --target clang
         # compiles for its own default and warns -Woverride-module.
         built = subprocess.run(["clang", "-c", "--target=x86_64-unknown-linux-gnu",
                                 str(ll), "-o", str(obj)],
                                capture_output=True, text=True)
         if built.returncode != 0:
-            raise RuntimeError(f"free stub would not compile:\n{built.stderr}")
-        _free_stub_path = obj
-    return _free_stub_path
+            raise RuntimeError(f"runtime stubs would not compile:\n{built.stderr}")
+        _runtime_stub_path = obj
+    return _runtime_stub_path
 
 
-def _with_free_stub(cmd):
-    """`cmd`, a `-nostdlib` link, linking the no-op `free` too."""
+def _with_runtime_stub(cmd):
+    """`cmd`, a `-nostdlib` link, linking the `free` and `memcpy` stubs too."""
     if not isinstance(cmd, (list, tuple)) or "-nostdlib" not in cmd or "-c" in cmd:
         return cmd
     if os.environ.get("RITZ_TEST_NO_FREE_STUB"):
         return cmd
-    stub = _free_stub()
+    stub = _runtime_stub()
     if any(os.fspath(a) == os.fspath(stub) for a in cmd):
         return cmd
     cmd = list(cmd)
@@ -311,8 +332,9 @@ def _with_free_stub(cmd):
 def clang(cmd, **kwargs) -> subprocess.CompletedProcess:
     """`subprocess.run(cmd, **kwargs)` for a clang compile/link (module doc).
 
-    A `-nostdlib` link also links the weak no-op `free` (see _FREE_STUB_SRC)."""
-    cmd = _with_free_stub(cmd)
+    A `-nostdlib` link also links the weak `free` and `memcpy` stubs (see
+    _RUNTIME_STUB_SRC)."""
+    cmd = _with_runtime_stub(cmd)
     plan = None
     if os.environ.get("RITZ_TEST_LINK", "") != "clang" and set(kwargs) <= _KWARGS:
         plan = _parse(cmd)

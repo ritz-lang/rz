@@ -152,12 +152,12 @@ pub struct Ast
 ```
 
 `TextPool` is the pool razm keeps in `projects/razm/src/parse.ritz`: `String`s
-are moved into one `Vec`, views are handed out, and a `Drop` impl drops each
-element because a `Vec` frees its buffer, not its elements (`ownership.md`).
-ZM0 promotes it to ritzlib rather than copying it into z8, and razm switches
-to the ritzlib one (`design.md` §1: one implementation, two users). The source
-must outlive the AST; the field comment on `source` says so. No node stores a
-raw pointer or a reference, so moving an `Ast` never invalidates a node.
+are moved into one `Vec` and views are handed out; the `Vec` releases each
+element when the pool drops (`ownership.md`). ZM0 promotes it to ritzlib
+rather than copying it into z8, and razm switches to the ritzlib one
+(`design.md` §1: one implementation, two users). The source must outlive the
+AST; the field comment on `source` says so. No node stores a raw pointer or a
+reference, so moving an `Ast` never invalidates a node.
 
 The parser returns `Result<Ast, SyntaxError>`; `SyntaxError` names the span
 and the rule, and its message is a `StrView` (a static message or a view into

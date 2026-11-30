@@ -1182,6 +1182,7 @@ test, or for a build (the compiler) that must reproduce its output.
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
+| `hashmap_blank<K, V>` | `fn() -> HashMap<K, V>` | No table: a placeholder that owns nothing; replace before inserting |
 | `hashmap_new<K, V>` | `fn() -> HashMap<K, V>` | Create with 16 slots, keyed from the OS CSPRNG |
 | `hashmap_with_cap<K, V>` | `fn(cap: i64) -> HashMap<K, V>` | Create with `cap` slots, rounded up to a power of 2 |
 | `hashmap_new_in<K, V>` | `fn(a: *Allocator) -> HashMap<K, V>` | 16 slots, every grow from `a` |
@@ -1583,7 +1584,7 @@ fn test_diff_example() -> i32
 `pop` returns the greatest element by `T`'s `compare` (`ritzlib.cmp`'s `Ord`)
 and `peek` lends it. `push` and `pop` cost O(log n); `heap_from_vec` orders an
 existing `Vec` in O(n) by heapifying. The heap owns its elements and releases
-them when it drops, unlike a bare `Vec<T>`, which frees only its buffer.
+them when it drops, as a bare `Vec<T>` now does.
 
 Ordering is total but **not stable**: elements that compare `Equal` come out
 in no promised order. Break a tie by pairing the key with a sequence number,

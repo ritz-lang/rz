@@ -30,8 +30,9 @@ THE TESTS
   * Vec's impl holds its operations' bodies directly.  AGAST #4537 moved
     every `vec_*` free fn into `impl<T> Vec<T>` and deleted it, so the
     wrapper premise of #4231 is gone for Vec (as #4533 did for String):
-    each method is `pub`, takes `self`, and no `vec_*` twin remains.
-    `push_bytes` keeps the raw `(data, len)` print-sink protocol shape.
+    each public method is `pub`, every method takes `self`, and no `vec_*`
+    twin remains.  `push_bytes` keeps the raw `(data, len)` print-sink
+    protocol shape; `drop_elements` is the one private helper.
   * every wrapper's name, by method syntax, runs right on each compiler.
   * each receiver shape above, beside a `Vec<Res>` / `Option<Res>` whose
     `get` / `unwrap_or` would be refused, compiles and runs.
@@ -70,6 +71,9 @@ VEC_METHODS = {
     "remove_at", "first", "last", "as_ptr", "slice", "clone", "push_bytes",
     "push_span", "push_view", "swap", "replace", "find_lines", "as_view",
 }
+# A private method of the impl: it releases the live elements for Drop, clear
+# and truncate, and is not part of the public surface.
+VEC_PRIVATE_METHODS = {"drop_elements"}
 # The operations that were free fns at 60b73372, whose names the twin check
 # below looks for.  Two methods spell a differently named twin: the manual
 # release that was `vec_drop` (the Drop impl owns `drop`, #3614) and the Span
@@ -119,13 +123,17 @@ def test_impl_vec_holds_each_method():
     (one free fn per operation at 60b73372) are gone from the file."""
     path = RITZLIB / "gvec.ritz"
     methods = _impl_methods(path, "Vec")
-    assert set(methods) == VEC_METHODS, (
-        f"impl<T> Vec<T>: missing {sorted(VEC_METHODS - set(methods))}, "
-        f"unexpected {sorted(set(methods) - VEC_METHODS)}")
+    want = VEC_METHODS | VEC_PRIVATE_METHODS
+    assert set(methods) == want, (
+        f"impl<T> Vec<T>: missing {sorted(want - set(methods))}, "
+        f"unexpected {sorted(set(methods) - want)}")
     for name, fn in sorted(methods.items()):
-        assert fn.is_pub, f"Vec.{name} must be `pub` (#3418)"
         params = [p.name for p in fn.params]
         assert params and params[0] == "self", f"Vec.{name} takes self"
+        if name in VEC_PRIVATE_METHODS:
+            assert not fn.is_pub, f"Vec.{name} is a private helper"
+            continue
+        assert fn.is_pub, f"Vec.{name} must be `pub` (#3418)"
         if name in PROTOCOL_METHODS:
             assert params == ["self", "data", "len"], (
                 f"Vec.{name}: params {params!r}, want the print-sink protocol")
