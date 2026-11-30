@@ -31,6 +31,9 @@ import lib.tokenize { Tokenizer, tokenizer_new }
 # §2.3). Deeper input is a SyntaxError naming this limit.
 pub const MAX_PARSE_DEPTH: i64 = MAX_NEST_DEPTH
 
+# A top-level statement's depth in the tree: the Module is level 1.
+const MODULE_CHILD_DEPTH: i64 = 2
+
 # A parser failure that is not the tokenizer's.
 pub struct SyntaxFault
     message: String
@@ -265,9 +268,12 @@ impl Parser
         syntax_fault_at(at, string_from(message))
 
     fn too_deep(self: @&Parser) -> ParseError
+        self.too_deep_at(self.peek().start)
+
+    fn too_deep_at(self: @&Parser, at: Pos) -> ParseError
         var message: String = string_new()
         format_into(@&message, "nesting exceeds {MAX_PARSE_DEPTH} levels")
-        self.fault(message.as_view())
+        syntax_fault_at(at, message)
 
     # A node in the tree.
     fn add(self: @&Parser, node: Node) -> NodeId
@@ -1438,18 +1444,26 @@ impl Parser
                 continue
             if self.kind() == TokenKind.Dedent
                 return Err(self.unexpected("a statement"))
-            self.append_statement(@&body)?
+            let start: Pos = self.peek().start
+            let first_new: i64 = body.len
+            self.append_statement_inner(@&body)?
+            for i in first_new..body.len
+                self.check_depth(body.get(i), start)?
         Ok(self.add(Node.Module(self.ast.seq(@body))))
 
     # One statement with the recursion cap applied (DESIGN.md §2.3).
     fn append_statement(self: @&Parser, out: @&Vec<NodeId>) -> Result<(), ParseError>
-        self.depth += 1
-        if self.depth > MAX_PARSE_DEPTH
-            self.depth -= 1
-            return Err(self.too_deep())
-        let result: Result<(), ParseError> = self.append_statement_inner(out)
-        self.depth -= 1
-        result
+        self.enter()?
+        self.append_statement_inner(out)?
+        self.leave()
+        Ok(())
+
+    # A loop-built chain (`1+1+...`, `a.b.c...`) nests without recursing, so
+    # each finished top-level statement is measured as part of the module.
+    fn check_depth(self: @&Parser, statement: NodeId, start: Pos) -> Result<(), ParseError>
+        match self.ast.validate_from(statement, MODULE_CHILD_DEPTH)
+            Ok(_) => Ok(())
+            Err(_) => Err(self.too_deep_at(start))
 
     fn append_statement_inner(self: @&Parser, out: @&Vec<NodeId>) -> Result<(), ParseError>
         if self.kind() == TokenKind.Indent
@@ -1457,11 +1471,44 @@ impl Parser
             let indent: Token = self.peek()
             let at: Pos = Pos { line: indent.end.line, col: indent.end.col - 1 }
             return Err(self.fault_at(at, "unexpected indent"))
+        if self.at_match_statement()
+            return Err(self.fault("match statements are not part of YM1"))
+        if self.at_type_alias()
+            return Err(self.fault("type alias statements are not part of YM1"))
         if self.starts_compound()
             let node: NodeId = self.parse_compound()?
             out.push(node)
             return Ok(())
         self.parse_simple_line_into(out)
+
+    # `match` is a soft keyword: it opens a statement only on a line that
+    # ends in `:` and is followed by an indented `case`, else it is a name.
+    fn at_match_statement(self: @&Parser) -> bool
+        if not self.is_name("match")
+            return false
+        var depth: i64 = 0
+        var ahead: i64 = 1
+        loop
+            let tok: Token = self.peek_at(ahead)
+            match tok.kind
+                Newline =>
+                    return depth == 0 and self.is_op_at(ahead - 1, ":") and
+                        self.peek_at(ahead + 1).kind == TokenKind.Indent and
+                        self.peek_at(ahead + 2).kind == TokenKind.Name and
+                        self.peek_at(ahead + 2).text.eq("case")
+                EndMarker => return false
+                Op =>
+                    if tok.text.eq("(") or tok.text.eq("[") or tok.text.eq("{")
+                        depth += 1
+                    else if tok.text.eq(")") or tok.text.eq("]") or tok.text.eq("}")
+                        depth -= 1
+                _ => pass
+            ahead += 1
+
+    # `type` is a soft keyword: `type Name = ...` or `type Name[...] = ...`.
+    fn at_type_alias(self: @&Parser) -> bool
+        self.is_name("type") and self.peek_at(1).kind == TokenKind.Name and
+            (self.is_op_at(2, "=") or self.is_op_at(2, "["))
 
     fn starts_compound(self: @&Parser) -> bool
         let kind: TokenKind = self.kind()
@@ -1879,20 +1926,28 @@ impl Parser
 
     # ---- expressions -----------------------------------------------------
 
-    fn parse_expression(self: @&Parser) -> Result<NodeId, ParseError>
-        self.depth += 1
-        if self.depth > MAX_PARSE_DEPTH
-            self.depth -= 1
+    # One level deeper into the source's nesting, refused past the cap. A
+    # failed parse abandons the parser, so only success paths `leave`.
+    fn enter(self: @&Parser) -> Result<(), ParseError>
+        if self.depth >= MAX_PARSE_DEPTH
             return Err(self.too_deep())
-        let result: Result<NodeId, ParseError> = self.parse_namedexpr()
+        self.depth += 1
+        Ok(())
+
+    fn leave(self: @&Parser)
         self.depth -= 1
-        result
+
+    fn parse_expression(self: @&Parser) -> Result<NodeId, ParseError>
+        self.enter()?
+        let expression: NodeId = self.parse_namedexpr()?
+        self.leave()
+        Ok(expression)
 
     fn parse_namedexpr(self: @&Parser) -> Result<NodeId, ParseError>
         if self.is_name("yield")
             return self.parse_yield()
         if self.is_name("await")
-            return Err(self.fault("await is not part of YM1"))
+            return Err(self.fault("await expressions are not part of YM1"))
         let first_start: Pos = self.peek().start
         let first: NodeId = self.parse_ternary()?
         if not self.is_op(":=")
@@ -1911,14 +1966,18 @@ impl Parser
         self.advance()
         let test: NodeId = self.parse_or()?
         self.expect_name("else")?
+        self.enter()?
         let orelse: NodeId = self.parse_ternary()?
+        self.leave()
         Ok(self.add(Node.IfExp { test: test, body: body, orelse: orelse }))
 
     fn parse_lambda(self: @&Parser) -> Result<NodeId, ParseError>
         self.expect_name("lambda")?
         let args: NodeId = self.parse_parameters(false)?
         self.expect_op(":")?
+        self.enter()?
         let body: NodeId = self.parse_ternary()?
+        self.leave()
         Ok(self.add(Node.Lambda { args: args, body: body }))
 
     fn parse_or(self: @&Parser) -> Result<NodeId, ParseError>
@@ -1944,7 +2003,9 @@ impl Parser
     fn parse_not(self: @&Parser) -> Result<NodeId, ParseError>
         if self.is_name("not")
             self.advance()
+            self.enter()?
             let operand: NodeId = self.parse_not()?
+            self.leave()
             return Ok(self.add(Node.Unary { op: UnaryOp.Not, operand: operand }))
         self.parse_comparison()
 
@@ -2084,15 +2145,21 @@ impl Parser
     fn parse_factor(self: @&Parser) -> Result<NodeId, ParseError>
         if self.is_op("+")
             self.advance()
+            self.enter()?
             let operand: NodeId = self.parse_factor()?
+            self.leave()
             return Ok(self.add(Node.Unary { op: UnaryOp.UAdd, operand: operand }))
         if self.is_op("-")
             self.advance()
+            self.enter()?
             let operand: NodeId = self.parse_factor()?
+            self.leave()
             return Ok(self.add(Node.Unary { op: UnaryOp.USub, operand: operand }))
         if self.is_op("~")
             self.advance()
+            self.enter()?
             let operand: NodeId = self.parse_factor()?
+            self.leave()
             return Ok(self.add(Node.Unary { op: UnaryOp.Invert, operand: operand }))
         self.parse_power()
 
@@ -2101,7 +2168,9 @@ impl Parser
         if not self.is_op("**")
             return Ok(base)
         self.advance()
+        self.enter()?
         let exponent: NodeId = self.parse_factor()?
+        self.leave()
         Ok(self.add(Node.Binary { op: BinaryOp.Pow, left: base, right: exponent }))
 
     fn parse_primary(self: @&Parser) -> Result<NodeId, ParseError>
