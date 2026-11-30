@@ -1,0 +1,353 @@
+# test_bytecode: the opcode encoding, code objects, constant pool and
+# disassembler.
+
+import ritzlib.option { Option }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import lib.bytecode {
+    Opcode, Insn, Function, FrameShape, SourceSpan, ConstantPool, PatchError,
+    OPCODE_COUNT, UNPATCHED_TARGET
+}
+
+# Every opcode's spelling, in wire-code order. The enum and the name table
+# cannot drift apart without the round-trip test going red.
+const OPCODE_NAMES: [9]StrView = [
+    "Nop",
+    "LoadUndefined",
+    "LoadConstant",
+    "Move",
+    "Add",
+    "Call",
+    "Return",
+    "Jump",
+    "Suspend"
+]
+
+fn sample_span() -> SourceSpan
+    SourceSpan { start: 10, end: 20 }
+
+# A small function with a resolved forward jump and one interned constant:
+#
+#   0 LoadConstant r0 k0
+#   1 Add          r0 r0 r1
+#   2 Jump         4
+#   3 Return       r0
+#   4 Suspend      0
+[[test_helper]]
+fn sample() -> Function
+    var f: Function = Function.new(FrameShape { arity: 2, n_regs: 3 }, sample_span())
+    let k42: u32 = f.intern(42)
+    f.emit(Insn { op: Opcode.LoadConstant, a: 0, b: k42 as u16 })
+    f.emit(Insn { op: Opcode.Add, a: 0, b: 0, c: 1 })
+    let jump: i64 = f.emit(Insn.forward_jump(Opcode.Jump))
+    f.emit(Insn { op: Opcode.Return, a: 0 })
+    f.emit(Insn { op: Opcode.Suspend, a: 0 })
+    match f.patch_jump(jump, 4)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the sample's jump resolves inside the function"
+    f
+
+# The wire encoding is the design's: append an operation, never renumber one.
+[[test]]
+fn test_opcode_encoding_is_stable() -> i32
+    assert (Opcode.Nop as u8) == 0, "Nop is code 0"
+    assert (Opcode.LoadUndefined as u8) == 1, "LoadUndefined is code 1"
+    assert (Opcode.LoadConstant as u8) == 2, "LoadConstant is code 2"
+    assert (Opcode.Move as u8) == 3, "Move is code 3"
+    assert (Opcode.Add as u8) == 4, "Add is code 4"
+    assert (Opcode.Call as u8) == 5, "Call is code 5"
+    assert (Opcode.Return as u8) == 6, "Return is code 6"
+    assert (Opcode.Jump as u8) == 7, "Jump is code 7"
+    assert (Opcode.Suspend as u8) == 8, "Suspend is code 8"
+    assert Opcode.from(OPCODE_COUNT as u8).is_none(), "the count is not an opcode"
+    0
+
+[[test]]
+fn test_every_opcode_code_round_trips_through_its_name() -> i32
+    for code in 0..OPCODE_COUNT
+        let op: Opcode = match Opcode.from(code as u8)
+            Some(o) => o
+            None =>
+                assert false, "every code below the count is an opcode"
+                Opcode.Nop
+        assert op.name().eq(OPCODE_NAMES[code]), "the table and the enum agree"
+    0
+
+[[test]]
+fn test_only_jump_instructions_are_jumps() -> i32
+    assert Opcode.Jump.is_jump(), "Jump is a jump"
+    assert not Opcode.Nop.is_jump(), "Nop flows on"
+    assert not Opcode.LoadConstant.is_jump(), "LoadConstant flows on"
+    assert not Opcode.Return.is_jump(), "Return leaves"
+    assert not Opcode.Suspend.is_jump(), "Suspend leaves the dispatch loop"
+    0
+
+[[test]]
+fn test_insn_new_zeroes_every_operand() -> i32
+    let i: Insn = Insn.new(Opcode.Add)
+    assert i.op == Opcode.Add, "op"
+    assert i.a == 0, "a"
+    assert i.b == 0, "b"
+    assert i.c == 0, "the c operand"
+    assert i.aux == 0, "aux"
+    0
+
+# The disassembly sample() must produce, assembled one line at a time so no
+# source line outgrows the style limit.
+fn sample_text() -> String
+    var out: String = string_new()
+    out.push_str("0: LoadConstant r0 k0\n")
+    out.push_str("1: Add r0 r0 r1\n")
+    out.push_str("2: Jump 4\n")
+    out.push_str("3: Return r0\n")
+    out.push_str("4: Suspend 0\n")
+    out
+
+[[test]]
+fn test_function_keeps_its_frame_and_source_span() -> i32
+    let shape: FrameShape = FrameShape { arity: 3, n_regs: 5 }
+    let f: Function = Function.new(shape, SourceSpan { start: 4, end: 9 })
+    assert f.frame.arity == 3, "arity"
+    assert f.frame.n_regs == 5, "register slots"
+    assert f.span.start == 4, "span start"
+    assert f.span.end == 9, "span end"
+    assert f.pc() == 0, "a new function is empty"
+    assert f.len() == 0, "length"
+    0
+
+[[test]]
+fn test_emit_numbers_instructions_in_order() -> i32
+    var f: Function = Function.new(FrameShape { arity: 0, n_regs: 0 }, sample_span())
+    assert f.emit_op(Opcode.Nop) == 0, "the first instruction is index 0"
+    assert f.emit(Insn { op: Opcode.Return, a: 0 }) == 1, "then index 1"
+    assert f.pc() == 2, "the program counter is the next index"
+    assert f.len() == 2, "length"
+    match f.at(0)
+        Some(i) =>
+            assert i.op == Opcode.Nop, "instruction 0"
+        None =>
+            assert false, "instruction 0 exists"
+    match f.at(1)
+        Some(i) =>
+            assert i.op == Opcode.Return, "instruction 1"
+        None =>
+            assert false, "instruction 1 exists"
+    assert f.at(2).is_none(), "one past the last"
+    assert f.at(-1).is_none(), "a negative index"
+    let code: [Insn] = f.code()
+    assert code.len == 2, "the code view"
+    assert code[1].op == Opcode.Return, "the view sees the instruction"
+    0
+
+# A forward jump is emitted before its target exists, then patched once the
+# target lands.
+[[test]]
+fn test_patch_jump_forward_points_at_a_later_instruction() -> i32
+    var f: Function = Function.new(FrameShape { arity: 0, n_regs: 0 }, sample_span())
+    let jump: i64 = f.emit(Insn.forward_jump(Opcode.Jump))
+    f.emit_op(Opcode.Nop)
+    f.emit_op(Opcode.Nop)
+    let target: i64 = f.pc()
+    match f.patch_jump(jump, target)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "one past the last instruction is a boundary"
+    match f.at(jump)
+        Some(i) =>
+            assert not i.is_unpatched(), "the patch resolved it"
+            assert i.c == 3, "the target is the instruction after the block"
+        None =>
+            assert false, "the jump exists"
+    0
+
+# A backward jump names an instruction already emitted.
+[[test]]
+fn test_patch_jump_backward_points_at_an_earlier_instruction() -> i32
+    var f: Function = Function.new(FrameShape { arity: 0, n_regs: 0 }, sample_span())
+    f.emit_op(Opcode.Nop)
+    f.emit_op(Opcode.Nop)
+    let jump: i64 = f.emit(Insn.forward_jump(Opcode.Jump))
+    match f.patch_jump(jump, 0)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "index 0 is a boundary"
+    match f.at(jump)
+        Some(i) =>
+            assert i.c == 0, "the target is the first instruction"
+        None =>
+            assert false, "the jump exists"
+    0
+
+[[test]]
+fn test_patch_jump_rejects_a_target_that_is_not_a_boundary() -> i32
+    var f: Function = Function.new(FrameShape { arity: 0, n_regs: 0 }, sample_span())
+    let jump: i64 = f.emit(Insn.forward_jump(Opcode.Jump))
+    f.emit_op(Opcode.Nop)
+    match f.patch_jump(jump, 3)
+        Ok(_) =>
+            assert false, "a target past the end is not a boundary"
+        Err(e) =>
+            match e
+                TargetOutOfRange(t) =>
+                    assert t == 3, "the offending target"
+                NoInstruction(_) =>
+                    assert false, "the target, not the index, is wrong"
+                NotAJump(_) =>
+                    assert false, "the target, not the index, is wrong"
+    match f.patch_jump(jump, -1)
+        Ok(_) =>
+            assert false, "a negative target is not a boundary"
+        Err(e) =>
+            match e
+                TargetOutOfRange(t) =>
+                    assert t == -1, "the offending target"
+                NoInstruction(_) =>
+                    assert false, "the target, not the index, is wrong"
+                NotAJump(_) =>
+                    assert false, "the target, not the index, is wrong"
+    0
+
+[[test]]
+fn test_patch_jump_refuses_an_index_with_no_instruction() -> i32
+    var f: Function = Function.new(FrameShape { arity: 0, n_regs: 0 }, sample_span())
+    f.emit_op(Opcode.Nop)
+    match f.patch_jump(1, 0)
+        Ok(_) =>
+            assert false, "index 1 does not exist"
+        Err(e) =>
+            match e
+                NoInstruction(at) =>
+                    assert at == 1, "the offending index"
+                NotAJump(_) =>
+                    assert false, "the index, not the target, is wrong"
+                TargetOutOfRange(_) =>
+                    assert false, "the index, not the target, is wrong"
+    match f.patch_jump(-1, 0)
+        Ok(_) =>
+            assert false, "a negative index does not exist"
+        Err(e) =>
+            match e
+                NoInstruction(at) =>
+                    assert at == -1, "the offending index"
+                NotAJump(_) =>
+                    assert false, "the index, not the target, is wrong"
+                TargetOutOfRange(_) =>
+                    assert false, "the index, not the target, is wrong"
+    0
+
+[[test]]
+fn test_patch_jump_refuses_an_instruction_that_does_not_jump() -> i32
+    var f: Function = Function.new(FrameShape { arity: 0, n_regs: 0 }, sample_span())
+    f.emit(Insn { op: Opcode.LoadConstant, a: 0, b: 0 })
+    match f.patch_jump(0, 1)
+        Ok(_) =>
+            assert false, "LoadConstant has no target to patch"
+        Err(e) =>
+            match e
+                NotAJump(at) =>
+                    assert at == 0, "the offending instruction"
+                NoInstruction(_) =>
+                    assert false, "the instruction at 0 exists and the target is fine"
+                TargetOutOfRange(_) =>
+                    assert false, "the instruction at 0 exists and the target is fine"
+    0
+
+[[test]]
+fn test_constant_pool_interns_equal_words_once() -> i32
+    var pool: ConstantPool = ConstantPool.new()
+    assert pool.intern(7) == 0, "the first constant"
+    assert pool.intern(7) == 0, "the same word is the same index"
+    assert pool.len() == 1, "interning does not grow the pool"
+    assert pool.intern(8) == 1, "a different word"
+    assert pool.len() == 2, "the pool grew"
+    match pool.get(0)
+        Some(v) =>
+            assert v == 7, "constant 0"
+        None =>
+            assert false, "constant 0 exists"
+    match pool.get(1)
+        Some(v) =>
+            assert v == 8, "constant 1"
+        None =>
+            assert false, "constant 1 exists"
+    assert pool.get(2).is_none(), "one past the pool"
+    0
+
+# The index is keyed by the word's bits, so a value whose top bit is set is
+# not the same constant as one whose top bit is clear.
+[[test]]
+fn test_constant_pool_keeps_words_apart_by_their_high_bit() -> i32
+    var pool: ConstantPool = ConstantPool.new()
+    let low: u32 = pool.intern(0)
+    let high: u32 = pool.intern(0x8000000000000000)
+    assert low != high, "a different bit pattern is a different constant"
+    assert pool.len() == 2, "both words"
+    assert pool.intern(0x8000000000000000) == high, "the second sighting interns"
+    assert pool.intern(0xFFFFFFFFFFFFFFFF) == 2, "all ones is a third"
+    assert pool.len() == 3, "three distinct words"
+    0
+
+[[test]]
+fn test_function_interns_constants_through_its_pool() -> i32
+    var f: Function = Function.new(FrameShape { arity: 1, n_regs: 1 }, sample_span())
+    assert f.intern(42) == 0, "the first constant"
+    assert f.intern(42) == 0, "the same word"
+    assert f.intern(43) == 1, "a different word"
+    match f.constant(0)
+        Some(v) =>
+            assert v == 42, "constant 0"
+        None =>
+            assert false, "constant 0 exists"
+    match f.constant(1)
+        Some(v) =>
+            assert v == 43, "constant 1"
+        None =>
+            assert false, "constant 1 exists"
+    assert f.constant(2).is_none(), "one past the pool"
+    0
+
+[[test]]
+fn test_patch_error_describes_the_failure() -> i32
+    let missing: PatchError = PatchError.NoInstruction(3)
+    let not_jump: PatchError = PatchError.NotAJump(4)
+    let out_of_range: PatchError = PatchError.TargetOutOfRange(9)
+    assert missing.describe().as_view().eq("no instruction at index 3"), "a missing instruction"
+    assert not_jump.describe().as_view().eq("instruction 4 does not jump"), "a non-jump"
+    assert out_of_range.describe().as_view().eq(
+        "jump target 9 is not an instruction boundary"), "a bad target"
+    0
+
+[[test]]
+fn test_disassemble_prints_one_line_per_instruction() -> i32
+    let f: Function = sample()
+    let text: String = f.disassemble()
+    assert text.eq_string(@sample_text()), "the golden disassembly"
+    0
+
+[[test]]
+fn test_disassemble_marks_an_unpatched_jump() -> i32
+    var f: Function = Function.new(FrameShape { arity: 0, n_regs: 0 }, sample_span())
+    f.emit(Insn.forward_jump(Opcode.Jump))
+    match f.at(0)
+        Some(i) =>
+            assert i.c == UNPATCHED_TARGET, "a forward jump carries the sentinel"
+            assert i.is_unpatched(), "and reports itself unpatched"
+        None =>
+            assert false, "the jump exists"
+    let text: String = f.disassemble()
+    assert text.as_view().eq("0: Jump ?\n"), "an unresolved target shows as ?"
+    0
+
+[[test]]
+fn test_disassemble_into_appends_to_the_callers_buffer() -> i32
+    let f: Function = sample()
+    var out: String = string_new()
+    out.push_str("code:\n")
+    f.disassemble_into(@&out)
+    var want: String = string_new()
+    want.push_str("code:\n")
+    want.push_str(sample_text().as_view())
+    assert out.eq_string(@want), "the instructions follow the existing text"
+    0
