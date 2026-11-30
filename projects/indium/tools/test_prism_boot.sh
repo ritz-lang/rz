@@ -71,12 +71,17 @@ WORK="$(mktemp -d)"
 cleanup() {
     if [ -n "${KEEP_WORK:-}" ]; then
         mkdir -p "$KEEP_WORK"
+        # A boot that failed early leaves some of these unwritten: keep
+        # whatever exists, and let a real cp error show.
         for b in no-serial serial; do
             mkdir -p "$KEEP_WORK/$b"
-            cp "$WORK/$b/"*.ppm "$KEEP_WORK/$b/" 2>/dev/null || true
-            cp "$WORK/$b/"*.txt "$KEEP_WORK/$b/" 2>/dev/null || true
+            for f in "$WORK/$b/"*.ppm "$WORK/$b/"*.txt; do
+                if [ -e "$f" ]; then cp "$f" "$KEEP_WORK/$b/"; fi
+            done
         done
-        cp "$WORK/serial.log" "$KEEP_WORK/prism-serial.log" 2>/dev/null || true
+        if [ -e "$WORK/serial.log" ]; then
+            cp "$WORK/serial.log" "$KEEP_WORK/prism-serial.log"
+        fi
     fi
     rm -rf "$WORK"
 }

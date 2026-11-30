@@ -99,10 +99,10 @@ pub fn main() -> i32
 | `fmt/spec.ritz` | `ritzlib.fmt.spec` | the `{x:spec}` format specifiers, parsed |
 | `fmt/writer.ritz` | `ritzlib.fmt.writer` | Writer: one byte sink for every formatter |
 | `fs.ritz` | `ritzlib.fs` | Filesystem utility functions |
+| `fs/atomic.ritz` | `ritzlib.fs.atomic` | crash-safe whole-file replacement (git-style .lock) |
 | `fs/temp.ritz` | `ritzlib.fs.temp` | TempDir and TempFile: unpredictable, self-cleaning scratch paths |
 | `fs/walk.ritz` | `ritzlib.fs.walk` | sorted recursive directory walk |
 | `glob.ritz` | `ritzlib.glob` | path patterns: shell-style `*.ritz`, and git's wildmatch. |
-| `fs/atomic.ritz` | `ritzlib.fs.atomic` | crash-safe whole-file replacement (git-style .lock) |
 | `gvec.ritz` | `ritzlib.gvec` | Generic dynamic array |
 | `hash.ritz` | `ritzlib.hash` | keyed hashing: the Hash trait, and FNV-1a |
 | `hashmap.ritz` | `ritzlib.hashmap` | Hash maps: HashMap<K, V>, and HashMapI64 |
