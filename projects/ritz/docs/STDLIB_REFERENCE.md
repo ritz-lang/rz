@@ -145,6 +145,7 @@ itself.
     - [math.round](#mathround) - f64 rounding, decomposition and exact operations
     - [time](#time) - Duration, sleep, wall clock
     - [json](#json) - JSON parsing
+    - [toml](#toml) - TOML parsing and deterministic writing
     - [regex](#regex) - Regular expressions, linear time
     - [glob](#glob) - Shell-style path patterns (`**/*.ritz`) and git wildmatch
     - [shlex](#shlex) - POSIX shell word splitting and quoting
@@ -5036,6 +5037,112 @@ To take a value apart, `match *v` on `Array(xs)` / `Object(ms)`.
 |--------|-----------|-------------|
 | `v.emit(buf)` | `fn(buf: @&Vec<u8>)` | Append the JSON text to buffer |
 | `v.to_string()` | `fn() -> String` | JSON text; the caller owns it, and its `Drop` impl frees it at scope end |
+
+---
+
+### toml
+
+**Module**: `ritzlib.toml`
+
+TOML 1.0 parsing and deterministic writing. A document is a `TomlDocument`
+whose `TomlValue` enum owns its parts and frees itself when its binding ends:
+there is nothing to free by hand.
+
+```ritz
+import ritzlib.result
+import ritzlib.string { String, string_new }
+import ritzlib.strview
+import ritzlib.toml
+
+# The canonical TOML text of a known-good document.
+fn canonical() -> String
+    let doc: TomlDocument = match toml_parse("name = \"ritz\"\ncount = 3\n")
+        Ok(d) => d
+        Err(_) => return string_new()
+    var out: String = string_new()
+    match toml_write(@doc, @&out)
+        Ok(_) => pass
+        Err(_) =>
+            out.clear()
+    out
+```
+
+```text
+struct TomlDocument
+    entries: Vec<TomlEntry>       # the top-level table, in document order
+
+struct TomlEntry                  # one `key = value` pair
+    key: String
+    value: TomlValue
+
+enum TomlValue
+    Text(String)                  # a string, or a datetime's lexeme
+    Integer(i64)
+    Float(f64)
+    Boolean(bool)
+    Array(Vec<TomlValue>)
+    Table(Vec<TomlEntry>)
+```
+
+**Parsing**:
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `toml_parse` | `fn(input: StrView) -> Result<TomlDocument, TomlError>` | Parse TOML 1.0 core text: tables, arrays of tables, dotted and quoted keys, inline tables, arrays, basic and literal strings (single- and multi-line, with escapes), decimal/hex/octal/binary integers, floats, booleans and datetimes |
+
+| Method | Signature | Description |
+|--------|-----------|-------------|
+| `err.message()` | `fn() -> StrView` | Text of the error kind; `impl Display for TomlError` prints it |
+
+`TomlError` carries `kind` (`TomlErrorKind`), a 1-based `line` and `column`,
+and the byte `pos`. A datetime parses to `Text`: the lexical form is kept and
+no calendar arithmetic is done.
+
+**Value Access** (lookups borrow from the document; a missing field, an
+out-of-range index and a value of another kind are all `None`):
+
+| Method | Signature | Description |
+|--------|-----------|-------------|
+| `doc.get(key)` | `fn(key: StrView) -> Option<@TomlValue>` | Top-level value |
+| `doc.entries()` | `fn() -> Span<TomlEntry>` | Top-level pairs, in order |
+| `doc.len()` | `fn() -> i64` | Number of top-level pairs |
+| `v.get_field(key)` | `fn(key: StrView) -> Option<@TomlValue>` | Table member |
+| `v.get_index(idx)` | `fn(idx: i64) -> Option<@TomlValue>` | Array element |
+| `v.get_string()` | `fn() -> Option<StrView>` | Text value, borrowed from `v` |
+| `v.get_integer()` / `v.get_float()` / `v.get_bool()` | `fn() -> Option<T>` | Scalar value of that kind |
+| `v.items()` / `v.fields()` | `fn() -> Span<...>` | Array elements / table pairs; empty for another kind |
+| `v.array_len()` / `v.table_len()` | `fn() -> i64` | Element / pair count; 0 for another kind |
+| `v.is_table()` | `fn() -> bool` | Is a table |
+
+To take a value apart, `match *v` on `Text` / `Integer` / `Float` /
+`Boolean` / `Array(xs)` / `Table(es)`.
+
+**Writing**:
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `toml_write` | `fn(doc: @TomlDocument, out: @&String) -> Result<(), TomlWriteError>` | Append the TOML text of `doc` to `out`, which starts empty |
+
+| Method | Signature | Description |
+|--------|-----------|-------------|
+| `v.write_into(out)` | `fn(out: @&String) -> Result<(), TomlWriteError>` | One value in value position: scalar, array or inline table |
+| `v.equals(other)` | `fn(other: @TomlValue) -> bool` | Same value: text and arrays by contents (arrays in order), tables as maps, floats by bit pattern |
+| `doc.equals(other)` | `fn(other: @TomlDocument) -> bool` | Same document under `v.equals` |
+
+Output is deterministic: pairs keep their document order within each table,
+the text is LF-only, and `toml_parse` reads it back to a document equal to the
+one written. A small table (at most 4 pairs) with no table below it is written
+inline (`key = { ... }`); every other table gets a `[table]` or
+`[[array-of-tables]]` header. Strings are basic strings, with quotes,
+backslashes and control characters escaped and non-ASCII left as UTF-8.
+Floats keep a `.` or exponent so they read back as floats, including
+`inf`, `-inf` and `nan`.
+
+Comments are not part of the parsed value, so a rewrite does not preserve
+them. `toml_write` refuses a table nested past 64 levels with
+`TomlWriteError.TooDeep` instead of overflowing the stack, and reports a
+failed append as `TomlWriteError.OutOfMemory`; `out` then holds a partial
+prefix.
 
 ---
 

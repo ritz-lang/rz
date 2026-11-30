@@ -154,7 +154,7 @@ pub fn main() -> i32
 | `time.ritz` | `ritzlib.time` | Duration, sleep(Duration) and the wall clock |
 | `timedread.ritz` | `ritzlib.timedread` | a read that gives up after a timeout, on Linux and Harland |
 | `timer.ritz` | `ritzlib.timer` | High-performance timing utilities |
-| `toml.ritz` | `ritzlib.toml` | TOML 1.0 core parser: toml_parse(StrView) -> Result<TomlDocument, TomlError> |
+| `toml.ritz` | `ritzlib.toml` | TOML 1.0 core parser and writer: toml_parse, toml_write |
 | `tty.ritz` | `ritzlib.tty` | Terminal detection and whether output should carry colour |
 | `unicode.ritz` | `ritzlib.unicode` | Unicode character properties. |
 | `unicode_categories.ritz` | `ritzlib.unicode_categories` | Unicode General_Category values. |
