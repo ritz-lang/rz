@@ -10,13 +10,14 @@
 import klog { klog }
 import serial { StrView }
 import fs.vfs { O_WRONLY, O_RDWR, O_CREAT, O_EXCL, O_TRUNC, O_APPEND, O_SYNC, O_DIRECTORY }
-import fs.fd { FdTable, FileDescriptor, MAX_FDS, FD_KIND_PIPE, FD_KIND_STDIO, fd_table_init, fd_alloc, fd_free, fd_dup, fd_get, fd_owner, fd_refs, fd_heir }
+import fs.fd { FdTable, FileDescriptor, MAX_FDS, FD_KIND_PIPE, FD_KIND_PTY, FD_KIND_STDIO, fd_table_init, fd_alloc, fd_free, fd_dup, fd_get, fd_owner, fd_refs, fd_heir }
 import fs.pipe { PipeEnd, PipeSide, pipe_create, pipe_reader, pipe_writer, pipe_hold, pipe_release, pipe_read, pipe_write }
+import tty.pty { PtyEnd, PtySide, PtyWinsize, pty_create, pty_master, pty_slave, pty_hold, pty_release, pty_master_read, pty_master_write, pty_slave_read, pty_slave_write, pty_get_flags, pty_set_flags, pty_overruns, pty_winsize, pty_set_winsize }
 import ritzlib.span { Span }
 import syscall.errno { Errno }
 import fs.kfs { KFS_OK, kfs_get, kfs_ns_for, kfs_local, kfs_is_persist, kfs_is_durable, kfs_persist_write, kfs_persist_create, kfs_persist_mkdir, kfs_persist_mkdir_mode, kfs_unlink, kfs_rmdir, kfs_rename, kfs_commit_durable, kfs_save, kfs_save_later }
 import fs.open_plan { WriteMode, OpenPlan, open_plan }
-import fs.stat { Stat, stat_of_entry, stat_console, stat_pipe }
+import fs.stat { Stat, stat_of_entry, stat_console, stat_pipe, stat_pty }
 import fs.dirent { dirent_fill }
 import fs.route { route, Tree, route_is_sys }
 import fs.sysdata { sys_is_dir, sys_snapshot, sys_stat_of, sys_dirent_fill, SysSnapshot }
@@ -78,6 +79,7 @@ struct FsProc
     table: FdTable
     files: [256]FsFile      # indexed by fd; meaningful while the fd is an open file
     pipe_ends: [256]PipeEnd # indexed by fd; meaningful while the fd is FD_KIND_PIPE
+    pty_ends: [256]PtyEnd   # indexed by fd; meaningful while the fd is FD_KIND_PTY
 
 # Live processes at once: proc/table.ritz's MAX_PROCS.
 pub const FS_MAX_PROCS: i32 = 32
@@ -121,7 +123,7 @@ fn fs_file(p: *FsProc, fd: i32) -> *FsFile
     if p == 0 as *FsProc or fd < 3 or fd >= MAX_FDS
         return 0 as *FsFile
     let owner_fd: i32 = fd_owner(@(*p).table, fd)
-    if owner_fd < 0 or fs_is_pipe(p, fd)
+    if owner_fd < 0 or fs_is_pipe(p, fd) or fs_is_pty(p, fd)
         return 0 as *FsFile
     @(*p).files[owner_fd]
 
@@ -157,6 +159,37 @@ fn fs_close_pipe(p: *FsProc, fd: i32)
         (*p).pipe_ends[fd_heir(@(*p).table, fd)] = p.pipe_ends[fd]
     fd_free(@(*p).table, fd)
 
+# Whether fd is open in p and refers to a pty end (tty/pty.ritz).
+fn fs_is_pty(p: *FsProc, fd: i32) -> bool
+    let desc: *FileDescriptor = fd_get(@(*p).table, fd)
+    desc != 0 as *FileDescriptor and (*desc).kind == FD_KIND_PTY
+
+# The pty end p's fd refers to, or None. Like a pipe end, it lives at the
+# owner fd's index.
+fn fs_pty_of(p: *FsProc, fd: i32) -> Option<PtyEnd>
+    if p == 0 as *FsProc or not fs_is_pty(p, fd)
+        return None
+    Some(p.pty_ends[fd_owner(@(*p).table, fd)])
+
+# Make p's open fd refer to `end` (its count is the caller's business).
+fn fs_bind_pty(p: *FsProc, fd: i32, end: PtyEnd)
+    let desc: *FileDescriptor = fd_get(@(*p).table, fd)
+    (*desc).kind = FD_KIND_PTY
+    (*p).pty_ends[fd] = end
+
+# Close p's pty fd: its end loses one fd. fds 0-2 are never freed (fs/fd.ritz):
+# a closed redirected stdio fd is the console again, as for a pipe.
+fn fs_close_pty(p: *FsProc, fd: i32)
+    match fs_pty_of(p, fd)
+        Some(end) => pty_release(end)
+        None => return
+    if fd < 3
+        (*fd_get(@(*p).table, fd)).kind = FD_KIND_STDIO
+        return
+    if fd_refs(@(*p).table, fd) > 1 and fd_owner(@(*p).table, fd) == fd
+        (*p).pty_ends[fd_heir(@(*p).table, fd)] = p.pty_ends[fd]
+    fd_free(@(*p).table, fd)
+
 # A process starts running: give it an empty fd table and make it current.
 # 0, Errno.Again (FS_MAX_PROCS live already) or Errno.NoMem.
 pub fn fs_process_start(pid: u64) -> i32
@@ -190,6 +223,9 @@ pub fn fs_process_end() -> i32
     while fd < MAX_FDS
         if fs_is_pipe(p, fd)
             fs_close_pipe(p, fd)
+            closed = closed + 1
+        else if fs_is_pty(p, fd)
+            fs_close_pty(p, fd)
             closed = closed + 1
         else if fs_file(p, fd) != 0 as *FsFile
             fs_close_file(p, fd, CloseBy.Exit)
@@ -590,6 +626,8 @@ pub fn sys_fstat(fd: i32) -> Option<Stat>
         return Some(stat_of_entry((*f).meta, (*f).size))
     if p != 0 as *FsProc and fs_is_pipe(p, fd)
         return Some(stat_pipe())
+    if p != 0 as *FsProc and fs_is_pty(p, fd)
+        return Some(stat_pty())
     if fd >= 0 and fd <= 2
         return Some(stat_console())
     None
@@ -619,6 +657,9 @@ pub fn sys_close(fd: i32) -> i64
     let p: *FsProc = fs_current_proc()
     if p != 0 as *FsProc and fs_is_pipe(p, fd)
         fs_close_pipe(p, fd)
+        return 0
+    if p != 0 as *FsProc and fs_is_pty(p, fd)
+        fs_close_pty(p, fd)
         return 0
     if fs_file(p, fd) == 0 as *FsFile
         return Errno.BadF as i64
@@ -1109,6 +1150,98 @@ pub fn is_pipe_fd(fd: i32) -> bool
     let p: *FsProc = fs_current_proc()
     p != 0 as *FsProc and fs_is_pipe(p, fd)
 
+# ============================================================================
+# Pty fds
+# ============================================================================
+#
+# An fd of FD_KIND_PTY refers to one end of a pty pair (tty/pty.ritz), kept
+# in FsProc.pty_ends at the fd's index. pty_open makes the two, a spawn
+# hands the slave end to a child's 0-2 (fs_process_give_stdio), and close or
+# exit releases them (fs_close_pty). The calls here never block: an empty
+# read or a full write is Err(Again), and syscall/runtime/pty.ritz parks the
+# caller.
+
+# pty_open's two fds: [master, slave].
+pub struct PtyFds
+    master: i32
+    slave: i32
+
+# A new pty as two fds of the current process, the lowest free ones:
+# Err(Srch) with none current, Err(NFile) with the pty pool or the fd table
+# full, and nothing left behind.
+pub fn fs_pty_open() -> Result<PtyFds, Errno>
+    let p: *FsProc = fs_current_proc()
+    if p == 0 as *FsProc
+        return Err(Errno.Srch)
+    let pty: i32 = pty_create()?
+    let mfd: i32 = fd_alloc(@(*p).table)
+    if mfd < 0
+        pty_release(pty_master(pty))
+        pty_release(pty_slave(pty))
+        return Err(Errno.NFile)
+    let sfd: i32 = fd_alloc(@(*p).table)
+    if sfd < 0
+        fd_free(@(*p).table, mfd)
+        pty_release(pty_master(pty))
+        pty_release(pty_slave(pty))
+        return Err(Errno.NFile)
+    fs_bind_pty(p, mfd, pty_master(pty))
+    fs_bind_pty(p, sfd, pty_slave(pty))
+    Ok(PtyFds { master: mfd, slave: sfd })
+
+# The pty end the current process's fd refers to, or None.
+pub fn fs_pty_end(fd: i32) -> Option<PtyEnd>
+    fs_pty_of(fs_current_proc(), fd)
+
+# Whether the current process's fd is a pty end.
+pub fn is_pty_fd(fd: i32) -> bool
+    let p: *FsProc = fs_current_proc()
+    p != 0 as *FsProc and fs_is_pty(p, fd)
+
+# Read from the current process's pty fd without blocking: the master's
+# output/echo queue or the slave's line discipline, whichever the end names.
+pub fn fs_pty_read(fd: i32, dst: Span<u8>) -> Result<i64, Errno>
+    match fs_pty_end(fd)
+        Some(end) => match end.side
+            PtySide.Master => pty_master_read(end.pty, dst)
+            PtySide.Slave => pty_slave_read(end.pty, dst)
+        None => Err(Errno.BadF)
+
+# Write to the current process's pty fd without blocking.
+pub fn fs_pty_write(fd: i32, src: Span<u8>) -> Result<i64, Errno>
+    match fs_pty_end(fd)
+        Some(end) => match end.side
+            PtySide.Master => pty_master_write(end.pty, src)
+            PtySide.Slave => pty_slave_write(end.pty, src)
+        None => Err(Errno.BadF)
+
+# The attributes of the current process's pty fd (the pair's line
+# discipline), or None if it is no pty fd.
+pub fn fs_pty_get_flags(fd: i32) -> Option<u32>
+    match fs_pty_end(fd)
+        Some(end) => pty_get_flags(end.pty)
+        None => None
+
+pub fn fs_pty_set_flags(fd: i32, flags: u32)
+    match fs_pty_end(fd)
+        Some(end) => pty_set_flags(end.pty, flags)
+        None => pass
+
+pub fn fs_pty_overruns(fd: i32) -> Option<u32>
+    match fs_pty_end(fd)
+        Some(end) => pty_overruns(end.pty)
+        None => None
+
+pub fn fs_pty_winsize(fd: i32) -> Option<PtyWinsize>
+    match fs_pty_end(fd)
+        Some(end) => pty_winsize(end.pty)
+        None => None
+
+pub fn fs_pty_set_winsize(fd: i32, ws: PtyWinsize)
+    match fs_pty_end(fd)
+        Some(end) => pty_set_winsize(end.pty, ws)
+        None => pass
+
 # Read from the current process's pipe fd without blocking: fs/pipe.ritz's
 # pipe_read, or Err(BadF) if fd is not a pipe's read end.
 pub fn fs_pipe_read(fd: i32, dst: Span<u8>) -> Result<i64, Errno>
@@ -1151,10 +1284,25 @@ fn spawn_stdio_source(map: SpawnStdio, n: i32) -> i32
 # console stdio fd. A file is not (its FsFile, position and write buffer
 # belong to one process).
 fn fs_stdio_source_ok(p: *FsProc, fd: i32) -> bool
-    if fs_is_pipe(p, fd)
+    if fs_is_pipe(p, fd) or fs_is_pty(p, fd)
         return true
     let desc: *FileDescriptor = fd_get(@(*p).table, fd)
     desc != 0 as *FileDescriptor and (*desc).kind == FD_KIND_STDIO
+
+# Hand child fd `n` from parent fd `src`: a pipe or pty end is shared (one
+# more fd on it); a console stdio fd leaves the child's console fd.
+fn fs_give_stdio_one(c: *FsProc, n: i32, src: i32)
+    let p: *FsProc = fs_current_proc()
+    match fs_pipe_of(p, src)
+        Some(end) =>
+            pipe_hold(end)
+            fs_bind_pipe(c, n, end)
+        None =>
+            match fs_pty_of(p, src)
+                Some(end) =>
+                    pty_hold(end)
+                    fs_bind_pty(c, n, end)
+                None => pass
 
 # Give process `child_pid` (just started by fs_process_start, nothing run
 # yet) its fds 0-2 from the current process under `map`: a pipe end is shared
@@ -1176,11 +1324,7 @@ pub fn fs_process_give_stdio(child_pid: u64, map: SpawnStdio) -> Result<(), Errn
         n = n + 1
     n = 0
     while n < 3
-        match fs_pipe_of(p, spawn_stdio_source(map, n))
-            Some(end) =>
-                pipe_hold(end)
-                fs_bind_pipe(c, n, end)
-            None => pass
+        fs_give_stdio_one(c, n, spawn_stdio_source(map, n))
         n = n + 1
     Ok(())
 

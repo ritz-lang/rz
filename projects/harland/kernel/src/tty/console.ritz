@@ -47,30 +47,43 @@ import ritzlib.option
 import ritzlib.result { Result }
 import syscall.errno { Errno }
 import proc.table { BLOCK_TTY, BLOCK_WAIT, proc_block, proc_wake, proc_current, proc_current_slot, proc_reap_pending }
-import proc.waitset { waitset_arm, waitset_disarm, waitset_watch_console, waitset_console_ready, waitset_pipe_fired }
+import proc.waitset { waitset_arm, waitset_disarm, waitset_watch_console, waitset_console_ready, waitset_pipe_fired, waitset_pty_fired }
 import proc.waitq { waitq_can_park }
 import arch.x86_64.tsc { deadline_passed }
 import proc.sched { sched_block }
 import syscall.runtime.process { process_kill_current }
-import tty.ldisc { ldisc_input, ldisc_readable, ldisc_read, ldisc_take_intr, ldisc_intr_pending, ldisc_take_echo, ldisc_get_flags, ldisc_overruns }
+import tty.ldisc { Ldisc }
 
 # A process killed by Ctrl-C exits with this status.
 pub const TTY_INTR_STATUS: i32 = 130
 
 var g_console_echo: [64]u8
+# The console's terminal state: its line discipline, separate from every
+# pseudo-terminal's.
+var g_ldisc: Ldisc
+
+# The console's line discipline, for tty/restore.ritz's exit path and for the
+# tty syscalls that name fd 0-2.
+pub fn tty_console_ldisc() -> *Ldisc
+    @&g_ldisc
+
+# Cook the console's discipline at boot: a zeroed instance has no flags and
+# no counters. Called before the receive interrupt is enabled.
+pub fn tty_console_init()
+    g_ldisc.reset()
 
 # Send the echo the line discipline queued, straight to COM1: this runs in
 # the IRQ handler, which must not touch the TX ring a syscall it interrupted
 # may be filling. The framebuffer console shows it too (AGAST #4868).
 fn tty_console_send_echo()
-    var n: i64 = ldisc_take_echo(@g_console_echo[0], 64)
+    var n: i64 = g_ldisc.take_echo(@g_console_echo[0], 64)
     while n > 0
         var i: i64 = 0
         while i < n
             serial_out_byte(g_console_echo[i])
             i = i + 1
         fbcon_write(StrView { ptr: @g_console_echo[0], len: n })
-        n = ldisc_take_echo(@g_console_echo[0], 64)
+        n = g_ldisc.take_echo(@g_console_echo[0], 64)
 
 # Console input from any keyboard (AGAST #4888, docs/USB.md "Data path"):
 # COM1's receive half (tty_console_pull), the PS/2 keyboard's IRQ 1 and the
@@ -84,7 +97,7 @@ fn tty_console_send_echo()
 # process to kill for a Ctrl-C.
 pub fn tty_console_input(bytes: StrView, from_user: bool) -> bool
     for i in 0..bytes.len
-        ldisc_input(bytes.get(i))
+        g_ldisc.input(bytes.get(i))
     tty_console_send_echo()
     proc_wake(BLOCK_TTY)
     waitset_console_ready()
@@ -118,16 +131,16 @@ fn tty_console_pull(from_user: bool) -> bool
 # A Ctrl-C is waiting and the running process is in the foreground to take
 # it. A Ctrl-C for anyone else is dropped here (the line already was).
 fn tty_console_intr_due() -> bool
-    if not ldisc_intr_pending()
+    if not g_ldisc.intr_pending()
         return false
     if not tty_fg_is_current()
-        ldisc_take_intr()
+        g_ldisc.take_intr()
         return false
     true
 
 # Kill the foreground process for a Ctrl-C. Never returns.
 fn tty_console_kill_foreground()
-    ldisc_take_intr()
+    g_ldisc.take_intr()
     process_kill_current(TTY_INTR_STATUS)
 
 # The IRQ 4 handler's receive half: COM1's bytes into tty_console_input.
@@ -142,7 +155,7 @@ pub fn tty_console_irq_kill()
 
 # At the end of every syscall: deliver a Ctrl-C that arrived during it.
 pub fn tty_console_check_intr()
-    if ldisc_intr_pending()
+    if g_ldisc.intr_pending()
         disable_interrupts()
         let due: bool = tty_console_intr_due()
         enable_interrupts()
@@ -161,8 +174,8 @@ pub fn tty_console_read(buf: *u8, count: i64) -> i64
         if tty_console_intr_due()
             enable_interrupts()
             tty_console_kill_foreground()
-        if ldisc_readable()
-            n = ldisc_read(buf, count)
+        if g_ldisc.readable()
+            n = g_ldisc.read(buf, count)
             enable_interrupts()
         else
             # Until COM1's interrupt wakes it; returns with IF=0.
@@ -179,7 +192,7 @@ pub fn tty_console_readable() -> bool
     if tty_console_intr_due()
         enable_interrupts()
         tty_console_kill_foreground()
-    let ready: bool = ldisc_readable()
+    let ready: bool = g_ldisc.readable()
     enable_interrupts()
     ready
 
@@ -200,11 +213,11 @@ pub fn tty_console_wait(for_input: bool, deadline: Option<u64>) -> bool
             waitset_disarm(slot)
             enable_interrupts()
             tty_console_kill_foreground()
-        ready = ldisc_readable()
+        ready = g_ldisc.readable()
         if (for_input and ready) or not waitq_can_park() or proc_reap_pending(proc_current())
             break
-        # A poll watching pipes (#4955) re-checks its set after a change.
-        if waitset_pipe_fired(slot)
+        # A poll watching pipes or ptys re-checks its set after a change.
+        if waitset_pipe_fired(slot) or waitset_pty_fired(slot)
             break
         match deadline
             Some(t) =>
@@ -223,7 +236,7 @@ pub fn tty_console_wait(for_input: bool, deadline: Option<u64>) -> bool
 
 pub fn tty_console_get_flags() -> u32
     disable_interrupts()
-    let f: u32 = ldisc_get_flags()
+    let f: u32 = g_ldisc.get_flags()
     enable_interrupts()
     f
 
@@ -231,7 +244,7 @@ pub fn tty_console_get_flags() -> u32
 # (#4831): tty_getattr's TtyAttrs.overruns.
 pub fn tty_console_overruns() -> u32
     disable_interrupts()
-    let n: u32 = ldisc_overruns()
+    let n: u32 = g_ldisc.overruns()
     enable_interrupts()
     n
 
@@ -239,7 +252,7 @@ pub fn tty_console_overruns() -> u32
 # (tty/restore.ritz, #4958).
 pub fn tty_console_set_flags(flags: u32)
     disable_interrupts()
-    tty_restore_set_attrs(flags)
+    tty_restore_set_attrs(@&g_ldisc, flags)
     enable_interrupts()
 
 # tty_setfg: TTY_FG_NONE, TTY_FG_CHILDREN, or TTY_FG_PID and a pid

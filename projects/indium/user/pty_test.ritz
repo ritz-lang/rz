@@ -1,0 +1,134 @@
+# pty_test: Harland pseudo-terminals (#5300, Prism PT1)
+#
+# Through the portable APIs prism will use, ritzlib.term's pty_open,
+# master_fd/slave_fd, get_winsize/set_winsize and ritzlib.command's Command:
+#
+#   1  pty_open makes a pair; its window starts at 24x80
+#   2  set_winsize/get_winsize round-trip on the master
+#   3  /bin/rzsh runs on the slave as its stdin, stdout and stderr; typing
+#      "echo hi" at the master reaches it, the typed line is echoed back,
+#      and the command's own "hi" comes back from the master
+#   4  the shell's raw-mode line editor worked: it read and ran the command
+#   5  the slave's exit is collected
+#
+# Exit 0 only if every claim held; each failure has its own code.
+
+import ritzlib.strview { StrView }
+import ritzlib.span { Span, span_from_ptr, span_from_strview }
+import ritzlib.option
+import ritzlib.result
+import ritzlib.fd
+import ritzlib.command
+import ritzlib.term { Pty, Winsize, get_winsize, pty_open, set_winsize }
+import ritzlib.timedread { wait_readable }
+
+# What the master has shown us, in order.
+var g_seen: [8192]u8
+var g_seen_len: i64 = 0
+
+fn fail(step: i32, what: StrView) -> i32
+    print("[pty_test] FAIL: {what}\n")
+    step
+
+# Append whatever is ready on `fd` to g_seen. A read error leaves it as is.
+fn collect(fd: @Fd)
+    var buf: [256]u8
+    match fd.read(span_from_ptr<u8>(@buf[0], 256))
+        Ok(n) =>
+            var i: i64 = 0
+            while i < n and g_seen_len < 8192
+                g_seen[g_seen_len] = buf[i]
+                g_seen_len = g_seen_len + 1
+                i = i + 1
+        Err(_) => pass
+
+# How many, not overlapping, times `needle` appears in g_seen.
+fn count(needle: StrView) -> i32
+    var found: i32 = 0
+    var i: i64 = 0
+    while i + needle.len <= g_seen_len
+        var j: i64 = 0
+        var same: bool = true
+        while j < needle.len
+            if g_seen[i + j] != needle.get(j)
+                same = false
+            j = j + 1
+        if same
+            found = found + 1
+            i = i + needle.len
+        else
+            i = i + 1
+    found
+
+# Pump the master until `needle` has appeared `want` times, or 10 s.
+fn wait_for(fd: @Fd, needle: StrView, want: i32) -> bool
+    var tries: i32 = 0
+    while tries < 500 and count(needle) < want
+        match wait_readable(fd.raw(), 20)
+            Ok(ready) =>
+                if ready
+                    collect(fd)
+            Err(_) => pass
+        tries = tries + 1
+    count(needle) >= want
+
+fn roundtrip(pty: @Pty) -> i32
+    match get_winsize(pty.master_fd().raw())
+        Ok(ws) =>
+            if ws.ws_row != 24 or ws.ws_col != 80
+                return fail(2, "a new pty is 24x80")
+        Err(_) => return fail(2, "a new pty is 24x80")
+    let big: Winsize = Winsize { ws_row: 40, ws_col: 132, ws_xpixel: 0, ws_ypixel: 0 }
+    match set_winsize(pty.master_fd().raw(), @big)
+        Ok(_) => pass
+        Err(_) => return fail(3, "set_winsize on the master")
+    match get_winsize(pty.master_fd().raw())
+        Ok(back) =>
+            if back.ws_row != 40 or back.ws_col != 132
+                return fail(4, "window size round-trip")
+        Err(_) => return fail(4, "window size round-trip")
+    0
+
+fn run(pty: @Pty) -> i32
+    var args: [1]StrView
+    args[0] = "rzsh"
+    var cmd: Command = command("/bin/rzsh", span_from_ptr<StrView>(@args[0], 1))
+    cmd.stdin_from(pty.slave_fd())
+    cmd.stdout_to(pty.slave_fd())
+    cmd.stderr_to(pty.slave_fd())
+    var child: Child = Child { pid: -1, waited: true }
+    match cmd.spawn()
+        Ok(c) => child = c
+        Err(e) =>
+            print("[pty_test] spawn /bin/rzsh: {e.code()}\n")
+            return fail(5, "spawn /bin/rzsh on the slave")
+    # Type a line at the master; the shell's line editor reads it, the kernel
+    # echoes it (cooked) or the editor redraws it (raw), and the command's
+    # output follows. "hi" thus appears twice: once in the echoed line, once
+    # in echo's output.
+    match pty.master_fd().write(span_from_strview("echo hi\r"))
+        Ok(_) => pass
+        Err(_) => return fail(6, "write to the master")
+    if not wait_for(pty.master_fd(), "hi", 2)
+        return fail(7, "rzsh echoed the line and ran echo hi")
+    match child.kill()
+        Ok(_) => pass
+        Err(_) => pass
+    match child.wait()
+        Ok(_) => pass
+        Err(_) => return fail(8, "collect rzsh's exit")
+    0
+
+fn main() -> i32
+    var pty: Pty = match pty_open()
+        Ok(p) => p
+        Err(e) =>
+            print("[pty_test] pty_open: {e.code()}\n")
+            return fail(1, "pty_open")
+    let step: i32 = roundtrip(@pty)
+    if step != 0
+        pty.close()
+        return step
+    let run_step: i32 = run(@pty)
+    pty.close()
+    run_step

@@ -96,6 +96,9 @@ ABI = {
     "WaitNohang": 91, "Kill": 92, "Nanosleep": 93, "ClockGettime": 94,
     # ClockSettime (95): rebase CLOCK_REALTIME, CAP_TYPE_CLOCK (#5288).
     "ClockSettime": 95,
+    # PtyOpen (96), TtyGetwinsize (97), TtySetwinsize (98): a pty pair and its
+    # window (#5300).
+    "PtyOpen": 96, "TtyGetwinsize": 97, "TtySetwinsize": 98,
     # Rename (82, Linux's number): ritz1's atomic cache writes (#4959).
     "Rename": 82,
     "IpcSend": 30, "IpcRecv": 31, "IpcClose": 33,
@@ -174,7 +177,7 @@ DISPATCHED = {
     "Sync", "Smp", "ShmMap", "DrvIrqWait", "DrvMmioMap", "DrvDmaAlloc", "DrvDmaFree", "NetInfo", "NetAddr", "NetAttach", "Poll",
     "ShmWait", "ShmNotify", "NetPublish", "DrvNotifyWait",
     "Stat", "Fstat", "SmpUser", "SmpUserLocal", "Getdents64",
-    "Rmdir", "Unlink", "Pipe", "SpawnIo",
+    "Rmdir", "Unlink", "Pipe", "SpawnIo", "PtyOpen", "TtyGetwinsize", "TtySetwinsize",
     "WaitNohang", "Kill", "Nanosleep", "ClockGettime", "ClockSettime", "Rename",
     "GetRandom", "Openat", "Mkdirat", "SysfsRegister",
     "PcmPlay",

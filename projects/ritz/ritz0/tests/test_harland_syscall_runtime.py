@@ -63,6 +63,8 @@ AREAS = {
         "sys_rmdir_handler", "sys_write_handler",
         "sys_read_handler", "sys_readdir_handler", "tty_fd_ok",
         "sys_tty_getattr_handler", "sys_tty_setattr_handler", "sys_tty_setfg_handler",
+        # TtyGetwinsize (97), TtySetwinsize (98): a pty's window (#5300).
+        "sys_tty_getwinsize_handler", "sys_tty_setwinsize_handler",
         "sys_sync_handler",
         "sys_getdents64_handler",  # Getdents64 (217), #4947
         "sys_rename_handler",  # Rename (82), #4959
@@ -108,6 +110,8 @@ AREAS = {
     "smp_user": ["sys_smp_user_handler", "sys_smp_user_local_handler"],
     # Pipe (29) and the blocking pipe read/write (#4955).
     "pipe": ["sys_pipe_handler", "pipe_read_wait", "pipe_write_wait", "pipe_changed"],
+    # PtyOpen (96) and the blocking pty read/write (#5300).
+    "pty": ["sys_pty_open_handler", "pty_read_wait", "pty_write_wait", "pty_changed"],
     # ClockGettime (94) and Nanosleep (93): the monotonic clock and sleeping (#4959).
     "time": ["sys_clock_gettime_handler", "sys_clock_settime_handler", "sys_nanosleep_handler", "clock_is_monotonic", "timespec_from_ns", "timespec_sleep_us"],
     # GetRandom (232): the calling CPU's CSPRNG into the caller's buffer.
@@ -271,8 +275,9 @@ def test_table_registers_handlers_imported_from_their_area():
     # the kernel CSPRNG); 67 with Openat (257) and Mkdirat (258, #5234);
     # 68 with SysfsRegister (233, the /sys service mount); 69 with PcmPlay
     # (234, the HD Audio output); 70 with ClockSettime (95, the wall-clock
-    # service).
-    assert len(regs) == 70, regs
+    # service); 73 with PtyOpen (96), TtyGetwinsize (97) and TtySetwinsize
+    # (98, #5300).
+    assert len(regs) == 73, regs
     for _, handler in regs:
         owner = [a for a, fns in AREAS.items() if handler in fns]
         assert len(owner) == 1, f"{handler} is defined in no area module"
