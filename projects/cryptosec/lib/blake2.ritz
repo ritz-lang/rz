@@ -1,0 +1,605 @@
+# lib/blake2.ritz - BLAKE2b and BLAKE2s (RFC 7693)
+#
+# Streaming BLAKE2b (64-bit words, 128-byte blocks) and BLAKE2s (32-bit
+# words, 64-byte blocks): variable digest length, keying, salt and
+# personalization, all set through the algorithm's parameter struct.
+#
+# A parameter struct is validated when the hasher is built: an out-of-range
+# digest length, an over-long key, salt or personalization is a typed
+# `Blake2Error`, never a silent truncation. A keyed hasher keeps its key
+# only so it can wipe it on drop.
+#
+# The compression has no data-dependent branches or indexes: every block
+# runs the same rounds, so the time taken does not reveal the key or the
+# message. Parameters (lengths, salt, personalization) are public.
+
+import ritzlib.endian { endian_read_u32_le, endian_read_u64_le }
+import ritzlib.span
+import ritzlib.strview { StrView }
+
+# ============================================================================
+# Constants
+# ============================================================================
+
+# BLAKE2b: 64-bit words in 128-byte blocks, 12 rounds.
+const BLAKE2B_BLOCK: i64 = 128
+const BLAKE2B_ROUNDS: i64 = 12
+# BLAKE2b digest is 1..64 bytes; key up to 64; salt and person each up to 16.
+pub const BLAKE2B_MAX_DIGEST: i64 = 64
+pub const BLAKE2B_MAX_KEY: i64 = 64
+pub const BLAKE2B_SALT_LEN: i64 = 16
+pub const BLAKE2B_PERSON_LEN: i64 = 16
+
+# BLAKE2s: 32-bit words in 64-byte blocks, 10 rounds.
+const BLAKE2S_BLOCK: i64 = 64
+const BLAKE2S_ROUNDS: i64 = 10
+# BLAKE2s digest is 1..32 bytes; key up to 32; salt and person each up to 8.
+pub const BLAKE2S_MAX_DIGEST: i64 = 32
+pub const BLAKE2S_MAX_KEY: i64 = 32
+pub const BLAKE2S_SALT_LEN: i64 = 8
+pub const BLAKE2S_PERSON_LEN: i64 = 8
+
+# BLAKE2b initialisation vector (the SHA-512 IV).
+const BLAKE2B_IV: [8]u64 = [
+    0x6a09e667f3bcc908, 0xbb67ae8584caa73b,
+    0x3c6ef372fe94f82b, 0xa54ff53a5f1d36f1,
+    0x510e527fade682d1, 0x9b05688c2b3e6c1f,
+    0x1f83d9abfb41bd6b, 0x5be0cd19137e2179,
+]
+
+# BLAKE2s initialisation vector (the SHA-256 IV).
+const BLAKE2S_IV: [8]u32 = [
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+]
+
+# The message schedule, flattened: row r of the 10x16 table starts at r*16.
+# BLAKE2s uses the 10 rows; BLAKE2b repeats rows 0 and 1 for 12 rounds.
+const BLAKE2_SIGMA: [160]u8 = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+    14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3,
+    11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4,
+    7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8,
+    9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13,
+    2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9,
+    12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11,
+    13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10,
+    6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5,
+    10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0,
+]
+
+# ============================================================================
+# Errors
+# ============================================================================
+
+# Why a BLAKE2 hasher was not built. Each variant carries the offending
+# length; the caller's algorithm gives the bound.
+pub enum Blake2Error
+    # Digest length is not 1..64 (BLAKE2b) or 1..32 (BLAKE2s).
+    DigestLength(i64)
+    # Key is longer than 64 (BLAKE2b) or 32 (BLAKE2s) bytes.
+    KeyLength(i64)
+    # Salt is longer than 16 (BLAKE2b) or 8 (BLAKE2s) bytes.
+    SaltLength(i64)
+    # Personalization is longer than 16 (BLAKE2b) or 8 (BLAKE2s) bytes.
+    PersonLength(i64)
+
+impl Blake2Error
+    # A stable description for logs and error messages.
+    pub fn message(self: Blake2Error) -> StrView
+        match self
+            Blake2Error.DigestLength(_) => "digest length out of range"
+            Blake2Error.KeyLength(_) => "key too long"
+            Blake2Error.SaltLength(_) => "salt too long"
+            Blake2Error.PersonLength(_) => "personalization too long"
+
+# ============================================================================
+# Parameters
+# ============================================================================
+
+# One BLAKE2b hash's parameters. Fields default to an unkeyed 64-byte digest;
+# the `with_` methods replace one at a time. `key`, `salt` and `person` are
+# views into the caller's buffers, read only while building the hasher.
+pub struct Blake2bParams
+    digest_len: i64
+    key: [u8]
+    salt: [u8]
+    person: [u8]
+
+impl Blake2bParams
+    # The defaults: a 64-byte digest, no key, salt or personalization.
+    pub fn new() -> Blake2bParams
+        Blake2bParams {
+            digest_len: BLAKE2B_MAX_DIGEST,
+            key: span_empty<u8>(),
+            salt: span_empty<u8>(),
+            person: span_empty<u8>(),
+        }
+
+    # The same parameters with an `n`-byte digest.
+    pub fn with_digest_len(self: @Blake2bParams, n: i64) -> Blake2bParams
+        Blake2bParams {
+            digest_len: n,
+            key: self.key,
+            salt: self.salt,
+            person: self.person,
+        }
+
+    # The same parameters with a key of at most 64 bytes.
+    pub fn with_key(self: @Blake2bParams, key: [u8]) -> Blake2bParams
+        Blake2bParams {
+            digest_len: self.digest_len,
+            key: key,
+            salt: self.salt,
+            person: self.person,
+        }
+
+    # The same parameters with a salt of at most 16 bytes.
+    pub fn with_salt(self: @Blake2bParams, salt: [u8]) -> Blake2bParams
+        Blake2bParams {
+            digest_len: self.digest_len,
+            key: self.key,
+            salt: salt,
+            person: self.person,
+        }
+
+    # The same parameters with a personalization of at most 16 bytes.
+    pub fn with_person(self: @Blake2bParams, person: [u8]) -> Blake2bParams
+        Blake2bParams {
+            digest_len: self.digest_len,
+            key: self.key,
+            salt: self.salt,
+            person: person,
+        }
+
+# One BLAKE2s hash's parameters. Fields default to an unkeyed 32-byte digest.
+pub struct Blake2sParams
+    digest_len: i64
+    key: [u8]
+    salt: [u8]
+    person: [u8]
+
+impl Blake2sParams
+    # The defaults: a 32-byte digest, no key, salt or personalization.
+    pub fn new() -> Blake2sParams
+        Blake2sParams {
+            digest_len: BLAKE2S_MAX_DIGEST,
+            key: span_empty<u8>(),
+            salt: span_empty<u8>(),
+            person: span_empty<u8>(),
+        }
+
+    # The same parameters with an `n`-byte digest.
+    pub fn with_digest_len(self: @Blake2sParams, n: i64) -> Blake2sParams
+        Blake2sParams {
+            digest_len: n,
+            key: self.key,
+            salt: self.salt,
+            person: self.person,
+        }
+
+    # The same parameters with a key of at most 32 bytes.
+    pub fn with_key(self: @Blake2sParams, key: [u8]) -> Blake2sParams
+        Blake2sParams {
+            digest_len: self.digest_len,
+            key: key,
+            salt: self.salt,
+            person: self.person,
+        }
+
+    # The same parameters with a salt of at most 8 bytes.
+    pub fn with_salt(self: @Blake2sParams, salt: [u8]) -> Blake2sParams
+        Blake2sParams {
+            digest_len: self.digest_len,
+            key: self.key,
+            salt: salt,
+            person: self.person,
+        }
+
+    # The same parameters with a personalization of at most 8 bytes.
+    pub fn with_person(self: @Blake2sParams, person: [u8]) -> Blake2sParams
+        Blake2sParams {
+            digest_len: self.digest_len,
+            key: self.key,
+            salt: self.salt,
+            person: person,
+        }
+
+# ============================================================================
+# BLAKE2b
+# ============================================================================
+
+# A streaming BLAKE2b hasher. `update` may be called any number of times;
+# `finish` reads a copy of the state, so the hasher can keep absorbing.
+pub struct Blake2b
+    h: [8]u64
+    buffer: [128]u8
+    buflen: i64
+    t_low: u64
+    t_high: u64
+    digest_len: i64
+    key: [64]u8
+
+# A completed BLAKE2b digest: the first `len` bytes of `bytes`.
+pub struct Blake2bDigest
+    bytes: [64]u8
+    len: i64
+
+impl Blake2bDigest
+    # The digest bytes, `length()` of them.
+    pub fn as_slice(self: @Blake2bDigest) -> [u8]
+        let all: [u8] = @self.bytes
+        all[0..self.len]
+
+    # The digest length in bytes.
+    pub fn length(self: @Blake2bDigest) -> i64
+        self.len
+
+impl Drop for Blake2b
+    fn drop(self: @&Blake2b)
+        let key_view: [u8] = @self.key
+        key_view.secure_zero()
+        let buffer_view: [u8] = @self.buffer
+        buffer_view.secure_zero()
+
+# Read a little-endian u64 at byte `at` of `b`.
+fn blake2b_word(b: [u8], at: i64) -> u64
+    endian_read_u64_le(b, at)
+
+# Rotate `x` right by `n` bits.
+fn blake2b_rotr(x: u64, n: u64) -> u64
+    (x >> n) | (x << (64 - n))
+
+# The message word sigma row `r`, column `c` selects.
+fn sigma_word(r: i64, c: i64) -> i64
+    BLAKE2_SIGMA[r * 16 + c] as i64
+
+# One G mixing call of the BLAKE2b round: four words of `v`, two message words.
+fn blake2b_g(v: @&[16]u64, a: i64, b: i64, c: i64, d: i64, x: u64, y: u64)
+    v[a] = v[a] +% v[b] +% x
+    v[d] = blake2b_rotr(v[d] ^ v[a], 32)
+    v[c] = v[c] +% v[d]
+    v[b] = blake2b_rotr(v[b] ^ v[c], 24)
+    v[a] = v[a] +% v[b] +% y
+    v[d] = blake2b_rotr(v[d] ^ v[a], 16)
+    v[c] = v[c] +% v[d]
+    v[b] = blake2b_rotr(v[b] ^ v[c], 63)
+
+# Compress one 128-byte `block` into chaining value `h`. `last` sets the
+# final-block flag; `t_low`/`t_high` are the 128-bit byte counter.
+fn blake2b_compress(h: [8]u64, block: [u8], t_low: u64, t_high: u64, last: bool) -> [8]u64
+    var m: [16]u64
+    for i in 0..16
+        m[i] = blake2b_word(block, i * 8)
+
+    var v: [16]u64
+    for i in 0..8
+        v[i] = h[i]
+        v[i + 8] = BLAKE2B_IV[i]
+    v[12] = v[12] ^ t_low
+    v[13] = v[13] ^ t_high
+    if last
+        v[14] = ~v[14]
+
+    for r in 0..BLAKE2B_ROUNDS
+        let row: i64 = r % 10
+        blake2b_g(@&v, 0, 4, 8, 12, m[sigma_word(row, 0)], m[sigma_word(row, 1)])
+        blake2b_g(@&v, 1, 5, 9, 13, m[sigma_word(row, 2)], m[sigma_word(row, 3)])
+        blake2b_g(@&v, 2, 6, 10, 14, m[sigma_word(row, 4)], m[sigma_word(row, 5)])
+        blake2b_g(@&v, 3, 7, 11, 15, m[sigma_word(row, 6)], m[sigma_word(row, 7)])
+        blake2b_g(@&v, 0, 5, 10, 15, m[sigma_word(row, 8)], m[sigma_word(row, 9)])
+        blake2b_g(@&v, 1, 6, 11, 12, m[sigma_word(row, 10)], m[sigma_word(row, 11)])
+        blake2b_g(@&v, 2, 7, 8, 13, m[sigma_word(row, 12)], m[sigma_word(row, 13)])
+        blake2b_g(@&v, 3, 4, 9, 14, m[sigma_word(row, 14)], m[sigma_word(row, 15)])
+
+    var out: [8]u64
+    for i in 0..8
+        out[i] = h[i] ^ v[i] ^ v[i + 8]
+    out
+
+# The chaining value a BLAKE2b hash starts from: the IV folded with the
+# parameter block (digest length and key length in word 0; salt in words
+# 4..5, personalization in words 6..7, little-endian).
+fn blake2b_initial_h(params: @Blake2bParams) -> [8]u64
+    var h: [8]u64
+    for i in 0..8
+        h[i] = BLAKE2B_IV[i]
+    h[0] = h[0] ^ 0x01010000 ^ ((params.key.len as u64) << 8) ^ (params.digest_len as u64)
+    for i in 0..params.salt.len
+        let word: i64 = 4 + i / 8
+        let shift: u64 = ((i % 8) * 8) as u64
+        h[word] = h[word] ^ ((params.salt[i] as u64) << shift)
+    for i in 0..params.person.len
+        let word: i64 = 6 + i / 8
+        let shift: u64 = ((i % 8) * 8) as u64
+        h[word] = h[word] ^ ((params.person[i] as u64) << shift)
+    h
+
+impl Blake2b
+    # A hasher for `params`, or the reason a parameter is out of range.
+    pub fn new(params: @Blake2bParams) -> Result<Blake2b, Blake2Error>
+        if params.digest_len < 1 or params.digest_len > BLAKE2B_MAX_DIGEST
+            return Err(Blake2Error.DigestLength(params.digest_len))
+        if params.key.len < 0 or params.key.len > BLAKE2B_MAX_KEY
+            return Err(Blake2Error.KeyLength(params.key.len))
+        if params.salt.len < 0 or params.salt.len > BLAKE2B_SALT_LEN
+            return Err(Blake2Error.SaltLength(params.salt.len))
+        if params.person.len < 0 or params.person.len > BLAKE2B_PERSON_LEN
+            return Err(Blake2Error.PersonLength(params.person.len))
+
+        var key: [64]u8 = [0; 64]
+        for i in 0..params.key.len
+            key[i] = params.key[i]
+
+        var hasher: Blake2b = Blake2b {
+            h: blake2b_initial_h(params),
+            buffer: [0; 128],
+            buflen: 0,
+            t_low: 0,
+            t_high: 0,
+            digest_len: params.digest_len,
+            key: key,
+        }
+
+        # The key block is only buffered, not compressed: the reference
+        # implementation feeds it as an update, so with an empty message it
+        # is compressed once as the final block rather than twice.
+        if params.key.len > 0
+            for i in 0..params.key.len
+                hasher.buffer[i] = params.key[i]
+            hasher.buflen = BLAKE2B_BLOCK
+        Ok(hasher)
+
+    # Absorb `data`. Full blocks are held until the next byte arrives, so the
+    # final block is compressed with the final-block flag.
+    pub fn update(self: @&Blake2b, data: [u8])
+        if data.len == 0
+            return
+        var offset: i64 = 0
+        while offset < data.len
+            if self.buflen == BLAKE2B_BLOCK
+                self.advance(BLAKE2B_BLOCK as u64)
+                self.compress_buffer(false)
+                self.buflen = 0
+            let space: i64 = BLAKE2B_BLOCK - self.buflen
+            var take: i64 = data.len - offset
+            if take > space
+                take = space
+            for i in 0..take
+                self.buffer[self.buflen + i] = data[offset + i]
+            self.buflen += take
+            offset += take
+
+    # The digest of everything absorbed so far. Reads a copy of the state, so
+    # the hasher may keep absorbing afterwards.
+    pub fn finish(self: @Blake2b) -> Blake2bDigest
+        var block: [128]u8 = self.buffer
+        for i in self.buflen..BLAKE2B_BLOCK
+            block[i] = 0
+        let t_low: u64 = self.t_low +% (self.buflen as u64)
+        var t_high: u64 = self.t_high
+        if t_low < self.t_low
+            t_high = t_high + 1
+        let block_view: [u8] = @block
+        let h: [8]u64 = blake2b_compress(self.h, block_view, t_low, t_high, true)
+
+        var out: Blake2bDigest
+        out.len = self.digest_len
+        for i in 0..self.digest_len
+            let word: u64 = h[i / 8]
+            let shift: u64 = ((i % 8) * 8) as u64
+            out.bytes[i] = (word >> shift) as u8
+        out
+
+    # Add `add` bytes to the 128-bit block counter.
+    fn advance(self: @&Blake2b, add: u64)
+        let before: u64 = self.t_low
+        self.t_low = self.t_low +% add
+        if self.t_low < before
+            self.t_high = self.t_high + 1
+
+    # Compress the buffered block, which the counter must already include.
+    fn compress_buffer(self: @&Blake2b, last: bool)
+        var block: [128]u8 = self.buffer
+        let block_view: [u8] = @block
+        let t_low: u64 = self.t_low
+        let t_high: u64 = self.t_high
+        self.h = blake2b_compress(self.h, block_view, t_low, t_high, last)
+
+# The BLAKE2b digest of `data` under `params`.
+pub fn blake2b(data: [u8], params: @Blake2bParams) -> Result<Blake2bDigest, Blake2Error>
+    var hasher: Blake2b = Blake2b.new(params)?
+    hasher.update(data)
+    Ok(hasher.finish())
+
+# ============================================================================
+# BLAKE2s
+# ============================================================================
+
+# A streaming BLAKE2s hasher. `update` may be called any number of times;
+# `finish` reads a copy of the state, so the hasher can keep absorbing.
+pub struct Blake2s
+    h: [8]u32
+    buffer: [64]u8
+    buflen: i64
+    total: u64
+    digest_len: i64
+    key: [32]u8
+
+# A completed BLAKE2s digest: the first `len` bytes of `bytes`.
+pub struct Blake2sDigest
+    bytes: [32]u8
+    len: i64
+
+impl Blake2sDigest
+    # The digest bytes, `length()` of them.
+    pub fn as_slice(self: @Blake2sDigest) -> [u8]
+        let all: [u8] = @self.bytes
+        all[0..self.len]
+
+    # The digest length in bytes.
+    pub fn length(self: @Blake2sDigest) -> i64
+        self.len
+
+impl Drop for Blake2s
+    fn drop(self: @&Blake2s)
+        let key_view: [u8] = @self.key
+        key_view.secure_zero()
+        let buffer_view: [u8] = @self.buffer
+        buffer_view.secure_zero()
+
+# Read a little-endian u32 at byte `at` of `b`.
+fn blake2s_word(b: [u8], at: i64) -> u32
+    endian_read_u32_le(b, at)
+
+# Rotate `x` right by `n` bits.
+fn blake2s_rotr(x: u32, n: u32) -> u32
+    (x >> n) | (x << (32 - n))
+
+# One G mixing call of the BLAKE2s round.
+fn blake2s_g(v: @&[16]u32, a: i64, b: i64, c: i64, d: i64, x: u32, y: u32)
+    v[a] = v[a] +% v[b] +% x
+    v[d] = blake2s_rotr(v[d] ^ v[a], 16)
+    v[c] = v[c] +% v[d]
+    v[b] = blake2s_rotr(v[b] ^ v[c], 12)
+    v[a] = v[a] +% v[b] +% y
+    v[d] = blake2s_rotr(v[d] ^ v[a], 8)
+    v[c] = v[c] +% v[d]
+    v[b] = blake2s_rotr(v[b] ^ v[c], 7)
+
+# Compress one 64-byte `block` into chaining value `h`. The byte counter is
+# 64-bit, split into the two 32-bit halves the compression expects.
+fn blake2s_compress(h: [8]u32, block: [u8], total: u64, last: bool) -> [8]u32
+    var m: [16]u32
+    for i in 0..16
+        m[i] = blake2s_word(block, i * 4)
+
+    var v: [16]u32
+    for i in 0..8
+        v[i] = h[i]
+        v[i + 8] = BLAKE2S_IV[i]
+    v[12] = v[12] ^ (total as u32)
+    v[13] = v[13] ^ ((total >> 32) as u32)
+    if last
+        v[14] = ~v[14]
+
+    for r in 0..BLAKE2S_ROUNDS
+        blake2s_g(@&v, 0, 4, 8, 12, m[sigma_word(r, 0)], m[sigma_word(r, 1)])
+        blake2s_g(@&v, 1, 5, 9, 13, m[sigma_word(r, 2)], m[sigma_word(r, 3)])
+        blake2s_g(@&v, 2, 6, 10, 14, m[sigma_word(r, 4)], m[sigma_word(r, 5)])
+        blake2s_g(@&v, 3, 7, 11, 15, m[sigma_word(r, 6)], m[sigma_word(r, 7)])
+        blake2s_g(@&v, 0, 5, 10, 15, m[sigma_word(r, 8)], m[sigma_word(r, 9)])
+        blake2s_g(@&v, 1, 6, 11, 12, m[sigma_word(r, 10)], m[sigma_word(r, 11)])
+        blake2s_g(@&v, 2, 7, 8, 13, m[sigma_word(r, 12)], m[sigma_word(r, 13)])
+        blake2s_g(@&v, 3, 4, 9, 14, m[sigma_word(r, 14)], m[sigma_word(r, 15)])
+
+    var out: [8]u32
+    for i in 0..8
+        out[i] = h[i] ^ v[i] ^ v[i + 8]
+    out
+
+# The chaining value a BLAKE2s hash starts from (parameter block: digest and
+# key length in word 0; salt in words 4..5; personalization in words 6..7).
+fn blake2s_initial_h(params: @Blake2sParams) -> [8]u32
+    var h: [8]u32
+    for i in 0..8
+        h[i] = BLAKE2S_IV[i]
+    h[0] = h[0] ^ 0x01010000 ^ ((params.key.len as u32) << 8) ^ (params.digest_len as u32)
+    for i in 0..params.salt.len
+        let word: i64 = 4 + i / 4
+        let shift: u32 = ((i % 4) * 8) as u32
+        h[word] = h[word] ^ ((params.salt[i] as u32) << shift)
+    for i in 0..params.person.len
+        let word: i64 = 6 + i / 4
+        let shift: u32 = ((i % 4) * 8) as u32
+        h[word] = h[word] ^ ((params.person[i] as u32) << shift)
+    h
+
+impl Blake2s
+    # A hasher for `params`, or the reason a parameter is out of range.
+    pub fn new(params: @Blake2sParams) -> Result<Blake2s, Blake2Error>
+        if params.digest_len < 1 or params.digest_len > BLAKE2S_MAX_DIGEST
+            return Err(Blake2Error.DigestLength(params.digest_len))
+        if params.key.len < 0 or params.key.len > BLAKE2S_MAX_KEY
+            return Err(Blake2Error.KeyLength(params.key.len))
+        if params.salt.len < 0 or params.salt.len > BLAKE2S_SALT_LEN
+            return Err(Blake2Error.SaltLength(params.salt.len))
+        if params.person.len < 0 or params.person.len > BLAKE2S_PERSON_LEN
+            return Err(Blake2Error.PersonLength(params.person.len))
+
+        var key: [32]u8 = [0; 32]
+        for i in 0..params.key.len
+            key[i] = params.key[i]
+
+        var hasher: Blake2s = Blake2s {
+            h: blake2s_initial_h(params),
+            buffer: [0; 64],
+            buflen: 0,
+            total: 0,
+            digest_len: params.digest_len,
+            key: key,
+        }
+
+        # The key block is only buffered, not compressed: the reference
+        # implementation feeds it as an update, so with an empty message it
+        # is compressed once as the final block rather than twice.
+        if params.key.len > 0
+            for i in 0..params.key.len
+                hasher.buffer[i] = params.key[i]
+            hasher.buflen = BLAKE2S_BLOCK
+        Ok(hasher)
+
+    # Absorb `data`. Full blocks are held until the next byte arrives, so the
+    # final block is compressed with the final-block flag.
+    pub fn update(self: @&Blake2s, data: [u8])
+        if data.len == 0
+            return
+        var offset: i64 = 0
+        while offset < data.len
+            if self.buflen == BLAKE2S_BLOCK
+                self.advance(BLAKE2S_BLOCK as u64)
+                self.compress_buffer(false)
+                self.buflen = 0
+            let space: i64 = BLAKE2S_BLOCK - self.buflen
+            var take: i64 = data.len - offset
+            if take > space
+                take = space
+            for i in 0..take
+                self.buffer[self.buflen + i] = data[offset + i]
+            self.buflen += take
+            offset += take
+
+    # The digest of everything absorbed so far. Reads a copy of the state, so
+    # the hasher may keep absorbing afterwards.
+    pub fn finish(self: @Blake2s) -> Blake2sDigest
+        var block: [64]u8 = self.buffer
+        for i in self.buflen..BLAKE2S_BLOCK
+            block[i] = 0
+        let total: u64 = self.total +% (self.buflen as u64)
+        let block_view: [u8] = @block
+        let h: [8]u32 = blake2s_compress(self.h, block_view, total, true)
+
+        var out: Blake2sDigest
+        out.len = self.digest_len
+        for i in 0..self.digest_len
+            let word: u32 = h[i / 4]
+            let shift: u32 = ((i % 4) * 8) as u32
+            out.bytes[i] = (word >> shift) as u8
+        out
+
+    # Add `add` bytes to the 64-bit block counter.
+    fn advance(self: @&Blake2s, add: u64)
+        self.total = self.total +% add
+
+    # Compress the buffered block, which the counter must already include.
+    fn compress_buffer(self: @&Blake2s, last: bool)
+        var block: [64]u8 = self.buffer
+        let block_view: [u8] = @block
+        let total: u64 = self.total
+        self.h = blake2s_compress(self.h, block_view, total, last)
+
+# The BLAKE2s digest of `data` under `params`.
+pub fn blake2s(data: [u8], params: @Blake2sParams) -> Result<Blake2sDigest, Blake2Error>
+    var hasher: Blake2s = Blake2s.new(params)?
+    hasher.update(data)
+    Ok(hasher.finish())
