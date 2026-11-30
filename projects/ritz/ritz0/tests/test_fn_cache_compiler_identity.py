@@ -31,7 +31,7 @@ The observable damage was a bootstrap gate that answered from leftover build
 state rather than from the commit under test, in both directions: incremental
 runs failed with ``PHI node entries do not match predecessors`` on a tree
 whose emitter bug was already fixed, and a separate branch reported a
-``ritz1_selfhosted 0/50`` "NUL-byte miscompilation" that did not reproduce
+``ritz1 0/50`` "NUL-byte miscompilation" that did not reproduce
 from clean.  Both were artefacts of the stale cache, not compiler defects.
 
 These tests pin the fix: the sig records a ``compiler_hash`` and *both* reuse

@@ -268,7 +268,7 @@ def _extract_fn_tokens(all_tokens: list, fn_def) -> list:
 # Where sig files live (AGAST #1807, absorbing #1280).
 #
 # Sig files used to sit next to their sources as `<src>.ritz.sig`, shared by
-# ritz0, ritz1 and ritz1_selfhosted.  The three write different schemas, so
+# ritz0, ritz1_bootstrap and ritz1.  The three write different schemas, so
 # every compiler boundary in a gate (make ritz1_bootstrap, matrix-full, regression
 # stages) threw away the others' entries, and the files littered the source
 # tree (418 under projects/ritz), racing between worktrees and xdist workers.
@@ -280,7 +280,7 @@ def _extract_fn_tokens(all_tokens: list, fn_def) -> list:
 # * cache root: $RITZ_CACHE_DIR, else $XDG_CACHE_HOME/ritz, else
 #   $HOME/.cache/ritz, else /tmp/ritz-cache.
 # * compiler:   "ritz0" here; ritz1 uses the basename of its own binary
-#   ("ritz1_bootstrap", "ritz1_selfhosted"), so the two ritz1 builds stop evicting
+#   ("ritz1_bootstrap", "ritz1"), so the two ritz1 builds stop evicting
 #   each other too.  ritz1/src/fn_cache.ritz implements the same mapping.
 # * realpath:   the source's canonical absolute path, so two worktrees (or
 #   two checkouts) never share an entry.

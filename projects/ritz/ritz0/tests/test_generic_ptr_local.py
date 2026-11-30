@@ -18,7 +18,7 @@ and were already right; they are pinned here so both paths stay in step.
 AGAST #3662: at T = `*U` a `let p: *T` is a `**U` local (the `ptr_arg_*`,
 `ptr_store_ptr_*`, `ptr_field_*` and `ptr_second_ptr_*` rows).
 
-Every row runs on ritz0, ritz1 and ritz1_selfhosted, and all three must exit
+Every row runs on ritz0, ritz1_bootstrap and ritz1, and all three must exit
 with the row's value: ritz0's answer, by running the linked binary.
 """
 

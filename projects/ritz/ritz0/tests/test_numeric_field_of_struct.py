@@ -23,7 +23,7 @@ from deref_rules import no_field
 from ritz0_inproc import run_ritz0
 from test_generic_enum_instance import RITZ1_BUILD, RITZ_ROOT
 
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 PROGRAM = """\
 trait Drop

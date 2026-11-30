@@ -4,7 +4,7 @@
 A room gate has no Docker, so it cannot use `rz-builder` and rebuild the
 compiler itself.  The image already holds the two things such a gate needs:
 `/rz` (the workspace: `rz`, the Python build driver, the Ritz sources and
-`ritz1_selfhosted`) and `/toolchain` (the native tools a build calls and
+`ritz1`) and `/toolchain` (the native tools a build calls and
 their `ldd` closure; `projects/builder/collect_toolchain.sh`).  This module
 exports those two trees from the image as one tarball, names it by the
 builder content key (`builder_src_key.py`), and records the tarball's
@@ -503,7 +503,7 @@ def export_build(image: str, out_dir: Path, key: str | None = None,
                  repo_root: Path | None = None) -> Artifact:
     """Export the **bootstrap** image's compiled tree and /toolchain.
 
-    The runtime image ships only `ritz1_selfhosted`.  A fetched toolchain a
+    The runtime image ships only `ritz1`.  A fetched toolchain a
     CI run seeds must also satisfy `make ritz1-bootstrap`, whose prerequisites
     are the stage-1 `ritz1`, the .ll/.o/.d intermediates and the runtime
     objects -- otherwise a later `make ritz1-bootstrap` (a prerequisite of

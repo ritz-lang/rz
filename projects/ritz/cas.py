@@ -770,7 +770,7 @@ class ArtifactStore:
 
     def _compiler_tmp_entries(self) -> Iterable[Path]:
         """Entries in `<compiler>/tmp`, where a compiler's cache dir is one
-        holding a sandbox `home` (ritz0, ritz1, ritz1_selfhosted, ...)."""
+        holding a sandbox `home` (ritz0, ritz1_bootstrap, ritz1, ...)."""
         parent = self.root.parent
         try:
             children = sorted(parent.iterdir())

@@ -3,7 +3,7 @@
 The tools/ suite is held to its own CPU-s budget (`tools_budget.toml`,
 #5059).  A test that runs a package's real build/test is not a unit test and
 does not belong in it: `make -C projects/<pkg> test|suite`, or `rz test <pkg>
---compiler ritz1_selfhosted`, costs ~7 CPU-s cached, but on a cache miss (a
+--compiler ritz1`, costs ~7 CPU-s cached, but on a cache miss (a
 ritz1/ritzlib change) it rebuilds the compiler and the package.
 test_buddhafinger_isolation.py went 7 -> 137 CPU-s that way and turned every
 ritz1 train's `[tools/ unit tests]` step false-red against a cap sized from
@@ -208,7 +208,7 @@ def package_build(argv: list[str], workspace: pathlib.Path,
     Flagged: `make` in a workspace package's directory (its `-C`, or the
     call's `cwd=`; not the compiler's own, not a dry run); `rz`/`build.py`
     `build|test` with `--all`, or with a compiled compiler
-    (ritz1/ritz1_selfhosted).  A ritz0 `rz test <pkg>` is allowed: it is the
+    (ritz1_bootstrap/ritz1).  A ritz0 `rz test <pkg>` is allowed: it is the
     Python compiler, cheap, and test_nested_packages.py runs one to pin
     #1383's path addressing.
     """
@@ -327,8 +327,8 @@ def test_the_compilers_own_package_is_not_flagged(workspace):
 @pytest.mark.unit
 def test_a_compiled_compiler_rz_test_is_flagged(workspace):
     assert package_build(
-        ["/ws/rz", "test", "buddhafinger", "--compiler", "ritz1_selfhosted"],
-        workspace) == "rz test --compiler ritz1_selfhosted builds a package"
+        ["/ws/rz", "test", "buddhafinger", "--compiler", "ritz1"],
+        workspace) == "rz test --compiler ritz1 builds a package"
     assert package_build(
         ["/ws/rz", "build", "ritz-lsp", "--compiler=ritz1_bootstrap"], workspace)
 
@@ -353,7 +353,7 @@ def test_the_tool_need_not_be_argv_zero(workspace):
     assert package_build(["/usr/bin/python3", "build.py", "test", "--all"],
                          workspace)
     assert package_build(["env", "/ws/rz", "test", "buddhafinger",
-                          "--compiler", "ritz1_selfhosted"], workspace)
+                          "--compiler", "ritz1"], workspace)
 
 
 @pytest.mark.unit

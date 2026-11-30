@@ -1,12 +1,12 @@
 """Matrix test files must not share fixed /tmp paths (AGAST #1735).
 
 run_regression_matrix.py submits (file, compiler) jobs file-major onto a
-thread pool, so a file's ritz0, ritz1 and ritz1_selfhosted runs execute at
+thread pool, so a file's ritz0, ritz1_bootstrap and ritz1 runs execute at
 the same time -- and other rooms gate on the same host. test_level11 wrote
 `/tmp/ritz_test_11b.txt` from all three: one run's O_TRUNC landed between
 another's write and read-back, `assert n == 9` failed, and CI reported
 
-    ritz1_selfhosted  test_level11  FAIL 6/7 [bad-exit]
+    ritz1  test_level11  FAIL 6/7 [bad-exit]
     -> test_level11::test_write_multiple_chunks: bad-exit (code=1)
 
 on 68396dd, then passed on the next commit. It looked like a miscompile from

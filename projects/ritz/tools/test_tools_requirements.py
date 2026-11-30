@@ -62,6 +62,7 @@ LOCAL_MODULES = {
     "ritz1_out_status",  # tools/ritz1_out_status.py, the status + out-param survey (AGAST #4991)
     "check_no_s_strings",
     "check_unused_imports",  # AGAST #3458
+    "check_compiler_names",  # tools/check_compiler_names.py, the retired-name gate (#5068)
     "check_test_tempdirs",
     "check_test_budget",
     "check_suite_count",  # AGAST #4904
@@ -72,6 +73,7 @@ LOCAL_MODULES = {
     "toolchain_gate",  # tools/, the gate's consumer of it (AGAST #5071)
     "repro_check",  # tools/repro_check.py, the reproducible-build gate (AGAST #5187)
     "known_failures",  # tools/known_failures.py, the known-failures schema (AGAST #1834)
+    "compiler_names",  # projects/ritz/compiler_names.py, the --compiler names (#5068)
     "exec_tmpdir",
     "likely_tests",
     "python_deps",  # AGAST #2300

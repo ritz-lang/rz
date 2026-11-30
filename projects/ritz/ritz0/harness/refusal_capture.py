@@ -1,7 +1,7 @@
 """Capture ritz0's refusals from the ritz0-only test files (AGAST #4669).
 
 Self-hosting goal 3 is "ritz1 rejects everything ritz0 rejects".  Most of
-ritz0/tests runs ritz1 beside ritz0, but a file that never mentions ritz1
+ritz0/tests runs ritz1_bootstrap beside ritz0, but a file that never mentions ritz1_bootstrap
 checks ritz0 alone, and every goal-3 gap survey #4631 found was in one of
 those files.  This module records what such a file feeds ritz0, so
 tools/refusal_parity.py can replay it through ritz1 after the suite.
@@ -45,7 +45,7 @@ RITZ_ROOT = RITZ0_DIR.parent
 
 # A test file that names ritz1 (a binary, a fixture, a module) runs it, or
 # says why not; one that never does checks ritz0 alone.  "ritz1" also
-# matches ritz1_selfhosted and ritz1_bin.
+# matches ritz1_bootstrap and ritz1_bin.
 _RITZ1 = re.compile(r"ritz1")
 # Largest source directory worth copying: a test's tmp_path holds a program
 # or a small package, not a tree.

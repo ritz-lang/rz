@@ -7,7 +7,7 @@
 The map itself (StrView and user-struct keys, growth, collisions and Tombs)
 is ritz0/test/test_generic_hashmap.ritz, on the regression matrix.
 
-The row runs on ritz0, ritz1 and ritz1_selfhosted, which must all report the
+The row runs on ritz0, ritz1_bootstrap and ritz1, which must all report the
 same `line:col: message`.
 """
 

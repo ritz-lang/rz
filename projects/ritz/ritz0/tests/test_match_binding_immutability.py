@@ -17,7 +17,7 @@ value into a `var` first.  Reads, `@c`, and moving `c` (`var m = c`, passing
 it by value) stay legal, as does a write through a payload that is a pointer
 or an `@&T`.  A `for x in xs` element was already a `let` (AGAST #2389).
 
-Each row runs on ritz0, ritz1 and ritz1_selfhosted, which must report the same
+Each row runs on ritz0, ritz1 and ritz1, which must report the same
 `line:col: message`.
 """
 
@@ -27,7 +27,7 @@ from test_ref_into_value import _assert_refused, _run
 
 pytestmark = [pytest.mark.integration, pytest.mark.batched]
 
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 HEAD = """\
 import ritzlib.option

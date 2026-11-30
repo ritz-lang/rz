@@ -14,7 +14,7 @@
 # Compiler binaries
 RITZ0 = python3 ../ritz0/ritz0.py
 RITZ1_BOOTSTRAP = build/ritz1_bootstrap
-RITZ1_SELFHOSTED = build/ritz1_selfhosted
+RITZ1_SELFHOSTED = build/ritz1
 
 # Source files - each becomes a separate object file
 SRC_DIR = src
@@ -335,7 +335,7 @@ verify: $(RITZ1_BOOTSTRAP) $(RITZ1_SELFHOSTED)
 	@echo "fn main() -> i32" > $(BUILD_DIR)/test_verify.ritz
 	@echo "  42" >> $(BUILD_DIR)/test_verify.ritz
 	$(RITZ1_BOOTSTRAP) $(BUILD_DIR)/test_verify.ritz -o $(BUILD_DIR)/test_verify.ll
-	@echo "Testing ritz1_selfhosted..."
+	@echo "Testing ritz1..."
 	$(RITZ1_SELFHOSTED) $(BUILD_DIR)/test_verify.ritz -o $(BUILD_DIR)/test_verify_sh.ll
 	@echo "✓ Both compilers work"
 

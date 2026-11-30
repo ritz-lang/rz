@@ -4,7 +4,7 @@
 #
 # regression.sh asks tools/known_failures.py (the one parser and outcome rule
 # every gate shares) about `gate = "regression"` entries in
-# known-failures/<agast>.toml.  ritz1_selfhosted shares ritz1's entries.
+# known-failures/<agast>.toml.  ritz1 shares ritz1_bootstrap's entries.
 #
 # An entry is a claim about the compiler, and claims go stale: the compiler
 # learns to build the example and the entry stays, so the suite keeps
@@ -114,8 +114,8 @@ check "a ritz1 entry does not excuse ritz0" fail "${r%%|*}"
 
 r=$(judge_fail ritz1_bootstrap tier5_async_47_lisp)
 check "listed ritz1_bootstrap + compile failed -> skip" skip "${r%%|*}"
-r=$(judge_fail ritz1_selfhosted tier5_async_47_lisp)
-check "ritz1_selfhosted SHARES ritz1_bootstrap's entry" skip "${r%%|*}"
+r=$(judge_fail ritz1 tier5_async_47_lisp)
+check "ritz1 SHARES ritz1_bootstrap's entry" skip "${r%%|*}"
 
 r=$(judge_fail ritz0 tier1_basics)
 check "a strict PREFIX of an entry does not match" fail "${r%%|*}"
@@ -132,8 +132,8 @@ check "xpass message names the example" yes "$(has "$r" tier1_basics_01_hello)"
 check "xpass message says the example COMPILES" yes "$(has "$r" COMPILES)"
 check "xpass message names the file to edit" yes "$(has "$r" "1365.toml")"
 
-r=$(judge_pass ritz1_selfhosted tier5_async_47_lisp)
-check "ritz1_selfhosted xpasses on ritz1's entry" "0|fail" \
+r=$(judge_pass ritz1 tier5_async_47_lisp)
+check "ritz1 xpasses on ritz1_bootstrap's entry" "0|fail" \
     "$(cut -d'|' -f1-2 <<<"$r")"
 
 # --- fail closed ------------------------------------------------------------
@@ -168,7 +168,7 @@ check "every stage's code path checks for an xpass and stops on one" 2 \
 check "every stage's code path judges compile failures the same way" 2 \
     "$(grep -cE '^\s*judge_compile_failure ' "$rs")"
 check "Stages 3 and 4 both go through the shared differential worker" 2 \
-    "$(grep -cE '^\s*run_compare_stage [34] (ritz1_bootstrap|ritz1_selfhosted) ' "$rs")"
+    "$(grep -cE '^\s*run_compare_stage [34] (ritz1_bootstrap|ritz1) ' "$rs")"
 check "no stage still only warns about a listed example that compiles" 0 \
     "$(grep -cE 'warn .*(but COMPILES|allowlist but)' "$rs")"
 check "the old private-list helpers are gone" 0 \

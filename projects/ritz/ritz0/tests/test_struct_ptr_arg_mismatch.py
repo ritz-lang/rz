@@ -5,7 +5,7 @@ THE DEFECT
 
 ritz0 rejects the ticket's program ("argument 2 of `vec_read_all_fd` has the
 wrong type: Vec$u8* != GrowBuf*", the #1366 diagnostic). ritz1 and
-ritz1_selfhosted compiled and linked it silently: in ritz1's value model
+ritz1 compiled and linked it silently: in ritz1's value model
 every pointer is an i64, so nothing below the type checker ever sees the
 pointee. It ran only because GrowBuf and Vec<u8> share a field layout; with
 different layouts the callee reads and writes the wrong fields.
@@ -41,7 +41,7 @@ RITZ_ROOT = Path(__file__).resolve().parents[2]
 RITZ1_BUILD = RITZ_ROOT / "ritz1" / "build"
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 pytestmark = pytest.mark.integration
 

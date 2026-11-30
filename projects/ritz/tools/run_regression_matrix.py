@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Matrix runner: every [[test]] fn in ritz0/test/*.ritz across 3 compilers.
-Run: python3 projects/ritz/tools/run_regression_matrix.py [--tests REGEX] [--compiler all|ritz0|ritz1_bootstrap|ritz1_selfhosted] [-v]
+Run: python3 projects/ritz/tools/run_regression_matrix.py [--tests REGEX] [--compiler all|ritz0|ritz1_bootstrap|ritz1] [-v]
 """
 
 import argparse, os, re, shutil, signal, subprocess, sys, tempfile, threading
@@ -12,6 +12,8 @@ if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 import exec_tmpdir  # noqa: E402  (AGAST #3704)
 import known_failures as kf  # AGAST #1834
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from compiler_names import normalize as normalize_compiler  # noqa: E402
 
 THIS_FILE = Path(__file__).resolve()
 RITZ_ROOT = THIS_FILE.parent.parent          # projects/ritz
@@ -22,7 +24,7 @@ RUNTIME_O = RITZ_ROOT / "runtime/ritz_start.x86_64.o"
 
 RITZ0 = [sys.executable, str(RITZ_ROOT / "ritz0/ritz0.py")]
 RITZ1 = str(RITZ_ROOT / "ritz1/build/ritz1_bootstrap")
-RITZ1_SH = str(RITZ_ROOT / "ritz1/build/ritz1_selfhosted")
+RITZ1_SH = str(RITZ_ROOT / "ritz1/build/ritz1")
 
 # The ritzlib modules compiled and linked into every matrix cell. Every name
 # must exist as ritzlib/<name>.ritz; a missing one is a hard error
@@ -42,7 +44,7 @@ RITZLIB_MODULES = ["sys", "io", "str", "fmt/digits", "cmp", "strview", "string",
 # Cells that are known to fail live in known-failures/<agast>.toml at the
 # workspace root, as gate = "matrix" entries keyed by (compiler, unit), and are
 # classified by tools/known_failures.py, the one copy of the hard / known /
-# xpass rule (AGAST #1834).  An excuse for ritz1 never covers ritz1_selfhosted:
+# xpass rule (AGAST #1834).  An excuse for ritz1_bootstrap never covers ritz1:
 # the two disagreeing is a self-hosting bug, so each needs its own entry and,
 # if the twins diverge, the passing one turns xpass and the gate goes red.
 #
@@ -630,7 +632,7 @@ def run_exe(argv):
     return ("bad-exit", code, err[:300])
 
 
-COMPILER_NAMES = ("ritz0", "ritz1_bootstrap", "ritz1_selfhosted")
+COMPILER_NAMES = ("ritz0", "ritz1_bootstrap", "ritz1")
 
 
 def parse_compilers(spec):
@@ -642,7 +644,7 @@ def parse_compilers(spec):
     """
     if spec == "all":
         return list(COMPILER_NAMES)
-    names = [n.strip() for n in spec.split(",") if n.strip()]
+    names = [normalize_compiler(n.strip()) for n in spec.split(",") if n.strip()]
     bad = [n for n in names if n not in COMPILER_NAMES]
     if bad or not names:
         raise ValueError(f"unknown compiler(s) {bad or spec!r}; "
@@ -655,12 +657,12 @@ def main():
     ap.add_argument("--tests", default=".*",
                     help="regex over file names (e.g. test_issue_) to select files")
     ap.add_argument("--compiler", default="all",
-                    help="all, ritz0, ritz1_bootstrap, ritz1_selfhosted, or a comma list")
+                    help="all, ritz0, ritz1_bootstrap, ritz1, or a comma list")
     ap.add_argument("--jobs", "-j", type=int, default=min(8, os.cpu_count() or 1))
     ap.add_argument("--verbose", "-v", action="store_true")
     ap.add_argument("--rebuild", action="store_true",
-                    help="Rebuild ritz1 and ritz1_selfhosted before running. "
-                         "Use after editing ritz1 source so the selfhosted "
+                    help="Rebuild ritz1_bootstrap and ritz1 before running. "
+                         "Use after editing ritz1 source so the self-hosted "
                          "binary reflects the changes too.")
     args = ap.parse_args()
 
@@ -676,7 +678,7 @@ def main():
     env = os.environ.copy()
 
     if args.rebuild:
-        print("# Rebuilding ritz1 + ritz1_selfhosted...", flush=True)
+        print("# Rebuilding ritz1_bootstrap + ritz1...", flush=True)
         rc = rebuild_ritz1(env)
         if rc != 0:
             print(f"FATAL: make bootstrap failed (rc={rc})")
@@ -686,7 +688,7 @@ def main():
         selected = parse_compilers(args.compiler)
     except ValueError as e:
         ap.error(str(e))
-    binaries = {"ritz0": None, "ritz1_bootstrap": RITZ1, "ritz1_selfhosted": RITZ1_SH}
+    binaries = {"ritz0": None, "ritz1_bootstrap": RITZ1, "ritz1": RITZ1_SH}
     compilers = [(c, binaries[c]) for c in selected]
 
     test_re = re.compile(args.tests)

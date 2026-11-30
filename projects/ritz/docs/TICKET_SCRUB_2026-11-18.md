@@ -38,7 +38,7 @@ So 328 → 304 is the net change, not the scrub's alone.
 | Ticket | Action | Evidence |
 |---|---|---|
 | #104 | already fixed (was `failed`) | ritz1 has `?` (#134) and aggregate Result payloads (#133); test_issue_try_vec_payload_call passes in the matrix with no EXPECTED_FAILURES entry |
-| #191 | already fixed | ritz1_selfhosted phantom `%NFA`: arena truncation removed by #1267 (9aab44f); hard-coded NFA deleted by c3aa4094 (#1440); Stage 5 asserts the fixed point |
+| #191 | already fixed | ritz1 phantom `%NFA`: arena truncation removed by #1267 (9aab44f); hard-coded NFA deleted by c3aa4094 (#1440); Stage 5 asserts the fixed point |
 | #1298 | already fixed | binaries go to build/<profile>/, root links gitignored; tools/test_bin_links_ignored.py (3baa06e6, #3652) |
 | #1339 | obsolete | `[ci.known_failing.build]` is empty (angelo #1321, tempest #3609, lexis #3689); leftovers tracked by #3610 |
 | #1342 | already fixed | 71c0458b (#1371): the matrix discovers every ritz0/test/*.ritz, with a floor |

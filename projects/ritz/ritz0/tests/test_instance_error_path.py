@@ -11,7 +11,7 @@ called: AGAST #3617), and `get`'s `return *(self.ptr + idx)` moves a T out of
 a pointer.  ritz0 reports it at `.../ritzlib/span.ritz` column 16, on `get`'s
 `return *(self.ptr + idx)` (the line is derived from the source, not pinned, so
 an edit above it does not look like a regression — AGAST #4554); ritz1 and
-ritz1_selfhosted printed `main.ritz:92:12`, a line main.ritz doesn't have,
+ritz1 printed `main.ritz:92:12`, a line main.ritz doesn't have,
 because ref_check located every error in the driver's input file.
 
 Whether a Span of a Drop T should be refused at all is #2159's question; this

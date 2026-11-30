@@ -23,8 +23,8 @@ import test_ritz1_for_header as for_header
 compile_with = for_header.compile_with
 run_with = for_header.run_with
 
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
-RITZ1S = ["ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
+RITZ1S = ["ritz1_bootstrap", "ritz1"]
 
 CORPUS = (
     Path(__file__).resolve().parents[2]

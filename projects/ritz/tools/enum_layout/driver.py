@@ -12,7 +12,7 @@ with an aggregate payload, then prints what it read back -- payload values,
 `sizeof`, and struct-field offsets taken through a pointer.  For each fixture
 the harness:
 
-* compiles it with ritz0 and with ritz1_selfhosted;
+* compiles it with ritz0 and with ritz1;
 * links each `.ll` (clang, `-nostdlib`) and runs it, capturing stdout and the
   exit status;
 * reads the emitted IR: a scalar `store` of an aggregate-typed value, or into a
@@ -27,7 +27,7 @@ Regenerate the reference (the `known_fail` entries are preserved) with:
 
     python3 tools/enum_layout/driver.py --write-expected
 
-The harness needs clang, the ritz1_selfhosted binary and the runtime start
+The harness needs clang, the ritz1 binary and the runtime start
 object; `make enum-layout-diff` builds the last two, and the pytest skips
 (non-gating) when any of them is absent.
 """
@@ -49,7 +49,7 @@ RITZ_ROOT = HERE.parents[1]  # tools/enum_layout -> tools -> projects/ritz
 CORPUS = HERE / "corpus"
 EXPECTED = HERE / "expected.json"
 RITZ0 = RITZ_ROOT / "ritz0" / "ritz0.py"
-RITZ1_SELFHOSTED = RITZ_ROOT / "ritz1" / "build" / "ritz1_selfhosted"
+RITZ1_SELFHOSTED = RITZ_ROOT / "ritz1" / "build" / "ritz1"
 # The runtime start object ritz1's `main` links against.  `make -C runtime`
 # writes it under runtime/; `make -C ritz1 bootstrap` writes an identical copy
 # under ritz1/build/, so either is enough to run the harness after a build.
@@ -84,7 +84,7 @@ _MODULE_PREFIX = re.compile(r"^ritz_module_\d+\.")
 _INT_WIDTH = re.compile(r"^[iu](\d+)$")
 
 
-_BINARIES = {"ritz0": RITZ0, "ritz1_selfhosted": RITZ1_SELFHOSTED}
+_BINARIES = {"ritz0": RITZ0, "ritz1": RITZ1_SELFHOSTED}
 
 
 def executable(compiler: str) -> Path | None:

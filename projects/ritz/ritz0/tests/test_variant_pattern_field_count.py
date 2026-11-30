@@ -28,7 +28,7 @@ from ritz0_inproc import run_ritz0
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 RITZ1_BUILD = RITZ_ROOT / "ritz1" / "build"
-ALL = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+ALL = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 _P = "enum P\n    Two(i32, i32)\n    One(i32)\n    Z\n"
 _Q = "enum Q\n    One(i32)\n    Z\n"

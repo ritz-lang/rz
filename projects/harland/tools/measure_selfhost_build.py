@@ -53,13 +53,14 @@ def intermediate_bytes(directory: Path) -> tuple[int, int]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--compiler", default="ritz1_bootstrap",
-                        choices=("ritz0", "ritz1_bootstrap", "ritz1_selfhosted"))
+                        choices=("ritz0", "ritz1_bootstrap", "ritz1"))
     args = parser.parse_args(argv)
 
     compiler = ROOT / f"projects/ritz/ritz1/build/{args.compiler}"
     if args.compiler != "ritz0" and not compiler.is_file():
+        hint = "ritz1-bootstrap" if args.compiler == "ritz1" else args.compiler
         print(f"measure_selfhost_build: {args.compiler} is not built: run "
-              f"`make -C projects/ritz {args.compiler}`", file=sys.stderr)
+              f"`make -C projects/ritz {hint}`", file=sys.stderr)
         return EXIT_SETUP
 
     # The artifacts are outputs; clearing them makes this one whole build.

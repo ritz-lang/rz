@@ -11,7 +11,7 @@ rc 0 on ritz0 and ritz1, and `zz` could never be called:
 the same case: unlike #3162's four built-ins (test_impl_builtin_refused.py),
 those types don't exist without a declaration.  The impl is now a located
 "unknown type `Foo`" at the impl's type name (after `for` in a trait impl)
-on ritz0, ritz1 and ritz1_selfhosted.
+on ritz0, ritz1_bootstrap and ritz1.
 
 A type the module declares (before or after the impl) or imports is known,
 and its impl is unaffected: the controls below, and

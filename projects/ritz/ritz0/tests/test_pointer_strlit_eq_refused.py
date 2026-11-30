@@ -3,7 +3,7 @@
 
 A bare literal is a StrView (`{ptr, i64}`), so the comparison was a pointer
 against an aggregate: ritz0 wrote an `icmp` clang rejects, and ritz1 /
-ritz1_selfhosted refused it as "struct type 'Span$u8'" with no hint.
+ritz1 refused it as "struct type 'Span$u8'" with no hint.
 
 Ruling (Aaron, 2026-11-14): refuse, don't lower the literal to `*u8`.  A `*u8`
 is not necessarily a string; strings are compared with string functions, so
@@ -31,7 +31,7 @@ from ritz0_inproc import run_ritz0
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 RITZ1_BUILD = RITZ_ROOT / "ritz1" / "build"
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 
 def _main(*lines, pre=""):

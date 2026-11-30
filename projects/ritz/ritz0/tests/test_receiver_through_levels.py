@@ -268,7 +268,7 @@ MOVES = {
 # #2404 (and the UFCS rows, until LARB R66 deleted UFCS, #3496/#3497).
 RITZ1_GAPS = {}
 
-GAPS = {"ritz0": {}, "ritz1_bootstrap": RITZ1_GAPS, "ritz1_selfhosted": RITZ1_GAPS}
+GAPS = {"ritz0": {}, "ritz1_bootstrap": RITZ1_GAPS, "ritz1": RITZ1_GAPS}
 
 
 # AGAST #3518: each table is one test per compiler, a row per case (test_table_rows.py).

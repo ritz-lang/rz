@@ -1,6 +1,6 @@
 """AGAST #5382: the monomorphisation pressure metric and its baseline.
 
-`mono_metrics.sh` compiles a fixed corpus with ritz1_selfhosted and records,
+`mono_metrics.sh` compiles a fixed corpus with ritz1 and records,
 per case, the emitted function count by monomorphised prefix and the IR byte
 size.  The checked-in `mono_baseline.tsv` is a ratchet: a count may fall, not
 rise, and an accepted rise is written deliberately with `--update`.  Compile
@@ -24,7 +24,7 @@ RITZ = TOOLS.parents[1]
 SCRIPT = TOOLS / "mono_metrics.sh"
 BASELINE = TOOLS / "mono_baseline.tsv"
 FIXTURE = TOOLS / "mono_fixture.ritz"
-COMPILER = RITZ / "ritz1" / "build" / "ritz1_selfhosted"
+COMPILER = RITZ / "ritz1" / "build" / "ritz1"
 
 BASELINE_HEADER = "# case\tir_bytes\tir_tol_pct\tfn_allowance\tprefixes\n"
 MEASURED_HEADER = "# case\tir_bytes\tprefixes\n"
@@ -42,7 +42,7 @@ def tool(*args: object) -> subprocess.CompletedProcess[str]:
 def require_compiler() -> None:
     if not COMPILER.exists():
         pytest.fail(
-            f"no ritz1_selfhosted at {COMPILER}; "
+            f"no ritz1 at {COMPILER}; "
             f"run `make -C {RITZ} ritz1-bootstrap`"
         )
 

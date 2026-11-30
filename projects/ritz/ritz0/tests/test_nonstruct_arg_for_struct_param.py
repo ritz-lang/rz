@@ -25,7 +25,7 @@ pytestmark = pytest.mark.batched
 
 compile_with = for_header.compile_with
 
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 HEADER = """\
 import ritzlib.gvec

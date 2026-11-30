@@ -18,7 +18,7 @@ from test_match_endless_loop_arm import _run
 
 pytestmark = pytest.mark.integration
 
-COMPILERS = ["ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz1_bootstrap", "ritz1"]
 
 _HEAD = (
     "import ritzlib.option\n"

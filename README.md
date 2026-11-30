@@ -66,7 +66,7 @@ make -C projects/ritz unit
 
 # Language regression matrix across all three compilers (~35s)
 make -C projects/ritz matrix-full
-# measured 2026-09-12: ritz0 53/53, ritz1 52/53, ritz1_selfhosted 52/53, exit 0.
+# measured 2026-09-12: ritz0 53/53, ritz1_bootstrap 52/53, ritz1 52/53, exit 0.
 # The one failure (test_issue_float_coercion) is excused as AGAST #1370, which
 # is why the gate is green — "exit 0" here does not mean "53/53 everywhere".
 

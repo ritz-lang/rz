@@ -6,7 +6,7 @@ nothing, located at the `T`:
 
     main.ritz:4:10: unknown type `T`: a generic impl declares it, `impl<T> Box<T>`
 
-ritz0's half is #1390.  ritz1 and ritz1_selfhosted reported the same words
+ritz0's half is #1390.  ritz1_bootstrap and ritz1 reported the same words
 with no hint, at each method's `T` instead of the impl's, and compiled the
 program cleanly when no method spelled `T` (AGAST #4002).
 

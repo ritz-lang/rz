@@ -24,7 +24,7 @@ from test_ref_into_value import _assert_refused
 
 pytestmark = pytest.mark.integration
 
-COMPILERS = ["ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz1_bootstrap", "ritz1"]
 
 MAIN = "\npub fn main() -> i32\n    0\n"
 

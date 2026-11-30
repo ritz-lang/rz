@@ -8,7 +8,7 @@ one; a `*u8` or a `String` is converted by the caller (`strview_from_cstr`,
 Like an integer, a StrView needs a catch-all, and a repeated literal is an arm
 no value can reach.
 
-Every row goes through ritz0, ritz1 and ritz1_selfhosted, which must agree.
+Every row goes through ritz0, ritz1_bootstrap and ritz1, which must agree.
 The run rows are what makes a compiler that refuses everything fail: each is
 built, linked and run, and each arm a row's `main` reaches is checked by its
 exit code.

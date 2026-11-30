@@ -409,7 +409,7 @@ Object files are not compared with `cmp`. Text sections are not compared. A byte
 
 ## Tests
 
-rllvm's tests are a fixed `.ll` corpus and a driver that runs clang and the existing linker. They are not a column of `matrix-full`, and they do not run `./rz build --all`. `ritz1_selfhosted` may be used by a person to regenerate a fixture. The regenerated text is committed. CI does not invoke ritz1, ritz0, or the stack matrix to test rllvm.
+rllvm's tests are a fixed `.ll` corpus and a driver that runs clang and the existing linker. They are not a column of `matrix-full`, and they do not run `./rz build --all`. `ritz1` may be used by a person to regenerate a fixture. The regenerated text is committed. CI does not invoke ritz1, ritz0, or the stack matrix to test rllvm.
 
 Corpus path, when the implementation exists: `projects/rllvm/tests/corpus/`. Each entry is a frozen `.ll` plus a one-line profile: `hosted`, `small-pic`, `kernel`, or `large`. Clang is the oracle, invoked with that profile's flags from the table above.
 

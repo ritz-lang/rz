@@ -5,7 +5,7 @@ The general whole-array words said "take its address with @", and `@a` into a
 `*i32` is refused again, as a reference to another type.
 
 `fn f() -> *i32 / var a: [2]i32 = [1, 2] / return a`: ritz1 and
-ritz1_selfhosted refuse the array with its own words, at the array. ritz0's
+ritz1 refuse the array with its own words, at the array. ritz0's
 slot check only refused a value of the pointee's own type, a `:&` param or any
 value into an `@T` / `@&T`, so the array fell through to the emitter: a `ret
 [2 x i32]` from a `ptr` fn that clang rejects, a Python TypeError for a field,
@@ -15,7 +15,7 @@ An array into an `@T`, `@&T` or `*[N]T` is the value-into-reference rule's
 (test_value_into_ref.py), and an array into a Span is too. What's here is the
 array into a `*U` of anything else.
 
-Each row runs on ritz0, ritz1 and ritz1_selfhosted, and all three must report
+Each row runs on ritz0, ritz1_bootstrap and ritz1, and all three must report
 the same `line:col: message`.
 """
 

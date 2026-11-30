@@ -29,8 +29,8 @@ import pytest
 from test_borrow_param_ref_field import _run
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
-SELFHOSTED_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_selfhosted"
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+SELFHOSTED_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 _C = "struct C\n    a: i64\n    b: i64\n\n"
 _E = "enum E\n    A\n    B\n    C\n\n"
@@ -233,8 +233,8 @@ pub fn main() -> i32
 
 @pytest.fixture
 def run_with(ritz1_bin, tmp_path):
-    """_run, by name.  The gate builds ritz1_selfhosted before pytest."""
-    bins = {"ritz1_bootstrap": ritz1_bin, "ritz1_selfhosted": SELFHOSTED_BIN}
+    """_run, by name.  The gate builds ritz1 before pytest."""
+    bins = {"ritz1_bootstrap": ritz1_bin, "ritz1": SELFHOSTED_BIN}
 
     def go(compiler, name, program):
         if compiler == "ritz0":

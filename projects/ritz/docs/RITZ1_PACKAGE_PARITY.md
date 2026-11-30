@@ -7,6 +7,11 @@ Each difference maps to at least one open AGAST ticket.
 
 Survey ticket: #3965.
 
+Naming note (AGAST #5068): the compiler this page calls `ritz1` is the
+stage-1 compiler built by ritz0, now named `ritz1_bootstrap`. The tables
+keep the name it had on the measurement date; today's `ritz1` is the
+self-hosted compiler.
+
 ## Latest measurement
 
 - **Date:** 2026-11-18
@@ -18,7 +23,7 @@ Survey ticket: #3965.
 **Summary:** 28 packages. All 28 build and pass their tests under ritz0.
 Under ritz1, **20 match ritz0 and 8 differ**: 5 fail to build (angelo, harland,
 lexis, prism, tempest), and 3 build but fail tests (nexus, spire, valet).
-ritz1_selfhosted fails in exactly the same packages, with the same diagnostics
+ritz1 fails in exactly the same packages, with the same diagnostics
 and test counts as ritz1.
 
 ## Table
@@ -29,7 +34,7 @@ package has no test files and the command exits 0. A test that is "FAIL (build)"
 ran because its package didn't build, so its tests are **unmeasured** and further
 causes may be hidden behind the build failure.
 
-| package | ritz0 build | ritz0 test | ritz1 build | ritz1 test | ritz1_selfhosted build | ritz1_selfhosted test | blocking tickets |
+| package | ritz0 build | ritz0 test | ritz1 build | ritz1 test | ritz1 build | ritz1 test | blocking tickets |
 |---|---|---|---|---|---|---|---|
 | angelo | ok | 20/20 files, 106 tests | FAIL | FAIL (build) | FAIL | FAIL (build) | #3972 #3973 #3974 #3979 #3421 #3699 #3982 |
 | cryptosec | ok | 34/34, 906 | ok | 34/34, 906 | ok | 34/34, 906 | |
@@ -106,9 +111,9 @@ per package, and the logs show which package caused what. Set TMPDIR to disk,
 not `/tmp`. Run at most 3–4 packages at a time, and pause when load1 > 25.
 
 ```bash
-make -C projects/ritz/ritz1 bootstrap          # builds ritz1 and ritz1_selfhosted
+make -C projects/ritz/ritz1 bootstrap          # builds ritz1_bootstrap and ritz1
 export TMPDIR=~/.cache/parity/tmp; mkdir -p "$TMPDIR"
-for c in ritz0 ritz1 ritz1_selfhosted; do
+for c in ritz0 ritz1_bootstrap ritz1; do
   for p in $(./rz0 list | awk 'NF && $2 ~ /^[0-9]/ {print $1}'); do
     /usr/bin/time -v ./rz build "$p" --compiler "$c" > "logs/$c/$p.build.log" 2>&1
     /usr/bin/time -v ./rz test  "$p" --compiler "$c" > "logs/$c/$p.test.log"  2>&1

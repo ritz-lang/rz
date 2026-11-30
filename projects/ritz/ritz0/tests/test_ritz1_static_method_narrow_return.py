@@ -7,7 +7,7 @@ of `emit_expr_method` returned the raw `call i32` register, so a consumer
 emitted `trunc i64 %.5 to i32` (or `icmp ... i64 %.5`) on an i32 value and
 clang rejected the IR.
 
-Each program below is built by ritz0 (the oracle), ritz1 and ritz1_selfhosted,
+Each program below is built by ritz0 (the oracle), ritz1_bootstrap and ritz1,
 linked and run; all three must exit with the same expected code.
 """
 
@@ -25,7 +25,7 @@ RITZ_ROOT = Path(__file__).resolve().parents[2]
 RITZ1_BUILD = RITZ_ROOT / "ritz1" / "build"
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 pytestmark = pytest.mark.integration
 

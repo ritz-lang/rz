@@ -123,7 +123,7 @@ def test_classify_reads_an_errored_summary_as_error(buildpy):
 
 # A file that parses but does not compile (an unknown function), under each
 # compiler: the ritz1 family shares _ritz1_compile, so ritz1 stands for
-# ritz1_selfhosted. And one that does not parse at all, which test_runner's
+# ritz1. And one that does not parse at all, which test_runner's
 # own [[test]] discovery rejects before any compiler runs.
 DOES_NOT_COMPILE = "[[test]]\nfn test_a() -> i32\n    assert nope() == 7\n    0\n"
 DOES_NOT_PARSE = "[[test]]\nfn test_a() -> i32\n    assert )\n    0\n"

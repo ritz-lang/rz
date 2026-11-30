@@ -11,7 +11,7 @@ ones through `index_mut`, and a plain `m[k] = v` through `index_set` (or
 ritz0 used to rewrite `m[k]` only for a local whose type was named `HashMapI64`,
 and ritz1 emitted invalid IR for it.
 
-Each row runs on ritz0, ritz1 and ritz1_selfhosted; refusals must report the same
+Each row runs on ritz0, ritz1_bootstrap and ritz1; refusals must report the same
 `line:col: message` on all three, located at the `[`.
 
 The runs and the refusals are each a table per compiler (AGAST #3889): runs

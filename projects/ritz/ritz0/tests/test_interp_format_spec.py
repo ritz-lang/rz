@@ -22,7 +22,7 @@ unformatted.
     NOT_PRINTED  each remaining valid spec, refused with LATER_MSG (print,
                  eprint and format_into)
     test_debug_spec_prints_a_scalar
-                 `{x:?}` runs on ritz0, ritz1 and ritz1_selfhosted
+                 `{x:?}` runs on ritz0, ritz1_bootstrap and ritz1
     test_placeholders_without_a_spec_are_unchanged
                  `{x}`, a call, `{{x}}`, a struct literal and a char
                  literal holding `:` still print the same bytes

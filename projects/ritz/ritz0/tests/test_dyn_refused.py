@@ -1,5 +1,5 @@
 """AGAST #1620 / #2298: `dyn` is a reserved keyword, and every use of it is
-refused at the `dyn` token, by ritz0, ritz1 and ritz1_selfhosted alike.
+refused at the `dyn` token, by ritz0, ritz1_bootstrap and ritz1 alike.
 
     fn md(p: @P) -> dyn Speak       # error at the `dyn`
         return p as dyn Speak       # and here
@@ -37,7 +37,7 @@ pytestmark = pytest.mark.integration
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 RITZ1_BUILD = RITZ_ROOT / "ritz1" / "build"
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 MESSAGE = "`dyn Trait` is not supported (AGAST #1620)"
 

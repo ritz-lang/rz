@@ -1,5 +1,5 @@
 """AGAST #2359: `G + i` on a module-level `*Struct` global strides by
-sizeof(Struct) on ritz1 and ritz1_selfhosted.
+sizeof(Struct) on ritz1_bootstrap and ritz1.
 
 THE DEFECT
 
@@ -15,7 +15,7 @@ ref_check.ritz worked around it until this fix.
 
 THE TESTS
 
-  * oracle: each program exits 42 under ritz0, ritz1 and ritz1_selfhosted.
+  * oracle: each program exits 42 under ritz0, ritz1_bootstrap and ritz1.
   * IR: ritz1 scales `G + i` by 24 for a 24-byte P.
 """
 
@@ -32,10 +32,10 @@ import fast_link
 from ritz0_inproc import run_ritz0
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
-SELFHOSTED_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_selfhosted"
+SELFHOSTED_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 STRUCT = """\
 struct P
@@ -141,12 +141,12 @@ def _run(compiler: str, binary, tmp_path: Path, name: str, program: str) -> int:
 
 @pytest.fixture(scope="session")
 def binaries(ritz1_bin):
-    """{compiler: binary}.  The gate builds ritz1_selfhosted before pytest;
+    """{compiler: binary}.  The gate builds ritz1 before pytest;
     never skip (#1327)."""
     assert SELFHOSTED_BIN.exists(), (
         f"{SELFHOSTED_BIN} missing; run `make -C ritz1 bootstrap`"
     )
-    return {"ritz0": None, "ritz1_bootstrap": ritz1_bin, "ritz1_selfhosted": SELFHOSTED_BIN}
+    return {"ritz0": None, "ritz1_bootstrap": ritz1_bin, "ritz1": SELFHOSTED_BIN}
 
 
 @pytest.mark.integration

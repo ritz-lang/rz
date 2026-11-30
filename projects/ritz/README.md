@@ -10,7 +10,7 @@ Ritz is a systems programming language designed to be used everywhere - from bar
 
 The compiler is developed in three stages: `ritz0` is a Python bootstrap compiler
 that implements enough of the language to compile the self-hosted `ritz1`
-compiler; `ritz1_selfhosted` is `ritz1` compiled by `ritz1`. All three exist and
+compiler; `ritz1` is `ritz1_bootstrap` compiled by `ritz1`. All three exist and
 are exercised by the regression matrix. `examples/` holds **82** example packages
 (directories with a `ritz.toml`) across five tiers — not the "48 graduated
 examples" this README claimed for months.
@@ -46,7 +46,7 @@ target exists**. (`make ritz0` exits 0 printing
 # Build ritz1_bootstrap (self-hosted compiler, compiled by ritz0)
 make -C ritz1 ritz1_bootstrap
 
-# Build ritz1_selfhosted (ritz1 compiled by itself)
+# Build ritz1 (ritz1_bootstrap compiled by itself)
 make -C ritz1 bootstrap
 
 # Confirm both binaries compile a program
@@ -133,7 +133,7 @@ pub fn main(args: Span<StrView>) -> i32
 ## Status
 
 **Active development.** The bootstrap is closed: `ritz1` builds, it recompiles
-itself into `ritz1_selfhosted`, and the regression matrix runs all three stages.
+itself into `ritz1`, and the regression matrix runs all three stages.
 `make -C ritz1 verify` confirms both Ritz-built binaries compile a program.
 
 Don't trust a hardcoded table here — this one claimed "48/48 examples" and
@@ -147,7 +147,7 @@ make matrix-full
 Until AGAST #1371 the matrix reported "53/53": it ran only the FIRST
 `[[test]]` fn of each of 53 hardcoded files — 53 of 560 test fns. It now runs
 every `[[test]]` fn of every file in `ritz0/test/`. Measured 2026-10-04, exit 0:
-`ritz0 550/564`, `ritz1 381/564`, `ritz1_selfhosted 381/564` (4 skipped on a
+`ritz0 550/564`, `ritz1_bootstrap 381/564`, `ritz1 381/564` (4 skipped on a
 host without SHA-NI). Every failure is listed in `known-failures/<agast>.toml`
 (`gate = "matrix"`) against its own AGAST ticket, and the list is
 strict-xpass — *exit 0 means "nothing unexpected", not "everything passes"*;

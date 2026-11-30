@@ -10,7 +10,7 @@ programs ritz0 ACCEPTS.  A program ritz0 rejects and ritz1 accepts was
 invisible unless someone wrote a dedicated differential.
 
 This file is the corpus: (program, expected diagnostic) rows compiled by
-ritz0, ritz1 and ritz1_selfhosted, with parity asserted on the verdict and
+ritz0, ritz1_bootstrap and ritz1, with parity asserted on the verdict and
 the diagnostic's ``unit.ritz:line:col``.
 
 WHAT "PARITY" MEANS HERE (AGAST #3928)
@@ -31,8 +31,8 @@ position is the part that must agree.
 KNOWN GAPS
 
 Seeding found a real disagreement, which is this gate doing its job: for 14
-of the 16 else-less-if shapes ritz1 (and ritz1_selfhosted, which agrees with
-ritz1) refuses at a parser position rather than at ritz0's value position.
+of the 16 else-less-if shapes ritz1_bootstrap (and ritz1, which agrees with
+ritz1_bootstrap) refuses at a parser position rather than at ritz0's value position.
 They are pinned as ``gap=4543`` rows -- the verdict and the rule still have
 to hold; the position mismatch is the ticket.  The pin is strict: if the
 ritz1 family starts pointing where ritz0 does, this file fails until the gap
@@ -50,7 +50,7 @@ family must match it.
 
 Wiring: this file is under ritz0/tests/, so the gate's "ritz0 unit tests"
 step runs it.  It needs no ritz1 build of its own: ``ritz1_bin`` is the
-session's binary and ``ritz1_selfhosted`` is built by the gate's bootstrap
+session's binary and ``ritz1`` is built by the gate's bootstrap
 step.  ``scripts/test-regression-reject-parity.sh`` proves the test goes red on an
 injected divergence (``RITZ_REJECT_PARITY_INJECT``) and is itself picked up by
 the "Regression harness self-tests" gate step.
@@ -68,7 +68,7 @@ import pytest
 HERE = Path(__file__).resolve().parents[1]          # projects/ritz/ritz0
 RITZ_ROOT = HERE.parent                             # projects/ritz
 POSITION_RE = re.compile(r"unit\.ritz:(\d+):(\d+):")
-COMPILERS = ("ritz0", "ritz1_bootstrap", "ritz1_selfhosted")
+COMPILERS = ("ritz0", "ritz1_bootstrap", "ritz1")
 CRASH = "Traceback (most recent call last)"
 
 
@@ -279,14 +279,14 @@ def _row_failures(rid: str, row: Row, results: dict[str, tuple[int, str]]) -> li
         # divergence between them is a self-hosting bug the gap does not
         # cover (regression.sh Stage 5's invariant, one compiler earlier).
         at1 = _first_diagnostic(results["ritz1_bootstrap"][1])
-        at2 = _first_diagnostic(results["ritz1_selfhosted"][1])
+        at2 = _first_diagnostic(results["ritz1"][1])
         if at1 is not None and at2 is not None and at1 != at2:
             failures.append(
                 f"{rid}: ritz1 points at unit.ritz:{at1[0]}:{at1[1]}, "
-                f"ritz1_selfhosted at unit.ritz:{at2[0]}:{at2[1]}")
+                f"ritz1 at unit.ritz:{at2[0]}:{at2[1]}")
         # Strict pin: the entry must go when the gap closes.
         if all(_first_diagnostic(results[c][1]) == row.at
-               for c in ("ritz1_bootstrap", "ritz1_selfhosted")):
+               for c in ("ritz1_bootstrap", "ritz1")):
             failures.append(
                 f"{rid}: passes, but is listed as a gap of AGAST #{row.gap}: "
                 f"drop the entry")
@@ -304,7 +304,7 @@ def _compile_all(row: Row, rid: str, work: Path, binaries: dict[str, Path], run0
     ritz0 = run0([str(src), "-o", str(ll), "--no-runtime"],
                  cwd=here, env=env, timeout=300)
     results = {"ritz0": (ritz0.returncode, ritz0.stdout + ritz0.stderr)}
-    for name in ("ritz1_bootstrap", "ritz1_selfhosted"):
+    for name in ("ritz1_bootstrap", "ritz1"):
         proc = subprocess.run(
             [str(binaries[name]), str(src), "-o", str(ll)],
             cwd=here, capture_output=True, text=True, env=env, timeout=300,
@@ -358,7 +358,7 @@ def test_ritz1_family_rejects_where_ritz0_rejects(request, tmp_path):
         # Resolved lazily so the injected self-test does not build ritz1.
         binaries = {
             "ritz1_bootstrap": request.getfixturevalue("ritz1_bin"),
-            "ritz1_selfhosted": request.getfixturevalue("ritz1_selfhosted"),
+            "ritz1": request.getfixturevalue("ritz1"),
         }
         run0 = request.getfixturevalue("run_ritz0")
         failures = []
@@ -387,7 +387,7 @@ def test_the_checker_notices_a_disagreement():
     assert _row_failures(rid, row, accepted), "an acceptance was not reported"
 
     moved = dict(good)
-    moved["ritz1_selfhosted"] = (1, f"unit.ritz:{line}:{col + 1}: {token}\n")
+    moved["ritz1"] = (1, f"unit.ritz:{line}:{col + 1}: {token}\n")
     assert _row_failures(rid, row, moved), "a moved diagnostic was not reported"
 
     crashed = dict(good)

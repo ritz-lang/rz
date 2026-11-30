@@ -58,7 +58,7 @@ differential_worker() {
     esac
 }
 
-# The stub make Stage 4 calls: `make -q` says ritz1_selfhosted is current.
+# The stub make Stage 4 calls: `make -q` says ritz1 is current.
 cat > "$SCRATCH/bin/make" <<'EOF'
 #!/bin/bash
 for a in "$@"; do [[ "$a" == "-q" ]] && exit 0; done
@@ -120,7 +120,7 @@ check "returns 0"                                   rc_is 0
 echo "run_stage3"
 run run_stage3
 check "no ritz1: skipped, worker never called"  seen_count 0
-check "no ritz1: SKIPPED entry"                 result_is "Stage 3: SKIPPED - ritz1 not available"
+check "no ritz1: SKIPPED entry"                 result_is "Stage 3: SKIPPED - ritz1_bootstrap not available"
 printf '#!/bin/sh\n' > "$ROOT_DIR/ritz1/build/ritz1_bootstrap"
 chmod +x "$ROOT_DIR/ritz1/build/ritz1_bootstrap"
 run run_stage3
@@ -128,13 +128,13 @@ check "ritz1: worker sees ritz1_bootstrap/stage3" seen_all_as ritz1_bootstrap st
 check "ritz1: STAGE_RESULTS entry"              result_is "$LINE3"
 
 echo "run_stage4"
-printf '#!/bin/sh\n' > "$ROOT_DIR/ritz1/build/ritz1_selfhosted"
-chmod +x "$ROOT_DIR/ritz1/build/ritz1_selfhosted"
+printf '#!/bin/sh\n' > "$ROOT_DIR/ritz1/build/ritz1"
+chmod +x "$ROOT_DIR/ritz1/build/ritz1"
 run run_stage4
-check "worker sees ritz1_selfhosted/stage4"     seen_all_as ritz1_selfhosted stage4 "self-hosted ritz1"
+check "worker sees ritz1/stage4"     seen_all_as ritz1 stage4 "self-hosted ritz1"
 check "STAGE_RESULTS entry"                     result_is "$LINE4"
 check "TOTAL_* counters"                        totals_are "2 2 1"
-check "ritz1_selfhosted accept set marked"      ran_marked ritz1_selfhosted
+check "ritz1 accept set marked"      ran_marked ritz1
 check "returns 0"                               rc_is 0
 
 echo ""

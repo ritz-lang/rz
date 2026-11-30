@@ -5,7 +5,7 @@ THE DEFECT
 `a.cmp(b)` on a user `struct Foo` with only a free `fn foo_cmp(a: Foo, b: Foo)`
 passed ritz0's type checker, which also tried `<lowercased type>_<method>`, and
 then died in the emitter, which doesn't: `ValueError: No method 'cmp' found for
-type 'Foo'`, a Python traceback with no location. ritz1 and ritz1_selfhosted
+type 'Foo'`, a Python traceback with no location. ritz1_bootstrap and ritz1
 called an undeclared `@Foo_cmp(...)` and failed at link time.
 
 THE RULE (Aaron, 2026-11-15)
@@ -84,7 +84,7 @@ pub fn main() -> i32
 }
 
 # AGAST #1572, #3649: a generic instance has no `impl W$i32` to name in a
-# hint. ritz1 and ritz1_selfhosted called an undeclared `@<Type>_nope` (a
+# hint. ritz1_bootstrap and ritz1 called an undeclared `@<Type>_nope` (a
 # generic instance's methods are monomorphized per calling module, so one
 # find_spec_impl_method misses is defined nowhere), and ritz0's emitter raised
 # an unlocated ValueError. All three refuse it at the method name.
@@ -118,7 +118,7 @@ pub fn main() -> i32
 }
 
 # AGAST #4262: a builtin-generic Option/Result whose ritzlib module isn't
-# imported. ritz1 and ritz1_selfhosted called an undeclared
+# imported. ritz1_bootstrap and ritz1 called an undeclared
 # `@Result$i32_i32_frob` and failed at link; ritz0 raised its own words.
 # Refused at the method name whether or not ritzlib.option/result is imported.
 OPTION_G = """\

@@ -5,9 +5,9 @@ Systems programming language compiling to LLVM IR. No libc - direct Linux syscal
 ## Status
 
 Three compilers are in play: **ritz0** (Python bootstrap), **ritz1_bootstrap**
-(written in Ritz, built by ritz0), and **ritz1_selfhosted** (ritz1 compiled by
+(written in Ritz, built by ritz0), and **ritz1** (ritz1_bootstrap compiled by
 itself). The bootstrap closes — the regression suite's last stage asserts
-ritz1_bootstrap and ritz1_selfhosted accept an identical set of programs.
+ritz1_bootstrap and ritz1 accept an identical set of programs.
 
 For current numbers, run the gate rather than reading a table:
 

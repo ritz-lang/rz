@@ -535,17 +535,17 @@ def _check(code: int, name: str) -> None:
 # failure names it.  Coverage is unchanged:
 #   ritz0           PROGRAMS (the oracle) + MEMBER_SLICE
 #   ritz1           PROGRAMS + MEMBER_SLICE
-#   ritz1_selfhosted MEMBER_SLICE (only the #3803 slice tests ran it before)
+#   ritz1 MEMBER_SLICE (only the #3803 slice tests ran it before)
 ALL_PROGRAMS = {**PROGRAMS, **MEMBER_SLICE}
 
 
 def _rows(compiler):
-    names = (sorted(MEMBER_SLICE) if compiler == "ritz1_selfhosted"
+    names = (sorted(MEMBER_SLICE) if compiler == "ritz1"
              else sorted(ALL_PROGRAMS))
     return [Row(name, (compiler,), Run(*ALL_PROGRAMS[name])) for name in names]
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap", "ritz1"])
 def test_small_syntax_gaps(ritz1_bin, tmp_path, compiler):
     table_rows.assert_ritzlib_rows(compiler, _rows(compiler), ritz1_bin, tmp_path)

@@ -13,7 +13,7 @@
 #   make build-<name>  - Build a specific package
 #   make test-<name>   - Build and test a specific package
 
-.PHONY: all test unit ritz ritz1_bootstrap ritz1-bootstrap build clean list help valgrind regression regression-quick check-no-s-strings matrix matrix-full matrix-quick ritzgen regen-check smoke repro-check builder-matrix-suites
+.PHONY: all test unit ritz ritz1_bootstrap ritz1-bootstrap build clean list help valgrind regression regression-quick check-no-s-strings check-compiler-names matrix matrix-full matrix-quick ritzgen regen-check smoke repro-check builder-matrix-suites
 
 PYTHON ?= python3
 VALGRIND ?= valgrind --error-exitcode=1 --leak-check=full -q
@@ -40,7 +40,7 @@ all: test
 # Run everything
 # AGAST #98: check-no-s-strings runs first so any resurrected s"..." literal
 # fails CI before we burn compile cycles on it.
-test: check-no-s-strings check-doc-examples check-manifest-spec unit tools-unit harness-selftest ritz ritz1_bootstrap examples
+test: check-no-s-strings check-compiler-names check-doc-examples check-manifest-spec unit tools-unit harness-selftest ritz ritz1_bootstrap examples
 	@echo "✓ All tests passed!"
 
 # AGAST #98 guard: ensure no s"..." span-string literals leak back in.
@@ -50,6 +50,15 @@ test: check-no-s-strings check-doc-examples check-manifest-spec unit tools-unit 
 check-no-s-strings:
 	@echo "=== Checking no s\"...\" literals remain ==="
 	@$(PYTHON) tools/check_no_s_strings.py .
+
+# AGAST #5068: the self-hosted compiler was renamed to ritz1. Its retired
+# name survives for one release as the --compiler alias (compiler_names.py)
+# and in frozen history docs; a live use anywhere else is a stale name that
+# may silently select the wrong compiler.
+.PHONY: check-compiler-names
+check-compiler-names:
+	@echo "=== Checking compiler names ==="
+	@$(PYTHON) tools/check_compiler_names.py
 
 # AGAST #1311 guard: every fenced ```ritz block in the language documentation
 # is compiled by ritz0. The docs linked from the top-level README spent seven
@@ -72,14 +81,14 @@ check-doc-examples:
 	@echo "=== Compiling documentation examples ==="
 	@$(PYTHON) tools/check_doc_examples.py $(GATE_J) $(DOC_EXAMPLE_DOCS)
 
-# AGAST #3928. The same documents under ritz1 and ritz1_selfhosted: a doc
+# AGAST #3928. The same documents under ritz1_bootstrap and ritz1: a doc
 # example ritz0 accepts and ritz1 refuses (or miscompiles) used to pass the
 # gate. Known ritz1 failures are gate = "doc" entries in the workspace's
 # known-failures/<ticket>.toml (#3963, #1834). ~1 s per compiler once built.
 .PHONY: check-doc-examples-ritz1
 check-doc-examples-ritz1: ritz1-bootstrap
 	@$(PYTHON) tools/check_doc_examples.py $(GATE_J) --compiler ritz1_bootstrap $(DOC_EXAMPLE_DOCS)
-	@$(PYTHON) tools/check_doc_examples.py $(GATE_J) --compiler ritz1_selfhosted $(DOC_EXAMPLE_DOCS)
+	@$(PYTHON) tools/check_doc_examples.py $(GATE_J) --compiler ritz1 $(DOC_EXAMPLE_DOCS)
 
 # docs/RITZ_TOML_SPEC.md is generated from manifest.py's schema, the one rz
 # and build.py validate every ritz.toml / rz.toml against (AGAST #1837).
@@ -280,7 +289,7 @@ harness-selftest:
 # Smoke tier — AGAST #1803, design projects/larb/review/4/fast-iteration.md §4.
 # "Fully broken" in <= 2 min cold, <= 60 s warm, stopping at the first failure:
 # s-strings + regen-check, `pytest -m smoke` (ritz0/conftest.py SMOKE_FILES),
-# incremental ritz1, a ritz0+ritz1 canary matrix (tools/smoke_canaries.txt),
+# incremental ritz1, a ritz0+ritz1_bootstrap canary matrix (tools/smoke_canaries.txt),
 # and ritz1 compiling tokens_gen.ritz to IR clang accepts.  Runs first in
 # run-gate.sh and in main.yml's bootstrap job; rooms run it before a gate.
 smoke:
@@ -354,16 +363,16 @@ ritz1_bootstrap:
 	@echo "=== Building ritz1_bootstrap ==="
 	@$(MAKE) -j$(RITZ1_J) -C ritz1 ritz1_bootstrap
 
-# Build ritz1_bootstrap AND ritz1_selfhosted once, in parallel (AGAST #1802).  main.yml
+# Build ritz1_bootstrap AND ritz1 once, in parallel (AGAST #1802).  main.yml
 # runs this before pytest, so the ~80 module fixtures that `make -C ritz1 ritz1_bootstrap`
 # find it current instead of racing a cold serial build, and matrix-full and
 # regression.sh Stage 4 reuse both binaries.
 ritz1-bootstrap:
-	@echo "=== Building ritz1_bootstrap + ritz1_selfhosted (-j$(RITZ1_J)) ==="
+	@echo "=== Building ritz1_bootstrap + ritz1 (-j$(RITZ1_J)) ==="
 	@$(MAKE) -j$(RITZ1_J) -C ritz1 bootstrap
 
 # ritz1's Python tools tests (AGAST #5382).  The monomorphisation pressure
-# metric compiles its corpus with ritz1_selfhosted, so this target builds both
+# metric compiles its corpus with ritz1, so this target builds both
 # compilers first.  It is a prerequisite of ritz1-unit, which CI's bootstrap
 # job and the room smoke plan already run.
 .PHONY: ritz1-tools-unit
@@ -378,7 +387,7 @@ ritz1-tools-unit: ritz1-bootstrap
 ritz1-unit: ritz1-tools-unit
 	@$(PYTHON) tools/ritz1_unit.py $(GATE_J)
 
-# ritzlib's [[test]] suites under ritz1 AND ritz1_selfhosted (AGAST #3805).
+# ritzlib's [[test]] suites under ritz1_bootstrap AND ritz1 (AGAST #3805).
 # The regression matrix was the only ritz1 run, so whole ritzlib test files
 # could rot under ritz1 unseen (#3766).  ritz0's run is the train's package
 # step (#3909).  CI's bootstrap job runs this after ritz1-bootstrap, which
@@ -386,12 +395,12 @@ ritz1-unit: ritz1-tools-unit
 .PHONY: ritzlib-tests-ritz1
 ritzlib-tests-ritz1: ritz1-bootstrap
 	cd ../.. && ./rz test ritz/ritzlib/tests --compiler ritz1_bootstrap $(GATE_J)
-	cd ../.. && ./rz test ritz/ritzlib/tests --compiler ritz1_selfhosted $(GATE_J)
+	cd ../.. && ./rz test ritz/ritzlib/tests --compiler ritz1 $(GATE_J)
 
-# The enum-layout differential (AGAST #5383): ritz0 and ritz1_selfhosted must
+# The enum-layout differential (AGAST #5383): ritz0 and ritz1 must
 # agree on the payload-layout corpus under tools/enum_layout/, and neither may
 # store a scalar where a payload aggregate belongs (#5336, #5341).  It links
-# and runs real binaries, so it needs clang, a built ritz1_selfhosted and the
+# and runs real binaries, so it needs clang, a built ritz1 and the
 # runtime start object; this target builds the latter two.  Without clang the
 # pytest skips, so the target is non-gating only on a host that cannot link.
 .PHONY: enum-layout-diff
@@ -399,7 +408,7 @@ enum-layout-diff: ritz1-bootstrap
 	@$(MAKE) -C runtime ritz_start.x86_64.o
 	@$(PYTHON) -m pytest -q tools/test_enum_layout_diff.py
 
-# Every workspace package built by ritz1 (AGAST #4272) and ritz1_selfhosted
+# Every workspace package built by ritz1_bootstrap (AGAST #4272) and ritz1
 # (#4317): goal 2 of the self-hosting loop, "ritz1 builds every package ritz0
 # builds".  --all, not a list, so a new package is covered the day it lands;
 # one a compiler cannot build is a known-failures/ `build` entry naming that
@@ -408,7 +417,7 @@ enum-layout-diff: ritz1-bootstrap
 .PHONY: build-all-ritz1
 build-all-ritz1: ritz1-bootstrap
 	cd ../.. && ./rz build --all --compiler ritz1_bootstrap $(GATE_J)
-	cd ../.. && ./rz build --all --compiler ritz1_selfhosted $(GATE_J)
+	cd ../.. && ./rz build --all --compiler ritz1 $(GATE_J)
 
 # AGAST #5340. The builder-matrix packages a merge must not break, built and
 # tested exactly as main.yml's builder-matrix job does after the merge
@@ -421,7 +430,7 @@ build-all-ritz1: ritz1-bootstrap
 # non-gating skeleton epics (AGAST #5194), which is why it is buddhafinger
 # alone. tools/test_selfhosted_gate.py holds it to that function, so a
 # package cannot drift out of the gate, and checks each one's own Makefile
-# pins ritz1_selfhosted (what keeps it out of the `--all` sweeps).
+# pins ritz1 (what keeps it out of the `--all` sweeps).
 #
 # Budget (#5056): buddhafinger's suite is ~100 s cold (~10 s warm), plus
 # ~40 s of build on a cold compiler; the bootstrap job has the room.
@@ -430,9 +439,9 @@ SELFHOSTED_MATRIX_PKGS := buddhafinger
 .PHONY: builder-matrix-suites
 builder-matrix-suites: ritz1-bootstrap
 	@set -e; for pkg in $(SELFHOSTED_MATRIX_PKGS); do \
-		echo "=== $$pkg: rz build + rz test (ritz1_selfhosted) ==="; \
-		(cd ../.. && ./rz build $$pkg --compiler ritz1_selfhosted $(GATE_J)); \
-		(cd ../.. && ./rz test $$pkg --compiler ritz1_selfhosted $(GATE_J)); \
+		echo "=== $$pkg: rz build + rz test (ritz1) ==="; \
+		(cd ../.. && ./rz build $$pkg --compiler ritz1 $(GATE_J)); \
+		(cd ../.. && ./rz test $$pkg --compiler ritz1 $(GATE_J)); \
 	done
 
 # Build and test all examples (always runs). The walk starts in examples/:
@@ -480,7 +489,7 @@ valgrind: build
 	@echo "✓ All valgrind checks passed!"
 
 # Validation matrix: every [[test]] fn in ritz0/test/*.ritz × {ritz0, ritz1_bootstrap,
-# ritz1_selfhosted}. Files are discovered, not listed, and a floor fails the
+# ritz1}. Files are discovered, not listed, and a floor fails the
 # run if fewer fns executed than are on disk (AGAST #1371).
 # See docs/VALIDATION.md for the full validation workflow.
 #
@@ -497,8 +506,8 @@ matrix-quick: regen-check | _matrix_ritz1_built
 matrix: matrix-quick
 
 matrix-full: regen-check | _matrix_ritz1_built
-	@echo "=== Full matrix (ritz0 + ritz1_bootstrap + ritz1_selfhosted) ==="
-	@echo "    This will incrementally rebuild ritz1_selfhosted (~3 min if ritz1 source changed)."
+	@echo "=== Full matrix (ritz0 + ritz1_bootstrap + ritz1) ==="
+	@echo "    This will incrementally rebuild ritz1 (~3 min if ritz1 source changed)."
 	@$(PYTHON) tools/run_regression_matrix.py --rebuild $(GATE_J)
 
 # Guard against the cardinal sin: hand-editing a generated file instead of
@@ -629,13 +638,13 @@ help:
 	@echo "  make unit     - Run Python unit tests (ritz0)"
 	@echo "  make ritz     - Run .ritz language tests (test levels)"
 	@echo "  make ritz1_bootstrap - Build the ritz1_bootstrap compiler (make -j -C ritz1 ritz1_bootstrap)"
-	@echo "  make ritz1-bootstrap - Build ritz1_bootstrap + ritz1_selfhosted in parallel (RITZ1_JOBS caps -j)"
+	@echo "  make ritz1-bootstrap - Build ritz1_bootstrap + ritz1 in parallel (RITZ1_JOBS caps -j)"
 	@echo "  make examples - Build and test example packages"
 	@echo "  make build    - Build all examples (no tests)"
 	@echo "  make list     - List all packages"
 	@echo "  make clean    - Remove build artifacts"
 	@echo "  make valgrind - Run valgrind memory checks on Tier 1 examples"
-	@echo "  make matrix       - Pre-commit gate: incremental ritz1 + ritz1-only matrix (~30-60s)"
+	@echo "  make matrix       - Pre-commit gate: incremental ritz1_bootstrap + ritz1_bootstrap-only matrix (~30-60s)"
 	@echo "  make matrix-full  - Pre-push gate: incremental ritz1 + selfhost + full matrix (~4-5min)"
 	@echo "  make regen-check  - Verify the generated ritz1 sources match a fresh regen from the grammar"
 	@echo "  make repro-check  - Build twice in different paths/environments and compare every artifact (nightly)"

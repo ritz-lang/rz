@@ -197,7 +197,7 @@ python3 projects/rz/test/parity.py ./rz0 projects/rz/build/debug/rz
 ./rz clean rz && ./rz build rz --compiler ritz1_bootstrap
 
 # Or with ritz1_bootstrap compiled by itself
-./rz clean rz && ./rz build rz --compiler ritz1_selfhosted
+./rz clean rz && ./rz build rz --compiler ritz1
 
 # Tests
 ./rz test rz             # test/test_args.ritz, then test.sh (CLI + dispatcher)
@@ -300,10 +300,10 @@ So one thing that is easy to assume is not true:
    cwd (`./rz` guarantees it; running the binary by hand does not).
 
 `build` takes `--compiler ritz0` (the reference default), `ritz1_bootstrap`
-or `ritz1_selfhosted`; the root `./rz` dispatcher passes `ritz1_bootstrap`
+or `ritz1`; the root `./rz` dispatcher passes `ritz1_bootstrap`
 so it measures the same column the delegated commands did. For the
 self-hosted column use
-`./rz clean <project> && ./rz build <project> --compiler ritz1_selfhosted`.
+`./rz clean <project> && ./rz build <project> --compiler ritz1`.
 
 `test`, `run`, `clean` and `compare` used to print "Testing project: X" (and
 so on) and exit 0 having done nothing; #2460 made them exit 1, #2790

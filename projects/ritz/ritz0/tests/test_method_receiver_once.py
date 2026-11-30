@@ -30,7 +30,7 @@ from ritz0_inproc import run_ritz0
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 RITZ1_BUILD = RITZ_ROOT / "ritz1" / "build"
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 PRELUDE = """\
 trait Drop
@@ -602,7 +602,7 @@ def test_receiver_evaluated_once(request, tmp_path, compiler, name):
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1_selfhosted"])
+@pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1"])
 def test_array_temporary_spilled_once(request, tmp_path, compiler):
     """ritz1's `mkt()[1].peek()` reads the element from the slot its drop is
     queued on, as a struct temporary's receiver is (AGAST #3258): one

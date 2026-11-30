@@ -1,5 +1,5 @@
 """AGAST #3243: `open`, `read`, `write`, `close` and `nanosleep` are ordinary
-identifiers on ritz0, ritz1 and ritz1_selfhosted.
+identifiers on ritz0, ritz1_bootstrap and ritz1.
 
 They used to be syscall builtins. ritz0 lowered a bare `write(fd, p, n)` to an
 inline `syscall` and tested the five names BEFORE user functions, so a module's
@@ -38,7 +38,7 @@ from test_ritz1_builtin_struct_shadow import RITZ_ROOT, RITZ_START, _run_pkg
 pytestmark = pytest.mark.integration
 
 EXPECTED = 42
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 RITZ1_BUILD = RITZ_ROOT / "ritz1" / "build"
 
 # The ticket's repro, made observable: `g` reaches the user's `open`.

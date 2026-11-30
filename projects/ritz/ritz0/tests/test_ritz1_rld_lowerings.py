@@ -14,7 +14,7 @@
   `emit(@&obj, text, @START)`.
 
 One test, so the suite's case cap holds (docs/TESTING.md, "What a ritz0
-pytest case costs"): every row on ritz0, ritz1 and ritz1_selfhosted, each
+pytest case costs"): every row on ritz0, ritz1_bootstrap and ritz1, each
 failing row named.  A row with an exit code links and runs; a Vec / Span row
 can't link without ritzlib's allocator, so clang accepting its IR is the
 check, and rld's own tests (built under each compiler) check the values.
@@ -33,7 +33,7 @@ from ritz0_inproc import run_ritz0
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 RITZ1_BUILD = RITZ_ROOT / "ritz1" / "build"
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 _PRELUDE = ("import ritzlib.gvec { Vec, vec_new }\nimport ritzlib.span { Span, span_from_vec }\n"
             "enum Kind\n    Keep\n    Near\n    Far\n")

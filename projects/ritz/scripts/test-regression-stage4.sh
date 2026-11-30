@@ -4,16 +4,16 @@
 #
 # Stage 4 used to run `make -s bootstrap BUILD_DIR="$BUILD_DIR" 2>/dev/null`.
 # A command-line BUILD_DIR overrides ritz1/Makefile's for every object and .d
-# file (only build/ritz1_bootstrap and build/ritz1_selfhosted are hard-coded), so the
+# file (only build/ritz1_bootstrap and build/ritz1 are hard-coded), so the
 # stage recompiled all of ritz1 with ritz0 into an empty .regression/, RELINKED
 # build/ritz1_bootstrap mid-run, self-compiled everything again and relinked
-# ritz1_selfhosted -- work matrix-full had already done.  55 s on CI, 3-4 min
+# ritz1 -- work matrix-full had already done.  55 s on CI, 3-4 min
 # locally, and the build's stderr went to /dev/null, so a failure was a bare
 # "bootstrap failed".
 #
 # What must hold:
 #   * no make invocation from Stage 4 passes BUILD_DIR=
-#   * when `make -q` says ritz1_selfhosted is current, Stage 4 builds nothing
+#   * when `make -q` says ritz1 is current, Stage 4 builds nothing
 #   * when it is stale, Stage 4 builds with the RITZ1_JOBS -j cap, and the
 #     build's stderr reaches the log
 #   * a failed build fails the stage (return 2)
@@ -45,7 +45,7 @@ EXAMPLES_DIR="$ROOT_DIR/examples"
 mkdir -p "$ROOT_DIR/ritz1/build" "$BUILD_DIR" "$EXAMPLES_DIR" "$SCRATCH/bin"
 
 # Stub make.  STUB_Q_RC is what `make -q` answers (0 = current); STUB_BUILD_RC
-# is what a real build returns.  A successful build "links" ritz1_selfhosted.
+# is what a real build returns.  A successful build "links" ritz1.
 cat > "$SCRATCH/bin/make" <<'EOF'
 #!/bin/bash
 printf '%s\n' "$*" >> "$STUB_MAKE_LOG"
@@ -55,8 +55,8 @@ done
 echo "STUB-BUILD-STDERR" >&2
 rc="${STUB_BUILD_RC:-0}"
 if [[ "$rc" -eq 0 ]]; then
-    printf '#!/bin/sh\n' > "$STUB_ROOT/ritz1/build/ritz1_selfhosted"
-    chmod +x "$STUB_ROOT/ritz1/build/ritz1_selfhosted"
+    printf '#!/bin/sh\n' > "$STUB_ROOT/ritz1/build/ritz1"
+    chmod +x "$STUB_ROOT/ritz1/build/ritz1"
 fi
 exit "$rc"
 EOF
@@ -83,8 +83,8 @@ check() {
 # would discard STAGE_RESULTS/TOTAL_FAILED.
 run4() {
     : > "$STUB_MAKE_LOG"
-    rm -f "$ROOT_DIR/ritz1/build/ritz1_selfhosted"
-    [[ "${1:-}" == "present" ]] && { printf '#!/bin/sh\n' > "$ROOT_DIR/ritz1/build/ritz1_selfhosted"; chmod +x "$ROOT_DIR/ritz1/build/ritz1_selfhosted"; }
+    rm -f "$ROOT_DIR/ritz1/build/ritz1"
+    [[ "${1:-}" == "present" ]] && { printf '#!/bin/sh\n' > "$ROOT_DIR/ritz1/build/ritz1"; chmod +x "$ROOT_DIR/ritz1/build/ritz1"; }
     TOTAL_PASSED=0; TOTAL_FAILED=0; TOTAL_SKIPPED=0; STAGE_RESULTS=()
     run_stage4 > "$SCRATCH/out" 2>&1
     RC=$?
@@ -97,13 +97,13 @@ built_bootstrap_with()  { grep -E -- "(^| )-j$1( |$)" "$STUB_MAKE_LOG" | grep -q
 stderr_kept()           { grep -q 'STUB-BUILD-STDERR' "$SCRATCH/out"; }
 rc_is()                 { [[ "$RC" -eq "$1" ]]; }
 
-echo "Stage 4: ritz1_selfhosted already current"
+echo "Stage 4: ritz1 already current"
 STUB_Q_RC=0 STUB_BUILD_RC=0 run4 present
 check "no BUILD_DIR= override"                no_build_dir_override
 check "only the make -q probe ran (no build)" only_q_call
 check "stage returns 0"                       rc_is 0
 
-echo "Stage 4: ritz1_selfhosted stale"
+echo "Stage 4: ritz1 stale"
 STUB_Q_RC=1 STUB_BUILD_RC=0 RITZ1_JOBS=3 run4
 check "no BUILD_DIR= override"           no_build_dir_override
 check "bootstrap built with -j3 (cap)"   built_bootstrap_with 3

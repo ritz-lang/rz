@@ -7,7 +7,7 @@
 This document specifies the Ritz programming language. It is not a wish list:
 every fenced ` ```ritz ` block below is compiled by
 `tools/check_doc_examples.py` against `ritz0` (`make check-doc-examples`, part
-of `make test`), and against `ritz1` and `ritz1_selfhosted` by `make
+of `make test`), and against `ritz1_bootstrap` and `ritz1` by `make
 check-doc-examples-ritz1`. A block that stops compiling fails the build, so the
 syntax you read here is the syntax the compiler currently accepts.
 
@@ -2124,7 +2124,7 @@ A struct field of function type is called like a method (LARB R41, AGAST #2218):
 it is a `fn(...)`. `h` isn't passed; the arguments are exactly those written. If
 the type has both a method and a fn field named `f`, `h.f(1)` is an error,
 "`f` is both a method and a field of `H`: write `(h.f)(1)` for the field".
-`(h.f)(1)` always calls the field. ritz0 (#3380), ritz1 and ritz1_selfhosted
+`(h.f)(1)` always calls the field. ritz0 (#3380), ritz1_bootstrap and ritz1
 (#3381) implement this:
 
 ```ritz
@@ -2628,7 +2628,7 @@ the operation runs at the slot's type, so it stops only if the result leaves
 that type. `/` and `%` stop the program, likewise, on division or remainder by
 zero and on the signed minimum divided by -1. `+%`, `-%` and `*%` wrap instead,
 by request (§ Wrapping operators); `as` truncates, and bits shifted out by `<<`
-are not an overflow. ritz0, ritz1 and ritz1_selfhosted all stop on these, in
+are not an overflow. ritz0, ritz1_bootstrap and ritz1 all stop on these, in
 every build profile (AGAST #3488, #3489).
 
 ```ritz body expect-error="integer overflow in `+`"
@@ -3066,7 +3066,7 @@ let b = 256 as bool
 
 A `bool` has no cast to a float or a pointer.
 
-ritz0, ritz1 and ritz1_selfhosted give the same located error for each of these,
+ritz0, ritz1_bootstrap and ritz1 give the same located error for each of these,
 and `ritz0/tests/test_bool_type.py` runs one table through all three. ritz1 works
 the type out from the expression, and a condition it can't type is an error, not
 a guess.
@@ -5474,11 +5474,11 @@ impl G<u8>
 A generic impl declares its parameters (LARB R81, AGAST #1390). In
 `impl Box<T>`, written without `<T>`, `T` is an ordinary type name; if no type
 `T` exists, it is an error at the `T`: "unknown type `T`: a generic impl
-declares it, `impl<T> Box<T>`", from ritz0, ritz1 and ritz1_selfhosted.
+declares it, `impl<T> Box<T>`", from ritz0, ritz1_bootstrap and ritz1.
 
 `dyn` stays a reserved keyword (§2.4). Every use of it, in any type position
 or after `as`, is an error located at the `dyn` token, from ritz0, ritz1 and
-ritz1_selfhosted alike (AGAST #1620; runtime polymorphism is AGAST #3251):
+ritz1 alike (AGAST #1620; runtime polymorphism is AGAST #3251):
 
 ```ritz expect-error=".ritz:4:13: `dyn Trait` is not supported (AGAST #1620)"
 trait Speak
@@ -6794,7 +6794,7 @@ fn main() -> i32
     r.handle                        # r is dropped after this is evaluated
 ```
 
-ritz0, ritz1 and ritz1_selfhosted follow these rules (AGAST #2157, #2158,
+ritz0, ritz1_bootstrap and ritz1 follow these rules (AGAST #2157, #2158,
 #2161, #2165, #2244), and track every movable path of a binding, however many
 it has (AGAST #2319). ritz1 has two gaps: it miscounts the drops of a tuple
 with a reference or array element (AGAST #3024), and it doesn't refuse a second
@@ -6806,7 +6806,7 @@ naming its ticket, so closing the gap fails the test until the row is flipped.
 ### 13.7 Defer
 
 *Ruled by LARB on 2026-11-12 (AGAST #2802, R14); implemented by ritz0, ritz1 and
-ritz1_selfhosted (AGAST #1625).*
+ritz1 (AGAST #1625).*
 
 `defer` schedules a statement to run when the enclosing block exits. It's for cleanup
 that has no `Drop` type of its own, such as closing a `ritzlib.fd` `Fd`, releasing

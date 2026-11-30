@@ -14,7 +14,7 @@ stale, the command to regenerate it is given instead.
 
 | Project | Description |
 |---|---|
-| **ritz** | The Ritz compiler — Python bootstrap (ritz0) + self-hosted compiler (ritz1) + ritz1 compiled by itself (ritz1_selfhosted) |
+| **ritz** | The Ritz compiler — Python bootstrap (ritz0) + the compiler it builds (ritz1_bootstrap) + that compiler built by itself (ritz1) |
 | **ritzlib** | Standard library, inside `projects/ritz/ritzlib` (sys, io, memory, async, collections, …) |
 | **ritzunit** | Unit testing framework with ELF symbol auto-discovery and fork-based isolation |
 | **ritz-lsp** | Language Server Protocol implementation with Vim/coc.nvim integration |
@@ -70,7 +70,7 @@ stale, the command to regenerate it is given instead.
 |---|---|
 | **nexus** | Knowledge base & wiki — builds; the binary is a Zeus worker, not a standalone server |
 | **rzsh** | Cross-platform shell — builds for both Harland (`rzsh.elf`) and Linux (`rzsh.linux`) |
-| **buddhafinger** | Modal terminal code editor, skeleton so far ([proposal](docs/BUDDHAFINGER_PROPOSAL.md)); built and tested with ritz1_selfhosted only, by `make -C projects/buddhafinger test` |
+| **buddhafinger** | Modal terminal code editor, skeleton so far ([proposal](docs/BUDDHAFINGER_PROPOSAL.md)); built and tested with ritz1 only, by `make -C projects/buddhafinger test` |
 
 ## Workspace Tooling
 

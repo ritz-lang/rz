@@ -345,7 +345,7 @@ def test_each_boot_step_has_no_build_action():
     assert not offenders, "\n".join(offenders)
 
 
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap", "ritz1"])
 def test_one_os_build_step_per_compiler(compiler):
     """The OS is built once per compiler, before the boots consume it."""
     # ritz0's image is built in build-all (the boots it feeds); the

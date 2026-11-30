@@ -10,11 +10,11 @@ between the failure and the green check mark ever looked at a status.
 It was found by making it fail: #1369 turned ritz1's silent
 `; ERROR ... add i64 0, 0` substitution into a hard compile error, which took
 test_issue_float_coercion from pass to compile-fail under ritz1 and
-ritz1_selfhosted. The summary printed
+ritz1. The summary printed
 
     ritz0                53/53
     ritz1                52/53
-    ritz1_selfhosted     52/53
+    ritz1     52/53
 
 and the command exited 0.
 
@@ -85,17 +85,17 @@ def test_an_expected_failure_is_advisory_not_hard():
 
 @pytest.mark.unit
 def test_expected_failure_is_per_compiler():
-    """An entry for ritz1 must not excuse ritz1_selfhosted.
+    """An entry for ritz1_bootstrap must not excuse ritz1.
 
     ritz1 and its self-compiled twin disagreeing is a self-hosting bug, and
     must go red rather than be recorded. Keying the excuse by (compiler, unit)
     keeps that true here: excusing one does not excuse the other.
     """
     outcomes = matrix.classify_all(
-        {"ritz1_bootstrap": _results(b="compile-fail"), "ritz1_selfhosted": _results(b="compile-fail")},
+        {"ritz1_bootstrap": _results(b="compile-fail"), "ritz1": _results(b="compile-fail")},
         [_entry("ritz1_bootstrap", "b")])
     assert outcomes["ritz1_bootstrap"].hard == []
-    assert outcomes["ritz1_selfhosted"].hard == ["b"], "a ritz1 excuse leaked into ritz1_selfhosted"
+    assert outcomes["ritz1"].hard == ["b"], "a ritz1_bootstrap excuse leaked into ritz1"
 
 
 @pytest.mark.unit

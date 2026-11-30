@@ -390,7 +390,7 @@ Phase 5 removes them.
    `examples/tier1_basics/01_hello` (`pub fn main()`), `03_echo` (args) and
    `11_env` (env) run it end to end.
 4. Tests: `ritz0/test_main_abi.py` (every row on ritz0, ritz1 and
-   ritz1_selfhosted).
+   ritz1).
 5. Follow-ups filed here: #4018 (diagnostic names), #4019 (Harland mmap).
    #4020 (`[[bin]] entry`) closed under R68 (#4015) by #4434: a build-target
    key, not a second hosted entry function.
@@ -456,7 +456,7 @@ wins.
   refused at the emitter until Phase 3 prints it, so nothing prints a
   placeholder wrongly in between.
 - **Tests:** `ritzlib/tests/test_fmt_{writer,impls,display}.ritz` on ritz0,
-  ritz1 and ritz1_selfhosted.
+  ritz1_bootstrap and ritz1.
 
 ### Phase 3 — emitter dispatches via trait (0.5 day)
 

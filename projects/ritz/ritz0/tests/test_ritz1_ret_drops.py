@@ -23,7 +23,7 @@ import test_ir
 import fast_link
 from test_ownership_free_count import PRELUDE, RITZ_START, SLOT, _compile
 
-RITZ1S = ("ritz1_bootstrap", "ritz1_selfhosted")
+RITZ1S = ("ritz1_bootstrap", "ritz1")
 SRC = Path(__file__).resolve().parents[2] / "ritz1" / "src"
 
 # An early `return` before `t` is declared, then a `return` with `t` live.

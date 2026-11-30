@@ -21,7 +21,7 @@ from test_ref_into_value import _compile, _run
 
 pytestmark = pytest.mark.integration
 
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 # The ticket's repro, run: a Vec<usize> passed where a Vec<u64> is wanted.
 USIZE_AS_U64 = """\
@@ -167,7 +167,7 @@ def test_one_instantiation_per_width(compiler, tmp_path):
     assert sorted(names) == ["V$V_u64", "V$i64", "V$u64"], names
 
 
-@pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1_selfhosted"])
+@pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1"])
 def test_mangled_names_match_ritz0(compiler, tmp_path):
     want = sorted(_instances("ritz0", tmp_path / "r0"))
     assert sorted(_instances(compiler, tmp_path / compiler)) == want
