@@ -1,0 +1,268 @@
+# test/test_ast.ritz - the arena, pool and validation contract of the AST.
+#
+# These pin what a parser building a tree relies on: interning makes equal
+# names share an id, a handle survives only while its slot lives, an arena
+# range is checked, and a hostile chain hits MAX_NEST_DEPTH instead of the
+# call stack. Node shapes for real Python sources are exercised by
+# test_symtable.ritz, whose trees are generated from the fixtures.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import lib.ast { Ast, AstError, BinaryOp, CompareOp, ExprCtx, Literal,
+                 MAX_NEST_DEPTH, Node, NodeId, TextId, UnaryOp, node_id }
+
+[[test_helper]]
+fn text_is(ast: @Ast, id: TextId, want: StrView)
+    match ast.text(id)
+        Some(text) =>
+            assert text.eq(want), "interned text"
+        None =>
+            assert false, "the id is in the pool"
+
+[[test]]
+fn test_intern_makes_equal_text_share_an_id() -> i32
+    var ast: Ast = Ast.new()
+    let first: TextId = ast.intern("alpha")
+    let again: TextId = ast.intern("alpha")
+    let other: TextId = ast.intern("beta")
+    assert first.index() == again.index(), "equal text shares one id"
+    assert first.index() != other.index(), "different text has its own id"
+    text_is(@ast, first, "alpha")
+    text_is(@ast, other, "beta")
+    0
+
+[[test]]
+fn test_add_and_get_round_trip() -> i32
+    var ast: Ast = Ast.new()
+    let word: TextId = ast.intern("x")
+    let handle: NodeId = ast.add(Node.Name { id: word, ctx: ExprCtx.Load })
+    assert ast.len() == 1, "one node in the arena"
+    match ast.get(handle)
+        Some(node) =>
+            match node
+                Name { id, ctx } =>
+                    text_is(@ast, id, "x")
+                    assert ctx == ExprCtx.Load, "context"
+                _ =>
+                    assert false, "Name node"
+        None =>
+            assert false, "the node resolves"
+    0
+
+[[test]]
+fn test_free_invalidates_the_handle_and_stamps_the_reuse() -> i32
+    var ast: Ast = Ast.new()
+    let old_id: NodeId = ast.add(Node.Pass)
+    match ast.free(old_id)
+        Some(node) =>
+            match node
+                Pass => pass
+                _ =>
+                    assert false, "the freed node returns"
+        None =>
+            assert false, "the first free finds the node"
+    assert ast.get(old_id).is_none(), "a freed handle no longer resolves"
+    assert ast.free(old_id).is_none(), "a second free finds nothing"
+
+    let new_id: NodeId = ast.add(Node.Break)
+    assert new_id.index() == old_id.index(), "the slot is reused"
+    assert new_id.generation() != old_id.generation(), "the reuse bumps the generation"
+    assert ast.get(new_id).is_some(), "the new handle resolves"
+    assert ast.get(old_id).is_none(), "the old handle still does not"
+    0
+
+[[test]]
+fn test_seq_pools_round_trip() -> i32
+    var ast: Ast = Ast.new()
+    let a: NodeId = ast.add(Node.Pass)
+    let b: NodeId = ast.add(Node.Break)
+    var items: [2]NodeId
+    items[0] = a
+    items[1] = b
+    let seq = ast.seq(@items)
+    match ast.seq_items(seq)
+        Some(got) =>
+            assert got.len == 2, "two items"
+            assert got[0].index() == a.index(), "first"
+            assert got[1].index() == b.index(), "last"
+        None =>
+            assert false, "the range is inside the pool"
+    var no_items: Vec<NodeId> = vec_new<NodeId>()
+    let empty = ast.seq(@no_items)
+    match ast.seq_items(empty)
+        Some(got) =>
+            assert got.len == 0, "empty run"
+        None =>
+            assert false, "empty range is inside the pool"
+    0
+
+[[test]]
+fn test_op_and_text_seq_pools_round_trip() -> i32
+    var ast: Ast = Ast.new()
+    var ops: [2]CompareOp
+    ops[0] = CompareOp.Lt
+    ops[1] = CompareOp.GtE
+    let op_seq = ast.op_seq(@ops)
+    match ast.op_items(op_seq)
+        Some(got) =>
+            assert got.len == 2, "two operators"
+            assert got[0] == CompareOp.Lt, "first"
+            assert got[1] == CompareOp.GtE, "last"
+        None =>
+            assert false, "the range is inside the pool"
+
+    let a: TextId = ast.intern("a")
+    let b: TextId = ast.intern("b")
+    var names: [2]TextId
+    names[0] = a
+    names[1] = b
+    let text_seq = ast.text_seq(@names)
+    match ast.text_items(text_seq)
+        Some(got) =>
+            assert got.len == 2, "two names"
+            assert got[0].index() == a.index(), "first"
+            assert got[1].index() == b.index(), "last"
+        None =>
+            assert false, "the range is inside the pool"
+    0
+
+[[test]]
+fn test_validate_accepts_a_well_formed_tree() -> i32
+    var ast: Ast = Ast.new()
+    let n: TextId = ast.intern("n")
+    let name: NodeId = ast.add(Node.Name { id: n, ctx: ExprCtx.Load })
+    let one: NodeId = ast.add(Node.Constant(Literal.Bool(true)))
+    let sum: NodeId = ast.add(Node.Binary { op: BinaryOp.Add, left: name, right: one })
+    let stmt: NodeId = ast.add(Node.ExprStmt(sum))
+    var stmts: [1]NodeId
+    stmts[0] = stmt
+    let module: NodeId = ast.add(Node.Module(ast.seq(@stmts)))
+    match ast.validate(module)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a well-formed tree validates"
+    0
+
+[[test]]
+fn test_validate_reports_a_dangling_child() -> i32
+    var ast: Ast = Ast.new()
+    let child: NodeId = ast.add(Node.Pass)
+    var body: [1]NodeId
+    body[0] = child
+    let module: NodeId = ast.add(Node.Module(ast.seq(@body)))
+    let _ = ast.free(child)
+    match ast.validate(module)
+        Ok(_) =>
+            assert false, "a dangling child is rejected"
+        Err(e) =>
+            match e
+                DanglingNode(id) =>
+                    assert id.index() == child.index(), "names the child"
+                _ =>
+                    assert false, "DanglingNode"
+    0
+
+[[test]]
+fn test_validate_reports_a_range_from_another_tree() -> i32
+    var source: Ast = Ast.new()
+    let node: NodeId = source.add(Node.Pass)
+    var items: [1]NodeId
+    items[0] = node
+    let foreign = source.seq(@items)
+
+    var ast: Ast = Ast.new()
+    let module: NodeId = ast.add(Node.Module(foreign))
+    match ast.validate(module)
+        Ok(_) =>
+            assert false, "a range outside this tree is rejected"
+        Err(e) =>
+            match e
+                Malformed => pass
+                _ =>
+                    assert false, "Malformed"
+    0
+
+[[test]]
+fn test_validate_caps_depth_without_recursing() -> i32
+    var ast: Ast = Ast.new()
+    var leaf: NodeId = ast.add(Node.Constant(Literal.NoneLit))
+    for i in 0..100
+        leaf = ast.add(Node.Unary { op: UnaryOp.USub, operand: leaf })
+    match ast.validate(leaf)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a hundred levels are inside the cap"
+
+    for j in 0..(MAX_NEST_DEPTH + 1)
+        leaf = ast.add(Node.Unary { op: UnaryOp.USub, operand: leaf })
+    match ast.validate(leaf)
+        Ok(_) =>
+            assert false, "past the cap is rejected"
+        Err(e) =>
+            match e
+                DepthExceeded(limit) =>
+                    assert limit == MAX_NEST_DEPTH, "names the cap"
+                _ =>
+                    assert false, "DepthExceeded"
+    0
+
+[[test]]
+fn test_error_messages_name_the_failure() -> i32
+    let dangling = AstError.DanglingNode(node_id(3, 1))
+    assert dangling.describe().as_view().eq("dangling node id 3 (generation 1)"), "dangling"
+    assert AstError.Malformed.describe().as_view().eq("malformed arena range"), "malformed"
+    let deep: String = AstError.DepthExceeded(MAX_NEST_DEPTH).describe()
+    assert deep.as_view().eq("nesting exceeds 200 levels"), "depth"
+    0
+
+[[test]]
+fn test_keyword_optional_name_is_an_empty_or_one_run() -> i32
+    var ast: Ast = Ast.new()
+    let key: TextId = ast.intern("key")
+    let v: NodeId = ast.add(Node.Name { id: key, ctx: ExprCtx.Load })
+    var no_names: Vec<TextId> = vec_new<TextId>()
+    let absent: NodeId = ast.add(Node.Keyword { arg: ast.text_seq(@no_names), value: v })
+    match ast.get(absent)
+        Some(node) =>
+            match node
+                Keyword { arg, value } =>
+                    match ast.text_items(arg)
+                        Some(items) =>
+                            assert items.len == 0, "the arg is absent"
+                        None =>
+                            assert false, "the empty run is in the pool"
+                    assert value.index() == v.index(), "the value survives"
+                _ =>
+                    assert false, "Keyword node"
+        None =>
+            assert false, "the node resolves"
+    var one_name: [1]TextId
+    one_name[0] = key
+    let present: NodeId = ast.add(Node.Keyword { arg: ast.text_seq(@one_name), value: v })
+    match ast.get(present)
+        Some(node) =>
+            match node
+                Keyword { arg, value } =>
+                    match ast.text_items(arg)
+                        Some(items) =>
+                            assert items.len == 1, "the arg is present"
+                            assert items[0].index() == key.index(), "the name survives"
+                        None =>
+                            assert false, "the run is in the pool"
+                    assert value.index() == v.index(), "the value survives"
+                _ =>
+                    assert false, "Keyword node"
+        None =>
+            assert false, "the node resolves"
+    match ast.validate(absent)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a keyword without a name validates"
+    match ast.validate(present)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a keyword with a name validates"
+    0
