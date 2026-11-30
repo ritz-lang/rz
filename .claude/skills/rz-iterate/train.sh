@@ -23,6 +23,10 @@
 #                                       here (plain `gate`) when none is free
 #                                       (prints the local log path; AGAST
 #                                       #4031, #4422)
+#   train.sh gate --next <host> <k>     gate exactly train <k> on <host>,
+#                                       past the bisect rule: for a red
+#                                       prefix whose fix rides in a later
+#                                       train (nothing to bisect out)
 #   train.sh wait <log>                 wait for a gate, local or remote, and
 #                                       exit with its verdict (fetches a
 #                                       remote log back first)
@@ -812,15 +816,15 @@ cmd_build() {
     [[ $# -ge 1 ]] || die "usage: $0 build [--next] <branch>:<sha> ..."
     mapfile -t old < <(queue)
     if [[ $next -eq 1 && ${#old[@]} -gt 0 ]]; then
-        # Train 1 is gating, and so is every later train with a SPEC
-        # (AGAST #3988, #4031): keep them all, up to the last one gating (a
-        # gate=not-needed train between two gating ones stays too), and
-        # stack these cars on its tail.
+        # Keep every train up to the last one gating (one with a SPEC, AGAST
+        # #3988, #4031), and stack these cars on its tail.  A train below it
+        # that isn't gating stays too: its cars ride under that gate, since
+        # the gated tip contains them (trains 1-3 held under a fix-forward
+        # train 4's gate).  Train 1 is always kept.
         keep=1
         for ((i = 1; i < ${#old[@]}; i++)); do
             use_slot "${old[$i]}"; st="$(state)"
-            if [[ -f "$st" && -n "$(field SPEC "$st")" ]]; then keep=$((i + 1))
-            elif [[ ! -f "$st" || "$(field GATE "$st")" != not-needed ]]; then break; fi
+            if [[ -f "$st" && -n "$(field SPEC "$st")" ]]; then keep=$((i + 1)); fi
         done
     elif [[ $next -eq 1 ]]; then
         echo "note: no train to stack on; building on origin/main" >&2
@@ -1259,7 +1263,7 @@ pick_target() {
 
 # cmd_gate [<k>|--next [<host>]]: gate the train to gate here, or train <k>.
 cmd_gate() {
-    if [[ "${1:-}" == --next ]]; then gate_next "${2:-}"; return; fi
+    if [[ "${1:-}" == --next ]]; then gate_next "${2:-}" "${3:-}"; return; fi
     local q k="${1:-}"; REASON=""
     mapfile -t q < <(queue)
     [[ ${#q[@]} -gt 0 ]] || die "no train built"
@@ -1309,11 +1313,19 @@ cmd_gate() {
 # RZ_TRAIN_HOSTS (AGAST #5051).  stdout is only the
 # local log path.
 gate_next() {
-    local host="$1" q i k flight=0 st tip base ref rlog llog
+    local host="$1" k="${2:-}" q i flight=0 st tip base ref rlog llog
     mapfile -t q < <(queue)
     [[ ${#q[@]} -gt 0 ]] || die "no train built"
-    pick_target || die "$WHY"
-    k=$TGT
+    if [[ -z "$k" ]]; then
+        pick_target || die "$WHY"
+        k=$TGT
+    else
+        # Exactly train k, past pick_target: a red prefix whose fix rides in
+        # a later train has no bad car to bisect out (see the header).
+        [[ -n "$host" ]] || die "usage: $0 gate --next <host> <k>"
+        [[ "$k" =~ ^[1-9][0-9]*$ && $k -le ${#q[@]} ]] || die "no train $k (${#q[@]} built)"
+        REASON="train $k named"
+    fi
     # The base is main (train 1's base), not the tail below (AGAST #4151): a
     # pass here lands every train below too, so the ritz0 diff scope must
     # cover their cars as well.
@@ -1884,5 +1896,5 @@ case "${1:-}" in
     hold-tail) shift; cmd_hold_tail "$@" ;;
     hold-resolve) shift; cmd_hold_resolve "$@" ;;
     prune-refs) shift; cmd_prune_refs "$@" ;;
-    *) echo "usage: $0 build [--next] <branch>:<sha> ... | gate [<k> | --next [<host>]] | wait <log> | discard [<host>] | fail <log> | pending | precheck [<k>] | land [<log>] | show | tail | rebase-plan [<ref>] [--dropped <oldtip> [--onto <ref>]] | pkgs list <base> | hold-tail <sha> | hold-resolve <room> <sha> | prune-refs [--dry-run]" >&2; exit 2 ;;
+    *) echo "usage: $0 build [--next] <branch>:<sha> ... | gate [<k> | --next [<host> [<k>]]] | wait <log> | discard [<host>] | fail <log> | pending | precheck [<k>] | land [<log>] | show | tail | rebase-plan [<ref>] [--dropped <oldtip> [--onto <ref>]] | pkgs list <base> | hold-tail <sha> | hold-resolve <room> <sha> | prune-refs [--dry-run]" >&2; exit 2 ;;
 esac

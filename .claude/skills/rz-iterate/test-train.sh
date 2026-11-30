@@ -1165,6 +1165,33 @@ out="$(bash "$TR" fail "$(RZ_FAKE_EXIT=1 bash "$TR" gate)" 2>&1)"
 has "$out" "^HELD +mf2 " "a failed lone train holds its cars"
 out="$(bash "$TR" show 2>&1)"; has "$out" "no train built" "and leaves no train"
 
+# 13b2. `gate --next <host> <k>` gates exactly train k there: a red train 1
+# whose fix rides in train 2 is no bad car to bisect out, so the coordinator
+# gates the deepest train past pick_target, and its pass lands both.
+fetch; git -C "$M" checkout -q main
+two ra s/ra; bash "$TR" build "ra1:$c1" "ra2:$c2" >/dev/null 2>&1
+RZ_FAKE_EXIT=1 bash "$TR" gate >/dev/null 2>&1
+two rb s/rb; bash "$TR" build --next "rb1:$c1" "rb2:$c2" >/dev/null 2>&1; t2="$(tipn 2)"
+out="$(bash "$TR" gate --next 2>&1)"; has "$out" "nothing below it to bisect" "gate --next will not gate past a red train 1"
+out="$(bash "$TR" gate --next hostx 3 2>&1)"; rc=$?
+[[ $rc -ne 0 ]] && has "$out" "no train 3" "gate --next <host> <k> refuses a train that is not built" \
+    || bad "gate --next <host> <k> refuses a train that is not built (rc=$rc)"
+out="$(bash "$TR" gate --next hostx 0 2>&1)"; rc=$?
+[[ $rc -ne 0 ]] && has "$out" "no train 0" "gate --next <host> <k> refuses train 0" \
+    || bad "gate --next <host> <k> refuses train 0 (rc=$rc)"
+l2="$(bash "$TR" gate --next hostx 2 2>"$T/err")"; rc=$?
+[[ $rc -eq 0 && "$l2" == "$RZ_GATE_DIR/"*"@hostx.log" && "$(specof | cut -d' ' -f1)" == hostx ]] \
+    && ok "gate --next hostx 2 gates train 2 on hostx past the red train 1" \
+    || { bad "gate --next hostx 2 gates train 2 on hostx (rc=$rc, '$l2', spec: $(specof))"; sed 's/^/     | /' "$T/err"; }
+grep -q "SPEC train 2 tip=${t2:0:12} on hostx" "$T/err" && ok "it names train 2 and its tip" \
+    || { bad "it names train 2 and its tip"; sed 's/^/     | /' "$T/err"; }
+bash "$TR" wait "$l2" >/dev/null 2>&1
+out="$(bash "$TR" land "$l2" 2>&1)"
+has "$out" "^MERGED +ra1 " "train 2's pass lands the red train 1's cars"
+has "$out" "^MERGED +rb2 " "and train 2's own"
+[[ "$(git -C "$M" rev-parse origin/main)" == "$t2" ]] && ok "main is train 2's tail" \
+    || bad "main is train 2's tail"
+
 # 13c. pick_train_host: the first host with a free train slot.  This host
 # (RZ_TRAIN_LOCAL, 1 slot) and hostx (2 slots, 1 reserved) are full: hosty.
 fetch; git -C "$M" checkout -q main

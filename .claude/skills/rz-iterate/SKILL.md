@@ -1021,6 +1021,10 @@ one to train 1.
    LOG2=$(.claude/skills/rz-iterate/train.sh gate --next)   # picks the host; or: gate --next <host>
    .claude/skills/rz-iterate/train.sh wait "$LOG2"         # Bash run_in_background
    ```
+   When every prefix is red on a failure a later train's car fixes (a
+   reconcile car, a fix boarded on top), bisecting only gates prefixes that
+   cannot pass: `gate --next <host> <k>` gates exactly train k there, and its
+   pass lands trains 1..k as usual.
    `gate --next` gates the same train `pending` names (the deepest, or a
    bisect prefix; train 1 too), on the first host in `RZ_TRAIN_HOSTS`
    (default from `host.env`, else `omegalisk huburght bangerang starbux
