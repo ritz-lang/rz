@@ -1,0 +1,386 @@
+# projects/ssh/lib/config_scan.ritz - lexing one ssh_config(5) line, the
+# keyword and value types, and each option's value checking.
+#
+# A line is `keyword [=] value`: the keyword runs to whitespace or `=`, the
+# value is the rest with one pair of quotes removed. Text is case-insensitive
+# where OpenSSH makes it so: keywords, boolean words and Match criteria. Host
+# and Match patterns keep their case. Values are converted once, here, so the
+# parser and resolver only ever see a checked Value.
+
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+# Why a configuration could not be read or parsed. Every variant that names
+# a place carries the path and, except Unreadable, the line. Other variants'
+# text views the file text that Config owns, as rld's LinkError views its
+# script, so describe one before dropping that Config; Unreadable owns its
+# path because an included file's path need not outlive the parser.
+pub enum ConfigError
+    Unreadable(String, Errno)                   # path, why
+    MissingArgument(StrView, i64, StrView)      # path, line, keyword
+    Syntax(StrView, i64, StrView)               # path, line, what is wrong
+    BadValue(StrView, i64, StrView, StrView)    # path, line, keyword, text
+    BadMatch(StrView, i64, StrView)             # path, line, criterion
+    IncludeDepth(StrView, i64)                  # path, line of the Include
+    IncludeGlob(StrView, i64, StrView)          # path, line, pattern
+
+impl ConfigError
+    # `path:line: what` for a parse error, `path: why` for an unreadable one.
+    pub fn describe(self: ConfigError) -> String
+        var out: String = string_new()
+        match self
+            Unreadable(path, e) => format_into(@&out, "{path.as_view()}: {e.message()}")
+            MissingArgument(path, line, keyword) =>
+                format_into(@&out, "{path}:{line}: no argument after `{keyword}`")
+            Syntax(path, line, what) => format_into(@&out, "{path}:{line}: {what}")
+            BadValue(path, line, keyword, text) =>
+                format_into(@&out, "{path}:{line}: `{keyword}`: bad value `{text}`")
+            BadMatch(path, line, criterion) =>
+                format_into(@&out, "{path}:{line}: Match criterion `{criterion}` is not supported")
+            IncludeDepth(path, line) =>
+                format_into(@&out, "{path}:{line}: Include nested too deeply")
+            IncludeGlob(path, line, pattern) =>
+                format_into(@&out, "{path}:{line}: Include `{pattern}`: {BAD_GLOB}")
+        out
+
+# `StrictHostKeyChecking`, in the spellings `ssh -G` prints.
+pub enum StrictHostKeyChecking
+    Yes
+    No
+    Ask
+    AcceptNew
+
+impl StrictHostKeyChecking
+    pub fn name(self: StrictHostKeyChecking) -> StrView
+        match self
+            Yes => "true"
+            No => "false"
+            Ask => "ask"
+            AcceptNew => "accept-new"
+
+# `LogLevel`, in the spellings `ssh -G` prints: `DEBUG` covers DEBUG and
+# DEBUG1, and QUIET prints as SILENT.
+pub enum LogLevel
+    Silent
+    Fatal
+    Error
+    Info
+    Verbose
+    Debug
+    Debug2
+    Debug3
+
+impl LogLevel
+    pub fn name(self: LogLevel) -> StrView
+        match self
+            Silent => "SILENT"
+            Fatal => "FATAL"
+            Error => "ERROR"
+            Info => "INFO"
+            Verbose => "VERBOSE"
+            Debug => "DEBUG"
+            Debug2 => "DEBUG2"
+            Debug3 => "DEBUG3"
+
+# The keyword a line starts with. Host, Match and Include form sections and
+# are handled by the parser; the rest are options.
+pub enum Keyword
+    Host
+    Match
+    Include
+    HostName
+    User
+    Port
+    IdentityFile
+    IdentitiesOnly
+    ProxyJump
+    ServerAliveInterval
+    ServerAliveCountMax
+    StrictHostKeyChecking
+    UserKnownHostsFile
+    Ciphers
+    Macs
+    KexAlgorithms
+    LogLevel
+    Compression
+
+impl Keyword
+    pub fn name(self: @Keyword) -> StrView
+        match *self
+            Host => "host"
+            Match => "match"
+            Include => "include"
+            HostName => "hostname"
+            User => "user"
+            Port => "port"
+            IdentityFile => "identityfile"
+            IdentitiesOnly => "identitiesonly"
+            ProxyJump => "proxyjump"
+            ServerAliveInterval => "serveraliveinterval"
+            ServerAliveCountMax => "serveralivecountmax"
+            StrictHostKeyChecking => "stricthostkeychecking"
+            UserKnownHostsFile => "userknownhostsfile"
+            Ciphers => "ciphers"
+            Macs => "macs"
+            KexAlgorithms => "kexalgorithms"
+            LogLevel => "loglevel"
+            Compression => "compression"
+
+    # `raw` as this keyword's scalar value: trimmed with one pair of quotes
+    # removed, or the error naming `path:line`.
+    pub fn scalar_value(
+        self: @Keyword, raw: StrView, path: StrView, line: i64
+    ) -> Result<StrView, ConfigError>
+        let v: StrView = raw.trim()
+        if v.len == 0
+            return Err(ConfigError.MissingArgument(path, line, self.name()))
+        let c: u8 = v.get(0)
+        if c == '"' or c == '\''
+            let close: i64 = closing_quote(v, 1, c)
+            if close >= v.len
+                return Err(ConfigError.Syntax(path, line, "unterminated quoted value"))
+            if v.skip(close + 1).trim().len != 0
+                return Err(ConfigError.Syntax(path, line, "text after a quoted value"))
+            return Ok(v.slice(1, close))
+        Ok(v)
+
+    # The Value this keyword's text means, or the error naming file and line.
+    pub fn validate(
+        self: @Keyword, v: StrView, path: StrView, line: i64
+    ) -> Result<Value, ConfigError>
+        match *self
+            Port => parse_int(*self, v, path, line, 1, MAX_PORT)
+            ServerAliveInterval => parse_int(*self, v, path, line, 0, MAX_I64)
+            ServerAliveCountMax => parse_int(*self, v, path, line, 0, MAX_I64)
+            IdentitiesOnly => parse_flag(*self, v, path, line)
+            Compression => parse_compression(*self, v, path, line)
+            StrictHostKeyChecking =>
+                match strict_host_key_checking_from(v)
+                    Some(s) => Ok(Value.HostKeyCheck(s))
+                    None => Err(ConfigError.BadValue(path, line, self.name(), v))
+            LogLevel =>
+                match log_level_from(v)
+                    Some(l) => Ok(Value.Level(l))
+                    None => Err(ConfigError.BadValue(path, line, self.name(), v))
+            HostName | User | IdentityFile | ProxyJump | UserKnownHostsFile =>
+                Ok(Value.Text(v))
+            Ciphers | Macs | KexAlgorithms =>
+                Ok(Value.Text(v))
+            Host | Match | Include =>
+                Err(ConfigError.Syntax(path, line, "not an option"))
+
+# A keyword's value after it has been checked and converted.
+pub enum Value
+    Text(StrView)
+    Integer(i64)
+    Flag(bool)
+    HostKeyCheck(StrictHostKeyChecking)
+    Level(LogLevel)
+
+# A line's keyword and the rest of the line.
+pub struct KeyValue
+    key: StrView
+    value: StrView
+
+struct KeywordEntry
+    name: StrView
+    keyword: Keyword
+
+const KEYWORDS: [18]KeywordEntry = [
+    KeywordEntry { name: "host", keyword: Keyword.Host },
+    KeywordEntry { name: "match", keyword: Keyword.Match },
+    KeywordEntry { name: "include", keyword: Keyword.Include },
+    KeywordEntry { name: "hostname", keyword: Keyword.HostName },
+    KeywordEntry { name: "user", keyword: Keyword.User },
+    KeywordEntry { name: "port", keyword: Keyword.Port },
+    KeywordEntry { name: "identityfile", keyword: Keyword.IdentityFile },
+    KeywordEntry { name: "identitiesonly", keyword: Keyword.IdentitiesOnly },
+    KeywordEntry { name: "proxyjump", keyword: Keyword.ProxyJump },
+    KeywordEntry { name: "serveraliveinterval", keyword: Keyword.ServerAliveInterval },
+    KeywordEntry { name: "serveralivecountmax", keyword: Keyword.ServerAliveCountMax },
+    KeywordEntry { name: "stricthostkeychecking", keyword: Keyword.StrictHostKeyChecking },
+    KeywordEntry { name: "userknownhostsfile", keyword: Keyword.UserKnownHostsFile },
+    KeywordEntry { name: "ciphers", keyword: Keyword.Ciphers },
+    KeywordEntry { name: "macs", keyword: Keyword.Macs },
+    KeywordEntry { name: "kexalgorithms", keyword: Keyword.KexAlgorithms },
+    KeywordEntry { name: "loglevel", keyword: Keyword.LogLevel },
+    KeywordEntry { name: "compression", keyword: Keyword.Compression }
+]
+
+const BAD_GLOB: StrView = "wildcards must be in the last path component"
+const MAX_PORT: i64 = 65535
+const MAX_I64: i64 = 9223372036854775807
+
+# ---- text scanning --------------------------------------------------------
+
+pub fn ascii_lower(c: u8) -> u8
+    if c >= 'A' as u8 and c <= 'Z' as u8
+        return c + 32
+    c
+
+# ASCII case-insensitive equality, for keywords and their words.
+pub fn lower_eq(a: StrView, b: StrView) -> bool
+    if a.len != b.len
+        return false
+    for i in 0..a.len
+        if ascii_lower(a.get(i)) != ascii_lower(b.get(i))
+            return false
+    true
+
+fn is_space(c: u8) -> bool
+    c == ' ' or c == '\t' or c == '\r'
+
+pub fn has_wildcard(s: StrView) -> bool
+    for b in s
+        if b == '*' or b == '?' or b == '['
+            return true
+    false
+
+# The line up to a `#` that starts the line or follows a space, outside quotes.
+pub fn strip_comment(line: StrView) -> StrView
+    var quote: u8 = 0
+    var i: i64 = 0
+    while i < line.len
+        let c: u8 = line.get(i)
+        if quote != 0
+            if c == '\\' and i + 1 < line.len
+                i += 2
+                continue
+            if c == quote
+                quote = 0
+            i += 1
+            continue
+        if c == '"' or c == '\''
+            quote = c
+            i += 1
+            continue
+        if c == '#' and (i == 0 or is_space(line.get(i - 1)))
+            return line.take(i)
+        i += 1
+    line
+
+# Split a body into its keyword and the rest: the keyword ends at whitespace
+# or `=`, and any `=` with the spaces around it goes with it.
+pub fn split_keyword(line: StrView) -> KeyValue
+    var i: i64 = 0
+    while i < line.len
+        let c: u8 = line.get(i)
+        if is_space(c) or c == '='
+            break
+        i += 1
+    var j: i64 = i
+    while j < line.len and is_space(line.get(j))
+        j += 1
+    if j < line.len and line.get(j) == '='
+        j += 1
+        while j < line.len and is_space(line.get(j))
+            j += 1
+    KeyValue { key: line.take(i), value: line.skip(j).trim_end() }
+
+# The index of the quote that closes the one opened just before `from`, or
+# `s.len` when it is not closed. A backslash escapes the next byte.
+fn closing_quote(s: StrView, from: i64, quote: u8) -> i64
+    var i: i64 = from
+    while i < s.len
+        let c: u8 = s.get(i)
+        if c == '\\' and i + 1 < s.len
+            i += 2
+            continue
+        if c == quote
+            return i
+        i += 1
+    s.len
+
+# `value` as whitespace-separated tokens, quotes grouping a token. Err(why)
+# for a quote that is not closed.
+pub fn tokenize(value: StrView) -> Result<Vec<StrView>, StrView>
+    var toks: Vec<StrView> = vec_new<StrView>()
+    var i: i64 = 0
+    while i < value.len
+        while i < value.len and is_space(value.get(i))
+            i += 1
+        if i >= value.len
+            break
+        let c: u8 = value.get(i)
+        if c == '"' or c == '\''
+            let close: i64 = closing_quote(value, i + 1, c)
+            if close >= value.len
+                return Err("unterminated quote")
+            toks.push(value.slice(i + 1, close))
+            i = close + 1
+        else
+            let start: i64 = i
+            while i < value.len and not is_space(value.get(i))
+                i += 1
+            toks.push(value.slice(start, i))
+    Ok(toks)
+
+# ---- keywords and values --------------------------------------------------
+
+pub fn keyword_from_name(name: StrView) -> Option<Keyword>
+    for k in KEYWORDS
+        if lower_eq(k.name, name)
+            return Some(k.keyword)
+    None
+
+fn parse_int(
+    kw: Keyword, v: StrView, path: StrView, line: i64, lo: i64, hi: i64
+) -> Result<Value, ConfigError>
+    match v.parse_i64()
+        Some(n) =>
+            if n < lo or n > hi
+                Err(ConfigError.BadValue(path, line, kw.name(), v))
+            else
+                Ok(Value.Integer(n))
+        None => Err(ConfigError.BadValue(path, line, kw.name(), v))
+
+fn parse_flag(kw: Keyword, v: StrView, path: StrView, line: i64) -> Result<Value, ConfigError>
+    if lower_eq(v, "yes") or lower_eq(v, "true")
+        return Ok(Value.Flag(true))
+    if lower_eq(v, "no") or lower_eq(v, "false")
+        return Ok(Value.Flag(false))
+    Err(ConfigError.BadValue(path, line, kw.name(), v))
+
+# Compression takes only yes/no, as OpenSSH's reader does.
+fn parse_compression(
+    kw: Keyword, v: StrView, path: StrView, line: i64
+) -> Result<Value, ConfigError>
+    if lower_eq(v, "yes")
+        return Ok(Value.Flag(true))
+    if lower_eq(v, "no")
+        return Ok(Value.Flag(false))
+    Err(ConfigError.BadValue(path, line, kw.name(), v))
+
+fn strict_host_key_checking_from(v: StrView) -> Option<StrictHostKeyChecking>
+    if lower_eq(v, "yes") or lower_eq(v, "true")
+        return Some(StrictHostKeyChecking.Yes)
+    if lower_eq(v, "no") or lower_eq(v, "false") or lower_eq(v, "off")
+        return Some(StrictHostKeyChecking.No)
+    if lower_eq(v, "ask")
+        return Some(StrictHostKeyChecking.Ask)
+    if lower_eq(v, "accept-new")
+        return Some(StrictHostKeyChecking.AcceptNew)
+    None
+
+fn log_level_from(v: StrView) -> Option<LogLevel>
+    if lower_eq(v, "quiet") or lower_eq(v, "silent")
+        return Some(LogLevel.Silent)
+    if lower_eq(v, "fatal")
+        return Some(LogLevel.Fatal)
+    if lower_eq(v, "error")
+        return Some(LogLevel.Error)
+    if lower_eq(v, "info")
+        return Some(LogLevel.Info)
+    if lower_eq(v, "verbose")
+        return Some(LogLevel.Verbose)
+    if lower_eq(v, "debug") or lower_eq(v, "debug1")
+        return Some(LogLevel.Debug)
+    if lower_eq(v, "debug2")
+        return Some(LogLevel.Debug2)
+    if lower_eq(v, "debug3")
+        return Some(LogLevel.Debug3)
+    None

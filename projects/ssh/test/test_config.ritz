@@ -1,0 +1,612 @@
+# projects/ssh/test/test_config.ritz - the ssh_config(5) client parser.
+#
+# The fixture set under test/fixtures/config is an OpenSSH oracle: the
+# *.ssh-g files are `ssh -G -F <config> <host>` output, filtered to the
+# options this subset handles and sorted, so a rendering that differs in
+# precedence, Include order or a canonical value fails against real OpenSSH.
+
+import ritzlib.cmp { Ordering }
+import ritzlib.fs { path_join, read_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.sort { sort_by }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import ssh.config { Config, LogLevel, Resolved, StrictHostKeyChecking, UserSource, config_new }
+
+# Tests run from the package directory.
+const SSH_DIR: StrView = "test/fixtures/config/home/.ssh"
+const HOME: StrView = "/home/tester"
+const LOCAL_USER: StrView = "localuser"
+
+# A parsed fixture; fails the calling test if it does not parse.
+[[test_helper]]
+fn load(name: StrView) -> Config
+    var cfg: Config = config_new(HOME)
+    let path: String = path_join(SSH_DIR, name)
+    match cfg.add_file(path.as_view(), SSH_DIR)
+        Ok(_) => pass
+        Err(e) =>
+            eprint("{e.describe().as_view()}\n")
+            assert false, "the fixture parses"
+    cfg
+
+# The described error a fixture fails with, or None when it parses. Described
+# here, while the Config that the error views is still alive.
+[[test_helper]]
+fn load_error(name: StrView) -> Option<String>
+    var cfg: Config = config_new(HOME)
+    let path: String = path_join(SSH_DIR, name)
+    match cfg.add_file(path.as_view(), SSH_DIR)
+        Ok(_) => None
+        Err(e) => Some(e.describe())
+
+# The contents of a fixture file, or an empty String that fails the test.
+[[test_helper]]
+fn text_of(path: StrView) -> String
+    match read_file(path)
+        Ok(t) => t
+        Err(_) =>
+            assert false, "the fixture file is readable"
+            string_new()
+
+# The non-empty lines of `text`, sorted, as views into it.
+[[test_helper]]
+fn sorted_lines(text: StrView) -> Vec<StrView>
+    var out: Vec<StrView> = vec_new<StrView>()
+    var rest: StrView = text
+    while rest.len > 0
+        let nl: i64 = rest.find_byte('\n')
+        let line: StrView = rest.take(nl).trim_end()
+        if line.len > 0
+            out.push(line)
+        rest = rest.skip(nl + 1)
+    var unused: i64 = 0
+    sort_by<StrView, i64>(@&out, @&unused, compare_lines)
+    out
+
+fn compare_lines(ctx: @&i64, a: @StrView, b: @StrView) -> Ordering
+    a.cmp(*b)
+
+[[test_helper]]
+fn same_lines(a: @Vec<StrView>, b: @Vec<StrView>) -> bool
+    if a.len != b.len
+        return false
+    for i in 0..a.len
+        if not a[i].eq(b[i])
+            return false
+    true
+
+# Assert that two option listings are the same, printing both when not.
+[[test_helper]]
+fn assert_options(ours: @Vec<StrView>, expected: @Vec<StrView>)
+    if not same_lines(ours, expected)
+        for i in 0..ours.len
+            let line: StrView = ours[i]
+            eprint("ours: {line}\n")
+        for i in 0..expected.len
+            let line: StrView = expected[i]
+            eprint("ssh:  {line}\n")
+    assert same_lines(ours, expected), "rendered options match ssh -G"
+
+# Render `r` and compare it with an expected `ssh -G` file.
+[[test_helper]]
+fn check_against_ssh_g(r: @Resolved, expected_path: StrView)
+    let rendered: String = r.render()
+    let ours: Vec<StrView> = sorted_lines(rendered.as_view())
+    let oracle: String = text_of(expected_path)
+    let expected: Vec<StrView> = sorted_lines(oracle.as_view())
+    assert_options(@ours, @expected)
+
+# ---------------------------------------------------------------------------
+# Parsing: keywords, separators, quoting, comments
+
+[[test]]
+fn test_parse_is_case_insensitive_and_takes_equals() -> i32
+    var cfg: Config = load("syntax.conf")
+    let r: Resolved = cfg.resolve("box", UserSource.Local(LOCAL_USER))
+    match r.port()
+        Some(n) =>
+            assert n == 2200, "PORT = 2200"
+        None =>
+            assert false, "the port is set"
+    match r.user()
+        Some(u) =>
+            assert u.eq("bob smith"), "the quotes are stripped, the space kept"
+        None =>
+            assert false, "the user is set"
+    match r.compression()
+        Some(c) =>
+            assert c, "YES is true"
+        None =>
+            assert false, "compression is set"
+    0
+
+[[test]]
+fn test_comment_after_a_value_is_ignored() -> i32
+    var cfg: Config = load("syntax.conf")
+    let r: Resolved = cfg.resolve("box", UserSource.Local(LOCAL_USER))
+    match r.user()
+        Some(u) =>
+            assert not u.contains("#"), "an inline comment is not part of the value"
+        None =>
+            assert false, "the user is set"
+    0
+
+# ---------------------------------------------------------------------------
+# Host, wildcards, negation, first-obtained-value-wins
+
+[[test]]
+fn test_host_wildcard_selects_its_block() -> i32
+    var cfg: Config = load("precedence.conf")
+    let r: Resolved = cfg.resolve("web1", UserSource.Local(LOCAL_USER))
+    match r.hostname()
+        Some(h) =>
+            assert h.eq("web.example.com"), "web* matches web1"
+        None =>
+            assert false, "hostname is set"
+    match r.port()
+        Some(n) =>
+            assert n == 2222, "the first matching block's port wins"
+        None =>
+            assert false, "the port is set"
+    0
+
+[[test]]
+fn test_negated_pattern_excludes_a_host() -> i32
+    var cfg: Config = load("precedence.conf")
+    let r: Resolved = cfg.resolve("webadmin", UserSource.Local(LOCAL_USER))
+    match r.port()
+        Some(n) =>
+            assert n == 9999, "!webadmin keeps web* off, its own block applies"
+        None =>
+            assert false, "the port is set"
+    0
+
+[[test]]
+fn test_host_matching_is_case_sensitive() -> i32
+    var cfg: Config = load("precedence.conf")
+    let r: Resolved = cfg.resolve("WEB1", UserSource.Local(LOCAL_USER))
+    match r.port()
+        Some(n) =>
+            assert n == 22, "Host patterns are case-sensitive, so Host * applies"
+        None =>
+            assert false, "the port is set"
+    0
+
+[[test]]
+fn test_first_obtained_value_wins() -> i32
+    var cfg: Config = load("precedence.conf")
+    let r: Resolved = cfg.resolve("web1", UserSource.Local(LOCAL_USER))
+    match r.user()
+        Some(u) =>
+            assert u.eq("alice"), "the first User beats the later Host * one"
+        None =>
+            assert false, "the user is set"
+    match r.ciphers()
+        Some(c) =>
+            assert c.eq("aes256-ctr"), "the first Ciphers wins"
+        None =>
+            assert false, "ciphers are set"
+    0
+
+[[test]]
+fn test_identity_files_accumulate() -> i32
+    var cfg: Config = load("precedence.conf")
+    let r: Resolved = cfg.resolve("web1", UserSource.Local(LOCAL_USER))
+    assert r.identity_file_count() == 2, "the matching blocks each add an IdentityFile"
+    match r.identity_file(0)
+        Some(f) =>
+            assert f.eq("/keys/id_web"), "the first block's file"
+        None =>
+            assert false, "there is a first identity file"
+    match r.identity_file(1)
+        Some(f) =>
+            assert f.eq("/keys/id_default"), "Host * still adds its file"
+        None =>
+            assert false, "there is a second identity file"
+    assert r.identity_file(2).is_none(), "and no third"
+    0
+
+# ---------------------------------------------------------------------------
+# Match
+
+[[test]]
+fn test_match_host_and_user_must_both_hold() -> i32
+    var cfg: Config = load("match.conf")
+    let r: Resolved = cfg.resolve("db1", UserSource.Explicit("alice"))
+    match r.port()
+        Some(n) =>
+            assert n == 5432, "db* and alice both match"
+        None =>
+            assert false, "the port is set"
+    0
+
+[[test]]
+fn test_match_host_failure_falls_through() -> i32
+    var cfg: Config = load("match.conf")
+    let r: Resolved = cfg.resolve("web1", UserSource.Explicit("alice"))
+    match r.port()
+        Some(n) =>
+            assert n == 2022, "web1 is not db*, so Match all applies"
+        None =>
+            assert false, "the port is set"
+    0
+
+[[test]]
+fn test_match_user_failure_falls_through() -> i32
+    var cfg: Config = load("match.conf")
+    let r: Resolved = cfg.resolve("db1", UserSource.Explicit("bob"))
+    match r.port()
+        Some(n) =>
+            assert n == 2022, "db1 matches but bob is not alice"
+        None =>
+            assert false, "the port is set"
+    0
+
+[[test]]
+fn test_explicit_user_beats_a_user_directive() -> i32
+    var cfg: Config = load("match.conf")
+    let r: Resolved = cfg.resolve("web1", UserSource.Explicit("alice"))
+    match r.user()
+        Some(u) =>
+            assert u.eq("alice"), "-l outranks the Match all User bob"
+        None =>
+            assert false, "the user is set"
+    0
+
+# ---------------------------------------------------------------------------
+# Include
+
+[[test]]
+fn test_include_expands_in_glob_order() -> i32
+    var cfg: Config = load("include/main.conf")
+    let r: Resolved = cfg.resolve("inc-a", UserSource.Local(LOCAL_USER))
+    match r.port()
+        Some(n) =>
+            assert n == 2001, "a.conf is included before b.conf, so its Port wins"
+        None =>
+            assert false, "the port is set"
+    0
+
+[[test]]
+fn test_include_reaches_the_last_file() -> i32
+    var cfg: Config = load("include/main.conf")
+    let r: Resolved = cfg.resolve("inc-b", UserSource.Local(LOCAL_USER))
+    match r.user()
+        Some(u) =>
+            assert u.eq("carol"), "b.conf's Host inc-b block applies"
+        None =>
+            assert false, "the user is set"
+    match r.hostname()
+        Some(h) =>
+            assert h.eq("b.example.com"), "from the included file"
+        None =>
+            assert false, "the hostname is set"
+    0
+
+[[test]]
+fn test_host_after_include_is_its_own_block() -> i32
+    var cfg: Config = load("include/main.conf")
+    let r: Resolved = cfg.resolve("after", UserSource.Local(LOCAL_USER))
+    match r.port()
+        Some(n) =>
+            assert n == 4004, "a Host line after Include starts a new block"
+        None =>
+            assert false, "the port is set"
+    0
+
+[[test]]
+fn test_include_depth_is_capped() -> i32
+    match load_error("loop.conf")
+        Some(d) =>
+            assert d.as_view().contains("loop.conf"), "the error names the file"
+            assert d.as_view().contains("deep"), "and says what went wrong"
+        None =>
+            assert false, "a self-including file is an error"
+    0
+
+[[test]]
+fn test_include_wildcard_must_be_in_the_last_component() -> i32
+    match load_error("bad_glob.conf")
+        Some(d) =>
+            assert d.as_view().contains("bad_glob.conf:1"), "the error names file and line"
+            assert d.as_view().contains("*/inc.conf"), "and the offending pattern"
+        None =>
+            assert false, "a wildcard directory is an error"
+    0
+
+# ---------------------------------------------------------------------------
+# Warnings and errors
+
+[[test]]
+fn test_unknown_keyword_warns_but_still_parses() -> i32
+    var cfg: Config = load("unknown.conf")
+    assert cfg.warning_count() == 1, "one unknown keyword"
+    match cfg.warning(0)
+        Some(w) =>
+            let d: String = w.describe()
+            assert d.as_view().contains("unknown.conf:2"), "the warning names file and line"
+            assert d.as_view().contains("Frobnicate"), "and the keyword"
+        None =>
+            assert false, "there is a warning"
+    let r: Resolved = cfg.resolve("warn", UserSource.Local(LOCAL_USER))
+    match r.port()
+        Some(n) =>
+            assert n == 1234, "the rest of the file still applies"
+        None =>
+            assert false, "the port is set"
+    0
+
+[[test]]
+fn test_bad_port_is_an_error_with_file_and_line() -> i32
+    match load_error("bad_port.conf")
+        Some(d) =>
+            assert d.as_view().contains("bad_port.conf:2"), "the error names file and line"
+            assert d.as_view().contains("70000"), "and the value"
+        None =>
+            assert false, "Port 70000 is an error"
+    0
+
+[[test]]
+fn test_missing_argument_is_an_error_with_file_and_line() -> i32
+    match load_error("no_arg.conf")
+        Some(d) =>
+            assert d.as_view().contains("no_arg.conf:2"), "the error names file and line"
+            assert d.as_view().contains("port"), "and the keyword"
+        None =>
+            assert false, "a bare Port is an error"
+    0
+
+[[test]]
+fn test_unterminated_quote_is_an_error() -> i32
+    match load_error("bad_quote.conf")
+        Some(d) =>
+            assert d.as_view().contains("bad_quote.conf:2"), "the error names file and line"
+            assert d.as_view().contains("quote"), "and says the quote is not closed"
+        None =>
+            assert false, "an unterminated quote is an error"
+    0
+
+[[test]]
+fn test_unsupported_match_criterion_is_an_error() -> i32
+    match load_error("bad_match.conf")
+        Some(d) =>
+            assert d.as_view().contains("bad_match.conf:1"), "the error names file and line"
+            assert d.as_view().contains("exec"), "and the criterion"
+        None =>
+            assert false, "Match exec is out of scope"
+    0
+
+[[test]]
+fn test_unknown_log_level_is_an_error() -> i32
+    match load_error("bad_log.conf")
+        Some(d) =>
+            assert d.as_view().contains("bad_log.conf:2"), "the error names file and line"
+            assert d.as_view().contains("LOUD"), "and the value"
+        None =>
+            assert false, "LogLevel LOUD is an error"
+    0
+
+[[test]]
+fn test_unreadable_file_is_an_error_naming_the_path() -> i32
+    var cfg: Config = config_new(HOME)
+    match cfg.add_file("test/fixtures/config/home/.ssh/does-not-exist.conf", SSH_DIR)
+        Ok(_) =>
+            assert false, "a missing file does not parse"
+        Err(e) =>
+            let d: String = e.describe()
+            assert d.as_view().contains("does-not-exist.conf"), "the error names the path"
+    0
+
+# ---------------------------------------------------------------------------
+# Command-line -o overrides
+
+[[test]]
+fn test_option_overrides_a_file_value() -> i32
+    var cfg: Config = load("precedence.conf")
+    match cfg.add_option("Port=2020")
+        Ok(_) => pass
+        Err(e) =>
+            eprint("{e.describe().as_view()}\n")
+            assert false, "Port=2020 parses"
+    let r: Resolved = cfg.resolve("web1", UserSource.Local(LOCAL_USER))
+    match r.port()
+        Some(n) =>
+            assert n == 2020, "-o is obtained before the files"
+        None =>
+            assert false, "the port is set"
+    0
+
+[[test]]
+fn test_option_with_spaces_around_equals() -> i32
+    var cfg: Config = load("precedence.conf")
+    match cfg.add_option("user = dave")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "`user = dave` parses"
+    let r: Resolved = cfg.resolve("web1", UserSource.Local(LOCAL_USER))
+    match r.user()
+        Some(u) =>
+            assert u.eq("dave"), "-o User dave wins"
+        None =>
+            assert false, "the user is set"
+    0
+
+# ---------------------------------------------------------------------------
+# Values: canonical spelling and path expansion
+
+[[test]]
+fn test_strict_host_key_checking_canonical_names() -> i32
+    let yes: StrictHostKeyChecking = StrictHostKeyChecking.Yes
+    let no: StrictHostKeyChecking = StrictHostKeyChecking.No
+    let ask: StrictHostKeyChecking = StrictHostKeyChecking.Ask
+    let accept: StrictHostKeyChecking = StrictHostKeyChecking.AcceptNew
+    assert yes.name().eq("true"), "yes renders true"
+    assert no.name().eq("false"), "no renders false"
+    assert ask.name().eq("ask"), "ask is its own value"
+    assert accept.name().eq("accept-new"), "accept-new keeps its name"
+    0
+
+[[test]]
+fn test_log_level_canonical_names() -> i32
+    let silent: LogLevel = LogLevel.Silent
+    let info: LogLevel = LogLevel.Info
+    let debug: LogLevel = LogLevel.Debug
+    let debug2: LogLevel = LogLevel.Debug2
+    assert silent.name().eq("SILENT"), "quiet renders SILENT"
+    assert info.name().eq("INFO"), "INFO"
+    assert debug.name().eq("DEBUG"), "DEBUG1 renders DEBUG"
+    assert debug2.name().eq("DEBUG2"), "DEBUG2 stays DEBUG2"
+    0
+
+[[test]]
+fn test_user_known_hosts_file_expands_tilde() -> i32
+    var cfg: Config = load("ident.conf")
+    let r: Resolved = cfg.resolve("ident", UserSource.Local(LOCAL_USER))
+    match r.user_known_hosts_file()
+        Some(p) =>
+            assert p.eq("/home/tester/.ssh/known_hosts_fixture"), "~ is the configured home"
+        None =>
+            assert false, "the known_hosts path is set"
+    0
+
+[[test]]
+fn test_identity_file_keeps_tilde() -> i32
+    var cfg: Config = load("ident.conf")
+    let r: Resolved = cfg.resolve("ident", UserSource.Local(LOCAL_USER))
+    match r.identity_file(0)
+        Some(f) =>
+            assert f.eq("~/.ssh/id_one"), "ssh -G keeps IdentityFile's ~ literal"
+        None =>
+            assert false, "there is an identity file"
+    0
+
+[[test]]
+fn test_every_getter_reads_the_resolved_block() -> i32
+    var cfg: Config = load("precedence.conf")
+    let r: Resolved = cfg.resolve("webadmin", UserSource.Local(LOCAL_USER))
+    match r.hostname()
+        Some(v) =>
+            assert v.eq("admin.example.com"), "hostname"
+        None =>
+            assert false, "hostname"
+    match r.user()
+        Some(v) =>
+            assert v.eq("root"), "user"
+        None =>
+            assert false, "user"
+    match r.port()
+        Some(v) =>
+            assert v == 9999, "port"
+        None =>
+            assert false, "port"
+    match r.identities_only()
+        Some(v) =>
+            assert not v, "identitiesonly"
+        None =>
+            assert false, "identitiesonly"
+    match r.proxy_jump()
+        Some(v) =>
+            assert v.eq("none"), "proxyjump"
+        None =>
+            assert false, "proxyjump"
+    match r.server_alive_interval()
+        Some(v) =>
+            assert v == 45, "serveraliveinterval"
+        None =>
+            assert false, "serveraliveinterval"
+    match r.server_alive_count_max()
+        Some(v) =>
+            assert v == 1, "serveralivecountmax"
+        None =>
+            assert false, "serveralivecountmax"
+    match r.strict_host_key_checking()
+        Some(v) =>
+            assert v.name().eq("true"), "stricthostkeychecking"
+        None =>
+            assert false, "stricthostkeychecking"
+    match r.user_known_hosts_file()
+        Some(v) =>
+            assert v.eq("/etc/ssh/kh_admin"), "userknownhostsfile"
+        None =>
+            assert false, "userknownhostsfile"
+    match r.ciphers()
+        Some(v) =>
+            assert v.eq("aes192-ctr"), "ciphers"
+        None =>
+            assert false, "ciphers"
+    match r.macs()
+        Some(v) =>
+            assert v.eq("hmac-sha2-512"), "macs"
+        None =>
+            assert false, "macs"
+    match r.kex_algorithms()
+        Some(v) =>
+            assert v.eq("ecdh-sha2-nistp256"), "kexalgorithms"
+        None =>
+            assert false, "kexalgorithms"
+    match r.log_level()
+        Some(v) =>
+            assert v.name().eq("VERBOSE"), "loglevel"
+        None =>
+            assert false, "loglevel"
+    match r.compression()
+        Some(v) =>
+            assert not v, "compression"
+        None =>
+            assert false, "compression"
+    0
+
+# ---------------------------------------------------------------------------
+# The OpenSSH oracle
+
+[[test]]
+fn test_ssh_g_precedence_web1() -> i32
+    var cfg: Config = load("precedence.conf")
+    let r: Resolved = cfg.resolve("web1", UserSource.Local(LOCAL_USER))
+    check_against_ssh_g(@r, "test/fixtures/config/expected/precedence-web1.ssh-g")
+    0
+
+[[test]]
+fn test_ssh_g_precedence_webadmin() -> i32
+    var cfg: Config = load("precedence.conf")
+    let r: Resolved = cfg.resolve("webadmin", UserSource.Local(LOCAL_USER))
+    check_against_ssh_g(@r, "test/fixtures/config/expected/precedence-webadmin.ssh-g")
+    0
+
+[[test]]
+fn test_ssh_g_match_db1_alice() -> i32
+    var cfg: Config = load("match.conf")
+    let r: Resolved = cfg.resolve("db1", UserSource.Explicit("alice"))
+    check_against_ssh_g(@r, "test/fixtures/config/expected/match-db1-alice.ssh-g")
+    0
+
+[[test]]
+fn test_ssh_g_match_web1_alice() -> i32
+    var cfg: Config = load("match.conf")
+    let r: Resolved = cfg.resolve("web1", UserSource.Explicit("alice"))
+    check_against_ssh_g(@r, "test/fixtures/config/expected/match-web1-alice.ssh-g")
+    0
+
+[[test]]
+fn test_ssh_g_match_db1_bob() -> i32
+    var cfg: Config = load("match.conf")
+    let r: Resolved = cfg.resolve("db1", UserSource.Explicit("bob"))
+    check_against_ssh_g(@r, "test/fixtures/config/expected/match-db1-bob.ssh-g")
+    0
+
+[[test]]
+fn test_ssh_g_include_inc_a() -> i32
+    var cfg: Config = load("include/main.conf")
+    let r: Resolved = cfg.resolve("inc-a", UserSource.Local(LOCAL_USER))
+    check_against_ssh_g(@r, "test/fixtures/config/expected/include-inc-a.ssh-g")
+    0
+
+[[test]]
+fn test_ssh_g_include_inc_b() -> i32
+    var cfg: Config = load("include/main.conf")
+    let r: Resolved = cfg.resolve("inc-b", UserSource.Local(LOCAL_USER))
+    check_against_ssh_g(@r, "test/fixtures/config/expected/include-inc-b.ssh-g")
+    0
