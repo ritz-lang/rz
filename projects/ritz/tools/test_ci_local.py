@@ -765,7 +765,9 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
     exits 3 only for a missing tool), and ritz1_bootstrap and ritz-lsp on Harland
     (#4959; tools/test_ritz1_boot.sh likewise, SKIP without KVM), and the
     whole toolchain on Harland building and running a program (#5094;
-    tools/test_toolchain_boot.sh likewise). So does
+    tools/test_toolchain_boot.sh likewise), and the self-host image carrying
+    the compiler sources, verified on the guest (#5233;
+    tools/test_selfhost_boot.sh likewise). So does
     building the ritz1 the boots stage Buddhafinger with (#4834, #5039:
     `make -C projects/ritz ritz1_bootstrap`, which never exits 3), and ritz1's Harland
     ELF (#4959: `./rz build ritz/ritz1`). A new step here must make the same
@@ -832,6 +834,8 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
         "bash projects/harland/tools/test_ritz1_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs/toolchain" REQUIRE_KVM=1 SKIP_BUILD=1 '
         "bash projects/harland/tools/test_toolchain_boot.sh",
+        'KEEP_WORK="$PWD/projects/harland/build/boot-logs/selfhost" REQUIRE_KVM=1 SKIP_BUILD=1 '
+        "bash projects/harland/tools/test_selfhost_boot.sh",
     ]
 
 
@@ -1551,10 +1555,10 @@ def test_boot_steps_without_a_diff_base_all_run(boots, capsys):
 
 def test_is_boot_step_matches_the_workflows_boot_steps():
     """Every `Boot ...` step is a boot step, "Bootstrap ..." is not, and there
-    are 23 of them (AGAST #5060's "~21", plus the toolchain boot #5094 and
-    #5115's Prism boot)."""
+    are 24 of them (AGAST #5060's "~21", plus the toolchain boot #5094,
+    #5115's Prism boot and the self-host image boot #5233)."""
     names = [s.name for s in ci_local.load_steps() if s.name.startswith("Boot ")]
-    assert len(names) == 23, names
+    assert len(names) == 24, names
     for s in ci_local.load_steps():
         assert ci_local.is_boot_step(s.name) == s.name.startswith("Boot "), s.name
     assert not ci_local.is_boot_step("Bootstrap chain + regression matrix")

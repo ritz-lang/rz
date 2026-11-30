@@ -1,0 +1,121 @@
+# src_check: the guest verifies the compiler sources the image carries.
+# projects/harland/tools/test_selfhost_boot.sh boots it as /bin/init beside
+# /src/rz and reads its "[src_check]" lines on the serial console.
+#
+#   check   every file /src/rz/MANIFEST.sha256 names still hashes to the
+#           sha256 recorded beside it: "[src_check] OK <n> files, <bytes>
+#           bytes", or the first file that does not match and exit 1
+#   mem     free and total bytes after boot, read from /sys/mem; /tmp is the
+#           RAM-only runtime tree, so the free pages are its capacity
+#
+# The manifest is `sha256sum` format, paths relative to /src/rz, which is
+# what projects/harland/tools/selfhost_src.py stages.
+#
+# Exit 0 (init's exit powers the machine off) once every file matched;
+# "[src_check] FAIL <path>: <why>" for the first one that did not.
+
+import ritzlib.fs { read_file }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.sha256 { sha256_hex }
+import ritzlib.string { String, string_with_cap }
+import ritzlib.strview { StrView, strview_empty }
+
+const ROOT: StrView = "/src/rz"
+const MANIFEST: StrView = "/src/rz/MANIFEST.sha256"
+const PAGE_BYTES: i64 = 4096
+const STATUS_OK: i32 = 0
+const STATUS_FAIL: i32 = 1
+
+# One manifest line: the digest it records and the path it names.
+struct Entry
+    want: StrView
+    rel: StrView
+
+# The entry on `line`, or None unless it is `64 hex, two spaces, a path`.
+fn entry_of(line: StrView) -> Option<Entry>
+    if line.len <= 66 or line.get(64) != ' ' or line.get(65) != ' '
+        return None
+    let rel: StrView = line.skip(66)
+    if rel.len == 0
+        return None
+    Some(Entry { want: line.take(64), rel: rel })
+
+# `rel`, relative to the image root, as an absolute guest path in `out`.
+fn image_path(out: @&String, rel: StrView)
+    out.clear()
+    out.push_str(ROOT)
+    out.push('/')
+    out.push_str(rel)
+
+# The integer in a /sys file, or None if it does not read.
+fn read_int(path: StrView) -> Option<i64>
+    match read_file(path)
+        Ok(text) => text.as_view().trim().parse_i64()
+        Err(_) => None
+
+# Free and total bytes after boot, and what that leaves for /tmp.
+fn report_memory()
+    match read_int("/sys/mem/free_bytes")
+        Some(free) =>
+            print("[src_check] mem free_bytes={free}\n")
+            # /tmp is the runtime tree: RAM only, no separate quota, so the
+            # free pages are what a build's scratch files can use.
+            print("[src_check] tmp free_bytes={free} (RAM-only; no separate quota)\n")
+        None => print("[src_check] mem free_bytes=unknown\n")
+    match read_int("/sys/mem/total_pages")
+        Some(pages) => print("[src_check] mem total_bytes={pages * PAGE_BYTES}\n")
+        None => print("[src_check] mem total_bytes=unknown\n")
+
+# Verify every line of `manifest`: STATUS_OK, or STATUS_FAIL at the first
+# file that is missing or does not hash as recorded.
+fn verify(manifest: StrView) -> i32
+    var rest: StrView = manifest
+    var path: String = string_with_cap(128)
+    var line_no: i64 = 0
+    var files: i64 = 0
+    var bytes: i64 = 0
+    while rest.len > 0
+        line_no += 1
+        var line: StrView = rest
+        match rest.split_once('\n')
+            Some(pair) =>
+                line = pair.before
+                rest = pair.after
+            None =>
+                rest = strview_empty()
+        if line.len == 0
+            continue
+        let entry: Entry = match entry_of(line)
+            Some(e) => e
+            None =>
+                print("[src_check] FAIL MANIFEST line {line_no}: not sha256sum format\n")
+                return STATUS_FAIL
+        image_path(@&path, entry.rel)
+        let text: String = match read_file(path.as_view())
+            Ok(t) => t
+            Err(_) =>
+                print("[src_check] FAIL {entry.rel}: cannot read {path.as_view()}\n")
+                return STATUS_FAIL
+        let got: String = sha256_hex(text.as_view())
+        if not got.eq(entry.want)
+            print("[src_check] FAIL {entry.rel}: MANIFEST {entry.want}, file {got.as_view()}\n")
+            return STATUS_FAIL
+        files += 1
+        bytes += text.len()
+    print("[src_check] OK {files} files, {bytes} bytes\n")
+    STATUS_OK
+
+pub fn main() -> i32
+    print("[src_check] verifying /src/rz against its MANIFEST.sha256\n")
+    report_memory()
+    let manifest: String = match read_file(MANIFEST)
+        Ok(text) => text
+        Err(_) =>
+            print("[src_check] FAIL {MANIFEST}: cannot read the manifest\n")
+            print("[src_check] FAILED\n")
+            return STATUS_FAIL
+    let rc: i32 = verify(manifest.as_view())
+    if rc != STATUS_OK
+        print("[src_check] FAILED\n")
+    rc

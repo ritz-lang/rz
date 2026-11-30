@@ -34,8 +34,8 @@ Ritzlib is built on three core principles:
 
 ritzlib has two layers (AGAST #4119). The **core** (`str`, `strview`, `span`,
 `option`, `result`, `cmp`, `gvec`, `arena`, `string`, `hashmap`, `indexmap`,
-`siphash`, `memory`, and `fmt.digits`, `drop` and `hash`, which they use)
-builds for a freestanding target, such as a kernel
+`sha256`, `siphash`, `memory`, and `fmt.digits`, `drop` and `hash`, which they
+use) builds for a freestanding target, such as a kernel
 with no syscalls: no core module imports a module outside the core, so
 `ritzlib.sys` is never in its import closure. Everything else (`sys`, `io`,
 `fs`, `net`, `uring`, `process`, `os.env`, ...) is **hosted**. The list lives
@@ -365,6 +365,30 @@ fn main() -> i32
     var msg: [3]u8 = ['a', 'b', 'c']
     let mac: u64 = siphash13_seeded(0x5208, @msg)
     (mac != 0) as i32
+```
+
+### sha256
+
+**Module**: `ritzlib.sha256`
+
+SHA-256 (FIPS 180-4), the digest a content manifest, a build cache key or an
+interface signature is checked against. `sha256_digest` returns the 32 bytes;
+`sha256_hex` the 64 lowercase digits `sha256sum` writes.
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `sha256_digest` | `fn(bytes: [u8]) -> [32]u8` | The digest, most significant byte first |
+| `sha256_hex` | `fn(text: StrView) -> String` | The digest of the text's bytes as 64 hex digits |
+
+```ritz
+import ritzlib.sha256
+import ritzlib.string { String }
+
+fn main() -> i32
+    let hex: String = sha256_hex("abc")
+    if hex.eq("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        return 0
+    1
 ```
 
 ---

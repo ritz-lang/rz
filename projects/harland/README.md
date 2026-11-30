@@ -49,9 +49,19 @@ test-smp        Boot with -smp 2 and check two CPUs in SYSCALL at once (#4192)
 test-tier1      Boot with indium under OVMF, check init Tier-1 suite
 inventory-img   Build the hardware-inventory USB stick image (build/hwinv.img; inventory/README.md)
 test-inventory  Boot the inventory stick in QEMU and check its dump
+image-selfhost  Build the image with the compiler sources at /src/rz (AGAST #5233)
+test-selfhost   Boot it and verify /src/rz against its MANIFEST.sha256
 clean           Remove build artifacts
 help            Show this help
 ```
+
+The self-host image is opt-in: it carries the compiler tree a self-hosted
+build on Harland reads (`/src/rz`, `projects/ritz/ritz1` and `ritzlib` plus
+the Harland runtime shim and linker script) and a `MANIFEST.sha256` beside
+it. `make test-selfhost` boots it with indium's `src_check` as `/bin/init`,
+which recomputes every file's sha256 on the guest and prints
+`[src_check] OK <n> files, <bytes> bytes`, plus the guest's free RAM and
+`/tmp` space. The default image and boot are unchanged.
 
 There is **no `run` target and no `debug` target here** — `make run` and
 `make debug` both exit 2 with `No rule to make target`. The interactive target is
