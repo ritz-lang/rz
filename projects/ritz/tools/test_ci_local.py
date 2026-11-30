@@ -32,6 +32,7 @@ import yaml
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
+import check_test_budget  # noqa: E402
 import ci_local  # noqa: E402
 
 # main.yml's build-all step: the gate's -j when run-gate.sh sets RZ_GATE_JOBS
@@ -633,6 +634,131 @@ def test_parallel_with_one_job_stays_sequential(tmp_path, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "[ci-local] job section:" not in out
     assert "[A] START" in out
+
+
+# --------------------------------------------------------------------------
+# AGAST #5391: a test-budget breach is not a correctness failure.  The budget
+# checker exits EXIT_BUDGET, so --fail-fast records it, keeps running the
+# other steps, and names it apart from a failed step in the summary.  Before
+# this, one breach cancelled build-all and every bootstrap correctness step,
+# so a budget-only train verdict left ritz1 unverified.
+# --------------------------------------------------------------------------
+
+BUDGET_THEN_FAIL = """\
+jobs:
+  alpha:
+    steps:
+      - name: Budget breached
+        run: {budget}
+      - name: Real fails
+        run: exit 1
+  beta:
+    steps:
+      - name: B
+        run: sleep 2; touch {marker}
+"""
+
+
+def _budget_breach_command(tmp_path: Path) -> str:
+    """A step (`run:`) whose last command really breaches the test budget.
+
+    It runs tools/check_test_budget.py itself, so the test pins the contract
+    between the two tools: a breach exits EXIT_BUDGET, not 1, and the command
+    names the checker so ci_local can tell it from a failed test.
+    """
+    rep = tmp_path / "cost.json"
+    rep.write_text(json.dumps({"wall_s": 1.0, "files": {
+        "test_x.py": {"tests": 1, "cpu_s": 100.0, "wall_s": 100.0}}}))
+    cap = tmp_path / "budget.toml"
+    cap.write_text("[suite]\ncpu_s = 10.0\ntests = 1000\n\n"
+                   "[file]\ndefault_cpu_s = 1000.0\n")
+    return (f"'RITZ_TEST_BUDGET_SCALE=1 RITZ_TEST_BUDGET_PARTIAL=0 "
+            f"{sys.executable} {HERE / 'check_test_budget.py'} {rep} "
+            f"--budget {cap}'")
+
+
+def _budget_then_fail(tmp_path, monkeypatch, marker: Path) -> None:
+    wf = tmp_path / "main.yml"
+    wf.write_text(BUDGET_THEN_FAIL.format(
+        budget=_budget_breach_command(tmp_path), marker=marker))
+    monkeypatch.setattr(ci_local, "WORKFLOW", wf)
+    monkeypatch.setattr(ci_local, "REPO_ROOT", tmp_path)
+
+
+@pytest.mark.integration
+def test_a_budget_breach_does_not_stop_fail_fast(tmp_path, monkeypatch, capsys):
+    marker = tmp_path / "beta-ran"
+    _two_jobs(tmp_path, monkeypatch, a=_budget_breach_command(tmp_path),
+              b=f"touch {marker}")
+    assert ci_local.main(["--fail-fast", "--job", "alpha", "--job", "beta"]) \
+        == ci_local.EXIT_BUDGET
+    assert marker.exists(), "--fail-fast stopped after a budget-only result"
+    out = capsys.readouterr().out
+    assert "BUDGET" in out and "(correctness passed)" in out
+    assert "step(s) failed" not in out
+
+
+@pytest.mark.integration
+def test_a_real_failure_after_a_breach_still_stops_fail_fast(
+        tmp_path, monkeypatch, capsys):
+    marker = tmp_path / "beta-ran"
+    _budget_then_fail(tmp_path, monkeypatch, marker)
+    assert ci_local.main(["--fail-fast", "--job", "alpha", "--job", "beta"]) == 1
+    assert not marker.exists(), "a real failure must still stop --fail-fast"
+    out = capsys.readouterr().out
+    # Both verdicts are named: a budget breach is not swallowed by the failure.
+    assert "BUDGET" in out and "(correctness passed)" in out
+    assert "Real fails (exit 1)" in out
+
+
+@pytest.mark.integration
+def test_parallel_budget_breach_does_not_kill_the_other_job(
+        tmp_path, monkeypatch, capsys):
+    marker = tmp_path / "beta-ran"
+    _two_jobs(tmp_path, monkeypatch, a=_budget_breach_command(tmp_path),
+              b=f"sleep 2; touch {marker}")
+    assert ci_local.main(["--parallel", "--fail-fast",
+                          "--job", "alpha", "--job", "beta"]) == ci_local.EXIT_BUDGET
+    assert marker.exists(), "--fail-fast killed a job after a budget-only result"
+    out = capsys.readouterr().out
+    assert "cancelled" not in out
+    assert "BUDGET" in out and "(correctness passed)" in out
+
+
+@pytest.mark.integration
+def test_parallel_summary_names_a_breach_and_a_failure(tmp_path, monkeypatch, capsys):
+    _two_jobs(tmp_path, monkeypatch, a=_budget_breach_command(tmp_path), b="exit 1")
+    assert ci_local.main(["--parallel", "--job", "alpha", "--job", "beta"]) == 1
+    out = capsys.readouterr().out
+    # The breach is reported (alpha's quick) even though beta's failure wins.
+    assert "BUDGET" in out and "[alpha] A (exit 6)" in out
+    assert "[beta] B (exit 1)" in out
+
+
+def test_only_a_budget_check_step_can_report_a_budget_breach():
+    def step(run):
+        return ci_local.Step(job="j", name="n", run=run, workdir=".")
+    assert ci_local.is_budget_exit(
+        step("python tools/check_test_budget.py r --calibration c"),
+        ci_local.EXIT_BUDGET)
+    assert not ci_local.is_budget_exit(
+        step("python tools/check_test_budget.py r"), 1)
+    assert not ci_local.is_budget_exit(step("exit 6"), ci_local.EXIT_BUDGET)
+    assert not ci_local.is_budget_exit(step("python -m pytest -q"),
+                                       ci_local.EXIT_BUDGET)
+
+
+@pytest.mark.integration
+def test_the_real_ritz0_step_and_its_pre_pass_are_budget_checks():
+    """The gate's step that can breach the budget must be recognised, or a
+    breach would read as a failed test and cancel the other steps again."""
+    assert ci_local.EXIT_BUDGET == check_test_budget.EXIT_BUDGET
+    steps = ci_local.load_steps()
+    ritz0 = next(s for s in steps if s.name == ci_local.PYTEST_STEP)
+    assert ci_local.is_budget_exit(ritz0, ci_local.EXIT_BUDGET)
+    _, rest = ci_local.plan_likely_first([ritz0], [])
+    if rest is not None:
+        assert ci_local.is_budget_exit(rest, ci_local.EXIT_BUDGET)
 
 
 def _git(repo: Path, *args: str) -> str:

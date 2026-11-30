@@ -144,6 +144,13 @@ is a SETUP ERROR -- unless the step runs pytest, whose 3 is INTERNALERROR
 (a crashed session) and counts as a failure (AGAST #3624). A SETUP ERROR
 does not trip --fail-fast, and if every failure was one the run exits 3 -- not 0 (nothing was verified) and not 1 (nothing
 regressed). Any other failure exits 1.
+
+A step that runs tools/check_test_budget.py and exits EXIT_BUDGET (6) is a
+BUDGET result: its tests passed and only the CPU cap was exceeded (AGAST
+#5391). Like a SETUP ERROR it does not trip --fail-fast -- a red budget must
+not cancel the ritz1/bootstrap correctness steps -- and a run whose only
+non-passing steps were budget results exits 6, so a caller can tell it from a
+regression (1) and from "nothing was verified" (3).
 """
 
 from __future__ import annotations
@@ -196,6 +203,12 @@ RELEASE_MARKER = "github.ref_type == 'tag'"
 # build.py's EXIT_SETUP (AGAST #2141).
 EXIT_SETUP = 3
 
+# A step's exit code for "the tests passed, the CPU budget did not" --
+# tools/check_test_budget.py's EXIT_BUDGET (AGAST #5391).  Distinct from a
+# failed test so the gate can keep its correctness steps running and report
+# the two separately.
+EXIT_BUDGET = 6
+
 # pytest exits 3 too, for INTERNALERROR (a conftest or plugin crash), and a
 # step that runs it directly (`pytest ... | tee` under pipefail) passes that
 # straight through. Such a step's 3 is a crash, never a missing tool
@@ -203,6 +216,11 @@ EXIT_SETUP = 3
 # match only makes a setup error count as a failure, the safe direction.
 # `make` steps need no rule: make turns a recipe's 3 into its own 2.
 PYTEST_COMMAND = re.compile(r"\bpytest\b")
+
+# The budget checker's command, for the same reason: only a step that runs it
+# can produce its EXIT_BUDGET as a budget result rather than a stray code
+# (AGAST #5391).
+BUDGET_COMMAND = re.compile(r"\bcheck_test_budget\.py\b")
 
 # The composite setup action, which pins clang (AGAST #1308; one action for
 # every job since #1838). It is a `uses:` step, so it has no command to run --
@@ -566,6 +584,26 @@ def is_setup_exit(step: Step, rc: int) -> bool:
     return rc == EXIT_SETUP and not PYTEST_COMMAND.search(step.run)
 
 
+def is_budget_exit(step: Step, rc: int) -> bool:
+    """Whether `rc` is tools/check_test_budget.py's "tests passed, a cap was
+    exceeded" (EXIT_BUDGET, AGAST #5391) rather than a failure.  Only a step
+    that runs the checker can report it; a stray 6 elsewhere is a failure."""
+    return rc == EXIT_BUDGET and bool(BUDGET_COMMAND.search(step.run))
+
+
+def classify(step: Step, rc: int) -> str:
+    """A step's verdict from its exit code: `ok`, `setup`, `budget` or
+    `failure`.  Only a failure trips --fail-fast; a setup error leaves the
+    code unverified and a budget result passed every test."""
+    if rc == 0:
+        return "ok"
+    if is_setup_exit(step, rc):
+        return "setup"
+    if is_budget_exit(step, rc):
+        return "budget"
+    return "failure"
+
+
 # --------------------------------------------------------------------------
 # AGAST #5063 (G7) / #5064 (G8): the boot pool and the likely-first pre-pass.
 # --------------------------------------------------------------------------
@@ -677,6 +715,7 @@ def run_job(job: str, job_steps: list[Step], args, scoped_out: list[str],
     """
     failures: list[str] = []
     setup_errors: list[str] = []
+    budgets: list[str] = []
     skipped: list[str] = []
     not_run: list[str] = []
     skipped_by_request: list[str] = []
@@ -690,10 +729,14 @@ def run_job(job: str, job_steps: list[Step], args, scoped_out: list[str],
             return
         rc, secs = timed_step(s, dry_run=args.dry_run)
         timings.append((s.name, secs, rc))
-        if is_setup_exit(s, rc):
+        verdict = classify(s, rc)
+        if verdict == "setup":
             # The machine's fault: no verdict on the code, so no fail-fast.
             setup_errors.append(f"[{s.job}] {s.name} (exit {rc})")
-        elif rc != 0:
+        elif verdict == "budget":
+            # Correctness passed, only the CPU cap was exceeded: no fail-fast.
+            budgets.append(f"[{s.job}] {s.name} (exit {rc})")
+        elif verdict == "failure":
             failures.append(f"[{s.job}] {s.name} (exit {rc})")
 
     early, rest = ([], None) if args.no_likely_first else \
@@ -758,9 +801,12 @@ def run_job(job: str, job_steps: list[Step], args, scoped_out: list[str],
                                f"boot failed)")
                 continue
             timings.append((s.name, r.secs, r.rc))
-            if is_setup_exit(s, r.rc):
+            verdict = classify(s, r.rc)
+            if verdict == "setup":
                 setup_errors.append(f"[{s.job}] {s.name} (exit {r.rc})")
-            elif r.rc != 0:
+            elif verdict == "budget":
+                budgets.append(f"[{s.job}] {s.name} (exit {r.rc})")
+            elif verdict == "failure":
                 failures.append(f"[{s.job}] {s.name} (exit {r.rc})")
 
     for s in order:
@@ -806,6 +852,7 @@ def run_job(job: str, job_steps: list[Step], args, scoped_out: list[str],
     return {
         "failures": failures,
         "setup_errors": setup_errors,
+        "budgets": budgets,
         "skipped": skipped,
         "skipped_by_request": skipped_by_request,
         "skipped_by_scope": skipped_by_scope,
@@ -815,7 +862,8 @@ def run_job(job: str, job_steps: list[Step], args, scoped_out: list[str],
     }
 
 
-def _report(failures: list[str], setup_errors: list[str], skipped: list[str],
+def _report(failures: list[str], setup_errors: list[str], budgets: list[str],
+            skipped: list[str],
             skipped_by_request: list[str], skipped_by_scope: list[str],
             skipped_tier: list[str], not_run: list[str],
             timings: list[tuple[str, float, int]],
@@ -863,6 +911,13 @@ def _report(failures: list[str], setup_errors: list[str], skipped: list[str],
               f"not a regression; not verified on this machine:")
         for f in setup_errors:
             print(f"  - {f}")
+    if budgets:
+        # Named apart from a failure: every test passed and the CPU cap did
+        # not (AGAST #5391).
+        print(f"⚠ BUDGET: {len(budgets)} step(s) over the test budget "
+              f"(correctness passed):")
+        for f in budgets:
+            print(f"  - {f}")
     if failures:
         print(f"✗ {len(failures)} step(s) failed:")
         for f in failures:
@@ -870,6 +925,8 @@ def _report(failures: list[str], setup_errors: list[str], skipped: list[str],
         return 1
     if setup_errors:
         return EXIT_SETUP
+    if budgets:
+        return EXIT_BUDGET
     print(f"✓ all steps passed for: {', '.join(selected)}")
     return 0
 
@@ -986,7 +1043,8 @@ def _run_jobs_parallel(selected: list[str], chosen: list[Step], args,
                     sys.stderr.flush()
                     result_path.write_text(json.dumps(result))
                     rc = 1 if result["failures"] else \
-                        (EXIT_SETUP if result["setup_errors"] else 0)
+                        (EXIT_SETUP if result["setup_errors"] else
+                         (EXIT_BUDGET if result["budgets"] else 0))
                 except BaseException as exc:  # noqa: BLE001 - the child must exit
                     try:
                         print(f"[ci-local] job {job} crashed: {exc!r}",
@@ -1013,7 +1071,8 @@ def _run_jobs_parallel(selected: list[str], chosen: list[Step], args,
                 killed.add(job)
             else:
                 outcomes[job] = -1
-            if args.fail_fast and outcomes[job] not in (0, EXIT_SETUP) \
+            if args.fail_fast and outcomes[job] not in (0, EXIT_SETUP,
+                                                        EXIT_BUDGET) \
                     and remaining:
                 for opid in remaining:
                     try:
@@ -1026,6 +1085,7 @@ def _run_jobs_parallel(selected: list[str], chosen: list[Step], args,
 
     failures: list[str] = []
     setup_errors: list[str] = []
+    budgets: list[str] = []
     skipped: list[str] = []
     skipped_by_request: list[str] = []
     skipped_by_scope: list[str] = []
@@ -1049,6 +1109,7 @@ def _run_jobs_parallel(selected: list[str], chosen: list[Step], args,
         if result is not None:
             failures.extend(result["failures"])
             setup_errors.extend(result["setup_errors"])
+            budgets.extend(result["budgets"])
             skipped.extend(result["skipped"])
             skipped_by_request.extend(result["skipped_by_request"])
             skipped_by_scope.extend(result["skipped_by_scope"])
@@ -1063,7 +1124,7 @@ def _run_jobs_parallel(selected: list[str], chosen: list[Step], args,
     print(f"\nconcurrent jobs wall time: {wall:.1f}s ({', '.join(selected)})",
           flush=True)
     shutil.rmtree(tmp, ignore_errors=True)
-    return _report(failures, setup_errors, skipped, skipped_by_request,
+    return _report(failures, setup_errors, budgets, skipped, skipped_by_request,
                    skipped_by_scope, skipped_tier, not_run, timings,
                    cas_log, cas_log_is_artifact, selected)
 
@@ -1153,6 +1214,7 @@ def main(argv: list[str] | None = None) -> int:
 
     failures: list[str] = []
     setup_errors: list[str] = []
+    budgets: list[str] = []
     skipped: list[str] = []
     not_run: list[str] = []
     skipped_by_request: list[str] = []
@@ -1165,10 +1227,14 @@ def main(argv: list[str] | None = None) -> int:
             return
         rc, secs = timed_step(s, dry_run=args.dry_run)
         timings.append((s.name, secs, rc))
-        if is_setup_exit(s, rc):
+        verdict = classify(s, rc)
+        if verdict == "setup":
             # The machine's fault: no verdict on the code, so no fail-fast.
             setup_errors.append(f"[{s.job}] {s.name} (exit {rc})")
-        elif rc != 0:
+        elif verdict == "budget":
+            # Correctness passed, only the CPU cap was exceeded: no fail-fast.
+            budgets.append(f"[{s.job}] {s.name} (exit {rc})")
+        elif verdict == "failure":
             failures.append(f"[{s.job}] {s.name} (exit {rc})")
 
     chosen = [s for s in steps if s.job in selected]
@@ -1269,9 +1335,12 @@ def main(argv: list[str] | None = None) -> int:
                                f"boot failed)")
                 continue
             timings.append((s.name, r.secs, r.rc))
-            if is_setup_exit(s, r.rc):
+            verdict = classify(s, r.rc)
+            if verdict == "setup":
                 setup_errors.append(f"[{s.job}] {s.name} (exit {r.rc})")
-            elif r.rc != 0:
+            elif verdict == "budget":
+                budgets.append(f"[{s.job}] {s.name} (exit {r.rc})")
+            elif verdict == "failure":
                 failures.append(f"[{s.job}] {s.name} (exit {r.rc})")
 
     for s in order:
@@ -1355,6 +1424,13 @@ def main(argv: list[str] | None = None) -> int:
               f"not a regression; not verified on this machine:")
         for f in setup_errors:
             print(f"  - {f}")
+    if budgets:
+        # Named apart from a failure: every test passed and the CPU cap did
+        # not (AGAST #5391).
+        print(f"⚠ BUDGET: {len(budgets)} step(s) over the test budget "
+              f"(correctness passed):")
+        for f in budgets:
+            print(f"  - {f}")
     if failures:
         print(f"✗ {len(failures)} step(s) failed:")
         for f in failures:
@@ -1362,6 +1438,8 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     if setup_errors:
         return EXIT_SETUP
+    if budgets:
+        return EXIT_BUDGET
     print(f"✓ all steps passed for: {', '.join(selected)}")
     return 0
 

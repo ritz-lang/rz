@@ -338,8 +338,22 @@ def test_budget_line_prints_raw_factor_and_normalised(tmp_path, monkeypatch, cap
     assert "100.0 CPU-s raw" in out and "factor 1.250" in out and "80.0 normalised" in out
     assert "cap 90.0" in out
     # Uncalibrated, the same report is over the cap, and the line says so.
-    assert ctb.main([str(rep), "--budget", str(b)]) == 1
+    assert ctb.main([str(rep), "--budget", str(b)]) == ctb.EXIT_BUDGET
     assert "uncalibrated" in capsys.readouterr().out
+
+
+@pytest.mark.unit
+def test_a_breach_has_its_own_exit_code_not_a_test_failure(tmp_path):
+    """ci_local records EXIT_BUDGET and keeps the gate's other steps running
+    (AGAST #5391); a test failure is 1, and must stay something else.  The
+    code is outside pytest's 0-5, so a step that also runs pytest cannot
+    confuse a usage error for a budget breach."""
+    rep = tmp_path / "cost.json"
+    rep.write_text(json.dumps(report({"test_a.py": 100.0})))
+    b = tmp_path / "budget.toml"
+    b.write_text("[suite]\ncpu_s = 10.0\n\n[file]\ndefault_cpu_s = 1000.0\n")
+    assert ctb.main([str(rep), "--budget", str(b)]) == ctb.EXIT_BUDGET
+    assert ctb.EXIT_BUDGET not in (0, 1, 2, 3, 4, 5)
 
 
 # --- AGAST #4172: a host's fixed factor --------------------------------------------
@@ -371,7 +385,7 @@ def test_budget_line_says_whether_the_factor_was_fixed_or_measured(tmp_path, cap
     b.write_text("[calibration]\nreference_cpu_s = 2.0\n\n[suite]\ncpu_s = 1260.0\n\n"
                  "[file]\ndefault_cpu_s = 1000.0\n")
     assert ctb.main([str(rep), "--budget", str(b),
-                     "--calibration", str(_cal(tmp_path, 2.108))]) == 1
+                     "--calibration", str(_cal(tmp_path, 2.108))]) == ctb.EXIT_BUDGET
     assert "factor 1.054 measured" in capsys.readouterr().out
     assert ctb.main([str(rep), "--budget", str(b),
                      "--calibration", str(_fixed(tmp_path, 1.67))]) == 0
@@ -483,7 +497,7 @@ def test_planted_slow_file_goes_red_then_green(tmp_path, xdist):
     assert rep["files"]["test_fast.py"]["cpu_s"] < 0.5
 
     red = _check(tmp_path, rep, default_cpu_s=0.8)
-    assert red.returncode == 1, red.stdout + red.stderr
+    assert red.returncode == ctb.EXIT_BUDGET, red.stdout + red.stderr
     assert "test_planted_slow.py" in red.stdout
     assert "test_fast.py" not in red.stdout
 
@@ -612,7 +626,7 @@ def test_partial_is_read_from_the_environment(tmp_path, monkeypatch, capsys):
     b = tmp_path / "budget.toml"
     b.write_text("[suite]\ncpu_s = 90.0\n\n[file]\ndefault_cpu_s = 60.0\n")
     monkeypatch.delenv("RITZ_TEST_BUDGET_PARTIAL", raising=False)
-    assert ctb.main([str(rep), "--budget", str(b)]) == 1
+    assert ctb.main([str(rep), "--budget", str(b)]) == ctb.EXIT_BUDGET
     monkeypatch.setenv("RITZ_TEST_BUDGET_PARTIAL", "1")
     assert ctb.main([str(rep), "--budget", str(b)]) == 0
     assert "partial" in capsys.readouterr().out
@@ -625,7 +639,7 @@ def test_scale_is_read_from_the_environment(tmp_path, monkeypatch, capsys):
     rep.write_text(json.dumps(report({"test_a.py": 50.0, "test_b.py": 50.0})))
     b = tmp_path / "budget.toml"
     b.write_text("[suite]\ncpu_s = 90.0\n\n[file]\ndefault_cpu_s = 60.0\n")
-    assert ctb.main([str(rep), "--budget", str(b)]) == 1  # 100 > 90
+    assert ctb.main([str(rep), "--budget", str(b)]) == ctb.EXIT_BUDGET  # 100 > 90
     assert "cap 90.0" in capsys.readouterr().out
     monkeypatch.setenv("RITZ_TEST_BUDGET_SCALE", "1.5")
     assert ctb.main([str(rep), "--budget", str(b)]) == 0  # 100 <= 135
