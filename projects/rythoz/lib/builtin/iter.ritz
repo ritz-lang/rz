@@ -2,110 +2,534 @@
 #
 # An iterator is a handle into an `IterArena`, the way a tree is a handle in
 # `projects/razm/src/expr.ritz`: every node lives in one `Vec`, a handle is a
-# copy type, and nothing dangles. A node's state is a copy type too, so
-# advancing it is read, change, write back.
+# copy type, and nothing dangles. A node's state is a copy type too, so a step
+# reads it out, advances it and writes it back. A released node's slot is
+# reused; its handle carries a generation, so a handle kept past its release
+# is caught rather than read as another iterator.
 #
-# The arena serves `iter`, `next`, `range`, `enumerate`, `zip`, `map` and
-# `filter`. A container's elements come from the value model's payload; the
-# VM's iterator hooks land here as the same states once they exist.
+# The arena serves `iter`, `next`, `range`, `enumerate`, `zip`, `map`,
+# `filter` and `iter(callable, sentinel)`. A container's elements come from
+# the value model's payload. Calling a Python function is the VM's job, so the
+# steps that call one go through the `Caller` seam.
 
-import ritzlib.gvec { Vec, vec_new }
+import ritzlib.gvec { Vec, vec_new, vec_with_cap }
+import ritzlib.int_ops { checked_add }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
-import ritzlib.int_ops { checked_add }
 import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
 
-import lib.value { DictEntry, Object, ObjKind, Value, ValueHeap }
+import lib.value { DictEntry, Object, Value, ValueHeap }
 import lib.builtin.exceptions {
-    PyError, memory_error, stop_iteration, type_error, value_error,
+    PyError, memory_error, overflow_error, runtime_error, stop_iteration, system_error,
+    type_error, value_error,
 }
-import lib.builtin.object {
-    kind_name, utf8_advance, utf8_codepoint,
-}
+import lib.builtin.object { allocated, utf8_advance, utf8_codepoint, value_type_name }
 
-# A handle to one iterator node: a copy type, stored and passed freely.
+# Calls a Python callable with positional arguments: the VM's side of `map`,
+# `filter` and `iter(callable, sentinel)`. A test passes a fake.
+pub trait Caller
+    fn call(
+        self: @&Self, h: @&ValueHeap, func: Value, args: @Vec<Value>,
+    ) -> Result<Value, PyError>
+
+# A handle to one iterator node: a copy type, stored and passed freely. It
+# names the node until the node is released.
 pub struct IterHandle
     index: i64
+    generation: u32          # the slot's generation when the node was made
 
-# What one iterator node is doing. Every payload is a copy type, so a node can
-# be read out of the arena, advanced and written back.
+impl IterHandle
+    # True when both handles name the same node.
+    pub fn same(self: IterHandle, other: IterHandle) -> bool
+        self.index == other.index and self.generation == other.generation
+
+# The iterators a `zip` or `map` reads: a run of the arena's member list.
+pub struct Members
+    start: i64
+    len: i64
+
+# What `zip` and `map` do when their iterables end unevenly.
+pub enum LengthRule
+    Shortest                 # stop at the first to end
+    Strict                   # ValueError, as `strict=True` raises
+
+# How `filter` decides to keep an item.
+pub enum Predicate
+    Truthy                   # filter(None, xs): the item's own truth
+    Call(Value)              # filter(f, xs): the truth of f(item)
+
+# What one iterator node is doing. Every payload is a copy type.
 pub enum IterState
     Range
         next: i64
         stop: i64
         step: i64
-    Items
-        source: Value        # list, tuple or set: index by element
+    Items                    # a list or tuple by element, str by code point, bytes by byte
+        source: Value
+        next: i64            # an element index, or a byte offset into text
+    SetItems
+        source: Value
         next: i64
+        size: i64            # the set's length when iteration began
     DictKeys
         source: Value
         next: i64
+        size: i64            # the dict's length when iteration began
     Enumerate
-        inner: i64           # the wrapped iterator's handle index
+        inner: IterHandle
         count: i64
     Zip
-        first: i64
-        second: i64
-        done: bool
+        members: Members
+        rule: LengthRule
     Map
-        inner: i64
-        apply: fn(@&ValueHeap, Value) -> Result<Value, PyError>
+        func: Value
+        members: Members
+        rule: LengthRule
     Filter
-        inner: i64
-        keep: fn(@&ValueHeap, Value) -> Result<bool, PyError>
+        predicate: Predicate
+        inner: IterHandle
+    CallIter                 # iter(func, sentinel)
+        func: Value
+        sentinel: Value
+    Exhausted                # a container or callable iterator that ended: it stays ended
 
-# One advance's outcome: the node's next state and the item it produced.
+# One arena slot: a node, or None once released.
+struct Node
+    state: Option<IterState>
+    generation: u32
+
+# One step's outcome: the node's next state and the item it produced.
 struct Step
     state: IterState
     value: Option<Value>
 
 # Owns every iterator of one interpreter run.
 pub struct IterArena
-    states: Vec<IterState>
-
-pub fn iter_arena_new() -> IterArena
-    IterArena { states: vec_new<IterState>() }
+    nodes: Vec<Node>
+    free: Vec<i64>           # released node indexes; capacity kept for every node
+    members: Vec<IterHandle>
+    free_runs: Vec<Members>  # released member runs; capacity kept for every run
+    runs: i64                # the member runs ever made
 
 impl IterArena
-    # Store a node and hand back its handle.
-    pub fn add(self: @&IterArena, state: IterState) -> IterHandle
-        let stored: bool = self.states.push(state)
-        IterHandle { index: self.states.len - 1 }
+    # An arena with no iterators.
+    pub fn new() -> IterArena
+        IterArena {
+            nodes: vec_new<Node>(),
+            free: vec_new<i64>(),
+            members: vec_new<IterHandle>(),
+            free_runs: vec_new<Members>(),
+            runs: 0
+        }
 
-    # The item `handle` produces next, or None when it is exhausted.
-    pub fn next(
-        self: @&IterArena,
-        handle: IterHandle,
-        h: @&ValueHeap
-    ) -> Result<Option<Value>, PyError>
-        if handle.index < 0 or handle.index >= self.states.len
-            return Err(type_error("invalid iterator"))
-        let state: IterState = self.states.get(handle.index)
-        let step: Step = advance(self, state, h)?
-        self.states.set(handle.index, step.state)
-        Ok(step.value)
+    # Store a node and hand back its handle, reusing a released slot when
+    # there is one. MemoryError when the arena cannot grow.
+    pub fn add(self: @&IterArena, state: IterState) -> Result<IterHandle, PyError>
+        if self.free.len > 0
+            let index: i64 = self.free.pop()
+            let generation: u32 = self.nodes.get(index).generation
+            self.nodes.set(index, Node { state: Some(state), generation: generation })
+            return Ok(IterHandle { index: index, generation: generation })
+        if not self.free.ensure_cap(self.nodes.len + 1)
+            return Err(memory_error())
+        if not self.nodes.push(Node { state: Some(state), generation: 0 })
+            return Err(memory_error())
+        Ok(IterHandle { index: self.nodes.len - 1, generation: 0 })
 
-# A value that fails to build is an allocation failure.
-fn int_value(h: @&ValueHeap, n: i64) -> Result<Value, PyError>
-    match h.int(n)
-        Ok(value) => Ok(value)
-        Err(_) => Err(memory_error())
+    # Free `handle`'s node, and the member run of a zip or map, for reuse:
+    # the VM calls this when the iterator dies. The iterators a node reads
+    # are not released with it, since another holder may share them, as in
+    # zip(it, it). SystemError for a handle that names no live node.
+    pub fn release(self: @&IterArena, handle: IterHandle) -> Result<(), PyError>
+        let state: IterState = self.state(handle)?
+        match members_of(state)
+            Some(run) => self.free_members(run)?
+            None => pass
+        let retired: Node = Node { state: None, generation: handle.generation +% 1 }
+        self.nodes.set(handle.index, retired)
+        if not self.free.push(handle.index)
+            return Err(system_error("the iterator free list lost its reserved room"))
+        Ok(())
 
-# "X" as a Python string value.
-fn text_value(h: @&ValueHeap, text: StrView) -> Result<Value, PyError>
-    match h.string(text)
-        Ok(value) => Ok(value)
-        Err(_) => Err(memory_error())
+    # iter(value): an iterator over a list, tuple, str, bytes, set or dict
+    # (its keys). TypeError "'X' object is not iterable" for anything else;
+    # SystemError for a freed value.
+    pub fn iter_of(self: @&IterArena, h: @ValueHeap, value: Value) -> Result<IterHandle, PyError>
+        match iteration_of(h, value)?
+            Some(state) => self.add(state)
+            None => Err(not_iterable(value_type_name(value)))
 
-# A one-element tuple of `item`, for enumerate's (index, item) and zip's pair.
-fn pair_value(h: @&ValueHeap, first: Value, second: Value) -> Result<Value, PyError>
-    var items: Vec<Value> = vec_new<Value>()
-    let a: bool = items.push(first)
-    let b: bool = items.push(second)
-    match h.tuple(items)
-        Ok(value) => Ok(value)
-        Err(_) => Err(memory_error())
+    # range(start, stop, step) as its iterator. ValueError for a zero step,
+    # as CPython raises.
+    pub fn range(
+        self: @&IterArena, start: i64, stop: i64, step: i64,
+    ) -> Result<IterHandle, PyError>
+        if step == 0
+            return Err(value_error("range() arg 3 must not be zero"))
+        self.add(IterState.Range { next: start, stop: stop, step: step })
+
+    # enumerate(inner, start): (count, item) pairs counting up from `start`.
+    pub fn enumerate(
+        self: @&IterArena, inner: IterHandle, start: i64,
+    ) -> Result<IterHandle, PyError>
+        self.check_live(inner)?
+        self.add(IterState.Enumerate { inner: inner, count: start })
+
+    # zip(*inners): tuples of one item from each, in order; no iterables
+    # make an empty zip. `rule` says what an uneven end does.
+    pub fn zip(
+        self: @&IterArena, inners: [IterHandle], rule: LengthRule,
+    ) -> Result<IterHandle, PyError>
+        let run: Members = self.add_members(inners)?
+        self.add(IterState.Zip { members: run, rule: rule })
+
+    # map(func, *inners): func called with one item from each. TypeError for
+    # no iterables, as CPython's map(f) raises.
+    pub fn map(
+        self: @&IterArena, func: Value, inners: [IterHandle], rule: LengthRule,
+    ) -> Result<IterHandle, PyError>
+        if inners.len == 0
+            return Err(type_error("map() must have at least two arguments."))
+        let run: Members = self.add_members(inners)?
+        self.add(IterState.Map { func: func, members: run, rule: rule })
+
+    # filter(predicate, inner): the items `predicate` keeps.
+    pub fn filter(
+        self: @&IterArena, predicate: Predicate, inner: IterHandle,
+    ) -> Result<IterHandle, PyError>
+        self.check_live(inner)?
+        self.add(IterState.Filter { predicate: predicate, inner: inner })
+
+    # iter(func, sentinel): func() called until it returns a value equal to
+    # `sentinel`, which ends the iterator for good.
+    pub fn call_until(
+        self: @&IterArena, func: Value, sentinel: Value,
+    ) -> Result<IterHandle, PyError>
+        self.add(IterState.CallIter { func: func, sentinel: sentinel })
+
+    # The length of the member list, live runs and released ones together.
+    pub fn member_slots(self: @IterArena) -> i64
+        self.members.len
+
+    # The live state `handle` names, or SystemError for a stale handle.
+    fn state(self: @IterArena, handle: IterHandle) -> Result<IterState, PyError>
+        if handle.index < 0 or handle.index >= self.nodes.len
+            return Err(stale_handle())
+        let node: Node = self.nodes.get(handle.index)
+        if node.generation != handle.generation
+            return Err(stale_handle())
+        match node.state
+            Some(state) => Ok(state)
+            None => Err(stale_handle())
+
+    # SystemError unless `handle` names a live node.
+    fn check_live(self: @IterArena, handle: IterHandle) -> Result<(), PyError>
+        match self.state(handle)
+            Ok(_) => Ok(())
+            Err(reason) => Err(reason)
+
+    # Write `state` back to `handle`'s node, which a call made during the
+    # step may have released.
+    fn store(self: @&IterArena, handle: IterHandle, state: IterState) -> Result<(), PyError>
+        self.check_live(handle)?
+        self.nodes.set(handle.index, Node { state: Some(state), generation: handle.generation })
+        Ok(())
+
+    # The `i`th iterator of `run`.
+    fn member(self: @IterArena, run: Members, i: i64) -> IterHandle
+        self.members.get(run.start + i)
+
+    # A run holding `inners`, reusing a released run of the same length.
+    fn add_members(self: @&IterArena, inners: [IterHandle]) -> Result<Members, PyError>
+        for inner in inners
+            self.check_live(inner)?
+        for i in 0..self.free_runs.len
+            let run: Members = self.free_runs.get(i)
+            if run.len == inners.len
+                self.free_runs.remove_at(i)
+                for k in 0..inners.len
+                    self.members.set(run.start + k, inners[k])
+                return Ok(run)
+        let run: Members = Members { start: self.members.len, len: inners.len }
+        if inners.len == 0
+            return Ok(run)
+        if not self.free_runs.ensure_cap(self.runs + 1)
+            return Err(memory_error())
+        if not self.members.ensure_cap(run.start + run.len)
+            return Err(memory_error())
+        for inner in inners
+            if not self.members.push(inner)
+                return Err(memory_error())
+        self.runs += 1
+        Ok(run)
+
+    # Put `run` back for reuse.
+    fn free_members(self: @&IterArena, run: Members) -> Result<(), PyError>
+        if run.len == 0
+            return Ok(())
+        if not self.free_runs.push(run)
+            return Err(system_error("the member free list lost its reserved room"))
+        Ok(())
+
+# The member run a node owns, if it is a zip or a map.
+fn members_of(state: IterState) -> Option<Members>
+    match state
+        Zip(run, _) => Some(run)
+        Map(_, run, _) => Some(run)
+        Range | Items | SetItems | DictKeys | Enumerate | Filter | CallIter | Exhausted => None
+
+# --------------------------------------------------------------------------
+# Stepping
+# --------------------------------------------------------------------------
+
+# The item `handle` produces next, or None once it is exhausted. A free fn
+# rather than a method because it is generic over the Caller.
+pub fn iter_next<C: Caller>(
+    arena: @&IterArena, handle: IterHandle, h: @&ValueHeap, caller: @&C,
+) -> Result<Option<Value>, PyError>
+    let state: IterState = arena.state(handle)?
+    let stepped: Step = match state
+        Range(from, stop, by) => range_step(h, from, stop, by)?
+        Items(source, at) => items_step(h, source, at)?
+        SetItems(source, at, size) => set_step(h, source, at, size)?
+        DictKeys(source, at, size) => dict_keys_step(h, source, at, size)?
+        Enumerate(inner, count) => enumerate_step(arena, h, caller, inner, count)?
+        Zip(run, rule) => Step { state: state, value: zip_step(arena, h, caller, run, rule)? }
+        Map(func, run, rule) =>
+            Step { state: state, value: map_step(arena, h, caller, func, run, rule)? }
+        Filter(predicate, inner) =>
+            Step { state: state, value: filter_step(arena, h, caller, predicate, inner)? }
+        CallIter(func, sentinel) => call_step(h, caller, state, func, sentinel)?
+        Exhausted => ended()
+    arena.store(handle, stepped.state)?
+    Ok(stepped.value)
+
+# next(handle[, default]): the next item, else `default`, else StopIteration.
+pub fn next_or<C: Caller>(
+    arena: @&IterArena, handle: IterHandle, h: @&ValueHeap, caller: @&C, default: Option<Value>,
+) -> Result<Value, PyError>
+    match iter_next(arena, handle, h, caller)?
+        Some(item) => Ok(item)
+        None =>
+            match default
+                Some(fallback) => Ok(fallback)
+                None => Err(stop_iteration())
+
+# Every item `handle` produces, in order: what list() and tuple() consume.
+pub fn collect<C: Caller>(
+    arena: @&IterArena, handle: IterHandle, h: @&ValueHeap, caller: @&C,
+) -> Result<Vec<Value>, PyError>
+    var out: Vec<Value> = vec_new<Value>()
+    loop
+        match iter_next(arena, handle, h, caller)?
+            Some(item) => push_value(@&out, item)?
+            None => return Ok(out)
+
+# True when iter(value) makes an iterator; SystemError for a freed value.
+pub fn is_iterable(h: @ValueHeap, value: Value) -> Result<bool, PyError>
+    match iteration_of(h, value)?
+        Some(_) => Ok(true)
+        None => Ok(false)
+
+# The state iter(value) starts from, or None for a value that is not
+# iterable. A generator is the VM's to resume, so it has no state here.
+fn iteration_of(h: @ValueHeap, value: Value) -> Result<Option<IterState>, PyError>
+    if value.is_small_int()
+        return Ok(None)
+    let object: @Object = match h.deref(value)
+        Some(found) => found
+        None => return Err(freed_value())
+    match *object
+        List | Tuple | Str | Bytes => Ok(Some(IterState.Items { source: value, next: 0 }))
+        Set(items) => Ok(Some(IterState.SetItems { source: value, next: 0, size: items.len }))
+        Dict(entries) =>
+            Ok(Some(IterState.DictKeys { source: value, next: 0, size: entries.len }))
+        Generator => Err(system_error("a generator is iterated by the VM, not the arena"))
+        Int | Float | Bool | NoneObject | Function | Type => Ok(None)
+
+fn ended() -> Step
+    Step { state: IterState.Exhausted, value: None }
+
+fn produced(state: IterState, item: Value) -> Step
+    Step { state: state, value: Some(item) }
+
+# A step past the last item of the range moves `next` to `stop`, which ends
+# it whichever way it runs.
+fn range_step(h: @&ValueHeap, from: i64, stop: i64, by: i64) -> Result<Step, PyError>
+    if (by > 0 and from >= stop) or (by < 0 and from <= stop)
+        return Ok(ended())
+    let item: Value = allocated(h.int(from))?
+    let after: i64 = checked_add(from, by).unwrap_or(stop)
+    Ok(produced(IterState.Range { next: after, stop: stop, step: by }, item))
+
+fn items_step(h: @&ValueHeap, source: Value, at: i64) -> Result<Step, PyError>
+    let object: @Object = match h.deref(source)
+        Some(found) => found
+        None => return Err(freed_value())
+    match *object
+        List(items) => Ok(element_step(source, @items, at))
+        Tuple(items) => Ok(element_step(source, @items, at))
+        Str(text) =>
+            let view: StrView = text.as_view()
+            if at >= view.len
+                return Ok(ended())
+            let item: Value = allocated(h.string(utf8_codepoint(view, at)))?
+            let after: i64 = utf8_advance(view, at)
+            Ok(produced(IterState.Items { source: source, next: after }, item))
+        Bytes(data) =>
+            if at >= data.len
+                return Ok(ended())
+            let item: Value = allocated(h.int(data.get(at) as i64))?
+            Ok(produced(IterState.Items { source: source, next: at + 1 }, item))
+        Int | Float | Set | Dict | NoneObject | Bool | Function | Type | Generator =>
+            Err(source_changed())
+
+# The element of a list or tuple at `at`.
+fn element_step(source: Value, items: @Vec<Value>, at: i64) -> Step
+    if at >= items.len
+        return ended()
+    produced(IterState.Items { source: source, next: at + 1 }, items.get(at))
+
+fn set_step(h: @&ValueHeap, source: Value, at: i64, size: i64) -> Result<Step, PyError>
+    let object: @Object = match h.deref(source)
+        Some(found) => found
+        None => return Err(freed_value())
+    match *object
+        Set(items) =>
+            if items.len != size
+                return Err(runtime_error("Set changed size during iteration"))
+            if at >= items.len
+                return Ok(ended())
+            let advanced: IterState = IterState.SetItems { source: source, next: at + 1, size: size }
+            Ok(produced(advanced, items.get(at)))
+        Int | Float | Str | Bytes | Tuple | List => Err(source_changed())
+        Dict | NoneObject | Bool | Function | Type | Generator => Err(source_changed())
+
+fn dict_keys_step(h: @&ValueHeap, source: Value, at: i64, size: i64) -> Result<Step, PyError>
+    let object: @Object = match h.deref(source)
+        Some(found) => found
+        None => return Err(freed_value())
+    match *object
+        Dict(entries) =>
+            if entries.len != size
+                return Err(runtime_error("dictionary changed size during iteration"))
+            if at >= entries.len
+                return Ok(ended())
+            let entry: DictEntry = entries.get(at)
+            let advanced: IterState = IterState.DictKeys { source: source, next: at + 1, size: size }
+            Ok(produced(advanced, entry.key))
+        Int | Float | Str | Bytes | Tuple | List => Err(source_changed())
+        Set | NoneObject | Bool | Function | Type | Generator => Err(source_changed())
+
+fn enumerate_step<C: Caller>(
+    arena: @&IterArena, h: @&ValueHeap, caller: @&C, inner: IterHandle, count: i64,
+) -> Result<Step, PyError>
+    let item: Value = match iter_next(arena, inner, h, caller)?
+        Some(found) => found
+        None => return Ok(Step { state: IterState.Enumerate { inner: inner, count: count }, value: None })
+    let after: i64 = match checked_add(count, 1)
+        Some(n) => n
+        None => return Err(overflow_error("enumerate() count does not fit in 64 bits"))
+    let index: Value = allocated(h.int(count))?
+    var pair: Vec<Value> = vec_with_cap<Value>(2)
+    push_value(@&pair, index)?
+    push_value(@&pair, item)?
+    let tuple: Value = allocated(h.tuple(pair))?
+    Ok(produced(IterState.Enumerate { inner: inner, count: after }, tuple))
+
+fn zip_step<C: Caller>(
+    arena: @&IterArena, h: @&ValueHeap, caller: @&C, run: Members, rule: LengthRule,
+) -> Result<Option<Value>, PyError>
+    match gather(arena, h, caller, run, rule, "zip")?
+        Some(items) => Ok(Some(allocated(h.tuple(items))?))
+        None => Ok(None)
+
+fn map_step<C: Caller>(
+    arena: @&IterArena, h: @&ValueHeap, caller: @&C, func: Value, run: Members, rule: LengthRule,
+) -> Result<Option<Value>, PyError>
+    match gather(arena, h, caller, run, rule, "map")?
+        Some(args) => Ok(Some(caller.call(h, func, @args)?))
+        None => Ok(None)
+
+fn filter_step<C: Caller>(
+    arena: @&IterArena, h: @&ValueHeap, caller: @&C, predicate: Predicate, inner: IterHandle,
+) -> Result<Option<Value>, PyError>
+    loop
+        let item: Value = match iter_next(arena, inner, h, caller)?
+            Some(found) => found
+            None => return Ok(None)
+        let keep: bool = match predicate
+            Truthy => item.truthy(h)
+            Call(func) =>
+                var args: Vec<Value> = vec_with_cap<Value>(1)
+                push_value(@&args, item)?
+                let verdict: Value = caller.call(h, func, @args)?
+                verdict.truthy(h)
+        if keep
+            return Ok(Some(item))
+
+fn call_step<C: Caller>(
+    h: @&ValueHeap, caller: @&C, state: IterState, func: Value, sentinel: Value,
+) -> Result<Step, PyError>
+    let no_args: Vec<Value> = vec_new<Value>()
+    let result: Value = caller.call(h, func, @no_args)?
+    if sentinel.equal(h, result)
+        return Ok(ended())
+    Ok(produced(state, result))
+
+# One item from each iterator of `run`, or None once one ends; an empty run
+# has nothing to give. Under the strict rule an uneven end is CPython's
+# ValueError naming `who`'s argument.
+fn gather<C: Caller>(
+    arena: @&IterArena, h: @&ValueHeap, caller: @&C, run: Members, rule: LengthRule, who: StrView,
+) -> Result<Option<Vec<Value>>, PyError>
+    if run.len == 0
+        return Ok(None)
+    var items: Vec<Value> = vec_with_cap<Value>(run.len)
+    for i in 0..run.len
+        match iter_next(arena, arena.member(run, i), h, caller)?
+            Some(item) => push_value(@&items, item)?
+            None =>
+                match rule
+                    Shortest => return Ok(None)
+                    Strict => return uneven_end(arena, h, caller, run, i, who)
+    Ok(Some(items))
+
+# A strict zip or map whose iterator `ended_at` ran out. When a later one
+# ended, the earlier ones were longer. When the first ended, each other is
+# tried once, and one with an item is longer. All ending together is the
+# plain end.
+fn uneven_end<C: Caller>(
+    arena: @&IterArena, h: @&ValueHeap, caller: @&C, run: Members, ended_at: i64, who: StrView,
+) -> Result<Option<Vec<Value>>, PyError>
+    if ended_at > 0
+        return Err(uneven(who, ended_at, "shorter"))
+    for j in 1..run.len
+        match iter_next(arena, arena.member(run, j), h, caller)?
+            Some(_) => return Err(uneven(who, j, "longer"))
+            None => pass
+    Ok(None)
+
+# CPython's "zip() argument 3 is shorter than arguments 1-2", for the
+# zero-based iterator `index` against those before it.
+fn uneven(who: StrView, index: i64, relation: StrView) -> PyError
+    var message: String = string_new()
+    format_into(@&message, "{who}() argument {index + 1} is {relation} than ")
+    if index == 1
+        format_into(@&message, "argument 1")
+    else
+        format_into(@&message, "arguments 1-{index}")
+    value_error(message.as_view())
+
+# --------------------------------------------------------------------------
+# Helpers
+# --------------------------------------------------------------------------
+
+fn push_value(items: @&Vec<Value>, item: Value) -> Result<(), PyError>
+    if not items.push(item)
+        return Err(memory_error())
+    Ok(())
 
 # "'X' object is not iterable", CPython's TypeError text.
 fn not_iterable(type_name: StrView) -> PyError
@@ -113,218 +537,11 @@ fn not_iterable(type_name: StrView) -> PyError
     format_into(@&message, "'{type_name}' object is not iterable")
     type_error(message.as_view())
 
-# Advance one node by one step without touching the arena entry.
-fn advance(arena: @&IterArena, state: IterState, h: @&ValueHeap) -> Result<Step, PyError>
-    match state
-        Range { next, stop, step } =>
-            if (step > 0 and next >= stop) or (step < 0 and next <= stop)
-                return Ok(Step { state: state, value: None })
-            let item: Value = int_value(h, next)?
-            let advanced: i64 = match checked_add(next, step)
-                Some(n) => n
-                None => stop
-            let moved: IterState = IterState.Range { next: advanced, stop: stop, step: step }
-            Ok(Step { state: moved, value: Some(item) })
-        Items { source, next } =>
-            match items_step(source, next, h)?
-                Some(found) =>
-                    let advanced: IterState = IterState.Items { source: source, next: found.at }
-                    Ok(Step { state: advanced, value: Some(found.value) })
-                None => Ok(Step { state: state, value: None })
-        DictKeys { source, next } =>
-            let object: @Object = match h.deref(source)
-                Some(found) => found
-                None => return Ok(Step { state: state, value: None })
-            match *object
-                Dict(entries) =>
-                    if next < 0 or next >= entries.len
-                        return Ok(Step { state: state, value: None })
-                    let entry: DictEntry = entries.get(next)
-                    let moved: IterState = IterState.DictKeys { source: source, next: next + 1 }
-                    Ok(Step { state: moved, value: Some(entry.key) })
-                _ =>
-                    Err(type_error("dictionary changed while iterating"))
-        Enumerate { inner, count } =>
-            match arena.next(IterHandle { index: inner }, h)?
-                Some(item) =>
-                    let index_value: Value = int_value(h, count)?
-                    let pair: Value = pair_value(h, index_value, item)?
-                    let moved: IterState = IterState.Enumerate { inner: inner, count: count + 1 }
-                    Ok(Step { state: moved, value: Some(pair) })
-                None => Ok(Step { state: state, value: None })
-        Zip { first, second, done } =>
-            if done
-                return Ok(Step { state: state, value: None })
-            let ended: IterState = IterState.Zip { first: first, second: second, done: true }
-            match arena.next(IterHandle { index: first }, h)?
-                Some(left) =>
-                    match arena.next(IterHandle { index: second }, h)?
-                        Some(right) =>
-                            let pair: Value = pair_value(h, left, right)?
-                            Ok(Step { state: state, value: Some(pair) })
-                        None => Ok(Step { state: ended, value: None })
-                None => Ok(Step { state: ended, value: None })
-        Map { inner, apply } =>
-            match arena.next(IterHandle { index: inner }, h)?
-                Some(item) =>
-                    let mapped: Value = match apply(h, item)
-                        Ok(value) => value
-                        Err(reason) => return Err(reason)
-                    Ok(Step { state: state, value: Some(mapped) })
-                None => Ok(Step { state: state, value: None })
-        Filter { inner, keep } =>
-            loop
-                match arena.next(IterHandle { index: inner }, h)?
-                    Some(item) =>
-                        let wanted: bool = match keep(h, item)
-                            Ok(flag) => flag
-                            Err(reason) => return Err(reason)
-                        if wanted
-                            return Ok(Step { state: state, value: Some(item) })
-                    None =>
-                        return Ok(Step { state: state, value: None })
+fn stale_handle() -> PyError
+    system_error("an iterator handle names no live iterator")
 
-# One item from a sequence or text payload, and the position after it.
-struct ItemsStep
-    value: Value
-    at: i64
+fn freed_value() -> PyError
+    system_error("an iterator's value has been freed")
 
-# The next element of list/tuple/set/str/bytes at `next`, or None at the end.
-fn items_step(source: Value, next: i64, h: @&ValueHeap) -> Result<Option<ItemsStep>, PyError>
-    let object: @Object = match h.deref(source)
-        Some(found) => found
-        None => return Ok(None)
-    match *object
-        List(items) =>
-            if next < 0 or next >= items.len
-                return Ok(None)
-            Ok(Some(ItemsStep { value: items.get(next), at: next + 1 }))
-        Tuple(items) =>
-            if next < 0 or next >= items.len
-                return Ok(None)
-            Ok(Some(ItemsStep { value: items.get(next), at: next + 1 }))
-        Set(items) =>
-            if next < 0 or next >= items.len
-                return Ok(None)
-            Ok(Some(ItemsStep { value: items.get(next), at: next + 1 }))
-        Str(text) =>
-            let view: StrView = text.as_view()
-            if next < 0 or next >= view.len
-                return Ok(None)
-            let piece: StrView = utf8_codepoint(view, next)
-            let item: Value = text_value(h, piece)?
-            Ok(Some(ItemsStep { value: item, at: utf8_advance(view, next) }))
-        Bytes(data) =>
-            if next < 0 or next >= data.len
-                return Ok(None)
-            let byte: u8 = data.get(next)
-            let item: Value = int_value(h, byte as i64)?
-            Ok(Some(ItemsStep { value: item, at: next + 1 }))
-        _ =>
-            let fallback: StrView = match source.as_obj_id()
-                Some(id) => kind_name(id.kind())
-                None => "int"
-            Err(not_iterable(fallback))
-
-# iter(value): the iterator over a list, tuple, set, dict, str or bytes.
-pub fn iter_of(arena: @&IterArena, h: @&ValueHeap, value: Value) -> Result<IterHandle, PyError>
-    let object: @Object = match h.deref(value)
-        Some(found) => found
-        None => return Err(not_iterable("int"))
-    match *object
-        List(_) => Ok(arena.add(IterState.Items { source: value, next: 0 }))
-        Tuple(_) => Ok(arena.add(IterState.Items { source: value, next: 0 }))
-        Set(_) => Ok(arena.add(IterState.Items { source: value, next: 0 }))
-        Str(_) => Ok(arena.add(IterState.Items { source: value, next: 0 }))
-        Bytes(_) => Ok(arena.add(IterState.Items { source: value, next: 0 }))
-        Dict(_) => Ok(arena.add(IterState.DictKeys { source: value, next: 0 }))
-        Int(_) => Err(not_iterable("int"))
-        Float(_) => Err(not_iterable("float"))
-        Bool(_) => Err(not_iterable("bool"))
-        NoneObject => Err(not_iterable("NoneType"))
-        Function => Err(not_iterable("function"))
-        Type => Err(not_iterable("type"))
-        Generator => Err(not_iterable("generator"))
-
-# True when iter(value) would produce an iterator.
-pub fn is_iterable(h: @&ValueHeap, value: Value) -> bool
-    match h.deref(value)
-        Some(object) =>
-            match *object
-                List(_) => true
-                Tuple(_) => true
-                Set(_) => true
-                Str(_) => true
-                Bytes(_) => true
-                Dict(_) => true
-                _ => false
-        None => false
-
-# next(iterator): StopIteration at the end, as Python's builtin next raises.
-pub fn next_or_stop(
-    arena: @&IterArena,
-    handle: IterHandle,
-    h: @&ValueHeap
-) -> Result<Value, PyError>
-    match arena.next(handle, h)?
-        Some(item) => Ok(item)
-        None => Err(stop_iteration())
-
-# range(stop).
-pub fn range_to(arena: @&IterArena, stop: i64) -> IterHandle
-    arena.add(IterState.Range { next: 0, stop: stop, step: 1 })
-
-# range(start, stop).
-pub fn range_between(arena: @&IterArena, start: i64, stop: i64) -> IterHandle
-    arena.add(IterState.Range { next: start, stop: stop, step: 1 })
-
-# range(start, stop, step), or ValueError for a zero step as CPython raises.
-pub fn range_with_step(
-    arena: @&IterArena,
-    start: i64,
-    stop: i64,
-    step: i64
-) -> Result<IterHandle, PyError>
-    if step == 0
-        return Err(value_error("range() arg 3 must not be zero"))
-    Ok(arena.add(IterState.Range { next: start, stop: stop, step: step }))
-
-# enumerate(inner).
-pub fn enumerate_of(arena: @&IterArena, inner: IterHandle) -> IterHandle
-    arena.add(IterState.Enumerate { inner: inner.index, count: 0 })
-
-# zip(first, second): the shorter of the two, exhausting both by one as
-# CPython's zip does.
-pub fn zip_of(arena: @&IterArena, first: IterHandle, second: IterHandle) -> IterHandle
-    arena.add(IterState.Zip { first: first.index, second: second.index, done: false })
-
-# map(apply, inner).
-pub fn map_of(
-    arena: @&IterArena,
-    inner: IterHandle,
-    apply: fn(@&ValueHeap, Value) -> Result<Value,
-    PyError>
-) -> IterHandle
-    arena.add(IterState.Map { inner: inner.index, apply: apply })
-
-# filter(keep, inner).
-pub fn filter_of(
-    arena: @&IterArena,
-    inner: IterHandle,
-    keep: fn(@&ValueHeap, Value) -> Result<bool,
-    PyError>
-) -> IterHandle
-    arena.add(IterState.Filter { inner: inner.index, keep: keep })
-
-# Every item `handle` produces, in order; what a test or a list() consumes.
-pub fn collect(
-    arena: @&IterArena,
-    handle: IterHandle,
-    h: @&ValueHeap
-) -> Result<Vec<Value>, PyError>
-    var out: Vec<Value> = vec_new<Value>()
-    loop
-        match arena.next(handle, h)?
-            Some(item) =>
-                let stored: bool = out.push(item)
-            None => return Ok(out)
+fn source_changed() -> PyError
+    system_error("an iterator's source is no longer the container it walked")

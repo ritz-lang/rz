@@ -23,17 +23,14 @@ import lib.builtin {
     builtin_float, builtin_from_name, builtin_int, builtin_len, builtin_list,
     builtin_repr, builtin_set, builtin_str, builtin_tuple, print_values,
 }
-import lib.builtin.exceptions { ExceptionKind, PyError, memory_error, type_error }
-import lib.builtin.iter {
-    IterArena, IterHandle, collect, enumerate_of, filter_of, is_iterable,
-    iter_arena_new, iter_of, map_of, next_or_stop, range_between, range_to,
-    range_with_step, zip_of,
-}
-import lib.builtin.object { value_repr, value_str }
+import lib.builtin.exceptions { ExceptionKind, PyError }
+import lib.builtin.iter { IterArena }
+import lib.builtin.object { allocated, value_repr, value_str }
 import lib.builtin.sys {
     BufferOutput, ExitRequest, Sys, TextOutput, buffer_output, exit_code,
     exit_request, exit_text, sys_new,
 }
+import test.support.callers { Arithmetic }
 import test.support.builtin_values { fallback_value, heap_string, heap_value, render }
 
 const FIXTURE: StrView = "test/builtin/goldens.txt"
@@ -93,14 +90,6 @@ fn must_error(result: Result<Value, PyError>) -> PyError
             PyError.new(ExceptionKind.TypeError, "")
         Err(reason) => reason
 
-[[test_helper]]
-fn must_items(result: Result<Vec<Value>, PyError>) -> Vec<Value>
-    match result
-        Ok(value) => value
-        Err(_) =>
-            assert false, "the iterator runs"
-            vec_new<Value>()
-
 # The call's value rendered as CPython's repr; one mutable borrow of the
 # store serves both the call and the render.
 [[test_helper]]
@@ -120,34 +109,27 @@ fn call_one_text(store: @&ValueHeap, value: Value, which: i64) -> String
 
 [[test_helper]]
 fn list_text(arena: @&IterArena, store: @&ValueHeap, args: @Vec<Value>) -> String
-    let value: Value = must_value(builtin_list(arena, store, args))
+    var caller: Arithmetic = Arithmetic.new()
+    let value: Value = must_value(builtin_list(arena, store, @&caller, args))
     render(store, value)
 
 [[test_helper]]
 fn tuple_text(arena: @&IterArena, store: @&ValueHeap, args: @Vec<Value>) -> String
-    let value: Value = must_value(builtin_tuple(arena, store, args))
+    var caller: Arithmetic = Arithmetic.new()
+    let value: Value = must_value(builtin_tuple(arena, store, @&caller, args))
     render(store, value)
 
 [[test_helper]]
 fn set_text(arena: @&IterArena, store: @&ValueHeap, args: @Vec<Value>) -> String
-    let value: Value = must_value(builtin_set(arena, store, args))
+    var caller: Arithmetic = Arithmetic.new()
+    let value: Value = must_value(builtin_set(arena, store, @&caller, args))
     render(store, value)
 
 [[test_helper]]
 fn dict_text(arena: @&IterArena, store: @&ValueHeap, args: @Vec<Value>) -> String
-    let value: Value = must_value(builtin_dict(arena, store, args))
+    var caller: Arithmetic = Arithmetic.new()
+    let value: Value = must_value(builtin_dict(arena, store, @&caller, args))
     render(store, value)
-
-# The values of an item run as "a, b, c".
-[[test_helper]]
-fn items_text(h: @ValueHeap, items: @Vec<Value>) -> String
-    var out: String = string_new()
-    for i in 0..items.len
-        if i > 0
-            let comma: bool = out.push_str(", ")
-        let item: String = render(h, items.get(i))
-        let appended: bool = out.push_str(item.as_view())
-    out
 
 # One Python argument list holding `value`.
 fn one_arg(value: Value) -> Vec<Value>
@@ -204,6 +186,7 @@ fn call_builtin(
     args: @Vec<Value>,
     base: Option<i64>
 ) -> Option<Result<Value, PyError>>
+    var caller: Arithmetic = Arithmetic.new()
     match op
         "int" => Some(builtin_int(h, args, None))
         "int_base" => Some(builtin_int(h, args, base))
@@ -212,10 +195,10 @@ fn call_builtin(
         "repr" => Some(builtin_repr(h, args))
         "bool" => Some(builtin_bool(h, args))
         "len" => Some(builtin_len(h, args))
-        "list" => Some(builtin_list(arena, h, args))
-        "tuple" => Some(builtin_tuple(arena, h, args))
-        "set" => Some(builtin_set(arena, h, args))
-        "dict" => Some(builtin_dict(arena, h, args))
+        "list" => Some(builtin_list(arena, h, @&caller, args))
+        "tuple" => Some(builtin_tuple(arena, h, @&caller, args))
+        "set" => Some(builtin_set(arena, h, @&caller, args))
+        "dict" => Some(builtin_dict(arena, h, @&caller, args))
         _ => None
 
 # An outcome in the fixture's `<status> TAB <result>` form.
@@ -377,13 +360,28 @@ fn test_repr_and_str_of_containers() -> i32
     0
 
 # --------------------------------------------------------------------------
+# Allocation
+# --------------------------------------------------------------------------
+
+[[test]]
+fn test_allocated_passes_a_value_and_turns_a_refusal_into_memory_error() -> i32
+    var store: ValueHeap = ValueHeap.new()
+    let made: Value = must_value(allocated(store.int(7)))
+    assert render(@store, made).eq("7"), "the allocated value"
+    let refused: PyError = must_error(allocated(Err(ValueError.OutOfMemory)))
+    assert refused.is_kind(ExceptionKind.MemoryError), "out of memory is MemoryError"
+    let odd: PyError = must_error(allocated(Err(ValueError.Unhashable)))
+    assert odd.is_kind(ExceptionKind.SystemError), "any other refusal is the VM's bug"
+    0
+
+# --------------------------------------------------------------------------
 # Container constructors
 # --------------------------------------------------------------------------
 
 [[test]]
 fn test_list_tuple_and_set_consume_iterables() -> i32
     var store: ValueHeap = ValueHeap.new()
-    var arena: IterArena = iter_arena_new()
+    var arena: IterArena = IterArena.new()
     let source: Value = heap_string(@&store, "aba")
 
     let listed: Vec<Value> = one_arg(source)
@@ -397,7 +395,7 @@ fn test_list_tuple_and_set_consume_iterables() -> i32
 [[test]]
 fn test_dict_builds_from_pairs() -> i32
     var store: ValueHeap = ValueHeap.new()
-    var arena: IterArena = iter_arena_new()
+    var arena: IterArena = IterArena.new()
     var pair_parts: Vec<Value> = vec_new<Value>()
     let key_one: bool = pair_parts.push(heap_value(store.int(1)))
     let val_one: bool = pair_parts.push(heap_string(@&store, "a"))
@@ -419,11 +417,12 @@ fn test_dict_builds_from_pairs() -> i32
 [[test]]
 fn test_dict_refuses_elements_that_are_not_pairs() -> i32
     var store: ValueHeap = ValueHeap.new()
-    var arena: IterArena = iter_arena_new()
+    var arena: IterArena = IterArena.new()
+    var caller: Arithmetic = Arithmetic.new()
     var scalars: Vec<Value> = vec_new<Value>()
     let scalar_stored: bool = scalars.push(heap_value(store.int(1)))
     let scalar_args: Vec<Value> = one_arg(heap_value(store.list(scalars)))
-    let scalar: PyError = must_error(builtin_dict(@&arena, @&store, @scalar_args))
+    let scalar: PyError = must_error(builtin_dict(@&arena, @&store, @&caller, @scalar_args))
     assert scalar.is_kind(ExceptionKind.TypeError), "a scalar element is a TypeError"
     assert scalar.text().eq("object is not iterable"), "the scalar element text"
 
@@ -433,117 +432,11 @@ fn test_dict_refuses_elements_that_are_not_pairs() -> i32
     var triples: Vec<Value> = vec_new<Value>()
     let triple_stored: bool = triples.push(heap_value(store.tuple(triple_parts)))
     let triple_args: Vec<Value> = one_arg(heap_value(store.list(triples)))
-    let triple: PyError = must_error(builtin_dict(@&arena, @&store, @triple_args))
+    let triple: PyError = must_error(builtin_dict(@&arena, @&store, @&caller, @triple_args))
     assert triple.is_kind(ExceptionKind.ValueError), "a three-element pair is a ValueError"
     let want: StrView = "dictionary update sequence element #0 has length 3; 2 is required"
     assert triple.text().eq(want), "the length text"
     0
-
-# --------------------------------------------------------------------------
-# Iteration
-# --------------------------------------------------------------------------
-
-[[test]]
-fn test_range_walks_both_directions() -> i32
-    var store: ValueHeap = ValueHeap.new()
-    var arena: IterArena = iter_arena_new()
-    let forward: IterHandle = range_between(@&arena, 0, 3)
-    let forward_items: Vec<Value> = must_items(collect(@&arena, forward, @&store))
-    assert items_text(@store, @forward_items).eq("0, 1, 2"), "positive step"
-    let backward: IterHandle = must_handle(range_with_step(@&arena, 10, 0, 0 - 3))
-    let backward_items: Vec<Value> = must_items(collect(@&arena, backward, @&store))
-    assert items_text(@store, @backward_items).eq("10, 7, 4, 1"), "negative step"
-    let empty: IterHandle = range_to(@&arena, 0)
-    assert must_items(collect(@&arena, empty, @&store)).len == 0, "an empty range"
-    let zero: PyError = must_handle_error(range_with_step(@&arena, 0, 3, 0))
-    assert zero.is_kind(ExceptionKind.ValueError), "a zero step is a ValueError"
-    assert zero.text().eq("range() arg 3 must not be zero"), "the step text"
-    0
-
-[[test]]
-fn test_string_iterator_yields_code_points() -> i32
-    var store: ValueHeap = ValueHeap.new()
-    var arena: IterArena = iter_arena_new()
-    let text: Value = heap_string(@&store, "hé!")
-    let handle: IterHandle = must_handle(iter_of(@&arena, @&store, text))
-    let collected: Vec<Value> = must_items(collect(@&arena, handle, @&store))
-    assert items_text(@store, @collected).eq("'h', 'é', '!'"), "three code points"
-    0
-
-[[test]]
-fn test_enumerate_and_zip_pair_items() -> i32
-    var store: ValueHeap = ValueHeap.new()
-    var arena: IterArena = iter_arena_new()
-    let numbers: IterHandle = range_to(@&arena, 2)
-    let numbered: IterHandle = enumerate_of(@&arena, numbers)
-    let numbered_items: Vec<Value> = must_items(collect(@&arena, numbered, @&store))
-    assert items_text(@store, @numbered_items).eq("(0, 0), (1, 1)"), "enumerate pairs"
-    let left: IterHandle = range_to(@&arena, 3)
-    let letters: Value = heap_string(@&store, "ab")
-    let right: IterHandle = must_handle(iter_of(@&arena, @&store, letters))
-    let zipped: IterHandle = zip_of(@&arena, left, right)
-    let zipped_items: Vec<Value> = must_items(collect(@&arena, zipped, @&store))
-    assert items_text(@store, @zipped_items).eq("(0, 'a'), (1, 'b')"), "zip stops at the shorter"
-    0
-
-# map's callback: one more than the item.
-fn bump(h: @&ValueHeap, value: Value) -> Result<Value, PyError>
-    match value.as_small_int()
-        Some(n) =>
-            match h.int(n + 1)
-                Ok(grown) => Ok(grown)
-                Err(_) => Err(memory_error())
-        None => Err(type_error("map() item is not an int"))
-
-# filter's callback: the item is even.
-fn even(h: @&ValueHeap, value: Value) -> Result<bool, PyError>
-    match value.as_small_int()
-        Some(n) => Ok((n % 2) == 0)
-        None => Err(type_error("filter() item is not an int"))
-
-[[test]]
-fn test_map_and_filter_transform_items() -> i32
-    var store: ValueHeap = ValueHeap.new()
-    var arena: IterArena = iter_arena_new()
-    let base_range: IterHandle = range_to(@&arena, 3)
-    let mapped: IterHandle = map_of(@&arena, base_range, bump)
-    let mapped_items: Vec<Value> = must_items(collect(@&arena, mapped, @&store))
-    assert items_text(@store, @mapped_items).eq("1, 2, 3"), "map"
-    let even_range: IterHandle = range_between(@&arena, 0, 6)
-    let filtered: IterHandle = filter_of(@&arena, even_range, even)
-    let filtered_items: Vec<Value> = must_items(collect(@&arena, filtered, @&store))
-    assert items_text(@store, @filtered_items).eq("0, 2, 4"), "filter"
-    0
-
-[[test]]
-fn test_next_raises_stop_and_non_iterables_are_type_errors() -> i32
-    var store: ValueHeap = ValueHeap.new()
-    var arena: IterArena = iter_arena_new()
-    let nothing: IterHandle = range_to(@&arena, 0)
-    let exhausted: PyError = must_error(next_or_stop(@&arena, nothing, @&store))
-    assert exhausted.is_kind(ExceptionKind.StopIteration), "next raises StopIteration"
-    let one: Value = heap_value(store.int(1))
-    assert not is_iterable(@&store, one), "an int is not iterable"
-    let bad: PyError = must_handle_error(iter_of(@&arena, @&store, one))
-    assert bad.is_kind(ExceptionKind.TypeError), "iter(int) is a TypeError"
-    assert bad.text().eq("'int' object is not iterable"), "the iterable text"
-    0
-
-[[test_helper]]
-fn must_handle_error(result: Result<IterHandle, PyError>) -> PyError
-    match result
-        Ok(_) =>
-            assert false, "the call fails"
-            PyError.new(ExceptionKind.TypeError, "")
-        Err(reason) => reason
-
-[[test_helper]]
-fn must_handle(result: Result<IterHandle, PyError>) -> IterHandle
-    match result
-        Ok(value) => value
-        Err(_) =>
-            assert false, "the iterator is built"
-            IterHandle { index: 0 }
 
 # --------------------------------------------------------------------------
 # print through the output trait, and the sys state
@@ -625,7 +518,7 @@ fn test_builtin_fixture_matches_cpython() -> i32
             string_new()
     assert text.as_view().contains("CPython 3.15.2"), "the fixture names the pin"
     var store: ValueHeap = ValueHeap.new()
-    var arena: IterArena = iter_arena_new()
+    var arena: IterArena = IterArena.new()
     var rows: i64 = 0
     var failures: i64 = 0
     for line in split_lines(text.as_view())

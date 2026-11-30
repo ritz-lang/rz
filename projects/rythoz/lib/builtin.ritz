@@ -21,13 +21,13 @@ import ritzlib.string { String, string_from, string_new, string_with_cap }
 import ritzlib.strview { StrView }
 
 import lib.chars { ascii_lower, is_dec_digit, is_letter }
-import lib.value { DictEntry, ObjKind, Object, Value, ValueHeap, ValueError }
+import lib.value { DictEntry, ObjKind, Object, Value, ValueHeap }
 import lib.builtin.exceptions {
     PyError, memory_error, overflow_error, type_error, value_error,
 }
-import lib.builtin.iter { IterArena, IterHandle, collect, is_iterable, iter_of }
+import lib.builtin.iter { Caller, IterArena, IterHandle, collect, is_iterable }
 import lib.builtin.object {
-    value_len, value_repr, value_str, value_truthy,
+    allocated, value_len, value_repr, value_str, value_truthy,
     value_type_name,
 }
 import lib.builtin.sys { TextOutput }
@@ -157,20 +157,6 @@ pub const BUILTIN_NAMES: [BUILTIN_COUNT]StrView = [
     "dict", "tuple", "set", "__build_class__", "sys", "exit",
 ]
 
-# A heap allocation that returned an error can only mean out of memory.
-fn allocate(result: Result<Value, ValueError>) -> Result<Value, PyError>
-    match result
-        Ok(value) => Ok(value)
-        Err(_) => Err(memory_error())
-
-# The int value `n`.
-fn int_result(h: @&ValueHeap, n: i64) -> Result<Value, PyError>
-    allocate(h.int(n))
-
-# The string value copied from `text`.
-fn text_result(h: @&ValueHeap, text: StrView) -> Result<Value, PyError>
-    allocate(h.string(text))
-
 # "X expected at most N arguments, got M", CPython's TypeError text.
 fn too_many(name: StrView, most: i64, got: i64) -> PyError
     let noun: StrView = if most == 1 then "argument" else "arguments"
@@ -209,7 +195,7 @@ fn parse_int_text(
     if base != 0 and (base < MIN_INT_BASE or base > MAX_INT_BASE)
         return Err(value_error("int() base must be >= 2 and <= 36, or 0"))
     match int_literal(text.trim(), base)
-        Some(number) => allocate(h.big_int(number))
+        Some(number) => allocated(h.big_int(number))
         None => Err(invalid_int_literal(h, original, base))
 
 # The integer `text` spells in `base`, or None when it is not one, by
@@ -296,7 +282,7 @@ pub fn builtin_int(h: @&ValueHeap, args: @Vec<Value>, base: Option<i64>) -> Resu
     if count > 2
         return Err(too_many("int", 2, count))
     if count == 0
-        return int_result(h, 0)
+        return allocated(h.int(0))
     let first: Value = args.get(0)
     match base
         Some(radix) =>
@@ -312,11 +298,11 @@ pub fn builtin_int(h: @&ValueHeap, args: @Vec<Value>, base: Option<i64>) -> Resu
                         None => Err(type_error("int() can't convert non-string with explicit base"))
         None =>
             match first.as_small_int()
-                Some(n) => int_result(h, n)
+                Some(n) => allocated(h.int(n))
                 None =>
                     let object: @Object = match h.deref(first)
                         Some(found) => found
-                        None => return int_result(h, 0)
+                        None => return allocated(h.int(0))
                     match *object
                         Int(_) => Ok(first)
                         Bool(_) => Ok(first)
@@ -339,7 +325,7 @@ fn float_to_int(h: @&ValueHeap, f: f64) -> Result<Value, PyError>
     if is_inf(f)
         return Err(overflow_error("cannot convert float infinity to integer"))
     if f >= 0.0 - I64_SPAN and f < I64_SPAN
-        return int_result(h, f as i64)
+        return allocated(h.int(f as i64))
     let bits: u64 = float_bits(f)
     let biased: u64 = (bits >> F64_MANTISSA_BITS) & F64_EXPONENT_MASK
     let mantissa: BigInt = bigint_from_u64((bits & F64_MANTISSA_MASK) | F64_IMPLICIT_ONE)
@@ -347,7 +333,7 @@ fn float_to_int(h: @&ValueHeap, f: f64) -> Result<Value, PyError>
         Ok(shifted) => shifted
         Err(_) => return Err(memory_error())
     let number: BigInt = if f < 0.0 then magnitude.neg() else magnitude
-    allocate(h.big_int(number))
+    allocated(h.big_int(number))
 
 # float(), float(x).
 pub fn builtin_float(h: @&ValueHeap, args: @Vec<Value>) -> Result<Value, PyError>
@@ -355,19 +341,19 @@ pub fn builtin_float(h: @&ValueHeap, args: @Vec<Value>) -> Result<Value, PyError
     if count > 1
         return Err(too_many("float", 1, count))
     if count == 0
-        return allocate(h.float(0.0))
+        return allocated(h.float(0.0))
     let first: Value = args.get(0)
     match first.as_small_int()
-        Some(n) => allocate(h.float(n as f64))
+        Some(n) => allocated(h.float(n as f64))
         None =>
             let object: @Object = match h.deref(first)
                 Some(found) => found
-                None => return allocate(h.float(0.0))
+                None => return allocated(h.float(0.0))
             match *object
                 Float(f) => Ok(first)
                 Bool(_) =>
                     let flag: bool = value_truthy(h, first)
-                    allocate(h.float(if flag then 1.0 else 0.0))
+                    allocated(h.float(if flag then 1.0 else 0.0))
                 Int(_) => int_value_to_float(h, first)
                 Str(_) => parse_float(h, first)
                 Bytes(_) => parse_float(h, first)
@@ -383,7 +369,7 @@ fn int_value_to_float(h: @&ValueHeap, value: Value) -> Result<Value, PyError>
         Ok(shown) => shown
         Err(_) => return Err(type_error("cannot convert int to float"))
     match parse_f64(text.as_view())
-        Ok(f) => allocate(h.float(f))
+        Ok(f) => allocated(h.float(f))
         Err(_) => Err(overflow_error("int too large to convert to float"))
 
 # A string parsed as a float, or CPython's conversion message. Underscores
@@ -399,7 +385,7 @@ fn parse_float(h: @&ValueHeap, value: Value) -> Result<Value, PyError>
                 Err(_) => None
         None => None
     match parsed
-        Some(f) => allocate(h.float(f))
+        Some(f) => allocated(h.float(f))
         None =>
             var message: String = string_new()
             let quoted: String = match value_repr(h, value)
@@ -414,8 +400,8 @@ pub fn builtin_bool(h: @&ValueHeap, args: @Vec<Value>) -> Result<Value, PyError>
     if count > 1
         return Err(too_many("bool", 1, count))
     if count == 0
-        return allocate(h.boolean(false))
-    allocate(h.boolean(value_truthy(h, args.get(0))))
+        return allocated(h.boolean(false))
+    allocated(h.boolean(value_truthy(h, args.get(0))))
 
 # str() and str(x), as CPython's str of a value.
 pub fn builtin_str(h: @&ValueHeap, args: @Vec<Value>) -> Result<Value, PyError>
@@ -423,9 +409,9 @@ pub fn builtin_str(h: @&ValueHeap, args: @Vec<Value>) -> Result<Value, PyError>
     if count > 1
         return Err(too_many("str", 1, count))
     if count == 0
-        return text_result(h, "")
+        return allocated(h.string(""))
     let text: String = value_str(h, args.get(0))?
-    text_result(h, text.as_view())
+    allocated(h.string(text.as_view()))
 
 # repr(x).
 pub fn builtin_repr(h: @&ValueHeap, args: @Vec<Value>) -> Result<Value, PyError>
@@ -433,7 +419,7 @@ pub fn builtin_repr(h: @&ValueHeap, args: @Vec<Value>) -> Result<Value, PyError>
     if count != 1
         return Err(takes_one("repr", count))
     let text: String = value_repr(h, args.get(0))?
-    text_result(h, text.as_view())
+    allocated(h.string(text.as_view()))
 
 # len(x).
 pub fn builtin_len(h: @&ValueHeap, args: @Vec<Value>) -> Result<Value, PyError>
@@ -441,55 +427,63 @@ pub fn builtin_len(h: @&ValueHeap, args: @Vec<Value>) -> Result<Value, PyError>
     if count != 1
         return Err(takes_one("len", count))
     let length: i64 = value_len(h, args.get(0))?
-    int_result(h, length)
+    allocated(h.int(length))
 
-# The items of `value` as a vector, for list/tuple/set.
-fn items_of(arena: @&IterArena, h: @&ValueHeap, value: Value) -> Result<Vec<Value>, PyError>
-    let handle: IterHandle = iter_of(arena, h, value)?
-    collect(arena, handle, h)
+# The items of `value` as a vector, for list/tuple/set/dict.
+fn items_of<C: Caller>(
+    arena: @&IterArena, h: @&ValueHeap, caller: @&C, value: Value,
+) -> Result<Vec<Value>, PyError>
+    let handle: IterHandle = arena.iter_of(h, value)?
+    let items: Result<Vec<Value>, PyError> = collect(arena, handle, h, caller)
+    arena.release(handle)?
+    items
 
 # list(), list(iterable).
-pub fn builtin_list(arena: @&IterArena, h: @&ValueHeap, args: @Vec<Value>) -> Result<Value, PyError>
+pub fn builtin_list<C: Caller>(
+    arena: @&IterArena, h: @&ValueHeap, caller: @&C, args: @Vec<Value>,
+) -> Result<Value, PyError>
     let count: i64 = args.len
     if count > 1
         return Err(too_many("list", 1, count))
     if count == 0
-        return allocate(h.list(vec_new<Value>()))
-    let items: Vec<Value> = items_of(arena, h, args.get(0))?
-    allocate(h.list(items))
+        return allocated(h.list(vec_new<Value>()))
+    let items: Vec<Value> = items_of(arena, h, caller, args.get(0))?
+    allocated(h.list(items))
 
 # tuple(), tuple(iterable).
-pub fn builtin_tuple(
-    arena: @&IterArena,
-    h: @&ValueHeap,
-    args: @Vec<Value>
+pub fn builtin_tuple<C: Caller>(
+    arena: @&IterArena, h: @&ValueHeap, caller: @&C, args: @Vec<Value>,
 ) -> Result<Value, PyError>
     let count: i64 = args.len
     if count > 1
         return Err(too_many("tuple", 1, count))
     if count == 0
-        return allocate(h.tuple(vec_new<Value>()))
-    let items: Vec<Value> = items_of(arena, h, args.get(0))?
-    allocate(h.tuple(items))
+        return allocated(h.tuple(vec_new<Value>()))
+    let items: Vec<Value> = items_of(arena, h, caller, args.get(0))?
+    allocated(h.tuple(items))
 
 # set(), set(iterable).
-pub fn builtin_set(arena: @&IterArena, h: @&ValueHeap, args: @Vec<Value>) -> Result<Value, PyError>
+pub fn builtin_set<C: Caller>(
+    arena: @&IterArena, h: @&ValueHeap, caller: @&C, args: @Vec<Value>,
+) -> Result<Value, PyError>
     let count: i64 = args.len
     if count > 1
         return Err(too_many("set", 1, count))
     if count == 0
-        return allocate(h.set(vec_new<Value>()))
-    let items: Vec<Value> = items_of(arena, h, args.get(0))?
-    allocate(h.set(items))
+        return allocated(h.set(vec_new<Value>()))
+    let items: Vec<Value> = items_of(arena, h, caller, args.get(0))?
+    allocated(h.set(items))
 
 # dict(), dict(mapping) or dict(iterable of pairs). A later pair's value
 # replaces an earlier one's for an equal key.
-pub fn builtin_dict(arena: @&IterArena, h: @&ValueHeap, args: @Vec<Value>) -> Result<Value, PyError>
+pub fn builtin_dict<C: Caller>(
+    arena: @&IterArena, h: @&ValueHeap, caller: @&C, args: @Vec<Value>,
+) -> Result<Value, PyError>
     let count: i64 = args.len
     if count > 1
         return Err(too_many("dict", 1, count))
     if count == 0
-        return allocate(h.dict(vec_new<DictEntry>()))
+        return allocated(h.dict(vec_new<DictEntry>()))
     let source: Value = args.get(0)
     match h.deref(source)
         Some(object) =>
@@ -498,29 +492,26 @@ pub fn builtin_dict(arena: @&IterArena, h: @&ValueHeap, args: @Vec<Value>) -> Re
                     var copied: Vec<DictEntry> = vec_new<DictEntry>()
                     for i in 0..source_entries.len
                         let copied_stored: bool = copied.push(source_entries.get(i))
-                    return allocate(h.dict(copied))
+                    return allocated(h.dict(copied))
                 _ => pass
         None => pass
-    let items: Vec<Value> = items_of(arena, h, source)?
+    let items: Vec<Value> = items_of(arena, h, caller, source)?
     var entries: Vec<DictEntry> = vec_new<DictEntry>()
     for i in 0..items.len
-        let pair: Vec<Value> = dict_pair(arena, h, items.get(i), i)?
+        let pair: Vec<Value> = dict_pair(arena, h, caller, items.get(i), i)?
         let entry: DictEntry = DictEntry { key: pair.get(0), value: pair.get(1) }
         let stored: bool = entries.push(entry)
-    allocate(h.dict(entries))
+    allocated(h.dict(entries))
 
 # The key and value of dict()'s update element `index`, with CPython's two
 # errors: an element that is not iterable, which CPython reports without
 # naming its type, and one not of length two.
-fn dict_pair(
-    arena: @&IterArena,
-    h: @&ValueHeap,
-    element: Value,
-    index: i64
+fn dict_pair<C: Caller>(
+    arena: @&IterArena, h: @&ValueHeap, caller: @&C, element: Value, index: i64,
 ) -> Result<Vec<Value>, PyError>
-    if not is_iterable(h, element)
+    if not is_iterable(h, element)?
         return Err(type_error("object is not iterable"))
-    let parts: Vec<Value> = items_of(arena, h, element)?
+    let parts: Vec<Value> = items_of(arena, h, caller, element)?
     if parts.len != 2
         var message: String = string_new()
         format_into(@&message, "dictionary update sequence element #{index} ")
