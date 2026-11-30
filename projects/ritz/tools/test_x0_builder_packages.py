@@ -29,6 +29,11 @@ REPORT_SCRIPT = REPO_ROOT / ".github" / "scripts" / "report_builder_failure.py"
 #: The three packages and the epic each one's failures are tagged with.
 PACKAGE_EPICS = {"deckard": 5181, "rythoz": 5182, "z8": 5183}
 
+#: Packages still on the K0/Y0/Z0 skeleton: an ArgSpec wiring -h/--help and
+#: -V/--version. deckard outgrew it at DM1 (AGAST #5202): its entry point
+#: parses git subcommands itself, with no ArgSpec.
+SKELETON_PACKAGES = ("rythoz", "z8")
+
 
 def _load(path: Path, name: str):
     spec = importlib.util.spec_from_file_location(name, path)
@@ -39,7 +44,7 @@ def _load(path: Path, name: str):
 
 @pytest.mark.unit
 @pytest.mark.parametrize("name,epic", sorted(PACKAGE_EPICS.items()))
-def test_each_package_is_a_minimal_bin_with_a_library_and_a_test(name, epic):
+def test_each_package_is_a_bin_with_a_library_and_a_test(name, epic):
     pkg = REPO_ROOT / "projects" / name
     manifest = tomllib.loads((pkg / "ritz.toml").read_text())
 
@@ -54,8 +59,6 @@ def test_each_package_is_a_minimal_bin_with_a_library_and_a_test(name, epic):
     assert list((pkg / "lib").glob("*.ritz")), "no library module under lib/"
     main = (pkg / "src" / "main.ritz").read_text()
     assert "pub fn main(args: Span<StrView>) -> i32" in main
-    assert 'switch(\'h\', "help"' in main
-    assert 'switch(\'V\', "version"' in main
 
     tests = list((pkg / "test").glob("*.ritz"))
     assert tests, "no test file under test/"
@@ -70,6 +73,14 @@ def test_each_package_is_a_minimal_bin_with_a_library_and_a_test(name, epic):
     assert f"AGAST #{epic}" in readme, "the README names the package's epic"
     assert (pkg / "docs" / "DESIGN.md").is_file(), (
         "the package's K0/Y0/Z0 design doc is docs/DESIGN.md")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("name", SKELETON_PACKAGES)
+def test_each_skeleton_package_wires_the_help_and_version_switches(name):
+    main = (REPO_ROOT / "projects" / name / "src" / "main.ritz").read_text()
+    assert 'switch(\'h\', "help"' in main
+    assert 'switch(\'V\', "version"' in main
 
 
 @pytest.mark.unit
