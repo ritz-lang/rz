@@ -1,0 +1,449 @@
+# test/test_decompress.ritz - Idiomatic decompression API tests
+#
+# Cross-checks the decoders against vectors produced by Python's gzip and
+# zlib modules, exercises every error variant, and feeds the streaming
+# decoders in chunks.
+
+import ritzlib.sys
+import ritzlib.io
+import ritzlib.span
+import ritzlib.strview
+
+import lib.decompress
+
+import lib.gzip
+import lib.zlib
+import lib.deflate
+
+
+[[test_helper]]
+fn expect_bytes(got: [u8], want: [u8])
+    assert got.len == want.len, "decoded length"
+    for i in 0..want.len
+        assert got.get(i) == want.get(i), "decoded byte"
+
+
+[[test_helper]]
+fn is_bad_header(e: SqueezeError) -> bool
+    match e
+        SqueezeError.BadHeader => true
+        _ => false
+
+
+[[test_helper]]
+fn is_bad_checksum(e: SqueezeError) -> bool
+    match e
+        SqueezeError.BadChecksum => true
+        _ => false
+
+
+[[test_helper]]
+fn is_truncated(e: SqueezeError) -> bool
+    match e
+        SqueezeError.Truncated => true
+        _ => false
+
+
+[[test_helper]]
+fn is_output_limit(e: SqueezeError) -> bool
+    match e
+        SqueezeError.OutputLimitExceeded => true
+        _ => false
+
+
+[[test_helper]]
+fn is_invalid_block(e: SqueezeError) -> bool
+    match e
+        SqueezeError.InvalidBlock => true
+        _ => false
+
+
+[[test_helper]]
+fn description(e: SqueezeError) -> StrView
+    e.describe()
+
+
+[[test]]
+fn test_squeeze_error_describe_is_non_empty() -> i32
+    assert description(SqueezeError.BadHeader).len > 0, "BadHeader"
+    assert description(SqueezeError.BadChecksum).len > 0, "BadChecksum"
+    assert description(SqueezeError.Truncated).len > 0, "Truncated"
+    assert description(SqueezeError.OutputLimitExceeded).len > 0, "OutputLimitExceeded"
+    assert description(SqueezeError.InvalidBlock).len > 0, "InvalidBlock"
+    assert description(SqueezeError.InvalidDistance).len > 0, "InvalidDistance"
+    assert description(SqueezeError.OutOfMemory).len > 0, "OutOfMemory"
+    0
+
+
+# ============================================================================
+# gzip
+# ============================================================================
+
+# "hello", `gzip.compress(b"hello", 9, mtime=0)` in Python.
+const GZIP_HELLO: [25]u8 = [
+    0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff,
+    0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00,
+    0x86, 0xa6, 0x10, 0x36, 0x05, 0x00, 0x00, 0x00
+]
+
+# An empty gzip stream: header, empty deflate block, zero trailer.
+const GZIP_EMPTY: [20]u8 = [
+    0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03,
+    0x03, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+]
+
+# 65536 zero bytes compressed by Python: 96 bytes in, 64 KiB out.
+const GZIP_BOMB: [96]u8 = [
+    0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff,
+    0xed, 0xc1, 0x01, 0x01, 0x00, 0x00, 0x00, 0x80, 0x90, 0xfe,
+    0xaf, 0xee, 0x08, 0x0a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x6a, 0xeb, 0x8e,
+    0x97, 0xd7, 0x00, 0x00, 0x01, 0x00
+]
+
+[[test]]
+fn test_gzip_decode_hello() -> i32
+    match gzip_decode(@GZIP_HELLO, 64)
+        Ok(out) =>
+            expect_bytes(out[0..out.len()], span_from_strview("hello"))
+        Err(_) =>
+            assert false, "the hello vector decodes"
+    0
+
+[[test]]
+fn test_gzip_decode_empty() -> i32
+    match gzip_decode(@GZIP_EMPTY, 64)
+        Ok(out) =>
+            assert out.len() == 0, "empty output"
+        Err(_) =>
+            assert false, "the empty vector decodes"
+    0
+
+[[test]]
+fn test_gzip_decode_bad_magic_is_bad_header() -> i32
+    var bad: [25]u8
+    for i in 0..25
+        bad[i] = GZIP_HELLO[i]
+    bad[1] = 0x8a
+    match gzip_decode(@bad, 64)
+        Ok(_) =>
+            assert false, "bad magic must fail"
+        Err(e) =>
+            assert is_bad_header(e), "bad magic is BadHeader"
+    0
+
+[[test]]
+fn test_gzip_decode_short_is_truncated() -> i32
+    let full: [u8] = @GZIP_HELLO
+    match gzip_decode(full.slice(0, 10), 64)
+        Ok(_) =>
+            assert false, "a header alone is not a stream"
+        Err(e) =>
+            assert is_truncated(e), "a short stream is Truncated"
+    0
+
+[[test]]
+fn test_gzip_decode_bad_crc_is_bad_checksum() -> i32
+    var bad: [25]u8
+    for i in 0..25
+        bad[i] = GZIP_HELLO[i]
+    bad[17] = 0xff
+    match gzip_decode(@bad, 64)
+        Ok(_) =>
+            assert false, "a wrong CRC must fail"
+        Err(e) =>
+            assert is_bad_checksum(e), "a wrong CRC is BadChecksum"
+    0
+
+[[test]]
+fn test_gzip_decode_bad_size_is_bad_checksum() -> i32
+    var bad: [25]u8
+    for i in 0..25
+        bad[i] = GZIP_HELLO[i]
+    bad[21] = 0xff
+    match gzip_decode(@bad, 64)
+        Ok(_) =>
+            assert false, "a wrong ISIZE must fail"
+        Err(e) =>
+            assert is_bad_checksum(e), "a wrong ISIZE is BadChecksum"
+    0
+
+[[test]]
+fn test_gzip_decode_bomb_stops_at_limit() -> i32
+    match gzip_decode(@GZIP_BOMB, 1024)
+        Ok(_) =>
+            assert false, "a 64 KiB expansion must not pass a 1 KiB limit"
+        Err(e) =>
+            assert is_output_limit(e), "a bomb is OutputLimitExceeded"
+    0
+
+[[test]]
+fn test_gzip_decode_bomb_at_exact_limit() -> i32
+    match gzip_decode(@GZIP_BOMB, 65536)
+        Ok(out) =>
+            assert out.len() == 65536, "the whole expansion fits"
+            assert out.get(0) == 0 and out.get(65535) == 0, "zeros"
+        Err(_) =>
+            assert false, "an exact limit admits the output"
+    0
+
+[[test]]
+fn test_gzip_decode_bomb_one_over_limit() -> i32
+    match gzip_decode(@GZIP_BOMB, 65535)
+        Ok(_) =>
+            assert false, "one byte over the limit must fail"
+        Err(e) =>
+            assert is_output_limit(e), "one over is OutputLimitExceeded"
+    0
+
+[[test]]
+fn test_gzip_roundtrip_through_encoder() -> i32
+    var text: [43]u8 = [
+        'T', 'h', 'e', ' ', 'q', 'u', 'i', 'c', 'k', ' ',
+        'b', 'r', 'o', 'w', 'n', ' ', 'f', 'o', 'x', ' ',
+        'j', 'u', 'm', 'p', 's', ' ', 'o', 'v', 'e', 'r',
+        ' ', 't', 'h', 'e', ' ', 'l', 'a', 'z', 'y', ' ',
+        'd', 'o', 'g'
+    ]
+    var compressed: [256]u8
+    let n: i64 = gzip_compress(@text[0], 43, @compressed[0], 256)
+    assert n > 0, "the encoder produces a stream"
+    let cbytes: [u8] = @compressed
+    match gzip_decode(cbytes.slice(0, n), 64)
+        Ok(out) =>
+            expect_bytes(out[0..out.len()], @text)
+        Err(_) =>
+            assert false, "our own gzip decodes"
+    0
+
+
+# ============================================================================
+# zlib
+# ============================================================================
+
+# "hello", `zlib.compress(b"hello")` in Python.
+const ZLIB_HELLO: [13]u8 = [
+    0x78, 0x9c, 0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00,
+    0x06, 0x2c, 0x02, 0x15
+]
+
+[[test]]
+fn test_zlib_decode_hello() -> i32
+    match zlib_decode(@ZLIB_HELLO, 64)
+        Ok(out) =>
+            expect_bytes(out[0..out.len()], span_from_strview("hello"))
+        Err(_) =>
+            assert false, "the hello vector decodes"
+    0
+
+[[test]]
+fn test_zlib_decode_bad_fcheck_is_bad_header() -> i32
+    var bad: [13]u8
+    for i in 0..13
+        bad[i] = ZLIB_HELLO[i]
+    bad[1] = 0x00
+    match zlib_decode(@bad, 64)
+        Ok(_) =>
+            assert false, "a bad FCHECK must fail"
+        Err(e) =>
+            assert is_bad_header(e), "a bad FCHECK is BadHeader"
+    0
+
+[[test]]
+fn test_zlib_decode_short_is_truncated() -> i32
+    let full: [u8] = @ZLIB_HELLO
+    match zlib_decode(full.slice(0, 2), 64)
+        Ok(_) =>
+            assert false, "a header alone is not a stream"
+        Err(e) =>
+            assert is_truncated(e), "a short stream is Truncated"
+    0
+
+[[test]]
+fn test_zlib_decode_bad_adler_is_bad_checksum() -> i32
+    var bad: [13]u8
+    for i in 0..13
+        bad[i] = ZLIB_HELLO[i]
+    bad[9] = 0xff
+    match zlib_decode(@bad, 64)
+        Ok(_) =>
+            assert false, "a wrong Adler-32 must fail"
+        Err(e) =>
+            assert is_bad_checksum(e), "a wrong Adler-32 is BadChecksum"
+    0
+
+[[test]]
+fn test_zlib_roundtrip_through_encoder() -> i32
+    var text: [5]u8 = ['h', 'e', 'l', 'l', 'o']
+    var compressed: [64]u8
+    let n: i64 = zlib_compress(@text[0], 5, @compressed[0], 64)
+    assert n > 0, "the encoder produces a stream"
+    let cbytes: [u8] = @compressed
+    match zlib_decode(cbytes.slice(0, n), 64)
+        Ok(out) =>
+            expect_bytes(out[0..out.len()], @text)
+        Err(_) =>
+            assert false, "our own zlib decodes"
+    0
+
+
+# ============================================================================
+# Raw deflate
+# ============================================================================
+
+# "hello", raw deflate (`zlib.compressobj(9, DEFLATED, -15)`) in Python.
+const RAW_HELLO: [7]u8 = [0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00]
+
+# "The quick brown fox jumps over the lazy dog", the same way.
+const RAW_TEXT: [44]u8 = [
+    0x0b, 0xc9, 0x48, 0x55, 0x28, 0x2c, 0xcd, 0x4c, 0xce, 0x56,
+    0x48, 0x2a, 0xca, 0x2f, 0xcf, 0x53, 0x48, 0xcb, 0xaf, 0x50,
+    0xc8, 0x2a, 0xcd, 0x2d, 0x28, 0x56, 0xc8, 0x2f, 0x4b, 0x2d,
+    0x52, 0x28, 0x01, 0x4a, 0xe7, 0x24, 0x56, 0x55, 0x2a, 0xa4,
+    0xe4, 0xa7, 0x03, 0x00
+]
+
+[[test]]
+fn test_deflate_decode_hello() -> i32
+    match deflate_decode(@RAW_HELLO, 64)
+        Ok(out) =>
+            expect_bytes(out[0..out.len()], span_from_strview("hello"))
+        Err(_) =>
+            assert false, "the raw vector decodes"
+    0
+
+[[test]]
+fn test_deflate_decode_empty_is_truncated() -> i32
+    match deflate_decode(span_empty<u8>(), 64)
+        Ok(_) =>
+            assert false, "an empty stream is not a stream"
+        Err(e) =>
+            assert is_truncated(e), "an empty stream is Truncated"
+    0
+
+[[test]]
+fn test_deflate_decode_cut_midstream_is_an_error() -> i32
+    let src: [u8] = @RAW_TEXT
+    match deflate_decode(src.slice(0, 20), 64)
+        Ok(_) =>
+            assert false, "a stream cut inside a symbol must fail"
+        Err(_) =>
+            pass
+    0
+
+[[test]]
+fn test_deflate_decode_reserved_block_is_invalid_block() -> i32
+    # BFINAL = 1, BTYPE = 11 (reserved)
+    var reserved: [8]u8 = [0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+    match deflate_decode(@reserved, 64)
+        Ok(_) =>
+            assert false, "a reserved block type must fail"
+        Err(e) =>
+            assert is_invalid_block(e), "a reserved block is InvalidBlock"
+    0
+
+[[test]]
+fn test_deflate_roundtrip_through_encoder() -> i32
+    var text: [5]u8 = ['h', 'e', 'l', 'l', 'o']
+    var compressed: [64]u8
+    let n: i64 = deflate(@text[0], 5, @compressed[0], 64, 6)
+    assert n > 0, "the encoder produces a stream"
+    let cbytes: [u8] = @compressed
+    match deflate_decode(cbytes.slice(0, n), 64)
+        Ok(out) =>
+            expect_bytes(out[0..out.len()], @text)
+        Err(_) =>
+            assert false, "our own raw deflate decodes"
+    0
+
+
+# ============================================================================
+# Streaming decoders
+# ============================================================================
+
+[[test]]
+fn test_gzip_decoder_takes_chunks() -> i32
+    var dec: GzipDecoder = gzip_decoder_new(64)
+    let src: [u8] = @GZIP_HELLO
+    var pos: i64 = 0
+    while pos < 25
+        var end: i64 = pos + 5
+        if end > 25
+            end = 25
+        match dec.feed(src.slice(pos, end))
+            Ok(_) =>
+                pass
+            Err(_) =>
+                assert false, "every chunk is accepted"
+        pos = end
+    match dec.finish()
+        Ok(out) =>
+            expect_bytes(out[0..out.len()], span_from_strview("hello"))
+        Err(_) =>
+            assert false, "chunked gzip decodes"
+    0
+
+[[test]]
+fn test_zlib_decoder_takes_chunks() -> i32
+    var dec: ZlibDecoder = zlib_decoder_new(64)
+    let src: [u8] = @ZLIB_HELLO
+    var pos: i64 = 0
+    while pos < 13
+        var end: i64 = pos + 3
+        if end > 13
+            end = 13
+        match dec.feed(src.slice(pos, end))
+            Ok(_) =>
+                pass
+            Err(_) =>
+                assert false, "every chunk is accepted"
+        pos = end
+    match dec.finish()
+        Ok(out) =>
+            expect_bytes(out[0..out.len()], span_from_strview("hello"))
+        Err(_) =>
+            assert false, "chunked zlib decodes"
+    0
+
+[[test]]
+fn test_deflate_decoder_takes_chunks() -> i32
+    var dec: DeflateDecoder = deflate_decoder_new(64)
+    let src: [u8] = @RAW_HELLO
+    var pos: i64 = 0
+    while pos < 7
+        var end: i64 = pos + 2
+        if end > 7
+            end = 7
+        match dec.feed(src.slice(pos, end))
+            Ok(_) =>
+                pass
+            Err(_) =>
+                assert false, "every chunk is accepted"
+        pos = end
+    match dec.finish()
+        Ok(out) =>
+            expect_bytes(out[0..out.len()], span_from_strview("hello"))
+        Err(_) =>
+            assert false, "chunked raw deflate decodes"
+    0
+
+[[test]]
+fn test_gzip_decoder_enforces_limit() -> i32
+    var dec: GzipDecoder = gzip_decoder_new(32)
+    match dec.feed(@GZIP_BOMB)
+        Ok(_) =>
+            pass
+        Err(_) =>
+            assert false, "the bomb's input is accepted"
+    match dec.finish()
+        Ok(_) =>
+            assert false, "the decoder must stop at its limit"
+        Err(e) =>
+            assert is_output_limit(e), "the decoder reports its limit"
+    0

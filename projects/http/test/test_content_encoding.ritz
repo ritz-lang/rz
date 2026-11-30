@@ -1,0 +1,233 @@
+# test/test_content_encoding.ritz - Content-Encoding header mapping and decoding
+#
+# Cross-checks against vectors produced by Python's gzip and zlib modules,
+# covers the unsupported-coding error, and proves the decompressed-size limit
+# holds for both a compressed bomb and an identity body.
+
+import ritzlib.sys
+import ritzlib.io
+import ritzlib.span
+
+import lib.content_encoding
+
+import squeeze.decompress
+
+
+[[test_helper]]
+fn expect_bytes(got: [u8], want: [u8])
+    assert got.len == want.len, "decoded length"
+    for i in 0..want.len
+        assert got.get(i) == want.get(i), "decoded byte"
+
+
+[[test_helper]]
+fn is_identity(encoding: ContentEncoding) -> bool
+    match encoding
+        ContentEncoding.Identity => true
+        _ => false
+
+
+[[test_helper]]
+fn is_gzip(encoding: ContentEncoding) -> bool
+    match encoding
+        ContentEncoding.Gzip => true
+        _ => false
+
+
+[[test_helper]]
+fn is_deflate(encoding: ContentEncoding) -> bool
+    match encoding
+        ContentEncoding.Deflate => true
+        _ => false
+
+
+[[test_helper]]
+fn is_output_limit(e: ContentEncodingError) -> bool
+    match e
+        ContentEncodingError.Decode(inner) =>
+            match inner
+                SqueezeError.OutputLimitExceeded => true
+                _ => false
+        ContentEncodingError.Unsupported(_) => false
+
+
+[[test_helper]]
+fn is_truncated(e: ContentEncodingError) -> bool
+    match e
+        ContentEncodingError.Decode(inner) =>
+            match inner
+                SqueezeError.Truncated => true
+                _ => false
+        ContentEncodingError.Unsupported(_) => false
+
+
+# "hello", `gzip.compress(b"hello", 9, mtime=0)` in Python.
+const GZIP_HELLO: [25]u8 = [
+    0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff,
+    0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00,
+    0x86, 0xa6, 0x10, 0x36, 0x05, 0x00, 0x00, 0x00
+]
+
+# "hello", `zlib.compress(b"hello")` in Python.
+const ZLIB_HELLO: [13]u8 = [
+    0x78, 0x9c, 0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00,
+    0x06, 0x2c, 0x02, 0x15
+]
+
+# 65536 zero bytes compressed by Python: 96 bytes in, 64 KiB out.
+const GZIP_BOMB: [96]u8 = [
+    0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff,
+    0xed, 0xc1, 0x01, 0x01, 0x00, 0x00, 0x00, 0x80, 0x90, 0xfe,
+    0xaf, 0xee, 0x08, 0x0a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x6a, 0xeb, 0x8e,
+    0x97, 0xd7, 0x00, 0x00, 0x01, 0x00
+]
+
+
+# ============================================================================
+# Header mapping
+# ============================================================================
+
+[[test]]
+fn test_parse_identity() -> i32
+    match parse_content_encoding("identity")
+        Ok(enc) =>
+            assert is_identity(enc), "identity"
+        Err(_) =>
+            assert false, "identity parses"
+    0
+
+[[test]]
+fn test_parse_empty_is_identity() -> i32
+    match parse_content_encoding("")
+        Ok(enc) =>
+            assert is_identity(enc), "an absent coding is identity"
+        Err(_) =>
+            assert false, "the empty header parses"
+    0
+
+[[test]]
+fn test_parse_gzip() -> i32
+    match parse_content_encoding("gzip")
+        Ok(enc) =>
+            assert is_gzip(enc), "gzip"
+        Err(_) =>
+            assert false, "gzip parses"
+    0
+
+[[test]]
+fn test_parse_deflate() -> i32
+    match parse_content_encoding("deflate")
+        Ok(enc) =>
+            assert is_deflate(enc), "deflate"
+        Err(_) =>
+            assert false, "deflate parses"
+    0
+
+[[test]]
+fn test_parse_is_case_insensitive_and_trims() -> i32
+    match parse_content_encoding("  GZip ")
+        Ok(enc) =>
+            assert is_gzip(enc), "GZip is gzip"
+        Err(_) =>
+            assert false, "GZip parses"
+    match parse_content_encoding("Identity")
+        Ok(enc) =>
+            assert is_identity(enc), "Identity is identity"
+        Err(_) =>
+            assert false, "Identity parses"
+    0
+
+[[test]]
+fn test_parse_unknown_coding_is_unsupported() -> i32
+    match parse_content_encoding("br")
+        Ok(_) =>
+            assert false, "br is not a coding this library decodes"
+        Err(e) =>
+            match e
+                ContentEncodingError.Unsupported(text) =>
+                    assert text.eq("br"), "the error names the coding"
+                ContentEncodingError.Decode(_) =>
+                    assert false, "an unknown coding is not a decode failure"
+    0
+
+
+# ============================================================================
+# Decoding
+# ============================================================================
+
+[[test]]
+fn test_decode_identity_copies_the_body() -> i32
+    let encoding: ContentEncoding = ContentEncoding.Identity
+    match encoding.decode(span_from_strview("hello"))
+        Ok(out) =>
+            expect_bytes(out[0..out.len()], span_from_strview("hello"))
+        Err(_) =>
+            assert false, "identity passes the body through"
+    0
+
+[[test]]
+fn test_decode_gzip() -> i32
+    let encoding: ContentEncoding = ContentEncoding.Gzip
+    match encoding.decode(@GZIP_HELLO)
+        Ok(out) =>
+            expect_bytes(out[0..out.len()], span_from_strview("hello"))
+        Err(_) =>
+            assert false, "a gzip body decodes"
+    0
+
+[[test]]
+fn test_decode_deflate_is_zlib() -> i32
+    let encoding: ContentEncoding = ContentEncoding.Deflate
+    match encoding.decode(@ZLIB_HELLO)
+        Ok(out) =>
+            expect_bytes(out[0..out.len()], span_from_strview("hello"))
+        Err(_) =>
+            assert false, "a zlib-wrapped deflate body decodes"
+    0
+
+[[test]]
+fn test_decode_truncated_gzip_is_truncated() -> i32
+    let encoding: ContentEncoding = ContentEncoding.Gzip
+    let src: [u8] = @GZIP_HELLO
+    match encoding.decode(src.slice(0, 10))
+        Ok(_) =>
+            assert false, "a header alone is not a body"
+        Err(e) =>
+            assert is_truncated(e), "the squeeze error passes through"
+    0
+
+[[test]]
+fn test_decode_bomb_respects_the_explicit_limit() -> i32
+    let encoding: ContentEncoding = ContentEncoding.Gzip
+    match encoding.decode_with_limit(@GZIP_BOMB, 1024)
+        Ok(_) =>
+            assert false, "a 64 KiB expansion must not pass a 1 KiB limit"
+        Err(e) =>
+            assert is_output_limit(e), "the bomb is OutputLimitExceeded"
+    0
+
+[[test]]
+fn test_decode_identity_respects_the_limit() -> i32
+    let encoding: ContentEncoding = ContentEncoding.Identity
+    match encoding.decode_with_limit(span_from_strview("hello"), 3)
+        Ok(_) =>
+            assert false, "identity output is capped too"
+        Err(e) =>
+            assert is_output_limit(e), "identity over the limit is OutputLimitExceeded"
+    0
+
+[[test]]
+fn test_default_limit_admits_a_small_body() -> i32
+    let encoding: ContentEncoding = ContentEncoding.Gzip
+    match encoding.decode(@GZIP_HELLO)
+        Ok(out) =>
+            assert out.len() == 5, "the default limit is well above 5 bytes"
+        Err(_) =>
+            assert false, "a small body decodes under the default limit"
+    0
