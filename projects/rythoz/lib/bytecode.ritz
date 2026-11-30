@@ -1,0 +1,431 @@
+# rythoz/bytecode.ritz - the wordcode an executing code object carries.
+#
+# One code unit is 16 bits: an opcode in the low byte and one argument byte in
+# the high byte. An argument wider than a byte is written as one or two
+# EXTENDED_ARG units followed by the instruction's own unit. A jump is always
+# emitted in the widest form (two EXTENDED_ARG units and the opcode unit) so
+# its target can be patched later without moving the code around it.
+#
+# A family that the adaptive interpreter specialises (PEP 659) reserves a
+# fixed number of trailing inline-cache units. The width is a property of the
+# generic opcode, not of the specialisation, so the next instruction is found
+# without knowing which specialisation rewrote the slots.
+#
+# A code object owns its code, constants, names, varnames, freevars, cellvars
+# and exception table. Names and text constants view text the code's owner
+# keeps alive (the source or an interned-identifier pool), as `co_names` views
+# the interpreter's string table.
+
+import ritzlib.float { format_f64 }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+# The widest argument the wordcode can hold: one byte in the instruction and
+# two EXTENDED_ARG bytes above it.
+pub const MAX_ARG: i64 = 0xFFFFFF
+
+# EXTENDED_ARG units a jump always carries, so `patch_jump` never resizes it.
+const JUMP_PREFIX_SLOTS: i64 = 2
+
+# A code unit packs two bytes: the opcode in the low one, the argument high.
+const BYTE_MASK: i64 = 0xFF
+const TWO_BYTE_MASK: i64 = 0xFFFF
+const BYTE_BITS: i64 = 8
+const TWO_BYTE_BITS: i64 = 16
+
+# An opcode this module names. The numbering is rythoz's own, never CPython's.
+pub enum Opcode: u8
+    Nop = 0
+    PopTop = 1
+    PushNull = 2
+    LoadConst = 3
+    LoadName = 4
+    StoreName = 5
+    LoadFast = 6
+    StoreFast = 7
+    LoadGlobal = 8
+    StoreGlobal = 9
+    LoadAttr = 10
+    StoreAttr = 11
+    BinaryOp = 12
+    CompareOp = 13
+    Jump = 14
+    JumpIfFalse = 15
+    JumpIfTrue = 16
+    Call = 17
+    Return = 18
+    ForIter = 19
+    UnpackSequence = 20
+    ExtendedArg = 21
+
+# Inline-cache units reserved after one instruction of a family.
+struct CacheSpec
+    opcode: Opcode
+    slots: i64
+
+const CACHE_SPECS: [8]CacheSpec = [
+    CacheSpec { opcode: Opcode.LoadGlobal, slots: 5 },
+    CacheSpec { opcode: Opcode.LoadAttr, slots: 4 },
+    CacheSpec { opcode: Opcode.StoreAttr, slots: 4 },
+    CacheSpec { opcode: Opcode.BinaryOp, slots: 1 },
+    CacheSpec { opcode: Opcode.CompareOp, slots: 1 },
+    CacheSpec { opcode: Opcode.Call, slots: 3 },
+    CacheSpec { opcode: Opcode.ForIter, slots: 1 },
+    CacheSpec { opcode: Opcode.UnpackSequence, slots: 1 }
+]
+
+impl Opcode
+    # The name `dis` prints for this instruction.
+    pub fn name(self: Opcode) -> StrView
+        match self
+            Nop => "NOP"
+            PopTop => "POP_TOP"
+            PushNull => "PUSH_NULL"
+            LoadConst => "LOAD_CONST"
+            LoadName => "LOAD_NAME"
+            StoreName => "STORE_NAME"
+            LoadFast => "LOAD_FAST"
+            StoreFast => "STORE_FAST"
+            LoadGlobal => "LOAD_GLOBAL"
+            StoreGlobal => "STORE_GLOBAL"
+            LoadAttr => "LOAD_ATTR"
+            StoreAttr => "STORE_ATTR"
+            BinaryOp => "BINARY_OP"
+            CompareOp => "COMPARE_OP"
+            Jump => "JUMP"
+            JumpIfFalse => "JUMP_IF_FALSE"
+            JumpIfTrue => "JUMP_IF_TRUE"
+            Call => "CALL"
+            Return => "RETURN_VALUE"
+            ForIter => "FOR_ITER"
+            UnpackSequence => "UNPACK_SEQUENCE"
+            ExtendedArg => "EXTENDED_ARG"
+
+    # The inline-cache units an instruction of this opcode reserves; zero when
+    # its family is not specialised.
+    pub fn cache_slots(self: Opcode) -> i64
+        for spec in CACHE_SPECS
+            if spec.opcode == self
+                return spec.slots
+        0
+
+    # True when this opcode's argument is a code-unit target.
+    fn is_jump(self: Opcode) -> bool
+        match self
+            Jump => true
+            JumpIfFalse => true
+            JumpIfTrue => true
+            _ => false
+
+# One constant a code object refers to by index. Text views the text the
+# code's owner keeps alive.
+pub enum Constant
+    None
+    True
+    False
+    Int(i64)
+    Float(f64)
+    Text(StrView)
+
+# The wordcode unit for `op` with the one-byte argument `arg`.
+pub fn word_pack(op: Opcode, arg: u8) -> u16
+    ((op as u8) as u16) | ((arg as u16) << (BYTE_BITS as u16))
+
+# The opcode in a word's low byte, or None when it names none this module has.
+pub fn word_opcode(word: u16) -> Option<Opcode>
+    Opcode.from((word & (BYTE_MASK as u16)) as u8)
+
+# The argument in a word's high byte.
+pub fn word_arg(word: u16) -> u8
+    (word >> (BYTE_BITS as u16)) as u8
+
+# The EXTENDED_ARG unit carrying `shifted`, the argument shifted down to the
+# byte this unit holds.
+fn extended_unit(shifted: i64) -> u16
+    word_pack(Opcode.ExtendedArg, (shifted & BYTE_MASK) as u8)
+
+# One decoded instruction and the span it occupies in the code array.
+pub struct Instruction
+    opcode: Opcode
+    arg: i64        # the argument with any EXTENDED_ARG bytes folded in
+    offset: i64     # the first code unit of the instruction, prefix included
+    width: i64      # prefix units, the opcode unit, and its cache units
+
+# Why a code array could not be built or patched.
+pub enum BytecodeError
+    ArgTooWide(i64)                 # needs more than MAX_ARG
+    NotAnInstruction(i64)           # the offset is not an instruction start
+    NotAJump(i64)                   # the instruction there is not a jump
+    TargetOutOfRange(i64)           # the target is outside the code
+    TargetInsideInstruction(i64)    # the target is not an instruction start
+    BadExceptionRange(i64, i64)     # the range is empty, reversed or not boundaries
+
+# One zero-cost-exception range: while the offset is in `start..end`, a raise
+# jumps to `target` with the value stack cut to `depth`.
+pub struct ExceptionEntry
+    start: i64
+    end: i64
+    target: i64
+    depth: i64
+    push_lasti: bool
+
+# The code array of one function, with the constants and names its operands
+# index, and the ranges of its exception table.
+pub struct Code
+    code: Vec<u16>
+    constants: Vec<Constant>
+    names: Vec<StrView>
+    varnames: Vec<StrView>
+    freevars: Vec<StrView>
+    cellvars: Vec<StrView>
+    exception_table: Vec<ExceptionEntry>
+
+# An empty code object.
+pub fn code_new() -> Code
+    Code {
+        code: vec_new<u16>(),
+        constants: vec_new<Constant>(),
+        names: vec_new<StrView>(),
+        varnames: vec_new<StrView>(),
+        freevars: vec_new<StrView>(),
+        cellvars: vec_new<StrView>(),
+        exception_table: vec_new<ExceptionEntry>(),
+    }
+
+impl Code
+    # The number of code units.
+    pub fn len(self: @Code) -> i64
+        self.code.len()
+
+    # The code unit at `idx`, or None outside the array.
+    pub fn word_at(self: @Code, idx: i64) -> Option<u16>
+        if idx < 0 or idx >= self.code.len()
+            return None
+        Some(self.code.get(idx))
+
+    # Append `op` with `arg`, reserving its cache units, and return the offset
+    # of its first unit. A jump is written in the widest form so it can be
+    # patched in place; every other instruction uses the fewest
+    # EXTENDED_ARG units its argument needs. Err when `arg` exceeds MAX_ARG.
+    pub fn push(self: @&Code, op: Opcode, arg: i64) -> Result<i64, BytecodeError>
+        if arg < 0 or arg > MAX_ARG
+            return Err(BytecodeError.ArgTooWide(arg))
+        let start: i64 = self.code.len()
+        if op.is_jump()
+            self.code.push(extended_unit(arg >> TWO_BYTE_BITS))
+            self.code.push(extended_unit(arg >> BYTE_BITS))
+            self.code.push(word_pack(op, (arg & BYTE_MASK) as u8))
+        else
+            if arg > TWO_BYTE_MASK
+                self.code.push(extended_unit(arg >> TWO_BYTE_BITS))
+                self.code.push(extended_unit(arg >> BYTE_BITS))
+            else if arg > BYTE_MASK
+                self.code.push(extended_unit(arg >> BYTE_BITS))
+            self.code.push(word_pack(op, (arg & BYTE_MASK) as u8))
+        for _ in 0..op.cache_slots()
+            self.code.push(0)
+        Ok(start)
+
+    # Add a constant and return its index.
+    pub fn add_constant(self: @&Code, value: Constant) -> i64
+        self.constants.push(value)
+        self.constants.len() - 1
+
+    # Add a name (LOAD_NAME, LOAD_ATTR, ... operand) and return its index.
+    pub fn add_name(self: @&Code, name: StrView) -> i64
+        self.names.push(name)
+        self.names.len() - 1
+
+    # Add a local variable name and return its index.
+    pub fn add_varname(self: @&Code, name: StrView) -> i64
+        self.varnames.push(name)
+        self.varnames.len() - 1
+
+    # Add a free variable name and return its index.
+    pub fn add_freevar(self: @&Code, name: StrView) -> i64
+        self.freevars.push(name)
+        self.freevars.len() - 1
+
+    # Add a cell variable name and return its index.
+    pub fn add_cellvar(self: @&Code, name: StrView) -> i64
+        self.cellvars.push(name)
+        self.cellvars.len() - 1
+
+    # Decode the instruction that starts at `offset`. None when the offset is
+    # outside the code, names no opcode, or carries more EXTENDED_ARG units
+    # than an argument can use.
+    pub fn instruction_at(self: @Code, offset: i64) -> Option<Instruction>
+        if offset < 0 or offset >= self.code.len()
+            return None
+        var acc: i64 = 0
+        var at: i64 = offset
+        var prefixes: i64 = 0
+        loop
+            if at >= self.code.len()
+                return None
+            let op: Opcode = match word_opcode(self.code.get(at))
+                Some(o) => o
+                None => return None
+            if op != Opcode.ExtendedArg
+                let arg: i64 = (acc << BYTE_BITS) | (word_arg(self.code.get(at)) as i64)
+                let width: i64 = (at - offset) + 1 + op.cache_slots()
+                return Some(Instruction { opcode: op, arg: arg, offset: offset, width: width })
+            if prefixes == JUMP_PREFIX_SLOTS
+                return None
+            acc = (acc << BYTE_BITS) | (word_arg(self.code.get(at)) as i64)
+            prefixes += 1
+            at += 1
+
+    # True when `index` starts an instruction or is the end of the code.
+    pub fn is_boundary(self: @Code, index: i64) -> bool
+        if index == self.code.len()
+            return true
+        if index < 0 or index > self.code.len()
+            return false
+        var at: i64 = 0
+        while at < self.code.len()
+            if at == index
+                return true
+            let ins: Instruction = match self.instruction_at(at)
+                Some(ins) => ins
+                None => return false
+            at += ins.width
+        false
+
+    # Point the jump at `at` to the instruction boundary `target` (or to the
+    # end of the code). Err when `at` is not a jump, when `target` is outside
+    # the code or inside an instruction, or when the jump was not written in
+    # `push`'s wide form.
+    pub fn patch_jump(self: @&Code, at: i64, target: i64) -> Result<(), BytecodeError>
+        let ins: Instruction = match self.instruction_at(at)
+            Some(ins) => ins
+            None => return Err(BytecodeError.NotAnInstruction(at))
+        if not self.is_boundary(at)
+            return Err(BytecodeError.NotAnInstruction(at))
+        if not ins.opcode.is_jump()
+            return Err(BytecodeError.NotAJump(at))
+        if target < 0 or target > self.code.len()
+            return Err(BytecodeError.TargetOutOfRange(target))
+        if target > MAX_ARG
+            return Err(BytecodeError.ArgTooWide(target))
+        if target != self.code.len() and not self.is_boundary(target)
+            return Err(BytecodeError.TargetInsideInstruction(target))
+        let prefixes: i64 = ins.width - 1 - ins.opcode.cache_slots()
+        if prefixes != JUMP_PREFIX_SLOTS
+            return Err(BytecodeError.NotAJump(at))
+        self.code.set(at, extended_unit(target >> TWO_BYTE_BITS))
+        self.code.set(at + 1, extended_unit(target >> BYTE_BITS))
+        self.code.set(at + 2, word_pack(ins.opcode, (target & BYTE_MASK) as u8))
+        Ok(())
+
+    # The target a jump at `at` carries, or None when `at` is not a jump.
+    pub fn jump_target(self: @Code, at: i64) -> Option<i64>
+        let ins: Instruction = match self.instruction_at(at)
+            Some(ins) => ins
+            None => return None
+        if not self.is_boundary(at) or not ins.opcode.is_jump()
+            return None
+        Some(ins.arg)
+
+    # Add an exception range, which must name instruction boundaries and be
+    # added after the code it covers, in ascending `start` order.
+    pub fn add_exception(self: @&Code, entry: ExceptionEntry) -> Result<(), BytecodeError>
+        if entry.start < 0 or entry.start >= entry.end or entry.end > self.code.len()
+            return Err(BytecodeError.BadExceptionRange(entry.start, entry.end))
+        if not self.is_boundary(entry.start) or not self.is_boundary(entry.end)
+            return Err(BytecodeError.BadExceptionRange(entry.start, entry.end))
+        if entry.target < 0 or entry.target > self.code.len()
+            return Err(BytecodeError.TargetOutOfRange(entry.target))
+        if entry.target != self.code.len() and not self.is_boundary(entry.target)
+            return Err(BytecodeError.TargetInsideInstruction(entry.target))
+        if self.exception_table.len() > 0
+            let last: ExceptionEntry = self.exception_table.get(self.exception_table.len() - 1)
+            if entry.start < last.start
+                return Err(BytecodeError.BadExceptionRange(entry.start, entry.end))
+        self.exception_table.push(entry)
+        Ok(())
+
+    # The constants and names an operand indexes, or None past the end.
+    fn constant(self: @Code, idx: i64) -> Option<Constant>
+        if idx < 0 or idx >= self.constants.len()
+            return None
+        Some(self.constants.get(idx))
+
+    fn name(self: @Code, idx: i64) -> Option<StrView>
+        if idx < 0 or idx >= self.names.len()
+            return None
+        Some(self.names.get(idx))
+
+    fn varname(self: @Code, idx: i64) -> Option<StrView>
+        if idx < 0 or idx >= self.varnames.len()
+            return None
+        Some(self.varnames.get(idx))
+
+    # The instruction stream as `dis` prints it: one line per instruction, at
+    # its code-unit offset, with the resolved constant, name, local or jump
+    # target. Cache units are part of their instruction and never a line.
+    pub fn disassemble(self: @Code) -> String
+        var out: String = string_new()
+        var at: i64 = 0
+        while at < self.code.len()
+            match self.instruction_at(at)
+                Some(ins) =>
+                    format_into(@&out, "{ins.offset} {ins.opcode.name()}")
+                    self.push_operand(@&out, ins)
+                    out.push('\n')
+                    at += ins.width
+                None =>
+                    format_into(@&out, "{at} <bad opcode>\n")
+                    at += 1
+        out
+
+    fn push_operand(self: @Code, out: @&String, ins: Instruction)
+        match ins.opcode
+            LoadConst =>
+                format_into(out, " {ins.arg}")
+                match self.constant(ins.arg)
+                    Some(c) =>
+                        format_into(out, " (")
+                        push_constant(out, c)
+                        format_into(out, ")")
+                    None => pass
+            LoadName | StoreName | LoadGlobal | StoreGlobal | LoadAttr | StoreAttr =>
+                format_into(out, " {ins.arg}")
+                match self.name(ins.arg)
+                    Some(n) =>
+                        format_into(out, " (")
+                        format_into(out, "{n}")
+                        format_into(out, ")")
+                    None => pass
+            LoadFast | StoreFast =>
+                format_into(out, " {ins.arg}")
+                match self.varname(ins.arg)
+                    Some(n) =>
+                        format_into(out, " (")
+                        format_into(out, "{n}")
+                        format_into(out, ")")
+                    None => pass
+            Jump | JumpIfFalse | JumpIfTrue =>
+                format_into(out, " {ins.arg} (to {ins.arg})")
+            Nop | PopTop | PushNull | Return => pass
+            BinaryOp | CompareOp | Call | ForIter | UnpackSequence | ExtendedArg =>
+                format_into(out, " {ins.arg}")
+
+# Append a constant the way `dis` shows it in an argument list.
+fn push_constant(out: @&String, value: Constant)
+    match value
+        Constant.None => format_into(out, "None")
+        True => format_into(out, "True")
+        False => format_into(out, "False")
+        Int(n) => format_into(out, "{n}")
+        Float(f) =>
+            let text: String = format_f64(f)
+            out.push_str(text.as_view())
+            pass
+        Text(s) =>
+            format_into(out, "\"")
+            format_into(out, "{s}")
+            format_into(out, "\"")
