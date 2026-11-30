@@ -8,7 +8,7 @@
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
-import ritzlib.string { String }
+import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
 import ritzunit.snapshot_assert
 
@@ -35,6 +35,13 @@ fn two(ast: @&Ast, first: NodeId, second: NodeId) -> Seq
     var items: [2]NodeId
     items[0] = first
     items[1] = second
+    ast.seq(@items)
+
+fn three(ast: @&Ast, first: NodeId, second: NodeId, third: NodeId) -> Seq
+    var items: [3]NodeId
+    items[0] = first
+    items[1] = second
+    items[2] = third
     ast.seq(@items)
 
 fn name_node(ast: @&Ast, text: StrView, ctx: ExprCtx) -> NodeId
@@ -94,6 +101,50 @@ fn closure_module(ast: @&Ast, read: StrView) -> NodeId
     let outer: NodeId = function_of(ast, "f", outer_body)
     module_with(ast, outer)
 
+# `n = 0; xs = [n for n in data]`: a comprehension binding the same name as
+# the statement before it, so isolation is observable.
+struct ComprehensionStatements
+    bind_n: NodeId
+    bind_xs: NodeId
+
+fn comprehension_statements(ast: @&Ast) -> ComprehensionStatements
+    let zero: NodeId = int_node(ast, "0")
+    let bind_n: NodeId = assign(ast, "n", zero)
+    let elt: NodeId = name_node(ast, "n", ExprCtx.Load)
+    let target: NodeId = name_node(ast, "n", ExprCtx.Store)
+    let iterable: NodeId = name_node(ast, "data", ExprCtx.Load)
+    let generator: NodeId = ast.add(Node.Generator {
+        target: target, iter: iterable, ifs: empty_seq(ast), is_async: false
+    })
+    let comp: NodeId = ast.add(Node.ListComp {
+        elt: elt, generators: one(ast, generator)
+    })
+    ComprehensionStatements { bind_n: bind_n, bind_xs: assign(ast, "xs", comp) }
+
+fn module_with_a_comprehension(ast: @&Ast) -> NodeId
+    let statements: ComprehensionStatements = comprehension_statements(ast)
+    let body: Seq = two(ast, statements.bind_n, statements.bind_xs)
+    ast.add(Node.Module(body))
+
+# `def f(): n = 0; xs = [n for n in data]; return n`
+fn function_with_a_comprehension(ast: @&Ast) -> NodeId
+    let statements: ComprehensionStatements = comprehension_statements(ast)
+    let returned: NodeId = return_name(ast, "n")
+    let body: Seq = three(ast, statements.bind_n, statements.bind_xs, returned)
+    module_with(ast, function_of(ast, "f", body))
+
+# `class C: n = 0; xs = [n for n in data]`
+fn class_with_a_comprehension(ast: @&Ast) -> NodeId
+    let statements: ComprehensionStatements = comprehension_statements(ast)
+    let class_node: NodeId = ast.add(Node.ClassDef {
+        name: ast.intern("C"),
+        bases: empty_seq(ast),
+        keywords: empty_seq(ast),
+        body: two(ast, statements.bind_n, statements.bind_xs),
+        decorators: empty_seq(ast)
+    })
+    module_with(ast, class_node)
+
 # The symbol table of the tree at `root`, or fails the test.
 [[test_helper]]
 fn table_for(ast: @&Ast, root: NodeId) -> SymTable
@@ -124,6 +175,17 @@ fn spells(ast: @Ast, id: TextId, want: StrView) -> bool
 fn describes(ast: @Ast, error: CompileError, want: StrView)
     let message: String = error.describe(ast)
     assert message.as_view().eq(want), "the error message"
+
+# How many times `needle` occurs in `text`.
+fn count_occurrences(text: StrView, needle: StrView) -> i64
+    var count: i64 = 0
+    var rest: StrView = text
+    loop
+        let at: i64 = rest.find(needle)
+        if at >= rest.len
+            return count
+        count += 1
+        rest = rest.skip(at + needle.len)
 
 # ---- the snapshots --------------------------------------------------------
 
@@ -174,6 +236,58 @@ fn test_compiled_module_lists_nested_blocks_in_completion_order() -> i32
             assert module.nested_at(-1).is_none(), "before the start"
         Err(_) =>
             assert false, "the closure compiles"
+    0
+
+# ---- comprehension isolation (PEP 709) -------------------------------------
+
+# The rendered module of `root`, or fails the test.
+[[test_helper]]
+fn rendered_module(ast: @&Ast, root: NodeId) -> String
+    var table: SymTable = table_for(ast, root)
+    match compile(ast, @&table, root)
+        Ok(module) => module.render()
+        Err(_) =>
+            assert false, "the module compiles"
+            string_new()
+
+[[test]]
+fn test_compile_isolates_a_module_comprehension_variable() -> i32
+    var ast: Ast = Ast.new()
+    let root: NodeId = module_with_a_comprehension(@&ast)
+    let text: String = rendered_module(@&ast, root)
+    let shown: StrView = text.as_view()
+    assert shown.contains("varnames: n"), "the loop variable has its own fast slot"
+    assert shown.contains("LOAD_FAST_AND_CLEAR 0 (n)"), "the old value is saved"
+    assert count_occurrences(shown, "STORE_FAST 0 (n)") == 3, "the loop store and both restores"
+    let stored: i64 = count_occurrences(shown, "STORE_NAME 0 (n)")
+    assert stored == 1, "only the assignment writes the outer name"
+    assert shown.contains("exception "), "the exception path restores too"
+    0
+
+[[test]]
+fn test_compile_isolates_a_function_comprehension_variable() -> i32
+    var ast: Ast = Ast.new()
+    let root: NodeId = function_with_a_comprehension(@&ast)
+    let text: String = rendered_module(@&ast, root)
+    let shown: StrView = text.as_view()
+    assert shown.contains("LOAD_FAST_AND_CLEAR 0 (n)"), "the old value is saved"
+    let stored: i64 = count_occurrences(shown, "STORE_FAST 0 (n)")
+    assert stored == 4, "the assignment, the loop store and both restores"
+    assert shown.contains("exception "), "the exception path restores too"
+    0
+
+[[test]]
+fn test_compile_isolates_a_class_comprehension_variable() -> i32
+    var ast: Ast = Ast.new()
+    let root: NodeId = class_with_a_comprehension(@&ast)
+    let text: String = rendered_module(@&ast, root)
+    let shown: StrView = text.as_view()
+    assert shown.contains("varnames: n"), "the loop variable has its own fast slot"
+    assert shown.contains("LOAD_FAST_AND_CLEAR 0 (n)"), "the old value is saved"
+    assert count_occurrences(shown, "STORE_FAST 0 (n)") == 3, "the loop store and both restores"
+    let stored: i64 = count_occurrences(shown, "STORE_NAME 0 (n)")
+    assert stored == 1, "only the assignment writes the class name"
+    assert shown.contains("exception "), "the exception path restores too"
     0
 
 # ---- the errors -----------------------------------------------------------
