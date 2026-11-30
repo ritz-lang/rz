@@ -1,0 +1,737 @@
+# test/test_symtable.ritz - symbol tables, checked against CPython's own.
+#
+# The fixture programs under test/ast/fixtures are rebuilt into ASTs by
+# test/support/ast_fixtures.ritz (generated from the same sources) and
+# analysed here. Each result must equal the golden table under
+# test/ast/goldens, which tools/gen_ast_data.py writes from the pinned
+# CPython 3.15.2's `symtable`. The unit tests below then pin the API, the
+# closure and comprehension rules, and every failure the analyser can report.
+
+import ritzlib.fs { read_file }
+import ritzlib.io { prints }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+
+import lib.ast { Ast, BinaryOp, CompareOp, ExprCtx, Literal, MAX_NEST_DEPTH,
+                 Node, NodeId, Seq, TextId, UnaryOp, node_id }
+import lib.symtable { BindingScope, DeclConflict, ScopeId, ScopeKind, SymError,
+                      SymTable, analyze }
+
+import support.ast_fixtures { build, fixture_count, fixture_name }
+
+const GOLDEN_DIR: StrView = "test/ast/goldens/"
+
+# ---- small AST builders the failure tests share ---------------------------
+
+fn empty_seq(ast: @&Ast) -> Seq
+    var none: Vec<NodeId> = vec_new<NodeId>()
+    ast.seq(@none)
+
+fn name_node(ast: @&Ast, text: StrView, ctx: ExprCtx) -> NodeId
+    ast.add(Node.Name { id: ast.intern(text), ctx: ctx })
+
+fn int_node(ast: @&Ast, value: StrView) -> NodeId
+    ast.add(Node.Constant(Literal.Int(ast.intern(value))))
+
+fn empty_arguments(ast: @&Ast) -> NodeId
+    ast.add(Node.Arguments {
+        posonlyargs: empty_seq(ast),
+        args: empty_seq(ast),
+        vararg: empty_seq(ast),
+        kwonlyargs: empty_seq(ast),
+        kw_defaults: empty_seq(ast),
+        kwarg: empty_seq(ast),
+        defaults: empty_seq(ast)
+    })
+
+fn module_of(ast: @&Ast, body: [NodeId]) -> NodeId
+    ast.add(Node.Module(ast.seq(body)))
+
+fn function_of(ast: @&Ast, text: StrView, body: [NodeId]) -> NodeId
+    ast.add(Node.FunctionDef {
+        name: ast.intern(text),
+        args: empty_arguments(ast),
+        body: ast.seq(body),
+        decorators: empty_seq(ast),
+        is_async: false
+    })
+
+fn function_with_param(ast: @&Ast, text: StrView, parameter: StrView, body: [NodeId]) -> NodeId
+    let arg: NodeId = ast.add(Node.Arg { name: ast.intern(parameter) })
+    var args: [1]NodeId
+    args[0] = arg
+    let arguments: NodeId = ast.add(Node.Arguments {
+        posonlyargs: empty_seq(ast),
+        args: ast.seq(@args),
+        vararg: empty_seq(ast),
+        kwonlyargs: empty_seq(ast),
+        kw_defaults: empty_seq(ast),
+        kwarg: empty_seq(ast),
+        defaults: empty_seq(ast)
+    })
+    ast.add(Node.FunctionDef {
+        name: ast.intern(text),
+        args: arguments,
+        body: ast.seq(body),
+        decorators: empty_seq(ast),
+        is_async: false
+    })
+
+fn global_decl(ast: @&Ast, text: StrView) -> NodeId
+    var ids: [1]TextId
+    ids[0] = ast.intern(text)
+    ast.add(Node.Global { names: ast.text_seq(@ids) })
+
+fn nonlocal_decl(ast: @&Ast, text: StrView) -> NodeId
+    var ids: [1]TextId
+    ids[0] = ast.intern(text)
+    ast.add(Node.Nonlocal { names: ast.text_seq(@ids) })
+
+# ---- the golden comparison ------------------------------------------------
+
+[[test_helper]]
+fn check_fixture(at: i64)
+    var ast: Ast = Ast.new()
+    let root: NodeId = build(@&ast, at)
+    let at_name: StrView = fixture_name(at)
+    match ast.validate(root)
+        Ok(_) => pass
+        Err(broken) =>
+            let message: String = broken.describe()
+            let reason: StrView = message.as_view()
+            print("fixture {at_name} is malformed: {reason}\n")
+            assert false, "the fixture tree is well formed"
+
+    var path: String = string_from(GOLDEN_DIR)
+    path.push_str(at_name)
+    path.push_str(".symtable")
+    var golden: String = string_from("")
+    match read_file(path.as_view())
+        Ok(text) => golden = text
+        Err(_) =>
+            print("missing symtable golden for {at_name}\n")
+            assert false, "the fixture golden is readable"
+
+    match analyze(@&ast, root)
+        Ok(table) =>
+            let rendered: String = table.render(@ast)
+            if not rendered.as_view().eq(golden.as_view())
+                print("symtable mismatch\nfixture: {at_name}\ngot:\n")
+                prints(rendered.as_view())
+                print("\n")
+                assert false, "the fixture matches CPython's symbol table"
+        Err(e) =>
+            let message: String = e.describe(@ast)
+            let reason: StrView = message.as_view()
+            print("analysis failed for {at_name}: {reason}\n")
+            assert false, "the fixture analyses"
+
+[[test_helper]]
+fn describes(ast: @Ast, error: SymError, want: StrView)
+    let message: String = error.describe(ast)
+    assert message.as_view().eq(want), "the error message"
+
+[[test]]
+fn test_fixtures_match_cpython_symtable_goldens() -> i32
+    for i in 0..fixture_count()
+        check_fixture(i)
+    assert fixture_count() >= 5, "the checked-in fixture set is present"
+    0
+
+# ---- the scope tree and its bindings --------------------------------------
+
+[[test_helper]]
+fn child_named(table: @SymTable, ast: @Ast, parent: ScopeId, want: StrView,
+               kind: ScopeKind) -> Option<ScopeId>
+    for id in table.scope(parent).unwrap_or(table.scope(table.root()).unwrap()).children()
+        let scope = table.scope(id).unwrap_or(table.scope(table.root()).unwrap())
+        let named: bool = match scope.name()
+            Some(name) => ast.text(name).unwrap_or("").eq(want)
+            None => false
+        if scope.kind() == kind and named
+            return Some(id)
+    None
+
+[[test]]
+fn test_closure_bindings_become_cells_and_free_variables() -> i32
+    var ast: Ast = Ast.new()
+    let root: NodeId = build(@&ast, fixture_index("closures"))
+    let table: SymTable = match analyze(@&ast, root)
+        Ok(t) => t
+        Err(_) =>
+            assert false, "closures analyses"
+            analyze(@&ast, root).unwrap()
+
+    let outer: ScopeId = match child_named(@table, @ast, table.root(), "outer", ScopeKind.Function)
+        Some(id) => id
+        None =>
+            assert false, "outer is a function block"
+            table.root()
+    let outer_scope = table.scope(outer).unwrap()
+    let a: TextId = ast.intern("a")
+    let total: TextId = ast.intern("total")
+    let a_symbol = outer_scope.find(a).unwrap()
+    assert a_symbol.is_local(), "a is local to outer"
+    assert a_symbol.is_cell(), "a is a cell: inner captures it"
+    assert a_symbol.is_parameter(), "a is a parameter"
+    let outer_name: TextId = ast.intern("outer")
+    let outer_symbol = table.scope(table.root()).unwrap().find(outer_name).unwrap()
+    assert outer_symbol.is_namespace(), "outer names a namespace"
+    let total_symbol = outer_scope.find(total).unwrap()
+    assert total_symbol.is_cell(), "total is a cell: inner declares it nonlocal"
+
+    let inner: ScopeId = match child_named(@table, @ast, outer, "inner", ScopeKind.Function)
+        Some(id) => id
+        None =>
+            assert false, "inner is a function block"
+            outer
+    let inner_scope = table.scope(inner).unwrap()
+    let inner_total = inner_scope.find(total).unwrap()
+    assert inner_total.is_free(), "inner sees total as free"
+    assert inner_total.is_nonlocal(), "inner declared it nonlocal"
+
+    match table.scope(inner).unwrap().parent()
+        Some(parent) =>
+            assert parent.index() == outer.index(), "inner's parent is outer"
+        None =>
+            assert false, "inner has a parent"
+    assert outer_scope.symbols().len > 0, "the block exposes its symbols"
+
+    match child_named(@table, @ast, outer, "<lambda>", ScopeKind.Lambda)
+        Some(_) => pass
+        None =>
+            assert false, "the lambda has its own block"
+
+    let counter: TextId = ast.intern("counter")
+    let bump: ScopeId = match child_named(@table, @ast, outer, "bump", ScopeKind.Function)
+        Some(id) => id
+        None =>
+            assert false, "bump is a function block"
+            outer
+    let bump_counter = table.scope(bump).unwrap().find(counter).unwrap()
+    assert bump_counter.is_global(), "bump declares counter global"
+    assert bump_counter.is_assigned(), "and assigns it"
+    0
+
+[[test]]
+fn test_class_scope_needs_the_dunder_class_closure() -> i32
+    var ast: Ast = Ast.new()
+    let root: NodeId = build(@&ast, fixture_index("class_scope"))
+    let table: SymTable = match analyze(@&ast, root)
+        Ok(t) => t
+        Err(_) =>
+            assert false, "class_scope analyses"
+            analyze(@&ast, root).unwrap()
+    let point: ScopeId = match child_named(@table, @ast, table.root(), "Point", ScopeKind.Class)
+        Some(id) => id
+        None =>
+            assert false, "Point is a class block"
+            table.root()
+    let point_scope = table.scope(point).unwrap()
+    assert point_scope.needs_class_closure(), "a method uses super()"
+
+    let move: ScopeId = match child_named(@table, @ast, point, "move", ScopeKind.Function)
+        Some(id) => id
+        None =>
+            assert false, "move is a function block"
+            point
+    let class_cell: TextId = ast.intern("__class__")
+    let class_symbol = table.scope(move).unwrap().find(class_cell).unwrap()
+    assert class_symbol.is_free(), "move sees __class__ as free"
+
+    let kind: TextId = ast.intern("kind")
+    let kind_symbol = point_scope.find(kind).unwrap()
+    assert kind_symbol.is_local(), "kind is a class local"
+    assert not kind_symbol.is_referenced(), "no method reads the class local"
+
+    match child_named(@table, @ast, point, "Inner", ScopeKind.Class)
+        Some(_) => pass
+        None =>
+            assert false, "the nested class is a class block"
+
+    let scoped: ScopeId = match child_named(
+        @table, @ast, table.root(), "scoped", ScopeKind.Function)
+        Some(id) => id
+        None =>
+            assert false, "scoped is a function block"
+            table.root()
+    let inner_class: ScopeId = match child_named(@table, @ast, scoped, "Inner", ScopeKind.Class)
+        Some(id) => id
+        None =>
+            assert false, "scoped's Inner is a class block"
+            scoped
+    let scoped_x: TextId = ast.intern("x")
+    let class_x = table.scope(inner_class).unwrap().find(scoped_x).unwrap()
+    assert class_x.is_free_class(), "method names scoped's x, not the class local"
+    0
+
+[[test]]
+fn test_comprehensions_inline_but_generators_do_not() -> i32
+    var ast: Ast = Ast.new()
+    let root: NodeId = build(@&ast, fixture_index("comprehensions"))
+    let table: SymTable = match analyze(@&ast, root)
+        Ok(t) => t
+        Err(_) =>
+            assert false, "comprehensions analyses"
+            analyze(@&ast, root).unwrap()
+
+    var comprehensions: i64 = 0
+    for id in table.scope(table.root()).unwrap().children()
+        if table.scope(id).unwrap().kind() == ScopeKind.Comprehension
+            comprehensions += 1
+    assert comprehensions == 1, "only the generator expression keeps a block"
+    let genexpr: ScopeId = match child_named(
+        @table, @ast, table.root(), "<genexpr>", ScopeKind.Comprehension)
+        Some(id) => id
+        None =>
+            assert false, "the generator expression is a block"
+            table.root()
+    assert table.scope(genexpr).unwrap().is_generator(), "and it is a generator"
+    assert table.arena_len() > 2, "the inlined blocks still occupy the arena"
+
+    let i: TextId = ast.intern("i")
+    let i_symbol = table.scope(table.root()).unwrap().find(i).unwrap()
+    assert i_symbol.is_comp_iter(), "the inlined loop variable is marked"
+    let n: TextId = ast.intern("n")
+    let scaled: ScopeId = match child_named(
+        @table, @ast, table.root(), "scaled", ScopeKind.Function)
+        Some(id) => id
+        None =>
+            assert false, "scaled is a function block"
+            table.root()
+    let n_symbol = table.scope(scaled).unwrap().find(n).unwrap()
+    assert n_symbol.resolution() == BindingScope.Local, "scaled's n resolves local"
+    let w: TextId = ast.intern("w")
+    let walrus: ScopeId = match child_named(
+        @table, @ast, table.root(), "walrus", ScopeKind.Function)
+        Some(id) => id
+        None =>
+            assert false, "walrus is a function block"
+            table.root()
+    let w_symbol = table.scope(walrus).unwrap().find(w).unwrap()
+    assert w_symbol.is_assigned(), "the walrus target binds in the function"
+    assert not w_symbol.is_comp_iter(), "and is not a loop variable"
+
+    var captured_ast: Ast = Ast.new()
+    let captured_root: NodeId = build(@&captured_ast, fixture_index("captured"))
+    let captured: SymTable = match analyze(@&captured_ast, captured_root)
+        Ok(t) => t
+        Err(_) =>
+            assert false, "captured analyses"
+            analyze(@&captured_ast, captured_root).unwrap()
+    let capture: ScopeId = match child_named(
+        @captured, @captured_ast, captured.root(), "capture", ScopeKind.Function)
+        Some(id) => id
+        None =>
+            assert false, "capture is a function block"
+            captured.root()
+    let captured_x: TextId = captured_ast.intern("x")
+    let x_symbol = captured.scope(capture).unwrap().find(captured_x).unwrap()
+    assert x_symbol.is_comp_cell(), "the captured loop variable is a comp cell"
+    0
+
+# ---- failure paths --------------------------------------------------------
+
+[[test]]
+fn test_analyze_rejects_nonlocal_at_module_level() -> i32
+    var ast: Ast = Ast.new()
+    let target: TextId = ast.intern("x")
+    let nonlocal_node: NodeId = nonlocal_decl(@&ast, "x")
+    var body: [1]NodeId
+    body[0] = nonlocal_node
+    let root: NodeId = module_of(@&ast, @body)
+    match analyze(@&ast, root)
+        Ok(_) =>
+            assert false, "nonlocal at module level is rejected"
+        Err(e) =>
+            match e
+                NonlocalAtModule(name) =>
+                    assert name.index() == target.index(), "names x"
+                _ =>
+                    assert false, "NonlocalAtModule"
+    0
+
+[[test]]
+fn test_analyze_rejects_nonlocal_without_a_binding() -> i32
+    var ast: Ast = Ast.new()
+    let target: TextId = ast.intern("x")
+    let nonlocal_node: NodeId = nonlocal_decl(@&ast, "x")
+    var body: [1]NodeId
+    body[0] = nonlocal_node
+    let function: NodeId = function_of(@&ast, "f", @body)
+    var top: [1]NodeId
+    top[0] = function
+    let root: NodeId = module_of(@&ast, @top)
+    match analyze(@&ast, root)
+        Ok(_) =>
+            assert false, "a nonlocal without a binding is rejected"
+        Err(e) =>
+            match e
+                NoBindingForNonlocal(name) =>
+                    assert name.index() == target.index(), "names x"
+                _ =>
+                    assert false, "NoBindingForNonlocal"
+    0
+
+[[test]]
+fn test_analyze_rejects_global_after_use() -> i32
+    var ast: Ast = Ast.new()
+    let use: NodeId = name_node(@&ast, "x", ExprCtx.Load)
+    let expr: NodeId = ast.add(Node.ExprStmt(use))
+    let declared: NodeId = global_decl(@&ast, "x")
+    var body: [2]NodeId
+    body[0] = expr
+    body[1] = declared
+    let function: NodeId = function_of(@&ast, "f", @body)
+    var top: [1]NodeId
+    top[0] = function
+    let root: NodeId = module_of(@&ast, @top)
+    match analyze(@&ast, root)
+        Ok(_) =>
+            assert false, "global after a use is rejected"
+        Err(e) =>
+            match e
+                DeclaredAfterUse(name, conflict) =>
+                    let matched: bool = conflict == DeclConflict.GlobalAfterUse
+                    assert matched, "the conflict is global-after-use"
+                _ =>
+                    assert false, "DeclaredAfterUse"
+    0
+
+[[test]]
+fn test_analyze_rejects_global_after_assign() -> i32
+    var ast: Ast = Ast.new()
+    let target: NodeId = name_node(@&ast, "x", ExprCtx.Store)
+    var targets: [1]NodeId
+    targets[0] = target
+    let value: NodeId = int_node(@&ast, "1")
+    let assigned: NodeId = ast.add(Node.Assign { targets: ast.seq(@targets), value: value })
+    let declared: NodeId = global_decl(@&ast, "x")
+    var body: [2]NodeId
+    body[0] = assigned
+    body[1] = declared
+    let function: NodeId = function_of(@&ast, "f", @body)
+    var top: [1]NodeId
+    top[0] = function
+    let root: NodeId = module_of(@&ast, @top)
+    match analyze(@&ast, root)
+        Ok(_) =>
+            assert false, "global after an assignment is rejected"
+        Err(e) =>
+            match e
+                DeclaredAfterUse(name, conflict) =>
+                    let matched: bool = conflict == DeclConflict.GlobalAfterAssign
+                    assert matched, "the conflict is global-after-assign"
+                _ =>
+                    assert false, "DeclaredAfterUse"
+    0
+
+[[test]]
+fn test_analyze_rejects_nonlocal_and_global() -> i32
+    var ast: Ast = Ast.new()
+    let global_node: NodeId = global_decl(@&ast, "x")
+    let target: TextId = ast.intern("x")
+    let nonlocal_node: NodeId = nonlocal_decl(@&ast, "x")
+    var body: [2]NodeId
+    body[0] = global_node
+    body[1] = nonlocal_node
+    let function: NodeId = function_of(@&ast, "f", @body)
+    var top: [1]NodeId
+    top[0] = function
+    let root: NodeId = module_of(@&ast, @top)
+    match analyze(@&ast, root)
+        Ok(_) =>
+            assert false, "global and nonlocal together are rejected"
+        Err(e) =>
+            match e
+                NonlocalAndGlobal(name) =>
+                    assert name.index() == target.index(), "names x"
+                _ =>
+                    assert false, "NonlocalAndGlobal"
+    0
+
+[[test]]
+fn test_analyze_rejects_a_walrus_in_a_comprehension_iterable() -> i32
+    var ast: Ast = Ast.new()
+    let target: NodeId = name_node(@&ast, "i", ExprCtx.Store)
+    let bound: NodeId = name_node(@&ast, "w", ExprCtx.Store)
+    let one: NodeId = int_node(@&ast, "1")
+    let walrus: NodeId = ast.add(Node.NamedExpr { target: bound, value: one })
+    let generator: NodeId = ast.add(Node.Generator {
+        target: target, iter: walrus, ifs: empty_seq(@&ast), is_async: false
+    })
+    var generators: [1]NodeId
+    generators[0] = generator
+    let elt: NodeId = name_node(@&ast, "i", ExprCtx.Load)
+    let comp: NodeId = ast.add(Node.ListComp { elt: elt, generators: ast.seq(@generators) })
+    let expr: NodeId = ast.add(Node.ExprStmt(comp))
+    var body: [1]NodeId
+    body[0] = expr
+    let root: NodeId = module_of(@&ast, @body)
+    match analyze(@&ast, root)
+        Ok(_) =>
+            assert false, "a walrus in a comprehension iterable is rejected"
+        Err(e) =>
+            match e
+                NamedExprInIterable => pass
+                _ =>
+                    assert false, "NamedExprInIterable"
+    0
+
+[[test]]
+fn test_analyze_rejects_a_walrus_in_a_class_comprehension() -> i32
+    var ast: Ast = Ast.new()
+    let target: NodeId = name_node(@&ast, "i", ExprCtx.Store)
+    let iterable: NodeId = name_node(@&ast, "items", ExprCtx.Load)
+    let generator: NodeId = ast.add(Node.Generator {
+        target: target, iter: iterable, ifs: empty_seq(@&ast), is_async: false
+    })
+    var generators: [1]NodeId
+    generators[0] = generator
+    let bound: NodeId = name_node(@&ast, "w", ExprCtx.Store)
+    let one: NodeId = int_node(@&ast, "1")
+    let walrus: NodeId = ast.add(Node.NamedExpr { target: bound, value: one })
+    let genexpr: NodeId = ast.add(Node.GeneratorExp {
+        elt: walrus, generators: ast.seq(@generators)
+    })
+    let expr: NodeId = ast.add(Node.ExprStmt(genexpr))
+    var body: [1]NodeId
+    body[0] = expr
+    let class_node: NodeId = ast.add(Node.ClassDef {
+        name: ast.intern("C"),
+        bases: empty_seq(@&ast),
+        keywords: empty_seq(@&ast),
+        body: ast.seq(@body),
+        decorators: empty_seq(@&ast)
+    })
+    var top: [1]NodeId
+    top[0] = class_node
+    let root: NodeId = module_of(@&ast, @top)
+    match analyze(@&ast, root)
+        Ok(_) =>
+            assert false, "a walrus in a class comprehension is rejected"
+        Err(e) =>
+            match e
+                NamedExprInClass(name) =>
+                    assert ast.text(name).unwrap_or("").eq("w"), "names w"
+                _ =>
+                    assert false, "NamedExprInClass"
+    0
+
+[[test]]
+fn test_analyze_reports_a_dangling_node() -> i32
+    var ast: Ast = Ast.new()
+    let child: NodeId = ast.add(Node.Pass)
+    var body: [1]NodeId
+    body[0] = child
+    let root: NodeId = module_of(@&ast, @body)
+    let _ = ast.free(child)
+    match analyze(@&ast, root)
+        Ok(_) =>
+            assert false, "a dangling child is rejected"
+        Err(e) =>
+            match e
+                DanglingNode(id) =>
+                    assert id.index() == child.index(), "names the child"
+                _ =>
+                    assert false, "DanglingNode"
+    0
+
+[[test]]
+fn test_analyze_reports_a_range_from_another_tree() -> i32
+    var source: Ast = Ast.new()
+    let child: NodeId = source.add(Node.Pass)
+    var items: [1]NodeId
+    items[0] = child
+    let foreign: Seq = source.seq(@items)
+
+    var ast: Ast = Ast.new()
+    let root: NodeId = ast.add(Node.Module(foreign))
+    match analyze(@&ast, root)
+        Ok(_) =>
+            assert false, "a foreign range is rejected"
+        Err(e) =>
+            match e
+                Malformed => pass
+                _ =>
+                    assert false, "Malformed"
+    0
+
+[[test]]
+fn test_analyze_rejects_a_non_module_root() -> i32
+    var ast: Ast = Ast.new()
+    let leaf: NodeId = ast.add(Node.Pass)
+    match analyze(@&ast, leaf)
+        Ok(_) =>
+            assert false, "a non-module root is rejected"
+        Err(e) =>
+            match e
+                NotAModule => pass
+                _ =>
+                    assert false, "NotAModule"
+    0
+
+[[test]]
+fn test_analyze_caps_depth_without_recursing() -> i32
+    var ast: Ast = Ast.new()
+    var leaf: NodeId = ast.add(Node.Constant(Literal.NoneLit))
+    for i in 0..(MAX_NEST_DEPTH + 1)
+        leaf = ast.add(Node.Unary { op: UnaryOp.USub, operand: leaf })
+    let expr: NodeId = ast.add(Node.ExprStmt(leaf))
+    var body: [1]NodeId
+    body[0] = expr
+    let root: NodeId = module_of(@&ast, @body)
+    match analyze(@&ast, root)
+        Ok(_) =>
+            assert false, "a tree past the nesting cap is rejected"
+        Err(e) =>
+            match e
+                DepthExceeded(limit) =>
+                    assert limit == MAX_NEST_DEPTH, "names the cap"
+                _ =>
+                    assert false, "DepthExceeded"
+    0
+
+[[test]]
+fn test_error_messages_name_the_failure() -> i32
+    var ast: Ast = Ast.new()
+    let x: TextId = ast.intern("x")
+    describes(@ast, SymError.NonlocalAtModule(x),
+              "nonlocal declaration not allowed at module level: x")
+    describes(@ast, SymError.NoBindingForNonlocal(x),
+              "no binding for nonlocal 'x' found")
+    describes(@ast, SymError.NonlocalAndGlobal(x),
+              "name 'x' is nonlocal and global")
+    describes(@ast, SymError.DeclaredAfterUse(x, DeclConflict.GlobalAfterUse),
+              "name 'x' is used prior to global declaration")
+    describes(@ast, SymError.NamedExprInClass(x),
+              "assignment expression in a class comprehension: x")
+    describes(@ast, SymError.NotAModule, "the root node is not a module")
+    describes(@ast, SymError.Malformed, "malformed arena range")
+    describes(@ast, SymError.DepthExceeded(MAX_NEST_DEPTH), "nesting exceeds 200 levels")
+    0
+
+[[test]]
+fn test_analyze_rejects_nonlocal_after_use() -> i32
+    var ast: Ast = Ast.new()
+    let use: NodeId = name_node(@&ast, "x", ExprCtx.Load)
+    let expr: NodeId = ast.add(Node.ExprStmt(use))
+    let declared: NodeId = nonlocal_decl(@&ast, "x")
+    var body: [2]NodeId
+    body[0] = expr
+    body[1] = declared
+    let function: NodeId = function_of(@&ast, "f", @body)
+    var top: [1]NodeId
+    top[0] = function
+    let root: NodeId = module_of(@&ast, @top)
+    match analyze(@&ast, root)
+        Ok(_) =>
+            assert false, "nonlocal after a use is rejected"
+        Err(e) =>
+            match e
+                DeclaredAfterUse(name, conflict) =>
+                    let matched: bool = conflict == DeclConflict.NonlocalAfterUse
+                    assert matched, "the conflict is nonlocal-after-use"
+                _ =>
+                    assert false, "DeclaredAfterUse"
+    0
+
+[[test]]
+fn test_analyze_rejects_nonlocal_after_assign() -> i32
+    var ast: Ast = Ast.new()
+    let target: NodeId = name_node(@&ast, "x", ExprCtx.Store)
+    var targets: [1]NodeId
+    targets[0] = target
+    let value: NodeId = int_node(@&ast, "1")
+    let assigned: NodeId = ast.add(Node.Assign { targets: ast.seq(@targets), value: value })
+    let declared: NodeId = nonlocal_decl(@&ast, "x")
+    var body: [2]NodeId
+    body[0] = assigned
+    body[1] = declared
+    let function: NodeId = function_of(@&ast, "f", @body)
+    var top: [1]NodeId
+    top[0] = function
+    let root: NodeId = module_of(@&ast, @top)
+    match analyze(@&ast, root)
+        Ok(_) =>
+            assert false, "nonlocal after an assignment is rejected"
+        Err(e) =>
+            match e
+                DeclaredAfterUse(name, conflict) =>
+                    let matched: bool = conflict == DeclConflict.NonlocalAfterAssign
+                    assert matched, "the conflict is nonlocal-after-assign"
+                _ =>
+                    assert false, "DeclaredAfterUse"
+    0
+
+[[test]]
+fn test_analyze_rejects_global_after_parameter() -> i32
+    var ast: Ast = Ast.new()
+    let declared: NodeId = global_decl(@&ast, "x")
+    var body: [1]NodeId
+    body[0] = declared
+    let function: NodeId = function_with_param(@&ast, "f", "x", @body)
+    var top: [1]NodeId
+    top[0] = function
+    let root: NodeId = module_of(@&ast, @top)
+    match analyze(@&ast, root)
+        Ok(_) =>
+            assert false, "global after a parameter is rejected"
+        Err(e) =>
+            match e
+                DeclaredAfterUse(name, conflict) =>
+                    let matched: bool = conflict == DeclConflict.GlobalAfterParameter
+                    assert matched, "the conflict is global-after-parameter"
+                _ =>
+                    assert false, "DeclaredAfterUse"
+    0
+
+[[test]]
+fn test_analyze_rejects_nonlocal_after_parameter() -> i32
+    var ast: Ast = Ast.new()
+    let declared: NodeId = nonlocal_decl(@&ast, "x")
+    var body: [1]NodeId
+    body[0] = declared
+    let function: NodeId = function_with_param(@&ast, "f", "x", @body)
+    var top: [1]NodeId
+    top[0] = function
+    let root: NodeId = module_of(@&ast, @top)
+    match analyze(@&ast, root)
+        Ok(_) =>
+            assert false, "nonlocal after a parameter is rejected"
+        Err(e) =>
+            match e
+                DeclaredAfterUse(name, conflict) =>
+                    let matched: bool = conflict == DeclConflict.NonlocalAfterParameter
+                    assert matched, "the conflict is nonlocal-after-parameter"
+                _ =>
+                    assert false, "DeclaredAfterUse"
+    0
+
+[[test]]
+fn test_imported_names_report_as_imported() -> i32
+    var ast: Ast = Ast.new()
+    let root: NodeId = build(@&ast, fixture_index("control"))
+    let table: SymTable = match analyze(@&ast, root)
+        Ok(t) => t
+        Err(_) =>
+            assert false, "control analyses"
+            analyze(@&ast, root).unwrap()
+    let os: TextId = ast.intern("os")
+    let os_symbol = table.scope(table.root()).unwrap().find(os).unwrap()
+    assert os_symbol.is_imported(), "os is imported"
+    assert os_symbol.is_local(), "and local to the module"
+    0
+
+# The fixture whose stem is `stem`, so a test need not hard-code its index.
+[[test_helper]]
+fn fixture_index(stem: StrView) -> i64
+    for i in 0..fixture_count()
+        if fixture_name(i).eq(stem)
+            return i
+    assert false, "the fixture is in the generated set"
+    0
+
