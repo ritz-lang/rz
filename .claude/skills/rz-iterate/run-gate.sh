@@ -172,7 +172,9 @@
 #     before EXIT=, and readers take its last occurrence (AGAST #4430): an
 #     operator session once truncated a live log mid-run and lost the header,
 #     making a valid EXIT=0 unusable.  --wait on a log with no UNIT= and no
-#     verdict says so (98) instead of reading "" as an inactive unit.
+#     verdict says so (98) instead of reading "" as an inactive unit.  END=
+#     (epoch) rides in the trailer too: it is the gate's finish time, which
+#     train.sh reads into the per-car latency journal (AGAST #5065).
 #   * build-all as well as bootstrap (AGAST #2141): #2124 broke angelo,
 #     passed a bootstrap-only gate, and main's build-all was red for 9 runs.
 #     `rz build --all` honours the `build` known-failures.  A missing
@@ -620,8 +622,10 @@ fi
 # The identity again, next to the verdict (AGAST #4430): a live log truncated
 # mid-run by an operator session lost its header, and a valid EXIT=0 was
 # refused for want of SHA=.  The trailer is authoritative; readers take the
-# last occurrence.  Written on every path that writes EXIT=.
-printf 'UNIT=%s\nSHA=%s\n' "$RZ_UNIT" "$RZ_SHA" >> "$RZ_LOG"
+# last occurrence.  END= is the gate's completion time, which the latency
+# journal reads as the gate end (AGAST #5065).  Written on every path that
+# writes EXIT=.
+printf 'UNIT=%s\nSHA=%s\nEND=%s\n' "$RZ_UNIT" "$RZ_SHA" "$(date +%s)" >> "$RZ_LOG"
 echo "EXIT=$rc" >> "$RZ_LOG"
 EOF
 # By path, never as `bash -c "$INNER"` (AGAST #3567; see the header).

@@ -782,6 +782,13 @@ detached HEAD, never a room's; reused once their train lands). Each train has it
 so building the next train never touches the one gating. Tests:
 `bash .claude/skills/rz-iterate/test-train.sh`.
 
+Every landing is measured per car (AGAST #5065): `build` records the car's
+enqueue and `land` records its train gate's span (the log's `START`/`END`)
+and the push, in `<gate dir>/latency.tsv`. `latency.sh report` backfills
+older cars from `main`, the gate logs and `gh run list`, then prints p50/p90
+per stage (enqueue -> gate -> push -> CI green) over the last 20 landed cars.
+Tests: `bash .claude/skills/rz-iterate/test-latency.sh`.
+
 **Terms:** a **car** is one room's REAPed commit (one squashed commit),
 cherry-picked onto a train. A **train** is a stack of cars gated once, at
 its top. The **tail** is the train's top commit. **A train holds at most 8

@@ -62,9 +62,10 @@ check 'grep -qx "EXIT=2" "$log1" && grep -qx "first run" "$log1"' "first log kee
 check 'grep -qx "EXIT=0" "$log2" && ! grep -q "first run" "$log2"' "second log has only its own run"
 check '[[ "$(grep -c "^EXIT=" "$log1")" -eq 1 && "$(grep -c "^EXIT=" "$log2")" -eq 1 ]]' "one EXIT line per log"
 # 1b. The verdict trailer repeats the identity before EXIT=, so a reader whose
-# header was truncated still names the unit and commit (AGAST #4430).
-check '[[ "$(tail -3 "$log2" | tr "\n" " ")" == "UNIT=ritz-gate-t1 SHA=$SHA EXIT=0 " ]]' \
-    "the log ends with a UNIT=/SHA= trailer then EXIT="
+# header was truncated still names the unit and commit (AGAST #4430); END= is
+# the gate's completion epoch, for the latency journal (AGAST #5065).
+check '[[ "$(tail -4 "$log2" | tr "\n" " ")" =~ ^UNIT=ritz-gate-t1\ SHA=$SHA\ END=[0-9]+\ EXIT=0\ $ ]]' \
+    "the log ends with a UNIT=/SHA=/END= trailer then EXIT="
 
 # 2. Names: <name>-<sha12>-<n>.log, so the REAP quote names one log and its SHA.
 check '[[ "$(basename "$log1")" =~ ^t1-${S12}-[0-9]+\.log$ ]]' "log name is <name>-<sha12>-<n>.log"
