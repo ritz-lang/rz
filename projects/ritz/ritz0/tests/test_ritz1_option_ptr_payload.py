@@ -11,7 +11,7 @@ THE DEFECT
         Some(n) => print("  {n}\\n")
         None => pass
 
-ritz0 prints `  alpha`; ritz1 and ritz1_selfhosted print `  4202496`, the
+ritz0 prints `  alpha`; ritz1_bootstrap and ritz1 print `  4202496`, the
 address, because `n` was bound as an i64 local instead of a `*u8`.  `{n}`
 then took the integer path in print's Display dispatch.  Binding the payload
 through an explicitly typed local (`let n: *u8 = p`) was the workaround;
@@ -27,7 +27,7 @@ binding as TYPE_PTR so the checks agree with the emitter (#4280's rule).
 
 ORACLE
 
-ritz0's stdout; ritz1 and ritz1_selfhosted must match it byte for byte, and
+ritz0's stdout; ritz1_bootstrap and ritz1 must match it byte for byte, and
 the expected bytes are pinned too, so a bug all three share cannot pass.  Each
 arm binds the payload without an outer annotation, which is the rule under
 test.
@@ -214,7 +214,7 @@ fn main() -> i32
 """
 
 
-@pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1_selfhosted"])
+@pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1"])
 def test_sema_types_the_payload_as_a_pointer(tmp_path, compiler):
     work = tmp_path / f"sema_{compiler}"
     work.mkdir()

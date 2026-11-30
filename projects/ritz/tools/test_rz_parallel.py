@@ -410,7 +410,7 @@ class TestGateWiring:
                                      ["p", "q"])
 
     def test_build_sweep_reads_its_compilers_excuses(self, rz, monkeypatch):
-        """AGAST #4272: the ritz1 sweep honours ritz1's `build` entries."""
+        """AGAST #4272: the ritz1_bootstrap sweep honours ritz1_bootstrap's `build` entries."""
         calls = self._run(rz, monkeypatch,
                           ["build", "--all", "-j", "3", "--compiler", "ritz1_bootstrap"],
                           [])

@@ -11,7 +11,7 @@ wrapping, so the ritz1 binary itself stopped with `integer overflow in ...`:
   pointer globals) negate and complement an i64 that also holds u64 values, so
   `-9223372036854775808` and `~0x8000000000000000` negate i64::MIN.
 
-ritz1_selfhosted is built by ritz1, which traps too since #3489, so both
+ritz1 is built by ritz1_bootstrap, which traps too since #3489, so both
 binaries run every row.
 """
 
@@ -77,7 +77,7 @@ pub fn main() -> i32
 }
 
 
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap", "ritz1"])
 @pytest.mark.parametrize("name", sorted(REFUSED))
 def test_ritz1_refuses_overflowing_product(tmp_path, compiler, name):
     program, located = REFUSED[name]
@@ -89,7 +89,7 @@ def test_ritz1_refuses_overflowing_product(tmp_path, compiler, name):
     assert path in out and message in out, f"{compiler}:\n{out[-2000:]}"
 
 
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap", "ritz1"])
 @pytest.mark.parametrize("name", sorted(RUNS))
 def test_global_initialiser_folds_i64_min(tmp_path, compiler, name):
     program, want = RUNS[name]

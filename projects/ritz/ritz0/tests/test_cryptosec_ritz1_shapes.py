@@ -32,7 +32,7 @@ RITZ1_BUILD = RITZ_ROOT / "ritz1" / "build"
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 MEM_RITZ = RITZ_ROOT.parent / "cryptosec" / "lib" / "mem.ritz"
 
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 PTR_FIELD = """\
 struct P

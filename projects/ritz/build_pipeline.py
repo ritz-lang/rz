@@ -26,6 +26,7 @@ from typing import List, Optional, Tuple
 import bounded_run
 import producers
 from cache import BuildCache, ClosureStore
+from compiler_names import normalize as normalize_compiler
 import cas
 import package_link
 from manifest import (BinaryConfig, LibraryConfig, SkippedBinary, StrayTestsDirError,
@@ -37,13 +38,13 @@ from resolve import DependencySpec, package_import_namespaces, package_sources, 
 ROOT = Path(__file__).parent
 RITZ0 = ROOT / "ritz0" / "ritz0.py"
 RITZ1_BOOTSTRAP_BIN = ROOT / "ritz1" / "build" / "ritz1_bootstrap"  # ritz1 built by ritz0
-RITZ1_SELFHOSTED_BIN = ROOT / "ritz1" / "build" / "ritz1_selfhosted"  # ritz1 compiled by itself
+RITZ1_SELFHOSTED_BIN = ROOT / "ritz1" / "build" / "ritz1"  # ritz1 compiled by itself
 
 # Map --compiler values to their ritz1-family binary and the make invocation
 # that (re)builds it. Both binaries share the same minimal CLI.
 RITZ1_FAMILY_BINS = {
     "ritz1_bootstrap": (RITZ1_BOOTSTRAP_BIN, "make -C ritz1 ritz1_bootstrap"),
-    "ritz1_selfhosted": (RITZ1_SELFHOSTED_BIN, "make -C ritz1 bootstrap"),
+    "ritz1": (RITZ1_SELFHOSTED_BIN, "make -C ritz1 bootstrap"),
 }
 RUNTIME_DIR = ROOT / "runtime"
 
@@ -984,6 +985,7 @@ def ritz1_compile_cmd(compiler: str, src: Path, ll_path: Path,
 
     Returns None (after saying why) if the binary is missing.
     """
+    compiler = normalize_compiler(compiler)
     ritz1_bin, make_hint = RITZ1_FAMILY_BINS[compiler]
     if not ritz1_bin.exists():
         print(f"  ✗ {compiler} binary not found at {ritz1_bin}", file=sys.stderr)
@@ -2421,7 +2423,7 @@ def compile_freestanding_binary(
         profile: Build profile (unused: the bin's own flags decide)
         dependencies: RFC #109 dependencies
         source_roots: List of source directories to search for imports
-        compiler: "ritz0", "ritz1_bootstrap" or "ritz1_selfhosted". Never silently
+        compiler: "ritz0", "ritz1_bootstrap" or "ritz1". Never silently
             substituted (AGAST #1473): a ritz1-family build that ritz1 cannot
             honour fails with the reason instead of falling back to ritz0.
         on_rebuild: as for compile_binary: called once real work starts, not

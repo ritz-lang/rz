@@ -31,7 +31,7 @@ commands are in the next section and they are the same ones CI runs.
 | What is being worked on, what is blocked, why | **AGAST** — the task tracker. Not any file in this repo. |
 | Does the compiler work, right now | `make -C projects/ritz ci-local` — runs CI's job list, in CI's order, except that the recently changed ritz0 test files run first (`tools/likely_tests.py`, AGAST #3456) |
 | Which examples does each compiler accept | `projects/ritz/scripts/regression.sh` — the 5-stage differential suite |
-| Which failures are known and excused | `known-failures/<agast>.toml` at the workspace root, one file per ticket, read by `projects/ritz/tools/known_failures.py` for every gate (the regression suite's are `gate = "regression"`; ritz1 entries cover ritz1_selfhosted) |
+| Which failures are known and excused | `known-failures/<agast>.toml` at the workspace root, one file per ticket, read by `projects/ritz/tools/known_failures.py` for every gate (the regression suite's are `gate = "regression"`; ritz1_bootstrap entries cover ritz1) |
 | What the language *is* | `docs/LANGUAGE_SPEC.md` — the normative standard, and its examples are compiled by CI |
 | How to build and test a package | the workspace-root `./rz` CLI, and `projects/ritz/build.py` |
 
@@ -162,8 +162,8 @@ expected to change:
 
 - **No libc.** Direct syscalls. A missing capability gets implemented in the
   language, not worked around by linking something else.
-- **The bootstrap must close.** `ritz1` compiles itself, and `ritz1` and
-  `ritz1_selfhosted` must accept an *identical set* of programs. The fixed-point
+- **The bootstrap must close.** `ritz1_bootstrap` compiles itself, and `ritz1_bootstrap` and
+  `ritz1` must accept an *identical set* of programs. The fixed-point
   check is the last stage of the regression suite.
 - **Equivalence is behavioural, not textual.** The suite compares program output
   and exit codes across compilers. It does not require byte-identical IR, and

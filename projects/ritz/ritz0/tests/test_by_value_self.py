@@ -9,7 +9,7 @@ caller's place, and stays a distinct mode.
 
 Each row of ROWS is spelled three ways, as a bare `self`, as `self: T` and as a
 plain `s: T` param, and all of them have to give the row's answer on ritz0, ritz1
-and ritz1_selfhosted: the plain param is what `self` can't drift from.
+and ritz1: the plain param is what `self` can't drift from.
 """
 
 import os

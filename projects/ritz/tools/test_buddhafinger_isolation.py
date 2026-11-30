@@ -1,14 +1,14 @@
-"""Buddhafinger builds and tests with ritz1_selfhosted only (AGAST #4813,
+"""Buddhafinger builds and tests with ritz1 only (AGAST #4813,
 epic #4782; the CI side is #4826, folded into #4825's builder-matrix job).
 
 docs/BUDDHAFINGER_PROPOSAL.md, "Tests and build isolation": the editor is
 kept out of the compiler regression suites and the generic multi-compiler
 sweeps (`rz build --all` / `rz test --all` under ritz0, ritz1 and
-ritz1_selfhosted) by a reasoned rz.toml [workspace.exclude] entry. Locally,
-`make -C projects/buddhafinger test` passes ritz1_selfhosted explicitly to
+ritz1) by a reasoned rz.toml [workspace.exclude] entry. Locally,
+`make -C projects/buddhafinger test` passes ritz1 explicitly to
 every build and test. In CI (AGAST #4826), rz.toml's exclusion reason opts
 the package into main.yml's builder-matrix job (AGAST #4825): one container
-run of the published builder image's ritz1_selfhosted, isolated from the
+run of the published builder image's ritz1, isolated from the
 host toolchain, instead of a step running the Makefile target on the
 runner. test_builder_matrix.py pins that opt-in and the matrix job itself;
 this file pins the sweep exclusion, the local Makefile entry point, and that
@@ -129,13 +129,13 @@ class TestSweepExcludesBuddhafinger:
 
 @pytest.mark.unit
 class TestEntryPassesTheCompilerExplicitly:
-    def test_every_build_and_test_names_ritz1_selfhosted(self):
+    def test_every_build_and_test_names_ritz1(self):
         cmds = [c for c in _recipe_commands()
                 if re.search(r"(^|[\s/])(rz|build\.py)\s+(build|test)\b", c)]
         assert any(re.search(r"\brz\s+test\b", c) for c in cmds), cmds
         assert any(re.search(r"\brz\s+build\b", c) for c in cmds), cmds
         # Never the default (ritz0): every invocation passes the compiler.
-        bad = [c for c in cmds if "--compiler ritz1_selfhosted" not in c]
+        bad = [c for c in cmds if "--compiler ritz1" not in c]
         assert bad == []
 
     def test_entry_builds_the_compiler_first(self):

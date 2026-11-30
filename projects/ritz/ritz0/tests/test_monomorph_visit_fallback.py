@@ -29,7 +29,7 @@ from monomorph import Monomorphizer
 from parser import parse
 from test_table_rows import Row, Run
 
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 HEAD = """\
 import ritzlib.result

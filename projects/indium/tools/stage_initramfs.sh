@@ -15,7 +15,7 @@
 #                              the package builds with a ritz1_bootstrap compiler only
 #                              (Buddhafinger, #4813). Built on this host, as
 #                              every other entry is (AGAST #5039; until then
-#                              the builder image's ritz1_selfhosted, which is
+#                              the builder image's ritz1, which is
 #                              now only the bootstrap's fixed-point check).
 #   bin=SRC[:DEST]             stage SRC.elf as DEST.elf in <bin-dir>
 #                              (/bin/DEST); repeatable. Naming any bin= means

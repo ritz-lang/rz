@@ -1,4 +1,4 @@
-"""ritzlib/tests under ritz1 and ritz1_selfhosted, in CI (AGAST #3805).
+"""ritzlib/tests under ritz1_bootstrap and ritz1, in CI (AGAST #3805).
 
 Nothing ran `rz test ritz/ritzlib/tests --compiler ritz1_bootstrap`: the only ritz1 run
 was the regression matrix, and two whole files (test_strview.ritz,
@@ -29,7 +29,7 @@ def _bootstrap_runs() -> list[str]:
 def test_bootstrap_job_runs_the_target_after_both_compilers_are_built():
     # A gate that is in no workflow is the bug this ticket exists for; the
     # bootstrap job is what ci-local runs.  It must come after the step that
-    # builds ritz1 + ritz1_selfhosted, or it pays a cold serial build.
+    # builds ritz1_bootstrap + ritz1, or it pays a cold serial build.
     steps = [s for s in ci_local.load_steps() if s.job == "bootstrap"]
     runs = [s.run.strip() for s in steps]
     names = [s.name for s in steps]
@@ -37,8 +37,8 @@ def test_bootstrap_job_runs_the_target_after_both_compilers_are_built():
     step = steps[runs.index(f"make {TARGET}")]
     assert step.workdir == "projects/ritz"
     # The build step (toolchain-build.sh since AGAST #5072) still builds
-    # ritz1_bootstrap + ritz1_selfhosted first; find it by name, not by its command.
-    assert (names.index("Build ritz1_bootstrap + ritz1_selfhosted")
+    # ritz1_bootstrap + ritz1 first; find it by name, not by its command.
+    assert (names.index("Build ritz1_bootstrap + ritz1")
             < runs.index(f"make {TARGET}"))
 
 
@@ -54,7 +54,7 @@ def test_target_runs_ritzlib_tests_under_both_ritz1_compilers():
     tests = [ln for ln in out.splitlines() if "rz test ritz/ritzlib/tests" in ln]
     compilers = sorted(ln.split("--compiler", 1)[1].split()[0] for ln in tests
                        if "--compiler" in ln)
-    assert compilers == ["ritz1_bootstrap", "ritz1_selfhosted"], out
+    assert compilers == ["ritz1", "ritz1_bootstrap"], out
     assert len(tests) == 2, out
 
 

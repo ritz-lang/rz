@@ -236,7 +236,7 @@ pub fn main() -> i32
 """,
 }
 
-# The forms #1539 made oracle-checked, also run on ritz1_selfhosted.
+# The forms #1539 made oracle-checked, also run on ritz1.
 FORMS_1539 = (
     "bool_true",
     "u8_char",
@@ -329,7 +329,7 @@ pub fn main() -> i32
 
 ALL_RUNNABLE = {**BROKEN_FORMS, **WORKING_FORMS}
 
-# The #1540 forms, also run on ritz1_selfhosted.
+# The #1540 forms, also run on ritz1.
 FORMS_1540 = ("const_ident", "const_negative", "const_later_derived", "const_bool")
 
 # --- emitted initializer, in ritz1's existing storage type -----------------
@@ -489,7 +489,7 @@ def test_ritz0_is_the_oracle(tmp_path, name):
 
 @pytest.mark.integration
 @pytest.mark.parametrize("name", sorted(BROKEN_FORMS))
-def test_ritz1_global_starts_at_initializer(ritz1_bin, tmp_path, name):
+def test_ritz1_bootstrap_global_starts_at_initializer(ritz1_bin, tmp_path, name):
     """Before the fix every one of these read 0 at startup."""
     assert _run("ritz1_bootstrap", tmp_path, name, BROKEN_FORMS[name]) == 3
 
@@ -503,16 +503,16 @@ def test_ritz1_zero_and_absent_initializers(ritz1_bin, tmp_path, name):
 
 @pytest.mark.integration
 @pytest.mark.parametrize("name", FORMS_1539)
-def test_ritz1_selfhosted_global_starts_at_initializer(ritz1_bin, tmp_path, name):
+def test_ritz1_global_starts_at_initializer(ritz1_bin, tmp_path, name):
     """AGAST #1539's forms on the third compiler, against the same oracle."""
-    assert _run("ritz1_selfhosted", tmp_path, name, ALL_RUNNABLE[name]) == 3
+    assert _run("ritz1", tmp_path, name, ALL_RUNNABLE[name]) == 3
 
 
 @pytest.mark.integration
 @pytest.mark.parametrize("name", FORMS_1540)
-def test_ritz1_selfhosted_global_from_const(ritz1_bin, tmp_path, name):
+def test_ritz1_global_from_const(ritz1_bin, tmp_path, name):
     """AGAST #1540's const-identifier forms on the third compiler."""
-    assert _run("ritz1_selfhosted", tmp_path, name, ALL_RUNNABLE[name]) == 3
+    assert _run("ritz1", tmp_path, name, ALL_RUNNABLE[name]) == 3
 
 
 @pytest.mark.integration

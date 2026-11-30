@@ -127,7 +127,7 @@ def _tier1_steps() -> list[tuple[str, dict]]:
 
 
 def test_tier1_boot_steps_are_found():
-    """The build-all boot and the ritz1_bootstrap/ritz1_selfhosted ones (#1848)."""
+    """The build-all boot and the ritz1_bootstrap/ritz1 ones (#1848)."""
     assert len(_tier1_steps()) == 3, [s.get("name") for _, s in _tier1_steps()]
 
 
@@ -1043,15 +1043,15 @@ def test_missing_build_output_is_a_failure_not_a_setup_error(tree):
 # AGAST #1848 (M2.2): the boot again, on the image ritz1_bootstrap builds
 # --------------------------------------------------------------------------
 #
-# main.yml's bootstrap job builds ritz1_bootstrap and ritz1_selfhosted, so it builds the
+# main.yml's bootstrap job builds ritz1_bootstrap and ritz1, so it builds the
 # OS image once per compiler (build_os.sh) and boots each with COMPILER=<name>.
 # COMPILER makes the boot consume out/<compiler>/<profile>/ read-only and
 # refuse (os_build.py check) an image whose MANIFEST names another compiler or
 # a different source tree. Without that check, a stale image would boot and
 # pass as "<name>'s image" while <name> had built nothing.
 
-COMPILERS = ("ritz1_bootstrap", "ritz1_selfhosted")
-BUILD_STEP = "Build ritz1_bootstrap + ritz1_selfhosted"
+COMPILERS = ("ritz1_bootstrap", "ritz1")
+BUILD_STEP = "Build ritz1_bootstrap + ritz1"
 
 
 # --------------------------------------------------------------------------
@@ -1185,13 +1185,13 @@ def test_unknown_compiler_is_bad_usage(tree):
 @pytest.mark.integration
 def test_build_passes_the_compiler_to_the_os_build(tree):
     """COMPILER names the image: os_out_build runs build_os.sh with it."""
-    _plant_image(tree["root"], "ritz1_selfhosted")
+    _plant_image(tree["root"], "ritz1")
     log = tree["tmp"] / "build-os.log"
     _stub(tree["root"] / "projects" / "indium" / "tools", "build_os.sh",
           f'#!/usr/bin/env bash\necho "$@" >> {log}\n')
-    r = _run(tree, PASSED, env_extra={"SKIP_BUILD": "0", "COMPILER": "ritz1_selfhosted"})
+    r = _run(tree, PASSED, env_extra={"SKIP_BUILD": "0", "COMPILER": "ritz1"})
     assert r.returncode == 0, r.stdout + r.stderr
-    assert log.read_text().splitlines() == ["ritz1_selfhosted"]
+    assert log.read_text().splitlines() == ["ritz1"]
 
 
 # --------------------------------------------------------------------------

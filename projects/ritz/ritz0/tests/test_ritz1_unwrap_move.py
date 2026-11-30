@@ -10,7 +10,7 @@ import pytest
 
 from test_ref_into_value import _compile
 
-COMPILERS = ["ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz1_bootstrap", "ritz1"]
 
 BORROWED = """\
 import ritzlib.option
@@ -65,8 +65,8 @@ pub fn main() -> i32
 
 def _need(request, compiler):
     request.getfixturevalue("ritz1_bin")
-    if compiler == "ritz1_selfhosted":
-        request.getfixturevalue("ritz1_selfhosted")
+    if compiler == "ritz1":
+        request.getfixturevalue("ritz1")
 
 
 @pytest.mark.integration

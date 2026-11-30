@@ -16,7 +16,7 @@ every `@x`, so measured at 6e1d06e:
     let n: i32 = 1; let p: *i32 = @n; *p = 3; n     ritz0 1
     let c; c.w() with `self: *C`                    ritz0 1
 
-ritz1 and ritz1_selfhosted gave the answers below on every row already.
+ritz1_bootstrap and ritz1 gave the answers below on every row already.
 """
 
 import pytest
@@ -26,7 +26,7 @@ import test_ritz1_for_header as for_header
 compile_with = for_header.compile_with
 run_with = for_header.run_with
 
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 HEADER = """\
 struct C

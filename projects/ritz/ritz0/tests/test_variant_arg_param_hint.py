@@ -19,7 +19,7 @@ from its parameter: the parameter's enum when it is one, else none at all,
 and restores the outer expectation afterwards. All three call paths use it.
 
 Each case is its own program so a broken path names itself; the same cases
-run on ritz0, ritz1 and ritz1_selfhosted as [[test]] fns in
+run on ritz0, ritz1_bootstrap and ritz1 as [[test]] fns in
 ritz0/test/test_variant_arg_param_hint.ritz.
 """
 

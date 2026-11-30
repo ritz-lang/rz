@@ -9,7 +9,7 @@ reference, and are "cannot move out of a reference" for a move-only one, behind
 `@T`, `@&T`, `*T` and `:&` alike, checked after monomorphisation.
 `ptr_read<T>` is the escape: the caller takes ownership of what it reads.
 
-Each row runs on ritz0, ritz1 and ritz1_selfhosted, and all three must report
+Each row runs on ritz0, ritz1_bootstrap and ritz1, and all three must report
 the same `line:col: message`.
 """
 
@@ -31,7 +31,7 @@ pytestmark = pytest.mark.integration
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 RITZ1_BUILD = RITZ_ROOT / "ritz1" / "build"
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 REFS = {"shared": "@C", "mutable": "@&C", "pointer": "*C"}
 

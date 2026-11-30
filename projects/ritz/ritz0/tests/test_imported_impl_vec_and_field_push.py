@@ -58,7 +58,7 @@ pub fn main() -> i32
 """
 
 
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap", "ritz1"])
 def test_imported_impl_vec_index_and_struct_literal_field_push(
     ritz1_bin, tmp_path, compiler
 ):

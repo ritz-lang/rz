@@ -690,14 +690,14 @@ def test_tool_copy_is_current_only_while_its_sources_are(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("llvmlite, built, want", [
-    (True, ["ritz1_bootstrap", "ritz1_selfhosted"], "ritz0"),
-    (False, ["ritz1_bootstrap", "ritz1_selfhosted"], "ritz1_selfhosted"),
+    (True, ["ritz1_bootstrap", "ritz1"], "ritz0"),
+    (False, ["ritz1_bootstrap", "ritz1"], "ritz1"),
     (False, ["ritz1_bootstrap"], "ritz1_bootstrap"),
     (False, [], None),
 ])
 def test_tool_compiler_is_ritz0_else_a_built_ritz1(tmp_path, monkeypatch, llvmlite, built,
                                                    want):
-    """The builder image ships ritz1_selfhosted and no llvmlite: rllvm and
+    """The builder image ships ritz1 and no llvmlite: rllvm and
     razm are built by what can run there."""
     import importlib.util
     import producers

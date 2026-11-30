@@ -27,7 +27,7 @@ import pytest
 
 from test_right_shift import _indent, _run
 
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 BIG = "let big: u64 = 9223372036854775808"  # 1 << 63
 

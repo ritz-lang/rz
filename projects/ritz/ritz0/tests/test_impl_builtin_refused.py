@@ -13,7 +13,7 @@ ritz0 ran the built-in method, ritz1 emitted `Span_is_empty` and called
 `Option` a method of the impl was "No method found" (ritz0) or undefined
 at link (ritz1).  Aaron decided (2026-11-15, rz-larb) that built-ins are
 closed, as R15 made built-in indexing: such an impl is a located error at
-the `impl`, on ritz0, ritz1 and ritz1_selfhosted.
+the `impl`, on ritz0, ritz1_bootstrap and ritz1.
 
 A type the program declares or imports under that name is an ordinary type
 and unaffected.  The control rows live where they already ran:

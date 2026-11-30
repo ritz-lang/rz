@@ -18,7 +18,7 @@ use failed the same way.
 
 ritz0 now orders the type definitions before printing: a struct whose body
 holds a function type with a struct parameter or result by value comes after
-that struct.  ritz1 and ritz1_selfhosted were already correct. Every row runs
+that struct.  ritz1_bootstrap and ritz1 were already correct. Every row runs
 all three, so they stay in agreement.
 """
 
@@ -34,7 +34,7 @@ RITZ_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__fi
 RITZ1_BUILD = os.path.join(RITZ_ROOT, "ritz1", "build")
 RITZ_START = os.path.join(RITZ_ROOT, "runtime", "ritz_start.x86_64.o")
 
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 pytestmark = pytest.mark.integration
 

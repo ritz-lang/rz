@@ -870,8 +870,8 @@ def check_the_files_the_book_tells_agents_to_imitate_exist():
 
 
 def compilers() -> list:
-    """ritz0 always; ritz1_bootstrap and ritz1_selfhosted when they have been built."""
-    built = [c for c in ("ritz1_bootstrap", "ritz1_selfhosted") if (REPO / "projects/ritz/ritz1/build" / c).is_file()]
+    """ritz0 always; ritz1_bootstrap and ritz1 when they have been built."""
+    built = [c for c in ("ritz1_bootstrap", "ritz1") if (REPO / "projects/ritz/ritz1/build" / c).is_file()]
     return ["ritz0"] + built
 
 

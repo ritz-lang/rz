@@ -12,7 +12,7 @@ kinds, write an enum with a payload per kind.
 ritz1 never had unions (#3411): its grammar already stopped at the same `|`
 and pattern, as "unexpected '|'".  Its dropped-item report (ast_helpers.ritz,
 union_type_at / type_pattern_at) now gives ritz0's words there, so each row
-runs on ritz1 and ritz1_selfhosted too.  ritz1 lexes the primitive type names
+runs on ritz1_bootstrap and ritz1 too.  ritz1 lexes the primitive type names
 as keywords, so `i64 =>` is told from a binding; a user type's name used as a
 pattern (`Point =>`) is a binding on all three.  ritz1 has no closures, so
 `|x: i32| x` stays "unexpected '|'" there.
@@ -29,7 +29,7 @@ from parser import parse, ParseError
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 RITZ1_BUILD = RITZ_ROOT / "ritz1" / "build"
-RITZ1S = ["ritz1_bootstrap", "ritz1_selfhosted"]
+RITZ1S = ["ritz1_bootstrap", "ritz1"]
 
 UNION_MSG = ("`A | B` isn't a type: declare an enum with a payload per kind "
              "(LANGUAGE_SPEC §3.8)")
@@ -115,7 +115,7 @@ def test_cast_then_bitwise_or_is_an_expression():
 
 
 # ---------------------------------------------------------------------------
-# ritz1 and ritz1_selfhosted (#3411): a compile that stops at the parse
+# ritz1_bootstrap and ritz1 (#3411): a compile that stops at the parse
 # ---------------------------------------------------------------------------
 
 def _ritz1(request, compiler, tmp_path, source):

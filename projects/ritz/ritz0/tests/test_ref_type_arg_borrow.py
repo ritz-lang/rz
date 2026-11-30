@@ -9,7 +9,7 @@ shared `@c3`, which the #2339 ruling refuses into an `@&T` slot.
 
 Neither `*C` nor `@&C` is the other's misfit at a `:&` slot: ritz0 takes both
 ways round (`pointer_type_arg`, `pointer_place`).  An `@C` place stays refused
-(`shared_place`).  Each row runs on ritz0, ritz1 and ritz1_selfhosted.
+(`shared_place`).  Each row runs on ritz0, ritz1_bootstrap and ritz1.
 """
 
 import re

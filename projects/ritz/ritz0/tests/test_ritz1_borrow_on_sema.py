@@ -10,7 +10,7 @@ That check ran in the emitter, and a Sema error stops the compile before
 emission (#4011): one unknown call anywhere in the module hid every borrow
 error.  call_check.ritz now says it beside the other call checks, so each row
 here, a borrow error plus an unrelated Sema error, gets both.  `^` marks where
-the borrow error lands.  Each row runs on ritz1 and ritz1_selfhosted.
+the borrow error lands.  Each row runs on ritz1_bootstrap and ritz1.
 """
 
 import re
@@ -21,7 +21,7 @@ from test_ref_into_value import _compile, _ids, _located
 
 pytestmark = [pytest.mark.integration]
 
-COMPILERS = ["ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz1_bootstrap", "ritz1"]
 
 TYPES = """\
 struct C

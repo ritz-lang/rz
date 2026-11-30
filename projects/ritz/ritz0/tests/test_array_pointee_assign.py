@@ -10,14 +10,14 @@ pointee's N, T and N-D shape, but a pointer local's slot carried only the
 shape, so an assignment into it never compared sizes. The N-D form was missed
 the same way: `r = @g` into `*[2][3]i32` with `g: [2][4]i32`.
 
-Each refused row runs on ritz0, ritz1 and ritz1_selfhosted, and all three must
+Each refused row runs on ritz0, ritz1_bootstrap and ritz1, and all three must
 report the same `line:col: message`.  The accepted rows, the same sizes on
 both sides, keep the check from refusing what fits.
 
 A pointer *value* of another pointee (LARB R71, AGAST #3684) is refused the
 same way at a `let`, an assignment, an argument and a `return`: `*[4]i32`
 into `*[3]i32`, another element type, `*C` into `*D`, `@C` into `@D`. Those
-rows run on ritz0, ritz1 and ritz1_selfhosted (AGAST #3999). The byte pointer
+rows run on ritz0, ritz1_bootstrap and ritz1 (AGAST #3999). The byte pointer
 is the way between, so `*[3]i32` through a `*u8` and back runs on all three.
 """
 

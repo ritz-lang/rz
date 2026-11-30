@@ -93,7 +93,7 @@ def _run(buildpy, monkeypatch, pkg, compiler):
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1_selfhosted"])
+@pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1"])
 def test_ritz1_family_builds_test_binaries_with_that_compiler(
     buildpy, stub_ritz0, test_only_pkg, monkeypatch, capsys, compiler
 ):

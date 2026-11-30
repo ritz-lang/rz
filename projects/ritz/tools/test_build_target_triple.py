@@ -20,7 +20,7 @@ if str(PKG_DIR) not in sys.path:
 
 pytestmark = pytest.mark.unit
 
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 
 @pytest.fixture(scope="module")

@@ -316,7 +316,7 @@ own load multiplies them 2-4x):
 |---|---|---|
 | pytest + xdist bookkeeping | ~1-2 ms | ~5 ms per case with a venv's stray plugins; the gate runs `--disable-plugin-autoload -p xdist` |
 | ritz0 compile (`run_ritz0`, forked) | ~25-50 ms | `python3 ritz0.py` would be ~160 ms: never spawn it per case |
-| ritz1 / ritz1_selfhosted compile | ~5-10 ms | |
+| ritz1_bootstrap / ritz1 compile | ~5-10 ms | |
 | link with `clang` | ~50 ms | almost all of it clang starting up |
 | link with `fast_link.clang` | ~6 ms | drop-in for `subprocess.run(clang_cmd, ...)` on a link expected to succeed |
 | `build.py build` of a package | ~1 s | with `--no-cache` it recompiles all of ritzlib: 3-6 s |

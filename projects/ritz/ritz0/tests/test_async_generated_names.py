@@ -26,10 +26,10 @@ from ritz0_inproc import run_ritz0
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
-RITZ1_SELFHOSTED_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_selfhosted"
+RITZ1_SELFHOSTED_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 pytestmark = pytest.mark.integration
 
@@ -43,7 +43,7 @@ def _compile(compiler: str, tmp_path: Path, src: str, name: str = "t"):
     env = dict(os.environ, RITZ_PATH=str(RITZ_ROOT))
     if compiler == "ritz0":
         return run_ritz0([str(path), "-o", str(ll)], cwd=tmp_path, env=env, timeout=300)
-    binary = RITZ1_SELFHOSTED_BIN if compiler == "ritz1_selfhosted" else RITZ1_BIN
+    binary = RITZ1_SELFHOSTED_BIN if compiler == "ritz1" else RITZ1_BIN
     return subprocess.run([str(binary), str(path), "-o", str(ll)], cwd=tmp_path,
                           env=env, capture_output=True, text=True, timeout=300, check=False)
 
@@ -60,7 +60,7 @@ def _run(compiler: str, tmp_path: Path, src: str) -> int:
     exe = tmp_path / f"t_{compiler}"
     cmd = ["clang", "--target=x86_64-unknown-linux-gnu", "-O0", str(tmp_path / "t.ll"), "-o", str(exe),
            "-nostdlib", "-no-pie"]
-    if compiler in ("ritz1_bootstrap", "ritz1_selfhosted"):
+    if compiler in ("ritz1_bootstrap", "ritz1"):
         cmd.insert(1, str(RITZ_START))
     link = fast_link.clang(cmd, cwd=tmp_path, capture_output=True, text=True)
     assert link.returncode == 0, f"{compiler} IR did not link:\n{link.stderr[-2000:]}"

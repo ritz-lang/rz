@@ -5,7 +5,7 @@ LANGUAGE_SPEC §17.2: `[[target_os = "<os>"]]` applies to `fn`, `struct` and
 resolver kept gated fns and consts as per-target variants but allowed a
 struct name only once (or an identical duplicate), so a linux and a harland
 `struct PlatformInfo` failed with "Conflicting struct definition", while
-ritz1 and ritz1_selfhosted compiled them.
+ritz1_bootstrap and ritz1 compiled them.
 
 Accepted on all three compilers: twin variants in one file and across two
 imports, each target picking its own layout (`--target-os harland` compiles a
@@ -30,7 +30,7 @@ RITZ_ROOT = Path(__file__).resolve().parents[2]
 RITZ1_BUILD = RITZ_ROOT / "ritz1" / "build"
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 PREFIX = "Conflicting struct definition for 'P'"
 

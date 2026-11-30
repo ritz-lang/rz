@@ -45,12 +45,12 @@ def test_collect_refuses_a_group_that_matches_nothing(tmp_path):
         repro_check.collect(tmp_path, (("a/*.ll",), ("a/*.o",)))
 
 
-def test_collect_accepts_either_side_of_the_compiler_rename(tmp_path):
-    """#5068 renames ritz1_selfhosted to ritz1; a group naming both accepts
-    whichever the tree built."""
+def test_collect_accepts_any_alternative_that_matches(tmp_path):
+    """A group is a tuple of alternatives; whichever the build produced is
+    collected, and an alternative that matches nothing is not an error."""
     _touch(tmp_path, "build/ritz1", b"binary")
     got = repro_check.collect(
-        tmp_path, (("build/ritz1", "build/ritz1_selfhosted"),))
+        tmp_path, (("build/ritz1", "build/ritz1.moved"),))
     assert set(got) == {"build/ritz1"}
 
 

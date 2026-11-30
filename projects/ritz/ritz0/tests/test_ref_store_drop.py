@@ -11,7 +11,7 @@ nothing: a raw pointer may point at uninitialised memory (`box_new`).
 it builds its value, so `D` spells out what dropped and in what order.  Each
 program exits 42 when `D` is what the spec says, otherwise `D % 200`.
 
-Runs on ritz0, ritz1 and ritz1_selfhosted; ritz0 is the oracle.
+Runs on ritz0, ritz1_bootstrap and ritz1; ritz0 is the oracle.
 """
 
 import pytest

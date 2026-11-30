@@ -146,7 +146,7 @@ case "$1" in
             rm) exit 0 ;;
         esac ;;
     pull) [[ ${FAKE_DOCKER_PULL:-0} == 1 ]] && exit 0; exit 1 ;;
-    run) echo "0000  projects/ritz/ritz1/build/ritz1_selfhosted" ;;
+    run) echo "0000  projects/ritz/ritz1/build/ritz1" ;;
     build) cat >/dev/null; [[ " $* " == *" --target bootstrap "* ]] || exit "${FAKE_DOCKER_BUILD_RC:-0}" ;;
 esac
 exit 0

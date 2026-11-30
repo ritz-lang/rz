@@ -11,7 +11,7 @@ whose element type has drop glue must have an initialiser.
 so `D` spells out both which elements dropped and in what order. Each program
 exits 42 when `D` is what the spec says, otherwise `D % 200` (never 42).
 
-Every row runs on ritz0, ritz1 and ritz1_selfhosted (ritz1: AGAST #3377).
+Every row runs on ritz0, ritz1_bootstrap and ritz1 (ritz1: AGAST #3377).
 """
 
 import re

@@ -28,17 +28,17 @@ import ritz0_inproc
 from test_borrow_param_ref_field import _compile, _run
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
-SELFHOSTED_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_selfhosted"
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
-RITZ1S = ["ritz1_bootstrap", "ritz1_selfhosted"]
+SELFHOSTED_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
+RITZ1S = ["ritz1_bootstrap", "ritz1"]
 
 MAIN = "pub fn main() -> i32\n"
 
 
 @pytest.fixture
 def compile_with(ritz1_bin, tmp_path):
-    """_compile, by name.  The gate builds ritz1_selfhosted before pytest."""
-    bins = {"ritz1_bootstrap": ritz1_bin, "ritz1_selfhosted": SELFHOSTED_BIN}
+    """_compile, by name.  The gate builds ritz1 before pytest."""
+    bins = {"ritz1_bootstrap": ritz1_bin, "ritz1": SELFHOSTED_BIN}
 
     def go(compiler, name, program):
         if compiler == "ritz0":
@@ -50,7 +50,7 @@ def compile_with(ritz1_bin, tmp_path):
 @pytest.fixture
 def run_with(ritz1_bin, tmp_path):
     """_run, by name."""
-    bins = {"ritz1_bootstrap": ritz1_bin, "ritz1_selfhosted": SELFHOSTED_BIN}
+    bins = {"ritz1_bootstrap": ritz1_bin, "ritz1": SELFHOSTED_BIN}
 
     def go(compiler, name, program):
         if compiler == "ritz0":
@@ -606,7 +606,7 @@ def test_ritz0_a_boxs_own_field_comes_first(run_with):
 # three compilers; ritz0 raised a bare NotImplementedError traceback until #3007.
 _REFUSED_ITERABLE = {"ritz0": "for loop iterable not supported",
                      "ritz1_bootstrap": "error: this `for` iterable is not supported",
-                     "ritz1_selfhosted": "error: this `for` iterable is not supported"}
+                     "ritz1": "error: this `for` iterable is not supported"}
 
 
 @pytest.mark.integration

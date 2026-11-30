@@ -160,10 +160,10 @@ def _ritz0_disagrees(tmp_path):
 
 def test_ritz1_gives_ritz0s_verdict_on_every_row(ritz1_bin, tmp_path):
     """One table test (TESTING.md, "What a ritz0 pytest case costs"): every
-    row on ritz1 and ritz1_selfhosted, each compiled alone, and every
+    row on ritz1_bootstrap and ritz1, each compiled alone, and every
     failing row named with what it got."""
     fails = _ritz0_disagrees(tmp_path)
-    for compiler, bin_ in (("ritz1_bootstrap", ritz1_bin), ("ritz1_selfhosted", SELFHOSTED_BIN)):
+    for compiler, bin_ in (("ritz1_bootstrap", ritz1_bin), ("ritz1", SELFHOSTED_BIN)):
         for i, (rid, body, check) in enumerate(_rows()):
             work = tmp_path / f"{compiler}-{i}"
             work.mkdir()

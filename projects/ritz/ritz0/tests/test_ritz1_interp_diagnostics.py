@@ -21,7 +21,7 @@ nothing else reads.  So the diagnostic moved, and these rows pin where:
 ritz0 refuses the placeholder at parse time (parser.py "Invalid
 interpolation expression"), so the move also brings ritz1 nearer ritz0.
 
-Rows run through ritz1 and ritz1_selfhosted.
+Rows run through ritz1_bootstrap and ritz1.
 """
 
 import os
@@ -33,7 +33,7 @@ import pytest
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 RITZ1_BUILD = RITZ_ROOT / "ritz1" / "build"
 
-COMPILERS = ["ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz1_bootstrap", "ritz1"]
 
 _INVALID = (
     "error: invalid interpolation expression: a `{...}` placeholder must hold "

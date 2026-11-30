@@ -15,7 +15,7 @@ untyped `let v = await src()` is T in both compilers.  A source whose type the
 lowering can't tell (a fn pointer's call) is refused at the await, not taken
 for an i32.
 
-Every row runs on ritz0, ritz1 and ritz1_selfhosted, and each program answers
+Every row runs on ritz0, ritz1_bootstrap and ritz1, and each program answers
 0 or the number of the first check that failed.
 """
 
@@ -26,12 +26,12 @@ import pytest
 from test_borrow_param_ref_field import _compile, _run
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
-SELFHOSTED_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_selfhosted"
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+SELFHOSTED_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 
 def _bin(compiler, ritz1_bin):
-    return {"ritz0": None, "ritz1_bootstrap": ritz1_bin, "ritz1_selfhosted": SELFHOSTED_BIN}[compiler]
+    return {"ritz0": None, "ritz1_bootstrap": ritz1_bin, "ritz1": SELFHOSTED_BIN}[compiler]
 
 
 def _kind(compiler):

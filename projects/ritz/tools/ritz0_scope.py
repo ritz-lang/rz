@@ -7,7 +7,7 @@ break if we make changes to ritz0."
 
 The step is the longest in every room and train gate.  It reads far more than
 ritz0/: most test_ritz1_*.py files and every COMPILERS-parametrized row run
-ritz1 and ritz1_selfhosted, compile ritzlib and runtime/, import build.py and
+ritz1_bootstrap and ritz1, compile ritzlib and runtime/, import build.py and
 tools/, read main.yml (test_no_artifact_skips), every package manifest
 (test_build_lib), and the packages and docs its tests open by path
 (harland, indium, cryptosec, larb, zeus, ritzunit, KERNEL_CONTRACT.md,
@@ -214,6 +214,8 @@ HARNESS = Step(
            "projects/ritz/cache.py",
            # conftest.py loads cas.py by file location (AGAST #4676).
            "projects/ritz/cas.py",
+           # cache.py's compiler hash and build_cli.py import it (#5068).
+           "projects/ritz/compiler_names.py",
            "projects/ritz/tools/known_failures.py",
            "projects/ritz/tools/ritz0_scope.py",
            # The Makefile evaluates `$(shell $(PYTHON) tools/job_sizing.py
@@ -255,7 +257,7 @@ HARNESS = Step(
 # Measured 2026-11-19 (AGAST #4206), as HARNESS, over a cold
 # `scripts/regression.sh --no-baseline-cache` with RITZ_VERIFY_IR=1 (CI's).
 # Its binaries were built by the step before it ("Build ritz1_bootstrap +
-# ritz1_selfhosted"), so their sources are inputs too: Stage 2/4's make stats
+# ritz1"), so their sources are inputs too: Stage 2/4's make stats
 # them (the %file trace sees it), and a change to them changes what the
 # binaries accept.
 REGRESSION = Step(
@@ -279,6 +281,8 @@ REGRESSION = Step(
            "projects/ritz/bounded_run.py",
            "projects/ritz/cache.py",
            "projects/ritz/cas.py",
+           # The build drivers import the --compiler name table (#5068).
+           "projects/ritz/compiler_names.py",
            "projects/ritz/package_link.py",
            "projects/ritz/packages.py",
            "projects/ritz/resolve.py"),

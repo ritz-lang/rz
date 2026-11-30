@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # bench/compile.sh — Compile-time benchmark harness: ritz0 vs ritz1 vs
-# ritz1_selfhosted, building real workspace projects.
+# ritz1, building real workspace projects.
 #
 # The compile-time counterpart of bench/run.sh (runtime throughput).  For
 # each compiler and project it times a cold build, a warm rebuild and runs
@@ -19,7 +19,7 @@
 #   bench/compile.sh --keep                        # keep the scratch dir (logs, CAS)
 #   bench/compile.sh --dry-run                     # print the plan, build nothing
 #
-# Compilers: ritz0, ritz1_bootstrap, ritz1_selfhosted (default: all three).
+# Compilers: ritz0, ritz1_bootstrap, ritz1 (default: all three).
 # Projects default to: zeus rz tome valet mausoleum nexus.
 #
 # Cold means cold for the PROJECT, not for ritzlib.  Builds use a private
@@ -53,8 +53,8 @@ RITZ_DIR="$PROJECTS_DIR/ritz"
 RITZ1_DIR="$RITZ_DIR/ritz1"
 RZ="$REPO_ROOT/rz"
 
-ALL_COMPILERS=(ritz0 ritz1_bootstrap ritz1_selfhosted)
-COMPILERS_ARG="ritz0,ritz1_bootstrap,ritz1_selfhosted"
+ALL_COMPILERS=(ritz0 ritz1_bootstrap ritz1)
+COMPILERS_ARG="ritz0,ritz1_bootstrap,ritz1"
 PROJECTS_ARG="zeus,rz,tome,valet,mausoleum,nexus"
 REPEAT=1
 JSON_OUT=""
@@ -252,8 +252,8 @@ self_build_timing() {
     for ((s = 1; s <= REPEAT; s++)); do
         echo "[compile] bootstrap, sample $s/$REPEAT" >&2
         # Only the self-hosted outputs.  The ritzlib_*.o are ritz0-built,
-        # shared with ritz1, and linked into ritz1_selfhosted as-is.
-        rm -f "$RITZ1_DIR"/build/*_sh.ll "$RITZ1_DIR"/build/*_sh.o "$RITZ1_DIR/build/ritz1_selfhosted"
+        # shared with ritz1_bootstrap, and linked into ritz1 as-is.
+        rm -f "$RITZ1_DIR"/build/*_sh.ll "$RITZ1_DIR"/build/*_sh.o "$RITZ1_DIR/build/ritz1"
         log="$LOG_DIR/bootstrap-$s.log"
         if timed "$log" make_ritz1 bootstrap; then
             record bootstrap ritz1_bootstrap - "$s" "$ELAPSED" ok -
@@ -271,11 +271,11 @@ fi
 
 # Whatever was or wasn't timed, the swept ritz1-family compilers must be
 # current.  Make is incremental, so this is cheap when they already are.
-if wants ritz1_bootstrap || wants ritz1_selfhosted; then
+if wants ritz1_bootstrap || wants ritz1; then
     make_ritz1 ritz1_bootstrap >"$LOG_DIR/ensure-ritz1.log" 2>&1 \
         || fail_note "make -C ritz1 ritz1_bootstrap" "$LOG_DIR/ensure-ritz1.log"
 fi
-if wants ritz1_selfhosted; then
+if wants ritz1; then
     make_ritz1 bootstrap >"$LOG_DIR/ensure-bootstrap.log" 2>&1 \
         || fail_note "make -C ritz1 bootstrap" "$LOG_DIR/ensure-bootstrap.log"
 fi
@@ -292,7 +292,7 @@ hash_file() { if [[ -f "$1" ]]; then sha256sum "$1" | cut -d' ' -f1; else echo a
 # ritz0 is a Python tree: hash every .py file's path and content.
 HASH_RITZ0=$(cd "$RITZ_DIR" && find ritz0 -name '*.py' -type f | sort | xargs -r sha256sum | sha256sum | cut -d' ' -f1)
 HASH_RITZ1=$(hash_file "$RITZ1_DIR/build/ritz1_bootstrap")
-HASH_RITZ1_SH=$(hash_file "$RITZ1_DIR/build/ritz1_selfhosted")
+HASH_RITZ1_SH=$(hash_file "$RITZ1_DIR/build/ritz1")
 
 # ────────────────────────────────────────────────────────────────────
 # 3. The compiler × project sweep
@@ -354,7 +354,7 @@ provenance = {
     "git_head": E["CB_HEAD"],
     "git_dirty": E["CB_DIRTY"] == "true",
     "compilers": {"ritz0": E["CB_H0"], "ritz1_bootstrap": E["CB_H1"],
-                  "ritz1_selfhosted": E["CB_H1SH"]},
+                  "ritz1": E["CB_H1SH"]},
 }
 
 rows = []
@@ -397,8 +397,8 @@ if settings["self_build_timed"]:
     print()
     print("| Compiler build | Time (s) |")
     print("|---|---:|")
-    print(f"| ritz1 from clean (ritz0 compiles ritz1) | {cell('ritz1_clean', 'ritz0', '-')[1]} |")
-    print(f"| bootstrap (ritz1 compiles ritz1_selfhosted) | {cell('bootstrap', 'ritz1_bootstrap', '-')[1]} |")
+    print(f"| ritz1_bootstrap from clean (ritz0 compiles ritz1_bootstrap) | {cell('ritz1_clean', 'ritz0', '-')[1]} |")
+    print(f"| bootstrap (ritz1 compiles ritz1) | {cell('bootstrap', 'ritz1_bootstrap', '-')[1]} |")
 
 print()
 for name, h in provenance["compilers"].items():

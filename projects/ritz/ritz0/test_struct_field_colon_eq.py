@@ -7,7 +7,7 @@ accepted; a field is written `pos: i64`.  Before #4456 ritz0 parsed
 `pos:= i64` as a silent no-op, and its enum-variant reader blamed the field
 name, so the three compilers disagreed.
 
-Every row runs on ritz0, ritz1 and ritz1_selfhosted, and all three must report
+Every row runs on ritz0, ritz1_bootstrap and ritz1, and all three must report
 the same `line:col: message`.
 """
 

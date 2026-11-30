@@ -223,7 +223,7 @@ def finish(args: argparse.Namespace) -> int:
     summary = {
         "package": name,
         "source": args.source,
-        "compiler": "ritz1_selfhosted",
+        "compiler": "ritz1",
         "ritz1": args.ritz1,
         "ritz1_sha256": _sha256(Path(args.ritz1)) if Path(args.ritz1).is_file() else "",
         "build_only": build_only,

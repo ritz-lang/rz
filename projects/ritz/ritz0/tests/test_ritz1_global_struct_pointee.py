@@ -25,7 +25,7 @@ import test_ritz1_for_header as for_header
 compile_with = for_header.compile_with
 run_with = for_header.run_with
 
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 PRELUDE = "struct D\n    a: i64\n    b: i64\n\nstruct H\n    items: *D\n    n: i64\n\n"
 

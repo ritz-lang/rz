@@ -1,4 +1,4 @@
-# The Ritz builder image (AGAST #4822, epic #4783): ritz1_selfhosted, rz and
+# The Ritz builder image (AGAST #4822, epic #4783): ritz1, rz and
 # the Ritz sources a package imports, on the smallest base that runs them.
 #
 # Build it with projects/builder/test.sh, which does the two passes below
@@ -7,9 +7,9 @@
 #
 #   docker build -f projects/builder/Dockerfile --target bootstrap -t rz-builder-bootstrap .
 #   docker build -f projects/builder/Dockerfile --build-arg RZ_COMMIT=<sha> \
-#       --build-arg RITZ1_SHA256=<sha256 of the bootstrap's ritz1_selfhosted> -t rz-builder .
+#       --build-arg RITZ1_SHA256=<sha256 of the bootstrap's ritz1> -t rz-builder .
 #
-# The second pass needs the first's ritz1_selfhosted sha256 for the image's
+# The second pass needs the first's ritz1 sha256 for the image's
 # label; the runtime stage checks it against the binary it ships, so a label
 # that does not match the binary fails the build.  BuildKit reuses the
 # bootstrap stage's layers, so the second pass costs only the runtime stage.
@@ -17,7 +17,7 @@
 # Stages:
 #   toolchain  Debian + clang/lld/llvm 21 (CI's CLANG_VERSION) + binutils,
 #              make and Python: everything that builds the compiler.
-#   bootstrap  ritz0 -> ritz1 -> ritz1_selfhosted, the stage 2 == stage 3
+#   bootstrap  ritz0 -> ritz1_bootstrap -> ritz1, the stage 2 == stage 3
 #              check, then the runtime tree (ritzlib and ritzunit packed)
 #              and the native tools staged.
 #   runtime    the base image + Python's standard library + those two.
@@ -25,9 +25,9 @@
 #
 # projects/builder/README.md has the survey behind every choice here.
 
-# Debian 13 slim, pinned by digest: glibc, because ritz1_selfhosted and every
+# Debian 13 slim, pinned by digest: glibc, because ritz1 and every
 # hosted Ritz binary name /lib64/ld-linux-x86-64.so.2 as their interpreter
-# and ritz1_selfhosted has DT_NEEDED libc.so.6 (README, "Base image").
+# and ritz1 has DT_NEEDED libc.so.6 (README, "Base image").
 ARG BASE=debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 ARG LLVM_MAJOR=21
 
@@ -77,16 +77,16 @@ ARG RITZ1_JOBS=
 ENV RITZ1_JOBS=${RITZ1_JOBS}
 RUN make -C projects/ritz ritz1-bootstrap
 RUN bash projects/builder/check_fixed_point.sh projects/ritz/ritz1
-# ritzlib and ritzunit are packed in place, by this image's ritz1_selfhosted
+# ritzlib and ritzunit are packed in place, by this image's ritz1
 # and driver, so every container links their archives instead of compiling
 # both on its cold CAS; rllvm and razm are built once, for the image
 # (pack_tree.py, AGAST #4867). The system python3, which has no llvmlite:
-# then ritz1_selfhosted builds rllvm and razm, as it did in a container.
+# then ritz1 builds rllvm and razm, as it did in a container.
 RUN python3 projects/builder/stage_tree.py /src /stage \
- && /usr/bin/python3 projects/builder/pack_tree.py /stage --compiler ritz1_selfhosted \
+ && /usr/bin/python3 projects/builder/pack_tree.py /stage --compiler ritz1 \
  && bash projects/builder/collect_toolchain.sh /toolchain \
         clang ld.lld lld-link llvm-ar as ld readelf objcopy ar nm objdump \
- && { echo "ritz1_selfhosted $(sha256sum < /stage/projects/ritz/ritz1/build/ritz1_selfhosted | cut -d' ' -f1)"; \
+ && { echo "ritz1 $(sha256sum < /stage/projects/ritz/ritz1/build/ritz1 | cut -d' ' -f1)"; \
       echo "clang $(clang --version | head -1)"; \
       echo "binutils $(ld --version | head -1)"; } > /stage/BUILDER_INFO \
  && cat /stage/BUILDER_INFO
@@ -114,7 +114,7 @@ ENTRYPOINT ["/usr/local/bin/rz-builder"]
 # that is not this binary's.
 RUN set -eu; \
     test -n "${RZ_COMMIT}" || { echo "RZ_COMMIT build-arg is required" >&2; exit 1; }; \
-    echo "${RITZ1_SHA256}  /rz/projects/ritz/ritz1/build/ritz1_selfhosted" | sha256sum -c -; \
+    echo "${RITZ1_SHA256}  /rz/projects/ritz/ritz1/build/ritz1" | sha256sum -c -; \
     echo "rz ${RZ_COMMIT}" >> /rz/BUILDER_INFO
 # RITZ_PACKAGES: ritzunit's packed ritz.toml names ritzlib by version, and
 # /rz/packages/<name>/<version> links to the packed tree. RITZ_RLLVM, RITZ_RLD and
@@ -128,8 +128,8 @@ ENV PATH=/usr/lib/llvm-${LLVM_MAJOR}/bin:$PATH \
     RITZ_RLD=/rz/producers/rld
 WORKDIR /rz
 LABEL org.opencontainers.image.title="rz-builder" \
-      org.opencontainers.image.description="ritz1_selfhosted, rz and the Ritz sources a package imports" \
+      org.opencontainers.image.description="ritz1, rz and the Ritz sources a package imports" \
       org.opencontainers.image.source="https://github.com/ritz-lang/rz" \
       org.opencontainers.image.revision="${RZ_COMMIT}" \
       dev.ritz.rz.commit="${RZ_COMMIT}" \
-      dev.ritz.ritz1-selfhosted.sha256="${RITZ1_SHA256}"
+      dev.ritz.ritz1.sha256="${RITZ1_SHA256}"

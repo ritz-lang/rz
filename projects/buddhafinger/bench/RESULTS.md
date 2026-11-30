@@ -11,7 +11,7 @@ set. Re-run with `make -C projects/buddhafinger bench`.
 | Date | 2026-11-27 |
 | Host | huburght: AMD Ryzen 5 5600GT, 12 logical CPUs, 48 GB |
 | OS | Linux 6.6.87.2-microsoft-standard-WSL2 (WSL 2) |
-| Build | `buddhafinger-bench`, ritz1_selfhosted, release profile (each module `clang -O2`) |
+| Build | `buddhafinger-bench`, ritz1, release profile (each module `clang -O2`) |
 | Source | base 533510720350 plus #4821's change |
 | Load | a shared host: other rooms' builds ran beside the benchmark at a higher CPU weight |
 | Frame | 40 x 120 cells, flushed to `/dev/null` |

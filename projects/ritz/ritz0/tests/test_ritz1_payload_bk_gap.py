@@ -36,7 +36,7 @@ from test_ref_into_value import RITZ1_BUILD, RITZ_ROOT, _compile, _link
 
 pytestmark = pytest.mark.integration
 
-COMPILERS = ["ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz1_bootstrap", "ritz1"]
 
 SUMMARY = re.compile(
     r"sema-probe: (\d+) compared, (\d+) mismatched, (\d+) lenient, "

@@ -9,7 +9,7 @@ types and consts count (type privacy isn't enforced); a private fn in the
 list gets §15.2's error at the import, with a note at its declaration. The
 list is checked but still doesn't filter.
 
-ritz0: AGAST #3466. ritz1 and ritz1_selfhosted: #3467, checked after import
+ritz0: AGAST #3466. ritz1_bootstrap and ritz1: #3467, checked after import
 resolution and before emission. Every row runs on all three compilers.
 The tempest row is #4307: the `ritzlib.hashmap` list network.ritz used to
 write, which built only because no compiler checked the list.
@@ -27,7 +27,7 @@ pytestmark = pytest.mark.integration
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 RITZ1_BUILD = RITZ_ROOT / "ritz1" / "build"
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 B = """\
 pub fn two() -> i32

@@ -4,7 +4,7 @@ result (`mk(v).scale(f)`) must spill the receiver as `%S`, not `i64`.
 emit_expr_method's EXPR_CALL receiver arm did `alloca i64` and then
 `store i64 %<%S value>`, which clang rejects.  Only tagged enums got a
 struct-typed slot.  Each program is compiled by both ritz0 (the oracle) and
-ritz1, and ritz1's exit code must match ritz0's.  The cases cover a
+ritz1_bootstrap, and ritz1's exit code must match ritz0's.  The cases cover a
 one-field f64 struct, a two-field integer struct, a u8 struct, a large
 sret-returned struct (>= SRET_MIN_BYTES, already in memory), a mutating
 `self: *S` method on the temporary, and nested call-result receivers.

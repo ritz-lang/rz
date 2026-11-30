@@ -164,7 +164,7 @@ def test_step_order_is_the_design():
     # fast-iteration.md §4: cheapest, most-likely-broken first.
     assert [s.name for s in smoke.build_steps()] == [
         "exec-able TMPDIR", "timeout --signal=KILL", "check-no-s-strings", "regen-check", "pytest -m smoke",
-        "build ritz1", "canary matrix", "ritz1 self-compile",
+        "build ritz1_bootstrap", "canary matrix", "ritz1 self-compile",
     ]
 
 
@@ -391,9 +391,9 @@ def test_smoke_marker_excludes_ritz1_fixture_users():
 def test_matrix_accepts_a_compiler_list():
     assert matrix.parse_compilers("ritz0,ritz1_bootstrap") == ["ritz0", "ritz1_bootstrap"]
     assert matrix.parse_compilers("ritz1_bootstrap,ritz0") == ["ritz0", "ritz1_bootstrap"]
-    assert matrix.parse_compilers("ritz0, ritz1_selfhosted") == ["ritz0", "ritz1_selfhosted"]
+    assert matrix.parse_compilers("ritz0, ritz1") == ["ritz0", "ritz1"]
     assert matrix.parse_compilers("ritz1_bootstrap") == ["ritz1_bootstrap"]
-    assert matrix.parse_compilers("all") == ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+    assert matrix.parse_compilers("all") == ["ritz0", "ritz1_bootstrap", "ritz1"]
     for bad in ("ritz0,ritz9", "", ","):
         with pytest.raises(ValueError):
             matrix.parse_compilers(bad)

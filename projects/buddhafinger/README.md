@@ -129,10 +129,10 @@ meaning) stops the playing, which is how a recursive macro ends.
 ## Language server
 
 A `.ritz` file starts ritz-lsp as a child process, with `RITZ1` pointing at
-`ritz1_selfhosted`. Which server: `$BUDDHAFINGER_LSP` if set (empty turns
+`ritz1`. Which server: `$BUDDHAFINGER_LSP` if set (empty turns
 it off), else the monorepo's `projects/ritz-lsp/build/debug/ritz-lsp`
 beside this editor, else `ritz-lsp` on `$PATH`; `RITZ1` is `$RITZ1`, else
-the monorepo's `ritz1_selfhosted`, else the one on `$PATH`.
+the monorepo's `ritz1`, else the one on `$PATH`.
 
 - Diagnostics come on their own after each change (the editor sends no
   request for them) and show underlined, errors in red, only while they are
@@ -247,7 +247,7 @@ make -C projects/buddhafinger test            # the suites, then the QEMU test
 make -C projects/buddhafinger harland-test    # the QEMU test alone
 ```
 
-The editor builds and tests with `ritz1_selfhosted` only, and the Makefile
+The editor builds and tests with `ritz1` only, and the Makefile
 passes it to every `rz` call (`rz`'s default is ritz0). rz.toml's
 `[workspace.exclude]` keeps the package out of the `rz build --all` /
 `rz test --all` sweeps; CI's gate is main.yml's builder-matrix job, which

@@ -4,7 +4,7 @@ LANGUAGE_SPEC §3.4, and R9 rules 5 and 6: `a[lo..hi]` on an array, `p[lo..hi]` 
 a raw `*i32`, and `pp[lo..hi]` on a `**Vec<i32>` (one level: what's behind `pp`
 is a pointer, not the Vec) are no slices.
 
-ritz1 and ritz1_selfhosted lowered each to a bare address held in an `i64`, so
+ritz1_bootstrap and ritz1 lowered each to a bare address held in an `i64`, so
 `t[0]` read 20 for the first two and garbage for the third, without a word.
 ritz0 refused each, but with no location: a `ValueError` for the first two and an
 LLVM "Type of #1 arg mismatch" for the third, which stripped every pointer level
@@ -21,7 +21,7 @@ import pytest
 from test_index_through_reference import HEADER
 from test_slice_value_local import BOXES, compile_with  # noqa: F401  (fixture)
 
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 ONLY_THREE = "(only String, Vec and Span can)"
 
 # Each: the program, and what the refusal names.  The slice is `{base}[1..3]`

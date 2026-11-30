@@ -30,7 +30,7 @@ RITZ_ROOT = Path(__file__).resolve().parents[2]
 RITZ1_BUILD = RITZ_ROOT / "ritz1" / "build"
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 # Imported by the "imported_*" rows.
 HELPER = "pub const BUF_SIZE: i32 = 6\npub const ROWS: i32 = BUF_SIZE - 4\n"
@@ -219,7 +219,7 @@ def test_deferred_array_length(request, tmp_path, compiler, name):
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1_selfhosted"])
+@pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1"])
 @pytest.mark.parametrize("name", sorted(STILL_UNFOLDABLE))
 def test_ritz1_rejects_length_unfoldable_after_merge(request, tmp_path, compiler, name):
     request.getfixturevalue("ritz1_bin")
@@ -359,7 +359,7 @@ def test_alias_length_from_third_module(request, tmp_path, compiler, name):
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1_selfhosted"])
+@pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1"])
 def test_ritz1_rejects_unfoldable_alias_length_from_third_module(request, tmp_path, compiler):
     """An imported alias whose length never folds is refused at its `[`, never
     emitted as `[0 x T]` (AGAST #4769)."""

@@ -35,7 +35,7 @@ from test_ref_into_value import _compile
 
 pytestmark = pytest.mark.integration
 
-COMPILERS = ["ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz1_bootstrap", "ritz1"]
 
 RULE = re.compile(
     r"implicit narrowing: `(\w+)` is declared `(\w+)` but its "

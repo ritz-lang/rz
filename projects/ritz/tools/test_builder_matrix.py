@@ -26,7 +26,7 @@ class _FakeKnown:
         self._parity = set(parity or [])
 
     def entries_for(self, gate, compiler):
-        assert compiler == "ritz1_selfhosted"
+        assert compiler == "ritz1"
         if gate == "build":
             return {u: None for u in self._build}
         if gate == "parity":
@@ -48,14 +48,14 @@ def test_swept_packages_with_no_known_failure_are_included():
 
 
 @pytest.mark.unit
-def test_a_build_failure_under_ritz1_selfhosted_excludes_the_package():
+def test_a_build_failure_under_ritz1_excludes_the_package():
     rz = _fake_rz(["sage", "angelo"], {})
     got = builder_matrix.eligible_packages(rz=rz, known=_FakeKnown(build={"angelo"}))
     assert got == ["sage"]
 
 
 @pytest.mark.unit
-def test_a_parity_failure_under_ritz1_selfhosted_excludes_the_package():
+def test_a_parity_failure_under_ritz1_excludes_the_package():
     rz = _fake_rz(["sage", "goliath"], {})
     got = builder_matrix.eligible_packages(rz=rz, known=_FakeKnown(parity={"goliath"}))
     assert got == ["sage"]
@@ -64,7 +64,7 @@ def test_a_parity_failure_under_ritz1_selfhosted_excludes_the_package():
 @pytest.mark.unit
 def test_an_excluded_package_is_skipped_without_the_opt_in_marker():
     rz = _fake_rz([], {"projects/buddhafinger": "builds and tests with "
-                       "ritz1_selfhosted only, no marker here"})
+                       "ritz1 only, no marker here"})
     got = builder_matrix.eligible_packages(rz=rz, known=_FakeKnown())
     assert got == []
 
@@ -182,7 +182,7 @@ def test_an_empty_run_list_is_refused():
 @pytest.mark.unit
 def test_the_compiler_package_itself_is_never_in_the_matrix():
     """`ritz` is the compiler: the entrypoint replaces the image's own
-    projects/ritz with the mounted one, so its ritz1_selfhosted check can
+    projects/ritz with the mounted one, so its ritz1 check can
     never pass (run 45804261861, exit 2). The bootstrap job gates it."""
     rz = _fake_rz(["ritz", "ritz/ritzlib/tests", "sage"], {})
     got = builder_matrix.eligible_packages(rz=rz, known=_FakeKnown())

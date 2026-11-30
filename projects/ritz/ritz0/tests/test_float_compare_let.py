@@ -16,7 +16,7 @@ THE FIX
 get_expr_type answers a comparison (`== != < <= > >=`) with the emitter's
 bool slot, TYPE_I64 (#1646), whatever its operands, as ritz0 types it bool.
 
-Every row runs on ritz0, ritz1 and ritz1_selfhosted.  Each program reads the
+Every row runs on ritz0, ritz1_bootstrap and ritz1.  Each program reads the
 inferred bool both ways (a true and a false comparison), so a slot that
 merely links but holds the wrong value still fails.
 """

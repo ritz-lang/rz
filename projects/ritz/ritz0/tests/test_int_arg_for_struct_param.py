@@ -9,7 +9,7 @@ a single-field struct.  ritz0 used to wrap the int (`insertvalue %S undef,
 (#3336).  Now it's "argument N of `f` has the wrong type", and you write
 `f(S { x: n })`.
 
-ritz1 and ritz1_selfhosted refuse them too (#3390, call_check.ritz rule A), in
+ritz1_bootstrap and ritz1 refuse them too (#3390, call_check.ritz rule A), in
 ritz0's words followed by ritz1's own ("parameter `s` is declared `S` but its
 argument is an integer").  On a method or UFCS call ritz1 used to box the
 integer as the struct (`; newtype arg box`).
@@ -25,7 +25,7 @@ pytestmark = pytest.mark.batched
 compile_with = for_header.compile_with
 run_with = for_header.run_with
 
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 HEADER = """\
 import ritzlib.gvec

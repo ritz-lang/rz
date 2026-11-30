@@ -14,7 +14,7 @@ as the integer too (`P$u64`, AGAST #3935), as ritz0 spells it.
 ritz1 doesn't lex `_` digit separators (#3584), so the literals here are
 written without them.
 
-These are the ritz0 ticket's (#3463) rows, run on ritz1 and ritz1_selfhosted.
+These are the ritz0 ticket's (#3463) rows, run on ritz1_bootstrap and ritz1.
 Each program returns 0, or the number of the first check that failed.
 """
 
@@ -98,7 +98,7 @@ def _program(body: str) -> str:
 @pytest.mark.parametrize("compiler", RITZ1S)
 @pytest.mark.parametrize("name", sorted(CASES))
 def test_ritz1_usize_is_u64(run_with, compiler, name):  # noqa: F811
-    """R53: `usize` lowers as u64 on ritz1 and ritz1_selfhosted (#3464)."""
+    """R53: `usize` lowers as u64 on ritz1_bootstrap and ritz1 (#3464)."""
     assert run_with(compiler, name, _program(CASES[name])) == 0
 
 

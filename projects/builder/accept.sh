@@ -5,7 +5,7 @@
 #
 # <image> is the tag test.sh printed (`rz-builder:<commit12>-<sha12>`).
 # For each package below, the host runs `./rz build` and `./rz test` with
-# `--compiler ritz1_selfhosted` and `RITZ1` pointing at that binary, and the
+# `--compiler ritz1` and `RITZ1` pointing at that binary, and the
 # container runs the image entrypoint on the same sources mounted read-only.
 # The two must agree on pass/fail and on the test counts. The container
 # writes bins, objects, logs and summary.json under a fresh directory, gets
@@ -15,7 +15,7 @@
 #   freestanding:  indium's hello, the one PIC userspace bin
 #   build only:    harland's kernel ELF (no QEMU in the image)
 #
-# The host compiler is projects/ritz/ritz1/build/ritz1_selfhosted. If it is
+# The host compiler is projects/ritz/ritz1/build/ritz1. If it is
 # missing, it is copied out of the image (glibc forward-compatible).
 # Exit 0 when every case agrees.
 set -euo pipefail
@@ -30,12 +30,12 @@ if [[ -z $tag || $tag == -h || $tag == --help ]]; then
 fi
 docker image inspect "$tag" >/dev/null
 
-RITZ1=$ROOT/projects/ritz/ritz1/build/ritz1_selfhosted
+RITZ1=$ROOT/projects/ritz/ritz1/build/ritz1
 if [[ ! -x $RITZ1 ]]; then
-    echo "=== copying ritz1_selfhosted out of $tag ==="
+    echo "=== copying ritz1 out of $tag ==="
     mkdir -p "$(dirname "$RITZ1")"
     cid=$(docker create --entrypoint true "$tag")
-    docker cp "$cid:/rz/projects/ritz/ritz1/build/ritz1_selfhosted" "$RITZ1"
+    docker cp "$cid:/rz/projects/ritz/ritz1/build/ritz1" "$RITZ1"
     docker rm "$cid" >/dev/null
     chmod +x "$RITZ1"
 fi
@@ -73,10 +73,10 @@ host_rz() {
     local pkg=$1 build_only=$2 dir=$3
     mkdir -p "$dir"
     set +e
-    ./rz build "$pkg" --compiler ritz1_selfhosted >"$dir/build.log" 2>&1
+    ./rz build "$pkg" --compiler ritz1 >"$dir/build.log" 2>&1
     echo $? >"$dir/build.rc"
     if [[ $build_only -eq 0 && $(cat "$dir/build.rc") -eq 0 ]]; then
-        ./rz test "$pkg" --compiler ritz1_selfhosted >"$dir/test.log" 2>&1
+        ./rz test "$pkg" --compiler ritz1 >"$dir/test.log" 2>&1
         echo $? >"$dir/test.rc"
         python3 "$SUMMARY" parse-test "$dir/test.log" "$(cat "$dir/test.rc")" \
             >"$dir/counts.json"

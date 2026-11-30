@@ -13,7 +13,7 @@ These pack a two-package stage shaped like the image's (a one-module
 library with a private fn at ritzlib's path, one importing it at
 ritzunit's) with ritz0, then
 build a binary that reaches both: no module of either is compiled, both
-archives are linked. That the image does it with ritz1_selfhosted, and that
+archives are linked. That the image does it with ritz1, and that
 buddhafinger's build and tests match a from-source build, is
 projects/builder/test.sh's (it builds and runs the image).
 """

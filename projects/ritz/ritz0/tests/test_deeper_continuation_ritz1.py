@@ -43,7 +43,7 @@ import pytest
 
 from test_ref_into_value import _compile, _run
 
-COMPILERS = ["ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz1_bootstrap", "ritz1"]
 
 ACCEPTED = """\
 struct Box<T>

@@ -5,7 +5,7 @@ Pins what the key must do:
 - a commit that touches only `projects/buddhafinger` (or another matrix
   package: `test_matrix_packages_are_not_inputs`) keeps the key, so
   `builder-image` can retag `:src-<key>` instead of re-bootstrapping
-  `ritz1_selfhosted`;
+  `ritz1`;
 - a commit that touches ritz0, ritz1, ritzlib, a runtime shim, a library
   package some shipped package path-depends on, or the builder's own
   recipe (Dockerfile, stage_tree.py, ...) changes the key;

@@ -113,8 +113,8 @@ import ritzlib.sys           # From projects/ritz/ritzlib/
 import lib.gzip              # From projects/squeeze/lib/
 ```
 
-`projects/ritz/` is the compiler (ritz0 bootstrap, ritz1 self-hosted,
-ritzlib); other projects (ritzunit, squeeze, cryptosec, valet, zeus,
+`projects/ritz/` is the compiler (ritz0 bootstrap, ritz1_bootstrap built by
+ritz0, and self-hosted ritz1; plus ritzlib); other projects (ritzunit, squeeze, cryptosec, valet, zeus,
 mausoleum, tome, spire, harland, ...) are built on it. `projects/larb/`
 holds ecosystem standards and design docs, not buildable code.
 

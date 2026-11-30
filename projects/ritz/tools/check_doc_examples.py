@@ -21,9 +21,9 @@ Usage:
     python3 tools/check_doc_examples.py --list DOC.md      # no compiling
     python3 tools/check_doc_examples.py -v DOC.md          # per-block lines
     python3 tools/check_doc_examples.py --compiler ritz1_bootstrap DOC.md
-                        # or ritz1_selfhosted; see COMPILERS, known_failures
+                        # or ritz1; see COMPILERS, known_failures
 
-Under ritz1 and ritz1_selfhosted (AGAST #3928) every rule below holds but
+Under ritz1_bootstrap and ritz1 (AGAST #3928) every rule below holds but
 one: an ``expect-error`` block must be *refused* with a diagnostic (a crash
 is not a refusal), not refused with ritz0's wording, and where the value pins
 a ``.ritz:L:C`` position ritz1 must point at the same one.
@@ -101,15 +101,15 @@ RITZ0 = RITZ_ROOT / "ritz0" / "ritz0.py"
 # AGAST #3928.  The gate compiled every example with ritz0 alone, so a doc
 # example ritz1 refuses (or miscompiles into invalid IR) passed it.  Each
 # compiler is checked in its own run (`--compiler`); CI's bootstrap job runs
-# all three once ritz1 and ritz1_selfhosted are built.
+# all three once ritz1_bootstrap and ritz1 are built.
 #
 # compiler -> (binary, the make target that builds it).  ritz0 is a script
 # run under this interpreter, so it has no binary to be missing.
 COMPILERS: dict[str, tuple[Path | None, str | None]] = {
     "ritz0": (None, None),
     "ritz1_bootstrap": (RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap", "make -C projects/ritz ritz1-bootstrap"),
-    "ritz1_selfhosted": (
-        RITZ_ROOT / "ritz1" / "build" / "ritz1_selfhosted",
+    "ritz1": (
+        RITZ_ROOT / "ritz1" / "build" / "ritz1",
         "make -C projects/ritz ritz1-bootstrap",
     ),
 }
@@ -130,7 +130,7 @@ RITZ1_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.ll"
 #
 #     [[entry]]
 #     gate = "doc"
-#     compiler = "ritz1_bootstrap"                     # or ritz1_selfhosted
+#     compiler = "ritz1_bootstrap"                     # or ritz1
 #     unit = "LANGUAGE_SPEC.md 065c93f07ee5" # document file name, block digest
 #     reason = "float literal exponents don't lex"
 #     agast = 3929
@@ -145,7 +145,9 @@ RITZ1_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.ll"
 # An entry is held to its claim: if the block passes under that compiler, or
 # no checked block has that digest, the run fails and names the stale entry.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(RITZ_ROOT))
 import known_failures as kf
+from compiler_names import normalize as normalize_compiler
 
 # Minimum length of a `no-compile` reason.  Not a real semantic check --
 # nothing can stop a determined person writing "because" twice -- but it
@@ -728,7 +730,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--list", action="store_true", help="list blocks; do not compile")
     ap.add_argument("-j", "--jobs", type=int, default=8, help="parallel compiles (default 8)")
     ap.add_argument("-v", "--verbose", action="store_true", help="one line per block")
-    ap.add_argument("--compiler", choices=sorted(COMPILERS), default="ritz0",
+    ap.add_argument("--compiler", type=normalize_compiler,
+                    choices=sorted(COMPILERS), default="ritz0",
                     help="compiler to check the examples with (default ritz0)")
     args = ap.parse_args(argv)
 

@@ -6,7 +6,7 @@ ruling R42, AGAST #3315 / #3382).
 did the same: C's footgun (R20). Both are now an error at the literal, and so is
 a longer one. `[0; N]` says the zero-fill out loud.
 
-Every row runs on ritz0, ritz1 and ritz1_selfhosted (AGAST #3383). Before
+Every row runs on ritz0, ritz1_bootstrap and ritz1 (AGAST #3383). Before
 #3383, ritz1 zero-filled or truncated a literal in a `let`, `var`, `const` or
 struct literal, and refused one in the other slots only by accident ("unlowerable
 expression", unlocated). ritz1 has no aggregate global initializer and no N-D

@@ -5,7 +5,7 @@ same name.
 read the parameter `T` as that struct. Its move checker judged the generic
 body with `T` move-only, so `*p` was "cannot move out of a reference" before
 inference ran; its type checker judged `peek(@n)`, `n: i32`, as an `@i32` into
-an `@T`-the-struct. ritz1 and ritz1_selfhosted keep the parameter opaque, as
+an `@T`-the-struct. ritz1_bootstrap and ritz1 keep the parameter opaque, as
 section 4.4 and #2263 have it (a generic body is checked with `T` a copy
 type; only an instance at a move-only `T` can move out of a reference), and
 all three now agree. Rename the struct and nothing here changes.
@@ -25,7 +25,7 @@ from test_borrow_conflict_all_compilers import _refusal
 from test_borrow_param_ref_field import RITZ_ROOT, _compile
 from test_ritz1_for_iterable import SELFHOSTED_BIN
 
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 pytestmark = pytest.mark.integration
 
@@ -75,7 +75,7 @@ INSTANCES = {"annotated": TICKET.replace("let t = T {", "let t: T = T {"),
 
 @pytest.fixture
 def compile_with(ritz1_bin, tmp_path):
-    bins = {"ritz1_bootstrap": ritz1_bin, "ritz1_selfhosted": SELFHOSTED_BIN}
+    bins = {"ritz1_bootstrap": ritz1_bin, "ritz1": SELFHOSTED_BIN}
 
     def go(compiler, name, program):
         if compiler == "ritz0":

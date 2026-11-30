@@ -65,7 +65,7 @@ import batching
 import test_ref_into_value as ref_into_value
 import test_ritz1_for_header as for_header
 
-ALL = ("ritz0", "ritz1_bootstrap", "ritz1_selfhosted")
+ALL = ("ritz0", "ritz1_bootstrap", "ritz1")
 
 SHOWN = 20  # failing rows reported with their detail; the rest are named
 

@@ -4,7 +4,7 @@ projects/builder/entrypoint.sh compiled a package's whole import closure
 (its own sources, ritzlib, ritzunit) in every container, into a CAS under
 its private temp workspace. With RZ_BUILDER_CACHE naming a mounted
 directory, the CAS lives there instead, under a subdirectory named by
-`rz-builder --cache-key` (ritz1_selfhosted's sha256 and clang's version), so
+`rz-builder --cache-key` (ritz1's sha256 and clang's version), so
 a run on an unchanged compiler reuses the objects of the last and a new
 compiler starts empty. main.yml's hosted builder-matrix keeps that directory
 in actions/cache under the same key.
@@ -47,7 +47,7 @@ def _cache_key(tmp_path: Path, ritz1_bytes: bytes) -> subprocess.CompletedProces
     bin_dir.mkdir(exist_ok=True)
     (bin_dir / "clang").write_text(CLANG_STUB)
     (bin_dir / "clang").chmod(0o755)
-    ritz1 = tmp_path / "ritz1_selfhosted"
+    ritz1 = tmp_path / "ritz1"
     ritz1.write_bytes(ritz1_bytes)
     ritz1.chmod(0o755)
     env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}", RITZ1=str(ritz1),
@@ -58,7 +58,7 @@ def _cache_key(tmp_path: Path, ritz1_bytes: bytes) -> subprocess.CompletedProces
 
 @pytest.mark.integration
 def test_cache_key_names_the_compiler_sha256_and_clang_version(tmp_path):
-    """The key is the builder image's dev.ritz.ritz1-selfhosted.sha256 label
+    """The key is the builder image's dev.ritz.ritz1.sha256 label
     (the binary's sha256, which the Dockerfile checks) plus clang's version:
     an object is only as good as both."""
     r = _cache_key(tmp_path, b"compiler one")
@@ -93,7 +93,7 @@ def _builder_workspace(tmp_path: Path) -> tuple[Path, Path]:
     ritz = root / "projects" / "ritz"
     ritz.mkdir(parents=True)
     (ritz / "build_pipeline.py").write_text(
-        'RITZ1_SELFHOSTED_BIN = "projects/ritz/ritz1/build/ritz1_selfhosted"\n')
+        'RITZ1_SELFHOSTED_BIN = "projects/ritz/ritz1/build/ritz1"\n')
     (ritz / "cas.py").write_text('print("gc: trimmed nothing")\n')
     (root / "rz0").write_text(FAKE_RZ)
     (root / "rz0").chmod(0o755)
@@ -111,7 +111,7 @@ def _entrypoint(tmp_path: Path, root: Path, bin_dir: Path, cache: Path, name: st
                 ritz1_bytes: bytes, **env: str) -> subprocess.Popen:
     run = tmp_path / name
     (run / "tmp").mkdir(parents=True)
-    ritz1 = run / "ritz1_selfhosted"
+    ritz1 = run / "ritz1"
     ritz1.write_bytes(ritz1_bytes)
     ritz1.chmod(0o755)
     full_env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}", RITZ1=str(ritz1),
@@ -293,14 +293,14 @@ def test_packages_say_how_the_build_linked_each_one(tmp_path):
         "  📦 Linking with runtime: ritz_start",
         "  📦 ritzunit 0.1.0: linking lib/hosted/libritzunit.a (prebuilt)",
         "  📦 ritzunit 0.1.0: compiling 3 module(s) from source: "
-        "packed by ritz1_selfhosted 0123456789ab, this ritz1_selfhosted is ba9876543210",
+        "packed by ritz1 0123456789ab, this ritz1 is ba9876543210",
     ]) + "\n"
     summary = _finish(tmp_path, tmp_path / "cas", build_log=log)
     assert summary["packages"] == {
         "ritzlib": {"version": "0.1.0", "linked": "prebuilt"},
         "ritzunit": {"version": "0.1.0", "linked": "source",
-                     "reason": "packed by ritz1_selfhosted 0123456789ab, "
-                               "this ritz1_selfhosted is ba9876543210"},
+                     "reason": "packed by ritz1 0123456789ab, "
+                               "this ritz1 is ba9876543210"},
     }
     assert _finish(tmp_path, tmp_path / "cas")["packages"] == {}
 

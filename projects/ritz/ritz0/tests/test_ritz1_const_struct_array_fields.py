@@ -37,7 +37,7 @@ from test_ref_into_value import _assert_refused, _ids, _run
 
 pytestmark = pytest.mark.integration
 
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 # The ticket's repro: with the bug p is `i64 0` (clang rejects the IR) and f is 0.
 REPRO = """\

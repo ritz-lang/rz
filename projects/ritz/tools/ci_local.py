@@ -95,7 +95,7 @@ CI after the push to main (AGAST #3969).
 Likely failures first (AGAST #3456, LARB review/5 tooling F4). The ritz0
 pytest step starts ~6 minutes into a gate, so the 10 of 18 red gates that
 failed there reported 550-674 s in. When the selected jobs include that step,
-ci_local first runs the step it needs ("Build ritz1_bootstrap + ritz1_selfhosted"), then
+ci_local first runs the step it needs ("Build ritz1_bootstrap + ritz1"), then
 the pytest step's own command on the files tools/likely_tests.py picks (the
 test files the last commits changed), with --maxfail=1, as the step "ritz0
 unit tests (likely failures first)". The full step then --ignore's those
@@ -216,7 +216,7 @@ LLVM_BINDIR = "/usr/lib/llvm-{version}/bin"
 # AGAST #3456: the step whose likely-failing files run first, the step that
 # builds what they need, and the name the pre-pass reports under.
 PYTEST_STEP = "ritz0 unit tests"
-PYTEST_PREREQ = "Build ritz1_bootstrap + ritz1_selfhosted"
+PYTEST_PREREQ = "Build ritz1_bootstrap + ritz1"
 PREPASS_SUFFIX = " (likely failures first)"
 _COST_REPORT = re.compile(r"--cost-report=(\S+)")
 

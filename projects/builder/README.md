@@ -1,6 +1,6 @@
 # builder: the Ritz builder image
 
-A Docker image holding `ritz1_selfhosted`, `rz0` and the Ritz sources a
+A Docker image holding `ritz1`, `rz0` and the Ritz sources a
 package imports, plus only the native tools a build calls. It builds and
 tests one package and will become the CI unit (AGAST epic #4783; this
 directory is #4822).
@@ -14,15 +14,15 @@ bash projects/builder/test.sh --reproducible   # also rebuild the bootstrap with
 `test.sh` passes `git archive <commit>` to `docker build` as the context, so
 the image comes from a clean tree at one commit, never from a working tree.
 It builds in two passes (the second labels the image with the first's
-`ritz1_selfhosted` sha256), then runs checks inside the image. The image is
+`ritz1` sha256), then runs checks inside the image. The image is
 tagged `rz-builder:<commit12>-<ritz1-sha12>` and labelled
-`dev.ritz.rz.commit` and `dev.ritz.ritz1-selfhosted.sha256`.
+`dev.ritz.rz.commit` and `dev.ritz.ritz1.sha256`.
 `/rz/BUILDER_INFO` in the image records those values and the clang and
 binutils versions.
 
 Inside the image the workspace is `/rz`. The entrypoint builds and tests
-one package with that image's `ritz1_selfhosted` (passed as `RITZ1` and as
-`--compiler ritz1_selfhosted`, never the default compiler) and writes
+one package with that image's `ritz1` (passed as `RITZ1` and as
+`--compiler ritz1`, never the default compiler) and writes
 `/out`:
 
 ```bash
@@ -49,7 +49,7 @@ docker run --rm --network=none --security-opt seccomp=unconfined \
 A whole checkout can stand in for the image's sources (AGAST #4847): mount
 it read-only and name it as `RZ_ROOT`, and pass the package's in-tree path,
 under `projects/` or not. The compiler is still the image's
-`ritz1_selfhosted`, linked into the private workspace; the checkout's own
+`ritz1`, linked into the private workspace; the checkout's own
 `ritz1/build` is never used. That is how main.yml's `builder-matrix` runs
 each package in its list (`.github/scripts/run_builder_package.sh`): a
 package's tests may read files the image doesn't ship (prism reads angelo's
@@ -87,7 +87,7 @@ docker run ... -v "$PWD/cas:/cache" -e RZ_BUILDER_CACHE=/cache rz-builder:<tag> 
 ```
 
 The store is `/cache/<key>`, where `rz-builder --cache-key` prints the key:
-`ritz1-<first 16 of the dev.ritz.ritz1-selfhosted.sha256 label>-clang-<version>`.
+`ritz1-<first 16 of the dev.ritz.ritz1.sha256 label>-clang-<version>`.
 A new compiler starts an empty store and deletes the other `ritz1-*` ones,
 except a store another run is still in: each run holds `<store>.lock`
 shared for its whole life, and a store is deleted only under that lock
@@ -120,7 +120,7 @@ bash projects/builder/accept.sh rz-builder:<tag>
 ```
 
 That compares the host's `./rz build` and `./rz test` under
-`ritz1_selfhosted` with the container, on ritzlib's tests, sage, rzsh's
+`ritz1` with the container, on ritzlib's tests, sage, rzsh's
 Linux bin, tome, one indium PIC bin, and harland's kernel ELF (build
 only). The two sides must agree on pass/fail and on the test counts.
 
@@ -140,7 +140,7 @@ and pushes nothing.
 
 The image ships ritzlib and ritzunit as packages
 (`projects/ritz/docs/PACKAGES.md` §5): the bootstrap stage's `pack_tree.py`
-packs each with the image's `ritz1_selfhosted` and leaves the packed tree
+packs each with the image's `ritz1` and leaves the packed tree
 at its usual path, so `../ritz/ritzlib` in any `ritz.toml` names a package
 with no edit. A package build in the container compiles its own modules,
 links `libritzlib.a` (`hosted`, or `harland-user` for a Harland ELF) and
@@ -148,7 +148,7 @@ links `libritzlib.a` (`hosted`, or `harland-user` for a Harland ELF) and
 `summary.json`'s `packages` and `cas.by_package` record it. The image
 also ships the rllvm and razm the archives were packed with
 (`/rz/producers`, named by `RITZ_RLLVM` / `RITZ_RAZM`), so a container
-builds neither. A changed compiler (another `ritz1_selfhosted`) refuses the
+builds neither. A changed compiler (another `ritz1`) refuses the
 archives with the reason and compiles both packages from source, to the
 same bytes. A checkout mounted as `RZ_ROOT` brings its own source ritzlib
 and builds its own producers, as before.
@@ -384,12 +384,12 @@ on it. The dedicated agent below is the plan if that changes:
 |---|---|
 | `Dockerfile` | `toolchain` → `bootstrap` → `runtime` (the image) |
 | `Dockerfile.dockerignore` | The context filter for a build from a working tree. BuildKit reads `<Dockerfile>.dockerignore`, so it applies to this image only. |
-| `check_fixed_point.sh` | Stage 2 == stage 3: ritz1_selfhosted rebuilds itself byte for byte |
+| `check_fixed_point.sh` | Stage 2 == stage 3: ritz1 rebuilds itself byte for byte |
 | `stage_tree.py` | Copies the runtime tree (below) out of a checkout |
 | `pack_tree.py` | Packs the staged ritzlib and ritzunit in place; builds the image's rllvm and razm |
 | `collect_toolchain.sh` | Copies the native tools and their `ldd` closure |
 | `test.sh` | Builds the image from `git archive` and tests it by running it |
-| `entrypoint.sh` | Image entrypoint: one package, `ritz1_selfhosted`, artifacts in `/out` |
+| `entrypoint.sh` | Image entrypoint: one package, `ritz1`, artifacts in `/out` |
 | `summary.py` | Writes `summary.json` and copies bins and `.o` files into `/out` |
 | `accept.sh` | Host `./rz` versus the container, on the packages #4823 names |
 | `resolve_image.sh` | A local `rz-builder:src-<key>` for a commit: local, pulled or built. Then prunes the others |
@@ -398,7 +398,7 @@ on it. The dedicated agent below is the plan if that changes:
 ## Survey: what a build executes
 
 Measured on 6892b71c6 by running `./rz0 build --all` and `./rz0 test` (squeeze,
-ritzunit, an example) under `--compiler ritz1_selfhosted`, with a Python
+ritzunit, an example) under `--compiler ritz1`, with a Python
 audit hook (`sys.addaudithook`, via `sitecustomize`) logging every module
 loaded, file opened and subprocess started, in `rz0` and in every Python
 child process.
@@ -410,7 +410,7 @@ child process.
 `build_pipeline` imports `ritz0/module_interface` for interface hashes, which
 pulls in ritz0's front end: lexer, parser, AST, monomorph. ritz0's back end
 (`emitter_llvmlite` and the rest) and llvmlite are **not** loaded when the
-compiler is ritz1_selfhosted, so the image has no llvmlite and no ritz0
+compiler is ritz1, so the image has no llvmlite and no ritz0
 compiler. `stage_tree.PYTHON_FILES` lists the 35 files: `rz0`, nine
 `projects/ritz/*.py` modules, `tools/known_failures.py`, and 24 ritz0
 modules. Nothing outside the standard library is imported.
@@ -430,7 +430,7 @@ with `pip --target`, and the runtime copies them into
 
 | Tool | Called by | When |
 |---|---|---|
-| `ritz1_selfhosted` | `build_pipeline` (`RITZ1_SELFHOSTED_BIN`, a fixed path) | every `.ritz` → `.ll` |
+| `ritz1` | `build_pipeline` (`RITZ1_SELFHOSTED_BIN`, a fixed path) | every `.ritz` → `.ll` |
 | `clang` | `build_pipeline` | every `.ll` → `.o`; links hosted binaries (`clang -nostdlib`, which runs `ld`) |
 | `ld.lld` | `build_pipeline.find_llvm_tool("lld")` | freestanding links with a linker script (prism, angelo, harland) |
 | `lld-link` | `build_pipeline` | UEFI PE/COFF links (harland's bootx64) |
@@ -507,10 +507,10 @@ RITZ_REF_SSH_KEYGEN=/usr/bin/ssh-keygen ./rz test <package>
   (`bench/regressions/...`) and an exclusion that excludes nothing.
 
 `test.sh` checks that this is complete by running
-`rz build --all --compiler ritz1_selfhosted` in the image: every shipped
+`rz build --all --compiler ritz1` in the image: every shipped
 package must build.
 
-### ritz1_selfhosted at runtime
+### ritz1 at runtime
 
 ```
 INTERP   /lib64/ld-linux-x86-64.so.2
@@ -524,7 +524,7 @@ the same interpreter, with no `NEEDED` entries.
 
 ### Base image: glibc, not musl
 
-Alpine would need `gcompat` or glibc's loader for ritz1_selfhosted, and its
+Alpine would need `gcompat` or glibc's loader for ritz1, and its
 clang defaults to `/lib/ld-musl-x86_64.so.1` as the interpreter, so hosted
 binaries built there would differ from CI's. Alpine's Python and LLVM are
 also musl builds, different from the ones CI tests with. A glibc base avoids
@@ -537,8 +537,8 @@ glibc 2.41, about 78 MB unpacked.
    binutils, make, and python3 with venv.
 2. `bootstrap`: llvmlite pinned by `projects/ritz/requirements.lock`, then
    `make -C projects/ritz ritz1-bootstrap`. ritz0 builds ritz1 (stage 1),
-   and ritz1 builds ritz1_selfhosted (stage 2).
-3. `check_fixed_point.sh`: ritz1_selfhosted rebuilds ritz1 through ritz1's
+   and ritz1_bootstrap builds ritz1 (stage 2).
+3. `check_fixed_point.sh`: ritz1 rebuilds ritz1 through ritz1's
    own Makefile (same modules, ritzlib objects, link order and flags; only
    `RITZ1` and `BUILD_DIR` differ) into stage 3, and the build fails unless
    stage 3 is byte-identical to stage 2. On 6892b71c6 all 89 modules'
@@ -567,7 +567,7 @@ plus this directory:
 | `debian:trixie-slim` | 88 MB |
 | Python 3.13 (`python3-minimal` + `libpython3.13-stdlib`) | 31 MB |
 | Native tools + `ldd` closure | 243 MB, of which libLLVM 140 MB, libclang-cpp 61 MB, libz3 28 MB (libLLVM needs it), clang/lld/llvm-ar 6 MB, binutils ~4 MB |
-| `/rz`: rz, Python modules, Ritz sources, ritz1_selfhosted (2.5 MB) | 9.6 MB |
+| `/rz`: rz, Python modules, Ritz sources, ritz1 (2.5 MB) | 9.6 MB |
 
 **Budget: 400 MiB unpacked**, about 13% above the measurement. `test.sh`
 fails above it. The budget is on the unpacked size measured inside the image

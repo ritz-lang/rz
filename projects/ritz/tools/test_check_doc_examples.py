@@ -477,7 +477,7 @@ def test_compiler_identity_names_the_reference_compiler():
 
 
 # ---------------------------------------------------------------------------
-# --compiler ritz1_bootstrap / ritz1_selfhosted (AGAST #3928).
+# --compiler ritz1_bootstrap / ritz1 (AGAST #3928).
 #
 # The gate checked docs with ritz0 alone, so an example ritz1 refuses passed
 # it.  These run against a FAKE ritz1 binary: `make tools-unit` runs before
@@ -509,7 +509,7 @@ FAKE_RITZ1 = {
 
 def _fake_ritz1(tmp_path: Path, monkeypatch, mode: str, ir: str = VALID_IR,
                 name: str = "ritz1_bootstrap") -> Path:
-    """Install an executable stand-in for ritz1 (or ritz1_selfhosted)."""
+    """Install an executable stand-in for ritz1 (or ritz1_bootstrap)."""
     fake = tmp_path / f"fake_{name}"
     if mode == "accept":
         canned = tmp_path / f"canned_{name}.ll"
@@ -537,13 +537,13 @@ def test_planted_example_ritz0_accepts_and_ritz1_refuses_fails_the_gate(tmp_path
 
 
 @pytest.mark.integration
-def test_ritz1_selfhosted_is_checked_with_its_own_binary(tmp_path, monkeypatch):
-    """ritz1 passing must not stand in for ritz1_selfhosted."""
+def test_ritz1_is_checked_with_its_own_binary(tmp_path, monkeypatch):
+    """ritz1_bootstrap passing must not stand in for ritz1."""
     doc = write(tmp_path, GOOD)
     _fake_ritz1(tmp_path, monkeypatch, "accept", name="ritz1_bootstrap")
-    _fake_ritz1(tmp_path, monkeypatch, "refuse", name="ritz1_selfhosted")
+    _fake_ritz1(tmp_path, monkeypatch, "refuse", name="ritz1")
     assert C.main(["--compiler", "ritz1_bootstrap", str(doc)]) == 0
-    assert C.main(["--compiler", "ritz1_selfhosted", str(doc)]) == 1
+    assert C.main(["--compiler", "ritz1", str(doc)]) == 1
 
 
 @pytest.mark.unit
@@ -646,11 +646,11 @@ def test_a_known_failure_is_reported_with_its_ticket_and_does_not_fail(tmp_path,
 
 @pytest.mark.integration
 def test_a_known_failure_is_per_compiler(tmp_path, monkeypatch):
-    """An entry for ritz1 does not excuse ritz1_selfhosted."""
+    """An entry for ritz1_bootstrap does not excuse ritz1."""
     doc = write(tmp_path, GOOD)
-    _fake_ritz1(tmp_path, monkeypatch, "refuse", name="ritz1_selfhosted")
-    report = C.run([doc], jobs=1, verbose=False, compiler="ritz1_selfhosted",
-                   known=_known_for(doc, compiler="ritz1_selfhosted"))
+    _fake_ritz1(tmp_path, monkeypatch, "refuse", name="ritz1")
+    report = C.run([doc], jobs=1, verbose=False, compiler="ritz1",
+                   known=_known_for(doc, compiler="ritz1"))
     assert len(report.failures) == 1
 
 
@@ -730,8 +730,8 @@ def test_bootstrap_job_checks_doc_examples_under_ritz1_after_the_build():
     assert f"make {DOC_TARGET}" in runs, runs
     assert steps[runs.index(f"make {DOC_TARGET}")].workdir == "projects/ritz"
     # The build step (toolchain-build.sh since AGAST #5072) still builds
-    # ritz1_bootstrap + ritz1_selfhosted first; find it by name, not by its command.
-    assert (names.index("Build ritz1_bootstrap + ritz1_selfhosted")
+    # ritz1_bootstrap + ritz1 first; find it by name, not by its command.
+    assert (names.index("Build ritz1_bootstrap + ritz1")
             < runs.index(f"make {DOC_TARGET}"))
     assert "make check-doc-examples" in runs  # ritz0's run stays
 
@@ -750,7 +750,7 @@ def test_doc_target_checks_the_same_docs_under_both_ritz1_compilers():
 
     ritz1_runs = dry(DOC_TARGET)
     compilers = sorted(ln.split("--compiler", 1)[1].split()[0] for ln in ritz1_runs)
-    assert compilers == ["ritz1_bootstrap", "ritz1_selfhosted"], ritz1_runs
+    assert compilers == ["ritz1", "ritz1_bootstrap"], ritz1_runs
     (ritz0_run,) = dry("check-doc-examples")
     docs = ritz0_run.split("check_doc_examples.py", 1)[1].split()
     for ln in ritz1_runs:

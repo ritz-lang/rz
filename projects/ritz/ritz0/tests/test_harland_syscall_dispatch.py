@@ -70,7 +70,7 @@ BOOT_ABI_SRC = HARLAND / "boot_abi" / "src"
 ENTRY = KERNEL_SRC / "syscall" / "runtime" / "entry.ritz"
 METRICS = RITZ_ROOT.parent / "larb" / "tools" / "ritz-metrics" / "ritz_metrics.py"
 
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 # The syscall ABI, as user programs (ritzlib/sys.ritz, indium) encode it.
 # Changing a number here is an ABI break, not a refactor.

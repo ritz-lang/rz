@@ -132,7 +132,7 @@ python3 projects/rz/test/parity.py ./rz0 projects/rz/build/debug/rz
 ./rz clean rz && ./rz build rz --compiler ritz1_bootstrap
 
 # Or with ritz1_bootstrap compiled by itself
-./rz clean rz && ./rz build rz --compiler ritz1_selfhosted
+./rz clean rz && ./rz build rz --compiler ritz1
 
 # Tests
 ./rz test rz             # test/test_args.ritz, then test.sh (CLI + dispatcher)
@@ -225,10 +225,10 @@ So two things that are easy to assume are not true:
 1. **It is not fully Python-free yet.** `build`, `test` and `run` require
    `python3` and `rz0` to be present, and must be run from the workspace
    root so `./rz0` resolves. `clean` needs neither.
-2. **It does not drive `ritz1_selfhosted`.** It hardcodes `--compiler ritz1`.
+2. **It does not drive `ritz1`.** It hardcodes `--compiler ritz1_bootstrap`.
    Running `./rz build <project>` measures the ritz1_bootstrap column a second time.
    For the self-hosted column use
-   `./rz clean <project> && ./rz build <project> --compiler ritz1_selfhosted`.
+   `./rz clean <project> && ./rz build <project> --compiler ritz1`.
 
 `test`, `run`, `clean` and `compare` used to print "Testing project: X" (and
 so on) and exit 0 having done nothing; #2460 made them exit 1, #2790

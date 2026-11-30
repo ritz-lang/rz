@@ -27,7 +27,7 @@ THE TESTS
   256 only through padding is in it: tail padding, an array of padded
   structs, bool + f32, a nested struct, a tagged enum, an Option.
 * Interop: each compiler's object calls the other's definitions, ritz0 with
-  ritz1 and with ritz1_selfhosted, both ways, and checks the values arrive.
+  ritz1_bootstrap and with ritz1, both ways, and checks the values arrive.
 """
 
 import os
@@ -48,8 +48,8 @@ from test_ritz1_large_struct_ret import (
     _ritz0_ll,
 )
 
-SELFHOSTED_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_selfhosted"
-COMPILERS = ("ritz0", "ritz1_bootstrap", "ritz1_selfhosted")
+SELFHOSTED_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
+COMPILERS = ("ritz0", "ritz1_bootstrap", "ritz1")
 
 # x86-64 Linux, as clang writes it for the default target.
 X86_64_DATA_LAYOUT = (
@@ -246,7 +246,7 @@ def _ll(compiler: str, tmp_path: Path, name: str, program: str) -> Path:
         return _ritz0_ll(tmp_path, name, program)
     binary = (
         SELFHOSTED_BIN
-        if compiler == "ritz1_selfhosted"
+        if compiler == "ritz1"
         else RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
     )
     src = tmp_path / f"{name}.ritz"
@@ -380,8 +380,8 @@ def test_byval_align_is_at_least_the_struct_align(size_table, compiler):
     (
         ("ritz0", "ritz1_bootstrap"),
         ("ritz1_bootstrap", "ritz0"),
-        ("ritz0", "ritz1_selfhosted"),
-        ("ritz1_selfhosted", "ritz0"),
+        ("ritz0", "ritz1"),
+        ("ritz1", "ritz0"),
     ),
 )
 def test_structs_straddling_256_cross_compilers_intact(

@@ -10,7 +10,7 @@ which kept its own USER_PKGS list, passed.
 The package list now lives in projects/indium/initramfs.pkgs, and
 projects/indium/tools/stage_initramfs.sh is its one reader (AGAST #4834): an
 entry may pin `compiler=ritz1_bootstrap` (AGAST #5039; it was the builder image's
-ritz1_selfhosted) and name `bin=SRC[:DEST]` or `test=SRC[:DEST]` ELFs.
+ritz1) and name `bin=SRC[:DEST]` or `test=SRC[:DEST]` ELFs.
 AGAST #5092 splits the image: /bin holds the programs a person runs, /test
 the fixtures init's Tier-1 suite and the boot scripts spawn.  These tests
 pin it:
@@ -342,7 +342,7 @@ def test_harland_compiler_is_staged_as_the_bootstrap():
 
 
 def test_only_ritz1_is_pinnable():
-    """ritz1_selfhosted is the bootstrap's fixed-point check, not a compiler
+    """ritz1 is the bootstrap's fixed-point check, not a compiler
     an image is built with (AGAST #5039)."""
     for entry in read_entries():
         for f in entry[1:]:
@@ -453,19 +453,19 @@ def test_stager_stages_fixtures_in_test_and_everything_else_in_bin(stager):
 
 @pytest.mark.integration
 def test_stager_refuses_a_pinned_entry_built_by_another_compiler(stager):
-    r = _stage(stager, str(stager["bin"]), str(stager["test"]), ED_COMPILER="ritz1_selfhosted")
+    r = _stage(stager, str(stager["bin"]), str(stager["test"]), ED_COMPILER="ritz1")
     assert r.returncode == 1, r.stdout + r.stderr
-    assert "FAIL: ed.harland.elf was built by ritz1_selfhosted, not ritz1_bootstrap" in r.stdout
+    assert "FAIL: ed.harland.elf was built by ritz1, not ritz1_bootstrap" in r.stdout
 
 
 @pytest.mark.integration
-def test_stager_refuses_a_ritz1_selfhosted_pin(stager):
+def test_stager_refuses_a_ritz1_pin(stager):
     (stager["root"] / "projects/indium/initramfs.pkgs").write_text(
-        "ed  compiler=ritz1_selfhosted  bin=ed.harland:ed\n"
+        "ed  compiler=ritz1  bin=ed.harland:ed\n"
     )
     r = _stage(stager, str(stager["bin"]), str(stager["test"]))
     assert r.returncode == 1, r.stdout + r.stderr
-    assert "FAIL: ed: compiler=ritz1_selfhosted: only compiler=ritz1_bootstrap can be pinned" in r.stdout
+    assert "FAIL: ed: compiler=ritz1: only compiler=ritz1_bootstrap can be pinned" in r.stdout
     assert not stager["log"].exists()
 
 

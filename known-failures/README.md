@@ -15,12 +15,12 @@ agast    = 1621                 # the ticket; must equal the file name
 
 | gate | read by | compiler | unit |
 |------|---------|----------|------|
-| `build` | `rz build --all`, `rz test --all`, train.sh package tests | `any` (every compiler), or ritz0, ritz1_bootstrap, ritz1_selfhosted (that sweep only) | rz project id (`lexis`, `ritz/ritzlib/tests`) |
-| `parity` | `rz test --all --compiler C` (C's sweep only; never ritz0) | ritz1_bootstrap, ritz1_selfhosted | rz project id whose tests pass under ritz0 |
-| `matrix` | `tools/run_regression_matrix.py` | ritz0, ritz1_bootstrap, ritz1_selfhosted | `file` (its build failures only) or `file::fn` |
-| `regression` | `scripts/regression.sh` (via the CLI) | ritz0, ritz1_bootstrap (covers ritz1_selfhosted) | example key: path under `examples/`, `/` → `_` |
+| `build` | `rz build --all`, `rz test --all`, train.sh package tests | `any` (every compiler), or ritz0, ritz1_bootstrap, ritz1 (that sweep only) | rz project id (`lexis`, `ritz/ritzlib/tests`) |
+| `parity` | `rz test --all --compiler C` (C's sweep only; never ritz0) | ritz1_bootstrap, ritz1 | rz project id whose tests pass under ritz0 |
+| `matrix` | `tools/run_regression_matrix.py` | ritz0, ritz1_bootstrap, ritz1 | `file` (its build failures only) or `file::fn` |
+| `regression` | `scripts/regression.sh` (via the CLI) | ritz0, ritz1_bootstrap (covers ritz1) | example key: path under `examples/`, `/` → `_` |
 | `examples` | `tools/example_tests.py` | ritz0 | test file under `examples/` |
-| `doc` | `tools/check_doc_examples.py` | ritz1_bootstrap, ritz1_selfhosted | `<DOC.md> <12-hex block digest>` |
+| `doc` | `tools/check_doc_examples.py` | ritz1_bootstrap, ritz1 | `<DOC.md> <12-hex block digest>` |
 | `refusal` | `tools/refusal_parity.py` (in the "ritz0 unit tests" step) | ritz1_bootstrap | ritz0 test id, `tests/test_x.py::name[param]`, of a ritz0-only file |
 
 ## Rules (enforced by the parser, so no gate can honour a bad excuse)
@@ -34,18 +34,21 @@ agast    = 1621                 # the ticket; must equal the file name
 - An unexcused failure always gates. No continue-on-error anywhere.
 - Some things are never excusable, and have no gate name to write:
   - **Stage 5** of `scripts/regression.sh` compares ritz1_bootstrap's and
-    ritz1_selfhosted's accept sets with no list at all. Two compilers
+    ritz1's accept sets with no list at all. Two compilers
     disagreeing is a self-hosting bug. That is also why a `regression`
-    ritz1_bootstrap entry covers ritz1_selfhosted, and a selfhosted-only one
+    ritz1_bootstrap entry covers ritz1, and an ritz1-only one
     is refused.
   - **A test-side excuse** for `rz test --all` under ritz0, the reference. A
     behavioural failure is never excusable. A package that cannot compile
     also fails its tests, so the test sweep reads the `build` entries.
-    Under ritz1_bootstrap or ritz1_selfhosted it also reads `parity` (AGAST
+    Under ritz1_bootstrap or ritz1 it also reads `parity` (AGAST
     #4591): a package that builds there but whose tests pass only under ritz0
     is a self-hosted compiler bug, tracked like the matrix's per-fn
     ritz1_bootstrap entries. It never applies to ritz0's sweep, and the build
     sweep ignores it.
+- `ritz1_selfhosted` is the retired name of `ritz1`; the `--compiler` value is
+  accepted for one release as an alias (`projects/ritz/compiler_names.py`)
+  and prints a deprecation notice.
 - New entries are not prevented, only stale ones. Review additions.
 
 `python3 projects/ritz/tools/known_failures.py check` validates every file;

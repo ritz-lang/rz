@@ -26,7 +26,7 @@
 # a package's tests read other packages' files (prism reads angelo's font
 # fixture, buddhafinger ritz1's keyword table), and the image's /rz ships
 # only what a build imports. The compiler is still the image's own
-# ritz1_selfhosted, which the entrypoint links into its private workspace;
+# ritz1, which the entrypoint links into its private workspace;
 # the checkout has none. --network=none: the run needs none.
 # --security-opt seccomp=unconfined: Docker's default profile returns EPERM
 # for io_uring_setup / io_uring_enter / io_uring_register, and ritzlib's

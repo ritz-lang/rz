@@ -2,7 +2,7 @@
 # Self-test for regression.sh's Stage 5 proof hooks (AGAST #3200).
 #
 # scripts/prove-stage5-divergence.sh proves end to end that a ritz1 vs
-# ritz1_selfhosted divergence which a known-failure entry silences in Stage 4 still
+# ritz1 divergence which a known-failure entry silences in Stage 4 still
 # turns the suite red at Stage 5.  It used to get there by text-patching a
 # copy of regression.sh at Stage 4's compile line.  Stage 4 was refactored
 # into differential_worker, the line vanished, the patcher raised, and --
@@ -14,14 +14,14 @@
 #   RITZ_KNOWN_FAILURES                      replaces known-failures/ (a
 #                                            directory; tools/known_failures.py
 #                                            honours it for every gate)
-#   RITZ_REGRESSION_INJECT_SELFHOSTED_REJECT ritz1_selfhosted rejects this
+#   RITZ_REGRESSION_INJECT_SELFHOSTED_REJECT ritz1 rejects this
 #                                            example key without compiling it
 #
 # What must hold:
 #   * unset, neither hook changes anything (the gate never sets them)
-#   * a ritz1 entry in the replacement covers ritz1 and ritz1_selfhosted and
+#   * a ritz1 entry in the replacement covers ritz1_bootstrap and ritz1 and
 #     nothing else
-#   * the reject hook rejects exactly its example, under ritz1_selfhosted
+#   * the reject hook rejects exactly its example, under ritz1
 #     only, and the rejection reaches Stage 5's raw accept set
 #   * the proof exits 2 at once, without running a suite, when the
 #     regression.sh it is pointed at has no hooks
@@ -95,11 +95,11 @@ verdict()    { known_verdict "$1" "$2" fail | cut -f1; }
 echo "Hooks unset: regression.sh behaves as before"
 check "the real list does not excuse the victim (ritz1)" \
       eq "$(verdict ritz1_bootstrap "$VICTIM")" hard
-check "the real list does not excuse the victim (ritz1_selfhosted)" \
-      eq "$(verdict ritz1_selfhosted "$VICTIM")" hard
-worker ritz1_selfhosted "$VICTIM_DIR"
-check "ritz1_selfhosted compiles the example" compiled ritz1_selfhosted 01_hello
-check "and records it accepted" recorded ritz1_selfhosted "$VICTIM" accepted
+check "the real list does not excuse the victim (ritz1)" \
+      eq "$(verdict ritz1 "$VICTIM")" hard
+worker ritz1 "$VICTIM_DIR"
+check "ritz1 compiles the example" compiled ritz1 01_hello
+check "and records it accepted" recorded ritz1 "$VICTIM" accepted
 
 echo "RITZ_KNOWN_FAILURES"
 export RITZ_KNOWN_FAILURES="$SCRATCH/known-failures"
@@ -107,23 +107,23 @@ mkdir -p "$RITZ_KNOWN_FAILURES"
 printf '[[entry]]\ngate = "regression"\ncompiler = "ritz1_bootstrap"\nunit = "%s"\nreason = "synthetic"\nagast = 3200\n' \
     "$VICTIM" > "$RITZ_KNOWN_FAILURES/3200.toml"
 check "ritz1 reads the replacement list" eq "$(verdict ritz1_bootstrap "$VICTIM")" known
-check "ritz1_selfhosted reads ritz1's entry in it" \
-      eq "$(verdict ritz1_selfhosted "$VICTIM")" known
+check "ritz1 reads ritz1_bootstrap's entry in it" \
+      eq "$(verdict ritz1 "$VICTIM")" known
 check "ritz0 is not excused by a ritz1 entry" eq "$(verdict ritz0 "$VICTIM")" hard
 unset RITZ_KNOWN_FAILURES
 
 echo "RITZ_REGRESSION_INJECT_SELFHOSTED_REJECT"
 export RITZ_REGRESSION_INJECT_SELFHOSTED_REJECT="$VICTIM"
-worker ritz1_selfhosted "$VICTIM_DIR"
-check "ritz1_selfhosted records the victim rejected" \
-      recorded ritz1_selfhosted "$VICTIM" rejected
-check "without compiling it" not compiled ritz1_selfhosted 01_hello
-check "and not accepted" not recorded ritz1_selfhosted "$VICTIM" accepted
+worker ritz1 "$VICTIM_DIR"
+check "ritz1 records the victim rejected" \
+      recorded ritz1 "$VICTIM" rejected
+check "without compiling it" not compiled ritz1 01_hello
+check "and not accepted" not recorded ritz1 "$VICTIM" accepted
 check "the stage reports the injected rejection as a failure" \
-      grep -q "$VICTIM: ritz1_selfhosted compile failed" "$SCRATCH/worker.log"
-worker ritz1_selfhosted "$OTHER_DIR"
-check "any other example still compiles" compiled ritz1_selfhosted 02_other
-check "and is recorded accepted" recorded ritz1_selfhosted "$OTHER" accepted
+      grep -q "$VICTIM: ritz1 compile failed" "$SCRATCH/worker.log"
+worker ritz1 "$OTHER_DIR"
+check "any other example still compiles" compiled ritz1 02_other
+check "and is recorded accepted" recorded ritz1 "$OTHER" accepted
 worker ritz1_bootstrap "$VICTIM_DIR"
 check "ritz1 (Stage 3) still compiles the victim" compiled ritz1_bootstrap 01_hello
 check "and records it accepted" recorded ritz1_bootstrap "$VICTIM" accepted

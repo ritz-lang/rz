@@ -98,7 +98,7 @@ change projects/ritz/ritz1/test/test_v.ritz >/dev/null
 eq "$(targets)" "smoke tools-ratchets suite-count ritz1-bootstrap unit ritz1-unit matrix" "ritz1/test runs ritz1's unit suites (no package sweep: no compiler change)"
 has "$(bash "$SP" plan)" "^ritz1-unit	make -C projects/ritz ritz1-unit$" "ritz1-unit runs the Makefile's ritz1 unit suites"
 change projects/ritz/ritz1/src/n.ritz >/dev/null
-has "$(bash "$SP" plan)" "^build-all-ritz1	make -C projects/ritz build-all-ritz1$" "build-all-ritz1 builds every package under ritz1 and ritz1_selfhosted"
+has "$(bash "$SP" plan)" "^build-all-ritz1	make -C projects/ritz build-all-ritz1$" "build-all-ritz1 builds every package under ritz1_bootstrap and ritz1"
 change projects/ritz/docs/LANGUAGE_SPEC.md >/dev/null
 eq "$(targets)" "smoke doc-examples tools-ratchets build-all-ritz1" "a language spec change builds every package under ritz1"
 change projects/ritz/docs/TESTING.md >/dev/null
@@ -106,20 +106,20 @@ eq "$(targets)" "smoke doc-examples tools-ratchets" "other ritz docs do not"
 change projects/harland/netstack/src/arp.ritz >/dev/null
 pk="$(bash "$SP" plan | grep '^pkg:harland')"
 has "$pk" "\./rz build harland --compiler \\\$c" "a package builds under each compiler"
-has "$pk" "for c in ritz0 ritz1_bootstrap ritz1_selfhosted;" "ritz0, ritz1_bootstrap and ritz1_selfhosted"
+has "$pk" "for c in ritz0 ritz1_bootstrap ritz1;" "ritz0, ritz1_bootstrap and ritz1"
 has "$pk" "\./rz test harland" "and still runs its tests"
 has "$pk" "known_failures\.py list --gate build --compiler" "a compiler a known-failures build entry excuses is skipped"
 # Run the command against stubs: rz logs its args (and fails a ritz1 build),
-# known_failures.py excuses harland under ritz1_selfhosted only.
+# known_failures.py excuses harland under ritz1 only.
 mkdir -p "$T/stub/projects/ritz/tools"
 printf '#!/usr/bin/env bash\necho "$*" >> rz.log\n[[ "$*" != "build harland --compiler ritz1_bootstrap" ]]\n' > "$T/stub/rz"
 chmod +x "$T/stub/rz"
-printf 'import sys\nif sys.argv[-1] == "ritz1_selfhosted":\n    print("harland\\tAGAST #1: stub")\n' > "$T/stub/projects/ritz/tools/known_failures.py"
+printf 'import sys\nif sys.argv[-1] == "ritz1":\n    print("harland\\tAGAST #1: stub")\n' > "$T/stub/projects/ritz/tools/known_failures.py"
 (cd "$T/stub" && bash -c "$(cut -f2 <<<"$pk")" >out.log 2>&1); rc=$?
 eq "$(paste -sd'|' "$T/stub/rz.log")" "build harland --compiler ritz0|build harland --compiler ritz1_bootstrap|test harland|test harland --compiler ritz1_bootstrap" \
     "pkg: builds under each compiler in full, skips an excused one, then tests under ritz0 and ritz1"
 eq "$rc" 1 "a failed build under ritz1 fails the target"
-has "$(cat "$T/stub/out.log")" "build under ritz1_selfhosted excused" "and says which build it skipped"
+has "$(cat "$T/stub/out.log")" "build under ritz1 excused" "and says which build it skipped"
 # AGAST #4917: #4892's pkg:harland/nic passed smoke, then the train went red
 # at [Test every package with ritz1] (`./rz test --all --compiler ritz1_bootstrap`):
 # its tests compiled e1000e.ritz, which only ritz1 could not emit.  pkg: now
@@ -157,7 +157,7 @@ nest="$(git rev-parse HEAD~2)"; git mv -k projects/harland/netstack/ritz.toml pr
 eq "$(targets "$nest^!")" "smoke tools-ratchets suite-count ritz1-bootstrap unit pkg:harland pkg:harland/netstack" "the planned commit's tree decides, not the work tree"
 git reset -q --hard HEAD~1
 # AGAST #4813: a top-level package rz.toml excludes (buddhafinger: built with
-# ritz1_selfhosted only) runs its dedicated entry, never pkg:'s
+# ritz1 only) runs its dedicated entry, never pkg:'s
 # three-compiler build, which is the sweep the exclusion keeps it out of.
 printf '"projects/editor" = "make -C projects/editor test"\n' >> rz.toml
 change projects/editor/ritz.toml >/dev/null
@@ -169,7 +169,7 @@ has "$(bash "$SP" plan)" "^entry:editor	make -C projects/editor test$" "entry: r
 # builder even if rz.toml excludes it (it has no make test to run).  Reset
 # after, so the range assertion below is unchanged.
 mark="$(git rev-parse HEAD)"
-printf '"projects/buddhafinger" = "ritz1_selfhosted only, #4782"\n"projects/builder" = "not a package"\n' >> rz.toml
+printf '"projects/buddhafinger" = "ritz1 only, #4782"\n"projects/builder" = "not a package"\n' >> rz.toml
 change projects/buddhafinger/ritz.toml >/dev/null
 change projects/buddhafinger/src/main.ritz projects/builder/test.sh >/dev/null
 eq "$(targets)" "smoke tools-ratchets ritz1-bootstrap builder entry:buddhafinger" "builder and an excluded package in one diff: builder, and buddhafinger's entry:"
@@ -243,7 +243,7 @@ git reset -q --hard "$mark"
 #    projects/ plans pkg:rz.  Modifying an existing one does not: the member
 #    set, not its contents, is what the corpus follows.
 # 2. #5242 added a ritzlib test that ritz0 accepted and ritz1 refused:
-#    ritzlib's tests also run under ritz1 and ritz1_selfhosted
+#    ritzlib's tests also run under ritz1_bootstrap and ritz1
 #    (ritzlib-tests-ritz1), so any ritzlib path plans ritzlib-ritz1 too.
 mark="$(git rev-parse HEAD)"
 hda="$(change projects/harland/hda_abi/ritz.toml)"
@@ -272,7 +272,7 @@ eq "$(targets "$toml^..HEAD")" "smoke doc-examples suite-count ritz1-bootstrap t
 has "$(bash "$SP" plan)" "^unit	make -C projects/ritz unit$" "plan prints each target's command, tab-separated"
 
 # AGAST #5000: ritz1-bootstrap runs before every target that runs ritz1 or
-# ritz1_selfhosted (unit's ritz1_selfhosted rows, tools-unit's ritz1 tests,
+# ritz1 (unit's ritz1 rows, tools-unit's ritz1 tests,
 # ritz1-unit, the matrix, the package sweeps).  Planned after them, a fresh
 # worktree failed ~6k unit rows on missing binaries and a reused one ran them
 # on stale ones.  The ritz0-only targets stay ahead of it (cheap and broad
@@ -289,14 +289,14 @@ git reset -q --hard "$s"
 change projects/ritz/ritz0/v.py projects/ritz/tools/v.py >/dev/null
 eq "$(targets)" "smoke suite-count ritz1-bootstrap tools-unit unit matrix build-all-ritz1" "tools-unit (its tests run ritz1) follows ritz1-bootstrap too"
 git reset -q --hard "$s"
-has "$(bash "$SP" plan)" "^pkg:spire	rc=0; for c in ritz0 ritz1_bootstrap ritz1_selfhosted; .*\./rz test spire [|][|] rc=1; .*\./rz test spire --compiler ritz1_bootstrap [|][|] rc=1; fi; exit .rc$" "a package's command builds it under each compiler, then tests it under ritz0 and ritz1"
+has "$(bash "$SP" plan)" "^pkg:spire	rc=0; for c in ritz0 ritz1_bootstrap ritz1; .*\./rz test spire [|][|] rc=1; .*\./rz test spire --compiler ritz1_bootstrap [|][|] rc=1; fi; exit .rc$" "a package's command builds it under each compiler, then tests it under ritz0 and ritz1"
 
 # AGAST #4777: the plan is the floor.  A room adds targets by judgment
 # (`+<target>`) and its quote names them, after the plan's, each once.
 eq "$(targets +ritzlib-ritz1 +pkg:nexus +smoke)" "smoke suite-count ritz1-bootstrap tools-unit unit matrix build-all-ritz1 pkg:angelo pkg:spire ritzlib-ritz1 pkg:nexus" \
     "plan +<target> adds extras after the floor, each once"
 eq "$(targets "$s^!" +build-all)" "smoke suite-count ritz1-bootstrap tools-unit unit matrix build-all-ritz1 pkg:angelo pkg:spire build-all" "extras combine with a range"
-has "$(bash "$SP" plan +ritzlib-ritz1)" "^ritzlib-ritz1	make -C projects/ritz ritzlib-tests-ritz1$" "ritzlib-ritz1 runs ritzlib's tests under ritz1 and ritz1_selfhosted"
+has "$(bash "$SP" plan +ritzlib-ritz1)" "^ritzlib-ritz1	make -C projects/ritz ritzlib-tests-ritz1$" "ritzlib-ritz1 runs ritzlib's tests under ritz1_bootstrap and ritz1"
 out="$(bash "$SP" plan +no-such 2>&1)"; rc=$?
 [[ $rc -ne 0 ]] && has "$out" "unknown target no-such" "an unknown extra is refused" || bad "an unknown extra is refused (rc=$rc)"
 

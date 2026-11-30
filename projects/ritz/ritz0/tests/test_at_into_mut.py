@@ -13,7 +13,7 @@ one is too where it lands in `@&T` or `:&`, with this message and not #2339's:
 
 The walk is #2338's, so a `*T` ends it, and what's behind one isn't judged.
 
-Each row runs on ritz0, ritz1 and ritz1_selfhosted, and all three must report
+Each row runs on ritz0, ritz1_bootstrap and ritz1, and all three must report
 the same `line:col: message`.
 
 `@x` of a `var` into `@&T` or `:&` is #2339's error, whether an `@x` held in a `*T`

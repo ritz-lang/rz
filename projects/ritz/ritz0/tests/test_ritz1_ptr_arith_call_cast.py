@@ -24,7 +24,7 @@ import test_ritz1_for_header as for_header
 compile_with = for_header.compile_with
 run_with = for_header.run_with
 
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 EXPECTED = 7
 
 # element type -> (literal suffix, sizeof)
@@ -77,7 +77,7 @@ def test_call_or_cast_operand_strides_by_element(run_with, compiler, ty, shape):
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1_selfhosted"])
+@pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1"])
 @pytest.mark.parametrize("ty", ["i16", "i32", "f64"])
 @pytest.mark.parametrize("shape", ["call_add", "cast_add"])
 def test_the_offset_is_scaled_by_sizeof(compile_with, compiler, ty, shape):
@@ -93,7 +93,7 @@ LLVM = {"i16": "i16", "i32": "i32", "f64": "double"}
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1_selfhosted"])
+@pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1"])
 @pytest.mark.parametrize("ty", sorted(LLVM))
 @pytest.mark.parametrize("shape", ["call_bare", "call_add", "cast_add", "cast_chain"])
 def test_the_load_is_the_element_width(compile_with, compiler, ty, shape):
