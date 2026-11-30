@@ -551,6 +551,11 @@ fn mkdir_parents(path: StrView)
 # In-memory sig representation
 # ============================================================================
 
+# One recorded import path (a heap copy) and its FNV1a-64.
+struct SigDep
+    path: StrView
+    hash: u64
+
 struct SigData
     source_hash:   u64
     # Cached whole-module LLVM IR (the entire output .ll), so the fast path
@@ -560,20 +565,14 @@ struct SigData
     # FNV1a-64 of the compiler binary + target OS + import search path that
     # produced `module_ir` (AGAST #1279).  0 means "unknown" and never matches.
     compiler_hash: u64
-    # Transitive imports: canonical path (a heap copy) and content hash.
-    dep_paths:     *StrView
-    dep_hashes:    *u64
-    dep_count:     i32
-    dep_cap:       i32
+    # Transitive imports (AGAST #5048: one Vec<SigDep>, not two parallel
+    # `*T` arrays with a count and a `_cap`), and the candidates import
+    # resolution probed and missed (the hash only speeds up de-duping).
+    deps:          Vec<SigDep>
     # 1 when the sig carried an `import_hashes` record.  A sig without one
     # cannot vouch for its imports and is never reused.
     has_deps:      i32
-    # Candidates import resolution probed and missed (AGAST #2030): absolute
-    # path (a heap copy) and its FNV1a-64, which only speeds up de-duping.
-    miss_paths:    *StrView
-    miss_hashes:   *u64
-    miss_count:    i32
-    miss_cap:      i32
+    misses:        Vec<SigDep>
     # 1 when the record is complete: read from a well-formed `import_misses`,
     # or taken from a compile that recorded every miss.  A sig without one
     # cannot vouch for its misses and is never reused.
@@ -587,49 +586,29 @@ pub fn sig_data_new() -> *SigData
     sd.source_hash = 0
     sd.compiler_hash = 0
     sd.module_ir = strview_empty()
-    sd.dep_paths = null
-    sd.dep_hashes = null
-    sd.dep_count = 0
-    sd.dep_cap = 0
+    sd.deps = vec_new<SigDep>()
     sd.has_deps = 0
-    sd.miss_paths = null
-    sd.miss_hashes = null
-    sd.miss_count = 0
-    sd.miss_cap = 0
+    sd.misses = vec_new<SigDep>()
     sd.has_misses = 0
     return sd
 
 fn sig_data_free_deps(sd: *SigData)
-    var i: i32 = 0
-    while i < sd.dep_count
-        let p: StrView = *(sd.dep_paths + i)
+    var i: i64 = 0
+    while i < sd.deps.len()
+        let p: StrView = sd.deps.get(i).path
         if p.ptr != null
             free(p.ptr)
         i = i + 1
-    if sd.dep_paths != null
-        free(sd.dep_paths as *u8)
-    if sd.dep_hashes != null
-        free(sd.dep_hashes as *u8)
-    sd.dep_paths = null
-    sd.dep_hashes = null
-    sd.dep_count = 0
-    sd.dep_cap = 0
+    sd.deps.deinit()
 
 fn sig_data_free_misses(sd: *SigData)
-    var i: i32 = 0
-    while i < sd.miss_count
-        let p: StrView = *(sd.miss_paths + i)
+    var i: i64 = 0
+    while i < sd.misses.len()
+        let p: StrView = sd.misses.get(i).path
         if p.ptr != null
             free(p.ptr)
         i = i + 1
-    if sd.miss_paths != null
-        free(sd.miss_paths as *u8)
-    if sd.miss_hashes != null
-        free(sd.miss_hashes as *u8)
-    sd.miss_paths = null
-    sd.miss_hashes = null
-    sd.miss_count = 0
-    sd.miss_cap = 0
+    sd.misses.deinit()
 
 # Free SigData and all owned heap allocations.
 pub fn sig_data_free(sd: *SigData)
@@ -653,66 +632,30 @@ pub fn sig_copy_view(v: StrView) -> StrView
 
 # Append a dependency, copying `path_sv`.
 fn sig_data_add_dep(sd: *SigData, path_sv: StrView, h: u64)
-    if sd.dep_count >= sd.dep_cap
-        var new_cap: i32 = sd.dep_cap * 2
-        if new_cap < 16
-            new_cap = 16
-        let np: *StrView = malloc((new_cap as i64) * sizeof(StrView)) as *StrView
-        let nh: *u64 = malloc((new_cap as i64) * 8) as *u64
-        if np == null or nh == null
-            return
-        if sd.dep_count > 0
-            memcpy(np as *u8, sd.dep_paths as *u8, (sd.dep_count as i64) * sizeof(StrView))
-            memcpy(nh as *u8, sd.dep_hashes as *u8, (sd.dep_count as i64) * 8)
-        if sd.dep_paths != null
-            free(sd.dep_paths as *u8)
-        if sd.dep_hashes != null
-            free(sd.dep_hashes as *u8)
-        sd.dep_paths = np
-        sd.dep_hashes = nh
-        sd.dep_cap = new_cap
     let copy: StrView = sig_copy_view(path_sv)
     if copy.ptr == null
         return
-    *(sd.dep_paths + sd.dep_count) = copy
-    *(sd.dep_hashes + sd.dep_count) = h
-    sd.dep_count = sd.dep_count + 1
+    if not sd.deps.push(SigDep { path: copy, hash: h })
+        free(copy.ptr)
 
 # Append a missed candidate, copying `path_sv`, unless it is
 # already listed (one import probes the same candidates from every importer).
 # Returns 1 when the path is listed afterwards, 0 if out of memory.
 fn sig_data_add_miss(sd: *SigData, path_sv: StrView) -> i32
     let h: u64 = fnv1a_bytes(path_sv)
-    var i: i32 = 0
-    while i < sd.miss_count
-        if *(sd.miss_hashes + i) == h
-            if (*(sd.miss_paths + i)).eq(path_sv)
+    var i: i64 = 0
+    while i < sd.misses.len()
+        let d: SigDep = sd.misses.get(i)
+        if d.hash == h
+            if d.path.eq(path_sv)
                 return 1
         i = i + 1
-    if sd.miss_count >= sd.miss_cap
-        var new_cap: i32 = sd.miss_cap * 2
-        if new_cap < 16
-            new_cap = 16
-        let np: *StrView = malloc((new_cap as i64) * sizeof(StrView)) as *StrView
-        let nh: *u64 = malloc((new_cap as i64) * 8) as *u64
-        if np == null or nh == null
-            return 0
-        if sd.miss_count > 0
-            memcpy(np as *u8, sd.miss_paths as *u8, (sd.miss_count as i64) * sizeof(StrView))
-            memcpy(nh as *u8, sd.miss_hashes as *u8, (sd.miss_count as i64) * 8)
-        if sd.miss_paths != null
-            free(sd.miss_paths as *u8)
-        if sd.miss_hashes != null
-            free(sd.miss_hashes as *u8)
-        sd.miss_paths = np
-        sd.miss_hashes = nh
-        sd.miss_cap = new_cap
     let copy: StrView = sig_copy_view(path_sv)
     if copy.ptr == null
         return 0
-    *(sd.miss_paths + sd.miss_count) = copy
-    *(sd.miss_hashes + sd.miss_count) = h
-    sd.miss_count = sd.miss_count + 1
+    if not sd.misses.push(SigDep { path: copy, hash: h })
+        free(copy.ptr)
+        return 0
     return 1
 
 
@@ -788,22 +731,19 @@ pub fn sig_take_deps(sd: *SigData)
         sd.has_misses = 0
     if g_dep_record == null
         return
-    sd.miss_paths = g_dep_record.miss_paths
-    sd.miss_hashes = g_dep_record.miss_hashes
-    sd.miss_count = g_dep_record.miss_count
-    sd.miss_cap = g_dep_record.miss_cap
-    g_dep_record.miss_paths = null
-    g_dep_record.miss_hashes = null
-    g_dep_record.miss_count = 0
-    g_dep_record.miss_cap = 0
-    sd.dep_paths = g_dep_record.dep_paths
-    sd.dep_hashes = g_dep_record.dep_hashes
-    sd.dep_count = g_dep_record.dep_count
-    sd.dep_cap = g_dep_record.dep_cap
-    g_dep_record.dep_paths = null
-    g_dep_record.dep_hashes = null
-    g_dep_record.dep_count = 0
-    g_dep_record.dep_cap = 0
+    # Move the recorded paths (heap copies) into `sd`, then clear the record
+    # without freeing them: SigDep has no Drop, so ownership transfers by a
+    # plain element copy and a clear of the source.
+    var i: i64 = 0
+    while i < g_dep_record.misses.len()
+        sd.misses.push(g_dep_record.misses.get(i))
+        i = i + 1
+    g_dep_record.misses.clear()
+    i = 0
+    while i < g_dep_record.deps.len()
+        sd.deps.push(g_dep_record.deps.get(i))
+        i = i + 1
+    g_dep_record.deps.clear()
 
 
 # ============================================================================
@@ -1008,17 +948,18 @@ fn sig_serialize(sd: *SigData, buf: *Vec<u8>)
     buf.push_view(",\n")
 
     buf.push_view("  \"import_hashes\": {")
-    if sd.dep_count == 0
+    if sd.deps.len() == 0
         buf.push_view("}")
     else
         buf.push(10)       # '\n'
-        var i: i32 = 0
-        while i < sd.dep_count
+        var i: i64 = 0
+        while i < sd.deps.len()
+            let d: SigDep = sd.deps.get(i)
             buf.push_view("    ")
-            emit_sig_string(buf, *(sd.dep_paths + i))
+            emit_sig_string(buf, d.path)
             buf.push_view(": ")
-            emit_hex16(buf, *(sd.dep_hashes + i))
-            if i + 1 < sd.dep_count
+            emit_hex16(buf, d.hash)
+            if i + 1 < sd.deps.len()
                 buf.push(44)   # ','
             buf.push(10)
             i = i + 1
@@ -1027,14 +968,14 @@ fn sig_serialize(sd: *SigData, buf: *Vec<u8>)
     # Omitted when the record is incomplete, so the sig is never reused.
     if sd.has_misses == 1
         buf.push_view(",\n  \"import_misses\": [")
-        var j: i32 = 0
-        while j < sd.miss_count
+        var j: i64 = 0
+        while j < sd.misses.len()
             buf.push_view("\n    ")
-            emit_sig_string(buf, *(sd.miss_paths + j))
-            if j + 1 < sd.miss_count
+            emit_sig_string(buf, sd.misses.get(j).path)
+            if j + 1 < sd.misses.len()
                 buf.push(44)   # ','
             j = j + 1
-        if sd.miss_count > 0
+        if sd.misses.len() > 0
             buf.push_view("\n  ")
         buf.push(93)           # ']'
     buf.push_view("\n}\n")
@@ -1098,13 +1039,14 @@ fn dep_text_matches(src: StrView, want: u64) -> i32
 fn sig_deps_unchanged(sd: *SigData) -> i32
     if sd.has_deps == 0
         return 0
-    var i: i32 = 0
-    while i < sd.dep_count
-        let bytes: Vec<u8> = match read_whole_file(*(sd.dep_paths + i))
+    var i: i64 = 0
+    while i < sd.deps.len()
+        let d: SigDep = sd.deps.get(i)
+        let bytes: Vec<u8> = match read_whole_file(d.path)
             Some(b) => b
             None => return 0
         let src: StrView = bytes.as_view()
-        let want: u64 = *(sd.dep_hashes + i)
+        let want: u64 = d.hash
         var same: i32 = 0
         if fnv1a_bytes(src) == want
             same = 1
@@ -1121,9 +1063,9 @@ fn sig_deps_unchanged(sd: *SigData) -> i32
 fn sig_misses_absent(sd: *SigData) -> i32
     if sd.has_misses == 0
         return 0
-    var i: i32 = 0
-    while i < sd.miss_count
-        var file: Fd = fd_open(*(sd.miss_paths + i), O_RDONLY, 0).unwrap_or(fd_adopt(-1))
+    var i: i64 = 0
+    while i < sd.misses.len()
+        var file: Fd = fd_open(sd.misses.get(i).path, O_RDONLY, 0).unwrap_or(fd_adopt(-1))
         if file.valid()
             file.close()
             return 0

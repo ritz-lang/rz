@@ -26,7 +26,7 @@ def test_counts_the_five_forms():
             '    name: *u8',
         ]
     )
-    assert rt.count_file(text) == {"c_literals": 3, "emit_str": 2, "u8_params": 2, "u8_locals": 2, "u8_fields": 1}
+    assert rt.count_file(text) == {**dict.fromkeys(rt.COLUMNS, 0), "c_literals": 3, "emit_str": 2, "u8_params": 2, "u8_locals": 2, "u8_fields": 1}
 
 
 # AGAST #5044: a view unwrapped into a raw `*u8` local is the C form inside a
@@ -96,6 +96,14 @@ def test_an_added_unwrap_breaks_the_ratchet(tmp_path):
     assert rt.main(["--src", str(src), "--baseline", str(base)]) == 1
 
 
+def test_raw_allocation_is_counted():
+    text = "    let p = malloc(8)\n    let q = realloc(p, 16)\n    free(q)\n    # malloc(9) in a comment\n    format_into(s, \"malloc(9)\")\n"
+    row = rt.count_file(text)
+    assert row["malloc"] == 1
+    assert row["realloc"] == 1
+    assert row["free"] == 1
+
+
 def test_a_string_holding_the_words_is_not_a_call():
     row = rt.count_file('    format_into(s, "emit_str(x) is the old form")\n')
     assert row["emit_str"] == 0
@@ -107,7 +115,7 @@ def test_a_ported_form_counts_nothing():
 
 
 def test_a_count_above_its_pin_is_a_breach_and_below_is_not():
-    row = {"c_literals": 3, "emit_str": 2, "u8_params": 1, "u8_locals": 1, "u8_fields": 0}
+    row = {**dict.fromkeys(rt.COLUMNS, 0), "c_literals": 3, "emit_str": 2, "u8_params": 1, "u8_locals": 1}
     assert rt.breaches({"f": row}, {"f": row}) == []
     assert rt.breaches({"f": row}, {"f": {**row, "c_literals": 4, "u8_params": 9}}) == []
     assert rt.breaches({"f": row}, {"f": {**row, "c_literals": 2}}) == ["f.c_literals: 3 > pin 2"]
