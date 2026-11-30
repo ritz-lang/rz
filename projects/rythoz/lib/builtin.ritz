@@ -11,24 +11,37 @@
 # the covered subset; the differential fixture compares both the result and
 # the exception line.
 
-import ritzlib.bigint { bigint_from_radix }
+import ritzlib.bigint { BigInt, bigint_from_radix, bigint_from_u64 }
+import ritzlib.float { float_bits, parse_f64 }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.math.bits { is_inf, is_nan }
 import ritzlib.option { Option }
-import ritzlib.float { parse_f64 }
 import ritzlib.result { Result }
-import ritzlib.string { String, string_from, string_new }
+import ritzlib.string { String, string_from, string_new, string_with_cap }
 import ritzlib.strview { StrView }
 
+import lib.chars { ascii_lower, is_dec_digit, is_letter }
 import lib.value { DictEntry, ObjKind, Object, Value, ValueHeap, ValueError }
 import lib.builtin.exceptions { ExceptionKind, PyError, type_error, value_error }
-import lib.builtin.iter { IterArena, IterHandle, collect, iter_of }
+import lib.builtin.iter { IterArena, IterHandle, collect, is_iterable, iter_of }
 import lib.builtin.object {
     memory_error, value_len, value_repr, value_str, value_truthy,
     value_type_name,
 }
 import lib.builtin.sys { TextOutput }
 import lib.builtin.type { NamedValue, TypeId, TypeTable }
+
+const MIN_INT_BASE: i64 = 2
+const MAX_INT_BASE: i64 = 36
+const PREFIX_LEN: i64 = 2                    # "0x", "0o" or "0b"
+
+# An f64's layout: 52 stored mantissa bits under an 11-bit biased exponent.
+const F64_MANTISSA_BITS: u64 = 52
+const F64_EXPONENT_MASK: u64 = 0x7FF
+const F64_MANTISSA_MASK: u64 = 0xFFFFFFFFFFFFF
+const F64_IMPLICIT_ONE: u64 = 0x10000000000000
+const F64_EXPONENT_BIAS: i64 = 1075          # 1023, plus 52 to make the mantissa an integer
+const I64_SPAN: f64 = 9223372036854775808.0  # 2**63: floats below it in magnitude fit an i64
 
 # Every name the VM may look up in the builtin namespace.
 pub enum Builtin
@@ -181,37 +194,82 @@ fn parse_int(h: @&ValueHeap, value: Value, base: i64) -> Result<Value, PyError>
             format_into(@&message, "int() argument must be a string, a bytes-like object or a real number, not '{value_type_name(value)}'")
             Err(type_error(message.as_view()))
 
-# Parse `text` in `base` (0 auto-detects a 0x/0o/0b prefix), then allocate.
+# Parse `text` as an int literal in `base`, then allocate. The error names
+# the base the caller gave, 0 included, as CPython's does.
 fn parse_int_text(h: @&ValueHeap, original: Value, text: StrView, base: i64) -> Result<Value, PyError>
-    if base != 0 and (base < 2 or base > 36)
+    if base != 0 and (base < MIN_INT_BASE or base > MAX_INT_BASE)
         return Err(value_error("int() base must be >= 2 and <= 36, or 0"))
-    let trimmed: StrView = text.trim()
-    if base != 0
-        return parse_radix(h, original, trimmed, base)
-    var unsigned: StrView = trimmed
-    if unsigned.starts_with("+") or unsigned.starts_with("-")
-        unsigned = unsigned.skip(1)
-    if unsigned.starts_with("0x") or unsigned.starts_with("0X")
-        return parse_prefixed(h, original, trimmed, unsigned, 16)
-    if unsigned.starts_with("0o") or unsigned.starts_with("0O")
-        return parse_prefixed(h, original, trimmed, unsigned, 8)
-    if unsigned.starts_with("0b") or unsigned.starts_with("0B")
-        return parse_prefixed(h, original, trimmed, unsigned, 2)
-    parse_radix(h, original, trimmed, 10)
+    match int_literal(text.trim(), base)
+        Some(number) => allocate(h.big_int(number))
+        None => Err(invalid_int_literal(h, original, base))
 
-# A prefixed literal: keep a leading sign, drop the two prefix bytes.
-fn parse_prefixed(h: @&ValueHeap, original: Value, whole: StrView, unsigned: StrView, radix: i64) -> Result<Value, PyError>
-    var joined: String = string_from(whole.take(whole.len - unsigned.len))
-    let appended: bool = joined.push_str(unsigned.skip(2))
-    parse_radix(h, original, joined.as_view(), radix)
+# The integer `text` spells in `base`, or None when it is not one, by
+# Python's rules: an optional sign; a `0x`/`0o`/`0b` prefix that base 0 reads
+# and its own base allows; single underscores between digits and one after a
+# prefix; and in base 0 no leading zero before a non-zero digit.
+fn int_literal(text: StrView, base: i64) -> Option<BigInt>
+    var digits: String = string_with_cap(text.len)
+    var body: StrView = text
+    if body.starts_with("+") or body.starts_with("-")
+        digits.push(body.get(0))
+        body = body.skip(1)
+    var radix: i64 = if base == 0 then 10 else base
+    match prefix_radix(body)
+        Some(named) =>
+            if base == 0 or base == named
+                radix = named
+                body = body.skip(PREFIX_LEN)
+                if body.starts_with("_")
+                    body = body.skip(1)
+        None =>
+            if base == 0 and has_leading_zero(body)
+                return None
+    if body.len == 0 or not is_alnum(body.get(0))
+        return None
+    match without_underscores(body, is_alnum)
+        Some(bare) => digits.push_str(bare.as_view())
+        None => return None
+    match bigint_from_radix(digits.as_view(), radix)
+        Ok(number) => Some(number)
+        Err(_) => None
 
-# Parse digits in `radix`, or CPython's invalid-literal message.
-fn parse_radix(h: @&ValueHeap, original: Value, digits: StrView, radix: i64) -> Result<Value, PyError>
-    if digits.len == 0
-        return Err(invalid_int_literal(h, original, radix))
-    match bigint_from_radix(digits, radix)
-        Ok(number) => allocate(h.big_int(number))
-        Err(_) => Err(invalid_int_literal(h, original, radix))
+# The radix a `0x`, `0o` or `0b` prefix names, or None when `text` has none.
+fn prefix_radix(text: StrView) -> Option<i64>
+    if text.len < PREFIX_LEN or text.get(0) != '0'
+        return None
+    match ascii_lower(text.get(1))
+        'x' => Some(16)
+        'o' => Some(8)
+        'b' => Some(2)
+        _ => None
+
+# True for a decimal literal whose leading zero is followed by a non-zero
+# digit, which base 0 refuses ("00" reads, "010" does not).
+fn has_leading_zero(body: StrView) -> bool
+    if not body.starts_with("0")
+        return false
+    for b in body
+        if b != '0' and b != '_'
+            return true
+    false
+
+# `text` without its underscores, or None when one is not between two bytes
+# `is_digit` accepts: Python's rule for underscores in a numeric literal.
+fn without_underscores(text: StrView, is_digit: fn(u8) -> bool) -> Option<String>
+    var out: String = string_with_cap(text.len)
+    for i in 0..text.len
+        let b: u8 = text.get(i)
+        if b != '_'
+            out.push(b)
+        else if i == 0 or i + 1 >= text.len
+            return None
+        else if not is_digit(text.get(i - 1)) or not is_digit(text.get(i + 1))
+            return None
+    Some(out)
+
+# True for an ASCII digit or letter: a digit in some base up to 36.
+fn is_alnum(b: u8) -> bool
+    is_dec_digit(b) or is_letter(b)
 
 # "invalid literal for int() with base N: 'text'", CPython's text.
 fn invalid_int_literal(h: @&ValueHeap, original: Value, base: i64) -> PyError
@@ -261,13 +319,23 @@ pub fn builtin_int(h: @&ValueHeap, args: @Vec<Value>, base: Option<i64>) -> Resu
                             format_into(@&message, "int() argument must be a string, a bytes-like object or a real number, not '{value_type_name(first)}'")
                             Err(type_error(message.as_view()))
 
-# A float truncated toward zero, with CPython's two errors.
+# A float truncated toward zero, with CPython's two errors. Past the i64
+# range a float is an exact integer, its mantissa times a power of two.
 fn float_to_int(h: @&ValueHeap, f: f64) -> Result<Value, PyError>
     if is_nan(f)
         return Err(value_error("cannot convert float NaN to integer"))
     if is_inf(f)
         return Err(PyError.new(ExceptionKind.OverflowError, "cannot convert float infinity to integer"))
-    int_result(h, f as i64)
+    if f >= 0.0 - I64_SPAN and f < I64_SPAN
+        return int_result(h, f as i64)
+    let bits: u64 = float_bits(f)
+    let biased: u64 = (bits >> F64_MANTISSA_BITS) & F64_EXPONENT_MASK
+    let mantissa: BigInt = bigint_from_u64((bits & F64_MANTISSA_MASK) | F64_IMPLICIT_ONE)
+    let magnitude: BigInt = match mantissa.shl(biased as i64 - F64_EXPONENT_BIAS)
+        Ok(shifted) => shifted
+        Err(_) => return Err(memory_error())
+    let number: BigInt = if f < 0.0 then magnitude.neg() else magnitude
+    allocate(h.big_int(number))
 
 # float(), float(x).
 pub fn builtin_float(h: @&ValueHeap, args: @Vec<Value>) -> Result<Value, PyError>
@@ -305,14 +373,21 @@ fn int_value_to_float(h: @&ValueHeap, value: Value) -> Result<Value, PyError>
         Ok(f) => allocate(h.float(f))
         Err(_) => Err(PyError.new(ExceptionKind.OverflowError, "int too large to convert to float"))
 
-# A string parsed as a float, or CPython's conversion message.
+# A string parsed as a float, or CPython's conversion message. Underscores
+# may sit between digits, as in a float literal.
 fn parse_float(h: @&ValueHeap, value: Value) -> Result<Value, PyError>
     let shown: String = match value_str(h, value)
         Ok(text) => text
         Err(_) => return Err(type_error("could not convert string to float"))
-    match parse_f64(shown.as_view().trim())
-        Ok(f) => allocate(h.float(f))
-        Err(_) =>
+    let parsed: Option<f64> = match without_underscores(shown.as_view().trim(), is_dec_digit)
+        Some(bare) =>
+            match parse_f64(bare.as_view())
+                Ok(f) => Some(f)
+                Err(_) => None
+        None => None
+    match parsed
+        Some(f) => allocate(h.float(f))
+        None =>
             var message: String = string_new()
             let quoted: String = match value_repr(h, value)
                 Ok(text) => text
@@ -390,7 +465,8 @@ pub fn builtin_set(arena: @&IterArena, h: @&ValueHeap, args: @Vec<Value>) -> Res
     let items: Vec<Value> = items_of(arena, h, args.get(0))?
     allocate(h.set(items))
 
-# dict(), dict(mapping) or dict(iterable of pairs).
+# dict(), dict(mapping) or dict(iterable of pairs). A later pair's value
+# replaces an earlier one's for an equal key.
 pub fn builtin_dict(arena: @&IterArena, h: @&ValueHeap, args: @Vec<Value>) -> Result<Value, PyError>
     let count: i64 = args.len
     if count > 1
@@ -398,43 +474,37 @@ pub fn builtin_dict(arena: @&IterArena, h: @&ValueHeap, args: @Vec<Value>) -> Re
     if count == 0
         return allocate(h.dict(vec_new<DictEntry>()))
     let source: Value = args.get(0)
-    let object: @Object = match h.deref(source)
-        Some(found) => found
-        None => return Err(type_error("dict() argument is not a mapping"))
+    match h.deref(source)
+        Some(object) =>
+            match *object
+                Dict(source_entries) =>
+                    var copied: Vec<DictEntry> = vec_new<DictEntry>()
+                    for i in 0..source_entries.len
+                        let copied_stored: bool = copied.push(source_entries.get(i))
+                    return allocate(h.dict(copied))
+                _ => pass
+        None => pass
+    let items: Vec<Value> = items_of(arena, h, source)?
     var entries: Vec<DictEntry> = vec_new<DictEntry>()
-    match *object
-        Dict(source_entries) =>
-            for i in 0..source_entries.len
-                let copied: DictEntry = source_entries.get(i)
-                let copied_stored: bool = entries.push(copied)
-            allocate(h.dict(entries))
-        _ =>
-            let items: Vec<Value> = items_of(arena, h, source)?
-            for i in 0..items.len
-                let pair: Value = items.get(i)
-                let pair_object: @Object = match h.deref(pair)
-                    Some(found) => found
-                    None => return Err(dict_element_error(i))
-                match *pair_object
-                    Tuple(parts) =>
-                        if parts.len != 2
-                            return Err(dict_element_error(i))
-                        let tuple_entry: DictEntry = DictEntry { key: parts.get(0), value: parts.get(1) }
-                        let tuple_stored: bool = entries.push(tuple_entry)
-                    List(parts) =>
-                        if parts.len != 2
-                            return Err(dict_element_error(i))
-                        let list_entry: DictEntry = DictEntry { key: parts.get(0), value: parts.get(1) }
-                        let list_stored: bool = entries.push(list_entry)
-                    _ =>
-                        return Err(dict_element_error(i))
-            allocate(h.dict(entries))
+    for i in 0..items.len
+        let pair: Vec<Value> = dict_pair(arena, h, items.get(i), i)?
+        let entry: DictEntry = DictEntry { key: pair.get(0), value: pair.get(1) }
+        let stored: bool = entries.push(entry)
+    allocate(h.dict(entries))
 
-# CPython's message for a bad dict() element.
-fn dict_element_error(index: i64) -> PyError
-    var message: String = string_new()
-    format_into(@&message, "cannot convert dictionary update sequence element #{index} to a sequence")
-    type_error(message.as_view())
+# The key and value of dict()'s update element `index`, with CPython's two
+# errors: an element that is not iterable, and one not of length two.
+fn dict_pair(arena: @&IterArena, h: @&ValueHeap, element: Value, index: i64) -> Result<Vec<Value>, PyError>
+    if not is_iterable(h, element)
+        var message: String = string_new()
+        format_into(@&message, "cannot convert dictionary update sequence element #{index} to a sequence")
+        return Err(type_error(message.as_view()))
+    let parts: Vec<Value> = items_of(arena, h, element)?
+    if parts.len != 2
+        var message: String = string_new()
+        format_into(@&message, "dictionary update sequence element #{index} has length {parts.len}; 2 is required")
+        return Err(value_error(message.as_view()))
+    Ok(parts)
 
 # print(*values, sep, end), through the caller's text sink.
 pub fn print_values<Out: TextOutput>(out: @&Out, h: @&ValueHeap, args: @Vec<Value>, sep: StrView, end: StrView) -> Result<(), PyError>
