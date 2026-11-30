@@ -743,6 +743,8 @@ fn emit_fn(s: *EmitterState, f: *FnDef)
     if f.is_local == 1 and (poll_odr or fn_is_odr(is_main, own_copy, f.is_pub, f.from_generated))
         format_into(s, " comdat")   # AGAST #201: see emit_odr_comdat_start
     format_into(s, " {\nentry:\n")
+    if edge_counters_on()
+        emit_edge_probe(s)
     # AGAST #1685, #4460: static allocas emitted below this point are
     # buffered and spliced back here when the body is complete.
     let body_start: i64 = s.ir.out.data.len
@@ -1084,6 +1086,8 @@ fn emit_impl_method(s: *EmitterState, ib: *ImplBlock, method: *FnDef)
     if fn_is_odr(false, im_is_monomorph, im_pub, 0)
         format_into(s, " comdat")   # AGAST #201: see emit_odr_comdat_start
     format_into(s, " {\nentry:\n")
+    if edge_counters_on()
+        emit_edge_probe(s)
     # AGAST #1685, #4460: static allocas emitted below this point are
     # buffered and spliced back here when the body is complete.
     let body_start: i64 = s.ir.out.data.len
@@ -1546,7 +1550,7 @@ fn emit_extern_declarations(s: *EmitterState)
         # A test binary defines the platform hooks weak (emit_platform_hooks);
         # a `declare` beside that `define` is an invalid redefinition (#4648:
         # gvec's generic Vec.set calls `extern fn ritz_platform_fatal`).
-        if g_emit_test_table == 1 and is_platform_hook_name(ex_name)
+        if harness_root() and is_platform_hook_name(ex_name)
             continue
         # Skip if this function is defined in this module (an [[inline]]
         # import defined available_externally included, AGAST #3585)
@@ -2048,6 +2052,10 @@ fn emit_enum_fallback_types(s: *EmitterState)
 
 var g_emit_test_table: i32 = 0
 
+# `--fuzz-table`: emit the [[fuzz]] table and the edge-counter
+# slots the ritzunit fuzz driver installs, and no source `main`.
+var g_emit_fuzz_table: i32 = 0
+
 # `--stack-protector` (AGAST #2590): emit_fn_attrs adds LLVM's sspstrong.
 var g_emit_stack_protector: i32 = 0
 
@@ -2110,6 +2118,20 @@ fn emit_fn_attrs(s: *EmitterState)
 pub fn emitter_set_test_mode(on: i32)
     g_emit_test_table = on
 
+# Compile as the root of a fuzz binary: the [[fuzz]] table, the edge-counter
+# slots, and no source `main`.
+pub fn emitter_set_fuzz_mode(on: i32)
+    g_emit_fuzz_table = on
+
+# `--fuzz-counters` (a fuzz binary's dependency, or its root): count edges.
+pub fn emitter_set_fuzz_counters(on: i32)
+    edge_set_fuzz_counters(on)
+
+# True when this file is the root of a harness binary (test or fuzz): the
+# driver supplies `main` and the platform hooks, as a test binary does.
+fn harness_root() -> bool
+    g_emit_test_table == 1 or g_emit_fuzz_table == 1
+
 # Bit width of a [[test]] fn's result: 0 for none, 1..64 for an integer,
 # -1 for anything else (rejected).
 fn test_ret_bits(f: *FnDef) -> Option<i32>
@@ -2152,6 +2174,16 @@ fn test_ret_bits(f: *FnDef) -> Option<i32>
 fn test_fn_error(s: *EmitterState, f: *FnDef, what: StrView)
     diag_error_at(emitter_source_file(), diag_span(f.line, 1))
     eprints("[[test]] function '")
+    for i in 0..(f.name.len as i32)
+        eprint_char(*(f.name.ptr + i))
+    eprints("' ")
+    eprints(what)
+    eprints("\n")
+    s.diag.error_count = s.diag.error_count + 1
+
+fn fuzz_fn_error(s: *EmitterState, f: *FnDef, what: StrView)
+    diag_error_at(emitter_source_file(), diag_span(f.line, 1))
+    eprints("[[fuzz]] function '")
     for i in 0..(f.name.len as i32)
         eprint_char(*(f.name.ptr + i))
     eprints("' ")
@@ -2317,9 +2349,12 @@ fn emit_test_table(s: *EmitterState)
     format_into(s, "  ret ptr @__ritz_tests\n}}\n")
     free(idx as *u8)
 
-    # The runner's `main(argc, argv)` lives in ritzunit's object; this file's
-    # own `main` was dropped by the driver.  Same shim as
-    # runtime/ritz_start.x86_64.ll.
+    emit_harness_start(s)
+
+# The harness binary's entry shim, for both --test-table and --fuzz-table:
+# the driver object supplies `main`, and `_start` calls the C entry.  Same
+# shim as runtime/ritz_start.x86_64.ll.
+fn emit_harness_start(s: *EmitterState)
     format_into(s, "declare i32 @main(i32, ptr)")
     emit_declare_attrs_nl(s)
     # AGAST #3737: it also stores envp in `__ritz_envp` for ritzlib.os.env,
@@ -2331,6 +2366,121 @@ fn emit_test_table(s: *EmitterState)
     format_into(s, "define void @_start() naked {\nentry:\n")
     format_into(s, "  call void asm sideeffect \"movq (%rsp), %rdi\\0Aleaq 8(%rsp), %rsi\\0Aleaq 8(%rsi,%rdi,8), %rdx\\0Amovq %rdx, __ritz_envp(%rip)\\0Aandq $$-16, %rsp\\0Acall main\\0Amovq %rax, %rdi\\0Amovq $$60, %rax\\0Asyscall\", \"~{{rax}},~{{rdi}},~{{rsi}},~{{rdx}},~{{rsp}},~{{rcx}},~{{r11}},~{{memory}}\"()\n")
     format_into(s, "  unreachable\n}\n")
+
+# The fuzz root's edge-counter slots: a private scratch table
+# until the driver installs its shared mapping, and the accessors it calls.
+# Only the cells are shared; `prev` stays process-private so the driver's own
+# instrumented code cannot steer a forked child's edge hashes.
+fn emit_edge_table(s: *EmitterState)
+    format_into(s, "\n; edge counters\n")
+    format_into(s, "@__ritz_edges_scratch = global [65536 x i64] zeroinitializer, align 16\n")
+    format_into(s, "@__ritz_edges_prev_scratch = internal global i64 0\n")
+    format_into(s, "@__ritz_edges_enabled = global i8 0\n")
+    format_into(s, "@__ritz_edges_cells = global ptr @__ritz_edges_scratch\n")
+    format_into(s, "@__ritz_edges_prev = global ptr @__ritz_edges_prev_scratch\n")
+    format_into(s, "define i64 @__ritz_edges_install(ptr %cells) {\nentry:\n")
+    format_into(s, "  store ptr %cells, ptr @__ritz_edges_cells\n")
+    format_into(s, "  ret i64 65536\n}\n")
+    format_into(s, "define void @__ritz_edges_reset() {\nentry:\n")
+    format_into(s, "  store i64 0, ptr @__ritz_edges_prev_scratch\n")
+    format_into(s, "  ret void\n}\n")
+    format_into(s, "define void @__ritz_edges_child_begin() {\nentry:\n")
+    format_into(s, "  store i8 1, ptr @__ritz_edges_enabled\n")
+    format_into(s, "  store i64 0, ptr @__ritz_edges_prev_scratch\n")
+    format_into(s, "  ret void\n}\n")
+
+# A fuzz binary's dependency: declare the slots its root defines.
+fn emit_edge_externs(s: *EmitterState)
+    format_into(s, "\n; edge counters\n")
+    format_into(s, "@__ritz_edges_scratch = external global [65536 x i64]\n")
+    format_into(s, "@__ritz_edges_enabled = external global i8\n")
+    format_into(s, "@__ritz_edges_cells = external global ptr\n")
+    format_into(s, "@__ritz_edges_prev = external global ptr\n")
+
+# The fuzz table, in source order (LANGUAGE_SPEC §17.1).  One entry is the
+# target's name and a run pointer with the driver's `fn([u8]) -> i32` ABI.
+fn emit_fuzz_table(s: *EmitterState)
+    var targets: Vec<i64> = vec_new<i64>()
+    var k: i64 = 0
+    let total: i64 = fuzz_fn_count(s.sym.mono.pctx)
+    while k < total
+        let f: *FnDef = fuzz_fn_at(s.sym.mono.pctx, k)
+        k = k + 1
+        if f.is_local != 1 or f.body == null
+            continue
+        if f.params == null or f.params.next != null
+            fuzz_fn_error(s, f, "must take exactly one parameter, its `[u8]` input")
+            continue
+        let p: *Param = f.params
+        # `[u8]` is the builtin `Span<u8>` (ast_type_syntax: "[u8] is
+        # TypeKind.Struct Span$u8"), passed by value.
+        if p.param_type != TypeKind.Struct or not p.param_type_name.eq("Span$u8")
+            fuzz_fn_error(s, f, "must take its input as `[u8]`")
+            continue
+        if test_ret_bits(f).unwrap_or(-1) < 0
+            fuzz_fn_error(s, f, "must return an integer or nothing")
+            continue
+        targets.push(f as i64)
+    let n: i64 = targets.len()
+
+    format_into(s, "\n; [[fuzz]] table (LANGUAGE_SPEC 17.1)\n")
+    var i: i64 = 0
+    while i < n
+        let f: *FnDef = targets.get(i) as *FnDef
+        let fname_ir: String = ir_name(f.name)
+        format_into(s, "@__ritz_fuzz_name.{i} = private constant [{(f.name.len + 1)} x i8] c\"{fname_ir.as_view()}\\00\"\n")
+        let bits: i32 = test_ret_bits(f).unwrap_or(-1)
+        let f_sym: StrView = fn_symbol(f)
+        let f_sym_ir: String = ir_name(f_sym)
+        if bits != 32
+            let p: *Param = f.params
+            format_into(s, "define internal i32 @__ritz_fuzz_run.{i}(")
+            emit_param_llvm_type(s, p)
+            format_into(s, " %input.arg)")
+            emit_no_red_zone_attr(s)
+            format_into(s, " {\nentry:\n")
+            if bits == 0
+                format_into(s, "  call void @{f_sym_ir.as_view()}(")
+                emit_param_llvm_type(s, p)
+                format_into(s, " %input.arg)\n  ret i32 0\n}\n")
+            else
+                format_into(s, "  %r = call ")
+                emit_test_bits_type(s, bits)
+                format_into(s, " @{f_sym_ir.as_view()}(")
+                emit_param_llvm_type(s, p)
+                format_into(s, " %input.arg)\n  %failed = icmp ne ")
+                emit_test_bits_type(s, bits)
+                format_into(s, " %r, 0\n  %code = zext i1 %failed to i32\n  ret i32 %code\n}\n")
+        i = i + 1
+
+    format_into(s, "@__ritz_fuzzes = constant [{n} x ")
+    emit_test_entry_type(s)
+    format_into(s, "] ")
+    if n == 0
+        format_into(s, "zeroinitializer\n")
+    else
+        format_into(s, "[")
+        i = 0
+        while i < n
+            let f: *FnDef = targets.get(i) as *FnDef
+            if i > 0
+                format_into(s, ", ")
+            emit_test_entry_type(s)
+            format_into(s, " {{ {{ ptr, i64 }} {{ ptr @__ritz_fuzz_name.{i}, i64 {f.name.len as i64} }}, ptr @")
+            if test_ret_bits(f).unwrap_or(-1) == 32
+                let f_sym: StrView = fn_symbol(f)
+                let f_sym_ir: String = ir_name(f_sym)
+                format_into(s, "{f_sym_ir.as_view()}")
+            else
+                format_into(s, "__ritz_fuzz_run.{i}")
+            format_into(s, " }")
+            i = i + 1
+        format_into(s, "]\n")
+    format_into(s, "@__ritz_fuzzes_count = constant i64 {n}\n")
+    format_into(s, "define ptr @__ritz_fuzz_table(ptr %count) {{\nentry:\n  store i64 {n}, ptr %count\n")
+    format_into(s, "  ret ptr @__ritz_fuzzes\n}}\n")
+
+    emit_harness_start(s)
 
 # AGAST #2041: a struct field of reference type to a struct (`ch: @C`,
 # `ch: @&C`, `ch:& C`) is a `*C` field as far as the emitter is concerned.
@@ -2600,6 +2750,11 @@ pub fn emit_module(m: *Module, out: *String, alloc: *Allocator, mono: *MonoCtx, 
 
     if g_emit_test_table == 1
         emit_test_table(@s)
+    if g_emit_fuzz_table == 1
+        emit_fuzz_table(@s)
+        emit_edge_table(@s)
+    else if edge_counters_on()
+        emit_edge_externs(@s)
     # Last: the stops above (asserts, the overflow trap) note their calls.
     emit_platform_fatal_decl(@s)   # AGAST #4607
 
