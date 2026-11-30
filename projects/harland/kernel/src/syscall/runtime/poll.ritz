@@ -36,13 +36,14 @@
 import ritzlib.option
 import mm.uptr { uptr_check_write }
 import syscall.errno { Errno }
-import fs.syscall { is_fs_fd, fs_pipe_end }
+import fs.syscall { is_fs_fd, is_pty_fd, fs_pipe_end, fs_pty_end }
 import fs.pipe { PipeEnd, PipeSide, pipe_readable, pipe_writable }
+import tty.pty { PtyEnd, pty_readable, pty_writable }
 import tty.console { tty_console_readable, tty_console_wait }
 import arch.x86_64.tsc { deadline_after_us, deadline_passed }
 import proc.table { proc_current, proc_current_slot, proc_reap_pending }
 import proc.waitq { waitq_can_park }
-import proc.waitset { waitset_watch_pipes, waitset_disarm }
+import proc.waitset { waitset_watch_pipes, waitset_watch_pty, waitset_disarm }
 
 # ritzlib.sys's PollFd.
 struct PollFd
@@ -65,6 +66,9 @@ fn poll_revents(fd: i32, events: i16, console_readable: bool) -> i16
         return 0
     match fs_pipe_end(fd)
         Some(end) => return pipe_revents(end, events)
+        None => pass
+    match fs_pty_end(fd)
+        Some(end) => return pty_revents(end, events)
         None => pass
     if is_fs_fd(fd)
         return events & (POLLIN | POLLOUT)
@@ -89,11 +93,31 @@ fn pipe_revents(end: PipeEnd, events: i16) -> i16
                 return events & POLLOUT
     0
 
+# What a pty end reports: POLLIN on a readable end, POLLOUT on a writable
+# one.
+fn pty_revents(end: PtyEnd, events: i16) -> i16
+    var r: i16 = 0
+    if pty_readable(end)
+        r = r | (events & POLLIN)
+    if pty_writable(end)
+        r = r | (events & POLLOUT)
+    r
+
 # Whether an entry is a pipe fd: the wait then watches pipes.
 fn poll_has_pipe(fds: *PollFd, nfds: u64) -> bool
     var i: u64 = 0
     while i < nfds
         match fs_pipe_end((fds + i).fd)
+            Some(_) => return true
+            None => pass
+        i = i + 1
+    false
+
+# Whether an entry is a pty fd: the wait then watches ptys.
+fn poll_has_pty(fds: *PollFd, nfds: u64) -> bool
+    var i: u64 = 0
+    while i < nfds
+        match fs_pty_end((fds + i).fd)
             Some(_) => return true
             None => pass
         i = i + 1
@@ -117,7 +141,7 @@ fn poll_wants_console(fds: *PollFd, nfds: u64) -> bool
     var i: u64 = 0
     while i < nfds
         let e: *PollFd = fds + i
-        if e.fd == 0 and (e.events & POLLIN) != 0 and not is_fs_fd(0)
+        if e.fd == 0 and (e.events & POLLIN) != 0 and not is_fs_fd(0) and not is_pty_fd(0)
             match fs_pipe_end(0)
                 Some(_) => pass
                 None => return true
@@ -141,16 +165,20 @@ pub fn sys_poll_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
         return Errno.Inval as i64
     if nfds > 0 and uptr_check_write(fds as *u8, nfds * sizeof(PollFd) as u64) != 0
         return Errno.Fault as i64
-    # Watch pipes before every check, so a change after it is not lost.
+    # Watch pipes and ptys before every check, so a change after it is not
+    # lost.
     let watch: bool = poll_has_pipe(fds, nfds)
+    let watch_pty: bool = poll_has_pty(fds, nfds)
     let slot: i32 = proc_current_slot()
     if watch
         waitset_watch_pipes(slot)
+    if watch_pty
+        waitset_watch_pty(slot)
     var count: i64 = poll_fill(fds, nfds, tty_console_readable())
     if count > 0 or timeout_ms == 0
         return poll_done(slot, count)
-    # Nothing ready: console input, a pipe change or the deadline can change
-    # that.
+    # Nothing ready: console input, a pipe or pty change, or the deadline can
+    # change that.
     var deadline: Option<u64> = None
     if timeout_ms > 0
         deadline = Some(deadline_after_us(timeout_ms as u64 * US_PER_MS))
@@ -158,8 +186,10 @@ pub fn sys_poll_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
         let readable: bool = tty_console_wait(poll_wants_console(fds, nfds), deadline)
         if watch
             waitset_watch_pipes(slot)
+        if watch_pty
+            waitset_watch_pty(slot)
         count = poll_fill(fds, nfds, readable)
-        if count > 0 or not watch or not waitq_can_park() or proc_reap_pending(proc_current())
+        if count > 0 or (not watch and not watch_pty) or not waitq_can_park() or proc_reap_pending(proc_current())
             return poll_done(slot, count)
         match deadline
             Some(t) =>

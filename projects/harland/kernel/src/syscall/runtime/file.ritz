@@ -19,8 +19,10 @@ import fs.sysdata { sys_stat_of, sys_readdir_names }
 import goliath.namespace { Namespace }
 import goliath.dir_entry { NsEntry }
 import ritzlib.strview { strview_from_ptr }
-import fs.syscall { sys_close, sys_fs_read, sys_fs_write, sys_fstat, sys_lseek, sys_mkdir, sys_mkdir_at, sys_open_at, fs_dir_abs_path, sys_unlink, sys_rmdir, sys_rename, sys_getdents64, is_fs_fd, is_pipe_fd, fs_sync }
+import fs.syscall { sys_close, sys_fs_read, sys_fs_write, sys_fstat, sys_lseek, sys_mkdir, sys_mkdir_at, sys_open_at, fs_dir_abs_path, sys_unlink, sys_rmdir, sys_rename, sys_getdents64, is_fs_fd, is_pipe_fd, is_pty_fd, fs_pty_get_flags, fs_pty_set_flags, fs_pty_overruns, fs_pty_winsize, fs_pty_set_winsize }
 import syscall.runtime.pipe { pipe_read_wait, pipe_write_wait, pipe_changed }
+import syscall.runtime.pty { pty_read_wait, pty_write_wait, pty_changed }
+import tty.pty { PtyWinsize }
 import ritzlib.span { span_from_ptr }
 import fs.stat { Stat, stat_at }
 import ritzlib.result
@@ -107,6 +109,11 @@ pub fn sys_close_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     if is_pipe_fd(fd)
         let r: i64 = sys_close(fd)
         pipe_changed()
+        return r
+    # A pty end: releasing it may give the other end EOF.
+    if is_pty_fd(fd)
+        let r: i64 = sys_close(fd)
+        pty_changed()
         return r
     # Check if it's a filesystem fd
     if is_fs_fd(fd)
@@ -288,6 +295,10 @@ pub fn sys_write_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     if is_pipe_fd(fd)
         return rax_of(pipe_write_wait(fd, span_from_ptr<u8>(buf, len)))
 
+    # A pty end: the master takes typed input, the slave its output
+    if is_pty_fd(fd)
+        return rax_of(pty_write_wait(fd, span_from_ptr<u8>(buf, len)))
+
     # Check if it's a filesystem fd
     if is_fs_fd(fd)
         # Writing a file needs WRITE in the namespace. The console fds stay
@@ -322,6 +333,10 @@ pub fn sys_read_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     # A pipe end, whatever its number: blocks while the pipe is empty
     if is_pipe_fd(fd)
         return rax_of(pipe_read_wait(fd, span_from_ptr<u8>(buf, count)))
+
+    # A pty end: the master's output/echo, or the slave's line discipline
+    if is_pty_fd(fd)
+        return rax_of(pty_read_wait(fd, span_from_ptr<u8>(buf, count)))
 
     # Check if it's a filesystem fd
     if is_fs_fd(fd)
@@ -378,9 +393,12 @@ pub fn sys_getdents64_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
 # The console's terminal attributes, ritzlib's TtyAttrs: two u32s, the flags
 # (#4254: tty/ldisc.ritz's TTY_ECHO, TTY_ICANON and TTY_ISIG) and the input
 # bytes dropped with the input queue full since boot (#4831). getattr writes
-# both; setattr reads only the flags. fds 0-2 are the console unless they
-# name a file or a pipe end (#4955); anything else is not a terminal.
+# both; setattr reads only the flags. A pty end names its pair's discipline;
+# fds 0-2 are the console unless they name a file, a pipe end or a pty end;
+# anything else is not a terminal.
 fn tty_fd_ok(fd: i32) -> bool
+    if is_pty_fd(fd)
+        return true
     fd >= 0 and fd <= 2 and not is_fs_fd(fd) and not is_pipe_fd(fd)
 
 # tty_getattr(fd, attrs)
@@ -389,6 +407,12 @@ pub fn sys_tty_getattr_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
         return Errno.NotTy as i64
     if uptr_check_write(rsi as *u8, 8) != 0
         return Errno.Fault as i64
+    if is_pty_fd(rdi as i32)
+        match fs_pty_get_flags(rdi as i32)
+            Some(f) => *(rsi as *u32) = f
+            None => return Errno.NotTy as i64
+        *((rsi + 4) as *u32) = fs_pty_overruns(rdi as i32).unwrap_or(0)
+        return 0
     *(rsi as *u32) = tty_console_get_flags()
     *((rsi + 4) as *u32) = tty_console_overruns()
     return 0
@@ -399,6 +423,9 @@ pub fn sys_tty_setattr_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
         return Errno.NotTy as i64
     if uptr_check_read(rsi as *u8, 4) != 0
         return Errno.Fault as i64
+    if is_pty_fd(rdi as i32)
+        fs_pty_set_flags(rdi as i32, *(rsi as *u32))
+        return 0
     tty_console_set_flags(*(rsi as *u32))
     return 0
 
@@ -407,9 +434,53 @@ pub fn sys_tty_setattr_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
 pub fn sys_tty_setfg_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     if not tty_fd_ok(rdi as i32)
         return Errno.NotTy as i64
+    # A pty has no foreground of its own yet: Harland has no signals, so
+    # there is no Ctrl-C to deliver on the slave (follow-up when it does).
+    # Accept the call without moving the console's foreground.
+    if is_pty_fd(rdi as i32)
+        return 0
     match tty_console_set_fg(rsi, rdx)
         Ok(_) => 0
         Err(e) => e as i64
+
+# What a terminal that is not a pty reports: the classic 24x80, which a
+# full-screen program can lay out against.
+const CONSOLE_ROWS: u16 = 24
+const CONSOLE_COLS: u16 = 80
+
+# tty_getwinsize(fd, ws): rows and cols at offset 0 and 2 of an 8-byte record
+# (the pixels at 4 and 6 are 0). A pty reports its own window; the console
+# reports 24x80.
+pub fn sys_tty_getwinsize_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    if not tty_fd_ok(rdi as i32)
+        return Errno.NotTy as i64
+    if uptr_check_write(rsi as *u8, 8) != 0
+        return Errno.Fault as i64
+    var rows: u16 = CONSOLE_ROWS
+    var cols: u16 = CONSOLE_COLS
+    if is_pty_fd(rdi as i32)
+        match fs_pty_winsize(rdi as i32)
+            Some(ws) =>
+                rows = ws.rows
+                cols = ws.cols
+            None => return Errno.NotTy as i64
+    *(rsi as *u16) = rows
+    *((rsi + 2) as *u16) = cols
+    *((rsi + 4) as *u16) = 0
+    *((rsi + 6) as *u16) = 0
+    return 0
+
+# tty_setwinsize(fd, ws): set a pty's rows and cols. The console accepts and
+# keeps 24x80: it has no other size to offer.
+pub fn sys_tty_setwinsize_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    if not tty_fd_ok(rdi as i32)
+        return Errno.NotTy as i64
+    if uptr_check_read(rsi as *u8, 8) != 0
+        return Errno.Fault as i64
+    if is_pty_fd(rdi as i32)
+        let ws: PtyWinsize = PtyWinsize { rows: *(rsi as *u16), cols: *((rsi + 2) as *u16) }
+        fs_pty_set_winsize(rdi as i32, ws)
+    return 0
 
 # sync(): save the persistent subtree (/var) to the storage device now.
 # Save-on-close is debounced (fs/syscall.ritz, #4321); Sync is the way a

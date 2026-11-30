@@ -1,0 +1,335 @@
+"""Harland pseudo-terminals: a pair, two line disciplines, window size
+(AGAST #5300, Prism PT1).
+
+tty/pty.ritz is the pure engine, so this compiles it into a host program with
+tty/ldisc.ritz and syscall/errno.ritz and drives a pair directly:
+
+  * a write to the master is typed input for the slave, through the slave's
+    line discipline; cooked input is edited and echoed, the echo readable
+    from the master;
+  * raw mode reads each byte at once and echoes nothing;
+  * the slave's writes are readable from the master;
+  * window size starts at 24x80 and can be set and read back;
+  * a closed master gives the slave EOF, a write to the slave without a
+    master is EIO, and the pair is freed when both ends are;
+  * two pairs keep separate state.
+
+The kernel test is pipes' sibling: projects/indium/user/pty_test.ritz spawns
+rzsh on a slave and reads its prompt and command output from the master.
+"""
+
+import os
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from ritz0_inproc import run_ritz0
+
+RITZ0_DIR = Path(__file__).resolve().parents[1]
+RITZ_ROOT = RITZ0_DIR.parent
+PROJECTS = RITZ_ROOT.parent
+KERNEL_SRC = PROJECTS / "harland" / "kernel" / "src"
+LDISC = KERNEL_SRC / "tty" / "ldisc.ritz"
+PTY = KERNEL_SRC / "tty" / "pty.ritz"
+ERRNO = KERNEL_SRC / "syscall" / "errno.ritz"
+
+PROGRAM = """\
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_ptr, span_from_strview }
+import ritzlib.strview { StrView }
+import syscall.errno { Errno }
+import tty.ldisc { TTY_FLAGS_DEFAULT }
+import tty.pty { PtyEnd, PtySide, PtyWinsize, pty_create, pty_master, pty_slave,
+    pty_hold, pty_release, pty_master_write, pty_master_read, pty_slave_read,
+    pty_slave_write, pty_readable, pty_writable, pty_get_flags, pty_set_flags,
+    pty_winsize, pty_set_winsize, pty_count, PTY_ROWS_DEFAULT, PTY_COLS_DEFAULT }
+
+var rbuf: [512]u8
+
+fn out(s: StrView) -> Span<u8>
+    span_from_strview(s)
+
+# Read the master into rbuf; n, or -1 for an error.
+fn read_master(pty: i32, max: i64) -> i64
+    var n: i64 = -1
+    match pty_master_read(pty, span_from_ptr<u8>(@rbuf[0], max))
+        Ok(k) => n = k
+        Err(_) => n = -1
+    n
+
+fn read_slave(pty: i32, max: i64) -> i64
+    var n: i64 = -1
+    match pty_slave_read(pty, span_from_ptr<u8>(@rbuf[0], max))
+        Ok(k) => n = k
+        Err(_) => n = -1
+    n
+
+fn write_master(pty: i32, s: StrView) -> bool
+    match pty_master_write(pty, out(s))
+        Ok(_) => true
+        Err(_) => false
+
+fn write_slave(pty: i32, s: StrView) -> i64
+    var n: i64 = -1
+    match pty_slave_write(pty, out(s))
+        Ok(k) => n = k
+        Err(_) => n = -1
+    n
+
+fn read_is(n: i64, s: StrView) -> bool
+    if n != s.len
+        return false
+    var i: i64 = 0
+    while i < n
+        if rbuf[i] != s.get(i)
+            return false
+        i = i + 1
+    true
+
+fn flags(pty: i32) -> u32
+    match pty_get_flags(pty)
+        Some(f) => f
+        None => 4294967295
+
+fn pair() -> i32
+    match pty_create()
+        Ok(p) => p
+        Err(_) => -1
+
+fn main() -> i32
+    # A fresh pair: cooked and echoing, 24x80.
+    let a: i32 = pair()
+    if a < 0
+        return 1
+    if flags(a) != TTY_FLAGS_DEFAULT
+        return 2
+    match pty_winsize(a)
+        Some(ws) =>
+            if ws.rows != PTY_ROWS_DEFAULT or ws.cols != PTY_COLS_DEFAULT
+                return 3
+        None => return 3
+    # Cooked input through the slave's line discipline: a line is completed
+    # as NL, and its echo (CR NL at the end) comes back out of the master.
+    if not write_master(a, "hi\\r")
+        return 4
+    if not read_is(read_slave(a, 512), "hi\\n")
+        return 5
+    if not read_is(read_master(a, 512), "hi\\r\\n")
+        return 6
+    # The slave's own writes are readable from the master.
+    if write_slave(a, "out") != 3
+        return 7
+    if not read_is(read_master(a, 512), "out")
+        return 8
+    # Raw: each byte at once, no echo. The slave sees "ab"; the master has
+    # nothing to read.
+    pty_set_flags(a, 0)
+    if flags(a) != 0
+        return 9
+    if not write_master(a, "ab")
+        return 10
+    if not read_is(read_slave(a, 512), "ab")
+        return 11
+    if read_master(a, 512) != -1
+        return 12
+    # Window size: set and read back.
+    pty_set_winsize(a, PtyWinsize { rows: 40, cols: 132 })
+    match pty_winsize(a)
+        Some(ws) =>
+            if ws.rows != 40 or ws.cols != 132
+                return 13
+        None => return 13
+    # A second pair keeps its own flags and lines.
+    let b: i32 = pair()
+    if b < 0 or b == a
+        return 14
+    if flags(b) != TTY_FLAGS_DEFAULT or pty_count() != 2
+        return 15
+    if not write_master(b, "yo\\r")
+        return 16
+    if read_slave(b, 512) != 3
+        return 17
+    if flags(a) != 0
+        return 18
+    # A closed master gives the slave EOF, and a slave write is EIO.
+    pty_release(pty_master(a))
+    if read_slave(a, 512) != 0
+        return 19
+    if write_slave(a, "x") != -1
+        return 20
+    # With the last slave fd gone the pair is freed; the count follows.
+    pty_release(pty_slave(a))
+    if pty_count() != 1
+        return 21
+    # b still works: hold/release counts fds, and a spawn's inherited fd is a
+    # hold.
+    pty_hold(pty_slave(b))
+    pty_release(pty_slave(b))
+    pty_set_flags(b, 0)
+    if not write_master(b, "z") or read_slave(b, 512) != 1 or rbuf[0] != 122
+        return 22
+    pty_release(pty_master(b))
+    pty_release(pty_slave(b))
+    if pty_count() != 0
+        return 23
+    0
+"""
+
+CLAIMS = {
+    1: "a new pair",
+    2: "cooked and echoing by default",
+    3: "a new pty is 24x80",
+    4: "a master write is typed input",
+    5: "the slave reads a completed line as NL",
+    6: "the line's echo is readable from the master",
+    7: "the slave's writes reach the master",
+    8: "... in order and whole",
+    9: "raw mode is settable",
+    10: "a raw master write is input",
+    11: "raw: each byte readable at once",
+    12: "raw: nothing echoed",
+    13: "window size set and read back",
+    14: "a second pair",
+    15: "pairs keep separate flags",
+    16: "each pair takes its own input",
+    17: "... into its own slave",
+    18: "... without changing the other's flags",
+    19: "a closed master gives the slave EOF",
+    20: "a write to the slave without a master is EIO",
+    21: "the pair is freed when both ends are",
+    22: "holds are counted per end",
+    23: "closing the last ends frees every pair",
+}
+
+
+@pytest.mark.integration
+def test_pty_pair(tmp_path):
+    tree = tmp_path / "tree"
+    for src, rel in [(ERRNO, "syscall/errno.ritz"), (LDISC, "tty/ldisc.ritz"), (PTY, "tty/pty.ritz")]:
+        (tree / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tree / rel).write_text(src.read_text())
+    (tmp_path / "t.ritz").write_text(PROGRAM)
+    env = dict(os.environ, RITZ_PATH=f"{tree}:{RITZ_ROOT}:{tmp_path}")
+    # Span.copy_from's memmove is ritzlib/str.ritz's, and the tests' StrView
+    # helpers need span/strview, as the pipes host test links them.
+    units = [(tmp_path / "t.ritz", "t", ())] + [
+        (tree / rel, Path(rel).stem, ("--no-runtime",)) for _, rel in
+        [(ERRNO, "syscall/errno.ritz"), (LDISC, "tty/ldisc.ritz"), (PTY, "tty/pty.ritz")]] + [
+        (RITZ_ROOT / "ritzlib" / name, name[:-5], ("--no-runtime",))
+        for name in ("str.ritz", "span.ritz", "strview.ritz")]
+    objs = []
+    for src, name, extra in units:
+        ll = tmp_path / f"{name}.ll"
+        proc = run_ritz0([str(src), "-o", str(ll), *extra], cwd=tmp_path, env=env, timeout=300)
+        assert proc.returncode == 0 and ll.exists(), f"ritz0 rejected {name}:\n{proc.stdout}{proc.stderr}"
+        objs.append(str(ll))
+    exe = tmp_path / "t"
+    link = subprocess.run(["clang", "--target=x86_64-unknown-linux-gnu", *objs, "-o", str(exe),
+                           "-nostdlib", "-no-pie"], capture_output=True, text=True)
+    assert link.returncode == 0, link.stderr[-3000:]
+    rc = subprocess.run([str(exe)], capture_output=True, timeout=60).returncode
+    assert rc == 0, f"exit {rc}: {CLAIMS.get(rc, 'crash')}"
+
+
+def test_pty_is_the_only_pty_state():
+    """The console's line discipline and each pty's are separate instances
+    (#5300): console.ritz owns one, tty/pty.ritz owns one per pair, and no
+    ldisc globals remain."""
+    ldisc = LDISC.read_text()
+    assert "var g_ldisc_flags" not in ldisc, "the line discipline has no globals"
+    assert "pub struct Ldisc" in ldisc
+    console = (KERNEL_SRC / "tty" / "console.ritz").read_text()
+    assert "var g_ldisc: Ldisc" in console
+    pty = PTY.read_text()
+    assert "ld: Ldisc" in pty, "a pty owns its own line discipline"
+
+
+# --- the kernel wiring (source pins) ---------------------------------------
+
+import re
+
+RUNTIME = KERNEL_SRC / "syscall" / "runtime"
+FILE = RUNTIME / "file.ritz"
+POLL = RUNTIME / "poll.ritz"
+ENTRY = RUNTIME / "entry.ritz"
+NUMBERS = KERNEL_SRC / "syscall" / "numbers.ritz"
+PROC = RUNTIME / "process.ritz"
+FS_SYSCALL = KERNEL_SRC / "fs" / "syscall.ritz"
+SYS = RITZ_ROOT / "ritzlib" / "sys.ritz"
+
+
+def _code(path):
+    return "\n".join(line.split("#", 1)[0].rstrip() for line in path.read_text().splitlines())
+
+
+def _fn(path, name):
+    m = re.search(rf"^(?:pub )?fn {name}\(.*?(?=^\S)", _code(path) + "\nEND", re.S | re.M)
+    assert m, f"fn {name} not found in {path}"
+    return m.group(0)
+
+
+def test_pty_syscalls_numbered_and_registered():
+    nums = NUMBERS.read_text()
+    assert re.search(r"^\s*PtyOpen = 95\b", nums, re.M)
+    assert re.search(r"^\s*TtyGetwinsize = 96\b", nums, re.M)
+    assert re.search(r"^\s*TtySetwinsize = 97\b", nums, re.M)
+    entry = ENTRY.read_text()
+    assert re.search(r"Syscall\.PtyOpen,\s*sys_pty_open_handler", entry)
+    assert re.search(r"Syscall\.TtyGetwinsize,\s*sys_tty_getwinsize_handler", entry)
+    assert re.search(r"Syscall\.TtySetwinsize,\s*sys_tty_setwinsize_handler", entry)
+    sys = SYS.read_text()
+    assert re.search(r"const SYS_PTY_OPEN: i64 = 95\b", sys)
+    assert re.search(r"const SYS_TTY_GETWINSIZE: i64 = 96\b", sys)
+    assert re.search(r"const SYS_TTY_SETWINSIZE: i64 = 97\b", sys)
+
+
+def test_pty_syscalls_run_on_the_bsp():
+    local = set(re.findall(r"syscall_mark_local\(Syscall\.(\w+)\)", ENTRY.read_text()))
+    reach = {"PtyOpen", "TtyGetwinsize", "TtySetwinsize", "Read", "Write", "Close", "Poll", "Exit"}
+    assert not (local & reach), local & reach
+
+
+def test_read_write_close_route_pty_fds_before_the_console():
+    for name, call in (("sys_read_handler", "pty_read_wait("), ("sys_write_handler", "pty_write_wait(")):
+        body = _fn(FILE, name)
+        assert call in body, f"{name} never reaches a pty"
+        console = "tty_console_read(" if name == "sys_read_handler" else "klog_serial_write_all("
+        assert body.index(call) < body.index(console), name
+    assert "is_pty_fd(" in _fn(FILE, "sys_close_handler")
+    assert "is_pty_fd(" in _fn(FILE, "tty_fd_ok")
+
+
+def test_tty_attrs_and_winsize_name_the_fd_terminal():
+    get = _fn(FILE, "sys_tty_getattr_handler")
+    assert "fs_pty_get_flags(" in get and "tty_console_get_flags()" in get
+    setattr = _fn(FILE, "sys_tty_setattr_handler")
+    assert "fs_pty_set_flags(" in setattr and "tty_console_set_flags(" in setattr
+    win = _fn(FILE, "sys_tty_getwinsize_handler")
+    assert "fs_pty_winsize(" in win
+    assert "fs_pty_set_winsize(" in _fn(FILE, "sys_tty_setwinsize_handler")
+
+
+def test_poll_reports_and_waits_on_pty_ends():
+    body = _fn(POLL, "poll_revents")
+    assert "fs_pty_end(" in body and "pty_revents(" in body
+    # fd 0 that is a pty slave is not the console
+    assert "is_pty_fd(0)" in _fn(POLL, "poll_wants_console")
+
+
+def test_spawn_hands_the_child_pty_ends():
+    assert "fs_is_pty(" in _fn(FS_SYSCALL, "fs_stdio_source_ok")
+    body = _fn(FS_SYSCALL, "fs_give_stdio_one")
+    assert "pty_hold(" in body and "fs_bind_pty(" in body
+    # the child's exit releases them
+    assert "fs_close_pty(" in _fn(FS_SYSCALL, "fs_process_end")
+
+
+def test_console_line_discipline_is_cooked_at_boot():
+    """A zeroed Ldisc is raw; boot must reset the console's before the
+    receive interrupt is enabled."""
+    main = (KERNEL_SRC / "main.ritz").read_text()
+    assert "tty_console_init()" in _fn(KERNEL_SRC / "main.ritz", "init_ipc_and_capabilities")
+    console = KERNEL_SRC / "tty" / "console.ritz"
+    assert "g_ldisc.reset()" in _fn(console, "tty_console_init")
+    assert "var g_ldisc: Ldisc" in console.read_text()
