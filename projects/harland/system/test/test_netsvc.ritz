@@ -24,9 +24,10 @@ import netstack.icmp { icmp_echo_request_write, icmp_echo_reply_write }
 import netstack.ipv4 { IpProto, ipv4_frame_write }
 import netstack.arp { ARP_RETRY_INTERVAL_MS, ARP_RETRY_LIMIT }
 import netstack.dhcp { DHCP_MAGIC, DhcpState }
-import system.netsvc { NetSvc, Sent, PENDING_TX_CAP, WAIT_IDLE_MS, RX_BUDGET, RX_FLUSHES, OWED_RETRY_MS, addr_record }
+import system.netsvc { NetSvc, Sent, SysLookup, PENDING_TX_CAP, WAIT_IDLE_MS, RX_BUDGET, RX_FLUSHES, OWED_RETRY_MS, addr_record }
 import net_abi.app { AppDesc, APP_DEPTH, APP_REQ_DESC_OFF, APP_BIND, APP_SEND_TO, APP_PING, APP_CLOSE, APP_CONNECT, APP_WRITE, EV_DATAGRAM, EV_PING_REPLY, EV_BOUND, EV_CLOSED, EV_ERROR, PING_DEADLINE_MS }
 import libnet.ring { AppProducer, AppConsumer, AppPublish, AppPoll, AppTake, AppBytes, app_req_ring, app_ev_ring }
+import ritzlib.strview { StrView }
 
 const SERVER_IP: u32 = 0x0A000202      # 10.0.2.2, also the router
 const OUR_IP: u32 = 0x0A00020F         # 10.0.2.15
@@ -1552,4 +1553,118 @@ fn test_a_timer_send_in_a_poll_is_work() -> i32
         return 3
     if drv_take() == 0 or not got_is_dhcp(1)
         return 4
+    0
+
+# ---------------------------------------------------------------------------
+# /sys/net: the formatter netd serves through the kernel's mount. These are
+# the values; the relay itself is the kernel's and the boot test drives it
+# end to end.
+# ---------------------------------------------------------------------------
+
+var g_sys_out: [512]u8
+
+fn sys_out() -> [u8]
+    @g_sys_out
+
+fn text_of(out: [u8], n: i64) -> StrView
+    out.slice(0, n).as_strview()
+
+fn is_file(l: SysLookup, want: StrView) -> bool
+    match l
+        SysLookup.File(n) => text_of(sys_out(), n).eq(want)
+        _ => false
+
+fn is_dir(l: SysLookup) -> bool
+    match l
+        SysLookup.Dir => true
+        _ => false
+
+fn is_listing(l: SysLookup, want: StrView) -> bool
+    match l
+        SysLookup.Listing(n) => text_of(sys_out(), n).eq(want)
+        _ => false
+
+fn is_missing(l: SysLookup) -> bool
+    match l
+        SysLookup.Missing => true
+        _ => false
+
+[[test]]
+fn test_sys_net_lists_the_interface_the_arp_table_and_sockets() -> i32
+    let svc = started(0)
+    let out = sys_out()
+    if not is_listing(svc.sys_list("/sys/net", out, 0), "eth0/\narp\nsockets\n")
+        return 1
+    if not is_listing(svc.sys_list("/sys/net/eth0", out, 0), "addr\nmac\nrx_packets\ntx_packets\nrx_bytes\ntx_bytes\ndrops\n")
+        return 2
+    if not is_dir(svc.sys_get("/sys/net", out, 0))
+        return 3
+    if not is_dir(svc.sys_get("/sys/net/eth0", out, 0))
+        return 4
+    if not is_missing(svc.sys_get("/sys/net/nope", out, 0))
+        return 5
+    if not is_missing(svc.sys_get("/sys/notnet", out, 0))
+        return 6
+    0
+
+[[test]]
+fn test_sys_net_interface_values_are_the_live_ones() -> i32
+    # Unconfigured: the zero address, the link's MAC, no RX and one DHCP
+    # discover sent (whose frame was completed by the loop NIC, so its
+    # bytes are counted at submit).
+    let svc = started(0)
+    let out = sys_out()
+    if not is_file(svc.sys_get("/sys/net/eth0/addr", out, 0), "0.0.0.0\n")
+        return 1
+    if not is_file(svc.sys_get("/sys/net/eth0/mac", out, 0), "52:54:00:12:34:56\n")
+        return 2
+    if not is_file(svc.sys_get("/sys/net/eth0/rx_packets", out, 0), "0\n")
+        return 3
+    if not is_file(svc.sys_get("/sys/net/eth0/tx_packets", out, 0), "1\n")
+        return 4
+    # A configured lease is the address.
+    let b = bound(0)
+    let out2 = sys_out()
+    if not is_file(b.sys_get("/sys/net/eth0/addr", out2, 0), "10.0.2.15\n")
+        return 5
+    if not is_file(b.sys_get("/sys/net/eth0/mac", out2, 0), "52:54:00:12:34:56\n")
+        return 6
+    # The DHCP exchange moved at least one frame each way.
+    let n = match b.sys_get("/sys/net/eth0/rx_packets", out2, 0)
+        SysLookup.File(n) => out2.slice(0, n).as_strview().trim()
+        _ => return 7
+    if n.parse_i64().unwrap_or(0) <= 0
+        return 8
+    0
+
+[[test]]
+fn test_sys_net_arp_lists_learned_neighbours() -> i32
+    let svc = bound(0)
+    drv_arp(1, [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF], PEER_IP, peer_mac(), OUR_IP)
+    svc.service(10)
+    drv_take_all()
+    let out = sys_out()
+    match svc.sys_get("/sys/net/arp", out, 10)
+        SysLookup.File(n) =>
+            let text = out.slice(0, n).as_strview()
+            if not text.contains("10.0.2.3 52:54:00:aa:bb:cc\n")
+                return 1
+        _ => return 2
+    0
+
+[[test]]
+fn test_sys_net_sockets_lists_bound_endpoints() -> i32
+    let svc = fresh()
+    svc.ready(link_info(1))
+    svc.set_link(link_info(1), 0)
+    app_attach(svc)
+    app_bind(1, 5000)
+    svc.service(1)
+    let out = sys_out()
+    match svc.sys_get("/sys/net/sockets", out, 1)
+        SysLookup.File(n) =>
+            let text = out.slice(0, n).as_strview()
+            if not text.contains("5000 1 0\n")
+                return 1
+        _ => return 2
     0

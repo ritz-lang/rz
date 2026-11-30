@@ -94,3 +94,18 @@ $ cat /sys/klog          # the whole kernel log, as dmesg
 
 `/bin/ps` (`projects/indium/user/ps.ritz`) is `/sys/proc` walked with
 `open`, `getdents64` and `read`.
+
+## Service-owned subtrees
+
+Everything above is the kernel's own state. A service can also own a `/sys`
+prefix, whose reads the kernel forwards to it over IPC instead of copying
+the service's state into the kernel: `open`, `read`, `stat`, `getdents64`
+and `readdir` all work as usual, and a service that exited or does not
+answer gives an `Errno`, never a hang. One owner per prefix, registered with
+`sysfs_register` (AGAST #5097); the design and protocol are
+[`VFS.md`](VFS.md).
+
+netd owns `/sys/net`: `eth0`'s `addr`, `mac`, `rx_packets`, `tx_packets`,
+`rx_bytes`, `tx_bytes` and `drops`, plus `arp` and `sockets`. Its formats
+are the table in [`VFS.md`](VFS.md).
+

@@ -39,6 +39,8 @@ import ritzlib.strview { StrView }
 import ritzlib.result
 import ritzlib.option
 import syscall.errno { Errno }
+import fs.sysservice { sysfs_has_mount, sysfs_open, sysfs_stat, sysfs_kind, MountKind, MountFile, MountStat }
+import fs.syslist { mount_dirent_fill, mount_readdir_names }
 
 # net/ring1.ritz's scalar state (see the header). 0 when no NIC was handed
 # to the ring-1 driver.
@@ -201,7 +203,12 @@ pub fn sys_snapshot(reader: u64, path: StrView) -> Result<SysSnapshot, Errno>
         SysPath.MemField(field) => snapshot_mem(field)
         SysPath.PciAddrField(name, field) => snapshot_pci(name, field)
         SysPath.IrqField(field) => snapshot_irq(field)
-        SysPath.Unknown => Err(Errno.NoEnt)
+        SysPath.Unknown =>
+            if sysfs_has_mount(path)
+                let f: MountFile = sysfs_open(reader, path)?
+                Ok(SysSnapshot { ptr: f.ptr, len: f.len })
+            else
+                Err(Errno.NoEnt)
         SysPath.Root => Err(Errno.IsDir)
         SysPath.ProcRoot => Err(Errno.IsDir)
         SysPath.Proc(_) => Err(Errno.IsDir)
@@ -275,9 +282,20 @@ fn snapshot_irq(field: IrqField) -> Result<SysSnapshot, Errno>
 # stat
 # ============================================================================
 
+# The Stat of a path under a service's /sys prefix: the service's kind, and
+# a file's size from it. 0755 for a directory, 0444 for a file, as /sys's
+# own tree reports.
+fn sysfs_stat_record(reader: u64, path: StrView) -> Result<Stat, Errno>
+    let st: MountStat = sysfs_stat(reader, path)?
+    match st.kind
+        MountKind.Dir => Ok(stat_record(S_IFDIR, 493, 0, 0))
+        MountKind.File => Ok(stat_record(S_IFREG, 292, st.size, 0))
+
 # The Stat of the object `path` names: 0755 for a directory, 0444 for a
 # file whose size is its snapshot's. NoEnt for what the table does not name.
 pub fn sys_stat_of(reader: u64, path: StrView) -> Result<Stat, Errno>
+    if sysfs_has_mount(path)
+        return sysfs_stat_record(reader, path)
     match sys_parse(path)
         SysPath.Unknown => return Err(Errno.NoEnt)
         SysPath.Root => return Ok(stat_record(S_IFDIR, 493, 0, 0))
@@ -323,6 +341,13 @@ struct Child
 
 # Whether `path` names a directory (and so lists children).
 pub fn sys_is_dir(reader: u64, path: StrView) -> bool
+    if sysfs_has_mount(path)
+        return match sysfs_kind(reader, path)
+            Ok(k) =>
+                match k
+                    MountKind.Dir => true
+                    MountKind.File => false
+            Err(_) => false
     match sys_parse(path)
         SysPath.Root => true
         SysPath.ProcRoot => true
@@ -504,6 +529,8 @@ fn copy_bytes(out: Span<u8>, src: *u8, n: i64) -> i64
 # index `start` on, as many as fit: Ok(the records), Err(Inval) if `out`
 # cannot hold the next one, Err(NotDir) if `path` is not a directory.
 pub fn sys_dirent_fill(reader: u64, path: StrView, start: i32, out: Span<u8>) -> Result<DirentFill, Errno>
+    if sysfs_has_mount(path)
+        return mount_dirent_fill(reader, path, start, out)
     if not sys_is_dir(reader, path)
         return Err(Errno.NotDir)
     var at: i64 = 0
@@ -530,6 +557,8 @@ pub fn sys_dirent_fill(reader: u64, path: StrView, start: i32, out: Span<u8>) ->
 # `dst`, as many as fit. The bytes written; NoEnt for a path the table does
 # not name or a live object that is gone, NotDir for a file.
 pub fn sys_readdir_names(reader: u64, path: StrView, dst: Span<u8>) -> Result<i64, Errno>
+    if sysfs_has_mount(path)
+        return mount_readdir_names(reader, path, dst)
     let known: bool = match sys_parse(path)
         SysPath.Unknown => false
         _ => true

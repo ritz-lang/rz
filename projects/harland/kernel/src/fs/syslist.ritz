@@ -1,0 +1,128 @@
+# /sys service mounts: a service's directory listing, parsed for the fs
+# layer
+#
+# fs/sysservice.ritz sends a LIST request to the service that owns the path
+# and gets back newline-separated child names, a directory's ending in '/'.
+# Here that listing becomes the same DirentFill and NUL-separated names the
+# kernel's own /sys directories produce, so fs/sysdata.ritz only branches on
+# "a service owns this path" and then serves it exactly as it serves /sys.
+#
+# The listing is small (SYS_REPLY_MAX bytes) and re-read on every getdents
+# call, so a directory stays live: the service decides its children each
+# time, and the reader's position picks among them.
+
+import serial { StrView }
+import ritzlib.span { Span, span_from_ptr }
+import ritzlib.strview { StrView }
+import ritzlib.result
+import ritzlib.option
+import syscall.errno { Errno }
+import fs.dirent { DirentFill, dirent_put, DT_REG, DT_DIR }
+import fs.sysservice { sysfs_list }
+import mm.heap { kalloc, kfree }
+import sys_abi.sys { SYS_REPLY_MAX }
+
+# A service's listing in a heap buffer the caller kfree's.
+struct MountList
+    ptr: *u8
+    len: i64
+
+# `path`'s listing, at most SYS_REPLY_MAX bytes.
+fn mount_listing(reader: u64, path: StrView) -> Result<MountList, Errno>
+    let ptr: *u8 = kalloc(SYS_REPLY_MAX)
+    if ptr == 0 as *u8
+        return Err(Errno.NoMem)
+    let buf: Span<u8> = span_from_ptr<u8>(ptr, SYS_REPLY_MAX as i64)
+    match sysfs_list(reader, path, buf)
+        Ok(n) => Ok(MountList { ptr: ptr, len: n })
+        Err(e) =>
+            kfree(ptr)
+            Err(e)
+
+# The first '\n' at or after `from`, or `len` when the listing has none
+# (the last name need not end in one, though netd's do).
+fn list_newline(list: Span<u8>, from: i64, len: i64) -> i64
+    for i in from..len
+        if *list.get_ptr(i) == 10
+            return i
+    len
+
+# A name line from a listing: whether it is a directory (a trailing '/'),
+# and the name without that slash.
+struct ListedChild
+    name: StrView
+    dir: bool
+
+fn listed_child(line: StrView) -> ListedChild
+    if line.len > 0 and line.get(line.len - 1) == '/'
+        ListedChild { name: line.take(line.len - 1), dir: true }
+    else
+        ListedChild { name: line, dir: false }
+
+# One child's linux_dirent64 record at `at`, or None when it does not fit.
+fn mount_record(out: Span<u8>, at: i64, index: i32, child: ListedChild) -> Option<i64>
+    var kind: u8 = DT_REG
+    if child.dir
+        kind = DT_DIR
+    dirent_put(out, at, index as u64 + 1, index as i64 + 1, kind, child.name)
+
+# One child's record in the fill: its bytes, or it did not fit.
+enum Emit
+    Emitted(i64)
+    NoFit
+
+fn mount_emit(out: Span<u8>, at: i64, index: i32, child: ListedChild, start: i32) -> Emit
+    if index < start
+        return Emit.Emitted(0)
+    match mount_record(out, at, index, child)
+        Some(m) => Emit.Emitted(m)
+        None => Emit.NoFit
+
+# Fill `out` with linux_dirent64 records for `path`'s children from index
+# `start` on, as many as fit: Ok(the records), Err(Inval) if `out` cannot
+# hold the next one. The service answered the listing; its kinds come from
+# the trailing '/'.
+pub fn mount_dirent_fill(reader: u64, path: StrView, start: i32, out: Span<u8>) -> Result<DirentFill, Errno>
+    let listed: MountList = mount_listing(reader, path)?
+    let list: Span<u8> = span_from_ptr<u8>(listed.ptr, listed.len)
+    var at: i64 = 0
+    var index: i32 = 0
+    var pos: i64 = 0
+    var full: bool = false
+    while pos < listed.len and not full
+        let nl: i64 = list_newline(list, pos, listed.len)
+        let child: ListedChild = listed_child(list.slice(pos, nl).as_strview())
+        pos = nl + 1
+        match mount_emit(out, at, index, child, start)
+            Emitted(m) => at = at + m
+            NoFit =>
+                if at == 0
+                    kfree(listed.ptr)
+                    return Err(Errno.Inval)
+                full = true
+        index = index + 1
+    kfree(listed.ptr)
+    Ok(DirentFill { bytes: at, next: index })
+
+# readdir(2)'s form for a service directory: each child name NUL-terminated
+# in `dst`, as many as fit, and the bytes written.
+pub fn mount_readdir_names(reader: u64, path: StrView, dst: Span<u8>) -> Result<i64, Errno>
+    let listed: MountList = mount_listing(reader, path)?
+    let list: Span<u8> = span_from_ptr<u8>(listed.ptr, listed.len)
+    var written: i64 = 0
+    var pos: i64 = 0
+    var full: bool = false
+    while pos < listed.len and not full
+        let nl: i64 = list_newline(list, pos, listed.len)
+        let child: ListedChild = listed_child(list.slice(pos, nl).as_strview())
+        pos = nl + 1
+        if written + child.name.len + 1 > dst.len()
+            full = true
+        else
+            for i in 0..child.name.len
+                *dst.get_ptr(written + i) = child.name.get(i)
+            written = written + child.name.len
+            *dst.get_ptr(written) = 0
+            written = written + 1
+    kfree(listed.ptr)
+    Ok(written)

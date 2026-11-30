@@ -86,6 +86,8 @@ NETD_CONFIGURED = b"[netd] configured "
 PING_REPLY_RE = re.compile(r"^9 bytes from 10\.0\.2\.2: icmp_seq=[1-3] time=\d+\.\d{3} ms$")
 PING_LOSS = "3 packets transmitted, 3 received, 0% packet loss"
 PING_RTT_RE = re.compile(r"^rtt min/avg/max = \d+\.\d{3}/\d+\.\d{3}/\d+\.\d{3} ms$")
+# A MAC as /sys/net/eth0/mac prints it.
+MAC_RE = re.compile(r"^([0-9a-f]{2}:){5}[0-9a-f]{2}$")
 EXIST_LINE = b"udp-recv: net_bind: Errno.Exist (port in use) (-17)"
 # Udp-recv's report, from the host sender's port with `payload`.
 def _from_line(port: int, payload: bytes) -> bytes:
@@ -103,6 +105,14 @@ def _listing(lines: list[str]) -> list[str]:
     # must be its own (the kernel's mmap/munmap success logs were dropped
     # for this).
     return [line for line in lines if line]
+
+
+def _trailing_int(lines: list[str]) -> int | None:
+    """The last whole-line decimal a listing ends with, or None."""
+    for line in reversed(_listing(lines)):
+        if re.fullmatch(r"-?\d+", line):
+            return int(line)
+    return None
 
 
 def _no_error(prefix: str):
@@ -520,6 +530,47 @@ def net_session(con: "Console", host: HostUdp, timeout: float) -> int:
                  and pinged[-1:] == ["0"],
                  "`ping -c 3 10.0.2.2`: three echoes through netd, the "
                  "3/3/0%-loss and rtt lines, and exit 0", out)
+
+    # /sys/net is netd's prefix, served through the kernel's service mount
+    # (AGAST #5097): each cat is one forwarded read, and a ping moves the
+    # counter. Read before, ping once, read again.
+    con.type_line("cat /sys/net/eth0/rx_packets")
+    out = con.expect(PROMPT, timeout)
+    before = _trailing_int(_lines(out[: -len(PROMPT)])) if out is not None else None
+    con.type_line("ping -c 1 10.0.2.2 ; echo $?")
+    out = con.expect(PROMPT, timeout)
+    one = _listing(_lines(out[: -len(PROMPT)])) if out is not None else []
+    fails += _ok(out is not None
+                 and sum(1 for line in one if PING_REPLY_RE.match(line)) == 1
+                 and one[-1:] == ["0"],
+                 "`ping -c 1 10.0.2.2` through netd: one echo and exit 0", out)
+    con.type_line("cat /sys/net/eth0/rx_packets")
+    out = con.expect(PROMPT, timeout)
+    after = _trailing_int(_lines(out[: -len(PROMPT)])) if out is not None else None
+    fails += _ok(before is not None and after is not None and after > before,
+                 f"`cat /sys/net/eth0/rx_packets` grew after a ping ({before} -> {after})",
+                 out)
+    con.type_line("cat /sys/net/eth0/mac")
+    out = con.expect(PROMPT, timeout)
+    fails += _ok(out is not None
+                 and any(MAC_RE.match(line) for line in _listing(_lines(out[: -len(PROMPT)]))),
+                 "`cat /sys/net/eth0/mac` reads a MAC address", out)
+    con.type_line("cat /sys/net/arp")
+    out = con.expect(PROMPT, timeout)
+    fails += _ok(out is not None and b"10.0.2.2" in out,
+                 "`cat /sys/net/arp` lists the gateway's neighbour", out)
+    # A service directory lists through the same getdents64/readdir path:
+    # the kernel forwards one LIST request and parses its children.
+    con.type_line("ls -1 /sys/net")
+    out = con.expect(PROMPT, timeout)
+    entries = set(_listing(_lines(out[: -len(PROMPT)]))) if out is not None else set()
+    fails += _ok(entries == {"eth0", "arp", "sockets"},
+                 "`ls -1 /sys/net` lists eth0, arp and sockets", out)
+    con.type_line("ls -1 /sys/net/eth0")
+    out = con.expect(PROMPT, timeout)
+    entries = set(_listing(_lines(out[: -len(PROMPT)]))) if out is not None else set()
+    fails += _ok(entries == {"addr", "mac", "rx_packets", "tx_packets", "rx_bytes", "tx_bytes", "drops"},
+                 "`ls -1 /sys/net/eth0` lists the interface's files", out)
 
     con.type_line(f"udp-send 10.0.2.2 {host.listen_port} hello ; echo $?")
     out = con.expect(PROMPT, timeout)

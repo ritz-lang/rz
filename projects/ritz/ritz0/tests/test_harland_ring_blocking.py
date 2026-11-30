@@ -75,6 +75,10 @@ NON_BLOCKING = {
     # GetRandom: the per-CPU CSPRNG fills the caller's buffer and returns;
     # a CPU with no hardware entropy answers Errno.Again (never parks).
     "GetRandom",
+    # SysfsRegister: records netd's /sys/net prefix and inserts the capability
+    # (AGAST #5097); it returns, and the kernel's forwards arrive on the one
+    # wait as EVENT_SYS records.
+    "SysfsRegister",
 }
 ALLOWED = NON_BLOCKING | {"DrvNotifyWait"}
 

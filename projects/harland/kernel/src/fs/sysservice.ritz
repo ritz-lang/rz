@@ -1,0 +1,358 @@
+# /sys service mounts: a registered prefix served by a userspace service
+#
+# /sys's kernel view (fs/sys.ritz, fs/sysdata.ritz) is generated from kernel
+# state. A service's state is not the kernel's, so instead of copying it in,
+# the service registers a /sys prefix and the kernel forwards reads under it
+# to the service over IPC:
+#
+#   * sysfs_register(pid, prefix) records one owner per prefix and returns a
+#     CAP_TYPE_SERVICE handle; the handle, held by the service, is the token
+#     the kernel checks before every forward. The prefix must be under /sys
+#     and must not overlap the kernel's own names or another mount. The
+#     registration is dropped when its owner exits (sysfs_service_exited).
+#
+#   * A forwarded read is a one-page request (sys_abi.sys): the kernel makes
+#     a ShmObject, grants the service a read-write handle, maps it, writes
+#     the path and operation, and queues {handle, EVENT_SYS} on the service's
+#     inbox. The kernel then yields until the service marks the page DONE, or
+#     a deadline passes, or the service's registration is gone. Every path
+#     answers an Errno instead of hanging: NoDev when the owner is gone, Io on
+#     the deadline. The reply is copied out and the handle revoked.
+#
+# This is the first, small form of the real VFS's service-backed mounts: the
+# request page and the inbox event are what a later mount grows into a
+# proper request/reply channel, not something it replaces.
+#
+# The module sits below fs/syscall.ritz (fs/sysdata.ritz calls it), so the
+# process layer's sched_yield and current-pid are `extern` here, as
+# fs/sysdata.ritz declares net/ring1's scalars.
+
+import serial { StrView }
+import ritzlib.span { Span }
+import syscall.errno { Errno }
+import mm.shm { shm_create, shm_destroy, shm_page, shm_map }
+import mm.vmm { phys_to_virt }
+import mm.heap { kalloc }
+import cap.types { CapHandle, CAP_TYPE_SHM, CAP_TYPE_SERVICE, CAP_RIGHT_READ, CAP_RIGHT_WRITE }
+import cap.table { CapTable, cap_table_get, cap_kernel_grant, cap_revoke, cap_holds_object, cap_table_insert }
+import proc.table { MAX_PROCS, proc_at }
+import proc.waitset { waitset_inbox_post }
+import arch.x86_64.tsc { deadline_after_us, deadline_passed }
+import io { cpu_pause }
+import driver_abi.wait { EVENT_SYS }
+import sys_abi.sys { SysHeader, SYS_MAGIC, SYS_STATE_REQUEST, SYS_STATE_DONE, SYS_OP_OPEN, SYS_OP_STAT, SYS_OP_LIST, SYS_KIND_DIR, SYS_PATH_MAX, SYS_REPLY_MAX, sys_header_at, sys_path_ptr, sys_reply_ptr }
+
+# The scheduler and the current process are the process layer's (see the
+# header): fs/syscall.ritz, which this module is compiled below, is imported
+# by proc/sched.ritz, so this module may not import either.
+extern fn sched_yield()
+
+# How long a forward waits for a service's reply. A live service answers in
+# microseconds; a wedged one costs one read this long, then Io.
+const SYS_FORWARD_TIMEOUT_US: u64 = 2000000
+
+# How many prefixes are served at once, and the longest prefix bytes.
+const MOUNT_MAX: i32 = 4
+const PREFIX_MAX: i64 = 64
+
+# One registered prefix.
+struct Mount
+    in_use: bool
+    _pad: [3]u8
+    owner: u32
+    object_id: u64          # the CAP_TYPE_SERVICE handle's object id
+    prefix_len: i64
+    prefix: [64]u8          # PREFIX_MAX
+
+var mounts: [4]Mount        # MOUNT_MAX
+var next_mount_id: u64 = 1
+
+# What a forwarded path names.
+pub enum MountKind
+    File
+    Dir
+
+# A file's text, owned by the caller (kfree(ptr)) once read. The same shape
+# as fs/sysdata.ritz's SysSnapshot, which sysdata builds from it.
+pub struct MountFile
+    ptr: *u8
+    len: u64
+
+# The kind and size a STAT answers.
+pub struct MountStat
+    kind: MountKind
+    size: u64
+
+# ============================================================================
+# Registration
+# ============================================================================
+
+# `path` is `root` exactly or below it: "/sys/proc" and "/sys/proc/1", not
+# "/sys/procX".
+fn under(path: StrView, root: StrView) -> bool
+    if not path.starts_with(root)
+        return false
+    path.len == root.len or path.get(root.len) == '/'
+
+# Whether `prefix` names the kernel's own tree, which no service may claim.
+fn reserved(prefix: StrView) -> bool
+    if under(prefix, "/sys") and prefix.len == 4
+        return true
+    under(prefix, "/sys/klog") or under(prefix, "/sys/proc") or under(prefix, "/sys/cpu") or under(prefix, "/sys/mem") or under(prefix, "/sys/pci") or under(prefix, "/sys/irq")
+
+# The StrView a mount's stored prefix spells.
+fn mount_prefix(i: i32) -> StrView
+    StrView { ptr: @mounts[i].prefix[0], len: mounts[i].prefix_len }
+
+# The mount that owns `path`, or -1.
+fn mount_for(path: StrView) -> i32
+    for i in 0..MOUNT_MAX
+        if mounts[i].in_use and under(path, mount_prefix(i))
+            return i
+    -1
+
+# Whether a service owns a prefix that `path` is under: fs/sysdata.ritz sends
+# such a path here instead of to the kernel's table.
+pub fn sysfs_has_mount(path: StrView) -> bool
+    mount_for(path) >= 0
+
+# The slot of live process `pid`, or -1.
+fn pid_slot(pid: u32) -> i32
+    for i in 0..MAX_PROCS
+        if proc_at(i).pid == pid as u64
+            return i
+    -1
+
+fn packed(h: CapHandle) -> u64
+    let index: u32 = h.index
+    let generation: u32 = h.generation
+    (index as u64) | ((generation as u64) << 32)
+
+# Register `prefix` for process `pid` (above). The CAP_TYPE_SERVICE handle
+# is inserted into the caller's table and returned packed; False paths leave
+# nothing registered. Errno:
+#   Inval  the prefix is not under /sys, is "/sys" itself, ends in '/',
+#          or is longer than PREFIX_MAX
+#   Perm   the caller has no capability table
+#   Exist  the prefix, or one containing it, is the kernel's own or another
+#          service's
+#   NoMem  no mount slot, or no room in the caller's table
+pub fn sysfs_register(pid: u32, prefix: StrView) -> Result<u64, Errno>
+    if prefix.len <= 0 or prefix.len > PREFIX_MAX
+        return Err(Errno.Inval)
+    if not under(prefix, "/sys") or prefix.len == 4
+        return Err(Errno.Inval)
+    if prefix.get(prefix.len - 1) == '/'
+        return Err(Errno.Inval)
+    if reserved(prefix)
+        return Err(Errno.Exist)
+    let table: *CapTable = cap_table_get(pid)
+    if table == 0 as *CapTable
+        return Err(Errno.Perm)
+    for i in 0..MOUNT_MAX
+        if mounts[i].in_use and (under(prefix, mount_prefix(i)) or under(mount_prefix(i), prefix))
+            return Err(Errno.Exist)
+    var slot: i32 = -1
+    for i in 0..MOUNT_MAX
+        if not mounts[i].in_use and slot < 0
+            slot = i
+    if slot < 0
+        return Err(Errno.NoMem)
+    let id: u64 = next_mount_id
+    let h: CapHandle = cap_table_insert(table, CAP_TYPE_SERVICE, CAP_RIGHT_READ, id)
+    if h.index == 0xFFFFFFFF
+        return Err(Errno.NoMem)
+    next_mount_id = next_mount_id + 1
+    mounts[slot].in_use = true
+    mounts[slot].owner = pid
+    mounts[slot].object_id = id
+    mounts[slot].prefix_len = prefix.len
+    for k in 0..prefix.len
+        mounts[slot].prefix[k] = prefix.get(k)
+    Ok(packed(h))
+
+# The process that owned a mount is gone: its prefixes are free again. The
+# service capability dies with the process anyway; this frees the slot so a
+# restarted service registers the same prefix.
+pub fn sysfs_service_exited(pid: u32)
+    for i in 0..MOUNT_MAX
+        if mounts[i].in_use and mounts[i].owner == pid
+            mounts[i].in_use = false
+
+# ============================================================================
+# A forwarded request
+# ============================================================================
+
+# One request page in flight: the kernel address of the page, the object and
+# the service's handle. The caller copies the reply, then releases it.
+struct Forward
+    base: u64
+    object_id: u64
+    service: u32
+    handle: CapHandle
+    status: i32
+    kind: u32
+    reply_len: i64
+    file_size: u64
+
+# Undo the request page: the service's handle goes (its mapping with it),
+# then the object.
+fn release(f: Forward)
+    let table: *CapTable = cap_table_get(f.service)
+    if table != 0 as *CapTable
+        cap_revoke(table, f.handle)
+    shm_destroy(f.object_id)
+
+# Errno for a service's status word.
+fn status_errno(status: i32) -> Errno
+    match Errno.from(status as i64)
+        Some(e) => e
+        None => Errno.Io
+
+# Send `path`/`op` to the service owning `path` and wait for its reply. On
+# every failure the page is already released; on success the caller must
+# release(f) after copying the reply.
+fn forward(reader: u64, path: StrView, op: u32) -> Result<Forward, Errno>
+    let idx: i32 = mount_for(path)
+    if idx < 0
+        return Err(Errno.NoEnt)
+    let reg: Mount = mounts[idx]
+    let service: u32 = reg.owner
+    # The registration's capability is the authority: a dead owner (or a
+    # revoked registration) serves nothing.
+    if not cap_holds_object(service, CAP_TYPE_SERVICE, reg.object_id)
+        return Err(Errno.NoDev)
+    let slot: i32 = pid_slot(service)
+    if slot < 0
+        return Err(Errno.NoDev)
+    let pml4: u64 = proc_at(slot).pml4
+    if pml4 == 0
+        return Err(Errno.NoDev)
+    if path.len > SYS_PATH_MAX
+        return Err(Errno.NameTooLong)
+    if cap_table_get(service) == 0 as *CapTable
+        return Err(Errno.NoDev)
+    let object_id: u64 = match shm_create(1)
+        Some(id) => id
+        None => return Err(Errno.NoMem)
+    let rights: u32 = CAP_RIGHT_READ | CAP_RIGHT_WRITE
+    let h: CapHandle = cap_kernel_grant(service, CAP_TYPE_SHM, rights, object_id)
+    if h.index == 0xFFFFFFFF
+        shm_destroy(object_id)
+        return Err(Errno.NoMem)
+    if shm_map(service, pml4, object_id, true) <= 0
+        let table: *CapTable = cap_table_get(service)
+        if table != 0 as *CapTable
+            cap_revoke(table, h)
+        shm_destroy(object_id)
+        return Err(Errno.NoMem)
+    let base: u64 = phys_to_virt(shm_page(object_id, 0))
+    let hdr: *SysHeader = sys_header_at(base)
+    hdr.magic = SYS_MAGIC
+    hdr.op = op
+    hdr.status = 0
+    hdr.kind = 0
+    hdr.reply_len = 0
+    hdr.file_size = 0
+    hdr.path_len = path.len as u32
+    for k in 0..path.len
+        *(sys_path_ptr(base) + k) = path.get(k)
+    # The request is complete before the state word says so.
+    fence()
+    atomic_store(@hdr.state, SYS_STATE_REQUEST)
+    var f: Forward
+    f.base = base
+    f.object_id = object_id
+    f.service = service
+    f.handle = h
+    f.status = 0
+    f.kind = 0
+    f.reply_len = 0
+    f.file_size = 0
+    if not waitset_inbox_post(service as u64, packed(h), EVENT_SYS)
+        release(f)
+        return Err(Errno.Again)
+    let deadline: u64 = deadline_after_us(SYS_FORWARD_TIMEOUT_US)
+    loop
+        if atomic_load(@hdr.state) == SYS_STATE_DONE
+            fence()
+            f.status = hdr.status
+            f.kind = hdr.kind
+            f.reply_len = hdr.reply_len as i64
+            f.file_size = hdr.file_size as u64
+            return Ok(f)
+        if deadline_passed(deadline)
+            release(f)
+            return Err(Errno.Io)
+        if not cap_holds_object(service, CAP_TYPE_SERVICE, reg.object_id)
+            release(f)
+            return Err(Errno.NoDev)
+        sched_yield()
+        cpu_pause()
+
+# Copy `n` reply bytes out of a completed forward into a fresh heap buffer.
+fn copy_reply(f: Forward, n: i64) -> Result<MountFile, Errno>
+    if n < 0 or n > SYS_REPLY_MAX
+        return Err(Errno.Range)
+    if n == 0
+        return Ok(MountFile { ptr: 0 as *u8, len: 0 })
+    let ptr: *u8 = kalloc(n as u64)
+    if ptr == 0 as *u8
+        return Err(Errno.NoMem)
+    let src: *u8 = sys_reply_ptr(f.base)
+    for i in 0..n
+        *(ptr + i) = *(src + i)
+    Ok(MountFile { ptr: ptr, len: n as u64 })
+
+# The text of the file `path` names under a service's prefix, or the Errno
+# the read reports: NoEnt for no such file, IsDir for a directory, NoDev for
+# a service that is gone, Io for one that did not answer in time.
+pub fn sysfs_open(reader: u64, path: StrView) -> Result<MountFile, Errno>
+    let f: Forward = forward(reader, path, SYS_OP_OPEN)?
+    if f.status != 0
+        release(f)
+        return Err(status_errno(f.status))
+    if f.kind == SYS_KIND_DIR
+        release(f)
+        return Err(Errno.IsDir)
+    let out: Result<MountFile, Errno> = copy_reply(f, f.reply_len)
+    release(f)
+    out
+
+# The kind and size of the object `path` names.
+pub fn sysfs_stat(reader: u64, path: StrView) -> Result<MountStat, Errno>
+    let f: Forward = forward(reader, path, SYS_OP_STAT)?
+    if f.status != 0
+        release(f)
+        return Err(status_errno(f.status))
+    var st: MountStat
+    if f.kind == SYS_KIND_DIR
+        st = MountStat { kind: MountKind.Dir, size: 0 }
+    else
+        st = MountStat { kind: MountKind.File, size: f.file_size }
+    release(f)
+    Ok(st)
+
+# Whether `path` names a file or a directory under a service's prefix.
+pub fn sysfs_kind(reader: u64, path: StrView) -> Result<MountKind, Errno>
+    let st: MountStat = sysfs_stat(reader, path)?
+    Ok(st.kind)
+
+# The names in the directory `path` names, newline-separated, into `out`: the
+# bytes written. NotDir for a file, NoEnt for nothing, Range when `out` is too
+# small.
+pub fn sysfs_list(reader: u64, path: StrView, out: Span<u8>) -> Result<i64, Errno>
+    let f: Forward = forward(reader, path, SYS_OP_LIST)?
+    if f.status != 0
+        release(f)
+        return Err(status_errno(f.status))
+    let n: i64 = f.reply_len
+    if n < 0 or n > out.len()
+        release(f)
+        return Err(Errno.Range)
+    let src: *u8 = sys_reply_ptr(f.base)
+    for i in 0..n
+        *out.get_ptr(i) = *(src + i)
+    release(f)
+    Ok(n)
+
