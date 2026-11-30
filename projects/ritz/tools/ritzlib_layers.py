@@ -32,7 +32,7 @@ from pathlib import Path
 # ritzlib's core, by import path under `ritzlib.`.  fmt.digits, drop and hash are
 # here because the others use them.
 CORE = frozenset({
-    "arena", "cmp", "drop", "fmt.digits", "gvec", "hash", "hashmap", "indexmap",
+    "arena", "btree", "cmp", "drop", "fmt.digits", "gvec", "hash", "hashmap", "indexmap",
     "int_ops", "memory", "net_addr", "option", "ptr", "result", "siphash", "span",
     "str", "string", "strview",
 })

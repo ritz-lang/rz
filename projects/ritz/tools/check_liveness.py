@@ -88,6 +88,9 @@ RITZLIB_ALLOWLIST = {
     "arena.ritz": "the typed generational arena for z8's and Rythoz's syntax "
                   "trees and Deckard's commit graph (#5183); its first "
                   "production importer lands with them",
+    "btree.ritz": "the ordered map and set for Deckard's tree entries, "
+                  "references in order and index (BT1, AGAST #5228); its first "
+                  "production importer lands with Deckard",
     "unicode.ritz": "Unicode character properties for z8 and Rythoz (AGAST #5200); "
                     "its first production importer lands with them",
     "bigint.ritz": "general-purpose arbitrary-precision integers for Rythoz "

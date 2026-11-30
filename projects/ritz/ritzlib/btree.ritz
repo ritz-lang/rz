@@ -1,0 +1,939 @@
+# ritzlib/btree.ritz - ordered map and set: BTreeMap<K: Ord, V>, BTreeSet<K>
+#
+# A B-tree of order B, its nodes in an Arena and ordered by K's `compare`.
+# The keys are kept sorted, so a walk is O(n), a lookup O(log n), and
+# `first`/`last`, `pop_first`/`pop_last` and bounded ranges need no sorting.
+#
+#     var m: BTreeMap<i64, i64> = btreemap_new<i64, i64>()
+#     m.insert(2, 20)
+#     m.insert(1, 10)
+#     match m.get(1)
+#         Some(v) => *v          # 10
+#         None => 0
+#     var it: BTreeMapIter<i64, i64> = m.iter()
+#     match it.next()
+#         Some(e) => *e.key      # 1, then 2
+#         None => pass
+#
+# A node holds at most MAX_ENTRIES (11) entries and MAX_CHILDREN (12)
+# children; every non-root node holds at least MIN_ENTRIES (5).  A full node
+# is split before a descent and a minimum one is refilled or merged before
+# one too, so an insertion or removal only walks from the root down.
+#
+# This is the in-memory general-purpose container.  mausoleum's
+# lib/btree.ritz is the on-disk index, a different type for a different job.
+
+import ritzlib.arena { Arena, Handle, handle }
+import ritzlib.cmp { Ord, Ordering }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.ptr { ptr_read }
+
+# The most entries one node holds (2*B - 1 for B = 6).
+pub const MAX_ENTRIES: i64 = 11
+
+# The most children an internal node holds (2*B).
+pub const MAX_CHILDREN: i64 = 12
+
+# The fewest entries a non-root node holds (B - 1).
+pub const MIN_ENTRIES: i64 = 5
+
+# One key/value pair, owned by the map that holds it.
+pub struct Entry<K, V>
+    key: K
+    value: V
+
+# A shared view of one entry's key and value. The references borrow the map
+# and are valid until it is mutated.
+pub struct EntryRef<K, V>
+    key: @K
+    value: @V
+
+# A node's place in its Arena: a Handle's index and generation, copied. A
+# Handle<Node<K, V>> is move-only under the ownership rules (it inherits its
+# type argument's), so a node is passed as this copy type and the handle is
+# built at the Arena call.
+struct NodeId
+    index: i64
+    generation: i64
+
+# One node: its entries, its children (empty in a leaf), and which it is.
+struct Node<K, V>
+    entries: Vec<Entry<K, V>>
+    children: Vec<NodeId>
+    leaf: bool
+
+# `h` as a copy-type NodeId.
+fn id_of<T>(h: Handle<T>) -> NodeId
+    NodeId { index: h.index(), generation: h.generation() }
+
+# The Arena handle `id` names.
+fn handle_of<K, V>(id: NodeId) -> Handle<Node<K, V>>
+    handle<Node<K, V>>(id.index, id.generation)
+
+# The child id at `idx`. A NodeId is a copy type, so a raw read is the value.
+fn child_at<K, V>(node: @Node<K, V>, idx: i64) -> NodeId
+    *(node.children.data + idx)
+
+# Where a descent from a node lands: the entry position, whether the key is
+# there, and, for an internal node, the child to descend into.
+struct Loc<K, V>
+    idx: i64
+    found: bool
+    leaf: bool
+    child: NodeId
+
+# A node split in two around the median entry that moves up to the parent.
+struct Split<K, V>
+    median: Entry<K, V>
+    left: Node<K, V>
+    right: Node<K, V>
+
+# A position in a walk: one node and the entry or child it has reached.
+struct Frame<K, V>
+    node: NodeId
+    at: i64
+    descended: bool     # the child at `at` is already on the stack
+
+# A sorted map from K to V.  Owns its keys and values; dropping the map drops
+# them.
+pub struct BTreeMap<K: Ord, V>
+    nodes: Arena<Node<K, V>>
+    root: NodeId
+    len: i64
+
+# An in-order walk over a map: smallest key first.  Borrows the map; finish
+# the walk before changing it.
+pub struct BTreeMapIter<K: Ord, V>
+    map: @BTreeMap<K, V>
+    stack: Vec<Frame<K, V>>
+
+# One end of a range.  The key is held by value, so the bounds outlive the
+# call that built them.
+pub enum Bound<K>
+    Unbounded
+    Included(K)
+    Excluded(K)
+
+# An in-order walk over the entries a BTreeMap.range admits: smallest key
+# first, stopping at the upper bound.  Borrows the map; finish the walk
+# before changing it.
+pub struct BTreeMapRange<K: Ord, V>
+    map: @BTreeMap<K, V>
+    stack: Vec<Frame<K, V>>
+    lower: Bound<K>
+    upper: Bound<K>
+    done: bool
+
+# An empty map.
+pub fn btreemap_new<K: Ord, V>() -> BTreeMap<K, V>
+    var nodes: Arena<Node<K, V>> = Arena.new()
+    let root: NodeId = id_of<Node<K, V>>(nodes.alloc(Node<K, V> {
+        entries: vec_new<Entry<K, V>>(),
+        children: vec_new<NodeId>(),
+        leaf: true,
+    }))
+    BTreeMap<K, V> { nodes: nodes, root: root, len: 0 }
+
+# Dropping a node drops the entries it still holds; a Vec frees only its
+# buffer, not its elements.
+impl<K, V> Drop for Node<K, V>
+    fn drop(self: @&Node<K, V>)
+        while self.entries.len > 0
+            let gone: Entry<K, V> = self.entries.pop()
+        self.children.clear()
+
+# ============================================================================
+# Reading node structure
+# ============================================================================
+
+fn node_len<K, V>(nodes: @Arena<Node<K, V>>, h: NodeId) -> i64
+    match nodes.get(handle_of<K, V>(h))
+        Some(n) => n.entries.len
+        None => 0
+
+fn child_count<K, V>(nodes: @Arena<Node<K, V>>, h: NodeId) -> i64
+    match nodes.get(handle_of<K, V>(h))
+        Some(n) => n.children.len
+        None => 0
+
+fn is_leaf<K, V>(nodes: @Arena<Node<K, V>>, h: NodeId) -> bool
+    match nodes.get(handle_of<K, V>(h))
+        Some(n) => n.leaf
+        None => false
+
+fn child_of<K, V>(nodes: @Arena<Node<K, V>>, h: NodeId, idx: i64) -> NodeId
+    match nodes.get(handle_of<K, V>(h))
+        Some(n) => child_at<K, V>(n, idx)
+        None => h
+
+# The first entry position whose key is not less than `key`: where it is, or
+# where it would be inserted.
+fn lower_bound<K: Ord, V>(node: @Node<K, V>, key: @K) -> i64
+    var lo: i64 = 0
+    var hi: i64 = node.entries.len
+    while lo < hi
+        let mid: i64 = lo + (hi - lo) / 2
+        let p: *Entry<K, V> = node.entries.data + mid
+        let order: Ordering = p.key.compare(key)
+        if order.is_lt()
+            lo = mid + 1
+        else
+            hi = mid
+    lo
+
+fn locate<K: Ord, V>(nodes: @Arena<Node<K, V>>, h: NodeId, key: @K) -> Loc<K, V>
+    let node: @Node<K, V> = match nodes.get(handle_of<K, V>(h))
+        Some(n) => n
+        None => return Loc<K, V> { idx: 0, found: false, leaf: true, child: h }
+    let idx: i64 = lower_bound<K, V>(node, key)
+    var found: bool = false
+    if idx < node.entries.len
+        let p: *Entry<K, V> = node.entries.data + idx
+        let order: Ordering = p.key.compare(key)
+        found = order.is_eq()
+    if node.leaf
+        Loc<K, V> { idx: idx, found: found, leaf: true, child: h }
+    else
+        Loc<K, V> { idx: idx, found: found, leaf: false, child: child_at<K, V>(node, idx) }
+
+# ============================================================================
+# Searching
+# ============================================================================
+
+fn find_entry<K: Ord, V>(nodes: @Arena<Node<K, V>>, root: NodeId, key: @K) -> Option<EntryRef<K, V>>
+    var at: NodeId = root
+    loop
+        let loc: Loc<K, V> = locate<K, V>(nodes, at, key)
+        if loc.found
+            let node: @Node<K, V> = match nodes.get(handle_of<K, V>(at))
+                Some(n) => n
+                None => return None
+            let p: *Entry<K, V> = node.entries.data + loc.idx
+            return Some(EntryRef<K, V> { key: @p.key, value: @p.value })
+        if loc.leaf
+            return None
+        at = loc.child
+
+# True when nothing has come before (`prev` is null) or `prev`'s key is
+# strictly less than `key`.
+fn after<K: Ord>(prev: *K, key: @K) -> bool
+    if prev == null
+        return true
+    let before: @K = @*prev
+    let order: Ordering = before.compare(key)
+    order.is_lt()
+
+# The entry count when each key is strictly greater than the one before it,
+# or None when the in-order walk is not increasing.
+fn increasing_count<K: Ord, V>(map: @BTreeMap<K, V>) -> Option<i64>
+    var it: BTreeMapIter<K, V> = map.iter()
+    var prev: *K = null
+    var count: i64 = 0
+    loop
+        match it.next()
+            Some(e) =>
+                if not after<K>(prev, e.key)
+                    return None
+                prev = e.key as *K
+                count = count + 1
+            None =>
+                break
+    Some(count)
+
+# ============================================================================
+# The map
+# ============================================================================
+
+impl<K: Ord, V> BTreeMap<K, V>
+    # How many entries the map holds.
+    pub fn len(self: @BTreeMap<K, V>) -> i64
+        self.len
+
+    # True when the map holds no entry.
+    pub fn is_empty(self: @BTreeMap<K, V>) -> bool
+        self.len == 0
+
+    # The value for `key`, lent, or None when the key is missing.  The map
+    # keeps ownership; the reference is valid until the map is mutated.
+    pub fn get(self: @BTreeMap<K, V>, key: K) -> Option<@V>
+        match find_entry<K, V>(@self.nodes, self.root, @key)
+            Some(e) => Some(e.value)
+            None => None
+
+    # A borrowed value for `key` to change in place, or None when the key is
+    # missing.  The reference is valid until the map is mutated.
+    pub fn get_mut(self: @&BTreeMap<K, V>, key: K) -> Option<@&V>
+        var at: NodeId = self.root
+        loop
+            let loc: Loc<K, V> = locate<K, V>(@self.nodes, at, @key)
+            if loc.found
+                let node: @&Node<K, V> = match self.nodes.get_mut(handle_of<K, V>(at))
+                    Some(n) => n
+                    None => return None
+                let p: *Entry<K, V> = node.entries.data + loc.idx
+                return Some(@&p.value)
+            if loc.leaf
+                return None
+            at = loc.child
+
+    # True when `key` is present.
+    pub fn contains(self: @BTreeMap<K, V>, key: K) -> bool
+        find_entry<K, V>(@self.nodes, self.root, @key).is_some()
+
+    # The smallest entry, lent, or None when the map is empty.
+    pub fn first(self: @BTreeMap<K, V>) -> Option<EntryRef<K, V>>
+        var at: NodeId = self.root
+        loop
+            let node: @Node<K, V> = match self.nodes.get(handle_of<K, V>(at))
+                Some(n) => n
+                None => return None
+            if node.entries.len == 0
+                return None
+            if node.leaf
+                let p: *Entry<K, V> = node.entries.data
+                return Some(EntryRef<K, V> { key: @p.key, value: @p.value })
+            at = child_at<K, V>(node, 0)
+
+    # The largest entry, lent, or None when the map is empty.
+    pub fn last(self: @BTreeMap<K, V>) -> Option<EntryRef<K, V>>
+        var at: NodeId = self.root
+        loop
+            let node: @Node<K, V> = match self.nodes.get(handle_of<K, V>(at))
+                Some(n) => n
+                None => return None
+            if node.entries.len == 0
+                return None
+            if node.leaf
+                let p: *Entry<K, V> = node.entries.data + (node.entries.len - 1)
+                return Some(EntryRef<K, V> { key: @p.key, value: @p.value })
+            let last: i64 = node.children.len - 1
+            at = child_at<K, V>(node, last)
+
+    # Insert `key` with `value`; Some(old) when the key was already present
+    # and its value is replaced, None when it is new.  The map owns `key` and
+    # `value`.
+    pub fn insert(self: @&BTreeMap<K, V>, key: K, value: V) -> Option<V>
+        if node_len<K, V>(@self.nodes, self.root) == MAX_ENTRIES
+            let old: Node<K, V> = match self.nodes.free(handle_of<K, V>(self.root))
+                Some(n) => n
+                None => return None
+            let split: Split<K, V> = split_node<K, V>(old)
+            let left: NodeId = id_of<Node<K, V>>(self.nodes.alloc(split.left))
+            let right: NodeId = id_of<Node<K, V>>(self.nodes.alloc(split.right))
+            var entries: Vec<Entry<K, V>> = vec_new<Entry<K, V>>()
+            entries.push(split.median)
+            var children: Vec<NodeId> = vec_new<NodeId>()
+            children.push(left)
+            children.push(right)
+            self.root = id_of<Node<K, V>>(self.nodes.alloc(Node<K, V> {
+                entries: entries, children: children, leaf: false }))
+        var at: NodeId = self.root
+        loop
+            let loc: Loc<K, V> = locate<K, V>(@self.nodes, at, @key)
+            if loc.found
+                let node: @&Node<K, V> = match self.nodes.get_mut(handle_of<K, V>(at))
+                    Some(n) => n
+                    None => return None
+                let p: *Entry<K, V> = node.entries.data + loc.idx
+                let old: V = ptr_read<V>(@p.value)
+                p.value = value
+                return Some(old)
+            if loc.leaf
+                let node: @&Node<K, V> = match self.nodes.get_mut(handle_of<K, V>(at))
+                    Some(n) => n
+                    None => return None
+                node.entries.insert(loc.idx, Entry<K, V> { key: key, value: value })
+                self.len = self.len + 1
+                return None
+            if node_len<K, V>(@self.nodes, loc.child) == MAX_ENTRIES
+                let old: Node<K, V> = match self.nodes.free(handle_of<K, V>(loc.child))
+                    Some(n) => n
+                    None => return None
+                let split: Split<K, V> = split_node<K, V>(old)
+                let left: NodeId = id_of<Node<K, V>>(self.nodes.alloc(split.left))
+                let right: NodeId = id_of<Node<K, V>>(self.nodes.alloc(split.right))
+                let node: @&Node<K, V> = match self.nodes.get_mut(handle_of<K, V>(at))
+                    Some(n) => n
+                    None => return None
+                node.children.set(loc.idx, left)
+                node.children.insert(loc.idx + 1, right)
+                node.entries.insert(loc.idx, split.median)
+                continue
+            at = loc.child
+
+    # Remove `key` and return its value, or None when it is missing.
+    pub fn remove(self: @&BTreeMap<K, V>, key: K) -> Option<V>
+        if self.len == 0
+            return None
+        let gone: Option<V> = remove_from<K, V>(@&self.nodes, self.root, @key)
+        if gone.is_none()
+            return None
+        self.len = self.len - 1
+        shrink_root<K, V>(self)
+        gone
+
+    # Remove and return the smallest entry, or None when the map is empty.
+    pub fn pop_first(self: @&BTreeMap<K, V>) -> Option<Entry<K, V>>
+        if self.len == 0
+            return None
+        let entry: Entry<K, V> = match is_leaf<K, V>(@self.nodes, self.root)
+            true =>
+                let node: @&Node<K, V> = match self.nodes.get_mut(handle_of<K, V>(self.root))
+                    Some(n) => n
+                    None => return None
+                node.entries.remove(0)
+            false =>
+                match remove_min<K, V>(@&self.nodes, self.root)
+                    Some(e) => e
+                    None => return None
+        self.len = self.len - 1
+        shrink_root<K, V>(self)
+        Some(entry)
+
+    # Remove and return the largest entry, or None when the map is empty.
+    pub fn pop_last(self: @&BTreeMap<K, V>) -> Option<Entry<K, V>>
+        if self.len == 0
+            return None
+        let entry: Entry<K, V> = match is_leaf<K, V>(@self.nodes, self.root)
+            true =>
+                let node: @&Node<K, V> = match self.nodes.get_mut(handle_of<K, V>(self.root))
+                    Some(n) => n
+                    None => return None
+                node.entries.remove(node.entries.len - 1)
+            false =>
+                match remove_max<K, V>(@&self.nodes, self.root)
+                    Some(e) => e
+                    None => return None
+        self.len = self.len - 1
+        shrink_root<K, V>(self)
+        Some(entry)
+
+    # A walk over the entries, smallest key first.  Borrows the map.
+    pub fn iter(self: @BTreeMap<K, V>) -> BTreeMapIter<K, V>
+        var stack: Vec<Frame<K, V>> = vec_new<Frame<K, V>>()
+        seek_leftmost<K, V>(self, @&stack)
+        BTreeMapIter<K, V> { map: self, stack: stack }
+
+    # A walk over the entries whose keys the two bounds admit, smallest key
+    # first.  `Unbounded` is an open end; `Included(k)` and `Excluded(k)`
+    # are closed and open ends.  Borrows the map.
+    pub fn range(self: @BTreeMap<K, V>, lower: Bound<K>, upper: Bound<K>) -> BTreeMapRange<K, V>
+        var stack: Vec<Frame<K, V>> = vec_new<Frame<K, V>>()
+        seek_lower<K, V>(self, @&stack, @lower)
+        BTreeMapRange<K, V> { map: self, stack: stack, lower: lower, upper: upper, done: false }
+
+    # The entries with `lo <= key <= hi`, smallest first.
+    pub fn range_inclusive(self: @BTreeMap<K, V>, lo: K, hi: K) -> BTreeMapRange<K, V>
+        let lower: Bound<K> = Included(lo)
+        let upper: Bound<K> = Included(hi)
+        self.range(lower, upper)
+
+    # The entries with `lo <= key < hi`, smallest first.
+    pub fn range_exclusive(self: @BTreeMap<K, V>, lo: K, hi: K) -> BTreeMapRange<K, V>
+        let lower: Bound<K> = Included(lo)
+        let upper: Bound<K> = Excluded(hi)
+        self.range(lower, upper)
+
+    # True when the nodes obey every B-tree invariant: entry counts, child
+    # counts, one leaf depth, and strictly increasing keys.  For tests and
+    # debugging; O(n).
+    pub fn is_valid(self: @BTreeMap<K, V>) -> bool
+        let depth: i64 = match leaf_depth<K, V>(@self.nodes, self.root)
+            Some(d) => d
+            None => return false
+        if not valid_structure<K, V>(@self.nodes, self.root, 0, depth, true)
+            return false
+        match increasing_count<K, V>(self)
+            Some(count) => count == self.len
+            None => false
+
+# ============================================================================
+# Walking
+# ============================================================================
+
+# The depth of the leftmost leaf, or None when a handle does not resolve.
+fn leaf_depth<K, V>(nodes: @Arena<Node<K, V>>, root: NodeId) -> Option<i64>
+    var at: NodeId = root
+    var depth: i64 = 0
+    loop
+        let node: @Node<K, V> = match nodes.get(handle_of<K, V>(at))
+            Some(n) => n
+            None => return None
+        if node.leaf
+            return Some(depth)
+        at = child_at<K, V>(node, 0)
+        depth = depth + 1
+
+# Whether every node's counts are legal and every leaf is at `expected` depth.
+fn valid_structure<K, V>(
+    nodes: @Arena<Node<K, V>>,
+    h: NodeId,
+    depth: i64,
+    expected: i64,
+    is_root: bool
+) -> bool
+    let node: @Node<K, V> = match nodes.get(handle_of<K, V>(h))
+        Some(n) => n
+        None => return false
+    let n: i64 = node.entries.len
+    if n > MAX_ENTRIES
+        return false
+    if not is_root and n < MIN_ENTRIES
+        return false
+    if node.leaf
+        return node.children.len == 0 and depth == expected
+    if node.children.len != n + 1 or node.children.len > MAX_CHILDREN
+        return false
+    if depth >= expected
+        return false
+    for i in 0..node.children.len
+        let child_h: NodeId = child_at<K, V>(node, i)
+        if not valid_structure<K, V>(nodes, child_h, depth + 1, expected, false)
+            return false
+    true
+
+# Stack every frame from the root to the leftmost leaf.
+fn seek_leftmost<K: Ord, V>(map: @BTreeMap<K, V>, stack: @&Vec<Frame<K, V>>)
+    var at: NodeId = map.root
+    loop
+        let node: @Node<K, V> = match map.nodes.get(handle_of<K, V>(at))
+            Some(n) => n
+            None => return
+        let leaf: bool = node.leaf
+        stack.push(Frame<K, V> { node: at, at: 0, descended: not leaf })
+        if leaf
+            return
+        at = child_at<K, V>(node, 0)
+
+# Stack every frame from the root down to the child that can hold the first
+# key the lower bound admits.
+fn seek_lower<K: Ord, V>(map: @BTreeMap<K, V>, stack: @&Vec<Frame<K, V>>, bound: @Bound<K>)
+    var at: NodeId = map.root
+    loop
+        let node: @Node<K, V> = match map.nodes.get(handle_of<K, V>(at))
+            Some(n) => n
+            None => return
+        let idx: i64 = bound_lower_index<K, V>(node, bound)
+        let leaf: bool = node.leaf
+        stack.push(Frame<K, V> { node: at, at: idx, descended: not leaf })
+        if leaf
+            return
+        at = child_at<K, V>(node, idx)
+
+# The first entry position whose key the lower bound admits, or the entry
+# count when none does.
+fn bound_lower_index<K: Ord, V>(node: @Node<K, V>, bound: @Bound<K>) -> i64
+    var lo: i64 = 0
+    var hi: i64 = node.entries.len
+    while lo < hi
+        let mid: i64 = lo + (hi - lo) / 2
+        let p: *Entry<K, V> = node.entries.data + mid
+        if admits_lower<K>(bound, @p.key)
+            hi = mid
+        else
+            lo = mid + 1
+    lo
+
+fn admits_lower<K: Ord>(bound: @Bound<K>, key: @K) -> bool
+    match bound
+        Unbounded => true
+        Included(b) =>
+            let order: Ordering = key.compare(@b)
+            not order.is_lt()
+        Excluded(b) =>
+            let order: Ordering = key.compare(@b)
+            order.is_gt()
+
+fn admits_upper<K: Ord>(bound: @Bound<K>, key: @K) -> bool
+    match bound
+        Unbounded => true
+        Included(b) =>
+            let order: Ordering = key.compare(@b)
+            not order.is_gt()
+        Excluded(b) =>
+            let order: Ordering = key.compare(@b)
+            order.is_lt()
+
+# The next entry of the walk, or None past the last one.
+fn walk_next<K: Ord, V>(map: @BTreeMap<K, V>, stack: @&Vec<Frame<K, V>>) -> Option<EntryRef<K, V>>
+    loop
+        let n: i64 = stack.len
+        if n == 0
+            return None
+        let frame: *Frame<K, V> = stack.data + (n - 1)
+        let node: @Node<K, V> = match map.nodes.get(handle_of<K, V>(frame.node))
+            Some(nd) => nd
+            None => return None
+        if node.leaf
+            if frame.at < node.entries.len
+                let p: *Entry<K, V> = node.entries.data + frame.at
+                frame.at = frame.at + 1
+                return Some(EntryRef<K, V> { key: @p.key, value: @p.value })
+            stack.pop()
+            continue
+        if not frame.descended
+            let child: NodeId = child_at<K, V>(node, frame.at)
+            frame.descended = true
+            stack.push(Frame<K, V> { node: child, at: 0, descended: false })
+            continue
+        if frame.at < node.entries.len
+            let p: *Entry<K, V> = node.entries.data + frame.at
+            frame.at = frame.at + 1
+            frame.descended = false
+            return Some(EntryRef<K, V> { key: @p.key, value: @p.value })
+        stack.pop()
+
+impl<K: Ord, V> BTreeMapIter<K, V>
+    # The next entry, or None past the end.
+    pub fn next(self: @&BTreeMapIter<K, V>) -> Option<EntryRef<K, V>>
+        walk_next<K, V>(self.map, @&self.stack)
+
+impl<K: Ord, V> BTreeMapRange<K, V>
+    # The next entry the bounds admit, or None past the upper bound.
+    pub fn next(self: @&BTreeMapRange<K, V>) -> Option<EntryRef<K, V>>
+        if self.done
+            return None
+        loop
+            match walk_next<K, V>(self.map, @&self.stack)
+                None =>
+                    self.done = true
+                    return None
+                Some(e) =>
+                    if not admits_lower<K>(@self.lower, e.key)
+                        continue
+                    if not admits_upper<K>(@self.upper, e.key)
+                        self.done = true
+                        return None
+                    return Some(e)
+
+# ============================================================================
+# Splitting and rebalancing
+# ============================================================================
+
+# Split a full node (MAX_ENTRIES) in two and hand the median to the caller to
+# put in the parent.  The node is drained; its Drop frees what is left.
+fn split_node<K, V>(node: Node<K, V>) -> Split<K, V>
+    var working: Node<K, V> = node
+    var right_entries: Vec<Entry<K, V>> = vec_new<Entry<K, V>>()
+    while working.entries.len > MIN_ENTRIES + 1
+        right_entries.push(working.entries.remove(MIN_ENTRIES + 1))
+    let median: Entry<K, V> = working.entries.remove(MIN_ENTRIES)
+    var left_entries: Vec<Entry<K, V>> = vec_new<Entry<K, V>>()
+    while working.entries.len > 0
+        left_entries.push(working.entries.remove(0))
+    var left_children: Vec<NodeId> = vec_new<NodeId>()
+    var right_children: Vec<NodeId> = vec_new<NodeId>()
+    for i in 0..working.children.len
+        if i < MIN_ENTRIES + 1
+            left_children.push(child_at<K, V>(@working, i))
+        else
+            right_children.push(child_at<K, V>(@working, i))
+    let leaf: bool = working.leaf
+    Split<K, V> {
+        median: median,
+        left: Node<K, V> { entries: left_entries, children: left_children, leaf: leaf },
+        right: Node<K, V> { entries: right_entries, children: right_children, leaf: leaf },
+    }
+
+# Make the child at `idx` hold more than MIN_ENTRIES entries, so a removal
+# from it cannot underflow.  Returns where that child now sits: a merge with
+# the left sibling moves it to `idx - 1`.
+fn ensure_child<K, V>(nodes: @&Arena<Node<K, V>>, parent: NodeId, idx: i64) -> i64
+    if node_len<K, V>(@*nodes, child_of<K, V>(@*nodes, parent, idx)) > MIN_ENTRIES
+        return idx
+    let count: i64 = child_count<K, V>(@*nodes, parent)
+    if idx + 1 < count
+        let right_h: NodeId = child_of<K, V>(@*nodes, parent, idx + 1)
+        if node_len<K, V>(@*nodes, right_h) > MIN_ENTRIES
+            borrow_from_right<K, V>(@&*nodes, parent, idx)
+            return idx
+    if idx > 0
+        let left_h: NodeId = child_of<K, V>(@*nodes, parent, idx - 1)
+        if node_len<K, V>(@*nodes, left_h) > MIN_ENTRIES
+            borrow_from_left<K, V>(@&*nodes, parent, idx)
+            return idx
+    if idx + 1 < count
+        merge_children<K, V>(@&*nodes, parent, idx)
+        return idx
+    merge_children<K, V>(@&*nodes, parent, idx - 1)
+    idx - 1
+
+# Move the parent's separator and the right sibling's first entry into the
+# left child, then put the right's first entry in the parent.
+fn borrow_from_right<K, V>(nodes: @&Arena<Node<K, V>>, parent: NodeId, idx: i64)
+    let left_h: NodeId = child_of<K, V>(@*nodes, parent, idx)
+    let right_h: NodeId = child_of<K, V>(@*nodes, parent, idx + 1)
+    var left: Node<K, V> = match nodes.free(handle_of<K, V>(left_h))
+        Some(n) => n
+        None => return
+    var right: Node<K, V> = match nodes.free(handle_of<K, V>(right_h))
+        Some(n) => n
+        None => return
+    let separator: Entry<K, V> = match nodes.get_mut(handle_of<K, V>(parent))
+        Some(p) => p.entries.remove(idx)
+        None => return
+    let up: Entry<K, V> = right.entries.remove(0)
+    left.entries.push(separator)
+    if not left.leaf
+        left.children.push(right.children.remove(0))
+    let left_out: NodeId = id_of<Node<K, V>>(nodes.alloc(left))
+    let right_out: NodeId = id_of<Node<K, V>>(nodes.alloc(right))
+    let p: @&Node<K, V> = match nodes.get_mut(handle_of<K, V>(parent))
+        Some(x) => x
+        None => return
+    p.entries.insert(idx, up)
+    p.children.set(idx, left_out)
+    p.children.set(idx + 1, right_out)
+
+# Move the parent's separator and the left sibling's last entry into the
+# right child, then put the left's last entry in the parent.
+fn borrow_from_left<K, V>(nodes: @&Arena<Node<K, V>>, parent: NodeId, idx: i64)
+    let left_h: NodeId = child_of<K, V>(@*nodes, parent, idx - 1)
+    let child_h: NodeId = child_of<K, V>(@*nodes, parent, idx)
+    var left: Node<K, V> = match nodes.free(handle_of<K, V>(left_h))
+        Some(n) => n
+        None => return
+    var child: Node<K, V> = match nodes.free(handle_of<K, V>(child_h))
+        Some(n) => n
+        None => return
+    let separator: Entry<K, V> = match nodes.get_mut(handle_of<K, V>(parent))
+        Some(p) => p.entries.remove(idx - 1)
+        None => return
+    let down: Entry<K, V> = left.entries.pop()
+    child.entries.insert(0, separator)
+    if not child.leaf
+        child.children.insert(0, left.children.pop())
+    let left_out: NodeId = id_of<Node<K, V>>(nodes.alloc(left))
+    let child_out: NodeId = id_of<Node<K, V>>(nodes.alloc(child))
+    let p: @&Node<K, V> = match nodes.get_mut(handle_of<K, V>(parent))
+        Some(x) => x
+        None => return
+    p.entries.insert(idx - 1, down)
+    p.children.set(idx - 1, left_out)
+    p.children.set(idx, child_out)
+
+# Merge the child at `idx`, the separator at `idx`, and the child at `idx + 1`
+# into one node at `idx`.  The parent loses one entry and one child.
+fn merge_children<K, V>(nodes: @&Arena<Node<K, V>>, parent: NodeId, idx: i64)
+    let left_h: NodeId = child_of<K, V>(@*nodes, parent, idx)
+    let right_h: NodeId = child_of<K, V>(@*nodes, parent, idx + 1)
+    var left: Node<K, V> = match nodes.free(handle_of<K, V>(left_h))
+        Some(n) => n
+        None => return
+    var right: Node<K, V> = match nodes.free(handle_of<K, V>(right_h))
+        Some(n) => n
+        None => return
+    let separator: Entry<K, V> = match nodes.get_mut(handle_of<K, V>(parent))
+        Some(p) =>
+            let s: Entry<K, V> = p.entries.remove(idx)
+            p.children.remove_at(idx + 1)
+            s
+        None => return
+    left.entries.push(separator)
+    while right.entries.len > 0
+        left.entries.push(right.entries.remove(0))
+    while right.children.len > 0
+        left.children.push(right.children.remove(0))
+    let merged: NodeId = id_of<Node<K, V>>(nodes.alloc(left))
+    let p: @&Node<K, V> = match nodes.get_mut(handle_of<K, V>(parent))
+        Some(x) => x
+        None => return
+    p.children.set(idx, merged)
+
+# Remove `key` below `h`, given that any descent into a minimum child has
+# already made that child hold an extra entry.  None when the key is missing.
+fn remove_from<K: Ord, V>(nodes: @&Arena<Node<K, V>>, h: NodeId, key: @K) -> Option<V>
+    let loc: Loc<K, V> = locate<K, V>(@*nodes, h, key)
+    if loc.found
+        if loc.leaf
+            let node: @&Node<K, V> = match nodes.get_mut(handle_of<K, V>(h))
+                Some(n) => n
+                None => return None
+            let gone: Entry<K, V> = node.entries.remove(loc.idx)
+            return Some(gone.value)
+        # The key lives in an internal node: replace it with its predecessor
+        # or successor, or merge the two children and delete it lower down.
+        let left_h: NodeId = child_of<K, V>(@*nodes, h, loc.idx)
+        let children: i64 = child_count<K, V>(@*nodes, h)
+        let right_exists: bool = loc.idx + 1 < children
+        if node_len<K, V>(@*nodes, left_h) > MIN_ENTRIES
+            let pred: Entry<K, V> = match remove_max<K, V>(@&*nodes, left_h)
+                Some(e) => e
+                None => return None
+            let node: @&Node<K, V> = match nodes.get_mut(handle_of<K, V>(h))
+                Some(n) => n
+                None => return None
+            let old: Entry<K, V> = node.entries.replace(loc.idx, pred)
+            return Some(old.value)
+        if right_exists
+            let right_h: NodeId = child_of<K, V>(@*nodes, h, loc.idx + 1)
+            if node_len<K, V>(@*nodes, right_h) > MIN_ENTRIES
+                let succ: Entry<K, V> = match remove_min<K, V>(@&*nodes, right_h)
+                    Some(e) => e
+                    None => return None
+                let node: @&Node<K, V> = match nodes.get_mut(handle_of<K, V>(h))
+                    Some(n) => n
+                    None => return None
+                let old: Entry<K, V> = node.entries.replace(loc.idx, succ)
+                return Some(old.value)
+        if right_exists
+            merge_children<K, V>(nodes, h, loc.idx)
+            let merged: NodeId = child_of<K, V>(@*nodes, h, loc.idx)
+            return remove_from<K, V>(nodes, merged, key)
+        return None
+    if loc.leaf
+        return None
+    let next_idx: i64 = ensure_child<K, V>(nodes, h, loc.idx)
+    let next_h: NodeId = child_of<K, V>(@*nodes, h, next_idx)
+    remove_from<K, V>(nodes, next_h, key)
+
+# The smallest entry of the subtree at `start`, removed.
+fn remove_min<K, V>(nodes: @&Arena<Node<K, V>>, start: NodeId) -> Option<Entry<K, V>>
+    var at: NodeId = start
+    loop
+        if is_leaf<K, V>(@*nodes, at)
+            let node: @&Node<K, V> = match nodes.get_mut(handle_of<K, V>(at))
+                Some(n) => n
+                None => return None
+            if node.entries.len == 0
+                return None
+            return Some(node.entries.remove(0))
+        let next_idx: i64 = ensure_child<K, V>(@&*nodes, at, 0)
+        at = child_of<K, V>(@*nodes, at, next_idx)
+
+# The largest entry of the subtree at `start`, removed.
+fn remove_max<K, V>(nodes: @&Arena<Node<K, V>>, start: NodeId) -> Option<Entry<K, V>>
+    var at: NodeId = start
+    loop
+        if is_leaf<K, V>(@*nodes, at)
+            let node: @&Node<K, V> = match nodes.get_mut(handle_of<K, V>(at))
+                Some(n) => n
+                None => return None
+            let n: i64 = node.entries.len
+            if n == 0
+                return None
+            return Some(node.entries.remove(n - 1))
+        let last: i64 = child_count<K, V>(@*nodes, at) - 1
+        let next_idx: i64 = ensure_child<K, V>(@&*nodes, at, last)
+        at = child_of<K, V>(@*nodes, at, next_idx)
+
+# Drop an internal root that a merge emptied, so the tree keeps one level per
+# real height.
+fn shrink_root<K: Ord, V>(map: @&BTreeMap<K, V>)
+    loop
+        var collapse: bool = false
+        var child: NodeId = map.root
+        match map.nodes.get(handle_of<K, V>(map.root))
+            Some(n) =>
+                let node: @Node<K, V> = n
+                if not node.leaf and node.entries.len == 0 and node.children.len == 1
+                    collapse = true
+                    child = child_at<K, V>(node, 0)
+            None =>
+                return
+        if not collapse
+            return
+        let old: NodeId = map.root
+        map.root = child
+        let gone: Option<Node<K, V>> = map.nodes.free(handle_of<K, V>(old))
+
+# ============================================================================
+# The set
+# ============================================================================
+
+# A sorted set of K.  Owns its keys; dropping the set drops them.
+pub struct BTreeSet<K: Ord>
+    map: BTreeMap<K, bool>
+
+# An empty set.
+pub fn btreeset_new<K: Ord>() -> BTreeSet<K>
+    BTreeSet<K> { map: btreemap_new<K, bool>() }
+
+# An in-order walk over a set: smallest key first.  Borrows the set.
+pub struct BTreeSetIter<K: Ord>
+    inner: BTreeMapIter<K, bool>
+
+# An in-order walk over the keys a BTreeSet.range admits.  Borrows the set.
+pub struct BTreeSetRange<K: Ord>
+    inner: BTreeMapRange<K, bool>
+
+impl<K: Ord> BTreeSet<K>
+    # How many keys the set holds.
+    pub fn len(self: @BTreeSet<K>) -> i64
+        self.map.len()
+
+    # True when the set holds no key.
+    pub fn is_empty(self: @BTreeSet<K>) -> bool
+        self.map.is_empty()
+
+    # Add `key`.  True when it was new, false when it was already there.
+    pub fn insert(self: @&BTreeSet<K>, key: K) -> bool
+        self.map.insert(key, true).is_none()
+
+    # Remove `key`.  True when it was there.
+    pub fn remove(self: @&BTreeSet<K>, key: K) -> bool
+        self.map.remove(key).is_some()
+
+    # True when `key` is present.
+    pub fn contains(self: @BTreeSet<K>, key: K) -> bool
+        self.map.contains(key)
+
+    # The smallest key, lent, or None when the set is empty.
+    pub fn first(self: @BTreeSet<K>) -> Option<@K>
+        match self.map.first()
+            Some(e) => Some(e.key)
+            None => None
+
+    # The largest key, lent, or None when the set is empty.
+    pub fn last(self: @BTreeSet<K>) -> Option<@K>
+        match self.map.last()
+            Some(e) => Some(e.key)
+            None => None
+
+    # Remove and return the smallest key, or None when the set is empty.
+    pub fn pop_first(self: @&BTreeSet<K>) -> Option<K>
+        match self.map.pop_first()
+            Some(e) => Some(e.key)
+            None => None
+
+    # Remove and return the largest key, or None when the set is empty.
+    pub fn pop_last(self: @&BTreeSet<K>) -> Option<K>
+        match self.map.pop_last()
+            Some(e) => Some(e.key)
+            None => None
+
+    # A walk over the keys, smallest first.  Borrows the set.
+    pub fn iter(self: @BTreeSet<K>) -> BTreeSetIter<K>
+        BTreeSetIter<K> { inner: self.map.iter() }
+
+    # A walk over the keys the two bounds admit, smallest first.
+    pub fn range(self: @BTreeSet<K>, lower: Bound<K>, upper: Bound<K>) -> BTreeSetRange<K>
+        BTreeSetRange<K> { inner: self.map.range(lower, upper) }
+
+    # The keys with `lo <= key <= hi`, smallest first.
+    pub fn range_inclusive(self: @BTreeSet<K>, lo: K, hi: K) -> BTreeSetRange<K>
+        BTreeSetRange<K> { inner: self.map.range_inclusive(lo, hi) }
+
+    # The keys with `lo <= key < hi`, smallest first.
+    pub fn range_exclusive(self: @BTreeSet<K>, lo: K, hi: K) -> BTreeSetRange<K>
+        BTreeSetRange<K> { inner: self.map.range_exclusive(lo, hi) }
+
+    # True when the underlying tree obeys every B-tree invariant.  For tests
+    # and debugging; O(n).
+    pub fn is_valid(self: @BTreeSet<K>) -> bool
+        self.map.is_valid()
+
+impl<K: Ord> BTreeSetIter<K>
+    # The next key, or None past the end.
+    pub fn next(self: @&BTreeSetIter<K>) -> Option<@K>
+        match self.inner.next()
+            Some(e) => Some(e.key)
+            None => None
+
+impl<K: Ord> BTreeSetRange<K>
+    # The next key the bounds admit, or None past the upper bound.
+    pub fn next(self: @&BTreeSetRange<K>) -> Option<@K>
+        match self.inner.next()
+            Some(e) => Some(e.key)
+            None => None

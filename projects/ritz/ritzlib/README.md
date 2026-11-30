@@ -71,6 +71,7 @@ pub fn main() -> i32
 | `async_net.ritz` | `ritzlib.async_net` | Async TCP networking |
 | `bigint.ritz` | `ritzlib.bigint` | arbitrary-precision signed integers, Python semantics |
 | `box.ritz` | `ritzlib.box` | Owned heap allocation |
+| `btree.ritz` | `ritzlib.btree` | ordered map and set: BTreeMap<K: Ord, V>, BTreeSet<K> |
 | `buf.ritz` | `ritzlib.buf` | Buffer and reader utilities for parsing |
 | `cmp.ritz` | `ritzlib.cmp` | Ordering, the result of a three-way comparison |
 | `command.ritz` | `ritzlib.command` | start a program with its stdin, stdout and stderr |
