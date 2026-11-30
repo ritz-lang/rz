@@ -1,0 +1,304 @@
+# bytecode: the register bytecode z8's compiler emits and its VM executes
+# (docs/DESIGN.md §4.1).
+#
+# One Function is one compiled code object: its instructions, its constant
+# pool, the parameter count, the frame's register count and the source span
+# it came from. Control flow is an instruction index, so every index in
+# `0..=code.len` is an instruction boundary. A jump is emitted with
+# UNPATCHED_TARGET in `c` and patch_jump resolves it once its target lands;
+# a forward and a backward patch are the same operation. A constant is the
+# tagged 64-bit value word the pool interns by bit equality.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.hashmap { HashMap, hashmap_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_new, string_with_cap }
+import ritzlib.strview { StrView }
+
+# Every operation the register VM executes. The numbers are the stable wire
+# encoding: append a new operation, never renumber an existing one.
+pub enum Opcode: u8
+    Nop = 0
+    LoadUndefined = 1
+    LoadConstant = 2
+    Move = 3
+    Add = 4
+    Call = 5
+    Return = 6
+    Jump = 7
+    Suspend = 8
+
+# How many operations there are. Every code in 0..OPCODE_COUNT is an opcode
+# and the count itself is not.
+pub const OPCODE_COUNT: i64 = 9
+
+# How the disassembler reads one of an instruction's operand fields.
+enum OperandKind
+    Unused                      # the field carries nothing
+    Register                    # a frame register index
+    Constant                    # an index into the function's constant pool
+    Jump                        # a target instruction index
+    Immediate                   # a small integer operand
+
+# An operation's spelling and what each of its operand fields means.
+struct OpcodeInfo
+    name: StrView
+    a: OperandKind
+    b: OperandKind
+    c: OperandKind
+    jump: bool                  # patch_jump may target this instruction
+
+# The operation table, indexed by wire code. Operands:
+#
+#   LoadUndefined  a = destination register
+#   LoadConstant   a = destination register, b = constant index
+#   Move           a = destination, b = source
+#   Add            a = destination, b = left, c = right
+#   Call           a = callee, b = first argument register, c = argument count
+#   Return         a = value register
+#   Jump           c = target instruction index
+#   Suspend        a = resume point
+const OPCODE_INFO: [OPCODE_COUNT]OpcodeInfo = [
+    OpcodeInfo { name: "Nop", a: OperandKind.Unused, b: OperandKind.Unused,
+                 c: OperandKind.Unused, jump: false },
+    OpcodeInfo { name: "LoadUndefined", a: OperandKind.Register,
+                 b: OperandKind.Unused, c: OperandKind.Unused, jump: false },
+    OpcodeInfo { name: "LoadConstant", a: OperandKind.Register,
+                 b: OperandKind.Constant, c: OperandKind.Unused, jump: false },
+    OpcodeInfo { name: "Move", a: OperandKind.Register,
+                 b: OperandKind.Register, c: OperandKind.Unused, jump: false },
+    OpcodeInfo { name: "Add", a: OperandKind.Register, b: OperandKind.Register,
+                 c: OperandKind.Register, jump: false },
+    OpcodeInfo { name: "Call", a: OperandKind.Register, b: OperandKind.Register,
+                 c: OperandKind.Immediate, jump: false },
+    OpcodeInfo { name: "Return", a: OperandKind.Register,
+                 b: OperandKind.Unused, c: OperandKind.Unused, jump: false },
+    OpcodeInfo { name: "Jump", a: OperandKind.Unused, b: OperandKind.Unused,
+                 c: OperandKind.Jump, jump: true },
+    OpcodeInfo { name: "Suspend", a: OperandKind.Immediate,
+                 b: OperandKind.Unused, c: OperandKind.Unused, jump: false }
+]
+
+impl Opcode
+    # The operation's spelling, as the disassembler writes it.
+    pub fn name(self: Opcode) -> StrView
+        opcode_info(self).name
+
+    # True when the instruction transfers control to a patched `c` target.
+    pub fn is_jump(self: Opcode) -> bool
+        opcode_info(self).jump
+
+fn opcode_info(op: Opcode) -> OpcodeInfo
+    OPCODE_INFO[((op as u8) as i64)]
+
+# The `c` of a jump whose target the compiler has not resolved yet. A target
+# is a 16-bit instruction index, so a target at or above this value does not
+# fit the operand and patch_jump reports it as out of range.
+pub const UNPATCHED_TARGET: u16 = 65535
+
+# Room reserved for one instruction's line when the disassembly is allocated
+# up front: the index, the mnemonic and three operands.
+const DISASSEMBLY_BYTES_PER_INSN: i64 = 24
+
+# One register instruction. `a`, `b` and `c` are operands as the opcode's
+# entry in OPCODE_INFO says; unused fields are zero. A jump keeps its target
+# in `c`. `aux` is the feedback slot or source offset of the site.
+pub struct Insn
+    op: Opcode
+    a: u16
+    b: u16
+    c: u16
+    aux: u32
+
+impl Insn
+    # An instruction of `op` with every operand zero.
+    pub fn new(op: Opcode) -> Insn
+        Insn { op: op, a: 0, b: 0, c: 0, aux: 0 }
+
+    # A jump of `op` (see Opcode.is_jump) whose target is resolved later by
+    # patch_jump.
+    pub fn forward_jump(op: Opcode) -> Insn
+        Insn { op: op, a: 0, b: 0, c: UNPATCHED_TARGET, aux: 0 }
+
+    # True when this is a jump whose target patch_jump has not written yet.
+    pub fn is_unpatched(self: @Insn) -> bool
+        self.op.is_jump() and self.c == UNPATCHED_TARGET
+
+# Where a compiled function's source began and ended, as byte offsets into
+# the source text the caller keeps alive.
+pub struct SourceSpan
+    start: i64
+    end: i64
+
+# A function's constants, interned by their bits. Index 0 is the first
+# distinct word interned; interning the same word again hands back its index.
+# A constant index is one of an instruction's 16-bit operands, so a function
+# keeps below 65536 constants.
+pub struct ConstantPool
+    values: Vec<u64>
+    index: HashMap<i64, u32>    # word bits as i64 -> index in `values`
+
+impl ConstantPool
+    # An empty pool.
+    pub fn new() -> ConstantPool
+        ConstantPool {
+            values: vec_new<u64>(),
+            index: hashmap_new<i64, u32>()
+        }
+
+    # The index of `bits`, interning it on first sight.
+    pub fn intern(self: @&ConstantPool, bits: u64) -> u32
+        match self.index.get(bits as i64)
+            Some(i) => i
+            None =>
+                let next: u32 = self.values.len as u32
+                self.values.push(bits)
+                self.index.insert(bits as i64, next)
+                next
+
+    # The constant at `index`, or None outside the pool.
+    pub fn get(self: @ConstantPool, index: u32) -> Option<u64>
+        let at: i64 = index as i64
+        if at >= self.values.len
+            return None
+        Some(self.values[at])
+
+    # How many distinct constants the pool holds.
+    pub fn len(self: @ConstantPool) -> i64
+        self.values.len
+
+# The shape of a function's call frame: how many parameters it declares and
+# how many register slots its code uses for locals and temporaries.
+pub struct FrameShape
+    arity: i64
+    n_regs: i64
+
+# One compiled function: its instructions, constants and frame shape.
+pub struct Function
+    code: Vec<Insn>
+    constants: ConstantPool
+    frame: FrameShape
+    span: SourceSpan
+
+impl Function
+    # A function with no instructions and no constants. `frame` is the counts
+    # the compiler reserved and `span` is the source it came from.
+    pub fn new(frame: FrameShape, span: SourceSpan) -> Function
+        Function {
+            code: vec_new<Insn>(),
+            constants: ConstantPool.new(),
+            frame: frame,
+            span: span
+        }
+
+    # Append `insn` and return the index it was stored at.
+    pub fn emit(self: @&Function, insn: Insn) -> i64
+        self.code.push(insn)
+        self.code.len - 1
+
+    # Append an instruction of `op` with every operand zero.
+    pub fn emit_op(self: @&Function, op: Opcode) -> i64
+        self.emit(Insn.new(op))
+
+    # The index the next emitted instruction will take: the position a label
+    # bound now names.
+    pub fn pc(self: @Function) -> i64
+        self.code.len
+
+    # How many instructions the function has.
+    pub fn len(self: @Function) -> i64
+        self.code.len
+
+    # The instruction at `index`, or None outside 0..len.
+    pub fn at(self: @Function, index: i64) -> Option<Insn>
+        if index < 0 or index >= self.code.len
+            return None
+        Some(self.code[index])
+
+    # Every instruction, for a dispatch loop. The view borrows the function.
+    pub fn code(self: @Function) -> [Insn]
+        span_from_vec<Insn>(@self.code)
+
+    # The index of `bits` in the constant pool, interning it on first sight.
+    pub fn intern(self: @&Function, bits: u64) -> u32
+        self.constants.intern(bits)
+
+    # The constant at `index`, or None outside the pool.
+    pub fn constant(self: @Function, index: u32) -> Option<u64>
+        self.constants.get(index)
+
+    # Point the jump at `at` to `target`. A target is valid when it is an
+    # instruction boundary, 0..=code.len; one past the last instruction is
+    # the boundary a block's end lands on. A forward target (not emitted yet)
+    # and a backward one (already emitted) are the same patch.
+    pub fn patch_jump(self: @&Function, at: i64, target: i64) -> Result<(), PatchError>
+        if at < 0 or at >= self.code.len
+            return Err(PatchError.NoInstruction(at))
+        if not self.code[at].op.is_jump()
+            return Err(PatchError.NotAJump(at))
+        if target < 0 or target > self.code.len or target >= (UNPATCHED_TARGET as i64)
+            return Err(PatchError.TargetOutOfRange(target))
+        self.code[at].c = target as u16
+        Ok(())
+
+    # The function's disassembly: one line per instruction, with each jump's
+    # resolved target. The whole listing is built in one String.
+    pub fn disassemble(self: @Function) -> String
+        var out: String = string_with_cap(self.code.len * DISASSEMBLY_BYTES_PER_INSN)
+        self.disassemble_into(@&out)
+        out
+
+    # Append the disassembly to `out`, so a caller can print a heading or
+    # several functions into one buffer.
+    pub fn disassemble_into(self: @Function, out: @&String)
+        for i in 0..self.code.len
+            let insn: Insn = self.code[i]
+            let info: OpcodeInfo = opcode_info(insn.op)
+            out.push_i64(i)
+            out.push_str(": ")
+            out.push_str(info.name)
+            print_operand(out, info.a, insn.a)
+            print_operand(out, info.b, insn.b)
+            print_operand(out, info.c, insn.c)
+            out.push_str("\n")
+
+fn print_operand(out: @&String, kind: OperandKind, value: u16)
+    match kind
+        Unused => pass
+        Register =>
+            out.push_str(" r")
+            out.push_i64(value as i64)
+        Constant =>
+            out.push_str(" k")
+            out.push_i64(value as i64)
+        Jump =>
+            out.push_str(" ")
+            if value == UNPATCHED_TARGET
+                out.push_str("?")
+            else
+                out.push_i64(value as i64)
+        Immediate =>
+            out.push_str(" ")
+            out.push_i64(value as i64)
+
+# Why a jump was not patched.
+pub enum PatchError
+    NoInstruction(i64)          # no instruction at this index
+    NotAJump(i64)               # the instruction at this index does not jump
+    TargetOutOfRange(i64)       # not an instruction boundary, or too wide for c
+
+impl PatchError
+    # The failure as a line a compiler or debugger reports. The caller owns
+    # the returned String.
+    pub fn describe(self: PatchError) -> String
+        var out: String = string_new()
+        match self
+            NoInstruction(at) =>
+                format_into(@&out, "no instruction at index {at}")
+            NotAJump(at) =>
+                format_into(@&out, "instruction {at} does not jump")
+            TargetOutOfRange(target) =>
+                format_into(@&out, "jump target {target} is not an instruction boundary")
+        out
