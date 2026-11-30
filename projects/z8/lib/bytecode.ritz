@@ -6,15 +6,20 @@
 # it came from. Control flow is an instruction index, so every index in
 # `0..=code.len` is an instruction boundary. A jump is emitted with
 # UNPATCHED_TARGET in `c` and patch_jump resolves it once its target lands;
-# a forward and a backward patch are the same operation. A constant is the
-# tagged 64-bit value word the pool interns by bit equality.
+# a forward and a backward patch are the same operation.
+#
+# The constant pool interns a Number's f64 bits; text a literal or a property
+# name needs lives in a separate per-function text table, and an instruction
+# names it by index. Every property load/store and call site reserves a
+# feedback slot, stored in the instruction's `aux`, so the inline-cache table
+# stays outside the immutable code.
 
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.hashmap { HashMap, hashmap_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { span_from_vec }
-import ritzlib.string { String, string_new, string_with_cap }
+import ritzlib.string { String, string_new, string_from, string_with_cap }
 import ritzlib.strview { StrView }
 
 # Every operation the register VM executes. The numbers are the stable wire
@@ -29,10 +34,68 @@ pub enum Opcode: u8
     Return = 6
     Jump = 7
     Suspend = 8
+    LoadNull = 9
+    LoadBoolean = 10
+    LoadString = 11
+    LoadBigInt = 12
+    Subtract = 13
+    Multiply = 14
+    Divide = 15
+    Remainder = 16
+    Exponentiate = 17
+    Equal = 18
+    NotEqual = 19
+    StrictEqual = 20
+    StrictNotEqual = 21
+    Less = 22
+    LessEqual = 23
+    Greater = 24
+    GreaterEqual = 25
+    ShiftLeft = 26
+    ShiftRight = 27
+    ShiftRightUnsigned = 28
+    BitAnd = 29
+    BitOr = 30
+    BitXor = 31
+    In = 32
+    Instanceof = 33
+    Negate = 34
+    UnaryPlus = 35
+    Not = 36
+    BitNot = 37
+    Typeof = 38
+    Void = 39
+    JumpIfFalse = 40
+    JumpIfTrue = 41
+    JumpIfNotNullish = 42
+    GetProperty = 43
+    SetProperty = 44
+    GetIndex = 45
+    SetIndex = 46
+    DeleteProperty = 47
+    DeleteIndex = 48
+    CallMethod = 49
+    NewArray = 50
+    NewObject = 51
+    ArrayPush = 52
+    SpreadArray = 53
+    DefinePropertyConst = 54
+    DefinePropertyComputed = 55
+    SpreadObject = 56
+    PushScope = 57
+    PopScope = 58
+    DeclareBinding = 59
+    InitBinding = 60
+    LoadBinding = 61
+    StoreBinding = 62
+    LoadGlobal = 63
+    StoreGlobal = 64
+    LoadThis = 65
+    MakeClosure = 66
 
 # How many operations there are. Every code in 0..OPCODE_COUNT is an opcode
 # and the count itself is not.
-pub const OPCODE_COUNT: i64 = 9
+pub const OPCODE_COUNT: i64 = 67
 
 # How the disassembler reads one of an instruction's operand fields.
 enum OperandKind
@@ -52,14 +115,40 @@ struct OpcodeInfo
 
 # The operation table, indexed by wire code. Operands:
 #
-#   LoadUndefined  a = destination register
-#   LoadConstant   a = destination register, b = constant index
-#   Move           a = destination, b = source
-#   Add            a = destination, b = left, c = right
-#   Call           a = callee, b = first argument register, c = argument count
-#   Return         a = value register
-#   Jump           c = target instruction index
-#   Suspend        a = resume point
+#   LoadUndefined/LoadNull        a = destination register
+#   LoadConstant                  a = destination, b = number constant index
+#   LoadString/LoadBigInt         a = destination, b = text index
+#   LoadBoolean                   a = destination, b = 0 or 1
+#   LoadThis                      a = destination
+#   Move                          a = destination, b = source
+#   arithmetic/comparison         a = destination, b = left, c = right
+#   unary                         a = destination, b = operand
+#   Jump                          c = target instruction index
+#   JumpIfFalse/True/NotNullish   a = tested register, c = target index
+#   Call                          a = callee, b = first argument, c = count
+#   CallMethod                    a = callee, b = first argument, c = count;
+#                                 the receiver is register b - 1
+#   Return                        a = value register
+#   Suspend                       a = resume point
+#   GetProperty/GetIndex          a = destination, b = object, c = key
+#   SetProperty/SetIndex          a = object, b = value, c = key
+#   DeleteProperty/DeleteIndex    a = destination, b = object, c = key
+#   NewArray/NewObject            a = destination
+#   ArrayPush/SpreadArray         a = array, b = value or source
+#   DefinePropertyConst           a = object, b = value, c = key text index
+#   DefinePropertyComputed        a = object, b = key, c = value
+#   SpreadObject                  a = object, b = source
+#   PushScope                     a = number of slots
+#   PopScope                      no operand
+#   DeclareBinding                a = slot, b = kind (0 initialized, 1 let, 2 const)
+#   InitBinding                   a = slot, b = value register
+#   LoadBinding                   a = destination, b = scope depth, c = slot
+#   StoreBinding                  a = value register, b = scope depth, c = slot
+#   LoadGlobal/StoreGlobal        a = value register, b = name text index
+#   MakeClosure                   a = destination, b = function index
+#
+# The text index of GetProperty/SetProperty/DeleteProperty names the key too;
+# it shares the function's text table with LoadString/LoadBigInt.
 const OPCODE_INFO: [OPCODE_COUNT]OpcodeInfo = [
     OpcodeInfo { name: "Nop", a: OperandKind.Unused, b: OperandKind.Unused,
                  c: OperandKind.Unused, jump: false },
@@ -78,7 +167,123 @@ const OPCODE_INFO: [OPCODE_COUNT]OpcodeInfo = [
     OpcodeInfo { name: "Jump", a: OperandKind.Unused, b: OperandKind.Unused,
                  c: OperandKind.Jump, jump: true },
     OpcodeInfo { name: "Suspend", a: OperandKind.Immediate,
-                 b: OperandKind.Unused, c: OperandKind.Unused, jump: false }
+                 b: OperandKind.Unused, c: OperandKind.Unused, jump: false },
+    OpcodeInfo { name: "LoadNull", a: OperandKind.Register,
+                 b: OperandKind.Unused, c: OperandKind.Unused, jump: false },
+    OpcodeInfo { name: "LoadBoolean", a: OperandKind.Register,
+                 b: OperandKind.Immediate, c: OperandKind.Unused, jump: false },
+    OpcodeInfo { name: "LoadString", a: OperandKind.Register,
+                 b: OperandKind.Constant, c: OperandKind.Unused, jump: false },
+    OpcodeInfo { name: "LoadBigInt", a: OperandKind.Register,
+                 b: OperandKind.Constant, c: OperandKind.Unused, jump: false },
+    OpcodeInfo { name: "Subtract", a: OperandKind.Register,
+                 b: OperandKind.Register, c: OperandKind.Register, jump: false },
+    OpcodeInfo { name: "Multiply", a: OperandKind.Register,
+                 b: OperandKind.Register, c: OperandKind.Register, jump: false },
+    OpcodeInfo { name: "Divide", a: OperandKind.Register,
+                 b: OperandKind.Register, c: OperandKind.Register, jump: false },
+    OpcodeInfo { name: "Remainder", a: OperandKind.Register,
+                 b: OperandKind.Register, c: OperandKind.Register, jump: false },
+    OpcodeInfo { name: "Exponentiate", a: OperandKind.Register,
+                 b: OperandKind.Register, c: OperandKind.Register, jump: false },
+    OpcodeInfo { name: "Equal", a: OperandKind.Register,
+                 b: OperandKind.Register, c: OperandKind.Register, jump: false },
+    OpcodeInfo { name: "NotEqual", a: OperandKind.Register,
+                 b: OperandKind.Register, c: OperandKind.Register, jump: false },
+    OpcodeInfo { name: "StrictEqual", a: OperandKind.Register,
+                 b: OperandKind.Register, c: OperandKind.Register, jump: false },
+    OpcodeInfo { name: "StrictNotEqual", a: OperandKind.Register,
+                 b: OperandKind.Register, c: OperandKind.Register, jump: false },
+    OpcodeInfo { name: "Less", a: OperandKind.Register,
+                 b: OperandKind.Register, c: OperandKind.Register, jump: false },
+    OpcodeInfo { name: "LessEqual", a: OperandKind.Register,
+                 b: OperandKind.Register, c: OperandKind.Register, jump: false },
+    OpcodeInfo { name: "Greater", a: OperandKind.Register,
+                 b: OperandKind.Register, c: OperandKind.Register, jump: false },
+    OpcodeInfo { name: "GreaterEqual", a: OperandKind.Register,
+                 b: OperandKind.Register, c: OperandKind.Register, jump: false },
+    OpcodeInfo { name: "ShiftLeft", a: OperandKind.Register,
+                 b: OperandKind.Register, c: OperandKind.Register, jump: false },
+    OpcodeInfo { name: "ShiftRight", a: OperandKind.Register,
+                 b: OperandKind.Register, c: OperandKind.Register, jump: false },
+    OpcodeInfo { name: "ShiftRightUnsigned", a: OperandKind.Register,
+                 b: OperandKind.Register, c: OperandKind.Register, jump: false },
+    OpcodeInfo { name: "BitAnd", a: OperandKind.Register,
+                 b: OperandKind.Register, c: OperandKind.Register, jump: false },
+    OpcodeInfo { name: "BitOr", a: OperandKind.Register,
+                 b: OperandKind.Register, c: OperandKind.Register, jump: false },
+    OpcodeInfo { name: "BitXor", a: OperandKind.Register,
+                 b: OperandKind.Register, c: OperandKind.Register, jump: false },
+    OpcodeInfo { name: "In", a: OperandKind.Register,
+                 b: OperandKind.Register, c: OperandKind.Register, jump: false },
+    OpcodeInfo { name: "Instanceof", a: OperandKind.Register,
+                 b: OperandKind.Register, c: OperandKind.Register, jump: false },
+    OpcodeInfo { name: "Negate", a: OperandKind.Register,
+                 b: OperandKind.Register, c: OperandKind.Unused, jump: false },
+    OpcodeInfo { name: "UnaryPlus", a: OperandKind.Register,
+                 b: OperandKind.Register, c: OperandKind.Unused, jump: false },
+    OpcodeInfo { name: "Not", a: OperandKind.Register,
+                 b: OperandKind.Register, c: OperandKind.Unused, jump: false },
+    OpcodeInfo { name: "BitNot", a: OperandKind.Register,
+                 b: OperandKind.Register, c: OperandKind.Unused, jump: false },
+    OpcodeInfo { name: "Typeof", a: OperandKind.Register,
+                 b: OperandKind.Register, c: OperandKind.Unused, jump: false },
+    OpcodeInfo { name: "Void", a: OperandKind.Register,
+                 b: OperandKind.Register, c: OperandKind.Unused, jump: false },
+    OpcodeInfo { name: "JumpIfFalse", a: OperandKind.Register,
+                 b: OperandKind.Unused, c: OperandKind.Jump, jump: true },
+    OpcodeInfo { name: "JumpIfTrue", a: OperandKind.Register,
+                 b: OperandKind.Unused, c: OperandKind.Jump, jump: true },
+    OpcodeInfo { name: "JumpIfNotNullish", a: OperandKind.Register,
+                 b: OperandKind.Unused, c: OperandKind.Jump, jump: true },
+    OpcodeInfo { name: "GetProperty", a: OperandKind.Register,
+                 b: OperandKind.Register, c: OperandKind.Constant, jump: false },
+    OpcodeInfo { name: "SetProperty", a: OperandKind.Register,
+                 b: OperandKind.Register, c: OperandKind.Constant, jump: false },
+    OpcodeInfo { name: "GetIndex", a: OperandKind.Register,
+                 b: OperandKind.Register, c: OperandKind.Register, jump: false },
+    OpcodeInfo { name: "SetIndex", a: OperandKind.Register,
+                 b: OperandKind.Register, c: OperandKind.Register, jump: false },
+    OpcodeInfo { name: "DeleteProperty", a: OperandKind.Register,
+                 b: OperandKind.Register, c: OperandKind.Constant, jump: false },
+    OpcodeInfo { name: "DeleteIndex", a: OperandKind.Register,
+                 b: OperandKind.Register, c: OperandKind.Register, jump: false },
+    OpcodeInfo { name: "CallMethod", a: OperandKind.Register,
+                 b: OperandKind.Register, c: OperandKind.Immediate, jump: false },
+    OpcodeInfo { name: "NewArray", a: OperandKind.Register,
+                 b: OperandKind.Unused, c: OperandKind.Unused, jump: false },
+    OpcodeInfo { name: "NewObject", a: OperandKind.Register,
+                 b: OperandKind.Unused, c: OperandKind.Unused, jump: false },
+    OpcodeInfo { name: "ArrayPush", a: OperandKind.Register,
+                 b: OperandKind.Register, c: OperandKind.Unused, jump: false },
+    OpcodeInfo { name: "SpreadArray", a: OperandKind.Register,
+                 b: OperandKind.Register, c: OperandKind.Unused, jump: false },
+    OpcodeInfo { name: "DefinePropertyConst", a: OperandKind.Register,
+                 b: OperandKind.Register, c: OperandKind.Constant, jump: false },
+    OpcodeInfo { name: "DefinePropertyComputed", a: OperandKind.Register,
+                 b: OperandKind.Register, c: OperandKind.Register, jump: false },
+    OpcodeInfo { name: "SpreadObject", a: OperandKind.Register,
+                 b: OperandKind.Register, c: OperandKind.Unused, jump: false },
+    OpcodeInfo { name: "PushScope", a: OperandKind.Immediate,
+                 b: OperandKind.Unused, c: OperandKind.Unused, jump: false },
+    OpcodeInfo { name: "PopScope", a: OperandKind.Unused, b: OperandKind.Unused,
+                 c: OperandKind.Unused, jump: false },
+    OpcodeInfo { name: "DeclareBinding", a: OperandKind.Immediate,
+                 b: OperandKind.Immediate, c: OperandKind.Unused, jump: false },
+    OpcodeInfo { name: "InitBinding", a: OperandKind.Immediate,
+                 b: OperandKind.Register, c: OperandKind.Unused, jump: false },
+    OpcodeInfo { name: "LoadBinding", a: OperandKind.Register,
+                 b: OperandKind.Immediate, c: OperandKind.Immediate, jump: false },
+    OpcodeInfo { name: "StoreBinding", a: OperandKind.Register,
+                 b: OperandKind.Immediate, c: OperandKind.Immediate, jump: false },
+    OpcodeInfo { name: "LoadGlobal", a: OperandKind.Register,
+                 b: OperandKind.Constant, c: OperandKind.Unused, jump: false },
+    OpcodeInfo { name: "StoreGlobal", a: OperandKind.Register,
+                 b: OperandKind.Constant, c: OperandKind.Unused, jump: false },
+    OpcodeInfo { name: "LoadThis", a: OperandKind.Register,
+                 b: OperandKind.Unused, c: OperandKind.Unused, jump: false },
+    OpcodeInfo { name: "MakeClosure", a: OperandKind.Register,
+                 b: OperandKind.Immediate, c: OperandKind.Unused, jump: false }
 ]
 
 impl Opcode
@@ -175,20 +380,25 @@ pub struct FrameShape
     arity: i64
     n_regs: i64
 
-# One compiled function: its instructions, constants and frame shape.
+# One compiled function: its instructions, constants, literal text and frame
+# shape. `feedback` is how many inline-cache slots its code reserved.
 pub struct Function
     code: Vec<Insn>
     constants: ConstantPool
+    texts: Vec<String>
+    feedback: i64
     frame: FrameShape
     span: SourceSpan
 
 impl Function
-    # A function with no instructions and no constants. `frame` is the counts
-    # the compiler reserved and `span` is the source it came from.
+    # A function with no instructions, constants or text. `frame` is the
+    # counts the compiler reserved and `span` is the source it came from.
     pub fn new(frame: FrameShape, span: SourceSpan) -> Function
         Function {
             code: vec_new<Insn>(),
             constants: ConstantPool.new(),
+            texts: vec_new<String>(),
+            feedback: 0,
             frame: frame,
             span: span
         }
@@ -228,6 +438,35 @@ impl Function
     # The constant at `index`, or None outside the pool.
     pub fn constant(self: @Function, index: u32) -> Option<u64>
         self.constants.get(index)
+
+    # The index of `text` in the text table, copying it on first sight.
+    pub fn intern_text(self: @&Function, text: StrView) -> u16
+        for i in 0..self.texts.len
+            if self.texts[i].as_view().eq(text)
+                return i as u16
+        self.texts.push(string_from(text))
+        (self.texts.len - 1) as u16
+
+    # The text at `index`, or None outside the table.
+    pub fn text(self: @Function, index: u16) -> Option<StrView>
+        let at: i64 = index as i64
+        if at < 0 or at >= self.texts.len
+            return None
+        Some(self.texts[at].as_view())
+
+    # How many distinct texts the table holds.
+    pub fn text_count(self: @Function) -> i64
+        self.texts.len
+
+    # Reserve the next inline-cache feedback slot and return it.
+    pub fn reserve_feedback(self: @&Function) -> u32
+        let slot: u32 = self.feedback as u32
+        self.feedback += 1
+        slot
+
+    # How many feedback slots the code reserved.
+    pub fn feedback_count(self: @Function) -> i64
+        self.feedback
 
     # Point the jump at `at` to `target`. A target is valid when it is an
     # instruction boundary, 0..=code.len; one past the last instruction is
