@@ -324,6 +324,17 @@ pub fn main() -> i32
     a[99] = 3
     return g(a)
 """,
+    # A module const array is a whole-array value, so a by-value param takes it
+    # as it takes a local.
+    "const_arg": """\
+const C: [4]i32 = [0, 0, 0, 3]
+
+fn g(a: [4]i32) -> i32
+    return a[3]
+
+pub fn main() -> i32
+    return g(C)
+""",
     "extern_decl_order": """\
 pub fn main() -> i32
     var a: [4]i32 = [0, 0, 0, 3]
@@ -2104,15 +2115,6 @@ fn g(p: *u8) -> i32
 pub fn main() -> i32
     var h: H
     return g(h.a)
-""",
-    "const_arg": """\
-const C: [4]i32 = [0, 0, 0, 3]
-
-fn g(a: [4]i32) -> i32
-    return a[3]
-
-pub fn main() -> i32
-    return g(C)
 """,
     "const_scalar": """\
 const C: [4]i32 = [0, 0, 0, 3]
