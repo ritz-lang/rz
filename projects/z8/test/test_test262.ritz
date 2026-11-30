@@ -1,0 +1,549 @@
+# z8's test262 format and runner results: the frontmatter subset, mode
+# selection, harness composition, verdicts, exclusions and the report.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import ritzlib.span { span_empty }
+import ritzlib.json { Json, json_parse }
+
+import lib.test262
+import lib.test262_exclusions
+import lib.test262_report
+
+const SAMPLE: StrView = "/*---\ndescription: >\n    two lines\n    of prose\nflags: [onlyStrict, async]\nincludes: [assert.js, compareArray.js]\nfeatures: [Symbol.iterator, generators]\nlocale: [en-US]\nnegative:\n  phase: runtime\n  type: TypeError\n---*/\nvar x = 1;\n"
+
+[[test]]
+fn test_parse_frontmatter_reads_every_field() -> i32
+    let fm: Frontmatter = match parse_frontmatter(SAMPLE)
+        Ok(f) => f
+        Err(e) =>
+            assert false, "the frontmatter parses"
+            return 1
+    assert fm.flags.only_strict, "onlyStrict"
+    assert fm.flags.is_async, "async"
+    assert not fm.flags.no_strict, "noStrict is absent"
+    assert fm.includes.len == 2, "two includes"
+    assert fm.include_at(0).eq("assert.js"), "first include"
+    assert fm.include_at(1).eq("compareArray.js"), "second include"
+    assert fm.features.len == 2, "two features"
+    assert fm.feature_at(0).eq("Symbol.iterator"), "feature"
+    assert fm.has_feature("generators"), "generators"
+    assert not fm.has_feature("BigInt"), "no BigInt"
+    assert fm.locales.len == 1, "one locale"
+    match fm.negative
+        Some(n) =>
+            assert n.phase == Phase.Runtime, "runtime phase"
+            assert n.type_name.eq("TypeError"), "negative type"
+        None =>
+            assert false, "a negative expectation"
+    0
+
+[[test]]
+fn test_parse_frontmatter_reports_the_markers_it_lacks() -> i32
+    match parse_frontmatter("var x = 1;\n")
+        Ok(_) =>
+            return 1
+        Err(e) =>
+            match e
+                MissingOpen => pass
+                _ => return 2
+    match parse_frontmatter("/*---\nflags: []\nvar x;\n")
+        Ok(_) =>
+            return 3
+        Err(e) =>
+            match e
+                MissingClose => pass
+                _ => return 4
+    0
+
+[[test]]
+fn test_parse_frontmatter_reads_a_flow_mapping_negative() -> i32
+    let src: StrView = "/*---\nnegative: { phase: parse, type: SyntaxError }\n---*/\n"
+    let fm: Frontmatter = match parse_frontmatter(src)
+        Ok(f) => f
+        Err(_) =>
+            assert false, "a flow mapping parses"
+            return 1
+    match fm.negative
+        Some(n) =>
+            assert n.phase == Phase.Parse, "parse phase"
+            assert n.type_name.eq("SyntaxError"), "SyntaxError"
+        None =>
+            assert false, "a negative expectation"
+    0
+
+[[test]]
+fn test_parse_frontmatter_rejects_a_negative_without_a_phase() -> i32
+    let src: StrView = "/*---\nnegative:\n  type: TypeError\n---*/\n"
+    match parse_frontmatter(src)
+        Ok(_) =>
+            return 1
+        Err(e) =>
+            match e
+                BadValue { line, text } =>
+                    assert line > 0, "the line is reported"
+                _ =>
+                    return 2
+    0
+
+[[test]]
+fn test_parse_frontmatter_rejects_a_bad_phase_name() -> i32
+    let src: StrView = "/*---\nnegative:\n  phase: whenever\n  type: TypeError\n---*/\n"
+    match parse_frontmatter(src)
+        Ok(_) =>
+            return 1
+        Err(_) => pass
+    0
+
+[[test]]
+fn test_parse_frontmatter_ignores_unknown_keys_and_block_text() -> i32
+    let src: StrView = "/*---\nesid: sec-x\ninfo: |\n    a line with flags: [onlyStrict]\n    negative:\ndescription: |\n    more\nflags: [noStrict]\n---*/\n"
+    let fm: Frontmatter = match parse_frontmatter(src)
+        Ok(f) => f
+        Err(_) =>
+            assert false, "unknown keys are skipped"
+            return 1
+    assert fm.flags.no_strict, "the real flags line"
+    assert not fm.flags.only_strict, "the block scalar is not flags"
+    assert fm.features.len == 0, "the block scalar is not features"
+    0
+
+[[test]]
+fn test_select_modes_follows_the_flags() -> i32
+    var plain: TestFlags = test_flags_new()
+    assert plain.modes().len == 2, "both modes"
+    var strict: TestFlags = test_flags_new()
+    strict.only_strict = true
+    let strict_modes: Vec<RunMode> = strict.modes()
+    assert strict_modes.len == 1, "one mode"
+    assert strict_modes[0] == RunMode.Strict, "strict"
+    var sloppy: TestFlags = test_flags_new()
+    sloppy.no_strict = true
+    let sloppy_modes: Vec<RunMode> = sloppy.modes()
+    assert sloppy_modes[0] == RunMode.Sloppy, "sloppy"
+    var module_mode: TestFlags = test_flags_new()
+    module_mode.module = true
+    let module_modes: Vec<RunMode> = module_mode.modes()
+    assert module_modes[0] == RunMode.Module, "module"
+    0
+
+[[test]]
+fn test_harness_files_are_the_standard_ones_plus_the_tests() -> i32
+    let src: StrView = "/*---\nincludes: [propertyHelper.js]\n---*/\n"
+    let fm: Frontmatter = match parse_frontmatter(src)
+        Ok(f) => f
+        Err(_) => return 1
+    let files: Vec<String> = fm.harness_files()
+    assert files.len == 3, "sta, assert, propertyHelper"
+    assert files[0].as_view().eq("sta.js"), "sta first"
+    assert files[1].as_view().eq("assert.js"), "assert second"
+    assert files[2].as_view().eq("propertyHelper.js"), "the test's include"
+    0
+
+[[test]]
+fn test_harness_files_add_the_async_handler_and_respect_raw() -> i32
+    let src: StrView = "/*---\nflags: [async]\n---*/\n"
+    let fm: Frontmatter = match parse_frontmatter(src)
+        Ok(f) => f
+        Err(_) => return 1
+    let files: Vec<String> = fm.harness_files()
+    assert files.len == 3, "sta, assert, doneprintHandle"
+    assert files[2].as_view().eq("doneprintHandle.js"), "the $DONE handler"
+    let raw_src: StrView = "/*---\nflags: [raw]\nincludes: [assert.js]\n---*/\n"
+    let raw: Frontmatter = match parse_frontmatter(raw_src)
+        Ok(f) => f
+        Err(_) => return 2
+    assert raw.harness_files().len == 0, "raw skips the harness"
+    0
+
+[[test]]
+fn test_a_negative_test_that_fails_before_running_has_no_harness() -> i32
+    let src: StrView = "/*---\nnegative: { phase: parse, type: SyntaxError }\n---*/\n@\n"
+    let fm: Frontmatter = match parse_frontmatter(src)
+        Ok(f) => f
+        Err(_) => return 1
+    assert fm.harness_files().len == 0, "nothing runs before parse"
+    0
+
+[[test]]
+fn test_compose_puts_the_strict_directive_first() -> i32
+    var harness: [1]StrView = ["/* harness */\n"]
+    let sloppy: String = compose("x;", "", span_empty<StrView>(), RunMode.Sloppy)
+    assert sloppy.as_view().eq("x;"), "sloppy is the test alone"
+    let strict: String = compose("x;", "", @harness, RunMode.Strict)
+    assert strict.as_view().eq("\"use strict\";\n/* harness */\nx;"), "directive, harness, test"
+    let module_mode: String = compose("x;", "", @harness, RunMode.Module)
+    assert module_mode.as_view().eq("/* harness */\nx;"), "no directive for a module"
+    let prelude: String = compose("x;", "print(1);", @harness, RunMode.Sloppy)
+    assert prelude.as_view().eq("print(1);\n/* harness */\nx;"), "the prelude comes before the harness"
+    0
+
+[[test]]
+fn test_judge_a_positive_test_passes_only_on_exit_zero() -> i32
+    match judge(None, false, 0, "")
+        Pass => pass
+        Fail(_) => return 1
+    match judge(None, false, 3, "Error: boom\n")
+        Pass => return 2
+        Fail(reason) =>
+            assert reason.as_view().contains("exit 3"), "the exit code"
+            assert reason.as_view().contains("Error: boom"), "the output's first line"
+    0
+
+[[test]]
+fn test_judge_a_negative_test_wants_its_type_and_phase() -> i32
+    let neg: Negative = Negative { phase: Phase.Parse, type_name: "SyntaxError" }
+    match judge(Some(neg), false, 1, "SyntaxError: unexpected token\n")
+        Pass => pass
+        Fail(_) => return 1
+    match judge(Some(neg), false, 0, "")
+        Pass => return 2
+        Fail(reason) =>
+            assert reason.as_view().contains("expected SyntaxError in parse"), "the expectation"
+    match judge(Some(neg), false, 1, "TypeError: wrong\n")
+        Pass => return 3
+        Fail(reason) =>
+            assert reason.as_view().contains("expected SyntaxError"), "the missing type"
+    0
+
+[[test]]
+fn test_judge_an_async_test_waits_for_done() -> i32
+    match judge(None, true, 0, "Test262:AsyncTestComplete\n")
+        Pass => pass
+        Fail(_) => return 1
+    match judge(None, true, 0, "Test262:AsyncTestFailure:Test262Error: nope\n")
+        Pass => return 2
+        Fail(reason) =>
+            assert reason.as_view().contains("async failure"), "the failure marker"
+    match judge(None, true, 0, "")
+        Pass => return 3
+        Fail(reason) =>
+            assert reason.as_view().contains("$DONE"), "the missing completion"
+    0
+
+const GOOD_EXCLUSIONS: StrView = "# why each is skipped\nfeature Temporal | not in ECMAScript 2024 | #5183\ndir intl402 | the locale suite | #5400\n\n"
+
+[[test]]
+fn test_parse_exclusions_reads_features_and_directories() -> i32
+    let exclusions: Vec<Exclusion> = match parse_exclusions(GOOD_EXCLUSIONS)
+        Ok(e) => e
+        Err(_) =>
+            assert false, "the file parses"
+            return 1
+    assert exclusions.len == 2, "two exclusions"
+    assert exclusions[0].name.as_view().eq("Temporal"), "the feature"
+    assert exclusions[0].reason.as_view().eq("not in ECMAScript 2024"), "its reason"
+    assert exclusions[0].ticket.as_view().eq("#5183"), "its ticket"
+    assert exclusions[1].name.as_view().eq("intl402"), "the directory"
+    0
+
+[[test]]
+fn test_parse_exclusions_requires_a_ticket() -> i32
+    match parse_exclusions("feature Temporal | later edition |\n")
+        Ok(_) => return 1
+        Err(e) =>
+            match e
+                MissingTicket(name) =>
+                    assert name.eq("Temporal"), "names the exclusion"
+                _ => return 2
+    0
+
+[[test]]
+fn test_parse_exclusions_rejects_a_bad_ticket_and_a_bad_kind() -> i32
+    match parse_exclusions("feature Temporal | later | ticket-9\n")
+        Ok(_) => return 1
+        Err(e) =>
+            match e
+                BadTicket(text) =>
+                    assert text.eq("ticket-9"), "the bad ticket"
+                _ => return 2
+    match parse_exclusions("banana Temporal | later | #1\n")
+        Ok(_) => return 3
+        Err(e) =>
+            match e
+                BadKind(text) =>
+                    assert text.eq("banana"), "the bad kind"
+                _ => return 4
+    match parse_exclusions("feature Temporal | later\n")
+        Ok(_) => return 5
+        Err(_) => pass
+    match parse_exclusions("feature Temporal |  | #1\n")
+        Ok(_) => return 6
+        Err(_) => pass
+    0
+
+[[test]]
+fn test_exclusions_match_their_feature_or_directory() -> i32
+    let exclusions: Vec<Exclusion> = match parse_exclusions(GOOD_EXCLUSIONS)
+        Ok(e) => e
+        Err(_) => return 1
+    var features: Vec<String> = vec_new<String>()
+    features.push(string_from("Temporal"))
+    match skip_of(@exclusions, "built-ins/Temporal/Now/x.js", @features)
+        Some(e) =>
+            assert e.name.as_view().eq("Temporal"), "the feature exclusion"
+        None =>
+            return 2
+    features.clear()
+    features.push(string_from("Symbol.iterator"))
+    assert skip_of(@exclusions, "built-ins/Temporal/Now/x.js", @features).is_none(), "not Temporal"
+    assert skip_of(@exclusions, "intl402/Collator/x.js", @features).is_some(), "a directory prefix"
+    assert skip_of(@exclusions, "intl402x/x.js", @features).is_none(), "not a partial component"
+    0
+
+# A result with no features.
+fn t262_result(path: StrView, status: Status) -> TestResult
+    TestResult {
+        path: string_from(path),
+        status: status,
+        reason: string_from("why"),
+        feature: string_from(""),
+        features: vec_new<String>(),
+        modes: string_from("2"),
+    }
+
+[[test]]
+fn test_report_counts_directories_and_features() -> i32
+    var report: Report = report_new()
+    var with_feature: Vec<String> = vec_new<String>()
+    with_feature.push(string_from("generators"))
+    var first: TestResult = t262_result("language/expressions/add/a.js", Status.Pass)
+    first.features = with_feature
+    report.add(first)
+    report.add(t262_result("language/expressions/add/b.js", Status.Fail))
+    report.add(t262_result("built-ins/Array/from/c.js", Status.Skip))
+    let counts: @Counts = report.counts()
+    assert counts.total() == 3, "three tests"
+    assert counts.pass == 1, "one pass"
+    assert counts.fail == 1, "one fail"
+    assert counts.skip == 1, "one skip"
+    assert counts.pass_rate_x1000() == 500, "one of two that ran"
+    # The two language tests share `language/expressions`.
+    assert report.results().len() == 3, "three results"
+    0
+
+[[test]]
+fn test_report_json_round_trips_through_the_baseline_parser() -> i32
+    var report: Report = report_new()
+    report.add(t262_result("language/expressions/add/a.js", Status.Pass))
+    report.add(t262_result("language/expressions/add/b.js", Status.Fail))
+    let json: String = report.to_json()
+    var root: Json = match json_parse(json.as_view())
+        Ok(j) => j
+        Err(_) =>
+            assert false, "the report is JSON"
+            return 1
+    match root.get_field("total")
+        Some(v) =>
+            match v.get_number()
+                Some(n) =>
+                    assert n == 2, "two tests"
+                None => return 2
+        None => return 3
+    let baseline: Vec<BaselineEntry> = match parse_baseline(json.as_view())
+        Ok(b) => b
+        Err(_) =>
+            assert false, "its own report is a baseline"
+            return 4
+    assert baseline.len == 2, "two entries"
+    assert baseline[0].path.as_view().eq("language/expressions/add/a.js"), "the path"
+    assert baseline[0].status == Status.Pass, "the status"
+    0
+
+[[test]]
+fn test_diff_finds_the_tests_that_changed() -> i32
+    var report: Report = report_new()
+    report.add(t262_result("fixed.js", Status.Pass))
+    report.add(t262_result("broken.js", Status.Fail))
+    report.add(t262_result("same.js", Status.Pass))
+    var baseline: Vec<BaselineEntry> = vec_new<BaselineEntry>()
+    baseline.push(BaselineEntry { path: string_from("fixed.js"), status: Status.Fail })
+    baseline.push(BaselineEntry { path: string_from("broken.js"), status: Status.Pass })
+    baseline.push(BaselineEntry { path: string_from("same.js"), status: Status.Pass })
+    let diff: Diff = diff_against(report.results(), @baseline)
+    let np: @Vec<String> = diff.newly_passing()
+    let nf: @Vec<String> = diff.newly_failing()
+    assert np.len() == 1, "one newly passing"
+    assert np[0].as_view().eq("fixed.js"), "fixed.js"
+    assert nf.len() == 1, "one newly failing"
+    assert nf[0].as_view().eq("broken.js"), "broken.js"
+    0
+
+[[test]]
+fn test_summary_names_the_total_and_the_failing_directory() -> i32
+    var report: Report = report_new()
+    report.add(t262_result("language/expressions/add/a.js", Status.Pass))
+    report.add(t262_result("language/expressions/add/b.js", Status.Fail))
+    let text: String = report.summary()
+    assert text.as_view().contains("test262: 2 tests"), "the total"
+    assert text.as_view().contains("language/expressions"), "the directory"
+    assert text.as_view().contains("pass 50.0% of run"), "the pass rate"
+    assert text.as_view().contains("FAIL language/expressions/add/b.js"), "the failure"
+    0
+
+[[test]]
+fn test_phase_and_mode_names_round_trip() -> i32
+    assert Phase.Parse.name().eq("parse"), "parse"
+    assert Phase.Resolution.name().eq("resolution"), "resolution"
+    assert Phase.Runtime.name().eq("runtime"), "runtime"
+    match Phase.from_name("resolution")
+        Some(p) =>
+            assert p == Phase.Resolution, "from_name"
+        None => return 1
+    assert Phase.from_name("whenever").is_none(), "not a phase"
+    assert RunMode.Sloppy.name().eq("sloppy"), "sloppy"
+    assert RunMode.Strict.name().eq("strict"), "strict"
+    assert RunMode.Module.name().eq("module"), "module"
+    0
+
+[[test]]
+fn test_a_fresh_frontmatter_is_empty() -> i32
+    let fm: Frontmatter = frontmatter_new()
+    assert fm.includes.len == 0, "no includes"
+    assert fm.features.len == 0, "no features"
+    assert fm.locales.len == 0, "no locales"
+    assert fm.negative.is_none(), "no negative"
+    assert not fm.flags.only_strict, "no flags"
+    0
+
+# The describe() text of the error `source` fails with.
+[[test_helper]]
+fn frontmatter_error_text(source: StrView) -> String
+    match parse_frontmatter(source)
+        Ok(_) =>
+            assert false, "the frontmatter must fail"
+            string_from("")
+        Err(e) => e.describe()
+
+[[test]]
+fn test_frontmatter_error_describes_each_failure() -> i32
+    let open_error: String = frontmatter_error_text("var x;")
+    assert open_error.as_view().contains("/*---"), "missing open"
+    let close_error: String = frontmatter_error_text("/*---\nflags: []\n")
+    assert close_error.as_view().contains("---*/"), "missing close"
+    let bad: String = frontmatter_error_text("/*---\nflags: 3\n---*/\n")
+    assert bad.as_view().contains("line 2"), "the line"
+    assert bad.as_view().contains("cannot read `3`"), "the value"
+    0
+
+# The describe() text of the error `text` fails with.
+[[test_helper]]
+fn exclusion_error_text(text: StrView) -> String
+    match parse_exclusions(text)
+        Ok(_) =>
+            assert false, "the exclusions must fail"
+            string_from("")
+        Err(e) => e.describe()
+
+[[test]]
+fn test_exclusion_error_describes_each_failure() -> i32
+    let malformed: String = exclusion_error_text("x | y")
+    assert malformed.as_view().contains("x | y"), "malformed"
+    let bad_kind: String = exclusion_error_text("banana x | r | #1")
+    assert bad_kind.as_view().contains("banana"), "bad kind"
+    let no_reason: String = exclusion_error_text("feature Temporal |  | #1")
+    assert no_reason.as_view().contains("reason"), "no reason"
+    let no_ticket: String = exclusion_error_text("feature Temporal | r |")
+    assert no_ticket.as_view().contains("ticket"), "no ticket"
+    let bad_ticket: String = exclusion_error_text("feature Temporal | r | ticket-9")
+    assert bad_ticket.as_view().contains("ticket-9"), "bad ticket"
+    0
+
+[[test]]
+fn test_status_names_and_counts_new() -> i32
+    assert Status.Pass.name().eq("pass"), "pass"
+    assert Status.Fail.name().eq("fail"), "fail"
+    assert Status.Skip.name().eq("skip"), "skip"
+    match Status.from_name("skip")
+        Some(s) =>
+            assert s == Status.Skip, "from_name"
+        None => return 1
+    assert Status.from_name("maybe").is_none(), "not a status"
+    let counts: Counts = counts_new()
+    assert counts.total() == 0, "an empty count"
+    assert counts.pass_rate_x1000() == 0, "no rate without a run"
+    0
+
+[[test]]
+fn test_baseline_error_describes_a_foreign_document() -> i32
+    match parse_baseline("{}")
+        Ok(_) => return 1
+        Err(e) =>
+            assert e.describe().as_view().contains("test262 report"), "not our report"
+    0
+
+[[test]]
+fn test_parse_frontmatter_reads_an_indented_block() -> i32
+    let src: StrView = "/*---\n  description: >\n      a line\n  flags: [onlyStrict]\n  negative:\n    phase: parse\n    type: SyntaxError\n---*/\n"
+    let fm: Frontmatter = match parse_frontmatter(src)
+        Ok(f) => f
+        Err(_) =>
+            assert false, "the indented block parses"
+            return 1
+    assert fm.flags.only_strict, "the indented flags"
+    match fm.negative
+        Some(n) =>
+            assert n.phase == Phase.Parse, "the indented phase"
+            assert n.type_name.eq("SyntaxError"), "the indented type"
+        None =>
+            assert false, "the indented negative"
+    0
+
+[[test]]
+fn test_judge_names_each_negative_phase() -> i32
+    let resolution: Negative = Negative { phase: Phase.Resolution, type_name: "SyntaxError" }
+    match judge(Some(resolution), false, 1, "SyntaxError: cannot resolve\n")
+        Pass => pass
+        Fail(_) => return 1
+    let runtime: Negative = Negative { phase: Phase.Runtime, type_name: "TypeError" }
+    match judge(Some(runtime), false, 1, "TypeError: nope\n")
+        Pass => pass
+        Fail(_) => return 2
+    match judge(Some(runtime), false, 1, "ReferenceError: other\n")
+        Pass => return 3
+        Fail(reason) =>
+            let text: StrView = reason.as_view()
+            assert text.contains("expected TypeError in runtime"), "the runtime expectation"
+    0
+
+[[test]]
+fn test_parse_frontmatter_reads_block_sequences() -> i32
+    let src: StrView = "/*---\nfeatures:\n  - Symbol\n  - Symbol.iterator\nflags:\n  - onlyStrict\nincludes:\n  - propertyHelper.js\n---*/\n"
+    let fm: Frontmatter = match parse_frontmatter(src)
+        Ok(f) => f
+        Err(_) =>
+            assert false, "block sequences parse"
+            return 1
+    assert fm.features.len == 2, "two features"
+    assert fm.feature_at(0).eq("Symbol"), "the first feature"
+    assert fm.feature_at(1).eq("Symbol.iterator"), "the second feature"
+    assert fm.flags.only_strict, "the flags list"
+    assert fm.includes.len == 1, "one include"
+    assert fm.include_at(0).eq("propertyHelper.js"), "the include"
+    0
+
+[[test]]
+fn test_compose_strips_a_hashbang_only_when_something_precedes_it() -> i32
+    # A raw test (no harness, no directive) keeps the hashbang at byte 0.
+    let raw: String = compose("#!not a directive\nvar x;\n", "", span_empty<StrView>(), RunMode.Sloppy)
+    assert raw.as_view().eq("#!not a directive\nvar x;\n"), "the hashbang stays first"
+    var harness: [1]StrView = ["/* h */\n"]
+    let strict: String = compose("#!not a directive\nvar x;\n", "", @harness, RunMode.Strict)
+    assert strict.as_view().eq("\"use strict\";\n/* h */\nvar x;\n"), "directive, harness, body"
+    0
+
+[[test]]
+fn test_raw_tests_run_once_as_written() -> i32
+    var raw: TestFlags = test_flags_new()
+    raw.raw = true
+    let only: Vec<RunMode> = raw.modes()
+    assert only.len == 1, "one run"
+    assert only[0] == RunMode.Sloppy, "as a script"
+    var raw_module: TestFlags = test_flags_new()
+    raw_module.raw = true
+    raw_module.module = true
+    let module_only: Vec<RunMode> = raw_module.modes()
+    assert module_only.len == 1, "one module run"
+    assert module_only[0] == RunMode.Module, "as a module"
+    0

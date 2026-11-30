@@ -4368,6 +4368,7 @@ close-on-exec. A file fd is a stream on Linux only (Harland: `Err(BadF)`).
 | Method | Signature | Description |
 |--------|-----------|-------------|
 | `stdin_from` / `stdout_to` / `stderr_to` | `fn(self: @&Command, fd: @Fd)` | The child's fd 0, 1 or 2 is `fd` |
+| `memory_limit` | `fn(self: @&Command, bytes: i64)` | Cap the child's address space (RLIMIT_AS, soft and hard) before it execs; a child that reaches it fails its next allocation. Linux only: Harland's `spawn` is `Err(Other(38))` with a limit set, so a capped child never runs uncapped |
 | `spawn` | `fn(self: @Command) -> Result<Child, Errno>` | Start it: `Err(NoEnt)`, `Err(Acces)` for a program that can't run (Linux checks before forking), `Err(BadF)` for a closed stream fd |
 | `pid` | `fn(self: @Child) -> i32` | The child's process id |
 | `wait` | `fn(self: @&Child) -> Result<i32, Errno>` | Sleep until it exits: its exit code, 128 + n if signal n killed it; `Err(Child)` the second time |
