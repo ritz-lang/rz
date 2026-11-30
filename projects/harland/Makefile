@@ -21,7 +21,7 @@ ISO = $(BUILD_DIR)/harland.iso
 # Phony targets
 # ============================================================================
 
-.PHONY: all build clean test test-smp test-tier1 test-usb test-usb-kbd test-usb-msi test-usb-poll test-usb-hub kernel iso help inventory-img test-inventory
+.PHONY: all build clean test test-smp test-tier1 test-usb test-usb-kbd test-usb-msi test-usb-poll test-usb-hub kernel iso help inventory-img test-inventory image-selfhost test-selfhost
 
 all: kernel
 
@@ -120,6 +120,22 @@ test-inventory:
 	./inventory/test.sh
 
 # ============================================================================
+# Self-host image (AGAST #5233)
+# ============================================================================
+
+# An opt-in image variant: the OS image plus the compiler sources a build on
+# Harland reads, at /src/rz with their MANIFEST.sha256. Nothing in the
+# default targets changes. tools/build_selfhost_image.sh describes the tree.
+SELFHOST_IMAGE ?= $(BUILD_DIR)/selfhost-initramfs.tar
+image-selfhost:
+	@echo "=== Building the self-host image (compiler sources at /src/rz) ==="
+	bash tools/build_selfhost_image.sh $(SELFHOST_IMAGE)
+
+# Boot it and have the guest verify every file against the manifest.
+test-selfhost:
+	./tools/test_selfhost_boot.sh
+
+# ============================================================================
 # Clean
 # ============================================================================
 
@@ -148,6 +164,8 @@ help:
 	@echo "  test-usb-hub - Type into rzsh on a usb-kbd behind a usb-hub (#4890)"
 	@echo "  inventory-img  - Build the hardware-inventory USB stick image (build/hwinv.img)"
 	@echo "  test-inventory - Boot the inventory stick in QEMU and check its dump"
+	@echo "  image-selfhost - Build the image with the compiler sources at /src/rz (#5233)"
+	@echo "  test-selfhost  - Boot it and verify /src/rz against its MANIFEST.sha256"
 	@echo "  clean        - Remove build artifacts"
 	@echo "  help         - Show this help"
 	@echo ""

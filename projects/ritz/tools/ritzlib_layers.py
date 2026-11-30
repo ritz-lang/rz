@@ -34,7 +34,7 @@ from pathlib import Path
 CORE = frozenset({
     "arena", "cmp", "crc32", "crc32_tables", "deque", "drop", "fmt.digits", "gvec",
     "hash", "hashmap", "indexmap", "int_ops", "memory", "net_addr", "option", "ptr",
-    "result", "siphash", "span", "str", "string", "strview",
+    "result", "sha256", "siphash", "span", "str", "string", "strview",
 })
 
 # The heap-free core: none imports ritzlib.memory, even transitively.
