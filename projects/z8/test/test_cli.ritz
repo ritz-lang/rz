@@ -1,0 +1,331 @@
+# test_cli: z8's command-line contract, matched to sage's exit codes.
+#
+# Measured from projects/sage/build/debug/sage for the same arguments:
+#
+#   --help             0     no arguments         2
+#   --version          0     unknown option       2
+#   FILE.js (missing)  1
+#
+# Sage runs FILE.js and exits 0; z8 exits 1 with "engine not implemented"
+# until the VM lands, the one divergence. Only the first argument is a
+# command, and the rest belong to the script, as in sage.
+
+import ritzlib.fs { unlink, write_file }
+import ritzlib.result { Result }
+import ritzlib.span { span_empty, span_from_strview }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { buf_contains, buf_eq, capture, exec_capture, sandbox_path }
+
+import lib.cli {
+    CliError, Command, ENGINE_NOT_IMPLEMENTED, ScriptError, USAGE,
+    load_script, parse, run
+}
+
+# `body` prints exactly `want_out` to stdout and `want_err` to stderr and
+# exits `want_exit`; a failure names the calling test's line.
+[[test_helper]]
+fn expect_streams(body: fn() -> i32, want_exit: i32, want_out: StrView, want_err: StrView)
+    match capture(body)
+        Ok(c) =>
+            assert c.status.exit_code == want_exit, "exit code"
+            assert buf_eq(c.output(), span_from_strview(want_out)), "stdout"
+            assert buf_eq(c.err_output(), span_from_strview(want_err)), "stderr"
+        Err(_) =>
+            assert false, "the body forks"
+
+# The process body for one argument list.
+fn version_body() -> i32
+    let argv: [1]StrView = ["--version"]
+    run(@argv)
+
+fn help_body() -> i32
+    let argv: [1]StrView = ["--help"]
+    run(@argv)
+
+fn no_args_body() -> i32
+    let argv: [0]StrView = []
+    run(@argv)
+
+fn unknown_body() -> i32
+    let argv: [1]StrView = ["--no-such-flag"]
+    run(@argv)
+
+fn module_without_file_body() -> i32
+    let argv: [1]StrView = ["--module"]
+    run(@argv)
+
+fn missing_file_body() -> i32
+    let path: String = sandbox_path("z8cli", "missing.js")
+    unlink(path.as_view())
+    let argv: [1]StrView = [path.as_view()]
+    run(@argv)
+
+fn present_file_body() -> i32
+    let argv: [1]StrView = ["test/test_cli.ritz"]
+    run(@argv)
+
+fn module_file_body() -> i32
+    let argv: [2]StrView = ["--module", "test/test_cli.ritz"]
+    run(@argv)
+
+# ============================================================================
+# parse: the first argument is the command, allocation-free
+# ============================================================================
+
+[[test]]
+fn test_parse_reads_the_script_from_the_first_argument() -> i32
+    let argv: [2]StrView = ["app.js", "--version"]
+    match parse(@argv)
+        Ok(cmd) =>
+            match cmd
+                Command.RunFile(path) =>
+                    assert path.eq("app.js"), "the first argument is the script"
+                _ =>
+                    assert false, "app.js is a script, not a flag"
+        Err(_) =>
+            assert false, "app.js parses"
+    0
+
+[[test]]
+fn test_parse_reads_version_before_the_script() -> i32
+    let argv: [2]StrView = ["--version", "app.js"]
+    match parse(@argv)
+        Ok(cmd) =>
+            match cmd
+                Command.Version =>
+                    pass
+                _ =>
+                    assert false, "the first argument is --version"
+        Err(_) =>
+            assert false, "--version parses"
+    0
+
+[[test]]
+fn test_parse_reads_both_help_spellings() -> i32
+    let long: [1]StrView = ["--help"]
+    let short: [1]StrView = ["-h"]
+    var seen: i64 = 0
+    match parse(@long)
+        Ok(cmd) =>
+            match cmd
+                Command.Help =>
+                    seen += 1
+                _ =>
+                    assert false, "--help is help"
+        Err(_) =>
+            assert false, "--help parses"
+    match parse(@short)
+        Ok(cmd) =>
+            match cmd
+                Command.Help =>
+                    seen += 1
+                _ =>
+                    assert false, "-h is help"
+        Err(_) =>
+            assert false, "-h parses"
+    assert seen == 2, "both spellings are help"
+    0
+
+[[test]]
+fn test_parse_reads_both_version_spellings() -> i32
+    let long: [1]StrView = ["--version"]
+    let short: [1]StrView = ["-V"]
+    var seen: i64 = 0
+    match parse(@long)
+        Ok(cmd) =>
+            match cmd
+                Command.Version =>
+                    seen += 1
+                _ =>
+                    assert false, "--version is version"
+        Err(_) =>
+            assert false, "--version parses"
+    match parse(@short)
+        Ok(cmd) =>
+            match cmd
+                Command.Version =>
+                    seen += 1
+                _ =>
+                    assert false, "-V is version"
+        Err(_) =>
+            assert false, "-V parses"
+    assert seen == 2, "both spellings are version"
+    0
+
+[[test]]
+fn test_parse_reads_module_then_file() -> i32
+    let argv: [2]StrView = ["--module", "app.js"]
+    match parse(@argv)
+        Ok(cmd) =>
+            match cmd
+                Command.RunModule(path) =>
+                    assert path.eq("app.js"), "the file after --module"
+                _ =>
+                    assert false, "--module selects module mode"
+        Err(_) =>
+            assert false, "--module file parses"
+    0
+
+[[test]]
+fn test_parse_names_a_module_without_a_file() -> i32
+    let argv: [1]StrView = ["--module"]
+    match parse(@argv)
+        Err(e) =>
+            match e
+                CliError.MissingModuleFile =>
+                    pass
+                _ =>
+                    assert false, "--module alone is MissingModuleFile"
+        Ok(_) =>
+            assert false, "--module alone is not a command"
+    0
+
+[[test]]
+fn test_parse_names_an_unknown_option() -> i32
+    let argv: [1]StrView = ["--no-such-flag"]
+    match parse(@argv)
+        Err(e) =>
+            match e
+                CliError.UnknownOption(flag) =>
+                    assert flag.eq("--no-such-flag"), "the option as written"
+                _ =>
+                    assert false, "an unknown flag is UnknownOption"
+        Ok(_) =>
+            assert false, "an unknown flag is not a command"
+    0
+
+[[test]]
+fn test_parse_names_the_missing_script() -> i32
+    let argv: [0]StrView = []
+    match parse(@argv)
+        Err(e) =>
+            match e
+                CliError.NoScript =>
+                    pass
+                _ =>
+                    assert false, "no arguments is NoScript"
+        Ok(_) =>
+            assert false, "no arguments is not a command"
+    0
+
+# ============================================================================
+# load_script: the source, or the named reason it is unavailable
+# ============================================================================
+
+[[test]]
+fn test_load_script_reads_the_file() -> i32
+    let path: String = sandbox_path("z8cli", "app.js")
+    assert write_file(path.as_view(), "console.log(1);\n").is_ok(), "setup writes the script"
+    let loaded: Result<String, ScriptError> = load_script(path.as_view())
+    unlink(path.as_view())
+    match loaded
+        Ok(text) =>
+            assert text.eq("console.log(1);\n"), "the file's contents"
+        Err(_) =>
+            assert false, "a readable file loads"
+    0
+
+[[test]]
+fn test_load_script_names_a_missing_file() -> i32
+    let path: String = sandbox_path("z8cli", "missing.js")
+    unlink(path.as_view())
+    match load_script(path.as_view())
+        Err(e) =>
+            match e
+                ScriptError.Missing(got) =>
+                    assert got.eq(path.as_view()), "the missing path"
+                _ =>
+                    assert false, "a vanished file is Missing"
+        Ok(_) =>
+            assert false, "a vanished file does not load"
+    0
+
+[[test]]
+fn test_load_script_names_an_unreadable_path() -> i32
+    match load_script(".")
+        Err(e) =>
+            match e
+                ScriptError.Unreadable(got) =>
+                    assert got.eq("."), "the unreadable path"
+                _ =>
+                    assert false, "a directory is Unreadable"
+        Ok(_) =>
+            assert false, "a directory does not load"
+    0
+
+# ============================================================================
+# run: exit status and the stream each answer belongs on
+# ============================================================================
+
+[[test]]
+fn test_version_prints_the_package_version() -> i32
+    expect_streams(version_body, 0, "z8 0.1.0\n", "")
+    0
+
+[[test]]
+fn test_help_goes_to_stdout() -> i32
+    match capture(help_body)
+        Ok(c) =>
+            assert c.status.exit_code == 0, "help exits 0"
+            assert buf_eq(c.err_output(), span_empty<u8>()), "nothing on stderr"
+            assert buf_contains(c.output(), span_from_strview(USAGE)), "the usage line"
+            assert buf_contains(c.output(), "-h, --help"), "the help switch"
+            assert buf_contains(c.output(), "-V, --version"), "the version switch"
+            assert buf_contains(c.output(), "--module"), "module mode"
+        Err(_) =>
+            assert false, "the body forks"
+    0
+
+[[test]]
+fn test_no_arguments_is_a_usage_error_on_stderr() -> i32
+    expect_streams(no_args_body, 2, "", USAGE)
+    0
+
+[[test]]
+fn test_unknown_option_is_a_usage_error_on_stderr() -> i32
+    var want: String = string_new()
+    format_into(@&want, "z8: unknown option '--no-such-flag'\n{USAGE}")
+    expect_streams(unknown_body, 2, "", want.as_view())
+    0
+
+[[test]]
+fn test_module_without_a_file_is_a_usage_error() -> i32
+    var want: String = string_new()
+    format_into(@&want, "z8: --module needs a file\n{USAGE}")
+    expect_streams(module_without_file_body, 2, "", want.as_view())
+    0
+
+[[test]]
+fn test_a_missing_file_exits_1_with_the_named_error() -> i32
+    match capture(missing_file_body)
+        Ok(c) =>
+            assert c.status.exit_code == 1, "a missing file exits 1"
+            assert buf_eq(c.output(), span_empty<u8>()), "nothing on stdout"
+            assert buf_contains(c.err_output(), "cannot open"), "the reason is on stderr"
+        Err(_) =>
+            assert false, "the body forks"
+    0
+
+[[test]]
+fn test_a_script_exits_1_until_the_engine_lands() -> i32
+    expect_streams(present_file_body, 1, "", ENGINE_NOT_IMPLEMENTED)
+    0
+
+[[test]]
+fn test_module_mode_exits_1_until_the_engine_lands() -> i32
+    expect_streams(module_file_body, 1, "", ENGINE_NOT_IMPLEMENTED)
+    0
+
+# The binary hands `run` argv without the program name, so its first
+# argument is the command. This is the one test of the wrapper itself.
+[[test]]
+fn test_the_binary_passes_argv_without_the_program_name() -> i32
+    let argv: [1]StrView = ["--version"]
+    match exec_capture("./z8", @argv, span_empty<StrView>(), "")
+        Ok(c) =>
+            assert c.status.exit_code == 0, "version exits 0"
+            assert buf_contains(c.output(), "z8 0.1.0"), "the version line"
+        Err(_) =>
+            assert false, "spawn ./z8"
+    0
