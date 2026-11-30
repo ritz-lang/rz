@@ -1,0 +1,303 @@
+# Harland netstack: the IPv6 pseudo-header and UDP/TCP checksums
+# (RFC 8200 §8.1)
+#
+# The captured vectors are upper-layer datagrams from real IPv6 traffic,
+# kept as committed hex so the expected checksums are external ground
+# truth, not values this module computed:
+#   - UDP: DHCPv6 (dhcpv6-ia-na.pcap) and a DNS query (LINKTYPE_RAW_ipv6)
+#   - TCP: HTTP over IPv6 (ipv6-http-atomic-frag.pcap)
+# The checksum field in each is the sender's; the length and ports are on
+# the wire. The constructed 0xFFFF case is the one the captures do not
+# contain.
+
+import ritzlib.net_addr { Ipv6Addr }
+
+import netstack.bytes { be16_get, be16_put }
+import netstack.ipv6_checksum {
+    ChecksumError, udp_checksum_write, udp_checksum_verify,
+    tcp_checksum_write, tcp_checksum_verify
+}
+
+fn dns_src() -> Ipv6Addr
+    Ipv6Addr.from_segments([0x2001, 0x0DB8, 0, 0, 0, 0, 0, 1])
+
+fn dns_dst() -> Ipv6Addr
+    Ipv6Addr.from_segments([0x2620, 0x00FE, 0, 0, 0, 0, 0, 9])
+
+fn dhcp_src() -> Ipv6Addr
+    Ipv6Addr.from_segments([0xFE80, 0, 0, 0, 0x0201, 0x02FF, 0xFE03, 0x0405])
+
+fn dhcp_dst() -> Ipv6Addr
+    Ipv6Addr.from_segments([0xFF02, 0, 0, 0, 0, 0, 0x0001, 0x0002])
+
+fn http_a() -> Ipv6Addr
+    Ipv6Addr.from_segments([0x2001, 0x0DB8, 0x0001, 0, 0, 0, 0, 1])
+
+fn http_b() -> Ipv6Addr
+    Ipv6Addr.from_segments([0x2001, 0x0DB8, 0x0001, 0, 0, 0, 0, 2])
+
+# DHCPv6 Solicit, 547 -> 546, 56 bytes including the UDP header.
+fn udp_dhcp_datagram() -> [56]u8
+    var d: [56]u8 = [
+        0x02, 0x22, 0x02, 0x23, 0x00, 0x38, 0x11, 0x23, 0x01, 0x90, 0xb4, 0x5c,
+        0x00, 0x01, 0x00, 0x0a, 0x00, 0x03, 0x00, 0x01, 0x00, 0x01, 0x02, 0x03,
+        0x04, 0x05, 0x00, 0x06, 0x00, 0x04, 0x00, 0x17, 0x00, 0x18, 0x00, 0x08,
+        0x00, 0x02, 0x00, 0x00, 0x00, 0x03, 0x00, 0x0c, 0x02, 0x03, 0x04, 0x05,
+        0x00, 0x00, 0x0e, 0x10, 0x00, 0x00, 0x15, 0x18,
+    ]
+    d
+
+# A DNS query, 12345 -> 53, an odd 37 bytes including the UDP header.
+fn udp_dns_datagram() -> [37]u8
+    var d: [37]u8 = [
+        0x30, 0x39, 0x00, 0x35, 0x00, 0x25, 0x98, 0xb3, 0x12, 0x34, 0x01, 0x00,
+        0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07, 0x65, 0x78, 0x61,
+        0x6d, 0x70, 0x6c, 0x65, 0x03, 0x63, 0x6f, 0x6d, 0x00, 0x00, 0x01, 0x00,
+        0x01,
+    ]
+    d
+
+# Server SYN-ACK with an MSS option, 24 bytes.
+fn tcp_synack_segment() -> [24]u8
+    var s: [24]u8 = [
+        0x00, 0x50, 0x90, 0x57, 0xbd, 0xdb, 0xf8, 0x14, 0xe3, 0x1e, 0xbd, 0x4f,
+        0x60, 0x12, 0x16, 0x80, 0x3f, 0x2d, 0x00, 0x00, 0x02, 0x04, 0x05, 0xa0,
+    ]
+    s
+
+# Client pure ACK, 20 bytes.
+fn tcp_ack_segment() -> [20]u8
+    var s: [20]u8 = [
+        0x90, 0x57, 0x00, 0x50, 0xe3, 0x1e, 0xbd, 0x4e, 0x00, 0x00, 0x00, 0x00,
+        0x50, 0x02, 0x20, 0x00, 0x03, 0x57, 0x00, 0x00,
+    ]
+    s
+
+# Server response carrying "GET /bad.html\r\n", 35 bytes.
+fn tcp_data_segment() -> [35]u8
+    var s: [35]u8 = [
+        0x90, 0x57, 0x00, 0x50, 0xe3, 0x1e, 0xbd, 0x4f, 0xbd, 0xdb, 0xf8, 0x15,
+        0x50, 0x18, 0x20, 0x00, 0x08, 0x30, 0x00, 0x00, 0x47, 0x45, 0x54, 0x20,
+        0x2f, 0x62, 0x61, 0x64, 0x2e, 0x68, 0x74, 0x6d, 0x6c, 0x0d, 0x0a,
+    ]
+    s
+
+fn verifies(r: Result<(), ChecksumError>) -> bool
+    match r
+        Ok(_) => true
+        Err(_) => false
+
+fn fails_with(r: Result<(), ChecksumError>, want: ChecksumError) -> bool
+    match r
+        Err(e) => e == want
+        Ok(_) => false
+
+fn wrote(r: Result<u16, ChecksumError>, want: u16) -> bool
+    match r
+        Ok(c) => c == want
+        Err(_) => false
+
+fn wrote_error(r: Result<u16, ChecksumError>, want: ChecksumError) -> bool
+    match r
+        Err(e) => e == want
+        Ok(_) => false
+
+[[test]]
+fn test_udp_verifies_captured_even_datagram() -> i32
+    var d: [56]u8 = udp_dhcp_datagram()
+    let src: Ipv6Addr = dhcp_src()
+    let dst: Ipv6Addr = dhcp_dst()
+    assert be16_get(@d, 4) == 56 as u16, "the Length field is 56"
+    assert be16_get(@d, 6) == 0x1123 as u16, "the captured checksum"
+    assert verifies(udp_checksum_verify(@d, @src, @dst)), "the captured DHCPv6 datagram verifies"
+    0
+
+[[test]]
+fn test_udp_verifies_captured_odd_datagram() -> i32
+    var d: [37]u8 = udp_dns_datagram()
+    let src: Ipv6Addr = dns_src()
+    let dst: Ipv6Addr = dns_dst()
+    assert be16_get(@d, 4) == 37 as u16, "an odd 37-byte Length field"
+    assert be16_get(@d, 6) == 0x98B3 as u16, "the captured checksum"
+    assert verifies(udp_checksum_verify(@d, @src, @dst)), "the odd-length datagram verifies"
+    0
+
+[[test]]
+fn test_udp_write_reproduces_captured_checksum() -> i32
+    var d: [37]u8 = udp_dns_datagram()
+    let src: Ipv6Addr = dns_src()
+    let dst: Ipv6Addr = dns_dst()
+    let rebuilt = udp_checksum_write(@d, @src, @dst)
+    assert wrote(rebuilt, 0x98B3 as u16), "the captured checksum is rebuilt"
+    assert be16_get(@d, 6) == 0x98B3 as u16, "and written into the header"
+    assert verifies(udp_checksum_verify(@d, @src, @dst)), "the rebuilt datagram verifies"
+    0
+
+[[test]]
+fn test_udp_checksum_covers_only_the_length_field_bytes() -> i32
+    let src: Ipv6Addr = dhcp_src()
+    let dst: Ipv6Addr = dhcp_dst()
+    let captured: [56]u8 = udp_dhcp_datagram()
+    var padded: [64]u8
+    for i in 0..56
+        padded[i] = captured[i]
+    # Bytes past the Length field are link padding, not payload: a sum that
+    # covered them would not match the sender's 0x1123.
+    for i in 56..64
+        padded[i] = 0x5A
+    assert verifies(udp_checksum_verify(@padded, @src, @dst)), "padding is outside the checksum"
+    let rebuilt = udp_checksum_write(@padded, @src, @dst)
+    assert wrote(rebuilt, 0x1123 as u16), "the checksum still covers 56 bytes"
+    assert verifies(udp_checksum_verify(@padded, @src, @dst)), "the rebuilt datagram verifies"
+    0
+
+[[test]]
+fn test_tcp_verifies_captured_segments() -> i32
+    let a: Ipv6Addr = http_a()
+    let b: Ipv6Addr = http_b()
+    var syn: [24]u8 = tcp_synack_segment()
+    var ack: [20]u8 = tcp_ack_segment()
+    var data: [35]u8 = tcp_data_segment()
+    assert verifies(tcp_checksum_verify(@syn, @a, @b)), "the SYN-ACK verifies"
+    assert verifies(tcp_checksum_verify(@ack, @b, @a)), "the ACK verifies"
+    assert verifies(tcp_checksum_verify(@data, @b, @a)), "the data segment verifies"
+    0
+
+[[test]]
+fn test_tcp_write_reproduces_captured_checksum() -> i32
+    var data: [35]u8 = tcp_data_segment()
+    let a: Ipv6Addr = http_a()
+    let b: Ipv6Addr = http_b()
+    let rebuilt = tcp_checksum_write(@data, @b, @a)
+    assert wrote(rebuilt, 0x0830 as u16), "the captured checksum is rebuilt"
+    assert be16_get(@data, 16) == 0x0830 as u16, "and written into the header"
+    assert verifies(tcp_checksum_verify(@data, @b, @a)), "the rebuilt segment verifies"
+    0
+
+[[test]]
+fn test_udp_computed_zero_is_sent_as_ffff() -> i32
+    var d: [10]u8 = [0; 10]
+    be16_put(@d, 0, 1 as u16)
+    be16_put(@d, 2, 2 as u16)
+    be16_put(@d, 4, 10 as u16)
+    let src: Ipv6Addr = dns_src()
+    let dst: Ipv6Addr = dns_dst()
+    # The first pass gives the checksum of the zero-payload datagram; two
+    # payload bytes holding it make the next pass sum to zero.
+    var first: u16 = 0
+    var first_ok = false
+    match udp_checksum_write(@d, @src, @dst)
+        Ok(c) =>
+            first = c
+            first_ok = true
+        Err(_) => pass
+    assert first_ok, "the zero-payload write succeeds"
+    be16_put(@d, 8, first)
+    let second = udp_checksum_write(@d, @src, @dst)
+    assert wrote(second, 0xFFFF as u16), "a computed 0 is sent as 0xFFFF"
+    assert be16_get(@d, 6) == 0xFFFF as u16, "0xFFFF is in the field"
+    assert verifies(udp_checksum_verify(@d, @src, @dst)), "0xFFFF verifies"
+    0
+
+[[test]]
+fn test_udp_zero_field_is_not_skipped() -> i32
+    var d: [56]u8 = udp_dhcp_datagram()
+    let src: Ipv6Addr = dhcp_src()
+    let dst: Ipv6Addr = dhcp_dst()
+    be16_put(@d, 6, 0 as u16)
+    let r = udp_checksum_verify(@d, @src, @dst)
+    assert fails_with(r, ChecksumError.Mismatch), "a zero field must still verify"
+    0
+
+[[test]]
+fn test_udp_checksum_covers_the_addresses() -> i32
+    var d: [56]u8 = udp_dhcp_datagram()
+    let src: Ipv6Addr = dhcp_src()
+    let dst: Ipv6Addr = dhcp_dst()
+    let other: Ipv6Addr = dns_src()
+    let wrong_src = udp_checksum_verify(@d, @other, @dst)
+    assert fails_with(wrong_src, ChecksumError.Mismatch), "a wrong source"
+    let wrong_dst = udp_checksum_verify(@d, @src, @other)
+    assert fails_with(wrong_dst, ChecksumError.Mismatch), "a wrong destination"
+    0
+
+[[test]]
+fn test_tcp_checksum_covers_the_addresses() -> i32
+    var data: [35]u8 = tcp_data_segment()
+    let a: Ipv6Addr = http_a()
+    let b: Ipv6Addr = http_b()
+    let other: Ipv6Addr = dns_src()
+    let wrong_src = tcp_checksum_verify(@data, @other, @a)
+    assert fails_with(wrong_src, ChecksumError.Mismatch), "a wrong source"
+    let wrong_dst = tcp_checksum_verify(@data, @b, @other)
+    assert fails_with(wrong_dst, ChecksumError.Mismatch), "a wrong destination"
+    0
+
+[[test]]
+fn test_udp_corrupt_payload_is_mismatch() -> i32
+    var d: [37]u8 = udp_dns_datagram()
+    let src: Ipv6Addr = dns_src()
+    let dst: Ipv6Addr = dns_dst()
+    d[8] = d[8] ^ 0x20
+    let r = udp_checksum_verify(@d, @src, @dst)
+    assert fails_with(r, ChecksumError.Mismatch), "a flipped payload byte"
+    0
+
+[[test]]
+fn test_tcp_corrupt_segment_is_mismatch() -> i32
+    var s: [35]u8 = tcp_data_segment()
+    let a: Ipv6Addr = http_a()
+    let b: Ipv6Addr = http_b()
+    s[20] = s[20] ^ 0x20
+    let r = tcp_checksum_verify(@s, @b, @a)
+    assert fails_with(r, ChecksumError.Mismatch), "a flipped payload byte"
+    0
+
+[[test]]
+fn test_udp_short_datagram_is_short_error() -> i32
+    var d: [56]u8 = udp_dhcp_datagram()
+    let src: Ipv6Addr = dhcp_src()
+    let dst: Ipv6Addr = dhcp_dst()
+    let all: [u8] = @d
+    let short: [u8] = all[0..7]
+    let r = udp_checksum_verify(short, @src, @dst)
+    assert fails_with(r, ChecksumError.Short), "under the UDP header"
+    let w = udp_checksum_write(short, @src, @dst)
+    assert wrote_error(w, ChecksumError.Short), "write refuses it too"
+    0
+
+[[test]]
+fn test_udp_truncated_datagram_is_length_error() -> i32
+    var d: [56]u8 = udp_dhcp_datagram()
+    let src: Ipv6Addr = dhcp_src()
+    let dst: Ipv6Addr = dhcp_dst()
+    let all: [u8] = @d
+    let cut: [u8] = all[0..40]
+    let r = udp_checksum_verify(cut, @src, @dst)
+    assert fails_with(r, ChecksumError.Length), "the Length field exceeds the slice"
+    let w = udp_checksum_write(cut, @src, @dst)
+    assert wrote_error(w, ChecksumError.Length), "write refuses it too"
+    0
+
+[[test]]
+fn test_udp_under_minimum_length_field_is_length_error() -> i32
+    var d: [56]u8 = udp_dhcp_datagram()
+    let src: Ipv6Addr = dhcp_src()
+    let dst: Ipv6Addr = dhcp_dst()
+    be16_put(@d, 4, 7 as u16)
+    let r = udp_checksum_verify(@d, @src, @dst)
+    assert fails_with(r, ChecksumError.Length), "a Length field under the header"
+    0
+
+[[test]]
+fn test_tcp_short_segment_is_short_error() -> i32
+    var s: [20]u8 = tcp_ack_segment()
+    let a: Ipv6Addr = http_a()
+    let b: Ipv6Addr = http_b()
+    let all: [u8] = @s
+    let short: [u8] = all[0..19]
+    let r = tcp_checksum_verify(short, @a, @b)
+    assert fails_with(r, ChecksumError.Short), "under the TCP header"
+    let w = tcp_checksum_write(short, @a, @b)
+    assert wrote_error(w, ChecksumError.Short), "write refuses it too"
+    0
