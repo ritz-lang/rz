@@ -1,0 +1,248 @@
+# Harland netstack: IPv6 fragment reassembly (RFC 8200 §4.5, RFC 5722,
+# RFC 6946)
+#
+# A fixed table owns its storage: FRAG_SLOTS datagrams, each reassembled
+# into FRAG_MAX_DATAGRAM_BYTES, so the global memory cap is the table's
+# size and no allocator is involved. Time is a Clock trait, so a test runs
+# the sixty-second reassembly timer on a simulated clock.
+#
+# Fragments are keyed by (source, destination, identification). A fragment
+# that overlaps bytes already held drops the whole datagram (RFC 5722),
+# duplicates included. A non-final fragment's length must be a multiple of
+# eight. An atomic fragment (offset 0, more clear) is a whole datagram:
+# it is delivered without reassembly, and any pending set for the same key
+# is dropped (RFC 6946). The reassembly timer starts with the first
+# fragment and is not refreshed by later ones; frag_poll reports each
+# datagram it expires so the caller can answer Time Exceeded, code 1.
+#
+# Complete's bytes are a view into the table, valid until the next call
+# on the table; the caller parses or copies them immediately. For an
+# atomic fragment they view the caller's packet instead.
+
+import ritzlib.net_addr { Ipv6Addr }
+
+import netstack.ipv6 { FragmentHeader, FRAGMENT_OFFSET_UNIT }
+
+# RFC 8200 §4.5's reassembly timeout.
+pub const FRAG_TIMEOUT_MS: u64 = 60000
+
+# This table's own sizing: enough for a few concurrent datagrams at the
+# ring slot's capacity, and small enough to live in a static.
+pub const FRAG_SLOTS: i64 = 4
+pub const FRAG_MAX_DATAGRAM_BYTES: i64 = 1500
+pub const FRAG_MAX_TOTAL_BYTES: i64 = FRAG_SLOTS * FRAG_MAX_DATAGRAM_BYTES
+
+# Where the clock the timer reads comes from. netd passes the kernel's
+# monotonic milliseconds; a test passes a value it moves by hand.
+pub trait Clock
+    fn now_ms(self: @Self) -> u64
+
+# Which datagram a fragment belongs to.
+pub struct FragmentKey
+    src: Ipv6Addr
+    dst: Ipv6Addr
+    id: u32
+
+# One received fragment. `offset` is in bytes and `payload` is the bytes
+# after the fragment header; both come from a parsed FragmentHeader.
+pub struct Fragment
+    key: FragmentKey
+    offset: i64
+    more: bool
+    payload: [u8]
+
+impl Fragment
+    # Fold a parsed IPv6 fragment into a reassembly request.
+    pub fn new(key: FragmentKey, header: FragmentHeader, payload: [u8]) -> Fragment
+        Fragment { key: key, offset: header.offset, more: header.more, payload: payload }
+
+# Why a fragment was dropped. Every variant but NoSlots also frees the
+# pending set: a partly assembled datagram with a bad fragment is not
+# delivered.
+pub enum FragDrop
+    BadOffset                   # negative, or not a multiple of eight
+    NonFinalNotMultiple         # more-fragments set, length not 8-aligned
+    PastCap                     # past the per-datagram memory cap
+    Overlap                     # RFC 5722: overlaps bytes already held
+    Inconsistent                # a second last fragment names another length
+    NoSlots                     # every slot is in use
+
+# What one fragment did.
+pub enum FragResult
+    Complete([u8])              # the whole datagram; see the file header for its lifetime
+    Pending                     # stored, still missing bytes
+    Dropped(FragDrop)
+
+struct FragSlot
+    live: bool
+    key: FragmentKey
+    total: Option<i64>          # the last fragment's end, once it has arrived
+    have: i64                   # bytes copied
+    high: i64                   # highest offset + length seen
+    deadline: u64               # ms; the timer starts with the first fragment
+    covered: [FRAG_MAX_DATAGRAM_BYTES]u8
+    data: [FRAG_MAX_DATAGRAM_BYTES]u8
+
+# The fixed reassembly table. A zeroed `var` starts every slot free; call
+# init to make that explicit and to reuse a table after a run.
+pub struct FragmentTable
+    slots: [FRAG_SLOTS]FragSlot
+
+impl FragmentTable
+    # Free every slot and its coverage map.
+    pub fn init(self: @&FragmentTable)
+        for i in 0..FRAG_SLOTS
+            self.slots[i].live = false
+            self.slots[i].total = None
+            self.slots[i].have = 0
+            self.slots[i].high = 0
+            for b in 0..FRAG_MAX_DATAGRAM_BYTES
+                self.slots[i].covered[b] = 0
+
+    # The number of datagrams being reassembled.
+    pub fn pending(self: @FragmentTable) -> i64
+        var n: i64 = 0
+        for i in 0..FRAG_SLOTS
+            if self.slots[i].live
+                n += 1
+        n
+
+# Free every datagram whose timer has expired and write its key to `out`,
+# returning how many were written. A key past `out`'s length is freed but
+# not reported.
+pub fn frag_poll<C: Clock>(t: @&FragmentTable, clock: @C, out: [FragmentKey]) -> i64
+    var n: i64 = 0
+    loop
+        match expire(t, clock)
+            Some(key) =>
+                if n < out.len
+                    out[n] = key
+                    n += 1
+            None => break
+    n
+
+# Add one fragment and say what that made of the datagram. A free function
+# because Ritz has no method generics and Clock is its type parameter.
+pub fn frag_insert<C: Clock>(t: @&FragmentTable, clock: @C, frag: Fragment) -> FragResult
+    # Expiring here bounds the table; frag_poll is the path that reports a
+    # timeout, so these keys are deliberately ignored.
+    loop
+        match expire(t, clock)
+            Some(_) => pass
+            None => break
+    let now: u64 = clock.now_ms()
+    if frag.offset < 0 or frag.offset % FRAGMENT_OFFSET_UNIT != 0
+        return drop_frag(t, frag.key, FragDrop.BadOffset)
+    if frag.offset > FRAG_MAX_DATAGRAM_BYTES
+        return drop_frag(t, frag.key, FragDrop.PastCap)
+    if frag.payload.len > FRAG_MAX_DATAGRAM_BYTES - frag.offset
+        return drop_frag(t, frag.key, FragDrop.PastCap)
+    if frag.more and frag.payload.len % FRAGMENT_OFFSET_UNIT != 0
+        return drop_frag(t, frag.key, FragDrop.NonFinalNotMultiple)
+    let end: i64 = frag.offset + frag.payload.len
+    # An atomic fragment is a whole datagram (RFC 6946); any pending set
+    # for the same key is stale.
+    if frag.offset == 0 and not frag.more
+        drop_key(t, frag.key)
+        return FragResult.Complete(frag.payload)
+
+    var idx: i64 = 0 - 1
+    match find_slot(t, frag.key)
+        Some(i) => idx = i
+        None =>
+            match free_slot(t)
+                Some(i) =>
+                    open_slot(t, i, frag, now + FRAG_TIMEOUT_MS)
+                    idx = i
+                None =>
+                    return FragResult.Dropped(FragDrop.NoSlots)
+
+    if not frag.more
+        match t.slots[idx].total
+            Some(total) =>
+                if total != end
+                    t.slots[idx].live = false
+                    return FragResult.Dropped(FragDrop.Inconsistent)
+            None => pass
+        if t.slots[idx].high > end
+            t.slots[idx].live = false
+            return FragResult.Dropped(FragDrop.Overlap)
+        t.slots[idx].total = Some(end)
+    else
+        match t.slots[idx].total
+            Some(total) =>
+                if end > total
+                    t.slots[idx].live = false
+                    return FragResult.Dropped(FragDrop.Overlap)
+            None => pass
+
+    # Overlap is checked for the whole range before a byte is copied, so a
+    # rejected fragment leaves the set as it was -- then the set is freed.
+    for i in 0..frag.payload.len
+        if t.slots[idx].covered[frag.offset + i] != 0
+            t.slots[idx].live = false
+            return FragResult.Dropped(FragDrop.Overlap)
+    for i in 0..frag.payload.len
+        t.slots[idx].covered[frag.offset + i] = 1
+        t.slots[idx].data[frag.offset + i] = frag.payload[i]
+    t.slots[idx].have += frag.payload.len
+    if end > t.slots[idx].high
+        t.slots[idx].high = end
+
+    match t.slots[idx].total
+        Some(total) =>
+            if t.slots[idx].have == total
+                t.slots[idx].live = false
+                let data: [u8] = @t.slots[idx].data
+                return FragResult.Complete(data[0..total])
+        None => pass
+    FragResult.Pending
+
+fn find_slot(t: @FragmentTable, key: FragmentKey) -> Option<i64>
+    for i in 0..FRAG_SLOTS
+        if not t.slots[i].live
+            continue
+        if t.slots[i].key.id != key.id
+            continue
+        if not t.slots[i].key.src.equals(@key.src)
+            continue
+        if t.slots[i].key.dst.equals(@key.dst)
+            return Some(i)
+    None
+
+fn free_slot(t: @FragmentTable) -> Option<i64>
+    for i in 0..FRAG_SLOTS
+        if not t.slots[i].live
+            return Some(i)
+    None
+
+# Drop any pending set for `key` and report why this fragment ended it.
+fn drop_frag(t: @&FragmentTable, key: FragmentKey, reason: FragDrop) -> FragResult
+    drop_key(t, key)
+    FragResult.Dropped(reason)
+
+fn drop_key(t: @&FragmentTable, key: FragmentKey)
+    match find_slot(t, key)
+        Some(i) => t.slots[i].live = false
+        None => pass
+
+fn open_slot(t: @&FragmentTable, i: i64, frag: Fragment, deadline: u64)
+    t.slots[i].live = true
+    t.slots[i].key = frag.key
+    t.slots[i].total = None
+    t.slots[i].have = 0
+    t.slots[i].high = 0
+    t.slots[i].deadline = deadline
+    for b in 0..FRAG_MAX_DATAGRAM_BYTES
+        t.slots[i].covered[b] = 0
+
+# Free the first datagram whose timer has expired, or None. frag_poll calls
+# it until None, so every expired slot is freed even if `out` is full.
+fn expire<C: Clock>(t: @&FragmentTable, clock: @C) -> Option<FragmentKey>
+    let now: u64 = clock.now_ms()
+    for i in 0..FRAG_SLOTS
+        if t.slots[i].live and now >= t.slots[i].deadline
+            let key: FragmentKey = t.slots[i].key
+            t.slots[i].live = false
+            return Some(key)
+    None

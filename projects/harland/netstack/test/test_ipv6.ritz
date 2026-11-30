@@ -1,0 +1,557 @@
+# Harland netstack: IPv6 fixed header, extension-header walk and option
+# TLVs (RFC 8200 §4)
+#
+# Every length and every cut is exercised: the fixed header at each byte
+# boundary, the chain at each byte boundary, each extension header's order
+# and length rules, each option type's action bits, and the errors that a
+# later ICMPv6 card turns into Parameter Problem (pointer and code).
+
+import ritzlib.net_addr { Ipv6Addr }
+
+import netstack.bytes { be16_get, be16_put, be32_put }
+import netstack.ipv6 {
+    NextHeader, Ipv6Header, Ipv6Error, Ipv6ErrorKind, Ipv6Packet, Ipv6Chain,
+    Ipv6BuildError, FragmentHeader,
+    IPV6_HEADER_LEN, IPV6_DEFAULT_HOP_LIMIT, IPV6_PAYLOAD_MAX,
+    IPV6_CHAIN_MAX_HEADERS, IPV6_CHAIN_MAX_BYTES, FRAGMENT_HEADER_LEN,
+    OPTION_PAD1, OPTION_PADN,
+    PARAM_PROBLEM_ERRONEOUS_HEADER, PARAM_PROBLEM_UNRECOGNIZED_NEXT_HEADER,
+    PARAM_PROBLEM_UNRECOGNIZED_OPTION,
+    ipv6_parse, ipv6_chain, ipv6_header_write
+}
+
+var g_buf: [4096]u8
+
+fn src_addr() -> Ipv6Addr
+    Ipv6Addr.from_segments([0x2001, 0x0DB8, 0, 0, 0, 0, 0, 1])
+
+fn dst_addr() -> Ipv6Addr
+    Ipv6Addr.from_segments([0x2001, 0x0DB8, 0, 0, 0, 0, 0, 2])
+
+fn mcast_addr() -> Ipv6Addr
+    Ipv6Addr.from_segments([0xFF02, 0, 0, 0, 0, 0, 0, 1])
+
+fn write_addr(at: i64, a: Ipv6Addr)
+    let b: [16]u8 = a.to_bytes()
+    for i in 0..16
+        g_buf[at + i] = b[i]
+
+# A fixed header with `payload_len` bytes of 0xAA body at offset 40.
+fn packet_to(next: u8, payload_len: i64, dst: Ipv6Addr) -> i64
+    let total: i64 = IPV6_HEADER_LEN + payload_len
+    for i in 0..total
+        g_buf[i] = 0
+    g_buf[0] = 0x60
+    be16_put(@g_buf, 4, payload_len as u16)
+    g_buf[6] = next
+    g_buf[7] = IPV6_DEFAULT_HOP_LIMIT
+    write_addr(8, src_addr())
+    write_addr(24, dst)
+    for i in 0..payload_len
+        g_buf[IPV6_HEADER_LEN + i] = 0xAA
+    total
+
+fn packet(next: u8, payload_len: i64) -> i64
+    packet_to(next, payload_len, dst_addr())
+
+# An 8-octet extension header at `at` whose length field says `units`.
+fn put_ext(at: i64, next: u8, units: u8)
+    g_buf[at] = next
+    g_buf[at + 1] = units
+    let total: i64 = (units as i64 + 1) * 8
+    for i in 2..total
+        g_buf[at + i] = 0
+
+# An AH at `at`: its length is (words + 2) * 4 bytes.
+fn put_ah(at: i64, next: u8, words: u8)
+    g_buf[at] = next
+    g_buf[at + 1] = words
+    let total: i64 = (words as i64 + 2) * 4
+    for i in 2..total
+        g_buf[at + i] = 0
+
+[[test_helper]]
+fn header_dropped(r: Result<Ipv6Header, Ipv6Error>, kind: Ipv6ErrorKind) -> Ipv6Error
+    match r
+        Err(e) =>
+            assert e.kind == kind, "wrong header drop kind"
+            e
+        Ok(_) =>
+            assert false, "expected a header drop"
+            Ipv6Error { kind: Ipv6ErrorKind.Short, pointer: 0, code: 0 }
+
+[[test_helper]]
+fn chain_dropped(r: Result<Ipv6Packet, Ipv6Error>, kind: Ipv6ErrorKind) -> Ipv6Error
+    match r
+        Err(e) =>
+            assert e.kind == kind, "wrong chain drop kind"
+            e
+        Ok(_) =>
+            assert false, "expected a chain drop"
+            Ipv6Error { kind: Ipv6ErrorKind.Short, pointer: 0, code: 0 }
+
+[[test_helper]]
+fn too_big(r: Result<i64, Ipv6BuildError>) -> bool
+    match r
+        Err(e) => e == Ipv6BuildError.TooBig
+        Ok(_) => false
+
+# ---------------------------------------------------------------------------
+# Fixed header
+# ---------------------------------------------------------------------------
+
+[[test]]
+fn test_parse_reads_the_fixed_header() -> i32
+    let n = packet(NextHeader.Udp as u8, 8)
+    let all: [u8] = @g_buf
+    match ipv6_parse(all[0..n])
+        Ok(h) =>
+            assert h.next == NextHeader.Udp, "next header"
+            assert h.hop_limit == IPV6_DEFAULT_HOP_LIMIT, "hop limit"
+            assert h.payload.len == 8, "payload length bounds the payload"
+            assert h.src.equals(@src_addr()), "source address"
+            assert h.dst.equals(@dst_addr()), "destination address"
+        Err(_) =>
+            assert false, "a textbook header parses"
+    # Bytes past the payload length are padding, not payload.
+    match ipv6_parse(all[0..(n + 4)])
+        Ok(h) =>
+            assert h.payload.len == 8, "the payload length, not the frame, ends it"
+        Err(_) =>
+            assert false, "trailing padding is ignored"
+    0
+
+[[test]]
+fn test_parse_rejects_a_non_six_version() -> i32
+    let n = packet(NextHeader.Udp as u8, 8)
+    g_buf[0] = 0x50
+    let all: [u8] = @g_buf
+    let e = header_dropped(ipv6_parse(all[0..n]), Ipv6ErrorKind.Version)
+    assert e.pointer == 0, "the version field"
+    assert not e.parameter_problem(), "a non-IPv6 version is not answered"
+    g_buf[0] = 0x60
+    match ipv6_parse(all[0..n])
+        Ok(_) => 0
+        Err(_) => 1
+
+[[test]]
+fn test_parse_truncated_at_every_length() -> i32
+    let n = packet(NextHeader.Udp as u8, 8)
+    let all: [u8] = @g_buf
+    for cut in 0..IPV6_HEADER_LEN
+        let e = header_dropped(ipv6_parse(all[0..cut]), Ipv6ErrorKind.Short)
+        assert not e.parameter_problem(), "a short header is not answered"
+    for cut in IPV6_HEADER_LEN..n
+        header_dropped(ipv6_parse(all[0..cut]), Ipv6ErrorKind.PayloadLength)
+    match ipv6_parse(all[0..n])
+        Ok(h) =>
+            assert h.payload.len == 8, "the whole packet parses"
+        Err(_) =>
+            assert false, "the whole packet parses"
+    0
+
+[[test]]
+fn test_parse_payload_length_past_the_frame() -> i32
+    let n = packet(NextHeader.Udp as u8, 8)
+    be16_put(@g_buf, 4, 9)
+    let all: [u8] = @g_buf
+    let e = header_dropped(ipv6_parse(all[0..n]), Ipv6ErrorKind.PayloadLength)
+    assert e.pointer == 4, "the payload length field"
+    assert e.code == PARAM_PROBLEM_ERRONEOUS_HEADER, "parameter problem code"
+    assert e.parameter_problem(), "an inconsistent length is answered"
+    be16_put(@g_buf, 4, 7)
+    match ipv6_parse(all[0..n])
+        Ok(h) =>
+            assert h.payload.len == 7, "a short payload length parses"
+        Err(_) =>
+            assert false, "a short payload length parses"
+    0
+
+[[test]]
+fn test_parse_unrecognized_next_header() -> i32
+    let n = packet(132, 8)                 # 132 is SCTP, not recognized
+    let all: [u8] = @g_buf
+    let e = header_dropped(ipv6_parse(all[0..n]), Ipv6ErrorKind.UnrecognizedNextHeader)
+    assert e.pointer == 6, "the next header field"
+    assert e.code == PARAM_PROBLEM_UNRECOGNIZED_NEXT_HEADER, "parameter problem code 1"
+    assert e.parameter_problem(), "an unrecognized next header is answered"
+    0
+
+[[test]]
+fn test_header_write_round_trip() -> i32
+    var buf: [64]u8
+    for i in 0..64
+        buf[i] = 0
+    match ipv6_header_write(@buf, src_addr(), dst_addr(), NextHeader.Udp, 64, 8)
+        Ok(total) =>
+            assert total == IPV6_HEADER_LEN + 8, "total length"
+            assert buf[0] == 0x60, "version 6, zero traffic class and flow label"
+            assert be16_get(@buf, 4) == 8, "payload length"
+            assert buf[6] == NextHeader.Udp as u8, "next header"
+            assert buf[7] == 64, "hop limit"
+            let all: [u8] = @buf
+            match ipv6_parse(all[0..total])
+                Ok(h) =>
+                    assert h.src.equals(@src_addr()), "source round trips"
+                    assert h.dst.equals(@dst_addr()), "destination round trips"
+                    assert h.payload.len == 8, "payload round trips"
+                Err(_) =>
+                    assert false, "the written header parses"
+        Err(_) =>
+            assert false, "the header fits"
+    0
+
+[[test]]
+fn test_header_write_refuses_oversize() -> i32
+    var buf: [64]u8
+    for i in 0..64
+        buf[i] = 0
+    assert too_big(ipv6_header_write(
+        @buf, src_addr(), dst_addr(), NextHeader.Udp, 64, 0 - 1)), "a negative body"
+    assert too_big(ipv6_header_write(
+        @buf, src_addr(), dst_addr(), NextHeader.Udp, 64, IPV6_PAYLOAD_MAX + 1)), "over 65535"
+    var small: [47]u8
+    for i in 0..47
+        small[i] = 0
+    assert too_big(ipv6_header_write(
+        @small, src_addr(), dst_addr(), NextHeader.Udp, 64, 8)), "past the buffer"
+    match ipv6_header_write(@buf, src_addr(), dst_addr(), NextHeader.Udp, 64, 0)
+        Ok(total) =>
+            assert total == IPV6_HEADER_LEN, "an empty payload fits"
+        Err(_) =>
+            assert false, "an empty payload fits"
+    0
+
+# ---------------------------------------------------------------------------
+# Extension-header walk
+# ---------------------------------------------------------------------------
+
+[[test]]
+fn test_chain_stops_at_udp() -> i32
+    let n = packet(NextHeader.Udp as u8, 8)
+    let all: [u8] = @g_buf
+    match ipv6_chain(all[0..n])
+        Ok(p) =>
+            assert p.hop_limit == IPV6_DEFAULT_HOP_LIMIT, "hop limit"
+            match p.chain
+                Upper(next, body) =>
+                    assert next == NextHeader.Udp, "upper-layer protocol"
+                    assert body.len == 8, "the whole body"
+                    assert body[0] == 0xAA, "the body's bytes"
+                Fragment(_, _) =>
+                    assert false, "not fragmented"
+                Esp(_) =>
+                    assert false, "not encrypted"
+                NoNext =>
+                    assert false, "a next header is present"
+        Err(_) =>
+            assert false, "a UDP packet walks"
+    0
+
+[[test]]
+fn test_hop_by_hop_must_be_first() -> i32
+    let n = packet(NextHeader.DestinationOptions as u8, 16)
+    put_ext(40, NextHeader.HopByHop as u8, 0)
+    put_ext(48, NextHeader.Udp as u8, 0)
+    let all: [u8] = @g_buf
+    let e = chain_dropped(ipv6_chain(all[0..n]), Ipv6ErrorKind.ExtensionOrder)
+    assert e.pointer == 48, "the misplaced hop-by-hop header"
+    0
+
+[[test]]
+fn test_hop_by_hop_options_are_skipped() -> i32
+    let n = packet(NextHeader.HopByHop as u8, 16)
+    put_ext(40, NextHeader.Udp as u8, 0)
+    g_buf[42] = OPTION_PAD1
+    g_buf[43] = OPTION_PADN
+    g_buf[44] = 1
+    g_buf[45] = 0
+    g_buf[46] = 0x1E                 # unknown option, action 00: skip
+    g_buf[47] = 0
+    g_buf[48] = 0xBB                 # first upper-layer byte
+    let all: [u8] = @g_buf
+    match ipv6_chain(all[0..n])
+        Ok(p) =>
+            match p.chain
+                Upper(next, body) =>
+                    assert next == NextHeader.Udp, "the chain continues"
+                    assert body.len == 8, "eight bytes after the chain"
+                    assert body[0] == 0xBB, "the upper-layer byte"
+                Fragment(_, _) =>
+                    assert false, "not fragmented"
+                Esp(_) =>
+                    assert false, "not encrypted"
+                NoNext =>
+                    assert false, "a next header follows"
+        Err(_) =>
+            assert false, "padding and a skip option walk"
+    0
+
+# One 8-byte hop-by-hop header holding a single zero-length option of `kind`.
+fn packet_hbh_option(kind: u8, dst: Ipv6Addr) -> i64
+    let n = packet_to(NextHeader.HopByHop as u8, 16, dst)
+    put_ext(40, NextHeader.Udp as u8, 0)
+    g_buf[42] = kind
+    g_buf[43] = 0
+    n
+
+[[test]]
+fn test_unknown_option_action_bits() -> i32
+    var all: [u8] = @g_buf
+    # 01: discard silently.
+    let n_discard = packet_hbh_option(0x5E, dst_addr())
+    let e_discard = chain_dropped(ipv6_chain(all[0..n_discard]), Ipv6ErrorKind.OptionDiscard)
+    assert e_discard.pointer == 42, "the option type byte"
+    assert not e_discard.parameter_problem(), "01 is answered with nothing"
+    # 10: discard and send Parameter Problem, code 2.
+    let n_pp = packet_hbh_option(0x9E, dst_addr())
+    let e_pp = chain_dropped(ipv6_chain(all[0..n_pp]), Ipv6ErrorKind.UnrecognizedOption)
+    assert e_pp.pointer == 42, "the option type byte"
+    assert e_pp.code == PARAM_PROBLEM_UNRECOGNIZED_OPTION, "parameter problem code 2"
+    assert e_pp.parameter_problem(), "10 is answered"
+    # 11 on a unicast destination is answered like 10.
+    let n_uni = packet_hbh_option(0xDE, dst_addr())
+    let e_uni = chain_dropped(ipv6_chain(all[0..n_uni]), Ipv6ErrorKind.UnrecognizedOption)
+    assert e_uni.pointer == 42, "the option type byte"
+    # 11 on a multicast destination is discarded silently.
+    let n_mcast = packet_hbh_option(0xDE, mcast_addr())
+    match ipv6_chain(all[0..n_mcast])
+        Ok(p) =>
+            match p.chain
+                Upper(next, _) =>
+                    assert next == NextHeader.Udp, "multicast 11 is skipped"
+                Fragment(_, _) =>
+                    assert false, "not fragmented"
+                Esp(_) =>
+                    assert false, "not encrypted"
+                NoNext =>
+                    assert false, "a next header follows"
+        Err(_) =>
+            assert false, "multicast 11 is skipped"
+    0
+
+[[test]]
+fn test_option_length_past_the_header() -> i32
+    let n = packet(NextHeader.HopByHop as u8, 16)
+    put_ext(40, NextHeader.Udp as u8, 0)
+    g_buf[42] = 0x1E
+    g_buf[43] = 10                   # only four option bytes remain
+    let all: [u8] = @g_buf
+    let e = chain_dropped(ipv6_chain(all[0..n]), Ipv6ErrorKind.OptionLength)
+    assert e.pointer == 42, "the option type byte"
+    0
+
+[[test]]
+fn test_routing_type_zero_is_rejected() -> i32
+    let n = packet(NextHeader.Routing as u8, 16)
+    put_ext(40, NextHeader.Udp as u8, 0)
+    g_buf[42] = 0                    # routing type 0, deprecated by RFC 5095
+    let all: [u8] = @g_buf
+    let e = chain_dropped(ipv6_chain(all[0..n]), Ipv6ErrorKind.RoutingTypeZero)
+    assert e.pointer == 42, "the routing type field"
+    assert e.code == PARAM_PROBLEM_ERRONEOUS_HEADER, "parameter problem code 0"
+    assert e.parameter_problem(), "type 0 is answered"
+    0
+
+[[test]]
+fn test_routing_segments_left_rules() -> i32
+    let n = packet(NextHeader.Routing as u8, 16)
+    put_ext(40, NextHeader.Udp as u8, 0)
+    g_buf[42] = 2                    # a non-zero type is recognised, not interpreted
+    g_buf[43] = 1                    # still in transit
+    let all: [u8] = @g_buf
+    let e = chain_dropped(ipv6_chain(all[0..n]), Ipv6ErrorKind.RoutingNotFinal)
+    assert e.pointer == 43, "the segments-left field"
+    assert not e.parameter_problem(), "a packet still in transit is not answered"
+    g_buf[43] = 0
+    match ipv6_chain(all[0..n])
+        Ok(p) =>
+            match p.chain
+                Upper(next, _) =>
+                    assert next == NextHeader.Udp, "the final destination walks"
+                Fragment(_, _) =>
+                    assert false, "not fragmented"
+                Esp(_) =>
+                    assert false, "not encrypted"
+                NoNext =>
+                    assert false, "a next header follows"
+        Err(_) =>
+            assert false, "a routing header at its end walks"
+    0
+
+[[test]]
+fn test_fragment_header_is_parsed() -> i32
+    let n = packet(NextHeader.Fragment as u8, 16)
+    g_buf[40] = NextHeader.Udp as u8
+    g_buf[41] = 0
+    be16_put(@g_buf, 42, (5 << 3) | 1)   # offset 5 * 8, more fragments
+    be32_put(@g_buf, 44, 0xDEADBEEF)
+    g_buf[48] = 0xCC
+    let all: [u8] = @g_buf
+    match ipv6_chain(all[0..n])
+        Ok(p) =>
+            match p.chain
+                Fragment(h, data) =>
+                    assert h.next == NextHeader.Udp, "the fragment's next header"
+                    assert h.offset == 40, "the fragment offset in bytes"
+                    assert h.more, "the more-fragments flag"
+                    assert h.id == 0xDEADBEEF, "the identification"
+                    assert data.len == 8, "the bytes after the fragment header"
+                    assert data[0] == 0xCC, "the fragment's first byte"
+                Upper(_, _) =>
+                    assert false, "not a complete packet"
+                Esp(_) =>
+                    assert false, "not encrypted"
+                NoNext =>
+                    assert false, "a next header follows"
+        Err(_) =>
+            assert false, "a fragment header walks"
+    assert n == 56, "packet length"
+    0
+
+[[test]]
+fn test_fragment_reserved_bits_are_rejected() -> i32
+    let n = packet(NextHeader.Fragment as u8, 16)
+    g_buf[40] = NextHeader.Udp as u8
+    g_buf[41] = 1                    # the reserved byte
+    let all: [u8] = @g_buf
+    let e = chain_dropped(ipv6_chain(all[0..n]), Ipv6ErrorKind.FragmentHeader)
+    assert e.pointer == 41, "the reserved byte"
+    g_buf[41] = 0
+    be16_put(@g_buf, 42, 0x0002)     # a reserved bit in the offset word
+    chain_dropped(ipv6_chain(all[0..n]), Ipv6ErrorKind.FragmentHeader)
+    be16_put(@g_buf, 42, 0)
+    match ipv6_chain(all[0..n])
+        Ok(_) => 0
+        Err(_) => 1
+
+[[test]]
+fn test_ah_esp_and_no_next_header_are_recognised() -> i32
+    var all: [u8] = @g_buf
+    # AH: a 12-byte header, then the upper layer.
+    let n_ah = packet(NextHeader.Ah as u8, 16)
+    put_ah(40, NextHeader.Udp as u8, 1)
+    match ipv6_chain(all[0..n_ah])
+        Ok(p) =>
+            match p.chain
+                Upper(next, body) =>
+                    assert next == NextHeader.Udp, "AH is skipped"
+                    assert body.len == 4, "four bytes after the AH"
+                Fragment(_, _) =>
+                    assert false, "not fragmented"
+                Esp(_) =>
+                    assert false, "not encrypted"
+                NoNext =>
+                    assert false, "a next header follows"
+        Err(_) =>
+            assert false, "AH walks"
+    # ESP: nothing after it is parseable.
+    let n_esp = packet(NextHeader.Esp as u8, 8)
+    match ipv6_chain(all[0..n_esp])
+        Ok(p) =>
+            match p.chain
+                Esp(body) =>
+                    assert body.len == 8, "the encrypted bytes"
+                Upper(_, _) =>
+                    assert false, "ESP stops the chain"
+                Fragment(_, _) =>
+                    assert false, "not fragmented"
+                NoNext =>
+                    assert false, "not no-next-header"
+        Err(_) =>
+            assert false, "ESP is recognised"
+    # No Next Header: the chain ends.
+    let n_none = packet(NextHeader.NoNext as u8, 0)
+    match ipv6_chain(all[0..n_none])
+        Ok(p) =>
+            match p.chain
+                NoNext => pass
+                Upper(_, _) =>
+                    assert false, "nothing follows"
+                Fragment(_, _) =>
+                    assert false, "not fragmented"
+                Esp(_) =>
+                    assert false, "not encrypted"
+        Err(_) =>
+            assert false, "no-next-header is recognised"
+    0
+
+[[test]]
+fn test_chain_length_cap() -> i32
+    let headers: i64 = IPV6_CHAIN_MAX_HEADERS + 1
+    let n = packet(NextHeader.DestinationOptions as u8, headers * 8)
+    for k in 0..headers
+        let next: u8 = match k == headers - 1
+            true => NextHeader.Udp as u8
+            false => NextHeader.DestinationOptions as u8
+        put_ext(40 + k * 8, next, 0)
+    let all: [u8] = @g_buf
+    let e = chain_dropped(ipv6_chain(all[0..n]), Ipv6ErrorKind.ChainLength)
+    assert e.pointer == 40 + IPV6_CHAIN_MAX_HEADERS * 8, "the header past the cap"
+    assert not e.parameter_problem(), "a resource cap is not answered"
+    0
+
+[[test]]
+fn test_chain_byte_cap() -> i32
+    let n = packet(NextHeader.DestinationOptions as u8, 2048)
+    put_ext(40, NextHeader.Udp as u8, 255)   # 2048 bytes of header
+    let all: [u8] = @g_buf
+    let e = chain_dropped(ipv6_chain(all[0..n]), Ipv6ErrorKind.ChainBytes)
+    assert e.pointer == 40, "the oversized header"
+    assert not e.parameter_problem(), "a resource cap is not answered"
+    assert IPV6_CHAIN_MAX_BYTES < 2048, "the cap is real"
+    0
+
+[[test]]
+fn test_chain_truncated_at_every_length() -> i32
+    # fixed header, an 8-byte hop-by-hop, an 8-byte destination-options,
+    # and no upper-layer bytes: the complete packet is 56 bytes.
+    let full: i64 = 56
+    let built = packet(NextHeader.HopByHop as u8, 16)
+    put_ext(40, NextHeader.DestinationOptions as u8, 0)
+    put_ext(48, NextHeader.Udp as u8, 0)
+    let all: [u8] = @g_buf
+    for cut in 0..IPV6_HEADER_LEN
+        header_dropped(ipv6_parse(all[0..cut]), Ipv6ErrorKind.Short)
+    for cut in IPV6_HEADER_LEN..full
+        be16_put(@g_buf, 4, (cut - IPV6_HEADER_LEN) as u16)
+        match ipv6_chain(all[0..cut])
+            Ok(_) =>
+                assert false, "a truncated chain is rejected"
+            Err(_) => pass
+    be16_put(@g_buf, 4, (full - IPV6_HEADER_LEN) as u16)
+    match ipv6_chain(all[0..full])
+        Ok(p) =>
+            match p.chain
+                Upper(next, body) =>
+                    assert next == NextHeader.Udp, "the completed chain"
+                    assert body.len == 0, "no upper-layer bytes"
+                Fragment(_, _) =>
+                    assert false, "not fragmented"
+                Esp(_) =>
+                    assert false, "not encrypted"
+                NoNext =>
+                    assert false, "a next header follows"
+        Err(_) =>
+            assert false, "the complete chain walks"
+    assert built == full, "the fixture is 56 bytes"
+    0
+
+[[test]]
+fn test_chain_unrecognized_next_after_extension() -> i32
+    let n = packet(NextHeader.HopByHop as u8, 16)
+    put_ext(40, 132, 0)              # the hop-by-hop header's next header
+    let all: [u8] = @g_buf
+    let e = chain_dropped(ipv6_chain(all[0..n]), Ipv6ErrorKind.UnrecognizedNextHeader)
+    assert e.pointer == 40, "the extension's next-header byte"
+    assert e.code == PARAM_PROBLEM_UNRECOGNIZED_NEXT_HEADER, "parameter problem code 1"
+    0
+
+[[test]]
+fn test_extension_length_past_the_payload() -> i32
+    let n = packet(NextHeader.HopByHop as u8, 8)
+    put_ext(40, NextHeader.Udp as u8, 1)   # claims 16 bytes, 8 present
+    let all: [u8] = @g_buf
+    let e = chain_dropped(ipv6_chain(all[0..n]), Ipv6ErrorKind.ExtensionLength)
+    assert e.pointer == 41, "the header length field"
+    0
