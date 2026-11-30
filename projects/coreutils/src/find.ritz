@@ -1,0 +1,250 @@
+# find: walk a tree and print the paths an expression selects.
+#
+# The start path defaults to `.` when the first argument is an expression
+# (`-...`, `(`, `!`). The walk is preorder. Children are sorted by name, so
+# the listing is stable. `.` and `..` are not visited again. A directory is
+# descended even when it itself is not selected. Symbolic links are not
+# descended and are neither `-type f` nor `-type d`.
+#
+# `-name` matches a shell glob against the base name (`*`, `?`, `[...]`,
+# `**`, via ritzlib.glob). `-type` is `f` or `d`. Primaries combine with
+# implicit and, `-a`/`-and`, `-o`/`-or`, and `!`/`-not`. `or` binds looser
+# than `and`, and `not` binds tighter than both. Parentheses group.
+#
+# Exit 0 when the walk finishes, 1 when the start path is missing or a
+# directory cannot be read, 2 when the expression is not valid.
+
+import ritzlib.cmp { Ordering }
+import ritzlib.fs { DirIter, dir_open, is_dir, is_file, path_basename, path_exists, path_join }
+import ritzlib.glob { glob_match }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.sort { sort_by }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import coreutils.tool { EXIT_FAIL, EXIT_OK, EXIT_USAGE, ToolOutput }
+
+# One primary or operator in the expression arena. A child is its index
+# in `Expr.nodes`.
+enum Node
+    Name(StrView)               # the glob, a view of the argument
+    File
+    Dir
+    Not(i64)
+    And(i64, i64)
+    Or(i64, i64)
+
+struct Expr
+    nodes: Vec<Node>
+    root: Option<i64>           # None selects every path
+
+# Why an expression does not parse. The views borrow the arguments.
+enum FindError
+    EndsEarly
+    Unknown(StrView)
+    BadType(StrView)
+    Unclosed
+    Extra(StrView)
+
+impl FindError
+    fn describe(self: FindError) -> String
+        var out: String = string_new()
+        match self
+            EndsEarly => format_into(@&out, "find: expression ends early\n")
+            Unknown(tok) => format_into(@&out, "find: unknown {tok}\n")
+            BadType(tok) => format_into(@&out, "find: unknown type {tok}\n")
+            Unclosed => format_into(@&out, "find: unclosed (\n")
+            Extra(tok) => format_into(@&out, "find: extra {tok}\n")
+        out
+
+struct Parsed
+    start: StrView
+    expr: Expr
+
+# A copied directory name, as a span of the name buffer. Sorting these does
+# not copy a String.
+struct NameSpan
+    at: i64
+    n: i64
+
+fn expr_new() -> Expr
+    Expr { nodes: vec_new<Node>(), root: None }
+
+fn push_node(expr: @&Expr, node: Node) -> i64
+    let id: i64 = expr.nodes.len()
+    expr.nodes.push(node)
+    id
+
+fn parse_primary(expr: @&Expr, args: Span<StrView>, at: i64) -> Result<(i64, i64), FindError>
+    if at >= args.len
+        return Err(FindError.EndsEarly)
+    let tok: StrView = args[at]
+    if tok.eq("(")
+        let inner: (i64, i64) = parse_or(expr, args, at + 1)?
+        let (id, next) = inner
+        if next >= args.len or not args[next].eq(")")
+            return Err(FindError.Unclosed)
+        return Ok((id, next + 1))
+    if tok.eq("-name")
+        if at + 1 >= args.len
+            return Err(FindError.EndsEarly)
+        let named: i64 = push_node(expr, Node.Name(args[at + 1]))
+        return Ok((named, at + 2))
+    if tok.eq("-type")
+        if at + 1 >= args.len
+            return Err(FindError.EndsEarly)
+        let kind: StrView = args[at + 1]
+        if kind.eq("f")
+            let file_id: i64 = push_node(expr, Node.File)
+            return Ok((file_id, at + 2))
+        if kind.eq("d")
+            let dir_id: i64 = push_node(expr, Node.Dir)
+            return Ok((dir_id, at + 2))
+        return Err(FindError.BadType(kind))
+    Err(FindError.Unknown(tok))
+
+fn parse_not(expr: @&Expr, args: Span<StrView>, at: i64) -> Result<(i64, i64), FindError>
+    if at < args.len and (args[at].eq("!") or args[at].eq("-not"))
+        let inner: (i64, i64) = parse_not(expr, args, at + 1)?
+        let (id, next) = inner
+        let wrapped: i64 = push_node(expr, Node.Not(id))
+        return Ok((wrapped, next))
+    parse_primary(expr, args, at)
+
+fn parse_and(expr: @&Expr, args: Span<StrView>, at: i64) -> Result<(i64, i64), FindError>
+    let first: (i64, i64) = parse_not(expr, args, at)?
+    let (id0, next0) = first
+    var left: i64 = id0
+    var i: i64 = next0
+    loop
+        if i >= args.len
+            break
+        let tok: StrView = args[i]
+        if tok.eq("-o") or tok.eq("-or") or tok.eq(")")
+            break
+        var from: i64 = i
+        if tok.eq("-a") or tok.eq("-and")
+            from = i + 1
+        let rest: (i64, i64) = parse_not(expr, args, from)?
+        let (right, after) = rest
+        left = push_node(expr, Node.And(left, right))
+        i = after
+    Ok((left, i))
+
+fn parse_or(expr: @&Expr, args: Span<StrView>, at: i64) -> Result<(i64, i64), FindError>
+    let first: (i64, i64) = parse_and(expr, args, at)?
+    let (id0, next0) = first
+    var left: i64 = id0
+    var i: i64 = next0
+    loop
+        if i >= args.len
+            break
+        let tok: StrView = args[i]
+        if not (tok.eq("-o") or tok.eq("-or"))
+            break
+        let rest: (i64, i64) = parse_and(expr, args, i + 1)?
+        let (right, after) = rest
+        left = push_node(expr, Node.Or(left, right))
+        i = after
+    Ok((left, i))
+
+fn parse_find(args: Span<StrView>) -> Result<Parsed, FindError>
+    var expr: Expr = expr_new()
+    var start: StrView = "."
+    var at: i64 = 1
+    if args.len > 1
+        let first: StrView = args[1]
+        if not (first.starts_with("-") or first.eq("(") or first.eq("!"))
+            start = first
+            at = 2
+    if at >= args.len
+        return Ok(Parsed { start: start, expr: expr })
+    let parsed: (i64, i64) = parse_or(@&expr, args, at)?
+    let (root, next) = parsed
+    if next < args.len
+        return Err(FindError.Extra(args[next]))
+    expr.root = Some(root)
+    Ok(Parsed { start: start, expr: expr })
+
+fn node_matches(expr: @Expr, id: i64, path: StrView) -> bool
+    match expr.nodes.get(id)
+        Name(glob) => glob_match(glob, path_basename(path))
+        File => is_file(path)
+        Dir => is_dir(path)
+        Not(inner) => not node_matches(expr, inner, path)
+        And(left, right) => node_matches(expr, left, path) and node_matches(expr, right, path)
+        Or(left, right) => node_matches(expr, left, path) or node_matches(expr, right, path)
+
+# Whether the expression selects `path`. No expression selects everything.
+fn selects(expr: @Expr, path: StrView) -> bool
+    match expr.root
+        Some(id) => node_matches(expr, id, path)
+        None => true
+
+fn cmp_names(bytes: @&String, a: @NameSpan, b: @NameSpan) -> Ordering
+    let text: StrView = bytes.as_view()
+    let left: StrView = text.slice(a.at, a.at + a.n)
+    let right: StrView = text.slice(b.at, b.at + b.n)
+    left.cmp(right)
+
+fn collect_names(dir: @&DirIter, bytes: @&String, spans: @&Vec<NameSpan>)
+    loop
+        match dir.next_entry()
+            Some(entry) =>
+                if entry.name.eq(".") or entry.name.eq("..")
+                    continue
+                let at: i64 = bytes.len()
+                bytes.push_str(entry.name)
+                spans.push(NameSpan { at: at, n: entry.name.len })
+            None => break
+
+# Print `path` when selected, then walk it when it is a directory. True when
+# every directory below it could be read; each one that could not is
+# reported in `err`.
+fn visit(expr: @Expr, path: StrView, out: @&String, err: @&String) -> bool
+    if selects(expr, path)
+        out.push_str(path)
+        out.push('\n')
+    if not is_dir(path)
+        return true
+    var dir: DirIter = match dir_open(path)
+        Ok(opened) => opened
+        Err(e) =>
+            let why: StrView = e.message()
+            format_into(err, "find: {path}: {why}\n")
+            return false
+    var bytes: String = string_new()
+    var spans: Vec<NameSpan> = vec_new<NameSpan>()
+    collect_names(@&dir, @&bytes, @&spans)
+    dir.close()
+    sort_by<NameSpan, String>(@&spans, @&bytes, cmp_names)
+    var all_read: bool = true
+    let text: StrView = bytes.as_view()
+    for i in 0..spans.len()
+        let span: NameSpan = spans.get(i)
+        let name: StrView = text.slice(span.at, span.at + span.n)
+        let child: String = path_join(path, name)
+        if not visit(expr, child.as_view(), out, err)
+            all_read = false
+    all_read
+
+fn failed(error: FindError) -> ToolOutput
+    var out: String = string_new()
+    ToolOutput { status: EXIT_USAGE, out: out, err: error.describe() }
+
+# The paths `args` selects, one per line. `args` includes the program name.
+pub fn find_collect(args: Span<StrView>) -> ToolOutput
+    var out: String = string_new()
+    var err: String = string_new()
+    let parsed: Parsed = match parse_find(args)
+        Ok(p) => p
+        Err(e) => return failed(e)
+    if not path_exists(parsed.start)
+        let missing: StrView = parsed.start
+        format_into(@&err, "find: {missing}: no such file or directory\n")
+        return ToolOutput { status: EXIT_FAIL, out: out, err: err }
+    let all_read: bool = visit(@parsed.expr, parsed.start, @&out, @&err)
+    let status: i32 = if all_read then EXIT_OK else EXIT_FAIL
+    ToolOutput { status: status, out: out, err: err }

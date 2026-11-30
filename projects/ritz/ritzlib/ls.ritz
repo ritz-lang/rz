@@ -12,24 +12,27 @@
 # gets -C layout, a pipe or file gets one name per line (what GNU ls does).
 #
 # Options: -1 one per line, -C columns, -l long (mode, size, mtime, name),
-# -a every entry including dotfiles and "." / "..", -F classify (/ dir,
-# * executable, @ symlink, | fifo, = socket). Short options combine (-la),
-# `--` ends them. Several operands are accepted: files list themselves,
-# directories list their contents, and with more than one operand each
-# directory gets a `name:` header and groups are separated by a blank line
-# (GNU ls's order: the file operands first, then the directories, each sorted
-# by name).
+# -a dotfiles as well, -F classify (* executable, @ symlink, | fifo,
+# = socket). "." and ".." are always listed, and a directory's name always
+# ends in "/"; both depart from GNU ls on purpose. Short options combine
+# (-la), `--` ends them. `--color=always`, `--color=never` and
+# `--color=auto` (also `--color`, which is always) choose
+# type color; auto follows `default_columns`, the caller's "stdout is a
+# terminal" answer, whether or not -1 turned columns off. `--width=N` is the
+# column measure (default 80). Several operands are accepted: files list
+# themselves, directories list their contents, and with more than one operand
+# each directory gets a `name:` header and groups are separated by a blank
+# line (file operands first, then the directories, each sorted by name).
 #
 # Exit status: 0; 1 when an operand or directory cannot be read (the others
-# are still listed); 2 on a bad option.
+# are still listed); 2 on a bad option, including a width below 1.
 #
 # Text is StrView throughout; the one owning type is String, for the output
 # and for joined paths. Sorting is ritzlib.sort, not a hand-rolled loop.
 #
-# Output is POSIX-style, not GNU-ls-identical in the long format: -l prints
-# mode, size, mtime and name (no link count, owner or group), which is what
-# this program can know on Harland as well as Linux. -1, -a and -F are
-# byte-identical to GNU ls when run with LC_ALL=C on the same tree.
+# -l prints mode, size, mtime and name (no link count, owner or group), which
+# is what this program can know on Harland as well as Linux. Color bytes are
+# not part of a column's width: the pad is applied after the reset.
 
 import ritzlib.io { prints, print_char, eprints, eprint_char }
 import ritzlib.fs
@@ -43,13 +46,25 @@ import ritzlib.cmp { Ordering, Ord }
 import ritzlib.sort { sort }
 import ritzlib.span { Span, span_from_vec }
 import ritzlib.fmt.digits { fmt_i64_into, fmt_u64_into }
+import ritzlib.sys { Stat }
 
 # Default terminal width for -C, as before in the shell builtin.
 const LS_WIDTH: i64 = 80
 
+# GNU dircolors defaults. A regular file is "\x1b[00m", distinct from a
+# directory and an executable. The reset follows the name, so it is not
+# part of the visible width.
+const COLOR_DIR: StrView = "\x1b[01;34m"
+const COLOR_EXEC: StrView = "\x1b[01;32m"
+const COLOR_FILE: StrView = "\x1b[00m"
+const COLOR_OTHER: StrView = "\x1b[01;36m"
+const COLOR_RESET: StrView = "\x1b[0m"
+const COLOR_PREFIX: StrView = "--color="
+const WIDTH_PREFIX: StrView = "--width="
+
 # `--help`: usage on stdout, exit 0, before any listing (every Linux binary
 # in the workspace answers it; the smoke stack checks each one).
-const LS_USAGE: StrView = "Usage: ls [-1|-C] [-l] [-a] [-F] [--] [FILE|DIR]...\n  -1  one entry per line\n  -C  columns (the default on a terminal)\n  -l  long: mode, size, mtime, name\n  -a  include dotfiles, and . and ..\n  -F  classify: / directory, * executable, @ symlink, | fifo, = socket\n"
+const LS_USAGE: StrView = "Usage: ls [-1|-C] [-l] [-a] [-F] [--color[=WHEN]] [--width=N] [--] [FILE|DIR]...\n  -1  one entry per line\n  -C  columns (the default on a terminal)\n  -l  long: mode, size, mtime, name\n  -a  include dotfiles (. and .. are always listed)\n  -F  classify: * executable, @ symlink, | fifo, = socket (a directory always ends in /)\n  --color[=WHEN]  WHEN is always, never, or auto (default auto: color on a terminal)\n  --width=N  column width in visible characters (default 80)\n"
 
 # ============================================================================
 # Options and output
@@ -60,6 +75,8 @@ pub struct LsOptions
     all: bool         # -a
     classify: bool    # -F
     columns: bool     # -C (false: -1, one per line)
+    color: bool       # type color around the name
+    width: i64        # visible columns available to -C
 
 # The listing as data: stdout text (newline-terminated lines), stderr text,
 # and the exit status. ls_main prints them; a test inspects them.
@@ -87,46 +104,97 @@ fn err_line(out: @&LsOutput, text: StrView)
 struct Parsed
     opts: LsOptions
     operands: Vec<StrView>
-    bad: bool
-    bad_char: u8
     help: bool
 
-fn parse_args(args: Span<StrView>, default_columns: bool) -> Parsed
-    var opts: LsOptions = LsOptions { long: false, all: false, classify: false, columns: default_columns }
+# Why the arguments do not parse. The views borrow the arguments.
+enum LsArgError
+    BadFlag(StrView)            # a short flag ls does not have, one byte
+    UnknownOption(StrView)      # a `--` option ls does not have
+    BadColor(StrView)           # `--color=` with no always, never or auto
+    BadWidth(StrView)           # `--width=` with no number of at least 1
+
+impl LsArgError
+    # The one stderr line, without its newline.
+    fn describe(self: LsArgError) -> String
+        var msg: String = string_new()
+        match self
+            BadFlag(flag) =>
+                format_into(@&msg, "ls: invalid option -- '{flag}'")
+            UnknownOption(arg) =>
+                format_into(@&msg, "ls: unrecognized option '{arg}'")
+            BadColor(when) =>
+                format_into(@&msg, "ls: invalid argument '{when}' for '--color'")
+            BadWidth(n) =>
+                format_into(@&msg, "ls: invalid line width: '{n}'")
+        msg
+
+# `--color[=always|never|auto]` and `--width=N` onto `opts`. `terminal`
+# is what `auto` means.
+fn apply_long(opts: @&LsOptions, a: StrView, terminal: bool) -> Result<(), LsArgError>
+    if a.eq("--color")
+        opts.color = true
+        return Ok(())
+    if a.starts_with(COLOR_PREFIX)
+        let when: StrView = a.skip(COLOR_PREFIX.len)
+        if when.eq("always")
+            opts.color = true
+        else if when.eq("never")
+            opts.color = false
+        else if when.eq("auto")
+            opts.color = terminal
+        else
+            return Err(LsArgError.BadColor(when))
+        return Ok(())
+    if not a.starts_with(WIDTH_PREFIX)
+        return Err(LsArgError.UnknownOption(a))
+    let num: StrView = a.skip(WIDTH_PREFIX.len)
+    match num.parse_i64()
+        Some(n) =>
+            if n < 1
+                return Err(LsArgError.BadWidth(num))
+            opts.width = n
+            Ok(())
+        None => Err(LsArgError.BadWidth(num))
+
+# One `-xyz` cluster onto `opts`.
+fn apply_short(opts: @&LsOptions, a: StrView) -> Result<(), LsArgError>
+    for j in 1..a.len
+        let c: u8 = a.get(j)
+        if c == 'l'
+            opts.long = true
+        else if c == 'a'
+            opts.all = true
+        else if c == 'F'
+            opts.classify = true
+        else if c == '1'
+            opts.columns = false
+        else if c == 'C'
+            opts.columns = true
+        else
+            return Err(LsArgError.BadFlag(a.slice(j, j + 1)))
+    Ok(())
+
+# `--help` ends parsing where it stands, so an error after it is not seen.
+fn parse_args(args: Span<StrView>, default_columns: bool) -> Result<Parsed, LsArgError>
+    var opts: LsOptions = LsOptions {
+        long: false, all: false, classify: false,
+        columns: default_columns, color: default_columns, width: LS_WIDTH
+    }
     var operands: Vec<StrView> = vec_new<StrView>()
-    var bad: bool = false
-    var bad_char: u8 = 0
-    var help: bool = false
     var flags_done: bool = false
-    var i: i64 = 1
-    while i < args.len and not bad
+    for i in 1..args.len
         let a: StrView = args.get(i)
-        i += 1
         if flags_done or not a.starts_with("-") or a.eq("-")
             operands.push(a)
         else if a.eq("--")
             flags_done = true
         else if a.eq("--help")
-            help = true
+            return Ok(Parsed { opts: opts, operands: operands, help: true })
+        else if a.starts_with("--")
+            apply_long(@&opts, a, default_columns)?
         else
-            var j: i64 = 1
-            while j < a.len and not bad
-                let c: u8 = a.get(j)
-                if c == 'l'
-                    opts.long = true
-                else if c == 'a'
-                    opts.all = true
-                else if c == 'F'
-                    opts.classify = true
-                else if c == '1'
-                    opts.columns = false
-                else if c == 'C'
-                    opts.columns = true
-                else
-                    bad = true
-                    bad_char = c
-                j += 1
-    Parsed { opts: opts, operands: operands, bad: bad, bad_char: bad_char, help: help }
+            apply_short(@&opts, a)?
+    Ok(Parsed { opts: opts, operands: operands, help: false })
 
 # ============================================================================
 # Entries and rows
@@ -141,13 +209,18 @@ impl Ord for LsEntry
     fn compare(self: @LsEntry, other: @LsEntry) -> Ordering
         self.name.cmp(other.name)
 
-# The -F marker for the file at `path`, or 0. Stats only when -F asked.
-fn suffix_at(path: StrView, classify: bool) -> u8
-    if not classify
-        return 0
-    match lstat(path)
-        Ok(st) => classify_suffix(st.st_mode)
-        Err(_) => 0
+# How a name is colored. A directory, an executable and a regular file are
+# three different sequences; anything else (symlink, fifo, device) is the
+# fourth.
+enum NameKind
+    Dir
+    Exec
+    File
+    Other
+
+struct NameMark
+    suffix: u8
+    kind: NameKind
 
 fn visible_len(name: StrView, suffix: u8) -> i64
     var w: i64 = name.len
@@ -191,6 +264,52 @@ fn classify_suffix(mode: i32) -> u8
     if mode_is_file(mode) and is_executable(mode)
         return '*'
     0
+
+fn kind_of(mode: i32) -> NameKind
+    if mode_is_dir(mode)
+        return NameKind.Dir
+    if mode_is_file(mode) and is_executable(mode)
+        return NameKind.Exec
+    if mode_is_file(mode)
+        return NameKind.File
+    NameKind.Other
+
+# '/' on every directory. The other -F markers only when classify is on.
+fn display_suffix(mode: i32, classify: bool) -> u8
+    if mode_is_dir(mode)
+        return '/'
+    if not classify
+        return 0
+    classify_suffix(mode)
+
+fn mark_of(mode: i32, classify: bool) -> NameMark
+    NameMark { suffix: display_suffix(mode, classify), kind: kind_of(mode) }
+
+# The mark for an entry that could not be read: no suffix, no type.
+const UNREAD_MARK: NameMark = NameMark { suffix: 0, kind: NameKind.Other }
+
+fn mark_at(path: StrView, classify: bool) -> NameMark
+    match lstat(path)
+        Ok(st) => mark_of(st.st_mode, classify)
+        Err(_) => UNREAD_MARK
+
+fn color_seq(kind: NameKind) -> StrView
+    match kind
+        Dir => COLOR_DIR
+        Exec => COLOR_EXEC
+        File => COLOR_FILE
+        Other => COLOR_OTHER
+
+# Name, then its suffix, wrapped in the type color when --color is on. The
+# reset is outside the visible width.
+fn push_name(line: @&String, name: StrView, mark: NameMark, opts: @LsOptions)
+    if opts.color
+        line.push_str(color_seq(mark.kind))
+    line.push_str(name)
+    if mark.suffix != 0
+        line.push(mark.suffix)
+    if opts.color
+        line.push_str(COLOR_RESET)
 
 # "drwxr-xr-x": the type character and the nine permission bits, with the
 # setuid/setgid/sticky uppercase when their execute bit is clear.
@@ -315,35 +434,26 @@ fn push_time(line: @&String, t: i64)
     line.push(':')
     push_two(line, minute)
 
-# One -l line: mode, size (right-aligned to `width`), mtime, name, suffix.
-fn long_line(display: StrView, mode: i32, size: i64, mtime: i64, stat_ok: bool, suffix: u8, width: i64) -> String
+# One -l line: mode, size (right-aligned to `size_width`), mtime, then the
+# name as push_name writes it. `stat` is None for an entry that could not
+# be read: its columns are question marks.
+fn long_line(name: StrView, stat: Option<Stat>, size_width: i64, opts: @LsOptions) -> String
     var line: String = string_new()
-    if not stat_ok
-        line.push_str("??????????")
-        line.push(' ')
-        pad_spaces(@&line, width)
-        line.push(' ')
-        line.push_str(display)
-        if suffix != 0
-            line.push(suffix)
-        return line
-    push_mode(@&line, mode)
-    line.push(' ')
-    pad_spaces(@&line, width - digits_i64(size))
-    line.push_i64(size)
-    line.push(' ')
-    push_time(@&line, mtime)
-    line.push(' ')
-    line.push_str(display)
-    if suffix != 0
-        line.push(suffix)
-    line
-
-# One name line (the default and -1/-F format).
-fn plain_line(display: StrView, suffix: u8) -> String
-    var line: String = string_from(display)
-    if suffix != 0
-        line.push(suffix)
+    match stat
+        Some(st) =>
+            push_mode(@&line, st.st_mode)
+            line.push(' ')
+            pad_spaces(@&line, size_width - digits_i64(st.st_size))
+            line.push_i64(st.st_size)
+            line.push(' ')
+            push_time(@&line, st.st_mtime)
+            line.push(' ')
+            push_name(@&line, name, mark_of(st.st_mode, opts.classify), opts)
+        None =>
+            line.push_str("?????????? ")
+            pad_spaces(@&line, size_width)
+            line.push(' ')
+            push_name(@&line, name, UNREAD_MARK, opts)
     line
 
 # ============================================================================
@@ -368,32 +478,26 @@ fn append_long_lines(dir: StrView, entries: @Vec<LsEntry>, opts: LsOptions, out:
     for i in 0..entries.len()
         let name: StrView = entries.get(i).name
         var path: String = path_join(dir, name)
-        match lstat(path.as_view())
-            Ok(st) =>
-                var suffix: u8 = 0
-                if opts.classify
-                    suffix = classify_suffix(st.st_mode)
-                out_line(out, long_line(name, st.st_mode, st.st_size, st.st_mtime, true, suffix, width))
-            Err(_) =>
-                out_line(out, long_line(name, 0, 0, 0, false, 0, width))
+        out_line(out, long_line(name, lstat(path.as_view()).ok(), width, @opts))
 
-# Top-to-bottom columns, as ls -C: each non-final cell padded to `stride`.
+# Top-to-bottom columns, as ls -C: each non-final cell padded to `stride`
+# visible characters. Color sequences sit inside the cell and are not padded.
 fn append_column_lines(dir: StrView, entries: @Vec<LsEntry>, opts: LsOptions, out: @&LsOutput)
     let n: i64 = entries.len()
     if n == 0
         return
-    var suffixes: Vec<u8> = vec_with_cap<u8>(n)
+    var marks: Vec<NameMark> = vec_with_cap<NameMark>(n)
     var widest: i64 = 0
     for i in 0..n
         let name: StrView = entries.get(i).name
         var path: String = path_join(dir, name)
-        let suffix: u8 = suffix_at(path.as_view(), opts.classify)
-        suffixes.push(suffix)
-        let w: i64 = visible_len(name, suffix)
+        let mark: NameMark = mark_at(path.as_view(), opts.classify)
+        let w: i64 = visible_len(name, mark.suffix)
+        marks.push(mark)
         if w > widest
             widest = w
     let stride: i64 = widest + 2
-    var per_row: i64 = LS_WIDTH / stride
+    var per_row: i64 = opts.width / stride
     if per_row < 1
         per_row = 1
     let line_count: i64 = (n + per_row - 1) / per_row
@@ -402,20 +506,21 @@ fn append_column_lines(dir: StrView, entries: @Vec<LsEntry>, opts: LsOptions, ou
         var index: i64 = row
         while index < n
             let name: StrView = entries.get(index).name
-            let suffix: u8 = suffixes.get(index)
-            line.push_str(name)
-            if suffix != 0
-                line.push(suffix)
+            let cell: NameMark = marks.get(index)
+            push_name(@&line, name, cell, @opts)
             index += line_count
             if index < n
-                pad_spaces(@&line, stride - visible_len(name, suffix))
+                pad_spaces(@&line, stride - visible_len(name, cell.suffix))
         out_line(out, line)
 
 fn append_plain_lines(dir: StrView, entries: @Vec<LsEntry>, opts: LsOptions, out: @&LsOutput)
     for i in 0..entries.len()
         let name: StrView = entries.get(i).name
         var path: String = path_join(dir, name)
-        out_line(out, plain_line(name, suffix_at(path.as_view(), opts.classify)))
+        let mark: NameMark = mark_at(path.as_view(), opts.classify)
+        var line: String = string_new()
+        push_name(@&line, name, mark, @opts)
+        out_line(out, line)
 
 fn append_rows(dir: StrView, entries: @Vec<LsEntry>, opts: LsOptions, out: @&LsOutput)
     if opts.long
@@ -429,10 +534,10 @@ fn append_rows(dir: StrView, entries: @Vec<LsEntry>, opts: LsOptions, out: @&LsO
 # Reading a directory
 # ============================================================================
 
-# Fill `entries` with `dir`'s names (and, with -a, "." and ".."), each view
-# into `storage`. Linux's getdents and Harland's readdir both report "." and
-# ".."; when -a is on we add our own so Harland (which reports neither) and
-# Linux agree.
+# Fill `entries` with `dir`'s names, each view into `storage`. "." and ".."
+# are always included; other dotfiles only with -a. Linux's getdents reports
+# "." and "..", Harland's readdir reports neither: both are added here and
+# the reported copies are skipped, so the two agree.
 #
 # `storage` and `entries` are out-parameters on purpose: every entry's name
 # views the storage's bytes, so returning them as one value would be a
@@ -440,18 +545,17 @@ fn append_rows(dir: StrView, entries: @Vec<LsEntry>, opts: LsOptions, out: @&LsO
 # Result carries only the failure; nothing here returns a status code.
 fn collect_entries(dir: StrView, all: bool, storage: @&String, entries: @&Vec<LsEntry>) -> Result<(), Errno>
     var d: DirIter = dir_open(dir)?
-    if all
-        if not storage.push_str(".") or not storage.push(0)
-            return Err(Errno.NoMem)
-        if not storage.push_str("..") or not storage.push(0)
-            return Err(Errno.NoMem)
+    if not storage.push_str(".") or not storage.push(0)
+        return Err(Errno.NoMem)
+    if not storage.push_str("..") or not storage.push(0)
+        return Err(Errno.NoMem)
     loop
         match d.next_entry()
             Some(e) =>
                 let name: StrView = e.name
-                var keep: bool = not name.starts_with(".")
-                if all
-                    keep = not name.eq(".") and not name.eq("..")
+                var keep: bool = not name.eq(".") and not name.eq("..")
+                if keep and name.starts_with(".") and not all
+                    keep = false
                 if keep
                     if not storage.push_str(name) or not storage.push(0)
                         return Err(Errno.NoMem)
@@ -543,16 +647,14 @@ fn collect_operands(operands: Span<StrView>, opts: LsOptions, out: @&LsOutput) -
 # The listing for `args` (argv: args[0] is the program name) as data.
 pub fn ls_collect(args: Span<StrView>, default_columns: bool) -> LsOutput
     var out: LsOutput = LsOutput { out: string_new(), err: string_new(), status: 0 }
-    let parsed: Parsed = parse_args(args, default_columns)
+    let parsed: Parsed = match parse_args(args, default_columns)
+        Ok(p) => p
+        Err(e) =>
+            err_line(@&out, e.describe().as_view())
+            out.status = 2
+            return out
     if parsed.help
         out.out.push_str(LS_USAGE)
-        return out
-    if parsed.bad
-        var msg: String = string_from("ls: invalid option -- '")
-        msg.push(parsed.bad_char)
-        msg.push_str("'")
-        err_line(@&out, msg.as_view())
-        out.status = 2
         return out
     var operands: Vec<StrView> = parsed.operands
     if operands.is_empty()

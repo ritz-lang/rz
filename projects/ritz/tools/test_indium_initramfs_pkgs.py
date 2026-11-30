@@ -311,12 +311,13 @@ def test_rz_stages_its_harland_elf_as_bin_rz():
 def test_buddhafinger_is_built_by_ritz1_and_stages_its_harland_elf():
     """AGAST #4834: the editor builds with a ritz1 compiler only (#4813),
     ritz1 itself since #5039, and only its Harland ELFs belong in the image:
-    the editor as /bin/buddhafinger and the save contract (#4835) as
-    /bin/bf-save-contract."""
+    the editor as /bin/buddhafinger and as /bin/bf, and the save contract
+    (#4835) as /bin/bf-save-contract."""
     assert "buddhafinger" in read_pkgs()
     fields = entry_fields("buddhafinger")
     assert fields.get("compiler") == ["ritz1_bootstrap"], fields
     assert fields.get("bin") == ["buddhafinger.harland:buddhafinger",
+                                 "buddhafinger.harland:bf",
                                  "bf-save-contract.harland:bf-save-contract"], fields
     for name in ("buddhafinger.harland", "bf-save-contract.harland"):
         (harland,) = [b for b in manifest_bins("buddhafinger") if b["name"] == name]

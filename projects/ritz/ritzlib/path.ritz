@@ -3,18 +3,14 @@
 #   path_resolve(cwd, path) -> Result<String, Errno>   pure, no syscall
 #   path_absolute(path)     -> Result<String, Errno>   path_resolve against getcwd
 #
-# Harland's kernel takes absolute paths only: a relative path, or a `.` or
-# `..` in one, is resolved here, in userspace, before the syscall. The
-# programs that hand the kernel a path (rzsh's `cd`, `ls` and spawn, and
-# indium's tool_io for cat and mkdir) call path_absolute first.
-#
-# Resolution is lexical: `..` drops the previous name and never reads the
-# filesystem, so `a/..` is `.` even if `a` is missing (harland has no
-# symlinks for it to differ from the physical walk). The result is always
-# absolute and normal: one `/` between names, no `.` or `..`, no trailing
-# `/` except for the root itself.
+# The rules are ritzlib.path_norm's, the one implementation the Harland
+# kernel shares: `..` drops the previous name and never reads the
+# filesystem, so `a/..` is `.` even if `a` is missing. The result is always
+# absolute and normal, so a path that is already absolute and normal is
+# unchanged when the kernel resolves it again.
 
 import ritzlib.errno
+import ritzlib.path_norm { PathNormError, path_normalize_into }
 import ritzlib.result
 import ritzlib.string
 import ritzlib.strview
@@ -24,51 +20,25 @@ import ritzlib.sys { sys_getcwd }
 # path of PATH_MAX bytes or more fails with NameTooLong.
 pub const PATH_MAX: i64 = 4096
 
-# Drop the last name of the normal absolute path `out` ("/a/b" -> "/a",
-# "/a" -> "/"); the root stays the root.
-fn path_pop_name(out: @&String)
-    while out.len() > 1 and out.get(out.len() - 1) != '/'
-        out.pop()
-    if out.len() > 1
-        out.pop()
-
-# Apply each name of `path` to the normal absolute path `out`: `.` and empty
-# names (from `//` or a trailing `/`) change nothing, `..` drops a name
-# (clamped at the root), anything else is appended.
-fn path_apply(out: @&String, path: StrView) -> Result<(), Errno>
-    var rest: StrView = path
-    while not rest.is_empty()
-        let end: i64 = rest.find_byte('/')
-        let name: StrView = rest.take(end)
-        if name.eq("..")
-            path_pop_name(out)
-        else if not name.is_empty() and not name.eq(".")
-            if out.len() > 1 and not out.push('/')
-                return Err(Errno.NoMem)
-            if not out.push_str(name)
-                return Err(Errno.NoMem)
-        if end >= rest.len
-            break
-        rest = rest.skip(end + 1)
-    Ok(())
+fn path_norm_errno(err: PathNormError) -> Errno
+    match err
+        Empty => Errno.NoEnt
+        BadCwd => Errno.Inval
+        TooLong => Errno.NameTooLong
 
 # The normal absolute form of `path`, taken relative to `cwd` unless it
 # starts with `/`. `cwd` must be absolute when it is used (Inval
 # otherwise); it is normalised as well. An empty `path` is NoEnt, as for
-# open(2); a result of PATH_MAX bytes or more is NameTooLong.
+# open(2); a result of PATH_MAX bytes or more is NameTooLong; NoMem when
+# the String cannot be allocated.
 pub fn path_resolve(cwd: StrView, path: StrView) -> Result<String, Errno>
-    if path.is_empty()
-        return Err(Errno.NoEnt)
+    var buf: [PATH_MAX]u8
+    let normal: StrView = match path_normalize_into(cwd, path, @buf)
+        Ok(v) => v
+        Err(e) => return Err(path_norm_errno(e))
     var out: String = string_new()
-    if not out.push('/')
+    if not out.push_str(normal)
         return Err(Errno.NoMem)
-    if not path.starts_with("/")
-        if not cwd.starts_with("/")
-            return Err(Errno.Inval)
-        path_apply(@&out, cwd)?
-    path_apply(@&out, path)?
-    if out.len() >= PATH_MAX
-        return Err(Errno.NameTooLong)
     Ok(out)
 
 # The normal absolute form of `path` against this process's working
@@ -76,7 +46,7 @@ pub fn path_resolve(cwd: StrView, path: StrView) -> Result<String, Errno>
 pub fn path_absolute(path: StrView) -> Result<String, Errno>
     if path.starts_with("/")
         return path_resolve("/", path)
-    var buf: [4096]u8
+    var buf: [PATH_MAX]u8
     let len: i64 = sys_getcwd(@buf[0], PATH_MAX)
     if len < 0
         return Err(errno_from_raw(len as i32))

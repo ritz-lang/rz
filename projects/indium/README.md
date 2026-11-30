@@ -194,7 +194,7 @@ and Buddhafinger's console acceptance test all stage through it (AGAST
 An entry may name the compiler and the ELFs. Buddhafinger builds with a
 ritz1 compiler only (#4813), so its entry is
 
-    buddhafinger  compiler=ritz1_bootstrap  bin=buddhafinger.harland:buddhafinger  bin=bf-save-contract.harland:bf-save-contract
+    buddhafinger  compiler=ritz1_bootstrap  bin=buddhafinger.harland:buddhafinger  bin=buddhafinger.harland:bf  bin=bf-save-contract.harland:bf-save-contract
 
 `compiler=ritz1_bootstrap` builds the package with ritz1_bootstrap whatever
 `COMPILER` says, on this host like every other entry (AGAST #5039; until
@@ -202,8 +202,8 @@ then the builder image's `ritz1_selfhosted`, through docker). The stager
 brings ritz1_bootstrap up to date first (`make -C projects/ritz
 ritz1_bootstrap`, a no-op when it is current), and the staged ELFs'
 manifests must name `ritz1_bootstrap`. `bin=` stages only the Harland
-ELFs, the editor as `/bin/buddhafinger` and its save contract (#4835) as
-`/bin/bf-save-contract`, not the Linux editor or bench.
+ELFs, the editor as `/bin/buddhafinger` and `/bin/bf`, and its save
+contract (#4835) as `/bin/bf-save-contract`, not the Linux editor or bench.
 
 The stager fills two directories (AGAST #5092): `<bin-dir>` is the image's
 `/bin`, the programs a person runs (the coreutils, the net tools, `init`),
