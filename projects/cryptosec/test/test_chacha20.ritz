@@ -6,6 +6,7 @@ import cryptosec.crypto_error
 import cryptosec.mem
 import ritzlib.endian
 import ritzlib.span
+import ritzlib.strview { StrView }
 
 # Helper to check if two byte arrays are equal
 fn bytes_equal(a: *u8, b: *u8, len: i64) -> i32
@@ -643,3 +644,97 @@ fn test_chacha20_ctx_encrypt_wipes_key_and_keystream() -> i32
     if secret_left_2770(@out[0], 64)
         return 3
     return 0
+
+# =============================================================================
+# Original DJB frame: 64-bit counter, 64-bit nonce
+# =============================================================================
+# chacha20-poly1305@openssh.com uses this layout. The expected keystreams are
+# from test/vectors (an independent ChaCha20, cross-checked with OpenSSL).
+
+fn hex_val(c: u8) -> u8
+    if c >= 48 and c <= 57
+        return c - 48
+    if c >= 97 and c <= 102
+        return c - 97 + 10
+    return c - 65 + 10
+
+fn parse_hex(dst: [u8], hex: StrView) -> bool
+    if dst.len * 2 != hex.len
+        return false
+    for i in 0..dst.len
+        let hi: u8 = hex_val(hex.get(i * 2))
+        let lo: u8 = hex_val(hex.get(i * 2 + 1))
+        dst[i] = (hi << 4) | lo
+    true
+
+fn slice_eq_hex(bytes: [u8], expected: StrView) -> bool
+    if bytes.len * 2 != expected.len
+        return false
+    for i in 0..bytes.len
+        let hi: u8 = hex_val(expected.get(i * 2))
+        let lo: u8 = hex_val(expected.get(i * 2 + 1))
+        if bytes[i] != ((hi << 4) | lo)
+            return false
+    true
+
+const DJB_KEY: StrView = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+const DJB_NONCE: StrView = "0001020304050607"
+const DJB_KS_CTR1: StrView = "38008b9a26bc35941e2444177c8ade6689de95264986d95889fb60e84629c9bd9a5acb1cc118be563eb9b3a4a472f82e09a7e778492b562ef7130e88dfe031c7"
+const DJB_KS_CTR_HIGH: StrView = "369abdce47d68517a1ec74890f5a3c9e884c5085cfc558b56b6b862aa7581d268890bd6bcd83d476408c1f90eec0a586d01af8233c89fd614859b2816c232a4d"
+
+[[test]]
+fn test_chacha20_block64_matches_djb_vector() -> i32
+    var key: [32]u8
+    var nonce: [8]u8
+    assert parse_hex(@key, DJB_KEY), "key hex"
+    assert parse_hex(@nonce, DJB_NONCE), "nonce hex"
+    var out: [64]u8
+    chacha20_block64(@key[0], 1, @nonce[0], @out[0])
+    assert slice_eq_hex(@out, DJB_KS_CTR1), "keystream"
+    0
+
+[[test]]
+fn test_chacha20_block64_uses_both_counter_words() -> i32
+    var key: [32]u8
+    var nonce: [8]u8
+    assert parse_hex(@key, DJB_KEY), "key hex"
+    assert parse_hex(@nonce, DJB_NONCE), "nonce hex"
+    let counter: u64 = 0x0102030405060708
+    var out: [64]u8
+    chacha20_block64(@key[0], counter, @nonce[0], @out[0])
+    assert slice_eq_hex(@out, DJB_KS_CTR_HIGH), "keystream"
+    0
+
+[[test]]
+fn test_chacha20_xor64_returns_the_keystream_for_zero_input() -> i32
+    var key: [32]u8
+    var nonce: [8]u8
+    assert parse_hex(@key, DJB_KEY), "key hex"
+    assert parse_hex(@nonce, DJB_NONCE), "nonce hex"
+    var pt: [64]u8 = [0; 64]
+    var out: [64]u8
+    let n: i64 = match chacha20_xor64(@key[0], @nonce[0], 1, @pt[0], 64, @out[0])
+        Ok(n) => n
+        Err(_) => return 2
+    assert n == 64, "64 bytes"
+    assert slice_eq_hex(@out, DJB_KS_CTR1), "keystream"
+    0
+
+[[test]]
+fn test_chacha20_xor64_refuses_a_counter_past_the_last_block() -> i32
+    var key: [32]u8
+    var nonce: [8]u8
+    assert parse_hex(@key, DJB_KEY), "key hex"
+    assert parse_hex(@nonce, DJB_NONCE), "nonce hex"
+    let last_counter: u64 = 0xFFFFFFFFFFFFFFFF
+    var pt: [65]u8 = [0; 65]
+    var out: [65]u8
+    # One block at the last counter is allowed; a second is not.
+    let n: i64 = match chacha20_xor64(@key[0], @nonce[0], last_counter, @pt[0], 64, @out[0])
+        Ok(n) => n
+        Err(_) => return 2
+    assert n == 64, "the last counter's block is allowed"
+    let code: i32 = match chacha20_xor64(@key[0], @nonce[0], last_counter, @pt[0], 65, @out[0])
+        Ok(_) => 2
+        Err(e) => if e == CryptoError.CounterExhausted then 0 else 3
+    return code
