@@ -1,0 +1,1407 @@
+# ritzlib/toml.ritz - TOML 1.0 core parser: toml_parse(StrView) -> Result<TomlDocument, TomlError>
+#
+# Every rz port slice that reads a `ritz.toml` needs this (AGAST #5099, epic
+# #5095).  The parser covers the TOML 1.0 core the workspace uses and then
+# some: tables, arrays of tables (`[[bin]]`), dotted keys, inline tables,
+# arrays, basic and literal strings (single- and multi-line, with escapes),
+# integers (decimal/hex/octal/binary, underscores), floats, booleans and
+# datetimes.  A datetime parses to a `Text` value: the lexical form is kept
+# and no calendar arithmetic is done.
+#
+# Usage (AGAST #5099):
+#     match toml_parse(input)                       # input: StrView
+#         Ok(doc) => use_doc(doc)
+#         Err(err) => report(err)                   # {err} prints err.message()
+#
+# Lookups borrow from the document and return Option, so a missing field, an
+# out-of-range index and a value of another kind are all None:
+#     doc.get("package")       -> Option<@TomlValue>   (key: StrView)
+#     table.get_field("name")  -> Option<@TomlValue>
+#     arr.get_index(i)         -> Option<@TomlValue>
+#     v.get_string()           -> Option<StrView>      (borrows from v)
+#     v.get_integer()          -> Option<i64>
+#     v.get_float()            -> Option<f64>
+#     v.get_bool()             -> Option<bool>
+# or take the parts: `match *v` on Text / Integer / Float / Boolean /
+# Array(xs) / Table(es), or v.items() and v.fields().
+#
+# Text is a StrView in, and the error carries a 1-based line and column.  A
+# document owns its parts and frees itself when its binding ends; there is
+# nothing to free by hand.
+#
+# The builder (TomlBuilder, BValue, BEntry) is internal: it keeps tables and
+# arrays in flat arenas while the document is under construction, so a nested
+# table is an index, not a pointer into a Vec that may move.  `toml_parse`
+# copies the arenas into the owned tree once and then frees them, which keeps
+# the public type as simple as ritzlib.json's `Json`.
+
+import ritzlib.gvec
+import ritzlib.result
+import ritzlib.option
+import ritzlib.strview
+import ritzlib.string
+import ritzlib.ptr
+import ritzlib.fmt.display  # impl Display for TomlError
+import ritzlib.fmt.impls    # fmt_show_strview
+import ritzlib.fmt.writer   # Writer
+
+# =============================================================================
+# Types
+# =============================================================================
+
+# One `key = value` pair of a table, in document order.
+pub struct TomlEntry
+    key: String
+    value: TomlValue
+
+pub enum TomlValue
+    Text(String)          # a basic/literal string, or a datetime's lexeme
+    Integer(i64)
+    Float(f64)
+    Boolean(bool)
+    Array(Vec<TomlValue>)
+    Table(Vec<TomlEntry>)
+
+# A parsed document: its top-level table, in document order.
+pub struct TomlDocument
+    entries: Vec<TomlEntry>
+
+pub enum TomlErrorKind
+    UnexpectedEnd         # the input ended where a value or key was expected
+    UnexpectedChar        # a byte that cannot start the expected construct
+    ExpectedEquals        # a key without its '='
+    ExpectedValue         # '=' with no value after it
+    ExpectedNewline       # two statements on one line
+    UnterminatedString    # the input ended (or a line did) inside a string
+    InvalidEscape         # an escape TOML lacks, bad \u/\U hex, a surrogate
+    InvalidNumber         # a bare token that is neither bool, number, nor date
+    InvalidKey            # an unterminated or empty key
+    ExpectedBracket       # a missing ']' in an array or table header
+    ExpectedBrace         # a missing '}' in an inline table
+    ExpectedComma         # a missing ',' between array items or table pairs
+    DuplicateKey          # a key defined twice in one table
+    InvalidTable          # a header that redefines or traverses the wrong kind
+    OutOfMemory
+
+pub struct TomlError
+    kind: TomlErrorKind
+    line: i64             # 1-based line of the error
+    column: i64           # 1-based column (byte) of the error
+    pos: i64              # byte offset of the error in the input
+
+impl TomlError
+    pub fn message(self: @TomlError) -> StrView
+        match self.kind
+            UnexpectedEnd => "unexpected end of input"
+            UnexpectedChar => "unexpected character"
+            ExpectedEquals => "expected '='"
+            ExpectedValue => "expected a value"
+            ExpectedNewline => "expected a newline"
+            UnterminatedString => "unterminated string"
+            InvalidEscape => "invalid escape"
+            InvalidNumber => "invalid number or value"
+            InvalidKey => "invalid key"
+            ExpectedBracket => "expected ']'"
+            ExpectedBrace => "expected '}'"
+            ExpectedComma => "expected ','"
+            DuplicateKey => "duplicate key"
+            InvalidTable => "invalid table definition"
+            OutOfMemory => "out of memory"
+
+impl Display for TomlError
+    fn show(self: @TomlError, w: @&Writer) -> i64
+        fmt_show_strview(self.message(), w)
+
+# The error's 1-based line and column, from its byte offset.
+fn toml_error_at(src: StrView, pos: i64, kind: TomlErrorKind) -> TomlError
+    var end: i64 = pos
+    if end < 0
+        end = 0
+    if end > src.len
+        end = src.len
+    var line: i64 = 1
+    var line_start: i64 = 0
+    var i: i64 = 0
+    while i < end
+        if src.get(i) == '\n'
+            line += 1
+            line_start = i + 1
+        i += 1
+    TomlError { kind: kind, line: line, column: end - line_start + 1, pos: end }
+
+# =============================================================================
+# Ownership of the owned tree
+# =============================================================================
+#
+# A Vec frees its buffer, not the elements it holds, so a TomlValue frees its
+# children itself: its drop moves each one out of its Vec, and the moved-out
+# value drops where it is bound.
+
+fn toml_drain_values(xs: @&Vec<TomlValue>)
+    let base: *TomlValue = xs.as_ptr()
+    let n: i64 = xs.len
+    xs.len = 0
+    var i: i64 = 0
+    while i < n
+        let child: TomlValue = ptr_read<TomlValue>(base + i)
+        i += 1
+
+fn toml_drain_entries(es: @&Vec<TomlEntry>)
+    let base: *TomlEntry = es.as_ptr()
+    let n: i64 = es.len
+    es.len = 0
+    var i: i64 = 0
+    while i < n
+        let entry: TomlEntry = ptr_read<TomlEntry>(base + i)
+        i += 1
+
+fn toml_drain_strings(ss: @&Vec<String>)
+    let base: *String = ss.as_ptr()
+    let n: i64 = ss.len
+    ss.len = 0
+    var i: i64 = 0
+    while i < n
+        let s: String = ptr_read<String>(base + i)
+        i += 1
+
+impl Drop for TomlValue
+    fn drop(self: @&TomlValue)
+        match *self
+            Array(xs) =>
+                toml_drain_values(@&xs)
+            Table(es) =>
+                toml_drain_entries(@&es)
+            _ =>
+                pass
+
+impl Drop for TomlDocument
+    fn drop(self: @&TomlDocument)
+        toml_drain_entries(@&self.entries)
+
+# =============================================================================
+# Builder: flat arenas while the document is under construction
+# =============================================================================
+
+# A value before materialisation: a nested table or array is an arena index.
+enum BValue
+    Text(String)
+    Integer(i64)
+    Float(f64)
+    Boolean(bool)
+    Array(i64)
+    Table(i64)
+
+struct BEntry
+    key: String
+    value: BValue
+
+struct BTable
+    entries: Vec<BEntry>
+    explicit: bool        # defined by a [header] (a second one is an error)
+    dotted: bool          # created by a dotted key (a [header] may not define it)
+
+struct TomlBuilder
+    tables: Vec<BTable>          # arena; index 0 is the root table
+    arrays: Vec<Vec<BValue>>     # arena of arrays (regular and array-of-tables)
+    aot: Vec<bool>               # arrays[aid] came from [[header]] (appendable)
+
+fn b_table(b: @TomlBuilder, id: i64) -> *BTable
+    b.tables.as_ptr() + id
+
+fn b_entries(b: @TomlBuilder, id: i64) -> *Vec<BEntry>
+    let t: *BTable = b.tables.as_ptr() + id
+    @&t.entries
+
+fn b_array(b: @TomlBuilder, id: i64) -> *Vec<BValue>
+    b.arrays.as_ptr() + id
+
+fn b_new_table(b: @&TomlBuilder) -> Result<i64, TomlErrorKind>
+    var t: BTable = BTable { entries: vec_new<BEntry>(), explicit: false, dotted: false }
+    if not b.tables.push(t)
+        return Err(TomlErrorKind.OutOfMemory)
+    Ok(b.tables.len - 1)
+
+fn b_new_array(b: @&TomlBuilder, is_aot: bool) -> Result<i64, TomlErrorKind>
+    if not b.arrays.push(vec_new<BValue>())
+        return Err(TomlErrorKind.OutOfMemory)
+    if not b.aot.push(is_aot)
+        return Err(TomlErrorKind.OutOfMemory)
+    Ok(b.arrays.len - 1)
+
+fn b_is_aot(b: @TomlBuilder, id: i64) -> bool
+    let p: *bool = b.aot.as_ptr()
+    *(p + id)
+
+# Index of `key` in `entries`, or entries.len when it is absent.
+fn table_find(entries: @Vec<BEntry>, key: StrView) -> i64
+    let base: *BEntry = entries.as_ptr()
+    for i in 0..entries.len
+        if (*(base + i)).key.eq(key)
+            return i
+    entries.len
+
+# The value of entry `idx`, borrowed.
+fn entry_value(entries: @Vec<BEntry>, idx: i64) -> @BValue
+    let ep: *BEntry = entries.as_ptr() + idx
+    @ep.value
+
+fn val_table_id(v: @BValue) -> Option<i64>
+    match *v
+        Table(id) => Some(id)
+        _ => None
+
+fn val_array_id(v: @BValue) -> Option<i64>
+    match *v
+        Array(id) => Some(id)
+        _ => None
+
+# The last element of the array-of-tables `aid` as a table id.
+fn b_array_last_table(b: @TomlBuilder, aid: i64) -> Result<i64, TomlErrorKind>
+    if not b_is_aot(b, aid)
+        return Err(TomlErrorKind.InvalidTable)
+    let arr: *Vec<BValue> = b.arrays.as_ptr() + aid
+    if arr.len == 0
+        return Err(TomlErrorKind.InvalidTable)
+    let base: *BValue = arr.as_ptr()
+    let last: @BValue = @*(base + (arr.len - 1))
+    match val_table_id(last)
+        Some(tid) => Ok(tid)
+        None => Err(TomlErrorKind.InvalidTable)
+
+# Get or create the child table `key` of `parent`, for an intermediate
+# segment of a [header].  An array of tables resolves to its last element,
+# per TOML 1.0 ("sub-tables belong to the last element").
+fn b_header_intermediate(b: @&TomlBuilder, parent: i64, key: StrView) -> Result<i64, TomlErrorKind>
+    let entries: *Vec<BEntry> = b_entries(b, parent)
+    let idx: i64 = table_find(@*entries, key)
+    if idx >= entries.len
+        let id: i64 = match b_new_table(b)
+            Ok(v) => v
+            Err(e) => return Err(e)
+        # b_new_table may have grown the arena: re-derive the pointer.
+        let es: *Vec<BEntry> = b_entries(b, parent)
+        if not es.push(BEntry { key: string_from(key), value: BValue.Table(id) })
+            return Err(TomlErrorKind.OutOfMemory)
+        return Ok(id)
+    let v: @BValue = entry_value(@*entries, idx)
+    match val_table_id(v)
+        Some(id) =>
+            return Ok(id)
+        None =>
+            pass
+    match val_array_id(v)
+        Some(aid) =>
+            return b_array_last_table(b, aid)
+        None =>
+            return Err(TomlErrorKind.InvalidTable)
+
+# Get or create the child table `key` of `parent`, for an intermediate
+# segment of a dotted key.  A dotted key may traverse only tables.
+fn b_dotted_intermediate(b: @&TomlBuilder, parent: i64, key: StrView) -> Result<i64, TomlErrorKind>
+    let entries: *Vec<BEntry> = b_entries(b, parent)
+    let idx: i64 = table_find(@*entries, key)
+    if idx >= entries.len
+        let id: i64 = match b_new_table(b)
+            Ok(v) => v
+            Err(e) => return Err(e)
+        let t: *BTable = b_table(b, id)
+        t.dotted = true
+        let es: *Vec<BEntry> = b_entries(b, parent)
+        if not es.push(BEntry { key: string_from(key), value: BValue.Table(id) })
+            return Err(TomlErrorKind.OutOfMemory)
+        return Ok(id)
+    let v: @BValue = entry_value(@*entries, idx)
+    match val_table_id(v)
+        Some(id) =>
+            Ok(id)
+        None =>
+            Err(TomlErrorKind.InvalidTable)
+
+# Resolve a [header] (or [[header]]) path; return the table the following
+# pairs belong to.  `path` holds the segments, already decoded.
+fn b_resolve_header(b: @&TomlBuilder, path: @Vec<String>, is_array: bool) -> Result<i64, TomlErrorKind>
+    var parent: i64 = 0
+    let base: *String = path.as_ptr()
+    var i: i64 = 0
+    while i < path.len - 1
+        let key: StrView = (*(base + i)).as_view()
+        match b_header_intermediate(b, parent, key)
+            Ok(id) =>
+                parent = id
+            Err(e) =>
+                return Err(e)
+        i += 1
+
+    let last: StrView = (*(base + (path.len - 1))).as_view()
+    let entries: *Vec<BEntry> = b_entries(b, parent)
+    let idx: i64 = table_find(@*entries, last)
+
+    if is_array
+        if idx >= entries.len
+            let aid: i64 = match b_new_array(b, true)
+                Ok(naid) => naid
+                Err(ae) => return Err(ae)
+            let tid: i64 = match b_new_table(b)
+                Ok(ntid0) => ntid0
+                Err(te0) => return Err(te0)
+            let es: *Vec<BEntry> = b_entries(b, parent)
+            let arr: *Vec<BValue> = b_array(b, aid)
+            if not arr.push(BValue.Table(tid))
+                return Err(TomlErrorKind.OutOfMemory)
+            if not es.push(BEntry { key: string_from(last), value: BValue.Array(aid) })
+                return Err(TomlErrorKind.OutOfMemory)
+            return Ok(tid)
+        let v: @BValue = entry_value(@*entries, idx)
+        match val_array_id(v)
+            Some(aid) =>
+                if not b_is_aot(b, aid)
+                    return Err(TomlErrorKind.InvalidTable)
+                let tid: i64 = match b_new_table(b)
+                    Ok(newtid) => newtid
+                    Err(te) => return Err(te)
+                let arr: *Vec<BValue> = b_array(b, aid)
+                if not arr.push(BValue.Table(tid))
+                    return Err(TomlErrorKind.OutOfMemory)
+                return Ok(tid)
+            None =>
+                return Err(TomlErrorKind.InvalidTable)
+
+    # A plain [table]: define it, or re-enter an implicit one exactly once.
+    if idx >= entries.len
+        let tid: i64 = match b_new_table(b)
+            Ok(ntid) => ntid
+            Err(te2) => return Err(te2)
+        let t: *BTable = b_table(b, tid)
+        t.explicit = true
+        let es: *Vec<BEntry> = b_entries(b, parent)
+        if not es.push(BEntry { key: string_from(last), value: BValue.Table(tid) })
+            return Err(TomlErrorKind.OutOfMemory)
+        return Ok(tid)
+    let v: @BValue = entry_value(@*entries, idx)
+    match val_table_id(v)
+        Some(tid) =>
+            let t: *BTable = b_table(b, tid)
+            if t.explicit or t.dotted
+                return Err(TomlErrorKind.InvalidTable)
+            t.explicit = true
+            Ok(tid)
+        None =>
+            Err(TomlErrorKind.InvalidTable)
+
+# Insert one key/value pair under table `cur`; `path` is relative to it.
+fn b_insert_pair(b: @&TomlBuilder, cur: i64, path: @Vec<String>, value: BValue) -> Result<(), TomlErrorKind>
+    var parent: i64 = cur
+    let base: *String = path.as_ptr()
+    var i: i64 = 0
+    while i < path.len - 1
+        let key: StrView = (*(base + i)).as_view()
+        match b_dotted_intermediate(b, parent, key)
+            Ok(id) =>
+                parent = id
+            Err(e) =>
+                return Err(e)
+        i += 1
+    let last: StrView = (*(base + (path.len - 1))).as_view()
+    let es: *Vec<BEntry> = b_entries(b, parent)
+    if table_find(@*es, last) < es.len
+        return Err(TomlErrorKind.DuplicateKey)
+    if not es.push(BEntry { key: string_from(last), value: value })
+        return Err(TomlErrorKind.OutOfMemory)
+    Ok(())
+
+fn b_drain_entries(es: @&Vec<BEntry>)
+    let base: *BEntry = es.as_ptr()
+    let n: i64 = es.len
+    es.len = 0
+    var i: i64 = 0
+    while i < n
+        let entry: BEntry = ptr_read<BEntry>(base + i)
+        i += 1
+
+fn b_drain_values(xs: @&Vec<BValue>)
+    let base: *BValue = xs.as_ptr()
+    let n: i64 = xs.len
+    xs.len = 0
+    var i: i64 = 0
+    while i < n
+        let child: BValue = ptr_read<BValue>(base + i)
+        i += 1
+
+impl Drop for TomlBuilder
+    fn drop(self: @&TomlBuilder)
+        let tp: *BTable = self.tables.as_ptr()
+        var i: i64 = 0
+        while i < self.tables.len
+            let t: *BTable = tp + i
+            b_drain_entries(@&t.entries)
+            t.entries.deinit()
+            i += 1
+        let ap: *Vec<BValue> = self.arrays.as_ptr()
+        var j: i64 = 0
+        while j < self.arrays.len
+            let a: *Vec<BValue> = ap + j
+            b_drain_values(@&*a)
+            a.deinit()
+            j += 1
+
+# =============================================================================
+# Materialise the arenas into the owned tree
+# =============================================================================
+
+fn b_copy_table(b: @TomlBuilder, id: i64) -> Option<Vec<TomlEntry>>
+    var out: Vec<TomlEntry> = vec_new<TomlEntry>()
+    let tp: *BTable = b.tables.as_ptr() + id
+    let base: *BEntry = tp.entries.as_ptr()
+    for i in 0..tp.entries.len
+        let e: *BEntry = base + i
+        let key: String = string_from(e.key.as_view())
+        match b_copy_value(b, @e.value)
+            Some(val) =>
+                if not out.push(TomlEntry { key: key, value: val })
+                    toml_drain_entries(@&out)
+                    return None
+            None =>
+                toml_drain_entries(@&out)
+                return None
+    Some(out)
+
+fn b_copy_array(b: @TomlBuilder, id: i64) -> Option<Vec<TomlValue>>
+    var out: Vec<TomlValue> = vec_new<TomlValue>()
+    let ap: *Vec<BValue> = b.arrays.as_ptr() + id
+    let base: *BValue = ap.as_ptr()
+    for i in 0..ap.len
+        match b_copy_value(b, @*(base + i))
+            Some(val) =>
+                if not out.push(val)
+                    toml_drain_values(@&out)
+                    return None
+            None =>
+                toml_drain_values(@&out)
+                return None
+    Some(out)
+
+fn b_copy_value(b: @TomlBuilder, v: @BValue) -> Option<TomlValue>
+    match *v
+        Text(s) =>
+            Some(TomlValue.Text(string_from(s.as_view())))
+        Integer(n) =>
+            Some(TomlValue.Integer(n))
+        Float(f) =>
+            Some(TomlValue.Float(f))
+        Boolean(x) =>
+            Some(TomlValue.Boolean(x))
+        Array(id) =>
+            match b_copy_array(b, id)
+                Some(xs) => Some(TomlValue.Array(xs))
+                None => None
+        Table(id) =>
+            match b_copy_table(b, id)
+                Some(es) => Some(TomlValue.Table(es))
+                None => None
+
+# =============================================================================
+# Parser
+# =============================================================================
+
+struct TomlParser
+    src: StrView
+    pos: i64
+    stmt_pos: i64         # start of the statement being parsed (error anchor)
+    cur: i64              # table the next key/value belongs to
+    b: TomlBuilder
+
+fn toml_is_digit(c: i32) -> bool
+    c >= '0' and c <= '9'
+
+fn toml_digit_value(c: i32) -> i32
+    if c >= '0' and c <= '9'
+        return c - '0'
+    if c >= 'a' and c <= 'f'
+        return c - 'a' + 10
+    if c >= 'A' and c <= 'F'
+        return c - 'A' + 10
+    0 - 1
+
+fn toml_is_bare_key_char(c: i32) -> bool
+    if c >= 'a' and c <= 'z'
+        return true
+    if c >= 'A' and c <= 'Z'
+        return true
+    if c >= '0' and c <= '9'
+        return true
+    c == '_' or c == '-'
+
+# Append code point `cp` (U+0000..U+10FFFF, not a surrogate) to `out` as UTF-8.
+fn toml_put_utf8(out: @&String, cp: i32) -> bool
+    if cp < 0x80
+        return out.push(cp as u8)
+    if cp < 0x800
+        return out.push((0xC0 | (cp >> 6)) as u8) and out.push((0x80 | (cp & 0x3F)) as u8)
+    if cp < 0x10000
+        return out.push((0xE0 | (cp >> 12)) as u8) and out.push((0x80 | ((cp >> 6) & 0x3F)) as u8) and out.push((0x80 | (cp & 0x3F)) as u8)
+    out.push((0xF0 | (cp >> 18)) as u8) and out.push((0x80 | ((cp >> 12) & 0x3F)) as u8) and out.push((0x80 | ((cp >> 6) & 0x3F)) as u8) and out.push((0x80 | (cp & 0x3F)) as u8)
+
+fn toml_inf() -> f64
+    var zero: f64 = 0.0
+    1.0 / zero
+
+fn toml_nan() -> f64
+    var zero: f64 = 0.0
+    zero / zero
+
+# `1979-05-27` or `07:32:00` (and their longer forms) parse as Text: a
+# datetime keeps its lexical form, per the ticket's allowance.
+fn toml_looks_like_datetime(t: StrView) -> bool
+    if t.len >= 10
+        if toml_is_digit(t.get(0) as i32) and toml_is_digit(t.get(1) as i32) and toml_is_digit(t.get(2) as i32) and toml_is_digit(t.get(3) as i32)
+            if t.get(4) == '-' and toml_is_digit(t.get(5) as i32) and toml_is_digit(t.get(6) as i32)
+                if t.get(7) == '-' and toml_is_digit(t.get(8) as i32) and toml_is_digit(t.get(9) as i32)
+                    return true
+    if t.len >= 5
+        if toml_is_digit(t.get(0) as i32) and toml_is_digit(t.get(1) as i32)
+            if t.get(2) == ':' and toml_is_digit(t.get(3) as i32) and toml_is_digit(t.get(4) as i32)
+                return true
+    false
+
+# Digits in `t` from `start` in `radix`, underscores between digits only.
+fn toml_parse_radix(t: StrView, start: i64, radix: i64) -> Option<i64>
+    let max: i64 = 9223372036854775807
+    var i: i64 = start
+    var n: i64 = 0
+    var any: bool = false
+    var prev_digit: bool = false
+    while i < t.len
+        let c: i32 = t.get(i) as i32
+        if c == '_'
+            if not prev_digit
+                return None
+            prev_digit = false
+            i += 1
+            continue
+        let d: i32 = toml_digit_value(c)
+        if d < 0 or (d as i64) >= radix
+            return None
+        let dv: i64 = d as i64
+        if n > (max - dv) / radix
+            return None
+        n = n * radix + dv
+        any = true
+        prev_digit = true
+        i += 1
+    if not any or not prev_digit
+        return None
+    Some(n)
+
+# Decimal digits from `start`, accumulated below zero for negatives so that
+# i64 MIN is representable.  Leading zeros are refused.
+fn toml_parse_decimal(t: StrView, start: i64, neg: bool) -> Option<i64>
+    let max: i64 = 9223372036854775807
+    let min: i64 = 0 - 9223372036854775807 - 1
+    if start < t.len and t.get(start) == '0'
+        if start + 1 < t.len
+            let nxt: i32 = t.get(start + 1) as i32
+            if toml_is_digit(nxt) or nxt == '_'
+                return None
+    var i: i64 = start
+    var n: i64 = 0
+    var any: bool = false
+    var prev_digit: bool = false
+    while i < t.len
+        let c: i32 = t.get(i) as i32
+        if c == '_'
+            if not prev_digit
+                return None
+            prev_digit = false
+            i += 1
+            continue
+        if not toml_is_digit(c)
+            return None
+        let d: i64 = (c - 48) as i64
+        if neg
+            if n < (min + d) / 10
+                return None
+            n = n * 10 - d
+        else
+            if n > (max - d) / 10
+                return None
+            n = n * 10 + d
+        any = true
+        prev_digit = true
+        i += 1
+    if not any or not prev_digit
+        return None
+    Some(n)
+
+fn toml_parse_int_token(t: StrView) -> Option<i64>
+    if t.len == 0
+        return None
+    var i: i64 = 0
+    var neg: bool = false
+    var signed: bool = false
+    let c0: i32 = t.get(0) as i32
+    if c0 == '+' or c0 == '-'
+        neg = c0 == '-'
+        signed = true
+        i = 1
+        if i >= t.len
+            return None
+    if i + 1 < t.len and t.get(i) == '0'
+        let p: i32 = t.get(i + 1) as i32
+        if p == 'x' or p == 'o' or p == 'b'
+            if signed
+                return None
+            var radix: i64 = 10
+            if p == 'x'
+                radix = 16
+            else if p == 'o'
+                radix = 8
+            else
+                radix = 2
+            return toml_parse_radix(t, i + 2, radix)
+    toml_parse_decimal(t, i, neg)
+
+# A finite float: an integer part, an optional fraction and/or exponent.
+# Underscores may sit between digits.  Returns None if the token is not a
+# float (including a plain integer).
+fn toml_parse_float_token(t: StrView) -> Option<f64>
+    if t.len == 0
+        return None
+    var i: i64 = 0
+    var neg: bool = false
+    let c0: i32 = t.get(0) as i32
+    if c0 == '+' or c0 == '-'
+        neg = c0 == '-'
+        i = 1
+        if i >= t.len
+            return None
+    if i < t.len and t.get(i) == '0'
+        if i + 1 < t.len
+            let nxt: i32 = t.get(i + 1) as i32
+            if toml_is_digit(nxt) or nxt == '_'
+                return None
+    var mant: f64 = 0.0
+    var exp10: i64 = 0
+    var any_int: bool = false
+    var prev_digit: bool = false
+    while i < t.len
+        let c: i32 = t.get(i) as i32
+        if c == '_'
+            if not prev_digit
+                return None
+            prev_digit = false
+            i += 1
+            continue
+        if not toml_is_digit(c)
+            break
+        mant = mant * 10.0 + (c - 48) as f64
+        any_int = true
+        prev_digit = true
+        i += 1
+    if not any_int or not prev_digit
+        return None
+    var has_frac: bool = false
+    if i < t.len and t.get(i) == '.'
+        has_frac = true
+        i += 1
+        var frac_digits: i64 = 0
+        var prev: bool = false
+        while i < t.len
+            let c: i32 = t.get(i) as i32
+            if c == '_'
+                if not prev
+                    return None
+                prev = false
+                i += 1
+                continue
+            if not toml_is_digit(c)
+                break
+            mant = mant * 10.0 + (c - 48) as f64
+            frac_digits += 1
+            prev = true
+            i += 1
+        if frac_digits == 0 or not prev
+            return None
+        exp10 -= frac_digits
+    var has_exp: bool = false
+    if i < t.len
+        let e: i32 = t.get(i) as i32
+        if e == 'e' or e == 'E'
+            has_exp = true
+            i += 1
+            var eneg: bool = false
+            if i < t.len
+                let s: i32 = t.get(i) as i32
+                if s == '+' or s == '-'
+                    eneg = s == '-'
+                    i += 1
+            var ev: i64 = 0
+            var any_e: bool = false
+            var prev_e: bool = false
+            while i < t.len
+                let c: i32 = t.get(i) as i32
+                if c == '_'
+                    if not prev_e
+                        return None
+                    prev_e = false
+                    i += 1
+                    continue
+                if not toml_is_digit(c)
+                    return None
+                if ev < 1000000
+                    ev = ev * 10 + (c - 48) as i64
+                any_e = true
+                prev_e = true
+                i += 1
+            if not any_e or not prev_e
+                return None
+            if eneg
+                ev = 0 - ev
+            exp10 += ev
+    if i != t.len
+        return None
+    if not has_frac and not has_exp
+        return None
+    var result: f64 = mant
+    var e10: i64 = exp10
+    while e10 > 0
+        result = result * 10.0
+        e10 -= 1
+    while e10 < 0
+        result = result / 10.0
+        e10 += 1
+    if neg
+        result = 0.0 - result
+    Some(result)
+
+impl TomlParser
+    fn at_eof(self: @TomlParser) -> bool
+        self.pos >= self.src.len
+
+    # The byte at pos (0..=255), or -1 at the end.
+    fn peek(self: @TomlParser) -> i32
+        if self.pos >= self.src.len
+            return 0 - 1
+        let b: u8 = self.src.get(self.pos)
+        b as i32
+
+    fn peek_at(self: @TomlParser, off: i64) -> i32
+        let at: i64 = self.pos + off
+        if at < 0 or at >= self.src.len
+            return 0 - 1
+        let b: u8 = self.src.get(at)
+        b as i32
+
+    fn err(self: @TomlParser, kind: TomlErrorKind) -> TomlError
+        toml_error_at(self.src, self.pos, kind)
+
+    fn err_at(self: @TomlParser, kind: TomlErrorKind, pos: i64) -> TomlError
+        toml_error_at(self.src, pos, kind)
+
+    fn skip_spaces(self: @&TomlParser)
+        while self.pos < self.src.len
+            let c: i32 = self.peek()
+            if c == ' ' or c == '\t'
+                self.pos += 1
+            else
+                return
+
+    # Skip a comment (# to just before the newline).
+    fn skip_comment(self: @&TomlParser)
+        while self.pos < self.src.len
+            if self.peek() == '\n'
+                return
+            self.pos += 1
+
+    # Whitespace, newlines and comments: the space between array elements.
+    fn skip_ws_nl(self: @&TomlParser)
+        loop
+            let c: i32 = self.peek()
+            if c == ' ' or c == '\t' or c == '\r' or c == '\n'
+                self.pos += 1
+            else if c == '#'
+                self.skip_comment()
+            else
+                return
+
+    # After a statement: spaces, an optional comment, then a newline or EOF.
+    fn finish_statement(self: @&TomlParser) -> Option<TomlError>
+        self.skip_spaces()
+        if self.peek() == '#'
+            self.skip_comment()
+        if self.at_eof()
+            return None
+        if self.peek() == '\r'
+            self.pos += 1
+            if self.peek() == '\n'
+                self.pos += 1
+            return None
+        if self.peek() == '\n'
+            self.pos += 1
+            return None
+        Some(self.err(TomlErrorKind.ExpectedNewline))
+
+    fn parse_hex(self: @&TomlParser, n: i64) -> Option<i64>
+        var v: i64 = 0
+        var k: i64 = 0
+        while k < n
+            if self.at_eof()
+                return None
+            let d: i32 = toml_digit_value(self.peek())
+            if d < 0
+                return None
+            v = v * 16 + (d as i64)
+            self.pos += 1
+            k += 1
+        Some(v)
+
+    # The escape at the backslash at pos, appended to `out`.
+    fn parse_escape(self: @&TomlParser, out: @&String) -> Option<TomlError>
+        let at: i64 = self.pos
+        self.pos += 1
+        if self.at_eof()
+            return Some(self.err_at(TomlErrorKind.InvalidEscape, at))
+        let c: i32 = self.peek()
+        if c == 'u' or c == 'U'
+            let n: i64 = if c == 'u' then 4 else 8
+            self.pos += 1
+            let cp: i64 = match self.parse_hex(n)
+                Some(v) => v
+                None => return Some(self.err_at(TomlErrorKind.InvalidEscape, at))
+            if cp > 0x10FFFF or (cp >= 0xD800 and cp <= 0xDFFF)
+                return Some(self.err_at(TomlErrorKind.InvalidEscape, at))
+            if not toml_put_utf8(out, cp as i32)
+                return Some(self.err_at(TomlErrorKind.OutOfMemory, at))
+            return None
+        var b: u8 = 0
+        if c == 'b'
+            b = 8
+        else if c == 't'
+            b = 9
+        else if c == 'n'
+            b = 10
+        else if c == 'f'
+            b = 12
+        else if c == 'r'
+            b = 13
+        else if c == '"'
+            b = 34
+        else if c == '\\'
+            b = 92
+        else
+            return Some(self.err_at(TomlErrorKind.InvalidEscape, at))
+        if not out.push(b)
+            return Some(self.err_at(TomlErrorKind.OutOfMemory, at))
+        self.pos += 1
+        None
+
+    # A single-line basic string, assumed to start at '"'.
+    fn parse_basic_single(self: @&TomlParser) -> Result<String, TomlError>
+        self.pos += 1
+        var out: String = string_with_cap(16)
+        loop
+            if self.at_eof()
+                return Err(self.err(TomlErrorKind.UnterminatedString))
+            let c: i32 = self.peek()
+            if c == '"'
+                self.pos += 1
+                return Ok(out)
+            if c == '\n' or c == '\r'
+                return Err(self.err(TomlErrorKind.UnterminatedString))
+            if c == '\\'
+                match self.parse_escape(@&out)
+                    Some(e) => return Err(e)
+                    None => pass
+                continue
+            if not out.push(c as u8)
+                return Err(self.err(TomlErrorKind.OutOfMemory))
+            self.pos += 1
+
+    # A multi-line basic string, assumed to start at `"""`.
+    fn parse_basic_multiline(self: @&TomlParser) -> Result<String, TomlError>
+        self.pos += 3
+        if self.peek() == '\r'
+            self.pos += 1
+        if self.peek() == '\n'
+            self.pos += 1
+        var out: String = string_with_cap(32)
+        loop
+            if self.at_eof()
+                return Err(self.err(TomlErrorKind.UnterminatedString))
+            let c: i32 = self.peek()
+            if c == '"'
+                let start: i64 = self.pos
+                while self.peek() == '"'
+                    self.pos += 1
+                let run: i64 = self.pos - start
+                if run >= 3
+                    var k: i64 = 0
+                    while k < run - 3
+                        if not out.push(34)
+                            return Err(self.err(TomlErrorKind.OutOfMemory))
+                        k += 1
+                    return Ok(out)
+                var k: i64 = 0
+                while k < run
+                    if not out.push(34)
+                        return Err(self.err(TomlErrorKind.OutOfMemory))
+                    k += 1
+                continue
+            if c == '\\'
+                # A line-ending backslash trims the following whitespace.
+                var j: i64 = self.pos + 1
+                while j < self.src.len
+                    let w: u8 = self.src.get(j)
+                    if w == ' ' or w == '\t'
+                        j += 1
+                    else
+                        break
+                if j < self.src.len
+                    let w: u8 = self.src.get(j)
+                    if w == '\n' or w == '\r'
+                        self.pos = j
+                        while not self.at_eof()
+                            let q: i32 = self.peek()
+                            if q == ' ' or q == '\t' or q == '\n' or q == '\r'
+                                self.pos += 1
+                            else
+                                break
+                        continue
+                match self.parse_escape(@&out)
+                    Some(e) => return Err(e)
+                    None => pass
+                continue
+            if not out.push(c as u8)
+                return Err(self.err(TomlErrorKind.OutOfMemory))
+            self.pos += 1
+
+    # A single-line literal string, assumed to start at '\''.
+    fn parse_literal_single(self: @&TomlParser) -> Result<String, TomlError>
+        self.pos += 1
+        var out: String = string_with_cap(16)
+        loop
+            if self.at_eof()
+                return Err(self.err(TomlErrorKind.UnterminatedString))
+            let c: i32 = self.peek()
+            if c == '\''
+                self.pos += 1
+                return Ok(out)
+            if c == '\n' or c == '\r'
+                return Err(self.err(TomlErrorKind.UnterminatedString))
+            if not out.push(c as u8)
+                return Err(self.err(TomlErrorKind.OutOfMemory))
+            self.pos += 1
+
+    # A multi-line literal string, assumed to start at `'''`.
+    fn parse_literal_multiline(self: @&TomlParser) -> Result<String, TomlError>
+        self.pos += 3
+        if self.peek() == '\r'
+            self.pos += 1
+        if self.peek() == '\n'
+            self.pos += 1
+        var out: String = string_with_cap(32)
+        loop
+            if self.at_eof()
+                return Err(self.err(TomlErrorKind.UnterminatedString))
+            let c: i32 = self.peek()
+            if c == '\''
+                let start: i64 = self.pos
+                while self.peek() == '\''
+                    self.pos += 1
+                let run: i64 = self.pos - start
+                if run >= 3
+                    var k: i64 = 0
+                    while k < run - 3
+                        if not out.push(39)
+                            return Err(self.err(TomlErrorKind.OutOfMemory))
+                        k += 1
+                    return Ok(out)
+                var k: i64 = 0
+                while k < run
+                    if not out.push(39)
+                        return Err(self.err(TomlErrorKind.OutOfMemory))
+                    k += 1
+                continue
+            if not out.push(c as u8)
+                return Err(self.err(TomlErrorKind.OutOfMemory))
+            self.pos += 1
+
+    # A basic string at '"', multi-line when it opens with `"""`.
+    fn parse_basic_string(self: @&TomlParser) -> Result<String, TomlError>
+        if self.peek_at(1) == '"' and self.peek_at(2) == '"'
+            return self.parse_basic_multiline()
+        self.parse_basic_single()
+
+    # A literal string at '\'', multi-line when it opens with `'''`.
+    fn parse_literal_string(self: @&TomlParser) -> Result<String, TomlError>
+        if self.peek_at(1) == '\'' and self.peek_at(2) == '\''
+            return self.parse_literal_multiline()
+        self.parse_literal_single()
+
+    # A bare or quoted key.  Keys are single-line strings.
+    fn parse_key(self: @&TomlParser) -> Result<String, TomlError>
+        let c: i32 = self.peek()
+        if c == '"'
+            if self.peek_at(1) == '"' and self.peek_at(2) == '"'
+                return Err(self.err(TomlErrorKind.InvalidKey))
+            return self.parse_basic_single()
+        if c == '\''
+            if self.peek_at(1) == '\'' and self.peek_at(2) == '\''
+                return Err(self.err(TomlErrorKind.InvalidKey))
+            return self.parse_literal_single()
+        let start: i64 = self.pos
+        while not self.at_eof() and toml_is_bare_key_char(self.peek())
+            self.pos += 1
+        if self.pos == start
+            return Err(self.err(TomlErrorKind.InvalidKey))
+        Ok(string_from(self.src.slice(start, self.pos)))
+
+    # Parse `a.b.c` into `out`.
+    fn parse_key_path(self: @&TomlParser, out: @&Vec<String>) -> Option<TomlError>
+        let first: String = match self.parse_key()
+            Ok(k) => k
+            Err(e) => return Some(e)
+        if not out.push(first)
+            return Some(self.err(TomlErrorKind.OutOfMemory))
+        loop
+            self.skip_spaces()
+            if self.peek() != '.'
+                return None
+            self.pos += 1
+            self.skip_spaces()
+            let key: String = match self.parse_key()
+                Ok(k) => k
+                Err(e) => return Some(e)
+            if not out.push(key)
+                return Some(self.err(TomlErrorKind.OutOfMemory))
+
+    # Classify an unquoted token: boolean, datetime, integer or float.
+    fn parse_bare(self: @&TomlParser) -> Result<BValue, TomlError>
+        let start: i64 = self.pos
+        while not self.at_eof()
+            let c: i32 = self.peek()
+            if c == ' ' or c == '\t' or c == '\r' or c == '\n' or c == ',' or c == ']' or c == '}' or c == '#'
+                break
+            self.pos += 1
+        let tok: StrView = self.src.slice(start, self.pos)
+        if tok.len == 0
+            return Err(self.err(TomlErrorKind.ExpectedValue))
+        if tok.eq("true")
+            return Ok(BValue.Boolean(true))
+        if tok.eq("false")
+            return Ok(BValue.Boolean(false))
+        if tok.eq("nan") or tok.eq("+nan") or tok.eq("-nan")
+            return Ok(BValue.Float(toml_nan()))
+        if tok.eq("inf") or tok.eq("+inf")
+            return Ok(BValue.Float(toml_inf()))
+        if tok.eq("-inf")
+            return Ok(BValue.Float(0.0 - toml_inf()))
+        if toml_looks_like_datetime(tok)
+            return Ok(BValue.Text(string_from(tok)))
+        match toml_parse_int_token(tok)
+            Some(n) =>
+                return Ok(BValue.Integer(n))
+            None =>
+                pass
+        match toml_parse_float_token(tok)
+            Some(f) =>
+                return Ok(BValue.Float(f))
+            None =>
+                pass
+        Err(self.err_at(TomlErrorKind.InvalidNumber, start))
+
+    fn parse_value(self: @&TomlParser) -> Result<BValue, TomlError>
+        let c: i32 = self.peek()
+        if c == '"'
+            let s: String = match self.parse_basic_string()
+                Ok(s) => s
+                Err(e) => return Err(e)
+            return Ok(BValue.Text(s))
+        if c == '\''
+            let s: String = match self.parse_literal_string()
+                Ok(s) => s
+                Err(e) => return Err(e)
+            return Ok(BValue.Text(s))
+        if c == '['
+            return self.parse_array()
+        if c == '{'
+            return self.parse_inline_table()
+        if c < 0
+            return Err(self.err(TomlErrorKind.UnexpectedEnd))
+        self.parse_bare()
+
+    fn parse_array(self: @&TomlParser) -> Result<BValue, TomlError>
+        let aid: i64 = match b_new_array(@&self.b, false)
+            Ok(newaid) => newaid
+            Err(ae) => return Err(self.err(ae))
+        self.pos += 1  # '['
+        self.skip_ws_nl()
+        if self.peek() == ']'
+            self.pos += 1
+            return Ok(BValue.Array(aid))
+        loop
+            let item: BValue = match self.parse_value()
+                Ok(v) => v
+                Err(e) => return Err(e)
+            let arr: *Vec<BValue> = b_array(@&self.b, aid)
+            if not arr.push(item)
+                return Err(self.err(TomlErrorKind.OutOfMemory))
+            self.skip_ws_nl()
+            if self.peek() == ','
+                self.pos += 1
+                self.skip_ws_nl()
+                if self.peek() == ']'
+                    self.pos += 1
+                    return Ok(BValue.Array(aid))
+                continue
+            if self.peek() == ']'
+                self.pos += 1
+                return Ok(BValue.Array(aid))
+            return Err(self.err(TomlErrorKind.ExpectedBracket))
+
+    fn parse_inline_table(self: @&TomlParser) -> Result<BValue, TomlError>
+        let tid: i64 = match b_new_table(@&self.b)
+            Ok(newtid) => newtid
+            Err(te) => return Err(self.err(te))
+        self.pos += 1  # '{'
+        self.skip_spaces()
+        if self.peek() == '}'
+            self.pos += 1
+            return Ok(BValue.Table(tid))
+        loop
+            var path: Vec<String> = vec_new<String>()
+            match self.parse_key_path(@&path)
+                Some(e) =>
+                    toml_drain_strings(@&path)
+                    return Err(e)
+                None =>
+                    pass
+            self.skip_spaces()
+            if self.peek() != '='
+                toml_drain_strings(@&path)
+                return Err(self.err(TomlErrorKind.ExpectedEquals))
+            self.pos += 1
+            self.skip_spaces()
+            let value: BValue = match self.parse_value()
+                Ok(v) => v
+                Err(e) =>
+                    toml_drain_strings(@&path)
+                    return Err(e)
+            match b_insert_pair(@&self.b, tid, @path, value)
+                Ok(_) =>
+                    pass
+                Err(k) =>
+                    toml_drain_strings(@&path)
+                    return Err(self.err_at(k, self.stmt_pos))
+            toml_drain_strings(@&path)
+            self.skip_spaces()
+            if self.peek() == ','
+                self.pos += 1
+                self.skip_spaces()
+                # TOML 1.0 has no trailing comma in an inline table.
+                if self.peek() == '}'
+                    return Err(self.err(TomlErrorKind.ExpectedValue))
+                continue
+            if self.peek() == '}'
+                self.pos += 1
+                return Ok(BValue.Table(tid))
+            return Err(self.err(TomlErrorKind.ExpectedBrace))
+
+    fn parse_keyval(self: @&TomlParser) -> Option<TomlError>
+        var path: Vec<String> = vec_new<String>()
+        match self.parse_key_path(@&path)
+            Some(e) =>
+                toml_drain_strings(@&path)
+                return Some(e)
+            None =>
+                pass
+        self.skip_spaces()
+        if self.peek() != '='
+            toml_drain_strings(@&path)
+            return Some(self.err(TomlErrorKind.ExpectedEquals))
+        self.pos += 1
+        self.skip_spaces()
+        let value: BValue = match self.parse_value()
+            Ok(v) => v
+            Err(e) =>
+                toml_drain_strings(@&path)
+                return Some(e)
+        match b_insert_pair(@&self.b, self.cur, @path, value)
+            Ok(_) =>
+                pass
+            Err(k) =>
+                toml_drain_strings(@&path)
+                return Some(self.err_at(k, self.stmt_pos))
+        toml_drain_strings(@&path)
+        None
+
+    fn parse_header(self: @&TomlParser) -> Option<TomlError>
+        self.pos += 1  # '['
+        var is_array: bool = false
+        if self.peek() == '['
+            is_array = true
+            self.pos += 1
+        self.skip_spaces()
+        var path: Vec<String> = vec_new<String>()
+        match self.parse_key_path(@&path)
+            Some(e) =>
+                toml_drain_strings(@&path)
+                return Some(e)
+            None =>
+                pass
+        self.skip_spaces()
+        if self.peek() != ']'
+            toml_drain_strings(@&path)
+            return Some(self.err(TomlErrorKind.ExpectedBracket))
+        self.pos += 1
+        if is_array
+            if self.peek() != ']'
+                toml_drain_strings(@&path)
+                return Some(self.err(TomlErrorKind.ExpectedBracket))
+            self.pos += 1
+        match b_resolve_header(@&self.b, @path, is_array)
+            Ok(id) =>
+                self.cur = id
+            Err(k) =>
+                toml_drain_strings(@&path)
+                return Some(self.err_at(k, self.stmt_pos))
+        toml_drain_strings(@&path)
+        None
+
+    fn parse_document(self: @&TomlParser) -> Option<TomlError>
+        loop
+            self.skip_spaces()
+            if self.at_eof()
+                return None
+            let c: i32 = self.peek()
+            if c == '\n'
+                self.pos += 1
+                continue
+            if c == '\r'
+                self.pos += 1
+                continue
+            if c == '#'
+                self.skip_comment()
+                continue
+            self.stmt_pos = self.pos
+            if c == '['
+                match self.parse_header()
+                    Some(e) => return Some(e)
+                    None => pass
+            else
+                match self.parse_keyval()
+                    Some(e) => return Some(e)
+                    None => pass
+            match self.finish_statement()
+                Some(e) => return Some(e)
+                None => pass
+
+# =============================================================================
+# Public API
+# =============================================================================
+
+pub fn toml_parse(input: StrView) -> Result<TomlDocument, TomlError>
+    var b: TomlBuilder = TomlBuilder { tables: vec_new<BTable>(), arrays: vec_new<Vec<BValue>>(), aot: vec_new<bool>() }
+    if not b.tables.push(BTable { entries: vec_new<BEntry>(), explicit: true, dotted: false })
+        return Err(TomlError { kind: TomlErrorKind.OutOfMemory, line: 1, column: 1, pos: 0 })
+    var p: TomlParser = TomlParser { src: input, pos: 0, stmt_pos: 0, cur: 0, b: b }
+    match p.parse_document()
+        Some(e) =>
+            return Err(e)
+        None =>
+            pass
+    let entries: Vec<TomlEntry> = match b_copy_table(@p.b, 0)
+        Some(es) => es
+        None => return Err(toml_error_at(input, 0, TomlErrorKind.OutOfMemory))
+    Ok(TomlDocument { entries: entries })
+
+# =============================================================================
+# Access
+# =============================================================================
+
+impl TomlDocument
+    # The value of `key` in the top-level table; None when absent.
+    pub fn get(self: @TomlDocument, key: StrView) -> Option<@TomlValue>
+        let base: *TomlEntry = self.entries.as_ptr()
+        for i in 0..self.entries.len
+            let e: *TomlEntry = base + i
+            if e.key.eq(key)
+                return Some(@e.value)
+        None
+
+    # The top-level pairs, in document order.
+    pub fn entries(self: @TomlDocument) -> Span<TomlEntry>
+        Span<TomlEntry> { ptr: self.entries.as_ptr(), len: self.entries.len }
+
+    pub fn len(self: @TomlDocument) -> i64
+        self.entries.len
+
+impl TomlValue
+    # The value of `key` in table `self`; None when `self` is not a table or
+    # has no such key.  Keys compare byte-for-byte, length included.
+    pub fn get_field(self: @TomlValue, key: StrView) -> Option<@TomlValue>
+        match *self
+            Table(es) =>
+                let base: *TomlEntry = es.as_ptr()
+                for i in 0..es.len
+                    let e: *TomlEntry = base + i
+                    if e.key.eq(key)
+                        return Some(@e.value)
+                None
+            _ =>
+                None
+
+    # Element `idx` of array `self`; None when `self` is not an array or `idx`
+    # is out of range.
+    pub fn get_index(self: @TomlValue, idx: i64) -> Option<@TomlValue>
+        match *self
+            Array(xs) =>
+                if idx < 0 or idx >= xs.len
+                    return None
+                let base: *TomlValue = xs.as_ptr()
+                Some(@*(base + idx))
+            _ =>
+                None
+
+    # A view of a Text value's bytes, borrowed from `self`.
+    pub fn get_string(self: @TomlValue) -> Option<StrView>
+        match *self
+            Text(s) => Some(s.as_view())
+            _ => None
+
+    pub fn get_integer(self: @TomlValue) -> Option<i64>
+        match *self
+            Integer(n) => Some(n)
+            _ => None
+
+    pub fn get_float(self: @TomlValue) -> Option<f64>
+        match *self
+            Float(f) => Some(f)
+            _ => None
+
+    pub fn get_bool(self: @TomlValue) -> Option<bool>
+        match *self
+            Boolean(b) => Some(b)
+            _ => None
+
+    # The elements of an array; empty for any other value.
+    pub fn items(self: @TomlValue) -> Span<TomlValue>
+        match *self
+            Array(xs) => Span<TomlValue> { ptr: xs.as_ptr(), len: xs.len }
+            _ => Span<TomlValue> { ptr: null, len: 0 }
+
+    # The pairs of a table, in document order; empty for any other value.
+    pub fn fields(self: @TomlValue) -> Span<TomlEntry>
+        match *self
+            Table(es) => Span<TomlEntry> { ptr: es.as_ptr(), len: es.len }
+            _ => Span<TomlEntry> { ptr: null, len: 0 }
+
+    pub fn array_len(self: @TomlValue) -> i64
+        self.items().len
+
+    pub fn table_len(self: @TomlValue) -> i64
+        self.fields().len
+
+    pub fn is_table(self: @TomlValue) -> bool
+        match *self
+            Table(_) => true
+            _ => false

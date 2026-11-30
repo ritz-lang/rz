@@ -1,0 +1,184 @@
+# Corpus parity for ritzlib/toml.ritz (AGAST #5099)
+#
+# A fixed set of fixtures under tests/toml_fixtures/ is parsed by both
+# Python's `tomllib` (tools/toml_corpus.py, whose output is checked in at
+# tests/toml_corpus.json) and ritzlib.toml.  This test turns each Ritz
+# document into the same JSON shape and compares the two texts.  The tool's
+# pytest twin (tools/test_toml_corpus.py) keeps the reference in step with the
+# fixtures, so a green run here means parity on every fixture.
+#
+# The corpus is frozen on purpose: it began as every ritz.toml in the tree,
+# and went stale whenever an unrelated change added or moved one.  A fixture
+# changes only with this test, never with the wider tree.
+#
+# Run with: ./rz test ritz/ritzlib/tests
+#
+# Allocations here are copy-heavy by design (the comparison borrows a parsed
+# reference and builds a second Json tree), so this file is a consumer of the
+# accessors exactly as a port slice would be.
+
+import ritzlib.toml
+import ritzlib.json
+import ritzlib.string
+import ritzlib.strview
+import ritzlib.gvec
+import ritzlib.result
+import ritzlib.option
+import ritzlib.span
+import ritzlib.fs
+import ritzlib.os.env
+
+const REFERENCE: StrView = "projects/ritz/ritzlib/tests/toml_corpus.json"
+
+# The repository root: the nearest ancestor of the cwd holding
+# projects/ritz/ritzlib/ritz.toml.  Tests run in their package directory, so
+# four `..` reach the root; the walk makes that independent of the depth.
+fn repo_root() -> Option<String>
+    match cwd()
+        Ok(c) =>
+            var dir: StrView = c.as_view()
+            loop
+                let marker: String = path_join(dir, "projects/ritz/ritzlib/ritz.toml")
+                if path_exists(marker.as_view())
+                    return Some(string_from(dir))
+                let parent: StrView = path_dirname(dir)
+                if parent.eq(dir) or parent.len == 0
+                    break
+                dir = parent
+        Err(e) =>
+            pass
+    # A shadow run dir (build_testrun's cwd-<profile>) is outside the tree;
+    # RITZ_PATH names the compiler root, <repo>/projects/ritz.
+    match env_get("RITZ_PATH")
+        Some(paths) =>
+            var rest: StrView = paths
+            loop
+                let idx: i64 = rest.find_byte(':')
+                if idx >= rest.len
+                    return root_from_entry(rest)
+                match root_from_entry(rest.slice(0, idx))
+                    Some(root) => return Some(root)
+                    None => pass
+                rest = rest.skip(idx + 1)
+        None =>
+            pass
+    None
+
+# `<repo>/projects/ritz` -> `<repo>`.
+fn root_from_entry(entry: StrView) -> Option<String>
+    if not entry.ends_with("/projects/ritz")
+        return None
+    let root: StrView = entry.slice(0, entry.len - 14)
+    let marker: String = path_join(root, "projects/ritz/ritzlib/ritz.toml")
+    if path_exists(marker.as_view())
+        return Some(string_from(root))
+    None
+
+# The public TomlValue as the JSON value Python's tomllib produced.  A float
+# is not representable this way, and no corpus file has one (the tools script
+# aborts on one), so it is marked rather than silently rounded.
+fn value_json(v: @TomlValue) -> Json
+    match *v
+        Text(s) =>
+            Json.Str(string_from(s.as_view()))
+        Integer(n) =>
+            Json.Number(n)
+        Float(_) =>
+            Json.Str(string_from("#float"))
+        Boolean(b) =>
+            Json.Bool(b)
+        Array(xs) =>
+            var out: Vec<Json> = vec_new<Json>()
+            let items: Span<TomlValue> = v.items()
+            let base: *TomlValue = items.ptr
+            for i in 0..items.len
+                out.push(value_json(@*(base + i)))
+            Json.Array(out)
+        Table(es) =>
+            var out: Vec<JsonMember> = vec_new<JsonMember>()
+            let fields: Span<TomlEntry> = v.fields()
+            let base: *TomlEntry = fields.ptr
+            for i in 0..fields.len
+                let e: *TomlEntry = base + i
+                let key: String = string_from(e.key.as_view())
+                out.push(JsonMember { key: key, value: value_json(@e.value) })
+            Json.Object(out)
+
+fn document_json(d: @TomlDocument) -> Json
+    var out: Vec<JsonMember> = vec_new<JsonMember>()
+    let es: Span<TomlEntry> = d.entries()
+    let base: *TomlEntry = es.ptr
+    for i in 0..es.len
+        let e: *TomlEntry = base + i
+        let key: String = string_from(e.key.as_view())
+        out.push(JsonMember { key: key, value: value_json(@e.value) })
+    Json.Object(out)
+
+# Compare one reference entry with the file it names.  False on any failure:
+# a missing name, an unreadable file, a parse error, or different JSON text.
+fn matches(item: @Json, root: StrView) -> bool
+    let p: @Json = match item.get_field("path")
+        Some(v) => v
+        None => return false
+    let path: StrView = match p.get_string()
+        Some(s) => s
+        None => return false
+    let want_value: @Json = match item.get_field("value")
+        Some(v) => v
+        None => return false
+    let full: String = path_join(root, path)
+    let text: String = match read_file(full.as_view())
+        Ok(s) => s
+        Err(e) => return false
+    let doc: TomlDocument = match toml_parse(text.as_view())
+        Ok(d) => d
+        Err(e) => return false
+    var ours: Json = document_json(@doc)
+    var got: String = ours.to_string()
+    var want: String = want_value.to_string()
+    got.eq(want.as_view())
+
+# =============================================================================
+# Tests
+# =============================================================================
+
+[[test]]
+fn test_reference_exists_and_parses() -> i32
+    let root: String = match repo_root()
+        Some(r) => r
+        None => return 1
+    let ref_path: String = path_join(root.as_view(), REFERENCE)
+    let text: String = match read_file(ref_path.as_view())
+        Ok(s) => s
+        Err(e) => return 1
+    match json_parse(text.as_view())
+        Ok(j) => pass
+        Err(e) => return 1
+    0
+
+[[test]]
+fn test_every_corpus_file_matches_tomllib() -> i32
+    let root: String = match repo_root()
+        Some(r) => r
+        None => return 1
+    let ref_path: String = path_join(root.as_view(), REFERENCE)
+    let text: String = match read_file(ref_path.as_view())
+        Ok(s) => s
+        Err(e) => return 1
+    let ref: Json = match json_parse(text.as_view())
+        Ok(j) => j
+        Err(e) => return 1
+    let files: @Json = match ref.get_field("files")
+        Some(v) => v
+        None => return 1
+    let items: Span<Json> = files.items()
+    # The reference must cover the whole fixed fixture set, not a sample.
+    assert items.len >= 8, "corpus reference has too few fixtures"
+    let base: *Json = items.ptr
+    var failures: i64 = 0
+    for i in 0..items.len
+        let item: @Json = @*(base + i)
+        if not matches(item, root.as_view())
+            failures += 1
+    assert failures == 0, "a corpus ritz.toml differs from tomllib"
+    0
