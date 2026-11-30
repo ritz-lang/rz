@@ -11,17 +11,23 @@ the package into main.yml's builder-matrix job (AGAST #4825): one container
 run of the published builder image's ritz1_selfhosted, isolated from the
 host toolchain, instead of a step running the Makefile target on the
 runner. test_builder_matrix.py pins that opt-in and the matrix job itself;
-this file pins the sweep exclusion and the local Makefile entry point.
+this file pins the sweep exclusion, the local Makefile entry point, and that
+the matrix entry really runs the suite.
 
-These pin both halves: the sweep skips the package, and a dedicated entry
-really builds and runs its ritzunit suite with that compiler. An exclusion
-whose stated gate ran nothing would hide the package from every gate.
+These are static pins on purpose (AGAST #5098). The file used to run the
+entry for real (`make ... suite`), but that is a package build, not a unit
+test: on a cache miss it rebuilds the compiler and the package (~7 -> 137
+CPU-s), which turned every ritz1 train's `[tools/ unit tests]` step
+false-red against its CPU budget with 0 tests failed. The real run is the
+builder-matrix job's, and tools/test_tools_no_package_builds.py holds the
+next package build out of this suite. An exclusion whose stated gate ran
+nothing would still hide the package from every gate, so the matrix pin
+below checks its entry is a test run, not `build_only`.
 """
 
 import importlib.machinery
 import importlib.util
 import re
-import subprocess
 import sys
 from pathlib import Path
 
@@ -91,6 +97,15 @@ class TestSweepExcludesBuddhafinger:
         # #4825), which runs it inside the published builder image.
         assert "buddhafinger" in builder_matrix.list_packages(rz=rz)
 
+    def test_the_builder_matrix_entry_runs_the_suite(self):
+        # AGAST #5098: the real build+test is the builder-matrix job's, not
+        # this suite's. The entry must not be `build_only`: that would build
+        # the package and never run its tests, leaving its stated gate empty.
+        entry = next(e for e in builder_matrix.matrix_entries(workspace=WORKSPACE)
+                     if e["package"] == "buddhafinger")
+        assert entry["path"] == PKG_REL
+        assert entry["build_only"] is False
+
     def test_harland_boot_is_a_build_all_step_after_qemu(self):
         # AGAST #4920: the Harland acceptance boot (#4833) is its own step in
         # the job that installs QEMU, which GitHub and ci-local (the train
@@ -146,16 +161,3 @@ def test_core_does_not_import_platform_adapters():
     leaks = [(p.name, ln) for p in core for ln in p.read_text().splitlines()
              if re.match(r"\s*import\s+(platform\b|ritzlib\.(fd|sys|term|process|fs)\b)", ln)]
     assert leaks == []
-
-
-@pytest.mark.integration
-def test_dedicated_entry_runs_the_suite_under_ritz1_selfhosted():
-    # `suite`, not `test`: the Harland boot needs QEMU (AGAST #4920).
-    r = subprocess.run(["make", "-C", str(PKG), "suite"], cwd=WORKSPACE,
-                       capture_output=True, text=True, timeout=900)
-    out = r.stdout + r.stderr
-    assert r.returncode == 0, out
-    assert "compiler=ritz1_selfhosted" in out or "ritz1_selfhosted" in out, out
-    passed = [int(n) for n in re.findall(r"(\d+) passed", out)]
-    assert passed and max(passed) >= 1, out
-    assert not re.search(r"[1-9]\d* failed", out), out

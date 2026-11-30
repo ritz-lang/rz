@@ -122,8 +122,12 @@ tools-unit:
 TOOLS_RATCHETS = tools/test_ritz1_*.py tools/test_ritz0_*.py tools/test_ritzgen_*.py \
 	tools/test_grammar_*.py tools/test_enum_ast_nodes.py tools/test_corpus_parses.py \
 	tools/test_known_failures.py tools/test_ci_local.py tools/test_standard_callers.py \
-	tools/test_standard_pins/*.py
+	tools/test_standard_pins/*.py tools/test_tools_no_package_builds.py
 TOOLS_RATCHETS_OUT = tools/test_ritz1_incremental_deps.py
+# tools/test_tools_no_package_builds.py (AGAST #5098) joins them: it reads
+# tools/ sources to keep a package build out of the unit suite, and running it
+# in every room's smoke and the train precheck catches the next one before a
+# gate rather than as a false-red train.
 #
 # tools/test_standard_pins/ (AGAST #4904): the down-only C-shape pins over
 # ritzlib sources (test_cshape_*.py) ran in tools-unit alone, so #4820's car

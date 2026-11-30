@@ -29,10 +29,12 @@ build:
 test: suite
 	$(MAKE) harland-test
 
-# The ritzunit suites alone: no QEMU. tools/test_buddhafinger_isolation.py
-# runs this on hosts without it (GitHub's bootstrap runner, AGAST #4920);
-# main.yml's build-all job runs harland-test as its own step after
-# installing QEMU, and ci-local runs that step on every train gate.
+# The ritzunit suites alone: no QEMU. Nothing in the tools/ pytest runs this
+# any more (AGAST #5098: it is a package build, not a unit test); the room
+# smoke plan runs it for a buddhafinger change (`entry:buddhafinger`), and
+# CI runs the same `rz test` in the builder-matrix job. main.yml's build-all
+# job runs harland-test as its own step after installing QEMU, and ci-local
+# runs that step on every train gate.
 suite: build
 	$(RZ) test buddhafinger --compiler $(COMPILER)
 

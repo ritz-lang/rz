@@ -250,8 +250,10 @@ make -C projects/buddhafinger harland-test    # the QEMU test alone
 The editor builds and tests with `ritz1_selfhosted` only, and the Makefile
 passes it to every `rz` call (`rz`'s default is ritz0). rz.toml's
 `[workspace.exclude]` keeps the package out of the `rz build --all` /
-`rz test --all` sweeps, and CI runs the command above instead.
-`projects/ritz/tools/test_buddhafinger_isolation.py` checks both.
+`rz test --all` sweeps; CI's gate is main.yml's builder-matrix job, which
+runs the package's tests in the published builder image (AGAST #4826).
+`projects/ritz/tools/test_buddhafinger_isolation.py` pins the exclusion,
+this Makefile entry, and that matrix entry.
 
 ## Benchmarks
 
