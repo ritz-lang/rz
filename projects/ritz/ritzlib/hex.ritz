@@ -1,0 +1,154 @@
+# ritzlib/hex.ritz - hexadecimal encoding and decoding of bytes
+#
+# Lower- and upper-case encoding, and decoding that accepts either case and
+# reports a typed `HexError` for an invalid digit or an odd length. Encode
+# into a new String or a caller's buffer; decode into a new Vec<u8> or a
+# caller's buffer.
+
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.int_ops { checked_mul }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_new, string_with_cap }
+import ritzlib.strview { StrView }
+
+# Why hex text did not decode. Every position is a byte offset into the
+# input the caller gave.
+pub enum HexError
+    InvalidCharacter(u8, i64)   # the byte, and where it is
+    InvalidLength(i64)          # a negative byte count to encode
+    OddLength(i64)              # an odd number of digits
+    BufferTooSmall(i64)         # the output length needed
+    Overflow                    # a length that does not fit i64
+
+impl HexError
+    # A human-readable message naming the failure and its offset.
+    pub fn describe(self: @HexError) -> String
+        var out: String = string_new()
+        match self
+            InvalidCharacter(b, off) => format_into(@&out, "invalid hex byte {b} at offset {off}")
+            InvalidLength(n) => format_into(@&out, "invalid hex length {n}")
+            OddLength(n) => format_into(@&out, "hex text has odd length {n}")
+            BufferTooSmall(n) => format_into(@&out, "hex output needs {n} bytes")
+            Overflow => format_into(@&out, "hex length overflows i64")
+        out
+
+# ============================================================================
+# Lengths
+# ============================================================================
+
+# The number of hex characters `data_len` bytes encode to: twice the count.
+pub fn hex_encoded_len(data_len: i64) -> Result<i64, HexError>
+    if data_len < 0
+        return Err(HexError.InvalidLength(data_len))
+    match checked_mul(data_len, 2)
+        Some(n) => Ok(n)
+        None => Err(HexError.Overflow)
+
+# The number of bytes `text` decodes to, or `OddLength`.
+pub fn hex_decoded_len(text: StrView) -> Result<i64, HexError>
+    if text.len % 2 != 0
+        return Err(HexError.OddLength(text.len))
+    Ok(text.len / 2)
+
+# ============================================================================
+# Encoding
+# ============================================================================
+
+# `data` as lower-case hex. The caller owns the String.
+pub fn hex_encode(data: [u8]) -> String
+    encode_owned(data, false)
+
+# `data` as upper-case hex. The caller owns the String.
+pub fn hex_encode_upper(data: [u8]) -> String
+    encode_owned(data, true)
+
+# Lower-case hex into `out`; returns the characters written, or
+# `BufferTooSmall` with the length needed.
+pub fn hex_encode_into(out: [u8], data: [u8]) -> Result<i64, HexError>
+    encode_into(out, data, false)
+
+# Upper-case hex into `out`; same contract as `hex_encode_into`.
+pub fn hex_encode_into_upper(out: [u8], data: [u8]) -> Result<i64, HexError>
+    encode_into(out, data, true)
+
+# A capacity hint for the owned encoder; `push` grows past any hint.
+fn encode_capacity(data_len: i64) -> i64
+    match hex_encoded_len(data_len)
+        Ok(n) => n
+        Err(_) => data_len
+
+# One digit for the nibble `n` (below 16).
+fn hex_nibble_char(n: u8, upper: bool) -> u8
+    if n < 10
+        n + 48
+    else if upper
+        n + 55
+    else
+        n + 87
+
+fn encode_owned(data: [u8], upper: bool) -> String
+    var out: String = string_with_cap(encode_capacity(data.len))
+    for b in data
+        out.push(hex_nibble_char(b >> 4, upper))
+        out.push(hex_nibble_char(b & 15, upper))
+    out
+
+fn encode_into(out: [u8], data: [u8], upper: bool) -> Result<i64, HexError>
+    let need: i64 = hex_encoded_len(data.len)?
+    if need > out.len
+        return Err(HexError.BufferTooSmall(need))
+    var o: i64 = 0
+    for b in data
+        out[o] = hex_nibble_char(b >> 4, upper)
+        out[o + 1] = hex_nibble_char(b & 15, upper)
+        o += 2
+    Ok(o)
+
+# ============================================================================
+# Decoding
+# ============================================================================
+
+# The bytes `text` decodes to, accepting either case. The caller owns the
+# Vec.
+pub fn hex_decode(text: StrView) -> Result<Vec<u8>, HexError>
+    let need: i64 = hex_decoded_len(text)?
+    var out: Vec<u8> = vec_zeroed<u8>(need)
+    let span: [u8] = span_from_vec(@out)
+    hex_decode_into(span, text)?
+    Ok(out)
+
+# Decoded bytes into `out`; returns how many were written, or
+# `BufferTooSmall` with the length needed. The input is still validated when
+# it does not fit, so a bad digit is reported ahead of the size.
+pub fn hex_decode_into(out: [u8], text: StrView) -> Result<i64, HexError>
+    if text.len % 2 != 0
+        return Err(HexError.OddLength(text.len))
+    var i: i64 = 0
+    var o: i64 = 0
+    while i + 1 < text.len
+        let high: u8 = match hex_nibble(text.get(i))
+            Some(v) => v
+            None => return Err(HexError.InvalidCharacter(text.get(i), i))
+        let low: u8 = match hex_nibble(text.get(i + 1))
+            Some(v) => v
+            None => return Err(HexError.InvalidCharacter(text.get(i + 1), i + 1))
+        if o < out.len
+            out[o] = (high << 4) | low
+        o += 1
+        i += 2
+    if o > out.len
+        return Err(HexError.BufferTooSmall(o))
+    Ok(o)
+
+# The value of one hex digit in either case, or None.
+fn hex_nibble(b: u8) -> Option<u8>
+    if b >= '0' and b <= '9'
+        Some(b - 48)
+    else if b >= 'a' and b <= 'f'
+        Some(b - 87)
+    else if b >= 'A' and b <= 'F'
+        Some(b - 55)
+    else
+        None

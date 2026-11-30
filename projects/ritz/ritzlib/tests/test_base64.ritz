@@ -1,0 +1,501 @@
+# Tests for ritzlib/base64.ritz: RFC 4648 base64, both alphabets.
+#
+# The vectors are RFC 4648 §10; the error cases pin the offset each typed
+# error reports, and the round-trip property covers every length and both
+# alphabets with a deterministic pseudo-random byte stream.
+
+import ritzlib.base64
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.span { span_from_strview, span_from_vec }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+struct Vector
+    text: StrView
+    bytes: StrView
+
+const RFC4648: [7]Vector = [
+    Vector { text: "", bytes: "" },
+    Vector { text: "Zg==", bytes: "f" },
+    Vector { text: "Zm8=", bytes: "fo" },
+    Vector { text: "Zm9v", bytes: "foo" },
+    Vector { text: "Zm9vYg==", bytes: "foob" },
+    Vector { text: "Zm9vYmE=", bytes: "fooba" },
+    Vector { text: "Zm9vYmFy", bytes: "foobar" }
+]
+
+# True when `v` holds exactly `want`.
+fn holds(v: Vec<u8>, want: StrView) -> bool
+    if v.len != want.len
+        return false
+    for i in 0..v.len
+        if v.get(i) != want.get(i)
+            return false
+    true
+
+# True when `v` holds exactly the bytes of `want`.
+fn same_bytes(v: Vec<u8>, want: [u8]) -> bool
+    if v.len != want.len
+        return false
+    for i in 0..v.len
+        if v.get(i) != want.get(i)
+            return false
+    true
+
+fn next_rand(state: u64) -> u64
+    var x: u64 = state
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    x
+
+# ============================================================================
+# RFC 4648 vectors
+# ============================================================================
+
+[[test]]
+fn test_encode_rfc4648_vectors() -> i32
+    for c in RFC4648
+        let got: String = base64_encode(span_from_strview(c.bytes), Alphabet.Standard)
+        assert got.as_view().eq(c.text), "RFC 4648 encode vector"
+    0
+
+[[test]]
+fn test_decode_rfc4648_vectors() -> i32
+    for c in RFC4648
+        match base64_decode(c.text, Alphabet.Standard)
+            Ok(v) =>
+                assert holds(v, c.bytes), "RFC 4648 decode vector"
+            Err(_) =>
+                assert false, "an RFC 4648 vector did not decode"
+    0
+
+[[test]]
+fn test_encode_unpadded_drops_equals() -> i32
+    let one: String = base64_encode_unpadded(span_from_strview("f"), Alphabet.Standard)
+    let two: String = base64_encode_unpadded(span_from_strview("fo"), Alphabet.Standard)
+    let three: String = base64_encode_unpadded(span_from_strview("foo"), Alphabet.Standard)
+    assert one.as_view().eq("Zg"), "one byte unpadded"
+    assert two.as_view().eq("Zm8"), "two bytes unpadded"
+    assert three.as_view().eq("Zm9v"), "three bytes unpadded"
+    0
+
+[[test]]
+fn test_decode_accepts_padded_and_unpadded() -> i32
+    match base64_decode("Zg==", Alphabet.Standard)
+        Ok(v) =>
+            assert holds(v, "f"), "padded one byte"
+        Err(_) =>
+            assert false, "padded one byte did not decode"
+    match base64_decode("Zg", Alphabet.Standard)
+        Ok(v) =>
+            assert holds(v, "f"), "unpadded one byte"
+        Err(_) =>
+            assert false, "unpadded one byte did not decode"
+    match base64_decode("Zm8=", Alphabet.Standard)
+        Ok(v) =>
+            assert holds(v, "fo"), "padded two bytes"
+        Err(_) =>
+            assert false, "padded two bytes did not decode"
+    match base64_decode("Zm8", Alphabet.Standard)
+        Ok(v) =>
+            assert holds(v, "fo"), "unpadded two bytes"
+        Err(_) =>
+            assert false, "unpadded two bytes did not decode"
+    0
+
+# ============================================================================
+# Alphabets
+# ============================================================================
+
+[[test]]
+fn test_url_safe_alphabet_uses_dash_and_underscore() -> i32
+    var bytes: [2]u8
+    bytes[0] = 0xfb
+    bytes[1] = 0xff
+    let standard: String = base64_encode(@bytes, Alphabet.Standard)
+    let urlsafe: String = base64_encode(@bytes, Alphabet.UrlSafe)
+    assert standard.as_view().eq("+/8="), "standard alphabet uses + and /"
+    assert urlsafe.as_view().eq("-_8="), "url-safe alphabet uses - and _"
+    match base64_decode("-_8=", Alphabet.UrlSafe)
+        Ok(v) =>
+            assert v.len == 2, "url-safe decoded length"
+            assert v.get(0) == 0xfb
+            assert v.get(1) == 0xff
+        Err(_) =>
+            assert false, "url-safe text did not decode"
+    0
+
+[[test]]
+fn test_decode_rejects_the_other_alphabets_characters() -> i32
+    match base64_decode("+/8=", Alphabet.UrlSafe)
+        Ok(_) =>
+            assert false, "url-safe decode took '+'"
+        Err(e) =>
+            match e
+                InvalidCharacter(b, off) =>
+                    assert b == '+'
+                    assert off == 0
+                _ =>
+                    assert false, "wrong error for '+' under url-safe"
+    match base64_decode("-_8=", Alphabet.Standard)
+        Ok(_) =>
+            assert false, "standard decode took '-'"
+        Err(e) =>
+            match e
+                InvalidCharacter(b, off) =>
+                    assert b == '-'
+                    assert off == 0
+                _ =>
+                    assert false, "wrong error for '-' under standard"
+    0
+
+# ============================================================================
+# Whitespace: strict rejects, lenient skips (MIME/PEM line breaks)
+# ============================================================================
+
+[[test]]
+fn test_strict_decode_rejects_whitespace() -> i32
+    match base64_decode("Zm9v\nYmFy", Alphabet.Standard)
+        Ok(_) =>
+            assert false, "strict decode skipped a newline"
+        Err(e) =>
+            match e
+                InvalidCharacter(b, off) =>
+                    assert b == '\n'
+                    assert off == 4
+                _ =>
+                    assert false, "wrong error for a newline"
+    0
+
+[[test]]
+fn test_lenient_decode_skips_whitespace() -> i32
+    match base64_decode_lenient("Zm9v\nYmFy\n", Alphabet.Standard)
+        Ok(v) =>
+            assert holds(v, "foobar"), "MIME line breaks"
+        Err(_) =>
+            assert false, "lenient decode refused line breaks"
+    match base64_decode_lenient("  Zg==\t\r\n", Alphabet.Standard)
+        Ok(v) =>
+            assert holds(v, "f"), "surrounding whitespace"
+        Err(_) =>
+            assert false, "lenient decode refused surrounding whitespace"
+    match base64_decode_lenient("Zm9v YmFy", Alphabet.Standard)
+        Ok(v) =>
+            assert holds(v, "foobar"), "spaces"
+        Err(_) =>
+            assert false, "lenient decode refused spaces"
+    0
+
+# ============================================================================
+# Errors, each with the byte offset
+# ============================================================================
+
+[[test]]
+fn test_decode_rejects_invalid_character_with_offset() -> i32
+    match base64_decode("Zm9v!", Alphabet.Standard)
+        Ok(_) =>
+            assert false, "decode accepted '!'"
+        Err(e) =>
+            match e
+                InvalidCharacter(b, off) =>
+                    assert b == '!'
+                    assert off == 4
+                _ =>
+                    assert false, "wrong error for '!'"
+    0
+
+[[test]]
+fn test_decode_rejects_bad_padding() -> i32
+    # '=' with fewer than two data symbols before it.
+    match base64_decode("=", Alphabet.Standard)
+        Ok(_) =>
+            assert false, "decode accepted a bare '='"
+        Err(e) =>
+            match e
+                BadPadding(off) =>
+                    assert off == 0
+                _ =>
+                    assert false, "bare '=' is not BadPadding"
+    match base64_decode("Z=", Alphabet.Standard)
+        Ok(_) =>
+            assert false, "decode accepted one symbol then '='"
+        Err(e) =>
+            match e
+                BadPadding(off) =>
+                    assert off == 1
+                _ =>
+                    assert false, "one symbol then '=' is not BadPadding"
+    # Incomplete padding: two data symbols and one '='.
+    match base64_decode("Zg=", Alphabet.Standard)
+        Ok(_) =>
+            assert false, "decode accepted incomplete padding"
+        Err(e) =>
+            match e
+                BadPadding(off) =>
+                    assert off == 2
+                _ =>
+                    assert false, "incomplete padding is not BadPadding"
+    # Too much padding.
+    match base64_decode("Zg===", Alphabet.Standard)
+        Ok(_) =>
+            assert false, "decode accepted three '='"
+        Err(e) =>
+            match e
+                BadPadding(off) =>
+                    assert off == 4
+                _ =>
+                    assert false, "three '=' is not BadPadding"
+    # Data after padding.
+    match base64_decode("Zg==A", Alphabet.Standard)
+        Ok(_) =>
+            assert false, "decode accepted data after padding"
+        Err(e) =>
+            match e
+                BadPadding(off) =>
+                    assert off == 4
+                _ =>
+                    assert false, "data after padding is not BadPadding"
+    0
+
+[[test]]
+fn test_decode_rejects_nonzero_trailing_bits() -> i32
+    # Two symbols: the low four bits of the second must be zero.
+    match base64_decode("Zh==", Alphabet.Standard)
+        Ok(_) =>
+            assert false, "decode accepted nonzero trailing bits"
+        Err(e) =>
+            match e
+                TrailingBits(off) =>
+                    assert off == 1
+                _ =>
+                    assert false, "trailing bits are not TrailingBits"
+    match base64_decode("Zh", Alphabet.Standard)
+        Ok(_) =>
+            assert false, "unpadded decode accepted nonzero trailing bits"
+        Err(e) =>
+            match e
+                TrailingBits(off) =>
+                    assert off == 1
+                _ =>
+                    assert false, "unpadded trailing bits are not TrailingBits"
+    # Three symbols: the low two bits of the third must be zero.
+    match base64_decode("Zm9=", Alphabet.Standard)
+        Ok(_) =>
+            assert false, "decode accepted nonzero trailing bits"
+        Err(e) =>
+            match e
+                TrailingBits(off) =>
+                    assert off == 2
+                _ =>
+                    assert false, "trailing bits are not TrailingBits"
+    0
+
+[[test]]
+fn test_decode_rejects_a_lone_leftover_symbol() -> i32
+    match base64_decode("Z", Alphabet.Standard)
+        Ok(_) =>
+            assert false, "decode accepted a lone symbol"
+        Err(e) =>
+            match e
+                InvalidLength(off) =>
+                    assert off == 0
+                _ =>
+                    assert false, "lone symbol is not InvalidLength"
+    match base64_decode("Zm9vZ", Alphabet.Standard)
+        Ok(_) =>
+            assert false, "decode accepted a leftover symbol"
+        Err(e) =>
+            match e
+                InvalidLength(off) =>
+                    assert off == 4
+                _ =>
+                    assert false, "leftover symbol is not InvalidLength"
+    0
+
+# ============================================================================
+# Into the caller's buffer
+# ============================================================================
+
+[[test]]
+fn test_encode_into_writes_and_counts() -> i32
+    var out: [8]u8 = [0; 8]
+    match base64_encode_into(@out, span_from_strview("foobar"), Alphabet.Standard)
+        Ok(n) =>
+            assert n == 8
+            assert out[0] == 'Z'
+            assert out[1] == 'm'
+            assert out[7] == 'y'
+        Err(_) =>
+            assert false, "encode into a big buffer failed"
+    0
+
+[[test]]
+fn test_encode_into_reports_a_short_buffer() -> i32
+    var out: [3]u8 = [0; 3]
+    match base64_encode_into(@out, span_from_strview("foobar"), Alphabet.Standard)
+        Ok(_) =>
+            assert false, "encode into a short buffer succeeded"
+        Err(e) =>
+            match e
+                BufferTooSmall(n) =>
+                    assert n == 8
+                _ =>
+                    assert false, "short buffer is not BufferTooSmall"
+    0
+
+[[test]]
+fn test_decode_into_writes_and_counts() -> i32
+    var out: [3]u8 = [0; 3]
+    match base64_decode_into(@out, "Zm9v", Alphabet.Standard)
+        Ok(n) =>
+            assert n == 3
+            assert out[0] == 'f'
+            assert out[1] == 'o'
+            assert out[2] == 'o'
+        Err(_) =>
+            assert false, "decode into a big buffer failed"
+    0
+
+[[test]]
+fn test_decode_into_reports_a_short_buffer() -> i32
+    var out: [2]u8 = [0; 2]
+    match base64_decode_into(@out, "Zm9v", Alphabet.Standard)
+        Ok(_) =>
+            assert false, "decode into a short buffer succeeded"
+        Err(e) =>
+            match e
+                BufferTooSmall(n) =>
+                    assert n == 3
+                _ =>
+                    assert false, "short buffer is not BufferTooSmall"
+    0
+
+[[test]]
+fn test_encode_into_unpadded_writes_and_counts() -> i32
+    var out: [4]u8 = [0; 4]
+    match base64_encode_into_unpadded(@out, span_from_strview("f"), Alphabet.Standard)
+        Ok(n) =>
+            assert n == 2
+            assert out[0] == 'Z'
+            assert out[1] == 'g'
+        Err(_) =>
+            assert false, "unpadded encode into a buffer failed"
+    0
+
+[[test]]
+fn test_decode_into_lenient_skips_whitespace() -> i32
+    var out: [6]u8 = [0; 6]
+    match base64_decode_into_lenient(@out, "Zm9v\nYmFy\n", Alphabet.Standard)
+        Ok(n) =>
+            assert n == 6
+            assert out[0] == 'f'
+            assert out[5] == 'r'
+        Err(_) =>
+            assert false, "lenient decode into a buffer failed"
+    0
+
+[[test]]
+fn test_error_describe_names_the_offset() -> i32
+    match base64_decode("Zm9v!", Alphabet.Standard)
+        Ok(_) =>
+            assert false, "decode accepted '!'"
+        Err(e) =>
+            let text: String = e.describe()
+            assert text.contains("offset"), "describe names the offset"
+    0
+
+# ============================================================================
+# Lengths
+# ============================================================================
+
+[[test]]
+fn test_encoded_len_matches_the_output() -> i32
+    for n in 0..10
+        match base64_encoded_len(n, Padding.Padded)
+            Ok(padded) =>
+                assert padded == ((n + 2) / 3) * 4, "padded length"
+            Err(_) =>
+                assert false, "padded length refused a small count"
+        match base64_encoded_len(n, Padding.Unpadded)
+            Ok(unpadded) =>
+                let rem: i64 = n % 3
+                let want: i64 = if rem == 0 then (n / 3) * 4 else (n / 3) * 4 + rem + 1
+                assert unpadded == want, "unpadded length"
+            Err(_) =>
+                assert false, "unpadded length refused a small count"
+    match base64_encoded_len(0 - 1, Padding.Padded)
+        Ok(_) =>
+            assert false, "a negative length has no encoding"
+        Err(e) =>
+            match e
+                InvalidLength(n) =>
+                    assert n == 0 - 1
+                _ =>
+                    assert false, "negative length is not InvalidLength"
+    0
+
+[[test]]
+fn test_decoded_len_matches_the_decode() -> i32
+    match base64_decoded_len("Zm9vYmFy", Alphabet.Standard)
+        Ok(n) =>
+            assert n == 6
+        Err(_) =>
+            assert false, "decoded length of Zm9vYmFy"
+    match base64_decoded_len("Zg==", Alphabet.Standard)
+        Ok(n) =>
+            assert n == 1
+        Err(_) =>
+            assert false, "decoded length of Zg=="
+    match base64_decoded_len_lenient("Zm9v\nYmFy\n", Alphabet.Standard)
+        Ok(n) =>
+            assert n == 6
+        Err(_) =>
+            assert false, "lenient decoded length"
+    0
+
+# ============================================================================
+# Round-trip property
+# ============================================================================
+
+[[test]]
+fn test_round_trip_every_single_byte() -> i32
+    for b in 0..256
+        var one: [1]u8
+        one[0] = b as u8
+        let text: String = base64_encode(@one, Alphabet.Standard)
+        match base64_decode(text.as_view(), Alphabet.Standard)
+            Ok(v) =>
+                assert v.len == 1, "single-byte round trip length"
+                assert (v.get(0) as i64) == b, "single-byte round trip value"
+            Err(_) =>
+                assert false, "our own single-byte encoding did not decode"
+    0
+
+[[test]]
+fn test_round_trip_random_lengths_and_alphabets() -> i32
+    let alphabets: [2]Alphabet = [Alphabet.Standard, Alphabet.UrlSafe]
+    var state: u64 = 0x9e3779b97f4a7c15
+    var buf: [64]u8 = [0; 64]
+    for n in 0..65
+        for i in 0..n
+            state = next_rand(state)
+            buf[i] = (state & 0xff) as u8
+        var data: Vec<u8> = vec_new<u8>()
+        for i in 0..n
+            data.push(buf[i])
+        let all: [u8] = span_from_vec(@data)
+        for al in alphabets
+            let padded: String = base64_encode(all, al)
+            match base64_decode(padded.as_view(), al)
+                Ok(v) =>
+                    assert same_bytes(v, all), "padded round trip"
+                Err(_) =>
+                    assert false, "our padded encoding did not decode"
+            let unpadded: String = base64_encode_unpadded(all, al)
+            match base64_decode(unpadded.as_view(), al)
+                Ok(v) =>
+                    assert same_bytes(v, all), "unpadded round trip"
+                Err(_) =>
+                    assert false, "our unpadded encoding did not decode"
+    0

@@ -69,6 +69,7 @@ pub fn main() -> i32
 | `async/runtime.ritz` | `ritzlib.async.runtime` | Drive one future on one io_uring |
 | `async/tasks.ritz` | `ritzlib.async.tasks` | Multi-task async executor with io_uring |
 | `async_net.ritz` | `ritzlib.async_net` | Async TCP networking |
+| `base64.ritz` | `ritzlib.base64` | RFC 4648 base64: standard and URL-safe alphabets |
 | `bigint.ritz` | `ritzlib.bigint` | arbitrary-precision signed integers, Python semantics |
 | `box.ritz` | `ritzlib.box` | Owned heap allocation |
 | `buf.ritz` | `ritzlib.buf` | Buffer and reader utilities for parsing |
@@ -98,6 +99,7 @@ pub fn main() -> i32
 | `hash.ritz` | `ritzlib.hash` | keyed hashing: the Hash trait, and FNV-1a |
 | `hashmap.ritz` | `ritzlib.hashmap` | Hash maps: HashMap<K, V>, and HashMapI64 |
 | `heap.ritz` | `ritzlib.heap` | Binary heap priority queue (BinaryHeap<T: Ord>) |
+| `hex.ritz` | `ritzlib.hex` | hexadecimal encoding and decoding of bytes |
 | `indexmap.ritz` | `ritzlib.indexmap` | Insertion-ordered hash map, IndexMap<K, V> |
 | `int_ops.ritz` | `ritzlib.int_ops` | checked and overflowing arithmetic on every integer type |
 | `intern.ritz` | `ritzlib.intern` | Interned strings: Symbol and Interner |

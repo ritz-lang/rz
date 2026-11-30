@@ -140,6 +140,8 @@ itself.
     - [utf16](#utf16) - UTF-16 code units, lone surrogates, and WTF-8
     - [elf](#elf) - ELF binary parsing
     - [endian](#endian) - Big- and little-endian integers in a byte buffer
+    - [base64](#base64) - RFC 4648 base64, standard and URL-safe
+    - [hex](#hex) - Hexadecimal encode and decode
     - [testing](#testing) - Removed; use `assert`
 
 ---
@@ -4668,6 +4670,74 @@ fn main() -> i32
 
 Swapping the bytes of an integer value is the language's `x.swap_bytes()`
 (`ritzlib/tests/test_bitops.ritz`), not this module.
+
+---
+
+### base64
+
+**Module**: `ritzlib.base64`
+
+RFC 4648 base64 for HTTP Basic auth, data: URLs and PEM tooling, with both the
+standard (`+`/`/`) and URL-safe (`-`/`_`) alphabets, padded or unpadded.
+Decoding is strict by default: an invalid character, wrong padding or
+non-zero trailing bits is a `Base64Error` naming the byte offset.
+`base64_decode_lenient` skips ASCII whitespace, so a PEM body decodes without
+pre-processing. The value and character maps are computed arithmetically,
+with no table indexed by a data byte, so decoding has no cache-timing channel
+on key material (AGAST #5246).
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `base64_encode` | `fn(data: [u8], alphabet: Alphabet) -> String` | Padded encode into a new String |
+| `base64_encode_unpadded` | `fn(data: [u8], alphabet: Alphabet) -> String` | Encode with no '=' |
+| `base64_encode_into` | `fn(out: [u8], data: [u8], alphabet: Alphabet) -> Result<i64, Base64Error>` | Padded encode into a buffer |
+| `base64_decode` | `fn(text: StrView, alphabet: Alphabet) -> Result<Vec<u8>, Base64Error>` | Strict decode into a new Vec |
+| `base64_decode_lenient` | `fn(text: StrView, alphabet: Alphabet) -> Result<Vec<u8>, Base64Error>` | Decode, skipping whitespace |
+| `base64_decode_into` | `fn(out: [u8], text: StrView, alphabet: Alphabet) -> Result<i64, Base64Error>` | Strict decode into a buffer |
+| `base64_encoded_len` | `fn(data_len: i64, padding: Padding) -> Result<i64, Base64Error>` | Characters a byte count encodes to |
+| `base64_decoded_len` | `fn(text: StrView, alphabet: Alphabet) -> Result<i64, Base64Error>` | Bytes a text decodes to |
+
+```ritz
+import ritzlib.base64
+
+fn main() -> i32
+    let text = base64_encode("hello", Alphabet.Standard)
+    match base64_decode_lenient(text.as_view(), Alphabet.Standard)
+        Ok(bytes) => if bytes.len == 5 then 0 else 1
+        Err(_) => 2
+```
+
+---
+
+### hex
+
+**Module**: `ritzlib.hex`
+
+Lower- and upper-case hexadecimal for byte spans, with decoding that accepts
+either case. A bad digit or an odd digit count is a typed `HexError` carrying
+the byte offset; encode and decode each work into a new container or a
+caller's buffer (AGAST #5246).
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `hex_encode` | `fn(data: [u8]) -> String` | Lower-case hex into a new String |
+| `hex_encode_upper` | `fn(data: [u8]) -> String` | Upper-case hex into a new String |
+| `hex_encode_into` | `fn(out: [u8], data: [u8]) -> Result<i64, HexError>` | Lower-case hex into a buffer |
+| `hex_encode_into_upper` | `fn(out: [u8], data: [u8]) -> Result<i64, HexError>` | Upper-case hex into a buffer |
+| `hex_decode` | `fn(text: StrView) -> Result<Vec<u8>, HexError>` | Decode into a new Vec |
+| `hex_decode_into` | `fn(out: [u8], text: StrView) -> Result<i64, HexError>` | Decode into a buffer |
+| `hex_encoded_len` | `fn(data_len: i64) -> Result<i64, HexError>` | Characters a byte count encodes to |
+| `hex_decoded_len` | `fn(text: StrView) -> Result<i64, HexError>` | Bytes a text decodes to |
+
+```ritz
+import ritzlib.hex
+
+fn main() -> i32
+    let text = hex_encode("hi")
+    match hex_decode(text.as_view())
+        Ok(bytes) => if bytes.len == 2 then 0 else 1
+        Err(_) => 2
+```
 
 ---
 
