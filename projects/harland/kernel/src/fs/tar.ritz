@@ -25,6 +25,9 @@
 import klog { klog, klog_dec }
 import serial { StrView }
 import ritzlib.strview { strview_from_ptr }
+import ritzlib.span { Span }
+import ritzlib.result { Result }
+import ritzlib.option { Option }
 
 # ============================================================================
 # TAR Constants
@@ -207,6 +210,80 @@ pub fn tar_parse_header(header: *u8, entry: *TarEntry) -> i32
     (*entry).data_offset = 0
 
     0
+
+# ============================================================================
+# In-memory archive walk
+# ============================================================================
+#
+# An archive the bootloader read into RAM is walked where it lies: a header is
+# the 512 bytes at `offset`, and a file's data is the blocks that follow it.
+# Every read is bounds-checked against the image's length, so a truncated
+# image or a size field reaching past its end is an error, never a read past
+# the image.
+
+const TAR_CHECKSUM_OFFSET: u64 = 148
+const TAR_CHECKSUM_SIZE: u64 = 8
+
+# Why an in-memory archive is not walkable.
+pub enum TarImageError
+    ShortHeader(u64)      # fewer than 512 bytes remain at this offset
+    BadHeader(u64)        # the block at this offset is not a TAR header
+    SizePastEnd(u64)      # a file's data runs past the image
+
+# Walks a TAR archive held in memory. `image` is borrowed: it must outlive the
+# walker.
+pub struct TarWalker
+    image: Span<u8>
+    offset: u64           # the next header's byte offset
+
+# A walker at the image's first header.
+pub fn tar_walker_new(image: Span<u8>) -> TarWalker
+    TarWalker { image: image, offset: 0 }
+
+# Whether `count` bytes at `buf` are all zero.
+fn bytes_all_zero(buf: *u8, count: u64) -> bool
+    for i in 0..count
+        if *(buf + i as i64) != 0
+            return false
+    true
+
+# Whether the header's checksum field matches the header's bytes, with the
+# checksum field itself read as spaces (POSIX TAR).
+fn tar_checksum_ok(header: *u8) -> bool
+    let stored: u64 = tar_parse_octal(header + TAR_CHECKSUM_OFFSET as i64, TAR_CHECKSUM_SIZE)
+    var sum: u64 = 0
+    for i in 0..TAR_BLOCK_SIZE
+        var byte_sum: u64 = *(header + i as i64) as u64
+        if i >= TAR_CHECKSUM_OFFSET and i < TAR_CHECKSUM_OFFSET + TAR_CHECKSUM_SIZE
+            byte_sum = 32   # the field is spaces while the sum is taken
+        sum = sum + byte_sum
+    sum == stored
+
+impl TarWalker
+    # The entry at the cursor, with the cursor moved past its data blocks;
+    # Ok(None) at the archive's end. A malformed archive is an Err.
+    pub fn next(self: @&TarWalker) -> Result<Option<TarEntry>, TarImageError>
+        let len: u64 = self.image.len as u64
+        if self.offset >= len
+            return Ok(None)
+        if len - self.offset < TAR_BLOCK_SIZE
+            # A partial trailing block: padding when it is all zero, else a
+            # header cut short.
+            if bytes_all_zero(self.image.ptr + self.offset as i64, len - self.offset)
+                return Ok(None)
+            return Err(TarImageError.ShortHeader(self.offset))
+        let header: *u8 = self.image.ptr + self.offset as i64
+        if tar_is_empty_block(header)
+            return Ok(None)
+        if not tar_checksum_ok(header)
+            return Err(TarImageError.BadHeader(self.offset))
+        var entry: TarEntry
+        tar_parse_header(header, @entry)
+        entry.data_offset = self.offset + TAR_BLOCK_SIZE
+        if entry.size > len - entry.data_offset
+            return Err(TarImageError.SizePastEnd(self.offset))
+        self.offset = entry.data_offset + tar_data_blocks(entry.size) * TAR_BLOCK_SIZE
+        Ok(Some(entry))
 
 # ============================================================================
 # Debug Functions

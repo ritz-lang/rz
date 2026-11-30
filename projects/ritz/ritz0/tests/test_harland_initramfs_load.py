@@ -343,3 +343,38 @@ def test_initramfs_loads_large_unordered_archive_through_read_errors(tmp_path):
     _tar(tmp_path / "initramfs.tar")
     rc = _run(tmp_path, INITRAMFS)
     assert rc == 0, f"initramfs claim failed: {INITRAMFS_CLAIMS.get(rc, f'exit {rc}')}"
+
+# --- borrowed writes ------------------------------------------------------------
+
+# kfs_write_borrowed adopts the caller's bytes: the initramfs loader stores a
+# boot-image file without copying or hashing it.
+KFS_BORROWED = """\
+import ritzlib.sys
+import serial { StrView }
+import drivers.virtio.blk { VirtioBlkDevice }
+import fs.kfs { kfs_init, kfs_get, kfs_read, kfs_write_borrowed }
+
+fn main() -> i32
+    if kfs_init(0 as *VirtioBlkDevice, false) != 0
+        return 91
+    var data: [4]u8 = [97, 98, 99, 100]
+    if kfs_write_borrowed(kfs_get(), "/f", @data[0], 4) != 0
+        return 1
+    # A change to the source is what the file reads: nothing was copied.
+    data[0] = 122
+    var size: u64 = 0
+    let got: *u8 = kfs_read(kfs_get(), "/f", @size)
+    if got == 0 as *u8 or size != 4 or *got != 122
+        return 2
+    0
+"""
+
+KFS_BORROWED_CLAIMS = {1: "kfs_write_borrowed stores the file",
+                       2: "the file reads the adopted bytes, nothing was copied",
+                       91: "test setup: kfs_init"}
+
+
+@pytest.mark.integration
+def test_kfs_write_borrowed_adopts_the_callers_bytes(tmp_path):
+    rc = _run(tmp_path, KFS_BORROWED)
+    assert rc == 0, f"borrowed write claim failed: {KFS_BORROWED_CLAIMS.get(rc, f'exit {rc}')}"

@@ -404,6 +404,35 @@ def test_harland_branch_reserves_boot_regions_before_first_allocation():
     assert vm.index("vmm_init()") < vm.index("heap_init(")
 
 
+def test_initramfs_boot_image_is_reserved_and_never_freed():
+    """The initramfs boot image is adopted in place: file blobs read the
+    bootloader's pages, so those pages must stay out of the free pool for the
+    kernel's lifetime."""
+    branch = _fn("reserve_harland_boot_regions")
+    assert re.search(
+        r"pmm_mark_region_used\(\(\*info\)\.initramfs_phys, \(\*info\)\.initramfs_size\)",
+        branch,
+    ), "the Harland branch does not reserve the initramfs boot image"
+    mb2 = _fn("reserve_mb2_boot_regions")
+    assert re.search(
+        r"pmm_mark_region_used\(\(\*mb_mod\)\.mod_start as u64, "
+        r"\(\(\*mb_mod\)\.mod_end - \(\*mb_mod\)\.mod_start\) as u64\)",
+        mb2,
+    ), "the multiboot2 branch does not reserve the module image"
+    # Nothing may hand the image back: the allocator would overwrite file
+    # contents that borrowed blobs still point at.
+    offenders = []
+    for path in KERNEL_SRC.rglob("*.ritz"):
+        # Comments say what the code should do; only calls count.
+        code = "\n".join(line.split("#", 1)[0] for line in path.read_text().splitlines())
+        for m in re.finditer(r"pmm_mark_region_free\([^\n]*initramfs", code):
+            offenders.append(f"{path.relative_to(KERNEL_SRC)}: {m.group(0)}")
+    assert not offenders, (
+        "the initramfs boot image is adopted in place, so it must never be "
+        "freed: " + "; ".join(offenders)
+    )
+
+
 def test_page_tables_reserved_before_and_after_heap_init():
     body = _fn("init_virtual_memory")
     heap = body.index("heap_init(")

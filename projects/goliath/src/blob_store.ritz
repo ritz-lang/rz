@@ -19,7 +19,7 @@
 # The store grows as needed: it starts with STORE_INITIAL_CAPACITY slots and
 # doubles when full.
 
-import ritzlib.span { Span, span_empty }
+import ritzlib.span { Span, span_empty, span_from_ptr }
 import ritzlib.memory { Allocator }
 import goliath.alloc { allocator_alloc, allocator_free, allocator_bytes, allocator_free_bytes }
 import goliath.blob_id { BlobId, blob_id_eq, blob_id_zero, blob_id_compute, blob_id_copy }
@@ -38,6 +38,10 @@ struct BlobEntry
     # The blob is a directory whose entries' blobs it holds references on
     # (see memory_store_hold_children)
     holds_children: bool
+    # The bytes are borrowed from a longer-lived owner (the bootloader's
+    # initramfs image), so the store never frees them, and `id` names the
+    # blob with a counter rather than the content's hash
+    borrowed: bool
 
 pub struct MemoryBlobStore
     alloc: Allocator
@@ -51,6 +55,8 @@ pub struct MemoryBlobStore
     # table rather than every slot.
     index: *i32
     index_capacity: i32
+    # The last counter handed to a borrowed blob's name
+    borrowed_next: u64
 
 # Index cell values. Slots are >= 0.
 const INDEX_EMPTY: i32 = -1
@@ -185,6 +191,7 @@ fn entries_alloc(a: *Allocator, capacity: i32) -> *BlobEntry
         (*entry).refs = 0
         (*entry).bytes = span_empty<u8>()
         (*entry).holds_children = false
+        (*entry).borrowed = false
         i = i + 1
     entries
 
@@ -228,7 +235,8 @@ pub fn memory_store_new_in(alloc: Allocator) -> MemoryBlobStore
         count: 0,
         total_size: 0,
         index: null,
-        index_capacity: 0
+        index_capacity: 0,
+        borrowed_next: 0
     }
     let entries: *BlobEntry = entries_alloc(@store.alloc, STORE_INITIAL_CAPACITY)
     if entries != null
@@ -262,12 +270,14 @@ pub fn memory_store_find_probes(store: *MemoryBlobStore, id: *BlobId) -> i32
 
 fn entry_free(store: *MemoryBlobStore, entry: *BlobEntry)
     index_remove(store, @(*entry).id)
-    allocator_free_bytes(@(*store).alloc, (*entry).bytes)
+    if not (*entry).borrowed
+        allocator_free_bytes(@(*store).alloc, (*entry).bytes)
     (*store).total_size = (*store).total_size - (*entry).bytes.len as u64
     (*store).count = (*store).count - 1
     (*entry).bytes = span_empty<u8>()
     (*entry).refs = 0
     (*entry).holds_children = false
+    (*entry).borrowed = false
 
 pub fn memory_store_exists(store: *MemoryBlobStore, id: *BlobId) -> bool
     store_find(store, id) != null
@@ -341,6 +351,64 @@ pub fn memory_store_put(store: *MemoryBlobStore, data: *u8, size: u64) -> BlobId
     index_insert(store, @(*slot).id, slot_index)
     id
 
+# The name of a borrowed blob: a fixed tag and a counter, not the content's
+# hash. Borrowed blobs are the initramfs's, held in the bootloader's reserved
+# memory; they are never written to an image, so nothing recomputes the name.
+const BORROWED_TAG: u8 = 0xBB
+const BLOB_ID_SIZE: i32 = 32
+
+fn borrowed_id(counter: u64) -> BlobId
+    var id: BlobId
+    for pos in 0..BLOB_ID_SIZE
+        id.hash[pos] = BORROWED_TAG
+    var rest: u64 = counter
+    var i: i32 = BLOB_ID_SIZE - 1
+    while i >= BLOB_ID_SIZE - 8
+        id.hash[i] = rest as u8
+        rest = rest >> 8
+        i = i - 1
+    id
+
+# Store `size` bytes at `data` where they lie, without copying or hashing.
+# The bytes belong to the caller and must outlive the blob (the bootloader
+# reserved the initramfs image for the kernel's lifetime). One reference for
+# the caller. The zero BlobId when out of memory or over BLOB_MAX_SIZE.
+# Unlike memory_store_put, equal content stored twice is two blobs.
+pub fn memory_store_put_borrowed(store: *MemoryBlobStore, data: *u8, size: u64) -> BlobId
+    if size > BLOB_MAX_SIZE
+        return blob_id_zero()
+    (*store).borrowed_next = (*store).borrowed_next + 1
+    var id: BlobId = borrowed_id((*store).borrowed_next)
+
+    var slot: *BlobEntry = null
+    var slot_index: i32 = -1
+    var i: i32 = 0
+    while i < (*store).capacity
+        let entry: *BlobEntry = (*store).entries + i
+        if (*entry).refs == 0
+            slot = entry
+            slot_index = i
+            break
+        i = i + 1
+    if slot == null
+        let old_cap: i32 = (*store).capacity
+        slot = store_grow(store)
+        if slot == null
+            return blob_id_zero()
+        slot_index = old_cap
+
+    (*slot).id = blob_id_copy(@id)
+    (*slot).bytes = span_empty<u8>()
+    if size > 0
+        (*slot).bytes = span_from_ptr<u8>(data, size as i64)
+    (*slot).refs = 1
+    (*slot).holds_children = false
+    (*slot).borrowed = true
+    (*store).count = (*store).count + 1
+    (*store).total_size = (*store).total_size + size
+    index_insert(store, @(*slot).id, slot_index)
+    id
+
 # References to `id` (0 if it isn't stored)
 pub fn memory_store_refs(store: *MemoryBlobStore, id: *BlobId) -> i32
     let entry: *BlobEntry = store_find(store, id)
@@ -405,7 +473,7 @@ pub fn memory_store_free(store: *MemoryBlobStore) -> i32
     var i: i32 = 0
     while i < (*store).capacity
         let entry: *BlobEntry = (*store).entries + i
-        if (*entry).refs > 0
+        if (*entry).refs > 0 and not (*entry).borrowed
             allocator_free_bytes(@(*store).alloc, (*entry).bytes)
         i = i + 1
     allocator_free(@(*store).alloc, (*store).entries as *u8, entries_bytes((*store).capacity))

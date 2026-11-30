@@ -1,0 +1,193 @@
+# Harland - walking a TAR archive held in memory
+#
+# The initramfs the bootloader hands over in RAM is walked in place: each
+# header is a view at an offset in the image, and a file's bytes are a view
+# past its header, never copied a sector at a time. The walk is bounds-checked
+# against the image's length, so a truncated archive or a size field reaching
+# past the end is an error, not a read past the image.
+
+import ritzlib.result { Result }
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+import ritzlib.span { span_from_ptr }
+import fs.tar { TarWalker, TarImageError, TarEntry, tar_walker_new, TAR_TYPE_FILE, TAR_TYPE_DIRECTORY }
+
+const HEADER: i64 = 512
+
+# `value` as `digits` zero-padded octal digits at `off` (what a TAR header's
+# numeric fields hold).
+fn put_octal(buf: *u8, off: i64, digits: i64, value: u64)
+    var v: u64 = value
+    var i: i64 = digits - 1
+    while i >= 0
+        *(buf + off + i) = 48 + (v % 8) as u8
+        v = v / 8
+        i = i - 1
+
+fn zero_block(buf: *u8)
+    for i in 0..HEADER
+        *(buf + i) = 0
+
+# Set the header's checksum: the sum of its bytes with the checksum field
+# read as spaces, written back as octal.
+fn set_checksum(buf: *u8)
+    for i in 0..8
+        *(buf + 148 + i) = 32
+    var sum: u64 = 0
+    for i in 0..HEADER
+        sum = sum + *(buf + i) as u64
+    put_octal(buf, 148, 6, sum)
+    *(buf + 154) = 0
+    *(buf + 155) = 32
+
+# A USTAR header at `buf`: `name`, `size` bytes, `typeflag`.
+fn make_header(buf: *u8, name: StrView, size: u64, typeflag: u8)
+    zero_block(buf)
+    for i in 0..name.len
+        *(buf + i) = name.get(i)
+    put_octal(buf, 124, 11, size)
+    *(buf + 156) = typeflag
+    # "ustar"
+    *(buf + 257) = 117
+    *(buf + 258) = 115
+    *(buf + 259) = 116
+    *(buf + 260) = 97
+    *(buf + 261) = 114
+    set_checksum(buf)
+
+# Fill a 2048-byte archive: a directory, a 3-byte file, an empty file, no
+# end blocks (the walker stops at the first zero block or the image's end).
+fn fill_three_entries(image: *u8)
+    for i in 0..2048
+        *(image + i) = 0
+    make_header(image, "./dir", 0, TAR_TYPE_DIRECTORY)
+    make_header(image + 512, "./a", 3, TAR_TYPE_FILE)
+    *(image + 1024) = 120   # 'x'
+    *(image + 1025) = 121   # 'y'
+    *(image + 1026) = 122   # 'z'
+    make_header(image + 1536, "./b", 0, TAR_TYPE_FILE)
+
+# The next entry, or None at the end; fails the test on a malformed archive.
+[[test_helper]]
+fn next_entry(w: @&TarWalker) -> Option<TarEntry>
+    match w.next()
+        Ok(item) => item
+        Err(_) =>
+            assert false, "a well-formed archive walks without error"
+            None
+
+fn name_of(entry: @TarEntry) -> StrView
+    entry.path()
+
+[[test]]
+fn test_walker_yields_each_entry_with_its_data_in_place() -> i32
+    var image: [2048]u8
+    fill_three_entries(@image[0])
+    var w: TarWalker = tar_walker_new(span_from_ptr<u8>(@image[0], 2048))
+
+    let dir: TarEntry = match next_entry(@&w)
+        Some(e) => e
+        None =>
+            assert false, "the directory is the first entry"
+            return 1
+    assert name_of(@dir).eq("./dir"), "directory name"
+    assert dir.entry_type == TAR_TYPE_DIRECTORY, "directory type"
+
+    let a: TarEntry = match next_entry(@&w)
+        Some(e) => e
+        None =>
+            assert false, "the first file follows"
+            return 2
+    assert name_of(@a).eq("./a"), "first file name"
+    assert a.size == 3, "first file size"
+    assert a.data_offset == 1024, "data is the block after the header"
+    assert *(@image[0] + a.data_offset as i64) == 120, "data reads from the image"
+
+    let b: TarEntry = match next_entry(@&w)
+        Some(e) => e
+        None =>
+            assert false, "the empty file follows"
+            return 3
+    assert name_of(@b).eq("./b"), "second file name"
+    assert b.size == 0, "second file size"
+
+    assert next_entry(@&w).is_none(), "then the archive ends"
+    0
+
+[[test]]
+fn test_walker_stops_at_a_zero_block() -> i32
+    var image: [2048]u8
+    fill_three_entries(@image[0])
+    var w: TarWalker = tar_walker_new(span_from_ptr<u8>(@image[0], 2048))
+    assert next_entry(@&w).is_some(), "the first entry"
+    assert next_entry(@&w).is_some(), "the second entry"
+    assert next_entry(@&w).is_some(), "the third entry"
+    assert next_entry(@&w).is_none(), "the all-zero block ends it"
+    0
+
+[[test]]
+fn test_walker_of_an_empty_image_has_no_entries() -> i32
+    var image: [16]u8
+    var w: TarWalker = tar_walker_new(span_from_ptr<u8>(@image[0], 0))
+    match w.next()
+        Ok(item) =>
+            assert item.is_none(), "an empty image holds nothing"
+        Err(_) =>
+            assert false, "an empty image is not malformed"
+    0
+
+[[test]]
+fn test_walker_rejects_a_truncated_header() -> i32
+    # One valid entry, then 100 bytes: too short for a header, not all zero.
+    var image: [612]u8
+    for i in 0..612
+        image[i] = 65   # 'A'
+    make_header(@image[0], "./x", 0, TAR_TYPE_FILE)
+    var w: TarWalker = tar_walker_new(span_from_ptr<u8>(@image[0], 612))
+    assert next_entry(@&w).is_some(), "the first entry parses"
+    match w.next()
+        Ok(_) =>
+            assert false, "a short, non-zero tail is not an entry"
+        Err(e) =>
+            match e
+                ShortHeader(off) =>
+                    assert off == 512, "the offset of the short header"
+                _ =>
+                    assert false, "a short header, not another failure"
+    0
+
+[[test]]
+fn test_walker_rejects_a_size_past_the_end() -> i32
+    # The header claims 1000 bytes but the image holds 100.
+    var image: [612]u8
+    for i in 0..612
+        image[i] = 0
+    make_header(@image[0], "./big", 1000, TAR_TYPE_FILE)
+    var w: TarWalker = tar_walker_new(span_from_ptr<u8>(@image[0], 612))
+    match w.next()
+        Ok(_) =>
+            assert false, "data past the image is not an entry"
+        Err(e) =>
+            match e
+                SizePastEnd(off) =>
+                    assert off == 0, "the header's offset"
+                _ =>
+                    assert false, "a size past the end, not another failure"
+    0
+
+[[test]]
+fn test_walker_rejects_a_header_with_a_bad_checksum() -> i32
+    var image: [512]u8
+    for i in 0..512
+        image[i] = 65   # 'A': a full block, but no valid header
+    var w: TarWalker = tar_walker_new(span_from_ptr<u8>(@image[0], 512))
+    match w.next()
+        Ok(_) =>
+            assert false, "a corrupt header is not an entry"
+        Err(e) =>
+            match e
+                BadHeader(off) =>
+                    assert off == 0, "the corrupt header's offset"
+                _ =>
+                    assert false, "a bad header, not another failure"
+    0

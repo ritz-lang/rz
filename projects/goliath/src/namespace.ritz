@@ -27,7 +27,7 @@ import ritzlib.result
 import ritzlib.option
 import goliath.alloc { allocator_alloc, allocator_free }
 import goliath.blob_id { BlobId, blob_id_zero, blob_id_is_zero, blob_id_copy }
-import goliath.blob_store { MemoryBlobStore, memory_store_get, memory_store_get_size, memory_store_get_span, memory_store_put, memory_store_refs, memory_store_retain, memory_store_release, memory_store_allocator, memory_store_mark_begin, memory_store_mark, memory_store_sweep, memory_store_hold_children, memory_store_holds_children }
+import goliath.blob_store { MemoryBlobStore, memory_store_get, memory_store_get_size, memory_store_get_span, memory_store_put, memory_store_put_borrowed, memory_store_refs, memory_store_retain, memory_store_release, memory_store_allocator, memory_store_mark_begin, memory_store_mark, memory_store_sweep, memory_store_hold_children, memory_store_holds_children }
 import goliath.dir_entry { NsEntry, Metadata, dir_entry_file, dir_entry_dir, dir_entry_is_dir, dir_entry_name_eq, dir_entry_serialize, dir_entry_deserialize, dir_serialized_size, dir_entry_at, dir_entry_disk_size, DIR_HEADER_SIZE }
 import goliath.path { path_is_absolute, path_is_root, path_validate, PathIter, path_iter_new, path_iter_next }
 import goliath.error { ErrorCode }
@@ -441,6 +441,13 @@ pub fn namespace_file_size(ns: *Namespace, path: StrView) -> u64
         return 0
     memory_store_get_size((*ns).store, @id)
 
+# Where a write's bytes are kept: copied and hashed (content-addressed), or
+# adopted from their owner where they lie (borrowed, see
+# memory_store_put_borrowed).
+enum WriteStorage
+    Content
+    Borrowed
+
 # Write/create a file. Its directory must exist; a directory can't be
 # overwritten (ErrorCode.NotAFile). The entry's modified time is 0 and its
 # mode is kept (0644 for a new file): namespace_write_at with no clock.
@@ -452,23 +459,34 @@ pub fn namespace_write(ns: *Namespace, path: StrView, data: @Span<u8>) -> ErrorC
 # new one gets 0644.
 pub fn namespace_write_at(ns: *Namespace, path: StrView, data: @Span<u8>, modified: u64) -> ErrorCode
     var change: Change = Change { op: OP_WRITE, id: blob_id_zero(), size: data.len as u64, modified: modified, mode: MODE_FILE_DEFAULT, keep_mode: true }
-    write_change(ns, path, data, @change)
+    write_change(ns, path, data, @change, WriteStorage.Content)
 
 # namespace_write_at that also sets the file's permission bits to `mode`
 # (only its 07777 bits: the type is the entry's kind), whether the file is
 # new or not. What a create with an explicit mode writes.
 pub fn namespace_write_mode(ns: *Namespace, path: StrView, data: @Span<u8>, mode: u32, modified: u64) -> ErrorCode
     var change: Change = Change { op: OP_WRITE, id: blob_id_zero(), size: data.len as u64, modified: modified, mode: mode & MODE_PERM_MASK, keep_mode: false }
-    write_change(ns, path, data, @change)
+    write_change(ns, path, data, @change, WriteStorage.Content)
 
-# Store `data` and link it at `path` as `change` says.
-fn write_change(ns: *Namespace, path: StrView, data: @Span<u8>, change: *Change) -> ErrorCode
+# Write/create a file whose bytes are adopted where they lie: `data` stays
+# with its owner (the boot image), copied nowhere and hashed not at all. The
+# blob is a borrowed one (memory_store_put_borrowed), so `data` must outlive
+# the file. Same path rules as namespace_write.
+pub fn namespace_write_borrowed(ns: *Namespace, path: StrView, data: @Span<u8>) -> ErrorCode
+    var change: Change = Change { op: OP_WRITE, id: blob_id_zero(), size: data.len as u64, modified: 0, mode: MODE_FILE_DEFAULT, keep_mode: true }
+    write_change(ns, path, data, @change, WriteStorage.Borrowed)
+
+# Store `data` and link it at `path` as `change` says. `storage` says whether
+# the bytes are copied and hashed, or borrowed from their owner.
+fn write_change(ns: *Namespace, path: StrView, data: @Span<u8>, change: *Change, storage: WriteStorage) -> ErrorCode
     let rc: ErrorCode = check_path(path)
     if rc != ErrorCode.Ok
         return rc
     if path_is_root(path)
         return ErrorCode.NotAFile
-    (*change).id = memory_store_put((*ns).store, data.ptr, data.len as u64)
+    (*change).id = match storage
+        Content => memory_store_put((*ns).store, data.ptr, data.len as u64)
+        Borrowed => memory_store_put_borrowed((*ns).store, data.ptr, data.len as u64)
     if blob_id_is_zero(@(*change).id)
         return ErrorCode.OutOfSpace
     let result: ErrorCode = commit(ns, path, change)
