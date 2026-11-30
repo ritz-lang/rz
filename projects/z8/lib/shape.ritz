@@ -1,0 +1,330 @@
+# shape: hidden classes for z8 objects (docs/DESIGN.md §6.2).
+#
+# A shape is an immutable node in a tree: a base shape per prototype, then a
+# transition per (property key, attributes). Adding a property is a lookup in
+# the interned transition table followed, on a miss, by one new node. Every
+# object with the same layout holds the same ShapeId, so an access site can
+# cache (shape, offset). Nothing here mutates a published node; the transition
+# table is the only growing part, and a bump of the generation tells a cache
+# that all of its entries are stale.
+
+import lib.value { Handle }
+import ritzlib.gvec { Vec, vec_with_cap }
+import ritzlib.hash { Eq, Hash, fnv1a_i64 }
+import ritzlib.hashmap { HashMap, hashmap_new }
+import ritzlib.option { Option }
+
+# A handle to one shape in a ShapeTable: a copy type, passed and stored freely.
+pub struct ShapeId
+    index: i64
+
+impl ShapeId
+    # The handle for the shape at `index` in its table.
+    pub fn new(index: i64) -> ShapeId
+        ShapeId { index: index }
+
+    # The table index this handle names.
+    pub fn index(self: @ShapeId) -> i64
+        self.index
+
+    # True when both handles name the same shape.
+    pub fn eq(self: @ShapeId, other: ShapeId) -> bool
+        self.index == other.index
+
+# Which namespace a property key belongs to. An index key is an array element;
+# only its number is stored, never a string it would be spelled as.
+pub enum KeyKind: u8
+    Index = 0
+    String = 1
+    Symbol = 2
+
+# A property key: an array index, an interned string, or a symbol. `id` is the
+# array index for an index key and the realm's intern id otherwise.
+pub struct PropertyKey
+    kind: KeyKind
+    id: i64
+
+impl PropertyKey
+    # The array-index key `id`.
+    pub fn index(id: i64) -> PropertyKey
+        PropertyKey { kind: KeyKind.Index, id: id }
+
+    # The string key interned as `id`.
+    pub fn string(id: i64) -> PropertyKey
+        PropertyKey { kind: KeyKind.String, id: id }
+
+    # The symbol key interned as `id`.
+    pub fn symbol(id: i64) -> PropertyKey
+        PropertyKey { kind: KeyKind.Symbol, id: id }
+
+    # Which namespace the key belongs to.
+    pub fn kind(self: @PropertyKey) -> KeyKind
+        self.kind
+
+    # The index or intern id the key carries.
+    pub fn id(self: @PropertyKey) -> i64
+        self.id
+
+    # True for an array-index key, the elements fast path.
+    pub fn is_index(self: @PropertyKey) -> bool
+        self.kind == KeyKind.Index
+
+    # The array index of an index key; None for a string or symbol.
+    pub fn as_index(self: @PropertyKey) -> Option<i64>
+        if self.kind == KeyKind.Index
+            return Some(self.id)
+        None
+
+# Two keys of one kind and id are the same key. The packing keeps the kind out
+# of the id's low bits, so string 1 and index 1 hash differently.
+impl Hash for PropertyKey
+    pub fn hash(self: @PropertyKey, seed: u64) -> u64
+        let packed: i64 = (self.id << 2) | (self.kind as i64)
+        packed.hash(seed)
+
+impl Eq for PropertyKey
+    pub fn equals(self: @PropertyKey, other: @PropertyKey) -> bool
+        self.kind == other.kind and self.id == other.id
+
+# A property's attributes, as a shape transition records them.
+pub struct Attributes
+    enumerable: bool
+    writable: bool
+    configurable: bool
+
+# The attributes a plain assignment gives a new property: all three are set.
+pub fn attributes_data() -> Attributes
+    Attributes { enumerable: true, writable: true, configurable: true }
+
+# An existing property that a store may not change, as Object.defineProperty
+# creates one.
+pub fn attributes_read_only() -> Attributes
+    Attributes { enumerable: true, writable: false, configurable: true }
+
+# The attributes as the three bits a transition is keyed by.
+fn attribute_bits(attributes: Attributes) -> i64
+    var bits: i64 = 0
+    if attributes.enumerable
+        bits = bits | 1
+    if attributes.writable
+        bits = bits | 2
+    if attributes.configurable
+        bits = bits | 4
+    bits
+
+# One node of the shape tree. Published nodes never change: `parent`, `key`,
+# `attributes`, `offset` and `count` are fixed when the node is appended.
+pub struct Shape
+    parent: Option<ShapeId>
+    key: Option<PropertyKey>     # the property this transition adds; None at a root
+    attributes: Attributes
+    offset: i64                  # the fast slot this property occupies; -1 at a root
+    count: i64                   # fast properties in this chain
+    prototype: Option<Handle>    # set on a root only
+
+impl Shape
+    # The property this transition adds; None at a root shape.
+    pub fn key(self: @Shape) -> Option<PropertyKey>
+        self.key
+
+    # The attributes this transition records.
+    pub fn attributes(self: @Shape) -> Attributes
+        self.attributes
+
+    # The fast slot this property occupies; -1 at a root.
+    pub fn offset(self: @Shape) -> i64
+        self.offset
+
+    # How many fast properties this shape's chain holds.
+    pub fn count(self: @Shape) -> i64
+        self.count
+
+    # The prototype a root shape was created for.
+    pub fn prototype(self: @Shape) -> Option<Handle>
+        self.prototype
+
+    # True when `key` is the property this transition adds.
+    pub fn adds(self: @Shape, key: PropertyKey) -> bool
+        match @self.key
+            Some(existing) => existing.equals(@key)
+            None => false
+
+# The interned transition table's key: one edge of the shape tree.
+struct TransitionKey
+    base: i64
+    kind: KeyKind
+    key: i64
+    attributes: i64
+
+impl Hash for TransitionKey
+    pub fn hash(self: @TransitionKey, seed: u64) -> u64
+        var h: u64 = fnv1a_i64(seed, self.base)
+        h = fnv1a_i64(h, self.kind as i64)
+        h = fnv1a_i64(h, self.key)
+        fnv1a_i64(h, self.attributes)
+
+impl Eq for TransitionKey
+    pub fn equals(self: @TransitionKey, other: @TransitionKey) -> bool
+        self.base == other.base and self.kind == other.kind and
+            self.key == other.key and self.attributes == other.attributes
+
+# Every shape of one realm, the interned transitions between them, and the
+# validity cell a property cache compares before trusting a (shape, offset).
+pub struct ShapeTable
+    shapes: Vec<Shape>
+    transitions: HashMap<TransitionKey, ShapeId>
+    roots: HashMap<i64, ShapeId>      # prototype index + 1, or 0 for none
+    generation: i64
+
+# An empty table with no shapes; the first base_shape creates one.
+pub fn shape_table_new() -> ShapeTable
+    ShapeTable {
+        shapes: vec_with_cap<Shape>(16),
+        transitions: hashmap_new<TransitionKey, ShapeId>(),
+        roots: hashmap_new<i64, ShapeId>(),
+        generation: 0
+    }
+
+# A prototype's root key: its handle index plus one, so no prototype is 0.
+fn prototype_key(prototype: Option<Handle>) -> i64
+    match prototype
+        Some(handle) => (handle.index() as i64) + 1
+        None => 0
+
+# A shape chain deeper than this is a corrupt tree, not a property list.
+const MAX_SHAPE_DEPTH: i64 = 1_000_000
+
+# The node in `id`'s chain that adds `key`, or None when the chain does not
+# contain it. Each step is one node, and `transition` only ever extends a
+# parent below itself, so an intact table cannot loop here.
+fn find_key(shapes: @Vec<Shape>, id: ShapeId, key: PropertyKey) -> Option<@Shape>
+    var current: ShapeId = id
+    var guard: i64 = 0
+    while guard <= MAX_SHAPE_DEPTH
+        if current.index < 0 or current.index >= shapes.len
+            return None
+        let node: @Shape = @shapes[current.index]
+        if node.adds(key)
+            return Some(node)
+        match node.parent
+            Some(parent) => current = parent
+            None => return None
+        guard = guard + 1
+    None
+
+impl ShapeTable
+    # The interned base shape for a prototype (`None` for an object with no
+    # prototype). The same prototype returns the same handle every time.
+    pub fn base_shape(self: @&ShapeTable, prototype: Option<Handle>) -> ShapeId
+        let key: i64 = prototype_key(prototype)
+        match self.roots.get(key)
+            Some(found) => return found
+            None => pass
+        let id: ShapeId = ShapeId.new(self.shapes.len)
+        let root: Shape = Shape {
+            parent: None,
+            key: None,
+            attributes: attributes_data(),
+            offset: -1,
+            count: 0,
+            prototype: prototype
+        }
+        self.shapes.push(root)
+        self.roots.insert(key, id)
+        id
+
+    # The shape reached from `base` by adding `key` with `attributes`. The
+    # first caller creates and interns it; every later caller with equal
+    # (base, key, attributes) gets the same id. `base` must be a live id.
+    pub fn transition(self: @&ShapeTable, base: ShapeId, key: PropertyKey,
+                      attributes: Attributes) -> ShapeId
+        let edge: TransitionKey = TransitionKey {
+            base: base.index,
+            kind: key.kind,
+            key: key.id,
+            attributes: attribute_bits(attributes)
+        }
+        match self.transitions.get(edge)
+            Some(found) => return found
+            None => pass
+        let parent: @Shape = @self.shapes[base.index]
+        let id: ShapeId = ShapeId.new(self.shapes.len)
+        let next: Shape = Shape {
+            parent: Some(base),
+            key: Some(key),
+            attributes: attributes,
+            offset: parent.offset + 1,
+            count: parent.count + 1,
+            prototype: None
+        }
+        self.shapes.push(next)
+        self.transitions.insert(edge, id)
+        id
+
+    # The shape `id` names, or None when the id is not in this table.
+    pub fn shape(self: @ShapeTable, id: ShapeId) -> Option<@Shape>
+        if id.index < 0 or id.index >= self.shapes.len
+            return None
+        Some(@self.shapes[id.index])
+
+    # How many shapes are interned; tests and diagnostics read it.
+    pub fn shape_count(self: @ShapeTable) -> i64
+        self.shapes.len
+
+    # The fast slot `key` occupies in `id`'s chain, or None when the shape
+    # does not have it as a fast property.
+    pub fn offset_of(self: @ShapeTable, id: ShapeId, key: PropertyKey) -> Option<i64>
+        match find_key(@self.shapes, id, key)
+            Some(node) => Some(node.offset)
+            None => None
+
+    # True when `key` is a fast property of `id`.
+    pub fn has_key(self: @ShapeTable, id: ShapeId, key: PropertyKey) -> bool
+        match find_key(@self.shapes, id, key)
+            Some(_) => true
+            None => false
+
+    # The attributes of `key` in `id`'s chain, or None when absent.
+    pub fn attributes_of(self: @ShapeTable, id: ShapeId, key: PropertyKey) -> Option<Attributes>
+        match find_key(@self.shapes, id, key)
+            Some(node) => Some(node.attributes)
+            None => None
+
+    # How many fast properties `id` holds.
+    pub fn key_count(self: @ShapeTable, id: ShapeId) -> i64
+        match self.shape(id)
+            Some(node) => node.count
+            None => 0
+
+    # The fast property keys of `id`, oldest first.
+    pub fn keys(self: @ShapeTable, id: ShapeId) -> Vec<PropertyKey>
+        var out: Vec<PropertyKey> = vec_with_cap<PropertyKey>(self.key_count(id))
+        var current: ShapeId = id
+        var guard: i64 = 0
+        while guard <= MAX_SHAPE_DEPTH
+            if current.index < 0 or current.index >= self.shapes.len
+                break
+            let node: @Shape = @self.shapes[current.index]
+            match @node.key
+                Some(key) => out.push(key)
+                None => pass
+            match node.parent
+                Some(parent) => current = parent
+                None => break
+            guard = guard + 1
+        var low: i64 = 0
+        var high: i64 = out.len - 1
+        while low < high
+            out.swap(low, high)
+            low = low + 1
+            high = high - 1
+        out
+
+    # A value a cache compares against the one it cached; `invalidate` bumps
+    # it when a prototype changes or a shape is retired.
+    pub fn generation(self: @ShapeTable) -> i64
+        self.generation
+
+    # Retire every cached (shape, offset) pair.
+    pub fn invalidate(self: @&ShapeTable)
+        self.generation = self.generation + 1
