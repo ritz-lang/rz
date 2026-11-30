@@ -1,0 +1,550 @@
+# test/test_cmd_stream.ritz - hash-object and cat-file streaming against real
+# git, and the bounded line reader both commands share.
+#
+# The oracle is git: each command runs on the same repository with the same
+# scripted stdin, and stdout and the exit status must match byte for byte.
+# The reader is tested on its own for a line split across reads, an input
+# without a final newline, a refused over-long line, and bounded memory over
+# a hundred thousand lines.
+
+import ritzlib.fd { Fd, fd_open, O_RDONLY }
+import ritzlib.fs { mkdir, path_join, remove_dir_all, unlink, write_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.process { ProcessResult }
+import ritzlib.result { Result }
+import ritzlib.span
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { Captured, buf_eq, exec_capture, sandbox_path }
+
+import src.stream { LineReader, MAX_LINE_BYTES, StreamError }
+
+const GIT: StrView = "/usr/bin/git"
+const DECKARD: StrView = "./deckard"
+const DIR_MODE: i32 = 493
+const MISSING_ID: StrView = "0000000000000000000000000000000000000000"
+
+# The environment git runs with: no host or system configuration.
+fn git_env() -> [2]StrView
+    ["GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null"]
+
+# A value to hand back after a failed assertion, so the arm still has a type.
+fn empty_capture() -> Captured
+    let status: ProcessResult = ProcessResult { exit_code: -1, signaled: 0, signal: 0 }
+    Captured { status: status, out: vec_new<u8>(), err: vec_new<u8>() }
+
+# Run `bin`, fail the calling test if it cannot even spawn.
+[[test_helper]]
+fn run(bin: StrView, args: Span<StrView>, stdin: Span<u8>) -> Captured
+    let env = git_env()
+    match exec_capture(bin, args, @env, stdin)
+        Ok(c) => c
+        Err(_) =>
+            assert false, "the child process spawns"
+            empty_capture()
+
+# Run a setup command and require that it succeeded.
+[[test_helper]]
+fn capture_ok(bin: StrView, args: Span<StrView>) -> Captured
+    let c: Captured = run(bin, args, "".as_bytes())
+    if c.status.exit_code != 0
+        assert false, "the setup command exits 0"
+    c
+
+# A command's stdout with surrounding whitespace removed.
+fn trimmed(c: @Captured) -> StrView
+    c.output().as_strview().trim()
+
+# `command` with `-C <dir>` in front, for running both binaries in one repo.
+fn with_dir(dir: StrView, command: Span<StrView>) -> Vec<StrView>
+    var args: Vec<StrView> = vec_new<StrView>()
+    args.push("-C")
+    args.push(dir)
+    for i in 0..command.len
+        args.push(command.get(i))
+    args
+
+# A scratch repository with two committed files, a.txt and b.txt.
+[[test_helper]]
+fn make_repo(suffix: StrView) -> String
+    let dir: String = sandbox_path("5366", suffix)
+    match mkdir(dir.as_view(), DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "sandbox dir"
+
+    let init: [3]StrView = ["init", "-q", dir.as_view()]
+    capture_ok(GIT, @init)
+    let name: [5]StrView = ["-C", dir.as_view(), "config", "user.name", "A U Thor"]
+    capture_ok(GIT, @name)
+    let email: [5]StrView = ["-C", dir.as_view(), "config", "user.email", "a@example.com"]
+    capture_ok(GIT, @email)
+
+    let a: String = path_join(dir.as_view(), "a.txt")
+    let b: String = path_join(dir.as_view(), "b.txt")
+    match write_file(a.as_view(), "one\n")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "write a.txt"
+    match write_file(b.as_view(), "two\n")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "write b.txt"
+
+    let add: [4]StrView = ["-C", dir.as_view(), "add", "-A"]
+    capture_ok(GIT, @add)
+    let commit: [5]StrView = ["-C", dir.as_view(), "commit", "-qm", "first"]
+    capture_ok(GIT, @commit)
+    dir
+
+# The full ID `rev` names in `dir`.
+fn rev_parse(dir: StrView, rev: StrView) -> String
+    let args: [4]StrView = ["-C", dir, "rev-parse", rev]
+    let cap: Captured = capture_ok(GIT, @args)
+    string_from(trimmed(@cap))
+
+# A scripted batch stdin: three real objects, an absent ID and junk.
+fn batch_input(head: StrView, tree: StrView, blob: StrView) -> String
+    var input: String = string_new()
+    input.push_str(head)
+    input.push('\n')
+    input.push_str(tree)
+    input.push('\n')
+    input.push_str(blob)
+    input.push('\n')
+    input.push_str(MISSING_ID)
+    input.push('\n')
+    input.push_str("nothex\n")
+    input
+
+# Assert that both binaries print the same bytes and exit the same way.
+[[test_helper]]
+fn same_as_git(dir: StrView, command: Span<StrView>, stdin: Span<u8>)
+    let git_args: Vec<StrView> = with_dir(dir, command)
+    let our_args: Vec<StrView> = with_dir(dir, command)
+    let git_cap: Captured = run(GIT, span_from_vec<StrView>(@git_args), stdin)
+    let our_cap: Captured = run(DECKARD, span_from_vec<StrView>(@our_args), stdin)
+    assert buf_eq(git_cap.output(), our_cap.output()), "stdout matches git"
+    assert git_cap.status.exit_code == our_cap.status.exit_code, "exit status matches git"
+
+[[test]]
+fn test_hash_object_stdin_matches_git() -> i32
+    let dir: String = make_repo("hash-stdin")
+    let command: [2]StrView = ["hash-object", "--stdin"]
+    let stdin: StrView = "hello from deckard\n"
+    same_as_git(dir.as_view(), @command, stdin.as_bytes())
+    remove_dir_all(dir.as_view())
+    0
+
+[[test]]
+fn test_hash_object_stdin_paths_matches_git() -> i32
+    let dir: String = make_repo("hash-stdin-paths")
+    let command: [2]StrView = ["hash-object", "--stdin-paths"]
+    let stdin: StrView = "a.txt\nb.txt\n"
+    same_as_git(dir.as_view(), @command, stdin.as_bytes())
+    remove_dir_all(dir.as_view())
+    0
+
+[[test]]
+fn test_hash_object_multiple_paths_matches_git() -> i32
+    let dir: String = make_repo("hash-paths")
+    let command: [3]StrView = ["hash-object", "a.txt", "b.txt"]
+    same_as_git(dir.as_view(), @command, "".as_bytes())
+    remove_dir_all(dir.as_view())
+    0
+
+# -w writes with deckard; git must read the object back as a blob.
+[[test]]
+fn test_hash_object_write_stores_a_blob_git_can_read() -> i32
+    let dir: String = make_repo("hash-write")
+    let command: [3]StrView = ["hash-object", "-w", "--stdin"]
+    let stdin: StrView = "written by deckard\n"
+    let args: Vec<StrView> = with_dir(dir.as_view(), @command)
+    let our_cap: Captured = run(DECKARD, span_from_vec<StrView>(@args), stdin.as_bytes())
+    assert our_cap.status.exit_code == 0, "hash-object -w succeeds"
+
+    let id: String = string_from(trimmed(@our_cap))
+    let cat: [5]StrView = ["-C", dir.as_view(), "cat-file", "-t", id.as_view()]
+    let git_cap: Captured = capture_ok(GIT, @cat)
+    assert buf_eq(git_cap.output(), "blob\n"), "git reads the blob deckard wrote"
+    remove_dir_all(dir.as_view())
+    0
+
+[[test]]
+fn test_cat_file_batch_matches_git() -> i32
+    let dir: String = make_repo("cat-batch")
+    let head: String = rev_parse(dir.as_view(), "HEAD")
+    let tree: String = rev_parse(dir.as_view(), "HEAD^{tree}")
+    let blob: String = rev_parse(dir.as_view(), "HEAD:a.txt")
+    let input: String = batch_input(head.as_view(), tree.as_view(), blob.as_view())
+
+    let command: [2]StrView = ["cat-file", "--batch"]
+    same_as_git(dir.as_view(), @command, input.as_view().as_bytes())
+
+    remove_dir_all(dir.as_view())
+    0
+
+[[test]]
+fn test_cat_file_batch_check_matches_git() -> i32
+    let dir: String = make_repo("cat-batch-check")
+    let head: String = rev_parse(dir.as_view(), "HEAD")
+    let tree: String = rev_parse(dir.as_view(), "HEAD^{tree}")
+    let blob: String = rev_parse(dir.as_view(), "HEAD:a.txt")
+    let input: String = batch_input(head.as_view(), tree.as_view(), blob.as_view())
+
+    let command: [2]StrView = ["cat-file", "--batch-check"]
+    same_as_git(dir.as_view(), @command, input.as_view().as_bytes())
+
+    remove_dir_all(dir.as_view())
+    0
+
+# A missing object names itself and the later requests still answer.
+[[test]]
+fn test_cat_file_batch_missing_does_not_abort() -> i32
+    let dir: String = make_repo("cat-batch-missing")
+    let blob: String = rev_parse(dir.as_view(), "HEAD:a.txt")
+
+    var input: String = string_new()
+    input.push_str(MISSING_ID)
+    input.push('\n')
+    input.push_str(blob.as_view())
+    input.push('\n')
+
+    let command: [2]StrView = ["cat-file", "--batch-check"]
+    let args: Vec<StrView> = with_dir(dir.as_view(), @command)
+    let our_cap: Captured = run(DECKARD, span_from_vec<StrView>(@args), input.as_view().as_bytes())
+    assert our_cap.status.exit_code == 0, "a missing object is not fatal in batch"
+    let text: StrView = our_cap.output().as_strview()
+    assert text.contains(" missing\n"), "the missing line is printed"
+    assert text.contains(blob.as_view()), "the later request is answered"
+
+    remove_dir_all(dir.as_view())
+    0
+
+[[test]]
+fn test_cat_file_batch_all_objects_matches_git() -> i32
+    let dir: String = make_repo("cat-all-check")
+    let command: [3]StrView = ["cat-file", "--batch-all-objects", "--batch-check"]
+    same_as_git(dir.as_view(), @command, "".as_bytes())
+    remove_dir_all(dir.as_view())
+    0
+
+[[test]]
+fn test_cat_file_batch_all_objects_content_matches_git() -> i32
+    let dir: String = make_repo("cat-all-content")
+    let command: [3]StrView = ["cat-file", "--batch-all-objects", "--batch"]
+    same_as_git(dir.as_view(), @command, "".as_bytes())
+    remove_dir_all(dir.as_view())
+    0
+
+[[test]]
+fn test_cat_file_exists_matches_git_status() -> i32
+    let dir: String = make_repo("cat-exists")
+    let head: String = rev_parse(dir.as_view(), "HEAD")
+
+    let present: [5]StrView = ["-C", dir.as_view(), "cat-file", "-e", head.as_view()]
+    let present_git: Captured = run(GIT, @present, "".as_bytes())
+    let present_our: Captured = run(DECKARD, @present, "".as_bytes())
+    assert present_git.status.exit_code == 0, "git -e on a present object"
+    assert present_our.status.exit_code == 0, "deckard -e on a present object"
+
+    let absent: [5]StrView = ["-C", dir.as_view(), "cat-file", "-e", MISSING_ID]
+    let absent_git: Captured = run(GIT, @absent, "".as_bytes())
+    let absent_our: Captured = run(DECKARD, @absent, "".as_bytes())
+    assert absent_git.status.exit_code == 1, "git -e on an absent object"
+    assert absent_our.status.exit_code == 1, "deckard -e on an absent object"
+
+    remove_dir_all(dir.as_view())
+    0
+
+# A hundred thousand requests are answered one header each.
+[[test]]
+fn test_cat_file_batch_check_handles_100k_lines() -> i32
+    let dir: String = make_repo("cat-100k")
+    let blob: String = rev_parse(dir.as_view(), "HEAD:a.txt")
+    let size_args: [5]StrView = ["-C", dir.as_view(), "cat-file", "-s", blob.as_view()]
+    let size_cap: Captured = capture_ok(GIT, @size_args)
+    let size_text: String = string_from(trimmed(@size_cap))
+
+    var line: String = string_new()
+    line.push_str(blob.as_view())
+    line.push_str(" blob ")
+    line.push_str(size_text.as_view())
+    line.push('\n')
+
+    var input: String = string_new()
+    for i in 0..100000
+        input.push_str(blob.as_view())
+        input.push('\n')
+
+    let command: [2]StrView = ["cat-file", "--batch-check"]
+    let args: Vec<StrView> = with_dir(dir.as_view(), @command)
+    let cap: Captured = run(DECKARD, span_from_vec<StrView>(@args), input.as_view().as_bytes())
+    assert cap.status.exit_code == 0, "100k requests succeed"
+    assert cap.output().len == 100000 * line.len(), "one header per request"
+    let first: Span<u8> = cap.output().slice(0, line.len())
+    assert buf_eq(first, line.as_view().as_bytes()), "the first header is right"
+
+    remove_dir_all(dir.as_view())
+    0
+
+# One long line split across reads, then a final line with no newline.
+[[test]]
+fn test_line_reader_returns_split_and_unterminated_lines() -> i32
+    let path: String = sandbox_path("5366", "line-split")
+    var text: String = string_new()
+    for i in 0..9000
+        text.push('a')
+    text.push('\n')
+    text.push_str("tail")
+    match write_file(path.as_view(), text.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "write the line file"
+            return 1
+
+    var file: Fd = match fd_open(path.as_view(), O_RDONLY, 0)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "open the line file"
+            return 1
+    var reader: LineReader = LineReader.new(file)
+
+    match reader.next()
+        Ok(first) =>
+            match first
+                Some(line) =>
+                    assert line.len == 9000, "the long line arrives whole"
+                    assert line.get(0) == 'a', "its first byte"
+                None =>
+                    assert false, "a first line"
+        Err(_) =>
+            assert false, "the first line reads"
+
+    match reader.next()
+        Ok(second) =>
+            match second
+                Some(line) =>
+                    assert line.eq("tail"), "the unterminated final line"
+                None =>
+                    assert false, "the final line"
+        Err(_) =>
+            assert false, "the final line reads"
+
+    match reader.next()
+        Ok(third) =>
+            match third
+                Some(_) =>
+                    assert false, "no line after the end"
+                None =>
+                    pass
+        Err(_) =>
+            assert false, "the end is not an error"
+
+    file.close()
+    match unlink(path.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "remove the line file"
+    0
+
+# The buffer does not grow with the number of lines.
+[[test]]
+fn test_line_reader_memory_stays_bounded_over_100k_lines() -> i32
+    let path: String = sandbox_path("5366", "line-many")
+    var text: String = string_new()
+    for i in 0..100000
+        text.push_str("line\n")
+    match write_file(path.as_view(), text.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "write the many-line file"
+            return 1
+
+    var file: Fd = match fd_open(path.as_view(), O_RDONLY, 0)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "open the many-line file"
+            return 1
+    var reader: LineReader = LineReader.new(file)
+
+    var count: i64 = 0
+    var peak: i64 = 0
+    loop
+        match reader.next()
+            Ok(line) =>
+                match line
+                    Some(_) =>
+                        count += 1
+                        let held: i64 = reader.buffered()
+                        if held > peak
+                            peak = held
+                    None =>
+                        break
+            Err(_) =>
+                assert false, "every line reads"
+                break
+
+    assert count == 100000, "every line is returned"
+    assert peak <= MAX_LINE_BYTES + 4096, "the buffer stays bounded"
+
+    file.close()
+    match unlink(path.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "remove the many-line file"
+    0
+
+# A line past the cap is refused rather than buffered without bound.
+[[test]]
+fn test_line_reader_refuses_an_over_long_line() -> i32
+    let path: String = sandbox_path("5366", "line-long")
+    var text: String = string_new()
+    for i in 0..(MAX_LINE_BYTES + 1)
+        text.push('a')
+    match write_file(path.as_view(), text.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "write the over-long file"
+            return 1
+
+    var file: Fd = match fd_open(path.as_view(), O_RDONLY, 0)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "open the over-long file"
+            return 1
+    var reader: LineReader = LineReader.new(file)
+
+    match reader.next()
+        Ok(_) =>
+            assert false, "an over-long line is refused"
+        Err(e) =>
+            match e
+                StreamError.LineTooLong =>
+                    pass
+                _ =>
+                    assert false, "the reason is LineTooLong"
+
+    file.close()
+    match unlink(path.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "remove the over-long file"
+    0
+
+# `--path` is accepted; with no filters configured it changes nothing, so git
+# and deckard agree.
+[[test]]
+fn test_hash_object_path_hint_matches_git() -> i32
+    let dir: String = make_repo("hash-path-hint")
+    let command: [3]StrView = ["hash-object", "--stdin", "--path=a.txt"]
+    let stdin: StrView = "hello from deckard\n"
+    same_as_git(dir.as_view(), @command, stdin.as_bytes())
+    remove_dir_all(dir.as_view())
+    0
+
+# --stdin-paths reads CRLF lines as git does.
+[[test]]
+fn test_hash_object_stdin_paths_accepts_crlf() -> i32
+    let dir: String = make_repo("hash-crlf-paths")
+    let command: [2]StrView = ["hash-object", "--stdin-paths"]
+    let stdin: StrView = "a.txt\r\nb.txt\r\n"
+    same_as_git(dir.as_view(), @command, stdin.as_bytes())
+    remove_dir_all(dir.as_view())
+    0
+
+# --literally is refused by name rather than hashing arbitrary content.
+[[test]]
+fn test_hash_object_refuses_literally() -> i32
+    let command: [3]StrView = ["hash-object", "--stdin", "--literally"]
+    let cap: Captured = run(DECKARD, @command, "arbitrary\n".as_bytes())
+    assert cap.status.exit_code == 128, "--literally is fatal"
+    assert cap.output().as_strview().contains("--literally"), "the refusal names the option"
+    0
+
+# A path from stdin may not leave the worktree.
+[[test]]
+fn test_hash_object_stdin_paths_refuses_an_escape() -> i32
+    let dir: String = make_repo("hash-escape")
+    let command: [2]StrView = ["hash-object", "--stdin-paths"]
+    let args: Vec<StrView> = with_dir(dir.as_view(), @command)
+
+    let dotdot: Captured = run(DECKARD, span_from_vec<StrView>(@args), "../a.txt\n".as_bytes())
+    assert dotdot.status.exit_code == 128, "`..` is refused"
+    assert dotdot.output().as_strview().contains("unsafe path"), "the reason is named"
+
+    let absolute: Captured = run(DECKARD, span_from_vec<StrView>(@args), "/etc/passwd\n".as_bytes())
+    assert absolute.status.exit_code == 128, "an absolute path is refused"
+    assert absolute.output().as_strview().contains("unsafe path"), "the reason is named"
+
+    remove_dir_all(dir.as_view())
+    0
+
+# Batch input lines may end CRLF; git strips the CR and deckard must too.
+[[test]]
+fn test_cat_file_batch_strips_crlf_like_git() -> i32
+    let dir: String = make_repo("cat-crlf")
+    let blob: String = rev_parse(dir.as_view(), "HEAD:a.txt")
+
+    var input: String = string_new()
+    input.push_str(blob.as_view())
+    input.push_str("\r\n")
+    input.push_str(MISSING_ID)
+    input.push_str("\r\n")
+
+    let command: [2]StrView = ["cat-file", "--batch-check"]
+    same_as_git(dir.as_view(), @command, input.as_view().as_bytes())
+    remove_dir_all(dir.as_view())
+    0
+
+# A CR on the final, unterminated line is part of the name, as in git.
+[[test]]
+fn test_line_reader_keeps_cr_on_an_unterminated_final_line() -> i32
+    let path: String = sandbox_path("5366", "line-cr")
+    match write_file(path.as_view(), "one\r\ntwo\r\nlast\r")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "write the CRLF file"
+            return 1
+
+    var file: Fd = match fd_open(path.as_view(), O_RDONLY, 0)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "open the CRLF file"
+            return 1
+    var reader: LineReader = LineReader.new(file)
+
+    match reader.next()
+        Ok(first) =>
+            match first
+                Some(line) =>
+                    assert line.eq("one"), "the first line drops its CR"
+                None =>
+                    assert false, "a first line"
+        Err(_) =>
+            assert false, "the first line reads"
+    match reader.next()
+        Ok(second) =>
+            match second
+                Some(line) =>
+                    assert line.eq("two"), "the second line drops its CR"
+                None =>
+                    assert false, "a second line"
+        Err(_) =>
+            assert false, "the second line reads"
+    match reader.next()
+        Ok(third) =>
+            match third
+                Some(line) =>
+                    assert line.eq("last\r"), "an unterminated line keeps its CR"
+                None =>
+                    assert false, "the final line"
+        Err(_) =>
+            assert false, "the final line reads"
+
+    file.close()
+    match unlink(path.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "remove the CRLF file"
+    0

@@ -2,6 +2,7 @@
 # file parses argv and is the one place that decides an exit code.
 
 import ritzlib.fs { chdir }
+import ritzlib.gvec { Vec, vec_new }
 import ritzlib.io { eprints, prints }
 import ritzlib.option { Option }
 import ritzlib.span { Span }
@@ -10,22 +11,26 @@ import ritzlib.strview { StrView }
 
 import lib.deckard { version_line }
 
-import src.cmd_cat_file { CatMode, run_cat_file }
-import src.cmd_hash_object { run_hash_object }
+import src.cmd_cat_file { BatchMode, CatFileError, CatMode, run_cat_file }
+import src.cmd_hash_object { HashObjectError, run_hash_object }
+import src.cmd_hash_object { run_hash_object_stdin, run_hash_object_stdin_paths }
 
+const EXIT_ABSENT: i32 = 1
 const EXIT_FATAL: i32 = 128
 const EXIT_USAGE: i32 = 129
 
 const USAGE_HEAD: StrView = "usage: deckard [-C <dir>] <command> [<args>]\n"
 const USAGE_COMMANDS: StrView = "\ncommands:\n"
-const USAGE_HASH: StrView = "  hash-object [-w] <file>   print the blob ID of a file\n"
-const USAGE_CAT: StrView = "  cat-file -t|-s|-p <obj>   show an object's type, size or contents\n"
+const USAGE_HASH: StrView = "  hash-object [-w] [--stdin|--stdin-paths] [<file>...]\n"
+const USAGE_CAT: StrView = "  cat-file (-t|-s|-e|-p) <obj>      show one object\n"
+const USAGE_CAT_BATCH: StrView = "  cat-file (--batch|--batch-check) [--batch-all-objects]\n"
 
 fn usage() -> i32
     eprints(USAGE_HEAD)
     eprints(USAGE_COMMANDS)
     eprints(USAGE_HASH)
     eprints(USAGE_CAT)
+    eprints(USAGE_CAT_BATCH)
     EXIT_USAGE
 
 fn help() -> i32
@@ -33,6 +38,7 @@ fn help() -> i32
     prints(USAGE_COMMANDS)
     prints(USAGE_HASH)
     prints(USAGE_CAT)
+    prints(USAGE_CAT_BATCH)
     0
 
 fn fatal_text(message: String) -> i32
@@ -44,70 +50,207 @@ fn fatal_name(name: StrView) -> i32
     eprint("fatal: Not a valid object name {name}\n")
     EXIT_FATAL
 
-fn run_hash_object_command(args: Span<StrView>, start: i64) -> i32
+fn print_id(hex: String)
+    let view: StrView = hex.as_view()
+    print("{view}\n")
+
+# What `hash-object`'s argv asked for; None from the parser is a usage error.
+struct HashRequest
+    write: bool
+    from_stdin: bool
+    stdin_paths: bool
+    literally: bool
+    paths: Vec<StrView>
+
+fn parse_hash_request(args: Span<StrView>, start: i64) -> Option<HashRequest>
     var write: bool = false
-    var path: Option<StrView> = None
+    var from_stdin: bool = false
+    var stdin_paths: bool = false
+    var literally: bool = false
+    var paths: Vec<StrView> = vec_new<StrView>()
+    var options_done: bool = false
     var at: i64 = start
     while at < args.len
         let arg: StrView = args.get(at)
-        if arg.eq("-w")
+        if options_done
+            paths.push(arg)
+        else if arg.eq("-w")
             write = true
+        else if arg.eq("--stdin")
+            from_stdin = true
+        else if arg.eq("--stdin-paths")
+            stdin_paths = true
+        else if arg.eq("--literally")
+            literally = true
+        else if arg.starts_with("--path=")
+            pass                    # no filters, so the hint changes nothing
+        else if arg.eq("--")
+            options_done = true
         else if arg.starts_with("-")
-            return usage()
+            return None
         else
-            match path
-                Some(_) => return usage()
-                None => path = Some(arg)
+            paths.push(arg)
         at += 1
-    let file: StrView = match path
+
+    if from_stdin and stdin_paths
+        return None
+    if stdin_paths and paths.len() > 0
+        return None
+    if not from_stdin and not stdin_paths and paths.len() == 0
+        return None
+    Some(HashRequest {
+        write: write,
+        from_stdin: from_stdin,
+        stdin_paths: stdin_paths,
+        literally: literally,
+        paths: paths
+    })
+
+fn run_hash_object_command(args: Span<StrView>, start: i64) -> i32
+    let request: HashRequest = match parse_hash_request(args, start)
         Some(value) => value
         None => return usage()
 
-    match run_hash_object(write, file)
-        Ok(hex) =>
-            let view: StrView = hex.as_view()
-            print("{view}\n")
-            0
-        Err(e) =>
-            fatal_text(e.describe())
+    if request.literally
+        let refusal: HashObjectError = HashObjectError.Literal
+        return fatal_text(refusal.describe())
+    if request.from_stdin
+        match run_hash_object_stdin(request.write)
+            Ok(hex) => print_id(hex)
+            Err(e) => return fatal_text(e.describe())
+    if request.stdin_paths
+        match run_hash_object_stdin_paths(request.write)
+            Ok(_) => return 0
+            Err(e) => return fatal_text(e.describe())
 
-fn run_cat_file_command(args: Span<StrView>, start: i64) -> i32
+    for i in 0..request.paths.len()
+        match run_hash_object(request.write, request.paths.get(i))
+            Ok(hex) => print_id(hex)
+            Err(e) => return fatal_text(e.describe())
+    0
+
+# Map a cat-file failure to git's message and exit code.
+fn report_cat_error(e: CatFileError) -> i32
+    match e
+        InvalidName(text) => fatal_name(text)
+        NotFound(text) => fatal_name(text)
+        Repo(err) => fatal_text(err.describe())
+        Odb(err) => fatal_text(err.describe())
+        Stream(err) => fatal_text(err.describe())
+
+# What `cat-file`'s argv asked for; None from the parser is a usage error.
+struct CatRequest
+    mode: Option<CatMode>
+    batch: Option<BatchMode>
+    all_objects: bool
+    name: Option<StrView>
+
+fn parse_cat_request(args: Span<StrView>, start: i64) -> Option<CatRequest>
     var mode: Option<CatMode> = None
+    var batch: bool = false
+    var batch_check: bool = false
+    var all_objects: bool = false
     var name: Option<StrView> = None
+    var options_done: bool = false
     var at: i64 = start
     while at < args.len
         let arg: StrView = args.get(at)
-        if arg.eq("-t")
+        if options_done
+            match name
+                Some(_) => return None
+                None => name = Some(arg)
+        else if arg.eq("-t")
             mode = Some(CatMode.Type)
         else if arg.eq("-s")
             mode = Some(CatMode.Size)
+        else if arg.eq("-e")
+            mode = Some(CatMode.Exists)
         else if arg.eq("-p")
             mode = Some(CatMode.Pretty)
+        else if arg.eq("--batch")
+            batch = true
+        else if arg.eq("--batch-check")
+            batch_check = true
+        else if arg.eq("--batch-all-objects")
+            all_objects = true
+        else if arg.eq("--")
+            options_done = true
         else if arg.starts_with("-")
-            return usage()
+            return None
         else
             match name
-                Some(_) => return usage()
+                Some(_) => return None
                 None => name = Some(arg)
         at += 1
 
-    let chosen: CatMode = match mode
-        Some(value) => value
-        None => return usage()
-    let object_name: StrView = match name
-        Some(value) => value
-        None => return usage()
+    let streaming: bool = batch or batch_check
+    if batch and batch_check
+        return None
+    if streaming and mode.is_some()
+        return None
+    if streaming and name.is_some()
+        return None
+    if not streaming and all_objects
+        return None
+    if streaming
+        let kind: BatchMode = if batch then BatchMode.Contents else BatchMode.Check
+        return Some(CatRequest {
+            mode: None,
+            batch: Some(kind),
+            all_objects: all_objects,
+            name: None
+        })
+    if mode.is_none()
+        return None
+    Some(CatRequest {
+        mode: mode,
+        batch: None,
+        all_objects: false,
+        name: name
+    })
 
+# Run the one-object forms and map their failures to git's codes.
+fn run_cat_one(chosen: CatMode, object_name: StrView) -> i32
     match run_cat_file(chosen, object_name)
         Ok(out) =>
             prints(out.as_view())
             0
         Err(e) =>
-            match e
-                InvalidName(text) => fatal_name(text)
-                NotFound(text) => fatal_name(text)
-                Repo(err) => fatal_text(err.describe())
-                Odb(err) => fatal_text(err.describe())
+            if chosen == CatMode.Exists
+                match e
+                    NotFound(_) => return EXIT_ABSENT
+                    InvalidName(text) => return fatal_name(text)
+                    Repo(err) => return fatal_text(err.describe())
+                    Odb(err) => return fatal_text(err.describe())
+                    Stream(err) => return fatal_text(err.describe())
+            report_cat_error(e)
+
+# Run a batch form, over stdin or over every object in the store.
+fn run_cat_batch(kind: BatchMode, all_objects: bool) -> i32
+    if all_objects
+        match kind.run_all()
+            Ok(_) => return 0
+            Err(e) => return report_cat_error(e)
+    match kind.run_stdin()
+        Ok(_) => 0
+        Err(e) => report_cat_error(e)
+
+fn run_cat_file_command(args: Span<StrView>, start: i64) -> i32
+    let request: CatRequest = match parse_cat_request(args, start)
+        Some(value) => value
+        None => return usage()
+
+    match request.batch
+        Some(kind) =>
+            run_cat_batch(kind, request.all_objects)
+        None =>
+            let chosen: CatMode = match request.mode
+                Some(value) => value
+                None => return usage()
+            let object_name: StrView = match request.name
+                Some(value) => value
+                None => return usage()
+            run_cat_one(chosen, object_name)
 
 pub fn main(args: Span<StrView>) -> i32
     var at: i64 = 1
