@@ -1,8 +1,10 @@
-# Harland console line discipline (AGAST #4254)
+# Harland line discipline: one instance per terminal
 #
-# What sits between COM1's received bytes and read(0): the terminal flags
+# What sits between a terminal's received bytes and its read(): the flags
 # tcgetattr/tcsetattr read and write (sys_tty_getattr/sys_tty_setattr in
-# ritzlib), canonical line editing, echo and Ctrl-C.
+# ritzlib), canonical line editing, echo and Ctrl-C. The serial console owns
+# one (tty/console.ritz); every pseudo-terminal pair owns one too
+# (tty/pty.ritz), so two terminals never share input, edit state or echo.
 #
 #   TTY_ICANON  canonical: a line is edited here (backspace/DEL rubs out the
 #               last byte, CR reads as NL, Ctrl-D ends input) and read()
@@ -11,16 +13,17 @@
 #   TTY_ECHO    each accepted byte is echoed back (rubout as "\b \b", NL as
 #               "\r\n").
 #   TTY_ISIG    Ctrl-C (0x03) is not input: it discards the line being
-#               edited, echoes "^C" and raises an interrupt for the
-#               foreground process (tty/console.ritz kills it).
+#               edited, echoes "^C" and raises an interrupt for the caller to
+#               deliver to the terminal's foreground process.
 #
 # The default is cooked (all three), as a POSIX terminal starts. rzsh turns
 # all three off while it edits a line and back on while a command runs.
 #
 # Pure: no imports and no hardware, so projects/ritz/ritz0/test_harland_tty.py
 # compiles this file into a host program and types at it. tty/console.ritz
-# feeds it COM1's bytes (from the IRQ 4 handler, interrupts off) and sends
-# the echo it queues.
+# feeds COM1's bytes (from the IRQ 4 handler, interrupts off) and sends the
+# echo it queues. A by-value `Ldisc` lives in BSS (or a static table), never
+# on the 4 KiB syscall stack.
 
 pub const TTY_ECHO: u32 = 1
 pub const TTY_ICANON: u32 = 2
@@ -32,13 +35,13 @@ pub const TTY_FLAGS_DEFAULT: u32 = 7
 # 16 KiB holds a realistic paste (about 200 lines of 80 columns) while the
 # reader is busy: QEMU's COM1 has no baud limit, so a paste lands as fast as
 # the IRQ drains the FIFO; on a real 115200 baud line it is 1.4 s of solid
-# input, far longer than an editor's redraw. 15 KiB more kernel BSS than the
-# 1 KiB it replaces. Past it, bytes are dropped and counted (overruns).
+# input, far longer than an editor's redraw. Past it, bytes are dropped and
+# counted (overruns).
 const LDISC_QUEUE_SIZE: i32 = 16384
 # The line being edited: 255 bytes and its NL, then input is dropped
 # (as a full Linux line is) until NL, rubout or Ctrl-C.
 const LDISC_LINE_SIZE: i32 = 256
-# Echo waiting for the console to send it.
+# Echo waiting for the terminal to send it.
 const LDISC_ECHO_SIZE: i32 = 256
 
 const CH_INTR: u8 = 3        # Ctrl-C
@@ -48,175 +51,171 @@ const CH_NL: u8 = 10
 const CH_CR: u8 = 13
 const CH_DEL: u8 = 127       # what a terminal's backspace key sends
 
-var g_ldisc_flags: u32 = 7
+# One terminal's input state. A fresh instance in zeroed memory is not
+# usable until reset() sets the flags and the counters.
+pub struct Ldisc
+    flags: u32
+    queue: [16384]u8
+    q_head: i32              # next write
+    q_tail: i32              # next read
+    q_count: i32
+    overruns: u32            # bytes dropped, queue full, since reset (saturates)
+    line: [256]u8
+    line_len: i32
+    eof: i32                 # Ctrl-D: the next read sees end of input once
+    intr: i32                # Ctrl-C seen under ISIG, not yet taken
+    echo: [256]u8
+    echo_len: i32
 
-var g_ldisc_queue: [16384]u8
-var g_ldisc_q_head: i32 = 0      # next write
-var g_ldisc_q_tail: i32 = 0      # next read
-var g_ldisc_q_count: i32 = 0
-# Bytes dropped because the queue was full, since boot (saturates). The
-# reader sees it through tty_getattr (TtyAttrs.overruns) and compares it
-# with what it saw last, so no read clears it.
-var g_ldisc_overruns: u32 = 0
 const LDISC_OVERRUNS_MAX: u32 = 0xFFFFFFFF
 
-var g_ldisc_line: [256]u8
-var g_ldisc_line_len: i32 = 0
+impl Ldisc
+    # Cooked, empty (boot; a new pty; the host test).
+    pub fn reset(self: @&Ldisc)
+        self.flags = TTY_FLAGS_DEFAULT
+        self.q_head = 0
+        self.q_tail = 0
+        self.q_count = 0
+        self.overruns = 0
+        self.line_len = 0
+        self.eof = 0
+        self.intr = 0
+        self.echo_len = 0
 
-# Ctrl-D on an empty line: the next read that finds nothing queued returns 0.
-var g_ldisc_eof: i32 = 0
-# Ctrl-C seen under ISIG and not yet taken by the console.
-var g_ldisc_intr: i32 = 0
+    pub fn get_flags(self: @Ldisc) -> u32
+        self.flags
 
-var g_ldisc_echo: [256]u8
-var g_ldisc_echo_len: i32 = 0
+    # Set the flags (unknown bits are dropped). Leaving canonical mode makes
+    # a half-edited line readable as it stands; turning ISIG off drops an
+    # interrupt not yet delivered.
+    pub fn set_flags(self: @&Ldisc, flags: u32)
+        let f: u32 = flags & TTY_FLAGS_ALL
+        if (self.flags & TTY_ICANON) != 0 and (f & TTY_ICANON) == 0
+            self.flush_line()
+        if (f & TTY_ISIG) == 0
+            self.intr = 0
+        self.flags = f
 
-# Cooked, empty (boot; the host test).
-pub fn ldisc_reset()
-    g_ldisc_flags = TTY_FLAGS_DEFAULT
-    g_ldisc_q_head = 0
-    g_ldisc_q_tail = 0
-    g_ldisc_q_count = 0
-    g_ldisc_overruns = 0
-    g_ldisc_line_len = 0
-    g_ldisc_eof = 0
-    g_ldisc_intr = 0
-    g_ldisc_echo_len = 0
+    # How many input bytes the queue has dropped (above).
+    pub fn overruns(self: @Ldisc) -> u32
+        self.overruns
 
-pub fn ldisc_get_flags() -> u32
-    g_ldisc_flags
+    fn queue_put(self: @&Ldisc, c: u8)
+        if self.q_count >= LDISC_QUEUE_SIZE
+            if self.overruns < LDISC_OVERRUNS_MAX
+                self.overruns = self.overruns + 1
+            return
+        self.queue[self.q_head] = c
+        self.q_head = (self.q_head + 1) % LDISC_QUEUE_SIZE
+        self.q_count = self.q_count + 1
 
-# Set the flags (unknown bits are dropped). Leaving canonical mode makes a
-# half-edited line readable as it stands; turning ISIG off drops an
-# interrupt not yet delivered.
-pub fn ldisc_set_flags(flags: u32)
-    let f: u32 = flags & TTY_FLAGS_ALL
-    if (g_ldisc_flags & TTY_ICANON) != 0 and (f & TTY_ICANON) == 0
-        flush_line()
-    if (f & TTY_ISIG) == 0
-        g_ldisc_intr = 0
-    g_ldisc_flags = f
+    fn echo_put(self: @&Ldisc, c: u8)
+        if (self.flags & TTY_ECHO) == 0
+            return
+        if self.echo_len >= LDISC_ECHO_SIZE
+            return
+        self.echo[self.echo_len] = c
+        self.echo_len = self.echo_len + 1
 
-# How many input bytes the queue has dropped (above).
-pub fn ldisc_overruns() -> u32
-    g_ldisc_overruns
+    # The edited line becomes readable.
+    fn flush_line(self: @&Ldisc)
+        var i: i32 = 0
+        while i < self.line_len
+            self.queue_put(self.line[i])
+            i = i + 1
+        self.line_len = 0
 
-fn queue_put(c: u8)
-    if g_ldisc_q_count >= LDISC_QUEUE_SIZE
-        if g_ldisc_overruns < LDISC_OVERRUNS_MAX
-            g_ldisc_overruns = g_ldisc_overruns + 1
-        return
-    g_ldisc_queue[g_ldisc_q_head] = c
-    g_ldisc_q_head = (g_ldisc_q_head + 1) % LDISC_QUEUE_SIZE
-    g_ldisc_q_count = g_ldisc_q_count + 1
+    # One received byte. Returns 1 if it raised an interrupt (Ctrl-C under
+    # ISIG), else 0.
+    pub fn input(self: @&Ldisc, c: u8) -> i32
+        let flags: u32 = self.flags
+        if (flags & TTY_ISIG) != 0 and c == CH_INTR
+            self.line_len = 0
+            self.intr = 1
+            self.echo_put(94)            # '^'
+            self.echo_put(67)            # 'C'
+            self.echo_put(CH_CR)
+            self.echo_put(CH_NL)
+            return 1
 
-fn echo_put(c: u8)
-    if (g_ldisc_flags & TTY_ECHO) == 0
-        return
-    if g_ldisc_echo_len >= LDISC_ECHO_SIZE
-        return
-    g_ldisc_echo[g_ldisc_echo_len] = c
-    g_ldisc_echo_len = g_ldisc_echo_len + 1
+        if (flags & TTY_ICANON) == 0
+            self.queue_put(c)
+            self.echo_put(c)
+            return 0
 
-# The edited line becomes readable.
-fn flush_line()
-    var i: i32 = 0
-    while i < g_ldisc_line_len
-        queue_put(g_ldisc_line[i])
-        i = i + 1
-    g_ldisc_line_len = 0
-
-# One received byte. Returns 1 if it raised an interrupt (Ctrl-C under
-# ISIG), else 0.
-pub fn ldisc_input(c: u8) -> i32
-    let flags: u32 = g_ldisc_flags
-    if (flags & TTY_ISIG) != 0 and c == CH_INTR
-        g_ldisc_line_len = 0
-        g_ldisc_intr = 1
-        echo_put(94)            # '^'
-        echo_put(67)            # 'C'
-        echo_put(CH_CR)
-        echo_put(CH_NL)
-        return 1
-
-    if (flags & TTY_ICANON) == 0
-        queue_put(c)
-        echo_put(c)
+        var b: u8 = c
+        if b == CH_CR
+            b = CH_NL
+        if b == CH_DEL or b == CH_BS
+            if self.line_len > 0
+                self.line_len = self.line_len - 1
+                self.echo_put(CH_BS)
+                self.echo_put(32)
+                self.echo_put(CH_BS)
+            return 0
+        if b == CH_EOF
+            if self.line_len == 0
+                self.eof = 1
+            else
+                self.flush_line()
+            return 0
+        if b == CH_NL
+            self.line[self.line_len] = CH_NL
+            self.line_len = self.line_len + 1
+            self.flush_line()
+            self.echo_put(CH_CR)
+            self.echo_put(CH_NL)
+            return 0
+        # Room is always kept for the NL.
+        if self.line_len < LDISC_LINE_SIZE - 1
+            self.line[self.line_len] = b
+            self.line_len = self.line_len + 1
+            self.echo_put(b)
         return 0
 
-    var b: u8 = c
-    if b == CH_CR
-        b = CH_NL
-    if b == CH_DEL or b == CH_BS
-        if g_ldisc_line_len > 0
-            g_ldisc_line_len = g_ldisc_line_len - 1
-            echo_put(CH_BS)
-            echo_put(32)
-            echo_put(CH_BS)
-        return 0
-    if b == CH_EOF
-        if g_ldisc_line_len == 0
-            g_ldisc_eof = 1
-        else
-            flush_line()
-        return 0
-    if b == CH_NL
-        g_ldisc_line[g_ldisc_line_len] = CH_NL
-        g_ldisc_line_len = g_ldisc_line_len + 1
-        flush_line()
-        echo_put(CH_CR)
-        echo_put(CH_NL)
-        return 0
-    # Room is always kept for the NL.
-    if g_ldisc_line_len < LDISC_LINE_SIZE - 1
-        g_ldisc_line[g_ldisc_line_len] = b
-        g_ldisc_line_len = g_ldisc_line_len + 1
-        echo_put(b)
-    return 0
+    # True when read() would return now: bytes are queued or input has ended.
+    pub fn readable(self: @Ldisc) -> bool
+        self.q_count > 0 or self.eof != 0
 
-# True when read() would return now: bytes are queued or input has ended.
-pub fn ldisc_readable() -> bool
-    g_ldisc_q_count > 0 or g_ldisc_eof != 0
+    # Take up to max queued bytes into buf; canonical mode stops after a NL,
+    # so a read returns at most one line. 0 with nothing queued: an end of
+    # input (Ctrl-D), which this read consumes, or nothing at all.
+    pub fn read(self: @&Ldisc, buf: *u8, max: i64) -> i64
+        var n: i64 = 0
+        if self.q_count == 0
+            self.eof = 0
+            return 0
+        let canon: bool = (self.flags & TTY_ICANON) != 0
+        while n < max and self.q_count > 0
+            let c: u8 = self.queue[self.q_tail]
+            self.q_tail = (self.q_tail + 1) % LDISC_QUEUE_SIZE
+            self.q_count = self.q_count - 1
+            *(buf + n) = c
+            n = n + 1
+            if canon and c == CH_NL
+                return n
+        n
 
-# Take up to max queued bytes into buf; canonical mode stops after a NL, so
-# a read returns at most one line. 0 with nothing queued: an end of input
-# (Ctrl-D), which this read consumes, or nothing at all.
-pub fn ldisc_read(buf: *u8, max: i64) -> i64
-    var n: i64 = 0
-    if g_ldisc_q_count == 0
-        g_ldisc_eof = 0
-        return 0
-    let canon: bool = (g_ldisc_flags & TTY_ICANON) != 0
-    while n < max and g_ldisc_q_count > 0
-        let c: u8 = g_ldisc_queue[g_ldisc_q_tail]
-        g_ldisc_q_tail = (g_ldisc_q_tail + 1) % LDISC_QUEUE_SIZE
-        g_ldisc_q_count = g_ldisc_q_count - 1
-        *(buf + n) = c
-        n = n + 1
-        if canon and c == CH_NL
-            return n
-    n
+    # True (and cleared) if a Ctrl-C is waiting to be delivered.
+    pub fn take_intr(self: @&Ldisc) -> bool
+        if self.intr == 0
+            return false
+        self.intr = 0
+        true
 
-# True (and cleared) if a Ctrl-C is waiting to be delivered.
-pub fn ldisc_take_intr() -> bool
-    if g_ldisc_intr == 0
-        return false
-    g_ldisc_intr = 0
-    true
+    pub fn intr_pending(self: @Ldisc) -> bool
+        self.intr != 0
 
-pub fn ldisc_intr_pending() -> bool
-    g_ldisc_intr != 0
-
-# Move the queued echo into buf (up to max bytes); returns how many.
-pub fn ldisc_take_echo(buf: *u8, max: i64) -> i64
-    var n: i64 = 0
-    while n < max and n < g_ldisc_echo_len as i64
-        *(buf + n) = g_ldisc_echo[n]
-        n = n + 1
-    # Keep any rest (max smaller than the queue) for the next call.
-    var i: i32 = 0
-    while (i as i64) + n < g_ldisc_echo_len as i64
-        g_ldisc_echo[i] = g_ldisc_echo[(i as i64 + n) as i32]
-        i = i + 1
-    g_ldisc_echo_len = g_ldisc_echo_len - n as i32
-    n
+    # Move the queued echo into buf (up to max bytes); returns how many.
+    pub fn take_echo(self: @&Ldisc, buf: *u8, max: i64) -> i64
+        var n: i64 = 0
+        while n < max and n < self.echo_len as i64
+            *(buf + n) = self.echo[n]
+            n = n + 1
+        # Keep any rest (max smaller than the queue) for the next call.
+        var i: i32 = 0
+        while (i as i64) + n < self.echo_len as i64
+            self.echo[i] = self.echo[(i as i64 + n) as i32]
+            i = i + 1
+        self.echo_len = self.echo_len - n as i32
+        n

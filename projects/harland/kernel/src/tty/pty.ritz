@@ -1,0 +1,287 @@
+# Harland pseudo-terminals (AGAST #5300, Prism PT1)
+#
+# A pty pair is a terminal a program makes for another to run on: the holder
+# keeps the master end, and the program it starts on the slave end sees fds
+# 0-2 as a tty with its own line discipline (tty/ldisc.ritz), its own echo
+# and its own window size. A write to the master is typed input for the
+# slave: it goes through the slave's line discipline, and the echo the
+# discipline queues comes back out of the master. A write to the slave (its
+# stdout, stderr, or direct write(2)) and that echo are what a read of the
+# master returns.
+#
+#   master read    the slave's output and echo, in order
+#                  Ok(0) once no slave fd is left (the program exited)
+#                  Err(Again) when there is nothing yet
+#   master write   typed input for the slave; always taken whole
+#                  Err(Io) once no slave fd is left
+#   slave read     the line discipline's view: a line (canonical) or a byte
+#                  (raw), Ok(0) at an end of input; Ok(0) once no master fd
+#                  is left; Err(Again) when there is nothing yet
+#   slave write    appends to the master's read queue, short when full
+#                  Err(Again) with no room, Err(Io) once no master is left
+#
+# The pair is freed when both ends have lost their last fd (pty_release).
+# This module only moves bytes and holds state: it never blocks and never
+# wakes anyone. The fd layer (fs/syscall.ritz) binds ends to fds and the
+# syscall layer (syscall/runtime/pty.ritz) parks a reader or writer that got
+# Err(Again). It imports no hardware, so a host test
+# (projects/ritz/ritz0/tests/test_harland_pty.py) drives a pair directly.
+
+import ritzlib.option
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_ptr }
+import syscall.errno { Errno }
+import tty.ldisc { Ldisc }
+
+# Pairs open at once, system-wide. Prism hosts a shell per session; a few
+# pairs for tools that make their own.
+pub const PTY_MAX: i32 = 8
+# Bytes the master's read queue holds: the slave's output and echo waiting
+# for the master to read.
+pub const PTY_OUT_SIZE: i64 = 4096
+# The size a new pty reports before anything sets one.
+pub const PTY_ROWS_DEFAULT: u16 = 24
+pub const PTY_COLS_DEFAULT: u16 = 80
+
+# Which end of a pty an fd refers to.
+pub enum PtySide
+    Master
+    Slave
+
+# One end of pty number `pty`: what an fd of FD_KIND_PTY refers to.
+pub struct PtyEnd
+    pty: i32
+    side: PtySide
+
+# Rows and columns of a pty's window.
+pub struct PtyWinsize
+    rows: u16
+    cols: u16
+
+struct Pty
+    used: bool
+    ld: Ldisc                   # the slave's line discipline
+    out: [4096]u8               # bytes waiting to be read from the master
+    out_head: i64
+    out_len: i64
+    masters: i32                # fds on the master end
+    slaves: i32                 # fds on the slave end
+    rows: u16
+    cols: u16
+
+var g_ptys: [PTY_MAX]Pty
+
+fn pty_at(pty: i32) -> *Pty
+    @g_ptys[pty]
+
+fn pty_live(pty: i32) -> bool
+    pty >= 0 and pty < PTY_MAX and pty_at(pty).used
+
+# A new pair with one fd on each end: its number, or Err(NFile) when all
+# PTY_MAX are open.
+pub fn pty_create() -> Result<i32, Errno>
+    var i: i32 = 0
+    while i < PTY_MAX
+        let p: *Pty = pty_at(i)
+        if not p.used
+            (*p).used = true
+            p.ld.reset()
+            (*p).out_head = 0
+            (*p).out_len = 0
+            (*p).masters = 1
+            (*p).slaves = 1
+            (*p).rows = PTY_ROWS_DEFAULT
+            (*p).cols = PTY_COLS_DEFAULT
+            return Ok(i)
+        i = i + 1
+    Err(Errno.NFile)
+
+# The two ends of pty `pty`.
+pub fn pty_master(pty: i32) -> PtyEnd
+    PtyEnd { pty: pty, side: PtySide.Master }
+
+pub fn pty_slave(pty: i32) -> PtyEnd
+    PtyEnd { pty: pty, side: PtySide.Slave }
+
+# One more fd refers to `end` (a spawn handed it to a child).
+pub fn pty_hold(end: PtyEnd)
+    if not pty_live(end.pty)
+        return
+    let p: *Pty = pty_at(end.pty)
+    match end.side
+        PtySide.Master => (*p).masters = p.masters + 1
+        PtySide.Slave => (*p).slaves = p.slaves + 1
+
+# One fd on `end` is gone (close, or its process exited). The pair is free
+# once both ends are.
+pub fn pty_release(end: PtyEnd)
+    if not pty_live(end.pty)
+        return
+    let p: *Pty = pty_at(end.pty)
+    match end.side
+        PtySide.Master => (*p).masters = p.masters - 1
+        PtySide.Slave => (*p).slaves = p.slaves - 1
+    if p.masters <= 0 and p.slaves <= 0
+        (*p).used = false
+        (*p).out_len = 0
+        (*p).out_head = 0
+
+fn out_put(p: *Pty, c: u8)
+    if p.out_len >= PTY_OUT_SIZE
+        return
+    (*p).out[(p.out_head + p.out_len) % PTY_OUT_SIZE] = c
+    (*p).out_len = p.out_len + 1
+
+# Move up to dst.len() queued bytes into dst; how many.
+fn out_take(p: *Pty, dst: Span<u8>) -> i64
+    var want: i64 = dst.len()
+    if want > p.out_len
+        want = p.out_len
+    if want == 0
+        return 0
+    let ring: Span<u8> = span_from_ptr<u8>(@(*p).out[0], PTY_OUT_SIZE)
+    let first: i64 = dst.copy_from(ring.slice(p.out_head, p.out_head + want))
+    if first < want
+        dst.from(first).copy_from(ring.slice(0, want - first))
+    (*p).out_head = (p.out_head + want) % PTY_OUT_SIZE
+    (*p).out_len = p.out_len - want
+    if p.out_len == 0
+        (*p).out_head = 0
+    want
+
+# Move the echo the line discipline queued to the master's read queue. When
+# the queue is full the rest is dropped: a paste cannot be allowed to stall
+# the writer that is being echoed.
+fn drain_echo(p: *Pty)
+    var buf: [64]u8
+    var n: i64 = p.ld.take_echo(@buf[0], 64)
+    while n > 0
+        var i: i64 = 0
+        while i < n
+            out_put(p, buf[i])
+            i = i + 1
+        n = p.ld.take_echo(@buf[0], 64)
+
+# Write typed input to the slave through its line discipline.
+pub fn pty_master_write(pty: i32, src: Span<u8>) -> Result<i64, Errno>
+    if not pty_live(pty)
+        return Err(Errno.BadF)
+    let p: *Pty = pty_at(pty)
+    if p.masters <= 0
+        return Err(Errno.BadF)
+    if p.slaves <= 0
+        return Err(Errno.Io)
+    var i: i64 = 0
+    while i < src.len()
+        p.ld.input(src.get(i))
+        i = i + 1
+    drain_echo(p)
+    Ok(src.len())
+
+# What the master can read: the slave's output and echo, or an end of file.
+pub fn pty_master_read(pty: i32, dst: Span<u8>) -> Result<i64, Errno>
+    if not pty_live(pty)
+        return Err(Errno.BadF)
+    let p: *Pty = pty_at(pty)
+    if p.masters <= 0
+        return Err(Errno.BadF)
+    let n: i64 = out_take(p, dst)
+    if n > 0
+        return Ok(n)
+    if p.slaves <= 0
+        return Ok(0)
+    Err(Errno.Again)
+
+# What the slave can read, through its line discipline.
+pub fn pty_slave_read(pty: i32, dst: Span<u8>) -> Result<i64, Errno>
+    if not pty_live(pty)
+        return Err(Errno.BadF)
+    let p: *Pty = pty_at(pty)
+    if p.slaves <= 0
+        return Err(Errno.BadF)
+    if p.ld.readable()
+        return Ok(p.ld.read(dst.as_ptr(), dst.len()))
+    if p.masters <= 0
+        return Ok(0)
+    Err(Errno.Again)
+
+# What the slave writes: bytes for the master to read.
+pub fn pty_slave_write(pty: i32, src: Span<u8>) -> Result<i64, Errno>
+    if not pty_live(pty)
+        return Err(Errno.BadF)
+    let p: *Pty = pty_at(pty)
+    if p.slaves <= 0
+        return Err(Errno.BadF)
+    if p.masters <= 0
+        return Err(Errno.Io)
+    let room: i64 = PTY_OUT_SIZE - p.out_len
+    if room == 0
+        return Err(Errno.Again)
+    var n: i64 = src.len()
+    if n > room
+        n = room
+    var i: i64 = 0
+    while i < n
+        out_put(p, src.get(i))
+        i = i + 1
+    Ok(n)
+
+# Whether a read of `end` would return now (bytes, or an end of file). poll's
+# POLLIN.
+pub fn pty_readable(end: PtyEnd) -> bool
+    if not pty_live(end.pty)
+        return false
+    let p: *Pty = pty_at(end.pty)
+    match end.side
+        PtySide.Master => p.out_len > 0 or p.slaves <= 0
+        PtySide.Slave => p.ld.readable() or p.masters <= 0
+
+# Whether a write to `end` would return now: it is accepted, or fails at
+# once (Err(Io)). poll's POLLOUT.
+pub fn pty_writable(end: PtyEnd) -> bool
+    if not pty_live(end.pty)
+        return false
+    let p: *Pty = pty_at(end.pty)
+    match end.side
+        PtySide.Master => p.masters > 0
+        PtySide.Slave => p.slaves > 0 and (p.masters <= 0 or p.out_len < PTY_OUT_SIZE)
+
+# The terminal flags of the pair (the slave's line discipline), or None.
+pub fn pty_get_flags(pty: i32) -> Option<u32>
+    if not pty_live(pty)
+        return None
+    Some(pty_at(pty).ld.get_flags())
+
+pub fn pty_set_flags(pty: i32, flags: u32)
+    if not pty_live(pty)
+        return
+    pty_at(pty).ld.set_flags(flags)
+
+# Input bytes the slave's line discipline dropped, queue full.
+pub fn pty_overruns(pty: i32) -> Option<u32>
+    if not pty_live(pty)
+        return None
+    Some(pty_at(pty).ld.overruns())
+
+# The pair's window size, or None.
+pub fn pty_winsize(pty: i32) -> Option<PtyWinsize>
+    if not pty_live(pty)
+        return None
+    Some(PtyWinsize { rows: pty_at(pty).rows, cols: pty_at(pty).cols })
+
+pub fn pty_set_winsize(pty: i32, ws: PtyWinsize)
+    if not pty_live(pty)
+        return
+    let p: *Pty = pty_at(pty)
+    (*p).rows = ws.rows
+    (*p).cols = ws.cols
+
+# Pairs open now.
+pub fn pty_count() -> i32
+    var n: i32 = 0
+    var i: i32 = 0
+    while i < PTY_MAX
+        if pty_at(i).used
+            n = n + 1
+        i = i + 1
+    n
