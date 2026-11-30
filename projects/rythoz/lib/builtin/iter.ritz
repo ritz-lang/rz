@@ -21,7 +21,7 @@ import ritzlib.strview { StrView }
 
 import lib.value { DictEntry, Object, Value, ValueHeap }
 import lib.builtin.exceptions {
-    PyError, memory_error, overflow_error, runtime_error, stop_iteration, system_error,
+    PyError, memory_error, runtime_error, stop_iteration, system_error,
     type_error, value_error,
 }
 import lib.builtin.object { allocated, utf8_advance, utf8_codepoint, value_type_name }
@@ -78,7 +78,7 @@ pub enum IterState
         size: i64            # the dict's length when iteration began
     Enumerate
         inner: IterHandle
-        count: i64
+        count: Value         # an int: the count paired with the next item
     Zip
         members: Members
         rule: LengthRule
@@ -169,12 +169,15 @@ impl IterArena
             return Err(value_error("range() arg 3 must not be zero"))
         self.add(IterState.Range { next: start, stop: stop, step: step })
 
-    # enumerate(inner, start): (count, item) pairs counting up from `start`.
+    # enumerate(inner, start): (count, item) pairs counting up from the int
+    # `start` without bound. TypeError "'X' object cannot be interpreted as
+    # an integer" for a `start` that is not an int.
     pub fn enumerate(
-        self: @&IterArena, inner: IterHandle, start: i64,
+        self: @&IterArena, h: @&ValueHeap, inner: IterHandle, start: Value,
     ) -> Result<IterHandle, PyError>
         self.check_live(inner)?
-        self.add(IterState.Enumerate { inner: inner, count: start })
+        let count: Value = as_index(h, start)?
+        self.add(IterState.Enumerate { inner: inner, count: count })
 
     # zip(*inners): tuples of one item from each, in order; no iterables
     # make an empty zip. `rule` says what an uneven end does.
@@ -348,6 +351,20 @@ fn iteration_of(h: @ValueHeap, value: Value) -> Result<Option<IterState>, PyErro
         Generator => Err(system_error("a generator is iterated by the VM, not the arena"))
         Int | Float | Bool | NoneObject | Function | Type => Ok(None)
 
+# `value` as an int, the way CPython's operator.index reads enumerate's
+# start: an int as itself, a bool as 0 or 1.
+fn as_index(h: @&ValueHeap, value: Value) -> Result<Value, PyError>
+    if value.is_small_int()
+        return Ok(value)
+    let object: @Object = match h.deref(value)
+        Some(found) => found
+        None => return Err(freed_value())
+    match *object
+        Int(_) => Ok(value)
+        Bool(flag) => allocated(h.int(if flag then 1 else 0))
+        Float | Str | Bytes | Tuple | List | Dict => Err(not_an_index(value_type_name(value)))
+        Set | NoneObject | Function | Type | Generator => Err(not_an_index(value_type_name(value)))
+
 fn ended() -> Step
     Step { state: IterState.Exhausted, value: None }
 
@@ -401,8 +418,8 @@ fn set_step(h: @&ValueHeap, source: Value, at: i64, size: i64) -> Result<Step, P
                 return Err(runtime_error("Set changed size during iteration"))
             if at >= items.len
                 return Ok(ended())
-            let advanced: IterState = IterState.SetItems { source: source, next: at + 1, size: size }
-            Ok(produced(advanced, items.get(at)))
+            let after: IterState = IterState.SetItems { source: source, next: at + 1, size: size }
+            Ok(produced(after, items.get(at)))
         Int | Float | Str | Bytes | Tuple | List => Err(source_changed())
         Dict | NoneObject | Bool | Function | Type | Generator => Err(source_changed())
 
@@ -417,23 +434,22 @@ fn dict_keys_step(h: @&ValueHeap, source: Value, at: i64, size: i64) -> Result<S
             if at >= entries.len
                 return Ok(ended())
             let entry: DictEntry = entries.get(at)
-            let advanced: IterState = IterState.DictKeys { source: source, next: at + 1, size: size }
-            Ok(produced(advanced, entry.key))
+            let after: IterState = IterState.DictKeys { source: source, next: at + 1, size: size }
+            Ok(produced(after, entry.key))
         Int | Float | Str | Bytes | Tuple | List => Err(source_changed())
         Set | NoneObject | Bool | Function | Type | Generator => Err(source_changed())
 
 fn enumerate_step<C: Caller>(
-    arena: @&IterArena, h: @&ValueHeap, caller: @&C, inner: IterHandle, count: i64,
+    arena: @&IterArena, h: @&ValueHeap, caller: @&C, inner: IterHandle, count: Value,
 ) -> Result<Step, PyError>
+    let waiting: IterState = IterState.Enumerate { inner: inner, count: count }
     let item: Value = match iter_next(arena, inner, h, caller)?
         Some(found) => found
-        None => return Ok(Step { state: IterState.Enumerate { inner: inner, count: count }, value: None })
-    let after: i64 = match checked_add(count, 1)
-        Some(n) => n
-        None => return Err(overflow_error("enumerate() count does not fit in 64 bits"))
-    let index: Value = allocated(h.int(count))?
+        None => return Ok(Step { state: waiting, value: None })
+    let one: Value = allocated(h.int(1))?
+    let after: Value = allocated(count.add(h, one))?
     var pair: Vec<Value> = vec_with_cap<Value>(2)
-    push_value(@&pair, index)?
+    push_value(@&pair, count)?
     push_value(@&pair, item)?
     let tuple: Value = allocated(h.tuple(pair))?
     Ok(produced(IterState.Enumerate { inner: inner, count: after }, tuple))
@@ -535,6 +551,12 @@ fn push_value(items: @&Vec<Value>, item: Value) -> Result<(), PyError>
 fn not_iterable(type_name: StrView) -> PyError
     var message: String = string_new()
     format_into(@&message, "'{type_name}' object is not iterable")
+    type_error(message.as_view())
+
+# "'X' object cannot be interpreted as an integer", CPython's TypeError text.
+fn not_an_index(type_name: StrView) -> PyError
+    var message: String = string_new()
+    format_into(@&message, "'{type_name}' object cannot be interpreted as an integer")
     type_error(message.as_view())
 
 fn stale_handle() -> PyError
