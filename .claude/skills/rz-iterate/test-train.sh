@@ -7,6 +7,7 @@ fails=0
 ok()   { echo "ok   - $1"; }
 bad()  { echo "FAIL - $1"; fails=$((fails + 1)); }
 has()  { grep -qE "$2" <<<"$1" && ok "$3" || { bad "$3"; echo "$1" | sed 's/^/     | /'; }; }
+eq()   { [[ "$1" == "$2" ]] && ok "$3" || { bad "$3 (got '$1', want '$2')"; }; }
 
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
 git init -q --bare -b main "$T/origin.git"
@@ -28,7 +29,10 @@ room() {
 cat > "$T/gate.sh" <<'EOF'
 #!/usr/bin/env bash
 log="$RZ_TEST_DIR/gate-$(git -C "$1" rev-parse --short=12 HEAD).log"
-printf 'SHA=%s\nEXIT=%s\nTRAIN=%s\nAFTER=%s\n' "$(git -C "$1" rev-parse HEAD)" "${RZ_FAKE_EXIT:-0}" "${RZ_GATE_TRAIN:-}" "${RZ_GATE_AFTER:-}" > "$log"
+t="${RZ_TRAIN_NOW:-$(date +%s)}"
+printf 'SHA=%s\nUNIT=test\nSLOT=0 START %s\nEND=%s\nEXIT=%s\nTRAIN=%s\nAFTER=%s\n' \
+    "$(git -C "$1" rev-parse HEAD)" "$(date -u -d "@$t" +%FT%TZ)" "$t" \
+    "${RZ_FAKE_EXIT:-0}" "${RZ_GATE_TRAIN:-}" "${RZ_GATE_AFTER:-}" > "$log"
 echo "$log"
 EOF
 chmod +x "$T/gate.sh"
@@ -54,6 +58,14 @@ out="$(bash "$TR" land 2>&1)"; has "$out" "gate needed" "land refuses a KEPT tra
 out="$(gland 2>&1)"
 has "$out" "^MERGED +r1 ${s1:0:12} as ${s1:0:12}" "KEPT item lands with its own SHA"
 [[ "$(git -C "$M" rev-parse origin/main)" == "$s1" ]] && ok "origin/main is r1" || bad "origin/main is r1"
+# The land records the car in the latency journal (AGAST #5065): enqueue from
+# build, the gate span from the log, and the push are all numeric epochs.
+J="$RZ_GATE_DIR/latency.tsv"
+rec="$(awk -F'\t' -v s="$s1" \
+    '$1 == "car" && $2 == s && $3 == s && $4 == "r1" \
+     && $5 ~ /^[0-9]+$/ && $6 ~ /^[0-9]+$/ && $7 ~ /^[0-9]+$/ && $8 ~ /^[0-9]+$/ \
+     { print "recorded" }' "$J" 2>/dev/null)"
+eq "$rec" recorded "land records the car's latency (enq, gate span, push)"
 
 # 2. Stale bases: two apply, one conflicts and is skipped; gate required.
 base0="$(git -C "$M" rev-parse HEAD~1)"
