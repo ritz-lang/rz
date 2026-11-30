@@ -30,7 +30,7 @@ imports).
 |---|---|---|
 | `netstack/src/tcp/segment.ritz` | The segment codec: header, options, the IPv4 pseudo-header checksum, sequence arithmetic | #5144 (T1) |
 | `netstack/src/tcp/conn.ritz` | One connection's RFC 9293 state machine, and `on_segment` / `on_timer` / `on_app` | T2 |
-| `netstack/src/tcp/table.ritz` | The connection table: 4-tuple lookup, listeners, ephemeral-port assignment | T3 |
+| `netstack/src/tcp/table.ritz` | The connection table: 4-tuple lookup, the RST for no connection, listeners, ephemeral-port assignment | T2 (T3 adds accept) |
 
 The state machine never blocks and never owns a thread. Its three entry
 points are pure functions of the connection's state, the input and the
@@ -48,20 +48,25 @@ pub fn on_app(self: @&Conn, cmd: AppCommand, now_ms: u64) -> Actions
 ```
 
 `Actions` is a fixed-capacity value owned by the caller, not a `Vec`:
-`MAX_ACTIONS_PER_CALL` outgoing `Reply`s and `MAX_EVENTS_PER_CALL` app
-events, each with a count. A `Reply` says which flags to set, which
-sequence bytes it covers, which bytes of the send ring it carries and
-which options to emit; netd serialises each one with
-`Segment.write_to` and hands it to IPv4. An `Event` is an `AppDesc`-sized
-record for the app exchange. The bounded shape is deliberate: the core
-runs in netd, which has no allocator, so a burst can never make it grow.
+`MAX_REPLIES` (4) outgoing `Reply`s and `MAX_EVENTS` (4) app events, each
+with a count. A `Reply` says which flags to set, which sequence bytes it
+covers, which bytes of the send ring it carries and which options to emit;
+netd serialises each one with `Segment.write_to` and hands it to IPv4.
+`Conn.reply_payload` reads a reply's bytes out of the send ring and
+`Conn.event_data` reads an event's bytes out of the receive arena; both
+views last until the connection's next entry-point call. An `Event` is an
+`AppDesc`-sized record for the app exchange. The bounded shape is
+deliberate: the core runs in netd, which has no allocator, so a burst can
+never make it grow.
 
 `netd` owns the loop and the IPv4 protocol 6 arm (`RING2_NET.md`
 "Polling on a dedicated core"): it parses the segment, finds the
 connection in the table, calls the entry point, serialises the replies,
-and posts the events. The table call is `table.on_segment(seg, src, dst,
-now_ms) -> Actions`, so a segment for no connection is dropped in one
-place.
+and posts the events. The table call is
+`table.on_segment(seg, src, dst, now_ms) -> Routed`; a `Routed` carries the
+connection's slot and its `Actions`, because a reply's payload is a view
+into that connection's send ring. A segment for no connection gets the
+RFC 9293 RST from the same call and needs no slot.
 
 Two inputs the core cannot invent are passed in through traits, and the
 trait has two implementations: netd's and a test's fake, which is how the
@@ -70,16 +75,18 @@ state machine is tested on the host.
 ```ritz
 # Monotonic milliseconds. netd reads CLOCK_MONOTONIC; a test advances it.
 pub trait Clock
-    fn now_ms(self: @Clock) -> u64
+    fn now_ms(self: @Self) -> u64
 
 # A 32-bit random value. netd reads GetRandom (#5121); a test seeds a
 # deterministic sequence.
 pub trait Rng
-    fn next_u32(self: @&Rng) -> u32
+    fn next_u32(self: @&Self) -> u32
 ```
 
 The traits are thread-like objects (`Rng.next_u32()` changes its own
-state), so `on_connect` takes `@&Rng`; the clock is read-only.
+state), so the table's active open takes `@&Rng`, which supplies both the
+ephemeral port and the ISN; the clock is read-only, and the entry points
+take `now_ms` directly.
 
 ## 2. App ABI
 
@@ -141,22 +148,26 @@ TCP, IPv4 and Ethernet headers, as `RING2_NET.md` requires. Bytes leave
 the ring only when an ACK covers them; retransmission rereads the ring at
 the same sequence offset, so no copy is kept for the wire.
 
-**Receive.** The core does not buffer out-of-order data. It accepts only
-the next in-order bytes and copies them into the app's event arena as one
-or more `EV_STREAM` slots. A gap is answered with a duplicate ACK carrying
-SACK blocks (when SACK-permitted), and the peer retransmits. The
-advertised window is the free receive space, which opens when the app
-consumes event slots (`read_idx` advances), not when a segment arrives,
-exactly as `RING2_NET.md "TCP"` states. `RCV_CAP` (default 32 KiB) bounds
+**Receive.** In-order bytes are copied into the app's event arena as one
+or more `EV_STREAM` slots and `rcv_nxt` advances. A segment that starts
+past `rcv_nxt` is kept in a bounded out-of-order queue (`OOO_MAX = 4`
+segments of at most `MAX_SEG` bytes); the gap is answered with a
+duplicate ACK, and when the missing bytes arrive the queue drains in
+order and those bytes are posted too. A queued segment beyond the
+advertised window, or an old one wholly below `rcv_nxt`, is dropped and
+ACKed. The advertised window is the free receive space, less the bytes
+still held in the out-of-order queue. `RCV_CAP` (default 32 KiB) bounds
 the bytes posted to the app but not yet consumed; the event ring's
 2048-byte slots hold the actual bytes.
 
-Per-connection caps are `SND_CAP` and `RCV_CAP`; the table cap is
-`MAX_CONN = 16` connections plus listeners. The static worst case is
-`MAX_CONN * (SND_CAP + RCV_CAP)`, about 1 MiB of accounting (receive bytes
-physically live in the app arenas). An attachment that stops consuming
-fills its event ring, the window closes at zero and the peer stalls; the
-service, other connections and the rest of netd keep running.
+Per-connection caps are `SND_CAP` (32 KiB) and the reassembly area: the
+out-of-order queue (`OOO_MAX * MAX_SEG`) plus the in-order staging arena
+(`(OOO_MAX + 1) * MAX_SEG`); the table cap is `MAX_CONN = 16` connections
+plus listeners. The static worst case is about 750 KiB of accounting
+(receive bytes physically live in the app arenas). An attachment that
+stops consuming fills its event ring, the window closes at zero and the
+peer stalls; the service, other connections and the rest of netd keep
+running.
 
 ## 4. Timers
 
@@ -176,14 +187,14 @@ The timers, each rescheduled by the state machine:
   connection gives up after a bounded number of tries with `EV_ERROR`
   `-110`. RFC 6298's clock granularity and Karn's rule (never time a
   retransmitted segment) apply.
-- **Delayed ACK.** 40 ms, or every second full segment, whichever first
-  (RFC 1122).
+- **Delayed ACK.** At most 200 ms, or every second full segment,
+  whichever first (RFC 1122).
 - **SYN retransmit.** The same RTO schedule around the handshake; expiry
   fails the connect.
 - **TIME_WAIT.** 2 * MSL = 2 minutes after the active close completes
   (RFC 9293). The 4-tuple is not reusable until it expires.
-- **Keepalive.** A connection with no traffic for `KEEPALIVE_IDLE` (2 h)
-  probes; a configurable startup value is not part of this milestone.
+- **Keepalive.** Not in this milestone: an idle connection is left alone
+  until the service loop adds the probe.
 
 netd converts a wake into `now_ms` and calls `on_timer`; every action it
 returns is sent before the next sleep, so a timer never waits for traffic.
@@ -194,9 +205,9 @@ Both come from `Rng`, which netd fills from GetRandom (#5121; a syscall
 whose bytes are the kernel's CSPRNG). The core never reads the generator
 directly, so a host test seeds a fixed sequence.
 
-**Initial sequence numbers** follow RFC 6528's shape: a per-boot 64-bit
-secret key, a 4-microsecond monotonic timer, and a keyed hash of the
-connection's 4-tuple:
+**Initial sequence numbers** are drawn from `Rng` in this milestone. The
+RFC 6528 shape below lands with the service loop, which owns the per-boot
+secret key and the 4-microsecond timer:
 
 ```text
 ISN = M + F(local_ip, local_port, remote_ip, remote_port, secret)

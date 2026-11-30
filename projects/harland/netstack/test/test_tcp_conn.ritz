@@ -1,0 +1,718 @@
+# Harland netstack: TCP connection state machine (docs/TCP.md). Two
+# connections drive each other through the handshake, data and close; a
+# scripted peer covers the paths a cooperating pair cannot (lost
+# segments, RST, a closed window, out-of-order arrival), all on a
+# simulated clock.
+
+import netstack.tcp.segment {
+    Segment, TCP_FIN, TCP_SYN, TCP_RST, TCP_PSH, TCP_ACK,
+    seq_add,
+}
+import netstack.tcp.conn {
+    Conn, TcpState, AppCommand, Actions, Reply,
+    Clock, Rng,
+    EV_STREAM, EV_CONNECTED, EV_EOF, EV_WRITABLE, EV_ERROR, EV_CLOSED,
+    APP_ECONNRESET, APP_ECONNREFUSED, APP_ETIMEDOUT,
+    OUR_MSS, INITIAL_RTO_MS, MAX_SYN_RETRIES, DELAYED_ACK_MS, TIME_WAIT_MS,
+    RCV_ARENA, no_actions, rst_for, rst_actions,
+}
+
+const CLIENT_IP: u32 = 0x0A00020F
+const SERVER_IP: u32 = 0x0A000202
+const CLIENT_PORT: u16 = 40000
+const SERVER_PORT: u16 = 80
+const CLIENT_ISS: u32 = 1000
+const SERVER_ISS: u32 = 5000
+const PEER_WINDOW: u16 = 4096
+
+# ---------------------------------------------------------------------------
+# The two fakes the traits exist for.
+
+struct SimClock
+    t: u64
+
+impl Clock for SimClock
+    fn now_ms(self: @SimClock) -> u64
+        self.t
+
+struct SeededRng
+    s: u32
+
+impl Rng for SeededRng
+    fn next_u32(self: @&SeededRng) -> u32
+        var x = self.s
+        x = x ^ (x << 13)
+        x = x ^ (x >> 17)
+        x = x ^ (x << 5)
+        self.s = x
+        x
+
+# ---------------------------------------------------------------------------
+# Wire helpers. A reply's payload lives in its sender's send buffer, so a
+# peer receives a copy: a Segment can only view memory that outlives the
+# call, and the sender is still the owner of its ring.
+
+var g_wire: [2048]u8
+var g_data: [8192]u8
+
+fn new_client() -> Conn
+    Conn.new_active(CLIENT_IP, CLIENT_PORT, SERVER_IP, SERVER_PORT, CLIENT_ISS, 1)
+
+fn new_server() -> Conn
+    Conn.new_passive(SERVER_IP, SERVER_PORT, CLIENT_IP, CLIENT_PORT, SERVER_ISS, 2)
+
+fn wire_seg(from: @Conn, r: @Reply) -> Segment
+    let p = from.reply_payload(r)
+    for i in 0..p.len
+        g_wire[i] = p[i]
+    let w: [u8] = @g_wire
+    let view: [u8] = w[0..p.len]
+    Segment.new(from.local_port, from.remote_port, r.seq, r.ack, r.flags, r.window, view)
+
+# Client and server complete an active/passive handshake, exchanging the
+# SYN, SYN-ACK and final ACK exactly as a wire would.
+fn handshake(c: @&Conn, s: @&Conn, now: u64)
+    let ca = c.on_app(AppCommand.Connect, now)
+    let syn = wire_seg(c, @ca.replies[0])
+    let sa = s.on_segment(@syn, now)
+    let synack = wire_seg(s, @sa.replies[0])
+    let cb = c.on_segment(@synack, now)
+    let ack = wire_seg(c, @cb.replies[0])
+    s.on_segment(@ack, now)
+
+fn bytes_eq(a: [u8], b: [u8]) -> bool
+    if a.len != b.len
+        return false
+    for i in 0..a.len
+        if a[i] != b[i]
+            return false
+    true
+
+# Feed an out-of-band segment to `to`; empty payload when none.
+fn recv(to: @&Conn, seq: u32, ack: u32, flags: u8, window: u16, now: u64) -> Actions
+    let empty: [0]u8 = []
+    let seg = Segment.new(1, 2, seq, ack, flags, window, @empty)
+    to.on_segment(@seg, now)
+
+# Put a connection in a synchronized baseline for a scripted test.
+fn force_established(c: @&Conn)
+    c.state = TcpState.Established
+    c.snd_una = 2000
+    c.snd_nxt = 2000
+    c.snd_max = 2000
+    c.snd_wnd = 4096
+    c.snd_wl1 = 0
+    c.snd_wl2 = 0
+    c.rcv_nxt = 3000
+    c.mss = 1460
+    c.retx_at = None
+
+# ---------------------------------------------------------------------------
+# Handshake and the eleven states
+
+[[test]]
+fn test_handshake_establishes_both_sides() -> i32
+    var c = new_client()
+    var s = new_server()
+    handshake(@&c, @&s, 0)
+    assert c.state == TcpState.Established, "the client is established"
+    assert s.state == TcpState.Established, "the server is established"
+    assert c.snd_una == seq_add(CLIENT_ISS, 1), "the client's SYN is acknowledged"
+    assert s.snd_una == seq_add(SERVER_ISS, 1), "the server's SYN is acknowledged"
+    0
+
+[[test]]
+fn test_active_open_sends_a_syn_with_our_mss() -> i32
+    var c = new_client()
+    let a = c.on_app(AppCommand.Connect, 0)
+    assert a.reply_count == 1, "one segment"
+    assert a.replies[0].flags == TCP_SYN, "a bare SYN"
+    assert a.replies[0].seq == CLIENT_ISS, "from our ISN"
+    assert a.replies[0].ack == 0, "no acknowledgement yet"
+    assert a.replies[0].emit_mss, "advertise an MSS"
+    assert a.replies[0].mss == OUR_MSS, "the MSS we accept"
+    assert c.state == TcpState.SynSent, "SYN-SENT"
+    0
+
+[[test]]
+fn test_passive_open_answers_a_syn_with_a_syn_ack() -> i32
+    var s = new_server()
+    let empty: [0]u8 = []
+    let syn = Segment.new(CLIENT_PORT, SERVER_PORT, CLIENT_ISS, 0, TCP_SYN, PEER_WINDOW, @empty)
+    let a = s.on_segment(@syn, 0)
+    assert a.reply_count == 1, "one segment"
+    assert a.replies[0].flags == (TCP_SYN | TCP_ACK), "SYN and ACK"
+    assert a.replies[0].seq == SERVER_ISS, "our ISN"
+    assert a.replies[0].ack == seq_add(CLIENT_ISS, 1), "the peer's SYN plus one"
+    assert s.state == TcpState.SynReceived, "SYN-RECEIVED"
+    0
+
+[[test]]
+fn test_simultaneous_open_reaches_established() -> i32
+    var c = new_client()
+    var s = new_client()
+    let cc = c.on_app(AppCommand.Connect, 0)
+    let cs = s.on_app(AppCommand.Connect, 0)
+    let syn_c = wire_seg(@c, @cc.replies[0])
+    let syn_s = wire_seg(@s, @cs.replies[0])
+    let sc = s.on_segment(@syn_c, 0)
+    assert s.state == TcpState.SynReceived, "the second SYN moves to SYN-RECEIVED"
+    let ac = c.on_segment(@syn_s, 0)
+    assert c.state == TcpState.SynReceived, "both sent a SYN"
+    # Each side's SYN-ACK acknowledges the other's SYN.
+    let synack_s = wire_seg(@s, @sc.replies[0])
+    let synack_c = wire_seg(@c, @ac.replies[0])
+    let done_c = c.on_segment(@synack_s, 0)
+    let done_s = s.on_segment(@synack_c, 0)
+    assert c.state == TcpState.Established, "the client is established"
+    assert s.state == TcpState.Established, "the server is established"
+    assert done_c.event_count == 1 and done_c.events[0].kind == EV_CONNECTED, "client event"
+    assert done_s.event_count == 1 and done_s.events[0].kind == EV_CONNECTED, "server event"
+    0
+
+[[test]]
+fn test_connect_emits_ev_connected_and_ack_on_syn_ack() -> i32
+    var c = new_client()
+    let ca = c.on_app(AppCommand.Connect, 0)
+    let syn = wire_seg(@c, @ca.replies[0])
+    var s = new_server()
+    let sa = s.on_segment(@syn, 0)
+    let synack = wire_seg(@s, @sa.replies[0])
+    let a = c.on_segment(@synack, 0)
+    assert a.event_count == 1, "one event"
+    assert a.events[0].kind == EV_CONNECTED, "connected"
+    assert a.reply_count == 1 and a.replies[0].flags == TCP_ACK, "the final ACK"
+    assert a.replies[0].ack == seq_add(SERVER_ISS, 1), "acknowledges the peer's SYN"
+    0
+
+# ---------------------------------------------------------------------------
+# Data path
+
+[[test]]
+fn test_data_reaches_the_server_as_a_stream_event() -> i32
+    var c = new_client()
+    var s = new_server()
+    handshake(@&c, @&s, 0)
+    let r = s.rcv_nxt
+    var d: [5]u8 = ['h', 'e', 'l', 'l', 'o']
+    let v_d: [u8] = @d
+    let wa = c.on_app(AppCommand.Write(v_d), 100)
+    assert wa.accepted == 5, "all five bytes queued"
+    assert wa.reply_count == 1, "one data segment"
+    assert wa.replies[0].flags == (TCP_ACK | TCP_PSH), "ACK with PSH"
+    assert wa.replies[0].len == 5, "five payload bytes"
+    let data = wire_seg(@c, @wa.replies[0])
+    let sa = s.on_segment(@data, 110)
+    assert sa.event_count == 1, "one stream event"
+    assert sa.events[0].kind == EV_STREAM, "EV_STREAM"
+    assert bytes_eq(s.event_data(@sa.events[0]), @d), "the bytes are the wire's"
+    assert s.rcv_nxt == seq_add(r, 5), "five bytes consumed"
+    0
+
+[[test]]
+fn test_delayed_ack_waits_200ms_for_one_short_segment() -> i32
+    var c = new_client()
+    var s = new_server()
+    handshake(@&c, @&s, 0)
+    var d: [3]u8 = ['a', 'b', 'c']
+    let v_d: [u8] = @d
+    let wa = c.on_app(AppCommand.Write(v_d), 100)
+    let data = wire_seg(@c, @wa.replies[0])
+    let sa = s.on_segment(@data, 110)
+    assert sa.reply_count == 0, "one short segment waits"
+    assert s.delayed_ack_at.is_some(), "a delayed ACK is armed"
+    let early = s.on_timer(110 + DELAYED_ACK_MS - 1)
+    assert early.reply_count == 0, "not yet due"
+    let due = s.on_timer(110 + DELAYED_ACK_MS)
+    assert due.reply_count == 1 and due.replies[0].flags == TCP_ACK, "an ACK at 200 ms"
+    0
+
+[[test]]
+fn test_every_second_full_segment_is_acked_at_once() -> i32
+    var c = new_client()
+    var s = new_server()
+    handshake(@&c, @&s, 0)
+    let big: [u8] = @g_data
+    let seg = big[0..1460]
+    let first = c.on_app(AppCommand.Write(seg), 100)
+    let d1 = wire_seg(@c, @first.replies[0])
+    let a1 = s.on_segment(@d1, 110)
+    assert a1.reply_count == 0, "the first full segment delays"
+    # The client is Nagle-limited on 1460 unacked bytes; a second write waits.
+    c.set_nagle(false)
+    let second = c.on_app(AppCommand.Write(seg), 120)
+    let d2 = wire_seg(@c, @second.replies[0])
+    let a2 = s.on_segment(@d2, 130)
+    assert a2.reply_count == 1 and a2.replies[0].flags == TCP_ACK, "the second is ACKed now"
+    0
+
+[[test]]
+fn test_out_of_order_data_is_queued_then_delivered_in_order() -> i32
+    var c = new_client()
+    var s = new_server()
+    handshake(@&c, @&s, 0)
+    let r = s.rcv_nxt
+    var abc: [3]u8 = ['A', 'B', 'C']
+    var def: [3]u8 = ['D', 'E', 'F']
+    # DEF arrives first, three bytes past the gap.
+    let late = Segment.new(1, 2, seq_add(r, 3), s.snd_una, TCP_ACK, PEER_WINDOW, @def)
+    let la = s.on_segment(@late, 100)
+    assert la.reply_count == 1, "an out-of-order segment is ACKed at once"
+    assert la.event_count == 0, "nothing delivered yet"
+    assert s.rcv_nxt == r, "the gap holds the stream"
+    # ABC fills the gap; both segments come out in order.
+    let fill = Segment.new(1, 2, r, s.snd_una, TCP_ACK, PEER_WINDOW, @abc)
+    let fa = s.on_segment(@fill, 110)
+    assert fa.event_count == 2, "two stream events"
+    assert bytes_eq(s.event_data(@fa.events[0]), @abc), "ABC first"
+    assert bytes_eq(s.event_data(@fa.events[1]), @def), "then DEF"
+    assert s.rcv_nxt == seq_add(r, 6), "six bytes consumed"
+    0
+
+[[test]]
+fn test_out_of_window_and_old_data_are_dropped_and_acked() -> i32
+    var c = new_client()
+    var s = new_server()
+    handshake(@&c, @&s, 0)
+    let r = s.rcv_nxt
+    var d: [4]u8 = ['x', 'y', 'z', 'w']
+    # Far past the advertised window.
+    let beyond = Segment.new(1, 2, seq_add(r, 100000), s.snd_una, TCP_ACK, PEER_WINDOW, @d)
+    let ba = s.on_segment(@beyond, 100)
+    assert ba.reply_count == 1 and ba.replies[0].flags == TCP_ACK, "dropped and ACKed"
+    assert ba.replies[0].ack == r, "the ACK still names our next byte"
+    assert ba.event_count == 0, "nothing delivered"
+    assert s.rcv_nxt == r, "the receive point is unchanged"
+    # Entirely old data below rcv_nxt is a duplicate: ACK, don't deliver.
+    let inord = Segment.new(1, 2, r, s.snd_una, TCP_ACK, PEER_WINDOW, @d)
+    let ia = s.on_segment(@inord, 110)
+    assert ia.event_count == 1, "four in-order bytes are delivered"
+    assert ia.reply_count == 0, "a short segment waits for the delayed ACK"
+    # The same bytes again are wholly before rcv_nxt: a duplicate ACK.
+    let dup = s.on_segment(@inord, 120)
+    assert dup.reply_count == 1 and dup.event_count == 0, "duplicate ACKed, not delivered"
+    0
+
+[[test]]
+fn test_a_long_segment_cannot_overrun_the_receive_arena() -> i32
+    var c = new_client()
+    var s = new_server()
+    handshake(@&c, @&s, 0)
+    let r = s.rcv_nxt
+    let big: [u8] = @g_data
+    let seg = Segment.new(1, 2, r, s.snd_una, TCP_ACK, PEER_WINDOW, big[0..8000])
+    let a = s.on_segment(@seg, 110)
+    assert a.event_count == 1, "one stream event"
+    assert a.events[0].length == RCV_ARENA as u32, "only as much as the arena holds"
+    assert s.rcv_nxt == seq_add(r, RCV_ARENA as u32), "only those bytes advance"
+    0
+
+[[test]]
+fn test_sequence_numbers_wrap_at_2_pow_32() -> i32
+    var c = new_client()
+    force_established(@&c)
+    c.snd_una = 0xFFFFFFFE
+    c.snd_nxt = 0xFFFFFFFE
+    c.snd_max = 0xFFFFFFFE
+    c.snd_wnd = 4096
+    var d: [4]u8 = ['W', 'X', 'Y', 'Z']
+    let v_d: [u8] = @d
+    let a = c.on_app(AppCommand.Write(v_d), 100)
+    assert a.accepted == 4, "four bytes queued"
+    assert a.reply_count == 1, "one segment"
+    assert a.replies[0].seq == 0xFFFFFFFE, "the segment starts at the wrap"
+    assert c.snd_nxt == 2, "four bytes from FFFFFFFE wrap to 00000002"
+    # The receive side wraps the same way.
+    var s = new_server()
+    force_established(@&s)
+    s.rcv_nxt = 0xFFFFFFFE
+    let seg = Segment.new(1, 2, 0xFFFFFFFE, s.snd_una, TCP_ACK, PEER_WINDOW, @d)
+    let ra = s.on_segment(@seg, 110)
+    assert ra.event_count == 1, "the wrapped bytes are delivered"
+    assert s.rcv_nxt == 2, "FFFE plus four wraps to 2"
+    0
+
+# ---------------------------------------------------------------------------
+# Retransmission
+
+[[test]]
+fn test_lost_syn_retransmits_then_times_out() -> i32
+    var c = new_client()
+    c.on_app(AppCommand.Connect, 0)
+    var syns: i64 = 0
+    for _ in 0..MAX_SYN_RETRIES
+        let t = match c.next_deadline()
+            Some(t) => t
+            None => return 1
+        let a = c.on_timer(t)
+        assert a.reply_count == 1 and a.replies[0].flags == TCP_SYN, "the SYN is retransmitted"
+        syns += 1
+    assert syns == MAX_SYN_RETRIES, "every retry happened"
+    assert c.state == TcpState.SynSent, "still waiting before the last expiry"
+    let t = match c.next_deadline()
+        Some(t) => t
+        None => return 2
+    let last = c.on_timer(t)
+    assert last.event_count == 1 and last.events[0].status == APP_ETIMEDOUT, "timed out"
+    assert c.state == TcpState.Closed, "the connect is abandoned"
+    0
+
+[[test]]
+fn test_lost_fin_is_retransmitted() -> i32
+    var c = new_client()
+    var s = new_server()
+    handshake(@&c, @&s, 0)
+    let close = c.on_app(AppCommand.Shutdown, 100)
+    assert close.reply_count == 1 and close.replies[0].flags == (TCP_FIN | TCP_ACK), "a FIN"
+    let fin_seq = close.replies[0].seq
+    assert c.state == TcpState.FinWait1, "FIN-WAIT-1"
+    let t = match c.next_deadline()
+        Some(t) => t
+        None => return 1
+    let retry = c.on_timer(t)
+    assert retry.reply_count == 1 and retry.replies[0].seq == fin_seq, "the FIN is resent"
+    assert retry.replies[0].flags == (TCP_FIN | TCP_ACK), "still a FIN"
+    assert c.state == TcpState.FinWait1, "still waiting for the ACK"
+    0
+
+# ---------------------------------------------------------------------------
+# Close, one side at a time
+
+[[test]]
+fn test_passive_close_reaches_close_wait_then_last_ack() -> i32
+    var c = new_client()
+    var s = new_server()
+    handshake(@&c, @&s, 0)
+    # The client closes: FIN; the server ACKs and enters CLOSE-WAIT.
+    let close = c.on_app(AppCommand.Shutdown, 100)
+    let fin = wire_seg(@c, @close.replies[0])
+    let ack = s.on_segment(@fin, 110)
+    assert s.state == TcpState.CloseWait, "CLOSE-WAIT"
+    assert ack.event_count == 1 and ack.events[0].kind == EV_EOF, "EV_EOF"
+    assert ack.reply_count == 1 and ack.replies[0].flags == TCP_ACK, "the FIN is ACKed"
+    let back = wire_seg(@s, @ack.replies[0])
+    let ca = c.on_segment(@back, 120)
+    assert c.state == TcpState.FinWait2, "our FIN is acknowledged: FIN-WAIT-2"
+    # The server closes its half: FIN; the client enters TIME-WAIT.
+    let sclose = s.on_app(AppCommand.Shutdown, 130)
+    assert sclose.reply_count == 1 and sclose.replies[0].flags == (TCP_FIN | TCP_ACK), "server FIN"
+    assert s.state == TcpState.LastAck, "LAST-ACK"
+    let sfin = wire_seg(@s, @sclose.replies[0])
+    let done = c.on_segment(@sfin, 140)
+    assert c.state == TcpState.TimeWait, "TIME-WAIT after the peer's FIN"
+    let cack = wire_seg(@c, @done.replies[0])
+    let last = s.on_segment(@cack, 150)
+    assert s.state == TcpState.Closed, "LAST-ACK's ACK ends the server"
+    assert last.event_count == 1 and last.events[0].kind == EV_CLOSED, "EV_CLOSED"
+    0
+
+[[test]]
+fn test_simultaneous_close_reaches_time_wait() -> i32
+    var c = new_client()
+    var s = new_server()
+    handshake(@&c, @&s, 0)
+    let cf = c.on_app(AppCommand.Shutdown, 100)
+    let sf = s.on_app(AppCommand.Shutdown, 100)
+    assert c.state == TcpState.FinWait1, "client FIN-WAIT-1"
+    assert s.state == TcpState.FinWait1, "server FIN-WAIT-1"
+    let cfin = wire_seg(@c, @cf.replies[0])
+    let sfin = wire_seg(@s, @sf.replies[0])
+    # Each FIN arrives before the other's FIN is acknowledged: CLOSING.
+    let cs = c.on_segment(@sfin, 110)
+    assert c.state == TcpState.Closing, "CLOSING"
+    let sc = s.on_segment(@cfin, 110)
+    assert s.state == TcpState.Closing, "CLOSING"
+    let cack = wire_seg(@c, @cs.replies[0])
+    let sack = wire_seg(@s, @sc.replies[0])
+    let cd = c.on_segment(@sack, 120)
+    assert c.state == TcpState.TimeWait, "the ACK moves CLOSING to TIME-WAIT"
+    let sd = s.on_segment(@cack, 120)
+    assert s.state == TcpState.TimeWait, "both reach TIME-WAIT"
+    0
+
+[[test]]
+fn test_time_wait_expires_after_two_msl() -> i32
+    var c = new_client()
+    force_established(@&c)
+    c.state = TcpState.TimeWait
+    c.timewait_at = Some(100 + TIME_WAIT_MS)
+    let early = c.on_timer(100 + TIME_WAIT_MS - 1)
+    assert c.state == TcpState.TimeWait, "not yet"
+    c.on_timer(100 + TIME_WAIT_MS)
+    assert c.state == TcpState.Closed, "the 4-tuple is free again"
+    assert c.is_closed(), "the caller may reuse the slot"
+    0
+
+[[test]]
+fn test_no_actions_and_rst_construction() -> i32
+    let a = no_actions()
+    assert a.reply_count == 0 and a.event_count == 0 and a.accepted == 0, "an empty Actions"
+    let empty: [0]u8 = []
+    let ack = Segment.new(1, 2, 100, 0x2222, TCP_ACK, 0, @empty)
+    match rst_for(@ack)
+        Some(r) =>
+            assert r.flags == TCP_RST, "a bare RST"
+            assert r.seq == 0x2222, "from the ACK it answers"
+        None =>
+            return 1
+    let plain = Segment.new(1, 2, 4000, 0, 0, 0, @empty)
+    let acts = rst_actions(@plain)
+    assert acts.reply_count == 1, "one RST"
+    assert acts.replies[0].flags == (TCP_RST | TCP_ACK), "RST and ACK"
+    assert acts.replies[0].ack == 4000, "acknowledges the segment"
+    let rst = Segment.new(1, 2, 4000, 0, TCP_RST, 0, @empty)
+    match rst_for(@rst)
+        Some(_) => return 2
+        None => pass
+    assert rst_actions(@rst).reply_count == 0, "no RST for a RST"
+    0
+
+# ---------------------------------------------------------------------------
+# RST, with RFC 5961
+
+[[test]]
+fn test_rst_at_rcv_nxt_resets_a_synchronized_connection() -> i32
+    var c = new_client()
+    force_established(@&c)
+    let a = recv(@&c, c.rcv_nxt, c.snd_una, TCP_RST | TCP_ACK, 0, 100)
+    assert c.state == TcpState.Closed, "RST at RCV.NXT resets"
+    assert a.event_count == 1 and a.events[0].kind == EV_ERROR, "an error event"
+    assert a.events[0].status == APP_ECONNRESET, "ECONNRESET"
+    0
+
+[[test]]
+fn test_rst_in_window_gets_a_challenge_ack() -> i32
+    var c = new_client()
+    force_established(@&c)
+    let a = recv(@&c, seq_add(c.rcv_nxt, 1), c.snd_una, TCP_RST | TCP_ACK, 0, 100)
+    assert c.state == TcpState.Established, "an in-window RST does not reset"
+    assert a.reply_count == 1 and a.replies[0].flags == TCP_ACK, "a challenge ACK"
+    assert a.replies[0].ack == c.rcv_nxt, "naming our receive point"
+    0
+
+[[test]]
+fn test_rst_out_of_window_is_dropped_silently() -> i32
+    var c = new_client()
+    force_established(@&c)
+    let a = recv(@&c, seq_add(c.rcv_nxt, 100000), c.snd_una, TCP_RST | TCP_ACK, 0, 100)
+    assert c.state == TcpState.Established, "still established"
+    assert a.reply_count == 0 and a.event_count == 0, "no answer at all"
+    0
+
+[[test]]
+fn test_rst_answering_a_syn_is_refused() -> i32
+    var c = new_client()
+    c.on_app(AppCommand.Connect, 0)
+    let a = recv(@&c, 0, seq_add(CLIENT_ISS, 1), TCP_RST | TCP_ACK, 0, 100)
+    assert c.state == TcpState.Closed, "the connect is refused"
+    assert a.event_count == 1 and a.events[0].status == APP_ECONNREFUSED, "ECONNREFUSED"
+    0
+
+[[test]]
+fn test_rst_in_listen_and_time_wait_is_ignored() -> i32
+    var s = new_server()
+    let a = recv(@&s, 1234, 0, TCP_RST | TCP_ACK, 0, 100)
+    assert s.state == TcpState.Listen, "LISTEN ignores a RST"
+    assert a.reply_count == 0, "no answer"
+    var c = new_client()
+    force_established(@&c)
+    c.state = TcpState.TimeWait
+    c.timewait_at = Some(TIME_WAIT_MS)
+    let b = recv(@&c, 3000, 2000, TCP_RST | TCP_ACK, 0, 100)
+    assert c.state == TcpState.TimeWait, "TIME-WAIT ignores a late RST"
+    assert b.reply_count == 0, "and answers nothing"
+    0
+
+# ---------------------------------------------------------------------------
+# Window, Nagle and segmentation
+
+[[test]]
+fn test_zero_window_protects_and_a_probe_reopens_it() -> i32
+    var c = new_client()
+    force_established(@&c)
+    c.snd_wnd = 0
+    var d: [5]u8 = ['h', 'e', 'l', 'l', 'o']
+    let v_d: [u8] = @d
+    let w = c.on_app(AppCommand.Write(v_d), 100)
+    assert w.accepted == 5, "the app may fill the ring"
+    assert w.reply_count == 0, "a closed window sends nothing"
+    assert c.persist_at.is_some(), "a probe is armed"
+    let t = match c.next_deadline()
+        Some(t) => t
+        None => return 1
+    let probe = c.on_timer(t)
+    assert probe.reply_count == 1 and probe.replies[0].len == 1, "one-byte probe"
+    assert c.snd_nxt == seq_add(2000, 1), "the probe advances the sequence"
+    # The peer answers with an open window; the rest of the ring goes out.
+    let a = recv(@&c, c.rcv_nxt, c.snd_nxt, TCP_ACK, PEER_WINDOW, t + 1)
+    assert c.snd_wnd == PEER_WINDOW as u32, "the window reopened"
+    assert a.event_count == 1 and a.events[0].kind == EV_WRITABLE, "EV_WRITABLE"
+    var sent: i64 = 0
+    for i in 0..a.reply_count
+        sent += a.replies[i].len
+    assert sent == 4, "the four bytes held back now go"
+    0
+
+[[test]]
+fn test_nagle_holds_a_short_segment_until_the_ack() -> i32
+    var c = new_client()
+    force_established(@&c)
+    var abc: [3]u8 = ['a', 'b', 'c']
+    var def: [3]u8 = ['d', 'e', 'f']
+    var ghi: [3]u8 = ['g', 'h', 'i']
+    let v_abc: [u8] = @abc
+    let first = c.on_app(AppCommand.Write(v_abc), 100)
+    assert first.reply_count == 1, "the first short segment goes"
+    let v_def: [u8] = @def
+    let held = c.on_app(AppCommand.Write(v_def), 110)
+    assert held.reply_count == 0, "Nagle holds the second short segment"
+    # The ACK of the first releases it.
+    let ack = recv(@&c, c.rcv_nxt, c.snd_nxt, TCP_ACK, PEER_WINDOW, 120)
+    assert ack.reply_count == 1 and ack.replies[0].len == 3, "the held bytes go on the ACK"
+    # Nagle off: a short segment goes even with bytes unacknowledged.
+    c.set_nagle(false)
+    let v_ghi: [u8] = @ghi
+    let off = c.on_app(AppCommand.Write(v_ghi), 130)
+    assert off.reply_count == 1 and off.replies[0].len == 3, "Nagle off sends at once"
+    0
+
+[[test]]
+fn test_segments_are_bounded_by_mss_and_the_peer_window() -> i32
+    var c = new_client()
+    force_established(@&c)
+    c.set_nagle(false)
+    c.snd_wnd = 2000
+    let big: [u8] = @g_data
+    let w = c.on_app(AppCommand.Write(big[0..3000]), 100)
+    assert w.accepted == 3000, "three thousand bytes queued"
+    assert w.reply_count == 2, "two segments fit the window"
+    assert w.replies[0].len == 1460, "the first is a full MSS"
+    assert w.replies[1].len == 540, "the second fills the window"
+    var c2 = new_client()
+    force_established(@&c2)
+    c2.set_nagle(false)
+    c2.snd_wnd = 10000
+    let w2 = c2.on_app(AppCommand.Write(big[0..3000]), 100)
+    assert w2.reply_count == 3, "a wide window takes three segments"
+    assert w2.replies[0].len == 1460 and w2.replies[1].len == 1460, "MSS then MSS"
+    assert w2.replies[2].len == 80, "the tail"
+    0
+
+[[test]]
+fn test_retransmission_doubles_the_rto() -> i32
+    var c = new_client()
+    force_established(@&c)
+    var d: [3]u8 = ['a', 'b', 'c']
+    let v_d: [u8] = @d
+    c.on_app(AppCommand.Write(v_d), 100)
+    assert c.rto_ms == INITIAL_RTO_MS, "the first RTO"
+    let t1 = match c.next_deadline()
+        Some(t) => t
+        None => return 1
+    c.on_timer(t1)
+    assert c.rto_ms == INITIAL_RTO_MS * 2, "doubled after the first retransmit"
+    let t2 = match c.next_deadline()
+        Some(t) => t
+        None => return 2
+    assert t2 == t1 + INITIAL_RTO_MS * 2, "the next wait is the doubled RTO"
+    c.on_timer(t2)
+    assert c.rto_ms == INITIAL_RTO_MS * 4, "doubled again"
+    0
+
+# ---------------------------------------------------------------------------
+# The table-driven transition walk (docs/TCP.md; RFC 9293 Figure 4)
+
+struct Transition
+    from: TcpState
+    event: i64
+    to: TcpState
+
+# event: 0 RST at RCV.NXT, 1 in-order FIN, 2 app shutdown, 3 ACK of
+# everything sent, 4 TIME-WAIT expiry.
+const TRANSITIONS: [10]Transition = [
+    Transition { from: TcpState.Established, event: 0, to: TcpState.Closed },
+    Transition { from: TcpState.Established, event: 1, to: TcpState.CloseWait },
+    Transition { from: TcpState.Established, event: 2, to: TcpState.FinWait1 },
+    Transition { from: TcpState.CloseWait, event: 2, to: TcpState.LastAck },
+    Transition { from: TcpState.FinWait1, event: 3, to: TcpState.FinWait2 },
+    Transition { from: TcpState.FinWait1, event: 1, to: TcpState.Closing },
+    Transition { from: TcpState.FinWait2, event: 1, to: TcpState.TimeWait },
+    Transition { from: TcpState.Closing, event: 3, to: TcpState.TimeWait },
+    Transition { from: TcpState.LastAck, event: 3, to: TcpState.Closed },
+    Transition { from: TcpState.TimeWait, event: 4, to: TcpState.Closed },
+]
+
+fn force_state(c: @&Conn, st: TcpState)
+    force_established(c)
+    c.state = st
+    match st
+        FinWait1 =>
+            c.fin_sent = true
+            c.fin_seq = 2000
+            c.snd_nxt = 2001
+            c.snd_max = 2001
+        FinWait2 =>
+            c.fin_sent = true
+            c.fin_seq = 2000
+            c.fin_acked = true
+            c.snd_una = 2001
+            c.snd_nxt = 2001
+            c.snd_max = 2001
+        Closing =>
+            c.fin_sent = true
+            c.fin_seq = 2000
+            c.snd_nxt = 2001
+            c.snd_max = 2001
+        LastAck =>
+            c.fin_sent = true
+            c.fin_seq = 2000
+            c.snd_nxt = 2001
+            c.snd_max = 2001
+        TimeWait =>
+            c.fin_acked = true
+            c.timewait_at = Some(100)
+        _ => pass
+
+fn apply_transition(c: @&Conn, event: i64, now: u64)
+    let empty: [0]u8 = []
+    if event == 0
+        let seg = Segment.new(1, 2, c.rcv_nxt, c.snd_una, TCP_RST | TCP_ACK, 0, @empty)
+        c.on_segment(@seg, now)
+    else if event == 1
+        let seg = Segment.new(1, 2, c.rcv_nxt, c.snd_una, TCP_FIN | TCP_ACK, PEER_WINDOW, @empty)
+        c.on_segment(@seg, now)
+    else if event == 2
+        c.on_app(AppCommand.Shutdown, now)
+    else if event == 3
+        let seg = Segment.new(1, 2, c.rcv_nxt, c.snd_max, TCP_ACK, PEER_WINDOW, @empty)
+        c.on_segment(@seg, now)
+    else
+        c.on_timer(now)
+
+[[test]]
+fn test_every_transition_matches_the_rfc_table() -> i32
+    for i in 0..10
+        let tc = TRANSITIONS[i]
+        var c = new_client()
+        c.remote_port = SERVER_PORT
+        force_state(@&c, tc.from)
+        apply_transition(@&c, tc.event, 1000)
+        assert c.state == tc.to, "transition table case"
+    0
+
+# ---------------------------------------------------------------------------
+# The traits the core takes its clock and randomness through
+
+[[test]]
+fn test_simulated_clock_and_seeded_rng_drive_the_core() -> i32
+    var clock = SimClock { t: 0 }
+    var rng = SeededRng { s: 0x12345678 }
+    assert clock.now_ms() == 0, "the fake clock starts at zero"
+    let iss = rng.next_u32()
+    let next = rng.next_u32()
+    assert iss != next, "the seeded stream advances"
+    clock.t = 500
+    var c = Conn.new_active(CLIENT_IP, CLIENT_PORT, SERVER_IP, SERVER_PORT, iss, 1)
+    let a = c.on_app(AppCommand.Connect, clock.now_ms())
+    assert a.replies[0].seq == iss, "the ISN came from the generator"
+    0
