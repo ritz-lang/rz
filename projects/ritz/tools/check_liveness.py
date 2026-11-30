@@ -96,6 +96,10 @@ RITZLIB_ALLOWLIST = {
                   "its first production importer lands with them",
     "datetime.ritz": "civil-time conversion for Deckard and grab (epic #5188); "
                      "its first production importers land with them",
+    "math/exp.ritz": "the f64 exp/log API; its first production importer "
+                     "lands with the interpreters",
+    "math/pow.ritz": "the f64 x^y API; its first production importer "
+                     "lands with the interpreters",
 }
 
 # A `.ritz` file with one of these as a directory component, or named test_*,

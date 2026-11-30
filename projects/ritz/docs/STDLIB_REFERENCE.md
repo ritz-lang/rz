@@ -119,7 +119,11 @@ modules links without sys. A freestanding program defines all three itself.
    - [argspec](#argspec) - Argument parsing
    - [os.env](#osenv) - Environment variables
    - [os.user](#osuser) - The user id (Linux and Harland)
-10. [Utilities](#utilities)
+10. [Mathematics](#mathematics)
+    - [math.bits](#mathbits) - Double bits, classification, `scalbn`, `sqrt`
+    - [math.exp](#mathexp) - exp, log and expm1 family for `f64`
+    - [math.pow](#mathpow) - `pow(x, y)` = x^y
+11. [Utilities](#utilities)
     - [timer](#timer) - High-precision timing
     - [time](#time) - Duration, sleep, wall clock
     - [json](#json) - JSON parsing
@@ -3802,6 +3806,98 @@ forked child (AGAST #4648).
 | Function | Signature | Description |
 |----------|-----------|-------------|
 | `user_id` | `fn() -> u32` | This process's real user id: getuid(2) on Linux; 0 on Harland, which has no users |
+
+---
+
+## Mathematics
+
+### math.bits
+
+**Module**: `ritzlib.math.bits`
+
+The IEEE-754 double primitives the elementary functions build on: read and
+write a double's bits, classify it, copy a sign, scale by a power of two, and
+the hardware square root (`sqrtsd`, correctly rounded). Nothing here calls
+libm.
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `f64_to_bits` | `fn(x: f64) -> u64` | The IEEE-754 bit pattern |
+| `bits_to_f64` | `fn(bits: u64) -> f64` | The double with that pattern |
+| `is_nan` / `is_inf` / `is_finite` | `fn(x: f64) -> bool` | Classification |
+| `signbit` | `fn(x: f64) -> bool` | True for negative zero too |
+| `copysign` | `fn(x: f64, sign_src: f64) -> f64` | Magnitude of `x`, sign of `sign_src` |
+| `scalbn` | `fn(x: f64, n: i64) -> f64` | `x * 2^n`, one rounding in the subnormal range |
+| `sqrt` | `fn(x: f64) -> f64` | The square root; -0 gives -0, negatives give NaN |
+| `high_word` / `low_word` | `fn(x: f64) -> i32` / `-> u32` | The two halves of the pattern |
+| `with_high_word` | `fn(x: f64, word: u32) -> f64` | `x` with its high 32 bits replaced |
+| `high_part` | `fn(x: f64) -> f64` | `x` with its low 32 bits cleared |
+
+```ritz
+import ritzlib.math.bits { f64_to_bits, sqrt }
+
+fn main() -> i32
+    if f64_to_bits(1.0) == 0x3FF0000000000000 and sqrt(4.0) == 2.0
+        0
+    else
+        1
+```
+
+### math.exp
+
+**Module**: `ritzlib.math.exp`
+
+The exponential and logarithm family for `f64`, ported from fdlibm / FreeBSD
+msun and accurate to within one unit in the last place: `exp`, `exp2`,
+`expm1`, `log`, `log2`, `log10` and `log1p`. Special values follow IEEE-754
+and C Annex F: `exp(-inf)` is `+0`, `log(+0)` is `-inf`, and `log` of a
+negative is NaN. `pow` is its own module.
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `exp` | `fn(x: f64) -> f64` | `e^x` |
+| `exp2` | `fn(x: f64) -> f64` | `2^x` |
+| `expm1` | `fn(x: f64) -> f64` | `e^x - 1`, accurate for small `x` |
+| `log` | `fn(x: f64) -> f64` | Natural logarithm |
+| `log2` | `fn(x: f64) -> f64` | Base-2 logarithm |
+| `log10` | `fn(x: f64) -> f64` | Base-10 logarithm |
+| `log1p` | `fn(x: f64) -> f64` | `log(1 + x)`, accurate for small `x` |
+
+```ritz
+import ritzlib.math.exp { exp, log }
+
+fn main() -> i32
+    let e: f64 = exp(1.0)
+    let l: f64 = log(e)
+    if l > 0.999 and l < 1.001
+        0
+    else
+        1
+```
+
+### math.pow
+
+**Module**: `ritzlib.math.pow`
+
+`pow(x, y)` = x^y, ported from fdlibm's `e_pow.c` and accurate to within one
+unit in the last place. It has the whole special-case table: any x to the 0
+is 1, 1 to any y is 1, a negative base with an odd integer exponent is
+negative (and with a non-integer exponent is NaN), and the infinities follow
+C Annex F. A half-integer exponent uses the hardware `sqrt`.
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `pow` | `fn(x: f64, y: f64) -> f64` | `x^y` |
+
+```ritz
+import ritzlib.math.pow { pow }
+
+fn main() -> i32
+    if pow(2.0, 10.0) == 1024.0 and pow(-2.0, 3.0) == -8.0
+        0
+    else
+        1
+```
 
 ---
 

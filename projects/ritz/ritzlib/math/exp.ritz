@@ -1,0 +1,410 @@
+# ritzlib/math/exp.ritz - exponential and logarithm family for f64
+
+# exp, exp2, expm1, log, log2, log10 and log1p, to within 1 ulp and with the
+# IEEE-754 special values. The algorithms are the fdlibm / FreeBSD msun ones
+# (Sun permissive licence): same polynomials, same argument reduction,
+# evaluated in ordinary double precision so the result is identical on every
+# conforming x86-64 target (no x87, no fused multiply-add).
+
+import ritzlib.math.bits {
+    bits_to_f64, f64_to_bits, high_part, high_word, is_nan, low_word, scalbn,
+    with_high_word,
+}
+
+const EXP_ONE: f64 = 1.0
+const EXP_HALF: f64 = 0.5
+const EXP_TWO: f64 = 2.0
+const EXP_THREE: f64 = 3.0
+const EXP_SIX: f64 = 6.0
+const EXP_QRTR: f64 = 0.25
+
+# Thresholds and constants for exp.
+const EXP_O_THRESHOLD: f64 = 7.09782712893383973096e+02
+const EXP_U_THRESHOLD: f64 = -7.45133219101941108420e+02
+const EXP_LN2_HI: f64 = 6.93147180369123816490e-01
+const EXP_LN2_LO: f64 = 1.90821492927058770002e-10
+const EXP_INVLN2: f64 = 1.44269504088896338700e+00
+const EXP_P1: f64 = 1.66666666666666019037e-01
+const EXP_P2: f64 = -2.77777777770155933842e-03
+const EXP_P3: f64 = 6.61375632143793436117e-05
+const EXP_P4: f64 = -1.65339022054652515390e-06
+const EXP_P5: f64 = 4.13813679705723846039e-08
+
+# Coefficients for expm1, scaled by 2^n as in s_expm1.c.
+const EXP_Q1: f64 = -3.33333333333331316428e-02
+const EXP_Q2: f64 = 1.58730158725481460165e-03
+const EXP_Q3: f64 = -7.93650757867487942473e-05
+const EXP_Q4: f64 = 4.00821782732936239552e-06
+const EXP_Q5: f64 = -2.01099218183624371326e-07
+
+# Coefficients for the logarithm kernels (k_log.h and e_log.c).
+const EXP_LG1: f64 = 6.666666666666735130e-01
+const EXP_LG2: f64 = 3.999999999940941908e-01
+const EXP_LG3: f64 = 2.857142874366239149e-01
+const EXP_LG4: f64 = 2.222219843214978396e-01
+const EXP_LG5: f64 = 1.818357216161805012e-01
+const EXP_LG6: f64 = 1.531383769920937332e-01
+const EXP_LG7: f64 = 1.479819860511658591e-01
+const EXP_TWO54: f64 = 1.80143985094819840000e+16
+
+# Constants for log2.
+const EXP_IVLN2HI: f64 = 1.44269504072144627571e+00
+const EXP_IVLN2LO: f64 = 1.67517131648865118353e-10
+
+# Constants for log10.
+const EXP_IVLN10HI: f64 = 4.34294481878168880939e-01
+const EXP_IVLN10LO: f64 = 2.50829467116452752298e-11
+const EXP_LOG10_2HI: f64 = 3.01029995663611771306e-01
+const EXP_LOG10_2LO: f64 = 3.69423907715893078616e-13
+
+# The cubic coefficient for log's small-f case, and the overflow bounds.
+const EXP_THRD: f64 = 3.3333333333333331e-01
+const EXP_HUGE: f64 = 1.0e300
+const EXP_TINY: f64 = 1.0e-300
+
+# A quiet NaN and the two infinities, built from their bits.
+fn nan_value() -> f64
+    bits_to_f64(0x7FF8000000000000)
+
+fn pos_inf() -> f64
+    bits_to_f64(0x7FF0000000000000)
+
+fn neg_inf() -> f64
+    bits_to_f64(0xFFF0000000000000)
+
+
+# exp(x). Underflows to zero, overflows to +inf, and is 1 at +-0.
+pub fn exp(x: f64) -> f64
+    let hxw: u32 = (f64_to_bits(x) >> 32) as u32
+    let xsb: u32 = hxw >> 31
+    let ax: u32 = hxw & 0x7FFFFFFF
+    if ax >= 0x40862E42
+        if ax >= 0x7FF00000
+            if ((ax & 0xFFFFF) | low_word(x)) != 0
+                return x + x
+            if xsb == 0
+                return x
+            return 0.0
+        if x > EXP_O_THRESHOLD
+            return EXP_HUGE * EXP_HUGE
+        if x < EXP_U_THRESHOLD
+            return EXP_TINY * EXP_TINY
+    var hi: f64 = 0.0
+    var r: f64 = x
+    var lo: f64 = 0.0
+    var k: i64 = 0
+    if ax > 0x3FD62E42
+        if ax < 0x3FF0A2B2
+            if xsb == 0
+                hi = x - EXP_LN2_HI
+                lo = EXP_LN2_LO
+                k = 1
+            else
+                hi = x + EXP_LN2_HI
+                lo = -EXP_LN2_LO
+                k = -1
+        else
+            k = (EXP_INVLN2 * x + (if xsb == 0 then EXP_HALF else -EXP_HALF)) as i64
+            let tk: f64 = k as f64
+            hi = x - tk * EXP_LN2_HI
+            lo = tk * EXP_LN2_LO
+        r = hi - lo
+    else if ax < 0x3E300000
+        return EXP_ONE + x
+    let t2: f64 = r * r
+    let c: f64 = r - t2 * (EXP_P1 + t2 * (EXP_P2 + t2 * (EXP_P3 + t2 * (EXP_P4 + t2 * EXP_P5))))
+    if k == 0
+        return EXP_ONE - ((r * c) / (c - EXP_TWO) - r)
+    let y: f64 = EXP_ONE - ((lo - (r * c) / (EXP_TWO - c)) - hi)
+    scalbn(y, k)
+
+# expm1(x) = exp(x) - 1, accurate for small x.
+pub fn expm1(x: f64) -> f64
+    let hxw: u32 = (f64_to_bits(x) >> 32) as u32
+    let xsb: u32 = hxw >> 31
+    let ax: u32 = hxw & 0x7FFFFFFF
+    if ax >= 0x4043687A
+        if ax >= 0x40862E42
+            if ax >= 0x7FF00000
+                if ((ax & 0xFFFFF) | low_word(x)) != 0
+                    return x + x
+                if xsb == 0
+                    return x
+                return -EXP_ONE
+            if x > EXP_O_THRESHOLD
+                return EXP_HUGE * EXP_HUGE
+        if xsb != 0
+            return EXP_TINY - EXP_ONE
+    var r: f64 = x
+    var c: f64 = 0.0
+    var k: i64 = 0
+    if ax > 0x3FD62E42
+        if ax < 0x3FF0A2B2
+            if xsb == 0
+                r = x - EXP_LN2_HI
+                c = EXP_LN2_LO
+                k = 1
+            else
+                r = x + EXP_LN2_HI
+                c = -EXP_LN2_LO
+                k = -1
+        else
+            k = (EXP_INVLN2 * x + (if xsb == 0 then EXP_HALF else -EXP_HALF)) as i64
+            let tk: f64 = k as f64
+            r = x - tk * EXP_LN2_HI
+            c = tk * EXP_LN2_LO
+        let hi: f64 = r - c
+        c = (r - hi) - c
+        r = hi
+    else if ax < 0x3C900000
+        return x
+    let hfx: f64 = EXP_HALF * r
+    let hxs: f64 = r * hfx
+    let hq: f64 = EXP_Q1 + hxs * (EXP_Q2 + hxs * (EXP_Q3 + hxs * (EXP_Q4 + hxs * EXP_Q5)))
+    let r1: f64 = EXP_ONE + hxs * hq
+    let t2: f64 = EXP_THREE - r1 * hfx
+    var e: f64 = hxs * ((r1 - t2) / (EXP_SIX - r * t2))
+    if k == 0
+        return r - (r * e - hxs)
+    e = r * (e - c) - c
+    e -= hxs
+    if k == -1
+        return EXP_HALF * (r - e) - EXP_HALF
+    if k == 1
+        if r < -EXP_QRTR
+            return -EXP_TWO * (e - (r + EXP_HALF))
+        return EXP_ONE + EXP_TWO * (r - e)
+    if k <= -2 or k > 56
+        var yk: f64 = EXP_ONE - (e - r)
+        if k == 1024
+            yk = yk * EXP_TWO * scalbn(EXP_ONE, 1023)
+        else
+            yk = yk * scalbn(EXP_ONE, k)
+        return yk - EXP_ONE
+    var tt: f64 = EXP_ONE
+    if k < 20
+        tt = EXP_ONE - scalbn(EXP_ONE, -k)
+        return (tt - (e - r)) * scalbn(EXP_ONE, k)
+    tt = scalbn(EXP_ONE, -k)
+    (r - (e + tt) + EXP_ONE) * scalbn(EXP_ONE, k)
+
+# exp2(x) = 2^x. Splits x into an integer and a small remainder, so the
+# argument reduction is exact and the polynomial sees only |r| <= 0.5.
+pub fn exp2(x: f64) -> f64
+    if is_nan(x)
+        return x
+    if x >= 1024.0
+        return pos_inf()
+    if x <= -1075.0
+        return 0.0
+    let kd: f64 = x.round()
+    let k: i64 = kd as i64
+    let r: f64 = x - kd
+    let y: f64 = exp(r * EXP_LN2_HI + r * EXP_LN2_LO)
+    scalbn(y, k)
+
+# log(1 + f) - f for 1+f in about [sqrt(2)/2, sqrt(2)], the shared kernel.
+fn k_log1p(f: f64) -> f64
+    let s: f64 = f / (EXP_TWO + f)
+    let z: f64 = s * s
+    let w: f64 = z * z
+    let t1: f64 = w * (EXP_LG2 + w * (EXP_LG4 + w * EXP_LG6))
+    let t2: f64 = z * (EXP_LG1 + w * (EXP_LG3 + w * (EXP_LG5 + w * EXP_LG7)))
+    let r: f64 = t2 + t1
+    let hfsq: f64 = EXP_HALF * f * f
+    s * (hfsq + r)
+
+# log(x), the natural logarithm. -inf at +0, NaN below it.
+pub fn log(x: f64) -> f64
+    var hx: i32 = high_word(x)
+    let lx: u32 = low_word(x)
+    var k: i64 = 0
+    var v: f64 = x
+    if hx < 0x00100000
+        if ((((hx as u32) & 0x7FFFFFFF) | lx) == 0)
+            return neg_inf()
+        if hx < 0
+            return nan_value()
+        k -= 54
+        v = x * EXP_TWO54
+        hx = high_word(v)
+    if hx >= 0x7FF00000
+        return v + v
+    k += (hx >> 20) - 1023
+    var h: i32 = hx & 0x000FFFFF
+    let i: i32 = (h + 0x95F64) & 0x100000
+    v = with_high_word(v, ((h | (i ^ 0x3FF00000)) as u32))
+    k += i >> 20
+    let f: f64 = v - EXP_ONE
+    if (0x000FFFFF & (2 + h)) < 3
+        if f == 0.0
+            if k == 0
+                return 0.0
+            let dk0: f64 = k as f64
+            return dk0 * EXP_LN2_HI + dk0 * EXP_LN2_LO
+        let rlo: f64 = f * f * (EXP_HALF - EXP_THRD * f)
+        if k == 0
+            return f - rlo
+        let dk1: f64 = k as f64
+        return dk1 * EXP_LN2_HI - ((rlo - dk1 * EXP_LN2_LO) - f)
+    let s: f64 = f / (EXP_TWO + f)
+    let dk: f64 = k as f64
+    let z: f64 = s * s
+    let ii: i32 = h - 0x6147A
+    let w: f64 = z * z
+    let jj: i32 = 0x6B851 - h
+    let t1: f64 = w * (EXP_LG2 + w * (EXP_LG4 + w * EXP_LG6))
+    let t2: f64 = z * (EXP_LG1 + w * (EXP_LG3 + w * (EXP_LG5 + w * EXP_LG7)))
+    let r: f64 = t2 + t1
+    if (ii | jj) > 0
+        let hfsq: f64 = EXP_HALF * f * f
+        if k == 0
+            return f - (hfsq - s * (hfsq + r))
+        return dk * EXP_LN2_HI - ((hfsq - (s * (hfsq + r) + dk * EXP_LN2_LO)) - f)
+    if k == 0
+        return f - s * (f - r)
+    dk * EXP_LN2_HI - ((s * (f - r) - dk * EXP_LN2_LO) - f)
+
+# log2(x), the base-2 logarithm.
+pub fn log2(x: f64) -> f64
+    var hx: i32 = high_word(x)
+    let lx: u32 = low_word(x)
+    var k: i64 = 0
+    var v: f64 = x
+    if hx < 0x00100000
+        if ((((hx as u32) & 0x7FFFFFFF) | lx) == 0)
+            return neg_inf()
+        if hx < 0
+            return nan_value()
+        k -= 54
+        v = x * EXP_TWO54
+        hx = high_word(v)
+    if hx >= 0x7FF00000
+        return v + v
+    if hx == 0x3FF00000 and lx == 0
+        return 0.0
+    k += (hx >> 20) - 1023
+    var h: i32 = hx & 0x000FFFFF
+    let i: i32 = (h + 0x95F64) & 0x100000
+    v = with_high_word(v, ((h | (i ^ 0x3FF00000)) as u32))
+    k += i >> 20
+    let yk: f64 = k as f64
+    let f: f64 = v - EXP_ONE
+    let hfsq: f64 = EXP_HALF * f * f
+    let r: f64 = k_log1p(f)
+    let hi0: f64 = f - hfsq
+    let hi: f64 = high_part(hi0)
+    let lo: f64 = (f - hi) - hfsq + r
+    let val_hi: f64 = hi * EXP_IVLN2HI
+    var val_lo: f64 = (lo + hi) * EXP_IVLN2LO + lo * EXP_IVLN2HI
+    let wsum: f64 = yk + val_hi
+    val_lo += (yk - wsum) + val_hi
+    val_lo + wsum
+
+# log10(x), the base-10 logarithm.
+pub fn log10(x: f64) -> f64
+    var hx: i32 = high_word(x)
+    let lx: u32 = low_word(x)
+    var k: i64 = 0
+    var v: f64 = x
+    if hx < 0x00100000
+        if ((((hx as u32) & 0x7FFFFFFF) | lx) == 0)
+            return neg_inf()
+        if hx < 0
+            return nan_value()
+        k -= 54
+        v = x * EXP_TWO54
+        hx = high_word(v)
+    if hx >= 0x7FF00000
+        return v + v
+    if hx == 0x3FF00000 and lx == 0
+        return 0.0
+    k += (hx >> 20) - 1023
+    var h: i32 = hx & 0x000FFFFF
+    let i: i32 = (h + 0x95F64) & 0x100000
+    v = with_high_word(v, ((h | (i ^ 0x3FF00000)) as u32))
+    k += i >> 20
+    let yk: f64 = k as f64
+    let f: f64 = v - EXP_ONE
+    let hfsq: f64 = EXP_HALF * f * f
+    let r: f64 = k_log1p(f)
+    let hi0: f64 = f - hfsq
+    let hi: f64 = high_part(hi0)
+    let lo: f64 = (f - hi) - hfsq + r
+    let val_hi: f64 = hi * EXP_IVLN10HI
+    let y2: f64 = yk * EXP_LOG10_2HI
+    var val_lo: f64 = yk * EXP_LOG10_2LO + (lo + hi) * EXP_IVLN10LO + lo * EXP_IVLN10HI
+    let wsum: f64 = y2 + val_hi
+    val_lo += (y2 - wsum) + val_hi
+    val_lo + wsum
+
+# log1p(x) = log(1 + x), accurate for small x.
+pub fn log1p(x: f64) -> f64
+    let hx: i32 = high_word(x)
+    let ax: i32 = hx & 0x7FFFFFFF
+    var k: i64 = 1
+    var f: f64 = 0.0
+    var c: f64 = 0.0
+    var u: f64 = 0.0
+    var hu: i32 = 0
+    if hx < 0x3FDA827A
+        if ax >= 0x3FF00000
+            if x == -EXP_ONE
+                return neg_inf()
+            return nan_value()
+        if ax < 0x3E200000
+            if ax < 0x3C900000
+                return x
+            return x - x * x * EXP_HALF
+        if hx > 0 or hx <= (0xBFD2BEC4 as i32)
+            k = 0
+            f = x
+            hu = 1
+    if hx >= 0x7FF00000
+        return x + x
+    if k != 0
+        if hx < 0x43400000
+            u = EXP_ONE + x
+            let hub: i32 = high_word(u)
+            k = (hub >> 20) - 1023
+            if k > 0
+                c = EXP_ONE - (u - x)
+            else
+                c = x - (u - EXP_ONE)
+            c /= u
+        else
+            u = x
+            let hub2: i32 = high_word(u)
+            k = (hub2 >> 20) - 1023
+            c = 0.0
+        let hub3: i32 = high_word(u)
+        hu = hub3 & 0x000FFFFF
+        if hu < 0x6A09E
+            u = with_high_word(u, ((hu | 0x3FF00000) as u32))
+        else
+            k += 1
+            u = with_high_word(u, ((hu | 0x3FE00000) as u32))
+            hu = (0x00100000 - hu) >> 2
+        f = u - EXP_ONE
+    let hfsq: f64 = EXP_HALF * f * f
+    if hu == 0
+        if f == 0.0
+            if k == 0
+                return 0.0
+            let dk0: f64 = k as f64
+            c += dk0 * EXP_LN2_LO
+            return dk0 * EXP_LN2_HI + c
+        let rlo: f64 = hfsq * (EXP_ONE - 0.66666666666666666 * f)
+        if k == 0
+            return f - rlo
+        let dk1: f64 = k as f64
+        return dk1 * EXP_LN2_HI - ((rlo - (dk1 * EXP_LN2_LO + c)) - f)
+    let s: f64 = f / (EXP_TWO + f)
+    let z: f64 = s * s
+    let lg_hi: f64 = EXP_LG5 + z * (EXP_LG6 + z * EXP_LG7)
+    let lg: f64 = EXP_LG1 + z * (EXP_LG2 + z * (EXP_LG3 + z * (EXP_LG4 + z * lg_hi)))
+    let r: f64 = z * lg
+    let dk: f64 = k as f64
+    if k == 0
+        return f - (hfsq - s * (hfsq + r))
+    dk * EXP_LN2_HI - ((hfsq - (s * (hfsq + r) + (dk * EXP_LN2_LO + c))) - f)

@@ -79,6 +79,13 @@ fn naked_add(a: i32, b: i32) -> i32
         movl %edi, %eax
         addl %esi, %eax
         retq""",
+    # A [[naked]] fn declared elsewhere (an interface-text import, or FFI):
+    # declaration-only is legal, as ritz0 accepts it. It emits a declaration.
+    "naked_extern": """\
+[[naked]]
+fn naked_sqrt(x: f64) -> f64 = extern
+"""
+    + MAIN,
 }
 
 # One error each, located at `^`.
