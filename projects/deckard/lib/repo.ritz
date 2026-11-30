@@ -1,12 +1,53 @@
-# repo: finding the `.git` directory a command operates on.
+# repo: finding and creating the `.git` directory a command operates on.
 
 import ritzlib.errno { Errno }
-import ritzlib.fs { cwd, is_dir, path_dirname, path_join }
+import ritzlib.fs {
+    cwd,
+    is_dir,
+    mkdir,
+    path_dirname,
+    path_exists,
+    path_join,
+    remove_dir_all,
+    rename,
+    write_file,
+}
+import ritzlib.process { process_id }
 import ritzlib.result { Result }
 import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
 
 const GIT_ENTRY: StrView = ".git"
+const DIR_MODE: i32 = 493        # 0755
+
+const HEAD_FILE: StrView = "HEAD"
+const CONFIG_FILE: StrView = "config"
+const DESCRIPTION_FILE: StrView = "description"
+const INFO: StrView = "info"
+const EXCLUDE_FILE: StrView = "exclude"
+const OBJECTS: StrView = "objects"
+const OBJECTS_INFO: StrView = "info"
+const OBJECTS_PACK: StrView = "pack"
+const REFS: StrView = "refs"
+const REFS_HEADS: StrView = "heads"
+const REFS_TAGS: StrView = "tags"
+
+# `HEAD` records the branch as `ref: refs/heads/<branch>`.
+const HEAD_PREFIX: StrView = "ref: "
+const REF_PREFIX: StrView = "refs/heads/"
+
+# DESIGN.md §4: the most bytes a ref name may occupy, prefix included.
+const MAX_REF_NAME: i64 = 1024
+
+# The three values a new repository's config holds. git's own `git init`
+# also writes `core.logallrefupdates`, whose default is already true for a
+# non-bare repository, so the value is not needed here.
+const CONFIG_TEXT: StrView = "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n"
+
+const DESCRIPTION_TEXT: StrView = "Unnamed repository; edit this file 'description' to name the repository.\n"
+
+# git's default `info/exclude` template, byte for byte.
+const EXCLUDE_TEXT: StrView = "# git ls-files --others --exclude-from=.git/info/exclude\n# Lines that start with '#' are comments.\n# For a project mostly in C, the following would be a good set of\n# exclude patterns (uncomment them if you want to use them):\n# *.[oa]\n# *~\n"
 
 # Why the current directory is not inside a repository.
 pub enum RepoError
@@ -19,6 +60,26 @@ impl RepoError
         var out: String = string_new()
         match self
             NotFound => format_into(@&out, "not a git repository")
+            Io(e) =>
+                let text: StrView = e.message()
+                format_into(@&out, "{text}")
+        out
+
+# Why a repository could not be created.
+pub enum InitError
+    AlreadyRepository           # the target is inside a repository already
+    InvalidBranch(StrView)      # not a name git accepts under `refs/heads/`
+    Io(Errno)                   # a directory or file could not be created
+
+impl InitError
+    # One sentence naming what was wrong and, for a branch name, which one.
+    pub fn describe(self: InitError) -> String
+        var out: String = string_new()
+        match self
+            AlreadyRepository =>
+                format_into(@&out, "already inside a git repository")
+            InvalidBranch(name) =>
+                format_into(@&out, "not a valid branch name: {name}")
             Io(e) =>
                 let text: StrView = e.message()
                 format_into(@&out, "{text}")
@@ -43,3 +104,112 @@ pub fn discover_git_dir_here() -> Result<String, RepoError>
         Ok(path) => path
         Err(e) => return Err(RepoError.Io(e))
     discover_git_dir(here.as_view())
+
+# True when `name` is what `git check-ref-format --branch` accepts, so the
+# `HEAD` this module writes (`ref: refs/heads/<name>`) is a ref git reads
+# back.
+fn branch_name_ok(name: StrView) -> bool
+    if name.len == 0 or name.len + REF_PREFIX.len > MAX_REF_NAME
+        return false
+    if name.eq("HEAD") or name.get(0) == '-'
+        return false
+    if name.ends_with(".") or name.contains("..") or name.contains("@{")
+        return false
+    var start: i64 = 0
+    var i: i64 = 0
+    while i < name.len
+        let b: u8 = name.get(i)
+        if b <= 0x20 or b == 0x7f
+            return false
+        if b == 0x2a or b == 0x3a or b == 0x3f or b == 0x5b or b == 0x5c or b == 0x5e or b == 0x7e
+            return false  # * : ? [ backslash ^ ~
+        if b == 0x2f
+            if i == start
+                return false
+            let component: StrView = name.slice(start, i)
+            if component.starts_with(".") or component.ends_with(".lock")
+                return false
+            start = i + 1
+        i += 1
+    let last: StrView = name.slice(start, name.len)
+    if last.len == 0 or last.starts_with(".") or last.ends_with(".lock")
+        return false
+    true
+
+# A staging directory beside the final `.git`, named for this process so two
+# concurrent initialisations do not share trees.
+fn staging_dir(path: StrView) -> String
+    let pid: i32 = process_id()
+    var name: String = string_new()
+    format_into(@&name, ".git.deckard-init.{pid}")
+    path_join(path, name.as_view())
+
+# Delete a tree, ignoring a failure (a successful rename leaves nothing).
+fn remove_tree(path: StrView)
+    match remove_dir_all(path)
+        Ok(_) => pass
+        Err(_) => pass
+
+fn make_dir(parent: StrView, name: StrView) -> Result<(), InitError>
+    let dir: String = path_join(parent, name)
+    match mkdir(dir.as_view(), DIR_MODE)
+        Ok(_) => Ok(())
+        Err(e) => Err(InitError.Io(e))
+
+fn write_into(dir: StrView, name: StrView, contents: StrView) -> Result<(), InitError>
+    let file: String = path_join(dir, name)
+    match write_file(file.as_view(), contents)
+        Ok(_) => Ok(())
+        Err(e) => Err(InitError.Io(e))
+
+# Create a repository at `path`, with `HEAD` on `branch`: the `.git`
+# directory appears whole or not at all. `path` is created when absent. Err
+# when `path` is inside a repository already (a `.git` there included), when
+# `branch` is not a name git accepts under `refs/heads/`, or when a directory
+# or file cannot be written.
+pub fn init_repository(path: StrView, branch: StrView) -> Result<(), InitError>
+    if not branch_name_ok(branch)
+        return Err(InitError.InvalidBranch(branch))
+    match discover_git_dir(path)
+        Ok(_) => return Err(InitError.AlreadyRepository)
+        Err(reason) =>
+            match reason
+                NotFound => pass
+                Io(e) => return Err(InitError.Io(e))
+
+    if path_exists(path)
+        if not is_dir(path)
+            return Err(InitError.Io(Errno.NotDir))
+    else
+        match mkdir(path, DIR_MODE)
+            Ok(_) => pass
+            Err(e) => return Err(InitError.Io(e))
+
+    let final_dir: String = path_join(path, GIT_ENTRY)
+    let stage: String = staging_dir(path)
+    match mkdir(stage.as_view(), DIR_MODE)
+        Ok(_) => pass
+        Err(e) => return Err(InitError.Io(e))
+    defer remove_tree(stage.as_view())
+
+    let objects: String = path_join(stage.as_view(), OBJECTS)
+    let refs: String = path_join(stage.as_view(), REFS)
+    let info: String = path_join(stage.as_view(), INFO)
+    make_dir(stage.as_view(), OBJECTS)?
+    make_dir(objects.as_view(), OBJECTS_INFO)?
+    make_dir(objects.as_view(), OBJECTS_PACK)?
+    make_dir(stage.as_view(), REFS)?
+    make_dir(refs.as_view(), REFS_HEADS)?
+    make_dir(refs.as_view(), REFS_TAGS)?
+    make_dir(stage.as_view(), INFO)?
+
+    var head: String = string_new()
+    format_into(@&head, "{HEAD_PREFIX}{REF_PREFIX}{branch}\n")
+    write_into(stage.as_view(), HEAD_FILE, head.as_view())?
+    write_into(stage.as_view(), CONFIG_FILE, CONFIG_TEXT)?
+    write_into(stage.as_view(), DESCRIPTION_FILE, DESCRIPTION_TEXT)?
+    write_into(info.as_view(), EXCLUDE_FILE, EXCLUDE_TEXT)?
+
+    match rename(stage.as_view(), final_dir.as_view())
+        Ok(_) => Ok(())
+        Err(e) => Err(InitError.Io(e))

@@ -1,0 +1,516 @@
+# test/test_repo.ritz - repository discovery and creation (lib/repo).
+#
+# The oracle for creation is the real git binary (2.53.0, DESIGN.md §5): a
+# repository this test writes must satisfy `git rev-parse --git-dir`,
+# `git symbolic-ref HEAD`, `git status --porcelain` and `git fsck`, and its
+# file set and core config must agree with `git init` in a scratch directory.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs {
+    is_dir,
+    is_file,
+    list_dir,
+    mkdir,
+    path_exists,
+    path_join,
+    read_file,
+    remove_dir_all,
+    write_file,
+}
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.process { ProcessResult }
+import ritzlib.span
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { Captured, buf_eq, exec_capture, sandbox_path }
+
+import lib.config { ConfigLevel, ConfigSet, config_parse, config_set_new }
+import lib.repo { InitError, discover_git_dir, init_repository }
+
+const GIT: StrView = "/usr/bin/git"
+const DIR_MODE: i32 = 493          # 0755
+const SKIP_DIR: StrView = ".git/hooks"  # git init's sample hook templates
+
+# git's config file for the repository we create: the three values the layout
+# contract names, and nothing else.
+const EXPECTED_CONFIG: StrView = "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n"
+
+fn git_env() -> [2]StrView
+    ["GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null"]
+
+fn empty_capture() -> Captured
+    let status: ProcessResult = ProcessResult { exit_code: -1, signaled: 0, signal: 0 }
+    Captured { status: status, out: vec_new<u8>(), err: vec_new<u8>() }
+
+# Read the file at `path`; fails the calling test when it cannot be read.
+[[test_helper]]
+fn read_text(path: StrView) -> String
+    match read_file(path)
+        Ok(text) => text
+        Err(_) =>
+            assert false, "the file is readable"
+            string_new()
+
+# Run `bin` and require exit 0.
+[[test_helper]]
+fn capture_ok(bin: StrView, args: Span<StrView>, env: Span<StrView>) -> Captured
+    match exec_capture(bin, args, env, "")
+        Ok(c) =>
+            if c.status.exit_code != 0
+                assert false, "the child process exits 0"
+            c
+        Err(_) =>
+            assert false, "the child process spawns"
+            empty_capture()
+
+# A fresh, empty sandbox directory named by `suffix`.
+[[test_helper]]
+fn fresh_root(suffix: StrView) -> String
+    let root: String = sandbox_path("5323", suffix)
+    match remove_dir_all(root.as_view())
+        Ok(_) => pass
+        Err(_) => pass
+    match mkdir(root.as_view(), DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the sandbox root is created"
+    root
+
+[[test_helper]]
+fn expect_file(path: StrView)
+    if not is_file(path)
+        print("missing file: {path}\n")
+        assert false, "the layout file exists"
+
+[[test_helper]]
+fn expect_dir(path: StrView)
+    if not is_dir(path)
+        print("missing directory: {path}\n")
+        assert false, "the layout directory exists"
+
+# The `[core]` value `name` in the config file at `path`.
+[[test_helper]]
+fn config_value(path: StrView, name: StrView) -> StrView
+    let text: String = read_text(path)
+    var set: ConfigSet = config_set_new()
+    match config_parse(ConfigLevel.Repo, path, text.as_view())
+        Ok(file) => set.add_file(file)
+        Err(_) =>
+            assert false, "the config parses"
+    match set.get_string(name)
+        Some(value) => value
+        None =>
+            assert false, "the config holds the key"
+            ""
+
+# True when `name` is a branch name git accepts (the oracle, not our rule).
+fn git_accepts_branch(name: StrView) -> bool
+    let env = git_env()
+    let args: [3]StrView = ["check-ref-format", "--branch", name]
+    match exec_capture(GIT, @args, @env, "")
+        Ok(c) => c.status.exit_code == 0
+        Err(_) => false
+
+# `base`/`rel`, or `base` when `rel` is empty. One owned path for a walk.
+fn joined(base: StrView, rel: StrView) -> String
+    if rel.len == 0 then string_from(base) else path_join(base, rel)
+
+# Append every path under `root`/`rel` to `out`, one per line. A readdir
+# failure ends the walk: the caller compares the two trees it could see.
+fn collect_paths(root: StrView, rel: StrView, out: @&String)
+    let here: String = joined(root, rel)
+    var names: Vec<String> = match list_dir(here.as_view())
+        Ok(found) => found
+        Err(_) => return
+    for i in 0..names.len()
+        let name: @String = @*names.get_ptr(i)
+        let child: String = joined(rel, name.as_view())
+        out.push_str(child.as_view())
+        out.push('\n')
+        let child_path: String = path_join(root, child.as_view())
+        if is_dir(child_path.as_view())
+            collect_paths(root, child.as_view(), out)
+
+# The lines of `text` as views into it; the caller keeps `text` alive.
+fn split_lines(text: StrView) -> Vec<StrView>
+    var lines: Vec<StrView> = vec_new<StrView>()
+    var rest: StrView = text
+    while rest.len > 0
+        let end: i64 = rest.find_byte('\n')
+        if end >= rest.len
+            lines.push(rest)
+            break
+        lines.push(rest.take(end))
+        rest = rest.skip(end + 1)
+    lines
+
+# `SKIP_DIR` and what is under it are git's template files, not layout.
+fn skipped(line: StrView) -> bool
+    line.eq(SKIP_DIR) or line.starts_with(".git/hooks/")
+
+fn contains_line(lines: @Vec<StrView>, want: StrView) -> bool
+    for i in 0..lines.len()
+        if lines.get(i).eq(want)
+            return true
+    false
+
+# True when the two repositories hold the same relative paths, apart from
+# git's sample `hooks/` directory.
+fn same_file_set(a_root: StrView, b_root: StrView) -> bool
+    var a_text: String = string_new()
+    collect_paths(a_root, "", @&a_text)
+    var b_text: String = string_new()
+    collect_paths(b_root, "", @&b_text)
+    let a_lines: Vec<StrView> = split_lines(a_text.as_view())
+    let b_lines: Vec<StrView> = split_lines(b_text.as_view())
+    var a_count: i64 = 0
+    var b_count: i64 = 0
+    for i in 0..a_lines.len()
+        let line: StrView = a_lines.get(i)
+        if not skipped(line)
+            a_count += 1
+            if not contains_line(@b_lines, line)
+                return false
+    for i in 0..b_lines.len()
+        let line: StrView = b_lines.get(i)
+        if not skipped(line)
+            b_count += 1
+            if not contains_line(@a_lines, line)
+                return false
+    a_count == b_count
+
+[[test]]
+fn test_init_creates_the_repository_layout() -> i32
+    let root: String = fresh_root("layout")
+    match init_repository(root.as_view(), "main")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "an empty directory initialises"
+    let git: String = path_join(root.as_view(), ".git")
+    let files: [4]StrView = ["HEAD", "config", "description", "info/exclude"]
+    for name in files
+        expect_file(path_join(git.as_view(), name).as_view())
+    let dirs: [7]StrView = [
+        "objects",
+        "objects/info",
+        "objects/pack",
+        "refs",
+        "refs/heads",
+        "refs/tags",
+        "info"
+    ]
+    for name in dirs
+        expect_dir(path_join(git.as_view(), name).as_view())
+    assert not path_exists(path_join(git.as_view(), "index").as_view()), "no index file yet"
+    let head: String = read_text(path_join(git.as_view(), "HEAD").as_view())
+    assert head.as_view().eq("ref: refs/heads/main\n"), "HEAD names the branch"
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_init_config_is_the_minimal_core_section() -> i32
+    let root: String = fresh_root("config")
+    match init_repository(root.as_view(), "main")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "an empty directory initialises"
+    let config: String = path_join(root.as_view(), ".git/config")
+    let text: String = read_text(config.as_view())
+    assert text.as_view().eq(EXPECTED_CONFIG), "exactly the three core values"
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_init_default_files_match_git() -> i32
+    let root: String = fresh_root("defaults-ours")
+    match init_repository(root.as_view(), "main")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "an empty directory initialises"
+    let theirs: String = fresh_root("defaults-git")
+    let env = git_env()
+    let args: [3]StrView = ["init", "-q", theirs.as_view()]
+    let cap: Captured = capture_ok(GIT, @args, @env)
+    assert cap.status.exit_code == 0, "git init succeeds"
+    let defaults: [2]StrView = ["description", "info/exclude"]
+    for name in defaults
+        let rel: String = path_join(".git", name)
+        let ours_path: String = path_join(root.as_view(), rel.as_view())
+        let gits_path: String = path_join(theirs.as_view(), rel.as_view())
+        let ours: String = read_text(ours_path.as_view())
+        let gits: String = read_text(gits_path.as_view())
+        assert ours.as_view().eq(gits.as_view()), "the default file matches git"
+    remove_dir_all(root.as_view())
+    remove_dir_all(theirs.as_view())
+    0
+
+[[test]]
+fn test_init_file_set_and_config_match_git() -> i32
+    let root: String = fresh_root("compare-ours")
+    match init_repository(root.as_view(), "main")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "an empty directory initialises"
+    let theirs: String = fresh_root("compare-git")
+    let env = git_env()
+    let args: [3]StrView = ["init", "-q", theirs.as_view()]
+    let cap: Captured = capture_ok(GIT, @args, @env)
+    assert cap.status.exit_code == 0, "git init succeeds"
+    assert same_file_set(root.as_view(), theirs.as_view()), "same file set apart from hooks"
+    let keys: [3]StrView = ["core.repositoryformatversion", "core.filemode", "core.bare"]
+    for key in keys
+        let ours: StrView = config_value(path_join(root.as_view(), ".git/config").as_view(), key)
+        let gits: StrView = config_value(path_join(theirs.as_view(), ".git/config").as_view(), key)
+        assert ours.eq(gits), "the core value matches git"
+    remove_dir_all(root.as_view())
+    remove_dir_all(theirs.as_view())
+    0
+
+[[test]]
+fn test_git_commands_accept_the_repository_we_create() -> i32
+    let root: String = fresh_root("accept")
+    match init_repository(root.as_view(), "main")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "an empty directory initialises"
+    let env = git_env()
+
+    let rev_args: [4]StrView = ["-C", root.as_view(), "rev-parse", "--git-dir"]
+    let rev: Captured = capture_ok(GIT, @rev_args, @env)
+    assert buf_eq(rev.output(), ".git\n".as_bytes()), "rev-parse --git-dir"
+
+    let sym_args: [4]StrView = ["-C", root.as_view(), "symbolic-ref", "HEAD"]
+    let sym: Captured = capture_ok(GIT, @sym_args, @env)
+    assert buf_eq(sym.output(), "refs/heads/main\n".as_bytes()), "symbolic-ref HEAD"
+
+    let status_args: [4]StrView = ["-C", root.as_view(), "status", "--porcelain"]
+    let status: Captured = capture_ok(GIT, @status_args, @env)
+    assert status.output().len == 0, "status is clean"
+
+    let fsck_args: [3]StrView = ["-C", root.as_view(), "fsck"]
+    let fsck: Captured = capture_ok(GIT, @fsck_args, @env)
+    assert fsck.status.exit_code == 0, "fsck accepts the repository"
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_init_refuses_a_directory_inside_a_repository() -> i32
+    let root: String = fresh_root("nested")
+    match init_repository(root.as_view(), "main")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the outer repository initialises"
+    let nested: String = path_join(root.as_view(), "nested")
+    match mkdir(nested.as_view(), DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the nested directory is created"
+    match init_repository(nested.as_view(), "main")
+        Ok(_) =>
+            assert false, "a repository may not be nested in one"
+        Err(e) =>
+            match e
+                AlreadyRepository => pass
+                _ =>
+                    assert false, "the reason is AlreadyRepository"
+    assert not path_exists(path_join(nested.as_view(), ".git").as_view()), "nothing was written"
+    let names: Vec<String> = match list_dir(nested.as_view())
+        Ok(found) => found
+        Err(_) =>
+            assert false, "the nested directory is readable"
+            vec_new<String>()
+    assert names.len() == 0, "no staging directory is left behind"
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_init_refuses_an_existing_git_directory_and_keeps_it() -> i32
+    let root: String = fresh_root("existing")
+    let git: String = path_join(root.as_view(), ".git")
+    match mkdir(git.as_view(), DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the .git directory is created"
+    let marker: String = path_join(git.as_view(), "HEAD")
+    match write_file(marker.as_view(), "ref: refs/heads/keep\n")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the marker HEAD is written"
+    match init_repository(root.as_view(), "main")
+        Ok(_) =>
+            assert false, "an existing .git is refused"
+        Err(e) =>
+            match e
+                AlreadyRepository => pass
+                _ =>
+                    assert false, "the reason is AlreadyRepository"
+    let head: String = read_text(marker.as_view())
+    assert head.as_view().eq("ref: refs/heads/keep\n"), "the existing repository is untouched"
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_init_accepts_branch_names_git_accepts() -> i32
+    let names: [8]StrView = [
+        "main",
+        "trunk",
+        "feature/x",
+        "v1.0",
+        "foo./bar",
+        "a@b",
+        "refs/heads/x",
+        "a-b_c"
+    ]
+    let root: String = fresh_root("branch-ok")
+    var case: i64 = 0
+    for name in names
+        if not git_accepts_branch(name)
+            assert false, "the oracle accepts this branch name"
+        var suffix: String = string_new()
+        format_into(@&suffix, "case{case}")
+        let dir: String = path_join(root.as_view(), suffix.as_view())
+        match init_repository(dir.as_view(), name)
+            Ok(_) => pass
+            Err(_) =>
+                assert false, "a branch git accepts initialises"
+        var expected: String = string_new()
+        format_into(@&expected, "ref: refs/heads/{name}\n")
+        let head: String = read_text(path_join(dir.as_view(), ".git/HEAD").as_view())
+        assert head.as_view().eq(expected.as_view()), "HEAD names the branch"
+        case += 1
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_init_rejects_branch_names_git_rejects() -> i32
+    let names: [21]StrView = [
+        "",
+        "a..b",
+        "a b",
+        "a~1",
+        "a^",
+        "a:b",
+        "a?",
+        "a*",
+        "a[b",
+        "a\\b",
+        "/a",
+        "a/",
+        "a//b",
+        "a.lock",
+        ".a",
+        "a.",
+        "a@{1",
+        "a/.b",
+        "a/b.lock/c",
+        "HEAD",
+        "-x"
+    ]
+    let root: String = fresh_root("branch-bad")
+    var case: i64 = 0
+    for name in names
+        if git_accepts_branch(name)
+            assert false, "the oracle rejects this branch name"
+        var suffix: String = string_new()
+        format_into(@&suffix, "case{case}")
+        let dir: String = path_join(root.as_view(), suffix.as_view())
+        match mkdir(dir.as_view(), DIR_MODE)
+            Ok(_) => pass
+            Err(_) =>
+                assert false, "the case directory is created"
+        match init_repository(dir.as_view(), name)
+            Ok(_) =>
+                assert false, "an invalid branch name is refused"
+            Err(e) =>
+                match e
+                    InvalidBranch(bad) =>
+                        assert bad.eq(name), "the error names the branch"
+                    _ =>
+                        assert false, "the reason is InvalidBranch"
+        assert not path_exists(path_join(dir.as_view(), ".git").as_view()), "nothing was written"
+        case += 1
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_init_creates_a_missing_target_directory() -> i32
+    let root: String = sandbox_path("5323", "missing")
+    match remove_dir_all(root.as_view())
+        Ok(_) => pass
+        Err(_) => pass
+    match init_repository(root.as_view(), "main")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a missing target directory is created"
+    expect_dir(path_join(root.as_view(), ".git").as_view())
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_init_refuses_a_target_that_is_a_file() -> i32
+    let root: String = fresh_root("file-target")
+    let file: String = path_join(root.as_view(), "plain")
+    match write_file(file.as_view(), "not a directory\n")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the target file is written"
+    match init_repository(file.as_view(), "main")
+        Ok(_) =>
+            assert false, "a regular file is not a target"
+        Err(e) =>
+            match e
+                Io(reason) =>
+                    match reason
+                        Errno.NotDir => pass
+                        _ =>
+                            assert false, "the reason is NotDir"
+                _ =>
+                    assert false, "the reason is Io(NotDir)"
+    let text: String = read_text(file.as_view())
+    assert text.as_view().eq("not a directory\n"), "the file is untouched"
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_init_error_describe_names_each_reason() -> i32
+    let already: String = InitError.AlreadyRepository.describe()
+    let branch: String = InitError.InvalidBranch("a..b").describe()
+    let io: String = InitError.Io(Errno.NoEnt).describe()
+    assert already.as_view().eq("already inside a git repository"), "already"
+    assert branch.as_view().eq("not a valid branch name: a..b"), "branch"
+    assert io.as_view().eq("No such file or directory"), "io"
+    0
+
+[[test]]
+fn test_discover_git_dir_walks_up_to_the_root() -> i32
+    let root: String = fresh_root("walk")
+    let git: String = path_join(root.as_view(), ".git")
+    match mkdir(git.as_view(), DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the sandbox .git directory is created"
+    let sub: String = path_join(root.as_view(), "nested")
+    match mkdir(sub.as_view(), DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the nested directory is created"
+    let want: String = path_join(root.as_view(), ".git")
+    match discover_git_dir(sub.as_view())
+        Ok(found) =>
+            assert found.eq_string(@want), "finds the enclosing .git"
+        Err(_) =>
+            assert false, "a nested directory is inside a repository"
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_discover_git_dir_reports_none_outside_a_repository() -> i32
+    match discover_git_dir("/nonexistent-ritz-5323-xyz/nested")
+        Ok(_) =>
+            assert false, "there is no .git above that path"
+        Err(e) =>
+            match e
+                NotFound => pass
+                _ =>
+                    assert false, "the reason is NotFound"
+    0
