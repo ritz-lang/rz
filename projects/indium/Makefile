@@ -20,6 +20,30 @@ SHELL_STORAGE ?= $(BUILD_DIR)/shell-storage.qcow2
 PRISM_DISK = $(BUILD_DIR)/uefi-prism.img
 PRISM_TAR = $(BUILD_DIR)/prism-initramfs.tar
 
+# The dev-box shell image (AGAST #5384): `make shell` carries what a person
+# at the rzsh prompt needs to build and run a program on the guest. The
+# toolchain ELFs come from initramfs.pkgs; these extras are what a Harland
+# link reads at fixed paths, plus the compiler sources (#5233) and a scratch
+# /home. /tmp is the kernel's (fs/route.ritz) and already in every image.
+REPO_ROOT = $(abspath $(HARLAND_DIR)/../..)
+DEVBOX_SRC = $(BUILD_DIR)/devbox-src
+DEVBOX_HOME = $(BUILD_DIR)/devbox-home
+RUNTIME_SHIM = $(HARLAND_DIR)/../ritz/runtime/ritz_start.harland.x86_64.o
+LINKER_PIE = user/linker_pie.ld
+RITZLIB_SRC = $(HARLAND_DIR)/../ritz/ritzlib
+RZ_FIXTURE = $(REPO_ROOT)/projects/rz/testdata/fixtures/harland-workspace
+DEVBOX_HELLO = $(REPO_ROOT)/projects/indium/test/fixtures/hello.ritz
+# mkinitramfs.py's dev-box extras. One list, so `make shell` and
+# tools/devbox_smoke.sh's build of it cannot drift.
+DEVBOX_INITRAMFS = \
+	--file $(RUNTIME_SHIM):/bin/ritz_start.o \
+	--file $(LINKER_PIE):/bin/linker_pie.ld \
+	--dir $(RITZLIB_SRC):/share/ritzlib \
+	--dir $(DEVBOX_SRC)/rz:/src/rz \
+	--dir $(DEVBOX_HOME):/home \
+	--file $(DEVBOX_HELLO):/src/hello.ritz \
+	--dir $(RZ_FIXTURE):/test/rz-workspace
+
 # The compiler, picked once for everything this Makefile builds (AGAST
 # #5039): ritz1_bootstrap when it is built, else ritz0. `make shell-image
 # COMPILER=ritz0` overrides it. Every build gets it as `--compiler`: the
@@ -90,7 +114,7 @@ STORAGE = $(BUILD_DIR)/storage.qcow2
 # Phony targets
 # ============================================================================
 
-.PHONY: all clean compiler kernel userspace initramfs-bin iso run run-iso run-uefi shell shell-image prism prism-image debug test test-uefi test-uefi-gui ec2-disk ec2-boot print-net-dev print-shell-qemu help
+.PHONY: all clean compiler kernel userspace initramfs-bin iso run run-iso run-uefi shell shell-image devbox-smoke prism prism-image debug test test-uefi test-uefi-gui ec2-disk ec2-boot print-net-dev print-shell-qemu help
 
 all: iso
 
@@ -266,12 +290,22 @@ run-uefi: $(UEFI_DISK) $(INITRAMFS) $(STORAGE)
 		-serial mon:stdio $(QEMU_DISPLAY) \
 		-no-reboot
 
+# The Harland entry-object shim rld links into a guest program.
+$(RUNTIME_SHIM):
+	$(MAKE) -C $(HARLAND_DIR)/../ritz/runtime
+
 # Build a UEFI disk with init_interactive as /bin/init. The loader reads
 # the initramfs from the boot disk and passes it to Harland in BootInfo.
-$(SHELL_TAR): initramfs-bin
+# The dev-box extras (DEVBOX_INITRAMFS) put the toolchain's link inputs, the
+# compiler sources and the hello fixture on the image, so the prompt can
+# compile and run a program (AGAST #5384).
+$(SHELL_TAR): initramfs-bin $(RUNTIME_SHIM) $(DEVBOX_HELLO)
+	@echo "=== Staging the compiler sources for /src/rz ==="
+	python3 $(HARLAND_DIR)/tools/selfhost_src.py stage --root $(REPO_ROOT) --out $(DEVBOX_SRC)
+	@mkdir -p $(DEVBOX_HOME)
 	python3 $(HARLAND_DIR)/tools/mkinitramfs.py --bin-dir $(INITRAMFS_BIN) \
 		--test-dir $(INITRAMFS_TEST) \
-		--init init_interactive --output $@
+		--init init_interactive $(DEVBOX_INITRAMFS) --output $@
 
 shell-image: $(SHELL_DISK) $(SHELL_STORAGE)
 
@@ -308,6 +342,14 @@ shell: shell-image
 	@if [ -z "$(OVMF_CODE)" ]; then echo "ERROR: OVMF not found. Install ovmf package."; exit 1; fi
 	@echo "=== Booting to rzsh on this terminal (Ctrl-A x quits QEMU) ==="
 	$(SHELL_QEMU) -serial mon:stdio $(QEMU_DISPLAY) -no-reboot
+
+# Boot the same image under a scripted session and check, from its serial
+# log, that /bin holds the tools, `rz` runs, and the guest compiles and runs
+# /src/hello.ritz with its own ritz1 -> rllvm -> rld (AGAST #5384).
+devbox-smoke: shell-image
+	SKIP_BUILD=1 SHELL_DISK=$(abspath $(SHELL_DISK)) \
+		SHELL_STORAGE=$(abspath $(SHELL_STORAGE)) \
+		SHELL_TAR=$(abspath $(SHELL_TAR)) bash ./tools/devbox_smoke.sh
 
 # `make prism`: boot straight into Prism on a real QEMU display (gtk/sdl by
 # default; QEMU_DISPLAY overrides it), with NO serial console (AGAST #5115).
@@ -423,6 +465,7 @@ help:
 	@echo "  run-iso     - Boot in QEMU (BIOS/GRUB; no IOMMU, so no ring-3 networking)"
 	@echo "  run-uefi    - Boot in QEMU (UEFI, translating IOMMU); headless: QEMU_DISPLAY=\"-display none\""
 	@echo "  shell       - Boot to an rzsh prompt on this terminal (UEFI + IOMMU; Ctrl-A x quits); try ping 10.0.2.2"
+	@echo "  devbox-smoke - Boot the same image headless and check /bin, rz and a guest hello build"
 	@echo "  prism       - Boot straight into Prism on a display: splash, login, then a terminal; no serial console (close the window to quit); PRISM_LOG=1 keeps build/prism-serial.log"
 	@echo "  debug       - Boot with GDB server on :1234 (BIOS; no ring-3 networking)"
 	@echo "  debug-uefi  - Boot with GDB server on :1234 (UEFI, translating IOMMU)"

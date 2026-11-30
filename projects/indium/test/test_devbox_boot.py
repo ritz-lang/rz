@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+"""The dev-box shell image boots to a working /bin (AGAST #5384).
+
+`make -C projects/indium shell` boots the init_interactive image and, unlike
+the plain shell of #4252, carries what a person at the rzsh prompt needs to
+build on the guest: the Harland toolchain ELFs from initramfs.pkgs,
+their link inputs (`/bin/ritz_start.o`, `/bin/linker_pie.ld`,
+`/share/ritzlib`), the compiler sources at `/src/rz` (#5233), a scratch
+`/home`, and `/src/hello.ritz`. `/tmp` is the kernel's.
+
+This test pins:
+
+  * the Makefile: `make -n shell-image` packs those paths into the shell
+    initramfs (the one list, DEVBOX_INITRAMFS), stages `/src/rz` through
+    tools/selfhost_src.py, and makes the `/home` directory;
+  * tools/devbox_smoke.sh is the boot test and names the session it drives;
+  * the fixture it compiles is a self-contained Hello, world!
+  * (integration) the real boot: the smoke script boots the image, the guest
+    compiles and runs `/src/hello.ritz` with its own ritz1 -> rllvm -> rld,
+    and the serial transcript shows `ls /bin`, `rz --version`, `rz list`,
+    `/home` and `/tmp` writes, and `Hello, world!`.
+
+Run the fast pins:
+    python3 -m pytest projects/indium/test/test_devbox_boot.py -q -m "not integration"
+The real boot (builds the image unless SKIP_BUILD=1 is set):
+    python3 -m pytest projects/indium/test/test_devbox_boot.py -q -m integration
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+REPO = Path(__file__).resolve().parents[3]
+INDIUM = REPO / "projects" / "indium"
+MAKEFILE = INDIUM / "Makefile"
+SMOKE = INDIUM / "tools" / "devbox_smoke.sh"
+HELLO = INDIUM / "test" / "fixtures" / "hello.ritz"
+
+
+def _make_n(*args: str) -> str:
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("COMPILER", "MAKEFLAGS", "MAKELEVEL")}
+    return subprocess.run(
+        ["make", "-n", "-C", str(INDIUM), "shell-image",
+         "RITZ1_MAKE=echo MAKE-RITZ1", *args],
+        capture_output=True, text=True, check=True, env=env,
+    ).stdout
+
+
+@pytest.mark.skipif(shutil.which("make") is None, reason="make not installed")
+def test_shell_image_packs_the_dev_box_inputs():
+    """The shell initramfs carries the link inputs, /src/rz, /home and the
+    hello fixture; the toolchain ELFs come from initramfs.pkgs."""
+    out = _make_n("RITZ1_BIN=/nonexistent/ritz1")
+    for want in (
+        "ritz_start.harland.x86_64.o:/bin/ritz_start.o",
+        "linker_pie.ld:/bin/linker_pie.ld",
+        "ritzlib:/share/ritzlib",
+        "devbox-src/rz:/src/rz",
+        "devbox-home:/home",
+        "fixtures/hello.ritz:/src/hello.ritz",
+        "harland-workspace:/test/rz-workspace",
+    ):
+        assert want in out, f"shell initramfs is missing {want}:\n{out}"
+    # /src/rz is the #5233 tree, staged by its one owner.
+    assert "selfhost_src.py stage" in out, out
+    # /home is a real directory in the image, so it is writable on the guest.
+    assert "mkdir -p build/devbox-home" in out, out
+
+
+def test_smoke_is_the_boot_test_and_drives_the_dev_box_session():
+    assert SMOKE.is_file(), f"missing {SMOKE}"
+    assert os.access(SMOKE, os.X_OK), f"{SMOKE} is not executable"
+    code = SMOKE.read_text()
+    for command in (
+        "ls /bin",
+        "rz --version",
+        "rz list",
+        "ritz1_bootstrap /src/hello.ritz",
+        "rllvm -c /tmp/hello.ll",
+        "rld --pie --no-dynamic-linker",
+        "/tmp/hello",
+        "mkdir /home/devbox",
+    ):
+        assert command in code, f"{SMOKE.name} does not drive `{command}`"
+
+
+def test_hello_fixture_is_self_contained_and_prints():
+    text = HELLO.read_text()
+    assert "fn main() -> i32" in text, text
+    assert 'print("Hello, world!\\n")' in text, text
+    # Self-contained: the .ll depends on nothing but the runtime shim.
+    assert "import " not in text, text
+
+
+@pytest.mark.integration
+def test_devbox_boot_compiles_hello_on_the_guest(tmp_path):
+    """The real boot: build (or consume) the shell image and drive it."""
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    env = {**os.environ, "KEEP_WORK": str(logs)}
+    r = subprocess.run(["bash", str(SMOKE)], env=env,
+                       capture_output=True, text=True, timeout=2700)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "PASS: dev-box shell image boots" in r.stdout, r.stdout
+    assert "FAIL" not in r.stdout, r.stdout
+    log = (logs / "devbox.log").read_text(errors="replace")
+    assert "KERNEL PANIC" not in log and "!!! EXCEPTION !!!" not in log
+    # The transcript is the evidence: the tools are in /bin, rz answers, and
+    # the guest's own compiler built and ran hello.
+    assert "rz 0.1.0" in log, log[-2000:]
+    assert "Projects (2):" in log and "alpha" in log and "beta" in log
+    assert "Hello, world!" in log, log[-2000:]
