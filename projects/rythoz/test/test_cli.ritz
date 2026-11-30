@@ -1,0 +1,582 @@
+# rythoz: the CLI contract - mode parsing, sys.argv, sys.flags, named errors.
+#
+# The last tests run the same invocation under the reference CPython and under
+# the built binary's `--print-invocation`, and compare `[sys.argv, sys.flags]`
+# byte for byte. `RITZ_REF_CPYTHON` names the pinned interpreter when the gate
+# supplies one; otherwise the host's python3 is the reference.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.span { Span, span_empty }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import ritzlib.fs {
+    path_basename, path_dirname, path_exists, path_join, path_stem, unlink,
+    write_file,
+}
+import ritzlib.os.env { env_get }
+import ritzlib.process { ProcessResult }
+import ritzlib.testlib { Captured, buf_eq, exec_capture, sandbox_path }
+
+import lib.cli {
+    Flags, HELP, Invocation, Mode, find_module, flags_new, parse, usage,
+}
+
+# The reference side's program: `[sys.argv, sys.flags]` as CPython sees them,
+# in the same compact, sorted JSON the binary's debug mode prints. `utf8_mode`
+# is forced per invocation so a 3.15 pin and an older host agree.
+const DUMP: StrView = "import sys,json\nF=[\"bytes_warning\",\"debug\",\"dev_mode\",\"dont_write_bytecode\",\"hash_randomization\",\"ignore_environment\",\"inspect\",\"int_max_str_digits\",\"interactive\",\"isolated\",\"no_site\",\"no_user_site\",\"optimize\",\"quiet\",\"safe_path\",\"utf8_mode\",\"verbose\",\"warn_default_encoding\"]\nprint(json.dumps([sys.argv,{k:int(getattr(sys.flags,k)) for k in F}],sort_keys=True,separators=(\",\",\":\")))\n"
+
+# --- parse helpers ---------------------------------------------------------
+
+[[test_helper]]
+fn mode_of(args: Span<StrView>) -> Mode
+    match parse("rythoz", args)
+        Ok(inv) => inv.mode
+        Err(_) =>
+            assert false, "the invocation parses"
+            Mode.Repl
+
+[[test_helper]]
+fn flags_of(args: Span<StrView>) -> Flags
+    match parse("rythoz", args)
+        Ok(inv) => inv.flags
+        Err(_) =>
+            assert false, "the invocation parses"
+            flags_new()
+
+# argv joined with '|' so one assert covers a whole vector.
+[[test_helper]]
+fn argv_join(args: Span<StrView>) -> String
+    match parse("rythoz", args)
+        Ok(inv) =>
+            var argv: Vec<String> = inv.sys_argv()
+            var out: String = String.from("")
+            for i in 0..argv.len()
+                if i > 0
+                    out.push('|')
+                let item: @String = @*argv.get_ptr(i)
+                out.push_str(item.as_view())
+            out
+        Err(_) =>
+            assert false, "the invocation parses"
+            String.from("")
+
+[[test_helper]]
+fn invocation_of(args: Span<StrView>) -> Invocation
+    match parse("rythoz", args)
+        Ok(inv) => inv
+        Err(_) =>
+            assert false, "the invocation parses"
+            Invocation {
+                mode: Mode.Repl,
+                flags: flags_new(),
+                args: span_empty<StrView>(),
+                operand: "",
+                origin: String.from(""),
+                path0: String.from(""),
+                program: "rythoz",
+            }
+
+# --- modes and sys.argv ----------------------------------------------------
+
+[[test]]
+fn test_cli_command_argv_is_dash_c_plus_args() -> i32
+    let args: [3]StrView = ["-c", "print(1)", "a"]
+    assert argv_join(@args).eq("-c|a"), "argv is -c and the operands"
+    0
+
+[[test]]
+fn test_cli_attached_command_value_parses() -> i32
+    let args: [2]StrView = ["-cprint(1)", "a"]
+    assert argv_join(@args).eq("-c|a"), "-cCMD carries the command"
+    0
+
+[[test]]
+fn test_cli_stdin_argv_is_dash() -> i32
+    let args: [3]StrView = ["-", "a", "b"]
+    assert argv_join(@args).eq("-|a|b"), "argv[0] is -"
+    0
+
+[[test]]
+fn test_cli_script_argv_keeps_the_path_as_given() -> i32
+    let args: [2]StrView = ["test/diff/hello.py", "x"]
+    assert argv_join(@args).eq("test/diff/hello.py|x"), "argv[0] is the script path"
+    0
+
+[[test]]
+fn test_cli_no_operand_is_a_repl_with_empty_argv0() -> i32
+    match parse("rythoz", span_empty<StrView>())
+        Ok(inv) =>
+            match inv.mode
+                Repl => pass
+                _ =>
+                    assert false, "no operand is the repl"
+            var argv: Vec<String> = inv.sys_argv()
+            assert argv.len() == 1, "one argv entry"
+            let first: @String = @*argv.get_ptr(0)
+            assert first.as_view().eq(""), "argv[0] is empty"
+        Err(_) =>
+            assert false, "no operand parses"
+    0
+
+[[test]]
+fn test_cli_double_dash_starts_the_script() -> i32
+    let args: [3]StrView = ["--", "test/diff/hello.py", "x"]
+    assert argv_join(@args).eq("test/diff/hello.py|x"), "-- ends options"
+    0
+
+[[test]]
+fn test_cli_module_argv0_is_the_resolved_origin() -> i32
+    let args: [2]StrView = ["-m", "test.diff.hello"]
+    match parse("rythoz", @args)
+        Ok(inv) =>
+            assert inv.origin.as_view().ends_with("test/diff/hello.py"), "origin is the module file"
+            var argv: Vec<String> = inv.sys_argv()
+            let first: @String = @*argv.get_ptr(0)
+            assert first.as_view().eq(inv.origin.as_view()), "argv[0] is the origin"
+        Err(_) =>
+            assert false, "test.diff.hello resolves"
+    0
+
+# --- sys.path[0] -----------------------------------------------------------
+
+[[test]]
+fn test_cli_path0_is_empty_for_a_command() -> i32
+    let args: [2]StrView = ["-c", "pass"]
+    let inv: Invocation = invocation_of(@args)
+    assert inv.path0.is_empty(), "sys.path[0] is empty for -c"
+    0
+
+[[test]]
+fn test_cli_path0_is_the_script_directory() -> i32
+    let args: [1]StrView = ["test/diff/hello.py"]
+    let inv: Invocation = invocation_of(@args)
+    assert inv.path0.starts_with("/"), "absolute"
+    assert inv.path0.ends_with("/test/diff"), "the script's directory"
+    0
+
+[[test]]
+fn test_cli_isolated_drops_the_script_directory() -> i32
+    let args: [2]StrView = ["-I", "test/diff/hello.py"]
+    let inv: Invocation = invocation_of(@args)
+    assert inv.path0.is_empty(), "-I removes the script directory from sys.path"
+    0
+
+# --- version and help ------------------------------------------------------
+
+[[test]]
+fn test_cli_version_options_select_version_mode() -> i32
+    let long: [1]StrView = ["--version"]
+    let short: [1]StrView = ["-V"]
+    match mode_of(@long)
+        Version => pass
+        _ =>
+            assert false, "--version is version mode"
+    match mode_of(@short)
+        Version => pass
+        _ =>
+            assert false, "-V is version mode"
+    0
+
+[[test]]
+fn test_cli_help_options_select_help_mode() -> i32
+    let long: [1]StrView = ["--help"]
+    let short: [1]StrView = ["-h"]
+    match mode_of(@long)
+        Help => pass
+        _ =>
+            assert false, "--help is help mode"
+    match mode_of(@short)
+        Help => pass
+        _ =>
+            assert false, "-h is help mode"
+    0
+
+[[test]]
+fn test_cli_usage_and_help_text_name_the_modes() -> i32
+    assert usage().contains("[-c cmd | -m mod | file | -]"), "the mode line"
+    assert HELP.contains("-c cmd"), "the command option"
+    assert HELP.contains("-m mod"), "the module option"
+    0
+
+[[test]]
+fn test_cli_executable_is_the_program_argv0() -> i32
+    let args: [2]StrView = ["-c", "pass"]
+    match parse("/opt/rythoz", @args)
+        Ok(inv) =>
+            assert inv.executable().eq("/opt/rythoz"), "sys.executable's source"
+        Err(_) =>
+            assert false, "parses"
+    0
+
+# --- flags -----------------------------------------------------------------
+
+[[test]]
+fn test_cli_default_flags_match_the_315_pin() -> i32
+    let args: [2]StrView = ["-c", "pass"]
+    let flags: Flags = flags_of(@args)
+    assert flags.hash_randomization == 1, "randomized hashing is on"
+    assert flags.utf8_mode == 1, "PEP 686: UTF-8 mode is the 3.15 default"
+    assert flags.int_max_str_digits == 4300, "the digit limit"
+    assert not flags.isolated, "not isolated"
+    assert not flags.debug, "not debugging"
+    0
+
+[[test]]
+fn test_cli_isolated_sets_the_implied_flags() -> i32
+    let args: [3]StrView = ["-I", "-c", "pass"]
+    let flags: Flags = flags_of(@args)
+    assert flags.isolated, "isolated"
+    assert flags.ignore_environment, "-I implies -E"
+    assert flags.no_user_site, "-I implies -s"
+    assert flags.safe_path, "-I implies -P"
+    assert not flags.no_site, "-I does not disable site"
+    0
+
+[[test]]
+fn test_cli_short_flags_set_their_bits() -> i32
+    let args: [7]StrView = ["-B", "-d", "-i", "-s", "-S", "-c", "pass"]
+    let flags: Flags = flags_of(@args)
+    assert flags.dont_write_bytecode, "-B"
+    assert flags.debug, "-d"
+    assert flags.interactive, "-i"
+    assert flags.no_user_site, "-s"
+    assert flags.no_site, "-S"
+    0
+
+[[test]]
+fn test_cli_repeated_o_and_b_count() -> i32
+    let args: [4]StrView = ["-OO", "-bb", "-c", "pass"]
+    let flags: Flags = flags_of(@args)
+    assert flags.optimize == 2, "-OO"
+    assert flags.bytes_warning == 2, "-bb"
+    0
+
+[[test]]
+fn test_cli_x_options_set_the_modeled_bits() -> i32
+    let dev_args: [4]StrView = ["-X", "dev", "-c", "pass"]
+    let dev: Flags = flags_of(@dev_args)
+    assert dev.dev_mode, "-X dev"
+    let utf8_args: [4]StrView = ["-X", "utf8", "-c", "pass"]
+    let utf8: Flags = flags_of(@utf8_args)
+    assert utf8.utf8_mode == 1, "-X utf8"
+    let off_args: [4]StrView = ["-X", "utf8=0", "-c", "pass"]
+    let off: Flags = flags_of(@off_args)
+    assert off.utf8_mode == 0, "-X utf8=0"
+    let limit_args: [4]StrView = ["-X", "int_max_str_digits=640", "-c", "pass"]
+    let limit: Flags = flags_of(@limit_args)
+    assert limit.int_max_str_digits == 640, "-X int_max_str_digits=N"
+    let unknown_args: [4]StrView = ["-X", "nope", "-c", "pass"]
+    let unknown: Flags = flags_of(@unknown_args)
+    assert not unknown.dev_mode, "an unknown -X option is ignored"
+    0
+
+# --- named errors ----------------------------------------------------------
+
+[[test]]
+fn test_cli_missing_script_is_a_named_error() -> i32
+    let args: [1]StrView = ["test/diff/definitely_missing.py"]
+    match parse("rythoz", @args)
+        Ok(_) =>
+            assert false, "a missing script is refused"
+        Err(e) =>
+            match e
+                MissingScript(path) =>
+                    assert path.eq("test/diff/definitely_missing.py"), "the path as given"
+                _ =>
+                    assert false, "the error names the missing script"
+            let message: String = e.describe()
+            assert message.contains("can't open file"), "the message"
+            assert e.status() == 2, "a missing script exits 2"
+            assert not e.prints_usage(), "no usage line"
+    0
+
+[[test]]
+fn test_cli_missing_module_is_a_named_error() -> i32
+    let args: [2]StrView = ["-m", "no.such.module"]
+    match parse("rythoz", @args)
+        Ok(_) =>
+            assert false, "a missing module is refused"
+        Err(e) =>
+            match e
+                MissingModule(name) =>
+                    assert name.eq("no.such.module"), "the module name"
+                _ =>
+                    assert false, "the error names the missing module"
+            let message: String = e.describe()
+            assert message.contains("No module named"), "the message"
+            assert e.status() == 1, "a missing module exits 1"
+    0
+
+[[test]]
+fn test_cli_option_without_a_value_is_a_named_error() -> i32
+    let args: [1]StrView = ["-c"]
+    match parse("rythoz", @args)
+        Ok(_) =>
+            assert false, "-c alone is refused"
+        Err(e) =>
+            match e
+                NoArgument(option) =>
+                    assert option.eq("-c"), "the -c option"
+                _ =>
+                    assert false, "the error names the option"
+            assert e.status() == 2, "usage exit"
+            assert e.prints_usage(), "a usage line"
+    0
+
+[[test]]
+fn test_cli_unknown_option_is_a_named_error() -> i32
+    let args: [1]StrView = ["-Z"]
+    match parse("rythoz", @args)
+        Ok(_) =>
+            assert false, "an unknown option is refused"
+        Err(e) =>
+            match e
+                UnknownOption(option) =>
+                    assert option.eq("-Z"), "the option"
+                _ =>
+                    assert false, "the error names the unknown option"
+            assert e.status() == 2, "usage exit"
+    0
+
+[[test]]
+fn test_cli_bad_x_value_is_a_named_error() -> i32
+    let args: [4]StrView = ["-X", "int_max_str_digits=12", "-c", "pass"]
+    match parse("rythoz", @args)
+        Ok(_) =>
+            assert false, "a sub-640 digit limit is refused"
+        Err(e) =>
+            match e
+                BadXValue(text) =>
+                    assert text.eq("int_max_str_digits=12"), "the -X text"
+                _ =>
+                    assert false, "the error names the bad -X value"
+            assert e.status() == 1, "invalid configuration exits 1"
+    0
+
+[[test]]
+fn test_cli_module_names_cannot_escape_the_search_roots() -> i32
+    var roots: Vec<String> = vec_new<String>()
+    roots.push(String.from("test"))
+    assert find_module("../cli", @&roots).is_none(), "no parent traversal"
+    assert find_module("a/b", @&roots).is_none(), "no path separators"
+    assert find_module("", @&roots).is_none(), "no empty name"
+    0
+
+# --- the differential check ------------------------------------------------
+
+[[test_helper]]
+fn test_helper_captured() -> Captured
+    var status: ProcessResult
+    Captured { status: status, out: vec_new<u8>(), err: vec_new<u8>() }
+
+[[test_helper]]
+fn run(bin: StrView, args: Span<StrView>, env: Span<StrView>, stdin: Span<u8>) -> Captured
+    match exec_capture(bin, args, env, stdin)
+        Ok(captured) => captured
+        Err(_) =>
+            assert false, "the command spawns"
+            test_helper_captured()
+
+[[test_helper]]
+fn same_invocation(reference: @Captured, ours: @Captured)
+    assert reference.status.exit_code == 0, "cpython ran the invocation"
+    assert ours.status.exit_code == 0, "rythoz ran the invocation"
+    assert buf_eq(reference.output(), ours.output()), "sys.argv and sys.flags match"
+
+# The reference interpreter: the gate's pinned CPython when it names one, else
+# the host's python3. The fields compared are the ones this CLI models.
+fn reference_python() -> String
+    match env_get("RITZ_REF_CPYTHON")
+        Some(path) =>
+            if not path.is_empty()
+                return String.from(path)
+        None => pass
+    if path_exists("/usr/bin/python3")
+        return String.from("/usr/bin/python3")
+    if path_exists("/usr/local/bin/python3")
+        return String.from("/usr/local/bin/python3")
+    match find_python_on_path()
+        Some(path) => path
+        None => String.from("/usr/bin/python3")
+
+fn find_python_on_path() -> Option<String>
+    match env_get("PATH")
+        Some(text) =>
+            var rest: StrView = text
+            loop
+                let colon: i64 = rest.find_byte(':')
+                let dir: StrView = if colon >= rest.len then rest else rest.take(colon)
+                if not dir.is_empty()
+                    let candidate: String = path_join(dir, "python3")
+                    if path_exists(candidate.as_view())
+                        return Some(candidate)
+                if colon >= rest.len
+                    break
+                rest = rest.skip(colon + 1)
+            None
+        None => None
+
+[[test]]
+fn test_cli_matches_cpython_for_a_command() -> i32
+    let python: String = reference_python()
+    let env: [1]StrView = ["LANG=C.UTF-8"]
+    var reference_args: [6]StrView
+    reference_args[0] = "-X"
+    reference_args[1] = "utf8=0"
+    reference_args[2] = "-c"
+    reference_args[3] = DUMP
+    reference_args[4] = "a"
+    reference_args[5] = "b"
+    var our_args: [7]StrView
+    our_args[0] = "--print-invocation"
+    our_args[1] = "-X"
+    our_args[2] = "utf8=0"
+    our_args[3] = "-c"
+    our_args[4] = "ignored"
+    our_args[5] = "a"
+    our_args[6] = "b"
+    let reference: Captured = run(python.as_view(), @reference_args, @env, span_empty<u8>())
+    let ours: Captured = run("build/debug/rythoz", @our_args, @env, span_empty<u8>())
+    same_invocation(@reference, @ours)
+    0
+
+[[test]]
+fn test_cli_matches_cpython_for_isolated_mode() -> i32
+    let python: String = reference_python()
+    let env: [1]StrView = ["LANG=C.UTF-8"]
+    var reference_args: [6]StrView
+    reference_args[0] = "-X"
+    reference_args[1] = "utf8=0"
+    reference_args[2] = "-I"
+    reference_args[3] = "-c"
+    reference_args[4] = DUMP
+    reference_args[5] = "a"
+    var our_args: [7]StrView
+    our_args[0] = "--print-invocation"
+    our_args[1] = "-X"
+    our_args[2] = "utf8=0"
+    our_args[3] = "-I"
+    our_args[4] = "-c"
+    our_args[5] = "ignored"
+    our_args[6] = "a"
+    let reference: Captured = run(python.as_view(), @reference_args, @env, span_empty<u8>())
+    let ours: Captured = run("build/debug/rythoz", @our_args, @env, span_empty<u8>())
+    same_invocation(@reference, @ours)
+    0
+
+[[test]]
+fn test_cli_matches_cpython_for_optimize_dev_and_bytes() -> i32
+    let python: String = reference_python()
+    let env: [1]StrView = ["LANG=C.UTF-8"]
+    var reference_args: [8]StrView
+    reference_args[0] = "-X"
+    reference_args[1] = "utf8=0"
+    reference_args[2] = "-X"
+    reference_args[3] = "dev"
+    reference_args[4] = "-OO"
+    reference_args[5] = "-bB"
+    reference_args[6] = "-c"
+    reference_args[7] = DUMP
+    var our_args: [9]StrView
+    our_args[0] = "--print-invocation"
+    our_args[1] = "-X"
+    our_args[2] = "utf8=0"
+    our_args[3] = "-X"
+    our_args[4] = "dev"
+    our_args[5] = "-OO"
+    our_args[6] = "-bB"
+    our_args[7] = "-c"
+    our_args[8] = "ignored"
+    let reference: Captured = run(python.as_view(), @reference_args, @env, span_empty<u8>())
+    let ours: Captured = run("build/debug/rythoz", @our_args, @env, span_empty<u8>())
+    same_invocation(@reference, @ours)
+    0
+
+[[test]]
+fn test_cli_matches_cpython_for_a_script() -> i32
+    let python: String = reference_python()
+    let path: String = sandbox_path("cli", "probe.py")
+    match write_file(path.as_view(), DUMP)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the probe script is written"
+    let env: [1]StrView = ["LANG=C.UTF-8"]
+    var reference_args: [4]StrView
+    reference_args[0] = "-X"
+    reference_args[1] = "utf8=0"
+    reference_args[2] = path.as_view()
+    reference_args[3] = "a"
+    var our_args: [5]StrView
+    our_args[0] = "--print-invocation"
+    our_args[1] = "-X"
+    our_args[2] = "utf8=0"
+    our_args[3] = path.as_view()
+    our_args[4] = "a"
+    let reference: Captured = run(python.as_view(), @reference_args, @env, span_empty<u8>())
+    let ours: Captured = run("build/debug/rythoz", @our_args, @env, span_empty<u8>())
+    match unlink(path.as_view())
+        Ok(_) => pass
+        Err(_) => pass
+    same_invocation(@reference, @ours)
+    0
+
+[[test]]
+fn test_cli_matches_cpython_for_stdin() -> i32
+    let python: String = reference_python()
+    let env: [1]StrView = ["LANG=C.UTF-8"]
+    let stdin_script: Span<u8> = Span<u8> { ptr: DUMP.ptr, len: DUMP.len }
+    var reference_args: [5]StrView
+    reference_args[0] = "-X"
+    reference_args[1] = "utf8=0"
+    reference_args[2] = "-"
+    reference_args[3] = "a"
+    reference_args[4] = "b"
+    var our_args: [6]StrView
+    our_args[0] = "--print-invocation"
+    our_args[1] = "-X"
+    our_args[2] = "utf8=0"
+    our_args[3] = "-"
+    our_args[4] = "a"
+    our_args[5] = "b"
+    let reference: Captured = run(python.as_view(), @reference_args, @env, stdin_script)
+    let ours: Captured = run("build/debug/rythoz", @our_args, @env, span_empty<u8>())
+    same_invocation(@reference, @ours)
+    0
+
+[[test]]
+fn test_cli_matches_cpython_for_a_module() -> i32
+    let python: String = reference_python()
+    let path: String = sandbox_path("cli", "pmod.py")
+    match write_file(path.as_view(), DUMP)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the probe module is written"
+    let dir: String = String.from(path_dirname(path.as_view()))
+    let module: String = String.from(path_basename(path_stem(path.as_view())))
+    var pythonpath: String = String.from("PYTHONPATH=")
+    pythonpath.push_str(dir.as_view())
+    let env: [2]StrView = ["LANG=C.UTF-8", pythonpath.as_view()]
+    var reference_args: [6]StrView
+    reference_args[0] = "-X"
+    reference_args[1] = "utf8=0"
+    reference_args[2] = "-m"
+    reference_args[3] = module.as_view()
+    reference_args[4] = "a"
+    reference_args[5] = "b"
+    var our_args: [7]StrView
+    our_args[0] = "--print-invocation"
+    our_args[1] = "-X"
+    our_args[2] = "utf8=0"
+    our_args[3] = "-m"
+    our_args[4] = module.as_view()
+    our_args[5] = "a"
+    our_args[6] = "b"
+    let reference: Captured = run(python.as_view(), @reference_args, @env, span_empty<u8>())
+    let ours: Captured = run("build/debug/rythoz", @our_args, @env, span_empty<u8>())
+    match unlink(path.as_view())
+        Ok(_) => pass
+        Err(_) => pass
+    same_invocation(@reference, @ours)
+    0

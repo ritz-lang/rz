@@ -1,0 +1,619 @@
+# rythoz: the interpreter's command line, as CPython parses it.
+#
+# `rythoz [-c cmd | -m mod | script.py | -] [arg] ...` selects one mode: the
+# first operand ends option parsing and everything after it is the Python
+# program's argv, exactly as CPython does. From that this module builds the
+# `sys.argv`, `sys.path[0]` and `sys.flags` the program would see, and names
+# every way the line is wrong before anything runs. The VM is not here yet,
+# so a valid invocation ends in "interpreter not implemented".
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.json { json_emit_string }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_empty, span_from_vec }
+import ritzlib.string { String, string_from_bytes, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.fs { cwd, mode_is_file, path_dirname, path_join, stat }
+import ritzlib.os.env { env_get }
+
+const EXIT_FAILED: i32 = 1
+const EXIT_USAGE: i32 = 2
+const INT_MAX_STR_DIGITS_DEFAULT: i64 = 4300
+const INT_MAX_STR_DIGITS_MIN: i64 = 640
+# Python 3.15 enables UTF-8 mode by default (PEP 686); `-X utf8=0` or
+# PYTHONUTF8=0 turns it off.
+const UTF8_MODE_DEFAULT: i64 = 1
+
+# The line printed under a usage error.
+pub const USAGE: StrView = "usage: rythoz [option] ... [-c cmd | -m mod | file | -] [arg] ...\n"
+
+# The text `-h` and `--help` print.
+pub const HELP: StrView = "usage: rythoz [option] ... [-c cmd | -m mod | file | -] [arg] ...\n\nOptions:\n  -c cmd         run the command text\n  -m mod         run a module\n  -I             isolated mode (-E, -s and -P together)\n  -X opt         implementation option (dev, utf8, int_max_str_digits)\n  -B -E -O -s -S -d -i -P -q -v -b\n  -V, --version  print the version\n  -h, --help     print this help\n"
+
+# What the command line asks the interpreter to run. The first mode option
+# wins and the rest are arguments, as in CPython.
+pub enum Mode
+    Command
+    Module
+    Script
+    Stdin
+    Repl
+    Version
+    Help
+
+# The CPython `sys.flags` fields this interpreter models. A bool is 0 or 1 in
+# the debug dump, matching CPython's struct sequence.
+pub struct Flags
+    debug: bool
+    inspect: bool
+    interactive: bool
+    optimize: i64
+    dont_write_bytecode: bool
+    no_user_site: bool
+    no_site: bool
+    ignore_environment: bool
+    verbose: i64
+    bytes_warning: i64
+    quiet: i64
+    hash_randomization: i64
+    isolated: bool
+    dev_mode: bool
+    utf8_mode: i64
+    warn_default_encoding: bool
+    safe_path: bool
+    int_max_str_digits: i64
+
+# The defaults CPython 3.15 starts from: randomized hashing on, UTF-8 mode
+# on, the 4300-digit integer string limit, everything else off.
+pub fn flags_new() -> Flags
+    Flags {
+        hash_randomization: 1,
+        utf8_mode: UTF8_MODE_DEFAULT,
+        int_max_str_digits: INT_MAX_STR_DIGITS_DEFAULT,
+    }
+
+# A parsed invocation: the mode, the program's argv tail, what CPython would
+# put in sys.argv[0] and sys.path[0], and the flags.
+pub struct Invocation
+    mode: Mode
+    flags: Flags
+    args: Span<StrView>     # operands after the mode, as Python sees them
+    operand: StrView        # -c text, -m name, or the script path as given
+    origin: String          # Module: the module file found; empty otherwise
+    path0: String           # what sys.path[0] would be
+    program: StrView        # this process's argv[0], the source of sys.executable
+
+# Why a command line was refused. The spelling of each message is fixed so
+# the binary and its tests agree on it.
+pub enum CliError
+    NoArgument(StrView)        # the option that needs a value
+    UnknownOption(StrView)     # the argument that is not an option here
+    MissingScript(StrView)     # the script path, as given
+    MissingModule(StrView)     # the module name
+    BadXValue(StrView)         # the -X text whose value is invalid
+
+# `before`, `middle` and `after` as one owned string.
+fn describe_parts(before: StrView, middle: StrView, after: StrView) -> String
+    var out: String = string_new()
+    format_into(@&out, "{before}{middle}{after}")
+    out
+
+impl CliError
+    # The message CPython's command line would print for this failure.
+    pub fn describe(self: @CliError) -> String
+        match self
+            NoArgument(option) =>
+                describe_parts("Argument expected for the ", option, " option")
+            UnknownOption(option) =>
+                describe_parts("Unknown option: ", option, "")
+            MissingScript(path) =>
+                let full: String = absolute(path)
+                describe_parts(
+                    "can't open file '", full.as_view(),
+                    "': [Errno 2] No such file or directory",
+                )
+            MissingModule(name) =>
+                if name.is_empty()
+                    String.from("No module named")
+                else
+                    describe_parts("No module named ", name, "")
+            BadXValue(text) =>
+                describe_parts("invalid -X option: ", text, "")
+
+    # The exit status CPython uses for this failure.
+    pub fn status(self: @CliError) -> i32
+        match self
+            NoArgument(_) => EXIT_USAGE
+            UnknownOption(_) => EXIT_USAGE
+            MissingScript(_) => EXIT_USAGE
+            MissingModule(_) => EXIT_FAILED
+            BadXValue(_) => EXIT_FAILED
+
+    # True when the usage line belongs under the message (an option error).
+    pub fn prints_usage(self: @CliError) -> bool
+        match self
+            NoArgument(_) => true
+            UnknownOption(_) => true
+            MissingScript(_) => false
+            MissingModule(_) => false
+            BadXValue(_) => false
+
+# The usage line as a view.
+pub fn usage() -> StrView
+    USAGE
+
+# Append `text` to a byte buffer as it is.
+fn put(buf: @&Vec<u8>, text: StrView)
+    buf.push_span(Span<u8> { ptr: text.ptr, len: text.len })
+
+# Append `n` to a byte buffer as a JSON number.
+fn put_number(buf: @&Vec<u8>, n: i64)
+    let digits: String = String.from_i64(n)
+    put(buf, digits.as_view())
+
+# A bool as the 0 or 1 CPython's flags struct reports.
+fn bit(value: bool) -> i64
+    if value then 1 else 0
+
+# The flags object, keys in the alphabetical order `json.dumps(sort_keys=True)`
+# uses.
+fn json_flags(buf: @&Vec<u8>, flags: Flags)
+    put(buf, "{\"bytes_warning\":")
+    put_number(buf, flags.bytes_warning)
+    put(buf, ",\"debug\":")
+    put_number(buf, bit(flags.debug))
+    put(buf, ",\"dev_mode\":")
+    put_number(buf, bit(flags.dev_mode))
+    put(buf, ",\"dont_write_bytecode\":")
+    put_number(buf, bit(flags.dont_write_bytecode))
+    put(buf, ",\"hash_randomization\":")
+    put_number(buf, flags.hash_randomization)
+    put(buf, ",\"ignore_environment\":")
+    put_number(buf, bit(flags.ignore_environment))
+    put(buf, ",\"inspect\":")
+    put_number(buf, bit(flags.inspect))
+    put(buf, ",\"int_max_str_digits\":")
+    put_number(buf, flags.int_max_str_digits)
+    put(buf, ",\"interactive\":")
+    put_number(buf, bit(flags.interactive))
+    put(buf, ",\"isolated\":")
+    put_number(buf, bit(flags.isolated))
+    put(buf, ",\"no_site\":")
+    put_number(buf, bit(flags.no_site))
+    put(buf, ",\"no_user_site\":")
+    put_number(buf, bit(flags.no_user_site))
+    put(buf, ",\"optimize\":")
+    put_number(buf, flags.optimize)
+    put(buf, ",\"quiet\":")
+    put_number(buf, flags.quiet)
+    put(buf, ",\"safe_path\":")
+    put_number(buf, bit(flags.safe_path))
+    put(buf, ",\"utf8_mode\":")
+    put_number(buf, flags.utf8_mode)
+    put(buf, ",\"verbose\":")
+    put_number(buf, flags.verbose)
+    put(buf, ",\"warn_default_encoding\":")
+    put_number(buf, bit(flags.warn_default_encoding))
+    put(buf, "}")
+
+impl Invocation
+    # `sys.executable` as the process was started.
+    pub fn executable(self: @Invocation) -> StrView
+        self.program
+
+    # The `sys.argv` the executed program would see.
+    pub fn sys_argv(self: @Invocation) -> Vec<String>
+        var argv: Vec<String> = vec_new<String>()
+        match self.mode
+            Command =>
+                argv.push(String.from("-c"))
+            Stdin =>
+                argv.push(String.from("-"))
+            Script =>
+                argv.push(String.from(self.operand))
+            Module =>
+                argv.push(String.from(self.origin.as_view()))
+            Repl =>
+                argv.push(String.from(""))
+            Version => pass
+            Help => pass
+        for i in 0..self.args.len
+            argv.push(String.from(self.args.get(i)))
+        argv
+
+    # `[sys.argv, sys.flags]` as compact JSON with sorted keys, matching
+    # `json.dumps([...], sort_keys=True, separators=(",", ":"))` for the
+    # fields modeled here. `--print-invocation` prints this.
+    pub fn json(self: @Invocation) -> String
+        var buf: Vec<u8> = vec_new<u8>()
+        put(@&buf, "[")
+        var argv: Vec<String> = self.sys_argv()
+        put(@&buf, "[")
+        for i in 0..argv.len()
+            if i > 0
+                put(@&buf, ",")
+            let item: @String = @*argv.get_ptr(i)
+            json_emit_string(item.as_view(), @&buf)
+        put(@&buf, "],")
+        json_flags(@&buf, self.flags)
+        put(@&buf, "]")
+        string_from_bytes(span_from_vec<u8>(@buf))
+
+# `rest` when an option has an attached value, else the next argument.
+fn option_value(rest: StrView, args: Span<StrView>, index: i64) -> Option<StrView>
+    if not rest.is_empty()
+        return Some(rest)
+    if index + 1 < args.len
+        return Some(args.get(index + 1))
+    None
+
+# `-I`: isolated mode implies -E, -s and -P.
+fn isolate(flags: @&Flags)
+    flags.isolated = true
+    flags.ignore_environment = true
+    flags.no_user_site = true
+    flags.safe_path = true
+
+# The `-X int_max_str_digits=N` limit: 0 is unlimited, otherwise at least 640
+# (CPython's floor).
+fn parse_digit_limit(text: StrView, value: StrView) -> Result<i64, CliError>
+    let digits: StrView = if value.is_empty() then "0" else value
+    let limit: i64 = match digits.parse_i64()
+        Some(n) => n
+        None => return Err(CliError.BadXValue(text))
+    if limit != 0 and limit < INT_MAX_STR_DIGITS_MIN
+        return Err(CliError.BadXValue(text))
+    Ok(limit)
+
+# Apply one `-X opt` value. Unknown options are ignored, as CPython does, so a
+# future option is not a hard error; a known option with a bad value is.
+fn apply_x(flags: @&Flags, text: StrView) -> Result<(), CliError>
+    var key: StrView = text
+    var value: StrView = ""
+    match text.split_once('=')
+        Some(pair) =>
+            key = pair.before
+            value = pair.after
+        None => pass
+    match key
+        "dev" =>
+            flags.dev_mode = true
+        "utf8" =>
+            if value.is_empty() or not value.eq("0")
+                flags.utf8_mode = 1
+            else
+                flags.utf8_mode = 0
+        "warn_default_encoding" =>
+            flags.warn_default_encoding = true
+        "int_max_str_digits" =>
+            flags.int_max_str_digits = parse_digit_limit(text, value)?
+        _ => pass
+    Ok(())
+
+# Append the colon-separated entries of PYTHONPATH to `roots`.
+fn push_path_entries(roots: @&Vec<String>, text: StrView)
+    var rest: StrView = text
+    loop
+        let colon: i64 = rest.find_byte(':')
+        if colon >= rest.len
+            if not rest.is_empty()
+                roots.push(String.from(rest))
+            break
+        let part: StrView = rest.take(colon)
+        if not part.is_empty()
+            roots.push(String.from(part))
+        rest = rest.skip(colon + 1)
+
+# The directories `-m` searches: the current directory (unless -P or -I),
+# then PYTHONPATH (unless -E or -I). A failed lookup leaves that root out;
+# resolution then reports the module missing. The importer extends this with
+# the stdlib roots once it exists.
+impl Flags
+    fn module_roots(self: @Flags) -> Vec<String>
+        var roots: Vec<String> = vec_new<String>()
+        if not self.safe_path
+            match cwd()
+                Ok(dir) => roots.push(dir)
+                Err(_) => pass
+        if not self.ignore_environment
+            match env_get("PYTHONPATH")
+                Some(text) => push_path_entries(@&roots, text)
+                None => pass
+        roots
+
+# `name` as a relative path with '/' between its dotted segments, or None
+# when it is empty or could escape the search roots.
+fn module_path(name: StrView) -> Option<String>
+    if name.is_empty()
+        return None
+    var out: String = string_new()
+    var at_segment_start: bool = true
+    for i in 0..name.len
+        let c: u8 = name.get(i)
+        if c == '/' or c == '\\'
+            return None
+        if c == '.'
+            if at_segment_start
+                return None
+            out.push('/')
+            at_segment_start = true
+        else
+            out.push(c)
+            at_segment_start = false
+    if at_segment_start
+        return None
+    Some(out)
+
+# True when `path` names a regular file, following symlinks.
+fn is_regular(path: StrView) -> bool
+    match stat(path)
+        Ok(info) => mode_is_file(info.st_mode)
+        Err(_) => false
+
+# `path` as an absolute path.
+fn absolute(path: StrView) -> String
+    if path.starts_with("/")
+        return String.from(path)
+    match cwd()
+        Ok(dir) => path_join(dir.as_view(), path)
+        Err(_) => String.from(path)
+
+# The absolute directory holding `path`.
+fn script_dir(path: StrView) -> String
+    let full: String = absolute(path)
+    let dir: StrView = path_dirname(full.as_view())
+    String.from(dir)
+
+# The first file `name` finds under `roots`: `name.py`, else
+# `name/__main__.py`. The result is absolute, as CPython's spec.origin is.
+pub fn find_module(name: StrView, roots: @&Vec<String>) -> Option<String>
+    let rel: String = match module_path(name)
+        Some(path) => path
+        None => return None
+    for i in 0..roots.len()
+        let root: @String = @*roots.get_ptr(i)
+        var file: String = path_join(root.as_view(), rel.as_view())
+        file.push_str(".py")
+        if is_regular(file.as_view())
+            return Some(absolute(file.as_view()))
+        var package: String = path_join(root.as_view(), rel.as_view())
+        package.push_str("/__main__.py")
+        if is_regular(package.as_view())
+            return Some(absolute(package.as_view()))
+    None
+
+fn resolve_module(name: StrView, flags: Flags) -> Option<String>
+    var roots: Vec<String> = flags.module_roots()
+    find_module(name, @&roots)
+
+# The `sys.path[0]` for a module run.
+fn module_path0(flags: Flags) -> String
+    if flags.safe_path
+        return String.from("")
+    match cwd()
+        Ok(dir) => dir
+        Err(_) => String.from("")
+
+# The `sys.path[0]` for a script run.
+fn script_path0(path: StrView, flags: Flags) -> String
+    if flags.safe_path
+        return String.from("")
+    script_dir(path)
+
+fn empty_invocation(program: StrView, mode: Mode, flags: Flags) -> Invocation
+    Invocation {
+        mode: mode,
+        flags: flags,
+        args: span_empty<StrView>(),
+        operand: "",
+        origin: String.from(""),
+        path0: String.from(""),
+        program: program,
+    }
+
+fn repl_invocation(program: StrView, flags: Flags) -> Invocation
+    empty_invocation(program, Mode.Repl, flags)
+
+fn version_invocation(program: StrView, flags: Flags) -> Invocation
+    empty_invocation(program, Mode.Version, flags)
+
+fn help_invocation(program: StrView, flags: Flags) -> Invocation
+    empty_invocation(program, Mode.Help, flags)
+
+fn stdin_invocation(program: StrView, rest: Span<StrView>, flags: Flags) -> Invocation
+    Invocation {
+        mode: Mode.Stdin,
+        flags: flags,
+        args: rest,
+        operand: "-",
+        origin: String.from(""),
+        path0: String.from(""),
+        program: program,
+    }
+
+fn command_invocation(
+    program: StrView,
+    command: StrView,
+    rest: Span<StrView>,
+    flags: Flags,
+) -> Invocation
+    Invocation {
+        mode: Mode.Command,
+        flags: flags,
+        args: rest,
+        operand: command,
+        origin: String.from(""),
+        path0: String.from(""),
+        program: program,
+    }
+
+fn module_invocation(
+    program: StrView,
+    name: StrView,
+    origin: String,
+    rest: Span<StrView>,
+    flags: Flags,
+) -> Invocation
+    Invocation {
+        mode: Mode.Module,
+        flags: flags,
+        args: rest,
+        operand: name,
+        origin: origin,
+        path0: module_path0(flags),
+        program: program,
+    }
+
+fn script_invocation(
+    program: StrView,
+    path: StrView,
+    rest: Span<StrView>,
+    flags: Flags,
+) -> Result<Invocation, CliError>
+    if not is_regular(path)
+        return Err(CliError.MissingScript(path))
+    Ok(Invocation {
+        mode: Mode.Script,
+        flags: flags,
+        args: rest,
+        operand: path,
+        origin: String.from(""),
+        path0: script_path0(path, flags),
+        program: program,
+    })
+
+# What one short-option cluster asks the parser to do next.
+enum ShortOutcome
+    Continue(i64)      # the argument index to resume at
+    Done(Invocation)   # a mode option ends option parsing
+
+# Parse one cluster (`-IBcfoo`). Flags mutate as its options are read; a mode
+# option returns the finished invocation and everything after it as argv.
+fn short_cluster(
+    program: StrView,
+    arg: StrView,
+    args: Span<StrView>,
+    index: i64,
+    flags: @&Flags,
+) -> Result<ShortOutcome, CliError>
+    var advance: i64 = 1
+    var j: i64 = 1
+    # A scanner: an option that takes a value consumes the rest of the cluster
+    # or the next argument, so the step is not always one.
+    while j < arg.len
+        let c: u8 = arg.get(j)
+        let rest: StrView = arg.skip(j + 1)
+        match c
+            'B' =>
+                flags.dont_write_bytecode = true
+            'b' =>
+                flags.bytes_warning += 1
+            'c' =>
+                let value: StrView = match option_value(rest, args, index)
+                    Some(v) => v
+                    None => return Err(CliError.NoArgument("-c"))
+                let after: i64 = if rest.is_empty() then index + 2 else index + 1
+                let inv: Invocation = command_invocation(program, value, args.from(after), *flags)
+                return Ok(ShortOutcome.Done(inv))
+            'd' =>
+                flags.debug = true
+            'E' =>
+                flags.ignore_environment = true
+            'h' =>
+                return Ok(ShortOutcome.Done(help_invocation(program, *flags)))
+            'i' =>
+                flags.interactive = true
+            'I' =>
+                isolate(flags)
+            'm' =>
+                let value: StrView = match option_value(rest, args, index)
+                    Some(v) => v
+                    None => return Err(CliError.NoArgument("-m"))
+                let origin: String = match resolve_module(value, *flags)
+                    Some(path) => path
+                    None => return Err(CliError.MissingModule(value))
+                let after: i64 = if rest.is_empty() then index + 2 else index + 1
+                let inv: Invocation = module_invocation(
+                    program, value, origin, args.from(after), *flags,
+                )
+                return Ok(ShortOutcome.Done(inv))
+            'O' =>
+                flags.optimize += 1
+            'P' =>
+                flags.safe_path = true
+            'q' =>
+                flags.quiet = 1
+            'R' =>
+                pass
+            's' =>
+                flags.no_user_site = true
+            'S' =>
+                flags.no_site = true
+            'u' =>
+                pass
+            'v' =>
+                flags.verbose += 1
+            'V' =>
+                return Ok(ShortOutcome.Done(version_invocation(program, *flags)))
+            'W' =>
+                if rest.is_empty()
+                    if index + 1 >= args.len
+                        return Err(CliError.NoArgument("-W"))
+                    advance = 2
+                break
+            'x' =>
+                pass
+            'X' =>
+                let value: StrView = match option_value(rest, args, index)
+                    Some(v) => v
+                    None => return Err(CliError.NoArgument("-X"))
+                apply_x(flags, value)?
+                if rest.is_empty()
+                    advance = 2
+                break
+            _ =>
+                return Err(CliError.UnknownOption(arg))
+        j += 1
+    Ok(ShortOutcome.Continue(index + advance))
+
+# Parse the command line after the program name.
+#
+# One mode option selects the mode and ends option parsing; every later
+# argument belongs to the Python program. `--` ends options too, and `-`
+# alone is the stdin script. An option that takes a value accepts it attached
+# (`-cfoo`, `-Xdev`) or as the next argument.
+pub fn parse(program: StrView, args: Span<StrView>) -> Result<Invocation, CliError>
+    var flags: Flags = flags_new()
+    var index: i64 = 0
+    # A scanner: each option decides how many arguments it consumes.
+    while index < args.len
+        let arg: StrView = args.get(index)
+        if arg.eq("--")
+            let next: i64 = index + 1
+            if next >= args.len
+                return Ok(repl_invocation(program, flags))
+            return script_invocation(program, args.get(next), args.from(next + 1), flags)
+        if arg.eq("-")
+            return Ok(stdin_invocation(program, args.from(index + 1), flags))
+        if not arg.starts_with("-")
+            return script_invocation(program, arg, args.from(index + 1), flags)
+        if arg.starts_with("--")
+            if arg.eq("--version")
+                return Ok(version_invocation(program, flags))
+            if arg.eq("--help")
+                return Ok(help_invocation(program, flags))
+            if arg.eq("--check-hash-based-pycs")
+                if index + 1 >= args.len
+                    return Err(CliError.NoArgument(arg))
+                index += 2
+                continue
+            if arg.starts_with("--check-hash-based-pycs=")
+                index += 1
+                continue
+            return Err(CliError.UnknownOption(arg))
+        let step: ShortOutcome = short_cluster(program, arg, args, index, @&flags)?
+        match step
+            Continue(next) => index = next
+            Done(inv) => return Ok(inv)
+    Ok(repl_invocation(program, flags))
