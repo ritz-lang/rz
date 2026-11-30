@@ -1,0 +1,556 @@
+# index: git's `.git/index` (DIRC) file, versions 2, 3 and 4.
+#
+# An index is untrusted input. The header count, every stat field and path,
+# every extension length and the trailing checksum are read through
+# `index_io.Cursor`; a length is checked against what is left and against a
+# named cap before it is used. Paths are checked before an entry is
+# returned. Parse copies what it keeps, so the `Index` owns its entries and
+# may outlive the bytes it was read from.
+#
+# Version 2 and 3 pad every entry with NULs to a multiple of eight bytes;
+# version 4 prefix-compresses each path against the previous one. Both are
+# written back byte-for-byte. `TREE` and `REUC` are parsed; any other
+# upper-case (optional) extension is preserved exactly and an unknown
+# lower-case one is refused, as git does.
+
+import cryptosec.sha1 { sha1_plain }
+import cryptosec.sha256 { Sha256 }
+import lib.index_ext { CacheTree, ResolveUndo, parse_cache_tree, parse_resolve_undo }
+import lib.index_io
+import lib.index_path { validate_path }
+import lib.object.id { HashKind, ObjectId }
+import ritzlib.cmp { Ordering, cmp_i64 }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.ptr { ptr_read }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_strview }
+import ritzlib.string { String, string_from, string_from_bytes, string_new, string_with_cap }
+import ritzlib.strview { StrView }
+
+# The bits of an entry's 16-bit flags word.
+const ASSUME_VALID_BIT: u16 = 0x8000
+const EXTENDED_BIT: u16 = 0x4000
+const STAGE_SHIFT: u16 = 12
+const STAGE_MASK: u16 = 0x3
+const NAME_LEN_MASK: u16 = 0x0FFF
+const NAME_LEN_MAX: i64 = 0xFFF
+const EXT_FLAGS_MASK: u16 = 0x6000
+const EXT_UNKNOWN_MASK: u16 = 0xFFFF - EXT_FLAGS_MASK
+
+# The bits of the extended flags word, for a version 3 or 4 entry.
+const SKIP_WORKTREE_BIT: u16 = 0x4000
+const INTENT_TO_ADD_BIT: u16 = 0x2000
+
+const ALIGN_BYTES: i64 = 8
+const U32_MAX_I64: i64 = 4294967295
+
+# The stat cache git records for one path. Times are seconds and nanoseconds,
+# truncated to 32 bits by the format.
+pub struct Stat
+    ctime_s: u32
+    ctime_ns: u32
+    mtime_s: u32
+    mtime_ns: u32
+    dev: u32
+    ino: u32
+    mode: u32
+    uid: u32
+    gid: u32
+    size: u32
+
+impl Stat
+    # The all-zero stat, for an entry built without one.
+    pub fn zero() -> Stat
+        Stat {
+            ctime_s: 0,
+            ctime_ns: 0,
+            mtime_s: 0,
+            mtime_ns: 0,
+            dev: 0,
+            ino: 0,
+            mode: 0,
+            uid: 0,
+            gid: 0,
+            size: 0
+        }
+
+# One index entry: its stat cache, object ID, stage and path.
+pub struct IndexEntry
+    stat: Stat
+    id: ObjectId
+    stage: u8                 # 0 for a normal entry, 1-3 for a merge stage
+    assume_valid: bool
+    skip_worktree: bool
+    intent_to_add: bool
+    path: String              # the path relative to the worktree root
+
+# An entry with a zero stat cache, no flags and stage 0.
+pub fn index_entry_new(path: StrView, id: ObjectId, mode: u32) -> IndexEntry
+    var stat: Stat = Stat.zero()
+    stat.mode = mode
+    IndexEntry {
+        stat: stat,
+        id: id,
+        stage: 0,
+        assume_valid: false,
+        skip_worktree: false,
+        intent_to_add: false,
+        path: string_from(path)
+    }
+
+# One extension: its four-byte signature and its payload, byte for byte.
+pub struct IndexExtension
+    signature: [4]u8
+    data: Vec<u8>
+
+# A parsed `.git/index`.
+pub struct Index
+    version: u32
+    kind: HashKind
+    entries: Vec<IndexEntry>
+    extensions: Vec<IndexExtension>
+
+# An empty index of `version` and hash kind. `version` must be 2, 3 or 4;
+# `to_bytes` refuses anything else.
+pub fn index_new(version: u32, kind: HashKind) -> Index
+    Index {
+        version: version,
+        kind: kind,
+        entries: vec_new<IndexEntry>(),
+        extensions: vec_new<IndexExtension>()
+    }
+
+# The Vec's buffer is freed by its Drop, but not its elements. Each element
+# is moved out and dropped here exactly once, and the logical length goes to
+# zero, so the Vec's own Drop then frees only the buffer.
+impl Drop for Index
+    fn drop(self: @&Index)
+        let base: *IndexEntry = self.entries.as_ptr()
+        let n: i64 = self.entries.len()
+        self.entries.len = 0
+        for i in 0..n
+            let entry: IndexEntry = ptr_read<IndexEntry>(base + i)
+        let xbase: *IndexExtension = self.extensions.as_ptr()
+        let xn: i64 = self.extensions.len()
+        self.extensions.len = 0
+        for i in 0..xn
+            let ext: IndexExtension = ptr_read<IndexExtension>(xbase + i)
+
+impl Index
+    # Parse an index. `kind` is the repository's object format; the trailing
+    # checksum and every object ID are read at that length.
+    pub fn parse(bytes: [u8], kind: HashKind) -> Result<Index, IndexError>
+        if bytes.len > MAX_INDEX_BYTES
+            return Err(IndexError.IndexTooLarge(bytes.len))
+        let hash_len: i64 = kind.raw_len()
+        if bytes.len < 12 + hash_len
+            return Err(IndexError.Truncated)
+        let body_len: i64 = bytes.len - hash_len
+        let body: [u8] = bytes[0..body_len]
+        let trailer: [u8] = bytes[body_len..bytes.len]
+        var cur: Cursor = Cursor.new(body)
+        let signature: [4]u8 = cur.four()?
+        if not signature_is(signature, DIRC_SIGNATURE)
+            return Err(IndexError.BadSignature)
+        let version: u32 = cur.u32_be()?
+        if version < 2 or version > 4
+            return Err(IndexError.UnsupportedVersion(version))
+        if not checksum_ok(body, trailer, kind)
+            return Err(IndexError.ChecksumMismatch)
+        let count_field: u32 = cur.u32_be()?
+        let count: i64 = count_field as i64
+        if count > MAX_ENTRIES
+            return Err(IndexError.CountTooLarge(count_field))
+        let left: i64 = body_len - cur.at()
+        if count > left / MIN_ENTRY_BYTES
+            return Err(IndexError.CountTooLarge(count_field))
+        var index: Index = index_new(version, kind)
+        parse_entries(@&cur, version, kind, count, @&index)?
+        parse_extensions(@&cur, kind, @&index)?
+        Ok(index)
+
+    # The index version (2, 3 or 4).
+    pub fn version(self: @Index) -> u32
+        self.version
+
+    # The hash kind the entries and checksum are written with.
+    pub fn hash_kind(self: @Index) -> HashKind
+        self.kind
+
+    # The number of entries.
+    pub fn entry_count(self: @Index) -> i64
+        self.entries.len()
+
+    # The entry at `i`, or None past either end.
+    pub fn entry(self: @Index, i: i64) -> Option<@IndexEntry>
+        if i < 0 or i >= self.entries.len()
+            return None
+        Some(@self.entries[i])
+
+    # The number of extensions, in file order.
+    pub fn extension_count(self: @Index) -> i64
+        self.extensions.len()
+
+    # The extension at `i`, or None past either end.
+    pub fn extension(self: @Index, i: i64) -> Option<@IndexExtension>
+        if i < 0 or i >= self.extensions.len()
+            return None
+        Some(@self.extensions[i])
+
+    # Append an entry. `to_bytes` refuses an index whose entries are not
+    # strictly sorted by path then stage.
+    pub fn add(self: @&Index, entry: IndexEntry)
+        self.entries.push(entry)
+
+    # Append an extension whose payload is copied from `data`.
+    pub fn add_extension(self: @&Index, signature: [4]u8, data: [u8])
+        var payload: Vec<u8> = vec_new<u8>()
+        payload.push_span(data)
+        self.extensions.push(IndexExtension { signature: signature, data: payload })
+
+    # The serialized index, checksum included, or why it cannot be written.
+    pub fn to_bytes(self: @Index) -> Result<Vec<u8>, IndexError>
+        if self.version < 2 or self.version > 4
+            return Err(IndexError.UnsupportedVersion(self.version))
+        if self.entries.len() > MAX_ENTRIES
+            return Err(IndexError.CountTooLarge(self.entries.len() as u32))
+        var out: Vec<u8> = vec_new<u8>()
+        write_header(@&out, self.version, self.entries.len())
+        for i in 0..self.entries.len()
+            let entry: @IndexEntry = @self.entries[i]
+            if i > 0
+                match compare_entries(@self.entries[i - 1], entry)
+                    Ordering.Less => pass
+                    Ordering.Equal => return Err(IndexError.Unordered)
+                    Ordering.Greater => return Err(IndexError.Unordered)
+            if entry.id.kind() != self.kind
+                return Err(IndexError.HashMismatch)
+            if not validate_path(entry.path.as_view())
+                return Err(IndexError.BadPath)
+            let extended: bool = entry.skip_worktree or entry.intent_to_add
+            if extended and self.version == 2
+                return Err(IndexError.ExtendedInV2)
+            let previous: StrView = if i > 0 then self.entries[i - 1].path.as_view() else ""
+            write_entry(@&out, entry, self.version, previous)
+        write_extensions(@&out, self)?
+        append_checksum(@&out, self.kind)
+        Ok(out)
+
+    # The parsed `TREE` extension, or None when the index has none. The tree
+    # borrows this index and must not outlive it.
+    pub fn cache_tree(self: @Index) -> Result<Option<CacheTree>, IndexError>
+        for i in 0..self.extensions.len()
+            let ext: @IndexExtension = @self.extensions[i]
+            if signature_is(ext.signature, TREE_SIGNATURE)
+                let data: [u8] = span_from_strview(ext.data.as_view())
+                return Ok(Some(parse_cache_tree(data, self.kind, ext.signature)?))
+        Ok(None)
+
+    # The parsed `REUC` extension, or None when the index has none. The
+    # records borrow this index and must not outlive it.
+    pub fn resolve_undo(self: @Index) -> Result<Option<ResolveUndo>, IndexError>
+        for i in 0..self.extensions.len()
+            let ext: @IndexExtension = @self.extensions[i]
+            if signature_is(ext.signature, REUC_SIGNATURE)
+                let data: [u8] = span_from_strview(ext.data.as_view())
+                return Ok(Some(parse_resolve_undo(data, self.kind, ext.signature)?))
+        Ok(None)
+
+# The boolean state read from an entry's flags words.
+struct EntryFlags
+    assume_valid: bool
+    stage: u8
+    skip_worktree: bool
+    intent_to_add: bool
+
+# Read `count` entries, each strictly after the one before it.
+fn parse_entries(
+    cur: @&Cursor,
+    version: u32,
+    kind: HashKind,
+    count: i64,
+    index: @&Index
+) -> Result<(), IndexError>
+    for i in 0..count
+        var previous: StrView = ""
+        if i > 0
+            previous = index.entries[i - 1].path.as_view()
+        let entry: IndexEntry = parse_entry(cur, version, kind, previous)?
+        if i > 0
+            match compare_entries(@index.entries[i - 1], @entry)
+                Ordering.Less => pass
+                Ordering.Equal => return Err(IndexError.Unordered)
+                Ordering.Greater => return Err(IndexError.Unordered)
+        index.entries.push(entry)
+    Ok(())
+
+# Read extensions until the body is exhausted. A known one must parse; an
+# unknown upper-case one is kept; an unknown lower-case one is refused.
+fn parse_extensions(cur: @&Cursor, kind: HashKind, index: @&Index) -> Result<(), IndexError>
+    while cur.remaining() > 0
+        if cur.remaining() < 8
+            return Err(IndexError.Truncated)
+        let signature: [4]u8 = cur.four()?
+        let size_field: u32 = cur.u32_be()?
+        let size: i64 = size_field as i64
+        if size > MAX_EXTENSION_BYTES
+            return Err(IndexError.ExtensionTooLarge(size_field))
+        if size > cur.remaining()
+            return Err(IndexError.Truncated)
+        let data: [u8] = cur.take(size)?
+        validate_extension(signature, data, kind)?
+        var payload: Vec<u8> = vec_new<u8>()
+        payload.push_span(data)
+        index.extensions.push(IndexExtension { signature: signature, data: payload })
+    Ok(())
+
+# Check an extension git would read: a known one must parse, an unknown
+# upper-case one is allowed, and an unknown lower-case one is refused.
+fn validate_extension(signature: [4]u8, data: [u8], kind: HashKind) -> Result<(), IndexError>
+    if signature_is(signature, TREE_SIGNATURE)
+        parse_cache_tree(data, kind, signature)?
+        return Ok(())
+    if signature_is(signature, REUC_SIGNATURE)
+        parse_resolve_undo(data, kind, signature)?
+        return Ok(())
+    if is_optional_signature(signature)
+        return Ok(())
+    Err(IndexError.UnknownRequiredExtension(signature))
+
+# Parse one entry at the cursor. `previous` is the entry before it, which
+# version 4 prefix-compresses against.
+fn parse_entry(
+    cur: @&Cursor,
+    version: u32,
+    kind: HashKind,
+    previous: StrView
+) -> Result<IndexEntry, IndexError>
+    let start: i64 = cur.at()
+    let stat: Stat = read_stat(cur)?
+    let id: ObjectId = cur.object_id(kind)?
+    let flags: u16 = cur.u16_be()?
+    let state: EntryFlags = read_flags(cur, version, flags)?
+    let hint: i64 = (flags & NAME_LEN_MASK) as i64
+    let path: String = read_path(cur, version, hint, start, previous)?
+    if not validate_path(path.as_view())
+        return Err(IndexError.BadPath)
+    Ok(IndexEntry {
+        stat: stat,
+        id: id,
+        stage: state.stage,
+        assume_valid: state.assume_valid,
+        skip_worktree: state.skip_worktree,
+        intent_to_add: state.intent_to_add,
+        path: path
+    })
+
+# Read the ten stat words.
+fn read_stat(cur: @&Cursor) -> Result<Stat, IndexError>
+    let ctime_s: u32 = cur.u32_be()?
+    let ctime_ns: u32 = cur.u32_be()?
+    let mtime_s: u32 = cur.u32_be()?
+    let mtime_ns: u32 = cur.u32_be()?
+    let dev: u32 = cur.u32_be()?
+    let ino: u32 = cur.u32_be()?
+    let mode: u32 = cur.u32_be()?
+    let uid: u32 = cur.u32_be()?
+    let gid: u32 = cur.u32_be()?
+    let size: u32 = cur.u32_be()?
+    Ok(Stat {
+        ctime_s: ctime_s,
+        ctime_ns: ctime_ns,
+        mtime_s: mtime_s,
+        mtime_ns: mtime_ns,
+        dev: dev,
+        ino: ino,
+        mode: mode,
+        uid: uid,
+        gid: gid,
+        size: size
+    })
+
+# Read an entry's flags and its extended word when it has one.
+fn read_flags(cur: @&Cursor, version: u32, flags: u16) -> Result<EntryFlags, IndexError>
+    let assume_valid: bool = (flags & ASSUME_VALID_BIT) != 0
+    let extended: bool = (flags & EXTENDED_BIT) != 0
+    if extended and version == 2
+        return Err(IndexError.ExtendedInV2)
+    let stage: u8 = (((flags >> STAGE_SHIFT) & STAGE_MASK) as u8)
+    var skip_worktree: bool = false
+    var intent_to_add: bool = false
+    if extended
+        let ext_flags: u16 = cur.u16_be()?
+        if (ext_flags & EXT_UNKNOWN_MASK) != 0
+            return Err(IndexError.BadExtendedFlags(ext_flags))
+        skip_worktree = (ext_flags & SKIP_WORKTREE_BIT) != 0
+        intent_to_add = (ext_flags & INTENT_TO_ADD_BIT) != 0
+    Ok(EntryFlags {
+        assume_valid: assume_valid,
+        stage: stage,
+        skip_worktree: skip_worktree,
+        intent_to_add: intent_to_add
+    })
+
+# Read an entry's path, including the version 2/3 padding to an eight-byte
+# boundary. `start` is the entry's first byte and `hint` its flags' length.
+fn read_path(
+    cur: @&Cursor,
+    version: u32,
+    hint: i64,
+    start: i64,
+    previous: StrView
+) -> Result<String, IndexError>
+    if version == 4
+        let strip: i64 = cur.varint()?
+        if strip > previous.len
+            return Err(IndexError.BadPath)
+        let suffix: [u8] = cur.cstring(MAX_PATH_BYTES)?
+        let keep: i64 = previous.len - strip
+        var path: String = string_with_cap(keep + suffix.len)
+        for i in 0..keep
+            path.push(previous.get(i))
+        for b in suffix
+            path.push(b)
+        return Ok(path)
+    var path: String = string_new()
+    if hint < NAME_LEN_MAX
+        let raw: [u8] = cur.take(hint)?
+        let terminator: u8 = cur.byte()?
+        if terminator != 0
+            return Err(IndexError.Truncated)
+        path = string_from_bytes(raw)
+    else
+        let raw: [u8] = cur.cstring(MAX_PATH_BYTES)?
+        path = string_from_bytes(raw)
+    let used: i64 = cur.at() - start
+    let remainder: i64 = used % ALIGN_BYTES
+    if remainder != 0
+        cur.take(ALIGN_BYTES - remainder)?
+    Ok(path)
+
+# Write the DIRC header: signature, version and entry count.
+fn write_header(out: @&Vec<u8>, version: u32, count: i64)
+    push_u32_be(out, DIRC_SIGNATURE)
+    push_u32_be(out, version)
+    push_u32_be(out, count as u32)
+
+# Write one entry, in the entry layout of `version`. `previous` is the
+# full path before it, which version 4 prefix-compresses against.
+fn write_entry(out: @&Vec<u8>, entry: @IndexEntry, version: u32, previous: StrView)
+    let start: i64 = out.len()
+    write_stat(out, entry.stat)
+    entry.id.write_raw(out)
+    let extended: bool = entry.skip_worktree or entry.intent_to_add
+    var flags: u16 = 0
+    if entry.assume_valid
+        flags = flags | ASSUME_VALID_BIT
+    if extended
+        flags = flags | EXTENDED_BIT
+    flags = flags | (((entry.stage as u16) & STAGE_MASK) << STAGE_SHIFT)
+    let path: StrView = entry.path.as_view()
+    if path.len < NAME_LEN_MAX
+        flags = flags | (path.len as u16)
+    else
+        flags = flags | NAME_LEN_MASK
+    push_u16_be(out, flags)
+    if extended
+        var ext_flags: u16 = 0
+        if entry.skip_worktree
+            ext_flags = ext_flags | SKIP_WORKTREE_BIT
+        if entry.intent_to_add
+            ext_flags = ext_flags | INTENT_TO_ADD_BIT
+        push_u16_be(out, ext_flags)
+    if version == 4
+        let common: i64 = common_prefix(previous, path)
+        push_varint(out, previous.len - common)
+        for i in common..path.len
+            out.push(path.get(i))
+        out.push(0)
+    else
+        for i in 0..path.len
+            out.push(path.get(i))
+        out.push(0)
+        let used: i64 = out.len() - start
+        let remainder: i64 = used % ALIGN_BYTES
+        if remainder != 0
+            for _ in 0..(ALIGN_BYTES - remainder)
+                out.push(0)
+
+# Write the ten stat words, big-endian.
+fn write_stat(out: @&Vec<u8>, stat: Stat)
+    push_u32_be(out, stat.ctime_s)
+    push_u32_be(out, stat.ctime_ns)
+    push_u32_be(out, stat.mtime_s)
+    push_u32_be(out, stat.mtime_ns)
+    push_u32_be(out, stat.dev)
+    push_u32_be(out, stat.ino)
+    push_u32_be(out, stat.mode)
+    push_u32_be(out, stat.uid)
+    push_u32_be(out, stat.gid)
+    push_u32_be(out, stat.size)
+
+# Validate and write every extension.
+fn write_extensions(out: @&Vec<u8>, index: @Index) -> Result<(), IndexError>
+    for i in 0..index.extensions.len()
+        let ext: @IndexExtension = @index.extensions[i]
+        let size: i64 = ext.data.len()
+        if size > MAX_EXTENSION_BYTES or size > U32_MAX_I64
+            return Err(IndexError.ExtensionTooLarge(size as u32))
+        let data: [u8] = span_from_strview(ext.data.as_view())
+        validate_extension(ext.signature, data, index.kind)?
+        push_u32_be(out, signature_value(ext.signature))
+        push_u32_be(out, size as u32)
+        for b in data
+            out.push(b)
+    Ok(())
+
+# Compare two entries by path, then stage.
+fn compare_entries(a: @IndexEntry, b: @IndexEntry) -> Ordering
+    let by_path: Ordering = a.path.as_view().cmp(b.path.as_view())
+    match by_path
+        Ordering.Less => Ordering.Less
+        Ordering.Equal => cmp_i64(a.stage as i64, b.stage as i64)
+        Ordering.Greater => Ordering.Greater
+
+# The length of the shared prefix of `a` and `b`.
+fn common_prefix(a: StrView, b: StrView) -> i64
+    var limit: i64 = a.len
+    if b.len < limit
+        limit = b.len
+    for i in 0..limit
+        if a.get(i) != b.get(i)
+            return i
+    limit
+
+# True when `trailer` is the hash of `body` under `kind`.
+fn checksum_ok(body: [u8], trailer: [u8], kind: HashKind) -> bool
+    match kind
+        Sha1 =>
+            let digest: [20]u8 = sha1_plain(body)
+            for i in 0..20
+                if digest[i] != trailer[i]
+                    return false
+            true
+        Sha256 =>
+            var hasher: Sha256 = Sha256.new()
+            hasher.update(body)
+            let digest: [32]u8 = hasher.finish()
+            for i in 0..32
+                if digest[i] != trailer[i]
+                    return false
+            true
+
+# Append the checksum of everything written so far.
+fn append_checksum(out: @&Vec<u8>, kind: HashKind)
+    match kind
+        Sha1 =>
+            let digest: [20]u8 = sha1_plain(span_from_strview(out.as_view()))
+            for i in 0..20
+                out.push(digest[i])
+        Sha256 =>
+            var hasher: Sha256 = Sha256.new()
+            hasher.update(span_from_strview(out.as_view()))
+            let digest: [32]u8 = hasher.finish()
+            for i in 0..32
+                out.push(digest[i])

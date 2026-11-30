@@ -1,0 +1,248 @@
+# index_io: the bounded byte cursor and shared errors of the index codec.
+#
+# Every length in `.git/index` is read through `Cursor`, which refuses an
+# access that does not lie inside the file before it happens. The layer above
+# turns the bytes into entries; this layer only moves the cursor and names a
+# failure.
+
+import lib.object.id { HashKind, ObjectId }
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_with_cap }
+import ritzlib.strview { StrView }
+
+# The four signature bytes as one big-endian integer: "DIRC" is 0x44495243.
+pub const DIRC_SIGNATURE: u32 = 0x44495243
+pub const TREE_SIGNATURE: u32 = 0x54524545
+pub const REUC_SIGNATURE: u32 = 0x52455543
+
+# Bounds. A count or length from the file is a request to allocate or loop;
+# each is checked against one of these (and against what is left) first.
+pub const MAX_INDEX_BYTES: i64 = 536870912        # 512 MiB, a whole index
+pub const MAX_ENTRIES: i64 = 4194304              # 4 Mi, every entry by name
+pub const MAX_PATH_BYTES: i64 = 4096              # one entry's path
+pub const MAX_EXTENSION_BYTES: i64 = 268435456    # 256 MiB, one payload
+pub const MIN_ENTRY_BYTES: i64 = 64               # the smallest entry any version writes
+
+# The largest value a varint may hold before its next shift could overflow.
+const MAX_VARINT_BEFORE_SHIFT: i64 = 72057594037927935
+
+# The largest u32, as an i64, for range tests before a narrowing cast.
+const U32_MAX_I64: i64 = 4294967295
+
+# Why an index did not parse or could not be written.
+pub enum IndexError
+    Truncated                      # a read ran past the file or a payload
+    BadSignature                   # the first four bytes are not "DIRC"
+    UnsupportedVersion(u32)        # a DIRC version other than 2, 3 or 4
+    ChecksumMismatch               # the trailing hash does not cover the body
+    IndexTooLarge(i64)             # the file itself is over MAX_INDEX_BYTES
+    CountTooLarge(u32)             # the header count exceeds the file or MAX_ENTRIES
+    ExtensionTooLarge(u32)         # one extension payload is over MAX_EXTENSION_BYTES
+    UnknownRequiredExtension([4]u8)  # a lower-case signature git may not ignore
+    BadExtension([4]u8)            # a known extension whose payload is malformed
+    BadExtendedFlags(u16)          # bits the format does not define
+    BadPath                        # empty, absolute, or a "."/".."/".git" component
+    PathTooLong(i64)               # a path with no NUL inside MAX_PATH_BYTES
+    BadVarint                      # a prefix-length varint that overflows i64
+    Unordered                      # entries not strictly sorted by path, then stage
+    ExtendedInV2                   # version 2 cannot carry extended flags
+    HashMismatch                   # an entry's ID kind differs from the index's
+
+impl IndexError
+    # One sentence naming the failure, for a caller's fatal message.
+    pub fn describe(self: IndexError) -> String
+        var out: String = string_with_cap(72)
+        match self
+            Truncated => format_into(@&out, "the index is truncated")
+            BadSignature => format_into(@&out, "the index signature is not DIRC")
+            UnsupportedVersion(v) => format_into(@&out, "index version {v} is not 2, 3 or 4")
+            ChecksumMismatch => format_into(@&out, "the index checksum does not match")
+            IndexTooLarge(n) => format_into(@&out, "the index is {n} bytes, over the cap")
+            CountTooLarge(n) => format_into(@&out, "the header claims {n} entries")
+            ExtensionTooLarge(n) => format_into(@&out, "an extension is {n} bytes")
+            UnknownRequiredExtension(sig) =>
+                let name: String = signature_text(sig)
+                format_into(@&out, "unknown required index extension `{name.as_view()}`")
+            BadExtension(sig) =>
+                let name: String = signature_text(sig)
+                format_into(@&out, "malformed `{name.as_view()}` index extension")
+            BadExtendedFlags(bits) => format_into(@&out, "unknown extended index flags {bits}")
+            BadPath => format_into(@&out, "an index path is unsafe or empty")
+            PathTooLong(n) => format_into(@&out, "an index path has no NUL within {n} bytes")
+            BadVarint => format_into(@&out, "an index prefix length overflows")
+            Unordered => format_into(@&out, "index entries are not sorted by path then stage")
+            ExtendedInV2 => format_into(@&out, "a version 2 index entry has extended flags")
+            HashMismatch => format_into(@&out, "an index entry's object id has the wrong hash kind")
+        out
+
+# The four signature bytes as one big-endian integer.
+pub fn signature_value(sig: [4]u8) -> u32
+    let high: u32 = ((sig[0] as u32) << 24) | ((sig[1] as u32) << 16)
+    let low: u32 = ((sig[2] as u32) << 8) | (sig[3] as u32)
+    high | low
+
+# True when `sig` is the signature `want` (its four bytes big-endian).
+pub fn signature_is(sig: [4]u8, want: u32) -> bool
+    signature_value(sig) == want
+
+# True for an optional extension: git ignores one whose first byte is A-Z.
+pub fn is_optional_signature(sig: [4]u8) -> bool
+    sig[0] >= 'A' and sig[0] <= 'Z'
+
+# The signature bytes as text, for a message.
+fn signature_text(sig: [4]u8) -> String
+    var out: String = string_with_cap(4)
+    for i in 0..4
+        out.push(sig[i])
+    out
+
+# A cursor over a byte run. `at` is always in 0..data.len.
+pub struct Cursor
+    data: [u8]
+    at: i64
+
+impl Cursor
+    # A cursor at the start of `data`.
+    pub fn new(data: [u8]) -> Cursor
+        Cursor { data: data, at: 0 }
+
+    # The offset of the next byte.
+    pub fn at(self: @Cursor) -> i64
+        self.at
+
+    # The bytes left after the cursor.
+    pub fn remaining(self: @Cursor) -> i64
+        self.data.len - self.at
+
+    # The next `n` bytes, without consuming them once `n` leaves the run.
+    pub fn take(self: @&Cursor, n: i64) -> Result<[u8], IndexError>
+        if n < 0 or n > self.remaining()
+            return Err(IndexError.Truncated)
+        let out: [u8] = self.data[self.at..(self.at + n)]
+        self.at = self.at + n
+        Ok(out)
+
+    # The next byte.
+    pub fn byte(self: @&Cursor) -> Result<u8, IndexError>
+        if self.remaining() < 1
+            return Err(IndexError.Truncated)
+        let b: u8 = self.data[self.at]
+        self.at = self.at + 1
+        Ok(b)
+
+    # The next four bytes, as a signature.
+    pub fn four(self: @&Cursor) -> Result<[4]u8, IndexError>
+        let raw = self.take(4)?
+        var out: [4]u8 = [0; 4]
+        for i in 0..4
+            out[i] = raw[i]
+        Ok(out)
+
+    # The next two bytes as a big-endian unsigned integer.
+    pub fn u16_be(self: @&Cursor) -> Result<u16, IndexError>
+        if self.remaining() < 2
+            return Err(IndexError.Truncated)
+        let hi: u16 = self.data[self.at] as u16
+        let lo: u16 = self.data[self.at + 1] as u16
+        self.at = self.at + 2
+        Ok((hi << 8) | lo)
+
+    # The next four bytes as a big-endian unsigned integer.
+    pub fn u32_be(self: @&Cursor) -> Result<u32, IndexError>
+        if self.remaining() < 4
+            return Err(IndexError.Truncated)
+        let b0: u32 = self.data[self.at] as u32
+        let b1: u32 = self.data[self.at + 1] as u32
+        let b2: u32 = self.data[self.at + 2] as u32
+        let b3: u32 = self.data[self.at + 3] as u32
+        self.at = self.at + 4
+        Ok((b0 << 24) | (b1 << 16) | (b2 << 8) | b3)
+
+    # The bytes up to and including `stop`, which is consumed and excluded
+    # from the result. `too_long` is returned when `stop` is absent inside
+    # `max_len`; a run that ends first is Truncated.
+    pub fn until(
+        self: @&Cursor,
+        stop: u8,
+        max_len: i64,
+        too_long: IndexError
+    ) -> Result<[u8], IndexError>
+        var n: i64 = 0
+        while n < max_len
+            if self.at + n >= self.data.len
+                return Err(IndexError.Truncated)
+            if self.data[self.at + n] == stop
+                let out: [u8] = self.data[self.at..(self.at + n)]
+                self.at = self.at + n + 1
+                return Ok(out)
+            n = n + 1
+        if self.at + n >= self.data.len
+            return Err(IndexError.Truncated)
+        Err(too_long)
+
+    # The bytes of a NUL-terminated field, up to MAX_PATH_BYTES long at most.
+    pub fn cstring(self: @&Cursor, max_len: i64) -> Result<[u8], IndexError>
+        self.until(0, max_len, IndexError.PathTooLong(max_len))
+
+    # Git's offset varint: the prefix-strip length of an entry in version 4.
+    pub fn varint(self: @&Cursor) -> Result<i64, IndexError>
+        var c: u8 = self.byte()?
+        var value: i64 = (c & 0x7f) as i64
+        while (c & 0x80) != 0
+            value = value + 1
+            if value > MAX_VARINT_BEFORE_SHIFT
+                return Err(IndexError.BadVarint)
+            c = self.byte()?
+            value = (value << 7) + ((c & 0x7f) as i64)
+        Ok(value)
+
+    # The object ID of `kind` spelled by the next raw bytes. A short read is
+    # Truncated; the caller has already bounded the length.
+    pub fn object_id(self: @&Cursor, kind: HashKind) -> Result<ObjectId, IndexError>
+        let raw = self.take(kind.raw_len())?
+        match ObjectId.from_raw(kind, raw)
+            Ok(id) => Ok(id)
+            Err(_) => Err(IndexError.Truncated)
+
+# The value of `text` read as octal, or None for an empty, over-long or
+# non-octal field. Bounded so a hostile length cannot overflow the accumulator.
+pub fn parse_octal(text: StrView) -> Option<u32>
+    if text.len == 0 or text.len > 12
+        return None
+    var value: i64 = 0
+    for b in text
+        if b < '0' or b > '7'
+            return None
+        value = value * 8 + ((b - '0') as i64)
+    if value > U32_MAX_I64
+        return None
+    Some(value as u32)
+
+# Append `v` as two big-endian bytes.
+pub fn push_u16_be(out: @&Vec<u8>, v: u16)
+    out.push(((v >> 8) & 0xff) as u8)
+    out.push((v & 0xff) as u8)
+
+# Append `v` as four big-endian bytes.
+pub fn push_u32_be(out: @&Vec<u8>, v: u32)
+    out.push(((v >> 24) & 0xff) as u8)
+    out.push(((v >> 16) & 0xff) as u8)
+    out.push(((v >> 8) & 0xff) as u8)
+    out.push((v & 0xff) as u8)
+
+# Append `value` in git's offset-varint form. `value` must not be negative.
+pub fn push_varint(out: @&Vec<u8>, value: i64)
+    var buf: [16]u8 = [0; 16]
+    var pos: i64 = 15
+    var v: i64 = value
+    buf[pos] = (v & 0x7f) as u8
+    v = v >> 7
+    while v != 0
+        v = v - 1
+        pos = pos - 1
+        buf[pos] = (0x80 | ((v & 0x7f) as u8)) as u8
+        v = v >> 7
+    for i in pos..16
+        out.push(buf[i])
