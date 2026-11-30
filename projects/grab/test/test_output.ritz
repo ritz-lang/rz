@@ -1,15 +1,19 @@
-# test/test_output.ritz - where a body goes, and writing it to a file.
+# test/test_output.ritz - where a body goes, how -O/-J name the file, and
+# the text of the download meter.
 
 import ritzlib.fs { read_file, unlink }
 import ritzlib.gvec { vec_new }
 import ritzlib.option { Option }
-import ritzlib.string { String }
+import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.testlib { sandbox_path }
 import ritzlib.url { Url }
 
 import lib.options { Header, Options, Output, UsageError }
-import lib.output { Destination, destination }
+import lib.output {
+    Destination, content_disposition_name, destination, meter_enabled,
+    render_progress, sanitise_name,
+}
 
 [[test_helper]]
 fn url_of(text: StrView) -> Url
@@ -26,13 +30,14 @@ fn default_opts() -> Options
         headers: vec_new<Header>(), head: false, silent: false,
         verbose: false, compressed: false, fail_on_status: false,
         max_time_ms: None, max_redirects: 10,
+        retry: 0, retry_delay_ms: None, retry_max_time_ms: None,
     }
 
 [[test]]
 fn test_destination_defaults_to_stdout() -> i32
     let opts = default_opts()
     let url = url_of("http://127.0.0.1/a")
-    match destination(@opts, @url)
+    match destination(@opts, @url, None)
         Ok(place) =>
             match place
                 Destination.Stdout => pass
@@ -49,7 +54,7 @@ fn test_destination_takes_the_o_path() -> i32
     var opts = default_opts()
     opts.output = Output.Path("out.bin")
     let url = url_of("http://127.0.0.1/a")
-    match destination(@opts, @url)
+    match destination(@opts, @url, None)
         Ok(place) =>
             match place
                 Destination.File(path) =>
@@ -68,7 +73,7 @@ fn test_destination_derives_the_O_name() -> i32
     var opts = default_opts()
     opts.output = Output.FromUrl
     let url = url_of("http://127.0.0.1/a/b.txt")
-    match destination(@opts, @url)
+    match destination(@opts, @url, None)
         Ok(place) =>
             match place
                 Destination.File(path) =>
@@ -83,11 +88,31 @@ fn test_destination_derives_the_O_name() -> i32
     0
 
 [[test]]
+fn test_destination_prefers_the_header_name_for_O() -> i32
+    var opts = default_opts()
+    opts.output = Output.FromUrl
+    let url = url_of("http://127.0.0.1/download")
+    let header: StrView = "attachment; filename=\"report.csv\""
+    match destination(@opts, @url, Some(header))
+        Ok(place) =>
+            match place
+                Destination.File(path) =>
+                    assert path.eq("report.csv"), "the header's name beats the URL"
+                    pass
+                Destination.Stdout =>
+                    assert false, "-O is a file"
+                    pass
+        Err(_) =>
+            assert false, "the header names a destination"
+            pass
+    0
+
+[[test]]
 fn test_destination_O_without_a_name_is_refused() -> i32
     var opts = default_opts()
     opts.output = Output.FromUrl
     let url = url_of("http://127.0.0.1/")
-    match destination(@opts, @url)
+    match destination(@opts, @url, None)
         Ok(_) =>
             assert false, "/ has no file name for -O"
             pass
@@ -97,6 +122,135 @@ fn test_destination_O_without_a_name_is_refused() -> i32
                 _ =>
                     assert false, "the error names the missing file name"
                     pass
+    0
+
+[[test]]
+fn test_destination_J_requires_the_header() -> i32
+    var opts = default_opts()
+    opts.output = Output.FromHeader
+    let url = url_of("http://127.0.0.1/picture.png")
+    match destination(@opts, @url, None)
+        Ok(_) =>
+            assert false, "-J without Content-Disposition is refused"
+            pass
+        Err(why) =>
+            match why
+                NoOutputName => pass
+                _ =>
+                    assert false, "-J says the header had no name"
+                    pass
+    0
+
+[[test]]
+fn test_destination_refuses_a_traversal_name() -> i32
+    var opts = default_opts()
+    opts.output = Output.FromHeader
+    let url = url_of("http://127.0.0.1/x")
+    let header: StrView = "attachment; filename=\"../escape\""
+    match destination(@opts, @url, Some(header))
+        Ok(_) =>
+            assert false, "a name with a separator is refused"
+            pass
+        Err(why) =>
+            match why
+                UnsafeOutputName(name) =>
+                    assert name.eq("../escape"), "the refused name is reported"
+                _ =>
+                    assert false, "the error names the unsafe name"
+                    pass
+    0
+
+[[test]]
+fn test_sanitise_name_accepts_a_plain_name() -> i32
+    match sanitise_name("report.txt")
+        Some(name) =>
+            assert name.eq("report.txt"), "the name is kept"
+            pass
+        None =>
+            assert false, "a plain name is safe"
+            pass
+    0
+
+[[test]]
+fn test_sanitise_name_trims_surrounding_space() -> i32
+    match sanitise_name("  a.txt  ")
+        Some(name) =>
+            assert name.eq("a.txt"), "the name is trimmed"
+            pass
+        None =>
+            assert false, "a padded plain name is safe"
+            pass
+    0
+
+[[test]]
+fn test_sanitise_name_refuses_path_separators() -> i32
+    assert sanitise_name("a/b").is_none(), "a forward slash"
+    assert sanitise_name("..\\b").is_none(), "a backslash"
+    0
+
+[[test]]
+fn test_sanitise_name_refuses_a_leading_dot() -> i32
+    assert sanitise_name(".hidden").is_none(), "a hidden name"
+    assert sanitise_name(".").is_none(), "a dot"
+    assert sanitise_name("..").is_none(), "a parent"
+    0
+
+[[test]]
+fn test_sanitise_name_refuses_empty_and_overlong() -> i32
+    assert sanitise_name("   ").is_none(), "blank is empty"
+    var long: String = string_new()
+    for i in 0..201
+        long.push('a')
+    assert sanitise_name(long.as_view()).is_none(), "over the length cap"
+    0
+
+[[test]]
+fn test_content_disposition_reads_a_quoted_name() -> i32
+    let value: StrView = "attachment; filename=\"report.csv\""
+    match content_disposition_name(value)
+        Some(name) =>
+            assert name.eq("report.csv"), "the quoted name"
+            pass
+        None =>
+            assert false, "a quoted filename parses"
+            pass
+    0
+
+[[test]]
+fn test_content_disposition_reads_an_unquoted_name() -> i32
+    let value: StrView = "inline; filename=data.bin; size=3"
+    match content_disposition_name(value)
+        Some(name) =>
+            assert name.eq("data.bin"), "the token name"
+            pass
+        None =>
+            assert false, "an unquoted filename parses"
+            pass
+    0
+
+[[test]]
+fn test_content_disposition_absent_filename_is_none() -> i32
+    let value: StrView = "attachment"
+    assert content_disposition_name(value).is_none(), "no filename parameter"
+    0
+
+[[test]]
+fn test_render_progress_with_a_total() -> i32
+    let line: String = render_progress(50, Some(100), 1000)
+    assert line.eq("50 B / 100 B (50%) 50 B/s eta 1s"), "percent, speed and ETA"
+    0
+
+[[test]]
+fn test_render_progress_without_a_total() -> i32
+    let line: String = render_progress(500, None, 1000)
+    assert line.eq("500 B 500 B/s"), "bytes and speed only"
+    0
+
+[[test]]
+fn test_meter_needs_a_terminal_and_is_silenced() -> i32
+    assert not meter_enabled(false, false), "a non-terminal gets no meter"
+    assert not meter_enabled(true, true), "-q silences even a terminal"
+    assert meter_enabled(false, true), "a terminal gets the meter"
     0
 
 [[test]]

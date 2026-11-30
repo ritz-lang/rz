@@ -9,12 +9,15 @@
 # clean Resolve error, never a crash.
 
 import ritzlib.errno { Errno }
+import ritzlib.fd { fd_stderr }
 import ritzlib.gvec { Vec, vec_new }
+import ritzlib.instant { Instant }
 import ritzlib.io { eprints }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
+import ritzlib.tty { is_terminal }
 import ritzlib.url { Url }
 import ritzlib.net_addr { IpAddr }
 
@@ -25,10 +28,14 @@ import http.stream { Stream, StreamError, TcpStream }
 
 import lib.exit { ExitCode }
 import lib.options { Header, Options }
+import lib.output { meter_enabled, render_progress }
 import lib.protocol {
     decode_content, describe_encoding_error, host_header, redirect_method,
     redirect_status, render_head, request_target,
 }
+
+# How often the meter redraws while a body downloads, in milliseconds.
+const PROGRESS_INTERVAL_MS: i64 = 200
 
 # Why a fetch failed, before a shell exit code is chosen. Every payload is
 # owned, so an error can outlive the text it was made from.
@@ -147,13 +154,33 @@ pub enum Exchange
         status: u16
         head: String               # the response head as it arrived
         body: Vec<u8>              # the body, decoded
+        content_disposition: Option<String>  # the header's value, if any
+        retry_after: Option<String>          # the header's value, if any
 
 # The result of a whole fetch: the last response and the URL it came from.
+# The headers grab acts on after a reply are lifted out here so the retry
+# and output code need not re-parse the head text.
 pub struct Fetched
     status: u16
     head: String
     body: Vec<u8>
     final_url: Url
+    content_disposition: Option<String>
+    retry_after: Option<String>
+
+impl Fetched
+    # The final reply's Content-Disposition value, or None. The view borrows
+    # the fetched reply, so the caller uses it before dropping the result.
+    pub fn dispo_name(self: @Fetched) -> Option<StrView>
+        match self.content_disposition
+            Some(text) => Some(text.as_view())
+            None => None
+
+    # The final reply's Retry-After value, or None.
+    pub fn retry_after_value(self: @Fetched) -> Option<StrView>
+        match self.retry_after
+            Some(text) => Some(text.as_view())
+            None => None
 
 # One request/response over `client`, which it consumes (the connection is
 # one exchange long). `opts.verbose` prints the request and response heads
@@ -187,11 +214,19 @@ pub fn exchange<S: Stream>(
             else
                 Some(String.from(text))
         None => None
+    let content_disposition: Option<String> = owned_header(response.header("content-disposition"))
+    let retry_after: Option<String> = owned_header(response.header("retry-after"))
     if redirect_status(status)
         match location
             Some(target) =>
                 return Ok(Exchange.Redirect { status: status, location: target })
             None => pass
+    let total: Option<i64> = match response.header("content-length")
+        Some(text) => text.parse_i64()
+        None => None
+    let started: Instant = Instant.now()
+    var last_report: i64 = -1
+    var reporting: bool = show_progress(opts)
     var body: Vec<u8> = vec_new<u8>()
     loop
         let n: i64 = match client.read_body(@&body)
@@ -201,6 +236,14 @@ pub fn exchange<S: Stream>(
             break
         if body.len > H1_MAX_DECOMPRESSED_BODY
             return Err(FetchError.TooLarge(H1_MAX_DECOMPRESSED_BODY))
+        if reporting
+            let elapsed: i64 = started.elapsed().as_millis()
+            if last_report < 0 or elapsed - last_report >= PROGRESS_INTERVAL_MS
+                last_report = elapsed
+                eprints("\r")
+                eprints(render_progress(body.len, total, elapsed).as_view())
+    if reporting and last_report >= 0
+        eprints("\n")
     var coding: String = string_new()
     match response.header("content-encoding")
         Some(text) => coding = String.from(text)
@@ -209,7 +252,13 @@ pub fn exchange<S: Stream>(
     let decoded: Vec<u8> = match decode_content(coding_view, body)
         Ok(value) => value
         Err(why) => return Err(FetchError.Decode(describe_encoding_error(why)))
-    Ok(Exchange.Reply { status: status, head: head, body: decoded })
+    Ok(Exchange.Reply {
+        status: status,
+        head: head,
+        body: decoded,
+        content_disposition: content_disposition,
+        retry_after: retry_after,
+    })
 
 # Fetch `url_text`, following redirects up to `opts.max_redirects`. The
 # final response's body is decoded; the URL it came from is in the result.
@@ -241,7 +290,7 @@ pub fn fetch(url_text: StrView, opts: @Options) -> Result<Fetched, FetchError>
                     Err(_) => return Err(FetchError.BadRedirect(location))
                 url = next
                 method = redirect_method(status, method)
-            Exchange.Reply { status, head, body } =>
+            Exchange.Reply { status, head, body, content_disposition, retry_after } =>
                 if opts.fail_on_status and status >= 400
                     return Err(FetchError.HttpStatus(status))
                 return Ok(Fetched {
@@ -249,6 +298,8 @@ pub fn fetch(url_text: StrView, opts: @Options) -> Result<Fetched, FetchError>
                     head: head,
                     body: body,
                     final_url: url,
+                    content_disposition: content_disposition,
+                    retry_after: retry_after,
                 })
 
 # The connect address for `url`: an IPv4 literal, or the error that says why
@@ -350,3 +401,14 @@ fn errno_timed_out(e: Errno) -> bool
         Errno.TimedOut => true
         Errno.Again => true
         _ => false
+
+# A header's value, owned so it outlives the response it was read from.
+fn owned_header(value: Option<StrView>) -> Option<String>
+    match value
+        Some(text) => Some(String.from(text))
+        None => None
+
+# Whether the download meter may draw: stderr is where it goes, so only a
+# terminal gets it, and a silent run never does.
+fn show_progress(opts: @Options) -> bool
+    meter_enabled(opts.silent, is_terminal(fd_stderr().raw()))

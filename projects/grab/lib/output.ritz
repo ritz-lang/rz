@@ -1,23 +1,35 @@
-# lib/output.ritz - where a fetched body goes and how it is written.
+# lib/output.ritz - where a fetched body goes, how it is named, and how its
+# download is reported.
 #
 # stdout by default; `-o FILE` names the file; `-O` takes the name from the
-# URL path. A file is replaced atomically, so a crash leaves the old file
-# or the new, never a mix.
+# URL path (or, when present, the response's Content-Disposition); `-J`
+# requires that header's name. A derived name is sanitised: no path
+# separator, no leading dot, a length cap, never empty. A file is replaced
+# atomically, so a crash leaves the old file or the new, never a mix.
+#
+# The progress meter is text: `render_progress` returns the line and the
+# caller writes it to stderr only when that stream is a terminal.
 
 import ritzlib.errno { Errno }
 import ritzlib.fd { fd_stdout }
+import ritzlib.option { Option }
 import ritzlib.result { Result }
-import ritzlib.string { String }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
 import ritzlib.url { Url }
 import ritzlib.fs.atomic { write_atomic }
 
 import lib.options { Options, Output, UsageError }
 import lib.protocol { derive_output_name }
 
+# The longest derived file name kept. Most filesystems cap a name at 255
+# bytes; leaving room for a temp suffix keeps the atomic write inside it.
+pub const MAX_OUTPUT_NAME: i64 = 200
+
 # The chosen sink for a body.
 pub enum Destination
     Stdout
-    File(String)              # owned: the -o path, or the name -O derived
+    File(String)              # owned: the -o path, or the name -O or -J derived
 
 impl Destination
     # Write `body` to this destination. A file is replaced atomically and
@@ -28,13 +40,135 @@ impl Destination
             Destination.Stdout => fd_stdout().write_all(body)
             Destination.File(path) => write_atomic(path.as_view(), body)
 
-# Resolve `-o`, `-O` or neither into a destination. `-O` with a URL path
-# that has no final segment is Err(NoOutputName).
-pub fn destination(opts: @Options, url: @Url) -> Result<Destination, UsageError>
+# Resolve `-o`, `-O`, `-J` or neither into a destination. `content_disposition`
+# is the response header's value, when the final reply carried one. `-O`
+# prefers it over the URL's last segment; `-J` requires it. A derived name
+# that is empty or unsafe is a UsageError.
+pub fn destination(
+    opts: @Options,
+    url: @Url,
+    content_disposition: Option<StrView>
+) -> Result<Destination, UsageError>
     match opts.output
         Output.Stdout => Ok(Destination.Stdout)
         Output.Path(path) => Ok(Destination.File(String.from(path)))
-        Output.FromUrl =>
-            match derive_output_name(url)
-                Some(name) => Ok(Destination.File(name))
-                None => Err(UsageError.NoOutputName)
+        Output.FromUrl => derived_destination(url, content_disposition, true)
+        Output.FromHeader => derived_destination(url, content_disposition, false)
+
+# The name `-O` or `-J` asks for: the header's when `from_header` allows it,
+# otherwise the URL's last segment, sanitised. `-J` has no URL fallback.
+fn derived_destination(
+    url: @Url,
+    content_disposition: Option<StrView>,
+    allow_url: bool
+) -> Result<Destination, UsageError>
+    match content_disposition
+        Some(value) =>
+            match content_disposition_name(value)
+                Some(raw) => return checked_name(raw)
+                None => pass
+        None => pass
+    if not allow_url
+        return Err(UsageError.NoOutputName)
+    match derive_output_name(url)
+        Some(raw) => checked_name(raw.as_view())
+        None => Err(UsageError.NoOutputName)
+
+# A derived name, or the UsageError naming the text that had no safe form.
+# The error owns a copy, since the name's text may be a local String.
+fn checked_name(raw: StrView) -> Result<Destination, UsageError>
+    match sanitise_name(raw)
+        Some(name) => Ok(Destination.File(name))
+        None => Err(UsageError.UnsafeOutputName(String.from(raw)))
+
+# A file name safe to create in the current directory, or None. Rejects an
+# empty or overlong name, any path separator, a leading dot (which would
+# hide the file or name `.`/`..`), and control bytes. The rest is kept as the
+# peer sent it, so a percent escape stays literal rather than becoming a byte.
+pub fn sanitise_name(raw: StrView) -> Option<String>
+    let name: StrView = raw.trim()
+    if name.is_empty() or name.len > MAX_OUTPUT_NAME
+        return None
+    if name.get(0) == '.'
+        return None
+    for b in name
+        if b == '/' or b == '\\'
+            return None
+        if b < ' ' or b == 127
+            return None
+    Some(String.from(name))
+
+# The `filename` a Content-Disposition value names, unquoted, or None.
+# `filename*=UTF-8''...` is not decoded; grab uses only the plain form, since
+# an extended name is already percent-encoded and would need its own parser.
+pub fn content_disposition_name(value: StrView) -> Option<StrView>
+    parameter(value, "filename")
+
+# The value after `key=` in a `;`-separated parameter list, with surrounding
+# quotes removed, or None. `key` is matched case-insensitively.
+fn parameter(value: StrView, key: StrView) -> Option<StrView>
+    var rest: StrView = value
+    loop
+        let semi: i64 = rest.find_byte(';')
+        let segment: StrView = if semi < rest.len then rest.take(semi) else rest
+        match segment.trim().split_once('=')
+            Some(pair) =>
+                if eq_ci(pair.before.trim(), key)
+                    return Some(unquote(pair.after.trim()))
+                pass
+            None => pass
+        if semi >= rest.len
+            return None
+        rest = rest.skip(semi + 1)
+
+# `text` without one pair of surrounding double quotes.
+fn unquote(text: StrView) -> StrView
+    if text.len >= 2 and text.get(0) == '"' and text.get(text.len - 1) == '"'
+        text.slice(1, text.len - 1)
+    else
+        text
+
+# Case-insensitive ASCII equality.
+fn eq_ci(a: StrView, b: StrView) -> bool
+    if a.len != b.len
+        return false
+    for i in 0..a.len
+        if lower(a.get(i)) != lower(b.get(i))
+            return false
+    true
+
+fn lower(c: u8) -> u8
+    if c >= 'A' and c <= 'Z'
+        return c + 32
+    c
+
+# Whether the download meter may draw at all: a silent run never, and a
+# stream gets one only when it is a terminal. `is_tty` is the meter's own
+# stream, so grab follows the same policy as ritzlib's tty helpers.
+pub fn meter_enabled(silent: bool, is_tty: bool) -> bool
+    if silent
+        return false
+    is_tty
+
+# One progress line for a download: bytes so far, and when the total is
+# known its percentage, the current speed and the time left. Computed from
+# integers and the caller's elapsed time, so a test states every input and
+# the clock is never consulted here.
+pub fn render_progress(done: i64, total: Option<i64>, elapsed_ms: i64) -> String
+    let speed: i64 = if elapsed_ms > 0 then done * 1000 / elapsed_ms else 0
+    var out: String = string_new()
+    format_into(@&out, "{done} B")
+    match total
+        Some(all) =>
+            if all > 0
+                let percent: i64 = done * 100 / all
+                format_into(@&out, " / {all} B ({percent}%)")
+        None => pass
+    format_into(@&out, " {speed} B/s")
+    match total
+        Some(all) =>
+            if speed > 0 and done < all
+                let eta_s: i64 = (all - done) / speed
+                format_into(@&out, " eta {eta_s}s")
+        None => pass
+    out

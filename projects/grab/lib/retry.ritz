@@ -1,0 +1,235 @@
+# lib/retry.ritz - when a fetch is tried again, how long to wait first, and
+# the loop that does it.
+#
+# Only transient failures are retried: a connection reset, a read that timed
+# out, and the HTTP statuses 429 and 5xx. A 4xx other than 429 is final. The
+# wait is the response's Retry-After when it carried a usable one, otherwise
+# an exponential backoff from `--retry-delay` with bounded jitter. The pure
+# functions take the clock reading and the jitter seed as arguments, so a
+# test names every input and never sleeps.
+
+import ritzlib.datetime { parse_http_date }
+import ritzlib.errno { Errno }
+import ritzlib.instant { Instant }
+import ritzlib.io { eprints }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.time { now_unix_ms, sleep_ms }
+
+import http.message { HttpError }
+import http.stream { StreamError }
+
+import lib.fetch { FetchError, Fetched, fetch }
+import lib.options { DEFAULT_RETRY_DELAY_SECONDS, Options }
+
+# The largest a single backoff wait grows to, in milliseconds.
+pub const MAX_BACKOFF_MS: i64 = 60000
+
+# A server's Retry-After is clamped here, so a hostile value cannot stall a
+# fetch for longer than an hour.
+pub const MAX_RETRY_AFTER_SECONDS: i64 = 3600
+
+# Jitter is added above the backoff, up to one part in this many.
+const JITTER_DIVISOR: i64 = 8
+
+const MS_PER_SECOND: i64 = 1000
+
+# Whether an HTTP status is worth another attempt: 429 and every 5xx, and
+# nothing else, so a permanent 4xx is never retried.
+pub fn retryable_status(status: u16) -> bool
+    status == 429 or (status >= 500 and status <= 599)
+
+# Whether a failed attempt was transient. A connect or read cut short by the
+# peer or by --max-time is; a bad URL, a bad redirect, a protocol parse
+# failure at the head, or a 4xx status is not.
+pub fn retryable_error(e: @FetchError) -> bool
+    match e
+        FetchError.Connect(why) => transient_stream(why)
+        FetchError.Protocol(why) => transient_http(why)
+        FetchError.HttpStatus(status) => retryable_status(status)
+        _ => false
+
+fn transient_stream(e: StreamError) -> bool
+    match e
+        StreamError.Closed => true
+        StreamError.Failed(err) => transient_errno(err)
+
+fn transient_http(e: HttpError) -> bool
+    match e
+        HttpError.Io(inner) => transient_stream(inner)
+        HttpError.Closed => true
+        _ => false
+
+fn transient_errno(e: Errno) -> bool
+    match e
+        Errno.ConnReset => true
+        Errno.TimedOut => true
+        Errno.Again => true
+        Errno.Pipe => true
+        Errno.ConnRefused => true
+        _ => false
+
+# The wait a Retry-After value asks for, in milliseconds, measured from
+# `now_ms` when the value is an HTTP-date. A past date asks for no wait; an
+# unreadable value is None so the caller falls back to backoff.
+pub fn retry_after_ms(value: StrView, now_ms: i64) -> Option<i64>
+    let text: StrView = value.trim()
+    if text.is_empty()
+        return None
+    match text.parse_i64()
+        Some(seconds) => delta_seconds_ms(seconds)
+        None => date_retry_after(text, now_ms)
+
+# Delta-seconds, clamped; a negative count is not a delay.
+fn delta_seconds_ms(seconds: i64) -> Option<i64>
+    if seconds < 0
+        return None
+    if seconds > MAX_RETRY_AFTER_SECONDS
+        return Some(MAX_RETRY_AFTER_SECONDS * MS_PER_SECOND)
+    Some(seconds * MS_PER_SECOND)
+
+fn date_retry_after(text: StrView, now_ms: i64) -> Option<i64>
+    match parse_http_date(text)
+        Ok(when) =>
+            match when.to_unix()
+                Ok(unix) => Some(date_delay_ms(unix.seconds, now_ms))
+                Err(_) => None
+        Err(_) => None
+
+# How long until `target_seconds`, in milliseconds, clamped to the cap. A
+# target already reached is zero.
+fn date_delay_ms(target_seconds: i64, now_ms: i64) -> i64
+    let now_seconds: i64 = now_ms / MS_PER_SECOND
+    if target_seconds <= now_seconds
+        return 0
+    var delta: i64 = target_seconds - now_seconds
+    if delta > MAX_RETRY_AFTER_SECONDS
+        delta = MAX_RETRY_AFTER_SECONDS
+    delta * MS_PER_SECOND
+
+# The wait before attempt `attempt` (1 is the first retry): `base_ms` doubled
+# per earlier retry, capped, plus jitter of up to one eighth. `seed` makes
+# the jitter reproducible for a test and spreads real clients apart.
+pub fn backoff_ms(attempt: i64, base_ms: i64, seed: u64) -> i64
+    var delay: i64 = base_ms
+    var n: i64 = 1
+    while n < attempt and delay < MAX_BACKOFF_MS
+        delay *= 2
+        n += 1
+    if delay > MAX_BACKOFF_MS
+        delay = MAX_BACKOFF_MS
+    if delay <= 0
+        return 0
+    let span: i64 = delay / JITTER_DIVISOR
+    if span <= 0
+        return delay
+    delay + (seed % ((span as u64) + 1)) as i64
+
+# Fetch `url`, retrying a transient failure up to `opts.retry` times. A retry
+# line goes to stderr unless the run is silent. `--retry-max-time` bounds the
+# whole sequence; a wait that would cross it ends the loop instead.
+pub fn fetch_retrying(url: StrView, opts: @Options) -> Result<Fetched, FetchError>
+    let started: Instant = Instant.now()
+    var attempt: i64 = 1
+    loop
+        match fetch(url, opts)
+            Ok(fetched) =>
+                match status_wait(@fetched, attempt, opts, @started)
+                    Some(delay) =>
+                        report_status(opts, fetched.status, attempt, delay)
+                        sleep_delay(delay)
+                        attempt += 1
+                    None => return Ok(fetched)
+            Err(why) =>
+                match error_wait(@why, attempt, opts, @started)
+                    Some(delay) =>
+                        report_error(opts, why, attempt, delay)
+                        sleep_delay(delay)
+                        attempt += 1
+                    None => return Err(why)
+
+# The wait before retrying a reply, or None when it is final now: the status
+# is not transient, the attempt budget is spent, or the wait would cross
+# --retry-max-time.
+fn status_wait(
+    fetched: @Fetched,
+    attempt: i64,
+    opts: @Options,
+    started: @Instant
+) -> Option<i64>
+    if not retryable_status(fetched.status)
+        return None
+    if attempt > opts.retry or not within_budget(opts, started)
+        return None
+    let delay: i64 = status_delay(fetched, attempt, opts)
+    if budget_allows(opts, started, delay)
+        return Some(delay)
+    None
+
+# The wait before retrying a failed attempt, or None when it is final.
+fn error_wait(
+    why: @FetchError,
+    attempt: i64,
+    opts: @Options,
+    started: @Instant
+) -> Option<i64>
+    if not retryable_error(why)
+        return None
+    if attempt > opts.retry or not within_budget(opts, started)
+        return None
+    let delay: i64 = backoff_ms(attempt, base_delay_ms(opts), now_unix_ms() as u64)
+    if budget_allows(opts, started, delay)
+        return Some(delay)
+    None
+
+# The base wait `--retry-delay` names, in milliseconds.
+fn base_delay_ms(opts: @Options) -> i64
+    match opts.retry_delay_ms
+        Some(ms) => ms
+        None => DEFAULT_RETRY_DELAY_SECONDS * MS_PER_SECOND
+
+# The wait after a retryable status: its Retry-After when usable, else
+# backoff. A Retry-After of zero means retry at once.
+fn status_delay(fetched: @Fetched, attempt: i64, opts: @Options) -> i64
+    match fetched.retry_after_value()
+        Some(text) =>
+            match retry_after_ms(text, now_unix_ms())
+                Some(delay) => delay
+                None => backoff_ms(attempt, base_delay_ms(opts), now_unix_ms() as u64)
+        None => backoff_ms(attempt, base_delay_ms(opts), now_unix_ms() as u64)
+
+# Whether the retry sequence may still grow: --retry-max-time, when set, is
+# measured from the first attempt.
+fn within_budget(opts: @Options, started: @Instant) -> bool
+    match opts.retry_max_time_ms
+        Some(max) => started.elapsed().as_millis() < max
+        None => true
+
+# Whether waiting `delay` more stays inside --retry-max-time.
+fn budget_allows(opts: @Options, started: @Instant, delay: i64) -> bool
+    match opts.retry_max_time_ms
+        Some(max) => started.elapsed().as_millis() + delay <= max
+        None => true
+
+fn sleep_delay(delay: i64)
+    if delay > 0
+        sleep_ms(delay)
+
+fn report_status(opts: @Options, status: u16, attempt: i64, delay: i64)
+    if opts.silent
+        return
+    var line: String = string_new()
+    let limit: i64 = opts.retry
+    format_into(@&line, "grab: HTTP {status}, retry {attempt}/{limit} in {delay} ms\n")
+    eprints(line.as_view())
+
+fn report_error(opts: @Options, why: FetchError, attempt: i64, delay: i64)
+    if opts.silent
+        return
+    let reason: String = why.describe()
+    var line: String = string_new()
+    let limit: i64 = opts.retry
+    format_into(@&line, "grab: {reason.as_view()}, retry {attempt}/{limit} in {delay} ms\n")
+    eprints(line.as_view())
