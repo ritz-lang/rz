@@ -1,0 +1,208 @@
+# Harland netstack: TCP timers on a simulated clock (docs/TCP.md section 4).
+# Keepalive's idle -> probe -> death sequence, the zero-window persist
+# backoff and its resume on a window update, Nagle and silly-window
+# coalescing, Karn's rule for the RTO, and a soak across the whole 2 MSL
+# clock that must not fire a millisecond early.
+
+import netstack.tcp.segment { TCP_ACK }
+import netstack.tcp.conn {
+    TcpState, AppCommand,
+    EV_WRITABLE, EV_ERROR, APP_ETIMEDOUT,
+    INITIAL_RTO_MS, TIME_WAIT_MS, PERSIST_BASE_MS,
+    KEEPALIVE_IDLE_MS, KEEPALIVE_INT_MS, KEEPALIVE_PROBES,
+}
+import test.support.tcp {
+    CLIENT_ISS, PEER_WINDOW,
+    new_client, new_server, handshake, recv, force_established,
+}
+
+var g_data: [8192]u8
+
+# ---------------------------------------------------------------------------
+# Keepalive
+
+[[test]]
+fn test_keepalive_probes_an_idle_peer_then_dies() -> i32
+    var c = new_client()
+    var s = new_server()
+    handshake(@&c, @&s, 0)
+    # After the handshake the idle clock runs for the full threshold.
+    let first = match c.next_deadline()
+        Some(t) => t
+        None => return 1
+    assert first == KEEPALIVE_IDLE_MS, "the idle deadline is 2 hours"
+    let early = c.on_timer(KEEPALIVE_IDLE_MS - 1)
+    assert early.reply_count == 0, "not a millisecond early"
+    let probe = c.on_timer(KEEPALIVE_IDLE_MS)
+    assert probe.reply_count == 1, "one probe"
+    assert probe.replies[0].flags == TCP_ACK, "a bare ACK"
+    assert probe.replies[0].len == 0, "carrying no data"
+    assert probe.replies[0].seq == CLIENT_ISS, "one before SND.NXT"
+    assert c.keepalive_probes == 1, "one probe counted"
+    # No answer: KEEPALIVE_PROBES probes in all, then EV_ERROR.
+    for round in 1..KEEPALIVE_PROBES
+        let at = KEEPALIVE_IDLE_MS + (round as u64) * KEEPALIVE_INT_MS
+        let a = c.on_timer(at)
+        assert a.reply_count == 1 and a.replies[0].flags == TCP_ACK, "another probe"
+    let death_at = KEEPALIVE_IDLE_MS + (KEEPALIVE_PROBES as u64) * KEEPALIVE_INT_MS
+    let dead = c.on_timer(death_at)
+    assert dead.event_count == 1 and dead.events[0].kind == EV_ERROR, "the peer is gone"
+    assert dead.events[0].status == APP_ETIMEDOUT, "ETIMEDOUT"
+    assert c.state == TcpState.Closed, "the connection drops"
+    0
+
+[[test]]
+fn test_any_segment_resets_the_keepalive_clock() -> i32
+    var c = new_client()
+    var s = new_server()
+    handshake(@&c, @&s, 0)
+    let probe = c.on_timer(KEEPALIVE_IDLE_MS)
+    assert probe.reply_count == 1, "the first probe"
+    assert c.keepalive_probes == 1, "counted"
+    recv(@&c, c.rcv_nxt, c.snd_una, TCP_ACK, PEER_WINDOW, KEEPALIVE_IDLE_MS + 1)
+    assert c.keepalive_probes == 0, "the peer answered"
+    let next = match c.next_deadline()
+        Some(t) => t
+        None => return 1
+    assert next == KEEPALIVE_IDLE_MS + 1 + KEEPALIVE_IDLE_MS, "a fresh idle period"
+    0
+
+# ---------------------------------------------------------------------------
+# Zero-window persist
+
+[[test]]
+fn test_persist_backs_off_then_resumes_on_a_window_update() -> i32
+    var c = new_client()
+    force_established(@&c)
+    c.snd_wnd = 0
+    var d: [5]u8 = ['h', 'e', 'l', 'l', 'o']
+    let v_d: [u8] = @d
+    let w = c.on_app(AppCommand.Write(v_d), 100)
+    assert w.reply_count == 0, "a closed window sends nothing"
+    assert c.persist_rto == PERSIST_BASE_MS, "the persist timer starts at 1 s"
+    let t1 = match c.next_deadline()
+        Some(t) => t
+        None => return 1
+    assert t1 == 100 + PERSIST_BASE_MS, "the first probe is one second out"
+    let p1 = c.on_timer(t1)
+    assert p1.reply_count == 1 and p1.replies[0].len == 1, "a one-byte probe"
+    assert c.persist_rto == PERSIST_BASE_MS * 2, "the backoff doubles"
+    assert c.retx_at.is_none(), "a persist probe does not arm the RTO"
+    let t2 = match c.next_deadline()
+        Some(t) => t
+        None => return 2
+    assert t2 == t1 + PERSIST_BASE_MS * 2, "the next probe waits the doubled time"
+    let p2 = c.on_timer(t2)
+    assert p2.reply_count == 1 and p2.replies[0].len == 1, "another probe"
+    assert c.persist_rto == PERSIST_BASE_MS * 4, "doubled again"
+    # The peer opens the window: the rest of the ring goes out and the
+    # persist timer is disarmed and reset.
+    let a = recv(@&c, c.rcv_nxt, c.snd_nxt, TCP_ACK, PEER_WINDOW, t2 + 1)
+    assert c.snd_wnd == PEER_WINDOW as u32, "the window reopened"
+    assert c.persist_at.is_none(), "no further probing"
+    assert c.persist_rto == PERSIST_BASE_MS, "the backoff is reset"
+    assert a.event_count >= 1 and a.events[0].kind == EV_WRITABLE, "EV_WRITABLE"
+    var sent: i64 = 0
+    for i in 0..a.reply_count
+        sent += a.replies[i].len
+    assert sent == 3, "the three bytes held back now go"
+    0
+
+# ---------------------------------------------------------------------------
+# Nagle and silly-window coalescing
+
+[[test]]
+fn test_nagle_holds_a_short_segment_until_the_ack() -> i32
+    var c = new_client()
+    force_established(@&c)
+    var abc: [3]u8 = ['a', 'b', 'c']
+    var def: [3]u8 = ['d', 'e', 'f']
+    let v_abc: [u8] = @abc
+    let first = c.on_app(AppCommand.Write(v_abc), 100)
+    assert first.reply_count == 1, "the first short segment goes"
+    let v_def: [u8] = @def
+    let held = c.on_app(AppCommand.Write(v_def), 110)
+    assert held.reply_count == 0, "Nagle holds the second while the first is unacked"
+    let ack = recv(@&c, c.rcv_nxt, c.snd_nxt, TCP_ACK, PEER_WINDOW, 120)
+    assert ack.reply_count == 1 and ack.replies[0].len == 3, "the ACK releases it"
+    0
+
+[[test]]
+fn test_nagle_off_sends_a_short_segment_at_once() -> i32
+    var c = new_client()
+    force_established(@&c)
+    c.set_nagle(false)
+    var abc: [3]u8 = ['a', 'b', 'c']
+    var def: [3]u8 = ['d', 'e', 'f']
+    let v_abc: [u8] = @abc
+    c.on_app(AppCommand.Write(v_abc), 100)
+    let v_def: [u8] = @def
+    let second = c.on_app(AppCommand.Write(v_def), 110)
+    assert second.reply_count == 1 and second.replies[0].len == 3, "no Nagle hold"
+    0
+
+[[test]]
+fn test_silly_window_holds_a_sliver_until_a_full_segment_fits() -> i32
+    var c = new_client()
+    force_established(@&c)
+    c.snd_wnd = 1000
+    let big: [u8] = @g_data
+    let w = c.on_app(AppCommand.Write(big[0..1460]), 100)
+    assert w.reply_count == 0, "a window-limited sliver is not worth a segment"
+    # The peer widens the window enough for a full segment.
+    let a = recv(@&c, c.rcv_nxt, c.snd_una, TCP_ACK, PEER_WINDOW, 110)
+    assert a.reply_count == 1 and a.replies[0].len == 1460, "the full segment goes"
+    # But a write that is all the queued data goes even into a small window,
+    # or the stream would deadlock waiting for bytes that cannot grow.
+    var c2 = new_client()
+    force_established(@&c2)
+    c2.snd_wnd = 50
+    var small: [50]u8 = [0; 50]
+    let v_small: [u8] = @small
+    let s = c2.on_app(AppCommand.Write(v_small), 100)
+    assert s.reply_count == 1 and s.replies[0].len == 50, "all the data fits, so it goes"
+    0
+
+# ---------------------------------------------------------------------------
+# Karn's rule
+
+[[test]]
+fn test_karn_keeps_the_backed_off_rto_after_a_retransmit() -> i32
+    var c = new_client()
+    force_established(@&c)
+    var d: [100]u8 = [0; 100]
+    let v_d: [u8] = @d
+    c.on_app(AppCommand.Write(v_d), 100)
+    let t = match c.next_deadline()
+        Some(t) => t
+        None => return 1
+    let retx = c.on_timer(t)
+    assert retx.reply_count == 1 and retx.replies[0].len == 100, "the segment is resent"
+    assert c.rto_ms == INITIAL_RTO_MS * 2, "the RTO doubled"
+    assert c.retransmitted, "a loss recovery is outstanding"
+    # The ACK cannot be attributed to the original or the retransmission,
+    # so Karn says its timing says nothing: keep the backed-off RTO.
+    let ack = recv(@&c, c.rcv_nxt, c.snd_nxt, TCP_ACK, PEER_WINDOW, t + 1)
+    assert not c.retransmitted, "the recovery is done"
+    assert c.rto_ms == INITIAL_RTO_MS * 2, "the RTO is not collapsed to the initial value"
+    assert c.retx_at.is_none(), "nothing left to time"
+    0
+
+# ---------------------------------------------------------------------------
+# The whole 2 MSL clock, one millisecond at a time
+
+[[test]]
+fn test_time_wait_soak_never_fires_early_or_late() -> i32
+    var c = new_client()
+    force_established(@&c)
+    c.state = TcpState.TimeWait
+    c.timewait_at = Some(TIME_WAIT_MS)
+    for t in 0..TIME_WAIT_MS
+        let a = c.on_timer(t)
+        assert c.state == TcpState.TimeWait, "still in TIME-WAIT before 2 MSL"
+        assert a.reply_count == 0 and a.event_count == 0, "a silent wait"
+    assert c.state == TcpState.TimeWait, "the last millisecond before 2 MSL is still open"
+    let a = c.on_timer(TIME_WAIT_MS)
+    assert c.state == TcpState.Closed, "exactly at 2 MSL the 4-tuple is free"
+    assert c.is_closed(), "the caller may reuse the slot"
+    0

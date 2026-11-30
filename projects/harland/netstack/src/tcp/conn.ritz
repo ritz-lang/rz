@@ -7,12 +7,13 @@
 # random number, allocates or touches a NIC; the caller (netd or a host
 # test) owns the clock, the generator and the wire.
 #
-# The three entry points are pure functions of the connection's state:
+# The entry points are pure functions of the connection's state:
 #
-#   on_segment(seg, now_ms)   one received segment
-#   on_timer(now_ms)          every timer due now: RTO, delayed ACK,
-#                             zero-window probe, TIME_WAIT
-#   on_app(cmd, now_ms)       one decoded app request
+#   on_segment(seg, now_ms)     one received segment
+#   on_timer(now_ms)            every timer due now: RTO, delayed ACK,
+#                               zero-window probe, keepalive, TIME_WAIT
+#   on_app(cmd, now_ms)         one decoded app request
+#   on_frag_needed(mtu, now_ms) an ICMP Fragmentation Needed for our path
 #
 # Actions is a fixed-capacity value: MAX_REPLIES outgoing segments and
 # MAX_EVENTS app events, each with a count. A Reply names the send-buffer
@@ -27,10 +28,11 @@
 # imports what its own decoder needs.
 
 import netstack.tcp.segment {
-    Segment,
+    Segment, TCP_HEADER_MIN,
     TCP_FIN, TCP_SYN, TCP_RST, TCP_PSH, TCP_ACK,
     seq_lt, seq_le, seq_gt, seq_ge, seq_add, seq_diff, seq_between
 }
+import netstack.ipv4 { IPV4_HEADER_MIN }
 
 # ---------------------------------------------------------------------------
 # Capacities and tunables
@@ -56,6 +58,15 @@ pub const DELAYED_ACK_SEGS: i64 = 2
 pub const TIME_WAIT_MS: u64 = 120000     # 2 * MSL
 pub const PERSIST_BASE_MS: u64 = 1000    # zero-window probe
 pub const PERSIST_MAX_MS: u64 = 60000
+
+pub const KEEPALIVE_IDLE_MS: u64 = 7200000   # 2 h of silence, then probe (RFC 1122)
+pub const KEEPALIVE_INT_MS: u64 = 75000      # between probes (RFC 1122 default)
+pub const KEEPALIVE_PROBES: i64 = 9          # unanswered probes before the drop
+
+pub const MIN_MSS: u16 = 536             # IPv4's required minimum, the PMTU floor
+
+# One step back in the u32 sequence space: a keepalive probe is SND.NXT-1.
+const SEQ_ONE_BACK: u32 = 0xFFFF_FFFF
 
 # ---------------------------------------------------------------------------
 # Stream ABI (docs/TCP.md section 2)
@@ -373,10 +384,13 @@ pub struct Conn
     rto_ms: u64
     retries: i64
     retx_at: Option<u64>
+    retransmitted: bool              # Karn: the last loss recovery resent data
     persist_at: Option<u64>
     persist_rto: u64
     delayed_ack_at: Option<u64>
     timewait_at: Option<u64>
+    keepalive_at: Option<u64>
+    keepalive_probes: i64
     full_segs_since_ack: i64
 
     nagle: bool
@@ -413,10 +427,13 @@ impl Conn
             rto_ms: INITIAL_RTO_MS,
             retries: 0,
             retx_at: None,
+            retransmitted: false,
             persist_at: None,
             persist_rto: PERSIST_BASE_MS,
             delayed_ack_at: None,
             timewait_at: None,
+            keepalive_at: None,
+            keepalive_probes: 0,
             full_segs_since_ack: 0,
             nagle: true,
             fin_pending: false,
@@ -456,6 +473,7 @@ impl Conn
         at = earlier(at, self.persist_at)
         at = earlier(at, self.delayed_ack_at)
         at = earlier(at, self.timewait_at)
+        at = earlier(at, self.keepalive_at)
         at
 
     # The bytes Reply `r` carries, as a view into the send buffer. Valid
@@ -569,6 +587,31 @@ impl Conn
             None => pass
         self.tick_persist(now_ms, @&a)
         self.tick_retx(now_ms, @&a)
+        self.tick_keepalive(now_ms, @&a)
+        a
+
+    # An ICMP Fragmentation Needed for a datagram we sent: the next hop's
+    # MTU is `next_hop_mtu`. Lower the segment size to fit it, never below
+    # MIN_MSS, then resend the oldest unacknowledged bytes at the new size.
+    # IPv4 sets DF, so nothing fragments and the drop is the only feedback.
+    pub fn on_frag_needed(self: @&Conn, next_hop_mtu: u32, now_ms: u64) -> Actions
+        var a = no_actions()
+        self.recv.arena_len = 0
+        match self.state
+            Closed | Listen | SynSent | SynReceived | TimeWait => return a
+            _ => pass
+        let headers: u32 = (IPV4_HEADER_MIN + TCP_HEADER_MIN) as u32
+        if next_hop_mtu <= headers
+            return a
+        var fit = next_hop_mtu - headers
+        if fit < MIN_MSS as u32
+            fit = MIN_MSS as u32
+        if fit >= self.mss as u32
+            return a                     # the peer already asked for less
+        self.mss = fit as u16
+        if self.send.len > 0
+            self.resend_oldest(@&a)
+            self.retx_at = Some(now_ms + self.rto_ms)
         a
 
     # One decoded app command.
@@ -673,6 +716,11 @@ impl Conn
             # Nagle: a short segment waits while earlier bytes are unacked.
             if self.nagle and in_flight > 0 and n < self.mss as i64
                 break
+            # Silly-window avoidance: a small peer window would make us
+            # dribble a sliver of the queued bytes. Hold it until a full
+            # segment fits, unless it already is all the data there is.
+            if self.nagle and n < self.mss as i64 and buffered > n
+                break
             self.send_segment(in_flight, n, now_ms, a)
             in_flight += n
 
@@ -687,6 +735,7 @@ impl Conn
             self.snd_max = self.snd_nxt
         if self.retx_at.is_none()
             self.retx_at = Some(now_ms + self.rto_ms)
+        self.touch_keepalive(now_ms)
 
     # Emit the FIN once every queued byte has been handed to the wire.
     fn maybe_send_fin(self: @&Conn, now_ms: u64, a: @&Actions)
@@ -748,6 +797,7 @@ impl Conn
             self.retx_at = None
             self.retries = 0
             self.rto_ms = INITIAL_RTO_MS
+            self.touch_keepalive(now_ms)
             self.push_event(EV_CONNECTED, a)
             self.emit_ack(a)
             return
@@ -776,6 +826,7 @@ impl Conn
         self.retx_at = None
         self.retries = 0
         self.rto_ms = INITIAL_RTO_MS
+        self.touch_keepalive(now_ms)
         self.push_event(EV_CONNECTED, a)
         self.emit_ack(a)
         self.flush_send(now_ms, a)
@@ -783,6 +834,8 @@ impl Conn
     fn on_sync(self: @&Conn, seg: @Segment, now_ms: u64, a: @&Actions)
         if not seg.has(TCP_ACK)
             return
+        # Any segment from the peer is liveness, even a bare probe reply.
+        self.touch_keepalive(now_ms)
         if seq_gt(seg.ack, self.snd_max)
             self.emit_ack(a)
             return
@@ -819,7 +872,13 @@ impl Conn
         if self.fin_sent and seq_gt(ack, self.fin_seq)
             self.fin_acked = true
         self.retries = 0
-        self.rto_ms = INITIAL_RTO_MS
+        # Karn: an ACK that may belong to a retransmission says nothing
+        # about the round trip, so keep the backed-off RTO instead of
+        # collapsing it to the initial value.
+        if self.retransmitted
+            self.retransmitted = false
+        else
+            self.rto_ms = INITIAL_RTO_MS
         if self.snd_una == self.snd_max
             self.retx_at = None
         else
@@ -936,6 +995,8 @@ impl Conn
         self.retx_at = None
         self.persist_at = None
         self.delayed_ack_at = None
+        self.keepalive_at = None
+        self.keepalive_probes = 0
 
     # A RST, with RFC 5961's sequence validation in the synchronized states.
     fn on_rst(self: @&Conn, seg: @Segment, a: @&Actions)
@@ -969,6 +1030,8 @@ impl Conn
         self.persist_at = None
         self.delayed_ack_at = None
         self.timewait_at = None
+        self.keepalive_at = None
+        self.keepalive_probes = 0
 
     # -----------------------------------------------------------------------
     # Timers
@@ -989,14 +1052,26 @@ impl Conn
         if self.unsent() <= 0
             return
         # Probe with one byte past the closed window; the ACK opens it.
-        var in_flight = seq_diff(self.snd_nxt, self.snd_una) as i64
-        if a.reply_count < MAX_REPLIES
-            self.send_segment(in_flight, 1, now_ms, a)
+        self.send_persist_probe(a)
         if self.persist_rto < PERSIST_MAX_MS / 2
             self.persist_rto = self.persist_rto * 2
         else
             self.persist_rto = PERSIST_MAX_MS
         self.persist_at = Some(now_ms + self.persist_rto)
+
+    # One byte past the closed window. A persist probe is not timed by the
+    # RTO: it answers the zero window, not a loss, so it arms no retransmit.
+    fn send_persist_probe(self: @&Conn, a: @&Actions)
+        if a.reply_count >= MAX_REPLIES
+            return
+        let in_flight = seq_diff(self.snd_nxt, self.snd_una) as i64
+        var r = reply(TCP_ACK | TCP_PSH, self.snd_nxt, self.rcv_nxt, self.window())
+        r.off = self.send.at(in_flight)
+        r.len = 1
+        a.push_reply(r)
+        self.snd_nxt = seq_add(self.snd_nxt, 1)
+        if seq_lt(self.snd_max, self.snd_nxt)
+            self.snd_max = self.snd_nxt
 
     fn tick_retx(self: @&Conn, now_ms: u64, a: @&Actions)
         let due = match self.retx_at
@@ -1037,6 +1112,7 @@ impl Conn
     fn resend_oldest(self: @&Conn, a: @&Actions)
         if a.reply_count >= MAX_REPLIES
             return
+        self.retransmitted = true
         if self.fin_sent and self.snd_una == self.fin_seq
             a.push_reply(reply(TCP_FIN | TCP_ACK, self.fin_seq, self.rcv_nxt, self.window()))
             return
@@ -1059,6 +1135,35 @@ impl Conn
             self.rto_ms = MAX_RTO_MS
         else
             self.rto_ms = self.rto_ms * 2
+
+    # Restart keepalive's idle clock after activity in either direction.
+    fn touch_keepalive(self: @&Conn, now_ms: u64)
+        self.keepalive_probes = 0
+        if self.state == TcpState.Established
+            self.keepalive_at = Some(now_ms + KEEPALIVE_IDLE_MS)
+        else
+            self.keepalive_at = None
+
+    # An idle ESTABLISHED peer: probe, and drop the connection when
+    # KEEPALIVE_PROBES have gone unanswered. Each probe is a bare ACK one
+    # byte before snd_nxt, which every peer answers without carrying data.
+    fn tick_keepalive(self: @&Conn, now_ms: u64, a: @&Actions)
+        if self.state != TcpState.Established
+            self.keepalive_at = None
+            return
+        let due = match self.keepalive_at
+            Some(t) => now_ms >= t
+            None => false
+        if not due
+            return
+        if self.keepalive_probes >= KEEPALIVE_PROBES
+            self.fail(APP_ETIMEDOUT, a)
+            return
+        if a.reply_count < MAX_REPLIES
+            let probe_seq = seq_add(self.snd_nxt, SEQ_ONE_BACK)
+            a.push_reply(reply(TCP_ACK, probe_seq, self.rcv_nxt, self.window()))
+        self.keepalive_probes += 1
+        self.keepalive_at = Some(now_ms + KEEPALIVE_INT_MS)
 
     fn learn_peer(self: @&Conn, seg: @Segment)
         self.mss = match seg.mss()
