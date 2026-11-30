@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Build and read the hardware-inventory USB-stick image (AGAST #3406).
+"""Build and read a UEFI-bootable GPT/ESP USB-stick image.
 
 The image is what `dd` or Etcher writes to a stick: a protective MBR, a GPT
 with one EFI System Partition (1 MiB aligned), and that partition formatted
-FAT32 holding \\EFI\\BOOT\\BOOTX64.EFI (the removable-media default path, so
-any UEFI machine boots it from its boot menu with no NVRAM entry) and a
-README.TXT. HWINV.EFI writes its dump to \\INVENTORY\\<timestamp>\\ on the
-same partition; `extract` copies everything back out on any host.
+FAT32. By default it holds \\EFI\\BOOT\\BOOTX64.EFI (the removable-media
+default path, so any UEFI machine boots it from its boot menu with no NVRAM
+entry) and the inventory stick's README.TXT (AGAST #3406). `--file DEST=SRC`
+puts more files on the ESP (the laptop boot stick's kernel and initramfs,
+AGAST #5294), and `extract` copies everything back out on any host.
 
 Pure Python on purpose: no mtools, dosfstools (/usr/sbin, off a room's
 PATH), losetup or root. The writer takes long names: each is stored with a
@@ -16,7 +17,8 @@ follows LFN entries and the NT lower-case flags, since the firmware's FAT
 driver writes both.
 
 Usage:
-    esp_image.py build OUT.img --efi HWINV.EFI [--size-mib N]
+    esp_image.py build OUT.img --efi HWINV.EFI [--size-mib N] [--label NAME]
+    esp_image.py build OUT.img --file DEST=SRC ... [--no-readme]
     esp_image.py extract IMG DESTDIR
 """
 
@@ -189,7 +191,7 @@ class _Fat32:
         for i in range(0, max(len(payload), 1), self.csize):
             self.data[first + i // self.csize] = payload[i:i + self.csize]
 
-    def render(self):
+    def render(self, label=VOLUME_LABEL):
         data_start = self.rsvd + 2 * self.fatsz
         out = bytearray(self.total * SECTOR)
         bpb = bytearray(SECTOR)
@@ -198,7 +200,7 @@ class _Fat32:
         struct.pack_into("<HBHBHHBHHHII", bpb, 11, SECTOR, self.spc, self.rsvd, 2, 0, 0,
                          0xF8, 0, 63, 255, PART_START, self.total)
         struct.pack_into("<IHHIHH", bpb, 36, self.fatsz, 0, 0, 2, 1, 6)
-        struct.pack_into("<BBBI11s8s", bpb, 64, 0x80, 0, 0x29, VOLUME_ID, VOLUME_LABEL, b"FAT32   ")
+        struct.pack_into("<BBBI11s8s", bpb, 64, 0x80, 0, 0x29, VOLUME_ID, label, b"FAT32   ")
         bpb[510:512] = b"\x55\xAA"
         free = self.clusters - (self.next - 2)
         fsinfo = bytearray(SECTOR)
@@ -249,11 +251,11 @@ def _dir_bytes(node, root):
     return count * 32
 
 
-def _write_dir(fs, node, cluster, parent):
+def _write_dir(fs, node, cluster, parent, label):
     """Lay out node's children and write node's directory at `cluster`."""
     entries = []
     if parent is None:
-        entries.append(struct.pack("<11sB20s", VOLUME_LABEL, 0x08, bytes(20)))
+        entries.append(struct.pack("<11sB20s", label, 0x08, bytes(20)))
     else:
         entries.append(_dirent(b".          ", 0x10, cluster, 0))
         entries.append(_dirent(b"..         ", 0x10, 0 if parent == 2 else parent, 0))
@@ -267,7 +269,7 @@ def _write_dir(fs, node, cluster, parent):
         if isinstance(child, dict):
             first, _ = fs.alloc(_dir_bytes(child, root=False))
             entries.append(_dirent(name11, 0x10, first, 0))
-            _write_dir(fs, child, first, cluster)
+            _write_dir(fs, child, first, cluster, label)
         else:
             first = fs.alloc(len(child))[0] if child else 0
             if child:
@@ -276,12 +278,12 @@ def _write_dir(fs, node, cluster, parent):
     fs.put(cluster, b"".join(entries))
 
 
-def _fat_partition(part_sectors, files):
+def _fat_partition(part_sectors, files, label):
     fs = _Fat32(part_sectors)
     tree = _tree(files)
     fs.alloc(_dir_bytes(tree, root=True))  # the root directory: cluster 2
-    _write_dir(fs, tree, 2, None)
-    return fs.render()
+    _write_dir(fs, tree, 2, None, label)
+    return fs.render(label)
 
 
 def _gpt_header(my_lba, alt_lba, entries_lba, last_usable, entries_crc):
@@ -294,15 +296,16 @@ def _gpt_header(my_lba, alt_lba, entries_lba, last_usable, entries_crc):
     return bytes(hdr).ljust(SECTOR, b"\0")
 
 
-def build_image(out, files, size_mib=64):
+def build_image(out, files, size_mib=64, label=VOLUME_LABEL):
     """Write a GPT + FAT32 ESP image of size_mib MiB holding `files`
-    ({"EFI/BOOT/BOOTX64.EFI": bytes, ...}; long names get LFN entries)."""
+    ({"EFI/BOOT/BOOTX64.EFI": bytes, ...}; long names get LFN entries).
+    `label` is the FAT volume label, 11 bytes (padded)."""
     total = size_mib * 1024 * 1024 // SECTOR
     last_lba = total - 1
     last_usable = last_lba - 1 - GPT_ENTRY_SECTORS
     part_end = (last_usable + 1) // PART_START * PART_START - 1   # MiB aligned end
     part_sectors = part_end - PART_START + 1
-    part = _fat_partition(part_sectors, files)
+    part = _fat_partition(part_sectors, files, label)
 
     entry = bytearray(GPT_ENTRY_SIZE)
     entry[0:16] = ESP_TYPE.bytes_le
@@ -424,21 +427,55 @@ def read_files(img):
 
 # --- CLI ----------------------------------------------------------------------
 
+def _label_bytes(name):
+    """An 11-byte FAT volume label: upper case, space padded, truncated."""
+    text = name.upper()
+    if any(c in _BAD_NAME_CHARS or c == "." for c in text):
+        raise ValueError(f"bad volume label: {name!r}")
+    return text[:11].ljust(11).encode("ascii")
+
+
+def _parse_file_spec(spec):
+    """`DEST=SRC` -> (DEST, SRC bytes)."""
+    dest, sep, src = spec.partition("=")
+    if not sep or not dest or not src:
+        raise ValueError(f"expected DEST=SRC, got {spec!r}")
+    return dest, Path(src).read_bytes()
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     b = sub.add_parser("build", help="build a raw .img for dd/Etcher")
     b.add_argument("out")
-    b.add_argument("--efi", required=True, help="the UEFI app, installed as \\EFI\\BOOT\\BOOTX64.EFI")
+    b.add_argument("--efi", help="the UEFI app, installed as \\EFI\\BOOT\\BOOTX64.EFI")
+    b.add_argument("--file", action="append", default=[], metavar="DEST=SRC",
+                   help="add one host file at ESP path DEST (repeatable)")
+    b.add_argument("--no-readme", action="store_true",
+                   help="omit the inventory stick's README.TXT")
+    b.add_argument("--label", default="HWINV", help="FAT volume label (default HWINV)")
     b.add_argument("--size-mib", type=int, default=64)
     x = sub.add_parser("extract", help="copy every file off an image's ESP")
     x.add_argument("img")
     x.add_argument("dest")
     args = ap.parse_args(argv)
     if args.cmd == "build":
-        build_image(args.out, {"EFI/BOOT/BOOTX64.EFI": Path(args.efi).read_bytes(),
-                               "README.TXT": README}, size_mib=args.size_mib)
-        print(f"{args.out}: {args.size_mib} MiB, GPT + FAT32 ESP with \\EFI\\BOOT\\BOOTX64.EFI")
+        files = {}
+        if args.efi:
+            files["EFI/BOOT/BOOTX64.EFI"] = Path(args.efi).read_bytes()
+        for spec in args.file:
+            dest, data = _parse_file_spec(spec)
+            if dest in files:
+                ap.error(f"duplicate ESP path: {dest}")
+            files[dest] = data
+        if not files:
+            ap.error("nothing to add: give --efi and/or --file")
+        if not args.no_readme:
+            files["README.TXT"] = README
+        build_image(args.out, files, size_mib=args.size_mib,
+                    label=_label_bytes(args.label))
+        payload = sum(1 for name in files if name != "README.TXT")
+        print(f"{args.out}: {args.size_mib} MiB, GPT + FAT32 ESP with {payload} file(s)")
         return 0
     dest = Path(args.dest)
     n = 0

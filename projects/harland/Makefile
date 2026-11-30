@@ -21,7 +21,7 @@ ISO = $(BUILD_DIR)/harland.iso
 # Phony targets
 # ============================================================================
 
-.PHONY: all build clean test test-smp test-tier1 test-usb test-usb-kbd test-usb-msi test-usb-poll test-usb-hub kernel iso help inventory-img test-inventory image-selfhost test-selfhost
+.PHONY: all build clean test test-smp test-tier1 test-usb test-usb-kbd test-usb-msi test-usb-poll test-usb-hub kernel iso help inventory-img test-inventory image-selfhost test-selfhost laptop-img test-laptop
 
 all: kernel
 
@@ -120,6 +120,24 @@ test-inventory:
 	./inventory/test.sh
 
 # ============================================================================
+# Laptop boot stick (AGAST #5294, for #4870)
+# ============================================================================
+
+# The Acer A315-24PT's first-boot stick: a GPT + FAT32 ESP with the UEFI
+# loader, the kernel and the shell initramfs (rzsh, ls, rz) beside it.
+# tools/build_laptop_image.sh consumes the staged OS layer; dd/Etcher-ready.
+LAPTOP_IMG ?= $(BUILD_DIR)/laptop.img
+LAPTOP_MIB ?= 64
+laptop-img:
+	bash tools/build_laptop_image.sh $(LAPTOP_IMG) $(LAPTOP_MIB)
+
+# Boot that exact image as the Acer will: q35, 8 vCPUs, amd-iommu, a
+# qemu-xhci + usb-kbd with no PS/2, USB mass storage, no serial; type
+# `ls /` and `echo hi` into rzsh and check the framebuffer (#5294).
+test-laptop:
+	LAPTOP_IMG=$(LAPTOP_IMG) ./tools/test_laptop_boot.sh
+
+# ============================================================================
 # Self-host image (AGAST #5233)
 # ============================================================================
 
@@ -164,6 +182,8 @@ help:
 	@echo "  test-usb-hub - Type into rzsh on a usb-kbd behind a usb-hub (#4890)"
 	@echo "  inventory-img  - Build the hardware-inventory USB stick image (build/hwinv.img)"
 	@echo "  test-inventory - Boot the inventory stick in QEMU and check its dump"
+	@echo "  laptop-img   - Build the Acer laptop boot stick image (build/laptop.img, #5294)"
+	@echo "  test-laptop  - Boot that exact image in QEMU as the Acer will, and type into rzsh"
 	@echo "  image-selfhost - Build the image with the compiler sources at /src/rz (#5233)"
 	@echo "  test-selfhost  - Boot it and verify /src/rz against its MANIFEST.sha256"
 	@echo "  clean        - Remove build artifacts"
