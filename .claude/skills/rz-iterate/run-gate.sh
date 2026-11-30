@@ -111,7 +111,10 @@
 #     free general slot.  Must be below RZ_GATE_SLOTS (else no room gate
 #     ever runs).  On such a host room gates ignore .train-reserved: the
 #     next train has its own slot, and the time reservation would only idle
-#     a general one.  The log header says SLOTS=<n> TRAIN_SLOTS=<m>.
+#     a general one.  A starved room gate outranks trains for a general
+#     slot only: a train gate takes a free reserved one at any queue
+#     position (AGAST #5111), so neither idles beside the other.  The log
+#     header says SLOTS=<n> TRAIN_SLOTS=<m>.
 #     train.sh asks rz_train_free (host-env.sh) whether a host has a slot
 #     free for a train before it sends one there.
 #   * script by path (AGAST #3567): systemd unescapes and expands `$` in a
@@ -442,11 +445,15 @@ starved() {
     [ "$o" -gt "$e" ] && e=$o
     [ $((now - e)) -ge "$RZ_STARVE" ] 2>/dev/null
 }
-# The slots this gate may take, in the order it tries them (AGAST #4031): a
-# room gate the general ones, a train gate its reserved ones first, then any.
+# Slots a room gate may take, and the top ones RZ_TRAIN_SLOTS reserves for
+# trains (AGAST #4031).  reserved_slots is empty when nothing is reserved.
+general_slots() { seq 0 $((RZ_SLOTS - RZ_TSLOTS - 1)); }
+reserved_slots() { seq $((RZ_SLOTS - 1)) -1 $((RZ_SLOTS - RZ_TSLOTS)) 2>/dev/null; }
+# The slots this gate may take, in the order it tries them: a room gate the
+# general ones, a train gate its reserved ones first, then any.
 slots() {
-    if [ "$RZ_TRAIN" = 1 ]; then seq $((RZ_SLOTS - 1)) -1 0
-    else seq 0 $((RZ_SLOTS - RZ_TSLOTS - 1)); fi
+    if [ "$RZ_TRAIN" = 1 ]; then { reserved_slots; general_slots; }
+    else general_slots; fi
 }
 qlock() { exec 8>>"$Q.lock" && flock 8; }
 qunlock() { exec 8>&-; }
@@ -554,6 +561,21 @@ while :; do
                 break 2
             fi
         done
+    # A starved room gate ahead of us outranks trains for a *general* slot
+    # only (AGAST #5111): it can never take a reserved one, so a train gate
+    # takes a free reserved slot at any queue position rather than idle
+    # beside it.  A general slot still goes to the first waiter.
+    elif [ "$RZ_TRAIN" = 1 ]; then
+        for s in $(reserved_slots); do
+            exec 9>"$RZ_DIR/.gate-slot-$s"
+            if flock -n 9; then break 2; fi
+        done
+        if [ "$pos" = 1 ]; then
+            for s in $(general_slots); do
+                exec 9>"$RZ_DIR/.gate-slot-$s"
+                if flock -n 9; then break 2; fi
+            done
+        fi
     # Reservation before marker: the train writes .train-waiting before it
     # removes .train-reserved, so checking in this order never sees neither.
     elif [ "$pos" = 1 ] && train_reserved; then

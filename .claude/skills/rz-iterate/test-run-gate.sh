@@ -638,6 +638,31 @@ check '[[ $rc -eq 124 ]] && grep -q "^STARVED" "$(logof v5r)" && ! grep -q "^SLO
 stop "$(logof v5r)"; until_ '[[ ! -e "$RZ_TEST_ACTIVE/ritz-gate-v5r" ]]'
 touch "$RZ_TEST_RELEASE"; wait
 rm -f "$RES" "$OVR" "$MARK"
+# 21h. AGAST #5111: a starved room gate outranks trains for a general slot
+# only.  With room gate A holding slot 0 and room gate S starved behind it,
+# a queued train gate must take its free reserved slot at once instead of
+# waiting behind S for slot 0, which S can neither take nor hand up.  When A
+# ends, S takes the freed general slot.
+rm -f "$RZ_TEST_RELEASE" "$RES" "$OVR" "$MARK"; : > "$RZ_TEST_ORDER"
+# Every gate on a host shares RZ_GATE_STARVE (host.env), so the train must
+# read S as starved too: export it for the whole scenario, not just S.
+export RZ_GATE_STARVE=0
+holdA='until [ -e "$RZ_TEST_RELEASE" ]; do sleep 0.1; done'
+RZ_TEST_NAME=A RZ_GATE_CMD="$holdA" gate "$W" v7a >/dev/null &
+until_ '[[ -n "$(logof v7a)" ]] && grep -q "^SLOT=" "$(logof v7a)"'
+check '[[ "$(slotof "$(logof v7a)")" == 0 ]]' "21h: the running room gate holds the general slot"
+RZ_TEST_NAME=S RZ_GATE_CMD="$fifo" gate "$W" v7s >/dev/null &
+until_ '[[ -n "$(logof v7s)" ]] && grep -q "^STARVED" "$(logof v7s)"'
+check '! grep -q "^SLOT=" "$(logof v7s)"' "21h: the starved room gate waits, holding no slot"
+# The train's own poll is fast enough to reach the free reserved slot; the
+# bounded timeout is its whole wait budget, so a 15 s finish is the pass.
+RZ_TEST_NAME=T RZ_GATE_TRAIN=1 RZ_GATE_POLL=1 RZ_GATE_CMD="$fifo" timeout 15 bash "$G" "$W" v7t >/dev/null; rc=$?
+check '[[ $rc -eq 0 && "$(slotof "$(logof v7t)")" == 1 ]]' "21h: the train gate takes its free reserved slot past a starved room gate (rc=$rc)"
+check 'grep -q "^WAITING.*position 2 " "$(logof v7t)"' "21h: it queued behind the starved room gate, not ahead of it"
+touch "$RZ_TEST_RELEASE"; wait
+check '[[ "$(tr "\n" " " < "$RZ_TEST_ORDER")" == "T S " ]]' "21h: the train runs while A holds slot 0, then S takes it (order: $(tr "\n" ' ' < "$RZ_TEST_ORDER"))" || diag v7a v7s v7t
+check '[[ "$(slotof "$(logof v7s)")" == 0 ]] && grep -qx EXIT=0 "$(logof v7s)"' "21h: the starved room gate then takes the freed general slot"
+rm -f "$RES" "$OVR" "$MARK"; unset RZ_GATE_STARVE
 # 21f. Validation: not below the slot count, or not a number, refuses.
 out="$(RZ_TRAIN_SLOTS=2 RZ_GATE_CMD='exit 0' gate "$W" v6 2>&1)"; rc=$?
 check '[[ $rc -eq 2 && "$out" == *"must be below RZ_GATE_SLOTS"* ]]' "RZ_TRAIN_SLOTS >= RZ_GATE_SLOTS is refused (rc=$rc)"
