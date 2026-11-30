@@ -10,7 +10,9 @@
 # The arena serves `iter`, `next`, `range`, `enumerate`, `zip`, `map`,
 # `filter` and `iter(callable, sentinel)`. A container's elements come from
 # the value model's payload. Calling a Python function is the VM's job, so the
-# steps that call one go through the `Caller` seam.
+# steps that call one go through the `Caller` seam; stepping is generic over
+# it, and a method can't be generic, so `iter_next`, `next_or` and `collect`
+# are free functions.
 
 import ritzlib.gvec { Vec, vec_new, vec_with_cap }
 import ritzlib.int_ops { checked_add }
@@ -146,6 +148,8 @@ impl IterArena
         match members_of(state)
             Some(run) => self.free_members(run)?
             None => pass
+        # Wrapping is safe: a handle is stale only until its slot has been
+        # reused 2**32 times.
         let retired: Node = Node { state: None, generation: handle.generation +% 1 }
         self.nodes.set(handle.index, retired)
         if not self.free.push(handle.index)
@@ -228,9 +232,8 @@ impl IterArena
 
     # SystemError unless `handle` names a live node.
     fn check_live(self: @IterArena, handle: IterHandle) -> Result<(), PyError>
-        match self.state(handle)
-            Ok(_) => Ok(())
-            Err(reason) => Err(reason)
+        let live: IterState = self.state(handle)?
+        Ok(())
 
     # Write `state` back to `handle`'s node, which a call made during the
     # step may have released.
@@ -239,9 +242,12 @@ impl IterArena
         self.nodes.set(handle.index, Node { state: Some(state), generation: handle.generation })
         Ok(())
 
-    # The `i`th iterator of `run`.
-    fn member(self: @IterArena, run: Members, i: i64) -> IterHandle
-        self.members.get(run.start + i)
+    # The `i`th iterator of `run`, or SystemError for a run the arena did
+    # not hand out.
+    fn member(self: @IterArena, run: Members, i: i64) -> Result<IterHandle, PyError>
+        if run.start < 0 or i < 0 or i >= self.members.len - run.start
+            return Err(system_error("a zip or map names member iterators it does not own"))
+        Ok(self.members.get(run.start + i))
 
     # A run holding `inners`, reusing a released run of the same length.
     fn add_members(self: @&IterArena, inners: [IterHandle]) -> Result<Members, PyError>
@@ -381,6 +387,8 @@ fn range_step(h: @&ValueHeap, from: i64, stop: i64, by: i64) -> Result<Step, PyE
     Ok(produced(IterState.Range { next: after, stop: stop, step: by }, item))
 
 fn items_step(h: @&ValueHeap, source: Value, at: i64) -> Result<Step, PyError>
+    if at < 0
+        return Err(bad_position())
     let object: @Object = match h.deref(source)
         Some(found) => found
         None => return Err(freed_value())
@@ -409,6 +417,8 @@ fn element_step(source: Value, items: @Vec<Value>, at: i64) -> Step
     produced(IterState.Items { source: source, next: at + 1 }, items.get(at))
 
 fn set_step(h: @&ValueHeap, source: Value, at: i64, size: i64) -> Result<Step, PyError>
+    if at < 0
+        return Err(bad_position())
     let object: @Object = match h.deref(source)
         Some(found) => found
         None => return Err(freed_value())
@@ -424,6 +434,8 @@ fn set_step(h: @&ValueHeap, source: Value, at: i64, size: i64) -> Result<Step, P
         Dict | NoneObject | Bool | Function | Type | Generator => Err(source_changed())
 
 fn dict_keys_step(h: @&ValueHeap, source: Value, at: i64, size: i64) -> Result<Step, PyError>
+    if at < 0
+        return Err(bad_position())
     let object: @Object = match h.deref(source)
         Some(found) => found
         None => return Err(freed_value())
@@ -504,7 +516,7 @@ fn gather<C: Caller>(
         return Ok(None)
     var items: Vec<Value> = vec_with_cap<Value>(run.len)
     for i in 0..run.len
-        match iter_next(arena, arena.member(run, i), h, caller)?
+        match iter_next(arena, arena.member(run, i)?, h, caller)?
             Some(item) => push_value(@&items, item)?
             None =>
                 match rule
@@ -522,7 +534,7 @@ fn uneven_end<C: Caller>(
     if ended_at > 0
         return Err(uneven(who, ended_at, "shorter"))
     for j in 1..run.len
-        match iter_next(arena, arena.member(run, j), h, caller)?
+        match iter_next(arena, arena.member(run, j)?, h, caller)?
             Some(_) => return Err(uneven(who, j, "longer"))
             None => pass
     Ok(None)
@@ -558,6 +570,9 @@ fn not_an_index(type_name: StrView) -> PyError
     var message: String = string_new()
     format_into(@&message, "'{type_name}' object cannot be interpreted as an integer")
     type_error(message.as_view())
+
+fn bad_position() -> PyError
+    system_error("an iterator's position is negative")
 
 fn stale_handle() -> PyError
     system_error("an iterator handle names no live iterator")
