@@ -1,0 +1,419 @@
+# rythoz/heap.ritz - the VM heap: object headers, reference counts and a
+# size-class allocator.
+#
+# Every Python object begins with an `ObjHeader`. The heap owns object memory
+# in a slot table and hands out `ObjId` handles rather than raw pointers; a
+# handle carries its slot's generation, so reading a freed or reused slot is
+# an error instead of a dangling read. Reference counts decide lifetime: the
+# release that reaches zero runs its kind's finaliser once and returns the
+# block to its size class. Immortal objects (PEP 683) take no part in counting
+# and are never freed. The cycle collector is not part of this module.
+#
+# Allocation never aborts. An exhausted allocator, an object over the heap's
+# cap, or a corrupt size is a `HeapError` the VM turns into `MemoryError`.
+#
+# The heap is single-threaded, like the rest of the interpreter under the GIL.
+
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+# The refcount an immortal object carries. It is never written, so it never
+# reaches zero and the object is never freed.
+pub const IMMORTAL_REFCOUNT: i64 = 0x7FFFFFFFFFFFFFFF
+
+# The largest payload an allocation will ask the host allocator for. Anything
+# larger is a corrupt or hostile size, refused before rounding could overflow
+# (safety.md: cap every size that comes from input).
+pub const MAX_PAYLOAD_BYTES: i64 = 1099511627776  # 2^40, 1 TiB
+
+# Header flag bits. `flags` is a bit set, not an enum: bits combine, and the
+# cycle collector's mark shares the byte with the finaliser's state.
+const FLAG_NONE: u8 = 0
+const FLAG_IMMORTAL: u8 = 1
+const FLAG_FINALIZED: u8 = 4
+
+# A type object's identity. The header keeps it so a debug dereference can
+# check that the payload is the type the handle's kind promises.
+pub struct TypeId
+    index: u32
+
+impl TypeId
+    # The id a type object is built with.
+    pub fn new(index: u32) -> TypeId
+        TypeId { index: index }
+
+    # The number this id was built from.
+    pub fn index(self: @TypeId) -> u32
+        self.index
+
+# One heap object's kind. The payload layout is the kind's own concern; the
+# handle carries the kind so a dereference can reject the wrong slot.
+pub enum ObjKind: u8
+    Int = 0
+    Float = 1
+    Str = 2
+    Bytes = 3
+    Tuple = 4
+    List = 5
+    Dict = 6
+    Set = 7
+    Function = 8
+    Type = 9
+    Generator = 10
+
+# A handle to a heap object. Copy type: storing or passing one costs nothing.
+# It names a slot and the generation the slot must still hold, and repeats
+# the kind for the dereference check.
+pub struct ObjId
+    index: u32
+    generation: u64
+    kind: ObjKind
+
+impl ObjId
+    # A handle from its parts. `Heap.alloc` is the normal source; this exists
+    # for a caller holding the parts (a debugger, an event log) and for tests.
+    # A handle that does not name a live slot is rejected on use, never
+    # trusted.
+    pub fn new(index: u32, generation: u64, kind: ObjKind) -> ObjId
+        ObjId { index: index, generation: generation, kind: kind }
+
+    # The slot index this handle names.
+    pub fn index(self: @ObjId) -> u32
+        self.index
+
+    # The generation its slot must still hold for the handle to resolve.
+    pub fn generation(self: @ObjId) -> u64
+        self.generation
+
+    # The object kind the handle was issued for.
+    pub fn kind(self: @ObjId) -> ObjKind
+        self.kind
+
+# The header every heap object begins with. Its payload follows, at offset
+# `sizeof(ObjHeader)`.
+pub struct ObjHeader
+    type_id: TypeId
+    refcount: i64
+    kind: ObjKind
+    flags: u8
+
+impl ObjHeader
+    # The object's type.
+    pub fn type_id(self: @ObjHeader) -> TypeId
+        self.type_id
+
+    # The current reference count. Immortal objects report `IMMORTAL_REFCOUNT`
+    # and it never changes.
+    pub fn refcount(self: @ObjHeader) -> i64
+        self.refcount
+
+    # The object's kind.
+    pub fn kind(self: @ObjHeader) -> ObjKind
+        self.kind
+
+    # True for an immortal object, whose count never moves and which the heap
+    # never frees.
+    pub fn is_immortal(self: @ObjHeader) -> bool
+        (self.flags & FLAG_IMMORTAL) != 0
+
+# Why an allocation or a reference change failed.
+pub enum HeapError
+    OutOfMemory    # the host allocator had no block, or the size was corrupt
+    CapExceeded    # the block would pass the heap's configured cap
+    InvalidSize    # a negative payload length
+    InvalidHandle  # the handle names no live slot, or is stale
+    WrongKind      # the handle's kind does not match the object's
+
+# A kind's release hook, called once by the release that reaches zero.
+#
+# It drops the references the object owns (decref of its children) and any
+# other kind-specific cleanup. It may resurrect the object by taking a new
+# reference; the heap re-checks the count afterwards and keeps the object
+# live. It must not release the object it is finalising. The heap it is given
+# stays alive for the call and is the same heap that owns the object.
+struct Finaliser
+    run: fn(@&Heap, ObjId) -> void
+
+# One slot-table entry. `storage` owns the object block, zeroed on allocation;
+# the header is its first bytes. `live` false, with the block released and the
+# generation moved on, is a free slot: the index is on the free list then.
+struct Slot
+    storage: Vec<u8>
+    block_size: i64     # bytes reserved for the block (its size class)
+    generation: u64
+    live: bool
+
+const PAGE_SIZE: i64 = 4096
+
+# The small-object size classes, as total block sizes (header included). The
+# last is the largest a bin supplies; past it the block is page-rounded and
+# ritzlib maps it on its own. The classes share ritzlib's boundaries, so a
+# rounded-up block still comes from one of its bins.
+const CLASS_SIZES: [16]i64 = [
+    32, 48, 64, 80, 96, 112, 128,
+    160, 192, 224, 256, 384, 512,
+    768, 1024, 2048
+]
+const LARGE_THRESHOLD: i64 = 2048
+
+# The largest `u32` slot index; a heap that reaches it cannot issue another
+# handle.
+const MAX_SLOT_INDEX: i64 = 4294967295
+
+# The block `total` bytes (header plus payload) is reserved from. Small
+# totals round up to a class; a large one rounds to whole pages.
+fn block_size_for(total: i64) -> i64
+    if total > LARGE_THRESHOLD
+        return ((total + PAGE_SIZE - 1) / PAGE_SIZE) * PAGE_SIZE
+    for size in CLASS_SIZES
+        if total <= size
+            return size
+    LARGE_THRESHOLD
+
+# The release hook a kind has until `set_finaliser` gives it one.
+fn no_finaliser(owner: @&Heap, id: ObjId)
+    pass
+
+# The VM heap. Owns every object block and the slot table that addresses
+# them. Move-only; dropping it releases every block still live.
+pub struct Heap
+    slots: Vec<Slot>
+    free: Vec<u32>                          # indices of released slots
+    finalisers: Vec<Finaliser>              # by kind index, grown on demand
+    used: i64                               # bytes currently reserved
+    live: i64                               # objects currently alive
+    has_cap: bool
+    cap: i64                                # valid when has_cap
+
+# An empty heap with no allocation cap.
+pub fn heap_new() -> Heap
+    heap_make(false, 0)
+
+# An empty heap that refuses a block which would take its reserved bytes past
+# `cap`. Zero refuses every object; a test or an embedded host uses this.
+pub fn heap_with_cap(cap: i64) -> Heap
+    heap_make(true, cap)
+
+fn heap_make(has_cap: bool, cap: i64) -> Heap
+    Heap {
+        slots: vec_new<Slot>(),
+        free: vec_new<u32>(),
+        finalisers: vec_new<Finaliser>(),
+        used: 0,
+        live: 0,
+        has_cap: has_cap,
+        cap: cap,
+    }
+
+impl Heap
+    # A new object of `kind` with `payload_size` bytes after the header,
+    # owned once. Err when the heap or the host allocator cannot supply it,
+    # or the size is invalid: never an abort.
+    pub fn alloc(
+        self: @&Heap, kind: ObjKind, type_id: TypeId, payload_size: i64
+    ) -> Result<ObjId, HeapError>
+        self.alloc_with(kind, type_id, payload_size, 1, FLAG_NONE)
+
+    # A new immortal object: its count is `IMMORTAL_REFCOUNT`, incref and
+    # decref leave it alone, and the heap never frees it. The singletons and
+    # interned small ints are allocated this way.
+    pub fn alloc_immortal(
+        self: @&Heap, kind: ObjKind, type_id: TypeId, payload_size: i64
+    ) -> Result<ObjId, HeapError>
+        self.alloc_with(kind, type_id, payload_size, IMMORTAL_REFCOUNT, FLAG_IMMORTAL)
+
+    # Take one more owned reference. An immortal object's count is not
+    # written. Err when the handle does not resolve.
+    pub fn incref(self: @&Heap, id: ObjId) -> Result<(), HeapError>
+        let header: *ObjHeader = self.header_for(id)?
+        if (header.flags & FLAG_IMMORTAL) != 0
+            return Ok(())
+        header.refcount = header.refcount + 1
+        Ok(())
+
+    # Release one owned reference. The release that reaches zero runs the
+    # kind's finaliser once; if the finaliser resurrected the object, it stays
+    # live, otherwise its block is returned to its size class. Err when the
+    # handle does not resolve.
+    pub fn decref(self: @&Heap, id: ObjId) -> Result<(), HeapError>
+        let header: *ObjHeader = self.header_for(id)?
+        if (header.flags & FLAG_IMMORTAL) != 0
+            return Ok(())
+        # A live object's count is at least one; zero here would mean a
+        # finaliser is releasing the object it was handed.
+        if header.refcount <= 0
+            return Err(HeapError.InvalidHandle)
+        header.refcount = header.refcount - 1
+        if header.refcount > 0
+            return Ok(())
+
+        if (header.flags & FLAG_FINALIZED) == 0
+            header.flags = header.flags | FLAG_FINALIZED
+            let run: fn(@&Heap, ObjId) -> void = self.finaliser_for(id.kind)
+            run(self, id)
+            # The finaliser may have taken a new reference. The header has not
+            # moved: the slot table owns the block and nothing freed it.
+            if header.refcount > 0
+                return Ok(())
+
+        self.release(id.index as i64)
+        Ok(())
+
+    # The header of the object `id` names, as a copy. Err when the handle does
+    # not resolve or its kind does not match.
+    pub fn header(self: @Heap, id: ObjId) -> Result<ObjHeader, HeapError>
+        let header: *ObjHeader = self.header_for(id)?
+        Ok(*header)
+
+    # The current reference count, or Err when the handle does not resolve.
+    pub fn refcount(self: @Heap, id: ObjId) -> Result<i64, HeapError>
+        Ok(self.header_for(id)?.refcount)
+
+    # True when the handle names a live object of its kind.
+    pub fn is_live(self: @Heap, id: ObjId) -> bool
+        match self.header_for(id)
+            Ok(_) => true
+            Err(_) => false
+
+    # The bytes reserved for the object's block (its size class), or Err when
+    # the handle does not resolve.
+    pub fn object_size(self: @Heap, id: ObjId) -> Result<i64, HeapError>
+        let slot: *Slot = self.slot_for(id)?
+        Ok(slot.block_size)
+
+    # Install the release hook for `kind`. One hook serves every object of
+    # that kind; an object's own fields carry anything per-object. Err only
+    # when the hook table cannot grow, in which case the no-op hook stays.
+    pub fn set_finaliser(
+        self: @&Heap, kind: ObjKind, run: fn(@&Heap, ObjId) -> void
+    ) -> Result<(), HeapError>
+        let index: i64 = kind as i64
+        while self.finalisers.len() <= index
+            if not self.finalisers.push(Finaliser { run: no_finaliser })
+                return Err(HeapError.OutOfMemory)
+        self.finalisers.set(index, Finaliser { run: run })
+        Ok(())
+
+    # Bytes currently reserved by live objects.
+    pub fn bytes_used(self: @Heap) -> i64
+        self.used
+
+    # Objects currently alive.
+    pub fn live_count(self: @Heap) -> i64
+        self.live
+
+    # The allocation cap, or None when the heap has none.
+    pub fn cap(self: @Heap) -> Option<i64>
+        if self.has_cap
+            return Some(self.cap)
+        None
+
+    # The slot handle `id` names, after checking it is live and its generation
+    # still matches. Reads the table through a pointer; no borrow outlives it.
+    fn slot_for(self: @Heap, id: ObjId) -> Result<*Slot, HeapError>
+        let index: i64 = id.index as i64
+        if index >= self.slots.len()
+            return Err(HeapError.InvalidHandle)
+        let slot: *Slot = self.slots.as_ptr() + index
+        if not slot.live or slot.generation != id.generation
+            return Err(HeapError.InvalidHandle)
+        Ok(slot)
+
+    # The live object's header, after the slot and kind checks. The returned
+    # pointer is the block's first bytes, valid while the heap lives and the
+    # slot stays live; the caller holds no borrow of the table.
+    fn header_for(self: @Heap, id: ObjId) -> Result<*ObjHeader, HeapError>
+        let slot: *Slot = self.slot_for(id)?
+        let header: *ObjHeader = slot.storage.as_ptr() as *ObjHeader
+        if header.kind != id.kind
+            return Err(HeapError.WrongKind)
+        Ok(header)
+
+    # The release hook for `kind`, or the no-op before one is installed.
+    fn finaliser_for(self: @Heap, kind: ObjKind) -> fn(@&Heap, ObjId) -> void
+        let index: i64 = kind as i64
+        if index >= self.finalisers.len()
+            return no_finaliser
+        self.finalisers.get(index).run
+
+    # Allocation shared by the normal and immortal paths: the header starts
+    # with `refcount` references and `flags`.
+    fn alloc_with(self: @&Heap, kind: ObjKind, type_id: TypeId, payload_size: i64,
+                  refcount: i64, flags: u8) -> Result<ObjId, HeapError>
+        if payload_size < 0
+            return Err(HeapError.InvalidSize)
+        if payload_size > MAX_PAYLOAD_BYTES
+            return Err(HeapError.OutOfMemory)
+        let header_size: i64 = sizeof(ObjHeader)
+        let total: i64 = header_size + payload_size
+        let block: i64 = block_size_for(total)
+        if self.has_cap
+            if self.used >= self.cap or block > self.cap - self.used
+                return Err(HeapError.CapExceeded)
+
+        # Zeroed so the payload starts as a valid all-zero value; the header
+        # is written over it below. `vec_zeroed` leaves cap 0 only when the
+        # allocation failed.
+        let storage: Vec<u8> = vec_zeroed<u8>(block)
+        if storage.cap() == 0
+            return Err(HeapError.OutOfMemory)
+        let header: *ObjHeader = storage.as_ptr() as *ObjHeader
+        header.type_id = type_id
+        header.kind = kind
+        header.refcount = refcount
+        header.flags = flags
+
+        var index: i64 = self.slots.len()
+        var generation: u64 = 0
+        if self.free.len() > 0
+            let reused: u32 = self.free.pop()
+            index = reused as i64
+            let slot: *Slot = self.slots.as_ptr() + index
+            generation = slot.generation
+            slot.storage = storage
+            slot.block_size = block
+            slot.live = true
+        else
+            if index > MAX_SLOT_INDEX
+                # The block drops with `storage`; no handle could name it.
+                return Err(HeapError.OutOfMemory)
+            let pushed: bool = self.slots.push(Slot {
+                storage: storage,
+                block_size: block,
+                generation: 0,
+                live: true,
+            })
+            if not pushed
+                return Err(HeapError.OutOfMemory)
+
+        self.used = self.used + block
+        self.live = self.live + 1
+        Ok(ObjId.new(index as u32, generation, kind))
+
+    # Return slot `index`'s block to its size class and bump its generation so
+    # every handle to the old object is stale.
+    fn release(self: @&Heap, index: i64)
+        let slot: *Slot = self.slots.as_ptr() + index
+        let block: i64 = slot.block_size
+        # A slot's storage is owned by the table, not by a dropped binding, so
+        # `Vec<Slot>` does not release it: the heap does, here.
+        slot.storage.deinit()
+        slot.block_size = 0
+        slot.live = false
+        slot.generation = slot.generation + 1
+        self.used = self.used - block
+        self.live = self.live - 1
+        self.free.push(index as u32)
+
+# Releasing every block still live keeps valgrind quiet and makes the heap's
+# lifetime the interpreter's.
+impl Drop for Heap
+    fn drop(self: @&Heap)
+        let base: *Slot = self.slots.as_ptr()
+        let count: i64 = self.slots.len()
+        for i in 0..count
+            let slot: *Slot = base + i
+            if slot.live
+                slot.storage.deinit()
+                slot.live = false
