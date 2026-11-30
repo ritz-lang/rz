@@ -1,0 +1,972 @@
+# ritzlib/tz.ritz - time zones: TZif v2/v3 files, POSIX TZ rules, local time
+#
+# A `TimeZone` answers the question a civil timestamp cannot: which offset
+# from UTC was in effect at an instant, and what its author called that
+# offset. It reads an IANA zone file (`/usr/share/zoneinfo/...`, a TZif v1,
+# v2 or v3 file), a POSIX TZ string such as `EST5EDT,M3.2.0,M11.1.0`, or the
+# machine's own zone (`TimeZone.local()`: `$TZ`, else `/etc/localtime`).
+#
+#     match TimeZone.load("America/New_York")
+#         Ok(zone) =>
+#             let when: UnixTime = UnixTime { seconds: 1720000000, nanos: 0 }
+#             let off: Offset = zone.offset_at(when)
+#             # off.as_seconds() == -14400, off.abbreviation().eq("EDT")
+#         Err(e) => ...
+#
+# Past a file's last transition the footer's POSIX rules decide, and a file
+# without one keeps its last transition's type. `resolve_local` turns a wall
+# clock reading back into an instant and names the two cases a fixed offset
+# cannot: a time the clocks skipped (Nonexistent) and a time they passed
+# twice (Ambiguous, `earlier` before the change and `later` after it, as
+# Python's `fold`).
+#
+# The parser treats the file as hostile: every count is bounded by the bytes
+# left, every index is checked against its table, and a malformed file is an
+# `Err` rather than a panic. TZif offsets are read as signed integers in the
+# file's big-endian order; the calendar in ritzlib.datetime converts the
+# civil dates POSIX rules are written in.
+#
+# Harland has no zoneinfo yet: `load` and `local` return an error there,
+# while `utc`, `from_posix` and every operation on a built `TimeZone` work.
+
+import ritzlib.datetime { UnixTime, civil_from_days, days_from_civil, is_leap_year }
+import ritzlib.endian { endian_read_u32_be, endian_read_u64_be }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, O_RDONLY, fd_open }
+import ritzlib.fs { read_file, read_link }
+import ritzlib.gvec { Vec, vec_new, vec_with_cap }
+import ritzlib.int_ops { checked_sub }
+import ritzlib.option { Option }
+import ritzlib.os.env { env_get }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new, string_with_cap }
+import ritzlib.strview { StrView, strview_from_ptr }
+
+# The directory an IANA zone name is resolved under, and the file `local()`
+# falls back to when `$TZ` says nothing.
+const ZONEINFO_DIR: StrView = "/usr/share/zoneinfo"
+const LOCAL_FILE: StrView = "/etc/localtime"
+
+const TZIF_HEADER_LEN: i64 = 44
+const TZIF_MAGIC: [4]u8 = ['T', 'Z', 'i', 'f']
+const SECS_PER_MINUTE: i64 = 60
+const SECS_PER_HOUR: i64 = 3600
+const SECS_PER_DAY: i64 = 86400
+const NANOS_PER_SECOND: i64 = 1000000000
+
+# tzfile(5) fields a type index is a u8, so a file has at most this many.
+const MAX_TYPES: i64 = 256
+# A zone offset beyond a day in either direction is not a real zone; this is
+# the bound a type record's signed utoff is checked against.
+const MAX_TYPE_OFFSET: i64 = 93600          # 26:00
+# The POSIX syntax bounds: an offset is at most 24:00, and a rule's time of
+# day at most 167:00 (tzcode's limit).
+const MAX_POSIX_OFFSET_HOURS: i64 = 24
+const MAX_POSIX_RULE_HOURS: i64 = 167
+const DST_SHIFT: i64 = 3600                 # a DST name with no offset is +1:00
+const DEFAULT_RULE_TIME: i64 = 7200         # 02:00, POSIX's rule default
+const MAX_ABBR: i64 = 32
+# A TZif name and the path built from it must fit a syscall's buffer.
+const MAX_NAME: i64 = 4096
+# The largest zone file accepted. Real ones are tens of kilobytes; the cap
+# bounds what a hostile file can make the parser allocate.
+const MAX_ZONE_BYTES: i64 = 1048576
+# Beyond this instant the calendar no longer names a year, and the footer
+# rules are not applied; ritzlib.datetime covers +/-100,000,000 days.
+const MAX_RULE_INSTANT: i64 = 86400 * 100000000
+
+# Why a time zone could not be loaded or parsed.
+pub enum TzError
+    NameInvalid        # empty, absolute, `..`, `.`, // or NUL in the name
+    NameTooLong        # the name or the path built from it is 4096 bytes or more
+    Outside            # the file the name reached resolves outside the root
+    Unverifiable       # the opened file's real path could not be read back
+    Read(Errno)        # the zone file could not be opened or read
+    NotTzif            # the file does not begin with the TZif magic
+    TooBig             # the file is larger than MAX_ZONE_BYTES
+    Truncated          # a header, block or footer runs past the file
+    BadVersion(u8)     # a version byte that is not 0, '2' or '3'
+    BadCount           # a count that cannot fit or contradicts another
+    BadType            # a bad isdst byte, type index or offset
+    BadAbbreviation    # an abbreviation with no NUL before charcnt
+    UnsortedTransition # transition times that do not increase
+    BadFooter          # bytes after the v2 block that are not a TZ footer
+    TrailingData       # the footer is not the last thing in the file
+    BadPosix(PosixError)  # the footer or `$TZ` TZ string did not parse
+    NoMem              # a table could not be allocated
+
+# Why a POSIX TZ string did not parse.
+pub enum PosixError
+    EmptyName        # no standard-time or DST name
+    BadName          # a name under three letters, over 32, or a bad bracket
+    BadOffset        # an offset past 24:00 or with a malformed field
+    BadRule          # a transition rule outside its fields' ranges
+    MissingRules     # a DST name with no `,start,end`
+    ExtraText        # bytes after the end rule
+
+impl TzError
+    # One sentence naming what was wrong, for a program to print as is.
+    pub fn describe(self: TzError) -> String
+        match self
+            NameInvalid => string_from("the time zone name leaves the zoneinfo directory")
+            NameTooLong => string_from("the time zone name is too long")
+            Outside => string_from("the time zone file resolves outside the zoneinfo directory")
+            Unverifiable => string_from("the time zone file's real path could not be read")
+            Read(e) =>
+                var s: String = string_with_cap(64)
+                format_into(@&s, "cannot read the time zone file: {e.message()}")
+                s
+            NotTzif => string_from("the file is not a TZif time zone")
+            TooBig => string_from("the time zone file is too large")
+            Truncated => string_from("the time zone file is truncated")
+            BadVersion(v) =>
+                var s: String = string_with_cap(48)
+                format_into(@&s, "unsupported TZif version byte {v}")
+                s
+            BadCount => string_from("the time zone file has an impossible count")
+            BadType => string_from("the time zone file has a bad type record")
+            BadAbbreviation => string_from("the time zone file has an unterminated abbreviation")
+            UnsortedTransition => string_from("the time zone file's transitions are out of order")
+            BadFooter => string_from("the time zone file has a malformed footer")
+            TrailingData => string_from("the time zone file has trailing data")
+            BadPosix(p) =>
+                var s: String = string_with_cap(96)
+                format_into(@&s, "bad POSIX TZ string: {posix_error_text(p)}")
+                s
+            NoMem => string_from("the time zone tables could not be allocated")
+
+# The words for each PosixError, in one place so TzError.describe and any
+# caller agree.
+fn posix_error_text(e: PosixError) -> StrView
+    match e
+        EmptyName => "no zone name"
+        BadName => "a malformed zone name"
+        BadOffset => "a malformed or too-wide offset"
+        BadRule => "a malformed transition rule"
+        MissingRules => "a DST name with no start and end rules"
+        ExtraText => "text after the end rule"
+
+# A UTC offset in effect at one instant, with what the zone called it.
+pub struct Offset
+    offset_seconds: i64
+    dst: bool
+    abbr: StrView    # views the TimeZone it came from; that zone must outlive it
+
+impl Offset
+    # Seconds east of UTC (negative west).
+    pub fn as_seconds(self: Offset) -> i64
+        self.offset_seconds
+
+    # True while daylight saving time is in effect.
+    pub fn is_dst(self: Offset) -> bool
+        self.dst
+
+    # The zone's name for this offset ("EST", "+0545"); it views the
+    # TimeZone that produced it.
+    pub fn abbreviation(self: Offset) -> StrView
+        self.abbr
+
+# The instant a wall-clock reading names, or why it names one only loosely.
+pub enum LocalResolution
+    Unique(UnixTime)
+    Ambiguous                  # the clocks went back: two instants
+        earlier: UnixTime
+        later: UnixTime
+    Nonexistent                # the clocks went forward: no instant
+
+# One ttinfo record: the offset, its DST flag, and its abbreviation's place
+# in the zone's abbreviation blob.
+struct TzState
+    offset: i64
+    is_dst: bool
+    abbr_off: i64
+    abbr_len: i64
+
+# A POSIX TZ transition rule: the day and the local time of day it happens.
+struct PosixRule
+    kind: RuleKind
+    at: i64          # seconds after local midnight, may be negative
+
+enum RuleKind
+    JulianLean(i64)                        # Jn: 1..=365, February 29 not counted
+    DayOfYear(i64)                         # n: 0..=365, February 29 counted
+    MonthWeekDay                           # Mm.w.d, day 0 = Sunday
+        month: i64
+        week: i64
+        day: i64
+
+# A parsed POSIX TZ string: the two offsets and, when DST exists, the rules
+# that switch between them.
+struct PosixZone
+    std: TzState
+    dst: Option<TzState>
+    start: PosixRule    # the instant DST begins
+    end: PosixRule      # the instant DST ends
+
+# A time zone: its transitions and types, or a POSIX rule set with no
+# transitions at all.
+pub struct TimeZone
+    transitions: Vec<i64>     # UTC seconds, strictly increasing
+    indices: Vec<u8>          # type index at each transition
+    types: Vec<TzState>       # the ttinfo records
+    abbrs: String             # NUL-separated abbreviations; also POSIX names
+    footer: Option<PosixZone> # the rules used past the last transition
+    default_type: i64         # the type before the first transition
+
+# ============================================================================
+# TimeZone: construction and lookup
+# ============================================================================
+
+impl TimeZone
+    # UTC itself: offset 0, abbreviation "UTC", for every instant.
+    pub fn utc() -> TimeZone
+        var abbrs: String = string_from("UTC")
+        TimeZone {
+            transitions: vec_new<i64>(),
+            indices: vec_new<u8>(),
+            types: vec_new<TzState>(),
+            abbrs: abbrs,
+            footer: Some(PosixZone {
+                std: TzState { offset: 0, is_dst: false, abbr_off: 0, abbr_len: 3 },
+                dst: None,
+                start: default_rule(),
+                end: default_rule()
+            }),
+            default_type: 0
+        }
+
+    # The zone a POSIX TZ string names, such as `EST5EDT,M3.2.0,M11.1.0` or
+    # `<+0545>-5:45`. Its rules apply to every instant; no file is read.
+    # `Err(BadPosix)` names the part that did not parse.
+    pub fn from_posix(text: StrView) -> Result<TimeZone, TzError>
+        var abbrs: String = string_new()
+        match parse_posix(text, @&abbrs)
+            Ok(zone) =>
+                Ok(TimeZone {
+                    transitions: vec_new<i64>(),
+                    indices: vec_new<u8>(),
+                    types: vec_new<TzState>(),
+                    abbrs: abbrs,
+                    footer: Some(zone),
+                    default_type: 0
+                })
+            Err(e) => Err(TzError.BadPosix(e))
+
+    # The IANA zone `name` from `/usr/share/zoneinfo`. The name is relative
+    # and confined: an absolute path, `..`, `.`, an empty component or NUL
+    # is `Err(NameInvalid)`, and a file a symlink leads outside the
+    # directory to is `Err(Outside)`. `Err(Read)` for a missing zone.
+    pub fn load(name: StrView) -> Result<TimeZone, TzError>
+        load_confined(ZONEINFO_DIR, name)
+
+    # The zone `name` under `dir`, an absolute directory. Same confinement as
+    # load; this is how a test or a chroot names its own zoneinfo tree.
+    pub fn load_in(dir: StrView, name: StrView) -> Result<TimeZone, TzError>
+        load_confined(dir, name)
+
+    # The zone file at `path`, read as it is (symlinks followed, no
+    # confinement): a trusted path such as `/etc/localtime`, or one `$TZ`
+    # gave absolutely.
+    pub fn load_file(path: StrView) -> Result<TimeZone, TzError>
+        match read_file(path)
+            Ok(text) => TimeZone.parse(text.as_view())
+            Err(e) => Err(TzError.Read(e))
+
+    # The zone `$TZ`'s value names: a `:name` form, an absolute path, a POSIX
+    # TZ string such as `EST5EDT,M3.2.0,M11.1.0`, or an IANA zone name. An
+    # empty value is `/etc/localtime`, as `local()` treats it.
+    pub fn from_tz(text: StrView) -> Result<TimeZone, TzError>
+        var value: StrView = text.trim()
+        if value.starts_with(":")
+            value = value.skip(1)
+        if value.is_empty()
+            return TimeZone.load_file(LOCAL_FILE)
+        if value.starts_with("/")
+            return TimeZone.load_file(value)
+        if looks_like_posix(value)
+            return TimeZone.from_posix(value)
+        TimeZone.load(value)
+
+    # The machine's zone: `$TZ` when it says something, else
+    # `/etc/localtime`. `$TZ` may be a zone name, a path, a `:name` form, or a
+    # POSIX TZ string. `Err(Read(NoEnt))` when neither a zone nor the local
+    # file can be read.
+    pub fn local() -> Result<TimeZone, TzError>
+        match env_get("TZ")
+            Some(tz) => TimeZone.from_tz(tz)
+            None => TimeZone.load_file(LOCAL_FILE)
+
+    # Parse an in-memory TZif file (version 1, 2 or 3). Every count and index
+    # is bounded by `data`, so a hostile file is an `Err`, never a panic.
+    # This is `load` without the file: a test parses a recorded zone here.
+    pub fn parse(data: StrView) -> Result<TimeZone, TzError>
+        parse_tzif(data)
+
+    # The offset in effect at `t`, with its DST flag and abbreviation. The
+    # abbreviation views this zone, which must outlive the Offset.
+    pub fn offset_at(self: @TimeZone, t: UnixTime) -> Offset
+        let state: TzState = self.state_at(t.seconds)
+        Offset {
+            offset_seconds: state.offset,
+            dst: state.is_dst,
+            abbr: self.abbrs.as_view().skip(state.abbr_off).take(state.abbr_len)
+        }
+
+    # The instant a wall-clock reading names. `local` is the civil time read
+    # as if it were UTC (build it with `UtcDateTime.to_unix`). A time the
+    # clocks skipped is Nonexistent; one they passed twice is Ambiguous,
+    # with `earlier` and `later` both mapping to the same reading.
+    pub fn resolve_local(self: @TimeZone, local: UnixTime) -> LocalResolution
+        let offsets: Vec<i64> = self.collect_offsets()
+        var instants: Vec<i64> = vec_new<i64>()
+        for i in 0..offsets.len()
+            let offset: i64 = offsets.get(i)
+            let candidate: Option<i64> = checked_sub(local.seconds, offset)
+            match candidate
+                Some(t) =>
+                    if self.state_at(t).offset == offset
+                        push_unique_int(@&instants, t)
+                None => pass
+        let count: i64 = instants.len()
+        if count == 0
+            return LocalResolution.Nonexistent
+        sort_ints(@&instants)
+        let first: UnixTime = UnixTime { seconds: instants.get(0), nanos: local.nanos }
+        if count == 1
+            return LocalResolution.Unique(first)
+        LocalResolution.Ambiguous {
+            earlier: first,
+            later: UnixTime { seconds: instants.get(1), nanos: local.nanos }
+        }
+
+    # The state in effect at `seconds`: the transition at or before it, the
+    # footer past the last one, and the default type before the first.
+    fn state_at(self: @TimeZone, seconds: i64) -> TzState
+        let count: i64 = self.transitions.len()
+        if count > 0
+            if seconds < self.transitions.get(0)
+                return self.types.get(self.default_type)
+            if seconds >= self.transitions.get(count - 1)
+                match self.footer
+                    Some(f) => return f.state_at(seconds)
+                    None => pass
+                return self.types.get(self.indices.get(count - 1) as i64)
+            let index: i64 = self.transition_index(seconds)
+            return self.types.get(self.indices.get(index) as i64)
+        match self.footer
+            Some(f) => f.state_at(seconds)
+            None =>
+                if self.types.is_empty()
+                    TzState { offset: 0, is_dst: false, abbr_off: 0, abbr_len: 0 }
+                else
+                    self.types.get(self.default_type)
+
+    # The index of the last transition at or before `seconds`, for `seconds`
+    # in [first, last). The caller has checked those bounds.
+    fn transition_index(self: @TimeZone, seconds: i64) -> i64
+        var lo: i64 = 0
+        var hi: i64 = self.transitions.len() - 1
+        while lo < hi
+            let mid: i64 = lo + (hi - lo + 1) / 2
+            if self.transitions.get(mid) <= seconds
+                lo = mid
+            else
+                hi = mid - 1
+        lo
+
+    # Every offset this zone can name, each once: the types' and the footer's.
+    fn collect_offsets(self: @TimeZone) -> Vec<i64>
+        var out: Vec<i64> = vec_new<i64>()
+        for i in 0..self.types.len()
+            push_unique_int(@&out, self.types.get(i).offset)
+        match self.footer
+            Some(f) =>
+                push_unique_int(@&out, f.std.offset)
+                match f.dst
+                    Some(d) => push_unique_int(@&out, d.offset)
+                    None => pass
+            None => pass
+        out
+
+    # The type used before the first transition: the first standard-time
+    # type, or type 0 when every type is DST.
+    fn choose_default_type(self: @TimeZone) -> i64
+        for i in 0..self.types.len()
+            if not self.types.get(i).is_dst
+                return i
+        0
+
+fn push_unique_int(xs: @&Vec<i64>, value: i64)
+    for i in 0..xs.len()
+        if xs.get(i) == value
+            return
+    xs.push(value)
+
+# Insertion sort: the candidates are at most one per type, a handful.
+fn sort_ints(xs: @&Vec<i64>)
+    for i in 1..xs.len()
+        let value: i64 = xs.get(i)
+        var j: i64 = i - 1
+        while j >= 0 and xs.get(j) > value
+            xs.set(j + 1, xs.get(j))
+            j -= 1
+        xs.set(j + 1, value)
+
+# ============================================================================
+# POSIX TZ rules
+# ============================================================================
+
+impl PosixZone
+    # The state the footer rules give at `seconds`.
+    fn state_at(self: @PosixZone, seconds: i64) -> TzState
+        match self.dst
+            None => self.std
+            Some(dst) =>
+                if seconds > MAX_RULE_INSTANT or seconds < -MAX_RULE_INSTANT
+                    return self.std
+                let year: i64 = year_of(seconds)
+                var best: TzState = self.std
+                var best_at: i64 = 0
+                var found: bool = false
+                # Three years of rules bracket any instant in `year`:
+                # whichever hemisphere the zone is in, the latest transition
+                # at or before `seconds` is inside the window, and its state
+                # is the answer.
+                for k in 0..3
+                    let y: i64 = year - 1 + k
+                    let start_at: i64 = self.start.instant(y, self.std.offset)
+                    if start_at <= seconds and (not found or start_at > best_at)
+                        best = dst
+                        best_at = start_at
+                        found = true
+                    let end_at: i64 = self.end.instant(y, dst.offset)
+                    if end_at <= seconds and (not found or end_at > best_at)
+                        best = self.std
+                        best_at = end_at
+                        found = true
+                best
+
+impl PosixRule
+    # The UTC instant this rule fires in `year`, given the UTC offset in
+    # effect just before it: POSIX writes the rule in that offset's local
+    # time.
+    fn instant(self: @PosixRule, year: i64, offset_before: i64) -> i64
+        self.kind.day(year) * SECS_PER_DAY + self.at - offset_before
+
+impl RuleKind
+    # The day count of the local date this rule names in `year`.
+    fn day(self: @RuleKind, year: i64) -> i64
+        let jan1: i64 = match days_from_civil(year, 1, 1)
+            Ok(days) => days
+            Err(_) => 0
+        match self
+            JulianLean(n) =>
+                var shift: i64 = 0
+                if n >= 60 and is_leap_year(year)
+                    shift = 1
+                jan1 + n - 1 + shift
+            DayOfYear(n) => jan1 + n
+            MonthWeekDay { month, week, day } =>
+                let first: i64 = match days_from_civil(year, month, 1)
+                    Ok(days) => days
+                    Err(_) => jan1
+                let first_weekday: i64 = tz_floor_mod(first + 4, 7)   # 0 = Sunday
+                var day_of_month: i64 = 1 + tz_floor_mod(day - first_weekday, 7) + (week - 1) * 7
+                let month_length: i64 = tz_days_in_month(year, month)
+                if day_of_month > month_length
+                    day_of_month -= 7
+                first + day_of_month - 1
+
+# The civil year `seconds` falls in; 2000 outside the calendar's range.
+fn year_of(seconds: i64) -> i64
+    let days: i64 = tz_floor_div(seconds, SECS_PER_DAY)
+    match civil_from_days(days)
+        Ok(date) => date.year
+        Err(_) => 2000
+
+fn tz_days_in_month(year: i64, month: i64) -> i64
+    if month == 2 and is_leap_year(year)
+        return 29
+    TZ_MONTH_LENGTHS[month - 1]
+
+const TZ_MONTH_LENGTHS: [12]i64 = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+
+fn tz_floor_div(a: i64, b: i64) -> i64
+    var quotient: i64 = a / b
+    if a % b != 0 and ((a < 0) != (b < 0))
+        quotient -= 1
+    quotient
+
+fn tz_floor_mod(a: i64, b: i64) -> i64
+    a - tz_floor_div(a, b) * b
+
+fn default_rule() -> PosixRule
+    PosixRule { kind: RuleKind.DayOfYear(0), at: DEFAULT_RULE_TIME }
+
+# ============================================================================
+# POSIX TZ string parser
+# ============================================================================
+
+# A cursor over a TZ string. `at` is the next byte to read; `peek` returns 0
+# at the end, which no byte of a name, offset or rule can be.
+struct TzScan
+    text: StrView
+    at: i64
+
+impl TzScan
+    fn eof(self: @TzScan) -> bool
+        self.at >= self.text.len
+
+    fn peek(self: @TzScan) -> u8
+        if self.at >= self.text.len
+            return 0
+        self.text.get(self.at)
+
+    fn bump(self: @&TzScan)
+        self.at += 1
+
+    fn eat(self: @&TzScan, c: u8) -> bool
+        if self.peek() == c
+            self.at += 1
+            return true
+        false
+
+    # The decimal number at the cursor (up to `max_digits`), or None when
+    # there is no digit.
+    fn uint(self: @&TzScan, max_digits: i64) -> Option<i64>
+        var value: i64 = 0
+        var digits: i64 = 0
+        while digits < max_digits
+            if self.at >= self.text.len
+                break
+            let c: u8 = self.text.get(self.at)
+            if c < '0' or c > '9'
+                break
+            value = value * 10 + ((c - '0') as i64)
+            self.at += 1
+            digits += 1
+        if digits == 0
+            return None
+        Some(value)
+
+# `v`, or `why` when there is nothing there.
+fn need(v: Option<i64>, why: PosixError) -> Result<i64, PosixError>
+    match v
+        Some(n) => Ok(n)
+        None => Err(why)
+
+fn tz_is_digit(c: u8) -> bool
+    c >= '0' and c <= '9'
+
+fn tz_is_alpha(c: u8) -> bool
+    (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z')
+
+# Parse `text` as a POSIX TZ string, appending its two names to `abbrs`.
+fn parse_posix(text: StrView, abbrs: @&String) -> Result<PosixZone, PosixError>
+    var scan: TzScan = TzScan { text: text, at: 0 }
+    let std_name: StrView = parse_zone_name(@&scan)?
+    let std_west: i64 = parse_offset(@&scan)?
+    let std_state: TzState = append_state(abbrs, std_name, 0 - std_west, false)
+    if scan.eof()
+        return Ok(PosixZone {
+            std: std_state,
+            dst: None,
+            start: default_rule(),
+            end: default_rule()
+        })
+    let dst_name: StrView = parse_zone_name(@&scan)?
+    var dst_west: i64 = std_west - DST_SHIFT
+    if not scan.eof() and scan.peek() != ','
+        dst_west = parse_offset(@&scan)?
+    let dst_state: TzState = append_state(abbrs, dst_name, 0 - dst_west, true)
+    if not scan.eat(',')
+        return Err(PosixError.MissingRules)
+    let start: PosixRule = parse_rule(@&scan)?
+    if not scan.eat(',')
+        return Err(PosixError.MissingRules)
+    let end: PosixRule = parse_rule(@&scan)?
+    if not scan.eof()
+        return Err(PosixError.ExtraText)
+    Ok(PosixZone {
+        std: std_state,
+        dst: Some(dst_state),
+        start: start,
+        end: end
+    })
+
+# Append `name` to the abbreviation blob and describe it as a state.
+fn append_state(abbrs: @&String, name: StrView, offset: i64, is_dst: bool) -> TzState
+    let at: i64 = abbrs.len()
+    abbrs.push_str(name)
+    TzState { offset: offset, is_dst: is_dst, abbr_off: at, abbr_len: name.len }
+
+# A `<...>` name or a run of at least three letters.
+fn parse_zone_name(scan: @&TzScan) -> Result<StrView, PosixError>
+    if scan.eof()
+        return Err(PosixError.EmptyName)
+    if scan.peek() == '<'
+        scan.bump()
+        let start: i64 = scan.at
+        while not scan.eof() and scan.peek() != '>'
+            let c: u8 = scan.peek()
+            if not (tz_is_alpha(c) or tz_is_digit(c) or c == '+' or c == '-')
+                return Err(PosixError.BadName)
+            scan.bump()
+        if scan.eof()
+            return Err(PosixError.BadName)
+        let end: i64 = scan.at
+        scan.bump()
+        if end - start < 1 or end - start > MAX_ABBR
+            return Err(PosixError.BadName)
+        return Ok(scan.text.slice(start, end))
+    let start: i64 = scan.at
+    while not scan.eof() and tz_is_alpha(scan.peek())
+        scan.bump()
+    let length: i64 = scan.at - start
+    if length < 3 or length > MAX_ABBR
+        return Err(PosixError.BadName)
+    Ok(scan.text.slice(start, start + length))
+
+# A POSIX offset: `[+-]hh[:mm[:ss]]`, signed as "added to local time to
+# reach UTC" (so `EST5` is five hours west).
+fn parse_offset(scan: @&TzScan) -> Result<i64, PosixError>
+    let sign: i64 = parse_sign(scan)
+    let hours: i64 = need(scan.uint(3), PosixError.BadOffset)?
+    if hours > MAX_POSIX_OFFSET_HOURS
+        return Err(PosixError.BadOffset)
+    var minutes: i64 = 0
+    var seconds: i64 = 0
+    if scan.eat(':')
+        minutes = need(scan.uint(2), PosixError.BadOffset)?
+        if minutes > 59
+            return Err(PosixError.BadOffset)
+        if scan.eat(':')
+            seconds = need(scan.uint(2), PosixError.BadOffset)?
+            if seconds > 59
+                return Err(PosixError.BadOffset)
+    Ok(sign * (hours * SECS_PER_HOUR + minutes * SECS_PER_MINUTE + seconds))
+
+# One rule: `Jn`, `n` or `Mm.w.d`, with an optional `/time`.
+fn parse_rule(scan: @&TzScan) -> Result<PosixRule, PosixError>
+    var rule: PosixRule = default_rule()
+    if scan.eat('J')
+        let n: i64 = need(scan.uint(3), PosixError.BadRule)?
+        if n < 1 or n > 365
+            return Err(PosixError.BadRule)
+        rule.kind = RuleKind.JulianLean(n)
+    else if scan.eat('M')
+        let month: i64 = need(scan.uint(2), PosixError.BadRule)?
+        if month < 1 or month > 12
+            return Err(PosixError.BadRule)
+        if not scan.eat('.')
+            return Err(PosixError.BadRule)
+        let week: i64 = need(scan.uint(1), PosixError.BadRule)?
+        if week < 1 or week > 5
+            return Err(PosixError.BadRule)
+        if not scan.eat('.')
+            return Err(PosixError.BadRule)
+        let day: i64 = need(scan.uint(1), PosixError.BadRule)?
+        if day > 6
+            return Err(PosixError.BadRule)
+        rule.kind = RuleKind.MonthWeekDay { month: month, week: week, day: day }
+    else
+        let n: i64 = need(scan.uint(3), PosixError.BadRule)?
+        if n > 365
+            return Err(PosixError.BadRule)
+        rule.kind = RuleKind.DayOfYear(n)
+    if scan.eat('/')
+        rule.at = parse_rule_time(scan)?
+    Ok(rule)
+
+# `[+-]hh[:mm[:ss]]` after a rule's `/`; a rule may name a time outside the
+# day, so the hour bound is 167 rather than 24.
+fn parse_rule_time(scan: @&TzScan) -> Result<i64, PosixError>
+    let sign: i64 = parse_sign(scan)
+    let hours: i64 = need(scan.uint(3), PosixError.BadRule)?
+    if hours > MAX_POSIX_RULE_HOURS
+        return Err(PosixError.BadRule)
+    var minutes: i64 = 0
+    var seconds: i64 = 0
+    if scan.eat(':')
+        minutes = need(scan.uint(2), PosixError.BadRule)?
+        if minutes > 59
+            return Err(PosixError.BadRule)
+        if scan.eat(':')
+            seconds = need(scan.uint(2), PosixError.BadRule)?
+            if seconds > 59
+                return Err(PosixError.BadRule)
+    Ok(sign * (hours * SECS_PER_HOUR + minutes * SECS_PER_MINUTE + seconds))
+
+fn parse_sign(scan: @&TzScan) -> i64
+    if scan.eat('-')
+        return -1
+    scan.eat('+')
+    1
+
+# Does `text` open like a POSIX TZ string (a name followed by an offset
+# digit or sign) rather than a zone name such as `America/New_York`?
+fn looks_like_posix(text: StrView) -> bool
+    var scan: TzScan = TzScan { text: text, at: 0 }
+    match parse_zone_name(@&scan)
+        Ok(_) =>
+            if scan.eof()
+                return false
+            let c: u8 = scan.peek()
+            tz_is_digit(c) or c == '+' or c == '-'
+        Err(_) => false
+
+# ============================================================================
+# Reading a zone
+# ============================================================================
+
+# Validate `name` as a relative path with no way out of its root: not
+# absolute, no empty, `.` or `..` component, no NUL, and not too long.
+fn validate_name(name: StrView) -> Result<(), TzError>
+    if name.is_empty() or name.starts_with("/") or name.ends_with("/")
+        return Err(TzError.NameInvalid)
+    if name.len >= MAX_NAME
+        return Err(TzError.NameTooLong)
+    var rest: StrView = name
+    while not rest.is_empty()
+        let end: i64 = rest.find_byte('/')
+        let part: StrView = rest.take(end)
+        if part.is_empty() or part.eq(".") or part.eq("..")
+            return Err(TzError.NameInvalid)
+        for i in 0..part.len
+            if part.get(i) == 0
+                return Err(TzError.NameInvalid)
+        if end >= rest.len
+            break
+        rest = rest.skip(end + 1)
+    Ok(())
+
+fn strip_trailing_slashes(path: StrView) -> StrView
+    var base: StrView = path
+    while base.len > 1 and base.ends_with("/")
+        base = base.take(base.len - 1)
+    base
+
+# Open `dir/name`, verify the kernel resolved it still under `dir`, then read
+# it: the lexical gate is validate_name, and the real path check catches a
+# symlink that leads out.
+fn load_confined(dir: StrView, name: StrView) -> Result<TimeZone, TzError>
+    validate_name(name)?
+    let base: StrView = strip_trailing_slashes(dir)
+    var path: String = string_from(base)
+    path.push('/')
+    path.push_str(name)
+    var file: Fd = match fd_open(path.as_view(), O_RDONLY, 0)
+        Ok(f) => f
+        Err(e) => return Err(TzError.Read(e))
+    match file.stat()
+        Ok(status) =>
+            if status.st_size < 0 or status.st_size > MAX_ZONE_BYTES
+                file.close()
+                return Err(TzError.TooBig)
+        Err(e) =>
+            file.close()
+            return Err(TzError.Read(e))
+    var link: String = string_from("/proc/self/fd/")
+    link.push_i64(file.raw() as i64)
+    let resolved: Result<String, Errno> = read_link(link.as_view())
+    match resolved
+        Ok(real) =>
+            var root: String = string_from(base)
+            root.push('/')
+            if not real.starts_with(root.as_view())
+                file.close()
+                return Err(TzError.Outside)
+        Err(_) =>
+            file.close()
+            return Err(TzError.Unverifiable)
+    var text: String = string_new()
+    match file.read_to_end(@&text)
+        Ok(_) => pass
+        Err(e) =>
+            file.close()
+            return Err(TzError.Read(e))
+    file.close()
+    TimeZone.parse(text.as_view())
+
+# ============================================================================
+# TZif parser
+# ============================================================================
+
+# The six header counts, as i64 (they arrive as big-endian u32).
+struct Counts
+    isutcnt: i64
+    isstdcnt: i64
+    leapcnt: i64
+    timecnt: i64
+    typecnt: i64
+    charcnt: i64
+
+# What one parsed block yields: the zone so far and the byte just past it.
+struct BlockRead
+    zone: TimeZone
+    end: i64
+
+fn parse_tzif(data: StrView) -> Result<TimeZone, TzError>
+    if data.len > MAX_ZONE_BYTES
+        return Err(TzError.TooBig)
+    let bytes: [u8] = data.as_bytes()
+    if bytes.len < TZIF_HEADER_LEN
+        return Err(TzError.Truncated)
+    if not tzif_magic(bytes, 0)
+        return Err(TzError.NotTzif)
+    let version: u8 = bytes.get(4)
+    if version != 0 and version != '2' and version != '3'
+        return Err(TzError.BadVersion(version))
+    if version == 0
+        let counts: Counts = read_counts(bytes, 0)
+        validate_counts(@counts)?
+        let size: i64 = block_size(@counts, 4)
+        if size > bytes.len - TZIF_HEADER_LEN
+            return Err(TzError.Truncated)
+        let block: BlockRead = read_block(bytes, TZIF_HEADER_LEN, @counts, 4)?
+        return Ok(block.zone)
+    # A v2/v3 file repeats the header: the first block is the 32-bit one
+    # every reader must skip, and the second is the 64-bit one we use.
+    let v1_counts: Counts = read_counts(bytes, 0)
+    validate_counts(@v1_counts)?
+    let second: i64 = TZIF_HEADER_LEN + block_size(@v1_counts, 4)
+    if second > bytes.len or bytes.len - second < TZIF_HEADER_LEN
+        return Err(TzError.Truncated)
+    if not tzif_magic(bytes, second)
+        return Err(TzError.NotTzif)
+    let second_version: u8 = bytes.get(second + 4)
+    if second_version != '2' and second_version != '3'
+        return Err(TzError.BadVersion(second_version))
+    let counts: Counts = read_counts(bytes, second)
+    validate_counts(@counts)?
+    let body: i64 = second + TZIF_HEADER_LEN
+    let size: i64 = block_size(@counts, 8)
+    if size > bytes.len - body
+        return Err(TzError.Truncated)
+    var block: BlockRead = read_block(bytes, body, @counts, 8)?
+    attach_footer(@&block.zone, bytes, block.end)?
+    Ok(block.zone)
+
+fn tzif_magic(bytes: [u8], at: i64) -> bool
+    for i in 0..4
+        if bytes.get(at + i) != TZIF_MAGIC[i]
+            return false
+    true
+
+fn read_counts(bytes: [u8], header: i64) -> Counts
+    Counts {
+        isutcnt: endian_read_u32_be(bytes, header + 20) as i64,
+        isstdcnt: endian_read_u32_be(bytes, header + 24) as i64,
+        leapcnt: endian_read_u32_be(bytes, header + 28) as i64,
+        timecnt: endian_read_u32_be(bytes, header + 32) as i64,
+        typecnt: endian_read_u32_be(bytes, header + 36) as i64,
+        charcnt: endian_read_u32_be(bytes, header + 40) as i64
+    }
+
+# A type index is a byte and an abbreviation needs at least one byte, and
+# the two optional arrays are either absent or one per type. Every u32
+# count is already non-negative in i64; products of these bounds fit i64.
+fn validate_counts(counts: @Counts) -> Result<(), TzError>
+    if counts.typecnt < 1 or counts.typecnt > MAX_TYPES
+        return Err(TzError.BadCount)
+    if counts.charcnt < 1
+        return Err(TzError.BadCount)
+    if counts.isstdcnt != 0 and counts.isstdcnt != counts.typecnt
+        return Err(TzError.BadCount)
+    if counts.isutcnt != 0 and counts.isutcnt != counts.typecnt
+        return Err(TzError.BadCount)
+    Ok(())
+
+fn block_size(counts: @Counts, width: i64) -> i64
+    let times: i64 = counts.timecnt * width + counts.timecnt
+    let types: i64 = counts.typecnt * 6 + counts.charcnt
+    let extra: i64 = counts.leapcnt * (width + 4) + counts.isstdcnt + counts.isutcnt
+    times + types + extra
+
+# Read the transition, type and abbreviation tables at `at`. The caller has
+# checked that block_size fits the file; the per-record indexes are checked
+# here.
+fn read_block(bytes: [u8], at: i64, counts: @Counts, width: i64) -> Result<BlockRead, TzError>
+    var transitions: Vec<i64> = vec_with_cap<i64>(counts.timecnt)
+    for i in 0..counts.timecnt
+        let instant: i64 = read_time(bytes, at + i * width, width)
+        if i > 0 and instant <= transitions.get(i - 1)
+            return Err(TzError.UnsortedTransition)
+        transitions.push(instant)
+    let index_at: i64 = at + counts.timecnt * width
+    var indices: Vec<u8> = vec_with_cap<u8>(counts.timecnt)
+    for i in 0..counts.timecnt
+        let index: i64 = bytes.get(index_at + i) as i64
+        if index >= counts.typecnt
+            return Err(TzError.BadType)
+        indices.push(index as u8)
+    let type_at: i64 = index_at + counts.timecnt
+    let abbr_at: i64 = type_at + counts.typecnt * 6
+    var types: Vec<TzState> = vec_with_cap<TzState>(counts.typecnt)
+    for i in 0..counts.typecnt
+        let record: i64 = type_at + i * 6
+        let raw: u32 = endian_read_u32_be(bytes, record)
+        let offset: i64 = (raw as i32) as i64
+        if offset < -MAX_TYPE_OFFSET or offset > MAX_TYPE_OFFSET
+            return Err(TzError.BadType)
+        let dst_byte: u8 = bytes.get(record + 4)
+        if dst_byte > 1
+            return Err(TzError.BadType)
+        let desig: i64 = bytes.get(record + 5) as i64
+        if desig >= counts.charcnt
+            return Err(TzError.BadType)
+        var length: i64 = 0
+        while desig + length < counts.charcnt and bytes.get(abbr_at + desig + length) != 0
+            length += 1
+        if desig + length >= counts.charcnt
+            return Err(TzError.BadAbbreviation)
+        types.push(TzState {
+            offset: offset,
+            is_dst: dst_byte == 1,
+            abbr_off: desig,
+            abbr_len: length
+        })
+    var abbrs: String = string_with_cap(counts.charcnt)
+    abbrs.push_span(bytes.slice(abbr_at, abbr_at + counts.charcnt))
+    var zone: TimeZone = TimeZone {
+        transitions: transitions,
+        indices: indices,
+        types: types,
+        abbrs: abbrs,
+        footer: None,
+        default_type: 0
+    }
+    zone.default_type = zone.choose_default_type()
+    let tail: i64 = counts.charcnt + counts.leapcnt * (width + 4) + counts.isstdcnt + counts.isutcnt
+    Ok(BlockRead { zone: zone, end: abbr_at + tail })
+
+# A transition time: a signed big-endian 32- or 64-bit count. The u64 to i64
+# step reinterprets the same bits, which is what the format means.
+fn read_time(bytes: [u8], at: i64, width: i64) -> i64
+    if width == 4
+        return (endian_read_u32_be(bytes, at) as i32) as i64
+    endian_read_u64_be(bytes, at) as i64
+
+# Read the v2/v3 footer: a newline, the TZ string, a newline, and nothing
+# after it. An empty TZ string leaves the last transition's type in force.
+fn attach_footer(zone: @&TimeZone, bytes: [u8], at: i64) -> Result<(), TzError>
+    if at >= bytes.len
+        return Ok(())
+    if bytes.get(at) != '\n'
+        return Err(TzError.BadFooter)
+    var close: i64 = at + 1
+    while close < bytes.len and bytes.get(close) != '\n'
+        close += 1
+    if close >= bytes.len
+        return Err(TzError.Truncated)
+    if close != bytes.len - 1
+        return Err(TzError.TrailingData)
+    if close == at + 1
+        return Ok(())
+    let footer_bytes: [u8] = bytes.slice(at + 1, close)
+    let text: StrView = strview_from_ptr(footer_bytes.ptr, footer_bytes.len)
+    match parse_posix(text, @&zone.abbrs)
+        Ok(footer) =>
+            zone.footer = Some(footer)
+            Ok(())
+        Err(e) => Err(TzError.BadPosix(e))
