@@ -61,14 +61,20 @@ entry:
   ret i32 %t
 }
 
-@__ritz_platform_nl = private constant [1 x i8] c"\0A"
-
+; The newline is stack storage, not a private constant: an absolute
+; (R_X86_64_64) relocation against a local symbol is not allowed in a PIE,
+; and rllvm lowers `ptrtoint @constant` to exactly that. An alloca is
+; frame-relative, so the shim links through both rld and ld.lld (AGAST
+; #5094: the producer bootstrap links every bin, including the Harland
+; ones, with ld).
 define weak void @ritz_platform_fatal(i8* %msg, i64 %len, i32 %status) {
 entry:
   %m = ptrtoint i8* %msg to i64
   %w1 = call i64 asm sideeffect "syscall", "={rax},{rax},{rdi},{rsi},{rdx},~{rcx},~{r11},~{memory}"(i64 1, i64 2, i64 %m, i64 %len)
-  %nl = ptrtoint [1 x i8]* @__ritz_platform_nl to i64
-  %w2 = call i64 asm sideeffect "syscall", "={rax},{rax},{rdi},{rsi},{rdx},~{rcx},~{r11},~{memory}"(i64 1, i64 2, i64 %nl, i64 1)
+  %nl = alloca i8, align 1
+  store i8 10, i8* %nl
+  %nlp = ptrtoint i8* %nl to i64
+  %w2 = call i64 asm sideeffect "syscall", "={rax},{rax},{rdi},{rsi},{rdx},~{rcx},~{r11},~{memory}"(i64 1, i64 2, i64 %nlp, i64 1)
   %s = sext i32 %status to i64
   %x = call i64 asm sideeffect "syscall", "={rax},{rax},{rdi},~{rcx},~{r11},~{memory}"(i64 20, i64 %s)
   unreachable

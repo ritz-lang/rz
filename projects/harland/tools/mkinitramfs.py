@@ -25,8 +25,52 @@ def _find_elf(name: str, dirs: tuple[Path, ...]) -> Path | None:
     return None
 
 
+def _split_spec(spec: str) -> tuple[Path, str]:
+    """`SRC:DEST` from --file/--dir: SRC on this host, DEST in the image."""
+    src, sep, dest = spec.partition(":")
+    if not sep or not src or not dest:
+        raise SystemExit(f"mkinitramfs: expected SRC:DEST, got {spec!r}")
+    return Path(src), dest
+
+
+def _add_parent_dirs(tar: tarfile.TarFile, added: set[str], dest: str) -> None:
+    """Add every missing ancestor directory of image path `dest`.
+
+    The kernel's initramfs loader creates a directory when it reads a
+    directory entry; it does not create the parents, so `./share/ritzlib`
+    needs `./share` first (AGAST #5094)."""
+    parts = [p for p in dest.strip("/").split("/")[:-1] if p]
+    for i in range(len(parts)):
+        name = "./" + "/".join(parts[:i + 1])
+        if name in added:
+            continue
+        info = tarfile.TarInfo(name=name)
+        info.type = tarfile.DIRTYPE
+        info.mode = 0o755
+        tar.addfile(info)
+        added.add(name)
+
+
+def _add_extra(tar: tarfile.TarFile, specs: list[str], added: set[str],
+               directory: bool) -> None:
+    """`--file SRC:DEST` / `--dir SRC:DEST`: one host file or a whole host
+    directory tree at DEST in the image (the toolchain's runtime shim,
+    linker script and ritzlib sources, AGAST #5094)."""
+    for spec in specs:
+        src, dest = _split_spec(spec)
+        if directory and not src.is_dir():
+            raise SystemExit(f"mkinitramfs: --dir {spec}: {src} is not a directory")
+        if not directory and not src.is_file():
+            raise SystemExit(f"mkinitramfs: --file {spec}: {src} is not a file")
+        _add_parent_dirs(tar, added, dest)
+        arcname = "./" + dest.strip("/")
+        tar.add(src, arcname=arcname, recursive=directory)
+        added.add(arcname)
+
+
 def create_initramfs(bin_dir: Path, output: Path, extra_files: dict = None,
-                     init: str | None = None, test_dir: Path | None = None):
+                     init: str | None = None, test_dir: Path | None = None,
+                     files: list[str] = (), dirs: list[str] = ()):
     """Create an initramfs TAR archive.
 
     Args:
@@ -39,6 +83,8 @@ def create_initramfs(bin_dir: Path, output: Path, extra_files: dict = None,
               ritz_check for its boot; None: init.elf, the Tier-1 suite.
         test_dir: Directory containing the test fixtures (/test, AGAST
                   #5092). None or a missing directory: no /test entries.
+        files: `SRC:DEST` host files to add at image path DEST.
+        dirs: `SRC:DEST` host directory trees to add at image path DEST.
     """
     search = (bin_dir,) if test_dir is None else (bin_dir, test_dir)
     init_elf = None
@@ -65,6 +111,7 @@ def create_initramfs(bin_dir: Path, output: Path, extra_files: dict = None,
 
             # Add directory structure first (required by Harland kernel)
             print("  Adding directories...")
+            added = {"./etc", "./bin", "./test", "./tmp"}
             add_dir("./etc")
             add_dir("./bin")
             add_dir("./test")
@@ -123,6 +170,14 @@ Goliath filesystem initialized.
                     extra_path.write_text(content)
                     tar.add(str(extra_path), arcname=f".{path}")
 
+            # Host files and directory trees at fixed image paths (AGAST
+            # #5094: the Harland link's runtime shim, linker script and
+            # ritzlib sources).
+            if files or dirs:
+                print("  Adding toolchain files...")
+                _add_extra(tar, list(files), added, directory=False)
+                _add_extra(tar, list(dirs), added, directory=True)
+
         # Check output type
         if output.suffix == ".qcow2":
             # Write TAR to qcow2 image
@@ -172,11 +227,17 @@ def main():
     parser.add_argument("--init", metavar="NAME",
                         help="install BIN_DIR/NAME.elf as /bin/init "
                              "(e.g. init_interactive: boot to rzsh)")
+    parser.add_argument("--file", action="append", default=[], metavar="SRC:DEST",
+                        help="add one host file at image path DEST (repeatable)")
+    parser.add_argument("--dir", action="append", default=[], metavar="SRC:DEST",
+                        help="add a host directory tree at image path DEST "
+                             "(repeatable)")
 
     args = parser.parse_args()
 
     create_initramfs(args.bin_dir, args.output, init=args.init,
-                     test_dir=args.test_dir)
+                     test_dir=args.test_dir,
+                     files=args.file, dirs=args.dir)
     return 0
 
 

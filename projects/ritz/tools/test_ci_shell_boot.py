@@ -491,6 +491,30 @@ def test_mkinitramfs_unknown_init_is_an_error(tmp_path):
     assert "nosuch" in r.stderr
 
 
+@pytest.mark.integration
+def test_mkinitramfs_file_and_dir_add_fixed_image_paths(tmp_path):
+    """AGAST #5094: --file SRC:DEST and --dir SRC:DEST put the Harland
+    link's runtime shim, linker script and ritzlib sources at fixed paths,
+    creating the parent directories the kernel's TAR loader needs."""
+    import tarfile
+    src = tmp_path / "ritz_start.o"
+    src.write_bytes(b"SHIM")
+    tree = tmp_path / "sources"
+    (tree / "fmt").mkdir(parents=True)
+    (tree / "sys.ritz").write_text("pub fn f()\n")
+    (tree / "fmt" / "digits.ritz").write_text("pub fn g()\n")
+    r = _mkinitramfs(tmp_path, "--file", f"{src}:/bin/ritz_start.o",
+                     "--dir", f"{tree}:/share/ritzlib")
+    assert r.returncode == 0, r.stdout + r.stderr
+    with tarfile.open(tmp_path / "i.tar") as t:
+        names = t.getnames()
+        assert "./share" in names, names
+        assert "./bin/ritz_start.o" in names
+        assert t.extractfile("./bin/ritz_start.o").read() == b"SHIM"
+        assert t.extractfile("./share/ritzlib/sys.ritz").read() == b"pub fn f()\n"
+        assert t.extractfile("./share/ritzlib/fmt/digits.ritz").read() == b"pub fn g()\n"
+
+
 def _plant_image(root: Path) -> None:
     """The OS image the boot consumes: out/ritz0/debug/ + MANIFEST (AGAST #5062)."""
     import hashlib

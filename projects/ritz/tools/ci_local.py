@@ -119,7 +119,7 @@ asks tools/ritz0_scope.py whether anything changed since <rev> can reach the
 "ritz0 unit tests" step, the longest in every gate, and each of the two
 regression steps ("Regression harness self-tests", "Differential corpus
 regression ..."), whose inputs are a measured part of projects/ritz. It also
-judges the harland boots as one group (~21 "Boot ..." steps in build-all and
+judges the harland boots as one group (~22 "Boot ..." steps in build-all and
 bootstrap): a change that can reach the OS, ritzlib or a compiler runs them,
 and anything else (docs, tools, a non-OS library) skips them. If nothing can
 reach a step (docs, .claude, ...: an allowlist; unknown means run), the step
@@ -225,7 +225,7 @@ _EXPR = re.compile(r"\$\{\{\s*env\.(\w+)\s*\}\}")
 
 def is_boot_step(name: str) -> bool:
     """Whether a step boots the OS (AGAST #5060): every `Boot ...` step in
-    main.yml's build-all and bootstrap jobs, ~21 of them, judged as one group
+    main.yml's build-all and bootstrap jobs, ~22 of them, judged as one group
     by tools/ritz0_scope.py's BOOTS read set.  "Bootstrap chain + regression
     matrix" is the compiler bootstrap, not a boot: it starts "Bootstrap", no
     trailing space."""

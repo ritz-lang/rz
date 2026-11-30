@@ -256,7 +256,13 @@ def test_large_model_bin_places_like_lld(rld, tmp_path):
     .ltext, .lrodata and .ldata are orphans, placed as ld.lld ranks them, and
     the segments hold the same sections. ld.lld rewrites .eh_frame (merged
     CIEs, a zero terminator), which moves what follows it, so addresses and
-    bytes are not compared."""
+    bytes are not compared.
+
+    The shim contributes no .rodata since AGAST #5094 (its newline is stack
+    storage), so .ltext is the first orphan and ld.lld ranks it before
+    .lrodata and .text (RF_LARGE_EXEC): .ltext has a PT_LOAD of its own,
+    .lrodata and .eh_frame share a read-only one, then .text's, then
+    .data's."""
     objs = [compile_ll("clang", RLLVM_CORPUS / "freestanding" / "harland_start.ll",
                        SHIM_FLAGS, tmp_path / "shim.o"),
             compile_ll("clang", RLLVM_CORPUS / "freestanding" / "large.ll",
@@ -268,7 +274,7 @@ def test_large_model_bin_places_like_lld(rld, tmp_path):
         return [s.name for s in e.sections if s.flags & SHF_ALLOC]
     assert alloc(got) == alloc(want)
     assert [p.flags for p in got.loads] == [p.flags for p in want.loads] == [
-        PF_R | PF_X, PF_R, PF_R | PF_W]
+        PF_R | PF_X, PF_R, PF_R | PF_X, PF_R | PF_W]
     assert segment_map(got) == segment_map(want)
     assert got.entry == want.entry
     assert len([line for line in r.stdout.splitlines() if "orphan" in line]) == 5
