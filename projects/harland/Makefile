@@ -21,7 +21,7 @@ ISO = $(BUILD_DIR)/harland.iso
 # Phony targets
 # ============================================================================
 
-.PHONY: all build clean test test-smp test-tier1 test-usb test-usb-kbd test-usb-msi test-usb-poll test-usb-hub test-hda kernel iso help inventory-img test-inventory image-selfhost test-selfhost laptop-img test-laptop
+.PHONY: all build clean test test-smp test-tier1 test-usb test-usb-kbd test-usb-msi test-usb-poll test-usb-hub test-hda net-latency kernel iso help inventory-img test-inventory image-selfhost test-selfhost laptop-img test-laptop
 
 all: kernel
 
@@ -158,6 +158,15 @@ image-selfhost:
 test-selfhost:
 	./tools/test_selfhost_boot.sh
 
+# The network latency gate (AGAST #4768, docs/RING2_NET.md "Rollout"): boots
+# QEMU and measures ICMP and UDP round-trip latency, plus the per-echo
+# switch, CR3 and syscall counts, on each owner of the guest's network stack.
+# Local only, not a CI step. NIC, SMP, SPIN, BURST and CPU pass through to
+# the script; its header lists the values.
+net-latency:
+	@echo "=== Network latency (NIC=$(NIC) SMP=$(SMP) SPIN=$(SPIN) BURST=$(BURST) CPU=$(CPU)) ==="
+	NIC="$(NIC)" SMP="$(SMP)" SPIN="$(SPIN)" BURST="$(BURST)" CPU="$(CPU)" ./tools/net_latency.sh
+
 # ============================================================================
 # Clean
 # ============================================================================
@@ -191,6 +200,7 @@ help:
 	@echo "  test-laptop  - Boot that exact image in QEMU as the Acer will, and type into rzsh"
 	@echo "  image-selfhost - Build the image with the compiler sources at /src/rz (#5233)"
 	@echo "  test-selfhost  - Boot it and verify /src/rz against its MANIFEST.sha256"
+	@echo "  net-latency    - Run the network latency gate (#4768; local only, not CI)"
 	@echo "  clean        - Remove build artifacts"
 	@echo "  help         - Show this help"
 	@echo ""
