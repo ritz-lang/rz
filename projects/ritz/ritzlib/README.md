@@ -132,6 +132,7 @@ pub fn main() -> i32
 | `random.ritz` | `ritzlib.random` | the OS CSPRNG, getrandom(2), as a Result |
 | `regex.ritz` | `ritzlib.regex` | regular expressions that run in linear time. |
 | `result.ritz` | `ritzlib.result` | `Result<T, E>`, a success value or an error |
+| `shlex.ritz` | `ritzlib.shlex` | POSIX shell word splitting and quoting |
 | `siphash.ritz` | `ritzlib.siphash` | SipHash-1-3 and SipHash-2-4 over a byte span |
 | `sort.ritz` | `ritzlib.sort` | stable in-place sorting of a Vec |
 | `span.ritz` | `ritzlib.span` | Non-owning views into contiguous memory |
