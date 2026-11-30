@@ -1,0 +1,485 @@
+# Tests for VecDeque<T>, the growable ring buffer in ritzlib.deque.
+import ritzlib.deque
+import ritzlib.gvec
+import ritzlib.option
+import ritzlib.span
+
+# A value that counts its drops, so the tests can prove the deque releases
+# each live element exactly once.
+var g_drops: i64 = 0
+
+# The differential test's deterministic generator (an LCG, so a failure
+# reproduces on the same commit) and its bounds.
+const LCG_SEED: u64 = 0x2545F4914F6CDD1D
+const LCG_MUL: u64 = 6364136223846793005
+const LCG_ADD: u64 = 1442695040888963407
+const VALUE_MOD: u64 = 1000
+const DIFF_STEPS: i64 = 100000
+const MODEL_CAP: i64 = 256
+
+struct Tracked
+    id: i64
+
+impl Drop for Tracked
+    fn drop(self: @&Tracked)
+        g_drops = g_drops + 1
+
+# ============================================================================
+# Basic ends
+# ============================================================================
+
+[[test]]
+fn test_deque_push_back_and_pop_back_is_lifo() -> i32
+    var d: VecDeque<i64> = VecDeque.new()
+    assert d.len() == 0, "a new deque is empty"
+    assert d.is_empty(), "a new deque is empty"
+    assert d.push_back(10), "push 10"
+    assert d.push_back(20), "push 20"
+    assert d.push_back(30), "push 30"
+    assert d.len() == 3, "three elements"
+    assert not d.is_empty(), "a non-empty deque is not empty"
+    match d.pop_back()
+        Some(x) =>
+            assert x == 30, "back is last pushed"
+        None =>
+            assert false, "a non-empty deque pops"
+    match d.pop_back()
+        Some(x) =>
+            assert x == 20, "then the one before"
+        None =>
+            assert false, "a non-empty deque pops"
+    match d.pop_back()
+        Some(x) =>
+            assert x == 10, "then the first"
+        None =>
+            assert false, "a non-empty deque pops"
+    assert d.len() == 0, "drained"
+    0
+
+[[test]]
+fn test_deque_push_front_and_pop_front_is_fifo_at_the_front() -> i32
+    var d: VecDeque<i64> = VecDeque.new()
+    assert d.push_front(10), "push 10"
+    assert d.push_front(20), "push 20"
+    assert d.push_front(30), "push 30"
+    match d.pop_front()
+        Some(x) =>
+            assert x == 30, "front is last pushed front"
+        None =>
+            assert false, "a non-empty deque pops"
+    match d.pop_front()
+        Some(x) =>
+            assert x == 20, "then the one before"
+        None =>
+            assert false, "a non-empty deque pops"
+    match d.pop_front()
+        Some(x) =>
+            assert x == 10, "then the first"
+        None =>
+            assert false, "a non-empty deque pops"
+    assert d.len() == 0, "drained"
+    0
+
+[[test]]
+fn test_deque_both_ends_together() -> i32
+    var d: VecDeque<i64> = VecDeque.new()
+    d.push_back(2)
+    d.push_back(3)
+    d.push_front(1)
+    d.push_front(0)
+    assert d.len() == 4, "four elements"
+    for i in 0..4
+        match d.get(i)
+            Some(x) =>
+                assert *x == i, "logical order is 0,1,2,3"
+            None =>
+                assert false, "in range"
+    match d.pop_front()
+        Some(x) =>
+            assert x == 0, "front is 0"
+        None =>
+            assert false, "non-empty"
+    match d.pop_back()
+        Some(x) =>
+            assert x == 3, "back is 3"
+        None =>
+            assert false, "non-empty"
+    match d.pop_front()
+        Some(x) =>
+            assert x == 1, "front is now 1"
+        None =>
+            assert false, "non-empty"
+    match d.pop_back()
+        Some(x) =>
+            assert x == 2, "back is now 2"
+        None =>
+            assert false, "non-empty"
+    assert d.len() == 0, "drained"
+    0
+
+[[test]]
+fn test_deque_empty_accessors_return_none() -> i32
+    var d: VecDeque<i64> = VecDeque.new()
+    assert d.pop_back().is_none(), "pop_back on empty"
+    assert d.pop_front().is_none(), "pop_front on empty"
+    assert d.front().is_none(), "front on empty"
+    assert d.back().is_none(), "back on empty"
+    assert d.get(0).is_none(), "get on empty"
+    assert d.get(-1).is_none(), "get(-1) on empty"
+    0
+
+[[test]]
+fn test_deque_front_and_back_lend_the_ends() -> i32
+    var d: VecDeque<i64> = VecDeque.new()
+    d.push_back(5)
+    d.push_back(6)
+    match d.front()
+        Some(x) =>
+            assert *x == 5, "front is 5"
+        None =>
+            assert false, "non-empty"
+    match d.back()
+        Some(x) =>
+            assert *x == 6, "back is 6"
+        None =>
+            assert false, "non-empty"
+    d.push_front(4)
+    match d.front()
+        Some(x) =>
+            assert *x == 4, "front is now 4"
+        None =>
+            assert false, "non-empty"
+    0
+
+[[test]]
+fn test_deque_get_out_of_range_is_none() -> i32
+    var d: VecDeque<i64> = VecDeque.new()
+    d.push_back(7)
+    assert d.get(0).is_some(), "0 is in range"
+    assert d.get(1).is_none(), "1 is past the end"
+    assert d.get(-1).is_none(), "negative is out of range"
+    0
+
+# ============================================================================
+# Wraparound and growth
+# ============================================================================
+
+[[test]]
+fn test_deque_wraps_at_every_capacity_1_to_64() -> i32
+    for cap in 1..=64
+        var d: VecDeque<i64> = VecDeque.with_capacity(cap)
+        assert d.len() == 0, "a fresh deque is empty"
+
+        # Fill from the back, then drain from the front: the head moves.
+        for a in 0..cap
+            assert d.push_back(a), "fill to capacity from the back"
+        for a in 0..cap
+            match d.pop_front()
+                Some(x) =>
+                    assert x == a, "front drains in order"
+                None =>
+                    assert false, "a full deque pops"
+
+        # Fill from the front: the head wraps below zero.
+        for b in 0..cap
+            assert d.push_front(b), "fill to capacity from the front"
+        var expect_front: i64 = cap - 1
+        for b in 0..cap
+            match d.get(b)
+                Some(x) =>
+                    assert *x == expect_front, "front-filled order"
+                None =>
+                    assert false, "in range"
+            expect_front = expect_front - 1
+        for b in 0..cap
+            match d.pop_back()
+                Some(x) =>
+                    assert x == b, "back drains reverse push order"
+                None =>
+                    assert false, "a full deque pops"
+
+        # Rotate the whole buffer: pop the front and push it to the back.
+        for c in 0..cap
+            assert d.push_back(c), "refill to capacity"
+        for c in 0..cap
+            match d.pop_front()
+                Some(x) =>
+                    assert x == c, "rotation pops the expected front"
+                    assert d.push_back(c), "rotation pushes it to the back"
+                None =>
+                    assert false, "a full deque pops"
+        for c in 0..cap
+            match d.get(c)
+                Some(x) =>
+                    assert *x == c, "rotation preserves order"
+                None =>
+                    assert false, "in range"
+    0
+
+[[test]]
+fn test_deque_growth_keeps_order() -> i32
+    var d: VecDeque<i64> = VecDeque.with_capacity(1)
+    for i in 0..100
+        assert d.push_back(i), "push beyond capacity grows"
+    assert d.len() == 100, "all pushed"
+    for j in 0..100
+        match d.get(j)
+            Some(x) =>
+                assert *x == j, "growth kept the order"
+            None =>
+                assert false, "in range"
+    var back: i64 = 100
+    for k in 0..100
+        assert d.push_front(back), "push_front beyond capacity grows"
+        back = back + 1
+    assert d.len() == 200, "both ends grew"
+    match d.front()
+        Some(x) =>
+            assert *x == 199, "the last push_front is first"
+        None =>
+            assert false, "non-empty"
+    match d.back()
+        Some(x) =>
+            assert *x == 99, "the last push_back is last"
+        None =>
+            assert false, "non-empty"
+    0
+
+[[test]]
+fn test_deque_with_capacity_reserves_slots() -> i32
+    var d: VecDeque<i64> = VecDeque.with_capacity(16)
+    assert d.is_empty(), "with_capacity starts empty"
+    assert d.cap() == 16, "exactly the requested capacity"
+    0
+
+[[test]]
+fn test_deque_with_capacity_of_zero_or_less_is_empty_and_grows() -> i32
+    var zero: VecDeque<i64> = VecDeque.with_capacity(0)
+    assert zero.len() == 0, "capacity 0 is empty"
+    assert zero.cap() == 0, "capacity 0 reserves no slot"
+    assert zero.push_back(1), "an empty deque still grows on push"
+    assert zero.cap() >= 1, "a push allocated a slot"
+    var negative: VecDeque<i64> = VecDeque.with_capacity(-5)
+    assert negative.len() == 0, "negative capacity is empty"
+    assert negative.cap() == 0, "negative capacity reserves no slot"
+    assert negative.push_front(2), "an empty deque still grows on push"
+    0
+
+# ============================================================================
+# Slices and iteration
+# ============================================================================
+
+[[test]]
+fn test_deque_as_slices_unwrapped() -> i32
+    var d: VecDeque<i64> = VecDeque.with_capacity(8)
+    d.push_back(1)
+    d.push_back(2)
+    d.push_back(3)
+    let s: DequeSlices<i64> = d.as_slices()
+    assert s.first.len == 3, "one run when the head is at the start"
+    assert s.second.len == 0, "no wrapped run"
+    assert s.first.get(0) == 1, "first run element 0"
+    assert s.first.get(2) == 3, "first run element 2"
+    0
+
+[[test]]
+fn test_deque_as_slices_wrapped() -> i32
+    var d: VecDeque<i64> = VecDeque.with_capacity(4)
+    for i in 1..5
+        d.push_back(i)
+    match d.pop_front()
+        Some(x) =>
+            assert x == 1, "the buffer now wraps"
+        None =>
+            assert false, "non-empty"
+    d.push_back(5)
+    let s: DequeSlices<i64> = d.as_slices()
+    assert s.first.len == 3, "first run from the head to the end"
+    assert s.second.len == 1, "second run from the start to the head"
+    assert s.first.get(0) == 2, "first run element 0"
+    assert s.first.get(2) == 4, "first run element 2"
+    assert s.second.get(0) == 5, "second run holds the newest"
+    0
+
+[[test]]
+fn test_deque_as_slices_empty() -> i32
+    var d: VecDeque<i64> = VecDeque.with_capacity(4)
+    let s: DequeSlices<i64> = d.as_slices()
+    assert s.first.len == 0, "no first run"
+    assert s.second.len == 0, "no second run"
+    0
+
+[[test]]
+fn test_deque_iterates_in_order_across_the_wrap() -> i32
+    var d: VecDeque<i64> = VecDeque.with_capacity(4)
+    for i in 1..5
+        d.push_back(i)
+    match d.pop_front()
+        Some(x) =>
+            assert x == 1, "the walk starts wrapped"
+        None =>
+            assert false, "non-empty"
+    d.push_back(5)
+    var it: DequeIter<i64> = d.iter()
+    var expect: i64 = 2
+    loop
+        match it.next()
+            Some(x) =>
+                assert *x == expect, "iteration follows logical order"
+                expect = expect + 1
+            None => break
+    assert expect == 6, "saw 2, 3, 4 and 5"
+    0
+
+[[test]]
+fn test_deque_iterates_an_empty_deque_once() -> i32
+    var d: VecDeque<i64> = VecDeque.new()
+    var it: DequeIter<i64> = d.iter()
+    assert it.next().is_none(), "an empty deque yields nothing"
+    0
+
+# ============================================================================
+# Drop counts
+# ============================================================================
+
+[[test]]
+fn test_deque_drop_releases_every_live_element_once() -> i32
+    g_drops = 0
+    if true
+        var d: VecDeque<Tracked> = VecDeque.new()
+        d.push_back(Tracked { id: 2 })
+        d.push_front(Tracked { id: 1 })
+        d.push_back(Tracked { id: 3 })
+        assert g_drops == 0, "the deque owns what it holds"
+        let gone = d.pop_front()
+        match gone
+            Some(t) =>
+                assert t.id == 1, "the popped element"
+            None =>
+                assert false, "non-empty"
+        assert g_drops == 1, "the popped element dropped once"
+        d.clear()
+        assert g_drops == 3, "clear drops the two remaining"
+    assert g_drops == 3, "an emptied deque does not drop anything twice"
+    0
+
+[[test]]
+fn test_deque_growth_moves_elements_without_dropping_them() -> i32
+    g_drops = 0
+    if true
+        var d: VecDeque<Tracked> = VecDeque.with_capacity(1)
+        d.push_back(Tracked { id: 0 })
+        d.push_back(Tracked { id: 1 })
+        d.push_front(Tracked { id: 2 })
+        assert g_drops == 0, "growth moves elements; it does not drop them"
+        assert d.len() == 3, "all three are live"
+    assert g_drops == 3, "scope end drops every element once"
+    0
+
+[[test]]
+fn test_deque_drop_after_pop_leaves_the_rest_alone() -> i32
+    g_drops = 0
+    if true
+        var d: VecDeque<Tracked> = VecDeque.with_capacity(2)
+        d.push_back(Tracked { id: 0 })
+        d.push_back(Tracked { id: 1 })
+        let back = d.pop_back()
+        match back
+            Some(t) =>
+                assert t.id == 1, "popped the back"
+            None =>
+                assert false, "non-empty"
+        assert g_drops == 1, "only the popped element dropped"
+    assert g_drops == 2, "the survivor drops at scope end"
+    0
+
+# ============================================================================
+# Differential check against a Vec model
+# ============================================================================
+
+# Drive the deque through DIFF_STEPS random operations, comparing every result
+# with a Vec<i64> in logical order (the model), so an arithmetic slip at a
+# wrap or a grow shows up as a value mismatch rather than a crash only.
+[[test]]
+fn test_deque_differential_against_vec_model() -> i32
+    var d: VecDeque<i64> = VecDeque.with_capacity(8)
+    var model: Vec<i64> = vec_new<i64>()
+    var state: u64 = LCG_SEED
+    for step in 0..DIFF_STEPS
+        state = state *% LCG_MUL +% LCG_ADD
+        var op: i64 = ((state >> 33) % 6) as i64
+        if model.len() >= MODEL_CAP and op < 2
+            op = 2
+        state = state *% LCG_MUL +% LCG_ADD
+        let v: i64 = ((state >> 33) % VALUE_MOD) as i64
+        match op
+            0 =>
+                assert d.push_back(v), "model push_back"
+                assert model.push(v), "model push"
+            1 =>
+                assert d.push_front(v), "model push_front"
+                var next: Vec<i64> = vec_with_cap<i64>(model.len() + 1)
+                next.push(v)
+                for m in 0..model.len()
+                    next.push(model.get(m))
+                model = next
+            2 =>
+                if model.len() > 0
+                    let want: i64 = model.get(model.len() - 1)
+                    let gone: i64 = model.pop()
+                    assert gone == want, "model pop_back"
+                    match d.pop_back()
+                        Some(x) =>
+                            assert x == want, "deque pop_back"
+                        None =>
+                            assert false, "deque back is non-empty"
+                else
+                    assert d.pop_back().is_none(), "deque back is empty"
+            3 =>
+                if model.len() > 0
+                    let want: i64 = model.get(0)
+                    var rest: Vec<i64> = vec_with_cap<i64>(model.len() - 1)
+                    for n in 1..model.len()
+                        rest.push(model.get(n))
+                    model = rest
+                    match d.pop_front()
+                        Some(x) =>
+                            assert x == want, "deque pop_front"
+                        None =>
+                            assert false, "deque front is non-empty"
+                else
+                    assert d.pop_front().is_none(), "deque front is empty"
+            4 =>
+                if model.len() > 0
+                    let idx: i64 = v % model.len()
+                    match d.get(idx)
+                        Some(x) =>
+                            assert *x == model.get(idx), "deque get"
+                        None =>
+                            assert false, "deque get is in range"
+                    match d.front()
+                        Some(x) =>
+                            assert *x == model.get(0), "deque front"
+                        None =>
+                            assert false, "deque front is non-empty"
+                    match d.back()
+                        Some(x) =>
+                            assert *x == model.get(model.len() - 1), "deque back"
+                        None =>
+                            assert false, "deque back is non-empty"
+                else
+                    assert d.get(0).is_none(), "deque get is empty"
+            5 =>
+                assert d.len() == model.len(), "lengths agree"
+                var it: DequeIter<i64> = d.iter()
+                var seen: i64 = 0
+                loop
+                    match it.next()
+                        Some(x) =>
+                            assert *x == model.get(seen), "iterator order"
+                            seen = seen + 1
+                        None => break
+                assert seen == model.len(), "iterator saw every element"
+            _ => pass
+        assert d.len() == model.len(), "lengths agree after the op"
+    0
