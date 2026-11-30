@@ -1,0 +1,1341 @@
+# rythoz/value.ritz - Python's value model: tagged fixnums and heap objects.
+#
+# A `Value` is one machine word. Its low bit is the tag: 0 is a signed 63-bit
+# fixnum, 1 is an `ObjId` naming an object in a `ValueHeap`. Python's `int` is
+# the union of both, so arithmetic that leaves the fixnum range promotes to an
+# arbitrary-precision `BigInt` and comes back to a fixnum when it fits. No
+# integer path uses Ritz's trapping `+ - *` on unchecked values.
+#
+# The bit layout lives here and nowhere else; the rest of the runtime handles
+# `Value` values and heap handles, never a shifted word.
+
+import ritzlib.bigint { BigInt, bigint_from_i64, bigint_from_u64 }
+import ritzlib.cmp { Ordering }
+import ritzlib.float { Decimal, FloatValue, decompose, parse_f64 }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.int_ops { checked_add, checked_mul, checked_sub }
+import ritzlib.math.bits { f64_to_bits, is_finite, is_inf, is_nan }
+import ritzlib.math.round { Frexp, floor, fmod, frexp }
+import ritzlib.option { Option }
+import ritzlib.ptr { ptr_read }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_from_i64, string_new, string_with_cap }
+import ritzlib.strview { StrView }
+
+# The largest and smallest value that fits a 63-bit fixnum: -2**62 .. 2**62-1.
+pub const FIXNUM_MAX: i64 = 4611686018427387903
+pub const FIXNUM_MIN: i64 = -4611686018427387904
+
+# A magnitude this small converts to f64 without rounding.
+const EXACT_F64_INTEGER: i64 = 9007199254740992
+
+# Python's hash modulus (2**61-1), its hash width, and the infinity hash.
+const HASH_MODULUS: i64 = 2305843009213693951
+const HASH_MODULUS_U64: u64 = 2305843009213693951
+const HASH_BITS: i64 = 61
+const HASH_INF: i64 = 314159
+
+# CPython's tuple hash constants (_PyHASH_XXPRIME_*).
+const HASH_PRIME_1: u64 = 11400714785074694791
+const HASH_PRIME_2: u64 = 14029467366897019727
+const HASH_PRIME_5: u64 = 2870177450012600261
+const HASH_TUPLE_LEN_MIX: u64 = 3527539
+const HASH_MINUS_ONE: u64 = 18446744073709551615
+
+# A fixed hash for `None`: CPython derives it from the object's address, which
+# we cannot reproduce, but equal values must hash equal, so one constant does.
+const HASH_NONE: i64 = 1313821285
+
+# FNV-1a, used for text and bytes. CPython's str hash is SipHash under a
+# per-process random seed, so a memcmp of its values is not a stable oracle;
+# the model only promises equal text hashes equal.
+const FNV_OFFSET: u64 = 14695981039346656037
+const FNV_PRIME: u64 = 1099511628211
+
+# The most objects one heap can hold: the handle's index is 32 bits.
+const MAX_OBJECTS: i64 = 4294967295
+
+# Low bit of a Value word: 0 is a fixnum, 1 is a heap handle.
+const TAG_HEAP: u64 = 1
+const HEAP_INDEX_MASK: u64 = 4294967295
+const HEAP_KIND_SHIFT: i64 = 33
+
+# One heap object's kind. The payload layout belongs to the variant; a handle
+# carries the kind so dereferencing a wrong or freed slot can be refused.
+pub enum ObjKind: u8
+    Int = 0
+    Float = 1
+    Str = 2
+    Bytes = 3
+    Tuple = 4
+    List = 5
+    Dict = 6
+    Set = 7
+    Function = 8
+    Type = 9
+    Generator = 10
+    NoneType = 11
+    Bool = 12
+
+# Why a value operation produced no value.
+pub enum ValueError
+    TypeError                # the operands have no such operation
+    DivideByZero             # integer or float division by zero
+    Overflow                 # an integer too large to become a float
+    OutOfMemory              # the heap could not store a new object
+    Unhashable               # a list, dict or set used as a hash key
+    NotScalar                # repr/str is defined for scalars only
+
+impl ValueError
+    # The failure as one line, for a caller that prints it.
+    pub fn describe(self: ValueError) -> String
+        match self
+            TypeError => string_from("unsupported operand type")
+            DivideByZero => string_from("division by zero")
+            Overflow => string_from("integer too large to convert to float")
+            OutOfMemory => string_from("out of memory")
+            Unhashable => string_from("unhashable type")
+            NotScalar => string_from("value has no scalar representation")
+
+# A handle to one heap object: its slot index and kind. Copy; storing one is
+# free. The index is 32 bits so a whole id fits the tagged word.
+pub struct ObjId
+    index: u32
+    kind: ObjKind
+
+impl ObjId
+    # The slot index this handle names.
+    pub fn index(self: @ObjId) -> u32
+        self.index
+
+    # The kind its slot must hold for the handle to resolve.
+    pub fn kind(self: @ObjId) -> ObjKind
+        self.kind
+
+# A handle built from a slot index and kind, for a caller keeping the pair as
+# plain integers.
+pub fn obj_id(index: u32, kind: ObjKind) -> ObjId
+    ObjId { index: index, kind: kind }
+
+# One entry of a dict payload, in insertion order.
+pub struct DictEntry
+    key: Value
+    value: Value
+
+# The payload of a heap object. Int owns the arbitrary-precision value, so a
+# promoted result is one handle; the containers own their elements.
+pub enum Object
+    Int(BigInt)
+    Float(f64)
+    Str(String)
+    Bytes(Vec<u8>)
+    Tuple(Vec<Value>)
+    List(Vec<Value>)
+    Dict(Vec<DictEntry>)
+    Set(Vec<Value>)
+    NoneObject
+    Bool(bool)
+    Function
+    Type
+    Generator
+
+impl Object
+    # The kind of payload this is.
+    fn kind(self: @Object) -> ObjKind
+        match *self
+            Int(_) => ObjKind.Int
+            Float(_) => ObjKind.Float
+            Str(_) => ObjKind.Str
+            Bytes(_) => ObjKind.Bytes
+            Tuple(_) => ObjKind.Tuple
+            List(_) => ObjKind.List
+            Dict(_) => ObjKind.Dict
+            Set(_) => ObjKind.Set
+            NoneObject => ObjKind.NoneType
+            Bool(_) => ObjKind.Bool
+            Function => ObjKind.Function
+            Type => ObjKind.Type
+            Generator => ObjKind.Generator
+
+# A Python value: a fixnum immediate or a heap handle, in one word.
+pub struct Value
+    word: u64
+
+impl Value
+    # The immediate for `n`, or None when it falls outside the fixnum range.
+    pub fn small_int(n: i64) -> Option<Value>
+        if n < FIXNUM_MIN or n > FIXNUM_MAX
+            return None
+        Some(Value { word: (n << 1) as u64 })
+
+    # The value naming the heap object `id`. The caller must have allocated it.
+    pub fn handle(id: ObjId) -> Value
+        Value {
+            word: TAG_HEAP | ((id.index as u64) << 1) |
+                  (((id.kind as u8) as u64) << HEAP_KIND_SHIFT)
+        }
+
+    # True when the value is an immediate rather than a heap handle.
+    pub fn is_small_int(self: @Value) -> bool
+        (self.word & 1) == 0
+
+    # The immediate's integer, or None for a heap handle.
+    pub fn as_small_int(self: @Value) -> Option<i64>
+        if (self.word & 1) != 0
+            return None
+        Some((self.word as i64) >> 1)
+
+    # The heap handle, or None for an immediate.
+    pub fn as_obj_id(self: @Value) -> Option<ObjId>
+        if (self.word & 1) == 0
+            return None
+        let index: u64 = (self.word >> 1) & HEAP_INDEX_MASK
+        let tag: u8 = ((self.word >> HEAP_KIND_SHIFT) & 255) as u8
+        match kind_from_tag(tag)
+            Some(kind) => Some(ObjId { index: index as u32, kind: kind })
+            None => None
+
+    # self + other with Python's promotion. Float operands make a float.
+    pub fn add(self: @Value, h: @&ValueHeap, other: Value) -> Result<Value, ValueError>
+        let left: Value = *self
+        if is_float_like(left) or is_float_like(other)
+            let x: f64 = numeric_f64(h, left)?
+            let y: f64 = numeric_f64(h, other)?
+            return h.float(x + y)
+        if not is_int_like(left) or not is_int_like(other)
+            return Err(ValueError.TypeError)
+        match add_smalls(h, left, other)?
+            Some(sum) => return Ok(sum)
+            None => pass
+        let a: BigInt = bigint_of(h, left)?
+        let b: BigInt = bigint_of(h, other)?
+        from_bigint(h, a.add(@b))
+
+    # self - other with Python's promotion.
+    pub fn sub(self: @Value, h: @&ValueHeap, other: Value) -> Result<Value, ValueError>
+        let left: Value = *self
+        if is_float_like(left) or is_float_like(other)
+            let x: f64 = numeric_f64(h, left)?
+            let y: f64 = numeric_f64(h, other)?
+            return h.float(x - y)
+        if not is_int_like(left) or not is_int_like(other)
+            return Err(ValueError.TypeError)
+        match sub_smalls(h, left, other)?
+            Some(difference) => return Ok(difference)
+            None => pass
+        let a: BigInt = bigint_of(h, left)?
+        let b: BigInt = bigint_of(h, other)?
+        from_bigint(h, a.sub(@b))
+
+    # self * other with Python's promotion.
+    pub fn mul(self: @Value, h: @&ValueHeap, other: Value) -> Result<Value, ValueError>
+        let left: Value = *self
+        if is_float_like(left) or is_float_like(other)
+            let x: f64 = numeric_f64(h, left)?
+            let y: f64 = numeric_f64(h, other)?
+            return h.float(x * y)
+        if not is_int_like(left) or not is_int_like(other)
+            return Err(ValueError.TypeError)
+        match mul_smalls(h, left, other)?
+            Some(product) => return Ok(product)
+            None => pass
+        let a: BigInt = bigint_of(h, left)?
+        let b: BigInt = bigint_of(h, other)?
+        from_bigint(h, a.mul(@b))
+
+    # -self with Python's promotion.
+    pub fn neg(self: @Value, h: @&ValueHeap) -> Result<Value, ValueError>
+        let value: Value = *self
+        match value.as_small_int()
+            Some(n) => return promote(h, 0 - n)
+            None => pass
+        match kind_of(value)
+            Some(kind) =>
+                if kind == ObjKind.Float
+                    let f: f64 = match h.float_value(value)
+                        Some(number) => number
+                        None => return Err(ValueError.TypeError)
+                    return h.float(0.0 - f)
+                if kind == ObjKind.Int or kind == ObjKind.Bool
+                    let n: BigInt = bigint_of(h, value)?
+                    return from_bigint(h, n.neg())
+                Err(ValueError.TypeError)
+            None => Err(ValueError.TypeError)
+
+    # Floor division: self // other, as Python defines it for negatives.
+    pub fn floor_div(self: @Value, h: @&ValueHeap, other: Value) -> Result<Value, ValueError>
+        let left: Value = *self
+        if is_float_like(left) or is_float_like(other)
+            let x: f64 = numeric_f64(h, left)?
+            let y: f64 = numeric_f64(h, other)?
+            return float_floor_div(h, x, y)
+        if not is_int_like(left) or not is_int_like(other)
+            return Err(ValueError.TypeError)
+        match floor_div_smalls(h, left, other)?
+            Some(quotient) => return Ok(quotient)
+            None => pass
+        let a: BigInt = bigint_of(h, left)?
+        let b: BigInt = bigint_of(h, other)?
+        match a.divmod_floor(@b)
+            Ok(quotient) => from_bigint(h, quotient.quotient)
+            Err(_) => Err(ValueError.DivideByZero)
+
+    # Floor modulo: self % other, taking the divisor's sign as Python does.
+    pub fn mod_floor(self: @Value, h: @&ValueHeap, other: Value) -> Result<Value, ValueError>
+        let left: Value = *self
+        if is_float_like(left) or is_float_like(other)
+            let x: f64 = numeric_f64(h, left)?
+            let y: f64 = numeric_f64(h, other)?
+            return float_mod(h, x, y)
+        if not is_int_like(left) or not is_int_like(other)
+            return Err(ValueError.TypeError)
+        match mod_smalls(h, left, other)?
+            Some(remainder) => return Ok(remainder)
+            None => pass
+        let a: BigInt = bigint_of(h, left)?
+        let b: BigInt = bigint_of(h, other)?
+        match a.divmod_floor(@b)
+            Ok(remainder) => from_bigint(h, remainder.remainder)
+            Err(_) => Err(ValueError.DivideByZero)
+
+    # True division, which always yields a float.
+    pub fn true_div(self: @Value, h: @&ValueHeap, other: Value) -> Result<Value, ValueError>
+        let left: Value = *self
+        if not is_number(left) or not is_number(other)
+            return Err(ValueError.TypeError)
+        let x: f64 = numeric_f64(h, left)?
+        let y: f64 = numeric_f64(h, other)?
+        if y == 0.0
+            return Err(ValueError.DivideByZero)
+        h.float(x / y)
+
+    # True when this value is Python's `==` to `other`.
+    pub fn equal(self: @Value, h: @ValueHeap, other: Value) -> bool
+        let left: Value = *self
+        if is_int_like(left)
+            return int_like_equal(h, left, other)
+        if is_float_like(left)
+            return float_like_equal(h, left, other)
+        object_equal(h, left, other)
+
+    # Python's truthiness: zero, empty text and empty containers are false.
+    pub fn truthy(self: @Value, h: @ValueHeap) -> bool
+        let value: Value = *self
+        match value.as_small_int()
+            Some(n) => return n != 0
+            None => pass
+        match kind_of(value)
+            Some(kind) => truthy_kind(h, value, kind)
+            None => false
+
+    # Python's hash for use as a dict key. Lists, dicts and sets are not
+    # hashable; equal ints and floats hash alike, as CPython guarantees.
+    pub fn hash(self: @Value, h: @ValueHeap) -> Result<i64, ValueError>
+        let value: Value = *self
+        match value.as_small_int()
+            Some(n) => return Ok(hash_int_value(n))
+            None => pass
+        let id: ObjId = match value.as_obj_id()
+            Some(handle) => handle
+            None => return Err(ValueError.TypeError)
+        match id.kind()
+            Int | Bool =>
+                match h.int_operand(value)
+                    Some(n) => hash_bigint(@n)
+                    None => Err(ValueError.TypeError)
+            Float =>
+                match h.float_value(value)
+                    Some(f) => Ok(hash_float_value(f, id.index() as i64))
+                    None => Err(ValueError.TypeError)
+            Str =>
+                match h.string_value(value)
+                    Some(text) => Ok(hash_text(text))
+                    None => Err(ValueError.TypeError)
+            Bytes =>
+                match h.bytes_value(value)
+                    Some(data) => Ok(hash_text(data))
+                    None => Err(ValueError.TypeError)
+            Tuple => tuple_hash(h, value)
+            NoneType => Ok(HASH_NONE)
+            Function | Type | Generator => Ok(id.index() as i64)
+            List | Dict | Set => Err(ValueError.Unhashable)
+
+    # Python's repr of a scalar: ints, floats, bools, None, str and bytes.
+    pub fn to_repr(self: @Value, h: @ValueHeap) -> Result<String, ValueError>
+        let value: Value = *self
+        match value.as_small_int()
+            Some(n) => return Ok(string_from_i64(n))
+            None => pass
+        match kind_of(value)
+            Some(kind) => repr_kind(h, value, kind)
+            None => Err(ValueError.TypeError)
+
+    # Python's str of a scalar: bytes keep their repr, str is the text itself.
+    pub fn to_str(self: @Value, h: @ValueHeap) -> Result<String, ValueError>
+        let value: Value = *self
+        match kind_of(value)
+            Some(kind) =>
+                if kind == ObjKind.Str
+                    match h.string_value(value)
+                        Some(text) => return Ok(string_from(text))
+                        None => return Err(ValueError.TypeError)
+            None => pass
+        self.to_repr(h)
+
+# One slab entry. `object` is a live value only while `live` is true; a freed
+# slot holds the placeholder `NoneObject` until it is reused, which it never
+# is, so a stale handle can only resolve to nothing.
+struct ObjectSlot
+    object: Object
+    live: bool
+
+# The payload store: one slot per allocated object, addressed by index. A freed
+# slot is dead, so a stale handle resolves to nothing instead of to a new
+# object. Indexes are never reused, which keeps a handle unambiguous.
+pub struct ValueHeap
+    slots: Vec<ObjectSlot>
+
+impl ValueHeap
+    # An empty heap.
+    pub fn new() -> ValueHeap
+        ValueHeap { slots: vec_new<ObjectSlot>() }
+
+    # Store `object` and return the handle naming it. Err when the heap is
+    # full or its slab cannot grow; nothing was stored then.
+    fn alloc(self: @&ValueHeap, object: Object) -> Result<Value, ValueError>
+        if self.slots.len >= MAX_OBJECTS
+            return Err(ValueError.OutOfMemory)
+        let kind: ObjKind = object.kind()
+        if not self.slots.push(ObjectSlot { object: object, live: true })
+            return Err(ValueError.OutOfMemory)
+        Ok(Value.handle(ObjId { index: (self.slots.len - 1) as u32, kind: kind }))
+
+    # The object `value` names, or None for a fixnum or a freed handle.
+    pub fn deref(self: @ValueHeap, value: Value) -> Option<@Object>
+        match value.as_obj_id()
+            Some(id) =>
+                let index: i64 = id.index() as i64
+                if index < 0 or index >= self.slots.len
+                    return None
+                let base: *ObjectSlot = self.slots.as_ptr()
+                let slot: *ObjectSlot = base + index
+                if not slot.live
+                    return None
+                let object: @Object = @slot.object
+                if object.kind() == id.kind()
+                    Some(object)
+                else
+                    None
+            None => None
+
+    # Release the object `value` names. False when the handle names no live
+    # slot of the right kind.
+    pub fn free(self: @&ValueHeap, value: Value) -> bool
+        match value.as_obj_id()
+            Some(id) =>
+                let index: i64 = id.index() as i64
+                if index < 0 or index >= self.slots.len
+                    return false
+                let base: *ObjectSlot = self.slots.as_ptr()
+                let slot: *ObjectSlot = base + index
+                if not slot.live or slot.object.kind() != id.kind()
+                    return false
+                let placeholder: ObjectSlot = ObjectSlot { object: Object.NoneObject, live: false }
+                let gone: ObjectSlot = self.slots.replace(index, placeholder)
+                true
+            None => false
+
+    # The integer as an immediate when it fits, else a heap Int.
+    pub fn int(self: @&ValueHeap, n: i64) -> Result<Value, ValueError>
+        promote(self, n)
+
+    # A BigInt, normalized back to an immediate when it fits.
+    pub fn big_int(self: @&ValueHeap, n: BigInt) -> Result<Value, ValueError>
+        from_bigint(self, n)
+
+    # A float object.
+    pub fn float(self: @&ValueHeap, f: f64) -> Result<Value, ValueError>
+        self.alloc(Object.Float(f))
+
+    # A str object, copied from the caller's text.
+    pub fn string(self: @&ValueHeap, text: StrView) -> Result<Value, ValueError>
+        self.alloc(Object.Str(string_from(text)))
+
+    # A bytes object that owns its buffer.
+    pub fn bytes(self: @&ValueHeap, data: Vec<u8>) -> Result<Value, ValueError>
+        self.alloc(Object.Bytes(data))
+
+    # A tuple object that owns its items.
+    pub fn tuple(self: @&ValueHeap, items: Vec<Value>) -> Result<Value, ValueError>
+        self.alloc(Object.Tuple(items))
+
+    # A list object that owns its items.
+    pub fn list(self: @&ValueHeap, items: Vec<Value>) -> Result<Value, ValueError>
+        self.alloc(Object.List(items))
+
+    # A dict object. Duplicate keys keep their first position and the last
+    # value, as a Python dict literal does.
+    pub fn dict(self: @&ValueHeap, entries: Vec<DictEntry>) -> Result<Value, ValueError>
+        var out: Vec<DictEntry> = vec_new<DictEntry>()
+        for i in 0..entries.len
+            let entry: DictEntry = entries.get(i)
+            var found: i64 = 0 - 1
+            for j in 0..out.len
+                let existing: DictEntry = out.get(j)
+                if existing.key.equal(@*self, entry.key)
+                    found = j
+                    break
+            if found >= 0
+                let replaced: DictEntry = out.replace(found, entry)
+            else
+                if not out.push(entry)
+                    return Err(ValueError.OutOfMemory)
+        self.alloc(Object.Dict(out))
+
+    # A set object. Equal elements collapse, as a Python set literal does.
+    pub fn set(self: @&ValueHeap, items: Vec<Value>) -> Result<Value, ValueError>
+        var unique: Vec<Value> = vec_new<Value>()
+        for i in 0..items.len
+            let item: Value = items.get(i)
+            if not self.contains(@unique, item)
+                if not unique.push(item)
+                    return Err(ValueError.OutOfMemory)
+        self.alloc(Object.Set(unique))
+
+    # Python's True or False object.
+    pub fn boolean(self: @&ValueHeap, flag: bool) -> Result<Value, ValueError>
+        self.alloc(Object.Bool(flag))
+
+    # Python's None object.
+    pub fn nothing(self: @&ValueHeap) -> Result<Value, ValueError>
+        self.alloc(Object.NoneObject)
+
+    # Any int-like value as a BigInt: a small int, a heap Int or a bool.
+    fn int_operand(self: @ValueHeap, value: Value) -> Option<BigInt>
+        match value.as_small_int()
+            Some(n) => return Some(bigint_from_i64(n))
+            None => pass
+        match value.as_obj_id()
+            Some(id) =>
+                match id.kind()
+                    Int => self.bigint_at(value)
+                    Bool => self.bool_operand(value)
+                    _ => None
+            None => None
+
+    # The BigInt an Int payload holds.
+    fn bigint_at(self: @ValueHeap, value: Value) -> Option<BigInt>
+        match self.deref(value)
+            Some(object) =>
+                match *object
+                    Int(n) => Some(n.clone())
+                    _ => None
+            None => None
+
+    # A bool payload as a BigInt 0 or 1.
+    fn bool_operand(self: @ValueHeap, value: Value) -> Option<BigInt>
+        match self.bool_at(value)
+            Some(flag) => Some(bigint_from_i64(if flag then 1 else 0))
+            None => None
+
+    # The bool a Bool payload holds.
+    fn bool_at(self: @ValueHeap, value: Value) -> Option<bool>
+        match self.deref(value)
+            Some(object) =>
+                match *object
+                    Bool(flag) => Some(flag)
+                    _ => None
+            None => None
+
+    # The f64 a Float object holds, or None for anything else.
+    fn float_value(self: @ValueHeap, value: Value) -> Option<f64>
+        match value.as_obj_id()
+            Some(id) =>
+                if id.kind() != ObjKind.Float
+                    return None
+                self.float_at(value)
+            None => None
+
+    # The f64 a Float payload holds.
+    fn float_at(self: @ValueHeap, value: Value) -> Option<f64>
+        match self.deref(value)
+            Some(object) =>
+                match *object
+                    Float(f) => Some(f)
+                    _ => None
+            None => None
+
+    # The text a Str object holds, viewing the heap; None for anything else.
+    fn string_value(self: @ValueHeap, value: Value) -> Option<StrView>
+        match value.as_obj_id()
+            Some(id) =>
+                if id.kind() != ObjKind.Str
+                    return None
+                self.text_at(value)
+            None => None
+
+    # The bytes a Bytes object holds, viewing the heap; None for anything else.
+    fn bytes_value(self: @ValueHeap, value: Value) -> Option<StrView>
+        match value.as_obj_id()
+            Some(id) =>
+                if id.kind() != ObjKind.Bytes
+                    return None
+                self.text_at(value)
+            None => None
+
+    # The bytes of a Str or a Bytes payload, viewing the heap.
+    fn text_at(self: @ValueHeap, value: Value) -> Option<StrView>
+        match self.deref(value)
+            Some(object) =>
+                match *object
+                    Str(text) => Some(text.as_view())
+                    Bytes(data) => Some(data.as_view())
+                    _ => None
+            None => None
+
+    # True when one of `items` equals `item`.
+    fn contains(self: @ValueHeap, items: @Vec<Value>, item: Value) -> bool
+        for i in 0..items.len
+            let other: Value = items.get(i)
+            if other.equal(self, item)
+                return true
+        false
+
+# Free the slab and every object still in it: a Vec frees its buffer, not its
+# elements' own allocations.
+impl Drop for ValueHeap
+    fn drop(self: @&ValueHeap)
+        let base: *ObjectSlot = self.slots.as_ptr()
+        let count: i64 = self.slots.len
+        self.slots.len = 0
+        for i in 0..count
+            let slot: *ObjectSlot = base + i
+            if slot.live
+                # Reading the value out is what drops its own allocations.
+                let value: Object = ptr_read<Object>(@slot.object)
+
+# ============================================================================
+# Tag helpers
+# ============================================================================
+
+# The immediate for an in-range `n`. The range check belongs to callers.
+fn fixnum(n: i64) -> Value
+    Value { word: (n << 1) as u64 }
+
+# The kind a heap word's tag names, or None for an unused tag.
+fn kind_from_tag(tag: u8) -> Option<ObjKind>
+    match tag
+        0 => Some(ObjKind.Int)
+        1 => Some(ObjKind.Float)
+        2 => Some(ObjKind.Str)
+        3 => Some(ObjKind.Bytes)
+        4 => Some(ObjKind.Tuple)
+        5 => Some(ObjKind.List)
+        6 => Some(ObjKind.Dict)
+        7 => Some(ObjKind.Set)
+        8 => Some(ObjKind.Function)
+        9 => Some(ObjKind.Type)
+        10 => Some(ObjKind.Generator)
+        11 => Some(ObjKind.NoneType)
+        12 => Some(ObjKind.Bool)
+        _ => None
+
+# The heap kind of `value`, or None when it is an immediate.
+fn kind_of(value: Value) -> Option<ObjKind>
+    match value.as_obj_id()
+        Some(id) => Some(id.kind())
+        None => None
+
+# True for a small int, a heap Int or a bool: Python considers all ints.
+fn is_int_like(value: Value) -> bool
+    if value.is_small_int()
+        return true
+    match kind_of(value)
+        Some(kind) => kind == ObjKind.Int or kind == ObjKind.Bool
+        None => false
+
+# True for a heap Float.
+fn is_float_like(value: Value) -> bool
+    match kind_of(value)
+        Some(kind) => kind == ObjKind.Float
+        None => false
+
+# True when the value takes part in numeric arithmetic.
+fn is_number(value: Value) -> bool
+    is_int_like(value) or is_float_like(value)
+
+# The immediate `n`, or a heap Int when it leaves the fixnum range.
+fn promote(h: @&ValueHeap, n: i64) -> Result<Value, ValueError>
+    if n >= FIXNUM_MIN and n <= FIXNUM_MAX
+        return Ok(fixnum(n))
+    h.alloc(Object.Int(bigint_from_i64(n)))
+
+# A BigInt as a Value: an immediate when it fits, else a heap Int.
+fn from_bigint(h: @&ValueHeap, n: BigInt) -> Result<Value, ValueError>
+    match n.to_i64()
+        Some(value) =>
+            if value >= FIXNUM_MIN and value <= FIXNUM_MAX
+                return Ok(fixnum(value))
+            h.alloc(Object.Int(n))
+        None => h.alloc(Object.Int(n))
+
+# Two immediates, for the fast path of a binary operation.
+struct SmallPair
+    left: i64
+    right: i64
+
+# The pair when both values are immediates, else None.
+fn small_pair(left: Value, right: Value) -> Option<SmallPair>
+    match left.as_small_int()
+        Some(x) =>
+            match right.as_small_int()
+                Some(y) => Some(SmallPair { left: x, right: y })
+                None => None
+        None => None
+
+# The sum of two immediates, or None when either is a heap value.
+fn add_smalls(h: @&ValueHeap, left: Value, other: Value) -> Result<Option<Value>, ValueError>
+    match small_pair(left, other)
+        Some(pair) =>
+            match checked_add<i64>(pair.left, pair.right)
+                Some(sum) => Ok(Some(promote(h, sum)?))
+                None => Ok(None)
+        None => Ok(None)
+
+# The difference of two immediates, or None when either is a heap value.
+fn sub_smalls(h: @&ValueHeap, left: Value, other: Value) -> Result<Option<Value>, ValueError>
+    match small_pair(left, other)
+        Some(pair) =>
+            match checked_sub<i64>(pair.left, pair.right)
+                Some(difference) => Ok(Some(promote(h, difference)?))
+                None => Ok(None)
+        None => Ok(None)
+
+# The product of two immediates, or None when either is a heap value.
+fn mul_smalls(h: @&ValueHeap, left: Value, other: Value) -> Result<Option<Value>, ValueError>
+    match small_pair(left, other)
+        Some(pair) =>
+            match checked_mul<i64>(pair.left, pair.right)
+                Some(product) => Ok(Some(promote(h, product)?))
+                None => Ok(None)
+        None => Ok(None)
+
+# Floor division of two immediates; Err on a zero divisor, None otherwise.
+fn floor_div_smalls(h: @&ValueHeap, left: Value, other: Value) -> Result<Option<Value>, ValueError>
+    match small_pair(left, other)
+        Some(pair) =>
+            if pair.right == 0
+                return Err(ValueError.DivideByZero)
+            Ok(Some(promote(h, floor_div_i64(pair.left, pair.right))?))
+        None => Ok(None)
+
+# Floor modulo of two immediates; Err on a zero divisor, None otherwise.
+fn mod_smalls(h: @&ValueHeap, left: Value, other: Value) -> Result<Option<Value>, ValueError>
+    match small_pair(left, other)
+        Some(pair) =>
+            if pair.right == 0
+                return Err(ValueError.DivideByZero)
+            Ok(Some(promote(h, floor_mod_i64(pair.left, pair.right))?))
+        None => Ok(None)
+
+# Any int-like value as a BigInt, or a type error.
+fn bigint_of(h: @&ValueHeap, value: Value) -> Result<BigInt, ValueError>
+    match h.int_operand(value)
+        Some(n) => Ok(n)
+        None => Err(ValueError.TypeError)
+
+# Any numeric value as an f64, or the error that stopped it.
+fn numeric_f64(h: @&ValueHeap, value: Value) -> Result<f64, ValueError>
+    match value.as_small_int()
+        Some(n) => return Ok(n as f64)
+        None => pass
+    match kind_of(value)
+        Some(kind) =>
+            if kind == ObjKind.Float
+                return match h.float_value(value)
+                    Some(f) => Ok(f)
+                    None => Err(ValueError.TypeError)
+            if kind == ObjKind.Int or kind == ObjKind.Bool
+                let n: BigInt = bigint_of(h, value)?
+                return bigint_to_f64(@n)
+            Err(ValueError.TypeError)
+        None => Err(ValueError.TypeError)
+
+# A BigInt as an f64, or Overflow when its magnitude leaves the f64 range.
+fn bigint_to_f64(n: @BigInt) -> Result<f64, ValueError>
+    match n.to_i64()
+        Some(value) => Ok(value as f64)
+        None => decimal_to_f64(n.to_decimal().as_view())
+
+# A decimal integer's text as an f64; Overflow when it rounds to infinity.
+fn decimal_to_f64(text: StrView) -> Result<f64, ValueError>
+    match parse_f64(text)
+        Ok(f) =>
+            if is_finite(f)
+                Ok(f)
+            else
+                Err(ValueError.Overflow)
+        Err(_) => Err(ValueError.TypeError)
+
+# Truncating (C) division corrected to Python's floor.
+fn floor_div_i64(a: i64, b: i64) -> i64
+    let quotient: i64 = a / b
+    let remainder: i64 = a % b
+    if remainder != 0 and ((remainder < 0) != (b < 0))
+        return quotient - 1
+    quotient
+
+# Python's floor modulo for two i64s.
+fn floor_mod_i64(a: i64, b: i64) -> i64
+    let remainder: i64 = a % b
+    if remainder != 0 and ((remainder < 0) != (b < 0))
+        return remainder + b
+    remainder
+
+# Python's float floor division: subtract the fmod remainder, then floor.
+fn float_floor_div(h: @&ValueHeap, x: f64, y: f64) -> Result<Value, ValueError>
+    if y == 0.0
+        return Err(ValueError.DivideByZero)
+    let remainder: f64 = fmod(x, y)
+    var quotient: f64 = (x - remainder) / y
+    if remainder != 0.0
+        if (y < 0.0) != (remainder < 0.0)
+            quotient = quotient - 1.0
+    h.float(floor(quotient))
+
+# Python's float floor modulo: take the divisor's sign.
+fn float_mod(h: @&ValueHeap, x: f64, y: f64) -> Result<Value, ValueError>
+    if y == 0.0
+        return Err(ValueError.DivideByZero)
+    var remainder: f64 = fmod(x, y)
+    if remainder != 0.0
+        if (y < 0.0) != (remainder < 0.0)
+            remainder = remainder + y
+    h.float(remainder)
+
+# Equality when the left side is int-like.
+fn int_like_equal(h: @ValueHeap, left: Value, other: Value) -> bool
+    if is_int_like(other)
+        return int_equal(h, left, other)
+    if is_float_like(other)
+        match h.float_value(other)
+            Some(f) => return int_equal_float(h, left, f)
+            None => return false
+    false
+
+# Equality when the left side is a float.
+fn float_like_equal(h: @ValueHeap, left: Value, other: Value) -> bool
+    if is_int_like(other)
+        match h.float_value(left)
+            Some(f) => return int_equal_float(h, other, f)
+            None => return false
+    if is_float_like(other)
+        let x: f64 = match h.float_value(left)
+            Some(number) => number
+            None => return false
+        let y: f64 = match h.float_value(other)
+            Some(number) => number
+            None => return false
+        return x == y
+    false
+
+# Equality of two non-numeric heap values; false across different kinds.
+fn object_equal(h: @ValueHeap, left: Value, other: Value) -> bool
+    let left_id: ObjId = match left.as_obj_id()
+        Some(id) => id
+        None => return false
+    let right_id: ObjId = match other.as_obj_id()
+        Some(id) => id
+        None => return false
+    if not (left_id.kind() == right_id.kind())
+        return false
+    match left_id.kind()
+        NoneType => true
+        Str => text_equal(h, left, other)
+        Bytes => bytes_equal(h, left, other)
+        Tuple | List =>
+            if left_id.index() == right_id.index()
+                return true
+            sequence_equal(h, left, other)
+        Dict =>
+            if left_id.index() == right_id.index()
+                return true
+            dict_equal(h, left, other)
+        Set =>
+            if left_id.index() == right_id.index()
+                return true
+            set_equal(h, left, other)
+        Function | Type | Generator => left_id.index() == right_id.index()
+        _ => false
+
+# Truthiness for a heap value of a known kind.
+fn truthy_kind(h: @ValueHeap, value: Value, kind: ObjKind) -> bool
+    match kind
+        Int =>
+            match h.int_operand(value)
+                Some(n) => not n.is_zero()
+                None => false
+        Float =>
+            match h.float_value(value)
+                Some(f) => f != 0.0
+                None => false
+        Str =>
+            match h.string_value(value)
+                Some(text) => text.len > 0
+                None => false
+        Bytes =>
+            match h.bytes_value(value)
+                Some(data) => data.len > 0
+                None => false
+        Tuple | List | Dict | Set =>
+            match collection_len(h, value)
+                Some(length) => length > 0
+                None => false
+        Bool =>
+            match h.bool_at(value)
+                Some(flag) => flag
+                None => false
+        NoneType => false
+        _ => true
+
+# The length of a tuple, list, dict or set payload.
+fn collection_len(h: @ValueHeap, value: Value) -> Option<i64>
+    match h.deref(value)
+        Some(object) =>
+            match *object
+                Tuple(items) => Some(items.len)
+                List(items) => Some(items.len)
+                Dict(entries) => Some(entries.len)
+                Set(items) => Some(items.len)
+                _ => None
+        None => None
+
+# The scalar repr of a heap value of a known kind.
+fn repr_kind(h: @ValueHeap, value: Value, kind: ObjKind) -> Result<String, ValueError>
+    match kind
+        Int =>
+            match h.int_operand(value)
+                Some(n) => Ok(n.to_decimal())
+                None => Err(ValueError.TypeError)
+        Float =>
+            match h.float_value(value)
+                Some(f) => Ok(float_repr_text(f))
+                None => Err(ValueError.TypeError)
+        Str =>
+            match h.string_value(value)
+                Some(text) => Ok(text_repr(text, false))
+                None => Err(ValueError.TypeError)
+        Bytes =>
+            match h.bytes_value(value)
+                Some(data) => Ok(bytes_repr(data))
+                None => Err(ValueError.TypeError)
+        Bool =>
+            match h.bool_at(value)
+                Some(flag) => Ok(if flag then string_from("True") else string_from("False"))
+                None => Err(ValueError.TypeError)
+        NoneType => Ok(string_from("None"))
+        _ => Err(ValueError.NotScalar)
+
+# ============================================================================
+# Equality
+# ============================================================================
+
+# Equality of two int-like values, without materialising a BigInt for two
+# immediates.
+fn int_equal(h: @ValueHeap, a: Value, b: Value) -> bool
+    match a.as_small_int()
+        Some(x) =>
+            match b.as_small_int()
+                Some(y) => x == y
+                None => small_equals_big(x, h, b)
+        None =>
+            match b.as_small_int()
+                Some(y) => small_equals_big(y, h, a)
+                None => big_equals_big(h, a, b)
+
+# True when an immediate equals the heap integer in `value`.
+fn small_equals_big(small: i64, h: @ValueHeap, value: Value) -> bool
+    match h.int_operand(value)
+        Some(operand) =>
+            match operand.to_i64()
+                Some(n) => small == n
+                None => false
+        None => false
+
+# True when two heap integers are equal.
+fn big_equals_big(h: @ValueHeap, a: Value, b: Value) -> bool
+    match h.int_operand(a)
+        Some(x) =>
+            match h.int_operand(b)
+                Some(y) => bigints_equal(@x, @y)
+                None => false
+        None => false
+
+# True when two BigInts compare equal.
+fn bigints_equal(x: @BigInt, y: @BigInt) -> bool
+    match x.cmp(y)
+        Ordering.Equal => true
+        _ => false
+
+# Equality of an int-like value and a float, exact at every magnitude.
+fn int_equal_float(h: @ValueHeap, value: Value, f: f64) -> bool
+    if is_nan(f) or is_inf(f)
+        return false
+    match value.as_small_int()
+        Some(n) =>
+            if n >= 0 - EXACT_F64_INTEGER and n <= EXACT_F64_INTEGER
+                return (n as f64) == f
+        None => pass
+    let integer: BigInt = match h.int_operand(value)
+        Some(n) => n
+        None => return false
+    let bits: u64 = f64_to_bits(f)
+    let negative: bool = (bits & 0x8000000000000000) != 0
+    let exponent_field: u64 = (bits & 0x7FF0000000000000) >> 52
+    let fraction: u64 = bits & 0x000FFFFFFFFFFFFF
+    var mantissa: u64 = fraction
+    var exponent: i64 = 0 - 1074
+    if exponent_field != 0
+        mantissa = fraction | 0x0010000000000000
+        exponent = (exponent_field as i64) - 1075
+    if mantissa == 0
+        return integer.is_zero()
+    while exponent < 0 and (mantissa & 1) == 0
+        mantissa = mantissa >> 1
+        exponent += 1
+    if exponent < 0
+        return false
+    var float_integer: BigInt = bigint_from_u64(mantissa)
+    if exponent > 0
+        float_integer = match float_integer.shl(exponent)
+            Ok(scaled) => scaled
+            Err(_) => return false
+    if negative
+        float_integer = float_integer.neg()
+    match float_integer.cmp(@integer)
+        Ordering.Equal => true
+        _ => false
+
+# Equality of two str objects.
+fn text_equal(h: @ValueHeap, a: Value, b: Value) -> bool
+    let left: StrView = match h.string_value(a)
+        Some(text) => text
+        None => return false
+    let right: StrView = match h.string_value(b)
+        Some(text) => text
+        None => return false
+    left.eq(right)
+
+# Equality of two bytes objects.
+fn bytes_equal(h: @ValueHeap, a: Value, b: Value) -> bool
+    let left: StrView = match h.bytes_value(a)
+        Some(data) => data
+        None => return false
+    let right: StrView = match h.bytes_value(b)
+        Some(data) => data
+        None => return false
+    left.eq(right)
+
+# Element-wise equality of two tuples or two lists.
+fn sequence_equal(h: @ValueHeap, a: Value, b: Value) -> bool
+    let left: @Object = match h.deref(a)
+        Some(object) => object
+        None => return false
+    let right: @Object = match h.deref(b)
+        Some(object) => object
+        None => return false
+    match *left
+        Tuple(xs) =>
+            match *right
+                Tuple(ys) => elements_equal(h, @xs, @ys)
+                _ => false
+        List(xs) =>
+            match *right
+                List(ys) => elements_equal(h, @xs, @ys)
+                _ => false
+        _ => false
+
+# True when the two runs have the same values in the same order.
+fn elements_equal(h: @ValueHeap, xs: @Vec<Value>, ys: @Vec<Value>) -> bool
+    if xs.len != ys.len
+        return false
+    for i in 0..xs.len
+        let x: Value = xs.get(i)
+        let y: Value = ys.get(i)
+        if not x.equal(h, y)
+            return false
+    true
+
+# Equality of two dicts: same keys with equal values, order irrelevant.
+fn dict_equal(h: @ValueHeap, a: Value, b: Value) -> bool
+    let left: @Object = match h.deref(a)
+        Some(object) => object
+        None => return false
+    let right: @Object = match h.deref(b)
+        Some(object) => object
+        None => return false
+    match *left
+        Dict(xs) =>
+            match *right
+                Dict(ys) => dict_entries_equal(h, @xs, @ys)
+                _ => false
+        _ => false
+
+# The entry comparison behind dict equality.
+fn dict_entries_equal(h: @ValueHeap, xs: @Vec<DictEntry>, ys: @Vec<DictEntry>) -> bool
+    if xs.len != ys.len
+        return false
+    for i in 0..xs.len
+        let entry: DictEntry = xs.get(i)
+        match dict_lookup(h, ys, entry.key)
+            Some(value) =>
+                if not value.equal(h, entry.value)
+                    return false
+            None => return false
+    true
+
+# The value a key maps to, or None.
+fn dict_lookup(h: @ValueHeap, entries: @Vec<DictEntry>, key: Value) -> Option<Value>
+    for i in 0..entries.len
+        let entry: DictEntry = entries.get(i)
+        if entry.key.equal(h, key)
+            return Some(entry.value)
+    None
+
+# Equality of two sets: same elements, order irrelevant.
+fn set_equal(h: @ValueHeap, a: Value, b: Value) -> bool
+    let left: @Object = match h.deref(a)
+        Some(object) => object
+        None => return false
+    let right: @Object = match h.deref(b)
+        Some(object) => object
+        None => return false
+    match *left
+        Set(xs) =>
+            match *right
+                Set(ys) => set_entries_equal(h, @xs, @ys)
+                _ => false
+        _ => false
+
+# The element comparison behind set equality.
+fn set_entries_equal(h: @ValueHeap, xs: @Vec<Value>, ys: @Vec<Value>) -> bool
+    if xs.len != ys.len
+        return false
+    for i in 0..xs.len
+        let item: Value = xs.get(i)
+        if not set_contains(h, ys, item)
+            return false
+    true
+
+# True when one of `items` equals `item`.
+fn set_contains(h: @ValueHeap, items: @Vec<Value>, item: Value) -> bool
+    for i in 0..items.len
+        let other: Value = items.get(i)
+        if other.equal(h, item)
+            return true
+    false
+
+# ============================================================================
+# Hashing
+# ============================================================================
+
+# The hash of an i64, reduced by Python's modulus and mapped -1 to -2.
+fn hash_int_value(n: i64) -> i64
+    if n >= 0
+        return n % HASH_MODULUS
+    let magnitude: i64 = 0 - n
+    let reduced: i64 = magnitude % HASH_MODULUS
+    if reduced == 0
+        return 0
+    if reduced == 1
+        return -2
+    0 - reduced
+
+# The hash of a BigInt: its magnitude modulo 2**61-1, signed.
+fn hash_bigint(n: @BigInt) -> Result<i64, ValueError>
+    if n.is_zero()
+        return Ok(0)
+    let modulus: BigInt = bigint_from_i64(HASH_MODULUS)
+    let magnitude: BigInt = n.abs()
+    let reduced: BigInt = match magnitude.rem_floor(@modulus)
+        Ok(value) => value
+        Err(_) => return Err(ValueError.Overflow)
+    let small: i64 = reduced.to_i64().unwrap_or(0)
+    if small == 0
+        return Ok(0)
+    if n.is_negative()
+        if small == 1
+            return Ok(-2)
+        return Ok(0 - small)
+    Ok(small)
+
+# CPython's float hash: the 61-bit reduction of the significand and exponent.
+fn hash_float_value(f: f64, identity: i64) -> i64
+    if is_nan(f)
+        return identity
+    if is_inf(f)
+        if f > 0.0
+            return HASH_INF
+        return 0 - HASH_INF
+    let parts: Frexp = frexp(f)
+    var m: f64 = parts.frac
+    var e: i64 = parts.exp
+    var sign: i64 = 1
+    if m < 0.0
+        sign = 0 - 1
+        m = 0.0 - m
+    var x: u64 = 0
+    while m != 0.0
+        x = ((x << 28) & HASH_MODULUS_U64) | (x >> (HASH_BITS - 28))
+        m = m * 268435456.0
+        e -= 28
+        let integer_part: u64 = m as u64
+        m = m - (integer_part as f64)
+        x = x + integer_part
+        if x >= HASH_MODULUS_U64
+            x = x - HASH_MODULUS_U64
+    if e >= 0
+        e = e % HASH_BITS
+    else
+        e = (HASH_BITS - 1) - ((0 - 1 - e) % HASH_BITS)
+    x = ((x << e) & HASH_MODULUS_U64) | (x >> (HASH_BITS - e))
+    let magnitude: i64 = x as i64
+    var result: i64 = if sign < 0 then 0 - magnitude else magnitude
+    if result == -1
+        result = -2
+    result
+
+# CPython's tuple hash: rotate and mix each element's hash. The wrapping
+# arithmetic is the algorithm, not a skipped check.
+fn tuple_hash(h: @ValueHeap, value: Value) -> Result<i64, ValueError>
+    let object: @Object = match h.deref(value)
+        Some(found) => found
+        None => return Err(ValueError.TypeError)
+    match *object
+        Tuple(items) =>
+            var accumulator: u64 = HASH_PRIME_5
+            for i in 0..items.len
+                let item: Value = items.get(i)
+                let lane: u64 = item.hash(h)? as u64
+                accumulator = accumulator +% (lane *% HASH_PRIME_2)
+                accumulator = (accumulator << 31) | (accumulator >> 33)
+                accumulator = accumulator *% HASH_PRIME_1
+            accumulator = accumulator +% ((items.len as u64) ^ (HASH_PRIME_5 ^ HASH_TUPLE_LEN_MIX))
+            if accumulator == HASH_MINUS_ONE
+                return Ok(1546275796)
+            Ok(accumulator as i64)
+        _ => Err(ValueError.TypeError)
+
+# FNV-1a over the bytes of text, mapped so no value hashes to -1.
+fn hash_text(text: StrView) -> i64
+    var hash: u64 = FNV_OFFSET
+    for b in text
+        hash = (hash ^ (b as u64)) *% FNV_PRIME
+    let signed: i64 = hash as i64
+    if signed == -1
+        return -2
+    signed
+
+# ============================================================================
+# Presentation
+# ============================================================================
+
+# Python's repr of a float: shortest round-trip digits, fixed for exponents
+# -4..15 and scientific outside, with a sign and at least two exponent digits.
+fn float_repr_text(f: f64) -> String
+    match decompose(f)
+        FloatValue.NaN => string_from("nan")
+        FloatValue.Infinite(negative) =>
+            if negative then string_from("-inf") else string_from("inf")
+        FloatValue.Finite(decimal) => decimal_text(@decimal)
+
+# A finite shortest decimal in Python's repr layout.
+fn decimal_text(decimal: @Decimal) -> String
+    var out: String = string_with_cap(32)
+    if decimal.is_negative()
+        out.push('-')
+    if decimal.is_zero()
+        out.push_str("0.0")
+        return out
+    let count: i64 = decimal.count()
+    let exponent: i64 = decimal.exponent()
+    if exponent < 0 - 4 or exponent >= 16
+        out.push(decimal.digit(0) + 48)
+        if count > 1
+            out.push('.')
+            for i in 1..count
+                out.push(decimal.digit(i) + 48)
+        out.push('e')
+        if exponent < 0
+            out.push('-')
+        else
+            out.push('+')
+        let magnitude: i64 = if exponent < 0 then 0 - exponent else exponent
+        if magnitude < 10
+            out.push('0')
+        out.push_i64(magnitude)
+        return out
+    if exponent >= 0
+        let integer_digits: i64 = exponent + 1
+        if count <= integer_digits
+            for i in 0..count
+                out.push(decimal.digit(i) + 48)
+            for i in 0..(integer_digits - count)
+                out.push('0')
+            out.push_str(".0")
+        else
+            for i in 0..integer_digits
+                out.push(decimal.digit(i) + 48)
+            out.push('.')
+            for i in integer_digits..count
+                out.push(decimal.digit(i) + 48)
+    else
+        out.push_str("0.")
+        for i in 0..(0 - exponent - 1)
+            out.push('0')
+        for i in 0..count
+            out.push(decimal.digit(i) + 48)
+    out
+
+# Python's repr of a str. Printable non-ASCII bytes are kept; control bytes
+# escape, so the result reads back as the same text.
+fn text_repr(text: StrView, ascii_only: bool) -> String
+    var quote: u8 = '\''
+    if text.find_byte('\'') < text.len and text.find_byte('"') >= text.len
+        quote = '"'
+    var out: String = string_with_cap(text.len + 2)
+    out.push(quote)
+    for i in 0..text.len
+        let b: u8 = text.get(i)
+        if b == quote or b == '\\'
+            out.push('\\')
+            out.push(b)
+        else if b == '\n'
+            out.push_str("\\n")
+        else if b == '\r'
+            out.push_str("\\r")
+        else if b == '\t'
+            out.push_str("\\t")
+        else if b < 0x20 or b == 0x7F or (ascii_only and b >= 0x80)
+            out.push('\\')
+            out.push('x')
+            out.push(hex_digit(b / 16))
+            out.push(hex_digit(b % 16))
+        else
+            out.push(b)
+    out.push(quote)
+    out
+
+# Python's repr of a bytes object: a b prefix and always-escaped non-ASCII.
+fn bytes_repr(data: StrView) -> String
+    var out: String = string_with_cap(data.len + 3)
+    out.push('b')
+    let body: String = text_repr(data, true)
+    out.push_str(body.as_view())
+    out
+
+# One lowercase hex digit for a nibble.
+fn hex_digit(n: u8) -> u8
+    if n < 10
+        return ('0' as u8) + n
+    ('a' as u8) + (n - 10)
