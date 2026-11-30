@@ -1,0 +1,288 @@
+# Harland netstack: IPv6 fragment reassembly (RFC 8200 §4.5,
+# RFC 5722, RFC 6946)
+#
+# Table-driven: atomic fragments complete without state, fragments assemble
+# in and out of order, any overlap drops the whole datagram, non-final
+# fragments must be eight-aligned, the per-datagram and slot caps hold, and
+# the sixty-second timer runs on a simulated clock.
+
+import ritzlib.net_addr { Ipv6Addr }
+
+import netstack.ipv6 { FragmentHeader, NextHeader, FRAGMENT_OFFSET_UNIT }
+import netstack.ipv6_frag {
+    Clock, Fragment, FragmentKey, FragmentTable, FragDrop, FragResult,
+    FRAG_TIMEOUT_MS, FRAG_SLOTS, FRAG_MAX_DATAGRAM_BYTES, FRAG_MAX_TOTAL_BYTES,
+    frag_insert, frag_poll
+}
+
+struct SimClock
+    now: u64
+
+impl Clock for SimClock
+    fn now_ms(self: @SimClock) -> u64
+        self.now
+
+fn src_addr() -> Ipv6Addr
+    Ipv6Addr.from_segments([0x2001, 0x0DB8, 0, 0, 0, 0, 0, 1])
+
+fn dst_addr() -> Ipv6Addr
+    Ipv6Addr.from_segments([0x2001, 0x0DB8, 0, 0, 0, 0, 0, 2])
+
+fn frag_id(id: u32, offset: i64, more: bool, payload: [u8]) -> Fragment
+    let key: FragmentKey = FragmentKey { src: src_addr(), dst: dst_addr(), id: id }
+    let header: FragmentHeader = FragmentHeader {
+        next: NextHeader.Udp, offset: offset, more: more, id: id }
+    Fragment.new(key, header, payload)
+
+fn frag_of(offset: i64, more: bool, payload: [u8]) -> Fragment
+    frag_id(1, offset, more, payload)
+
+[[test_helper]]
+fn expect_pending(r: FragResult)
+    match r
+        Pending => pass
+        Complete(_) =>
+            assert false, "expected Pending, got Complete"
+        Dropped(_) =>
+            assert false, "expected Pending, got Dropped"
+
+[[test_helper]]
+fn expect_dropped(r: FragResult, want: FragDrop)
+    match r
+        Dropped(reason) =>
+            assert reason == want, "wrong drop reason"
+        Pending =>
+            assert false, "expected Dropped, got Pending"
+        Complete(_) =>
+            assert false, "expected Dropped, got Complete"
+
+[[test_helper]]
+fn expect_complete(r: FragResult, want: [u8])
+    match r
+        Complete(got) =>
+            assert got.len == want.len, "reassembled length"
+            for i in 0..want.len
+                assert got[i] == want[i], "reassembled byte"
+        Pending =>
+            assert false, "expected Complete, got Pending"
+        Dropped(_) =>
+            assert false, "expected Complete, got Dropped"
+
+# ---------------------------------------------------------------------------
+# Atomic fragments (RFC 6946)
+# ---------------------------------------------------------------------------
+
+[[test]]
+fn test_atomic_fragment_completes_without_state() -> i32
+    var t: FragmentTable
+    t.init()
+    var clock = SimClock { now: 0 }
+    let whole: [u8] = "atomic!!"
+    expect_complete(frag_insert(@&t, @clock, frag_of(0, false, whole)), whole)
+    assert t.pending() == 0, "an atomic fragment starts no reassembly"
+    0
+
+[[test]]
+fn test_atomic_fragment_discards_a_pending_set() -> i32
+    var t: FragmentTable
+    t.init()
+    var clock = SimClock { now: 0 }
+    let first: [u8] = "abcdefgh"
+    expect_pending(frag_insert(@&t, @clock, frag_id(7, 0, true, first)))
+    let whole: [u8] = "atomic-and-whole"
+    expect_complete(frag_insert(@&t, @clock, frag_id(7, 0, false, whole)), whole)
+    assert t.pending() == 0, "the pending set is gone"
+    0
+
+# ---------------------------------------------------------------------------
+# Assembly
+# ---------------------------------------------------------------------------
+
+[[test]]
+fn test_two_fragments_reassemble_in_order() -> i32
+    var t: FragmentTable
+    t.init()
+    var clock = SimClock { now: 0 }
+    let first: [u8] = "abcdefgh"
+    let last: [u8] = "ijkl"
+    let want: [u8] = "abcdefghijkl"
+    expect_pending(frag_insert(@&t, @clock, frag_of(0, true, first)))
+    assert t.pending() == 1, "one datagram is pending"
+    expect_complete(frag_insert(@&t, @clock, frag_of(8, false, last)), want)
+    assert t.pending() == 0, "the datagram left the table"
+    0
+
+[[test]]
+fn test_two_fragments_reassemble_out_of_order() -> i32
+    var t: FragmentTable
+    t.init()
+    var clock = SimClock { now: 0 }
+    let first: [u8] = "12345678"
+    let last: [u8] = "ABCDEFGH"
+    let want: [u8] = "12345678ABCDEFGH"
+    expect_pending(frag_insert(@&t, @clock, frag_of(8, false, last)))
+    expect_complete(frag_insert(@&t, @clock, frag_of(0, true, first)), want)
+    0
+
+[[test]]
+fn test_zero_length_last_fragment_ends_the_datagram() -> i32
+    var t: FragmentTable
+    t.init()
+    var clock = SimClock { now: 0 }
+    let first: [u8] = "abcdefgh"
+    let empty: [u8] = ""
+    expect_pending(frag_insert(@&t, @clock, frag_of(0, true, first)))
+    expect_complete(frag_insert(@&t, @clock, frag_of(8, false, empty)), first)
+    0
+
+# ---------------------------------------------------------------------------
+# Overlap and malformed fragments (RFC 5722)
+# ---------------------------------------------------------------------------
+
+[[test]]
+fn test_overlapping_fragment_drops_the_datagram() -> i32
+    var t: FragmentTable
+    t.init()
+    var clock = SimClock { now: 0 }
+    let wide: [u8] = "abcdefghijklmnop"    # covers 0..16
+    let over: [u8] = "ijklmnop"            # covers 8..16 again
+    expect_pending(frag_insert(@&t, @clock, frag_of(0, true, wide)))
+    expect_dropped(frag_insert(@&t, @clock, frag_of(8, true, over)), FragDrop.Overlap)
+    assert t.pending() == 0, "the whole datagram is dropped"
+    0
+
+[[test]]
+fn test_duplicate_fragment_is_an_overlap() -> i32
+    var t: FragmentTable
+    t.init()
+    var clock = SimClock { now: 0 }
+    let first: [u8] = "abcdefgh"
+    expect_pending(frag_insert(@&t, @clock, frag_of(0, true, first)))
+    expect_dropped(frag_insert(@&t, @clock, frag_of(0, true, first)), FragDrop.Overlap)
+    assert t.pending() == 0, "the duplicate drops the datagram"
+    0
+
+[[test]]
+fn test_fragment_offset_must_be_eight_aligned() -> i32
+    var t: FragmentTable
+    t.init()
+    var clock = SimClock { now: 0 }
+    let bytes: [u8] = "abcdefgh"
+    expect_dropped(frag_insert(@&t, @clock, frag_of(4, true, bytes)), FragDrop.BadOffset)
+    expect_dropped(frag_insert(@&t, @clock, frag_of(0 - 8, true, bytes)), FragDrop.BadOffset)
+    assert t.pending() == 0, "nothing is stored"
+    0
+
+[[test]]
+fn test_non_final_fragment_must_be_eight_aligned() -> i32
+    var t: FragmentTable
+    t.init()
+    var clock = SimClock { now: 0 }
+    let seven: [u8] = "abcdefg"
+    expect_dropped(frag_insert(@&t, @clock, frag_of(0, true, seven)), FragDrop.NonFinalNotMultiple)
+    assert t.pending() == 0, "nothing is stored"
+    0
+
+[[test]]
+fn test_per_datagram_cap_is_enforced() -> i32
+    var t: FragmentTable
+    t.init()
+    var clock = SimClock { now: 0 }
+    let bytes: [u8] = "abcdefgh"
+    # 1496 + 8 is past FRAG_MAX_DATAGRAM_BYTES (1500), and aligned.
+    expect_dropped(frag_insert(@&t, @clock, frag_of(1496, false, bytes)), FragDrop.PastCap)
+    assert FRAG_MAX_DATAGRAM_BYTES == 1500, "the cap the fixture assumes"
+    assert t.pending() == 0, "nothing is stored"
+    0
+
+[[test]]
+fn test_conflicting_last_fragments_drop_the_set() -> i32
+    var t: FragmentTable
+    t.init()
+    var clock = SimClock { now: 0 }
+    let empty: [u8] = ""
+    expect_pending(frag_insert(@&t, @clock, frag_of(16, false, empty)))   # total 16
+    expect_dropped(frag_insert(@&t, @clock, frag_of(8, false, empty)), FragDrop.Inconsistent)
+    assert t.pending() == 0, "the set is dropped"
+    0
+
+[[test]]
+fn test_fragment_past_the_known_total_is_an_overlap() -> i32
+    var t: FragmentTable
+    t.init()
+    var clock = SimClock { now: 0 }
+    let empty: [u8] = ""
+    let bytes: [u8] = "abcdefgh"
+    expect_pending(frag_insert(@&t, @clock, frag_of(8, false, empty)))    # total 8
+    expect_dropped(frag_insert(@&t, @clock, frag_of(8, true, bytes)), FragDrop.Overlap)
+    assert t.pending() == 0, "the set is dropped"
+    0
+
+# ---------------------------------------------------------------------------
+# Caps, timer and reuse
+# ---------------------------------------------------------------------------
+
+[[test]]
+fn test_global_slot_cap() -> i32
+    var t: FragmentTable
+    t.init()
+    var clock = SimClock { now: 0 }
+    let first: [u8] = "abcdefgh"
+    for k in 0..FRAG_SLOTS
+        expect_pending(frag_insert(@&t, @clock, frag_id(k as u32 + 1, 0, true, first)))
+    assert t.pending() == FRAG_SLOTS, "every slot is used"
+    expect_dropped(frag_insert(@&t, @clock, frag_id(99, 0, true, first)), FragDrop.NoSlots)
+    0
+
+[[test]]
+fn test_reassembly_times_out_after_sixty_seconds() -> i32
+    var t: FragmentTable
+    t.init()
+    var clock = SimClock { now: 0 }
+    let first: [u8] = "abcdefgh"
+    expect_pending(frag_insert(@&t, @clock, frag_of(0, true, first)))
+    var keys: [4]FragmentKey
+    clock.now = FRAG_TIMEOUT_MS - 1
+    assert frag_poll(@&t, @clock, @keys) == 0, "not yet expired"
+    assert t.pending() == 1, "still pending"
+    clock.now = FRAG_TIMEOUT_MS
+    assert frag_poll(@&t, @clock, @keys) == 1, "expired at the deadline"
+    assert keys[0].id == 1, "the expired datagram's key"
+    assert t.pending() == 0, "the slot is freed"
+    0
+
+[[test]]
+fn test_poll_reports_only_expired_datagrams() -> i32
+    var t: FragmentTable
+    t.init()
+    var clock = SimClock { now: 0 }
+    let first: [u8] = "abcdefgh"
+    expect_pending(frag_insert(@&t, @clock, frag_id(1, 0, true, first)))
+    clock.now = 30000
+    expect_pending(frag_insert(@&t, @clock, frag_id(2, 0, true, first)))
+    clock.now = 60000
+    var keys: [4]FragmentKey
+    assert frag_poll(@&t, @clock, @keys) == 1, "only the older datagram expired"
+    assert keys[0].id == 1, "the older datagram"
+    assert t.pending() == 1, "the younger one remains"
+    0
+
+[[test]]
+fn test_init_clears_a_used_table() -> i32
+    var t: FragmentTable
+    t.init()
+    var clock = SimClock { now: 0 }
+    let first: [u8] = "abcdefgh"
+    expect_pending(frag_insert(@&t, @clock, frag_of(0, true, first)))
+    t.init()
+    assert t.pending() == 0, "init frees every slot"
+    expect_pending(frag_insert(@&t, @clock, frag_of(0, true, first)))
+    assert t.pending() == 1, "the table is usable again"
+    0
+
+[[test]]
+fn test_fragment_offsets_are_in_bytes() -> i32
+    assert FRAGMENT_OFFSET_UNIT == 8, "the wire offset unit"
+    let table_bytes: i64 = FRAG_SLOTS * FRAG_MAX_DATAGRAM_BYTES
+    assert FRAG_MAX_TOTAL_BYTES == table_bytes, "the global cap is the table's size"
+    0

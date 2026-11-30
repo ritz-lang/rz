@@ -1,0 +1,420 @@
+# Harland netstack: IPv6 fixed header, extension-header walk and option
+# TLVs (RFC 8200 §4)
+#
+# Sans-IO and heap-free: every function reads a caller's byte slice and
+# returns views into it, so netd, the host tests and a later Linux port
+# compile the same bytes. Addresses are ritzlib.net_addr's Ipv6Addr, a
+# core module a freestanding target may import.
+#
+# The fixed header is checked before anything past it is read: version 6,
+# and a payload length that fits the frame (bytes beyond it are padding,
+# not payload). The extension-header walk then follows the next-header
+# chain to the upper layer, a fragment header, ESP, or no-next-header.
+# Every length is checked against what is left, never summed first; the
+# chain is capped by header count and total bytes (RFC 7112 wants the whole
+# chain in the first fragment, so an over-long chain is dropped, not
+# reassembled).
+#
+# A drop carries the ICMPv6 Parameter Problem code and a pointer to the
+# offending byte, both offsets from the start of the IPv6 header, so a
+# later ICMPv6 layer can answer without reparsing. `parameter_problem`
+# says which drops are answered at all: a short or mistyped packet, a
+# packet still in transit, and a resource cap are not.
+
+import ritzlib.net_addr { Ipv6Addr }
+import ritzlib.option { Option }
+
+import netstack.bytes { be16_get, be16_put, be32_get, be32_put }
+
+# The fixed header's shape (RFC 8200 §3).
+pub const IPV6_HEADER_LEN: i64 = 40
+pub const IPV6_VERSION: u8 = 6
+pub const IPV6_PAYLOAD_MAX: i64 = 65535
+pub const IPV6_DEFAULT_HOP_LIMIT: u8 = 64
+
+# This module's own chain sizing, not an RFC number: a real header chain is
+# a few headers long (RFC 7112 requires it to fit the first fragment), so
+# anything past these is a hostile or broken sender.
+pub const IPV6_CHAIN_MAX_HEADERS: i64 = 8
+pub const IPV6_CHAIN_MAX_BYTES: i64 = 512
+
+# ICMPv6 Parameter Problem codes (RFC 4443 §3.4).
+pub const PARAM_PROBLEM_ERRONEOUS_HEADER: u8 = 0
+pub const PARAM_PROBLEM_UNRECOGNIZED_NEXT_HEADER: u8 = 1
+pub const PARAM_PROBLEM_UNRECOGNIZED_OPTION: u8 = 2
+
+# Option types every hop-by-hop and destination-options header carries.
+pub const OPTION_PAD1: u8 = 0
+pub const OPTION_PADN: u8 = 1
+
+# Fragment header shape (RFC 8200 §4.5): eight bytes; the offset word is
+# 13 bits in 8-octet units, two reserved bits and the more-fragments flag.
+pub const FRAGMENT_HEADER_LEN: i64 = 8
+pub const FRAGMENT_OFFSET_UNIT: i64 = 8
+pub const FRAGMENT_OFFSET_MASK: u16 = 0xFFF8
+pub const FRAGMENT_MORE: u16 = 0x0001
+pub const FRAGMENT_RESERVED_MASK: u16 = 0x0006
+
+# The protocol number in the fixed header's next-header field, or an
+# extension header's. Only the values this stack recognises; an unknown
+# one is an Ipv6Error.UnrecognizedNextHeader, which a host answers with
+# Parameter Problem code 1.
+pub enum NextHeader: u8
+    HopByHop = 0
+    Tcp = 6
+    Udp = 17
+    Routing = 43
+    Fragment = 44
+    Esp = 50
+    Ah = 51
+    Icmpv6 = 58
+    NoNext = 59
+    DestinationOptions = 60
+
+# A parsed fixed header. `payload` is a view of packet[40..40 + payload
+# length] and outlives nothing: it borrows the caller's bytes.
+pub struct Ipv6Header
+    src: Ipv6Addr
+    dst: Ipv6Addr
+    next: NextHeader
+    hop_limit: u8
+    payload: [u8]
+
+# Why a packet was dropped by ipv6_parse or ipv6_chain.
+pub enum Ipv6ErrorKind
+    Short                       # fewer bytes than the fixed header
+    Version                     # not version 6
+    PayloadLength               # the declared payload does not fit the frame
+    UnrecognizedNextHeader      # a protocol number this stack does not know
+    ExtensionOrder              # hop-by-hop not first, or a second routing
+    ExtensionLength             # a header length past the packet or under its minimum
+    ChainLength                 # more extension headers than IPV6_CHAIN_MAX_HEADERS
+    ChainBytes                  # more extension bytes than IPV6_CHAIN_MAX_BYTES
+    RoutingTypeZero             # RFC 5095
+    RoutingNotFinal             # segments left is non-zero: not our destination
+    FragmentHeader              # reserved bits set, or under eight bytes
+    OptionLength                # an option past its header
+    OptionDiscard               # an unknown option whose action is discard
+    UnrecognizedOption          # an unknown option whose action answers ICMP
+
+# A drop with what a later ICMPv6 Parameter Problem needs. `pointer` is a
+# byte offset from the start of the IPv6 header; `code` is the Parameter
+# Problem code to send when `parameter_problem` is true.
+pub struct Ipv6Error
+    kind: Ipv6ErrorKind
+    pointer: u32
+    code: u8
+
+impl Ipv6Error
+    # True when the packet should be answered with an ICMPv6 Parameter
+    # Problem carrying `code` and `pointer`. A short or mistyped packet, a
+    # datagram still in transit, and a chain that broke a local cap are
+    # discarded silently.
+    pub fn parameter_problem(self: @Ipv6Error) -> bool
+        match self.kind
+            Short | Version | RoutingNotFinal | ChainLength | ChainBytes | OptionDiscard => false
+            PayloadLength | UnrecognizedNextHeader | ExtensionOrder | ExtensionLength => true
+            RoutingTypeZero | FragmentHeader | OptionLength | UnrecognizedOption => true
+
+# A fragment header, its offset already in bytes and its flags decoded.
+pub struct FragmentHeader
+    next: NextHeader
+    offset: i64                 # bytes, already multiplied by eight
+    more: bool                  # more fragments follow
+    id: u32                     # reuse identification of the original packet
+
+# Where the extension-header chain ended. Each variant's bytes are a view
+# into the caller's packet, after the last header consumed.
+pub enum Ipv6Chain
+    Upper(NextHeader, [u8])         # a transport protocol and its bytes
+    Fragment(FragmentHeader, [u8])  # a fragment header; reassemble the bytes
+    Esp([u8])                       # encrypted: nothing past it is parseable
+    NoNext                          # next header 59
+
+# The fixed header's addresses and hop limit, plus the walked chain.
+pub struct Ipv6Packet
+    src: Ipv6Addr
+    dst: Ipv6Addr
+    hop_limit: u8
+    chain: Ipv6Chain
+
+# Why a header could not be built.
+pub enum Ipv6BuildError
+    TooBig                          # the body does not fit the buffer or 65535
+
+# The four extension headers the walk parses. Every other next-header
+# value ends or hands off the chain.
+enum Extension
+    HopByHop
+    Destination
+    Routing
+    Ah
+
+# What one next-header value does to the walk.
+enum NextStep
+    Upper
+    Fragment
+    Esp
+    NoNext
+    Ext(Extension)
+
+fn step_of(next: NextHeader) -> NextStep
+    match next
+        HopByHop => NextStep.Ext(Extension.HopByHop)
+        DestinationOptions => NextStep.Ext(Extension.Destination)
+        Routing => NextStep.Ext(Extension.Routing)
+        Ah => NextStep.Ext(Extension.Ah)
+        Fragment => NextStep.Fragment
+        Esp => NextStep.Esp
+        NoNext => NextStep.NoNext
+        Tcp | Udp | Icmpv6 => NextStep.Upper
+
+fn ipv6_error(kind: Ipv6ErrorKind, pointer: i64, code: u8) -> Ipv6Error
+    Ipv6Error { kind: kind, pointer: pointer as u32, code: code }
+
+# The address at `at`, sixteen wire bytes.
+fn addr_at(s: [u8], at: i64) -> Ipv6Addr
+    var b: [16]u8 = [0; 16]
+    for i in 0..16
+        b[i] = s[at + i]
+    Ipv6Addr.from_bytes(b)
+
+# The fixed header's next-header byte at packet offset 6.
+fn fixed_next(packet: [u8]) -> Result<NextHeader, Ipv6Error>
+    match NextHeader.from(packet[6])
+        Some(n) => Ok(n)
+        None =>
+            Err(ipv6_error(Ipv6ErrorKind.UnrecognizedNextHeader, 6,
+                           PARAM_PROBLEM_UNRECOGNIZED_NEXT_HEADER))
+
+# Decode one fixed header. Ok's payload is exactly the declared length,
+# never the frame's Ethernet padding.
+pub fn ipv6_parse(packet: [u8]) -> Result<Ipv6Header, Ipv6Error>
+    if packet.len < IPV6_HEADER_LEN
+        return Err(ipv6_error(Ipv6ErrorKind.Short, 0, PARAM_PROBLEM_ERRONEOUS_HEADER))
+    if packet[0] >> 4 != IPV6_VERSION
+        return Err(ipv6_error(Ipv6ErrorKind.Version, 0, PARAM_PROBLEM_ERRONEOUS_HEADER))
+    let payload_len: i64 = be16_get(packet, 4) as i64
+    if payload_len > packet.len - IPV6_HEADER_LEN
+        return Err(ipv6_error(Ipv6ErrorKind.PayloadLength, 4, PARAM_PROBLEM_ERRONEOUS_HEADER))
+    let next: NextHeader = fixed_next(packet)?
+    let payload = packet[IPV6_HEADER_LEN..(IPV6_HEADER_LEN + payload_len)]
+    Ok(Ipv6Header {
+        src: addr_at(packet, 8),
+        dst: addr_at(packet, 24),
+        next: next,
+        hop_limit: packet[7],
+        payload: payload,
+    })
+
+# Walk the extension-header chain of a packet ipv6_parse accepts.
+pub fn ipv6_chain(packet: [u8]) -> Result<Ipv6Packet, Ipv6Error>
+    let header = ipv6_parse(packet)?
+    let body: [u8] = header.payload
+    var next: NextHeader = header.next
+    var offset: i64 = 0
+    var headers: i64 = 0
+    var bytes: i64 = 0
+    var routing_seen = false
+    loop
+        match step_of(next)
+            NextStep.Upper =>
+                return Ok(Ipv6Packet {
+                    src: header.src,
+                    dst: header.dst,
+                    hop_limit: header.hop_limit,
+                    chain: Ipv6Chain.Upper(next, body[offset..body.len]),
+                })
+            NextStep.NoNext =>
+                return Ok(Ipv6Packet {
+                    src: header.src,
+                    dst: header.dst,
+                    hop_limit: header.hop_limit,
+                    chain: Ipv6Chain.NoNext,
+                })
+            NextStep.Esp =>
+                return Ok(Ipv6Packet {
+                    src: header.src,
+                    dst: header.dst,
+                    hop_limit: header.hop_limit,
+                    chain: Ipv6Chain.Esp(body[offset..body.len]),
+                })
+            NextStep.Fragment =>
+                let frag = parse_fragment(body, offset)?
+                let data: [u8] = body[(offset + FRAGMENT_HEADER_LEN)..body.len]
+                return Ok(Ipv6Packet {
+                    src: header.src,
+                    dst: header.dst,
+                    hop_limit: header.hop_limit,
+                    chain: Ipv6Chain.Fragment(frag, data),
+                })
+            NextStep.Ext(kind) =>
+                if headers >= IPV6_CHAIN_MAX_HEADERS
+                    return Err(ipv6_error(Ipv6ErrorKind.ChainLength,
+                                          IPV6_HEADER_LEN + offset, 0))
+                let len: i64 = extension_bytes(kind, body, offset)?
+                if bytes + len > IPV6_CHAIN_MAX_BYTES
+                    return Err(ipv6_error(Ipv6ErrorKind.ChainBytes,
+                                          IPV6_HEADER_LEN + offset, 0))
+                routing_seen = check_extension(kind, body, offset, len,
+                                               @header.dst, routing_seen)?
+                next = next_of(body, offset)?
+                offset += len
+                headers += 1
+                bytes += len
+
+# The total size of one extension header at `offset`.
+fn extension_bytes(kind: Extension, body: [u8], offset: i64) -> Result<i64, Ipv6Error>
+    match kind
+        Extension.Ah => ah_len(body, offset)
+        Extension.HopByHop => extension_len(body, offset)
+        Extension.Destination => extension_len(body, offset)
+        Extension.Routing => extension_len(body, offset)
+
+# Check one extension header's position and contents; the value is the new
+# routing-seen state.
+fn check_extension(kind: Extension, body: [u8], offset: i64, len: i64,
+                   dst: @Ipv6Addr, routing_seen: bool) -> Result<bool, Ipv6Error>
+    match kind
+        Extension.HopByHop =>
+            if offset != 0
+                return Err(ipv6_error(Ipv6ErrorKind.ExtensionOrder,
+                                      IPV6_HEADER_LEN + offset, 0))
+            options_walk(body, offset + 2, offset + len, dst)?
+            Ok(routing_seen)
+        Extension.Destination =>
+            options_walk(body, offset + 2, offset + len, dst)?
+            Ok(routing_seen)
+        Extension.Routing =>
+            if routing_seen
+                return Err(ipv6_error(Ipv6ErrorKind.ExtensionOrder,
+                                      IPV6_HEADER_LEN + offset, 0))
+            # Type 0 is deprecated by RFC 5095 and answered with Parameter
+            # Problem code 0. Other types are skipped, but a non-zero
+            # segments-left is not the destination.
+            if body[offset + 2] == 0
+                return Err(ipv6_error(Ipv6ErrorKind.RoutingTypeZero,
+                                      IPV6_HEADER_LEN + offset + 2,
+                                      PARAM_PROBLEM_ERRONEOUS_HEADER))
+            if body[offset + 3] != 0
+                return Err(ipv6_error(Ipv6ErrorKind.RoutingNotFinal,
+                                      IPV6_HEADER_LEN + offset + 3, 0))
+            Ok(true)
+        Extension.Ah => Ok(routing_seen)
+
+# The total size of a hop-by-hop, routing or destination-options header at
+# `offset`, or the error a length field past the payload is. Its length is
+# in 8-octet units, not counting the first eight bytes.
+fn extension_len(body: [u8], offset: i64) -> Result<i64, Ipv6Error>
+    if body.len - offset < 2
+        return Err(ipv6_error(Ipv6ErrorKind.ExtensionLength, IPV6_HEADER_LEN + offset, 0))
+    let len: i64 = (body[offset + 1] as i64 + 1) * 8
+    if len > body.len - offset
+        return Err(ipv6_error(Ipv6ErrorKind.ExtensionLength, IPV6_HEADER_LEN + offset + 1, 0))
+    Ok(len)
+
+# The total size of the AH at `offset`, or the error a length field past
+# the payload is. Its length is in 4-octet units minus two.
+fn ah_len(body: [u8], offset: i64) -> Result<i64, Ipv6Error>
+    if body.len - offset < 2
+        return Err(ipv6_error(Ipv6ErrorKind.ExtensionLength, IPV6_HEADER_LEN + offset, 0))
+    let words: u8 = body[offset + 1]
+    if words < 1
+        return Err(ipv6_error(Ipv6ErrorKind.ExtensionLength, IPV6_HEADER_LEN + offset + 1, 0))
+    let len: i64 = (words as i64 + 2) * 4
+    if len > body.len - offset
+        return Err(ipv6_error(Ipv6ErrorKind.ExtensionLength, IPV6_HEADER_LEN + offset + 1, 0))
+    Ok(len)
+
+# The next-header byte at the start of the extension header at `offset`.
+fn next_of(body: [u8], offset: i64) -> Result<NextHeader, Ipv6Error>
+    match NextHeader.from(body[offset])
+        Some(n) => Ok(n)
+        None =>
+            Err(ipv6_error(Ipv6ErrorKind.UnrecognizedNextHeader,
+                           IPV6_HEADER_LEN + offset, PARAM_PROBLEM_UNRECOGNIZED_NEXT_HEADER))
+
+# The size of the option at `p`, checked against body[p..end]. Pad1 is one
+# byte; every other option is a type, a length and that many bytes. An
+# unknown option's top two bits say skip (00), discard (01), or answer
+# with Parameter Problem (10, and 11 on a unicast destination; on
+# multicast 11 is discarded silently).
+fn check_option(body: [u8], p: i64, end: i64, dst: @Ipv6Addr) -> Result<i64, Ipv6Error>
+    let kind: u8 = body[p]
+    if kind == OPTION_PAD1
+        return Ok(1)
+    if end - p < 2
+        return Err(ipv6_error(Ipv6ErrorKind.OptionLength, IPV6_HEADER_LEN + p,
+                              PARAM_PROBLEM_ERRONEOUS_HEADER))
+    let n: i64 = body[p + 1] as i64
+    if n > end - p - 2
+        return Err(ipv6_error(Ipv6ErrorKind.OptionLength, IPV6_HEADER_LEN + p,
+                              PARAM_PROBLEM_ERRONEOUS_HEADER))
+    if kind != OPTION_PADN
+        let action: u8 = kind >> 6
+        if action == 1
+            return Err(ipv6_error(Ipv6ErrorKind.OptionDiscard, IPV6_HEADER_LEN + p, 0))
+        if action == 2
+            return Err(ipv6_error(Ipv6ErrorKind.UnrecognizedOption, IPV6_HEADER_LEN + p,
+                                  PARAM_PROBLEM_UNRECOGNIZED_OPTION))
+        if action == 3 and not dst.is_multicast()
+            return Err(ipv6_error(Ipv6ErrorKind.UnrecognizedOption, IPV6_HEADER_LEN + p,
+                                  PARAM_PROBLEM_UNRECOGNIZED_OPTION))
+    Ok(2 + n)
+
+# Walk every option in body[start..end]. A scanner, not a counted loop:
+# each option moves the cursor by its own length.
+fn options_walk(body: [u8], start: i64, end: i64, dst: @Ipv6Addr) -> Result<(), Ipv6Error>
+    var p: i64 = start
+    while p < end
+        p += check_option(body, p, end, dst)?
+    Ok(())
+
+# The fragment header at `offset` in body. The walk stops there: the bytes
+# after it are the fragment's data.
+fn parse_fragment(body: [u8], offset: i64) -> Result<FragmentHeader, Ipv6Error>
+    if body.len - offset < FRAGMENT_HEADER_LEN
+        return Err(ipv6_error(Ipv6ErrorKind.FragmentHeader, IPV6_HEADER_LEN + offset, 0))
+    let next: NextHeader = next_of(body, offset)?
+    if body[offset + 1] != 0
+        return Err(ipv6_error(Ipv6ErrorKind.FragmentHeader, IPV6_HEADER_LEN + offset + 1, 0))
+    let word: u16 = be16_get(body, offset + 2)
+    if (word & FRAGMENT_RESERVED_MASK) != 0
+        return Err(ipv6_error(Ipv6ErrorKind.FragmentHeader, IPV6_HEADER_LEN + offset + 2, 0))
+    let more: bool = (word & FRAGMENT_MORE) != 0
+    let frag_offset: i64 = ((word & FRAGMENT_OFFSET_MASK) >> 3) as i64 * FRAGMENT_OFFSET_UNIT
+    Ok(FragmentHeader {
+        next: next,
+        offset: frag_offset,
+        more: more,
+        id: be32_get(body, offset + 4),
+    })
+
+# Write a 40-byte fixed header in front of `body_len` bytes the caller has
+# already placed at packet[40..]. Ok is the total length. Nothing is
+# written unless the whole packet fits the buffer and 65535.
+pub fn ipv6_header_write(
+    packet: [u8],
+    src: Ipv6Addr,
+    dst: Ipv6Addr,
+    next: NextHeader,
+    hop_limit: u8,
+    body_len: i64,
+) -> Result<i64, Ipv6BuildError>
+    if body_len < 0 or body_len > IPV6_PAYLOAD_MAX
+        return Err(Ipv6BuildError.TooBig)
+    if IPV6_HEADER_LEN + body_len > packet.len
+        return Err(Ipv6BuildError.TooBig)
+    packet[0] = 0x60                 # version 6, zero traffic class and flow label
+    packet[1] = 0
+    packet[2] = 0
+    packet[3] = 0
+    be16_put(packet, 4, body_len as u16)
+    packet[6] = next as u8
+    packet[7] = hop_limit
+    let src_bytes: [16]u8 = src.to_bytes()
+    let dst_bytes: [16]u8 = dst.to_bytes()
+    for i in 0..16
+        packet[8 + i] = src_bytes[i]
+        packet[24 + i] = dst_bytes[i]
+    Ok(IPV6_HEADER_LEN + body_len)
