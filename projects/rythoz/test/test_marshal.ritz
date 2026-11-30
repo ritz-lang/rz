@@ -1,0 +1,506 @@
+# test/test_marshal.ritz - round-trip and hostile-input tests for the cache codec.
+
+import lib.bytecode { Code, Constant, ExceptionEntry, Opcode }
+import lib.bytecode { code_new }
+import lib.marshal { CodeImage, Image, MAGIC, FORMAT_VERSION, MarshalError }
+import lib.marshal { code_image_new, decode, image_new }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+# Push `op` with `arg`, failing the calling test if the fixture is out of range,
+# and return the offset the instruction starts at.
+[[test_helper]]
+fn push_word(code: @&Code, op: Opcode, arg: i64) -> i64
+    match code.push(op, arg)
+        Ok(at) => at
+        Err(_) =>
+            assert false, "the fixture instruction is in range"
+            0
+
+# A line table with one entry per code unit, all naming `line`.
+[[test_helper]]
+fn lines_of(code: @Code, line: i64) -> Vec<i64>
+    var lines: Vec<i64> = vec_new<i64>()
+    for i in 0..code.len()
+        lines.push(line)
+    lines
+
+# A code object that touches every constant kind, every name table, a name and
+# a local operand, and one exception range.
+[[test_helper]]
+fn rich_code() -> Code
+    var code: Code = code_new()
+    let n_none: i64 = code.add_constant(Constant.None)
+    let n_true: i64 = code.add_constant(Constant.True)
+    let n_false: i64 = code.add_constant(Constant.False)
+    let n_int: i64 = code.add_constant(Constant.Int(-7))
+    let n_float: i64 = code.add_constant(Constant.Float(3.5))
+    let n_text: i64 = code.add_constant(Constant.Text("snowman"))
+    code.add_name("print")
+    code.add_varname("x")
+    code.add_freevar("outer")
+    code.add_cellvar("cell")
+    push_word(@&code, Opcode.LoadConst, n_none)
+    push_word(@&code, Opcode.LoadConst, n_true)
+    push_word(@&code, Opcode.LoadConst, n_false)
+    push_word(@&code, Opcode.LoadConst, n_int)
+    push_word(@&code, Opcode.LoadConst, n_float)
+    push_word(@&code, Opcode.LoadConst, n_text)
+    push_word(@&code, Opcode.LoadName, 0)
+    push_word(@&code, Opcode.LoadFast, 0)
+    push_word(@&code, Opcode.Return, 0)
+    let entry: ExceptionEntry = ExceptionEntry {
+        start: 0,
+        end: 1,
+        target: 1,
+        depth: 0,
+        push_lasti: true,
+    }
+    match code.add_exception(entry)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the fixture's exception range is valid"
+    code
+
+[[test_helper]]
+fn one_code_image(flags: i64) -> Image
+    var image: Image = image_new(flags)
+    var code: Code = rich_code()
+    let lines: Vec<i64> = lines_of(@code, 1)
+    image.add_code(code_image_new(code, 1, lines))
+    image
+
+[[test_helper]]
+fn encode_or_fail(image: @Image) -> Vec<u8>
+    match image.encode()
+        Ok(bytes) => bytes
+        Err(_) =>
+            assert false, "the fixture image encodes"
+            vec_new<u8>()
+
+[[test_helper]]
+fn decode_or_fail(bytes: @Vec<u8>) -> Image
+    match decode(span_from_vec<u8>(bytes))
+        Ok(image) => image
+        Err(_) =>
+            assert false, "the encoded bytes decode"
+            image_new(0)
+
+[[test_helper]]
+fn put_u16(out: @&Vec<u8>, v: u16)
+    out.push((v & 0xFF) as u8)
+    out.push((v >> 8) as u8)
+
+[[test_helper]]
+fn put_u32(out: @&Vec<u8>, v: u32)
+    out.push((v & 0xFF) as u8)
+    out.push(((v >> 8) & 0xFF) as u8)
+    out.push(((v >> 16) & 0xFF) as u8)
+    out.push(((v >> 24) & 0xFF) as u8)
+
+[[test_helper]]
+fn put_u64(out: @&Vec<u8>, v: u64)
+    put_u32(out, (v & 0xFFFFFFFF) as u32)
+    put_u32(out, (v >> 32) as u32)
+
+# Magic, the current version and zero flags: the start of a hand-built file.
+[[test_helper]]
+fn header(out: @&Vec<u8>)
+    for b in MAGIC
+        out.push(b)
+    put_u16(out, FORMAT_VERSION)
+    put_u64(out, 0)
+
+# A code object header with no constants, names, lines, handlers or children.
+[[test_helper]]
+fn empty_code_header(out: @&Vec<u8>, code_len: u32, line_count: u32)
+    put_u64(out, 0)
+    put_u32(out, code_len)
+    var i: u32 = 0
+    for _ in 0..code_len
+        put_u16(out, 0)
+        i += 1
+    put_u32(out, 0)
+    put_u32(out, 0)
+    put_u32(out, 0)
+    put_u32(out, 0)
+    put_u32(out, 0)
+    put_u32(out, line_count)
+    var l: u32 = 0
+    for _ in 0..line_count
+        put_u64(out, 0)
+        l += 1
+
+[[test]]
+fn test_encode_is_byte_identical_across_runs() -> i32
+    let image: Image = one_code_image(3)
+    let first: Vec<u8> = encode_or_fail(@image)
+    let second: Vec<u8> = encode_or_fail(@image)
+    assert first.as_view().eq(second.as_view()), "encoding is deterministic"
+    0
+
+[[test]]
+fn test_round_trip_preserves_flags_and_code_count() -> i32
+    let image: Image = one_code_image(-5)
+    let bytes: Vec<u8> = encode_or_fail(@image)
+    let back: Image = decode_or_fail(@bytes)
+    assert back.flags == -5, "flags survive bit for bit"
+    assert back.code_count() == 1, "one code object"
+    0
+
+[[test]]
+fn test_round_trip_re_encodes_identically() -> i32
+    let image: Image = one_code_image(9)
+    let bytes: Vec<u8> = encode_or_fail(@image)
+    let back: Image = decode_or_fail(@bytes)
+    let again: Vec<u8> = encode_or_fail(@back)
+    assert bytes.as_view().eq(again.as_view()), "a decode re-encodes to the same bytes"
+    0
+
+[[test]]
+fn test_round_trip_preserves_every_constant_kind() -> i32
+    var image: Image = image_new(0)
+    var code: Code = rich_code()
+    let want_string: String = code.disassemble()
+    let want: StrView = want_string.as_view()
+    let lines: Vec<i64> = lines_of(@code, 1)
+    image.add_code(code_image_new(code, 1, lines))
+    let bytes: Vec<u8> = encode_or_fail(@image)
+    let back: Image = decode_or_fail(@bytes)
+    match back.code_at(0)
+        Some(d) =>
+            assert d.code.constants.len() == 6, "every constant kind is kept"
+            let got: String = d.code.disassemble()
+            assert got.as_view().eq(want), "every constant disassembles the same"
+        None =>
+            assert false, "code 0 is still there"
+    0
+
+[[test]]
+fn test_round_trip_preserves_name_tables_and_lines() -> i32
+    let image: Image = one_code_image(0)
+    let bytes: Vec<u8> = encode_or_fail(@image)
+    let back: Image = decode_or_fail(@bytes)
+    match back.code_at(0)
+        Some(d) =>
+            assert d.code.names.len() == 1, "one name"
+            assert d.code.names.get(0).eq("print"), "the name text"
+            assert d.code.varnames.len() == 1, "one local"
+            assert d.code.varnames.get(0).eq("x"), "the local text"
+            assert d.code.freevars.get(0).eq("outer"), "the free variable text"
+            assert d.code.cellvars.get(0).eq("cell"), "the cell variable text"
+            assert d.lines.len() == d.code.len(), "a line entry per code unit"
+            assert d.lines.get(0) == 1, "the first line"
+            assert d.first_line == 1, "the first line of the object"
+        None =>
+            assert false, "code 0 is still there"
+    0
+
+[[test]]
+fn test_round_trip_preserves_the_exception_table() -> i32
+    let image: Image = one_code_image(0)
+    let bytes: Vec<u8> = encode_or_fail(@image)
+    let back: Image = decode_or_fail(@bytes)
+    match back.code_at(0)
+        Some(d) =>
+            assert d.code.exception_table.len() == 1, "one handler"
+            let entry: ExceptionEntry = d.code.exception_table.get(0)
+            assert entry.start == 0, "start"
+            assert entry.end == 1, "end"
+            assert entry.target == 1, "target"
+            assert entry.depth == 0, "depth"
+            assert entry.push_lasti, "push lasti"
+        None =>
+            assert false, "code 0 is still there"
+    0
+
+[[test]]
+fn test_round_trip_preserves_nested_code_objects() -> i32
+    var image: Image = image_new(0)
+    var parent: Code = rich_code()
+    let plines: Vec<i64> = lines_of(@parent, 1)
+    image.add_code(code_image_new(parent, 1, plines))
+    var child: Code = rich_code()
+    let clines: Vec<i64> = lines_of(@child, 40)
+    image.add_code(code_image_new(child, 40, clines))
+    match image.add_child(0, 1)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "code 1 nests under code 0"
+    let bytes: Vec<u8> = encode_or_fail(@image)
+    let back: Image = decode_or_fail(@bytes)
+    assert back.code_count() == 2, "two code objects"
+    match back.code_at(0)
+        Some(p) =>
+            assert p.children.len() == 1, "the parent links one child"
+            assert p.children.get(0) == 1, "the child is code 1"
+        None =>
+            assert false, "the parent is still code 0"
+    match back.code_at(1)
+        Some(c) =>
+            assert c.first_line == 40, "the child's first line"
+            assert c.lines.get(0) == 40, "the child's line table"
+        None =>
+            assert false, "the child is still code 1"
+    0
+
+[[test]]
+fn test_encode_refuses_a_line_table_of_the_wrong_length() -> i32
+    var image: Image = image_new(0)
+    var code: Code = code_new()
+    push_word(@&code, Opcode.Return, 0)
+    let lines: Vec<i64> = vec_new<i64>()
+    image.add_code(code_image_new(code, 1, lines))
+    match image.encode()
+        Ok(_) =>
+            assert false, "a mismatched line table is refused"
+        Err(e) =>
+            match e
+                BadLineTable(code_units, entries) =>
+                    assert code_units == 1, "the code unit count"
+                    assert entries == 0, "the line entry count"
+                _ =>
+                    assert false, "the mismatch is named"
+    0
+
+[[test]]
+fn test_decode_refuses_a_truncated_file() -> i32
+    let image: Image = one_code_image(0)
+    let bytes: Vec<u8> = encode_or_fail(@image)
+    let full = span_from_vec<u8>(@bytes)
+    let cut = full.slice(0, full.len() - 1)
+    match decode(cut)
+        Ok(_) =>
+            assert false, "a truncated file is refused"
+        Err(e) =>
+            match e
+                Truncated => pass
+                _ =>
+                    assert false, "truncation is named"
+    0
+
+[[test]]
+fn test_decode_refuses_a_bad_magic() -> i32
+    var raw: Vec<u8> = vec_new<u8>()
+    raw.push(0)
+    raw.push(0)
+    raw.push(0)
+    raw.push(0)
+    match decode(span_from_vec<u8>(@raw))
+        Ok(_) =>
+            assert false, "a foreign file is refused"
+        Err(e) =>
+            match e
+                BadMagic => pass
+                _ =>
+                    assert false, "the magic is named"
+    0
+
+[[test]]
+fn test_decode_refuses_an_unknown_version() -> i32
+    var raw: Vec<u8> = vec_new<u8>()
+    for b in MAGIC
+        raw.push(b)
+    put_u16(@&raw, 2)
+    match decode(span_from_vec<u8>(@raw))
+        Ok(_) =>
+            assert false, "a future format is refused"
+        Err(e) =>
+            match e
+                UnknownVersion(v) =>
+                    assert v == 2, "the version that was read"
+                _ =>
+                    assert false, "the version is named"
+    0
+
+[[test]]
+fn test_decode_refuses_a_bad_constant_tag() -> i32
+    var raw: Vec<u8> = vec_new<u8>()
+    header(@&raw)
+    put_u32(@&raw, 0)
+    put_u32(@&raw, 1)
+    put_u64(@&raw, 0)
+    put_u32(@&raw, 0)
+    put_u32(@&raw, 1)
+    raw.push(99)
+    match decode(span_from_vec<u8>(@raw))
+        Ok(_) =>
+            assert false, "an unknown tag is refused"
+        Err(e) =>
+            match e
+                BadTypeTag(t) =>
+                    assert t == 99, "the tag that was read"
+                _ =>
+                    assert false, "the tag is named"
+    0
+
+[[test]]
+fn test_decode_refuses_an_over_cap_count() -> i32
+    var raw: Vec<u8> = vec_new<u8>()
+    header(@&raw)
+    put_u32(@&raw, 0xFFFFFFFF)
+    match decode(span_from_vec<u8>(@raw))
+        Ok(_) =>
+            assert false, "an over-cap count is refused"
+        Err(e) =>
+            match e
+                OverCap => pass
+                _ =>
+                    assert false, "the cap is named"
+    0
+
+[[test]]
+fn test_decode_refuses_a_string_reference_past_the_table() -> i32
+    var raw: Vec<u8> = vec_new<u8>()
+    header(@&raw)
+    put_u32(@&raw, 1)
+    put_u32(@&raw, 1)
+    raw.push('x')
+    put_u32(@&raw, 1)
+    put_u64(@&raw, 0)
+    put_u32(@&raw, 0)
+    put_u32(@&raw, 0)
+    put_u32(@&raw, 1)
+    put_u32(@&raw, 5)
+    match decode(span_from_vec<u8>(@raw))
+        Ok(_) =>
+            assert false, "a name index past the table is refused"
+        Err(e) =>
+            match e
+                BadReference(i) =>
+                    assert i == 5, "the index that was read"
+                _ =>
+                    assert false, "the reference is named"
+    0
+
+[[test]]
+fn test_decode_refuses_a_line_table_of_the_wrong_length() -> i32
+    var raw: Vec<u8> = vec_new<u8>()
+    header(@&raw)
+    put_u32(@&raw, 0)
+    put_u32(@&raw, 1)
+    empty_code_header(@&raw, 1, 0)
+    match decode(span_from_vec<u8>(@raw))
+        Ok(_) =>
+            assert false, "a short line table is refused"
+        Err(e) =>
+            match e
+                BadLineTable(code_units, entries) =>
+                    assert code_units == 1, "the code unit count"
+                    assert entries == 0, "the line entry count"
+                _ =>
+                    assert false, "the line table is named"
+    0
+
+[[test]]
+fn test_decode_refuses_an_exception_outside_the_code() -> i32
+    var raw: Vec<u8> = vec_new<u8>()
+    header(@&raw)
+    put_u32(@&raw, 0)
+    put_u32(@&raw, 1)
+    empty_code_header(@&raw, 0, 0)
+    put_u32(@&raw, 1)
+    put_u64(@&raw, 0)
+    put_u64(@&raw, 0)
+    put_u64(@&raw, 0)
+    put_u64(@&raw, 0)
+    raw.push(0)
+    match decode(span_from_vec<u8>(@raw))
+        Ok(_) =>
+            assert false, "an empty exception range is refused"
+        Err(e) =>
+            match e
+                BadException => pass
+                _ =>
+                    assert false, "the range is named"
+    0
+
+[[test]]
+fn test_decode_refuses_a_child_that_is_not_after_its_parent() -> i32
+    var raw: Vec<u8> = vec_new<u8>()
+    header(@&raw)
+    put_u32(@&raw, 0)
+    put_u32(@&raw, 1)
+    empty_code_header(@&raw, 0, 0)
+    put_u32(@&raw, 0)
+    put_u32(@&raw, 1)
+    put_u32(@&raw, 0)
+    match decode(span_from_vec<u8>(@raw))
+        Ok(_) =>
+            assert false, "a backwards child link is refused"
+        Err(e) =>
+            match e
+                BadChild(i) =>
+                    assert i == 0, "the child index that was read"
+                _ =>
+                    assert false, "the nesting is named"
+    0
+
+[[test]]
+fn test_decode_refuses_trailing_data() -> i32
+    let empty: Image = image_new(0)
+    let bytes: Vec<u8> = encode_or_fail(@empty)
+    var raw: Vec<u8> = vec_new<u8>()
+    raw.push_span(span_from_vec<u8>(@bytes))
+    raw.push(0)
+    match decode(span_from_vec<u8>(@raw))
+        Ok(_) =>
+            assert false, "bytes after the last code object are refused"
+        Err(e) =>
+            match e
+                TrailingData => pass
+                _ =>
+                    assert false, "the trailing bytes are named"
+    0
+
+[[test]]
+fn test_decode_survives_ten_thousand_mutations() -> i32
+    let image: Image = one_code_image(1)
+    let bytes: Vec<u8> = encode_or_fail(@image)
+    let base = span_from_vec<u8>(@bytes)
+    var seed: u64 = 0x9E3779B97F4A7C15
+    for _ in 0..10000
+        seed = seed *% 6364136223846793005 +% 1442695040888963407
+        var trial: Vec<u8> = vec_new<u8>()
+        trial.push_span(base)
+        if trial.len() > 0
+            let at: i64 = (seed % (trial.len() as u64)) as i64
+            let mask: u8 = ((seed >> 24) & 0xFF) as u8
+            let old: u8 = trial.get(at)
+            trial.set(at, old ^ (mask | 1))
+        match decode(span_from_vec<u8>(@trial))
+            Ok(_) => pass
+            Err(_) => pass
+    0
+
+[[test]]
+fn test_add_child_refuses_a_parent_outside_the_table() -> i32
+    var image: Image = one_code_image(0)
+    match image.add_child(5, 6)
+        Ok(_) =>
+            assert false, "an out-of-range parent is refused"
+        Err(e) =>
+            match e
+                BadParent(i) =>
+                    assert i == 5, "the parent index that was read"
+                _ =>
+                    assert false, "the parent is named"
+    0
+
+[[test]]
+fn test_describe_names_each_failure() -> i32
+    assert MarshalError.Truncated.describe().as_view().contains("ends"), "truncation"
+    assert MarshalError.BadMagic.describe().as_view().contains("not a"), "magic"
+    assert MarshalError.UnknownVersion(2).describe().as_view().contains("version"), "version"
+    assert MarshalError.BadTypeTag(99).describe().as_view().contains("tag"), "tag"
+    assert MarshalError.OverCap.describe().as_view().contains("cap"), "cap"
+    assert MarshalError.BadReference(5).describe().as_view().contains("index"), "reference"
+    assert MarshalError.BadLineTable(1, 0).describe().as_view().contains("line"), "line table"
+    assert MarshalError.BadException.describe().as_view().contains("exception"), "exception"
+    assert MarshalError.BadChild(3).describe().as_view().contains("child"), "child"
+    assert MarshalError.BadParent(4).describe().as_view().contains("parent"), "parent"
+    assert MarshalError.TrailingData.describe().as_view().contains("follow"), "trailing"
+    0
