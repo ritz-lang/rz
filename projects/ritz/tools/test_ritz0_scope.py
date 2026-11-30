@@ -258,6 +258,22 @@ def test_the_real_tree_reads_no_markdown_by_pattern():
         assert not ritz0_scope.scope(repo, step=step).md_wild, step.name
 
 
+def test_the_harness_step_covers_every_ritz_top_level_dir():
+    """The harness self-test's pytest walks every directory under
+    projects/ritz, probing each for `__init__.py`, `pyvenv.cfg` and
+    `conda-meta/history`; CI's read-set audit fails on a directory the step
+    neither reads nor lists.  Checked here so a new directory fails in
+    tools-unit, not only under strace on main."""
+    repo = Path(__file__).resolve().parents[3]
+    tracked = subprocess.run(
+        ["git", "-C", str(repo), "ls-files", "projects/ritz"],
+        capture_output=True, text=True, check=True).stdout.split()
+    tops = {f"projects/ritz/{p.split('/')[2]}" for p in tracked if p.count("/") >= 3}
+    step = ritz0_scope.HARNESS
+    covered = set(step.lists) | {r.rstrip("/") for r in step.reads if r.endswith("/")}
+    assert sorted(tops - covered) == []
+
+
 # --------------------------------------------------------------------------
 # The base: no base, a bad base, an empty diff, uncommitted work.
 # --------------------------------------------------------------------------

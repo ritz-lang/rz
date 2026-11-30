@@ -246,9 +246,10 @@ HARNESS = Step(
            "projects/ritz/ritz0/tests", "projects/ritz/ritz0/harness",
            "projects/ritz/ritz0/emitter", "projects/ritz/ritz0/test",
            "projects/ritz/benchmarks", "projects/ritz/docs",
-           "projects/ritz/grammars", "projects/ritz/ritz1",
-           "projects/ritz/ritzlib", "projects/ritz/runtime",
-           "projects/ritz/test"),
+           "projects/ritz/fuzz", "projects/ritz/grammars",
+           "projects/ritz/ritz1", "projects/ritz/ritzlib",
+           "projects/ritz/runtime", "projects/ritz/test",
+           "projects/ritz/ucd"),
     label="harness-step")
 
 # Measured 2026-11-19 (AGAST #4206), as HARNESS, over a cold
