@@ -1,0 +1,382 @@
+# convert: the ECMAScript abstract operations over a Value.
+#
+# This is the layer the VM and the builtins call: ToPrimitive, ToNumber,
+# ToString, ToObject, loose and strict equality, relational comparison and
+# addition's string-vs-number dispatch. The primitive conversions and the
+# same-value family are in lib.value and are re-exported here, so a caller
+# imports one module for the whole operation set.
+#
+# The object steps are the engine's, not this module's: an ObjectStore owns
+# property lookup, method calls and boxing, and may run user code. Everything
+# the spec lets throw returns Result<_, Fault>; `Fault` names the TypeError
+# the operation raises, or that the object surface failed.
+#
+# lib.value already converts the primitive kinds and its functions take the
+# spec's names. Ritz names are flat across a package, so the full abstract
+# operations here carry `_abstract`: `to_number_abstract` is ToNumber for any
+# Value, `to_number` is the primitive-only step it delegates to.
+#
+# Numeric work never narrows to an integer here. Number arithmetic is f64;
+# every BigInt answer and comparison goes back through the ObjectStore, whose
+# heap routes it through ritzlib.bigint.
+
+import ritzlib.cmp { Ordering }
+import ritzlib.float { float_from_bits }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+pub import lib.value {
+    Handle, Value, ValueTag, ValueStore,
+    is_strictly_equal, number_to_string, same_value, same_value_zero,
+    string_to_number, to_boolean
+}
+
+const QUIET_NAN_BITS: u64 = 0x7FF8000000000000
+
+# The hint an abstract operation gives ToPrimitive (§7.1.1). Date and Symbol
+# supply a string hint through their @@toPrimitive; the ordinary path uses
+# it to choose toString or valueOf first.
+pub enum Hint
+    Default
+    Number
+    String
+
+impl Hint
+    # The argument @@toPrimitive receives for this hint.
+    pub fn name(self: Hint) -> StrView
+        match self
+            Hint.Default => "default"
+            Hint.Number => "number"
+            Hint.String => "string"
+
+# The two methods OrdinaryToPrimitive (§7.1.1.1) tries, in the hint's order.
+pub enum OrdinaryMethod
+    ToString
+    ValueOf
+
+# Why an abstract operation produced no value. Each variant is a TypeError the
+# spec raises, except Host: the object surface failed while running user code
+# (a called method threw, or the heap refused the allocation).
+pub enum Fault
+    SymbolToNumber      # ToNumber(Symbol)
+    BigIntToNumber      # ToNumber(BigInt)
+    SymbolToString      # ToString(Symbol)
+    NotCallable         # @@toPrimitive, toString or valueOf is not callable
+    NoPrimitive         # the conversion returned an object instead of a primitive
+    NullishToObject     # ToObject(undefined or null)
+    MixedNumeric        # + with a BigInt and a Number
+    Host                # the object surface failed
+
+# What convert needs of the engine's object table: property lookup for the
+# conversion methods, a call that runs user code, boxing, and the BigInt
+# operations the heap can answer exactly. An ObjectStore is also a
+# ValueStore; functions that need both bound it with `S: ValueStore +
+# ObjectStore`.
+pub trait ObjectStore
+    # True when `object` has a [[Call]] (a function or native function).
+    fn is_callable(self: @Self, object: Handle) -> bool
+
+    # The @@toPrimitive method of `object`, or None when it has none.
+    fn to_primitive_method(self: @Self, object: Handle) -> Option<Handle>
+
+    # The ordinary `toString` or `valueOf` method of `object`, or None when
+    # it has neither of its own nor on the prototype chain.
+    fn ordinary_method(self: @Self, object: Handle,
+                       which: OrdinaryMethod) -> Option<Handle>
+
+    # Call `method` with `receiver` as this. `hint` is Some for
+    # @@toPrimitive, whose argument is the hint name; it is None for the
+    # ordinary methods. User code runs, so the heap may allocate and throw.
+    fn call(self: @&Self, method: Handle, receiver: Handle,
+            hint: Option<Hint>) -> Result<Value, Fault>
+
+    # The object that boxes primitive `value` for ToObject.
+    fn box_primitive(self: @&Self, value: Value) -> Handle
+
+    # A fresh heap String holding `text`, owned by the heap.
+    fn string_from_text(self: @&Self, text: StrView) -> Handle
+
+    # The decimal text of the BigInt at `handle`.
+    fn bigint_text(self: @Self, handle: Handle) -> String
+
+    # Exact comparison of the two BigInts.
+    fn bigint_compare(self: @Self, a: Handle, b: Handle) -> Ordering
+
+    # Exact comparison of the BigInt at `handle` with Number `n`; None when
+    # `n` is NaN. ±Infinity and fractions compare for real, not by a cast.
+    fn bigint_compare_number(self: @Self, handle: Handle,
+                             n: f64) -> Option<Ordering>
+
+    # Exact comparison of the BigInt at `handle` with `text` under
+    # StringToBigInt; None when `text` is not a BigInt literal.
+    fn bigint_compare_text(self: @Self, handle: Handle,
+                           text: StrView) -> Option<Ordering>
+
+    # A fresh heap BigInt holding a + b.
+    fn bigint_add(self: @&Self, a: Handle, b: Handle) -> Handle
+
+fn js_nan() -> f64
+    float_from_bits(QUIET_NAN_BITS)
+
+fn ordering_lt(ordering: Option<Ordering>) -> Option<bool>
+    match ordering
+        Some(o) => Some(o.is_lt())
+        None => None
+
+fn ordering_gt(ordering: Option<Ordering>) -> Option<bool>
+    match ordering
+        Some(o) => Some(o.is_gt())
+        None => None
+
+fn bigint_equals_number<S: ObjectStore>(big: Handle, n: f64, store: @&S) -> bool
+    match store.bigint_compare_number(big, n)
+        Some(ordering) => ordering == Ordering.Equal
+        None => false
+
+fn bigint_equals_text<S: ObjectStore>(big: Handle, text: StrView, store: @&S) -> bool
+    match store.bigint_compare_text(big, text)
+        Some(ordering) => ordering == Ordering.Equal
+        None => false
+
+# True for the primitive kinds the object arm of IsLooselyEqual converts
+# against; a Boolean was handled before it and a nullish value never reaches
+# here.
+fn is_object_operand(value: Value) -> bool
+    if value.tag == ValueTag.String
+        return true
+    if value.tag == ValueTag.Number
+        return true
+    return value.tag == ValueTag.BigInt or value.tag == ValueTag.Symbol
+
+# ToPrimitive (§7.1.1). A primitive is its own primitive. For an object,
+# @@toPrimitive decides; without one, OrdinaryToPrimitive tries valueOf and
+# toString in the hint's order. An object answer from either is the
+# TypeError the spec raises.
+pub fn to_primitive<S: ObjectStore>(
+        value: Value, hint: Hint, store: @&S) -> Result<Value, Fault>
+    if value.tag != ValueTag.Object
+        return Ok(value)
+    let object: Handle = value.payload
+    match store.to_primitive_method(object)
+        Some(method) =>
+            return symbol_to_primitive(method, object, hint, store)
+        None => pass
+    if hint == Hint.String
+        return ordinary_to_primitive(object, OrdinaryMethod.ToString,
+                                     OrdinaryMethod.ValueOf, store)
+    ordinary_to_primitive(object, OrdinaryMethod.ValueOf,
+                          OrdinaryMethod.ToString, store)
+
+fn symbol_to_primitive<S: ObjectStore>(
+        method: Handle, object: Handle, hint: Hint,
+        store: @&S) -> Result<Value, Fault>
+    if not store.is_callable(method)
+        return Err(Fault.NotCallable)
+    let result: Value = store.call(method, object, Some(hint))?
+    if result.tag == ValueTag.Object
+        return Err(Fault.NoPrimitive)
+    Ok(result)
+
+fn ordinary_to_primitive<S: ObjectStore>(
+        object: Handle, first: OrdinaryMethod, second: OrdinaryMethod,
+        store: @&S) -> Result<Value, Fault>
+    match store.ordinary_method(object, first)
+        Some(method) =>
+            if not store.is_callable(method)
+                return Err(Fault.NotCallable)
+            let result: Value = store.call(method, object, None)?
+            if result.tag != ValueTag.Object
+                return Ok(result)
+        None => pass
+    match store.ordinary_method(object, second)
+        Some(method) =>
+            if not store.is_callable(method)
+                return Err(Fault.NotCallable)
+            let result: Value = store.call(method, object, None)?
+            if result.tag != ValueTag.Object
+                return Ok(result)
+        None => pass
+    Err(Fault.NoPrimitive)
+
+# ToNumber (§7.1.4). An object converts through ToPrimitive with the number
+# hint; a Symbol and a BigInt are the TypeErrors the spec names.
+pub fn to_number_abstract<S: ValueStore + ObjectStore>(
+        value: Value, store: @&S) -> Result<f64, Fault>
+    match value.tag
+        ValueTag.Undefined => Ok(js_nan())
+        ValueTag.Null => Ok(0.0)
+        ValueTag.Boolean => Ok(value.number)
+        ValueTag.Number => Ok(value.number)
+        ValueTag.String => Ok(string_to_number(store.string_text(value.payload)))
+        ValueTag.Symbol => Err(Fault.SymbolToNumber)
+        ValueTag.BigInt => Err(Fault.BigIntToNumber)
+        ValueTag.Object =>
+            let primitive: Value = to_primitive(value, Hint.Number, store)?
+            to_number_abstract(primitive, store)
+
+# ToString (§7.1.3). An object converts through ToPrimitive with the string
+# hint; a Symbol is a TypeError; a BigInt's decimal text comes from the heap.
+# The caller owns the returned text.
+pub fn to_string_abstract<S: ValueStore + ObjectStore>(
+        value: Value, store: @&S) -> Result<String, Fault>
+    match value.tag
+        ValueTag.Undefined => Ok(string_from("undefined"))
+        ValueTag.Null => Ok(string_from("null"))
+        ValueTag.Boolean =>
+            if value.number != 0.0
+                return Ok(string_from("true"))
+            return Ok(string_from("false"))
+        ValueTag.Number => Ok(number_to_string(value.number))
+        ValueTag.String => Ok(string_from(store.string_text(value.payload)))
+        ValueTag.Symbol => Err(Fault.SymbolToString)
+        ValueTag.BigInt => Ok(store.bigint_text(value.payload))
+        ValueTag.Object =>
+            let primitive: Value = to_primitive(value, Hint.String, store)?
+            to_string_abstract(primitive, store)
+
+# ToObject (§7.1.13). An object is its own handle; undefined and null throw;
+# the heap supplies the wrapper for every other primitive.
+pub fn to_object<S: ObjectStore>(value: Value, store: @&S) -> Result<Handle, Fault>
+    if value.tag == ValueTag.Object
+        return Ok(value.payload)
+    if value.tag == ValueTag.Undefined or value.tag == ValueTag.Null
+        return Err(Fault.NullishToObject)
+    Ok(store.box_primitive(value))
+
+# IsLooselyEqual (§7.2.15), the `==` operator. Same-kind values compare
+# strictly; the nullish pair is equal to itself; the remaining pairs coerce
+# one side and retry, except a Symbol, which is equal only to itself.
+pub fn is_loosely_equal<S: ValueStore + ObjectStore>(
+        a: Value, b: Value, store: @&S) -> Result<bool, Fault>
+    if a.tag == b.tag
+        return Ok(is_strictly_equal(a, b, store))
+    let a_nullish: bool = a.tag == ValueTag.Undefined or a.tag == ValueTag.Null
+    let b_nullish: bool = b.tag == ValueTag.Undefined or b.tag == ValueTag.Null
+    if a_nullish and b_nullish
+        return Ok(true)
+    if a.tag == ValueTag.Number and b.tag == ValueTag.String
+        return Ok(a.number == string_to_number(store.string_text(b.payload)))
+    if a.tag == ValueTag.String and b.tag == ValueTag.Number
+        return Ok(string_to_number(store.string_text(a.payload)) == b.number)
+    if a.tag == ValueTag.BigInt and b.tag == ValueTag.String
+        return Ok(bigint_equals_text(a.payload, store.string_text(b.payload), store))
+    if a.tag == ValueTag.String and b.tag == ValueTag.BigInt
+        return Ok(bigint_equals_text(b.payload, store.string_text(a.payload), store))
+    if a.tag == ValueTag.Boolean
+        return is_loosely_equal(Value.from_number(a.number), b, store)
+    if b.tag == ValueTag.Boolean
+        return is_loosely_equal(a, Value.from_number(b.number), store)
+    if a.tag == ValueTag.BigInt and b.tag == ValueTag.Number
+        return Ok(bigint_equals_number(a.payload, b.number, store))
+    if a.tag == ValueTag.Number and b.tag == ValueTag.BigInt
+        return Ok(bigint_equals_number(b.payload, a.number, store))
+    if a.tag == ValueTag.Object
+        if is_object_operand(b)
+            let primitive: Value = to_primitive(a, Hint.Default, store)?
+            return is_loosely_equal(primitive, b, store)
+    if b.tag == ValueTag.Object
+        if is_object_operand(a)
+            let primitive: Value = to_primitive(b, Hint.Default, store)?
+            return is_loosely_equal(a, primitive, store)
+    Ok(false)
+
+# IsLessThan (§7.2.13), returning None where the spec returns undefined (a
+# NaN on either side). Both sides are ToPrimitive with the number hint;
+# strings compare lexicographically, BigInts mathematically, everything else
+# through ToNumeric. String order is by UTF-8 byte, which is UTF-16 code-unit
+# order for the ASCII the types can hold today; the supplementary-plane case
+# arrives with the UTF-16 string representation.
+pub fn relational<S: ValueStore + ObjectStore>(
+        a: Value, b: Value, store: @&S) -> Result<Option<bool>, Fault>
+    let pa: Value = to_primitive(a, Hint.Number, store)?
+    let pb: Value = to_primitive(b, Hint.Number, store)?
+    if pa.tag == ValueTag.String and pb.tag == ValueTag.String
+        let pa_text: StrView = store.string_text(pa.payload)
+        let pb_text: StrView = store.string_text(pb.payload)
+        return Ok(Some(pa_text.cmp(pb_text).is_lt()))
+    if pa.tag == ValueTag.BigInt
+        if pb.tag == ValueTag.String
+            return Ok(ordering_lt(
+                store.bigint_compare_text(pa.payload, store.string_text(pb.payload))))
+        if pb.tag == ValueTag.BigInt
+            return Ok(Some(store.bigint_compare(pa.payload, pb.payload).is_lt()))
+        if pb.tag == ValueTag.Number
+            return Ok(ordering_lt(
+                store.bigint_compare_number(pa.payload, pb.number)))
+    if pa.tag == ValueTag.String and pb.tag == ValueTag.BigInt
+        return Ok(ordering_gt(
+            store.bigint_compare_text(pb.payload, store.string_text(pa.payload))))
+    if pa.tag == ValueTag.Number and pb.tag == ValueTag.BigInt
+        return Ok(ordering_gt(
+            store.bigint_compare_number(pb.payload, pa.number)))
+    let na: Value = to_numeric(pa, store)?
+    let nb: Value = to_numeric(pb, store)?
+    if na.tag == ValueTag.BigInt and nb.tag == ValueTag.BigInt
+        return Ok(Some(store.bigint_compare(na.payload, nb.payload).is_lt()))
+    if na.tag == ValueTag.BigInt and nb.tag == ValueTag.Number
+        return Ok(ordering_lt(store.bigint_compare_number(na.payload, nb.number)))
+    if na.tag == ValueTag.Number and nb.tag == ValueTag.BigInt
+        return Ok(ordering_gt(store.bigint_compare_number(nb.payload, na.number)))
+    if na.number != na.number or nb.number != nb.number
+        return Ok(None)
+    Ok(Some(na.number < nb.number))
+
+# The `<` operator: undefined is false.
+pub fn less_than<S: ValueStore + ObjectStore>(
+        a: Value, b: Value, store: @&S) -> Result<bool, Fault>
+    match relational(a, b, store)?
+        Some(result) => Ok(result)
+        None => Ok(false)
+
+# The `>` operator: b < a, with undefined false.
+pub fn greater_than<S: ValueStore + ObjectStore>(
+        a: Value, b: Value, store: @&S) -> Result<bool, Fault>
+    match relational(b, a, store)?
+        Some(result) => Ok(result)
+        None => Ok(false)
+
+# The `<=` operator: not (b < a), with undefined false.
+pub fn less_than_or_equal<S: ValueStore + ObjectStore>(
+        a: Value, b: Value, store: @&S) -> Result<bool, Fault>
+    match relational(b, a, store)?
+        Some(greater) => Ok(not greater)
+        None => Ok(false)
+
+# The `>=` operator: not (a < b), with undefined false.
+pub fn greater_than_or_equal<S: ValueStore + ObjectStore>(
+        a: Value, b: Value, store: @&S) -> Result<bool, Fault>
+    match relational(a, b, store)?
+        Some(less) => Ok(not less)
+        None => Ok(false)
+
+fn to_numeric<S: ValueStore + ObjectStore>(
+        value: Value, store: @&S) -> Result<Value, Fault>
+    if value.tag == ValueTag.BigInt
+        return Ok(value)
+    let number: f64 = to_number_abstract(value, store)?
+    Ok(Value.from_number(number))
+
+# The `+` operator (§13.15.3). Both sides become primitives with the default
+# hint; a String on either side concatenates, otherwise both become numeric
+# values and add: two BigInts in the heap, two Numbers in f64, and a mix is
+# the TypeError the spec raises.
+pub fn add<S: ValueStore + ObjectStore>(
+        left: Value, right: Value, store: @&S) -> Result<Value, Fault>
+    let lp: Value = to_primitive(left, Hint.Default, store)?
+    let rp: Value = to_primitive(right, Hint.Default, store)?
+    if lp.tag == ValueTag.String or rp.tag == ValueTag.String
+        let ls: String = to_string_abstract(lp, store)?
+        let rs: String = to_string_abstract(rp, store)?
+        var out: String = string_new()
+        out.push_str(ls.as_view())
+        out.push_str(rs.as_view())
+        return Ok(Value.from_string(store.string_from_text(out.as_view())))
+    let ln: Value = to_numeric(lp, store)?
+    let rn: Value = to_numeric(rp, store)?
+    if ln.tag == ValueTag.BigInt and rn.tag == ValueTag.BigInt
+        return Ok(Value.from_bigint(store.bigint_add(ln.payload, rn.payload)))
+    if ln.tag == ValueTag.BigInt or rn.tag == ValueTag.BigInt
+        return Err(Fault.MixedNumeric)
+    Ok(Value.from_number(ln.number + rn.number))
