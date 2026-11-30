@@ -1,0 +1,1150 @@
+# config: git's config file format, lookup across levels, and edits.
+#
+# A config file is untrusted input: it may be a repository's own `.git/config`,
+# which belongs to whoever wrote the repository. This module parses it, looks
+# values up across the system, global and repository levels, and rewrites one
+# value without touching the rest of the file. It performs no I/O of its own
+# except the `load_*` helpers, and it never follows an include.
+#
+# Syntax covered (git's config.c, and its t1300 suite):
+#   [section]            [section "subsection"]            [legacy .subsection]
+#   key = value          key (a true boolean)              key = (false)
+#   `#` and `;` comments outside quotes, `\` line continuation, and the
+#   quoted-value escapes `\n`, `\t`, `\b`, `\"`, `\\`.
+# Section and key names are case-insensitive; a quoted subsection is
+# case-sensitive and a legacy `[section.sub]` subsection is lowercased.
+# Booleans are yes/on/true/1 and no/off/false/0 (case-insensitive); integers
+# are decimal, `0x` hex or leading-zero octal, with an optional k/m/g (1024^n)
+# suffix. A value that does not parse is an error carrying the file and line.
+#
+# Includes: `include.path` and `includeIf.<condition>.path` are parsed and
+# returned like any other key. They are deliberately NOT followed here.
+# Following them is a named policy because a repository's config can point at
+# any file on the machine; git has paid for that with the safe.directory CVEs.
+# A caller that trusts a level (system, global, and the user's own repository)
+# may follow them with its own depth-limited walk; Deckard does not until a
+# policy that names its trust boundary exists.
+#
+# Levels are added lowest first (system, then global, then repository); a
+# lookup returns the last value in that order, and `get_all` returns every
+# value in file order. All lookups return views into the parsed files, so the
+# `ConfigSet` must outlive the values taken from it.
+#
+# Editing returns the new file text and leaves the receiver unchanged. The
+# bytes outside the one replaced value (or the one removed line) are copied
+# through verbatim, so comments, order and whitespace survive; the caller
+# re-parses the result to see it. A `set` or `unset` on a key with several
+# values is an error, as git's are; use `add` and `unset_all` for that case.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs { path_join, read_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.int_ops { checked_add, checked_mul, checked_neg }
+import ritzlib.option { Option }
+import ritzlib.os.env { env_get, env_get_or }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new, string_with_cap }
+import ritzlib.strview { StrView }
+
+# The 1024-multipliers an integer suffix names.
+const SUFFIX_K: i64 = 1024
+const SUFFIX_M: i64 = 1048576
+const SUFFIX_G: i64 = 1073741824
+
+const SYSTEM_CONFIG: StrView = "/etc/gitconfig"
+
+# The words a boolean accepts, case-insensitively.
+const TRUE_WORDS: [4]StrView = ["yes", "on", "true", "1"]
+const FALSE_WORDS: [4]StrView = ["no", "off", "false", "0"]
+
+# Which file a value came from. Precedence increases in this order.
+pub enum ConfigLevel
+    System
+    Global
+    Repo
+
+# Why a config could not be parsed, looked up or edited.
+#
+# `BadBoolean` and `BadInteger` carry the value text; an `Io` carries the
+# errno the read returned. `describe` renders the file and line when there is
+# one, which is what a diagnostic needs.
+pub enum IntegerError
+    InvalidUnit             # not a number, or trailing text after the unit
+    OutOfRange              # the value does not fit an i64
+
+pub enum ConfigErrorKind
+    BadSection
+    NotInSection
+    BadKey
+    BadEscape
+    UnterminatedQuote
+    ExpectedClose
+    TrailingText
+    BadName
+    MultipleValues(String)
+    NotSet(String)
+    BadBoolean(String)
+    BadInteger(String, IntegerError)
+    Io(Errno)
+
+pub struct ConfigError
+    kind: ConfigErrorKind
+    path: String
+    line: i64
+
+impl ConfigError
+    # One line naming the file and line, then what went wrong.
+    pub fn describe(self: @ConfigError) -> String
+        var out: String = string_new()
+        let path: StrView = self.path.as_view()
+        if path.len > 0
+            format_into(@&out, "{path}:{self.line}: ")
+        else if self.line > 0
+            format_into(@&out, "line {self.line}: ")
+        match self.kind
+            BadSection =>
+                out.push_str("bad section header")
+                pass
+            NotInSection =>
+                out.push_str("variable outside any section")
+                pass
+            BadKey =>
+                out.push_str("bad variable name")
+                pass
+            BadEscape =>
+                out.push_str("bad escape")
+                pass
+            UnterminatedQuote =>
+                out.push_str("unterminated quoted value")
+                pass
+            ExpectedClose =>
+                out.push_str("expected `]`")
+                pass
+            TrailingText =>
+                out.push_str("unexpected text after the value")
+                pass
+            BadName =>
+                out.push_str("bad config name")
+                pass
+            MultipleValues(name) =>
+                format_into(@&out, "`{name.as_view()}` has multiple values")
+                pass
+            NotSet(name) =>
+                format_into(@&out, "`{name.as_view()}` is not set")
+                pass
+            BadBoolean(text) =>
+                format_into(@&out, "bad boolean value `{text.as_view()}`")
+                pass
+            BadInteger(text, why) =>
+                format_into(@&out, "bad integer value `{text.as_view()}`: ")
+                match why
+                    InvalidUnit =>
+                        out.push_str("invalid unit")
+                        pass
+                    OutOfRange =>
+                        out.push_str("out of range")
+                        pass
+            Io(e) =>
+                format_into(@&out, "cannot read it: {e.message()}")
+                pass
+        out
+
+# One `key = value` line, owned. Offsets are byte positions in the file text
+# and describe the span an edit replaces: `key_end` is just past the key name,
+# `raw_value_start..raw_value_end` is the value as written (quotes included),
+# and `line_start..line_end` is the whole physical line or continuation.
+struct ConfigEntry
+    section: String
+    subsection: String
+    key: String
+    value: String
+    has_subsection: bool
+    has_value: bool
+    line: i64
+    key_end: i64
+    raw_value_start: i64
+    raw_value_end: i64
+    line_start: i64
+    line_end: i64
+
+# A section header, kept so a new key can be inserted under it.
+struct ConfigSection
+    section: String
+    subsection: String
+    has_subsection: bool
+    line_end: i64
+
+# One parsed file. `text` owns the bytes every entry offset indexes into.
+pub struct ConfigFile
+    level: ConfigLevel
+    path: String
+    text: String
+    entries: Vec<ConfigEntry>
+    sections: Vec<ConfigSection>
+
+impl ConfigFile
+    # The file's path as it was given, or "" for text from memory.
+    pub fn path(self: @ConfigFile) -> StrView
+        self.path.as_view()
+
+    # The file's text, as parsed. Editing returns a new String and does not
+    # change this.
+    pub fn text(self: @ConfigFile) -> StrView
+        self.text.as_view()
+
+    # The level this file was loaded at, for callers that report precedence.
+    pub fn level(self: @ConfigFile) -> ConfigLevel
+        self.level
+
+    # Append git's `--list` rendering of this file: `section.sub.key=value`
+    # for a value, `section.sub.key` alone for a true boolean. Values are the
+    # decoded ones, so a quoted or escaped value appears as git prints it.
+    pub fn list_into(self: @ConfigFile, out: @&String)
+        for i in 0..self.entries.len
+            let e: @ConfigEntry = @self.entries[i]
+            let section: StrView = e.section.as_view()
+            let subsection: StrView = e.subsection.as_view()
+            let key: StrView = e.key.as_view()
+            append_name(out, section, e.has_subsection, subsection, key)
+            if e.has_value
+                out.push('=')
+                out.push_str(e.value.as_view())
+            out.push('\n')
+
+    # Replace the one value of `name` with `value`. Insert `name` under its
+    # last section when absent; a key with several values is MultipleValues.
+    pub fn set(self: @ConfigFile, name: StrView, value: StrView) -> Result<String, ConfigError>
+        let text: StrView = self.text.as_view()
+        let n: ConfigName = match config_name_parse(name)
+            Some(n) => n
+            None => return Err(file_error(self, BadName, 0))
+        var count: i64 = 0
+        var last: i64 = 0
+        for i in 0..self.entries.len
+            if entry_matches(@self.entries[i], @n)
+                count += 1
+                last = i
+        if count > 1
+            return Err(file_error(self, MultipleValues(string_from(name)), self.entries[last].line))
+        if count == 1
+            let e: @ConfigEntry = @self.entries[last]
+            let encoded: String = encode_value(value)
+            if e.has_value
+                return Ok(splice(text, e.raw_value_start, e.raw_value_end, encoded.as_view()))
+            var replacement: String = string_new()
+            replacement.push_str(" = ")
+            replacement.push_str(encoded.as_view())
+            return Ok(splice(text, e.key_end, e.raw_value_end, replacement.as_view()))
+        Ok(self.insert_var(@n, value))
+
+    # Append another value for `name`, leaving existing values in place.
+    pub fn add(self: @ConfigFile, name: StrView, value: StrView) -> Result<String, ConfigError>
+        let n: ConfigName = match config_name_parse(name)
+            Some(n) => n
+            None => return Err(file_error(self, BadName, 0))
+        Ok(self.insert_var(@n, value))
+
+    # Remove the one value of `name`. Missing is NotSet, several is
+    # MultipleValues; use `unset_all` for several.
+    pub fn unset(self: @ConfigFile, name: StrView) -> Result<String, ConfigError>
+        let n: ConfigName = match config_name_parse(name)
+            Some(n) => n
+            None => return Err(file_error(self, BadName, 0))
+        var count: i64 = 0
+        var last: i64 = 0
+        for i in 0..self.entries.len
+            if entry_matches(@self.entries[i], @n)
+                count += 1
+                last = i
+        if count == 0
+            return Err(file_error(self, NotSet(string_from(name)), 0))
+        if count > 1
+            return Err(file_error(self, MultipleValues(string_from(name)), self.entries[last].line))
+        let e: @ConfigEntry = @self.entries[last]
+        Ok(splice(self.text.as_view(), e.line_start, e.line_end, ""))
+
+    # Remove every value of `name`. Missing is NotSet.
+    pub fn unset_all(self: @ConfigFile, name: StrView) -> Result<String, ConfigError>
+        let n: ConfigName = match config_name_parse(name)
+            Some(n) => n
+            None => return Err(file_error(self, BadName, 0))
+        var count: i64 = 0
+        var out: String = string_new()
+        var at: i64 = 0
+        for i in 0..self.entries.len
+            let e: @ConfigEntry = @self.entries[i]
+            if entry_matches(e, @n)
+                count += 1
+                out.push_str(self.text.as_view().slice(at, e.line_start))
+                at = e.line_end
+        if count == 0
+            return Err(file_error(self, NotSet(string_from(name)), 0))
+        out.push_str(self.text.as_view().skip(at))
+        Ok(out)
+
+    # Insert a line for `name` after its section's last entry, after the
+    # header when the section is empty, or as a new section at the end.
+    fn insert_var(self: @ConfigFile, name: @ConfigName, value: StrView) -> String
+        let text: StrView = self.text.as_view()
+        let line: String = var_line(name, value)
+        match self.insert_point(name)
+            Some(point) =>
+                var inserted: String = string_new()
+                if point == text.len and text.len > 0 and not ends_with_newline(text)
+                    inserted.push('\n')
+                inserted.push_str(line.as_view())
+                splice(text, point, point, inserted.as_view())
+            None => self.append_section(name, value)
+
+    # The byte after the last line belonging to `name`'s section, if the
+    # section exists.
+    fn insert_point(self: @ConfigFile, name: @ConfigName) -> Option<i64>
+        var point: i64 = -1
+        for i in 0..self.entries.len
+            let e: @ConfigEntry = @self.entries[i]
+            if section_matches(e, name) and e.line_end > point
+                point = e.line_end
+        if point >= 0
+            return Some(point)
+        for i in 0..self.sections.len
+            let s: @ConfigSection = @self.sections[i]
+            if section_matches_section(s, name) and s.line_end > point
+                point = s.line_end
+        if point >= 0 then Some(point) else None
+
+    fn append_section(self: @ConfigFile, name: @ConfigName, value: StrView) -> String
+        var out: String = string_new()
+        out.push_str(self.text.as_view())
+        if self.text.len() > 0 and self.text.as_view().get(self.text.len() - 1) != '\n'
+            out.push('\n')
+        append_section_header(@&out, name)
+        out.push_str(var_line(name, value).as_view())
+        out
+
+# A parsed full name: `section.key` or `section.subsection.key`. A view into
+# the caller's name text.
+struct ConfigName
+    section: StrView
+    subsection: StrView
+    key: StrView
+    has_subsection: bool
+
+# One value from a set, with where it came from. Views live while the set does.
+pub struct ConfigValue
+    value: StrView
+    path: StrView
+    line: i64
+
+impl ConfigValue
+    pub fn as_view(self: @ConfigValue) -> StrView
+        self.value
+
+    pub fn path(self: @ConfigValue) -> StrView
+        self.path
+
+    pub fn line(self: @ConfigValue) -> i64
+        self.line
+
+# A set of parsed files, lowest precedence first.
+pub struct ConfigSet
+    files: Vec<ConfigFile>
+
+pub fn config_set_new() -> ConfigSet
+    ConfigSet { files: vec_new<ConfigFile>() }
+
+impl ConfigSet
+    # Add a parsed file. Add system, then global, then repository; a later
+    # file wins a lookup.
+    pub fn add_file(self: @&ConfigSet, file: ConfigFile)
+        self.files.push(file)
+
+    pub fn len(self: @ConfigSet) -> i64
+        self.files.len()
+
+    # Read and parse `path` into the set. Missing is Io(NoEnt); use
+    # `load_optional` when a level may not exist.
+    pub fn load(self: @&ConfigSet, level: ConfigLevel, path: StrView) -> Result<(), ConfigError>
+        let text: String = match read_file(path)
+            Ok(t) => t
+            Err(e) => return Err(io_error(path, e))
+        let file: ConfigFile = config_parse(level, path, text.as_view())?
+        self.files.push(file)
+        Ok(())
+
+    # Like `load`, but a missing file is not an error.
+    pub fn load_optional(
+        self: @&ConfigSet,
+        level: ConfigLevel,
+        path: StrView
+    ) -> Result<(), ConfigError>
+        let text: String = match read_file(path)
+            Ok(t) => t
+            Err(e) =>
+                match e
+                    NoEnt => return Ok(())
+                    _ => return Err(io_error(path, e))
+        let file: ConfigFile = config_parse(level, path, text.as_view())?
+        self.files.push(file)
+        Ok(())
+
+    # The last value of `name`, or None.
+    pub fn get(self: @ConfigSet, name: StrView) -> Option<ConfigValue>
+        let n: ConfigName = config_name_parse(name)?
+        let loc: EntryLoc = self.find_last(@n)?
+        let f: @ConfigFile = @self.files[loc.file]
+        let e: @ConfigEntry = @f.entries[loc.index]
+        Some(make_value(e, f))
+
+    # The last value of `name` as text, or None. An empty value is Some("").
+    pub fn get_string(self: @ConfigSet, name: StrView) -> Option<StrView>
+        match self.get(name)
+            Some(v) => Some(v.value)
+            None => None
+
+    # Every value of `name`, in file order. Empty when it is not set.
+    pub fn get_all(self: @ConfigSet, name: StrView) -> Vec<ConfigValue>
+        var out: Vec<ConfigValue> = vec_new<ConfigValue>()
+        let n: ConfigName = match config_name_parse(name)
+            Some(n) => n
+            None => return out
+        for fi in 0..self.files.len
+            let f: @ConfigFile = @self.files[fi]
+            for ei in 0..f.entries.len
+                let e: @ConfigEntry = @f.entries[ei]
+                if entry_matches(e, @n)
+                    out.push(make_value(e, f))
+        out
+
+    # The boolean `name`, or None. A bare key line is true and `key =` is
+    # false; any other word is BadBoolean naming the file and line.
+    pub fn get_bool(self: @ConfigSet, name: StrView) -> Result<Option<bool>, ConfigError>
+        let n: ConfigName = match config_name_parse(name)
+            Some(n) => n
+            None => return Err(name_error())
+        let loc: EntryLoc = match self.find_last(@n)
+            Some(l) => l
+            None => return Ok(None)
+        let f: @ConfigFile = @self.files[loc.file]
+        let e: @ConfigEntry = @f.entries[loc.index]
+        match parse_bool(e.value.as_view(), e.has_value)
+            Some(b) => Ok(Some(b))
+            None => Err(file_error(f, BadBoolean(e.value.clone()), e.line))
+
+    # The integer `name`, or None. Suffixes k/m/g are 1024^n; overflow is an
+    # error, never a wrapped value.
+    pub fn get_int(self: @ConfigSet, name: StrView) -> Result<Option<i64>, ConfigError>
+        let n: ConfigName = match config_name_parse(name)
+            Some(n) => n
+            None => return Err(name_error())
+        let loc: EntryLoc = match self.find_last(@n)
+            Some(l) => l
+            None => return Ok(None)
+        let f: @ConfigFile = @self.files[loc.file]
+        let e: @ConfigEntry = @f.entries[loc.index]
+        match parse_int(e.value.as_view())
+            Ok(parsed) => Ok(Some(parsed))
+            Err(why) => Err(file_error(f, BadInteger(e.value.clone(), why), e.line))
+
+    fn find_last(self: @ConfigSet, name: @ConfigName) -> Option<EntryLoc>
+        var found: bool = false
+        var loc: EntryLoc = EntryLoc { file: 0, index: 0 }
+        for fi in 0..self.files.len
+            let f: @ConfigFile = @self.files[fi]
+            for ei in 0..f.entries.len
+                if entry_matches(@f.entries[ei], name)
+                    loc = EntryLoc { file: fi, index: ei }
+                    found = true
+        if found then Some(loc) else None
+
+struct EntryLoc
+    file: i64
+    index: i64
+
+fn make_value(e: @ConfigEntry, f: @ConfigFile) -> ConfigValue
+    ConfigValue { value: e.value.as_view(), path: f.path.as_view(), line: e.line }
+
+fn name_error() -> ConfigError
+    ConfigError { kind: BadName, path: string_new(), line: 0 }
+
+fn io_error(path: StrView, e: Errno) -> ConfigError
+    ConfigError { kind: ConfigErrorKind.Io(e), path: string_from(path), line: 0 }
+
+# Parse one file's text. `path` is only used in diagnostics; pass "" for
+# text from memory. The returned file owns a copy of `text`.
+pub fn config_parse(
+    level: ConfigLevel,
+    path: StrView,
+    text: StrView
+) -> Result<ConfigFile, ConfigError>
+    var file: ConfigFile = ConfigFile {
+        level: level,
+        path: string_from(path),
+        text: string_from(text),
+        entries: vec_new<ConfigEntry>(),
+        sections: vec_new<ConfigSection>()
+    }
+    let src: StrView = file.text.as_view()
+    var at: i64 = 0
+    var line: i64 = 1
+    var in_section: bool = false
+    var section: String = string_new()
+    var subsection: String = string_new()
+    var has_subsection: bool = false
+
+    while at < src.len
+        let line_start: i64 = at
+        at = skip_hspace(src, at)
+        if at >= src.len
+            break
+        let c: u8 = src.get(at)
+        if c == '\n'
+            at += 1
+            line += 1
+            continue
+        if c == '\r' and at + 1 < src.len and src.get(at + 1) == '\n'
+            at += 2
+            line += 1
+            continue
+        if c == '#' or c == ';'
+            let j: i64 = line_limit(src, at)
+            if j < src.len
+                at = j + 1
+                line += 1
+            else
+                at = j
+            continue
+        if c == '['
+            let h: SectionHeader = match parse_section(src, at, line)
+                Ok(h) => h
+                Err(pf) => return Err(parse_error(@file, pf))
+            let next_at: i64 = h.next_at
+            let next_line: i64 = h.next_line
+            let header_end: i64 = h.next_at
+            let hs: bool = h.has_subsection
+            let sec: String = h.section
+            let sub: String = h.subsection
+            file.sections.push(ConfigSection {
+                section: sec.clone(),
+                subsection: sub.clone(),
+                has_subsection: hs,
+                line_end: header_end
+            })
+            section = sec
+            subsection = sub
+            has_subsection = hs
+            in_section = true
+            at = next_at
+            line = next_line
+            continue
+        if not in_section
+            return Err(file_error(@file, NotInSection, line))
+        if not is_key_start(c)
+            return Err(file_error(@file, BadKey, line))
+        var i: i64 = at
+        while i < src.len and is_key_char(src.get(i))
+            i += 1
+        let key_end: i64 = i
+        let key: String = lower_string(src.slice(at, i))
+        i = skip_hspace(src, i)
+        if i < src.len and src.get(i) == '='
+            i += 1
+            let pv: ParsedValue = match parse_value(src, i, line)
+                Ok(v) => v
+                Err(pf) => return Err(parse_error(@file, pf))
+            let next_at: i64 = pv.next_at
+            let next_line: i64 = pv.next_line
+            let raw_start: i64 = pv.start
+            let raw_end: i64 = pv.end
+            let value: String = pv.text
+            file.entries.push(ConfigEntry {
+                section: section.clone(),
+                subsection: subsection.clone(),
+                key: key,
+                value: value,
+                has_subsection: has_subsection,
+                has_value: true,
+                line: line,
+                key_end: key_end,
+                raw_value_start: raw_start,
+                raw_value_end: raw_end,
+                line_start: line_start,
+                line_end: next_at
+            })
+            at = next_at
+            line = next_line
+            continue
+        if at_line_end(src, i)
+            var next_at: i64 = i
+            var next_line: i64 = line
+            if i < src.len and src.get(i) == '\n'
+                next_at = i + 1
+                next_line = line + 1
+            else if i + 1 < src.len and src.get(i) == '\r' and src.get(i + 1) == '\n'
+                next_at = i + 2
+                next_line = line + 1
+            file.entries.push(ConfigEntry {
+                section: section.clone(),
+                subsection: subsection.clone(),
+                key: key,
+                value: string_new(),
+                has_subsection: has_subsection,
+                has_value: false,
+                line: line,
+                key_end: key_end,
+                raw_value_start: key_end,
+                raw_value_end: i,
+                line_start: line_start,
+                line_end: next_at
+            })
+            at = next_at
+            line = next_line
+            continue
+        return Err(file_error(@file, TrailingText, line))
+
+    Ok(file)
+
+# One consumed section header line.
+struct SectionHeader
+    section: String
+    subsection: String
+    has_subsection: bool
+    next_at: i64
+    next_line: i64
+
+# One parsed value: its decoded text and the raw span it came from.
+struct ParsedValue
+    text: String
+    start: i64
+    end: i64
+    next_at: i64
+    next_line: i64
+
+fn parsed_value(text: String, start: i64, end: i64, next_at: i64, next_line: i64) -> ParsedValue
+    ParsedValue { text: text, start: start, end: end, next_at: next_at, next_line: next_line }
+
+struct ParseFail
+    kind: ConfigErrorKind
+    line: i64
+
+fn parse_error(file: @ConfigFile, pf: ParseFail) -> ConfigError
+    ConfigError { kind: pf.kind, path: file.path.clone(), line: pf.line }
+
+fn file_error(file: @ConfigFile, kind: ConfigErrorKind, line: i64) -> ConfigError
+    ConfigError { kind: kind, path: file.path.clone(), line: line }
+
+fn parse_fail(kind: ConfigErrorKind, line: i64) -> ParseFail
+    ParseFail { kind: kind, line: line }
+
+# Append the value of one backslash escape (the byte after the backslash).
+# False when it is not one of git's five.
+fn decode_escape(out: @&String, e: u8) -> bool
+    match e
+        'n' => out.push('\n')
+        't' => out.push('\t')
+        'b' => out.push(8)
+        '"' => out.push('"')
+        '\\' => out.push('\\')
+        _ => return false
+    true
+
+# A quoted subsection's decoded text and the byte after its closing quote.
+struct QuotedScan
+    text: String
+    next: i64
+
+# Scan a double-quoted name from just past its opening quote.
+fn scan_quoted(src: StrView, at: i64, line: i64) -> Result<QuotedScan, ParseFail>
+    var i: i64 = at
+    var text: String = string_new()
+    while i < src.len
+        let c: u8 = src.get(i)
+        if c == '"'
+            return Ok(QuotedScan { text: text, next: i + 1 })
+        if c == '\n'
+            return Err(parse_fail(UnterminatedQuote, line))
+        if c == '\\'
+            if i + 1 >= src.len
+                return Err(parse_fail(BadEscape, line))
+            if not decode_escape(@&text, src.get(i + 1))
+                return Err(parse_fail(BadEscape, line))
+            i += 2
+        else
+            text.push(c)
+            i += 1
+    Err(parse_fail(UnterminatedQuote, line))
+
+# Parse `[section]`, `[section "subsection"]` or `[section.subsection]` at
+# `at`. The section name is lowercased, a quoted subsection is kept as is, and
+# a legacy dotted subsection is lowercased.
+fn parse_section(src: StrView, at: i64, line: i64) -> Result<SectionHeader, ParseFail>
+    var i: i64 = at + 1
+    let name_start: i64 = i
+    while i < src.len and is_section_char(src.get(i))
+        i += 1
+    if i == name_start
+        return Err(parse_fail(BadSection, line))
+    let raw_name: StrView = src.slice(name_start, i)
+    i = skip_hspace(src, i)
+    var sub_text: String = string_new()
+    var has_subsection: bool = false
+    if i < src.len and src.get(i) == '"'
+        has_subsection = true
+        let quoted: QuotedScan = scan_quoted(src, i + 1, line)?
+        sub_text = quoted.text
+        i = skip_hspace(src, quoted.next)
+        if i >= src.len or src.get(i) != ']'
+            return Err(parse_fail(ExpectedClose, line))
+        i += 1
+    else if i < src.len and src.get(i) == ']'
+        i += 1
+    else
+        return Err(parse_fail(BadSection, line))
+    i = skip_hspace(src, i)
+    if i < src.len and (src.get(i) == '#' or src.get(i) == ';')
+        i = line_limit(src, i)
+    else if not at_line_end(src, i)
+        return Err(parse_fail(TrailingText, line))
+    var next_at: i64 = i
+    var next_line: i64 = line
+    if i < src.len and src.get(i) == '\n'
+        next_at = i + 1
+        next_line = line + 1
+    else if i + 1 < src.len and src.get(i) == '\r' and src.get(i + 1) == '\n'
+        next_at = i + 2
+        next_line = line + 1
+    if not has_subsection
+        let dot: i64 = raw_name.find_byte('.')
+        if dot < raw_name.len
+            return Ok(SectionHeader {
+                section: lower_string(raw_name.take(dot)),
+                subsection: lower_string(raw_name.skip(dot + 1)),
+                has_subsection: true,
+                next_at: next_at,
+                next_line: next_line
+            })
+    Ok(SectionHeader {
+        section: lower_string(raw_name),
+        subsection: sub_text,
+        has_subsection: has_subsection,
+        next_at: next_at,
+        next_line: next_line
+    })
+
+# Parse the value after `=`, from `at`, consuming comments and line
+# continuations. `end` is the last significant raw byte, so a caller can
+# replace exactly the value and leave trailing whitespace and a comment.
+fn parse_value(src: StrView, at: i64, line: i64) -> Result<ParsedValue, ParseFail>
+    var i: i64 = skip_hspace(src, at)
+    let start: i64 = i
+    var out: String = string_new()
+    var pending: String = string_new()
+    var in_quote: bool = false
+    var end: i64 = start
+    var cur_line: i64 = line
+    while i < src.len
+        let c: u8 = src.get(i)
+        if c == '\n'
+            if in_quote
+                return Err(parse_fail(UnterminatedQuote, cur_line))
+            return Ok(parsed_value(out, start, end, i + 1, cur_line + 1))
+        if c == '\r' and i + 1 < src.len and src.get(i + 1) == '\n'
+            if in_quote
+                return Err(parse_fail(UnterminatedQuote, cur_line))
+            return Ok(parsed_value(out, start, end, i + 2, cur_line + 1))
+        if not in_quote and (c == '#' or c == ';')
+            let j: i64 = line_limit(src, i)
+            if j < src.len
+                return Ok(parsed_value(out, start, end, j + 1, cur_line + 1))
+            return Ok(parsed_value(out, start, end, j, cur_line))
+        if c == '\\'
+            if i + 1 >= src.len
+                return Err(parse_fail(BadEscape, cur_line))
+            let e: u8 = src.get(i + 1)
+            if e == '\n'
+                i += 2
+                cur_line += 1
+                continue
+            if e == '\r' and i + 2 < src.len and src.get(i + 2) == '\n'
+                i += 3
+                cur_line += 1
+                continue
+            if pending.len() > 0
+                out.push_str(pending.as_view())
+                pending.clear()
+            if not decode_escape(@&out, e)
+                return Err(parse_fail(BadEscape, cur_line))
+            i += 2
+            end = i
+            continue
+        if c == '"'
+            if not in_quote
+                if pending.len() > 0
+                    out.push_str(pending.as_view())
+                    pending.clear()
+            in_quote = not in_quote
+            i += 1
+            end = i
+            continue
+        if in_quote
+            out.push(c)
+            end = i + 1
+            i += 1
+        else if c == ' ' or c == '\t' or c == '\r'
+            pending.push(c)
+            i += 1
+        else
+            if pending.len() > 0
+                out.push_str(pending.as_view())
+                pending.clear()
+            out.push(c)
+            end = i + 1
+            i += 1
+    if in_quote
+        return Err(parse_fail(UnterminatedQuote, cur_line))
+    Ok(parsed_value(out, start, end, src.len, cur_line))
+
+# The name `section.key` or `section.subsection.key`, split at the first and
+# last dots. None when the section or key is empty or has a bad character.
+fn config_name_parse(name: StrView) -> Option<ConfigName>
+    let first: i64 = name.find_byte('.')
+    if first >= name.len
+        return None
+    let last: i64 = name.rfind(".")
+    let section: StrView = name.take(first)
+    let key: StrView = name.skip(last + 1)
+    if not valid_name_part(section) or not valid_key(key)
+        return None
+    if first == last
+        return Some(ConfigName {
+            section: section,
+            subsection: "",
+            key: key,
+            has_subsection: false
+        })
+    Some(ConfigName {
+        section: section,
+        subsection: name.slice(first + 1, last),
+        key: key,
+        has_subsection: true
+    })
+
+fn valid_name_part(s: StrView) -> bool
+    if s.len == 0
+        return false
+    for c in s
+        if not is_section_char(c)
+            return false
+    true
+
+fn valid_key(s: StrView) -> bool
+    if s.len == 0
+        return false
+    if not is_key_start(s.get(0))
+        return false
+    for c in s
+        if not is_key_char(c)
+            return false
+    true
+
+fn entry_matches(e: @ConfigEntry, name: @ConfigName) -> bool
+    if not eq_ignore_case(e.section.as_view(), name.section)
+        return false
+    if not eq_ignore_case(e.key.as_view(), name.key)
+        return false
+    if e.has_subsection != name.has_subsection
+        return false
+    if name.has_subsection and not e.subsection.as_view().eq(name.subsection)
+        return false
+    true
+
+fn section_matches(e: @ConfigEntry, name: @ConfigName) -> bool
+    if not eq_ignore_case(e.section.as_view(), name.section)
+        return false
+    if e.has_subsection != name.has_subsection
+        return false
+    if name.has_subsection and not e.subsection.as_view().eq(name.subsection)
+        return false
+    true
+
+fn section_matches_section(s: @ConfigSection, name: @ConfigName) -> bool
+    if not eq_ignore_case(s.section.as_view(), name.section)
+        return false
+    if s.has_subsection != name.has_subsection
+        return false
+    if name.has_subsection and not s.subsection.as_view().eq(name.subsection)
+        return false
+    true
+
+fn parse_bool(text: StrView, has_value: bool) -> Option<bool>
+    if not has_value
+        return Some(true)
+    if text.is_empty()
+        return Some(false)
+    for word in TRUE_WORDS
+        if eq_ignore_case(text, word)
+            return Some(true)
+    for word in FALSE_WORDS
+        if eq_ignore_case(text, word)
+            return Some(false)
+    None
+
+# A scanned numeric body: what it names, the byte after it, and its sign.
+struct NumberScan
+    value: i64
+    next: i64
+    negative: bool
+
+# Decimal, `0x` hex or leading-zero octal, with an optional sign. Stops at the
+# first byte that is not part of the number, leaving a suffix to the caller.
+# Every step is checked: a hostile config must not stop the process.
+fn scan_number(text: StrView) -> Result<NumberScan, IntegerError>
+    var i: i64 = 0
+    var negative: bool = false
+    let first: u8 = text.get(0)
+    if first == '-' or first == '+'
+        negative = first == '-'
+        i = 1
+    if i >= text.len
+        return Err(IntegerError.InvalidUnit)
+    var value: i64 = 0
+    var hex_prefix: bool = false
+    if text.get(i) == '0' and i + 1 < text.len
+        let marker: u8 = text.get(i + 1)
+        hex_prefix = marker == 'x' or marker == 'X'
+    if hex_prefix
+        i += 2
+        if i >= text.len or not is_hex_digit(text.get(i))
+            return Err(IntegerError.InvalidUnit)
+        while i < text.len and is_hex_digit(text.get(i))
+            value = add_checked(mul_checked(value, 16)?, hex_value(text.get(i)) as i64)?
+            i += 1
+    else if text.get(i) == '0'
+        i += 1
+        while i < text.len and is_digit(text.get(i))
+            let d: i64 = (text.get(i) - '0') as i64
+            if d >= 8
+                return Err(IntegerError.InvalidUnit)
+            value = add_checked(mul_checked(value, 8)?, d)?
+            i += 1
+    else
+        if not is_digit(text.get(i))
+            return Err(IntegerError.InvalidUnit)
+        while i < text.len and is_digit(text.get(i))
+            let d: i64 = (text.get(i) - '0') as i64
+            value = add_checked(mul_checked(value, 10)?, d)?
+            i += 1
+    Ok(NumberScan { value: value, next: i, negative: negative })
+
+# An integer with an optional k/m/g (1024^n) suffix.
+fn parse_int(text: StrView) -> Result<i64, IntegerError>
+    if text.len == 0
+        return Err(IntegerError.InvalidUnit)
+    let scan: NumberScan = scan_number(text)?
+    var i: i64 = scan.next
+    var multiplier: i64 = 1
+    if i < text.len
+        let suffix: u8 = text.get(i)
+        if suffix == 'k' or suffix == 'K'
+            multiplier = SUFFIX_K
+            i += 1
+        else if suffix == 'm' or suffix == 'M'
+            multiplier = SUFFIX_M
+            i += 1
+        else if suffix == 'g' or suffix == 'G'
+            multiplier = SUFFIX_G
+            i += 1
+    if i != text.len
+        return Err(IntegerError.InvalidUnit)
+    let scaled: i64 = mul_checked(scan.value, multiplier)?
+    if scan.negative
+        match checked_neg(scaled)
+            Some(n) => return Ok(n)
+            None => return Err(IntegerError.OutOfRange)
+    Ok(scaled)
+
+fn mul_checked(a: i64, b: i64) -> Result<i64, IntegerError>
+    match checked_mul(a, b)
+        Some(product) => Ok(product)
+        None => Err(IntegerError.OutOfRange)
+
+fn add_checked(a: i64, b: i64) -> Result<i64, IntegerError>
+    match checked_add(a, b)
+        Some(sum) => Ok(sum)
+        None => Err(IntegerError.OutOfRange)
+
+fn hex_value(c: u8) -> u8
+    if c >= '0' and c <= '9'
+        c - '0'
+    else if c >= 'a' and c <= 'f'
+        (c - 'a') + 10
+    else
+        (c - 'A') + 10
+
+fn is_digit(c: u8) -> bool
+    c >= '0' and c <= '9'
+
+fn is_hex_digit(c: u8) -> bool
+    is_digit(c) or (c >= 'a' and c <= 'f') or (c >= 'A' and c <= 'F')
+
+fn is_alpha(c: u8) -> bool
+    (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z')
+
+fn is_key_start(c: u8) -> bool
+    is_alpha(c)
+
+fn is_key_char(c: u8) -> bool
+    is_alpha(c) or is_digit(c) or c == '-'
+
+fn is_section_char(c: u8) -> bool
+    is_alpha(c) or is_digit(c) or c == '-' or c == '.'
+
+fn is_hspace(c: u8) -> bool
+    c == ' ' or c == '\t'
+
+fn skip_hspace(src: StrView, at: i64) -> i64
+    var i: i64 = at
+    while i < src.len and is_hspace(src.get(i))
+        i += 1
+    i
+
+# The index of the newline ending the line that starts at `from`, or the
+# text's length when it has none.
+fn line_limit(src: StrView, from: i64) -> i64
+    var i: i64 = from
+    while i < src.len and src.get(i) != '\n'
+        i += 1
+    i
+
+fn ends_with_newline(text: StrView) -> bool
+    text.len > 0 and text.get(text.len - 1) == '\n'
+
+fn at_line_end(src: StrView, at: i64) -> bool
+    if at >= src.len
+        return true
+    if src.get(at) == '\n'
+        return true
+    if src.get(at) == '\r' and at + 1 < src.len and src.get(at + 1) == '\n'
+        return true
+    false
+
+fn ascii_lower(c: u8) -> u8
+    if c >= 'A' and c <= 'Z'
+        (c - 'A') + 'a'
+    else
+        c
+
+fn lower_string(s: StrView) -> String
+    var out: String = string_with_cap(s.len)
+    for c in s
+        out.push(ascii_lower(c))
+    out
+
+fn eq_ignore_case(a: StrView, b: StrView) -> bool
+    if a.len != b.len
+        return false
+    for i in 0..a.len
+        if ascii_lower(a.get(i)) != ascii_lower(b.get(i))
+            return false
+    true
+
+fn var_line(name: @ConfigName, value: StrView) -> String
+    let encoded: String = encode_value(value)
+    var line: String = string_with_cap(name.key.len + encoded.len() + 6)
+    line.push('\t')
+    line.push_str(name.key)
+    line.push_str(" =")
+    if encoded.len() > 0
+        line.push(' ')
+        line.push_str(encoded.as_view())
+    line.push('\n')
+    line
+
+fn append_section_header(out: @&String, name: @ConfigName)
+    out.push('[')
+    out.push_str(name.section)
+    if name.has_subsection
+        out.push_str(" \"")
+        append_quoted(out, name.subsection)
+        out.push('"')
+    out.push_str("]\n")
+
+# The value as git would write it: bare when every byte is safe, quoted with
+# the five escapes otherwise. An empty value is written with no bytes.
+fn encode_value(value: StrView) -> String
+    var out: String = string_with_cap(value.len + 2)
+    if value.len == 0
+        return out
+    if not needs_quoting(value)
+        out.push_str(value)
+        return out
+    out.push('"')
+    append_quoted(@&out, value)
+    out.push('"')
+    out
+
+fn needs_quoting(value: StrView) -> bool
+    for c in value
+        if c == ' ' or c == '\t' or c == '\n' or c == '#' or c == ';' or c == '"' or c == '\\'
+            return true
+        if c < 0x20 or c == 0x7f
+            return true
+    false
+
+fn append_quoted(out: @&String, value: StrView)
+    for c in value
+        match c
+            '"' => out.push_str("\\\"")
+            '\\' => out.push_str("\\\\")
+            '\n' => out.push_str("\\n")
+            '\t' => out.push_str("\\t")
+            8 => out.push_str("\\b")
+            _ => out.push(c)
+
+fn append_name(
+    out: @&String,
+    section: StrView,
+    has_subsection: bool,
+    subsection: StrView,
+    key: StrView
+)
+    out.push_str(section)
+    if has_subsection
+        out.push('.')
+        out.push_str(subsection)
+    out.push('.')
+    out.push_str(key)
+
+# `text` with `start..end` replaced by `insert`. The spans come from the same
+# text the file was parsed from.
+fn splice(text: StrView, start: i64, end: i64, insert: StrView) -> String
+    var out: String = string_with_cap(text.len - (end - start) + insert.len)
+    out.push_str(text.take(start))
+    out.push_str(insert)
+    out.push_str(text.skip(end))
+    out
+
+# The paths git reads a user's global config from, lowest precedence first:
+# `$XDG_CONFIG_HOME/git/config` (or `~/.config/git/config`) and `~/.gitconfig`.
+# A path that does not exist is left to `load_optional`.
+pub fn global_config_paths() -> Vec<String>
+    var paths: Vec<String> = vec_new<String>()
+    let xdg: StrView = env_get_or("XDG_CONFIG_HOME", "")
+    if xdg.len > 0
+        paths.push(path_join(xdg, "git/config"))
+    else
+        push_home_dot_config(@&paths)
+    let home: StrView = env_get_or("HOME", "")
+    if home.len > 0
+        paths.push(path_join(home, ".gitconfig"))
+    paths
+
+fn push_home_dot_config(paths: @&Vec<String>)
+    let home: StrView = env_get_or("HOME", "")
+    if home.len > 0
+        paths.push(path_join(home, ".config/git/config"))
+
+# The system config path: `$GIT_CONFIG_SYSTEM`, else `/etc/gitconfig`.
+pub fn system_config_path() -> String
+    match env_get("GIT_CONFIG_SYSTEM")
+        Some(path) => string_from(path)
+        None => string_from(SYSTEM_CONFIG)
