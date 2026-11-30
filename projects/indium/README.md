@@ -42,7 +42,13 @@ Run `make -C projects/indium shell` again and read the file with `cat /var/shell
 
 Pass `QEMU_DISPLAY=` to show the framebuffer in a QEMU window alongside the serial shell. The current `hello_gfx` demo uses an embedded bitmap font. An Angelo demo should load a packaged TrueType font and render its glyph outlines through Prism.
 
-The shell VM attaches a VirtIO NIC. The next networking milestone is to expose the live MAC address and IPv4 configuration in the shell and enable ICMP echo from userspace. Use `10.0.2.2`, the QEMU guest gateway, as the first acceptance target.
+The shell VM boots the translating machine (q35 with an Intel IOMMU, and the VirtIO NIC behind it). Ring-3 networking then works: at the prompt,
+
+```sh
+ping 10.0.2.2
+```
+
+prints one reply (`reply from 10.0.2.2: 9 bytes: ritz ping`). `/bin/netd` owns the NIC and drives it from userspace; without the IOMMU the kernel keeps the in-kernel stack and `ping` answers `NetAttach: Errno.NoDev (no network service) (-19)`, so the legacy-BIOS `run-iso` and `debug` targets say out loud that ring-3 networking needs `run-uefi` or `shell` (`make help`, AGAST #5086). Use `10.0.2.2`, the QEMU guest gateway, as the first acceptance target.
 
 The toolchain milestone starts with a stable Ritz 1 baseline that rebuilds the system. Use that compiler to bootstrap a Ritz 1.1 development tree. The native toolchain work should produce a Ritz-written LLVM IR assembler and ELF linker that run on both Harland and Linux. A first acceptance test should build and run the same small Ritz program on both hosts using those tools. A later gate can rebuild the system with the native toolchain.
 
@@ -82,12 +88,13 @@ make kernel       # Build Harland kernel only
 make userspace    # Build all userspace programs
 make iso          # Create bootable ISO with GRUB
 make ec2-disk     # Create EC2-compatible GPT disk image
-make run          # Boot in QEMU (UEFI)
-make run-iso      # Boot in QEMU (BIOS/GRUB)
-make shell        # Boot to an rzsh prompt on this terminal (serial)
+make run          # Boot in QEMU (UEFI, translating IOMMU: ring-3 networking)
+make run-iso      # Boot in QEMU (BIOS/GRUB; no IOMMU, no ring-3 networking)
+make shell        # Boot to an rzsh prompt (UEFI + IOMMU); try: ping 10.0.2.2
 make shell-image  # Build the UEFI shell image and create its Goliath disk
 make test-uefi-gui # Boot with display (shows graphics)
-make debug        # Boot with GDB server on :1234
+make debug        # Boot with GDB server on :1234 (BIOS; no ring-3 networking)
+make debug-uefi   # Boot with GDB server on :1234 (UEFI + IOMMU)
 make clean        # Remove build artifacts
 ```
 
