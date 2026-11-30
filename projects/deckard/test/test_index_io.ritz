@@ -1,0 +1,157 @@
+# test/test_index_io.ritz - the bounded cursor and shared pieces of the codec.
+#
+# These are the primitives every parser in `lib/index_io` hands to the layer
+# above: reads that refuse to leave the buffer, the two signature tests, the
+# octal reader for a stat mode, the writers that mirror the readers, and
+# git's prefix-length varint.
+
+import lib.index_io
+import lib.object.id { HashKind, ObjectId }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_strview }
+import ritzlib.string { String, string_new }
+
+[[test]]
+fn test_signature_value_reads_four_bytes_big_endian() -> i32
+    let sig: [4]u8 = ['D', 'I', 'R', 'C']
+    assert signature_value(sig) == 0x44495243, "DIRC as an integer"
+    assert signature_is(sig, DIRC_SIGNATURE), "matches the constant"
+    assert not signature_is(sig, TREE_SIGNATURE), "not TREE"
+    0
+
+[[test]]
+fn test_optional_signature_is_an_upper_case_first_byte() -> i32
+    let optional: [4]u8 = ['X', 'y', 'z', 'w']
+    let required: [4]u8 = ['x', 'y', 'z', 'w']
+    assert is_optional_signature(optional), "upper case is optional"
+    assert not is_optional_signature(required), "lower case is required"
+    0
+
+[[test]]
+fn test_parse_octal_reads_file_modes() -> i32
+    match parse_octal("100644")
+        Some(mode) =>
+            assert mode == 0x81A4, "100644"
+        None =>
+            assert false, "100644 is octal"
+    assert parse_octal("8").is_none(), "8 is not an octal digit"
+    assert parse_octal("").is_none(), "the empty field"
+    assert parse_octal("7777777777777").is_none(), "an over-long field"
+    0
+
+[[test]]
+fn test_big_endian_writers_match_the_cursor_readers() -> i32
+    var out: Vec<u8> = vec_new<u8>()
+    push_u16_be(@&out, 0x1234)
+    push_u32_be(@&out, 0x89ABCDEF)
+    var cur: Cursor = Cursor.new(span_from_strview(out.as_view()))
+    match cur.u16_be()
+        Ok(v) =>
+            assert v == 0x1234, "the u16"
+        Err(_) =>
+            assert false, "the u16 reads"
+    match cur.u32_be()
+        Ok(v) =>
+            assert v == 0x89ABCDEF, "the u32"
+        Err(_) =>
+            assert false, "the u32 reads"
+    assert cur.remaining() == 0, "both consumed"
+    0
+
+[[test]]
+fn test_varint_round_trips() -> i32
+    let values: [8]i64 = [0, 1, 127, 128, 129, 255, 16384, 100000]
+    for i in 0..8
+        var out: Vec<u8> = vec_new<u8>()
+        push_varint(@&out, values[i])
+        var cur: Cursor = Cursor.new(span_from_strview(out.as_view()))
+        match cur.varint()
+            Ok(v) =>
+                assert v == values[i], "the value round trips"
+            Err(_) =>
+                assert false, "the varint reads"
+        assert cur.remaining() == 0, "the varint consumed its bytes"
+    0
+
+[[test]]
+fn test_cursor_refuses_reads_past_the_end() -> i32
+    let data: [3]u8 = [1, 2, 3]
+    var cur: Cursor = Cursor.new(@data)
+    assert cur.remaining() == 3, "three bytes"
+    match cur.take(4)
+        Ok(_) =>
+            assert false, "four bytes from three"
+        Err(_) => pass
+    match cur.byte()
+        Ok(b) =>
+            assert b == 1, "the first byte"
+        Err(_) =>
+            assert false, "one byte"
+    assert cur.at() == 1, "one byte consumed"
+    match cur.four()
+        Ok(_) =>
+            assert false, "four bytes from two"
+        Err(_) => pass
+    0
+
+[[test]]
+fn test_cursor_reads_to_a_terminator() -> i32
+    let data: [5]u8 = ['a', 'b', 0, 'c', 0]
+    var cur: Cursor = Cursor.new(@data)
+    match cur.cstring(4)
+        Ok(raw) =>
+            assert raw.len == 2, "up to the first NUL"
+        Err(_) =>
+            assert false, "the first field ends in a NUL"
+    match cur.cstring(4)
+        Ok(raw) =>
+            assert raw.len == 1, "the second field"
+        Err(_) =>
+            assert false, "the second field ends in a NUL"
+    var bounded: Cursor = Cursor.new(@data)
+    match bounded.cstring(1)
+        Ok(_) =>
+            assert false, "no NUL within one byte"
+        Err(e) =>
+            match e
+                PathTooLong(n) =>
+                    assert n == 1, "names the bound"
+                _ =>
+                    assert false, "the reason is the bound"
+    0
+
+[[test]]
+fn test_read_object_id_reads_the_kind_length() -> i32
+    var data: Vec<u8> = vec_new<u8>()
+    for i in 0..20
+        data.push((i + 1) as u8)
+    var cur: Cursor = Cursor.new(span_from_strview(data.as_view()))
+    match cur.object_id(HashKind.Sha1)
+        Ok(id) =>
+            assert id.raw_len() == 20, "twenty bytes"
+        Err(_) =>
+            assert false, "a SHA-1 id reads"
+    assert cur.remaining() == 0, "the id consumed its bytes"
+
+    var short: Vec<u8> = vec_new<u8>()
+    for i in 0..19
+        short.push(0)
+    var short_cur: Cursor = Cursor.new(span_from_strview(short.as_view()))
+    match short_cur.object_id(HashKind.Sha1)
+        Ok(_) =>
+            assert false, "nineteen bytes is short"
+        Err(_) => pass
+    0
+
+[[test]]
+fn test_error_describe_names_the_failure() -> i32
+    assert IndexError.Truncated.describe().as_view().eq("the index is truncated"), "truncated"
+    let version: String = IndexError.UnsupportedVersion(5).describe()
+    assert version.as_view().eq("index version 5 is not 2, 3 or 4"), "version"
+    let unknown: String = IndexError.UnknownRequiredExtension(['x', 'y', 'z', 'w']).describe()
+    assert unknown.as_view().eq("unknown required index extension `xyzw`"), "extension"
+    let malformed: String = IndexError.BadExtension(['T', 'R', 'E', 'E']).describe()
+    assert malformed.as_view().eq("malformed `TREE` index extension"), "malformed"
+    0
