@@ -1,0 +1,381 @@
+# projects/ssh/lib/known_hosts_write.ritz - the write side of known_hosts(5)
+#
+# known_hosts(5) records a host key as `<host field> <key type> <base64 key>
+# [comment]`, one line per entry, with an optional `@cert-authority` or
+# `@revoked` marker. This module appends an entry (plain or hashed), removes
+# every entry a lookup for one host selects (the `ssh-keygen -R` operation),
+# replaces the entries for one host, and converts plain host fields to hashed
+# ones (the `ssh-keygen -H` operation). Every file update is a read, edit and
+# whole-file replacement under ritzlib's LockFile, so a crash leaves the old
+# file whole and two writers cannot lose each other's append.
+#
+# The host-key policy for a connecting client is the other half: `decide`
+# turns StrictHostKeyChecking and what the client knows about the server's key
+# into an action.
+
+import cryptosec.random { random_bytes }
+import ritzlib.base64 { Alphabet, base64_encode }
+import ritzlib.errno { Errno }
+import ritzlib.fs { read_file, write_file }
+import ritzlib.fs.atomic { LockFile, LockError, Write }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_from, string_new, string_with_cap }
+import ritzlib.strview { StrView }
+
+import ssh.known_hosts { DEFAULT_PORT, Entry, Marker, ParseResult, hash_host, parse }
+
+# Slack in a line's capacity beyond its parts: the two spaces between them
+# and the optional space before a comment.
+const ENTRY_SLACK: i64 = 3
+# Room for a bracketed non-default port: '[' ']' ':' and five digits.
+const BRACKETED_PORT_EXTRA: i64 = 8
+# Room for the separator and trailing newline an append adds.
+const APPEND_EXTRA: i64 = 2
+
+# A public key to record: where it belongs on the wire and in the file.
+# `host`, `key_type` and `comment` view the caller's text, and `key` its
+# blob; all four must outlive the call that writes the entry.
+pub struct HostKey
+    host: StrView
+    port: i64
+    key_type: StrView
+    key: [u8]
+    comment: StrView
+
+# How a new entry's host field is written.
+pub enum Layout
+    Plain
+    Hashed([20]u8)      # the salt for this entry's HMAC
+
+impl HostKey
+    # This key as one known_hosts line, without its newline. `layout` chooses
+    # a plain or hashed host field; the caller owns the result.
+    pub fn render(self: @HostKey, layout: Layout) -> String
+        let name: String = known_host_name(self.host, self.port)
+        let field: String = match layout
+            Plain => name
+            Hashed(salt) => hash_host(name.as_view(), salt)
+        let key_text: String = base64_encode(self.key, Alphabet.Standard)
+        let parts: i64 = field.len() + self.key_type.len + key_text.len()
+        var out: String = string_with_cap(parts + self.comment.len + ENTRY_SLACK)
+        format_into(@&out, "{field.as_view()} {self.key_type} {key_text.as_view()}")
+        if not self.comment.is_empty()
+            out.push(' ')
+            out.push_str(self.comment)
+        out
+
+# The result of removing a host: the new file text and how many lines went.
+pub struct Removed
+    text: String
+    count: i64
+
+# Why a known_hosts update did not happen.
+pub enum WriteError
+    Locked              # another writer holds <path>.lock
+    Io(Errno)           # the read, the backup or the commit failed
+    Random              # the random number generator could not make a salt
+
+impl WriteError
+    # The failure as one line a caller can print.
+    pub fn describe(self: WriteError) -> String
+        var out: String = string_new()
+        match self
+            Locked =>
+                out.push_str("another writer holds the known_hosts lock")
+                pass
+            Io(e) =>
+                format_into(@&out, "{e.message()}")
+                pass
+            Random =>
+                out.push_str("the random number generator failed")
+                pass
+        out
+
+# The StrictHostKeyChecking values this client distinguishes.
+pub enum StrictHostKeyChecking
+    Yes
+    Ask
+    AcceptNew
+
+# What the client knows about the server's presented key.
+pub enum HostKeyState
+    Unknown             # no entry for the host yet
+    Matches             # an entry for the host holds this key
+    Changed             # an entry for the host holds another key
+
+# What to do before the connection proceeds. `Prompt` means the caller asks
+# the user and calls `decide` again with `user_confirmed` set.
+pub enum HostKeyAction
+    Accept
+    Reject
+    Prompt
+    Append              # record the key, leaving the host's existing lines
+    Replace             # remove the host's lines, then record the key
+
+impl StrictHostKeyChecking
+    # The action `state` calls for under this policy. A changed key is never
+    # replaced automatically under `yes`; only an explicit confirmation under
+    # `ask` does that, and `accept-new` appends the new key rather than
+    # replacing the old.
+    pub fn decide(self: StrictHostKeyChecking, state: HostKeyState,
+                  user_confirmed: bool) -> HostKeyAction
+        match state
+            Matches => HostKeyAction.Accept
+            Unknown =>
+                match self
+                    Yes => HostKeyAction.Reject
+                    Ask => if user_confirmed then HostKeyAction.Append else HostKeyAction.Prompt
+                    AcceptNew => HostKeyAction.Append
+            Changed =>
+                match self
+                    Yes => HostKeyAction.Reject
+                    Ask => if user_confirmed then HostKeyAction.Replace else HostKeyAction.Prompt
+                    AcceptNew => HostKeyAction.Append
+
+# The host field OpenSSH looks a server up by: the bare name on the default
+# port, `[host]:port` otherwise.
+fn known_host_name(host: StrView, port: i64) -> String
+    if port == DEFAULT_PORT
+        return string_from(host)
+    var out: String = string_with_cap(host.len + BRACKETED_PORT_EXTRA)
+    format_into(@&out, "[{host}]:{port}")
+    out
+
+# `text` with `key` appended as one line; every existing byte is preserved and
+# a separator newline is added when `text` does not end in one. The result is
+# owned by the caller.
+pub fn append_text(text: StrView, key: @HostKey, layout: Layout) -> String
+    let line: String = key.render(layout)
+    var out: String = string_with_cap(text.len + line.len() + APPEND_EXTRA)
+    out.push_str(text)
+    if not text.is_empty() and not text.ends_with("\n")
+        out.push('\n')
+    out.push_str(line.as_view())
+    out.push('\n')
+    out
+
+# `text` with every plain entry selecting `host` on `port` removed. A marked
+# line (`@revoked`, `@cert-authority`) is kept, as `ssh-keygen -R` keeps it,
+# and a non-default port selects the `[host]:port` form. The result is owned
+# by the caller.
+pub fn remove_text(text: StrView, host: StrView, port: i64) -> Removed
+    let name: String = known_host_name(host, port)
+    var out: String = string_with_cap(text.len)
+    var count: i64 = 0
+    var pos: i64 = 0
+    while pos < text.len
+        let raw: StrView = match next_raw_line(text, @&pos)
+            Some(line) => line
+            None => break
+        if removable(raw, name.as_view())
+            count += 1
+        else
+            out.push_str(raw)
+    Removed { text: out, count: count }
+
+# `text` with the host's plain entries removed and `key` appended.
+pub fn replace_text(text: StrView, key: @HostKey, layout: Layout) -> String
+    let removed: Removed = remove_text(text, key.host, key.port)
+    append_text(removed.text.as_view(), key, layout)
+
+# `text` in the `ssh-keygen -H` form: every plain host field that names a
+# literal host (no `*`, no `?`, no `!` negation) is replaced by one hashed
+# field per name, each with its own random salt. Comments, blank lines,
+# marked lines and unhashable fields are kept byte for byte.
+pub fn hash_text(text: StrView) -> Result<String, WriteError>
+    var out: String = string_new()
+    var pos: i64 = 0
+    while pos < text.len
+        let raw: StrView = match next_raw_line(text, @&pos)
+            Some(line) => line
+            None => break
+        hash_line(raw, @&out)?
+    Ok(out)
+
+# Add `key` to the file at `path`, holding `<path>.lock` across the read and
+# the atomic replacement. Err(Locked) when another writer holds the lock.
+pub fn append_file(path: StrView, key: @HostKey, layout: Layout) -> Result<(), WriteError>
+    let lock: LockFile = acquire(path)?
+    let text: String = read_or_empty(path)?
+    let next: String = append_text(text.as_view(), key, layout)
+    write_and_commit(lock, next.as_view())
+
+# Remove every plain entry selecting `host` on `port`, writing the original
+# to `<path>.old` first. Ok(0) leaves the file and any backup untouched.
+pub fn remove_file(path: StrView, host: StrView, port: i64) -> Result<i64, WriteError>
+    let lock: LockFile = acquire(path)?
+    let text: String = read_or_empty(path)?
+    let removed: Removed = remove_text(text.as_view(), host, port)
+    let count: i64 = removed.count
+    if count == 0
+        return Ok(0)
+    backup(path, text.as_view())?
+    write_and_commit(lock, removed.text.as_view())?
+    Ok(count)
+
+# Replace the host's entries with `key`, writing the original to `<path>.old`
+# first when anything is removed.
+pub fn replace_file(path: StrView, key: @HostKey, layout: Layout) -> Result<(), WriteError>
+    let lock: LockFile = acquire(path)?
+    let text: String = read_or_empty(path)?
+    let removed: Removed = remove_text(text.as_view(), key.host, key.port)
+    if removed.count > 0
+        backup(path, text.as_view())?
+    let next: String = append_text(removed.text.as_view(), key, layout)
+    write_and_commit(lock, next.as_view())
+
+# Hash the file at `path` the way `ssh-keygen -H` does, writing the original
+# to `<path>.old` first. An unreadable file is an Err.
+pub fn hash_file(path: StrView) -> Result<(), WriteError>
+    let lock: LockFile = acquire(path)?
+    let text: String = read_required(path)?
+    let next: String = hash_text(text.as_view())?
+    backup(path, text.as_view())?
+    write_and_commit(lock, next.as_view())
+
+# The lock over `path`, or the caller's spelling of why there is none.
+fn acquire(path: StrView) -> Result<LockFile, WriteError>
+    match LockFile.acquire(path)
+        Ok(lock) => Ok(lock)
+        Err(e) =>
+            match e
+                LockError.Held => Err(WriteError.Locked)
+                LockError.Failed(err) => Err(WriteError.Io(err))
+
+# The file's text, or empty text when it does not exist yet.
+fn read_or_empty(path: StrView) -> Result<String, WriteError>
+    match read_file(path)
+        Ok(text) => Ok(text)
+        Err(e) =>
+            match e
+                Errno.NoEnt => Ok(string_new())
+                _ => Err(WriteError.Io(e))
+
+# The file's text; a missing file is an Err.
+fn read_required(path: StrView) -> Result<String, WriteError>
+    match read_file(path)
+        Ok(text) => Ok(text)
+        Err(e) => Err(WriteError.Io(e))
+
+# Write `text` into the held lock and rename it over the target.
+fn write_and_commit(lock: LockFile, text: StrView) -> Result<(), WriteError>
+    match lock.write_all(text.as_bytes())
+        Ok(_) => pass
+        Err(e) => return Err(WriteError.Io(e))
+    match lock.commit()
+        Ok(_) => Ok(())
+        Err(e) => Err(WriteError.Io(e))
+
+# Store `old_text` beside `path` as `<path>.old`, before the target changes.
+fn backup(path: StrView, old_text: StrView) -> Result<(), WriteError>
+    let old_path: String = with_suffix(path, ".old")
+    match write_file(old_path.as_view(), old_text)
+        Ok(_) => Ok(())
+        Err(e) => Err(WriteError.Io(e))
+
+# `path` with `suffix` appended; the caller owns the result.
+fn with_suffix(path: StrView, suffix: StrView) -> String
+    var out: String = string_with_cap(path.len + suffix.len)
+    out.push_str(path)
+    out.push_str(suffix)
+    out
+
+# The line starting at `pos`, including its newline when it has one; advances
+# `pos` past the line.
+fn next_raw_line(text: StrView, pos: @&i64) -> Option<StrView>
+    if *pos >= text.len
+        return None
+    let rest: StrView = text.skip(*pos)
+    let nl: i64 = rest.find_byte('\n')
+    if nl >= rest.len
+        *pos = text.len
+        return Some(rest)
+    *pos = *pos + nl + 1
+    Some(rest.take(nl + 1))
+
+# True when `raw` is one plain (unmarked) entry selecting `name`.
+fn removable(raw: StrView, name: StrView) -> bool
+    let parsed: ParseResult = parse(raw)
+    if parsed.entries.len != 1
+        return false
+    let entry: @Entry = @parsed.entries[0]
+    entry.marker == Marker.Plain and entry.matches(name)
+
+# Append `raw`'s hashed form to `out`, or `raw` unchanged when it is not a
+# hashable plain literal entry.
+fn hash_line(raw: StrView, out: @&String) -> Result<(), WriteError>
+    let content: StrView = strip_newline(raw)
+    let parsed: ParseResult = parse(content)
+    if parsed.entries.len != 1
+        out.push_str(raw)
+        return Ok(())
+    let entry: @Entry = @parsed.entries[0]
+    if entry.marker != Marker.Plain
+        out.push_str(raw)
+        return Ok(())
+    let field: StrView = match entry.host
+        Patterns(field) => field
+        Hashed(_) =>
+            out.push_str(raw)
+            return Ok(())
+    if not hashable(field)
+        out.push_str(raw)
+        return Ok(())
+    let key_text: String = base64_encode(span_from_vec(@entry.key), Alphabet.Standard)
+    let has_newline: bool = raw.len > content.len
+    var pos: i64 = 0
+    while pos < field.len
+        let pattern: StrView = next_pattern(field, @&pos)
+        let salt: [20]u8 = random_salt()?
+        let hashed: String = hash_host(pattern, salt)
+        let parts: i64 = hashed.len() + entry.key_type.len + key_text.len()
+        var line: String = string_with_cap(parts + entry.comment.len + ENTRY_SLACK)
+        format_into(@&line, "{hashed.as_view()} {entry.key_type} {key_text.as_view()}")
+        if not entry.comment.is_empty()
+            line.push(' ')
+            line.push_str(entry.comment)
+        out.push_str(line.as_view())
+        if has_newline or pos < field.len
+            out.push('\n')
+    Ok(())
+
+# True when every name in the comma-separated `field` is a literal OpenSSH
+# will hash: no wildcard, no negation. `ssh-keygen -H` leaves the whole line
+# unhashed otherwise.
+fn hashable(field: StrView) -> bool
+    if field.is_empty()
+        return false
+    var pos: i64 = 0
+    while pos < field.len
+        let pattern: StrView = next_pattern(field, @&pos)
+        if pattern.is_empty() or pattern.starts_with("!")
+            return false
+        if pattern.contains("*") or pattern.contains("?")
+            return false
+    true
+
+# The next comma-separated pattern of `field`, advancing `pos`.
+fn next_pattern(field: StrView, pos: @&i64) -> StrView
+    let rest: StrView = field.skip(*pos)
+    let comma: i64 = rest.find_byte(',')
+    if comma >= rest.len
+        *pos = field.len
+        return rest
+    *pos = *pos + comma + 1
+    rest.take(comma)
+
+# `raw` without a trailing newline.
+fn strip_newline(raw: StrView) -> StrView
+    if raw.ends_with("\n")
+        return raw.take(raw.len - 1)
+    raw
+
+# A fresh 20-byte salt. cryptosec's byte fill takes a raw buffer, so the
+# pointer stays inside this wrapper; the caller sees the Result.
+fn random_salt() -> Result<[20]u8, WriteError>
+    var salt: [20]u8
+    if random_bytes(@salt[0], 20) != 0
+        return Err(WriteError.Random)
+    Ok(salt)

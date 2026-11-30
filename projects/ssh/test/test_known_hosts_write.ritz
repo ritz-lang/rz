@@ -1,0 +1,565 @@
+# projects/ssh/test/test_known_hosts_write.ritz - the known_hosts write side
+#
+# The remove and hash tests compare against OpenSSH's own `ssh-keygen -R` and
+# `ssh-keygen -H` on a scratch copy: bytes must agree, except that a hashed
+# field's salt is random, so hashed lines are compared through the parser's
+# matcher rather than byte for byte.
+
+import cryptosec.random
+import ritzlib.base64 { Alphabet, base64_decode }
+import ritzlib.command { find_command }
+import ritzlib.errno { Errno }
+import ritzlib.fs { path_exists, read_file, unlink, write_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_empty, span_from_vec }
+import ritzlib.string { String, string_new, string_with_cap }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { buf_eq, exec_capture, sandbox_path }
+
+import ssh.known_hosts { Entry, ParseResult, lookup, parse }
+import ssh.known_hosts_write {
+    HostKey, HostKeyAction, HostKeyState, Layout, Removed, StrictHostKeyChecking,
+    WriteError, append_file, append_text, hash_file, hash_text,
+    remove_file, remove_text, replace_file, replace_text
+}
+
+const BASE: StrView = "test/fixtures/known_hosts_write/base"
+const APPEND_PLAIN: StrView = "test/fixtures/known_hosts_write/append_plain_expected"
+const APPEND_HASHED: StrView = "test/fixtures/known_hosts_write/append_hashed_expected"
+const HASHED: StrView = "test/fixtures/known_hosts/hashed"
+const SSH_KEYGEN: StrView = "ssh-keygen"
+
+const KEY1: StrView = "AAAAC3NzaC1lZDI1NTE5AAAAIDXtX2Pl5SnKkcEFnNHvlssq6gO5iI5T5pz9R2/LQN1r"
+const KEY2: StrView = "AAAAC3NzaC1lZDI1NTE5AAAAIBwN08635mcp4lb1m5/P0dAx6pPnt9Y4L6PhD1g044wV"
+
+# The hashed field fixed_salt() gives for "new.example".
+const NEW_HASHED_FIELD: StrView = "|1|AAECAwQFBgcICQoLDA0ODxAREhM=|PUP+DRtQeEK9F4HfpX28QvOBDFg="
+
+[[test_helper]]
+fn read_fixture(name: StrView) -> String
+    match read_file(name)
+        Ok(text) => text
+        Err(_) =>
+            assert false, "the fixture is readable"
+            string_new()
+
+[[test_helper]]
+fn key_blob(encoded: StrView) -> Vec<u8>
+    match base64_decode(encoded, Alphabet.Standard)
+        Ok(bytes) => bytes
+        Err(_) =>
+            assert false, "the key blob is base64"
+            vec_new<u8>()
+
+# A fixed salt so the hashed append has one exact expected fixture.
+[[test_helper]]
+fn fixed_salt() -> [20]u8
+    var salt: [20]u8
+    for i in 0..20
+        salt[i] = i as u8
+    salt
+
+[[test_helper]]
+fn host_key(host: StrView, port: i64, key: @Vec<u8>, comment: StrView) -> HostKey
+    let blob: [u8] = span_from_vec<u8>(key)
+    HostKey { host: host, port: port, key_type: "ssh-ed25519", key: blob, comment: comment }
+
+[[test_helper]]
+fn with_old(path: StrView) -> String
+    var out: String = string_with_cap(path.len + 4)
+    format_into(@&out, "{path}.old")
+    out
+
+[[test_helper]]
+fn cleanup(path: StrView)
+    match unlink(path)
+        Ok(_) => pass
+        Err(_) => pass
+
+[[test_helper]]
+fn cleanup_with_old(path: StrView)
+    let old: String = with_old(path)
+    cleanup(old.as_view())
+    cleanup(path)
+
+# Run ssh-keygen, which must exit 0 for every call the test makes.
+[[test_helper]]
+fn ssh_keygen_ok(args: [StrView])
+    let binary: String = match find_command(SSH_KEYGEN)
+        Some(path) => path
+        None =>
+            assert false, "ssh-keygen is on PATH"
+            string_new()
+    match exec_capture(binary.as_view(), args, span_empty<StrView>(), "")
+        Ok(captured) =>
+            assert captured.status.exit_code == 0, "ssh-keygen exits 0"
+            pass
+        Err(_) =>
+            assert false, "ssh-keygen runs"
+            pass
+
+# The line starting at `pos`, without its newline; advances `pos` past it.
+[[test_helper]]
+fn raw_line(text: StrView, pos: @&i64) -> Option<StrView>
+    if *pos >= text.len
+        return None
+    let rest: StrView = text.skip(*pos)
+    let nl: i64 = rest.find_byte('\n')
+    if nl >= rest.len
+        *pos = text.len
+        return Some(rest)
+    *pos = *pos + nl + 1
+    Some(rest.take(nl))
+
+# `ours` and `expected` have the same lines in the same order, and every line
+# ssh-keygen left unhashed is byte-identical.
+[[test_helper]]
+fn assert_lines_match(ours: StrView, expected: StrView)
+    var op: i64 = 0
+    var ep: i64 = 0
+    while op < ours.len or ep < expected.len
+        let o: Option<StrView> = raw_line(ours, @&op)
+        let e: Option<StrView> = raw_line(expected, @&ep)
+        match o
+            Some(ol) =>
+                match e
+                    Some(el) =>
+                        if el.starts_with("|1|")
+                            assert ol.starts_with("|1|"), "our line is hashed too"
+                        else
+                            assert ol.eq(el), "unhashed line is byte-identical"
+                    None =>
+                        assert false, "we have no line ssh-keygen lacks"
+            None =>
+                assert false, "we are missing a line ssh-keygen wrote"
+
+# Every parsed entry corresponds: same key type, key and comment.
+[[test_helper]]
+fn assert_entries_match(ours: @ParseResult, expected: @ParseResult)
+    assert ours.entries.len == expected.entries.len, "the same number of entries"
+    for i in 0..ours.entries.len
+        let a: @Entry = @ours.entries[i]
+        let b: @Entry = @expected.entries[i]
+        assert a.key_type.eq(b.key_type), "same key type"
+        assert buf_eq(span_from_vec<u8>(@a.key), span_from_vec<u8>(@b.key)), "same key blob"
+        assert a.comment.eq(b.comment), "same comment"
+
+# Both parsed files select the same entry, with the same key, for `host:port`.
+[[test_helper]]
+fn assert_lookup_agrees(ours: @ParseResult, expected: @ParseResult, host: StrView, port: i64)
+    match lookup(@ours.entries, host, port)
+        Some(a) =>
+            let ours_key: [u8] = span_from_vec<u8>(@a.key)
+            match lookup(@expected.entries, host, port)
+                Some(b) =>
+                    let their_key: [u8] = span_from_vec<u8>(@b.key)
+                    let our_comment: StrView = a.comment
+                    let their_comment: StrView = b.comment
+                    let same_key: bool = buf_eq(ours_key, their_key)
+                    assert same_key, "same key"
+                    assert our_comment.eq(their_comment), "same comment for the host"
+                None =>
+                    assert false, "ssh-keygen's file has the host"
+        None =>
+            match lookup(@expected.entries, host, port)
+                Some(_) =>
+                    assert false, "ssh-keygen's file lost the host"
+                    pass
+                None => pass
+
+# `remove_text` agrees byte for byte with `ssh-keygen -R host -f file`.
+[[test_helper]]
+fn assert_remove_matches_ssh_keygen(source: StrView, host: StrView, port: i64, ssh_name: StrView)
+    let text: String = read_fixture(source)
+    let removed: Removed = remove_text(text.as_view(), host, port)
+    let scratch: String = sandbox_path("khw_rm", "t")
+    match write_file(scratch.as_view(), text.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the scratch known_hosts is writable"
+            pass
+    let args: [4]StrView = ["-R", ssh_name, "-f", scratch.as_view()]
+    ssh_keygen_ok(@args)
+    let expected: String = read_fixture(scratch.as_view())
+    assert removed.text.as_view().eq(expected.as_view()), "removal matches ssh-keygen -R"
+    cleanup_with_old(scratch.as_view())
+
+[[test]]
+fn test_append_text_plain_adds_one_line_and_keeps_the_rest() -> i32
+    let text: String = read_fixture(BASE)
+    let expected: String = read_fixture(APPEND_PLAIN)
+    let key: Vec<u8> = key_blob(KEY1)
+    let entry: HostKey = host_key("new.example", 22, @key, "added by us")
+    let out: String = append_text(text.as_view(), @entry, Layout.Plain)
+    assert out.as_view().eq(expected.as_view()), "plain append matches the fixture"
+    0
+
+[[test]]
+fn test_append_text_hashed_writes_the_fixed_salt_line() -> i32
+    let text: String = read_fixture(BASE)
+    let expected: String = read_fixture(APPEND_HASHED)
+    let key: Vec<u8> = key_blob(KEY1)
+    let entry: HostKey = host_key("new.example", 22, @key, "added by us")
+    let salt: [20]u8 = fixed_salt()
+    let out: String = append_text(text.as_view(), @entry, Layout.Hashed(salt))
+    assert out.as_view().eq(expected.as_view()), "hashed append matches the fixture"
+    0
+
+[[test]]
+fn test_append_text_starts_a_new_line_when_the_text_lacks_one() -> i32
+    let key: Vec<u8> = key_blob(KEY1)
+    let entry: HostKey = host_key("new.example", 22, @key, "")
+    let out: String = append_text("alpha ssh-ed25519 x", @entry, Layout.Plain)
+    var expected: String = string_from("alpha ssh-ed25519 x\nnew.example ssh-ed25519 ")
+    expected.push_str(KEY1)
+    expected.push('\n')
+    assert out.as_view().eq(expected.as_view()), "a separator newline is added"
+    0
+
+[[test]]
+fn test_append_text_nondefault_port_uses_the_bracketed_field() -> i32
+    let key: Vec<u8> = key_blob(KEY1)
+    let entry: HostKey = host_key("gamma", 2222, @key, "")
+    let out: String = append_text("", @entry, Layout.Plain)
+    assert out.as_view().starts_with("[gamma]:2222 ssh-ed25519 "), "the bracketed host field"
+    0
+
+[[test]]
+fn test_render_plain_and_hashed_are_exact() -> i32
+    let key: Vec<u8> = key_blob(KEY1)
+    let entry: HostKey = host_key("new.example", 22, @key, "added by us")
+    let plain: String = entry.render(Layout.Plain)
+    var expected: String = string_from("new.example ssh-ed25519 ")
+    expected.push_str(KEY1)
+    expected.push_str(" added by us")
+    assert plain.as_view().eq(expected.as_view()), "the plain line"
+    let salted: [20]u8 = fixed_salt()
+    let hashed: String = entry.render(Layout.Hashed(salted))
+    var want: String = string_from(NEW_HASHED_FIELD)
+    want.push_str(" ssh-ed25519 ")
+    want.push_str(KEY1)
+    want.push_str(" added by us")
+    assert hashed.as_view().eq(want.as_view()), "the hashed line"
+    0
+
+[[test]]
+fn test_remove_text_drops_every_matching_line() -> i32
+    let text: String = read_fixture(BASE)
+    let removed: Removed = remove_text(text.as_view(), "dup", 22)
+    assert removed.count == 2, "both dup lines are removed"
+    assert not removed.text.as_view().contains("dup "), "no dup line remains"
+    assert removed.text.as_view().contains("alpha,beta"), "unrelated lines stay"
+    0
+
+[[test]]
+fn test_remove_text_matches_ssh_keygen_r() -> i32
+    assert_remove_matches_ssh_keygen(BASE, "alpha", 22, "alpha")
+    assert_remove_matches_ssh_keygen(BASE, "dup", 22, "dup")
+    assert_remove_matches_ssh_keygen(BASE, "x.wild.example", 22, "x.wild.example")
+    assert_remove_matches_ssh_keygen(BASE, "gamma", 2222, "[gamma]:2222")
+    assert_remove_matches_ssh_keygen(BASE, "hostport.example", 22, "hostport.example")
+    assert_remove_matches_ssh_keygen(BASE, "hostport.example", 2222, "[hostport.example]:2222")
+    assert_remove_matches_ssh_keygen(HASHED, "alpha", 22, "alpha")
+    assert_remove_matches_ssh_keygen(HASHED, "gamma", 2222, "[gamma]:2222")
+    0
+
+[[test]]
+fn test_remove_text_matches_a_hashed_line() -> i32
+    let text: String = read_fixture(HASHED)
+    let removed: Removed = remove_text(text.as_view(), "alpha", 22)
+    assert removed.count == 1, "the one hashed line for alpha is found"
+    0
+
+[[test]]
+fn test_remove_text_keeps_marked_lines() -> i32
+    let text: String = read_fixture(BASE)
+    let revoked: Removed = remove_text(text.as_view(), "revoked.example", 22)
+    assert revoked.count == 0, "a @revoked line is not a removable host entry"
+    let ca: Removed = remove_text(text.as_view(), "ca.example", 22)
+    assert ca.count == 0, "a @cert-authority line is not a removable host entry"
+    0
+
+[[test]]
+fn test_hash_text_matches_ssh_keygen_h() -> i32
+    let input: String = read_fixture(BASE)
+    let ours: String = match hash_text(input.as_view())
+        Ok(text) => text
+        Err(_) =>
+            assert false, "hashing a fixture cannot fail"
+            string_new()
+    let scratch: String = sandbox_path("khw_hash", "t")
+    match write_file(scratch.as_view(), input.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the scratch known_hosts is writable"
+            pass
+    let args: [3]StrView = ["-H", "-f", scratch.as_view()]
+    ssh_keygen_ok(@args)
+    let expected: String = read_fixture(scratch.as_view())
+    assert_lines_match(ours.as_view(), expected.as_view())
+
+    let a: ParseResult = parse(ours.as_view())
+    let b: ParseResult = parse(expected.as_view())
+    assert_entries_match(@a, @b)
+    assert_lookup_agrees(@a, @b, "alpha", 22)
+    assert_lookup_agrees(@a, @b, "beta", 22)
+    assert_lookup_agrees(@a, @b, "gamma", 2222)
+    assert_lookup_agrees(@a, @b, "dup", 22)
+    assert_lookup_agrees(@a, @b, "hostport.example", 22)
+    assert_lookup_agrees(@a, @b, "hostport.example", 2222)
+    assert_lookup_agrees(@a, @b, "x.wild.example", 22)
+    assert_lookup_agrees(@a, @b, "bad.wild.example", 22)
+    assert_lookup_agrees(@a, @b, "revoked.example", 22)
+    assert_lookup_agrees(@a, @b, "ca.example", 22)
+    assert_lookup_agrees(@a, @b, "abz", 22)
+    cleanup_with_old(scratch.as_view())
+    0
+
+[[test]]
+fn test_hash_text_leaves_an_empty_text_empty() -> i32
+    match hash_text("")
+        Ok(text) =>
+            assert text.is_empty(), "an empty file hashes to empty"
+            pass
+        Err(_) =>
+            assert false, "nothing to randomise"
+            pass
+    0
+
+[[test]]
+fn test_hash_file_matches_ssh_keygen_h_and_keeps_the_backup() -> i32
+    let input: String = read_fixture(BASE)
+    let target: String = sandbox_path("khw_hashfile", "t")
+    let reference: String = sandbox_path("khw_hashfile_ref", "t")
+    match write_file(target.as_view(), input.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the target is writable"
+            pass
+    match write_file(reference.as_view(), input.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the reference is writable"
+            pass
+    match hash_file(target.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "hash_file succeeds"
+            pass
+    let args: [3]StrView = ["-H", "-f", reference.as_view()]
+    ssh_keygen_ok(@args)
+    let ours: String = read_fixture(target.as_view())
+    let expected: String = read_fixture(reference.as_view())
+    assert_lines_match(ours.as_view(), expected.as_view())
+    let backup: String = with_old(target.as_view())
+    let old: String = read_fixture(backup.as_view())
+    assert old.as_view().eq(input.as_view()), "the .old backup holds the original"
+    cleanup_with_old(target.as_view())
+    cleanup_with_old(reference.as_view())
+    0
+
+[[test]]
+fn test_hash_file_refuses_a_missing_file() -> i32
+    let target: String = sandbox_path("khw_hashmissing", "t")
+    match hash_file(target.as_view())
+        Ok(_) =>
+            assert false, "a missing file is not hashed"
+            pass
+        Err(_) => pass
+    cleanup(target.as_view())
+    0
+
+[[test]]
+fn test_append_file_writes_the_plain_expected_bytes() -> i32
+    let text: String = read_fixture(BASE)
+    let expected: String = read_fixture(APPEND_PLAIN)
+    let target: String = sandbox_path("khw_append", "t")
+    match write_file(target.as_view(), text.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the target is writable"
+            pass
+    let key: Vec<u8> = key_blob(KEY1)
+    let entry: HostKey = host_key("new.example", 22, @key, "added by us")
+    match append_file(target.as_view(), @entry, Layout.Plain)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "append_file succeeds"
+            pass
+    let got: String = read_fixture(target.as_view())
+    assert got.as_view().eq(expected.as_view()), "the written file matches the fixture"
+    let old_path: String = with_old(target.as_view())
+    assert not path_exists(old_path.as_view()), "the .old name is not used by an append"
+    var lock_path: String = string_with_cap(target.len() + 5)
+    format_into(@&lock_path, "{target.as_view()}.lock")
+    assert not path_exists(lock_path.as_view()), "the lock is released"
+    cleanup(target.as_view())
+    0
+
+[[test]]
+fn test_remove_file_writes_the_backup_and_matches_ssh_keygen_r() -> i32
+    let text: String = read_fixture(BASE)
+    let target: String = sandbox_path("khw_rmfile", "t")
+    let reference: String = sandbox_path("khw_rmfile_ref", "t")
+    match write_file(target.as_view(), text.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the target is writable"
+            pass
+    match write_file(reference.as_view(), text.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the reference is writable"
+            pass
+    match remove_file(target.as_view(), "alpha", 22)
+        Ok(count) =>
+            assert count == 1, "one line is removed"
+            pass
+        Err(_) =>
+            assert false, "remove_file succeeds"
+            pass
+    let args: [4]StrView = ["-R", "alpha", "-f", reference.as_view()]
+    ssh_keygen_ok(@args)
+    let got: String = read_fixture(target.as_view())
+    let want: String = read_fixture(reference.as_view())
+    assert got.as_view().eq(want.as_view()), "the target matches ssh-keygen -R"
+    let backup: String = with_old(target.as_view())
+    let old: String = read_fixture(backup.as_view())
+    assert old.as_view().eq(text.as_view()), "the .old backup holds the original"
+    cleanup_with_old(target.as_view())
+    cleanup_with_old(reference.as_view())
+    0
+
+[[test]]
+fn test_remove_file_leaves_a_file_with_no_match_untouched() -> i32
+    let text: String = read_fixture(BASE)
+    let target: String = sandbox_path("khw_rmnone", "t")
+    match write_file(target.as_view(), text.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the target is writable"
+            pass
+    match remove_file(target.as_view(), "nothing.example", 22)
+        Ok(count) =>
+            assert count == 0, "no line matches"
+            pass
+        Err(_) =>
+            assert false, "remove_file succeeds"
+            pass
+    let got: String = read_fixture(target.as_view())
+    assert got.as_view().eq(text.as_view()), "the file is unchanged"
+    let backup: String = with_old(target.as_view())
+    assert not path_exists(backup.as_view()), "no backup is written when nothing matched"
+    cleanup(target.as_view())
+    0
+
+[[test]]
+fn test_replace_file_removes_the_old_entry_and_appends_the_new_key() -> i32
+    let text: String = read_fixture(BASE)
+    let target: String = sandbox_path("khw_replace", "t")
+    match write_file(target.as_view(), text.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the target is writable"
+            pass
+    let key: Vec<u8> = key_blob(KEY2)
+    let entry: HostKey = host_key("hostport.example", 22, @key, "replaced")
+    match replace_file(target.as_view(), @entry, Layout.Plain)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "replace_file succeeds"
+            pass
+    let got: String = read_fixture(target.as_view())
+    let direct: String = replace_text(text.as_view(), @entry, Layout.Plain)
+    assert direct.as_view().eq(got.as_view()), "replace_text matches the written file"
+    assert not got.as_view().contains("default port"), "the old entry is gone"
+    let parsed: ParseResult = parse(got.as_view())
+    match lookup(@parsed.entries, "hostport.example", 22)
+        Some(found) =>
+            let found_key: [u8] = span_from_vec<u8>(@found.key)
+            let wanted_key: [u8] = span_from_vec<u8>(@key)
+            let found_comment: StrView = found.comment
+            let recorded: bool = buf_eq(found_key, wanted_key)
+            assert recorded, "the new key is recorded"
+            assert found_comment.eq("replaced"), "the new comment is recorded"
+        None =>
+            assert false, "the replacement is found"
+            pass
+    let backup: String = with_old(target.as_view())
+    assert path_exists(backup.as_view()), "the original is backed up"
+    cleanup_with_old(target.as_view())
+    0
+
+[[test]]
+fn test_append_file_reports_a_held_lock_and_leaves_the_target_alone() -> i32
+    let target: String = sandbox_path("khw_locked", "t")
+    match write_file(target.as_view(), "old contents\n")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the target is writable"
+            pass
+    var lock: String = string_with_cap(target.len() + 5)
+    format_into(@&lock, "{target.as_view()}.lock")
+    match write_file(lock.as_view(), "another writer")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the lock file is writable"
+            pass
+    let key: Vec<u8> = key_blob(KEY1)
+    let entry: HostKey = host_key("new.example", 22, @key, "")
+    match append_file(target.as_view(), @entry, Layout.Plain)
+        Ok(_) =>
+            assert false, "a held lock is an error"
+            pass
+        Err(e) =>
+            match e
+                WriteError.Locked => pass
+                _ =>
+                    assert false, "the error names the held lock"
+                    pass
+    let got: String = read_fixture(target.as_view())
+    assert got.as_view().eq("old contents\n"), "the target keeps its old bytes"
+    cleanup(lock.as_view())
+    cleanup(target.as_view())
+    0
+
+[[test]]
+fn test_write_error_describe_names_each_failure() -> i32
+    let locked_error: WriteError = WriteError.Locked
+    let locked_text: String = locked_error.describe()
+    assert locked_text.as_view().contains("lock"), "the held-lock wording"
+    let random_error: WriteError = WriteError.Random
+    let random_text: String = random_error.describe()
+    assert random_text.as_view().contains("random"), "the RNG wording"
+    let io_text: String = WriteError.Io(Errno.NoEnt).describe()
+    assert io_text.as_view().contains("No such file"), "the errno text"
+    0
+
+[[test]]
+fn test_decide_strict_never_accepts_an_unknown_or_changed_key() -> i32
+    let strict: StrictHostKeyChecking = StrictHostKeyChecking.Yes
+    assert strict.decide(HostKeyState.Unknown, false) == HostKeyAction.Reject, "unknown"
+    assert strict.decide(HostKeyState.Changed, false) == HostKeyAction.Reject, "changed"
+    assert strict.decide(HostKeyState.Changed, true) == HostKeyAction.Reject, "never replaced"
+    0
+
+[[test]]
+fn test_decide_ask_prompts_until_the_user_confirms() -> i32
+    let ask: StrictHostKeyChecking = StrictHostKeyChecking.Ask
+    assert ask.decide(HostKeyState.Unknown, false) == HostKeyAction.Prompt, "prompts"
+    assert ask.decide(HostKeyState.Unknown, true) == HostKeyAction.Append, "confirmed"
+    assert ask.decide(HostKeyState.Changed, false) == HostKeyAction.Prompt, "prompts"
+    assert ask.decide(HostKeyState.Changed, true) == HostKeyAction.Replace, "confirmed"
+    0
+
+[[test]]
+fn test_decide_accept_new_appends_and_matching_is_always_accepted() -> i32
+    let fresh: StrictHostKeyChecking = StrictHostKeyChecking.AcceptNew
+    let ask: StrictHostKeyChecking = StrictHostKeyChecking.Ask
+    assert fresh.decide(HostKeyState.Unknown, false) == HostKeyAction.Append, "adds"
+    assert fresh.decide(HostKeyState.Changed, false) == HostKeyAction.Append, "appends"
+    assert fresh.decide(HostKeyState.Matches, false) == HostKeyAction.Accept, "match"
+    assert ask.decide(HostKeyState.Matches, false) == HostKeyAction.Accept, "match"
+    0
