@@ -1,0 +1,258 @@
+# rythoz/objects/access.ritz - reading and storing the payloads the object
+# operations work on (docs/DESIGN.md sections 4.2 and 4.3).
+#
+# The value model stores one payload per heap object and exposes it through a
+# shared borrow, so a payload is immutable once allocated. Every object
+# operation therefore returns the value it computed and leaves its input
+# live: a list append yields the new list, a dict insert the new dict, and a
+# caller that models Python's rebinding writes the result back.
+#
+# This module is the one place that opens a payload: the `*_of` and `*_items`
+# readers copy a payload out, the `store_*` writers allocate a new one, and
+# `ObjectError` names every failure an object operation reports.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_strview }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import ritzlib.utf8 { utf8_count, utf8_unit_at }
+
+import lib.value { DictEntry, ObjKind, Object, Value, ValueHeap }
+
+# Why an object operation produced no value.
+pub enum ObjectError
+    TypeError                  # the operand has no such operation
+    IndexError                 # an index or slice named no position
+    KeyError                   # the dict or set holds no such key
+    BadValue                   # an empty separator, a zero step, a bad format
+    Unhashable                 # a list, dict or set used as a key
+    AttributeError             # the type has no such attribute
+    OutOfMemory                # the heap could not store the result
+
+impl ObjectError
+    # The failure as Python's exception name, for a diff or a caller's report.
+    pub fn describe(self: ObjectError) -> String
+        match self
+            TypeError => string_from("TypeError")
+            IndexError => string_from("IndexError")
+            KeyError => string_from("KeyError")
+            BadValue => string_from("ValueError")
+            Unhashable => string_from("TypeError: unhashable type")
+            AttributeError => string_from("AttributeError")
+            OutOfMemory => string_from("MemoryError")
+
+# The values one iterable yields, in its own order: a dict yields its keys,
+# a str its one-code-point strs, bytes an int per byte. TypeError for an int,
+# float, bool, None, function, type or generator.
+pub fn iter_values(h: @&ValueHeap, value: Value) -> Result<Vec<Value>, ObjectError>
+    match kind_of(value)?
+        List | Tuple | Set => copy_items(h, value)
+        Dict => dict_keys_of(h, value)
+        Str => code_points_of(h, text_of(h, value)?)
+        Bytes => byte_ints_of(h, bytes_of(h, value)?)
+        Int | Float | Function | Type | Generator | NoneType | Bool =>
+            Err(ObjectError.TypeError)
+
+# The length of a str (in code points), bytes, tuple, list, dict or set;
+# TypeError for anything else.
+pub fn len_of(h: @&ValueHeap, value: Value) -> Result<i64, ObjectError>
+    match kind_of(value)?
+        Str => Ok(utf8_count(span_from_strview(text_of(h, value)?)))
+        Bytes => Ok(bytes_of(h, value)?.len)
+        List | Tuple | Set => Ok(copy_items(h, value)?.len)
+        Dict => Ok(dict_entries(h, value)?.len)
+        Int | Float | Function | Type | Generator | NoneType | Bool =>
+            Err(ObjectError.TypeError)
+
+# The text of a str value, borrowed from the heap; TypeError for anything
+# else.
+pub fn text_of(h: @&ValueHeap, value: Value) -> Result<StrView, ObjectError>
+    match *object_of(h, value)?
+        Str(text) => Ok(text.as_view())
+        _ => Err(ObjectError.TypeError)
+
+# The bytes of a bytes value, borrowed from the heap; TypeError for anything
+# else.
+pub fn bytes_of(h: @&ValueHeap, value: Value) -> Result<StrView, ObjectError>
+    match *object_of(h, value)?
+        Bytes(data) => Ok(data.as_view())
+        _ => Err(ObjectError.TypeError)
+
+# The elements of a list, copied; TypeError for anything else.
+pub fn list_items(h: @&ValueHeap, value: Value) -> Result<Vec<Value>, ObjectError>
+    require_kind(value, ObjKind.List)?
+    copy_items(h, value)
+
+# The elements of a tuple, copied; TypeError for anything else.
+pub fn tuple_items(h: @&ValueHeap, value: Value) -> Result<Vec<Value>, ObjectError>
+    require_kind(value, ObjKind.Tuple)?
+    copy_items(h, value)
+
+# The elements of a set, copied in insertion order; TypeError for anything
+# else.
+pub fn set_items(h: @&ValueHeap, value: Value) -> Result<Vec<Value>, ObjectError>
+    require_kind(value, ObjKind.Set)?
+    copy_items(h, value)
+
+# The entries of a dict, copied in insertion order; TypeError for anything
+# else.
+pub fn dict_entries(h: @&ValueHeap, value: Value) -> Result<Vec<DictEntry>, ObjectError>
+    match *object_of(h, value)?
+        Dict(entries) =>
+            var out: Vec<DictEntry> = vec_new<DictEntry>()
+            for i in 0..entries.len
+                if not out.push(entries.get(i))
+                    return Err(ObjectError.OutOfMemory)
+            Ok(out)
+        _ => Err(ObjectError.TypeError)
+
+# True when `a == b` in Python.
+pub fn values_equal(h: @&ValueHeap, a: Value, b: Value) -> bool
+    a.equal(@*h, b)
+
+# True when `items` holds a value equal to `item`.
+pub fn contains_equal(h: @&ValueHeap, items: @Vec<Value>, item: Value) -> bool
+    for i in 0..items.len
+        if values_equal(h, items.get(i), item)
+            return true
+    false
+
+# Ok for a value that can be a dict key or set member; Unhashable for a
+# list, dict or set.
+pub fn require_hashable(h: @&ValueHeap, key: Value) -> Result<(), ObjectError>
+    match key.hash(@*h)
+        Ok(_) => Ok(())
+        Err(_) => Err(ObjectError.Unhashable)
+
+# Python's repr of a scalar (int, float, str, bytes, bool, None, function,
+# type, generator) as the value model renders it; TypeError for a container.
+pub fn scalar_repr(h: @&ValueHeap, value: Value) -> Result<String, ObjectError>
+    match value.to_repr(@*h)
+        Ok(text) => Ok(text)
+        Err(_) => Err(ObjectError.TypeError)
+
+# The byte offset of every code point in `text`, in order.
+pub fn code_point_offsets(text: StrView) -> Result<Vec<i64>, ObjectError>
+    let span: [u8] = span_from_strview(text)
+    var offsets: Vec<i64> = vec_new<i64>()
+    var at: i64 = 0
+    while at < text.len
+        if not offsets.push(at)
+            return Err(ObjectError.OutOfMemory)
+        at += utf8_unit_at(span, at).len
+    Ok(offsets)
+
+# The length in bytes of the code point starting at byte offset `at`.
+pub fn code_point_len(text: StrView, at: i64) -> i64
+    utf8_unit_at(span_from_strview(text), at).len
+
+# A new str holding the one code point that starts at byte offset `at`.
+pub fn code_point_text(h: @&ValueHeap, text: StrView, at: i64) -> Result<Value, ObjectError>
+    store_string(h, text.slice(at, at + code_point_len(text, at)))
+
+# Store a list.
+pub fn store_list(h: @&ValueHeap, items: Vec<Value>) -> Result<Value, ObjectError>
+    match h.list(items)
+        Ok(value) => Ok(value)
+        Err(_) => Err(ObjectError.OutOfMemory)
+
+# Store a tuple.
+pub fn store_tuple(h: @&ValueHeap, items: Vec<Value>) -> Result<Value, ObjectError>
+    match h.tuple(items)
+        Ok(value) => Ok(value)
+        Err(_) => Err(ObjectError.OutOfMemory)
+
+# Store a dict whose entries are already distinct keys in insertion order.
+pub fn store_dict(h: @&ValueHeap, entries: Vec<DictEntry>) -> Result<Value, ObjectError>
+    match h.dict(entries)
+        Ok(value) => Ok(value)
+        Err(_) => Err(ObjectError.OutOfMemory)
+
+# Store a set whose items are already distinct.
+pub fn store_set(h: @&ValueHeap, items: Vec<Value>) -> Result<Value, ObjectError>
+    match h.set(items)
+        Ok(value) => Ok(value)
+        Err(_) => Err(ObjectError.OutOfMemory)
+
+# Store a str copied from `text`.
+pub fn store_string(h: @&ValueHeap, text: StrView) -> Result<Value, ObjectError>
+    match h.string(text)
+        Ok(value) => Ok(value)
+        Err(_) => Err(ObjectError.OutOfMemory)
+
+# Store bytes that take ownership of `data`.
+pub fn store_bytes(h: @&ValueHeap, data: Vec<u8>) -> Result<Value, ObjectError>
+    match h.bytes(data)
+        Ok(value) => Ok(value)
+        Err(_) => Err(ObjectError.OutOfMemory)
+
+# Store an int.
+pub fn store_int(h: @&ValueHeap, n: i64) -> Result<Value, ObjectError>
+    match h.int(n)
+        Ok(value) => Ok(value)
+        Err(_) => Err(ObjectError.OutOfMemory)
+
+# The kind of a heap value; a small int is Int. TypeError for a handle that
+# names no kind.
+fn kind_of(value: Value) -> Result<ObjKind, ObjectError>
+    if value.is_small_int()
+        return Ok(ObjKind.Int)
+    match value.as_obj_id()
+        Some(id) => Ok(id.kind())
+        None => Err(ObjectError.TypeError)
+
+# Ok when `value` is a heap object of `kind`; TypeError otherwise.
+pub fn require_kind(value: Value, kind: ObjKind) -> Result<(), ObjectError>
+    if value.is_small_int()
+        return Err(ObjectError.TypeError)
+    match value.as_obj_id()
+        Some(id) => if id.kind() == kind then Ok(()) else Err(ObjectError.TypeError)
+        None => Err(ObjectError.TypeError)
+
+# The payload `value` names; TypeError for a small int or a dead handle.
+fn object_of(h: @&ValueHeap, value: Value) -> Result<@Object, ObjectError>
+    match h.deref(value)
+        Some(object) => Ok(object)
+        None => Err(ObjectError.TypeError)
+
+# Copy the elements of a list, tuple or set.
+fn copy_items(h: @&ValueHeap, value: Value) -> Result<Vec<Value>, ObjectError>
+    match *object_of(h, value)?
+        List(items) => copy_values(@items)
+        Tuple(items) => copy_values(@items)
+        Set(items) => copy_values(@items)
+        _ => Err(ObjectError.TypeError)
+
+fn copy_values(items: @Vec<Value>) -> Result<Vec<Value>, ObjectError>
+    var out: Vec<Value> = vec_new<Value>()
+    for i in 0..items.len
+        if not out.push(items.get(i))
+            return Err(ObjectError.OutOfMemory)
+    Ok(out)
+
+# A dict's keys in insertion order.
+fn dict_keys_of(h: @&ValueHeap, value: Value) -> Result<Vec<Value>, ObjectError>
+    let entries: Vec<DictEntry> = dict_entries(h, value)?
+    var out: Vec<Value> = vec_new<Value>()
+    for i in 0..entries.len
+        if not out.push(entries.get(i).key)
+            return Err(ObjectError.OutOfMemory)
+    Ok(out)
+
+# One new one-code-point str per code point of `text`.
+fn code_points_of(h: @&ValueHeap, text: StrView) -> Result<Vec<Value>, ObjectError>
+    let offsets: Vec<i64> = code_point_offsets(text)?
+    var out: Vec<Value> = vec_new<Value>()
+    for i in 0..offsets.len
+        if not out.push(code_point_text(h, text, offsets.get(i))?)
+            return Err(ObjectError.OutOfMemory)
+    Ok(out)
+
+# One int per byte of `data`.
+fn byte_ints_of(h: @&ValueHeap, data: StrView) -> Result<Vec<Value>, ObjectError>
+    var out: Vec<Value> = vec_new<Value>()
+    for b in data
+        if not out.push(store_int(h, b as i64)?)
+            return Err(ObjectError.OutOfMemory)
+    Ok(out)

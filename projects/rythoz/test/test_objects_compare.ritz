@@ -1,0 +1,230 @@
+# rythoz: ordering, repr and the type table (lib.objects.compare and
+# lib.objects.types). Expected values are CPython's for the same operands.
+
+import ritzlib.bigint { bigint_from_i64 }
+import ritzlib.cmp { Ordering }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+
+import lib.objects.access { ObjectError }
+import lib.objects.compare { compare_values, value_repr }
+import lib.objects.types { BUILTIN_TYPES, TypeTable, type_table_new }
+import lib.value { Value, ValueHeap }
+
+import test.support.objects_rows { err_name }
+import test.support.objects_values {
+    alloc_or_fail, fixture_dict, fixture_list, fixture_tuple, one_of,
+    or_unit, order_of, pair_of, repr_of, small_int, string_or_fail,
+    type_or_fail,
+}
+
+# The first integer a float cannot hold together with its successor.
+const TWO_TO_THE_53: i64 = 9007199254740992
+
+[[test]]
+fn test_type_name_reports_the_builtin_type() -> i32
+    var h: ValueHeap = ValueHeap.new()
+    let table: TypeTable = type_table_new()
+    assert table.type_name(small_int(7)).unwrap_or("").eq("int"), "int"
+    let text: Value = string_or_fail(@&h, "x")
+    assert table.type_name(text).unwrap_or("").eq("str"), "str"
+    0
+
+[[test]]
+fn test_type_mro_puts_bool_before_int_before_object() -> i32
+    let table: TypeTable = type_table_new()
+    let mro: Vec<i64> = match table.mro_of(12)
+        Some(order) => order
+        None =>
+            assert false, "bool has an MRO"
+            vec_new<i64>()
+    assert mro.len == 3, "bool, int, object"
+    assert mro.get(0) == 12, "bool first"
+    assert mro.get(1) == 0, "then int"
+    assert mro.get(2) == 13, "then object"
+    0
+
+[[test]]
+fn test_attribute_lookup_follows_the_mro() -> i32
+    var table: TypeTable = type_table_new()
+    let value: Value = small_int(1)
+    or_unit(table.set_attr(0, "answer", value))
+    assert table.lookup_attr(value, "answer").is_ok(), "found on int"
+    match table.lookup_attr(value, "missing")
+        Ok(_) =>
+            assert false, "missing attribute"
+        Err(e) =>
+            assert err_name(e).eq("AttributeError"), "AttributeError"
+    0
+
+[[test]]
+fn test_compare_values_orders_mixed_numbers_text_and_tuples() -> i32
+    var h: ValueHeap = ValueHeap.new()
+    let one: Value = small_int(1)
+    let one_and_a_half: Value = alloc_or_fail(h.float(1.5))
+    let one_float: Value = alloc_or_fail(h.float(1.0))
+    assert order_of(compare_values(@&h, one, one_and_a_half)).eq("<"), "1 < 1.5"
+    assert order_of(compare_values(@&h, one_and_a_half, one)).eq(">"), "1.5 > 1"
+    assert order_of(compare_values(@&h, one, one_float)).eq("="), "1 == 1.0"
+    let flag: Value = alloc_or_fail(h.boolean(true))
+    assert order_of(compare_values(@&h, flag, one)).eq("="), "True == 1"
+    let apple: Value = string_or_fail(@&h, "apple")
+    let apricot: Value = string_or_fail(@&h, "apricot")
+    assert order_of(compare_values(@&h, apple, apricot)).eq("<"), "str by code unit"
+    let short: Value = fixture_tuple(@&h, "1,2")
+    let long: Value = fixture_tuple(@&h, "1,2,0")
+    let later: Value = fixture_tuple(@&h, "1,3")
+    assert order_of(compare_values(@&h, short, long)).eq("<"), "a prefix sorts first"
+    assert order_of(compare_values(@&h, later, long)).eq(">"), "first differing item decides"
+    0
+
+[[test]]
+fn test_compare_values_refuses_unorderable_pairs() -> i32
+    var h: ValueHeap = ValueHeap.new()
+    let one: Value = small_int(1)
+    let text: Value = string_or_fail(@&h, "1")
+    assert order_of(compare_values(@&h, one, text)).eq("TypeError"), "int against str"
+    assert order_of(compare_values(@&h, text, one)).eq("TypeError"), "str against int"
+    let first: Value = fixture_dict(@&h, "1:1")
+    let second: Value = fixture_dict(@&h, "2:2")
+    assert order_of(compare_values(@&h, first, second)).eq("TypeError"), "dicts do not order"
+    let list: Value = fixture_list(@&h, "1")
+    let tuple: Value = fixture_tuple(@&h, "1")
+    assert order_of(compare_values(@&h, list, tuple)).eq("TypeError"), "a list against a tuple"
+    let mixed: Value = alloc_or_fail(h.tuple(pair_of<Value>(one, text)))
+    let ints: Value = fixture_tuple(@&h, "1,2")
+    assert order_of(compare_values(@&h, mixed, ints)).eq("TypeError"), "the items decide a tuple"
+    0
+
+[[test]]
+fn test_value_repr_renders_nested_containers_like_python() -> i32
+    var h: ValueHeap = ValueHeap.new()
+    let one_tuple: Value = fixture_tuple(@&h, "2")
+    let text: Value = string_or_fail(@&h, "a")
+    let inner: Value = fixture_list(@&h, "3")
+    var items: Vec<Value> = vec_new<Value>()
+    items.push(small_int(1))
+    items.push(text)
+    items.push(one_tuple)
+    items.push(inner)
+    let list: Value = alloc_or_fail(h.list(items))
+    assert repr_of(@&h, list).eq("[1, 'a', (2,), [3]]"), "list repr"
+    let d: Value = fixture_dict(@&h, "1:10,2:20")
+    assert repr_of(@&h, d).eq("{1: 10, 2: 20}"), "dict repr in insertion order"
+    let empty: Value = alloc_or_fail(h.tuple(vec_new<Value>()))
+    assert repr_of(@&h, empty).eq("()"), "the empty tuple"
+    let none: Value = alloc_or_fail(h.nothing())
+    assert repr_of(@&h, none).eq("None"), "None"
+    0
+
+[[test]]
+fn test_add_type_linearises_a_diamond_with_c3() -> i32
+    var table: TypeTable = type_table_new()
+    let a: i64 = type_or_fail(table.add_type("A", vec_new<i64>()))
+    assert a == BUILTIN_TYPES, "the first user type follows the builtins"
+    let b: i64 = type_or_fail(table.add_type("B", one_of<i64>(a)))
+    let c: i64 = type_or_fail(table.add_type("C", one_of<i64>(a)))
+    let d: i64 = type_or_fail(table.add_type("D", pair_of<i64>(b, c)))
+    let mro: Vec<i64> = match table.mro_of(d)
+        Some(order) => order
+        None =>
+            assert false, "D has an MRO"
+            vec_new<i64>()
+    assert mro.len == 5, "D, B, C, A, object"
+    assert mro.get(0) == d, "D first"
+    assert mro.get(1) == b, "then B"
+    assert mro.get(2) == c, "then C"
+    assert mro.get(3) == a, "A once, after both its subclasses"
+    assert mro.get(4) == 13, "object last"
+    assert table.index_name(d).unwrap_or("").eq("D"), "the new type's name"
+    0
+
+[[test]]
+fn test_add_type_refuses_an_inconsistent_order_and_a_missing_base() -> i32
+    var table: TypeTable = type_table_new()
+    let a: i64 = type_or_fail(table.add_type("A", vec_new<i64>()))
+    let b: i64 = type_or_fail(table.add_type("B", one_of<i64>(a)))
+    match table.add_type("X", pair_of<i64>(a, b))
+        Ok(_) =>
+            assert false, "class X(A, B) with B(A) has no consistent MRO"
+        Err(e) =>
+            assert err_name(e).eq("TypeError"), "TypeError for an inconsistent MRO"
+    match table.add_type("Y", one_of<i64>(99))
+        Ok(_) =>
+            assert false, "a base outside the table is refused"
+        Err(e) =>
+            assert err_name(e).eq("TypeError"), "TypeError for a missing base"
+    0
+
+[[test]]
+fn test_index_name_names_builtins_and_refuses_out_of_range() -> i32
+    let table: TypeTable = type_table_new()
+    assert table.index_name(0).unwrap_or("").eq("int"), "index 0 is int"
+    assert table.index_name(12).unwrap_or("").eq("bool"), "index 12 is bool"
+    assert table.index_name(BUILTIN_TYPES - 1).unwrap_or("").eq("object"), "object is last"
+    assert table.index_name(BUILTIN_TYPES).is_err(), "one past the end"
+    assert table.index_name(0 - 1).is_err(), "a negative index"
+    0
+
+[[test]]
+fn test_compare_values_orders_lists_item_by_item() -> i32
+    var h: ValueHeap = ValueHeap.new()
+    let short: Value = fixture_list(@&h, "1,2")
+    let long: Value = fixture_list(@&h, "1,2,0")
+    let later: Value = fixture_list(@&h, "1,3")
+    assert order_of(compare_values(@&h, short, long)).eq("<"), "[1, 2] < [1, 2, 0]"
+    assert order_of(compare_values(@&h, later, long)).eq(">"), "[1, 3] > [1, 2, 0]"
+    assert order_of(compare_values(@&h, short, short)).eq("="), "a list equals itself"
+    0
+
+[[test]]
+fn test_compare_values_is_exact_between_ints_and_floats() -> i32
+    var h: ValueHeap = ValueHeap.new()
+    let two_53: Value = small_int(TWO_TO_THE_53)
+    let two_53_plus_one: Value = small_int(TWO_TO_THE_53 + 1)
+    let two_53_float: Value = alloc_or_fail(h.float(9007199254740992.0))
+    let above: StrView = order_of(compare_values(@&h, two_53_plus_one, two_53_float))
+    assert above.eq(">"), "2**53 + 1 > 2.0**53"
+    assert order_of(compare_values(@&h, two_53_float, two_53_plus_one)).eq("<"), "and reversed"
+    assert order_of(compare_values(@&h, two_53, two_53_float)).eq("="), "2**53 == 2.0**53"
+    let zero: Value = small_int(0)
+    let half: Value = alloc_or_fail(h.float(0.5))
+    let minus_half: Value = alloc_or_fail(h.float(0.0 - 0.5))
+    assert order_of(compare_values(@&h, zero, half)).eq("<"), "0 < 0.5"
+    assert order_of(compare_values(@&h, zero, minus_half)).eq(">"), "0 > -0.5"
+    assert order_of(compare_values(@&h, small_int(0 - 1), minus_half)).eq("<"), "-1 < -0.5"
+    0
+
+[[test]]
+fn test_compare_values_orders_ints_past_i64_against_floats() -> i32
+    var h: ValueHeap = ValueHeap.new()
+    let two_63: Value = big_power_of_two(@&h, 63)
+    let below: Value = alloc_or_fail(h.float(9.2e18))
+    let above: Value = alloc_or_fail(h.float(9.3e18))
+    assert order_of(compare_values(@&h, two_63, below)).eq(">"), "2**63 > 9.2e18"
+    assert order_of(compare_values(@&h, two_63, above)).eq("<"), "2**63 < 9.3e18"
+    let exact: Value = alloc_or_fail(h.float(9223372036854775808.0))
+    assert order_of(compare_values(@&h, two_63, exact)).eq("="), "2**63 == 2.0**63"
+    let infinity: Value = alloc_or_fail(h.float(1.0e308 * 10.0))
+    assert order_of(compare_values(@&h, two_63, infinity)).eq("<"), "every int < inf"
+    0
+
+[[test]]
+fn test_value_repr_writes_the_empty_set_as_set_call() -> i32
+    var h: ValueHeap = ValueHeap.new()
+    let empty: Value = alloc_or_fail(h.set(vec_new<Value>()))
+    assert repr_of(@&h, empty).eq("set()"), "{} is a dict"
+    let one: Value = alloc_or_fail(h.set(one_of<Value>(small_int(1))))
+    assert repr_of(@&h, one).eq("{1}"), "a set with an item"
+    0
+
+# 2**bits as a heap int.
+[[test_helper]]
+fn big_power_of_two(h: @&ValueHeap, bits: i64) -> Value
+    match bigint_from_i64(1).shl(bits)
+        Ok(n) => alloc_or_fail(h.big_int(n))
+        Err(_) =>
+            assert false, "the shift fits"
+            small_int(0)

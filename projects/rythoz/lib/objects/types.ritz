@@ -1,0 +1,320 @@
+# rythoz/objects/types.ritz - the builtin type objects, their C3 MROs and
+# class attribute dicts, answering `type(x)` and `x.attr`.
+#
+# The landed value kinds have no per-instance dict and no descriptor payload,
+# so attribute lookup is the type's class attributes through its MRO; the
+# class card adds the instance and descriptor steps.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.ptr { ptr_read }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+
+import lib.objects.access { ObjectError }
+import lib.value { Value }
+
+# One builtin type per ObjKind, in ObjKind's order, plus `object` at the end
+# of every MRO. The numeric value of a kind is its index in the table.
+const TYPE_INT: i64 = 0
+const TYPE_FLOAT: i64 = 1
+const TYPE_STR: i64 = 2
+const TYPE_BYTES: i64 = 3
+const TYPE_TUPLE: i64 = 4
+const TYPE_LIST: i64 = 5
+const TYPE_DICT: i64 = 6
+const TYPE_SET: i64 = 7
+const TYPE_FUNCTION: i64 = 8
+const TYPE_TYPE: i64 = 9
+const TYPE_GENERATOR: i64 = 10
+const TYPE_NONE: i64 = 11
+const TYPE_BOOL: i64 = 12
+const TYPE_OBJECT: i64 = 13
+
+# The number of types `type_table_new` builds before any user type is added.
+pub const BUILTIN_TYPES: i64 = 14
+
+# One attribute a type's dict holds. `value` is whatever the class definition
+# stored: a function, a descriptor or a plain value.
+struct Attribute
+    name: String
+    value: Value
+
+# One type: its name, bases, cached C3 MRO and class dict.
+struct TypeInfo
+    name: String
+    bases: Vec<i64>
+    mro: Vec<i64>
+    attributes: Vec<Attribute>
+
+# Free the attribute names a type owns; a Vec frees its buffer, not its
+# elements.
+impl Drop for TypeInfo
+    fn drop(self: @&TypeInfo)
+        let base: *Attribute = self.attributes.as_ptr()
+        let count: i64 = self.attributes.len
+        self.attributes.len = 0
+        for i in 0..count
+            let attribute: Attribute = ptr_read<Attribute>(base + i)
+
+# The builtin types and any user type added later, with their MROs and class
+# dicts. The table owns its names; `add_type` appends.
+pub struct TypeTable
+    types: Vec<TypeInfo>
+
+# A table holding the 14 builtin types, each with `object` as its last base
+# (and `bool` with `int` between).
+pub fn type_table_new() -> TypeTable
+    var types: Vec<TypeInfo> = vec_new<TypeInfo>()
+    types.push(builtin_type("int", TYPE_INT))
+    types.push(builtin_type("float", TYPE_FLOAT))
+    types.push(builtin_type("str", TYPE_STR))
+    types.push(builtin_type("bytes", TYPE_BYTES))
+    types.push(builtin_type("tuple", TYPE_TUPLE))
+    types.push(builtin_type("list", TYPE_LIST))
+    types.push(builtin_type("dict", TYPE_DICT))
+    types.push(builtin_type("set", TYPE_SET))
+    types.push(builtin_type("function", TYPE_FUNCTION))
+    types.push(builtin_type("type", TYPE_TYPE))
+    types.push(builtin_type("generator", TYPE_GENERATOR))
+    types.push(builtin_type("NoneType", TYPE_NONE))
+    types.push(bool_type())
+    types.push(object_type())
+    TypeTable { types: types }
+
+# A builtin type at `index` whose only base is `object`.
+fn builtin_type(name: StrView, index: i64) -> TypeInfo
+    var bases: Vec<i64> = vec_new<i64>()
+    bases.push(TYPE_OBJECT)
+    var mro: Vec<i64> = vec_new<i64>()
+    mro.push(index)
+    mro.push(TYPE_OBJECT)
+    TypeInfo {
+        name: string_from(name),
+        bases: bases,
+        mro: mro,
+        attributes: vec_new<Attribute>(),
+    }
+
+# bool: bases [int], MRO [bool, int, object].
+fn bool_type() -> TypeInfo
+    var bases: Vec<i64> = vec_new<i64>()
+    bases.push(TYPE_INT)
+    var mro: Vec<i64> = vec_new<i64>()
+    mro.push(TYPE_BOOL)
+    mro.push(TYPE_INT)
+    mro.push(TYPE_OBJECT)
+    TypeInfo {
+        name: string_from("bool"),
+        bases: bases,
+        mro: mro,
+        attributes: vec_new<Attribute>(),
+    }
+
+# object: no bases, MRO [object].
+fn object_type() -> TypeInfo
+    var mro: Vec<i64> = vec_new<i64>()
+    mro.push(TYPE_OBJECT)
+    TypeInfo {
+        name: string_from("object"),
+        bases: vec_new<i64>(),
+        mro: mro,
+        attributes: vec_new<Attribute>(),
+    }
+
+# Free every type's own allocations.
+impl Drop for TypeTable
+    fn drop(self: @&TypeTable)
+        let base: *TypeInfo = self.types.as_ptr()
+        let count: i64 = self.types.len
+        self.types.len = 0
+        for i in 0..count
+            let info: TypeInfo = ptr_read<TypeInfo>(base + i)
+
+impl TypeTable
+    # The table index of `value`'s type. A kind's index is its ObjKind number,
+    # so a small int is int.
+    pub fn type_index(self: @TypeTable, value: Value) -> i64
+        match value.as_small_int()
+            Some(_) => return TYPE_INT
+            None => pass
+        match value.as_obj_id()
+            Some(id) => (id.kind() as u8) as i64
+            None => 0 - 1
+
+    # The type at `index`, for a caller that checked the index. The table
+    # owns the storage, so reading through its pointer cannot dangle.
+    fn type_ptr(self: @TypeTable, index: i64) -> *TypeInfo
+        self.types.as_ptr() + index
+
+    # The name of `value`'s type, as Python's `type(x).__name__` gives it.
+    pub fn type_name(self: @TypeTable, value: Value) -> Result<StrView, ObjectError>
+        let index: i64 = self.type_index(value)
+        if index < 0 or index >= self.types.len
+            return Err(ObjectError.TypeError)
+        let info: *TypeInfo = self.type_ptr(index)
+        Ok(info.name.as_view())
+
+    # The name of the type at `index`.
+    pub fn index_name(self: @TypeTable, index: i64) -> Result<StrView, ObjectError>
+        if index < 0 or index >= self.types.len
+            return Err(ObjectError.TypeError)
+        let info: *TypeInfo = self.type_ptr(index)
+        Ok(info.name.as_view())
+
+    # A copy of the type's MRO, most-derived first.
+    pub fn mro_of(self: @TypeTable, index: i64) -> Option<Vec<i64>>
+        if index < 0 or index >= self.types.len
+            return None
+        let info: *TypeInfo = self.type_ptr(index)
+        var out: Vec<i64> = vec_new<i64>()
+        for i in 0..info.mro.len
+            out.push(info.mro.get(i))
+        Some(out)
+
+    # The value `name` resolves to on `value`'s type, searching its MRO;
+    # AttributeError when no type in the chain has it. Instance dicts and
+    # descriptors arrive with the class card; the builtin values carry
+    # neither.
+    pub fn lookup_attr(
+        self: @TypeTable, value: Value, name: StrView
+    ) -> Result<Value, ObjectError>
+        let index: i64 = self.type_index(value)
+        if index < 0 or index >= self.types.len
+            return Err(ObjectError.TypeError)
+        self.lookup_on(index, name)
+
+    # The value `name` resolves to on the type at `index`, searching its MRO.
+    pub fn lookup_on(
+        self: @TypeTable, index: i64, name: StrView
+    ) -> Result<Value, ObjectError>
+        if index < 0 or index >= self.types.len
+            return Err(ObjectError.TypeError)
+        let info: *TypeInfo = self.type_ptr(index)
+        for m in 0..info.mro.len
+            let base: *TypeInfo = self.type_ptr(info.mro.get(m))
+            for i in 0..base.attributes.len
+                let attribute: *Attribute = base.attributes.get_ptr(i)
+                if attribute.name.eq(name)
+                    return Ok(attribute.value)
+        Err(ObjectError.AttributeError)
+
+    # Set `name` to `value` in the type's class dict, replacing a value the
+    # name already holds.
+    pub fn set_attr(
+        self: @&TypeTable, index: i64, name: StrView, value: Value
+    ) -> Result<(), ObjectError>
+        if index < 0 or index >= self.types.len
+            return Err(ObjectError.TypeError)
+        let info: *TypeInfo = self.types.get_ptr(index)
+        for i in 0..info.attributes.len
+            let attribute: *Attribute = info.attributes.get_ptr(i)
+            if attribute.name.eq(name)
+                info.attributes.set(i, Attribute { name: string_from(name), value: value })
+                return Ok(())
+        if not info.attributes.push(Attribute { name: string_from(name), value: value })
+            return Err(ObjectError.OutOfMemory)
+        Ok(())
+
+    # Add a type named `name` with `bases` and the C3 MRO their linearisations
+    # merge to; TypeError when the hierarchy is inconsistent. No bases means
+    # `object`. Returns the new table index.
+    pub fn add_type(
+        self: @&TypeTable, name: StrView, bases: Vec<i64>
+    ) -> Result<i64, ObjectError>
+        var actual: Vec<i64> = vec_new<i64>()
+        for i in 0..bases.len
+            let base: i64 = bases.get(i)
+            if base < 0 or base >= self.types.len
+                return Err(ObjectError.TypeError)
+            if not actual.push(base)
+                return Err(ObjectError.OutOfMemory)
+        if actual.len == 0
+            if not actual.push(TYPE_OBJECT)
+                return Err(ObjectError.OutOfMemory)
+        let index: i64 = self.types.len
+        # The pool holds each base's MRO followed by the bases themselves; a
+        # sequence is a start and length into it.
+        var pool: Vec<i64> = vec_new<i64>()
+        var seqs: Vec<SeqRef> = vec_new<SeqRef>()
+        for i in 0..actual.len
+            let base: i64 = actual.get(i)
+            let info: *TypeInfo = self.types.get_ptr(base)
+            let start: i64 = pool.len
+            for j in 0..info.mro.len
+                if not pool.push(info.mro.get(j))
+                    return Err(ObjectError.OutOfMemory)
+            if not seqs.push(SeqRef { start: start, len: pool.len - start })
+                return Err(ObjectError.OutOfMemory)
+        let start: i64 = pool.len
+        for i in 0..actual.len
+            if not pool.push(actual.get(i))
+                return Err(ObjectError.OutOfMemory)
+        if not seqs.push(SeqRef { start: start, len: pool.len - start })
+            return Err(ObjectError.OutOfMemory)
+        let merged: Vec<i64> = c3_merge(@pool, @seqs)?
+        var mro: Vec<i64> = vec_new<i64>()
+        if not mro.push(index)
+            return Err(ObjectError.OutOfMemory)
+        for i in 0..merged.len
+            if not mro.push(merged.get(i))
+                return Err(ObjectError.OutOfMemory)
+        if not self.types.push(TypeInfo {
+            name: string_from(name),
+            bases: actual,
+            mro: mro,
+            attributes: vec_new<Attribute>(),
+        })
+            return Err(ObjectError.OutOfMemory)
+        Ok(index)
+
+# A sequence in the C3 merge pool: its first element and remaining length.
+struct SeqRef
+    start: i64
+    len: i64
+
+# C3 linearisation's merge: repeatedly take the first head that appears in no
+# sequence's tail, then drop it from every head, until the pool is consumed.
+fn c3_merge(pool: @Vec<i64>, input: @Vec<SeqRef>) -> Result<Vec<i64>, ObjectError>
+    var seqs: Vec<SeqRef> = vec_new<SeqRef>()
+    for i in 0..input.len
+        if not seqs.push(input.get(i))
+            return Err(ObjectError.OutOfMemory)
+    var out: Vec<i64> = vec_new<i64>()
+    loop
+        if all_sequences_empty(@seqs)
+            return Ok(out)
+        var chosen: i64 = 0 - 1
+        for i in 0..seqs.len
+            let seq: SeqRef = seqs.get(i)
+            if seq.len == 0
+                continue
+            let head: i64 = pool.get(seq.start)
+            if not head_in_a_tail(pool, @seqs, head)
+                chosen = head
+                break
+        if chosen < 0
+            return Err(ObjectError.TypeError)
+        if not out.push(chosen)
+            return Err(ObjectError.OutOfMemory)
+        for i in 0..seqs.len
+            let seq: SeqRef = seqs.get(i)
+            if seq.len > 0 and pool.get(seq.start) == chosen
+                seqs.set(i, SeqRef { start: seq.start + 1, len: seq.len - 1 })
+
+# True when every merge sequence is consumed.
+fn all_sequences_empty(seqs: @Vec<SeqRef>) -> bool
+    for i in 0..seqs.len
+        if seqs.get(i).len > 0
+            return false
+    true
+
+# True when `head` appears after the head of some sequence.
+fn head_in_a_tail(pool: @Vec<i64>, seqs: @Vec<SeqRef>, head: i64) -> bool
+    for i in 0..seqs.len
+        let seq: SeqRef = seqs.get(i)
+        for j in 1..seq.len
+            if pool.get(seq.start + j) == head
+                return true
+    false

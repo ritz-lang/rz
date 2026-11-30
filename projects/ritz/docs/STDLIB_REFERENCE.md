@@ -5226,6 +5226,8 @@ below `text.len`): a `Utf8Unit { cp: u32, len: i64 }`. Well-formed is RFC
 doesn't start a well-formed sequence is a unit of length 1 with code point
 `0xDC00 + byte` (Python's "surrogateescape"), so malformed text still steps
 forward. `regex` and `glob` read text through it.
+`utf8_count(text)` is the number of units in `text`: its code points when
+it is well-formed, one per malformed byte otherwise.
 
 ```ritz
 import ritzlib.span
@@ -5236,6 +5238,7 @@ fn test_utf8_example() -> i32
     let text = span_from_strview("aé")
     let u = utf8_unit_at(text, 1)
     assert u.cp == 0xE9 and u.len == 2
+    assert utf8_count(text) == 2
     0
 ```
 

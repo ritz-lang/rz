@@ -1,0 +1,139 @@
+# rythoz: reading and storing object payloads (lib.objects.access).
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import lib.objects.access {
+    ObjectError, bytes_of, code_point_len, code_point_offsets, code_point_text,
+    contains_equal, dict_entries, len_of, list_items, require_hashable,
+    require_kind, scalar_repr, set_items, store_bytes, store_dict, store_int,
+    store_list, store_set, store_string, store_tuple, text_of, tuple_items,
+    values_equal,
+}
+import lib.value { DictEntry, ObjKind, Value, ValueHeap }
+
+import test.support.objects_render { render_ints }
+import test.support.objects_rows { err_name }
+import test.support.objects_values {
+    alloc_or_fail, bytes_vec, fixture_dict, fixture_list, object_or_fail,
+    one_of, pair_of, small_int, string_or_fail,
+}
+
+[[test]]
+fn test_describe_names_the_python_exception() -> i32
+    assert ObjectError.BadValue.describe().eq("ValueError"), "BadValue is ValueError"
+    assert ObjectError.OutOfMemory.describe().eq("MemoryError"), "MemoryError"
+    assert ObjectError.Unhashable.describe().eq("TypeError: unhashable type"), "unhashable"
+    0
+
+[[test]]
+fn test_len_of_counts_code_points_entries_and_items() -> i32
+    var h: ValueHeap = ValueHeap.new()
+    let text: Value = string_or_fail(@&h, "日本")
+    let data: Value = alloc_or_fail(h.bytes(bytes_vec("日本")))
+    let dict: Value = fixture_dict(@&h, "1:1,2:2")
+    let list: Value = fixture_list(@&h, "1,2,3")
+    assert len_of(@&h, text).unwrap_or(0) == 2, "code points"
+    assert len_of(@&h, data).unwrap_or(0) == 6, "bytes"
+    assert len_of(@&h, dict).unwrap_or(0) == 2, "dict entries"
+    assert len_of(@&h, list).unwrap_or(0) == 3, "list items"
+    assert len_of(@&h, small_int(5)).is_err(), "an int has no length"
+    0
+
+[[test]]
+fn test_readers_refuse_the_wrong_kind() -> i32
+    var h: ValueHeap = ValueHeap.new()
+    let list: Value = fixture_list(@&h, "1")
+    let text: Value = string_or_fail(@&h, "a")
+    assert text_of(@&h, list).is_err(), "a list has no text"
+    assert bytes_of(@&h, text).is_err(), "a str is not bytes"
+    assert tuple_items(@&h, list).is_err(), "a list is not a tuple"
+    assert set_items(@&h, list).is_err(), "a list is not a set"
+    assert list_items(@&h, small_int(1)).is_err(), "a small int is not a list"
+    assert dict_entries(@&h, list).is_err(), "a list is not a dict"
+    assert require_kind(list, ObjKind.List).is_ok(), "a list is a list"
+    assert require_kind(small_int(1), ObjKind.List).is_err(), "an int is not"
+    0
+
+[[test]]
+fn test_store_round_trips_each_kind() -> i32
+    var h: ValueHeap = ValueHeap.new()
+    let list: Value = object_or_fail(store_list(@&h, pair_of<Value>(small_int(1), small_int(2))))
+    assert render_ints(@&h, list).eq("1,2"), "list"
+    let tuple: Value = object_or_fail(store_tuple(@&h, one_of<Value>(small_int(3))))
+    assert tuple_items(@&h, tuple).unwrap_or(vec_new<Value>()).len == 1, "tuple"
+    let set: Value = object_or_fail(store_set(@&h, one_of<Value>(small_int(4))))
+    assert set_items(@&h, set).unwrap_or(vec_new<Value>()).len == 1, "set"
+    let entry: DictEntry = DictEntry { key: small_int(5), value: small_int(6) }
+    let dict: Value = object_or_fail(store_dict(@&h, one_of<DictEntry>(entry)))
+    assert dict_entries(@&h, dict).unwrap_or(vec_new<DictEntry>()).len == 1, "dict"
+    let text: Value = object_or_fail(store_string(@&h, "hé"))
+    assert text_of(@&h, text).unwrap_or("").eq("hé"), "str"
+    let data: Value = object_or_fail(store_bytes(@&h, bytes_vec("ab")))
+    assert bytes_of(@&h, data).unwrap_or("").eq("ab"), "bytes"
+    let big: Value = object_or_fail(store_int(@&h, 1 << 62))
+    let same: Value = alloc_or_fail(h.int(1 << 62))
+    assert values_equal(@&h, big, same), "int"
+    0
+
+[[test]]
+fn test_values_equal_follows_python_equality() -> i32
+    var h: ValueHeap = ValueHeap.new()
+    let one_float: Value = alloc_or_fail(h.float(1.0))
+    assert values_equal(@&h, small_int(1), one_float), "1 == 1.0"
+    let text: Value = string_or_fail(@&h, "1")
+    assert not values_equal(@&h, small_int(1), text), "1 != '1'"
+    let items: Vec<Value> = pair_of<Value>(small_int(2), one_float)
+    assert contains_equal(@&h, @items, small_int(1)), "1 in [2, 1.0]"
+    assert not contains_equal(@&h, @items, small_int(3)), "3 not in [2, 1.0]"
+    0
+
+[[test]]
+fn test_require_hashable_refuses_only_mutable_containers() -> i32
+    var h: ValueHeap = ValueHeap.new()
+    assert require_hashable(@&h, small_int(1)).is_ok(), "an int hashes"
+    let text: Value = string_or_fail(@&h, "a")
+    let list: Value = fixture_list(@&h, "1")
+    let dict: Value = fixture_dict(@&h, "1:1")
+    assert require_hashable(@&h, text).is_ok(), "a str hashes"
+    match require_hashable(@&h, list)
+        Ok(_) =>
+            assert false, "a list does not hash"
+        Err(e) =>
+            assert err_name(e).eq("TypeError: unhashable type"), "Unhashable"
+    assert require_hashable(@&h, dict).is_err(), "a dict does not hash"
+    0
+
+[[test]]
+fn test_scalar_repr_quotes_text_and_names_none() -> i32
+    var h: ValueHeap = ValueHeap.new()
+    let text: Value = string_or_fail(@&h, "a")
+    let nothing: Value = alloc_or_fail(h.nothing())
+    assert object_text(scalar_repr(@&h, text)).eq("'a'"), "a str's repr is quoted"
+    assert object_text(scalar_repr(@&h, nothing)).eq("None"), "None"
+    0
+
+[[test]]
+fn test_code_points_step_over_whole_utf8_sequences() -> i32
+    var h: ValueHeap = ValueHeap.new()
+    let text: StrView = "aé€"
+    let offsets: Vec<i64> = match code_point_offsets(text)
+        Ok(found) => found
+        Err(_) =>
+            assert false, "offsets fit"
+            vec_new<i64>()
+    assert offsets.len == 3, "three code points"
+    assert offsets.get(1) == 1, "é starts after a"
+    assert offsets.get(2) == 3, "€ starts after the two bytes of é"
+    assert code_point_len(text, 3) == 3, "€ is three bytes"
+    let euro: Value = object_or_fail(code_point_text(@&h, text, 3))
+    assert text_of(@&h, euro).unwrap_or("").eq("€"), "the whole €"
+    0
+
+# The text an operation returned, or empty on failure.
+fn object_text(result: Result<String, ObjectError>) -> String
+    match result
+        Ok(text) => text
+        Err(_) => String.from("")
