@@ -656,16 +656,19 @@ symbol_file_key = module_interface.symbol_file_key
 
 
 def debug_source_dir(path: str) -> str | None:
-    """DIFile's directory for a file in a package (docs/PACKAGES.md §3,
-    AGAST #4865): its anchor's `pkg/<name>/<dir>`, not the absolute one, so
-    the object `rz pack` compiles in its staging tree and the one a rebuild
-    compiles in any install are the same bytes (`rz install --verify`
-    compares them).  A debugger maps it with `set substitute-path
-    pkg/<name> <install dir>`.  None outside a package: the caller keeps
-    the absolute directory, as every in-repo build always has.
+    """DIFile's directory, named the way `cas.file_anchor` names the file's
+    checkout (AGAST #4626, #5187): `pkg/<name>/<dir>` for a package
+    (docs/PACKAGES.md §3, AGAST #4865), else the directory below the
+    repository or workspace root.  Never the absolute one, so the object
+    built in any worktree, the builder image's `git archive` and an installed
+    copy of a package are the same bytes: `rz install --verify` compares them
+    (AGAST #4865) and a reproducible build compares two checkouts (AGAST
+    #5187).  A debugger maps a package's path with `set substitute-path
+    pkg/<name> <install dir>`.  None outside a checkout or package: the
+    caller keeps the absolute directory.
     """
     kind, key = module_interface.cas.file_anchor(os.path.realpath(path))
-    return os.path.dirname(key) if kind == "pkg" else None
+    return os.path.dirname(key) if kind in ("pkg", "git") else None
 
 
 class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,

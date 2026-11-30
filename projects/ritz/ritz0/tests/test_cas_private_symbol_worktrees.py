@@ -30,6 +30,7 @@ The fix has two halves, one test each:
   (test_second_worktree_links_against_its_own_private_symbols: tmp dirs).
 """
 
+import difflib
 import hashlib
 import json
 import os
@@ -221,6 +222,58 @@ def test_private_symbol_is_relative_to_its_checkout(compiler, tmp_path):
     assert _helper_symbol(compiler, tmp_path / "wt1") == _helper_symbol(compiler, tmp_path / "wt2")
     assert (_helper_symbol(compiler, tmp_path / "plain1")
             != _helper_symbol(compiler, tmp_path / "plain2"))
+
+
+def _emitted_ir(compiler: str, wt: Path) -> str:
+    """The `.ll` `wt`'s compiler emits for `lib/a.ritz`, as text."""
+    src, out = wt / "lib" / "a.ritz", wt / "a.ll"
+    env = dict(os.environ, RITZ_PATH=f"{wt}:{RITZ_ROOT}")
+    if compiler == "ritz0":
+        proc = run_ritz0([str(src), "-o", str(out), "--no-runtime"],
+                         cwd=wt, env=env, timeout=300)
+    else:
+        binary = RITZ1_BUILD / compiler
+        assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
+        proc = subprocess.run([str(binary), str(src), "-o", str(out)], cwd=wt, env=env,
+                              capture_output=True, text=True, timeout=300)
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    return out.read_text()
+
+
+# AGAST #5187: `DIFile`'s directory is a checkout-relative path, like a
+# private fn's symbol (AGAST #4626), so two worktrees emit byte-identical IR.
+# It used to be the absolute directory, which made every module's `.ll` differ
+# between worktrees and put the path into each object's `.debug_str` (clang
+# emits the debug info the IR carries, -g or not), so an object from the
+# shared store did not match a rebuild of the same source elsewhere.
+@pytest.mark.parametrize("compiler", COMPILERS)
+def test_emitted_ir_is_relative_to_its_checkout(compiler, tmp_path):
+    """The same source in two checkouts emits the same `.ll` bytes."""
+    for name in ("wt1", "wt2"):
+        _worktree(tmp_path / name, TEST_FILE)
+        (tmp_path / name / ".git").write_text("gitdir: /nowhere\n")
+    first, second = (_emitted_ir(compiler, tmp_path / n) for n in ("wt1", "wt2"))
+    assert first == second, (
+        f"{compiler}: emitted IR differs between two checkouts of one source\n"
+        + "".join(line + "\n" for line in difflib.unified_diff(
+            first.splitlines(), second.splitlines(), "wt1/a.ll", "wt2/a.ll", n=2)))
+
+
+def test_module_stem_is_relative_to_its_checkout(tmp_path):
+    """AGAST #5187: a module's `.ll`/`.o` stem -- which clang records in the
+    object's STT_FILE -- is checkout-relative, so `cas.py get-or-build` and
+    `build.py` name one module's object alike in two worktrees and the store
+    holds one object per key."""
+    sys.path.insert(0, str(RITZ_ROOT))
+    import build_pipeline
+
+    for name in ("wt1", "wt2"):
+        _worktree(tmp_path / name, TEST_FILE)
+        (tmp_path / name / ".git").write_text("gitdir: /nowhere\n")
+    stems = [build_pipeline.module_stem(tmp_path / n / "lib" / "a.ritz")
+             for n in ("wt1", "wt2")]
+    assert stems[0] == stems[1], stems
+    assert stems[0].startswith("a_")
 
 
 # AGAST #5211: the builder image compiles at `/src`, a `git archive` with no

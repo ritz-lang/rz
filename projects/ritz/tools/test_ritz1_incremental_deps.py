@@ -207,13 +207,17 @@ def test_ritz0_change_rebuilds_every_module(tree: Path) -> None:
     # AGAST #4926: a .ll depended on its .ritz alone, so after a ritz0 fix an
     # incremental build linked the modules the old ritz0 compiled, bug
     # included.  ritz0's fingerprint (RITZ0_ID) is a prerequisite of each.
+    # AGAST #5187: the ritzlib rules were missed -- their .o came from the
+    # CAS keyed on ritz0, but make never asked it again, so those objects
+    # stayed as the old ritz0 compiled them.  The stamp is their prerequisite
+    # too now.
     (tree / "fake_ritz0.id").write_text("ritz0-v2\n")
     compiled = set(_make(tree))
     every = {p.name for p in (tree / "ritz1" / "src").glob("*.ritz")}
     missing = every - compiled
     assert not missing, f"compiled by the old ritz0: {sorted(missing)}"
-    # ritzlib's objects come from the CAS, keyed on ritz0 already.
-    assert not any(c.startswith("ritzlib/") for c in compiled)
+    assert any(c.startswith("ritzlib/") for c in compiled), \
+        "the ritzlib objects were not re-obtained from the CAS after a ritz0 change"
     # The same fingerprint again is a no-op: the stamp is rewritten only
     # when it changes.
     assert _make(tree) == []

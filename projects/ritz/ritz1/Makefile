@@ -247,42 +247,45 @@ $(BUILD_DIR)/%.o: $(BUILD_DIR)/%.ll
 # ritzlib module, across every worktree on the machine.  It used to be its own
 # ritz0 + `clang -c -O2` pair per worktree, a key nothing else could hit.
 # The .d still lists the transitive imports, so an edit re-runs the shim
-# (whose key covers the closure anyway).
+# (whose key covers the closure anyway).  $(RITZ0_STAMP) is a prerequisite
+# too (AGAST #5187): the key already covers ritz0's codegen, but with no
+# dependency on the stamp an incremental build never asked the store again
+# and linked ritzlib objects the pre-edit ritz0 had compiled.
 CAS_OBJ = python3 ../cas.py get-or-build
 
-$(BUILD_DIR)/ritzlib_%.o: $(RITZLIB_DIR)/%.ritz | $(BUILD_DIR)
+$(BUILD_DIR)/ritzlib_%.o: $(RITZLIB_DIR)/%.ritz $(RITZ0_STAMP) | $(BUILD_DIR)
 	@echo "ritzlib/$*.ritz → $@ (artifact store)"
 	@$(MKDEPS) $< $@ > $(BUILD_DIR)/ritzlib_$*.d.tmp && mv $(BUILD_DIR)/ritzlib_$*.d.tmp $(BUILD_DIR)/ritzlib_$*.d
 	$(CAS_OBJ) $< $@
 
 # Nested ritzlib modules (ritzlib/os/env.ritz -> ritzlib_os_env).  Explicit
 # rules beat the ritzlib_% pattern above, which would look for os_env.ritz.
-$(BUILD_DIR)/ritzlib_os_env.o: $(RITZLIB_DIR)/os/env.ritz | $(BUILD_DIR)
+$(BUILD_DIR)/ritzlib_os_env.o: $(RITZLIB_DIR)/os/env.ritz $(RITZ0_STAMP) | $(BUILD_DIR)
 	@echo "ritzlib/os/env.ritz → $@ (artifact store)"
 	@$(MKDEPS) $< $@ > $(BUILD_DIR)/ritzlib_os_env.d.tmp && mv $(BUILD_DIR)/ritzlib_os_env.d.tmp $(BUILD_DIR)/ritzlib_os_env.d
 	$(CAS_OBJ) $< $@
 
-$(BUILD_DIR)/ritzlib_fmt_digits.o: $(RITZLIB_DIR)/fmt/digits.ritz | $(BUILD_DIR)
+$(BUILD_DIR)/ritzlib_fmt_digits.o: $(RITZLIB_DIR)/fmt/digits.ritz $(RITZ0_STAMP) | $(BUILD_DIR)
 	@echo "ritzlib/fmt/digits.ritz → $@ (artifact store)"
 	@$(MKDEPS) $< $@ > $(BUILD_DIR)/ritzlib_fmt_digits.d.tmp && mv $(BUILD_DIR)/ritzlib_fmt_digits.d.tmp $(BUILD_DIR)/ritzlib_fmt_digits.d
 	$(CAS_OBJ) $< $@
 
-$(BUILD_DIR)/ritzlib_fmt_display.o: $(RITZLIB_DIR)/fmt/display.ritz | $(BUILD_DIR)
+$(BUILD_DIR)/ritzlib_fmt_display.o: $(RITZLIB_DIR)/fmt/display.ritz $(RITZ0_STAMP) | $(BUILD_DIR)
 	@echo "ritzlib/fmt/display.ritz → $@ (artifact store)"
 	@$(MKDEPS) $< $@ > $(BUILD_DIR)/ritzlib_fmt_display.d.tmp && mv $(BUILD_DIR)/ritzlib_fmt_display.d.tmp $(BUILD_DIR)/ritzlib_fmt_display.d
 	$(CAS_OBJ) $< $@
 
-$(BUILD_DIR)/ritzlib_fmt_impls.o: $(RITZLIB_DIR)/fmt/impls.ritz | $(BUILD_DIR)
+$(BUILD_DIR)/ritzlib_fmt_impls.o: $(RITZLIB_DIR)/fmt/impls.ritz $(RITZ0_STAMP) | $(BUILD_DIR)
 	@echo "ritzlib/fmt/impls.ritz → $@ (artifact store)"
 	@$(MKDEPS) $< $@ > $(BUILD_DIR)/ritzlib_fmt_impls.d.tmp && mv $(BUILD_DIR)/ritzlib_fmt_impls.d.tmp $(BUILD_DIR)/ritzlib_fmt_impls.d
 	$(CAS_OBJ) $< $@
 
-$(BUILD_DIR)/ritzlib_fmt_writer.o: $(RITZLIB_DIR)/fmt/writer.ritz | $(BUILD_DIR)
+$(BUILD_DIR)/ritzlib_fmt_writer.o: $(RITZLIB_DIR)/fmt/writer.ritz $(RITZ0_STAMP) | $(BUILD_DIR)
 	@echo "ritzlib/fmt/writer.ritz → $@ (artifact store)"
 	@$(MKDEPS) $< $@ > $(BUILD_DIR)/ritzlib_fmt_writer.d.tmp && mv $(BUILD_DIR)/ritzlib_fmt_writer.d.tmp $(BUILD_DIR)/ritzlib_fmt_writer.d
 	$(CAS_OBJ) $< $@
 
-$(BUILD_DIR)/ritzlib_fmt_spec.o: $(RITZLIB_DIR)/fmt/spec.ritz | $(BUILD_DIR)
+$(BUILD_DIR)/ritzlib_fmt_spec.o: $(RITZLIB_DIR)/fmt/spec.ritz $(RITZ0_STAMP) | $(BUILD_DIR)
 	@echo "ritzlib/fmt/spec.ritz → $@ (artifact store)"
 	@$(MKDEPS) $< $@ > $(BUILD_DIR)/ritzlib_fmt_spec.d.tmp && mv $(BUILD_DIR)/ritzlib_fmt_spec.d.tmp $(BUILD_DIR)/ritzlib_fmt_spec.d
 	$(CAS_OBJ) $< $@
