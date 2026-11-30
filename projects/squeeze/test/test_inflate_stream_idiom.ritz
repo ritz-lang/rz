@@ -1,0 +1,629 @@
+# test/test_inflate_stream_idiom.ritz - Incremental inflate API tests
+#
+# Feeds gzip, zlib and raw deflate vectors from Python's gzip/zlib modules in
+# odd chunk sizes, and checks each status and error the API can report.
+
+import ritzlib.sys
+import ritzlib.io
+import ritzlib.span { span_from_strview }
+import ritzlib.strview { StrView }
+
+import lib.inflate_stream_idiom
+
+
+[[test_helper]]
+fn expect_bytes(got: [u8], want: [u8])
+    assert got.len == want.len, "decoded length"
+    for i in 0..want.len
+        assert got.get(i) == want.get(i), "decoded byte"
+
+
+[[test_helper]]
+fn is_done(s: InflateStatus) -> bool
+    match s
+        InflateStatus.Done => true
+        _ => false
+
+
+[[test_helper]]
+fn is_need_input(s: InflateStatus) -> bool
+    match s
+        InflateStatus.NeedInput => true
+        _ => false
+
+
+[[test_helper]]
+fn is_need_output(s: InflateStatus) -> bool
+    match s
+        InflateStatus.NeedOutput => true
+        _ => false
+
+
+[[test_helper]]
+fn is_bad_header(e: InflateError) -> bool
+    match e
+        InflateError.BadHeader => true
+        _ => false
+
+
+[[test_helper]]
+fn is_dictionary_unsupported(e: InflateError) -> bool
+    match e
+        InflateError.DictionaryUnsupported => true
+        _ => false
+
+
+[[test_helper]]
+fn is_bad_checksum(e: InflateError) -> bool
+    match e
+        InflateError.BadChecksum => true
+        _ => false
+
+
+[[test_helper]]
+fn is_truncated(e: InflateError) -> bool
+    match e
+        InflateError.Truncated => true
+        _ => false
+
+
+[[test_helper]]
+fn is_output_limit(e: InflateError) -> bool
+    match e
+        InflateError.OutputLimitExceeded => true
+        _ => false
+
+
+[[test_helper]]
+fn is_input_limit(e: InflateError) -> bool
+    match e
+        InflateError.InputLimitExceeded => true
+        _ => false
+
+
+[[test_helper]]
+fn is_window_limit(e: InflateError) -> bool
+    match e
+        InflateError.WindowLimitExceeded => true
+        _ => false
+
+
+[[test_helper]]
+fn is_invalid_block(e: InflateError) -> bool
+    match e
+        InflateError.InvalidBlock => true
+        _ => false
+
+
+[[test_helper]]
+fn is_invalid_distance(e: InflateError) -> bool
+    match e
+        InflateError.InvalidDistance => true
+        _ => false
+
+
+[[test_helper]]
+fn is_closed(e: InflateError) -> bool
+    match e
+        InflateError.Closed => true
+        _ => false
+
+
+[[test_helper]]
+fn describe_error(e: InflateError) -> StrView
+    e.describe()
+
+
+# Push `src` into `inf` in chunks of `chunk` bytes, failing the test if a
+# chunk is refused.
+[[test_helper]]
+fn push_all(inf: @&Inflater, src: [u8], chunk: i64)
+    var pos: i64 = 0
+    while pos < src.len
+        var end: i64 = pos + chunk
+        if end > src.len
+            end = src.len
+        match inf.push(src.slice(pos, end))
+            Ok(_) => pass
+            Err(_) =>
+                assert false, "each chunk is accepted"
+        pos = end
+
+
+# A stream that decodes to "hello".
+const GZIP_HELLO: [25]u8 = [
+    0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff,
+    0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00,
+    0x86, 0xa6, 0x10, 0x36, 0x05, 0x00, 0x00, 0x00
+]
+
+# An empty gzip member: header, empty deflate block, zero trailer.
+const GZIP_EMPTY: [20]u8 = [
+    0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03,
+    0x03, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+]
+
+# 65536 zero bytes compressed by Python: 96 bytes in, 64 KiB out.
+const GZIP_BOMB: [96]u8 = [
+    0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff,
+    0xed, 0xc1, 0x01, 0x01, 0x00, 0x00, 0x00, 0x80, 0x90, 0xfe,
+    0xaf, 0xee, 0x08, 0x0a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x6a, 0xeb, 0x8e,
+    0x97, 0xd7, 0x00, 0x00, 0x01, 0x00
+]
+
+const ZLIB_HELLO: [13]u8 = [
+    0x78, 0x9c, 0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00,
+    0x06, 0x2c, 0x02, 0x15
+]
+
+# A zlib header whose CINFO declares a 32 KiB window, with garbage after it.
+const ZLIB_WIDE_WINDOW: [8]u8 = [0x78, 0x9c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+
+# CINFO = 15 declares an 8 MiB window, which deflate does not define.
+const ZLIB_IMPOSSIBLE_WINDOW: [8]u8 = [0xf8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+
+# FDICT is set; the FCHECK still makes the header valid.
+const ZLIB_FDICT: [8]u8 = [0x78, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+
+const RAW_HELLO: [7]u8 = [0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00]
+
+const RAW_TEXT: [44]u8 = [
+    0x0b, 0xc9, 0x48, 0x55, 0x28, 0x2c, 0xcd, 0x4c, 0xce, 0x56,
+    0x48, 0x2a, 0xca, 0x2f, 0xcf, 0x53, 0x48, 0xcb, 0xaf, 0x50,
+    0xc8, 0x2a, 0xcd, 0x2d, 0x28, 0x56, 0xc8, 0x2f, 0x4b, 0x2d,
+    0x52, 0x28, 0x01, 0x4a, 0xe7, 0x24, 0x56, 0x55, 0x2a, 0xa4,
+    0xe4, 0xa7, 0x03, 0x00
+]
+
+# BFINAL = 1, BTYPE = 11 (reserved).
+const RAW_RESERVED: [1]u8 = [0x07]
+
+# A fixed-Huffman block whose first symbol is a length, so the distance is a
+# back-reference into an empty output.
+const RAW_BAD_DISTANCE: [2]u8 = [0x03, 0x02]
+
+# A stored block that declares five bytes and carries two.
+const RAW_TRUNCATED_STORED: [7]u8 = [0x01, 0x05, 0x00, 0xfa, 0xff, 'h', 'e']
+
+
+[[test]]
+fn test_error_describe_is_non_empty() -> i32
+    assert describe_error(InflateError.BadHeader).len > 0, "BadHeader"
+    assert describe_error(InflateError.DictionaryUnsupported).len > 0, "DictionaryUnsupported"
+    assert describe_error(InflateError.BadChecksum).len > 0, "BadChecksum"
+    assert describe_error(InflateError.Truncated).len > 0, "Truncated"
+    assert describe_error(InflateError.OutputLimitExceeded).len > 0, "OutputLimitExceeded"
+    assert describe_error(InflateError.InputLimitExceeded).len > 0, "InputLimitExceeded"
+    assert describe_error(InflateError.WindowLimitExceeded).len > 0, "WindowLimitExceeded"
+    assert describe_error(InflateError.InvalidBlock).len > 0, "InvalidBlock"
+    assert describe_error(InflateError.InvalidDistance).len > 0, "InvalidDistance"
+    assert describe_error(InflateError.OutOfMemory).len > 0, "OutOfMemory"
+    assert describe_error(InflateError.Closed).len > 0, "Closed"
+    assert DEFAULT_INPUT_LIMIT > 0, "default input limit"
+    assert DEFAULT_OUTPUT_LIMIT > 0, "default output limit"
+    0
+
+
+# ============================================================================
+# Decoding in odd chunks
+# ============================================================================
+
+[[test]]
+fn test_gzip_member_one_byte_at_a_time() -> i32
+    var inf: Inflater = Inflater.new(InflateKind.Gzip)
+    let src: [u8] = @GZIP_HELLO
+    push_all(@&inf, src, 1)
+
+    var out: [64]u8
+    match inf.pull(@out)
+        Ok(s) =>
+            assert is_need_input(s), "pull before finish needs input"
+        Err(_) =>
+            assert false, "no error before finish"
+
+    match inf.finish()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the member is whole"
+    match inf.pull(@out)
+        Ok(s) =>
+            assert is_done(s), "the member decodes"
+            assert inf.output_len() == 5, "five bytes"
+            let got: [u8] = @out
+            expect_bytes(got.slice(0, 5), span_from_strview("hello"))
+        Err(_) =>
+            assert false, "the member decodes"
+    0
+
+
+[[test]]
+fn test_gzip_empty_member_decodes_to_nothing() -> i32
+    var inf: Inflater = Inflater.new(InflateKind.Gzip)
+    push_all(@&inf, @GZIP_EMPTY, 1)
+    match inf.finish()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the empty member is whole"
+    var out: [16]u8
+    match inf.pull(@out)
+        Ok(s) =>
+            assert is_done(s), "the empty member decodes"
+            assert inf.output_len() == 0, "no output"
+        Err(_) =>
+            assert false, "the empty member decodes"
+    0
+
+
+[[test]]
+fn test_zlib_stream_in_odd_chunks() -> i32
+    var inf: Inflater = Inflater.new(InflateKind.Zlib)
+    push_all(@&inf, @ZLIB_HELLO, 3)
+    match inf.finish()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the stream is whole"
+    var out: [64]u8
+    match inf.pull(@out)
+        Ok(s) =>
+            assert is_done(s), "the stream decodes"
+            let got: [u8] = @out
+            expect_bytes(got.slice(0, 5), span_from_strview("hello"))
+        Err(_) =>
+            assert false, "the stream decodes"
+    0
+
+
+[[test]]
+fn test_raw_deflate_in_odd_chunks() -> i32
+    var inf: Inflater = Inflater.new(InflateKind.Raw)
+    push_all(@&inf, @RAW_TEXT, 5)
+    match inf.finish()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the stream is whole"
+    var out: [64]u8
+    match inf.pull(@out)
+        Ok(s) =>
+            assert is_done(s), "the stream decodes"
+            let got: [u8] = @out
+            let want: [u8] = span_from_strview("The quick brown fox jumps over the lazy dog")
+            expect_bytes(got.slice(0, 43), want)
+        Err(_) =>
+            assert false, "the stream decodes"
+    0
+
+
+# ============================================================================
+# Output bounds
+# ============================================================================
+
+[[test]]
+fn test_small_pull_buffer_asks_for_more_output() -> i32
+    var inf: Inflater = Inflater.new(InflateKind.Gzip)
+    push_all(@&inf, @GZIP_BOMB, 32)
+    match inf.finish()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the bomb's input is whole"
+
+    var small: [256]u8
+    match inf.pull(@small)
+        Ok(s) =>
+            assert is_need_output(s), "256 bytes is too small for 64 KiB"
+        Err(_) =>
+            assert false, "a small buffer is not an error"
+
+    var big: [65536]u8
+    match inf.pull(@big)
+        Ok(s) =>
+            assert is_done(s), "the whole expansion fits"
+            assert inf.output_len() == 65536, "64 KiB"
+        Err(_) =>
+            assert false, "the whole expansion fits"
+    0
+
+
+[[test]]
+fn test_output_limit_stops_a_bomb() -> i32
+    var inf: Inflater = match InflateLimits.bounded(4096, 1024, MAX_WINDOW)
+        Ok(limits) => Inflater.with_limits(InflateKind.Gzip, @limits)
+        Err(_) => return 1
+    push_all(@&inf, @GZIP_BOMB, 96)
+    match inf.finish()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the bomb's input is whole"
+    var out: [1024]u8
+    match inf.pull(@out)
+        Ok(_) =>
+            assert false, "a 64 KiB expansion must not pass a 1 KiB limit"
+        Err(e) =>
+            assert is_output_limit(e), "a bomb is OutputLimitExceeded"
+    0
+
+
+# ============================================================================
+# Refusals
+# ============================================================================
+
+[[test]]
+fn test_push_past_input_limit_is_refused() -> i32
+    var inf: Inflater = match InflateLimits.bounded(8, 1024, MAX_WINDOW)
+        Ok(limits) => Inflater.with_limits(InflateKind.Raw, @limits)
+        Err(_) => return 1
+    let chunk: [9]u8 = [0; 9]
+    match inf.push(@chunk)
+        Ok(_) =>
+            assert false, "nine bytes over an eight-byte limit is refused"
+        Err(e) =>
+            assert is_input_limit(e), "InputLimitExceeded"
+    0
+
+
+[[test]]
+fn test_non_positive_limits_are_refused() -> i32
+    match InflateLimits.bounded(-1, 1024, MAX_WINDOW)
+        Ok(_) =>
+            assert false, "a negative input limit is invalid"
+        Err(e) =>
+            assert is_input_limit(e), "the input limit"
+    match InflateLimits.bounded(1024, 0, MAX_WINDOW)
+        Ok(_) =>
+            assert false, "a zero output limit is invalid"
+        Err(e) =>
+            assert is_output_limit(e), "the output limit"
+    match InflateLimits.bounded(1024, 1024, MAX_WINDOW + 1)
+        Ok(_) =>
+            assert false, "a window past 32 KiB is invalid"
+        Err(e) =>
+            assert is_window_limit(e), "the window limit"
+    0
+
+
+[[test]]
+fn test_standard_limits_are_usable() -> i32
+    let limits: InflateLimits = InflateLimits.standard()
+    var inf: Inflater = Inflater.with_limits(InflateKind.Raw, @limits)
+    let chunk: [1]u8 = [0x07]
+    match inf.push(@chunk)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the standard input limit accepts one byte"
+    0
+
+
+[[test]]
+fn test_push_after_finish_is_refused() -> i32
+    var inf: Inflater = Inflater.new(InflateKind.Gzip)
+    push_all(@&inf, @GZIP_EMPTY, 20)
+    match inf.finish()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the member is whole"
+    let extra: [1]u8 = [0]
+    match inf.push(@extra)
+        Ok(_) =>
+            assert false, "no input follows finish"
+        Err(e) =>
+            assert is_closed(e), "Closed"
+    0
+
+
+[[test]]
+fn test_zlib_declared_window_past_limit_is_refused() -> i32
+    var inf: Inflater = match InflateLimits.bounded(4096, 4096, 4096)
+        Ok(limits) => Inflater.with_limits(InflateKind.Zlib, @limits)
+        Err(_) => return 1
+    push_all(@&inf, @ZLIB_WIDE_WINDOW, 8)
+    match inf.finish()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the header is present"
+    var out: [64]u8
+    match inf.pull(@out)
+        Ok(_) =>
+            assert false, "a 32 KiB window is over a 4 KiB limit"
+        Err(e) =>
+            assert is_window_limit(e), "WindowLimitExceeded"
+    0
+
+
+[[test]]
+fn test_zlib_impossible_window_is_a_bad_header() -> i32
+    var inf: Inflater = Inflater.new(InflateKind.Zlib)
+    push_all(@&inf, @ZLIB_IMPOSSIBLE_WINDOW, 8)
+    match inf.finish()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the header is present"
+    var out: [64]u8
+    match inf.pull(@out)
+        Ok(_) =>
+            assert false, "CINFO above 7 is not deflate"
+        Err(e) =>
+            assert is_bad_header(e), "BadHeader"
+    0
+
+
+[[test]]
+fn test_zlib_preset_dictionary_is_named() -> i32
+    var inf: Inflater = Inflater.new(InflateKind.Zlib)
+    push_all(@&inf, @ZLIB_FDICT, 8)
+    match inf.finish()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the header is present"
+    var out: [64]u8
+    match inf.pull(@out)
+        Ok(_) =>
+            assert false, "a preset dictionary is not supported"
+        Err(e) =>
+            assert is_dictionary_unsupported(e), "DictionaryUnsupported"
+    0
+
+
+[[test]]
+fn test_gzip_bad_magic_is_a_bad_header() -> i32
+    var bad: [25]u8
+    for i in 0..25
+        bad[i] = GZIP_HELLO[i]
+    bad[1] = 0x8a
+    var inf: Inflater = Inflater.new(InflateKind.Gzip)
+    push_all(@&inf, @bad, 25)
+    match inf.finish()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the buffer is long enough"
+    var out: [64]u8
+    match inf.pull(@out)
+        Ok(_) =>
+            assert false, "bad magic must fail"
+        Err(e) =>
+            assert is_bad_header(e), "BadHeader"
+    0
+
+
+# ============================================================================
+# Truncation and corruption
+# ============================================================================
+
+[[test]]
+fn test_finish_detects_a_stream_short_of_its_container() -> i32
+    var inf: Inflater = Inflater.new(InflateKind.Gzip)
+    let src: [u8] = @GZIP_HELLO
+    push_all(@&inf, src.slice(0, 10), 10)
+    match inf.finish()
+        Ok(_) =>
+            assert false, "a header alone is not a member"
+        Err(e) =>
+            assert is_truncated(e), "Truncated"
+    0
+
+
+[[test]]
+fn test_finish_refuses_an_empty_raw_stream() -> i32
+    var inf: Inflater = Inflater.new(InflateKind.Raw)
+    match inf.finish()
+        Ok(_) =>
+            assert false, "an empty raw stream has no final block"
+        Err(e) =>
+            assert is_truncated(e), "Truncated"
+    0
+
+
+[[test]]
+fn test_pull_detects_a_stream_cut_mid_deflate() -> i32
+    var inf: Inflater = Inflater.new(InflateKind.Gzip)
+    let src: [u8] = @GZIP_HELLO
+    push_all(@&inf, src.slice(0, 20), 7)
+    match inf.finish()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "20 bytes pass the container minimum"
+    var out: [64]u8
+    match inf.pull(@out)
+        Ok(_) =>
+            assert false, "a payload cut mid-symbol must fail"
+        Err(e) =>
+            assert is_truncated(e) or is_invalid_block(e), "a cut stream is an error"
+    0
+
+
+[[test]]
+fn test_pull_detects_a_truncated_stored_block() -> i32
+    var inf: Inflater = Inflater.new(InflateKind.Raw)
+    push_all(@&inf, @RAW_TRUNCATED_STORED, 7)
+    match inf.finish()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "seven bytes pass the one-byte minimum"
+    var out: [64]u8
+    match inf.pull(@out)
+        Ok(_) =>
+            assert false, "a stored block short of its LEN must fail"
+        Err(e) =>
+            assert is_truncated(e), "Truncated"
+    0
+
+
+[[test]]
+fn test_gzip_bad_crc_is_a_bad_checksum() -> i32
+    var bad: [25]u8
+    for i in 0..25
+        bad[i] = GZIP_HELLO[i]
+    bad[17] = 0xff
+    var inf: Inflater = Inflater.new(InflateKind.Gzip)
+    push_all(@&inf, @bad, 25)
+    match inf.finish()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the member is whole"
+    var out: [64]u8
+    match inf.pull(@out)
+        Ok(_) =>
+            assert false, "a wrong CRC must fail"
+        Err(e) =>
+            assert is_bad_checksum(e), "BadChecksum"
+    0
+
+
+[[test]]
+fn test_zlib_bad_adler_is_a_bad_checksum() -> i32
+    var bad: [13]u8
+    for i in 0..13
+        bad[i] = ZLIB_HELLO[i]
+    bad[9] = 0xff
+    var inf: Inflater = Inflater.new(InflateKind.Zlib)
+    push_all(@&inf, @bad, 13)
+    match inf.finish()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the stream is whole"
+    var out: [64]u8
+    match inf.pull(@out)
+        Ok(_) =>
+            assert false, "a wrong Adler-32 must fail"
+        Err(e) =>
+            assert is_bad_checksum(e), "BadChecksum"
+    0
+
+
+[[test]]
+fn test_raw_reserved_block_is_an_invalid_block() -> i32
+    var inf: Inflater = Inflater.new(InflateKind.Raw)
+    push_all(@&inf, @RAW_RESERVED, 1)
+    match inf.finish()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "one byte is a whole block header"
+    var out: [64]u8
+    match inf.pull(@out)
+        Ok(_) =>
+            assert false, "a reserved block is invalid"
+        Err(e) =>
+            assert is_invalid_block(e), "InvalidBlock"
+    0
+
+
+[[test]]
+fn test_raw_back_reference_before_output_is_an_invalid_distance() -> i32
+    var inf: Inflater = Inflater.new(InflateKind.Raw)
+    push_all(@&inf, @RAW_BAD_DISTANCE, 2)
+    match inf.finish()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "two bytes hold the block"
+    var out: [64]u8
+    match inf.pull(@out)
+        Ok(_) =>
+            assert false, "a back-reference with nothing behind it is invalid"
+        Err(e) =>
+            assert is_invalid_distance(e), "InvalidDistance"
+    0
