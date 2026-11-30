@@ -421,20 +421,44 @@ fn main()
 
 ### Send and Sync
 
-Types are implicitly `Send` (can cross task/thread boundaries) and `Sync` (can be shared) unless they contain:
-
-- Raw pointers
-- Interior mutability without synchronization
-- Thread-local state
+`Send` and `Sync` are compiler-known marker traits (AGAST #5280). `Send` says
+a value may move across a thread boundary; `Sync` says it may be shared
+across one. Both are **opt-in**: Ritz has no `unsafe`, so an implementation
+is a promise the type's module makes, not one the compiler infers from the
+type's fields.
 
 ```ritz
-# Explicitly mark as not thread-safe
-struct NotSync
-  local_cache: *mut u8
+struct Job
+    n: i64
 
-# Arc requires T: Send + Sync
-let shared = Arc.new(data)  # only compiles if data is Send + Sync
+impl Send for Job     # may move to another thread
+impl Sync for Job     # may be shared across threads
 ```
+
+The scalar types implement both without an implementation. A generic impl
+carries its own bounds, so a container is only as thread-safe as its
+contents:
+
+```ritz
+struct Boxed<T>
+    value: T
+
+impl<T: Send> Send for Boxed<T>
+impl<T: Sync> Sync for Boxed<T>
+```
+
+A boundary declares the marker it needs. This is the shape the future
+`thread.spawn` will have; `Arc<T>` will require `T: Send + Sync`:
+
+```ritz
+fn transfer<T: Send>(x: T) -> T
+    x
+```
+
+`Rc<T>` and `Weak<T>` implement neither, because their counts are plain
+`i64`: passing one to a `T: Send` boundary is a compile error. A type opts
+out simply by not writing the impl; an `impl` must live in the module that
+declares its type (§12.2), so another module cannot opt it back in.
 
 ## Syscall Layer
 

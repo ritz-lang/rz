@@ -5266,6 +5266,11 @@ A bound naming no trait is an error at the bound, used or not: "unknown trait
 found: that happens after substitution (§11.4), so `a.area()` on an unbounded
 `T` compiles too, and fails at an instance whose type has no `area` (LARB R55).
 
+`Send` and `Sync` are marker traits the compiler knows without a declaration
+(§12.1). A type opts into one with a body-less impl; the scalar types
+implement both already. A boundary that requires `T: Send` therefore refuses
+`Rc<T>` and `Weak<T>`, which implement neither (AGAST #5280).
+
 ---
 
 ## 12. Traits
@@ -5278,6 +5283,31 @@ trait Printable
 
 trait Drop
     fn drop(self: @&Self)
+```
+
+A trait with no methods is a *marker*: it names a capability rather than
+methods. `Send` and `Sync` are compiler-known markers: `Send` says a value may
+move across a thread boundary, `Sync` says it may be shared across one. A type
+opts in with a body-less impl, and the scalar types are both without one:
+
+```ritz
+struct Job
+    n: i64
+
+impl Send for Job
+impl Sync for Job
+```
+
+The claim is the type's module's to make; the compiler does not inspect the
+fields. A generic impl states the bounds it needs, so a container is as
+thread-safe as its contents:
+
+```ritz
+struct Boxed<T>
+    value: T
+
+impl<T: Send> Send for Boxed<T>
+impl<T: Sync> Sync for Boxed<T>
 ```
 
 ### 12.2 Implementation
