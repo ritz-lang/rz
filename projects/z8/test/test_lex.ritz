@@ -1,0 +1,599 @@
+# test_lex: z8's source lexer.
+#
+# The committed corpus under test/lexer/ is the oracle: each case's .tokens is
+# the stream a parser-context driver gets from the lexer, calling rescan_regex
+# where an expression begins and rescan_template where an RBrace continues a
+# substitution. The unit tests below pin the pieces the corpus cannot show:
+# the named errors and their spans, the terminator and BOM handling, the caps,
+# and that Slash/RBrace come out unguessed.
+
+import ritzlib.diff { split_lines }
+import ritzlib.fs { list_dir, path_join, read_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import lib.lex {
+    Lexer, LexError, LexErrorKind, lexer_new,
+    MAX_REGEX_LEN, MAX_TEMPLATE_NEST
+}
+import lib.token { Token, TokenKind, token_kind_from_name }
+
+const CORPUS_DIR: StrView = "test/lexer"
+const TOKENS_SUFFIX: StrView = ".tokens"
+
+# One open delimiter in the driver's stand-in for the parser's context.
+enum Frame
+    Brace
+    Paren
+    Bracket
+    Substitution
+
+# One line of a .tokens file, decoded.
+struct Expected
+    kind: TokenKind
+    line: i64
+    column: i64
+    text: StrView
+    newline_before: bool
+
+[[test_helper]]
+fn read_text(path: StrView) -> String
+    match read_file(path)
+        Ok(text) => text
+        Err(_) =>
+            print("cannot read {path}\n")
+            assert false, "a corpus file is readable"
+            string_new()
+
+[[test_helper]]
+fn kind_named(name: StrView) -> TokenKind
+    match token_kind_from_name(name)
+        Some(k) => k
+        None =>
+            print("the corpus uses the unknown kind `{name}`\n")
+            assert false, "every corpus kind is a TokenKind"
+            TokenKind.Eof
+
+[[test_helper]]
+fn number_field(text: StrView, what: StrView) -> i64
+    match text.parse_i64()
+        Some(n) => n
+        None =>
+            print("corpus {what} is not a number: `{text}`\n")
+            assert false, "a corpus position is a number"
+            0
+
+[[test_helper]]
+fn parse_expected(line: StrView) -> Option<Expected>
+    let first = match line.split_once('\t')
+        Some(pair) => pair
+        None => return None
+    let second = match first.after.split_once('\t')
+        Some(pair) => pair
+        None => return None
+    let third = match second.after.split_once('\t')
+        Some(pair) => pair
+        None => return None
+    let position = match second.before.split_once(':')
+        Some(pair) => pair
+        None => return None
+    let kind: TokenKind = kind_named(first.before)
+    let at_line: i64 = number_field(position.before, "line")
+    let column: i64 = number_field(position.after, "column")
+    let newline_before: bool = third.after.eq("1")
+    assert newline_before or third.after.eq("0"), "nl is 0 or 1"
+    Some(Expected {
+        kind: kind,
+        line: at_line,
+        column: column,
+        text: third.before,
+        newline_before: newline_before
+    })
+
+# True when `escaped` decodes to exactly `actual`. The corpus escapes `\`,
+# tab, CR and LF; every other byte, UTF-8 included, is itself.
+[[test_helper]]
+fn escaped_eq(escaped: StrView, actual: StrView) -> bool
+    var si: i64 = 0
+    var ei: i64 = 0
+    while ei < escaped.len
+        var want: u8 = escaped.get(ei)
+        ei += 1
+        if want == '\\'
+            if ei >= escaped.len
+                return false
+            let code: u8 = escaped.get(ei)
+            ei += 1
+            match code
+                'n' => want = '\n'
+                'r' => want = '\r'
+                't' => want = '\t'
+                '\\' => want = '\\'
+                _ => return false
+        if si >= actual.len or actual.get(si) != want
+            return false
+        si += 1
+    si == actual.len
+
+# The kinds after which a `/` is division: an expression has just ended.
+fn ends_expression(kind: TokenKind) -> bool
+    match kind
+        TokenKind.Identifier | TokenKind.PrivateIdentifier => true
+        TokenKind.Number | TokenKind.BigInt | TokenKind.String => true
+        TokenKind.Regex | TokenKind.NoSubstitutionTemplate => true
+        TokenKind.TemplateTail => true
+        TokenKind.This | TokenKind.True | TokenKind.False | TokenKind.Null => true
+        TokenKind.Super | TokenKind.RBracket => true
+        TokenKind.Inc | TokenKind.Dec => true
+        _ => false
+
+# True for the keywords whose `( … )` a statement may follow, so a `/` after
+# its `)` starts a regex.
+fn is_control_keyword(kind: TokenKind) -> bool
+    match kind
+        TokenKind.If | TokenKind.For | TokenKind.While | TokenKind.With => true
+        _ => false
+
+[[test_helper]]
+fn next_or_fail(lex: @&Lexer) -> Token
+    match lex.next()
+        Ok(t) => t
+        Err(e) =>
+            print("unexpected lex error: {e.message()} at {e.line}:{e.column}\n")
+            assert false, "the source is lexable"
+            Token.new(TokenKind.Eof, "", 0, 0, 0, false)
+
+[[test_helper]]
+fn rescan_regex_or_fail(lex: @&Lexer, slash: Token) -> Token
+    match lex.rescan_regex(slash)
+        Ok(t) => t
+        Err(e) =>
+            print("unexpected regex error: {e.message()} at {e.line}:{e.column}\n")
+            assert false, "the regex literal is well formed"
+            Token.new(TokenKind.Eof, "", 0, 0, 0, false)
+
+[[test_helper]]
+fn rescan_template_or_fail(lex: @&Lexer, rbrace: Token) -> Token
+    match lex.rescan_template(rbrace)
+        Ok(t) => t
+        Err(e) =>
+            print("unexpected template error: {e.message()} at {e.line}:{e.column}\n")
+            assert false, "the template chunk is well formed"
+            Token.new(TokenKind.Eof, "", 0, 0, 0, false)
+
+[[test_helper]]
+fn token_n(src: StrView, n: i64) -> Token
+    var lex: Lexer = lexer_new(src)
+    var tok: Token = Token.new(TokenKind.Eof, "", 0, 0, 0, false)
+    var i: i64 = 0
+    while i <= n
+        tok = next_or_fail(@&lex)
+        i += 1
+    tok
+
+[[test_helper]]
+fn first_error(src: StrView) -> LexError
+    var lex: Lexer = lexer_new(src)
+    match lex.next()
+        Ok(t) =>
+            print("lexed {t.kind.name()} where an error was expected\n")
+            assert false, "the source is malformed"
+            LexError {
+                kind: LexErrorKind.UnexpectedCharacter,
+                start: 0, end: 0, line: 0, column: 0
+            }
+        Err(e) => e
+
+[[test_helper]]
+fn rescan_regex_error(src: StrView, n: i64) -> LexError
+    var lex: Lexer = lexer_new(src)
+    var tok: Token = Token.new(TokenKind.Eof, "", 0, 0, 0, false)
+    var i: i64 = 0
+    while i <= n
+        tok = next_or_fail(@&lex)
+        i += 1
+    match lex.rescan_regex(tok)
+        Ok(t) =>
+            print("rescanned a {t.kind.name()} where an error was expected\n")
+            assert false, "the regex literal is malformed"
+            LexError {
+                kind: LexErrorKind.UnexpectedCharacter,
+                start: 0, end: 0, line: 0, column: 0
+            }
+        Err(e) => e
+
+[[test_helper]]
+fn rescan_template_error(src: StrView, n: i64) -> LexError
+    var lex: Lexer = lexer_new(src)
+    var tok: Token = Token.new(TokenKind.Eof, "", 0, 0, 0, false)
+    var i: i64 = 0
+    while i <= n
+        tok = next_or_fail(@&lex)
+        i += 1
+    match lex.rescan_template(tok)
+        Ok(t) =>
+            print("rescanned a {t.kind.name()} where an error was expected\n")
+            assert false, "the template chunk is malformed"
+            LexError {
+                kind: LexErrorKind.UnexpectedCharacter,
+                start: 0, end: 0, line: 0, column: 0
+            }
+        Err(e) => e
+
+[[test_helper]]
+fn token_matches(tok: Token, want: Expected, case_name: StrView) -> bool
+    if tok.kind != want.kind
+        print("{case_name}: kind {tok.kind.name()}, want {want.kind.name()}\n")
+        return false
+    if tok.line != want.line or tok.column != want.column
+        print("{case_name}: at {tok.line}:{tok.column}, want {want.line}:{want.column}\n")
+        return false
+    if not escaped_eq(want.text, tok.text)
+        print("{case_name}: text `{tok.text}`, want `{want.text}`\n")
+        return false
+    if tok.newline_before != want.newline_before
+        print("{case_name}: newline_before {tok.newline_before}, want {want.newline_before}\n")
+        return false
+    true
+
+# The driver the corpus records: lex, then let the grammar context take the
+# other reading of `/` and `}` where it exists.
+[[test]]
+fn test_the_lexer_matches_the_committed_corpus() -> i32
+    var files: Vec<String> = match list_dir(CORPUS_DIR)
+        Ok(names) => names
+        Err(_) =>
+            print("cannot list {CORPUS_DIR}\n")
+            assert false, "the lexer corpus directory is readable"
+            vec_new<String>()
+
+    for fi in 0..files.len
+        let name: StrView = files[fi].as_view()
+        if not name.ends_with(TOKENS_SUFFIX)
+            continue
+        let base: StrView = name.slice(0, name.len - TOKENS_SUFFIX.len)
+        var js_name: String = string_new()
+        js_name.push_str(base)
+        js_name.push_str(".js")
+
+        let expected: String = read_text(path_join(CORPUS_DIR, name).as_view())
+        let source: String = read_text(path_join(CORPUS_DIR, js_name.as_view()).as_view())
+        let src: StrView = source.as_view()
+
+        var lex: Lexer = lexer_new(src)
+        var frames: Vec<Frame> = vec_new<Frame>()
+        var paren_control: Vec<bool> = vec_new<bool>()
+        var prev_kind: TokenKind = TokenKind.Eof
+        var regex_allowed: bool = true
+
+        let lines: Vec<StrView> = split_lines(expected.as_view())
+        for raw_line in lines
+            let line: StrView = raw_line.trim_end()
+            if line.len == 0 or line.get(0) == '#'
+                continue
+            let want: Expected = match parse_expected(line)
+                Some(e) => e
+                None =>
+                    print("{name}: bad token line `{line}`\n")
+                    return 1
+
+            var tok: Token = next_or_fail(@&lex)
+            if regex_allowed and (tok.kind == TokenKind.Slash or tok.kind == TokenKind.AssignDiv)
+                tok = rescan_regex_or_fail(@&lex, tok)
+            var in_substitution: bool = false
+            if frames.len > 0 and frames[frames.len - 1] == Frame.Substitution
+                in_substitution = true
+            if tok.kind == TokenKind.RBrace and in_substitution
+                tok = rescan_template_or_fail(@&lex, tok)
+
+            if not token_matches(tok, want, name)
+                return 1
+
+            match tok.kind
+                TokenKind.TemplateHead => frames.push(Frame.Substitution)
+                TokenKind.TemplateTail =>
+                    if frames.len > 0
+                        let shorter: i64 = frames.len - 1
+                        frames.truncate(shorter)
+                TokenKind.TemplateMiddle => pass
+                TokenKind.LBrace => frames.push(Frame.Brace)
+                TokenKind.RBrace =>
+                    if frames.len > 0 and frames[frames.len - 1] == Frame.Brace
+                        let shorter: i64 = frames.len - 1
+                        frames.truncate(shorter)
+                TokenKind.LParen =>
+                    frames.push(Frame.Paren)
+                    paren_control.push(is_control_keyword(prev_kind))
+                TokenKind.RParen =>
+                    if frames.len > 0 and frames[frames.len - 1] == Frame.Paren
+                        let shorter: i64 = frames.len - 1
+                        frames.truncate(shorter)
+                    if paren_control.len > 0
+                        regex_allowed = paren_control[paren_control.len - 1]
+                        let fewer: i64 = paren_control.len - 1
+                        paren_control.truncate(fewer)
+                TokenKind.LBracket => frames.push(Frame.Bracket)
+                TokenKind.RBracket =>
+                    if frames.len > 0 and frames[frames.len - 1] == Frame.Bracket
+                        let shorter: i64 = frames.len - 1
+                        frames.truncate(shorter)
+                _ => pass
+
+            if tok.kind == TokenKind.RBrace
+                regex_allowed = true
+            else if tok.kind == TokenKind.Dot or tok.kind == TokenKind.QuestionDot
+                regex_allowed = false
+            else if tok.kind != TokenKind.RParen
+                regex_allowed = not ends_expression(tok.kind)
+
+            if tok.kind == TokenKind.Eof
+                break
+            prev_kind = tok.kind
+    0
+
+[[test]]
+fn test_eof_is_at_the_end_with_no_text() -> i32
+    let empty: Token = token_n("", 0)
+    assert empty.kind == TokenKind.Eof, "empty source is Eof"
+    assert empty.text.len == 0, "Eof has no text"
+    assert empty.line == 1 and empty.column == 0, "at the start"
+    assert not empty.newline_before, "there is no token before it"
+    let after: Token = token_n("x\n", 1)
+    assert after.kind == TokenKind.Eof, "still Eof"
+    assert after.line == 2 and after.column == 0, "EOF is after the terminator"
+    assert after.newline_before, "a terminator separates it from x"
+    0
+
+[[test]]
+fn test_keywords_use_keyword_kind_and_soft_words_stay_identifiers() -> i32
+    assert token_n("if", 0).kind == TokenKind.If, "if"
+    assert token_n("instanceof", 0).kind == TokenKind.Instanceof, "instanceof"
+    assert token_n("enum", 0).kind == TokenKind.Enum, "enum is reserved"
+    assert token_n("let", 0).kind == TokenKind.Identifier, "let is soft"
+    assert token_n("async", 0).kind == TokenKind.Identifier, "async is soft"
+    assert token_n("undefined", 0).kind == TokenKind.Identifier, "no keyword kind"
+    0
+
+[[test]]
+fn test_identifiers_decode_unicode_and_escapes() -> i32
+    let cafe: Token = token_n("café", 0)
+    assert cafe.kind == TokenKind.Identifier, "café is an identifier"
+    assert cafe.text.eq("café"), "the text is the raw source"
+    let pi: Token = token_n("π", 0)
+    assert pi.kind == TokenKind.Identifier, "π is an identifier"
+    let escaped: Token = token_n("\\u0061bc", 0)
+    assert escaped.kind == TokenKind.Identifier, "an escaped start is an identifier"
+    assert escaped.text.eq("\\u0061bc"), "the raw escape is kept"
+    let escaped_keyword: Token = token_n("\\u0069f", 0)
+    assert escaped_keyword.kind == TokenKind.Identifier, "an escaped keyword is not a keyword"
+    0
+
+[[test]]
+fn test_a_bom_is_trivia() -> i32
+    let bom: String = read_text("test/lexer/bom.js")
+    var lex: Lexer = lexer_new(bom.as_view())
+    let word: Token = next_or_fail(@&lex)
+    assert word.kind == TokenKind.Identifier, "let after a BOM"
+    assert word.text.eq("let"), "the BOM is not in the token"
+    assert word.column == 3, "the column counts the leading BOM's bytes"
+    let x: Token = next_or_fail(@&lex)
+    assert x.kind == TokenKind.Identifier, "x after an interior BOM"
+    assert x.column == 10, "the interior BOM is three bytes of trivia"
+    0
+
+[[test]]
+fn test_private_identifiers_start_with_a_hash() -> i32
+    let priv: Token = token_n("#priv", 0)
+    assert priv.kind == TokenKind.PrivateIdentifier, "private identifier"
+    assert priv.text.eq("#priv"), "the hash is part of the text"
+    assert first_error("#").kind == LexErrorKind.InvalidIdentifier, "a bare hash is not one"
+    0
+
+[[test]]
+fn test_number_forms_are_number_or_bigint() -> i32
+    assert token_n("0x1F", 0).kind == TokenKind.Number, "hex"
+    assert token_n("0o17", 0).kind == TokenKind.Number, "octal"
+    assert token_n("0b101", 0).kind == TokenKind.Number, "binary"
+    assert token_n("0123", 0).kind == TokenKind.Number, "legacy octal"
+    assert token_n(".5", 0).kind == TokenKind.Number, "leading dot"
+    assert token_n("5.", 0).kind == TokenKind.Number, "trailing dot"
+    assert token_n("5.e-10", 0).kind == TokenKind.Number, "dot then exponent"
+    assert token_n("1_000_000", 0).kind == TokenKind.Number, "separators"
+    assert token_n("123n", 0).kind == TokenKind.BigInt, "bigint"
+    assert token_n("0x1Fn", 0).kind == TokenKind.BigInt, "hex bigint"
+    assert token_n("1_000n", 0).kind == TokenKind.BigInt, "separated bigint"
+    0
+
+[[test]]
+fn test_malformed_numbers_are_named_errors() -> i32
+    assert first_error("0x").kind == LexErrorKind.InvalidNumber, "a radix prefix with no digit"
+    assert first_error("1_").kind == LexErrorKind.InvalidNumber, "a trailing separator"
+    assert first_error("1__2").kind == LexErrorKind.InvalidNumber, "a doubled separator"
+    assert first_error("1e").kind == LexErrorKind.InvalidNumber, "an exponent with no digit"
+    assert first_error("0b102").kind == LexErrorKind.InvalidNumber, "a digit outside the radix"
+    assert first_error("3in").kind == LexErrorKind.InvalidNumber, "a number running into a name"
+    0
+
+[[test]]
+fn test_strings_keep_their_escapes_and_reject_malformed_ones() -> i32
+    let s: Token = token_n("\"a\\tb\\u0041\"", 0)
+    assert s.kind == TokenKind.String, "string"
+    assert s.text.eq("\"a\\tb\\u0041\""), "the escape text is raw"
+    assert first_error("\"abc").kind == LexErrorKind.UnterminatedString, "unterminated"
+    assert first_error("\"\\xZZ\"").kind == LexErrorKind.InvalidEscape, "bad hex escape"
+    assert first_error("\"\\u12\"").kind == LexErrorKind.InvalidEscape, "short unicode escape"
+    0
+
+[[test]]
+fn test_line_and_column_count_every_terminator_form() -> i32
+    var lex: Lexer = lexer_new("a\r\nb\rc\nd")
+    let a: Token = next_or_fail(@&lex)
+    let b: Token = next_or_fail(@&lex)
+    let c: Token = next_or_fail(@&lex)
+    let d: Token = next_or_fail(@&lex)
+    assert a.line == 1 and a.column == 0, "a"
+    assert b.line == 2 and b.column == 0 and b.newline_before, "b after CRLF"
+    assert c.line == 3 and c.column == 0 and c.newline_before, "c after CR"
+    assert d.line == 4 and d.column == 0 and d.newline_before, "d after LF"
+    0
+
+[[test]]
+fn test_a_line_terminator_inside_a_token_does_not_set_newline_before() -> i32
+    var lex: Lexer = lexer_new("\"a\\\nb\" c")
+    let s: Token = next_or_fail(@&lex)
+    assert s.kind == TokenKind.String, "the continuation keeps the string open"
+    assert s.line == 1 and s.column == 0, "the string starts on line 1"
+    let c: Token = next_or_fail(@&lex)
+    assert c.kind == TokenKind.Identifier, "c"
+    assert not c.newline_before, "c follows the string on its ending line"
+    0
+
+[[test]]
+fn test_comments_and_html_comments_are_trivia() -> i32
+    var lex: Lexer = lexer_new("a\n<!-- open\n-->\nz")
+    let a: Token = next_or_fail(@&lex)
+    assert a.kind == TokenKind.Identifier and a.line == 1, "a"
+    let z: Token = next_or_fail(@&lex)
+    assert z.kind == TokenKind.Identifier, "z"
+    assert z.line == 4 and z.newline_before, "both HTML comments were skipped"
+    let open_comment: LexError = first_error("/* open")
+    assert open_comment.kind == LexErrorKind.UnterminatedComment, "unterminated block comment"
+    0
+
+[[test]]
+fn test_slash_and_rbrace_come_out_unresolved() -> i32
+    let slash: Token = token_n("a / b", 1)
+    assert slash.kind == TokenKind.Slash, "a slash is a slash"
+    assert slash.text.eq("/"), "one byte"
+    let rb: Token = token_n("}", 0)
+    assert rb.kind == TokenKind.RBrace, "a right brace is a right brace"
+    let guessed: Token = token_n("x = /re/g", 2)
+    assert guessed.kind == TokenKind.Slash, "the lexer does not guess a regex"
+    0
+
+[[test]]
+fn test_rescan_regex_reads_a_literal_with_flags() -> i32
+    var lex: Lexer = lexer_new("x = /ab+c/gi")
+    let x: Token = next_or_fail(@&lex)
+    let eq: Token = next_or_fail(@&lex)
+    let slash: Token = next_or_fail(@&lex)
+    assert x.kind == TokenKind.Identifier and eq.kind == TokenKind.Assign, "the prefix"
+    assert slash.kind == TokenKind.Slash, "before the rescan it is a slash"
+    let re: Token = rescan_regex_or_fail(@&lex, slash)
+    assert re.kind == TokenKind.Regex, "regex"
+    assert re.text.eq("/ab+c/gi"), "slashes and flags are in the text"
+    assert re.start == slash.start, "the span starts at the slash"
+    assert re.end == slash.start + 8, "the span covers the whole literal"
+    assert re.newline_before == slash.newline_before, "the rescan keeps ASI"
+    0
+
+[[test]]
+fn test_rescan_regex_keeps_classes_and_escapes() -> i32
+    var class_lex: Lexer = lexer_new("/[/]/u")
+    let class_slash: Token = next_or_fail(@&class_lex)
+    let class_re: Token = rescan_regex_or_fail(@&class_lex, class_slash)
+    assert class_re.text.eq("/[/]/u"), "a slash inside a class does not close it"
+    var escape_lex: Lexer = lexer_new("/(?<n>x)\\k<n>/g")
+    let escape_slash: Token = next_or_fail(@&escape_lex)
+    let escape_re: Token = rescan_regex_or_fail(@&escape_lex, escape_slash)
+    assert escape_re.text.eq("/(?<n>x)\\k<n>/g"), "backslash escapes the next byte"
+    0
+
+[[test]]
+fn test_rescan_regex_reports_its_failures() -> i32
+    let unterminated: LexError = rescan_regex_error("/abc", 0)
+    assert unterminated.kind == LexErrorKind.UnterminatedRegex, "no closing slash"
+    assert unterminated.start == 0 and unterminated.end == 4, "the span is the rest"
+    let wrong: LexError = rescan_regex_error("x", 0)
+    assert wrong.kind == LexErrorKind.NotRescannable, "only a slash can become a regex"
+    0
+
+[[test]]
+fn test_rescan_template_reads_middle_and_tail() -> i32
+    var lex: Lexer = lexer_new("`a${b}c${d}e`")
+    let head: Token = next_or_fail(@&lex)
+    assert head.kind == TokenKind.TemplateHead, "head"
+    assert head.text.eq("`a${"), "the head ends with the substitution"
+    let b: Token = next_or_fail(@&lex)
+    assert b.kind == TokenKind.Identifier, "b"
+    let first_rbrace: Token = next_or_fail(@&lex)
+    let middle: Token = rescan_template_or_fail(@&lex, first_rbrace)
+    assert middle.kind == TokenKind.TemplateMiddle, "middle"
+    assert middle.text.eq("}c${"), "the middle spans the chunk and the next substitution"
+    let d: Token = next_or_fail(@&lex)
+    assert d.kind == TokenKind.Identifier, "d"
+    let last_rbrace: Token = next_or_fail(@&lex)
+    let tail: Token = rescan_template_or_fail(@&lex, last_rbrace)
+    assert tail.kind == TokenKind.TemplateTail, "tail"
+    assert tail.text.eq("}e`"), "the tail closes the template"
+    assert lex.template_depth() == 0, "the tail closes the substitution"
+    0
+
+[[test]]
+fn test_a_template_without_substitution_is_one_token() -> i32
+    let plain: Token = token_n("`plain`", 0)
+    assert plain.kind == TokenKind.NoSubstitutionTemplate, "no substitution"
+    assert plain.text.eq("`plain`"), "the whole literal"
+    let unterminated: LexError = first_error("`open")
+    assert unterminated.kind == LexErrorKind.UnterminatedTemplate, "no closing backtick"
+    0
+
+[[test]]
+fn test_template_continuation_needs_an_open_template() -> i32
+    let missing: LexError = rescan_template_error("}", 0)
+    assert missing.kind == LexErrorKind.TemplateContextMissing, "a bare } is not a continuation"
+    let wrong: LexError = rescan_template_error("x", 0)
+    assert wrong.kind == LexErrorKind.NotRescannable, "only an RBrace can continue a template"
+    0
+
+[[test]]
+fn test_template_nesting_is_capped() -> i32
+    var src: String = string_new()
+    var i: i64 = 0
+    while i <= MAX_TEMPLATE_NEST
+        src.push_str("`${")
+        i += 1
+    var lex: Lexer = lexer_new(src.as_view())
+    var seen: bool = false
+    var n: i64 = 0
+    while n <= MAX_TEMPLATE_NEST
+        match lex.next()
+            Ok(t) =>
+                if n < MAX_TEMPLATE_NEST
+                    assert t.kind == TokenKind.TemplateHead, "each level starts a head"
+            Err(e) =>
+                assert e.kind == LexErrorKind.TemplateNestingTooDeep, "the cap is a named error"
+                seen = true
+                break
+        n += 1
+    assert seen, "the lexer reaches its nesting cap"
+    0
+
+[[test]]
+fn test_a_regex_longer_than_the_cap_is_a_named_error() -> i32
+    var src: String = string_new()
+    src.push_str("/")
+    var i: i64 = 0
+    while i <= MAX_REGEX_LEN
+        src.push_str("a")
+        i += 1
+    src.push_str("/")
+    let too_long: LexError = rescan_regex_error(src.as_view(), 0)
+    assert too_long.kind == LexErrorKind.TokenTooLong, "the regex length cap is named"
+    0
+
+[[test]]
+fn test_unexpected_bytes_and_errors_carry_their_span() -> i32
+    let at: LexError = first_error("@")
+    assert at.kind == LexErrorKind.UnexpectedCharacter, "an unknown byte"
+    assert at.start == 0 and at.end == 1, "one byte"
+    assert at.line == 1 and at.column == 0, "at the start"
+    let string: LexError = first_error("\"abc")
+    assert string.start == 0 and string.end == 4, "the span is the whole literal"
+    let bad_escape: LexError = first_error("\"\\u12\"")
+    assert bad_escape.kind == LexErrorKind.InvalidEscape, "a short unicode escape"
+    let bad_identifier: LexError = first_error("\\u0020")
+    assert bad_identifier.kind == LexErrorKind.InvalidIdentifier, "an escaped space is not a name"
+    0

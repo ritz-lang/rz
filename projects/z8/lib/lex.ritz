@@ -1,0 +1,921 @@
+# lex: z8's ES2024 source lexer.
+#
+# The lexer never guesses between the two readings JavaScript gives `/` and
+# `}`: it emits Slash and RBrace, and the parser calls rescan_regex or
+# rescan_template when its grammar position says the other reading is the
+# right one (docs/DESIGN.md §3.1). Every token is a view into the source plus
+# its span and newline_before, so lexing allocates nothing per token.
+#
+# Comments, HTML-style comments, a leading BOM and every line terminator are
+# trivia; a token's newline_before says whether a line terminator separates
+# it from the token before, which the parser's ASI rules read. Text is UTF-8
+# and identifiers are decoded through ritzlib.utf8 and ritzlib.unicode.
+#
+# Malformed input is a LexError naming the failure and carrying the span it
+# covers; the lexer never panics.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_strview }
+import ritzlib.strview { StrView }
+import ritzlib.unicode { is_id_continue, is_id_start, is_white_space }
+import ritzlib.utf8 { Utf8Unit, utf8_unit_at }
+
+import lib.token { Token, TokenKind, keyword_kind }
+
+# How deeply template literals may nest before the lexer refuses the source.
+pub const MAX_TEMPLATE_NEST: i64 = 64
+
+# The longest regex literal, in bytes, the lexer will re-scan.
+pub const MAX_REGEX_LEN: i64 = 65_536
+
+# The longest template chunk, in bytes, the lexer will scan.
+const MAX_TEMPLATE_PART_LEN: i64 = 1_048_576
+
+# The identifier characters that are not ID_Start/ID_Continue.
+const DOLLAR: u32 = 0x24
+const UNDERSCORE: u32 = 0x5F
+const ZERO_WIDTH_NON_JOINER: u32 = 0x200C
+const ZERO_WIDTH_JOINER: u32 = 0x200D
+
+# The last code point UTF-8 can encode.
+const MAX_CODE_POINT: u32 = 0x10FFFF
+
+# A UTF-8 BOM, as its bytes. It is whitespace, though not Unicode White_Space.
+const BOM_LEAD: u8 = 0xEF
+const BOM_MIDDLE: u8 = 0xBB
+const BOM_LAST: u8 = 0xBF
+
+# U+2028 and U+2029, the two three-byte line terminators, as their bytes.
+const SEPARATOR_LEAD: u8 = 0xE2
+const SEPARATOR_MIDDLE: u8 = 0x80
+const LINE_SEPARATOR_LAST: u8 = 0xA8
+const PARAGRAPH_SEPARATOR_LAST: u8 = 0xA9
+
+# Why source text is not lexable.
+pub enum LexErrorKind
+    UnexpectedCharacter
+    UnterminatedComment
+    UnterminatedString
+    UnterminatedTemplate
+    UnterminatedRegex
+    InvalidEscape
+    InvalidIdentifier
+    InvalidNumber
+    TemplateNestingTooDeep
+    TemplateContextMissing
+    NotRescannable
+    TokenTooLong
+
+# A lexing failure: its kind and the half-open source span it covers.
+#
+# `line` is 1-based and `column` is a 0-based byte column, the units a Token
+# records, so an error and a token can be printed together.
+pub struct LexError
+    kind: LexErrorKind
+    start: i64
+    end: i64
+    line: i64
+    column: i64
+
+impl LexError
+    # The failure as one short phrase, for a diagnostic.
+    pub fn message(self: LexError) -> StrView
+        match self.kind
+            UnexpectedCharacter => "unexpected character"
+            UnterminatedComment => "unterminated comment"
+            UnterminatedString => "unterminated string literal"
+            UnterminatedTemplate => "unterminated template literal"
+            UnterminatedRegex => "unterminated regular expression literal"
+            InvalidEscape => "invalid escape sequence"
+            InvalidIdentifier => "invalid identifier"
+            InvalidNumber => "invalid number literal"
+            TemplateNestingTooDeep => "template literals nested too deeply"
+            TemplateContextMissing => "template continuation outside a template"
+            NotRescannable => "token cannot be rescanned"
+            TokenTooLong => "token exceeds its length cap"
+
+# A cursor over one source text. It borrows the text: every Token and
+# LexError made from it is a view, so the source must outlive them.
+pub struct Lexer
+    source: StrView         # the whole source; tokens view into it
+    bytes: Span<u8>         # source's bytes, for utf8 decoding
+    pos: i64                # byte offset of the cursor
+    line: i64               # 1-based line of the cursor
+    column: i64             # 0-based byte column of the cursor
+    previous_end_line: i64  # the line the last token ended on, or -1
+    line_has_token: bool    # a token has been emitted since the last line break
+    template_depth: i64     # open `${` substitutions, bounded by MAX_TEMPLATE_NEST
+
+# A lexer at the start of `source`; nothing is copied.
+pub fn lexer_new(source: StrView) -> Lexer
+    Lexer {
+        source: source,
+        bytes: span_from_strview(source),
+        pos: 0,
+        line: 1,
+        column: 0,
+        previous_end_line: -1,
+        line_has_token: false,
+        template_depth: 0
+    }
+
+fn is_decimal_digit(c: u8) -> bool
+    c >= '0' and c <= '9'
+
+fn is_identifier_start_byte(c: u8) -> bool
+    (c >= 'A' and c <= 'Z') or (c >= 'a' and c <= 'z') or c == '_' or c == '$'
+
+fn is_identifier_continue_byte(c: u8) -> bool
+    is_identifier_start_byte(c) or is_decimal_digit(c)
+
+# The value of a hex digit, or -1 when `c` is not one.
+fn hex_value(c: u8) -> i64
+    if c >= '0' and c <= '9'
+        return (c - '0') as i64
+    if c >= 'a' and c <= 'f'
+        return (c - 'a') as i64 + 10
+    if c >= 'A' and c <= 'F'
+        return (c - 'A') as i64 + 10
+    -1
+
+# True for a digit of `radix` (2, 8, 10 or 16).
+fn is_radix_digit(c: u8, radix: u8) -> bool
+    if radix == 16
+        return hex_value(c) >= 0
+    if radix == 8
+        return c >= '0' and c <= '7'
+    if radix == 2
+        return c == '0' or c == '1'
+    is_decimal_digit(c)
+
+impl Lexer
+    # True when the cursor is past the last byte.
+    fn at_end(self: @Lexer) -> bool
+        self.pos >= self.source.len
+
+    # How many template substitutions are open; the parser uses it to decide
+    # whether an RBrace can be a template continuation.
+    pub fn template_depth(self: @Lexer) -> i64
+        self.template_depth
+
+    fn peek(self: @Lexer) -> u8
+        if self.pos >= self.source.len
+            return 0
+        self.source.get(self.pos)
+
+    fn peek_at(self: @Lexer, offset: i64) -> u8
+        let at: i64 = self.pos + offset
+        if at < 0 or at >= self.source.len
+            return 0
+        self.source.get(at)
+
+    fn bump(self: @&Lexer) -> u8
+        if self.pos >= self.source.len
+            return 0
+        let c: u8 = self.source.get(self.pos)
+        self.pos += 1
+        self.column += 1
+        c
+
+    fn skip_bytes(self: @&Lexer, n: i64)
+        self.pos += n
+        self.column += n
+
+    # The line terminator at the cursor is one of LF, CR, CRLF, U+2028,
+    # U+2029; consume it as one.
+    fn bump_line(self: @&Lexer)
+        let c: u8 = self.peek()
+        if c == '\r'
+            self.pos += 1
+            if self.peek() == '\n'
+                self.pos += 1
+        else if c == '\n'
+            self.pos += 1
+        else
+            self.pos += 3
+        self.line += 1
+        self.column = 0
+        self.line_has_token = false
+
+    fn at_line_terminator(self: @Lexer) -> bool
+        let c: u8 = self.peek()
+        if c == '\n' or c == '\r'
+            return true
+        if c == SEPARATOR_LEAD and self.peek_at(1) == SEPARATOR_MIDDLE
+            let third: u8 = self.peek_at(2)
+            return third == LINE_SEPARATOR_LAST or third == PARAGRAPH_SEPARATOR_LAST
+        false
+
+    # The error `kind` for a scan that started at `start`, ending at the
+    # cursor (or one byte on, when nothing was consumed).
+    fn fail(self: @Lexer, kind: LexErrorKind, start: i64, line: i64, column: i64) -> LexError
+        var end: i64 = self.pos
+        if end <= start
+            end = start + 1
+        LexError { kind: kind, start: start, end: end, line: line, column: column }
+
+    # The error `kind` for a scan that began at `at`, ending at the cursor.
+    fn fail_from(self: @Lexer, kind: LexErrorKind, at: Token) -> LexError
+        self.fail(kind, at.start, at.line, at.column)
+
+    # The error `kind` spanning exactly the token `at`, for a re-scan that
+    # was called on the wrong token.
+    fn token_error(self: @Lexer, kind: LexErrorKind, at: Token) -> LexError
+        LexError { kind: kind, start: at.start, end: at.end, line: at.line, column: at.column }
+
+    fn invalid_escape(self: @Lexer, start: i64, line: i64, column: i64) -> LexError
+        self.fail(LexErrorKind.InvalidEscape, start, line, column)
+
+    # Emit the token spanning `start`..cursor with the newline_before the
+    # last token's end line implies, and record the end line.
+    fn emit_next(self: @&Lexer, kind: TokenKind, start: i64, line: i64, column: i64) -> Token
+        var nl: bool = false
+        if self.previous_end_line >= 0 and line > self.previous_end_line
+            nl = true
+        self.emit(kind, start, line, column, nl)
+
+    # Emit a token whose newline_before is already known; a re-scan must keep
+    # the original token's, since that is what the parser's ASI already read.
+    fn emit(self: @&Lexer, kind: TokenKind, start: i64, line: i64, column: i64, nl: bool) -> Token
+        let text: StrView = self.source.slice(start, self.pos)
+        self.previous_end_line = self.line
+        self.line_has_token = true
+        Token.new(kind, text, start, line, column, nl)
+
+    # ------------------------------------------------------------------
+    # Trivia
+    # ------------------------------------------------------------------
+
+    # Skip whitespace, line terminators and comments up to the next token.
+    fn skip_trivia(self: @&Lexer) -> Result<(), LexError>
+        loop
+            if self.at_end()
+                return Ok(())
+            let c: u8 = self.peek()
+            if self.at_line_terminator()
+                self.bump_line()
+            else if c == ' ' or c == '\t' or c == 0x0B or c == 0x0C
+                self.bump()
+            else if c == BOM_LEAD and self.peek_at(1) == BOM_MIDDLE and self.peek_at(2) == BOM_LAST
+                self.skip_bytes(3)
+            else if c == '/' and self.peek_at(1) == '/'
+                self.skip_line_comment()
+            else if c == '/' and self.peek_at(1) == '*'
+                let start: i64 = self.pos
+                let line: i64 = self.line
+                let column: i64 = self.column
+                self.skip_block_comment(start, line, column)?
+            else if c == '<' and self.peek_at(1) == '!' and self.peek_at(2) == '-' and
+                self.peek_at(3) == '-'
+                self.skip_line_comment()
+            else if c == '-' and self.peek_at(1) == '-' and self.peek_at(2) == '>' and
+                not self.line_has_token
+                self.skip_line_comment()
+            else if c >= 0x80
+                let u: Utf8Unit = utf8_unit_at(self.bytes, self.pos)
+                if is_white_space(u.cp)
+                    self.skip_bytes(u.len)
+                else
+                    return Ok(())
+            else
+                return Ok(())
+
+    fn skip_line_comment(self: @&Lexer)
+        while not self.at_end() and not self.at_line_terminator()
+            self.bump()
+
+    fn skip_block_comment(self: @&Lexer, start: i64, line: i64, column: i64) -> Result<(), LexError>
+        self.bump()
+        self.bump()
+        loop
+            if self.at_end()
+                return Err(self.fail(LexErrorKind.UnterminatedComment, start, line, column))
+            if self.peek() == '*' and self.peek_at(1) == '/'
+                self.bump()
+                self.bump()
+                return Ok(())
+            if self.at_line_terminator()
+                self.bump_line()
+            else
+                self.bump()
+
+    # ------------------------------------------------------------------
+    # The next token
+    # ------------------------------------------------------------------
+
+    # The next token, or the reason the source is not lexable. Slash and
+    # RBrace are emitted as themselves; the caller re-scans one when its
+    # grammar position gives it the other meaning.
+    pub fn next(self: @&Lexer) -> Result<Token, LexError>
+        self.skip_trivia()?
+        let start: i64 = self.pos
+        let line: i64 = self.line
+        let column: i64 = self.column
+        if self.at_end()
+            return Ok(self.emit_next(TokenKind.Eof, start, line, column))
+        let c: u8 = self.peek()
+        if c == '#'
+            return self.scan_private_identifier(start, line, column)
+        if self.at_identifier_start()
+            return self.scan_identifier(start, line, column)
+        if is_decimal_digit(c) or (c == '.' and is_decimal_digit(self.peek_at(1)))
+            return self.scan_number(start, line, column)
+        if c == '"' or c == '\''
+            return self.scan_string(start, line, column)
+        if c == '`'
+            return self.scan_template_head(start, line, column)
+        self.scan_punctuator(c, start, line, column)
+
+    fn at_identifier_start(self: @Lexer) -> bool
+        let c: u8 = self.peek()
+        if c == '\\'
+            return true
+        if c < 0x80
+            return is_identifier_start_byte(c)
+        let u: Utf8Unit = utf8_unit_at(self.bytes, self.pos)
+        is_id_start(u.cp)
+
+    # ------------------------------------------------------------------
+    # Identifiers
+    # ------------------------------------------------------------------
+
+    fn scan_identifier(self: @&Lexer, start: i64, line: i64, column: i64) -> Result<Token, LexError>
+        self.consume_identifier_start(start, line, column)?
+        self.consume_identifier_tail(start, line, column)?
+        let text: StrView = self.source.slice(start, self.pos)
+        let kind: TokenKind = match keyword_kind(text)
+            Some(k) => k
+            None => TokenKind.Identifier
+        Ok(self.emit_next(kind, start, line, column))
+
+    fn scan_private_identifier(self: @&Lexer, start: i64, line: i64,
+                               column: i64) -> Result<Token, LexError>
+        self.bump()
+        if self.at_end() or not self.at_identifier_start()
+            return Err(self.fail(LexErrorKind.InvalidIdentifier, start, line, column))
+        self.consume_identifier_start(start, line, column)?
+        self.consume_identifier_tail(start, line, column)?
+        Ok(self.emit_next(TokenKind.PrivateIdentifier, start, line, column))
+
+    fn consume_identifier_start(self: @&Lexer, start: i64, line: i64,
+                                column: i64) -> Result<(), LexError>
+        let c: u8 = self.peek()
+        if c == '\\'
+            return self.consume_identifier_escape(true, start, line, column)
+        if c < 0x80
+            if is_identifier_start_byte(c)
+                self.bump()
+                return Ok(())
+            return Err(self.fail(LexErrorKind.InvalidIdentifier, start, line, column))
+        let u: Utf8Unit = utf8_unit_at(self.bytes, self.pos)
+        if is_id_start(u.cp)
+            self.skip_bytes(u.len)
+            return Ok(())
+        Err(self.fail(LexErrorKind.InvalidIdentifier, start, line, column))
+
+    fn consume_identifier_tail(self: @&Lexer, start: i64, line: i64,
+                               column: i64) -> Result<(), LexError>
+        loop
+            if self.at_end()
+                return Ok(())
+            let c: u8 = self.peek()
+            if c == '\\'
+                self.consume_identifier_escape(false, start, line, column)?
+            else if c < 0x80
+                if is_identifier_continue_byte(c)
+                    self.bump()
+                else
+                    return Ok(())
+            else
+                let u: Utf8Unit = utf8_unit_at(self.bytes, self.pos)
+                if is_id_continue(u.cp) or u.cp == ZERO_WIDTH_NON_JOINER or
+                    u.cp == ZERO_WIDTH_JOINER
+                    self.skip_bytes(u.len)
+                else
+                    return Ok(())
+
+    # Consume `\uXXXX` or `\u{...}` in an identifier, which must decode to a
+    # code point an identifier may start with (or continue with, after the
+    # first). `$` and `_` are identifier characters outside ID_Start.
+    fn consume_identifier_escape(self: @&Lexer, first: bool, start: i64,
+                                 line: i64, column: i64) -> Result<(), LexError>
+        let esc_start: i64 = self.pos
+        self.bump()
+        if self.at_end() or self.peek() != 'u'
+            return Err(self.fail(LexErrorKind.InvalidEscape, esc_start, line, column))
+        let cp: u32 = match self.parse_unicode_escape()
+            Some(value) => value
+            None => return Err(self.fail(LexErrorKind.InvalidEscape, esc_start, line, column))
+        var ok: bool = false
+        if first
+            ok = cp == DOLLAR or cp == UNDERSCORE or is_id_start(cp)
+        else
+            ok = cp == DOLLAR or cp == UNDERSCORE or is_id_continue(cp) or
+                cp == ZERO_WIDTH_NON_JOINER or cp == ZERO_WIDTH_JOINER
+        if not ok
+            return Err(self.fail(LexErrorKind.InvalidIdentifier, esc_start, line, column))
+        Ok(())
+
+    # Consume the `u` and digits of a unicode escape, leaving the cursor
+    # after them. None when the escape is malformed or out of range.
+    fn parse_unicode_escape(self: @&Lexer) -> Option<u32>
+        self.bump()
+        if self.peek() == '{'
+            self.bump()
+            var cp: u32 = 0
+            var digits: i64 = 0
+            loop
+                let d: i64 = hex_value(self.peek())
+                if d < 0
+                    break
+                if digits >= 6
+                    return None
+                cp = cp * 16 + d as u32
+                self.bump()
+                digits += 1
+            if digits == 0 or self.peek() != '}'
+                return None
+            self.bump()
+            if cp > MAX_CODE_POINT
+                return None
+            return Some(cp)
+        var fixed: u32 = 0
+        var count: i64 = 0
+        while count < 4
+            let d: i64 = hex_value(self.peek())
+            if d < 0
+                return None
+            fixed = fixed * 16 + d as u32
+            self.bump()
+            count += 1
+        Some(fixed)
+
+    # ------------------------------------------------------------------
+    # Numbers
+    # ------------------------------------------------------------------
+
+    fn scan_number(self: @&Lexer, start: i64, line: i64, column: i64) -> Result<Token, LexError>
+        if self.peek() == '.'
+            self.bump()
+            self.require_digits(10, start, line, column)?
+            if not self.scan_exponent()
+                return Err(self.fail(LexErrorKind.InvalidNumber, start, line, column))
+            return self.finish_number(false, start, line, column)
+        if self.peek() == '0'
+            let marker: u8 = self.peek_at(1)
+            if marker == 'x' or marker == 'X'
+                return self.scan_prefixed_number(16, start, line, column)
+            if marker == 'o' or marker == 'O'
+                return self.scan_prefixed_number(8, start, line, column)
+            if marker == 'b' or marker == 'B'
+                return self.scan_prefixed_number(2, start, line, column)
+        self.require_digits(10, start, line, column)?
+        var integer: bool = true
+        if self.peek() == '.'
+            self.bump()
+            integer = false
+            match self.scan_digit_run(10)
+                Some(_) => pass
+                None => return Err(self.fail(LexErrorKind.InvalidNumber, start, line, column))
+        if self.peek() == 'e' or self.peek() == 'E'
+            integer = false
+            if not self.scan_exponent()
+                return Err(self.fail(LexErrorKind.InvalidNumber, start, line, column))
+        var big: bool = false
+        if integer and self.peek() == 'n'
+            self.bump()
+            big = true
+        self.finish_number(big, start, line, column)
+
+    # The token for a `0x`/`0o`/`0b` literal, whose marker is still unread.
+    fn scan_prefixed_number(self: @&Lexer, radix: u8, start: i64, line: i64,
+                            column: i64) -> Result<Token, LexError>
+        self.bump()
+        self.bump()
+        self.require_digits(radix, start, line, column)?
+        let big: bool = self.consume_bigint_suffix()
+        self.finish_number(big, start, line, column)
+
+    # Consume at least one digit of `radix`, or fail the number.
+    fn require_digits(self: @&Lexer, radix: u8, start: i64, line: i64,
+                      column: i64) -> Result<(), LexError>
+        let count: i64 = match self.scan_digit_run(radix)
+            Some(n) => n
+            None => return Err(self.fail(LexErrorKind.InvalidNumber, start, line, column))
+        if count <= 0
+            return Err(self.fail(LexErrorKind.InvalidNumber, start, line, column))
+        Ok(())
+
+    # Consume a run of digits of `radix`, with `_` separators allowed only
+    # between digits. The count, or None when a separator is misplaced.
+    fn scan_digit_run(self: @&Lexer, radix: u8) -> Option<i64>
+        var count: i64 = 0
+        var after_separator: bool = false
+        loop
+            let c: u8 = self.peek()
+            if is_radix_digit(c, radix)
+                self.bump()
+                count += 1
+                after_separator = false
+            else if c == '_'
+                if count == 0 or after_separator
+                    return None
+                self.bump()
+                after_separator = true
+            else
+                break
+        if after_separator
+            return None
+        Some(count)
+
+    # Consume an exponent if one starts here. True when there is none or the
+    # one here is well formed; false when `e`/`E` has no digits.
+    fn scan_exponent(self: @&Lexer) -> bool
+        let c: u8 = self.peek()
+        if c != 'e' and c != 'E'
+            return true
+        self.bump()
+        let sign: u8 = self.peek()
+        if sign == '+' or sign == '-'
+            self.bump()
+        match self.scan_digit_run(10)
+            Some(n) => n > 0
+            None => false
+
+    fn consume_bigint_suffix(self: @&Lexer) -> bool
+        if self.peek() == 'n'
+            self.bump()
+            return true
+        false
+
+    # Finish a number, rejecting one that runs into an identifier or a digit
+    # (`3in`, `0b102`, `1nfoo`), which ECMAScript makes a syntax error.
+    fn finish_number(self: @&Lexer, big: bool, start: i64, line: i64,
+                     column: i64) -> Result<Token, LexError>
+        if not self.number_ends_cleanly()
+            return Err(self.fail(LexErrorKind.InvalidNumber, start, line, column))
+        let kind: TokenKind = if big then TokenKind.BigInt else TokenKind.Number
+        Ok(self.emit_next(kind, start, line, column))
+
+    fn number_ends_cleanly(self: @Lexer) -> bool
+        if self.at_end()
+            return true
+        let c: u8 = self.peek()
+        if c == '\\'
+            return false
+        if c < 0x80
+            return not is_identifier_start_byte(c) and not is_decimal_digit(c)
+        let u: Utf8Unit = utf8_unit_at(self.bytes, self.pos)
+        not is_id_start(u.cp) and not is_id_continue(u.cp)
+
+    # ------------------------------------------------------------------
+    # Strings and templates
+    # ------------------------------------------------------------------
+
+    fn scan_string(self: @&Lexer, start: i64, line: i64, column: i64) -> Result<Token, LexError>
+        let quote: u8 = self.bump()
+        var done: bool = false
+        while not done
+            if self.at_end() or self.at_line_terminator()
+                return Err(self.fail(LexErrorKind.UnterminatedString, start, line, column))
+            let c: u8 = self.peek()
+            if c == quote
+                self.bump()
+                done = true
+            else if c == '\\'
+                self.scan_escape()?
+            else
+                self.bump()
+        Ok(self.emit_next(TokenKind.String, start, line, column))
+
+    # Consume a backslash and the escape after it. A line terminator after
+    # the backslash is a continuation; `\xHH` and `\u...` are validated, and
+    # any other character is an identity escape.
+    fn scan_escape(self: @&Lexer) -> Result<(), LexError>
+        let esc_start: i64 = self.pos
+        let esc_line: i64 = self.line
+        let esc_column: i64 = self.column
+        self.bump()
+        if self.at_end()
+            return Err(self.invalid_escape(esc_start, esc_line, esc_column))
+        if self.at_line_terminator()
+            self.bump_line()
+            return Ok(())
+        let c: u8 = self.peek()
+        if c == 'x'
+            self.bump()
+            var count: i64 = 0
+            while count < 2
+                let d: i64 = hex_value(self.peek())
+                if d < 0
+                    return Err(self.invalid_escape(esc_start, esc_line, esc_column))
+                self.bump()
+                count += 1
+            return Ok(())
+        if c == 'u'
+            match self.parse_unicode_escape()
+                Some(_) => return Ok(())
+                None => return Err(self.invalid_escape(esc_start, esc_line, esc_column))
+        self.bump()
+        Ok(())
+
+    fn scan_template_head(self: @&Lexer, start: i64, line: i64,
+                          column: i64) -> Result<Token, LexError>
+        if self.template_depth >= MAX_TEMPLATE_NEST
+            return Err(self.fail(LexErrorKind.TemplateNestingTooDeep, start, line, column))
+        self.bump()
+        var kind: TokenKind = TokenKind.NoSubstitutionTemplate
+        var done: bool = false
+        while not done
+            if self.at_end()
+                return Err(self.fail(LexErrorKind.UnterminatedTemplate, start, line, column))
+            if self.pos - start > MAX_TEMPLATE_PART_LEN
+                return Err(self.fail(LexErrorKind.TokenTooLong, start, line, column))
+            let c: u8 = self.peek()
+            if c == '`'
+                self.bump()
+                kind = TokenKind.NoSubstitutionTemplate
+                done = true
+            else if c == '$' and self.peek_at(1) == '{'
+                self.bump()
+                self.bump()
+                self.template_depth += 1
+                kind = TokenKind.TemplateHead
+                done = true
+            else if c == '\\'
+                self.scan_escape()?
+            else if self.at_line_terminator()
+                self.bump_line()
+            else
+                self.bump()
+        Ok(self.emit_next(kind, start, line, column))
+
+    # Re-read an RBrace as the template chunk that continues the innermost
+    # open substitution. The parser calls it only at that grammar position.
+    pub fn rescan_template(self: @&Lexer, rbrace: Token) -> Result<Token, LexError>
+        if rbrace.kind != TokenKind.RBrace
+            return Err(self.token_error(LexErrorKind.NotRescannable, rbrace))
+        if self.template_depth <= 0
+            return Err(self.token_error(LexErrorKind.TemplateContextMissing, rbrace))
+        self.pos = rbrace.start
+        self.line = rbrace.line
+        self.column = rbrace.column
+        self.bump()
+        var kind: TokenKind = TokenKind.TemplateTail
+        var done: bool = false
+        while not done
+            if self.at_end()
+                return Err(self.fail_from(LexErrorKind.UnterminatedTemplate, rbrace))
+            if self.pos - rbrace.start > MAX_TEMPLATE_PART_LEN
+                return Err(self.fail_from(LexErrorKind.TokenTooLong, rbrace))
+            let c: u8 = self.peek()
+            if c == '`'
+                self.bump()
+                self.template_depth -= 1
+                kind = TokenKind.TemplateTail
+                done = true
+            else if c == '$' and self.peek_at(1) == '{'
+                self.bump()
+                self.bump()
+                kind = TokenKind.TemplateMiddle
+                done = true
+            else if c == '\\'
+                self.scan_escape()?
+            else if self.at_line_terminator()
+                self.bump_line()
+            else
+                self.bump()
+        Ok(self.emit(kind, rbrace.start, rbrace.line, rbrace.column, rbrace.newline_before))
+
+    # Re-read a Slash as a regular-expression literal. A character class
+    # keeps `/` literal, a backslash escapes the next character, and a line
+    # terminator ends the literal with an error. An AssignDiv is accepted
+    # too: at a position where a regex may start, `/=…/`'s second byte is
+    # the first byte of the pattern.
+    pub fn rescan_regex(self: @&Lexer, slash: Token) -> Result<Token, LexError>
+        if slash.kind != TokenKind.Slash and slash.kind != TokenKind.AssignDiv
+            return Err(self.token_error(LexErrorKind.NotRescannable, slash))
+        self.pos = slash.start
+        self.line = slash.line
+        self.column = slash.column
+        self.bump()
+        var in_class: bool = false
+        var done: bool = false
+        while not done
+            if self.at_end()
+                return Err(self.fail_from(LexErrorKind.UnterminatedRegex, slash))
+            if self.pos - slash.start > MAX_REGEX_LEN
+                return Err(self.fail_from(LexErrorKind.TokenTooLong, slash))
+            if self.at_line_terminator()
+                return Err(self.fail_from(LexErrorKind.UnterminatedRegex, slash))
+            let c: u8 = self.peek()
+            if c == '\\'
+                self.bump()
+                if self.at_end() or self.at_line_terminator()
+                    return Err(self.fail_from(LexErrorKind.UnterminatedRegex, slash))
+                self.bump()
+            else if c == '['
+                in_class = true
+                self.bump()
+            else if c == ']'
+                in_class = false
+                self.bump()
+            else if c == '/' and not in_class
+                self.bump()
+                done = true
+            else
+                self.bump()
+        # Flags are the identifier characters that follow the closing slash.
+        var scanning: bool = true
+        while scanning and not self.at_end()
+            let c: u8 = self.peek()
+            if c < 0x80
+                if is_identifier_continue_byte(c)
+                    self.bump()
+                else
+                    scanning = false
+            else
+                let u: Utf8Unit = utf8_unit_at(self.bytes, self.pos)
+                if is_id_continue(u.cp) or u.cp == ZERO_WIDTH_NON_JOINER or
+                    u.cp == ZERO_WIDTH_JOINER
+                    self.skip_bytes(u.len)
+                else
+                    scanning = false
+        Ok(self.emit(TokenKind.Regex, slash.start, slash.line, slash.column, slash.newline_before))
+
+    # ------------------------------------------------------------------
+    # Punctuators
+    # ------------------------------------------------------------------
+
+    fn take(self: @&Lexer, want: u8) -> bool
+        if self.peek() == want
+            self.bump()
+            return true
+        false
+
+    fn scan_punctuator(self: @&Lexer, c: u8, start: i64, line: i64,
+                       column: i64) -> Result<Token, LexError>
+        self.bump()
+        let kind: TokenKind = match c
+            '{' => TokenKind.LBrace
+            '}' => TokenKind.RBrace
+            '(' => TokenKind.LParen
+            ')' => TokenKind.RParen
+            '[' => TokenKind.LBracket
+            ']' => TokenKind.RBracket
+            ';' => TokenKind.Semicolon
+            ',' => TokenKind.Comma
+            ':' => TokenKind.Colon
+            '~' => TokenKind.BitNot
+            '.' => self.scan_dot()
+            '?' => self.scan_question()
+            '=' => self.scan_equals()
+            '!' => self.scan_bang()
+            '<' => self.scan_less()
+            '>' => self.scan_greater()
+            '+' => self.scan_plus()
+            '-' => self.scan_minus()
+            '*' => self.scan_star()
+            '/' => self.scan_slash()
+            '%' => self.scan_mod()
+            '&' => self.scan_amp()
+            '|' => self.scan_pipe()
+            '^' => self.scan_caret()
+            _ => return Err(self.fail(LexErrorKind.UnexpectedCharacter, start, line, column))
+        Ok(self.emit_next(kind, start, line, column))
+
+    # `.` or `...`
+    fn scan_dot(self: @&Lexer) -> TokenKind
+        if self.peek() == '.' and self.peek_at(1) == '.'
+            self.bump()
+            self.bump()
+            return TokenKind.Ellipsis
+        TokenKind.Dot
+
+    # `?`, `??`, `??=` or `?.`
+    fn scan_question(self: @&Lexer) -> TokenKind
+        if self.peek() == '?'
+            self.bump()
+            if self.take('=')
+                return TokenKind.AssignNullish
+            return TokenKind.Nullish
+        if self.take('.')
+            return TokenKind.QuestionDot
+        TokenKind.Question
+
+    # `=`, `==`, `===` or `=>`
+    fn scan_equals(self: @&Lexer) -> TokenKind
+        if self.peek() == '='
+            self.bump()
+            if self.take('=')
+                return TokenKind.StrictEqual
+            return TokenKind.Equal
+        if self.take('>')
+            return TokenKind.Arrow
+        TokenKind.Assign
+
+    # `!`, `!=` or `!==`
+    fn scan_bang(self: @&Lexer) -> TokenKind
+        if self.peek() == '='
+            self.bump()
+            if self.take('=')
+                return TokenKind.StrictNotEqual
+            return TokenKind.NotEqual
+        TokenKind.Not
+
+    # `<`, `<=`, `<<` or `<<=`
+    fn scan_less(self: @&Lexer) -> TokenKind
+        if self.peek() == '<'
+            self.bump()
+            if self.take('=')
+                return TokenKind.AssignShl
+            return TokenKind.ShiftLeft
+        if self.take('=')
+            return TokenKind.LessEqual
+        TokenKind.Less
+
+    # `>`, `>=`, `>>`, `>>=`, `>>>` or `>>>=`
+    fn scan_greater(self: @&Lexer) -> TokenKind
+        if self.peek() == '>'
+            self.bump()
+            if self.peek() == '>'
+                self.bump()
+                if self.take('=')
+                    return TokenKind.AssignShrUnsigned
+                return TokenKind.ShiftRightUnsigned
+            if self.take('=')
+                return TokenKind.AssignShr
+            return TokenKind.ShiftRight
+        if self.take('=')
+            return TokenKind.GreaterEqual
+        TokenKind.Greater
+
+    # `+`, `+=` or `++`
+    fn scan_plus(self: @&Lexer) -> TokenKind
+        if self.peek() == '+'
+            self.bump()
+            return TokenKind.Inc
+        if self.take('=')
+            return TokenKind.AssignAdd
+        TokenKind.Add
+
+    # `-`, `-=` or `--`
+    fn scan_minus(self: @&Lexer) -> TokenKind
+        if self.peek() == '-'
+            self.bump()
+            return TokenKind.Dec
+        if self.take('=')
+            return TokenKind.AssignSub
+        TokenKind.Sub
+
+    # `*`, `*=`, `**` or `**=`
+    fn scan_star(self: @&Lexer) -> TokenKind
+        if self.peek() == '*'
+            self.bump()
+            if self.take('=')
+                return TokenKind.AssignExp
+            return TokenKind.Exp
+        if self.take('=')
+            return TokenKind.AssignMul
+        TokenKind.Mul
+
+    # `/` or `/=`
+    fn scan_slash(self: @&Lexer) -> TokenKind
+        if self.take('=')
+            return TokenKind.AssignDiv
+        TokenKind.Slash
+
+    # `%` or `%=`
+    fn scan_mod(self: @&Lexer) -> TokenKind
+        if self.take('=')
+            return TokenKind.AssignMod
+        TokenKind.Mod
+
+    # `&`, `&=`, `&&` or `&&=`
+    fn scan_amp(self: @&Lexer) -> TokenKind
+        if self.peek() == '&'
+            self.bump()
+            if self.take('=')
+                return TokenKind.AssignLogicalAnd
+            return TokenKind.LogicalAnd
+        if self.take('=')
+            return TokenKind.AssignBitAnd
+        TokenKind.BitAnd
+
+    # `|`, `|=`, `||` or `||=`
+    fn scan_pipe(self: @&Lexer) -> TokenKind
+        if self.peek() == '|'
+            self.bump()
+            if self.take('=')
+                return TokenKind.AssignLogicalOr
+            return TokenKind.LogicalOr
+        if self.take('=')
+            return TokenKind.AssignBitOr
+        TokenKind.BitOr
+
+    # `^` or `^=`
+    fn scan_caret(self: @&Lexer) -> TokenKind
+        if self.take('=')
+            return TokenKind.AssignBitXor
+        TokenKind.BitXor
